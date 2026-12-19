@@ -20,7 +20,8 @@ pub mod tune;
 
 pub use catalog::{
     KernelUnit, MISTRAL5_KERNELS, MUSE_GLIMMER_KERNELS, emit_mistral5_metal_source,
-    emit_muse_glimmer_metal_source, plan_units, synthesize_generic_dense_programs,
+    emit_muse_glimmer_metal_source, plan_units, plan_units_for_arch_spec,
+    synthesize_arch_spec_programs, synthesize_generic_dense_programs,
 };
 pub use emit::{
     EmittedUnit, MetalAotBundle, build_metal_aot, compile_metal_library, compile_vulkan_spirv,
@@ -191,5 +192,44 @@ mod tests {
         assert_eq!(warm.cache_misses, 0);
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn plans_and_synthesizes_kernels_from_decoder_arch_specs() {
+        let mg_cfg =
+            siphon::MuseGlimmerConfig::from_json_str(r#"{"model_type": "muse_glimmer"}"#).unwrap();
+        let mg_spec = siphon::DecoderArchSpec::from_muse_glimmer(&mg_cfg);
+        let mg_units = plan_units_for_arch_spec(&EngineTarget::Metal, &mg_spec).unwrap();
+        assert_eq!(mg_units.len(), 1);
+        assert_eq!(mg_units[0].stem(), "muse_glimmer");
+
+        // Hybrid Muse Glimmer spec has two distinct KV cache encodings (BF16 SWA + NVFP4 global),
+        // so declarative synthesis emits 7 base kernels + 1 extra attention decode kernel.
+        let mg_synth = synthesize_arch_spec_programs(
+            &mg_spec,
+            EngineTarget::Metal.to_laminar_arch(),
+            laminar_core::dsl::QuantEncoding::Nvfp4,
+        )
+        .unwrap();
+        assert_eq!(mg_synth.len(), 8);
+
+        let llama_cfg = siphon::TransformerConfig::from_json_str(
+            r#"{
+                "model_type": "llama",
+                "hidden_size": 4096,
+                "num_hidden_layers": 32,
+                "vocab_size": 128256,
+                "num_attention_heads": 32,
+                "num_key_value_heads": 8,
+                "intermediate_size": 14336
+            }"#,
+        )
+        .unwrap();
+        let llama_spec = siphon::DecoderArchSpec::from_transformer(&llama_cfg);
+        let llama_units =
+            plan_units_for_arch_spec(&EngineTarget::cuda("sm_120a", true, false), &llama_spec)
+                .unwrap();
+        assert_eq!(llama_units.len(), 1);
+        assert_eq!(llama_units[0].stem(), "siphon_llama");
     }
 }

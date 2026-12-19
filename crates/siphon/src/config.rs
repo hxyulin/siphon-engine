@@ -1,7 +1,7 @@
 use std::{fs, path::Path};
 
 use anyhow::Context as _;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// Text-model hyperparameters read from the checkpoint's `config.json`.
 ///
@@ -66,7 +66,7 @@ pub struct TextConfig {
 }
 
 /// The block of layers `core_start..core_end` runs `num_passes` times with shared weights.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LoopConfig {
     /// First decoder-layer index in the repeated core.
     pub core_start: usize,

@@ -1,17 +1,17 @@
 //! DFlash-2 speculative decoding (context KV commit, 5-layer draft pass, candidate selector
 //! lattice walk, and GPU target verification + top-k/top-p sampling).
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use cudarc::driver::DevicePtr as _;
-use siphon::{Dflash2StepResult, SamplingParams};
+use siphon::SamplingParams;
 
 use crate::{
     gpu::KernelArgs,
-    host_sampling::{sample_logits_host, splitmix64_f32, walk_selector_lattice_host},
+    host_sampling::{splitmix64_f32, walk_selector_lattice_host},
 };
 
 use super::{
-    MuseGlimmerCudaModel,
+    CudaMuseGlimmerBackend,
     launch::{
         launch_add_inplace, launch_bf16_gemm_small_n, launch_dflash_conv, launch_dflash_linear,
         launch_nvfp4_gate_up_swiglu, launch_nvfp4_qkv, launch_nvfp4_w4a4_gate_up_swiglu,
@@ -20,188 +20,138 @@ use super::{
     weights::DflashLinear,
 };
 
-impl MuseGlimmerCudaModel {
-    /// Runs one DFlash-2 speculative draft + target verify round anchored at `anchor_tok` on slot 0.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "complete DFlash-2 draft, selector walk, target verify, and GPU top-k/top-p sampling round"
-    )]
-    pub fn step_dflash2(
+impl CudaMuseGlimmerBackend {
+    /// Runs the 5-layer DFlash-2 draft pass on GPU and walks the host-resident candidate
+    /// selector lattice to emit `n_slots` draft tokens and their realized proposal distributions.
+    pub(super) fn draft_dflash_block_cuda(
         &mut self,
         anchor_tok: u32,
+        temperature: f32,
+        rng: &mut u64,
+    ) -> Result<(Vec<u32>, Vec<[f32; 16]>)> {
+        self.run_dflash_draft_gpu(anchor_tok)?;
+
+        let df = self.dflash.as_ref().expect("dflash present");
+        let n_slots = df.cfg.num_draft_tokens();
+        let top_k = df.cfg.selector_top_k;
+        let rank = df.cfg.selector_rank;
+        let mut ids = vec![0u32; n_slots * top_k];
+        let mut vals = vec![0.0_f32; n_slots * top_k];
+        let mut h_proj_bytes = vec![0u8; n_slots * rank * 2];
+        let stream = self.gpu.stream();
+        stream.memcpy_dtoh(&df.top_ids, &mut ids)?;
+        stream.memcpy_dtoh(&df.top_vals, &mut vals)?;
+        stream.memcpy_dtoh(&df.h_proj, &mut h_proj_bytes)?;
+        let h_proj_u16: Vec<u16> = h_proj_bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
+        Ok(walk_selector_lattice_host(
+            anchor_tok,
+            &ids,
+            &vals,
+            &h_proj_u16,
+            &df.sel_pred_cb,
+            &df.sel_succ_cb,
+            n_slots,
+            top_k,
+            rank,
+            temperature,
+            rng,
+        ))
+    }
+
+    /// Runs GPU-side exact top-k/top-p/min-p coupled rejection sampling (124 B DtoH vs 12.93 MB).
+    pub(super) fn verify_dflash_stochastic_cuda(
+        &mut self,
+        draft_toks: &[u32],
+        draft_q_rows: &[[f32; 16]],
         sampling: &SamplingParams,
         rng: &mut u64,
-    ) -> Result<Dflash2StepResult> {
-        let Some(df) = self.dflash.as_ref() else {
-            bail!("step_dflash2 called without an attached DFlash-2 drafter");
-        };
+    ) -> Result<(Vec<u32>, usize)> {
+        let df = self.dflash.as_ref().expect("dflash present");
         let blk_size = df.cfg.block_size;
         let n_slots = df.cfg.num_draft_tokens();
         let top_k = df.cfg.selector_top_k;
         let vocab = self.cfg.vocab_size;
 
-        if self.ensure_slot_growth(0, blk_size).is_err() {
-            let logits = self.step(anchor_tok)?;
-            let next = sample_logits_host(&logits, sampling, rng);
-            return Ok(Dflash2StepResult {
-                emitted: vec![next],
-                accepted_drafts: 0,
-                proposed_drafts: 0,
-            });
+        let mut flat_q = Vec::with_capacity(n_slots * top_k);
+        for row in draft_q_rows {
+            flat_q.extend_from_slice(&row[..top_k]);
+        }
+        let mut rng_u = Vec::with_capacity(blk_size * 2);
+        for _ in 0..(blk_size * 2) {
+            rng_u.push(splitmix64_f32(rng));
+        }
+        let cand_ids_ptr = df.top_ids.device_ptr(self.gpu.stream()).0;
+        let stream = self.gpu.stream();
+        stream.memcpy_htod(
+            draft_toks,
+            &mut self.sample_draft_toks.slice_mut(0..n_slots),
+        )?;
+        stream.memcpy_htod(
+            &flat_q,
+            &mut self.sample_q_rows.slice_mut(0..n_slots * top_k),
+        )?;
+        stream.memcpy_htod(&rng_u, &mut self.sample_rng_u.slice_mut(0..blk_size * 2))?;
+
+        let mut sa = KernelArgs::default();
+        sa.arg(self.logits.device_ptr(stream).0)
+            .arg(cand_ids_ptr)
+            .arg(self.sample_draft_toks.device_ptr(stream).0)
+            .arg(self.sample_q_rows.device_ptr(stream).0)
+            .arg(self.sample_rng_u.device_ptr(stream).0)
+            .arg(self.sample_out_accept.device_ptr(stream).0)
+            .arg(self.sample_out_corr.device_ptr(stream).0)
+            .arg(self.sample_out_bonus.device_ptr(stream).0)
+            .arg(blk_size as u32)
+            .arg(n_slots as u32)
+            .arg(vocab as u32)
+            .arg(top_k as u32)
+            .arg(sampling.temperature)
+            .arg(sampling.top_k)
+            .arg(sampling.top_p)
+            .arg(sampling.min_p);
+        // SAFETY: matches `mg_sample_topkp_dflash_f32` in `stdlib/muse_glimmer.lam`.
+        unsafe {
+            sa.launch(
+                stream,
+                &self.kernels.sample_topkp_dflash,
+                lcfg((blk_size as u32, 1, 1), (256, 1, 1)),
+            )?;
         }
 
-        self.run_dflash_draft_gpu(anchor_tok)?;
-
-        let (draft_toks, draft_q_rows) = {
-            let df = self.dflash.as_ref().expect("checked");
-            let rank = df.cfg.selector_rank;
-            let mut ids = vec![0u32; n_slots * top_k];
-            let mut vals = vec![0.0_f32; n_slots * top_k];
-            let mut h_proj_bytes = vec![0u8; n_slots * rank * 2];
-            let stream = self.gpu.stream();
-            stream.memcpy_dtoh(&df.top_ids, &mut ids)?;
-            stream.memcpy_dtoh(&df.top_vals, &mut vals)?;
-            stream.memcpy_dtoh(&df.h_proj, &mut h_proj_bytes)?;
-            let h_proj_u16: Vec<u16> = h_proj_bytes
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| u16::from_le_bytes(*c))
-                .collect();
-            walk_selector_lattice_host(
-                anchor_tok,
-                &ids,
-                &vals,
-                &h_proj_u16,
-                &df.sel_pred_cb,
-                &df.sel_succ_cb,
-                n_slots,
-                top_k,
-                rank,
-                sampling.temperature,
-                rng,
-            )
-        };
-
-        let mut verify_toks = Vec::with_capacity(blk_size);
-        verify_toks.push(anchor_tok);
-        verify_toks.extend_from_slice(&draft_toks);
-        let pos0 = self.slots[0].pos;
-        let greedy = sampling.temperature <= 0.0;
-        self.forward_target_chunk(&verify_toks, pos0, true, true, greedy)?;
+        let mut acc_flags = vec![0u32; n_slots];
+        let mut corr_toks = vec![0u32; n_slots];
+        let mut bonus_tok = [0u32; 1];
+        stream.memcpy_dtoh(&self.sample_out_accept.slice(0..n_slots), &mut acc_flags)?;
+        stream.memcpy_dtoh(&self.sample_out_corr.slice(0..n_slots), &mut corr_toks)?;
+        stream.memcpy_dtoh(&self.sample_out_bonus.slice(0..1), &mut bonus_tok)?;
 
         let mut emitted = Vec::with_capacity(blk_size);
         let mut accepted = 0usize;
-
-        if greedy {
-            let mut gpu_argmax = vec![0u32; blk_size];
-            self.gpu
-                .stream()
-                .memcpy_dtoh(&self.argmax_ids.slice(0..blk_size), &mut gpu_argmax)?;
-            for (e, &cand) in draft_toks.iter().enumerate() {
-                let target_tok = gpu_argmax[e];
-                if target_tok == cand {
-                    emitted.push(cand);
-                    accepted += 1;
-                } else {
-                    emitted.push(target_tok);
-                    break;
-                }
-            }
-            if accepted == n_slots {
-                emitted.push(gpu_argmax[n_slots]);
-            }
-        } else {
-            // GPU-side exact top-k/top-p/min-p coupled rejection sampling (124 B DtoH vs 12.93 MB).
-            let mut flat_q = Vec::with_capacity(n_slots * top_k);
-            for row in &draft_q_rows {
-                flat_q.extend_from_slice(&row[..top_k]);
-            }
-            let mut rng_u = Vec::with_capacity(blk_size * 2);
-            for _ in 0..(blk_size * 2) {
-                rng_u.push(splitmix64_f32(rng));
-            }
-            let cand_ids_ptr = {
-                let df = self.dflash.as_ref().expect("checked");
-                df.top_ids.device_ptr(self.gpu.stream()).0
-            };
-            let stream = self.gpu.stream();
-            stream.memcpy_htod(
-                &draft_toks,
-                &mut self.sample_draft_toks.slice_mut(0..n_slots),
-            )?;
-            stream.memcpy_htod(
-                &flat_q,
-                &mut self.sample_q_rows.slice_mut(0..n_slots * top_k),
-            )?;
-            stream.memcpy_htod(&rng_u, &mut self.sample_rng_u.slice_mut(0..blk_size * 2))?;
-
-            let mut sa = KernelArgs::default();
-            sa.arg(self.logits.device_ptr(stream).0)
-                .arg(cand_ids_ptr)
-                .arg(self.sample_draft_toks.device_ptr(stream).0)
-                .arg(self.sample_q_rows.device_ptr(stream).0)
-                .arg(self.sample_rng_u.device_ptr(stream).0)
-                .arg(self.sample_out_accept.device_ptr(stream).0)
-                .arg(self.sample_out_corr.device_ptr(stream).0)
-                .arg(self.sample_out_bonus.device_ptr(stream).0)
-                .arg(blk_size as u32)
-                .arg(n_slots as u32)
-                .arg(vocab as u32)
-                .arg(top_k as u32)
-                .arg(sampling.temperature)
-                .arg(sampling.top_k)
-                .arg(sampling.top_p)
-                .arg(sampling.min_p);
-            // SAFETY: matches `mg_sample_topkp_dflash_f32` in `stdlib/muse_glimmer.lam`.
-            unsafe {
-                sa.launch(
-                    stream,
-                    &self.kernels.sample_topkp_dflash,
-                    lcfg((blk_size as u32, 1, 1), (256, 1, 1)),
-                )?;
-            }
-
-            let mut acc_flags = vec![0u32; n_slots];
-            let mut corr_toks = vec![0u32; n_slots];
-            let mut bonus_tok = [0u32; 1];
-            stream.memcpy_dtoh(&self.sample_out_accept.slice(0..n_slots), &mut acc_flags)?;
-            stream.memcpy_dtoh(&self.sample_out_corr.slice(0..n_slots), &mut corr_toks)?;
-            stream.memcpy_dtoh(&self.sample_out_bonus.slice(0..1), &mut bonus_tok)?;
-
-            for (e, &cand) in draft_toks.iter().enumerate() {
-                if acc_flags[e] != 0 {
-                    emitted.push(cand);
-                    accepted += 1;
-                } else {
-                    emitted.push(corr_toks[e]);
-                    break;
-                }
-            }
-            if accepted == n_slots {
-                emitted.push(bonus_tok[0]);
+        for (e, &cand) in draft_toks.iter().enumerate() {
+            if acc_flags[e] != 0 {
+                emitted.push(cand);
+                accepted += 1;
+            } else {
+                emitted.push(corr_toks[e]);
+                break;
             }
         }
-
-        let n_commit = accepted + 1;
-        self.commit_dflash_context(pos0, n_commit)?;
-        self.slots[0].pos += n_commit;
-        self.slots[0]
-            .live_tokens
-            .extend_from_slice(&verify_toks[..n_commit]);
-
-        Ok(Dflash2StepResult {
-            emitted,
-            accepted_drafts: accepted,
-            proposed_drafts: n_slots,
-        })
+        if accepted == n_slots {
+            emitted.push(bonus_tok[0]);
+        }
+        Ok((emitted, accepted))
     }
 
     #[expect(
         clippy::too_many_lines,
         reason = "commits packed target taps through DFlash-2 FC and 5 layer KV rings"
     )]
-    pub(super) fn commit_dflash_context(&mut self, pos0: usize, n_toks: usize) -> Result<()> {
+    pub(super) fn commit_dflash_context_cuda(&mut self, pos0: usize, n_toks: usize) -> Result<()> {
         let Some(df) = self.dflash.as_mut() else {
             return Ok(());
         };

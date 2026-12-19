@@ -4,30 +4,33 @@
 
 mod dflash;
 mod forward;
-mod kv_pool;
 mod launch;
 #[cfg(test)]
 mod tests;
 mod weights;
 
-use std::path::Path;
+use std::{path::Path, time::Instant};
 
-use anyhow::{Result, ensure};
+use anyhow::{Context as _, Result, ensure};
 use cudarc::driver::CudaSlice;
 pub use siphon::muse_glimmer::{Dflash2StepResult, MuseGlimmerKvMode};
 use siphon::{
-    MuseGlimmerConfig, MuseGlimmerVramBudget,
+    MuseGlimmerConfig, MuseGlimmerVramBudget, SamplingParams,
     muse_glimmer::{
         MG_DEFAULT_PREFILL_CHUNK, MG_MAX_ATTN_PART_SLOTS, MG_MAX_LOGIT_ROWS, MG_SWA_RING_EXTRA,
     },
+    vision::PreparedImage,
 };
 use siphon_kernels::{ModelKernelProfile, MuseGlimmerProfile};
 
 pub use crate::host_sampling::sample_logits_host;
 use crate::{
     gpu::{Cubins, Gpu},
-    kv_pool::SharedKvSpanPool,
+    kv_pool::SwaPrefixSnapshot,
     linear_weights::LayerKvCache as GenericLayerKvCache,
+    muse_glimmer_engine::{
+        DflashSpec, EncodedVisionBatch, MuseGlimmerBackend, MuseGlimmerEngine, TargetKvMode,
+    },
     muse_glimmer_vision::MuseGlimmerVisionCuda,
 };
 
@@ -62,19 +65,15 @@ pub(super) enum PrefillPrecision {
     W4a4,
 }
 
-/// Complete NVIDIA CUDA runtime for Meta Muse Glimmer 1.5 (+ optional DFlash-2 & 1M NVFP4 KV).
-pub struct MuseGlimmerCudaModel {
-    gpu: Gpu,
+/// NVIDIA CUDA GPU backend for Meta Muse Glimmer 1.5 (+ optional DFlash-2 & 1M NVFP4 KV).
+pub struct CudaMuseGlimmerBackend {
+    pub(super) gpu: Gpu,
     cfg: MuseGlimmerConfig,
     weights: TargetWeights,
     kernels: MgKernels,
     kv_mode: MuseGlimmerKvMode,
-    capacity: usize,
-    max_batch: usize,
     swa_ring_cap: usize,
     swa_slot_bytes: usize,
-    max_chunk: usize,
-    slots: SharedKvSpanPool,
     kv_caches: Vec<LayerKvCache>,
     embed_staging: Vec<u8>,
     residual: CudaSlice<u8>,
@@ -105,8 +104,11 @@ pub struct MuseGlimmerCudaModel {
     prefill_prec: PrefillPrecision,
     lm_head_w4a4: bool,
     dflash: Option<Dflash2CudaState>,
-    vision: Option<MuseGlimmerVisionCuda>,
+    pub(super) vision: Option<MuseGlimmerVisionCuda>,
 }
+
+/// Complete NVIDIA CUDA runtime for Meta Muse Glimmer 1.5 (+ optional DFlash-2 & 1M NVFP4 KV).
+pub type MuseGlimmerCudaModel = MuseGlimmerEngine<CudaMuseGlimmerBackend>;
 
 impl MuseGlimmerCudaModel {
     /// Creates a single-stream CUDA Muse Glimmer 1.5 engine with optional DFlash-2 drafter.
@@ -264,9 +266,7 @@ impl MuseGlimmerCudaModel {
             }
         };
 
-        let slots = SharedKvSpanPool::new(max_batch, cap);
-
-        let model = Self {
+        let backend = CudaMuseGlimmerBackend {
             embed_staging: vec![0u8; max_chunk * h * 2],
             residual: stream.alloc_zeros::<u8>(max_chunk * h * 2)?,
             normed: stream.alloc_zeros::<u8>(max_chunk * h * 2)?,
@@ -297,20 +297,17 @@ impl MuseGlimmerCudaModel {
             prefill_prec,
             lm_head_w4a4,
             gpu,
-            cfg,
+            cfg: cfg.clone(),
             weights,
             kernels,
             kv_mode,
-            capacity: cap,
-            max_batch,
             swa_ring_cap,
             swa_slot_bytes,
-            max_chunk,
-            slots,
             kv_caches,
             dflash,
             vision: None,
         };
+        let model = MuseGlimmerEngine::from_backend(backend, cfg, cap, max_batch, max_chunk);
         model.verify_vram_budget()?;
         Ok(model)
     }
@@ -318,19 +315,104 @@ impl MuseGlimmerCudaModel {
     /// Formal static VRAM budget for the current engine configuration.
     #[must_use]
     pub fn vram_budget(&self) -> MuseGlimmerVramBudget {
+        let b = self.backend();
         MuseGlimmerVramBudget::compute(
-            &self.cfg,
-            self.dflash.as_ref().map(|d| &d.cfg),
-            self.vision.as_ref().map(MuseGlimmerVisionCuda::config),
-            self.capacity,
-            self.max_batch,
-            self.kv_mode,
+            self.config(),
+            b.dflash.as_ref().map(|d| &d.cfg),
+            b.vision.as_ref().map(MuseGlimmerVisionCuda::config),
+            self.capacity(),
+            self.max_batch(),
+            self.kv_mode(),
         )
     }
 
     /// Exact sum of currently allocated persistent GPU device bytes across weights, KV, and scratch.
     #[must_use]
     pub fn actual_allocated_vram_bytes(&self) -> usize {
+        self.backend().actual_allocated_vram_bytes()
+    }
+
+    fn verify_vram_budget(&self) -> Result<()> {
+        let budget = self.vram_budget();
+        let b = self.backend();
+        let actual_target_w = b.weights.total_bytes;
+        let actual_df_w = b.dflash.as_ref().map_or(0, |d| d.total_bytes);
+        let actual_vis_w = b
+            .vision
+            .as_ref()
+            .map_or(0, |v| v.weight_vram_bytes() + v.dequant_scratch_bytes());
+        let actual_kv = b.actual_kv_vram_bytes();
+        let actual_target_s = b.actual_target_scratch_vram_bytes();
+        let actual_df_s = b
+            .dflash
+            .as_ref()
+            .map_or(0, Dflash2CudaState::scratch_vram_bytes);
+        let actual_total = b.actual_allocated_vram_bytes();
+
+        ensure!(
+            actual_target_w <= budget.target_weights_vram,
+            "target weights VRAM ({actual_target_w}) exceeded static budget ({})",
+            budget.target_weights_vram
+        );
+        ensure!(
+            actual_df_w <= budget.dflash_weights_vram,
+            "DFlash-2 weights VRAM ({actual_df_w}) exceeded static budget ({})",
+            budget.dflash_weights_vram
+        );
+        ensure!(
+            actual_vis_w <= budget.vision_weights_vram,
+            "vision weights VRAM ({actual_vis_w}) exceeded static budget ({})",
+            budget.vision_weights_vram
+        );
+        ensure!(
+            actual_kv <= budget.kv_cache_vram,
+            "KV cache VRAM ({actual_kv}) exceeded static budget ({})",
+            budget.kv_cache_vram
+        );
+        ensure!(
+            actual_target_s <= budget.target_scratch_vram,
+            "target scratch VRAM ({actual_target_s}) exceeded static budget ({})",
+            budget.target_scratch_vram
+        );
+        ensure!(
+            actual_df_s <= budget.dflash_scratch_vram,
+            "DFlash-2 scratch VRAM ({actual_df_s}) exceeded static budget ({})",
+            budget.dflash_scratch_vram
+        );
+        ensure!(
+            actual_total <= budget.allocated_idle_vram_bytes(),
+            "total allocated idle VRAM ({actual_total}) exceeded static budget ({})",
+            budget.allocated_idle_vram_bytes()
+        );
+
+        let gib = 1024.0 * 1024.0 * 1024.0;
+        eprintln!(
+            "[muse-glimmer-cuda] VRAM budget verified: actual_idle={:.3} GiB <= static_alloc={:.3} GiB | idle_bound={:.3} GiB | worst_case_4k_peak_bound={:.3} GiB",
+            actual_total as f64 / gib,
+            budget.allocated_idle_vram_bytes() as f64 / gib,
+            budget.idle_vram_bytes() as f64 / gib,
+            budget.worst_case_peak_vram_bytes() as f64 / gib,
+        );
+        Ok(())
+    }
+
+    /// Loads and attaches the Muse Glimmer 1.5 CUDA perception (vision) encoder from `model_dir`.
+    pub fn attach_vision(&mut self, model_dir: impl AsRef<Path>) -> Result<()> {
+        let vis = MuseGlimmerVisionCuda::load(&self.backend().gpu, model_dir.as_ref())?;
+        self.backend_mut().vision = Some(vis);
+        self.verify_vram_budget()?;
+        Ok(())
+    }
+
+    /// Whether the Muse Glimmer 1.5 vision encoder is attached.
+    #[must_use]
+    pub const fn has_vision(&self) -> bool {
+        self.backend().vision.is_some()
+    }
+}
+
+impl CudaMuseGlimmerBackend {
+    fn actual_allocated_vram_bytes(&self) -> usize {
         self.weights.total_bytes
             + self.dflash.as_ref().map_or(0, |d| d.total_bytes)
             + self
@@ -382,126 +464,226 @@ impl MuseGlimmerCudaModel {
             + self.batch_pos_ids.len() * 4
             + self.batch_slot_offsets.len() * 4
     }
+}
 
-    fn verify_vram_budget(&self) -> Result<()> {
-        let budget = self.vram_budget();
-        let actual_target_w = self.weights.total_bytes;
-        let actual_df_w = self.dflash.as_ref().map_or(0, |d| d.total_bytes);
-        let actual_vis_w = self
-            .vision
-            .as_ref()
-            .map_or(0, |v| v.weight_vram_bytes() + v.dequant_scratch_bytes());
-        let actual_kv = self.actual_kv_vram_bytes();
-        let actual_target_s = self.actual_target_scratch_vram_bytes();
-        let actual_df_s = self
-            .dflash
-            .as_ref()
-            .map_or(0, Dflash2CudaState::scratch_vram_bytes);
-        let actual_total = self.actual_allocated_vram_bytes();
+impl MuseGlimmerBackend for CudaMuseGlimmerBackend {
+    type VisionSpan = CudaSlice<u8>;
 
-        ensure!(
-            actual_target_w <= budget.target_weights_vram,
-            "target weights VRAM ({actual_target_w}) exceeded static budget ({})",
-            budget.target_weights_vram
-        );
-        ensure!(
-            actual_df_w <= budget.dflash_weights_vram,
-            "DFlash-2 weights VRAM ({actual_df_w}) exceeded static budget ({})",
-            budget.dflash_weights_vram
-        );
-        ensure!(
-            actual_vis_w <= budget.vision_weights_vram,
-            "vision weights VRAM ({actual_vis_w}) exceeded static budget ({})",
-            budget.vision_weights_vram
-        );
-        ensure!(
-            actual_kv <= budget.kv_cache_vram,
-            "KV cache VRAM ({actual_kv}) exceeded static budget ({})",
-            budget.kv_cache_vram
-        );
-        ensure!(
-            actual_target_s <= budget.target_scratch_vram,
-            "target scratch VRAM ({actual_target_s}) exceeded static budget ({})",
-            budget.target_scratch_vram
-        );
-        ensure!(
-            actual_df_s <= budget.dflash_scratch_vram,
-            "DFlash-2 scratch VRAM ({actual_df_s}) exceeded static budget ({})",
-            budget.dflash_scratch_vram
-        );
-        ensure!(
-            actual_total <= budget.allocated_idle_vram_bytes(),
-            "total allocated idle VRAM ({actual_total}) exceeded static budget ({})",
-            budget.allocated_idle_vram_bytes()
-        );
-
-        let gib = 1024.0 * 1024.0 * 1024.0;
-        eprintln!(
-            "[muse-glimmer-cuda] VRAM budget verified: actual_idle={:.3} GiB <= static_alloc={:.3} GiB | idle_bound={:.3} GiB | worst_case_4k_peak_bound={:.3} GiB",
-            actual_total as f64 / gib,
-            budget.allocated_idle_vram_bytes() as f64 / gib,
-            budget.idle_vram_bytes() as f64 / gib,
-            budget.worst_case_peak_vram_bytes() as f64 / gib,
-        );
-        Ok(())
+    fn backend_name(&self) -> &'static str {
+        "muse_glimmer"
     }
 
-    /// GPU marketing name.
-    #[must_use]
-    pub fn device_name(&self) -> String {
+    fn device_name(&self) -> String {
         self.gpu
             .context()
             .name()
             .unwrap_or_else(|_| "CUDA GPU".to_owned())
     }
 
-    /// Model configuration.
-    #[must_use]
-    pub const fn config(&self) -> &MuseGlimmerConfig {
-        &self.cfg
-    }
-
-    /// Global KV mode.
-    #[must_use]
-    pub const fn kv_mode(&self) -> MuseGlimmerKvMode {
+    fn kv_mode(&self) -> MuseGlimmerKvMode {
         self.kv_mode
     }
 
-    /// Target + optional drafter weight bytes.
-    #[must_use]
-    pub fn total_weight_bytes(&self) -> usize {
+    fn total_weight_bytes(&self) -> usize {
         self.weights.total_bytes + self.dflash.as_ref().map_or(0, |d| d.total_bytes)
     }
 
-    /// Whether a DFlash-2 speculative drafter is attached.
-    #[must_use]
-    pub const fn has_dflash(&self) -> bool {
-        self.dflash.is_some()
+    fn max_batch_limit(&self) -> usize {
+        MAX_MG_LOGIT_ROWS
     }
 
-    /// Loads and attaches the Muse Glimmer 1.5 CUDA perception (vision) encoder from `model_dir`.
-    pub fn attach_vision(&mut self, model_dir: impl AsRef<Path>) -> Result<()> {
-        let vis = MuseGlimmerVisionCuda::load(&self.gpu, model_dir.as_ref())?;
-        self.vision = Some(vis);
-        self.verify_vram_budget()?;
+    fn vocab_size(&self) -> usize {
+        self.cfg.vocab_size
+    }
+
+    fn dflash_spec(&self) -> Option<DflashSpec> {
+        self.dflash.as_ref().map(|df| DflashSpec {
+            block_size: df.cfg.block_size,
+            num_draft_tokens: df.cfg.num_draft_tokens(),
+            selector_top_k: df.cfg.selector_top_k,
+        })
+    }
+
+    fn set_dflash_ctx_len(&mut self, ctx_len: usize) {
+        if let Some(df) = self.dflash.as_mut() {
+            df.ctx_len = ctx_len;
+        }
+    }
+
+    fn encode_vision_images(
+        &mut self,
+        images: &[(usize, &PreparedImage)],
+        cached_tokens: usize,
+    ) -> Result<EncodedVisionBatch<Self::VisionSpan>> {
+        if images.is_empty() {
+            return Ok(EncodedVisionBatch::default());
+        }
+        let need_any = images
+            .iter()
+            .any(|(off, img)| off.saturating_add(img.tokens()) > cached_tokens);
+        let mut vision_cached = 0usize;
+        for &(off, img) in images {
+            if off.saturating_add(img.tokens()) <= cached_tokens {
+                vision_cached += 1;
+            }
+        }
+        let mut spans = Vec::new();
+        let mut vision_seconds = 0.0_f64;
+        if need_any {
+            let t_vis = Instant::now();
+            let vis = self.vision.as_mut().context(
+                "prompt contains images, but Muse Glimmer vision encoder is not loaded (start with --vision)",
+            )?;
+            for &(off, img) in images {
+                let n_vis = img.tokens();
+                if off.saturating_add(n_vis) > cached_tokens {
+                    let emb = vis.encode_prepared_image_bf16(img)?;
+                    spans.push((off, emb, n_vis));
+                }
+            }
+            vision_seconds = t_vis.elapsed().as_secs_f64();
+        }
+        Ok(EncodedVisionBatch {
+            spans,
+            vision_seconds,
+            vision_cached,
+        })
+    }
+
+    fn after_vision_prefill(&mut self) {
+        let _ = self.gpu.trim_mem_pool();
+    }
+
+    fn forward_target_chunk(
+        &mut self,
+        tokens: &[u32],
+        kv_mode: TargetKvMode<'_>,
+        compute_logits: bool,
+        all_rows_logits: bool,
+        run_argmax: bool,
+        vision_spans: &[(usize, &Self::VisionSpan, usize)],
+    ) -> Result<()> {
+        self.forward_target_chunk_with_vision(
+            tokens,
+            kv_mode,
+            compute_logits,
+            all_rows_logits,
+            run_argmax,
+            vision_spans,
+        )
+    }
+
+    fn read_logits(&self, rows: usize) -> Result<Vec<f32>> {
+        let v = self.cfg.vocab_size;
+        let mut host = vec![0.0_f32; rows * v];
+        self.gpu
+            .stream()
+            .memcpy_dtoh(&self.logits.slice(0..rows * v), &mut host)?;
+        Ok(host)
+    }
+
+    fn read_argmax(&self, rows: usize) -> Result<Vec<u32>> {
+        let mut ids = vec![0u32; rows];
+        self.gpu
+            .stream()
+            .memcpy_dtoh(&self.argmax_ids.slice(0..rows), &mut ids)?;
+        Ok(ids)
+    }
+
+    fn read_argmax_one(&self) -> Result<u32> {
+        let mut out = [0u32; 1];
+        self.gpu
+            .stream()
+            .memcpy_dtoh(&self.argmax_ids.slice(0..1), &mut out)?;
+        Ok(out[0])
+    }
+
+    fn swa_snapshot_layout(&self, slot: usize) -> (usize, usize, Vec<usize>) {
+        let swa_layers = self
+            .kv_caches
+            .iter()
+            .filter(|c| matches!(c, LayerKvCache::SwaBf16 { .. }))
+            .count();
+        let df_bytes: Vec<usize> = if slot == 0 {
+            self.dflash
+                .as_ref()
+                .map_or_else(Vec::new, |d| d.kv_k.iter().map(CudaSlice::len).collect())
+        } else {
+            Vec::new()
+        };
+        (swa_layers, self.swa_slot_bytes, df_bytes)
+    }
+
+    fn copy_swa_snapshot_to_host(&self, slot: usize, snap: &mut SwaPrefixSnapshot) -> Result<()> {
+        let stream = self.gpu.stream();
+        let swa_off = slot * self.swa_slot_bytes;
+        let swa_end = swa_off + self.swa_slot_bytes;
+        let mut s_idx = 0usize;
+        for cache in &self.kv_caches {
+            if let LayerKvCache::SwaBf16 { k, v } = cache {
+                stream.memcpy_dtoh(&k.slice(swa_off..swa_end), &mut snap.swa_k[s_idx])?;
+                stream.memcpy_dtoh(&v.slice(swa_off..swa_end), &mut snap.swa_v[s_idx])?;
+                s_idx += 1;
+            }
+        }
+        if slot == 0
+            && let Some(df) = self.dflash.as_ref()
+        {
+            for (i, (k, v)) in df.kv_k.iter().zip(df.kv_v.iter()).enumerate() {
+                stream.memcpy_dtoh(k, &mut snap.dflash_k[i])?;
+                stream.memcpy_dtoh(v, &mut snap.dflash_v[i])?;
+            }
+        }
         Ok(())
     }
 
-    /// Whether the Muse Glimmer 1.5 vision encoder is attached.
-    #[must_use]
-    pub const fn has_vision(&self) -> bool {
-        self.vision.is_some()
+    fn restore_swa_snapshot_from_host(
+        &mut self,
+        slot: usize,
+        snap: &SwaPrefixSnapshot,
+    ) -> Result<()> {
+        let stream = self.gpu.stream();
+        let swa_off = slot * self.swa_slot_bytes;
+        let swa_end = swa_off + self.swa_slot_bytes;
+        let mut s_idx = 0usize;
+        for cache in &mut self.kv_caches {
+            if let LayerKvCache::SwaBf16 { k, v } = cache {
+                stream.memcpy_htod(&snap.swa_k[s_idx], &mut k.slice_mut(swa_off..swa_end))?;
+                stream.memcpy_htod(&snap.swa_v[s_idx], &mut v.slice_mut(swa_off..swa_end))?;
+                s_idx += 1;
+            }
+        }
+        if slot == 0
+            && let Some(df) = self.dflash.as_mut()
+        {
+            for (i, (k, v)) in df.kv_k.iter_mut().zip(df.kv_v.iter_mut()).enumerate() {
+                stream.memcpy_htod(&snap.dflash_k[i], k)?;
+                stream.memcpy_htod(&snap.dflash_v[i], v)?;
+            }
+        }
+        Ok(())
     }
 
-    /// Maximum concurrent request slots allocated on this engine.
-    #[must_use]
-    pub const fn max_batch(&self) -> usize {
-        self.max_batch
+    fn commit_dflash_context(&mut self, pos0: usize, n_toks: usize) -> Result<()> {
+        self.commit_dflash_context_cuda(pos0, n_toks)
     }
 
-    /// Aggregate global KV token capacity shared across all slots.
-    #[must_use]
-    pub const fn capacity(&self) -> usize {
-        self.capacity
+    fn draft_dflash_block(
+        &mut self,
+        anchor_tok: u32,
+        temperature: f32,
+        rng: &mut u64,
+    ) -> Result<(Vec<u32>, Vec<[f32; 16]>)> {
+        self.draft_dflash_block_cuda(anchor_tok, temperature, rng)
+    }
+
+    fn verify_dflash_stochastic(
+        &mut self,
+        draft_toks: &[u32],
+        draft_q_rows: &[[f32; 16]],
+        sampling: &SamplingParams,
+        rng: &mut u64,
+    ) -> Result<(Vec<u32>, usize)> {
+        self.verify_dflash_stochastic_cuda(draft_toks, draft_q_rows, sampling, rng)
     }
 }

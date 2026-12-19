@@ -130,7 +130,7 @@ impl MuseGlimmerBenchModel for MuseGlimmerMetalModel {
     }
 
     fn step_last(&mut self, token: u32) -> Result<Vec<f32>> {
-        Ok(self.step(token)?.to_vec())
+        self.step(token)
     }
 
     fn step_greedy(&mut self, token: u32) -> Result<u32> {

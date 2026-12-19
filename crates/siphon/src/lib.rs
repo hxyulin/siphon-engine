@@ -23,6 +23,7 @@
 //! ```
 
 pub mod arch;
+pub mod arch_spec;
 mod checkpoint;
 mod config;
 mod format;
@@ -43,6 +44,10 @@ pub mod vision;
 pub use arch::{
     GenericConfig, ModelArch, ModelCapabilities, ModelConfig, detect_model_arch,
     detect_model_arch_str,
+};
+pub use arch_spec::{
+    DecoderArchSpec, EmbedSpec, FfnSpec, KvCacheEncSpec, LayerSpec, LmHeadSpec, MixerSpec,
+    MoeActivation, NormKind, NormSpec, PosEncSpec, QkNormSpec, SparseAttnKind, SpeculatorSpec,
 };
 pub use checkpoint::{Checkpoint, MmapSlice, TensorEntry};
 pub use config::{LoopConfig, TextConfig};

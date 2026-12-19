@@ -12,9 +12,10 @@
 use anyhow::{Context as _, ensure};
 use laminar_core::dsl::{
     EpilogueOp, KernelBuilder, KernelProgram, MISTRAL5_KERNEL_NAMES, MUSE_GLIMMER_KERNEL_NAMES,
-    STDLIB_CUDA_MODULES, TargetArch, embedded_program, emit_metal_bundle, mistral5_suite_programs,
-    muse_glimmer_suite_programs,
+    QuantEncoding, STDLIB_CUDA_MODULES, TargetArch, embedded_program, emit_metal_bundle,
+    mistral5_suite_programs, muse_glimmer_suite_programs,
 };
+use siphon::{DecoderArchSpec, KvCacheEncSpec, MixerSpec};
 
 use crate::{
     profile::{GenericDenseProfile, Inkling2Profile, ModelKernelProfile, Qwen4ExpertKind},
@@ -483,6 +484,143 @@ pub fn plan_units(
         EngineBackend::Vulkan => plan_portable_units(profile, arch, "vulkan"),
         EngineBackend::Cpu => plan_portable_units(profile, arch, "cpu"),
     }
+}
+
+/// Validates a composable [`DecoderArchSpec`] and plans the minimal [`KernelUnit`] suite
+/// required for `target`.
+pub fn plan_units_for_arch_spec(
+    target: &EngineTarget,
+    spec: &DecoderArchSpec,
+) -> anyhow::Result<Vec<KernelUnit>> {
+    let profile = ModelKernelProfile::from_arch_spec(spec)?;
+    plan_units(target, &profile)
+}
+
+/// Synthesizes declarative [`KernelProgram`]s directly from a [`DecoderArchSpec`], including
+/// distinct attention decode variants when a hybrid architecture mixes different KV cache
+/// encodings or head geometries across layers.
+#[expect(
+    clippy::too_many_lines,
+    reason = "maps DecoderArchSpec variants onto declarative Laminar kernel programs"
+)]
+pub fn synthesize_arch_spec_programs(
+    spec: &DecoderArchSpec,
+    arch: TargetArch,
+    weight_enc: QuantEncoding,
+) -> anyhow::Result<Vec<KernelProgram>> {
+    spec.validate()?;
+    let profile = ModelKernelProfile::from_arch_spec(spec)?;
+    let mut base = match profile {
+        ModelKernelProfile::GenericDense(mut g) => {
+            g.weight_enc = weight_enc;
+            g
+        }
+        ModelKernelProfile::MuseGlimmer(mg) => GenericDenseProfile {
+            arch_tag: "muse_glimmer".to_owned(),
+            hidden_size: mg.hidden_size,
+            intermediate_size: mg.intermediate_size,
+            head_dim: 128,
+            num_q_heads: 32,
+            num_kv_heads: 2,
+            rms_norm_eps: mg.rms_norm_eps,
+            one_plus_weight: true,
+            rope_theta: 500_000.0,
+            weight_enc,
+            kv_enc: QuantEncoding::Nvfp4,
+        },
+        ModelKernelProfile::Qwen4(q4) => GenericDenseProfile {
+            arch_tag: "qwen4".to_owned(),
+            hidden_size: q4.hidden_size,
+            intermediate_size: q4.intermediate_size,
+            head_dim: q4.head_dim,
+            num_q_heads: q4.num_q_heads,
+            num_kv_heads: q4.num_kv_heads,
+            rms_norm_eps: q4.rms_norm_eps,
+            one_plus_weight: true,
+            rope_theta: 10_000_000.0,
+            weight_enc,
+            kv_enc: QuantEncoding::Fp8E4m3,
+        },
+        ModelKernelProfile::Inkling2(ink) => GenericDenseProfile {
+            arch_tag: "inkling2".to_owned(),
+            hidden_size: ink.hidden_size,
+            intermediate_size: ink.intermediate_size,
+            head_dim: ink.head_dim,
+            num_q_heads: ink.num_q_heads,
+            num_kv_heads: ink.num_kv_heads,
+            rms_norm_eps: ink.rms_norm_eps,
+            one_plus_weight: false,
+            rope_theta: 10_000.0,
+            weight_enc,
+            kv_enc: QuantEncoding::Fp8E4m3,
+        },
+        ModelKernelProfile::Mistral5(m5) => GenericDenseProfile {
+            arch_tag: "mistral5".to_owned(),
+            hidden_size: m5.dim,
+            intermediate_size: m5.dim * 4,
+            head_dim: 256,
+            num_q_heads: 16,
+            num_kv_heads: 1,
+            rms_norm_eps: m5.rms_norm_eps,
+            one_plus_weight: false,
+            rope_theta: 1_000_000.0,
+            weight_enc,
+            kv_enc: QuantEncoding::Fp8E4m3,
+        },
+        ModelKernelProfile::All => default_portable_dense(),
+    };
+
+    // Align base KV encoding with the first attention layer if present.
+    let mut distinct_attn: Vec<(usize, usize, usize, QuantEncoding)> = Vec::new();
+    for layer in &spec.layers {
+        if let MixerSpec::GqaAttn {
+            n_q,
+            n_kv,
+            head_dim,
+            kv_enc,
+            ..
+        }
+        | MixerSpec::SparseAttn {
+            n_q,
+            n_kv,
+            head_dim,
+            kv_enc,
+            ..
+        } = &layer.mixer
+        {
+            let enc = match kv_enc {
+                KvCacheEncSpec::Bf16 => QuantEncoding::F16,
+                KvCacheEncSpec::Fp8E4m3 => QuantEncoding::Fp8E4m3,
+                KvCacheEncSpec::Nvfp4 => QuantEncoding::Nvfp4,
+            };
+            let key = (*head_dim, *n_q, *n_kv, enc);
+            if !distinct_attn.contains(&key) {
+                distinct_attn.push(key);
+            }
+        }
+    }
+    if let Some(&(head_dim, n_q, n_kv, kv_enc)) = distinct_attn.first() {
+        base.head_dim = head_dim;
+        base.num_q_heads = n_q;
+        base.num_kv_heads = n_kv;
+        base.kv_enc = kv_enc;
+    }
+
+    let mut programs = synthesize_generic_dense_programs(&base, arch)?;
+    for &(head_dim, n_q, n_kv, kv_enc) in distinct_attn.iter().skip(1) {
+        let suffix = format!("{}_d{head_dim}_q{n_q}kv{n_kv}_{kv_enc}", base.arch_tag);
+        let extra_attn = KernelBuilder::attention_decode(
+            format!("{suffix}_attn_decode"),
+            head_dim,
+            n_q,
+            n_kv,
+            kv_enc,
+        )
+        .adapt_for(arch)
+        .build();
+        programs.push(extra_attn);
+    }
+    Ok(programs)
 }
 
 fn resolve_programs(names: &[&str]) -> anyhow::Result<Vec<KernelProgram>> {

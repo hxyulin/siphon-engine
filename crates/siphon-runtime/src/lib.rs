@@ -45,6 +45,7 @@ pub mod kv_pool;
 pub mod linear_weights;
 pub mod mistral5_pack;
 pub mod mistral5_types;
+pub mod muse_glimmer_engine;
 pub mod nvfp4_host;
 
 #[cfg(target_os = "macos")]

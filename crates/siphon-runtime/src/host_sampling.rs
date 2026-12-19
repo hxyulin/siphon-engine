@@ -292,6 +292,111 @@ pub fn walk_selector_lattice_host(
     (toks, qs)
 }
 
+/// Walks a precomputed DFlash-2 `[n_slots, top_k, top_k]` transition lattice to emit `n_slots`
+/// draft tokens and their realized top-K proposal distributions `q_rows[e][0..top_k]`.
+#[must_use]
+pub fn walk_selector_lattice(
+    cand_ids: &[u32],
+    scores: &[f32],
+    n_slots: usize,
+    top_k: usize,
+    temperature: f32,
+    rng: &mut u64,
+) -> (Vec<u32>, Vec<[f32; 16]>) {
+    let mut toks = Vec::with_capacity(n_slots);
+    let mut qs = Vec::with_capacity(n_slots);
+    let mut prev_idx = 0usize;
+
+    for e in 0..n_slots {
+        let p_row = if e == 0 { 0 } else { prev_idx };
+        let base = (e * top_k + p_row) * top_k;
+        let row = &scores[base..base + top_k];
+        let (chosen_c, q_row) = select_lattice_row(row, top_k, temperature, rng);
+        toks.push(cand_ids[e * top_k + chosen_c]);
+        qs.push(q_row);
+        prev_idx = chosen_c;
+    }
+    (toks, qs)
+}
+
+/// Samples a correction token from `norm(max(0, target_probs - q_row))` over the sparse top-K
+/// proposal support `cand_ids`.
+#[must_use]
+pub fn sample_residual(
+    target_probs: &[f32],
+    cand_ids: &[u32],
+    q_row: &[f32; 16],
+    rng: &mut u64,
+) -> u32 {
+    let mut res = target_probs.to_vec();
+    for (&cid, &q) in cand_ids.iter().zip(q_row.iter()) {
+        if let Some(p) = res.get_mut(cid as usize) {
+            *p = (*p - q).max(0.0);
+        }
+    }
+    let sum: f32 = res.iter().sum();
+    if sum <= 1e-12 {
+        return argmax_f32(target_probs);
+    }
+    let target = splitmix64_f32(rng) * sum;
+    let mut acc = 0.0_f32;
+    for (i, &p) in res.iter().enumerate() {
+        acc += p;
+        if target < acc {
+            return i as u32;
+        }
+    }
+    (res.len() - 1) as u32
+}
+
+/// Host-side exact lossless DFlash-2 speculative rejection sampling over target `logits`
+/// (`[(n_slots + 1) * vocab]`) and candidate IDs (`[n_slots * top_k]`).
+/// Returns `(emitted_tokens, accepted_drafts)`.
+#[must_use]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "host DFlash-2 coupled rejection sampling needs logits, candidates, drafts, proposals, dims, and RNG"
+)]
+pub fn verify_dflash_stochastic_host(
+    target_logits: &[f32],
+    cand_ids: &[u32],
+    draft_toks: &[u32],
+    draft_q_rows: &[[f32; 16]],
+    vocab: usize,
+    top_k: usize,
+    sampling: &SamplingParams,
+    rng: &mut u64,
+) -> (Vec<u32>, usize) {
+    let n_slots = draft_toks.len();
+    let mut emitted = Vec::with_capacity(n_slots + 1);
+    let mut accepted = 0usize;
+
+    for (e, &cand) in draft_toks.iter().enumerate() {
+        let row_logits = &target_logits[e * vocab..(e + 1) * vocab];
+        let target_probs = softmax_with_sampling(row_logits, sampling);
+        let cand_ids_e = &cand_ids[e * top_k..(e + 1) * top_k];
+        let q_row = &draft_q_rows[e];
+        let c_pos = cand_ids_e.iter().position(|&id| id == cand).unwrap_or(0);
+        let p_cand = target_probs[cand as usize];
+        let q_cand = q_row[c_pos];
+        let u = splitmix64_f32(rng);
+        if q_cand > 0.0 && u * q_cand <= p_cand {
+            emitted.push(cand);
+            accepted += 1;
+        } else {
+            let corr = sample_residual(&target_probs, cand_ids_e, q_row, rng);
+            emitted.push(corr);
+            break;
+        }
+    }
+    if accepted == n_slots {
+        let bonus_logits = &target_logits[n_slots * vocab..(n_slots + 1) * vocab];
+        let bonus = sample_logits_host(bonus_logits, sampling, rng);
+        emitted.push(bonus);
+    }
+    (emitted, accepted)
+}
+
 #[inline]
 fn xorshift64star_f64(rng: &mut u64) -> f64 {
     let mut x = if *rng == 0 {

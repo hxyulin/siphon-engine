@@ -10,6 +10,7 @@ use anyhow::{Context as _, bail};
 use laminar_core::dsl::QuantEncoding;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use siphon::{DecoderArchSpec, FfnSpec, KvCacheEncSpec, MixerSpec, NormKind, PosEncSpec};
 
 /// Environment variable selecting a subset of AOT kernel bundles during `cargo build`.
 pub const ENV_KERNEL_PROFILE: &str = "SIPHON_KERNEL_PROFILE";
@@ -394,6 +395,143 @@ impl ModelKernelProfile {
             weight_enc,
             kv_enc: QuantEncoding::Fp8E4m3,
         }))
+    }
+
+    /// Derives a specialized [`ModelKernelProfile`] directly from a composable [`DecoderArchSpec`].
+    #[expect(
+        clippy::too_many_lines,
+        reason = "maps all supported specialized and generic DecoderArchSpec variants"
+    )]
+    pub fn from_arch_spec(spec: &DecoderArchSpec) -> anyhow::Result<Self> {
+        spec.validate()?;
+
+        let first_moe = spec.layers.iter().find_map(|l| match &l.ffn {
+            Some(FfnSpec::Moe {
+                num_experts,
+                top_k,
+                expert_intermediate_size,
+                ..
+            }) => Some((*num_experts, *top_k, *expert_intermediate_size)),
+            _ => None,
+        });
+        let first_dense_inter = spec.layers.iter().find_map(|l| match &l.ffn {
+            Some(
+                FfnSpec::DenseSwiGlu { intermediate_size }
+                | FfnSpec::DenseRelu2 {
+                    intermediate_size, ..
+                },
+            ) => Some(*intermediate_size),
+            _ => None,
+        });
+        let first_attn = spec.layers.iter().find_map(|l| match &l.mixer {
+            MixerSpec::GqaAttn {
+                n_q,
+                n_kv,
+                head_dim,
+                pos_enc,
+                kv_enc,
+                ..
+            }
+            | MixerSpec::SparseAttn {
+                n_q,
+                n_kv,
+                head_dim,
+                pos_enc,
+                kv_enc,
+                ..
+            } => Some((*n_q, *n_kv, *head_dim, pos_enc.clone(), *kv_enc)),
+            _ => None,
+        });
+
+        match spec.arch_name.as_str() {
+            "muse_glimmer" => Ok(Self::MuseGlimmer(MuseGlimmerProfile {
+                hidden_size: spec.hidden,
+                intermediate_size: first_dense_inter.unwrap_or(spec.hidden * 3),
+                n_layers: spec.layers.len(),
+                rms_norm_eps: spec.final_norm.eps,
+            })),
+            "mistral5" => {
+                let (num_experts, top_k, _) = first_moe.unwrap_or((512, 12, 512));
+                Ok(Self::Mistral5(Mistral5Profile {
+                    dim: spec.hidden,
+                    num_experts,
+                    top_k,
+                    n_layers: spec.layers.len(),
+                    rms_norm_eps: spec.final_norm.eps,
+                }))
+            }
+            "qwen4_moe" => {
+                let (num_experts, top_k, intermediate_size) = first_moe.unwrap_or((256, 8, 512));
+                let (num_q_heads, num_kv_heads, head_dim, _, _) =
+                    first_attn.unwrap_or((16, 2, 256, PosEncSpec::None, KvCacheEncSpec::Fp8E4m3));
+                Ok(Self::Qwen4(Qwen4Profile {
+                    hidden_size: spec.hidden,
+                    intermediate_size,
+                    num_experts,
+                    top_k,
+                    head_dim,
+                    num_q_heads,
+                    num_kv_heads,
+                    rms_norm_eps: spec.final_norm.eps,
+                    has_vision: false,
+                    expert_kind: Qwen4ExpertKind::All,
+                }))
+            }
+            "inkling2" => {
+                let (num_experts, top_k, intermediate_size) = first_moe.unwrap_or((128, 8, 512));
+                let (num_q_heads, num_kv_heads, head_dim, _, _) =
+                    first_attn.unwrap_or((18, 2, 128, PosEncSpec::None, KvCacheEncSpec::Fp8E4m3));
+                Ok(Self::Inkling2(Inkling2Profile {
+                    hidden_size: spec.hidden,
+                    intermediate_size,
+                    num_experts,
+                    top_k,
+                    head_dim,
+                    num_q_heads,
+                    num_kv_heads,
+                    rms_norm_eps: spec.final_norm.eps,
+                }))
+            }
+            other => {
+                let (num_q_heads, num_kv_heads, head_dim, pos_enc, kv_enc) =
+                    first_attn.ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "generic DecoderArchSpec `{other}` requires at least one attention layer"
+                        )
+                    })?;
+                let intermediate_size = first_dense_inter
+                    .or_else(|| first_moe.map(|(_, _, inter)| inter))
+                    .unwrap_or(spec.hidden * 3);
+                let rope_theta = match pos_enc {
+                    PosEncSpec::Rope { theta, .. } | PosEncSpec::MRope { theta, .. } => {
+                        theta as f32
+                    }
+                    PosEncSpec::None | PosEncSpec::RelativeBias { .. } => 500_000.0,
+                };
+                let kv_enc = match kv_enc {
+                    KvCacheEncSpec::Bf16 => QuantEncoding::F16,
+                    KvCacheEncSpec::Fp8E4m3 => QuantEncoding::Fp8E4m3,
+                    KvCacheEncSpec::Nvfp4 => QuantEncoding::Nvfp4,
+                };
+                let one_plus_weight = matches!(
+                    spec.final_norm.kind,
+                    NormKind::OnePlusW | NormKind::Centered
+                );
+                Ok(Self::GenericDense(GenericDenseProfile {
+                    arch_tag: sanitize_tag(other),
+                    hidden_size: spec.hidden,
+                    intermediate_size,
+                    head_dim,
+                    num_q_heads,
+                    num_kv_heads,
+                    rms_norm_eps: spec.final_norm.eps,
+                    one_plus_weight,
+                    rope_theta,
+                    weight_enc: QuantEncoding::Int4G64,
+                    kv_enc,
+                }))
+            }
+        }
     }
 
     /// Concise human-readable profile identifier used in logs and cache directories.

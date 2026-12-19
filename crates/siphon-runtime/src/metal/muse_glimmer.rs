@@ -4,27 +4,26 @@
 
 use std::{path::Path, time::Instant};
 
-use anyhow::{Context as _, Result, bail, ensure};
-use safetensors::Dtype;
+use anyhow::Result;
 pub use siphon::muse_glimmer::{Dflash2StepResult, MuseGlimmerKvMode};
 use siphon::{
-    BatchMedia, BatchModel, BatchPrefillResult, Checkpoint, MuseGlimmerConfig,
-    MuseGlimmerDflashConfig, SamplingParams, SpecStepOutput,
+    Checkpoint, MuseGlimmerConfig, MuseGlimmerDflashConfig, SamplingParams,
     muse_glimmer::{MG_MAX_ATTN_PART_SLOTS, MG_MAX_LOGIT_ROWS, MG_SWA_RING_EXTRA},
 };
 use siphon_kernels::emit_muse_glimmer_metal_source;
 
 use super::device::{MetalBuffer, MetalCmdEncoder, MetalDevice, MetalLibrary, MetalPipeline};
-use super::mistral5::sample_logits;
-pub(crate) use crate::host_sampling::{argmax_f32, softmax_with_sampling, splitmix64_f32};
 use crate::{
-    kv_pool::{PrefixReusePlan, SharedKvSpanPool, plan_snapshot_cuts},
+    host_sampling::{verify_dflash_stochastic_host, walk_selector_lattice},
+    kv_pool::SwaPrefixSnapshot,
     linear_weights::{
         DflashConvWeights as GenericDflashConvWeights,
         DflashLayerWeights as GenericDflashLayerWeights, DflashLinear as GenericDflashLinear,
         LayerKvCache as GenericLayerKvCache, Nvfp4Linear as GenericNvfp4Linear,
         TargetLayerWeights as GenericTargetLayerWeights,
     },
+    muse_glimmer_engine::{DflashSpec, MuseGlimmerBackend, MuseGlimmerEngine, TargetKvMode},
+    nvfp4_host::{parse_bf16_bytes, parse_nvfp4_slices},
 };
 
 type Nvfp4Linear = GenericNvfp4Linear<MetalBuffer>;
@@ -405,12 +404,6 @@ impl Dflash2State {
     }
 }
 
-#[derive(Clone, Copy)]
-enum ForwardKvMode<'a> {
-    SingleSlot { slot: usize, pos0: usize },
-    BatchedSlots { slots: &'a [usize] },
-}
-
 struct MgPipelines {
     _lib: MetalLibrary,
     is_metal4: bool,
@@ -507,20 +500,16 @@ impl MgPipelines {
     }
 }
 
-/// Complete Apple Silicon Metal runtime for Meta Muse Glimmer 1.5 (+ optional DFlash-2,
-/// multi-slot continuous batching `B = 1..=8`, and 6-entry host-RAM prefix caching).
-pub struct MuseGlimmerMetalModel {
+/// Apple Silicon Metal GPU backend for Meta Muse Glimmer 1.5 (+ optional DFlash-2).
+pub struct MetalMuseGlimmerBackend {
     dev: MetalDevice,
     cfg: MuseGlimmerConfig,
     weights: MuseGlimmerMetalWeights,
     pipes: MgPipelines,
     kv_mode: MuseGlimmerKvMode,
     capacity: usize,
-    max_batch: usize,
     swa_ring_cap: usize,
     swa_slot_bytes: usize,
-    max_chunk: usize,
-    slots: SharedKvSpanPool,
     kv_caches: Vec<LayerKvCache>,
     /// Target scratch buffers (sized for `max_chunk`).
     tok_buf: MetalBuffer,
@@ -542,6 +531,10 @@ pub struct MuseGlimmerMetalModel {
     /// Optional attached DFlash-2 speculative drafter (NVFP4 or BF16).
     dflash: Option<Dflash2State>,
 }
+
+/// Complete Apple Silicon Metal runtime for Meta Muse Glimmer 1.5 (+ optional DFlash-2,
+/// multi-slot continuous batching `B = 1..=8`, and 6-entry host-RAM prefix caching).
+pub type MuseGlimmerMetalModel = MuseGlimmerEngine<MetalMuseGlimmerBackend>;
 
 impl MuseGlimmerMetalModel {
     /// Creates a single-stream Metal Muse Glimmer 1.5 engine with optional DFlash-2 drafter.
@@ -629,9 +622,7 @@ impl MuseGlimmerMetalModel {
             None => None,
         };
 
-        let slots = SharedKvSpanPool::new(max_batch, cap);
-
-        Ok(Self {
+        let backend = MetalMuseGlimmerBackend {
             tok_buf: dev.alloc_buffer(max_chunk * 4)?,
             residual: dev.alloc_buffer(max_chunk * h * 2)?,
             normed: dev.alloc_buffer(max_chunk * h * 2)?,
@@ -649,118 +640,95 @@ impl MuseGlimmerMetalModel {
             batch_pos_ids: dev.alloc_buffer(MAX_MG_METAL_BATCH * 4)?,
             batch_slot_offsets: dev.alloc_buffer(MAX_MG_METAL_BATCH * 4)?,
             dev,
-            cfg,
+            cfg: cfg.clone(),
             weights,
             pipes,
             kv_mode,
             capacity: cap,
-            max_batch,
             swa_ring_cap,
             swa_slot_bytes,
-            max_chunk,
-            slots,
             kv_caches,
             dflash,
-        })
+        };
+        Ok(MuseGlimmerEngine::from_backend(
+            backend, cfg, cap, max_batch, max_chunk,
+        ))
+    }
+}
+
+impl MuseGlimmerBackend for MetalMuseGlimmerBackend {
+    type VisionSpan = ();
+
+    fn backend_name(&self) -> &'static str {
+        "muse_glimmer_metal"
     }
 
-    /// GPU marketing name (e.g. `"Apple M5 Max"`).
-    #[must_use]
-    pub fn device_name(&self) -> String {
+    fn device_name(&self) -> String {
         self.dev.name()
     }
 
-    /// Model configuration.
-    #[must_use]
-    pub const fn config(&self) -> &MuseGlimmerConfig {
-        &self.cfg
-    }
-
-    /// Global KV mode.
-    #[must_use]
-    pub const fn kv_mode(&self) -> MuseGlimmerKvMode {
+    fn kv_mode(&self) -> MuseGlimmerKvMode {
         self.kv_mode
     }
 
-    /// Target + optional drafter weight bytes.
-    #[must_use]
-    pub fn total_weight_bytes(&self) -> usize {
+    fn total_weight_bytes(&self) -> usize {
         self.weights.total_bytes() + self.dflash.as_ref().map_or(0, |d| d.total_bytes)
     }
 
-    /// Whether a DFlash-2 speculative drafter is attached.
-    #[must_use]
-    pub const fn has_dflash(&self) -> bool {
-        self.dflash.is_some()
+    fn max_batch_limit(&self) -> usize {
+        MAX_MG_METAL_BATCH
     }
 
-    /// Maximum concurrent request slots allocated on this engine.
-    #[must_use]
-    pub const fn max_batch(&self) -> usize {
-        self.max_batch
+    fn vocab_size(&self) -> usize {
+        self.cfg.vocab_size
     }
 
-    /// Aggregate global KV token capacity shared across all slots.
-    #[must_use]
-    pub const fn capacity(&self) -> usize {
-        self.capacity
+    fn dflash_spec(&self) -> Option<DflashSpec> {
+        self.dflash.as_ref().map(|df| DflashSpec {
+            block_size: df.cfg.block_size,
+            num_draft_tokens: df.cfg.num_draft_tokens(),
+            selector_top_k: df.cfg.selector_top_k,
+        })
     }
 
-    /// Current sequence position of slot 0.
-    #[must_use]
-    pub fn position(&self) -> usize {
-        self.slots[0].pos
-    }
-
-    /// Resets KV positions for a fresh sequence on slot 0.
-    pub fn reset(&mut self) {
-        self.reset_slot(0);
-    }
-
-    fn reset_slot(&mut self, slot: usize) {
-        self.slots[slot].pos = 0;
-        self.slots[slot].live_tokens.clear();
-        if slot == 0
-            && let Some(df) = self.dflash.as_mut()
-        {
-            df.ctx_len = 0;
+    fn set_dflash_ctx_len(&mut self, ctx_len: usize) {
+        if let Some(df) = self.dflash.as_mut() {
+            df.ctx_len = ctx_len;
         }
     }
 
-    /// Ensures `slot` has room in the shared global KV pool to append `extra` tokens beyond
-    /// its current `pos`, extending `global_end` into adjacent free space when available.
-    fn ensure_slot_growth(&mut self, slot: usize, extra: usize) -> Result<()> {
-        self.slots.ensure_slot_growth(slot, extra)
-    }
-
-    /// Returns `true` if `slot` can be admitted for `need_tokens` tokens in the shared global
-    /// KV pool without evicting any active slot.
-    #[must_use]
-    pub fn can_admit_slot(&self, slot: usize, need_tokens: usize) -> bool {
-        self.slots.can_admit_slot(slot, need_tokens)
-    }
-
-    fn reserve_slot_global_span(
+    fn forward_target_chunk(
         &mut self,
-        slot: usize,
-        need_tokens: usize,
-        has_warm_prefix: bool,
-    ) -> Result<bool> {
-        let preserved = self
-            .slots
-            .reserve_slot_global_span(slot, need_tokens, has_warm_prefix)?;
-        if !preserved
-            && slot == 0
-            && let Some(df) = self.dflash.as_mut()
-        {
-            df.ctx_len = 0;
-        }
-        Ok(preserved)
+        tokens: &[u32],
+        kv_mode: TargetKvMode<'_>,
+        compute_logits: bool,
+        all_rows_logits: bool,
+        run_argmax: bool,
+        _vision_spans: &[(usize, &Self::VisionSpan, usize)],
+    ) -> Result<()> {
+        self.forward_target_chunk_metal(
+            tokens,
+            kv_mode,
+            compute_logits,
+            all_rows_logits,
+            run_argmax,
+        )
     }
 
-    /// Captures the 39 SWA-2048 (+32 slack) target rings of `slot` and (for slot 0) optional
-    /// 5 DFlash-2 SWA rings into `slot`'s 6-entry host-RAM LRU snapshot cache.
-    fn capture_swa_snapshot_for_slot(&mut self, slot: usize) {
+    fn read_logits(&self, rows: usize) -> Result<Vec<f32>> {
+        let v = self.cfg.vocab_size;
+        Ok(self.logits.as_f32()[..rows * v].to_vec())
+    }
+
+    fn read_argmax(&self, rows: usize) -> Result<Vec<u32>> {
+        Ok(self.argmax_ids.as_u32()[..rows].to_vec())
+    }
+
+    fn read_argmax_one(&self) -> Result<u32> {
+        Ok(self.argmax_ids.as_u32()[0])
+    }
+
+    fn swa_snapshot_layout(&self, slot: usize) -> (usize, usize, Vec<usize>) {
         let swa_layers = self
             .kv_caches
             .iter()
@@ -773,13 +741,12 @@ impl MuseGlimmerMetalModel {
         } else {
             Vec::new()
         };
+        (swa_layers, self.swa_slot_bytes, df_bytes)
+    }
+
+    fn copy_swa_snapshot_to_host(&self, slot: usize, snap: &mut SwaPrefixSnapshot) -> Result<()> {
         let swa_off = slot * self.swa_slot_bytes;
         let swa_end = swa_off + self.swa_slot_bytes;
-
-        let mut snap =
-            self.slots[slot].acquire_snapshot_buffer(swa_layers, self.swa_slot_bytes, &df_bytes);
-        snap.tokens.clear();
-        snap.tokens.extend_from_slice(&self.slots[slot].live_tokens);
         let mut s_idx = 0usize;
         for cache in &self.kv_caches {
             if let LayerKvCache::SwaBf16 { k, v } = cache {
@@ -796,15 +763,14 @@ impl MuseGlimmerMetalModel {
                 snap.dflash_v[i].copy_from_slice(v.as_bytes());
             }
         }
-        self.slots[slot].swa_snaps.push(snap);
+        Ok(())
     }
 
-    /// Restores `slot`'s SWA target rings (and DFlash-2 rings for slot 0) from `swa_snaps[idx]`
-    /// (promoting it to MRU) to rewind `slot.pos` to `snap.tokens.len()` while keeping the 13
-    /// global linear KV layers intact.
-    fn restore_swa_snapshot_for_slot(&mut self, slot: usize, idx: usize) -> usize {
-        let snap = self.slots[slot].swa_snaps.remove(idx);
-        let snap_len = snap.tokens.len();
+    fn restore_swa_snapshot_from_host(
+        &mut self,
+        slot: usize,
+        snap: &SwaPrefixSnapshot,
+    ) -> Result<()> {
         let swa_off = slot * self.swa_slot_bytes;
         let swa_end = swa_off + self.swa_slot_bytes;
         let mut s_idx = 0usize;
@@ -822,420 +788,64 @@ impl MuseGlimmerMetalModel {
                 k.as_bytes_mut().copy_from_slice(&snap.dflash_k[i]);
                 v.as_bytes_mut().copy_from_slice(&snap.dflash_v[i]);
             }
-            df.ctx_len = snap_len;
         }
-        self.slots[slot].pos = snap_len;
-        self.slots[slot].live_tokens.truncate(snap_len);
-        self.slots[slot].swa_snaps.push(snap);
-        snap_len
+        Ok(())
     }
 
-    /// Prefills `tokens` with exact in-place prefix caching on slot 0 and returns
-    /// `(last_logits, cached_tokens)`.
-    pub fn prefill_cached(&mut self, tokens: &[u32]) -> Result<(Vec<f32>, usize)> {
-        self.prefill_slot_cached_internal(0, tokens, tokens, &[])
+    fn commit_dflash_context(&mut self, pos0: usize, n_toks: usize) -> Result<()> {
+        self.commit_dflash_context_metal(pos0, n_toks)
     }
 
-    fn prefill_slot_cached_internal(
-        &mut self,
-        slot: usize,
-        tokens: &[u32],
-        cache_key: &[u32],
-        save_points: &[usize],
-    ) -> Result<(Vec<f32>, usize)> {
-        ensure!(
-            slot < self.max_batch,
-            "slot {slot} out of bounds (max_batch={})",
-            self.max_batch
-        );
-        ensure!(!tokens.is_empty(), "prefill requires at least one token");
-        ensure!(
-            cache_key.len() == tokens.len(),
-            "cache_key length {} != tokens length {}",
-            cache_key.len(),
-            tokens.len()
-        );
-        ensure!(
-            tokens.len() <= self.capacity,
-            "prefill exceeds capacity {}",
-            self.capacity
-        );
-
-        let has_warm_prefix = !self.slots[slot].live_tokens.is_empty()
-            && self.slots[slot]
-                .live_tokens
-                .first()
-                .zip(cache_key.first())
-                .is_some_and(|(a, b)| a == b);
-        let preserved = self.reserve_slot_global_span(slot, tokens.len(), has_warm_prefix)?;
-
-        let cached_tokens = if preserved {
-            match self
-                .slots
-                .plan_prefix_reuse(slot, cache_key, self.cfg.sliding_window)
-            {
-                PrefixReusePlan::Live(live_usable) => {
-                    self.slots[slot].pos = live_usable;
-                    self.slots[slot].live_tokens.truncate(live_usable);
-                    if slot == 0
-                        && let Some(df) = self.dflash.as_mut()
-                    {
-                        df.ctx_len = live_usable;
-                    }
-                    live_usable
-                }
-                PrefixReusePlan::RestoreSnapshot { idx, .. } => {
-                    self.restore_swa_snapshot_for_slot(slot, idx)
-                }
-                PrefixReusePlan::Reset => {
-                    self.reset_slot(slot);
-                    0
-                }
-            }
-        } else {
-            0
-        };
-
-        let snap_cuts = plan_snapshot_cuts(save_points, cached_tokens, tokens.len());
-
-        let mut cursor = cached_tokens;
-        for cut in snap_cuts {
-            if cut > cursor {
-                self.prefill_chunks_for_slot(
-                    slot,
-                    &tokens[cursor..cut],
-                    &cache_key[cursor..cut],
-                    false,
-                )?;
-                self.capture_swa_snapshot_for_slot(slot);
-                cursor = cut;
-            }
-        }
-        if cursor == tokens.len() - 1
-            && self.slots[slot].pos > 0
-            && !self.slots[slot]
-                .swa_snaps
-                .iter()
-                .any(|s| s.tokens == self.slots[slot].live_tokens)
-        {
-            self.capture_swa_snapshot_for_slot(slot);
-        }
-        let last_logits =
-            self.prefill_chunks_for_slot(slot, &tokens[cursor..], &cache_key[cursor..], true)?;
-        Ok((last_logits, cached_tokens))
-    }
-
-    fn prefill_chunks_for_slot(
-        &mut self,
-        slot: usize,
-        tokens: &[u32],
-        cache_keys: &[u32],
-        return_last_logits: bool,
-    ) -> Result<Vec<f32>> {
-        let mut last_logits = Vec::new();
-        let mut offset = 0usize;
-        while offset < tokens.len() {
-            let end = (offset + self.max_chunk).min(tokens.len());
-            let chunk = &tokens[offset..end];
-            let key_chunk = &cache_keys[offset..end];
-            let is_last = return_last_logits && end == tokens.len();
-            let pos0 = self.slots[slot].pos;
-            self.forward_target_chunk(
-                chunk,
-                ForwardKvMode::SingleSlot { slot, pos0 },
-                is_last,
-                false,
-                false,
-            )?;
-            if slot == 0 && self.dflash.is_some() {
-                self.commit_dflash_context(pos0, chunk.len())?;
-            }
-            self.slots[slot].pos += chunk.len();
-            self.slots[slot].live_tokens.extend_from_slice(key_chunk);
-            if is_last {
-                let v = self.cfg.vocab_size;
-                last_logits = self.logits.as_f32()[..v].to_vec();
-            }
-            offset = end;
-        }
-        Ok(last_logits)
-    }
-
-    /// Prefills `tokens` in chunks on slot 0, committing DFlash-2 context KV if attached, and
-    /// returns the last token's FP32 logits (`[vocab_size]`).
-    pub fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
-        ensure!(!tokens.is_empty(), "prefill requires at least one token");
-        self.ensure_slot_growth(0, tokens.len())?;
-        self.slots[0].active = true;
-        self.prefill_chunks_for_slot(0, tokens, tokens, true)
-    }
-
-    /// Prefills `tokens` on slot 0 and returns logits for EVERY position (`[tokens.len() * vocab_size]`),
-    /// for `--eval-ppl` and exact reference comparison.
-    pub fn prefill_all_logits(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
-        ensure!(!tokens.is_empty(), "prefill requires at least one token");
-        self.ensure_slot_growth(0, tokens.len())?;
-        self.slots[0].active = true;
-        let v = self.cfg.vocab_size;
-        let mut all = Vec::with_capacity(tokens.len() * v);
-        let chunk_lim = MG_MAX_LOGIT_ROWS.min(self.max_chunk);
-        let mut offset = 0usize;
-        while offset < tokens.len() {
-            let chunk = &tokens[offset..(offset + chunk_lim).min(tokens.len())];
-            let pos0 = self.slots[0].pos;
-            self.forward_target_chunk(
-                chunk,
-                ForwardKvMode::SingleSlot { slot: 0, pos0 },
-                true,
-                true,
-                false,
-            )?;
-            self.slots[0].pos += chunk.len();
-            self.slots[0].live_tokens.extend_from_slice(chunk);
-            all.extend_from_slice(&self.logits.as_f32()[..chunk.len() * v]);
-            offset += chunk.len();
-        }
-        Ok(all)
-    }
-
-    /// Runs a single target decode step at slot 0's `pos` and returns the FP32 logits slice.
-    pub fn step(&mut self, token: u32) -> Result<&[f32]> {
-        self.ensure_slot_growth(0, 1)?;
-        let pos0 = self.slots[0].pos;
-        self.forward_target_chunk(
-            &[token],
-            ForwardKvMode::SingleSlot { slot: 0, pos0 },
-            true,
-            true,
-            false,
-        )?;
-        if self.dflash.is_some() {
-            self.commit_dflash_context(pos0, 1)?;
-        }
-        self.slots[0].pos += 1;
-        self.slots[0].live_tokens.push(token);
-        Ok(&self.logits.as_f32()[..self.cfg.vocab_size])
-    }
-
-    /// Runs a single target decode step on slot 0 with GPU-side greedy argmax.
-    pub fn step_greedy(&mut self, token: u32) -> Result<u32> {
-        self.ensure_slot_growth(0, 1)?;
-        let pos0 = self.slots[0].pos;
-        self.forward_target_chunk(
-            &[token],
-            ForwardKvMode::SingleSlot { slot: 0, pos0 },
-            true,
-            true,
-            true,
-        )?;
-        if self.dflash.is_some() {
-            self.commit_dflash_context(pos0, 1)?;
-        }
-        self.slots[0].pos += 1;
-        self.slots[0].live_tokens.push(token);
-        Ok(self.argmax_ids.as_u32()[0])
-    }
-
-    /// Runs one batched plain decode step across `slots` (`1..=max_batch`), reading all 52 dense
-    /// layers + `lm_head` once for the entire batch, and returns one next token ID per slot.
-    pub fn step_batch_tokens(
-        &mut self,
-        slots: &[usize],
-        tokens: &[u32],
-        samplings: &[SamplingParams],
-    ) -> Result<Vec<u32>> {
-        ensure!(
-            !slots.is_empty() && slots.len() == tokens.len() && slots.len() == samplings.len(),
-            "step_batch_tokens requires equal non-empty slots/tokens/samplings lengths"
-        );
-        ensure!(
-            slots.len() <= MAX_MG_METAL_BATCH,
-            "batch size {} exceeds MAX_MG_METAL_BATCH ({MAX_MG_METAL_BATCH})",
-            slots.len()
-        );
-        for &s in slots {
-            ensure!(
-                s < self.max_batch,
-                "slot {s} out of bounds (max_batch={})",
-                self.max_batch
-            );
-            self.ensure_slot_growth(s, 1)?;
-        }
-
-        let all_greedy = samplings.iter().all(|s| s.temperature <= 0.0);
-        self.forward_target_chunk(
-            tokens,
-            ForwardKvMode::BatchedSlots { slots },
-            true,
-            true,
-            all_greedy,
-        )?;
-
-        for (&s, &tok) in slots.iter().zip(tokens.iter()) {
-            self.slots[s].pos += 1;
-            self.slots[s].live_tokens.push(tok);
-        }
-
-        let b = slots.len();
-        if all_greedy {
-            Ok(self.argmax_ids.as_u32()[..b].to_vec())
-        } else {
-            let v = self.cfg.vocab_size;
-            let all_logits = self.logits.as_f32()[..b * v].to_vec();
-            let mut out = Vec::with_capacity(b);
-            for (bi, (&s, samp)) in slots.iter().zip(samplings.iter()).enumerate() {
-                let row = &all_logits[bi * v..(bi + 1) * v];
-                out.push(sample_logits(
-                    row,
-                    samp.temperature,
-                    samp.top_p,
-                    samp.min_p,
-                    &mut self.slots[s].rng_state,
-                ));
-            }
-            Ok(out)
-        }
-    }
-
-    /// Runs one DFlash-2 speculative round anchored at `anchor_tok` (position `self.slots[0].pos`):
-    /// 1. Drafts 15 tokens via DFlash-2 + target `lm_head` + `CandidateSelector`.
-    /// 2. Verifies all 16 tokens (`[anchor_tok, d1..d15]`) in one target forward pass.
-    /// 3. Accepts lossless prefix + 1 bonus token, commits accepted target taps to DFlash-2 KV.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "complete DFlash-2 draft, selector lattice walk, target verify, and KV commit round"
-    )]
-    pub fn step_dflash2(
+    fn draft_dflash_block(
         &mut self,
         anchor_tok: u32,
-        sampling: &SamplingParams,
+        temperature: f32,
         rng: &mut u64,
-    ) -> Result<Dflash2StepResult> {
-        let Some(df) = self.dflash.as_ref() else {
-            bail!("step_dflash2 called without an attached DFlash-2 drafter");
-        };
-        let blk_size = df.cfg.block_size;
+    ) -> Result<(Vec<u32>, Vec<[f32; 16]>)> {
+        self.run_dflash_draft_gpu(anchor_tok)?;
+        let df = self.dflash.as_ref().expect("dflash present");
         let n_slots = df.cfg.num_draft_tokens();
         let top_k = df.cfg.selector_top_k;
-        let vocab = self.cfg.vocab_size;
-
-        if self.ensure_slot_growth(0, blk_size).is_err() {
-            let logits = self.step(anchor_tok)?.to_vec();
-            let next = sample_logits(
-                &logits,
-                sampling.temperature,
-                sampling.top_p,
-                sampling.min_p,
-                rng,
-            );
-            return Ok(Dflash2StepResult {
-                emitted: vec![next],
-                accepted_drafts: 0,
-                proposed_drafts: 0,
-            });
-        }
-
-        // 1. Run 5-layer DFlash-2 block + target lm_head + top-16 + selector score lattice on GPU.
-        self.run_dflash_draft_gpu(anchor_tok)?;
-
-        // 2. Walk the 15-slot transition lattice on CPU (~2 µs).
-        let (draft_toks, draft_q_rows) = {
-            let df = self.dflash.as_ref().expect("checked");
-            let cand_ids = df.top_ids.as_u32();
-            let scores = df.sel_scores.as_f32();
-            walk_selector_lattice(cand_ids, scores, n_slots, top_k, sampling.temperature, rng)
-        };
-
-        // 3. Verify all 16 tokens `[anchor_tok, draft_toks[0..15]]` in one batched target forward pass.
-        let mut verify_toks = Vec::with_capacity(blk_size);
-        verify_toks.push(anchor_tok);
-        verify_toks.extend_from_slice(&draft_toks);
-        let pos0 = self.slots[0].pos;
-        let greedy = sampling.temperature <= 0.0;
-        self.forward_target_chunk(
-            &verify_toks,
-            ForwardKvMode::SingleSlot { slot: 0, pos0 },
-            true,
-            true,
-            greedy,
-        )?;
-
-        // 4. Lossless verification against target logits for rows 0..16.
-        let mut emitted = Vec::with_capacity(blk_size);
-        let mut accepted = 0usize;
-
-        if greedy {
-            let gpu_argmax = self.argmax_ids.as_u32();
-            for (e, &cand) in draft_toks.iter().enumerate() {
-                let target_tok = gpu_argmax[e];
-                if target_tok == cand {
-                    emitted.push(cand);
-                    accepted += 1;
-                } else {
-                    emitted.push(target_tok);
-                    break;
-                }
-            }
-            if accepted == n_slots {
-                emitted.push(gpu_argmax[n_slots]);
-            }
-        } else {
-            let target_logits = self.logits.as_f32();
-            for (e, &cand) in draft_toks.iter().enumerate() {
-                let row_logits = &target_logits[e * vocab..(e + 1) * vocab];
-                let target_probs = softmax_with_sampling(row_logits, sampling);
-                let df = self.dflash.as_ref().expect("checked");
-                let cand_ids_e = &df.top_ids.as_u32()[e * top_k..(e + 1) * top_k];
-                let q_row = &draft_q_rows[e];
-                let c_pos = cand_ids_e.iter().position(|&id| id == cand).unwrap_or(0);
-                let p_cand = target_probs[cand as usize];
-                let q_cand = q_row[c_pos];
-                let u = splitmix64_f32(rng);
-                if q_cand > 0.0 && u * q_cand <= p_cand {
-                    emitted.push(cand);
-                    accepted += 1;
-                } else {
-                    let corr = sample_residual(&target_probs, cand_ids_e, q_row, rng);
-                    emitted.push(corr);
-                    break;
-                }
-            }
-            if accepted == n_slots {
-                let bonus_logits = &target_logits[n_slots * vocab..(n_slots + 1) * vocab];
-                let bonus = sample_logits(
-                    bonus_logits,
-                    sampling.temperature,
-                    sampling.top_p,
-                    sampling.min_p,
-                    rng,
-                );
-                emitted.push(bonus);
-            }
-        }
-
-        // 5. Commit the `accepted + 1` verified target taps (`pos0 .. pos0 + accepted + 1`) to DFlash-2 KV.
-        let n_commit = accepted + 1;
-        self.commit_dflash_context(pos0, n_commit)?;
-        self.slots[0].pos += n_commit;
-        self.slots[0]
-            .live_tokens
-            .extend_from_slice(&verify_toks[..n_commit]);
-
-        Ok(Dflash2StepResult {
-            emitted,
-            accepted_drafts: accepted,
-            proposed_drafts: n_slots,
-        })
+        Ok(walk_selector_lattice(
+            df.top_ids.as_u32(),
+            df.sel_scores.as_f32(),
+            n_slots,
+            top_k,
+            temperature,
+            rng,
+        ))
     }
 
+    fn verify_dflash_stochastic(
+        &mut self,
+        draft_toks: &[u32],
+        draft_q_rows: &[[f32; 16]],
+        sampling: &SamplingParams,
+        rng: &mut u64,
+    ) -> Result<(Vec<u32>, usize)> {
+        let df = self.dflash.as_ref().expect("dflash present");
+        Ok(verify_dflash_stochastic_host(
+            self.logits.as_f32(),
+            df.top_ids.as_u32(),
+            draft_toks,
+            draft_q_rows,
+            self.cfg.vocab_size,
+            df.cfg.selector_top_k,
+            sampling,
+            rng,
+        ))
+    }
+}
+
+impl MetalMuseGlimmerBackend {
     #[expect(
         clippy::too_many_lines,
         reason = "encodes full 52-layer Muse Glimmer forward pass in one Metal command buffer"
     )]
-    fn forward_target_chunk(
+    fn forward_target_chunk_metal(
         &mut self,
         tokens: &[u32],
-        kv_mode: ForwardKvMode<'_>,
+        kv_mode: TargetKvMode<'_>,
         compute_logits: bool,
         all_rows_logits: bool,
         run_argmax: bool,
@@ -1247,16 +857,18 @@ impl MuseGlimmerMetalModel {
         let vocab = self.cfg.vocab_size;
 
         write_u32s(&mut self.tok_buf, tokens);
-        let capture_taps = matches!(kv_mode, ForwardKvMode::SingleSlot { slot: 0, .. });
+        let capture_taps = matches!(kv_mode, TargetKvMode::SingleSlot { slot: 0, .. });
         if capture_taps {
             self.zero_tap_bufs(n_toks);
         }
-        if let ForwardKvMode::BatchedSlots { slots } = kv_mode {
-            let pos_ids: Vec<u32> = slots.iter().map(|&s| self.slots[s].pos as u32).collect();
-            let slot_offs: Vec<u32> = slots
-                .iter()
-                .map(|&s| self.slots[s].global_base as u32)
-                .collect();
+        if let TargetKvMode::BatchedSlots {
+            positions,
+            global_bases,
+            ..
+        } = kv_mode
+        {
+            let pos_ids: Vec<u32> = positions.iter().map(|&p| p as u32).collect();
+            let slot_offs: Vec<u32> = global_bases.iter().map(|&b| b as u32).collect();
             write_u32s(&mut self.batch_pos_ids, &pos_ids);
             write_u32s(&mut self.batch_slot_offsets, &slot_offs);
         }
@@ -1434,13 +1046,41 @@ impl MuseGlimmerMetalModel {
 
             // QK-Norm (+ RoPE on SWA) + KV append + GQA Attention + fused sigmoid(gate)
             match kv_mode {
-                ForwardKvMode::SingleSlot { slot, pos0 } => {
+                TargetKvMode::SingleSlot {
+                    slot,
+                    pos0,
+                    global_base,
+                    ..
+                } => {
                     self.encode_layer_kv_attn_single(
-                        &mut cmd, l, is_swa, slot, pos0, n_toks, 0, q_w, kv_w,
+                        &mut cmd,
+                        l,
+                        is_swa,
+                        slot,
+                        pos0,
+                        global_base,
+                        n_toks,
+                        0,
+                        q_w,
+                        kv_w,
                     );
                 }
-                ForwardKvMode::BatchedSlots { slots } => {
-                    self.encode_layer_kv_attn_batched(&mut cmd, l, is_swa, slots, q_w, kv_w);
+                TargetKvMode::BatchedSlots {
+                    slots,
+                    positions,
+                    global_bases,
+                    ..
+                } => {
+                    self.encode_layer_kv_attn_batched(
+                        &mut cmd,
+                        l,
+                        is_swa,
+                        slots,
+                        positions,
+                        global_bases,
+                        q_w,
+                        kv_w,
+                    );
                 }
             }
 
@@ -1606,6 +1246,7 @@ impl MuseGlimmerMetalModel {
         is_swa: bool,
         slot: usize,
         pos0: usize,
+        global_base: usize,
         n_toks: usize,
         row_idx: usize,
         q_w: usize,
@@ -1731,7 +1372,7 @@ impl MuseGlimmerMetalModel {
                 }
             }
             LayerKvCache::GlobalBf16 { k: kv_k, v: kv_v } => {
-                let g_base = self.slots[slot].global_base;
+                let g_base = global_base;
                 let g_off = (g_base * kv_w * 2) as u64;
                 let slot_cap = self.capacity.saturating_sub(g_base);
                 metal_dispatch(
@@ -1854,7 +1495,7 @@ impl MuseGlimmerMetalModel {
                 v_u8,
                 v_sc,
             } => {
-                let g_base = self.slots[slot].global_base;
+                let g_base = global_base;
                 let data_off = (g_base * self.cfg.num_key_value_heads * 64) as u64;
                 let sc_off = (g_base * self.cfg.num_key_value_heads * 8) as u64;
                 metal_dispatch(
@@ -1939,6 +1580,7 @@ impl MuseGlimmerMetalModel {
     }
 
     #[expect(
+        clippy::too_many_arguments,
         clippy::too_many_lines,
         reason = "encodes batched multi-slot SWA/Global BF16/NVFP4 KV append and GQA attention"
     )]
@@ -1948,6 +1590,8 @@ impl MuseGlimmerMetalModel {
         layer: usize,
         is_swa: bool,
         slots: &[usize],
+        positions: &[usize],
+        global_bases: &[usize],
         q_w: usize,
         kv_w: usize,
     ) {
@@ -1986,9 +1630,9 @@ impl MuseGlimmerMetalModel {
                         slot_kv_stride,
                     },
                 );
-                let max_swa_len = slots
+                let max_swa_len = positions
                     .iter()
-                    .map(|&s| (self.slots[s].pos + 1).min(self.cfg.sliding_window))
+                    .map(|&p| (p + 1).min(self.cfg.sliding_window))
                     .max()
                     .unwrap_or(1);
                 let n_splits = choose_attn_splits_metal(max_swa_len, batch);
@@ -2101,11 +1745,7 @@ impl MuseGlimmerMetalModel {
                         eps: self.cfg.rms_norm_eps,
                     },
                 );
-                let max_seq_end = slots
-                    .iter()
-                    .map(|&s| self.slots[s].pos + 1)
-                    .max()
-                    .unwrap_or(1);
+                let max_seq_end = positions.iter().map(|&p| p + 1).max().unwrap_or(1);
                 let n_splits = choose_attn_splits_metal(max_seq_end, batch);
                 metal_dispatch(
                     cmd,
@@ -2153,10 +1793,14 @@ impl MuseGlimmerMetalModel {
                 );
             }
             LayerKvCache::SwaBf16 { .. } | LayerKvCache::GlobalBf16 { .. } => {
-                for (bi, &slot) in slots.iter().enumerate() {
-                    let pos0 = self.slots[slot].pos;
+                for (bi, ((&slot, &pos0), &g_base)) in slots
+                    .iter()
+                    .zip(positions.iter())
+                    .zip(global_bases.iter())
+                    .enumerate()
+                {
                     self.encode_layer_kv_attn_single(
-                        cmd, layer, is_swa, slot, pos0, 1, bi, q_w, kv_w,
+                        cmd, layer, is_swa, slot, pos0, g_base, 1, bi, q_w, kv_w,
                     );
                 }
             }
@@ -2174,7 +1818,7 @@ impl MuseGlimmerMetalModel {
     }
 
     /// Commits `n_toks` target taps (`pos0 .. pos0 + n_toks`) into DFlash-2's SWA-2048 context KV ring.
-    fn commit_dflash_context(&mut self, pos0: usize, n_toks: usize) -> Result<()> {
+    fn commit_dflash_context_metal(&mut self, pos0: usize, n_toks: usize) -> Result<()> {
         let Some(df) = self.dflash.as_mut() else {
             return Ok(());
         };
@@ -2750,215 +2394,6 @@ impl MuseGlimmerMetalModel {
     }
 }
 
-impl BatchModel for MuseGlimmerMetalModel {
-    type Sampling = SamplingParams;
-
-    fn name(&self) -> &'static str {
-        "muse_glimmer_metal"
-    }
-
-    fn max_batch(&self) -> usize {
-        self.max_batch
-    }
-
-    fn capacity(&self) -> usize {
-        self.capacity
-    }
-
-    fn has_spec(&self) -> bool {
-        self.dflash.is_some()
-    }
-
-    fn make_sampling(&self, sampling: SamplingParams) -> Result<Self::Sampling> {
-        Ok(sampling)
-    }
-
-    fn prefill_slot(
-        &mut self,
-        slot: usize,
-        prompt: &[u32],
-        sampling: Self::Sampling,
-    ) -> Result<u32> {
-        Ok(self
-            .prefill_slot_cached(slot, prompt, prompt, &[], &[], sampling)?
-            .first_token)
-    }
-
-    fn prefill_slot_cached(
-        &mut self,
-        slot: usize,
-        prompt: &[u32],
-        key: &[u32],
-        media: &[BatchMedia<'_>],
-        save_points: &[usize],
-        sampling: Self::Sampling,
-    ) -> Result<BatchPrefillResult> {
-        ensure!(
-            media.is_empty(),
-            "multimodal inputs are not yet supported by the muse_glimmer_metal backend"
-        );
-        ensure!(
-            slot < self.max_batch,
-            "slot {slot} out of bounds (max_batch={})",
-            self.max_batch
-        );
-        self.slots[slot].rng_state = sampling.seed;
-        let (logits, cached_tokens) =
-            self.prefill_slot_cached_internal(slot, prompt, key, save_points)?;
-        let first_token = sample_logits(
-            &logits,
-            sampling.temperature,
-            sampling.top_p,
-            sampling.min_p,
-            &mut self.slots[slot].rng_state,
-        );
-        Ok(BatchPrefillResult {
-            first_token,
-            cached_tokens,
-            vision_seconds: 0.0,
-            vision_cached: 0,
-        })
-    }
-
-    fn slot_position(&self, slot: usize) -> usize {
-        self.slots.get(slot).map_or(0, |s| s.pos)
-    }
-
-    fn spec_step_slot0(
-        &mut self,
-        token: u32,
-        max_remaining: usize,
-        sampling: Self::Sampling,
-    ) -> Result<SpecStepOutput> {
-        if max_remaining <= 1 || self.dflash.is_none() {
-            let toks = self.step_batch_tokens(&[0], &[token], &[sampling])?;
-            return Ok(SpecStepOutput {
-                tokens: toks,
-                drafted: 0,
-            });
-        }
-        let mut rng = self.slots[0].rng_state;
-        let round = self.step_dflash2(token, &sampling, &mut rng)?;
-        self.slots[0].rng_state = rng;
-        Ok(SpecStepOutput {
-            tokens: round.emitted,
-            drafted: round.proposed_drafts,
-        })
-    }
-
-    fn step_batch(
-        &mut self,
-        slots: &[usize],
-        tokens: &[u32],
-        samplings: &[Self::Sampling],
-    ) -> Result<Vec<u32>> {
-        self.step_batch_tokens(slots, tokens, samplings)
-    }
-
-    fn can_admit(&self, slot: usize, prompt_tokens: usize) -> bool {
-        self.can_admit_slot(slot, prompt_tokens)
-    }
-
-    fn release_slot(&mut self, slot: usize) {
-        if let Some(s) = self.slots.get_mut(slot) {
-            s.active = false;
-        }
-    }
-}
-
-/// Walks the DFlash-2 `[n_slots, top_k, top_k]` transition lattice to emit `n_slots` draft tokens
-/// and their full realized top-K proposal distributions `q_rows[e][0..top_k]`.
-pub(crate) fn walk_selector_lattice(
-    cand_ids: &[u32],
-    scores: &[f32],
-    n_slots: usize,
-    top_k: usize,
-    temperature: f32,
-    rng: &mut u64,
-) -> (Vec<u32>, Vec<[f32; 16]>) {
-    let mut toks = Vec::with_capacity(n_slots);
-    let mut qs = Vec::with_capacity(n_slots);
-    let greedy = temperature <= 0.0;
-    let mut prev_idx = 0usize;
-
-    for e in 0..n_slots {
-        let p_row = if e == 0 { 0 } else { prev_idx };
-        let base = (e * top_k + p_row) * top_k;
-        let row = &scores[base..base + top_k];
-        let mut q_row = [0.0_f32; 16];
-        let chosen_c = if greedy {
-            let mut best_c = 0usize;
-            let mut best_s = f32::NEG_INFINITY;
-            for (c, &s) in row.iter().enumerate() {
-                if s > best_s {
-                    best_s = s;
-                    best_c = c;
-                }
-            }
-            q_row[best_c] = 1.0;
-            best_c
-        } else {
-            let inv_t = 1.0_f32 / temperature;
-            let mut m = f32::NEG_INFINITY;
-            for &s in row {
-                m = m.max(s * inv_t);
-            }
-            let mut sum = 0.0_f32;
-            for (c, &s) in row.iter().enumerate() {
-                let w = (s * inv_t - m).exp();
-                q_row[c] = w;
-                sum += w;
-            }
-            let inv_sum = 1.0_f32 / sum.max(1e-30);
-            for p in &mut q_row[..top_k] {
-                *p *= inv_sum;
-            }
-            let u = splitmix64_f32(rng);
-            let mut cdf = 0.0_f32;
-            let mut chosen = top_k - 1;
-            for (c, &p) in q_row[..top_k].iter().enumerate() {
-                cdf += p;
-                if u < cdf {
-                    chosen = c;
-                    break;
-                }
-            }
-            chosen
-        };
-        toks.push(cand_ids[e * top_k + chosen_c]);
-        qs.push(q_row);
-        prev_idx = chosen_c;
-    }
-    (toks, qs)
-}
-
-pub(crate) fn sample_residual(
-    target_probs: &[f32],
-    cand_ids: &[u32],
-    q_row: &[f32; 16],
-    rng: &mut u64,
-) -> u32 {
-    let mut res = target_probs.to_vec();
-    for (&cid, &q) in cand_ids.iter().zip(q_row.iter()) {
-        if let Some(p) = res.get_mut(cid as usize) {
-            *p = (*p - q).max(0.0);
-        }
-    }
-    let sum: f32 = res.iter().sum();
-    if sum <= 1e-12 {
-        return argmax_f32(target_probs);
-    }
-    let target = splitmix64_f32(rng) * sum;
-    let mut acc = 0.0_f32;
-    for (i, &p) in res.iter().enumerate() {
-        acc += p;
-        if target < acc {
-            return i as u32;
-        }
-    }
-    (res.len() - 1) as u32
-}
-
 const fn choose_attn_splits_metal(eff_kv_len: usize, n_toks: usize) -> u32 {
     if n_toks >= 32 || eff_kv_len <= 256 {
         return 1;
@@ -3206,20 +2641,7 @@ fn load_bf16(
     name: &str,
     expected_shape: &[usize],
 ) -> Result<MetalBuffer> {
-    let entry = ckpt
-        .get(name)
-        .with_context(|| format!("missing tensor `{name}`"))?;
-    ensure!(
-        entry.dtype == Dtype::BF16,
-        "expected BF16 for `{name}`, got {:?}",
-        entry.dtype
-    );
-    ensure!(
-        entry.shape == expected_shape,
-        "shape mismatch for `{name}`: got {:?}, expected {expected_shape:?}",
-        entry.shape
-    );
-    dev.buffer_from_bytes(ckpt.bytes(entry))
+    dev.buffer_from_bytes(parse_bf16_bytes(ckpt, name, expected_shape)?)
 }
 
 fn load_nvfp4(
@@ -3229,46 +2651,11 @@ fn load_nvfp4(
     out_dim: usize,
     in_dim: usize,
 ) -> Result<Nvfp4Linear> {
-    let weight_name = format!("{prefix}.weight");
-    let scale_name = format!("{prefix}.weight_scale");
-    let global_scale_name = format!("{prefix}.weight_scale_2");
-
-    let weight_entry = ckpt
-        .get(&weight_name)
-        .with_context(|| format!("missing `{weight_name}`"))?;
-    let scale_entry = ckpt
-        .get(&scale_name)
-        .with_context(|| format!("missing `{scale_name}`"))?;
-    let global_scale_entry = ckpt
-        .get(&global_scale_name)
-        .with_context(|| format!("missing `{global_scale_name}`"))?;
-
-    ensure!(
-        weight_entry.dtype == Dtype::U8 && weight_entry.shape == [out_dim, in_dim / 2],
-        "unexpected weight `{weight_name}`: {:?} {:?}",
-        weight_entry.dtype,
-        weight_entry.shape
-    );
-    ensure!(
-        (scale_entry.dtype == Dtype::F8_E4M3 || scale_entry.dtype == Dtype::U8)
-            && scale_entry.shape == [out_dim, in_dim / 16],
-        "unexpected scale `{scale_name}`: {:?} {:?}",
-        scale_entry.dtype,
-        scale_entry.shape
-    );
-    let global_scale_bytes = ckpt.bytes(global_scale_entry);
-    ensure!(
-        global_scale_entry.dtype == Dtype::F32 && global_scale_bytes.len() == 4,
-        "unexpected `{global_scale_name}`: {:?} ({} bytes)",
-        global_scale_entry.dtype,
-        global_scale_bytes.len()
-    );
-    let gs2 = f32::from_le_bytes(global_scale_bytes.try_into().expect("4 bytes"));
-
+    let raw = parse_nvfp4_slices(ckpt, prefix, out_dim, in_dim)?;
     Ok(Nvfp4Linear {
-        w_u8: dev.buffer_from_bytes(ckpt.bytes(weight_entry))?,
-        sc_u8: dev.buffer_from_bytes(ckpt.bytes(scale_entry))?,
-        gs2,
+        w_u8: dev.buffer_from_bytes(raw.weight)?,
+        sc_u8: dev.buffer_from_bytes(raw.scale)?,
+        gs2: raw.gs2,
         out_dim,
         in_dim,
     })
@@ -3647,7 +3034,10 @@ fn write_u32s(buf: &mut MetalBuffer, xs: &[u32]) {
 mod tests {
     use std::path::PathBuf;
 
+    use siphon::BatchModel as _;
+
     use super::*;
+    use crate::host_sampling::sample_logits_host;
 
     #[test]
     #[ignore = "requires local Muse-Glimmer-1.5-30B-NVFP4 checkpoint (SIPHON_MODEL)"]
@@ -3695,7 +3085,7 @@ mod tests {
         model.reset();
         let cold_logits = model.prefill(&p3)?;
         let mut rng = 42u64;
-        let cold_tok = sample_logits(&cold_logits, 0.0, 1.0, 0.0, &mut rng);
+        let cold_tok = sample_logits_host(&cold_logits, &greedy, &mut rng);
         assert_eq!(r3.first_token, cold_tok);
 
         eprintln!(

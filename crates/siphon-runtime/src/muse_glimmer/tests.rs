@@ -227,7 +227,7 @@ fn cuda_1m_dflash2_vision_vram_and_4k_peak_proof() -> Result<()> {
     model.attach_vision(&model_dir)?;
 
     let budget = model.vram_budget();
-    let idle_mem = model.gpu.memory()?;
+    let idle_mem = model.backend().gpu.memory()?;
     let (idle_used, total_vram) = cuda_mem_used_bytes()?;
     let gib = 1024.0 * 1024.0 * 1024.0;
     let mib = 1024.0 * 1024.0;
@@ -257,16 +257,20 @@ fn cuda_1m_dflash2_vision_vram_and_4k_peak_proof() -> Result<()> {
     };
 
     // Measure VRAM right after reserving 16,384 patches + encoding 4K image.
-    let vis = model.vision.as_mut().expect("vision attached");
+    let vis = model
+        .backend_mut()
+        .vision
+        .as_mut()
+        .expect("vision attached");
     vis.reserve(n_patches)?;
     let (reserved_used, _) = cuda_mem_used_bytes()?;
     let out_emb = vis.encode_image_bf16(&img)?;
     let (post_encode_with_out_used, _) = cuda_mem_used_bytes()?;
-    let post_encode_mem = model.gpu.memory()?;
+    let post_encode_mem = model.backend().gpu.memory()?;
     drop(out_emb);
-    model.gpu.trim_mem_pool()?;
+    model.backend().gpu.trim_mem_pool()?;
     let (after_drop_used, _) = cuda_mem_used_bytes()?;
-    let after_drop_mem = model.gpu.memory()?;
+    let after_drop_mem = model.backend().gpu.memory()?;
 
     let observed_peak = reserved_used.max(post_encode_with_out_used).max(idle_used);
     eprintln!(
