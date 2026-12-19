@@ -39,6 +39,8 @@
 //! ```
 
 pub mod absvq;
+pub mod decoder_engine;
+pub mod dflash2_generic;
 pub mod host_sampling;
 pub mod jit;
 pub mod kv_pool;
@@ -48,6 +50,7 @@ pub mod mistral5_pack;
 pub mod mistral5_types;
 pub mod muse_glimmer_engine;
 pub mod nvfp4_host;
+pub mod weight_loader;
 
 #[cfg(target_os = "macos")]
 pub mod metal;

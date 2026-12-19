@@ -15,6 +15,7 @@ use siphon::{
     muse_glimmer::format_single_turn_prompt, tekken::EOS_ID,
 };
 use siphon_runtime::{
+    decoder_engine::{DecoderBackend, GenericDecoderEngine},
     host_sampling::{sample_logits_host, sample_logits_sparse},
     mistral5_engine::{Mistral5Backend, Mistral5Engine},
     muse_glimmer_engine::{MuseGlimmerBackend, MuseGlimmerEngine},
@@ -773,6 +774,118 @@ pub(super) fn run_muse_glimmer_bench<M: MuseGlimmerBenchModel>(
     }
     if let Ok(text) = tok.decode(&generated, false) {
         println!("--- Output ---\n{text}\n--------------");
+    }
+    Ok(())
+}
+
+/// Shared benchmark & teacher-forcing PPL runner for any standard dense HF checkpoint executed
+/// through [`GenericDecoderEngine<B>`] (CUDA or Metal).
+pub(super) fn run_generic_decoder_bench<B: DecoderBackend>(
+    args: &Args,
+    model: &mut GenericDecoderEngine<B>,
+) -> Result<()> {
+    let vocab = crate::serve::chat::Vocab::load(&args.model_dir).ok();
+    let prompt_ids: Vec<u32> = if let Some(ref path) = args.tokens_file {
+        parse_tokens_file(path)?
+    } else if let Some(ref s) = args.tokens {
+        s.split(',')
+            .filter(|x| !x.trim().is_empty())
+            .map(|x| x.trim().parse::<u32>())
+            .collect::<std::result::Result<Vec<_>, _>>()?
+    } else if let Some(ref v) = vocab {
+        let user = args
+            .prompt
+            .as_deref()
+            .unwrap_or("What is 2 + 2? Answer concisely.");
+        let mut msgs = Vec::new();
+        if let Some(sys) = args.system.as_deref() {
+            msgs.push(serde_json::json!({"role": "system", "content": sys}));
+        }
+        msgs.push(serde_json::json!({"role": "user", "content": user}));
+        v.render(&msgs, &[], 0.0)
+            .map_err(|e| anyhow::anyhow!("rendering chat prompt: {e:?}"))?
+    } else {
+        vec![1, 2, 3, 4]
+    };
+    ensure!(!prompt_ids.is_empty(), "prompt cannot be empty");
+
+    let spec = model.arch_spec().clone();
+    println!(
+        "Model: generic `{}` | hidden {} | layers {} | vocab {} | Device: {} | Weights: {:.2} GiB | Prompt: {} tok | Steps: {}",
+        spec.arch_name,
+        spec.hidden,
+        spec.layers.len(),
+        spec.vocab,
+        model.device_name(),
+        model.total_weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
+        prompt_ids.len(),
+        args.steps,
+    );
+
+    if args.eval_ppl {
+        let t0 = Instant::now();
+        let all_logits = model.prefill_all_logits(&prompt_ids)?;
+        let n_pos = prompt_ids.len().saturating_sub(1);
+        let mut nll_sum = 0.0_f64;
+        for p in 0..n_pos {
+            let row = &all_logits[p * spec.vocab..(p + 1) * spec.vocab];
+            let max_l = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let lse = max_l
+                + row
+                    .iter()
+                    .map(|&x| f64::from(x - max_l).exp())
+                    .sum::<f64>()
+                    .ln() as f32;
+            let target = prompt_ids[p + 1] as usize;
+            nll_sum += f64::from(lse - row[target]);
+        }
+        let mean_nll = nll_sum / n_pos.max(1) as f64;
+        let dt = t0.elapsed().as_secs_f64();
+        println!(
+            "EvalPPL: {n_pos} positions in {dt:.2}s ({:.1} tok/s) | NLL={mean_nll:.5} | PPL={:.4}",
+            n_pos as f64 / dt.max(1e-9),
+            mean_nll.exp(),
+        );
+        return Ok(());
+    }
+
+    let sampling = SamplingParams {
+        temperature: args.temp,
+        top_p: args.top_p,
+        min_p: args.min_p,
+        top_k: args.top_k,
+        seed: args.seed,
+    };
+    let stop_ids = vocab
+        .as_ref()
+        .map_or_else(Vec::new, crate::serve::chat::Vocab::stop_ids);
+    let mut rng = args.seed;
+    let t_pre = Instant::now();
+    let first_logits = model.prefill(&prompt_ids)?;
+    let pre_dt = t_pre.elapsed().as_secs_f64();
+    let mut generated = Vec::with_capacity(args.steps);
+    let mut cur = sample_logits_host(&first_logits, &sampling, &mut rng);
+    generated.push(cur);
+
+    let t_dec = Instant::now();
+    while generated.len() < args.steps && !stop_ids.contains(&cur) {
+        cur = model.step_sample(cur, &sampling, &mut rng)?;
+        generated.push(cur);
+    }
+    let dec_dt = t_dec.elapsed().as_secs_f64();
+    let dec_toks = generated.len().saturating_sub(1);
+    println!(
+        "Prefill: {} tok in {:.3}s ({:.1} tok/s)",
+        prompt_ids.len(),
+        pre_dt,
+        prompt_ids.len() as f64 / pre_dt.max(1e-9),
+    );
+    println!(
+        "Decode:  {dec_toks} tok in {dec_dt:.3}s ({:.2} tok/s)",
+        dec_toks as f64 / dec_dt.max(1e-9),
+    );
+    if let Some(ref v) = vocab {
+        println!("--- Output ---\n{}\n--------------", v.decode(&generated));
     }
     Ok(())
 }

@@ -1,0 +1,1275 @@
+//! Architecture-agnostic, statically-monomorphized dense decoder runtime
+//! ([`GenericDecoderEngine<B: DecoderBackend>`]).
+//!
+//! Driven directly by [`siphon::DecoderArchSpec`] (auto-parsed from Hugging Face `config.json`),
+//! supporting standard dense GQA/MHA models (`Llama 3`, `Qwen 2/3`, `Mistral`) as well as
+//! hybrid SWA+Global models (`Gemma 2/3`, `Muse Glimmer 1.5`) with:
+//! - Zero dynamic dispatch (`dyn` vtables) in hot token/layer loops,
+//! - Shared dynamic global KV pooling ([`SharedKvSpanPool`]) and LRU SWA prefix snapshots,
+//! - Chunked prefill, plain decode, batched continuous decoding (`BatchModel`), and sampling,
+//! - Live GPU backends for both NVIDIA CUDA (`CudaDecoderBackend`) and Apple Silicon Metal
+//!   (`MetalDecoderBackend`).
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+mod cuda;
+#[cfg(target_os = "macos")]
+mod metal;
+
+use anyhow::{Result, ensure};
+use half::bf16;
+use siphon::{
+    BatchMedia, BatchModel, BatchPrefillResult, DecoderArchSpec, MixerSpec, NormKind, PosEncSpec,
+    QkNormSpec, SamplingParams, SpecStepOutput,
+};
+
+use crate::{
+    host_sampling::{argmax_f32, sample_logits_host},
+    kv_pool::{PrefixReusePlan, SharedKvSpanPool, SwaPrefixSnapshot, plan_snapshot_cuts},
+    nvfp4_host::bf16_bits_to_f32,
+};
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub use self::cuda::{CudaDecoderBackend, GenericCudaDecoderModel};
+#[cfg(target_os = "macos")]
+pub use self::metal::{GenericMetalDecoderModel, MetalDecoderBackend};
+
+/// Default prefill chunk size for [`GenericDecoderEngine`].
+pub const DEFAULT_DECODER_PREFILL_CHUNK: usize = 256;
+
+/// Maximum logit rows buffered concurrently by [`GenericDecoderEngine`].
+pub const MAX_DECODER_LOGIT_ROWS: usize = 16;
+
+/// Addressing mode for one target forward chunk inside [`DecoderBackend::forward_chunk`].
+#[derive(Debug, Clone, Copy)]
+pub enum DecoderKvMode<'a> {
+    /// Single-slot prefill or single-token decode.
+    SingleSlot {
+        /// Slot index (`0..max_batch`).
+        slot: usize,
+        /// Starting logical token position inside `slot`.
+        pos0: usize,
+        /// Starting token offset of `slot` inside the shared global KV slab.
+        global_base: usize,
+        /// Reserved global KV token limit for `slot`.
+        global_limit: usize,
+    },
+    /// Multi-slot continuous-batching decode (`1` token per active slot).
+    BatchedSlots {
+        /// Active slot indices.
+        slots: &'a [usize],
+        /// Current logical token position for each slot in `slots`.
+        positions: &'a [usize],
+        /// Starting global KV offset for each slot in `slots`.
+        global_bases: &'a [usize],
+        /// Reserved global KV limit for each slot in `slots`.
+        global_limits: &'a [usize],
+    },
+}
+
+/// Static-dispatch GPU/CPU execution primitives implemented by each generic decoder backend.
+pub trait DecoderBackend {
+    /// Backend identifier reported by [`BatchModel::name`].
+    fn backend_name(&self) -> &'static str;
+
+    /// Device / GPU marketing name.
+    fn device_name(&self) -> String;
+
+    /// Parsed architecture specification driving this backend.
+    fn arch_spec(&self) -> &DecoderArchSpec;
+
+    /// Total weight bytes loaded onto the device.
+    fn total_weight_bytes(&self) -> usize;
+
+    /// Maximum concurrent batch size supported by this backend.
+    fn max_batch_limit(&self) -> usize;
+
+    /// Runs the full decoder forward pass for `tokens` into KV caches and logits/argmax scratch.
+    fn forward_chunk(
+        &mut self,
+        tokens: &[u32],
+        kv_mode: DecoderKvMode<'_>,
+        compute_logits: bool,
+        all_rows_logits: bool,
+        run_argmax: bool,
+    ) -> Result<()>;
+
+    /// Copies `rows` FP32 logit rows (`rows * vocab`) to host memory.
+    fn read_logits(&self, rows: usize) -> Result<Vec<f32>>;
+
+    /// Copies `rows` argmax token IDs to host memory.
+    fn read_argmax(&self, rows: usize) -> Result<Vec<u32>>;
+
+    /// Copies 1 argmax token ID to host memory (zero heap allocation on hot decode).
+    fn read_argmax_one(&self) -> Result<u32> {
+        let ids = self.read_argmax(1)?;
+        Ok(ids[0])
+    }
+
+    /// Returns `(num_swa_layers, swa_slot_bytes)` for host-RAM SWA prefix snapshots.
+    /// Global-only architectures return `(0, 0)`.
+    fn swa_snapshot_layout(&self, _slot: usize) -> (usize, usize) {
+        (0, 0)
+    }
+
+    /// Copies `slot`'s SWA KV ring buffers from device into `snap`.
+    fn copy_swa_snapshot_to_host(&self, _slot: usize, _snap: &mut SwaPrefixSnapshot) -> Result<()> {
+        Ok(())
+    }
+
+    /// Restores `slot`'s SWA KV ring buffers from `snap` onto device.
+    fn restore_swa_snapshot_from_host(
+        &mut self,
+        _slot: usize,
+        _snap: &SwaPrefixSnapshot,
+    ) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// Statically-monomorphized generic decoder engine driven by [`DecoderArchSpec`].
+pub struct GenericDecoderEngine<B: DecoderBackend> {
+    backend: B,
+    spec: DecoderArchSpec,
+    capacity: usize,
+    max_batch: usize,
+    max_chunk: usize,
+    swa_window: usize,
+    slots: SharedKvSpanPool,
+}
+
+impl<B: DecoderBackend> GenericDecoderEngine<B> {
+    /// Wraps a constructed [`DecoderBackend`] with unified KV span pooling, prefix caching,
+    /// chunked prefill, plain/batched decode, and `BatchModel` continuous batching.
+    pub fn from_backend(
+        backend: B,
+        capacity: usize,
+        max_batch: usize,
+        max_chunk: usize,
+    ) -> Result<Self> {
+        let spec = backend.arch_spec().clone();
+        spec.validate()?;
+        let min_window = spec
+            .layers
+            .iter()
+            .filter_map(|l| match l.mixer {
+                MixerSpec::GqaAttn { window, .. } => window,
+                _ => None,
+            })
+            .min();
+        let swa_window = min_window.unwrap_or(usize::MAX);
+        let cap = capacity.max(min_window.unwrap_or(1));
+        let max_batch = max_batch.clamp(1, backend.max_batch_limit().min(MAX_DECODER_LOGIT_ROWS));
+        let slots = SharedKvSpanPool::new(max_batch, cap);
+        Ok(Self {
+            backend,
+            spec,
+            capacity: cap,
+            max_batch,
+            max_chunk: max_chunk.max(1),
+            swa_window,
+            slots,
+        })
+    }
+
+    /// Shared reference to the underlying backend.
+    #[inline]
+    #[must_use]
+    pub const fn backend(&self) -> &B {
+        &self.backend
+    }
+
+    /// Mutable reference to the underlying backend.
+    #[inline]
+    #[must_use]
+    pub fn backend_mut(&mut self) -> &mut B {
+        &mut self.backend
+    }
+
+    /// Architecture specification driving this engine.
+    #[inline]
+    #[must_use]
+    pub const fn arch_spec(&self) -> &DecoderArchSpec {
+        &self.spec
+    }
+
+    /// Device / GPU marketing name.
+    #[must_use]
+    pub fn device_name(&self) -> String {
+        self.backend.device_name()
+    }
+
+    /// Total device weight bytes.
+    #[must_use]
+    pub fn total_weight_bytes(&self) -> usize {
+        self.backend.total_weight_bytes()
+    }
+
+    /// Maximum concurrent request slots.
+    #[inline]
+    #[must_use]
+    pub const fn max_batch(&self) -> usize {
+        self.max_batch
+    }
+
+    /// Aggregate shared global KV token capacity.
+    #[inline]
+    #[must_use]
+    pub const fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Current sequence position of slot 0.
+    #[inline]
+    #[must_use]
+    pub fn position(&self) -> usize {
+        self.slots[0].pos
+    }
+
+    /// Current sequence position of `slot`.
+    #[inline]
+    #[must_use]
+    pub fn slot_position(&self, slot: usize) -> usize {
+        self.slots.get(slot).map_or(0, |s| s.pos)
+    }
+
+    /// Resets KV state for slot 0.
+    pub fn reset(&mut self) {
+        self.reset_slot(0);
+    }
+
+    /// Resets KV position and live token tracking for `slot`.
+    pub fn reset_slot(&mut self, slot: usize) {
+        self.slots[slot].pos = 0;
+        self.slots[slot].live_tokens.clear();
+    }
+
+    /// Returns `true` if `slot` can be admitted for `need_tokens` without evicting active slots.
+    #[must_use]
+    pub fn can_admit_slot(&self, slot: usize, need_tokens: usize) -> bool {
+        self.slots.can_admit_slot(slot, need_tokens)
+    }
+
+    fn capture_swa_snapshot_for_slot(&mut self, slot: usize) -> Result<()> {
+        let (swa_layers, swa_slot_bytes) = self.backend.swa_snapshot_layout(slot);
+        if swa_layers == 0 || swa_slot_bytes == 0 {
+            return Ok(());
+        }
+        let mut snap = self.slots[slot].acquire_snapshot_buffer(swa_layers, swa_slot_bytes, &[]);
+        snap.tokens.clear();
+        snap.tokens.extend_from_slice(&self.slots[slot].live_tokens);
+        self.backend.copy_swa_snapshot_to_host(slot, &mut snap)?;
+        self.slots[slot].swa_snaps.insert(snap);
+        Ok(())
+    }
+
+    fn restore_swa_snapshot_for_slot(&mut self, slot: usize, idx: usize) -> Result<usize> {
+        self.slots[slot].swa_snaps.touch(idx);
+        let snap_len = {
+            let snap = self.slots[slot].swa_snaps.get(idx);
+            self.backend.restore_swa_snapshot_from_host(slot, snap)?;
+            snap.tokens.len()
+        };
+        self.slots[slot].pos = snap_len;
+        self.slots[slot].live_tokens.truncate(snap_len);
+        Ok(snap_len)
+    }
+
+    /// Prefills `tokens` in chunks on slot 0 and returns the last token's FP32 logits (`[vocab]`).
+    pub fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
+        ensure!(!tokens.is_empty(), "prefill requires at least one token");
+        self.slots.ensure_slot_growth(0, tokens.len())?;
+        self.slots[0].active = true;
+        self.prefill_chunks_for_slot(0, tokens, tokens, true)
+    }
+
+    /// Prefills `tokens` with exact in-place prefix caching on slot 0 and returns
+    /// `(last_logits, cached_tokens)`.
+    pub fn prefill_cached(&mut self, tokens: &[u32]) -> Result<(Vec<f32>, usize)> {
+        self.prefill_slot_cached_internal(0, tokens, tokens, &[])
+    }
+
+    /// Prefills `tokens` on slot 0 and returns FP32 logits for every position
+    /// (`[tokens.len() * vocab]`).
+    pub fn prefill_all_logits(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
+        ensure!(!tokens.is_empty(), "prefill requires at least one token");
+        self.slots.ensure_slot_growth(0, tokens.len())?;
+        self.slots[0].active = true;
+        let v = self.spec.vocab;
+        let logit_chunk = self.max_chunk.min(MAX_DECODER_LOGIT_ROWS);
+        let mut all = Vec::with_capacity(tokens.len() * v);
+        let mut offset = 0usize;
+        while offset < tokens.len() {
+            let chunk = &tokens[offset..(offset + logit_chunk).min(tokens.len())];
+            let pos0 = self.slots[0].pos;
+            let global_base = self.slots[0].global_base;
+            let global_limit = self.slots[0].global_limit();
+            self.backend.forward_chunk(
+                chunk,
+                DecoderKvMode::SingleSlot {
+                    slot: 0,
+                    pos0,
+                    global_base,
+                    global_limit,
+                },
+                true,
+                true,
+                false,
+            )?;
+            self.slots[0].pos += chunk.len();
+            self.slots[0].live_tokens.extend_from_slice(chunk);
+            let host = self.backend.read_logits(chunk.len())?;
+            all.extend_from_slice(&host);
+            offset += chunk.len();
+        }
+        Ok(all)
+    }
+
+    /// Runs a single decode step on slot 0 and returns FP32 logits (`[vocab]`).
+    pub fn step(&mut self, token: u32) -> Result<Vec<f32>> {
+        self.slots.ensure_slot_growth(0, 1)?;
+        let pos0 = self.slots[0].pos;
+        let global_base = self.slots[0].global_base;
+        let global_limit = self.slots[0].global_limit();
+        self.backend.forward_chunk(
+            &[token],
+            DecoderKvMode::SingleSlot {
+                slot: 0,
+                pos0,
+                global_base,
+                global_limit,
+            },
+            true,
+            true,
+            false,
+        )?;
+        self.slots[0].pos += 1;
+        self.slots[0].live_tokens.push(token);
+        self.backend.read_logits(1)
+    }
+
+    /// Runs a single greedy decode step on slot 0 returning the argmax token ID.
+    pub fn step_greedy(&mut self, token: u32) -> Result<u32> {
+        self.slots.ensure_slot_growth(0, 1)?;
+        let pos0 = self.slots[0].pos;
+        let global_base = self.slots[0].global_base;
+        let global_limit = self.slots[0].global_limit();
+        self.backend.forward_chunk(
+            &[token],
+            DecoderKvMode::SingleSlot {
+                slot: 0,
+                pos0,
+                global_base,
+                global_limit,
+            },
+            true,
+            true,
+            true,
+        )?;
+        self.slots[0].pos += 1;
+        self.slots[0].live_tokens.push(token);
+        self.backend.read_argmax_one()
+    }
+
+    /// Runs a single decode step on slot 0 and samples one token using `sampling`.
+    pub fn step_sample(
+        &mut self,
+        token: u32,
+        sampling: &SamplingParams,
+        rng: &mut u64,
+    ) -> Result<u32> {
+        if sampling.is_greedy() {
+            return self.step_greedy(token);
+        }
+        let logits = self.step(token)?;
+        Ok(sample_logits_host(&logits, sampling, rng))
+    }
+
+    /// Runs one batched decode step across `slots` (`1..=max_batch`), returning one next token ID
+    /// per active slot.
+    pub fn step_batch_tokens(
+        &mut self,
+        slots: &[usize],
+        tokens: &[u32],
+        samplings: &[SamplingParams],
+    ) -> Result<Vec<u32>> {
+        let batch_lim = self.backend.max_batch_limit().min(MAX_DECODER_LOGIT_ROWS);
+        ensure!(
+            !slots.is_empty() && slots.len() == tokens.len() && slots.len() == samplings.len(),
+            "step_batch_tokens requires equal non-empty slots/tokens/samplings lengths"
+        );
+        ensure!(
+            slots.len() <= batch_lim,
+            "batch size {} exceeds backend batch limit ({batch_lim})",
+            slots.len()
+        );
+        for &s in slots {
+            ensure!(
+                s < self.max_batch,
+                "slot {s} out of bounds (max_batch={})",
+                self.max_batch
+            );
+            self.slots.ensure_slot_growth(s, 1)?;
+        }
+
+        let b = slots.len();
+        let mut positions = [0usize; MAX_DECODER_LOGIT_ROWS];
+        let mut global_bases = [0usize; MAX_DECODER_LOGIT_ROWS];
+        let mut global_limits = [0usize; MAX_DECODER_LOGIT_ROWS];
+        for (i, &s) in slots.iter().enumerate() {
+            positions[i] = self.slots[s].pos;
+            global_bases[i] = self.slots[s].global_base;
+            global_limits[i] = self.slots[s].global_limit();
+        }
+
+        let all_greedy = samplings.iter().all(|s| s.is_greedy());
+        self.backend.forward_chunk(
+            tokens,
+            DecoderKvMode::BatchedSlots {
+                slots,
+                positions: &positions[..b],
+                global_bases: &global_bases[..b],
+                global_limits: &global_limits[..b],
+            },
+            true,
+            true,
+            all_greedy,
+        )?;
+
+        for (&s, &tok) in slots.iter().zip(tokens.iter()) {
+            self.slots[s].pos += 1;
+            self.slots[s].live_tokens.push(tok);
+        }
+
+        if all_greedy {
+            self.backend.read_argmax(b)
+        } else {
+            let v = self.spec.vocab;
+            let host = self.backend.read_logits(b)?;
+            let mut out = Vec::with_capacity(b);
+            for (bi, (&s, samp)) in slots.iter().zip(samplings.iter()).enumerate() {
+                let row = &host[bi * v..(bi + 1) * v];
+                out.push(sample_logits_host(row, samp, &mut self.slots[s].rng_state));
+            }
+            Ok(out)
+        }
+    }
+
+    fn prefill_slot_cached_internal(
+        &mut self,
+        slot: usize,
+        tokens: &[u32],
+        cache_key: &[u32],
+        save_points: &[usize],
+    ) -> Result<(Vec<f32>, usize)> {
+        ensure!(
+            slot < self.max_batch,
+            "slot {slot} out of bounds (max_batch={})",
+            self.max_batch
+        );
+        ensure!(!tokens.is_empty(), "prefill requires at least one token");
+        ensure!(
+            cache_key.len() == tokens.len(),
+            "cache_key length {} != tokens length {}",
+            cache_key.len(),
+            tokens.len()
+        );
+        ensure!(
+            tokens.len() <= self.capacity,
+            "prefill exceeds capacity {}",
+            self.capacity
+        );
+
+        let has_warm_prefix = !self.slots[slot].live_tokens.is_empty()
+            && self.slots[slot]
+                .live_tokens
+                .first()
+                .zip(cache_key.first())
+                .is_some_and(|(a, b)| a == b);
+        let preserved = self
+            .slots
+            .reserve_slot_global_span(slot, tokens.len(), has_warm_prefix)?;
+
+        let cached_tokens = if preserved {
+            match self
+                .slots
+                .plan_prefix_reuse(slot, cache_key, self.swa_window)
+            {
+                PrefixReusePlan::Live(live_usable) => {
+                    self.slots[slot].pos = live_usable;
+                    self.slots[slot].live_tokens.truncate(live_usable);
+                    live_usable
+                }
+                PrefixReusePlan::RestoreSnapshot { idx, .. } => {
+                    self.restore_swa_snapshot_for_slot(slot, idx)?
+                }
+                PrefixReusePlan::Reset => {
+                    self.reset_slot(slot);
+                    0
+                }
+            }
+        } else {
+            0
+        };
+
+        let snap_cuts = if self.swa_window < usize::MAX {
+            plan_snapshot_cuts(save_points, cached_tokens, tokens.len())
+        } else {
+            Vec::new()
+        };
+
+        let mut cursor = cached_tokens;
+        for cut in snap_cuts {
+            if cut > cursor {
+                self.prefill_chunks_for_slot(
+                    slot,
+                    &tokens[cursor..cut],
+                    &cache_key[cursor..cut],
+                    false,
+                )?;
+                self.capture_swa_snapshot_for_slot(slot)?;
+                cursor = cut;
+            }
+        }
+        if self.swa_window < usize::MAX
+            && cursor == tokens.len() - 1
+            && self.slots[slot].pos > 0
+            && !self.slots[slot]
+                .swa_snaps
+                .contains_key(&self.slots[slot].live_tokens)
+        {
+            self.capture_swa_snapshot_for_slot(slot)?;
+        }
+        let last_logits =
+            self.prefill_chunks_for_slot(slot, &tokens[cursor..], &cache_key[cursor..], true)?;
+        Ok((last_logits, cached_tokens))
+    }
+
+    fn prefill_chunks_for_slot(
+        &mut self,
+        slot: usize,
+        tokens: &[u32],
+        cache_keys: &[u32],
+        return_last_logits: bool,
+    ) -> Result<Vec<f32>> {
+        let mut last_logits = Vec::new();
+        let mut offset = 0usize;
+        while offset < tokens.len() {
+            let end = (offset + self.max_chunk).min(tokens.len());
+            let chunk = &tokens[offset..end];
+            let key_chunk = &cache_keys[offset..end];
+            let is_last = return_last_logits && end == tokens.len();
+            let pos0 = self.slots[slot].pos;
+            let global_base = self.slots[slot].global_base;
+            let global_limit = self.slots[slot].global_limit();
+            self.backend.forward_chunk(
+                chunk,
+                DecoderKvMode::SingleSlot {
+                    slot,
+                    pos0,
+                    global_base,
+                    global_limit,
+                },
+                is_last,
+                false,
+                false,
+            )?;
+            self.slots[slot].pos += chunk.len();
+            self.slots[slot].live_tokens.extend_from_slice(key_chunk);
+            if is_last {
+                last_logits = self.backend.read_logits(1)?;
+            }
+            offset = end;
+        }
+        Ok(last_logits)
+    }
+}
+
+impl<B: DecoderBackend> BatchModel for GenericDecoderEngine<B> {
+    type Sampling = SamplingParams;
+
+    fn name(&self) -> &'static str {
+        self.backend.backend_name()
+    }
+
+    fn max_batch(&self) -> usize {
+        self.max_batch
+    }
+
+    fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    fn has_spec(&self) -> bool {
+        false
+    }
+
+    fn make_sampling(&self, sampling: SamplingParams) -> Result<Self::Sampling> {
+        Ok(sampling)
+    }
+
+    fn prefill_slot(
+        &mut self,
+        slot: usize,
+        prompt: &[u32],
+        sampling: Self::Sampling,
+    ) -> Result<u32> {
+        Ok(self
+            .prefill_slot_cached(slot, prompt, prompt, &[], &[], sampling)?
+            .first_token)
+    }
+
+    fn prefill_slot_cached(
+        &mut self,
+        slot: usize,
+        prompt: &[u32],
+        key: &[u32],
+        media: &[BatchMedia<'_>],
+        save_points: &[usize],
+        sampling: Self::Sampling,
+    ) -> Result<BatchPrefillResult> {
+        ensure!(
+            media.is_empty(),
+            "multimodal inputs are not supported by generic decoder `{}`",
+            self.spec.arch_name
+        );
+        ensure!(
+            slot < self.max_batch,
+            "slot {slot} out of bounds (max_batch={})",
+            self.max_batch
+        );
+        self.slots[slot].rng_state = sampling.seed;
+        let (logits, cached_tokens) =
+            self.prefill_slot_cached_internal(slot, prompt, key, save_points)?;
+        let first_token = sample_logits_host(&logits, &sampling, &mut self.slots[slot].rng_state);
+        Ok(BatchPrefillResult {
+            first_token,
+            cached_tokens,
+            vision_seconds: 0.0,
+            vision_cached: 0,
+        })
+    }
+
+    fn slot_position(&self, slot: usize) -> usize {
+        Self::slot_position(self, slot)
+    }
+
+    fn spec_step_slot0(
+        &mut self,
+        token: u32,
+        _max_remaining: usize,
+        sampling: Self::Sampling,
+    ) -> Result<SpecStepOutput> {
+        let toks = self.step_batch_tokens(&[0], &[token], &[sampling])?;
+        Ok(SpecStepOutput {
+            tokens: toks,
+            drafted: 0,
+        })
+    }
+
+    fn step_batch(
+        &mut self,
+        slots: &[usize],
+        tokens: &[u32],
+        samplings: &[Self::Sampling],
+    ) -> Result<Vec<u32>> {
+        self.step_batch_tokens(slots, tokens, samplings)
+    }
+
+    fn can_admit(&self, slot: usize, prompt_tokens: usize) -> bool {
+        self.can_admit_slot(slot, prompt_tokens)
+    }
+
+    fn release_slot(&mut self, slot: usize) {
+        if let Some(s) = self.slots.get_mut(slot) {
+            s.active = false;
+        }
+    }
+}
+
+/// Applies exact QK-norm (None / Weightless / learned RMSNorm) + half-split RoPE (with
+/// optional `partial_rotary_factor`) and writes K/V rows into a linear or ring BF16 KV cache.
+///
+/// Used by `CudaDecoderBackend` and `MetalDecoderBackend` for architectures without weightless
+/// QK-norm (`QkNormSpec::None`, e.g. Llama 3 / Mistral) or non-128 `head_dim`.
+#[expect(
+    clippy::too_many_arguments,
+    clippy::similar_names,
+    reason = "exact host QK-norm + RoPE + KV cache append shared across CUDA and Metal backends"
+)]
+pub(crate) fn apply_rope_and_kv_append_host(
+    q_bytes: &mut [u8],
+    k_bytes: &mut [u8],
+    v_bytes: &[u8],
+    kv_k_bytes: &mut [u8],
+    kv_v_bytes: &mut [u8],
+    pos0: usize,
+    n_toks: usize,
+    n_q: usize,
+    n_kv: usize,
+    head_dim: usize,
+    qk_norm: QkNormSpec,
+    q_norm_w: Option<&[u8]>,
+    k_norm_w: Option<&[u8]>,
+    pos_enc: &PosEncSpec,
+    kv_cap: usize,
+    is_ring: bool,
+) {
+    let apply_head_norm = |vec_bytes: &mut [u8], w_bytes: Option<&[u8]>| match qk_norm {
+        QkNormSpec::None | QkNormSpec::L2Clip { .. } => {}
+        QkNormSpec::Weightless { eps, .. } => {
+            let mut ss = 0.0_f32;
+            for ch in vec_bytes.as_chunks::<2>().0 {
+                let v = bf16_bits_to_f32(u16::from_le_bytes(*ch));
+                ss = v.mul_add(v, ss);
+            }
+            let inv = 1.0_f32 / (ss / head_dim as f32 + eps).sqrt();
+            for ch in vec_bytes.as_chunks_mut::<2>().0 {
+                let v = bf16_bits_to_f32(u16::from_le_bytes(*ch)) * inv;
+                *ch = bf16::from_f32(v).to_le_bytes();
+            }
+        }
+        QkNormSpec::RmsNorm { eps, .. } => {
+            let mut ss = 0.0_f32;
+            for ch in vec_bytes.as_chunks::<2>().0 {
+                let v = bf16_bits_to_f32(u16::from_le_bytes(*ch));
+                ss = v.mul_add(v, ss);
+            }
+            let inv = 1.0_f32 / (ss / head_dim as f32 + eps).sqrt();
+            if let Some(wb) = w_bytes {
+                for (ch, wch) in vec_bytes
+                    .as_chunks_mut::<2>()
+                    .0
+                    .iter_mut()
+                    .zip(wb.as_chunks::<2>().0)
+                {
+                    let v = bf16_bits_to_f32(u16::from_le_bytes(*ch)) * inv;
+                    let w = bf16_bits_to_f32(u16::from_le_bytes(*wch));
+                    *ch = bf16::from_f32(v * w).to_le_bytes();
+                }
+            }
+        }
+    };
+
+    let (use_rope, theta, rot_dim) = match *pos_enc {
+        PosEncSpec::Rope {
+            theta,
+            partial_rotary_factor,
+        }
+        | PosEncSpec::MRope {
+            theta,
+            partial_rotary_factor,
+            ..
+        } => {
+            #[expect(
+                clippy::cast_sign_loss,
+                reason = "head_dim and clamped partial_rotary_factor are non-negative"
+            )]
+            let rd = (((head_dim as f64) * partial_rotary_factor.max(0.0)).round() as usize)
+                .min(head_dim)
+                & !1usize;
+            (rd > 0, theta, rd)
+        }
+        PosEncSpec::None | PosEncSpec::RelativeBias { .. } => (false, 1.0, 0),
+    };
+    let half_rot = rot_dim / 2;
+    let head_bytes = head_dim * 2;
+    let kv_row_bytes = n_kv * head_bytes;
+
+    for t in 0..n_toks {
+        let pos = (pos0 + t) as f64;
+        for h in 0..n_q {
+            let off = (t * n_q + h) * head_bytes;
+            let slice = &mut q_bytes[off..off + head_bytes];
+            apply_head_norm(slice, q_norm_w);
+            if use_rope {
+                apply_half_split_rope(slice, pos, theta, half_rot);
+            }
+        }
+        let kv_slot = if is_ring {
+            (pos0 + t) % kv_cap
+        } else {
+            pos0 + t
+        };
+        let dst_row_off = kv_slot * kv_row_bytes;
+        for h in 0..n_kv {
+            let off = (t * n_kv + h) * head_bytes;
+            let slice = &mut k_bytes[off..off + head_bytes];
+            apply_head_norm(slice, k_norm_w);
+            if use_rope {
+                apply_half_split_rope(slice, pos, theta, half_rot);
+            }
+            let dst_off = dst_row_off + h * head_bytes;
+            kv_k_bytes[dst_off..dst_off + head_bytes].copy_from_slice(slice);
+            kv_v_bytes[dst_off..dst_off + head_bytes]
+                .copy_from_slice(&v_bytes[off..off + head_bytes]);
+        }
+    }
+}
+
+fn apply_half_split_rope(head_bytes: &mut [u8], pos: f64, theta: f64, half_rot: usize) {
+    let rot_dim_f = (half_rot * 2) as f64;
+    for i in 0..half_rot {
+        let freq = pos / theta.powf((2 * i) as f64 / rot_dim_f);
+        let (sn, cs) = freq.sin_cos();
+        let o0 = i * 2;
+        let o1 = (i + half_rot) * 2;
+        let x0 = f64::from(bf16_bits_to_f32(u16::from_le_bytes([
+            head_bytes[o0],
+            head_bytes[o0 + 1],
+        ])));
+        let x1 = f64::from(bf16_bits_to_f32(u16::from_le_bytes([
+            head_bytes[o1],
+            head_bytes[o1 + 1],
+        ])));
+        let r0 = (x0 * cs - x1 * sn) as f32;
+        let r1 = (x1 * cs + x0 * sn) as f32;
+        head_bytes[o0..o0 + 2].copy_from_slice(&bf16::from_f32(r0).to_le_bytes());
+        head_bytes[o1..o1 + 2].copy_from_slice(&bf16::from_f32(r1).to_le_bytes());
+    }
+}
+
+/// Exact causal GQA softmax attention over BF16 KV cache (linear or sliding-window ring) with
+/// optional sigmoid output gate. Used as fallback for `head_dim != 128` or `n_q / n_kv > 16`.
+#[expect(
+    clippy::too_many_arguments,
+    clippy::similar_names,
+    reason = "exact host GQA attention fallback shared by CUDA and Metal generic decoder backends"
+)]
+pub(crate) fn run_gqa_attn_host(
+    q_bytes: &[u8],
+    kv_k_bytes: &[u8],
+    kv_v_bytes: &[u8],
+    gate_bytes: Option<&[u8]>,
+    out_bytes: &mut [u8],
+    pos0: usize,
+    n_toks: usize,
+    n_q: usize,
+    n_kv: usize,
+    head_dim: usize,
+    scale: f32,
+    window: usize,
+    kv_cap: usize,
+    is_ring: bool,
+) {
+    let gqa = n_q / n_kv;
+    let head_bytes = head_dim * 2;
+    let mut scores = Vec::new();
+    let mut acc = vec![0.0_f32; head_dim];
+
+    for t in 0..n_toks {
+        let q_pos = pos0 + t;
+        let k_start = if window > 0 {
+            q_pos.saturating_add(1).saturating_sub(window)
+        } else {
+            0
+        };
+        let k_len = q_pos + 1 - k_start;
+        scores.resize(k_len, 0.0);
+
+        for h in 0..n_q {
+            let kv_h = h / gqa;
+            let q_off = (t * n_q + h) * head_bytes;
+            let q_slice = &q_bytes[q_off..q_off + head_bytes];
+
+            let mut max_s = f32::NEG_INFINITY;
+            for (ki, score_slot) in scores.iter_mut().enumerate() {
+                let p = k_start + ki;
+                let slot = if is_ring { p % kv_cap } else { p };
+                let k_off = (slot * n_kv + kv_h) * head_bytes;
+                let k_slice = &kv_k_bytes[k_off..k_off + head_bytes];
+                let mut dot = 0.0_f32;
+                for d in 0..head_dim {
+                    let qv =
+                        bf16_bits_to_f32(u16::from_le_bytes([q_slice[d * 2], q_slice[d * 2 + 1]]));
+                    let kv =
+                        bf16_bits_to_f32(u16::from_le_bytes([k_slice[d * 2], k_slice[d * 2 + 1]]));
+                    dot = qv.mul_add(kv, dot);
+                }
+                let s = dot * scale;
+                *score_slot = s;
+                if s > max_s {
+                    max_s = s;
+                }
+            }
+
+            let mut sum_exp = 0.0_f32;
+            for s in &mut scores {
+                let w = (*s - max_s).exp();
+                *s = w;
+                sum_exp += w;
+            }
+            let inv_sum = 1.0_f32 / sum_exp.max(1e-30);
+            acc.fill(0.0);
+            for (ki, &w_raw) in scores.iter().enumerate() {
+                let w = w_raw * inv_sum;
+                let p = k_start + ki;
+                let slot = if is_ring { p % kv_cap } else { p };
+                let v_off = (slot * n_kv + kv_h) * head_bytes;
+                let v_slice = &kv_v_bytes[v_off..v_off + head_bytes];
+                for (d, a) in acc.iter_mut().enumerate() {
+                    let vv =
+                        bf16_bits_to_f32(u16::from_le_bytes([v_slice[d * 2], v_slice[d * 2 + 1]]));
+                    *a = w.mul_add(vv, *a);
+                }
+            }
+
+            let o_slice = &mut out_bytes[q_off..q_off + head_bytes];
+            if let Some(gb) = gate_bytes {
+                let g_slice = &gb[q_off..q_off + head_bytes];
+                for (d, &v) in acc.iter().enumerate() {
+                    let gv =
+                        bf16_bits_to_f32(u16::from_le_bytes([g_slice[d * 2], g_slice[d * 2 + 1]]));
+                    let sig = 1.0_f32 / (1.0_f32 + (-gv).exp());
+                    o_slice[d * 2..d * 2 + 2]
+                        .copy_from_slice(&bf16::from_f32(v * sig).to_le_bytes());
+                }
+            } else {
+                for (d, &v) in acc.iter().enumerate() {
+                    o_slice[d * 2..d * 2 + 2].copy_from_slice(&bf16::from_f32(v).to_le_bytes());
+                }
+            }
+        }
+    }
+}
+
+/// Converts BF16 `[rows, vocab]` logits into FP32 applying `output_multiplier` and optional
+/// `logit_softcap`, and optionally computes per-row argmax IDs.
+pub(crate) fn bf16_logits_to_f32_host(
+    bf16_bytes: &[u8],
+    rows: usize,
+    vocab: usize,
+    output_multiplier: f32,
+    logit_softcap: Option<f32>,
+    out_f32: &mut [f32],
+    out_argmax: Option<&mut [u32]>,
+) {
+    let softcap = logit_softcap.filter(|&c| c > 0.0);
+    for (i, ch) in bf16_bytes[..rows * vocab * 2]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .enumerate()
+    {
+        let mut v = bf16_bits_to_f32(u16::from_le_bytes(*ch)) * output_multiplier;
+        if let Some(cap) = softcap {
+            v = cap * (v / cap).tanh();
+        }
+        out_f32[i] = v;
+    }
+    if let Some(am) = out_argmax {
+        for r in 0..rows {
+            am[r] = argmax_f32(&out_f32[r * vocab..(r + 1) * vocab]);
+        }
+    }
+}
+
+/// Helper returning `1` for `OnePlusW` / `Centered` RMSNorm and `0` for `Standard`.
+#[inline]
+#[must_use]
+pub(crate) const fn norm_plus_one_flag(kind: NormKind) -> u32 {
+    match kind {
+        NormKind::OnePlusW | NormKind::Centered => 1,
+        NormKind::Standard | NormKind::Weightless => 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kv_pool::MAX_SWA_SNAPSHOTS;
+
+    /// Deterministic CPU-only mock [`DecoderBackend`] driven by any [`DecoderArchSpec`].
+    struct MockDecoderBackend {
+        spec: DecoderArchSpec,
+        max_batch: usize,
+        has_swa: bool,
+        slot_swa_state: Vec<Vec<u8>>,
+        forward_chunks: Vec<usize>,
+        logits: Vec<f32>,
+        argmax_ids: Vec<u32>,
+    }
+
+    impl MockDecoderBackend {
+        fn new(spec: DecoderArchSpec, max_batch: usize) -> Self {
+            let has_swa = spec.layers.iter().any(|l| {
+                matches!(
+                    l.mixer,
+                    MixerSpec::GqaAttn {
+                        window: Some(_),
+                        ..
+                    }
+                )
+            });
+            Self {
+                spec,
+                max_batch,
+                has_swa,
+                slot_swa_state: vec![vec![0u8; 16]; max_batch],
+                forward_chunks: Vec::new(),
+                logits: Vec::new(),
+                argmax_ids: Vec::new(),
+            }
+        }
+
+        fn predict_next(&self, tok: u32, pos: usize) -> u32 {
+            // Mix architecture depth & norm kind so each architecture has a deterministic signature.
+            let salt = self.spec.layers.len()
+                + usize::from(self.spec.final_norm.kind == NormKind::OnePlusW);
+            ((tok as usize + pos + salt) % self.spec.vocab) as u32
+        }
+    }
+
+    impl DecoderBackend for MockDecoderBackend {
+        fn backend_name(&self) -> &'static str {
+            "generic_decoder_mock"
+        }
+
+        fn device_name(&self) -> String {
+            format!("Mock CPU ({})", self.spec.arch_name)
+        }
+
+        fn arch_spec(&self) -> &DecoderArchSpec {
+            &self.spec
+        }
+
+        fn total_weight_bytes(&self) -> usize {
+            self.spec.layers.len() * 1024
+        }
+
+        fn max_batch_limit(&self) -> usize {
+            self.max_batch
+        }
+
+        fn forward_chunk(
+            &mut self,
+            tokens: &[u32],
+            kv_mode: DecoderKvMode<'_>,
+            compute_logits: bool,
+            all_rows_logits: bool,
+            _run_argmax: bool,
+        ) -> Result<()> {
+            self.forward_chunks.push(tokens.len());
+            let mut row_targets = Vec::with_capacity(tokens.len());
+            match kv_mode {
+                DecoderKvMode::SingleSlot { slot, pos0, .. } => {
+                    for (i, &tok) in tokens.iter().enumerate() {
+                        let p = pos0 + i;
+                        self.slot_swa_state[slot][0..8].copy_from_slice(&(p as u64).to_le_bytes());
+                        self.slot_swa_state[slot][8..12].copy_from_slice(&tok.to_le_bytes());
+                        row_targets.push(self.predict_next(tok, p));
+                    }
+                }
+                DecoderKvMode::BatchedSlots {
+                    slots, positions, ..
+                } => {
+                    for ((&slot, &pos), &tok) in
+                        slots.iter().zip(positions.iter()).zip(tokens.iter())
+                    {
+                        self.slot_swa_state[slot][0..8]
+                            .copy_from_slice(&(pos as u64).to_le_bytes());
+                        self.slot_swa_state[slot][8..12].copy_from_slice(&tok.to_le_bytes());
+                        row_targets.push(self.predict_next(tok, pos));
+                    }
+                }
+            }
+            if compute_logits {
+                let rows = if all_rows_logits {
+                    &row_targets[..]
+                } else {
+                    &row_targets[row_targets.len() - 1..]
+                };
+                self.logits.clear();
+                self.logits.resize(rows.len() * self.spec.vocab, -8.0);
+                self.argmax_ids.clear();
+                let cap = self.spec.lm_head.logit_softcap;
+                for (r, &target_tok) in rows.iter().enumerate() {
+                    let mut hi = 8.0_f32;
+                    if let Some(c) = cap {
+                        hi = c * (hi / c).tanh();
+                    }
+                    self.logits[r * self.spec.vocab + target_tok as usize] = hi;
+                    self.argmax_ids.push(target_tok);
+                }
+            }
+            Ok(())
+        }
+
+        fn read_logits(&self, rows: usize) -> Result<Vec<f32>> {
+            Ok(self.logits[..rows * self.spec.vocab].to_vec())
+        }
+
+        fn read_argmax(&self, rows: usize) -> Result<Vec<u32>> {
+            Ok(self.argmax_ids[..rows].to_vec())
+        }
+
+        fn swa_snapshot_layout(&self, _slot: usize) -> (usize, usize) {
+            if self.has_swa { (1, 16) } else { (0, 0) }
+        }
+
+        fn copy_swa_snapshot_to_host(
+            &self,
+            slot: usize,
+            snap: &mut SwaPrefixSnapshot,
+        ) -> Result<()> {
+            if self.has_swa {
+                snap.swa_k[0].copy_from_slice(&self.slot_swa_state[slot]);
+                snap.swa_v[0].copy_from_slice(&self.slot_swa_state[slot]);
+            }
+            Ok(())
+        }
+
+        fn restore_swa_snapshot_from_host(
+            &mut self,
+            slot: usize,
+            snap: &SwaPrefixSnapshot,
+        ) -> Result<()> {
+            if self.has_swa {
+                self.slot_swa_state[slot].copy_from_slice(&snap.swa_k[0]);
+            }
+            Ok(())
+        }
+    }
+
+    fn greedy() -> SamplingParams {
+        SamplingParams {
+            temperature: 0.0,
+            top_p: 1.0,
+            min_p: 0.0,
+            top_k: 0,
+            seed: 42,
+        }
+    }
+
+    #[test]
+    fn generic_engine_runs_llama3_dense_with_live_prefix_reuse() {
+        let spec = DecoderArchSpec::from_hf_config_str(
+            r#"{
+                "model_type": "llama",
+                "hidden_size": 128,
+                "intermediate_size": 256,
+                "num_hidden_layers": 4,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "vocab_size": 64,
+                "rms_norm_eps": 1e-5,
+                "rope_theta": 500000.0
+            }"#,
+        )
+        .unwrap();
+        let mut engine =
+            GenericDecoderEngine::from_backend(MockDecoderBackend::new(spec, 4), 128, 4, 4)
+                .unwrap();
+
+        let p1: Vec<u32> = (1..11).collect();
+        let (logits, cached) = engine.prefill_cached(&p1).unwrap();
+        assert_eq!(cached, 0);
+        assert_eq!(logits.len(), 64);
+        assert_eq!(engine.position(), 10);
+        assert_eq!(engine.backend().forward_chunks, vec![4, 4, 2]);
+
+        // Global-only Llama 3 can fork ANY prefix directly in-place without SWA snapshots!
+        let mut p2 = p1[..6].to_vec();
+        p2.extend([20, 21]);
+        let (_, cached2) = engine.prefill_cached(&p2).unwrap();
+        assert_eq!(cached2, 6);
+        assert_eq!(engine.position(), 8);
+
+        let next = engine.step_greedy(21).unwrap();
+        assert_eq!(engine.position(), 9);
+        assert_eq!(next, 21 + 8 + 4);
+    }
+
+    #[test]
+    fn generic_engine_runs_gemma3_swa_global_hybrid_with_snapshots_and_softcap() {
+        let spec = DecoderArchSpec::from_hf_config_str(
+            r#"{
+                "model_type": "gemma3_text",
+                "hidden_size": 128,
+                "intermediate_size": 256,
+                "num_hidden_layers": 6,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 32,
+                "vocab_size": 64,
+                "sliding_window": 8,
+                "sliding_window_pattern": 6,
+                "final_logit_softcapping": 30.0
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(spec.final_norm.kind, NormKind::OnePlusW);
+        assert_eq!(spec.lm_head.logit_softcap, Some(30.0));
+        let mut engine =
+            GenericDecoderEngine::from_backend(MockDecoderBackend::new(spec, 2), 128, 2, 8)
+                .unwrap();
+
+        let p1: Vec<u32> = (1..13).collect(); // 12 tokens > swa_window(8)
+        let r1 = engine
+            .prefill_slot_cached(0, &p1, &p1, &[], &[6], greedy())
+            .unwrap();
+        assert_eq!(r1.cached_tokens, 0);
+
+        // Fork at savepoint 6 after SWA wrap -> restores host-RAM SWA snapshot!
+        let mut p2 = p1[..6].to_vec();
+        p2.extend([40, 41]);
+        let r2 = engine
+            .prefill_slot_cached(0, &p2, &p2, &[], &[], greedy())
+            .unwrap();
+        assert_eq!(r2.cached_tokens, 6);
+        assert_eq!(engine.slot_position(0), 8);
+
+        // Verify LRU snapshot bound holds under repeated prefix forks.
+        for k in 0..(MAX_SWA_SNAPSHOTS + 2) {
+            let mut pk = p1[..6].to_vec();
+            pk.extend([50 + k as u32, 51 + k as u32]);
+            let _ = engine
+                .prefill_slot_cached(0, &pk, &pk, &[], &[], greedy())
+                .unwrap();
+            assert!(engine.slots[0].swa_snaps.len() <= MAX_SWA_SNAPSHOTS);
+        }
+    }
+
+    #[test]
+    fn generic_engine_runs_qwen3_qknorm_continuous_batching_and_muse_glimmer_52l() {
+        // 1. Qwen 3 with QK-norm through BatchModel continuous batching
+        let q3_spec = DecoderArchSpec::from_hf_config_str(
+            r#"{
+                "model_type": "qwen3",
+                "hidden_size": 128,
+                "intermediate_size": 256,
+                "num_hidden_layers": 4,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 32,
+                "vocab_size": 64
+            }"#,
+        )
+        .unwrap();
+        let mut q3 =
+            GenericDecoderEngine::from_backend(MockDecoderBackend::new(q3_spec, 4), 128, 4, 8)
+                .unwrap();
+        assert!(q3.can_admit(0, 8));
+        let t0 = q3.prefill_slot(0, &[1, 2, 3, 4], greedy()).unwrap();
+        let t1 = q3.prefill_slot(1, &[10, 11, 12], greedy()).unwrap();
+        let next = q3
+            .step_batch(&[0, 1], &[t0, t1], &[greedy(), greedy()])
+            .unwrap();
+        assert_eq!(next.len(), 2);
+        assert_eq!(q3.slot_position(0), 5);
+        assert_eq!(q3.slot_position(1), 4);
+        q3.release_slot(1);
+
+        // 2. Muse Glimmer 52L SWA+NoPE via DecoderArchSpec::from_hf_config_str
+        let mut mg_spec =
+            DecoderArchSpec::from_hf_config_str(r#"{"model_type": "muse_glimmer"}"#).unwrap();
+        mg_spec.vocab = 64;
+        assert_eq!(mg_spec.layers.len(), 52);
+        let mut mg =
+            GenericDecoderEngine::from_backend(MockDecoderBackend::new(mg_spec, 2), 4096, 2, 16)
+                .unwrap();
+        let first = mg.prefill_slot(0, &[2, 3, 4, 5], greedy()).unwrap();
+        let step1 = mg.step_greedy(first).unwrap();
+        assert_eq!(mg.position(), 5);
+        assert_eq!(step1, ((first as usize + 4 + 52) % 64) as u32);
+    }
+}

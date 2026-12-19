@@ -8,16 +8,21 @@ use std::{
 use anyhow::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
 use siphon::{Mistral5Config, MuseGlimmerKvMode, TekkenTokenizer};
-use siphon_runtime::metal::{
-    Mistral5DensePrecision, Mistral5KvPrecision, Mistral5MetalModel, Mistral5MoePrecision,
-    MuseGlimmerMetalModel, mistral5::DEFAULT_PREFILL_CHUNK,
+use siphon_runtime::{
+    decoder_engine::GenericMetalDecoderModel,
+    metal::{
+        Mistral5DensePrecision, Mistral5KvPrecision, Mistral5MetalModel, Mistral5MoePrecision,
+        MuseGlimmerMetalModel, mistral5::DEFAULT_PREFILL_CHUNK,
+    },
 };
+
+use crate::serve::engine::{ArchDispatch, ModelRegistry};
 
 use super::{
     Args,
     common::{
-        load_muse_glimmer_prompt, parse_tokens_file, run_mistral5_eval_ppl, run_mistral5_one,
-        run_muse_glimmer_bench,
+        load_muse_glimmer_prompt, parse_tokens_file, run_generic_decoder_bench,
+        run_mistral5_eval_ppl, run_mistral5_one, run_muse_glimmer_bench,
     },
 };
 
@@ -52,14 +57,24 @@ struct BatchOutputRow {
     reason = "CLI benchmark and batch evaluation loop for macOS Metal in one entrypoint"
 )]
 pub(super) fn run(args: &Args) -> Result<()> {
-    if siphon::detect_model_arch(&args.model_dir).ok() == Some(siphon::ModelArch::MuseGlimmer) {
-        return run_muse_glimmer(args);
-    }
-    if !Mistral5Config::is_mistral5_dir(&args.model_dir) {
-        bail!(
-            "macOS Metal `siphon bench` currently supports Mistral 5 and Muse Glimmer 1.5; {} is neither",
-            args.model_dir.display()
-        );
+    match ModelRegistry::resolve_dir(&args.model_dir) {
+        Ok(ArchDispatch::MuseGlimmer) => return run_muse_glimmer(args),
+        Ok(ArchDispatch::GenericDecoder(_)) => {
+            let batch = args.batch.clamp(1, 8);
+            let capacity = args.capacity.unwrap_or(4096);
+            let mut model = GenericMetalDecoderModel::load(&args.model_dir, capacity, batch)?;
+            return run_generic_decoder_bench(args, &mut model);
+        }
+        Ok(ArchDispatch::Mistral5) => {}
+        Ok(other) => {
+            bail!(
+                "macOS Metal `siphon bench` currently supports Mistral 5, Muse Glimmer 1.5, and standard dense HF models ({}); got '{}'",
+                ModelRegistry::supported_dense_arches().join(", "),
+                other.label()
+            );
+        }
+        Err(_) if Mistral5Config::is_mistral5_dir(&args.model_dir) => {}
+        Err(e) => return Err(e),
     }
 
     let cfg = Mistral5Config::load(&args.model_dir)?;

@@ -113,6 +113,64 @@ pub struct MuseGlimmerSpecial {
     pub eom: u32,
 }
 
+/// Generic HF chat template fallback family auto-selected from `tokenizer_config.json`
+/// and `config.json` `model_type` when no bespoke special-token protocol is registered.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GenericChatTemplate {
+    /// Plain `Role: content\n` fallback framing.
+    #[default]
+    Plain,
+    /// ChatML text framing (`<|im_start|>role\n...<|im_end|>\n`).
+    ChatMl,
+    /// Llama 3 Instruct header framing (`<|start_header_id|>role<|end_header_id|>\n\n...<|eot_id|>`).
+    Llama3,
+    /// Gemma 2 / 3 turn framing (`<start_of_turn>role\n...<end_of_turn>\n`).
+    Gemma,
+    /// Mistral Instruct `[INST] ... [/INST]` framing.
+    MistralInst,
+}
+
+impl GenericChatTemplate {
+    /// Infers the most appropriate generic HF chat template family from optional
+    /// `tokenizer_config.json` contents and `config.json` `model_type`.
+    #[must_use]
+    pub fn detect(tokenizer_config_json: Option<&str>, model_type: Option<&str>) -> Self {
+        if let Some(raw) = tokenizer_config_json
+            && let Ok(val) = serde_json::from_str::<Value>(raw)
+            && let Some(tmpl) = val.get("chat_template").and_then(Value::as_str)
+        {
+            if tmpl.contains("<|im_start|>") {
+                return Self::ChatMl;
+            }
+            if tmpl.contains("<|start_header_id|>") {
+                return Self::Llama3;
+            }
+            if tmpl.contains("<start_of_turn>") {
+                return Self::Gemma;
+            }
+            if tmpl.contains("[INST]") {
+                return Self::MistralInst;
+            }
+        }
+        if let Some(mt) = model_type {
+            let lower = mt.to_ascii_lowercase();
+            if lower.starts_with("qwen") {
+                return Self::ChatMl;
+            }
+            if lower.starts_with("llama") || lower.starts_with("mllama") {
+                return Self::Llama3;
+            }
+            if lower.starts_with("gemma") {
+                return Self::Gemma;
+            }
+            if lower.starts_with("mistral") || lower.starts_with("mixtral") {
+                return Self::MistralInst;
+            }
+        }
+        Self::Plain
+    }
+}
+
 /// Generic fallback special tokens for checkpoints without a recognized chat framing.
 #[derive(Clone, Copy, Debug)]
 pub struct GenericSpecial {
@@ -120,6 +178,7 @@ pub struct GenericSpecial {
     pub eos: u32,
     pub think_start: Option<u32>,
     pub think_end: Option<u32>,
+    pub template: GenericChatTemplate,
 }
 
 /// Detected chat framing and output-parsing protocol for a checkpoint's tokenizer.
@@ -308,14 +367,41 @@ impl Vocab {
         let tokenizer = Tokenizer::from_file(&path)
             .map_err(|e| anyhow::anyhow!("{e}"))
             .with_context(|| format!("loading {}", path.display()))?;
-        let mut vocab = Self::from_tokenizer(tokenizer)?;
+        let tok_cfg = std::fs::read_to_string(dir.join("tokenizer_config.json")).ok();
+        let cfg_str = std::fs::read_to_string(dir.join("config.json")).ok();
+        let model_type = cfg_str.as_deref().and_then(|s| {
+            serde_json::from_str::<Value>(s).ok().and_then(|v| {
+                v.get("text_config")
+                    .and_then(|tc| tc.get("model_type"))
+                    .or_else(|| v.get("model_type"))
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+            })
+        });
+        let mut vocab =
+            Self::from_tokenizer_with_hints(tokenizer, tok_cfg.as_deref(), model_type.as_deref())?;
         if let ChatProtocol::ChatMl(ref mut c) = vocab.protocol
             && (dir.join("encoding_qwen4.py").exists()
                 || dir.join("qwen4_detector.py").exists()
-                || std::fs::read_to_string(dir.join("config.json"))
-                    .is_ok_and(|cfg| cfg.contains("\"qwen4")))
+                || cfg_str
+                    .as_deref()
+                    .is_some_and(|cfg| cfg.contains("\"qwen4")))
         {
             c.xml_tool_calls = true;
+        }
+        Ok(vocab)
+    }
+
+    /// Builds a [`Vocab`] from a HuggingFace [`Tokenizer`] using optional `tokenizer_config.json`
+    /// and `config.json` `model_type` hints to select the generic HF chat template fallback.
+    pub fn from_tokenizer_with_hints(
+        tokenizer: Tokenizer,
+        tokenizer_config_json: Option<&str>,
+        model_type: Option<&str>,
+    ) -> anyhow::Result<Self> {
+        let mut vocab = Self::from_tokenizer(tokenizer)?;
+        if let ChatProtocol::Generic(ref mut g) = vocab.protocol {
+            g.template = GenericChatTemplate::detect(tokenizer_config_json, model_type);
         }
         Ok(vocab)
     }
@@ -475,6 +561,7 @@ impl Vocab {
                 eos,
                 think_start: opt_id(&["<think>"]),
                 think_end: opt_id(&["</think>"]),
+                template: GenericChatTemplate::Plain,
             })
         } else {
             anyhow::bail!("unsupported tokenizer: no recognized chat markers or EOS token found");

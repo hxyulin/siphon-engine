@@ -5,8 +5,11 @@
 //! [`TransformerConfig`]) into one uniform, composable per-layer specification used by
 //! kernel planning (`siphon-kernels`), memory budgeting, and generic runtime dispatch.
 
-use anyhow::{Result, bail, ensure};
+use std::{fs, path::Path};
+
+use anyhow::{Context as _, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::{
     LoopConfig, Mistral5Config, Mistral5FfnType, Mistral5MixerType, ModelConfig, MuseGlimmerConfig,
@@ -904,6 +907,377 @@ impl DecoderArchSpec {
         }
     }
 
+    /// Auto-detects and parses a Hugging Face `config.json` (or Mistral 5 `params.json`)
+    /// from either a model directory or a direct config file path into a validated
+    /// [`DecoderArchSpec`].
+    ///
+    /// Supports standard Hugging Face `model_type`s (`llama`, `mistral`, `mixtral`, `qwen2`,
+    /// `qwen3`, `qwen3_moe`, `gemma2`, `gemma3`, `gemma3_text`, `deepseek_v2`, `deepseek_v3`)
+    /// as well as Siphon flagship models (`muse_glimmer`, `mistral5`, `qwen4_moe`, `inkling2`).
+    pub fn from_hf_config_json(path: &Path) -> Result<Self> {
+        if path.is_dir() {
+            if Mistral5Config::is_mistral5_dir(path) {
+                let cfg = Mistral5Config::load(path)?;
+                let spec = Self::from_mistral5(&cfg)?;
+                spec.validate()?;
+                return Ok(spec);
+            }
+            let cfg_path = path.join("config.json");
+            let text = fs::read_to_string(&cfg_path)
+                .with_context(|| format!("reading {}", cfg_path.display()))?;
+            return Self::from_hf_config_str(&text)
+                .with_context(|| format!("parsing {}", cfg_path.display()));
+        }
+        let text =
+            fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        Self::from_hf_config_str(&text).with_context(|| format!("parsing {}", path.display()))
+    }
+
+    /// Auto-detects and parses raw Hugging Face `config.json` (or Mistral 5 `params.json`)
+    /// JSON text into a validated [`DecoderArchSpec`].
+    #[expect(
+        clippy::too_many_lines,
+        reason = "handles all standard Hugging Face and flagship Siphon config.json schemas"
+    )]
+    pub fn from_hf_config_str(text: &str) -> Result<Self> {
+        let root: Value = serde_json::from_str(text).context("parsing config JSON")?;
+        let inner = root.get("text_config").unwrap_or(&root);
+
+        let raw_model_type = inner
+            .get("model_type")
+            .and_then(Value::as_str)
+            .or_else(|| root.get("model_type").and_then(Value::as_str))
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let top_model_type = root
+            .get("model_type")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let archs: Vec<String> = root
+            .get("architectures")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_ascii_lowercase)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        // 1. Flagship Siphon architectures
+        if raw_model_type == "muse_glimmer"
+            || raw_model_type == "muse_glimmer_text"
+            || top_model_type == "muse_glimmer"
+            || archs.iter().any(|a| a.starts_with("museglimmer"))
+        {
+            let cfg = MuseGlimmerConfig::from_json_str(text)?;
+            let spec = Self::from_muse_glimmer(&cfg);
+            spec.validate()?;
+            return Ok(spec);
+        }
+
+        if root.get("hybrid_layer_pattern").is_some()
+            || raw_model_type == "mistral5"
+            || top_model_type == "mistral5"
+        {
+            let cfg: Mistral5Config = serde_json::from_str(text)?;
+            let spec = Self::from_mistral5(&cfg)?;
+            spec.validate()?;
+            return Ok(spec);
+        }
+
+        if raw_model_type == "qwen4_moe"
+            || raw_model_type == "qwen4_moe_text"
+            || top_model_type == "qwen4_moe"
+            || archs.iter().any(|a| a.starts_with("qwen4moe"))
+        {
+            let mc = ModelConfig::from_json_str(text)?;
+            let spec = Self::from_model_config(&mc)?;
+            spec.validate()?;
+            return Ok(spec);
+        }
+
+        if raw_model_type.starts_with("inkling2")
+            || top_model_type.starts_with("inkling2")
+            || inner.get("loop_config").is_some()
+            || archs.iter().any(|a| a.starts_with("inkling2"))
+        {
+            let mc = ModelConfig::from_json_str(text)?;
+            let spec = Self::from_inkling2(&mc)?;
+            spec.validate()?;
+            return Ok(spec);
+        }
+
+        // 2. Standard Hugging Face decoder families
+        let family = if !raw_model_type.is_empty() {
+            raw_model_type.as_str()
+        } else if !top_model_type.is_empty() {
+            top_model_type.as_str()
+        } else if archs.iter().any(|a| a.starts_with("llama")) {
+            "llama"
+        } else if archs.iter().any(|a| a.starts_with("mixtral")) {
+            "mixtral"
+        } else if archs.iter().any(|a| a.starts_with("mistral")) {
+            "mistral"
+        } else if archs.iter().any(|a| a.starts_with("qwen3moe")) {
+            "qwen3_moe"
+        } else if archs.iter().any(|a| a.starts_with("qwen3")) {
+            "qwen3"
+        } else if archs.iter().any(|a| a.starts_with("qwen2")) {
+            "qwen2"
+        } else if archs.iter().any(|a| a.starts_with("gemma3")) {
+            "gemma3_text"
+        } else if archs.iter().any(|a| a.starts_with("gemma2")) {
+            "gemma2"
+        } else if archs.iter().any(|a| a.starts_with("deepseekv3")) {
+            "deepseek_v3"
+        } else if archs.iter().any(|a| a.starts_with("deepseekv2")) {
+            "deepseek_v2"
+        } else {
+            bail!("unrecognized Hugging Face config.json model_type/architectures");
+        };
+
+        let hidden = json_req_usize(inner, &root, &["hidden_size"])?;
+        let num_layers = json_req_usize(inner, &root, &["num_hidden_layers"])?;
+        let vocab = json_req_usize(inner, &root, &["vocab_size"])?;
+        let n_q = json_req_usize(inner, &root, &["num_attention_heads"])?;
+        let n_kv = json_opt_usize(inner, &root, &["num_key_value_heads"]).unwrap_or(n_q);
+        let head_dim = json_opt_usize(inner, &root, &["head_dim"]).unwrap_or(hidden / n_q.max(1));
+        let max_pos = json_opt_usize(
+            inner,
+            &root,
+            &["max_position_embeddings", "model_max_length"],
+        )
+        .unwrap_or(131_072);
+        let rms_eps = json_opt_f32(inner, &root, &["rms_norm_eps"]).unwrap_or_else(|| {
+            if family.starts_with("llama") || family.starts_with("mistral") || family == "mixtral" {
+                1e-5
+            } else {
+                1e-6
+            }
+        });
+        let rope_theta = inner
+            .get("rope_parameters")
+            .and_then(|rp| rp.get("rope_theta"))
+            .and_then(Value::as_f64)
+            .or_else(|| json_opt_f64(inner, &root, &["rope_theta"]))
+            .unwrap_or_else(|| {
+                if family.starts_with("gemma3") || family.starts_with("qwen") {
+                    1_000_000.0
+                } else if family.starts_with("llama") {
+                    500_000.0
+                } else {
+                    10_000.0
+                }
+            });
+        let partial_rotary = inner
+            .get("rope_parameters")
+            .and_then(|rp| rp.get("partial_rotary_factor"))
+            .and_then(Value::as_f64)
+            .or_else(|| json_opt_f64(inner, &root, &["partial_rotary_factor"]))
+            .unwrap_or(1.0);
+
+        let is_gemma2 = family == "gemma2";
+        let is_gemma3 = family == "gemma3" || family == "gemma3_text";
+        let is_gemma = is_gemma2 || is_gemma3 || family == "gemma";
+        let is_qwen3 = family == "qwen3" || family == "qwen3_moe";
+        let is_deepseek = family == "deepseek_v2" || family == "deepseek_v3";
+
+        let tie_default = is_gemma;
+        let tied_embeddings =
+            json_opt_bool(inner, &root, &["tie_word_embeddings"]).unwrap_or(tie_default);
+        let logit_softcap =
+            json_opt_f32(inner, &root, &["final_logit_softcapping"]).filter(|&v| v > 0.0);
+
+        let norm_kind = if is_gemma {
+            NormKind::OnePlusW
+        } else {
+            NormKind::Standard
+        };
+        let norm = NormSpec {
+            kind: norm_kind,
+            eps: rms_eps,
+        };
+        let qk_norm = if is_qwen3 {
+            QkNormSpec::RmsNorm {
+                norm_kind: NormKind::Standard,
+                eps: rms_eps,
+            }
+        } else if is_gemma3 {
+            QkNormSpec::RmsNorm {
+                norm_kind: NormKind::OnePlusW,
+                eps: rms_eps,
+            }
+        } else {
+            QkNormSpec::None
+        };
+
+        let sliding_window = json_opt_usize(inner, &root, &["sliding_window"]).filter(|&w| w > 0);
+        let use_sliding_window = json_opt_bool(inner, &root, &["use_sliding_window"]);
+        let max_window_layers = json_opt_usize(inner, &root, &["max_window_layers"]);
+        let sliding_window_pattern =
+            json_opt_usize(inner, &root, &["sliding_window_pattern"]).unwrap_or(6);
+        let rope_local_theta =
+            json_opt_f64(inner, &root, &["rope_local_base_freq"]).unwrap_or(10_000.0);
+        let layer_types: Vec<String> = inner
+            .get("layer_types")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_ascii_lowercase)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        // FFN / MoE parameters
+        let dense_inter =
+            json_opt_usize(inner, &root, &["intermediate_size"]).unwrap_or(hidden * 4);
+        let num_experts = json_opt_usize(
+            inner,
+            &root,
+            &["num_experts", "num_local_experts", "n_routed_experts"],
+        );
+        let top_k = json_opt_usize(inner, &root, &["num_experts_per_tok"]);
+        let moe_inter =
+            json_opt_usize(inner, &root, &["moe_intermediate_size"]).unwrap_or(dense_inter);
+        let shared_experts = json_opt_usize(inner, &root, &["n_shared_experts"]).unwrap_or(0);
+        let shared_inter = if shared_experts > 0 {
+            json_opt_usize(inner, &root, &["shared_expert_intermediate_size"])
+                .unwrap_or(moe_inter * shared_experts)
+        } else {
+            0
+        };
+        let route_scale = json_opt_f32(inner, &root, &["routed_scaling_factor"]).unwrap_or(1.0);
+        let norm_topk_prob = json_opt_bool(inner, &root, &["norm_topk_prob"]).unwrap_or(true);
+        let first_k_dense = json_opt_usize(inner, &root, &["first_k_dense_replace"]).unwrap_or(0);
+        let decoder_sparse_step =
+            json_opt_usize(inner, &root, &["decoder_sparse_step"]).unwrap_or(1);
+        let mlp_only_layers: Vec<usize> = inner
+            .get("mlp_only_layers")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_u64)
+                    .map(|v| v as usize)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut layers = Vec::with_capacity(num_layers);
+        for l in 0..num_layers {
+            let is_swa = if let Some(lt) = layer_types.get(l) {
+                lt.contains("sliding")
+            } else if is_gemma3 {
+                sliding_window.is_some()
+                    && sliding_window_pattern > 0
+                    && !(l + 1).is_multiple_of(sliding_window_pattern)
+            } else if is_gemma2 {
+                sliding_window.is_some() && l.is_multiple_of(2)
+            } else if family == "qwen2" {
+                use_sliding_window.unwrap_or(false)
+                    && sliding_window.is_some()
+                    && max_window_layers.is_none_or(|mwl| l >= mwl)
+            } else if family == "mistral" || family == "mixtral" {
+                sliding_window.is_some()
+            } else {
+                false
+            };
+
+            let layer_window = if is_swa { sliding_window } else { None };
+            let layer_theta = if is_gemma3 && is_swa {
+                rope_local_theta
+            } else {
+                rope_theta
+            };
+
+            let layer_is_moe = match (num_experts, top_k) {
+                (Some(ne), Some(tk)) if ne > 0 && tk > 0 => {
+                    if is_deepseek {
+                        l >= first_k_dense
+                    } else if family == "qwen3_moe" {
+                        !mlp_only_layers.contains(&l)
+                            && decoder_sparse_step > 0
+                            && (l + 1).is_multiple_of(decoder_sparse_step)
+                    } else {
+                        true
+                    }
+                }
+                _ => false,
+            };
+
+            let ffn = if layer_is_moe {
+                FfnSpec::Moe {
+                    num_experts: num_experts.expect("checked"),
+                    top_k: top_k.expect("checked"),
+                    expert_intermediate_size: moe_inter,
+                    shared_experts,
+                    shared_intermediate_size: shared_inter,
+                    latent_dim: None,
+                    activation: MoeActivation::SwiGlu,
+                    route_scale,
+                    norm_topk_prob,
+                }
+            } else {
+                FfnSpec::DenseSwiGlu {
+                    intermediate_size: dense_inter,
+                }
+            };
+
+            layers.push(LayerSpec {
+                pre_mixer_norm: Some(norm),
+                post_mixer_norm: is_gemma.then_some(norm),
+                mixer: MixerSpec::GqaAttn {
+                    n_q,
+                    n_kv,
+                    head_dim,
+                    window: layer_window,
+                    pos_enc: PosEncSpec::Rope {
+                        theta: layer_theta,
+                        partial_rotary_factor: partial_rotary,
+                    },
+                    qk_norm,
+                    output_gate: false,
+                    kv_enc: KvCacheEncSpec::Bf16,
+                },
+                pre_ffn_norm: Some(norm),
+                post_ffn_norm: is_gemma.then_some(norm),
+                ffn: Some(ffn),
+            });
+        }
+
+        let arch_name = match family {
+            "gemma3_text" | "gemma3" => "gemma3".to_owned(),
+            "mistral" if num_experts.is_some_and(|e| e > 1) => "mixtral".to_owned(),
+            other => other.to_owned(),
+        };
+
+        let spec = Self {
+            arch_name,
+            hidden,
+            vocab,
+            max_position_embeddings: max_pos,
+            residual_streams: 1,
+            loop_config: None,
+            embed: EmbedSpec {
+                norm: None,
+                scale: is_gemma.then_some((hidden as f32).sqrt()),
+                per_layer_embed_layers: Vec::new(),
+            },
+            layers,
+            final_norm: norm,
+            lm_head: LmHeadSpec {
+                tied_embeddings,
+                output_multiplier: 1.0,
+                logit_softcap,
+            },
+            speculator: SpeculatorSpec::None,
+        };
+        spec.validate()?;
+        Ok(spec)
+    }
+
     /// Total number of per-token layer visits (expanding `loop_config` when present).
     #[must_use]
     pub fn layer_visits(&self) -> usize {
@@ -1017,6 +1391,440 @@ impl DecoderArchSpec {
         self.layers
             .iter()
             .any(|l| matches!(l.ffn, Some(FfnSpec::Moe { .. })))
+    }
+
+    /// Returns `true` if every layer is a standard dense GQA decoder layer executable by
+    /// `GenericDecoderEngine`.
+    #[must_use]
+    pub fn is_dense_gqa(&self) -> bool {
+        self.residual_streams == 1
+            && self.loop_config.is_none()
+            && !self.layers.is_empty()
+            && self.layers.iter().all(|l| {
+                matches!(l.mixer, MixerSpec::GqaAttn { .. })
+                    && matches!(l.ffn, Some(FfnSpec::DenseSwiGlu { .. }))
+            })
+    }
+}
+
+fn json_lookup<'a>(inner: &'a Value, root: &'a Value, keys: &[&str]) -> Option<&'a Value> {
+    for &k in keys {
+        if let Some(v) = inner.get(k).filter(|v| !v.is_null()) {
+            return Some(v);
+        }
+        if let Some(v) = root.get(k).filter(|v| !v.is_null()) {
+            return Some(v);
+        }
+    }
+    None
+}
+
+fn json_opt_usize(inner: &Value, root: &Value, keys: &[&str]) -> Option<usize> {
+    json_lookup(inner, root, keys)
+        .and_then(Value::as_u64)
+        .and_then(|v| usize::try_from(v).ok())
+}
+
+fn json_req_usize(inner: &Value, root: &Value, keys: &[&str]) -> Result<usize> {
+    json_opt_usize(inner, root, keys).ok_or_else(|| {
+        anyhow::anyhow!(
+            "missing required integer field `{}` in config.json",
+            keys[0]
+        )
+    })
+}
+
+fn json_opt_f32(inner: &Value, root: &Value, keys: &[&str]) -> Option<f32> {
+    json_lookup(inner, root, keys)
+        .and_then(Value::as_f64)
+        .map(|v| v as f32)
+}
+
+fn json_opt_f64(inner: &Value, root: &Value, keys: &[&str]) -> Option<f64> {
+    json_lookup(inner, root, keys).and_then(Value::as_f64)
+}
+
+fn json_opt_bool(inner: &Value, root: &Value, keys: &[&str]) -> Option<bool> {
+    json_lookup(inner, root, keys).and_then(Value::as_bool)
+}
+
+/// Declarative checkpoint tensor-name templates for loading weights across Hugging Face and
+/// flagship Siphon architectures without per-model boilerplate.
+///
+/// Template placeholders:
+/// - `{prefix}`: top-level model prefix (e.g. `"model."` or `"language_model.model."`)
+/// - `{layer}`: zero-based decoder layer index
+/// - `{expert}`: zero-based MoE expert index
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WeightNameScheme {
+    /// Leading prefix substituted for `{prefix}` (e.g. `"model."`, `"language_model.model."`).
+    pub prefix: String,
+    /// Token embedding table base name (without `.weight`).
+    pub embed: String,
+    /// Final RMSNorm tensor name (with `.weight`).
+    pub final_norm: String,
+    /// Output LM head base name (without `.weight`).
+    pub lm_head: String,
+    /// Per-layer pre-attention RMSNorm tensor name.
+    pub input_norm: String,
+    /// Per-layer post-attention RMSNorm tensor name.
+    pub post_attn_norm: String,
+    /// Optional per-layer pre-FFN RMSNorm tensor name (Gemma 2/3, Muse Glimmer).
+    pub pre_ffn_norm: Option<String>,
+    /// Optional per-layer post-FFN RMSNorm tensor name (Gemma 2/3, Muse Glimmer).
+    pub post_ffn_norm: Option<String>,
+    /// Per-layer query projection base name.
+    pub q_proj: String,
+    /// Per-layer key projection base name.
+    pub k_proj: String,
+    /// Per-layer value projection base name.
+    pub v_proj: String,
+    /// Per-layer output projection base name.
+    pub o_proj: String,
+    /// Optional per-layer attention sigmoid output gate projection base name (Muse Glimmer).
+    pub attn_gate_proj: Option<String>,
+    /// Optional per-layer learned query RMSNorm tensor name (Qwen 3, Gemma 3).
+    pub q_norm: Option<String>,
+    /// Optional per-layer learned key RMSNorm tensor name (Qwen 3, Gemma 3).
+    pub k_norm: Option<String>,
+    /// Per-layer SwiGLU gate projection base name.
+    pub gate_proj: String,
+    /// Per-layer SwiGLU up projection base name.
+    pub up_proj: String,
+    /// Per-layer SwiGLU down projection base name.
+    pub down_proj: String,
+    /// Optional per-layer MoE router projection base name.
+    pub router: Option<String>,
+    /// Optional per-layer MoE expert prefix template containing `{expert}`.
+    pub experts: Option<String>,
+}
+
+impl WeightNameScheme {
+    /// Standard Hugging Face `Llama` / `Mistral` / `Qwen2` naming convention (`model.layers.{layer}.*`).
+    #[must_use]
+    pub fn huggingface_standard() -> Self {
+        Self {
+            prefix: "model.".to_owned(),
+            embed: "{prefix}embed_tokens".to_owned(),
+            final_norm: "{prefix}norm.weight".to_owned(),
+            lm_head: "lm_head".to_owned(),
+            input_norm: "{prefix}layers.{layer}.input_layernorm.weight".to_owned(),
+            post_attn_norm: "{prefix}layers.{layer}.post_attention_layernorm.weight".to_owned(),
+            pre_ffn_norm: None,
+            post_ffn_norm: None,
+            q_proj: "{prefix}layers.{layer}.self_attn.q_proj".to_owned(),
+            k_proj: "{prefix}layers.{layer}.self_attn.k_proj".to_owned(),
+            v_proj: "{prefix}layers.{layer}.self_attn.v_proj".to_owned(),
+            o_proj: "{prefix}layers.{layer}.self_attn.o_proj".to_owned(),
+            attn_gate_proj: None,
+            q_norm: None,
+            k_norm: None,
+            gate_proj: "{prefix}layers.{layer}.mlp.gate_proj".to_owned(),
+            up_proj: "{prefix}layers.{layer}.mlp.up_proj".to_owned(),
+            down_proj: "{prefix}layers.{layer}.mlp.down_proj".to_owned(),
+            router: None,
+            experts: None,
+        }
+    }
+
+    /// Meta Muse Glimmer 1.5 naming convention (4-norm blocks + `self_attn.gate_proj`).
+    #[must_use]
+    pub fn muse_glimmer() -> Self {
+        Self {
+            pre_ffn_norm: Some(
+                "{prefix}layers.{layer}.pre_feedforward_layernorm.weight".to_owned(),
+            ),
+            post_ffn_norm: Some(
+                "{prefix}layers.{layer}.post_feedforward_layernorm.weight".to_owned(),
+            ),
+            attn_gate_proj: Some("{prefix}layers.{layer}.self_attn.gate_proj".to_owned()),
+            ..Self::huggingface_standard()
+        }
+    }
+
+    /// Canonicalized Mistral 5 (`NemoChonk`) naming convention.
+    #[must_use]
+    pub fn mistral5() -> Self {
+        Self {
+            prefix: String::new(),
+            embed: "tok_embeddings".to_owned(),
+            final_norm: "norm.weight".to_owned(),
+            lm_head: "output".to_owned(),
+            input_norm: "layers.{layer}.attention_norm.weight".to_owned(),
+            post_attn_norm: "layers.{layer}.ffn_norm.weight".to_owned(),
+            pre_ffn_norm: Some("layers.{layer}.ffn_norm.weight".to_owned()),
+            post_ffn_norm: None,
+            q_proj: "layers.{layer}.attention.wq".to_owned(),
+            k_proj: "layers.{layer}.attention.wk".to_owned(),
+            v_proj: "layers.{layer}.attention.wv".to_owned(),
+            o_proj: "layers.{layer}.attention.wo".to_owned(),
+            attn_gate_proj: None,
+            q_norm: None,
+            k_norm: None,
+            gate_proj: "layers.{layer}.feed_forward.w1".to_owned(),
+            up_proj: "layers.{layer}.feed_forward.w3".to_owned(),
+            down_proj: "layers.{layer}.feed_forward.w2".to_owned(),
+            router: Some("layers.{layer}.feed_forward.gate".to_owned()),
+            experts: Some("layers.{layer}.feed_forward.experts.{expert}".to_owned()),
+        }
+    }
+
+    /// Google Gemma 3 (`gemma3` / `gemma3_text`) naming convention (4-norm blocks + QK-norm).
+    #[must_use]
+    pub fn gemma3() -> Self {
+        Self {
+            pre_ffn_norm: Some(
+                "{prefix}layers.{layer}.pre_feedforward_layernorm.weight".to_owned(),
+            ),
+            post_ffn_norm: Some(
+                "{prefix}layers.{layer}.post_feedforward_layernorm.weight".to_owned(),
+            ),
+            q_norm: Some("{prefix}layers.{layer}.self_attn.q_norm.weight".to_owned()),
+            k_norm: Some("{prefix}layers.{layer}.self_attn.k_norm.weight".to_owned()),
+            ..Self::huggingface_standard()
+        }
+    }
+
+    /// Alibaba Qwen 3 (`qwen3` / `qwen3_moe`) naming convention (QK-norm + optional MoE experts).
+    #[must_use]
+    pub fn qwen3() -> Self {
+        Self {
+            q_norm: Some("{prefix}layers.{layer}.self_attn.q_norm.weight".to_owned()),
+            k_norm: Some("{prefix}layers.{layer}.self_attn.k_norm.weight".to_owned()),
+            router: Some("{prefix}layers.{layer}.mlp.gate".to_owned()),
+            experts: Some("{prefix}layers.{layer}.mlp.experts.{expert}".to_owned()),
+            ..Self::huggingface_standard()
+        }
+    }
+
+    /// Selects the canonical [`WeightNameScheme`] for a parsed [`DecoderArchSpec`].
+    #[must_use]
+    pub fn for_arch(spec: &DecoderArchSpec) -> Self {
+        let mut scheme = match spec.arch_name.as_str() {
+            "muse_glimmer" => Self::muse_glimmer(),
+            "mistral5" => Self::mistral5(),
+            "gemma3" | "gemma3_text" | "gemma2" => {
+                let mut s = Self::gemma3();
+                if spec.arch_name == "gemma2" {
+                    s.q_norm = None;
+                    s.k_norm = None;
+                }
+                s
+            }
+            "qwen3" | "qwen3_moe" => {
+                let mut s = Self::qwen3();
+                if !spec.has_moe() {
+                    s.router = None;
+                    s.experts = None;
+                }
+                s
+            }
+            "mixtral" => Self {
+                router: Some("{prefix}layers.{layer}.block_sparse_moe.gate".to_owned()),
+                experts: Some(
+                    "{prefix}layers.{layer}.block_sparse_moe.experts.{expert}".to_owned(),
+                ),
+                ..Self::huggingface_standard()
+            },
+            "deepseek_v2" | "deepseek_v3" => Self {
+                router: Some("{prefix}layers.{layer}.mlp.gate".to_owned()),
+                experts: Some("{prefix}layers.{layer}.mlp.experts.{expert}".to_owned()),
+                ..Self::huggingface_standard()
+            },
+            _ => Self::huggingface_standard(),
+        };
+
+        // Ensure layer-level features present on custom DecoderArchSpecs are reflected.
+        if spec.layers.iter().any(|l| l.post_mixer_norm.is_some()) && scheme.pre_ffn_norm.is_none()
+        {
+            scheme.pre_ffn_norm =
+                Some("{prefix}layers.{layer}.pre_feedforward_layernorm.weight".to_owned());
+        }
+        if spec.layers.iter().any(|l| l.post_ffn_norm.is_some()) && scheme.post_ffn_norm.is_none() {
+            scheme.post_ffn_norm =
+                Some("{prefix}layers.{layer}.post_feedforward_layernorm.weight".to_owned());
+        }
+        if spec.layers.iter().any(|l| {
+            matches!(
+                l.mixer,
+                MixerSpec::GqaAttn {
+                    output_gate: true,
+                    ..
+                }
+            )
+        }) && scheme.attn_gate_proj.is_none()
+        {
+            scheme.attn_gate_proj = Some("{prefix}layers.{layer}.self_attn.gate_proj".to_owned());
+        }
+        if spec.layers.iter().any(|l| {
+            matches!(
+                l.mixer,
+                MixerSpec::GqaAttn {
+                    qk_norm: QkNormSpec::RmsNorm { .. },
+                    ..
+                }
+            )
+        }) {
+            if scheme.q_norm.is_none() {
+                scheme.q_norm = Some("{prefix}layers.{layer}.self_attn.q_norm.weight".to_owned());
+            }
+            if scheme.k_norm.is_none() {
+                scheme.k_norm = Some("{prefix}layers.{layer}.self_attn.k_norm.weight".to_owned());
+            }
+        }
+        scheme
+    }
+
+    /// Overrides the `{prefix}` string (e.g. `"language_model.model."` for multimodal checkpoints).
+    #[must_use]
+    pub fn with_prefix(mut self, prefix: impl Into<String>) -> Self {
+        self.prefix = prefix.into();
+        self
+    }
+
+    /// Resolves `{prefix}` inside a global tensor template.
+    #[must_use]
+    pub fn resolve_global(&self, template: &str) -> String {
+        template.replace("{prefix}", &self.prefix)
+    }
+
+    /// Resolves `{prefix}` and `{layer}` inside a per-layer tensor template.
+    #[must_use]
+    pub fn resolve_layer(&self, template: &str, layer: usize) -> String {
+        template
+            .replace("{prefix}", &self.prefix)
+            .replace("{layer}", &layer.to_string())
+    }
+
+    /// Resolves `{prefix}`, `{layer}`, and `{expert}` inside a per-expert tensor template.
+    #[must_use]
+    pub fn resolve_expert(&self, template: &str, layer: usize, expert: usize) -> String {
+        template
+            .replace("{prefix}", &self.prefix)
+            .replace("{layer}", &layer.to_string())
+            .replace("{expert}", &expert.to_string())
+    }
+
+    /// Resolved token embedding base name.
+    #[must_use]
+    pub fn embed_name(&self) -> String {
+        self.resolve_global(&self.embed)
+    }
+
+    /// Resolved final RMSNorm tensor name.
+    #[must_use]
+    pub fn final_norm_name(&self) -> String {
+        self.resolve_global(&self.final_norm)
+    }
+
+    /// Resolved LM head base name.
+    #[must_use]
+    pub fn lm_head_name(&self) -> String {
+        self.resolve_global(&self.lm_head)
+    }
+
+    /// Resolved per-layer input norm name.
+    #[must_use]
+    pub fn input_norm_name(&self, layer: usize) -> String {
+        self.resolve_layer(&self.input_norm, layer)
+    }
+
+    /// Resolved per-layer post-attention norm name.
+    #[must_use]
+    pub fn post_attn_norm_name(&self, layer: usize) -> String {
+        self.resolve_layer(&self.post_attn_norm, layer)
+    }
+
+    /// Resolved optional per-layer pre-FFN norm name.
+    #[must_use]
+    pub fn pre_ffn_norm_name(&self, layer: usize) -> Option<String> {
+        self.pre_ffn_norm
+            .as_deref()
+            .map(|t| self.resolve_layer(t, layer))
+    }
+
+    /// Resolved optional per-layer post-FFN norm name.
+    #[must_use]
+    pub fn post_ffn_norm_name(&self, layer: usize) -> Option<String> {
+        self.post_ffn_norm
+            .as_deref()
+            .map(|t| self.resolve_layer(t, layer))
+    }
+
+    /// Resolved per-layer Q projection base name.
+    #[must_use]
+    pub fn q_proj_name(&self, layer: usize) -> String {
+        self.resolve_layer(&self.q_proj, layer)
+    }
+
+    /// Resolved per-layer K projection base name.
+    #[must_use]
+    pub fn k_proj_name(&self, layer: usize) -> String {
+        self.resolve_layer(&self.k_proj, layer)
+    }
+
+    /// Resolved per-layer V projection base name.
+    #[must_use]
+    pub fn v_proj_name(&self, layer: usize) -> String {
+        self.resolve_layer(&self.v_proj, layer)
+    }
+
+    /// Resolved per-layer O projection base name.
+    #[must_use]
+    pub fn o_proj_name(&self, layer: usize) -> String {
+        self.resolve_layer(&self.o_proj, layer)
+    }
+
+    /// Resolved optional per-layer attention output gate base name.
+    #[must_use]
+    pub fn attn_gate_proj_name(&self, layer: usize) -> Option<String> {
+        self.attn_gate_proj
+            .as_deref()
+            .map(|t| self.resolve_layer(t, layer))
+    }
+
+    /// Resolved optional per-layer Q-norm tensor name.
+    #[must_use]
+    pub fn q_norm_name(&self, layer: usize) -> Option<String> {
+        self.q_norm.as_deref().map(|t| self.resolve_layer(t, layer))
+    }
+
+    /// Resolved optional per-layer K-norm tensor name.
+    #[must_use]
+    pub fn k_norm_name(&self, layer: usize) -> Option<String> {
+        self.k_norm.as_deref().map(|t| self.resolve_layer(t, layer))
+    }
+
+    /// Resolved per-layer SwiGLU gate projection base name.
+    #[must_use]
+    pub fn gate_proj_name(&self, layer: usize) -> String {
+        self.resolve_layer(&self.gate_proj, layer)
+    }
+
+    /// Resolved per-layer SwiGLU up projection base name.
+    #[must_use]
+    pub fn up_proj_name(&self, layer: usize) -> String {
+        self.resolve_layer(&self.up_proj, layer)
+    }
+
+    /// Resolved per-layer SwiGLU down projection base name.
+    #[must_use]
+    pub fn down_proj_name(&self, layer: usize) -> String {
+        self.resolve_layer(&self.down_proj, layer)
+    }
+
+    /// Resolved optional per-layer MoE router base name.
+    #[must_use]
+    pub fn router_name(&self, layer: usize) -> Option<String> {
+        self.router.as_deref().map(|t| self.resolve_layer(t, layer))
+    }
+
+    /// Resolved optional per-layer MoE expert prefix.
+    #[must_use]
+    pub fn expert_prefix(&self, layer: usize, expert: usize) -> Option<String> {
+        self.experts
+            .as_deref()
+            .map(|t| self.resolve_expert(t, layer, expert))
     }
 }
 
@@ -1399,5 +2207,299 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers Llama 3, Qwen 3, Qwen 3 MoE, Gemma 3, Mistral, Mixtral, DeepSeek, and Muse Glimmer in one suite"
+    )]
+    fn from_hf_config_str_parses_llama3_qwen3_qwen3_moe_gemma3_mistral_deepseek_and_muse_glimmer() {
+        // 1. Llama 3.1 8B
+        let llama3 = DecoderArchSpec::from_hf_config_str(
+            r#"{
+                "architectures": ["LlamaForCausalLM"],
+                "model_type": "llama",
+                "hidden_size": 4096,
+                "intermediate_size": 14336,
+                "num_hidden_layers": 32,
+                "num_attention_heads": 32,
+                "num_key_value_heads": 8,
+                "vocab_size": 128256,
+                "max_position_embeddings": 131072,
+                "rms_norm_eps": 1e-5,
+                "rope_theta": 500000.0,
+                "tie_word_embeddings": false
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(llama3.arch_name, "llama");
+        assert!(llama3.is_dense_gqa());
+        assert_eq!(llama3.layers.len(), 32);
+        assert_eq!(llama3.final_norm.kind, NormKind::Standard);
+        assert!(llama3.layers[0].post_mixer_norm.is_none());
+        assert!(matches!(
+            llama3.layers[0].mixer,
+            MixerSpec::GqaAttn {
+                n_q: 32,
+                n_kv: 8,
+                head_dim: 128,
+                window: None,
+                pos_enc: PosEncSpec::Rope { theta, .. },
+                qk_norm: QkNormSpec::None,
+                ..
+            } if (theta - 500_000.0).abs() < 1e-3
+        ));
+        let llama_scheme = WeightNameScheme::for_arch(&llama3);
+        assert_eq!(llama_scheme.embed_name(), "model.embed_tokens");
+        assert_eq!(
+            llama_scheme.q_proj_name(3),
+            "model.layers.3.self_attn.q_proj"
+        );
+        assert!(llama_scheme.q_norm_name(0).is_none());
+
+        // 2. Qwen 3 8B dense (Standard QK-norm)
+        let qwen3 = DecoderArchSpec::from_hf_config_str(
+            r#"{
+                "model_type": "qwen3",
+                "hidden_size": 4096,
+                "intermediate_size": 12288,
+                "num_hidden_layers": 36,
+                "num_attention_heads": 32,
+                "num_key_value_heads": 8,
+                "head_dim": 128,
+                "vocab_size": 151936,
+                "rms_norm_eps": 1e-6,
+                "rope_theta": 1000000.0
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(qwen3.arch_name, "qwen3");
+        assert!(qwen3.is_dense_gqa());
+        assert!(matches!(
+            qwen3.layers[0].mixer,
+            MixerSpec::GqaAttn {
+                qk_norm: QkNormSpec::RmsNorm {
+                    norm_kind: NormKind::Standard,
+                    ..
+                },
+                ..
+            }
+        ));
+        let q3_scheme = WeightNameScheme::for_arch(&qwen3);
+        assert_eq!(
+            q3_scheme.q_norm_name(1).as_deref(),
+            Some("model.layers.1.self_attn.q_norm.weight")
+        );
+        assert!(q3_scheme.router_name(0).is_none());
+
+        // 3. Qwen 3 MoE (with mlp_only_layers)
+        let qwen3_moe = DecoderArchSpec::from_hf_config_str(
+            r#"{
+                "model_type": "qwen3_moe",
+                "hidden_size": 2048,
+                "intermediate_size": 6144,
+                "moe_intermediate_size": 768,
+                "num_hidden_layers": 4,
+                "num_attention_heads": 32,
+                "num_key_value_heads": 4,
+                "head_dim": 128,
+                "vocab_size": 151936,
+                "num_experts": 128,
+                "num_experts_per_tok": 8,
+                "mlp_only_layers": [0],
+                "norm_topk_prob": true
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(qwen3_moe.arch_name, "qwen3_moe");
+        assert!(qwen3_moe.has_moe());
+        assert!(!qwen3_moe.is_dense_gqa());
+        assert!(matches!(
+            qwen3_moe.layers[0].ffn,
+            Some(FfnSpec::DenseSwiGlu {
+                intermediate_size: 6144
+            })
+        ));
+        assert!(matches!(
+            qwen3_moe.layers[1].ffn,
+            Some(FfnSpec::Moe {
+                num_experts: 128,
+                top_k: 8,
+                expert_intermediate_size: 768,
+                ..
+            })
+        ));
+        let moe_scheme = WeightNameScheme::for_arch(&qwen3_moe);
+        assert_eq!(
+            moe_scheme.expert_prefix(1, 7).as_deref(),
+            Some("model.layers.1.mlp.experts.7")
+        );
+
+        // 4. Gemma 3 27B (SWA+Global 5:1 hybrid, OnePlusW, dual RoPE theta, softcap)
+        let gemma3 = DecoderArchSpec::from_hf_config_str(
+            r#"{
+                "model_type": "gemma3",
+                "text_config": {
+                    "model_type": "gemma3_text",
+                    "hidden_size": 5376,
+                    "intermediate_size": 21504,
+                    "num_hidden_layers": 12,
+                    "num_attention_heads": 32,
+                    "num_key_value_heads": 16,
+                    "head_dim": 128,
+                    "vocab_size": 262208,
+                    "sliding_window": 1024,
+                    "sliding_window_pattern": 6,
+                    "rope_theta": 1000000.0,
+                    "rope_local_base_freq": 10000.0,
+                    "final_logit_softcapping": 30.0,
+                    "tie_word_embeddings": true
+                }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(gemma3.arch_name, "gemma3");
+        assert!(gemma3.is_dense_gqa());
+        assert_eq!(gemma3.final_norm.kind, NormKind::OnePlusW);
+        assert!(gemma3.embed.scale.is_some());
+        assert!(gemma3.lm_head.tied_embeddings);
+        assert_eq!(gemma3.lm_head.logit_softcap, Some(30.0));
+        // Layers 0..5 SWA (theta=10_000), layer 5 global (theta=1_000_000), layer 11 global.
+        assert!(matches!(
+            gemma3.layers[0].mixer,
+            MixerSpec::GqaAttn {
+                window: Some(1024),
+                pos_enc: PosEncSpec::Rope { theta, .. },
+                qk_norm: QkNormSpec::RmsNorm {
+                    norm_kind: NormKind::OnePlusW,
+                    ..
+                },
+                ..
+            } if (theta - 10_000.0).abs() < 1e-3
+        ));
+        assert!(matches!(
+            gemma3.layers[5].mixer,
+            MixerSpec::GqaAttn {
+                window: None,
+                pos_enc: PosEncSpec::Rope { theta, .. },
+                ..
+            } if (theta - 1_000_000.0).abs() < 1e-3
+        ));
+        let g3_scheme = WeightNameScheme::for_arch(&gemma3);
+        assert_eq!(
+            g3_scheme.pre_ffn_norm_name(0).as_deref(),
+            Some("model.layers.0.pre_feedforward_layernorm.weight")
+        );
+        assert_eq!(
+            g3_scheme.post_ffn_norm_name(0).as_deref(),
+            Some("model.layers.0.post_feedforward_layernorm.weight")
+        );
+
+        // 5. Mistral Dense (with SWA) & Mixtral MoE
+        let mistral_dense = DecoderArchSpec::from_hf_config_str(
+            r#"{
+                "model_type": "mistral",
+                "hidden_size": 4096,
+                "intermediate_size": 14336,
+                "num_hidden_layers": 32,
+                "num_attention_heads": 32,
+                "num_key_value_heads": 8,
+                "vocab_size": 32768,
+                "sliding_window": 4096
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(mistral_dense.arch_name, "mistral");
+        assert!(mistral_dense.is_dense_gqa());
+        assert!(matches!(
+            mistral_dense.layers[0].mixer,
+            MixerSpec::GqaAttn {
+                window: Some(4096),
+                ..
+            }
+        ));
+
+        let mixtral = DecoderArchSpec::from_hf_config_str(
+            r#"{
+                "model_type": "mixtral",
+                "hidden_size": 4096,
+                "intermediate_size": 14336,
+                "num_hidden_layers": 32,
+                "num_attention_heads": 32,
+                "num_key_value_heads": 8,
+                "vocab_size": 32000,
+                "num_local_experts": 8,
+                "num_experts_per_tok": 2
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(mixtral.arch_name, "mixtral");
+        assert!(mixtral.has_moe());
+        assert_eq!(
+            WeightNameScheme::for_arch(&mixtral)
+                .router_name(2)
+                .as_deref(),
+            Some("model.layers.2.block_sparse_moe.gate")
+        );
+
+        // 6. DeepSeek V3 (dense prefix + routed & shared MoE)
+        let deepseek = DecoderArchSpec::from_hf_config_str(
+            r#"{
+                "model_type": "deepseek_v3",
+                "hidden_size": 7168,
+                "intermediate_size": 18432,
+                "moe_intermediate_size": 2048,
+                "num_hidden_layers": 6,
+                "num_attention_heads": 128,
+                "num_key_value_heads": 128,
+                "vocab_size": 129280,
+                "n_routed_experts": 256,
+                "num_experts_per_tok": 8,
+                "n_shared_experts": 1,
+                "first_k_dense_replace": 3,
+                "routed_scaling_factor": 2.5
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(deepseek.arch_name, "deepseek_v3");
+        assert!(matches!(
+            deepseek.layers[2].ffn,
+            Some(FfnSpec::DenseSwiGlu {
+                intermediate_size: 18432
+            })
+        ));
+        assert!(matches!(
+            deepseek.layers[3].ffn,
+            Some(FfnSpec::Moe {
+                num_experts: 256,
+                top_k: 8,
+                shared_experts: 1,
+                route_scale,
+                ..
+            }) if (route_scale - 2.5).abs() < 1e-6
+        ));
+
+        // 7. Muse Glimmer via from_hf_config_str + from_hf_config_json file round-trip
+        let mg = DecoderArchSpec::from_hf_config_str(r#"{"model_type": "muse_glimmer"}"#).unwrap();
+        assert_eq!(mg.arch_name, "muse_glimmer");
+        assert!(mg.is_dense_gqa());
+        assert_eq!(mg.layers.len(), 52);
+        let mg_scheme = WeightNameScheme::for_arch(&mg).with_prefix("language_model.model.");
+        assert_eq!(
+            mg_scheme.attn_gate_proj_name(0).as_deref(),
+            Some("language_model.model.layers.0.self_attn.gate_proj")
+        );
+
+        let tmp =
+            std::env::temp_dir().join(format!("siphon-arch-spec-test-{}", std::process::id()));
+        let _ = fs::create_dir_all(&tmp);
+        let cfg_file = tmp.join("config.json");
+        fs::write(&cfg_file, r#"{"model_type": "muse_glimmer"}"#).unwrap();
+        let from_dir = DecoderArchSpec::from_hf_config_json(&tmp).unwrap();
+        let from_file = DecoderArchSpec::from_hf_config_json(&cfg_file).unwrap();
+        assert_eq!(from_dir, mg);
+        assert_eq!(from_file, mg);
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

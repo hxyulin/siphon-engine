@@ -11,6 +11,7 @@ use siphon::{
 };
 use siphon_runtime::{
     Gpu,
+    decoder_engine::GenericCudaDecoderModel,
     mistral5::{
         DEFAULT_PREFILL_CHUNK as M5_DEFAULT_PREFILL_CHUNK, Mistral5CudaModel,
         Mistral5DensePrecision, Mistral5KvPrecision, Mistral5MoePrecision,
@@ -26,11 +27,13 @@ use siphon_runtime::{
     vmm::{PagePool, granularity as vmm_granularity, host_granularity as vmm_host_granularity},
 };
 
+use crate::serve::engine::{ArchDispatch, ModelRegistry};
+
 use super::{
     Args,
     common::{
-        load_muse_glimmer_prompt, parse_tokens_file, run_mistral5_eval_ppl, run_mistral5_one,
-        run_muse_glimmer_bench,
+        load_muse_glimmer_prompt, parse_tokens_file, run_generic_decoder_bench,
+        run_mistral5_eval_ppl, run_mistral5_one, run_muse_glimmer_bench,
     },
 };
 
@@ -242,11 +245,16 @@ fn run_mistral5_cuda(args: &Args) -> anyhow::Result<()> {
     reason = "CLI benchmark, parity, and teacher-forcing evaluation loop in one entrypoint"
 )]
 pub(super) fn run(args: Args) -> anyhow::Result<()> {
-    if siphon::detect_model_arch(&args.model_dir).ok() == Some(siphon::ModelArch::MuseGlimmer) {
-        return run_muse_glimmer_cuda(&args);
-    }
-    if Mistral5Config::is_mistral5_dir(&args.model_dir) {
-        return run_mistral5_cuda(&args);
+    match ModelRegistry::resolve_dir(&args.model_dir) {
+        Ok(ArchDispatch::MuseGlimmer) => return run_muse_glimmer_cuda(&args),
+        Ok(ArchDispatch::Mistral5) => return run_mistral5_cuda(&args),
+        Ok(ArchDispatch::GenericDecoder(_)) => {
+            let batch = args.batch.clamp(1, 16);
+            let capacity = args.capacity.unwrap_or(4096);
+            let mut model = GenericCudaDecoderModel::load(&args.model_dir, capacity, batch)?;
+            return run_generic_decoder_bench(&args, &mut model);
+        }
+        _ => {}
     }
     // Default prompt: "<|im_start|>user\nWhat is 2 + 2?<|im_end|>\n<|im_start|>assistant\n<think>"
     let mut jit_prewarm = siphon_runtime::jit::ModelJitPrewarm::spawn(&args.model_dir);

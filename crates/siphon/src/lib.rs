@@ -48,6 +48,7 @@ pub use arch::{
 pub use arch_spec::{
     DecoderArchSpec, EmbedSpec, FfnSpec, KvCacheEncSpec, LayerSpec, LmHeadSpec, MixerSpec,
     MoeActivation, NormKind, NormSpec, PosEncSpec, QkNormSpec, SparseAttnKind, SpeculatorSpec,
+    WeightNameScheme,
 };
 pub use checkpoint::{Checkpoint, MmapSlice, TensorEntry};
 pub use config::{LoopConfig, TextConfig};

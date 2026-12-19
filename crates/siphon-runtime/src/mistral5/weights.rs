@@ -16,8 +16,7 @@ pub use crate::mistral5_types::Mistral5DensePrecision;
 pub(crate) use crate::mistral5_types::WideConnLogits;
 use crate::{
     absvq::{
-        ABSVQ_4D256_CB, ABSVQ_8D16_CB, ABSVQ_256_CB, ABSVQ_4096_CB, BlockMoeQuantSpec,
-        Mistral5MoePrecision, MoeMatrixFormat, SiphonQuantManifest,
+        BlockMoeQuantSpec, Mistral5MoePrecision, MoeMatrixFormat, SiphonQuantManifest,
         quantize_bf16_slices_to_int8_host, quantize_mxfp4_slab,
     },
     linear_weights::WeightMatrix as GenericWeightMatrix,
@@ -28,6 +27,7 @@ use crate::{
         GdpWeights as GenericGdpWeights, Mistral5MtpWeights as GenericMistral5MtpWeights,
         MixerWeights as GenericMixerWeights, MoeFfnWeights as GenericMoeFfnWeights,
     },
+    weight_loader::load_absvq_codebooks,
 };
 
 pub(crate) type WeightMatrix = GenericWeightMatrix<CudaSlice<u8>>;
@@ -48,12 +48,7 @@ pub(crate) enum EmbedStorage {
 }
 
 pub(crate) fn upload_absvq_codebooks(stream: &Arc<CudaStream>) -> Result<AbsVqCodebooks> {
-    Ok(AbsVqCodebooks {
-        k4d_256: upload_bytes(stream, ABSVQ_4D256_CB)?,
-        k8d_256: upload_bytes(stream, ABSVQ_256_CB)?,
-        k8d_16: upload_bytes(stream, ABSVQ_8D16_CB)?,
-        k8d_4096: upload_bytes(stream, ABSVQ_4096_CB)?,
-    })
+    load_absvq_codebooks(stream)
 }
 
 /// Complete Mistral 5 (`NemoChonk`) weights resident in CUDA VRAM (with optional host-pinned embeddings).

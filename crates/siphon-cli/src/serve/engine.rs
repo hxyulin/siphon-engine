@@ -713,6 +713,8 @@ mod mistral5;
 mod muse_glimmer;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod qwen4;
+pub mod registry;
+pub use registry::{ArchDispatch, ModelRegistry};
 
 #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
 pub fn start(
@@ -724,8 +726,8 @@ pub fn start(
     anyhow::bail!("the engine requires Linux/Windows (CUDA) or macOS (Metal)")
 }
 
-/// Loads a Mistral 5 or Muse Glimmer 1.5 checkpoint on Apple Silicon Metal and spawns the serving
-/// worker thread.
+/// Loads a Mistral 5, Muse Glimmer 1.5, or standard dense Hugging Face checkpoint on Apple
+/// Silicon Metal and spawns the serving worker thread.
 #[cfg(target_os = "macos")]
 pub fn start(
     options: &Options,
@@ -733,33 +735,39 @@ pub fn start(
     _warmup: Vec<u32>,
     _calibrate: Vec<u32>,
 ) -> anyhow::Result<Engine> {
-    use anyhow::ensure;
-    use siphon::{Mistral5Config, ModelArch, detect_model_arch};
-
-    if detect_model_arch(&options.model_dir).is_ok_and(|a| a == ModelArch::MuseGlimmer) {
-        return muse_glimmer::start_metal(options, stop);
+    match ModelRegistry::resolve_dir(&options.model_dir)? {
+        ArchDispatch::MuseGlimmer => muse_glimmer::start_metal(options, stop),
+        ArchDispatch::Mistral5 => {
+            let queue_len = options.queue.max(1);
+            let greedy = options.greedy;
+            let opts = options.clone();
+            batch::start_continuous_batch_with_hook(
+                "siphon-mistral5-metal",
+                queue_len,
+                greedy,
+                stop,
+                None,
+                move || mistral5::load_metal(&opts),
+                |_, _| {},
+            )
+        }
+        ArchDispatch::GenericDecoder(spec) => registry::start_generic_metal(options, stop, &spec),
+        ArchDispatch::Unsupported { arch, reason } => {
+            anyhow::bail!("unsupported Metal model architecture '{arch}': {reason}")
+        }
+        other => {
+            anyhow::bail!(
+                "macOS Metal `siphon serve` supports Mistral 5, Muse Glimmer 1.5, and standard dense HF models ({}); got '{}'",
+                ModelRegistry::supported_dense_arches().join(", "),
+                other.label()
+            )
+        }
     }
-    ensure!(
-        Mistral5Config::is_mistral5_dir(&options.model_dir),
-        "macOS Metal `siphon serve` supports Mistral 5 and Muse Glimmer 1.5 checkpoints"
-    );
-    let queue_len = options.queue.max(1);
-    let greedy = options.greedy;
-    let opts = options.clone();
-
-    batch::start_continuous_batch_with_hook(
-        "siphon-mistral5-metal",
-        queue_len,
-        greedy,
-        stop,
-        None,
-        move || mistral5::load_metal(&opts),
-        |_, _| {},
-    )
 }
 
-/// Loads the requested CUDA model architecture (`inkling2`, `qwen4_moe`, `mistral5`, or
-/// `muse_glimmer`) on a dedicated worker thread and returns once it is ready to accept jobs.
+/// Loads the requested CUDA model architecture (`inkling2`, `qwen4_moe`, `mistral5`,
+/// `muse_glimmer`, or any standard dense HF model via `GenericDecoderEngine`) on a dedicated
+/// worker thread and returns once it is ready to accept jobs.
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub fn start(
     options: &Options,
@@ -767,16 +775,15 @@ pub fn start(
     warmup: Vec<u32>,
     calibrate: Vec<u32>,
 ) -> anyhow::Result<Engine> {
-    use siphon::{ModelArch, detect_model_arch};
-
-    match detect_model_arch(&options.model_dir)? {
-        ModelArch::Qwen4Moe => qwen4::start(options, stop),
-        ModelArch::Mistral5 => mistral5::start(options, stop),
-        ModelArch::MuseGlimmer => muse_glimmer::start(options, stop),
-        ModelArch::Inkling2 => inkling2::start(options, stop, warmup, calibrate),
-        arch => {
+    match ModelRegistry::resolve_dir(&options.model_dir)? {
+        ArchDispatch::Qwen4Moe => qwen4::start(options, stop),
+        ArchDispatch::Mistral5 => mistral5::start(options, stop),
+        ArchDispatch::MuseGlimmer => muse_glimmer::start(options, stop),
+        ArchDispatch::Inkling2 => inkling2::start(options, stop, warmup, calibrate),
+        ArchDispatch::GenericDecoder(spec) => registry::start_generic_cuda(options, stop, &spec),
+        ArchDispatch::Unsupported { arch, reason } => {
             anyhow::bail!(
-                "unsupported CUDA model architecture '{arch}' in {}; supported CUDA architectures: inkling2, qwen4_moe, mistral5, muse_glimmer",
+                "unsupported CUDA model architecture '{arch}' in {}: {reason}",
                 options.model_dir.display()
             );
         }

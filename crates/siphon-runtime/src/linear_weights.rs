@@ -9,6 +9,13 @@ pub trait DeviceBuffer {
     fn byte_len(&self) -> usize;
 }
 
+impl DeviceBuffer for Vec<u8> {
+    #[inline]
+    fn byte_len(&self) -> usize {
+        self.len()
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 impl DeviceBuffer for cudarc::driver::CudaSlice<u8> {
     #[inline]
@@ -101,6 +108,182 @@ impl<B: DeviceBuffer> DflashLinear<B> {
             Self::Nvfp4(l) => l.byte_len(),
             Self::Bf16 { w, .. } => w.byte_len(),
         }
+    }
+}
+
+/// Quantization format detected or requested for a linear weight matrix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LinearQuantFormat {
+    /// ModelOpt `W4A16_NVFP4` (E2M1 nibbles + block-16 FP8 E4M3 scales + FP32 `weight_scale_2`).
+    Nvfp4,
+    /// OCP `MXFP8` (FP8 E4M3 payloads + block-32 UE8M0 scales).
+    Mxfp8,
+    /// Per-tensor, per-row, or block-128 FP8 E4M3 (`weight_scale_inv` / `weight_scale` / `qscale_weight`).
+    Fp8,
+    /// Per-row symmetric INT8 (`i8` + `f32` scales).
+    Int8,
+    /// Unquantized `BF16` row-major weights.
+    Bf16,
+}
+
+/// Auto-detected linear projection weight matrix supporting `NVFP4`, `MXFP8`, `FP8`, `INT8`,
+/// and `BF16`, parameterized over device buffer type `B`.
+pub enum LinearWeight<B> {
+    /// Native ModelOpt `NVFP4` linear weight.
+    Nvfp4(Nvfp4Linear<B>),
+    /// OCP `MXFP8` (`e4m3fn` + block-32 `ue8m0` scales).
+    Mxfp8 {
+        /// Packed FP8 payloads.
+        q: B,
+        /// Per-32-element UE8M0 scales.
+        s: B,
+        /// Output feature dimension (`N`).
+        out_dim: usize,
+        /// Input feature dimension (`K`).
+        in_dim: usize,
+    },
+    /// FP8 E4M3 linear weight with FP32 scale(s) (`weight_scale_inv` / `weight_scale`).
+    Fp8 {
+        /// Packed FP8 payloads.
+        q: B,
+        /// FP32 inverse scales.
+        s: B,
+        /// Output feature dimension (`N`).
+        out_dim: usize,
+        /// Input feature dimension (`K`).
+        in_dim: usize,
+    },
+    /// Per-row symmetric `INT8` linear weight (`i8` + `f32` row scale).
+    Int8 {
+        /// Signed 8-bit weights.
+        q: B,
+        /// Per-row FP32 scales.
+        s: B,
+        /// Output feature dimension (`N`).
+        out_dim: usize,
+        /// Input feature dimension (`K`).
+        in_dim: usize,
+    },
+    /// Native `BF16` row-major linear weight (`[out_dim, in_dim]`).
+    Bf16 {
+        /// Row-major `BF16` weight buffer.
+        w: B,
+        /// Output feature dimension (`N`).
+        out_dim: usize,
+        /// Input feature dimension (`K`).
+        in_dim: usize,
+    },
+}
+
+impl<B: DeviceBuffer> LinearWeight<B> {
+    /// Quantization format of this linear weight.
+    #[inline]
+    #[must_use]
+    pub const fn format(&self) -> LinearQuantFormat {
+        match self {
+            Self::Nvfp4(_) => LinearQuantFormat::Nvfp4,
+            Self::Mxfp8 { .. } => LinearQuantFormat::Mxfp8,
+            Self::Fp8 { .. } => LinearQuantFormat::Fp8,
+            Self::Int8 { .. } => LinearQuantFormat::Int8,
+            Self::Bf16 { .. } => LinearQuantFormat::Bf16,
+        }
+    }
+
+    /// `(out_dim, in_dim)` logical matrix shape.
+    #[inline]
+    #[must_use]
+    pub const fn dims(&self) -> (usize, usize) {
+        match self {
+            Self::Nvfp4(l) => (l.out_dim, l.in_dim),
+            Self::Mxfp8 {
+                out_dim, in_dim, ..
+            }
+            | Self::Fp8 {
+                out_dim, in_dim, ..
+            }
+            | Self::Int8 {
+                out_dim, in_dim, ..
+            }
+            | Self::Bf16 {
+                out_dim, in_dim, ..
+            } => (*out_dim, *in_dim),
+        }
+    }
+
+    /// Total device bytes occupied by this linear weight matrix.
+    #[inline]
+    pub fn byte_len(&self) -> usize {
+        match self {
+            Self::Nvfp4(l) => l.byte_len(),
+            Self::Mxfp8 { q, s, .. } | Self::Fp8 { q, s, .. } | Self::Int8 { q, s, .. } => {
+                q.byte_len() + s.byte_len()
+            }
+            Self::Bf16 { w, .. } => w.byte_len(),
+        }
+    }
+}
+
+/// Architecture-generic dense decoder layer weights loaded according to a
+/// [`siphon::DecoderArchSpec`] and [`siphon::WeightNameScheme`].
+pub struct GenericLayerWeights<B> {
+    /// Pre-attention `RMSNorm` weight (`[H]` BF16).
+    pub input_norm: B,
+    /// Post-attention `RMSNorm` weight (`[H]` BF16).
+    ///
+    /// For 2-norm architectures (Llama / Qwen 3 / Mistral) this is the pre-FFN norm;
+    /// for 4-norm architectures (Gemma 2/3 / Muse Glimmer) this is the post-attention norm
+    /// and `pre_ffn_norm` holds the pre-FFN norm.
+    pub post_attn_norm: B,
+    /// Optional separate pre-FFN `RMSNorm` weight (`[H]` BF16, Gemma 2/3 & Muse Glimmer).
+    pub pre_ffn_norm: Option<B>,
+    /// Optional post-FFN `RMSNorm` weight (`[H]` BF16, Gemma 2/3 & Muse Glimmer).
+    pub post_ffn_norm: Option<B>,
+    /// Optional per-head query `RMSNorm` weight (`[head_dim]` BF16, Qwen 3 & Gemma 3).
+    pub q_norm: Option<B>,
+    /// Optional per-head key `RMSNorm` weight (`[head_dim]` BF16, Qwen 3 & Gemma 3).
+    pub k_norm: Option<B>,
+    /// Query projection (`[n_q * D, H]`).
+    pub q_proj: LinearWeight<B>,
+    /// Key projection (`[n_kv * D, H]`).
+    pub k_proj: LinearWeight<B>,
+    /// Value projection (`[n_kv * D, H]`).
+    pub v_proj: LinearWeight<B>,
+    /// Optional attention output sigmoid gate projection (`[n_q * D, H]`, Muse Glimmer).
+    pub attn_gate_proj: Option<LinearWeight<B>>,
+    /// Attention output projection (`[H, n_q * D]`).
+    pub o_proj: LinearWeight<B>,
+    /// SwiGLU gate projection (`[inter, H]`).
+    pub mlp_gate: LinearWeight<B>,
+    /// SwiGLU up projection (`[inter, H]`).
+    pub mlp_up: LinearWeight<B>,
+    /// SwiGLU down projection (`[H, inter]`).
+    pub mlp_down: LinearWeight<B>,
+}
+
+impl<B: DeviceBuffer> GenericLayerWeights<B> {
+    /// Total device bytes occupied by all weights in this decoder layer.
+    #[inline]
+    pub fn byte_len(&self) -> usize {
+        self.input_norm.byte_len()
+            + self.post_attn_norm.byte_len()
+            + self.pre_ffn_norm.as_ref().map_or(0, DeviceBuffer::byte_len)
+            + self
+                .post_ffn_norm
+                .as_ref()
+                .map_or(0, DeviceBuffer::byte_len)
+            + self.q_norm.as_ref().map_or(0, DeviceBuffer::byte_len)
+            + self.k_norm.as_ref().map_or(0, DeviceBuffer::byte_len)
+            + self.q_proj.byte_len()
+            + self.k_proj.byte_len()
+            + self.v_proj.byte_len()
+            + self
+                .attn_gate_proj
+                .as_ref()
+                .map_or(0, LinearWeight::byte_len)
+            + self.o_proj.byte_len()
+            + self.mlp_gate.byte_len()
+            + self.mlp_up.byte_len()
+            + self.mlp_down.byte_len()
     }
 }
 

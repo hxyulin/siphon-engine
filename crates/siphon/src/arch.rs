@@ -130,13 +130,20 @@ impl ModelArch {
                 dflash2: true,
                 max_batch: 1,
             },
-            Self::Llama
-            | Self::Qwen3
-            | Self::Qwen3Moe
-            | Self::Mistral
-            | Self::Gemma
-            | Self::DeepSeek
-            | Self::Other => ModelCapabilities {
+            Self::Llama | Self::Qwen3 | Self::Mistral | Self::Gemma => ModelCapabilities {
+                serve_cuda: true,
+                serve_metal: true,
+                serve_mlx: true,
+                plan: false,
+                vision: false,
+                prefix_cache: true,
+                host_cache: false,
+                abliterate: false,
+                bundled_draft: false,
+                dflash2: false,
+                max_batch: 8,
+            },
+            Self::Qwen3Moe | Self::DeepSeek | Self::Other => ModelCapabilities {
                 serve_cuda: false,
                 serve_metal: false,
                 serve_mlx: true,

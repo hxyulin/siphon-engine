@@ -13,20 +13,15 @@ use siphon::{
 };
 
 use crate::{
-    host_sampling::{sample_logits_host, verify_dflash_stochastic_host},
+    dflash2_generic::{
+        Dflash2DraftStep, Dflash2VerifyOutcome, verify_dflash2_greedy, verify_dflash2_stochastic,
+    },
+    host_sampling::sample_logits_host,
     kv_pool::{PrefixReusePlan, SharedKvSpanPool, SwaPrefixSnapshot, plan_snapshot_cuts},
 };
 
 /// DFlash-2 drafter geometry exposed by a backend when a drafter is attached.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DflashSpec {
-    /// Draft block length including the anchor token (e.g. `16`).
-    pub block_size: usize,
-    /// Number of drafted tokens per round (`block_size - 1`, e.g. `15`).
-    pub num_draft_tokens: usize,
-    /// Candidate selector top-K width (e.g. `16`).
-    pub selector_top_k: usize,
-}
+pub use crate::dflash2_generic::Dflash2Spec as DflashSpec;
 
 /// Addressing mode for a single target forward chunk.
 #[derive(Debug, Clone, Copy)]
@@ -201,7 +196,7 @@ pub trait MuseGlimmerBackend {
             .ok_or_else(|| anyhow::anyhow!("verify_dflash_stochastic called without drafter"))?;
         let logits = self.read_logits(spec.block_size)?;
         let cand_ids = self.read_dflash_cand_ids()?;
-        Ok(verify_dflash_stochastic_host(
+        let outcome = verify_dflash2_stochastic(
             &logits,
             &cand_ids,
             draft_toks,
@@ -210,7 +205,8 @@ pub trait MuseGlimmerBackend {
             spec.selector_top_k,
             sampling,
             rng,
-        ))
+        );
+        Ok((outcome.emitted, outcome.accepted_drafts))
     }
 }
 
@@ -617,10 +613,12 @@ impl<B: MuseGlimmerBackend> MuseGlimmerEngine<B> {
         let (draft_toks, draft_q_rows) =
             self.backend
                 .draft_dflash_block(anchor_tok, sampling.temperature, rng)?;
-
-        let mut verify_toks = Vec::with_capacity(blk_size);
-        verify_toks.push(anchor_tok);
-        verify_toks.extend_from_slice(&draft_toks);
+        let draft = Dflash2DraftStep {
+            anchor_tok,
+            draft_tokens: draft_toks,
+            proposal_q_rows: draft_q_rows,
+        };
+        let verify_toks = draft.build_verify_block();
         let pos0 = self.slots[0].pos;
         let global_base = self.slots[0].global_base;
         let global_limit = self.slots[0].global_limit();
@@ -639,41 +637,32 @@ impl<B: MuseGlimmerBackend> MuseGlimmerEngine<B> {
             &[],
         )?;
 
-        let (emitted, accepted) = if greedy {
+        let outcome = if greedy {
             let gpu_argmax = self.backend.read_argmax(blk_size)?;
-            let mut emitted = Vec::with_capacity(blk_size);
-            let mut accepted = 0usize;
-            for (e, &cand) in draft_toks.iter().enumerate() {
-                let target_tok = gpu_argmax[e];
-                if target_tok == cand {
-                    emitted.push(cand);
-                    accepted += 1;
-                } else {
-                    emitted.push(target_tok);
-                    break;
-                }
-            }
-            if accepted == n_slots {
-                emitted.push(gpu_argmax[n_slots]);
-            }
-            (emitted, accepted)
+            verify_dflash2_greedy(&draft.draft_tokens, &gpu_argmax)
         } else {
-            self.backend
-                .verify_dflash_stochastic(&draft_toks, &draft_q_rows, sampling, rng)?
+            let (emitted, accepted_drafts) = self.backend.verify_dflash_stochastic(
+                &draft.draft_tokens,
+                &draft.proposal_q_rows,
+                sampling,
+                rng,
+            )?;
+            Dflash2VerifyOutcome {
+                emitted,
+                accepted_drafts,
+                proposed_drafts: n_slots,
+                committed_tokens: accepted_drafts + 1,
+            }
         };
 
-        let n_commit = accepted + 1;
+        let n_commit = outcome.committed_tokens;
         self.backend.commit_dflash_context(pos0, n_commit)?;
         self.slots[0].pos += n_commit;
         self.slots[0]
             .live_tokens
             .extend_from_slice(&verify_toks[..n_commit]);
 
-        Ok(Dflash2StepResult {
-            emitted,
-            accepted_drafts: accepted,
-            proposed_drafts: n_slots,
-        })
+        Ok(outcome.into_step_result())
     }
 
     fn prefill_slot_cached_internal(

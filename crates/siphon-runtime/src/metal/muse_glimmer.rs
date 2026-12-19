@@ -7,7 +7,7 @@ use std::{path::Path, time::Instant};
 use anyhow::Result;
 pub use siphon::muse_glimmer::{Dflash2StepResult, MuseGlimmerKvMode};
 use siphon::{
-    Checkpoint, MuseGlimmerConfig, MuseGlimmerDflashConfig, SamplingParams,
+    MuseGlimmerConfig, MuseGlimmerDflashConfig, SamplingParams,
     muse_glimmer::{MG_MAX_ATTN_PART_SLOTS, MG_MAX_LOGIT_ROWS, MG_SWA_RING_EXTRA},
 };
 use siphon_kernels::emit_muse_glimmer_metal_source;
@@ -17,19 +17,20 @@ use crate::{
     host_sampling::{verify_dflash_stochastic_host, walk_selector_lattice},
     kv_pool::SwaPrefixSnapshot,
     linear_weights::{
-        DflashConvWeights as GenericDflashConvWeights,
         DflashLayerWeights as GenericDflashLayerWeights, DflashLinear as GenericDflashLinear,
         LayerKvCache as GenericLayerKvCache, Nvfp4Linear as GenericNvfp4Linear,
         TargetLayerWeights as GenericTargetLayerWeights,
     },
     muse_glimmer_engine::{DflashSpec, MuseGlimmerBackend, MuseGlimmerEngine, TargetKvMode},
-    nvfp4_host::{parse_bf16_bytes, parse_nvfp4_slices},
+    weight_loader::{
+        ShardIndex, load_bf16_tensor, load_dflash_linear as load_dflash_linear_generic,
+        load_dflash2_layers, load_muse_glimmer_target_layers, load_nvfp4_linear,
+    },
 };
 
 type Nvfp4Linear = GenericNvfp4Linear<MetalBuffer>;
 type DflashLinear = GenericDflashLinear<MetalBuffer>;
 type TargetLayerWeights = GenericTargetLayerWeights<MetalBuffer>;
-type DflashConvWeights = GenericDflashConvWeights<MetalBuffer>;
 type DflashLayerWeights = GenericDflashLayerWeights<MetalBuffer>;
 type LayerKvCache = GenericLayerKvCache<MetalBuffer>;
 
@@ -56,50 +57,20 @@ impl MuseGlimmerMetalWeights {
         cfg: &MuseGlimmerConfig,
     ) -> Result<Self> {
         let t0 = Instant::now();
-        let ckpt = Checkpoint::open(model_dir.as_ref())?;
+        let index = ShardIndex::open(model_dir.as_ref())?;
         let pfx = cfg.weight_prefix();
         let h = cfg.hidden_size;
-        let q_w = cfg.num_attention_heads * cfg.head_dim;
-        let kv_w = cfg.num_key_value_heads * cfg.head_dim;
-        let inter = cfg.intermediate_size;
 
-        let embed_tokens =
-            load_nvfp4(dev, &ckpt, &format!("{pfx}embed_tokens"), cfg.vocab_size, h)?;
-        let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
-        for l in 0..cfg.num_hidden_layers {
-            let lp = format!("{pfx}layers.{l}.");
-            layers.push(TargetLayerWeights {
-                input_norm: load_bf16(dev, &ckpt, &format!("{lp}input_layernorm.weight"), &[h])?,
-                post_attn_norm: load_bf16(
-                    dev,
-                    &ckpt,
-                    &format!("{lp}post_attention_layernorm.weight"),
-                    &[h],
-                )?,
-                pre_ffn_norm: load_bf16(
-                    dev,
-                    &ckpt,
-                    &format!("{lp}pre_feedforward_layernorm.weight"),
-                    &[h],
-                )?,
-                post_ffn_norm: load_bf16(
-                    dev,
-                    &ckpt,
-                    &format!("{lp}post_feedforward_layernorm.weight"),
-                    &[h],
-                )?,
-                q_proj: load_nvfp4(dev, &ckpt, &format!("{lp}self_attn.q_proj"), q_w, h)?,
-                k_proj: load_nvfp4(dev, &ckpt, &format!("{lp}self_attn.k_proj"), kv_w, h)?,
-                v_proj: load_nvfp4(dev, &ckpt, &format!("{lp}self_attn.v_proj"), kv_w, h)?,
-                gate_proj: load_nvfp4(dev, &ckpt, &format!("{lp}self_attn.gate_proj"), q_w, h)?,
-                o_proj: load_nvfp4(dev, &ckpt, &format!("{lp}self_attn.o_proj"), h, q_w)?,
-                mlp_gate: load_nvfp4(dev, &ckpt, &format!("{lp}mlp.gate_proj"), inter, h)?,
-                mlp_up: load_nvfp4(dev, &ckpt, &format!("{lp}mlp.up_proj"), inter, h)?,
-                mlp_down: load_nvfp4(dev, &ckpt, &format!("{lp}mlp.down_proj"), h, inter)?,
-            });
-        }
-        let final_norm = load_bf16(dev, &ckpt, &format!("{pfx}norm.weight"), &[h])?;
-        let lm_head = load_nvfp4(dev, &ckpt, "lm_head", cfg.vocab_size, h)?;
+        let embed_tokens = load_nvfp4_linear(
+            &index,
+            dev,
+            &format!("{pfx}embed_tokens"),
+            cfg.vocab_size,
+            h,
+        )?;
+        let layers = load_muse_glimmer_target_layers(&index, dev, cfg)?;
+        let final_norm = load_bf16_tensor(&index, dev, &format!("{pfx}norm.weight"), &[h])?;
+        let lm_head = load_nvfp4_linear(&index, dev, "lm_head", cfg.vocab_size, h)?;
 
         let total_bytes = embed_tokens.byte_len()
             + layers
@@ -176,10 +147,6 @@ struct Dflash2State {
 }
 
 impl Dflash2State {
-    #[expect(
-        clippy::too_many_lines,
-        reason = "loads all DFlash-2 weights and allocates block + SWA ring buffers"
-    )]
     fn load(
         dev: &MetalDevice,
         dir: &Path,
@@ -188,7 +155,7 @@ impl Dflash2State {
     ) -> Result<Self> {
         let t0 = Instant::now();
         let cfg = MuseGlimmerDflashConfig::load(dir, target_cfg)?;
-        let ckpt = Checkpoint::open(dir)?;
+        let index = ShardIndex::open(dir)?;
         let h = cfg.hidden_size;
         let inter = cfg.intermediate_size;
         let q_w = cfg.num_attention_heads * cfg.head_dim;
@@ -196,147 +163,36 @@ impl Dflash2State {
         let num_groups = h / cfg.conv_group_size;
         let conv_coeffs = 2 * cfg.conv_kernel_size * num_groups;
 
-        let fc = load_dflash_linear(dev, &ckpt, "fc", h, 5 * h, cfg.is_nvfp4)?;
-        let hidden_norm = load_bf16(dev, &ckpt, "hidden_norm.weight", &[h])?;
-        let final_norm = load_bf16(dev, &ckpt, "norm.weight", &[h])?;
+        let fc = load_dflash_linear_generic(&index, dev, "fc", h, 5 * h, cfg.is_nvfp4)?;
+        let hidden_norm = load_bf16_tensor(&index, dev, "hidden_norm.weight", &[h])?;
+        let final_norm = load_bf16_tensor(&index, dev, "norm.weight", &[h])?;
+        let (layers, layers_bytes) = load_dflash2_layers(&index, dev, &cfg)?;
 
-        let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
-        let mut w_bytes = fc.byte_len() + hidden_norm.len() + final_norm.len();
-        for l in 0..cfg.num_hidden_layers {
-            let lp = format!("layers.{l}.");
-            let load_conv = |name: &str| -> Result<DflashConvWeights> {
-                Ok(DflashConvWeights {
-                    base_kernel: load_bf16(
-                        dev,
-                        &ckpt,
-                        &format!("{lp}{name}.base_kernel"),
-                        &[2, cfg.conv_kernel_size, h],
-                    )?,
-                    kernel_projection: load_bf16(
-                        dev,
-                        &ckpt,
-                        &format!("{lp}{name}.kernel_projection.weight"),
-                        &[conv_coeffs, h],
-                    )?,
-                    proj_out_dim: conv_coeffs,
-                })
-            };
-            let layer = DflashLayerWeights {
-                input_norm: load_bf16(dev, &ckpt, &format!("{lp}input_layernorm.weight"), &[h])?,
-                post_attn_norm: load_bf16(
-                    dev,
-                    &ckpt,
-                    &format!("{lp}post_attention_layernorm.weight"),
-                    &[h],
-                )?,
-                q_norm: load_bf16(
-                    dev,
-                    &ckpt,
-                    &format!("{lp}self_attn.q_norm.weight"),
-                    &[cfg.head_dim],
-                )?,
-                k_norm: load_bf16(
-                    dev,
-                    &ckpt,
-                    &format!("{lp}self_attn.k_norm.weight"),
-                    &[cfg.head_dim],
-                )?,
-                q_proj: load_dflash_linear(
-                    dev,
-                    &ckpt,
-                    &format!("{lp}self_attn.q_proj"),
-                    q_w,
-                    h,
-                    cfg.is_nvfp4,
-                )?,
-                k_proj: load_dflash_linear(
-                    dev,
-                    &ckpt,
-                    &format!("{lp}self_attn.k_proj"),
-                    kv_w,
-                    h,
-                    cfg.is_nvfp4,
-                )?,
-                v_proj: load_dflash_linear(
-                    dev,
-                    &ckpt,
-                    &format!("{lp}self_attn.v_proj"),
-                    kv_w,
-                    h,
-                    cfg.is_nvfp4,
-                )?,
-                o_proj: load_dflash_linear(
-                    dev,
-                    &ckpt,
-                    &format!("{lp}self_attn.o_proj"),
-                    h,
-                    q_w,
-                    cfg.is_nvfp4,
-                )?,
-                mlp_gate: load_dflash_linear(
-                    dev,
-                    &ckpt,
-                    &format!("{lp}mlp.gate_proj"),
-                    inter,
-                    h,
-                    cfg.is_nvfp4,
-                )?,
-                mlp_up: load_dflash_linear(
-                    dev,
-                    &ckpt,
-                    &format!("{lp}mlp.up_proj"),
-                    inter,
-                    h,
-                    cfg.is_nvfp4,
-                )?,
-                mlp_down: load_dflash_linear(
-                    dev,
-                    &ckpt,
-                    &format!("{lp}mlp.down_proj"),
-                    h,
-                    inter,
-                    cfg.is_nvfp4,
-                )?,
-                attn_conv: load_conv("attention_conv")?,
-                mlp_conv: load_conv("mlp_conv")?,
-            };
-            w_bytes += layer.input_norm.len()
-                + layer.post_attn_norm.len()
-                + layer.q_norm.len()
-                + layer.k_norm.len()
-                + layer.q_proj.byte_len()
-                + layer.k_proj.byte_len()
-                + layer.v_proj.byte_len()
-                + layer.o_proj.byte_len()
-                + layer.mlp_gate.byte_len()
-                + layer.mlp_up.byte_len()
-                + layer.mlp_down.byte_len()
-                + layer.attn_conv.base_kernel.len()
-                + layer.attn_conv.kernel_projection.len()
-                + layer.mlp_conv.base_kernel.len()
-                + layer.mlp_conv.kernel_projection.len();
-            layers.push(layer);
-        }
-
-        let sel_hidden_proj = load_bf16(
+        let sel_hidden_proj = load_bf16_tensor(
+            &index,
             dev,
-            &ckpt,
             "candidate_selector.hidden_projection.weight",
             &[cfg.selector_rank, h],
         )?;
-        let sel_pred_cb = load_bf16(
+        let sel_pred_cb = load_bf16_tensor(
+            &index,
             dev,
-            &ckpt,
             "candidate_selector.predecessor_codebook",
             &[cfg.vocab_size, cfg.selector_rank],
         )?;
-        let sel_succ_cb = load_bf16(
+        let sel_succ_cb = load_bf16_tensor(
+            &index,
             dev,
-            &ckpt,
             "candidate_selector.successor_codebook",
             &[cfg.vocab_size, cfg.selector_rank],
         )?;
-        w_bytes += sel_hidden_proj.len() + sel_pred_cb.len() + sel_succ_cb.len();
+        let w_bytes = fc.byte_len()
+            + hidden_norm.len()
+            + final_norm.len()
+            + layers_bytes
+            + sel_hidden_proj.len()
+            + sel_pred_cb.len()
+            + sel_succ_cb.len();
 
         let ring_bytes = cfg.sliding_window * kv_w * 2;
         let mut kv_k = Vec::with_capacity(cfg.num_hidden_layers);
@@ -2632,50 +2488,6 @@ fn dispatch_dflash_linear(
             out_dim,
             in_dim,
         } => dispatch_bf16_gemm(cmd, pipes, x, buf, y, m, *out_dim, *in_dim),
-    }
-}
-
-fn load_bf16(
-    dev: &MetalDevice,
-    ckpt: &Checkpoint,
-    name: &str,
-    expected_shape: &[usize],
-) -> Result<MetalBuffer> {
-    dev.buffer_from_bytes(parse_bf16_bytes(ckpt, name, expected_shape)?)
-}
-
-fn load_nvfp4(
-    dev: &MetalDevice,
-    ckpt: &Checkpoint,
-    prefix: &str,
-    out_dim: usize,
-    in_dim: usize,
-) -> Result<Nvfp4Linear> {
-    let raw = parse_nvfp4_slices(ckpt, prefix, out_dim, in_dim)?;
-    Ok(Nvfp4Linear {
-        w_u8: dev.buffer_from_bytes(raw.weight)?,
-        sc_u8: dev.buffer_from_bytes(raw.scale)?,
-        gs2: raw.gs2,
-        out_dim,
-        in_dim,
-    })
-}
-
-fn load_dflash_linear(
-    dev: &MetalDevice,
-    ckpt: &Checkpoint,
-    prefix: &str,
-    out_dim: usize,
-    in_dim: usize,
-    is_nvfp4: bool,
-) -> Result<DflashLinear> {
-    if is_nvfp4 {
-        Ok(DflashLinear::Nvfp4(load_nvfp4(
-            dev, ckpt, prefix, out_dim, in_dim,
-        )?))
-    } else {
-        let w = load_bf16(dev, ckpt, &format!("{prefix}.weight"), &[out_dim, in_dim])?;
-        Ok(DflashLinear::Bf16 { w, out_dim, in_dim })
     }
 }
 

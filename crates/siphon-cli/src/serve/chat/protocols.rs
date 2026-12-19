@@ -11,8 +11,9 @@ use crate::serve::{
 };
 
 use super::{
-    ChatMlSpecial, DeepSeekSpecial, Ending, GemmaSpecial, GenericSpecial, Llama3Special,
-    Mistral5Special, MuseGlimmerSpecial, OFF_THOUGHT, ROLES, Rendered, Special, Vocab,
+    ChatMlSpecial, DeepSeekSpecial, Ending, GemmaSpecial, GenericChatTemplate, GenericSpecial,
+    Llama3Special, Mistral5Special, MuseGlimmerSpecial, OFF_THOUGHT, ROLES, Rendered, Special,
+    Vocab,
     messages::{
         Part, canonical_json, check_continue_last_assistant, extract_text_content,
         format_xml_tool_call, message_role, non_empty, parts, tool_call, tool_function_name,
@@ -1247,7 +1248,12 @@ impl Vocab {
         })
     }
 
-    /// Fallback chat rendering for tokenizers without recognized chat control tokens.
+    /// Fallback chat rendering for tokenizers without registered special chat control tokens,
+    /// using the [`GenericChatTemplate`] auto-selected from `tokenizer_config.json` / `model_type`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "handles Plain, ChatML, Llama3, Gemma, and Mistral [INST] fallback templates"
+    )]
     pub(super) fn render_generic(
         &self,
         g: GenericSpecial,
@@ -1261,43 +1267,168 @@ impl Vocab {
         if let Some(bos) = g.bos {
             ids.push(bos);
         }
-        if !tools.is_empty() {
-            self.encode_into("System: Available functions:\n", &mut ids);
-            for t in tools {
-                self.encode_into(&t.to_string(), &mut ids);
-                self.encode_into("\n", &mut ids);
+
+        match g.template {
+            GenericChatTemplate::ChatMl => {
+                if !tools.is_empty() {
+                    self.encode_into("<|im_start|>system\nAvailable functions:\n", &mut ids);
+                    for t in tools {
+                        self.encode_into(&t.to_string(), &mut ids);
+                        self.encode_into("\n", &mut ids);
+                    }
+                    self.encode_into("<|im_end|>\n", &mut ids);
+                }
+                for (i, message) in messages.iter().enumerate() {
+                    let open = continuing && i + 1 == messages.len();
+                    let at = |e: InvalidRequest| e.within(format_args!("messages[{i}]"));
+                    let role = match message_role(message).map_err(at)? {
+                        "developer" => "system",
+                        other => other,
+                    };
+                    let text = extract_text_content(message).map_err(at)?;
+                    self.encode_into("<|im_start|>", &mut ids);
+                    self.encode_into(role, &mut ids);
+                    self.encode_into("\n", &mut ids);
+                    self.encode_into(&text, &mut ids);
+                    if !open {
+                        self.encode_into("<|im_end|>\n", &mut ids);
+                    }
+                }
+                if !matches!(ending, Ending::Bare | Ending::Continue) {
+                    self.encode_into("<|im_start|>assistant\n", &mut ids);
+                }
             }
-        }
-        for (i, message) in messages.iter().enumerate() {
-            let open = continuing && i + 1 == messages.len();
-            let at = |e: InvalidRequest| e.within(format_args!("messages[{i}]"));
-            let role = message_role(message).map_err(at)?;
-            let text = extract_text_content(message).map_err(at)?;
-            let label = match role {
-                "system" | "developer" => "System",
-                "user" => "User",
-                "assistant" => "Assistant",
-                "tool" => "Tool",
-                _ => unreachable!("validated by message_role"),
-            };
-            self.encode_into(label, &mut ids);
-            self.encode_into(": ", &mut ids);
-            self.encode_into(&text, &mut ids);
-            if !open {
-                self.encode_into("\n", &mut ids);
+            GenericChatTemplate::Llama3 => {
+                if !tools.is_empty() {
+                    self.encode_into(
+                        "<|start_header_id|>system<|end_header_id|>\n\nAvailable functions:\n",
+                        &mut ids,
+                    );
+                    for t in tools {
+                        self.encode_into(&t.to_string(), &mut ids);
+                        self.encode_into("\n", &mut ids);
+                    }
+                    self.encode_into("<|eot_id|>", &mut ids);
+                }
+                for (i, message) in messages.iter().enumerate() {
+                    let open = continuing && i + 1 == messages.len();
+                    let at = |e: InvalidRequest| e.within(format_args!("messages[{i}]"));
+                    let role = match message_role(message).map_err(at)? {
+                        "developer" => "system",
+                        "tool" => "ipython",
+                        other => other,
+                    };
+                    let text = extract_text_content(message).map_err(at)?;
+                    self.encode_into("<|start_header_id|>", &mut ids);
+                    self.encode_into(role, &mut ids);
+                    self.encode_into("<|end_header_id|>\n\n", &mut ids);
+                    self.encode_into(&text, &mut ids);
+                    if !open {
+                        self.encode_into("<|eot_id|>", &mut ids);
+                    }
+                }
+                if !matches!(ending, Ending::Bare | Ending::Continue) {
+                    self.encode_into(
+                        "<|start_header_id|>assistant<|end_header_id|>\n\n",
+                        &mut ids,
+                    );
+                }
             }
-        }
-        match ending {
-            Ending::Generate | Ending::Answer | Ending::AnyCall => {
-                self.encode_into("Assistant: ", &mut ids);
+            GenericChatTemplate::Gemma => {
+                for (i, message) in messages.iter().enumerate() {
+                    let open = continuing && i + 1 == messages.len();
+                    let at = |e: InvalidRequest| e.within(format_args!("messages[{i}]"));
+                    let role = match message_role(message).map_err(at)? {
+                        "assistant" => "model",
+                        _ => "user",
+                    };
+                    let text = extract_text_content(message).map_err(at)?;
+                    self.encode_into("<start_of_turn>", &mut ids);
+                    self.encode_into(role, &mut ids);
+                    self.encode_into("\n", &mut ids);
+                    self.encode_into(&text, &mut ids);
+                    if !open {
+                        self.encode_into("<end_of_turn>\n", &mut ids);
+                    }
+                }
+                if !matches!(ending, Ending::Bare | Ending::Continue) {
+                    self.encode_into("<start_of_turn>model\n", &mut ids);
+                }
             }
-            Ending::Call(name) => {
-                self.encode_into("Assistant: {\"name\":", &mut ids);
-                let quoted = serde_json::to_string(name).expect("string JSON encodes");
-                self.encode_into(&quoted, &mut ids);
-                self.encode_into(",\"arguments\":", &mut ids);
+            GenericChatTemplate::MistralInst => {
+                let mut pending_sys = String::new();
+                for (i, message) in messages.iter().enumerate() {
+                    let open = continuing && i + 1 == messages.len();
+                    let at = |e: InvalidRequest| e.within(format_args!("messages[{i}]"));
+                    let role = message_role(message).map_err(at)?;
+                    let text = extract_text_content(message).map_err(at)?;
+                    match role {
+                        "system" | "developer" => {
+                            if !pending_sys.is_empty() {
+                                pending_sys.push_str("\n\n");
+                            }
+                            pending_sys.push_str(&text);
+                        }
+                        "user" | "tool" => {
+                            self.encode_into("[INST] ", &mut ids);
+                            if !pending_sys.is_empty() {
+                                self.encode_into(&pending_sys, &mut ids);
+                                self.encode_into("\n\n", &mut ids);
+                                pending_sys.clear();
+                            }
+                            self.encode_into(&text, &mut ids);
+                            self.encode_into(" [/INST]", &mut ids);
+                        }
+                        "assistant" => {
+                            self.encode_into(&text, &mut ids);
+                            if !open {
+                                ids.push(g.eos);
+                            }
+                        }
+                        _ => unreachable!("validated by message_role"),
+                    }
+                }
             }
-            Ending::Bare | Ending::Continue => {}
+            GenericChatTemplate::Plain => {
+                if !tools.is_empty() {
+                    self.encode_into("System: Available functions:\n", &mut ids);
+                    for t in tools {
+                        self.encode_into(&t.to_string(), &mut ids);
+                        self.encode_into("\n", &mut ids);
+                    }
+                }
+                for (i, message) in messages.iter().enumerate() {
+                    let open = continuing && i + 1 == messages.len();
+                    let at = |e: InvalidRequest| e.within(format_args!("messages[{i}]"));
+                    let role = message_role(message).map_err(at)?;
+                    let text = extract_text_content(message).map_err(at)?;
+                    let label = match role {
+                        "system" | "developer" => "System",
+                        "user" => "User",
+                        "assistant" => "Assistant",
+                        "tool" => "Tool",
+                        _ => unreachable!("validated by message_role"),
+                    };
+                    self.encode_into(label, &mut ids);
+                    self.encode_into(": ", &mut ids);
+                    self.encode_into(&text, &mut ids);
+                    if !open {
+                        self.encode_into("\n", &mut ids);
+                    }
+                }
+                match ending {
+                    Ending::Generate | Ending::Answer | Ending::AnyCall => {
+                        self.encode_into("Assistant: ", &mut ids);
+                    }
+                    Ending::Call(name) => {
+                        self.encode_into("Assistant: {\"name\":", &mut ids);
+                        let quoted = serde_json::to_string(name).expect("string JSON encodes");
+                        self.encode_into(&quoted, &mut ids);
+                        self.encode_into(",\"arguments\":", &mut ids);
+                    }
+                    Ending::Bare | Ending::Continue => {}
+                }
+            }
         }
         Ok(Rendered {
             ids,

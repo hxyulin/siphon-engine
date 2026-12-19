@@ -6,6 +6,7 @@ use cudarc::driver::DevicePtr as _;
 use siphon::SamplingParams;
 
 use crate::{
+    dflash2_generic::verify_dflash2_from_accept_flags,
     gpu::KernelArgs,
     host_sampling::{splitmix64_f32, walk_selector_lattice_host},
 };
@@ -130,21 +131,9 @@ impl CudaMuseGlimmerBackend {
         stream.memcpy_dtoh(&self.sample_out_corr.slice(0..n_slots), &mut corr_toks)?;
         stream.memcpy_dtoh(&self.sample_out_bonus.slice(0..1), &mut bonus_tok)?;
 
-        let mut emitted = Vec::with_capacity(blk_size);
-        let mut accepted = 0usize;
-        for (e, &cand) in draft_toks.iter().enumerate() {
-            if acc_flags[e] != 0 {
-                emitted.push(cand);
-                accepted += 1;
-            } else {
-                emitted.push(corr_toks[e]);
-                break;
-            }
-        }
-        if accepted == n_slots {
-            emitted.push(bonus_tok[0]);
-        }
-        Ok((emitted, accepted))
+        let outcome =
+            verify_dflash2_from_accept_flags(draft_toks, &acc_flags, &corr_toks, bonus_tok[0]);
+        Ok((outcome.emitted, outcome.accepted_drafts))
     }
 
     #[expect(

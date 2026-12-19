@@ -15,9 +15,8 @@ use siphon::{
 };
 
 use crate::absvq::{
-    ABSVQ_4D256_CB, ABSVQ_8D16_CB, ABSVQ_256_CB, ABSVQ_4096_CB, BlockMoeQuantSpec,
-    LatentCovCollector, Mistral5KvPrecision, Mistral5MoePrecision, MoeMatrixFormat,
-    SiphonQuantManifest, quantize_bf16_slices_to_int8_host, quantize_mxfp4_slab,
+    BlockMoeQuantSpec, LatentCovCollector, Mistral5KvPrecision, Mistral5MoePrecision,
+    MoeMatrixFormat, SiphonQuantManifest, quantize_bf16_slices_to_int8_host, quantize_mxfp4_slab,
 };
 use crate::mistral5_pack::metal_enc::MetalPacker;
 
@@ -53,12 +52,7 @@ type BlockWeights = GenericBlockWeights<MetalBuffer>;
 type Mistral5MtpWeights = GenericMistral5MtpWeights<MetalBuffer>;
 
 fn upload_absvq_codebooks(dev: &MetalDevice) -> Result<AbsVqCodebooks> {
-    Ok(AbsVqCodebooks {
-        k4d_256: dev.buffer_from_bytes(ABSVQ_4D256_CB)?,
-        k8d_256: dev.buffer_from_bytes(ABSVQ_256_CB)?,
-        k8d_16: dev.buffer_from_bytes(ABSVQ_8D16_CB)?,
-        k8d_4096: dev.buffer_from_bytes(ABSVQ_4096_CB)?,
-    })
+    crate::weight_loader::load_absvq_codebooks(dev)
 }
 
 #[repr(C)]
@@ -4612,6 +4606,7 @@ pub use crate::host_sampling::sample_logits_sparse as sample_logits;
 )]
 mod tests {
     use super::*;
+    use crate::absvq::{ABSVQ_4D256_CB, ABSVQ_8D16_CB, ABSVQ_256_CB, ABSVQ_4096_CB};
 
     fn to_bf16_bytes(vals: &[f32]) -> Vec<u8> {
         let mut out = Vec::with_capacity(vals.len() * 2);

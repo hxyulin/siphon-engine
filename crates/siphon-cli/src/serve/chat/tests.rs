@@ -630,3 +630,138 @@ fn muse_glimmer_multimodal_user_renders_image_patch_tokens() {
     assert_eq!(&rendered.ids[pi.positions()], &[patch_id, patch_id]);
     assert_eq!(rendered.ids[pi.offset + 2], img_end_id);
 }
+
+fn synthetic_tokenizer_with_specials(specials: &[&str]) -> Tokenizer {
+    use tokenizers::{
+        AddedToken, Tokenizer,
+        models::bpe::{BPE, Vocab as BpeVocab},
+        pre_tokenizers::byte_level::ByteLevel,
+    };
+
+    let inv = byte_level_inverse();
+    let mut byte_to_char = ['\0'; 256];
+    for (code, &byte) in inv.iter().enumerate() {
+        if byte != u16::MAX {
+            byte_to_char[usize::from(byte)] = char::from_u32(code as u32).unwrap();
+        }
+    }
+    let mut map = BpeVocab::default();
+    for b in 0..=255u8 {
+        map.insert(byte_to_char[usize::from(b)].to_string(), u32::from(b));
+    }
+    let bpe = BPE::builder()
+        .vocab_and_merges(map, Vec::new())
+        .build()
+        .unwrap();
+    let mut tok = Tokenizer::new(bpe);
+    let bl = ByteLevel::default().add_prefix_space(false);
+    tok.with_pre_tokenizer(Some(bl));
+    tok.with_decoder(Some(bl));
+    let added: Vec<AddedToken> = specials
+        .iter()
+        .map(|&s| AddedToken::from(s, true))
+        .collect();
+    let _ = tok.add_special_tokens(added);
+    tok
+}
+
+#[test]
+fn generic_hf_chat_template_auto_selects_and_renders_across_all_families() {
+    let msgs = vec![
+        json!({"role": "system", "content": "Be brief."}),
+        json!({"role": "user", "content": "Hi"}),
+    ];
+
+    // 1. Llama 3 native special tokens
+    let llama_tok = synthetic_tokenizer_with_specials(&[
+        "<|begin_of_text|>",
+        "<|start_header_id|>",
+        "<|end_header_id|>",
+        "<|eot_id|>",
+    ]);
+    let llama_vocab = Vocab::from_tokenizer(llama_tok).unwrap();
+    assert!(matches!(llama_vocab.protocol, ChatProtocol::Llama3(_)));
+    let llama_out = llama_vocab.decode(&llama_vocab.render(&msgs, &[], 0.0).unwrap());
+    assert!(llama_out.contains("<|start_header_id|>user<|end_header_id|>"));
+    assert!(llama_out.ends_with("<|start_header_id|>assistant<|end_header_id|>\n\n"));
+
+    // 2. Qwen 3 ChatML native special tokens
+    let qwen_tok =
+        synthetic_tokenizer_with_specials(&["<|endoftext|>", "<|im_start|>", "<|im_end|>"]);
+    let qwen_vocab = Vocab::from_tokenizer(qwen_tok).unwrap();
+    assert!(matches!(qwen_vocab.protocol, ChatProtocol::ChatMl(_)));
+    let qwen_out = qwen_vocab.decode(&qwen_vocab.render(&msgs, &[], 0.0).unwrap());
+    assert!(qwen_out.contains("<|im_start|>user\nHi<|im_end|>"));
+
+    // 3. Gemma 3 native turn markers
+    let gemma_tok =
+        synthetic_tokenizer_with_specials(&["<bos>", "<eos>", "<start_of_turn>", "<end_of_turn>"]);
+    let gemma_vocab = Vocab::from_tokenizer(gemma_tok).unwrap();
+    assert!(matches!(gemma_vocab.protocol, ChatProtocol::Gemma(_)));
+    let gemma_out = gemma_vocab.decode(&gemma_vocab.render(&msgs, &[], 0.0).unwrap());
+    assert!(gemma_out.contains("<start_of_turn>user\n"));
+    assert!(gemma_out.ends_with("<start_of_turn>model\n"));
+
+    // 4. Generic fallback auto-selected from tokenizer_config.json / model_type for Mistral, ChatML, Llama3, Gemma
+    let mistral_vocab = Vocab::from_tokenizer_with_hints(
+        synthetic_tokenizer_with_specials(&["<s>", "</s>"]),
+        Some(r#"{"chat_template": "{{ bos_token }}[INST] {{ content }} [/INST]"}"#),
+        Some("mistral"),
+    )
+    .unwrap();
+    assert!(matches!(
+        mistral_vocab.protocol,
+        ChatProtocol::Generic(GenericSpecial {
+            template: GenericChatTemplate::MistralInst,
+            ..
+        })
+    ));
+    let mistral_out = mistral_vocab.decode(&mistral_vocab.render(&msgs, &[], 0.0).unwrap());
+    assert!(mistral_out.contains("[INST] Be brief.\n\nHi [/INST]"));
+
+    let q3_fallback = Vocab::from_tokenizer_with_hints(
+        synthetic_tokenizer_with_specials(&["<|endoftext|>"]),
+        None,
+        Some("qwen3"),
+    )
+    .unwrap();
+    assert!(matches!(
+        q3_fallback.protocol,
+        ChatProtocol::Generic(GenericSpecial {
+            template: GenericChatTemplate::ChatMl,
+            ..
+        })
+    ));
+    let q3_out = q3_fallback.decode(&q3_fallback.render(&msgs, &[], 0.0).unwrap());
+    assert!(q3_out.contains("<|im_start|>user\nHi<|im_end|>"));
+
+    let g3_fallback = Vocab::from_tokenizer_with_hints(
+        synthetic_tokenizer_with_specials(&["<bos>", "<eos>"]),
+        None,
+        Some("gemma3_text"),
+    )
+    .unwrap();
+    assert!(matches!(
+        g3_fallback.protocol,
+        ChatProtocol::Generic(GenericSpecial {
+            template: GenericChatTemplate::Gemma,
+            ..
+        })
+    ));
+    let g3_out = g3_fallback.decode(&g3_fallback.render(&msgs, &[], 0.0).unwrap());
+    assert!(g3_out.ends_with("<start_of_turn>model\n"));
+
+    // 5. Muse Glimmer native protocol
+    let mg_tok = synthetic_tokenizer_with_specials(&[
+        "<|begin_of_text|>",
+        "<|end_of_text|>",
+        "<|start|>",
+        "<|message|>",
+        "<|eot|>",
+        "<|eom|>",
+    ]);
+    let mg_vocab = Vocab::from_tokenizer(mg_tok).unwrap();
+    assert!(matches!(mg_vocab.protocol, ChatProtocol::MuseGlimmer(_)));
+    let mg_out = mg_vocab.decode(&mg_vocab.render(&msgs, &[], 0.0).unwrap());
+    assert!(mg_out.contains("<|start|>user<|message|>Hi<|eot|>"));
+}
