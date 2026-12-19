@@ -968,7 +968,7 @@ impl MuseGlimmerVisionCuda {
 
     /// Encodes one preprocessed image into `[img.merged_tokens, text_hidden_size]` BF16
     /// embeddings (returned as raw `CudaSlice<u8>` of length `img.merged_tokens * 6656 * 2`)
-    /// on the shared CUDA stream, ready to scatter into `MuseGlimmerCudaModel`'s residual buffer.
+    /// on the shared CUDA stream, ready to scatter into `GenericCudaDecoderModel`'s residual buffer.
     ///
     /// Immediately releases `self.scratch` on both `Ok` and `Err` so idle vision scratch VRAM
     /// is always `0 B`.

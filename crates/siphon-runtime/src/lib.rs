@@ -49,7 +49,6 @@ pub mod mistral5_engine;
 pub(crate) mod mistral5_loader;
 pub mod mistral5_pack;
 pub mod mistral5_types;
-pub mod muse_glimmer_engine;
 pub mod nvfp4_host;
 pub mod weight_loader;
 
@@ -64,8 +63,6 @@ mod gpu;
 pub mod mistral5;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub mod model;
-#[cfg(any(target_os = "linux", target_os = "windows"))]
-pub mod muse_glimmer;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub mod muse_glimmer_vision;
 #[cfg(any(target_os = "linux", target_os = "windows"))]

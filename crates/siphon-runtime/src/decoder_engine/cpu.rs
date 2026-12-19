@@ -708,6 +708,8 @@ impl CpuDecoderBackend {
 }
 
 impl DecoderBackend for CpuDecoderBackend {
+    type VisionSpan = ();
+
     fn backend_name(&self) -> &'static str {
         "generic_decoder_cpu"
     }

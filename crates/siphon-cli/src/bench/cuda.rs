@@ -11,12 +11,11 @@ use siphon::{
 };
 use siphon_runtime::{
     Gpu,
-    decoder_engine::GenericCudaDecoderModel,
+    decoder_engine::{DecoderLoadOptions, GenericCudaDecoderModel},
     mistral5::{
         DEFAULT_PREFILL_CHUNK as M5_DEFAULT_PREFILL_CHUNK, Mistral5CudaModel,
         Mistral5DensePrecision, Mistral5KvPrecision, Mistral5MoePrecision,
     },
-    muse_glimmer::MuseGlimmerCudaModel,
     ops::{qwen4::Qwen4Ops, sample::Sampling},
     qwen4::{
         DEFAULT_QWEN4_DFLASH2_DRAFT, DEFAULT_QWEN4_DRAFT, EvalOptions, MAX_QWEN4_BATCH_VERIFY,
@@ -33,7 +32,7 @@ use super::{
     Args,
     common::{
         load_muse_glimmer_prompt, parse_tokens_file, run_generic_decoder_bench,
-        run_mistral5_eval_ppl, run_mistral5_one, run_muse_glimmer_bench,
+        run_mistral5_eval_ppl, run_mistral5_one,
     },
 };
 
@@ -246,12 +245,40 @@ fn run_mistral5_cuda(args: &Args) -> anyhow::Result<()> {
 )]
 pub(super) fn run(args: Args) -> anyhow::Result<()> {
     match ModelRegistry::resolve_dir(&args.model_dir) {
-        Ok(ArchDispatch::MuseGlimmer) => return run_muse_glimmer_cuda(&args),
         Ok(ArchDispatch::Mistral5) => return run_mistral5_cuda(&args),
-        Ok(ArchDispatch::GenericDecoder(_)) => {
-            let batch = args.batch.clamp(1, 16);
-            let capacity = args.capacity.unwrap_or(4096);
-            let mut model = GenericCudaDecoderModel::load(&args.model_dir, capacity, batch)?;
+        Ok(ArchDispatch::GenericDecoder(spec)) => {
+            let is_mg = spec.arch_name == "muse_glimmer";
+            let kv_mode = if args.kv == "bf16" {
+                MuseGlimmerKvMode::Bf16
+            } else if args.kv == "nvfp4" || is_mg {
+                MuseGlimmerKvMode::Nvfp4
+            } else {
+                MuseGlimmerKvMode::Bf16
+            };
+            let batch = if args.check_batch_parity {
+                args.batch.clamp(2, 16)
+            } else {
+                args.batch.clamp(1, 16)
+            };
+            let prompt_len_est = if is_mg {
+                load_muse_glimmer_prompt(&args).map_or(256, |(_, ids)| ids.len())
+            } else if let Some(ref p) = args.tokens_file {
+                parse_tokens_file(p).map_or(256, |ids| ids.len())
+            } else {
+                256
+            };
+            let capacity = args
+                .capacity
+                .unwrap_or_else(|| ((prompt_len_est + args.steps + 64) * batch).max(4096));
+            let mut model = GenericCudaDecoderModel::load_with_options(
+                &args.model_dir,
+                DecoderLoadOptions {
+                    capacity,
+                    max_batch: batch,
+                    kv_mode,
+                    dflash_dir: args.dflash.as_deref(),
+                },
+            )?;
             return run_generic_decoder_bench(&args, &mut model);
         }
         _ => {}
@@ -1229,30 +1256,4 @@ pub(super) fn run(args: Args) -> anyhow::Result<()> {
             .join(",")
     );
     Ok(())
-}
-
-fn run_muse_glimmer_cuda(args: &Args) -> Result<()> {
-    let (tok, prompt_ids) = load_muse_glimmer_prompt(args)?;
-    let kv_mode = if args.kv == "bf16" {
-        MuseGlimmerKvMode::Bf16
-    } else {
-        MuseGlimmerKvMode::Nvfp4
-    };
-    let batch = if args.check_batch_parity {
-        args.batch.max(2)
-    } else {
-        args.batch.max(1)
-    };
-    let capacity = args
-        .capacity
-        .unwrap_or_else(|| ((prompt_ids.len() + args.steps + 64) * batch).max(4096));
-
-    let mut model = MuseGlimmerCudaModel::new_batched(
-        &args.model_dir,
-        args.dflash.as_deref(),
-        kv_mode,
-        capacity,
-        batch,
-    )?;
-    run_muse_glimmer_bench(args, &tok, &prompt_ids, capacity, batch, &mut model)
 }

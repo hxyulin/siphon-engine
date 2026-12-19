@@ -711,8 +711,6 @@ mod common;
 mod inkling2;
 mod mistral5;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
-mod muse_glimmer;
-#[cfg(any(target_os = "linux", target_os = "windows"))]
 mod qwen4;
 pub mod registry;
 pub use registry::{ArchDispatch, ModelRegistry};
@@ -721,7 +719,7 @@ fn start_cpu_dispatch(options: &Options, stop: Vec<u32>) -> anyhow::Result<Engin
     let spec = siphon::DecoderArchSpec::from_hf_config_json(&options.model_dir)?;
     anyhow::ensure!(
         spec.is_dense_gqa(),
-        "CPU backend supports dense GQA checkpoints ({}, muse_glimmer); got `{}`",
+        "CPU backend supports dense GQA checkpoints ({}); got `{}`",
         ModelRegistry::supported_dense_arches().join(", "),
         spec.arch_name
     );
@@ -733,7 +731,7 @@ fn start_vulkan_dispatch(options: &Options, stop: Vec<u32>) -> anyhow::Result<En
     let spec = siphon::DecoderArchSpec::from_hf_config_json(&options.model_dir)?;
     anyhow::ensure!(
         spec.is_dense_gqa(),
-        "Vulkan backend supports dense GQA checkpoints ({}, muse_glimmer); got `{}`",
+        "Vulkan backend supports dense GQA checkpoints ({}); got `{}`",
         ModelRegistry::supported_dense_arches().join(", "),
         spec.arch_name
     );
@@ -778,10 +776,6 @@ pub fn start(
         return start_vulkan_dispatch(options, stop);
     }
     match ModelRegistry::resolve_dir(&options.model_dir)? {
-        ArchDispatch::MuseGlimmer => {
-            let spec = siphon::DecoderArchSpec::from_hf_config_json(&options.model_dir)?;
-            registry::start_generic_metal(options, stop, &spec)
-        }
         ArchDispatch::Mistral5 => {
             let queue_len = options.queue.max(1);
             let greedy = options.greedy;
@@ -829,7 +823,6 @@ pub fn start(
     match ModelRegistry::resolve_dir(&options.model_dir)? {
         ArchDispatch::Qwen4Moe => qwen4::start(options, stop),
         ArchDispatch::Mistral5 => mistral5::start(options, stop),
-        ArchDispatch::MuseGlimmer => muse_glimmer::start(options, stop),
         ArchDispatch::Inkling2 => inkling2::start(options, stop, warmup, calibrate),
         ArchDispatch::GenericDecoder(spec) => registry::start_generic_cuda(options, stop, &spec),
         ArchDispatch::Unsupported { arch, reason } => {

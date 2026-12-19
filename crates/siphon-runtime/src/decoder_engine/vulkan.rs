@@ -2165,6 +2165,8 @@ impl VulkanDecoderBackend {
 }
 
 impl DecoderBackend for VulkanDecoderBackend {
+    type VisionSpan = ();
+
     fn backend_name(&self) -> &'static str {
         "generic_decoder_vulkan"
     }

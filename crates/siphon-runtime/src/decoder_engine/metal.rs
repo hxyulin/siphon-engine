@@ -1907,6 +1907,8 @@ const fn choose_attn_splits_metal(eff_kv_len: usize, n_toks: usize) -> u32 {
 }
 
 impl DecoderBackend for MetalDecoderBackend {
+    type VisionSpan = ();
+
     fn backend_name(&self) -> &'static str {
         "generic_decoder_metal"
     }

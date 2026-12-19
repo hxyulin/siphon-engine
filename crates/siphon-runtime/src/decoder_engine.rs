@@ -13,6 +13,8 @@
 mod cpu;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod cuda;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+mod dflash_cuda;
 #[cfg(target_os = "macos")]
 mod dflash_metal;
 #[cfg(target_os = "macos")]
@@ -27,6 +29,7 @@ use half::bf16;
 use siphon::{
     BatchMedia, BatchModel, BatchPrefillResult, DecoderArchSpec, Dflash2StepResult, MixerSpec,
     MuseGlimmerKvMode, NormKind, PosEncSpec, QkNormSpec, SamplingParams, SpecStepOutput,
+    vision::PreparedImage,
 };
 
 use crate::{
@@ -107,8 +110,31 @@ pub enum DecoderKvMode<'a> {
     },
 }
 
+/// Encoded multimodal vision spans produced before a prefill pass.
+pub struct EncodedVisionBatch<V> {
+    /// `(prompt_offset, device_embedding_buffer, num_merged_tokens)` tuples.
+    pub spans: Vec<(usize, V, usize)>,
+    /// Wall-clock seconds spent encoding uncached images.
+    pub vision_seconds: f64,
+    /// Number of images skipped because they fell inside the cached prefix.
+    pub vision_cached: usize,
+}
+
+impl<V> Default for EncodedVisionBatch<V> {
+    fn default() -> Self {
+        Self {
+            spans: Vec::new(),
+            vision_seconds: 0.0,
+            vision_cached: 0,
+        }
+    }
+}
+
 /// Static-dispatch GPU/CPU execution primitives implemented by each generic decoder backend.
 pub trait DecoderBackend {
+    /// Device-resident encoded vision embedding buffer type (`()` when vision is unsupported).
+    type VisionSpan;
+
     /// Backend identifier reported by [`BatchModel::name`].
     fn backend_name(&self) -> &'static str;
 
@@ -181,6 +207,23 @@ pub trait DecoderBackend {
         ))
     }
 
+    /// Encodes any images overlapping `[cached_tokens..)` into device buffers.
+    fn encode_vision_images(
+        &mut self,
+        images: &[(usize, &PreparedImage)],
+        _cached_tokens: usize,
+    ) -> Result<EncodedVisionBatch<Self::VisionSpan>> {
+        ensure!(
+            images.is_empty(),
+            "multimodal inputs are not yet supported by the {} backend",
+            self.backend_name()
+        );
+        Ok(EncodedVisionBatch::default())
+    }
+
+    /// Optional hook invoked after a multimodal prefill finishes and encoded image buffers drop.
+    fn after_vision_prefill(&mut self) {}
+
     /// Runs the full decoder forward pass for `tokens` into KV caches and logits/argmax scratch.
     fn forward_chunk(
         &mut self,
@@ -190,6 +233,25 @@ pub trait DecoderBackend {
         all_rows_logits: bool,
         run_argmax: bool,
     ) -> Result<()>;
+
+    /// Runs the full decoder forward pass for `tokens`, splicing any encoded vision embedding
+    /// spans overlapping the current chunk into the residual stream before layer 0.
+    fn forward_chunk_with_vision(
+        &mut self,
+        tokens: &[u32],
+        kv_mode: DecoderKvMode<'_>,
+        compute_logits: bool,
+        all_rows_logits: bool,
+        run_argmax: bool,
+        vision_spans: &[(usize, &Self::VisionSpan, usize)],
+    ) -> Result<()> {
+        ensure!(
+            vision_spans.is_empty(),
+            "multimodal vision splicing is not yet supported by the {} backend",
+            self.backend_name()
+        );
+        self.forward_chunk(tokens, kv_mode, compute_logits, all_rows_logits, run_argmax)
+    }
 
     /// Copies `rows` FP32 logit rows (`rows * vocab`) to host memory.
     fn read_logits(&self, rows: usize) -> Result<Vec<f32>>;
@@ -416,13 +478,26 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
         ensure!(!tokens.is_empty(), "prefill requires at least one token");
         self.slots.ensure_slot_growth(0, tokens.len())?;
         self.slots[0].active = true;
-        self.prefill_chunks_for_slot(0, tokens, tokens, true)
+        self.prefill_chunks_for_slot(0, tokens, tokens, &[], true)
     }
 
     /// Prefills `tokens` with exact in-place prefix caching on slot 0 and returns
     /// `(last_logits, cached_tokens)`.
     pub fn prefill_cached(&mut self, tokens: &[u32]) -> Result<(Vec<f32>, usize)> {
-        self.prefill_slot_cached_internal(0, tokens, tokens, &[])
+        self.prefill_cached_with_images(tokens, tokens, &[])
+    }
+
+    /// Prefills `tokens` with optional multimodal images (`(prompt_offset, &PreparedImage)`) and
+    /// exact prefix caching on slot 0 keyed by `cache_key`. Returns `(last_logits, cached_tokens)`.
+    pub fn prefill_cached_with_images(
+        &mut self,
+        tokens: &[u32],
+        cache_key: &[u32],
+        images: &[(usize, &PreparedImage)],
+    ) -> Result<(Vec<f32>, usize)> {
+        let (logits, cached, _, _) =
+            self.prefill_slot_cached_internal(0, tokens, cache_key, images, &[])?;
+        Ok((logits, cached))
     }
 
     /// Prefills `tokens` on slot 0 and returns FP32 logits for every position
@@ -659,13 +734,18 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "orchestrates global KV span reservation, prefix reuse/SWA snapshot restore, vision encoding, and chunked prefill"
+    )]
     fn prefill_slot_cached_internal(
         &mut self,
         slot: usize,
         tokens: &[u32],
         cache_key: &[u32],
+        images: &[(usize, &PreparedImage)],
         save_points: &[usize],
-    ) -> Result<(Vec<f32>, usize)> {
+    ) -> Result<(Vec<f32>, usize, f64, usize)> {
         ensure!(
             slot < self.max_batch,
             "slot {slot} out of bounds (max_batch={})",
@@ -722,37 +802,60 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
             0
         };
 
+        let encoded_vision = self.backend.encode_vision_images(images, cached_tokens)?;
+        let had_encoded_images = !encoded_vision.spans.is_empty();
+        let vision_seconds = encoded_vision.vision_seconds;
+        let vision_cached = encoded_vision.vision_cached;
+
         let snap_cuts = if self.swa_window < usize::MAX {
             plan_snapshot_cuts(save_points, cached_tokens, tokens.len())
         } else {
             Vec::new()
         };
 
-        let mut cursor = cached_tokens;
-        for cut in snap_cuts {
-            if cut > cursor {
-                self.prefill_chunks_for_slot(
-                    slot,
-                    &tokens[cursor..cut],
-                    &cache_key[cursor..cut],
-                    false,
-                )?;
-                self.capture_swa_snapshot_for_slot(slot)?;
-                cursor = cut;
+        let prefill_res = {
+            let vis_spans: Vec<(usize, &B::VisionSpan, usize)> = encoded_vision
+                .spans
+                .iter()
+                .map(|(off, buf, n)| (*off, buf, *n))
+                .collect();
+            let mut cursor = cached_tokens;
+            for cut in snap_cuts {
+                if cut > cursor {
+                    self.prefill_chunks_for_slot(
+                        slot,
+                        &tokens[cursor..cut],
+                        &cache_key[cursor..cut],
+                        &vis_spans,
+                        false,
+                    )?;
+                    self.capture_swa_snapshot_for_slot(slot)?;
+                    cursor = cut;
+                }
             }
+            if self.swa_window < usize::MAX
+                && cursor == tokens.len() - 1
+                && self.slots[slot].pos > 0
+                && !self.slots[slot]
+                    .swa_snaps
+                    .contains_key(&self.slots[slot].live_tokens)
+            {
+                self.capture_swa_snapshot_for_slot(slot)?;
+            }
+            self.prefill_chunks_for_slot(
+                slot,
+                &tokens[cursor..],
+                &cache_key[cursor..],
+                &vis_spans,
+                true,
+            )
+        };
+        drop(encoded_vision);
+        if had_encoded_images {
+            self.backend.after_vision_prefill();
         }
-        if self.swa_window < usize::MAX
-            && cursor == tokens.len() - 1
-            && self.slots[slot].pos > 0
-            && !self.slots[slot]
-                .swa_snaps
-                .contains_key(&self.slots[slot].live_tokens)
-        {
-            self.capture_swa_snapshot_for_slot(slot)?;
-        }
-        let last_logits =
-            self.prefill_chunks_for_slot(slot, &tokens[cursor..], &cache_key[cursor..], true)?;
-        Ok((last_logits, cached_tokens))
+        let last_logits = prefill_res?;
+        Ok((last_logits, cached_tokens, vision_seconds, vision_cached))
     }
 
     fn prefill_chunks_for_slot(
@@ -760,6 +863,7 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
         slot: usize,
         tokens: &[u32],
         cache_keys: &[u32],
+        vision_spans: &[(usize, &B::VisionSpan, usize)],
         return_last_logits: bool,
     ) -> Result<Vec<f32>> {
         let mut last_logits = Vec::new();
@@ -772,7 +876,7 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
             let pos0 = self.slots[slot].pos;
             let global_base = self.slots[slot].global_base;
             let global_limit = self.slots[slot].global_limit();
-            self.backend.forward_chunk(
+            self.backend.forward_chunk_with_vision(
                 chunk,
                 DecoderKvMode::SingleSlot {
                     slot,
@@ -783,6 +887,7 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
                 is_last,
                 false,
                 false,
+                vision_spans,
             )?;
             if slot == 0 && self.has_dflash() {
                 self.backend.commit_dflash_context(pos0, chunk.len())?;
@@ -832,6 +937,17 @@ impl<B: DecoderBackend> BatchModel for GenericDecoderEngine<B> {
             .first_token)
     }
 
+    fn prefill_slot_multimodal(
+        &mut self,
+        slot: usize,
+        prompt: &[u32],
+        media: &[BatchMedia<'_>],
+        sampling: Self::Sampling,
+    ) -> Result<(u32, f64, usize)> {
+        let res = self.prefill_slot_cached(slot, prompt, prompt, media, &[], sampling)?;
+        Ok((res.first_token, res.vision_seconds, res.vision_cached))
+    }
+
     fn prefill_slot_cached(
         &mut self,
         slot: usize,
@@ -842,24 +958,21 @@ impl<B: DecoderBackend> BatchModel for GenericDecoderEngine<B> {
         sampling: Self::Sampling,
     ) -> Result<BatchPrefillResult> {
         ensure!(
-            media.is_empty(),
-            "multimodal inputs are not supported by generic decoder `{}`",
-            self.spec.arch_name
-        );
-        ensure!(
             slot < self.max_batch,
             "slot {slot} out of bounds (max_batch={})",
             self.max_batch
         );
         self.slots[slot].rng_state = sampling.seed;
-        let (logits, cached_tokens) =
-            self.prefill_slot_cached_internal(slot, prompt, key, save_points)?;
+        let image_refs: Vec<(usize, &PreparedImage)> =
+            media.iter().map(|m| (m.offset, m.image)).collect();
+        let (logits, cached_tokens, vision_seconds, vision_cached) =
+            self.prefill_slot_cached_internal(slot, prompt, key, &image_refs, save_points)?;
         let first_token = sample_logits_host(&logits, &sampling, &mut self.slots[slot].rng_state);
         Ok(BatchPrefillResult {
             first_token,
             cached_tokens,
-            vision_seconds: 0.0,
-            vision_cached: 0,
+            vision_seconds,
+            vision_cached,
         })
     }
 
@@ -1294,6 +1407,8 @@ mod tests {
     }
 
     impl DecoderBackend for MockDecoderBackend {
+        type VisionSpan = ();
+
         fn backend_name(&self) -> &'static str {
             "generic_decoder_mock"
         }

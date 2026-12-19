@@ -58,8 +58,8 @@ struct BatchOutputRow {
 )]
 pub(super) fn run(args: &Args) -> Result<()> {
     match ModelRegistry::resolve_dir(&args.model_dir) {
-        Ok(dispatch @ (ArchDispatch::MuseGlimmer | ArchDispatch::GenericDecoder(_))) => {
-            let is_mg = matches!(dispatch, ArchDispatch::MuseGlimmer);
+        Ok(ArchDispatch::GenericDecoder(spec)) => {
+            let is_mg = spec.arch_name == "muse_glimmer";
             let kv_mode = if args.kv == "bf16" {
                 MuseGlimmerKvMode::Bf16
             } else if args.kv == "nvfp4" || is_mg {

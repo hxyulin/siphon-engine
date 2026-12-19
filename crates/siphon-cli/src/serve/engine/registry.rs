@@ -1,10 +1,10 @@
 //! Architecture auto-dispatch registry (`ModelRegistry` / `ArchDispatch`) backed by
 //! [`siphon::DecoderArchSpec::from_hf_config_json`].
 //!
-//! Routes flagship Siphon models (`inkling2`, `qwen4_moe`, `mistral5`, `muse_glimmer`) to their
-//! bespoke high-performance paths while automatically dispatching standard Hugging Face dense
-//! decoder checkpoints (`llama`, `qwen2`, `qwen3`, `gemma2`, `gemma3`, `mistral`) through
-//! [`siphon_runtime::decoder_engine::GenericDecoderEngine`].
+//! Routes flagship non-dense-GQA Siphon models (`inkling2`, `qwen4_moe`, `mistral5`) to their
+//! bespoke high-performance paths while automatically dispatching all dense GQA decoder
+//! checkpoints (`llama`, `qwen2`, `qwen3`, `gemma2`, `gemma3`, `mistral`, `muse_glimmer`)
+//! through [`siphon_runtime::decoder_engine::GenericDecoderEngine`].
 
 use std::path::Path;
 
@@ -23,9 +23,8 @@ pub enum ArchDispatch {
     Qwen4Moe,
     /// Flagship Mistral 5 (`NemoChonk`) runtime.
     Mistral5,
-    /// Flagship Meta Muse Glimmer 1.5 (+ DFlash-2 + Vision) runtime.
-    MuseGlimmer,
-    /// Generic static-dispatch dense GQA decoder (`llama`, `qwen2`, `qwen3`, `gemma2`, `gemma3`, `mistral`).
+    /// Generic static-dispatch dense GQA decoder (`llama`, `qwen2`, `qwen3`, `gemma2`, `gemma3`,
+    /// `mistral`, `muse_glimmer`).
     GenericDecoder(Box<DecoderArchSpec>),
     /// Recognized architecture whose operator family (e.g. generic MoE) does not yet have a
     /// native execution backend.
@@ -45,7 +44,6 @@ impl ArchDispatch {
             Self::Inkling2 => "inkling2",
             Self::Qwen4Moe => "qwen4_moe",
             Self::Mistral5 => "mistral5",
-            Self::MuseGlimmer => "muse_glimmer",
             Self::GenericDecoder(spec) => spec.arch_name.as_str(),
             Self::Unsupported { arch, .. } => arch.as_str(),
         }
@@ -56,10 +54,18 @@ impl ArchDispatch {
 pub struct ModelRegistry;
 
 impl ModelRegistry {
-    /// Standard Hugging Face dense decoder families automatically served by `GenericDecoderEngine`.
+    /// Dense GQA decoder families automatically served by `GenericDecoderEngine`.
     #[must_use]
     pub const fn supported_dense_arches() -> &'static [&'static str] {
-        &["llama", "qwen2", "qwen3", "gemma2", "gemma3", "mistral"]
+        &[
+            "llama",
+            "qwen2",
+            "qwen3",
+            "gemma2",
+            "gemma3",
+            "mistral",
+            "muse_glimmer",
+        ]
     }
 
     /// Inspects `<model_dir>/config.json` (or `params.json`) and resolves the runtime dispatch route.
@@ -81,7 +87,6 @@ impl ModelRegistry {
             "inkling2" => ArchDispatch::Inkling2,
             "qwen4_moe" => ArchDispatch::Qwen4Moe,
             "mistral5" => ArchDispatch::Mistral5,
-            "muse_glimmer" => ArchDispatch::MuseGlimmer,
             _ if spec.is_dense_gqa() => ArchDispatch::GenericDecoder(Box::new(spec)),
             _ => {
                 let reason = if spec.has_moe() {
@@ -237,6 +242,10 @@ pub(super) fn start_generic_metal(
             } else {
                 None
             };
+            anyhow::ensure!(
+                opts.vision.is_none(),
+                "--vision is not yet supported on the Apple Silicon Metal generic decoder backend"
+            );
             let dflash_desc = dflash_dir.map_or("off".to_owned(), |p| {
                 p.file_name().map_or_else(
                     || p.display().to_string(),
@@ -272,8 +281,9 @@ pub(super) fn start_generic_metal(
     )
 }
 
-/// Loads any standard dense HF checkpoint on NVIDIA CUDA via `GenericCudaDecoderModel`
-/// and spawns Siphon's continuous-batching serving worker thread.
+/// Loads any dense GQA checkpoint (standard HF dense models and Muse Glimmer 1.5 with optional
+/// hybrid NVFP4 KV, `DFlash-2` drafter, and `--vision`) on NVIDIA CUDA via
+/// `GenericCudaDecoderModel` and spawns Siphon's continuous-batching serving worker thread.
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub(super) fn start_generic_cuda(
     options: &Options,
@@ -281,7 +291,8 @@ pub(super) fn start_generic_cuda(
     spec: &DecoderArchSpec,
 ) -> Result<Engine> {
     use anyhow::Context as _;
-    use siphon_runtime::decoder_engine::GenericCudaDecoderModel;
+    use siphon::MuseGlimmerKvMode;
+    use siphon_runtime::decoder_engine::{DecoderLoadOptions, GenericCudaDecoderModel};
 
     let queue_len = options.queue.max(1);
     let greedy = options.greedy;
@@ -295,16 +306,62 @@ pub(super) fn start_generic_cuda(
         stop,
         None,
         move || {
-            let capacity = opts.capacity.unwrap_or(32_768).max(2048);
+            let is_mg = arch_name == "muse_glimmer";
+            let capacity = if is_mg {
+                opts.capacity.unwrap_or(65_536).max(4096)
+            } else {
+                opts.capacity.unwrap_or(32_768).max(2048)
+            };
             let streams = opts.streams.clamp(1, 16);
-            let model = GenericCudaDecoderModel::load(&opts.model_dir, capacity, streams)
-                .with_context(|| format!("loading generic CUDA model `{arch_name}`"))?;
+            let kv_mode = if opts.kv.eq_ignore_ascii_case("bf16") {
+                MuseGlimmerKvMode::Bf16
+            } else if opts.kv.eq_ignore_ascii_case("nvfp4") || is_mg {
+                MuseGlimmerKvMode::Nvfp4
+            } else {
+                MuseGlimmerKvMode::Bf16
+            };
+            let use_draft =
+                !opts.draft.eq_ignore_ascii_case("off") && !opts.draft.eq_ignore_ascii_case("none");
+            let dflash_dir = if use_draft {
+                opts.drafter.as_deref()
+            } else {
+                None
+            };
+            let dflash_desc = dflash_dir.map_or("off".to_owned(), |p| {
+                p.file_name().map_or_else(
+                    || p.display().to_string(),
+                    |s| s.to_string_lossy().into_owned(),
+                )
+            });
+            let mut model = GenericCudaDecoderModel::load_with_options(
+                &opts.model_dir,
+                DecoderLoadOptions {
+                    capacity,
+                    max_batch: streams,
+                    kv_mode,
+                    dflash_dir,
+                },
+            )
+            .with_context(|| format!("loading generic CUDA model `{arch_name}`"))?;
+            if opts.vision.is_some() {
+                model
+                    .attach_vision(&opts.model_dir)
+                    .with_context(|| format!("loading CUDA vision encoder for `{arch_name}`"))?;
+            }
             let gib = model.total_weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0);
+            let peak_suffix = model.vram_budget().map_or_else(String::new, |budget| {
+                let peak_gib =
+                    budget.worst_case_peak_vram_bytes() as f64 / (1024.0 * 1024.0 * 1024.0);
+                format!(" | worst_case_peak_bound={peak_gib:.2} GiB")
+            });
             log!(
-                "Generic CUDA engine ready: {} ({}L, {}) | streams={} | weights={gib:.2} GiB | context={}",
+                "Generic CUDA engine ready: {} ({}L, {}) | kv={:?} | dflash2={} | vision={} | streams={} | weights={gib:.2} GiB | context={}{peak_suffix}",
                 model.arch_spec().arch_name,
                 model.arch_spec().layers.len(),
                 model.device_name(),
+                model.kv_mode(),
+                dflash_desc,
+                if model.has_vision() { "on" } else { "off" },
                 model.max_batch(),
                 model.capacity(),
             );
@@ -411,9 +468,9 @@ mod tests {
             matches!(qwen3_moe, ArchDispatch::Unsupported { ref arch, .. } if arch == "qwen3_moe")
         );
 
-        // Muse Glimmer -> Flagship MuseGlimmer
+        // Muse Glimmer -> GenericDecoder (52L dense SWA+NoPE GQA)
         let mg = ModelRegistry::resolve_config_str(r#"{"model_type": "muse_glimmer"}"#).unwrap();
-        assert_eq!(mg, ArchDispatch::MuseGlimmer);
+        assert!(matches!(mg, ArchDispatch::GenericDecoder(ref s) if s.arch_name == "muse_glimmer"));
 
         // Qwen 4 MoE -> Flagship Qwen4Moe
         let q4 = ModelRegistry::resolve_config_str(

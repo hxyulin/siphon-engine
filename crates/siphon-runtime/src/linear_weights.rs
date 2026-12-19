@@ -295,54 +295,6 @@ impl<B: DeviceBuffer> GenericLayerWeights<B> {
     }
 }
 
-/// Single decoder layer weights for dense `W4A16_NVFP4` gated-attention architectures
-/// (Muse Glimmer 1.5).
-pub struct TargetLayerWeights<B> {
-    /// Pre-attention `RMSNorm` weight (`[H]` BF16).
-    pub input_norm: B,
-    /// Post-attention `RMSNorm` weight (`[H]` BF16).
-    pub post_attn_norm: B,
-    /// Pre-FFN `RMSNorm` weight (`[H]` BF16).
-    pub pre_ffn_norm: B,
-    /// Post-FFN `RMSNorm` weight (`[H]` BF16).
-    pub post_ffn_norm: B,
-    /// Query projection (`[n_q * D, H]`).
-    pub q_proj: Nvfp4Linear<B>,
-    /// Key projection (`[n_kv * D, H]`).
-    pub k_proj: Nvfp4Linear<B>,
-    /// Value projection (`[n_kv * D, H]`).
-    pub v_proj: Nvfp4Linear<B>,
-    /// Output sigmoid gate projection (`[n_q * D, H]`).
-    pub gate_proj: Nvfp4Linear<B>,
-    /// Attention output projection (`[H, n_q * D]`).
-    pub o_proj: Nvfp4Linear<B>,
-    /// SwiGLU gate projection (`[inter, H]`).
-    pub mlp_gate: Nvfp4Linear<B>,
-    /// SwiGLU up projection (`[inter, H]`).
-    pub mlp_up: Nvfp4Linear<B>,
-    /// SwiGLU down projection (`[H, inter]`).
-    pub mlp_down: Nvfp4Linear<B>,
-}
-
-impl<B: DeviceBuffer> TargetLayerWeights<B> {
-    /// Total device bytes occupied by all weights in this decoder layer.
-    #[inline]
-    pub fn byte_len(&self) -> usize {
-        self.input_norm.byte_len()
-            + self.post_attn_norm.byte_len()
-            + self.pre_ffn_norm.byte_len()
-            + self.post_ffn_norm.byte_len()
-            + self.q_proj.byte_len()
-            + self.k_proj.byte_len()
-            + self.v_proj.byte_len()
-            + self.gate_proj.byte_len()
-            + self.o_proj.byte_len()
-            + self.mlp_gate.byte_len()
-            + self.mlp_up.byte_len()
-            + self.mlp_down.byte_len()
-    }
-}
-
 /// Dynamic depthwise convolution weights inside a `DFlash-2` drafter block.
 pub struct DflashConvWeights<B> {
     /// Static base depthwise kernel (`[H, K]` BF16).

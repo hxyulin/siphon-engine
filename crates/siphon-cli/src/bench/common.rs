@@ -10,12 +10,7 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, bail, ensure};
-use siphon::{
-    BatchModel, Dflash2StepResult, MuseGlimmerKvMode, SamplingParams,
-    muse_glimmer::format_single_turn_prompt, tekken::EOS_ID,
-};
-#[cfg(any(target_os = "linux", target_os = "windows"))]
-use siphon_runtime::muse_glimmer_engine::{MuseGlimmerBackend, MuseGlimmerEngine};
+use siphon::{BatchModel, SamplingParams, muse_glimmer::format_single_turn_prompt, tekken::EOS_ID};
 use siphon_runtime::{
     decoder_engine::{DecoderBackend, GenericDecoderEngine},
     host_sampling::{sample_logits_host, sample_logits_sparse},
@@ -365,121 +360,6 @@ pub(super) fn run_mistral5_eval_ppl<M: Mistral5BenchModel>(
     Ok(())
 }
 
-/// Backend-agnostic benchmark interface shared across `GenericDecoderEngine<B>` and
-/// (on CUDA) `MuseGlimmerEngine<B>`.
-pub(super) trait DecoderBenchModel: BatchModel<Sampling = SamplingParams> {
-    fn arch_label(&self) -> &str;
-    fn vocab_size(&self) -> usize;
-    fn device_name(&self) -> String;
-    fn kv_mode(&self) -> MuseGlimmerKvMode;
-    fn total_weight_bytes(&self) -> usize;
-    fn has_dflash(&self) -> bool;
-    fn reset_slot0(&mut self);
-    fn prefill_last(&mut self, tokens: &[u32]) -> Result<Vec<f32>>;
-    fn prefill_all_logits(&mut self, tokens: &[u32]) -> Result<Vec<f32>>;
-    fn step_last(&mut self, token: u32) -> Result<Vec<f32>>;
-    fn step_greedy(&mut self, token: u32) -> Result<u32>;
-    fn step_dflash2(
-        &mut self,
-        anchor_tok: u32,
-        sampling: &SamplingParams,
-        rng: &mut u64,
-    ) -> Result<Dflash2StepResult>;
-}
-
-impl<B: DecoderBackend> DecoderBenchModel for GenericDecoderEngine<B> {
-    fn arch_label(&self) -> &str {
-        self.arch_spec().arch_name.as_str()
-    }
-    fn vocab_size(&self) -> usize {
-        self.arch_spec().vocab
-    }
-    fn device_name(&self) -> String {
-        Self::device_name(self)
-    }
-    fn kv_mode(&self) -> MuseGlimmerKvMode {
-        Self::kv_mode(self)
-    }
-    fn total_weight_bytes(&self) -> usize {
-        Self::total_weight_bytes(self)
-    }
-    fn has_dflash(&self) -> bool {
-        Self::has_dflash(self)
-    }
-    fn reset_slot0(&mut self) {
-        self.reset();
-    }
-    fn prefill_last(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
-        self.prefill(tokens)
-    }
-    fn prefill_all_logits(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
-        Self::prefill_all_logits(self, tokens)
-    }
-    fn step_last(&mut self, token: u32) -> Result<Vec<f32>> {
-        self.step(token)
-    }
-    fn step_greedy(&mut self, token: u32) -> Result<u32> {
-        Self::step_greedy(self, token)
-    }
-    fn step_dflash2(
-        &mut self,
-        anchor_tok: u32,
-        sampling: &SamplingParams,
-        rng: &mut u64,
-    ) -> Result<Dflash2StepResult> {
-        Self::step_dflash2(self, anchor_tok, sampling, rng)
-    }
-}
-
-#[cfg(any(target_os = "linux", target_os = "windows"))]
-impl<B: MuseGlimmerBackend> DecoderBenchModel for MuseGlimmerEngine<B> {
-    #[expect(
-        clippy::unnecessary_literal_bound,
-        reason = "DecoderBenchModel::arch_label returns &str for dynamic arch names"
-    )]
-    fn arch_label(&self) -> &str {
-        "muse_glimmer"
-    }
-    fn vocab_size(&self) -> usize {
-        self.config().vocab_size
-    }
-    fn device_name(&self) -> String {
-        Self::device_name(self)
-    }
-    fn kv_mode(&self) -> MuseGlimmerKvMode {
-        Self::kv_mode(self)
-    }
-    fn total_weight_bytes(&self) -> usize {
-        Self::total_weight_bytes(self)
-    }
-    fn has_dflash(&self) -> bool {
-        Self::has_dflash(self)
-    }
-    fn reset_slot0(&mut self) {
-        self.reset();
-    }
-    fn prefill_last(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
-        self.prefill(tokens)
-    }
-    fn prefill_all_logits(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
-        Self::prefill_all_logits(self, tokens)
-    }
-    fn step_last(&mut self, token: u32) -> Result<Vec<f32>> {
-        self.step(token)
-    }
-    fn step_greedy(&mut self, token: u32) -> Result<u32> {
-        Self::step_greedy(self, token)
-    }
-    fn step_dflash2(
-        &mut self,
-        anchor_tok: u32,
-        sampling: &SamplingParams,
-        rng: &mut u64,
-    ) -> Result<Dflash2StepResult> {
-        Self::step_dflash2(self, anchor_tok, sampling, rng)
-    }
-}
-
 /// Loads the Muse Glimmer Hugging Face tokenizer and resolves `--tokens-file`, `--tokens`, or
 /// `--prompt` into prompt token IDs.
 pub(super) fn load_muse_glimmer_prompt(args: &Args) -> Result<(Tokenizer, Vec<u32>)> {
@@ -510,31 +390,6 @@ pub(super) fn load_muse_glimmer_prompt(args: &Args) -> Result<(Tokenizer, Vec<u3
         enc.get_ids().to_vec()
     };
     Ok((tok, prompt_ids))
-}
-
-/// Shared Muse Glimmer 1.5 benchmark runner for CUDA `MuseGlimmerEngine`.
-#[cfg(any(target_os = "linux", target_os = "windows"))]
-pub(super) fn run_muse_glimmer_bench<B: MuseGlimmerBackend>(
-    args: &Args,
-    tok: &Tokenizer,
-    prompt_ids: &[u32],
-    capacity: usize,
-    batch: usize,
-    model: &mut MuseGlimmerEngine<B>,
-) -> Result<()> {
-    let header = model.config().summary_line();
-    let stop_ids = model.config().stop_token_ids.clone();
-    run_decoder_bench_core(
-        args,
-        &header,
-        Some(tok),
-        None,
-        prompt_ids,
-        &stop_ids,
-        capacity,
-        batch,
-        model,
-    )
 }
 
 /// Shared benchmark, batch-parity, `DFlash-2` parity, and teacher-forcing PPL runner for any
@@ -612,7 +467,7 @@ pub(super) fn run_generic_decoder_bench<B: DecoderBackend>(
     clippy::too_many_lines,
     reason = "complete backend-agnostic dense decoder benchmark, batch parity, DFlash-2 parity, and PPL runner"
 )]
-fn run_decoder_bench_core<M: DecoderBenchModel>(
+fn run_decoder_bench_core<B: DecoderBackend>(
     args: &Args,
     model_header: &str,
     mg_tok: Option<&Tokenizer>,
@@ -621,7 +476,7 @@ fn run_decoder_bench_core<M: DecoderBenchModel>(
     stop_ids: &[u32],
     capacity: usize,
     batch: usize,
-    model: &mut M,
+    model: &mut GenericDecoderEngine<B>,
 ) -> Result<()> {
     let dflash_desc = if batch > 1 && !model.has_dflash() {
         "off (batch)"
@@ -684,7 +539,7 @@ fn run_decoder_bench_core<M: DecoderBenchModel>(
             }
             let mut ref_seqs: Vec<Vec<u32>> = Vec::with_capacity(b);
             for p in &ref_prompts {
-                model.reset_slot0();
+                model.reset();
                 let mut seq = Vec::with_capacity(parity_steps);
                 let first = model.prefill_slot(0, p, greedy_sampling)?;
                 seq.push(first);
@@ -716,7 +571,7 @@ fn run_decoder_bench_core<M: DecoderBenchModel>(
                 ensure!(
                     got_seqs[s] == ref_seqs[s],
                     "`{}` batch parity mismatch on slot {s}/{b}:\n  got={:?}\n  ref={:?}",
-                    model.arch_label(),
+                    model.arch_spec().arch_name,
                     got_seqs[s],
                     ref_seqs[s]
                 );
@@ -776,7 +631,7 @@ fn run_decoder_bench_core<M: DecoderBenchModel>(
     if args.eval_ppl || args.save_ref_logprobs.is_some() || args.compare_ref_logprobs.is_some() {
         let t0 = Instant::now();
         let all_logits = model.prefill_all_logits(prompt_ids)?;
-        let v_size = model.vocab_size();
+        let v_size = model.arch_spec().vocab;
         let n_pos = prompt_ids.len().saturating_sub(1);
         let mut nll_sum = 0.0_f64;
         for p in 0..n_pos {
@@ -805,7 +660,7 @@ fn run_decoder_bench_core<M: DecoderBenchModel>(
         let parity_steps = args.steps.min(64);
         let mut rng_a = args.seed;
         let mut plain_toks = Vec::with_capacity(parity_steps);
-        let first_logits = model.prefill_last(prompt_ids)?;
+        let first_logits = model.prefill(prompt_ids)?;
         let mut next = sample_logits_host(&first_logits, &greedy_sampling, &mut rng_a);
         plain_toks.push(next);
         for _ in 1..parity_steps {
@@ -813,10 +668,10 @@ fn run_decoder_bench_core<M: DecoderBenchModel>(
             plain_toks.push(next);
         }
 
-        model.reset_slot0();
+        model.reset();
         let mut rng_b = args.seed;
         let mut spec_toks = Vec::with_capacity(parity_steps);
-        let first_logits_s = model.prefill_last(prompt_ids)?;
+        let first_logits_s = model.prefill(prompt_ids)?;
         let mut anchor = sample_logits_host(&first_logits_s, &greedy_sampling, &mut rng_b);
         spec_toks.push(anchor);
         let (mut total_acc, mut total_prop, mut parity_rounds) = (0usize, 0usize, 0usize);
@@ -852,12 +707,12 @@ fn run_decoder_bench_core<M: DecoderBenchModel>(
             matches == parity_steps,
             "DFlash-2 greedy parity mismatch ({matches}/{parity_steps}, first_diff={first_diff:?})"
         );
-        model.reset_slot0();
+        model.reset();
     }
 
     let mut rng = args.seed;
     let t_pre = Instant::now();
-    let first_logits = model.prefill_last(prompt_ids)?;
+    let first_logits = model.prefill(prompt_ids)?;
     let pre_dt = t_pre.elapsed().as_secs_f64();
     let mut generated = Vec::with_capacity(args.steps);
     let mut cur = sample_logits_host(&first_logits, &sampling, &mut rng);
@@ -886,7 +741,7 @@ fn run_decoder_bench_core<M: DecoderBenchModel>(
             cur = if sampling.temperature <= 0.0 {
                 model.step_greedy(cur)?
             } else {
-                let logits = model.step_last(cur)?;
+                let logits = model.step(cur)?;
                 sample_logits_host(&logits, &sampling, &mut rng)
             };
             generated.push(cur);

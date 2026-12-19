@@ -13,15 +13,15 @@ use half::{bf16, f16};
 use safetensors::Dtype;
 pub use siphon::WeightNameScheme;
 use siphon::{
-    Checkpoint, DecoderArchSpec, FfnSpec, MixerSpec, MuseGlimmerConfig, MuseGlimmerDflashConfig,
-    NormKind, NormSpec, QkNormSpec, TensorEntry,
+    Checkpoint, DecoderArchSpec, FfnSpec, MixerSpec, MuseGlimmerDflashConfig, NormKind, NormSpec,
+    QkNormSpec, TensorEntry,
 };
 
 use crate::{
     absvq::{ABSVQ_4D256_CB, ABSVQ_8D16_CB, ABSVQ_256_CB, ABSVQ_4096_CB},
     linear_weights::{
         DeviceBuffer, DflashConvWeights, DflashLayerWeights, DflashLinear, GenericLayerWeights,
-        LinearQuantFormat, LinearWeight, Nvfp4Linear, TargetLayerWeights,
+        LinearQuantFormat, LinearWeight, Nvfp4Linear,
     },
     mistral5_types::AbsVqCodebooks,
     nvfp4_host::{HostNvfp4Table, bf16_bits_to_f32, parse_bf16_bytes, parse_nvfp4_slices},
@@ -670,47 +670,6 @@ pub fn load_target_layer_weights<A: DeviceAllocator>(
         mlp_up,
         mlp_down,
     })
-}
-
-/// Loads all 52 Muse Glimmer 1.5 target decoder layers onto `alloc` (shared by CUDA & Metal).
-pub fn load_muse_glimmer_target_layers<A: DeviceAllocator>(
-    index: &ShardIndex,
-    alloc: &A,
-    cfg: &MuseGlimmerConfig,
-) -> Result<Vec<TargetLayerWeights<A::Buf>>> {
-    let scheme = WeightNameScheme::muse_glimmer().with_prefix(cfg.weight_prefix());
-    let h = cfg.hidden_size;
-    let q_w = cfg.num_attention_heads * cfg.head_dim;
-    let kv_w = cfg.num_key_value_heads * cfg.head_dim;
-    let inter = cfg.intermediate_size;
-
-    let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
-    for l in 0..cfg.num_hidden_layers {
-        let pre_ffn_name = scheme
-            .pre_ffn_norm_name(l)
-            .expect("muse_glimmer scheme sets pre_ffn_norm");
-        let post_ffn_name = scheme
-            .post_ffn_norm_name(l)
-            .expect("muse_glimmer scheme sets post_ffn_norm");
-        let gate_name = scheme
-            .attn_gate_proj_name(l)
-            .expect("muse_glimmer scheme sets attn_gate_proj");
-        layers.push(TargetLayerWeights {
-            input_norm: load_bf16_vec(index, alloc, &scheme.input_norm_name(l), h)?,
-            post_attn_norm: load_bf16_vec(index, alloc, &scheme.post_attn_norm_name(l), h)?,
-            pre_ffn_norm: load_bf16_vec(index, alloc, &pre_ffn_name, h)?,
-            post_ffn_norm: load_bf16_vec(index, alloc, &post_ffn_name, h)?,
-            q_proj: load_nvfp4_linear(index, alloc, &scheme.q_proj_name(l), q_w, h)?,
-            k_proj: load_nvfp4_linear(index, alloc, &scheme.k_proj_name(l), kv_w, h)?,
-            v_proj: load_nvfp4_linear(index, alloc, &scheme.v_proj_name(l), kv_w, h)?,
-            gate_proj: load_nvfp4_linear(index, alloc, &gate_name, q_w, h)?,
-            o_proj: load_nvfp4_linear(index, alloc, &scheme.o_proj_name(l), h, q_w)?,
-            mlp_gate: load_nvfp4_linear(index, alloc, &scheme.gate_proj_name(l), inter, h)?,
-            mlp_up: load_nvfp4_linear(index, alloc, &scheme.up_proj_name(l), inter, h)?,
-            mlp_down: load_nvfp4_linear(index, alloc, &scheme.down_proj_name(l), h, inter)?,
-        });
-    }
-    Ok(layers)
 }
 
 /// Loads all `DFlash-2` drafter decoder layers onto `alloc` (shared by CUDA & Metal).
