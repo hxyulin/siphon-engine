@@ -432,11 +432,13 @@ struct MgPipelines {
     qk_norm_rope_kv_bf16: MetalPipeline,
     qk_norm_kv_nvfp4: MetalPipeline,
     gqa_attn_bf16: MetalPipeline,
+    gqa_attn_bf16_splitk: MetalPipeline,
     gqa_attn_nvfp4_splitk: MetalPipeline,
     gqa_attn_splitk_reduce: MetalPipeline,
     qk_norm_rope_kv_bf16_batched: MetalPipeline,
     qk_norm_kv_nvfp4_batched: MetalPipeline,
     gqa_attn_bf16_batched: MetalPipeline,
+    gqa_attn_bf16_batched_splitk: MetalPipeline,
     gqa_attn_nvfp4_splitk_batched: MetalPipeline,
     swiglu_bf16: MetalPipeline,
     add_inplace_bf16: MetalPipeline,
@@ -478,6 +480,7 @@ impl MgPipelines {
             qk_norm_rope_kv_bf16: dev.create_pipeline(&lib, "mg_qk_norm_rope_kv_append_bf16")?,
             qk_norm_kv_nvfp4: dev.create_pipeline(&lib, "mg_qk_norm_kv_append_nvfp4")?,
             gqa_attn_bf16: dev.create_pipeline(&lib, "mg_gqa_attn_bf16")?,
+            gqa_attn_bf16_splitk: dev.create_pipeline(&lib, "mg_gqa_attn_bf16_splitk")?,
             gqa_attn_nvfp4_splitk: dev.create_pipeline(&lib, "mg_gqa_attn_nvfp4_splitk")?,
             gqa_attn_splitk_reduce: dev.create_pipeline(&lib, "mg_gqa_attn_splitk_reduce")?,
             qk_norm_rope_kv_bf16_batched: dev
@@ -485,6 +488,8 @@ impl MgPipelines {
             qk_norm_kv_nvfp4_batched: dev
                 .create_pipeline(&lib, "mg_qk_norm_kv_append_nvfp4_batched")?,
             gqa_attn_bf16_batched: dev.create_pipeline(&lib, "mg_gqa_attn_bf16_batched")?,
+            gqa_attn_bf16_batched_splitk: dev
+                .create_pipeline(&lib, "mg_gqa_attn_bf16_batched_splitk")?,
             gqa_attn_nvfp4_splitk_batched: dev
                 .create_pipeline(&lib, "mg_gqa_attn_nvfp4_splitk_batched")?,
             swiglu_bf16: dev.create_pipeline(&lib, "mg_swiglu_bf16")?,
@@ -1640,31 +1645,90 @@ impl MuseGlimmerMetalModel {
                         is_ring: 1,
                     },
                 );
-                metal_dispatch(
-                    cmd,
-                    &self.pipes.gqa_attn_bf16,
-                    [self.cfg.num_attention_heads as u32, n_toks as u32, 1],
-                    [32, 1, 1],
-                    &[
-                        (&self.q_buf, q_off),
-                        (kv_k, swa_off),
-                        (kv_v, swa_off),
-                        (&self.gate_buf, q_off),
-                        (&self.attn_out, q_off),
-                    ],
-                    &GqaAttnBf16Params {
-                        pos0: pos0 as u32,
-                        n_toks: n_toks as u32,
-                        n_q: self.cfg.num_attention_heads as u32,
-                        n_kv: self.cfg.num_key_value_heads as u32,
-                        head_dim: self.cfg.head_dim as u32,
-                        scale: self.cfg.attn_scale(),
-                        window: self.cfg.sliding_window as u32,
-                        kv_cap: self.swa_ring_cap as u32,
-                        is_ring: 1,
-                        use_gate: 1,
-                    },
-                );
+                let eff_kv = (pos0 + n_toks).min(self.cfg.sliding_window);
+                let n_splits = choose_attn_splits_metal(eff_kv, n_toks);
+                if n_splits > 1 {
+                    let y_blocks = if self.pipes.is_metal4 && n_toks >= 4 {
+                        (n_toks as u32).div_ceil(4)
+                    } else {
+                        n_toks as u32
+                    };
+                    metal_dispatch(
+                        cmd,
+                        &self.pipes.gqa_attn_bf16_splitk,
+                        [self.cfg.num_key_value_heads as u32, y_blocks, n_splits],
+                        [128, 1, 1],
+                        &[
+                            (&self.q_buf, q_off),
+                            (kv_k, swa_off),
+                            (kv_v, swa_off),
+                            (&self.part_o, 0),
+                            (&self.part_ml, 0),
+                        ],
+                        &GqaAttnBf16SplitkParams {
+                            pos0: pos0 as u32,
+                            n_toks: n_toks as u32,
+                            n_q: self.cfg.num_attention_heads as u32,
+                            n_kv: self.cfg.num_key_value_heads as u32,
+                            head_dim: self.cfg.head_dim as u32,
+                            scale: self.cfg.attn_scale(),
+                            window: self.cfg.sliding_window as u32,
+                            kv_cap: self.swa_ring_cap as u32,
+                            is_ring: 1,
+                            n_splits,
+                        },
+                    );
+                    metal_dispatch(
+                        cmd,
+                        &self.pipes.gqa_attn_splitk_reduce,
+                        [self.cfg.num_attention_heads as u32, n_toks as u32, 1],
+                        [32, 1, 1],
+                        &[
+                            (&self.part_o, 0),
+                            (&self.part_ml, 0),
+                            (&self.gate_buf, q_off),
+                            (&self.attn_out, q_off),
+                        ],
+                        &GqaAttnSplitkReduceParams {
+                            n_toks: n_toks as u32,
+                            n_q: self.cfg.num_attention_heads as u32,
+                            head_dim: self.cfg.head_dim as u32,
+                            n_splits,
+                            use_gate: 1,
+                        },
+                    );
+                } else {
+                    let tg_x = if self.pipes.is_metal4 { 64 } else { 128 };
+                    metal_dispatch(
+                        cmd,
+                        &self.pipes.gqa_attn_bf16,
+                        [
+                            self.cfg.num_key_value_heads as u32,
+                            (n_toks as u32).div_ceil(2),
+                            1,
+                        ],
+                        [tg_x, 1, 1],
+                        &[
+                            (&self.q_buf, q_off),
+                            (kv_k, swa_off),
+                            (kv_v, swa_off),
+                            (&self.gate_buf, q_off),
+                            (&self.attn_out, q_off),
+                        ],
+                        &GqaAttnBf16Params {
+                            pos0: pos0 as u32,
+                            n_toks: n_toks as u32,
+                            n_q: self.cfg.num_attention_heads as u32,
+                            n_kv: self.cfg.num_key_value_heads as u32,
+                            head_dim: self.cfg.head_dim as u32,
+                            scale: self.cfg.attn_scale(),
+                            window: self.cfg.sliding_window as u32,
+                            kv_cap: self.swa_ring_cap as u32,
+                            is_ring: 1,
+                            use_gate: 1,
+                        },
+                    );
+                }
             }
             LayerKvCache::GlobalBf16 { k: kv_k, v: kv_v } => {
                 let g_base = self.slots[slot].global_base;
@@ -1699,31 +1763,90 @@ impl MuseGlimmerMetalModel {
                         is_ring: 0,
                     },
                 );
-                metal_dispatch(
-                    cmd,
-                    &self.pipes.gqa_attn_bf16,
-                    [self.cfg.num_attention_heads as u32, n_toks as u32, 1],
-                    [32, 1, 1],
-                    &[
-                        (&self.q_buf, q_off),
-                        (kv_k, g_off),
-                        (kv_v, g_off),
-                        (&self.gate_buf, q_off),
-                        (&self.attn_out, q_off),
-                    ],
-                    &GqaAttnBf16Params {
-                        pos0: pos0 as u32,
-                        n_toks: n_toks as u32,
-                        n_q: self.cfg.num_attention_heads as u32,
-                        n_kv: self.cfg.num_key_value_heads as u32,
-                        head_dim: self.cfg.head_dim as u32,
-                        scale: self.cfg.attn_scale(),
-                        window: 0,
-                        kv_cap: slot_cap as u32,
-                        is_ring: 0,
-                        use_gate: 1,
-                    },
-                );
+                let seq_end = pos0 + n_toks;
+                let n_splits = choose_attn_splits_metal(seq_end, n_toks);
+                if n_splits > 1 {
+                    let y_blocks = if self.pipes.is_metal4 && n_toks >= 4 {
+                        (n_toks as u32).div_ceil(4)
+                    } else {
+                        n_toks as u32
+                    };
+                    metal_dispatch(
+                        cmd,
+                        &self.pipes.gqa_attn_bf16_splitk,
+                        [self.cfg.num_key_value_heads as u32, y_blocks, n_splits],
+                        [128, 1, 1],
+                        &[
+                            (&self.q_buf, q_off),
+                            (kv_k, g_off),
+                            (kv_v, g_off),
+                            (&self.part_o, 0),
+                            (&self.part_ml, 0),
+                        ],
+                        &GqaAttnBf16SplitkParams {
+                            pos0: pos0 as u32,
+                            n_toks: n_toks as u32,
+                            n_q: self.cfg.num_attention_heads as u32,
+                            n_kv: self.cfg.num_key_value_heads as u32,
+                            head_dim: self.cfg.head_dim as u32,
+                            scale: self.cfg.attn_scale(),
+                            window: 0,
+                            kv_cap: slot_cap as u32,
+                            is_ring: 0,
+                            n_splits,
+                        },
+                    );
+                    metal_dispatch(
+                        cmd,
+                        &self.pipes.gqa_attn_splitk_reduce,
+                        [self.cfg.num_attention_heads as u32, n_toks as u32, 1],
+                        [32, 1, 1],
+                        &[
+                            (&self.part_o, 0),
+                            (&self.part_ml, 0),
+                            (&self.gate_buf, q_off),
+                            (&self.attn_out, q_off),
+                        ],
+                        &GqaAttnSplitkReduceParams {
+                            n_toks: n_toks as u32,
+                            n_q: self.cfg.num_attention_heads as u32,
+                            head_dim: self.cfg.head_dim as u32,
+                            n_splits,
+                            use_gate: 1,
+                        },
+                    );
+                } else {
+                    let tg_x = if self.pipes.is_metal4 { 64 } else { 128 };
+                    metal_dispatch(
+                        cmd,
+                        &self.pipes.gqa_attn_bf16,
+                        [
+                            self.cfg.num_key_value_heads as u32,
+                            (n_toks as u32).div_ceil(2),
+                            1,
+                        ],
+                        [tg_x, 1, 1],
+                        &[
+                            (&self.q_buf, q_off),
+                            (kv_k, g_off),
+                            (kv_v, g_off),
+                            (&self.gate_buf, q_off),
+                            (&self.attn_out, q_off),
+                        ],
+                        &GqaAttnBf16Params {
+                            pos0: pos0 as u32,
+                            n_toks: n_toks as u32,
+                            n_q: self.cfg.num_attention_heads as u32,
+                            n_kv: self.cfg.num_key_value_heads as u32,
+                            head_dim: self.cfg.head_dim as u32,
+                            scale: self.cfg.attn_scale(),
+                            window: 0,
+                            kv_cap: slot_cap as u32,
+                            is_ring: 0,
+                            use_gate: 1,
+                        },
+                    );
+                }
             }
             LayerKvCache::GlobalNvfp4 {
                 k_u8,
@@ -1762,12 +1885,17 @@ impl MuseGlimmerMetalModel {
                     },
                 );
                 let seq_end = pos0 + n_toks;
-                let n_splits = choose_attn_splits(seq_end, n_toks);
+                let n_splits = choose_attn_splits_metal(seq_end, n_toks);
+                let y_blocks = if self.pipes.is_metal4 && n_toks >= 4 {
+                    (n_toks as u32).div_ceil(4)
+                } else {
+                    n_toks as u32
+                };
                 metal_dispatch(
                     cmd,
                     &self.pipes.gqa_attn_nvfp4_splitk,
-                    [self.cfg.num_attention_heads as u32, n_toks as u32, n_splits],
-                    [32, 1, 1],
+                    [self.cfg.num_key_value_heads as u32, y_blocks, n_splits],
+                    [128, 1, 1],
                     &[
                         (&self.q_buf, q_off),
                         (k_u8, data_off),
@@ -1791,7 +1919,7 @@ impl MuseGlimmerMetalModel {
                     cmd,
                     &self.pipes.gqa_attn_splitk_reduce,
                     [self.cfg.num_attention_heads as u32, n_toks as u32, 1],
-                    [128, 1, 1],
+                    [32, 1, 1],
                     &[
                         (&self.part_o, 0),
                         (&self.part_ml, 0),
@@ -1858,32 +1986,86 @@ impl MuseGlimmerMetalModel {
                         slot_kv_stride,
                     },
                 );
-                metal_dispatch(
-                    cmd,
-                    &self.pipes.gqa_attn_bf16_batched,
-                    [self.cfg.num_attention_heads as u32, batch as u32, 1],
-                    [32, 1, 1],
-                    &[
-                        (&self.q_buf, 0),
-                        (kv_k, 0),
-                        (kv_v, 0),
-                        (&self.gate_buf, 0),
-                        (&self.attn_out, 0),
-                        (&self.batch_pos_ids, 0),
-                    ],
-                    &GqaAttnBf16BatchedParams {
-                        batch: batch as u32,
-                        n_q: self.cfg.num_attention_heads as u32,
-                        n_kv: self.cfg.num_key_value_heads as u32,
-                        head_dim: self.cfg.head_dim as u32,
-                        scale: self.cfg.attn_scale(),
-                        window: self.cfg.sliding_window as u32,
-                        kv_cap: self.swa_ring_cap as u32,
-                        is_ring: 1,
-                        use_gate: 1,
-                        slot_kv_stride,
-                    },
-                );
+                let max_swa_len = slots
+                    .iter()
+                    .map(|&s| (self.slots[s].pos + 1).min(self.cfg.sliding_window))
+                    .max()
+                    .unwrap_or(1);
+                let n_splits = choose_attn_splits_metal(max_swa_len, batch);
+                if n_splits > 1 {
+                    metal_dispatch(
+                        cmd,
+                        &self.pipes.gqa_attn_bf16_batched_splitk,
+                        [self.cfg.num_key_value_heads as u32, batch as u32, n_splits],
+                        [128, 1, 1],
+                        &[
+                            (&self.q_buf, 0),
+                            (kv_k, 0),
+                            (kv_v, 0),
+                            (&self.part_o, 0),
+                            (&self.part_ml, 0),
+                            (&self.batch_pos_ids, 0),
+                        ],
+                        &GqaAttnBf16BatchedSplitkParams {
+                            batch: batch as u32,
+                            n_q: self.cfg.num_attention_heads as u32,
+                            n_kv: self.cfg.num_key_value_heads as u32,
+                            head_dim: self.cfg.head_dim as u32,
+                            scale: self.cfg.attn_scale(),
+                            window: self.cfg.sliding_window as u32,
+                            kv_cap: self.swa_ring_cap as u32,
+                            is_ring: 1,
+                            n_splits,
+                            slot_kv_stride,
+                        },
+                    );
+                    metal_dispatch(
+                        cmd,
+                        &self.pipes.gqa_attn_splitk_reduce,
+                        [self.cfg.num_attention_heads as u32, batch as u32, 1],
+                        [32, 1, 1],
+                        &[
+                            (&self.part_o, 0),
+                            (&self.part_ml, 0),
+                            (&self.gate_buf, 0),
+                            (&self.attn_out, 0),
+                        ],
+                        &GqaAttnSplitkReduceParams {
+                            n_toks: batch as u32,
+                            n_q: self.cfg.num_attention_heads as u32,
+                            head_dim: self.cfg.head_dim as u32,
+                            n_splits,
+                            use_gate: 1,
+                        },
+                    );
+                } else {
+                    metal_dispatch(
+                        cmd,
+                        &self.pipes.gqa_attn_bf16_batched,
+                        [self.cfg.num_key_value_heads as u32, batch as u32, 1],
+                        [256, 1, 1],
+                        &[
+                            (&self.q_buf, 0),
+                            (kv_k, 0),
+                            (kv_v, 0),
+                            (&self.gate_buf, 0),
+                            (&self.attn_out, 0),
+                            (&self.batch_pos_ids, 0),
+                        ],
+                        &GqaAttnBf16BatchedParams {
+                            batch: batch as u32,
+                            n_q: self.cfg.num_attention_heads as u32,
+                            n_kv: self.cfg.num_key_value_heads as u32,
+                            head_dim: self.cfg.head_dim as u32,
+                            scale: self.cfg.attn_scale(),
+                            window: self.cfg.sliding_window as u32,
+                            kv_cap: self.swa_ring_cap as u32,
+                            is_ring: 1,
+                            use_gate: 1,
+                            slot_kv_stride,
+                        },
+                    );
+                }
             }
             LayerKvCache::GlobalNvfp4 {
                 k_u8,
@@ -1924,12 +2106,12 @@ impl MuseGlimmerMetalModel {
                     .map(|&s| self.slots[s].pos + 1)
                     .max()
                     .unwrap_or(1);
-                let n_splits = choose_attn_splits(max_seq_end, batch);
+                let n_splits = choose_attn_splits_metal(max_seq_end, batch);
                 metal_dispatch(
                     cmd,
                     &self.pipes.gqa_attn_nvfp4_splitk_batched,
-                    [self.cfg.num_attention_heads as u32, batch as u32, n_splits],
-                    [32, 1, 1],
+                    [self.cfg.num_key_value_heads as u32, batch as u32, n_splits],
+                    [128, 1, 1],
                     &[
                         (&self.q_buf, 0),
                         (k_u8, 0),
@@ -1954,7 +2136,7 @@ impl MuseGlimmerMetalModel {
                     cmd,
                     &self.pipes.gqa_attn_splitk_reduce,
                     [self.cfg.num_attention_heads as u32, batch as u32, 1],
-                    [128, 1, 1],
+                    [32, 1, 1],
                     &[
                         (&self.part_o, 0),
                         (&self.part_ml, 0),
@@ -2777,16 +2959,29 @@ pub(crate) fn sample_residual(
     (res.len() - 1) as u32
 }
 
-const fn choose_attn_splits(seq_end: usize, n_toks: usize) -> u32 {
-    if n_toks >= 8 || seq_end <= 512 {
-        1
-    } else if seq_end <= 4096 {
-        4
-    } else if seq_end <= 32_768 {
-        16
-    } else {
-        64
+const fn choose_attn_splits_metal(eff_kv_len: usize, n_toks: usize) -> u32 {
+    if n_toks >= 32 || eff_kv_len <= 256 {
+        return 1;
     }
+    let max_sp = (MG_MAX_ATTN_PART_SLOTS / n_toks) as u32;
+    let raw = if n_toks == 1 {
+        if eff_kv_len <= 1024 {
+            16
+        } else if eff_kv_len <= 2048 {
+            32
+        } else if eff_kv_len <= 131_072 {
+            64
+        } else {
+            128
+        }
+    } else if n_toks <= 4 {
+        if eff_kv_len <= 2048 { 16 } else { 32 }
+    } else if eff_kv_len <= 1024 {
+        4
+    } else {
+        16
+    };
+    if raw < max_sp { raw } else { max_sp }
 }
 
 fn dispatch_nvfp4_linear(
@@ -3205,6 +3400,21 @@ struct GqaAttnBf16Params {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+struct GqaAttnBf16SplitkParams {
+    pos0: u32,
+    n_toks: u32,
+    n_q: u32,
+    n_kv: u32,
+    head_dim: u32,
+    scale: f32,
+    window: u32,
+    kv_cap: u32,
+    is_ring: u32,
+    n_splits: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 struct GqaAttnNvfp4SplitkParams {
     pos0: u32,
     n_toks: u32,
@@ -3262,6 +3472,21 @@ struct GqaAttnBf16BatchedParams {
     kv_cap: u32,
     is_ring: u32,
     use_gate: u32,
+    slot_kv_stride: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GqaAttnBf16BatchedSplitkParams {
+    batch: u32,
+    n_q: u32,
+    n_kv: u32,
+    head_dim: u32,
+    scale: f32,
+    window: u32,
+    kv_cap: u32,
+    is_ring: u32,
+    n_splits: u32,
     slot_kv_stride: u32,
 }
 
