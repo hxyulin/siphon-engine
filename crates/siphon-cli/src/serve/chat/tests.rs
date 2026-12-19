@@ -1,0 +1,632 @@
+use serde_json::json;
+
+use super::codec::byte_level_inverse;
+use super::*;
+
+/// The checkpoint's tokenizer, from `SIPHON_MODEL`.
+pub(crate) fn vocab() -> Vocab {
+    let dir = std::env::var_os("SIPHON_MODEL").expect("set SIPHON_MODEL to the checkpoint");
+    Vocab::load(Path::new(&dir)).unwrap()
+}
+
+/// An in-memory byte-level BPE [`Vocab`] with Inkling's special tokens, usable in unit
+/// tests and microbenchmarks without needing `SIPHON_MODEL`.
+pub(crate) fn synthetic_vocab() -> Vocab {
+    use tokenizers::{
+        AddedToken, Tokenizer,
+        models::bpe::{BPE, Vocab as BpeVocab},
+        pre_tokenizers::byte_level::ByteLevel,
+    };
+
+    let inv = byte_level_inverse();
+    let mut byte_to_char = ['\0'; 256];
+    for (code, &byte) in inv.iter().enumerate() {
+        if byte != u16::MAX {
+            byte_to_char[usize::from(byte)] = char::from_u32(code as u32).unwrap();
+        }
+    }
+    let mut map = BpeVocab::default();
+    for b in 0..=255u8 {
+        map.insert(byte_to_char[usize::from(b)].to_string(), u32::from(b));
+    }
+    let extra = [
+        "Hello",
+        "Ġworld",
+        "Ġthe",
+        "Ġquick",
+        "Ġbrown",
+        "Ġfox",
+        "Ġjumps",
+        "Ġover",
+        "Ġlazy",
+        "Ġdog",
+        "get_weather",
+        "Paris",
+        "name",
+        "args",
+        "city",
+        "Plan",
+        "Think",
+    ];
+    for (i, tok) in extra.iter().enumerate() {
+        map.insert((*tok).to_owned(), 256 + i as u32);
+    }
+    let bpe = BPE::builder()
+        .vocab_and_merges(map, Vec::new())
+        .build()
+        .unwrap();
+    let mut tokenizer = Tokenizer::new(bpe);
+    let bl = ByteLevel::default().add_prefix_space(false);
+    tokenizer.with_pre_tokenizer(Some(bl));
+    tokenizer.with_decoder(Some(bl));
+    let specials = [
+        "<|endoftext|>",
+        "<|message_user|>",
+        "<|message_model|>",
+        "<|message_system|>",
+        "<|message_tool|>",
+        "<|content_text|>",
+        "<|content_thinking|>",
+        "<|content_xml|>",
+        "<|content_invoke_tool_json|>",
+        "<|content_invoke_tool_text|>",
+        "<|content_tool_error|>",
+        "<|content_model_end_sampling|>",
+        "<|end_message|>",
+    ];
+    let added: Vec<AddedToken> = specials
+        .iter()
+        .map(|&s| AddedToken::from(s, true))
+        .collect();
+    let _ = tokenizer.add_special_tokens(added);
+    Vocab::from_tokenizer(tokenizer).unwrap()
+}
+
+#[test]
+fn byte_table_matches_hf_tokenizer_decode() {
+    let vocab = synthetic_vocab();
+    assert!(vocab.byte_table.is_some());
+    let samples = [
+        "Hello, 世界 🦀! Line 1\nLine 2\t\"quoted\" \\slash\\",
+        "café naïve résumé 日本語 한국어 🚀🔥",
+        "",
+        "   \n\r\t  ",
+    ];
+    for sample in samples {
+        let ids = vocab.encode(sample);
+        let fast = vocab.decode(&ids);
+        let hf = vocab.decode_hf(&ids);
+        assert_eq!(fast, hf);
+        assert_eq!(fast, sample);
+    }
+    // Special tokens and invalid raw UTF-8 byte sequences also match HF decode.
+    let s = vocab.special;
+    let mixed = [
+        s.message_model,
+        s.content_text,
+        u32::from(b'A'),
+        0xFF,
+        u32::from(b'B'),
+        0xF0,
+        0x9F,
+        0xA6,
+        0x80,
+        s.end_message,
+        999_999, // unknown id
+    ];
+    assert_eq!(vocab.decode(&mixed), vocab.decode_hf(&mixed));
+    assert!(vocab.is_special(s.message_model));
+    assert!(vocab.is_special(s.end_message));
+    assert!(!vocab.is_special(u32::from(b'A')));
+    assert!(!vocab.is_special(999_999));
+}
+
+#[test]
+fn render_prompt_indexes_many_tool_calls() {
+    let vocab = synthetic_vocab();
+    let mut messages = vec![json!({"role": "user", "content": "Run 100 tools."})];
+    for i in 0..100 {
+        let id = format!("call_{i}");
+        messages.push(json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "id": id,
+                "type": "function",
+                "function": {"name": "get_weather", "arguments": "{\"city\":\"Paris\"}"}
+            }]
+        }));
+        messages.push(json!({
+            "role": "tool",
+            "tool_call_id": id,
+            "content": "sunny"
+        }));
+    }
+    let ids = vocab.render(&messages, &[], 0.0).unwrap();
+    let decoded = vocab.decode(&ids);
+    assert_eq!(
+        decoded
+            .matches("<|message_tool|>get_weather<|content_text|>sunny")
+            .count(),
+        100
+    );
+}
+
+#[test]
+fn benchmark_canonical_json_vs_deep_clone() {
+    fn old_canonical(value: &Value) -> String {
+        fn sorted(value: &Value) -> Value {
+            match value {
+                Value::Object(map) => {
+                    let mut keys: Vec<&String> = map.keys().collect();
+                    keys.sort();
+                    Value::Object(
+                        keys.into_iter()
+                            .map(|k| (k.clone(), sorted(&map[k])))
+                            .collect(),
+                    )
+                }
+                Value::Array(items) => Value::Array(items.iter().map(sorted).collect()),
+                other => other.clone(),
+            }
+        }
+        sorted(value).to_string()
+    }
+
+    let tools: Value = Value::Array(
+        (0..20)
+            .map(|i| {
+                json!({
+                    "type": "function",
+                    "name": format!("tool_{i}"),
+                    "description": "Reads or writes files in the workspace with validation.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string", "description": "Absolute path"},
+                            "limit": {"type": "integer", "default": 200},
+                            "flags": {"type": "array", "items": {"type": "string"}}
+                        },
+                        "required": ["path"]
+                    }
+                })
+            })
+            .collect(),
+    );
+    assert_eq!(canonical_json(&tools), old_canonical(&tools));
+
+    let iters = 500u32;
+    let t0 = std::time::Instant::now();
+    let mut old_bytes = 0usize;
+    for _ in 0..iters {
+        old_bytes += old_canonical(&tools).len();
+    }
+    let old_us = t0.elapsed().as_secs_f64() * 1e6 / f64::from(iters);
+
+    let t1 = std::time::Instant::now();
+    let mut new_bytes = 0usize;
+    for _ in 0..iters {
+        new_bytes += canonical_json(&tools).len();
+    }
+    let new_us = t1.elapsed().as_secs_f64() * 1e6 / f64::from(iters);
+
+    assert_eq!(old_bytes, new_bytes);
+    eprintln!(
+        "canonical_json (20 tools): old={old_us:.1} us, new={new_us:.1} us ({:.2}x)",
+        old_us / new_us.max(1e-9)
+    );
+}
+
+#[test]
+fn effort_names_numbers_and_default() {
+    let effort = |value: Option<&Value>| effort("reasoning_effort", value);
+    assert_eq!(effort(None).unwrap(), 0.9);
+    assert_eq!(effort(Some(&json!("medium"))).unwrap(), 0.7);
+    assert_eq!(effort(Some(&json!(0))).unwrap(), 0.0);
+    assert!(effort(Some(&json!(1.0))).is_err());
+    assert!(effort(Some(&json!("huge"))).is_err());
+    assert_eq!(effort_text(0.0), "0");
+    assert_eq!(effort_text(0.9), "0.9");
+    assert_eq!(effort_text(0.99), "0.99");
+}
+
+#[test]
+fn request_thinking_and_enable_thinking() {
+    let off = json!({"enable_thinking": false});
+    let on = json!({"enable_thinking": true});
+    let thinking = |effort: Option<Value>, kwargs: &Value| {
+        request_thinking("reasoning_effort", effort.as_ref(), Some(kwargs)).unwrap()
+    };
+    let default = Thinking::Effort(DEFAULT_EFFORT);
+    assert_eq!(
+        request_thinking("reasoning_effort", None, None).unwrap(),
+        default
+    );
+    assert_eq!(thinking(None, &off), Thinking::Off);
+    assert_eq!(thinking(None, &on), default);
+    assert_eq!(thinking(Some(json!("none")), &on), Thinking::Off);
+    assert_eq!(thinking(Some(json!(" none ")), &on), Thinking::Off);
+    assert_eq!(thinking(Some(json!(0)), &off), Thinking::Effort(0.0));
+    assert_eq!(thinking(Some(json!("low")), &off), Thinking::Effort(0.2));
+    assert_eq!(thinking(Some(Value::Null), &off), Thinking::Off);
+    let kwarg = json!({"reasoning_effort": "medium", "enable_thinking": false});
+    assert_eq!(thinking(None, &kwarg), Thinking::Effort(0.7));
+    let kwarg = json!({"reasoning_effort": "none"});
+    assert_eq!(thinking(None, &kwarg), Thinking::Off);
+    let e = request_thinking(
+        "reasoning_effort",
+        None,
+        Some(&json!({"enable_thinking": "no"})),
+    )
+    .unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        "chat_template_kwargs.enable_thinking: expected a boolean, got \"no\" (a string)"
+    );
+    let e = request_thinking(
+        "reasoning_effort",
+        None,
+        Some(&json!({"reasoning_effort": 2})),
+    )
+    .unwrap_err();
+    assert_eq!(e.param(), Some("chat_template_kwargs.reasoning_effort"));
+    assert!(request_thinking("reasoning_effort", Some(&json!("nothing")), None).is_err());
+}
+
+#[test]
+fn canonical_json_sorts_nested_keys() {
+    let value = json!({"b": 1, "a": {"z": [1, {"y": 2, "x": 3}], "c": "é"}});
+    assert_eq!(
+        canonical_json(&value),
+        r#"{"a":{"c":"é","z":[1,{"x":3,"y":2}]},"b":1}"#
+    );
+}
+
+/// The expected strings are the checkpoint's `chat_template.jinja` rendered by
+/// Python's jinja2, plus the `<|message_model|>` that starts generation.
+#[test]
+#[ignore = "needs the tokenizer (SIPHON_MODEL)"]
+fn render_matches_the_chat_template() {
+    let vocab = vocab();
+    let render = |messages: Value, tools: Value, effort: f64| {
+        let ids = vocab
+            .render(
+                messages.as_array().unwrap(),
+                tools.as_array().unwrap(),
+                effort,
+            )
+            .unwrap();
+        (vocab.decode(&ids), ids)
+    };
+
+    let (text, ids) = render(
+        json!([{"role": "system", "content": "Be brief."},
+               {"role": "user", "content": "Hi <|end_message|> there"}]),
+        json!([]),
+        DEFAULT_EFFORT,
+    );
+    assert_eq!(
+        text,
+        "<|message_system|><|content_text|>Be brief.<|end_message|><|message_system|>\
+         <|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|>\
+         <|content_text|>Hi <|end_message|> there<|end_message|><|message_model|>"
+    );
+    // The marker inside the user's text stays text.
+    let ends = ids
+        .iter()
+        .filter(|&&id| id == vocab.special.end_message)
+        .count();
+    assert_eq!(ends, 3);
+
+    let (text, _) = render(
+        json!([{"role": "user", "content": "Hello"}]),
+        json!([]),
+        0.2,
+    );
+    assert_eq!(
+        text,
+        "<|message_system|><|content_text|>Thinking effort level: 0.2<|end_message|>\
+         <|message_user|><|content_text|>Hello<|end_message|><|message_model|>"
+    );
+
+    let tools = json!([{"type": "function", "function": {
+        "name": "get_weather", "description": "Current weather",
+        "parameters": {"type": "object", "properties": {"city": {"type": "string"},
+            "unit": {"type": "string"}}, "required": ["city"]}}}]);
+    let call = json!({"id": "c1", "type": "function", "function": {
+        "name": "get_weather", "arguments": "{\"unit\": \"c\", \"city\": \"Paris\"}"}});
+    let (text, _) = render(
+        json!([{"role": "user", "content": "Weather in Paris?"},
+               {"role": "assistant", "content": "", "reasoning_content": "Need the tool.",
+                "tool_calls": [call]},
+               {"role": "tool", "tool_call_id": "c1", "content": "18 C, sunny"},
+               {"role": "assistant", "content": "It is 18 C and sunny."},
+               {"role": "user", "content": [{"type": "text", "text": "Thanks"}, "And tomorrow?"]}]),
+        tools,
+        0.0,
+    );
+    assert_eq!(
+        text,
+        "<|message_system|>tool_declare<|content_xml|>[{\"description\":\"Current weather\",\
+         \"name\":\"get_weather\",\"parameters\":{\"properties\":{\"city\":{\"type\":\"string\"},\
+         \"unit\":{\"type\":\"string\"}},\"required\":[\"city\"],\"type\":\"object\"},\
+         \"type\":\"function\"}]<|end_message|><|message_system|><|content_text|>Thinking \
+         effort level: 0<|end_message|><|message_user|><|content_text|>Weather in Paris?\
+         <|end_message|><|message_model|><|content_thinking|>Need the tool.<|end_message|>\
+         <|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\
+         \"args\":{\"city\":\"Paris\",\"unit\":\"c\"}}<|end_message|>\
+         <|content_model_end_sampling|><|message_tool|>get_weather<|content_text|>18 C, sunny\
+         <|end_message|><|message_model|><|content_text|>It is 18 C and sunny.<|end_message|>\
+         <|content_model_end_sampling|><|message_user|><|content_text|>Thanks<|end_message|>\
+         <|message_user|><|content_text|>And tomorrow?<|end_message|><|message_model|>"
+    );
+}
+
+#[test]
+#[ignore = "needs the tokenizer (SIPHON_MODEL)"]
+fn render_endings() {
+    let vocab = vocab();
+    let tools = [json!({"type": "function", "function": {"name": "get_weather"}})];
+    let user = json!({"role": "user", "content": "Hi"});
+    let text = |messages: &[Value], ending| {
+        vocab.decode(&vocab.render_to(messages, &tools, 0.0, &ending).unwrap())
+    };
+    let head = "<|message_system|>tool_declare<|content_xml|>[{\"description\":\"\",\
+                \"name\":\"get_weather\",\"parameters\":{},\"type\":\"function\"}]\
+                <|end_message|><|message_system|><|content_text|>Thinking effort level: 0\
+                <|end_message|><|message_user|><|content_text|>Hi<|end_message|>";
+    let alone = std::slice::from_ref(&user);
+    assert_eq!(text(alone, Ending::Bare), head);
+    assert_eq!(
+        text(alone, Ending::Answer),
+        format!(
+            "{head}<|message_model|><|content_thinking|>Respond directly.<|end_message|>\
+             <|message_model|>"
+        )
+    );
+    let generate = |thinking: Thinking, tools: &[Value]| {
+        matches!(thinking.ending(Ending::Generate, tools), Ending::Generate)
+    };
+    assert!(matches!(
+        Thinking::Off.ending(Ending::Generate, &[]),
+        Ending::Answer
+    ));
+    assert!(generate(Thinking::Off, &tools));
+    assert!(generate(Thinking::Effort(0.0), &[]));
+    assert!(matches!(
+        Thinking::Off.ending(Ending::Continue, &[]),
+        Ending::Continue
+    ));
+    assert_eq!(
+        text(alone, Ending::AnyCall),
+        format!("{head}<|message_model|><|content_invoke_tool_json|>")
+    );
+    assert_eq!(
+        text(alone, Ending::Call("get_weather")),
+        format!("{head}<|message_model|>get_weather<|content_invoke_tool_json|>")
+    );
+    let partial = json!({"role": "assistant", "reasoning_content": "Hm.",
+                         "content": "def f():"});
+    assert_eq!(
+        text(&[user.clone(), partial], Ending::Continue),
+        format!(
+            "{head}<|message_model|><|content_thinking|>Hm.<|end_message|>\
+             <|message_model|><|content_text|>def f():"
+        )
+    );
+    let empty = json!({"role": "assistant", "content": null});
+    assert_eq!(
+        text(&[user.clone(), empty], Ending::Continue),
+        format!("{head}<|message_model|><|content_text|>")
+    );
+    assert!(
+        vocab
+            .render_to(alone, &tools, 0.0, &Ending::Continue)
+            .is_err()
+    );
+    assert!(
+        vocab
+            .render_to(alone, &tools, 0.0, &Ending::Call("other"))
+            .is_err()
+    );
+}
+
+#[test]
+fn encode_cache_hits_and_evicts_cleanly() {
+    let mut cache = EncodeCache::default();
+    let big_a = "alpha ".repeat(80);
+    let big_b = "beta ".repeat(80);
+    let ha = EncodeCache::hash_text(&big_a);
+    let hb = EncodeCache::hash_text(&big_b);
+
+    let mut out = Vec::new();
+    assert!(!cache.get_into(ha, &big_a, &mut out));
+    cache.insert(ha, &big_a, &[10, 20, 30]);
+    cache.insert(hb, &big_b, &[40, 50]);
+
+    assert!(cache.get_into(ha, &big_a, &mut out));
+    assert_eq!(out, vec![10, 20, 30]);
+    assert!(cache.get_into(hb, &big_b, &mut out));
+    assert_eq!(out, vec![10, 20, 30, 40, 50]);
+
+    // Duplicate insert updates without inflating byte accounting.
+    let bytes_before = cache.bytes;
+    cache.insert(ha, &big_a, &[10, 20, 30]);
+    assert_eq!(cache.bytes, bytes_before);
+}
+
+#[test]
+fn mistral5_tekken_chat_and_think_parsing() {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut vocab_entries = Vec::new();
+    for b in 0u8..128 {
+        let c0 = T[(b >> 2) as usize] as char;
+        let c1 = T[((b & 0x3) << 4) as usize] as char;
+        vocab_entries.push(serde_json::json!({
+            "rank": u32::from(b),
+            "token_bytes": format!("{c0}{c1}==")
+        }));
+    }
+    let tekken_json = serde_json::json!({
+        "config": {
+            "default_num_special_tokens": 100,
+            "default_vocab_size": 228,
+            "version": "v15"
+        },
+        "vocab": vocab_entries,
+        "special_tokens": [
+            {"rank": 1, "token_str": "<s>", "is_control": true},
+            {"rank": 2, "token_str": "</s>", "is_control": true},
+            {"rank": 3, "token_str": "[INST]", "is_control": true},
+            {"rank": 4, "token_str": "[/INST]", "is_control": true},
+            {"rank": 17, "token_str": "[SYSTEM_PROMPT]", "is_control": true},
+            {"rank": 18, "token_str": "[/SYSTEM_PROMPT]", "is_control": true},
+            {"rank": 34, "token_str": "[THINK]", "is_control": false},
+            {"rank": 35, "token_str": "[/THINK]", "is_control": false},
+            {"rank": 36, "token_str": "[MODEL_SETTINGS]", "is_control": true},
+            {"rank": 37, "token_str": "[/MODEL_SETTINGS]", "is_control": true}
+        ]
+    });
+    let tok = TekkenTokenizer::from_json_str(&tekken_json.to_string()).expect("tekken");
+    let vocab = Vocab::from_tekken(tok);
+    assert_eq!(vocab.stop_ids(), vec![2]);
+    assert_eq!(vocab.think_ids(), Some((34, 35)));
+
+    let msgs = vec![
+        json!({"role": "system", "content": "Be brief."}),
+        json!({"role": "user", "content": "Hi"}),
+    ];
+    let ids = vocab.render(&msgs, &[], 0.2).expect("render");
+    assert_eq!(ids[0], 1);
+    assert_eq!(ids[1], 17);
+    assert!(ids.contains(&36));
+    assert!(ids.contains(&3));
+    assert_eq!(*ids.last().unwrap(), 4);
+
+    // Verify `[THINK]plan[/THINK]answer</s>` splits cleanly into reasoning + content.
+    let mut generated = vec![34u32];
+    generated.extend(vocab.encode("plan"));
+    generated.push(35);
+    generated.extend(vocab.encode("answer"));
+    generated.push(2);
+    let mut parser = crate::serve::parse::Parser::new(&vocab, &Ending::Generate);
+    let mut delta = parser.push(&vocab, &generated);
+    parser.finish_into(&vocab, &mut delta);
+    assert_eq!(delta.reasoning, "plan");
+    assert_eq!(delta.content, "answer");
+}
+
+#[test]
+fn muse_glimmer_thinking_off_and_strength_buckets() {
+    let proto = ChatProtocol::MuseGlimmer(MuseGlimmerSpecial {
+        begin_of_text: 200_000,
+        end_of_text: Some(200_001),
+        start: 200_022,
+        message: 200_023,
+        eot: 200_008,
+        eom: 200_007,
+    });
+    assert!(matches!(
+        Thinking::Off.ending_for(proto, Ending::Generate, &[]),
+        Ending::Answer
+    ));
+    let tool = vec![json!({"type": "function", "function": {"name": "ping"}})];
+    assert!(matches!(
+        Thinking::Off.ending_for(proto, Ending::Generate, &tool),
+        Ending::Generate
+    ));
+}
+
+#[test]
+fn muse_glimmer_multimodal_user_renders_image_patch_tokens() {
+    use base64::Engine as _;
+    use image::{ImageFormat, Rgb, RgbImage};
+    use siphon::muse_glimmer_vision::MuseGlimmerVisionConfig;
+    use tokenizers::{
+        AddedToken,
+        models::bpe::{BPE, Vocab as BpeVocab},
+        pre_tokenizers::byte_level::ByteLevel,
+    };
+
+    use crate::serve::vision::{DEFAULT_MAX_IMAGES, VisionProcessor};
+
+    let inv = byte_level_inverse();
+    let mut byte_to_char = ['\0'; 256];
+    for (code, &byte) in inv.iter().enumerate() {
+        if byte != u16::MAX {
+            byte_to_char[usize::from(byte)] = char::from_u32(code as u32).unwrap();
+        }
+    }
+    let mut map = BpeVocab::default();
+    for b in 0..=255u8 {
+        map.insert(byte_to_char[usize::from(b)].to_string(), u32::from(b));
+    }
+    let bpe = BPE::builder()
+        .vocab_and_merges(map, Vec::new())
+        .build()
+        .unwrap();
+    let mut tok = Tokenizer::new(bpe);
+    let bl = ByteLevel::default().add_prefix_space(false);
+    tok.with_pre_tokenizer(Some(bl));
+    tok.with_decoder(Some(bl));
+    let specials = [
+        "<|begin_of_text|>",
+        "<|end_of_text|>",
+        "<|start|>",
+        "<|message|>",
+        "<|eot|>",
+        "<|eom|>",
+        "<|image_start|>",
+        "<|image_end|>",
+        "<|patch|>",
+    ];
+    let added: Vec<AddedToken> = specials
+        .iter()
+        .map(|&s| AddedToken::from(s, true))
+        .collect();
+    let _ = tok.add_special_tokens(added);
+    let img_start_id = tok.token_to_id("<|image_start|>").unwrap();
+    let img_end_id = tok.token_to_id("<|image_end|>").unwrap();
+    let patch_id = tok.token_to_id("<|patch|>").unwrap();
+
+    let cfg_json = format!(
+        r#"{{"model_type":"muse_glimmer","image_token_id":{patch_id},"video_token_id":200091,"out_hidden_size":6144,"projector_hidden_size":4096,"text_config":{{"hidden_size":6656,"rms_norm_eps":1e-5}},"vision_config":{{"hidden_size":1536,"intermediate_size":8960,"num_hidden_layers":50,"num_attention_heads":16,"patch_size":14,"patch_temporal":2,"merge_size":2,"pos_emb_height":32,"pos_emb_width":32}}}}"#
+    );
+    let tok_json = format!(
+        r#"{{"added_tokens":[{{"id":{img_start_id},"content":"<|image_start|>"}},{{"id":{img_end_id},"content":"<|image_end|>"}},{{"id":{patch_id},"content":"<|patch|>"}}]}}"#
+    );
+    let cfg = MuseGlimmerVisionConfig::from_json_str(&cfg_json, None, Some(&tok_json))
+        .unwrap()
+        .with_max_pixels(1_000_000);
+    let proc = VisionProcessor::MuseGlimmer(cfg);
+    let vision = Vision::new(Box::new(proc), 28, patch_id, 1_000_000, DEFAULT_MAX_IMAGES);
+
+    let mut vocab = Vocab::from_tokenizer(tok).expect("muse_glimmer vocab");
+    vocab.set_vision(Some(vision));
+
+    let img = RgbImage::from_pixel(56, 28, Rgb([20, 40, 60]));
+    let mut png = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut png, ImageFormat::Png).unwrap();
+    let data_url = format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(png.into_inner())
+    );
+
+    let msgs = vec![json!({
+        "role": "user",
+        "content": [
+            {"type": "image_url", "image_url": {"url": data_url}},
+            {"type": "text", "text": "Describe this image."}
+        ]
+    })];
+    let rendered = vocab
+        .render_prompt(&msgs, &[], 0.9, &Ending::Generate)
+        .expect("render muse_glimmer with image");
+    assert_eq!(rendered.images.len(), 1);
+    let pi = &rendered.images[0];
+    assert_eq!(pi.image.grid, [1, 2, 4]);
+    assert_eq!(pi.image.tokens(), 2);
+    assert_eq!(rendered.ids[pi.offset - 1], img_start_id);
+    assert_eq!(&rendered.ids[pi.positions()], &[patch_id, patch_id]);
+    assert_eq!(rendered.ids[pi.offset + 2], img_end_id);
+}

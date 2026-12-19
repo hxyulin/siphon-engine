@@ -58,7 +58,8 @@ pub use mistral5::{
 };
 pub use models::transformer::TransformerConfig;
 pub use muse_glimmer::{
-    MuseGlimmerConfig, MuseGlimmerDflashConfig, MuseGlimmerKvMode, MuseGlimmerVramBudget,
+    Dflash2StepResult, MuseGlimmerConfig, MuseGlimmerDflashConfig, MuseGlimmerKvMode,
+    MuseGlimmerVramBudget,
 };
 pub use muse_glimmer_vision::{
     MuseGlimmerPreparedImage, MuseGlimmerVisionConfig, prepare_muse_glimmer_image,

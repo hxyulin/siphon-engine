@@ -39,8 +39,10 @@
 //! ```
 
 pub mod absvq;
+pub mod host_sampling;
 pub mod jit;
 pub mod mistral5_pack;
+pub mod nvfp4_host;
 
 #[cfg(target_os = "macos")]
 pub mod metal;

@@ -1,39 +1,36 @@
 //! Mistral 5 (`NemoChonk`) NVIDIA CUDA engine adapter for `siphon serve`.
 //!
-//! Uses Laminar's 34-kernel `stdlib/mistral5.lam` CUDA bundle (`sm_120a` Blackwell / `sm_89` Ada /
-//! `sm_80`+), 3-token sequential MTP with GPU GDP rollback, and a bit-exact 2-slot KV+GDP prefix
-//! cache for multi-turn agentic sessions.
-
-use std::{
-    sync::{
-        Arc, PoisonError,
-        atomic::Ordering,
-        mpsc::{Receiver, sync_channel},
-    },
-    thread,
-    time::Instant,
-};
+//! Plugs [`Mistral5CudaModel`] into Siphon's continuous-batching scheduler
+//! ([`super::batch::start_continuous_batch_with_hook`]) with `max_batch = 1`, 3-token sequential
+//! MTP + GPU GDP rollback, and a bit-exact 2-slot KV+GDP prefix cache (`after_prompt` /
+//! `after_turn`) for multi-turn agentic sessions.
 
 use anyhow::{Context as _, ensure};
-use siphon::Mistral5Config;
+use siphon::{
+    BatchMedia, BatchModel, BatchPrefillResult, Mistral5Config, SamplingParams, SpecStepOutput,
+};
 use siphon_runtime::mistral5::{
     DEFAULT_PREFILL_CHUNK, Mistral5CudaModel, Mistral5DensePrecision, Mistral5KvPrecision,
     Mistral5MoePrecision, Mistral5PrefixSnapshot, sample_logits,
 };
 
-use super::{CANCELLED, Control, Engine, Event, Finish, Job, Load, Options};
+use super::{Engine, Options, batch::start_continuous_batch_with_hook};
 use crate::serve::log::log;
 
-#[derive(Default)]
-struct CudaPrefixCache {
+struct Mistral5CudaBatch {
+    model: Mistral5CudaModel,
+    capacity: usize,
+    draft_steps: usize,
+    rng: u64,
     after_prompt: Option<Mistral5PrefixSnapshot>,
     after_turn: Option<Mistral5PrefixSnapshot>,
+    fed_tokens: Vec<u32>,
+    track_exact: bool,
 }
 
-impl CudaPrefixCache {
-    fn best_match(&self, prompt: &[u32]) -> Option<&Mistral5PrefixSnapshot> {
-        let candidates = [self.after_turn.as_ref(), self.after_prompt.as_ref()];
-        candidates
+impl Mistral5CudaBatch {
+    fn best_prefix_match(&self, prompt: &[u32]) -> Option<&Mistral5PrefixSnapshot> {
+        [self.after_turn.as_ref(), self.after_prompt.as_ref()]
             .into_iter()
             .flatten()
             .filter(|snap| {
@@ -44,12 +41,221 @@ impl CudaPrefixCache {
     }
 }
 
+impl BatchModel for Mistral5CudaBatch {
+    type Sampling = SamplingParams;
+
+    fn name(&self) -> &'static str {
+        "mistral5"
+    }
+
+    fn max_batch(&self) -> usize {
+        1
+    }
+
+    fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    fn has_spec(&self) -> bool {
+        self.draft_steps > 0 && self.model.has_mtp()
+    }
+
+    fn make_sampling(&self, sampling: SamplingParams) -> anyhow::Result<Self::Sampling> {
+        Ok(sampling)
+    }
+
+    fn prefill_slot(
+        &mut self,
+        slot: usize,
+        prompt: &[u32],
+        sampling: Self::Sampling,
+    ) -> anyhow::Result<u32> {
+        Ok(self
+            .prefill_slot_cached(slot, prompt, prompt, &[], &[], sampling)?
+            .first_token)
+    }
+
+    fn prefill_slot_cached(
+        &mut self,
+        slot: usize,
+        prompt: &[u32],
+        _key: &[u32],
+        media: &[BatchMedia<'_>],
+        _save_points: &[usize],
+        sampling: Self::Sampling,
+    ) -> anyhow::Result<BatchPrefillResult> {
+        ensure!(
+            slot == 0,
+            "Mistral 5 CUDA supports only slot 0 (got {slot})"
+        );
+        ensure!(
+            media.is_empty(),
+            "multimodal inputs are not supported by the mistral5 CUDA backend"
+        );
+        self.rng = sampling.seed;
+        let use_mtp = self.has_spec();
+        let temp = sampling.temperature;
+        let top_p = sampling.top_p;
+        let min_p = sampling.min_p;
+
+        let mut cached_tokens = 0usize;
+        let mut first_tok_opt = None;
+        let matched = self.best_prefix_match(prompt).map(|s| {
+            std::ptr::eq(
+                s,
+                self.after_turn.as_ref().map_or(std::ptr::dangling(), |x| x),
+            )
+        });
+        if let Some(is_after_turn) = matched {
+            let snap_opt = if is_after_turn {
+                &self.after_turn
+            } else {
+                &self.after_prompt
+            };
+            if let Some(snap) = snap_opt.as_ref() {
+                let prefix_len = snap.tokens().len();
+                let suffix = &prompt[prefix_len..];
+                if use_mtp {
+                    if let Some(t) = self.model.restore_prefix_and_prefill_mtp(
+                        snap,
+                        suffix,
+                        temp,
+                        top_p,
+                        min_p,
+                        &mut self.rng,
+                    )? {
+                        cached_tokens = prefix_len;
+                        first_tok_opt = Some(t);
+                    }
+                } else {
+                    let logits = self.model.restore_prefix_and_prefill(snap, suffix)?;
+                    cached_tokens = prefix_len;
+                    first_tok_opt = Some(sample_logits(logits, temp, top_p, min_p, &mut self.rng));
+                }
+            }
+        }
+
+        let first_token = if let Some(t) = first_tok_opt {
+            t
+        } else {
+            self.model.reset()?;
+            if use_mtp {
+                self.model
+                    .prefill_mtp(prompt, temp, top_p, min_p, &mut self.rng)?
+            } else {
+                let logits = self.model.prefill(prompt)?;
+                sample_logits(logits, temp, top_p, min_p, &mut self.rng)
+            }
+        };
+
+        self.fed_tokens = prompt.to_vec();
+        self.track_exact = true;
+        self.after_prompt = self
+            .model
+            .capture_prefix_snapshot(self.fed_tokens.clone())
+            .ok()
+            .flatten();
+        self.after_turn = None;
+
+        Ok(BatchPrefillResult {
+            first_token,
+            cached_tokens,
+            vision_seconds: 0.0,
+            vision_cached: 0,
+        })
+    }
+
+    fn slot_position(&self, slot: usize) -> usize {
+        if slot == 0 { self.model.position() } else { 0 }
+    }
+
+    fn spec_step_slot0(
+        &mut self,
+        token: u32,
+        max_remaining: usize,
+        sampling: Self::Sampling,
+    ) -> anyhow::Result<SpecStepOutput> {
+        let k = self.draft_steps.min(max_remaining.saturating_sub(1));
+        let res = self.model.step_mtp(
+            token,
+            k,
+            sampling.temperature,
+            sampling.top_p,
+            sampling.min_p,
+            &mut self.rng,
+        )?;
+        if self.track_exact {
+            self.fed_tokens.push(token);
+            if res.tokens.len() > 1 {
+                self.fed_tokens
+                    .extend_from_slice(&res.tokens[..res.tokens.len() - 1]);
+            }
+            if self.fed_tokens.len() != self.model.position() {
+                self.track_exact = false;
+            }
+        }
+        Ok(SpecStepOutput {
+            tokens: res.tokens,
+            drafted: k,
+        })
+    }
+
+    fn step_batch(
+        &mut self,
+        slots: &[usize],
+        tokens: &[u32],
+        samplings: &[Self::Sampling],
+    ) -> anyhow::Result<Vec<u32>> {
+        ensure!(
+            slots == [0] && tokens.len() == 1 && samplings.len() == 1,
+            "Mistral 5 CUDA supports only single-slot decode on slot 0"
+        );
+        let tok = tokens[0];
+        let s = samplings[0];
+        let logits = self.model.step(tok)?;
+        let next = sample_logits(logits, s.temperature, s.top_p, s.min_p, &mut self.rng);
+        if self.track_exact {
+            self.fed_tokens.push(tok);
+            if self.fed_tokens.len() != self.model.position() {
+                self.track_exact = false;
+            }
+        }
+        Ok(vec![next])
+    }
+
+    fn release_slot(&mut self, slot: usize) {
+        if slot == 0 && self.track_exact && self.fed_tokens.len() == self.model.position() {
+            self.after_turn = self
+                .model
+                .capture_prefix_snapshot(std::mem::take(&mut self.fed_tokens))
+                .ok()
+                .flatten();
+        }
+    }
+}
+
 /// Loads a Mistral 5 checkpoint on NVIDIA CUDA and spawns the serving worker thread.
 pub(super) fn start(options: &Options, stop: Vec<u32>) -> anyhow::Result<Engine> {
     ensure!(
         Mistral5Config::is_mistral5_dir(&options.model_dir),
         "Mistral 5 CUDA engine requires a `params.json` with `hybrid_layer_pattern`"
     );
+    let queue_len = options.queue.max(1);
+    let greedy = options.greedy;
+    let options = options.clone();
+
+    start_continuous_batch_with_hook(
+        "siphon-mistral5-cuda",
+        queue_len,
+        greedy,
+        stop,
+        None,
+        move || load(&options),
+        |_, _| {},
+    )
+}
+
+fn load(options: &Options) -> anyhow::Result<(Mistral5CudaBatch, usize, usize)> {
     let capacity = options.capacity.unwrap_or(65_536).max(1024);
     let default_chunk = if capacity >= 131_072 {
         64
@@ -78,7 +284,7 @@ pub(super) fn start(options: &Options, stop: Vec<u32>) -> anyhow::Result<Engine>
             .map_or(Mistral5KvPrecision::Bf16, |m| m.default_kv_precision)
     };
     let moe_precision = Mistral5MoePrecision::from_cli_str(&options.experts);
-    let mut model = Mistral5CudaModel::load_with_options(
+    let model = Mistral5CudaModel::load_with_options(
         options.gpu_index,
         &options.model_dir,
         capacity,
@@ -103,306 +309,15 @@ pub(super) fn start(options: &Options, stop: Vec<u32>) -> anyhow::Result<Engine>
         draft_steps,
     );
 
-    let queue = options.queue.max(1);
-    let (tx, rx) = sync_channel::<Vec<Job>>(queue + 2);
-    let load = Arc::new(Load::default());
-    let control = Arc::new(Control::default());
-    let thread_control = Arc::clone(&control);
-    let greedy_override = options.greedy;
-
-    thread::Builder::new()
-        .name("siphon-mistral5-cuda".to_owned())
-        .spawn(move || {
-            worker_loop(
-                &mut model,
-                &rx,
-                &stop,
-                capacity,
-                draft_steps,
-                greedy_override,
-                &thread_control,
-            );
-        })
-        .context("spawning Mistral 5 CUDA engine thread")?;
-
-    Ok(Engine {
-        jobs: tx,
-        max_context: capacity,
-        load,
-        queue,
-        streams: 1,
-        control,
-    })
-}
-
-fn worker_loop(
-    model: &mut Mistral5CudaModel,
-    rx: &Receiver<Vec<Job>>,
-    stop: &[u32],
-    capacity: usize,
-    draft_steps: usize,
-    greedy_override: bool,
-    control: &Control,
-) {
-    let mut prefix_cache = CudaPrefixCache::default();
-    while let Ok(batch) = rx.recv() {
-        for mut job in batch {
-            if control.cancel.load(Ordering::Relaxed) {
-                let _ = job.events.send(Event::Failed(CANCELLED.to_owned()));
-                continue;
-            }
-            if job.events.is_closed() {
-                continue;
-            }
-            if let Some(ticket) = job.ticket.as_mut() {
-                ticket.start();
-            }
-            run_job(
-                model,
-                &mut prefix_cache,
-                &job,
-                stop,
-                capacity,
-                draft_steps,
-                greedy_override,
-                control,
-            );
-        }
-        let stopper = control
-            .stopped
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        if let Some(tx) = stopper {
-            let _ = tx.send("Mistral 5 CUDA engine stopped cleanly".to_owned());
-            return;
-        }
-    }
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    clippy::too_many_lines,
-    reason = "complete CUDA request prefill, prefix cache, and MTP decode loop"
-)]
-fn run_job(
-    model: &mut Mistral5CudaModel,
-    prefix_cache: &mut CudaPrefixCache,
-    job: &Job,
-    stop: &[u32],
-    capacity: usize,
-    draft_steps: usize,
-    greedy_override: bool,
-    control: &Control,
-) {
-    if job.prompt.is_empty() {
-        let _ = job.events.send(Event::Failed("empty prompt".to_owned()));
-        return;
-    }
-    if job.prompt.len() >= capacity {
-        let _ = job.events.send(Event::Failed(format!(
-            "prompt of {} tokens exceeds CUDA context limit of {capacity}",
-            job.prompt.len()
-        )));
-        return;
-    }
-    if job.events.send(Event::Started).is_err() {
-        return;
-    }
-    let max_gen = job
-        .max_tokens
-        .min(capacity.saturating_sub(job.prompt.len()));
-    if max_gen == 0 {
-        let _ = job.events.send(Event::Done(Finish::Length));
-        return;
-    }
-
-    let temp = if greedy_override {
-        0.0
-    } else {
-        job.sampling.temperature
+    let batch = Mistral5CudaBatch {
+        model,
+        capacity,
+        draft_steps,
+        rng: 0,
+        after_prompt: None,
+        after_turn: None,
+        fed_tokens: Vec::new(),
+        track_exact: false,
     };
-    let top_p = job.sampling.top_p;
-    let min_p = job.sampling.min_p;
-    let mut rng = job.sampling.seed;
-    let use_mtp = draft_steps > 0 && model.has_mtp();
-
-    let t_pre = Instant::now();
-    let mut cached_tokens = 0usize;
-    let mut first_tok_opt = None;
-    if let Some(snap) = prefix_cache.best_match(&job.prompt) {
-        let prefix_len = snap.tokens().len();
-        let suffix = &job.prompt[prefix_len..];
-        if use_mtp {
-            match model.restore_prefix_and_prefill_mtp(snap, suffix, temp, top_p, min_p, &mut rng) {
-                Ok(Some(t)) => {
-                    cached_tokens = prefix_len;
-                    first_tok_opt = Some(t);
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    let _ = job.events.send(Event::Failed(format!("{e:#}")));
-                    return;
-                }
-            }
-        } else {
-            match model.restore_prefix_and_prefill(snap, suffix) {
-                Ok(logits) => {
-                    cached_tokens = prefix_len;
-                    first_tok_opt = Some(sample_logits(logits, temp, top_p, min_p, &mut rng));
-                }
-                Err(e) => {
-                    let _ = job.events.send(Event::Failed(format!("{e:#}")));
-                    return;
-                }
-            }
-        }
-    }
-    let first_tok = if let Some(t) = first_tok_opt {
-        t
-    } else {
-        if let Err(e) = model.reset() {
-            let _ = job.events.send(Event::Failed(format!("{e:#}")));
-            return;
-        }
-        if use_mtp {
-            match model.prefill_mtp(&job.prompt, temp, top_p, min_p, &mut rng) {
-                Ok(t) => t,
-                Err(e) => {
-                    let _ = job.events.send(Event::Failed(format!("{e:#}")));
-                    return;
-                }
-            }
-        } else {
-            match model.prefill(&job.prompt) {
-                Ok(logits) => sample_logits(logits, temp, top_p, min_p, &mut rng),
-                Err(e) => {
-                    let _ = job.events.send(Event::Failed(format!("{e:#}")));
-                    return;
-                }
-            }
-        }
-    };
-    let prefill_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
-    if cached_tokens > 0 {
-        let _ = job.events.send(Event::Cached(cached_tokens));
-    }
-    let mut fed_tokens = job.prompt.clone();
-    prefix_cache.after_prompt = model
-        .capture_prefix_snapshot(fed_tokens.clone())
-        .ok()
-        .flatten();
-    prefix_cache.after_turn = None;
-
-    if !job.ignore_eos && stop.contains(&first_tok) {
-        let _ = job.events.send(Event::Done(Finish::Stop));
-        return;
-    }
-    if job.events.send(Event::from_tokens(&[first_tok])).is_err() {
-        return;
-    }
-    let mut generated = 1usize;
-    let mut last_tok = first_tok;
-    if generated >= max_gen {
-        let _ = job.events.send(Event::Done(Finish::Length));
-        return;
-    }
-
-    let t_dec = Instant::now();
-    let mut finish = Finish::Length;
-    let mut track_exact = true;
-    while generated < max_gen {
-        if control.cancel.load(Ordering::Relaxed) {
-            let _ = job.events.send(Event::Failed(CANCELLED.to_owned()));
-            return;
-        }
-        if job.events.is_closed() {
-            return;
-        }
-        if use_mtp {
-            let remaining = max_gen - generated;
-            let k = draft_steps.min(remaining.saturating_sub(1));
-            let res = match model.step_mtp(last_tok, k, temp, top_p, min_p, &mut rng) {
-                Ok(r) => r,
-                Err(e) => {
-                    let _ = job.events.send(Event::Failed(format!("{e:#}")));
-                    return;
-                }
-            };
-            if track_exact {
-                fed_tokens.push(last_tok);
-                if res.tokens.len() > 1 {
-                    fed_tokens.extend_from_slice(&res.tokens[..res.tokens.len() - 1]);
-                }
-                if fed_tokens.len() != model.position() {
-                    track_exact = false;
-                }
-            }
-            let mut emit = Vec::with_capacity(res.tokens.len());
-            let mut stopped = false;
-            for tok in res.tokens {
-                if !job.ignore_eos && stop.contains(&tok) {
-                    stopped = true;
-                    finish = Finish::Stop;
-                    break;
-                }
-                emit.push(tok);
-                last_tok = tok;
-                generated += 1;
-                if generated >= max_gen {
-                    break;
-                }
-            }
-            if !emit.is_empty() {
-                let _ = job.events.send(Event::Round);
-                if job.events.send(Event::from_tokens(&emit)).is_err() {
-                    return;
-                }
-            }
-            if stopped {
-                break;
-            }
-        } else {
-            let tok = match model.step(last_tok) {
-                Ok(logits) => sample_logits(logits, temp, top_p, min_p, &mut rng),
-                Err(e) => {
-                    let _ = job.events.send(Event::Failed(format!("{e:#}")));
-                    return;
-                }
-            };
-            if track_exact {
-                fed_tokens.push(last_tok);
-                if fed_tokens.len() != model.position() {
-                    track_exact = false;
-                }
-            }
-            if !job.ignore_eos && stop.contains(&tok) {
-                finish = Finish::Stop;
-                break;
-            }
-            if job.events.send(Event::from_tokens(&[tok])).is_err() {
-                return;
-            }
-            last_tok = tok;
-            generated += 1;
-        }
-    }
-    if track_exact && fed_tokens.len() == model.position() {
-        prefix_cache.after_turn = model.capture_prefix_snapshot(fed_tokens).ok().flatten();
-    }
-    let dec_s = t_dec.elapsed().as_secs_f64();
-    #[expect(clippy::cast_precision_loss, reason = "logging throughput")]
-    let tok_s = if dec_s > 0.0 && generated > 1 {
-        (generated - 1) as f64 / dec_s
-    } else {
-        0.0
-    };
-    log!(
-        "{}: Mistral 5 CUDA done prompt={} cached={} gen={} prefill={prefill_ms:.1}ms decode={tok_s:.1} tok/s ({finish:?})",
-        job.label,
-        job.prompt.len(),
-        cached_tokens,
-        generated
-    );
-    let _ = job.events.send(Event::Done(finish));
+    Ok((batch, capacity, 1))
 }

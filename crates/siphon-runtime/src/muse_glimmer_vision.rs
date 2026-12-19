@@ -40,6 +40,7 @@ pub const VIT_MLP_CHUNK_PATCHES: usize = MG_VIT_MLP_CHUNK_PATCHES;
 use crate::{
     Gpu,
     gpu::KernelArgs,
+    nvfp4_host::{parse_bf16_bytes, parse_nvfp4_slices},
     ops::{
         cublaslt::CublasLt,
         linear::{Gemm, Linear},
@@ -921,12 +922,6 @@ impl MuseGlimmerVisionCuda {
 
     /// Total GPU memory occupied by vision weights in bytes (excluding dequant & activation scratch).
     #[must_use]
-    pub const fn weight_bytes(&self) -> usize {
-        self.weight_bytes
-    }
-
-    /// Total GPU memory occupied by vision weights in bytes (excluding dequant & activation scratch).
-    #[must_use]
     pub const fn weight_vram_bytes(&self) -> usize {
         self.weight_bytes
     }
@@ -963,12 +958,6 @@ impl MuseGlimmerVisionCuda {
         self.scratch = None;
         self.scratch = Some(VisionScratch::new(&self.stream, &self.cfg, max_patches)?);
         Ok(())
-    }
-
-    /// Releases cached activation scratch buffers and trims the CUDA memory pool.
-    pub fn release_scratch(&mut self) {
-        self.scratch = None;
-        trim_cuda_mem_pool(&self.stream);
     }
 
     /// Convenience wrapper accepting the server's generic [`PreparedImage`].
@@ -1611,21 +1600,8 @@ fn load_bf16(
     name: &str,
     expected_shape: &[usize],
 ) -> Result<CudaSlice<bf16>> {
-    let entry = ckpt
-        .get(name)
-        .with_context(|| format!("missing tensor {name}"))?;
-    ensure!(
-        entry.dtype == Dtype::BF16,
-        "{name} has dtype {:?}, expected BF16",
-        entry.dtype
-    );
-    ensure!(
-        entry.shape == expected_shape,
-        "{name} has shape {:?}, expected {expected_shape:?}",
-        entry.shape
-    );
-    let values: Vec<bf16> = ckpt
-        .bytes(entry)
+    let bytes = parse_bf16_bytes(ckpt, name, expected_shape)?;
+    let values: Vec<bf16> = bytes
         .as_chunks::<2>()
         .0
         .iter()
@@ -1694,36 +1670,17 @@ fn load_linear(
             })
         }
         Dtype::U8 => {
-            ensure!(
-                in_dim.is_multiple_of(16),
-                "NVFP4 {w_name} in_dim ({in_dim}) must be a multiple of 16"
-            );
-            let w_packed = load_raw_u8(stream, ckpt, &w_name, Dtype::U8, &[out_dim, in_dim / 2])?;
-            let sc_name = format!("{prefix}.weight_scale");
-            let scale_fp8 = load_raw_u8(
-                stream,
-                ckpt,
-                &sc_name,
-                Dtype::F8_E4M3,
-                &[out_dim, in_dim / 16],
-            )?;
-            let gs2_name = format!("{prefix}.weight_scale_2");
-            let gs2_entry = ckpt
-                .get(&gs2_name)
-                .with_context(|| format!("missing tensor {gs2_name}"))?;
-            ensure!(
-                gs2_entry.dtype == Dtype::F32 && ckpt.bytes(gs2_entry).len() == 4,
-                "{gs2_name} must be scalar F32"
-            );
-            let gs2 = f32::from_le_bytes(
-                ckpt.bytes(gs2_entry)
-                    .try_into()
-                    .context("reading NVFP4 weight_scale_2")?,
-            );
+            let raw = parse_nvfp4_slices(ckpt, prefix, out_dim, in_dim)?;
+            let w_packed = stream
+                .clone_htod(raw.weight)
+                .with_context(|| format!("uploading {prefix}.weight"))?;
+            let scale_fp8 = stream
+                .clone_htod(raw.scale)
+                .with_context(|| format!("uploading {prefix}.weight_scale"))?;
             Ok(VisionLinearWeight::Nvfp4 {
                 w_packed,
                 scale_fp8,
-                gs2,
+                gs2: raw.gs2,
                 out_dim,
                 in_dim,
             })
@@ -1755,11 +1712,7 @@ fn launch_dequant_mxfp8(
 ) -> Result<()> {
     let total = rows * (cols / 8);
     let mut args = KernelArgs::default();
-    args.u64(w_ptr);
-    args.u64(sc_ptr);
-    args.u64(out_ptr);
-    args.u32(rows);
-    args.u32(cols);
+    args.arg(w_ptr).arg(sc_ptr).arg(out_ptr).arg(rows).arg(cols);
     // SAFETY: buffers match `mg_vis_dequant_mxfp8_to_bf16`.
     unsafe {
         args.launch(
@@ -1783,12 +1736,12 @@ fn launch_dequant_nvfp4(
 ) -> Result<()> {
     let total = rows * (cols / 16);
     let mut args = KernelArgs::default();
-    args.u64(w_ptr);
-    args.u64(sc_ptr);
-    args.f32(gs2);
-    args.u64(out_ptr);
-    args.u32(rows);
-    args.u32(cols);
+    args.arg(w_ptr)
+        .arg(sc_ptr)
+        .arg(gs2)
+        .arg(out_ptr)
+        .arg(rows)
+        .arg(cols);
     // SAFETY: buffers match `mg_vis_dequant_nvfp4_to_bf16`.
     unsafe {
         args.launch(
@@ -1812,12 +1765,12 @@ fn launch_add_pos_embed(
 ) -> Result<()> {
     let total = n_patches * dim;
     let mut args = KernelArgs::default();
-    args.u64(emb_ptr);
-    args.u64(table_ptr);
-    args.u64(idx_ptr);
-    args.u64(w_ptr);
-    args.u32(n_patches);
-    args.u32(dim);
+    args.arg(emb_ptr)
+        .arg(table_ptr)
+        .arg(idx_ptr)
+        .arg(w_ptr)
+        .arg(n_patches)
+        .arg(dim);
     // SAFETY: buffers match `mg_vis_add_pos_embed_bf16`.
     unsafe {
         args.launch(
@@ -1841,12 +1794,12 @@ fn launch_layernorm(
     eps: f32,
 ) -> Result<()> {
     let mut args = KernelArgs::default();
-    args.u64(x_ptr);
-    args.u64(w_ptr);
-    args.u64(b_ptr);
-    args.u64(out_ptr);
-    args.u32(dim);
-    args.f32(eps);
+    args.arg(x_ptr)
+        .arg(w_ptr)
+        .arg(b_ptr)
+        .arg(out_ptr)
+        .arg(dim)
+        .arg(eps);
     // SAFETY: buffers match `mg_vis_layernorm_bf16`.
     unsafe { args.launch(stream, func, lcfg((rows, 1, 1), (256, 1, 1), 0)) }
 }
@@ -1862,11 +1815,11 @@ fn launch_permute_rows(
 ) -> Result<()> {
     let total = rows * dim;
     let mut args = KernelArgs::default();
-    args.u64(src_ptr);
-    args.u64(dst_ptr);
-    args.u64(idx_ptr);
-    args.u32(rows);
-    args.u32(dim);
+    args.arg(src_ptr)
+        .arg(dst_ptr)
+        .arg(idx_ptr)
+        .arg(rows)
+        .arg(dim);
     // SAFETY: buffers match `mg_vis_permute_rows_bf16`.
     unsafe {
         args.launch(
@@ -1887,10 +1840,7 @@ fn launch_add_bias(
 ) -> Result<()> {
     let total = rows * cols;
     let mut args = KernelArgs::default();
-    args.u64(x_ptr);
-    args.u64(bias_ptr);
-    args.u32(rows);
-    args.u32(cols);
+    args.arg(x_ptr).arg(bias_ptr).arg(rows).arg(cols);
     // SAFETY: buffers match `mg_vis_add_bias_bf16`.
     unsafe {
         args.launch(
@@ -1911,10 +1861,7 @@ fn launch_add_bias_gelu(
 ) -> Result<()> {
     let total = rows * cols;
     let mut args = KernelArgs::default();
-    args.u64(x_ptr);
-    args.u64(bias_ptr);
-    args.u32(rows);
-    args.u32(cols);
+    args.arg(x_ptr).arg(bias_ptr).arg(rows).arg(cols);
     // SAFETY: buffers match `mg_vis_add_bias_gelu_bf16`.
     unsafe {
         args.launch(
@@ -1936,11 +1883,11 @@ fn launch_add_bias_residual(
 ) -> Result<()> {
     let total = rows * cols;
     let mut args = KernelArgs::default();
-    args.u64(res_ptr);
-    args.u64(delta_ptr);
-    args.u64(bias_ptr);
-    args.u32(rows);
-    args.u32(cols);
+    args.arg(res_ptr)
+        .arg(delta_ptr)
+        .arg(bias_ptr)
+        .arg(rows)
+        .arg(cols);
     // SAFETY: buffers match `mg_vis_add_bias_residual_bf16`.
     unsafe {
         args.launch(
@@ -1965,13 +1912,13 @@ fn launch_rope_qk(
 ) -> Result<()> {
     let total = n_patches * num_heads * (head_dim / 2);
     let mut args = KernelArgs::default();
-    args.u64(q_ptr);
-    args.u64(k_ptr);
-    args.u64(cos_ptr);
-    args.u64(sin_ptr);
-    args.u32(n_patches);
-    args.u32(num_heads);
-    args.u32(head_dim);
+    args.arg(q_ptr)
+        .arg(k_ptr)
+        .arg(cos_ptr)
+        .arg(sin_ptr)
+        .arg(n_patches)
+        .arg(num_heads)
+        .arg(head_dim);
     // SAFETY: buffers match `mg_vis_rope_qk_bf16`.
     unsafe {
         args.launch(
@@ -1998,14 +1945,14 @@ fn launch_varlen_attn(
     smem_bytes: u32,
 ) -> Result<()> {
     let mut args = KernelArgs::default();
-    args.u64(q_ptr);
-    args.u64(k_ptr);
-    args.u64(v_ptr);
-    args.u64(out_ptr);
-    args.u64(tiles_ptr);
-    args.u32(num_heads);
-    args.u32(head_dim);
-    args.f32(scale);
+    args.arg(q_ptr)
+        .arg(k_ptr)
+        .arg(v_ptr)
+        .arg(out_ptr)
+        .arg(tiles_ptr)
+        .arg(num_heads)
+        .arg(head_dim)
+        .arg(scale);
     // SAFETY: buffers and dynamic shared memory size match `mg_vis_varlen_attn_bf16`.
     unsafe {
         args.launch(
@@ -2028,11 +1975,11 @@ fn launch_pixel_shuffle(
     let tokens = (grid_h / 2) * (grid_w / 2);
     let total = tokens * (dim * 4);
     let mut args = KernelArgs::default();
-    args.u64(src_ptr);
-    args.u64(dst_ptr);
-    args.u32(grid_h);
-    args.u32(grid_w);
-    args.u32(dim);
+    args.arg(src_ptr)
+        .arg(dst_ptr)
+        .arg(grid_h)
+        .arg(grid_w)
+        .arg(dim);
     // SAFETY: buffers match `mg_vis_pixel_shuffle_bf16`.
     unsafe {
         args.launch(
@@ -2053,10 +2000,7 @@ fn launch_rmsnorm_weightless(
     eps: f32,
 ) -> Result<()> {
     let mut args = KernelArgs::default();
-    args.u64(x_ptr);
-    args.u64(out_ptr);
-    args.u32(dim);
-    args.f32(eps);
+    args.arg(x_ptr).arg(out_ptr).arg(dim).arg(eps);
     // SAFETY: buffers match `mg_vis_rmsnorm_weightless_bf16`.
     unsafe { args.launch(stream, func, lcfg((rows, 1, 1), (256, 1, 1), 0)) }
 }

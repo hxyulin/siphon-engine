@@ -248,19 +248,7 @@ impl SiphonQuantManifest {
     }
 }
 
-/// Decodes a single FP8 E4M3FN byte into `f32` (matches `fp8_e4m3_to_float` in `stdlib/mistral5.lam`).
-#[must_use]
-pub fn fp8_e4m3_to_f32(b: u8) -> f32 {
-    let sign = if (b & 0x80) != 0 { -1.0f32 } else { 1.0f32 };
-    let exp = (b >> 3) & 0x0f;
-    let mant = b & 0x07;
-    if exp == 0 {
-        sign * f32::from(mant) * 0.001_953_125
-    } else {
-        let bits = ((u32::from(exp) + 120) << 23) | (u32::from(mant) << 20);
-        sign * f32::from_bits(bits)
-    }
-}
+pub use crate::nvfp4_host::{E2M1_LUT, fp8_e4m3_to_f32};
 
 /// Dequantizes a single NVFP4 row (`E2M1` nibbles + block-16 `UE4M3` scales + `global_scale`) into `out`.
 pub fn dequant_nvfp4_row(q_row: &[u8], s_row: &[u8], global_scale: f32, out: &mut [f32]) {
@@ -276,11 +264,6 @@ pub fn dequant_nvfp4_row(q_row: &[u8], s_row: &[u8], global_scale: f32, out: &mu
         }
     }
 }
-
-/// E2M1 dequantization LUT matching OCP MXFP4 / NVFP4.
-pub const E2M1_LUT: [f32; 16] = [
-    0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
-];
 
 /// In-place normalized 256-point Fast Walsh-Hadamard Transform (`H_256 = H_256^T = H_256^-1`).
 pub fn fwht_256_inplace(vec: &mut [f32; 256]) {

@@ -1573,6 +1573,39 @@ impl Default for KernelArgs {
     }
 }
 
+/// Scalar argument types accepted by [`KernelArgs::arg`].
+pub(crate) trait KernelArg {
+    fn push_kernel_arg(self, args: &mut KernelArgs);
+}
+
+impl KernelArg for u64 {
+    #[inline]
+    fn push_kernel_arg(self, args: &mut KernelArgs) {
+        args.u64(self);
+    }
+}
+
+impl KernelArg for u32 {
+    #[inline]
+    fn push_kernel_arg(self, args: &mut KernelArgs) {
+        args.u32(self);
+    }
+}
+
+impl KernelArg for i32 {
+    #[inline]
+    fn push_kernel_arg(self, args: &mut KernelArgs) {
+        args.i32(self);
+    }
+}
+
+impl KernelArg for f32 {
+    #[inline]
+    fn push_kernel_arg(self, args: &mut KernelArgs) {
+        args.f32(self);
+    }
+}
+
 impl KernelArgs {
     #[inline]
     fn push(&mut self, value: u64) -> &mut Self {
@@ -1622,6 +1655,13 @@ impl KernelArgs {
 
     pub fn u64(&mut self, v: u64) -> &mut Self {
         self.push(v)
+    }
+
+    /// Appends any scalar kernel argument (`u64`, `u32`, `i32`, `f32`).
+    #[inline]
+    pub fn arg<T: KernelArg>(&mut self, v: T) -> &mut Self {
+        v.push_kernel_arg(self);
+        self
     }
 
     /// Launches `func` without programmatic stream serialization.

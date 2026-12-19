@@ -38,6 +38,17 @@ pub enum MuseGlimmerKvMode {
     Bf16,
 }
 
+/// Result of one DFlash-2 speculative draft + target verify round.
+#[derive(Debug, Clone)]
+pub struct Dflash2StepResult {
+    /// Committed tokens emitted in this round (`1..=16`: accepted drafts + 1 bonus/correction token).
+    pub emitted: Vec<u32>,
+    /// Number of draft tokens accepted (`0..=15`).
+    pub accepted_drafts: usize,
+    /// Number of draft tokens proposed (`15`).
+    pub proposed_drafts: usize,
+}
+
 /// Parsed text-decoder configuration for Meta Muse Glimmer 1.5 (`30B` dense hybrid SWA + global NoPE).
 #[derive(Debug, Clone, PartialEq)]
 pub struct MuseGlimmerConfig {
