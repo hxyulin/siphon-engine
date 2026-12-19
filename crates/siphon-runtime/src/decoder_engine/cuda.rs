@@ -3184,7 +3184,7 @@ impl CudaDecoderBackend {
                 pre_normed_ready = false;
             }
 
-            if let Some(ffn_spec) = self.spec.layers[l].ffn {
+            if let Some(ffn_spec) = self.spec.layers[l].ffn.clone() {
                 match ffn_spec {
                     FfnSpec::DenseSwiGlu { intermediate_size } => {
                         let Some(GenericFfnWeights::Dense(ref ffn)) = self.layers[l].ffn else {
