@@ -23,6 +23,8 @@ pub(super) enum Backend {
     Cuda,
     /// Native Apple Silicon Metal under macOS.
     Metal,
+    /// Portable multi-threaded CPU execution for dense GQA checkpoints.
+    Cpu,
 }
 
 impl Backend {
@@ -37,13 +39,14 @@ impl Backend {
     }
 
     fn is_supported_on(self, native: Option<Self>) -> bool {
-        native == Some(self)
+        self == Self::Cpu || native == Some(self)
     }
 
     const fn to_kind(self) -> siphon::BackendKind {
         match self {
             Self::Cuda => siphon::BackendKind::Cuda,
             Self::Metal => siphon::BackendKind::Metal,
+            Self::Cpu => siphon::BackendKind::Cpu,
         }
     }
 
@@ -51,6 +54,7 @@ impl Backend {
         match self {
             Self::Cuda => "CUDA",
             Self::Metal => "Metal",
+            Self::Cpu => "CPU",
         }
     }
 }
@@ -84,8 +88,9 @@ pub(super) struct Cli {
     #[arg(long, value_enum, env = "SIPHON_PRESET", help_heading = "Server")]
     preset: Option<Preset>,
 
-    /// Select the GPU backend. Defaults to CUDA on Linux/Windows.
-    #[arg(long, value_enum, help_heading = "Server")]
+    /// Select the execution backend (`cuda`, `metal`, or `cpu`). Defaults to CUDA on
+    /// Linux/Windows, Metal on macOS, or CPU when no GPU backend is available.
+    #[arg(long, visible_alias = "device", value_enum, help_heading = "Server")]
     backend: Option<Backend>,
 
     /// Optional prebuilt Laminar kernel bundle directory (manifest.json + binaries) to load instead of auto-JIT.
@@ -428,17 +433,12 @@ impl Args {
         native: Option<Backend>,
     ) -> Result<Self, clap::Error> {
         let mut cli = Cli::from_arg_matches(matches)?;
-        let backend = cli.backend.or(native);
-        let Some(backend) = backend else {
-            return Err(command.error(
-                clap::error::ErrorKind::InvalidValue,
-                "serving requires Linux/Windows (CUDA) or macOS (Metal)",
-            ));
-        };
+        let backend = cli.backend.or(native).unwrap_or(Backend::Cpu);
         if !backend.is_supported_on(native) {
             let platform = match backend {
                 Backend::Cuda => "Linux or Windows with an NVIDIA GPU",
                 Backend::Metal => "macOS with Apple Silicon",
+                Backend::Cpu => unreachable!("CPU backend is supported on all platforms"),
             };
             return Err(command.error(
                 clap::error::ErrorKind::InvalidValue,
@@ -807,6 +807,34 @@ mod tests {
             error.to_string().contains("CUDA backend requires Linux"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn cpu_backend_and_device_alias_work_with_or_without_native_gpu() {
+        let mut command = crate::command();
+        // Omitting --backend falls back to CPU when no native GPU backend is compiled.
+        let matches = command
+            .try_get_matches_from_mut(["siphon", "serve", "model"])
+            .expect("argument parsing failed");
+        let serve_m = matches
+            .subcommand_matches("serve")
+            .expect("serve subcommand missing");
+        let mut serve_cmd = command
+            .find_subcommand("serve")
+            .cloned()
+            .expect("serve subcommand defined");
+        let fallback = Args::parse(&mut serve_cmd, serve_m, None).expect("CPU fallback");
+        assert_eq!(fallback.backend, Backend::Cpu);
+        assert_eq!(fallback.engine.backend, siphon::BackendKind::Cpu);
+
+        // Explicit --backend cpu and --device cpu both work on GPU hosts too.
+        let explicit = try_parse_from(["model", "--backend", "cpu"]).expect("--backend cpu");
+        assert_eq!(explicit.backend, Backend::Cpu);
+        assert_eq!(explicit.engine.backend, siphon::BackendKind::Cpu);
+
+        let via_device = try_parse_from(["model", "--device", "cpu"]).expect("--device cpu");
+        assert_eq!(via_device.backend, Backend::Cpu);
+        assert_eq!(via_device.engine.backend, siphon::BackendKind::Cpu);
     }
 
     #[test]

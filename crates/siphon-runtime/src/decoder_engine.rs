@@ -10,6 +10,7 @@
 //! - Live GPU backends for both NVIDIA CUDA (`CudaDecoderBackend`) and Apple Silicon Metal
 //!   (`MetalDecoderBackend`).
 
+mod cpu;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod cuda;
 #[cfg(target_os = "macos")]
@@ -28,6 +29,7 @@ use crate::{
     nvfp4_host::bf16_bits_to_f32,
 };
 
+pub use self::cpu::{CpuDecoderBackend, GenericCpuDecoderModel};
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub use self::cuda::{CudaDecoderBackend, GenericCudaDecoderModel};
 #[cfg(target_os = "macos")]
@@ -165,7 +167,9 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
             spec,
             capacity: cap,
             max_batch,
-            max_chunk: max_chunk.max(1),
+            // Never exceed the SWA ring window in a single chunk so earlier tokens in the chunk
+            // cannot have their KV ring slots overwritten by later tokens in the same chunk.
+            max_chunk: max_chunk.min(swa_window).max(1),
             swa_window,
             slots,
         })
@@ -996,7 +1000,9 @@ pub(crate) fn detect_loaded_weight_precisions<B>(
             inspect(gp);
         }
         inspect(&lw.o_proj);
-        inspect(&lw.mlp_gate);
+        if let Some(ref mg) = lw.mlp_gate {
+            inspect(mg);
+        }
         inspect(&lw.mlp_up);
         inspect(&lw.mlp_down);
     }

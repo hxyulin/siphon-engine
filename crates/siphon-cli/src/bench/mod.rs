@@ -22,6 +22,15 @@ struct Args {
     /// Directory containing the model configuration and weights.
     #[arg(value_name = "MODEL_DIR", value_hint = ValueHint::DirPath)]
     model_dir: PathBuf,
+    /// Execution backend (`auto`, `cuda`, `metal`, or `cpu`).
+    #[arg(
+        long,
+        visible_alias = "device",
+        value_name = "BACKEND",
+        default_value = "auto",
+        value_parser = ["auto", "cuda", "metal", "cpu"]
+    )]
+    backend: String,
     /// Optional prebuilt Laminar kernel bundle directory (manifest.json + cubins) to load instead of auto-JIT.
     #[arg(long, value_name = "DIR", value_hint = ValueHint::DirPath)]
     kernels: Option<PathBuf>,
@@ -199,6 +208,17 @@ pub fn command() -> Command {
     Args::command()
 }
 
+fn run_cpu(args: &Args) -> anyhow::Result<()> {
+    let batch = args.batch.clamp(1, 16);
+    let capacity = args.capacity.unwrap_or(4096);
+    let mut model = siphon_runtime::decoder_engine::GenericCpuDecoderModel::load(
+        &args.model_dir,
+        capacity,
+        batch,
+    )?;
+    common::run_generic_decoder_bench(args, &mut model)
+}
+
 /// Runs `siphon bench` for arguments parsed by [`command`].
 ///
 /// # Errors
@@ -207,17 +227,51 @@ pub fn command() -> Command {
 pub fn run(mut matches: ArgMatches) -> anyhow::Result<()> {
     let args = Args::from_arg_matches_mut(&mut matches)?;
     siphon_runtime::jit::set_kernel_bundle_dir(args.kernels.clone());
+    if args.backend == "cpu" {
+        return run_cpu(&args);
+    }
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     {
+        if args.backend == "metal" {
+            anyhow::bail!("--backend metal requires macOS with Apple Silicon");
+        }
         cuda::run(args)
     }
     #[cfg(target_os = "macos")]
     {
+        if args.backend == "cuda" {
+            anyhow::bail!("--backend cuda requires Linux or Windows with an NVIDIA GPU");
+        }
         metal::run(&args)
     }
     #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
     {
-        let _ = args;
-        anyhow::bail!("siphon bench requires Linux/Windows (CUDA) or macOS (Apple Silicon Metal)")
+        if args.backend == "cuda" {
+            anyhow::bail!("--backend cuda requires Linux or Windows with an NVIDIA GPU");
+        }
+        if args.backend == "metal" {
+            anyhow::bail!("--backend metal requires macOS with Apple Silicon");
+        }
+        run_cpu(&args)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bench_parses_backend_and_device_cpu_flags() {
+        let m1 = command()
+            .try_get_matches_from(["bench", "/tmp/model", "--backend", "cpu", "--steps", "4"])
+            .expect("--backend cpu");
+        let a1 = Args::from_arg_matches(&m1).expect("from_arg_matches");
+        assert_eq!(a1.backend, "cpu");
+
+        let m2 = command()
+            .try_get_matches_from(["bench", "/tmp/model", "--device", "cpu"])
+            .expect("--device cpu");
+        let a2 = Args::from_arg_matches(&m2).expect("from_arg_matches");
+        assert_eq!(a2.backend, "cpu");
     }
 }

@@ -81,6 +81,7 @@ impl ModelArch {
             Self::Inkling2 => ModelCapabilities {
                 serve_cuda: true,
                 serve_metal: false,
+                serve_cpu: false,
                 serve_mlx: true,
                 plan: true,
                 vision: true,
@@ -94,6 +95,7 @@ impl ModelArch {
             Self::Qwen4Moe => ModelCapabilities {
                 serve_cuda: true,
                 serve_metal: false,
+                serve_cpu: false,
                 serve_mlx: true,
                 plan: false,
                 vision: true,
@@ -107,6 +109,7 @@ impl ModelArch {
             Self::Mistral5 => ModelCapabilities {
                 serve_cuda: true,
                 serve_metal: true,
+                serve_cpu: false,
                 serve_mlx: false,
                 plan: false,
                 vision: false,
@@ -120,6 +123,7 @@ impl ModelArch {
             Self::MuseGlimmer => ModelCapabilities {
                 serve_cuda: true,
                 serve_metal: true,
+                serve_cpu: true,
                 serve_mlx: false,
                 plan: false,
                 vision: true,
@@ -133,6 +137,7 @@ impl ModelArch {
             Self::Llama | Self::Qwen3 | Self::Mistral | Self::Gemma => ModelCapabilities {
                 serve_cuda: true,
                 serve_metal: true,
+                serve_cpu: true,
                 serve_mlx: true,
                 plan: false,
                 vision: false,
@@ -146,6 +151,7 @@ impl ModelArch {
             Self::Qwen3Moe | Self::DeepSeek | Self::Other => ModelCapabilities {
                 serve_cuda: false,
                 serve_metal: false,
+                serve_cpu: false,
                 serve_mlx: true,
                 plan: false,
                 vision: false,
@@ -177,6 +183,8 @@ pub struct ModelCapabilities {
     pub serve_cuda: bool,
     /// Whether `siphon serve --backend metal` has a native Apple Silicon Metal implementation.
     pub serve_metal: bool,
+    /// Whether `siphon serve --backend cpu` has a portable CPU implementation.
+    pub serve_cpu: bool,
     /// Whether `siphon serve --backend mlx` can attempt to run this checkpoint via MLX-LM.
     pub serve_mlx: bool,
     /// Whether `siphon plan` has a full VRAM planner for this architecture.

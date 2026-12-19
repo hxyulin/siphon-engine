@@ -252,8 +252,8 @@ pub struct GenericLayerWeights<B> {
     pub attn_gate_proj: Option<LinearWeight<B>>,
     /// Attention output projection (`[H, n_q * D]`).
     pub o_proj: LinearWeight<B>,
-    /// SwiGLU gate projection (`[inter, H]`).
-    pub mlp_gate: LinearWeight<B>,
+    /// SwiGLU gate projection (`[inter, H]`); `None` for single-gate FFNs such as `DenseRelu2`.
+    pub mlp_gate: Option<LinearWeight<B>>,
     /// SwiGLU up projection (`[inter, H]`).
     pub mlp_up: LinearWeight<B>,
     /// SwiGLU down projection (`[H, inter]`).
@@ -281,7 +281,7 @@ impl<B: DeviceBuffer> GenericLayerWeights<B> {
                 .as_ref()
                 .map_or(0, LinearWeight::byte_len)
             + self.o_proj.byte_len()
-            + self.mlp_gate.byte_len()
+            + self.mlp_gate.as_ref().map_or(0, LinearWeight::byte_len)
             + self.mlp_up.byte_len()
             + self.mlp_down.byte_len()
     }

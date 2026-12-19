@@ -7,10 +7,12 @@
 /// Hardware execution backend kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BackendKind {
-    /// NVIDIA CUDA on Linux (`siphon-runtime`).
+    /// NVIDIA CUDA on Linux/Windows (`siphon-runtime`).
     Cuda,
     /// Apple Silicon Metal on macOS (`siphon-runtime::metal`).
     Metal,
+    /// Portable multi-threaded CPU backend (`siphon-runtime::decoder_engine::CpuDecoderBackend`).
+    Cpu,
 }
 
 impl BackendKind {
@@ -20,6 +22,7 @@ impl BackendKind {
         match self {
             Self::Cuda => "CUDA",
             Self::Metal => "Metal",
+            Self::Cpu => "CPU",
         }
     }
 }

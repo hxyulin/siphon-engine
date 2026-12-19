@@ -11,9 +11,7 @@ use std::path::Path;
 use anyhow::Result;
 use siphon::DecoderArchSpec;
 
-#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 use super::{Engine, Options, batch::start_continuous_batch_with_hook};
-#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 use crate::serve::log::log;
 
 /// Resolved serving/benchmark execution route for a checkpoint directory or `config.json`.
@@ -104,6 +102,49 @@ impl ModelRegistry {
             }
         }
     }
+}
+
+/// Loads any standard dense HF checkpoint on portable multi-threaded CPU via
+/// `GenericCpuDecoderModel` and spawns Siphon's continuous-batching serving worker thread.
+pub(super) fn start_generic_cpu(
+    options: &Options,
+    stop: Vec<u32>,
+    spec: &DecoderArchSpec,
+) -> Result<Engine> {
+    use anyhow::Context as _;
+    use siphon_runtime::decoder_engine::GenericCpuDecoderModel;
+
+    let queue_len = options.queue.max(1);
+    let greedy = options.greedy;
+    let opts = options.clone();
+    let arch_name = spec.arch_name.clone();
+
+    start_continuous_batch_with_hook(
+        "siphon-generic-cpu",
+        queue_len,
+        greedy,
+        stop,
+        None,
+        move || {
+            let capacity = opts.capacity.unwrap_or(8_192).max(1024);
+            let streams = opts.streams.clamp(1, 16);
+            let model = GenericCpuDecoderModel::load(&opts.model_dir, capacity, streams)
+                .with_context(|| format!("loading generic CPU model `{arch_name}`"))?;
+            let gib = model.total_weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0);
+            log!(
+                "Generic CPU engine ready: {} ({}L, {}) | streams={} | weights={gib:.2} GiB | context={}",
+                model.arch_spec().arch_name,
+                model.arch_spec().layers.len(),
+                model.device_name(),
+                model.max_batch(),
+                model.capacity(),
+            );
+            let cap = model.capacity();
+            let max_batch = model.max_batch();
+            Ok((model, cap, max_batch))
+        },
+        |_, _| {},
+    )
 }
 
 /// Loads any standard dense HF checkpoint on Apple Silicon Metal via `GenericMetalDecoderModel`

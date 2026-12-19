@@ -23,21 +23,16 @@ aot-embed = []
 
 [dependencies]
 anyhow.workspace = true
+half.workspace = true
+safetensors.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+siphon.workspace = true
 siphon-kernels.workspace = true
 
 [target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
 cudarc.workspace = true
-half.workspace = true
-siphon.workspace = true
-safetensors.workspace = true
-
-[target.'cfg(target_os = "macos")'.dependencies]
-half.workspace = true
-safetensors.workspace = true
-siphon.workspace = true
 
 [build-dependencies]
 jobserver = "0.1"
@@ -46,6 +41,7 @@ siphon-kernels.workspace = true
 
 [dev-dependencies]
 siphon.workspace = true
+tempfile = "3"
 
 [lints]
 workspace = true

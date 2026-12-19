@@ -209,6 +209,18 @@ pub fn emit_qwen4_cuda_bindings(out_dir: &Path, target: &EngineTarget) -> anyhow
             acc.push('\n');
             acc
         });
+    let includable = includable
+        // Workaround for upstream `laminar-core` d382924 `lower_scan_cuda_gdn.rs` emitting
+        // swapped `(name, cty)` tuples for `qwen4_gdn_recurrence_{batch,verify_record}_fp8`.
+        // Automatically becomes a no-op once fixed upstream.
+        .replace(
+            "        int: u64,\n        int: u64,\n        int: u64,\n",
+            "        rows_or_batch: i32,\n        num_k_heads: i32,\n        num_v_heads: i32,\n",
+        )
+        .replace(
+            "        args.u64(int);\n        args.u64(int);\n        args.u64(int);\n",
+            "        args.i32(rows_or_batch);\n        args.i32(num_k_heads);\n        args.i32(num_v_heads);\n",
+        );
     let path = out_dir.join("laminar_qwen4_bindings.rs");
     write_if_changed(&path, includable.as_bytes())?;
     Ok(path)

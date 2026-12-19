@@ -766,7 +766,9 @@ impl CudaDecoderBackend {
             let Some(FfnSpec::DenseSwiGlu { intermediate_size }) = lspec.ffn else {
                 unreachable!("validated dense SwiGLU");
             };
-            if let (LinearWeight::Nvfp4(gp), LinearWeight::Nvfp4(up)) = (&lw.mlp_gate, &lw.mlp_up) {
+            if let (Some(LinearWeight::Nvfp4(gp)), LinearWeight::Nvfp4(up)) =
+                (lw.mlp_gate.as_ref(), &lw.mlp_up)
+            {
                 launch_nvfp4_gate_up_swiglu(
                     stream,
                     &self.kernels,
@@ -777,11 +779,15 @@ impl CudaDecoderBackend {
                     n_toks,
                 )?;
             } else {
+                let mlp_gate = lw
+                    .mlp_gate
+                    .as_ref()
+                    .context("DenseSwiGlu requires mlp_gate weight")?;
                 launch_linear(
                     stream,
                     &self.kernels,
                     self.normed.device_ptr(stream).0,
-                    &lw.mlp_gate,
+                    mlp_gate,
                     self.mlp_gate_buf.device_ptr(stream).0,
                     n_toks,
                 )?;

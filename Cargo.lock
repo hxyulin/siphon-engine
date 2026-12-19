@@ -1121,7 +1121,7 @@ dependencies = [
 [[package]]
 name = "laminar-core"
 version = "0.3.0"
-source = "git+https://github.com/hxyulin/laminar.git?rev=255be052eb375140c52d2b213f85653cd44eb9a0#255be052eb375140c52d2b213f85653cd44eb9a0"
+source = "git+https://github.com/hxyulin/laminar.git?rev=d38292452f2781a5b2134819450e221f342592bd#d38292452f2781a5b2134819450e221f342592bd"
 dependencies = [
  "anyhow",
  "serde",
@@ -1131,10 +1131,11 @@ dependencies = [
 [[package]]
 name = "laminar-runtime"
 version = "0.3.0"
-source = "git+https://github.com/hxyulin/laminar.git?rev=255be052eb375140c52d2b213f85653cd44eb9a0#255be052eb375140c52d2b213f85653cd44eb9a0"
+source = "git+https://github.com/hxyulin/laminar.git?rev=d38292452f2781a5b2134819450e221f342592bd#d38292452f2781a5b2134819450e221f342592bd"
 dependencies = [
  "anyhow",
  "laminar-core",
+ "libloading 0.8.9",
  "serde",
  "serde_json",
 ]
@@ -1983,6 +1984,7 @@ dependencies = [
  "sha2",
  "siphon-engine",
  "siphon-kernels",
+ "tempfile",
 ]
 
 [[package]]

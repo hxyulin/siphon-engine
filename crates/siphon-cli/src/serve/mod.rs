@@ -234,6 +234,13 @@ fn validate_arch_options(args: &Args, model_config: &siphon::ModelConfig) -> any
             model_config.arch()
         );
     }
+    if args.backend == Backend::Cpu && !caps.serve_cpu {
+        anyhow::bail!(
+            "architecture '{}' is not supported by the portable CPU backend \
+             (supported CPU architectures: llama, qwen2, qwen3, gemma2, gemma3, mistral, muse_glimmer)",
+            model_config.arch()
+        );
+    }
     if args.engine.vision.is_some() && !caps.vision {
         anyhow::bail!(
             "--vision is not supported for architecture '{}'",

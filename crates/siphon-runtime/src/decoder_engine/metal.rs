@@ -789,8 +789,8 @@ impl MetalDecoderBackend {
                 let Some(FfnSpec::DenseSwiGlu { intermediate_size }) = lspec.ffn else {
                     unreachable!("validated dense SwiGLU");
                 };
-                if let (LinearWeight::Nvfp4(gp), LinearWeight::Nvfp4(up)) =
-                    (&lw.mlp_gate, &lw.mlp_up)
+                if let (Some(LinearWeight::Nvfp4(gp)), LinearWeight::Nvfp4(up)) =
+                    (lw.mlp_gate.as_ref(), &lw.mlp_up)
                 {
                     dispatch_nvfp4_gate_up_swiglu(
                         cmd,
@@ -802,11 +802,15 @@ impl MetalDecoderBackend {
                         n_toks,
                     );
                 } else {
+                    let mlp_gate = lw
+                        .mlp_gate
+                        .as_ref()
+                        .context("DenseSwiGlu requires mlp_gate weight")?;
                     Self::dispatch_linear(
                         cmd,
                         &self.pipes,
                         &self.normed,
-                        &lw.mlp_gate,
+                        mlp_gate,
                         &self.mlp_gate_buf,
                         n_toks,
                     )?;
@@ -1124,15 +1128,11 @@ fn dispatch_nvfp4_linear(
             },
         );
     } else {
-        let (grid_x, tg_x) = if pipes.is_metal4 {
-            ((w.out_dim as u32).div_ceil(16), 256)
-        } else {
-            ((w.out_dim as u32).div_ceil(32), 128)
-        };
+        let tg_x = if pipes.is_metal4 { 256 } else { 64 };
         metal_dispatch(
             cmd,
             &nvfp4.gemm_nvfp4,
-            [grid_x, (m as u32).div_ceil(16), 1],
+            [(w.out_dim as u32).div_ceil(16), (m as u32).div_ceil(16), 1],
             [tg_x, 1, 1],
             &[(x, 0), (&w.w_u8, 0), (&w.sc_u8, 0), (y, 0)],
             &GemmNvfp4Params {

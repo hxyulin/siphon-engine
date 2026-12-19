@@ -87,6 +87,8 @@ pub use gpu::{
     runtime_arch_caps, runtime_block_scaled_mma,
 };
 
+pub use decoder_engine::{CpuDecoderBackend, GenericCpuDecoderModel};
+
 /// A hash of the compiled kernel images (or JIT target tag), recorded in prefix-cache entries.
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub const KERNELS_HASH: &str = env!("SIPHON_KERNELS_HASH");
@@ -111,5 +113,10 @@ pub const fn native_backend() -> siphon_kernels::EngineBackend {
 /// Lists all runtime backends available in this build of `siphon-runtime`.
 #[must_use]
 pub fn available_backends() -> Vec<siphon_kernels::EngineBackend> {
-    vec![native_backend()]
+    let native = native_backend();
+    if native == siphon_kernels::EngineBackend::Cpu {
+        vec![siphon_kernels::EngineBackend::Cpu]
+    } else {
+        vec![native, siphon_kernels::EngineBackend::Cpu]
+    }
 }

@@ -522,6 +522,10 @@ fn find_existing_scale(index: &ShardIndex, base_name: &str, suffixes: &[&str]) -
 
 /// Loads one dense decoder layer's weights onto `alloc`, driven declaratively by `spec` and
 /// `scheme` (supporting Llama, Qwen 2/3, Gemma 2/3, Mistral, and Muse Glimmer in NVFP4/BF16/etc.).
+#[expect(
+    clippy::too_many_lines,
+    reason = "loads all norms, optional QK-norms, attention projections, and SwiGLU/Relu2 FFN weights"
+)]
 pub fn load_target_layer_weights<A: DeviceAllocator>(
     index: &ShardIndex,
     alloc: &A,
@@ -550,10 +554,13 @@ pub fn load_target_layer_weights<A: DeviceAllocator>(
             "load_target_layer_weights only supports GqaAttn layers, layer {layer_idx} is {other:?}"
         ),
     };
-    let inter = match &layer.ffn {
-        Some(FfnSpec::DenseSwiGlu { intermediate_size }) => *intermediate_size,
+    let (inter, is_swiglu) = match &layer.ffn {
+        Some(FfnSpec::DenseSwiGlu { intermediate_size }) => (*intermediate_size, true),
+        Some(FfnSpec::DenseRelu2 {
+            intermediate_size, ..
+        }) => (*intermediate_size, false),
         other => bail!(
-            "load_target_layer_weights only supports DenseSwiGlu FFNs, layer {layer_idx} is {other:?}"
+            "load_target_layer_weights only supports DenseSwiGlu and DenseRelu2 FFNs, layer {layer_idx} is {other:?}"
         ),
     };
 
@@ -606,8 +613,26 @@ pub fn load_target_layer_weights<A: DeviceAllocator>(
         None
     };
     let o_proj = load_weight_matrix(index, alloc, &scheme.o_proj_name(layer_idx), h, q_w)?;
-    let mlp_gate = load_weight_matrix(index, alloc, &scheme.gate_proj_name(layer_idx), inter, h)?;
-    let mlp_up = load_weight_matrix(index, alloc, &scheme.up_proj_name(layer_idx), inter, h)?;
+    let (mlp_gate, mlp_up) = if is_swiglu {
+        (
+            Some(load_weight_matrix(
+                index,
+                alloc,
+                &scheme.gate_proj_name(layer_idx),
+                inter,
+                h,
+            )?),
+            load_weight_matrix(index, alloc, &scheme.up_proj_name(layer_idx), inter, h)?,
+        )
+    } else {
+        let up_name = scheme.up_proj_name(layer_idx);
+        let base = if index.contains(&format!("{up_name}.weight")) {
+            up_name
+        } else {
+            scheme.gate_proj_name(layer_idx)
+        };
+        (None, load_weight_matrix(index, alloc, &base, inter, h)?)
+    };
     let mlp_down = load_weight_matrix(index, alloc, &scheme.down_proj_name(layer_idx), h, inter)?;
 
     Ok(GenericLayerWeights {
