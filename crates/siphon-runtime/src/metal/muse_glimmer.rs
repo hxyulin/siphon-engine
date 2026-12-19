@@ -1659,31 +1659,70 @@ impl MuseGlimmerMetalModel {
                 },
             );
 
-            // q/k/v projections
-            dispatch_dflash_linear(
-                &mut cmd,
-                &self.pipes,
-                &df.blk_conv_in,
-                &lw.q_proj,
-                &df.blk_q,
-                b,
-            );
-            dispatch_dflash_linear(
-                &mut cmd,
-                &self.pipes,
-                &df.blk_conv_in,
-                &lw.k_proj,
-                &df.blk_k,
-                b,
-            );
-            dispatch_dflash_linear(
-                &mut cmd,
-                &self.pipes,
-                &df.blk_conv_in,
-                &lw.v_proj,
-                &df.blk_v,
-                b,
-            );
+            // q/k/v projections (fused 3-way QKV when NVFP4, reusing mg_gemm_nvfp4_qkvg_bf16)
+            if let (DflashLinear::Nvfp4(qp), DflashLinear::Nvfp4(kp), DflashLinear::Nvfp4(vp)) =
+                (&lw.q_proj, &lw.k_proj, &lw.v_proj)
+            {
+                let n_q = qp.out_dim as u32;
+                let n_kv = kp.out_dim as u32;
+                let total_blks = (n_q + n_kv * 2).div_ceil(32);
+                metal_dispatch(
+                    &mut cmd,
+                    &self.pipes.gemm_nvfp4_qkvg,
+                    [total_blks, (b as u32).div_ceil(16), 1],
+                    [128, 1, 1],
+                    &[
+                        (&df.blk_conv_in, 0),
+                        (&qp.w_u8, 0),
+                        (&qp.sc_u8, 0),
+                        (&kp.w_u8, 0),
+                        (&kp.sc_u8, 0),
+                        (&vp.w_u8, 0),
+                        (&vp.sc_u8, 0),
+                        (&qp.w_u8, 0),
+                        (&qp.sc_u8, 0),
+                        (&df.blk_q, 0),
+                        (&df.blk_k, 0),
+                        (&df.blk_v, 0),
+                        (&df.blk_q, 0),
+                    ],
+                    &GemmQkvgParams {
+                        gs2_q: qp.gs2,
+                        gs2_k: kp.gs2,
+                        gs2_v: vp.gs2,
+                        gs2_g: qp.gs2,
+                        m: b as u32,
+                        n_q,
+                        n_kv,
+                        k: h as u32,
+                    },
+                );
+            } else {
+                dispatch_dflash_linear(
+                    &mut cmd,
+                    &self.pipes,
+                    &df.blk_conv_in,
+                    &lw.q_proj,
+                    &df.blk_q,
+                    b,
+                );
+                dispatch_dflash_linear(
+                    &mut cmd,
+                    &self.pipes,
+                    &df.blk_conv_in,
+                    &lw.k_proj,
+                    &df.blk_k,
+                    b,
+                );
+                dispatch_dflash_linear(
+                    &mut cmd,
+                    &self.pipes,
+                    &df.blk_conv_in,
+                    &lw.v_proj,
+                    &df.blk_v,
+                    b,
+                );
+            }
 
             // Weighted QK-norm + RoPE at positions [ctx_len .. ctx_len + b) (no KV cache write!)
             metal_dispatch(

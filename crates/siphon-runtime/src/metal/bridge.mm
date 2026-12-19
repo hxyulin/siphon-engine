@@ -2,6 +2,7 @@
 #import <Metal/Metal.h>
 
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 
 struct SiphonMetalDevice {
@@ -118,7 +119,6 @@ SiphonMetalLibrary* siphon_metal_compile_source(
             return nullptr;
         }
         MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
-        opts.languageVersion = MTLLanguageVersion3_1;
         if (@available(macOS 15.0, *)) {
             opts.mathMode = MTLMathModeFast;
         } else {
@@ -128,7 +128,21 @@ SiphonMetalLibrary* siphon_metal_compile_source(
 #pragma clang diagnostic pop
         }
         NSError* err = nil;
-        id<MTLLibrary> lib = [dev->device newLibraryWithSource:ns_src options:opts error:&err];
+        id<MTLLibrary> lib = nil;
+        // Prefer Metal 4.0 on Apple10+ (M5+ Neural Accelerators) when source opts into
+        // `__METAL_VERSION__ >= 400`, with automatic fallback to MSL 3.1 on M1-M4 / older macOS.
+        const char* force_m3 = std::getenv("SIPHON_METAL3");
+        const bool allow_m4 = (force_m3 == nullptr || std::strcmp(force_m3, "1") != 0);
+        if (allow_m4 && std::strstr(src, "__METAL_VERSION__ >= 400") != nullptr &&
+            [dev->device supportsFamily:static_cast<MTLGPUFamily>(1010)]) {
+            opts.languageVersion = static_cast<MTLLanguageVersion>((4u << 16) | 0u);
+            lib = [dev->device newLibraryWithSource:ns_src options:opts error:&err];
+        }
+        if (!lib) {
+            err = nil;
+            opts.languageVersion = MTLLanguageVersion3_1;
+            lib = [dev->device newLibraryWithSource:ns_src options:opts error:&err];
+        }
         if (!lib) {
             write_err(err_buf, err_cap, err ? [err localizedDescription] : @"newLibraryWithSource failed");
             return nullptr;
