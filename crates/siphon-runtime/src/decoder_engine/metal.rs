@@ -32,6 +32,9 @@ use crate::{
 /// Maximum concurrent request slots supported by [`MetalDecoderBackend`].
 pub const MAX_GENERIC_METAL_BATCH: usize = 8;
 
+/// Default prefill chunk size on Apple10+ Metal 4 Neural Accelerators for [`MetalDecoderBackend`].
+pub const DEFAULT_DECODER_METAL4_PREFILL_CHUNK: usize = 512;
+
 struct Nvfp4MetalPipelines {
     gemv_nvfp4: MetalPipeline,
     gemm_nvfp4: MetalPipeline,
@@ -122,6 +125,7 @@ pub struct MetalDecoderBackend {
     lm_head: LinearWeight<MetalBuffer>,
     total_weight_bytes: usize,
     capacity: usize,
+    max_chunk: usize,
     swa_ring_cap: usize,
     swa_slot_bytes: usize,
     kv_caches: Vec<LayerKvCache<MetalBuffer>>,
@@ -151,7 +155,8 @@ impl GenericMetalDecoderModel {
         let max_batch = max_batch.clamp(1, MAX_GENERIC_METAL_BATCH);
         let backend = MetalDecoderBackend::load(model_dir.as_ref(), capacity, max_batch)?;
         let cap = backend.capacity;
-        Self::from_backend(backend, cap, max_batch, DEFAULT_DECODER_PREFILL_CHUNK)
+        let max_chunk = backend.max_chunk;
+        Self::from_backend(backend, cap, max_batch, max_chunk)
     }
 }
 
@@ -258,7 +263,15 @@ impl MetalDecoderBackend {
             }
         }
 
-        let max_chunk = DEFAULT_DECODER_PREFILL_CHUNK;
+        let default_chunk = if pipes.is_metal4 {
+            DEFAULT_DECODER_METAL4_PREFILL_CHUNK
+        } else {
+            DEFAULT_DECODER_PREFILL_CHUNK
+        };
+        let max_chunk = std::env::var("SIPHON_DECODER_PREFILL_CHUNK")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .map_or(default_chunk, |c| c.clamp(64, 4096));
         let logit_rows = MAX_DECODER_LOGIT_ROWS.min(max_chunk);
         let need_bf16_logits = matches!(lm_head, LinearWeight::Bf16 { .. });
         let logits_bf16_bytes = if need_bf16_logits {
@@ -301,6 +314,7 @@ impl MetalDecoderBackend {
             lm_head,
             total_weight_bytes,
             capacity: cap,
+            max_chunk,
             swa_ring_cap,
             swa_slot_bytes,
             kv_caches,
@@ -360,6 +374,10 @@ impl MetalDecoderBackend {
             &mut self.residual.as_bytes_mut()[..emb_bytes],
         )?;
 
+        // Keep one Metal command buffer open across all GPU-resident layers + lm_head, flushing
+        // only before unified-memory CPU fallback ops or at the end of the chunk.
+        let mut active_cmd: Option<MetalCmdEncoder> = None;
+
         for l in 0..self.spec.layers.len() {
             let lspec = &self.spec.layers[l];
             let lw = &self.layers[l];
@@ -386,11 +404,14 @@ impl MetalDecoderBackend {
                 _ => 1.0_f32 / (head_dim as f32).sqrt(),
             };
 
-            // Pre-attention RMSNorm + Q/K/V/(Gate) projections in one Metal command buffer.
+            // Pre-attention RMSNorm + Q/K/V/(Gate) projections.
             {
-                let mut cmd = self.dev.begin_cmd()?;
+                let cmd = match active_cmd.as_mut() {
+                    Some(c) => c,
+                    None => active_cmd.insert(self.dev.begin_cmd()?),
+                };
                 metal_dispatch(
-                    &mut cmd,
+                    cmd,
                     &self.pipes.rmsnorm_bf16,
                     [n_toks as u32, 1, 1],
                     [256, 1, 1],
@@ -403,7 +424,7 @@ impl MetalDecoderBackend {
                     },
                 );
                 Self::dispatch_linear(
-                    &mut cmd,
+                    cmd,
                     &self.pipes,
                     &self.normed,
                     &lw.q_proj,
@@ -411,7 +432,7 @@ impl MetalDecoderBackend {
                     n_toks,
                 )?;
                 Self::dispatch_linear(
-                    &mut cmd,
+                    cmd,
                     &self.pipes,
                     &self.normed,
                     &lw.k_proj,
@@ -419,7 +440,7 @@ impl MetalDecoderBackend {
                     n_toks,
                 )?;
                 Self::dispatch_linear(
-                    &mut cmd,
+                    cmd,
                     &self.pipes,
                     &self.normed,
                     &lw.v_proj,
@@ -428,7 +449,7 @@ impl MetalDecoderBackend {
                 )?;
                 if let Some(ref gp) = lw.attn_gate_proj {
                     Self::dispatch_linear(
-                        &mut cmd,
+                        cmd,
                         &self.pipes,
                         &self.normed,
                         gp,
@@ -436,7 +457,6 @@ impl MetalDecoderBackend {
                         n_toks,
                     )?;
                 }
-                cmd.commit_and_wait()?;
             }
 
             // Attention + KV append (per-slot loop cleanly handles both SingleSlot and BatchedSlots).
@@ -456,30 +476,43 @@ impl MetalDecoderBackend {
                 }
                 && (matches!(pos_enc, PosEncSpec::None) || full_rope);
 
-            let slot_slices: Vec<(usize, usize, usize, usize, usize)> = match kv_mode {
+            let mut slot_slices_buf =
+                [(0usize, 0usize, 0usize, 0usize, 0usize); MAX_DECODER_LOGIT_ROWS];
+            let n_slices = match kv_mode {
                 DecoderKvMode::SingleSlot {
                     slot,
                     pos0,
                     global_base,
                     global_limit,
-                } => vec![(slot, pos0, global_base, global_limit, 0)],
+                } => {
+                    slot_slices_buf[0] = (slot, pos0, global_base, global_limit, 0);
+                    1
+                }
                 DecoderKvMode::BatchedSlots {
                     slots,
                     positions,
                     global_bases,
                     global_limits,
-                } => slots
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &s)| (s, positions[i], global_bases[i], global_limits[i], i))
-                    .collect(),
+                } => {
+                    for (i, &s) in slots.iter().enumerate() {
+                        slot_slices_buf[i] =
+                            (s, positions[i], global_bases[i], global_limits[i], i);
+                    }
+                    slots.len()
+                }
             };
             let rows_per_slice = match kv_mode {
                 DecoderKvMode::SingleSlot { .. } => n_toks,
                 DecoderKvMode::BatchedSlots { .. } => 1,
             };
 
-            for &(slot, pos0, global_base, global_limit, row_idx) in &slot_slices {
+            if !(use_gpu_qk && use_gpu_attn)
+                && let Some(c) = active_cmd.take()
+            {
+                c.commit_and_wait()?;
+            }
+
+            for &(slot, pos0, global_base, global_limit, row_idx) in &slot_slices_buf[..n_slices] {
                 let q_off = row_idx * q_w * 2;
                 let kv_off = row_idx * kv_w * 2;
                 let (kv_k, kv_v, kv_base_bytes, kv_cap, is_ring) = match &mut self.kv_caches[l] {
@@ -504,7 +537,10 @@ impl MetalDecoderBackend {
                 let kv_span_bytes = kv_cap * kv_w * 2;
 
                 if use_gpu_qk && use_gpu_attn {
-                    let mut cmd = self.dev.begin_cmd()?;
+                    let cmd = match active_cmd.as_mut() {
+                        Some(c) => c,
+                        None => active_cmd.insert(self.dev.begin_cmd()?),
+                    };
                     let (use_rope, rope_theta) = match *pos_enc {
                         PosEncSpec::Rope { theta, .. } => (1u32, theta as f32),
                         _ => (0u32, 10_000.0_f32),
@@ -512,7 +548,7 @@ impl MetalDecoderBackend {
                     match qk_norm {
                         QkNormSpec::Weightless { eps, .. } => {
                             metal_dispatch(
-                                &mut cmd,
+                                cmd,
                                 &self.pipes.qk_norm_rope_kv_bf16,
                                 [(n_q + n_kv) as u32, rows_per_slice as u32, 1],
                                 [64, 1, 1],
@@ -546,7 +582,7 @@ impl MetalDecoderBackend {
                                 .as_ref()
                                 .expect("guarded by use_gpu_qk");
                             metal_dispatch(
-                                &mut cmd,
+                                cmd,
                                 pipe,
                                 [(n_q + n_kv) as u32, rows_per_slice as u32, 1],
                                 [64, 1, 1],
@@ -577,7 +613,7 @@ impl MetalDecoderBackend {
                     }
                     let tg_x = if self.pipes.is_metal4 { 64 } else { 128 };
                     metal_dispatch(
-                        &mut cmd,
+                        cmd,
                         &self.pipes.gqa_attn_bf16,
                         [n_kv as u32, (rows_per_slice as u32).div_ceil(2), 1],
                         [tg_x, 1, 1],
@@ -601,8 +637,10 @@ impl MetalDecoderBackend {
                             use_gate: u32::from(output_gate),
                         },
                     );
-                    cmd.commit_and_wait()?;
                 } else {
+                    if let Some(c) = active_cmd.take() {
+                        c.commit_and_wait()?;
+                    }
                     // Exact unified-memory host RoPE/QK-norm + KV append, then GPU or host GQA.
                     apply_rope_and_kv_append_host(
                         &mut self.q_buf.as_bytes_mut()[q_off..q_off + rows_per_slice * q_w * 2],
@@ -623,10 +661,13 @@ impl MetalDecoderBackend {
                         is_ring,
                     );
                     if use_gpu_attn {
-                        let mut cmd = self.dev.begin_cmd()?;
+                        let cmd = match active_cmd.as_mut() {
+                            Some(c) => c,
+                            None => active_cmd.insert(self.dev.begin_cmd()?),
+                        };
                         let tg_x = if self.pipes.is_metal4 { 64 } else { 128 };
                         metal_dispatch(
-                            &mut cmd,
+                            cmd,
                             &self.pipes.gqa_attn_bf16,
                             [n_kv as u32, (rows_per_slice as u32).div_ceil(2), 1],
                             [tg_x, 1, 1],
@@ -650,7 +691,6 @@ impl MetalDecoderBackend {
                                 use_gate: u32::from(output_gate),
                             },
                         );
-                        cmd.commit_and_wait()?;
                     } else {
                         let gate_slice = output_gate.then(|| {
                             &self.gate_buf.as_bytes()[q_off..q_off + rows_per_slice * q_w * 2]
@@ -678,9 +718,12 @@ impl MetalDecoderBackend {
 
             // O proj + optional post-attn norm + residual add + pre-FFN norm + SwiGLU MLP + residual add.
             {
-                let mut cmd = self.dev.begin_cmd()?;
+                let cmd = match active_cmd.as_mut() {
+                    Some(c) => c,
+                    None => active_cmd.insert(self.dev.begin_cmd()?),
+                };
                 Self::dispatch_linear(
-                    &mut cmd,
+                    cmd,
                     &self.pipes,
                     &self.attn_out,
                     &lw.o_proj,
@@ -690,7 +733,7 @@ impl MetalDecoderBackend {
                 let n_elems_h = (n_toks * h) as u32;
                 if let Some(post_attn_spec) = lspec.post_mixer_norm {
                     metal_dispatch(
-                        &mut cmd,
+                        cmd,
                         &self.pipes.rmsnorm_bf16,
                         [n_toks as u32, 1, 1],
                         [256, 1, 1],
@@ -707,7 +750,7 @@ impl MetalDecoderBackend {
                         },
                     );
                     metal_dispatch(
-                        &mut cmd,
+                        cmd,
                         &self.pipes.add_inplace_bf16,
                         [n_elems_h.div_ceil(256), 1, 1],
                         [256, 1, 1],
@@ -716,7 +759,7 @@ impl MetalDecoderBackend {
                     );
                 } else {
                     metal_dispatch(
-                        &mut cmd,
+                        cmd,
                         &self.pipes.add_inplace_bf16,
                         [n_elems_h.div_ceil(256), 1, 1],
                         [256, 1, 1],
@@ -729,7 +772,7 @@ impl MetalDecoderBackend {
                 let pre_ffn_spec = lspec.pre_ffn_norm.unwrap_or(self.spec.final_norm);
                 let pre_ffn_w = lw.pre_ffn_norm.as_ref().unwrap_or(&lw.post_attn_norm);
                 metal_dispatch(
-                    &mut cmd,
+                    cmd,
                     &self.pipes.rmsnorm_bf16,
                     [n_toks as u32, 1, 1],
                     [256, 1, 1],
@@ -750,7 +793,7 @@ impl MetalDecoderBackend {
                     (&lw.mlp_gate, &lw.mlp_up)
                 {
                     dispatch_nvfp4_gate_up_swiglu(
-                        &mut cmd,
+                        cmd,
                         &self.pipes,
                         &self.normed,
                         gp,
@@ -760,7 +803,7 @@ impl MetalDecoderBackend {
                     );
                 } else {
                     Self::dispatch_linear(
-                        &mut cmd,
+                        cmd,
                         &self.pipes,
                         &self.normed,
                         &lw.mlp_gate,
@@ -768,7 +811,7 @@ impl MetalDecoderBackend {
                         n_toks,
                     )?;
                     Self::dispatch_linear(
-                        &mut cmd,
+                        cmd,
                         &self.pipes,
                         &self.normed,
                         &lw.mlp_up,
@@ -777,7 +820,7 @@ impl MetalDecoderBackend {
                     )?;
                     let n_inter = (n_toks * intermediate_size) as u32;
                     metal_dispatch(
-                        &mut cmd,
+                        cmd,
                         &self.pipes.swiglu_bf16,
                         [n_inter.div_ceil(256), 1, 1],
                         [256, 1, 1],
@@ -790,7 +833,7 @@ impl MetalDecoderBackend {
                     );
                 }
                 Self::dispatch_linear(
-                    &mut cmd,
+                    cmd,
                     &self.pipes,
                     &self.mlp_act,
                     &lw.mlp_down,
@@ -802,7 +845,7 @@ impl MetalDecoderBackend {
                     (lspec.post_ffn_norm, lw.post_ffn_norm.as_ref())
                 {
                     metal_dispatch(
-                        &mut cmd,
+                        cmd,
                         &self.pipes.rmsnorm_bf16,
                         [n_toks as u32, 1, 1],
                         [256, 1, 1],
@@ -815,7 +858,7 @@ impl MetalDecoderBackend {
                         },
                     );
                     metal_dispatch(
-                        &mut cmd,
+                        cmd,
                         &self.pipes.add_inplace_bf16,
                         [n_elems_h.div_ceil(256), 1, 1],
                         [256, 1, 1],
@@ -824,7 +867,7 @@ impl MetalDecoderBackend {
                     );
                 } else {
                     metal_dispatch(
-                        &mut cmd,
+                        cmd,
                         &self.pipes.add_inplace_bf16,
                         [n_elems_h.div_ceil(256), 1, 1],
                         [256, 1, 1],
@@ -832,7 +875,6 @@ impl MetalDecoderBackend {
                         &ElemParams { n_elems: n_elems_h },
                     );
                 }
-                cmd.commit_and_wait()?;
             }
         }
 
@@ -842,9 +884,12 @@ impl MetalDecoderBackend {
             } else {
                 (1usize, ((n_toks - 1) * h * 2) as u64)
             };
-            let mut cmd = self.dev.begin_cmd()?;
+            let cmd = match active_cmd.as_mut() {
+                Some(c) => c,
+                None => active_cmd.insert(self.dev.begin_cmd()?),
+            };
             metal_dispatch(
-                &mut cmd,
+                cmd,
                 &self.pipes.rmsnorm_bf16,
                 [rows as u32, 1, 1],
                 [256, 1, 1],
@@ -875,7 +920,7 @@ impl MetalDecoderBackend {
                         ((vocab as u32).div_ceil(64), (rows as u32).div_ceil(16), 128)
                     };
                     metal_dispatch(
-                        &mut cmd,
+                        cmd,
                         &nvfp4.lm_head_nvfp4,
                         [grid_x, grid_y, 1],
                         [tg_x, 1, 1],
@@ -896,7 +941,7 @@ impl MetalDecoderBackend {
                     );
                     if run_argmax {
                         metal_dispatch(
-                            &mut cmd,
+                            cmd,
                             &self.pipes.argmax_f32,
                             [rows as u32, 1, 1],
                             [256, 1, 1],
@@ -907,11 +952,13 @@ impl MetalDecoderBackend {
                             },
                         );
                     }
-                    cmd.commit_and_wait()?;
+                    if let Some(c) = active_cmd.take() {
+                        c.commit_and_wait()?;
+                    }
                 }
                 LinearWeight::Bf16 { w, out_dim, in_dim } => {
                     dispatch_bf16_gemm(
-                        &mut cmd,
+                        cmd,
                         &self.pipes,
                         &self.normed,
                         w,
@@ -920,7 +967,9 @@ impl MetalDecoderBackend {
                         *out_dim,
                         *in_dim,
                     );
-                    cmd.commit_and_wait()?;
+                    if let Some(c) = active_cmd.take() {
+                        c.commit_and_wait()?;
+                    }
                     let mut am_buf = [0u32; MAX_DECODER_LOGIT_ROWS];
                     let am = run_argmax.then(|| &mut am_buf[..rows]);
                     bf16_logits_to_f32_host(
@@ -941,6 +990,9 @@ impl MetalDecoderBackend {
                 }
                 other => bail!("unsupported lm_head format {:?}", other.format()),
             }
+        }
+        if let Some(c) = active_cmd.take() {
+            c.commit_and_wait()?;
         }
         Ok(())
     }

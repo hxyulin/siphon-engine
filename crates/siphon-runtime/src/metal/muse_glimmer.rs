@@ -34,7 +34,8 @@ type TargetLayerWeights = GenericTargetLayerWeights<MetalBuffer>;
 type DflashLayerWeights = GenericDflashLayerWeights<MetalBuffer>;
 type LayerKvCache = GenericLayerKvCache<MetalBuffer>;
 
-/// Default prefill chunk size on Apple Silicon Metal (`BM=128` Metal 4 NA prefill peaks at `M=512`).
+/// Default prefill chunk size on Apple Silicon Metal (`BM=128` Metal 4 NA prefill peaks at `M=512`
+/// on M5 Max due to SLC residency; empirically outperforms 256/384/768/1024/2048 on 4K prefill + decode).
 pub const DEFAULT_MG_PREFILL_CHUNK: usize = 512;
 
 /// Maximum concurrent request slots supported on Metal (`B = 1..=8`).
@@ -418,7 +419,10 @@ impl MuseGlimmerMetalModel {
         let cfg = MuseGlimmerConfig::load(model_dir.as_ref())?;
         let pipes = MgPipelines::compile(&dev)?;
         let weights = MuseGlimmerMetalWeights::load(&dev, model_dir.as_ref(), &cfg)?;
-        let max_chunk = DEFAULT_MG_PREFILL_CHUNK;
+        let max_chunk = std::env::var("SIPHON_MG_PREFILL_CHUNK")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .map_or(DEFAULT_MG_PREFILL_CHUNK, |c| c.clamp(64, 4096));
         let cap = capacity.max(cfg.sliding_window);
         let swa_ring_cap = cfg.sliding_window + MG_SWA_RING_EXTRA;
 
@@ -714,19 +718,23 @@ impl MetalMuseGlimmerBackend {
 
         write_u32s(&mut self.tok_buf, tokens);
         let capture_taps = matches!(kv_mode, TargetKvMode::SingleSlot { slot: 0, .. });
-        if capture_taps {
-            self.zero_tap_bufs(n_toks);
-        }
         if let TargetKvMode::BatchedSlots {
             positions,
             global_bases,
             ..
         } = kv_mode
         {
-            let pos_ids: Vec<u32> = positions.iter().map(|&p| p as u32).collect();
-            let slot_offs: Vec<u32> = global_bases.iter().map(|&b| b as u32).collect();
-            write_u32s(&mut self.batch_pos_ids, &pos_ids);
-            write_u32s(&mut self.batch_slot_offsets, &slot_offs);
+            let mut pos_ids = [0u32; MAX_MG_METAL_BATCH];
+            let mut slot_offs = [0u32; MAX_MG_METAL_BATCH];
+            for i in 0..positions.len() {
+                pos_ids[i] = positions[i] as u32;
+                slot_offs[i] = global_bases[i] as u32;
+            }
+            write_u32s(&mut self.batch_pos_ids, &pos_ids[..positions.len()]);
+            write_u32s(
+                &mut self.batch_slot_offsets,
+                &slot_offs[..global_bases.len()],
+            );
         }
         let mut cmd = self.dev.begin_cmd()?;
 
@@ -770,29 +778,21 @@ impl MetalMuseGlimmerBackend {
             },
         );
 
-        let tap_ids: Vec<usize> = if capture_taps {
+        let tap_ids: &[usize] = if capture_taps {
             self.dflash
                 .as_ref()
-                .map(|d| d.cfg.target_layer_ids.clone())
-                .unwrap_or_default()
+                .map_or(&[], |d| d.cfg.target_layer_ids.as_slice())
         } else {
-            Vec::new()
+            &[]
         };
 
         for l in 0..self.cfg.num_hidden_layers {
-            // Capture target hidden tap ENTERING layer `l` (slot 0 solo path only)
+            // Capture target hidden tap ENTERING layer `l` via hardware blit (eliminates CPU zeroing + add_inplace)
             if let Some(tap_idx) = tap_ids.iter().position(|&id| id == l)
                 && let Some(df) = self.dflash.as_ref()
             {
-                let n_elems = (n_toks * h) as u32;
-                metal_dispatch(
-                    &mut cmd,
-                    &self.pipes.add_inplace_bf16,
-                    [n_elems.div_ceil(256), 1, 1],
-                    [256, 1, 1],
-                    &[(&df.tap_bufs[tap_idx], 0), (&self.residual, 0)],
-                    &ElemParams { n_elems },
-                );
+                let copy_bytes = (n_toks * h * 2) as u64;
+                cmd.copy_buffer(&self.residual, 0, &df.tap_bufs[tap_idx], 0, copy_bytes);
             }
 
             let lw = &self.weights.layers[l];
@@ -1086,7 +1086,7 @@ impl MetalMuseGlimmerBackend {
             }
         }
 
-        // Zero tap buffers right before submit? Done at entry before `begin_cmd()`.
+        // Submit single command buffer for the full forward pass.
         cmd.commit_and_wait()
     }
 
@@ -1659,16 +1659,6 @@ impl MetalMuseGlimmerBackend {
                         cmd, layer, is_swa, slot, pos0, g_base, 1, bi, q_w, kv_w,
                     );
                 }
-            }
-        }
-    }
-
-    fn zero_tap_bufs(&mut self, n_toks: usize) {
-        let h = self.cfg.hidden_size;
-        let bytes = n_toks * h * 2;
-        if let Some(df) = self.dflash.as_mut() {
-            for buf in &mut df.tap_bufs {
-                buf.as_bytes_mut()[..bytes].fill(0);
             }
         }
     }

@@ -96,6 +96,14 @@ unsafe extern "C" {
         push_len: u32,
         push_index: u32,
     );
+    fn siphon_metal_cmd_copy_buffer(
+        cmd: *mut SiphonMetalCmd,
+        src: *const SiphonMetalBuffer,
+        src_offset: u64,
+        dst: *const SiphonMetalBuffer,
+        dst_offset: u64,
+        size: u64,
+    );
     fn siphon_metal_cmd_commit_and_wait(
         cmd: *mut SiphonMetalCmd,
         err_buf: *mut c_char,
@@ -535,6 +543,50 @@ impl MetalCmdEncoder {
                 push_ptr,
                 push_len,
                 num_bufs,
+            );
+        }
+    }
+
+    /// Encodes a GPU buffer-to-buffer blit copy (`size` bytes) inside the active command buffer.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the command buffer was already committed or if the copy range exceeds either buffer.
+    pub fn copy_buffer(
+        &mut self,
+        src: &MetalBuffer,
+        src_offset: u64,
+        dst: &MetalBuffer,
+        dst_offset: u64,
+        size: u64,
+    ) {
+        if size == 0 {
+            return;
+        }
+        let raw = self.raw.expect("command buffer already committed");
+        assert!(
+            src_offset
+                .checked_add(size)
+                .is_some_and(|end| end <= src.len() as u64),
+            "Metal blit source range {src_offset}..+{size} exceeds src len {}",
+            src.len()
+        );
+        assert!(
+            dst_offset
+                .checked_add(size)
+                .is_some_and(|end| end <= dst.len() as u64),
+            "Metal blit dest range {dst_offset}..+{size} exceeds dst len {}",
+            dst.len()
+        );
+        // SAFETY: `raw`, `src`, and `dst` are valid live Metal handles and bounds were checked above.
+        unsafe {
+            siphon_metal_cmd_copy_buffer(
+                raw.as_ptr(),
+                src.as_raw(),
+                src_offset,
+                dst.as_raw(),
+                dst_offset,
+                size,
             );
         }
     }

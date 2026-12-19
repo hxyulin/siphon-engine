@@ -25,7 +25,7 @@ use siphon_kernels::{ModelKernelProfile, MuseGlimmerProfile};
 
 pub use crate::host_sampling::sample_logits_host;
 use crate::{
-    gpu::{Cubins, Gpu},
+    gpu::{Cubins, Gpu, GraphCache},
     kv_pool::SwaPrefixSnapshot,
     linear_weights::LayerKvCache as GenericLayerKvCache,
     muse_glimmer_engine::{
@@ -63,6 +63,23 @@ pub(super) enum PrefillPrecision {
     W4a8,
     /// Blackwell `sm_120a` 1,068-TFLOPS NVFP4 block-scaled activations (W4A4 MMA).
     W4a4,
+}
+
+/// Cache key for persistent CUDA graphs covering the full 52-layer Muse Glimmer decode/verify
+/// forward pass + final RMSNorm + LM head + optional argmax.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct MgDecodeGraphKey {
+    /// Number of tokens processed in this step (`1..=MAX_MG_LOGIT_ROWS`).
+    pub(super) batch: usize,
+    /// `true` when all tokens address slot 0 (`slot_kv_stride = 0`, covering `B=1` plain decode
+    /// and `M=16` DFlash-2 verify); `false` for contiguous multi-slot batched decode (`0..batch`).
+    pub(super) single_slot_kv: bool,
+    /// Split-K partition count for global NVFP4 attention (`0` for `GlobalBf16`).
+    pub(super) n_splits_global: u32,
+    /// Whether to pack the 5 DFlash-2 target hidden taps via `cuMemcpy2DAsync_v2`.
+    pub(super) capture_taps: bool,
+    /// Whether to launch `mg_argmax_f32` after `lm_head`.
+    pub(super) run_argmax: bool,
 }
 
 /// NVIDIA CUDA GPU backend for Meta Muse Glimmer 1.5 (+ optional DFlash-2 & 1M NVFP4 KV).
@@ -103,6 +120,8 @@ pub struct CudaMuseGlimmerBackend {
     use_w4a4: bool,
     prefill_prec: PrefillPrecision,
     lm_head_w4a4: bool,
+    no_cuda_graph: bool,
+    decode_graphs: GraphCache<MgDecodeGraphKey>,
     dflash: Option<Dflash2CudaState>,
     pub(super) vision: Option<MuseGlimmerVisionCuda>,
 }
@@ -228,6 +247,7 @@ impl MuseGlimmerCudaModel {
         };
         let lm_head_w4a4 =
             use_w4a4 && std::env::var("SIPHON_MG_LMHEAD_W4A16").ok().as_deref() != Some("1");
+        let no_cuda_graph = std::env::var("SIPHON_NO_CUDA_GRAPH").ok().as_deref() == Some("1");
         let dflash = match dflash_dir {
             Some(dir) => Some(Dflash2CudaState::load(stream, dir, &cfg, max_chunk)?),
             None => None,
@@ -296,6 +316,8 @@ impl MuseGlimmerCudaModel {
             use_w4a4,
             prefill_prec,
             lm_head_w4a4,
+            no_cuda_graph,
+            decode_graphs: GraphCache::default(),
             gpu,
             cfg: cfg.clone(),
             weights,

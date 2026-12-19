@@ -310,6 +310,30 @@ void siphon_metal_cmd_dispatch(
     [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
 }
 
+void siphon_metal_cmd_copy_buffer(
+    SiphonMetalCmd* cmd,
+    const SiphonMetalBuffer* src,
+    uint64_t src_offset,
+    const SiphonMetalBuffer* dst,
+    uint64_t dst_offset,
+    uint64_t size
+) {
+    @autoreleasepool {
+        if (!cmd || !src || !dst || size == 0) {
+            return;
+        }
+        [cmd->encoder endEncoding];
+        id<MTLBlitCommandEncoder> blit = [cmd->cmd_buf blitCommandEncoder];
+        [blit copyFromBuffer:src->buffer
+                sourceOffset:static_cast<NSUInteger>(src_offset)
+                    toBuffer:dst->buffer
+           destinationOffset:static_cast<NSUInteger>(dst_offset)
+                        size:static_cast<NSUInteger>(size)];
+        [blit endEncoding];
+        cmd->encoder = [cmd->cmd_buf computeCommandEncoder];
+    }
+}
+
 int32_t siphon_metal_cmd_commit_and_wait(
     SiphonMetalCmd* cmd,
     char* err_buf,
