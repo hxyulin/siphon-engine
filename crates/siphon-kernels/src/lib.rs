@@ -19,15 +19,22 @@ pub mod target;
 pub mod tune;
 
 pub use catalog::{
-    KernelUnit, MISTRAL5_KERNELS, MUSE_GLIMMER_KERNELS, emit_mistral5_metal_source,
-    emit_muse_glimmer_metal_source, plan_units, plan_units_for_arch_spec,
-    synthesize_arch_spec_programs, synthesize_generic_dense_programs,
+    CANONICAL_KERNELS, KernelUnit, MISTRAL5_KERNELS, MUSE_GLIMMER_KERNELS,
+    canonical_bundle_spec_for_arch_spec, canonical_bundle_spec_for_generic_decoder,
+    canonical_programs_for_bundle, emit_canonical_cuda_bundle, emit_canonical_metal_bundle,
+    emit_mistral5_metal_source, emit_muse_glimmer_metal_source, plan_units,
+    plan_units_for_arch_spec, synthesize_arch_spec_programs, synthesize_generic_dense_programs,
 };
 pub use emit::{
     EmittedUnit, MetalAotBundle, build_metal_aot, compile_metal_library, compile_vulkan_spirv,
     emit_qwen4_cuda_bindings, emit_rust_host_bindings, emit_sources, emit_sources_with_recipes,
 };
 pub use jit::{CachedKernelArtifact, ENV_KERNEL_CACHE, JitBuildReport, KernelJitCache};
+pub use laminar_core::dsl::{
+    CANONICAL_CORE_KERNEL_NAMES, CanonicalAttentionKind, CanonicalBundleSpec, CanonicalKvPrecision,
+    CanonicalMoeKind, CanonicalWeightPrecision, emit_canonical_decoder_cuda_source,
+    emit_canonical_decoder_metal_source, select_canonical_decoder_programs,
+};
 pub use nvrtc::{CudaJitCompiler, ENV_JIT_COMPILER, ENV_NVRTC_PATH, nvrtc_version};
 pub use profile::{
     ENV_KERNEL_PROFILE, GenericDenseProfile, Inkling2Profile, Mistral5Profile, ModelKernelProfile,
@@ -231,5 +238,114 @@ mod tests {
                 .unwrap();
         assert_eq!(llama_units.len(), 1);
         assert_eq!(llama_units[0].stem(), "siphon_llama");
+    }
+
+    #[test]
+    fn canonical_bundle_for_dense_models_excludes_dflash_and_moe() {
+        let configs = [
+            (
+                "llama3",
+                r#"{
+                    "model_type": "llama",
+                    "hidden_size": 4096,
+                    "intermediate_size": 14336,
+                    "num_hidden_layers": 32,
+                    "num_attention_heads": 32,
+                    "num_key_value_heads": 8,
+                    "vocab_size": 128256,
+                    "rms_norm_eps": 1e-5,
+                    "rope_theta": 500000.0
+                }"#,
+            ),
+            (
+                "gemma3",
+                r#"{
+                    "model_type": "gemma3_text",
+                    "hidden_size": 2560,
+                    "intermediate_size": 10240,
+                    "num_hidden_layers": 34,
+                    "num_attention_heads": 8,
+                    "num_key_value_heads": 4,
+                    "head_dim": 256,
+                    "vocab_size": 262208,
+                    "sliding_window": 1024,
+                    "sliding_window_pattern": 6
+                }"#,
+            ),
+            (
+                "qwen3",
+                r#"{
+                    "model_type": "qwen3",
+                    "hidden_size": 4096,
+                    "intermediate_size": 12288,
+                    "num_hidden_layers": 36,
+                    "num_attention_heads": 32,
+                    "num_key_value_heads": 8,
+                    "head_dim": 128,
+                    "vocab_size": 151936
+                }"#,
+            ),
+        ];
+
+        for (label, json) in configs {
+            let spec = siphon::DecoderArchSpec::from_hf_config_str(json)
+                .unwrap_or_else(|e| panic!("parse {label}: {e}"));
+
+            // BF16 dense bundle: exactly 9 canonical kernels, zero NVFP4/DFlash/MoE.
+            let bf16_bundle = canonical_bundle_spec_for_generic_decoder(&spec, false, true);
+            let bf16_names = bf16_bundle.selected_kernel_names();
+            assert_eq!(
+                bf16_names.len(),
+                9,
+                "{label} BF16 bundle expected 9 kernels, got {bf16_names:?}"
+            );
+            assert!(bf16_names.contains(&"laminar_rmsnorm_bf16"));
+            assert!(bf16_names.contains(&"laminar_gemm_bf16"));
+            assert!(bf16_names.contains(&"laminar_gqa_attn_bf16"));
+            assert!(
+                bf16_names
+                    .iter()
+                    .all(|n| !n.contains("dflash") && !n.contains("moe") && !n.contains("nvfp4")),
+                "{label} BF16 bundle leaked unused kernels: {bf16_names:?}"
+            );
+
+            // NVFP4 W4A16 dense bundle: 17 canonical kernels, zero DFlash/MoE/W4A4/W4A8.
+            let nvfp4_bundle = canonical_bundle_spec_for_generic_decoder(&spec, true, false);
+            let nvfp4_names = nvfp4_bundle.selected_kernel_names();
+            assert_eq!(
+                nvfp4_names.len(),
+                17,
+                "{label} NVFP4 bundle expected 17 kernels, got {nvfp4_names:?}"
+            );
+            assert!(nvfp4_names.contains(&"laminar_gemv_nvfp4_bf16"));
+            assert!(nvfp4_names.contains(&"laminar_lm_head_nvfp4_f32"));
+            assert!(
+                nvfp4_names.iter().all(|n| !n.contains("dflash")
+                    && !n.contains("moe")
+                    && !n.contains("w4a4")
+                    && !n.contains("w4a8")),
+                "{label} NVFP4 bundle leaked unused kernels: {nvfp4_names:?}"
+            );
+
+            // Emit both CUDA (sm_120a) and Metal (MSL) sources and verify symbols.
+            let cuda_src = emit_canonical_cuda_bundle(
+                &bf16_bundle,
+                EngineTarget::cuda("sm_120a", true, false).to_laminar_arch(),
+            )
+            .expect("emit canonical CUDA");
+            let metal_src = emit_canonical_metal_bundle(&bf16_bundle).expect("emit canonical MSL");
+            for &name in &bf16_names {
+                assert!(
+                    cuda_src.contains(&format!("void {name}(")),
+                    "{label} CUDA missing `{name}`"
+                );
+                assert!(
+                    metal_src.contains(&format!("kernel void {name}(")),
+                    "{label} Metal missing `{name}`"
+                );
+            }
+            assert!(!cuda_src.contains("dflash") && !cuda_src.contains("moe_router"));
+            assert!(!metal_src.contains("dflash") && !metal_src.contains("moe_router"));
+        }
     }
 }

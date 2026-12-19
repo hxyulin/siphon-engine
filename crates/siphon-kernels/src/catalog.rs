@@ -11,11 +11,14 @@
 
 use anyhow::{Context as _, ensure};
 use laminar_core::dsl::{
-    EpilogueOp, KernelBuilder, KernelProgram, MISTRAL5_KERNEL_NAMES, MUSE_GLIMMER_KERNEL_NAMES,
-    QuantEncoding, STDLIB_CUDA_MODULES, TargetArch, embedded_program, emit_metal_bundle,
-    mistral5_suite_programs, muse_glimmer_suite_programs,
+    CANONICAL_CORE_KERNEL_NAMES, CanonicalAttentionKind, CanonicalBundleSpec, CanonicalKvPrecision,
+    CanonicalMoeKind, CanonicalWeightPrecision, EpilogueOp, KernelBuilder, KernelProgram,
+    MISTRAL5_KERNEL_NAMES, MUSE_GLIMMER_KERNEL_NAMES, QuantEncoding, STDLIB_CUDA_MODULES,
+    TargetArch, embedded_program, emit_canonical_decoder_cuda_source,
+    emit_canonical_decoder_metal_source, emit_metal_bundle, mistral5_suite_programs,
+    muse_glimmer_suite_programs, select_canonical_decoder_programs,
 };
-use siphon::{DecoderArchSpec, KvCacheEncSpec, MixerSpec};
+use siphon::{DecoderArchSpec, FfnSpec, KvCacheEncSpec, MixerSpec, MoeActivation, SpeculatorSpec};
 
 use crate::{
     profile::{GenericDenseProfile, Inkling2Profile, ModelKernelProfile, Qwen4ExpertKind},
@@ -443,6 +446,133 @@ pub fn emit_muse_glimmer_metal_source() -> anyhow::Result<String> {
     let programs = muse_glimmer_suite_programs();
     emit_metal_bundle(&programs).context("emitting Muse Glimmer MSL bundle from laminar-core")
 }
+
+/// Derives a minimal [`CanonicalBundleSpec`] directly from a [`DecoderArchSpec`] plus explicit
+/// weight precision families, optional KV precision override, and attention dispatch modes.
+///
+/// Ensures dense decoder checkpoints (Llama 3, Gemma 3, Qwen 3, Mistral) emit ONLY the exact
+/// `laminar_*` norms, linear projections, and GQA attention kernels they actually execute —
+/// zero unused DFlash-2 or MoE shaders.
+#[must_use]
+pub fn canonical_bundle_spec_for_arch_spec(
+    spec: &DecoderArchSpec,
+    weight_precisions: Vec<CanonicalWeightPrecision>,
+    kv_precision_override: Option<CanonicalKvPrecision>,
+    attention_modes: Vec<CanonicalAttentionKind>,
+) -> CanonicalBundleSpec {
+    let kv_precision = kv_precision_override.unwrap_or_else(|| {
+        let mut has_bf16 = false;
+        let mut has_nvfp4 = false;
+        for layer in &spec.layers {
+            if let MixerSpec::GqaAttn { kv_enc, .. } | MixerSpec::SparseAttn { kv_enc, .. } =
+                layer.mixer
+            {
+                match kv_enc {
+                    KvCacheEncSpec::Nvfp4 => has_nvfp4 = true,
+                    KvCacheEncSpec::Bf16 | KvCacheEncSpec::Fp8E4m3 => has_bf16 = true,
+                }
+            }
+        }
+        match (has_bf16, has_nvfp4) {
+            (true, true) => CanonicalKvPrecision::HybridBf16Nvfp4,
+            (false, true) => CanonicalKvPrecision::Nvfp4,
+            _ => CanonicalKvPrecision::Bf16,
+        }
+    });
+
+    let has_nvfp4_weights = weight_precisions.iter().any(|p| {
+        matches!(
+            p,
+            CanonicalWeightPrecision::Nvfp4W4A16
+                | CanonicalWeightPrecision::Nvfp4W4A4
+                | CanonicalWeightPrecision::Nvfp4W4A8
+        )
+    });
+    let moe = spec
+        .layers
+        .iter()
+        .find_map(|layer| match &layer.ffn {
+            Some(FfnSpec::Moe { activation, .. }) => Some(match activation {
+                MoeActivation::ClampedRelu2 { .. } => CanonicalMoeKind::SigmoidBiasMxfp4,
+                MoeActivation::SwiGlu | MoeActivation::SoftcappedSwiGlu { .. } => {
+                    if has_nvfp4_weights {
+                        CanonicalMoeKind::SoftmaxNvfp4SwiGlu
+                    } else {
+                        CanonicalMoeKind::SoftmaxBf16SwiGlu
+                    }
+                }
+            }),
+            _ => None,
+        })
+        .unwrap_or(CanonicalMoeKind::None);
+
+    let include_dflash = matches!(spec.speculator, SpeculatorSpec::DFlash2 { .. });
+
+    CanonicalBundleSpec {
+        weight_precisions,
+        kv_precision,
+        attention_modes,
+        moe,
+        include_dflash,
+        include_nvfp4_embed: false,
+    }
+}
+
+/// Derives the minimal [`CanonicalBundleSpec`] needed by `siphon-runtime`'s
+/// `GenericDecoderEngine` (BF16 KV cache, single-slot GQA dispatch, exact detected weight
+/// precision families, zero unused MoE/DFlash-2 kernels for dense models).
+#[must_use]
+pub fn canonical_bundle_spec_for_generic_decoder(
+    spec: &DecoderArchSpec,
+    has_nvfp4: bool,
+    has_bf16: bool,
+) -> CanonicalBundleSpec {
+    let mut weight_precisions = Vec::with_capacity(2);
+    if has_nvfp4 {
+        weight_precisions.push(CanonicalWeightPrecision::Nvfp4W4A16);
+    }
+    if has_bf16 || !has_nvfp4 {
+        weight_precisions.push(CanonicalWeightPrecision::Bf16);
+    }
+    canonical_bundle_spec_for_arch_spec(
+        spec,
+        weight_precisions,
+        Some(CanonicalKvPrecision::Bf16),
+        vec![CanonicalAttentionKind::GqaSingleSlot],
+    )
+}
+
+/// Re-exports of Laminar's canonical cross-model kernel bundle types and emitters.
+pub use laminar_core::dsl::{
+    CANONICAL_CORE_KERNEL_NAMES as CANONICAL_DECODER_KERNEL_NAMES,
+    CanonicalAttentionKind as DecoderAttentionKind, CanonicalBundleSpec as DecoderBundleSpec,
+    CanonicalKvPrecision as DecoderKvPrecision, CanonicalMoeKind as DecoderMoeKind,
+    CanonicalWeightPrecision as DecoderWeightPrecision,
+};
+
+/// Emits a minimal canonical CUDA decoder bundle for `spec` targeting `arch`.
+pub fn emit_canonical_cuda_bundle(
+    spec: &CanonicalBundleSpec,
+    arch: TargetArch,
+) -> anyhow::Result<String> {
+    emit_canonical_decoder_cuda_source(spec, arch)
+        .context("emitting canonical decoder CUDA bundle from laminar-core")
+}
+
+/// Emits a minimal canonical Apple Silicon Metal (MSL) decoder bundle for `spec`.
+pub fn emit_canonical_metal_bundle(spec: &CanonicalBundleSpec) -> anyhow::Result<String> {
+    emit_canonical_decoder_metal_source(spec)
+        .context("emitting canonical decoder Metal bundle from laminar-core")
+}
+
+/// Selects the ordered canonical [`KernelProgram`]s matching `spec`.
+#[must_use]
+pub fn canonical_programs_for_bundle(spec: &CanonicalBundleSpec) -> Vec<KernelProgram> {
+    select_canonical_decoder_programs(spec)
+}
+
+/// Canonical kernel symbol names from Laminar `stdlib/core_ops.lam`.
+pub const CANONICAL_KERNELS: &[&str] = CANONICAL_CORE_KERNEL_NAMES;
 
 /// One logical compilation unit planned for a backend target.
 #[derive(Clone, Debug)]

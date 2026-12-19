@@ -18,7 +18,6 @@ use std::sync::Arc;
 use anyhow::{Context as _, ensure};
 use cudarc::driver::{CudaSlice, CudaStream};
 use half::bf16;
-use safetensors::Dtype;
 use siphon::Checkpoint;
 use siphon::memory::{
     VISION_DIM, VISION_LAYERS, VISION_MLP, VISION_OUT, VISION_PATCH_VALUES, VISION_POSITIONS,
@@ -28,6 +27,7 @@ pub use siphon::{VisionFormat, vision::PreparedImage};
 
 use crate::{
     Gpu,
+    nvfp4_host::parse_bf16_bytes,
     ops::{
         linear::{Gemm, Linear},
         vision::{DIM, EmbedWeights, HEAD_DIM, HEADS, POS_GRID, Residual, Vision},
@@ -102,24 +102,8 @@ struct Loader<'a> {
 impl Loader<'_> {
     fn bf16(&self, name: &str, shape: &[usize]) -> anyhow::Result<CudaSlice<bf16>> {
         let name = format!("model.visual.{name}");
-        let entry = self
-            .checkpoint
-            .get(&name)
-            .with_context(|| format!("{name} missing from the checkpoint"))?;
-        ensure!(
-            entry.shape == shape,
-            "{name} has shape {:?}, expected {shape:?}",
-            entry.shape
-        );
-        ensure!(
-            entry.dtype == Dtype::BF16,
-            "{name} is {:?}, expected BF16",
-            entry.dtype
-        );
-        let values: Vec<bf16> = self
-            .checkpoint
-            .bytes(entry)
-            .as_chunks()
+        let values: Vec<bf16> = parse_bf16_bytes(self.checkpoint, &name, shape)?
+            .as_chunks::<2>()
             .0
             .iter()
             .map(|b| bf16::from_le_bytes(*b))

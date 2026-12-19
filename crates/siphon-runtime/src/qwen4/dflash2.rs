@@ -20,14 +20,15 @@ use std::{collections::HashSet, path::Path, sync::Arc};
 use anyhow::{Context as _, ensure};
 use cudarc::driver::{CudaSlice, CudaStream, CudaView, DevicePtr};
 use half::bf16;
-use safetensors::Dtype;
 use serde_json::Value;
 use siphon::{Checkpoint, Qwen4Config};
 
 use crate::{
     Gpu,
+    dflash2_generic::Dflash2Spec,
     draft::rope_inv_freq_theta,
     gpu::{GraphCache, HostMapped, capture_graph},
+    nvfp4_host::parse_bf16_bytes,
     ops::{
         draft::{
             CONTROL, DEFAULT_DRAFT_TEMP_SCALE, DraftKernels, RACE_WORDS, TOP_K, TopkScratch,
@@ -449,28 +450,13 @@ struct DflashLoader<'a> {
 
 impl DflashLoader<'_> {
     fn bf16_host(&self, name: &str, expected_shape: &[usize]) -> anyhow::Result<Vec<bf16>> {
-        let entry = self
-            .checkpoint
-            .get(name)
-            .with_context(|| format!("{name} missing from DFlash 2 checkpoint"))?;
-        ensure!(
-            entry.dtype == Dtype::BF16,
-            "{name} has dtype {:?}, expected BF16",
-            entry.dtype
-        );
-        ensure!(
-            entry.shape == expected_shape,
-            "{name} has shape {:?}, expected {expected_shape:?}",
-            entry.shape
-        );
-        let bytes = self.checkpoint.bytes(entry);
-        let vals: Vec<bf16> = bytes
+        let bytes = parse_bf16_bytes(self.checkpoint, name, expected_shape)?;
+        Ok(bytes
             .as_chunks::<2>()
             .0
             .iter()
             .map(|&c| bf16::from_le_bytes(c))
-            .collect();
-        Ok(vals)
+            .collect())
     }
 
     fn bf16(&self, name: &str, expected_shape: &[usize]) -> anyhow::Result<CudaSlice<bf16>> {
@@ -1040,6 +1026,12 @@ impl Qwen4Dflash2Weights {
     #[must_use]
     pub const fn ring_slots(&self) -> usize {
         self.sliding_window + DFLASH2_BLOCK
+    }
+
+    /// Model-agnostic [`Dflash2Spec`] geometry for this drafter.
+    #[must_use]
+    pub const fn dflash2_spec(&self) -> Dflash2Spec {
+        Dflash2Spec::new(DFLASH2_BLOCK, DFLASH2_SELECTOR_TOP_K)
     }
 }
 
@@ -1818,6 +1810,180 @@ impl Qwen4Dflash2Runtime {
 
     #[expect(
         clippy::too_many_arguments,
+        reason = "shared dynamic input convolution (projection + side-0 conv) used by both DFlash 2 and DMTP"
+    )]
+    fn run_conv_input(
+        stream: &Arc<CudaStream>,
+        linear: &DenseLinear,
+        ops: &Qwen4Ops,
+        fp8_scratch: &mut Fp8Rows,
+        conv: &Qwen4Dflash2ConvWeights,
+        x: &CudaSlice<bf16>,
+        coef: &mut CudaSlice<bf16>,
+        out: &mut CudaSlice<bf16>,
+        h: usize,
+    ) -> anyhow::Result<()> {
+        {
+            let x_in = x.slice(..);
+            let mut coef_out = coef.slice_mut(..);
+            linear.run(
+                stream,
+                ops,
+                &mut [DenseProj::new(
+                    &conv.kernel_projection,
+                    &x_in,
+                    &mut coef_out,
+                )],
+                DFLASH2_BLOCK,
+                fp8_scratch,
+            )?;
+        }
+        ops.dflash2_conv(
+            stream,
+            x,
+            coef,
+            0,
+            &conv.base_kernel,
+            out,
+            DFLASH2_BLOCK,
+            h,
+            DFLASH2_CONV_GROUP,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared SwiGLU MLP body (gate+up -> swiglu -> down) used by both DFlash 2 and DMTP"
+    )]
+    fn run_mlp_body(
+        stream: &Arc<CudaStream>,
+        linear: &DenseLinear,
+        ops: &Qwen4Ops,
+        fp8_scratch: &mut Fp8Rows,
+        lw: &Qwen4Dflash2LayerWeights,
+        conv_in: &CudaSlice<bf16>,
+        gate: &mut CudaSlice<bf16>,
+        up: &mut CudaSlice<bf16>,
+        act: &mut CudaSlice<bf16>,
+        mlp: &mut CudaSlice<bf16>,
+        inter: usize,
+    ) -> anyhow::Result<()> {
+        {
+            let x_in = conv_in.slice(..);
+            let mut gate_out = gate.slice_mut(..);
+            let mut up_out = up.slice_mut(..);
+            linear.run(
+                stream,
+                ops,
+                &mut [
+                    DenseProj::new(&lw.gate_proj, &x_in, &mut gate_out),
+                    DenseProj::new(&lw.up_proj, &x_in, &mut up_out),
+                ],
+                DFLASH2_BLOCK,
+                fp8_scratch,
+            )?;
+        }
+        ops.swiglu(stream, gate, up, act, DFLASH2_BLOCK * inter)?;
+        let x_in = act.slice(..);
+        let mut mlp_out = mlp.slice_mut(..);
+        linear.run(
+            stream,
+            ops,
+            &mut [DenseProj::new(&lw.down_proj, &x_in, &mut mlp_out)],
+            DFLASH2_BLOCK,
+            fp8_scratch,
+        )
+    }
+
+    fn run_selector_tail(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        linear: &DenseLinear,
+        ops: &Qwen4Ops,
+        fp8_scratch: &mut Fp8Rows,
+        lm_head: &Qwen4DenseMatrix,
+        steps: usize,
+    ) -> anyhow::Result<()> {
+        let w = &self.weights;
+        let h = w.hidden_size;
+        let vocab = w.vocab_size;
+        let y_draft = self.y.slice(h..(steps + 1) * h);
+        let (active_head, head_cols) = match &self.compact_head {
+            Some(ch) => (&ch.head, ch.cap),
+            None => (lm_head, vocab),
+        };
+        {
+            let mut logits_out = self.draft_logits.slice_mut(..steps * head_cols);
+            let mut hp_out = self.hp.slice_mut(..steps * DFLASH2_SELECTOR_RANK);
+            let same_format = active_head.is_fp8() == w.selector_hidden_proj.is_fp8()
+                && active_head.is_nvfp4() == w.selector_hidden_proj.is_nvfp4();
+            if same_format {
+                linear.run(
+                    stream,
+                    ops,
+                    &mut [
+                        DenseProj::new(active_head, &y_draft, &mut logits_out),
+                        DenseProj::new(&w.selector_hidden_proj, &y_draft, &mut hp_out),
+                    ],
+                    steps,
+                    fp8_scratch,
+                )?;
+            } else {
+                linear.run(
+                    stream,
+                    ops,
+                    &mut [DenseProj::new(active_head, &y_draft, &mut logits_out)],
+                    steps,
+                    fp8_scratch,
+                )?;
+                linear.run(
+                    stream,
+                    ops,
+                    &mut [DenseProj::new(
+                        &w.selector_hidden_proj,
+                        &y_draft,
+                        &mut hp_out,
+                    )],
+                    steps,
+                    fp8_scratch,
+                )?;
+            }
+        }
+        let (topk_count, topk_map) = match &self.compact_head {
+            Some(ch) => (Some(&ch.count_dev), Some(&ch.map_dev)),
+            None => (None, None),
+        };
+        self.draft_kernels.topk(
+            stream,
+            &self.draft_logits.slice(..steps * head_cols),
+            steps,
+            head_cols,
+            head_cols,
+            topk_count,
+            topk_map,
+            &mut self.topk_scratch,
+            &mut self.unary,
+            &mut self.cand,
+        )?;
+        self.draft_kernels.select(
+            stream,
+            &self.cand,
+            &self.unary,
+            &self.hp,
+            w.selector_predecessor.slice(),
+            w.selector_successor.slice(),
+            &self.select_control,
+            steps,
+            0.0,
+            &mut self.draft_ids,
+            &mut self.confidence,
+            None,
+            &self.select_race,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
         clippy::too_many_lines,
         reason = "keeps full 5-layer HC DMTP block + selector graph capture order explicit"
     )]
@@ -1918,31 +2084,16 @@ impl Qwen4Dflash2Runtime {
             )?;
 
             // Attention input conv (side 0)
-            {
-                let x_in = self.h.slice(..);
-                let mut coef_out = self.conv_coef_attn.slice_mut(..);
-                linear.run(
-                    stream,
-                    ops,
-                    &mut [DenseProj::new(
-                        &lw.attention_conv.kernel_projection,
-                        &x_in,
-                        &mut coef_out,
-                    )],
-                    DFLASH2_BLOCK,
-                    fp8_scratch,
-                )?;
-            }
-            ops.dflash2_conv(
+            Self::run_conv_input(
                 stream,
+                linear,
+                ops,
+                fp8_scratch,
+                &lw.attention_conv,
                 &self.h,
-                &self.conv_coef_attn,
-                0,
-                &lw.attention_conv.base_kernel,
+                &mut self.conv_coef_attn,
                 &mut self.conv_in,
-                DFLASH2_BLOCK,
                 h,
-                DFLASH2_CONV_GROUP,
             )?;
 
             // Q, K, V, and output_gate projections (batched in one LinearRows launch!)
@@ -2067,67 +2218,32 @@ impl Qwen4Dflash2Runtime {
                 eps,
                 true,
             )?;
-            {
-                let x_in = self.h.slice(..);
-                let mut coef_out = self.conv_coef_mlp.slice_mut(..);
-                linear.run(
-                    stream,
-                    ops,
-                    &mut [DenseProj::new(
-                        &lw.mlp_conv.kernel_projection,
-                        &x_in,
-                        &mut coef_out,
-                    )],
-                    DFLASH2_BLOCK,
-                    fp8_scratch,
-                )?;
-            }
-            ops.dflash2_conv(
+            Self::run_conv_input(
                 stream,
+                linear,
+                ops,
+                fp8_scratch,
+                &lw.mlp_conv,
                 &self.h,
-                &self.conv_coef_mlp,
-                0,
-                &lw.mlp_conv.base_kernel,
+                &mut self.conv_coef_mlp,
                 &mut self.conv_in,
-                DFLASH2_BLOCK,
                 h,
-                DFLASH2_CONV_GROUP,
             )?;
 
             // MLP gate + up -> SwiGLU -> down -> output conv (side 1) + optional clamp
-            {
-                let x_in = self.conv_in.slice(..);
-                let mut gate_out = self.gate.slice_mut(..);
-                let mut up_out = self.up.slice_mut(..);
-                linear.run(
-                    stream,
-                    ops,
-                    &mut [
-                        DenseProj::new(&lw.gate_proj, &x_in, &mut gate_out),
-                        DenseProj::new(&lw.up_proj, &x_in, &mut up_out),
-                    ],
-                    DFLASH2_BLOCK,
-                    fp8_scratch,
-                )?;
-            }
-            ops.swiglu(
+            Self::run_mlp_body(
                 stream,
-                &self.gate,
-                &self.up,
+                linear,
+                ops,
+                fp8_scratch,
+                lw,
+                &self.conv_in,
+                &mut self.gate,
+                &mut self.up,
                 &mut self.act,
-                DFLASH2_BLOCK * inter,
+                &mut self.mlp,
+                inter,
             )?;
-            {
-                let x_in = self.act.slice(..);
-                let mut mlp_out = self.mlp.slice_mut(..);
-                linear.run(
-                    stream,
-                    ops,
-                    &mut [DenseProj::new(&lw.down_proj, &x_in, &mut mlp_out)],
-                    DFLASH2_BLOCK,
-                    fp8_scratch,
-                )?;
-            }
             ops.dflash2_conv_clamped(
                 stream,
                 &self.mlp,
@@ -2192,80 +2308,7 @@ impl Qwen4Dflash2Runtime {
         )?;
 
         // 5. Target LM head (or compact draft head) + selector on scored rows `1..=tail_steps`.
-        let y_draft = self.y.slice(h..(tail_steps + 1) * h);
-        let (active_head, head_cols) = match &self.compact_head {
-            Some(ch) => (&ch.head, ch.cap),
-            None => (lm_head, vocab),
-        };
-        {
-            let mut logits_out = self.draft_logits.slice_mut(..tail_steps * head_cols);
-            let mut hp_out = self.hp.slice_mut(..tail_steps * DFLASH2_SELECTOR_RANK);
-            let same_format = active_head.is_fp8() == w.selector_hidden_proj.is_fp8()
-                && active_head.is_nvfp4() == w.selector_hidden_proj.is_nvfp4();
-            if same_format {
-                linear.run(
-                    stream,
-                    ops,
-                    &mut [
-                        DenseProj::new(active_head, &y_draft, &mut logits_out),
-                        DenseProj::new(&w.selector_hidden_proj, &y_draft, &mut hp_out),
-                    ],
-                    tail_steps,
-                    fp8_scratch,
-                )?;
-            } else {
-                linear.run(
-                    stream,
-                    ops,
-                    &mut [DenseProj::new(active_head, &y_draft, &mut logits_out)],
-                    tail_steps,
-                    fp8_scratch,
-                )?;
-                linear.run(
-                    stream,
-                    ops,
-                    &mut [DenseProj::new(
-                        &w.selector_hidden_proj,
-                        &y_draft,
-                        &mut hp_out,
-                    )],
-                    tail_steps,
-                    fp8_scratch,
-                )?;
-            }
-        }
-        let (topk_count, topk_map) = match &self.compact_head {
-            Some(ch) => (Some(&ch.count_dev), Some(&ch.map_dev)),
-            None => (None, None),
-        };
-        self.draft_kernels.topk(
-            stream,
-            &self.draft_logits.slice(..tail_steps * head_cols),
-            tail_steps,
-            head_cols,
-            head_cols,
-            topk_count,
-            topk_map,
-            &mut self.topk_scratch,
-            &mut self.unary,
-            &mut self.cand,
-        )?;
-        self.draft_kernels.select(
-            stream,
-            &self.cand,
-            &self.unary,
-            &self.hp,
-            w.selector_predecessor.slice(),
-            w.selector_successor.slice(),
-            &self.select_control,
-            tail_steps,
-            0.0,
-            &mut self.draft_ids,
-            &mut self.confidence,
-            None,
-            &self.select_race,
-        )?;
-        Ok(())
+        self.run_selector_tail(stream, linear, ops, fp8_scratch, lm_head, tail_steps)
     }
 
     #[expect(
@@ -2341,31 +2384,16 @@ impl Qwen4Dflash2Runtime {
             let lw = &w.layers[l];
 
             // Attention input conv (side 0)
-            {
-                let x_in = self.h.slice(..);
-                let mut coef_out = self.conv_coef_attn.slice_mut(..);
-                linear.run(
-                    stream,
-                    ops,
-                    &mut [DenseProj::new(
-                        &lw.attention_conv.kernel_projection,
-                        &x_in,
-                        &mut coef_out,
-                    )],
-                    DFLASH2_BLOCK,
-                    fp8_scratch,
-                )?;
-            }
-            ops.dflash2_conv(
+            Self::run_conv_input(
                 stream,
+                linear,
+                ops,
+                fp8_scratch,
+                &lw.attention_conv,
                 &self.h,
-                &self.conv_coef_attn,
-                0,
-                &lw.attention_conv.base_kernel,
+                &mut self.conv_coef_attn,
                 &mut self.conv_in,
-                DFLASH2_BLOCK,
                 h,
-                DFLASH2_CONV_GROUP,
             )?;
 
             // Q, K, V projections (batched into 1 LinearRows launch for both BF16 and FP8)
@@ -2452,68 +2480,31 @@ impl Qwen4Dflash2Runtime {
                 eps,
             )?;
 
-            // MLP input conv (side 0)
-            {
-                let x_in = self.h.slice(..);
-                let mut coef_out = self.conv_coef_mlp.slice_mut(..);
-                linear.run(
-                    stream,
-                    ops,
-                    &mut [DenseProj::new(
-                        &lw.mlp_conv.kernel_projection,
-                        &x_in,
-                        &mut coef_out,
-                    )],
-                    DFLASH2_BLOCK,
-                    fp8_scratch,
-                )?;
-            }
-            ops.dflash2_conv(
+            // MLP input conv (side 0) + SwiGLU MLP body
+            Self::run_conv_input(
                 stream,
+                linear,
+                ops,
+                fp8_scratch,
+                &lw.mlp_conv,
                 &self.h,
-                &self.conv_coef_mlp,
-                0,
-                &lw.mlp_conv.base_kernel,
+                &mut self.conv_coef_mlp,
                 &mut self.conv_in,
-                DFLASH2_BLOCK,
                 h,
-                DFLASH2_CONV_GROUP,
             )?;
-
-            // MLP gate + up (batched into 1 LinearRows launch for both BF16 and FP8)
-            {
-                let x_in = self.conv_in.slice(..);
-                let mut gate_out = self.gate.slice_mut(..);
-                let mut up_out = self.up.slice_mut(..);
-                linear.run(
-                    stream,
-                    ops,
-                    &mut [
-                        DenseProj::new(&lw.gate_proj, &x_in, &mut gate_out),
-                        DenseProj::new(&lw.up_proj, &x_in, &mut up_out),
-                    ],
-                    DFLASH2_BLOCK,
-                    fp8_scratch,
-                )?;
-            }
-            ops.swiglu(
+            Self::run_mlp_body(
                 stream,
-                &self.gate,
-                &self.up,
+                linear,
+                ops,
+                fp8_scratch,
+                lw,
+                &self.conv_in,
+                &mut self.gate,
+                &mut self.up,
                 &mut self.act,
-                DFLASH2_BLOCK * inter,
+                &mut self.mlp,
+                inter,
             )?;
-            {
-                let x_in = self.act.slice(..);
-                let mut mlp_out = self.mlp.slice_mut(..);
-                linear.run(
-                    stream,
-                    ops,
-                    &mut [DenseProj::new(&lw.down_proj, &x_in, &mut mlp_out)],
-                    DFLASH2_BLOCK,
-                    fp8_scratch,
-                )?;
-            }
         }
 
         // 3. Final layer MLP output conv (side 1) + residual add + final norm -> `y`.
@@ -2531,84 +2522,7 @@ impl Qwen4Dflash2Runtime {
             eps,
         )?;
 
-        // 4. Target LM head (or L2-resident compact 32K + supplement draft head) + selector
-        // hidden projection on block rows `1..1 + steps`.
-        // Batch both when they share format (both BF16 or both FP8) to read `y_draft` once.
-        let y_draft = self.y.slice(h..(steps + 1) * h);
-        let (active_head, head_cols) = match &self.compact_head {
-            Some(ch) => (&ch.head, ch.cap),
-            None => (lm_head, vocab),
-        };
-        {
-            let mut logits_out = self.draft_logits.slice_mut(..steps * head_cols);
-            let mut hp_out = self.hp.slice_mut(..steps * DFLASH2_SELECTOR_RANK);
-            let same_format = active_head.is_fp8() == w.selector_hidden_proj.is_fp8()
-                && active_head.is_nvfp4() == w.selector_hidden_proj.is_nvfp4();
-            if same_format {
-                linear.run(
-                    stream,
-                    ops,
-                    &mut [
-                        DenseProj::new(active_head, &y_draft, &mut logits_out),
-                        DenseProj::new(&w.selector_hidden_proj, &y_draft, &mut hp_out),
-                    ],
-                    steps,
-                    fp8_scratch,
-                )?;
-            } else {
-                linear.run(
-                    stream,
-                    ops,
-                    &mut [DenseProj::new(active_head, &y_draft, &mut logits_out)],
-                    steps,
-                    fp8_scratch,
-                )?;
-                linear.run(
-                    stream,
-                    ops,
-                    &mut [DenseProj::new(
-                        &w.selector_hidden_proj,
-                        &y_draft,
-                        &mut hp_out,
-                    )],
-                    steps,
-                    fp8_scratch,
-                )?;
-            }
-        }
-        let (topk_count, topk_map) = match &self.compact_head {
-            Some(ch) => (Some(&ch.count_dev), Some(&ch.map_dev)),
-            None => (None, None),
-        };
-        self.draft_kernels.topk(
-            stream,
-            &self.draft_logits.slice(..steps * head_cols),
-            steps,
-            head_cols,
-            head_cols,
-            topk_count,
-            topk_map,
-            &mut self.topk_scratch,
-            &mut self.unary,
-            &mut self.cand,
-        )?;
-
-        // 5. Selector greedy/coupled walk (`softcap = 0.0`).
-        self.draft_kernels.select(
-            stream,
-            &self.cand,
-            &self.unary,
-            &self.hp,
-            w.selector_predecessor.slice(),
-            w.selector_successor.slice(),
-            &self.select_control,
-            steps,
-            0.0,
-            &mut self.draft_ids,
-            &mut self.confidence,
-            None,
-            &self.select_race,
-        )?;
-        Ok(())
+        // 4. Target LM head (or L2-resident compact 32K + supplement draft head) + selector.
+        self.run_selector_tail(stream, linear, ops, fp8_scratch, lm_head, steps)
     }
 }

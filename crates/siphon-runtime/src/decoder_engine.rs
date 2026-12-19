@@ -973,6 +973,37 @@ pub(crate) const fn norm_plus_one_flag(kind: NormKind) -> u32 {
     }
 }
 
+/// Scans loaded dense decoder layers and `lm_head` to determine the exact weight precision
+/// families (`(has_nvfp4, has_bf16)`) needed when compiling a minimal canonical Laminar bundle.
+#[must_use]
+pub(crate) fn detect_loaded_weight_precisions<B>(
+    layers: &[crate::linear_weights::GenericLayerWeights<B>],
+    lm_head: &crate::linear_weights::LinearWeight<B>,
+) -> (bool, bool) {
+    use crate::linear_weights::LinearWeight;
+    let mut has_nvfp4 = false;
+    let mut has_bf16 = false;
+    let mut inspect = |w: &LinearWeight<B>| match w {
+        LinearWeight::Nvfp4(_) => has_nvfp4 = true,
+        LinearWeight::Bf16 { .. } => has_bf16 = true,
+        _ => {}
+    };
+    for lw in layers {
+        inspect(&lw.q_proj);
+        inspect(&lw.k_proj);
+        inspect(&lw.v_proj);
+        if let Some(ref gp) = lw.attn_gate_proj {
+            inspect(gp);
+        }
+        inspect(&lw.o_proj);
+        inspect(&lw.mlp_gate);
+        inspect(&lw.mlp_up);
+        inspect(&lw.mlp_down);
+    }
+    inspect(lm_head);
+    (has_nvfp4, has_bf16)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

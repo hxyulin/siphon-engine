@@ -189,6 +189,51 @@ impl KernelJitCache {
         compile_or_fetch_unit(&emitted, target, &obj_dir, &compiler_sig, true)
     }
 
+    /// Emits, compiles, and caches one minimal canonical CUDA decoder bundle for `spec`
+    /// directly via `laminar_core::dsl::emit_canonical_decoder_cuda_source`.
+    ///
+    /// Used by `siphon-runtime`'s `CudaDecoderBackend` so dense models (Llama 3, Gemma 3,
+    /// Qwen 3, Mistral) compile ONLY the exact `laminar_*` kernels they actually launch.
+    pub fn compile_canonical_cuda_bundle(
+        &self,
+        target: &EngineTarget,
+        stem: &str,
+        spec: &laminar_core::dsl::CanonicalBundleSpec,
+    ) -> anyhow::Result<CachedKernelArtifact> {
+        if target.backend() != EngineBackend::Cuda {
+            bail!(
+                "compile_canonical_cuda_bundle requires a CUDA target, got {}",
+                target.backend()
+            );
+        }
+        let target_key = target.cache_key();
+        let target_dir = self.root.join(&target_key);
+        let src_dir = target_dir.join("src").join("canonical");
+        let obj_dir = target_dir.join("obj");
+        fs::create_dir_all(&src_dir)?;
+        fs::create_dir_all(&obj_dir)?;
+
+        let source = laminar_core::dsl::emit_canonical_decoder_cuda_source(
+            spec,
+            target.to_laminar_arch(),
+        )
+        .with_context(|| format!("emitting canonical CUDA bundle `{stem}` for {target_key}"))?;
+        let source_sha256 = sha256_hex(source.as_bytes());
+        let source_bytes = source.len();
+        let short_hash = &source_sha256[..12];
+        let source_path = src_dir.join(format!("{stem}-{short_hash}.cu"));
+        write_if_changed(&source_path, source.as_bytes())?;
+
+        let emitted = EmittedUnit {
+            stem: stem.to_owned(),
+            source_path,
+            source_sha256,
+            source_bytes,
+        };
+        let compiler_sig = detect_compiler_signature(target);
+        compile_or_fetch_unit(&emitted, target, &obj_dir, &compiler_sig, true)
+    }
+
     /// Builds a self-contained, relocatable prebuilt kernel bundle in `bundle_dir` containing
     /// compiled binaries (`.cubin` / `.metallib` / `.spv`) and a relative-path `manifest.json`
     /// with SHA-256 provenance digests.

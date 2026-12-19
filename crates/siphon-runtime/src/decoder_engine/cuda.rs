@@ -6,20 +6,23 @@
 
 use std::{path::Path, sync::Arc, time::Instant};
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context as _, Result, bail, ensure};
 use cudarc::driver::{
-    CudaContext, CudaFunction, CudaModule, CudaSlice, CudaStream, DevicePtr as _, LaunchConfig,
+    CudaFunction, CudaModule, CudaSlice, CudaStream, DevicePtr as _, LaunchConfig,
 };
 use siphon::{DecoderArchSpec, FfnSpec, MixerSpec, PosEncSpec, QkNormSpec, WeightNameScheme};
-use siphon_kernels::{ModelKernelProfile, MuseGlimmerProfile};
+use siphon_kernels::{
+    CanonicalBundleSpec, CanonicalWeightPrecision, KernelJitCache,
+    canonical_bundle_spec_for_generic_decoder,
+};
 
 use crate::{
     decoder_engine::{
         DEFAULT_DECODER_PREFILL_CHUNK, DecoderBackend, DecoderKvMode, GenericDecoderEngine,
         MAX_DECODER_LOGIT_ROWS, apply_rope_and_kv_append_host, bf16_logits_to_f32_host,
-        norm_plus_one_flag, run_gqa_attn_host,
+        detect_loaded_weight_precisions, norm_plus_one_flag, run_gqa_attn_host,
     },
-    gpu::{Cubins, Gpu, KernelArgs},
+    gpu::{Gpu, KernelArgs, load_module},
     kv_pool::SwaPrefixSnapshot,
     linear_weights::{
         DeviceBuffer as _, GenericLayerWeights, LayerKvCache, LinearWeight, Nvfp4Linear,
@@ -32,19 +35,23 @@ use crate::{
 /// Maximum concurrent request slots supported by [`CudaDecoderBackend`].
 pub const MAX_GENERIC_CUDA_BATCH: usize = MAX_DECODER_LOGIT_ROWS;
 
-struct GenericCudaKernels {
-    _module: Arc<CudaModule>,
-    rmsnorm_bf16: CudaFunction,
+struct Nvfp4CudaKernels {
     gemv_nvfp4: CudaFunction,
     gemm_nvfp4: CudaFunction,
     gemm_nvfp4_prefill: CudaFunction,
     gemv_nvfp4_gate_up_swiglu: CudaFunction,
     gemm_nvfp4_gate_up_swiglu: CudaFunction,
     gemm_nvfp4_prefill_gate_up_swiglu: CudaFunction,
-    gemm_bf16: CudaFunction,
     lm_head_nvfp4: CudaFunction,
+}
+
+struct GenericCudaKernels {
+    _module: Arc<CudaModule>,
+    rmsnorm_bf16: CudaFunction,
+    nvfp4: Option<Nvfp4CudaKernels>,
+    gemm_bf16: Option<CudaFunction>,
     qk_norm_rope_kv_bf16: CudaFunction,
-    dflash_qk_norm_rope_kv: CudaFunction,
+    dflash_qk_norm_rope_kv: Option<CudaFunction>,
     gqa_attn_bf16: CudaFunction,
     swiglu_bf16: CudaFunction,
     add_inplace_bf16: CudaFunction,
@@ -52,25 +59,53 @@ struct GenericCudaKernels {
 }
 
 impl GenericCudaKernels {
-    fn load(ctx: &Arc<CudaContext>, modules: &Cubins<'_>) -> Result<Self> {
-        let module = modules.load(ctx, "muse_glimmer", None)?;
-        let f = |name: &str| modules.load_function(ctx, &module, name);
+    fn load(module: Arc<CudaModule>, bundle_spec: &CanonicalBundleSpec) -> Result<Self> {
+        let f = |name: &str| {
+            module
+                .load_function(name)
+                .with_context(|| format!("loading canonical CUDA kernel `{name}`"))
+        };
+        let has_nvfp4 = bundle_spec
+            .weight_precisions
+            .contains(&CanonicalWeightPrecision::Nvfp4W4A16);
+        let has_bf16 = bundle_spec
+            .weight_precisions
+            .contains(&CanonicalWeightPrecision::Bf16);
+        let nvfp4 = if has_nvfp4 {
+            Some(Nvfp4CudaKernels {
+                gemv_nvfp4: f("laminar_gemv_nvfp4_bf16")?,
+                gemm_nvfp4: f("laminar_gemm_nvfp4_bf16")?,
+                gemm_nvfp4_prefill: f("laminar_gemm_nvfp4_prefill_bf16")?,
+                gemv_nvfp4_gate_up_swiglu: f("laminar_gemv_nvfp4_gate_up_swiglu_bf16")?,
+                gemm_nvfp4_gate_up_swiglu: f("laminar_gemm_nvfp4_gate_up_swiglu_bf16")?,
+                gemm_nvfp4_prefill_gate_up_swiglu: f(
+                    "laminar_gemm_nvfp4_prefill_gate_up_swiglu_bf16",
+                )?,
+                lm_head_nvfp4: f("laminar_lm_head_nvfp4_f32")?,
+            })
+        } else {
+            None
+        };
+        let gemm_bf16 = if has_bf16 {
+            Some(f("laminar_gemm_bf16")?)
+        } else {
+            None
+        };
+        let dflash_qk_norm_rope_kv = if bundle_spec.include_dflash {
+            Some(f("laminar_dflash_qk_norm_rope_kv_append")?)
+        } else {
+            None
+        };
         Ok(Self {
-            rmsnorm_bf16: f("mg_rmsnorm_bf16")?,
-            gemv_nvfp4: f("mg_gemv_nvfp4_bf16")?,
-            gemm_nvfp4: f("mg_gemm_nvfp4_bf16")?,
-            gemm_nvfp4_prefill: f("mg_gemm_nvfp4_prefill_bf16")?,
-            gemv_nvfp4_gate_up_swiglu: f("mg_gemv_nvfp4_gate_up_swiglu_bf16")?,
-            gemm_nvfp4_gate_up_swiglu: f("mg_gemm_nvfp4_gate_up_swiglu_bf16")?,
-            gemm_nvfp4_prefill_gate_up_swiglu: f("mg_gemm_nvfp4_prefill_gate_up_swiglu_bf16")?,
-            gemm_bf16: f("mg_gemm_bf16")?,
-            lm_head_nvfp4: f("mg_lm_head_nvfp4_f32")?,
-            qk_norm_rope_kv_bf16: f("mg_qk_norm_rope_kv_append_bf16")?,
-            dflash_qk_norm_rope_kv: f("mg_dflash_qk_norm_rope_kv_append")?,
-            gqa_attn_bf16: f("mg_gqa_attn_bf16")?,
-            swiglu_bf16: f("mg_swiglu_bf16")?,
-            add_inplace_bf16: f("mg_add_inplace_bf16")?,
-            argmax_f32: f("mg_argmax_f32")?,
+            rmsnorm_bf16: f("laminar_rmsnorm_bf16")?,
+            nvfp4,
+            gemm_bf16,
+            qk_norm_rope_kv_bf16: f("laminar_qk_norm_rope_kv_append_bf16")?,
+            dflash_qk_norm_rope_kv,
+            gqa_attn_bf16: f("laminar_gqa_attn_bf16")?,
+            swiglu_bf16: f("laminar_swiglu_bf16")?,
+            add_inplace_bf16: f("laminar_add_inplace_bf16")?,
+            argmax_f32: f("laminar_argmax_f32")?,
             _module: module,
         })
     }
@@ -140,22 +175,6 @@ impl CudaDecoderBackend {
         );
 
         let gpu = Gpu::new(0)?;
-        let first_inter = spec
-            .layers
-            .iter()
-            .find_map(|l| match l.ffn {
-                Some(FfnSpec::DenseSwiGlu { intermediate_size }) => Some(intermediate_size),
-                _ => None,
-            })
-            .unwrap_or(spec.hidden * 3);
-        let profile = ModelKernelProfile::MuseGlimmer(MuseGlimmerProfile {
-            hidden_size: spec.hidden,
-            intermediate_size: first_inter,
-            n_layers: spec.layers.len(),
-            rms_norm_eps: spec.final_norm.eps,
-        });
-        let modules = Cubins::for_profile(&profile)?;
-        let kernels = GenericCudaKernels::load(gpu.context(), &modules)?;
         let stream = gpu.stream();
 
         let index = ShardIndex::open(model_dir)?;
@@ -206,6 +225,22 @@ impl CudaDecoderBackend {
         let lm_head = load_weight_matrix(&index, stream, &lm_head_base, spec.vocab, h)?;
         stream.synchronize()?;
 
+        let (has_nvfp4, has_bf16) = detect_loaded_weight_precisions(&layers, &lm_head);
+        let bundle_spec = canonical_bundle_spec_for_generic_decoder(&spec, has_nvfp4, has_bf16);
+        let kernel_count = bundle_spec.selected_kernel_names().len();
+        let target = gpu.arch_caps().to_engine_target();
+        let stem = format!("laminar_decoder_{}", spec.arch_name);
+        let cache = KernelJitCache::default_root();
+        let artifact = cache.compile_canonical_cuda_bundle(&target, &stem, &bundle_spec)?;
+        let cubin_bytes = std::fs::read(&artifact.artifact_path).with_context(|| {
+            format!(
+                "reading canonical CUDA cubin {}",
+                artifact.artifact_path.display()
+            )
+        })?;
+        let module = load_module(gpu.context(), &stem, &cubin_bytes)?;
+        let kernels = GenericCudaKernels::load(module, &bundle_spec)?;
+
         let total_weight_bytes = layers
             .iter()
             .map(GenericLayerWeights::byte_len)
@@ -255,9 +290,10 @@ impl CudaDecoderBackend {
         };
 
         eprintln!(
-            "[generic-cuda] loaded {} ({} layers, {:.2} GiB VRAM weights, {:.1} MiB host embed) in {:.2}s",
+            "[generic-cuda] loaded {} ({} layers, {} canonical laminar_* kernels, {:.2} GiB VRAM weights, {:.1} MiB host embed) in {:.2}s",
             spec.arch_name,
             spec.layers.len(),
+            kernel_count,
             total_weight_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
             embed_tokens.host_byte_len() as f64 / (1024.0 * 1024.0),
             t0.elapsed().as_secs_f64(),
@@ -432,10 +468,11 @@ impl CudaDecoderBackend {
                 } if (partial_rotary_factor - 1.0).abs() < 1e-6
             );
             let use_gpu_qk = head_dim == 128
-                && matches!(
-                    qk_norm,
-                    QkNormSpec::Weightless { .. } | QkNormSpec::RmsNorm { .. }
-                )
+                && match qk_norm {
+                    QkNormSpec::Weightless { .. } => true,
+                    QkNormSpec::RmsNorm { .. } => self.kernels.dflash_qk_norm_rope_kv.is_some(),
+                    _ => false,
+                }
                 && (matches!(pos_enc, PosEncSpec::None) || full_rope);
 
             for &(slot, pos0, global_base, global_limit, row_idx) in &slot_slices {
@@ -485,7 +522,7 @@ impl CudaDecoderBackend {
                                 .arg(use_rope)
                                 .arg(kv_cap as u32)
                                 .arg(u32::from(is_ring));
-                            // SAFETY: matches `mg_qk_norm_rope_kv_append_bf16`.
+                            // SAFETY: matches `laminar_qk_norm_rope_kv_append_bf16`.
                             unsafe {
                                 a.launch(
                                     stream,
@@ -500,6 +537,11 @@ impl CudaDecoderBackend {
                         QkNormSpec::RmsNorm { eps, .. } => {
                             let qnw = lw.q_norm.as_ref().expect("q_norm loaded");
                             let knw = lw.k_norm.as_ref().expect("k_norm loaded");
+                            let func = self
+                                .kernels
+                                .dflash_qk_norm_rope_kv
+                                .as_ref()
+                                .expect("guarded by use_gpu_qk");
                             let mut a = KernelArgs::default();
                             a.arg(self.q_buf.device_ptr(stream).0 + q_off as u64)
                                 .arg(self.k_buf.device_ptr(stream).0 + kv_off as u64)
@@ -518,11 +560,11 @@ impl CudaDecoderBackend {
                                 .arg(kv_cap as u32)
                                 .arg(1u32)
                                 .arg(1u32);
-                            // SAFETY: matches `mg_dflash_qk_norm_rope_kv_append`.
+                            // SAFETY: matches `laminar_dflash_qk_norm_rope_kv_append`.
                             unsafe {
                                 a.launch(
                                     stream,
-                                    &self.kernels.dflash_qk_norm_rope_kv,
+                                    func,
                                     lcfg(
                                         ((n_q + n_kv) as u32, rows_per_slice as u32, 1),
                                         (64, 1, 1),
@@ -757,7 +799,7 @@ impl CudaDecoderBackend {
                     .arg(self.mlp_up_buf.device_ptr(stream).0)
                     .arg(self.mlp_act.device_ptr(stream).0)
                     .arg(n_inter);
-                // SAFETY: matches `mg_swiglu_bf16`.
+                // SAFETY: matches `laminar_swiglu_bf16`.
                 unsafe {
                     sw.launch(
                         stream,
@@ -827,6 +869,11 @@ impl CudaDecoderBackend {
 
             match &self.lm_head {
                 LinearWeight::Nvfp4(lm) => {
+                    let nvfp4 = self
+                        .kernels
+                        .nvfp4
+                        .as_ref()
+                        .context("NVFP4 lm_head requires NVFP4 canonical kernels")?;
                     let (grid_x, grid_y, block_x) = if rows == 1 {
                         ((vocab as u32).div_ceil(8), 1, 128)
                     } else {
@@ -843,11 +890,11 @@ impl CudaDecoderBackend {
                         .arg(rows as u32)
                         .arg(vocab as u32)
                         .arg(h as u32);
-                    // SAFETY: matches `mg_lm_head_nvfp4_f32`.
+                    // SAFETY: matches `laminar_lm_head_nvfp4_f32`.
                     unsafe {
                         a.launch(
                             stream,
-                            &self.kernels.lm_head_nvfp4,
+                            &nvfp4.lm_head_nvfp4,
                             lcfg((grid_x, grid_y, 1), (block_x, 1, 1)),
                         )?;
                     }
@@ -857,7 +904,7 @@ impl CudaDecoderBackend {
                             .arg(self.argmax_ids.device_ptr(stream).0)
                             .arg(rows as u32)
                             .arg(vocab as u32);
-                        // SAFETY: matches `mg_argmax_f32`.
+                        // SAFETY: matches `laminar_argmax_f32`.
                         unsafe {
                             am.launch(
                                 stream,
@@ -868,9 +915,14 @@ impl CudaDecoderBackend {
                     }
                 }
                 LinearWeight::Bf16 { w, out_dim, in_dim } => {
+                    let gemm_bf16 = self
+                        .kernels
+                        .gemm_bf16
+                        .as_ref()
+                        .context("BF16 lm_head requires BF16 canonical GEMM kernel")?;
                     launch_bf16_gemm(
                         stream,
-                        &self.kernels.gemm_bf16,
+                        gemm_bf16,
                         self.normed.device_ptr(stream).0,
                         w.device_ptr(stream).0,
                         self.logits_bf16.device_ptr(stream).0,
@@ -1031,7 +1083,7 @@ fn launch_rmsnorm(
         .arg(dim)
         .arg(rows)
         .arg(plus_one);
-    // SAFETY: matches `mg_rmsnorm_bf16`.
+    // SAFETY: matches `laminar_rmsnorm_bf16`.
     unsafe { a.launch(stream, func, lcfg((rows, 1, 1), (256, 1, 1))) }
 }
 
@@ -1044,7 +1096,7 @@ fn launch_add_inplace(
 ) -> Result<()> {
     let mut a = KernelArgs::default();
     a.arg(a_ptr).arg(b_ptr).arg(n_elems);
-    // SAFETY: matches `mg_add_inplace_bf16`.
+    // SAFETY: matches `laminar_add_inplace_bf16`.
     unsafe {
         a.launch(
             stream,
@@ -1070,16 +1122,22 @@ fn launch_linear(
             w: buf,
             out_dim,
             in_dim,
-        } => launch_bf16_gemm(
-            stream,
-            &kernels.gemm_bf16,
-            input,
-            buf.device_ptr(stream).0,
-            output,
-            rows,
-            *out_dim,
-            *in_dim,
-        ),
+        } => {
+            let gemm_bf16 = kernels
+                .gemm_bf16
+                .as_ref()
+                .context("BF16 linear weight requires BF16 canonical GEMM kernel")?;
+            launch_bf16_gemm(
+                stream,
+                gemm_bf16,
+                input,
+                buf.device_ptr(stream).0,
+                output,
+                rows,
+                *out_dim,
+                *in_dim,
+            )
+        }
         other => bail!(
             "CudaDecoderBackend currently executes NVFP4 and BF16 linear weights, got {:?}",
             other.format()
@@ -1095,6 +1153,10 @@ fn launch_nvfp4_linear(
     y: u64,
     m: usize,
 ) -> Result<()> {
+    let nvfp4 = kernels
+        .nvfp4
+        .as_ref()
+        .context("NVFP4 linear weight requires NVFP4 canonical kernels")?;
     let mut args = KernelArgs::default();
     if m == 1 {
         args.arg(x)
@@ -1104,11 +1166,11 @@ fn launch_nvfp4_linear(
             .arg(w.gs2)
             .arg(w.out_dim as u32)
             .arg(w.in_dim as u32);
-        // SAFETY: matches `mg_gemv_nvfp4_bf16`.
+        // SAFETY: matches `laminar_gemv_nvfp4_bf16`.
         unsafe {
             args.launch(
                 stream,
-                &kernels.gemv_nvfp4,
+                &nvfp4.gemv_nvfp4,
                 lcfg(((w.out_dim as u32).div_ceil(8), 1, 1), (128, 1, 1)),
             )
         }
@@ -1121,11 +1183,11 @@ fn launch_nvfp4_linear(
             .arg(m as u32)
             .arg(w.out_dim as u32)
             .arg(w.in_dim as u32);
-        // SAFETY: matches `mg_gemm_nvfp4_prefill_bf16`.
+        // SAFETY: matches `laminar_gemm_nvfp4_prefill_bf16`.
         unsafe {
             args.launch(
                 stream,
-                &kernels.gemm_nvfp4_prefill,
+                &nvfp4.gemm_nvfp4_prefill,
                 lcfg(
                     ((w.out_dim as u32).div_ceil(64), (m as u32).div_ceil(64), 1),
                     (128, 1, 1),
@@ -1141,11 +1203,11 @@ fn launch_nvfp4_linear(
             .arg(m as u32)
             .arg(w.out_dim as u32)
             .arg(w.in_dim as u32);
-        // SAFETY: matches `mg_gemm_nvfp4_bf16`.
+        // SAFETY: matches `laminar_gemm_nvfp4_bf16`.
         unsafe {
             args.launch(
                 stream,
-                &kernels.gemm_nvfp4,
+                &nvfp4.gemm_nvfp4,
                 lcfg(
                     ((w.out_dim as u32).div_ceil(16), (m as u32).div_ceil(16), 1),
                     (128, 1, 1),
@@ -1164,6 +1226,10 @@ fn launch_nvfp4_gate_up_swiglu(
     y: u64,
     m: usize,
 ) -> Result<()> {
+    let nvfp4 = kernels
+        .nvfp4
+        .as_ref()
+        .context("NVFP4 gate/up SwiGLU requires NVFP4 canonical kernels")?;
     let mut a = KernelArgs::default();
     if m == 1 {
         a.arg(x)
@@ -1176,11 +1242,11 @@ fn launch_nvfp4_gate_up_swiglu(
             .arg(w_up.gs2)
             .arg(w_gate.out_dim as u32)
             .arg(w_gate.in_dim as u32);
-        // SAFETY: matches `mg_gemv_nvfp4_gate_up_swiglu_bf16`.
+        // SAFETY: matches `laminar_gemv_nvfp4_gate_up_swiglu_bf16`.
         unsafe {
             a.launch(
                 stream,
-                &kernels.gemv_nvfp4_gate_up_swiglu,
+                &nvfp4.gemv_nvfp4_gate_up_swiglu,
                 lcfg(((w_gate.out_dim as u32).div_ceil(4), 1, 1), (128, 1, 1)),
             )
         }
@@ -1196,11 +1262,11 @@ fn launch_nvfp4_gate_up_swiglu(
             .arg(m as u32)
             .arg(w_gate.out_dim as u32)
             .arg(w_gate.in_dim as u32);
-        // SAFETY: matches `mg_gemm_nvfp4_prefill_gate_up_swiglu_bf16`.
+        // SAFETY: matches `laminar_gemm_nvfp4_prefill_gate_up_swiglu_bf16`.
         unsafe {
             a.launch(
                 stream,
-                &kernels.gemm_nvfp4_prefill_gate_up_swiglu,
+                &nvfp4.gemm_nvfp4_prefill_gate_up_swiglu,
                 lcfg(
                     (
                         (w_gate.out_dim as u32).div_ceil(64),
@@ -1223,11 +1289,11 @@ fn launch_nvfp4_gate_up_swiglu(
             .arg(m as u32)
             .arg(w_gate.out_dim as u32)
             .arg(w_gate.in_dim as u32);
-        // SAFETY: matches `mg_gemm_nvfp4_gate_up_swiglu_bf16`.
+        // SAFETY: matches `laminar_gemm_nvfp4_gate_up_swiglu_bf16`.
         unsafe {
             a.launch(
                 stream,
-                &kernels.gemm_nvfp4_gate_up_swiglu,
+                &nvfp4.gemm_nvfp4_gate_up_swiglu,
                 lcfg(
                     (
                         (w_gate.out_dim as u32).div_ceil(16),
@@ -1268,7 +1334,7 @@ fn launch_bf16_gemm(
         .arg(m as u32)
         .arg(n as u32)
         .arg(k as u32);
-    // SAFETY: matches `mg_gemm_bf16`.
+    // SAFETY: matches `laminar_gemm_bf16`.
     unsafe { a.launch(stream, func, lcfg((grid_x, grid_y, 1), (128, 1, 1))) }
 }
 
@@ -1312,7 +1378,7 @@ fn launch_gqa_attn_bf16(
         .arg(kv_cap as u32)
         .arg(u32::from(is_ring))
         .arg(u32::from(output_gate));
-    // SAFETY: matches `mg_gqa_attn_bf16`.
+    // SAFETY: matches `laminar_gqa_attn_bf16`.
     unsafe {
         b.launch(
             stream,

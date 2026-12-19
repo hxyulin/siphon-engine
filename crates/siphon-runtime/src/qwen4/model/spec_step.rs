@@ -945,7 +945,7 @@ impl Qwen4Model {
             .verify_graphs
             .launch(&vkey)?;
 
-        let mut primary_accepted = 0usize;
+        let primary_accepted: usize;
         let mut leaf_won = false;
         let accepted: usize;
         let keep: usize;
@@ -1097,11 +1097,11 @@ impl Qwen4Model {
                 verify.ev_phc_valid = false;
             }
 
-            while primary_accepted < drafted
-                && target_preds[primary_accepted] == draft[primary_accepted]
-            {
-                primary_accepted += 1;
-            }
+            let outcome = crate::dflash2_generic::verify_dflash2_greedy(
+                &draft[..drafted],
+                &target_preds[..=drafted],
+            );
+            primary_accepted = outcome.accepted_drafts;
             leaf_won = leaf_branch.is_some_and(|(bp, leaf_tok)| {
                 primary_accepted == bp && target_preds[bp] == leaf_tok
             });
@@ -1130,15 +1130,12 @@ impl Qwen4Model {
                 keep = k_leaf;
                 slot = k_leaf - 1;
             } else {
-                let k_lin = primary_accepted + 1;
                 verify_tokens[0] = root_token;
                 verify_tokens[1..=drafted].copy_from_slice(&draft[..drafted]);
-                tokens = Vec::with_capacity(k_lin);
-                tokens.extend_from_slice(&draft[..primary_accepted]);
-                tokens.push(target_preds[primary_accepted]);
-                accepted = primary_accepted;
-                keep = k_lin;
-                slot = k_lin - 1;
+                accepted = outcome.accepted_drafts;
+                keep = outcome.committed_tokens;
+                slot = keep - 1;
+                tokens = outcome.emitted;
             }
         }
         let t_after_verify = Instant::now();
@@ -1570,11 +1567,10 @@ impl Qwen4Model {
         // ------------------------------------------------------------------
         // Phase C: Exact acceptance check, target commit, & DFlash 2 KV commit
         // ------------------------------------------------------------------
-        let mut accepted = 0usize;
-        while accepted < k && target_preds[accepted] == draft[accepted] {
-            accepted += 1;
-        }
-        let keep = accepted + 1;
+        let outcome =
+            crate::dflash2_generic::verify_dflash2_greedy(&draft[..k], &target_preds[..w]);
+        let accepted = outcome.accepted_drafts;
+        let keep = outcome.committed_tokens;
         let slot = keep - 1;
 
         // Overlap target GDN/QSA/PLE state commit (`aux_stream`) with DFlash 2 KV tap commit
@@ -1604,12 +1600,9 @@ impl Qwen4Model {
         }
         self.pos = old_pos + keep;
 
-        let mut tokens = Vec::with_capacity(keep);
-        tokens.extend_from_slice(&draft[..accepted]);
-        tokens.push(target_preds[accepted]);
         Ok(SpecStepResult {
-            tokens,
-            drafted: k,
+            tokens: outcome.emitted,
+            drafted: outcome.proposed_drafts,
             accepted,
         })
     }
@@ -1936,16 +1929,14 @@ impl Qwen4Model {
         // Phase C: Exact acceptance check, overlapped target + DMTP commit on
         // `aux_stream`, and fused MTP sync + next-round `T1` proposal on `stream`.
         // ------------------------------------------------------------------
-        let mut accepted = 0usize;
-        while accepted < active_draft && target_preds[accepted] == draft[accepted] {
-            accepted += 1;
-        }
-        let keep = accepted + 1;
+        let outcome = crate::dflash2_generic::verify_dflash2_greedy(
+            &draft[..active_draft],
+            &target_preds[..w],
+        );
+        let accepted = outcome.accepted_drafts;
+        let keep = outcome.committed_tokens;
         let slot = keep - 1;
-
-        let mut tokens = Vec::with_capacity(keep);
-        tokens.extend_from_slice(&draft[..accepted]);
-        tokens.push(target_preds[accepted]);
+        let tokens = outcome.emitted;
 
         let overlap_aux = self.linear.cublaslt.is_none();
         if overlap_aux {

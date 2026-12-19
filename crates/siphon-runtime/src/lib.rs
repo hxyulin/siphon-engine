@@ -46,6 +46,7 @@ pub mod jit;
 pub mod kv_pool;
 pub mod linear_weights;
 pub mod mistral5_engine;
+pub(crate) mod mistral5_loader;
 pub mod mistral5_pack;
 pub mod mistral5_types;
 pub mod muse_glimmer_engine;

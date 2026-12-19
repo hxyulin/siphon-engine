@@ -6,15 +6,18 @@
 
 use std::{path::Path, time::Instant};
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context as _, Result, bail, ensure};
 use siphon::{DecoderArchSpec, FfnSpec, MixerSpec, PosEncSpec, QkNormSpec, WeightNameScheme};
-use siphon_kernels::emit_muse_glimmer_metal_source;
+use siphon_kernels::{
+    CanonicalBundleSpec, CanonicalWeightPrecision, canonical_bundle_spec_for_generic_decoder,
+    emit_canonical_decoder_metal_source,
+};
 
 use crate::{
     decoder_engine::{
         DEFAULT_DECODER_PREFILL_CHUNK, DecoderBackend, DecoderKvMode, GenericDecoderEngine,
         MAX_DECODER_LOGIT_ROWS, apply_rope_and_kv_append_host, bf16_logits_to_f32_host,
-        norm_plus_one_flag, run_gqa_attn_host,
+        detect_loaded_weight_precisions, norm_plus_one_flag, run_gqa_attn_host,
     },
     kv_pool::SwaPrefixSnapshot,
     linear_weights::{
@@ -29,20 +32,24 @@ use crate::{
 /// Maximum concurrent request slots supported by [`MetalDecoderBackend`].
 pub const MAX_GENERIC_METAL_BATCH: usize = 8;
 
-struct GenericMetalPipelines {
-    _lib: MetalLibrary,
-    is_metal4: bool,
-    rmsnorm_bf16: MetalPipeline,
+struct Nvfp4MetalPipelines {
     gemv_nvfp4: MetalPipeline,
     gemm_nvfp4: MetalPipeline,
     gemm_nvfp4_prefill: MetalPipeline,
     gemv_nvfp4_gate_up_swiglu: MetalPipeline,
     gemm_nvfp4_gate_up_swiglu: MetalPipeline,
     gemm_nvfp4_prefill_gate_up_swiglu: MetalPipeline,
-    gemm_bf16: MetalPipeline,
     lm_head_nvfp4: MetalPipeline,
+}
+
+struct GenericMetalPipelines {
+    _lib: MetalLibrary,
+    is_metal4: bool,
+    rmsnorm_bf16: MetalPipeline,
+    nvfp4: Option<Nvfp4MetalPipelines>,
+    gemm_bf16: Option<MetalPipeline>,
     qk_norm_rope_kv_bf16: MetalPipeline,
-    dflash_qk_norm_rope_kv: MetalPipeline,
+    dflash_qk_norm_rope_kv: Option<MetalPipeline>,
     gqa_attn_bf16: MetalPipeline,
     swiglu_bf16: MetalPipeline,
     add_inplace_bf16: MetalPipeline,
@@ -50,31 +57,55 @@ struct GenericMetalPipelines {
 }
 
 impl GenericMetalPipelines {
-    fn compile(dev: &MetalDevice) -> Result<Self> {
-        let src = emit_muse_glimmer_metal_source()?;
+    fn compile(dev: &MetalDevice, bundle_spec: &CanonicalBundleSpec) -> Result<Self> {
+        let src = emit_canonical_decoder_metal_source(bundle_spec)
+            .context("emitting canonical decoder MSL source from laminar-core")?;
         let lib = dev.compile_source(&src)?;
         let is_metal4 = lib.is_metal4();
+        let has_nvfp4 = bundle_spec
+            .weight_precisions
+            .contains(&CanonicalWeightPrecision::Nvfp4W4A16);
+        let has_bf16 = bundle_spec
+            .weight_precisions
+            .contains(&CanonicalWeightPrecision::Bf16);
+        let nvfp4 = if has_nvfp4 {
+            Some(Nvfp4MetalPipelines {
+                gemv_nvfp4: dev.create_pipeline(&lib, "laminar_gemv_nvfp4_bf16")?,
+                gemm_nvfp4: dev.create_pipeline(&lib, "laminar_gemm_nvfp4_bf16")?,
+                gemm_nvfp4_prefill: dev.create_pipeline(&lib, "laminar_gemm_nvfp4_prefill_bf16")?,
+                gemv_nvfp4_gate_up_swiglu: dev
+                    .create_pipeline(&lib, "laminar_gemv_nvfp4_gate_up_swiglu_bf16")?,
+                gemm_nvfp4_gate_up_swiglu: dev
+                    .create_pipeline(&lib, "laminar_gemm_nvfp4_gate_up_swiglu_bf16")?,
+                gemm_nvfp4_prefill_gate_up_swiglu: dev
+                    .create_pipeline(&lib, "laminar_gemm_nvfp4_prefill_gate_up_swiglu_bf16")?,
+                lm_head_nvfp4: dev.create_pipeline(&lib, "laminar_lm_head_nvfp4_f32")?,
+            })
+        } else {
+            None
+        };
+        let gemm_bf16 = if has_bf16 {
+            Some(dev.create_pipeline(&lib, "laminar_gemm_bf16")?)
+        } else {
+            None
+        };
+        let dflash_qk_norm_rope_kv = if bundle_spec.include_dflash {
+            Some(dev.create_pipeline(&lib, "laminar_dflash_qk_norm_rope_kv_append")?)
+        } else {
+            None
+        };
         Ok(Self {
             is_metal4,
-            rmsnorm_bf16: dev.create_pipeline(&lib, "mg_rmsnorm_bf16")?,
-            gemv_nvfp4: dev.create_pipeline(&lib, "mg_gemv_nvfp4_bf16")?,
-            gemm_nvfp4: dev.create_pipeline(&lib, "mg_gemm_nvfp4_bf16")?,
-            gemm_nvfp4_prefill: dev.create_pipeline(&lib, "mg_gemm_nvfp4_prefill_bf16")?,
-            gemv_nvfp4_gate_up_swiglu: dev
-                .create_pipeline(&lib, "mg_gemv_nvfp4_gate_up_swiglu_bf16")?,
-            gemm_nvfp4_gate_up_swiglu: dev
-                .create_pipeline(&lib, "mg_gemm_nvfp4_gate_up_swiglu_bf16")?,
-            gemm_nvfp4_prefill_gate_up_swiglu: dev
-                .create_pipeline(&lib, "mg_gemm_nvfp4_prefill_gate_up_swiglu_bf16")?,
-            gemm_bf16: dev.create_pipeline(&lib, "mg_gemm_bf16")?,
-            lm_head_nvfp4: dev.create_pipeline(&lib, "mg_lm_head_nvfp4_f32")?,
-            qk_norm_rope_kv_bf16: dev.create_pipeline(&lib, "mg_qk_norm_rope_kv_append_bf16")?,
-            dflash_qk_norm_rope_kv: dev
-                .create_pipeline(&lib, "mg_dflash_qk_norm_rope_kv_append")?,
-            gqa_attn_bf16: dev.create_pipeline(&lib, "mg_gqa_attn_bf16")?,
-            swiglu_bf16: dev.create_pipeline(&lib, "mg_swiglu_bf16")?,
-            add_inplace_bf16: dev.create_pipeline(&lib, "mg_add_inplace_bf16")?,
-            argmax_f32: dev.create_pipeline(&lib, "mg_argmax_f32")?,
+            rmsnorm_bf16: dev.create_pipeline(&lib, "laminar_rmsnorm_bf16")?,
+            nvfp4,
+            gemm_bf16,
+            qk_norm_rope_kv_bf16: dev
+                .create_pipeline(&lib, "laminar_qk_norm_rope_kv_append_bf16")?,
+            dflash_qk_norm_rope_kv,
+            gqa_attn_bf16: dev.create_pipeline(&lib, "laminar_gqa_attn_bf16")?,
+            swiglu_bf16: dev.create_pipeline(&lib, "laminar_swiglu_bf16")?,
+            add_inplace_bf16: dev.create_pipeline(&lib, "laminar_add_inplace_bf16")?,
+            argmax_f32: dev.create_pipeline(&lib, "laminar_argmax_f32")?,
             _lib: lib,
         })
     }
@@ -140,7 +171,6 @@ impl MetalDecoderBackend {
         );
 
         let dev = MetalDevice::system_default()?;
-        let pipes = GenericMetalPipelines::compile(&dev)?;
         let index = ShardIndex::open(model_dir)?;
         let pfx = index.detect_weight_prefix();
         let scheme = WeightNameScheme::for_arch(&spec).with_prefix(pfx);
@@ -185,6 +215,10 @@ impl MetalDecoderBackend {
             );
         };
         let lm_head = load_weight_matrix(&index, &dev, &lm_head_base, spec.vocab, h)?;
+        let (has_nvfp4, has_bf16) = detect_loaded_weight_precisions(&layers, &lm_head);
+        let bundle_spec = canonical_bundle_spec_for_generic_decoder(&spec, has_nvfp4, has_bf16);
+        let kernel_count = bundle_spec.selected_kernel_names().len();
+        let pipes = GenericMetalPipelines::compile(&dev, &bundle_spec)?;
         let total_weight_bytes = layers
             .iter()
             .map(GenericLayerWeights::byte_len)
@@ -234,9 +268,10 @@ impl MetalDecoderBackend {
         };
 
         eprintln!(
-            "[generic-metal] loaded {} ({} layers, {:.2} GiB weights, {:.1} MiB host embed) in {:.2}s",
+            "[generic-metal] loaded {} ({} layers, {} canonical laminar_* shaders, {:.2} GiB weights, {:.1} MiB host embed) in {:.2}s",
             spec.arch_name,
             spec.layers.len(),
+            kernel_count,
             total_weight_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
             embed_tokens.host_byte_len() as f64 / (1024.0 * 1024.0),
             t0.elapsed().as_secs_f64(),
@@ -414,10 +449,11 @@ impl MetalDecoderBackend {
                 } if (partial_rotary_factor - 1.0).abs() < 1e-6
             );
             let use_gpu_qk = head_dim == 128
-                && matches!(
-                    qk_norm,
-                    QkNormSpec::Weightless { .. } | QkNormSpec::RmsNorm { .. }
-                )
+                && match qk_norm {
+                    QkNormSpec::Weightless { .. } => true,
+                    QkNormSpec::RmsNorm { .. } => self.pipes.dflash_qk_norm_rope_kv.is_some(),
+                    _ => false,
+                }
                 && (matches!(pos_enc, PosEncSpec::None) || full_rope);
 
             let slot_slices: Vec<(usize, usize, usize, usize, usize)> = match kv_mode {
@@ -504,9 +540,14 @@ impl MetalDecoderBackend {
                         QkNormSpec::RmsNorm { eps, .. } => {
                             let qnw = lw.q_norm.as_ref().expect("q_norm loaded");
                             let knw = lw.k_norm.as_ref().expect("k_norm loaded");
+                            let pipe = self
+                                .pipes
+                                .dflash_qk_norm_rope_kv
+                                .as_ref()
+                                .expect("guarded by use_gpu_qk");
                             metal_dispatch(
                                 &mut cmd,
-                                &self.pipes.dflash_qk_norm_rope_kv,
+                                pipe,
                                 [(n_q + n_kv) as u32, rows_per_slice as u32, 1],
                                 [64, 1, 1],
                                 &[
@@ -821,6 +862,11 @@ impl MetalDecoderBackend {
             );
             match &self.lm_head {
                 LinearWeight::Nvfp4(lm) => {
+                    let nvfp4 = self
+                        .pipes
+                        .nvfp4
+                        .as_ref()
+                        .context("NVFP4 lm_head requires NVFP4 canonical pipelines")?;
                     let (grid_x, grid_y, tg_x) = if rows == 1 {
                         ((vocab as u32).div_ceil(8), 1, 128)
                     } else if self.pipes.is_metal4 {
@@ -830,7 +876,7 @@ impl MetalDecoderBackend {
                     };
                     metal_dispatch(
                         &mut cmd,
-                        &self.pipes.lm_head_nvfp4,
+                        &nvfp4.lm_head_nvfp4,
                         [grid_x, grid_y, 1],
                         [tg_x, 1, 1],
                         &[
@@ -994,10 +1040,14 @@ fn dispatch_nvfp4_linear(
     y: &MetalBuffer,
     m: usize,
 ) {
+    let nvfp4 = pipes
+        .nvfp4
+        .as_ref()
+        .expect("NVFP4 canonical pipelines compiled for NVFP4 weights");
     if m == 1 {
         metal_dispatch(
             cmd,
-            &pipes.gemv_nvfp4,
+            &nvfp4.gemv_nvfp4,
             [(w.out_dim as u32).div_ceil(8), 1, 1],
             [128, 1, 1],
             &[(x, 0), (&w.w_u8, 0), (&w.sc_u8, 0), (y, 0)],
@@ -1010,7 +1060,7 @@ fn dispatch_nvfp4_linear(
     } else if pipes.is_metal4 && m >= 64 {
         metal_dispatch(
             cmd,
-            &pipes.gemm_nvfp4_prefill,
+            &nvfp4.gemm_nvfp4_prefill,
             [(w.out_dim as u32).div_ceil(64), (m as u32).div_ceil(128), 1],
             [128, 1, 1],
             &[(x, 0), (&w.w_u8, 0), (&w.sc_u8, 0), (y, 0)],
@@ -1029,7 +1079,7 @@ fn dispatch_nvfp4_linear(
         };
         metal_dispatch(
             cmd,
-            &pipes.gemm_nvfp4,
+            &nvfp4.gemm_nvfp4,
             [grid_x, (m as u32).div_ceil(16), 1],
             [tg_x, 1, 1],
             &[(x, 0), (&w.w_u8, 0), (&w.sc_u8, 0), (y, 0)],
@@ -1052,10 +1102,14 @@ fn dispatch_nvfp4_gate_up_swiglu(
     y: &MetalBuffer,
     m: usize,
 ) {
+    let nvfp4 = pipes
+        .nvfp4
+        .as_ref()
+        .expect("NVFP4 canonical pipelines compiled for NVFP4 weights");
     if m == 1 {
         metal_dispatch(
             cmd,
-            &pipes.gemv_nvfp4_gate_up_swiglu,
+            &nvfp4.gemv_nvfp4_gate_up_swiglu,
             [(w_gate.out_dim as u32).div_ceil(4), 1, 1],
             [128, 1, 1],
             &[
@@ -1076,7 +1130,7 @@ fn dispatch_nvfp4_gate_up_swiglu(
     } else if pipes.is_metal4 && m >= 64 {
         metal_dispatch(
             cmd,
-            &pipes.gemm_nvfp4_prefill_gate_up_swiglu,
+            &nvfp4.gemm_nvfp4_prefill_gate_up_swiglu,
             [
                 (w_gate.out_dim as u32).div_ceil(64),
                 (m as u32).div_ceil(128),
@@ -1107,7 +1161,7 @@ fn dispatch_nvfp4_gate_up_swiglu(
         };
         metal_dispatch(
             cmd,
-            &pipes.gemm_nvfp4_gate_up_swiglu,
+            &nvfp4.gemm_nvfp4_gate_up_swiglu,
             [grid_x, (m as u32).div_ceil(16), 1],
             [tg_x, 1, 1],
             &[
@@ -1144,6 +1198,10 @@ fn dispatch_bf16_gemm(
     n: usize,
     k: usize,
 ) {
+    let gemm_bf16 = pipes
+        .gemm_bf16
+        .as_ref()
+        .expect("BF16 canonical GEMM pipeline compiled for BF16 weights");
     let (grid_x, grid_y) = if m == 1 {
         ((n as u32).div_ceil(4), 1)
     } else {
@@ -1151,7 +1209,7 @@ fn dispatch_bf16_gemm(
     };
     metal_dispatch(
         cmd,
-        &pipes.gemm_bf16,
+        gemm_bf16,
         [grid_x, grid_y, 1],
         [128, 1, 1],
         &[(x, 0), (w, 0), (y, 0)],
@@ -1300,4 +1358,87 @@ fn metal_dispatch<P: Copy>(
         bufs,
         Some(params),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_metal_pipelines_compile_minimal_for_llama3_gemma3_qwen3() {
+        let dev = MetalDevice::system_default().expect("macOS Metal device");
+        let models = [
+            (
+                "llama3",
+                r#"{
+                    "model_type": "llama",
+                    "hidden_size": 4096,
+                    "intermediate_size": 14336,
+                    "num_hidden_layers": 32,
+                    "num_attention_heads": 32,
+                    "num_key_value_heads": 8,
+                    "vocab_size": 128256,
+                    "rms_norm_eps": 1e-5,
+                    "rope_theta": 500000.0
+                }"#,
+            ),
+            (
+                "gemma3",
+                r#"{
+                    "model_type": "gemma3_text",
+                    "hidden_size": 2560,
+                    "intermediate_size": 10240,
+                    "num_hidden_layers": 34,
+                    "num_attention_heads": 8,
+                    "num_key_value_heads": 4,
+                    "head_dim": 256,
+                    "vocab_size": 262208,
+                    "sliding_window": 1024,
+                    "sliding_window_pattern": 6
+                }"#,
+            ),
+            (
+                "qwen3",
+                r#"{
+                    "model_type": "qwen3",
+                    "hidden_size": 4096,
+                    "intermediate_size": 12288,
+                    "num_hidden_layers": 36,
+                    "num_attention_heads": 32,
+                    "num_key_value_heads": 8,
+                    "head_dim": 128,
+                    "vocab_size": 151936
+                }"#,
+            ),
+        ];
+
+        for (name, json) in models {
+            let spec = DecoderArchSpec::from_hf_config_str(json)
+                .unwrap_or_else(|e| panic!("parse {name}: {e}"));
+
+            let bf16_spec = canonical_bundle_spec_for_generic_decoder(&spec, false, true);
+            let bf16_names = bf16_spec.selected_kernel_names();
+            assert_eq!(bf16_names.len(), 9);
+            assert!(
+                bf16_names
+                    .iter()
+                    .all(|k| !k.contains("dflash") && !k.contains("moe"))
+            );
+            let bf16_pipes = GenericMetalPipelines::compile(&dev, &bf16_spec)
+                .unwrap_or_else(|e| panic!("compile {name} BF16 canonical MSL: {e}"));
+            assert!(bf16_pipes.gemm_bf16.is_some());
+            assert!(bf16_pipes.nvfp4.is_none());
+            assert!(bf16_pipes.dflash_qk_norm_rope_kv.is_none());
+        }
+
+        // Also compile one NVFP4 W4A16 canonical bundle end-to-end on Apple Silicon Metal.
+        let llama = DecoderArchSpec::from_hf_config_str(models[0].1).unwrap();
+        let nvfp4_spec = canonical_bundle_spec_for_generic_decoder(&llama, true, false);
+        assert_eq!(nvfp4_spec.selected_kernel_names().len(), 17);
+        let nvfp4_pipes = GenericMetalPipelines::compile(&dev, &nvfp4_spec)
+            .expect("compile Llama 3 NVFP4 canonical MSL");
+        assert!(nvfp4_pipes.nvfp4.is_some());
+        assert!(nvfp4_pipes.gemm_bf16.is_none());
+        assert!(nvfp4_pipes.dflash_qk_norm_rope_kv.is_none());
+    }
 }
