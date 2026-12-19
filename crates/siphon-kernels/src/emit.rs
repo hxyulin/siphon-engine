@@ -195,6 +195,7 @@ pub fn emit_rust_host_bindings(
     }
     let module = LamModule {
         preludes: Vec::new(),
+        rewrites: Vec::new(),
         kernels: adapted,
         graphs: Vec::new(),
     };
@@ -227,6 +228,7 @@ pub fn emit_qwen4_cuda_bindings(out_dir: &Path, target: &EngineTarget) -> anyhow
         .collect::<anyhow::Result<_>>()?;
     let module = LamModule {
         preludes: Vec::new(),
+        rewrites: Vec::new(),
         kernels: programs,
         graphs: Vec::new(),
     };
