@@ -4043,7 +4043,9 @@ mod tests {
     use siphon::{Checkpoint, MuseGlimmerConfig, SamplingParams};
     use siphon_kernels::canonical_bundle_spec_for_muse_glimmer;
 
-    use crate::{host_sampling::sample_logits_host, nvfp4_host::HostNvfp4Table};
+    use crate::{
+        host_sampling::sample_logits_host, nvfp4_host::HostNvfp4Table, weight_loader::ShardIndex,
+    };
 
     use super::*;
 
