@@ -295,13 +295,13 @@ mod tests {
             let spec = siphon::DecoderArchSpec::from_hf_config_str(json)
                 .unwrap_or_else(|e| panic!("parse {label}: {e}"));
 
-            // BF16 dense bundle: exactly 9 canonical kernels, zero NVFP4/DFlash/MoE.
+            // BF16 dense bundle: exactly 10 canonical kernels, zero NVFP4/DFlash/MoE.
             let bf16_bundle = canonical_bundle_spec_for_generic_decoder(&spec, false, true);
             let bf16_names = bf16_bundle.selected_kernel_names();
             assert_eq!(
                 bf16_names.len(),
-                9,
-                "{label} BF16 bundle expected 9 kernels, got {bf16_names:?}"
+                10,
+                "{label} BF16 bundle expected 10 kernels, got {bf16_names:?}"
             );
             assert!(bf16_names.contains(&"laminar_rmsnorm_bf16"));
             assert!(bf16_names.contains(&"laminar_gemm_bf16"));
@@ -313,13 +313,13 @@ mod tests {
                 "{label} BF16 bundle leaked unused kernels: {bf16_names:?}"
             );
 
-            // NVFP4 W4A16 dense bundle: 17 canonical kernels, zero DFlash/MoE/W4A4/W4A8.
+            // NVFP4 W4A16 dense bundle: 18 canonical kernels, zero DFlash/MoE/W4A4/W4A8.
             let nvfp4_bundle = canonical_bundle_spec_for_generic_decoder(&spec, true, false);
             let nvfp4_names = nvfp4_bundle.selected_kernel_names();
             assert_eq!(
                 nvfp4_names.len(),
-                17,
-                "{label} NVFP4 bundle expected 17 kernels, got {nvfp4_names:?}"
+                18,
+                "{label} NVFP4 bundle expected 18 kernels, got {nvfp4_names:?}"
             );
             assert!(nvfp4_names.contains(&"laminar_gemv_nvfp4_bf16"));
             assert!(nvfp4_names.contains(&"laminar_lm_head_nvfp4_f32"));
@@ -419,7 +419,7 @@ mod tests {
 
         let profile = ModelKernelProfile::MuseGlimmer(MuseGlimmerProfile::default());
         let expected = canonical_bundle_spec_for_muse_glimmer().selected_kernel_names();
-        assert_eq!(expected.len(), 48);
+        assert_eq!(expected.len(), 49);
         assert!(expected.contains(&"laminar_embed_nvfp4_bf16"));
         assert!(expected.contains(&"laminar_sample_topkp_dflash_f32"));
 

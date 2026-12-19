@@ -458,6 +458,7 @@ pub fn canonical_bundle_spec_for_muse_glimmer() -> CanonicalBundleSpec {
         moe: CanonicalMoeKind::None,
         include_dflash: true,
         include_nvfp4_embed: true,
+        include_mamba2: false,
     }
 }
 
@@ -514,8 +515,13 @@ pub fn canonical_bundle_spec_for_arch_spec(
         .iter()
         .find_map(|layer| match &layer.ffn {
             Some(FfnSpec::Moe { activation, .. }) => Some(match activation {
-                MoeActivation::ClampedRelu2 { .. } | MoeActivation::Relu2 => {
-                    CanonicalMoeKind::SigmoidBiasMxfp4
+                MoeActivation::ClampedRelu2 { .. } => CanonicalMoeKind::SigmoidBiasMxfp4,
+                MoeActivation::Relu2 => {
+                    if has_nvfp4_weights {
+                        CanonicalMoeKind::SigmoidBiasNvfp4Relu2
+                    } else {
+                        CanonicalMoeKind::SigmoidBiasBf16Relu2
+                    }
                 }
                 MoeActivation::SwiGlu | MoeActivation::SoftcappedSwiGlu { .. } => {
                     if has_nvfp4_weights {
@@ -530,6 +536,7 @@ pub fn canonical_bundle_spec_for_arch_spec(
         .unwrap_or(CanonicalMoeKind::None);
 
     let include_dflash = matches!(spec.speculator, SpeculatorSpec::DFlash2 { .. });
+    let include_mamba2 = spec.has_mamba2();
 
     CanonicalBundleSpec {
         weight_precisions,
@@ -538,6 +545,7 @@ pub fn canonical_bundle_spec_for_arch_spec(
         moe,
         include_dflash,
         include_nvfp4_embed: false,
+        include_mamba2,
     }
 }
 

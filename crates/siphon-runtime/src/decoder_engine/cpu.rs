@@ -16,7 +16,8 @@ use laminar_runtime::{
     cpu_rust::{FP8_E4M3_LUT, RustCpuRuntime, RustCpuScalar, UE8M0_LUT, bf16_to_f32, f32_to_bf16},
 };
 use siphon::{
-    DecoderArchSpec, DecoderKvMode, FfnSpec, MixerSpec, NormKind, NormSpec, PosEncSpec, QkNormSpec,
+    DecoderArchSpec, DecoderKvMode, FfnSpec, MixerSpec, MoeActivation, NormKind, NormSpec,
+    PosEncSpec, QkNormSpec, RouterKind,
 };
 
 use crate::{
@@ -25,7 +26,10 @@ use crate::{
         MAX_DECODER_LOGIT_ROWS, norm_plus_one_flag,
     },
     kv_pool::SwaPrefixSnapshot,
-    linear_weights::{GenericLayerWeights, LayerKvCache, LinearWeight, Nvfp4Linear},
+    linear_weights::{
+        GenericFfnWeights, GenericLayerWeights, GenericMixerWeights, LayerKvCache, LinearWeight,
+        Nvfp4Linear, StackedExpertWeights,
+    },
     weight_loader::{
         HostAllocator, HostEmbedTable, load_bf16_vec, load_target_layer_weights, load_weight_matrix,
     },
@@ -48,19 +52,10 @@ pub enum RopeLayout {
     Interleaved,
 }
 
-/// Returns `true` if `spec` is a dense GQA/MHA architecture executable by [`CpuDecoderBackend`].
+/// Returns `true` if `spec` is executable by [`CpuDecoderBackend`].
 #[must_use]
 pub fn is_dense_cpu_supported(spec: &DecoderArchSpec) -> bool {
-    spec.residual_streams == 1
-        && spec.loop_config.is_none()
-        && !spec.layers.is_empty()
-        && spec.layers.iter().all(|l| {
-            matches!(l.mixer, MixerSpec::GqaAttn { .. })
-                && matches!(
-                    l.ffn,
-                    Some(FfnSpec::DenseSwiGlu { .. } | FfnSpec::DenseRelu2 { .. })
-                )
-        })
+    spec.is_generic_decoder_supported()
 }
 
 /// Execution engine bundling `RustCpuRuntime`, `RustHybridPool`, and a pre-filled `1.0` BF16
@@ -98,6 +93,15 @@ pub struct CpuDecoderBackend {
     mlp_gate_buf: Vec<u8>,
     mlp_up_buf: Vec<u8>,
     mlp_act: Vec<u8>,
+    mamba_proj_buf: Vec<u8>,
+    mamba_conv_out: Vec<u8>,
+    mamba_ssm_out: Vec<u8>,
+    mamba_norm_out: Vec<u8>,
+    moe_router_logits: Vec<u8>,
+    moe_topk_ids: Vec<u8>,
+    moe_topk_weights: Vec<u8>,
+    moe_expert_hidden: Vec<u8>,
+    moe_shared_out: Vec<u8>,
     lm_bf16: Vec<u8>,
     logits_bytes: Vec<u8>,
     argmax_bytes: Vec<u8>,
@@ -222,6 +226,19 @@ impl CpuDecoderBackend {
             mlp_gate_buf: vec![0u8; max_chunk * dims.max_inter * 2],
             mlp_up_buf: vec![0u8; max_chunk * dims.max_inter * 2],
             mlp_act: vec![0u8; max_chunk * dims.max_inter * 2],
+            mamba_proj_buf: vec![0u8; max_chunk * dims.max_mamba_in_proj * 2],
+            mamba_conv_out: vec![0u8; max_chunk * dims.max_mamba_conv_dim * 2],
+            mamba_ssm_out: vec![0u8; max_chunk * dims.max_mamba_d_inner * 2],
+            mamba_norm_out: vec![0u8; max_chunk * dims.max_mamba_d_inner * 2],
+            moe_router_logits: vec![0u8; max_chunk * dims.max_moe_experts * 4],
+            moe_topk_ids: vec![0u8; max_chunk * dims.max_moe_topk * 4],
+            moe_topk_weights: vec![0u8; max_chunk * dims.max_moe_topk * 4],
+            moe_expert_hidden: vec![0u8; max_chunk * dims.max_moe_topk * dims.max_moe_inter * 2],
+            moe_shared_out: if dims.max_shared_inter > 0 {
+                vec![0u8; max_chunk * h * 2]
+            } else {
+                Vec::new()
+            },
             lm_bf16,
             logits_bytes: vec![0u8; logit_rows * spec.vocab * 4],
             argmax_bytes: vec![0u8; logit_rows * 4],
@@ -307,284 +324,663 @@ impl CpuDecoderBackend {
         for l in 0..self.spec.layers.len() {
             let lspec = &self.spec.layers[l];
             let lw = &mut self.layers[l];
-            let pre_mixer = lspec.pre_mixer_norm.unwrap_or(self.spec.final_norm);
-            let MixerSpec::GqaAttn {
-                n_q,
-                n_kv,
-                head_dim,
-                window,
-                ref pos_enc,
-                qk_norm,
-                output_gate,
-                ..
-            } = lspec.mixer
-            else {
-                unreachable!("validated dense GQA");
-            };
-            let q_w = n_q * head_dim;
-            let kv_w = n_kv * head_dim;
-            let attn_scale = match qk_norm {
-                QkNormSpec::Weightless { scale_factor, .. } => {
-                    scale_factor / (head_dim as f32).sqrt()
-                }
-                _ => 1.0_f32 / (head_dim as f32).sqrt(),
-            };
 
-            // Pre-attention RMSNorm (`laminar_rmsnorm_bf16`).
-            self.exec.rmsnorm_bf16(
-                &mut self.residual[..emb_bytes],
-                &mut lw.input_norm,
-                &mut self.normed[..emb_bytes],
-                n_toks,
-                h,
-                pre_mixer,
-            )?;
-
-            // Q, K, V, and optional output gate projections.
-            self.exec.linear_bf16(
-                &mut self.normed[..emb_bytes],
-                &mut lw.q_proj,
-                &mut self.q_buf[..n_toks * q_w * 2],
-                n_toks,
-            )?;
-            self.exec.linear_bf16(
-                &mut self.normed[..emb_bytes],
-                &mut lw.k_proj,
-                &mut self.k_buf[..n_toks * kv_w * 2],
-                n_toks,
-            )?;
-            self.exec.linear_bf16(
-                &mut self.normed[..emb_bytes],
-                &mut lw.v_proj,
-                &mut self.v_buf[..n_toks * kv_w * 2],
-                n_toks,
-            )?;
-            if let Some(ref mut gp) = lw.attn_gate_proj {
-                self.exec.linear_bf16(
-                    &mut self.normed[..emb_bytes],
-                    gp,
-                    &mut self.gate_buf[..n_toks * q_w * 2],
-                    n_toks,
-                )?;
-            }
-
-            // Per-slot QK-norm + RoPE + KV append + GQA attention (`laminar_gqa_attn_bf16`).
-            let canonical_qk = canonical_qk_norm_rope_params(qk_norm, pos_enc, head_dim);
-            for &(slot, pos0, global_base, global_limit, row_idx) in &slot_slices_buf[..n_slices] {
-                let q_off = row_idx * q_w * 2;
-                let q_len = rows_per_slice * q_w * 2;
-                let kv_off = row_idx * kv_w * 2;
-                let kv_len = rows_per_slice * kv_w * 2;
-
-                let (kv_k, kv_v, kv_base_bytes, kv_cap, is_ring) = match &mut self.kv_caches[l] {
-                    LayerKvCache::SwaBf16 { k, v } => (
-                        k,
-                        v,
-                        slot * self.swa_ring_cap * kv_w * 2,
-                        self.swa_ring_cap,
-                        true,
-                    ),
-                    LayerKvCache::GlobalBf16 { k, v } => (
-                        k,
-                        v,
-                        global_base * kv_w * 2,
-                        global_limit.max(pos0 + rows_per_slice),
-                        false,
-                    ),
-                    LayerKvCache::GlobalNvfp4 { .. } => {
-                        unreachable!("CpuDecoderBackend uses BF16 KV caches")
-                    }
-                };
-                let kv_span_bytes = kv_cap * kv_w * 2;
-                let key_cache = &mut kv_k[kv_base_bytes..kv_base_bytes + kv_span_bytes];
-                let val_cache = &mut kv_v[kv_base_bytes..kv_base_bytes + kv_span_bytes];
-
-                if let Some((eps, rope_theta, use_rope)) = canonical_qk {
-                    use RustCpuScalar::{F32, U32};
-                    self.exec.runtime.dispatch(
-                        "laminar_qk_norm_rope_kv_append_bf16",
-                        &mut [
-                            &mut self.q_buf[q_off..q_off + q_len],
-                            &mut self.k_buf[kv_off..kv_off + kv_len],
-                            &mut self.v_buf[kv_off..kv_off + kv_len],
-                            key_cache,
-                            val_cache,
-                        ],
-                        &[
-                            U32(pos0 as u32),
-                            U32(rows_per_slice as u32),
-                            U32(n_q as u32),
-                            U32(n_kv as u32),
-                            U32(head_dim as u32),
-                            F32(eps),
-                            F32(rope_theta),
-                            U32(u32::from(use_rope)),
-                            U32(kv_cap as u32),
-                            U32(u32::from(is_ring)),
-                        ],
-                    )?;
-                } else {
-                    apply_qk_norm_rope_kv_append_fallback(
-                        &mut self.q_buf[q_off..q_off + q_len],
-                        &mut self.k_buf[kv_off..kv_off + kv_len],
-                        &self.v_buf[kv_off..kv_off + kv_len],
-                        key_cache,
-                        val_cache,
-                        pos0,
-                        rows_per_slice,
+            // 2a. Sequence mixer (`None`, `GqaAttn`, or `Mamba2`).
+            match (&lspec.mixer, &mut lw.mixer) {
+                (MixerSpec::None, GenericMixerWeights::None) => {}
+                (
+                    MixerSpec::GqaAttn {
                         n_q,
                         n_kv,
                         head_dim,
-                        qk_norm,
-                        lw.q_norm.as_deref(),
-                        lw.k_norm.as_deref(),
+                        window,
                         pos_enc,
-                        kv_cap,
-                        is_ring,
-                    );
-                }
+                        qk_norm,
+                        output_gate,
+                        ..
+                    },
+                    GenericMixerWeights::GqaAttn(aw),
+                ) => {
+                    let (n_q, n_kv, head_dim, window, qk_norm, output_gate) =
+                        (*n_q, *n_kv, *head_dim, *window, *qk_norm, *output_gate);
+                    let pre_mixer = lspec.pre_mixer_norm.unwrap_or(self.spec.final_norm);
+                    let input_norm = lw
+                        .input_norm
+                        .as_mut()
+                        .context("GqaAttn layer missing input_norm")?;
+                    let q_w = n_q * head_dim;
+                    let kv_w = n_kv * head_dim;
+                    let attn_scale = match qk_norm {
+                        QkNormSpec::Weightless { scale_factor, .. } => {
+                            scale_factor / (head_dim as f32).sqrt()
+                        }
+                        _ => 1.0_f32 / (head_dim as f32).sqrt(),
+                    };
 
-                {
-                    use RustCpuScalar::{F32, U32};
-                    self.exec.runtime.dispatch(
-                        "laminar_gqa_attn_bf16",
-                        &mut [
-                            &mut self.q_buf[q_off..q_off + q_len],
-                            key_cache,
-                            val_cache,
-                            &mut self.gate_buf[q_off..q_off + q_len],
-                            &mut self.attn_out[q_off..q_off + q_len],
-                        ],
-                        &[
-                            U32(pos0 as u32),
-                            U32(rows_per_slice as u32),
-                            U32(n_q as u32),
-                            U32(n_kv as u32),
-                            U32(head_dim as u32),
-                            F32(attn_scale),
-                            U32(window.unwrap_or(0) as u32),
-                            U32(kv_cap as u32),
-                            U32(u32::from(is_ring)),
-                            U32(u32::from(output_gate)),
-                        ],
+                    // Pre-attention RMSNorm (`laminar_rmsnorm_bf16`).
+                    self.exec.rmsnorm_bf16(
+                        &mut self.residual[..emb_bytes],
+                        input_norm,
+                        &mut self.normed[..emb_bytes],
+                        n_toks,
+                        h,
+                        pre_mixer,
+                    )?;
+
+                    // Q, K, V, and optional output gate projections.
+                    self.exec.linear_bf16(
+                        &mut self.normed[..emb_bytes],
+                        &mut aw.q_proj,
+                        &mut self.q_buf[..n_toks * q_w * 2],
+                        n_toks,
+                    )?;
+                    self.exec.linear_bf16(
+                        &mut self.normed[..emb_bytes],
+                        &mut aw.k_proj,
+                        &mut self.k_buf[..n_toks * kv_w * 2],
+                        n_toks,
+                    )?;
+                    self.exec.linear_bf16(
+                        &mut self.normed[..emb_bytes],
+                        &mut aw.v_proj,
+                        &mut self.v_buf[..n_toks * kv_w * 2],
+                        n_toks,
+                    )?;
+                    if let Some(ref mut gp) = aw.attn_gate_proj {
+                        self.exec.linear_bf16(
+                            &mut self.normed[..emb_bytes],
+                            gp,
+                            &mut self.gate_buf[..n_toks * q_w * 2],
+                            n_toks,
+                        )?;
+                    }
+
+                    // Per-slot QK-norm + RoPE + KV append + GQA attention (`laminar_gqa_attn_bf16`).
+                    let canonical_qk = canonical_qk_norm_rope_params(qk_norm, pos_enc, head_dim);
+                    for &(slot, pos0, global_base, global_limit, row_idx) in
+                        &slot_slices_buf[..n_slices]
+                    {
+                        let q_off = row_idx * q_w * 2;
+                        let q_len = rows_per_slice * q_w * 2;
+                        let kv_off = row_idx * kv_w * 2;
+                        let kv_len = rows_per_slice * kv_w * 2;
+
+                        let (kv_k, kv_v, kv_base_bytes, kv_cap, is_ring) =
+                            match &mut self.kv_caches[l] {
+                                LayerKvCache::SwaBf16 { k, v } => (
+                                    k,
+                                    v,
+                                    slot * self.swa_ring_cap * kv_w * 2,
+                                    self.swa_ring_cap,
+                                    true,
+                                ),
+                                LayerKvCache::GlobalBf16 { k, v } => (
+                                    k,
+                                    v,
+                                    global_base * kv_w * 2,
+                                    global_limit.max(pos0 + rows_per_slice),
+                                    false,
+                                ),
+                                _ => {
+                                    unreachable!("CpuDecoderBackend GqaAttn uses BF16 KV caches")
+                                }
+                            };
+                        let kv_span_bytes = kv_cap * kv_w * 2;
+                        let key_cache = &mut kv_k[kv_base_bytes..kv_base_bytes + kv_span_bytes];
+                        let val_cache = &mut kv_v[kv_base_bytes..kv_base_bytes + kv_span_bytes];
+
+                        if let Some((eps, rope_theta, use_rope)) = canonical_qk {
+                            use RustCpuScalar::{F32, U32};
+                            self.exec.runtime.dispatch(
+                                "laminar_qk_norm_rope_kv_append_bf16",
+                                &mut [
+                                    &mut self.q_buf[q_off..q_off + q_len],
+                                    &mut self.k_buf[kv_off..kv_off + kv_len],
+                                    &mut self.v_buf[kv_off..kv_off + kv_len],
+                                    key_cache,
+                                    val_cache,
+                                ],
+                                &[
+                                    U32(pos0 as u32),
+                                    U32(rows_per_slice as u32),
+                                    U32(n_q as u32),
+                                    U32(n_kv as u32),
+                                    U32(head_dim as u32),
+                                    F32(eps),
+                                    F32(rope_theta),
+                                    U32(u32::from(use_rope)),
+                                    U32(kv_cap as u32),
+                                    U32(u32::from(is_ring)),
+                                ],
+                            )?;
+                        } else {
+                            apply_qk_norm_rope_kv_append_fallback(
+                                &mut self.q_buf[q_off..q_off + q_len],
+                                &mut self.k_buf[kv_off..kv_off + kv_len],
+                                &self.v_buf[kv_off..kv_off + kv_len],
+                                key_cache,
+                                val_cache,
+                                pos0,
+                                rows_per_slice,
+                                n_q,
+                                n_kv,
+                                head_dim,
+                                qk_norm,
+                                aw.q_norm.as_deref(),
+                                aw.k_norm.as_deref(),
+                                pos_enc,
+                                kv_cap,
+                                is_ring,
+                            );
+                        }
+
+                        {
+                            use RustCpuScalar::{F32, U32};
+                            self.exec.runtime.dispatch(
+                                "laminar_gqa_attn_bf16",
+                                &mut [
+                                    &mut self.q_buf[q_off..q_off + q_len],
+                                    key_cache,
+                                    val_cache,
+                                    &mut self.gate_buf[q_off..q_off + q_len],
+                                    &mut self.attn_out[q_off..q_off + q_len],
+                                ],
+                                &[
+                                    U32(pos0 as u32),
+                                    U32(rows_per_slice as u32),
+                                    U32(n_q as u32),
+                                    U32(n_kv as u32),
+                                    U32(head_dim as u32),
+                                    F32(attn_scale),
+                                    U32(window.unwrap_or(0) as u32),
+                                    U32(kv_cap as u32),
+                                    U32(u32::from(is_ring)),
+                                    U32(u32::from(output_gate)),
+                                ],
+                            )?;
+                        }
+                    }
+
+                    // O projection + optional post-attention norm + residual add.
+                    self.exec.linear_bf16(
+                        &mut self.attn_out[..n_toks * q_w * 2],
+                        &mut aw.o_proj,
+                        &mut self.sub_out[..emb_bytes],
+                        n_toks,
+                    )?;
+                    self.exec.post_norm_add(
+                        &mut self.residual[..emb_bytes],
+                        &mut self.sub_out[..emb_bytes],
+                        &mut self.normed[..emb_bytes],
+                        lspec.post_mixer_norm.zip(lw.post_attn_norm.as_deref_mut()),
+                        n_toks,
+                        h,
                     )?;
                 }
+                (
+                    MixerSpec::Mamba2 {
+                        num_heads,
+                        head_dim,
+                        ssm_state_size,
+                        n_groups,
+                        conv_kernel,
+                        norm_group_size,
+                        time_step_limit,
+                        ..
+                    },
+                    GenericMixerWeights::Mamba2(mw),
+                ) => {
+                    let (
+                        num_heads,
+                        head_dim,
+                        ssm_state_size,
+                        n_groups,
+                        conv_kernel,
+                        norm_group_size,
+                        dt_limit,
+                    ) = (
+                        *num_heads,
+                        *head_dim,
+                        *ssm_state_size,
+                        *n_groups,
+                        *conv_kernel,
+                        *norm_group_size,
+                        *time_step_limit,
+                    );
+                    let pre_mixer = lspec.pre_mixer_norm.unwrap_or(self.spec.final_norm);
+                    let input_norm = lw
+                        .input_norm
+                        .as_mut()
+                        .context("Mamba2 layer missing input_norm")?;
+                    let d_inner = num_heads * head_dim;
+                    let conv_dim = d_inner + 2 * n_groups * ssm_state_size;
+                    let proj_dim = d_inner + conv_dim + num_heads;
+                    let norm_groups = d_inner / norm_group_size;
+
+                    self.exec.rmsnorm_bf16(
+                        &mut self.residual[..emb_bytes],
+                        input_norm,
+                        &mut self.normed[..emb_bytes],
+                        n_toks,
+                        h,
+                        pre_mixer,
+                    )?;
+                    self.exec.linear_bf16(
+                        &mut self.normed[..emb_bytes],
+                        &mut mw.in_proj,
+                        &mut self.mamba_proj_buf[..n_toks * proj_dim * 2],
+                        n_toks,
+                    )?;
+
+                    let LayerKvCache::Mamba2State {
+                        conv: conv_all,
+                        ssm: ssm_all,
+                        conv_slot_bytes,
+                        ssm_slot_bytes,
+                    } = &mut self.kv_caches[l]
+                    else {
+                        unreachable!("Mamba2 layer missing Mamba2State");
+                    };
+                    let (conv_sb, ssm_sb) = (*conv_slot_bytes, *ssm_slot_bytes);
+
+                    for &(slot, pos0, _, _, row_idx) in &slot_slices_buf[..n_slices] {
+                        let conv_slice = &mut conv_all[slot * conv_sb..(slot + 1) * conv_sb];
+                        let ssm_slice = &mut ssm_all[slot * ssm_sb..(slot + 1) * ssm_sb];
+                        if pos0 == 0 {
+                            conv_slice.fill(0);
+                            ssm_slice.fill(0);
+                        }
+                        let proj_off = row_idx * proj_dim * 2;
+                        let proj_len = rows_per_slice * proj_dim * 2;
+                        let conv_off = row_idx * conv_dim * 2;
+                        let conv_len = rows_per_slice * conv_dim * 2;
+                        let din_off = row_idx * d_inner * 2;
+                        let din_len = rows_per_slice * d_inner * 2;
+
+                        self.exec.runtime.dispatch(
+                            "laminar_mamba2_conv1d_silu",
+                            &mut [
+                                &mut self.mamba_proj_buf[proj_off..proj_off + proj_len],
+                                mw.conv1d_w.as_mut_slice(),
+                                mw.conv1d_b.as_mut_slice(),
+                                conv_slice,
+                                &mut self.mamba_conv_out[conv_off..conv_off + conv_len],
+                            ],
+                            &[
+                                RustCpuScalar::U32(rows_per_slice as u32),
+                                RustCpuScalar::U32(conv_dim as u32),
+                                RustCpuScalar::U32(conv_kernel as u32),
+                                RustCpuScalar::U32(proj_dim as u32),
+                                RustCpuScalar::U32(d_inner as u32),
+                                RustCpuScalar::U32(u32::from(mw.has_conv_bias)),
+                            ],
+                        )?;
+                        self.exec.runtime.dispatch(
+                            "laminar_mamba2_ssd_scan",
+                            &mut [
+                                &mut self.mamba_conv_out[conv_off..conv_off + conv_len],
+                                &mut self.mamba_proj_buf[proj_off..proj_off + proj_len],
+                                mw.dt_bias.as_mut_slice(),
+                                mw.a_neg.as_mut_slice(),
+                                mw.d_skip.as_mut_slice(),
+                                ssm_slice,
+                                &mut self.mamba_ssm_out[din_off..din_off + din_len],
+                            ],
+                            &[
+                                RustCpuScalar::U32(rows_per_slice as u32),
+                                RustCpuScalar::U32(num_heads as u32),
+                                RustCpuScalar::U32(head_dim as u32),
+                                RustCpuScalar::U32(ssm_state_size as u32),
+                                RustCpuScalar::U32(n_groups as u32),
+                                RustCpuScalar::U32(proj_dim as u32),
+                                RustCpuScalar::U32((d_inner + conv_dim) as u32),
+                                RustCpuScalar::F32(dt_limit.0),
+                                RustCpuScalar::F32(dt_limit.1),
+                            ],
+                        )?;
+                        self.exec.runtime.dispatch(
+                            "laminar_mamba_rmsnorm_gated_bf16",
+                            &mut [
+                                &mut self.mamba_ssm_out[din_off..din_off + din_len],
+                                &mut self.mamba_proj_buf[proj_off..proj_off + proj_len],
+                                mw.norm_w.as_mut_slice(),
+                                &mut self.mamba_norm_out[din_off..din_off + din_len],
+                            ],
+                            &[
+                                RustCpuScalar::U32(rows_per_slice as u32),
+                                RustCpuScalar::U32(norm_groups as u32),
+                                RustCpuScalar::U32(norm_group_size as u32),
+                                RustCpuScalar::U32(proj_dim as u32),
+                                RustCpuScalar::U32(0),
+                                RustCpuScalar::F32(pre_mixer.eps),
+                            ],
+                        )?;
+                    }
+
+                    self.exec.linear_bf16(
+                        &mut self.mamba_norm_out[..n_toks * d_inner * 2],
+                        &mut mw.out_proj,
+                        &mut self.sub_out[..emb_bytes],
+                        n_toks,
+                    )?;
+                    self.exec.post_norm_add(
+                        &mut self.residual[..emb_bytes],
+                        &mut self.sub_out[..emb_bytes],
+                        &mut self.normed[..emb_bytes],
+                        lspec.post_mixer_norm.zip(lw.post_attn_norm.as_deref_mut()),
+                        n_toks,
+                        h,
+                    )?;
+                }
+                _ => unreachable!("validated mixer weights match MixerSpec"),
             }
 
-            // O projection + optional post-attention norm + residual add.
-            self.exec.linear_bf16(
-                &mut self.attn_out[..n_toks * q_w * 2],
-                &mut lw.o_proj,
-                &mut self.sub_out[..emb_bytes],
-                n_toks,
-            )?;
-            self.exec.post_norm_add(
-                &mut self.residual[..emb_bytes],
-                &mut self.sub_out[..emb_bytes],
-                &mut self.normed[..emb_bytes],
-                lspec
-                    .post_mixer_norm
-                    .map(|ns| (ns, lw.post_attn_norm.as_mut_slice())),
-                n_toks,
-                h,
-            )?;
+            // 2b. Optional FFN sublayer (`DenseSwiGlu`, `DenseRelu2`, or `Moe`).
+            if let (Some(ffn_spec), Some(ffn_w)) = (&lspec.ffn, &mut lw.ffn) {
+                let pre_ffn_spec = lspec.pre_ffn_norm.unwrap_or(self.spec.final_norm);
+                let pre_ffn_w = lw
+                    .pre_ffn_norm
+                    .as_deref_mut()
+                    .or(lw.post_attn_norm.as_deref_mut())
+                    .context("FFN layer missing pre_ffn_norm / post_attn_norm")?;
+                self.exec.rmsnorm_bf16(
+                    &mut self.residual[..emb_bytes],
+                    pre_ffn_w,
+                    &mut self.normed[..emb_bytes],
+                    n_toks,
+                    h,
+                    pre_ffn_spec,
+                )?;
 
-            // Pre-FFN RMSNorm.
-            let pre_ffn_spec = lspec.pre_ffn_norm.unwrap_or(self.spec.final_norm);
-            let pre_ffn_w = lw
-                .pre_ffn_norm
-                .as_deref_mut()
-                .unwrap_or(lw.post_attn_norm.as_mut_slice());
-            self.exec.rmsnorm_bf16(
-                &mut self.residual[..emb_bytes],
-                pre_ffn_w,
-                &mut self.normed[..emb_bytes],
-                n_toks,
-                h,
-                pre_ffn_spec,
-            )?;
-
-            // FFN (`DenseSwiGlu` with fused NVFP4 fast path, or `DenseRelu2`).
-            let inter = match lspec.ffn {
-                Some(FfnSpec::DenseSwiGlu { intermediate_size }) => {
-                    let mlp_gate = lw
-                        .mlp_gate
-                        .as_mut()
-                        .context("DenseSwiGlu layer missing mlp_gate")?;
-                    let inter_bytes = n_toks * intermediate_size * 2;
-                    if let (LinearWeight::Nvfp4(nv_gate), LinearWeight::Nvfp4(nv_up)) =
-                        (&mut *mlp_gate, &mut lw.mlp_up)
-                    {
-                        self.exec.nvfp4_gate_up_swiglu(
-                            &mut self.normed[..emb_bytes],
-                            nv_gate,
-                            nv_up,
+                match (ffn_spec, ffn_w) {
+                    (FfnSpec::DenseSwiGlu { intermediate_size }, GenericFfnWeights::Dense(dw)) => {
+                        let inter = *intermediate_size;
+                        let mlp_gate = dw
+                            .gate
+                            .as_mut()
+                            .context("DenseSwiGlu layer missing mlp_gate")?;
+                        let inter_bytes = n_toks * inter * 2;
+                        if let (LinearWeight::Nvfp4(nv_gate), LinearWeight::Nvfp4(nv_up)) =
+                            (&mut *mlp_gate, &mut dw.up)
+                        {
+                            self.exec.nvfp4_gate_up_swiglu(
+                                &mut self.normed[..emb_bytes],
+                                nv_gate,
+                                nv_up,
+                                &mut self.mlp_act[..inter_bytes],
+                                n_toks,
+                                inter,
+                                h,
+                            )?;
+                        } else {
+                            self.exec.linear_bf16(
+                                &mut self.normed[..emb_bytes],
+                                mlp_gate,
+                                &mut self.mlp_gate_buf[..inter_bytes],
+                                n_toks,
+                            )?;
+                            self.exec.linear_bf16(
+                                &mut self.normed[..emb_bytes],
+                                &mut dw.up,
+                                &mut self.mlp_up_buf[..inter_bytes],
+                                n_toks,
+                            )?;
+                            self.exec.runtime.dispatch(
+                                "laminar_swiglu_bf16",
+                                &mut [
+                                    &mut self.mlp_gate_buf[..inter_bytes],
+                                    &mut self.mlp_up_buf[..inter_bytes],
+                                    &mut self.mlp_act[..inter_bytes],
+                                ],
+                                &[RustCpuScalar::U32((n_toks * inter) as u32)],
+                            )?;
+                        }
+                        self.exec.linear_bf16(
                             &mut self.mlp_act[..inter_bytes],
+                            &mut dw.down,
+                            &mut self.sub_out[..emb_bytes],
                             n_toks,
+                        )?;
+                    }
+                    (
+                        FfnSpec::DenseRelu2 {
                             intermediate_size,
-                            h,
-                        )?;
-                    } else {
+                            tanh_clamp,
+                        },
+                        GenericFfnWeights::Dense(dw),
+                    ) => {
+                        let inter = *intermediate_size;
+                        let inter_bytes = n_toks * inter * 2;
                         self.exec.linear_bf16(
                             &mut self.normed[..emb_bytes],
-                            mlp_gate,
-                            &mut self.mlp_gate_buf[..inter_bytes],
-                            n_toks,
-                        )?;
-                        self.exec.linear_bf16(
-                            &mut self.normed[..emb_bytes],
-                            &mut lw.mlp_up,
+                            &mut dw.up,
                             &mut self.mlp_up_buf[..inter_bytes],
                             n_toks,
                         )?;
-                        self.exec.runtime.dispatch(
-                            "laminar_swiglu_bf16",
-                            &mut [
-                                &mut self.mlp_gate_buf[..inter_bytes],
-                                &mut self.mlp_up_buf[..inter_bytes],
+                        if tanh_clamp.is_none() {
+                            self.exec.runtime.dispatch(
+                                "laminar_relu2_bf16",
+                                &mut [
+                                    &mut self.mlp_up_buf[..inter_bytes],
+                                    &mut self.mlp_act[..inter_bytes],
+                                ],
+                                &[RustCpuScalar::U32((n_toks * inter) as u32)],
+                            )?;
+                        } else {
+                            relu2_bf16_cpu(
+                                &self.exec.pool,
+                                &self.mlp_up_buf[..inter_bytes],
+                                *tanh_clamp,
                                 &mut self.mlp_act[..inter_bytes],
-                            ],
-                            &[RustCpuScalar::U32((n_toks * intermediate_size) as u32)],
+                            );
+                        }
+                        self.exec.linear_bf16(
+                            &mut self.mlp_act[..inter_bytes],
+                            &mut dw.down,
+                            &mut self.sub_out[..emb_bytes],
+                            n_toks,
                         )?;
                     }
-                    intermediate_size
-                }
-                Some(FfnSpec::DenseRelu2 {
-                    intermediate_size,
-                    tanh_clamp,
-                }) => {
-                    let inter_bytes = n_toks * intermediate_size * 2;
-                    self.exec.linear_bf16(
-                        &mut self.normed[..emb_bytes],
-                        &mut lw.mlp_up,
-                        &mut self.mlp_up_buf[..inter_bytes],
-                        n_toks,
-                    )?;
-                    relu2_bf16_cpu(
-                        &self.exec.pool,
-                        &self.mlp_up_buf[..inter_bytes],
-                        tanh_clamp,
-                        &mut self.mlp_act[..inter_bytes],
-                    );
-                    intermediate_size
-                }
-                _ => unreachable!("validated DenseSwiGlu or DenseRelu2"),
-            };
+                    (
+                        FfnSpec::Moe {
+                            num_experts,
+                            top_k,
+                            expert_intermediate_size,
+                            shared_intermediate_size,
+                            activation: MoeActivation::Relu2,
+                            router:
+                                RouterKind::SigmoidBias {
+                                    n_group,
+                                    topk_group,
+                                },
+                            route_scale,
+                            norm_topk_prob,
+                            ..
+                        },
+                        GenericFfnWeights::Moe(mw),
+                    ) => {
+                        let (ne, tk, e_inter, sh_inter, n_grp, tk_grp, r_scale, norm_tk) = (
+                            *num_experts,
+                            *top_k,
+                            *expert_intermediate_size,
+                            *shared_intermediate_size,
+                            *n_group,
+                            *topk_group,
+                            *route_scale,
+                            *norm_topk_prob,
+                        );
+                        let rl_bytes = n_toks * ne * 4;
+                        let tk_bytes = n_toks * tk * 4;
+                        let eh_bytes = n_toks * tk * e_inter * 2;
 
-            self.exec.linear_bf16(
-                &mut self.mlp_act[..n_toks * inter * 2],
-                &mut lw.mlp_down,
-                &mut self.sub_out[..emb_bytes],
-                n_toks,
-            )?;
-            self.exec.post_norm_add(
-                &mut self.residual[..emb_bytes],
-                &mut self.sub_out[..emb_bytes],
-                &mut self.normed[..emb_bytes],
-                lspec.post_ffn_norm.zip(lw.post_ffn_norm.as_deref_mut()),
-                n_toks,
-                h,
-            )?;
+                        self.exec.router_logits_f32(
+                            &mut self.normed[..emb_bytes],
+                            &mut mw.router_w,
+                            &mut self.moe_router_logits[..rl_bytes],
+                            n_toks,
+                        )?;
+                        if n_grp <= 1 && norm_tk {
+                            use RustCpuScalar::{F32, U32};
+                            self.exec.runtime.dispatch(
+                                "laminar_moe_router_sigmoid_bias_topk",
+                                &mut [
+                                    &mut self.moe_router_logits[..rl_bytes],
+                                    mw.router_bias.as_mut_slice(),
+                                    &mut self.moe_topk_ids[..tk_bytes],
+                                    &mut self.moe_topk_weights[..tk_bytes],
+                                ],
+                                &[
+                                    U32(n_toks as u32),
+                                    U32(ne as u32),
+                                    U32(tk as u32),
+                                    U32(0),
+                                    F32(r_scale),
+                                ],
+                            )?;
+                        } else {
+                            sigmoid_bias_grouped_topk_cpu(
+                                &self.moe_router_logits[..rl_bytes],
+                                &mw.router_bias,
+                                &mut self.moe_topk_ids[..tk_bytes],
+                                &mut self.moe_topk_weights[..tk_bytes],
+                                n_toks,
+                                ne,
+                                tk,
+                                n_grp,
+                                tk_grp,
+                                r_scale,
+                                norm_tk,
+                            );
+                        }
+
+                        match &mut mw.expert_up_slab {
+                            StackedExpertWeights::Bf16 { w, .. } => {
+                                self.exec.runtime.dispatch(
+                                    "laminar_moe_bf16_w1_relu2",
+                                    &mut [
+                                        &mut self.normed[..emb_bytes],
+                                        &mut self.moe_topk_ids[..tk_bytes],
+                                        w.as_mut_slice(),
+                                        &mut self.moe_expert_hidden[..eh_bytes],
+                                    ],
+                                    &[
+                                        RustCpuScalar::U32(n_toks as u32),
+                                        RustCpuScalar::U32(tk as u32),
+                                        RustCpuScalar::U32(h as u32),
+                                        RustCpuScalar::U32(e_inter as u32),
+                                    ],
+                                )?;
+                            }
+                            StackedExpertWeights::Nvfp4 {
+                                w_u8, sc_u8, gs2, ..
+                            } => {
+                                self.exec.runtime.dispatch(
+                                    "laminar_moe_nvfp4_w1_relu2",
+                                    &mut [
+                                        &mut self.normed[..emb_bytes],
+                                        &mut self.moe_topk_ids[..tk_bytes],
+                                        w_u8.as_mut_slice(),
+                                        sc_u8.as_mut_slice(),
+                                        &mut self.moe_expert_hidden[..eh_bytes],
+                                    ],
+                                    &[
+                                        RustCpuScalar::U32(n_toks as u32),
+                                        RustCpuScalar::U32(tk as u32),
+                                        RustCpuScalar::U32(h as u32),
+                                        RustCpuScalar::U32(e_inter as u32),
+                                        RustCpuScalar::F32(*gs2),
+                                    ],
+                                )?;
+                            }
+                        }
+
+                        match &mut mw.expert_down_slab {
+                            StackedExpertWeights::Bf16 { w, .. } => {
+                                self.exec.runtime.dispatch(
+                                    "laminar_moe_bf16_down_combine",
+                                    &mut [
+                                        &mut self.moe_expert_hidden[..eh_bytes],
+                                        &mut self.moe_topk_ids[..tk_bytes],
+                                        &mut self.moe_topk_weights[..tk_bytes],
+                                        w.as_mut_slice(),
+                                        &mut self.sub_out[..emb_bytes],
+                                    ],
+                                    &[
+                                        RustCpuScalar::U32(n_toks as u32),
+                                        RustCpuScalar::U32(tk as u32),
+                                        RustCpuScalar::U32(h as u32),
+                                        RustCpuScalar::U32(e_inter as u32),
+                                    ],
+                                )?;
+                            }
+                            StackedExpertWeights::Nvfp4 {
+                                w_u8, sc_u8, gs2, ..
+                            } => {
+                                self.exec.runtime.dispatch(
+                                    "laminar_moe_nvfp4_w2_combine",
+                                    &mut [
+                                        &mut self.moe_expert_hidden[..eh_bytes],
+                                        &mut self.moe_topk_ids[..tk_bytes],
+                                        &mut self.moe_topk_weights[..tk_bytes],
+                                        w_u8.as_mut_slice(),
+                                        sc_u8.as_mut_slice(),
+                                        &mut self.sub_out[..emb_bytes],
+                                    ],
+                                    &[
+                                        RustCpuScalar::U32(n_toks as u32),
+                                        RustCpuScalar::U32(tk as u32),
+                                        RustCpuScalar::U32(h as u32),
+                                        RustCpuScalar::U32(e_inter as u32),
+                                        RustCpuScalar::F32(*gs2),
+                                    ],
+                                )?;
+                            }
+                        }
+
+                        if let (Some(su), Some(sd)) = (&mut mw.shared_up, &mut mw.shared_down) {
+                            let sh_bytes = n_toks * sh_inter * 2;
+                            self.exec.linear_bf16(
+                                &mut self.normed[..emb_bytes],
+                                su,
+                                &mut self.mlp_up_buf[..sh_bytes],
+                                n_toks,
+                            )?;
+                            self.exec.runtime.dispatch(
+                                "laminar_relu2_bf16",
+                                &mut [
+                                    &mut self.mlp_up_buf[..sh_bytes],
+                                    &mut self.mlp_act[..sh_bytes],
+                                ],
+                                &[RustCpuScalar::U32((n_toks * sh_inter) as u32)],
+                            )?;
+                            self.exec.linear_bf16(
+                                &mut self.mlp_act[..sh_bytes],
+                                sd,
+                                &mut self.moe_shared_out[..emb_bytes],
+                                n_toks,
+                            )?;
+                            self.exec.runtime.dispatch(
+                                "laminar_add_inplace_bf16",
+                                &mut [
+                                    &mut self.sub_out[..emb_bytes],
+                                    &mut self.moe_shared_out[..emb_bytes],
+                                ],
+                                &[RustCpuScalar::U32((n_toks * h) as u32)],
+                            )?;
+                        }
+                    }
+                    _ => unreachable!("validated FFN weights match FfnSpec"),
+                }
+
+                self.exec.post_norm_add(
+                    &mut self.residual[..emb_bytes],
+                    &mut self.sub_out[..emb_bytes],
+                    &mut self.normed[..emb_bytes],
+                    lspec.post_ffn_norm.zip(lw.post_ffn_norm.as_deref_mut()),
+                    n_toks,
+                    h,
+                )?;
+            }
         }
 
         // 3. Final RMSNorm + LM Head + output_multiplier + optional softcap + optional argmax.
@@ -698,15 +1094,45 @@ impl DecoderBackend for CpuDecoderBackend {
         (swa_layers, self.swa_slot_bytes)
     }
 
+    fn mamba_snapshot_layout(&self, _slot: usize) -> Vec<(usize, usize)> {
+        self.kv_caches
+            .iter()
+            .filter_map(|c| match c {
+                LayerKvCache::Mamba2State {
+                    conv_slot_bytes,
+                    ssm_slot_bytes,
+                    ..
+                } => Some((*conv_slot_bytes, *ssm_slot_bytes)),
+                _ => None,
+            })
+            .collect()
+    }
+
     fn copy_swa_snapshot_to_host(&self, slot: usize, snap: &mut SwaPrefixSnapshot) -> Result<()> {
         let swa_off = slot * self.swa_slot_bytes;
         let swa_end = swa_off + self.swa_slot_bytes;
-        let mut idx = 0usize;
+        let mut swa_idx = 0usize;
+        let mut mamba_idx = 0usize;
         for cache in &self.kv_caches {
-            if let LayerKvCache::SwaBf16 { k, v } = cache {
-                snap.swa_k[idx].copy_from_slice(&k[swa_off..swa_end]);
-                snap.swa_v[idx].copy_from_slice(&v[swa_off..swa_end]);
-                idx += 1;
+            match cache {
+                LayerKvCache::SwaBf16 { k, v } => {
+                    snap.swa_k[swa_idx].copy_from_slice(&k[swa_off..swa_end]);
+                    snap.swa_v[swa_idx].copy_from_slice(&v[swa_off..swa_end]);
+                    swa_idx += 1;
+                }
+                LayerKvCache::Mamba2State {
+                    conv,
+                    ssm,
+                    conv_slot_bytes,
+                    ssm_slot_bytes,
+                } => {
+                    let cs = slot * *conv_slot_bytes;
+                    let ss = slot * *ssm_slot_bytes;
+                    snap.mamba_conv[mamba_idx].copy_from_slice(&conv[cs..cs + *conv_slot_bytes]);
+                    snap.mamba_ssm[mamba_idx].copy_from_slice(&ssm[ss..ss + *ssm_slot_bytes]);
+                    mamba_idx += 1;
+                }
+                _ => {}
             }
         }
         Ok(())
@@ -719,12 +1145,28 @@ impl DecoderBackend for CpuDecoderBackend {
     ) -> Result<()> {
         let swa_off = slot * self.swa_slot_bytes;
         let swa_end = swa_off + self.swa_slot_bytes;
-        let mut idx = 0usize;
+        let mut swa_idx = 0usize;
+        let mut mamba_idx = 0usize;
         for cache in &mut self.kv_caches {
-            if let LayerKvCache::SwaBf16 { k, v } = cache {
-                k[swa_off..swa_end].copy_from_slice(&snap.swa_k[idx]);
-                v[swa_off..swa_end].copy_from_slice(&snap.swa_v[idx]);
-                idx += 1;
+            match cache {
+                LayerKvCache::SwaBf16 { k, v } => {
+                    k[swa_off..swa_end].copy_from_slice(&snap.swa_k[swa_idx]);
+                    v[swa_off..swa_end].copy_from_slice(&snap.swa_v[swa_idx]);
+                    swa_idx += 1;
+                }
+                LayerKvCache::Mamba2State {
+                    conv,
+                    ssm,
+                    conv_slot_bytes,
+                    ssm_slot_bytes,
+                } => {
+                    let cs = slot * *conv_slot_bytes;
+                    let ss = slot * *ssm_slot_bytes;
+                    conv[cs..cs + *conv_slot_bytes].copy_from_slice(&snap.mamba_conv[mamba_idx]);
+                    ssm[ss..ss + *ssm_slot_bytes].copy_from_slice(&snap.mamba_ssm[mamba_idx]);
+                    mamba_idx += 1;
+                }
+                _ => {}
             }
         }
         Ok(())
@@ -882,6 +1324,63 @@ impl CpuExec {
             other => {
                 extra_weight_gemm::<2>(&self.pool, x_bf16, other, out_bf16, rows, |v| {
                     f32_to_bf16(v).to_le_bytes()
+                });
+                Ok(())
+            }
+        }
+    }
+
+    fn router_logits_f32(
+        &self,
+        x_bf16: &mut [u8],
+        router_w: &mut LinearWeight<Vec<u8>>,
+        out_f32_bytes: &mut [u8],
+        rows: usize,
+    ) -> Result<()> {
+        use RustCpuScalar::{F32, U32};
+        let (num_experts, in_dim) = router_w.dims();
+        ensure!(
+            x_bf16.len() == rows * in_dim * 2 && out_f32_bytes.len() == rows * num_experts * 4,
+            "router_logits_f32 buffer shape mismatch"
+        );
+        match router_w {
+            LinearWeight::Nvfp4(nv) => self.runtime.dispatch(
+                "laminar_lm_head_nvfp4_f32",
+                &mut [
+                    x_bf16,
+                    nv.w_u8.as_mut_slice(),
+                    nv.sc_u8.as_mut_slice(),
+                    out_f32_bytes,
+                ],
+                &[
+                    F32(nv.gs2),
+                    F32(1.0),
+                    F32(0.0),
+                    U32(rows as u32),
+                    U32(num_experts as u32),
+                    U32(in_dim as u32),
+                ],
+            ),
+            LinearWeight::Bf16 { w, .. } => {
+                let mut x_row = vec![0.0_f32; in_dim];
+                for r in 0..rows {
+                    decode_bf16_slice(&x_bf16[r * in_dim * 2..(r + 1) * in_dim * 2], &mut x_row);
+                    for e in 0..num_experts {
+                        let w_row = &w[e * in_dim * 2..(e + 1) * in_dim * 2];
+                        let mut acc = 0.0_f32;
+                        for (xv, wch) in x_row.iter().zip(w_row.as_chunks::<2>().0) {
+                            let wv = bf16_to_f32(u16::from_le_bytes(*wch));
+                            acc = xv.mul_add(wv, acc);
+                        }
+                        let off = (r * num_experts + e) * 4;
+                        out_f32_bytes[off..off + 4].copy_from_slice(&acc.to_le_bytes());
+                    }
+                }
+                Ok(())
+            }
+            other => {
+                extra_weight_gemm::<4>(&self.pool, x_bf16, other, out_f32_bytes, rows, |v| {
+                    v.to_le_bytes()
                 });
                 Ok(())
             }
@@ -1095,6 +1594,115 @@ fn relu2_bf16_cpu(pool: &RustHybridPool, up: &[u8], tanh_clamp: Option<f32>, out
             *och = f32_to_bf16(act).to_le_bytes();
         }
     });
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "generic group-limited sigmoid+bias top-k router fallback matching NemotronHTopkRouter"
+)]
+pub(super) fn sigmoid_bias_grouped_topk_cpu(
+    logits_f32_bytes: &[u8],
+    bias_f32_bytes: &[u8],
+    topk_ids_bytes: &mut [u8],
+    topk_weights_bytes: &mut [u8],
+    num_tokens: usize,
+    num_experts: usize,
+    top_k: usize,
+    n_group: usize,
+    topk_group: usize,
+    route_scale: f32,
+    norm_topk_prob: bool,
+) {
+    let ng = n_group.max(1);
+    let tkg = topk_group.clamp(1, ng);
+    let per_group = num_experts / ng;
+    let mut scores = vec![0.0_f32; num_experts];
+    let mut choice = vec![0.0_f32; num_experts];
+    let mut used = vec![false; num_experts];
+    let mut group_scores = vec![0.0_f32; ng];
+    let mut group_keep = vec![false; ng];
+
+    for t in 0..num_tokens {
+        for e in 0..num_experts {
+            let l_off = (t * num_experts + e) * 4;
+            let l = f32::from_le_bytes(
+                logits_f32_bytes[l_off..l_off + 4]
+                    .try_into()
+                    .expect("4 bytes"),
+            );
+            let b = f32::from_le_bytes(
+                bias_f32_bytes[e * 4..e * 4 + 4]
+                    .try_into()
+                    .expect("4 bytes"),
+            );
+            let sc = 1.0_f32 / (1.0_f32 + (-l).exp());
+            scores[e] = sc;
+            choice[e] = sc + b;
+            used[e] = false;
+        }
+        if ng > 1 && tkg < ng {
+            for (g, gs) in group_scores.iter_mut().enumerate() {
+                let mut m1 = f32::NEG_INFINITY;
+                let mut m2 = f32::NEG_INFINITY;
+                for &v in &choice[g * per_group..(g + 1) * per_group] {
+                    if v > m1 {
+                        m2 = m1;
+                        m1 = v;
+                    } else if v > m2 {
+                        m2 = v;
+                    }
+                }
+                *gs = if per_group >= 2 { m1 + m2 } else { m1 };
+            }
+            group_keep.fill(false);
+            for _ in 0..tkg {
+                let mut best_g = 0usize;
+                let mut best_v = f32::NEG_INFINITY;
+                for (g, &v) in group_scores.iter().enumerate() {
+                    if !group_keep[g] && v > best_v {
+                        best_v = v;
+                        best_g = g;
+                    }
+                }
+                group_keep[best_g] = true;
+            }
+            for (g, &keep) in group_keep.iter().enumerate() {
+                if !keep {
+                    choice[g * per_group..(g + 1) * per_group].fill(0.0);
+                }
+            }
+        }
+        let mut w_sum = 0.0_f32;
+        for k in 0..top_k {
+            let mut best_e = 0usize;
+            let mut best_v = f32::NEG_INFINITY;
+            for e in 0..num_experts {
+                if !used[e] && choice[e] > best_v {
+                    best_v = choice[e];
+                    best_e = e;
+                }
+            }
+            used[best_e] = true;
+            let dst_off = (t * top_k + k) * 4;
+            topk_ids_bytes[dst_off..dst_off + 4].copy_from_slice(&(best_e as u32).to_le_bytes());
+            w_sum += scores[best_e];
+        }
+        let scale = if norm_topk_prob {
+            route_scale / (w_sum + 1e-20_f32)
+        } else {
+            route_scale
+        };
+        for k in 0..top_k {
+            let dst_off = (t * top_k + k) * 4;
+            let e = u32::from_le_bytes(
+                topk_ids_bytes[dst_off..dst_off + 4]
+                    .try_into()
+                    .expect("4 bytes"),
+            ) as usize;
+            topk_weights_bytes[dst_off..dst_off + 4]
+                .copy_from_slice(&(scores[e] * scale).to_le_bytes());
+        }
+    }
 }
 
 /// Returns `Some((eps, rope_theta, use_rope))` when `(qk_norm, pos_enc, head_dim)` matches
@@ -2208,5 +2816,362 @@ mod tests {
         model.reset_slot(1);
         let fresh = model.prefill_slot(1, &p2, greedy()).unwrap();
         assert_eq!(r2.first_token, fresh);
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        clippy::vec_init_then_push,
+        reason = "constructs a complete 3-layer Nemotron-H M/E/* safetensors fixture"
+    )]
+    fn build_synthetic_nemotron_h_checkpoint(dir: &Path) {
+        let h = 32usize;
+        let vocab = 32usize;
+        let n_q = 4usize;
+        let n_kv = 2usize;
+        let attn_hd = 8usize;
+        let m_heads = 4usize;
+        let m_hd = 8usize;
+        let d_inner = m_heads * m_hd; // 32
+        let d_state = 8usize;
+        let n_groups = 2usize;
+        let conv_kernel = 4usize;
+        let conv_dim = d_inner + 2 * n_groups * d_state; // 32 + 32 = 64
+        let in_proj_dim = d_inner + conv_dim + m_heads; // 32 + 64 + 4 = 100
+        let n_experts = 8usize;
+        let top_k = 2usize;
+        let moe_inter = 16usize;
+        let shared_inter = 16usize;
+
+        let cfg = format!(
+            r#"{{
+                "model_type": "nemotron_h",
+                "architectures": ["NemotronHForCausalLM"],
+                "hidden_size": {h},
+                "vocab_size": {vocab},
+                "num_hidden_layers": 3,
+                "hybrid_override_pattern": "ME*",
+                "num_attention_heads": {n_q},
+                "num_key_value_heads": {n_kv},
+                "head_dim": {attn_hd},
+                "mamba_num_heads": {m_heads},
+                "mamba_head_dim": {m_hd},
+                "ssm_state_size": {d_state},
+                "n_groups": {n_groups},
+                "conv_kernel": {conv_kernel},
+                "use_conv_bias": true,
+                "n_routed_experts": {n_experts},
+                "num_experts_per_tok": {top_k},
+                "moe_intermediate_size": {moe_inter},
+                "moe_shared_expert_intermediate_size": {shared_inter},
+                "n_shared_experts": 1,
+                "n_group": 1,
+                "topk_group": 1,
+                "norm_topk_prob": true,
+                "routed_scaling_factor": 2.5,
+                "layer_norm_epsilon": 1e-5,
+                "tie_word_embeddings": false
+            }}"#
+        );
+        std::fs::write(dir.join("config.json"), cfg).expect("write nemotron_h config.json");
+
+        let mut rng = Rng(0x4E45_4D4F_5452_4F4E);
+        let mut tensors: Vec<(String, Dtype, Vec<usize>, Vec<u8>)> = Vec::new();
+
+        tensors.push((
+            "backbone.embeddings.weight".to_owned(),
+            Dtype::BF16,
+            vec![vocab, h],
+            rand_bf16_matrix(&mut rng, vocab, h, 0.25),
+        ));
+        tensors.push((
+            "backbone.norm_f.weight".to_owned(),
+            Dtype::BF16,
+            vec![h],
+            rand_bf16_matrix(&mut rng, 1, h, 0.2),
+        ));
+        tensors.push((
+            "lm_head.weight".to_owned(),
+            Dtype::BF16,
+            vec![vocab, h],
+            rand_bf16_matrix(&mut rng, vocab, h, 0.2),
+        ));
+
+        // Layer 0: Mamba-2 (`M`)
+        tensors.push((
+            "backbone.layers.0.norm.weight".to_owned(),
+            Dtype::BF16,
+            vec![h],
+            rand_bf16_matrix(&mut rng, 1, h, 0.2),
+        ));
+        tensors.push((
+            "backbone.layers.0.mixer.in_proj.weight".to_owned(),
+            Dtype::BF16,
+            vec![in_proj_dim, h],
+            rand_bf16_matrix(&mut rng, in_proj_dim, h, 0.12),
+        ));
+        tensors.push((
+            "backbone.layers.0.mixer.out_proj.weight".to_owned(),
+            Dtype::BF16,
+            vec![h, d_inner],
+            rand_bf16_matrix(&mut rng, h, d_inner, 0.12),
+        ));
+        tensors.push((
+            "backbone.layers.0.mixer.conv1d.weight".to_owned(),
+            Dtype::BF16,
+            vec![conv_dim, 1, conv_kernel],
+            rand_bf16_matrix(&mut rng, conv_dim, conv_kernel, 0.15),
+        ));
+        tensors.push((
+            "backbone.layers.0.mixer.conv1d.bias".to_owned(),
+            Dtype::BF16,
+            vec![conv_dim],
+            rand_bf16_matrix(&mut rng, 1, conv_dim, 0.05),
+        ));
+        tensors.push((
+            "backbone.layers.0.mixer.dt_bias".to_owned(),
+            Dtype::BF16,
+            vec![m_heads],
+            rand_bf16_matrix(&mut rng, 1, m_heads, 0.2),
+        ));
+        tensors.push((
+            "backbone.layers.0.mixer.A_log".to_owned(),
+            Dtype::BF16,
+            vec![m_heads],
+            rand_bf16_matrix(&mut rng, 1, m_heads, 0.3),
+        ));
+        tensors.push((
+            "backbone.layers.0.mixer.D".to_owned(),
+            Dtype::BF16,
+            vec![m_heads],
+            rand_bf16_matrix(&mut rng, 1, m_heads, 0.3),
+        ));
+        tensors.push((
+            "backbone.layers.0.mixer.norm.weight".to_owned(),
+            Dtype::BF16,
+            vec![d_inner],
+            rand_bf16_matrix(&mut rng, 1, d_inner, 0.2),
+        ));
+
+        // Layer 1: ReLU^2 SigmoidBias MoE (`E`)
+        tensors.push((
+            "backbone.layers.1.norm.weight".to_owned(),
+            Dtype::BF16,
+            vec![h],
+            rand_bf16_matrix(&mut rng, 1, h, 0.2),
+        ));
+        tensors.push((
+            "backbone.layers.1.mixer.gate.weight".to_owned(),
+            Dtype::BF16,
+            vec![n_experts, h],
+            rand_bf16_matrix(&mut rng, n_experts, h, 0.25),
+        ));
+        let bias_bytes: Vec<u8> = (0..n_experts)
+            .flat_map(|i| ((i as f32 - 3.5) * 0.03_f32).to_le_bytes())
+            .collect();
+        tensors.push((
+            "backbone.layers.1.mixer.gate.e_score_correction_bias".to_owned(),
+            Dtype::F32,
+            vec![n_experts],
+            bias_bytes,
+        ));
+        for e in 0..n_experts {
+            tensors.push((
+                format!("backbone.layers.1.mixer.experts.{e}.up_proj.weight"),
+                Dtype::BF16,
+                vec![moe_inter, h],
+                rand_bf16_matrix(&mut rng, moe_inter, h, 0.15),
+            ));
+            tensors.push((
+                format!("backbone.layers.1.mixer.experts.{e}.down_proj.weight"),
+                Dtype::BF16,
+                vec![h, moe_inter],
+                rand_bf16_matrix(&mut rng, h, moe_inter, 0.15),
+            ));
+        }
+        tensors.push((
+            "backbone.layers.1.mixer.shared_experts.up_proj.weight".to_owned(),
+            Dtype::BF16,
+            vec![shared_inter, h],
+            rand_bf16_matrix(&mut rng, shared_inter, h, 0.15),
+        ));
+        tensors.push((
+            "backbone.layers.1.mixer.shared_experts.down_proj.weight".to_owned(),
+            Dtype::BF16,
+            vec![h, shared_inter],
+            rand_bf16_matrix(&mut rng, h, shared_inter, 0.15),
+        ));
+
+        // Layer 2: NoPE GQA Attention (`*`)
+        let q_w = n_q * attn_hd;
+        let kv_w = n_kv * attn_hd;
+        tensors.push((
+            "backbone.layers.2.norm.weight".to_owned(),
+            Dtype::BF16,
+            vec![h],
+            rand_bf16_matrix(&mut rng, 1, h, 0.2),
+        ));
+        tensors.push((
+            "backbone.layers.2.mixer.q_proj.weight".to_owned(),
+            Dtype::BF16,
+            vec![q_w, h],
+            rand_bf16_matrix(&mut rng, q_w, h, 0.15),
+        ));
+        tensors.push((
+            "backbone.layers.2.mixer.k_proj.weight".to_owned(),
+            Dtype::BF16,
+            vec![kv_w, h],
+            rand_bf16_matrix(&mut rng, kv_w, h, 0.15),
+        ));
+        tensors.push((
+            "backbone.layers.2.mixer.v_proj.weight".to_owned(),
+            Dtype::BF16,
+            vec![kv_w, h],
+            rand_bf16_matrix(&mut rng, kv_w, h, 0.15),
+        ));
+        tensors.push((
+            "backbone.layers.2.mixer.o_proj.weight".to_owned(),
+            Dtype::BF16,
+            vec![h, q_w],
+            rand_bf16_matrix(&mut rng, h, q_w, 0.15),
+        ));
+
+        write_safetensors(dir, &tensors);
+    }
+
+    fn verify_nemotron_h_backend<B: crate::decoder_engine::DecoderBackend>(
+        label: &str,
+        model: &mut GenericDecoderEngine<B>,
+        prompt: &[u32],
+        ref_prefill_logits: &[f32],
+        ref_tokens: &[u32],
+    ) {
+        let logits = model.prefill(prompt).expect("prefill");
+        let max_diff = logits
+            .iter()
+            .zip(ref_prefill_logits.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_diff < 5e-2,
+            "[{label}] prefill logit max_diff={max_diff:.5} exceeds 5e-2"
+        );
+        let mut cur = logits
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map_or(0, |(i, _)| i as u32);
+        let mut got = vec![cur];
+        for _ in 1..ref_tokens.len() {
+            cur = model
+                .step_batch_tokens(&[0], &[cur], &[greedy()])
+                .expect("step_batch_tokens")[0];
+            got.push(cur);
+        }
+        assert_eq!(
+            got, ref_tokens,
+            "[{label}] greedy decode token mismatch vs RustCpu (max_prefill_diff={max_diff:.5})"
+        );
+
+        // Multi-turn Mamba-2 prefix snapshot save/restore verification.
+        model.reset();
+        let turn1 = [1u32, 5, 9, 13, 17, 21];
+        let r1 = model
+            .prefill_slot_cached(0, &turn1, &turn1, &[], &[3], greedy())
+            .expect("turn1 cached prefill");
+        assert_eq!(r1.cached_tokens, 0);
+
+        let turn2 = [1u32, 5, 9, 25, 29];
+        let r2 = model
+            .prefill_slot_cached(0, &turn2, &turn2, &[], &[], greedy())
+            .expect("turn2 cached prefill");
+        assert_eq!(
+            r2.cached_tokens, 3,
+            "[{label}] expected Mamba-2 prefix snapshot hit at 3 tokens"
+        );
+        let mut cached_seq = vec![r2.first_token];
+        let mut tok = r2.first_token;
+        for _ in 0..4 {
+            tok = model
+                .step_batch_tokens(&[0], &[tok], &[greedy()])
+                .expect("cached step")[0];
+            cached_seq.push(tok);
+        }
+
+        // Cold prefill on slot 1 must produce 100% identical tokens!
+        model.reset_slot(1);
+        let cold_first = model
+            .prefill_slot(1, &turn2, greedy())
+            .expect("cold prefill");
+        let mut cold_seq = vec![cold_first];
+        let mut ctok = cold_first;
+        for _ in 0..4 {
+            ctok = model
+                .step_batch_tokens(&[1], &[ctok], &[greedy()])
+                .expect("cold step")[0];
+            cold_seq.push(ctok);
+        }
+        assert_eq!(
+            cached_seq, cold_seq,
+            "[{label}] Mamba-2 prefix snapshot restore diverged from cold prefill"
+        );
+    }
+
+    #[test]
+    fn synthetic_nemotron_h_multi_backend_parity_and_mamba2_snapshot() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        build_synthetic_nemotron_h_checkpoint(dir.path());
+
+        let prompt = [1u32, 5, 9, 13, 17, 21];
+        let mut cpu =
+            GenericCpuDecoderModel::load(dir.path(), 128, 2).expect("load nemotron_h on RustCpu");
+        let ref_logits = cpu.prefill(&prompt).expect("cpu prefill");
+        assert!(
+            ref_logits.iter().all(|v| v.is_finite()),
+            "CPU Nemotron-H logits contain non-finite values"
+        );
+        let mut cur = ref_logits
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map_or(0, |(i, _)| i as u32);
+        let mut ref_tokens = vec![cur];
+        for _ in 0..6 {
+            cur = cpu
+                .step_batch_tokens(&[0], &[cur], &[greedy()])
+                .expect("cpu step")[0];
+            ref_tokens.push(cur);
+        }
+
+        // Verify CPU Mamba-2 prefix snapshot save/restore + self-parity.
+        cpu.reset();
+        verify_nemotron_h_backend("RustCpu", &mut cpu, &prompt, &ref_logits, &ref_tokens);
+
+        #[cfg(target_os = "macos")]
+        {
+            let mut metal =
+                crate::decoder_engine::GenericMetalDecoderModel::load(dir.path(), 128, 2)
+                    .expect("load nemotron_h on Metal");
+            verify_nemotron_h_backend("Metal", &mut metal, &prompt, &ref_logits, &ref_tokens);
+        }
+
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        {
+            let mut cuda = crate::decoder_engine::GenericCudaDecoderModel::load(dir.path(), 128, 2)
+                .expect("load nemotron_h on CUDA");
+            verify_nemotron_h_backend("CUDA", &mut cuda, &prompt, &ref_logits, &ref_tokens);
+        }
+
+        #[cfg(feature = "vulkan")]
+        {
+            let has_vk = laminar_runtime::vulkan::VulkanRuntime::new().is_ok();
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            assert!(has_vk, "expected Vulkan runtime on Linux/Windows test host");
+            if has_vk {
+                let mut vk =
+                    crate::decoder_engine::GenericVulkanDecoderModel::load(dir.path(), 128, 2)
+                        .expect("load nemotron_h on Vulkan");
+                verify_nemotron_h_backend("Vulkan", &mut vk, &prompt, &ref_logits, &ref_tokens);
+            }
+        }
     }
 }

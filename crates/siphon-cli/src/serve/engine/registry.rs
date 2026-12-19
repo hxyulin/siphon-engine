@@ -54,7 +54,7 @@ impl ArchDispatch {
 pub struct ModelRegistry;
 
 impl ModelRegistry {
-    /// Dense GQA decoder families automatically served by `GenericDecoderEngine`.
+    /// Decoder families automatically served by `GenericDecoderEngine`.
     #[must_use]
     pub const fn supported_dense_arches() -> &'static [&'static str] {
         &[
@@ -65,6 +65,7 @@ impl ModelRegistry {
             "gemma3",
             "mistral",
             "muse_glimmer",
+            "nemotron_h",
         ]
     }
 
@@ -87,7 +88,9 @@ impl ModelRegistry {
             "inkling2" => ArchDispatch::Inkling2,
             "qwen4_moe" => ArchDispatch::Qwen4Moe,
             "mistral5" => ArchDispatch::Mistral5,
-            _ if spec.is_dense_gqa() => ArchDispatch::GenericDecoder(Box::new(spec)),
+            _ if spec.is_generic_decoder_supported() => {
+                ArchDispatch::GenericDecoder(Box::new(spec))
+            }
             _ => {
                 let reason = if spec.has_moe() {
                     format!(

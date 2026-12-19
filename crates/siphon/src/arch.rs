@@ -883,7 +883,8 @@ mod tests {
         assert_eq!(cfg.hidden_size(), Some(2688));
         assert_eq!(cfg.num_hidden_layers(), Some(3));
         assert_eq!(cfg.vocab_size(), Some(131_072));
-        assert!(!cfg.capabilities().serve_cuda);
+        assert!(cfg.capabilities().serve_cuda);
+        assert!(cfg.capabilities().serve_metal);
         assert!(cfg.summary_line().contains("arch nemotron_h"));
 
         // Mixtral MoE reports serve_cuda=false via DecoderArchSpec::capabilities

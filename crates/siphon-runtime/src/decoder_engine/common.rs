@@ -100,6 +100,10 @@ pub(super) const fn is_layer_nvfp4_kv(mixer: &MixerSpec, requested_kv: DecoderKv
 
 /// Maximum per-layer dimensions and KV-mode summary scanned once from a [`DecoderArchSpec`].
 #[derive(Clone, Copy, Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "orthogonal per-architecture operator feature flags derived from DecoderArchSpec"
+)]
 pub(super) struct DecoderDimSummary {
     pub max_q_w: usize,
     pub max_kv_w: usize,
@@ -107,6 +111,16 @@ pub(super) struct DecoderDimSummary {
     pub max_hd: usize,
     pub max_inter: usize,
     pub max_window: usize,
+    pub max_mamba_in_proj: usize,
+    pub max_mamba_conv_dim: usize,
+    pub max_mamba_d_inner: usize,
+    pub max_moe_experts: usize,
+    pub max_moe_topk: usize,
+    pub max_moe_inter: usize,
+    pub max_shared_inter: usize,
+    pub has_gqa: bool,
+    pub has_mamba2: bool,
+    pub has_moe: bool,
     pub has_weightless_128: bool,
     pub has_bf16_kv: bool,
     pub has_nvfp4_kv: bool,
@@ -123,42 +137,89 @@ impl DecoderDimSummary {
             max_hd: 0,
             max_inter: 0,
             max_window: 0,
+            max_mamba_in_proj: 0,
+            max_mamba_conv_dim: 0,
+            max_mamba_d_inner: 0,
+            max_moe_experts: 0,
+            max_moe_topk: 0,
+            max_moe_inter: 0,
+            max_shared_inter: 0,
+            has_gqa: false,
+            has_mamba2: false,
+            has_moe: false,
             has_weightless_128: false,
             has_bf16_kv: false,
             has_nvfp4_kv: false,
         };
         for lspec in &spec.layers {
-            if let MixerSpec::GqaAttn {
-                n_q,
-                n_kv,
-                head_dim,
-                window,
-                qk_norm,
-                ..
-            } = lspec.mixer
-            {
-                s.max_q_w = s.max_q_w.max(n_q * head_dim);
-                s.max_kv_w = s.max_kv_w.max(n_kv * head_dim);
-                s.max_n_q = s.max_n_q.max(n_q);
-                s.max_hd = s.max_hd.max(head_dim);
-                s.max_window = s.max_window.max(window.unwrap_or(0));
-                if head_dim == 128 && matches!(qk_norm, QkNormSpec::Weightless { .. }) {
-                    s.has_weightless_128 = true;
+            match lspec.mixer {
+                MixerSpec::GqaAttn {
+                    n_q,
+                    n_kv,
+                    head_dim,
+                    window,
+                    qk_norm,
+                    ..
+                } => {
+                    s.has_gqa = true;
+                    s.max_q_w = s.max_q_w.max(n_q * head_dim);
+                    s.max_kv_w = s.max_kv_w.max(n_kv * head_dim);
+                    s.max_n_q = s.max_n_q.max(n_q);
+                    s.max_hd = s.max_hd.max(head_dim);
+                    s.max_window = s.max_window.max(window.unwrap_or(0));
+                    if head_dim == 128 && matches!(qk_norm, QkNormSpec::Weightless { .. }) {
+                        s.has_weightless_128 = true;
+                    }
+                    if is_layer_nvfp4_kv(&lspec.mixer, requested_kv) {
+                        s.has_nvfp4_kv = true;
+                    } else {
+                        s.has_bf16_kv = true;
+                    }
                 }
-                if is_layer_nvfp4_kv(&lspec.mixer, requested_kv) {
-                    s.has_nvfp4_kv = true;
-                } else {
-                    s.has_bf16_kv = true;
+                MixerSpec::Mamba2 {
+                    num_heads,
+                    head_dim,
+                    ssm_state_size,
+                    n_groups,
+                    ..
+                } => {
+                    s.has_mamba2 = true;
+                    let d_inner = num_heads * head_dim;
+                    let conv_dim = d_inner + 2 * n_groups * ssm_state_size;
+                    let proj_dim = d_inner + conv_dim + num_heads;
+                    s.max_mamba_d_inner = s.max_mamba_d_inner.max(d_inner);
+                    s.max_mamba_conv_dim = s.max_mamba_conv_dim.max(conv_dim);
+                    s.max_mamba_in_proj = s.max_mamba_in_proj.max(proj_dim);
                 }
+                _ => {}
             }
-            if let Some(
-                FfnSpec::DenseSwiGlu { intermediate_size }
-                | FfnSpec::DenseRelu2 {
-                    intermediate_size, ..
-                },
-            ) = lspec.ffn
-            {
-                s.max_inter = s.max_inter.max(intermediate_size);
+            match lspec.ffn {
+                Some(
+                    FfnSpec::DenseSwiGlu { intermediate_size }
+                    | FfnSpec::DenseRelu2 {
+                        intermediate_size, ..
+                    },
+                ) => {
+                    s.max_inter = s.max_inter.max(intermediate_size);
+                }
+                Some(FfnSpec::Moe {
+                    num_experts,
+                    top_k,
+                    expert_intermediate_size,
+                    shared_intermediate_size,
+                    ..
+                }) => {
+                    s.has_moe = true;
+                    s.max_moe_experts = s.max_moe_experts.max(num_experts);
+                    s.max_moe_topk = s.max_moe_topk.max(top_k);
+                    s.max_moe_inter = s.max_moe_inter.max(expert_intermediate_size);
+                    s.max_shared_inter = s.max_shared_inter.max(shared_intermediate_size);
+                    s.max_inter = s
+                        .max_inter
+                        .max(expert_intermediate_size)
+                        .max(shared_intermediate_size);
+                }
+                None => {}
             }
         }
         s
@@ -213,12 +274,13 @@ pub(super) struct KvSizing {
     pub swa_slot_bytes: usize,
 }
 
-/// Loads `config.json` from `model_dir` and ensures the checkpoint is a dense GQA decoder.
+/// Loads `config.json` from `model_dir` and ensures the checkpoint is supported by
+/// `GenericDecoderEngine` (`GqaAttn | Mamba2 | None` mixers + `DenseSwiGlu | DenseRelu2 | Relu2 MoE | None` FFNs).
 pub(super) fn load_and_validate_dense_gqa_spec(model_dir: &Path) -> Result<DecoderArchSpec> {
     let spec = DecoderArchSpec::from_hf_config_json(model_dir)?;
     ensure!(
-        spec.is_dense_gqa(),
-        "GenericDecoderEngine requires a dense GQA architecture, got `{}`",
+        spec.is_generic_decoder_supported(),
+        "GenericDecoderEngine does not yet support architecture `{}`",
         spec.arch_name
     );
     Ok(spec)
@@ -288,8 +350,8 @@ pub(super) fn decoder_weight_bytes<B: DeviceBuffer>(
         + lm_head.byte_len()
 }
 
-/// Allocates per-layer SWA BF16 and global BF16/NVFP4 KV caches onto `alloc`, returning
-/// `(kv_caches, total_kv_bytes)`.
+/// Allocates per-layer SWA BF16, global BF16/NVFP4 KV caches, and Mamba-2 recurrent states onto
+/// `alloc`, returning `(kv_caches, total_kv_bytes)`.
 pub(super) fn allocate_layer_kv_caches<A: DeviceAllocator>(
     spec: &DecoderArchSpec,
     alloc: &A,
@@ -300,40 +362,69 @@ pub(super) fn allocate_layer_kv_caches<A: DeviceAllocator>(
     let mut kv_caches = Vec::with_capacity(spec.layers.len());
     let mut kv_bytes = 0usize;
     for lspec in &spec.layers {
-        let MixerSpec::GqaAttn {
-            n_kv,
-            head_dim,
-            window,
-            ..
-        } = lspec.mixer
-        else {
-            unreachable!("validated dense GQA");
-        };
-        let kv_w = n_kv * head_dim;
-        if window.is_some() {
-            let bytes = sizing.swa_ring_cap * kv_w * 2 * max_batch;
-            kv_bytes += bytes * 2;
-            kv_caches.push(LayerKvCache::SwaBf16 {
-                k: alloc.alloc_zeros(bytes)?,
-                v: alloc.alloc_zeros(bytes)?,
-            });
-        } else if is_layer_nvfp4_kv(&lspec.mixer, requested_kv) {
-            let data_bytes = sizing.capacity * n_kv * 64;
-            let sc_bytes = sizing.capacity * n_kv * 8;
-            kv_bytes += (data_bytes + sc_bytes) * 2;
-            kv_caches.push(LayerKvCache::GlobalNvfp4 {
-                k_u8: alloc.alloc_zeros(data_bytes)?,
-                k_sc: alloc.alloc_zeros(sc_bytes)?,
-                v_u8: alloc.alloc_zeros(data_bytes)?,
-                v_sc: alloc.alloc_zeros(sc_bytes)?,
-            });
-        } else {
-            let bytes = sizing.capacity * kv_w * 2;
-            kv_bytes += bytes * 2;
-            kv_caches.push(LayerKvCache::GlobalBf16 {
-                k: alloc.alloc_zeros(bytes)?,
-                v: alloc.alloc_zeros(bytes)?,
-            });
+        match lspec.mixer {
+            MixerSpec::None => {
+                kv_caches.push(LayerKvCache::None);
+            }
+            MixerSpec::GqaAttn {
+                n_kv,
+                head_dim,
+                window,
+                ..
+            } => {
+                let kv_w = n_kv * head_dim;
+                if window.is_some() {
+                    let bytes = sizing.swa_ring_cap * kv_w * 2 * max_batch;
+                    kv_bytes += bytes * 2;
+                    kv_caches.push(LayerKvCache::SwaBf16 {
+                        k: alloc.alloc_zeros(bytes)?,
+                        v: alloc.alloc_zeros(bytes)?,
+                    });
+                } else if is_layer_nvfp4_kv(&lspec.mixer, requested_kv) {
+                    let data_bytes = sizing.capacity * n_kv * 64;
+                    let sc_bytes = sizing.capacity * n_kv * 8;
+                    kv_bytes += (data_bytes + sc_bytes) * 2;
+                    kv_caches.push(LayerKvCache::GlobalNvfp4 {
+                        k_u8: alloc.alloc_zeros(data_bytes)?,
+                        k_sc: alloc.alloc_zeros(sc_bytes)?,
+                        v_u8: alloc.alloc_zeros(data_bytes)?,
+                        v_sc: alloc.alloc_zeros(sc_bytes)?,
+                    });
+                } else {
+                    let bytes = sizing.capacity * kv_w * 2;
+                    kv_bytes += bytes * 2;
+                    kv_caches.push(LayerKvCache::GlobalBf16 {
+                        k: alloc.alloc_zeros(bytes)?,
+                        v: alloc.alloc_zeros(bytes)?,
+                    });
+                }
+            }
+            MixerSpec::Mamba2 {
+                num_heads,
+                head_dim,
+                ssm_state_size,
+                n_groups,
+                conv_kernel,
+                ..
+            } => {
+                let d_inner = num_heads * head_dim;
+                let conv_dim = d_inner + 2 * n_groups * ssm_state_size;
+                let state_len = conv_kernel.saturating_sub(1);
+                let conv_slot_bytes = (conv_dim * state_len * 4).max(4);
+                let ssm_slot_bytes = (num_heads * head_dim * ssm_state_size * 4).max(4);
+                let total_conv = conv_slot_bytes * max_batch;
+                let total_ssm = ssm_slot_bytes * max_batch;
+                kv_bytes += total_conv + total_ssm;
+                kv_caches.push(LayerKvCache::Mamba2State {
+                    conv: alloc.alloc_zeros(total_conv)?,
+                    ssm: alloc.alloc_zeros(total_ssm)?,
+                    conv_slot_bytes,
+                    ssm_slot_bytes,
+                });
+            }
+            ref other => {
+                bail!("allocate_layer_kv_caches does not support mixer {other:?}")
+            }
         }
     }
     Ok((kv_caches, kv_bytes))

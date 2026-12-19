@@ -18,11 +18,12 @@ use cudarc::driver::{
     CudaFunction, CudaModule, CudaSlice, CudaStream, DevicePtr as _, LaunchConfig,
 };
 use siphon::{
-    DecoderArchSpec, DecoderKvMode, FfnSpec, MAX_ATTN_PART_SLOTS, MixerSpec, MuseGlimmerConfig,
-    MuseGlimmerVramBudget, NormKind, PosEncSpec, QkNormSpec, SamplingParams, vision::PreparedImage,
+    DecoderArchSpec, DecoderKvMode, FfnSpec, MAX_ATTN_PART_SLOTS, MixerSpec, MoeActivation,
+    MuseGlimmerConfig, MuseGlimmerVramBudget, NormKind, PosEncSpec, QkNormSpec, RouterKind,
+    SamplingParams, vision::PreparedImage,
 };
 use siphon_kernels::{
-    CanonicalBundleSpec, CanonicalWeightPrecision, KernelJitCache,
+    CanonicalBundleSpec, CanonicalMoeKind, CanonicalWeightPrecision, KernelJitCache,
     canonical_bundle_spec_for_generic_decoder_with_options,
 };
 
@@ -30,13 +31,16 @@ use crate::{
     decoder_engine::{
         DEFAULT_DECODER_PREFILL_CHUNK, DecoderBackend, DecoderKvAddressing, DecoderLoadOptions,
         EncodedVisionBatch, GenericDecoderEngine, MAX_DECODER_LOGIT_ROWS,
-        apply_rope_and_kv_append_host, bf16_logits_to_f32_host, detect_loaded_weight_precisions,
-        norm_plus_one_flag, run_gqa_attn_host,
+        apply_rope_and_kv_append_host, bf16_logits_to_f32_host, cpu::sigmoid_bias_grouped_topk_cpu,
+        detect_loaded_weight_precisions, norm_plus_one_flag, run_gqa_attn_host,
     },
     dflash2_generic::{Dflash2DraftStep, Dflash2Spec, Dflash2VerifyOutcome},
     gpu::{Gpu, GraphCache, KernelArgs, capture_graph, load_module},
     kv_pool::SwaPrefixSnapshot,
-    linear_weights::{GenericLayerWeights, LayerKvCache, LinearWeight, Nvfp4Linear},
+    linear_weights::{
+        GenericAttnWeights, GenericDenseFfnWeights, GenericFfnWeights, GenericLayerWeights,
+        GenericMixerWeights, LayerKvCache, LinearWeight, Nvfp4Linear, StackedExpertWeights,
+    },
     muse_glimmer_vision::MuseGlimmerVisionCuda,
     weight_loader::{
         HostEmbedTable, load_bf16_vec, load_nvfp4_linear, load_target_layer_weights,
@@ -119,8 +123,40 @@ pub(super) struct W4a8CudaKernels {
     pub(super) gemm_nvfp4_w4a8_prefill_gate_up_swiglu: CudaFunction,
 }
 
+const SIPHON_ROUTER_GEMM_BF16_F32_CUDA: &str = r#"
+extern "C" __global__ void siphon_router_gemm_bf16_f32(
+    const unsigned short* __restrict__ x,
+    const unsigned short* __restrict__ w,
+    float* __restrict__ y,
+    unsigned int m,
+    unsigned int n,
+    unsigned int k
+) {
+    unsigned int lane = threadIdx.x & 31u;
+    unsigned int warp = threadIdx.x >> 5u;
+    unsigned int col = blockIdx.x * 4u + warp;
+    unsigned int row = blockIdx.y;
+    if (row >= m || col >= n) return;
+    const unsigned short* xr = x + (unsigned long long)row * k;
+    const unsigned short* wr = w + (unsigned long long)col * k;
+    float acc = 0.0f;
+    for (unsigned int i = lane; i < k; i += 32u) {
+        float xv = __uint_as_float(((unsigned int)xr[i]) << 16u);
+        float wv = __uint_as_float(((unsigned int)wr[i]) << 16u);
+        acc = fmaf(xv, wv, acc);
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        acc += __shfl_xor_sync(0xffffffffu, acc, off);
+    }
+    if (lane == 0u) {
+        y[(unsigned long long)row * n + col] = acc;
+    }
+}
+"#;
+
 pub(super) struct GenericCudaKernels {
     _module: Arc<CudaModule>,
+    _router_module: Option<Arc<CudaModule>>,
     pub(super) rmsnorm_bf16: CudaFunction,
     pub(super) post_norm_add_rmsnorm: CudaFunction,
     pub(super) embed_nvfp4: Option<CudaFunction>,
@@ -139,13 +175,27 @@ pub(super) struct GenericCudaKernels {
     pub(super) gqa_attn_bf16_batched: Option<CudaFunction>,
     pub(super) gqa_attn_nvfp4_splitk_batched: Option<CudaFunction>,
     pub(super) swiglu_bf16: CudaFunction,
+    pub(super) relu2_bf16: CudaFunction,
     pub(super) add_inplace_bf16: CudaFunction,
     pub(super) argmax_f32: CudaFunction,
+    pub(super) router_gemm_bf16_f32: Option<CudaFunction>,
+    pub(super) moe_router_sigmoid_bias: Option<CudaFunction>,
+    pub(super) moe_bf16_w1_relu2: Option<CudaFunction>,
+    pub(super) moe_nvfp4_w1_relu2: Option<CudaFunction>,
+    pub(super) moe_bf16_down_combine: Option<CudaFunction>,
+    pub(super) moe_nvfp4_w2_combine: Option<CudaFunction>,
+    pub(super) mamba2_conv1d_silu: Option<CudaFunction>,
+    pub(super) mamba2_ssd_scan: Option<CudaFunction>,
+    pub(super) mamba_rmsnorm_gated: Option<CudaFunction>,
     pub(super) dflash: Option<DflashCudaKernels>,
 }
 
 impl GenericCudaKernels {
-    fn load(module: Arc<CudaModule>, bundle_spec: &CanonicalBundleSpec) -> Result<Self> {
+    fn load(
+        ctx: &Arc<cudarc::driver::CudaContext>,
+        module: Arc<CudaModule>,
+        bundle_spec: &CanonicalBundleSpec,
+    ) -> Result<Self> {
         let selected: BTreeSet<&str> = bundle_spec.selected_kernel_names().into_iter().collect();
         let f = |name: &str| {
             module
@@ -168,6 +218,20 @@ impl GenericCudaKernels {
         let has_w4a8 = bundle_spec
             .weight_precisions
             .contains(&CanonicalWeightPrecision::Nvfp4W4A8);
+        let has_moe = bundle_spec.moe != CanonicalMoeKind::None;
+        let (_router_module, router_gemm_bf16_f32) = if has_moe {
+            let ptx = cudarc::nvrtc::compile_ptx(SIPHON_ROUTER_GEMM_BF16_F32_CUDA)
+                .context("compiling siphon_router_gemm_bf16_f32 PTX via NVRTC")?;
+            let rmod = ctx
+                .load_module(ptx)
+                .context("loading siphon_router_gemm_bf16_f32 CUDA module")?;
+            let rfn = rmod
+                .load_function("siphon_router_gemm_bf16_f32")
+                .context("loading siphon_router_gemm_bf16_f32 CUDA kernel")?;
+            (Some(rmod), Some(rfn))
+        } else {
+            (None, None)
+        };
         let nvfp4 = if has_nvfp4 {
             Some(Nvfp4CudaKernels {
                 gemv_nvfp4: f("laminar_gemv_nvfp4_bf16")?,
@@ -238,10 +302,21 @@ impl GenericCudaKernels {
             gqa_attn_bf16_batched: opt("laminar_gqa_attn_bf16_batched")?,
             gqa_attn_nvfp4_splitk_batched: opt("laminar_gqa_attn_nvfp4_splitk_batched")?,
             swiglu_bf16: f("laminar_swiglu_bf16")?,
+            relu2_bf16: f("laminar_relu2_bf16")?,
             add_inplace_bf16: f("laminar_add_inplace_bf16")?,
             argmax_f32: f("laminar_argmax_f32")?,
+            router_gemm_bf16_f32,
+            moe_router_sigmoid_bias: opt("laminar_moe_router_sigmoid_bias_topk")?,
+            moe_bf16_w1_relu2: opt("laminar_moe_bf16_w1_relu2")?,
+            moe_nvfp4_w1_relu2: opt("laminar_moe_nvfp4_w1_relu2")?,
+            moe_bf16_down_combine: opt("laminar_moe_bf16_down_combine")?,
+            moe_nvfp4_w2_combine: opt("laminar_moe_nvfp4_w2_combine")?,
+            mamba2_conv1d_silu: opt("laminar_mamba2_conv1d_silu")?,
+            mamba2_ssd_scan: opt("laminar_mamba2_ssd_scan")?,
+            mamba_rmsnorm_gated: opt("laminar_mamba_rmsnorm_gated_bf16")?,
             dflash,
             _module: module,
+            _router_module,
         })
     }
 }
@@ -280,6 +355,15 @@ pub struct CudaDecoderBackend {
     mlp_gate_buf: Option<CudaSlice<u8>>,
     mlp_up_buf: Option<CudaSlice<u8>>,
     mlp_act: CudaSlice<u8>,
+    mamba_proj_buf: Option<CudaSlice<u8>>,
+    mamba_conv_out: Option<CudaSlice<u8>>,
+    mamba_ssm_out: Option<CudaSlice<u8>>,
+    mamba_norm_out: Option<CudaSlice<u8>>,
+    moe_router_logits: Option<CudaSlice<u8>>,
+    moe_topk_ids: Option<CudaSlice<u8>>,
+    moe_topk_weights: Option<CudaSlice<u8>>,
+    moe_expert_hidden: Option<CudaSlice<u8>>,
+    moe_shared_out: Option<CudaSlice<u8>>,
     part_o: CudaSlice<f32>,
     part_ml: CudaSlice<f32>,
     logits_bf16: Option<CudaSlice<u8>>,
@@ -557,7 +641,7 @@ impl CudaDecoderBackend {
             )
         })?;
         let module = load_module(gpu.context(), &stem, &cubin_bytes)?;
-        let kernels = GenericCudaKernels::load(module, &bundle_spec)?;
+        let kernels = GenericCudaKernels::load(gpu.context(), module, &bundle_spec)?;
 
         let sizing = dims.kv_sizing(opts.capacity);
         let effective_kv_mode = dims.effective_kv_mode();
@@ -597,13 +681,15 @@ impl CudaDecoderBackend {
         } else {
             None
         };
-        let need_sep_mlp = layers.iter().any(|lw| {
-            !matches!(
-                (lw.mlp_gate.as_ref(), &lw.mlp_up),
+        let need_sep_mlp = layers.iter().any(|lw| match &lw.ffn {
+            Some(GenericFfnWeights::Dense(dw)) => !matches!(
+                (dw.gate.as_ref(), &dw.up),
                 (Some(LinearWeight::Nvfp4(_)), LinearWeight::Nvfp4(_))
-            )
+            ),
+            Some(GenericFfnWeights::Moe(mw)) => mw.shared_up.is_some(),
+            None => false,
         });
-        let (mlp_gate_buf, mlp_up_buf) = if need_sep_mlp {
+        let (mlp_gate_buf, mlp_up_buf) = if need_sep_mlp && dims.max_inter > 0 {
             (
                 Some(stream.alloc_zeros::<u8>(max_chunk * dims.max_inter * 2)?),
                 Some(stream.alloc_zeros::<u8>(max_chunk * dims.max_inter * 2)?),
@@ -611,6 +697,34 @@ impl CudaDecoderBackend {
         } else {
             (None, None)
         };
+        let (mamba_proj_buf, mamba_conv_out, mamba_ssm_out, mamba_norm_out) = if dims.has_mamba2 {
+            (
+                Some(stream.alloc_zeros::<u8>(max_chunk * dims.max_mamba_in_proj * 2)?),
+                Some(stream.alloc_zeros::<u8>(max_chunk * dims.max_mamba_conv_dim * 2)?),
+                Some(stream.alloc_zeros::<u8>(max_chunk * dims.max_mamba_d_inner * 2)?),
+                Some(stream.alloc_zeros::<u8>(max_chunk * dims.max_mamba_d_inner * 2)?),
+            )
+        } else {
+            (None, None, None, None)
+        };
+        let (moe_router_logits, moe_topk_ids, moe_topk_weights, moe_expert_hidden, moe_shared_out) =
+            if dims.has_moe {
+                (
+                    Some(stream.alloc_zeros::<u8>(max_chunk * dims.max_moe_experts * 4)?),
+                    Some(stream.alloc_zeros::<u8>(max_chunk * dims.max_moe_topk * 4)?),
+                    Some(stream.alloc_zeros::<u8>(max_chunk * dims.max_moe_topk * 4)?),
+                    Some(stream.alloc_zeros::<u8>(
+                        max_chunk * dims.max_moe_topk * dims.max_moe_inter * 2,
+                    )?),
+                    if dims.max_shared_inter > 0 {
+                        Some(stream.alloc_zeros::<u8>(max_chunk * h * 2)?)
+                    } else {
+                        None
+                    },
+                )
+            } else {
+                (None, None, None, None, None)
+            };
         let tok_buf = if include_nvfp4_embed {
             Some(stream.alloc_zeros::<u32>(max_chunk)?)
         } else {
@@ -655,7 +769,8 @@ impl CudaDecoderBackend {
         let verify_scratch =
             DflashVerifyScratch::alloc(stream, max_df_blk, max_df_slots, max_df_cand)?;
 
-        let can_cuda_graph = matches!(lm_head, LinearWeight::Nvfp4(_))
+        let can_cuda_graph = spec.is_dense_gqa()
+            && matches!(lm_head, LinearWeight::Nvfp4(_))
             && kernels.qk_norm_rope_kv_bf16_batched.is_some()
             && kernels.gqa_attn_bf16_batched.is_some()
             && (!dims.has_nvfp4_kv
@@ -706,15 +821,24 @@ impl CudaDecoderBackend {
             tok_buf,
             residual: stream.alloc_zeros::<u8>(max_chunk * h * 2)?,
             normed: stream.alloc_zeros::<u8>(max_chunk * h * 2)?,
-            q_buf: stream.alloc_zeros::<u8>(max_chunk * dims.max_q_w * 2)?,
-            k_buf: stream.alloc_zeros::<u8>(max_chunk * dims.max_kv_w * 2)?,
-            v_buf: stream.alloc_zeros::<u8>(max_chunk * dims.max_kv_w * 2)?,
-            gate_buf: stream.alloc_zeros::<u8>(max_chunk * dims.max_q_w * 2)?,
-            attn_out: stream.alloc_zeros::<u8>(max_chunk * dims.max_q_w * 2)?,
+            q_buf: stream.alloc_zeros::<u8>((max_chunk * dims.max_q_w * 2).max(16))?,
+            k_buf: stream.alloc_zeros::<u8>((max_chunk * dims.max_kv_w * 2).max(16))?,
+            v_buf: stream.alloc_zeros::<u8>((max_chunk * dims.max_kv_w * 2).max(16))?,
+            gate_buf: stream.alloc_zeros::<u8>((max_chunk * dims.max_q_w * 2).max(16))?,
+            attn_out: stream.alloc_zeros::<u8>((max_chunk * dims.max_q_w * 2).max(16))?,
             sub_out: stream.alloc_zeros::<u8>(max_chunk * h * 2)?,
             mlp_gate_buf,
             mlp_up_buf,
-            mlp_act: stream.alloc_zeros::<u8>(max_chunk * dims.max_inter * 2)?,
+            mlp_act: stream.alloc_zeros::<u8>((max_chunk * dims.max_inter * 2).max(16))?,
+            mamba_proj_buf,
+            mamba_conv_out,
+            mamba_ssm_out,
+            mamba_norm_out,
+            moe_router_logits,
+            moe_topk_ids,
+            moe_topk_weights,
+            moe_expert_hidden,
+            moe_shared_out,
             part_o: stream.alloc_zeros::<f32>(part_o_len)?,
             part_ml: stream.alloc_zeros::<f32>(part_ml_len)?,
             logits_bf16,
@@ -792,6 +916,15 @@ impl CudaDecoderBackend {
             + self.mlp_gate_buf.as_ref().map_or(0, CudaSlice::len)
             + self.mlp_up_buf.as_ref().map_or(0, CudaSlice::len)
             + self.mlp_act.len()
+            + self.mamba_proj_buf.as_ref().map_or(0, CudaSlice::len)
+            + self.mamba_conv_out.as_ref().map_or(0, CudaSlice::len)
+            + self.mamba_ssm_out.as_ref().map_or(0, CudaSlice::len)
+            + self.mamba_norm_out.as_ref().map_or(0, CudaSlice::len)
+            + self.moe_router_logits.as_ref().map_or(0, CudaSlice::len)
+            + self.moe_topk_ids.as_ref().map_or(0, CudaSlice::len)
+            + self.moe_topk_weights.as_ref().map_or(0, CudaSlice::len)
+            + self.moe_expert_hidden.as_ref().map_or(0, CudaSlice::len)
+            + self.moe_shared_out.as_ref().map_or(0, CudaSlice::len)
             + self.part_o.len() * 4
             + self.part_ml.len() * 4
             + self.logits_bf16.as_ref().map_or(0, CudaSlice::len)
@@ -964,14 +1097,21 @@ impl CudaDecoderBackend {
             let lw = &self.layers[l];
             let pre_mixer = lspec.pre_mixer_norm.unwrap_or(self.spec.final_norm);
             let g = AttnGeom::from_mixer(&lspec.mixer);
+            let GenericMixerWeights::GqaAttn(ref attn) = lw.mixer else {
+                unreachable!("can_cuda_graph guarantees GQA attention");
+            };
             let kv_w = g.n_kv * g.head_dim;
 
             if !pre_normed_ready {
+                let input_norm = lw
+                    .input_norm
+                    .as_ref()
+                    .context("GQA layer requires input_norm")?;
                 launch_rmsnorm(
                     stream,
                     &self.kernels.rmsnorm_bf16,
                     self.residual.device_ptr(stream).0,
-                    lw.input_norm.device_ptr(stream).0,
+                    input_norm.device_ptr(stream).0,
                     self.normed.device_ptr(stream).0,
                     pre_mixer.eps,
                     h as u32,
@@ -980,11 +1120,11 @@ impl CudaDecoderBackend {
                 )?;
             }
 
-            self.launch_qkv_projections(lw, n_toks, w4a4_on, false, false)?;
+            self.launch_qkv_projections(attn, n_toks, w4a4_on, false, false)?;
             self.launch_layer_kv_attn_graph(l, g, key, kv_w)?;
             self.launch_single_linear(
                 self.attn_out.device_ptr(stream).0,
-                &lw.o_proj,
+                &attn.o_proj,
                 self.sub_out.device_ptr(stream).0,
                 n_toks,
                 w4a4_on,
@@ -996,7 +1136,18 @@ impl CudaDecoderBackend {
             let Some(FfnSpec::DenseSwiGlu { intermediate_size }) = lspec.ffn else {
                 unreachable!("validated dense SwiGLU");
             };
-            self.launch_mlp_projections(lw, intermediate_size, n_toks, w4a4_on, false, false)?;
+            let Some(GenericFfnWeights::Dense(ref ffn)) = lw.ffn else {
+                unreachable!("validated dense FFN weights");
+            };
+            self.launch_mlp_projections(
+                ffn,
+                intermediate_size,
+                false,
+                n_toks,
+                w4a4_on,
+                false,
+                false,
+            )?;
             pre_normed_ready = self.launch_post_ffn_and_next_norm(l, n_toks)?;
         }
 
@@ -1024,11 +1175,16 @@ impl CudaDecoderBackend {
         let n_elems_h = (n_toks * h) as u32;
         let lspec = &self.spec.layers[l];
         let lw = &self.layers[l];
+        let has_ffn = lspec.ffn.is_some();
         let pre_ffn_spec = lspec.pre_ffn_norm.unwrap_or(self.spec.final_norm);
-        let pre_ffn_w = lw.pre_ffn_norm.as_ref().unwrap_or(&lw.post_attn_norm);
+        let pre_ffn_w = lw.pre_ffn_norm.as_ref().or(lw.post_attn_norm.as_ref());
 
-        if let (Some(post_attn), Some(pre_ffn_w_buf)) =
-            (lspec.post_mixer_norm, lw.pre_ffn_norm.as_ref())
+        if has_ffn
+            && let (Some(post_attn), Some(post_attn_w), Some(pre_ffn_w_buf)) = (
+                lspec.post_mixer_norm,
+                lw.post_attn_norm.as_ref(),
+                lw.pre_ffn_norm.as_ref(),
+            )
             && is_plus_one_norm(post_attn.kind)
             && is_plus_one_norm(pre_ffn_spec.kind)
         {
@@ -1037,7 +1193,7 @@ impl CudaDecoderBackend {
                 &self.kernels.post_norm_add_rmsnorm,
                 self.residual.device_ptr(stream).0,
                 self.sub_out.device_ptr(stream).0,
-                lw.post_attn_norm.device_ptr(stream).0,
+                post_attn_w.device_ptr(stream).0,
                 pre_ffn_w_buf.device_ptr(stream).0,
                 self.normed.device_ptr(stream).0,
                 post_attn.eps,
@@ -1047,12 +1203,14 @@ impl CudaDecoderBackend {
                 1,
             );
         }
-        if let Some(post_attn) = lspec.post_mixer_norm {
+        if let (Some(post_attn), Some(post_attn_w)) =
+            (lspec.post_mixer_norm, lw.post_attn_norm.as_ref())
+        {
             launch_rmsnorm(
                 stream,
                 &self.kernels.rmsnorm_bf16,
                 self.sub_out.device_ptr(stream).0,
-                lw.post_attn_norm.device_ptr(stream).0,
+                post_attn_w.device_ptr(stream).0,
                 self.normed.device_ptr(stream).0,
                 post_attn.eps,
                 h as u32,
@@ -1075,17 +1233,22 @@ impl CudaDecoderBackend {
                 n_elems_h,
             )?;
         }
-        launch_rmsnorm(
-            stream,
-            &self.kernels.rmsnorm_bf16,
-            self.residual.device_ptr(stream).0,
-            pre_ffn_w.device_ptr(stream).0,
-            self.normed.device_ptr(stream).0,
-            pre_ffn_spec.eps,
-            h as u32,
-            n_toks as u32,
-            norm_plus_one_flag(pre_ffn_spec.kind),
-        )
+        if has_ffn {
+            let pre_ffn_w =
+                pre_ffn_w.context("FFN layer requires pre_ffn_norm or post_attn_norm")?;
+            launch_rmsnorm(
+                stream,
+                &self.kernels.rmsnorm_bf16,
+                self.residual.device_ptr(stream).0,
+                pre_ffn_w.device_ptr(stream).0,
+                self.normed.device_ptr(stream).0,
+                pre_ffn_spec.eps,
+                h as u32,
+                n_toks as u32,
+                norm_plus_one_flag(pre_ffn_spec.kind),
+            )?;
+        }
+        Ok(())
     }
 
     fn launch_post_ffn_and_next_norm(&self, l: usize, n_toks: usize) -> Result<bool> {
@@ -1095,8 +1258,9 @@ impl CudaDecoderBackend {
         let lspec = &self.spec.layers[l];
         let lw = &self.layers[l];
         let pre_mixer = lspec.pre_mixer_norm.unwrap_or(self.spec.final_norm);
-        let has_next = l + 1 < self.spec.layers.len();
-        let next_pre_mixer = has_next.then(|| {
+        let has_next_mixer_norm =
+            l + 1 < self.spec.layers.len() && self.layers[l + 1].input_norm.is_some();
+        let next_pre_mixer = has_next_mixer_norm.then(|| {
             self.spec.layers[l + 1]
                 .pre_mixer_norm
                 .unwrap_or(self.spec.final_norm)
@@ -1105,11 +1269,12 @@ impl CudaDecoderBackend {
             && is_plus_one_norm(post_ffn.kind)
             && next_pre_mixer.is_none_or(|n| is_plus_one_norm(n.kind))
         {
-            let next_w = if has_next {
-                self.layers[l + 1].input_norm.device_ptr(stream).0
-            } else {
-                lw.input_norm.device_ptr(stream).0
-            };
+            let next_w =
+                if let Some(ref nw) = self.layers.get(l + 1).and_then(|x| x.input_norm.as_ref()) {
+                    nw.device_ptr(stream).0
+                } else {
+                    post_ffn_w.device_ptr(stream).0
+                };
             let next_eps = next_pre_mixer.map_or(pre_mixer.eps, |n| n.eps);
             launch_post_norm_add_rmsnorm(
                 stream,
@@ -1123,9 +1288,9 @@ impl CudaDecoderBackend {
                 next_eps,
                 h as u32,
                 n_toks as u32,
-                u32::from(has_next),
+                u32::from(has_next_mixer_norm),
             )?;
-            return Ok(has_next);
+            return Ok(has_next_mixer_norm);
         }
         if let (Some(post_ffn), Some(post_ffn_w)) = (lspec.post_ffn_norm, lw.post_ffn_norm.as_ref())
         {
@@ -1486,6 +1651,9 @@ impl CudaDecoderBackend {
                 batch,
                 key.n_splits_global,
             ),
+            LayerKvCache::None | LayerKvCache::Mamba2State { .. } => {
+                unreachable!("CUDA graph only runs on GQA layers")
+            }
         }
     }
 
@@ -1495,7 +1663,7 @@ impl CudaDecoderBackend {
     )]
     fn launch_qkv_projections(
         &self,
-        lw: &GenericLayerWeights<CudaSlice<u8>>,
+        attn: &GenericAttnWeights<CudaSlice<u8>>,
         n_toks: usize,
         w4a4_on: bool,
         w4a4_prefill_on: bool,
@@ -1515,10 +1683,10 @@ impl CudaDecoderBackend {
             Some(LinearWeight::Nvfp4(gp)),
         ) = (
             self.kernels.nvfp4.as_ref(),
-            &lw.q_proj,
-            &lw.k_proj,
-            &lw.v_proj,
-            lw.attn_gate_proj.as_ref(),
+            &attn.q_proj,
+            &attn.k_proj,
+            &attn.v_proj,
+            attn.attn_gate_proj.as_ref(),
         ) {
             if n_toks == 1 {
                 return launch_nvfp4_qkvg_gemv(
@@ -1615,7 +1783,7 @@ impl CudaDecoderBackend {
         let normed_ptr = self.normed.device_ptr(stream).0;
         self.launch_single_linear(
             normed_ptr,
-            &lw.q_proj,
+            &attn.q_proj,
             self.q_buf.device_ptr(stream).0,
             n_toks,
             w4a4_on,
@@ -1624,7 +1792,7 @@ impl CudaDecoderBackend {
         )?;
         self.launch_single_linear(
             normed_ptr,
-            &lw.k_proj,
+            &attn.k_proj,
             self.k_buf.device_ptr(stream).0,
             n_toks,
             w4a4_on,
@@ -1633,14 +1801,14 @@ impl CudaDecoderBackend {
         )?;
         self.launch_single_linear(
             normed_ptr,
-            &lw.v_proj,
+            &attn.v_proj,
             self.v_buf.device_ptr(stream).0,
             n_toks,
             w4a4_on,
             w4a4_prefill_on,
             w4a8_prefill_on,
         )?;
-        if let Some(ref gp) = lw.attn_gate_proj {
+        if let Some(ref gp) = attn.attn_gate_proj {
             self.launch_single_linear(
                 normed_ptr,
                 gp,
@@ -1713,13 +1881,15 @@ impl CudaDecoderBackend {
     }
 
     #[expect(
+        clippy::too_many_arguments,
         clippy::too_many_lines,
-        reason = "dispatches SwiGLU MLP across W4A4, W4A8, W4A16 NVFP4, and BF16 kernels"
+        reason = "dispatches SwiGLU and ReLU^2 dense MLPs across W4A4, W4A8, W4A16 NVFP4, and BF16 kernels"
     )]
     fn launch_mlp_projections(
         &self,
-        lw: &GenericLayerWeights<CudaSlice<u8>>,
+        ffn: &GenericDenseFfnWeights<CudaSlice<u8>>,
         intermediate_size: usize,
+        is_relu2: bool,
         n_toks: usize,
         w4a4_on: bool,
         w4a4_prefill_on: bool,
@@ -1731,6 +1901,44 @@ impl CudaDecoderBackend {
         let aq_sc = self.act_q_sc.device_ptr(stream).0;
         let aq_out = self.act_q_outer.device_ptr(stream).0;
 
+        if is_relu2 {
+            let up_buf = self
+                .mlp_up_buf
+                .as_ref()
+                .context("mlp_up_buf allocated for DenseRelu2")?;
+            self.launch_single_linear(
+                self.normed.device_ptr(stream).0,
+                &ffn.up,
+                up_buf.device_ptr(stream).0,
+                n_toks,
+                w4a4_on,
+                w4a4_prefill_on,
+                w4a8_prefill_on,
+            )?;
+            let n_inter = (n_toks * intermediate_size) as u32;
+            let mut r2 = KernelArgs::default();
+            r2.arg(up_buf.device_ptr(stream).0)
+                .arg(self.mlp_act.device_ptr(stream).0)
+                .arg(n_inter);
+            // SAFETY: matches `laminar_relu2_bf16`.
+            unsafe {
+                r2.launch(
+                    stream,
+                    &self.kernels.relu2_bf16,
+                    lcfg((n_inter.div_ceil(256), 1, 1), (256, 1, 1)),
+                )?;
+            }
+            return self.launch_single_linear(
+                self.mlp_act.device_ptr(stream).0,
+                &ffn.down,
+                self.sub_out.device_ptr(stream).0,
+                n_toks,
+                w4a4_on,
+                w4a4_prefill_on,
+                w4a8_prefill_on,
+            );
+        }
+
         if let (
             Some(nvfp4),
             Some(LinearWeight::Nvfp4(gp)),
@@ -1738,9 +1946,9 @@ impl CudaDecoderBackend {
             LinearWeight::Nvfp4(dp),
         ) = (
             self.kernels.nvfp4.as_ref(),
-            lw.mlp_gate.as_ref(),
-            &lw.mlp_up,
-            &lw.mlp_down,
+            ffn.gate.as_ref(),
+            &ffn.up,
+            &ffn.down,
         ) {
             if n_toks == 1 {
                 launch_nvfp4_gate_up_swiglu(
@@ -1871,8 +2079,8 @@ impl CudaDecoderBackend {
         }
 
         // Generic unfused fallback (BF16 or mixed precision).
-        let mlp_gate = lw
-            .mlp_gate
+        let mlp_gate = ffn
+            .gate
             .as_ref()
             .context("DenseSwiGlu requires mlp_gate weight")?;
         let gate_buf = self
@@ -1895,7 +2103,7 @@ impl CudaDecoderBackend {
             stream,
             &self.kernels,
             self.normed.device_ptr(stream).0,
-            &lw.mlp_up,
+            &ffn.up,
             up_buf.device_ptr(stream).0,
             n_toks,
         )?;
@@ -1917,10 +2125,597 @@ impl CudaDecoderBackend {
             stream,
             &self.kernels,
             self.mlp_act.device_ptr(stream).0,
-            &lw.mlp_down,
+            &ffn.down,
             self.sub_out.device_ptr(stream).0,
             n_toks,
         )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "runs Mamba-2 in_proj, conv1d+SiLU, SSD scan, gated RMSNorm, and out_proj on CUDA"
+    )]
+    fn launch_mamba2_mixer(
+        &mut self,
+        layer: usize,
+        kv_mode: DecoderKvAddressing<'_>,
+        n_toks: usize,
+        w4a4_on: bool,
+        w4a4_prefill_on: bool,
+        w4a8_prefill_on: bool,
+    ) -> Result<()> {
+        let MixerSpec::Mamba2 {
+            num_heads: n_heads,
+            head_dim,
+            ssm_state_size: d_state,
+            n_groups,
+            conv_kernel,
+            norm_group_size,
+            time_step_limit,
+            ..
+        } = self.spec.layers[layer].mixer
+        else {
+            unreachable!("validated Mamba2 mixer");
+        };
+        let norm_eps = self.spec.layers[layer]
+            .pre_mixer_norm
+            .unwrap_or(self.spec.final_norm)
+            .eps;
+        let d_inner = n_heads * head_dim;
+        let conv_dim = d_inner + 2 * n_groups * d_state;
+        let in_proj_dim = d_inner + conv_dim + n_heads;
+        let group_size = norm_group_size;
+
+        let (
+            proj_ptr,
+            conv_out_ptr,
+            ssm_out_ptr,
+            norm_out_ptr,
+            conv_w_ptr,
+            conv_b_ptr,
+            has_bias,
+            dt_bias_ptr,
+            a_neg_ptr,
+            d_skip_ptr,
+            norm_w_ptr,
+            normed_ptr,
+            sub_out_ptr,
+        ) = {
+            let stream = self.gpu.stream();
+            let proj_buf = self
+                .mamba_proj_buf
+                .as_ref()
+                .context("mamba_proj_buf allocated")?;
+            let conv_out = self
+                .mamba_conv_out
+                .as_ref()
+                .context("mamba_conv_out allocated")?;
+            let ssm_out = self
+                .mamba_ssm_out
+                .as_ref()
+                .context("mamba_ssm_out allocated")?;
+            let norm_out = self
+                .mamba_norm_out
+                .as_ref()
+                .context("mamba_norm_out allocated")?;
+            let GenericMixerWeights::Mamba2(ref m) = self.layers[layer].mixer else {
+                unreachable!("validated Mamba2 weights");
+            };
+            let cw = m.conv1d_w.device_ptr(stream).0;
+            let cb = m.conv1d_b.device_ptr(stream).0;
+            (
+                proj_buf.device_ptr(stream).0,
+                conv_out.device_ptr(stream).0,
+                ssm_out.device_ptr(stream).0,
+                norm_out.device_ptr(stream).0,
+                cw,
+                cb,
+                u32::from(m.has_conv_bias),
+                m.dt_bias.device_ptr(stream).0,
+                m.a_neg.device_ptr(stream).0,
+                m.d_skip.device_ptr(stream).0,
+                m.norm_w.device_ptr(stream).0,
+                self.normed.device_ptr(stream).0,
+                self.sub_out.device_ptr(stream).0,
+            )
+        };
+
+        let GenericMixerWeights::Mamba2(ref m) = self.layers[layer].mixer else {
+            unreachable!("validated Mamba2 weights");
+        };
+        self.launch_single_linear(
+            normed_ptr,
+            &m.in_proj,
+            proj_ptr,
+            n_toks,
+            w4a4_on,
+            w4a4_prefill_on,
+            w4a8_prefill_on,
+        )?;
+
+        let mut slices = [(0usize, 0usize, 0usize, 0usize); MAX_DECODER_LOGIT_ROWS];
+        let n_slices = match kv_mode {
+            DecoderKvAddressing::SingleSlot { slot, pos0, .. } => {
+                slices[0] = (slot, pos0, 0, n_toks);
+                1
+            }
+            DecoderKvAddressing::BatchedSlots {
+                slots, positions, ..
+            } => {
+                for (i, (&s, &p)) in slots.iter().zip(positions.iter()).enumerate() {
+                    slices[i] = (s, p, i, 1);
+                }
+                slots.len()
+            }
+        };
+
+        let conv_fn = self
+            .kernels
+            .mamba2_conv1d_silu
+            .as_ref()
+            .context("laminar_mamba2_conv1d_silu required")?;
+        let ssd_fn = self
+            .kernels
+            .mamba2_ssd_scan
+            .as_ref()
+            .context("laminar_mamba2_ssd_scan required")?;
+        let norm_fn = self
+            .kernels
+            .mamba_rmsnorm_gated
+            .as_ref()
+            .context("laminar_mamba_rmsnorm_gated_bf16 required")?;
+        let stream = self.gpu.stream();
+        let LayerKvCache::Mamba2State {
+            ref mut conv,
+            ref mut ssm,
+            conv_slot_bytes,
+            ssm_slot_bytes,
+        } = self.kv_caches[layer]
+        else {
+            unreachable!("validated Mamba2State cache");
+        };
+
+        for &(slot, pos0, row_off, rows) in &slices[..n_slices] {
+            let conv_off = slot * conv_slot_bytes;
+            let ssm_off = slot * ssm_slot_bytes;
+            if pos0 == 0 {
+                stream.memset_zeros(&mut conv.slice_mut(conv_off..conv_off + conv_slot_bytes))?;
+                stream.memset_zeros(&mut ssm.slice_mut(ssm_off..ssm_off + ssm_slot_bytes))?;
+            }
+            let slice_proj_ptr = proj_ptr + (row_off * in_proj_dim * 2) as u64;
+            let slice_conv_out_ptr = conv_out_ptr + (row_off * conv_dim * 2) as u64;
+            let slice_ssm_out_ptr = ssm_out_ptr + (row_off * d_inner * 2) as u64;
+            let slice_norm_out_ptr = norm_out_ptr + (row_off * d_inner * 2) as u64;
+            let conv_state_ptr = conv.device_ptr(stream).0 + conv_off as u64;
+            let ssm_state_ptr = ssm.device_ptr(stream).0 + ssm_off as u64;
+
+            let mut ca = KernelArgs::default();
+            ca.arg(slice_proj_ptr)
+                .arg(conv_w_ptr)
+                .arg(conv_b_ptr)
+                .arg(conv_state_ptr)
+                .arg(slice_conv_out_ptr)
+                .arg(rows as u32)
+                .arg(conv_dim as u32)
+                .arg(conv_kernel as u32)
+                .arg(in_proj_dim as u32)
+                .arg(d_inner as u32)
+                .arg(has_bias);
+            // SAFETY: matches `laminar_mamba2_conv1d_silu`.
+            unsafe {
+                ca.launch(
+                    stream,
+                    conv_fn,
+                    lcfg(((conv_dim as u32).div_ceil(256), 1, 1), (256, 1, 1)),
+                )?;
+            }
+
+            let mut sa = KernelArgs::default();
+            sa.arg(slice_conv_out_ptr)
+                .arg(slice_proj_ptr)
+                .arg(dt_bias_ptr)
+                .arg(a_neg_ptr)
+                .arg(d_skip_ptr)
+                .arg(ssm_state_ptr)
+                .arg(slice_ssm_out_ptr)
+                .arg(rows as u32)
+                .arg(n_heads as u32)
+                .arg(head_dim as u32)
+                .arg(d_state as u32)
+                .arg(n_groups as u32)
+                .arg(in_proj_dim as u32)
+                .arg((d_inner + conv_dim) as u32)
+                .arg(time_step_limit.0)
+                .arg(time_step_limit.1);
+            // SAFETY: matches `laminar_mamba2_ssd_scan`.
+            unsafe {
+                sa.launch(
+                    stream,
+                    ssd_fn,
+                    lcfg(
+                        ((head_dim as u32).div_ceil(4), n_heads as u32, 1),
+                        (128, 1, 1),
+                    ),
+                )?;
+            }
+
+            let mut na = KernelArgs::default();
+            na.arg(slice_ssm_out_ptr)
+                .arg(slice_proj_ptr)
+                .arg(norm_w_ptr)
+                .arg(slice_norm_out_ptr)
+                .arg(rows as u32)
+                .arg(n_groups as u32)
+                .arg(group_size as u32)
+                .arg(in_proj_dim as u32)
+                .arg(0u32)
+                .arg(norm_eps);
+            // SAFETY: matches `laminar_mamba_rmsnorm_gated_bf16`.
+            unsafe {
+                na.launch(
+                    stream,
+                    norm_fn,
+                    lcfg((n_groups as u32, rows as u32, 1), (256, 1, 1)),
+                )?;
+            }
+        }
+
+        let GenericMixerWeights::Mamba2(ref m) = self.layers[layer].mixer else {
+            unreachable!("validated Mamba2 weights");
+        };
+        self.launch_single_linear(
+            norm_out_ptr,
+            &m.out_proj,
+            sub_out_ptr,
+            n_toks,
+            w4a4_on,
+            w4a4_prefill_on,
+            w4a8_prefill_on,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "runs SigmoidBias ReLU^2 MoE router, expert W1/W2 combine, and optional shared expert on CUDA"
+    )]
+    fn launch_moe_ffn(
+        &mut self,
+        layer: usize,
+        n_toks: usize,
+        w4a4_on: bool,
+        w4a4_prefill_on: bool,
+        w4a8_prefill_on: bool,
+    ) -> Result<()> {
+        let Some(FfnSpec::Moe {
+            num_experts,
+            top_k,
+            expert_intermediate_size: intermediate_size,
+            shared_intermediate_size,
+            activation,
+            router:
+                RouterKind::SigmoidBias {
+                    n_group,
+                    topk_group,
+                },
+            norm_topk_prob,
+            route_scale: routed_scaling_factor,
+            ..
+        }) = self.spec.layers[layer].ffn
+        else {
+            bail!("CUDA generic MoE currently supports SigmoidBias + ReLU^2 only");
+        };
+        ensure!(
+            activation == MoeActivation::Relu2,
+            "CUDA generic MoE currently supports SigmoidBias + ReLU^2 only"
+        );
+
+        let stream = self.gpu.stream();
+        let h = self.spec.hidden;
+        let router_logits = self
+            .moe_router_logits
+            .as_ref()
+            .context("moe_router_logits allocated")?;
+
+        let router_gemm = self
+            .kernels
+            .router_gemm_bf16_f32
+            .as_ref()
+            .context("siphon_router_gemm_bf16_f32 required for MoE")?;
+        {
+            let Some(GenericFfnWeights::Moe(ref moe)) = self.layers[layer].ffn else {
+                unreachable!("validated MoE weights");
+            };
+            let LinearWeight::Bf16 { w: router_w, .. } = &moe.router_w else {
+                bail!("MoE router_w must be BF16 on CUDA");
+            };
+            let mut rg = KernelArgs::default();
+            rg.arg(self.normed.device_ptr(stream).0)
+                .arg(router_w.device_ptr(stream).0)
+                .arg(router_logits.device_ptr(stream).0)
+                .arg(n_toks as u32)
+                .arg(num_experts as u32)
+                .arg(h as u32);
+            // SAFETY: matches `siphon_router_gemm_bf16_f32`.
+            unsafe {
+                rg.launch(
+                    stream,
+                    router_gemm,
+                    lcfg(
+                        ((num_experts as u32).div_ceil(4), n_toks as u32, 1),
+                        (128, 1, 1),
+                    ),
+                )?;
+            }
+        }
+
+        let use_gpu_router = n_group <= 1 && (norm_topk_prob || top_k == 1);
+        if use_gpu_router {
+            let Some(GenericFfnWeights::Moe(ref moe)) = self.layers[layer].ffn else {
+                unreachable!("validated MoE weights");
+            };
+            let topk_ids = self
+                .moe_topk_ids
+                .as_ref()
+                .context("moe_topk_ids allocated")?;
+            let topk_w = self
+                .moe_topk_weights
+                .as_ref()
+                .context("moe_topk_weights allocated")?;
+            let router_fn = self
+                .kernels
+                .moe_router_sigmoid_bias
+                .as_ref()
+                .context("laminar_moe_router_sigmoid_bias_topk required")?;
+            let bias_ptr = moe.router_bias.device_ptr(stream).0;
+            let mut ra = KernelArgs::default();
+            ra.arg(router_logits.device_ptr(stream).0)
+                .arg(bias_ptr)
+                .arg(topk_ids.device_ptr(stream).0)
+                .arg(topk_w.device_ptr(stream).0)
+                .arg(n_toks as u32)
+                .arg(num_experts as u32)
+                .arg(top_k as u32)
+                .arg(routed_scaling_factor);
+            // SAFETY: matches `laminar_moe_router_sigmoid_bias_topk`.
+            unsafe {
+                ra.launch(stream, router_fn, lcfg((n_toks as u32, 1, 1), (32, 1, 1)))?;
+            }
+        } else {
+            let logits_bytes = n_toks * num_experts * 4;
+            let mut h_logits_bytes = vec![0u8; logits_bytes];
+            stream.memcpy_dtoh(&router_logits.slice(0..logits_bytes), &mut h_logits_bytes)?;
+            let Some(GenericFfnWeights::Moe(ref moe)) = self.layers[layer].ffn else {
+                unreachable!("validated MoE weights");
+            };
+            let h_bias_bytes = stream.clone_dtoh(&moe.router_bias)?;
+            let tk_bytes = n_toks * top_k * 4;
+            let mut ids_bytes = vec![0u8; tk_bytes];
+            let mut ws_bytes = vec![0u8; tk_bytes];
+            sigmoid_bias_grouped_topk_cpu(
+                &h_logits_bytes,
+                &h_bias_bytes,
+                &mut ids_bytes,
+                &mut ws_bytes,
+                n_toks,
+                num_experts,
+                top_k,
+                n_group,
+                topk_group,
+                routed_scaling_factor,
+                norm_topk_prob,
+            );
+            let topk_ids_mut = self
+                .moe_topk_ids
+                .as_mut()
+                .context("moe_topk_ids allocated")?;
+            let topk_w_mut = self
+                .moe_topk_weights
+                .as_mut()
+                .context("moe_topk_weights allocated")?;
+            stream.memcpy_htod(&ids_bytes, &mut topk_ids_mut.slice_mut(0..tk_bytes))?;
+            stream.memcpy_htod(&ws_bytes, &mut topk_w_mut.slice_mut(0..tk_bytes))?;
+        }
+
+        let Some(GenericFfnWeights::Moe(ref moe)) = self.layers[layer].ffn else {
+            unreachable!("validated MoE weights");
+        };
+        let topk_ids = self
+            .moe_topk_ids
+            .as_ref()
+            .context("moe_topk_ids allocated")?;
+        let topk_w = self
+            .moe_topk_weights
+            .as_ref()
+            .context("moe_topk_weights allocated")?;
+        let expert_hidden = self
+            .moe_expert_hidden
+            .as_ref()
+            .context("moe_expert_hidden allocated")?;
+
+        match (&moe.expert_up_slab, &moe.expert_down_slab) {
+            (
+                StackedExpertWeights::Bf16 { w: w1, .. },
+                StackedExpertWeights::Bf16 { w: w2, .. },
+            ) => {
+                let w1_fn = self
+                    .kernels
+                    .moe_bf16_w1_relu2
+                    .as_ref()
+                    .context("laminar_moe_bf16_w1_relu2 required")?;
+                let w2_fn = self
+                    .kernels
+                    .moe_bf16_down_combine
+                    .as_ref()
+                    .context("laminar_moe_bf16_down_combine required")?;
+                let mut a1 = KernelArgs::default();
+                a1.arg(self.normed.device_ptr(stream).0)
+                    .arg(topk_ids.device_ptr(stream).0)
+                    .arg(w1.device_ptr(stream).0)
+                    .arg(expert_hidden.device_ptr(stream).0)
+                    .arg(n_toks as u32)
+                    .arg(top_k as u32)
+                    .arg(h as u32)
+                    .arg(intermediate_size as u32);
+                // SAFETY: matches `laminar_moe_bf16_w1_relu2`.
+                unsafe {
+                    a1.launch(
+                        stream,
+                        w1_fn,
+                        lcfg(
+                            (
+                                (intermediate_size as u32).div_ceil(4),
+                                top_k as u32,
+                                n_toks as u32,
+                            ),
+                            (128, 1, 1),
+                        ),
+                    )?;
+                }
+                let mut a2 = KernelArgs::default();
+                a2.arg(expert_hidden.device_ptr(stream).0)
+                    .arg(topk_ids.device_ptr(stream).0)
+                    .arg(topk_w.device_ptr(stream).0)
+                    .arg(w2.device_ptr(stream).0)
+                    .arg(self.sub_out.device_ptr(stream).0)
+                    .arg(n_toks as u32)
+                    .arg(top_k as u32)
+                    .arg(h as u32)
+                    .arg(intermediate_size as u32);
+                // SAFETY: matches `laminar_moe_bf16_down_combine`.
+                unsafe {
+                    a2.launch(
+                        stream,
+                        w2_fn,
+                        lcfg(((h as u32).div_ceil(4), n_toks as u32, 1), (128, 1, 1)),
+                    )?;
+                }
+            }
+            (
+                StackedExpertWeights::Nvfp4 {
+                    w_u8: w1_q,
+                    sc_u8: w1_s,
+                    gs2: w1_gs,
+                    ..
+                },
+                StackedExpertWeights::Nvfp4 {
+                    w_u8: w2_q,
+                    sc_u8: w2_s,
+                    gs2: w2_gs,
+                    ..
+                },
+            ) => {
+                let w1_fn = self
+                    .kernels
+                    .moe_nvfp4_w1_relu2
+                    .as_ref()
+                    .context("laminar_moe_nvfp4_w1_relu2 required")?;
+                let w2_fn = self
+                    .kernels
+                    .moe_nvfp4_w2_combine
+                    .as_ref()
+                    .context("laminar_moe_nvfp4_w2_combine required")?;
+                let mut a1 = KernelArgs::default();
+                a1.arg(self.normed.device_ptr(stream).0)
+                    .arg(topk_ids.device_ptr(stream).0)
+                    .arg(w1_q.device_ptr(stream).0)
+                    .arg(w1_s.device_ptr(stream).0)
+                    .arg(expert_hidden.device_ptr(stream).0)
+                    .arg(n_toks as u32)
+                    .arg(top_k as u32)
+                    .arg(h as u32)
+                    .arg(intermediate_size as u32)
+                    .arg(*w1_gs);
+                // SAFETY: matches `laminar_moe_nvfp4_w1_relu2`.
+                unsafe {
+                    a1.launch(
+                        stream,
+                        w1_fn,
+                        lcfg(
+                            (
+                                (intermediate_size as u32).div_ceil(4),
+                                top_k as u32,
+                                n_toks as u32,
+                            ),
+                            (128, 1, 1),
+                        ),
+                    )?;
+                }
+                let mut a2 = KernelArgs::default();
+                a2.arg(expert_hidden.device_ptr(stream).0)
+                    .arg(topk_ids.device_ptr(stream).0)
+                    .arg(topk_w.device_ptr(stream).0)
+                    .arg(w2_q.device_ptr(stream).0)
+                    .arg(w2_s.device_ptr(stream).0)
+                    .arg(self.sub_out.device_ptr(stream).0)
+                    .arg(n_toks as u32)
+                    .arg(top_k as u32)
+                    .arg(h as u32)
+                    .arg(intermediate_size as u32)
+                    .arg(*w2_gs);
+                // SAFETY: matches `laminar_moe_nvfp4_w2_combine`.
+                unsafe {
+                    a2.launch(
+                        stream,
+                        w2_fn,
+                        lcfg(((h as u32).div_ceil(4), n_toks as u32, 1), (128, 1, 1)),
+                    )?;
+                }
+            }
+            _ => bail!("mismatched MoE expert up/down weight formats"),
+        }
+
+        if let (Some(sh_up), Some(sh_down), Some(sh_out)) = (
+            moe.shared_up.as_ref(),
+            moe.shared_down.as_ref(),
+            self.moe_shared_out.as_ref(),
+        ) {
+            let up_buf = self
+                .mlp_up_buf
+                .as_ref()
+                .context("mlp_up_buf allocated for MoE shared expert")?;
+            self.launch_single_linear(
+                self.normed.device_ptr(stream).0,
+                sh_up,
+                up_buf.device_ptr(stream).0,
+                n_toks,
+                w4a4_on,
+                w4a4_prefill_on,
+                w4a8_prefill_on,
+            )?;
+            let n_sh = (n_toks * shared_intermediate_size) as u32;
+            let mut r2 = KernelArgs::default();
+            r2.arg(up_buf.device_ptr(stream).0)
+                .arg(self.mlp_act.device_ptr(stream).0)
+                .arg(n_sh);
+            // SAFETY: matches `laminar_relu2_bf16`.
+            unsafe {
+                r2.launch(
+                    stream,
+                    &self.kernels.relu2_bf16,
+                    lcfg((n_sh.div_ceil(256), 1, 1), (256, 1, 1)),
+                )?;
+            }
+            self.launch_single_linear(
+                self.mlp_act.device_ptr(stream).0,
+                sh_down,
+                sh_out.device_ptr(stream).0,
+                n_toks,
+                w4a4_on,
+                w4a4_prefill_on,
+                w4a8_prefill_on,
+            )?;
+            launch_add_inplace(
+                stream,
+                &self.kernels.add_inplace_bf16,
+                self.sub_out.device_ptr(stream).0,
+                sh_out.device_ptr(stream).0,
+                (n_toks * h) as u32,
+            )?;
+        }
+
+        Ok(())
     }
 
     #[expect(
@@ -2049,278 +2844,382 @@ impl CudaDecoderBackend {
             }
 
             let lspec = &self.spec.layers[l];
-            let lw = &self.layers[l];
-            let pre_mixer = lspec.pre_mixer_norm.unwrap_or(self.spec.final_norm);
-            let g = AttnGeom::from_mixer(&lspec.mixer);
-            let MixerSpec::GqaAttn { ref pos_enc, .. } = lspec.mixer else {
-                unreachable!("validated dense GQA");
-            };
-            let q_w = g.n_q * g.head_dim;
-            let kv_w = g.n_kv * g.head_dim;
+            let has_mixer = !matches!(lspec.mixer, MixerSpec::None);
+            let has_ffn = lspec.ffn.is_some();
 
-            if !pre_normed_ready {
+            if has_mixer {
+                let pre_mixer = lspec.pre_mixer_norm.unwrap_or(self.spec.final_norm);
+                if !pre_normed_ready {
+                    let input_norm = self.layers[l]
+                        .input_norm
+                        .as_ref()
+                        .context("mixer layer requires input_norm")?;
+                    let stream = self.gpu.stream();
+                    launch_rmsnorm(
+                        stream,
+                        &self.kernels.rmsnorm_bf16,
+                        self.residual.device_ptr(stream).0,
+                        input_norm.device_ptr(stream).0,
+                        self.normed.device_ptr(stream).0,
+                        pre_mixer.eps,
+                        h as u32,
+                        n_toks as u32,
+                        norm_plus_one_flag(pre_mixer.kind),
+                    )?;
+                }
+
+                match lspec.mixer {
+                    MixerSpec::GqaAttn { ref pos_enc, .. } => {
+                        let g = AttnGeom::from_mixer(&lspec.mixer);
+                        let q_w = g.n_q * g.head_dim;
+                        let kv_w = g.n_kv * g.head_dim;
+                        let GenericMixerWeights::GqaAttn(ref attn) = self.layers[l].mixer else {
+                            unreachable!("validated GQA weights");
+                        };
+                        self.launch_qkv_projections(
+                            attn,
+                            n_toks,
+                            w4a4_on,
+                            w4a4_prefill_on,
+                            w4a8_prefill_on,
+                        )?;
+
+                        let use_gpu_attn = g.head_dim == 128 && (g.n_q / g.n_kv) <= 16;
+                        let full_rope = matches!(
+                            *pos_enc,
+                            PosEncSpec::Rope {
+                                partial_rotary_factor,
+                                ..
+                            } if (partial_rotary_factor - 1.0).abs() < 1e-6
+                        );
+                        let use_gpu_qk = g.head_dim == 128
+                            && match g.qk_norm {
+                                QkNormSpec::Weightless { .. } => true,
+                                QkNormSpec::RmsNorm { .. } => {
+                                    self.kernels.dflash_qk_norm_rope_kv.is_some()
+                                }
+                                _ => false,
+                            }
+                            && (matches!(pos_enc, PosEncSpec::None) || full_rope);
+
+                        if use_gpu_qk && use_gpu_attn {
+                            match kv_mode {
+                                DecoderKvAddressing::SingleSlot {
+                                    slot,
+                                    pos0,
+                                    global_base,
+                                    global_limit,
+                                } => {
+                                    self.launch_layer_kv_attn_single(
+                                        l,
+                                        g,
+                                        slot,
+                                        pos0,
+                                        global_base,
+                                        global_limit,
+                                        n_toks,
+                                        0,
+                                        q_w,
+                                        kv_w,
+                                    )?;
+                                }
+                                DecoderKvAddressing::BatchedSlots {
+                                    slots,
+                                    positions,
+                                    global_bases,
+                                    global_limits,
+                                } => {
+                                    self.launch_layer_kv_attn_batched(
+                                        l,
+                                        g,
+                                        slots,
+                                        positions,
+                                        global_bases,
+                                        global_limits,
+                                        q_w,
+                                        kv_w,
+                                    )?;
+                                }
+                            }
+                        } else {
+                            let mut slot_slices =
+                                [(0usize, 0usize, 0usize, 0usize, 0usize); MAX_DECODER_LOGIT_ROWS];
+                            let (n_slices, rows_per_slice) = match kv_mode {
+                                DecoderKvAddressing::SingleSlot {
+                                    slot,
+                                    pos0,
+                                    global_base,
+                                    global_limit,
+                                } => {
+                                    slot_slices[0] = (slot, pos0, global_base, global_limit, 0);
+                                    (1, n_toks)
+                                }
+                                DecoderKvAddressing::BatchedSlots {
+                                    slots,
+                                    positions,
+                                    global_bases,
+                                    global_limits,
+                                } => {
+                                    for (i, &s) in slots.iter().enumerate() {
+                                        slot_slices[i] =
+                                            (s, positions[i], global_bases[i], global_limits[i], i);
+                                    }
+                                    (slots.len(), 1)
+                                }
+                            };
+                            let stream = self.gpu.stream();
+                            let GenericMixerWeights::GqaAttn(ref attn) = self.layers[l].mixer
+                            else {
+                                unreachable!("validated GQA weights");
+                            };
+                            for &(slot, pos0, global_base, global_limit, row_idx) in
+                                &slot_slices[..n_slices]
+                            {
+                                let q_off = row_idx * q_w * 2;
+                                let kv_off = row_idx * kv_w * 2;
+                                let (kv_k, kv_v, kv_base_bytes, kv_cap, is_ring) =
+                                    match &mut self.kv_caches[l] {
+                                        LayerKvCache::SwaBf16 { k, v } => (
+                                            k,
+                                            v,
+                                            slot * self.swa_ring_cap * kv_w * 2,
+                                            self.swa_ring_cap,
+                                            true,
+                                        ),
+                                        LayerKvCache::GlobalBf16 { k, v } => (
+                                            k,
+                                            v,
+                                            global_base * kv_w * 2,
+                                            global_limit.max(pos0 + rows_per_slice),
+                                            false,
+                                        ),
+                                        LayerKvCache::GlobalNvfp4 { .. } => {
+                                            unreachable!("NVFP4 KV always uses GPU QK+attn")
+                                        }
+                                        LayerKvCache::None | LayerKvCache::Mamba2State { .. } => {
+                                            unreachable!("GQA layer must have KV cache")
+                                        }
+                                    };
+                                let kv_span_bytes = kv_cap * kv_w * 2;
+                                let q_bytes_len = rows_per_slice * q_w * 2;
+                                let kv_bytes_len = rows_per_slice * kv_w * 2;
+                                let mut h_q = vec![0u8; q_bytes_len];
+                                let mut h_k = vec![0u8; kv_bytes_len];
+                                let mut h_v = vec![0u8; kv_bytes_len];
+                                let mut h_kv_k = vec![0u8; kv_span_bytes];
+                                let mut h_kv_v = vec![0u8; kv_span_bytes];
+                                stream.memcpy_dtoh(
+                                    &self.q_buf.slice(q_off..q_off + q_bytes_len),
+                                    &mut h_q,
+                                )?;
+                                stream.memcpy_dtoh(
+                                    &self.k_buf.slice(kv_off..kv_off + kv_bytes_len),
+                                    &mut h_k,
+                                )?;
+                                stream.memcpy_dtoh(
+                                    &self.v_buf.slice(kv_off..kv_off + kv_bytes_len),
+                                    &mut h_v,
+                                )?;
+                                stream.memcpy_dtoh(
+                                    &kv_k.slice(kv_base_bytes..kv_base_bytes + kv_span_bytes),
+                                    &mut h_kv_k,
+                                )?;
+                                stream.memcpy_dtoh(
+                                    &kv_v.slice(kv_base_bytes..kv_base_bytes + kv_span_bytes),
+                                    &mut h_kv_v,
+                                )?;
+
+                                let qnw_host = match &attn.q_norm {
+                                    Some(buf) => Some(stream.clone_dtoh(buf)?),
+                                    None => None,
+                                };
+                                let knw_host = match &attn.k_norm {
+                                    Some(buf) => Some(stream.clone_dtoh(buf)?),
+                                    None => None,
+                                };
+
+                                apply_rope_and_kv_append_host(
+                                    &mut h_q,
+                                    &mut h_k,
+                                    &h_v,
+                                    &mut h_kv_k,
+                                    &mut h_kv_v,
+                                    pos0,
+                                    rows_per_slice,
+                                    g.n_q,
+                                    g.n_kv,
+                                    g.head_dim,
+                                    g.qk_norm,
+                                    qnw_host.as_deref(),
+                                    knw_host.as_deref(),
+                                    pos_enc,
+                                    kv_cap,
+                                    is_ring,
+                                );
+                                stream.memcpy_htod(
+                                    &h_q,
+                                    &mut self.q_buf.slice_mut(q_off..q_off + q_bytes_len),
+                                )?;
+                                stream.memcpy_htod(
+                                    &h_kv_k,
+                                    &mut kv_k
+                                        .slice_mut(kv_base_bytes..kv_base_bytes + kv_span_bytes),
+                                )?;
+                                stream.memcpy_htod(
+                                    &h_kv_v,
+                                    &mut kv_v
+                                        .slice_mut(kv_base_bytes..kv_base_bytes + kv_span_bytes),
+                                )?;
+
+                                if use_gpu_attn
+                                    && let Some(attn_fn) = self.kernels.gqa_attn_bf16.as_ref()
+                                {
+                                    launch_gqa_attn_bf16(
+                                        stream,
+                                        attn_fn,
+                                        self.q_buf.device_ptr(stream).0 + q_off as u64,
+                                        kv_k.device_ptr(stream).0 + kv_base_bytes as u64,
+                                        kv_v.device_ptr(stream).0 + kv_base_bytes as u64,
+                                        self.gate_buf.device_ptr(stream).0 + q_off as u64,
+                                        self.attn_out.device_ptr(stream).0 + q_off as u64,
+                                        pos0,
+                                        rows_per_slice,
+                                        g.n_q,
+                                        g.n_kv,
+                                        g.head_dim,
+                                        g.scale,
+                                        g.window,
+                                        kv_cap,
+                                        is_ring,
+                                        g.output_gate,
+                                    )?;
+                                } else {
+                                    let h_gate = if g.output_gate {
+                                        let mut gb = vec![0u8; q_bytes_len];
+                                        stream.memcpy_dtoh(
+                                            &self.gate_buf.slice(q_off..q_off + q_bytes_len),
+                                            &mut gb,
+                                        )?;
+                                        Some(gb)
+                                    } else {
+                                        None
+                                    };
+                                    let mut h_out = vec![0u8; q_bytes_len];
+                                    run_gqa_attn_host(
+                                        &h_q,
+                                        &h_kv_k,
+                                        &h_kv_v,
+                                        h_gate.as_deref(),
+                                        &mut h_out,
+                                        pos0,
+                                        rows_per_slice,
+                                        g.n_q,
+                                        g.n_kv,
+                                        g.head_dim,
+                                        g.scale,
+                                        g.window,
+                                        kv_cap,
+                                        is_ring,
+                                    );
+                                    stream.memcpy_htod(
+                                        &h_out,
+                                        &mut self.attn_out.slice_mut(q_off..q_off + q_bytes_len),
+                                    )?;
+                                }
+                            }
+                        }
+
+                        // O proj.
+                        let stream = self.gpu.stream();
+                        let GenericMixerWeights::GqaAttn(ref attn) = self.layers[l].mixer else {
+                            unreachable!("validated GQA weights");
+                        };
+                        self.launch_single_linear(
+                            self.attn_out.device_ptr(stream).0,
+                            &attn.o_proj,
+                            self.sub_out.device_ptr(stream).0,
+                            n_toks,
+                            w4a4_on,
+                            w4a4_prefill_on,
+                            w4a8_prefill_on,
+                        )?;
+                    }
+                    MixerSpec::Mamba2 { .. } => {
+                        self.launch_mamba2_mixer(
+                            l,
+                            kv_mode,
+                            n_toks,
+                            w4a4_on,
+                            w4a4_prefill_on,
+                            w4a8_prefill_on,
+                        )?;
+                    }
+                    MixerSpec::None => unreachable!("guarded by has_mixer"),
+                }
+
+                // Post-mixer norm + residual add + optional pre-FFN norm.
+                self.launch_post_attn_and_pre_ffn_norm(l, n_toks)?;
+                pre_normed_ready = false;
+            } else if has_ffn {
+                // FFN-only layer (e.g. Nemotron-H `E` layer): run pre-FFN norm on residual.
+                let pre_ffn_spec = lspec.pre_ffn_norm.unwrap_or(self.spec.final_norm);
+                let pre_ffn_w = self.layers[l]
+                    .pre_ffn_norm
+                    .as_ref()
+                    .or(self.layers[l].post_attn_norm.as_ref())
+                    .or(self.layers[l].input_norm.as_ref())
+                    .context("FFN-only layer requires pre_ffn_norm")?;
                 let stream = self.gpu.stream();
                 launch_rmsnorm(
                     stream,
                     &self.kernels.rmsnorm_bf16,
                     self.residual.device_ptr(stream).0,
-                    lw.input_norm.device_ptr(stream).0,
+                    pre_ffn_w.device_ptr(stream).0,
                     self.normed.device_ptr(stream).0,
-                    pre_mixer.eps,
+                    pre_ffn_spec.eps,
                     h as u32,
                     n_toks as u32,
-                    norm_plus_one_flag(pre_mixer.kind),
+                    norm_plus_one_flag(pre_ffn_spec.kind),
                 )?;
+                pre_normed_ready = false;
             }
 
-            self.launch_qkv_projections(lw, n_toks, w4a4_on, w4a4_prefill_on, w4a8_prefill_on)?;
-
-            let use_gpu_attn = g.head_dim == 128 && (g.n_q / g.n_kv) <= 16;
-            let full_rope = matches!(
-                *pos_enc,
-                PosEncSpec::Rope {
-                    partial_rotary_factor,
-                    ..
-                } if (partial_rotary_factor - 1.0).abs() < 1e-6
-            );
-            let use_gpu_qk = g.head_dim == 128
-                && match g.qk_norm {
-                    QkNormSpec::Weightless { .. } => true,
-                    QkNormSpec::RmsNorm { .. } => self.kernels.dflash_qk_norm_rope_kv.is_some(),
-                    _ => false,
-                }
-                && (matches!(pos_enc, PosEncSpec::None) || full_rope);
-
-            if use_gpu_qk && use_gpu_attn {
-                match kv_mode {
-                    DecoderKvAddressing::SingleSlot {
-                        slot,
-                        pos0,
-                        global_base,
-                        global_limit,
-                    } => {
-                        self.launch_layer_kv_attn_single(
-                            l,
-                            g,
-                            slot,
-                            pos0,
-                            global_base,
-                            global_limit,
-                            n_toks,
-                            0,
-                            q_w,
-                            kv_w,
-                        )?;
-                    }
-                    DecoderKvAddressing::BatchedSlots {
-                        slots,
-                        positions,
-                        global_bases,
-                        global_limits,
-                    } => {
-                        self.launch_layer_kv_attn_batched(
-                            l,
-                            g,
-                            slots,
-                            positions,
-                            global_bases,
-                            global_limits,
-                            q_w,
-                            kv_w,
-                        )?;
-                    }
-                }
-            } else {
-                let mut slot_slices =
-                    [(0usize, 0usize, 0usize, 0usize, 0usize); MAX_DECODER_LOGIT_ROWS];
-                let (n_slices, rows_per_slice) = match kv_mode {
-                    DecoderKvAddressing::SingleSlot {
-                        slot,
-                        pos0,
-                        global_base,
-                        global_limit,
-                    } => {
-                        slot_slices[0] = (slot, pos0, global_base, global_limit, 0);
-                        (1, n_toks)
-                    }
-                    DecoderKvAddressing::BatchedSlots {
-                        slots,
-                        positions,
-                        global_bases,
-                        global_limits,
-                    } => {
-                        for (i, &s) in slots.iter().enumerate() {
-                            slot_slices[i] =
-                                (s, positions[i], global_bases[i], global_limits[i], i);
-                        }
-                        (slots.len(), 1)
-                    }
-                };
-                let stream = self.gpu.stream();
-                for &(slot, pos0, global_base, global_limit, row_idx) in &slot_slices[..n_slices] {
-                    let q_off = row_idx * q_w * 2;
-                    let kv_off = row_idx * kv_w * 2;
-                    let (kv_k, kv_v, kv_base_bytes, kv_cap, is_ring) = match &mut self.kv_caches[l]
-                    {
-                        LayerKvCache::SwaBf16 { k, v } => (
-                            k,
-                            v,
-                            slot * self.swa_ring_cap * kv_w * 2,
-                            self.swa_ring_cap,
-                            true,
-                        ),
-                        LayerKvCache::GlobalBf16 { k, v } => (
-                            k,
-                            v,
-                            global_base * kv_w * 2,
-                            global_limit.max(pos0 + rows_per_slice),
-                            false,
-                        ),
-                        LayerKvCache::GlobalNvfp4 { .. } => {
-                            unreachable!("NVFP4 KV always uses GPU QK+attn")
-                        }
-                    };
-                    let kv_span_bytes = kv_cap * kv_w * 2;
-                    let q_bytes_len = rows_per_slice * q_w * 2;
-                    let kv_bytes_len = rows_per_slice * kv_w * 2;
-                    let mut h_q = vec![0u8; q_bytes_len];
-                    let mut h_k = vec![0u8; kv_bytes_len];
-                    let mut h_v = vec![0u8; kv_bytes_len];
-                    let mut h_kv_k = vec![0u8; kv_span_bytes];
-                    let mut h_kv_v = vec![0u8; kv_span_bytes];
-                    stream.memcpy_dtoh(&self.q_buf.slice(q_off..q_off + q_bytes_len), &mut h_q)?;
-                    stream
-                        .memcpy_dtoh(&self.k_buf.slice(kv_off..kv_off + kv_bytes_len), &mut h_k)?;
-                    stream
-                        .memcpy_dtoh(&self.v_buf.slice(kv_off..kv_off + kv_bytes_len), &mut h_v)?;
-                    stream.memcpy_dtoh(
-                        &kv_k.slice(kv_base_bytes..kv_base_bytes + kv_span_bytes),
-                        &mut h_kv_k,
-                    )?;
-                    stream.memcpy_dtoh(
-                        &kv_v.slice(kv_base_bytes..kv_base_bytes + kv_span_bytes),
-                        &mut h_kv_v,
-                    )?;
-
-                    let qnw_host = match &lw.q_norm {
-                        Some(buf) => Some(stream.clone_dtoh(buf)?),
-                        None => None,
-                    };
-                    let knw_host = match &lw.k_norm {
-                        Some(buf) => Some(stream.clone_dtoh(buf)?),
-                        None => None,
-                    };
-
-                    apply_rope_and_kv_append_host(
-                        &mut h_q,
-                        &mut h_k,
-                        &h_v,
-                        &mut h_kv_k,
-                        &mut h_kv_v,
-                        pos0,
-                        rows_per_slice,
-                        g.n_q,
-                        g.n_kv,
-                        g.head_dim,
-                        g.qk_norm,
-                        qnw_host.as_deref(),
-                        knw_host.as_deref(),
-                        pos_enc,
-                        kv_cap,
-                        is_ring,
-                    );
-                    stream
-                        .memcpy_htod(&h_q, &mut self.q_buf.slice_mut(q_off..q_off + q_bytes_len))?;
-                    stream.memcpy_htod(
-                        &h_kv_k,
-                        &mut kv_k.slice_mut(kv_base_bytes..kv_base_bytes + kv_span_bytes),
-                    )?;
-                    stream.memcpy_htod(
-                        &h_kv_v,
-                        &mut kv_v.slice_mut(kv_base_bytes..kv_base_bytes + kv_span_bytes),
-                    )?;
-
-                    if use_gpu_attn && let Some(attn_fn) = self.kernels.gqa_attn_bf16.as_ref() {
-                        launch_gqa_attn_bf16(
-                            stream,
-                            attn_fn,
-                            self.q_buf.device_ptr(stream).0 + q_off as u64,
-                            kv_k.device_ptr(stream).0 + kv_base_bytes as u64,
-                            kv_v.device_ptr(stream).0 + kv_base_bytes as u64,
-                            self.gate_buf.device_ptr(stream).0 + q_off as u64,
-                            self.attn_out.device_ptr(stream).0 + q_off as u64,
-                            pos0,
-                            rows_per_slice,
-                            g.n_q,
-                            g.n_kv,
-                            g.head_dim,
-                            g.scale,
-                            g.window,
-                            kv_cap,
-                            is_ring,
-                            g.output_gate,
-                        )?;
-                    } else {
-                        let h_gate = if g.output_gate {
-                            let mut gb = vec![0u8; q_bytes_len];
-                            stream.memcpy_dtoh(
-                                &self.gate_buf.slice(q_off..q_off + q_bytes_len),
-                                &mut gb,
-                            )?;
-                            Some(gb)
-                        } else {
-                            None
+            if let Some(ffn_spec) = self.spec.layers[l].ffn {
+                match ffn_spec {
+                    FfnSpec::DenseSwiGlu { intermediate_size } => {
+                        let Some(GenericFfnWeights::Dense(ref ffn)) = self.layers[l].ffn else {
+                            unreachable!("validated dense FFN weights");
                         };
-                        let mut h_out = vec![0u8; q_bytes_len];
-                        run_gqa_attn_host(
-                            &h_q,
-                            &h_kv_k,
-                            &h_kv_v,
-                            h_gate.as_deref(),
-                            &mut h_out,
-                            pos0,
-                            rows_per_slice,
-                            g.n_q,
-                            g.n_kv,
-                            g.head_dim,
-                            g.scale,
-                            g.window,
-                            kv_cap,
-                            is_ring,
-                        );
-                        stream.memcpy_htod(
-                            &h_out,
-                            &mut self.attn_out.slice_mut(q_off..q_off + q_bytes_len),
+                        self.launch_mlp_projections(
+                            ffn,
+                            intermediate_size,
+                            false,
+                            n_toks,
+                            w4a4_on,
+                            w4a4_prefill_on,
+                            w4a8_prefill_on,
                         )?;
                     }
+                    FfnSpec::DenseRelu2 { intermediate_size } => {
+                        let Some(GenericFfnWeights::Dense(ref ffn)) = self.layers[l].ffn else {
+                            unreachable!("validated dense FFN weights");
+                        };
+                        self.launch_mlp_projections(
+                            ffn,
+                            intermediate_size,
+                            true,
+                            n_toks,
+                            w4a4_on,
+                            w4a4_prefill_on,
+                            w4a8_prefill_on,
+                        )?;
+                    }
+                    FfnSpec::Moe { .. } => {
+                        self.launch_moe_ffn(l, n_toks, w4a4_on, w4a4_prefill_on, w4a8_prefill_on)?;
+                    }
                 }
+                pre_normed_ready = self.launch_post_ffn_and_next_norm(l, n_toks)?;
             }
-
-            // O proj + post-attn norm + residual add + pre-FFN norm.
-            let stream = self.gpu.stream();
-            self.launch_single_linear(
-                self.attn_out.device_ptr(stream).0,
-                &lw.o_proj,
-                self.sub_out.device_ptr(stream).0,
-                n_toks,
-                w4a4_on,
-                w4a4_prefill_on,
-                w4a8_prefill_on,
-            )?;
-            self.launch_post_attn_and_pre_ffn_norm(l, n_toks)?;
-
-            let Some(FfnSpec::DenseSwiGlu { intermediate_size }) = lspec.ffn else {
-                unreachable!("validated dense SwiGLU");
-            };
-            self.launch_mlp_projections(
-                lw,
-                intermediate_size,
-                n_toks,
-                w4a4_on,
-                w4a4_prefill_on,
-                w4a8_prefill_on,
-            )?;
-            pre_normed_ready = self.launch_post_ffn_and_next_norm(l, n_toks)?;
         }
 
         if compute_logits {
@@ -2406,7 +3305,9 @@ impl CudaDecoderBackend {
         kv_w: usize,
     ) -> Result<()> {
         let stream = self.gpu.stream();
-        let lw = &self.layers[layer];
+        let GenericMixerWeights::GqaAttn(ref attn) = self.layers[layer].mixer else {
+            unreachable!("validated GQA weights");
+        };
         let q_ptr = self.q_buf.device_ptr(stream).0 + (row_offset * q_w * 2) as u64;
         let k_ptr = self.k_buf.device_ptr(stream).0 + (row_offset * kv_w * 2) as u64;
         let v_ptr = self.v_buf.device_ptr(stream).0 + (row_offset * kv_w * 2) as u64;
@@ -2418,7 +3319,7 @@ impl CudaDecoderBackend {
             LayerKvCache::SwaBf16 { k: kv_k, v: kv_v } => {
                 let swa_off = (slot * self.swa_slot_bytes) as u64;
                 self.launch_bf16_qk_append_single(
-                    lw,
+                    attn,
                     g,
                     q_ptr,
                     k_ptr,
@@ -2458,7 +3359,7 @@ impl CudaDecoderBackend {
             LayerKvCache::GlobalBf16 { k: kv_k, v: kv_v } => {
                 let g_off = (global_base * kv_w * 2) as u64;
                 self.launch_bf16_qk_append_single(
-                    lw,
+                    attn,
                     g,
                     q_ptr,
                     k_ptr,
@@ -2584,6 +3485,9 @@ impl CudaDecoderBackend {
                     )?;
                 }
             }
+            LayerKvCache::None | LayerKvCache::Mamba2State { .. } => {
+                unreachable!("GQA layer must have KV cache");
+            }
         }
         Ok(())
     }
@@ -2595,7 +3499,7 @@ impl CudaDecoderBackend {
     )]
     fn launch_bf16_qk_append_single(
         &self,
-        lw: &GenericLayerWeights<CudaSlice<u8>>,
+        attn: &GenericAttnWeights<CudaSlice<u8>>,
         g: AttnGeom,
         q_ptr: u64,
         k_ptr: u64,
@@ -2641,8 +3545,8 @@ impl CudaDecoderBackend {
                 }
             }
             QkNormSpec::RmsNorm { eps, .. } => {
-                let qnw = lw.q_norm.as_ref().expect("q_norm loaded");
-                let knw = lw.k_norm.as_ref().expect("k_norm loaded");
+                let qnw = attn.q_norm.as_ref().expect("q_norm loaded");
+                let knw = attn.k_norm.as_ref().expect("k_norm loaded");
                 let func = self
                     .kernels
                     .dflash_qk_norm_rope_kv
@@ -3022,6 +3926,20 @@ impl DecoderBackend for CudaDecoderBackend {
         (swa_layers, self.swa_slot_bytes)
     }
 
+    fn mamba_snapshot_layout(&self, _slot: usize) -> Vec<(usize, usize)> {
+        self.kv_caches
+            .iter()
+            .filter_map(|c| match c {
+                LayerKvCache::Mamba2State {
+                    conv_slot_bytes,
+                    ssm_slot_bytes,
+                    ..
+                } => Some((*conv_slot_bytes, *ssm_slot_bytes)),
+                _ => None,
+            })
+            .collect()
+    }
+
     fn dflash_snapshot_layer_bytes(&self, slot: usize) -> Vec<usize> {
         if slot == 0 {
             self.dflash
@@ -3036,12 +3954,34 @@ impl DecoderBackend for CudaDecoderBackend {
         let swa_off = slot * self.swa_slot_bytes;
         let swa_end = swa_off + self.swa_slot_bytes;
         let stream = self.gpu.stream();
-        let mut idx = 0usize;
+        let mut swa_idx = 0usize;
+        let mut mamba_idx = 0usize;
         for cache in &self.kv_caches {
-            if let LayerKvCache::SwaBf16 { k, v } = cache {
-                stream.memcpy_dtoh(&k.slice(swa_off..swa_end), &mut snap.swa_k[idx])?;
-                stream.memcpy_dtoh(&v.slice(swa_off..swa_end), &mut snap.swa_v[idx])?;
-                idx += 1;
+            match cache {
+                LayerKvCache::SwaBf16 { k, v } => {
+                    stream.memcpy_dtoh(&k.slice(swa_off..swa_end), &mut snap.swa_k[swa_idx])?;
+                    stream.memcpy_dtoh(&v.slice(swa_off..swa_end), &mut snap.swa_v[swa_idx])?;
+                    swa_idx += 1;
+                }
+                LayerKvCache::Mamba2State {
+                    conv,
+                    ssm,
+                    conv_slot_bytes,
+                    ssm_slot_bytes,
+                } => {
+                    let c_off = slot * conv_slot_bytes;
+                    let s_off = slot * ssm_slot_bytes;
+                    stream.memcpy_dtoh(
+                        &conv.slice(c_off..c_off + conv_slot_bytes),
+                        &mut snap.mamba_conv[mamba_idx],
+                    )?;
+                    stream.memcpy_dtoh(
+                        &ssm.slice(s_off..s_off + ssm_slot_bytes),
+                        &mut snap.mamba_ssm[mamba_idx],
+                    )?;
+                    mamba_idx += 1;
+                }
+                _ => {}
             }
         }
         if slot == 0
@@ -3060,12 +4000,34 @@ impl DecoderBackend for CudaDecoderBackend {
         let swa_off = slot * self.swa_slot_bytes;
         let swa_end = swa_off + self.swa_slot_bytes;
         let stream = self.gpu.stream();
-        let mut idx = 0usize;
+        let mut swa_idx = 0usize;
+        let mut mamba_idx = 0usize;
         for cache in &mut self.kv_caches {
-            if let LayerKvCache::SwaBf16 { k, v } = cache {
-                stream.memcpy_htod(&snap.swa_k[idx], &mut k.slice_mut(swa_off..swa_end))?;
-                stream.memcpy_htod(&snap.swa_v[idx], &mut v.slice_mut(swa_off..swa_end))?;
-                idx += 1;
+            match cache {
+                LayerKvCache::SwaBf16 { k, v } => {
+                    stream.memcpy_htod(&snap.swa_k[swa_idx], &mut k.slice_mut(swa_off..swa_end))?;
+                    stream.memcpy_htod(&snap.swa_v[swa_idx], &mut v.slice_mut(swa_off..swa_end))?;
+                    swa_idx += 1;
+                }
+                LayerKvCache::Mamba2State {
+                    conv,
+                    ssm,
+                    conv_slot_bytes,
+                    ssm_slot_bytes,
+                } => {
+                    let c_off = slot * *conv_slot_bytes;
+                    let s_off = slot * *ssm_slot_bytes;
+                    stream.memcpy_htod(
+                        &snap.mamba_conv[mamba_idx],
+                        &mut conv.slice_mut(c_off..c_off + *conv_slot_bytes),
+                    )?;
+                    stream.memcpy_htod(
+                        &snap.mamba_ssm[mamba_idx],
+                        &mut ssm.slice_mut(s_off..s_off + *ssm_slot_bytes),
+                    )?;
+                    mamba_idx += 1;
+                }
+                _ => {}
             }
         }
         if slot == 0

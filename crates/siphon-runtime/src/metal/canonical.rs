@@ -813,6 +813,71 @@ pub(crate) struct ArgmaxParams {
     pub(crate) vocab: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct MoeRouterSigmoidBiasParams {
+    pub(crate) num_tokens: u32,
+    pub(crate) num_experts: u32,
+    pub(crate) topk: u32,
+    pub(crate) bias_on_logits: u32,
+    pub(crate) routed_scale: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct MoeBf16Params {
+    pub(crate) num_tokens: u32,
+    pub(crate) topk: u32,
+    pub(crate) latent_dim: u32,
+    pub(crate) hidden_dim: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct MoeNvfp4Params {
+    pub(crate) num_tokens: u32,
+    pub(crate) topk: u32,
+    pub(crate) latent_dim: u32,
+    pub(crate) hidden_dim: u32,
+    pub(crate) global_scale: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct Mamba2Conv1dParams {
+    pub(crate) n_toks: u32,
+    pub(crate) channels: u32,
+    pub(crate) kernel_size: u32,
+    pub(crate) in_stride: u32,
+    pub(crate) in_offset: u32,
+    pub(crate) has_bias: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct Mamba2SsdScanParams {
+    pub(crate) n_toks: u32,
+    pub(crate) n_heads: u32,
+    pub(crate) head_dim: u32,
+    pub(crate) d_state: u32,
+    pub(crate) n_groups: u32,
+    pub(crate) dt_stride: u32,
+    pub(crate) dt_offset: u32,
+    pub(crate) dt_min: f32,
+    pub(crate) dt_max: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct MambaRmsnormGatedParams {
+    pub(crate) n_toks: u32,
+    pub(crate) n_groups: u32,
+    pub(crate) group_size: u32,
+    pub(crate) gate_stride: u32,
+    pub(crate) gate_offset: u32,
+    pub(crate) eps: f32,
+}
+
 #[cfg(test)]
 mod tests {
     use std::{collections::HashMap, mem::size_of};
@@ -995,10 +1060,51 @@ mod tests {
                 &[Int32, Int32, Int32, Int32, F32, Int32],
             ),
             ("laminar_swiglu_bf16", size_of::<ElemParams>(), &[Int32]),
+            ("laminar_relu2_bf16", size_of::<ElemParams>(), &[Int32]),
             (
                 "laminar_add_inplace_bf16",
                 size_of::<ElemParams>(),
                 &[Int32],
+            ),
+            (
+                "laminar_moe_router_sigmoid_bias_topk",
+                size_of::<MoeRouterSigmoidBiasParams>(),
+                &[Int32, Int32, Int32, Int32, F32],
+            ),
+            (
+                "laminar_moe_bf16_w1_relu2",
+                size_of::<MoeBf16Params>(),
+                &[Int32, Int32, Int32, Int32],
+            ),
+            (
+                "laminar_moe_nvfp4_w1_relu2",
+                size_of::<MoeNvfp4Params>(),
+                &[Int32, Int32, Int32, Int32, F32],
+            ),
+            (
+                "laminar_moe_bf16_down_combine",
+                size_of::<MoeBf16Params>(),
+                &[Int32, Int32, Int32, Int32],
+            ),
+            (
+                "laminar_moe_nvfp4_w2_combine",
+                size_of::<MoeNvfp4Params>(),
+                &[Int32, Int32, Int32, Int32, F32],
+            ),
+            (
+                "laminar_mamba2_conv1d_silu",
+                size_of::<Mamba2Conv1dParams>(),
+                &[Int32, Int32, Int32, Int32, Int32, Int32],
+            ),
+            (
+                "laminar_mamba2_ssd_scan",
+                size_of::<Mamba2SsdScanParams>(),
+                &[Int32, Int32, Int32, Int32, Int32, Int32, Int32, F32, F32],
+            ),
+            (
+                "laminar_mamba_rmsnorm_gated_bf16",
+                size_of::<MambaRmsnormGatedParams>(),
+                &[Int32, Int32, Int32, Int32, Int32, F32],
             ),
             (
                 "laminar_dflash_qk_norm_rope_kv_append",

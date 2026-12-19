@@ -272,6 +272,11 @@ pub trait DecoderBackend {
         (0, 0)
     }
 
+    /// Returns per-Mamba-2-layer `(conv_slot_bytes, ssm_slot_bytes)` for host-RAM prefix snapshots.
+    fn mamba_snapshot_layout(&self, _slot: usize) -> Vec<(usize, usize)> {
+        Vec::new()
+    }
+
     /// Returns per-drafter-layer KV ring byte sizes to save in host-RAM prefix snapshots for
     /// `slot` (non-empty only on slot 0 when a `DFlash-2` drafter is attached).
     fn dflash_snapshot_layer_bytes(&self, _slot: usize) -> Vec<usize> {
@@ -301,6 +306,7 @@ pub struct GenericDecoderEngine<B: DecoderBackend> {
     max_batch: usize,
     max_chunk: usize,
     swa_window: usize,
+    has_mamba2: bool,
     slots: SharedKvSpanPool,
     dflash_stats: Dflash2Stats,
 }
@@ -325,6 +331,7 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
             })
             .min();
         let swa_window = min_window.unwrap_or(usize::MAX);
+        let has_mamba2 = spec.has_mamba2();
         let cap = capacity.max(min_window.unwrap_or(1));
         let max_batch = max_batch.clamp(1, backend.max_batch_limit().min(MAX_DECODER_LOGIT_ROWS));
         let slots = SharedKvSpanPool::new(max_batch, cap);
@@ -337,6 +344,7 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
             // cannot have their KV ring slots overwritten by later tokens in the same chunk.
             max_chunk: max_chunk.min(swa_window).max(1),
             swa_window,
+            has_mamba2,
             slots,
             dflash_stats: Dflash2Stats::default(),
         })
@@ -446,12 +454,18 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
 
     fn capture_swa_snapshot_for_slot(&mut self, slot: usize) -> Result<()> {
         let (swa_layers, swa_slot_bytes) = self.backend.swa_snapshot_layout(slot);
+        let mamba_bytes = self.backend.mamba_snapshot_layout(slot);
         let df_bytes = self.backend.dflash_snapshot_layer_bytes(slot);
-        if (swa_layers == 0 || swa_slot_bytes == 0) && df_bytes.is_empty() {
+        if (swa_layers == 0 || swa_slot_bytes == 0) && mamba_bytes.is_empty() && df_bytes.is_empty()
+        {
             return Ok(());
         }
-        let mut snap =
-            self.slots[slot].acquire_snapshot_buffer(swa_layers, swa_slot_bytes, &df_bytes);
+        let mut snap = self.slots[slot].acquire_snapshot_buffer(
+            swa_layers,
+            swa_slot_bytes,
+            &mamba_bytes,
+            &df_bytes,
+        );
         snap.tokens.clear();
         snap.tokens.extend_from_slice(&self.slots[slot].live_tokens);
         self.backend.copy_swa_snapshot_to_host(slot, &mut snap)?;
@@ -778,11 +792,9 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
             self.backend.set_dflash_ctx_len(0);
         }
 
+        let rewind_window = if self.has_mamba2 { 0 } else { self.swa_window };
         let cached_tokens = if preserved {
-            match self
-                .slots
-                .plan_prefix_reuse(slot, cache_key, self.swa_window)
-            {
+            match self.slots.plan_prefix_reuse(slot, cache_key, rewind_window) {
                 PrefixReusePlan::Live(live_usable) => {
                     self.slots[slot].pos = live_usable;
                     self.slots[slot].live_tokens.truncate(live_usable);
@@ -808,7 +820,8 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
         let vision_seconds = encoded_vision.vision_seconds;
         let vision_cached = encoded_vision.vision_cached;
 
-        let snap_cuts = if self.swa_window < usize::MAX {
+        let needs_snapshots = self.swa_window < usize::MAX || self.has_mamba2;
+        let snap_cuts = if needs_snapshots {
             plan_snapshot_cuts(save_points, cached_tokens, tokens.len())
         } else {
             Vec::new()
@@ -834,7 +847,7 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
                     cursor = cut;
                 }
             }
-            if self.swa_window < usize::MAX
+            if needs_snapshots
                 && cursor == tokens.len() - 1
                 && self.slots[slot].pos > 0
                 && !self.slots[slot]
@@ -1310,36 +1323,67 @@ pub(crate) const fn norm_plus_one_flag(kind: NormKind) -> u32 {
     }
 }
 
-/// Scans loaded dense decoder layers and `lm_head` to determine the exact weight precision
+/// Scans loaded generic decoder layers and `lm_head` to determine the exact weight precision
 /// families (`(has_nvfp4, has_bf16)`) needed when compiling a minimal canonical Laminar bundle.
 #[must_use]
 pub(crate) fn detect_loaded_weight_precisions<B>(
     layers: &[crate::linear_weights::GenericLayerWeights<B>],
     lm_head: &crate::linear_weights::LinearWeight<B>,
 ) -> (bool, bool) {
-    use crate::linear_weights::LinearWeight;
+    use crate::linear_weights::{
+        GenericFfnWeights, GenericMixerWeights, LinearWeight, StackedExpertWeights,
+    };
     let mut has_nvfp4 = false;
     let mut has_bf16 = false;
-    let mut inspect = |w: &LinearWeight<B>| match w {
-        LinearWeight::Nvfp4(_) => has_nvfp4 = true,
-        LinearWeight::Bf16 { .. } => has_bf16 = true,
+    let inspect = |w: &LinearWeight<B>, nv: &mut bool, bf: &mut bool| match w {
+        LinearWeight::Nvfp4(_) => *nv = true,
+        LinearWeight::Bf16 { .. } => *bf = true,
         _ => {}
     };
+    let inspect_slab = |s: &StackedExpertWeights<B>, nv: &mut bool, bf: &mut bool| match s {
+        StackedExpertWeights::Nvfp4 { .. } => *nv = true,
+        StackedExpertWeights::Bf16 { .. } => *bf = true,
+    };
     for lw in layers {
-        inspect(&lw.q_proj);
-        inspect(&lw.k_proj);
-        inspect(&lw.v_proj);
-        if let Some(ref gp) = lw.attn_gate_proj {
-            inspect(gp);
+        match &lw.mixer {
+            GenericMixerWeights::None => {}
+            GenericMixerWeights::GqaAttn(a) => {
+                inspect(&a.q_proj, &mut has_nvfp4, &mut has_bf16);
+                inspect(&a.k_proj, &mut has_nvfp4, &mut has_bf16);
+                inspect(&a.v_proj, &mut has_nvfp4, &mut has_bf16);
+                if let Some(ref gp) = a.attn_gate_proj {
+                    inspect(gp, &mut has_nvfp4, &mut has_bf16);
+                }
+                inspect(&a.o_proj, &mut has_nvfp4, &mut has_bf16);
+            }
+            GenericMixerWeights::Mamba2(m) => {
+                inspect(&m.in_proj, &mut has_nvfp4, &mut has_bf16);
+                inspect(&m.out_proj, &mut has_nvfp4, &mut has_bf16);
+            }
         }
-        inspect(&lw.o_proj);
-        if let Some(ref mg) = lw.mlp_gate {
-            inspect(mg);
+        match &lw.ffn {
+            None => {}
+            Some(GenericFfnWeights::Dense(d)) => {
+                if let Some(ref mg) = d.gate {
+                    inspect(mg, &mut has_nvfp4, &mut has_bf16);
+                }
+                inspect(&d.up, &mut has_nvfp4, &mut has_bf16);
+                inspect(&d.down, &mut has_nvfp4, &mut has_bf16);
+            }
+            Some(GenericFfnWeights::Moe(m)) => {
+                inspect(&m.router_w, &mut has_nvfp4, &mut has_bf16);
+                inspect_slab(&m.expert_up_slab, &mut has_nvfp4, &mut has_bf16);
+                inspect_slab(&m.expert_down_slab, &mut has_nvfp4, &mut has_bf16);
+                if let Some(ref su) = m.shared_up {
+                    inspect(su, &mut has_nvfp4, &mut has_bf16);
+                }
+                if let Some(ref sd) = m.shared_down {
+                    inspect(sd, &mut has_nvfp4, &mut has_bf16);
+                }
+            }
         }
-        inspect(&lw.mlp_up);
-        inspect(&lw.mlp_down);
     }
-    inspect(lm_head);
+    inspect(lm_head, &mut has_nvfp4, &mut has_bf16);
     (has_nvfp4, has_bf16)
 }
 

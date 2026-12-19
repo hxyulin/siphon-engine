@@ -22,8 +22,8 @@ clap = { version = "4.6", features = ["derive", "wrap_help"] }
 cudarc = { version = "0.19", default-features = false, features = ["std", "driver", "nvrtc", "cublaslt", "dynamic-loading", "cuda-13000", "f16"] }
 half = "2"
 image = { version = "0.25.10", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
-laminar-core = { git = "https://github.com/hxyulin/laminar.git", rev = "43da32e082a1c273c793d99dd9ebd736d0825bd1" }
-laminar-runtime = { git = "https://github.com/hxyulin/laminar.git", rev = "43da32e082a1c273c793d99dd9ebd736d0825bd1", default-features = false }
+laminar-core = { git = "https://github.com/hxyulin/laminar.git", rev = "c18fa5962b766e864aecd6fd8177d80a9c2ca008" }
+laminar-runtime = { git = "https://github.com/hxyulin/laminar.git", rev = "c18fa5962b766e864aecd6fd8177d80a9c2ca008", default-features = false }
 memmap2 = "0.9"
 safetensors = "0.8"
 serde = { version = "1", features = ["derive"] }

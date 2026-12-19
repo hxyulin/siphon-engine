@@ -721,8 +721,8 @@ fn load_dense_gqa_spec(
 ) -> anyhow::Result<siphon::DecoderArchSpec> {
     let spec = siphon::DecoderArchSpec::from_hf_config_json(model_dir)?;
     anyhow::ensure!(
-        spec.is_dense_gqa(),
-        "{backend_name} backend supports dense GQA checkpoints ({}); got `{}`",
+        spec.is_generic_decoder_supported(),
+        "{backend_name} backend supports generic decoder checkpoints ({}); got `{}`",
         ModelRegistry::supported_dense_arches().join(", "),
         spec.arch_name
     );

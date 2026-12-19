@@ -231,21 +231,8 @@ impl<B: DeviceBuffer> LinearWeight<B> {
     }
 }
 
-/// Architecture-generic dense decoder layer weights loaded according to a
-/// [`siphon::DecoderArchSpec`] and [`siphon::WeightNameScheme`].
-pub struct GenericLayerWeights<B> {
-    /// Pre-attention `RMSNorm` weight (`[H]` BF16).
-    pub input_norm: B,
-    /// Post-attention `RMSNorm` weight (`[H]` BF16).
-    ///
-    /// For 2-norm architectures (Llama / Qwen 3 / Mistral) this is the pre-FFN norm;
-    /// for 4-norm architectures (Gemma 2/3 / Muse Glimmer) this is the post-attention norm
-    /// and `pre_ffn_norm` holds the pre-FFN norm.
-    pub post_attn_norm: B,
-    /// Optional separate pre-FFN `RMSNorm` weight (`[H]` BF16, Gemma 2/3 & Muse Glimmer).
-    pub pre_ffn_norm: Option<B>,
-    /// Optional post-FFN `RMSNorm` weight (`[H]` BF16, Gemma 2/3 & Muse Glimmer).
-    pub post_ffn_norm: Option<B>,
+/// GQA/MHA attention mixer weights for a [`siphon::MixerSpec::GqaAttn`] layer.
+pub struct GenericAttnWeights<B> {
     /// Optional per-head query `RMSNorm` weight (`[head_dim]` BF16, Qwen 3 & Gemma 3).
     pub q_norm: Option<B>,
     /// Optional per-head key `RMSNorm` weight (`[head_dim]` BF16, Qwen 3 & Gemma 3).
@@ -260,26 +247,13 @@ pub struct GenericLayerWeights<B> {
     pub attn_gate_proj: Option<LinearWeight<B>>,
     /// Attention output projection (`[H, n_q * D]`).
     pub o_proj: LinearWeight<B>,
-    /// SwiGLU gate projection (`[inter, H]`); `None` for single-gate FFNs such as `DenseRelu2`.
-    pub mlp_gate: Option<LinearWeight<B>>,
-    /// SwiGLU up projection (`[inter, H]`).
-    pub mlp_up: LinearWeight<B>,
-    /// SwiGLU down projection (`[H, inter]`).
-    pub mlp_down: LinearWeight<B>,
 }
 
-impl<B: DeviceBuffer> GenericLayerWeights<B> {
-    /// Total device bytes occupied by all weights in this decoder layer.
+impl<B: DeviceBuffer> GenericAttnWeights<B> {
+    /// Total device bytes occupied by all attention mixer weights.
     #[inline]
     pub fn byte_len(&self) -> usize {
-        self.input_norm.byte_len()
-            + self.post_attn_norm.byte_len()
-            + self.pre_ffn_norm.as_ref().map_or(0, DeviceBuffer::byte_len)
-            + self
-                .post_ffn_norm
-                .as_ref()
-                .map_or(0, DeviceBuffer::byte_len)
-            + self.q_norm.as_ref().map_or(0, DeviceBuffer::byte_len)
+        self.q_norm.as_ref().map_or(0, DeviceBuffer::byte_len)
             + self.k_norm.as_ref().map_or(0, DeviceBuffer::byte_len)
             + self.q_proj.byte_len()
             + self.k_proj.byte_len()
@@ -289,9 +263,210 @@ impl<B: DeviceBuffer> GenericLayerWeights<B> {
                 .as_ref()
                 .map_or(0, LinearWeight::byte_len)
             + self.o_proj.byte_len()
-            + self.mlp_gate.as_ref().map_or(0, LinearWeight::byte_len)
-            + self.mlp_up.byte_len()
-            + self.mlp_down.byte_len()
+    }
+}
+
+/// Mamba-2 SSM mixer weights for a [`siphon::MixerSpec::Mamba2`] layer.
+pub struct GenericMamba2Weights<B> {
+    /// Combined input projection (`[d_inner + conv_dim + num_heads, H]`): `[z, x, B, C, dt]`.
+    pub in_proj: LinearWeight<B>,
+    /// Output projection (`[H, d_inner]`).
+    pub out_proj: LinearWeight<B>,
+    /// Depthwise causal conv1d weights in F32 (`[conv_dim, conv_kernel]`).
+    pub conv1d_w: B,
+    /// Depthwise causal conv1d bias in F32 (`[conv_dim]`; dummy 4-byte zero buffer when unused).
+    pub conv1d_b: B,
+    /// Whether `conv1d_b` is active (`has_bias` scalar flag).
+    pub has_conv_bias: bool,
+    /// Discretization time-step bias in F32 (`[num_heads]`).
+    pub dt_bias: B,
+    /// Precomputed `-exp(A_log)` SSM decay rates in F32 (`[num_heads]`).
+    pub a_neg: B,
+    /// Skip connection parameter `D` in F32 (`[num_heads]`).
+    pub d_skip: B,
+    /// Gated RMSNorm weights in F32 (`[d_inner]`).
+    pub norm_w: B,
+}
+
+impl<B: DeviceBuffer> GenericMamba2Weights<B> {
+    /// Total device bytes occupied by all Mamba-2 mixer weights.
+    #[inline]
+    pub fn byte_len(&self) -> usize {
+        self.in_proj.byte_len()
+            + self.out_proj.byte_len()
+            + self.conv1d_w.byte_len()
+            + self.conv1d_b.byte_len()
+            + self.dt_bias.byte_len()
+            + self.a_neg.byte_len()
+            + self.d_skip.byte_len()
+            + self.norm_w.byte_len()
+    }
+}
+
+/// Sequence-mixing operator weights for one generic decoder layer.
+pub enum GenericMixerWeights<B> {
+    /// No sequence mixer (pure FFN / MoE block, e.g. Nemotron-H `E` / `-` layers).
+    None,
+    /// Grouped-Query Attention mixer weights.
+    GqaAttn(GenericAttnWeights<B>),
+    /// Mamba-2 State Space Model mixer weights.
+    Mamba2(GenericMamba2Weights<B>),
+}
+
+impl<B: DeviceBuffer> GenericMixerWeights<B> {
+    /// Total device bytes occupied by this mixer.
+    #[inline]
+    pub fn byte_len(&self) -> usize {
+        match self {
+            Self::None => 0,
+            Self::GqaAttn(a) => a.byte_len(),
+            Self::Mamba2(m) => m.byte_len(),
+        }
+    }
+}
+
+/// Dense FFN weights (`DenseSwiGlu` or `DenseRelu2`).
+pub struct GenericDenseFfnWeights<B> {
+    /// SwiGLU gate projection (`[inter, H]`); `None` for single-gate FFNs such as `DenseRelu2`.
+    pub gate: Option<LinearWeight<B>>,
+    /// Up projection (`[inter, H]`).
+    pub up: LinearWeight<B>,
+    /// Down projection (`[H, inter]`).
+    pub down: LinearWeight<B>,
+}
+
+impl<B: DeviceBuffer> GenericDenseFfnWeights<B> {
+    /// Total device bytes occupied by this dense FFN.
+    #[inline]
+    pub fn byte_len(&self) -> usize {
+        self.gate.as_ref().map_or(0, LinearWeight::byte_len)
+            + self.up.byte_len()
+            + self.down.byte_len()
+    }
+}
+
+/// Contiguous stacked routed-expert weight slab (`[num_experts, out_dim, in_dim]`).
+pub enum StackedExpertWeights<B> {
+    /// Contiguous row-major BF16 slab (`num_experts * out_dim * in_dim * 2` bytes).
+    Bf16 {
+        /// Packed BF16 expert slab.
+        w: B,
+        /// Number of experts (`E`).
+        num_experts: usize,
+        /// Per-expert output dimension (`out_dim`).
+        out_dim: usize,
+        /// Per-expert input dimension (`in_dim`).
+        in_dim: usize,
+    },
+    /// Contiguous ModelOpt NVFP4 slab (`[E * out_dim, in_dim / 2]` + `[E * out_dim, in_dim / 16]`).
+    Nvfp4 {
+        /// Packed E2M1 nibble slab.
+        w_u8: B,
+        /// Packed FP8 E4M3 block-16 scale slab.
+        sc_u8: B,
+        /// Shared second-level global scale (`weight_scale_2`).
+        gs2: f32,
+        /// Number of experts (`E`).
+        num_experts: usize,
+        /// Per-expert output dimension (`out_dim`).
+        out_dim: usize,
+        /// Per-expert input dimension (`in_dim`).
+        in_dim: usize,
+    },
+}
+
+impl<B: DeviceBuffer> StackedExpertWeights<B> {
+    /// Total device bytes occupied by this stacked expert slab.
+    #[inline]
+    pub fn byte_len(&self) -> usize {
+        match self {
+            Self::Bf16 { w, .. } => w.byte_len(),
+            Self::Nvfp4 { w_u8, sc_u8, .. } => w_u8.byte_len() + sc_u8.byte_len(),
+        }
+    }
+}
+
+/// Sparse Mixture-of-Experts FFN weights with contiguous stacked routed-expert slabs.
+pub struct GenericMoeWeights<B> {
+    /// Router projection (`[num_experts, H]`).
+    pub router_w: LinearWeight<B>,
+    /// Sigmoid score correction bias in F32 (`[num_experts]`).
+    pub router_bias: B,
+    /// Stacked routed-expert up/w1 projection (`[num_experts, expert_inter, H]`).
+    pub expert_up_slab: StackedExpertWeights<B>,
+    /// Stacked routed-expert down/w2 projection (`[num_experts, H, expert_inter]`).
+    pub expert_down_slab: StackedExpertWeights<B>,
+    /// Optional shared-expert up projection (`[shared_inter, H]`).
+    pub shared_up: Option<LinearWeight<B>>,
+    /// Optional shared-expert down projection (`[H, shared_inter]`).
+    pub shared_down: Option<LinearWeight<B>>,
+}
+
+impl<B: DeviceBuffer> GenericMoeWeights<B> {
+    /// Total device bytes occupied by all MoE router, routed-expert, and shared-expert weights.
+    #[inline]
+    pub fn byte_len(&self) -> usize {
+        self.router_w.byte_len()
+            + self.router_bias.byte_len()
+            + self.expert_up_slab.byte_len()
+            + self.expert_down_slab.byte_len()
+            + self.shared_up.as_ref().map_or(0, LinearWeight::byte_len)
+            + self.shared_down.as_ref().map_or(0, LinearWeight::byte_len)
+    }
+}
+
+/// Feed-forward operator weights for one generic decoder layer.
+pub enum GenericFfnWeights<B> {
+    /// Dense SwiGLU or ReLU² FFN weights.
+    Dense(GenericDenseFfnWeights<B>),
+    /// Sparse Mixture-of-Experts FFN weights.
+    Moe(GenericMoeWeights<B>),
+}
+
+impl<B: DeviceBuffer> GenericFfnWeights<B> {
+    /// Total device bytes occupied by this FFN.
+    #[inline]
+    pub fn byte_len(&self) -> usize {
+        match self {
+            Self::Dense(d) => d.byte_len(),
+            Self::Moe(m) => m.byte_len(),
+        }
+    }
+}
+
+/// Architecture-generic decoder layer weights loaded according to a
+/// [`siphon::DecoderArchSpec`] and [`siphon::WeightNameScheme`].
+pub struct GenericLayerWeights<B> {
+    /// Pre-mixer `RMSNorm` weight (`[H]` BF16), present when `layer.pre_mixer_norm.is_some()`.
+    pub input_norm: Option<B>,
+    /// Post-mixer (or 2-norm shared pre-FFN) `RMSNorm` weight (`[H]` BF16).
+    pub post_attn_norm: Option<B>,
+    /// Optional separate pre-FFN `RMSNorm` weight (`[H]` BF16, Gemma 2/3, Muse Glimmer, Nemotron-H).
+    pub pre_ffn_norm: Option<B>,
+    /// Optional post-FFN `RMSNorm` weight (`[H]` BF16, Gemma 2/3 & Muse Glimmer).
+    pub post_ffn_norm: Option<B>,
+    /// Sequence mixer weights (`None`, `GqaAttn`, or `Mamba2`).
+    pub mixer: GenericMixerWeights<B>,
+    /// Optional feed-forward weights (`Dense` or `Moe`).
+    pub ffn: Option<GenericFfnWeights<B>>,
+}
+
+impl<B: DeviceBuffer> GenericLayerWeights<B> {
+    /// Total device bytes occupied by all weights in this decoder layer.
+    #[inline]
+    pub fn byte_len(&self) -> usize {
+        self.input_norm.as_ref().map_or(0, DeviceBuffer::byte_len)
+            + self
+                .post_attn_norm
+                .as_ref()
+                .map_or(0, DeviceBuffer::byte_len)
+            + self.pre_ffn_norm.as_ref().map_or(0, DeviceBuffer::byte_len)
+            + self
+                .post_ffn_norm
+                .as_ref()
+                .map_or(0, DeviceBuffer::byte_len)
+            + self.mixer.byte_len()
+            + self.ffn.as_ref().map_or(0, GenericFfnWeights::byte_len)
     }
 }
 
@@ -335,8 +510,11 @@ pub struct DflashLayerWeights<B> {
     pub mlp_conv: DflashConvWeights<B>,
 }
 
-/// Per-layer KV cache storage for hybrid SWA + global NoPE models parameterized over buffer type.
+/// Per-layer KV / recurrent state storage for hybrid SWA, global attention, and Mamba-2 models
+/// parameterized over device buffer type.
 pub enum LayerKvCache<B> {
+    /// Stateless layer (e.g. `MixerSpec::None` pure FFN/MoE block).
+    None,
     /// Sliding-window `BF16` ring KV cache (`[max_batch, ring_len, n_kv, head_dim]`).
     SwaBf16 {
         /// Key ring buffer.
@@ -362,13 +540,25 @@ pub enum LayerKvCache<B> {
         /// Per-16 FP8 E4M3 value scales.
         v_sc: B,
     },
+    /// Per-slot Mamba-2 recurrent depthwise conv1d + SSD state (`F32`).
+    Mamba2State {
+        /// Per-slot conv1d rolling history (`[max_batch, conv_dim, conv_kernel - 1]` F32).
+        conv: B,
+        /// Per-slot SSM recurrent state (`[max_batch, num_heads, head_dim, ssm_state_size]` F32).
+        ssm: B,
+        /// Byte size of one batch slot in `conv`.
+        conv_slot_bytes: usize,
+        /// Byte size of one batch slot in `ssm`.
+        ssm_slot_bytes: usize,
+    },
 }
 
 impl<B: DeviceBuffer> LayerKvCache<B> {
-    /// Total device bytes occupied by this layer's KV cache buffers.
+    /// Total device bytes occupied by this layer's KV / recurrent state buffers.
     #[inline]
     pub fn byte_len(&self) -> usize {
         match self {
+            Self::None => 0,
             Self::SwaBf16 { k, v } | Self::GlobalBf16 { k, v } => k.byte_len() + v.byte_len(),
             Self::GlobalNvfp4 {
                 k_u8,
@@ -376,6 +566,7 @@ impl<B: DeviceBuffer> LayerKvCache<B> {
                 v_u8,
                 v_sc,
             } => k_u8.byte_len() + k_sc.byte_len() + v_u8.byte_len() + v_sc.byte_len(),
+            Self::Mamba2State { conv, ssm, .. } => conv.byte_len() + ssm.byte_len(),
         }
     }
 }

@@ -20,8 +20,10 @@ use siphon::{
 use crate::{
     absvq::{ABSVQ_4D256_CB, ABSVQ_8D16_CB, ABSVQ_256_CB, ABSVQ_4096_CB},
     linear_weights::{
-        DeviceBuffer, DflashConvWeights, DflashLayerWeights, DflashLinear, GenericLayerWeights,
-        LinearQuantFormat, LinearWeight, Nvfp4Linear,
+        DeviceBuffer, DflashConvWeights, DflashLayerWeights, DflashLinear, GenericAttnWeights,
+        GenericDenseFfnWeights, GenericFfnWeights, GenericLayerWeights, GenericMamba2Weights,
+        GenericMixerWeights, GenericMoeWeights, LinearQuantFormat, LinearWeight, Nvfp4Linear,
+        StackedExpertWeights,
     },
     mistral5_types::AbsVqCodebooks,
     nvfp4_host::{HostNvfp4Table, bf16_bits_to_f32, parse_bf16_bytes, parse_nvfp4_slices},
@@ -543,11 +545,156 @@ fn find_existing_scale(index: &ShardIndex, base_name: &str, suffixes: &[&str]) -
     bail!("missing scale tensor for quantized weight `{base_name}.weight` (tried {suffixes:?})")
 }
 
-/// Loads one dense decoder layer's weights onto `alloc`, driven declaratively by `spec` and
-/// `scheme` (supporting Llama, Qwen 2/3, Gemma 2/3, Mistral, and Muse Glimmer in NVFP4/BF16/etc.).
+/// Reads a floating-point tensor (`F32`, `BF16`, or `F16`) into packed little-endian `F32` bytes,
+/// validating its element count against `expected_elems` (and accepting any shape in
+/// `accepted_shapes`) and applying `transform` to each scalar element.
+pub fn read_tensor_as_f32_bytes(
+    index: &ShardIndex,
+    name: &str,
+    accepted_shapes: &[&[usize]],
+    mut transform: impl FnMut(f32) -> f32,
+) -> Result<Vec<u8>> {
+    let entry = index
+        .get(name)
+        .with_context(|| format!("missing tensor `{name}`"))?;
+    ensure!(
+        accepted_shapes.iter().any(|s| entry.shape == *s),
+        "shape mismatch for `{name}`: got {:?}, expected one of {accepted_shapes:?}",
+        entry.shape
+    );
+    let raw = index.bytes(entry);
+    match entry.dtype {
+        Dtype::F32 => {
+            let mut out = Vec::with_capacity(raw.len());
+            for chunk in raw.as_chunks::<4>().0 {
+                let v = transform(f32::from_le_bytes(*chunk));
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            Ok(out)
+        }
+        Dtype::BF16 => {
+            let mut out = Vec::with_capacity(raw.len() * 2);
+            for chunk in raw.as_chunks::<2>().0 {
+                let v = transform(bf16_bits_to_f32(u16::from_le_bytes(*chunk)));
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            Ok(out)
+        }
+        Dtype::F16 => {
+            let mut out = Vec::with_capacity(raw.len() * 2);
+            for chunk in raw.as_chunks::<2>().0 {
+                let v = transform(f16::from_le_bytes(*chunk).to_f32());
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            Ok(out)
+        }
+        other => bail!("unsupported floating dtype {other:?} for F32 tensor `{name}`"),
+    }
+}
+
+/// Stacks `num_experts` individual per-expert linear projections (`{expert_prefix}.{proj_suffix}`)
+/// into one contiguous [`StackedExpertWeights`] slab (`[num_experts, out_dim, in_dim]`) on `alloc`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "stacks per-expert safetensors tensors into one contiguous slab buffer"
+)]
+pub fn load_stacked_expert_weights<A: DeviceAllocator>(
+    index: &ShardIndex,
+    alloc: &A,
+    scheme: &WeightNameScheme,
+    layer_idx: usize,
+    num_experts: usize,
+    proj_suffix: &str,
+    out_dim: usize,
+    in_dim: usize,
+) -> Result<StackedExpertWeights<A::Buf>> {
+    ensure!(num_experts > 0, "num_experts must be positive");
+    let first_prefix = scheme
+        .expert_prefix(layer_idx, 0)
+        .context("MoE layer requires WeightNameScheme.experts")?;
+    let first_base = format!("{first_prefix}.{proj_suffix}");
+    let fmt = index
+        .detect_quant_format(&first_base)
+        .with_context(|| format!("could not detect format for `{first_base}.weight`"))?;
+
+    match fmt {
+        LinearQuantFormat::Bf16 => {
+            let expert_bytes = out_dim * in_dim * 2;
+            let mut slab = Vec::with_capacity(num_experts * expert_bytes);
+            for e in 0..num_experts {
+                let ep = scheme
+                    .expert_prefix(layer_idx, e)
+                    .context("MoE expert prefix")?;
+                let w_name = format!("{ep}.{proj_suffix}.weight");
+                let entry = index
+                    .get(&w_name)
+                    .with_context(|| format!("missing `{w_name}`"))?;
+                ensure!(
+                    entry.shape == [out_dim, in_dim],
+                    "shape mismatch for `{w_name}`: got {:?}, expected [{out_dim}, {in_dim}]",
+                    entry.shape
+                );
+                if entry.dtype == Dtype::BF16 {
+                    slab.extend_from_slice(index.bytes(entry));
+                } else {
+                    let conv = read_tensor_as_bf16_bytes(index, &w_name, &[out_dim, in_dim], 0.0)?;
+                    slab.extend_from_slice(&conv);
+                }
+            }
+            Ok(StackedExpertWeights::Bf16 {
+                w: alloc.upload_bytes(&slab)?,
+                num_experts,
+                out_dim,
+                in_dim,
+            })
+        }
+        LinearQuantFormat::Nvfp4 => {
+            let q_bytes = out_dim * (in_dim / 2);
+            let s_bytes = out_dim * (in_dim / 16);
+            let mut w_slab = Vec::with_capacity(num_experts * q_bytes);
+            let mut s_slab = Vec::with_capacity(num_experts * s_bytes);
+            let mut shared_gs2: Option<f32> = None;
+            for e in 0..num_experts {
+                let ep = scheme
+                    .expert_prefix(layer_idx, e)
+                    .context("MoE expert prefix")?;
+                let base = format!("{ep}.{proj_suffix}");
+                let raw = parse_nvfp4_slices(index.checkpoint(), &base, out_dim, in_dim)?;
+                if let Some(prev) = shared_gs2 {
+                    ensure!(
+                        (raw.gs2 - prev).abs() <= 1e-6 * prev.abs().max(1.0),
+                        "NVFP4 stacked experts require matching weight_scale_2 across experts \
+                         (expert 0 gs2={prev}, expert {e} gs2={})",
+                        raw.gs2
+                    );
+                } else {
+                    shared_gs2 = Some(raw.gs2);
+                }
+                w_slab.extend_from_slice(raw.weight);
+                s_slab.extend_from_slice(raw.scale);
+            }
+            Ok(StackedExpertWeights::Nvfp4 {
+                w_u8: alloc.upload_bytes(&w_slab)?,
+                sc_u8: alloc.upload_bytes(&s_slab)?,
+                gs2: shared_gs2.unwrap_or(1.0),
+                num_experts,
+                out_dim,
+                in_dim,
+            })
+        }
+        other => bail!(
+            "load_stacked_expert_weights supports BF16 and NVFP4 experts, got {other:?} for `{first_base}`"
+        ),
+    }
+}
+
+/// Loads one generic decoder layer's weights onto `alloc`, driven declaratively by `spec` and
+/// `scheme` (supporting `None` / `GqaAttn` / `Mamba2` mixers paired with `None` / `DenseSwiGlu` /
+/// `DenseRelu2` / `Moe` FFNs across Llama, Qwen 2/3, Gemma 2/3, Mistral, Muse Glimmer, and
+/// Nemotron-H).
 #[expect(
     clippy::too_many_lines,
-    reason = "loads all norms, optional QK-norms, attention projections, and SwiGLU/Relu2 FFN weights"
+    reason = "loads all generic norms, GqaAttn/Mamba2 mixers, and Dense/MoE FFN weights"
 )]
 pub fn load_target_layer_weights<A: DeviceAllocator>(
     index: &ShardIndex,
@@ -564,115 +711,313 @@ pub fn load_target_layer_weights<A: DeviceAllocator>(
     })?;
     let h = spec.hidden;
 
-    let (n_q, n_kv, head_dim, qk_norm_spec, output_gate) = match &layer.mixer {
+    let input_norm = if layer.pre_mixer_norm.is_some() {
+        Some(load_bf16_vec(
+            index,
+            alloc,
+            &scheme.input_norm_name(layer_idx),
+            h,
+        )?)
+    } else {
+        None
+    };
+
+    let has_separate_pre_ffn = scheme
+        .pre_ffn_norm_name(layer_idx)
+        .as_deref()
+        .is_some_and(|n| index.contains(n));
+    let post_attn_norm = if layer.post_mixer_norm.is_some()
+        || (layer.pre_ffn_norm.is_some() && !has_separate_pre_ffn)
+    {
+        Some(load_bf16_vec(
+            index,
+            alloc,
+            &scheme.post_attn_norm_name(layer_idx),
+            h,
+        )?)
+    } else {
+        None
+    };
+    let pre_ffn_norm = if layer.pre_ffn_norm.is_some() {
+        match scheme.pre_ffn_norm_name(layer_idx) {
+            Some(name) if index.contains(&name) => Some(load_bf16_vec(index, alloc, &name, h)?),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let post_ffn_norm = if layer.post_ffn_norm.is_some() {
+        match scheme.post_ffn_norm_name(layer_idx) {
+            Some(name) if index.contains(&name) => Some(load_bf16_vec(index, alloc, &name, h)?),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    let mixer = match &layer.mixer {
+        MixerSpec::None => GenericMixerWeights::None,
         MixerSpec::GqaAttn {
             n_q,
             n_kv,
             head_dim,
-            qk_norm,
+            qk_norm: qk_norm_spec,
             output_gate,
             ..
-        } => (*n_q, *n_kv, *head_dim, *qk_norm, *output_gate),
-        other => bail!(
-            "load_target_layer_weights only supports GqaAttn layers, layer {layer_idx} is {other:?}"
-        ),
-    };
-    let (inter, is_swiglu) = match &layer.ffn {
-        Some(FfnSpec::DenseSwiGlu { intermediate_size }) => (*intermediate_size, true),
-        Some(FfnSpec::DenseRelu2 {
-            intermediate_size, ..
-        }) => (*intermediate_size, false),
-        other => bail!(
-            "load_target_layer_weights only supports DenseSwiGlu and DenseRelu2 FFNs, layer {layer_idx} is {other:?}"
-        ),
-    };
-
-    let q_w = n_q * head_dim;
-    let kv_w = n_kv * head_dim;
-
-    let input_norm = load_bf16_vec(index, alloc, &scheme.input_norm_name(layer_idx), h)?;
-    let post_attn_norm = load_bf16_vec(index, alloc, &scheme.post_attn_norm_name(layer_idx), h)?;
-    let pre_ffn_norm = match scheme.pre_ffn_norm_name(layer_idx) {
-        Some(name) if index.contains(&name) => Some(load_bf16_vec(index, alloc, &name, h)?),
-        _ => None,
-    };
-    let post_ffn_norm = match scheme.post_ffn_norm_name(layer_idx) {
-        Some(name) if index.contains(&name) => Some(load_bf16_vec(index, alloc, &name, h)?),
-        _ => None,
-    };
-
-    let (q_norm, k_norm) = match qk_norm_spec {
-        QkNormSpec::RmsNorm { norm_kind, .. } => {
-            let offset = if norm_kind == NormKind::OnePlusW {
-                1.0_f32
-            } else {
-                0.0_f32
+        } => {
+            let q_w = n_q * head_dim;
+            let kv_w = n_kv * head_dim;
+            let (q_norm, k_norm) = match *qk_norm_spec {
+                QkNormSpec::RmsNorm { norm_kind, .. } => {
+                    let offset = if norm_kind == NormKind::OnePlusW {
+                        1.0_f32
+                    } else {
+                        0.0_f32
+                    };
+                    let qn_name = scheme
+                        .q_norm_name(layer_idx)
+                        .context("QkNormSpec::RmsNorm requires WeightNameScheme.q_norm")?;
+                    let kn_name = scheme
+                        .k_norm_name(layer_idx)
+                        .context("QkNormSpec::RmsNorm requires WeightNameScheme.k_norm")?;
+                    let qn_bytes =
+                        read_tensor_as_bf16_bytes(index, &qn_name, &[*head_dim], offset)?;
+                    let kn_bytes =
+                        read_tensor_as_bf16_bytes(index, &kn_name, &[*head_dim], offset)?;
+                    (
+                        Some(alloc.upload_bytes(&qn_bytes)?),
+                        Some(alloc.upload_bytes(&kn_bytes)?),
+                    )
+                }
+                _ => (None, None),
             };
-            let qn_name = scheme
-                .q_norm_name(layer_idx)
-                .context("QkNormSpec::RmsNorm requires WeightNameScheme.q_norm")?;
-            let kn_name = scheme
-                .k_norm_name(layer_idx)
-                .context("QkNormSpec::RmsNorm requires WeightNameScheme.k_norm")?;
-            let qn_bytes = read_tensor_as_bf16_bytes(index, &qn_name, &[head_dim], offset)?;
-            let kn_bytes = read_tensor_as_bf16_bytes(index, &kn_name, &[head_dim], offset)?;
-            (
-                Some(alloc.upload_bytes(&qn_bytes)?),
-                Some(alloc.upload_bytes(&kn_bytes)?),
-            )
+            let q_proj = load_weight_matrix(index, alloc, &scheme.q_proj_name(layer_idx), q_w, h)?;
+            let k_proj = load_weight_matrix(index, alloc, &scheme.k_proj_name(layer_idx), kv_w, h)?;
+            let v_proj = load_weight_matrix(index, alloc, &scheme.v_proj_name(layer_idx), kv_w, h)?;
+            let attn_gate_proj = if *output_gate {
+                let g_name = scheme
+                    .attn_gate_proj_name(layer_idx)
+                    .context("output_gate=true requires WeightNameScheme.attn_gate_proj")?;
+                Some(load_weight_matrix(index, alloc, &g_name, q_w, h)?)
+            } else {
+                None
+            };
+            let o_proj = load_weight_matrix(index, alloc, &scheme.o_proj_name(layer_idx), h, q_w)?;
+            GenericMixerWeights::GqaAttn(GenericAttnWeights {
+                q_norm,
+                k_norm,
+                q_proj,
+                k_proj,
+                v_proj,
+                attn_gate_proj,
+                o_proj,
+            })
         }
-        _ => (None, None),
+        MixerSpec::Mamba2 {
+            num_heads,
+            head_dim,
+            ssm_state_size,
+            n_groups,
+            conv_kernel,
+            use_conv_bias,
+            ..
+        } => {
+            let d_inner = num_heads * head_dim;
+            let conv_dim = d_inner + 2 * n_groups * ssm_state_size;
+            let proj_dim = d_inner + conv_dim + num_heads;
+            let in_proj_name = scheme
+                .mamba_in_proj_name(layer_idx)
+                .context("Mamba2 requires WeightNameScheme.mamba_mixer")?;
+            let out_proj_name = scheme
+                .mamba_out_proj_name(layer_idx)
+                .context("Mamba2 requires WeightNameScheme.mamba_mixer")?;
+            let conv_base = scheme
+                .mamba_conv1d_name(layer_idx)
+                .context("Mamba2 requires WeightNameScheme.mamba_mixer")?;
+            let dt_bias_name = scheme
+                .mamba_dt_bias_name(layer_idx)
+                .context("Mamba2 requires WeightNameScheme.mamba_mixer")?;
+            let a_log_name = scheme
+                .mamba_a_log_name(layer_idx)
+                .context("Mamba2 requires WeightNameScheme.mamba_mixer")?;
+            let d_name = scheme
+                .mamba_d_name(layer_idx)
+                .context("Mamba2 requires WeightNameScheme.mamba_mixer")?;
+            let norm_name = scheme
+                .mamba_norm_name(layer_idx)
+                .context("Mamba2 requires WeightNameScheme.mamba_mixer")?;
+
+            let in_proj = load_weight_matrix(index, alloc, &in_proj_name, proj_dim, h)?;
+            let out_proj = load_weight_matrix(index, alloc, &out_proj_name, h, d_inner)?;
+            let conv1d_w_bytes = read_tensor_as_f32_bytes(
+                index,
+                &format!("{conv_base}.weight"),
+                &[&[conv_dim, 1, *conv_kernel], &[conv_dim, *conv_kernel]],
+                |v| v,
+            )?;
+            let conv_b_name = format!("{conv_base}.bias");
+            let has_conv_bias = *use_conv_bias && index.contains(&conv_b_name);
+            let conv1d_b = if has_conv_bias {
+                let bytes = read_tensor_as_f32_bytes(index, &conv_b_name, &[&[conv_dim]], |v| v)?;
+                alloc.upload_bytes(&bytes)?
+            } else {
+                alloc.alloc_zeros(4)?
+            };
+            let dt_bias_bytes =
+                read_tensor_as_f32_bytes(index, &dt_bias_name, &[&[*num_heads]], |v| v)?;
+            let a_neg_bytes =
+                read_tensor_as_f32_bytes(index, &a_log_name, &[&[*num_heads]], |v| -v.exp())?;
+            let d_skip_bytes = read_tensor_as_f32_bytes(index, &d_name, &[&[*num_heads]], |v| v)?;
+            let norm_w_bytes = read_tensor_as_f32_bytes(index, &norm_name, &[&[d_inner]], |v| v)?;
+
+            GenericMixerWeights::Mamba2(GenericMamba2Weights {
+                in_proj,
+                out_proj,
+                conv1d_w: alloc.upload_bytes(&conv1d_w_bytes)?,
+                conv1d_b,
+                has_conv_bias,
+                dt_bias: alloc.upload_bytes(&dt_bias_bytes)?,
+                a_neg: alloc.upload_bytes(&a_neg_bytes)?,
+                d_skip: alloc.upload_bytes(&d_skip_bytes)?,
+                norm_w: alloc.upload_bytes(&norm_w_bytes)?,
+            })
+        }
+        other => {
+            bail!("load_target_layer_weights does not support mixer {other:?} at layer {layer_idx}")
+        }
     };
 
-    let q_proj = load_weight_matrix(index, alloc, &scheme.q_proj_name(layer_idx), q_w, h)?;
-    let k_proj = load_weight_matrix(index, alloc, &scheme.k_proj_name(layer_idx), kv_w, h)?;
-    let v_proj = load_weight_matrix(index, alloc, &scheme.v_proj_name(layer_idx), kv_w, h)?;
-    let attn_gate_proj = if output_gate {
-        let g_name = scheme
-            .attn_gate_proj_name(layer_idx)
-            .context("output_gate=true requires WeightNameScheme.attn_gate_proj")?;
-        Some(load_weight_matrix(index, alloc, &g_name, q_w, h)?)
-    } else {
-        None
-    };
-    let o_proj = load_weight_matrix(index, alloc, &scheme.o_proj_name(layer_idx), h, q_w)?;
-    let (mlp_gate, mlp_up) = if is_swiglu {
-        (
-            Some(load_weight_matrix(
+    let ffn = match &layer.ffn {
+        None => None,
+        Some(FfnSpec::DenseSwiGlu { intermediate_size }) => {
+            let gate = load_weight_matrix(
                 index,
                 alloc,
                 &scheme.gate_proj_name(layer_idx),
-                inter,
+                *intermediate_size,
                 h,
-            )?),
-            load_weight_matrix(index, alloc, &scheme.up_proj_name(layer_idx), inter, h)?,
-        )
-    } else {
-        let up_name = scheme.up_proj_name(layer_idx);
-        let base = if index.contains(&format!("{up_name}.weight")) {
-            up_name
-        } else {
-            scheme.gate_proj_name(layer_idx)
-        };
-        (None, load_weight_matrix(index, alloc, &base, inter, h)?)
+            )?;
+            let up = load_weight_matrix(
+                index,
+                alloc,
+                &scheme.up_proj_name(layer_idx),
+                *intermediate_size,
+                h,
+            )?;
+            let down = load_weight_matrix(
+                index,
+                alloc,
+                &scheme.down_proj_name(layer_idx),
+                h,
+                *intermediate_size,
+            )?;
+            Some(GenericFfnWeights::Dense(GenericDenseFfnWeights {
+                gate: Some(gate),
+                up,
+                down,
+            }))
+        }
+        Some(FfnSpec::DenseRelu2 {
+            intermediate_size, ..
+        }) => {
+            let up_name = scheme.up_proj_name(layer_idx);
+            let base = if index.contains(&format!("{up_name}.weight")) {
+                up_name
+            } else {
+                scheme.gate_proj_name(layer_idx)
+            };
+            let up = load_weight_matrix(index, alloc, &base, *intermediate_size, h)?;
+            let down = load_weight_matrix(
+                index,
+                alloc,
+                &scheme.down_proj_name(layer_idx),
+                h,
+                *intermediate_size,
+            )?;
+            Some(GenericFfnWeights::Dense(GenericDenseFfnWeights {
+                gate: None,
+                up,
+                down,
+            }))
+        }
+        Some(FfnSpec::Moe {
+            num_experts,
+            expert_intermediate_size,
+            shared_experts,
+            shared_intermediate_size,
+            ..
+        }) => {
+            let router_base = scheme
+                .router_name(layer_idx)
+                .context("MoE layer requires WeightNameScheme.router")?;
+            let router_w = load_weight_matrix(index, alloc, &router_base, *num_experts, h)?;
+            let bias_name = format!("{router_base}.e_score_correction_bias");
+            let router_bias = if index.contains(&bias_name) {
+                let bytes = read_tensor_as_f32_bytes(index, &bias_name, &[&[*num_experts]], |v| v)?;
+                alloc.upload_bytes(&bytes)?
+            } else {
+                alloc.alloc_zeros(*num_experts * 4)?
+            };
+            let expert_up_slab = load_stacked_expert_weights(
+                index,
+                alloc,
+                scheme,
+                layer_idx,
+                *num_experts,
+                "up_proj",
+                *expert_intermediate_size,
+                h,
+            )?;
+            let expert_down_slab = load_stacked_expert_weights(
+                index,
+                alloc,
+                scheme,
+                layer_idx,
+                *num_experts,
+                "down_proj",
+                h,
+                *expert_intermediate_size,
+            )?;
+            let (shared_up, shared_down) = if *shared_experts > 0 && *shared_intermediate_size > 0 {
+                let sp = scheme
+                    .shared_expert_prefix(layer_idx)
+                    .context("MoE shared_experts > 0 requires WeightNameScheme.shared_experts")?;
+                let su = load_weight_matrix(
+                    index,
+                    alloc,
+                    &format!("{sp}.up_proj"),
+                    *shared_intermediate_size,
+                    h,
+                )?;
+                let sd = load_weight_matrix(
+                    index,
+                    alloc,
+                    &format!("{sp}.down_proj"),
+                    h,
+                    *shared_intermediate_size,
+                )?;
+                (Some(su), Some(sd))
+            } else {
+                (None, None)
+            };
+            Some(GenericFfnWeights::Moe(GenericMoeWeights {
+                router_w,
+                router_bias,
+                expert_up_slab,
+                expert_down_slab,
+                shared_up,
+                shared_down,
+            }))
+        }
     };
-    let mlp_down = load_weight_matrix(index, alloc, &scheme.down_proj_name(layer_idx), h, inter)?;
 
     Ok(GenericLayerWeights {
         input_norm,
         post_attn_norm,
         pre_ffn_norm,
         post_ffn_norm,
-        q_norm,
-        k_norm,
-        q_proj,
-        k_proj,
-        v_proj,
-        attn_gate_proj,
-        o_proj,
-        mlp_gate,
-        mlp_up,
-        mlp_down,
+        mixer,
+        ffn,
     })
 }
 
@@ -1184,13 +1529,16 @@ mod tests {
 
         let loader = WeightLoader::new(&index, &HostAllocator);
         let layer = loader.load_target_layer_weights(&spec, &scheme, 0).unwrap();
-        assert_eq!(layer.q_proj.format(), LinearQuantFormat::Nvfp4);
-        assert_eq!(layer.q_proj.dims(), (q_w, h));
-        assert_eq!(layer.k_proj.format(), LinearQuantFormat::Bf16);
-        assert_eq!(layer.k_proj.dims(), (kv_w, h));
-        assert!(layer.q_norm.is_some());
-        assert!(layer.k_norm.is_some());
-        assert!(layer.attn_gate_proj.is_none());
+        let GenericMixerWeights::GqaAttn(ref attn) = layer.mixer else {
+            panic!("expected GqaAttn mixer");
+        };
+        assert_eq!(attn.q_proj.format(), LinearQuantFormat::Nvfp4);
+        assert_eq!(attn.q_proj.dims(), (q_w, h));
+        assert_eq!(attn.k_proj.format(), LinearQuantFormat::Bf16);
+        assert_eq!(attn.k_proj.dims(), (kv_w, h));
+        assert!(attn.q_norm.is_some());
+        assert!(attn.k_norm.is_some());
+        assert!(attn.attn_gate_proj.is_none());
         assert!(layer.byte_len() > 0);
 
         let fp8 = loader.load_weight_matrix("extra.fp8", 16, 16).unwrap();

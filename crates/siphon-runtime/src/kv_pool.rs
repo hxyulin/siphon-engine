@@ -305,8 +305,9 @@ pub const MAX_SWA_SNAPSHOTS: usize = 6;
 /// Preferred unused token headroom retained for active slots when admitting a new concurrent stream.
 pub const SHARED_KV_ACTIVE_HEADROOM: usize = 2048;
 
-/// Host-RAM snapshot of per-slot sliding-window target rings and optional drafter SWA rings,
-/// enabling O(1) bit-exact multi-turn prefix reuse while global linear KV layers stay in place.
+/// Host-RAM snapshot of per-slot sliding-window target rings, optional Mamba-2 recurrent states,
+/// and optional drafter SWA rings, enabling O(1) bit-exact multi-turn prefix reuse while global
+/// linear KV layers stay in place.
 #[derive(Debug, Clone)]
 pub struct SwaPrefixSnapshot {
     /// Cache key prefix covered by this snapshot.
@@ -315,6 +316,10 @@ pub struct SwaPrefixSnapshot {
     pub swa_k: Vec<Vec<u8>>,
     /// Per-SWA-layer V ring bytes for this slot.
     pub swa_v: Vec<Vec<u8>>,
+    /// Per-Mamba-2-layer conv1d F32 state bytes for this slot.
+    pub mamba_conv: Vec<Vec<u8>>,
+    /// Per-Mamba-2-layer SSM F32 state bytes for this slot.
+    pub mamba_ssm: Vec<Vec<u8>>,
     /// Optional per-drafter-layer K ring bytes (slot 0 only).
     pub dflash_k: Vec<Vec<u8>>,
     /// Optional per-drafter-layer V ring bytes (slot 0 only).
@@ -331,6 +336,8 @@ impl PrefixSnapshot for SwaPrefixSnapshot {
         (self.tokens.len() * std::mem::size_of::<u32>())
             + sum(&self.swa_k)
             + sum(&self.swa_v)
+            + sum(&self.mamba_conv)
+            + sum(&self.mamba_ssm)
             + sum(&self.dflash_k)
             + sum(&self.dflash_v)
             + 1
@@ -397,6 +404,7 @@ impl SlotKvState {
         &mut self,
         swa_layers: usize,
         swa_slot_bytes: usize,
+        mamba_layer_bytes: &[(usize, usize)],
         dflash_layer_bytes: &[usize],
     ) -> SwaPrefixSnapshot {
         if let Some(snap) = self.swa_snaps.remove_matching(&self.live_tokens) {
@@ -413,6 +421,12 @@ impl SlotKvState {
             swa_k.push(vec![0u8; swa_slot_bytes]);
             swa_v.push(vec![0u8; swa_slot_bytes]);
         }
+        let mut mamba_conv = Vec::with_capacity(mamba_layer_bytes.len());
+        let mut mamba_ssm = Vec::with_capacity(mamba_layer_bytes.len());
+        for &(conv_bytes, ssm_bytes) in mamba_layer_bytes {
+            mamba_conv.push(vec![0u8; conv_bytes]);
+            mamba_ssm.push(vec![0u8; ssm_bytes]);
+        }
         let mut dflash_k = Vec::with_capacity(dflash_layer_bytes.len());
         let mut dflash_v = Vec::with_capacity(dflash_layer_bytes.len());
         for &bytes in dflash_layer_bytes {
@@ -423,6 +437,8 @@ impl SlotKvState {
             tokens: Vec::new(),
             swa_k,
             swa_v,
+            mamba_conv,
+            mamba_ssm,
             dflash_k,
             dflash_v,
         }
@@ -831,6 +847,8 @@ mod tests {
             tokens: (0..2500).collect(),
             swa_k: Vec::new(),
             swa_v: Vec::new(),
+            mamba_conv: Vec::new(),
+            mamba_ssm: Vec::new(),
             dflash_k: Vec::new(),
             dflash_v: Vec::new(),
         });

@@ -177,6 +177,13 @@ pub enum SparseAttnKind {
     Dsa,
 }
 
+/// Default inference-time Mamba-2 `dt` clamp `(min, max)` matching Hugging Face
+/// `NemotronHConfig.mamba_dt_limit = (0.0, inf)` using a finite JSON-safe upper bound.
+#[must_use]
+const fn default_time_step_limit() -> (f32, f32) {
+    (0.0, 1e30)
+}
+
 /// Sequence-mixing operator inside a decoder layer.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -281,6 +288,9 @@ pub enum MixerSpec {
         time_step_max: f32,
         /// Lower floor applied to discretization time-step (`time_step_floor`).
         time_step_floor: f32,
+        /// Inference-time clamp applied to `softplus(dt + dt_bias)` (`time_step_limit` / `mamba_dt_limit`).
+        #[serde(default = "default_time_step_limit")]
+        time_step_limit: (f32, f32),
         /// Parallel SSD chunk size (`chunk_size`).
         chunk_size: usize,
     },
@@ -1422,18 +1432,25 @@ impl DecoderArchSpec {
         let d_inner = mamba_num_heads * mamba_head_dim;
         let norm_group_size = json_opt_usize(inner, root, &["mamba_norm_group_size"])
             .unwrap_or_else(|| d_inner / n_groups.max(1));
-        let limit_pair = json_lookup(inner, root, &["time_step_limit"])
+        let limit_pair = json_lookup(inner, root, &["time_step_limit", "mamba_dt_limit"])
             .and_then(Value::as_array)
             .filter(|a| a.len() == 2)
-            .and_then(|a| Some((a[0].as_f64()? as f32, a[1].as_f64()? as f32)));
-        let time_step_min = json_opt_f32(inner, root, &["time_step_min"])
+            .map(|a| {
+                let lo = a[0].as_f64().map_or(0.0_f32, |v| v as f32);
+                let hi = a[1].as_f64().map_or(1e30_f32, |v| (v as f32).min(1e30_f32));
+                (lo, hi)
+            });
+        let time_step_limit = limit_pair.unwrap_or_else(default_time_step_limit);
+        let time_step_min = json_opt_f32(inner, root, &["time_step_min", "mamba_dt_min"])
             .or_else(|| limit_pair.map(|(lo, _)| lo))
             .unwrap_or(0.001);
-        let time_step_max = json_opt_f32(inner, root, &["time_step_max"])
+        let time_step_max = json_opt_f32(inner, root, &["time_step_max", "mamba_dt_max"])
             .or_else(|| limit_pair.map(|(_, hi)| hi))
             .unwrap_or(0.1);
-        let time_step_floor = json_opt_f32(inner, root, &["time_step_floor"]).unwrap_or(1e-4);
-        let chunk_size = json_opt_usize(inner, root, &["chunk_size"]).unwrap_or(128);
+        let time_step_floor =
+            json_opt_f32(inner, root, &["time_step_floor", "mamba_dt_init_floor"]).unwrap_or(1e-4);
+        let chunk_size =
+            json_opt_usize(inner, root, &["chunk_size", "mamba_chunk_size"]).unwrap_or(128);
 
         let dense_inter = json_opt_usize(inner, root, &["intermediate_size"]).unwrap_or(hidden * 4);
         let num_experts = json_opt_usize(inner, root, &["n_routed_experts", "num_experts"]);
@@ -1473,6 +1490,7 @@ impl DecoderArchSpec {
                         time_step_min,
                         time_step_max,
                         time_step_floor,
+                        time_step_limit,
                         chunk_size,
                     },
                     pre_ffn_norm: None,
@@ -1730,6 +1748,14 @@ impl DecoderArchSpec {
             .any(|l| matches!(l.ffn, Some(FfnSpec::Moe { .. })))
     }
 
+    /// Returns `true` if any layer uses a Mamba-2 SSM mixer.
+    #[must_use]
+    pub fn has_mamba2(&self) -> bool {
+        self.layers
+            .iter()
+            .any(|l| matches!(l.mixer, MixerSpec::Mamba2 { .. }))
+    }
+
     /// Returns `true` if every layer is a standard dense GQA decoder layer executable by
     /// `GenericDecoderEngine`.
     #[must_use]
@@ -1740,6 +1766,38 @@ impl DecoderArchSpec {
             && self.layers.iter().all(|l| {
                 matches!(l.mixer, MixerSpec::GqaAttn { .. })
                     && matches!(l.ffn, Some(FfnSpec::DenseSwiGlu { .. }))
+            })
+    }
+
+    /// Returns `true` if this single-stream architecture is natively executable by
+    /// `GenericDecoderEngine` (any combination of `GqaAttn | Mamba2 | None` mixers paired with
+    /// `DenseSwiGlu | DenseRelu2 | SigmoidBias+Relu2 MoE | None` FFNs, including `llama`,
+    /// `qwen2`, `qwen3`, `gemma2`, `gemma3`, `mistral`, `muse_glimmer`, and `nemotron_h`).
+    #[must_use]
+    pub fn is_generic_decoder_supported(&self) -> bool {
+        self.residual_streams == 1
+            && self.loop_config.is_none()
+            && !self.layers.is_empty()
+            && self.layers.iter().all(|l| {
+                let mixer_ok = matches!(
+                    l.mixer,
+                    MixerSpec::None | MixerSpec::GqaAttn { .. } | MixerSpec::Mamba2 { .. }
+                );
+                let ffn_ok = match &l.ffn {
+                    None => !matches!(l.mixer, MixerSpec::None),
+                    Some(
+                        FfnSpec::DenseSwiGlu { .. }
+                        | FfnSpec::DenseRelu2 { .. }
+                        | FfnSpec::Moe {
+                            latent_dim: None,
+                            activation: MoeActivation::Relu2,
+                            router: RouterKind::SigmoidBias { .. },
+                            ..
+                        },
+                    ) => true,
+                    Some(FfnSpec::Moe { .. }) => false,
+                };
+                mixer_ok && ffn_ok
             })
     }
 
@@ -1813,12 +1871,12 @@ impl DecoderArchSpec {
                 dflash2: true,
                 max_batch: 16,
             },
-            _ if self.is_dense_gqa() => ModelCapabilities {
+            _ if self.is_generic_decoder_supported() => ModelCapabilities {
                 serve_cuda: true,
                 serve_metal: true,
                 serve_vulkan: true,
                 serve_cpu: true,
-                serve_mlx: true,
+                serve_mlx: self.is_dense_gqa(),
                 plan: false,
                 vision: false,
                 prefix_cache: true,
