@@ -2,7 +2,7 @@
 
 use std::{fs, time::Instant};
 
-use anyhow::{Context as _, Result, ensure};
+use anyhow::{Context as _, Result, bail, ensure};
 use siphon::{
     Checkpoint, Mistral5Config, Qwen4Config, TekkenTokenizer,
     models::qwen4::{
