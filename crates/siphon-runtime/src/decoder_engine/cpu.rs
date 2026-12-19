@@ -10,29 +10,30 @@
 
 use std::{path::Path, time::Instant};
 
-use anyhow::{Context as _, Result, bail, ensure};
+use anyhow::{Context as _, Result, ensure};
 use laminar_runtime::{
     cpu_pool::RustHybridPool,
     cpu_rust::{FP8_E4M3_LUT, RustCpuRuntime, RustCpuScalar, UE8M0_LUT, bf16_to_f32, f32_to_bf16},
 };
 use siphon::{
-    DecoderArchSpec, FfnSpec, MixerSpec, NormKind, NormSpec, PosEncSpec, QkNormSpec,
-    WeightNameScheme,
+    DecoderArchSpec, DecoderKvMode, FfnSpec, MixerSpec, NormKind, NormSpec, PosEncSpec, QkNormSpec,
 };
 
 use crate::{
     decoder_engine::{
-        DEFAULT_DECODER_PREFILL_CHUNK, DecoderBackend, DecoderKvMode, GenericDecoderEngine,
+        DEFAULT_DECODER_PREFILL_CHUNK, DecoderBackend, DecoderKvAddressing, GenericDecoderEngine,
         MAX_DECODER_LOGIT_ROWS, norm_plus_one_flag,
     },
     kv_pool::SwaPrefixSnapshot,
-    linear_weights::{
-        DeviceBuffer as _, GenericLayerWeights, LayerKvCache, LinearWeight, Nvfp4Linear,
-    },
+    linear_weights::{GenericLayerWeights, LayerKvCache, LinearWeight, Nvfp4Linear},
     weight_loader::{
-        HostAllocator, HostEmbedTable, ShardIndex, load_bf16_vec, load_target_layer_weights,
-        load_weight_matrix,
+        HostAllocator, HostEmbedTable, load_bf16_vec, load_target_layer_weights, load_weight_matrix,
     },
+};
+
+use super::common::{
+    DecoderDimSummary, allocate_layer_kv_caches, decoder_weight_bytes, open_decoder_checkpoint,
+    resolve_lm_head_base, resolve_prefill_chunk,
 };
 
 /// Maximum concurrent request slots supported by [`CpuDecoderBackend`].
@@ -140,10 +141,6 @@ impl CpuDecoderBackend {
     }
 
     /// Loads a dense checkpoint onto CPU RAM using an explicit [`DecoderArchSpec`].
-    #[expect(
-        clippy::too_many_lines,
-        reason = "loads DecoderArchSpec, host weights, KV caches, and pre-allocated CPU scratch buffers"
-    )]
     pub fn load_with_spec(
         model_dir: &Path,
         spec: DecoderArchSpec,
@@ -167,103 +164,30 @@ impl CpuDecoderBackend {
         let pool =
             configured_threads.map_or_else(RustHybridPool::new, RustHybridPool::with_threads);
 
-        let index = ShardIndex::open(model_dir)?;
-        let pfx = index.detect_weight_prefix();
-        let scheme = WeightNameScheme::for_arch(&spec).with_prefix(pfx);
+        let (index, scheme) = open_decoder_checkpoint(model_dir, &spec)?;
         let alloc = HostAllocator;
 
         let h = spec.hidden;
         let embed_tokens = HostEmbedTable::load(&index, &scheme.embed_name(), spec.vocab, h)?;
 
+        let dims = DecoderDimSummary::from_spec(&spec, DecoderKvMode::Bf16);
         let mut layers = Vec::with_capacity(spec.layers.len());
-        let mut max_q_w = 0usize;
-        let mut max_kv_w = 0usize;
-        let mut max_inter = 0usize;
-        let mut max_window = 0usize;
-        for (l, lspec) in spec.layers.iter().enumerate() {
+        for l in 0..spec.layers.len() {
             layers.push(load_target_layer_weights(
                 &index, &alloc, &spec, &scheme, l,
             )?);
-            if let MixerSpec::GqaAttn {
-                n_q,
-                n_kv,
-                head_dim,
-                window,
-                ..
-            } = lspec.mixer
-            {
-                max_q_w = max_q_w.max(n_q * head_dim);
-                max_kv_w = max_kv_w.max(n_kv * head_dim);
-                if let Some(w) = window {
-                    max_window = max_window.max(w);
-                }
-            }
-            if let Some(
-                FfnSpec::DenseSwiGlu { intermediate_size }
-                | FfnSpec::DenseRelu2 {
-                    intermediate_size, ..
-                },
-            ) = lspec.ffn
-            {
-                max_inter = max_inter.max(intermediate_size);
-            }
         }
         let final_norm = load_bf16_vec(&index, &alloc, &scheme.final_norm_name(), h)?;
-        let lm_head_base = if index.contains(&format!("{}.weight", scheme.lm_head_name())) {
-            scheme.lm_head_name()
-        } else if spec.lm_head.tied_embeddings {
-            scheme.embed_name()
-        } else {
-            bail!(
-                "missing `{}.weight` and `tie_word_embeddings` is false",
-                scheme.lm_head_name()
-            );
-        };
+        let lm_head_base = resolve_lm_head_base(&index, &spec, &scheme)?;
         let lm_head = load_weight_matrix(&index, &alloc, &lm_head_base, spec.vocab, h)?;
 
-        let total_weight_bytes = layers
-            .iter()
-            .map(GenericLayerWeights::byte_len)
-            .sum::<usize>()
-            + final_norm.byte_len()
-            + lm_head.byte_len();
-
-        let cap = capacity.max(max_window.max(64));
-        let swa_ring_cap = if max_window > 0 { max_window + 32 } else { 0 };
-        let swa_slot_bytes = swa_ring_cap * max_kv_w * 2;
+        let total_weight_bytes = decoder_weight_bytes(0, &layers, &final_norm, &lm_head);
+        let sizing = dims.kv_sizing(capacity);
         let max_batch = max_batch.clamp(1, MAX_GENERIC_CPU_BATCH);
+        let (kv_caches, _) =
+            allocate_layer_kv_caches(&spec, &alloc, sizing, max_batch, DecoderKvMode::Bf16)?;
 
-        let mut kv_caches = Vec::with_capacity(spec.layers.len());
-        for lspec in &spec.layers {
-            let MixerSpec::GqaAttn {
-                n_kv,
-                head_dim,
-                window,
-                ..
-            } = lspec.mixer
-            else {
-                unreachable!("validated dense GQA");
-            };
-            let kv_w = n_kv * head_dim;
-            if window.is_some() {
-                let bytes = swa_ring_cap * kv_w * 2 * max_batch;
-                kv_caches.push(LayerKvCache::SwaBf16 {
-                    k: vec![0u8; bytes],
-                    v: vec![0u8; bytes],
-                });
-            } else {
-                let bytes = cap * kv_w * 2;
-                kv_caches.push(LayerKvCache::GlobalBf16 {
-                    k: vec![0u8; bytes],
-                    v: vec![0u8; bytes],
-                });
-            }
-        }
-
-        let max_chunk = std::env::var("SIPHON_DECODER_PREFILL_CHUNK")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .map_or(DEFAULT_DECODER_PREFILL_CHUNK, |c| c.clamp(16, 4096));
+        let max_chunk = resolve_prefill_chunk(DEFAULT_DECODER_PREFILL_CHUNK, 16, false);
         let logit_rows = MAX_DECODER_LOGIT_ROWS.min(max_chunk);
         let lm_bf16 = if matches!(lm_head, LinearWeight::Bf16 { .. }) {
             vec![0u8; logit_rows * spec.vocab * 2]
@@ -289,15 +213,15 @@ impl CpuDecoderBackend {
         Ok(Self {
             residual: vec![0u8; max_chunk * h * 2],
             normed: vec![0u8; max_chunk * h * 2],
-            q_buf: vec![0u8; max_chunk * max_q_w * 2],
-            k_buf: vec![0u8; max_chunk * max_kv_w * 2],
-            v_buf: vec![0u8; max_chunk * max_kv_w * 2],
-            gate_buf: vec![0u8; max_chunk * max_q_w * 2],
-            attn_out: vec![0u8; max_chunk * max_q_w * 2],
+            q_buf: vec![0u8; max_chunk * dims.max_q_w * 2],
+            k_buf: vec![0u8; max_chunk * dims.max_kv_w * 2],
+            v_buf: vec![0u8; max_chunk * dims.max_kv_w * 2],
+            gate_buf: vec![0u8; max_chunk * dims.max_q_w * 2],
+            attn_out: vec![0u8; max_chunk * dims.max_q_w * 2],
             sub_out: vec![0u8; max_chunk * h * 2],
-            mlp_gate_buf: vec![0u8; max_chunk * max_inter * 2],
-            mlp_up_buf: vec![0u8; max_chunk * max_inter * 2],
-            mlp_act: vec![0u8; max_chunk * max_inter * 2],
+            mlp_gate_buf: vec![0u8; max_chunk * dims.max_inter * 2],
+            mlp_up_buf: vec![0u8; max_chunk * dims.max_inter * 2],
+            mlp_act: vec![0u8; max_chunk * dims.max_inter * 2],
             lm_bf16,
             logits_bytes: vec![0u8; logit_rows * spec.vocab * 4],
             argmax_bytes: vec![0u8; logit_rows * 4],
@@ -312,10 +236,10 @@ impl CpuDecoderBackend {
             final_norm,
             lm_head,
             total_weight_bytes,
-            capacity: cap,
+            capacity: sizing.capacity,
             max_chunk,
-            swa_ring_cap,
-            swa_slot_bytes,
+            swa_ring_cap: sizing.swa_ring_cap,
+            swa_slot_bytes: sizing.swa_slot_bytes,
             kv_caches,
         })
     }
@@ -327,7 +251,7 @@ impl CpuDecoderBackend {
     fn forward_chunk_impl(
         &mut self,
         tokens: &[u32],
-        kv_mode: DecoderKvMode<'_>,
+        kv_mode: DecoderKvAddressing<'_>,
         compute_logits: bool,
         all_rows_logits: bool,
         run_argmax: bool,
@@ -353,7 +277,7 @@ impl CpuDecoderBackend {
         let mut slot_slices_buf =
             [(0usize, 0usize, 0usize, 0usize, 0usize); MAX_DECODER_LOGIT_ROWS];
         let n_slices = match kv_mode {
-            DecoderKvMode::SingleSlot {
+            DecoderKvAddressing::SingleSlot {
                 slot,
                 pos0,
                 global_base,
@@ -362,7 +286,7 @@ impl CpuDecoderBackend {
                 slot_slices_buf[0] = (slot, pos0, global_base, global_limit, 0);
                 1
             }
-            DecoderKvMode::BatchedSlots {
+            DecoderKvAddressing::BatchedSlots {
                 slots,
                 positions,
                 global_bases,
@@ -375,8 +299,8 @@ impl CpuDecoderBackend {
             }
         };
         let rows_per_slice = match kv_mode {
-            DecoderKvMode::SingleSlot { .. } => n_toks,
-            DecoderKvMode::BatchedSlots { .. } => 1,
+            DecoderKvAddressing::SingleSlot { .. } => n_toks,
+            DecoderKvAddressing::BatchedSlots { .. } => 1,
         };
 
         // 2. Decoder layers.
@@ -733,7 +657,7 @@ impl DecoderBackend for CpuDecoderBackend {
     fn forward_chunk(
         &mut self,
         tokens: &[u32],
-        kv_mode: DecoderKvMode<'_>,
+        kv_mode: DecoderKvAddressing<'_>,
         compute_logits: bool,
         all_rows_logits: bool,
         run_argmax: bool,

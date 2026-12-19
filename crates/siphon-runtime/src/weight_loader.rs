@@ -172,7 +172,7 @@ impl ShardIndex {
     }
 
     /// Detects the leading text-model prefix (`"model.language_model."`,
-    /// `"language_model.model."`, `"model."`, or `""`) from the indexed tensor names.
+    /// `"language_model.model."`, `"model."`, `"backbone."`, or `""`) from the indexed tensor names.
     #[must_use]
     pub fn detect_weight_prefix(&self) -> &'static str {
         if self.contains("model.language_model.embed_tokens.weight")
@@ -187,6 +187,10 @@ impl ShardIndex {
             || self.contains("model.layers.0.input_layernorm.weight")
         {
             "model."
+        } else if self.contains("backbone.embeddings.weight")
+            || self.contains("backbone.layers.0.norm.weight")
+        {
+            "backbone."
         } else {
             ""
         }
@@ -1203,6 +1207,42 @@ mod tests {
             .unwrap();
         let first_val = bf16_bits_to_f32(u16::from_le_bytes([out[0], out[1]]));
         assert!((first_val - 3.0).abs() < 1e-3);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn shard_index_detects_backbone_prefix_for_nemotron_h() {
+        let tmp = std::env::temp_dir().join(format!(
+            "siphon-weight-loader-backbone-{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&tmp);
+
+        let tensors = vec![
+            (
+                "backbone.embeddings.weight",
+                Dtype::BF16,
+                vec![4, 8],
+                bf16_bytes(&[0.5; 32]),
+            ),
+            (
+                "backbone.layers.0.norm.weight",
+                Dtype::BF16,
+                vec![8],
+                bf16_bytes(&[1.0; 8]),
+            ),
+            (
+                "backbone.norm_f.weight",
+                Dtype::BF16,
+                vec![8],
+                bf16_bytes(&[1.0; 8]),
+            ),
+        ];
+        write_test_safetensors(&tmp, "model.safetensors", &tensors);
+
+        let index = ShardIndex::open(&tmp).unwrap();
+        assert_eq!(index.detect_weight_prefix(), "backbone.");
 
         let _ = fs::remove_dir_all(&tmp);
     }

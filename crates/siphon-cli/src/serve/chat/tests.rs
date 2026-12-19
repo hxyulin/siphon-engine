@@ -765,3 +765,132 @@ fn generic_hf_chat_template_auto_selects_and_renders_across_all_families() {
     let mg_out = mg_vocab.decode(&mg_vocab.render(&msgs, &[], 0.0).unwrap());
     assert!(mg_out.contains("<|start|>user<|message|>Hi<|eot|>"));
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies Qwen 4 reasoning effort, Nemotron-H clean ChatML rendering, and disk Vocab::load stop IDs"
+)]
+fn chatml_renders_qwen4_reasoning_effort_and_nemotron_h_cleanly_with_stop_ids() {
+    let msgs = vec![
+        json!({"role": "system", "content": "Be concise."}),
+        json!({"role": "user", "content": "2+2?"}),
+    ];
+
+    // 1. Qwen 4: emits "Reasoning effort is set to high." and ends with `<|im_start|>assistant\n<think>`
+    let q4_tok = synthetic_tokenizer_with_specials(&[
+        "<|endoftext|>",
+        "<|im_start|>",
+        "<|im_end|>",
+        "<think>",
+        "</think>",
+        "<tool_call>",
+        "</tool_call>",
+        "<tts_pad>",
+    ]);
+    let q4_vocab = Vocab::from_tokenizer_with_template(
+        q4_tok,
+        None,
+        Some("Reasoning effort is set to {{ effort }}."),
+        Some("qwen4_moe"),
+    )
+    .unwrap();
+    let ChatProtocol::ChatMl(q4_spec) = q4_vocab.protocol else {
+        panic!("expected ChatML for Qwen 4");
+    };
+    assert!(q4_spec.reasoning_effort_prompt);
+    assert!(q4_spec.xml_tool_calls);
+    assert!(!q4_spec.think_newline);
+    let q4_rendered = q4_vocab.decode(&q4_vocab.render(&msgs, &[], 0.9).unwrap());
+    assert!(
+        q4_rendered.contains("<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n"),
+        "expected Qwen 4 reasoning effort prompt, got: {q4_rendered:?}"
+    );
+    assert!(
+        q4_rendered.ends_with("<|im_start|>assistant\n<think>"),
+        "expected Qwen 4 assistant prompt without trailing newline, got: {q4_rendered:?}"
+    );
+    let q4_stops = q4_vocab.stop_ids();
+    assert!(q4_stops.contains(&q4_spec.im_end));
+    assert!(q4_stops.contains(&q4_spec.endoftext.unwrap()));
+
+    // 2. Nemotron-H: NO "Reasoning effort is set to ...", clean system turn + `<|im_start|>assistant\n<think>\n`,
+    // and BOTH `</s>` (token 2) and `<|im_end|>` (token 11) in `stop_ids()`.
+    let nh_tok = synthetic_tokenizer_with_specials(&[
+        "<s>",
+        "</s>",
+        "<|im_start|>",
+        "<|im_end|>",
+        "<think>",
+        "</think>",
+    ]);
+    let nh_vocab = Vocab::from_tokenizer_with_template(
+        nh_tok,
+        None,
+        Some("{%- if add_generation_prompt %}<|im_start|>assistant\n<think>\n{%- endif %}"),
+        Some("nemotron_h"),
+    )
+    .unwrap();
+    let ChatProtocol::ChatMl(nh_spec) = nh_vocab.protocol else {
+        panic!("expected ChatML for Nemotron-H");
+    };
+    assert!(!nh_spec.reasoning_effort_prompt);
+    assert!(nh_spec.think_newline);
+    let nh_eos = nh_spec.endoftext.expect("</s> detected as endoftext");
+    assert_eq!(nh_vocab.stop_ids(), vec![nh_spec.im_end, nh_eos]);
+
+    let nh_rendered = nh_vocab.decode(&nh_vocab.render(&msgs, &[], 0.9).unwrap());
+    assert!(
+        !nh_rendered.contains("Reasoning effort is set to"),
+        "Nemotron-H must not emit Qwen 4 reasoning effort text: {nh_rendered:?}"
+    );
+    assert_eq!(
+        nh_rendered,
+        "<|im_start|>system\nBe concise.<|im_end|>\n<|im_start|>user\n2+2?<|im_end|>\n<|im_start|>assistant\n<think>\n"
+    );
+
+    // Without system message, no spurious leading system block is emitted.
+    let nh_no_sys = nh_vocab.decode(&nh_vocab.render(&msgs[1..], &[], 0.9).unwrap());
+    assert_eq!(
+        nh_no_sys,
+        "<|im_start|>user\n2+2?<|im_end|>\n<|im_start|>assistant\n<think>\n"
+    );
+
+    // 3. End-to-end `Vocab::load` from disk with `config.json` `"eos_token_id": [2, 11]` and `chat_template.jinja`.
+    let tmp = std::env::temp_dir().join(format!("siphon-nemotron-h-vocab-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp);
+    let tok_disk = synthetic_tokenizer_with_specials(&[
+        "<s>",
+        "</s>",
+        "<|im_start|>",
+        "<|im_end|>",
+        "<think>",
+        "</think>",
+    ]);
+    tok_disk.save(tmp.join("tokenizer.json"), false).unwrap();
+    std::fs::write(
+        tmp.join("config.json"),
+        r#"{"model_type": "nemotron_h", "eos_token_id": [2, 11]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.join("chat_template.jinja"),
+        "<|im_start|>assistant\n<think>\n",
+    )
+    .unwrap();
+
+    let loaded = Vocab::load(&tmp).unwrap();
+    let stops = loaded.stop_ids();
+    assert!(
+        stops.contains(&2),
+        "expected config eos_token_id 2 in {stops:?}"
+    );
+    assert!(
+        stops.contains(&11),
+        "expected config eos_token_id 11 in {stops:?}"
+    );
+    let loaded_out = loaded.decode(&loaded.render(&msgs, &[], 0.9).unwrap());
+    assert!(!loaded_out.contains("Reasoning effort is set to"));
+    assert!(loaded_out.ends_with("<|im_start|>assistant\n<think>\n"));
+    let _ = std::fs::remove_dir_all(&tmp);
+}

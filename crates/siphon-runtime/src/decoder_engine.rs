@@ -10,6 +10,7 @@
 //! - Live GPU backends for both NVIDIA CUDA (`CudaDecoderBackend`) and Apple Silicon Metal
 //!   (`MetalDecoderBackend`).
 
+mod common;
 mod cpu;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod cuda;
@@ -27,8 +28,8 @@ use std::path::Path;
 use anyhow::{Result, bail, ensure};
 use half::bf16;
 use siphon::{
-    BatchMedia, BatchModel, BatchPrefillResult, DecoderArchSpec, Dflash2StepResult, MixerSpec,
-    MuseGlimmerKvMode, NormKind, PosEncSpec, QkNormSpec, SamplingParams, SpecStepOutput,
+    BatchMedia, BatchModel, BatchPrefillResult, DecoderArchSpec, DecoderKvMode, Dflash2StepResult,
+    MixerSpec, NormKind, PosEncSpec, QkNormSpec, SamplingParams, SpecStepOutput,
     vision::PreparedImage,
 };
 
@@ -65,7 +66,7 @@ pub struct DecoderLoadOptions<'a> {
     pub max_batch: usize,
     /// Global KV cache precision mode (hybrid NVFP4 global KV activates automatically on
     /// compatible `head_dim=128` weightless-QK NoPE global layers when set to `Nvfp4`).
-    pub kv_mode: MuseGlimmerKvMode,
+    pub kv_mode: DecoderKvMode,
     /// Optional external `DFlash-2` speculative drafter checkpoint directory.
     pub dflash_dir: Option<&'a Path>,
 }
@@ -77,7 +78,7 @@ impl DecoderLoadOptions<'_> {
         Self {
             capacity,
             max_batch,
-            kv_mode: MuseGlimmerKvMode::Bf16,
+            kv_mode: DecoderKvMode::Bf16,
             dflash_dir: None,
         }
     }
@@ -85,7 +86,7 @@ impl DecoderLoadOptions<'_> {
 
 /// Addressing mode for one target forward chunk inside [`DecoderBackend::forward_chunk`].
 #[derive(Debug, Clone, Copy)]
-pub enum DecoderKvMode<'a> {
+pub enum DecoderKvAddressing<'a> {
     /// Single-slot prefill or single-token decode.
     SingleSlot {
         /// Slot index (`0..max_batch`).
@@ -151,8 +152,8 @@ pub trait DecoderBackend {
     fn max_batch_limit(&self) -> usize;
 
     /// Effective global KV cache precision mode.
-    fn kv_mode(&self) -> MuseGlimmerKvMode {
-        MuseGlimmerKvMode::Bf16
+    fn kv_mode(&self) -> DecoderKvMode {
+        DecoderKvMode::Bf16
     }
 
     /// Attached `DFlash-2` speculative drafter geometry, if any.
@@ -228,7 +229,7 @@ pub trait DecoderBackend {
     fn forward_chunk(
         &mut self,
         tokens: &[u32],
-        kv_mode: DecoderKvMode<'_>,
+        kv_mode: DecoderKvAddressing<'_>,
         compute_logits: bool,
         all_rows_logits: bool,
         run_argmax: bool,
@@ -239,7 +240,7 @@ pub trait DecoderBackend {
     fn forward_chunk_with_vision(
         &mut self,
         tokens: &[u32],
-        kv_mode: DecoderKvMode<'_>,
+        kv_mode: DecoderKvAddressing<'_>,
         compute_logits: bool,
         all_rows_logits: bool,
         run_argmax: bool,
@@ -377,7 +378,7 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
     /// Effective global KV cache precision mode.
     #[inline]
     #[must_use]
-    pub fn kv_mode(&self) -> MuseGlimmerKvMode {
+    pub fn kv_mode(&self) -> DecoderKvMode {
         self.backend.kv_mode()
     }
 
@@ -517,7 +518,7 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
             let global_limit = self.slots[0].global_limit();
             self.backend.forward_chunk(
                 chunk,
-                DecoderKvMode::SingleSlot {
+                DecoderKvAddressing::SingleSlot {
                     slot: 0,
                     pos0,
                     global_base,
@@ -544,7 +545,7 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
         let global_limit = self.slots[0].global_limit();
         self.backend.forward_chunk(
             &[token],
-            DecoderKvMode::SingleSlot {
+            DecoderKvAddressing::SingleSlot {
                 slot: 0,
                 pos0,
                 global_base,
@@ -570,7 +571,7 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
         let global_limit = self.slots[0].global_limit();
         self.backend.forward_chunk(
             &[token],
-            DecoderKvMode::SingleSlot {
+            DecoderKvAddressing::SingleSlot {
                 slot: 0,
                 pos0,
                 global_base,
@@ -620,7 +621,7 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
         let greedy = sampling.temperature <= 0.0;
         self.backend.forward_chunk(
             &verify_toks,
-            DecoderKvMode::SingleSlot {
+            DecoderKvAddressing::SingleSlot {
                 slot: 0,
                 pos0,
                 global_base,
@@ -704,7 +705,7 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
         let all_greedy = samplings.iter().all(|s| s.is_greedy());
         self.backend.forward_chunk(
             tokens,
-            DecoderKvMode::BatchedSlots {
+            DecoderKvAddressing::BatchedSlots {
                 slots,
                 positions: &positions[..b],
                 global_bases: &global_bases[..b],
@@ -878,7 +879,7 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
             let global_limit = self.slots[slot].global_limit();
             self.backend.forward_chunk_with_vision(
                 chunk,
-                DecoderKvMode::SingleSlot {
+                DecoderKvAddressing::SingleSlot {
                     slot,
                     pos0,
                     global_base,
@@ -1475,7 +1476,7 @@ mod tests {
         fn forward_chunk(
             &mut self,
             tokens: &[u32],
-            kv_mode: DecoderKvMode<'_>,
+            kv_mode: DecoderKvAddressing<'_>,
             compute_logits: bool,
             all_rows_logits: bool,
             _run_argmax: bool,
@@ -1483,7 +1484,7 @@ mod tests {
             self.forward_chunks.push(tokens.len());
             let mut row_targets = Vec::with_capacity(tokens.len());
             match kv_mode {
-                DecoderKvMode::SingleSlot { slot, pos0, .. } => {
+                DecoderKvAddressing::SingleSlot { slot, pos0, .. } => {
                     for (i, &tok) in tokens.iter().enumerate() {
                         let p = pos0 + i;
                         self.slot_swa_state[slot][0..8].copy_from_slice(&(p as u64).to_le_bytes());
@@ -1491,7 +1492,7 @@ mod tests {
                         row_targets.push(self.predict_next(tok, p));
                     }
                 }
-                DecoderKvMode::BatchedSlots {
+                DecoderKvAddressing::BatchedSlots {
                     slots, positions, ..
                 } => {
                     for ((&slot, &pos), &tok) in

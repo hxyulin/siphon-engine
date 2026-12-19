@@ -12,9 +12,27 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
-    LoopConfig, Mistral5Config, Mistral5FfnType, Mistral5MixerType, ModelConfig, MuseGlimmerConfig,
-    MuseGlimmerDflashConfig, Qwen4Config, Qwen4LayerType, TextConfig, TransformerConfig,
+    LoopConfig, Mistral5Config, Mistral5FfnType, Mistral5MixerType, ModelArch, ModelCapabilities,
+    ModelConfig, MuseGlimmerConfig, MuseGlimmerDflashConfig, Qwen4Config, Qwen4LayerType,
+    TextConfig, TransformerConfig,
 };
+
+/// Maximum `n_toks * n_splits` slots allocated in Split-K attention partial buffers.
+pub const MAX_ATTN_PART_SLOTS: usize = 1024;
+
+/// Extra SWA ring slots beyond `sliding_window` so speculative verify blocks (up to 16 draft
+/// tokens) never overwrite live historical SWA KV entries on rejection.
+pub const SWA_RING_EXTRA: usize = 32;
+
+/// Global attention KV cache precision mode for [`DecoderArchSpec`]-driven generic decoders.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DecoderKvMode {
+    /// Unit-scale NVFP4 (`block_size=16`, `global_scale=1.0`) on compatible global NoPE layers.
+    #[default]
+    Nvfp4,
+    /// Unquantized BF16 KV cache.
+    Bf16,
+}
 
 /// Normalization weight formula applied by a layer or final RMSNorm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -163,6 +181,8 @@ pub enum SparseAttnKind {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum MixerSpec {
+    /// No sequence mixer (pure FFN / MoE block, e.g. Nemotron-H `E` / `-` layers).
+    None,
     /// Grouped-Query (or Multi-Head / Multi-Query) causal softmax attention.
     GqaAttn {
         /// Number of query heads.
@@ -239,6 +259,31 @@ pub enum MixerSpec {
         /// Number of Householder delta-rule updates per token.
         num_householder: usize,
     },
+    /// Mamba-2 State Space Model (SSM) mixer (Nemotron-H).
+    Mamba2 {
+        /// Number of Mamba-2 heads (`mamba_num_heads`).
+        num_heads: usize,
+        /// Per-head dimension (`mamba_head_dim`).
+        head_dim: usize,
+        /// SSM state size (`ssm_state_size`).
+        ssm_state_size: usize,
+        /// Number of B/C projection groups (`n_groups`).
+        n_groups: usize,
+        /// Causal depthwise conv1d kernel size (`conv_kernel`).
+        conv_kernel: usize,
+        /// Whether depthwise conv1d has a learned bias (`use_conv_bias`).
+        use_conv_bias: bool,
+        /// Group size for gated RMSNorm (`d_inner / n_groups`).
+        norm_group_size: usize,
+        /// Minimum discretization time-step (`time_step_min`).
+        time_step_min: f32,
+        /// Maximum discretization time-step (`time_step_max`).
+        time_step_max: f32,
+        /// Lower floor applied to discretization time-step (`time_step_floor`).
+        time_step_floor: f32,
+        /// Parallel SSD chunk size (`chunk_size`).
+        chunk_size: usize,
+    },
 }
 
 /// Expert FFN activation inside a Mixture-of-Experts sublayer.
@@ -247,6 +292,8 @@ pub enum MixerSpec {
 pub enum MoeActivation {
     /// Standard SwiGLU (`silu(gate) * up`).
     SwiGlu,
+    /// Unclamped squared-ReLU (`max(0, x)^2`, Nemotron-H).
+    Relu2,
     /// Clamped squared-ReLU (`clamp(relu(x), max)^2`, Mistral 5).
     ClampedRelu2 {
         /// Tanh clamp scale.
@@ -258,6 +305,23 @@ pub enum MoeActivation {
         gate_softcap: f32,
         /// Softcap applied to up projection.
         up_softcap: f32,
+    },
+}
+
+/// Router scoring and top-k selection policy for a Mixture-of-Experts sublayer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RouterKind {
+    /// Standard softmax routing across all experts.
+    #[default]
+    Softmax,
+    /// Sigmoid scoring with learned bias and optional group-limited top-k selection
+    /// (DeepSeek V3, Mistral 5, Nemotron-H).
+    SigmoidBias {
+        /// Number of expert groups (`n_group`; `1` = ungrouped).
+        n_group: usize,
+        /// Number of groups selected per token (`topk_group`; `1` = ungrouped).
+        topk_group: usize,
     },
 }
 
@@ -293,6 +357,9 @@ pub enum FfnSpec {
         latent_dim: Option<usize>,
         /// Activation used by routed/shared experts.
         activation: MoeActivation,
+        /// Router scoring and top-k selection policy.
+        #[serde(default)]
+        router: RouterKind,
         /// Multiplier applied to router probabilities.
         route_scale: f32,
         /// Whether top-k router weights are renormalized to sum to 1.
@@ -570,6 +637,10 @@ impl DecoderArchSpec {
                         activation: MoeActivation::ClampedRelu2 {
                             tanh_clamp: cfg.squared_relu_tanh_clamp_scale,
                         },
+                        router: RouterKind::SigmoidBias {
+                            n_group: 1,
+                            topk_group: 1,
+                        },
                         route_scale: m.routed_scale,
                         norm_topk_prob: true,
                     })
@@ -667,6 +738,7 @@ impl DecoderArchSpec {
                         shared_intermediate_size: cfg.shared_expert_intermediate_size,
                         latent_dim: None,
                         activation: MoeActivation::SwiGlu,
+                        router: RouterKind::Softmax,
                         route_scale: 1.0,
                         norm_topk_prob: cfg.norm_topk_prob,
                     }),
@@ -761,6 +833,7 @@ impl DecoderArchSpec {
                             gate_softcap: tc.mlp_gate_softcap,
                             up_softcap: tc.mlp_up_softcap,
                         },
+                        router: RouterKind::Softmax,
                         route_scale: tc.route_scale,
                         norm_topk_prob: true,
                     }),
@@ -831,6 +904,7 @@ impl DecoderArchSpec {
                     shared_intermediate_size: 0,
                     latent_dim: None,
                     activation: MoeActivation::SwiGlu,
+                    router: RouterKind::Softmax,
                     route_scale: 1.0,
                     norm_topk_prob: true,
                 }
@@ -899,6 +973,7 @@ impl DecoderArchSpec {
             ModelConfig::Mistral5(m5) => Self::from_mistral5(m5),
             ModelConfig::Qwen4Moe(q4) => Ok(Self::from_qwen4(q4)),
             ModelConfig::Inkling2(tc) => Ok(Self::from_inkling2_text(tc)),
+            ModelConfig::NemotronH(spec) => Ok((**spec).clone()),
             ModelConfig::Transformer(_, tf) => Ok(Self::from_transformer(tf)),
             ModelConfig::Other(g) => bail!(
                 "cannot synthesize DecoderArchSpec for unrecognized generic checkpoint `{}`",
@@ -1007,6 +1082,13 @@ impl DecoderArchSpec {
             let spec = Self::from_inkling2(&mc)?;
             spec.validate()?;
             return Ok(spec);
+        }
+
+        if raw_model_type == "nemotron_h"
+            || top_model_type == "nemotron_h"
+            || archs.iter().any(|a| a.starts_with("nemotronh"))
+        {
+            return Self::from_nemotron_h_json(inner, &root);
         }
 
         // 2. Standard Hugging Face decoder families
@@ -1151,6 +1233,19 @@ impl DecoderArchSpec {
         };
         let route_scale = json_opt_f32(inner, &root, &["routed_scaling_factor"]).unwrap_or(1.0);
         let norm_topk_prob = json_opt_bool(inner, &root, &["norm_topk_prob"]).unwrap_or(true);
+        let n_group = json_opt_usize(inner, &root, &["n_group"]).unwrap_or(1);
+        let topk_group = json_opt_usize(inner, &root, &["topk_group"]).unwrap_or(1);
+        let scoring_sigmoid = json_lookup(inner, &root, &["scoring_func"])
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.eq_ignore_ascii_case("sigmoid"));
+        let router_kind = if scoring_sigmoid || (is_deepseek && n_group > 1) {
+            RouterKind::SigmoidBias {
+                n_group,
+                topk_group,
+            }
+        } else {
+            RouterKind::Softmax
+        };
         let first_k_dense = json_opt_usize(inner, &root, &["first_k_dense_replace"]).unwrap_or(0);
         let decoder_sparse_step =
             json_opt_usize(inner, &root, &["decoder_sparse_step"]).unwrap_or(1);
@@ -1216,6 +1311,7 @@ impl DecoderArchSpec {
                     shared_intermediate_size: shared_inter,
                     latent_dim: None,
                     activation: MoeActivation::SwiGlu,
+                    router: router_kind,
                     route_scale,
                     norm_topk_prob,
                 }
@@ -1278,6 +1374,207 @@ impl DecoderArchSpec {
         Ok(spec)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "parses all Nemotron-H hybrid_override_pattern layer types (Mamba2, NoPE Attn, Relu2 MoE, Dense Relu2)"
+    )]
+    fn from_nemotron_h_json(inner: &Value, root: &Value) -> Result<Self> {
+        let hidden = json_req_usize(inner, root, &["hidden_size"])?;
+        let vocab = json_req_usize(inner, root, &["vocab_size"])?;
+        let pattern = json_lookup(inner, root, &["hybrid_override_pattern"])
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                anyhow::anyhow!("nemotron_h config.json missing required `hybrid_override_pattern`")
+            })?;
+        ensure!(
+            !pattern.is_empty(),
+            "nemotron_h `hybrid_override_pattern` must not be empty"
+        );
+        if let Some(declared) = json_opt_usize(inner, root, &["num_hidden_layers"]) {
+            ensure!(
+                declared == pattern.len(),
+                "nemotron_h `num_hidden_layers` ({declared}) != `hybrid_override_pattern` length ({})",
+                pattern.len()
+            );
+        }
+
+        let max_pos = json_opt_usize(
+            inner,
+            root,
+            &["max_position_embeddings", "model_max_length"],
+        )
+        .unwrap_or(131_072);
+        let norm_eps =
+            json_opt_f32(inner, root, &["layer_norm_epsilon", "rms_norm_eps"]).unwrap_or(1e-5);
+        let tied_embeddings = json_opt_bool(inner, root, &["tie_word_embeddings"]).unwrap_or(false);
+        let norm = NormSpec::standard(norm_eps);
+
+        let n_q = json_opt_usize(inner, root, &["num_attention_heads"]).unwrap_or(32);
+        let n_kv = json_opt_usize(inner, root, &["num_key_value_heads"]).unwrap_or(n_q);
+        let head_dim = json_opt_usize(inner, root, &["head_dim"]).unwrap_or(hidden / n_q.max(1));
+
+        let mamba_num_heads = json_opt_usize(inner, root, &["mamba_num_heads"]).unwrap_or(64);
+        let mamba_head_dim = json_opt_usize(inner, root, &["mamba_head_dim"]).unwrap_or(64);
+        let ssm_state_size = json_opt_usize(inner, root, &["ssm_state_size"]).unwrap_or(128);
+        let n_groups = json_opt_usize(inner, root, &["n_groups"]).unwrap_or(8);
+        let conv_kernel = json_opt_usize(inner, root, &["conv_kernel"]).unwrap_or(4);
+        let use_conv_bias = json_opt_bool(inner, root, &["use_conv_bias"]).unwrap_or(true);
+        let d_inner = mamba_num_heads * mamba_head_dim;
+        let norm_group_size = json_opt_usize(inner, root, &["mamba_norm_group_size"])
+            .unwrap_or_else(|| d_inner / n_groups.max(1));
+        let limit_pair = json_lookup(inner, root, &["time_step_limit"])
+            .and_then(Value::as_array)
+            .filter(|a| a.len() == 2)
+            .and_then(|a| Some((a[0].as_f64()? as f32, a[1].as_f64()? as f32)));
+        let time_step_min = json_opt_f32(inner, root, &["time_step_min"])
+            .or_else(|| limit_pair.map(|(lo, _)| lo))
+            .unwrap_or(0.001);
+        let time_step_max = json_opt_f32(inner, root, &["time_step_max"])
+            .or_else(|| limit_pair.map(|(_, hi)| hi))
+            .unwrap_or(0.1);
+        let time_step_floor = json_opt_f32(inner, root, &["time_step_floor"]).unwrap_or(1e-4);
+        let chunk_size = json_opt_usize(inner, root, &["chunk_size"]).unwrap_or(128);
+
+        let dense_inter = json_opt_usize(inner, root, &["intermediate_size"]).unwrap_or(hidden * 4);
+        let num_experts = json_opt_usize(inner, root, &["n_routed_experts", "num_experts"]);
+        let top_k = json_opt_usize(inner, root, &["num_experts_per_tok"]);
+        let moe_inter =
+            json_opt_usize(inner, root, &["moe_intermediate_size"]).unwrap_or(dense_inter);
+        let shared_inter = json_opt_usize(
+            inner,
+            root,
+            &[
+                "moe_shared_expert_intermediate_size",
+                "shared_expert_intermediate_size",
+            ],
+        )
+        .unwrap_or(0);
+        let shared_experts = json_opt_usize(inner, root, &["n_shared_experts"])
+            .unwrap_or_else(|| usize::from(shared_inter > 0));
+        let route_scale = json_opt_f32(inner, root, &["routed_scaling_factor"]).unwrap_or(1.0);
+        let norm_topk_prob = json_opt_bool(inner, root, &["norm_topk_prob"]).unwrap_or(true);
+        let n_group = json_opt_usize(inner, root, &["n_group"]).unwrap_or(1);
+        let topk_group = json_opt_usize(inner, root, &["topk_group"]).unwrap_or(1);
+
+        let mut layers = Vec::with_capacity(pattern.len());
+        for (idx, sym) in pattern.chars().enumerate() {
+            let layer = match sym {
+                'M' => LayerSpec {
+                    pre_mixer_norm: Some(norm),
+                    post_mixer_norm: None,
+                    mixer: MixerSpec::Mamba2 {
+                        num_heads: mamba_num_heads,
+                        head_dim: mamba_head_dim,
+                        ssm_state_size,
+                        n_groups,
+                        conv_kernel,
+                        use_conv_bias,
+                        norm_group_size,
+                        time_step_min,
+                        time_step_max,
+                        time_step_floor,
+                        chunk_size,
+                    },
+                    pre_ffn_norm: None,
+                    post_ffn_norm: None,
+                    ffn: None,
+                },
+                '*' => LayerSpec {
+                    pre_mixer_norm: Some(norm),
+                    post_mixer_norm: None,
+                    mixer: MixerSpec::GqaAttn {
+                        n_q,
+                        n_kv,
+                        head_dim,
+                        window: None,
+                        pos_enc: PosEncSpec::None,
+                        qk_norm: QkNormSpec::None,
+                        output_gate: false,
+                        kv_enc: KvCacheEncSpec::Bf16,
+                    },
+                    pre_ffn_norm: None,
+                    post_ffn_norm: None,
+                    ffn: None,
+                },
+                'E' => {
+                    let ne = num_experts.ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "nemotron_h pattern has MoE layer `E` at {idx} without `n_routed_experts`"
+                        )
+                    })?;
+                    let tk = top_k.ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "nemotron_h pattern has MoE layer `E` at {idx} without `num_experts_per_tok`"
+                        )
+                    })?;
+                    LayerSpec {
+                        pre_mixer_norm: None,
+                        post_mixer_norm: None,
+                        mixer: MixerSpec::None,
+                        pre_ffn_norm: Some(norm),
+                        post_ffn_norm: None,
+                        ffn: Some(FfnSpec::Moe {
+                            num_experts: ne,
+                            top_k: tk,
+                            expert_intermediate_size: moe_inter,
+                            shared_experts,
+                            shared_intermediate_size: if shared_experts > 0 {
+                                shared_inter
+                            } else {
+                                0
+                            },
+                            latent_dim: None,
+                            activation: MoeActivation::Relu2,
+                            router: RouterKind::SigmoidBias {
+                                n_group,
+                                topk_group,
+                            },
+                            route_scale,
+                            norm_topk_prob,
+                        }),
+                    }
+                }
+                '-' => LayerSpec {
+                    pre_mixer_norm: None,
+                    post_mixer_norm: None,
+                    mixer: MixerSpec::None,
+                    pre_ffn_norm: Some(norm),
+                    post_ffn_norm: None,
+                    ffn: Some(FfnSpec::DenseRelu2 {
+                        intermediate_size: dense_inter,
+                        tanh_clamp: None,
+                    }),
+                },
+                other => {
+                    bail!(
+                        "unsupported nemotron_h `hybrid_override_pattern` symbol `{other}` at layer {idx}"
+                    )
+                }
+            };
+            layers.push(layer);
+        }
+
+        let spec = Self {
+            arch_name: "nemotron_h".to_owned(),
+            hidden,
+            vocab,
+            max_position_embeddings: max_pos,
+            residual_streams: 1,
+            loop_config: None,
+            embed: EmbedSpec::default(),
+            layers,
+            final_norm: norm,
+            lm_head: LmHeadSpec {
+                tied_embeddings,
+                output_multiplier: 1.0,
+                logit_softcap: None,
+            },
+            speculator: SpeculatorSpec::None,
+        };
+        spec.validate()?;
+        Ok(spec)
+    }
+
     /// Total number of per-token layer visits (expanding `loop_config` when present).
     #[must_use]
     pub fn layer_visits(&self) -> usize {
@@ -1291,6 +1588,10 @@ impl DecoderArchSpec {
     }
 
     /// Validates structural invariants across all layers of the specification.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "validates all mixer variants (None, GQA, Sparse, GDN, GDP, Mamba2) and FFN variants"
+    )]
     pub fn validate(&self) -> Result<()> {
         ensure!(self.hidden > 0, "DecoderArchSpec.hidden must be positive");
         ensure!(self.vocab > 0, "DecoderArchSpec.vocab must be positive");
@@ -1304,6 +1605,12 @@ impl DecoderArchSpec {
         );
         for (idx, layer) in self.layers.iter().enumerate() {
             match &layer.mixer {
+                MixerSpec::None => {
+                    ensure!(
+                        layer.ffn.is_some(),
+                        "layer {idx}: MixerSpec::None requires an FFN sublayer"
+                    );
+                }
                 MixerSpec::GqaAttn {
                     n_q,
                     n_kv,
@@ -1339,6 +1646,36 @@ impl DecoderArchSpec {
                     ensure!(
                         *n_qk_heads > 0 && *n_v_heads > 0 && *qk_head_dim > 0 && *v_head_dim > 0,
                         "layer {idx}: linear attention dimensions must be positive"
+                    );
+                }
+                MixerSpec::Mamba2 {
+                    num_heads,
+                    head_dim,
+                    ssm_state_size,
+                    n_groups,
+                    conv_kernel,
+                    norm_group_size,
+                    chunk_size,
+                    ..
+                } => {
+                    ensure!(
+                        *num_heads > 0
+                            && *head_dim > 0
+                            && *ssm_state_size > 0
+                            && *n_groups > 0
+                            && *conv_kernel > 0
+                            && *norm_group_size > 0
+                            && *chunk_size > 0,
+                        "layer {idx}: Mamba-2 dimensions must be positive"
+                    );
+                    let d_inner = num_heads * head_dim;
+                    ensure!(
+                        d_inner.is_multiple_of(*n_groups),
+                        "layer {idx}: Mamba-2 d_inner ({d_inner}) must be divisible by n_groups ({n_groups})"
+                    );
+                    ensure!(
+                        d_inner.is_multiple_of(*norm_group_size),
+                        "layer {idx}: Mamba-2 d_inner ({d_inner}) must be divisible by norm_group_size ({norm_group_size})"
                     );
                 }
             }
@@ -1404,6 +1741,182 @@ impl DecoderArchSpec {
                 matches!(l.mixer, MixerSpec::GqaAttn { .. })
                     && matches!(l.ffn, Some(FfnSpec::DenseSwiGlu { .. }))
             })
+    }
+
+    /// Maps this specification's normalized `arch_name` back to [`ModelArch`].
+    #[must_use]
+    pub fn arch(&self) -> ModelArch {
+        ModelArch::from_arch_name(&self.arch_name)
+    }
+
+    /// Single-source-of-truth runtime capabilities derived from this composable specification.
+    #[must_use]
+    pub fn capabilities(&self) -> ModelCapabilities {
+        match self.arch_name.as_str() {
+            "inkling2" => ModelCapabilities {
+                serve_cuda: true,
+                serve_metal: false,
+                serve_vulkan: false,
+                serve_cpu: false,
+                serve_mlx: true,
+                plan: true,
+                vision: true,
+                prefix_cache: true,
+                host_cache: true,
+                abliterate: false,
+                bundled_draft: true,
+                dflash2: true,
+                max_batch: crate::memory::BATCH_ROWS,
+            },
+            "qwen4_moe" => ModelCapabilities {
+                serve_cuda: true,
+                serve_metal: false,
+                serve_vulkan: false,
+                serve_cpu: false,
+                serve_mlx: true,
+                plan: false,
+                vision: true,
+                prefix_cache: false,
+                host_cache: false,
+                abliterate: true,
+                bundled_draft: true,
+                dflash2: true,
+                max_batch: crate::models::qwen4::MAX_QWEN4_STREAMS,
+            },
+            "mistral5" => ModelCapabilities {
+                serve_cuda: true,
+                serve_metal: true,
+                serve_vulkan: false,
+                serve_cpu: false,
+                serve_mlx: false,
+                plan: false,
+                vision: false,
+                prefix_cache: true,
+                host_cache: false,
+                abliterate: false,
+                bundled_draft: true,
+                dflash2: false,
+                max_batch: 1,
+            },
+            "muse_glimmer" => ModelCapabilities {
+                serve_cuda: true,
+                serve_metal: true,
+                serve_vulkan: true,
+                serve_cpu: true,
+                serve_mlx: false,
+                plan: false,
+                vision: true,
+                prefix_cache: true,
+                host_cache: false,
+                abliterate: false,
+                bundled_draft: false,
+                dflash2: true,
+                max_batch: 16,
+            },
+            _ if self.is_dense_gqa() => ModelCapabilities {
+                serve_cuda: true,
+                serve_metal: true,
+                serve_vulkan: true,
+                serve_cpu: true,
+                serve_mlx: true,
+                plan: false,
+                vision: false,
+                prefix_cache: true,
+                host_cache: false,
+                abliterate: false,
+                bundled_draft: false,
+                dflash2: matches!(self.speculator, SpeculatorSpec::DFlash2 { .. }),
+                max_batch: 16,
+            },
+            _ => ModelCapabilities {
+                serve_cuda: false,
+                serve_metal: false,
+                serve_vulkan: false,
+                serve_cpu: false,
+                serve_mlx: true,
+                plan: false,
+                vision: false,
+                prefix_cache: false,
+                host_cache: false,
+                abliterate: false,
+                bundled_draft: false,
+                dflash2: false,
+                max_batch: 1,
+            },
+        }
+    }
+
+    /// Single-line human-readable configuration summary derived from this specification.
+    #[must_use]
+    pub fn summary_line(&self) -> String {
+        let n_mamba = self
+            .layers
+            .iter()
+            .filter(|l| matches!(l.mixer, MixerSpec::Mamba2 { .. }))
+            .count();
+        let n_attn = self
+            .layers
+            .iter()
+            .filter(|l| {
+                matches!(
+                    l.mixer,
+                    MixerSpec::GqaAttn { .. } | MixerSpec::SparseAttn { .. }
+                )
+            })
+            .count();
+        let n_moe = self
+            .layers
+            .iter()
+            .filter(|l| matches!(l.ffn, Some(FfnSpec::Moe { .. })))
+            .count();
+        let n_dense_only = self
+            .layers
+            .iter()
+            .filter(|l| {
+                matches!(l.mixer, MixerSpec::None)
+                    && matches!(
+                        l.ffn,
+                        Some(FfnSpec::DenseSwiGlu { .. } | FfnSpec::DenseRelu2 { .. })
+                    )
+            })
+            .count();
+        let mut parts = vec![
+            format!("arch {}", self.arch_name),
+            format!("hidden {}", self.hidden),
+        ];
+        if n_mamba > 0 {
+            let mut comps = vec![format!("{n_mamba} Mamba2"), format!("{n_attn} Attn")];
+            if n_moe > 0 {
+                comps.push(format!("{n_moe} MoE"));
+            }
+            if n_dense_only > 0 {
+                comps.push(format!("{n_dense_only} FFN"));
+            }
+            parts.push(format!(
+                "layers {} ({})",
+                self.layers.len(),
+                comps.join(" + ")
+            ));
+        } else {
+            parts.push(format!("layers {}", self.layers.len()));
+        }
+        if let Some(FfnSpec::Moe {
+            num_experts,
+            top_k,
+            expert_intermediate_size,
+            ..
+        }) = self
+            .layers
+            .iter()
+            .find_map(|l| l.ffn.as_ref().filter(|f| matches!(f, FfnSpec::Moe { .. })))
+        {
+            parts.push(format!(
+                "experts {num_experts} top-{top_k} width {expert_intermediate_size}"
+            ));
+        }
+        parts.push(format!("vocab {}", self.vocab));
+        parts.push(format!("max_ctx {}", self.max_position_embeddings));
+        parts.join(" | ")
     }
 }
 
@@ -1497,6 +2010,12 @@ pub struct WeightNameScheme {
     pub router: Option<String>,
     /// Optional per-layer MoE expert prefix template containing `{expert}`.
     pub experts: Option<String>,
+    /// Optional per-layer MoE shared-expert prefix template.
+    #[serde(default)]
+    pub shared_experts: Option<String>,
+    /// Optional per-layer Mamba-2 mixer prefix template.
+    #[serde(default)]
+    pub mamba_mixer: Option<String>,
 }
 
 impl WeightNameScheme {
@@ -1524,6 +2043,8 @@ impl WeightNameScheme {
             down_proj: "{prefix}layers.{layer}.mlp.down_proj".to_owned(),
             router: None,
             experts: None,
+            shared_experts: None,
+            mamba_mixer: None,
         }
     }
 
@@ -1566,6 +2087,37 @@ impl WeightNameScheme {
             down_proj: "layers.{layer}.feed_forward.w2".to_owned(),
             router: Some("layers.{layer}.feed_forward.gate".to_owned()),
             experts: Some("layers.{layer}.feed_forward.experts.{expert}".to_owned()),
+            shared_experts: Some("layers.{layer}.feed_forward.shared_experts".to_owned()),
+            mamba_mixer: None,
+        }
+    }
+
+    /// NVIDIA Nemotron-H (`nemotron_h`: Mamba-2 + NoPE Attn + Relu2 MoE under `backbone.*`).
+    #[must_use]
+    pub fn nemotron_h() -> Self {
+        Self {
+            prefix: "backbone.".to_owned(),
+            embed: "{prefix}embeddings".to_owned(),
+            final_norm: "{prefix}norm_f.weight".to_owned(),
+            lm_head: "lm_head".to_owned(),
+            input_norm: "{prefix}layers.{layer}.norm.weight".to_owned(),
+            post_attn_norm: "{prefix}layers.{layer}.norm.weight".to_owned(),
+            pre_ffn_norm: Some("{prefix}layers.{layer}.norm.weight".to_owned()),
+            post_ffn_norm: None,
+            q_proj: "{prefix}layers.{layer}.mixer.q_proj".to_owned(),
+            k_proj: "{prefix}layers.{layer}.mixer.k_proj".to_owned(),
+            v_proj: "{prefix}layers.{layer}.mixer.v_proj".to_owned(),
+            o_proj: "{prefix}layers.{layer}.mixer.o_proj".to_owned(),
+            attn_gate_proj: None,
+            q_norm: None,
+            k_norm: None,
+            gate_proj: "{prefix}layers.{layer}.mixer.up_proj".to_owned(),
+            up_proj: "{prefix}layers.{layer}.mixer.up_proj".to_owned(),
+            down_proj: "{prefix}layers.{layer}.mixer.down_proj".to_owned(),
+            router: Some("{prefix}layers.{layer}.mixer.gate".to_owned()),
+            experts: Some("{prefix}layers.{layer}.mixer.experts.{expert}".to_owned()),
+            shared_experts: Some("{prefix}layers.{layer}.mixer.shared_experts".to_owned()),
+            mamba_mixer: Some("{prefix}layers.{layer}.mixer".to_owned()),
         }
     }
 
@@ -1603,6 +2155,7 @@ impl WeightNameScheme {
         let mut scheme = match spec.arch_name.as_str() {
             "muse_glimmer" => Self::muse_glimmer(),
             "mistral5" => Self::mistral5(),
+            "nemotron_h" => Self::nemotron_h(),
             "gemma3" | "gemma3_text" | "gemma2" => {
                 let mut s = Self::gemma3();
                 if spec.arch_name == "gemma2" {
@@ -1825,6 +2378,69 @@ impl WeightNameScheme {
         self.experts
             .as_deref()
             .map(|t| self.resolve_expert(t, layer, expert))
+    }
+
+    /// Resolved optional per-layer MoE shared-expert prefix (e.g. `backbone.layers.1.mixer.shared_experts`).
+    #[must_use]
+    pub fn shared_expert_prefix(&self, layer: usize) -> Option<String> {
+        self.shared_experts
+            .as_deref()
+            .map(|t| self.resolve_layer(t, layer))
+    }
+
+    /// Resolved optional per-layer Mamba-2 mixer prefix (e.g. `backbone.layers.0.mixer`).
+    #[must_use]
+    pub fn mamba_mixer_prefix(&self, layer: usize) -> Option<String> {
+        self.mamba_mixer
+            .as_deref()
+            .map(|t| self.resolve_layer(t, layer))
+    }
+
+    /// Resolved optional per-layer Mamba-2 input projection base name (`{mixer}.in_proj`).
+    #[must_use]
+    pub fn mamba_in_proj_name(&self, layer: usize) -> Option<String> {
+        self.mamba_mixer_prefix(layer)
+            .map(|m| format!("{m}.in_proj"))
+    }
+
+    /// Resolved optional per-layer Mamba-2 output projection base name (`{mixer}.out_proj`).
+    #[must_use]
+    pub fn mamba_out_proj_name(&self, layer: usize) -> Option<String> {
+        self.mamba_mixer_prefix(layer)
+            .map(|m| format!("{m}.out_proj"))
+    }
+
+    /// Resolved optional per-layer Mamba-2 depthwise conv1d base name (`{mixer}.conv1d`).
+    #[must_use]
+    pub fn mamba_conv1d_name(&self, layer: usize) -> Option<String> {
+        self.mamba_mixer_prefix(layer)
+            .map(|m| format!("{m}.conv1d"))
+    }
+
+    /// Resolved optional per-layer Mamba-2 gated RMSNorm weight name (`{mixer}.norm.weight`).
+    #[must_use]
+    pub fn mamba_norm_name(&self, layer: usize) -> Option<String> {
+        self.mamba_mixer_prefix(layer)
+            .map(|m| format!("{m}.norm.weight"))
+    }
+
+    /// Resolved optional per-layer Mamba-2 `dt_bias` tensor name (`{mixer}.dt_bias`).
+    #[must_use]
+    pub fn mamba_dt_bias_name(&self, layer: usize) -> Option<String> {
+        self.mamba_mixer_prefix(layer)
+            .map(|m| format!("{m}.dt_bias"))
+    }
+
+    /// Resolved optional per-layer Mamba-2 `A_log` tensor name (`{mixer}.A_log`).
+    #[must_use]
+    pub fn mamba_a_log_name(&self, layer: usize) -> Option<String> {
+        self.mamba_mixer_prefix(layer).map(|m| format!("{m}.A_log"))
+    }
+
+    /// Resolved optional per-layer Mamba-2 skip-connection `D` tensor name (`{mixer}.D`).
+    #[must_use]
+    pub fn mamba_d_name(&self, layer: usize) -> Option<String> {
+        self.mamba_mixer_prefix(layer).map(|m| format!("{m}.D"))
     }
 }
 
@@ -2501,5 +3117,219 @@ mod tests {
         assert_eq!(from_dir, mg);
         assert_eq!(from_file, mg);
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies full 52-layer Nemotron-Labs-Cascade-3-30B-A3B config.json, WeightNameScheme, and dense `-` layers"
+    )]
+    fn from_hf_config_str_parses_nemotron_h_cascade_30b_a3b() {
+        let nemotron_h_json = r#"{
+            "architectures": ["NemotronHForCausalLM"],
+            "model_type": "nemotron_h",
+            "hidden_size": 2688,
+            "num_hidden_layers": 52,
+            "vocab_size": 131072,
+            "max_position_embeddings": 262144,
+            "layer_norm_epsilon": 1e-5,
+            "tie_word_embeddings": false,
+            "hybrid_override_pattern": "MEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEMEME",
+            "num_attention_heads": 32,
+            "num_key_value_heads": 2,
+            "head_dim": 128,
+            "mamba_num_heads": 64,
+            "mamba_head_dim": 64,
+            "ssm_state_size": 128,
+            "n_groups": 8,
+            "conv_kernel": 4,
+            "use_conv_bias": true,
+            "chunk_size": 128,
+            "time_step_min": 0.001,
+            "time_step_max": 0.1,
+            "time_step_floor": 0.0001,
+            "intermediate_size": 1856,
+            "n_routed_experts": 128,
+            "num_experts_per_tok": 6,
+            "moe_intermediate_size": 1856,
+            "moe_shared_expert_intermediate_size": 3712,
+            "n_shared_experts": 1,
+            "routed_scaling_factor": 2.5,
+            "norm_topk_prob": true,
+            "n_group": 1,
+            "topk_group": 1
+        }"#;
+
+        let spec = DecoderArchSpec::from_hf_config_str(nemotron_h_json).unwrap();
+        assert_eq!(spec.arch_name, "nemotron_h");
+        assert_eq!(spec.arch(), ModelArch::NemotronH);
+        assert_eq!(spec.hidden, 2688);
+        assert_eq!(spec.vocab, 131_072);
+        assert_eq!(spec.max_position_embeddings, 262_144);
+        assert_eq!(spec.layers.len(), 52);
+        assert!(spec.is_hybrid());
+        assert!(spec.has_moe());
+        assert!(!spec.is_dense_gqa());
+        assert_eq!(spec.final_norm, NormSpec::standard(1e-5));
+        assert!(!spec.lm_head.tied_embeddings);
+
+        let n_mamba = spec
+            .layers
+            .iter()
+            .filter(|l| matches!(l.mixer, MixerSpec::Mamba2 { .. }) && l.ffn.is_none())
+            .count();
+        let n_moe = spec
+            .layers
+            .iter()
+            .filter(|l| {
+                matches!(l.mixer, MixerSpec::None) && matches!(l.ffn, Some(FfnSpec::Moe { .. }))
+            })
+            .count();
+        let n_attn = spec
+            .layers
+            .iter()
+            .filter(|l| {
+                matches!(
+                    l.mixer,
+                    MixerSpec::GqaAttn {
+                        n_q: 32,
+                        n_kv: 2,
+                        head_dim: 128,
+                        window: None,
+                        pos_enc: PosEncSpec::None,
+                        qk_norm: QkNormSpec::None,
+                        ..
+                    }
+                ) && l.ffn.is_none()
+            })
+            .count();
+        assert_eq!(n_mamba, 23);
+        assert_eq!(n_moe, 23);
+        assert_eq!(n_attn, 6);
+
+        // Layer 0 is Mamba-2
+        assert!(matches!(
+            spec.layers[0].mixer,
+            MixerSpec::Mamba2 {
+                num_heads: 64,
+                head_dim: 64,
+                ssm_state_size: 128,
+                n_groups: 8,
+                conv_kernel: 4,
+                use_conv_bias: true,
+                norm_group_size: 512,
+                chunk_size: 128,
+                ..
+            }
+        ));
+        assert_eq!(
+            spec.layers[0].pre_mixer_norm,
+            Some(NormSpec::standard(1e-5))
+        );
+        assert!(spec.layers[0].ffn.is_none());
+
+        // Layer 1 is Relu2 + SigmoidBias MoE
+        assert_eq!(spec.layers[1].mixer, MixerSpec::None);
+        assert_eq!(spec.layers[1].pre_ffn_norm, Some(NormSpec::standard(1e-5)));
+        assert!(matches!(
+            spec.layers[1].ffn,
+            Some(FfnSpec::Moe {
+                num_experts: 128,
+                top_k: 6,
+                expert_intermediate_size: 1856,
+                shared_experts: 1,
+                shared_intermediate_size: 3712,
+                latent_dim: None,
+                activation: MoeActivation::Relu2,
+                router: RouterKind::SigmoidBias {
+                    n_group: 1,
+                    topk_group: 1
+                },
+                route_scale,
+                norm_topk_prob: true,
+            }) if (route_scale - 2.5).abs() < 1e-6
+        ));
+
+        // WeightNameScheme::nemotron_h()
+        let scheme = WeightNameScheme::for_arch(&spec);
+        assert_eq!(scheme.prefix, "backbone.");
+        assert_eq!(scheme.embed_name(), "backbone.embeddings");
+        assert_eq!(scheme.final_norm_name(), "backbone.norm_f.weight");
+        assert_eq!(scheme.lm_head_name(), "lm_head");
+        assert_eq!(scheme.input_norm_name(0), "backbone.layers.0.norm.weight");
+        assert_eq!(
+            scheme.pre_ffn_norm_name(1).as_deref(),
+            Some("backbone.layers.1.norm.weight")
+        );
+        assert_eq!(scheme.q_proj_name(5), "backbone.layers.5.mixer.q_proj");
+        assert_eq!(scheme.k_proj_name(5), "backbone.layers.5.mixer.k_proj");
+        assert_eq!(scheme.v_proj_name(5), "backbone.layers.5.mixer.v_proj");
+        assert_eq!(scheme.o_proj_name(5), "backbone.layers.5.mixer.o_proj");
+        assert_eq!(
+            scheme.router_name(1).as_deref(),
+            Some("backbone.layers.1.mixer.gate")
+        );
+        assert_eq!(
+            scheme.expert_prefix(1, 42).as_deref(),
+            Some("backbone.layers.1.mixer.experts.42")
+        );
+        assert_eq!(
+            scheme.shared_expert_prefix(1).as_deref(),
+            Some("backbone.layers.1.mixer.shared_experts")
+        );
+        assert_eq!(
+            scheme.mamba_in_proj_name(0).as_deref(),
+            Some("backbone.layers.0.mixer.in_proj")
+        );
+        assert_eq!(
+            scheme.mamba_out_proj_name(0).as_deref(),
+            Some("backbone.layers.0.mixer.out_proj")
+        );
+        assert_eq!(
+            scheme.mamba_conv1d_name(0).as_deref(),
+            Some("backbone.layers.0.mixer.conv1d")
+        );
+        assert_eq!(
+            scheme.mamba_norm_name(0).as_deref(),
+            Some("backbone.layers.0.mixer.norm.weight")
+        );
+        assert_eq!(
+            scheme.mamba_dt_bias_name(0).as_deref(),
+            Some("backbone.layers.0.mixer.dt_bias")
+        );
+        assert_eq!(
+            scheme.mamba_a_log_name(0).as_deref(),
+            Some("backbone.layers.0.mixer.A_log")
+        );
+        assert_eq!(
+            scheme.mamba_d_name(0).as_deref(),
+            Some("backbone.layers.0.mixer.D")
+        );
+
+        // Dense `-` layer check
+        let dense_nh = DecoderArchSpec::from_hf_config_str(
+            r#"{
+                "model_type": "nemotron_h",
+                "hidden_size": 512,
+                "vocab_size": 1024,
+                "hybrid_override_pattern": "M-*",
+                "intermediate_size": 2048,
+                "num_attention_heads": 8,
+                "num_key_value_heads": 2,
+                "mamba_num_heads": 8,
+                "mamba_head_dim": 64,
+                "ssm_state_size": 64,
+                "n_groups": 4
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(dense_nh.layers[1].mixer, MixerSpec::None);
+        assert_eq!(
+            dense_nh.layers[1].ffn,
+            Some(FfnSpec::DenseRelu2 {
+                intermediate_size: 2048,
+                tanh_clamp: None
+            })
+        );
     }
 }

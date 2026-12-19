@@ -109,35 +109,38 @@ impl ModelRegistry {
     }
 }
 
-/// Loads any standard dense HF checkpoint on portable multi-threaded CPU via
-/// `GenericCpuDecoderModel` and spawns Siphon's continuous-batching serving worker thread.
-pub(super) fn start_generic_cpu(
+fn start_generic_engine<B, F>(
+    thread_name: &'static str,
+    backend_label: &'static str,
     options: &Options,
     stop: Vec<u32>,
-    spec: &DecoderArchSpec,
-) -> Result<Engine> {
-    use anyhow::Context as _;
-    use siphon_runtime::decoder_engine::GenericCpuDecoderModel;
-
+    load: F,
+) -> Result<Engine>
+where
+    B: siphon_runtime::decoder_engine::DecoderBackend + 'static,
+    F: FnOnce(
+            &Options,
+        ) -> Result<(
+            siphon_runtime::decoder_engine::GenericDecoderEngine<B>,
+            String,
+        )> + Send
+        + 'static,
+{
     let queue_len = options.queue.max(1);
     let greedy = options.greedy;
     let opts = options.clone();
-    let arch_name = spec.arch_name.clone();
 
     start_continuous_batch_with_hook(
-        "siphon-generic-cpu",
+        thread_name,
         queue_len,
         greedy,
         stop,
         None,
         move || {
-            let capacity = opts.capacity.unwrap_or(8_192).max(1024);
-            let streams = opts.streams.clamp(1, 16);
-            let model = GenericCpuDecoderModel::load(&opts.model_dir, capacity, streams)
-                .with_context(|| format!("loading generic CPU model `{arch_name}`"))?;
+            let (model, extra) = load(&opts)?;
             let gib = model.total_weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0);
             log!(
-                "Generic CPU engine ready: {} ({}L, {}) | streams={} | weights={gib:.2} GiB | context={}",
+                "Generic {backend_label} engine ready: {} ({}L, {}){extra} | streams={} | weights={gib:.2} GiB | context={}",
                 model.arch_spec().arch_name,
                 model.arch_spec().layers.len(),
                 model.device_name(),
@@ -150,6 +153,84 @@ pub(super) fn start_generic_cpu(
         },
         |_, _| {},
     )
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+struct ServeDecoderLoadPlan<'a> {
+    load_opts: siphon_runtime::decoder_engine::DecoderLoadOptions<'a>,
+    dflash_desc: String,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn resolve_serve_decoder_opts<'a>(
+    opts: &'a Options,
+    arch_name: &str,
+    default_cap: usize,
+    mg_default_cap: usize,
+    max_streams: usize,
+) -> ServeDecoderLoadPlan<'a> {
+    use siphon::DecoderKvMode;
+    use siphon_runtime::decoder_engine::DecoderLoadOptions;
+
+    let is_mg = arch_name == "muse_glimmer";
+    let capacity = if is_mg {
+        opts.capacity.unwrap_or(mg_default_cap).max(4096)
+    } else {
+        opts.capacity.unwrap_or(default_cap).max(2048)
+    };
+    let max_batch = opts.streams.clamp(1, max_streams);
+    let kv_mode = if opts.kv.eq_ignore_ascii_case("bf16") {
+        DecoderKvMode::Bf16
+    } else if opts.kv.eq_ignore_ascii_case("nvfp4") || is_mg {
+        DecoderKvMode::Nvfp4
+    } else {
+        DecoderKvMode::Bf16
+    };
+    let use_draft =
+        !opts.draft.eq_ignore_ascii_case("off") && !opts.draft.eq_ignore_ascii_case("none");
+    let dflash_dir = if use_draft {
+        opts.drafter.as_deref()
+    } else {
+        None
+    };
+    let dflash_desc = dflash_dir.map_or_else(
+        || "off".to_owned(),
+        |p| {
+            p.file_name().map_or_else(
+                || p.display().to_string(),
+                |s| s.to_string_lossy().into_owned(),
+            )
+        },
+    );
+    ServeDecoderLoadPlan {
+        load_opts: DecoderLoadOptions {
+            capacity,
+            max_batch,
+            kv_mode,
+            dflash_dir,
+        },
+        dflash_desc,
+    }
+}
+
+/// Loads any standard dense HF checkpoint on portable multi-threaded CPU via
+/// `GenericCpuDecoderModel` and spawns Siphon's continuous-batching serving worker thread.
+pub(super) fn start_generic_cpu(
+    options: &Options,
+    stop: Vec<u32>,
+    spec: &DecoderArchSpec,
+) -> Result<Engine> {
+    use anyhow::Context as _;
+    use siphon_runtime::decoder_engine::GenericCpuDecoderModel;
+
+    let arch_name = spec.arch_name.clone();
+    start_generic_engine("siphon-generic-cpu", "CPU", options, stop, move |opts| {
+        let capacity = opts.capacity.unwrap_or(8_192).max(1024);
+        let streams = opts.streams.clamp(1, 16);
+        let model = GenericCpuDecoderModel::load(&opts.model_dir, capacity, streams)
+            .with_context(|| format!("loading generic CPU model `{arch_name}`"))?;
+        Ok((model, String::new()))
+    })
 }
 
 /// Loads any standard dense HF checkpoint on cross-platform Vulkan 1.3 via
@@ -163,36 +244,19 @@ pub(super) fn start_generic_vulkan(
     use anyhow::Context as _;
     use siphon_runtime::decoder_engine::GenericVulkanDecoderModel;
 
-    let queue_len = options.queue.max(1);
-    let greedy = options.greedy;
-    let opts = options.clone();
     let arch_name = spec.arch_name.clone();
-
-    start_continuous_batch_with_hook(
+    start_generic_engine(
         "siphon-generic-vulkan",
-        queue_len,
-        greedy,
+        "Vulkan",
+        options,
         stop,
-        None,
-        move || {
+        move |opts| {
             let capacity = opts.capacity.unwrap_or(16_384).max(2048);
             let streams = opts.streams.clamp(1, 8);
             let model = GenericVulkanDecoderModel::load(&opts.model_dir, capacity, streams)
                 .with_context(|| format!("loading generic Vulkan model `{arch_name}`"))?;
-            let gib = model.total_weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0);
-            log!(
-                "Generic Vulkan engine ready: {} ({}L, {}) | streams={} | weights={gib:.2} GiB | context={}",
-                model.arch_spec().arch_name,
-                model.arch_spec().layers.len(),
-                model.device_name(),
-                model.max_batch(),
-                model.capacity(),
-            );
-            let cap = model.capacity();
-            let max_batch = model.max_batch();
-            Ok((model, cap, max_batch))
+            Ok((model, String::new()))
         },
-        |_, _| {},
     )
 }
 
@@ -206,78 +270,26 @@ pub(super) fn start_generic_metal(
     spec: &DecoderArchSpec,
 ) -> Result<Engine> {
     use anyhow::Context as _;
-    use siphon::MuseGlimmerKvMode;
-    use siphon_runtime::decoder_engine::{DecoderLoadOptions, GenericMetalDecoderModel};
+    use siphon_runtime::decoder_engine::GenericMetalDecoderModel;
 
-    let queue_len = options.queue.max(1);
-    let greedy = options.greedy;
-    let opts = options.clone();
     let arch_name = spec.arch_name.clone();
-
-    start_continuous_batch_with_hook(
+    start_generic_engine(
         "siphon-generic-metal",
-        queue_len,
-        greedy,
+        "Metal",
+        options,
         stop,
-        None,
-        move || {
-            let is_mg = arch_name == "muse_glimmer";
-            let capacity = if is_mg {
-                opts.capacity.unwrap_or(32_768).max(4096)
-            } else {
-                opts.capacity.unwrap_or(16_384).max(2048)
-            };
-            let streams = opts.streams.clamp(1, 8);
-            let kv_mode = if opts.kv.eq_ignore_ascii_case("bf16") {
-                MuseGlimmerKvMode::Bf16
-            } else if opts.kv.eq_ignore_ascii_case("nvfp4") || is_mg {
-                MuseGlimmerKvMode::Nvfp4
-            } else {
-                MuseGlimmerKvMode::Bf16
-            };
-            let use_draft =
-                !opts.draft.eq_ignore_ascii_case("off") && !opts.draft.eq_ignore_ascii_case("none");
-            let dflash_dir = if use_draft {
-                opts.drafter.as_deref()
-            } else {
-                None
-            };
+        move |opts| {
             anyhow::ensure!(
                 opts.vision.is_none(),
                 "--vision is not yet supported on the Apple Silicon Metal generic decoder backend"
             );
-            let dflash_desc = dflash_dir.map_or("off".to_owned(), |p| {
-                p.file_name().map_or_else(
-                    || p.display().to_string(),
-                    |s| s.to_string_lossy().into_owned(),
-                )
-            });
-            let model = GenericMetalDecoderModel::load_with_options(
-                &opts.model_dir,
-                DecoderLoadOptions {
-                    capacity,
-                    max_batch: streams,
-                    kv_mode,
-                    dflash_dir,
-                },
-            )
-            .with_context(|| format!("loading generic Metal model `{arch_name}`"))?;
-            let gib = model.total_weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0);
-            log!(
-                "Generic Metal engine ready: {} ({}L, {}) | kv={:?} | dflash2={} | streams={} | weights={gib:.2} GiB | context={}",
-                model.arch_spec().arch_name,
-                model.arch_spec().layers.len(),
-                model.device_name(),
-                model.kv_mode(),
-                dflash_desc,
-                model.max_batch(),
-                model.capacity(),
-            );
-            let cap = model.capacity();
-            let max_batch = model.max_batch();
-            Ok((model, cap, max_batch))
+            let plan = resolve_serve_decoder_opts(opts, &arch_name, 16_384, 32_768, 8);
+            let model =
+                GenericMetalDecoderModel::load_with_options(&opts.model_dir, plan.load_opts)
+                    .with_context(|| format!("loading generic Metal model `{arch_name}`"))?;
+            let extra = format!(" | kv={:?} | dflash2={}", model.kv_mode(), plan.dflash_desc);
+            Ok((model, extra))
         },
-        |_, _| {},
     )
 }
 
@@ -291,86 +303,30 @@ pub(super) fn start_generic_cuda(
     spec: &DecoderArchSpec,
 ) -> Result<Engine> {
     use anyhow::Context as _;
-    use siphon::MuseGlimmerKvMode;
-    use siphon_runtime::decoder_engine::{DecoderLoadOptions, GenericCudaDecoderModel};
+    use siphon_runtime::decoder_engine::GenericCudaDecoderModel;
 
-    let queue_len = options.queue.max(1);
-    let greedy = options.greedy;
-    let opts = options.clone();
     let arch_name = spec.arch_name.clone();
-
-    start_continuous_batch_with_hook(
-        "siphon-generic-cuda",
-        queue_len,
-        greedy,
-        stop,
-        None,
-        move || {
-            let is_mg = arch_name == "muse_glimmer";
-            let capacity = if is_mg {
-                opts.capacity.unwrap_or(65_536).max(4096)
-            } else {
-                opts.capacity.unwrap_or(32_768).max(2048)
-            };
-            let streams = opts.streams.clamp(1, 16);
-            let kv_mode = if opts.kv.eq_ignore_ascii_case("bf16") {
-                MuseGlimmerKvMode::Bf16
-            } else if opts.kv.eq_ignore_ascii_case("nvfp4") || is_mg {
-                MuseGlimmerKvMode::Nvfp4
-            } else {
-                MuseGlimmerKvMode::Bf16
-            };
-            let use_draft =
-                !opts.draft.eq_ignore_ascii_case("off") && !opts.draft.eq_ignore_ascii_case("none");
-            let dflash_dir = if use_draft {
-                opts.drafter.as_deref()
-            } else {
-                None
-            };
-            let dflash_desc = dflash_dir.map_or("off".to_owned(), |p| {
-                p.file_name().map_or_else(
-                    || p.display().to_string(),
-                    |s| s.to_string_lossy().into_owned(),
-                )
-            });
-            let mut model = GenericCudaDecoderModel::load_with_options(
-                &opts.model_dir,
-                DecoderLoadOptions {
-                    capacity,
-                    max_batch: streams,
-                    kv_mode,
-                    dflash_dir,
-                },
-            )
+    start_generic_engine("siphon-generic-cuda", "CUDA", options, stop, move |opts| {
+        let plan = resolve_serve_decoder_opts(opts, &arch_name, 32_768, 65_536, 16);
+        let mut model = GenericCudaDecoderModel::load_with_options(&opts.model_dir, plan.load_opts)
             .with_context(|| format!("loading generic CUDA model `{arch_name}`"))?;
-            if opts.vision.is_some() {
-                model
-                    .attach_vision(&opts.model_dir)
-                    .with_context(|| format!("loading CUDA vision encoder for `{arch_name}`"))?;
-            }
-            let gib = model.total_weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0);
-            let peak_suffix = model.vram_budget().map_or_else(String::new, |budget| {
-                let peak_gib =
-                    budget.worst_case_peak_vram_bytes() as f64 / (1024.0 * 1024.0 * 1024.0);
-                format!(" | worst_case_peak_bound={peak_gib:.2} GiB")
-            });
-            log!(
-                "Generic CUDA engine ready: {} ({}L, {}) | kv={:?} | dflash2={} | vision={} | streams={} | weights={gib:.2} GiB | context={}{peak_suffix}",
-                model.arch_spec().arch_name,
-                model.arch_spec().layers.len(),
-                model.device_name(),
-                model.kv_mode(),
-                dflash_desc,
-                if model.has_vision() { "on" } else { "off" },
-                model.max_batch(),
-                model.capacity(),
-            );
-            let cap = model.capacity();
-            let max_batch = model.max_batch();
-            Ok((model, cap, max_batch))
-        },
-        |_, _| {},
-    )
+        if opts.vision.is_some() {
+            model
+                .attach_vision(&opts.model_dir)
+                .with_context(|| format!("loading CUDA vision encoder for `{arch_name}`"))?;
+        }
+        let peak_suffix = model.vram_budget().map_or_else(String::new, |budget| {
+            let peak_gib = budget.worst_case_peak_vram_bytes() as f64 / (1024.0 * 1024.0 * 1024.0);
+            format!(" | worst_case_peak_bound={peak_gib:.2} GiB")
+        });
+        let extra = format!(
+            " | kv={:?} | dflash2={} | vision={}{peak_suffix}",
+            model.kv_mode(),
+            plan.dflash_desc,
+            if model.has_vision() { "on" } else { "off" },
+        );
+        Ok((model, extra))
+    })
 }
 
 #[cfg(test)]

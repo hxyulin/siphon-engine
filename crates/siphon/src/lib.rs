@@ -46,9 +46,9 @@ pub use arch::{
     detect_model_arch_str,
 };
 pub use arch_spec::{
-    DecoderArchSpec, EmbedSpec, FfnSpec, KvCacheEncSpec, LayerSpec, LmHeadSpec, MixerSpec,
-    MoeActivation, NormKind, NormSpec, PosEncSpec, QkNormSpec, SparseAttnKind, SpeculatorSpec,
-    WeightNameScheme,
+    DecoderArchSpec, DecoderKvMode, EmbedSpec, FfnSpec, KvCacheEncSpec, LayerSpec, LmHeadSpec,
+    MAX_ATTN_PART_SLOTS, MixerSpec, MoeActivation, NormKind, NormSpec, PosEncSpec, QkNormSpec,
+    RouterKind, SWA_RING_EXTRA, SparseAttnKind, SpeculatorSpec, WeightNameScheme,
 };
 pub use checkpoint::{Checkpoint, MmapSlice, TensorEntry};
 pub use config::{LoopConfig, TextConfig};

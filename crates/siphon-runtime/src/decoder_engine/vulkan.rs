@@ -11,7 +11,7 @@ use anyhow::{Context as _, Result, bail, ensure};
 use laminar_runtime::vulkan::{
     VulkanBuffer, VulkanBufferSlice, VulkanGraph, VulkanGraphBuilder, VulkanPipeline, VulkanRuntime,
 };
-use siphon::{DecoderArchSpec, FfnSpec, MixerSpec, PosEncSpec, QkNormSpec, WeightNameScheme};
+use siphon::{DecoderArchSpec, DecoderKvMode, FfnSpec, MixerSpec, PosEncSpec, QkNormSpec};
 use siphon_kernels::{
     CanonicalBundleSpec, CanonicalWeightPrecision, canonical_bundle_spec_for_generic_decoder,
     emit_canonical_decoder_vulkan_shaders,
@@ -19,15 +19,18 @@ use siphon_kernels::{
 
 use crate::{
     decoder_engine::{
-        DEFAULT_DECODER_PREFILL_CHUNK, DecoderBackend, DecoderKvMode, GenericDecoderEngine,
+        DEFAULT_DECODER_PREFILL_CHUNK, DecoderBackend, DecoderKvAddressing, GenericDecoderEngine,
         MAX_DECODER_LOGIT_ROWS, apply_rope_and_kv_append_host, bf16_logits_to_f32_host,
         detect_loaded_weight_precisions, norm_plus_one_flag, run_gqa_attn_host,
     },
     kv_pool::SwaPrefixSnapshot,
     linear_weights::{GenericLayerWeights, LinearWeight, Nvfp4Linear},
-    weight_loader::{
-        HostEmbedTable, ShardIndex, load_bf16_vec, load_target_layer_weights, load_weight_matrix,
-    },
+    weight_loader::{HostEmbedTable, load_bf16_vec, load_target_layer_weights, load_weight_matrix},
+};
+
+use super::common::{
+    DecoderDimSummary, decoder_weight_bytes, load_and_validate_dense_gqa_spec,
+    open_decoder_checkpoint, resolve_lm_head_base, resolve_prefill_chunk,
 };
 
 /// Maximum concurrent request slots supported by [`VulkanDecoderBackend`].
@@ -608,12 +611,7 @@ impl VulkanDecoderBackend {
     )]
     pub fn load(model_dir: &Path, capacity: usize, max_batch: usize) -> Result<Self> {
         let t0 = Instant::now();
-        let spec = DecoderArchSpec::from_hf_config_json(model_dir)?;
-        ensure!(
-            spec.is_dense_gqa(),
-            "GenericDecoderEngine requires a dense GQA architecture, got `{}`",
-            spec.arch_name
-        );
+        let spec = load_and_validate_dense_gqa_spec(model_dir)?;
 
         let rt = VulkanRuntime::new().context("initializing Vulkan 1.3 compute runtime")?;
         ensure!(
@@ -621,29 +619,17 @@ impl VulkanDecoderBackend {
             "Vulkan device lacks required 16-bit storage extension (GL_EXT_shader_16bit_storage)"
         );
 
-        let index = ShardIndex::open(model_dir)?;
-        let pfx = index.detect_weight_prefix();
-        let scheme = WeightNameScheme::for_arch(&spec).with_prefix(pfx);
+        let (index, scheme) = open_decoder_checkpoint(model_dir, &spec)?;
 
         let h = spec.hidden;
         let embed_tokens = HostEmbedTable::load(&index, &scheme.embed_name(), spec.vocab, h)?;
 
+        let dims = DecoderDimSummary::from_spec(&spec, DecoderKvMode::Bf16);
         let mut layers = Vec::with_capacity(spec.layers.len());
         let mut host_qk_norms = Vec::with_capacity(spec.layers.len());
-        let mut max_q_w = 0usize;
-        let mut max_kv_w = 0usize;
-        let mut max_inter = 0usize;
-        let mut max_window = 0usize;
         for (l, lspec) in spec.layers.iter().enumerate() {
             let lw = load_target_layer_weights(&index, &rt, &spec, &scheme, l)?;
-            if let MixerSpec::GqaAttn {
-                n_q,
-                n_kv,
-                head_dim,
-                window,
-                ..
-            } = lspec.mixer
-            {
+            if let MixerSpec::GqaAttn { head_dim, .. } = lspec.mixer {
                 let head_bytes = head_dim * 2;
                 let q_norm_host = lw
                     .q_norm
@@ -659,32 +645,14 @@ impl VulkanDecoderBackend {
                     q: q_norm_host,
                     k: k_norm_host,
                 });
-
-                max_q_w = max_q_w.max(n_q * head_dim);
-                max_kv_w = max_kv_w.max(n_kv * head_dim);
-                if let Some(w) = window {
-                    max_window = max_window.max(w);
-                }
             } else {
                 host_qk_norms.push(HostQkNorms { q: None, k: None });
-            }
-            if let Some(FfnSpec::DenseSwiGlu { intermediate_size }) = lspec.ffn {
-                max_inter = max_inter.max(intermediate_size);
             }
             layers.push(lw);
         }
 
         let final_norm = load_bf16_vec(&index, &rt, &scheme.final_norm_name(), h)?;
-        let lm_head_base = if index.contains(&format!("{}.weight", scheme.lm_head_name())) {
-            scheme.lm_head_name()
-        } else if spec.lm_head.tied_embeddings {
-            scheme.embed_name()
-        } else {
-            bail!(
-                "missing `{}.weight` and `tie_word_embeddings` is false",
-                scheme.lm_head_name()
-            );
-        };
+        let lm_head_base = resolve_lm_head_base(&index, &spec, &scheme)?;
         let lm_head = load_weight_matrix(&index, &rt, &lm_head_base, spec.vocab, h)?;
 
         let (has_nvfp4, has_bf16) = detect_loaded_weight_precisions(&layers, &lm_head);
@@ -692,16 +660,8 @@ impl VulkanDecoderBackend {
         let kernel_count = bundle_spec.selected_kernel_names().len();
         let pipes = GenericVulkanPipelines::compile(&rt, &bundle_spec)?;
 
-        let total_weight_bytes = layers
-            .iter()
-            .map(GenericLayerWeights::byte_len)
-            .sum::<usize>()
-            + final_norm.byte_len()
-            + lm_head.byte_len();
-
-        let cap = capacity.max(max_window.max(64));
-        let swa_ring_cap = if max_window > 0 { max_window + 32 } else { 0 };
-        let swa_slot_bytes = swa_ring_cap * max_kv_w * 2;
+        let total_weight_bytes = decoder_weight_bytes(0, &layers, &final_norm, &lm_head);
+        let sizing = dims.kv_sizing(capacity);
         let max_batch = max_batch.clamp(1, MAX_GENERIC_VULKAN_BATCH);
 
         let mut kv_caches = Vec::with_capacity(spec.layers.len());
@@ -717,7 +677,7 @@ impl VulkanDecoderBackend {
             };
             let kv_w = n_kv * head_dim;
             if window.is_some() {
-                let bytes = swa_ring_cap * kv_w * 2;
+                let bytes = sizing.swa_ring_cap * kv_w * 2;
                 let mut slots = Vec::with_capacity(max_batch);
                 for _ in 0..max_batch {
                     slots.push((
@@ -727,7 +687,7 @@ impl VulkanDecoderBackend {
                 }
                 kv_caches.push(VulkanLayerKv::SwaBf16(slots));
             } else {
-                let bytes = cap * kv_w * 2;
+                let bytes = sizing.capacity * kv_w * 2;
                 kv_caches.push(VulkanLayerKv::GlobalBf16 {
                     k: rt.alloc_device_local_buffer(bytes)?,
                     v: rt.alloc_device_local_buffer(bytes)?,
@@ -735,10 +695,7 @@ impl VulkanDecoderBackend {
             }
         }
 
-        let max_chunk = std::env::var("SIPHON_DECODER_PREFILL_CHUNK")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .map_or(DEFAULT_DECODER_PREFILL_CHUNK, |c| c.clamp(64, 4096));
+        let max_chunk = resolve_prefill_chunk(DEFAULT_DECODER_PREFILL_CHUNK, 64, false);
         let logit_rows = MAX_DECODER_LOGIT_ROWS.min(max_chunk);
         let need_bf16_logits = matches!(lm_head, LinearWeight::Bf16 { .. });
         let logits_bf16_bytes = if need_bf16_logits {
@@ -780,15 +737,15 @@ impl VulkanDecoderBackend {
             embed_staging,
             residual,
             normed: rt.alloc_device_local_buffer(max_chunk * h * 2)?,
-            q_buf: rt.alloc_device_local_buffer(max_chunk * max_q_w * 2)?,
-            k_buf: rt.alloc_device_local_buffer(max_chunk * max_kv_w * 2)?,
-            v_buf: rt.alloc_device_local_buffer(max_chunk * max_kv_w * 2)?,
-            gate_buf: rt.alloc_device_local_buffer(max_chunk * max_q_w * 2)?,
-            attn_out: rt.alloc_device_local_buffer(max_chunk * max_q_w * 2)?,
+            q_buf: rt.alloc_device_local_buffer(max_chunk * dims.max_q_w * 2)?,
+            k_buf: rt.alloc_device_local_buffer(max_chunk * dims.max_kv_w * 2)?,
+            v_buf: rt.alloc_device_local_buffer(max_chunk * dims.max_kv_w * 2)?,
+            gate_buf: rt.alloc_device_local_buffer(max_chunk * dims.max_q_w * 2)?,
+            attn_out: rt.alloc_device_local_buffer(max_chunk * dims.max_q_w * 2)?,
             sub_out: rt.alloc_device_local_buffer(max_chunk * h * 2)?,
-            mlp_gate_buf: rt.alloc_device_local_buffer(max_chunk * max_inter * 2)?,
-            mlp_up_buf: rt.alloc_device_local_buffer(max_chunk * max_inter * 2)?,
-            mlp_act: rt.alloc_device_local_buffer(max_chunk * max_inter * 2)?,
+            mlp_gate_buf: rt.alloc_device_local_buffer(max_chunk * dims.max_inter * 2)?,
+            mlp_up_buf: rt.alloc_device_local_buffer(max_chunk * dims.max_inter * 2)?,
+            mlp_act: rt.alloc_device_local_buffer(max_chunk * dims.max_inter * 2)?,
             logits_bf16: rt.alloc_device_local_buffer(logits_bf16_bytes)?,
             logits_f32: rt.alloc_device_local_buffer(logit_rows * spec.vocab * 4)?,
             host_logits_f32: if need_bf16_logits {
@@ -806,10 +763,10 @@ impl VulkanDecoderBackend {
             final_norm,
             lm_head,
             total_weight_bytes,
-            capacity: cap,
+            capacity: sizing.capacity,
             max_chunk,
-            swa_ring_cap,
-            swa_slot_bytes,
+            swa_ring_cap: sizing.swa_ring_cap,
+            swa_slot_bytes: sizing.swa_slot_bytes,
             kv_caches,
         })
     }
@@ -1580,7 +1537,7 @@ impl VulkanDecoderBackend {
     fn forward_chunk_impl(
         &mut self,
         tokens: &[u32],
-        kv_mode: DecoderKvMode<'_>,
+        kv_mode: DecoderKvAddressing<'_>,
         compute_logits: bool,
         all_rows_logits: bool,
         run_argmax: bool,
@@ -1618,7 +1575,7 @@ impl VulkanDecoderBackend {
         // descriptor set, command buffer, or fence allocations — updates only per-layer `pos0`
         // push constants in place and replays via `VulkanGraph::replay_mut()`.
         if n_toks == 1
-            && let DecoderKvMode::SingleSlot {
+            && let DecoderKvAddressing::SingleSlot {
                 slot,
                 pos0,
                 global_base,
@@ -1716,7 +1673,7 @@ impl VulkanDecoderBackend {
             );
 
             match kv_mode {
-                DecoderKvMode::SingleSlot {
+                DecoderKvAddressing::SingleSlot {
                     slot,
                     pos0,
                     global_base,
@@ -1905,7 +1862,7 @@ impl VulkanDecoderBackend {
                         }
                     }
                 }
-                DecoderKvMode::BatchedSlots {
+                DecoderKvAddressing::BatchedSlots {
                     slots,
                     positions,
                     global_bases,
@@ -2190,7 +2147,7 @@ impl DecoderBackend for VulkanDecoderBackend {
     fn forward_chunk(
         &mut self,
         tokens: &[u32],
-        kv_mode: DecoderKvMode<'_>,
+        kv_mode: DecoderKvAddressing<'_>,
         compute_logits: bool,
         all_rows_logits: bool,
         run_argmax: bool,

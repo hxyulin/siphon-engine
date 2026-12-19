@@ -514,7 +514,9 @@ pub fn canonical_bundle_spec_for_arch_spec(
         .iter()
         .find_map(|layer| match &layer.ffn {
             Some(FfnSpec::Moe { activation, .. }) => Some(match activation {
-                MoeActivation::ClampedRelu2 { .. } => CanonicalMoeKind::SigmoidBiasMxfp4,
+                MoeActivation::ClampedRelu2 { .. } | MoeActivation::Relu2 => {
+                    CanonicalMoeKind::SigmoidBiasMxfp4
+                }
                 MoeActivation::SwiGlu | MoeActivation::SoftcappedSwiGlu { .. } => {
                     if has_nvfp4_weights {
                         CanonicalMoeKind::SoftmaxNvfp4SwiGlu

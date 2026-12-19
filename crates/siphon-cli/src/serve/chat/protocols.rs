@@ -176,6 +176,7 @@ impl Vocab {
         }
 
         let has_thinking = q.think_start.is_some() && q.think_end.is_some();
+        let emit_effort = q.reasoning_effort_prompt && has_thinking;
         let mut ids = Vec::with_capacity(messages.len().saturating_mul(32).max(64));
         let mut images = Collector::new(self.vision.as_ref());
         let effort_label = if matches!(ending, Ending::Answer) || effort <= 0.0 {
@@ -188,18 +189,18 @@ impl Vocab {
             "xhigh"
         };
 
-        // Emit leading system turn for reasoning effort (thinking models) and/or tools.
-        if has_thinking || !tools.is_empty() {
+        // Emit leading system turn for Qwen 4 reasoning effort (only when enabled) and/or tools.
+        if emit_effort || !tools.is_empty() {
             ids.push(q.im_start);
             self.encode_into("system\n", &mut ids);
-            if has_thinking {
+            if emit_effort {
                 self.encode_into(
                     &format!("Reasoning effort is set to {effort_label}."),
                     &mut ids,
                 );
             }
             if !tools.is_empty() {
-                let prefix = if has_thinking { "\n\n" } else { "" };
+                let prefix = if emit_effort { "\n\n" } else { "" };
                 let mut tool_text = format!(
                     "{prefix}# Tools\n\nYou may call one or more functions to assist with the user query.\n\n\
                      You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n"
@@ -411,6 +412,9 @@ impl Vocab {
                 self.encode_into("assistant\n", &mut ids);
                 if let Some(ts) = q.think_start {
                     ids.push(ts);
+                    if q.think_newline {
+                        self.encode_into("\n", &mut ids);
+                    }
                 }
             }
             Ending::Answer => {

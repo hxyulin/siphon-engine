@@ -301,6 +301,7 @@ fn print_arch_summary(args: &Args, model_config: &ModelConfig) -> anyhow::Result
         ModelConfig::Inkling2(_)
         | ModelConfig::Mistral5(_)
         | ModelConfig::MuseGlimmer(_)
+        | ModelConfig::NemotronH(_)
         | ModelConfig::Other(_) => {}
     }
     Ok(())

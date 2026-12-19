@@ -16,11 +16,11 @@ pub const MG_DEFAULT_PREFILL_CHUNK: usize = 512;
 pub const MG_MAX_LOGIT_ROWS: usize = 16;
 
 /// Maximum `n_toks * n_splits` slots allocated in the Split-K attention partial buffers.
-pub const MG_MAX_ATTN_PART_SLOTS: usize = 1024;
+pub const MG_MAX_ATTN_PART_SLOTS: usize = crate::arch_spec::MAX_ATTN_PART_SLOTS;
 
 /// Extra SWA ring slots beyond `sliding_window` (`2048 -> 2080`) so speculative verify blocks
 /// (up to 16 draft tokens) never overwrite live historical SWA KV entries on rejection.
-pub const MG_SWA_RING_EXTRA: usize = 32;
+pub const MG_SWA_RING_EXTRA: usize = crate::arch_spec::SWA_RING_EXTRA;
 
 /// Maximum ViT patch chunk size processed simultaneously through the wide MLP / projection scratch.
 pub const MG_VIT_MLP_CHUNK_PATCHES: usize = 2048;
@@ -28,15 +28,8 @@ pub const MG_VIT_MLP_CHUNK_PATCHES: usize = 2048;
 /// Conservative reserve for CUDA driver context, cuBLASLt workspace, and allocator fragmentation.
 pub const MG_CUDA_RUNTIME_OVERHEAD_BYTES: usize = 512 * 1024 * 1024;
 
-/// Global NoPE KV cache precision for the 13 full-attention layers (39 SWA-2048 layers stay BF16).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum MuseGlimmerKvMode {
-    /// QAT-trained unit-scale NVFP4 (`block_size=16`, `global_scale=1.0`, `3,744 B/tok`, `3.66 GiB @ 1M`).
-    #[default]
-    Nvfp4,
-    /// Unquantized BF16 global KV cache (`13,312 B/tok`).
-    Bf16,
-}
+/// Backwards-compatible alias for [`crate::DecoderKvMode`].
+pub type MuseGlimmerKvMode = crate::DecoderKvMode;
 
 /// Result of one DFlash-2 speculative draft + target verify round.
 #[derive(Debug, Clone)]

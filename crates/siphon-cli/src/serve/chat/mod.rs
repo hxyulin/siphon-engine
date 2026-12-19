@@ -36,7 +36,7 @@ use self::{
 const ROLES: [&str; 5] = ["system", "developer", "user", "assistant", "tool"];
 
 /// Special tokens for ChatML-family models (`<|im_start|>` / `<|im_end|>`, with optional
-/// `<think>` and `<tool_call>` tags — covers Qwen 2.5, Qwen 3, Qwen 4, and generic ChatML).
+/// `<think>` and `<tool_call>` tags — covers Qwen 2.5, Qwen 3, Qwen 4, Nemotron-H, and generic ChatML).
 #[derive(Clone, Copy, Debug)]
 pub struct ChatMlSpecial {
     pub endoftext: Option<u32>,
@@ -48,6 +48,12 @@ pub struct ChatMlSpecial {
     pub tool_call_end: Option<u32>,
     /// True for Qwen 4 / Qwen3-Coder XML tool calls (`<function=name><parameter=k>v</parameter></function>`).
     pub xml_tool_calls: bool,
+    /// True when the checkpoint's ChatML template emits a leading
+    /// `Reasoning effort is set to {off|low|high|xhigh}.` system block (Qwen 4).
+    pub reasoning_effort_prompt: bool,
+    /// True when `<think>` in the assistant generation prompt is followed by `\n`
+    /// (`<|im_start|>assistant\n<think>\n`, e.g. Nemotron-H / Qwen 3).
+    pub think_newline: bool,
 }
 
 /// Special tokens for Meta Llama 3 / 3.1 / 3.2 / 3.3 Instruct models.
@@ -154,7 +160,7 @@ impl GenericChatTemplate {
         }
         if let Some(mt) = model_type {
             let lower = mt.to_ascii_lowercase();
-            if lower.starts_with("qwen") {
+            if lower.starts_with("qwen") || lower == "nemotron_h" {
                 return Self::ChatMl;
             }
             if lower.starts_with("llama") || lower.starts_with("mllama") {
@@ -258,6 +264,8 @@ pub struct Vocab {
     /// Inclusive bounds of `specials`, for O(1) rejection of non-special ids.
     special_min: u32,
     special_max: u32,
+    /// Additional EOS stop token IDs parsed from `config.json` (`eos_token_id` scalar or array).
+    extra_stop_ids: Vec<u32>,
     /// Precomputed byte table for O(1) decoding with `ByteLevel` tokenizers.
     byte_table: Option<ByteTable>,
     /// Bounded exact-match LRU cache for large repeated prompt segments.
@@ -368,18 +376,27 @@ impl Vocab {
             .map_err(|e| anyhow::anyhow!("{e}"))
             .with_context(|| format!("loading {}", path.display()))?;
         let tok_cfg = std::fs::read_to_string(dir.join("tokenizer_config.json")).ok();
+        let chat_tmpl_file = std::fs::read_to_string(dir.join("chat_template.jinja")).ok();
         let cfg_str = std::fs::read_to_string(dir.join("config.json")).ok();
-        let model_type = cfg_str.as_deref().and_then(|s| {
-            serde_json::from_str::<Value>(s).ok().and_then(|v| {
-                v.get("text_config")
-                    .and_then(|tc| tc.get("model_type"))
-                    .or_else(|| v.get("model_type"))
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned)
-            })
+        let cfg_val = cfg_str
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok());
+        let model_type = cfg_val.as_ref().and_then(|v| {
+            v.get("text_config")
+                .and_then(|tc| tc.get("model_type"))
+                .or_else(|| v.get("model_type"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
         });
-        let mut vocab =
-            Self::from_tokenizer_with_hints(tokenizer, tok_cfg.as_deref(), model_type.as_deref())?;
+        let mut vocab = Self::from_tokenizer_with_template(
+            tokenizer,
+            tok_cfg.as_deref(),
+            chat_tmpl_file.as_deref(),
+            model_type.as_deref(),
+        )?;
+        if let Some(v) = cfg_val.as_ref() {
+            vocab.extra_stop_ids = extract_config_eos_ids(v);
+        }
         if let ChatProtocol::ChatMl(ref mut c) = vocab.protocol
             && (dir.join("encoding_qwen4.py").exists()
                 || dir.join("qwen4_detector.py").exists()
@@ -388,20 +405,64 @@ impl Vocab {
                     .is_some_and(|cfg| cfg.contains("\"qwen4")))
         {
             c.xml_tool_calls = true;
+            c.reasoning_effort_prompt = true;
         }
         Ok(vocab)
     }
 
     /// Builds a [`Vocab`] from a HuggingFace [`Tokenizer`] using optional `tokenizer_config.json`
-    /// and `config.json` `model_type` hints to select the generic HF chat template fallback.
+    /// and `config.json` `model_type` hints to select the chat template dialect.
     pub fn from_tokenizer_with_hints(
         tokenizer: Tokenizer,
         tokenizer_config_json: Option<&str>,
         model_type: Option<&str>,
     ) -> anyhow::Result<Self> {
+        Self::from_tokenizer_with_template(tokenizer, tokenizer_config_json, None, model_type)
+    }
+
+    /// Builds a [`Vocab`] from a HuggingFace [`Tokenizer`] using optional `tokenizer_config.json`,
+    /// standalone `chat_template.jinja`, and `config.json` `model_type` hints.
+    pub fn from_tokenizer_with_template(
+        tokenizer: Tokenizer,
+        tokenizer_config_json: Option<&str>,
+        chat_template_jinja: Option<&str>,
+        model_type: Option<&str>,
+    ) -> anyhow::Result<Self> {
         let mut vocab = Self::from_tokenizer(tokenizer)?;
-        if let ChatProtocol::Generic(ref mut g) = vocab.protocol {
-            g.template = GenericChatTemplate::detect(tokenizer_config_json, model_type);
+        let embedded_tmpl = tokenizer_config_json.and_then(|raw| {
+            serde_json::from_str::<Value>(raw).ok().and_then(|v| {
+                v.get("chat_template")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+            })
+        });
+        let tmpl = chat_template_jinja.or(embedded_tmpl.as_deref());
+
+        match vocab.protocol {
+            ChatProtocol::Generic(ref mut g) => {
+                g.template = GenericChatTemplate::detect(tokenizer_config_json, model_type);
+            }
+            ChatProtocol::ChatMl(ref mut c) => {
+                let lower_mt = model_type.map(str::to_ascii_lowercase);
+                let is_qwen4 = lower_mt.as_deref().is_some_and(|m| m.starts_with("qwen4"));
+                let is_nemotron_h = lower_mt.as_deref() == Some("nemotron_h");
+                let tmpl_effort = tmpl.is_some_and(|t| t.contains("Reasoning effort is set to"));
+                if tmpl_effort || is_qwen4 {
+                    c.reasoning_effort_prompt = true;
+                }
+                if is_qwen4 || tmpl.is_some_and(|t| t.contains("<function=")) {
+                    c.xml_tool_calls = true;
+                }
+                if is_nemotron_h
+                    || tmpl.is_some_and(|t| t.contains("<think>\n") || t.contains("<think>\\n"))
+                {
+                    c.think_newline = true;
+                    if !tmpl_effort && !is_qwen4 {
+                        c.reasoning_effort_prompt = false;
+                    }
+                }
+            }
+            _ => {}
         }
         Ok(vocab)
     }
@@ -468,6 +529,7 @@ impl Vocab {
             specials,
             special_min,
             special_max,
+            extra_stop_ids: Vec::new(),
             byte_table: None,
             encode_cache: Mutex::new(EncodeCache::default()),
             vision: None,
@@ -502,15 +564,18 @@ impl Vocab {
                 end_message: id(&["<|end_message|>"])?,
             })
         } else if tokenizer.token_to_id("<|im_start|>").is_some() {
+            let is_qwen4_tok = tokenizer.token_to_id("<tts_pad>").is_some();
             ChatProtocol::ChatMl(ChatMlSpecial {
-                endoftext: opt_id(&["<|endoftext|>", "<|end_of_text|>"]),
+                endoftext: opt_id(&["<|endoftext|>", "<|end_of_text|>", "</s>"]),
                 im_start: id(&["<|im_start|>"])?,
                 im_end: id(&["<|im_end|>"])?,
                 think_start: opt_id(&["<think>"]),
                 think_end: opt_id(&["</think>"]),
                 tool_call_start: opt_id(&["<tool_call>"]),
                 tool_call_end: opt_id(&["</tool_call>"]),
-                xml_tool_calls: tokenizer.token_to_id("<tts_pad>").is_some(),
+                xml_tool_calls: is_qwen4_tok,
+                reasoning_effort_prompt: is_qwen4_tok,
+                think_newline: false,
             })
         } else if tokenizer.token_to_id("<|start|>").is_some()
             && tokenizer.token_to_id("<|message|>").is_some()
@@ -623,6 +688,7 @@ impl Vocab {
             specials,
             special_min,
             special_max,
+            extra_stop_ids: Vec::new(),
             byte_table,
             encode_cache: Mutex::new(EncodeCache::default()),
             vision: None,
@@ -759,48 +825,54 @@ impl Vocab {
 
     /// The ids that end a turn.
     pub fn stop_ids(&self) -> Vec<u32> {
-        match self.protocol {
+        let mut out = match self.protocol {
             ChatProtocol::Inkling(s) => vec![s.content_model_end_sampling, s.endoftext],
             ChatProtocol::ChatMl(c) => {
-                let mut out = vec![c.im_end];
+                let mut v = vec![c.im_end];
                 if let Some(eot) = c.endoftext
                     && eot != c.im_end
                 {
-                    out.push(eot);
+                    v.push(eot);
                 }
-                out
+                v
             }
             ChatProtocol::Llama3(l) => {
-                let mut out = vec![l.eot_id];
+                let mut v = vec![l.eot_id];
                 if let Some(eot) = l.end_of_text
                     && eot != l.eot_id
                 {
-                    out.push(eot);
+                    v.push(eot);
                 }
-                out
+                v
             }
             ChatProtocol::Gemma(g) => {
-                let mut out = vec![g.end_of_turn];
+                let mut v = vec![g.end_of_turn];
                 if let Some(eos) = g.eos
                     && eos != g.end_of_turn
                 {
-                    out.push(eos);
+                    v.push(eos);
                 }
-                out
+                v
             }
             ChatProtocol::DeepSeek(d) => vec![d.eos],
             ChatProtocol::Mistral5(m) => vec![m.eos],
             ChatProtocol::MuseGlimmer(m) => {
-                let mut out = vec![m.eot];
+                let mut v = vec![m.eot];
                 if let Some(eot) = m.end_of_text
                     && eot != m.eot
                 {
-                    out.push(eot);
+                    v.push(eot);
                 }
-                out
+                v
             }
             ChatProtocol::Generic(g) => vec![g.eos],
+        };
+        for &id in &self.extra_stop_ids {
+            if !out.contains(&id) {
+                out.push(id);
+            }
         }
+        out
     }
 
     /// The primary end-of-turn token id for this vocabulary.
@@ -1062,4 +1134,32 @@ impl Vocab {
             images: images.images,
         })
     }
+}
+
+/// Extracts scalar or array `eos_token_id` values from a checkpoint's `config.json` (checking
+/// both `text_config.eos_token_id` and top-level `eos_token_id`).
+fn extract_config_eos_ids(cfg: &Value) -> Vec<u32> {
+    let mut out = Vec::new();
+    let mut push_val = |v: &Value| {
+        if let Some(n) = v.as_u64().and_then(|x| u32::try_from(x).ok()) {
+            if !out.contains(&n) {
+                out.push(n);
+            }
+        } else if let Some(arr) = v.as_array() {
+            for item in arr {
+                if let Some(n) = item.as_u64().and_then(|x| u32::try_from(x).ok())
+                    && !out.contains(&n)
+                {
+                    out.push(n);
+                }
+            }
+        }
+    };
+    if let Some(tc) = cfg.get("text_config").and_then(|t| t.get("eos_token_id")) {
+        push_val(tc);
+    }
+    if let Some(top) = cfg.get("eos_token_id") {
+        push_val(top);
+    }
+    out
 }

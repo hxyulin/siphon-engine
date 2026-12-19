@@ -715,26 +715,28 @@ mod qwen4;
 pub mod registry;
 pub use registry::{ArchDispatch, ModelRegistry};
 
-fn start_cpu_dispatch(options: &Options, stop: Vec<u32>) -> anyhow::Result<Engine> {
-    let spec = siphon::DecoderArchSpec::from_hf_config_json(&options.model_dir)?;
+fn load_dense_gqa_spec(
+    model_dir: &std::path::Path,
+    backend_name: &str,
+) -> anyhow::Result<siphon::DecoderArchSpec> {
+    let spec = siphon::DecoderArchSpec::from_hf_config_json(model_dir)?;
     anyhow::ensure!(
         spec.is_dense_gqa(),
-        "CPU backend supports dense GQA checkpoints ({}); got `{}`",
+        "{backend_name} backend supports dense GQA checkpoints ({}); got `{}`",
         ModelRegistry::supported_dense_arches().join(", "),
         spec.arch_name
     );
+    Ok(spec)
+}
+
+fn start_cpu_dispatch(options: &Options, stop: Vec<u32>) -> anyhow::Result<Engine> {
+    let spec = load_dense_gqa_spec(&options.model_dir, "CPU")?;
     registry::start_generic_cpu(options, stop, &spec)
 }
 
 #[cfg(feature = "vulkan")]
 fn start_vulkan_dispatch(options: &Options, stop: Vec<u32>) -> anyhow::Result<Engine> {
-    let spec = siphon::DecoderArchSpec::from_hf_config_json(&options.model_dir)?;
-    anyhow::ensure!(
-        spec.is_dense_gqa(),
-        "Vulkan backend supports dense GQA checkpoints ({}); got `{}`",
-        ModelRegistry::supported_dense_arches().join(", "),
-        spec.arch_name
-    );
+    let spec = load_dense_gqa_spec(&options.model_dir, "Vulkan")?;
     registry::start_generic_vulkan(options, stop, &spec)
 }
 
@@ -746,68 +748,8 @@ fn start_vulkan_dispatch(_options: &Options, _stop: Vec<u32>) -> anyhow::Result<
     )
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
-pub fn start(
-    options: &Options,
-    stop: Vec<u32>,
-    _warmup: Vec<u32>,
-    _calibrate: Vec<u32>,
-) -> anyhow::Result<Engine> {
-    if options.backend == siphon::BackendKind::Vulkan {
-        return start_vulkan_dispatch(options, stop);
-    }
-    start_cpu_dispatch(options, stop)
-}
-
-/// Loads a Mistral 5, Muse Glimmer 1.5, or standard dense Hugging Face checkpoint on Apple
-/// Silicon Metal (or Vulkan / portable CPU when `--backend vulkan` / `--backend cpu` is selected)
-/// and spawns the serving worker.
-#[cfg(target_os = "macos")]
-pub fn start(
-    options: &Options,
-    stop: Vec<u32>,
-    _warmup: Vec<u32>,
-    _calibrate: Vec<u32>,
-) -> anyhow::Result<Engine> {
-    if options.backend == siphon::BackendKind::Cpu {
-        return start_cpu_dispatch(options, stop);
-    }
-    if options.backend == siphon::BackendKind::Vulkan {
-        return start_vulkan_dispatch(options, stop);
-    }
-    match ModelRegistry::resolve_dir(&options.model_dir)? {
-        ArchDispatch::Mistral5 => {
-            let queue_len = options.queue.max(1);
-            let greedy = options.greedy;
-            let opts = options.clone();
-            batch::start_continuous_batch_with_hook(
-                "siphon-mistral5-metal",
-                queue_len,
-                greedy,
-                stop,
-                None,
-                move || mistral5::load_metal(&opts),
-                |_, _| {},
-            )
-        }
-        ArchDispatch::GenericDecoder(spec) => registry::start_generic_metal(options, stop, &spec),
-        ArchDispatch::Unsupported { arch, reason } => {
-            anyhow::bail!("unsupported Metal model architecture '{arch}': {reason}")
-        }
-        other => {
-            anyhow::bail!(
-                "macOS Metal `siphon serve` supports Mistral 5, Muse Glimmer 1.5, and standard dense HF models ({}); got '{}'",
-                ModelRegistry::supported_dense_arches().join(", "),
-                other.label()
-            )
-        }
-    }
-}
-
-/// Loads the requested CUDA model architecture (`inkling2`, `qwen4_moe`, `mistral5`,
-/// `muse_glimmer`, or any standard dense HF model via `GenericDecoderEngine`) on a dedicated
-/// worker thread and returns once it is ready to accept jobs.
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+/// Loads the requested model architecture on the selected backend (`cuda`, `metal`, `vulkan`, or
+/// `cpu`) on a dedicated worker thread and returns once it is ready to accept jobs.
 pub fn start(
     options: &Options,
     stop: Vec<u32>,
@@ -820,17 +762,63 @@ pub fn start(
     if options.backend == siphon::BackendKind::Vulkan {
         return start_vulkan_dispatch(options, stop);
     }
-    match ModelRegistry::resolve_dir(&options.model_dir)? {
-        ArchDispatch::Qwen4Moe => qwen4::start(options, stop),
-        ArchDispatch::Mistral5 => mistral5::start(options, stop),
-        ArchDispatch::Inkling2 => inkling2::start(options, stop, warmup, calibrate),
-        ArchDispatch::GenericDecoder(spec) => registry::start_generic_cuda(options, stop, &spec),
-        ArchDispatch::Unsupported { arch, reason } => {
-            anyhow::bail!(
-                "unsupported CUDA model architecture '{arch}' in {}: {reason}",
-                options.model_dir.display()
-            );
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    {
+        match ModelRegistry::resolve_dir(&options.model_dir)? {
+            ArchDispatch::Qwen4Moe => qwen4::start(options, stop),
+            ArchDispatch::Mistral5 => mistral5::start(options, stop),
+            ArchDispatch::Inkling2 => inkling2::start(options, stop, warmup, calibrate),
+            ArchDispatch::GenericDecoder(spec) => {
+                registry::start_generic_cuda(options, stop, &spec)
+            }
+            ArchDispatch::Unsupported { arch, reason } => {
+                anyhow::bail!(
+                    "unsupported CUDA model architecture '{arch}' in {}: {reason}",
+                    options.model_dir.display()
+                );
+            }
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let _ = (warmup, calibrate);
+        match ModelRegistry::resolve_dir(&options.model_dir)? {
+            ArchDispatch::Mistral5 => {
+                let queue_len = options.queue.max(1);
+                let greedy = options.greedy;
+                let opts = options.clone();
+                batch::start_continuous_batch_with_hook(
+                    "siphon-mistral5-metal",
+                    queue_len,
+                    greedy,
+                    stop,
+                    None,
+                    move || mistral5::load_metal(&opts),
+                    |_, _| {},
+                )
+            }
+            ArchDispatch::GenericDecoder(spec) => {
+                registry::start_generic_metal(options, stop, &spec)
+            }
+            ArchDispatch::Unsupported { arch, reason } => {
+                anyhow::bail!("unsupported Metal model architecture '{arch}': {reason}")
+            }
+            other => {
+                anyhow::bail!(
+                    "macOS Metal `siphon serve` supports Mistral 5, Muse Glimmer 1.5, and standard dense HF models ({}); got '{}'",
+                    ModelRegistry::supported_dense_arches().join(", "),
+                    other.label()
+                )
+            }
+        }
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    {
+        let _ = (warmup, calibrate);
+        start_cpu_dispatch(options, stop)
     }
 }
 

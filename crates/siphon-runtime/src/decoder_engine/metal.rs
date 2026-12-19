@@ -8,30 +8,26 @@
 
 use std::{collections::BTreeSet, path::Path, time::Instant};
 
-use anyhow::{Context as _, Result, bail, ensure};
+use anyhow::{Context as _, Result, bail};
 use siphon::{
-    DecoderArchSpec, FfnSpec, MixerSpec, MuseGlimmerKvMode, NormKind, NormSpec, PosEncSpec,
-    QkNormSpec, SamplingParams, WeightNameScheme,
-    muse_glimmer::{MG_MAX_ATTN_PART_SLOTS, MG_SWA_RING_EXTRA},
+    DecoderArchSpec, DecoderKvMode, FfnSpec, MAX_ATTN_PART_SLOTS, MixerSpec, NormKind, PosEncSpec,
+    QkNormSpec, SamplingParams,
 };
 use siphon_kernels::{
-    CanonicalBundleSpec, CanonicalKvPrecision, CanonicalWeightPrecision,
+    CanonicalBundleSpec, CanonicalWeightPrecision,
     canonical_bundle_spec_for_generic_decoder_with_options, emit_canonical_decoder_metal_source,
 };
 
 use crate::{
     decoder_engine::{
-        DEFAULT_DECODER_PREFILL_CHUNK, DecoderBackend, DecoderKvMode, DecoderLoadOptions,
+        DEFAULT_DECODER_PREFILL_CHUNK, DecoderBackend, DecoderKvAddressing, DecoderLoadOptions,
         GenericDecoderEngine, MAX_DECODER_LOGIT_ROWS, apply_rope_and_kv_append_host,
         bf16_logits_to_f32_host, detect_loaded_weight_precisions, norm_plus_one_flag,
         run_gqa_attn_host,
     },
     dflash2_generic::{Dflash2DraftStep, Dflash2Spec, Dflash2VerifyOutcome},
     kv_pool::SwaPrefixSnapshot,
-    linear_weights::{
-        DeviceBuffer as _, GenericLayerWeights, LayerKvCache, LinearQuantFormat, LinearWeight,
-        Nvfp4Linear,
-    },
+    linear_weights::{GenericLayerWeights, LayerKvCache, LinearWeight, Nvfp4Linear},
     metal::{
         canonical::{
             ArgmaxParams, DflashQkNormRopeKvParams, ElemParams, EmbedParams,
@@ -46,11 +42,16 @@ use crate::{
         device::{MetalBuffer, MetalCmdEncoder, MetalDevice, MetalLibrary, MetalPipeline},
     },
     weight_loader::{
-        HostEmbedTable, ShardIndex, load_bf16_vec, load_nvfp4_linear, load_target_layer_weights,
+        HostEmbedTable, load_bf16_vec, load_nvfp4_linear, load_target_layer_weights,
         load_weight_matrix,
     },
 };
 
+use super::common::{
+    AttnGeom, DecoderDimSummary, allocate_layer_kv_caches, can_use_gpu_nvfp4_embed,
+    decoder_weight_bytes, load_and_validate_dense_gqa_spec, open_decoder_checkpoint,
+    resolve_lm_head_base, resolve_prefill_chunk,
+};
 use super::dflash_metal::{Dflash2MetalState, DflashMetalCtx, DflashMetalPipelines};
 
 /// Maximum concurrent request slots supported by [`MetalDecoderBackend`].
@@ -63,56 +64,6 @@ pub const DEFAULT_DECODER_METAL4_PREFILL_CHUNK: usize = 512;
 pub(super) enum MetalEmbedTable {
     GpuNvfp4(Nvfp4Linear<MetalBuffer>),
     Host(HostEmbedTable),
-}
-
-#[derive(Clone, Copy)]
-struct AttnGeom {
-    n_q: usize,
-    n_kv: usize,
-    head_dim: usize,
-    window: usize,
-    use_rope: u32,
-    rope_theta: f32,
-    qk_norm: QkNormSpec,
-    output_gate: bool,
-    scale: f32,
-}
-
-impl AttnGeom {
-    fn from_mixer(mixer: &MixerSpec) -> Self {
-        let MixerSpec::GqaAttn {
-            n_q,
-            n_kv,
-            head_dim,
-            window,
-            ref pos_enc,
-            qk_norm,
-            output_gate,
-            ..
-        } = *mixer
-        else {
-            unreachable!("validated dense GQA");
-        };
-        let (use_rope, rope_theta) = match *pos_enc {
-            PosEncSpec::Rope { theta, .. } => (1u32, theta as f32),
-            _ => (0u32, 10_000.0_f32),
-        };
-        let scale = match qk_norm {
-            QkNormSpec::Weightless { scale_factor, .. } => scale_factor / (head_dim as f32).sqrt(),
-            _ => 1.0_f32 / (head_dim as f32).sqrt(),
-        };
-        Self {
-            n_q,
-            n_kv,
-            head_dim,
-            window: window.unwrap_or(0),
-            use_rope,
-            rope_theta,
-            qk_norm,
-            output_gate,
-            scale,
-        }
-    }
 }
 
 struct GenericMetalPipelines {
@@ -202,7 +153,7 @@ pub struct MetalDecoderBackend {
     final_norm: MetalBuffer,
     lm_head: LinearWeight<MetalBuffer>,
     total_weight_bytes: usize,
-    kv_mode: MuseGlimmerKvMode,
+    kv_mode: DecoderKvMode,
     capacity: usize,
     max_chunk: usize,
     swa_ring_cap: usize,
@@ -268,103 +219,38 @@ impl MetalDecoderBackend {
     )]
     pub fn load_with_options(model_dir: &Path, opts: DecoderLoadOptions<'_>) -> Result<Self> {
         let t0 = Instant::now();
-        let spec = DecoderArchSpec::from_hf_config_json(model_dir)?;
-        ensure!(
-            spec.is_dense_gqa(),
-            "GenericDecoderEngine requires a dense GQA architecture, got `{}`",
-            spec.arch_name
-        );
+        let spec = load_and_validate_dense_gqa_spec(model_dir)?;
 
         let dev = MetalDevice::system_default()?;
-        let index = ShardIndex::open(model_dir)?;
-        let scheme = WeightNameScheme::for_arch(&spec).with_prefix(index.detect_weight_prefix());
+        let (index, scheme) = open_decoder_checkpoint(model_dir, &spec)?;
         let h = spec.hidden;
         let embed_name = scheme.embed_name();
-        let can_gpu_nvfp4_embed = index.detect_quant_format(&embed_name)
-            == Some(LinearQuantFormat::Nvfp4)
-            && spec.embed.scale.is_none()
-            && matches!(
-                spec.embed.norm,
-                None | Some(NormSpec {
-                    kind: NormKind::Weightless,
-                    ..
-                })
-            );
-        let embed_tokens = if can_gpu_nvfp4_embed {
+        let embed_tokens = if can_use_gpu_nvfp4_embed(&index, &spec, &embed_name) {
             MetalEmbedTable::GpuNvfp4(load_nvfp4_linear(&index, &dev, &embed_name, spec.vocab, h)?)
         } else {
             MetalEmbedTable::Host(HostEmbedTable::load(&index, &embed_name, spec.vocab, h)?)
         };
 
+        let dims = DecoderDimSummary::from_spec(&spec, opts.kv_mode);
         let mut layers = Vec::with_capacity(spec.layers.len());
-        let (mut max_q_w, mut max_kv_w, mut max_n_q, mut max_hd, mut max_inter, mut max_win) =
-            (0, 0, 0, 0, 0, 0);
-        let (mut has_weightless_128, mut has_bf16_kv, mut has_nvfp4_kv) = (false, false, false);
-
-        for (l, lspec) in spec.layers.iter().enumerate() {
+        for l in 0..spec.layers.len() {
             layers.push(load_target_layer_weights(&index, &dev, &spec, &scheme, l)?);
-            if let MixerSpec::GqaAttn {
-                n_q,
-                n_kv,
-                head_dim,
-                window,
-                ref pos_enc,
-                qk_norm,
-                ..
-            } = lspec.mixer
-            {
-                max_q_w = max_q_w.max(n_q * head_dim);
-                max_kv_w = max_kv_w.max(n_kv * head_dim);
-                max_n_q = max_n_q.max(n_q);
-                max_hd = max_hd.max(head_dim);
-                max_win = max_win.max(window.unwrap_or(0));
-                if head_dim == 128 && matches!(qk_norm, QkNormSpec::Weightless { .. }) {
-                    has_weightless_128 = true;
-                }
-                if opts.kv_mode == MuseGlimmerKvMode::Nvfp4
-                    && window.is_none()
-                    && head_dim == 128
-                    && matches!(pos_enc, PosEncSpec::None)
-                    && matches!(qk_norm, QkNormSpec::Weightless { .. })
-                {
-                    has_nvfp4_kv = true;
-                } else {
-                    has_bf16_kv = true;
-                }
-            }
-            if let Some(FfnSpec::DenseSwiGlu { intermediate_size }) = lspec.ffn {
-                max_inter = max_inter.max(intermediate_size);
-            }
         }
         let final_norm = load_bf16_vec(&index, &dev, &scheme.final_norm_name(), h)?;
-        let lm_head_base = if index.contains(&format!("{}.weight", scheme.lm_head_name())) {
-            scheme.lm_head_name()
-        } else if spec.lm_head.tied_embeddings {
-            embed_name
-        } else {
-            bail!(
-                "missing `{}.weight` and `tie_word_embeddings` is false",
-                scheme.lm_head_name()
-            );
-        };
+        let lm_head_base = resolve_lm_head_base(&index, &spec, &scheme)?;
         let lm_head = load_weight_matrix(&index, &dev, &lm_head_base, spec.vocab, h)?;
 
         let (layers_nvfp4, has_bf16) = detect_loaded_weight_precisions(&layers, &lm_head);
         let include_nvfp4_embed = matches!(embed_tokens, MetalEmbedTable::GpuNvfp4(_));
         let has_nvfp4 = layers_nvfp4 || include_nvfp4_embed;
         let max_batch = opts.max_batch.clamp(1, MAX_GENERIC_METAL_BATCH);
-        let kv_precision = match (has_bf16_kv, has_nvfp4_kv) {
-            (true, true) => CanonicalKvPrecision::HybridBf16Nvfp4,
-            (false, true) => CanonicalKvPrecision::Nvfp4,
-            _ => CanonicalKvPrecision::Bf16,
-        };
-        let include_splitk = has_nvfp4_kv || has_weightless_128;
-        let include_batched = has_nvfp4_kv || (max_batch > 1 && has_weightless_128);
+        let include_splitk = dims.has_nvfp4_kv || dims.has_weightless_128;
+        let include_batched = dims.has_nvfp4_kv || (max_batch > 1 && dims.has_weightless_128);
         let bundle_spec = canonical_bundle_spec_for_generic_decoder_with_options(
             &spec,
             has_nvfp4,
             has_bf16,
-            kv_precision,
+            dims.kv_precision(),
             include_splitk,
             include_batched,
             include_nvfp4_embed,
@@ -373,74 +259,17 @@ impl MetalDecoderBackend {
         let kernel_count = bundle_spec.selected_kernel_names().len();
         let pipes = GenericMetalPipelines::compile(&dev, &bundle_spec)?;
 
-        let cap = opts.capacity.max(max_win.max(64));
-        let swa_ring_cap = if max_win > 0 {
-            max_win + MG_SWA_RING_EXTRA
-        } else {
-            0
-        };
-        let swa_slot_bytes = swa_ring_cap * max_kv_w * 2;
-        let effective_kv_mode = if has_nvfp4_kv {
-            MuseGlimmerKvMode::Nvfp4
-        } else {
-            MuseGlimmerKvMode::Bf16
-        };
-
-        let mut kv_caches = Vec::with_capacity(spec.layers.len());
-        let mut kv_bytes = 0usize;
-        for lspec in &spec.layers {
-            let MixerSpec::GqaAttn {
-                n_kv,
-                head_dim,
-                window,
-                ref pos_enc,
-                qk_norm,
-                ..
-            } = lspec.mixer
-            else {
-                unreachable!("validated dense GQA");
-            };
-            let kv_w = n_kv * head_dim;
-            if window.is_some() {
-                let bytes = swa_ring_cap * kv_w * 2 * max_batch;
-                kv_bytes += bytes * 2;
-                kv_caches.push(LayerKvCache::SwaBf16 {
-                    k: dev.alloc_buffer(bytes)?,
-                    v: dev.alloc_buffer(bytes)?,
-                });
-            } else if opts.kv_mode == MuseGlimmerKvMode::Nvfp4
-                && head_dim == 128
-                && matches!(pos_enc, PosEncSpec::None)
-                && matches!(qk_norm, QkNormSpec::Weightless { .. })
-            {
-                let (d_bytes, s_bytes) = (cap * n_kv * 64, cap * n_kv * 8);
-                kv_bytes += (d_bytes + s_bytes) * 2;
-                kv_caches.push(LayerKvCache::GlobalNvfp4 {
-                    k_u8: dev.alloc_buffer(d_bytes)?,
-                    k_sc: dev.alloc_buffer(s_bytes)?,
-                    v_u8: dev.alloc_buffer(d_bytes)?,
-                    v_sc: dev.alloc_buffer(s_bytes)?,
-                });
-            } else {
-                let bytes = cap * kv_w * 2;
-                kv_bytes += bytes * 2;
-                kv_caches.push(LayerKvCache::GlobalBf16 {
-                    k: dev.alloc_buffer(bytes)?,
-                    v: dev.alloc_buffer(bytes)?,
-                });
-            }
-        }
+        let sizing = dims.kv_sizing(opts.capacity);
+        let effective_kv_mode = dims.effective_kv_mode();
+        let (kv_caches, kv_bytes) =
+            allocate_layer_kv_caches(&spec, &dev, sizing, max_batch, opts.kv_mode)?;
 
         let default_chunk = if pipes.is_metal4 {
             DEFAULT_DECODER_METAL4_PREFILL_CHUNK
         } else {
             DEFAULT_DECODER_PREFILL_CHUNK
         };
-        let max_chunk = std::env::var("SIPHON_DECODER_PREFILL_CHUNK")
-            .or_else(|_| std::env::var("SIPHON_MG_PREFILL_CHUNK"))
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .map_or(default_chunk, |c| c.clamp(64, 4096));
+        let max_chunk = resolve_prefill_chunk(default_chunk, 64, true);
 
         let dflash = opts
             .dflash_dir
@@ -451,14 +280,9 @@ impl MetalDecoderBackend {
             MetalEmbedTable::GpuNvfp4(e) => e.byte_len(),
             MetalEmbedTable::Host(_) => 0,
         };
-        let total_weight_bytes = embed_gpu_bytes
-            + layers
-                .iter()
-                .map(GenericLayerWeights::byte_len)
-                .sum::<usize>()
-            + final_norm.byte_len()
-            + lm_head.byte_len()
-            + dflash.as_ref().map_or(0, Dflash2MetalState::total_bytes);
+        let total_weight_bytes =
+            decoder_weight_bytes(embed_gpu_bytes, &layers, &final_norm, &lm_head)
+                + dflash.as_ref().map_or(0, Dflash2MetalState::total_bytes);
 
         let logit_rows = MAX_DECODER_LOGIT_ROWS.min(max_chunk);
         let logits_bf16_bytes = if matches!(lm_head, LinearWeight::Bf16 { .. }) {
@@ -473,13 +297,16 @@ impl MetalDecoderBackend {
             )
         });
         let mlp_sep_bytes = if need_sep_mlp {
-            max_chunk * max_inter * 2
+            max_chunk * dims.max_inter * 2
         } else {
             16
         };
-        let part_slots = MG_MAX_ATTN_PART_SLOTS.max(max_chunk);
+        let part_slots = MAX_ATTN_PART_SLOTS.max(max_chunk);
         let (part_o_bytes, part_ml_bytes) = if include_splitk {
-            (part_slots * max_n_q * max_hd * 4, part_slots * max_n_q * 8)
+            (
+                part_slots * dims.max_n_q * dims.max_hd * 4,
+                part_slots * dims.max_n_q * 8,
+            )
         } else {
             (16, 16)
         };
@@ -510,15 +337,15 @@ impl MetalDecoderBackend {
             })?,
             residual: dev.alloc_buffer(max_chunk * h * 2)?,
             normed: dev.alloc_buffer(max_chunk * h * 2)?,
-            q_buf: dev.alloc_buffer(max_chunk * max_q_w * 2)?,
-            k_buf: dev.alloc_buffer(max_chunk * max_kv_w * 2)?,
-            v_buf: dev.alloc_buffer(max_chunk * max_kv_w * 2)?,
-            gate_buf: dev.alloc_buffer(max_chunk * max_q_w * 2)?,
-            attn_out: dev.alloc_buffer(max_chunk * max_q_w * 2)?,
+            q_buf: dev.alloc_buffer(max_chunk * dims.max_q_w * 2)?,
+            k_buf: dev.alloc_buffer(max_chunk * dims.max_kv_w * 2)?,
+            v_buf: dev.alloc_buffer(max_chunk * dims.max_kv_w * 2)?,
+            gate_buf: dev.alloc_buffer(max_chunk * dims.max_q_w * 2)?,
+            attn_out: dev.alloc_buffer(max_chunk * dims.max_q_w * 2)?,
             sub_out: dev.alloc_buffer(max_chunk * h * 2)?,
             mlp_gate_buf: dev.alloc_buffer(mlp_sep_bytes)?,
             mlp_up_buf: dev.alloc_buffer(mlp_sep_bytes)?,
-            mlp_act: dev.alloc_buffer(max_chunk * max_inter * 2)?,
+            mlp_act: dev.alloc_buffer(max_chunk * dims.max_inter * 2)?,
             part_o: dev.alloc_buffer(part_o_bytes)?,
             part_ml: dev.alloc_buffer(part_ml_bytes)?,
             logits_bf16: dev.alloc_buffer(logits_bf16_bytes)?,
@@ -535,10 +362,10 @@ impl MetalDecoderBackend {
             lm_head,
             total_weight_bytes,
             kv_mode: effective_kv_mode,
-            capacity: cap,
+            capacity: sizing.capacity,
             max_chunk,
-            swa_ring_cap,
-            swa_slot_bytes,
+            swa_ring_cap: sizing.swa_ring_cap,
+            swa_slot_bytes: sizing.swa_slot_bytes,
             kv_caches,
             dflash,
         })
@@ -702,10 +529,7 @@ impl MetalDecoderBackend {
                 v_u8,
                 v_sc,
             } => {
-                let eps = match g.qk_norm {
-                    QkNormSpec::Weightless { eps, .. } => eps,
-                    _ => self.spec.final_norm.eps,
-                };
+                let eps = g.weightless_eps(self.spec.final_norm.eps);
                 let (d_off, s_off) = (
                     (global_base * g.n_kv * 64) as u64,
                     (global_base * g.n_kv * 8) as u64,
@@ -1169,7 +993,7 @@ impl MetalDecoderBackend {
     fn forward_chunk_impl(
         &mut self,
         tokens: &[u32],
-        kv_mode: DecoderKvMode<'_>,
+        kv_mode: DecoderKvAddressing<'_>,
         compute_logits: bool,
         all_rows_logits: bool,
         run_argmax: bool,
@@ -1177,10 +1001,10 @@ impl MetalDecoderBackend {
         let n_toks = tokens.len();
         let h = self.spec.hidden;
         let vocab = self.spec.vocab;
-        let capture_taps =
-            self.dflash.is_some() && matches!(kv_mode, DecoderKvMode::SingleSlot { slot: 0, .. });
+        let capture_taps = self.dflash.is_some()
+            && matches!(kv_mode, DecoderKvAddressing::SingleSlot { slot: 0, .. });
 
-        if let DecoderKvMode::BatchedSlots {
+        if let DecoderKvAddressing::BatchedSlots {
             positions,
             global_bases,
             ..
@@ -1369,7 +1193,7 @@ impl MetalDecoderBackend {
                     None => active_cmd.insert(self.dev.begin_cmd()?),
                 };
                 match kv_mode {
-                    DecoderKvMode::SingleSlot {
+                    DecoderKvAddressing::SingleSlot {
                         slot,
                         pos0,
                         global_base,
@@ -1387,7 +1211,7 @@ impl MetalDecoderBackend {
                             g,
                         );
                     }
-                    DecoderKvMode::BatchedSlots {
+                    DecoderKvAddressing::BatchedSlots {
                         slots,
                         positions,
                         global_bases,
@@ -1411,7 +1235,7 @@ impl MetalDecoderBackend {
                 let mut slot_slices =
                     [(0usize, 0usize, 0usize, 0usize, 0usize); MAX_DECODER_LOGIT_ROWS];
                 let (n_slices, rows) = match kv_mode {
-                    DecoderKvMode::SingleSlot {
+                    DecoderKvAddressing::SingleSlot {
                         slot,
                         pos0,
                         global_base,
@@ -1420,7 +1244,7 @@ impl MetalDecoderBackend {
                         slot_slices[0] = (slot, pos0, global_base, global_limit, 0);
                         (1, n_toks)
                     }
-                    DecoderKvMode::BatchedSlots {
+                    DecoderKvAddressing::BatchedSlots {
                         slots,
                         positions,
                         global_bases,
@@ -1885,7 +1709,7 @@ const fn choose_attn_splits_metal(eff_kv_len: usize, n_toks: usize) -> u32 {
     if n_toks >= 32 || eff_kv_len <= 256 {
         return 1;
     }
-    let max_sp = (MG_MAX_ATTN_PART_SLOTS / n_toks) as u32;
+    let max_sp = (MAX_ATTN_PART_SLOTS / n_toks) as u32;
     let raw = if n_toks == 1 {
         if eff_kv_len <= 1024 {
             16
@@ -1929,7 +1753,7 @@ impl DecoderBackend for MetalDecoderBackend {
         MAX_GENERIC_METAL_BATCH
     }
 
-    fn kv_mode(&self) -> MuseGlimmerKvMode {
+    fn kv_mode(&self) -> DecoderKvMode {
         self.kv_mode
     }
 
@@ -2000,7 +1824,7 @@ impl DecoderBackend for MetalDecoderBackend {
     fn forward_chunk(
         &mut self,
         tokens: &[u32],
-        kv_mode: DecoderKvMode<'_>,
+        kv_mode: DecoderKvAddressing<'_>,
         compute_logits: bool,
         all_rows_logits: bool,
         run_argmax: bool,
@@ -2087,7 +1911,7 @@ mod tests {
     use std::path::PathBuf;
 
     use siphon::BatchModel as _;
-    use siphon_kernels::canonical_bundle_spec_for_generic_decoder;
+    use siphon_kernels::{CanonicalKvPrecision, canonical_bundle_spec_for_generic_decoder};
 
     use super::*;
     use crate::host_sampling::sample_logits_host;
@@ -2186,7 +2010,7 @@ mod tests {
             DecoderLoadOptions {
                 capacity: 4096,
                 max_batch: 2,
-                kv_mode: MuseGlimmerKvMode::Nvfp4,
+                kv_mode: DecoderKvMode::Nvfp4,
                 dflash_dir: None,
             },
         )?;

@@ -4,19 +4,24 @@
 
 use std::{
     fs::{self, File},
-    io::{BufReader, BufWriter, Read as _, Write as _},
+    io::{BufRead as _, BufReader, BufWriter, Read as _, Write as _},
     path::Path,
     time::Instant,
 };
 
 use anyhow::{Context as _, Result, bail, ensure};
-use siphon::{BatchModel, SamplingParams, muse_glimmer::format_single_turn_prompt, tekken::EOS_ID};
+use serde::{Deserialize, Serialize};
+use siphon::{
+    BatchModel, DecoderArchSpec, DecoderKvMode, Mistral5Config, SamplingParams, TekkenTokenizer,
+    tekken::EOS_ID,
+};
 use siphon_runtime::{
-    decoder_engine::{DecoderBackend, GenericDecoderEngine},
+    decoder_engine::{DecoderBackend, DecoderLoadOptions, GenericDecoderEngine},
     host_sampling::{sample_logits_host, sample_logits_sparse},
     mistral5_engine::{Mistral5Backend, Mistral5Engine},
 };
-use tokenizers::Tokenizer;
+
+use crate::serve::chat::{Ending, Vocab};
 
 use super::Args;
 
@@ -360,13 +365,10 @@ pub(super) fn run_mistral5_eval_ppl<M: Mistral5BenchModel>(
     Ok(())
 }
 
-/// Loads the Muse Glimmer Hugging Face tokenizer and resolves `--tokens-file`, `--tokens`, or
-/// `--prompt` into prompt token IDs.
-pub(super) fn load_muse_glimmer_prompt(args: &Args) -> Result<(Tokenizer, Vec<u32>)> {
-    let tok_path = args.model_dir.join("tokenizer.json");
-    let tok = Tokenizer::from_file(&tok_path)
-        .map_err(|e| anyhow::anyhow!("loading {}: {e}", tok_path.display()))?;
-
+/// Resolves `--tokens-file`, `--tokens`, or `--prompt` into prompt token IDs and stop IDs
+/// through Siphon's architecture-agnostic [`Vocab`] chat renderer.
+pub(super) fn resolve_generic_prompt(args: &Args) -> Result<(Option<Vocab>, Vec<u32>, Vec<u32>)> {
+    let vocab = Vocab::load(&args.model_dir).ok();
     let prompt_ids: Vec<u32> = if let Some(ref path) = args.tokens_file {
         parse_tokens_file(path)?
     } else if let Some(ref s) = args.tokens {
@@ -374,22 +376,406 @@ pub(super) fn load_muse_glimmer_prompt(args: &Args) -> Result<(Tokenizer, Vec<u3
             .filter(|x| !x.trim().is_empty())
             .map(|x| x.trim().parse::<u32>())
             .collect::<std::result::Result<Vec<_>, _>>()?
-    } else {
-        let prompt_text = args
+    } else if let Some(ref v) = vocab {
+        let user = args
             .prompt
             .as_deref()
-            .unwrap_or("Write a concise Python function to compute the nth Fibonacci number using matrix exponentiation.");
-        let formatted = format_single_turn_prompt(
-            args.system.as_deref(),
-            prompt_text,
-            Some(&args.reasoning_effort),
-        );
-        let enc = tok
-            .encode(formatted, false)
-            .map_err(|e| anyhow::anyhow!("encoding prompt: {e}"))?;
-        enc.get_ids().to_vec()
+            .unwrap_or("What is 2 + 2? Answer concisely.");
+        let mut msgs = Vec::new();
+        if let Some(sys) = args.system.as_deref() {
+            msgs.push(serde_json::json!({"role": "system", "content": sys}));
+        }
+        msgs.push(serde_json::json!({"role": "user", "content": user}));
+        let (effort, ending) = match args.reasoning_effort.as_str() {
+            "none" => (0.0, Ending::Answer),
+            "low" => (0.2, Ending::Generate),
+            "medium" => (0.7, Ending::Generate),
+            "xhigh" | "max" => (0.99, Ending::Generate),
+            _ => (0.9, Ending::Generate),
+        };
+        v.render_to(&msgs, &[], effort, &ending)
+            .map_err(|e| anyhow::anyhow!("rendering chat prompt: {e:?}"))?
+    } else {
+        vec![1, 2, 3, 4]
     };
-    Ok((tok, prompt_ids))
+    let stop_ids = vocab.as_ref().map_or_else(Vec::new, Vocab::stop_ids);
+    Ok((vocab, prompt_ids, stop_ids))
+}
+
+/// Resolves generic decoder load options (KV mode, batch size, capacity, and optional DFlash-2
+/// drafter) consistently across CUDA and Metal `siphon bench` runners.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+pub(super) fn resolve_generic_load_opts<'a>(
+    args: &'a Args,
+    spec: &DecoderArchSpec,
+    max_batch_limit: usize,
+) -> DecoderLoadOptions<'a> {
+    let is_mg = spec.arch_name == "muse_glimmer";
+    let kv_mode = if args.kv == "bf16" {
+        DecoderKvMode::Bf16
+    } else if args.kv == "nvfp4" || is_mg {
+        DecoderKvMode::Nvfp4
+    } else {
+        DecoderKvMode::Bf16
+    };
+    let max_batch = if args.check_batch_parity {
+        args.batch.clamp(2, max_batch_limit)
+    } else {
+        args.batch.clamp(1, max_batch_limit)
+    };
+    let dflash_dir = if max_batch > 1 {
+        None
+    } else {
+        args.dflash.as_deref()
+    };
+    let prompt_len_est = resolve_generic_prompt(args).map_or(256, |(_, ids, _)| ids.len());
+    let capacity = args
+        .capacity
+        .unwrap_or_else(|| ((prompt_len_est + args.steps + 64) * max_batch).max(4096));
+    DecoderLoadOptions {
+        capacity,
+        max_batch,
+        kv_mode,
+        dflash_dir,
+    }
+}
+
+#[derive(Deserialize)]
+struct BatchPromptRow {
+    id: serde_json::Value,
+    prompt: String,
+    #[serde(default)]
+    system: Option<String>,
+    #[serde(default)]
+    reasoning_effort: Option<String>,
+    #[serde(default)]
+    max_tokens: Option<usize>,
+}
+
+#[derive(Serialize)]
+struct BatchOutputRow {
+    id: serde_json::Value,
+    prompt_tokens: usize,
+    generated_tokens: usize,
+    prefill_ms: f64,
+    prefill_tok_s: f64,
+    decode_ms: f64,
+    decode_tok_s: f64,
+    stop_reason: String,
+    text: String,
+}
+
+/// Shared Mistral 5 benchmark, `--prompts-jsonl` batch evaluation, `--eval-ppl`, and MTP parity
+/// runner parameterized over any [`Mistral5Backend`] (CUDA or Metal).
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::too_many_lines,
+    reason = "complete backend-agnostic Mistral 5 single-prompt, JSONL batch, PPL, and MTP parity runner"
+)]
+pub(super) fn run_mistral5_bench<B: Mistral5Backend>(
+    args: &Args,
+    cfg: &Mistral5Config,
+    tok: &TekkenTokenizer,
+    mtp_enabled: bool,
+    load_model: impl FnOnce(usize) -> Result<Mistral5Engine<B>>,
+) -> Result<()> {
+    let default_effort = (!args.reasoning_effort.eq_ignore_ascii_case("none")
+        && !args.reasoning_effort.eq_ignore_ascii_case("off"))
+    .then_some(args.reasoning_effort.as_str());
+    let is_eval_ppl =
+        args.eval_ppl || args.save_ref_logprobs.is_some() || args.compare_ref_logprobs.is_some();
+
+    if let Some(batch_path) = &args.prompts_jsonl {
+        let file =
+            File::open(batch_path).with_context(|| format!("opening {}", batch_path.display()))?;
+        let mut rows = Vec::new();
+        for line in BufReader::new(file).lines() {
+            let line = line?;
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            rows.push(
+                serde_json::from_str::<BatchPromptRow>(trimmed)
+                    .with_context(|| format!("parsing JSONL row in {}", batch_path.display()))?,
+            );
+        }
+        let capacity = args.capacity.unwrap_or(8192).max(args.steps + 2048);
+        eprintln!("Model: {}", cfg.summary_line());
+        let mut model = load_model(capacity)?;
+        let mtp_draft_steps = if mtp_enabled && model.has_mtp() {
+            args.mtp_steps.unwrap_or_else(|| model.mtp_depth())
+        } else {
+            0
+        };
+        eprintln!(
+            "Device: {} | Dense: {:?} | KV: {:?} | MoE: {:?} | MTP: {} | Weights: {:.2} GiB | Batch: {} prompts | Capacity: {capacity}",
+            model.device_name(),
+            model.dense_precision(),
+            model.kv_precision(),
+            model.moe_precision(),
+            mtp_draft_steps,
+            model.weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
+            rows.len(),
+        );
+
+        let mut out_writer: Option<BufWriter<File>> = match &args.json_out {
+            Some(p) => Some(BufWriter::new(
+                File::create(p).with_context(|| format!("creating {}", p.display()))?,
+            )),
+            None => None,
+        };
+
+        for (idx, row) in rows.into_iter().enumerate() {
+            let eff = match row.reasoning_effort.as_deref() {
+                Some("none") => None,
+                Some(other) => Some(other),
+                None => default_effort,
+            };
+            let prompt_ids = tok.encode_chat(
+                row.system.as_deref().or(args.system.as_deref()),
+                &row.prompt,
+                eff,
+            );
+            let max_steps = row.max_tokens.unwrap_or(args.steps);
+            if is_eval_ppl {
+                return run_mistral5_eval_ppl(
+                    &mut model,
+                    &prompt_ids,
+                    args.save_ref_logprobs.as_deref(),
+                    args.compare_ref_logprobs.as_deref(),
+                );
+            }
+
+            let stats = run_mistral5_one(
+                &mut model,
+                &prompt_ids,
+                max_steps,
+                args.temp,
+                args.top_p,
+                args.min_p,
+                args.seed.wrapping_add(idx as u64),
+                mtp_draft_steps,
+            )?;
+            let gen_ids = stats.tokens;
+            let prefill_ms = stats.prefill_ms;
+            let decode_ms = stats.decode_ms;
+            let stop_reason = stats.stop_reason;
+            let decode_steps = gen_ids.len().saturating_sub(1);
+            let prefill_tok_s = if prefill_ms > 0.0 {
+                prompt_ids.len() as f64 / (prefill_ms / 1000.0)
+            } else {
+                0.0
+            };
+            let decode_tok_s = if decode_ms > 0.0 && decode_steps > 0 {
+                decode_steps as f64 / (decode_ms / 1000.0)
+            } else {
+                0.0
+            };
+            let text = tok.decode(&gen_ids, true);
+            let mtp_note = if stats.mtp_rounds > 0 {
+                let avg_tok = decode_steps as f64 / stats.mtp_rounds as f64;
+                let acc_pct = if stats.mtp_drafted > 0 {
+                    100.0 * stats.mtp_accepted as f64 / stats.mtp_drafted as f64
+                } else {
+                    0.0
+                };
+                format!(" mtp={avg_tok:.2}tok/rnd({acc_pct:.1}%)")
+            } else {
+                String::new()
+            };
+            eprintln!(
+                "[{:03}] id={} prompt={} gen={} ({stop_reason}) prefill={prefill_ms:.1}ms ({prefill_tok_s:.1} tok/s) decode={decode_tok_s:.2} tok/s{mtp_note}",
+                idx + 1,
+                row.id,
+                prompt_ids.len(),
+                gen_ids.len(),
+            );
+            let record = BatchOutputRow {
+                id: row.id,
+                prompt_tokens: prompt_ids.len(),
+                generated_tokens: gen_ids.len(),
+                prefill_ms,
+                prefill_tok_s,
+                decode_ms,
+                decode_tok_s,
+                stop_reason: stop_reason.to_owned(),
+                text,
+            };
+            let line = serde_json::to_string(&record)?;
+            if let Some(w) = out_writer.as_mut() {
+                writeln!(w, "{line}")?;
+                w.flush()?;
+            } else {
+                println!("{line}");
+            }
+        }
+        return Ok(());
+    }
+
+    let prompt_ids: Vec<u32> = if let Some(path) = &args.tokens_file {
+        parse_tokens_file(path)?
+    } else if let Some(raw) = &args.tokens {
+        raw.split(',')
+            .filter(|p| !p.is_empty())
+            .map(|p| {
+                p.parse::<u32>()
+                    .with_context(|| format!("parsing token {p:?}"))
+            })
+            .collect::<Result<_, _>>()?
+    } else {
+        let user_text = args
+            .prompt
+            .as_deref()
+            .unwrap_or("What is 2 + 2? Answer concisely.");
+        if is_eval_ppl && args.reasoning_effort == "none" && args.system.is_none() {
+            let mut ids = vec![1u32];
+            ids.extend(tok.encode_text(user_text));
+            ids
+        } else {
+            tok.encode_chat(args.system.as_deref(), user_text, default_effort)
+        }
+    };
+
+    let capacity = args
+        .capacity
+        .unwrap_or_else(|| (prompt_ids.len() + args.steps + 128).max(4096));
+    println!("Model: {}", cfg.summary_line());
+    let mut model = load_model(capacity)?;
+    let mtp_draft_steps = if mtp_enabled && model.has_mtp() {
+        args.mtp_steps.unwrap_or_else(|| model.mtp_depth())
+    } else {
+        0
+    };
+    println!(
+        "Device: {} | Dense: {:?} | KV: {:?} | MoE: {:?} | MTP: {} | Weights: {:.2} GiB | Prompt: {} tok | Steps: {} | Capacity: {capacity}",
+        model.device_name(),
+        model.dense_precision(),
+        model.kv_precision(),
+        model.moe_precision(),
+        mtp_draft_steps,
+        model.weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
+        prompt_ids.len(),
+        args.steps,
+    );
+
+    if is_eval_ppl {
+        return run_mistral5_eval_ppl(
+            &mut model,
+            &prompt_ids,
+            args.save_ref_logprobs.as_deref(),
+            args.compare_ref_logprobs.as_deref(),
+        );
+    }
+
+    let stats = run_mistral5_one(
+        &mut model,
+        &prompt_ids,
+        args.steps,
+        args.temp,
+        args.top_p,
+        args.min_p,
+        args.seed,
+        mtp_draft_steps,
+    )?;
+    let gen_ids = stats.tokens;
+    let prefill_ms = stats.prefill_ms;
+    let decode_ms = stats.decode_ms;
+    let stop_reason = stats.stop_reason;
+    let decode_steps = gen_ids.len().saturating_sub(1);
+    let prefill_tok_s = if prefill_ms > 0.0 {
+        prompt_ids.len() as f64 / (prefill_ms / 1000.0)
+    } else {
+        0.0
+    };
+    let decode_tok_s = if decode_ms > 0.0 && decode_steps > 0 {
+        decode_steps as f64 / (decode_ms / 1000.0)
+    } else {
+        0.0
+    };
+    let text = tok.decode(&gen_ids, true);
+
+    println!(
+        "Prefill: {} tokens in {prefill_ms:.2} ms ({prefill_tok_s:.1} tok/s)",
+        prompt_ids.len()
+    );
+    println!(
+        "Decode:  {decode_steps} tokens in {decode_ms:.2} ms ({decode_tok_s:.2} tok/s, stop={stop_reason})"
+    );
+    if stats.mtp_rounds > 0 {
+        let avg_tok = decode_steps as f64 / stats.mtp_rounds as f64;
+        let acc_pct = if stats.mtp_drafted > 0 {
+            100.0 * stats.mtp_accepted as f64 / stats.mtp_drafted as f64
+        } else {
+            0.0
+        };
+        println!(
+            "MTP:     rounds={} drafted={} accepted={} ({acc_pct:.1}%) avg_tok/round={avg_tok:.2}",
+            stats.mtp_rounds, stats.mtp_drafted, stats.mtp_accepted
+        );
+    }
+    if args.check_parity && mtp_draft_steps > 0 && args.temp <= 0.0 {
+        let plain = run_mistral5_one(
+            &mut model,
+            &prompt_ids,
+            args.steps,
+            0.0,
+            args.top_p,
+            args.min_p,
+            args.seed,
+            0,
+        )?;
+        let plain_dec = plain.tokens.len().saturating_sub(1);
+        let plain_tok_s = if plain.decode_ms > 0.0 && plain_dec > 0 {
+            plain_dec as f64 / (plain.decode_ms / 1000.0)
+        } else {
+            0.0
+        };
+        let speedup = if plain_tok_s > 0.0 {
+            decode_tok_s / plain_tok_s
+        } else {
+            0.0
+        };
+        if gen_ids == plain.tokens {
+            println!(
+                "Parity:  EXACT 100% BIT-IDENTICAL ({} tokens)! Plain={plain_tok_s:.2} tok/s vs MTP={decode_tok_s:.2} tok/s ({speedup:.2}x)",
+                gen_ids.len()
+            );
+        } else {
+            let first_diff = gen_ids.iter().zip(&plain.tokens).position(|(a, b)| a != b);
+            bail!(
+                "MTP greedy parity mismatch at index {first_diff:?} (mtp len={}, plain len={})",
+                gen_ids.len(),
+                plain.tokens.len()
+            );
+        }
+    }
+    println!(
+        "Generated IDs ({}): {:?}",
+        gen_ids.len(),
+        &gen_ids[..gen_ids.len().min(32)]
+    );
+    println!("--- Output ---\n{text}\n--------------");
+
+    if let Some(path) = &args.json_out {
+        let summary = serde_json::json!({
+            "model": cfg.summary_line(),
+            "device": model.device_name(),
+            "prompt_tokens": prompt_ids.len(),
+            "generated_tokens": gen_ids.len(),
+            "prefill_ms": prefill_ms,
+            "prefill_tok_s": prefill_tok_s,
+            "decode_ms": decode_ms,
+            "decode_tok_s": decode_tok_s,
+            "stop_reason": stop_reason,
+            "generated_ids": gen_ids,
+            "text": text,
+        });
+        fs::write(path, serde_json::to_string_pretty(&summary)?)
+            .with_context(|| format!("writing {}", path.display()))?;
+    }
+    Ok(())
 }
 
 /// Shared benchmark, batch-parity, `DFlash-2` parity, and teacher-forcing PPL runner for any
@@ -400,39 +786,7 @@ pub(super) fn run_generic_decoder_bench<B: DecoderBackend>(
     model: &mut GenericDecoderEngine<B>,
 ) -> Result<()> {
     let spec = model.arch_spec().clone();
-    let (mg_tok, vocab, prompt_ids, stop_ids) = if spec.arch_name == "muse_glimmer" {
-        let (tok, ids) = load_muse_glimmer_prompt(args)?;
-        let cfg = siphon::MuseGlimmerConfig::load(&args.model_dir)?;
-        (Some(tok), None, ids, cfg.stop_token_ids)
-    } else {
-        let vocab = crate::serve::chat::Vocab::load(&args.model_dir).ok();
-        let prompt_ids: Vec<u32> = if let Some(ref path) = args.tokens_file {
-            parse_tokens_file(path)?
-        } else if let Some(ref s) = args.tokens {
-            s.split(',')
-                .filter(|x| !x.trim().is_empty())
-                .map(|x| x.trim().parse::<u32>())
-                .collect::<std::result::Result<Vec<_>, _>>()?
-        } else if let Some(ref v) = vocab {
-            let user = args
-                .prompt
-                .as_deref()
-                .unwrap_or("What is 2 + 2? Answer concisely.");
-            let mut msgs = Vec::new();
-            if let Some(sys) = args.system.as_deref() {
-                msgs.push(serde_json::json!({"role": "system", "content": sys}));
-            }
-            msgs.push(serde_json::json!({"role": "user", "content": user}));
-            v.render(&msgs, &[], 0.0)
-                .map_err(|e| anyhow::anyhow!("rendering chat prompt: {e:?}"))?
-        } else {
-            vec![1, 2, 3, 4]
-        };
-        let stop_ids = vocab
-            .as_ref()
-            .map_or_else(Vec::new, crate::serve::chat::Vocab::stop_ids);
-        (None, vocab, prompt_ids, stop_ids)
-    };
+    let (vocab, prompt_ids, stop_ids) = resolve_generic_prompt(args)?;
     ensure!(!prompt_ids.is_empty(), "prompt cannot be empty");
 
     let batch = if args.check_batch_parity {
@@ -451,7 +805,6 @@ pub(super) fn run_generic_decoder_bench<B: DecoderBackend>(
     run_decoder_bench_core(
         args,
         &header,
-        mg_tok.as_ref(),
         vocab.as_ref(),
         &prompt_ids,
         &stop_ids,
@@ -470,8 +823,7 @@ pub(super) fn run_generic_decoder_bench<B: DecoderBackend>(
 fn run_decoder_bench_core<B: DecoderBackend>(
     args: &Args,
     model_header: &str,
-    mg_tok: Option<&Tokenizer>,
-    vocab: Option<&crate::serve::chat::Vocab>,
+    vocab: Option<&Vocab>,
     prompt_ids: &[u32],
     stop_ids: &[u32],
     capacity: usize,
@@ -618,11 +970,7 @@ fn run_decoder_bench_core<B: DecoderBackend>(
             agg_tps / b as f64,
             dec_s * 1000.0 / steps.saturating_sub(1).max(1) as f64,
         );
-        if let Some(tok) = mg_tok {
-            if let Ok(text) = tok.decode(&slot0_toks, true) {
-                println!("--- Slot 0 Output ---\n{text}");
-            }
-        } else if let Some(v) = vocab {
+        if let Some(v) = vocab {
             println!("--- Slot 0 Output ---\n{}", v.decode(&slot0_toks));
         }
         return Ok(());
@@ -774,11 +1122,7 @@ fn run_decoder_bench_core<B: DecoderBackend>(
             dec_toks as f64 / dec_dt.max(1e-9),
         );
     }
-    if let Some(tok) = mg_tok {
-        if let Ok(text) = tok.decode(&generated, false) {
-            println!("--- Output ---\n{text}\n--------------");
-        }
-    } else if let Some(v) = vocab {
+    if let Some(v) = vocab {
         println!("--- Output ---\n{}\n--------------", v.decode(&generated));
     }
     Ok(())

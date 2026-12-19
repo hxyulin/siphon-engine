@@ -6,7 +6,7 @@ use anyhow::Context as _;
 use serde::Deserialize;
 
 use crate::{
-    Mistral5Config, MuseGlimmerConfig, Qwen4Config, TextConfig,
+    DecoderArchSpec, Mistral5Config, MuseGlimmerConfig, Qwen4Config, TextConfig,
     models::transformer::TransformerConfig,
 };
 
@@ -33,6 +33,8 @@ pub enum ModelArch {
     Gemma,
     /// DeepSeek V2 / V3 / R1 MLA + MoE (`deepseek_v2` / `deepseek_v3`).
     DeepSeek,
+    /// NVIDIA Nemotron-H hybrid Mamba-2 + NoPE Attention + Relu2 MoE (`nemotron_h`).
+    NemotronH,
     /// Any other Hugging Face checkpoint architecture without a dedicated schema yet.
     Other,
 }
@@ -52,7 +54,27 @@ impl ModelArch {
             Self::MuseGlimmer => "muse_glimmer",
             Self::Gemma => "gemma",
             Self::DeepSeek => "deepseek",
+            Self::NemotronH => "nemotron_h",
             Self::Other => "generic",
+        }
+    }
+
+    /// Maps a normalized [`DecoderArchSpec::arch_name`] string back to [`ModelArch`].
+    #[must_use]
+    pub fn from_arch_name(name: &str) -> Self {
+        match name.to_ascii_lowercase().as_str() {
+            "inkling2" => Self::Inkling2,
+            "qwen4_moe" => Self::Qwen4Moe,
+            "mistral5" => Self::Mistral5,
+            "muse_glimmer" => Self::MuseGlimmer,
+            "nemotron_h" => Self::NemotronH,
+            "qwen3_moe" => Self::Qwen3Moe,
+            "qwen3" | "qwen2" => Self::Qwen3,
+            "llama" | "mllama" => Self::Llama,
+            "mistral" | "mixtral" => Self::Mistral,
+            s if s.starts_with("gemma") => Self::Gemma,
+            s if s.starts_with("deepseek") => Self::DeepSeek,
+            _ => Self::Other,
         }
     }
 
@@ -70,11 +92,15 @@ impl ModelArch {
             | Self::Mistral
             | Self::Gemma
             | Self::DeepSeek
+            | Self::NemotronH
             | Self::Other => None,
         }
     }
 
-    /// Static runtime capability matrix for this architecture.
+    /// Static runtime capability matrix for this architecture family.
+    ///
+    /// Prefer [`ModelConfig::capabilities`] or [`DecoderArchSpec::capabilities`] when a full
+    /// checkpoint config is available (e.g. to distinguish dense Mistral from Mixtral MoE).
     #[must_use]
     pub const fn capabilities(self) -> ModelCapabilities {
         match self {
@@ -136,7 +162,7 @@ impl ModelArch {
                 abliterate: false,
                 bundled_draft: false,
                 dflash2: true,
-                max_batch: 1,
+                max_batch: 16,
             },
             Self::Llama | Self::Qwen3 | Self::Mistral | Self::Gemma => ModelCapabilities {
                 serve_cuda: true,
@@ -151,9 +177,9 @@ impl ModelArch {
                 abliterate: false,
                 bundled_draft: false,
                 dflash2: false,
-                max_batch: 8,
+                max_batch: 16,
             },
-            Self::Qwen3Moe | Self::DeepSeek | Self::Other => ModelCapabilities {
+            Self::Qwen3Moe | Self::DeepSeek | Self::NemotronH | Self::Other => ModelCapabilities {
                 serve_cuda: false,
                 serve_metal: false,
                 serve_vulkan: false,
@@ -221,6 +247,8 @@ struct ArchProbe {
     architectures: Vec<String>,
     #[serde(default)]
     text_config: Option<TextConfigProbe>,
+    #[serde(default)]
+    hybrid_layer_pattern: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -252,28 +280,19 @@ pub fn detect_model_arch(model_dir: impl AsRef<Path>) -> anyhow::Result<ModelArc
 /// Returns an error if `text` is not valid JSON.
 pub fn detect_model_arch_str(text: &str) -> anyhow::Result<ModelArch> {
     let probe: ArchProbe = serde_json::from_str(text)?;
-    let top_type = probe.model_type.as_deref();
-    let nested_type = probe
+    let top = probe.model_type.as_deref();
+    let nested = probe
         .text_config
         .as_ref()
         .and_then(|t| t.model_type.as_deref());
+    let has_arch = |pfx: &str| probe.architectures.iter().any(|a| a.starts_with(pfx));
 
-    if top_type == Some("qwen4_moe")
-        || nested_type == Some("qwen4_moe_text")
-        || probe
-            .architectures
-            .iter()
-            .any(|a| a.starts_with("Qwen4Moe"))
-    {
+    if top == Some("qwen4_moe") || nested == Some("qwen4_moe_text") || has_arch("Qwen4Moe") {
         return Ok(ModelArch::Qwen4Moe);
     }
-
-    if top_type.is_some_and(|t| t.starts_with("inkling2"))
-        || nested_type.is_some_and(|t| t.starts_with("inkling2"))
-        || probe
-            .architectures
-            .iter()
-            .any(|a| a.starts_with("Inkling2"))
+    if top.is_some_and(|t| t.starts_with("inkling2"))
+        || nested.is_some_and(|t| t.starts_with("inkling2"))
+        || has_arch("Inkling2")
         || probe
             .text_config
             .as_ref()
@@ -281,70 +300,50 @@ pub fn detect_model_arch_str(text: &str) -> anyhow::Result<ModelArch> {
     {
         return Ok(ModelArch::Inkling2);
     }
-
-    if top_type == Some("muse_glimmer")
-        || nested_type == Some("muse_glimmer_text")
-        || probe
-            .architectures
-            .iter()
-            .any(|a| a.starts_with("MuseGlimmer"))
+    if top == Some("muse_glimmer") || nested == Some("muse_glimmer_text") || has_arch("MuseGlimmer")
     {
         return Ok(ModelArch::MuseGlimmer);
     }
-
-    if top_type == Some("qwen3_moe")
-        || nested_type == Some("qwen3_moe")
-        || probe
-            .architectures
-            .iter()
-            .any(|a| a.starts_with("Qwen3Moe"))
+    if top == Some("mistral5") || nested == Some("mistral5") || probe.hybrid_layer_pattern.is_some()
     {
+        return Ok(ModelArch::Mistral5);
+    }
+    if top == Some("nemotron_h") || nested == Some("nemotron_h") || has_arch("NemotronH") {
+        return Ok(ModelArch::NemotronH);
+    }
+    if top == Some("qwen3_moe") || nested == Some("qwen3_moe") || has_arch("Qwen3Moe") {
         return Ok(ModelArch::Qwen3Moe);
     }
-
-    if matches!(top_type, Some("qwen3" | "qwen2"))
-        || matches!(nested_type, Some("qwen3" | "qwen2"))
-        || probe
-            .architectures
-            .iter()
-            .any(|a| a.starts_with("Qwen3For") || a.starts_with("Qwen2For"))
+    if matches!(top, Some("qwen3" | "qwen2"))
+        || matches!(nested, Some("qwen3" | "qwen2"))
+        || has_arch("Qwen3For")
+        || has_arch("Qwen2For")
     {
         return Ok(ModelArch::Qwen3);
     }
-
-    if matches!(top_type, Some("llama" | "mllama"))
-        || matches!(nested_type, Some("llama" | "mllama"))
-        || probe
-            .architectures
-            .iter()
-            .any(|a| a.starts_with("LlamaFor") || a.starts_with("MllamaFor"))
+    if matches!(top, Some("llama" | "mllama"))
+        || matches!(nested, Some("llama" | "mllama"))
+        || has_arch("LlamaFor")
+        || has_arch("MllamaFor")
     {
         return Ok(ModelArch::Llama);
     }
-
-    if matches!(top_type, Some("mistral" | "mixtral"))
-        || matches!(nested_type, Some("mistral" | "mixtral"))
-        || probe
-            .architectures
-            .iter()
-            .any(|a| a.starts_with("MistralFor") || a.starts_with("MixtralFor"))
+    if matches!(top, Some("mistral" | "mixtral"))
+        || matches!(nested, Some("mistral" | "mixtral"))
+        || has_arch("MistralFor")
+        || has_arch("MixtralFor")
     {
         return Ok(ModelArch::Mistral);
     }
-
-    if top_type.is_some_and(|t| t.starts_with("gemma"))
-        || nested_type.is_some_and(|t| t.starts_with("gemma"))
-        || probe.architectures.iter().any(|a| a.starts_with("Gemma"))
+    if top.is_some_and(|t| t.starts_with("gemma"))
+        || nested.is_some_and(|t| t.starts_with("gemma"))
+        || has_arch("Gemma")
     {
         return Ok(ModelArch::Gemma);
     }
-
-    if top_type.is_some_and(|t| t.starts_with("deepseek"))
-        || nested_type.is_some_and(|t| t.starts_with("deepseek"))
-        || probe
-            .architectures
-            .iter()
-            .any(|a| a.starts_with("Deepseek"))
+    if top.is_some_and(|t| t.starts_with("deepseek"))
+        || nested.is_some_and(|t| t.starts_with("deepseek"))
+        || has_arch("Deepseek")
     {
         return Ok(ModelArch::DeepSeek);
     }
@@ -482,6 +481,8 @@ pub enum ModelConfig {
     Mistral5(Box<Mistral5Config>),
     /// Meta Muse Glimmer 1.5 (`muse_glimmer`).
     MuseGlimmer(Box<MuseGlimmerConfig>),
+    /// NVIDIA Nemotron-H hybrid Mamba-2 + NoPE Attention + Relu2 MoE (`nemotron_h`).
+    NemotronH(Box<DecoderArchSpec>),
     /// Standard decoder-only GQA dense or MoE transformer (`Llama`, `Qwen3`, `Qwen3Moe`).
     Transformer(ModelArch, Box<TransformerConfig>),
     /// Generic Hugging Face checkpoint metadata.
@@ -549,6 +550,10 @@ impl ModelConfig {
                 let cfg = MuseGlimmerConfig::from_json_str(text)?;
                 Ok(Self::MuseGlimmer(Box::new(cfg)))
             }
+            ModelArch::NemotronH => {
+                let spec = DecoderArchSpec::from_hf_config_str(text)?;
+                Ok(Self::NemotronH(Box::new(spec)))
+            }
             ModelArch::DeepSeek | ModelArch::Other => {
                 Ok(Self::Other(Box::new(GenericConfig::from_json_str(text)?)))
             }
@@ -563,6 +568,7 @@ impl ModelConfig {
             Self::Qwen4Moe(_) => ModelArch::Qwen4Moe,
             Self::Mistral5(_) => ModelArch::Mistral5,
             Self::MuseGlimmer(_) => ModelArch::MuseGlimmer,
+            Self::NemotronH(_) => ModelArch::NemotronH,
             Self::Transformer(arch, _) => *arch,
             Self::Other(g) => {
                 if g.model_type
@@ -578,10 +584,12 @@ impl ModelConfig {
         }
     }
 
-    /// Runtime capabilities of this architecture.
+    /// Runtime capabilities derived from [`DecoderArchSpec`] (single source of truth),
+    /// falling back to [`ModelArch::capabilities`] for unrecognized checkpoints.
     #[must_use]
     pub fn capabilities(&self) -> ModelCapabilities {
-        self.arch().capabilities()
+        DecoderArchSpec::from_model_config(self)
+            .map_or_else(|_| self.arch().capabilities(), |s| s.capabilities())
     }
 
     /// Default API model name when the user did not override `--name`.
@@ -605,6 +613,7 @@ impl ModelConfig {
                     t.model_type.clone()
                 }
             }
+            Self::NemotronH(spec) => spec.arch_name.clone(),
             Self::Other(g) => g
                 .model_type
                 .clone()
@@ -623,6 +632,7 @@ impl ModelConfig {
             Self::Qwen4Moe(c) => Some(c.hidden_size),
             Self::Mistral5(c) => Some(c.dim),
             Self::MuseGlimmer(c) => Some(c.hidden_size),
+            Self::NemotronH(c) => Some(c.hidden),
             Self::Transformer(_, c) => Some(c.hidden_size),
             Self::Other(c) => c.hidden_size,
         }
@@ -636,6 +646,7 @@ impl ModelConfig {
             Self::Qwen4Moe(c) => Some(c.num_hidden_layers),
             Self::Mistral5(c) => Some(c.n_layers),
             Self::MuseGlimmer(c) => Some(c.num_hidden_layers),
+            Self::NemotronH(c) => Some(c.layers.len()),
             Self::Transformer(_, c) => Some(c.num_hidden_layers),
             Self::Other(c) => c.num_hidden_layers,
         }
@@ -649,6 +660,7 @@ impl ModelConfig {
             Self::Qwen4Moe(c) => Some(c.vocab_size),
             Self::Mistral5(c) => Some(c.vocab_size),
             Self::MuseGlimmer(c) => Some(c.vocab_size),
+            Self::NemotronH(c) => Some(c.vocab),
             Self::Transformer(_, c) => Some(c.vocab_size),
             Self::Other(c) => c.vocab_size,
         }
@@ -662,6 +674,7 @@ impl ModelConfig {
             Self::Qwen4Moe(c) => Some(c.max_position_embeddings),
             Self::Mistral5(c) => Some(c.max_position_embeddings),
             Self::MuseGlimmer(c) => Some(c.max_position_embeddings),
+            Self::NemotronH(c) => Some(c.max_position_embeddings),
             Self::Transformer(_, c) => Some(c.max_position_embeddings),
             Self::Other(c) => c.max_position_embeddings,
         }
@@ -695,6 +708,7 @@ impl ModelConfig {
             ),
             Self::Mistral5(c) => c.summary_line(),
             Self::MuseGlimmer(c) => c.summary_line(),
+            Self::NemotronH(c) => c.summary_line(),
             Self::Transformer(arch, c) => c.summary_line(*arch),
             Self::Other(c) => {
                 let mut parts = Vec::new();
@@ -837,5 +851,56 @@ mod tests {
         };
         // 48 layers * 2 (K+V) * 4 kv_heads * 128 head_dim * 1 byte (FP8) = 49,152 B/pos.
         assert_eq!(t.kv_bytes_per_pos(1), 49_152);
+    }
+
+    #[test]
+    fn detects_nemotron_h_and_uses_arch_spec_capabilities() {
+        let nh_json = r#"{
+            "model_type": "nemotron_h",
+            "architectures": ["NemotronHForCausalLM"],
+            "hidden_size": 2688,
+            "num_hidden_layers": 3,
+            "vocab_size": 131072,
+            "max_position_embeddings": 262144,
+            "hybrid_override_pattern": "ME*",
+            "num_attention_heads": 32,
+            "num_key_value_heads": 2,
+            "head_dim": 128,
+            "mamba_num_heads": 64,
+            "mamba_head_dim": 64,
+            "ssm_state_size": 128,
+            "n_groups": 8,
+            "n_routed_experts": 128,
+            "num_experts_per_tok": 6,
+            "moe_intermediate_size": 1856
+        }"#;
+        assert_eq!(
+            detect_model_arch_str(nh_json).unwrap(),
+            ModelArch::NemotronH
+        );
+        let cfg = ModelConfig::from_json_str(nh_json).unwrap();
+        assert_eq!(cfg.arch(), ModelArch::NemotronH);
+        assert_eq!(cfg.hidden_size(), Some(2688));
+        assert_eq!(cfg.num_hidden_layers(), Some(3));
+        assert_eq!(cfg.vocab_size(), Some(131_072));
+        assert!(!cfg.capabilities().serve_cuda);
+        assert!(cfg.summary_line().contains("arch nemotron_h"));
+
+        // Mixtral MoE reports serve_cuda=false via DecoderArchSpec::capabilities
+        // even though ModelArch::Mistral covers both dense Mistral and Mixtral.
+        let mixtral = r#"{
+            "model_type": "mixtral",
+            "hidden_size": 4096,
+            "num_hidden_layers": 32,
+            "num_attention_heads": 32,
+            "num_key_value_heads": 8,
+            "intermediate_size": 14336,
+            "num_local_experts": 8,
+            "num_experts_per_tok": 2,
+            "vocab_size": 32000
+        }"#;
+        let mx_cfg = ModelConfig::from_json_str(mixtral).unwrap();
+        assert_eq!(mx_cfg.arch(), ModelArch::Mistral);
+        assert!(!mx_cfg.capabilities().serve_cuda);
     }
 }

@@ -2,16 +2,16 @@
 
 use std::{fs, time::Instant};
 
-use anyhow::{Context as _, Result, bail, ensure};
+use anyhow::{Context as _, Result, ensure};
 use siphon::{
-    Checkpoint, Mistral5Config, MuseGlimmerKvMode, Qwen4Config, TekkenTokenizer,
+    Checkpoint, Mistral5Config, Qwen4Config, TekkenTokenizer,
     models::qwen4::{
         Qwen4CapacityPlan, Qwen4PlanInputs, Qwen4PooledPlan, available_host_ram_bytes,
     },
 };
 use siphon_runtime::{
     Gpu,
-    decoder_engine::{DecoderLoadOptions, GenericCudaDecoderModel},
+    decoder_engine::GenericCudaDecoderModel,
     mistral5::{
         DEFAULT_PREFILL_CHUNK as M5_DEFAULT_PREFILL_CHUNK, Mistral5CudaModel,
         Mistral5DensePrecision, Mistral5KvPrecision, Mistral5MoePrecision,
@@ -31,16 +31,10 @@ use crate::serve::engine::{ArchDispatch, ModelRegistry};
 use super::{
     Args,
     common::{
-        load_muse_glimmer_prompt, parse_tokens_file, run_generic_decoder_bench,
-        run_mistral5_eval_ppl, run_mistral5_one,
+        parse_tokens_file, resolve_generic_load_opts, run_generic_decoder_bench, run_mistral5_bench,
     },
 };
 
-#[expect(
-    clippy::cast_precision_loss,
-    clippy::too_many_lines,
-    reason = "standalone CUDA Mistral 5 benchmark & MTP parity entrypoint"
-)]
 fn run_mistral5_cuda(args: &Args) -> anyhow::Result<()> {
     let cfg = Mistral5Config::load(&args.model_dir)?;
     let tok = TekkenTokenizer::load(&args.model_dir)?;
@@ -62,180 +56,22 @@ fn run_mistral5_cuda(args: &Args) -> anyhow::Result<()> {
     };
     let moe_precision = Mistral5MoePrecision::from_cli_str(&args.experts);
 
-    let is_eval_ppl =
-        args.eval_ppl || args.save_ref_logprobs.is_some() || args.compare_ref_logprobs.is_some();
-    let prompt_ids: Vec<u32> = if let Some(path) = &args.tokens_file {
-        parse_tokens_file(path)?
-    } else if let Some(raw) = &args.tokens {
-        raw.split(',')
-            .filter(|p| !p.is_empty())
-            .map(|p| {
-                p.parse::<u32>()
-                    .with_context(|| format!("parsing token {p:?}"))
-            })
-            .collect::<anyhow::Result<Vec<_>>>()?
-    } else {
-        let prompt_text = args
-            .prompt
-            .as_deref()
-            .unwrap_or("What is 2 + 2? Answer concisely.");
-        if is_eval_ppl && args.reasoning_effort == "none" && args.system.is_none() {
-            let mut ids = vec![1u32];
-            ids.extend(tok.encode_text(prompt_text));
-            ids
+    run_mistral5_bench(args, &cfg, &tok, !args.no_mtp, |capacity| {
+        let max_chunk = if capacity >= 131_072 {
+            64
         } else {
-            let effort = (!args.reasoning_effort.eq_ignore_ascii_case("none")
-                && !args.reasoning_effort.eq_ignore_ascii_case("off"))
-            .then_some(args.reasoning_effort.as_str());
-            tok.encode_chat(args.system.as_deref(), prompt_text, effort)
-        }
-    };
-
-    let capacity = args
-        .capacity
-        .unwrap_or(8192)
-        .max(prompt_ids.len() + args.steps + 16)
-        .max(1024);
-    let max_chunk = if capacity >= 131_072 {
-        64
-    } else {
-        M5_DEFAULT_PREFILL_CHUNK.min(capacity)
-    };
-    let mut model = Mistral5CudaModel::load_with_options(
-        0,
-        &args.model_dir,
-        capacity,
-        max_chunk,
-        precision,
-        kv_precision,
-        moe_precision,
-    )?;
-    let mtp_draft_steps = if model.has_mtp() && !args.no_mtp {
-        args.mtp_steps.unwrap_or_else(|| model.mtp_depth())
-    } else {
-        0
-    };
-    println!(
-        "Mistral 5 CUDA: {} | {} | dense={:?} | kv={:?} | moe={:?} | mtp_k={} | weights={:.2} GiB | prompt={} tok | steps={}",
-        cfg.summary_line(),
-        model.device_name(),
-        model.dense_precision(),
-        model.kv_precision(),
-        model.moe_precision(),
-        mtp_draft_steps,
-        model.weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
-        prompt_ids.len(),
-        args.steps,
-    );
-
-    if is_eval_ppl {
-        return run_mistral5_eval_ppl(
-            &mut model,
-            &prompt_ids,
-            args.save_ref_logprobs.as_deref(),
-            args.compare_ref_logprobs.as_deref(),
-        );
-    }
-
-    let stats = run_mistral5_one(
-        &mut model,
-        &prompt_ids,
-        args.steps,
-        args.temp,
-        args.top_p,
-        args.min_p,
-        args.seed,
-        mtp_draft_steps,
-    )?;
-    let gen_ids = stats.tokens;
-    let decode_steps = gen_ids.len().saturating_sub(1);
-    let prefill_tok_s = if stats.prefill_ms > 0.0 {
-        prompt_ids.len() as f64 / (stats.prefill_ms / 1000.0)
-    } else {
-        0.0
-    };
-    let decode_tok_s = if stats.decode_ms > 0.0 && decode_steps > 0 {
-        decode_steps as f64 / (stats.decode_ms / 1000.0)
-    } else {
-        0.0
-    };
-    let text = tok.decode(&gen_ids, true);
-
-    println!(
-        "Prefill: {} tokens in {:.2} ms ({prefill_tok_s:.1} tok/s)",
-        prompt_ids.len(),
-        stats.prefill_ms
-    );
-    println!(
-        "Decode:  {decode_steps} tokens in {:.2} ms ({decode_tok_s:.2} tok/s, stop={})",
-        stats.decode_ms, stats.stop_reason
-    );
-    if stats.mtp_rounds > 0 {
-        let avg_tok = decode_steps as f64 / stats.mtp_rounds as f64;
-        let acc_pct = if stats.mtp_drafted > 0 {
-            100.0 * stats.mtp_accepted as f64 / stats.mtp_drafted as f64
-        } else {
-            0.0
+            M5_DEFAULT_PREFILL_CHUNK.min(capacity)
         };
-        println!(
-            "MTP:     rounds={} drafted={} accepted={} ({acc_pct:.1}%) avg_tok/round={avg_tok:.2}",
-            stats.mtp_rounds, stats.mtp_drafted, stats.mtp_accepted
-        );
-    }
-    if args.check_parity && mtp_draft_steps > 0 && args.temp <= 0.0 {
-        let plain = run_mistral5_one(
-            &mut model,
-            &prompt_ids,
-            args.steps,
-            0.0,
-            args.top_p,
-            args.min_p,
-            args.seed,
+        Mistral5CudaModel::load_with_options(
             0,
-        )?;
-        let plain_dec = plain.tokens.len().saturating_sub(1);
-        let plain_tok_s = if plain.decode_ms > 0.0 && plain_dec > 0 {
-            plain_dec as f64 / (plain.decode_ms / 1000.0)
-        } else {
-            0.0
-        };
-        let speedup = if plain_tok_s > 0.0 {
-            decode_tok_s / plain_tok_s
-        } else {
-            0.0
-        };
-        if gen_ids == plain.tokens {
-            println!(
-                "Parity:  EXACT 100% BIT-IDENTICAL ({} tokens)! Plain={plain_tok_s:.2} tok/s vs MTP={decode_tok_s:.2} tok/s ({speedup:.2}x)",
-                gen_ids.len()
-            );
-        } else {
-            bail!(
-                "MTP parity mismatch! mtp={:?} vs plain={:?}",
-                &gen_ids[..gen_ids.len().min(32)],
-                &plain.tokens[..plain.tokens.len().min(32)]
-            );
-        }
-    }
-    println!("--- Output ---\n{text}\n--------------");
-    if let Some(path) = &args.json_out {
-        let summary = serde_json::json!({
-            "model": cfg.summary_line(),
-            "device": model.device_name(),
-            "prompt_tokens": prompt_ids.len(),
-            "generated_tokens": gen_ids.len(),
-            "prefill_ms": stats.prefill_ms,
-            "prefill_tok_s": prefill_tok_s,
-            "decode_ms": stats.decode_ms,
-            "decode_tok_s": decode_tok_s,
-            "stop_reason": stats.stop_reason,
-            "generated_ids": gen_ids,
-            "text": text,
-        });
-        fs::write(path, serde_json::to_string_pretty(&summary)?)
-            .with_context(|| format!("writing {}", path.display()))?;
-    }
-    Ok(())
+            &args.model_dir,
+            capacity,
+            max_chunk,
+            precision,
+            kv_precision,
+            moe_precision,
+        )
+    })
 }
 
 #[expect(
@@ -247,38 +83,8 @@ pub(super) fn run(args: Args) -> anyhow::Result<()> {
     match ModelRegistry::resolve_dir(&args.model_dir) {
         Ok(ArchDispatch::Mistral5) => return run_mistral5_cuda(&args),
         Ok(ArchDispatch::GenericDecoder(spec)) => {
-            let is_mg = spec.arch_name == "muse_glimmer";
-            let kv_mode = if args.kv == "bf16" {
-                MuseGlimmerKvMode::Bf16
-            } else if args.kv == "nvfp4" || is_mg {
-                MuseGlimmerKvMode::Nvfp4
-            } else {
-                MuseGlimmerKvMode::Bf16
-            };
-            let batch = if args.check_batch_parity {
-                args.batch.clamp(2, 16)
-            } else {
-                args.batch.clamp(1, 16)
-            };
-            let prompt_len_est = if is_mg {
-                load_muse_glimmer_prompt(&args).map_or(256, |(_, ids)| ids.len())
-            } else if let Some(ref p) = args.tokens_file {
-                parse_tokens_file(p).map_or(256, |ids| ids.len())
-            } else {
-                256
-            };
-            let capacity = args
-                .capacity
-                .unwrap_or_else(|| ((prompt_len_est + args.steps + 64) * batch).max(4096));
-            let mut model = GenericCudaDecoderModel::load_with_options(
-                &args.model_dir,
-                DecoderLoadOptions {
-                    capacity,
-                    max_batch: batch,
-                    kv_mode,
-                    dflash_dir: args.dflash.as_deref(),
-                },
-            )?;
+            let load_opts = resolve_generic_load_opts(&args, &spec, 16);
+            let mut model = GenericCudaDecoderModel::load_with_options(&args.model_dir, load_opts)?;
             return run_generic_decoder_bench(&args, &mut model);
         }
         _ => {}
