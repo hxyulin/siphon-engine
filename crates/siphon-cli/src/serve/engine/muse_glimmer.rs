@@ -1,12 +1,14 @@
-//! Cross-backend Muse Glimmer 1.5 (`30B` dense 3:1 SWA-2048 / global NoPE) engine adapter for
+//! NVIDIA CUDA Muse Glimmer 1.5 (`30B` dense 3:1 SWA-2048 / global NoPE) engine adapter for
 //! `siphon serve`.
 //!
-//! Plugs both [`siphon_runtime::muse_glimmer::MuseGlimmerCudaModel`] (Linux/Windows CUDA) and
-//! [`siphon_runtime::metal::MuseGlimmerMetalModel`] (macOS Metal) directly into Siphon's
-//! continuous-batching scheduler ([`super::batch::start_continuous_batch_with_hook`]) to get
-//! multi-stream dense batching, automatic solo `DFlash-2` speculative decoding, multi-savepoint
-//! host-RAM prefix caching, shared dynamic global NVFP4 KV pooling, vision (`--vision`),
-//! client disconnect cancellation, and graceful drain.
+//! Plugs [`siphon_runtime::muse_glimmer::MuseGlimmerCudaModel`] (Linux/Windows CUDA) directly
+//! into Siphon's continuous-batching scheduler ([`super::batch::start_continuous_batch_with_hook`])
+//! to get multi-stream dense batching, automatic solo `DFlash-2` speculative decoding,
+//! multi-savepoint host-RAM prefix caching, shared dynamic global NVFP4 KV pooling, vision
+//! (`--vision`), client disconnect cancellation, and graceful drain.
+//!
+//! On macOS Metal, Muse Glimmer 1.5 is served directly via
+//! `siphon_runtime::decoder_engine::GenericMetalDecoderModel` in [`super::registry`].
 
 use std::path::Path;
 
@@ -111,61 +113,3 @@ mod cuda_impl {
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub(super) use cuda_impl::start;
-
-#[cfg(target_os = "macos")]
-mod metal_impl {
-    use siphon_runtime::metal::MuseGlimmerMetalModel;
-
-    use super::*;
-
-    /// Loads a Muse Glimmer 1.5 checkpoint on Apple Silicon Metal and spawns the
-    /// continuous-batching serving worker thread.
-    pub(in crate::serve::engine) fn start_metal(
-        options: &Options,
-        stop: Vec<u32>,
-    ) -> anyhow::Result<Engine> {
-        let queue_len = options.queue.max(1);
-        let greedy = options.greedy;
-        let opts = options.clone();
-
-        start_continuous_batch_with_hook(
-            "siphon-muse-glimmer-metal",
-            queue_len,
-            greedy,
-            stop,
-            None,
-            move || load_metal(&opts),
-            |_, _| {},
-        )
-    }
-
-    fn load_metal(options: &Options) -> anyhow::Result<(MuseGlimmerMetalModel, usize, usize)> {
-        let capacity = options.capacity.unwrap_or(32_768).max(4096);
-        let streams = options.streams.clamp(1, 8);
-        let (kv_mode, dflash_dir, dflash_desc) = resolve_kv_and_dflash(options);
-
-        let model = MuseGlimmerMetalModel::new_batched(
-            &options.model_dir,
-            dflash_dir,
-            kv_mode,
-            capacity,
-            streams,
-        )
-        .context("loading Muse Glimmer 1.5 Metal model")?;
-        #[expect(clippy::cast_precision_loss, reason = "display GiB")]
-        let gib = model.total_weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0);
-        log!(
-            "Muse Glimmer 1.5 Metal engine ready: {} | kv={:?} | dflash2={} | streams={} | weights={gib:.2} GiB | context={capacity}",
-            model.device_name(),
-            model.kv_mode(),
-            dflash_desc,
-            model.max_batch(),
-        );
-        let max_batch = model.max_batch();
-        let cap = model.capacity();
-        Ok((model, cap, max_batch))
-    }
-}
-
-#[cfg(target_os = "macos")]
-pub(super) use metal_impl::start_metal;

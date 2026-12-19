@@ -9,10 +9,10 @@ use anyhow::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
 use siphon::{Mistral5Config, MuseGlimmerKvMode, TekkenTokenizer};
 use siphon_runtime::{
-    decoder_engine::GenericMetalDecoderModel,
+    decoder_engine::{DecoderLoadOptions, GenericMetalDecoderModel},
     metal::{
         Mistral5DensePrecision, Mistral5KvPrecision, Mistral5MetalModel, Mistral5MoePrecision,
-        MuseGlimmerMetalModel, mistral5::DEFAULT_PREFILL_CHUNK,
+        mistral5::DEFAULT_PREFILL_CHUNK,
     },
 };
 
@@ -22,7 +22,7 @@ use super::{
     Args,
     common::{
         load_muse_glimmer_prompt, parse_tokens_file, run_generic_decoder_bench,
-        run_mistral5_eval_ppl, run_mistral5_one, run_muse_glimmer_bench,
+        run_mistral5_eval_ppl, run_mistral5_one,
     },
 };
 
@@ -58,11 +58,44 @@ struct BatchOutputRow {
 )]
 pub(super) fn run(args: &Args) -> Result<()> {
     match ModelRegistry::resolve_dir(&args.model_dir) {
-        Ok(ArchDispatch::MuseGlimmer) => return run_muse_glimmer(args),
-        Ok(ArchDispatch::GenericDecoder(_)) => {
-            let batch = args.batch.clamp(1, 8);
-            let capacity = args.capacity.unwrap_or(4096);
-            let mut model = GenericMetalDecoderModel::load(&args.model_dir, capacity, batch)?;
+        Ok(dispatch @ (ArchDispatch::MuseGlimmer | ArchDispatch::GenericDecoder(_))) => {
+            let is_mg = matches!(dispatch, ArchDispatch::MuseGlimmer);
+            let kv_mode = if args.kv == "bf16" {
+                MuseGlimmerKvMode::Bf16
+            } else if args.kv == "nvfp4" || is_mg {
+                MuseGlimmerKvMode::Nvfp4
+            } else {
+                MuseGlimmerKvMode::Bf16
+            };
+            let batch = if args.check_batch_parity {
+                args.batch.clamp(2, 8)
+            } else {
+                args.batch.clamp(1, 8)
+            };
+            let dflash_dir = if batch > 1 {
+                None
+            } else {
+                args.dflash.as_deref()
+            };
+            let prompt_len_est = if is_mg {
+                load_muse_glimmer_prompt(args).map_or(256, |(_, ids)| ids.len())
+            } else if let Some(ref p) = args.tokens_file {
+                parse_tokens_file(p).map_or(256, |ids| ids.len())
+            } else {
+                256
+            };
+            let capacity = args
+                .capacity
+                .unwrap_or_else(|| ((prompt_len_est + args.steps + 64) * batch).max(4096));
+            let mut model = GenericMetalDecoderModel::load_with_options(
+                &args.model_dir,
+                DecoderLoadOptions {
+                    capacity,
+                    max_batch: batch,
+                    kv_mode,
+                    dflash_dir,
+                },
+            )?;
             return run_generic_decoder_bench(args, &mut model);
         }
         Ok(ArchDispatch::Mistral5) => {}
@@ -415,34 +448,4 @@ pub(super) fn run(args: &Args) -> Result<()> {
             .with_context(|| format!("writing {}", path.display()))?;
     }
     Ok(())
-}
-
-fn run_muse_glimmer(args: &Args) -> Result<()> {
-    let (tok, prompt_ids) = load_muse_glimmer_prompt(args)?;
-    let kv_mode = if args.kv == "bf16" {
-        MuseGlimmerKvMode::Bf16
-    } else {
-        MuseGlimmerKvMode::Nvfp4
-    };
-    let batch = if args.check_batch_parity {
-        args.batch.clamp(2, 8)
-    } else {
-        args.batch.clamp(1, 8)
-    };
-    let capacity = args
-        .capacity
-        .unwrap_or_else(|| ((prompt_ids.len() + args.steps + 64) * batch).max(4096));
-
-    let mut model = MuseGlimmerMetalModel::new_batched(
-        &args.model_dir,
-        if batch > 1 {
-            None
-        } else {
-            args.dflash.as_deref()
-        },
-        kv_mode,
-        capacity,
-        batch,
-    )?;
-    run_muse_glimmer_bench(args, &tok, &prompt_ids, capacity, batch, &mut model)
 }

@@ -1,17 +1,21 @@
 //! Shared canonical `laminar_*` Apple Silicon Metal dispatch helpers, pipeline subsets, and
-//! `#[repr(C)]` parameter ABI structs shared across `metal::muse_glimmer` and
-//! `decoder_engine::metal`.
+//! `#[repr(C)]` parameter ABI structs used by `decoder_engine::metal` and
+//! `decoder_engine::dflash_metal`.
 
 use anyhow::Result;
 
 use super::device::{MetalBuffer, MetalCmdEncoder, MetalDevice, MetalLibrary, MetalPipeline};
 use crate::linear_weights::Nvfp4Linear;
 
-/// Canonical `W4A16_NVFP4` linear, fused gate+up+SwiGLU, and LM-head Metal compute pipelines.
+/// Canonical `W4A16_NVFP4` linear, fused QKVG, fused gate+up+SwiGLU, and LM-head Metal
+/// compute pipelines.
 pub(crate) struct Nvfp4LinearPipelines {
     pub(crate) gemv_nvfp4: MetalPipeline,
     pub(crate) gemm_nvfp4: MetalPipeline,
     pub(crate) gemm_nvfp4_prefill: MetalPipeline,
+    pub(crate) gemv_nvfp4_qkvg: MetalPipeline,
+    pub(crate) gemm_nvfp4_qkvg: MetalPipeline,
+    pub(crate) gemm_nvfp4_prefill_qkvg: MetalPipeline,
     pub(crate) gemv_nvfp4_gate_up_swiglu: MetalPipeline,
     pub(crate) gemm_nvfp4_gate_up_swiglu: MetalPipeline,
     pub(crate) gemm_nvfp4_prefill_gate_up_swiglu: MetalPipeline,
@@ -19,12 +23,17 @@ pub(crate) struct Nvfp4LinearPipelines {
 }
 
 impl Nvfp4LinearPipelines {
-    /// Compiles all 7 canonical `W4A16_NVFP4` linear + fused gate-up + LM-head pipelines from `lib`.
+    /// Compiles all 10 canonical `W4A16_NVFP4` linear + fused QKVG + fused gate-up + LM-head
+    /// pipelines from `lib`.
     pub(crate) fn compile(dev: &MetalDevice, lib: &MetalLibrary) -> Result<Self> {
         Ok(Self {
             gemv_nvfp4: dev.create_pipeline(lib, "laminar_gemv_nvfp4_bf16")?,
             gemm_nvfp4: dev.create_pipeline(lib, "laminar_gemm_nvfp4_bf16")?,
             gemm_nvfp4_prefill: dev.create_pipeline(lib, "laminar_gemm_nvfp4_prefill_bf16")?,
+            gemv_nvfp4_qkvg: dev.create_pipeline(lib, "laminar_gemv_nvfp4_qkvg_bf16")?,
+            gemm_nvfp4_qkvg: dev.create_pipeline(lib, "laminar_gemm_nvfp4_qkvg_bf16")?,
+            gemm_nvfp4_prefill_qkvg: dev
+                .create_pipeline(lib, "laminar_gemm_nvfp4_prefill_qkvg_bf16")?,
             gemv_nvfp4_gate_up_swiglu: dev
                 .create_pipeline(lib, "laminar_gemv_nvfp4_gate_up_swiglu_bf16")?,
             gemm_nvfp4_gate_up_swiglu: dev
@@ -34,6 +43,64 @@ impl Nvfp4LinearPipelines {
             lm_head_nvfp4: dev.create_pipeline(lib, "laminar_lm_head_nvfp4_f32")?,
         })
     }
+}
+
+/// Copies a slice of `u32` values into a unified-memory Metal buffer.
+pub(crate) fn write_u32s(buf: &mut MetalBuffer, xs: &[u32]) {
+    let dst = buf.as_bytes_mut();
+    for (i, &v) in xs.iter().enumerate() {
+        dst[i * 4..(i + 1) * 4].copy_from_slice(&v.to_le_bytes());
+    }
+}
+
+/// Dispatches canonical `laminar_rmsnorm_bf16` on `rows x dim` BF16 activations.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "RMSNorm dispatch binds src/weight/dst buffers plus shape and eps"
+)]
+pub(crate) fn dispatch_rmsnorm(
+    cmd: &mut MetalCmdEncoder,
+    pipe: &MetalPipeline,
+    src: &MetalBuffer,
+    src_off: u64,
+    weight: &MetalBuffer,
+    dst: &MetalBuffer,
+    eps: f32,
+    dim: usize,
+    rows: usize,
+    plus_one: u32,
+) {
+    metal_dispatch(
+        cmd,
+        pipe,
+        [rows as u32, 1, 1],
+        [256, 1, 1],
+        &[(src, src_off), (weight, 0), (dst, 0)],
+        &RmsNormParams {
+            eps,
+            dim: dim as u32,
+            rows: rows as u32,
+            plus_one,
+        },
+    );
+}
+
+/// Dispatches canonical `laminar_add_inplace_bf16` (`dst += addend`) on `n_elems` BF16 elements.
+pub(crate) fn dispatch_add_inplace(
+    cmd: &mut MetalCmdEncoder,
+    pipe: &MetalPipeline,
+    dst: &MetalBuffer,
+    addend: &MetalBuffer,
+    n_elems: u32,
+) {
+    metal_dispatch(
+        cmd,
+        pipe,
+        [n_elems.div_ceil(256), 1, 1],
+        [256, 1, 1],
+        &[(dst, 0), (addend, 0)],
+        &ElemParams { n_elems },
+    );
 }
 
 /// Dispatches a canonical Metal compute pipeline with push-constant parameter struct `params`.
@@ -104,6 +171,115 @@ pub(crate) fn dispatch_nvfp4_linear(
                 m: m as u32,
                 n: w.out_dim as u32,
                 k: w.in_dim as u32,
+            },
+        );
+    }
+}
+
+/// Dispatches fused 4-way canonical `W4A16_NVFP4` Q/K/V/Gate projection (`m == 1`, decode/verify,
+/// or Metal 4 prefill GEMM).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "fused 4-way QKVG projection binds input, 4 NVFP4 weights, and 4 output buffers"
+)]
+pub(crate) fn dispatch_nvfp4_qkvg(
+    cmd: &mut MetalCmdEncoder,
+    pipes: &Nvfp4LinearPipelines,
+    is_metal4: bool,
+    x: &MetalBuffer,
+    w_q: &Nvfp4Linear<MetalBuffer>,
+    w_k: &Nvfp4Linear<MetalBuffer>,
+    w_v: &Nvfp4Linear<MetalBuffer>,
+    w_g: &Nvfp4Linear<MetalBuffer>,
+    out_q: &MetalBuffer,
+    out_k: &MetalBuffer,
+    out_v: &MetalBuffer,
+    out_g: &MetalBuffer,
+    m: usize,
+) {
+    let n_q = w_q.out_dim as u32;
+    let n_kv = w_k.out_dim as u32;
+    let k = w_q.in_dim as u32;
+    let bufs = [
+        (x, 0),
+        (&w_q.w_u8, 0),
+        (&w_q.sc_u8, 0),
+        (&w_k.w_u8, 0),
+        (&w_k.sc_u8, 0),
+        (&w_v.w_u8, 0),
+        (&w_v.sc_u8, 0),
+        (&w_g.w_u8, 0),
+        (&w_g.sc_u8, 0),
+        (out_q, 0),
+        (out_k, 0),
+        (out_v, 0),
+        (out_g, 0),
+    ];
+    if m == 1 {
+        let total_blks = n_q.div_ceil(8) * 2 + n_kv.div_ceil(8) * 2;
+        metal_dispatch(
+            cmd,
+            &pipes.gemv_nvfp4_qkvg,
+            [total_blks, 1, 1],
+            [128, 1, 1],
+            &bufs,
+            &GemvQkvgParams {
+                gs2_q: w_q.gs2,
+                gs2_k: w_k.gs2,
+                gs2_v: w_v.gs2,
+                gs2_g: w_g.gs2,
+                n_q,
+                n_kv,
+                k,
+            },
+        );
+    } else {
+        let (pipe, grid, tg) = if is_metal4 && m >= 64 {
+            (
+                &pipes.gemm_nvfp4_prefill_qkvg,
+                [
+                    n_q.div_ceil(64) * 2 + n_kv.div_ceil(64) * 2,
+                    (m as u32).div_ceil(128),
+                    1,
+                ],
+                [128, 1, 1],
+            )
+        } else if is_metal4 {
+            (
+                &pipes.gemm_nvfp4_qkvg,
+                [
+                    n_q.div_ceil(16) * 2 + n_kv.div_ceil(16) * 2,
+                    (m as u32).div_ceil(16),
+                    1,
+                ],
+                [256, 1, 1],
+            )
+        } else {
+            (
+                &pipes.gemm_nvfp4_qkvg,
+                [
+                    (n_q * 2 + n_kv * 2).div_ceil(32),
+                    (m as u32).div_ceil(16),
+                    1,
+                ],
+                [128, 1, 1],
+            )
+        };
+        metal_dispatch(
+            cmd,
+            pipe,
+            grid,
+            tg,
+            &bufs,
+            &GemmQkvgParams {
+                gs2_q: w_q.gs2,
+                gs2_k: w_k.gs2,
+                gs2_v: w_v.gs2,
+                gs2_g: w_g.gs2,
+                m: m as u32,
+                n_q,
+                n_kv,
+                k,
             },
         );
     }

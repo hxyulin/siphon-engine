@@ -20,7 +20,8 @@ pub mod tune;
 
 pub use catalog::{
     CANONICAL_KERNELS, KernelUnit, MISTRAL5_KERNELS, canonical_bundle_spec_for_arch_spec,
-    canonical_bundle_spec_for_generic_decoder, canonical_bundle_spec_for_muse_glimmer,
+    canonical_bundle_spec_for_generic_decoder,
+    canonical_bundle_spec_for_generic_decoder_with_options, canonical_bundle_spec_for_muse_glimmer,
     canonical_programs_for_bundle, emit_canonical_cuda_bundle, emit_canonical_metal_bundle,
     emit_mistral5_metal_source, emit_muse_glimmer_metal_source, plan_units,
     plan_units_for_arch_spec, synthesize_arch_spec_programs, synthesize_generic_dense_programs,

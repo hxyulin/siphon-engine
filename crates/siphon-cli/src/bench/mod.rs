@@ -139,7 +139,12 @@ struct Args {
     )]
     mtp_fixed: bool,
     /// External DFlash 2 drafter directory.
-    #[arg(long, value_name = "DIR", value_hint = ValueHint::DirPath)]
+    #[arg(
+        long,
+        visible_alias = "drafter",
+        value_name = "DIR",
+        value_hint = ValueHint::DirPath
+    )]
     dflash: Option<PathBuf>,
     /// Number of DFlash 2 draft tokens per round.
     #[arg(long, value_name = "STEPS")]

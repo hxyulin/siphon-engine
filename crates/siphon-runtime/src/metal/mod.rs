@@ -4,7 +4,6 @@
 pub(crate) mod canonical;
 pub mod device;
 pub mod mistral5;
-pub mod muse_glimmer;
 
 use std::{path::Path, process::Command};
 
@@ -18,9 +17,6 @@ pub use device::{MetalBuffer, MetalCmdEncoder, MetalDevice, MetalLibrary, MetalP
 pub use mistral5::{
     Mistral5DensePrecision, Mistral5MetalModel, Mistral5MetalWeights, Mistral5PrefixSnapshot,
     MtpStepResult, sample_logits,
-};
-pub use muse_glimmer::{
-    Dflash2StepResult, MuseGlimmerKvMode, MuseGlimmerMetalModel, MuseGlimmerMetalWeights,
 };
 
 /// Apple Silicon Metal runtime handle managing JIT-compiled / cached Laminar Metal libraries.

@@ -710,6 +710,7 @@ mod common;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod inkling2;
 mod mistral5;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 mod muse_glimmer;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod qwen4;
@@ -777,7 +778,10 @@ pub fn start(
         return start_vulkan_dispatch(options, stop);
     }
     match ModelRegistry::resolve_dir(&options.model_dir)? {
-        ArchDispatch::MuseGlimmer => muse_glimmer::start_metal(options, stop),
+        ArchDispatch::MuseGlimmer => {
+            let spec = siphon::DecoderArchSpec::from_hf_config_json(&options.model_dir)?;
+            registry::start_generic_metal(options, stop, &spec)
+        }
         ArchDispatch::Mistral5 => {
             let queue_len = options.queue.max(1);
             let greedy = options.greedy;

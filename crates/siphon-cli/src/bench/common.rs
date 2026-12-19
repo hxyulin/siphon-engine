@@ -11,14 +11,15 @@ use std::{
 
 use anyhow::{Context as _, Result, bail, ensure};
 use siphon::{
-    BatchModel, Dflash2StepResult, MuseGlimmerConfig, MuseGlimmerKvMode, SamplingParams,
+    BatchModel, Dflash2StepResult, MuseGlimmerKvMode, SamplingParams,
     muse_glimmer::format_single_turn_prompt, tekken::EOS_ID,
 };
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+use siphon_runtime::muse_glimmer_engine::{MuseGlimmerBackend, MuseGlimmerEngine};
 use siphon_runtime::{
     decoder_engine::{DecoderBackend, GenericDecoderEngine},
     host_sampling::{sample_logits_host, sample_logits_sparse},
     mistral5_engine::{Mistral5Backend, Mistral5Engine},
-    muse_glimmer_engine::{MuseGlimmerBackend, MuseGlimmerEngine},
 };
 use tokenizers::Tokenizer;
 
@@ -364,10 +365,11 @@ pub(super) fn run_mistral5_eval_ppl<M: Mistral5BenchModel>(
     Ok(())
 }
 
-/// Backend-agnostic interface over `MuseGlimmerMetalModel` and `MuseGlimmerCudaModel` for
-/// `siphon bench`.
-pub(super) trait MuseGlimmerBenchModel: BatchModel<Sampling = SamplingParams> {
-    fn config(&self) -> &MuseGlimmerConfig;
+/// Backend-agnostic benchmark interface shared across `GenericDecoderEngine<B>` and
+/// (on CUDA) `MuseGlimmerEngine<B>`.
+pub(super) trait DecoderBenchModel: BatchModel<Sampling = SamplingParams> {
+    fn arch_label(&self) -> &str;
+    fn vocab_size(&self) -> usize;
     fn device_name(&self) -> String;
     fn kv_mode(&self) -> MuseGlimmerKvMode;
     fn total_weight_bytes(&self) -> usize;
@@ -385,47 +387,85 @@ pub(super) trait MuseGlimmerBenchModel: BatchModel<Sampling = SamplingParams> {
     ) -> Result<Dflash2StepResult>;
 }
 
-impl<B: MuseGlimmerBackend> MuseGlimmerBenchModel for MuseGlimmerEngine<B> {
-    fn config(&self) -> &MuseGlimmerConfig {
-        Self::config(self)
+impl<B: DecoderBackend> DecoderBenchModel for GenericDecoderEngine<B> {
+    fn arch_label(&self) -> &str {
+        self.arch_spec().arch_name.as_str()
     }
-
+    fn vocab_size(&self) -> usize {
+        self.arch_spec().vocab
+    }
     fn device_name(&self) -> String {
         Self::device_name(self)
     }
-
     fn kv_mode(&self) -> MuseGlimmerKvMode {
         Self::kv_mode(self)
     }
-
     fn total_weight_bytes(&self) -> usize {
         Self::total_weight_bytes(self)
     }
-
     fn has_dflash(&self) -> bool {
         Self::has_dflash(self)
     }
-
     fn reset_slot0(&mut self) {
         self.reset();
     }
-
     fn prefill_last(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
         self.prefill(tokens)
     }
-
     fn prefill_all_logits(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
         Self::prefill_all_logits(self, tokens)
     }
-
     fn step_last(&mut self, token: u32) -> Result<Vec<f32>> {
         self.step(token)
     }
-
     fn step_greedy(&mut self, token: u32) -> Result<u32> {
         Self::step_greedy(self, token)
     }
+    fn step_dflash2(
+        &mut self,
+        anchor_tok: u32,
+        sampling: &SamplingParams,
+        rng: &mut u64,
+    ) -> Result<Dflash2StepResult> {
+        Self::step_dflash2(self, anchor_tok, sampling, rng)
+    }
+}
 
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+impl<B: MuseGlimmerBackend> DecoderBenchModel for MuseGlimmerEngine<B> {
+    fn arch_label(&self) -> &str {
+        "muse_glimmer"
+    }
+    fn vocab_size(&self) -> usize {
+        self.config().vocab_size
+    }
+    fn device_name(&self) -> String {
+        Self::device_name(self)
+    }
+    fn kv_mode(&self) -> MuseGlimmerKvMode {
+        Self::kv_mode(self)
+    }
+    fn total_weight_bytes(&self) -> usize {
+        Self::total_weight_bytes(self)
+    }
+    fn has_dflash(&self) -> bool {
+        Self::has_dflash(self)
+    }
+    fn reset_slot0(&mut self) {
+        self.reset();
+    }
+    fn prefill_last(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
+        self.prefill(tokens)
+    }
+    fn prefill_all_logits(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
+        Self::prefill_all_logits(self, tokens)
+    }
+    fn step_last(&mut self, token: u32) -> Result<Vec<f32>> {
+        self.step(token)
+    }
+    fn step_greedy(&mut self, token: u32) -> Result<u32> {
+        Self::step_greedy(self, token)
+    }
     fn step_dflash2(
         &mut self,
         anchor_tok: u32,
@@ -468,35 +508,134 @@ pub(super) fn load_muse_glimmer_prompt(args: &Args) -> Result<(Tokenizer, Vec<u3
     Ok((tok, prompt_ids))
 }
 
-/// Shared Muse Glimmer 1.5 benchmark, batch-parity, DFlash-2 parity, and teacher-forcing PPL
-/// runner shared identically by macOS Metal and NVIDIA CUDA.
-#[expect(
-    clippy::cast_precision_loss,
-    clippy::too_many_lines,
-    reason = "complete backend-agnostic Muse Glimmer 1.5 benchmark, batch parity, DFlash-2 parity, and PPL runner"
-)]
-pub(super) fn run_muse_glimmer_bench<M: MuseGlimmerBenchModel>(
+/// Shared Muse Glimmer 1.5 benchmark runner for CUDA `MuseGlimmerEngine`.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub(super) fn run_muse_glimmer_bench<B: MuseGlimmerBackend>(
     args: &Args,
     tok: &Tokenizer,
     prompt_ids: &[u32],
     capacity: usize,
     batch: usize,
+    model: &mut MuseGlimmerEngine<B>,
+) -> Result<()> {
+    let header = model.config().summary_line();
+    let stop_ids = model.config().stop_token_ids.clone();
+    run_decoder_bench_core(
+        args,
+        &header,
+        Some(tok),
+        None,
+        prompt_ids,
+        &stop_ids,
+        capacity,
+        batch,
+        model,
+    )
+}
+
+/// Shared benchmark, batch-parity, `DFlash-2` parity, and teacher-forcing PPL runner for any
+/// dense decoder checkpoint executed through [`GenericDecoderEngine<B>`] (Metal, CUDA, Vulkan,
+/// or CPU).
+pub(super) fn run_generic_decoder_bench<B: DecoderBackend>(
+    args: &Args,
+    model: &mut GenericDecoderEngine<B>,
+) -> Result<()> {
+    let spec = model.arch_spec().clone();
+    let (mg_tok, vocab, prompt_ids, stop_ids) = if spec.arch_name == "muse_glimmer" {
+        let (tok, ids) = load_muse_glimmer_prompt(args)?;
+        let cfg = siphon::MuseGlimmerConfig::load(&args.model_dir)?;
+        (Some(tok), None, ids, cfg.stop_token_ids)
+    } else {
+        let vocab = crate::serve::chat::Vocab::load(&args.model_dir).ok();
+        let prompt_ids: Vec<u32> = if let Some(ref path) = args.tokens_file {
+            parse_tokens_file(path)?
+        } else if let Some(ref s) = args.tokens {
+            s.split(',')
+                .filter(|x| !x.trim().is_empty())
+                .map(|x| x.trim().parse::<u32>())
+                .collect::<std::result::Result<Vec<_>, _>>()?
+        } else if let Some(ref v) = vocab {
+            let user = args
+                .prompt
+                .as_deref()
+                .unwrap_or("What is 2 + 2? Answer concisely.");
+            let mut msgs = Vec::new();
+            if let Some(sys) = args.system.as_deref() {
+                msgs.push(serde_json::json!({"role": "system", "content": sys}));
+            }
+            msgs.push(serde_json::json!({"role": "user", "content": user}));
+            v.render(&msgs, &[], 0.0)
+                .map_err(|e| anyhow::anyhow!("rendering chat prompt: {e:?}"))?
+        } else {
+            vec![1, 2, 3, 4]
+        };
+        let stop_ids = vocab
+            .as_ref()
+            .map_or_else(Vec::new, crate::serve::chat::Vocab::stop_ids);
+        (None, vocab, prompt_ids, stop_ids)
+    };
+    ensure!(!prompt_ids.is_empty(), "prompt cannot be empty");
+
+    let batch = if args.check_batch_parity {
+        args.batch.clamp(2, model.max_batch())
+    } else {
+        args.batch.clamp(1, model.max_batch())
+    };
+    let header = format!(
+        "generic `{}` | hidden {} | layers {} | vocab {}",
+        spec.arch_name,
+        spec.hidden,
+        spec.layers.len(),
+        spec.vocab,
+    );
+    let capacity = model.capacity();
+    run_decoder_bench_core(
+        args,
+        &header,
+        mg_tok.as_ref(),
+        vocab.as_ref(),
+        &prompt_ids,
+        &stop_ids,
+        capacity,
+        batch,
+        model,
+    )
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "complete backend-agnostic dense decoder benchmark, batch parity, DFlash-2 parity, and PPL runner"
+)]
+fn run_decoder_bench_core<M: DecoderBenchModel>(
+    args: &Args,
+    model_header: &str,
+    mg_tok: Option<&Tokenizer>,
+    vocab: Option<&crate::serve::chat::Vocab>,
+    prompt_ids: &[u32],
+    stop_ids: &[u32],
+    capacity: usize,
+    batch: usize,
     model: &mut M,
 ) -> Result<()> {
-    println!("Model: {}", model.config().summary_line());
+    let dflash_desc = if batch > 1 && !model.has_dflash() {
+        "off (batch)"
+    } else if model.has_dflash() {
+        args.dflash
+            .as_deref()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .unwrap_or("on")
+    } else {
+        "off"
+    };
+    println!("Model: {model_header}");
     println!(
         "Device: {} | KV: {:?} | DFlash-2: {} | Batch: {} | Weights: {:.2} GiB | Prompt: {} tok | Steps: {} | Capacity: {}",
         model.device_name(),
         model.kv_mode(),
-        if batch > 1 && !model.has_dflash() {
-            "off (batch)"
-        } else {
-            args.dflash
-                .as_deref()
-                .and_then(|p| p.file_name())
-                .and_then(|s| s.to_str())
-                .unwrap_or("off")
-        },
+        dflash_desc,
         model.max_batch(),
         model.total_weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
         prompt_ids.len(),
@@ -518,7 +657,6 @@ pub(super) fn run_muse_glimmer_bench<M: MuseGlimmerBenchModel>(
         top_k: 0,
         seed: args.seed,
     };
-    let stop_ids = model.config().stop_token_ids.clone();
 
     if args.check_batch_parity || batch > 1 {
         let b = batch.max(2);
@@ -573,7 +711,8 @@ pub(super) fn run_muse_glimmer_bench<M: MuseGlimmerBenchModel>(
                 model.release_slot(s);
                 ensure!(
                     got_seqs[s] == ref_seqs[s],
-                    "Muse Glimmer batch parity mismatch on slot {s}/{b}:\n  got={:?}\n  ref={:?}",
+                    "`{}` batch parity mismatch on slot {s}/{b}:\n  got={:?}\n  ref={:?}",
+                    model.arch_label(),
                     got_seqs[s],
                     ref_seqs[s]
                 );
@@ -607,7 +746,6 @@ pub(super) fn run_muse_glimmer_bench<M: MuseGlimmerBenchModel>(
         }
         let total_gen = b * steps.saturating_sub(1);
         let agg_tps = total_gen as f64 / dec_s.max(1e-9);
-        let per_stream = agg_tps / b as f64;
         println!(
             "Prefill (B={b} x {} tok): {:.3}s ({:.1} tok/s agg)",
             prompt_ids.len(),
@@ -618,11 +756,15 @@ pub(super) fn run_muse_glimmer_bench<M: MuseGlimmerBenchModel>(
             "Decode (batched B={b}): {total_gen} tok ({} steps/stream) in {dec_s:.3}s | {:.2} tok/s agg ({:.2} tok/s/stream, {:.2} ms/step)",
             steps.saturating_sub(1),
             agg_tps,
-            per_stream,
+            agg_tps / b as f64,
             dec_s * 1000.0 / steps.saturating_sub(1).max(1) as f64,
         );
-        if let Ok(text) = tok.decode(&slot0_toks, true) {
-            println!("--- Slot 0 Output ---\n{text}");
+        if let Some(tok) = mg_tok {
+            if let Ok(text) = tok.decode(&slot0_toks, true) {
+                println!("--- Slot 0 Output ---\n{text}");
+            }
+        } else if let Some(v) = vocab {
+            println!("--- Slot 0 Output ---\n{}", v.decode(&slot0_toks));
         }
         return Ok(());
     }
@@ -630,11 +772,11 @@ pub(super) fn run_muse_glimmer_bench<M: MuseGlimmerBenchModel>(
     if args.eval_ppl || args.save_ref_logprobs.is_some() || args.compare_ref_logprobs.is_some() {
         let t0 = Instant::now();
         let all_logits = model.prefill_all_logits(prompt_ids)?;
-        let vocab = model.config().vocab_size;
+        let v_size = model.vocab_size();
         let n_pos = prompt_ids.len().saturating_sub(1);
         let mut nll_sum = 0.0_f64;
         for p in 0..n_pos {
-            let row = &all_logits[p * vocab..(p + 1) * vocab];
+            let row = &all_logits[p * v_size..(p + 1) * v_size];
             let max_l = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
             let lse = max_l
                 + row
@@ -673,10 +815,10 @@ pub(super) fn run_muse_glimmer_bench<M: MuseGlimmerBenchModel>(
         let first_logits_s = model.prefill_last(prompt_ids)?;
         let mut anchor = sample_logits_host(&first_logits_s, &greedy_sampling, &mut rng_b);
         spec_toks.push(anchor);
-        let mut total_acc = 0usize;
-        let mut total_prop = 0usize;
+        let (mut total_acc, mut total_prop, mut parity_rounds) = (0usize, 0usize, 0usize);
         while spec_toks.len() < parity_steps {
             let res = model.step_dflash2(anchor, &greedy_sampling, &mut rng_b)?;
+            parity_rounds += 1;
             total_acc += res.accepted_drafts;
             total_prop += res.proposed_drafts;
             for &t in &res.emitted {
@@ -700,7 +842,11 @@ pub(super) fn run_muse_glimmer_bench<M: MuseGlimmerBenchModel>(
             first_diff,
             total_acc,
             total_prop,
-            (spec_toks.len().saturating_sub(1)) as f64 / ((total_prop as f64 / 15.0).max(1.0)),
+            (spec_toks.len().saturating_sub(1)) as f64 / parity_rounds.max(1) as f64,
+        );
+        ensure!(
+            matches == parity_steps,
+            "DFlash-2 greedy parity mismatch ({matches}/{parity_steps}, first_diff={first_diff:?})"
         );
         model.reset_slot0();
     }
@@ -714,10 +860,7 @@ pub(super) fn run_muse_glimmer_bench<M: MuseGlimmerBenchModel>(
     generated.push(cur);
 
     let t_dec = Instant::now();
-    let mut total_acc = 0usize;
-    let mut total_prop = 0usize;
-    let mut rounds = 0usize;
-
+    let (mut total_acc, mut total_prop, mut rounds) = (0usize, 0usize, 0usize);
     if model.has_dflash() {
         while generated.len() < args.steps && !stop_ids.contains(&cur) {
             let res = model.step_dflash2(cur, &sampling, &mut rng)?;
@@ -772,119 +915,11 @@ pub(super) fn run_muse_glimmer_bench<M: MuseGlimmerBenchModel>(
             dec_toks as f64 / dec_dt.max(1e-9),
         );
     }
-    if let Ok(text) = tok.decode(&generated, false) {
-        println!("--- Output ---\n{text}\n--------------");
-    }
-    Ok(())
-}
-
-/// Shared benchmark & teacher-forcing PPL runner for any standard dense HF checkpoint executed
-/// through [`GenericDecoderEngine<B>`] (CUDA or Metal).
-pub(super) fn run_generic_decoder_bench<B: DecoderBackend>(
-    args: &Args,
-    model: &mut GenericDecoderEngine<B>,
-) -> Result<()> {
-    let vocab = crate::serve::chat::Vocab::load(&args.model_dir).ok();
-    let prompt_ids: Vec<u32> = if let Some(ref path) = args.tokens_file {
-        parse_tokens_file(path)?
-    } else if let Some(ref s) = args.tokens {
-        s.split(',')
-            .filter(|x| !x.trim().is_empty())
-            .map(|x| x.trim().parse::<u32>())
-            .collect::<std::result::Result<Vec<_>, _>>()?
-    } else if let Some(ref v) = vocab {
-        let user = args
-            .prompt
-            .as_deref()
-            .unwrap_or("What is 2 + 2? Answer concisely.");
-        let mut msgs = Vec::new();
-        if let Some(sys) = args.system.as_deref() {
-            msgs.push(serde_json::json!({"role": "system", "content": sys}));
+    if let Some(tok) = mg_tok {
+        if let Ok(text) = tok.decode(&generated, false) {
+            println!("--- Output ---\n{text}\n--------------");
         }
-        msgs.push(serde_json::json!({"role": "user", "content": user}));
-        v.render(&msgs, &[], 0.0)
-            .map_err(|e| anyhow::anyhow!("rendering chat prompt: {e:?}"))?
-    } else {
-        vec![1, 2, 3, 4]
-    };
-    ensure!(!prompt_ids.is_empty(), "prompt cannot be empty");
-
-    let spec = model.arch_spec().clone();
-    println!(
-        "Model: generic `{}` | hidden {} | layers {} | vocab {} | Device: {} | Weights: {:.2} GiB | Prompt: {} tok | Steps: {}",
-        spec.arch_name,
-        spec.hidden,
-        spec.layers.len(),
-        spec.vocab,
-        model.device_name(),
-        model.total_weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
-        prompt_ids.len(),
-        args.steps,
-    );
-
-    if args.eval_ppl {
-        let t0 = Instant::now();
-        let all_logits = model.prefill_all_logits(&prompt_ids)?;
-        let n_pos = prompt_ids.len().saturating_sub(1);
-        let mut nll_sum = 0.0_f64;
-        for p in 0..n_pos {
-            let row = &all_logits[p * spec.vocab..(p + 1) * spec.vocab];
-            let max_l = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-            let lse = max_l
-                + row
-                    .iter()
-                    .map(|&x| f64::from(x - max_l).exp())
-                    .sum::<f64>()
-                    .ln() as f32;
-            let target = prompt_ids[p + 1] as usize;
-            nll_sum += f64::from(lse - row[target]);
-        }
-        let mean_nll = nll_sum / n_pos.max(1) as f64;
-        let dt = t0.elapsed().as_secs_f64();
-        println!(
-            "EvalPPL: {n_pos} positions in {dt:.2}s ({:.1} tok/s) | NLL={mean_nll:.5} | PPL={:.4}",
-            n_pos as f64 / dt.max(1e-9),
-            mean_nll.exp(),
-        );
-        return Ok(());
-    }
-
-    let sampling = SamplingParams {
-        temperature: args.temp,
-        top_p: args.top_p,
-        min_p: args.min_p,
-        top_k: args.top_k,
-        seed: args.seed,
-    };
-    let stop_ids = vocab
-        .as_ref()
-        .map_or_else(Vec::new, crate::serve::chat::Vocab::stop_ids);
-    let mut rng = args.seed;
-    let t_pre = Instant::now();
-    let first_logits = model.prefill(&prompt_ids)?;
-    let pre_dt = t_pre.elapsed().as_secs_f64();
-    let mut generated = Vec::with_capacity(args.steps);
-    let mut cur = sample_logits_host(&first_logits, &sampling, &mut rng);
-    generated.push(cur);
-
-    let t_dec = Instant::now();
-    while generated.len() < args.steps && !stop_ids.contains(&cur) {
-        cur = model.step_sample(cur, &sampling, &mut rng)?;
-        generated.push(cur);
-    }
-    let dec_dt = t_dec.elapsed().as_secs_f64();
-    let dec_toks = generated.len().saturating_sub(1);
-    println!(
-        "Prefill: {} tok in {:.3}s ({:.1} tok/s)",
-        prompt_ids.len(),
-        pre_dt,
-        prompt_ids.len() as f64 / pre_dt.max(1e-9),
-    );
-    println!(
-        "Decode:  {dec_toks} tok in {dec_dt:.3}s ({:.2} tok/s)",
-        dec_toks as f64 / dec_dt.max(1e-9),
-    );
-    if let Some(ref v) = vocab {
+    } else if let Some(v) = vocab {
         println!("--- Output ---\n{}\n--------------", v.decode(&generated));
     }
     Ok(())

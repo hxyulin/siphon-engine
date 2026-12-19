@@ -191,8 +191,9 @@ pub(super) fn start_generic_vulkan(
     )
 }
 
-/// Loads any standard dense HF checkpoint on Apple Silicon Metal via `GenericMetalDecoderModel`
-/// and spawns Siphon's continuous-batching serving worker thread.
+/// Loads any standard dense HF checkpoint (or Muse Glimmer 1.5 with optional hybrid NVFP4 KV and
+/// `DFlash-2` drafter) on Apple Silicon Metal via `GenericMetalDecoderModel` and spawns Siphon's
+/// continuous-batching serving worker thread.
 #[cfg(target_os = "macos")]
 pub(super) fn start_generic_metal(
     options: &Options,
@@ -200,7 +201,8 @@ pub(super) fn start_generic_metal(
     spec: &DecoderArchSpec,
 ) -> Result<Engine> {
     use anyhow::Context as _;
-    use siphon_runtime::decoder_engine::GenericMetalDecoderModel;
+    use siphon::MuseGlimmerKvMode;
+    use siphon_runtime::decoder_engine::{DecoderLoadOptions, GenericMetalDecoderModel};
 
     let queue_len = options.queue.max(1);
     let greedy = options.greedy;
@@ -214,16 +216,51 @@ pub(super) fn start_generic_metal(
         stop,
         None,
         move || {
-            let capacity = opts.capacity.unwrap_or(16_384).max(2048);
+            let is_mg = arch_name == "muse_glimmer";
+            let capacity = if is_mg {
+                opts.capacity.unwrap_or(32_768).max(4096)
+            } else {
+                opts.capacity.unwrap_or(16_384).max(2048)
+            };
             let streams = opts.streams.clamp(1, 8);
-            let model = GenericMetalDecoderModel::load(&opts.model_dir, capacity, streams)
-                .with_context(|| format!("loading generic Metal model `{arch_name}`"))?;
+            let kv_mode = if opts.kv.eq_ignore_ascii_case("bf16") {
+                MuseGlimmerKvMode::Bf16
+            } else if opts.kv.eq_ignore_ascii_case("nvfp4") || is_mg {
+                MuseGlimmerKvMode::Nvfp4
+            } else {
+                MuseGlimmerKvMode::Bf16
+            };
+            let use_draft =
+                !opts.draft.eq_ignore_ascii_case("off") && !opts.draft.eq_ignore_ascii_case("none");
+            let dflash_dir = if use_draft {
+                opts.drafter.as_deref()
+            } else {
+                None
+            };
+            let dflash_desc = dflash_dir.map_or("off".to_owned(), |p| {
+                p.file_name().map_or_else(
+                    || p.display().to_string(),
+                    |s| s.to_string_lossy().into_owned(),
+                )
+            });
+            let model = GenericMetalDecoderModel::load_with_options(
+                &opts.model_dir,
+                DecoderLoadOptions {
+                    capacity,
+                    max_batch: streams,
+                    kv_mode,
+                    dflash_dir,
+                },
+            )
+            .with_context(|| format!("loading generic Metal model `{arch_name}`"))?;
             let gib = model.total_weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0);
             log!(
-                "Generic Metal engine ready: {} ({}L, {}) | streams={} | weights={gib:.2} GiB | context={}",
+                "Generic Metal engine ready: {} ({}L, {}) | kv={:?} | dflash2={} | streams={} | weights={gib:.2} GiB | context={}",
                 model.arch_spec().arch_name,
                 model.arch_spec().layers.len(),
                 model.device_name(),
+                model.kv_mode(),
+                dflash_desc,
                 model.max_batch(),
                 model.capacity(),
             );

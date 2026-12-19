@@ -548,19 +548,66 @@ pub fn canonical_bundle_spec_for_generic_decoder(
     has_nvfp4: bool,
     has_bf16: bool,
 ) -> CanonicalBundleSpec {
+    canonical_bundle_spec_for_generic_decoder_with_options(
+        spec,
+        has_nvfp4,
+        has_bf16,
+        CanonicalKvPrecision::Bf16,
+        false,
+        false,
+        false,
+        false,
+    )
+}
+
+/// Derives the minimal [`CanonicalBundleSpec`] needed by `siphon-runtime`'s
+/// `GenericDecoderEngine` with explicit KV precision, Split-K/batched attention modes,
+/// optional GPU NVFP4 embedding lookup, and optional `DFlash-2` drafter kernels.
+///
+/// Emits strictly the minimal canonical `laminar_*` subset required:
+/// - `9` kernels for BF16 dense single-slot,
+/// - `17` kernels for NVFP4 BF16-KV single-slot,
+/// - `27` kernels for NVFP4 hybrid BF16/NVFP4-KV batched + Split-K + GPU embed,
+/// - `36` kernels when a `DFlash-2` drafter is also attached.
+#[must_use]
+#[expect(
+    clippy::too_many_arguments,
+    clippy::fn_params_excessive_bools,
+    reason = "orthogonal feature flags mapping directly onto CanonicalBundleSpec fields"
+)]
+pub fn canonical_bundle_spec_for_generic_decoder_with_options(
+    spec: &DecoderArchSpec,
+    has_nvfp4: bool,
+    has_bf16: bool,
+    kv_precision: CanonicalKvPrecision,
+    include_splitk: bool,
+    include_batched: bool,
+    include_nvfp4_embed: bool,
+    include_dflash: bool,
+) -> CanonicalBundleSpec {
     let mut weight_precisions = Vec::with_capacity(2);
     if has_nvfp4 {
         weight_precisions.push(CanonicalWeightPrecision::Nvfp4W4A16);
     }
-    if has_bf16 || !has_nvfp4 {
+    if has_bf16 || include_dflash || !has_nvfp4 {
         weight_precisions.push(CanonicalWeightPrecision::Bf16);
     }
-    canonical_bundle_spec_for_arch_spec(
+    let mut attention_modes = vec![CanonicalAttentionKind::GqaSingleSlot];
+    if include_batched {
+        attention_modes.push(CanonicalAttentionKind::GqaBatched);
+    }
+    if include_splitk {
+        attention_modes.push(CanonicalAttentionKind::GqaSplitK);
+    }
+    let mut bundle = canonical_bundle_spec_for_arch_spec(
         spec,
         weight_precisions,
-        Some(CanonicalKvPrecision::Bf16),
-        vec![CanonicalAttentionKind::GqaSingleSlot],
-    )
+        Some(kv_precision),
+        attention_modes,
+    );
+    bundle.include_dflash = include_dflash;
+    bundle.include_nvfp4_embed = include_nvfp4_embed;
+    bundle
 }
 
 /// Re-exports of Laminar's canonical cross-model kernel bundle types and emitters.

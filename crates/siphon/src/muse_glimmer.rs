@@ -320,8 +320,31 @@ const fn default_one_f32() -> f32 {
 }
 
 impl MuseGlimmerDflashConfig {
-    /// Loads and validates a Muse Glimmer 1.5 DFlash-2 drafter `config.json`.
+    /// Loads and validates a Muse Glimmer 1.5 DFlash-2 drafter `config.json` against a target
+    /// [`MuseGlimmerConfig`].
     pub fn load(dir: impl AsRef<Path>, target: &MuseGlimmerConfig) -> anyhow::Result<Self> {
+        Self::load_for_target(
+            dir,
+            target.hidden_size,
+            target.num_hidden_layers,
+            target.vocab_size,
+        )
+    }
+
+    /// Loads and validates a DFlash-2 drafter `config.json` against any target [`crate::DecoderArchSpec`].
+    pub fn load_for_spec(
+        dir: impl AsRef<Path>,
+        spec: &crate::DecoderArchSpec,
+    ) -> anyhow::Result<Self> {
+        Self::load_for_target(dir, spec.hidden, spec.layers.len(), spec.vocab)
+    }
+
+    fn load_for_target(
+        dir: impl AsRef<Path>,
+        target_hidden: usize,
+        target_layers: usize,
+        target_vocab: usize,
+    ) -> anyhow::Result<Self> {
         let path = dir.as_ref().join("config.json");
         let text =
             fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
@@ -355,7 +378,7 @@ impl MuseGlimmerDflashConfig {
                 .or_else(|| root.get("rope_theta").and_then(Value::as_f64))
                 .map_or(500_000.0, |v| v as f32),
             rms_norm_eps: get_f32(&root, "rms_norm_eps", 1e-5),
-            vocab_size: get_usize(&root, "vocab_size", target.vocab_size),
+            vocab_size: get_usize(&root, "vocab_size", target_vocab),
             block_size: dc.block_size,
             mask_token_id: dc.mask_token_id,
             target_layer_ids: dc.target_layer_ids,
@@ -368,10 +391,9 @@ impl MuseGlimmerDflashConfig {
             is_nvfp4,
         };
         ensure!(
-            cfg.hidden_size == target.hidden_size,
-            "drafter hidden_size {} != target {}",
+            cfg.hidden_size == target_hidden,
+            "drafter hidden_size {} != target {target_hidden}",
             cfg.hidden_size,
-            target.hidden_size
         );
         ensure!(
             cfg.target_layer_ids.len() == 5,
@@ -379,12 +401,9 @@ impl MuseGlimmerDflashConfig {
             cfg.target_layer_ids.len()
         );
         ensure!(
-            cfg.target_layer_ids
-                .iter()
-                .all(|&id| id < target.num_hidden_layers),
-            "target_layer_ids {:?} out of range for {} layers",
+            cfg.target_layer_ids.iter().all(|&id| id < target_layers),
+            "target_layer_ids {:?} out of range for {target_layers} layers",
             cfg.target_layer_ids,
-            target.num_hidden_layers
         );
         ensure!(cfg.block_size >= 2 && cfg.block_size <= 16);
         ensure!(cfg.conv_kernel_size == 2 && cfg.conv_group_size == 16);

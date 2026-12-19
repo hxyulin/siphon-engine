@@ -14,18 +14,26 @@ mod cpu;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod cuda;
 #[cfg(target_os = "macos")]
+mod dflash_metal;
+#[cfg(target_os = "macos")]
 mod metal;
 #[cfg(feature = "vulkan")]
 mod vulkan;
 
-use anyhow::{Result, ensure};
+use std::path::Path;
+
+use anyhow::{Result, bail, ensure};
 use half::bf16;
 use siphon::{
-    BatchMedia, BatchModel, BatchPrefillResult, DecoderArchSpec, MixerSpec, NormKind, PosEncSpec,
-    QkNormSpec, SamplingParams, SpecStepOutput,
+    BatchMedia, BatchModel, BatchPrefillResult, DecoderArchSpec, Dflash2StepResult, MixerSpec,
+    MuseGlimmerKvMode, NormKind, PosEncSpec, QkNormSpec, SamplingParams, SpecStepOutput,
 };
 
 use crate::{
+    dflash2_generic::{
+        Dflash2DraftStep, Dflash2Spec, Dflash2Stats, Dflash2VerifyOutcome, verify_dflash2_greedy,
+        verify_dflash2_stochastic,
+    },
     host_sampling::{argmax_f32, sample_logits_host},
     kv_pool::{PrefixReusePlan, SharedKvSpanPool, SwaPrefixSnapshot, plan_snapshot_cuts},
     nvfp4_host::bf16_bits_to_f32,
@@ -44,6 +52,33 @@ pub const DEFAULT_DECODER_PREFILL_CHUNK: usize = 256;
 
 /// Maximum logit rows buffered concurrently by [`GenericDecoderEngine`].
 pub const MAX_DECODER_LOGIT_ROWS: usize = 16;
+
+/// Load-time configuration for [`GenericDecoderEngine`] backends.
+#[derive(Debug, Clone, Copy)]
+pub struct DecoderLoadOptions<'a> {
+    /// Aggregate shared global KV token capacity across all request slots.
+    pub capacity: usize,
+    /// Maximum concurrent request slots (`1..=backend_limit`).
+    pub max_batch: usize,
+    /// Global KV cache precision mode (hybrid NVFP4 global KV activates automatically on
+    /// compatible `head_dim=128` weightless-QK NoPE global layers when set to `Nvfp4`).
+    pub kv_mode: MuseGlimmerKvMode,
+    /// Optional external `DFlash-2` speculative drafter checkpoint directory.
+    pub dflash_dir: Option<&'a Path>,
+}
+
+impl DecoderLoadOptions<'_> {
+    /// Standard BF16-KV load options without an external speculative drafter.
+    #[must_use]
+    pub const fn bf16(capacity: usize, max_batch: usize) -> Self {
+        Self {
+            capacity,
+            max_batch,
+            kv_mode: MuseGlimmerKvMode::Bf16,
+            dflash_dir: None,
+        }
+    }
+}
 
 /// Addressing mode for one target forward chunk inside [`DecoderBackend::forward_chunk`].
 #[derive(Debug, Clone, Copy)]
@@ -89,6 +124,63 @@ pub trait DecoderBackend {
     /// Maximum concurrent batch size supported by this backend.
     fn max_batch_limit(&self) -> usize;
 
+    /// Effective global KV cache precision mode.
+    fn kv_mode(&self) -> MuseGlimmerKvMode {
+        MuseGlimmerKvMode::Bf16
+    }
+
+    /// Attached `DFlash-2` speculative drafter geometry, if any.
+    fn dflash_spec(&self) -> Option<Dflash2Spec> {
+        None
+    }
+
+    /// Updates the backend's `DFlash-2` context KV length (on reset, rewind, or snapshot restore).
+    fn set_dflash_ctx_len(&mut self, _ctx_len: usize) {}
+
+    /// Commits `n_toks` verified target hidden taps starting at `pos0` into `DFlash-2` context KV.
+    fn commit_dflash_context(&mut self, _pos0: usize, _n_toks: usize) -> Result<()> {
+        Ok(())
+    }
+
+    /// Runs one `DFlash-2` draft block pass + candidate selector walk anchored at `anchor`.
+    fn draft_dflash_block(
+        &mut self,
+        _anchor: u32,
+        _temp: f32,
+        _rng: &mut u64,
+    ) -> Result<Dflash2DraftStep> {
+        bail!("draft_dflash_block called on backend without an attached DFlash-2 drafter")
+    }
+
+    /// Reads the `n_slots * selector_top_k` candidate IDs produced by the last `draft_dflash_block`.
+    fn read_dflash_cand_ids(&self) -> Result<Vec<u32>> {
+        Ok(Vec::new())
+    }
+
+    /// Runs lossless stochastic coupled rejection sampling for a verified `DFlash-2` block.
+    fn verify_dflash_stochastic(
+        &mut self,
+        draft: &Dflash2DraftStep,
+        sampling: &SamplingParams,
+        rng: &mut u64,
+    ) -> Result<Dflash2VerifyOutcome> {
+        let spec = self
+            .dflash_spec()
+            .ok_or_else(|| anyhow::anyhow!("verify_dflash_stochastic called without drafter"))?;
+        let logits = self.read_logits(spec.block_size)?;
+        let cand_ids = self.read_dflash_cand_ids()?;
+        Ok(verify_dflash2_stochastic(
+            &logits,
+            &cand_ids,
+            &draft.draft_tokens,
+            &draft.proposal_q_rows,
+            self.arch_spec().vocab,
+            spec.selector_top_k,
+            sampling,
+            rng,
+        ))
+    }
+
     /// Runs the full decoder forward pass for `tokens` into KV caches and logits/argmax scratch.
     fn forward_chunk(
         &mut self,
@@ -117,12 +209,18 @@ pub trait DecoderBackend {
         (0, 0)
     }
 
-    /// Copies `slot`'s SWA KV ring buffers from device into `snap`.
+    /// Returns per-drafter-layer KV ring byte sizes to save in host-RAM prefix snapshots for
+    /// `slot` (non-empty only on slot 0 when a `DFlash-2` drafter is attached).
+    fn dflash_snapshot_layer_bytes(&self, _slot: usize) -> Vec<usize> {
+        Vec::new()
+    }
+
+    /// Copies `slot`'s SWA (+ optional slot-0 DFlash-2) KV ring buffers from device into `snap`.
     fn copy_swa_snapshot_to_host(&self, _slot: usize, _snap: &mut SwaPrefixSnapshot) -> Result<()> {
         Ok(())
     }
 
-    /// Restores `slot`'s SWA KV ring buffers from `snap` onto device.
+    /// Restores `slot`'s SWA (+ optional slot-0 DFlash-2) KV ring buffers from `snap` onto device.
     fn restore_swa_snapshot_from_host(
         &mut self,
         _slot: usize,
@@ -141,6 +239,7 @@ pub struct GenericDecoderEngine<B: DecoderBackend> {
     max_chunk: usize,
     swa_window: usize,
     slots: SharedKvSpanPool,
+    dflash_stats: Dflash2Stats,
 }
 
 impl<B: DecoderBackend> GenericDecoderEngine<B> {
@@ -176,6 +275,7 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
             max_chunk: max_chunk.min(swa_window).max(1),
             swa_window,
             slots,
+            dflash_stats: Dflash2Stats::default(),
         })
     }
 
@@ -210,6 +310,27 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
     #[must_use]
     pub fn total_weight_bytes(&self) -> usize {
         self.backend.total_weight_bytes()
+    }
+
+    /// Effective global KV cache precision mode.
+    #[inline]
+    #[must_use]
+    pub fn kv_mode(&self) -> MuseGlimmerKvMode {
+        self.backend.kv_mode()
+    }
+
+    /// Whether a `DFlash-2` speculative drafter is attached.
+    #[inline]
+    #[must_use]
+    pub fn has_dflash(&self) -> bool {
+        self.backend.dflash_spec().is_some()
+    }
+
+    /// Cumulative `DFlash-2` speculative decoding statistics.
+    #[inline]
+    #[must_use]
+    pub const fn dflash_stats(&self) -> &Dflash2Stats {
+        &self.dflash_stats
     }
 
     /// Maximum concurrent request slots.
@@ -249,6 +370,9 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
     pub fn reset_slot(&mut self, slot: usize) {
         self.slots[slot].pos = 0;
         self.slots[slot].live_tokens.clear();
+        if slot == 0 {
+            self.backend.set_dflash_ctx_len(0);
+        }
     }
 
     /// Returns `true` if `slot` can be admitted for `need_tokens` without evicting active slots.
@@ -259,10 +383,12 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
 
     fn capture_swa_snapshot_for_slot(&mut self, slot: usize) -> Result<()> {
         let (swa_layers, swa_slot_bytes) = self.backend.swa_snapshot_layout(slot);
-        if swa_layers == 0 || swa_slot_bytes == 0 {
+        let df_bytes = self.backend.dflash_snapshot_layer_bytes(slot);
+        if (swa_layers == 0 || swa_slot_bytes == 0) && df_bytes.is_empty() {
             return Ok(());
         }
-        let mut snap = self.slots[slot].acquire_snapshot_buffer(swa_layers, swa_slot_bytes, &[]);
+        let mut snap =
+            self.slots[slot].acquire_snapshot_buffer(swa_layers, swa_slot_bytes, &df_bytes);
         snap.tokens.clear();
         snap.tokens.extend_from_slice(&self.slots[slot].live_tokens);
         self.backend.copy_swa_snapshot_to_host(slot, &mut snap)?;
@@ -277,6 +403,9 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
             self.backend.restore_swa_snapshot_from_host(slot, snap)?;
             snap.tokens.len()
         };
+        if slot == 0 {
+            self.backend.set_dflash_ctx_len(snap_len);
+        }
         self.slots[slot].pos = snap_len;
         self.slots[slot].live_tokens.truncate(snap_len);
         Ok(snap_len)
@@ -350,6 +479,9 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
             true,
             false,
         )?;
+        if self.has_dflash() {
+            self.backend.commit_dflash_context(pos0, 1)?;
+        }
         self.slots[0].pos += 1;
         self.slots[0].live_tokens.push(token);
         self.backend.read_logits(1)
@@ -373,9 +505,74 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
             true,
             true,
         )?;
+        if self.has_dflash() {
+            self.backend.commit_dflash_context(pos0, 1)?;
+        }
         self.slots[0].pos += 1;
         self.slots[0].live_tokens.push(token);
         self.backend.read_argmax_one()
+    }
+
+    /// Runs one `DFlash-2` speculative draft + target verify round anchored at `anchor_tok`
+    /// on slot 0.
+    pub fn step_dflash2(
+        &mut self,
+        anchor_tok: u32,
+        sampling: &SamplingParams,
+        rng: &mut u64,
+    ) -> Result<Dflash2StepResult> {
+        let Some(spec) = self.backend.dflash_spec() else {
+            bail!("step_dflash2 called without an attached DFlash-2 drafter");
+        };
+        let blk_size = spec.block_size;
+
+        if self.slots.ensure_slot_growth(0, blk_size).is_err() {
+            let next = self.step_sample(anchor_tok, sampling, rng)?;
+            return Ok(Dflash2StepResult {
+                emitted: vec![next],
+                accepted_drafts: 0,
+                proposed_drafts: 0,
+            });
+        }
+
+        let draft = self
+            .backend
+            .draft_dflash_block(anchor_tok, sampling.temperature, rng)?;
+        let verify_toks = draft.build_verify_block();
+        let pos0 = self.slots[0].pos;
+        let global_base = self.slots[0].global_base;
+        let global_limit = self.slots[0].global_limit();
+        let greedy = sampling.temperature <= 0.0;
+        self.backend.forward_chunk(
+            &verify_toks,
+            DecoderKvMode::SingleSlot {
+                slot: 0,
+                pos0,
+                global_base,
+                global_limit,
+            },
+            true,
+            true,
+            greedy,
+        )?;
+
+        let outcome = if greedy {
+            let gpu_argmax = self.backend.read_argmax(blk_size)?;
+            verify_dflash2_greedy(&draft.draft_tokens, &gpu_argmax)
+        } else {
+            self.backend
+                .verify_dflash_stochastic(&draft, sampling, rng)?
+        };
+
+        let n_commit = outcome.committed_tokens;
+        self.backend.commit_dflash_context(pos0, n_commit)?;
+        self.slots[0].pos += n_commit;
+        self.slots[0]
+            .live_tokens
+            .extend_from_slice(&verify_toks[..n_commit]);
+        self.dflash_stats.record(&outcome);
+
+        Ok(outcome.into_step_result())
     }
 
     /// Runs a single decode step on slot 0 and samples one token using `sampling`.
@@ -496,6 +693,9 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
         let preserved = self
             .slots
             .reserve_slot_global_span(slot, tokens.len(), has_warm_prefix)?;
+        if !preserved && slot == 0 {
+            self.backend.set_dflash_ctx_len(0);
+        }
 
         let cached_tokens = if preserved {
             match self
@@ -505,6 +705,9 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
                 PrefixReusePlan::Live(live_usable) => {
                     self.slots[slot].pos = live_usable;
                     self.slots[slot].live_tokens.truncate(live_usable);
+                    if slot == 0 {
+                        self.backend.set_dflash_ctx_len(live_usable);
+                    }
                     live_usable
                 }
                 PrefixReusePlan::RestoreSnapshot { idx, .. } => {
@@ -581,6 +784,9 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
                 false,
                 false,
             )?;
+            if slot == 0 && self.has_dflash() {
+                self.backend.commit_dflash_context(pos0, chunk.len())?;
+            }
             self.slots[slot].pos += chunk.len();
             self.slots[slot].live_tokens.extend_from_slice(key_chunk);
             if is_last {
@@ -608,7 +814,7 @@ impl<B: DecoderBackend> BatchModel for GenericDecoderEngine<B> {
     }
 
     fn has_spec(&self) -> bool {
-        false
+        self.has_dflash()
     }
 
     fn make_sampling(&self, sampling: SamplingParams) -> Result<Self::Sampling> {
@@ -664,13 +870,22 @@ impl<B: DecoderBackend> BatchModel for GenericDecoderEngine<B> {
     fn spec_step_slot0(
         &mut self,
         token: u32,
-        _max_remaining: usize,
+        max_remaining: usize,
         sampling: Self::Sampling,
     ) -> Result<SpecStepOutput> {
-        let toks = self.step_batch_tokens(&[0], &[token], &[sampling])?;
+        if max_remaining <= 1 || !self.has_dflash() {
+            let toks = self.step_batch_tokens(&[0], &[token], &[sampling])?;
+            return Ok(SpecStepOutput {
+                tokens: toks,
+                drafted: 0,
+            });
+        }
+        let mut rng = self.slots[0].rng_state;
+        let round = self.step_dflash2(token, &sampling, &mut rng)?;
+        self.slots[0].rng_state = rng;
         Ok(SpecStepOutput {
-            tokens: toks,
-            drafted: 0,
+            tokens: round.emitted,
+            drafted: round.proposed_drafts,
         })
     }
 
@@ -1025,6 +1240,11 @@ mod tests {
         max_batch: usize,
         has_swa: bool,
         slot_swa_state: Vec<Vec<u8>>,
+        dflash: Option<Dflash2Spec>,
+        dflash_ctx_len: usize,
+        dflash_state: Vec<u8>,
+        dflash_commits: Vec<(usize, usize)>,
+        scripted_drafts: Vec<u32>,
         forward_chunks: Vec<usize>,
         logits: Vec<f32>,
         argmax_ids: Vec<u32>,
@@ -1032,6 +1252,14 @@ mod tests {
 
     impl MockDecoderBackend {
         fn new(spec: DecoderArchSpec, max_batch: usize) -> Self {
+            Self::with_dflash(spec, max_batch, None)
+        }
+
+        fn with_dflash(
+            spec: DecoderArchSpec,
+            max_batch: usize,
+            dflash: Option<Dflash2Spec>,
+        ) -> Self {
             let has_swa = spec.layers.iter().any(|l| {
                 matches!(
                     l.mixer,
@@ -1046,6 +1274,11 @@ mod tests {
                 max_batch,
                 has_swa,
                 slot_swa_state: vec![vec![0u8; 16]; max_batch],
+                dflash,
+                dflash_ctx_len: 0,
+                dflash_state: vec![0u8; 16],
+                dflash_commits: Vec::new(),
+                scripted_drafts: Vec::new(),
                 forward_chunks: Vec::new(),
                 logits: Vec::new(),
                 argmax_ids: Vec::new(),
@@ -1079,6 +1312,49 @@ mod tests {
 
         fn max_batch_limit(&self) -> usize {
             self.max_batch
+        }
+
+        fn dflash_spec(&self) -> Option<Dflash2Spec> {
+            self.dflash
+        }
+
+        fn set_dflash_ctx_len(&mut self, ctx_len: usize) {
+            self.dflash_ctx_len = ctx_len;
+        }
+
+        fn commit_dflash_context(&mut self, pos0: usize, n_toks: usize) -> Result<()> {
+            self.dflash_commits.push((pos0, n_toks));
+            self.dflash_ctx_len = pos0 + n_toks;
+            self.dflash_state[0..8].copy_from_slice(&(self.dflash_ctx_len as u64).to_le_bytes());
+            Ok(())
+        }
+
+        fn draft_dflash_block(
+            &mut self,
+            anchor: u32,
+            _temp: f32,
+            _rng: &mut u64,
+        ) -> Result<Dflash2DraftStep> {
+            let spec = self.dflash.expect("dflash attached");
+            let n = spec.num_draft_tokens;
+            let mut toks = Vec::with_capacity(n);
+            let mut q_rows = Vec::with_capacity(n);
+            for i in 0..n {
+                let t = self
+                    .scripted_drafts
+                    .get(i)
+                    .copied()
+                    .unwrap_or((anchor + i as u32 + 1) % self.spec.vocab as u32);
+                toks.push(t);
+                let mut q = [0.0_f32; 16];
+                q[0] = 1.0;
+                q_rows.push(q);
+            }
+            Ok(Dflash2DraftStep {
+                anchor_tok: anchor,
+                draft_tokens: toks,
+                proposal_q_rows: q_rows,
+            })
         }
 
         fn forward_chunk(
@@ -1147,6 +1423,14 @@ mod tests {
             if self.has_swa { (1, 16) } else { (0, 0) }
         }
 
+        fn dflash_snapshot_layer_bytes(&self, slot: usize) -> Vec<usize> {
+            if slot == 0 && self.dflash.is_some() {
+                vec![16]
+            } else {
+                Vec::new()
+            }
+        }
+
         fn copy_swa_snapshot_to_host(
             &self,
             slot: usize,
@@ -1155,6 +1439,10 @@ mod tests {
             if self.has_swa {
                 snap.swa_k[0].copy_from_slice(&self.slot_swa_state[slot]);
                 snap.swa_v[0].copy_from_slice(&self.slot_swa_state[slot]);
+            }
+            if slot == 0 && self.dflash.is_some() {
+                snap.dflash_k[0].copy_from_slice(&self.dflash_state);
+                snap.dflash_v[0].copy_from_slice(&self.dflash_state);
             }
             Ok(())
         }
@@ -1166,6 +1454,9 @@ mod tests {
         ) -> Result<()> {
             if self.has_swa {
                 self.slot_swa_state[slot].copy_from_slice(&snap.swa_k[0]);
+            }
+            if slot == 0 && self.dflash.is_some() {
+                self.dflash_state.copy_from_slice(&snap.dflash_k[0]);
             }
             Ok(())
         }
@@ -1312,5 +1603,51 @@ mod tests {
         let step1 = mg.step_greedy(first).unwrap();
         assert_eq!(mg.position(), 5);
         assert_eq!(step1, ((first as usize + 4 + 52) % 64) as u32);
+    }
+
+    #[test]
+    fn generic_engine_dflash2_spec_step_stats_and_snapshot_restore() {
+        let mut mg_spec =
+            DecoderArchSpec::from_hf_config_str(r#"{"model_type": "muse_glimmer"}"#).unwrap();
+        mg_spec.vocab = 64;
+        let backend = MockDecoderBackend::with_dflash(mg_spec, 2, Some(Dflash2Spec::new(4, 4)));
+        let mut engine = GenericDecoderEngine::from_backend(backend, 4096, 2, 16).unwrap();
+        assert!(engine.has_dflash());
+        assert!(engine.has_spec());
+
+        // Prefill with savepoint at 6, verify DFlash context committed.
+        let prompt: Vec<u32> = (1..11).collect();
+        let r1 = engine
+            .prefill_slot_cached(0, &prompt, &prompt, &[], &[6], greedy())
+            .unwrap();
+        assert_eq!(r1.cached_tokens, 0);
+        assert_eq!(engine.backend().dflash_ctx_len, 10);
+
+        // Script first two draft tokens to match exact target predictions, third to mismatch.
+        let d0 = engine.backend().predict_next(r1.first_token, 10);
+        let d1 = engine.backend().predict_next(d0, 11);
+        let d2_bad = (engine.backend().predict_next(d1, 12) + 5) % 64;
+        let corr = engine.backend().predict_next(d1, 12);
+        engine.backend_mut().scripted_drafts = vec![d0, d1, d2_bad];
+
+        let out = engine
+            .spec_step_slot0(r1.first_token, 16, greedy())
+            .unwrap();
+        assert_eq!(out.drafted, 3);
+        assert_eq!(out.tokens, vec![d0, d1, corr]);
+        assert_eq!(engine.position(), 13);
+        assert_eq!(engine.backend().dflash_ctx_len, 13);
+        assert_eq!(engine.dflash_stats().rounds, 1);
+        assert_eq!(engine.dflash_stats().accepted, 2);
+        assert_eq!(engine.dflash_stats().proposed, 3);
+
+        // Fork at savepoint 6 -> live prefix reuse rewinds DFlash ctx_len to 6 then commits 2 new tokens -> 8.
+        let mut fork = prompt[..6].to_vec();
+        fork.extend([30, 31]);
+        let r2 = engine
+            .prefill_slot_cached(0, &fork, &fork, &[], &[], greedy())
+            .unwrap();
+        assert_eq!(r2.cached_tokens, 6);
+        assert_eq!(engine.backend().dflash_ctx_len, 8);
     }
 }
