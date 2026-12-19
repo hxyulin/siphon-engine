@@ -1787,29 +1787,76 @@ mod tests {
         SamplingParams::GREEDY
     }
 
-    /// Runs identical prefill, multi-step decode, and 2-slot batched decode on `cpu` and `gpu`,
-    /// asserting exact greedy token match and `max_abs_logit_diff < 5e-2` at every step.
-    fn assert_cpu_vs_backend_parity<G: DecoderBackend>(
-        label: &str,
-        cpu: &mut GenericCpuDecoderModel,
-        gpu: &mut GenericDecoderEngine<G>,
+    struct BackendTrace {
+        prefill_logits: Vec<f32>,
+        decode_logits: Vec<Vec<f32>>,
+        gen_tokens: Vec<u32>,
+        batch_prefill_tokens: [u32; 2],
+        batch_decode_tokens: Vec<Vec<u32>>,
+    }
+
+    fn run_backend_trace<B: DecoderBackend>(
+        engine: &mut GenericDecoderEngine<B>,
         prompt: &[u32],
         decode_steps: usize,
         slot0_prompt: &[u32],
         slot1_prompt: &[u32],
-    ) {
+    ) -> BackendTrace {
+        let prefill_logits = engine.prefill(prompt).unwrap();
+        let mut cur = argmax_f32(&prefill_logits);
+        let mut gen_tokens = Vec::with_capacity(decode_steps + 1);
+        gen_tokens.push(cur);
+        let mut decode_logits = Vec::with_capacity(decode_steps);
+        for _ in 0..decode_steps {
+            let logits = engine.step(cur).unwrap();
+            cur = argmax_f32(&logits);
+            gen_tokens.push(cur);
+            decode_logits.push(logits);
+        }
+
+        engine.reset_slot(0);
+        engine.reset_slot(1);
+        let t0 = engine.prefill_slot(0, slot0_prompt, greedy()).unwrap();
+        let t1 = engine.prefill_slot(1, slot1_prompt, greedy()).unwrap();
+        let mut b_toks = vec![t0, t1];
+        let mut batch_decode_tokens = Vec::with_capacity(3);
+        for _ in 0..3 {
+            b_toks = engine
+                .step_batch_tokens(&[0, 1], &b_toks, &[greedy(), greedy()])
+                .unwrap();
+            batch_decode_tokens.push(b_toks.clone());
+        }
+
+        BackendTrace {
+            prefill_logits,
+            decode_logits,
+            gen_tokens,
+            batch_prefill_tokens: [t0, t1],
+            batch_decode_tokens,
+        }
+    }
+
+    /// Asserts exact greedy token parity and bounded `max_abs_logit_diff < 5e-2` across prefill,
+    /// multi-step autoregressive decode, and 2-slot batched decode between two backend traces.
+    fn assert_traces_parity(
+        ckpt_label: &str,
+        name_a: &str,
+        a: &BackendTrace,
+        name_b: &str,
+        b: &BackendTrace,
+        prompt_len: usize,
+    ) -> f32 {
+        let label = format!("{ckpt_label} {name_a} vs {name_b}");
         let mut worst_diff = 0.0_f32;
 
         // 1. Prefill parity
-        let cpu_pre = cpu.prefill(prompt).unwrap();
-        let gpu_pre = gpu.prefill(prompt).unwrap();
-        let pre_diff = max_abs_diff(&cpu_pre, &gpu_pre);
+        let pre_diff = max_abs_diff(&a.prefill_logits, &b.prefill_logits);
         worst_diff = worst_diff.max(pre_diff);
-        let cpu_tok0 = argmax_f32(&cpu_pre);
-        let gpu_tok0 = argmax_f32(&gpu_pre);
+        let a_tok0 = argmax_f32(&a.prefill_logits);
+        let b_tok0 = argmax_f32(&b.prefill_logits);
         assert_eq!(
-            cpu_tok0, gpu_tok0,
-            "[{label}] prefill greedy token mismatch: cpu={cpu_tok0} gpu={gpu_tok0} (max_abs={pre_diff:.5})"
+            a_tok0, b_tok0,
+            "[{label}] prefill greedy token mismatch: {name_a}={a_tok0} {name_b}={b_tok0} (max_abs={pre_diff:.5})"
         );
         assert!(
             pre_diff < 5e-2,
@@ -1817,64 +1864,170 @@ mod tests {
         );
 
         // 2. Multi-step autoregressive decode parity
-        let mut cur = cpu_tok0;
-        let mut cpu_gen = vec![cpu_tok0];
-        let mut gpu_gen = vec![gpu_tok0];
-        for step_idx in 0..decode_steps {
-            let cpu_l = cpu.step(cur).unwrap();
-            let gpu_l = gpu.step(cur).unwrap();
-            let diff = max_abs_diff(&cpu_l, &gpu_l);
+        assert_eq!(a.decode_logits.len(), b.decode_logits.len());
+        for (step_idx, (la, lb)) in a.decode_logits.iter().zip(&b.decode_logits).enumerate() {
+            let diff = max_abs_diff(la, lb);
             worst_diff = worst_diff.max(diff);
-            let ct = argmax_f32(&cpu_l);
-            let gt = argmax_f32(&gpu_l);
+            let ta = argmax_f32(la);
+            let tb = argmax_f32(lb);
             assert_eq!(
-                ct, gt,
-                "[{label}] decode step {step_idx} greedy token mismatch: cpu={ct} gpu={gt} (max_abs={diff:.5})"
+                ta, tb,
+                "[{label}] decode step {step_idx} greedy token mismatch: {name_a}={ta} {name_b}={tb} (max_abs={diff:.5})"
             );
             assert!(
                 diff < 5e-2,
                 "[{label}] decode step {step_idx} max_abs_logit_diff {diff:.5} >= 5e-2"
             );
-            cpu_gen.push(ct);
-            gpu_gen.push(gt);
-            cur = ct;
         }
-        assert_eq!(cpu_gen, gpu_gen);
+        assert_eq!(
+            a.gen_tokens, b.gen_tokens,
+            "[{label}] generated token sequence mismatch"
+        );
 
         // 3. Multi-slot batched decode parity
-        cpu.reset_slot(0);
-        cpu.reset_slot(1);
-        gpu.reset_slot(0);
-        gpu.reset_slot(1);
-
-        let c0 = cpu.prefill_slot(0, slot0_prompt, greedy()).unwrap();
-        let g0 = gpu.prefill_slot(0, slot0_prompt, greedy()).unwrap();
-        assert_eq!(c0, g0, "[{label}] batch slot 0 prefill token mismatch");
-
-        let c1 = cpu.prefill_slot(1, slot1_prompt, greedy()).unwrap();
-        let g1 = gpu.prefill_slot(1, slot1_prompt, greedy()).unwrap();
-        assert_eq!(c1, g1, "[{label}] batch slot 1 prefill token mismatch");
-
-        let mut b_toks = vec![c0, c1];
-        for bstep in 0..3 {
-            let c_next = cpu
-                .step_batch_tokens(&[0, 1], &b_toks, &[greedy(), greedy()])
-                .unwrap();
-            let g_next = gpu
-                .step_batch_tokens(&[0, 1], &b_toks, &[greedy(), greedy()])
-                .unwrap();
-            assert_eq!(
-                c_next, g_next,
-                "[{label}] batched decode step {bstep} mismatch: cpu={c_next:?} gpu={g_next:?}"
-            );
-            b_toks = c_next;
-        }
+        assert_eq!(
+            a.batch_prefill_tokens, b.batch_prefill_tokens,
+            "[{label}] batch prefill token mismatch: {name_a}={:?} {name_b}={:?}",
+            a.batch_prefill_tokens, b.batch_prefill_tokens
+        );
+        assert_eq!(
+            a.batch_decode_tokens, b.batch_decode_tokens,
+            "[{label}] batched decode mismatch: {name_a}={:?} {name_b}={:?}",
+            a.batch_decode_tokens, b.batch_decode_tokens
+        );
 
         eprintln!(
-            "[parity-oracle] {label}: PASS | prefill={} decode={} batch=2x3 | max_abs_logit_diff={worst_diff:.6} | tokens={cpu_gen:?}",
-            prompt.len(),
-            decode_steps,
+            "[parity-oracle] {label}: PASS | prefill={prompt_len} decode={} batch=2x3 | max_abs_logit_diff={worst_diff:.6} | tokens={:?}",
+            a.decode_logits.len(),
+            a.gen_tokens,
         );
+        worst_diff
+    }
+
+    #[cfg(feature = "vulkan")]
+    fn vulkan_16bit_available() -> bool {
+        if !laminar_runtime::vulkan::VulkanRuntime::is_available() {
+            return false;
+        }
+        match laminar_runtime::vulkan::VulkanRuntime::new() {
+            Ok(rt) => rt.device_info().supports_16bit_storage,
+            Err(err) => {
+                eprintln!("[parity-oracle] Vulkan runtime init failed ({err}); skipping Vulkan");
+                false
+            }
+        }
+    }
+
+    #[cfg(feature = "vulkan")]
+    fn try_load_vulkan_model(
+        dir: &Path,
+        capacity: usize,
+        max_batch: usize,
+    ) -> Option<crate::decoder_engine::GenericVulkanDecoderModel> {
+        if !vulkan_16bit_available() {
+            eprintln!(
+                "[parity-oracle] no Vulkan 1.3+ device with 16-bit storage on this host; skipping Vulkan leg"
+            );
+            return None;
+        }
+        Some(
+            crate::decoder_engine::GenericVulkanDecoderModel::load(dir, capacity, max_batch)
+                .expect("GenericVulkanDecoderModel::load on Vulkan 1.3+ 16-bit-storage device"),
+        )
+    }
+
+    /// Runs the full cross-backend parity oracle on `dir` (`RustCpu` + native GPU backend
+    /// `CUDA`/`Metal` + live `Vulkan` when `--features vulkan` and a 16-bit-storage Vulkan
+    /// device are present), asserting pairwise exact token match and bounded logit diff.
+    fn run_cross_backend_parity_oracle(
+        ckpt_label: &str,
+        dir: &Path,
+        prompt: &[u32],
+        decode_steps: usize,
+        slot0_prompt: &[u32],
+        slot1_prompt: &[u32],
+    ) {
+        let mut cpu = GenericCpuDecoderModel::load(dir, 128, 2).unwrap();
+        let cpu_trace =
+            run_backend_trace(&mut cpu, prompt, decode_steps, slot0_prompt, slot1_prompt);
+
+        #[cfg(target_os = "macos")]
+        let native_pair = {
+            let mut metal =
+                crate::decoder_engine::GenericMetalDecoderModel::load(dir, 128, 2).unwrap();
+            let metal_trace =
+                run_backend_trace(&mut metal, prompt, decode_steps, slot0_prompt, slot1_prompt);
+            let diff = assert_traces_parity(
+                ckpt_label,
+                "RustCpu",
+                &cpu_trace,
+                "Metal",
+                &metal_trace,
+                prompt.len(),
+            );
+            Some(("Metal", metal_trace, diff))
+        };
+
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        let native_pair = {
+            let mut cuda =
+                crate::decoder_engine::GenericCudaDecoderModel::load(dir, 128, 2).unwrap();
+            let cuda_trace =
+                run_backend_trace(&mut cuda, prompt, decode_steps, slot0_prompt, slot1_prompt);
+            let diff = assert_traces_parity(
+                ckpt_label,
+                "RustCpu",
+                &cpu_trace,
+                "CUDA",
+                &cuda_trace,
+                prompt.len(),
+            );
+            Some(("CUDA", cuda_trace, diff))
+        };
+
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+        let native_pair: Option<(&'static str, BackendTrace, f32)> = {
+            assert_eq!(cpu_trace.prefill_logits.len(), 64);
+            None
+        };
+
+        #[cfg(feature = "vulkan")]
+        if let Some(mut vulkan) = try_load_vulkan_model(dir, 128, 2) {
+            let vk_trace = run_backend_trace(
+                &mut vulkan,
+                prompt,
+                decode_steps,
+                slot0_prompt,
+                slot1_prompt,
+            );
+            let cpu_vs_vk = assert_traces_parity(
+                ckpt_label,
+                "RustCpu",
+                &cpu_trace,
+                "Vulkan",
+                &vk_trace,
+                prompt.len(),
+            );
+            if let Some((native_name, ref native_trace, cpu_vs_native)) = native_pair {
+                let native_vs_vk = assert_traces_parity(
+                    ckpt_label,
+                    native_name,
+                    native_trace,
+                    "Vulkan",
+                    &vk_trace,
+                    prompt.len(),
+                );
+                eprintln!(
+                    "[parity-oracle-3way] {ckpt_label}: RustCpu == {native_name} == Vulkan PASS | \
+                     cpu_vs_{native_name}={cpu_vs_native:.6} cpu_vs_Vulkan={cpu_vs_vk:.6} \
+                     {native_name}_vs_Vulkan={native_vs_vk:.6} | tokens={:?}",
+                    cpu_trace.gen_tokens,
+                );
+            }
+        }
+
+        #[cfg(not(feature = "vulkan"))]
+        let _ = native_pair;
     }
 
     #[test]
@@ -1882,48 +2035,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         write_synthetic_qwen3_bf16_ckpt(dir.path());
 
-        let mut cpu = GenericCpuDecoderModel::load(dir.path(), 128, 2).unwrap();
         let prompt = [3u32, 17, 42, 7, 29, 51];
         let s0 = [5u32, 11, 23, 37, 41];
         let s1 = [9u32, 19, 31];
-
-        #[cfg(target_os = "macos")]
-        {
-            let mut metal =
-                crate::decoder_engine::GenericMetalDecoderModel::load(dir.path(), 128, 2).unwrap();
-            assert_cpu_vs_backend_parity(
-                "qwen3_bf16 CPU vs Metal",
-                &mut cpu,
-                &mut metal,
-                &prompt,
-                4,
-                &s0,
-                &s1,
-            );
-        }
-
-        #[cfg(any(target_os = "linux", target_os = "windows"))]
-        {
-            let mut cuda =
-                crate::decoder_engine::GenericCudaDecoderModel::load(dir.path(), 128, 2).unwrap();
-            assert_cpu_vs_backend_parity(
-                "qwen3_bf16 CPU vs CUDA",
-                &mut cpu,
-                &mut cuda,
-                &prompt,
-                4,
-                &s0,
-                &s1,
-            );
-        }
-
-        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-        {
-            let logits = cpu.prefill(&prompt).unwrap();
-            assert_eq!(logits.len(), 64);
-            let t0 = argmax_f32(&logits);
-            let _ = cpu.step_greedy(t0).unwrap();
-        }
+        run_cross_backend_parity_oracle("qwen3_bf16", dir.path(), &prompt, 4, &s0, &s1);
     }
 
     #[test]
@@ -1931,49 +2046,56 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         write_synthetic_muse_glimmer_nvfp4_ckpt(dir.path());
 
-        let mut cpu = GenericCpuDecoderModel::load(dir.path(), 128, 2).unwrap();
         // 38 tokens > swa_ring_cap (4 + 32 = 36) -> exercises BOTH SWA window masking AND ring wrap!
         let prompt: Vec<u32> = (0u32..38).map(|i| (i * 7 + 3) % 64).collect();
         let s0: Vec<u32> = (0u32..37).map(|i| (i * 5 + 1) % 64).collect();
         let s1 = [12u32, 24, 36, 48, 60];
+        run_cross_backend_parity_oracle(
+            "muse_glimmer_nvfp4_swa_wrap",
+            dir.path(),
+            &prompt,
+            4,
+            &s0,
+            &s1,
+        );
+    }
 
-        #[cfg(target_os = "macos")]
-        {
-            let mut metal =
-                crate::decoder_engine::GenericMetalDecoderModel::load(dir.path(), 128, 2).unwrap();
-            assert_cpu_vs_backend_parity(
-                "muse_glimmer_nvfp4_swa_wrap CPU vs Metal",
-                &mut cpu,
-                &mut metal,
-                &prompt,
-                4,
-                &s0,
-                &s1,
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn vulkan_vs_cpu_and_cuda_end_to_end_safetensors_parity() {
+        if !vulkan_16bit_available() {
+            eprintln!(
+                "[parity-oracle] skipping vulkan_vs_cpu_and_cuda_end_to_end_safetensors_parity: \
+                 no Vulkan 1.3+ device with 16-bit storage available"
             );
+            return;
         }
 
-        #[cfg(any(target_os = "linux", target_os = "windows"))]
-        {
-            let mut cuda =
-                crate::decoder_engine::GenericCudaDecoderModel::load(dir.path(), 128, 2).unwrap();
-            assert_cpu_vs_backend_parity(
-                "muse_glimmer_nvfp4_swa_wrap CPU vs CUDA",
-                &mut cpu,
-                &mut cuda,
-                &prompt,
-                4,
-                &s0,
-                &s1,
-            );
-        }
+        // 1. Qwen 3 BF16 (QK-norm + RoPE + SwiGLU + multi-slot batching)
+        let qwen_dir = tempfile::tempdir().unwrap();
+        write_synthetic_qwen3_bf16_ckpt(qwen_dir.path());
+        run_cross_backend_parity_oracle(
+            "qwen3_bf16",
+            qwen_dir.path(),
+            &[3u32, 17, 42, 7, 29, 51],
+            4,
+            &[5u32, 11, 23, 37, 41],
+            &[9u32, 19, 31],
+        );
 
-        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-        {
-            let logits = cpu.prefill(&prompt).unwrap();
-            assert_eq!(logits.len(), 64);
-            let t0 = argmax_f32(&logits);
-            let _ = cpu.step_greedy(t0).unwrap();
-        }
+        // 2. Muse Glimmer NVFP4 + SWA ring wrap (38 tokens > swa_ring_cap 36)
+        let mg_dir = tempfile::tempdir().unwrap();
+        write_synthetic_muse_glimmer_nvfp4_ckpt(mg_dir.path());
+        let prompt: Vec<u32> = (0u32..38).map(|i| (i * 7 + 3) % 64).collect();
+        let s0: Vec<u32> = (0u32..37).map(|i| (i * 5 + 1) % 64).collect();
+        run_cross_backend_parity_oracle(
+            "muse_glimmer_nvfp4_swa_wrap",
+            mg_dir.path(),
+            &prompt,
+            4,
+            &s0,
+            &[12u32, 24, 36, 48, 60],
+        );
     }
 
     #[test]
