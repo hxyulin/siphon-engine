@@ -98,6 +98,7 @@ pub struct Mistral5Special {
 #[derive(Clone, Copy, Debug)]
 pub struct MuseGlimmerSpecial {
     pub begin_of_text: u32,
+    pub end_of_text: Option<u32>,
     pub start: u32,
     pub message: u32,
     pub eot: u32,
@@ -418,7 +419,10 @@ impl Thinking {
     ) -> Ending<'a> {
         match (self, ending) {
             (Self::Off, Ending::Generate)
-                if !matches!(protocol, ChatProtocol::Inkling(_)) || tools.is_empty() =>
+                if !matches!(
+                    protocol,
+                    ChatProtocol::Inkling(_) | ChatProtocol::MuseGlimmer(_)
+                ) || tools.is_empty() =>
             {
                 Ending::Answer
             }
@@ -580,6 +584,7 @@ impl Vocab {
         {
             ChatProtocol::MuseGlimmer(MuseGlimmerSpecial {
                 begin_of_text: id(&["<|begin_of_text|>"])?,
+                end_of_text: opt_id(&["<|end_of_text|>"]),
                 start: id(&["<|start|>"])?,
                 message: id(&["<|message|>"])?,
                 eot: id(&["<|eot|>"])?,
@@ -849,7 +854,15 @@ impl Vocab {
             }
             ChatProtocol::DeepSeek(d) => vec![d.eos],
             ChatProtocol::Mistral5(m) => vec![m.eos],
-            ChatProtocol::MuseGlimmer(m) => vec![m.eot],
+            ChatProtocol::MuseGlimmer(m) => {
+                let mut out = vec![m.eot];
+                if let Some(eot) = m.end_of_text
+                    && eot != m.eot
+                {
+                    out.push(eot);
+                }
+                out
+            }
             ChatProtocol::Generic(g) => vec![g.eos],
         }
     }
@@ -2078,9 +2091,9 @@ impl Vocab {
         if !has_custom_strength && !matches!(ending, Ending::Answer) {
             let strength = if effort <= 0.35 {
                 8u32
-            } else if effort <= 0.6 {
+            } else if effort <= 0.75 {
                 32u32
-            } else if effort <= 0.85 {
+            } else if effort <= 0.95 {
                 256u32
             } else {
                 512u32
@@ -3343,5 +3356,26 @@ pub(crate) mod tests {
         parser.finish_into(&vocab, &mut delta);
         assert_eq!(delta.reasoning, "plan");
         assert_eq!(delta.content, "answer");
+    }
+
+    #[test]
+    fn muse_glimmer_thinking_off_and_strength_buckets() {
+        let proto = ChatProtocol::MuseGlimmer(MuseGlimmerSpecial {
+            begin_of_text: 200_000,
+            end_of_text: Some(200_001),
+            start: 200_022,
+            message: 200_023,
+            eot: 200_008,
+            eom: 200_007,
+        });
+        assert!(matches!(
+            Thinking::Off.ending_for(proto, Ending::Generate, &[]),
+            Ending::Answer
+        ));
+        let tool = vec![json!({"type": "function", "function": {"name": "ping"}})];
+        assert!(matches!(
+            Thinking::Off.ending_for(proto, Ending::Generate, &tool),
+            Ending::Generate
+        ));
     }
 }

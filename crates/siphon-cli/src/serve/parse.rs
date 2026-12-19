@@ -443,7 +443,7 @@ impl Parser {
                     self.tool.clear();
                     self.tool_name = vocab.encode(recipient);
                 }
-            } else if id == m.eom || id == m.eot {
+            } else if id == m.eom || id == m.eot || m.end_of_text == Some(id) {
                 self.end_tool(vocab, delta);
                 self.state = State::Text;
             } else if vocab.is_special(id) {
@@ -805,7 +805,7 @@ fn parse_atem_tool_calls(raw: &str, fallback_name: Option<&str>) -> Vec<ToolCall
         rest = next;
     }
     if calls.is_empty()
-        && raw.contains("<atem:parameter")
+        && (raw.contains("<atem:parameter") || raw.contains("</atem:invoke>"))
         && let Some(name) = fallback_name
     {
         calls.push(ToolCall {
@@ -1737,5 +1737,12 @@ mod tests {
         assert_eq!(parsed["days"], 3);
         assert_eq!(parsed["metric"], true);
         assert_eq!(parsed["tags"], serde_json::json!(["rain", "wind"]));
+
+        // Forced zero-arg tool call (`Ending::Call("ping")` prefills `<atem:invoke name="ping">\n`).
+        let zero_arg =
+            parse_atem_tool_calls("</atem:invoke>\n</atem:function_calls>", Some("ping"));
+        assert_eq!(zero_arg.len(), 1);
+        assert_eq!(zero_arg[0].name, "ping");
+        assert_eq!(zero_arg[0].arguments, "{}");
     }
 }

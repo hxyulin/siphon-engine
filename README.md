@@ -102,22 +102,24 @@ Siphon natively runs **Muse Glimmer 1.5 30B** (`W4A16_NVFP4`, 52 layers: 39 SWA-
 
 | Device | Precision & KV | Plain Decode (`M=1`) | DFlash-2 (`M=16`) | Context / VRAM |
 | --- | --- | ---: | ---: | ---: |
-| **RTX 5090** (`sm_120a`, 32 GB) | Exact `W4A16_NVFP4` · `BF16` KV | **97.4 tok/s** (`10.3 ms`) | **236–308.6 tok/s** (`15.7 ms/rd`, `64/64` exact) | `16.34 GiB` weights |
-| **RTX 5090** (`sm_120a`, 32 GB) | Exact `W4A16_NVFP4` · `NVFP4` KV | **94.9 tok/s** (`10.5 ms`) | **280.2 tok/s** (`16.9 ms/rd`, `4.72 tok/rd`) | **1,048,576 tok** (`20.1 GiB` total) |
-| **Apple M5 Max** (128 GB, **Metal 4 NA**) | Exact `W4A16_NVFP4` · `NVFP4` KV | **33.6 tok/s** (`29.8 ms`) | **60.0 tok/s** (`78.8 ms/rd`, `1.79×` plain) | `16.34 GiB` · `287 tok/s` prefill |
+| **RTX 5090** (`sm_120a`, 32 GB) | Exact `W4A16_NVFP4` · `BF16` KV | **97.4 tok/s** (`10.3 ms`) | **308.6 tok/s** (`15.7 ms/rd`, `64/64` exact) | `16.34 GiB` weights |
+| **RTX 5090** (`sm_120a`, 32 GB) | Exact `W4A16_NVFP4` · `NVFP4` KV | **94.9 tok/s** (`10.5 ms`) | **280.2 tok/s** · **407–576 tok/s** tool-call | **1,048,576 tok** (`20.1 GiB` total) |
+| **RTX 4090** (`sm_89`, 24 GB) | Exact `W4A16_NVFP4` · `BF16` KV | **56.4 tok/s** (`17.7 ms`) | **238.4 tok/s** (`25.4 ms/rd`, `64/64` exact) | `16.34 GiB` weights |
+| **RTX 4090** (`sm_89`, 24 GB) | Exact `W4A16_NVFP4` · `NVFP4` KV | **55.8 tok/s** (`17.9 ms`) | **238.0 tok/s** · **289–401 tok/s** tool-call | **1,048,576 tok** (`20.7 GiB / 24 GiB`) |
+| **Apple M5 Max** (128 GB, **Metal 4 NA**) | Exact `W4A16_NVFP4` · `NVFP4` KV | **33.6 tok/s** (`29.8 ms`) | **60.0 tok/s** · **84–99 tok/s** tool-call | `16.34 GiB` · `287 tok/s` prefill |
 | **Apple M5 Max** (128 GB, **Metal 4 NA**) | Exact `W4A16_NVFP4` · `BF16` KV | **33.6 tok/s** | **49.2 tok/s** (`64/64` exact greedy parity) | Auto MSL 3.1 fallback (`M1–M4`) |
 
 ```sh
-# NVIDIA RTX 5090 — DFlash-2 + 1M NVFP4 KV cache (280 tok/s, 20.1 GiB VRAM)
+# NVIDIA RTX 5090 (32 GB) or RTX 4090 (24 GB) — DFlash-2 + 1M NVFP4 KV cache
 pixi run cargo build --release -p siphon-cli
 target/release/siphon serve /path/to/Muse-Glimmer-1.5-30B-NVFP4 \
-  --dflash /path/to/Muse-Glimmer-1.5-30B-NVFP4-assistant \
+  --drafter /path/to/Muse-Glimmer-1.5-30B-NVFP4-assistant \
   --kv nvfp4 --context 1048576
 
 # Apple Silicon Mac (M5+ uses Metal 4 Neural Accelerators automatically)
 cargo build --release -p siphon-cli
 target/release/siphon serve /path/to/Muse-Glimmer-1.5-30B-NVFP4 \
-  --backend metal --dflash /path/to/Muse-Glimmer-1.5-30B-NVFP4-assistant --kv nvfp4
+  --backend metal --drafter /path/to/Muse-Glimmer-1.5-30B-NVFP4-assistant --kv nvfp4
 ```
 
 ## Mistral 5 (`NemoChonk-Nano-95B-A7B`) on CUDA & Apple Silicon Metal
