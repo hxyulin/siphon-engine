@@ -44,6 +44,11 @@ pub(super) fn start(options: &Options, stop: Vec<u32>) -> anyhow::Result<Engine>
 
     let mut model = MuseGlimmerCudaModel::new(&options.model_dir, dflash_dir, kv_mode, capacity)
         .context("loading Muse Glimmer 1.5 CUDA model")?;
+    if options.vision.is_some() {
+        model
+            .attach_vision(&options.model_dir)
+            .context("loading Muse Glimmer 1.5 CUDA vision encoder")?;
+    }
     #[expect(clippy::cast_precision_loss, reason = "display GiB")]
     let gib = model.total_weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0);
     let dflash_desc = dflash_dir.map_or("off".to_owned(), |p| {
@@ -53,10 +58,11 @@ pub(super) fn start(options: &Options, stop: Vec<u32>) -> anyhow::Result<Engine>
         )
     });
     log!(
-        "Muse Glimmer 1.5 CUDA engine ready: {} | kv={:?} | dflash2={} | weights={gib:.2} GiB | context={capacity}",
+        "Muse Glimmer 1.5 CUDA engine ready: {} | kv={:?} | dflash2={} | vision={} | weights={gib:.2} GiB | context={capacity}",
         model.device_name(),
         model.kv_mode(),
         dflash_desc,
+        if model.has_vision() { "on" } else { "off" },
     );
 
     let queue = options.queue.max(1);
@@ -165,15 +171,21 @@ fn run_job(
     let mut rng = sampling.seed;
 
     let t_pre = Instant::now();
-    model.reset();
-    let first_tok = match model.prefill(&job.prompt) {
-        Ok(logits) => sample_logits_host(&logits, &sampling, &mut rng),
-        Err(e) => {
-            let _ = job.events.send(Event::Failed(format!("{e:#}")));
-            return;
-        }
-    };
+    let cache_key = job.key.as_deref().unwrap_or(&job.prompt);
+    let image_refs: Vec<(usize, &siphon::vision::PreparedImage)> =
+        job.images.iter().map(|pi| (pi.offset, &pi.image)).collect();
+    let (first_tok, cached_tokens) =
+        match model.prefill_cached_with_images(&job.prompt, cache_key, &image_refs) {
+            Ok((logits, cached)) => (sample_logits_host(&logits, &sampling, &mut rng), cached),
+            Err(e) => {
+                let _ = job.events.send(Event::Failed(format!("{e:#}")));
+                return;
+            }
+        };
     let prefill_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
+    if cached_tokens > 0 {
+        let _ = job.events.send(Event::Cached(cached_tokens));
+    }
 
     if !job.ignore_eos && stop.contains(&first_tok) {
         let _ = job.events.send(Event::Done(Finish::Stop));
@@ -268,9 +280,10 @@ fn run_job(
         0.0
     };
     log!(
-        "[{}] muse_glimmer cuda done: prompt={} ({prefill_ms:.1} ms), gen={generated} ({dec_tps:.1} tok/s), finish={finish:?}",
+        "[{}] muse_glimmer cuda done: prompt={} cached={} ({prefill_ms:.1} ms), gen={generated} ({dec_tps:.1} tok/s), finish={finish:?}",
         job.label,
         job.prompt.len(),
+        cached_tokens,
     );
     let _ = job.events.send(Event::Done(finish));
 }

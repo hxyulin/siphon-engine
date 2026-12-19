@@ -122,7 +122,7 @@ impl ModelArch {
                 serve_metal: true,
                 serve_mlx: false,
                 plan: false,
-                vision: false,
+                vision: true,
                 prefix_cache: true,
                 host_cache: false,
                 abliterate: false,

@@ -2004,6 +2004,7 @@ impl Vocab {
         };
 
         let mut ids = Vec::with_capacity(messages.len().saturating_mul(32).max(128));
+        let mut images = Collector::new(self.vision.as_ref());
         ids.push(m.begin_of_text);
 
         let mut first_system = None;
@@ -2151,7 +2152,6 @@ impl Vocab {
             let open = continuing && idx + 1 == rest.len();
             let at = |e: InvalidRequest| e.within(format_args!("messages[{i}]"));
             let role = message_role(message).map_err(at)?;
-            let text = extract_text_content(message).map_err(at)?;
             let next_same_role = rest
                 .get(idx + 1)
                 .and_then(|n| n.get("role"))
@@ -2160,6 +2160,7 @@ impl Vocab {
             let end_tok = if next_same_role { m.eom } else { m.eot };
             match role {
                 "system" | "developer" => {
+                    let text = extract_text_content(message).map_err(at)?;
                     ids.push(m.start);
                     self.encode_into(role, &mut ids);
                     ids.push(m.message);
@@ -2167,13 +2168,33 @@ impl Vocab {
                     ids.push(m.eot);
                 }
                 "user" => {
+                    let msg_parts = parts(message, false).map_err(at)?;
                     ids.push(m.start);
                     self.encode_into("user", &mut ids);
                     ids.push(m.message);
-                    self.encode_into(&esc(&text), &mut ids);
+                    for (j, part) in msg_parts.into_iter().enumerate() {
+                        match part {
+                            Part::Text(t) => self.encode_into(&esc(t), &mut ids),
+                            Part::Image(img) => {
+                                let pos = ids.len();
+                                let img_ids = images
+                                    .image(img, pos)
+                                    .map_err(|e| at(e.within(format_args!("content[{j}]"))))?;
+                                ids.extend_from_slice(&img_ids);
+                            }
+                            Part::Video(vid) => {
+                                let pos = ids.len();
+                                let vid_ids = images
+                                    .video(vid, pos, &|t, out| self.encode_into(t, out))
+                                    .map_err(|e| at(e.within(format_args!("content[{j}]"))))?;
+                                ids.extend_from_slice(&vid_ids);
+                            }
+                        }
+                    }
                     ids.push(m.eot);
                 }
                 "tool" => {
+                    let msg_parts = parts(message, false).map_err(at)?;
                     let tname = message
                         .get("name")
                         .and_then(Value::as_str)
@@ -2189,16 +2210,33 @@ impl Vocab {
                     self.encode_into(&format!("tool {}", esc_header(&tname)), &mut ids);
                     ids.push(m.message);
                     self.encode_into(
-                        &format!(
-                            "<tool_output name=\"{}\">\n{}\n</tool_output>",
-                            esc_attr(&tname),
-                            esc(&text)
-                        ),
+                        &format!("<tool_output name=\"{}\">\n", esc_attr(&tname)),
                         &mut ids,
                     );
+                    for (j, part) in msg_parts.into_iter().enumerate() {
+                        match part {
+                            Part::Text(t) => self.encode_into(&esc(t), &mut ids),
+                            Part::Image(img) => {
+                                let pos = ids.len();
+                                let img_ids = images
+                                    .image(img, pos)
+                                    .map_err(|e| at(e.within(format_args!("content[{j}]"))))?;
+                                ids.extend_from_slice(&img_ids);
+                            }
+                            Part::Video(vid) => {
+                                let pos = ids.len();
+                                let vid_ids = images
+                                    .video(vid, pos, &|t, out| self.encode_into(t, out))
+                                    .map_err(|e| at(e.within(format_args!("content[{j}]"))))?;
+                                ids.extend_from_slice(&vid_ids);
+                            }
+                        }
+                    }
+                    self.encode_into("\n</tool_output>", &mut ids);
                     ids.push(m.eot);
                 }
                 "assistant" => {
+                    let text = extract_text_content(message).map_err(at)?;
                     if let Some(rc) = message
                         .get("reasoning_content")
                         .or_else(|| message.get("reasoning"))
@@ -2306,7 +2344,7 @@ impl Vocab {
 
         Ok(Rendered {
             ids,
-            images: Vec::new(),
+            images: images.images,
         })
     }
 
@@ -3377,5 +3415,99 @@ pub(crate) mod tests {
             Thinking::Off.ending_for(proto, Ending::Generate, &tool),
             Ending::Generate
         ));
+    }
+
+    #[test]
+    fn muse_glimmer_multimodal_user_renders_image_patch_tokens() {
+        use base64::Engine as _;
+        use image::{ImageFormat, Rgb, RgbImage};
+        use siphon::muse_glimmer_vision::MuseGlimmerVisionConfig;
+        use tokenizers::{
+            AddedToken,
+            models::bpe::{BPE, Vocab as BpeVocab},
+            pre_tokenizers::byte_level::ByteLevel,
+        };
+
+        use crate::serve::vision::{DEFAULT_MAX_IMAGES, VisionProcessor};
+
+        let inv = byte_level_inverse();
+        let mut byte_to_char = ['\0'; 256];
+        for (code, &byte) in inv.iter().enumerate() {
+            if byte != u16::MAX {
+                byte_to_char[usize::from(byte)] = char::from_u32(code as u32).unwrap();
+            }
+        }
+        let mut map = BpeVocab::default();
+        for b in 0..=255u8 {
+            map.insert(byte_to_char[usize::from(b)].to_string(), u32::from(b));
+        }
+        let bpe = BPE::builder()
+            .vocab_and_merges(map, Vec::new())
+            .build()
+            .unwrap();
+        let mut tok = Tokenizer::new(bpe);
+        let bl = ByteLevel::default().add_prefix_space(false);
+        tok.with_pre_tokenizer(Some(bl));
+        tok.with_decoder(Some(bl));
+        let specials = [
+            "<|begin_of_text|>",
+            "<|end_of_text|>",
+            "<|start|>",
+            "<|message|>",
+            "<|eot|>",
+            "<|eom|>",
+            "<|image_start|>",
+            "<|image_end|>",
+            "<|patch|>",
+        ];
+        let added: Vec<AddedToken> = specials
+            .iter()
+            .map(|&s| AddedToken::from(s, true))
+            .collect();
+        let _ = tok.add_special_tokens(added);
+        let img_start_id = tok.token_to_id("<|image_start|>").unwrap();
+        let img_end_id = tok.token_to_id("<|image_end|>").unwrap();
+        let patch_id = tok.token_to_id("<|patch|>").unwrap();
+
+        let cfg_json = format!(
+            r#"{{"model_type":"muse_glimmer","image_token_id":{patch_id},"video_token_id":200091,"out_hidden_size":6144,"projector_hidden_size":4096,"text_config":{{"hidden_size":6656,"rms_norm_eps":1e-5}},"vision_config":{{"hidden_size":1536,"intermediate_size":8960,"num_hidden_layers":50,"num_attention_heads":16,"patch_size":14,"patch_temporal":2,"merge_size":2,"pos_emb_height":32,"pos_emb_width":32}}}}"#
+        );
+        let tok_json = format!(
+            r#"{{"added_tokens":[{{"id":{img_start_id},"content":"<|image_start|>"}},{{"id":{img_end_id},"content":"<|image_end|>"}},{{"id":{patch_id},"content":"<|patch|>"}}]}}"#
+        );
+        let cfg = MuseGlimmerVisionConfig::from_json_str(&cfg_json, None, Some(&tok_json))
+            .unwrap()
+            .with_max_pixels(1_000_000);
+        let proc = VisionProcessor::MuseGlimmer(cfg);
+        let vision = Vision::new(Box::new(proc), 28, patch_id, 1_000_000, DEFAULT_MAX_IMAGES);
+
+        let mut vocab = Vocab::from_tokenizer(tok).expect("muse_glimmer vocab");
+        vocab.set_vision(Some(vision));
+
+        let img = RgbImage::from_pixel(56, 28, Rgb([20, 40, 60]));
+        let mut png = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut png, ImageFormat::Png).unwrap();
+        let data_url = format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(png.into_inner())
+        );
+
+        let msgs = vec![json!({
+            "role": "user",
+            "content": [
+                {"type": "image_url", "image_url": {"url": data_url}},
+                {"type": "text", "text": "Describe this image."}
+            ]
+        })];
+        let rendered = vocab
+            .render_prompt(&msgs, &[], 0.9, &Ending::Generate)
+            .expect("render muse_glimmer with image");
+        assert_eq!(rendered.images.len(), 1);
+        let pi = &rendered.images[0];
+        assert_eq!(pi.image.grid, [1, 2, 4]);
+        assert_eq!(pi.image.tokens(), 2);
+        assert_eq!(rendered.ids[pi.offset - 1], img_start_id);
+        assert_eq!(&rendered.ids[pi.positions()], &[patch_id, patch_id]);
+        assert_eq!(rendered.ids[pi.offset + 2], img_end_id);
     }
 }

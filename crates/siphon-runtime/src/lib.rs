@@ -56,6 +56,8 @@ pub mod model;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub mod muse_glimmer;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
+pub mod muse_glimmer_vision;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 pub mod ops;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub mod qwen4;

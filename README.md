@@ -96,25 +96,27 @@ curl -fsS http://127.0.0.1:8000/v1/chat/completions \
   -d '{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"What is 2 + 2?"}],"reasoning_effort":"none","max_tokens":32}'
 ```
 
-## Muse Glimmer 1.5 (`30B-NVFP4` + `DFlash-2` + 1M NVFP4 KV) on CUDA & Metal 4
+## Muse Glimmer 1.5 (`30B-NVFP4` + `DFlash-2` + `--vision` + 1M NVFP4 KV) on CUDA & Metal 4
 
-Siphon natively runs **Muse Glimmer 1.5 30B** (`W4A16_NVFP4`, 52 layers: 39 SWA-2048 + 13 global NoPE with gated attention) with **DFlash-2** block-16 speculative decoding and **1,048,576-token NVFP4 KV cache** (`3.73 GiB` KV VRAM) across **NVIDIA CUDA (`sm_120a` / `sm_89`)** and **Apple Silicon Metal** (**Metal 4 Neural Accelerators** via `mpp::tensor_ops::matmul2d` on M5+, automatic MSL 3.1 fallback on M1–M4).
+Siphon natively runs **Muse Glimmer 1.5 30B** (`W4A16_NVFP4`, 52 layers: 39 SWA-2048 + 13 global NoPE with gated attention, plus its 50-layer MXFP8/NVFP4 perception vision encoder via `--vision`) with **DFlash-2** block-16 speculative decoding, **1,048,576-token NVFP4 KV cache** (`3.73 GiB` KV VRAM), GQA-16 BF16 Tensor Core FlashAttention/FlashDecoding, GPU-side `top_k`/`top_p` verify sampling, and exact in-place prefix caching (`90 MiB` SWA/DFlash snapshot) across **NVIDIA CUDA (`sm_120a` / `sm_89`)** and **Apple Silicon Metal** (**Metal 4 Neural Accelerators** via `mpp::tensor_ops::matmul2d` on M5+, automatic MSL 3.1 fallback on M1–M4).
 
-| Device | Precision & KV | Plain Decode (`M=1`) | DFlash-2 (`M=16`) | Context / VRAM |
-| --- | --- | ---: | ---: | ---: |
-| **RTX 5090** (`sm_120a`, 32 GB) | Exact `W4A16_NVFP4` · `BF16` KV | **97.4 tok/s** (`10.3 ms`) | **308.6 tok/s** (`15.7 ms/rd`, `64/64` exact) | `16.34 GiB` weights |
-| **RTX 5090** (`sm_120a`, 32 GB) | Exact `W4A16_NVFP4` · `NVFP4` KV | **94.9 tok/s** (`10.5 ms`) | **280.2 tok/s** · **407–576 tok/s** tool-call | **1,048,576 tok** (`20.1 GiB` total) |
-| **RTX 4090** (`sm_89`, 24 GB) | Exact `W4A16_NVFP4` · `BF16` KV | **56.4 tok/s** (`17.7 ms`) | **238.4 tok/s** (`25.4 ms/rd`, `64/64` exact) | `16.34 GiB` weights |
-| **RTX 4090** (`sm_89`, 24 GB) | Exact `W4A16_NVFP4` · `NVFP4` KV | **55.8 tok/s** (`17.9 ms`) | **238.0 tok/s** · **289–401 tok/s** tool-call | **1,048,576 tok** (`20.7 GiB / 24 GiB`) |
-| **Apple M5 Max** (128 GB, **Metal 4 NA**) | Exact `W4A16_NVFP4` · `NVFP4` KV | **33.6 tok/s** (`29.8 ms`) | **60.0 tok/s** · **84–99 tok/s** tool-call | `16.34 GiB` · `287 tok/s` prefill |
-| **Apple M5 Max** (128 GB, **Metal 4 NA**) | Exact `W4A16_NVFP4` · `BF16` KV | **33.6 tok/s** | **49.2 tok/s** (`64/64` exact greedy parity) | Auto MSL 3.1 fallback (`M1–M4`) |
+| Device | Precision & KV | Plain Decode (`M=1`) | DFlash-2 (`M=16`) | 22K Prefill (Cold / Cached) | Context / VRAM |
+| --- | --- | ---: | ---: | ---: | ---: |
+| **RTX 5090** (`sm_120a`, 32 GB) | `W4A16` decode · QAT `W4A4` MLP prefill · `NVFP4` KV | **94.9–97.4 tok/s** | **280–309 tok/s** · **298 tok/s @ 22K** · **407–576 tok/s** tool-call | **5,200 tok/s** (`4.15 s`) / **`38.5 ms`** cached | **1M tok + `--vision`** (`23.1 GiB`) |
+| **RTX 4090** (`sm_89`, 24 GB) | Exact `W4A16_NVFP4` · `NVFP4` KV | **55.8–56.4 tok/s** | **238 tok/s** · **125 tok/s @ 22K** · **289–401 tok/s** tool-call | **1,967 tok/s** (`11.0 s`) / **`58.9 ms`** cached | **512K + `--vision`** (`20.7 GiB`) · **1M text** (`20.7 GiB`) |
+| **Apple M5 Max** (128 GB, **Metal 4 NA**) | Exact `W4A16_NVFP4` · `NVFP4` KV | **33.6 tok/s** | **60.0 tok/s** · **84–99 tok/s** tool-call | `287 tok/s` prefill | Auto MSL 3.1 fallback (`M1–M4`) |
 
 ```sh
-# NVIDIA RTX 5090 (32 GB) or RTX 4090 (24 GB) — DFlash-2 + 1M NVFP4 KV cache
+# NVIDIA RTX 5090 (32 GB) — DFlash-2 + Vision + 1M NVFP4 KV cache (23.1 GiB VRAM)
 pixi run cargo build --release -p siphon-cli
 target/release/siphon serve /path/to/Muse-Glimmer-1.5-30B-NVFP4 \
   --drafter /path/to/Muse-Glimmer-1.5-30B-NVFP4-assistant \
-  --kv nvfp4 --context 1048576
+  --kv nvfp4 --context 1048576 --vision
+
+# NVIDIA RTX 4090 (24 GB) — DFlash-2 + Vision + 512K NVFP4 KV (20.7 GiB VRAM)
+target/release/siphon serve /path/to/Muse-Glimmer-1.5-30B-NVFP4 \
+  --drafter /path/to/Muse-Glimmer-1.5-30B-NVFP4-assistant \
+  --kv nvfp4 --context 524288 --vision
 
 # Apple Silicon Mac (M5+ uses Metal 4 Neural Accelerators automatically)
 cargo build --release -p siphon-cli

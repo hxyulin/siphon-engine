@@ -141,6 +141,15 @@ pub(crate) fn load_vision(
     max_video_frames: usize,
     max_video_pixels: usize,
 ) -> anyhow::Result<vision::Vision> {
+    if arch == siphon::ModelArch::MuseGlimmer {
+        return vision::Vision::load_for_dir(
+            dir,
+            max_pixels,
+            max_images,
+            max_video_frames,
+            max_video_pixels,
+        );
+    }
     if arch == siphon::ModelArch::Qwen4Moe {
         let proc = siphon::vision::Qwen4VisionProcessor::load(dir, max_pixels)?;
         let (side, placeholder, effective_max) =

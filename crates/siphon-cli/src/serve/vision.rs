@@ -22,7 +22,7 @@ use std::{
     process::Command,
     sync::atomic::{AtomicU64, Ordering},
 };
-use std::{io::Cursor, sync::Arc};
+use std::{io::Cursor, path::Path, sync::Arc};
 
 use base64::{
     Engine as _, alphabet,
@@ -32,6 +32,10 @@ use image::{AnimationDecoder as _, ImageFormat, ImageReader, RgbImage, codecs::g
 use serde_json::Value;
 use siphon::{
     memory,
+    muse_glimmer_vision::{
+        MuseGlimmerVisionConfig, prepare_muse_glimmer_image,
+        prompt_tokens_for_count as mg_prompt_tokens_for_count,
+    },
     vision::{
         self, PreparedImage, Qwen4VisionProcessor, VisionConfig, decode_rgb_plain, hash_bytes,
         rgba_to_rgb_white, uniform_sample_indices,
@@ -135,6 +139,113 @@ impl Preprocess for Qwen4VisionProcessor {
     }
 }
 
+impl Preprocess for MuseGlimmerVisionConfig {
+    fn prepare(&self, bytes: &[u8]) -> anyhow::Result<PreparedImage> {
+        Ok(prepare_muse_glimmer_image(self, bytes, self.max_pixels)?.into_prepared_image())
+    }
+
+    fn prompt_tokens(&self, image: &PreparedImage) -> Vec<u32> {
+        mg_prompt_tokens_for_count(self, image.tokens())
+    }
+}
+
+/// Architecture-dispatched multimodal vision preprocessor (`--vision`).
+#[derive(Debug, Clone)]
+pub enum VisionProcessor {
+    Inkling(VisionConfig),
+    Qwen4(Qwen4VisionProcessor),
+    MuseGlimmer(MuseGlimmerVisionConfig),
+}
+
+impl VisionProcessor {
+    /// Loads the appropriate vision preprocessor for `model_dir` by inspecting `config.json`'s
+    /// `model_type` (`"muse_glimmer"`, `"qwen4_moe"` / `"qwen3_vl"`, or Inkling default).
+    pub fn load(model_dir: &Path, max_pixels: usize) -> anyhow::Result<Self> {
+        let cfg_path = model_dir.join("config.json");
+        let model_type = std::fs::read_to_string(&cfg_path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .and_then(|v| {
+                v.get("model_type")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            });
+        match model_type.as_deref() {
+            Some("muse_glimmer") => {
+                let cfg = MuseGlimmerVisionConfig::load(model_dir)?.with_max_pixels(max_pixels);
+                Ok(Self::MuseGlimmer(cfg))
+            }
+            Some("qwen4_moe" | "qwen3_vl" | "qwen3_vl_moe" | "qwen2_5_vl") => Ok(Self::Qwen4(
+                Qwen4VisionProcessor::load(model_dir, max_pixels)?,
+            )),
+            _ => {
+                let mut cfg = VisionConfig::load(model_dir)?;
+                cfg.max_pixels = max_pixels;
+                Ok(Self::Inkling(cfg))
+            }
+        }
+    }
+
+    /// Side length in pixels of one merged visual token (`40` Inkling, `32` Qwen 4, `28` Muse Glimmer).
+    #[must_use]
+    pub const fn token_pixels(&self) -> usize {
+        match self {
+            Self::Inkling(c) => c.patch_size * c.merge_size,
+            Self::Qwen4(p) => p.token_size(),
+            Self::MuseGlimmer(c) => c.token_size(),
+        }
+    }
+
+    /// Image placeholder token ID repeated once per merged visual token.
+    #[must_use]
+    pub const fn placeholder_token_id(&self) -> u32 {
+        match self {
+            Self::Inkling(c) => c.image_token_id,
+            Self::Qwen4(p) => p.image_token_id,
+            Self::MuseGlimmer(c) => c.image_token_id,
+        }
+    }
+
+    /// Effective maximum pixel budget applied during preprocessing.
+    #[must_use]
+    pub const fn max_pixels(&self) -> usize {
+        match self {
+            Self::Inkling(c) => c.max_pixels,
+            Self::Qwen4(p) => p.max_pixels,
+            Self::MuseGlimmer(c) => c.max_pixels,
+        }
+    }
+}
+
+impl Preprocess for VisionProcessor {
+    fn prepare(&self, bytes: &[u8]) -> anyhow::Result<PreparedImage> {
+        match self {
+            Self::Inkling(c) => c.prepare(bytes),
+            Self::Qwen4(p) => p.prepare(bytes),
+            Self::MuseGlimmer(c) => c.prepare(bytes),
+        }
+    }
+
+    fn prompt_tokens(&self, image: &PreparedImage) -> Vec<u32> {
+        match self {
+            Self::Inkling(c) => c.prompt_tokens(image),
+            Self::Qwen4(p) => p.prompt_tokens(image),
+            Self::MuseGlimmer(c) => c.prompt_tokens(image),
+        }
+    }
+
+    fn prepare_video_rgb(
+        &self,
+        frames: &[(RgbImage, [u8; 32])],
+        max_pixels_per_frame: usize,
+    ) -> anyhow::Result<Option<Vec<PreparedVideoFrame>>> {
+        match self {
+            Self::Qwen4(p) => p.prepare_video_rgb(frames, max_pixels_per_frame),
+            Self::Inkling(_) | Self::MuseGlimmer(_) => Ok(None),
+        }
+    }
+}
+
 /// An image of a prompt.
 #[derive(Debug)]
 pub struct PromptImage {
@@ -191,6 +302,29 @@ impl Vision {
             max_video_pixels: DEFAULT_MAX_VIDEO_PIXELS,
             salt,
         }
+    }
+
+    /// Builds a [`Vision`] frontend automatically from `model_dir`'s `config.json`
+    /// (`model_type == "muse_glimmer"`, Qwen 4, or Inkling).
+    pub fn load_for_dir(
+        model_dir: &Path,
+        max_pixels: usize,
+        max_images: usize,
+        max_video_frames: usize,
+        max_video_pixels: usize,
+    ) -> anyhow::Result<Self> {
+        let proc = VisionProcessor::load(model_dir, max_pixels)?;
+        let token_pixels = proc.token_pixels();
+        let placeholder = proc.placeholder_token_id();
+        let effective_max = proc.max_pixels();
+        Ok(Self::new(
+            Box::new(proc),
+            token_pixels,
+            placeholder,
+            effective_max,
+            max_images,
+        )
+        .with_video_limits(max_video_frames, max_video_pixels))
     }
 
     /// Configures per-request video frame count and per-frame pixel budgets.
@@ -1562,5 +1696,55 @@ pub(crate) mod tests {
         } else {
             let _ = std::fs::remove_file(&mp4_path);
         }
+    }
+
+    #[test]
+    fn muse_glimmer_vision_processor_prepares_and_emits_patch_tokens() {
+        let cfg_json = r#"{
+            "model_type": "muse_glimmer",
+            "image_token_id": 200092,
+            "video_token_id": 200091,
+            "out_hidden_size": 6144,
+            "projector_hidden_size": 4096,
+            "text_config": { "hidden_size": 6656, "rms_norm_eps": 1e-5 },
+            "vision_config": {
+                "hidden_size": 1536,
+                "intermediate_size": 8960,
+                "num_hidden_layers": 50,
+                "num_attention_heads": 16,
+                "patch_size": 14,
+                "patch_temporal": 2,
+                "merge_size": 2,
+                "pos_emb_height": 32,
+                "pos_emb_width": 32
+            }
+        }"#;
+        let cfg = MuseGlimmerVisionConfig::from_json_str(cfg_json, None, None)
+            .expect("mg vision config")
+            .with_max_pixels(1_000_000);
+        let proc = VisionProcessor::MuseGlimmer(cfg);
+        assert_eq!(proc.token_pixels(), 28);
+        assert_eq!(proc.placeholder_token_id(), 200_092);
+
+        let v = Vision::new(Box::new(proc), 28, 200_092, 1_000_000, DEFAULT_MAX_IMAGES);
+        // 56x28 PNG -> 2x4 raw patches -> 2 merged <|patch|> tokens.
+        let img = RgbImage::from_pixel(56, 28, image::Rgb([12, 34, 56]));
+        let mut png = Cursor::new(Vec::new());
+        img.write_to(&mut png, ImageFormat::Png).unwrap();
+        let part = json!({
+            "type": "image_url",
+            "image_url": {
+                "url": format!(
+                    "data:image/png;base64,{}",
+                    base64::engine::general_purpose::STANDARD.encode(png.into_inner())
+                )
+            }
+        });
+        let (prepared, ids, first) = v.image(&part).expect("prepare muse_glimmer image");
+        assert_eq!(prepared.grid, [1, 2, 4]);
+        assert_eq!(prepared.tokens(), 2);
+        assert_eq!(prepared.patches.len(), 8 * 1176);
+        assert_eq!(ids, vec![200_080, 200_092, 200_092, 200_081]);
+        assert_eq!(first, 1);
     }
 }
