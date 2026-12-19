@@ -108,12 +108,12 @@ impl DeviceAllocator for laminar_runtime::vulkan::VulkanRuntime {
 
     #[inline]
     fn upload_bytes(&self, bytes: &[u8]) -> Result<Self::Buf> {
-        self.alloc_bytes(bytes)
+        self.alloc_device_local_bytes(bytes)
     }
 
     #[inline]
     fn alloc_zeros(&self, bytes: usize) -> Result<Self::Buf> {
-        self.alloc_buffer(bytes)
+        self.alloc_device_local_buffer(bytes)
     }
 }
 
