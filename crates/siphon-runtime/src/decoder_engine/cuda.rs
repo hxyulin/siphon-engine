@@ -2480,10 +2480,11 @@ impl CudaDecoderBackend {
                 .arg(n_toks as u32)
                 .arg(num_experts as u32)
                 .arg(top_k as u32)
+                .arg(0u32)
                 .arg(routed_scaling_factor);
             // SAFETY: matches `laminar_moe_router_sigmoid_bias_topk`.
             unsafe {
-                ra.launch(stream, router_fn, lcfg((n_toks as u32, 1, 1), (32, 1, 1)))?;
+                ra.launch(stream, router_fn, lcfg((n_toks as u32, 1, 1), (128, 1, 1)))?;
             }
         } else {
             let logits_bytes = n_toks * num_experts * 4;
