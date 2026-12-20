@@ -12,11 +12,10 @@ use super::{
         MoeSlabKey, eval_dsv41_multi_recipe_streaming_inner, eval_dsv41_multi_recipe_weights,
         merge_active_mask, proj_from_idx, recipe_slab_triple,
     },
-    quant_sim::{encode_expert_slab_absvq_on_the_fly, quantize_expert_slab_on_the_fly},
+    quant_sim::quantize_expert_slab_on_the_fly,
     runner::StreamingDsv41Runner,
 };
 use crate::{
-    absvq::MoeMatrixFormat,
     dsv41::{
         Dsv41Config,
         cuda::{Dsv41CudaStreamEval, Dsv41CudaStreamExpertSlab},
@@ -47,20 +46,8 @@ pub fn eval_dsv41_streaming_gpu(
     Ok(reps.remove(0))
 }
 
-const fn is_bf16_sim_key(key: MoeSlabKey) -> bool {
-    matches!(
-        key,
-        MoeSlabKey::Quant {
-            fmt: MoeMatrixFormat::AbsVq8d256 | MoeMatrixFormat::AbsVq8d16,
-            ..
-        }
-    )
-}
-
 const fn slab_triple_priority(triple: (MoeSlabKey, MoeSlabKey, MoeSlabKey)) -> u8 {
-    if is_bf16_sim_key(triple.0) || is_bf16_sim_key(triple.1) || is_bf16_sim_key(triple.2) {
-        2
-    } else if matches!(triple, (MoeSlabKey::Raw, MoeSlabKey::Raw, MoeSlabKey::Raw)) {
+    if matches!(triple, (MoeSlabKey::Raw, MoeSlabKey::Raw, MoeSlabKey::Raw)) {
         0
     } else {
         1
@@ -142,8 +129,7 @@ pub(super) fn run_multi_recipe_layer_gpu(
     }
     let mut fwd_secs = fwd_t0.elapsed().as_secs_f64();
 
-    // 2. Group recipes by `(w1_key, w3_key, w2_key)`, ordered Raw -> Compact -> Bf16Sim so
-    //    compact slabs are evicted before any large simulated BF16 slab (`AbsVq8d256/8d16`).
+    // 2. Group recipes by `(w1_key, w3_key, w2_key)`, ordered Raw -> Compact Quant.
     let mut group_map: BTreeMap<(u8, MoeSlabKey, MoeSlabKey, MoeSlabKey), Vec<usize>> =
         BTreeMap::new();
     for (r, ov) in recipes.iter().enumerate() {
@@ -222,31 +208,6 @@ pub(super) fn run_multi_recipe_layer_gpu(
                 let qt = Instant::now();
                 let uploaded = match key {
                     MoeSlabKey::Raw => cuda_eval.upload_expert_slab(src_slab)?,
-                    MoeSlabKey::Quant {
-                        fmt: fmt @ (MoeMatrixFormat::AbsVq8d256 | MoeMatrixFormat::AbsVq8d16),
-                        group_shift: gs,
-                        ldlq,
-                    } => {
-                        let mask = union_active.get(&(p_idx, key)).map(Vec::as_slice);
-                        let ldlq_ctx = if ldlq {
-                            ldlq_factors.as_ref().map(|f| (proj_from_idx(p_idx), f))
-                        } else {
-                            None
-                        };
-                        let enc = encode_expert_slab_absvq_on_the_fly(
-                            src_slab, fmt, gs, auto_quant, mask, ldlq_ctx,
-                        )?;
-                        cuda_eval.upload_absvq8d_as_bf16(
-                            &enc.codes,
-                            &enc.scales,
-                            fmt == MoeMatrixFormat::AbsVq8d16,
-                            src_slab.num_experts(),
-                            enc.active_list.as_deref(),
-                            src_slab.out_dim(),
-                            src_slab.in_dim(),
-                            gs,
-                        )?
-                    }
                     MoeSlabKey::Quant {
                         fmt,
                         group_shift: gs,

@@ -3,7 +3,9 @@
 use super::f32_slice_to_bf16_bits;
 use super::kernels::Dsv41CudaKernels;
 use super::loader::{PinnedStreamUploader, upload_bf16_table_from_reader};
-use crate::absvq::quantize_bf16_slices_to_int8_host;
+use crate::absvq::{
+    ABSVQ_4D256_CB, ABSVQ_8D16_CB, ABSVQ_8D256_CB, ABSVQ_4096_CB, quantize_bf16_slices_to_int8_host,
+};
 use crate::dsv41::weights::{Dsv41HcWeights, Dsv41MoeWeights, SafetensorsShardIndex};
 use crate::dsv41::{
     Dsv41Config, Dsv41EngramTable, Dsv41ExpertWeight, Dsv41LayerWeights, Dsv41LinearWeight,
@@ -617,6 +619,32 @@ pub(super) fn upload_bf16_table(
     }
 }
 
+#[expect(
+    clippy::struct_field_names,
+    reason = "numeric codebook dimensions require an identifier prefix"
+)]
+pub(super) struct GpuAbsVqCodebooks {
+    pub(super) cb_4d256: CudaSlice<u8>,
+    pub(super) cb_4096: CudaSlice<u8>,
+    pub(super) cb_8d256: CudaSlice<u8>,
+    pub(super) cb_8d16: CudaSlice<u8>,
+}
+
+impl GpuAbsVqCodebooks {
+    pub(super) fn upload(stream: &Arc<CudaStream>) -> Result<Self> {
+        Ok(Self {
+            cb_4d256: stream.clone_htod(ABSVQ_4D256_CB.as_slice())?,
+            cb_4096: stream.clone_htod(ABSVQ_4096_CB.as_slice())?,
+            cb_8d256: stream.clone_htod(ABSVQ_8D256_CB.as_slice())?,
+            cb_8d16: stream.clone_htod(ABSVQ_8D16_CB.as_slice())?,
+        })
+    }
+
+    pub(super) fn gpu_bytes(&self) -> u64 {
+        (self.cb_4d256.len() + self.cb_4096.len() + self.cb_8d256.len() + self.cb_8d16.len()) as u64
+    }
+}
+
 pub(super) enum GpuExpertWeight {
     Bf16 {
         data: CudaSlice<u16>,
@@ -636,6 +664,16 @@ pub(super) enum GpuExpertWeight {
         group_shift: u32,
     },
     AbsVq4096 {
+        codes: CudaSlice<u8>,
+        scales: CudaSlice<u16>,
+        group_shift: u32,
+    },
+    AbsVq8d256 {
+        codes: CudaSlice<u8>,
+        scales: CudaSlice<u16>,
+        group_shift: u32,
+    },
+    AbsVq8d16 {
         codes: CudaSlice<u8>,
         scales: CudaSlice<u16>,
         group_shift: u32,
@@ -682,6 +720,26 @@ impl GpuExpertWeight {
                 scales: stream.clone_htod(scales)?,
                 group_shift: *group_shift,
             }),
+            Dsv41ExpertWeight::AbsVq8d256 {
+                codes,
+                scales,
+                group_shift,
+                ..
+            } => Ok(Self::AbsVq8d256 {
+                codes: stream.clone_htod(codes)?,
+                scales: stream.clone_htod(scales)?,
+                group_shift: *group_shift,
+            }),
+            Dsv41ExpertWeight::AbsVq8d16 {
+                codes,
+                scales,
+                group_shift,
+                ..
+            } => Ok(Self::AbsVq8d16 {
+                codes: stream.clone_htod(codes)?,
+                scales: stream.clone_htod(scales)?,
+                group_shift: *group_shift,
+            }),
         }
     }
 
@@ -692,7 +750,10 @@ impl GpuExpertWeight {
                 (weight.len() + scale.len() + gs2.len() * size_of::<f32>()) as u64
             }
             Self::Mxfp4 { weight, scale } => (weight.len() + scale.len()) as u64,
-            Self::AbsVq4d256 { codes, scales, .. } | Self::AbsVq4096 { codes, scales, .. } => {
+            Self::AbsVq4d256 { codes, scales, .. }
+            | Self::AbsVq4096 { codes, scales, .. }
+            | Self::AbsVq8d256 { codes, scales, .. }
+            | Self::AbsVq8d16 { codes, scales, .. } => {
                 (codes.len() + scales.len() * size_of::<u16>()) as u64
             }
         }

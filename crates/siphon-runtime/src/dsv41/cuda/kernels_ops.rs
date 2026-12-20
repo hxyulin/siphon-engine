@@ -3,7 +3,8 @@
 use super::kernels::{Dsv41CudaKernels, GpuMoeCsrScratch};
 use super::lcfg;
 use super::weights::{
-    GpuExpertWeight, GpuHcWeights, GpuLinearWeight, GpuMoeWeights, GpuMoeWeightsRef,
+    GpuAbsVqCodebooks, GpuExpertWeight, GpuHcWeights, GpuLinearWeight, GpuMoeWeights,
+    GpuMoeWeightsRef,
 };
 use crate::dsv41::Dsv41ScoringFunc;
 use crate::gpu::KernelArgs;
@@ -1181,8 +1182,7 @@ impl Dsv41CudaKernels {
         &self,
         stream: &Arc<CudaStream>,
         moe: &GpuMoeWeights,
-        absvq_4d256_cb: &CudaSlice<u8>,
-        absvq_4096_cb: &CudaSlice<u8>,
+        absvq_cbs: &GpuAbsVqCodebooks,
         x_in_gpu: &CudaSlice<u16>,
         router_logits_bf16_gpu: &CudaSlice<u16>,
         router_logits_f32_gpu: &CudaSlice<f32>,
@@ -1208,8 +1208,7 @@ impl Dsv41CudaKernels {
         self.run_moe_gpu_ref(
             stream,
             moe.as_ref(),
-            absvq_4d256_cb,
-            absvq_4096_cb,
+            absvq_cbs,
             x_in_gpu,
             router_logits_bf16_gpu,
             router_logits_f32_gpu,
@@ -1237,14 +1236,13 @@ impl Dsv41CudaKernels {
     #[expect(
         clippy::too_many_arguments,
         clippy::too_many_lines,
-        reason = "dispatches all 5 routed expert formats (decode + M>1 CSR with hoisted FWHT) + shared expert with zero host syncs"
+        reason = "dispatches all 7 routed expert formats (decode + M>1 CSR with hoisted FWHT) + shared expert with zero host syncs"
     )]
     pub(super) fn run_moe_gpu_ref(
         &self,
         stream: &Arc<CudaStream>,
         moe: GpuMoeWeightsRef<'_>,
-        absvq_4d256_cb: &CudaSlice<u8>,
-        absvq_4096_cb: &CudaSlice<u8>,
+        absvq_cbs: &GpuAbsVqCodebooks,
         x_in_gpu: &CudaSlice<u16>,
         router_logits_bf16_gpu: &CudaSlice<u16>,
         router_logits_f32_gpu: &CudaSlice<f32>,
@@ -1471,70 +1469,8 @@ impl Dsv41CudaKernels {
                     scales: s3,
                     group_shift: gs3,
                 },
-            ) => {
-                ensure!(
-                    *gs1 == *gs3,
-                    "AbsVQ-4D-256 w1/w3 group_shift mismatch ({gs1} != {gs3})"
-                );
-                if use_csr_w13 && let Some(func) = self.moe_absvq4d256_gate_up_swiglu_csr.as_ref() {
-                    let (x_ptr, pre_rot) = if self.fwht256_bf16.is_some() {
-                        self.launch_fwht256_bf16(
-                            stream,
-                            x_in_gpu.device_ptr(stream).0,
-                            csr.x_rot_bf16.device_ptr(stream).0,
-                            seq_len,
-                            d,
-                        )?;
-                        (csr.x_rot_bf16.device_ptr(stream).0, 1u32)
-                    } else {
-                        (x_in_gpu.device_ptr(stream).0, 0u32)
-                    };
-                    let mut a = KernelArgs::default();
-                    a.arg(x_ptr)
-                        .arg(csr_ue_ptr)
-                        .arg(csr_off_ptr)
-                        .arg(csr_sts_ptr)
-                        .arg(csr_nu_ptr)
-                        .arg(c1.device_ptr(stream).0)
-                        .arg(s1.device_ptr(stream).0)
-                        .arg(c3.device_ptr(stream).0)
-                        .arg(s3.device_ptr(stream).0)
-                        .arg(absvq_4d256_cb.device_ptr(stream).0)
-                        .arg(expert_hidden_gpu.device_ptr(stream).0)
-                        .arg(seq_len as u32)
-                        .arg(top_n as u32)
-                        .arg(d as u32)
-                        .arg(inter as u32)
-                        .arg(*gs1)
-                        .arg(swiglu_limit)
-                        .arg(pre_rot);
-                    // SAFETY: exact ABI match for `laminar_moe_absvq4d256_gate_up_swiglu_csr`.
-                    unsafe { a.launch(stream, func, lcfg(gate_up_csr_grid, (128, 1, 1))) }?;
-                } else {
-                    let func = self
-                        .moe_absvq4d256_gate_up_swiglu
-                        .as_ref()
-                        .context("missing laminar_moe_absvq4d256_gate_up_swiglu")?;
-                    let mut a = KernelArgs::default();
-                    a.arg(x_in_gpu.device_ptr(stream).0)
-                        .arg(topk_ids_gpu.device_ptr(stream).0)
-                        .arg(c1.device_ptr(stream).0)
-                        .arg(s1.device_ptr(stream).0)
-                        .arg(c3.device_ptr(stream).0)
-                        .arg(s3.device_ptr(stream).0)
-                        .arg(absvq_4d256_cb.device_ptr(stream).0)
-                        .arg(expert_hidden_gpu.device_ptr(stream).0)
-                        .arg(seq_len as u32)
-                        .arg(top_n as u32)
-                        .arg(d as u32)
-                        .arg(inter as u32)
-                        .arg(*gs1)
-                        .arg(swiglu_limit);
-                    // SAFETY: exact ABI match for `laminar_moe_absvq4d256_gate_up_swiglu`.
-                    unsafe { a.launch(stream, func, lcfg(gate_up_grid, (128, 1, 1))) }?;
-                }
-            }
-            (
+            )
+            | (
                 GpuExpertWeight::AbsVq4096 {
                     codes: c1,
                     scales: s1,
@@ -1545,12 +1481,67 @@ impl Dsv41CudaKernels {
                     scales: s3,
                     group_shift: gs3,
                 },
+            )
+            | (
+                GpuExpertWeight::AbsVq8d256 {
+                    codes: c1,
+                    scales: s1,
+                    group_shift: gs1,
+                },
+                GpuExpertWeight::AbsVq8d256 {
+                    codes: c3,
+                    scales: s3,
+                    group_shift: gs3,
+                },
+            )
+            | (
+                GpuExpertWeight::AbsVq8d16 {
+                    codes: c1,
+                    scales: s1,
+                    group_shift: gs1,
+                },
+                GpuExpertWeight::AbsVq8d16 {
+                    codes: c3,
+                    scales: s3,
+                    group_shift: gs3,
+                },
             ) => {
+                let (label, cb_gpu, func_csr, func_direct, missing_msg) = match moe.experts_w1 {
+                    GpuExpertWeight::AbsVq4d256 { .. } => (
+                        "AbsVQ-4D-256",
+                        &absvq_cbs.cb_4d256,
+                        self.moe_absvq4d256_gate_up_swiglu_csr.as_ref(),
+                        self.moe_absvq4d256_gate_up_swiglu.as_ref(),
+                        "missing laminar_moe_absvq4d256_gate_up_swiglu",
+                    ),
+                    GpuExpertWeight::AbsVq4096 { .. } => (
+                        "AbsVQ-8D-4096",
+                        &absvq_cbs.cb_4096,
+                        self.moe_absvq4096_gate_up_swiglu_csr.as_ref(),
+                        self.moe_absvq4096_gate_up_swiglu.as_ref(),
+                        "missing laminar_moe_absvq4096_gate_up_swiglu",
+                    ),
+                    GpuExpertWeight::AbsVq8d256 { .. } => (
+                        "AbsVQ-8D-256",
+                        &absvq_cbs.cb_8d256,
+                        self.moe_absvq8d256_gate_up_swiglu_csr.as_ref(),
+                        self.moe_absvq8d256_gate_up_swiglu.as_ref(),
+                        "missing laminar_moe_absvq8d256_gate_up_swiglu",
+                    ),
+                    GpuExpertWeight::AbsVq8d16 { .. } => (
+                        "AbsVQ-8D-16",
+                        &absvq_cbs.cb_8d16,
+                        self.moe_absvq8d16_gate_up_swiglu_csr.as_ref(),
+                        self.moe_absvq8d16_gate_up_swiglu.as_ref(),
+                        "missing laminar_moe_absvq8d16_gate_up_swiglu",
+                    ),
+                    _ => unreachable!(),
+                };
                 ensure!(
                     *gs1 == *gs3,
-                    "AbsVQ-8D-4096 w1/w3 group_shift mismatch ({gs1} != {gs3})"
+                    "{label} w1/w3 group_shift mismatch ({gs1} != {gs3})"
                 );
-                if use_csr_w13 && let Some(func) = self.moe_absvq4096_gate_up_swiglu_csr.as_ref() {
+                if use_csr_w13 && let Some(func) = func_csr {
                     let (x_ptr, pre_rot) = if self.fwht256_bf16.is_some() {
                         self.launch_fwht256_bf16(
                             stream,
@@ -1573,7 +1564,7 @@ impl Dsv41CudaKernels {
                         .arg(s1.device_ptr(stream).0)
                         .arg(c3.device_ptr(stream).0)
                         .arg(s3.device_ptr(stream).0)
-                        .arg(absvq_4096_cb.device_ptr(stream).0)
+                        .arg(cb_gpu.device_ptr(stream).0)
                         .arg(expert_hidden_gpu.device_ptr(stream).0)
                         .arg(seq_len as u32)
                         .arg(top_n as u32)
@@ -1582,13 +1573,10 @@ impl Dsv41CudaKernels {
                         .arg(*gs1)
                         .arg(swiglu_limit)
                         .arg(pre_rot);
-                    // SAFETY: exact ABI match for `laminar_moe_absvq4096_gate_up_swiglu_csr`.
+                    // SAFETY: exact ABI match for canonical `laminar_moe_absvq*_gate_up_swiglu_csr`.
                     unsafe { a.launch(stream, func, lcfg(gate_up_csr_grid, (128, 1, 1))) }?;
                 } else {
-                    let func = self
-                        .moe_absvq4096_gate_up_swiglu
-                        .as_ref()
-                        .context("missing laminar_moe_absvq4096_gate_up_swiglu")?;
+                    let func = func_direct.context(missing_msg)?;
                     let mut a = KernelArgs::default();
                     a.arg(x_in_gpu.device_ptr(stream).0)
                         .arg(topk_ids_gpu.device_ptr(stream).0)
@@ -1596,7 +1584,7 @@ impl Dsv41CudaKernels {
                         .arg(s1.device_ptr(stream).0)
                         .arg(c3.device_ptr(stream).0)
                         .arg(s3.device_ptr(stream).0)
-                        .arg(absvq_4096_cb.device_ptr(stream).0)
+                        .arg(cb_gpu.device_ptr(stream).0)
                         .arg(expert_hidden_gpu.device_ptr(stream).0)
                         .arg(seq_len as u32)
                         .arg(top_n as u32)
@@ -1604,7 +1592,7 @@ impl Dsv41CudaKernels {
                         .arg(inter as u32)
                         .arg(*gs1)
                         .arg(swiglu_limit);
-                    // SAFETY: exact ABI match for `laminar_moe_absvq4096_gate_up_swiglu`.
+                    // SAFETY: exact ABI match for canonical `laminar_moe_absvq*_gate_up_swiglu`.
                     unsafe { a.launch(stream, func, lcfg(gate_up_grid, (128, 1, 1))) }?;
                 }
             }
@@ -1722,67 +1710,50 @@ impl Dsv41CudaKernels {
                 codes: c2,
                 scales: s2,
                 group_shift,
-            } => {
-                if use_csr_w2 && let Some(func) = self.moe_absvq4d256_w2_combine_csr.as_ref() {
-                    let (eh_ptr, pre_rot) = if self.fwht256_bf16.is_some() {
-                        self.launch_fwht256_bf16(
-                            stream,
-                            expert_hidden_gpu.device_ptr(stream).0,
-                            csr.eh_rot_bf16.device_ptr(stream).0,
-                            seq_len * top_n,
-                            inter,
-                        )?;
-                        (csr.eh_rot_bf16.device_ptr(stream).0, 1u32)
-                    } else {
-                        (expert_hidden_gpu.device_ptr(stream).0, 0u32)
-                    };
-                    let mut a = KernelArgs::default();
-                    a.arg(eh_ptr)
-                        .arg(topk_weights_gpu.device_ptr(stream).0)
-                        .arg(csr_ue_ptr)
-                        .arg(csr_off_ptr)
-                        .arg(csr_sts_ptr)
-                        .arg(csr_nu_ptr)
-                        .arg(c2.device_ptr(stream).0)
-                        .arg(s2.device_ptr(stream).0)
-                        .arg(absvq_4d256_cb.device_ptr(stream).0)
-                        .arg(out_gpu.device_ptr(stream).0)
-                        .arg(seq_len as u32)
-                        .arg(top_n as u32)
-                        .arg(d as u32)
-                        .arg(inter as u32)
-                        .arg(*group_shift)
-                        .arg(pre_rot);
-                    // SAFETY: exact ABI match for `laminar_moe_absvq4d256_w2_combine_csr`.
-                    unsafe { a.launch(stream, func, lcfg(down_csr_grid, (128, 1, 1))) }?;
-                } else {
-                    let func = self
-                        .moe_absvq4d256_w2_combine
-                        .as_ref()
-                        .context("missing laminar_moe_absvq4d256_w2_combine")?;
-                    let mut a = KernelArgs::default();
-                    a.arg(expert_hidden_gpu.device_ptr(stream).0)
-                        .arg(topk_ids_gpu.device_ptr(stream).0)
-                        .arg(topk_weights_gpu.device_ptr(stream).0)
-                        .arg(c2.device_ptr(stream).0)
-                        .arg(s2.device_ptr(stream).0)
-                        .arg(absvq_4d256_cb.device_ptr(stream).0)
-                        .arg(out_gpu.device_ptr(stream).0)
-                        .arg(seq_len as u32)
-                        .arg(top_n as u32)
-                        .arg(d as u32)
-                        .arg(inter as u32)
-                        .arg(*group_shift);
-                    // SAFETY: exact ABI match for `laminar_moe_absvq4d256_w2_combine`.
-                    unsafe { a.launch(stream, func, lcfg(down_grid, (128, 1, 1))) }?;
-                }
             }
-            GpuExpertWeight::AbsVq4096 {
+            | GpuExpertWeight::AbsVq4096 {
+                codes: c2,
+                scales: s2,
+                group_shift,
+            }
+            | GpuExpertWeight::AbsVq8d256 {
+                codes: c2,
+                scales: s2,
+                group_shift,
+            }
+            | GpuExpertWeight::AbsVq8d16 {
                 codes: c2,
                 scales: s2,
                 group_shift,
             } => {
-                if use_csr_w2 && let Some(func) = self.moe_absvq4096_w2_combine_csr.as_ref() {
+                let (cb_gpu, func_csr, func_direct, missing_msg) = match moe.experts_w2 {
+                    GpuExpertWeight::AbsVq4d256 { .. } => (
+                        &absvq_cbs.cb_4d256,
+                        self.moe_absvq4d256_w2_combine_csr.as_ref(),
+                        self.moe_absvq4d256_w2_combine.as_ref(),
+                        "missing laminar_moe_absvq4d256_w2_combine",
+                    ),
+                    GpuExpertWeight::AbsVq4096 { .. } => (
+                        &absvq_cbs.cb_4096,
+                        self.moe_absvq4096_w2_combine_csr.as_ref(),
+                        self.moe_absvq4096_w2_combine.as_ref(),
+                        "missing laminar_moe_absvq4096_w2_combine",
+                    ),
+                    GpuExpertWeight::AbsVq8d256 { .. } => (
+                        &absvq_cbs.cb_8d256,
+                        self.moe_absvq8d256_w2_combine_csr.as_ref(),
+                        self.moe_absvq8d256_w2_combine.as_ref(),
+                        "missing laminar_moe_absvq8d256_w2_combine",
+                    ),
+                    GpuExpertWeight::AbsVq8d16 { .. } => (
+                        &absvq_cbs.cb_8d16,
+                        self.moe_absvq8d16_w2_combine_csr.as_ref(),
+                        self.moe_absvq8d16_w2_combine.as_ref(),
+                        "missing laminar_moe_absvq8d16_w2_combine",
+                    ),
+                    _ => unreachable!(),
+                };
+                if use_csr_w2 && let Some(func) = func_csr {
                     let (eh_ptr, pre_rot) = if self.fwht256_bf16.is_some() {
                         self.launch_fwht256_bf16(
                             stream,
@@ -1804,7 +1775,7 @@ impl Dsv41CudaKernels {
                         .arg(csr_nu_ptr)
                         .arg(c2.device_ptr(stream).0)
                         .arg(s2.device_ptr(stream).0)
-                        .arg(absvq_4096_cb.device_ptr(stream).0)
+                        .arg(cb_gpu.device_ptr(stream).0)
                         .arg(out_gpu.device_ptr(stream).0)
                         .arg(seq_len as u32)
                         .arg(top_n as u32)
@@ -1812,27 +1783,24 @@ impl Dsv41CudaKernels {
                         .arg(inter as u32)
                         .arg(*group_shift)
                         .arg(pre_rot);
-                    // SAFETY: exact ABI match for `laminar_moe_absvq4096_w2_combine_csr`.
+                    // SAFETY: exact ABI match for canonical `laminar_moe_absvq*_w2_combine_csr`.
                     unsafe { a.launch(stream, func, lcfg(down_csr_grid, (128, 1, 1))) }?;
                 } else {
-                    let func = self
-                        .moe_absvq4096_w2_combine
-                        .as_ref()
-                        .context("missing laminar_moe_absvq4096_w2_combine")?;
+                    let func = func_direct.context(missing_msg)?;
                     let mut a = KernelArgs::default();
                     a.arg(expert_hidden_gpu.device_ptr(stream).0)
                         .arg(topk_ids_gpu.device_ptr(stream).0)
                         .arg(topk_weights_gpu.device_ptr(stream).0)
                         .arg(c2.device_ptr(stream).0)
                         .arg(s2.device_ptr(stream).0)
-                        .arg(absvq_4096_cb.device_ptr(stream).0)
+                        .arg(cb_gpu.device_ptr(stream).0)
                         .arg(out_gpu.device_ptr(stream).0)
                         .arg(seq_len as u32)
                         .arg(top_n as u32)
                         .arg(d as u32)
                         .arg(inter as u32)
                         .arg(*group_shift);
-                    // SAFETY: exact ABI match for `laminar_moe_absvq4096_w2_combine`.
+                    // SAFETY: exact ABI match for canonical `laminar_moe_absvq*_w2_combine`.
                     unsafe { a.launch(stream, func, lcfg(down_grid, (128, 1, 1))) }?;
                 }
             }
@@ -1896,7 +1864,10 @@ impl Dsv41CudaKernels {
             && self.fwht256_bf16.is_some()
             && matches!(
                 moe.experts_w1,
-                GpuExpertWeight::AbsVq4d256 { .. } | GpuExpertWeight::AbsVq4096 { .. }
+                GpuExpertWeight::AbsVq4d256 { .. }
+                    | GpuExpertWeight::AbsVq4096 { .. }
+                    | GpuExpertWeight::AbsVq8d256 { .. }
+                    | GpuExpertWeight::AbsVq8d16 { .. }
             )
         {
             nodes += 1;
@@ -1905,7 +1876,10 @@ impl Dsv41CudaKernels {
             && self.fwht256_bf16.is_some()
             && matches!(
                 moe.experts_w2,
-                GpuExpertWeight::AbsVq4d256 { .. } | GpuExpertWeight::AbsVq4096 { .. }
+                GpuExpertWeight::AbsVq4d256 { .. }
+                    | GpuExpertWeight::AbsVq4096 { .. }
+                    | GpuExpertWeight::AbsVq8d256 { .. }
+                    | GpuExpertWeight::AbsVq8d16 { .. }
             )
         {
             nodes += 1;

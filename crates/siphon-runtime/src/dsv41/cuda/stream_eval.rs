@@ -7,15 +7,14 @@ use super::weights::{
     GpuAttentionWeights, GpuCompressorWeights, GpuEngramWeights, GpuExpertWeight, GpuHcWeights,
     GpuHeadWeight, GpuIndexerWeights, GpuLinearWeight, GpuMoeWeightsRef, upload_wo_a_groups,
 };
-use super::{Dsv41CudaOptions, f32_slice_to_bf16_bits, lcfg};
-use crate::absvq::{ABSVQ_8D16_CB, ABSVQ_8D256_CB};
+use super::{Dsv41CudaOptions, f32_slice_to_bf16_bits};
 use crate::dsv41::{
     Dsv41Config, Dsv41EngramTable, Dsv41ExpertWeight, Dsv41LayerWeights, Dsv41LinearWeight,
 };
 use crate::engram::NgramHashState;
-use crate::gpu::{Gpu, KernelArgs};
+use crate::gpu::Gpu;
 use anyhow::{Context as _, Result, ensure};
-use cudarc::driver::{CudaSlice, CudaStream, DevicePtr as _, DevicePtrMut as _};
+use cudarc::driver::{CudaSlice, CudaStream, DevicePtr as _};
 use half::bf16;
 use siphon_kernels::{CanonicalMoeKind, canonical_bundle_spec_for_dsv41};
 use std::sync::Arc;
@@ -389,92 +388,6 @@ impl Dsv41CudaStreamEval {
         })
     }
 
-    /// Uploads compact `AbsVQ-8D-256` (`64 B/chunk`) or `AbsVQ-8D-16` (`48 B/chunk`) encoded
-    /// bytes and dequantizes them directly on GPU into a `GpuExpertWeight::Bf16` slab (`~5 ms`
-    /// at RTX 5090 bandwidth, avoiding both 9 GiB host BF16 allocation and 9 GiB PCIe upload).
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "uploads compact AbsVQ-8D codes/scales in VRAM-bounded batches and dequantizes straight to GPU BF16"
-    )]
-    pub(crate) fn upload_absvq8d_as_bf16(
-        &self,
-        codes: &[u8],
-        scales_bytes: &[u8],
-        is_16: bool,
-        n_experts: usize,
-        active_list: Option<&[usize]>,
-        out_dim: usize,
-        in_dim: usize,
-        group_shift: u32,
-    ) -> Result<Dsv41CudaStreamExpertSlab> {
-        ensure!(
-            in_dim.is_multiple_of(256),
-            "in_dim ({in_dim}) must be a multiple of 256"
-        );
-        let stream = self.engine.gpu.stream();
-        let mut data_gpu = stream.alloc_zeros::<u16>(n_experts * out_dim * in_dim)?;
-        let ce = active_list.map_or(n_experts, <[usize]>::len);
-        if ce == 0 || out_dim == 0 || in_dim == 0 {
-            return Ok(Dsv41CudaStreamExpertSlab {
-                weight: GpuExpertWeight::Bf16 { data: data_gpu },
-            });
-        }
-
-        let n_chunks_row = in_dim / 256;
-        let code_exp_bytes = out_dim * n_chunks_row * if is_16 { 48 } else { 64 };
-        let scale_exp_bytes = out_dim * (in_dim >> group_shift) * 2;
-        ensure!(codes.len() == ce * code_exp_bytes);
-        ensure!(scales_bytes.len() == ce * scale_exp_bytes);
-
-        let cb_host: &[u8] = if is_16 { ABSVQ_8D16_CB } else { ABSVQ_8D256_CB };
-        let cb_gpu = stream.clone_htod(cb_host)?;
-        let func = &self.engine.kernels().glue.dequant_absvq8d_to_bf16;
-
-        // Bound temporary upload buffers to ~128 MiB so peak VRAM stays well inside 32 GiB.
-        let bytes_per_exp = (code_exp_bytes + scale_exp_bytes).max(1);
-        let exp_per_batch = (128 * 1024 * 1024 / bytes_per_exp).clamp(1, ce);
-
-        for b0 in (0..ce).step_by(exp_per_batch) {
-            let b1 = (b0 + exp_per_batch).min(ce);
-            let b_ce = b1 - b0;
-            let codes_gpu = stream.clone_htod(&codes[b0 * code_exp_bytes..b1 * code_exp_bytes])?;
-            let scales_gpu =
-                stream.clone_htod(&scales_bytes[b0 * scale_exp_bytes..b1 * scale_exp_bytes])?;
-            let map_gpu: Option<CudaSlice<u32>> = match active_list {
-                Some(active) => {
-                    let slice: Vec<u32> = active[b0..b1].iter().map(|&e| e as u32).collect();
-                    Some(stream.clone_htod(&slice)?)
-                }
-                None if b0 > 0 => {
-                    let slice: Vec<u32> = (b0..b1).map(|e| e as u32).collect();
-                    Some(stream.clone_htod(&slice)?)
-                }
-                None => None,
-            };
-            let map_ptr: u64 = map_gpu.as_ref().map_or(0u64, |m| m.device_ptr(stream).0);
-            let total_chunks = b_ce * out_dim * n_chunks_row;
-            let mut args = KernelArgs::default();
-            args.arg(codes_gpu.device_ptr(stream).0)
-                .arg(scales_gpu.device_ptr(stream).0)
-                .arg(cb_gpu.device_ptr(stream).0)
-                .arg(map_ptr)
-                .arg(data_gpu.device_ptr_mut(stream).0)
-                .arg(b_ce as u32)
-                .arg(out_dim as u32)
-                .arg(in_dim as u32)
-                .arg(group_shift)
-                .arg(u32::from(is_16));
-            let cfg = lcfg(((total_chunks as u32).div_ceil(4), 1, 1), (128, 1, 1));
-            // SAFETY: exact ABI match for `dsv41_dequant_absvq8d_to_bf16`.
-            unsafe { args.launch(stream, func, cfg) }?;
-        }
-        stream.synchronize()?;
-
-        Ok(Dsv41CudaStreamExpertSlab {
-            weight: GpuExpertWeight::Bf16 { data: data_gpu },
-        })
-    }
-
     /// Synchronizes the CUDA stream before dropping temporary GPU weight slabs.
     pub(crate) fn synchronize(&self) -> Result<()> {
         self.engine.gpu.stream().synchronize()?;
@@ -826,8 +739,7 @@ impl Dsv41CudaStreamEval {
         kernels.run_moe_gpu_ref(
             stream,
             moe_ref,
-            &self.engine.absvq_4d256_cb,
-            &self.engine.absvq_4096_cb,
+            &self.engine.absvq_cbs,
             &recipe.x_in_gpu,
             &self.scratch.router_logits_bf16,
             &self.scratch.scratch_router_logits,

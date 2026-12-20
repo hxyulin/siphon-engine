@@ -90,6 +90,14 @@ pub(super) fn canonical_slab_key(
         | (
             Dsv41ExpertWeight::AbsVq4096 { group_shift, .. },
             Some((MoeMatrixFormat::AbsVq4096, gs)),
+        )
+        | (
+            Dsv41ExpertWeight::AbsVq8d256 { group_shift, .. },
+            Some((MoeMatrixFormat::AbsVq8d256, gs)),
+        )
+        | (
+            Dsv41ExpertWeight::AbsVq8d16 { group_shift, .. },
+            Some((MoeMatrixFormat::AbsVq8d16, gs)),
         ) if *group_shift == gs && !ldlq => MoeSlabKey::Raw,
         (_, Some((fmt, gs))) => MoeSlabKey::Quant {
             fmt,

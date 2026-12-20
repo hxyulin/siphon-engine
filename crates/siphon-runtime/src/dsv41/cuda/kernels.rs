@@ -93,6 +93,14 @@ pub struct Dsv41CudaKernels {
     pub moe_absvq4096_w2_combine: Option<CudaFunction>,
     pub moe_absvq4096_gate_up_swiglu_csr: Option<CudaFunction>,
     pub moe_absvq4096_w2_combine_csr: Option<CudaFunction>,
+    pub moe_absvq8d256_gate_up_swiglu: Option<CudaFunction>,
+    pub moe_absvq8d256_w2_combine: Option<CudaFunction>,
+    pub moe_absvq8d256_gate_up_swiglu_csr: Option<CudaFunction>,
+    pub moe_absvq8d256_w2_combine_csr: Option<CudaFunction>,
+    pub moe_absvq8d16_gate_up_swiglu: Option<CudaFunction>,
+    pub moe_absvq8d16_w2_combine: Option<CudaFunction>,
+    pub moe_absvq8d16_gate_up_swiglu_csr: Option<CudaFunction>,
+    pub moe_absvq8d16_w2_combine_csr: Option<CudaFunction>,
     pub moe_mxfp4_gate_up_swiglu: Option<CudaFunction>,
     pub moe_mxfp4_w2_combine: Option<CudaFunction>,
     pub moe_mxfp4_gate_up_swiglu_csr: Option<CudaFunction>,
@@ -287,6 +295,14 @@ impl Dsv41CudaKernels {
             moe_absvq4096_w2_combine: opt("laminar_moe_absvq4096_w2_combine")?,
             moe_absvq4096_gate_up_swiglu_csr: opt("laminar_moe_absvq4096_gate_up_swiglu_csr")?,
             moe_absvq4096_w2_combine_csr: opt("laminar_moe_absvq4096_w2_combine_csr")?,
+            moe_absvq8d256_gate_up_swiglu: opt("laminar_moe_absvq8d256_gate_up_swiglu")?,
+            moe_absvq8d256_w2_combine: opt("laminar_moe_absvq8d256_w2_combine")?,
+            moe_absvq8d256_gate_up_swiglu_csr: opt("laminar_moe_absvq8d256_gate_up_swiglu_csr")?,
+            moe_absvq8d256_w2_combine_csr: opt("laminar_moe_absvq8d256_w2_combine_csr")?,
+            moe_absvq8d16_gate_up_swiglu: opt("laminar_moe_absvq8d16_gate_up_swiglu")?,
+            moe_absvq8d16_w2_combine: opt("laminar_moe_absvq8d16_w2_combine")?,
+            moe_absvq8d16_gate_up_swiglu_csr: opt("laminar_moe_absvq8d16_gate_up_swiglu_csr")?,
+            moe_absvq8d16_w2_combine_csr: opt("laminar_moe_absvq8d16_w2_combine_csr")?,
             moe_mxfp4_gate_up_swiglu: opt("laminar_moe_mxfp4_gate_up_swiglu")?,
             moe_mxfp4_w2_combine: opt("laminar_moe_mxfp4_w2_combine")?,
             moe_mxfp4_gate_up_swiglu_csr: opt("laminar_moe_mxfp4_gate_up_swiglu_csr")?,
@@ -323,6 +339,14 @@ impl Dsv41CudaKernels {
                 self.moe_absvq4096_gate_up_swiglu.is_some()
                     && self.moe_absvq4096_w2_combine.is_some()
             }
+            Dsv41ExpertWeight::AbsVq8d256 { .. } => {
+                self.moe_absvq8d256_gate_up_swiglu.is_some()
+                    && self.moe_absvq8d256_w2_combine.is_some()
+            }
+            Dsv41ExpertWeight::AbsVq8d16 { .. } => {
+                self.moe_absvq8d16_gate_up_swiglu.is_some()
+                    && self.moe_absvq8d16_w2_combine.is_some()
+            }
         }
     }
 
@@ -343,7 +367,11 @@ impl Dsv41CudaKernels {
                 || (self.moe_absvq4d256_gate_up_swiglu.is_some()
                     && self.moe_absvq4d256_w2_combine.is_some()
                     && self.moe_absvq4096_gate_up_swiglu.is_some()
-                    && self.moe_absvq4096_w2_combine.is_some()))
+                    && self.moe_absvq4096_w2_combine.is_some()
+                    && self.moe_absvq8d256_gate_up_swiglu.is_some()
+                    && self.moe_absvq8d256_w2_combine.is_some()
+                    && self.moe_absvq8d16_gate_up_swiglu.is_some()
+                    && self.moe_absvq8d16_w2_combine.is_some()))
             && (!has_mxfp4
                 || (self.moe_mxfp4_gate_up_swiglu.is_some() && self.moe_mxfp4_w2_combine.is_some()))
             && (!has_nvfp4_pe

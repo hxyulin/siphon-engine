@@ -10,7 +10,7 @@ use std::{
 use half::bf16;
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
-use super::quant_sim::{encode_expert_slab_absvq_on_the_fly, quantize_expert_slab_on_the_fly};
+use super::quant_sim::quantize_expert_slab_on_the_fly;
 use super::{
     quant_sim::{dequant_expert_row_to_f32, dequant_linear_to_f32, encode_bf16_experts_to_nvfp4},
     *,
@@ -586,12 +586,13 @@ fn gpu_1layer_streaming_matches_cpu_and_multi_recipe_matches_single() {
         "GPU 1-layer streaming Top-1 vs CPU expected 100%, got {gpu_vs_cpu_top1}%"
     );
 
-    // 3. Single-pass GPU multi-recipe sweep across all 7 recipes vs independent single-recipe GPU runs.
+    // 3. Single-pass GPU multi-recipe sweep across all 9 recipes vs independent single-recipe GPU runs.
     let recipe_names = [
         "raw",
         "spark-2x-3bpw",
         "spark-2x-backheavy",
         "spark-2x-heavy-2.6bpw",
+        "spark-2x-2.4bpw-asym",
         "dense-nvfp4-only",
         "spark-2x-dense-nvfp4",
         "spark-1x-2bpw",
@@ -605,6 +606,54 @@ fn gpu_1layer_streaming_matches_cpu_and_multi_recipe_matches_single() {
     let (multi_reps, multi_logits) =
         eval_dsv41_multi_recipe_weights(&weights, &tokens, &recipes, None, true).unwrap();
     assert_eq!(multi_reps.len(), recipes.len());
+
+    // Verify native GPU AbsVq8d256 (`spark-2x-2.4bpw-asym`) & AbsVq8d16 (`spark-1x-extreme`)
+    // streaming execution matches CPU streaming reference tightly!
+    for &(idx, name) in &[
+        (4usize, "spark-2x-2.4bpw-asym"),
+        (8usize, "spark-1x-extreme"),
+    ] {
+        let (cpu_rep, cpu_logits) =
+            eval_dsv41_streaming_weights(&weights, &tokens, recipes[idx].as_ref(), None).unwrap();
+        let cpu_ref =
+            Dsv41RefLogits::from_full_logits(&tokens, &cpu_logits, cfg.vocab_size, 64).unwrap();
+        let (gpu_vs_cpu_rep, gpu_logits) = eval_dsv41_streaming_weights_gpu(
+            &weights,
+            &tokens,
+            recipes[idx].as_ref(),
+            Some(&cpu_ref),
+        )
+        .unwrap();
+        let max_diff = cpu_logits
+            .iter()
+            .zip(&gpu_logits)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        let kl = gpu_vs_cpu_rep.mean_kl.unwrap();
+        let top1 = gpu_vs_cpu_rep.top1_agree_pct.unwrap();
+        let top5 = gpu_vs_cpu_rep.top5_agree_pct.unwrap();
+        eprintln!(
+            "[gpu streaming {name} vs CPU] max_abs_diff={max_diff:.5} kl={kl:.6} \
+             top1={top1:.1}% top5={top5:.1}% cpu_ppl={:.4} gpu_ppl={:.4}",
+            cpu_rep.ppl, gpu_vs_cpu_rep.ppl
+        );
+        assert!(
+            max_diff < 5e-2,
+            "GPU streaming `{name}` max_abs_diff vs CPU too large: {max_diff}"
+        );
+        assert!(
+            kl < 1e-4,
+            "GPU streaming `{name}` KL vs CPU too large: {kl}"
+        );
+        assert!(
+            top1 >= 85.0,
+            "GPU streaming `{name}` Top-1 vs CPU too low: {top1}%"
+        );
+        assert!(
+            (top5 - 100.0).abs() < 1e-9,
+            "GPU streaming `{name}` Top-5 vs CPU expected 100%, got {top5}%"
+        );
+    }
 
     let gpu_ref_obj =
         Dsv41RefLogits::from_full_logits(&tokens, &multi_logits[0], cfg.vocab_size, 64).unwrap();
@@ -641,10 +690,6 @@ fn gpu_1layer_streaming_matches_cpu_and_multi_recipe_matches_single() {
 }
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
-#[expect(
-    clippy::too_many_lines,
-    reason = "end-to-end GPU AbsVQ-8D on-the-fly encoder speed and SQNR benchmark test"
-)]
 #[test]
 fn gpu_absvq8d_on_the_fly_speed_and_sqnr() {
     let auto_quant = AutoAbsVqQuantizer::new(true);
@@ -683,7 +728,7 @@ fn gpu_absvq8d_on_the_fly_speed_and_sqnr() {
     .unwrap();
 
     let t0 = Instant::now();
-    let enc_16 = encode_expert_slab_absvq_on_the_fly(
+    let q_16 = quantize_expert_slab_on_the_fly(
         &slab,
         MoeMatrixFormat::AbsVq8d16,
         8,
@@ -693,9 +738,10 @@ fn gpu_absvq8d_on_the_fly_speed_and_sqnr() {
     )
     .unwrap();
     let dt_8d16_enc_ms = t0.elapsed().as_secs_f64() * 1e3;
+    assert!(matches!(q_16, Dsv41ExpertWeight::AbsVq8d16 { .. }));
 
     let t1 = Instant::now();
-    let enc_256 = encode_expert_slab_absvq_on_the_fly(
+    let q_256 = quantize_expert_slab_on_the_fly(
         &slab,
         MoeMatrixFormat::AbsVq8d256,
         8,
@@ -705,41 +751,24 @@ fn gpu_absvq8d_on_the_fly_speed_and_sqnr() {
     )
     .unwrap();
     let dt_8d256_enc_ms = t1.elapsed().as_secs_f64() * 1e3;
+    assert!(matches!(q_256, Dsv41ExpertWeight::AbsVq8d256 { .. }));
 
     let mut cfg_tiny = synthetic_4layer_256_config();
     cfg_tiny.engram_layer_ids.clear();
     let cuda_eval = Dsv41CudaStreamEval::new(&cfg_tiny, &[0, 1], None, 0).unwrap();
-    let t_deq16 = Instant::now();
-    let gpu_16 = cuda_eval
-        .upload_absvq8d_as_bf16(
-            &enc_16.codes,
-            &enc_16.scales,
-            true,
-            n_experts,
-            None,
-            out_dim,
-            in_dim,
-            8,
-        )
-        .unwrap();
-    let dt_8d16_deq_ms = t_deq16.elapsed().as_secs_f64() * 1e3;
+    let t_up16 = Instant::now();
+    let gpu_16 = cuda_eval.upload_expert_slab(&q_16).unwrap();
+    cuda_eval.synchronize().unwrap();
+    let dt_8d16_up_ms = t_up16.elapsed().as_secs_f64() * 1e3;
     drop(gpu_16);
+    drop(q_16);
 
-    let t_deq256 = Instant::now();
-    let gpu_256 = cuda_eval
-        .upload_absvq8d_as_bf16(
-            &enc_256.codes,
-            &enc_256.scales,
-            false,
-            n_experts,
-            None,
-            out_dim,
-            in_dim,
-            8,
-        )
-        .unwrap();
-    let dt_8d256_deq_ms = t_deq256.elapsed().as_secs_f64() * 1e3;
+    let t_up256 = Instant::now();
+    let gpu_256 = cuda_eval.upload_expert_slab(&q_256).unwrap();
+    cuda_eval.synchronize().unwrap();
+    let dt_8d256_up_ms = t_up256.elapsed().as_secs_f64() * 1e3;
     drop(gpu_256);
+    drop(q_256);
 
     let t2 = Instant::now();
     let q_4096 = quantize_expert_slab_on_the_fly(
@@ -756,12 +785,12 @@ fn gpu_absvq8d_on_the_fly_speed_and_sqnr() {
     drop(q_4096);
 
     let scale = 384.0 / (n_experts as f64);
-    let dt_8d16_total = dt_8d16_enc_ms + dt_8d16_deq_ms;
-    let dt_8d256_total = dt_8d256_enc_ms + dt_8d256_deq_ms;
+    let dt_8d16_total = dt_8d16_enc_ms + dt_8d16_up_ms;
+    let dt_8d256_total = dt_8d256_enc_ms + dt_8d256_up_ms;
     let est_extreme_layer_s = ((2.0 * dt_8d16_total + dt_8d256_total) * scale) / 1e3;
     eprintln!(
-        "[gpu_absvq8d_speed] 32x2304x5120: 8d16={dt_8d16_enc_ms:.1}+{dt_8d16_deq_ms:.1} ms (384e={:.0} ms), \
-         8d256={dt_8d256_enc_ms:.1}+{dt_8d256_deq_ms:.1} ms (384e={:.0} ms), \
+        "[gpu_absvq8d_speed] 32x2304x5120: 8d16={dt_8d16_enc_ms:.1}+{dt_8d16_up_ms:.1} ms (384e={:.0} ms), \
+         8d256={dt_8d256_enc_ms:.1}+{dt_8d256_up_ms:.1} ms (384e={:.0} ms), \
          4096={dt_4096_ms:.1} ms (384e={:.0} ms) -> \
          est full-384e spark-1x-extreme (w1+w3+w2)={est_extreme_layer_s:.2} s/layer",
         dt_8d16_total * scale,

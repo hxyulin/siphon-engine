@@ -500,6 +500,14 @@ mod tests {
             "laminar_moe_absvq4096_w2_combine",
             "laminar_moe_absvq4096_gate_up_swiglu_csr",
             "laminar_moe_absvq4096_w2_combine_csr",
+            "laminar_moe_absvq8d256_gate_up_swiglu",
+            "laminar_moe_absvq8d256_w2_combine",
+            "laminar_moe_absvq8d256_gate_up_swiglu_csr",
+            "laminar_moe_absvq8d256_w2_combine_csr",
+            "laminar_moe_absvq8d16_gate_up_swiglu",
+            "laminar_moe_absvq8d16_w2_combine",
+            "laminar_moe_absvq8d16_gate_up_swiglu_csr",
+            "laminar_moe_absvq8d16_w2_combine_csr",
         ] {
             assert!(
                 absvq_names.contains(&required),
@@ -528,6 +536,8 @@ mod tests {
         let mixed_names = mixed.selected_kernel_names();
         assert!(mixed_names.contains(&"laminar_moe_bf16_gate_up_swiglu"));
         assert!(mixed_names.contains(&"laminar_moe_absvq4d256_gate_up_swiglu"));
+        assert!(mixed_names.contains(&"laminar_moe_absvq8d256_gate_up_swiglu"));
+        assert!(mixed_names.contains(&"laminar_moe_absvq8d16_gate_up_swiglu"));
         assert!(mixed_names.contains(&"laminar_moe_mxfp4_gate_up_swiglu"));
         assert!(mixed_names.contains(&"laminar_moe_nvfp4_pe_gate_up_swiglu"));
 

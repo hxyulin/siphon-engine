@@ -1391,19 +1391,18 @@ pub(super) fn run_dsv41_bench(
                 dev,
                 cuda_opts,
             )?);
-            let stage0_client = match stage0_client_opt.take() {
-                Some(c) => c,
-                None => {
-                    let deadline = Instant::now() + std::time::Duration::from_secs(300);
-                    loop {
-                        match Dsv41Stage0Client::connect(peer_addr, wire_fmt) {
-                            Ok(c) => break c,
-                            Err(err) if Instant::now() < deadline => {
-                                std::thread::sleep(std::time::Duration::from_secs(1));
-                                let _ = err;
-                            }
-                            Err(err) => return Err(err),
+            let stage0_client = if let Some(c) = stage0_client_opt.take() {
+                c
+            } else {
+                let deadline = Instant::now() + std::time::Duration::from_secs(300);
+                loop {
+                    match Dsv41Stage0Client::connect(peer_addr, wire_fmt) {
+                        Ok(c) => break c,
+                        Err(err) if Instant::now() < deadline => {
+                            std::thread::sleep(std::time::Duration::from_secs(1));
+                            let _ = err;
                         }
+                        Err(err) => return Err(err),
                     }
                 }
             };

@@ -1712,8 +1712,7 @@ impl Dsv41CudaEngine {
         kernels.run_moe_gpu(
             stream,
             &lw.ffn,
-            &self.absvq_4d256_cb,
-            &self.absvq_4096_cb,
+            &self.absvq_cbs,
             &scratch.x_in_gpu,
             &scratch.router_logits_bf16,
             &scratch.scratch_router_logits,

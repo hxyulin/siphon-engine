@@ -871,6 +871,24 @@ fn upload_packed_expert_from_reader(
                 group_shift,
             })
         }
+        MoeMatrixFormat::AbsVq8d256 => {
+            let codes = uploader.upload_tensor_u8(stream, reader, &format!("{base}.weight"))?;
+            let scales = uploader.upload_tensor_u16_le(stream, reader, &format!("{base}.scale"))?;
+            Ok(GpuExpertWeight::AbsVq8d256 {
+                codes,
+                scales,
+                group_shift,
+            })
+        }
+        MoeMatrixFormat::AbsVq8d16 => {
+            let codes = uploader.upload_tensor_u8(stream, reader, &format!("{base}.weight"))?;
+            let scales = uploader.upload_tensor_u16_le(stream, reader, &format!("{base}.scale"))?;
+            Ok(GpuExpertWeight::AbsVq8d16 {
+                codes,
+                scales,
+                group_shift,
+            })
+        }
         MoeMatrixFormat::Nvfp4 => {
             let weight = uploader.upload_tensor_u8(stream, reader, &format!("{base}.weight"))?;
             let scale =
@@ -879,7 +897,9 @@ fn upload_packed_expert_from_reader(
                 uploader.upload_tensor_f32_le(stream, reader, &format!("{base}.weight_scale_2"))?;
             Ok(GpuExpertWeight::Nvfp4Pe { weight, scale, gs2 })
         }
-        other => bail!("unsupported packed DeepSeek-V4.1 expert format {other:?}"),
+        other @ MoeMatrixFormat::Mxfp4 => {
+            bail!("unsupported packed DeepSeek-V4.1 expert format {other:?}")
+        }
     }
 }
 

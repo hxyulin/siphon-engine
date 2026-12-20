@@ -8,9 +8,11 @@ use super::loader::{
     PinnedStreamUploader, RopeTableGpu, upload_head_from_reader, upload_layer_from_reader,
 };
 use super::state::{Dsv41CudaState, GpuLayerKvState, GpuScratchArena};
-use super::weights::{Dsv41CudaMemStats, Dsv41EmbedStore, GpuHeadWeight, GpuLayerWeights};
+use super::weights::{
+    Dsv41CudaMemStats, Dsv41EmbedStore, GpuAbsVqCodebooks, GpuHeadWeight, GpuLayerWeights,
+};
 use super::{Dsv41CudaOptions, bf16_bits_slice_to_f32, f32_slice_to_bf16_bits};
-use crate::absvq::{ABSVQ_4D256_CB, ABSVQ_4096_CB, dequant_nvfp4_row};
+use crate::absvq::dequant_nvfp4_row;
 use crate::dsv41::cpu::precompute_rope_inv_freq;
 use crate::dsv41::weights::SafetensorsShardIndex;
 use crate::dsv41::{
@@ -82,8 +84,7 @@ pub struct Dsv41CudaEngine {
     pub(super) final_norm: Option<CudaSlice<u16>>,
     pub(super) head: Option<GpuHeadWeight>,
     pub(super) ones_hc_dim: CudaSlice<u16>,
-    pub(super) absvq_4d256_cb: CudaSlice<u8>,
-    pub(super) absvq_4096_cb: CudaSlice<u8>,
+    pub(super) absvq_cbs: GpuAbsVqCodebooks,
     pub(super) swa_rope: Mutex<RopeTableGpu>,
     pub(super) compress_rope: Mutex<RopeTableGpu>,
 }
@@ -122,7 +123,10 @@ impl Dsv41CudaEngine {
             |ew: &Dsv41ExpertWeight, bf: &mut bool, av: &mut bool, mx: &mut bool, nv: &mut bool| {
                 match ew {
                     Dsv41ExpertWeight::Bf16 { .. } => *bf = true,
-                    Dsv41ExpertWeight::AbsVq4d256 { .. } | Dsv41ExpertWeight::AbsVq4096 { .. } => {
+                    Dsv41ExpertWeight::AbsVq4d256 { .. }
+                    | Dsv41ExpertWeight::AbsVq4096 { .. }
+                    | Dsv41ExpertWeight::AbsVq8d256 { .. }
+                    | Dsv41ExpertWeight::AbsVq8d16 { .. } => {
                         *av = true;
                     }
                     Dsv41ExpertWeight::Mxfp4 { .. } => *mx = true,
@@ -440,8 +444,7 @@ impl Dsv41CudaEngine {
         let d = config.hidden_size;
         let ones_hc = vec![bf16::ONE.to_bits(); hc * d];
         let ones_hc_dim = stream.clone_htod(&ones_hc)?;
-        let absvq_4d256_cb = stream.clone_htod(ABSVQ_4D256_CB.as_slice())?;
-        let absvq_4096_cb = stream.clone_htod(ABSVQ_4096_CB.as_slice())?;
+        let absvq_cbs = GpuAbsVqCodebooks::upload(stream)?;
 
         let swa_inv = precompute_rope_inv_freq(
             config.qk_rope_head_dim,
@@ -480,8 +483,7 @@ impl Dsv41CudaEngine {
             final_norm,
             head,
             ones_hc_dim,
-            absvq_4d256_cb,
-            absvq_4096_cb,
+            absvq_cbs,
             swa_rope: Mutex::new(swa_rope),
             compress_rope: Mutex::new(compress_rope),
         })
@@ -586,9 +588,8 @@ impl Dsv41CudaEngine {
             .as_ref()
             .map_or(0, |b| (b.len() * size_of::<u16>()) as u64);
         let head_bytes = self.head.as_ref().map_or(0, GpuHeadWeight::gpu_bytes);
-        let misc_bytes = (self.ones_hc_dim.len() * size_of::<u16>()
-            + self.absvq_4d256_cb.len()
-            + self.absvq_4096_cb.len()) as u64
+        let misc_bytes = (self.ones_hc_dim.len() * size_of::<u16>()) as u64
+            + self.absvq_cbs.gpu_bytes()
             + self.swa_rope.lock().expect("swa_rope lock").gpu_bytes()
             + self
                 .compress_rope

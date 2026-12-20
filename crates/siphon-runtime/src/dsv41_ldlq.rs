@@ -978,6 +978,10 @@ fn softplus_f32(x: f32) -> f32 {
 }
 
 /// Dequantizes row `(expert_idx, r)` of `w` into `out` (`out.len() == w.in_dim()`).
+#[expect(
+    clippy::too_many_lines,
+    reason = "dispatches BF16, NVFP4, MXFP4, and all 4 AbsVQ expert formats"
+)]
 fn dequant_expert_weight_row(w: &Dsv41ExpertWeight, expert_idx: usize, r: usize, out: &mut [f32]) {
     let in_dim = w.in_dim();
     let out_dim = w.out_dim();
@@ -1049,6 +1053,52 @@ fn dequant_expert_weight_row(w: &Dsv41ExpertWeight, expert_idx: usize, r: usize,
                 &codes[gr * q_stride..(gr + 1) * q_stride],
                 &s_f16,
                 ABSVQ_4096_CB,
+                *group_shift,
+            );
+            out.copy_from_slice(&deq);
+        }
+        Dsv41ExpertWeight::AbsVq8d256 {
+            codes,
+            scales,
+            group_shift,
+            ..
+        } => {
+            let q_stride = (in_dim / 256) * 64;
+            let s_stride = in_dim >> *group_shift;
+            let s_f16: Vec<f16> = scales[gr * s_stride..(gr + 1) * s_stride]
+                .iter()
+                .map(|&b| f16::from_bits(b))
+                .collect();
+            let u16_codes: Vec<u16> = codes[gr * q_stride..(gr + 1) * q_stride]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes(*c))
+                .collect();
+            let deq = crate::absvq::dequant_row_absvq256(
+                &u16_codes,
+                &s_f16,
+                ABSVQ_8D256_CB,
+                *group_shift,
+            );
+            out.copy_from_slice(&deq);
+        }
+        Dsv41ExpertWeight::AbsVq8d16 {
+            codes,
+            scales,
+            group_shift,
+            ..
+        } => {
+            let q_stride = (in_dim / 256) * 48;
+            let s_stride = in_dim >> *group_shift;
+            let s_f16: Vec<f16> = scales[gr * s_stride..(gr + 1) * s_stride]
+                .iter()
+                .map(|&b| f16::from_bits(b))
+                .collect();
+            let deq = crate::absvq::dequant_row_absvq8d16(
+                &codes[gr * q_stride..(gr + 1) * q_stride],
+                &s_f16,
+                ABSVQ_8D16_CB,
                 *group_shift,
             );
             out.copy_from_slice(&deq);

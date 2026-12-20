@@ -6,9 +6,10 @@ use siphon::SamplingParams;
 
 use crate::{
     absvq::{
-        ABSVQ_4D256_CB, ABSVQ_4096_CB, AbsVqCodebook, dequant_row_absvq4d256,
-        dequant_row_absvq4096, encode_row_absvq4096, quantize_nvfp4_slab_to_absvq4d256,
-        quantize_nvfp4_slab_to_absvq4096,
+        ABSVQ_4D256_CB, ABSVQ_8D16_CB, ABSVQ_8D256_CB, ABSVQ_4096_CB, AbsVqCodebook,
+        dequant_row_absvq4d256, dequant_row_absvq8d16, dequant_row_absvq256, dequant_row_absvq4096,
+        encode_row_absvq4096, quantize_nvfp4_slab_to_absvq4d256, quantize_nvfp4_slab_to_absvq8d16,
+        quantize_nvfp4_slab_to_absvq8d256, quantize_nvfp4_slab_to_absvq4096,
     },
     dflash2_generic::{Dflash2DraftStep, Dflash2Spec},
     dsv41::{
@@ -551,6 +552,68 @@ fn absvq_4d256_and_4096_and_nvfp4_moe_paths_correlate_with_bf16() {
                 encode_row_absvq4096(&row0_f32, &cb4096, 8, &mut payload, &mut sc_f16);
                 let deq_4096 = dequant_row_absvq4096(&payload, &sc_f16, ABSVQ_4096_CB, 8);
                 assert!(cosine_sim(&row0_f32, &deq_4096) > 0.90);
+
+                // Verify AbsVq8d256 and AbsVq8d16 CPU fast matvec == dequant dot.
+                let (q8d256, s8d256_b) =
+                    quantize_nvfp4_slab_to_absvq8d256(&nq, &ns, &gs2, n_rows, *in_dim, 8);
+                let s8d256: Vec<u16> = s8d256_b
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| u16::from_le_bytes(*c))
+                    .collect();
+                let exp_8d256 = Dsv41ExpertWeight::AbsVq8d256 {
+                    codes: q8d256.clone(),
+                    scales: s8d256.clone(),
+                    num_experts: *num_experts,
+                    out_dim: *out_dim,
+                    in_dim: *in_dim,
+                    group_shift: 8,
+                };
+                let mut fast_8d256 = vec![0.0f32; *out_dim];
+                exp_8d256.expert_matvec(0, &x, &mut fast_8d256);
+                let u16_r0: Vec<u16> = q8d256[..64]
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| u16::from_le_bytes(*c))
+                    .collect();
+                let sc8d256_f16 = [f16::from_bits(s8d256[0])];
+                let deq_8d256 = dequant_row_absvq256(&u16_r0, &sc8d256_f16, ABSVQ_8D256_CB, 8);
+                let ref_dot_8d256: f32 = deq_8d256.iter().zip(&x).map(|(a, b)| a * b).sum();
+                assert!(
+                    (fast_8d256[0] - ref_dot_8d256).abs() < 1e-4,
+                    "AbsVq8d256 fast matvec ({}) != dequant dot ({ref_dot_8d256})",
+                    fast_8d256[0]
+                );
+
+                let (codes_16, sc_bytes_16) =
+                    quantize_nvfp4_slab_to_absvq8d16(&nq, &ns, &gs2, n_rows, *in_dim, 8);
+                let scales_16: Vec<u16> = sc_bytes_16
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| u16::from_le_bytes(*c))
+                    .collect();
+                let exp_8d16 = Dsv41ExpertWeight::AbsVq8d16 {
+                    codes: codes_16.clone(),
+                    scales: scales_16.clone(),
+                    num_experts: *num_experts,
+                    out_dim: *out_dim,
+                    in_dim: *in_dim,
+                    group_shift: 8,
+                };
+                let mut fast_8d16 = vec![0.0f32; *out_dim];
+                exp_8d16.expert_matvec(0, &x, &mut fast_8d16);
+                let sc8d16_f16 = [f16::from_bits(scales_16[0])];
+                let row0_8d16 =
+                    dequant_row_absvq8d16(&codes_16[..48], &sc8d16_f16, ABSVQ_8D16_CB, 8);
+                let ref_dot_8d16: f32 = row0_8d16.iter().zip(&x).map(|(a, b)| a * b).sum();
+                assert!(
+                    (fast_8d16[0] - ref_dot_8d16).abs() < 1e-4,
+                    "AbsVq8d16 fast matvec ({}) != dequant dot ({ref_dot_8d16})",
+                    fast_8d16[0]
+                );
             }
 
             let nv = Dsv41ExpertWeight::Nvfp4 {
@@ -1254,13 +1317,11 @@ fn dsv41_cuda_matches_cpu_parity() {
 
     let mut absvq_3bpw = base_vq.clone();
     let mut absvq_29bpw = base_vq.clone();
-    let mut absvq_4096_all = base_vq;
-    for ((lw3, lw29), lw4096) in absvq_3bpw
-        .layers
-        .iter_mut()
-        .zip(absvq_29bpw.layers.iter_mut())
-        .zip(absvq_4096_all.layers.iter_mut())
-    {
+    let mut absvq_4096_all = base_vq.clone();
+    let mut absvq_24bpw_asym = base_vq.clone();
+    let mut absvq_1x_extreme = base_vq.clone();
+    let mut absvq_16_pure = base_vq;
+    for l in 0..absvq_3bpw.layers.len() {
         let quant_to_4d256 = |ew: &Dsv41ExpertWeight| -> Dsv41ExpertWeight {
             let Dsv41ExpertWeight::Bf16 {
                 data,
@@ -1329,26 +1390,119 @@ fn dsv41_cuda_matches_cpu_parity() {
                 group_shift: 8,
             }
         };
-        let w1_4d = quant_to_4d256(&lw3.ffn.experts_w1);
-        let w3_4d = quant_to_4d256(&lw3.ffn.experts_w3);
-        let w2_4d = quant_to_4d256(&lw3.ffn.experts_w2);
-        let w1_4096 = quant_to_4096(&lw3.ffn.experts_w1);
-        let w3_4096 = quant_to_4096(&lw3.ffn.experts_w3);
-        let w2_4096 = quant_to_4096(&lw3.ffn.experts_w2);
+        let quant_to_8d256 = |ew: &Dsv41ExpertWeight| -> Dsv41ExpertWeight {
+            let Dsv41ExpertWeight::Bf16 {
+                data,
+                num_experts,
+                out_dim,
+                in_dim,
+            } = ew
+            else {
+                unreachable!()
+            };
+            let (wq, ws, gs2) = bf16_experts_to_nvfp4(data, *num_experts, *out_dim, *in_dim);
+            let (codes, scale_bytes) = quantize_nvfp4_slab_to_absvq8d256(
+                &wq,
+                &ws,
+                &gs2,
+                *num_experts * *out_dim,
+                *in_dim,
+                8,
+            );
+            let scales: Vec<u16> = scale_bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes(*c))
+                .collect();
+            Dsv41ExpertWeight::AbsVq8d256 {
+                codes,
+                scales,
+                num_experts: *num_experts,
+                out_dim: *out_dim,
+                in_dim: *in_dim,
+                group_shift: 8,
+            }
+        };
+        let enc_8d16 = |ew: &Dsv41ExpertWeight| -> Dsv41ExpertWeight {
+            let Dsv41ExpertWeight::Bf16 {
+                data,
+                num_experts,
+                out_dim,
+                in_dim,
+            } = ew
+            else {
+                unreachable!()
+            };
+            let (wq, ws, gs2) = bf16_experts_to_nvfp4(data, *num_experts, *out_dim, *in_dim);
+            let (codes, scale_bytes) = quantize_nvfp4_slab_to_absvq8d16(
+                &wq,
+                &ws,
+                &gs2,
+                *num_experts * *out_dim,
+                *in_dim,
+                8,
+            );
+            let scales: Vec<u16> = scale_bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes(*c))
+                .collect();
+            Dsv41ExpertWeight::AbsVq8d16 {
+                codes,
+                scales,
+                num_experts: *num_experts,
+                out_dim: *out_dim,
+                in_dim: *in_dim,
+                group_shift: 8,
+            }
+        };
+        let src_w1 = &absvq_3bpw.layers[l].ffn.experts_w1;
+        let src_w3 = &absvq_3bpw.layers[l].ffn.experts_w3;
+        let src_w2 = &absvq_3bpw.layers[l].ffn.experts_w2;
 
-        lw3.ffn.experts_w1 = w1_4d;
-        lw3.ffn.experts_w3 = w3_4d;
-        lw3.ffn.experts_w2 = w2_4d.clone();
+        let w1_4d = quant_to_4d256(src_w1);
+        let w3_4d = quant_to_4d256(src_w3);
+        let w2_4d = quant_to_4d256(src_w2);
+        let w1_4096 = quant_to_4096(src_w1);
+        let w3_4096 = quant_to_4096(src_w3);
+        let w2_4096 = quant_to_4096(src_w2);
+        let w1_8d256 = quant_to_8d256(src_w1);
+        let w3_8d256 = quant_to_8d256(src_w3);
+        let w2_8d256 = quant_to_8d256(src_w2);
+        let gate_16 = enc_8d16(src_w1);
+        let up_16 = enc_8d16(src_w3);
+        let down_16 = enc_8d16(src_w2);
+
+        absvq_3bpw.layers[l].ffn.experts_w1 = w1_4d;
+        absvq_3bpw.layers[l].ffn.experts_w3 = w3_4d;
+        absvq_3bpw.layers[l].ffn.experts_w2 = w2_4d.clone();
 
         // Real `spark-2x-2.9bpw` recipe: w1/w3 = AbsVQ-8D-4096, w2 = AbsVQ-4D-256!
-        lw29.ffn.experts_w1 = w1_4096.clone();
-        lw29.ffn.experts_w3 = w3_4096.clone();
-        lw29.ffn.experts_w2 = w2_4d;
+        absvq_29bpw.layers[l].ffn.experts_w1 = w1_4096.clone();
+        absvq_29bpw.layers[l].ffn.experts_w3 = w3_4096.clone();
+        absvq_29bpw.layers[l].ffn.experts_w2 = w2_4d.clone();
 
         // Pure AbsVQ-8D-4096 on w1, w3, AND w2 (exercises both GateUp+CSR and W2+CSR!)
-        lw4096.ffn.experts_w1 = w1_4096;
-        lw4096.ffn.experts_w3 = w3_4096;
-        lw4096.ffn.experts_w2 = w2_4096;
+        absvq_4096_all.layers[l].ffn.experts_w1 = w1_4096;
+        absvq_4096_all.layers[l].ffn.experts_w3 = w3_4096;
+        absvq_4096_all.layers[l].ffn.experts_w2 = w2_4096;
+
+        // Asymmetric `spark-2x-2.4bpw-asym`: w1/w3 = AbsVQ-8D-256, w2 = AbsVQ-4D-256!
+        absvq_24bpw_asym.layers[l].ffn.experts_w1 = w1_8d256;
+        absvq_24bpw_asym.layers[l].ffn.experts_w3 = w3_8d256;
+        absvq_24bpw_asym.layers[l].ffn.experts_w2 = w2_4d;
+
+        // Asymmetric `spark-1x-extreme`: w1/w3 = AbsVQ-8D-16, w2 = AbsVQ-8D-256!
+        absvq_1x_extreme.layers[l].ffn.experts_w1 = gate_16.clone();
+        absvq_1x_extreme.layers[l].ffn.experts_w3 = up_16.clone();
+        absvq_1x_extreme.layers[l].ffn.experts_w2 = w2_8d256;
+
+        // Pure AbsVQ-8D-16 on w1, w3, AND w2 (exercises 8d16 W2 direct + CSR!)
+        absvq_16_pure.layers[l].ffn.experts_w1 = gate_16;
+        absvq_16_pure.layers[l].ffn.experts_w3 = up_16;
+        absvq_16_pure.layers[l].ffn.experts_w2 = down_16;
     }
     let short_prompt = &[3u32, 7, 11, 5, 19];
     // Also convert Engram wkv & attention wo_b to FP8 block-32x32 UE8M0 on `absvq_3bpw`
@@ -1421,6 +1575,18 @@ fn dsv41_cuda_matches_cpu_parity() {
     assert_cpu_cuda_parity("absvq4d256_fp8b32_3bpw", Arc::new(absvq_3bpw), short_prompt);
     assert_cpu_cuda_parity("absvq4096_2.9bpw", Arc::new(absvq_29bpw), short_prompt);
     assert_cpu_cuda_parity("absvq4096_all", Arc::new(absvq_4096_all), short_prompt);
+    let absvq8d_prompt = &[3u32, 7, 11, 5, 19, 2];
+    assert_cpu_cuda_parity(
+        "absvq8d256_2.4bpw_asym",
+        Arc::new(absvq_24bpw_asym),
+        absvq8d_prompt,
+    );
+    assert_cpu_cuda_parity(
+        "absvq8d16_extreme",
+        Arc::new(absvq_1x_extreme),
+        absvq8d_prompt,
+    );
+    assert_cpu_cuda_parity("absvq8d16_all", Arc::new(absvq_16_pure), absvq8d_prompt);
 
     // 5. 2-stage Pipeline Parallelism `[0..4] -> [4..6]` on CUDA GPU vs single-stage CPU & CUDA
     let stage0_w = Arc::new(bf16_weights.slice_stage(0, 4).expect("slice 0..4"));

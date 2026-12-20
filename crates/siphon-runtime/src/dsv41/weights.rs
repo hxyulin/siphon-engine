@@ -17,8 +17,8 @@ use serde_json::Value;
 
 use crate::{
     absvq::{
-        ABSVQ_4D256_CB, ABSVQ_4096_CB, MoeMatrixFormat, dequant_mxfp4_row, dequant_nvfp4_row,
-        fwht_256_inplace,
+        ABSVQ_4D256_CB, ABSVQ_8D16_CB, ABSVQ_8D256_CB, ABSVQ_4096_CB, MoeMatrixFormat,
+        dequant_mxfp4_row, dequant_nvfp4_row, fwht_256_inplace,
     },
     dsv41::Dsv41Config,
     dsv41_pack::Dsv41QuantManifest,
@@ -273,6 +273,22 @@ pub enum Dsv41ExpertWeight {
         in_dim: usize,
         group_shift: u32,
     },
+    AbsVq8d256 {
+        codes: Vec<u8>,
+        scales: Vec<u16>,
+        num_experts: usize,
+        out_dim: usize,
+        in_dim: usize,
+        group_shift: u32,
+    },
+    AbsVq8d16 {
+        codes: Vec<u8>,
+        scales: Vec<u16>,
+        num_experts: usize,
+        out_dim: usize,
+        in_dim: usize,
+        group_shift: u32,
+    },
 }
 
 impl Dsv41ExpertWeight {
@@ -283,7 +299,9 @@ impl Dsv41ExpertWeight {
             | Self::Nvfp4 { num_experts, .. }
             | Self::Mxfp4 { num_experts, .. }
             | Self::AbsVq4d256 { num_experts, .. }
-            | Self::AbsVq4096 { num_experts, .. } => *num_experts,
+            | Self::AbsVq4096 { num_experts, .. }
+            | Self::AbsVq8d256 { num_experts, .. }
+            | Self::AbsVq8d16 { num_experts, .. } => *num_experts,
         }
     }
 
@@ -294,7 +312,9 @@ impl Dsv41ExpertWeight {
             | Self::Nvfp4 { out_dim, .. }
             | Self::Mxfp4 { out_dim, .. }
             | Self::AbsVq4d256 { out_dim, .. }
-            | Self::AbsVq4096 { out_dim, .. } => *out_dim,
+            | Self::AbsVq4096 { out_dim, .. }
+            | Self::AbsVq8d256 { out_dim, .. }
+            | Self::AbsVq8d16 { out_dim, .. } => *out_dim,
         }
     }
 
@@ -305,7 +325,9 @@ impl Dsv41ExpertWeight {
             | Self::Nvfp4 { in_dim, .. }
             | Self::Mxfp4 { in_dim, .. }
             | Self::AbsVq4d256 { in_dim, .. }
-            | Self::AbsVq4096 { in_dim, .. } => *in_dim,
+            | Self::AbsVq4096 { in_dim, .. }
+            | Self::AbsVq8d256 { in_dim, .. }
+            | Self::AbsVq8d16 { in_dim, .. } => *in_dim,
         }
     }
 
@@ -485,6 +507,103 @@ impl Dsv41ExpertWeight {
                             let base = lane * 8;
                             for j in 0..8 {
                                 let c = f32::from(ABSVQ_4096_CB[idx * 8 + j]);
+                                let w = if (sgn & (1u8 << j)) != 0 { -c } else { c };
+                                lane_acc = w.mul_add(x_ch[base + j], lane_acc);
+                            }
+                            acc = lane_acc.mul_add(sc64, acc);
+                        }
+                    }
+                    *dst = acc;
+                }
+            }
+            Self::AbsVq8d256 {
+                codes,
+                scales,
+                out_dim,
+                in_dim,
+                group_shift,
+                ..
+            } => {
+                let n_chunks = *in_dim / 256;
+                let mut x_rot = x.to_vec();
+                for ch in 0..n_chunks {
+                    let mut blk = [0.0f32; 256];
+                    blk.copy_from_slice(&x_rot[ch * 256..(ch + 1) * 256]);
+                    fwht_256_inplace(&mut blk);
+                    x_rot[ch * 256..(ch + 1) * 256].copy_from_slice(&blk);
+                }
+                let q_row_len = n_chunks * 64;
+                let s_row_len = *in_dim >> *group_shift;
+                let row_base = expert_idx * *out_dim;
+                for (r, dst) in out.iter_mut().enumerate().take(*out_dim) {
+                    let gr = row_base + r;
+                    let q_row = &codes[gr * q_row_len..(gr + 1) * q_row_len];
+                    let s_row = &scales[gr * s_row_len..(gr + 1) * s_row_len];
+                    let mut acc = 0.0f32;
+                    for ch in 0..n_chunks {
+                        let ch_q = &q_row[ch * 64..(ch + 1) * 64];
+                        let x_ch = &x_rot[ch * 256..(ch + 1) * 256];
+                        for lane in 0..32 {
+                            let idx = usize::from(ch_q[lane * 2]);
+                            let sgn = ch_q[lane * 2 + 1];
+                            let sc64 = f16::from_bits(s_row[(ch * 256 + lane * 8) >> *group_shift])
+                                .to_f32()
+                                * (1.0 / 64.0);
+                            let mut lane_acc = 0.0f32;
+                            let base = lane * 8;
+                            for j in 0..8 {
+                                let c = f32::from(ABSVQ_8D256_CB[idx * 8 + j]);
+                                let w = if (sgn & (1u8 << j)) != 0 { -c } else { c };
+                                lane_acc = w.mul_add(x_ch[base + j], lane_acc);
+                            }
+                            acc = lane_acc.mul_add(sc64, acc);
+                        }
+                    }
+                    *dst = acc;
+                }
+            }
+            Self::AbsVq8d16 {
+                codes,
+                scales,
+                out_dim,
+                in_dim,
+                group_shift,
+                ..
+            } => {
+                let n_chunks = *in_dim / 256;
+                let mut x_rot = x.to_vec();
+                for ch in 0..n_chunks {
+                    let mut blk = [0.0f32; 256];
+                    blk.copy_from_slice(&x_rot[ch * 256..(ch + 1) * 256]);
+                    fwht_256_inplace(&mut blk);
+                    x_rot[ch * 256..(ch + 1) * 256].copy_from_slice(&blk);
+                }
+                let q_row_len = n_chunks * 48;
+                let s_row_len = *in_dim >> *group_shift;
+                let row_base = expert_idx * *out_dim;
+                for (r, dst) in out.iter_mut().enumerate().take(*out_dim) {
+                    let gr = row_base + r;
+                    let q_row = &codes[gr * q_row_len..(gr + 1) * q_row_len];
+                    let s_row = &scales[gr * s_row_len..(gr + 1) * s_row_len];
+                    let mut acc = 0.0f32;
+                    for ch in 0..n_chunks {
+                        let ch_q = &q_row[ch * 48..(ch + 1) * 48];
+                        let x_ch = &x_rot[ch * 256..(ch + 1) * 256];
+                        for lane in 0..32 {
+                            let nib_b = ch_q[lane >> 1];
+                            let idx = usize::from(if (lane & 1) != 0 {
+                                nib_b >> 4
+                            } else {
+                                nib_b & 0x0f
+                            });
+                            let sgn = ch_q[16 + lane];
+                            let sc64 = f16::from_bits(s_row[(ch * 256 + lane * 8) >> *group_shift])
+                                .to_f32()
+                                * (1.0 / 64.0);
+                            let mut lane_acc = 0.0f32;
+                            let base = lane * 8;
+                            for j in 0..8 {
+                                let c = f32::from(ABSVQ_8D16_CB[idx * 8 + j]);
                                 let w = if (sgn & (1u8 << j)) != 0 { -c } else { c };
                                 lane_acc = w.mul_add(x_ch[base + j], lane_acc);
                             }
@@ -1402,6 +1521,42 @@ impl SafetensorsShardIndex {
                     group_shift,
                 })
             }
+            MoeMatrixFormat::AbsVq8d256 => {
+                let (_, codes) = self.read_bytes(&format!("{base}.weight"))?;
+                let (_, s_bytes) = self.read_bytes(&format!("{base}.scale"))?;
+                let scales: Vec<u16> = s_bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| u16::from_le_bytes(*c))
+                    .collect();
+                Ok(Dsv41ExpertWeight::AbsVq8d256 {
+                    codes,
+                    scales,
+                    num_experts,
+                    out_dim,
+                    in_dim,
+                    group_shift,
+                })
+            }
+            MoeMatrixFormat::AbsVq8d16 => {
+                let (_, codes) = self.read_bytes(&format!("{base}.weight"))?;
+                let (_, s_bytes) = self.read_bytes(&format!("{base}.scale"))?;
+                let scales: Vec<u16> = s_bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| u16::from_le_bytes(*c))
+                    .collect();
+                Ok(Dsv41ExpertWeight::AbsVq8d16 {
+                    codes,
+                    scales,
+                    num_experts,
+                    out_dim,
+                    in_dim,
+                    group_shift,
+                })
+            }
             MoeMatrixFormat::Nvfp4 => {
                 let (_, weight) = self.read_bytes(&format!("{base}.weight"))?;
                 let (_, weight_scale) = self.read_bytes(&format!("{base}.weight_scale"))?;
@@ -1415,7 +1570,9 @@ impl SafetensorsShardIndex {
                     in_dim,
                 })
             }
-            other => bail!("unsupported packed DeepSeek-V4.1 expert format {other:?}"),
+            other @ MoeMatrixFormat::Mxfp4 => {
+                bail!("unsupported packed DeepSeek-V4.1 expert format {other:?}")
+            }
         }
     }
 

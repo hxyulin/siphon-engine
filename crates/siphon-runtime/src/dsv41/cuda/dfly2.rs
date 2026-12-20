@@ -479,7 +479,9 @@ impl Dsv41CudaDfly2 {
                     match ew {
                         Dsv41ExpertWeight::Bf16 { .. } => has_bf16 = true,
                         Dsv41ExpertWeight::AbsVq4d256 { .. }
-                        | Dsv41ExpertWeight::AbsVq4096 { .. } => has_absvq = true,
+                        | Dsv41ExpertWeight::AbsVq4096 { .. }
+                        | Dsv41ExpertWeight::AbsVq8d256 { .. }
+                        | Dsv41ExpertWeight::AbsVq8d16 { .. } => has_absvq = true,
                         Dsv41ExpertWeight::Mxfp4 { .. } => has_mxfp4 = true,
                         Dsv41ExpertWeight::Nvfp4 { .. } => has_nvfp4 = true,
                     }
@@ -1304,8 +1306,7 @@ impl Dsv41CudaDfly2 {
             kernels.run_moe_gpu(
                 stream,
                 &layer.ffn,
-                &engine.absvq_4d256_cb,
-                &engine.absvq_4096_cb,
+                &engine.absvq_cbs,
                 &self.x_in_gpu,
                 &self.router_logits_bf16,
                 &self.router_logits_f32,

@@ -1109,8 +1109,7 @@ impl Dsv41CudaDSpark {
             kernels.run_moe_gpu(
                 stream,
                 &layer.ffn,
-                &engine.absvq_4d256_cb,
-                &engine.absvq_4096_cb,
+                &engine.absvq_cbs,
                 &self.x_in_gpu,
                 &self.router_logits_bf16,
                 &self.router_logits_f32,
