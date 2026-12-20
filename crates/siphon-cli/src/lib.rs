@@ -460,5 +460,30 @@ mod tests {
         assert_eq!(sub_e, "eval-dsv41");
         assert!(em.get_flag("dense_nvfp4"));
         assert_eq!(em.get_one::<usize>("max_tokens"), Some(&512));
+
+        let m_multi = command()
+            .try_get_matches_from([
+                "siphon",
+                "eval-dsv41-ppl",
+                "/tmp/raw_ds41",
+                "--recipes",
+                "raw,spark-2x-3bpw,spark-2x-backheavy,spark-2x-heavy-2.6bpw,dense-nvfp4-only,spark-2x-dense-nvfp4,spark-1x-extreme",
+                "--max-tokens",
+                "128",
+                "--cpu",
+            ])
+            .expect("eval-dsv41-ppl --recipes should parse");
+        let (sub_m2, mm) = m_multi.subcommand().expect("eval-dsv41");
+        assert_eq!(sub_m2, "eval-dsv41");
+        let list: Vec<&str> = mm
+            .get_many::<String>("recipes")
+            .expect("recipes")
+            .map(String::as_str)
+            .collect();
+        assert_eq!(list.len(), 7);
+        assert_eq!(list[0], "raw");
+        assert_eq!(list[6], "spark-1x-extreme");
+        assert!(mm.get_flag("cpu"));
+        assert_eq!(mm.get_one::<usize>("max_tokens"), Some(&128));
     }
 }

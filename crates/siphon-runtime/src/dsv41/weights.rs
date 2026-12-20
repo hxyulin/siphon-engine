@@ -1188,12 +1188,25 @@ impl SafetensorsShardIndex {
     }
 
     /// Loads per-expert raw ModelOpt NVFP4 (`{prefix}.experts.{e}.{proj}.{weight,weight_scale,weight_scale_2}`).
+    #[expect(
+        clippy::too_many_lines,
+        reason = "pre-opens shard files and executes multi-threaded pread across experts to saturate NVMe queue depth"
+    )]
     pub(crate) fn load_raw_nvfp4_experts(
         &mut self,
         prefix: &str,
         proj: &str,
         num_experts: usize,
     ) -> Result<Dsv41ExpertWeight> {
+        struct Nvfp4ExpertReadTask {
+            wf: Arc<File>,
+            woff: u64,
+            sf: Arc<File>,
+            soff: u64,
+            gf: Arc<File>,
+            goff: u64,
+        }
+
         let first_w = format!("{prefix}.experts.0.{proj}.weight");
         let w0 = self
             .tensors
@@ -1210,6 +1223,10 @@ impl SafetensorsShardIndex {
         let mut weight = vec![0u8; num_experts * q_stride];
         let mut weight_scale = vec![0u8; num_experts * s_stride];
         let mut weight_scale_2 = vec![1.0f32; num_experts];
+
+        // Resolve all expert locations + pre-open shard `Arc<File>` handles once, then read in
+        // parallel via thread-safe `pread` (`read_exact_at_file`) to saturate NVMe queue depth.
+        let mut tasks: Vec<Nvfp4ExpertReadTask> = Vec::with_capacity(num_experts);
         for e in 0..num_experts {
             let w_loc = self
                 .tensors
@@ -1226,11 +1243,101 @@ impl SafetensorsShardIndex {
                 .get(&format!("{prefix}.experts.{e}.{proj}.weight_scale_2"))
                 .cloned()
                 .ok_or_else(|| anyhow::anyhow!("missing expert {e} {proj}.weight_scale_2"))?;
-            self.read_into(&w_loc, &mut weight[e * q_stride..(e + 1) * q_stride])?;
-            self.read_into(&s_loc, &mut weight_scale[e * s_stride..(e + 1) * s_stride])?;
-            let mut g2 = [0u8; 4];
-            self.read_into(&g2_loc, &mut g2)?;
-            weight_scale_2[e] = f32::from_le_bytes(g2);
+            ensure!(
+                w_loc.byte_len == q_stride,
+                "expert {e} {proj}.weight len mismatch"
+            );
+            ensure!(
+                s_loc.byte_len == s_stride,
+                "expert {e} {proj}.weight_scale len mismatch"
+            );
+            ensure!(
+                g2_loc.byte_len == 4,
+                "expert {e} {proj}.weight_scale_2 len mismatch"
+            );
+            let wf = self.shard_file(&w_loc.shard_path)?;
+            let sf = self.shard_file(&s_loc.shard_path)?;
+            let gf = self.shard_file(&g2_loc.shard_path)?;
+            tasks.push(Nvfp4ExpertReadTask {
+                wf,
+                woff: w_loc.abs_offset,
+                sf,
+                soff: s_loc.abs_offset,
+                gf,
+                goff: g2_loc.abs_offset,
+            });
+        }
+
+        let n_threads = std::thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .min(8)
+            .min(num_experts.max(1));
+        if n_threads <= 1 || num_experts < 8 {
+            for (e, task) in tasks.iter().enumerate() {
+                read_exact_at_file(
+                    &task.wf,
+                    task.woff,
+                    &mut weight[e * q_stride..(e + 1) * q_stride],
+                )?;
+                read_exact_at_file(
+                    &task.sf,
+                    task.soff,
+                    &mut weight_scale[e * s_stride..(e + 1) * s_stride],
+                )?;
+                let mut g2 = [0u8; 4];
+                read_exact_at_file(&task.gf, task.goff, &mut g2)?;
+                weight_scale_2[e] = f32::from_le_bytes(g2);
+            }
+        } else {
+            let chunk_e = num_experts.div_ceil(n_threads);
+            let mut results: Vec<Result<()>> = Vec::with_capacity(n_threads);
+            std::thread::scope(|scope| {
+                let mut w_rem = weight.as_mut_slice();
+                let mut s_rem = weight_scale.as_mut_slice();
+                let mut g_rem = weight_scale_2.as_mut_slice();
+                let mut handles = Vec::with_capacity(n_threads);
+                let mut e0 = 0usize;
+                while e0 < num_experts {
+                    let take = chunk_e.min(num_experts - e0);
+                    let (w_ch, w_next) = w_rem.split_at_mut(take * q_stride);
+                    let (s_ch, s_next) = s_rem.split_at_mut(take * s_stride);
+                    let (g_ch, g_next) = g_rem.split_at_mut(take);
+                    w_rem = w_next;
+                    s_rem = s_next;
+                    g_rem = g_next;
+                    let t_slice = &tasks[e0..e0 + take];
+                    e0 += take;
+                    handles.push(scope.spawn(move || -> Result<()> {
+                        for (le, task) in t_slice.iter().enumerate() {
+                            read_exact_at_file(
+                                &task.wf,
+                                task.woff,
+                                &mut w_ch[le * q_stride..(le + 1) * q_stride],
+                            )?;
+                            read_exact_at_file(
+                                &task.sf,
+                                task.soff,
+                                &mut s_ch[le * s_stride..(le + 1) * s_stride],
+                            )?;
+                            let mut g2 = [0u8; 4];
+                            read_exact_at_file(&task.gf, task.goff, &mut g2)?;
+                            g_ch[le] = f32::from_le_bytes(g2);
+                        }
+                        Ok(())
+                    }));
+                }
+                for h in handles {
+                    match h.join() {
+                        Ok(r) => results.push(r),
+                        Err(_) => {
+                            results.push(Err(anyhow::anyhow!("expert pread worker panicked")));
+                        }
+                    }
+                }
+            });
+            for r in results {
+                r?;
+            }
         }
         Ok(Dsv41ExpertWeight::Nvfp4 {
             weight,

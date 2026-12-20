@@ -45,7 +45,9 @@ pub enum Mistral5KvPrecision {
 }
 
 /// Per-matrix (`W1` or `W2`) storage format for Mistral 5 routed MoE experts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum MoeMatrixFormat {
     /// Native checkpoint OCP MXFP4 (`4.25 bpw`, `E2M1` + block-32 `UE8M0`).

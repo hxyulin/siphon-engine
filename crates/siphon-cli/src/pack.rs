@@ -12,8 +12,9 @@ use clap::{Arg, ArgAction, Command, ValueHint, value_parser};
 use siphon_runtime::{
     dsv41_eval::{
         DEFAULT_CALIBRATION_CORPUS, DSparkQuantEvalVariant, Dfly2QuantEvalVariant,
-        Dsv41EvalQuantOverride, Dsv41StreamingEvalConfig, eval_dfly2_quant_dirs,
-        eval_dspark_quant_from_dir, eval_dsv41_streaming_cpu,
+        Dsv41EvalQuantOverride, Dsv41MultiRecipeEvalConfig, Dsv41StreamingEvalConfig,
+        eval_dfly2_quant_dirs, eval_dspark_quant_from_dir, eval_dsv41_multi_recipe_streaming,
+        eval_dsv41_streaming, format_multi_recipe_table,
     },
     dsv41_pack::{Dsv41PackOptions, Dsv41PackRecipe, pack_dfly2_dir, pack_dsv41_checkpoint},
 };
@@ -114,6 +115,10 @@ pub(crate) fn pack_command() -> Command {
         )
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "declarative clap subcommand definition for single/multi-recipe streaming eval and drafter quant lab"
+)]
 pub(crate) fn eval_dsv41_command() -> Command {
     Command::new("eval-dsv41")
         .visible_alias("eval-dsv41-ppl")
@@ -131,6 +136,7 @@ pub(crate) fn eval_dsv41_command() -> Command {
                 .long("recipe")
                 .value_name("RECIPE")
                 .value_parser([
+                    "raw",
                     "ref",
                     "none",
                     "dense-nvfp4-only",
@@ -144,7 +150,16 @@ pub(crate) fn eval_dsv41_command() -> Command {
                     "spark-2x-dense-nvfp4",
                     "spark-1x-extreme",
                 ])
-                .help("On-the-fly quantization recipe to simulate (omit or `ref` for untouched reference)"),
+                .conflicts_with("recipes")
+                .help("Single on-the-fly quantization recipe to simulate (omit or `raw`/`ref` for untouched reference)"),
+        )
+        .arg(
+            Arg::new("recipes")
+                .long("recipes")
+                .value_name("LIST")
+                .value_delimiter(',')
+                .num_args(1..)
+                .help("Comma-separated list of recipes to evaluate in ONE single NVMe pass (e.g. raw,spark-2x-3bpw,spark-2x-backheavy,spark-2x-heavy-2.6bpw,dense-nvfp4-only,spark-2x-dense-nvfp4,spark-1x-extreme)"),
         )
         .arg(
             Arg::new("dense_nvfp4")
@@ -175,6 +190,12 @@ pub(crate) fn eval_dsv41_command() -> Command {
                 .default_value("256")
                 .value_parser(value_parser!(usize))
                 .help("Maximum number of calibration tokens to evaluate"),
+        )
+        .arg(
+            Arg::new("cpu")
+                .long("cpu")
+                .action(ArgAction::SetTrue)
+                .help("Force CPU 1-layer streaming forward instead of auto-selected CUDA GPU streaming on Linux/Windows"),
         )
         .arg(
             Arg::new("no_gpu_quant")
@@ -399,15 +420,23 @@ fn load_eval_tokens(
     Ok(ids)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "dispatches drafter quant eval, single-pass multi-recipe sweep, and single-recipe streaming eval"
+)]
 pub(crate) fn run_eval_dsv41(mut matches: clap::ArgMatches) -> Result<()> {
     let model_dir = matches
         .remove_one::<PathBuf>("model_dir")
         .expect("model_dir is required");
-    let recipe_opt = matches.remove_one::<String>("recipe");
+    let single_recipe_opt = matches.remove_one::<String>("recipe");
+    let multi_recipes_opt: Option<Vec<String>> = matches
+        .remove_many::<String>("recipes")
+        .map(Iterator::collect);
     let dense_nvfp4_flag = matches.get_flag("dense_nvfp4");
     let ref_logits_path = matches.remove_one::<PathBuf>("ref_logits");
     let corpus_file = matches.remove_one::<PathBuf>("corpus_file");
     let max_tokens = matches.remove_one::<usize>("max_tokens").unwrap_or(256);
+    let cpu_flag = matches.get_flag("cpu");
     let no_gpu_quant = matches.get_flag("no_gpu_quant");
     let drafter_opt = matches.remove_one::<String>("drafter");
     let dfly2_dir = matches.remove_one::<PathBuf>("dfly2_dir");
@@ -457,7 +486,37 @@ pub(crate) fn run_eval_dsv41(mut matches: clap::ArgMatches) -> Result<()> {
         return Ok(());
     }
 
-    let quant_override = match recipe_opt.as_deref() {
+    if let Some(raw_recipes) = multi_recipes_opt {
+        let mut parsed = Vec::with_capacity(raw_recipes.len());
+        for r in &raw_recipes {
+            let ov = Dsv41EvalQuantOverride::parse(r)?.map(|ov| {
+                if dense_nvfp4_flag {
+                    ov.with_dense_nvfp4(true)
+                } else {
+                    ov
+                }
+            });
+            parsed.push(ov);
+        }
+        let mut mcfg = Dsv41MultiRecipeEvalConfig::new(&model_dir, parsed);
+        mcfg.ref_logits_path = ref_logits_path;
+        mcfg.use_gpu_forward = !cpu_flag;
+        mcfg.use_gpu_quant = !no_gpu_quant;
+
+        let reps = eval_dsv41_multi_recipe_streaming(&mcfg, &tokens)?;
+        print!("{}", format_multi_recipe_table(&reps));
+        if let Some(first) = reps.first() {
+            eprintln!(
+                "evaluated {} recipe(s) over {} tokens in {:.1}s",
+                reps.len(),
+                first.num_tokens,
+                first.elapsed_secs
+            );
+        }
+        return Ok(());
+    }
+
+    let quant_override = match single_recipe_opt.as_deref() {
         None => dense_nvfp4_flag.then_some(Dsv41EvalQuantOverride::DenseNvfp4Only),
         Some(r) => match Dsv41EvalQuantOverride::parse(r)? {
             None => dense_nvfp4_flag.then_some(Dsv41EvalQuantOverride::DenseNvfp4Only),
@@ -472,9 +531,10 @@ pub(crate) fn run_eval_dsv41(mut matches: clap::ArgMatches) -> Result<()> {
     let mut cfg = Dsv41StreamingEvalConfig::new(&model_dir);
     cfg.quant_override = quant_override;
     cfg.ref_logits_path = ref_logits_path;
+    cfg.use_gpu_forward = !cpu_flag;
     cfg.use_gpu_quant = !no_gpu_quant;
 
-    let rep = eval_dsv41_streaming_cpu(&cfg, &tokens)?;
+    let rep = eval_dsv41_streaming(&cfg, &tokens)?;
     println!(
         "recipe={} tokens={} ppl={:.4} delta_ppl={} mean_kl={} max_kl={} top1={} top5={} total_gib={:.2} (stage0={:.2} stage1={:.2}) moe_bpw={:.3} active_mb_per_tok={:.1} elapsed={:.1}s",
         rep.label,
