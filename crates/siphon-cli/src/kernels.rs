@@ -137,7 +137,7 @@ fn emit_command() -> Command {
 
 fn tune_command() -> Command {
     Command::new("tune")
-        .about("Race Laminar TileProgram/Contract tactics on this GPU and save winning schedules to recipes.json")
+        .about("Race Laminar ScalarKernel/Contract tactics on this GPU and save winning schedules to recipes.json")
         .arg(
             Arg::new("model")
                 .long("model")

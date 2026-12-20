@@ -1284,10 +1284,6 @@ mod tests {
     /// 4. Double-rollback miss (`actual_pos < pre_prefetch_kv_len` after round `t` partial accept)
     /// 5. Unconsumed prefetch hygiene when followed by `Ping` / legacy `ForwardTokens`
     #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "verifies hit, partial-prefix miss, full miss, double-rollback miss, and legacy RPC hygiene against exact sequential reference"
-    )]
     fn pipespec_bit_exact_hit_partial_miss_full_miss_and_rollback() {
         let cfg = Dsv41Config::synthetic_small();
         let full_weights = Arc::new(Dsv41ModelWeights::new_synthetic(&cfg, 7331));

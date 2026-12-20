@@ -31,5 +31,8 @@ laminar-core = { workspace = true, features = ["backend-metal"] }
 [target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
 laminar-core = { workspace = true, features = ["backend-cuda"] }
 
+[dev-dependencies]
+laminar-core = { workspace = true, features = ["backend-cuda", "backend-metal", "backend-vulkan", "backend-cpu-cpp"] }
+
 [lints]
 workspace = true

@@ -3448,7 +3448,7 @@ mod tests {
             assert_eq!(dev_codes_8d16.len(), n_rows * n_chunks * 48);
             assert_eq!(dev_codes_8d16.len(), host_codes_8d16.len());
             assert_eq!(dev_scales_8d16.len(), host_scales_8d16.len());
-            let deq_8d16 = |q: &[u8], s: &[u8]| -> Vec<f32> {
+            let unpack_8d16 = |q: &[u8], s: &[u8]| -> Vec<f32> {
                 let s_f16: Vec<f16> = s
                     .as_chunks::<2>()
                     .0
@@ -3466,8 +3466,8 @@ mod tests {
                 }
                 out
             };
-            let host_sqnr_8d16 = compute_sqnr(&deq_8d16(&host_codes_8d16, &host_scales_8d16));
-            let dev_sqnr_8d16 = compute_sqnr(&deq_8d16(&dev_codes_8d16, &dev_scales_8d16));
+            let host_sqnr_8d16 = compute_sqnr(&unpack_8d16(&host_codes_8d16, &host_scales_8d16));
+            let dev_sqnr_8d16 = compute_sqnr(&unpack_8d16(&dev_codes_8d16, &dev_scales_8d16));
             eprintln!(
                 "[gpu_absvq_packer] 8D-16  (g{}): cpu_sqnr={host_sqnr_8d16:.2} dB, gpu_sqnr={dev_sqnr_8d16:.2} dB",
                 1usize << group_shift
@@ -3510,8 +3510,8 @@ mod tests {
         // DFly-2 tensor names (`eh_proj`, `wq_b`, `wo_a`, `wo_b`, `hidden_correction.*`).
         let eh_proj = make_gaussian_bf16_bytes(&mut rng, 1024 * 1024, 0.04);
         let q_up_proj = make_gaussian_bf16_bytes(&mut rng, 1024 * 1024, 0.03);
-        let out_a_proj = make_gaussian_bf16_bytes(&mut rng, 1024 * 1024, 0.05);
-        let out_b_proj = make_gaussian_bf16_bytes(&mut rng, 1024 * 1024, 0.025);
+        let attn_out_first = make_gaussian_bf16_bytes(&mut rng, 1024 * 1024, 0.05);
+        let attn_out_second = make_gaussian_bf16_bytes(&mut rng, 1024 * 1024, 0.025);
         let up_proj = make_gaussian_bf16_bytes(&mut rng, 1024 * 1024, 0.035);
         let gate_proj = make_gaussian_bf16_bytes(&mut rng, 1024 * 1024, 0.035);
 
@@ -3561,13 +3561,13 @@ mod tests {
                 "model.layers.0.attn.wo_a.weight".to_owned(),
                 "BF16",
                 vec![1024, 1024],
-                out_a_proj,
+                attn_out_first,
             ),
             (
                 "model.layers.0.attn.wo_b.weight".to_owned(),
                 "BF16",
                 vec![1024, 1024],
-                out_b_proj,
+                attn_out_second,
             ),
             (
                 "model.layers.0.ffn.gate.weight".to_owned(),

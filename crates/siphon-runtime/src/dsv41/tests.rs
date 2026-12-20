@@ -589,7 +589,7 @@ fn absvq_4d256_and_4096_and_nvfp4_moe_paths_correlate_with_bf16() {
 
                 let (codes_16, sc_bytes_16) =
                     quantize_nvfp4_slab_to_absvq8d16(&nq, &ns, &gs2, n_rows, *in_dim, 8);
-                let scales_16: Vec<u16> = sc_bytes_16
+                let vq16_scales: Vec<u16> = sc_bytes_16
                     .as_chunks::<2>()
                     .0
                     .iter()
@@ -597,7 +597,7 @@ fn absvq_4d256_and_4096_and_nvfp4_moe_paths_correlate_with_bf16() {
                     .collect();
                 let exp_8d16 = Dsv41ExpertWeight::AbsVq8d16 {
                     codes: codes_16.clone(),
-                    scales: scales_16.clone(),
+                    scales: vq16_scales.clone(),
                     num_experts: *num_experts,
                     out_dim: *out_dim,
                     in_dim: *in_dim,
@@ -605,7 +605,7 @@ fn absvq_4d256_and_4096_and_nvfp4_moe_paths_correlate_with_bf16() {
                 };
                 let mut fast_8d16 = vec![0.0f32; *out_dim];
                 exp_8d16.expert_matvec(0, &x, &mut fast_8d16);
-                let sc8d16_f16 = [f16::from_bits(scales_16[0])];
+                let sc8d16_f16 = [f16::from_bits(vq16_scales[0])];
                 let row0_8d16 =
                     dequant_row_absvq8d16(&codes_16[..48], &sc8d16_f16, ABSVQ_8D16_CB, 8);
                 let ref_dot_8d16: f32 = row0_8d16.iter().zip(&x).map(|(a, b)| a * b).sum();
@@ -4055,6 +4055,10 @@ fn dsv41_spec_stats_timing_format_and_decode_breakdown() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Tests hybrid tile-8 lookup stitching and adaptive DSpark policy end-to-end."
+)]
 fn dsv41_tile8_hybrid_lookup_stitching_and_adaptive_dspark() {
     use crate::{
         dsv41::{
@@ -4192,6 +4196,11 @@ fn dsv41_tile8_hybrid_lookup_stitching_and_adaptive_dspark() {
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    clippy::similar_names,
+    reason = "Tests CUDA Graph bit-exact decode, verify, PP, and reload parity end-to-end."
+)]
 fn dsv41_cuda_graph_bit_exact_decode_verify_pp_and_reload() {
     use crate::dsv41::{Dsv41CudaEngine, Dsv41CudaSpecSession};
 
@@ -4450,6 +4459,10 @@ fn dsv41_cuda_graph_bit_exact_decode_verify_pp_and_reload() {
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Benchmarks CUDA Graph vs eager A/B latency on RTX 5090 across decode and verify."
+)]
 fn dsv41_cuda_graph_ab_latency_rtx5090() {
     use crate::dsv41::Dsv41CudaEngine;
     use std::time::Instant;
@@ -4607,6 +4620,10 @@ fn dsv41_cuda_graph_ab_latency_rtx5090() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Tests burst K=16 lookup, tree branch selection, and relaxed verification policy on CPU."
+)]
 fn dsv41_burst_k16_lookup_tree_select_and_relaxed_policy_cpu() {
     use crate::dsv41::{
         DSparkDraftOutput, DSparkTreeBranch, Dsv41VerifyPolicy, select_dspark_tree_branch,
@@ -4741,8 +4758,8 @@ fn dsv41_burst_k16_lookup_tree_select_and_relaxed_policy_cpu() {
             min_prob: 0.05
         }
     );
-    let rel_toks = rel_sess.generate(&final_burst_prompt, 12).unwrap();
-    assert_eq!(rel_toks.len(), 12);
+    let relaxed_toks = rel_sess.generate(&final_burst_prompt, 12).unwrap();
+    assert_eq!(relaxed_toks.len(), 12);
     rel_sess.set_verify_policy(Dsv41VerifyPolicy::Exact);
     assert_eq!(
         rel_sess.generate(&final_burst_prompt, 12).unwrap(),
@@ -4752,6 +4769,11 @@ fn dsv41_burst_k16_lookup_tree_select_and_relaxed_policy_cpu() {
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    clippy::similar_names,
+    reason = "Tests CUDA 2-branch tree verification, K=16 burst decode, and relaxed acceptance."
+)]
 fn dsv41_cuda_tree_burst_k16_and_relaxed_verify() {
     use crate::dsv41::{
         Dsv41CudaEngine, Dsv41CudaOptions, Dsv41CudaSpecSession, Dsv41VerifyPolicy,
@@ -5007,6 +5029,11 @@ fn dsv41_cuda_tree_burst_k16_and_relaxed_verify() {
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    clippy::similar_names,
+    reason = "Tests CUDA DSpark graph capture, INT8 Markov head, and A/B latency end-to-end."
+)]
 fn dsv41_cuda_dspark_graph_int8_markov_and_ab_latency_rtx5090() {
     use crate::dsv41::{Dsv41CudaDSpark, Dsv41CudaEngine, Dsv41CudaOptions};
     use std::time::Instant;
@@ -5288,6 +5315,10 @@ fn dsv41_cuda_dspark_graph_int8_markov_and_ab_latency_rtx5090() {
 /// with high softmax confidence (matching `de_bruijn_binary(7, 10)` spans on every round).
 /// When `force_high_conf_dspark` is `true`, boosts the shared FFN & output head so BOTH target
 /// and DSpark agree with `top1_prob > 0.99` on every slot (exercising pure-DSpark `PipeSpec` hits).
+#[expect(
+    clippy::too_many_lines,
+    reason = "Builds synthetic weights for both standard and high-confidence PipeSpec test modes."
+)]
 fn build_pipespec_synthetic_weights(
     seed: u64,
     force_high_conf_dspark: bool,
@@ -5404,10 +5435,6 @@ fn build_pipespec_synthetic_weights(
 }
 
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "verifies CPU Remote-PP PipeSpec ON == OFF bit-exact parity and hits across PromptLookup, DSpark, and DSparkWithLookup"
-)]
 fn dsv41_cpu_remote_pp_pipespec_parity_and_hits() {
     use std::net::TcpListener;
     use std::thread;
@@ -5573,12 +5600,12 @@ fn dsv41_engram_compressed_vocab_size_mismatch_rejected() {
         w_bytes.len(),
         w_bytes.len() + s_bytes.len(),
     );
-    let mut st_bytes = Vec::with_capacity(8 + hdr.len() + w_bytes.len() + s_bytes.len());
-    st_bytes.extend_from_slice(&(hdr.len() as u64).to_le_bytes());
-    st_bytes.extend_from_slice(hdr.as_bytes());
-    st_bytes.extend_from_slice(&w_bytes);
-    st_bytes.extend_from_slice(&s_bytes);
-    fs::write(tmp.path().join("model.safetensors"), &st_bytes).unwrap();
+    let mut file_bytes = Vec::with_capacity(8 + hdr.len() + w_bytes.len() + s_bytes.len());
+    file_bytes.extend_from_slice(&(hdr.len() as u64).to_le_bytes());
+    file_bytes.extend_from_slice(hdr.as_bytes());
+    file_bytes.extend_from_slice(&w_bytes);
+    file_bytes.extend_from_slice(&s_bytes);
+    fs::write(tmp.path().join("model.safetensors"), &file_bytes).unwrap();
 
     let err = Dsv41ModelWeights::load_dir(tmp.path(), Some((0, 2)), 0)
         .err()

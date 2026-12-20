@@ -460,6 +460,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Verifies canonical DeepSeek-V4.1 bundle selection across all MoE families in one test."
+    )]
     fn dsv41_canonical_bundle_and_arch_spec_frontier_gating() {
         // 1. DeepSeek-V4.1 bundle helpers cover each MoE family cleanly.
         let absvq = canonical_bundle_spec_for_dsv41(true, false, false);

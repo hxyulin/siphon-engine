@@ -615,13 +615,13 @@ fn gpu_1layer_streaming_matches_cpu_and_multi_recipe_matches_single() {
     ] {
         let (cpu_rep, cpu_logits) =
             eval_dsv41_streaming_weights(&weights, &tokens, recipes[idx].as_ref(), None).unwrap();
-        let cpu_ref =
+        let cpu_baseline =
             Dsv41RefLogits::from_full_logits(&tokens, &cpu_logits, cfg.vocab_size, 64).unwrap();
         let (gpu_vs_cpu_rep, gpu_logits) = eval_dsv41_streaming_weights_gpu(
             &weights,
             &tokens,
             recipes[idx].as_ref(),
-            Some(&cpu_ref),
+            Some(&cpu_baseline),
         )
         .unwrap();
         let max_diff = cpu_logits

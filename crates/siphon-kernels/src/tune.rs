@@ -1,6 +1,6 @@
 //! Hardware-aware Laminar tactic racing and `recipes.json` override integration.
 //!
-//! Lets users race declarative `TileProgram`, `Contract`, and stdlib kernel tactics on their
+//! Lets users race declarative `ScalarKernel`, `Contract`, and stdlib kernel tactics on their
 //! live GPU (`siphon kernels tune`), saves winning schedules into
 //! `<cache_root>/<target>/recipes.json`, and automatically layers those recipes during every
 //! subsequent JIT emission (`siphon kernels jit`, `siphon bench`, `siphon serve`).
@@ -105,7 +105,7 @@ pub struct TuneOptions {
     pub output_path: Option<PathBuf>,
     /// Skip live GPU execution and select purely from Laminar's analytical cost model.
     pub offline: bool,
-    /// Include Laminar's canonical `TileProgram` & `Contract` benchmark descriptors alongside
+    /// Include Laminar's canonical `ScalarKernel` & `Contract` benchmark descriptors alongside
     /// the profile's declarative kernels when tuning.
     pub include_descriptors: bool,
 }
@@ -211,7 +211,7 @@ fn collect_tunable_programs(
 const fn is_tunable_body(body: &KernelBody) -> bool {
     matches!(
         body,
-        KernelBody::TileProgram(_)
+        KernelBody::ScalarKernel(_)
             | KernelBody::Contract(_)
             | KernelBody::TiledGemmDesc(_)
             | KernelBody::Scan(_)
@@ -228,7 +228,7 @@ fn build_contract_for_program(
     cfg: &AutotuneConfig,
 ) -> KernelContract {
     match prog.body {
-        KernelBody::TileProgram(_)
+        KernelBody::ScalarKernel(_)
         | KernelBody::Contract(_)
         | KernelBody::TiledGemmDesc(_)
         | KernelBody::Scan(_) => {
