@@ -15,8 +15,8 @@ use laminar_core::{
     codegen_rust::{HostCodegenTarget, emit_rust_bindings},
     dsl::{
         KernelProgram, emit_canonical_decoder_cuda_source, emit_canonical_decoder_metal_source,
-        emit_cuda_bundle, emit_cuda_stdlib_module, emit_metal_bundle, lower_cpu::emit_cpu,
-        lower_vulkan::emit_vulkan, select_canonical_decoder_programs,
+        emit_cpu, emit_cuda_bundle, emit_cuda_stdlib_module, emit_metal_bundle, emit_vulkan,
+        select_canonical_decoder_programs,
     },
     lang::graph_ast::LamModule,
 };

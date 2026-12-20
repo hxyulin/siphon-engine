@@ -21,7 +21,7 @@ default = []
 # JIT-compiles/caches kernels on demand (or loads a separate `--kernels` bundle).
 aot-embed = []
 # Opt-in cross-platform Vulkan 1.3 compute backend via `laminar-runtime` (`ash` dynamic loading).
-vulkan = ["laminar-runtime/vulkan"]
+vulkan = ["laminar-runtime/vulkan", "siphon-kernels/vulkan"]
 
 [dependencies]
 anyhow.workspace = true

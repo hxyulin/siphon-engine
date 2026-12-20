@@ -5,32 +5,33 @@
 //! `<cache_root>/<target>/recipes.json`, and automatically layers those recipes during every
 //! subsequent JIT emission (`siphon kernels jit`, `siphon bench`, `siphon serve`).
 
+#[cfg(feature = "tune")]
+use std::time::Instant;
 use std::{
     env,
     path::{Path, PathBuf},
-    time::Instant,
 };
 
 use anyhow::{Context as _, bail};
+use laminar_core::{dsl::KernelProgram, recipes::RecipeSet};
+#[cfg(feature = "tune")]
 use laminar_core::{
-    dsl::{KernelBody, KernelContract, KernelProgram, TargetArch},
-    recipes::{RecipeOpKind, RecipeSet},
+    dsl::{KernelBody, KernelContract, TargetArch},
+    recipes::RecipeOpKind,
 };
+#[cfg(feature = "tune")]
 use laminar_runtime::{
     autotune::{AutotuneConfig, TacticTuneReport, autotune_contract, contract_from_program},
     cache::KernelCache,
     cuda::CudaRuntime,
 };
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "tune", target_os = "macos"))]
 use laminar_runtime::{metal::MetalRuntime, metal_tools::autotune_metal_contract};
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    catalog::plan_units,
-    jit::KernelJitCache,
-    profile::ModelKernelProfile,
-    target::{EngineBackend, EngineTarget},
-};
+#[cfg(feature = "tune")]
+use crate::{catalog::plan_units, target::EngineBackend};
+use crate::{jit::KernelJitCache, profile::ModelKernelProfile, target::EngineTarget};
 
 /// Environment variable pointing to an explicit Laminar `recipes.json` override file.
 pub const ENV_RECIPES: &str = "SIPHON_RECIPES";
@@ -163,6 +164,7 @@ pub struct TuneReport {
     pub elapsed_ms: u64,
 }
 
+#[cfg(feature = "tune")]
 fn collect_tunable_programs(
     target: &EngineTarget,
     profile: &ModelKernelProfile,
@@ -205,6 +207,7 @@ fn collect_tunable_programs(
     Ok(programs)
 }
 
+#[cfg(feature = "tune")]
 const fn is_tunable_body(body: &KernelBody) -> bool {
     matches!(
         body,
@@ -218,6 +221,7 @@ const fn is_tunable_body(body: &KernelBody) -> bool {
     )
 }
 
+#[cfg(feature = "tune")]
 fn build_contract_for_program(
     prog: &KernelProgram,
     target_spec: &laminar_core::target::TargetSpec,
@@ -242,6 +246,7 @@ fn build_contract_for_program(
 
 /// Races hardware-aware Laminar tactics on the local GPU for declarative kernels in `(target,
 /// profile)` and persists winning overrides into `<cache_root>/<target>/recipes.json`.
+#[cfg(feature = "tune")]
 #[expect(
     clippy::too_many_lines,
     reason = "orchestrates cross-backend CUDA/Metal tactic racing and recipes.json persistence"
@@ -373,4 +378,18 @@ pub fn tune_profile(
         kernels: outcomes,
         elapsed_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
     })
+}
+
+/// Races hardware-aware Laminar tactics on the local GPU for declarative kernels in `(target,
+/// profile)`.
+///
+/// Returns an error when `siphon-kernels` is built without the `tune` feature.
+#[cfg(not(feature = "tune"))]
+pub fn tune_profile(
+    _cache: &KernelJitCache,
+    _target: &EngineTarget,
+    _profile: &ModelKernelProfile,
+    _opts: &TuneOptions,
+) -> anyhow::Result<TuneReport> {
+    bail!("siphon-kernels was built without the `tune` feature")
 }

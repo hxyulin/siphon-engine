@@ -9,6 +9,13 @@ repository.workspace = true
 readme.workspace = true
 description = "Cross-platform Laminar kernel build API (Mode A) and model-driven JIT cache (Mode B) for CUDA, Metal, Vulkan, and CPU"
 
+[features]
+default = []
+# Opt-in live GPU tactic racing (`tune_profile`), enabling `laminar-core/graph` and `laminar-runtime/autotune`.
+tune = ["laminar-core/graph", "laminar-runtime/autotune"]
+# Opt-in Vulkan 1.3 GLSL/SPIR-V lowering (`laminar-core/backend-vulkan`).
+vulkan = ["laminar-core/backend-vulkan"]
+
 [dependencies]
 anyhow.workspace = true
 laminar-core.workspace = true
@@ -17,6 +24,12 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 siphon.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+laminar-core = { workspace = true, features = ["backend-metal"] }
+
+[target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
+laminar-core = { workspace = true, features = ["backend-cuda"] }
 
 [lints]
 workspace = true

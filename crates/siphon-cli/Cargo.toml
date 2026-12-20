@@ -34,14 +34,14 @@ clap_complete = "4.6"
 futures-util = { version = "0.3.34", default-features = false }
 http-body = "1.0.1"
 image.workspace = true
-laminar-core.workspace = true
+laminar-core = { workspace = true, features = ["graph"] }
 ratatui = { version = "=0.30.2", default-features = false, features = ["crossterm", "layout-cache"] }
 serde.workspace = true
 serde_json.workspace = true
 serde_path_to_error = "0.1.20"
 shlex = "2"
 siphon.workspace = true
-siphon-kernels.workspace = true
+siphon-kernels = { workspace = true, features = ["tune"] }
 siphon-runtime.workspace = true
 tempfile = { version = "3", optional = true }
 tokenizers = { version = "0.23.2", default-features = false, features = ["fancy-regex"] }
