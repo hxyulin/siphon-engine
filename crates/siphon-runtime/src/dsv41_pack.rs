@@ -202,6 +202,95 @@ impl GpuAbsVqPacker {
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
 struct GpuAbsVqPacker;
 
+/// Shared GPU-first (CUDA on Linux/Windows) / CPU-fallback AbsVQ slab quantizer reused by both
+/// [`pack_dsv41_checkpoint`] and the streaming quantization evaluator in `dsv41_eval`.
+pub(crate) struct AutoAbsVqQuantizer {
+    gpu: Option<GpuAbsVqPacker>,
+}
+
+impl AutoAbsVqQuantizer {
+    /// Initializes CUDA AbsVQ quantizer when `try_gpu` is true (Linux/Windows); falls back to CPU.
+    pub(crate) fn new(try_gpu: bool) -> Self {
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        let gpu = if try_gpu {
+            match GpuAbsVqPacker::new(0) {
+                Ok(p) => Some(p),
+                Err(err) => {
+                    eprintln!(
+                        "[absvq] CUDA GPU AbsVQ quantizer unavailable ({err:#}); falling back to CPU"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        let gpu = {
+            let _ = try_gpu;
+            None
+        };
+        Self { gpu }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "quantizes a contiguous NVFP4 expert slab to AbsVq4d256 or AbsVq4096 on GPU or CPU"
+    )]
+    pub(crate) fn quantize_nvfp4_slab(
+        &self,
+        fmt: MoeMatrixFormat,
+        nvfp4_q: &[u8],
+        nvfp4_s: &[u8],
+        gs2: &[f32],
+        n_experts: usize,
+        out_dim: usize,
+        in_dim: usize,
+        group_shift: u32,
+    ) -> Result<(Vec<u8>, Vec<u8>)> {
+        let n_rows = n_experts * out_dim;
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        if let Some(ref gpu) = self.gpu
+            && matches!(
+                fmt,
+                MoeMatrixFormat::AbsVq4d256 | MoeMatrixFormat::AbsVq4096
+            )
+        {
+            return gpu.quantize_slab(
+                fmt,
+                nvfp4_q,
+                nvfp4_s,
+                gs2,
+                n_experts,
+                out_dim,
+                in_dim,
+                group_shift,
+            );
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        let _ = &self.gpu;
+        match fmt {
+            MoeMatrixFormat::AbsVq4d256 => Ok(quantize_nvfp4_slab_to_absvq4d256(
+                nvfp4_q,
+                nvfp4_s,
+                gs2,
+                n_rows,
+                in_dim,
+                group_shift,
+            )),
+            MoeMatrixFormat::AbsVq4096 => Ok(quantize_nvfp4_slab_to_absvq4096(
+                nvfp4_q,
+                nvfp4_s,
+                gs2,
+                n_rows,
+                in_dim,
+                group_shift,
+            )),
+            other => bail!("AutoAbsVqQuantizer does not handle {other:?}"),
+        }
+    }
+}
+
 /// Manifest format identifier stored in `dsv41_quant.json`.
 pub const DSV41_MANIFEST_FORMAT: &str = "siphon-dsv41-v1";
 /// Manifest filename written into packed output directories.
@@ -225,9 +314,24 @@ pub enum Dsv41PackRecipe {
     Spark2xW2Nvfp4,
     /// Sensitivity-matched back-heavy split: front half (`layer < N/2`) uses `w2 = AbsVq4d256` +
     /// `w1/w3 = AbsVq4096`; back half (`layer >= N/2`) uses `w2 = native NVFP4` +
-    /// `w1/w3 = AbsVq4d256` (`~3.14 bpw` avg, `~199 GiB` MoE).
+    /// `w1/w3 = AbsVq4d256` (`~3.14 bpw` avg, `~198.4 GiB` MoE).
     #[serde(rename = "spark-2x-backheavy")]
     Spark2xBackHeavy,
+    /// Extra-headroom back-heavy split: `AbsVq4096` (`2.5625 bpw`) on `w1/w3` across ALL layers +
+    /// `AbsVq4d256` (`3.0625 bpw`) on front-half `w2` (`L0..N/2`) + native NVFP4 (`4.50 bpw`) on
+    /// back-half `w2` (`LN/2..N`) -> `2.97 bpw` avg, `~187.9 GiB` MoE (`~10.5 GiB` extra Spark B
+    /// KV headroom vs `spark-2x-backheavy`).
+    #[serde(rename = "spark-2x-heavy-2.6bpw")]
+    Spark2xHeavy26Bpw,
+    /// Back-heavy MoE (`spark-2x-backheavy`) + dense FP8-B32 matrices (`wq_b`, `wo_a`, `wo_b`,
+    /// `shared_experts`) quantized to NVFP4 (`4.50 bpw`) to ~halve dense read traffic.
+    #[serde(rename = "spark-2x-dense-nvfp4")]
+    Spark2xDenseNvfp4,
+    /// Extreme single-Spark compression (`~1.73 bpw` avg MoE = `~109.4 GiB` + NVFP4 dense
+    /// `~5.5 GiB` = `~115 GiB`): `w1/w3 = AbsVq8d16` (`1.5625 bpw`) + `w2 = AbsVq8d256`
+    /// (`2.0625 bpw`) + NVFP4 dense.
+    #[serde(rename = "spark-1x-extreme")]
+    Spark1xExtreme,
     /// Lossless contiguous-slab repack keeping ModelOpt NVFP4 intact.
     #[serde(rename = "nvfp4")]
     Nvfp4,
@@ -241,11 +345,15 @@ impl Dsv41PackRecipe {
             "spark-2x-2.9bpw" | "spark-2x-2.7bpw" | "2.9bpw" | "2.7bpw" => Ok(Self::Spark2x29Bpw),
             "spark-2x-w2-nvfp4" | "w2-nvfp4" => Ok(Self::Spark2xW2Nvfp4),
             "spark-2x-backheavy" | "backheavy" => Ok(Self::Spark2xBackHeavy),
+            "spark-2x-heavy-2.6bpw" | "heavy-2.6bpw" => Ok(Self::Spark2xHeavy26Bpw),
+            "spark-2x-dense-nvfp4" | "dense-nvfp4" => Ok(Self::Spark2xDenseNvfp4),
+            "spark-1x-extreme" | "1x-extreme" => Ok(Self::Spark1xExtreme),
             "nvfp4" => Ok(Self::Nvfp4),
             other => bail!(
                 "unknown DeepSeek-V4.1 pack recipe `{other}`; expected one of: \
                  spark-2x-3bpw, spark-2x-2.9bpw, spark-2x-2.7bpw, spark-2x-w2-nvfp4, \
-                 spark-2x-backheavy, nvfp4"
+                 spark-2x-backheavy, spark-2x-heavy-2.6bpw, spark-2x-dense-nvfp4, \
+                 spark-1x-extreme, nvfp4"
             ),
         }
     }
@@ -258,8 +366,18 @@ impl Dsv41PackRecipe {
             Self::Spark2x29Bpw => "spark-2x-2.9bpw",
             Self::Spark2xW2Nvfp4 => "spark-2x-w2-nvfp4",
             Self::Spark2xBackHeavy => "spark-2x-backheavy",
+            Self::Spark2xHeavy26Bpw => "spark-2x-heavy-2.6bpw",
+            Self::Spark2xDenseNvfp4 => "spark-2x-dense-nvfp4",
+            Self::Spark1xExtreme => "spark-1x-extreme",
             Self::Nvfp4 => "nvfp4",
         }
+    }
+
+    /// Whether this recipe also quantizes dense FP8-B32 matrices (`wq_b`, `wo_a`, `wo_b`,
+    /// `shared_experts`) to NVFP4 (`4.5 bpw`).
+    #[must_use]
+    pub const fn quantizes_dense_nvfp4(self) -> bool {
+        matches!(self, Self::Spark2xDenseNvfp4 | Self::Spark1xExtreme)
     }
 
     /// Log2 scale group size (`8` = g256 for AbsVQ recipes, `4` = block-16 for pure NVFP4).
@@ -269,7 +387,10 @@ impl Dsv41PackRecipe {
             Self::Spark2x3Bpw
             | Self::Spark2x29Bpw
             | Self::Spark2xW2Nvfp4
-            | Self::Spark2xBackHeavy => 8,
+            | Self::Spark2xBackHeavy
+            | Self::Spark2xHeavy26Bpw
+            | Self::Spark2xDenseNvfp4
+            | Self::Spark1xExtreme => 8,
             Self::Nvfp4 => 4,
         }
     }
@@ -297,7 +418,7 @@ impl Dsv41PackRecipe {
                 MoeMatrixFormat::AbsVq4096,
                 MoeMatrixFormat::Nvfp4,
             ),
-            Self::Spark2xBackHeavy => {
+            Self::Spark2xBackHeavy | Self::Spark2xDenseNvfp4 => {
                 if layer_id < num_hidden_layers / 2 {
                     (
                         MoeMatrixFormat::AbsVq4096,
@@ -312,6 +433,26 @@ impl Dsv41PackRecipe {
                     )
                 }
             }
+            Self::Spark2xHeavy26Bpw => {
+                if layer_id < num_hidden_layers / 2 {
+                    (
+                        MoeMatrixFormat::AbsVq4096,
+                        MoeMatrixFormat::AbsVq4096,
+                        MoeMatrixFormat::AbsVq4d256,
+                    )
+                } else {
+                    (
+                        MoeMatrixFormat::AbsVq4096,
+                        MoeMatrixFormat::AbsVq4096,
+                        MoeMatrixFormat::Nvfp4,
+                    )
+                }
+            }
+            Self::Spark1xExtreme => (
+                MoeMatrixFormat::AbsVq8d16,
+                MoeMatrixFormat::AbsVq8d16,
+                MoeMatrixFormat::AbsVq8d256,
+            ),
             Self::Nvfp4 => (
                 MoeMatrixFormat::Nvfp4,
                 MoeMatrixFormat::Nvfp4,
@@ -341,6 +482,17 @@ pub struct Dsv41PackOptions {
     pub stage: Option<(usize, usize)>,
     /// Whether to preserve vision/aligner tensors on stage 0 / full pack (default `true`).
     pub include_vision: bool,
+    /// Optional existing packed checkpoint/stage directory to upgrade via delta-only shards.
+    ///
+    /// When set, ONLY expert matrices whose `(format, group_shift)` differ from `delta_from`'s
+    /// `dsv41_quant.json` are re-packed from `src_dir` into standalone
+    /// `siphon-delta-{proj}-layer-{l:02}.safetensors` shards; unchanged shards from `delta_from`
+    /// are hardlinked (0 extra disk bytes) and `model.safetensors.index.json` + `dsv41_quant.json`
+    /// are updated in `dst_dir`.
+    pub delta_from: Option<PathBuf>,
+    /// Optional matrix filter (`"w1"`, `"w2"`, or `"w3"`) used with `delta_from` to upgrade only
+    /// that specific expert projection (e.g. `Some("w2".to_owned())`).
+    pub only_matrix: Option<String>,
 }
 
 impl Dsv41PackOptions {
@@ -351,6 +503,8 @@ impl Dsv41PackOptions {
             recipe,
             stage: None,
             include_vision: true,
+            delta_from: None,
+            only_matrix: None,
         }
     }
 
@@ -361,7 +515,23 @@ impl Dsv41PackOptions {
             recipe,
             stage: Some((start_layer, end_layer)),
             include_vision: start_layer == 0,
+            delta_from: None,
+            only_matrix: None,
         }
+    }
+
+    /// Enables delta-only upgrade relative to an existing packed directory `base_dir`.
+    #[must_use]
+    pub fn with_delta_from(mut self, base_dir: impl Into<PathBuf>) -> Self {
+        self.delta_from = Some(base_dir.into());
+        self
+    }
+
+    /// Restricts delta-only upgrades to one expert projection (`"w1"`, `"w2"`, or `"w3"`).
+    #[must_use]
+    pub fn with_only_matrix(mut self, matrix: impl Into<String>) -> Self {
+        self.only_matrix = Some(matrix.into());
+        self
     }
 }
 
@@ -435,13 +605,16 @@ pub struct Dsv41PackSummary {
     pub recipe: Dsv41PackRecipe,
     /// Optional stage range `[start, end)`.
     pub stage: Option<(usize, usize)>,
-    /// Number of newly written `.safetensors` shards (excluding symlinked Engram shards).
+    /// Number of newly written `.safetensors` shards (excluding symlinked Engram shards and reused
+    /// base shards in delta mode).
     pub num_shards: usize,
+    /// Number of unchanged base shards reused/hardlinked from `delta_from` (`0` for non-delta packs).
+    pub num_reused_shards: usize,
     /// Number of symlinked/referenced Engram shards.
     pub num_engram_shards: usize,
     /// Total tensors recorded in `model.safetensors.index.json`.
     pub num_tensors: usize,
-    /// Total tensor data bytes written across output shards.
+    /// Total tensor data bytes newly written across output shards.
     pub total_written_bytes: u64,
     /// Elapsed wall-clock seconds.
     pub elapsed_secs: f64,
@@ -834,8 +1007,85 @@ fn link_engram_shard(src_shard: &Path, dst_dir: &Path, layer_id: usize) -> Strin
     canonical.to_string_lossy().into_owned()
 }
 
+fn write_pending_to_shard_path(
+    path: &Path,
+    pending: &[PendingTensor],
+) -> Result<(Vec<String>, u64)> {
+    let mut header_map = serde_json::Map::new();
+    let mut meta = serde_json::Map::new();
+    meta.insert("format".to_owned(), Value::String("pt".to_owned()));
+    header_map.insert("__metadata__".to_owned(), Value::Object(meta));
+
+    let mut offset = 0usize;
+    let mut names = Vec::with_capacity(pending.len());
+    for t in pending {
+        let end = offset + t.data.len();
+        let entry = HeaderEntry {
+            dtype: &t.dtype,
+            shape: &t.shape,
+            data_offsets: [offset, end],
+        };
+        header_map.insert(t.name.clone(), serde_json::to_value(entry)?);
+        names.push(t.name.clone());
+        offset = end;
+    }
+    let mut header_bytes = serde_json::to_vec(&Value::Object(header_map))?;
+    while !header_bytes.len().is_multiple_of(8) {
+        header_bytes.push(b' ');
+    }
+
+    let file = File::create(path).with_context(|| format!("creating shard {}", path.display()))?;
+    let mut w = BufWriter::with_capacity(8 * 1024 * 1024, file);
+    let hlen = u64::try_from(header_bytes.len())?;
+    w.write_all(&hlen.to_le_bytes())?;
+    w.write_all(&header_bytes)?;
+    for t in pending {
+        w.write_all(&t.data)?;
+    }
+    w.flush()?;
+
+    Ok((names, u64::try_from(offset)?))
+}
+
+fn hardlink_or_symlink_shard(src_path: &Path, dst_path: &Path) -> Result<()> {
+    if dst_path.exists() || dst_path.symlink_metadata().is_ok() {
+        let _ = fs::remove_file(dst_path);
+    }
+    // Preserve symlinked Engram shards as symlinks rather than dereferencing.
+    if let Ok(meta) = fs::symlink_metadata(src_path)
+        && meta.file_type().is_symlink()
+    {
+        let target = fs::read_link(src_path)?;
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&target, dst_path).with_context(|| {
+                format!("symlinking {} -> {}", dst_path.display(), target.display())
+            })?;
+            return Ok(());
+        }
+    }
+    if fs::hard_link(src_path, dst_path).is_ok() {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        let canonical = fs::canonicalize(src_path).unwrap_or_else(|_| src_path.to_path_buf());
+        if std::os::unix::fs::symlink(&canonical, dst_path).is_ok() {
+            return Ok(());
+        }
+    }
+    fs::copy(src_path, dst_path)
+        .with_context(|| format!("copying {} -> {}", src_path.display(), dst_path.display()))?;
+    Ok(())
+}
+
 /// Packs a DeepSeek-V4.1-Flash ModelOpt NVFP4 checkpoint into an AbsVQ (`3.0625` / `2.9` bpw)
 /// or contiguous NVFP4 directory, optionally split into a pipeline stage `Some((start, end))`.
+///
+/// When `opts.delta_from` is set, runs in **delta-only upgrade mode**: only expert matrices whose
+/// quantization format changed relative to `opts.delta_from` are re-packed from `src_dir` into
+/// standalone `siphon-delta-{proj}-layer-{l:02}.safetensors` shards, while unchanged shards are
+/// hardlinked with zero extra disk writes.
 ///
 /// Streams one decoder layer at a time so peak host RAM stays well below `16 GB` even on the
 /// full 40-layer, 384-expert checkpoint, while preserving all dense FP8-32×32-UE8M0, BF16,
@@ -849,6 +1099,9 @@ pub fn pack_dsv41_checkpoint(
     dst_dir: &Path,
     opts: &Dsv41PackOptions,
 ) -> Result<Dsv41PackSummary> {
+    if let Some(ref base_dir) = opts.delta_from {
+        return pack_dsv41_delta(src_dir, base_dir, dst_dir, opts);
+    }
     let t0 = Instant::now();
     let src_index = StreamingSourceIndex::open(src_dir)?;
 
@@ -1090,9 +1343,303 @@ pub fn pack_dsv41_checkpoint(
         recipe: opts.recipe,
         stage: opts.stage,
         num_shards,
+        num_reused_shards: 0,
         num_engram_shards: manifest.engram_shards.len(),
         num_tensors,
         total_written_bytes,
+        elapsed_secs: t0.elapsed().as_secs_f64(),
+    })
+}
+
+/// Delta-only checkpoint/stage upgrade: re-packs ONLY changed routed-expert projections from
+/// `src_dir` into `siphon-delta-{proj}-layer-{l:02}.safetensors` shards (whose prefix `'s' > 'm'`
+/// ensures `SafetensorsShardIndex::open` deterministically overrides superseded tensors inside
+/// unchanged `model-*.safetensors` shards), hardlinks unchanged shards from `base_dir` to
+/// `dst_dir`, and writes updated `model.safetensors.index.json` + `dsv41_quant.json`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "diffs base manifest against target recipe, packs only changed (layer, proj) slabs into delta shards, hardlinks unchanged shards, and merges index/manifest"
+)]
+fn pack_dsv41_delta(
+    src_dir: &Path,
+    base_dir: &Path,
+    dst_dir: &Path,
+    opts: &Dsv41PackOptions,
+) -> Result<Dsv41PackSummary> {
+    let t0 = Instant::now();
+    if let Some(ref m) = opts.only_matrix {
+        ensure!(
+            matches!(m.as_str(), "w1" | "w2" | "w3"),
+            "invalid only_matrix `{m}`; expected one of: w1, w2, w3"
+        );
+    }
+
+    let base_manifest = Dsv41QuantManifest::load(base_dir)
+        .with_context(|| format!("loading base manifest from {}", base_dir.display()))?;
+    let base_index_path = base_dir.join("model.safetensors.index.json");
+    let base_index_text = fs::read_to_string(&base_index_path)
+        .with_context(|| format!("reading {}", base_index_path.display()))?;
+    let base_index_root: Value = serde_json::from_str(&base_index_text)
+        .with_context(|| format!("parsing {}", base_index_path.display()))?;
+    let mut merged_weight_map: BTreeMap<String, String> = base_index_root
+        .get("weight_map")
+        .and_then(Value::as_object)
+        .ok_or_else(|| anyhow::anyhow!("missing weight_map in {}", base_index_path.display()))?
+        .iter()
+        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_owned())))
+        .collect();
+
+    let src_index = StreamingSourceIndex::open(src_dir)?;
+    let mut layer_experts: BTreeMap<usize, BTreeMap<(usize, String, String), String>> =
+        BTreeMap::new();
+    let mut max_layer: Option<usize> = None;
+    for name in src_index.tensors.keys() {
+        if let Some((l, sub)) = parse_layer_index(name) {
+            max_layer = Some(max_layer.map_or(l, |m| m.max(l)));
+            if let Some((e, proj, suf)) = parse_expert_subpath(sub) {
+                layer_experts
+                    .entry(l)
+                    .or_default()
+                    .insert((e, proj.to_owned(), suf.to_owned()), name.clone());
+            }
+        }
+    }
+
+    let num_hidden_layers = read_config_layer_count(src_dir, max_layer)?;
+    ensure!(
+        base_manifest.num_hidden_layers == num_hidden_layers,
+        "base manifest num_hidden_layers ({}) != source ({num_hidden_layers})",
+        base_manifest.num_hidden_layers
+    );
+    let effective_stage = opts.stage.or(base_manifest.stage);
+    let (stage_start, stage_end) = match effective_stage {
+        None => (0, num_hidden_layers),
+        Some((s, e)) => {
+            ensure!(
+                s < e && e <= num_hidden_layers,
+                "invalid stage range ({s}, {e}) for num_hidden_layers={num_hidden_layers}"
+            );
+            (s, e)
+        }
+    };
+
+    fs::create_dir_all(dst_dir)
+        .with_context(|| format!("creating delta output directory {}", dst_dir.display()))?;
+
+    let target_gs = opts.recipe.group_shift();
+    let mut manifest_layers = base_manifest.layers.clone();
+    let mut delta_shard_names: BTreeSet<String> = BTreeSet::new();
+    let mut total_delta_written_bytes = 0u64;
+
+    // Identify changed (layer, proj) pairs before initializing CUDA packer.
+    let mut work_items: Vec<(usize, &'static str, MoeMatrixFormat)> = Vec::new();
+    for l in stage_start..stage_end {
+        let (w1_t, w3_t, w2_t) = opts.recipe.layer_formats_for_layer(l, num_hidden_layers);
+        let base_spec = manifest_layers.get(&l).cloned();
+        for (proj, target_fmt) in [("w1", w1_t), ("w3", w3_t), ("w2", w2_t)] {
+            if let Some(ref only) = opts.only_matrix
+                && only != proj
+            {
+                continue;
+            }
+            let changed = match &base_spec {
+                None => true,
+                Some(spec) => {
+                    let cur_fmt = match proj {
+                        "w1" => spec.w1,
+                        "w3" => spec.w3,
+                        "w2" => spec.w2,
+                        _ => unreachable!(),
+                    };
+                    cur_fmt != target_fmt
+                        || (target_fmt != MoeMatrixFormat::Nvfp4 && spec.group_shift != target_gs)
+                }
+            };
+            if changed {
+                work_items.push((l, proj, target_fmt));
+            }
+        }
+    }
+
+    let needs_absvq = work_items.iter().any(|&(_, _, fmt)| {
+        matches!(
+            fmt,
+            MoeMatrixFormat::AbsVq4d256 | MoeMatrixFormat::AbsVq4096
+        )
+    });
+    let gpu_packer: Option<GpuAbsVqPacker> = if needs_absvq {
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        {
+            match GpuAbsVqPacker::new(0) {
+                Ok(p) => {
+                    eprintln!(
+                        "[pack-delta] using CUDA GPU canonical AbsVQ quantizer (laminar_quant_nvfp4_to_absvq*)"
+                    );
+                    Some(p)
+                }
+                Err(err) => {
+                    eprintln!(
+                        "[pack-delta] CUDA GPU AbsVQ quantizer unavailable ({err:#}); falling back to CPU"
+                    );
+                    None
+                }
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        {
+            None
+        }
+    } else {
+        None
+    };
+
+    let mut tmp_writer = StreamingShardWriter::new(dst_dir)?;
+    for (idx, &(l, proj, target_fmt)) in work_items.iter().enumerate() {
+        let item_t0 = Instant::now();
+        let exp_map = layer_experts
+            .get(&l)
+            .ok_or_else(|| anyhow::anyhow!("delta pack: missing routed experts for layer {l}"))?;
+        let n_experts = exp_map
+            .keys()
+            .map(|(e, _, _)| *e)
+            .max()
+            .map_or(0, |m| m + 1);
+        ensure!(n_experts > 0, "layer {l}: no routed experts found");
+
+        let mut pool = ShardReaderPool::new();
+        pack_layer_expert_proj(
+            l,
+            proj,
+            n_experts,
+            target_fmt,
+            target_gs,
+            exp_map,
+            &src_index,
+            &mut pool,
+            &mut tmp_writer,
+            gpu_packer.as_ref(),
+        )?;
+
+        // Prefix `siphon-delta-...` sorts lexicographically AFTER `model-...` so
+        // `SafetensorsShardIndex::open` always resolves upgraded keys to the delta shard.
+        let delta_fname = format!("siphon-delta-{proj}-layer-{l:02}.safetensors");
+        let delta_path = dst_dir.join(&delta_fname);
+        let (written_names, shard_bytes) =
+            write_pending_to_shard_path(&delta_path, &tmp_writer.pending)?;
+        tmp_writer.pending.clear();
+        tmp_writer.pending_bytes = 0;
+
+        // Remove superseded tensor keys for this (layer, proj) before inserting new keys.
+        for suf in ["weight", "scale", "weight_scale", "weight_scale_2"] {
+            merged_weight_map.remove(&format!("layers.{l}.ffn.experts.{proj}.{suf}"));
+        }
+        for name in written_names {
+            merged_weight_map.insert(name, delta_fname.clone());
+        }
+        delta_shard_names.insert(delta_fname);
+        total_delta_written_bytes += shard_bytes;
+
+        let entry = manifest_layers.entry(l).or_insert(Dsv41LayerQuantSpec {
+            w1: target_fmt,
+            w3: target_fmt,
+            w2: target_fmt,
+            group_shift: target_gs,
+        });
+        match proj {
+            "w1" => entry.w1 = target_fmt,
+            "w3" => entry.w3 = target_fmt,
+            "w2" => entry.w2 = target_fmt,
+            _ => unreachable!(),
+        }
+        if target_fmt != MoeMatrixFormat::Nvfp4 {
+            entry.group_shift = target_gs;
+        }
+
+        eprintln!(
+            "[pack-delta] {}/{} L{l}.{proj} -> {target_fmt:?} ({:.2} GiB in {:.1}s)",
+            idx + 1,
+            work_items.len(),
+            shard_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            item_t0.elapsed().as_secs_f64()
+        );
+    }
+
+    // Hardlink (or re-symlink) unchanged base shards still referenced by `merged_weight_map`.
+    let same_dir = fs::canonicalize(base_dir).ok() == fs::canonicalize(dst_dir).ok();
+    let mut reused_shards: BTreeSet<String> = BTreeSet::new();
+    for fname in merged_weight_map.values() {
+        if delta_shard_names.contains(fname) {
+            continue;
+        }
+        reused_shards.insert(fname.clone());
+    }
+    if !same_dir {
+        for fname in &reused_shards {
+            let p = Path::new(fname);
+            if p.is_absolute() {
+                continue;
+            }
+            let src_shard = base_dir.join(fname);
+            let dst_shard = dst_dir.join(fname);
+            if src_shard.exists() || src_shard.symlink_metadata().is_ok() {
+                hardlink_or_symlink_shard(&src_shard, &dst_shard)?;
+            }
+        }
+    }
+
+    // Compute total_size across all referenced shards in dst_dir.
+    let mut total_index_size = 0u64;
+    let unique_shards: BTreeSet<&String> = merged_weight_map.values().collect();
+    for fname in unique_shards {
+        let p = Path::new(fname);
+        let full = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            dst_dir.join(fname)
+        };
+        if let Ok(meta) = fs::metadata(&full) {
+            total_index_size += meta.len();
+        }
+    }
+
+    let index = IndexFile {
+        metadata: IndexMetadata {
+            total_size: total_index_size,
+        },
+        weight_map: merged_weight_map,
+    };
+    let num_tensors = index.weight_map.len();
+    fs::write(
+        dst_dir.join("model.safetensors.index.json"),
+        serde_json::to_string_pretty(&index)?,
+    )?;
+
+    let manifest = Dsv41QuantManifest {
+        format: DSV41_MANIFEST_FORMAT.to_owned(),
+        recipe: opts.recipe,
+        moe_group_shift: target_gs,
+        contiguous_moe_slabs: true,
+        num_hidden_layers,
+        stage: effective_stage,
+        layers: manifest_layers,
+        engram_shards: base_manifest.engram_shards.clone(),
+    };
+    fs::write(
+        dst_dir.join(DSV41_MANIFEST_FILENAME),
+        serde_json::to_string_pretty(&manifest)?,
+    )?;
+    if !same_dir {
+        copy_metadata_assets(base_dir, dst_dir)?;
+    }
+
+    Ok(Dsv41PackSummary {
+        recipe: opts.recipe,
+        stage: effective_stage,
+        num_shards: delta_shard_names.len(),
+        num_reused_shards: reused_shards.len(),
+        num_engram_shards: manifest.engram_shards.len(),
+        num_tensors,
+        total_written_bytes: total_delta_written_bytes,
         elapsed_secs: t0.elapsed().as_secs_f64(),
     })
 }
@@ -2613,21 +3160,25 @@ mod tests {
         out
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "synthesizes a complete DFly-2 checkpoint fixture with large BF16 dense linears, small norms/gates, and MXFP4 experts"
+    )]
     fn create_synthetic_dfly2_dir(dir: &Path) {
         let mut rng = 0xdf12_2026_cafe_babe_u64;
 
         // Large 2D BF16 linear weights (>= 1_048_576 elements, cols % 32 == 0) matching real
         // DFly-2 tensor names (`eh_proj`, `wq_b`, `wo_a`, `wo_b`, `hidden_correction.*`).
         let eh_proj = make_gaussian_bf16_bytes(&mut rng, 1024 * 1024, 0.04);
-        let wq_b = make_gaussian_bf16_bytes(&mut rng, 1024 * 1024, 0.03);
-        let wo_a = make_gaussian_bf16_bytes(&mut rng, 1024 * 1024, 0.05);
-        let wo_b = make_gaussian_bf16_bytes(&mut rng, 1024 * 1024, 0.025);
+        let q_up_proj = make_gaussian_bf16_bytes(&mut rng, 1024 * 1024, 0.03);
+        let out_a_proj = make_gaussian_bf16_bytes(&mut rng, 1024 * 1024, 0.05);
+        let out_b_proj = make_gaussian_bf16_bytes(&mut rng, 1024 * 1024, 0.025);
         let up_proj = make_gaussian_bf16_bytes(&mut rng, 1024 * 1024, 0.035);
         let gate_proj = make_gaussian_bf16_bytes(&mut rng, 1024 * 1024, 0.035);
 
         // Small BF16 / F32 tensors (< 1_048_576 elements) that must be copied verbatim.
         let norm_w = make_gaussian_bf16_bytes(&mut rng, 1024, 0.1);
-        let wq_a = make_gaussian_bf16_bytes(&mut rng, 256 * 1024, 0.04); // 262,144 < 1,048,576
+        let q_down_proj = make_gaussian_bf16_bytes(&mut rng, 256 * 1024, 0.04); // 262,144 < 1,048,576
         let router_gate = make_gaussian_bf16_bytes(&mut rng, 128 * 1024, 0.05);
         let gate_bias: Vec<u8> = (0..128u32)
             .flat_map(|i| ((i as f32) * 0.01).to_le_bytes())
@@ -2659,25 +3210,25 @@ mod tests {
                 "model.layers.0.attn.wq_a.weight".to_owned(),
                 "BF16",
                 vec![256, 1024],
-                wq_a,
+                q_down_proj,
             ),
             (
                 "model.layers.0.attn.wq_b.weight".to_owned(),
                 "BF16",
                 vec![1024, 1024],
-                wq_b,
+                q_up_proj,
             ),
             (
                 "model.layers.0.attn.wo_a.weight".to_owned(),
                 "BF16",
                 vec![1024, 1024],
-                wo_a,
+                out_a_proj,
             ),
             (
                 "model.layers.0.attn.wo_b.weight".to_owned(),
                 "BF16",
                 vec![1024, 1024],
-                wo_b,
+                out_b_proj,
             ),
             (
                 "model.layers.0.ffn.gate.weight".to_owned(),
@@ -2932,6 +3483,170 @@ mod tests {
             for c in 32..cols {
                 assert_eq!(recon[r * cols + c].to_bits(), 0.0_f32.to_bits());
             }
+        }
+    }
+
+    #[test]
+    fn heavy_and_dense_nvfp4_recipes_parse_and_layer_formats() {
+        assert_eq!(
+            Dsv41PackRecipe::parse("spark-2x-heavy-2.6bpw").unwrap(),
+            Dsv41PackRecipe::Spark2xHeavy26Bpw
+        );
+        assert_eq!(
+            Dsv41PackRecipe::parse("spark-2x-dense-nvfp4").unwrap(),
+            Dsv41PackRecipe::Spark2xDenseNvfp4
+        );
+        assert_eq!(
+            Dsv41PackRecipe::parse("spark-1x-extreme").unwrap(),
+            Dsv41PackRecipe::Spark1xExtreme
+        );
+
+        assert!(!Dsv41PackRecipe::Spark2xHeavy26Bpw.quantizes_dense_nvfp4());
+        assert!(Dsv41PackRecipe::Spark2xDenseNvfp4.quantizes_dense_nvfp4());
+        assert!(Dsv41PackRecipe::Spark1xExtreme.quantizes_dense_nvfp4());
+
+        // spark-2x-heavy-2.6bpw: w1/w3=AbsVq4096 everywhere, w2=AbsVq4d256 (0..20) & Nvfp4 (20..40)
+        assert_eq!(
+            Dsv41PackRecipe::Spark2xHeavy26Bpw.layer_formats_for_layer(0, 40),
+            (
+                MoeMatrixFormat::AbsVq4096,
+                MoeMatrixFormat::AbsVq4096,
+                MoeMatrixFormat::AbsVq4d256
+            )
+        );
+        assert_eq!(
+            Dsv41PackRecipe::Spark2xHeavy26Bpw.layer_formats_for_layer(20, 40),
+            (
+                MoeMatrixFormat::AbsVq4096,
+                MoeMatrixFormat::AbsVq4096,
+                MoeMatrixFormat::Nvfp4
+            )
+        );
+        assert_eq!(
+            Dsv41PackRecipe::Spark1xExtreme.layer_formats_for_layer(0, 40),
+            (
+                MoeMatrixFormat::AbsVq8d16,
+                MoeMatrixFormat::AbsVq8d16,
+                MoeMatrixFormat::AbsVq8d256
+            )
+        );
+    }
+
+    #[test]
+    fn pack_dsv41_delta_w2_upgrade_writes_only_changed_shards_and_loads_nvfp4() {
+        use crate::dsv41::weights::{Dsv41ExpertWeight, SafetensorsShardIndex};
+
+        let src_tmp = tempfile::tempdir().unwrap();
+        create_synthetic_dsv41_checkpoint(src_tmp.path());
+
+        // Step 1: Pack Stage 1 [2..4) with `spark-2x-3bpw` (all w1/w3/w2 = AbsVq4d256).
+        let base_tmp = tempfile::tempdir().unwrap();
+        let base_sum = pack_dsv41_checkpoint(
+            src_tmp.path(),
+            base_tmp.path(),
+            &Dsv41PackOptions::for_stage(Dsv41PackRecipe::Spark2x3Bpw, 2, 4),
+        )
+        .unwrap();
+        assert_eq!(base_sum.num_reused_shards, 0);
+
+        // Step 2: Delta-only upgrade Stage 1 [2..4) -> `spark-2x-backheavy`
+        // (on layers 2..4, w1/w3 stay AbsVq4d256 and ONLY w2 changes to native NVFP4!).
+        let delta_tmp = tempfile::tempdir().unwrap();
+        let delta_opts = Dsv41PackOptions::for_stage(Dsv41PackRecipe::Spark2xBackHeavy, 2, 4)
+            .with_delta_from(base_tmp.path());
+        let delta_sum =
+            pack_dsv41_checkpoint(src_tmp.path(), delta_tmp.path(), &delta_opts).unwrap();
+
+        assert_eq!(delta_sum.recipe, Dsv41PackRecipe::Spark2xBackHeavy);
+        assert_eq!(delta_sum.stage, Some((2, 4)));
+        // Exactly 2 new delta shards (L2.w2 and L3.w2) written; all base shards reused!
+        assert_eq!(delta_sum.num_shards, 2);
+        assert!(delta_sum.num_reused_shards >= 3);
+        assert!(
+            delta_sum.total_written_bytes < base_sum.total_written_bytes,
+            "delta written bytes ({}) should be strictly less than full stage ({})",
+            delta_sum.total_written_bytes,
+            base_sum.total_written_bytes
+        );
+
+        // Verify the exact delta shard files exist and no w1/w3 delta shards were written.
+        assert!(
+            delta_tmp
+                .path()
+                .join("siphon-delta-w2-layer-02.safetensors")
+                .is_file()
+        );
+        assert!(
+            delta_tmp
+                .path()
+                .join("siphon-delta-w2-layer-03.safetensors")
+                .is_file()
+        );
+        assert!(
+            !delta_tmp
+                .path()
+                .join("siphon-delta-w1-layer-02.safetensors")
+                .exists()
+        );
+
+        // Verify merged manifest & index JSON.
+        let m = Dsv41QuantManifest::load(delta_tmp.path()).unwrap();
+        assert_eq!(m.recipe, Dsv41PackRecipe::Spark2xBackHeavy);
+        for l in 2..4 {
+            assert_eq!(m.layers[&l].w1, MoeMatrixFormat::AbsVq4d256);
+            assert_eq!(m.layers[&l].w3, MoeMatrixFormat::AbsVq4d256);
+            assert_eq!(m.layers[&l].w2, MoeMatrixFormat::Nvfp4);
+        }
+
+        let idx_text =
+            fs::read_to_string(delta_tmp.path().join("model.safetensors.index.json")).unwrap();
+        let idx_val: Value = serde_json::from_str(&idx_text).unwrap();
+        let wm = idx_val["weight_map"].as_object().unwrap();
+        assert_eq!(
+            wm["layers.2.ffn.experts.w2.weight"].as_str(),
+            Some("siphon-delta-w2-layer-02.safetensors")
+        );
+        assert_eq!(
+            wm["layers.3.ffn.experts.w2.weight_scale_2"].as_str(),
+            Some("siphon-delta-w2-layer-03.safetensors")
+        );
+        assert!(!wm.contains_key("layers.2.ffn.experts.w2.scale"));
+        assert!(
+            wm["layers.2.ffn.experts.w1.weight"]
+                .as_str()
+                .unwrap()
+                .starts_with("model-")
+        );
+
+        // Verify native `SafetensorsShardIndex::open` resolves upgraded NVFP4 `w2` (not old AbsVQ)!
+        let mut reader = SafetensorsShardIndex::open(delta_tmp.path()).unwrap();
+        let w2_l2 = reader
+            .load_packed_slab_experts(
+                "layers.2.ffn",
+                "w2",
+                m.layers[&2].w2,
+                m.layers[&2].group_shift,
+                256,
+                256,
+                2,
+            )
+            .unwrap();
+        match w2_l2 {
+            Dsv41ExpertWeight::Nvfp4 {
+                weight,
+                weight_scale,
+                weight_scale_2,
+                num_experts,
+                out_dim,
+                in_dim,
+            } => {
+                assert_eq!((num_experts, out_dim, in_dim), (2, 256, 256));
+                assert_eq!(weight.len(), 2 * 256 * 128);
+                assert_eq!(weight_scale.len(), 2 * 256 * 16);
+                assert!((weight_scale_2[0] - 0.5).abs() < 1e-6);
+                assert!((weight_scale_2[1] - 0.75).abs() < 1e-6);
+            }
+            other => panic!("expected Nvfp4 for delta-upgraded L2.w2, got {other:?}"),
         }
     }
 }

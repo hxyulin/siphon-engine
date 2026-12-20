@@ -8,6 +8,8 @@
 mod archive;
 mod bench;
 mod kernels;
+mod pack;
+pub(crate) use pack::is_dsv41_checkpoint_dir;
 mod plan;
 pub mod sdk;
 mod serve;
@@ -39,75 +41,6 @@ pub use siphon::{
     BackendKind, BatchModel, Checkpoint, GenericConfig, ModelArch, ModelCapabilities, ModelConfig,
     Qwen4Config, SamplingParams, SpecStepOutput, TextConfig, TransformerConfig, detect_model_arch,
 };
-
-fn pack_command() -> Command {
-    Command::new("pack")
-        .about("Pack a DeepSeek-V4.1 or Mistral 5 checkpoint into a ready-to-serve quantized Hugging Face directory")
-        .arg(
-            Arg::new("src_dir")
-                .value_name("SRC_DIR")
-                .value_hint(ValueHint::DirPath)
-                .value_parser(value_parser!(PathBuf))
-                .help("Source checkpoint directory")
-                .required(true),
-        )
-        .arg(
-            Arg::new("dst_dir")
-                .value_name("DST_DIR")
-                .value_hint(ValueHint::DirPath)
-                .value_parser(value_parser!(PathBuf))
-                .help("Destination directory for sharded safetensors + quantization manifest")
-                .required(true),
-        )
-        .arg(
-            Arg::new("recipe")
-                .long("recipe")
-                .value_name("RECIPE")
-                .value_parser([
-                    "5090-maxq",
-                    "5090-1m",
-                    "24g",
-                    "nvfp4",
-                    "spark-2x-3bpw",
-                    "spark-2x-2.9bpw",
-                    "spark-2x-2.7bpw",
-                    "spark-2x-w2-nvfp4",
-                    "spark-2x-backheavy",
-                ])
-                .help("Quantization recipe (DeepSeek-V4.1: spark-2x-3bpw, spark-2x-2.9bpw, spark-2x-2.7bpw, spark-2x-w2-nvfp4, spark-2x-backheavy, nvfp4; Mistral 5: 5090-maxq, 5090-1m, 24g, nvfp4)"),
-        )
-        .arg(
-            Arg::new("stage")
-                .long("stage")
-                .value_name("START..END")
-                .help("Optional pipeline-parallel stage half-open layer range for DeepSeek-V4.1 (e.g. 0..20 or 20..40)"),
-        )
-        .arg(
-            Arg::new("calib_lat")
-                .long("calib-lat")
-                .value_name("PATH")
-                .value_hint(ValueHint::FilePath)
-                .value_parser(value_parser!(PathBuf))
-                .help("Optional shared Sigma_lat calibration file (lat_cov.bin) enabling Mistral 5 V3 Full-768 W1 + GH^0.5 W2 LDLQ"),
-        )
-}
-
-fn is_dsv41_checkpoint_dir(dir: &Path) -> bool {
-    let cfg_path = dir.join("config.json");
-    let Ok(text) = std::fs::read_to_string(cfg_path) else {
-        return false;
-    };
-    let Ok(root) = serde_json::from_str::<serde_json::Value>(&text) else {
-        return false;
-    };
-    let top = root.get("model_type").and_then(serde_json::Value::as_str);
-    let inner = root
-        .get("text_config")
-        .and_then(|t| t.get("model_type"))
-        .and_then(serde_json::Value::as_str);
-    matches!(top, Some("deepseek_v41" | "deepseek_v41_text"))
-        || matches!(inner, Some("deepseek_v41" | "deepseek_v41_text"))
-}
 
 fn command() -> Command {
     Command::new("siphon")
@@ -191,7 +124,8 @@ fn command() -> Command {
             bench::command(),
             worker::command(),
             kernels::command(),
-            pack_command(),
+            pack::pack_command(),
+            pack::eval_dsv41_command(),
             #[cfg(feature = "archive")]
             archive::command(),
             Command::new("completions")
@@ -244,7 +178,8 @@ pub fn run_cli() -> ExitCode {
         "bench" => bench::run(matches),
         "worker" => worker::run(matches),
         "kernels" => kernels::run(matches),
-        "pack" => run_pack(matches),
+        "pack" => pack::run_pack(matches),
+        "eval-dsv41" => pack::run_eval_dsv41(matches),
         "serve" => {
             let subcommand = command
                 .find_subcommand_mut("serve")
@@ -273,69 +208,6 @@ pub fn run_cli() -> ExitCode {
             ExitCode::FAILURE
         }
     }
-}
-
-fn run_pack(mut matches: clap::ArgMatches) -> anyhow::Result<()> {
-    let src = matches
-        .remove_one::<PathBuf>("src_dir")
-        .expect("src_dir is required");
-    let dst = matches
-        .remove_one::<PathBuf>("dst_dir")
-        .expect("dst_dir is required");
-    let recipe_opt = matches.remove_one::<String>("recipe");
-    let stage_opt = matches.remove_one::<String>("stage");
-    let is_dsv41 = is_dsv41_checkpoint_dir(&src)
-        || matches!(
-            recipe_opt.as_deref(),
-            Some(
-                "spark-2x-3bpw"
-                    | "spark-2x-2.9bpw"
-                    | "spark-2x-2.7bpw"
-                    | "spark-2x-w2-nvfp4"
-                    | "spark-2x-backheavy"
-            )
-        );
-    if is_dsv41 {
-        let recipe_str = recipe_opt.as_deref().unwrap_or("spark-2x-3bpw");
-        let recipe = siphon_runtime::dsv41_pack::Dsv41PackRecipe::parse(recipe_str)?;
-        let stage = stage_opt
-            .as_deref()
-            .map(worker::parse_layer_range)
-            .transpose()?;
-        let opts = match stage {
-            Some((s, e)) => siphon_runtime::dsv41_pack::Dsv41PackOptions::for_stage(recipe, s, e),
-            None => siphon_runtime::dsv41_pack::Dsv41PackOptions::full(recipe),
-        };
-        let summary = siphon_runtime::dsv41_pack::pack_dsv41_checkpoint(&src, &dst, &opts)?;
-        eprintln!(
-            "packed DeepSeek-V4.1 ({}) -> {} ({} shards, {} engram shards, {} tensors, {:.2} GiB in {:.1}s)",
-            summary.recipe.as_str(),
-            dst.display(),
-            summary.num_shards,
-            summary.num_engram_shards,
-            summary.num_tensors,
-            summary.total_written_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-            summary.elapsed_secs
-        );
-        return Ok(());
-    }
-    if let Some(st) = stage_opt {
-        anyhow::bail!("--stage {st} is currently supported only for DeepSeek-V4.1 checkpoints");
-    }
-    let recipe_str = recipe_opt.as_deref().unwrap_or("5090-maxq");
-    let calib_lat = matches.remove_one::<PathBuf>("calib_lat").or_else(|| {
-        std::env::var_os("SIPHON_CALIB_LAT")
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-    });
-    let recipe = siphon_runtime::mistral5_pack::PackRecipe::parse(recipe_str)?;
-    siphon_runtime::mistral5_pack::pack_mistral5_checkpoint_with_calib(
-        &src,
-        &dst,
-        recipe,
-        calib_lat.as_deref(),
-    )?;
-    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -493,6 +365,9 @@ mod tests {
             ("spark-2x-2.7bpw", Some("0..20")),
             ("spark-2x-w2-nvfp4", Some("20..40")),
             ("spark-2x-backheavy", None),
+            ("spark-2x-heavy-2.6bpw", Some("20..40")),
+            ("spark-2x-dense-nvfp4", None),
+            ("spark-1x-extreme", None),
             ("nvfp4", None),
         ] {
             let mut argv = vec![
@@ -522,5 +397,68 @@ mod tests {
                 assert!(s < e);
             }
         }
+    }
+
+    #[test]
+    fn parses_pack_dfly2_delta_and_eval_dsv41_flags() {
+        let m_dfly = command()
+            .try_get_matches_from([
+                "siphon",
+                "pack",
+                "/tmp/dfly2_src",
+                "/tmp/dfly2_dst",
+                "--dfly2",
+                "--absvq-experts",
+            ])
+            .expect("pack --dfly2 should parse");
+        let (sub, sub_m) = m_dfly.subcommand().expect("pack");
+        assert_eq!(sub, "pack");
+        assert!(sub_m.get_flag("dfly2"));
+        assert!(sub_m.get_flag("absvq_experts"));
+
+        let m_delta = command()
+            .try_get_matches_from([
+                "siphon",
+                "pack",
+                "/tmp/raw_ds41",
+                "/tmp/stage1_backheavy",
+                "--recipe",
+                "spark-2x-backheavy",
+                "--stage",
+                "20..40",
+                "--delta-from",
+                "/tmp/stage1_3bpw",
+                "--only-matrix",
+                "w2",
+            ])
+            .expect("pack --delta-from should parse");
+        let (_, dm) = m_delta.subcommand().expect("pack");
+        assert_eq!(
+            dm.get_one::<PathBuf>("delta_from"),
+            Some(&PathBuf::from("/tmp/stage1_3bpw"))
+        );
+        assert_eq!(
+            dm.get_one::<String>("only_matrix").map(String::as_str),
+            Some("w2")
+        );
+
+        let m_eval = command()
+            .try_get_matches_from([
+                "siphon",
+                "eval-dsv41-ppl",
+                "/tmp/raw_ds41",
+                "--recipe",
+                "spark-2x-heavy-2.6bpw",
+                "--dense-nvfp4",
+                "--ref-logits",
+                "/tmp/ref.bin",
+                "--max-tokens",
+                "512",
+            ])
+            .expect("eval-dsv41-ppl alias should parse");
+        let (sub_e, em) = m_eval.subcommand().expect("eval-dsv41");
+        assert_eq!(sub_e, "eval-dsv41");
+        assert!(em.get_flag("dense_nvfp4"));
+        assert_eq!(em.get_one::<usize>("max_tokens"), Some(&512));
     }
 }

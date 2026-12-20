@@ -5117,3 +5117,462 @@ fn dsv41_cuda_dspark_graph_int8_markov_and_ab_latency_rtx5090() {
         gs_final.nodes_replayed
     );
 }
+
+/// Builds a synthetic `vocab_size = 32` model whose target & DSpark argmaxes stay in `{0, 1}`
+/// with high softmax confidence (matching `de_bruijn_binary(7, 10)` spans on every round).
+/// When `force_high_conf_dspark` is `true`, boosts the shared FFN & output head so BOTH target
+/// and DSpark agree with `top1_prob > 0.99` on every slot (exercising pure-DSpark `PipeSpec` hits).
+fn build_pipespec_synthetic_weights(
+    seed: u64,
+    force_high_conf_dspark: bool,
+) -> (Dsv41Config, Dsv41ModelWeights) {
+    let mut cfg = Dsv41Config::synthetic_small();
+    cfg.vocab_size = 32;
+    cfg.bos_token_id = 0;
+    cfg.eos_token_id = 1;
+    cfg.pad_token_id = 0;
+    cfg.engram_pad_token_id = 0;
+    cfg.image_token_id = 31;
+    cfg.dspark_noise_token_id = 30;
+    cfg.engram_compressed_vocab_size = 32;
+    let mut weights = Dsv41ModelWeights::new_synthetic(&cfg, seed);
+    for (li, lw) in weights.layers.iter_mut().enumerate() {
+        let ne = lw.ffn.gate_bias.len();
+        for (ei, b) in lw.ffn.gate_bias.iter_mut().enumerate() {
+            *b += 0.15 * (((li * 3 + ei) % ne) as f32);
+        }
+    }
+    if force_high_conf_dspark {
+        let boost_shared_pos_dim0 = |moe: &mut crate::dsv41::Dsv41MoeWeights| {
+            // Make shared_w3 == shared_w1 so SwiGLU `silu(z) * z >= 0`, and drive dim 0 positive!
+            moe.shared_w3 = moe.shared_w1.clone();
+            if let crate::dsv41::Dsv41LinearWeight::Fp32 {
+                ref mut data,
+                in_dim,
+                ..
+            } = moe.shared_w2
+            {
+                for v in data.iter_mut().take(in_dim) {
+                    *v = 6.0;
+                }
+            } else if let crate::dsv41::Dsv41LinearWeight::Bf16 {
+                ref mut data,
+                in_dim,
+                ..
+            } = moe.shared_w2
+            {
+                let b = half::bf16::from_f32(6.0).to_bits();
+                for v in data.iter_mut().take(in_dim) {
+                    *v = b;
+                }
+            }
+        };
+        if let Some(last_layer) = weights.layers.last_mut() {
+            boost_shared_pos_dim0(&mut last_layer.ffn);
+        }
+        if let Some(last_mtp) = weights.mtp.last_mut() {
+            boost_shared_pos_dim0(&mut last_mtp.ffn);
+            if let Some(ref mut mh) = last_mtp.markov_head {
+                match mh.head {
+                    crate::dsv41::Dsv41LinearWeight::Fp32 { ref mut data, .. } => data.fill(0.0),
+                    crate::dsv41::Dsv41LinearWeight::Bf16 { ref mut data, .. } => data.fill(0),
+                    crate::dsv41::Dsv41LinearWeight::Fp8B32Ue8m0 { .. } => {}
+                }
+            }
+        }
+        if let Some(ref mut norm) = weights.norm {
+            norm.fill(0.0);
+            norm[0] = 1.0;
+        }
+        if let Some(last_mtp) = weights.mtp.last_mut()
+            && let Some(ref mut fn_w) = last_mtp.final_norm
+        {
+            fn_w.fill(0.0);
+            fn_w[0] = 1.0;
+        }
+        if let Some(crate::dsv41::Dsv41LinearWeight::Fp32 {
+            ref mut data,
+            in_dim,
+            ..
+        }) = weights.head
+        {
+            data.fill(0.0);
+            data[0] = 12.0;
+            data[in_dim] = -12.0;
+        }
+    } else {
+        if let Some(crate::dsv41::Dsv41LinearWeight::Fp32 {
+            ref mut data,
+            out_dim,
+            in_dim,
+        }) = weights.head
+        {
+            for c in 0..in_dim {
+                let v0 = data[c] * 6.0;
+                data[c] = v0;
+                data[in_dim + c] = -v0;
+                for r in 2..out_dim {
+                    data[r * in_dim + c] = 0.0;
+                }
+            }
+        }
+        if let Some(last_mtp) = weights.mtp.last_mut()
+            && let Some(ref mut mh) = last_mtp.markov_head
+            && let crate::dsv41::Dsv41LinearWeight::Fp32 {
+                ref mut data,
+                out_dim,
+                in_dim,
+            } = mh.head
+        {
+            for c in 0..in_dim {
+                let v0 = data[c] * 6.0;
+                data[c] = v0;
+                data[in_dim + c] = -v0;
+                for r in 2..out_dim {
+                    data[r * in_dim + c] = 0.0;
+                }
+            }
+        }
+    }
+    (cfg, weights)
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies CPU Remote-PP PipeSpec ON == OFF bit-exact parity and hits across PromptLookup, DSpark, and DSparkWithLookup"
+)]
+fn dsv41_cpu_remote_pp_pipespec_parity_and_hits() {
+    use std::net::TcpListener;
+    use std::thread;
+
+    let prompt = de_bruijn_binary(7, 10);
+
+    // 1. PromptLookup + DSparkWithLookup (varying {0, 1} tokens on B(2, 7) spans + misses).
+    let (_cfg_lk, w_lk) = build_pipespec_synthetic_weights(9411, false);
+    let full_lk = Arc::new(w_lk);
+    let s0_lk =
+        Arc::new(Dsv41CpuEngine::new(Arc::new(full_lk.slice_stage(0, 4).unwrap())).unwrap());
+    let s1_lk =
+        Arc::new(Dsv41CpuEngine::new(Arc::new(full_lk.slice_stage(4, 6).unwrap())).unwrap());
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind 127.0.0.1:0");
+    let addr = listener.local_addr().expect("local_addr");
+    let srv = thread::spawn(move || {
+        let mut server = Dsv41Stage0Server::from_cpu(s0_lk).expect("stage0 cpu server");
+        server.serve_forever(&listener).expect("serve_forever");
+    });
+
+    for mode in [Dsv41SpecMode::PromptLookup, Dsv41SpecMode::DSparkWithLookup] {
+        let client = Dsv41Stage0Client::connect(addr, Dsv41WireFormat::F32).expect("connect");
+        let mut sess = Dsv41SpecSession::new(Arc::clone(&s1_lk), mode)
+            .unwrap()
+            .with_stage0_client(client)
+            .unwrap()
+            .with_pipespec(false);
+        let toks_off = sess.generate(&prompt, 18).unwrap();
+        assert_eq!(sess.stats().pipespec_submitted, 0);
+        assert_eq!(sess.stats().pipespec_hits, 0);
+
+        sess.set_pipespec_enabled(true);
+        let toks_on = sess.generate(&prompt, 18).unwrap();
+        let st = sess.stats();
+        assert_eq!(
+            toks_on, toks_off,
+            "CPU Remote-PP PipeSpec ON != OFF in {mode:?}"
+        );
+        assert!(
+            st.pipespec_submitted > 0,
+            "expected pipespec_submitted > 0 in {mode:?}, got {st:?}"
+        );
+        assert!(
+            st.pipespec_hits > 0,
+            "expected pipespec_hits > 0 in {mode:?}, got {st:?}"
+        );
+        let remote_len = sess.stage0_client_mut().unwrap().ping().unwrap().seq_len;
+        assert_eq!(remote_len, sess.target_state().seq_len);
+    }
+    Dsv41Stage0Client::connect(addr, Dsv41WireFormat::F32)
+        .unwrap()
+        .shutdown()
+        .unwrap();
+    srv.join().unwrap();
+
+    // 2. Pure DSpark high-confidence continuation (`n_gen = 15`: rounds 6 + 7 + 1 = 14 decode toks).
+    let (_cfg_ds, w_ds) = build_pipespec_synthetic_weights(9412, true);
+    let full_ds = Arc::new(w_ds);
+    let s0_ds =
+        Arc::new(Dsv41CpuEngine::new(Arc::new(full_ds.slice_stage(0, 4).unwrap())).unwrap());
+    let s1_ds =
+        Arc::new(Dsv41CpuEngine::new(Arc::new(full_ds.slice_stage(4, 6).unwrap())).unwrap());
+
+    let listener2 = TcpListener::bind("127.0.0.1:0").expect("bind 127.0.0.1:0");
+    let addr2 = listener2.local_addr().expect("local_addr");
+    let srv2 = thread::spawn(move || {
+        let mut server = Dsv41Stage0Server::from_cpu(s0_ds).expect("stage0 cpu server");
+        server.serve_forever(&listener2).expect("serve_forever");
+    });
+
+    {
+        let client = Dsv41Stage0Client::connect(addr2, Dsv41WireFormat::F32).expect("connect");
+        let mut sess = Dsv41SpecSession::new(Arc::clone(&s1_ds), Dsv41SpecMode::DSpark)
+            .unwrap()
+            .with_stage0_client(client)
+            .unwrap()
+            .with_pipespec(false);
+        let toks_off = sess.generate(&prompt, 15).unwrap();
+        assert_eq!(sess.stats().pipespec_submitted, 0);
+        assert_eq!(sess.stats().pipespec_hits, 0);
+
+        sess.set_pipespec_enabled(true);
+        let toks_on = sess.generate(&prompt, 15).unwrap();
+        let st = sess.stats();
+        assert_eq!(
+            toks_on, toks_off,
+            "CPU Remote-PP PipeSpec ON != OFF in DSpark"
+        );
+        assert!(
+            st.pipespec_submitted > 0,
+            "expected pipespec_submitted > 0 in DSpark, got {st:?}"
+        );
+        assert!(
+            st.pipespec_hits > 0,
+            "expected pipespec_hits > 0 in DSpark, got {st:?}"
+        );
+    }
+    Dsv41Stage0Client::connect(addr2, Dsv41WireFormat::F32)
+        .unwrap()
+        .shutdown()
+        .unwrap();
+    srv2.join().unwrap();
+}
+
+#[test]
+fn dsv41_engram_compressed_vocab_size_mismatch_rejected() {
+    use std::fs;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    // Minimal config.json with Engram on layer 1 and deliberately wrong compressed_vocab_size = 999.
+    let cfg_json = r#"{
+        "vocab_size": 8,
+        "hidden_size": 32,
+        "moe_intermediate_size": 32,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 4,
+        "head_dim": 32,
+        "qk_rope_head_dim": 8,
+        "q_lora_rank": 16,
+        "o_lora_rank": 16,
+        "o_groups": 2,
+        "n_routed_experts": 4,
+        "n_shared_experts": 1,
+        "num_experts_per_tok": 2,
+        "compress_ratios": [0, 0],
+        "engram_layer_ids": [1],
+        "engram_max_ngram_size": 3,
+        "engram_vocab_size": 16,
+        "engram_n_heads": 2,
+        "engram_head_dim": 32,
+        "engram_compressed_vocab_size": 999
+    }"#;
+    fs::write(tmp.path().join("config.json"), cfg_json).unwrap();
+
+    // Minimal valid HuggingFace tokenizer.json with 8 distinct tokens -> builds csize != 999.
+    let tok_json = r#"{
+        "version": "1.0",
+        "truncation": null,
+        "padding": null,
+        "added_tokens": [],
+        "normalizer": null,
+        "pre_tokenizer": null,
+        "post_processor": null,
+        "decoder": null,
+        "model": {
+            "type": "BPE",
+            "vocab": {"a":0,"b":1,"c":2,"d":3,"e":4,"f":5,"g":6,"h":7},
+            "merges": []
+        }
+    }"#;
+    fs::write(tmp.path().join("tokenizer.json"), tok_json).unwrap();
+
+    // Minimal safetensors file containing FP8+UE8M0 Engram table for layer 1 so EngramDiskStore opens.
+    let n_rows = 64usize;
+    let hd = 32usize;
+    let w_bytes = vec![0u8; n_rows * hd];
+    let s_bytes = vec![127u8; n_rows * (hd / 32)];
+    let hdr = format!(
+        r#"{{"layers.1.engram.embed.weight":{{"dtype":"F8_E4M3","shape":[{n_rows},{hd}],"data_offsets":[0,{}]}},"layers.1.engram.embed.scale":{{"dtype":"U8","shape":[{n_rows},{}],"data_offsets":[{},{}]}}}}"#,
+        w_bytes.len(),
+        hd / 32,
+        w_bytes.len(),
+        w_bytes.len() + s_bytes.len(),
+    );
+    let mut st_bytes = Vec::with_capacity(8 + hdr.len() + w_bytes.len() + s_bytes.len());
+    st_bytes.extend_from_slice(&(hdr.len() as u64).to_le_bytes());
+    st_bytes.extend_from_slice(hdr.as_bytes());
+    st_bytes.extend_from_slice(&w_bytes);
+    st_bytes.extend_from_slice(&s_bytes);
+    fs::write(tmp.path().join("model.safetensors"), &st_bytes).unwrap();
+
+    let err = Dsv41ModelWeights::load_dir(tmp.path(), Some((0, 2)), 0)
+        .err()
+        .expect("expected mismatch error from Dsv41ModelWeights::load_dir");
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("Engram compressed_vocab_size mismatch"),
+        "unexpected error message: {msg}"
+    );
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    {
+        use crate::dsv41::{Dsv41CudaEngine, Dsv41CudaOptions};
+        let cfg = Dsv41Config::from_dir(tmp.path()).unwrap();
+        let cuda_err = Dsv41CudaEngine::load_dir_streaming_with_options(
+            tmp.path(),
+            Some((0, 2)),
+            0,
+            0,
+            Dsv41CudaOptions::for_config(&cfg),
+        )
+        .err()
+        .expect("expected mismatch error from Dsv41CudaEngine::load_dir_streaming_with_options");
+        let cuda_msg = format!("{cuda_err:#}");
+        assert!(
+            cuda_msg.contains("Engram compressed_vocab_size mismatch"),
+            "unexpected CUDA error message: {cuda_msg}"
+        );
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies CUDA Remote-PP PipeSpec ON == OFF bit-exact parity, hits, and double-rollback hygiene across PromptLookup, DSpark, and DSparkWithLookup"
+)]
+fn dsv41_cuda_remote_pp_pipespec_parity_and_hits() {
+    use crate::dsv41::{Dsv41CudaEngine, Dsv41CudaSpecSession};
+    use std::net::TcpListener;
+    use std::thread;
+
+    let prompt = de_bruijn_binary(7, 10);
+
+    // 1. CUDA Remote-PP (`Stage 0 CUDA [0..4)` + `Stage 1 CUDA [4..6)` over real TCP):
+    //    `PromptLookup` and `DSparkWithLookup` on B(2, 7) spans (exercises both hits AND
+    //    CUDA Stage-0 double-rollback misses!).
+    let (_cfg_lk, w_lk) = build_pipespec_synthetic_weights(9511, false);
+    let full_lk = Arc::new(w_lk);
+    let s0_lk = Arc::new(
+        Dsv41CudaEngine::new(Arc::new(full_lk.slice_stage(0, 4).unwrap()), 0)
+            .expect("cuda stage0 lk"),
+    );
+    let s1_lk = Arc::new(
+        Dsv41CudaEngine::new(Arc::new(full_lk.slice_stage(4, 6).unwrap()), 0)
+            .expect("cuda stage1 lk"),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind 127.0.0.1:0");
+    let addr = listener.local_addr().expect("local_addr");
+    let srv = thread::spawn(move || {
+        let mut server = Dsv41Stage0Server::from_cuda(s0_lk).expect("stage0 cuda server");
+        server.serve_forever(&listener).expect("serve_forever");
+    });
+
+    for mode in [Dsv41SpecMode::PromptLookup, Dsv41SpecMode::DSparkWithLookup] {
+        let client = Dsv41Stage0Client::connect(addr, Dsv41WireFormat::Bf16).expect("connect");
+        let mut sess = Dsv41CudaSpecSession::new(Arc::clone(&s1_lk), mode)
+            .unwrap()
+            .with_stage0_client(client)
+            .unwrap()
+            .with_pipespec(false);
+        let toks_off = sess.generate(&prompt, 18).unwrap();
+        assert_eq!(sess.stats().pipespec_submitted, 0);
+        assert_eq!(sess.stats().pipespec_hits, 0);
+
+        sess.set_pipespec_enabled(true);
+        let toks_on = sess.generate(&prompt, 18).unwrap();
+        let st = sess.stats();
+        assert_eq!(
+            toks_on, toks_off,
+            "CUDA Remote-PP PipeSpec ON != OFF in {mode:?}"
+        );
+        assert!(
+            st.pipespec_submitted > 0,
+            "expected CUDA pipespec_submitted > 0 in {mode:?}, got {st:?}"
+        );
+        assert!(
+            st.pipespec_hits > 0,
+            "expected CUDA pipespec_hits > 0 in {mode:?}, got {st:?}"
+        );
+        eprintln!(
+            "[dsv41_cuda_remote_pp_pipespec_parity_and_hits] {mode:?}: BIT-EXACT PASS ({} toks, pipespec={}/{})",
+            toks_on.len(),
+            st.pipespec_hits,
+            st.pipespec_submitted
+        );
+    }
+    Dsv41Stage0Client::connect(addr, Dsv41WireFormat::Bf16)
+        .unwrap()
+        .shutdown()
+        .unwrap();
+    srv.join().unwrap();
+
+    // 2. CUDA Remote-PP `DSpark` mode (high-confidence DSpark lookahead slot `pred_b`):
+    //    `n_gen = 15` -> rounds `6 + 7 + 1 = 14` decode toks -> `pipespec_submitted > 0` & `hits > 0`!
+    let (_cfg_ds, w_ds) = build_pipespec_synthetic_weights(9512, true);
+    let full_ds = Arc::new(w_ds);
+    let s0_ds = Arc::new(
+        Dsv41CudaEngine::new(Arc::new(full_ds.slice_stage(0, 4).unwrap()), 0)
+            .expect("cuda stage0 ds"),
+    );
+    let s1_ds = Arc::new(
+        Dsv41CudaEngine::new(Arc::new(full_ds.slice_stage(4, 6).unwrap()), 0)
+            .expect("cuda stage1 ds"),
+    );
+
+    let listener2 = TcpListener::bind("127.0.0.1:0").expect("bind 127.0.0.1:0");
+    let addr2 = listener2.local_addr().expect("local_addr");
+    let srv2 = thread::spawn(move || {
+        let mut server = Dsv41Stage0Server::from_cuda(s0_ds).expect("stage0 cuda server");
+        server.serve_forever(&listener2).expect("serve_forever");
+    });
+
+    {
+        let client = Dsv41Stage0Client::connect(addr2, Dsv41WireFormat::Bf16).expect("connect");
+        let mut sess = Dsv41CudaSpecSession::new(Arc::clone(&s1_ds), Dsv41SpecMode::DSpark)
+            .unwrap()
+            .with_stage0_client(client)
+            .unwrap()
+            .with_pipespec(false);
+        let toks_off = sess.generate(&prompt, 15).unwrap();
+        assert_eq!(sess.stats().pipespec_submitted, 0);
+        assert_eq!(sess.stats().pipespec_hits, 0);
+
+        sess.set_pipespec_enabled(true);
+        let toks_on = sess.generate(&prompt, 15).unwrap();
+        let st = sess.stats();
+        assert_eq!(
+            toks_on, toks_off,
+            "CUDA Remote-PP PipeSpec ON != OFF in DSpark"
+        );
+        assert!(
+            st.pipespec_submitted > 0,
+            "expected CUDA pipespec_submitted > 0 in DSpark, got {st:?}"
+        );
+        assert!(
+            st.pipespec_hits > 0,
+            "expected CUDA pipespec_hits > 0 in DSpark, got {st:?}"
+        );
+        eprintln!(
+            "[dsv41_cuda_remote_pp_pipespec_parity_and_hits] DSpark: BIT-EXACT PASS ({} toks, pipespec={}/{})",
+            toks_on.len(),
+            st.pipespec_hits,
+            st.pipespec_submitted
+        );
+    }
+    Dsv41Stage0Client::connect(addr2, Dsv41WireFormat::Bf16)
+        .unwrap()
+        .shutdown()
+        .unwrap();
+    srv2.join().unwrap();
+}

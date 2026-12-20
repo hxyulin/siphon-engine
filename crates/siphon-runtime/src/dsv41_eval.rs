@@ -1,0 +1,3818 @@
+//! Zero-bandwidth 1-layer-at-a-time streaming Perplexity (PPL) & KL-Divergence quantization lab
+//! for DeepSeek-V4.1-Flash and its speculative drafters (DFly-2 and DSpark).
+//!
+//! Streams a single decoder layer `l` at a time from a raw NVFP4 (or pre-packed) checkpoint on
+//! local disk, optionally applies on-the-fly in-memory MoE (`AbsVQ-4D-256`, `AbsVQ-8D-4096`,
+//! `AbsVQ-8D-256`, `AbsVQ-8D-16`, `NVFP4`) and/or dense `NVFP4` quantization with **zero disk
+//! writes**, executes exact DeepSeek-V4.1 forward math (including Engram, SWA, `r=2`/`r=1`
+//! Compressor, two-level Indexer, mHC Sinkhorn-Knopp, and MoE), and drops layer `l` immediately so
+//! peak host RAM stays `< 15 GiB` even on the full 400 GiB checkpoint.
+
+use std::{
+    fs::{self, File},
+    io::{BufReader, BufWriter, Read as _, Write as _},
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Instant,
+};
+
+use anyhow::{Context as _, Result, bail, ensure};
+use half::{bf16, f16};
+
+use crate::{
+    absvq::{
+        ABSVQ_4D256_CB, ABSVQ_8D16_CB, ABSVQ_256_CB, ABSVQ_4096_CB, ABSVQ_SCALE_GRID9,
+        AbsVqCodebook, MoeMatrixFormat, dequant_mxfp4_row, dequant_nvfp4_row,
+        dequant_row_absvq8d16, dequant_row_absvq256, fwht_256_inplace,
+        quantize_mxfp4_slab_to_absvq4d256,
+    },
+    decoder_engine::transport::f32_to_fp8_e4m3,
+    dsv41::{
+        Dsv41Config, Dsv41ScoringFunc,
+        cpu::{
+            apply_rope_inplace, grouped_wo_a_wo_b, hc_mixes, hc_post, hc_pre, moe_forward_token,
+            precompute_rope_inv_freq, rms_norm_f32, select_candidate_blocks, sigmoid_f32,
+            sparse_attn_single_token,
+        },
+        dfly2::{Dfly2Drafter, Dfly2TargetLayerContext, Dfly2Weights},
+        dspark::DSparkDrafter,
+        weights::{
+            Dsv41ExpertWeight, Dsv41LayerWeights, Dsv41LinearWeight, Dsv41ModelWeights,
+            SafetensorsShardIndex,
+        },
+    },
+    dsv41_pack::{
+        AutoAbsVqQuantizer, DFLY2_DEFAULT_FP8_MIN_NUMEL, Dsv41PackRecipe, Dsv41QuantManifest,
+        quantize_bf16_to_fp8_b32_ue8m0,
+    },
+    engram::{EngramDiskStore, NgramHashState, load_or_build_compressed_token_map},
+    nvfp4_host::{E2M1_LUT, bf16_bits_to_f32, fp8_e4m3_to_f32, ue8m0_to_f32},
+};
+
+/// Default multi-domain calibration corpus (~380–450 tokens across most BPE tokenizers) covering
+/// technical prose, Rust systems code, structured JSON tool calls, and STEM math/physics.
+pub const DEFAULT_CALIBRATION_CORPUS: &str = r#"# Systems & Reasoning Calibration Prompt
+
+In modern Mixture-of-Experts (MoE) language models, decoding latency is fundamentally bounded by
+memory bandwidth rather than peak arithmetic throughput. When routing 6 out of 384 experts per
+token, the down-projection matrix W2 carries higher quantization sensitivity than W1 or W3 because
+SwiGLU multiplicative gating amplifies small perturbations right before accumulation into the
+hyper-connected residual stream.
+
+```rust
+pub fn kl_divergence_exact(ref_logits: &[f32], quant_logits: &[f32]) -> f64 {
+    assert_eq!(ref_logits.len(), quant_logits.len());
+    let log_z = |xs: &[f32]| -> f64 {
+        let m = xs.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+        m + xs.iter().map(|&v| ((v as f64) - m).exp()).sum::<f64>().ln()
+    };
+    let (lz_p, lz_q) = (log_z(ref_logits), log_z(quant_logits));
+    ref_logits
+        .iter()
+        .zip(quant_logits)
+        .map(|(&p, &q)| {
+            let lp = (p as f64) - lz_p;
+            let lq = (q as f64) - lz_q;
+            lp.exp() * (lp - lq)
+        })
+        .sum::<f64>()
+        .max(0.0)
+}
+```
+
+Tool call example:
+```json
+{
+  "id": "call_01HZX9K2",
+  "type": "function",
+  "function": {
+    "name": "benchmark_quant_recipe",
+    "arguments": {
+      "recipe": "spark-2x-heavy-2.6bpw",
+      "dense_nvfp4": true,
+      "stage_cut": [20, 40],
+      "max_kl_budget": 0.035
+    }
+  }
+}
+```
+
+Mathematics & Physics Derivation:
+Consider the Gaussian integral I = integral_{-inf}^{inf} exp(-alpha * x^2) dx = sqrt(pi / alpha)
+for alpha > 0. Differentiating with respect to alpha gives the second moment E[X^2] = 1/(2*alpha).
+For an orthogonal Walsh-Hadamard transform H_n satisfying H_n^T H_n = I_n, rotating a heavy-tailed
+weight vector w -> u = H_n w preserves the Euclidean norm ||u||_2 = ||w||_2 while concentrating
+coordinates toward an isotropic Gaussian distribution N(0, sigma^2 I_n), reducing vector-quantizer
+distortion D = (1/n) E[||u - Q(u)||_2^2] by more than 2.4 dB at 3 bits per weight.
+"#;
+
+const REF_LOGITS_MAGIC: &[u8; 8] = b"DS41REF1";
+const DEFAULT_REF_TOP_K: usize = 256;
+
+// ---------------------------------------------------------------------------
+// Quantization Override & Size Estimator
+// ---------------------------------------------------------------------------
+
+/// On-the-fly in-memory quantization override applied to each streamed layer during evaluation
+/// (zero disk writes).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Dsv41EvalQuantOverride {
+    /// Applies a named [`Dsv41PackRecipe`] to routed MoE experts, optionally also simulating
+    /// ModelOpt NVFP4 (`4.5 bpw`) on dense FP8-B32 matrices (`wq_b`, `wo_a`, `wo_b`,
+    /// `shared_experts`).
+    Recipe {
+        recipe: Dsv41PackRecipe,
+        dense_nvfp4: bool,
+    },
+    /// Keeps routed MoE experts completely untouched (reference checkpoint precision) and ONLY
+    /// simulates ModelOpt NVFP4 (`4.5 bpw`) on dense matrices (`wq_b`, `wo_a`, `wo_b`,
+    /// `shared_experts`) to isolate dense NVFP4 ΔPPL and KL.
+    DenseNvfp4Only,
+    /// Arbitrary uniform MoE matrix formats + optional dense NVFP4 simulation.
+    Custom {
+        w1: MoeMatrixFormat,
+        w3: MoeMatrixFormat,
+        w2: MoeMatrixFormat,
+        group_shift: u32,
+        dense_nvfp4: bool,
+    },
+}
+
+impl Dsv41EvalQuantOverride {
+    /// Parses a CLI recipe/override string. `"none"`, `"ref"`, or `"reference"` returns `Ok(None)`.
+    pub fn parse(s: &str) -> Result<Option<Self>> {
+        match s {
+            "none" | "ref" | "reference" => Ok(None),
+            "dense-nvfp4-only" => Ok(Some(Self::DenseNvfp4Only)),
+            other => {
+                let recipe = Dsv41PackRecipe::parse(other)?;
+                Ok(Some(Self::Recipe {
+                    recipe,
+                    dense_nvfp4: recipe.quantizes_dense_nvfp4(),
+                }))
+            }
+        }
+    }
+
+    /// Enables or disables dense NVFP4 simulation (`wq_b`, `wo_a`, `wo_b`, `shared_experts`).
+    #[must_use]
+    pub const fn with_dense_nvfp4(self, enable: bool) -> Self {
+        match self {
+            Self::Recipe { recipe, .. } => Self::Recipe {
+                recipe,
+                dense_nvfp4: enable,
+            },
+            Self::DenseNvfp4Only => Self::DenseNvfp4Only,
+            Self::Custom {
+                w1,
+                w3,
+                w2,
+                group_shift,
+                ..
+            } => Self::Custom {
+                w1,
+                w3,
+                w2,
+                group_shift,
+                dense_nvfp4: enable,
+            },
+        }
+    }
+
+    /// Whether dense FP8-B32 matrices (`wq_b`, `wo_a`, `wo_b`, `shared_experts`) are simulated in NVFP4.
+    #[must_use]
+    pub const fn dense_nvfp4(&self) -> bool {
+        match self {
+            Self::Recipe { dense_nvfp4, .. } | Self::Custom { dense_nvfp4, .. } => *dense_nvfp4,
+            Self::DenseNvfp4Only => true,
+        }
+    }
+
+    /// Returns target `(w1_fmt, w3_fmt, w2_fmt, group_shift)` for layer `layer_id`, or `None` if
+    /// MoE experts should stay untouched.
+    #[must_use]
+    pub const fn layer_moe_formats(
+        &self,
+        layer_id: usize,
+        num_hidden_layers: usize,
+    ) -> Option<(MoeMatrixFormat, MoeMatrixFormat, MoeMatrixFormat, u32)> {
+        match self {
+            Self::Recipe { recipe, .. } => {
+                let (w1, w3, w2) = recipe.layer_formats_for_layer(layer_id, num_hidden_layers);
+                Some((w1, w3, w2, recipe.group_shift()))
+            }
+            Self::DenseNvfp4Only => None,
+            Self::Custom {
+                w1,
+                w3,
+                w2,
+                group_shift,
+                ..
+            } => Some((*w1, *w3, *w2, *group_shift)),
+        }
+    }
+
+    /// Human-readable label for reports and tables.
+    #[must_use]
+    pub fn label(&self) -> String {
+        match self {
+            Self::Recipe {
+                recipe,
+                dense_nvfp4,
+            } => {
+                if *dense_nvfp4 && !recipe.quantizes_dense_nvfp4() {
+                    format!("{}+dense-nvfp4", recipe.as_str())
+                } else {
+                    recipe.as_str().to_owned()
+                }
+            }
+            Self::DenseNvfp4Only => "dense-nvfp4-only".to_owned(),
+            Self::Custom {
+                w1,
+                w3,
+                w2,
+                group_shift,
+                dense_nvfp4,
+            } => format!(
+                "custom(w1={w1:?},w3={w3:?},w2={w2:?},g={},dense_nvfp4={dense_nvfp4})",
+                1usize << group_shift
+            ),
+        }
+    }
+}
+
+/// Exact analytical model footprint & per-token active memory traffic estimate.
+#[derive(Debug, Clone)]
+pub struct Dsv41SizeEstimate {
+    /// Total routed MoE expert footprint across all backbone layers (GiB).
+    pub moe_total_gib: f64,
+    /// Total non-MoE backbone + embed + head + MTP footprint (GiB, excluding disk-offloaded Engram).
+    pub dense_total_gib: f64,
+    /// Combined VRAM/unified-RAM model footprint `moe_total_gib + dense_total_gib` (GiB).
+    pub estimated_total_gib: f64,
+    /// Estimated Stage 0 (`0..N/2`, Spark A) resident footprint (GiB).
+    pub stage0_gib: f64,
+    /// Estimated Stage 1 (`N/2..N` + norm + head + MTP + mirrored embed, Spark B) footprint (GiB).
+    pub stage1_gib: f64,
+    /// Active weight bytes read per single decode token (`batch = 1`, excluding KV cache).
+    pub active_bytes_per_tok: u64,
+    /// Average effective bits-per-weight across all routed MoE parameters.
+    pub avg_moe_bpw: f64,
+}
+
+#[must_use]
+fn moe_slab_bytes(
+    n_experts: usize,
+    out_dim: usize,
+    in_dim: usize,
+    fmt: MoeMatrixFormat,
+    group_shift: u32,
+) -> u64 {
+    let rows = (n_experts * out_dim) as u64;
+    let in_u = in_dim as u64;
+    let row_bytes = match fmt {
+        MoeMatrixFormat::Nvfp4 => in_u / 2 + in_u / 16,
+        MoeMatrixFormat::Mxfp4 => in_u / 2 + in_u / 32,
+        MoeMatrixFormat::AbsVq4d256 => (in_u / 256) * 96 + (in_u >> group_shift) * 2,
+        MoeMatrixFormat::AbsVq4096 => (in_u / 256) * 80 + (in_u >> group_shift) * 2,
+        MoeMatrixFormat::AbsVq8d256 => (in_u / 256) * 64 + (in_u >> group_shift) * 2,
+        MoeMatrixFormat::AbsVq8d16 => (in_u / 256) * 48 + (in_u >> group_shift) * 2,
+    };
+    let gs2_extra = if fmt == MoeMatrixFormat::Nvfp4 {
+        (n_experts as u64) * 4
+    } else {
+        0
+    };
+    rows * row_bytes + gs2_extra
+}
+
+#[must_use]
+const fn fp8_b32_matrix_bytes(rows: usize, cols: usize) -> u64 {
+    (rows as u64) * (cols as u64) + (rows.div_ceil(32) as u64) * (cols.div_ceil(32) as u64)
+}
+
+#[must_use]
+const fn nvfp4_matrix_bytes(rows: usize, cols: usize) -> u64 {
+    (rows as u64) * ((cols / 2) as u64 + (cols / 16) as u64) + 4
+}
+
+/// Estimates exact model memory footprint (`GiB`), 2-stage split (`Spark A` / `Spark B`), average
+/// MoE bpw, and active bytes/token for `cfg` under `quant_override` (falling back to `manifest`
+/// or raw ModelOpt NVFP4 when `quant_override` is `None`).
+#[must_use]
+#[expect(
+    clippy::too_many_lines,
+    reason = "computes exact per-layer MoE, dense, 2-stage split, MTP, and active bytes/tok budgets"
+)]
+pub fn estimate_dsv41_size(
+    cfg: &Dsv41Config,
+    quant_override: Option<&Dsv41EvalQuantOverride>,
+    manifest: Option<&Dsv41QuantManifest>,
+) -> Dsv41SizeEstimate {
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+
+    let d = cfg.hidden_size;
+    let mi = cfg.moe_intermediate_size;
+    let nh = cfg.num_attention_heads;
+    let hd = cfg.head_dim;
+    let qr = cfg.q_lora_rank;
+    let or = cfg.o_lora_rank;
+    let og = cfg.o_groups;
+    let hc = cfg.hc_mult;
+    let n_layers = cfg.num_hidden_layers;
+    let cut = n_layers / 2;
+    let dense_nvfp4 = quant_override.is_some_and(Dsv41EvalQuantOverride::dense_nvfp4);
+
+    let dense_mat = |rows: usize, cols: usize, quantizable: bool| -> u64 {
+        if dense_nvfp4 && quantizable {
+            nvfp4_matrix_bytes(rows, cols)
+        } else {
+            fp8_b32_matrix_bytes(rows, cols)
+        }
+    };
+
+    let mut moe_total_bytes = 0u64;
+    let mut moe_total_elems = 0u64;
+    let mut dense_total_bytes = 0u64;
+    let mut stage0_bytes = 0u64;
+    let mut stage1_bytes = 0u64;
+    let mut active_bytes_per_tok = 0u64;
+
+    let embed_bytes = (cfg.vocab_size as u64) * (d as u64) * 2;
+    let head_bytes = (cfg.vocab_size as u64) * (d as u64) * 2;
+    dense_total_bytes += embed_bytes + head_bytes + (d as u64) * 2;
+    stage0_bytes += embed_bytes;
+    // Stage 1 carries head + final norm + mirrored embed for local DSpark/DFly-2.
+    stage1_bytes += embed_bytes + head_bytes + (d as u64) * 2;
+    active_bytes_per_tok += head_bytes;
+
+    for l in 0..n_layers {
+        let (n_exp, topk) = cfg.moe_counts_for_layer(l);
+        let (w1_f, w3_f, w2_f, gs) = if let Some(ov) = quant_override {
+            ov.layer_moe_formats(l, n_layers).unwrap_or_else(|| {
+                manifest.and_then(|m| m.layers.get(&l)).map_or(
+                    (
+                        MoeMatrixFormat::Nvfp4,
+                        MoeMatrixFormat::Nvfp4,
+                        MoeMatrixFormat::Nvfp4,
+                        4,
+                    ),
+                    |s| (s.w1, s.w3, s.w2, s.group_shift),
+                )
+            })
+        } else if let Some(s) = manifest.and_then(|m| m.layers.get(&l)) {
+            (s.w1, s.w3, s.w2, s.group_shift)
+        } else {
+            (
+                MoeMatrixFormat::Nvfp4,
+                MoeMatrixFormat::Nvfp4,
+                MoeMatrixFormat::Nvfp4,
+                4,
+            )
+        };
+
+        let w1_b = moe_slab_bytes(n_exp, mi, d, w1_f, gs);
+        let w3_b = moe_slab_bytes(n_exp, mi, d, w3_f, gs);
+        let w2_b = moe_slab_bytes(n_exp, d, mi, w2_f, gs);
+        let layer_moe = w1_b + w3_b + w2_b;
+        moe_total_bytes += layer_moe;
+        moe_total_elems += 3 * (n_exp as u64) * (mi as u64) * (d as u64);
+
+        // Dense attention + shared expert + router + mHC + norms + optional compressor/indexer.
+        let mut layer_dense = 0u64;
+        layer_dense += dense_mat(qr, d, false); // wq_a
+        layer_dense += dense_mat(nh * hd, qr, true); // wq_b
+        layer_dense += dense_mat(hd, d, false); // wkv
+        layer_dense += dense_mat(og * or, (nh * hd) / og, true); // wo_a
+        layer_dense += dense_mat(d, og * or, true); // wo_b
+        layer_dense += dense_mat(mi, d, true); // shared w1
+        layer_dense += dense_mat(mi, d, true); // shared w3
+        layer_dense += dense_mat(d, mi, true); // shared w2
+        layer_dense += (n_exp as u64) * (d as u64) * 2; // router gate BF16
+        layer_dense += 2 * (((2 + hc) * hc * hc * d) as u64) * 4; // hc_attn + hc_ffn F32
+        if cfg.is_kv_source(l) {
+            layer_dense += fp8_b32_matrix_bytes(hd, d);
+            if cfg.compress_ratio(l) > 1 {
+                layer_dense += fp8_b32_matrix_bytes(hd, d);
+            }
+        }
+        if cfg.is_index_source(l) {
+            layer_dense += fp8_b32_matrix_bytes(cfg.index_n_heads * cfg.index_head_dim, qr);
+            layer_dense += (cfg.index_n_heads as u64) * (d as u64) * 2;
+            if cfg.is_kv_source(l) {
+                layer_dense += fp8_b32_matrix_bytes(cfg.index_head_dim, hd);
+            }
+        }
+        dense_total_bytes += layer_dense;
+
+        if l < cut {
+            stage0_bytes += layer_moe + layer_dense;
+        } else {
+            stage1_bytes += layer_moe + layer_dense;
+        }
+
+        let active_moe = if n_exp > 0 {
+            (layer_moe / (n_exp as u64)) * (topk as u64)
+        } else {
+            0
+        };
+        active_bytes_per_tok += layer_dense + active_moe;
+    }
+
+    // Built-in DSpark MTP layers reside on Stage 1 (if enabled).
+    if cfg.dspark_block_size > 0 && cfg.num_nextn_predict_layers > 0 {
+        let mut mtp_bytes = 0u64;
+        for m in 0..cfg.num_nextn_predict_layers {
+            let (n_exp, _) = cfg.moe_counts_for_layer(n_layers + m);
+            let w1_b = moe_slab_bytes(n_exp, mi, d, MoeMatrixFormat::Mxfp4, 5);
+            let w3_b = moe_slab_bytes(n_exp, mi, d, MoeMatrixFormat::Mxfp4, 5);
+            let w2_b = moe_slab_bytes(n_exp, d, mi, MoeMatrixFormat::Mxfp4, 5);
+            mtp_bytes += w1_b + w3_b + w2_b;
+            mtp_bytes += fp8_b32_matrix_bytes(qr, d)
+                + fp8_b32_matrix_bytes(nh * hd, qr)
+                + fp8_b32_matrix_bytes(hd, d)
+                + fp8_b32_matrix_bytes(og * or, (nh * hd) / og)
+                + fp8_b32_matrix_bytes(d, og * or)
+                + 3 * fp8_b32_matrix_bytes(mi, d);
+            if m == 0 {
+                mtp_bytes += fp8_b32_matrix_bytes(d, cfg.dspark_target_layer_ids.len() * d);
+            }
+            if m + 1 == cfg.num_nextn_predict_layers {
+                // markov_head embed + head (BF16)
+                mtp_bytes += 2 * (cfg.vocab_size as u64) * (cfg.dspark_markov_rank as u64) * 2;
+            }
+        }
+        dense_total_bytes += mtp_bytes;
+        stage1_bytes += mtp_bytes;
+    }
+
+    let avg_moe_bpw = if moe_total_elems > 0 {
+        (moe_total_bytes as f64) * 8.0 / (moe_total_elems as f64)
+    } else {
+        0.0
+    };
+
+    Dsv41SizeEstimate {
+        moe_total_gib: (moe_total_bytes as f64) / GIB,
+        dense_total_gib: (dense_total_bytes as f64) / GIB,
+        estimated_total_gib: ((moe_total_bytes + dense_total_bytes) as f64) / GIB,
+        stage0_gib: (stage0_bytes as f64) / GIB,
+        stage1_gib: (stage1_bytes as f64) / GIB,
+        active_bytes_per_tok,
+        avg_moe_bpw,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Compact Reference Logits Cache (Top-256 + Tail Mass + Exact NLL)
+// ---------------------------------------------------------------------------
+
+/// Compact reference logit statistics for one next-token prediction position `t`.
+#[derive(Debug, Clone)]
+pub struct Dsv41RefPosition {
+    /// Ground-truth next token ID `tokens[t + 1]`.
+    pub target_token: u32,
+    /// Exact reference negative log-likelihood `-log P_ref(target_token)`.
+    pub nll: f32,
+    /// Exact reference log-partition function `logsumexp(logits_ref)`.
+    pub log_z: f32,
+    /// Remaining probability mass outside `top_indices` (`(1 - sum_top p_ref).max(0)`).
+    pub tail_prob: f32,
+    /// Top-K token indices sorted by descending probability (`top_indices[0]` = argmax).
+    pub top_indices: Vec<u32>,
+    /// Exact reference log-probabilities `logit[idx] - log_z` corresponding to `top_indices`.
+    pub top_log_probs: Vec<f32>,
+}
+
+/// Compact reference evaluation snapshot (~1 MB for 512 tokens × top-256) saved to disk on a
+/// reference run and reloaded for exact `KL(P_ref || P_quant)`, `ΔPPL`, and `Top-1 / Top-5`
+/// agreement against any quantized candidate.
+#[derive(Debug, Clone)]
+pub struct Dsv41RefLogits {
+    pub vocab_size: usize,
+    pub tokens: Vec<u32>,
+    pub top_k: usize,
+    pub mean_nll: f64,
+    pub ppl: f64,
+    pub positions: Vec<Dsv41RefPosition>,
+}
+
+impl Dsv41RefLogits {
+    /// Extracts compact top-`top_k` reference statistics from full `[seq_len * vocab_size]` logits.
+    pub fn from_full_logits(
+        tokens: &[u32],
+        full_logits: &[f32],
+        vocab_size: usize,
+        top_k: usize,
+    ) -> Result<Self> {
+        ensure!(
+            tokens.len() >= 2,
+            "need at least 2 tokens to compute perplexity (got {})",
+            tokens.len()
+        );
+        ensure!(
+            full_logits.len() == tokens.len() * vocab_size,
+            "full_logits len ({}) != seq_len * vocab_size ({})",
+            full_logits.len(),
+            tokens.len() * vocab_size
+        );
+        let k = top_k.max(1).min(vocab_size);
+        let n_pos = tokens.len() - 1;
+        let mut positions = Vec::with_capacity(n_pos);
+        let mut nll_sum = 0.0_f64;
+
+        for t in 0..n_pos {
+            let row = &full_logits[t * vocab_size..(t + 1) * vocab_size];
+            let target = tokens[t + 1];
+            ensure!(
+                (target as usize) < vocab_size,
+                "target token {target} out of range for vocab_size={vocab_size}"
+            );
+            let log_z = logsumexp_f64(row);
+            let nll = -(f64::from(row[target as usize]) - log_z);
+            nll_sum += nll;
+
+            // Select top-k indices by descending logit (tie-break by smaller index).
+            let mut idx_vals: Vec<(u32, f32)> = row
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| (i as u32, v))
+                .collect();
+            if k < idx_vals.len() {
+                idx_vals.select_nth_unstable_by(k, |a, b| {
+                    b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+                });
+                idx_vals.truncate(k);
+            }
+            idx_vals.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+            let mut top_indices = Vec::with_capacity(k);
+            let mut top_log_probs = Vec::with_capacity(k);
+            let mut top_prob_sum = 0.0_f64;
+            for (idx, val) in idx_vals {
+                let lp = f64::from(val) - log_z;
+                top_prob_sum += lp.exp();
+                top_indices.push(idx);
+                top_log_probs.push(lp as f32);
+            }
+            let tail_prob = (1.0 - top_prob_sum).max(0.0) as f32;
+            positions.push(Dsv41RefPosition {
+                target_token: target,
+                nll: nll as f32,
+                log_z: log_z as f32,
+                tail_prob,
+                top_indices,
+                top_log_probs,
+            });
+        }
+
+        let mean_nll = nll_sum / (n_pos as f64);
+        Ok(Self {
+            vocab_size,
+            tokens: tokens.to_vec(),
+            top_k: k,
+            mean_nll,
+            ppl: mean_nll.exp(),
+            positions,
+        })
+    }
+
+    /// Saves compact binary reference logits to `path` (`~1 MB` for 512 tokens × top-256).
+    pub fn save(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        let file = File::create(path)
+            .with_context(|| format!("creating ref logits file {}", path.display()))?;
+        let mut w = BufWriter::new(file);
+        w.write_all(REF_LOGITS_MAGIC)?;
+        w.write_all(&u32::try_from(self.vocab_size)?.to_le_bytes())?;
+        w.write_all(&u32::try_from(self.top_k)?.to_le_bytes())?;
+        w.write_all(&u32::try_from(self.tokens.len())?.to_le_bytes())?;
+        w.write_all(&u32::try_from(self.positions.len())?.to_le_bytes())?;
+        w.write_all(&self.mean_nll.to_le_bytes())?;
+        w.write_all(&self.ppl.to_le_bytes())?;
+        for &tok in &self.tokens {
+            w.write_all(&tok.to_le_bytes())?;
+        }
+        for pos in &self.positions {
+            w.write_all(&pos.target_token.to_le_bytes())?;
+            w.write_all(&pos.nll.to_le_bytes())?;
+            w.write_all(&pos.log_z.to_le_bytes())?;
+            w.write_all(&pos.tail_prob.to_le_bytes())?;
+            w.write_all(&u32::try_from(pos.top_indices.len())?.to_le_bytes())?;
+            for &idx in &pos.top_indices {
+                w.write_all(&idx.to_le_bytes())?;
+            }
+            for &lp in &pos.top_log_probs {
+                w.write_all(&lp.to_le_bytes())?;
+            }
+        }
+        w.flush()?;
+        Ok(())
+    }
+
+    /// Loads compact binary reference logits from `path`.
+    pub fn load(path: &Path) -> Result<Self> {
+        let file = File::open(path)
+            .with_context(|| format!("opening ref logits file {}", path.display()))?;
+        let mut r = BufReader::new(file);
+        let mut magic = [0u8; 8];
+        r.read_exact(&mut magic)?;
+        ensure!(
+            &magic == REF_LOGITS_MAGIC,
+            "invalid ref logits magic in {} (expected DS41REF1)",
+            path.display()
+        );
+        let next_u32 = |r: &mut BufReader<File>| -> Result<u32> {
+            let mut b = [0u8; 4];
+            r.read_exact(&mut b)?;
+            Ok(u32::from_le_bytes(b))
+        };
+        let next_single = |r: &mut BufReader<File>| -> Result<f32> {
+            let mut b = [0u8; 4];
+            r.read_exact(&mut b)?;
+            Ok(f32::from_le_bytes(b))
+        };
+        let next_double = |r: &mut BufReader<File>| -> Result<f64> {
+            let mut b = [0u8; 8];
+            r.read_exact(&mut b)?;
+            Ok(f64::from_le_bytes(b))
+        };
+
+        let vocab_size = next_u32(&mut r)? as usize;
+        let top_k = next_u32(&mut r)? as usize;
+        let num_tokens = next_u32(&mut r)? as usize;
+        let num_positions = next_u32(&mut r)? as usize;
+        let mean_nll = next_double(&mut r)?;
+        let ppl = next_double(&mut r)?;
+
+        let mut tokens = Vec::with_capacity(num_tokens);
+        for _ in 0..num_tokens {
+            tokens.push(next_u32(&mut r)?);
+        }
+        let mut positions = Vec::with_capacity(num_positions);
+        for _ in 0..num_positions {
+            let target_token = next_u32(&mut r)?;
+            let nll = next_single(&mut r)?;
+            let log_z = next_single(&mut r)?;
+            let tail_prob = next_single(&mut r)?;
+            let k = next_u32(&mut r)? as usize;
+            let mut top_indices = Vec::with_capacity(k);
+            for _ in 0..k {
+                top_indices.push(next_u32(&mut r)?);
+            }
+            let mut top_log_probs = Vec::with_capacity(k);
+            for _ in 0..k {
+                top_log_probs.push(next_single(&mut r)?);
+            }
+            positions.push(Dsv41RefPosition {
+                target_token,
+                nll,
+                log_z,
+                tail_prob,
+                top_indices,
+                top_log_probs,
+            });
+        }
+        Ok(Self {
+            vocab_size,
+            tokens,
+            top_k,
+            mean_nll,
+            ppl,
+            positions,
+        })
+    }
+}
+
+#[inline]
+fn logsumexp_f64(row: &[f32]) -> f64 {
+    let max_v = f64::from(row.iter().copied().fold(f32::NEG_INFINITY, f32::max));
+    let sum_e: f64 = row.iter().map(|&v| (f64::from(v) - max_v).exp()).sum();
+    max_v + sum_e.ln()
+}
+
+#[inline]
+#[expect(
+    clippy::float_cmp,
+    reason = "exact bit tie-break by smaller token index"
+)]
+fn argmax_u32(row: &[f32]) -> u32 {
+    let mut best_i = 0u32;
+    let mut best_v = f32::NEG_INFINITY;
+    for (i, &v) in row.iter().enumerate() {
+        let iu = i as u32;
+        if v > best_v || (v == best_v && iu < best_i) {
+            best_v = v;
+            best_i = iu;
+        }
+    }
+    best_i
+}
+
+/// Metrics returned by comparing candidate logits against a saved [`Dsv41RefLogits`].
+#[derive(Debug, Clone)]
+pub struct Dsv41LogitMetrics {
+    pub mean_nll: f64,
+    pub ppl: f64,
+    pub ref_ppl: f64,
+    pub delta_ppl: f64,
+    pub mean_kl: f64,
+    pub max_kl: f64,
+    /// Percentage of positions where `argmax(P_quant) == argmax(P_ref)`.
+    pub top1_agree_pct: f64,
+    /// Percentage of positions where `argmax(P_quant)` lies within the top-5 of `P_ref`.
+    pub top5_agree_pct: f64,
+}
+
+/// Computes exact NLL, PPL, ΔPPL, `KL(P_ref || P_quant)` (over top-256 + tail bucket), and
+/// `Top-1 / Top-5` agreement from full candidate logits against `ref_logits`.
+pub fn compare_logits_against_ref(
+    ref_logits: &Dsv41RefLogits,
+    quant_logits: &[f32],
+) -> Result<Dsv41LogitMetrics> {
+    let vocab = ref_logits.vocab_size;
+    let n_pos = ref_logits.positions.len();
+    ensure!(
+        quant_logits.len() >= n_pos * vocab,
+        "quant_logits len ({}) < {} * {vocab}",
+        quant_logits.len(),
+        n_pos
+    );
+
+    let mut nll_sum = 0.0_f64;
+    let mut kl_sum = 0.0_f64;
+    let mut max_kl = 0.0_f64;
+    let mut top1_hits = 0usize;
+    let mut top5_hits = 0usize;
+
+    for (t, rpos) in ref_logits.positions.iter().enumerate() {
+        let q_row = &quant_logits[t * vocab..(t + 1) * vocab];
+        let norm_z = logsumexp_f64(q_row);
+        let nll = -(f64::from(q_row[rpos.target_token as usize]) - norm_z);
+        nll_sum += nll;
+
+        let mut kl = 0.0_f64;
+        let mut q_top_sum = 0.0_f64;
+        for (&idx, &lp_ref_f32) in rpos.top_indices.iter().zip(&rpos.top_log_probs) {
+            let lp_ref = f64::from(lp_ref_f32);
+            let p_ref = lp_ref.exp();
+            let cand_lp = f64::from(q_row[idx as usize]) - norm_z;
+            kl += p_ref * (lp_ref - cand_lp);
+            q_top_sum += cand_lp.exp();
+        }
+        let p_tail = f64::from(rpos.tail_prob).max(0.0);
+        if p_tail > 1e-12 {
+            let q_tail = (1.0 - q_top_sum).clamp(1e-30, 1.0);
+            kl += p_tail * (p_tail.ln() - q_tail.ln());
+        }
+        // Guard tiny negative rounding noise when distributions are identical.
+        let kl_clean = if kl.abs() < 1e-11 { 0.0 } else { kl.max(0.0) };
+        kl_sum += kl_clean;
+        max_kl = max_kl.max(kl_clean);
+
+        let q_top1 = argmax_u32(q_row);
+        if !rpos.top_indices.is_empty() && q_top1 == rpos.top_indices[0] {
+            top1_hits += 1;
+        }
+        let top5_end = rpos.top_indices.len().min(5);
+        if rpos.top_indices[..top5_end].contains(&q_top1) {
+            top5_hits += 1;
+        }
+    }
+
+    let mean_nll = nll_sum / (n_pos as f64);
+    let ppl = mean_nll.exp();
+    Ok(Dsv41LogitMetrics {
+        mean_nll,
+        ppl,
+        ref_ppl: ref_logits.ppl,
+        delta_ppl: ppl - ref_logits.ppl,
+        mean_kl: kl_sum / (n_pos as f64),
+        max_kl,
+        top1_agree_pct: 100.0 * (top1_hits as f64) / (n_pos as f64),
+        top5_agree_pct: 100.0 * (top5_hits as f64) / (n_pos as f64),
+    })
+}
+
+/// Computes exact full-vocabulary `KL(P_ref || P_quant)`, `top1_agree`, and `top5_agree` for one
+/// pair of logit vectors (used for drafter evaluation).
+fn exact_kl_and_top_hits(ref_row: &[f32], quant_row: &[f32]) -> Result<(f64, bool, bool)> {
+    ensure!(
+        ref_row.len() == quant_row.len() && !ref_row.is_empty(),
+        "logit row length mismatch ({} vs {})",
+        ref_row.len(),
+        quant_row.len()
+    );
+    let lz_p = logsumexp_f64(ref_row);
+    let lz_q = logsumexp_f64(quant_row);
+    let mut kl = 0.0_f64;
+    for (&rp, &rq) in ref_row.iter().zip(quant_row) {
+        let lp = f64::from(rp) - lz_p;
+        let lq = f64::from(rq) - lz_q;
+        kl += lp.exp() * (lp - lq);
+    }
+    let kl_clean = if kl.abs() < 1e-11 { 0.0 } else { kl.max(0.0) };
+
+    let q_top1 = argmax_u32(quant_row);
+    // Find top-5 indices of ref_row without allocating full vocab sort.
+    let mut top5: [(u32, f32); 5] = [(0, f32::NEG_INFINITY); 5];
+    let k_eff = ref_row.len().min(5);
+    for (i, &v) in ref_row.iter().enumerate() {
+        let iu = i as u32;
+        if v > top5[k_eff - 1].1 {
+            top5[k_eff - 1] = (iu, v);
+            let mut j = k_eff - 1;
+            while j > 0
+                && (top5[j].1 > top5[j - 1].1
+                    || (top5[j].1.to_bits() == top5[j - 1].1.to_bits()
+                        && top5[j].0 < top5[j - 1].0))
+            {
+                top5.swap(j, j - 1);
+                j -= 1;
+            }
+        }
+    }
+    let top1_hit = q_top1 == top5[0].0;
+    let top5_hit = top5[..k_eff].iter().any(|&(idx, _)| idx == q_top1);
+    Ok((kl_clean, top1_hit, top5_hit))
+}
+
+// ---------------------------------------------------------------------------
+// On-the-Fly In-Memory Quantization Simulators (NVFP4 Dense, INT8, AbsVQ)
+// ---------------------------------------------------------------------------
+
+#[inline]
+fn nearest_e2m1_code(v: f32) -> u8 {
+    let sign = if v < 0.0 { 8u8 } else { 0u8 };
+    let a = v.abs();
+    let mag: u8 = if a < 0.25 {
+        0
+    } else if a < 0.75 {
+        1
+    } else if a < 1.25 {
+        2
+    } else if a < 1.75 {
+        3
+    } else if a < 2.5 {
+        4
+    } else if a < 3.5 {
+        5
+    } else if a < 5.0 {
+        6
+    } else {
+        7
+    };
+    sign | mag
+}
+
+fn dequant_linear_to_f32(lin: &Dsv41LinearWeight) -> Vec<f32> {
+    let out_dim = lin.out_dim();
+    let in_dim = lin.in_dim();
+    match lin {
+        Dsv41LinearWeight::Fp32 { data, .. } => data.clone(),
+        Dsv41LinearWeight::Bf16 { data, .. } => data.iter().map(|&b| bf16_bits_to_f32(b)).collect(),
+        Dsv41LinearWeight::Fp8B32Ue8m0 { weight, scale, .. } => {
+            let s_cols = in_dim.div_ceil(32);
+            let mut out = vec![0.0_f32; out_dim * in_dim];
+            for r in 0..out_dim {
+                let s_row = (r / 32) * s_cols;
+                let w_row = &weight[r * in_dim..(r + 1) * in_dim];
+                let o_row = &mut out[r * in_dim..(r + 1) * in_dim];
+                for c in 0..in_dim {
+                    let sc = ue8m0_to_f32(scale[s_row + c / 32]);
+                    o_row[c] = fp8_e4m3_to_f32(w_row[c]) * sc;
+                }
+            }
+            out
+        }
+    }
+}
+
+/// Simulates exact ModelOpt **NVFP4 (`E2M1` + block-16 `FP8-E4M3` + per-tensor `f32` `gs2`)**
+/// quantization on any [`Dsv41LinearWeight`] (e.g. dense `wq_b`, `wo_a`, `wo_b`, `shared_experts`),
+/// returning the exact dequantized [`Dsv41LinearWeight::Fp32`] with zero extra BF16 rounding.
+#[must_use]
+pub fn simulate_linear_nvfp4(lin: &Dsv41LinearWeight) -> Dsv41LinearWeight {
+    let out_dim = lin.out_dim();
+    let in_dim = lin.in_dim();
+    let mut vals = dequant_linear_to_f32(lin);
+    let mut tensor_amax = 0.0_f32;
+    for &v in &vals {
+        let a = v.abs();
+        if a.is_finite() && a > tensor_amax {
+            tensor_amax = a;
+        }
+    }
+    if tensor_amax <= 0.0 {
+        return Dsv41LinearWeight::Fp32 {
+            data: vals,
+            out_dim,
+            in_dim,
+        };
+    }
+    let gs2 = (tensor_amax / (6.0_f32 * 448.0_f32)).max(1e-12_f32);
+    let inv_gs2 = 1.0_f32 / gs2;
+
+    let n_threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(out_dim.max(1));
+    let chunk_rows = out_dim.div_ceil(n_threads);
+
+    std::thread::scope(|scope| {
+        let mut rem = vals.as_mut_slice();
+        let mut r0 = 0usize;
+        while r0 < out_dim {
+            let take = chunk_rows.min(out_dim - r0);
+            let (chunk, next) = rem.split_at_mut(take * in_dim);
+            rem = next;
+            r0 += take;
+            scope.spawn(move || {
+                for r in 0..take {
+                    let row = &mut chunk[r * in_dim..(r + 1) * in_dim];
+                    let mut c = 0usize;
+                    while c < in_dim {
+                        let c1 = (c + 16).min(in_dim);
+                        let mut amax = 0.0_f32;
+                        for &v in &row[c..c1] {
+                            amax = amax.max(v.abs());
+                        }
+                        if amax <= 0.0 {
+                            c = c1;
+                            continue;
+                        }
+                        let raw_s = (amax / 6.0_f32) * inv_gs2;
+                        let s_byte = f32_to_fp8_e4m3(raw_s);
+                        let sc = fp8_e4m3_to_f32(s_byte) * gs2;
+                        if sc <= 0.0 {
+                            for v in &mut row[c..c1] {
+                                *v = 0.0;
+                            }
+                        } else {
+                            let inv_sc = 1.0_f32 / sc;
+                            for v in &mut row[c..c1] {
+                                let code = nearest_e2m1_code(*v * inv_sc);
+                                *v = E2M1_LUT[usize::from(code)] * sc;
+                            }
+                        }
+                        c = c1;
+                    }
+                }
+            });
+        }
+    });
+
+    Dsv41LinearWeight::Fp32 {
+        data: vals,
+        out_dim,
+        in_dim,
+    }
+}
+
+/// Simulates exact symmetric per-row **INT8** quantization on a [`Dsv41LinearWeight`]
+/// (e.g. DSpark `markov_head.{embed,head}`), returning exact dequantized `Dsv41LinearWeight::Fp32`.
+#[must_use]
+pub fn simulate_linear_int8_per_row(lin: &Dsv41LinearWeight) -> Dsv41LinearWeight {
+    let out_dim = lin.out_dim();
+    let in_dim = lin.in_dim();
+    let mut vals = dequant_linear_to_f32(lin);
+    for r in 0..out_dim {
+        let row = &mut vals[r * in_dim..(r + 1) * in_dim];
+        let amax = row.iter().fold(0.0_f32, |m, &v| m.max(v.abs()));
+        if amax <= 0.0 {
+            continue;
+        }
+        let sc = (amax / 127.0_f32).max(1e-12_f32);
+        let inv_sc = 1.0_f32 / sc;
+        for v in row.iter_mut() {
+            let q = (*v * inv_sc).round().clamp(-127.0_f32, 127.0_f32);
+            *v = q * sc;
+        }
+    }
+    Dsv41LinearWeight::Fp32 {
+        data: vals,
+        out_dim,
+        in_dim,
+    }
+}
+
+/// Encodes one FP32 row (`k % 256 == 0`) to `AbsVQ-8D-256` (`GRID=9, CD=2`) and immediately
+/// dequantizes back to unrotated FP32.
+fn simulate_row_absvq8d256(row: &[f32], cb: &AbsVqCodebook, group_shift: u32) -> Vec<f32> {
+    let k = row.len();
+    let n_chunks = k / 256;
+    let group_size = 1usize << group_shift;
+    let groups_per_chunk = 256 / group_size;
+    let n_v8 = group_size / 8;
+    let mut codes = vec![0u16; n_chunks * 32];
+    let mut scales = vec![f16::ZERO; k >> group_shift];
+
+    for ch in 0..n_chunks {
+        let mut blk = [0.0f32; 256];
+        blk.copy_from_slice(&row[ch * 256..(ch + 1) * 256]);
+        fwht_256_inplace(&mut blk);
+
+        for g in 0..groups_per_chunk {
+            let g_start = g * group_size;
+            let mut abs_g = [0.0f32; 256];
+            let mut g_sgns = [0u8; 32];
+            let mut energy = 0.0f64;
+            for v8 in 0..n_v8 {
+                let mut sgn = 0u8;
+                for j in 0..8 {
+                    let v = blk[g_start + v8 * 8 + j];
+                    if v < 0.0 {
+                        sgn |= 1u8 << j;
+                    }
+                    let a = v.abs();
+                    abs_g[v8 * 8 + j] = a;
+                    energy += f64::from(a) * f64::from(a);
+                }
+                g_sgns[v8] = sgn;
+            }
+            let rms = (energy / (group_size as f64)).sqrt() as f32;
+            let mut best_err = f64::INFINITY;
+            let mut best_s = f16::from_f32(rms);
+            let mut best_idxs = [0u16; 32];
+            let mut cur_idxs = [0u16; 32];
+
+            for &mult in &ABSVQ_SCALE_GRID9 {
+                let mut s = rms * mult;
+                for _cd in 0..2 {
+                    let inv_s = if s > 1e-12 { s.recip() } else { 0.0 };
+                    let mut num = 0.0f64;
+                    let mut den = 0.0f64;
+                    for (v8, idx_slot) in cur_idxs.iter_mut().enumerate().take(n_v8) {
+                        let off = v8 * 8;
+                        let mut u = [0.0f32; 8];
+                        for j in 0..8 {
+                            u[j] = abs_g[off + j] * inv_s;
+                        }
+                        let idx = cb.encode_abs_vec8(&u);
+                        *idx_slot = idx;
+                        let c = cb.vecs[usize::from(idx)];
+                        for j in 0..8 {
+                            num += f64::from(abs_g[off + j]) * f64::from(c[j]);
+                            den += f64::from(c[j]) * f64::from(c[j]);
+                        }
+                    }
+                    let opt_s = if den > 1e-12 { (num / den) as f32 } else { rms };
+                    s = f16::from_f32(opt_s).to_f32();
+                }
+                let mut err = 0.0f64;
+                for (v8, &idx) in cur_idxs.iter().enumerate().take(n_v8) {
+                    let off = v8 * 8;
+                    let c = cb.vecs[usize::from(idx)];
+                    for j in 0..8 {
+                        let diff = f64::from(abs_g[off + j]) - f64::from(c[j] * s);
+                        err += diff * diff;
+                    }
+                }
+                if err < best_err {
+                    best_err = err;
+                    best_s = f16::from_f32(s);
+                    best_idxs[..n_v8].copy_from_slice(&cur_idxs[..n_v8]);
+                }
+            }
+            scales[(ch * 256 + g_start) >> group_shift] = best_s;
+            let lane_base = g_start / 8;
+            for v8 in 0..n_v8 {
+                codes[ch * 32 + lane_base + v8] =
+                    (best_idxs[v8] & 0xFF) | (u16::from(g_sgns[v8]) << 8);
+            }
+        }
+    }
+    dequant_row_absvq256(&codes, &scales, ABSVQ_256_CB, group_shift)
+}
+
+/// Encodes one FP32 row (`k % 256 == 0`) to `AbsVQ-8D-16` (`GRID=9, CD=2`) and immediately
+/// dequantizes back to unrotated FP32.
+fn simulate_row_absvq8d16(row: &[f32], cb: &AbsVqCodebook, group_shift: u32) -> Vec<f32> {
+    let k = row.len();
+    let n_chunks = k / 256;
+    let group_size = 1usize << group_shift;
+    let groups_per_chunk = 256 / group_size;
+    let n_v8 = group_size / 8;
+    let mut payload = vec![0u8; n_chunks * 48];
+    let mut scales = vec![f16::ZERO; k >> group_shift];
+
+    for ch in 0..n_chunks {
+        let mut blk = [0.0f32; 256];
+        blk.copy_from_slice(&row[ch * 256..(ch + 1) * 256]);
+        fwht_256_inplace(&mut blk);
+        let ch_out = &mut payload[ch * 48..(ch + 1) * 48];
+
+        for g in 0..groups_per_chunk {
+            let g_start = g * group_size;
+            let mut abs_g = [0.0f32; 256];
+            let mut g_sgns = [0u8; 32];
+            let mut energy = 0.0f64;
+            for v8 in 0..n_v8 {
+                let mut sgn = 0u8;
+                for j in 0..8 {
+                    let v = blk[g_start + v8 * 8 + j];
+                    if v < 0.0 {
+                        sgn |= 1u8 << j;
+                    }
+                    let a = v.abs();
+                    abs_g[v8 * 8 + j] = a;
+                    energy += f64::from(a) * f64::from(a);
+                }
+                g_sgns[v8] = sgn;
+            }
+            let rms = (energy / (group_size as f64)).sqrt() as f32;
+            let mut best_err = f64::INFINITY;
+            let mut best_s = f16::from_f32(rms);
+            let mut best_idxs = [0u8; 32];
+            let mut cur_idxs = [0u8; 32];
+
+            for &mult in &ABSVQ_SCALE_GRID9 {
+                let mut s = rms * mult;
+                for _cd in 0..2 {
+                    let inv_s = if s > 1e-12 { s.recip() } else { 0.0 };
+                    let mut num = 0.0f64;
+                    let mut den = 0.0f64;
+                    for (v8, idx_slot) in cur_idxs.iter_mut().enumerate().take(n_v8) {
+                        let off = v8 * 8;
+                        let mut u = [0.0f32; 8];
+                        for j in 0..8 {
+                            u[j] = abs_g[off + j] * inv_s;
+                        }
+                        let idx = (cb.encode_abs_vec8(&u) & 0x0F) as u8;
+                        *idx_slot = idx;
+                        let c = cb.vecs[usize::from(idx)];
+                        for j in 0..8 {
+                            num += f64::from(abs_g[off + j]) * f64::from(c[j]);
+                            den += f64::from(c[j]) * f64::from(c[j]);
+                        }
+                    }
+                    let opt_s = if den > 1e-12 { (num / den) as f32 } else { rms };
+                    s = f16::from_f32(opt_s).to_f32();
+                }
+                let mut err = 0.0f64;
+                for (v8, &idx) in cur_idxs.iter().enumerate().take(n_v8) {
+                    let off = v8 * 8;
+                    let c = cb.vecs[usize::from(idx)];
+                    for j in 0..8 {
+                        let diff = f64::from(abs_g[off + j]) - f64::from(c[j] * s);
+                        err += diff * diff;
+                    }
+                }
+                if err < best_err {
+                    best_err = err;
+                    best_s = f16::from_f32(s);
+                    best_idxs[..n_v8].copy_from_slice(&cur_idxs[..n_v8]);
+                }
+            }
+            scales[(ch * 256 + g_start) >> group_shift] = best_s;
+            let lane_base = g_start / 8;
+            for v8 in 0..n_v8 {
+                let lane = lane_base + v8;
+                let idx = best_idxs[v8] & 0x0F;
+                if (lane & 1) == 0 {
+                    ch_out[lane >> 1] = idx;
+                } else {
+                    ch_out[lane >> 1] |= idx << 4;
+                }
+                ch_out[16 + lane] = g_sgns[v8];
+            }
+        }
+    }
+    dequant_row_absvq8d16(&payload, &scales, ABSVQ_8D16_CB, group_shift)
+}
+
+/// Converts a single BF16/FP32 expert slab into contiguous ModelOpt NVFP4 so it can share the
+/// exact GPU/CPU AbsVQ encoders.
+fn encode_bf16_experts_to_nvfp4(
+    data: &[u16],
+    num_experts: usize,
+    out_dim: usize,
+    in_dim: usize,
+) -> (Vec<u8>, Vec<u8>, Vec<f32>) {
+    let packed_k = in_dim / 2;
+    let s_cols = in_dim / 16;
+    let mut weight = vec![0u8; num_experts * out_dim * packed_k];
+    let mut weight_scale = vec![0u8; num_experts * out_dim * s_cols];
+    let mut gs2 = vec![1.0_f32; num_experts];
+
+    for (e, gs2_slot) in gs2.iter_mut().enumerate().take(num_experts) {
+        let e_base = e * out_dim * in_dim;
+        let e_slice = &data[e_base..e_base + out_dim * in_dim];
+        let mut amax = 0.0_f32;
+        for &b in e_slice {
+            amax = amax.max(bf16_bits_to_f32(b).abs());
+        }
+        let g = (amax / (6.0_f32 * 448.0_f32)).max(1e-12_f32);
+        *gs2_slot = g;
+        let inv_g = 1.0_f32 / g;
+
+        for r in 0..out_dim {
+            let gr = e * out_dim + r;
+            let row = &data[gr * in_dim..(gr + 1) * in_dim];
+            let q_dst = &mut weight[gr * packed_k..(gr + 1) * packed_k];
+            let s_dst = &mut weight_scale[gr * s_cols..(gr + 1) * s_cols];
+            for b in 0..s_cols {
+                let mut b_amax = 0.0_f32;
+                for j in 0..16 {
+                    b_amax = b_amax.max(bf16_bits_to_f32(row[b * 16 + j]).abs());
+                }
+                let s_byte = if b_amax <= 0.0 {
+                    0u8
+                } else {
+                    f32_to_fp8_e4m3((b_amax / 6.0_f32) * inv_g)
+                };
+                s_dst[b] = s_byte;
+                let sc = fp8_e4m3_to_f32(s_byte) * g;
+                let inv_sc = if sc > 0.0 { 1.0_f32 / sc } else { 0.0_f32 };
+                for j in 0..8 {
+                    let lo = nearest_e2m1_code(bf16_bits_to_f32(row[b * 16 + j * 2]) * inv_sc);
+                    let hi = nearest_e2m1_code(bf16_bits_to_f32(row[b * 16 + j * 2 + 1]) * inv_sc);
+                    q_dst[b * 8 + j] = lo | (hi << 4);
+                }
+            }
+        }
+    }
+    (weight, weight_scale, gs2)
+}
+
+/// Dequantizes a single row `(expert_idx, row_in_expert)` of a [`Dsv41ExpertWeight`] into `out`.
+fn dequant_expert_row_to_f32(w: &Dsv41ExpertWeight, expert_idx: usize, r: usize, out: &mut [f32]) {
+    let in_dim = w.in_dim();
+    let out_dim = w.out_dim();
+    let gr = expert_idx * out_dim + r;
+    match w {
+        Dsv41ExpertWeight::Bf16 { data, .. } => {
+            let src = &data[gr * in_dim..(gr + 1) * in_dim];
+            for (d, &b) in out.iter_mut().zip(src) {
+                *d = bf16_bits_to_f32(b);
+            }
+        }
+        Dsv41ExpertWeight::Nvfp4 {
+            weight,
+            weight_scale,
+            weight_scale_2,
+            ..
+        } => {
+            let q_stride = in_dim / 2;
+            let s_stride = in_dim / 16;
+            dequant_nvfp4_row(
+                &weight[gr * q_stride..(gr + 1) * q_stride],
+                &weight_scale[gr * s_stride..(gr + 1) * s_stride],
+                weight_scale_2[expert_idx],
+                out,
+            );
+        }
+        Dsv41ExpertWeight::Mxfp4 { weight, scale, .. } => {
+            let q_stride = in_dim / 2;
+            let s_stride = in_dim / 32;
+            dequant_mxfp4_row(
+                &weight[gr * q_stride..(gr + 1) * q_stride],
+                &scale[gr * s_stride..(gr + 1) * s_stride],
+                out,
+            );
+        }
+        Dsv41ExpertWeight::AbsVq4d256 {
+            codes,
+            scales,
+            group_shift,
+            ..
+        } => {
+            let n_chunks = in_dim / 256;
+            let q_stride = n_chunks * 96;
+            let s_stride = in_dim >> *group_shift;
+            let s_f16: Vec<f16> = scales[gr * s_stride..(gr + 1) * s_stride]
+                .iter()
+                .map(|&b| f16::from_bits(b))
+                .collect();
+            let deq = crate::absvq::dequant_row_absvq4d256(
+                &codes[gr * q_stride..(gr + 1) * q_stride],
+                &s_f16,
+                ABSVQ_4D256_CB,
+                *group_shift,
+            );
+            out.copy_from_slice(&deq);
+        }
+        Dsv41ExpertWeight::AbsVq4096 {
+            codes,
+            scales,
+            group_shift,
+            ..
+        } => {
+            let n_chunks = in_dim / 256;
+            let q_stride = n_chunks * 80;
+            let s_stride = in_dim >> *group_shift;
+            let s_f16: Vec<f16> = scales[gr * s_stride..(gr + 1) * s_stride]
+                .iter()
+                .map(|&b| f16::from_bits(b))
+                .collect();
+            let deq = crate::absvq::dequant_row_absvq4096(
+                &codes[gr * q_stride..(gr + 1) * q_stride],
+                &s_f16,
+                ABSVQ_4096_CB,
+                *group_shift,
+            );
+            out.copy_from_slice(&deq);
+        }
+    }
+}
+
+/// Quantizes one routed-expert slab on-the-fly in memory to `target_fmt` (`group_shift`).
+///
+/// When `active_experts` is `Some(mask)` and CPU encoding is used, only experts with `mask[e] ==
+/// true` are quantized to avoid wasted CPU time on unrouted experts.
+#[expect(
+    clippy::too_many_lines,
+    reason = "handles Nvfp4/Mxfp4/Bf16 source slabs to AbsVq4d256, AbsVq4096, AbsVq8d256, AbsVq8d16, and Nvfp4 targets"
+)]
+fn quantize_expert_slab_on_the_fly(
+    w: &Dsv41ExpertWeight,
+    target_fmt: MoeMatrixFormat,
+    group_shift: u32,
+    auto_quant: &AutoAbsVqQuantizer,
+    active_experts: Option<&[bool]>,
+) -> Result<Dsv41ExpertWeight> {
+    let n_experts = w.num_experts();
+    let out_dim = w.out_dim();
+    let in_dim = w.in_dim();
+
+    // Fast path: already in the exact requested format.
+    match (w, target_fmt) {
+        (Dsv41ExpertWeight::Nvfp4 { .. }, MoeMatrixFormat::Nvfp4)
+        | (Dsv41ExpertWeight::Mxfp4 { .. }, MoeMatrixFormat::Mxfp4) => return Ok(w.clone()),
+        (
+            Dsv41ExpertWeight::AbsVq4d256 {
+                group_shift: gs, ..
+            },
+            MoeMatrixFormat::AbsVq4d256,
+        )
+        | (
+            Dsv41ExpertWeight::AbsVq4096 {
+                group_shift: gs, ..
+            },
+            MoeMatrixFormat::AbsVq4096,
+        ) if *gs == group_shift => return Ok(w.clone()),
+        _ => {}
+    }
+
+    match target_fmt {
+        MoeMatrixFormat::Nvfp4 => {
+            if let Dsv41ExpertWeight::Bf16 { data, .. } = w {
+                let (weight, weight_scale, weight_scale_2) =
+                    encode_bf16_experts_to_nvfp4(data, n_experts, out_dim, in_dim);
+                Ok(Dsv41ExpertWeight::Nvfp4 {
+                    weight,
+                    weight_scale,
+                    weight_scale_2,
+                    num_experts: n_experts,
+                    out_dim,
+                    in_dim,
+                })
+            } else {
+                let mut bf16_all = vec![0u16; n_experts * out_dim * in_dim];
+                let mut frow = vec![0.0_f32; in_dim];
+                for e in 0..n_experts {
+                    for r in 0..out_dim {
+                        dequant_expert_row_to_f32(w, e, r, &mut frow);
+                        let gr = e * out_dim + r;
+                        for (dst, &v) in bf16_all[gr * in_dim..(gr + 1) * in_dim]
+                            .iter_mut()
+                            .zip(&frow)
+                        {
+                            *dst = bf16::from_f32(v).to_bits();
+                        }
+                    }
+                }
+                let (weight, weight_scale, weight_scale_2) =
+                    encode_bf16_experts_to_nvfp4(&bf16_all, n_experts, out_dim, in_dim);
+                Ok(Dsv41ExpertWeight::Nvfp4 {
+                    weight,
+                    weight_scale,
+                    weight_scale_2,
+                    num_experts: n_experts,
+                    out_dim,
+                    in_dim,
+                })
+            }
+        }
+        MoeMatrixFormat::AbsVq4d256 | MoeMatrixFormat::AbsVq4096 => {
+            ensure!(
+                in_dim.is_multiple_of(256),
+                "in_dim ({in_dim}) must be a multiple of 256 for {target_fmt:?}"
+            );
+            // Fast MXFP4 -> AbsVq4d256 path (e.g. DSpark / DFly-2).
+            if let Dsv41ExpertWeight::Mxfp4 { weight, scale, .. } = w
+                && target_fmt == MoeMatrixFormat::AbsVq4d256
+            {
+                let (codes, s_bytes) = quantize_mxfp4_slab_to_absvq4d256(
+                    weight,
+                    scale,
+                    n_experts * out_dim,
+                    in_dim,
+                    group_shift,
+                );
+                let scales: Vec<u16> = s_bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| u16::from_le_bytes(*c))
+                    .collect();
+                return Ok(Dsv41ExpertWeight::AbsVq4d256 {
+                    codes,
+                    scales,
+                    num_experts: n_experts,
+                    out_dim,
+                    in_dim,
+                    group_shift,
+                });
+            }
+
+            // Convert source slab to NVFP4 view (zero-copy when already NVFP4!).
+            let owned_nvfp4;
+            let (nv_q, nv_s, nv_g2): (&[u8], &[u8], &[f32]) = match w {
+                Dsv41ExpertWeight::Nvfp4 {
+                    weight,
+                    weight_scale,
+                    weight_scale_2,
+                    ..
+                } => (
+                    weight.as_slice(),
+                    weight_scale.as_slice(),
+                    weight_scale_2.as_slice(),
+                ),
+                Dsv41ExpertWeight::Bf16 { data, .. } => {
+                    owned_nvfp4 = encode_bf16_experts_to_nvfp4(data, n_experts, out_dim, in_dim);
+                    (&owned_nvfp4.0, &owned_nvfp4.1, &owned_nvfp4.2)
+                }
+                other => {
+                    let mut bf16_all = vec![0u16; n_experts * out_dim * in_dim];
+                    let mut frow = vec![0.0_f32; in_dim];
+                    for e in 0..n_experts {
+                        for r in 0..out_dim {
+                            dequant_expert_row_to_f32(other, e, r, &mut frow);
+                            let gr = e * out_dim + r;
+                            for (dst, &v) in bf16_all[gr * in_dim..(gr + 1) * in_dim]
+                                .iter_mut()
+                                .zip(&frow)
+                            {
+                                *dst = bf16::from_f32(v).to_bits();
+                            }
+                        }
+                    }
+                    owned_nvfp4 =
+                        encode_bf16_experts_to_nvfp4(&bf16_all, n_experts, out_dim, in_dim);
+                    (&owned_nvfp4.0, &owned_nvfp4.1, &owned_nvfp4.2)
+                }
+            };
+
+            let row_code_bytes = if target_fmt == MoeMatrixFormat::AbsVq4d256 {
+                (in_dim / 256) * 96
+            } else {
+                (in_dim / 256) * 80
+            };
+            let row_scale_elems = in_dim >> group_shift;
+
+            // If we have an active expert mask covering strictly fewer than all experts, quantize
+            // only the compacted subset of active experts and scatter back (big speedup for small
+            // calibration sets on CPU!).
+            let active_list: Option<Vec<usize>> = active_experts.and_then(|mask| {
+                let list: Vec<usize> = mask
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(e, &on)| on.then_some(e))
+                    .collect();
+                (list.len() < n_experts).then_some(list)
+            });
+
+            let (codes, s_bytes) = if let Some(ref active) = active_list {
+                let ce = active.len();
+                let mut codes_full = vec![0u8; n_experts * out_dim * row_code_bytes];
+                let mut scales_full = vec![0u8; n_experts * out_dim * row_scale_elems * 2];
+                if ce > 0 {
+                    let q_exp = out_dim * (in_dim / 2);
+                    let s_exp = out_dim * (in_dim / 16);
+                    let mut sub_q = vec![0u8; ce * q_exp];
+                    let mut sub_s = vec![0u8; ce * s_exp];
+                    let mut sub_g2 = vec![1.0_f32; ce];
+                    for (i, &e) in active.iter().enumerate() {
+                        sub_q[i * q_exp..(i + 1) * q_exp]
+                            .copy_from_slice(&nv_q[e * q_exp..(e + 1) * q_exp]);
+                        sub_s[i * s_exp..(i + 1) * s_exp]
+                            .copy_from_slice(&nv_s[e * s_exp..(e + 1) * s_exp]);
+                        sub_g2[i] = nv_g2[e];
+                    }
+                    let (sub_codes, sub_scales) = auto_quant.quantize_nvfp4_slab(
+                        target_fmt,
+                        &sub_q,
+                        &sub_s,
+                        &sub_g2,
+                        ce,
+                        out_dim,
+                        in_dim,
+                        group_shift,
+                    )?;
+                    let code_exp = out_dim * row_code_bytes;
+                    let out_scale_exp = out_dim * row_scale_elems * 2;
+                    for (i, &e) in active.iter().enumerate() {
+                        codes_full[e * code_exp..(e + 1) * code_exp]
+                            .copy_from_slice(&sub_codes[i * code_exp..(i + 1) * code_exp]);
+                        scales_full[e * out_scale_exp..(e + 1) * out_scale_exp].copy_from_slice(
+                            &sub_scales[i * out_scale_exp..(i + 1) * out_scale_exp],
+                        );
+                    }
+                }
+                (codes_full, scales_full)
+            } else {
+                auto_quant.quantize_nvfp4_slab(
+                    target_fmt,
+                    nv_q,
+                    nv_s,
+                    nv_g2,
+                    n_experts,
+                    out_dim,
+                    in_dim,
+                    group_shift,
+                )?
+            };
+
+            let scales: Vec<u16> = s_bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes(*c))
+                .collect();
+            if target_fmt == MoeMatrixFormat::AbsVq4d256 {
+                Ok(Dsv41ExpertWeight::AbsVq4d256 {
+                    codes,
+                    scales,
+                    num_experts: n_experts,
+                    out_dim,
+                    in_dim,
+                    group_shift,
+                })
+            } else {
+                Ok(Dsv41ExpertWeight::AbsVq4096 {
+                    codes,
+                    scales,
+                    num_experts: n_experts,
+                    out_dim,
+                    in_dim,
+                    group_shift,
+                })
+            }
+        }
+        MoeMatrixFormat::AbsVq8d256 | MoeMatrixFormat::AbsVq8d16 => {
+            ensure!(
+                in_dim.is_multiple_of(256),
+                "in_dim ({in_dim}) must be a multiple of 256 for {target_fmt:?}"
+            );
+            let is_16 = target_fmt == MoeMatrixFormat::AbsVq8d16;
+            let cb = AbsVqCodebook::from_u8_bytes(if is_16 { ABSVQ_8D16_CB } else { ABSVQ_256_CB });
+            let mut bf16_out = vec![0u16; n_experts * out_dim * in_dim];
+
+            let active_list: Vec<usize> = match active_experts {
+                Some(mask) => mask
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(e, &on)| on.then_some(e))
+                    .collect(),
+                None => (0..n_experts).collect(),
+            };
+            let total_rows = active_list.len() * out_dim;
+            if total_rows > 0 {
+                let n_threads = std::thread::available_parallelism()
+                    .map_or(1, std::num::NonZeroUsize::get)
+                    .min(active_list.len().max(1));
+                let chunk_e = active_list.len().div_ceil(n_threads);
+                let mut per_active = vec![0u16; active_list.len() * out_dim * in_dim];
+                let e_elems = out_dim * in_dim;
+
+                std::thread::scope(|scope| {
+                    let mut dst_rem = per_active.as_mut_slice();
+                    let mut idx0 = 0usize;
+                    while idx0 < active_list.len() {
+                        let take = chunk_e.min(active_list.len() - idx0);
+                        let (dst_ch, dst_next) = dst_rem.split_at_mut(take * e_elems);
+                        dst_rem = dst_next;
+                        let slice_e = &active_list[idx0..idx0 + take];
+                        idx0 += take;
+                        let cb_ref = &cb;
+                        scope.spawn(move || {
+                            let mut frow = vec![0.0_f32; in_dim];
+                            for (li, &e) in slice_e.iter().enumerate() {
+                                for r in 0..out_dim {
+                                    dequant_expert_row_to_f32(w, e, r, &mut frow);
+                                    let recon = if is_16 {
+                                        simulate_row_absvq8d16(&frow, cb_ref, group_shift)
+                                    } else {
+                                        simulate_row_absvq8d256(&frow, cb_ref, group_shift)
+                                    };
+                                    let off = (li * out_dim + r) * in_dim;
+                                    for (d_slot, &v) in
+                                        dst_ch[off..off + in_dim].iter_mut().zip(&recon)
+                                    {
+                                        *d_slot = bf16::from_f32(v).to_bits();
+                                    }
+                                }
+                            }
+                        });
+                    }
+                });
+
+                for (li, &e) in active_list.iter().enumerate() {
+                    bf16_out[e * e_elems..(e + 1) * e_elems]
+                        .copy_from_slice(&per_active[li * e_elems..(li + 1) * e_elems]);
+                }
+            }
+            Ok(Dsv41ExpertWeight::Bf16 {
+                data: bf16_out,
+                num_experts: n_experts,
+                out_dim,
+                in_dim,
+            })
+        }
+        MoeMatrixFormat::Mxfp4 => bail!("on-the-fly quantization to MXFP4 is not supported"),
+    }
+}
+
+/// Computes which routed experts in `lw.ffn` are selected by at least one token in `x_ffn`
+/// (`[seq_len * hidden_size]`).
+fn detect_active_experts(
+    cfg: &Dsv41Config,
+    lw: &Dsv41LayerWeights,
+    x_ffn: &[f32],
+    seq_len: usize,
+) -> Vec<bool> {
+    let d = cfg.hidden_size;
+    let n_exp = lw.ffn.gate_weight.out_dim();
+    let (_, topk) = cfg.moe_counts_for_layer(lw.layer_id);
+    let top_n = topk.min(n_exp);
+    let mut active = vec![false; n_exp];
+    let mut scores = vec![0.0_f32; n_exp];
+    let inv_t = 1.0 / cfg.gate_temp.max(1e-6);
+
+    for t in 0..seq_len {
+        let xt = &x_ffn[t * d..(t + 1) * d];
+        lw.ffn.gate_weight.matvec(xt, &mut scores);
+        for s in &mut scores {
+            *s *= inv_t;
+        }
+        match cfg.scoring_func {
+            Dsv41ScoringFunc::SqrtSoftplus => {
+                for s in &mut scores {
+                    let sp = if *s > 20.0 {
+                        *s
+                    } else if *s < -20.0 {
+                        s.exp()
+                    } else {
+                        s.exp().ln_1p()
+                    };
+                    *s = sp.sqrt();
+                }
+            }
+            Dsv41ScoringFunc::Sigmoid => {
+                for s in &mut scores {
+                    *s = sigmoid_f32(*s);
+                }
+            }
+            Dsv41ScoringFunc::Softmax => {
+                let max_s = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let mut sum = 0.0_f32;
+                for s in &mut scores {
+                    *s = (*s - max_s).exp();
+                    sum += *s;
+                }
+                for s in &mut scores {
+                    *s /= sum;
+                }
+            }
+        }
+        let mut sel: Vec<(usize, f32)> = scores
+            .iter()
+            .zip(&lw.ffn.gate_bias)
+            .enumerate()
+            .map(|(i, (&s, &b))| (i, s + b))
+            .collect();
+        sel.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        for &(exp_id, _) in &sel[..top_n] {
+            active[exp_id] = true;
+        }
+    }
+    active
+}
+
+// ---------------------------------------------------------------------------
+// 1-Layer-at-a-Time Streaming Forward Engine
+// ---------------------------------------------------------------------------
+
+struct StreamingDsv41Runner {
+    seq_len: usize,
+    h: Vec<f32>,
+    pre_mix: Vec<f32>,
+    swa_inv_freq: Vec<f32>,
+    compress_inv_freq: Vec<f32>,
+    engram_hashes: Option<Vec<Vec<u64>>>,
+    active_compress_kv: Vec<f32>,
+    active_index_k: Vec<f32>,
+    active_topk_idxs: Vec<Vec<usize>>,
+    active_candidates: Vec<Vec<bool>>,
+}
+
+impl StreamingDsv41Runner {
+    fn new(
+        cfg: &Dsv41Config,
+        embed: &Dsv41LinearWeight,
+        tokens: &[u32],
+        engram_token_map: Option<&(Vec<i32>, usize)>,
+    ) -> Result<Self> {
+        let seq_len = tokens.len();
+        ensure!(seq_len > 0, "tokens must be non-empty");
+        let d = cfg.hidden_size;
+        let hc = cfg.hc_mult;
+
+        let mut h = vec![0.0_f32; seq_len * hc * d];
+        let mut row = vec![0.0_f32; d];
+        for (t, &tok) in tokens.iter().enumerate() {
+            embed.embed_row(tok as usize, &mut row)?;
+            for c in 0..hc {
+                h[(t * hc + c) * d..(t * hc + c + 1) * d].copy_from_slice(&row);
+            }
+        }
+        let mut pre_mix = vec![0.0_f32; seq_len * hc];
+        for t in 0..seq_len {
+            pre_mix[t * hc] = 1.0;
+        }
+
+        let swa_inv_freq = precompute_rope_inv_freq(
+            cfg.qk_rope_head_dim,
+            cfg.rope_theta,
+            0,
+            1.0,
+            cfg.rope_scaling.beta_fast,
+            cfg.rope_scaling.beta_slow,
+        );
+        let compress_inv_freq = precompute_rope_inv_freq(
+            cfg.qk_rope_head_dim,
+            cfg.compress_rope_theta,
+            cfg.rope_scaling.original_max_position_embeddings,
+            cfg.rope_scaling.factor,
+            cfg.rope_scaling.beta_fast,
+            cfg.rope_scaling.beta_slow,
+        );
+
+        let engram_hashes = if let Some(layout) = cfg.engram_layout()? {
+            let (token_map, compressed_vocab) = engram_token_map
+                .ok_or_else(|| anyhow::anyhow!("engram layers configured without token map"))?;
+            let mut hash_state = NgramHashState::new(
+                layout,
+                token_map.clone(),
+                *compressed_vocab,
+                cfg.engram_pad_token_id,
+            )?;
+            Some(hash_state.hash_tokens(tokens, 0, None)?)
+        } else {
+            None
+        };
+
+        Ok(Self {
+            seq_len,
+            h,
+            pre_mix,
+            swa_inv_freq,
+            compress_inv_freq,
+            engram_hashes,
+            active_compress_kv: Vec::new(),
+            active_index_k: Vec::new(),
+            active_topk_idxs: vec![Vec::new(); seq_len],
+            active_candidates: vec![Vec::new(); seq_len],
+        })
+    }
+
+    /// Executes one backbone layer `lw` across all `seq_len` tokens with optional on-the-fly
+    /// quantization, updating `self.h`, `self.pre_mix`, and active shared KV/indexer state.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "implements exact 1-layer DeepSeek-V4.1 streaming forward (Engram + mHC + SWA/Compressor/Indexer + parallel MoE) matching Dsv41CpuEngine"
+    )]
+    fn run_layer(
+        &mut self,
+        cfg: &Dsv41Config,
+        lw: &mut Dsv41LayerWeights,
+        quant_override: Option<&Dsv41EvalQuantOverride>,
+        auto_quant: &AutoAbsVqQuantizer,
+    ) -> Result<()> {
+        let layer_id = lw.layer_id;
+        let seq_len = self.seq_len;
+        let d = cfg.hidden_size;
+        let hc = cfg.hc_mult;
+        let nh = cfg.num_attention_heads;
+        let hd = cfg.head_dim;
+        let qr_dim = cfg.q_lora_rank;
+        let win = cfg.sliding_window;
+        let scale = 1.0 / (hd as f32).sqrt();
+
+        // Optional dense NVFP4 simulation on attention (`wq_b`, `wo_a`, `wo_b`) + `shared_experts`.
+        if quant_override.is_some_and(Dsv41EvalQuantOverride::dense_nvfp4) {
+            lw.attn.wq_b = simulate_linear_nvfp4(&lw.attn.wq_b);
+            lw.attn.wo_a = simulate_linear_nvfp4(&lw.attn.wo_a);
+            lw.attn.wo_b = simulate_linear_nvfp4(&lw.attn.wo_b);
+            lw.ffn.shared_w1 = simulate_linear_nvfp4(&lw.ffn.shared_w1);
+            lw.ffn.shared_w2 = simulate_linear_nvfp4(&lw.ffn.shared_w2);
+            lw.ffn.shared_w3 = simulate_linear_nvfp4(&lw.ffn.shared_w3);
+        }
+
+        // 1. Engram (exact match to Dsv41CpuEngine).
+        if let Some(ref eng) = lw.engram {
+            let hashes = self
+                .engram_hashes
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("layer {layer_id}: missing engram hashes"))?
+                [eng.layer_hash_index]
+                .as_slice();
+            let n_cols = hashes.len() / seq_len;
+            let e_hd = cfg.engram_head_dim;
+            let mut rows_f32 = vec![0.0_f32; hashes.len() * e_hd];
+            eng.table.fetch_rows_f32(hashes, &mut rows_f32)?;
+            let mut kv_out = vec![0.0_f32; (hc + 1) * d];
+            let inv_sqrt_d = 1.0 / (d as f32).sqrt();
+            for t in 0..seq_len {
+                let emb_slice = &rows_f32[t * n_cols * e_hd..(t + 1) * n_cols * e_hd];
+                eng.wkv.matvec(emb_slice, &mut kv_out);
+                let value = &kv_out[hc * d..(hc + 1) * d];
+                for c in 0..hc {
+                    let key_c = &kv_out[c * d..(c + 1) * d];
+                    let h_c = &mut self.h[(t * hc + c) * d..(t * hc + c + 1) * d];
+                    let qw = &eng.q_weight[c * d..(c + 1) * d];
+                    let kw = &eng.k_weight[c * d..(c + 1) * d];
+                    let mut h_ss = 0.0_f32;
+                    let mut k_ss = 0.0_f32;
+                    let mut dot = 0.0_f32;
+                    for j in 0..d {
+                        h_ss = h_c[j].mul_add(h_c[j], h_ss);
+                        k_ss = key_c[j].mul_add(key_c[j], k_ss);
+                        dot += h_c[j] * (qw[j] * kw[j]) * key_c[j];
+                    }
+                    let rstd = (h_ss / (d as f32) + cfg.rms_norm_eps).sqrt().recip()
+                        * (k_ss / (d as f32) + cfg.rms_norm_eps).sqrt().recip();
+                    let scaled = dot * rstd * inv_sqrt_d;
+                    let gate = sigmoid_f32(scaled.abs().max(1e-6).sqrt().copysign(scaled));
+                    for j in 0..d {
+                        h_c[j] += gate * value[j];
+                    }
+                }
+            }
+        }
+
+        // 2. Attention pre-projections (parallel over tokens t).
+        let ratio = cfg.compress_ratio(layer_id);
+        let is_kv_src = cfg.is_kv_source(layer_id);
+        let is_idx_src = cfg.is_index_source(layer_id);
+        let is_cand_src = cfg.candidate_source_layer_id == Some(layer_id);
+        let uses_cands = cfg
+            .candidate_source_layer_id
+            .is_some_and(|src| src < layer_id);
+        let inv_freq: &[f32] = if ratio > 0 {
+            &self.compress_inv_freq
+        } else {
+            &self.swa_inv_freq
+        };
+
+        let mut attn_pres = vec![0.0_f32; seq_len * hc];
+        let mut attn_posts = vec![0.0_f32; seq_len * hc];
+        let mut attn_combs = vec![0.0_f32; seq_len * hc * hc];
+        let mut x_in = vec![0.0_f32; seq_len * d];
+        let mut q_lora_all = vec![0.0_f32; seq_len * qr_dim];
+        let mut query_all = vec![0.0_f32; seq_len * nh * hd];
+        let mut swa_kv_all = vec![0.0_f32; seq_len * hd];
+
+        let n_threads = std::thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .min(seq_len.max(1));
+        let chunk_t = seq_len.div_ceil(n_threads);
+
+        {
+            let h_ref = &self.h;
+            let pre_mix_ref = &self.pre_mix;
+            let lw_ref = &*lw;
+            std::thread::scope(|scope| {
+                let mut pre_rem = attn_pres.as_mut_slice();
+                let mut post_rem = attn_posts.as_mut_slice();
+                let mut comb_rem = attn_combs.as_mut_slice();
+                let mut xin_rem = x_in.as_mut_slice();
+                let mut q_lora_rem = q_lora_all.as_mut_slice();
+                let mut query_rem = query_all.as_mut_slice();
+                let mut kv_rem = swa_kv_all.as_mut_slice();
+                let mut t0 = 0usize;
+                while t0 < seq_len {
+                    let take = chunk_t.min(seq_len - t0);
+                    let (pre_chunk, pre_next) = pre_rem.split_at_mut(take * hc);
+                    let (post_chunk, post_next) = post_rem.split_at_mut(take * hc);
+                    let (comb_chunk, comb_next) = comb_rem.split_at_mut(take * hc * hc);
+                    let (xin_chunk, xin_next) = xin_rem.split_at_mut(take * d);
+                    let (q_lora_chunk, q_lora_next) = q_lora_rem.split_at_mut(take * qr_dim);
+                    let (query_chunk, query_next) = query_rem.split_at_mut(take * nh * hd);
+                    let (kv_chunk, kv_next) = kv_rem.split_at_mut(take * hd);
+                    pre_rem = pre_next;
+                    post_rem = post_next;
+                    comb_rem = comb_next;
+                    xin_rem = xin_next;
+                    q_lora_rem = q_lora_next;
+                    query_rem = query_next;
+                    kv_rem = kv_next;
+                    let start_t = t0;
+                    t0 += take;
+                    scope.spawn(move || {
+                        let mut norm_tmp = vec![0.0_f32; d];
+                        let mut qr_raw = vec![0.0_f32; qr_dim];
+                        let mut wkv_raw = vec![0.0_f32; hd];
+                        for lt in 0..take {
+                            let pos = start_t + lt;
+                            let ht = &h_ref[pos * hc * d..(pos + 1) * hc * d];
+                            let (ap, apo, ac) = hc_mixes(
+                                ht,
+                                hc,
+                                &lw_ref.hc_attn,
+                                cfg.hc_sinkhorn_iters,
+                                cfg.hc_eps,
+                                cfg.rms_norm_eps,
+                            );
+                            pre_chunk[lt * hc..(lt + 1) * hc].copy_from_slice(&ap);
+                            post_chunk[lt * hc..(lt + 1) * hc].copy_from_slice(&apo);
+                            comb_chunk[lt * hc * hc..(lt + 1) * hc * hc].copy_from_slice(&ac);
+
+                            hc_pre(
+                                ht,
+                                &pre_mix_ref[pos * hc..(pos + 1) * hc],
+                                hc,
+                                d,
+                                &mut norm_tmp,
+                            );
+                            let xt = &mut xin_chunk[lt * d..(lt + 1) * d];
+                            rms_norm_f32(&norm_tmp, &lw_ref.attn_norm, cfg.rms_norm_eps, xt);
+
+                            lw_ref.attn.wq_a.matvec(xt, &mut qr_raw);
+                            let qrt = &mut q_lora_chunk[lt * qr_dim..(lt + 1) * qr_dim];
+                            rms_norm_f32(&qr_raw, &lw_ref.attn.q_norm, cfg.rms_norm_eps, qrt);
+                            let qt = &mut query_chunk[lt * nh * hd..(lt + 1) * nh * hd];
+                            lw_ref.attn.wq_b.matvec(qrt, qt);
+                            for head_i in 0..nh {
+                                apply_rope_inplace(
+                                    &mut qt[head_i * hd..(head_i + 1) * hd],
+                                    inv_freq,
+                                    pos,
+                                    false,
+                                );
+                            }
+
+                            lw_ref.attn.wkv.matvec(xt, &mut wkv_raw);
+                            let kvt = &mut kv_chunk[lt * hd..(lt + 1) * hd];
+                            rms_norm_f32(&wkv_raw, &lw_ref.attn.kv_norm, cfg.rms_norm_eps, kvt);
+                            apply_rope_inplace(kvt, inv_freq, pos, false);
+                        }
+                    });
+                }
+            });
+        }
+
+        // 3. Build shared compressed KV & Indexer K when `is_kv_src`, then compute topk_idxs when `is_idx_src`.
+        if ratio > 0 {
+            if is_kv_src {
+                let comp = lw.attn.compressor.as_ref().ok_or_else(|| {
+                    anyhow::anyhow!("kv source layer {layer_id} missing compressor")
+                })?;
+                let indexer_k = if is_idx_src {
+                    lw.attn.indexer.as_ref().filter(|ix| ix.owns_k)
+                } else {
+                    None
+                };
+                self.active_compress_kv.clear();
+                self.active_index_k.clear();
+
+                let mut comp_kv_state = if ratio > 1 {
+                    vec![0.0_f32; ratio * hd]
+                } else {
+                    Vec::new()
+                };
+                let mut comp_score_state = if ratio > 1 {
+                    vec![f32::NEG_INFINITY; ratio * hd]
+                } else {
+                    Vec::new()
+                };
+
+                for t in 0..seq_len {
+                    let xt = &x_in[t * d..(t + 1) * d];
+                    let mut pre_rope_latent: Option<Vec<f32>> = None;
+                    if ratio == 1 {
+                        let mut raw = vec![0.0_f32; hd];
+                        let mut normed = vec![0.0_f32; hd];
+                        comp.wkv.matvec(xt, &mut raw);
+                        rms_norm_f32(&raw, &comp.norm, cfg.rms_norm_eps, &mut normed);
+                        pre_rope_latent = Some(normed);
+                    } else {
+                        let wgate = comp
+                            .wgate
+                            .as_ref()
+                            .ok_or_else(|| anyhow::anyhow!("r>1 compressor missing wgate"))?;
+                        let mut kv_t = vec![0.0_f32; hd];
+                        let mut sc_t = vec![0.0_f32; hd];
+                        comp.wkv.matvec(xt, &mut kv_t);
+                        wgate.matvec(xt, &mut sc_t);
+                        let c_slot = t % ratio;
+                        comp_kv_state[c_slot * hd..(c_slot + 1) * hd].copy_from_slice(&kv_t);
+                        comp_score_state[c_slot * hd..(c_slot + 1) * hd].copy_from_slice(&sc_t);
+                        if (t + 1).is_multiple_of(ratio) {
+                            let mut pooled = vec![0.0_f32; hd];
+                            for j in 0..hd {
+                                let mut m = f32::NEG_INFINITY;
+                                for s in 0..ratio {
+                                    m = m.max(comp_score_state[s * hd + j]);
+                                }
+                                let mut sum = 0.0_f32;
+                                let mut val = 0.0_f32;
+                                for s in 0..ratio {
+                                    let e = (comp_score_state[s * hd + j] - m).exp();
+                                    sum += e;
+                                    val += e * comp_kv_state[s * hd + j];
+                                }
+                                pooled[j] = val / sum;
+                            }
+                            let mut normed = vec![0.0_f32; hd];
+                            rms_norm_f32(&pooled, &comp.norm, cfg.rms_norm_eps, &mut normed);
+                            pre_rope_latent = Some(normed);
+                        }
+                    }
+
+                    if let Some(mut latent) = pre_rope_latent {
+                        if let Some(ix) = indexer_k {
+                            let idx_hd = cfg.index_head_dim;
+                            let wk = ix.wk.as_ref().expect("indexer owns wk");
+                            let kn = ix.k_norm.as_ref().expect("indexer owns k_norm");
+                            let mut k_raw = vec![0.0_f32; idx_hd];
+                            let mut k_vec = vec![0.0_f32; idx_hd];
+                            wk.matvec(&latent, &mut k_raw);
+                            rms_norm_f32(&k_raw, kn, cfg.rms_norm_eps, &mut k_vec);
+                            apply_rope_inplace(&mut k_vec, inv_freq, t + 1 - ratio, false);
+                            self.active_index_k.extend_from_slice(&k_vec);
+                        }
+                        apply_rope_inplace(&mut latent, inv_freq, t + 1 - ratio, false);
+                        self.active_compress_kv.extend_from_slice(&latent);
+                    }
+                }
+            }
+
+            if is_idx_src {
+                let indexer = lw.attn.indexer.as_ref().ok_or_else(|| {
+                    anyhow::anyhow!("index source layer {layer_id} missing indexer")
+                })?;
+                let idx_hd = cfg.index_head_dim;
+                let idx_nh = cfg.index_n_heads;
+                let w_scale = 1.0 / ((idx_hd as f32).sqrt() * (idx_nh as f32).sqrt());
+                let index_k_ref = &self.active_index_k;
+                let x_in_ref = &x_in;
+                let qr_all_ref = &q_lora_all;
+                let cands_read = &self.active_candidates;
+
+                let mut new_topks = vec![Vec::new(); seq_len];
+                let mut new_cands = if is_cand_src {
+                    vec![Vec::new(); seq_len]
+                } else {
+                    Vec::new()
+                };
+
+                std::thread::scope(|scope| {
+                    let mut tk_rem = new_topks.as_mut_slice();
+                    let mut cd_rem = new_cands.as_mut_slice();
+                    let mut t0 = 0usize;
+                    while t0 < seq_len {
+                        let take = chunk_t.min(seq_len - t0);
+                        let (tk_c, tk_n) = tk_rem.split_at_mut(take);
+                        tk_rem = tk_n;
+                        let cd_c = if is_cand_src {
+                            let (c, n) = cd_rem.split_at_mut(take);
+                            cd_rem = n;
+                            Some(c)
+                        } else {
+                            None
+                        };
+                        let start_t = t0;
+                        t0 += take;
+                        scope.spawn(move || {
+                            let mut iq = vec![0.0_f32; idx_nh * idx_hd];
+                            let mut iw = vec![0.0_f32; idx_nh];
+                            let mut cd_c = cd_c;
+                            for lt in 0..take {
+                                let pos = start_t + lt;
+                                let comp_len = (pos + 1) / ratio;
+                                if comp_len == 0 {
+                                    continue;
+                                }
+                                let qrt = &qr_all_ref[pos * qr_dim..(pos + 1) * qr_dim];
+                                let xt = &x_in_ref[pos * d..(pos + 1) * d];
+                                indexer.wq_b.matvec(qrt, &mut iq);
+                                for head_i in 0..idx_nh {
+                                    apply_rope_inplace(
+                                        &mut iq[head_i * idx_hd..(head_i + 1) * idx_hd],
+                                        inv_freq,
+                                        pos,
+                                        false,
+                                    );
+                                }
+                                indexer.weights_proj.matvec(xt, &mut iw);
+                                for w in &mut iw {
+                                    *w *= w_scale;
+                                }
+                                let mut scores = vec![0.0_f32; comp_len];
+                                for j in 0..comp_len {
+                                    let kj = &index_k_ref[j * idx_hd..(j + 1) * idx_hd];
+                                    let mut s = 0.0_f32;
+                                    for head_i in 0..idx_nh {
+                                        let qh = &iq[head_i * idx_hd..(head_i + 1) * idx_hd];
+                                        let mut dot = 0.0_f32;
+                                        for (&qv, &kv) in qh.iter().zip(kj) {
+                                            dot = qv.mul_add(kv, dot);
+                                        }
+                                        if dot > 0.0 {
+                                            s = dot.mul_add(iw[head_i], s);
+                                        }
+                                    }
+                                    scores[j] = s;
+                                }
+                                if let Some(ref mut cands_slice) = cd_c {
+                                    cands_slice[lt] = select_candidate_blocks(
+                                        &scores,
+                                        comp_len,
+                                        cfg.candidate_topk_blocks,
+                                        cfg.candidate_block_size,
+                                    );
+                                } else if uses_cands {
+                                    let cands = &cands_read[pos];
+                                    for (j, sc) in scores.iter_mut().enumerate().take(comp_len) {
+                                        if !cands.get(j).copied().unwrap_or(false) {
+                                            *sc = f32::NEG_INFINITY;
+                                        }
+                                    }
+                                }
+                                let mut ranked: Vec<(usize, f32)> = scores
+                                    .iter()
+                                    .copied()
+                                    .enumerate()
+                                    .filter(|&(_, s)| s.is_finite())
+                                    .collect();
+                                ranked.sort_by(|a, b| {
+                                    b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+                                });
+                                let keep = cfg.index_topk.min(ranked.len());
+                                let mut picks: Vec<usize> =
+                                    ranked[..keep].iter().map(|&(idx, _)| idx).collect();
+                                picks.sort_unstable();
+                                tk_c[lt] = picks;
+                            }
+                        });
+                    }
+                });
+                self.active_topk_idxs = new_topks;
+                if is_cand_src {
+                    self.active_candidates = new_cands;
+                }
+            }
+        }
+
+        // 4. Sparse attention + inverse RoPE + grouped wo_a/wo_b + hc_post (parallel over tokens).
+        let mut h_next = vec![0.0_f32; seq_len * hc * d];
+        {
+            let h_ref = &self.h;
+            let q_ref = &query_all;
+            let swa_ref = &swa_kv_all;
+            let comp_ref = &self.active_compress_kv;
+            let topk_ref = &self.active_topk_idxs;
+            let apo_ref = &attn_posts;
+            let ac_ref = &attn_combs;
+            let lw_ref = &*lw;
+
+            std::thread::scope(|scope| {
+                let mut hn_rem = h_next.as_mut_slice();
+                let mut t0 = 0usize;
+                while t0 < seq_len {
+                    let take = chunk_t.min(seq_len - t0);
+                    let (hn_c, hn_n) = hn_rem.split_at_mut(take * hc * d);
+                    hn_rem = hn_n;
+                    let start_t = t0;
+                    t0 += take;
+                    scope.spawn(move || {
+                        let mut attn_o = vec![0.0_f32; nh * hd];
+                        let mut sub_out = vec![0.0_f32; d];
+                        for lt in 0..take {
+                            let pos = start_t + lt;
+                            let win_valid = (pos + 1).min(win);
+                            let comp_picks: &[usize] = if ratio > 0 { &topk_ref[pos] } else { &[] };
+                            let mut key_slices: Vec<&[f32]> =
+                                Vec::with_capacity(win_valid + comp_picks.len());
+                            // Match Dsv41CpuEngine's exact ring-buffer slot order 0..win_valid!
+                            for s in 0..win_valid {
+                                let src_pos = if pos < win {
+                                    s
+                                } else {
+                                    // Most recent position <= pos with (p % win) == s.
+                                    let rem = pos % win;
+                                    if s <= rem {
+                                        pos - (rem - s)
+                                    } else {
+                                        pos - (win - (s - rem))
+                                    }
+                                };
+                                key_slices.push(&swa_ref[src_pos * hd..(src_pos + 1) * hd]);
+                            }
+                            for &c_idx in comp_picks {
+                                key_slices.push(&comp_ref[c_idx * hd..(c_idx + 1) * hd]);
+                            }
+                            sparse_attn_single_token(
+                                &q_ref[pos * nh * hd..(pos + 1) * nh * hd],
+                                nh,
+                                hd,
+                                &key_slices,
+                                &lw_ref.attn.attn_sink,
+                                scale,
+                                &mut attn_o,
+                            );
+                            grouped_wo_a_wo_b(
+                                &mut attn_o,
+                                nh,
+                                hd,
+                                inv_freq,
+                                pos,
+                                cfg.o_groups,
+                                cfg.o_lora_rank,
+                                &lw_ref.attn.wo_a,
+                                &lw_ref.attn.wo_b,
+                                &mut sub_out,
+                            );
+                            hc_post(
+                                &sub_out,
+                                &h_ref[pos * hc * d..(pos + 1) * hc * d],
+                                &apo_ref[pos * hc..(pos + 1) * hc],
+                                &ac_ref[pos * hc * hc..(pos + 1) * hc * hc],
+                                hc,
+                                d,
+                                &mut hn_c[lt * hc * d..(lt + 1) * hc * d],
+                            );
+                        }
+                    });
+                }
+            });
+        }
+        std::mem::swap(&mut self.h, &mut h_next);
+
+        // 5. FFN/MoE pre-norm + router detection -> optional on-the-fly MoE quantization -> parallel MoE!
+        let mut next_pre_mix = vec![0.0_f32; seq_len * hc];
+        let mut ffn_posts = vec![0.0_f32; seq_len * hc];
+        let mut ffn_combs = vec![0.0_f32; seq_len * hc * hc];
+        let mut norm_tmp = vec![0.0_f32; d];
+        for t in 0..seq_len {
+            let ht = &self.h[t * hc * d..(t + 1) * hc * d];
+            let (fp, fpo, fc) = hc_mixes(
+                ht,
+                hc,
+                &lw.hc_ffn,
+                cfg.hc_sinkhorn_iters,
+                cfg.hc_eps,
+                cfg.rms_norm_eps,
+            );
+            next_pre_mix[t * hc..(t + 1) * hc].copy_from_slice(&fp);
+            ffn_posts[t * hc..(t + 1) * hc].copy_from_slice(&fpo);
+            ffn_combs[t * hc * hc..(t + 1) * hc * hc].copy_from_slice(&fc);
+            hc_pre(ht, &attn_pres[t * hc..(t + 1) * hc], hc, d, &mut norm_tmp);
+            rms_norm_f32(
+                &norm_tmp,
+                &lw.ffn_norm,
+                cfg.rms_norm_eps,
+                &mut x_in[t * d..(t + 1) * d],
+            );
+        }
+
+        if let Some(ov) = quant_override
+            && let Some((w1_f, w3_f, w2_f, gs)) =
+                ov.layer_moe_formats(layer_id, cfg.num_hidden_layers)
+        {
+            let active_mask = detect_active_experts(cfg, lw, &x_in, seq_len);
+            lw.ffn.experts_w1 = quantize_expert_slab_on_the_fly(
+                &lw.ffn.experts_w1,
+                w1_f,
+                gs,
+                auto_quant,
+                Some(&active_mask),
+            )?;
+            lw.ffn.experts_w3 = quantize_expert_slab_on_the_fly(
+                &lw.ffn.experts_w3,
+                w3_f,
+                gs,
+                auto_quant,
+                Some(&active_mask),
+            )?;
+            lw.ffn.experts_w2 = quantize_expert_slab_on_the_fly(
+                &lw.ffn.experts_w2,
+                w2_f,
+                gs,
+                auto_quant,
+                Some(&active_mask),
+            )?;
+        }
+
+        let (_, topk_exp) = cfg.moe_counts_for_layer(layer_id);
+        {
+            let h_ref = &self.h;
+            let x_ref = &x_in;
+            let fpo_ref = &ffn_posts;
+            let fc_ref = &ffn_combs;
+            let lw_ref = &*lw;
+            std::thread::scope(|scope| {
+                let mut hn_rem = h_next.as_mut_slice();
+                let mut t0 = 0usize;
+                while t0 < seq_len {
+                    let take = chunk_t.min(seq_len - t0);
+                    let (hn_c, hn_n) = hn_rem.split_at_mut(take * hc * d);
+                    hn_rem = hn_n;
+                    let start_t = t0;
+                    t0 += take;
+                    scope.spawn(move || {
+                        let mut sub_out = vec![0.0_f32; d];
+                        for lt in 0..take {
+                            let pos = start_t + lt;
+                            moe_forward_token(
+                                &x_ref[pos * d..(pos + 1) * d],
+                                &lw_ref.ffn,
+                                topk_exp,
+                                cfg.scoring_func,
+                                cfg.gate_temp,
+                                cfg.norm_topk_prob,
+                                cfg.routed_scaling_factor,
+                                cfg.swiglu_limit,
+                                &mut sub_out,
+                            );
+                            hc_post(
+                                &sub_out,
+                                &h_ref[pos * hc * d..(pos + 1) * hc * d],
+                                &fpo_ref[pos * hc..(pos + 1) * hc],
+                                &fc_ref[pos * hc * hc..(pos + 1) * hc * hc],
+                                hc,
+                                d,
+                                &mut hn_c[lt * hc * d..(lt + 1) * hc * d],
+                            );
+                        }
+                    });
+                }
+            });
+        }
+        std::mem::swap(&mut self.h, &mut h_next);
+        self.pre_mix = next_pre_mix;
+        Ok(())
+    }
+
+    fn finish_logits(
+        &self,
+        cfg: &Dsv41Config,
+        norm_w: &[f32],
+        head_w: &Dsv41LinearWeight,
+    ) -> Vec<f32> {
+        let seq_len = self.seq_len;
+        let d = cfg.hidden_size;
+        let hc = cfg.hc_mult;
+        let vocab = cfg.vocab_size;
+        let mut logits = vec![0.0_f32; seq_len * vocab];
+
+        let n_threads = std::thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .min(seq_len.max(1));
+        let chunk_t = seq_len.div_ceil(n_threads);
+        let h_ref = &self.h;
+        let pm_ref = &self.pre_mix;
+
+        std::thread::scope(|scope| {
+            let mut l_rem = logits.as_mut_slice();
+            let mut t0 = 0usize;
+            while t0 < seq_len {
+                let take = chunk_t.min(seq_len - t0);
+                let (l_c, l_n) = l_rem.split_at_mut(take * vocab);
+                l_rem = l_n;
+                let start_t = t0;
+                t0 += take;
+                scope.spawn(move || {
+                    let mut collapsed = vec![0.0_f32; d];
+                    let mut normed = vec![0.0_f32; d];
+                    for lt in 0..take {
+                        let pos = start_t + lt;
+                        hc_pre(
+                            &h_ref[pos * hc * d..(pos + 1) * hc * d],
+                            &pm_ref[pos * hc..(pos + 1) * hc],
+                            hc,
+                            d,
+                            &mut collapsed,
+                        );
+                        rms_norm_f32(&collapsed, norm_w, cfg.rms_norm_eps, &mut normed);
+                        head_w.matvec(&normed, &mut l_c[lt * vocab..(lt + 1) * vocab]);
+                    }
+                });
+            }
+        });
+        logits
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public Streaming Evaluator API
+// ---------------------------------------------------------------------------
+
+/// Configuration for [`eval_dsv41_streaming_cpu`].
+#[derive(Debug, Clone)]
+pub struct Dsv41StreamingEvalConfig {
+    /// Raw NVFP4 or packed DeepSeek-V4.1 checkpoint directory.
+    pub model_dir: PathBuf,
+    /// Optional on-the-fly quantization override (`None` = exact checkpoint reference).
+    pub quant_override: Option<Dsv41EvalQuantOverride>,
+    /// Optional compact reference logits file (`~1 MB` for 512 tokens):
+    /// - When `quant_override.is_none()`: writes reference logits to this path.
+    /// - When `quant_override.is_some()`: reads reference logits from this path to compute exact
+    ///   `KL(P_ref || P_quant)`, `ΔPPL`, `Top-1 %`, and `Top-5 %`.
+    pub ref_logits_path: Option<PathBuf>,
+    /// LRU byte budget for disk-offloaded Engram tables (default `64 MiB`).
+    pub engram_cache_bytes: usize,
+    /// Whether to use CUDA GPU AbsVQ quantizer on Linux/Windows when available (default `true`).
+    pub use_gpu_quant: bool,
+    /// Emit per-layer timing/progress logs to stderr.
+    pub verbose: bool,
+}
+
+impl Dsv41StreamingEvalConfig {
+    /// Creates a streaming evaluation config for `model_dir` with sensible defaults.
+    #[must_use]
+    pub fn new(model_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            model_dir: model_dir.into(),
+            quant_override: None,
+            ref_logits_path: None,
+            engram_cache_bytes: 64 * 1024 * 1024,
+            use_gpu_quant: true,
+            verbose: true,
+        }
+    }
+}
+
+/// Complete Perplexity, KL-Divergence, agreement, and footprint report for one evaluation run.
+#[derive(Debug, Clone)]
+pub struct Dsv41StreamingEvalReport {
+    pub label: String,
+    pub num_tokens: usize,
+    pub num_scored_positions: usize,
+    pub mean_nll: f64,
+    pub ppl: f64,
+    pub ref_ppl: Option<f64>,
+    pub delta_ppl: Option<f64>,
+    pub mean_kl: Option<f64>,
+    pub max_kl: Option<f64>,
+    pub top1_agree_pct: Option<f64>,
+    pub top5_agree_pct: Option<f64>,
+    pub size_estimate: Dsv41SizeEstimate,
+    pub elapsed_secs: f64,
+}
+
+/// Evaluates Perplexity & KL-Divergence on a disk DeepSeek-V4.1 checkpoint by streaming **1 layer
+/// at a time** (`< 15 GiB` peak RAM, zero extra disk writes for quantized recipes).
+#[expect(
+    clippy::too_many_lines,
+    reason = "orchestrates header-only index, embed, 1-layer-at-a-time streaming with OS page cache eviction, LM head, and ref-logits save/compare"
+)]
+pub fn eval_dsv41_streaming_cpu(
+    eval_cfg: &Dsv41StreamingEvalConfig,
+    tokens: &[u32],
+) -> Result<Dsv41StreamingEvalReport> {
+    let t0 = Instant::now();
+    ensure!(
+        tokens.len() >= 2,
+        "streaming eval requires at least 2 tokens (got {})",
+        tokens.len()
+    );
+
+    let cfg = Dsv41Config::from_dir(&eval_cfg.model_dir)?;
+    let manifest = Dsv41QuantManifest::load_optional(&eval_cfg.model_dir)?;
+    let mut reader = SafetensorsShardIndex::open(&eval_cfg.model_dir)?;
+
+    let engram_layers = cfg.engram_layer_ids.clone();
+    let engram_store = if engram_layers.is_empty() {
+        None
+    } else {
+        Some(Arc::new(EngramDiskStore::open_from_dir(
+            &eval_cfg.model_dir,
+            &engram_layers,
+            eval_cfg.engram_cache_bytes,
+        )?))
+    };
+    let engram_token_map = if engram_layers.is_empty() {
+        None
+    } else {
+        Some(load_or_build_compressed_token_map(&eval_cfg.model_dir)?)
+    };
+
+    // Load `embed` once, embed prompt, drop `embed` immediately.
+    let mut runner = {
+        let embed = reader.load_linear("embed")?;
+        StreamingDsv41Runner::new(&cfg, &embed, tokens, engram_token_map.as_ref())?
+    };
+
+    let auto_quant =
+        AutoAbsVqQuantizer::new(eval_cfg.use_gpu_quant && eval_cfg.quant_override.is_some());
+
+    // Stream 1 layer at a time (`l = 0..num_hidden_layers`), dropping each layer immediately.
+    for l in 0..cfg.num_hidden_layers {
+        let lt0 = Instant::now();
+        let mut lw = reader.load_single_layer(
+            l,
+            &cfg,
+            manifest.as_ref(),
+            engram_store.as_ref(),
+            &engram_layers,
+        )?;
+        runner.run_layer(&cfg, &mut lw, eval_cfg.quant_override.as_ref(), &auto_quant)?;
+        drop(lw);
+
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        {
+            let keep = reader.shard_paths_needed_after(l + 1, cfg.num_hidden_layers, true);
+            reader.evict_shard_files_not_in(&keep);
+        }
+
+        if eval_cfg.verbose {
+            eprintln!(
+                "[eval-dsv41] layer {}/{} done in {:.2}s (elapsed {:.1}s)",
+                l + 1,
+                cfg.num_hidden_layers,
+                lt0.elapsed().as_secs_f64(),
+                t0.elapsed().as_secs_f64()
+            );
+        }
+    }
+
+    // Load final norm + head once at the end.
+    let norm_w = reader.load_f32_vec("norm.weight")?;
+    let head_w = reader.load_linear("head")?;
+    let full_logits = runner.finish_logits(&cfg, &norm_w, &head_w);
+
+    let size_estimate =
+        estimate_dsv41_size(&cfg, eval_cfg.quant_override.as_ref(), manifest.as_ref());
+    let label = eval_cfg
+        .quant_override
+        .as_ref()
+        .map_or_else(|| "reference".to_owned(), Dsv41EvalQuantOverride::label);
+
+    let (mean_nll, ppl, ref_ppl, delta_ppl, mean_kl, max_kl, top1_agree_pct, top5_agree_pct) =
+        if eval_cfg.quant_override.is_none() {
+            let ref_obj = Dsv41RefLogits::from_full_logits(
+                tokens,
+                &full_logits,
+                cfg.vocab_size,
+                DEFAULT_REF_TOP_K,
+            )?;
+            if let Some(ref p) = eval_cfg.ref_logits_path {
+                ref_obj.save(p)?;
+            }
+            (
+                ref_obj.mean_nll,
+                ref_obj.ppl,
+                Some(ref_obj.ppl),
+                Some(0.0),
+                Some(0.0),
+                Some(0.0),
+                Some(100.0),
+                Some(100.0),
+            )
+        } else if let Some(ref p) = eval_cfg.ref_logits_path
+            && p.is_file()
+        {
+            let ref_obj = Dsv41RefLogits::load(p)?;
+            ensure!(
+                ref_obj.tokens == tokens,
+                "token sequence mismatch between current run (len {}) and ref logits {} (len {})",
+                tokens.len(),
+                p.display(),
+                ref_obj.tokens.len()
+            );
+            let m = compare_logits_against_ref(&ref_obj, &full_logits)?;
+            (
+                m.mean_nll,
+                m.ppl,
+                Some(m.ref_ppl),
+                Some(m.delta_ppl),
+                Some(m.mean_kl),
+                Some(m.max_kl),
+                Some(m.top1_agree_pct),
+                Some(m.top5_agree_pct),
+            )
+        } else {
+            let obj = Dsv41RefLogits::from_full_logits(
+                tokens,
+                &full_logits,
+                cfg.vocab_size,
+                DEFAULT_REF_TOP_K,
+            )?;
+            (obj.mean_nll, obj.ppl, None, None, None, None, None, None)
+        };
+
+    Ok(Dsv41StreamingEvalReport {
+        label,
+        num_tokens: tokens.len(),
+        num_scored_positions: tokens.len() - 1,
+        mean_nll,
+        ppl,
+        ref_ppl,
+        delta_ppl,
+        mean_kl,
+        max_kl,
+        top1_agree_pct,
+        top5_agree_pct,
+        size_estimate,
+        elapsed_secs: t0.elapsed().as_secs_f64(),
+    })
+}
+
+/// Evaluates an in-memory [`Dsv41ModelWeights`] by streaming 1 layer at a time (cloning and
+/// immediately dropping 1 layer per iteration), returning both the [`Dsv41StreamingEvalReport`]
+/// and the full `[seq_len * vocab_size]` FP32 logits.
+pub fn eval_dsv41_streaming_weights(
+    model: &Dsv41ModelWeights,
+    tokens: &[u32],
+    quant_override: Option<&Dsv41EvalQuantOverride>,
+    ref_logits: Option<&Dsv41RefLogits>,
+) -> Result<(Dsv41StreamingEvalReport, Vec<f32>)> {
+    let t0 = Instant::now();
+    let cfg = &model.config;
+    ensure!(
+        model.stage_start == 0 && model.stage_end == cfg.num_hidden_layers,
+        "eval_dsv41_streaming_weights requires full model layers 0..{}",
+        cfg.num_hidden_layers
+    );
+    let embed = model
+        .embed
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("model missing embed"))?;
+    let norm_w = model
+        .norm
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("model missing final norm"))?;
+    let head_w = model
+        .head
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("model missing head"))?;
+
+    let mut runner =
+        StreamingDsv41Runner::new(cfg, embed, tokens, model.engram_token_map.as_ref())?;
+    let auto_quant = AutoAbsVqQuantizer::new(false);
+
+    for layer in model.layers.iter().take(cfg.num_hidden_layers) {
+        let mut lw = layer.clone();
+        runner.run_layer(cfg, &mut lw, quant_override, &auto_quant)?;
+        drop(lw);
+    }
+
+    let full_logits = runner.finish_logits(cfg, norm_w, head_w);
+    let size_estimate = estimate_dsv41_size(cfg, quant_override, None);
+    let label =
+        quant_override.map_or_else(|| "reference".to_owned(), Dsv41EvalQuantOverride::label);
+
+    let (mean_nll, ppl, ref_ppl, delta_ppl, mean_kl, max_kl, top1_agree_pct, top5_agree_pct) =
+        if let Some(ref_obj) = ref_logits {
+            let m = compare_logits_against_ref(ref_obj, &full_logits)?;
+            (
+                m.mean_nll,
+                m.ppl,
+                Some(m.ref_ppl),
+                Some(m.delta_ppl),
+                Some(m.mean_kl),
+                Some(m.max_kl),
+                Some(m.top1_agree_pct),
+                Some(m.top5_agree_pct),
+            )
+        } else {
+            let obj = Dsv41RefLogits::from_full_logits(
+                tokens,
+                &full_logits,
+                cfg.vocab_size,
+                DEFAULT_REF_TOP_K,
+            )?;
+            (
+                obj.mean_nll,
+                obj.ppl,
+                Some(obj.ppl),
+                Some(0.0),
+                Some(0.0),
+                Some(0.0),
+                Some(100.0),
+                Some(100.0),
+            )
+        };
+
+    Ok((
+        Dsv41StreamingEvalReport {
+            label,
+            num_tokens: tokens.len(),
+            num_scored_positions: tokens.len() - 1,
+            mean_nll,
+            ppl,
+            ref_ppl,
+            delta_ppl,
+            mean_kl,
+            max_kl,
+            top1_agree_pct,
+            top5_agree_pct,
+            size_estimate,
+            elapsed_secs: t0.elapsed().as_secs_f64(),
+        },
+        full_logits,
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Drafter Quantization Evaluator (DFly-2 & DSpark)
+// ---------------------------------------------------------------------------
+
+/// DFly-2 quantization variants supported by [`eval_dfly2_quant_in_memory`] and
+/// [`eval_dfly2_quant_dirs`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dfly2QuantEvalVariant {
+    /// Dense BF16 linears -> FP8-B32 UE8M0 (`pack_dfly2_dir(..., false)`).
+    Fp8DenseOnly,
+    /// Dense BF16 linears -> FP8-B32 UE8M0 AND routed experts -> `AbsVq4d256` (`pack_dfly2_dir(..., true)`).
+    Fp8DenseAndAbsVq4d256Experts,
+    /// Routed experts -> `AbsVq4d256` only (dense BF16 untouched).
+    AbsVq4d256ExpertsOnly,
+}
+
+impl Dfly2QuantEvalVariant {
+    /// Parses a CLI `--drafter-variant` string for DFly-2.
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "fp8" | "fp8-dense" => Ok(Self::Fp8DenseOnly),
+            "fp8-absvq" | "fp8-dense-absvq" => Ok(Self::Fp8DenseAndAbsVq4d256Experts),
+            "absvq" | "absvq-experts" => Ok(Self::AbsVq4d256ExpertsOnly),
+            other => bail!(
+                "unknown DFly-2 quant variant `{other}`; expected one of: fp8, fp8-absvq, absvq"
+            ),
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Fp8DenseOnly => "dfly2-fp8-b32-dense",
+            Self::Fp8DenseAndAbsVq4d256Experts => "dfly2-fp8-b32+absvq4d256",
+            Self::AbsVq4d256ExpertsOnly => "dfly2-absvq4d256-experts",
+        }
+    }
+}
+
+/// DSpark (`mtp.0..2`) quantization variants supported by [`eval_dspark_quant_in_memory`] and
+/// [`eval_dspark_quant_from_dir`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DSparkQuantEvalVariant {
+    /// Quantize `mtp.{m}.ffn.experts.{w1,w2,w3}` -> `AbsVq4d256` (g256).
+    AbsVq4d256Experts,
+    /// Quantize `markov_head.{embed,head}` -> per-row symmetric INT8.
+    Int8MarkovHead,
+    /// Both `AbsVq4d256` experts AND INT8 `markov_head`.
+    AbsVq4d256ExpertsAndInt8MarkovHead,
+}
+
+impl DSparkQuantEvalVariant {
+    /// Parses a CLI `--drafter-variant` string for DSpark.
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "absvq" | "absvq-experts" => Ok(Self::AbsVq4d256Experts),
+            "int8-markov" | "markov-int8" => Ok(Self::Int8MarkovHead),
+            "absvq-int8-markov" | "both" => Ok(Self::AbsVq4d256ExpertsAndInt8MarkovHead),
+            other => bail!(
+                "unknown DSpark quant variant `{other}`; expected one of: \
+                 absvq, int8-markov, absvq-int8-markov"
+            ),
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AbsVq4d256Experts => "dspark-absvq4d256-experts",
+            Self::Int8MarkovHead => "dspark-int8-markov-head",
+            Self::AbsVq4d256ExpertsAndInt8MarkovHead => "dspark-absvq4d256+int8-markov",
+        }
+    }
+}
+
+/// One evaluation probe for DFly-2 draft-logit parity.
+#[derive(Debug, Clone)]
+pub struct Dfly2EvalProbe {
+    pub anchor_tok: u32,
+    pub anchor_pos: usize,
+    pub target_last_hidden: Vec<f32>,
+    pub target_contexts: Vec<Dfly2TargetLayerContext>,
+}
+
+/// One evaluation probe for DSpark draft-logit parity.
+#[derive(Debug, Clone)]
+pub struct DSparkEvalProbe {
+    pub anchor_tok: u32,
+    pub last_pos: usize,
+    pub anchor_main_hidden: Vec<f32>,
+}
+
+/// Exact KL-Divergence and draft-token agreement report for DFly-2 or DSpark quantization.
+#[derive(Debug, Clone)]
+pub struct DrafterQuantEvalReport {
+    pub drafter_name: String,
+    pub variant_label: String,
+    pub num_rounds: usize,
+    pub num_slots: usize,
+    pub mean_kl: f64,
+    pub max_kl: f64,
+    pub per_slot_mean_kl: Vec<f64>,
+    pub top1_agree_pct: f64,
+    pub top5_agree_pct: f64,
+    pub per_slot_top1_agree_pct: Vec<f64>,
+    pub bytes_before: u64,
+    pub bytes_after: u64,
+    pub size_reduction_pct: f64,
+}
+
+fn linear_weight_bytes(lin: &Dsv41LinearWeight) -> u64 {
+    match lin {
+        Dsv41LinearWeight::Bf16 { data, .. } => (data.len() as u64) * 2,
+        Dsv41LinearWeight::Fp32 { data, .. } => (data.len() as u64) * 4,
+        Dsv41LinearWeight::Fp8B32Ue8m0 { weight, scale, .. } => (weight.len() + scale.len()) as u64,
+    }
+}
+
+fn expert_weight_bytes(w: &Dsv41ExpertWeight) -> u64 {
+    match w {
+        Dsv41ExpertWeight::Bf16 { data, .. } => (data.len() as u64) * 2,
+        Dsv41ExpertWeight::Nvfp4 {
+            weight,
+            weight_scale,
+            weight_scale_2,
+            ..
+        } => (weight.len() + weight_scale.len() + weight_scale_2.len() * 4) as u64,
+        Dsv41ExpertWeight::Mxfp4 { weight, scale, .. } => (weight.len() + scale.len()) as u64,
+        Dsv41ExpertWeight::AbsVq4d256 { codes, scales, .. }
+        | Dsv41ExpertWeight::AbsVq4096 { codes, scales, .. } => {
+            (codes.len() + scales.len() * 2) as u64
+        }
+    }
+}
+
+fn quantize_linear_bf16_to_fp8_if_qualifies(
+    lin: &Dsv41LinearWeight,
+    min_numel: usize,
+) -> Result<Dsv41LinearWeight> {
+    let Dsv41LinearWeight::Bf16 {
+        data,
+        out_dim,
+        in_dim,
+    } = lin
+    else {
+        return Ok(lin.clone());
+    };
+    if !in_dim.is_multiple_of(32) || out_dim.saturating_mul(*in_dim) < min_numel {
+        return Ok(lin.clone());
+    }
+    let bytes: Vec<u8> = data.iter().flat_map(|b| b.to_le_bytes()).collect();
+    let (q, s, _) = quantize_bf16_to_fp8_b32_ue8m0(&bytes, *out_dim, *in_dim)?;
+    Ok(Dsv41LinearWeight::Fp8B32Ue8m0 {
+        weight: q,
+        scale: s,
+        out_dim: *out_dim,
+        in_dim: *in_dim,
+    })
+}
+
+fn dfly2_weights_bytes(w: &Dfly2Weights) -> u64 {
+    let mut total = 0u64;
+    if let Some(ref mf) = w.mtp_fusion {
+        total += linear_weight_bytes(&mf.eh_proj);
+    }
+    for l in &w.layers {
+        total += linear_weight_bytes(&l.attn.wq_a)
+            + linear_weight_bytes(&l.attn.wq_b)
+            + linear_weight_bytes(&l.attn.wkv)
+            + linear_weight_bytes(&l.attn.wo_a)
+            + linear_weight_bytes(&l.attn.wo_b)
+            + linear_weight_bytes(&l.ffn.gate_weight)
+            + linear_weight_bytes(&l.ffn.shared_w1)
+            + linear_weight_bytes(&l.ffn.shared_w2)
+            + linear_weight_bytes(&l.ffn.shared_w3)
+            + expert_weight_bytes(&l.ffn.experts_w1)
+            + expert_weight_bytes(&l.ffn.experts_w2)
+            + expert_weight_bytes(&l.ffn.experts_w3);
+    }
+    if let Some(ref hc) = w.hidden_correction {
+        total += linear_weight_bytes(&hc.gate_proj)
+            + linear_weight_bytes(&hc.up_proj)
+            + linear_weight_bytes(&hc.down_proj);
+        if let Some(ref a) = hc.attention {
+            total += linear_weight_bytes(&a.q_in)
+                + linear_weight_bytes(&a.wq_b)
+                + linear_weight_bytes(&a.wo_a)
+                + linear_weight_bytes(&a.wo_b);
+            if let Some(ref kv) = a.kv_in {
+                total += linear_weight_bytes(kv);
+            }
+            if let Some(ref bg) = a.block_gate {
+                total += linear_weight_bytes(bg);
+            }
+        }
+    }
+    total
+}
+
+/// Applies `variant` in-memory to a cloned [`Dfly2Weights`].
+pub fn quantize_dfly2_weights_in_memory(
+    src: &Dfly2Weights,
+    variant: Dfly2QuantEvalVariant,
+    min_fp8_numel: usize,
+) -> Result<Dfly2Weights> {
+    let mut dst = src.clone();
+    let do_fp8 = matches!(
+        variant,
+        Dfly2QuantEvalVariant::Fp8DenseOnly | Dfly2QuantEvalVariant::Fp8DenseAndAbsVq4d256Experts
+    );
+    let do_absvq = matches!(
+        variant,
+        Dfly2QuantEvalVariant::Fp8DenseAndAbsVq4d256Experts
+            | Dfly2QuantEvalVariant::AbsVq4d256ExpertsOnly
+    );
+    let auto_quant = AutoAbsVqQuantizer::new(false);
+
+    if do_fp8 {
+        if let Some(ref mut mf) = dst.mtp_fusion {
+            mf.eh_proj = quantize_linear_bf16_to_fp8_if_qualifies(&mf.eh_proj, min_fp8_numel)?;
+        }
+        if let Some(ref mut hc) = dst.hidden_correction {
+            hc.gate_proj = quantize_linear_bf16_to_fp8_if_qualifies(&hc.gate_proj, min_fp8_numel)?;
+            hc.up_proj = quantize_linear_bf16_to_fp8_if_qualifies(&hc.up_proj, min_fp8_numel)?;
+            hc.down_proj = quantize_linear_bf16_to_fp8_if_qualifies(&hc.down_proj, min_fp8_numel)?;
+            if let Some(ref mut a) = hc.attention {
+                a.q_in = quantize_linear_bf16_to_fp8_if_qualifies(&a.q_in, min_fp8_numel)?;
+                a.wq_b = quantize_linear_bf16_to_fp8_if_qualifies(&a.wq_b, min_fp8_numel)?;
+                a.wo_a = quantize_linear_bf16_to_fp8_if_qualifies(&a.wo_a, min_fp8_numel)?;
+                a.wo_b = quantize_linear_bf16_to_fp8_if_qualifies(&a.wo_b, min_fp8_numel)?;
+                if let Some(ref mut kv) = a.kv_in {
+                    *kv = quantize_linear_bf16_to_fp8_if_qualifies(kv, min_fp8_numel)?;
+                }
+                if let Some(ref mut bg) = a.block_gate {
+                    *bg = quantize_linear_bf16_to_fp8_if_qualifies(bg, min_fp8_numel)?;
+                }
+            }
+        }
+    }
+
+    for l in &mut dst.layers {
+        if do_fp8 {
+            l.attn.wq_a = quantize_linear_bf16_to_fp8_if_qualifies(&l.attn.wq_a, min_fp8_numel)?;
+            l.attn.wq_b = quantize_linear_bf16_to_fp8_if_qualifies(&l.attn.wq_b, min_fp8_numel)?;
+            l.attn.wkv = quantize_linear_bf16_to_fp8_if_qualifies(&l.attn.wkv, min_fp8_numel)?;
+            l.attn.wo_a = quantize_linear_bf16_to_fp8_if_qualifies(&l.attn.wo_a, min_fp8_numel)?;
+            l.attn.wo_b = quantize_linear_bf16_to_fp8_if_qualifies(&l.attn.wo_b, min_fp8_numel)?;
+            l.ffn.shared_w1 =
+                quantize_linear_bf16_to_fp8_if_qualifies(&l.ffn.shared_w1, min_fp8_numel)?;
+            l.ffn.shared_w2 =
+                quantize_linear_bf16_to_fp8_if_qualifies(&l.ffn.shared_w2, min_fp8_numel)?;
+            l.ffn.shared_w3 =
+                quantize_linear_bf16_to_fp8_if_qualifies(&l.ffn.shared_w3, min_fp8_numel)?;
+        }
+        if do_absvq {
+            l.ffn.experts_w1 = quantize_expert_slab_on_the_fly(
+                &l.ffn.experts_w1,
+                MoeMatrixFormat::AbsVq4d256,
+                8,
+                &auto_quant,
+                None,
+            )?;
+            l.ffn.experts_w2 = quantize_expert_slab_on_the_fly(
+                &l.ffn.experts_w2,
+                MoeMatrixFormat::AbsVq4d256,
+                8,
+                &auto_quant,
+                None,
+            )?;
+            l.ffn.experts_w3 = quantize_expert_slab_on_the_fly(
+                &l.ffn.experts_w3,
+                MoeMatrixFormat::AbsVq4d256,
+                8,
+                &auto_quant,
+                None,
+            )?;
+        }
+    }
+    Ok(dst)
+}
+
+/// Evaluates DFly-2 quantization (`KL(P_ref_draft || P_quant_draft)` and `Top-1 / Top-5` draft
+/// token agreement) in memory against `ref_dfly2` across `probes`.
+pub fn eval_dfly2_quant_in_memory(
+    target_weights: Arc<Dsv41ModelWeights>,
+    ref_dfly2: &Dfly2Weights,
+    quant_dfly2_override: Option<Dfly2Weights>,
+    variant: Dfly2QuantEvalVariant,
+    probes: &[Dfly2EvalProbe],
+    min_fp8_numel: usize,
+) -> Result<DrafterQuantEvalReport> {
+    ensure!(!probes.is_empty(), "probes must be non-empty");
+    let bytes_before = dfly2_weights_bytes(ref_dfly2);
+    let quant_dfly2 = match quant_dfly2_override {
+        Some(w) => w,
+        None => quantize_dfly2_weights_in_memory(ref_dfly2, variant, min_fp8_numel)?,
+    };
+    let bytes_after = dfly2_weights_bytes(&quant_dfly2);
+
+    let ref_drafter = Dfly2Drafter::new(Arc::clone(&target_weights), ref_dfly2.clone())?;
+    let quant_drafter = Dfly2Drafter::new(target_weights, quant_dfly2)?;
+    let n_slots = ref_drafter.config().block_size - 1;
+
+    let mut per_slot_kl_sum = vec![0.0_f64; n_slots];
+    let mut per_slot_top1_hits = vec![0usize; n_slots];
+    let mut total_kl = 0.0_f64;
+    let mut max_kl = 0.0_f64;
+    let mut total_top1 = 0usize;
+    let mut total_top5 = 0usize;
+    let mut total_preds = 0usize;
+
+    for probe in probes {
+        let mut rng_r = 0u64;
+        let mut rng_q = 0u64;
+        let out_r = ref_drafter.draft_block(
+            probe.anchor_tok,
+            &probe.target_last_hidden,
+            &probe.target_contexts,
+            probe.anchor_pos,
+            0.0,
+            &mut rng_r,
+        )?;
+        let out_q = quant_drafter.draft_block(
+            probe.anchor_tok,
+            &probe.target_last_hidden,
+            &probe.target_contexts,
+            probe.anchor_pos,
+            0.0,
+            &mut rng_q,
+        )?;
+        for s in 0..n_slots {
+            let (kl, t1, t5) = exact_kl_and_top_hits(&out_r.logits[s], &out_q.logits[s])?;
+            per_slot_kl_sum[s] += kl;
+            if t1 {
+                per_slot_top1_hits[s] += 1;
+                total_top1 += 1;
+            }
+            if t5 {
+                total_top5 += 1;
+            }
+            total_kl += kl;
+            max_kl = max_kl.max(kl);
+            total_preds += 1;
+        }
+    }
+
+    let rounds_f = probes.len() as f64;
+    let preds_f = total_preds as f64;
+    let size_reduction_pct = if bytes_before > 0 {
+        100.0 * (1.0 - (bytes_after as f64) / (bytes_before as f64))
+    } else {
+        0.0
+    };
+    Ok(DrafterQuantEvalReport {
+        drafter_name: "DFly-2".to_owned(),
+        variant_label: variant.as_str().to_owned(),
+        num_rounds: probes.len(),
+        num_slots: n_slots,
+        mean_kl: total_kl / preds_f,
+        max_kl,
+        per_slot_mean_kl: per_slot_kl_sum.into_iter().map(|v| v / rounds_f).collect(),
+        top1_agree_pct: 100.0 * (total_top1 as f64) / preds_f,
+        top5_agree_pct: 100.0 * (total_top5 as f64) / preds_f,
+        per_slot_top1_agree_pct: per_slot_top1_hits
+            .into_iter()
+            .map(|h| 100.0 * (h as f64) / rounds_f)
+            .collect(),
+        bytes_before,
+        bytes_after,
+        size_reduction_pct,
+    })
+}
+
+/// Evaluates DFly-2 quantization directly from disk directories (`target_dir` supplies ONLY
+/// `embed` + `head`, `< 1.5 GiB` RAM, zero backbone layers loaded!).
+///
+/// If `quant_dfly2_dir` is `Some(dir)`, compares `ref_dfly2_dir` against the pre-packed
+/// `pack_dfly2_dir` directory; otherwise quantizes `ref_dfly2_dir` on-the-fly with `variant`.
+pub fn eval_dfly2_quant_dirs(
+    target_dir: &Path,
+    ref_dfly2_dir: &Path,
+    quant_dfly2_dir: Option<&Path>,
+    variant: Dfly2QuantEvalVariant,
+    tokens: &[u32],
+) -> Result<DrafterQuantEvalReport> {
+    let target_cfg = Dsv41Config::from_dir(target_dir)?;
+    let mut reader = SafetensorsShardIndex::open(target_dir)?;
+    let embed = reader.load_linear("embed")?;
+    let head = reader.load_linear("head")?;
+    let target_stub = Arc::new(Dsv41ModelWeights {
+        config: target_cfg.clone(),
+        stage_start: 0,
+        stage_end: 0,
+        embed: Some(embed),
+        layers: Vec::new(),
+        norm: None,
+        head: Some(head),
+        mtp: Vec::new(),
+        engram_token_map: None,
+    });
+
+    let ref_dfly2 = Dfly2Weights::load_dir(ref_dfly2_dir)?;
+    let quant_override = quant_dfly2_dir.map(Dfly2Weights::load_dir).transpose()?;
+
+    // Build deterministic realistic target hidden/KV probes from `tokens` + `embed`.
+    let n_probes = tokens.len().clamp(1, 8);
+    let d = ref_dfly2.config.hidden_size;
+    let hd = ref_dfly2.config.head_dim;
+    let n_layers = ref_dfly2.layers.len();
+    let mut probes = Vec::with_capacity(n_probes);
+    let emb_ref = target_stub.embed.as_ref().expect("embed present");
+
+    for (p_idx, &tok) in tokens.iter().take(n_probes).enumerate() {
+        let mut hidden = vec![0.0_f32; d];
+        emb_ref.embed_row(tok as usize, &mut hidden)?;
+        let n_keys = (p_idx + 4).min(16);
+        let mut contexts = Vec::with_capacity(n_layers);
+        for l in 0..n_layers {
+            let mut keys = vec![0.0_f32; n_keys * hd];
+            for k in 0..n_keys {
+                let src_tok = tokens[(p_idx + k) % tokens.len()];
+                let mut row = vec![0.0_f32; d];
+                emb_ref.embed_row(src_tok as usize, &mut row)?;
+                let phase = ((l + 1) as f32) * 0.17;
+                for j in 0..hd {
+                    keys[k * hd + j] = row[(j * 7 + l * 13) % d] * (1.0 + phase);
+                }
+            }
+            contexts.push(Dfly2TargetLayerContext {
+                keys,
+                num_keys: n_keys,
+                head_dim: hd,
+            });
+        }
+        probes.push(Dfly2EvalProbe {
+            anchor_tok: tok,
+            anchor_pos: p_idx + 1,
+            target_last_hidden: hidden,
+            target_contexts: contexts,
+        });
+    }
+
+    eval_dfly2_quant_in_memory(
+        target_stub,
+        &ref_dfly2,
+        quant_override,
+        variant,
+        &probes,
+        DFLY2_DEFAULT_FP8_MIN_NUMEL,
+    )
+}
+
+fn dspark_mtp_bytes(model: &Dsv41ModelWeights) -> u64 {
+    let mut total = 0u64;
+    for m in &model.mtp {
+        if let Some(ref mp) = m.main_proj {
+            total += linear_weight_bytes(mp);
+        }
+        total += linear_weight_bytes(&m.attn.wq_a)
+            + linear_weight_bytes(&m.attn.wq_b)
+            + linear_weight_bytes(&m.attn.wkv)
+            + linear_weight_bytes(&m.attn.wo_a)
+            + linear_weight_bytes(&m.attn.wo_b)
+            + linear_weight_bytes(&m.ffn.gate_weight)
+            + linear_weight_bytes(&m.ffn.shared_w1)
+            + linear_weight_bytes(&m.ffn.shared_w2)
+            + linear_weight_bytes(&m.ffn.shared_w3)
+            + expert_weight_bytes(&m.ffn.experts_w1)
+            + expert_weight_bytes(&m.ffn.experts_w2)
+            + expert_weight_bytes(&m.ffn.experts_w3);
+        if let Some(ref mh) = m.markov_head {
+            total += linear_weight_bytes(&mh.embed) + linear_weight_bytes(&mh.head);
+        }
+    }
+    total
+}
+
+/// Evaluates DSpark (`mtp.0..2`) quantization (`AbsVq4d256` experts and/or INT8 `markov_head`)
+/// in memory, returning exact `KL(P_ref_draft || P_quant_draft)` and `Top-1 / Top-5` agreement.
+#[expect(
+    clippy::too_many_lines,
+    reason = "quantizes MTP experts/markov_head, runs reference and quantized DSparkDrafter across probes, and aggregates exact per-slot KL & Top-1/Top-5"
+)]
+pub fn eval_dspark_quant_in_memory(
+    ref_weights: &Arc<Dsv41ModelWeights>,
+    variant: DSparkQuantEvalVariant,
+    probes: &[DSparkEvalProbe],
+) -> Result<DrafterQuantEvalReport> {
+    ensure!(!probes.is_empty(), "probes must be non-empty");
+    let bytes_before = dspark_mtp_bytes(ref_weights);
+
+    let do_absvq = matches!(
+        variant,
+        DSparkQuantEvalVariant::AbsVq4d256Experts
+            | DSparkQuantEvalVariant::AbsVq4d256ExpertsAndInt8MarkovHead
+    );
+    let do_int8_markov = matches!(
+        variant,
+        DSparkQuantEvalVariant::Int8MarkovHead
+            | DSparkQuantEvalVariant::AbsVq4d256ExpertsAndInt8MarkovHead
+    );
+
+    let mut q_weights = (**ref_weights).clone();
+    let auto_quant = AutoAbsVqQuantizer::new(false);
+    let mut markov_saved_bytes = 0u64;
+
+    for mtp_layer in &mut q_weights.mtp {
+        if do_absvq {
+            mtp_layer.ffn.experts_w1 = quantize_expert_slab_on_the_fly(
+                &mtp_layer.ffn.experts_w1,
+                MoeMatrixFormat::AbsVq4d256,
+                8,
+                &auto_quant,
+                None,
+            )?;
+            mtp_layer.ffn.experts_w2 = quantize_expert_slab_on_the_fly(
+                &mtp_layer.ffn.experts_w2,
+                MoeMatrixFormat::AbsVq4d256,
+                8,
+                &auto_quant,
+                None,
+            )?;
+            mtp_layer.ffn.experts_w3 = quantize_expert_slab_on_the_fly(
+                &mtp_layer.ffn.experts_w3,
+                MoeMatrixFormat::AbsVq4d256,
+                8,
+                &auto_quant,
+                None,
+            )?;
+        }
+        if do_int8_markov && let Some(ref mut mh) = mtp_layer.markov_head {
+            let orig_b = linear_weight_bytes(&mh.embed) + linear_weight_bytes(&mh.head);
+            let int8_b = (mh.embed.out_dim() * mh.embed.in_dim()
+                + mh.embed.out_dim() * 4
+                + mh.head.out_dim() * mh.head.in_dim()
+                + mh.head.out_dim() * 4) as u64;
+            markov_saved_bytes += orig_b.saturating_sub(int8_b);
+            mh.embed = simulate_linear_int8_per_row(&mh.embed);
+            mh.head = simulate_linear_int8_per_row(&mh.head);
+        }
+    }
+
+    // Compute realistic post-quant byte footprint (accounting for simulated INT8 markov_head being
+    // stored as Fp32 in memory for exact dequantized evaluation).
+    let raw_after = dspark_mtp_bytes(&q_weights);
+    let bytes_after = if do_int8_markov {
+        let mut markov_fp32_extra = 0u64;
+        for (r_m, q_m) in ref_weights.mtp.iter().zip(&q_weights.mtp) {
+            if let (Some(rmh), Some(qmh)) = (&r_m.markov_head, &q_m.markov_head) {
+                let r_b = linear_weight_bytes(&rmh.embed) + linear_weight_bytes(&rmh.head);
+                let q_b = linear_weight_bytes(&qmh.embed) + linear_weight_bytes(&qmh.head);
+                markov_fp32_extra += q_b.saturating_sub(r_b);
+            }
+        }
+        raw_after
+            .saturating_sub(markov_fp32_extra)
+            .saturating_sub(markov_saved_bytes)
+    } else {
+        raw_after
+    };
+
+    let ref_drafter = DSparkDrafter::new(Arc::clone(ref_weights))?;
+    let quant_drafter = DSparkDrafter::new(Arc::new(q_weights))?;
+    let mut ref_state = ref_drafter.new_state();
+    let mut quant_state = quant_drafter.new_state();
+
+    let n_slots = ref_weights.config.dspark_block_size;
+    let mut per_slot_kl_sum = vec![0.0_f64; n_slots];
+    let mut per_slot_top1_hits = vec![0usize; n_slots];
+    let mut total_kl = 0.0_f64;
+    let mut max_kl = 0.0_f64;
+    let mut total_top1 = 0usize;
+    let mut total_top5 = 0usize;
+    let mut total_preds = 0usize;
+
+    for probe in probes {
+        let mut rng_r = 0u64;
+        let mut rng_q = 0u64;
+        let out_r = ref_drafter.draft_block(
+            &mut ref_state,
+            probe.anchor_tok,
+            &probe.anchor_main_hidden,
+            probe.last_pos,
+            0.0,
+            None,
+            &mut rng_r,
+        )?;
+        let out_q = quant_drafter.draft_block(
+            &mut quant_state,
+            probe.anchor_tok,
+            &probe.anchor_main_hidden,
+            probe.last_pos,
+            0.0,
+            None,
+            &mut rng_q,
+        )?;
+        for s in 0..n_slots {
+            let (kl, t1, t5) = exact_kl_and_top_hits(&out_r.logits[s], &out_q.logits[s])?;
+            per_slot_kl_sum[s] += kl;
+            if t1 {
+                per_slot_top1_hits[s] += 1;
+                total_top1 += 1;
+            }
+            if t5 {
+                total_top5 += 1;
+            }
+            total_kl += kl;
+            max_kl = max_kl.max(kl);
+            total_preds += 1;
+        }
+    }
+
+    let rounds_f = probes.len() as f64;
+    let preds_f = total_preds as f64;
+    let size_reduction_pct = if bytes_before > 0 {
+        100.0 * (1.0 - (bytes_after as f64) / (bytes_before as f64))
+    } else {
+        0.0
+    };
+    Ok(DrafterQuantEvalReport {
+        drafter_name: "DSpark".to_owned(),
+        variant_label: variant.as_str().to_owned(),
+        num_rounds: probes.len(),
+        num_slots: n_slots,
+        mean_kl: total_kl / preds_f,
+        max_kl,
+        per_slot_mean_kl: per_slot_kl_sum.into_iter().map(|v| v / rounds_f).collect(),
+        top1_agree_pct: 100.0 * (total_top1 as f64) / preds_f,
+        top5_agree_pct: 100.0 * (total_top5 as f64) / preds_f,
+        per_slot_top1_agree_pct: per_slot_top1_hits
+            .into_iter()
+            .map(|h| 100.0 * (h as f64) / rounds_f)
+            .collect(),
+        bytes_before,
+        bytes_after,
+        size_reduction_pct,
+    })
+}
+
+/// Evaluates DSpark (`mtp.0..2`) quantization directly from `model_dir` by loading ONLY
+/// `embed`, `head`, and `mtp.*` (`< 4 GiB` RAM, zero backbone layers loaded!).
+pub fn eval_dspark_quant_from_dir(
+    model_dir: &Path,
+    variant: DSparkQuantEvalVariant,
+    tokens: &[u32],
+) -> Result<DrafterQuantEvalReport> {
+    let cfg = Dsv41Config::from_dir(model_dir)?;
+    ensure!(
+        cfg.dspark_block_size > 0 && cfg.num_nextn_predict_layers > 0,
+        "{} does not configure DSpark MTP layers",
+        model_dir.display()
+    );
+    let mut reader = SafetensorsShardIndex::open(model_dir)?;
+    let embed = reader.load_linear("embed")?;
+    let head = reader.load_linear("head")?;
+    let n_mtp = cfg.num_nextn_predict_layers;
+    let mut mtp = Vec::with_capacity(n_mtp);
+    for m in 0..n_mtp {
+        mtp.push(reader.load_single_mtp_layer(m, n_mtp, &cfg)?);
+    }
+
+    let d = cfg.hidden_size;
+    let n_targets = cfg.dspark_target_layer_ids.len().max(1);
+    let n_probes = tokens.len().clamp(1, 8);
+    let mut probes = Vec::with_capacity(n_probes);
+    for (p_idx, &tok) in tokens.iter().take(n_probes).enumerate() {
+        let mut emb_row = vec![0.0_f32; d];
+        embed.embed_row(tok as usize, &mut emb_row)?;
+        let mut main_hidden = vec![0.0_f32; n_targets * d];
+        for ti in 0..n_targets {
+            let scale = 1.0 + 0.1 * (ti as f32);
+            for j in 0..d {
+                main_hidden[ti * d + j] = emb_row[(j + ti * 11) % d] * scale;
+            }
+        }
+        probes.push(DSparkEvalProbe {
+            anchor_tok: tok,
+            last_pos: p_idx,
+            anchor_main_hidden: main_hidden,
+        });
+    }
+
+    let stub = Arc::new(Dsv41ModelWeights {
+        config: cfg,
+        stage_start: 0,
+        stage_end: 0,
+        embed: Some(embed),
+        layers: Vec::new(),
+        norm: None,
+        head: Some(head),
+        mtp,
+        engram_token_map: None,
+    });
+    eval_dspark_quant_in_memory(&stub, variant, &probes)
+}
+
+// ---------------------------------------------------------------------------
+// Unit Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dsv41::{Dsv41CaptureOpts, Dsv41CpuEngine, Dsv41RopeScaling, dfly2::Dfly2Config};
+
+    /// 4-layer synthetic DeepSeek-V4.1 config with `hidden_size = 256` & `moe_intermediate_size = 256`
+    /// (exact multiples of 256 for real `AbsVq4d256` / `AbsVq4096` / `AbsVq8d256` / `AbsVq8d16`!),
+    /// Engram on layer 1, SWA (`win = 8`) + `r = 2` Compressor on layer 2 + `r = 1` on layer 3 +
+    /// two-level candidate blocks + built-in DSpark `mtp.0..2`.
+    fn synthetic_4layer_256_config() -> Dsv41Config {
+        Dsv41Config {
+            vocab_size: 64,
+            bos_token_id: 0,
+            eos_token_id: 1,
+            pad_token_id: 2,
+            image_token_id: 63,
+            hidden_size: 256,
+            moe_intermediate_size: 256,
+            num_hidden_layers: 4,
+            num_nextn_predict_layers: 2,
+            num_attention_heads: 4,
+            head_dim: 32,
+            qk_rope_head_dim: 8,
+            q_lora_rank: 32,
+            o_lora_rank: 32,
+            o_groups: 2,
+            rms_norm_eps: 1e-6,
+            max_position_embeddings: 4096,
+            sliding_window: 8,
+            compress_ratios: vec![0, 0, 2, 2, 0, 0],
+            kv_source_layer_ids: vec![2],
+            index_source_layer_ids: vec![2, 3],
+            rope_theta: 10_000.0,
+            compress_rope_theta: 160_000.0,
+            rope_scaling: Dsv41RopeScaling {
+                original_max_position_embeddings: 65_536,
+                factor: 16.0,
+                beta_fast: 32.0,
+                beta_slow: 1.0,
+            },
+            index_n_heads: 4,
+            index_head_dim: 16,
+            index_topk: 6,
+            candidate_source_layer_id: Some(2),
+            candidate_topk_blocks: 3,
+            candidate_block_size: 2,
+            hc_mult: 4,
+            hc_sinkhorn_iters: 20,
+            hc_eps: 1e-6,
+            n_routed_experts: 4,
+            n_shared_experts: 1,
+            num_experts_per_tok: 2,
+            scoring_func: Dsv41ScoringFunc::SqrtSoftplus,
+            gate_temp: 1.0,
+            norm_topk_prob: true,
+            routed_scaling_factor: 1.5,
+            swiglu_limit: 10.0,
+            engram_layer_ids: vec![1],
+            engram_num_embeddings: Vec::new(),
+            engram_max_ngram_size: 3,
+            engram_vocab_size: 16,
+            engram_n_heads: 2,
+            engram_head_dim: 32,
+            engram_pad_token_id: 2,
+            engram_compressed_vocab_size: 64,
+            dspark_block_size: 4,
+            dspark_noise_token_id: 62,
+            dspark_target_layer_ids: vec![2, 3],
+            dspark_markov_rank: 16,
+            dspark_n_routed_experts: 4,
+            dspark_num_experts_per_tok: 2,
+        }
+    }
+
+    #[test]
+    fn streaming_1layer_matches_full_cpu_engine_and_measures_quant_kl() {
+        let cfg = synthetic_4layer_256_config();
+        let weights = Arc::new(Dsv41ModelWeights::new_synthetic(&cfg, 0x41_0001));
+        // 14 tokens > sliding_window(8) so SWA ring wraps AND r=2 compressor + candidate blocks fire!
+        let tokens: Vec<u32> = vec![0, 5, 11, 23, 7, 19, 31, 4, 15, 28, 9, 42, 3, 17];
+
+        // 1. Full-model Dsv41CpuEngine reference forward pass.
+        let engine = Dsv41CpuEngine::new(Arc::clone(&weights)).unwrap();
+        let mut state = engine.new_state().unwrap();
+        let capture = Dsv41CaptureOpts {
+            full_logits: true,
+            ..Dsv41CaptureOpts::default()
+        };
+        let full_out = engine
+            .forward_tokens(&mut state, &tokens, 0, &capture)
+            .unwrap();
+        let full_logits = full_out.logits.expect("full logits");
+
+        // 2. 1-layer-at-a-time streaming reference run.
+        let ref_obj =
+            Dsv41RefLogits::from_full_logits(&tokens, &full_logits, cfg.vocab_size, 64).unwrap();
+        let (stream_ref_rep, stream_ref_logits) =
+            eval_dsv41_streaming_weights(&weights, &tokens, None, Some(&ref_obj)).unwrap();
+
+        let max_abs_diff = full_logits
+            .iter()
+            .zip(&stream_ref_logits)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        eprintln!(
+            "[streaming parity] max_abs_diff={max_abs_diff:.3e}, ppl={:.4}, kl={:.6}, top1={:.1}%",
+            stream_ref_rep.ppl,
+            stream_ref_rep.mean_kl.unwrap(),
+            stream_ref_rep.top1_agree_pct.unwrap()
+        );
+        assert!(
+            max_abs_diff < 1e-5,
+            "1-layer streaming logits diverged from Dsv41CpuEngine: max_abs_diff={max_abs_diff}"
+        );
+        assert!(
+            stream_ref_rep.mean_kl.unwrap() < 1e-7,
+            "expected KL ~= 0.0 for reference, got {}",
+            stream_ref_rep.mean_kl.unwrap()
+        );
+        assert!(
+            (stream_ref_rep.top1_agree_pct.unwrap() - 100.0).abs() < 1e-9,
+            "expected Top-1 == 100.0%, got {}",
+            stream_ref_rep.top1_agree_pct.unwrap()
+        );
+
+        // 3. Compact Dsv41RefLogits binary save/load round-trip.
+        let tmp = tempfile::tempdir().unwrap();
+        let ref_path = tmp.path().join("ref_logits.bin");
+        ref_obj.save(&ref_path).unwrap();
+        let loaded_ref = Dsv41RefLogits::load(&ref_path).unwrap();
+        assert_eq!(loaded_ref.tokens, tokens);
+        assert_eq!(loaded_ref.vocab_size, cfg.vocab_size);
+        let rt_metrics = compare_logits_against_ref(&loaded_ref, &stream_ref_logits).unwrap();
+        assert!(rt_metrics.mean_kl < 1e-7);
+        assert!((rt_metrics.top1_agree_pct - 100.0).abs() < 1e-9);
+
+        // 4. On-the-fly quantized `Spark2x3Bpw` (AbsVq4d256), `DenseNvfp4Only`, and `Spark1xExtreme`.
+        for ov in [
+            Dsv41EvalQuantOverride::Recipe {
+                recipe: Dsv41PackRecipe::Spark2x3Bpw,
+                dense_nvfp4: false,
+            },
+            Dsv41EvalQuantOverride::Recipe {
+                recipe: Dsv41PackRecipe::Spark2xHeavy26Bpw,
+                dense_nvfp4: false,
+            },
+            Dsv41EvalQuantOverride::DenseNvfp4Only,
+            Dsv41EvalQuantOverride::Recipe {
+                recipe: Dsv41PackRecipe::Spark1xExtreme,
+                dense_nvfp4: true,
+            },
+        ] {
+            let (rep, _) =
+                eval_dsv41_streaming_weights(&weights, &tokens, Some(&ov), Some(&loaded_ref))
+                    .unwrap();
+            let kl = rep.mean_kl.unwrap();
+            let top1 = rep.top1_agree_pct.unwrap();
+            let dppl = rep.delta_ppl.unwrap();
+            eprintln!(
+                "[streaming quant] {}: ppl={:.4} (delta={:+.4}), mean_kl={:.6}, max_kl={:.6}, top1={:.1}%, top5={:.1}%",
+                rep.label,
+                rep.ppl,
+                dppl,
+                kl,
+                rep.max_kl.unwrap(),
+                top1,
+                rep.top5_agree_pct.unwrap()
+            );
+            assert!(
+                kl.is_finite() && kl > 0.0,
+                "expected finite nonzero KL for {}",
+                rep.label
+            );
+            assert!(rep.ppl.is_finite() && rep.ppl > 0.0);
+            assert!((0.0..=100.0).contains(&top1));
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "constructs full 40-layer DeepSeek-V4.1 config and checks size estimates across all 6 recipes"
+    )]
+    fn size_estimator_matches_real_dsv41_40layer_budgets() {
+        let cfg = Dsv41Config {
+            vocab_size: 129_280,
+            bos_token_id: 0,
+            eos_token_id: 1,
+            pad_token_id: 2,
+            image_token_id: 129_264,
+            hidden_size: 5120,
+            moe_intermediate_size: 2304,
+            num_hidden_layers: 40,
+            num_nextn_predict_layers: 3,
+            num_attention_heads: 64,
+            head_dim: 512,
+            qk_rope_head_dim: 64,
+            q_lora_rank: 1280,
+            o_lora_rank: 1024,
+            o_groups: 8,
+            rms_norm_eps: 1e-20,
+            max_position_embeddings: 1_048_576,
+            sliding_window: 128,
+            compress_ratios: vec![1; 40],
+            kv_source_layer_ids: vec![2, 8, 14, 20],
+            index_source_layer_ids: vec![2, 8, 14, 20, 24, 28, 32, 36],
+            rope_theta: 10_000.0,
+            compress_rope_theta: 160_000.0,
+            rope_scaling: Dsv41RopeScaling::default(),
+            index_n_heads: 32,
+            index_head_dim: 128,
+            index_topk: 512,
+            candidate_source_layer_id: Some(20),
+            candidate_topk_blocks: 2048,
+            candidate_block_size: 8,
+            hc_mult: 4,
+            hc_sinkhorn_iters: 20,
+            hc_eps: 1e-6,
+            n_routed_experts: 384,
+            n_shared_experts: 1,
+            num_experts_per_tok: 6,
+            scoring_func: Dsv41ScoringFunc::SqrtSoftplus,
+            gate_temp: 1.0,
+            norm_topk_prob: true,
+            routed_scaling_factor: 1.5,
+            swiglu_limit: 10.0,
+            engram_layer_ids: vec![1, 14],
+            engram_num_embeddings: Vec::new(),
+            engram_max_ngram_size: 4,
+            engram_vocab_size: 129_280,
+            engram_n_heads: 8,
+            engram_head_dim: 128,
+            engram_pad_token_id: 2,
+            engram_compressed_vocab_size: 99_092,
+            dspark_block_size: 5,
+            dspark_noise_token_id: 128_799,
+            dspark_target_layer_ids: vec![28, 32, 36],
+            dspark_markov_rank: 256,
+            dspark_n_routed_experts: 128,
+            dspark_num_experts_per_tok: 6,
+        };
+
+        let s_ref = estimate_dsv41_size(&cfg, None, None);
+        let s_3bpw = estimate_dsv41_size(
+            &cfg,
+            Some(&Dsv41EvalQuantOverride::Recipe {
+                recipe: Dsv41PackRecipe::Spark2x3Bpw,
+                dense_nvfp4: false,
+            }),
+            None,
+        );
+        let s_bh = estimate_dsv41_size(
+            &cfg,
+            Some(&Dsv41EvalQuantOverride::Recipe {
+                recipe: Dsv41PackRecipe::Spark2xBackHeavy,
+                dense_nvfp4: false,
+            }),
+            None,
+        );
+        let s_heavy = estimate_dsv41_size(
+            &cfg,
+            Some(&Dsv41EvalQuantOverride::Recipe {
+                recipe: Dsv41PackRecipe::Spark2xHeavy26Bpw,
+                dense_nvfp4: false,
+            }),
+            None,
+        );
+        let s_dense_nv = estimate_dsv41_size(
+            &cfg,
+            Some(&Dsv41EvalQuantOverride::Recipe {
+                recipe: Dsv41PackRecipe::Spark2xDenseNvfp4,
+                dense_nvfp4: true,
+            }),
+            None,
+        );
+        let s_1x = estimate_dsv41_size(
+            &cfg,
+            Some(&Dsv41EvalQuantOverride::Recipe {
+                recipe: Dsv41PackRecipe::Spark1xExtreme,
+                dense_nvfp4: true,
+            }),
+            None,
+        );
+
+        assert!((s_ref.moe_total_gib - 284.77).abs() < 0.5);
+        assert!((s_3bpw.moe_total_gib - 193.80).abs() < 0.5);
+        assert!((s_bh.moe_total_gib - 198.42).abs() < 0.5);
+        assert!((s_heavy.moe_total_gib - 187.88).abs() < 0.5);
+        assert!(
+            s_heavy.stage1_gib < s_bh.stage1_gib - 10.0,
+            "spark-2x-heavy-2.6bpw should save > 10 GiB on Spark B vs backheavy"
+        );
+        assert!(
+            s_dense_nv.active_bytes_per_tok < s_bh.active_bytes_per_tok,
+            "dense NVFP4 must reduce active bytes/tok"
+        );
+        assert!(
+            s_1x.estimated_total_gib < 126.0,
+            "spark-1x-extreme ({:.1} GiB) must fit 1x 128 GiB Spark",
+            s_1x.estimated_total_gib
+        );
+    }
+
+    #[test]
+    fn drafter_quant_evaluators_measure_dfly2_and_dspark_kl_and_agreement() {
+        let cfg = synthetic_4layer_256_config();
+        let weights = Arc::new(Dsv41ModelWeights::new_synthetic(&cfg, 0x41_0002));
+        let d = cfg.hidden_size;
+        let hd = cfg.head_dim;
+
+        // 1. DSpark quantization eval (AbsVq4d256 experts + INT8 markov_head).
+        let n_targets = cfg.dspark_target_layer_ids.len();
+        let dspark_probes: Vec<DSparkEvalProbe> = (0..4usize)
+            .map(|p| {
+                let mut h = vec![0.0_f32; n_targets * d];
+                for (i, slot) in h.iter_mut().enumerate() {
+                    *slot = (((i + p * 7) % 19) as f32 - 9.0) * 0.05;
+                }
+                DSparkEvalProbe {
+                    anchor_tok: (p as u32 + 3) % (cfg.vocab_size as u32),
+                    last_pos: p,
+                    anchor_main_hidden: h,
+                }
+            })
+            .collect();
+        for variant in [
+            DSparkQuantEvalVariant::AbsVq4d256Experts,
+            DSparkQuantEvalVariant::Int8MarkovHead,
+            DSparkQuantEvalVariant::AbsVq4d256ExpertsAndInt8MarkovHead,
+        ] {
+            let rep = eval_dspark_quant_in_memory(&weights, variant, &dspark_probes).unwrap();
+            eprintln!(
+                "[dspark quant] {}: mean_kl={:.6}, top1={:.1}%, shrink={:.1}%",
+                rep.variant_label, rep.mean_kl, rep.top1_agree_pct, rep.size_reduction_pct
+            );
+            assert!(rep.mean_kl.is_finite() && rep.mean_kl > 0.0);
+            assert_eq!(rep.num_slots, cfg.dspark_block_size);
+            assert!(rep.bytes_after < rep.bytes_before);
+        }
+
+        // 2. DFly-2 quantization eval (FP8-B32 dense + optional AbsVq4d256 experts).
+        let dfly_cfg = Dfly2Config::synthetic_for_target(&cfg, vec![2, 3]);
+        let dfly_w = Dfly2Weights::new_synthetic(&dfly_cfg, 0xdf_0001);
+        let dfly_probes: Vec<Dfly2EvalProbe> = (0..3usize)
+            .map(|p| Dfly2EvalProbe {
+                anchor_tok: (p as u32 + 5) % (cfg.vocab_size as u32),
+                anchor_pos: p + 1,
+                target_last_hidden: (0..d)
+                    .map(|i| (((i + p * 13) % 23) as f32 - 11.0) * 0.04)
+                    .collect(),
+                target_contexts: (0..dfly_cfg.num_draft_layers)
+                    .map(|l| Dfly2TargetLayerContext {
+                        keys: (0..4 * hd)
+                            .map(|i| (((i + l * 5 + p) % 17) as f32 - 8.0) * 0.05)
+                            .collect(),
+                        num_keys: 4,
+                        head_dim: hd,
+                    })
+                    .collect(),
+            })
+            .collect();
+
+        // Use min_fp8_numel = 1024 so synthetic 256x256 linears exercise FP8-B32 quantization!
+        for variant in [
+            Dfly2QuantEvalVariant::Fp8DenseOnly,
+            Dfly2QuantEvalVariant::Fp8DenseAndAbsVq4d256Experts,
+        ] {
+            let rep = eval_dfly2_quant_in_memory(
+                Arc::clone(&weights),
+                &dfly_w,
+                None,
+                variant,
+                &dfly_probes,
+                1024,
+            )
+            .unwrap();
+            eprintln!(
+                "[dfly2 quant] {}: mean_kl={:.6}, top1={:.1}%, shrink={:.1}%",
+                rep.variant_label, rep.mean_kl, rep.top1_agree_pct, rep.size_reduction_pct
+            );
+            assert!(rep.mean_kl.is_finite() && rep.mean_kl > 0.0);
+            assert_eq!(rep.num_slots, dfly_cfg.block_size - 1);
+            assert!(rep.bytes_after < rep.bytes_before);
+        }
+    }
+}

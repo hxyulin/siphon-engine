@@ -1,0 +1,501 @@
+//! `siphon pack` (DeepSeek-V4.1 full/stage/delta + DFly-2 + Mistral 5) and
+//! `siphon eval-dsv41` / `siphon eval-dsv41-ppl` (zero-bandwidth 1-layer-at-a-time streaming
+//! PPL & KL-Divergence quantization lab + DFly-2 / DSpark drafter quant evaluator).
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+use anyhow::{Context as _, Result, bail, ensure};
+use clap::{Arg, ArgAction, Command, ValueHint, value_parser};
+use siphon_runtime::{
+    dsv41_eval::{
+        DEFAULT_CALIBRATION_CORPUS, DSparkQuantEvalVariant, Dfly2QuantEvalVariant,
+        Dsv41EvalQuantOverride, Dsv41StreamingEvalConfig, eval_dfly2_quant_dirs,
+        eval_dspark_quant_from_dir, eval_dsv41_streaming_cpu,
+    },
+    dsv41_pack::{Dsv41PackOptions, Dsv41PackRecipe, pack_dfly2_dir, pack_dsv41_checkpoint},
+};
+
+use crate::worker;
+
+const DSV41_PACK_RECIPES: &[&str] = &[
+    "spark-2x-3bpw",
+    "spark-2x-2.9bpw",
+    "spark-2x-2.7bpw",
+    "spark-2x-w2-nvfp4",
+    "spark-2x-backheavy",
+    "spark-2x-heavy-2.6bpw",
+    "spark-2x-dense-nvfp4",
+    "spark-1x-extreme",
+    "nvfp4",
+];
+
+pub(crate) fn pack_command() -> Command {
+    Command::new("pack")
+        .about("Pack a DeepSeek-V4.1, DFly-2 drafter, or Mistral 5 checkpoint into a ready-to-serve quantized Hugging Face directory")
+        .arg(
+            Arg::new("src_dir")
+                .value_name("SRC_DIR")
+                .value_hint(ValueHint::DirPath)
+                .value_parser(value_parser!(PathBuf))
+                .help("Source checkpoint directory")
+                .required(true),
+        )
+        .arg(
+            Arg::new("dst_dir")
+                .value_name("DST_DIR")
+                .value_hint(ValueHint::DirPath)
+                .value_parser(value_parser!(PathBuf))
+                .help("Destination directory for sharded safetensors + quantization manifest")
+                .required(true),
+        )
+        .arg(
+            Arg::new("recipe")
+                .long("recipe")
+                .value_name("RECIPE")
+                .value_parser([
+                    "5090-maxq",
+                    "5090-1m",
+                    "24g",
+                    "nvfp4",
+                    "spark-2x-3bpw",
+                    "spark-2x-2.9bpw",
+                    "spark-2x-2.7bpw",
+                    "spark-2x-w2-nvfp4",
+                    "spark-2x-backheavy",
+                    "spark-2x-heavy-2.6bpw",
+                    "spark-2x-dense-nvfp4",
+                    "spark-1x-extreme",
+                ])
+                .help("Quantization recipe (DeepSeek-V4.1: spark-2x-3bpw, spark-2x-2.9bpw, spark-2x-2.7bpw, spark-2x-w2-nvfp4, spark-2x-backheavy, spark-2x-heavy-2.6bpw, spark-2x-dense-nvfp4, spark-1x-extreme, nvfp4; Mistral 5: 5090-maxq, 5090-1m, 24g, nvfp4)"),
+        )
+        .arg(
+            Arg::new("stage")
+                .long("stage")
+                .value_name("START..END")
+                .help("Optional pipeline-parallel stage half-open layer range for DeepSeek-V4.1 (e.g. 0..20 or 20..40)"),
+        )
+        .arg(
+            Arg::new("delta_from")
+                .long("delta-from")
+                .value_name("BASE_DIR")
+                .value_hint(ValueHint::DirPath)
+                .value_parser(value_parser!(PathBuf))
+                .help("Upgrade an existing packed DeepSeek-V4.1 stage/checkpoint directory by writing ONLY changed delta shards (siphon-delta-{proj}-layer-{l}.safetensors) and hardlinking unchanged shards"),
+        )
+        .arg(
+            Arg::new("only_matrix")
+                .long("only-matrix")
+                .value_name("PROJ")
+                .value_parser(["w1", "w2", "w3"])
+                .help("With --delta-from, restrict delta re-packing to a single routed-expert projection (w1, w2, or w3)"),
+        )
+        .arg(
+            Arg::new("dfly2")
+                .long("dfly2")
+                .action(ArgAction::SetTrue)
+                .help("Pack a DFly-2 drafter directory (quantizes large 2D BF16 dense linears to FP8-E4M3 block-32x32 UE8M0)"),
+        )
+        .arg(
+            Arg::new("absvq_experts")
+                .long("absvq-experts")
+                .action(ArgAction::SetTrue)
+                .help("With --dfly2, also convert DFly-2 MXFP4 routed experts into contiguous AbsVq4d256 slabs"),
+        )
+        .arg(
+            Arg::new("calib_lat")
+                .long("calib-lat")
+                .value_name("PATH")
+                .value_hint(ValueHint::FilePath)
+                .value_parser(value_parser!(PathBuf))
+                .help("Optional shared Sigma_lat calibration file (lat_cov.bin) enabling Mistral 5 V3 Full-768 W1 + GH^0.5 W2 LDLQ"),
+        )
+}
+
+pub(crate) fn eval_dsv41_command() -> Command {
+    Command::new("eval-dsv41")
+        .visible_alias("eval-dsv41-ppl")
+        .about("Zero-bandwidth 1-layer-at-a-time streaming PPL & KL-Divergence quantization lab for DeepSeek-V4.1 and its DFly-2/DSpark drafters")
+        .arg(
+            Arg::new("model_dir")
+                .value_name("MODEL_DIR")
+                .value_hint(ValueHint::DirPath)
+                .value_parser(value_parser!(PathBuf))
+                .help("Raw NVFP4 or pre-packed DeepSeek-V4.1 checkpoint directory")
+                .required(true),
+        )
+        .arg(
+            Arg::new("recipe")
+                .long("recipe")
+                .value_name("RECIPE")
+                .value_parser([
+                    "ref",
+                    "none",
+                    "dense-nvfp4-only",
+                    "nvfp4",
+                    "spark-2x-3bpw",
+                    "spark-2x-2.9bpw",
+                    "spark-2x-2.7bpw",
+                    "spark-2x-w2-nvfp4",
+                    "spark-2x-backheavy",
+                    "spark-2x-heavy-2.6bpw",
+                    "spark-2x-dense-nvfp4",
+                    "spark-1x-extreme",
+                ])
+                .help("On-the-fly quantization recipe to simulate (omit or `ref` for untouched reference)"),
+        )
+        .arg(
+            Arg::new("dense_nvfp4")
+                .long("dense-nvfp4")
+                .action(ArgAction::SetTrue)
+                .help("Also simulate ModelOpt NVFP4 (4.5 bpw) on dense FP8-B32 matrices (wq_b, wo_a, wo_b, shared_experts)"),
+        )
+        .arg(
+            Arg::new("ref_logits")
+                .long("ref-logits")
+                .value_name("PATH")
+                .value_hint(ValueHint::FilePath)
+                .value_parser(value_parser!(PathBuf))
+                .help("Reference top-256 logits file (~1 MB): written on reference run, loaded for KL/ΔPPL/Top-1/Top-5 on quantized runs"),
+        )
+        .arg(
+            Arg::new("corpus_file")
+                .long("corpus-file")
+                .value_name("PATH")
+                .value_hint(ValueHint::FilePath)
+                .value_parser(value_parser!(PathBuf))
+                .help("Optional calibration corpus (.txt tokenized via model_dir/tokenizer.json, or .json array of u32 token IDs)"),
+        )
+        .arg(
+            Arg::new("max_tokens")
+                .long("max-tokens")
+                .value_name("N")
+                .default_value("256")
+                .value_parser(value_parser!(usize))
+                .help("Maximum number of calibration tokens to evaluate"),
+        )
+        .arg(
+            Arg::new("no_gpu_quant")
+                .long("no-gpu-quant")
+                .action(ArgAction::SetTrue)
+                .help("Disable CUDA GPU AbsVQ quantizer acceleration even on Linux/Windows"),
+        )
+        .arg(
+            Arg::new("drafter")
+                .long("drafter")
+                .value_name("KIND")
+                .value_parser(["dspark", "dfly2"])
+                .help("Evaluate drafter quantization instead of full 40-layer backbone (`dspark` or `dfly2`)"),
+        )
+        .arg(
+            Arg::new("dfly2_dir")
+                .long("dfly2-dir")
+                .value_name("DIR")
+                .value_hint(ValueHint::DirPath)
+                .value_parser(value_parser!(PathBuf))
+                .help("Reference DFly-2 checkpoint directory (required with --drafter dfly2)"),
+        )
+        .arg(
+            Arg::new("dfly2_quant_dir")
+                .long("dfly2-quant-dir")
+                .value_name("DIR")
+                .value_hint(ValueHint::DirPath)
+                .value_parser(value_parser!(PathBuf))
+                .help("Optional pre-packed DFly-2 directory to compare against --dfly2-dir (otherwise quantizes in memory)"),
+        )
+        .arg(
+            Arg::new("drafter_variant")
+                .long("drafter-variant")
+                .value_name("VARIANT")
+                .help("Drafter quantization variant (dfly2: fp8, fp8-absvq, absvq; dspark: absvq, int8-markov, absvq-int8-markov)"),
+        )
+}
+
+pub(crate) fn is_dsv41_checkpoint_dir(dir: &Path) -> bool {
+    let cfg_path = dir.join("config.json");
+    let Ok(text) = fs::read_to_string(cfg_path) else {
+        return false;
+    };
+    let Ok(root) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return false;
+    };
+    let top = root.get("model_type").and_then(serde_json::Value::as_str);
+    let inner = root
+        .get("text_config")
+        .and_then(|t| t.get("model_type"))
+        .and_then(serde_json::Value::as_str);
+    matches!(top, Some("deepseek_v41" | "deepseek_v41_text"))
+        || matches!(inner, Some("deepseek_v41" | "deepseek_v41_text"))
+}
+
+fn is_dfly2_checkpoint_dir(dir: &Path) -> bool {
+    let cfg_path = dir.join("config.json");
+    let Ok(text) = fs::read_to_string(cfg_path) else {
+        return false;
+    };
+    let Ok(root) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return false;
+    };
+    root.get("dfly_config").is_some()
+        || root
+            .get("model_type")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|m| m.contains("dfly"))
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "dispatches DFly-2, DeepSeek-V4.1 full/stage/delta, and Mistral 5 packing flows"
+)]
+pub(crate) fn run_pack(mut matches: clap::ArgMatches) -> Result<()> {
+    let src = matches
+        .remove_one::<PathBuf>("src_dir")
+        .expect("src_dir is required");
+    let dst = matches
+        .remove_one::<PathBuf>("dst_dir")
+        .expect("dst_dir is required");
+    let recipe_opt = matches.remove_one::<String>("recipe");
+    let stage_opt = matches.remove_one::<String>("stage");
+    let delta_from = matches.remove_one::<PathBuf>("delta_from");
+    let only_matrix = matches.remove_one::<String>("only_matrix");
+    let dfly2_flag = matches.get_flag("dfly2");
+    let absvq_experts = matches.get_flag("absvq_experts");
+
+    if dfly2_flag || (recipe_opt.is_none() && delta_from.is_none() && is_dfly2_checkpoint_dir(&src))
+    {
+        let summary = pack_dfly2_dir(&src, &dst, absvq_experts)?;
+        let dense_ratio = if summary.dense_fp8_bytes_after > 0 {
+            (summary.dense_bf16_bytes_before as f64) / (summary.dense_fp8_bytes_after as f64)
+        } else {
+            1.0
+        };
+        eprintln!(
+            "packed DFly-2 -> {} ({} shards, {} tensors, {} dense FP8-B32 matrices [{dense_ratio:.2}x, mean SQNR {:.2} dB / min {:.2} dB], {} AbsVQ expert slabs, {:.2} -> {:.2} GiB in {:.1}s)",
+            dst.display(),
+            summary.num_shards,
+            summary.num_tensors,
+            summary.num_quantized_dense,
+            summary.mean_dense_sqnr_db,
+            summary.min_dense_sqnr_db,
+            summary.num_absvq_expert_slabs,
+            summary.src_total_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            summary.dst_total_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            summary.elapsed_secs
+        );
+        return Ok(());
+    }
+
+    let is_dsv41 = delta_from.is_some()
+        || is_dsv41_checkpoint_dir(&src)
+        || recipe_opt
+            .as_deref()
+            .is_some_and(|r| DSV41_PACK_RECIPES.contains(&r) && r != "nvfp4");
+    if is_dsv41 {
+        let recipe_str = recipe_opt.as_deref().unwrap_or("spark-2x-3bpw");
+        let recipe = Dsv41PackRecipe::parse(recipe_str)?;
+        let stage = stage_opt
+            .as_deref()
+            .map(worker::parse_layer_range)
+            .transpose()?;
+        let mut opts = match stage {
+            Some((s, e)) => Dsv41PackOptions::for_stage(recipe, s, e),
+            None => Dsv41PackOptions::full(recipe),
+        };
+        if let Some(base_dir) = delta_from {
+            opts = opts.with_delta_from(base_dir);
+        }
+        if let Some(mat) = only_matrix {
+            opts = opts.with_only_matrix(mat);
+        }
+        let summary = pack_dsv41_checkpoint(&src, &dst, &opts)?;
+        if summary.num_reused_shards > 0 {
+            eprintln!(
+                "delta-packed DeepSeek-V4.1 ({}) -> {} ({} delta shards written, {} base shards reused, {} engram shards, {} tensors, {:.2} GiB delta written in {:.1}s)",
+                summary.recipe.as_str(),
+                dst.display(),
+                summary.num_shards,
+                summary.num_reused_shards,
+                summary.num_engram_shards,
+                summary.num_tensors,
+                summary.total_written_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                summary.elapsed_secs
+            );
+        } else {
+            eprintln!(
+                "packed DeepSeek-V4.1 ({}) -> {} ({} shards, {} engram shards, {} tensors, {:.2} GiB in {:.1}s)",
+                summary.recipe.as_str(),
+                dst.display(),
+                summary.num_shards,
+                summary.num_engram_shards,
+                summary.num_tensors,
+                summary.total_written_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                summary.elapsed_secs
+            );
+        }
+        return Ok(());
+    }
+
+    if let Some(st) = stage_opt {
+        bail!("--stage {st} is currently supported only for DeepSeek-V4.1 checkpoints");
+    }
+    if only_matrix.is_some() {
+        bail!("--only-matrix is supported only for DeepSeek-V4.1 delta packs");
+    }
+    let recipe_str = recipe_opt.as_deref().unwrap_or("5090-maxq");
+    let calib_lat = matches.remove_one::<PathBuf>("calib_lat").or_else(|| {
+        std::env::var_os("SIPHON_CALIB_LAT")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+    });
+    let recipe = siphon_runtime::mistral5_pack::PackRecipe::parse(recipe_str)?;
+    siphon_runtime::mistral5_pack::pack_mistral5_checkpoint_with_calib(
+        &src,
+        &dst,
+        recipe,
+        calib_lat.as_deref(),
+    )?;
+    Ok(())
+}
+
+fn load_eval_tokens(
+    model_dir: &Path,
+    corpus_file: Option<&Path>,
+    max_tokens: usize,
+) -> Result<Vec<u32>> {
+    ensure!(max_tokens >= 2, "--max-tokens must be >= 2");
+    if let Some(path) = corpus_file
+        && path.extension().is_some_and(|e| e == "json")
+    {
+        let text = fs::read_to_string(path)
+            .with_context(|| format!("reading token IDs from {}", path.display()))?;
+        let mut ids: Vec<u32> = serde_json::from_str(&text)
+            .with_context(|| format!("parsing JSON token ID array from {}", path.display()))?;
+        ids.truncate(max_tokens);
+        ensure!(ids.len() >= 2, "corpus JSON must contain at least 2 tokens");
+        return Ok(ids);
+    }
+
+    let corpus_text = if let Some(path) = corpus_file {
+        fs::read_to_string(path)
+            .with_context(|| format!("reading corpus file {}", path.display()))?
+    } else {
+        DEFAULT_CALIBRATION_CORPUS.to_owned()
+    };
+
+    let tok_path = model_dir.join("tokenizer.json");
+    let tokenizer = tokenizers::Tokenizer::from_file(&tok_path)
+        .map_err(|e| anyhow::anyhow!("loading tokenizer {}: {e}", tok_path.display()))?;
+    let encoding = tokenizer
+        .encode(corpus_text.as_str(), true)
+        .map_err(|e| anyhow::anyhow!("tokenizing calibration corpus: {e}"))?;
+    let mut ids: Vec<u32> = encoding.get_ids().to_vec();
+    ids.truncate(max_tokens);
+    ensure!(
+        ids.len() >= 2,
+        "tokenized calibration corpus produced fewer than 2 tokens"
+    );
+    Ok(ids)
+}
+
+pub(crate) fn run_eval_dsv41(mut matches: clap::ArgMatches) -> Result<()> {
+    let model_dir = matches
+        .remove_one::<PathBuf>("model_dir")
+        .expect("model_dir is required");
+    let recipe_opt = matches.remove_one::<String>("recipe");
+    let dense_nvfp4_flag = matches.get_flag("dense_nvfp4");
+    let ref_logits_path = matches.remove_one::<PathBuf>("ref_logits");
+    let corpus_file = matches.remove_one::<PathBuf>("corpus_file");
+    let max_tokens = matches.remove_one::<usize>("max_tokens").unwrap_or(256);
+    let no_gpu_quant = matches.get_flag("no_gpu_quant");
+    let drafter_opt = matches.remove_one::<String>("drafter");
+    let dfly2_dir = matches.remove_one::<PathBuf>("dfly2_dir");
+    let dfly2_quant_dir = matches.remove_one::<PathBuf>("dfly2_quant_dir");
+    let drafter_variant = matches.remove_one::<String>("drafter_variant");
+
+    let tokens = load_eval_tokens(&model_dir, corpus_file.as_deref(), max_tokens)?;
+
+    if let Some(drafter) = drafter_opt {
+        let rep = match drafter.as_str() {
+            "dspark" => {
+                let var = DSparkQuantEvalVariant::parse(
+                    drafter_variant.as_deref().unwrap_or("absvq-int8-markov"),
+                )?;
+                eval_dspark_quant_from_dir(&model_dir, var, &tokens)?
+            }
+            "dfly2" => {
+                let ref_dir = dfly2_dir.ok_or_else(|| {
+                    anyhow::anyhow!("--dfly2-dir <DIR> is required when --drafter dfly2")
+                })?;
+                let var =
+                    Dfly2QuantEvalVariant::parse(drafter_variant.as_deref().unwrap_or("fp8"))?;
+                eval_dfly2_quant_dirs(
+                    &model_dir,
+                    &ref_dir,
+                    dfly2_quant_dir.as_deref(),
+                    var,
+                    &tokens,
+                )?
+            }
+            other => bail!("unsupported drafter `{other}`"),
+        };
+        println!(
+            "drafter={} variant={} rounds={} slots={} mean_kl={:.6} max_kl={:.6} top1_agree={:.2}% top5_agree={:.2}% size={:.2}->{:.2} GiB (-{:.1}%)",
+            rep.drafter_name,
+            rep.variant_label,
+            rep.num_rounds,
+            rep.num_slots,
+            rep.mean_kl,
+            rep.max_kl,
+            rep.top1_agree_pct,
+            rep.top5_agree_pct,
+            rep.bytes_before as f64 / (1024.0 * 1024.0 * 1024.0),
+            rep.bytes_after as f64 / (1024.0 * 1024.0 * 1024.0),
+            rep.size_reduction_pct
+        );
+        return Ok(());
+    }
+
+    let quant_override = match recipe_opt.as_deref() {
+        None => dense_nvfp4_flag.then_some(Dsv41EvalQuantOverride::DenseNvfp4Only),
+        Some(r) => match Dsv41EvalQuantOverride::parse(r)? {
+            None => dense_nvfp4_flag.then_some(Dsv41EvalQuantOverride::DenseNvfp4Only),
+            Some(ov) => Some(if dense_nvfp4_flag {
+                ov.with_dense_nvfp4(true)
+            } else {
+                ov
+            }),
+        },
+    };
+
+    let mut cfg = Dsv41StreamingEvalConfig::new(&model_dir);
+    cfg.quant_override = quant_override;
+    cfg.ref_logits_path = ref_logits_path;
+    cfg.use_gpu_quant = !no_gpu_quant;
+
+    let rep = eval_dsv41_streaming_cpu(&cfg, &tokens)?;
+    println!(
+        "recipe={} tokens={} ppl={:.4} delta_ppl={} mean_kl={} max_kl={} top1={} top5={} total_gib={:.2} (stage0={:.2} stage1={:.2}) moe_bpw={:.3} active_mb_per_tok={:.1} elapsed={:.1}s",
+        rep.label,
+        rep.num_tokens,
+        rep.ppl,
+        rep.delta_ppl
+            .map_or_else(|| "n/a".to_owned(), |v| format!("{v:+.4}")),
+        rep.mean_kl
+            .map_or_else(|| "n/a".to_owned(), |v| format!("{v:.6}")),
+        rep.max_kl
+            .map_or_else(|| "n/a".to_owned(), |v| format!("{v:.6}")),
+        rep.top1_agree_pct
+            .map_or_else(|| "n/a".to_owned(), |v| format!("{v:.2}%")),
+        rep.top5_agree_pct
+            .map_or_else(|| "n/a".to_owned(), |v| format!("{v:.2}%")),
+        rep.size_estimate.estimated_total_gib,
+        rep.size_estimate.stage0_gib,
+        rep.size_estimate.stage1_gib,
+        rep.size_estimate.avg_moe_bpw,
+        rep.size_estimate.active_bytes_per_tok as f64 / (1024.0 * 1024.0),
+        rep.elapsed_secs
+    );
+    Ok(())
+}

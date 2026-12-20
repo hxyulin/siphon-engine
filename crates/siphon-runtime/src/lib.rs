@@ -42,6 +42,7 @@ pub mod absvq;
 pub mod decoder_engine;
 pub mod dflash2_generic;
 pub mod dsv41;
+pub mod dsv41_eval;
 pub mod dsv41_pack;
 pub mod engram;
 pub mod host_sampling;

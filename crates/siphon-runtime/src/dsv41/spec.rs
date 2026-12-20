@@ -22,7 +22,8 @@ use crate::{
     host_sampling::{argmax_f32, sample_logits_host, softmax_with_sampling, splitmix64_f32},
     prompt_lookup::{
         DEFAULT_TILE8_MAX_DRAFT, MAX_LOOKUP_DRAFT, PROMPT_LOOKUP_BURST_CAP_LIMIT,
-        PROMPT_LOOKUP_BURST_MAX_DRAFT, PromptLookup, PromptLookupDraft,
+        PROMPT_LOOKUP_BURST_MAX_DRAFT, PROMPT_LOOKUP_BURST_MIN_NGRAM, PromptLookup,
+        PromptLookupDraft,
     },
 };
 
@@ -44,6 +45,236 @@ pub const DSPARK_TREE_MAX_TOP1_PROB: f32 = 0.70;
 /// Minimum top-2 probability for a DSpark slot to qualify for confidence-pruned 2-branch tree
 /// speculation (`top2_prob >= 0.15`).
 pub const DSPARK_TREE_MIN_TOP2_PROB: f32 = 0.15;
+/// Opt-in environment variable enabling asynchronous 2-stage `PipeSpec` pipeline overlap
+/// (`OP_SPEC_PREFETCH` / `OP_CONSUME_OR_FORWARD`) on Remote-PP sessions.
+///
+/// Disabled by default (`0`) when unset; set `SIPHON_DSV41_PIPESPEC=1` to enable.
+pub const ENV_DSV41_PIPESPEC: &str = "SIPHON_DSV41_PIPESPEC";
+/// Minimum per-slot top-1 softmax probability across all verified DSpark draft slots to
+/// qualify for high-confidence `PipeSpec` lookahead prefetching.
+pub const DSPARK_PIPESPEC_MIN_DRAFT_PROB: f32 = 0.70;
+/// Minimum top-1 softmax probability for DSpark's extra lookahead bonus slot `K` (`pred_b`)
+/// to qualify for high-confidence `PipeSpec` prefetching.
+pub const DSPARK_PIPESPEC_MIN_BONUS_PROB: f32 = 0.65;
+
+/// Reads `SIPHON_DSV41_PIPESPEC` (default `false` when unset).
+#[must_use]
+pub(crate) fn dsv41_pipespec_env_enabled() -> bool {
+    match std::env::var(ENV_DSV41_PIPESPEC) {
+        Ok(v) => matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "on" | "yes"
+        ),
+        Err(_) => false,
+    }
+}
+
+/// Zero-allocation virtual view over `[base..., tail..., extra?]`.
+struct ExtSeq<'a> {
+    base: &'a [u32],
+    tail: &'a [u32],
+    extra: Option<u32>,
+}
+
+impl ExtSeq<'_> {
+    #[inline]
+    const fn len(&self) -> usize {
+        self.base.len() + self.tail.len() + if self.extra.is_some() { 1 } else { 0 }
+    }
+
+    #[inline]
+    fn get(&self, idx: usize) -> u32 {
+        let b = self.base.len();
+        if idx < b {
+            self.base[idx]
+        } else {
+            let t = idx - b;
+            if t < self.tail.len() {
+                self.tail[t]
+            } else {
+                self.extra.expect("ExtSeq extra index out of bounds")
+            }
+        }
+    }
+}
+
+/// Non-mutating longest-match-first `>= 4`-gram suffix search over `seq` (matching
+/// `PromptLookup::draft_observed_with_meta`: longest suffix match up to `16` tokens, tie-break by
+/// most recent position `p < seq.len() - 1`).
+fn longest_exact_4gram_match(seq: &ExtSeq<'_>) -> Option<(usize, usize)> {
+    const MAX_CTX_SCAN: usize = 16;
+    let n = seq.len();
+    if n < 5 {
+        return None;
+    }
+    let tip = n - 1;
+    let t0 = seq.get(tip - 3);
+    let t1 = seq.get(tip - 2);
+    let t2 = seq.get(tip - 1);
+    let t3 = seq.get(tip);
+    let mut best: Option<(usize, usize)> = None;
+    for p in (3..tip).rev() {
+        if seq.get(p) != t3 || seq.get(p - 1) != t2 || seq.get(p - 2) != t1 || seq.get(p - 3) != t0
+        {
+            continue;
+        }
+        let max_back = (p + 1).min(tip + 1).min(MAX_CTX_SCAN);
+        let mut matched = 4usize;
+        while matched < max_back && seq.get(p - matched) == seq.get(tip - matched) {
+            matched += 1;
+        }
+        let better = match best {
+            None => true,
+            Some((best_m, _)) => matched > best_m,
+        };
+        if better {
+            best = Some((matched, p));
+            if matched == MAX_CTX_SCAN {
+                break;
+            }
+        }
+    }
+    best
+}
+
+/// Extracts a high-confidence lookahead bonus token `pred_b` from slot `verify_k` of an over-drafted
+/// `DSparkDraftOutput` (`d_out.tokens.len() > verify_k`), then truncates `d_out` back to `verify_k`
+/// so round `t` verifies the exact `verify_k` draft tokens.
+pub(crate) fn extract_high_conf_dspark_pred_b(
+    d_out: &mut DSparkDraftOutput,
+    verify_k: usize,
+) -> Option<u32> {
+    let pred_b =
+        if verify_k >= 1 && d_out.tokens.len() > verify_k && d_out.top1_probs.len() > verify_k {
+            let min_draft_prob = d_out.top1_probs[..verify_k]
+                .iter()
+                .copied()
+                .fold(f32::INFINITY, f32::min);
+            let bonus_prob = d_out.top1_probs[verify_k];
+            (min_draft_prob >= DSPARK_PIPESPEC_MIN_DRAFT_PROB
+                && bonus_prob >= DSPARK_PIPESPEC_MIN_BONUS_PROB)
+                .then_some(d_out.tokens[verify_k])
+        } else {
+            None
+        };
+    if d_out.tokens.len() > verify_k {
+        d_out.tokens.truncate(verify_k);
+    }
+    if d_out.logits.len() > verify_k {
+        d_out.logits.truncate(verify_k);
+    }
+    if d_out.confidence.len() > verify_k {
+        d_out.confidence.truncate(verify_k);
+    }
+    if d_out.top1_probs.len() > verify_k {
+        d_out.top1_probs.truncate(verify_k);
+    }
+    if d_out.top2_tokens.len() > verify_k {
+        d_out.top2_tokens.truncate(verify_k);
+    }
+    if d_out.top2_probs.len() > verify_k {
+        d_out.top2_probs.truncate(verify_k);
+    }
+    pred_b
+}
+
+/// Predicts the exact next-round Stage-0 input token batch `[pred_b, pred_d0..]` for asynchronous
+/// `PipeSpec` prefetching right after Stage 0 returns round `t`'s boundary and BEFORE launching
+/// Stage 1.
+///
+/// Returns `None` on low-confidence rounds or whenever round `t + 1`'s batch shape cannot be
+/// predicted with high confidence (avoiding wasted Stage-0 compute on guaranteed misses).
+#[must_use]
+pub(crate) fn predict_pipespec_next_tokens(
+    history: &[u32],
+    verify_ids: &[u32],
+    mode: Dsv41SpecMode,
+    max_remaining_next: usize,
+    lookup_burst_max_draft: usize,
+    dspark_pred_b: Option<u32>,
+) -> Option<Vec<u32>> {
+    if max_remaining_next == 0 || verify_ids.is_empty() {
+        return None;
+    }
+    let tentative_tail = &verify_ids[1..];
+
+    // 1. High-confidence PromptLookup continuation on tentative `[history..., verify_ids[1..]]`.
+    if mode.uses_lookup() {
+        let ext_no_b = ExtSeq {
+            base: history,
+            tail: tentative_tail,
+            extra: None,
+        };
+        if let Some((_, p0)) = longest_exact_4gram_match(&ext_no_b) {
+            let pred_b = ext_no_b.get(p0 + 1);
+            if max_remaining_next == 1 {
+                return Some(vec![pred_b]);
+            }
+            let ext_with_b = ExtSeq {
+                base: history,
+                tail: tentative_tail,
+                extra: Some(pred_b),
+            };
+            if let Some((matched_next, p_next)) = longest_exact_4gram_match(&ext_with_b) {
+                let tile8_cap_next = (max_remaining_next - 1).min(DEFAULT_TILE8_MAX_DRAFT);
+                let burst_cap_next = (max_remaining_next - 1).min(lookup_burst_max_draft);
+                let cap_next = if matched_next >= PROMPT_LOOKUP_BURST_MIN_NGRAM {
+                    burst_cap_next
+                } else {
+                    tile8_cap_next
+                };
+                let avail = (ext_with_b.len() - 1 - p_next).min(cap_next);
+                let direct_ok = mode == Dsv41SpecMode::PromptLookup
+                    || avail >= HYBRID_EXACT_SPAN_DIRECT_MIN_LEN.min(tile8_cap_next);
+                if direct_ok {
+                    let mut pred = Vec::with_capacity(1 + avail);
+                    pred.push(pred_b);
+                    for i in 0..avail {
+                        pred.push(ext_with_b.get(p_next + 1 + i));
+                    }
+                    return Some(pred);
+                }
+            }
+        }
+    }
+
+    // 2. High-confidence DSpark continuation (verified drafts >= 0.70 and lookahead slot K >= 0.65).
+    if mode.uses_dspark()
+        && verify_ids.len() >= 2
+        && let Some(pred_b) = dspark_pred_b
+    {
+        if max_remaining_next == 1 {
+            return Some(vec![pred_b]);
+        }
+        if mode.uses_lookup() {
+            let ext_with_b = ExtSeq {
+                base: history,
+                tail: tentative_tail,
+                extra: Some(pred_b),
+            };
+            if let Some((matched_next, p_next)) = longest_exact_4gram_match(&ext_with_b) {
+                let tile8_cap_next = (max_remaining_next - 1).min(DEFAULT_TILE8_MAX_DRAFT);
+                let burst_cap_next = (max_remaining_next - 1).min(lookup_burst_max_draft);
+                let cap_next = if matched_next >= PROMPT_LOOKUP_BURST_MIN_NGRAM {
+                    burst_cap_next
+                } else {
+                    tile8_cap_next
+                };
+                let avail = (ext_with_b.len() - 1 - p_next).min(cap_next);
+                if avail >= HYBRID_EXACT_SPAN_DIRECT_MIN_LEN.min(tile8_cap_next) {
+                    let mut pred = Vec::with_capacity(1 + avail);
+                    pred.push(pred_b);
+                    for i in 0..avail {
+                        pred.push(ext_with_b.get(p_next + 1 + i));
+                    }
+                    return Some(pred);
+                }
+            }
+        }
+    }
+
+    None
+}
 
 /// Selected alternate branch `(slot, alt_token)` for 100% lossless 2-branch DSpark tree
 /// verification.
@@ -415,6 +646,10 @@ pub struct Dsv41SpecStats {
     pub stage0_net_ms: f64,
     /// Cumulative wall time spent in local Stage-1 execution during Remote-PP decode rounds (ms).
     pub stage1_ms: f64,
+    /// Number of asynchronous `PipeSpec` Stage-0 speculative prefetches submitted.
+    pub pipespec_submitted: u64,
+    /// Number of Remote-PP verify rounds served immediately from a matching `PipeSpec` prefetch.
+    pub pipespec_hits: u64,
 }
 
 impl Dsv41SpecStats {
@@ -568,6 +803,9 @@ pub struct Dsv41SpecSession {
     engine: Arc<Dsv41CpuEngine>,
     state: Dsv41State,
     stage0_client: Option<Dsv41Stage0Client>,
+    pipespec_enabled: bool,
+    has_pending_pipespec: bool,
+    history: Vec<u32>,
     mode: Dsv41SpecMode,
     dspark: Option<(DSparkDrafter, DSparkState)>,
     dfly2: Option<Dfly2Drafter>,
@@ -609,6 +847,9 @@ impl Dsv41SpecSession {
             engine,
             state,
             stage0_client: None,
+            pipespec_enabled: dsv41_pipespec_env_enabled(),
+            has_pending_pipespec: false,
+            history: Vec::new(),
             mode,
             dspark,
             dfly2: None,
@@ -663,6 +904,24 @@ impl Dsv41SpecSession {
     #[must_use]
     pub const fn stage0_client_mut(&mut self) -> Option<&mut Dsv41Stage0Client> {
         self.stage0_client.as_mut()
+    }
+
+    /// Returns whether asynchronous 2-stage `PipeSpec` pipeline overlap is enabled.
+    #[must_use]
+    pub const fn pipespec_enabled(&self) -> bool {
+        self.pipespec_enabled
+    }
+
+    /// Enables or disables asynchronous 2-stage `PipeSpec` pipeline overlap on Remote-PP rounds.
+    pub const fn set_pipespec_enabled(&mut self, enabled: bool) {
+        self.pipespec_enabled = enabled;
+    }
+
+    /// Builder configuring asynchronous 2-stage `PipeSpec` pipeline overlap.
+    #[must_use]
+    pub const fn with_pipespec(mut self, enabled: bool) -> Self {
+        self.pipespec_enabled = enabled;
+        self
     }
 
     /// Attaches a [`Dfly2Drafter`] (required for [`Dsv41SpecMode::DFly2`] / `DFly2WithLookup`).
@@ -767,7 +1026,10 @@ impl Dsv41SpecSession {
         self.state.reset();
         if let Some(ref mut client) = self.stage0_client {
             client.reset()?;
+            client.reset_pipespec_stats();
         }
+        self.has_pending_pipespec = false;
+        self.history.clear();
         if let Some((_, ref mut st)) = self.dspark {
             st.reset();
         }
@@ -792,12 +1054,35 @@ impl Dsv41SpecSession {
         start_pos: usize,
         opts: &Dsv41CaptureOpts,
         record_decode_timing: bool,
+        pipespec_prefetch: Option<(&[u32], usize, bool)>,
     ) -> Result<Dsv41StageOutput> {
         if let Some(ref mut client) = self.stage0_client {
             let t_s0 = Instant::now();
             let boundary =
-                client.forward_tokens(tokens, start_pos, opts.record_rollback_snapshot)?;
+                if self.pipespec_enabled && record_decode_timing && self.has_pending_pipespec {
+                    self.has_pending_pipespec = false;
+                    let (b, was_hit) = client.consume_or_forward_tokens(
+                        tokens,
+                        start_pos,
+                        opts.record_rollback_snapshot,
+                    )?;
+                    if was_hit {
+                        self.stats.pipespec_hits += 1;
+                    }
+                    b
+                } else {
+                    self.has_pending_pipespec = false;
+                    client.forward_tokens(tokens, start_pos, opts.record_rollback_snapshot)?
+                };
             let s0_ms = t_s0.elapsed().as_secs_f64() * 1e3;
+            if self.pipespec_enabled
+                && record_decode_timing
+                && let Some((pred_tokens, next_pos, pred_record_rollback)) = pipespec_prefetch
+            {
+                client.submit_spec_prefetch(pred_tokens, next_pos, pred_record_rollback)?;
+                self.stats.pipespec_submitted += 1;
+                self.has_pending_pipespec = true;
+            }
             let t_s1 = Instant::now();
             let out = self.engine.forward_stage(
                 &mut self.state,
@@ -831,6 +1116,7 @@ impl Dsv41SpecSession {
         if needs_rollback && let Some(ref mut client) = self.stage0_client {
             let t_rb = Instant::now();
             client.rollback_to(new_len)?;
+            self.has_pending_pipespec = false;
             let rb_ms = t_rb.elapsed().as_secs_f64() * 1e3;
             self.stats.stage0_net_ms += rb_ms;
             self.stats.verify_ms += rb_ms;
@@ -864,7 +1150,7 @@ impl Dsv41SpecSession {
         ensure!(!prompt.is_empty(), "prompt must be non-empty");
         self.reset()?;
         let opts = self.capture_opts(false, false);
-        let out = self.forward_target(prompt, 0, &opts, false)?;
+        let out = self.forward_target(prompt, 0, &opts, false, None)?;
         let logits = out
             .logits
             .as_ref()
@@ -887,6 +1173,8 @@ impl Dsv41SpecSession {
 
         self.lookup.observe_slice(prompt);
         self.lookup.observe_one(first_tok);
+        self.history.extend_from_slice(prompt);
+        self.history.push(first_tok);
         self.anchor_tok = Some(first_tok);
         Ok(first_tok)
     }
@@ -909,7 +1197,7 @@ impl Dsv41SpecSession {
         // 1. Plain single-token decode (or when only 1 token remains).
         if self.mode == Dsv41SpecMode::None || max_remaining == 1 {
             let opts = self.capture_opts(false, false);
-            let out = self.forward_target(&[anchor_tok], start_pos, &opts, true)?;
+            let out = self.forward_target(&[anchor_tok], start_pos, &opts, true, None)?;
             let logits = out.logits.as_ref().expect("logits");
             let next_tok = sample_logits_host(logits, &self.sampling, &mut self.rng);
             if let Some((ref drafter, ref mut st)) = self.dspark
@@ -922,6 +1210,7 @@ impl Dsv41SpecSession {
                 bridge.observe_accepted_taps(&out.dflash_taps, 1, start_pos)?;
             }
             self.lookup.observe_one(next_tok);
+            self.history.push(next_tok);
             self.anchor_tok = Some(next_tok);
             self.stats.rounds += 1;
             self.stats.total_tokens += 1;
@@ -938,6 +1227,7 @@ impl Dsv41SpecSession {
         let mut draft_logits: Option<Vec<Vec<f32>>> = None;
         let mut dflash_step: Option<Dflash2DraftStep> = None;
         let mut tree_branch: Option<DSparkTreeBranch> = None;
+        let mut dspark_pred_b: Option<u32> = None;
         let mut used_lookup = false;
 
         match self.mode {
@@ -973,6 +1263,16 @@ impl Dsv41SpecSession {
                         tile8_cap
                     };
                     let req_k = self.dspark_next_k.min(tree_max_primary).max(1);
+                    let want_pipespec_bonus = self.pipespec_enabled
+                        && self.stage0_client.is_some()
+                        && is_greedy
+                        && self.verify_policy == Dsv41VerifyPolicy::Exact
+                        && max_remaining > req_k + 1;
+                    let draft_k = if want_pipespec_bonus {
+                        (req_k + 1).min(DEFAULT_TILE8_MAX_DRAFT)
+                    } else {
+                        req_k
+                    };
                     let (drafter, st) = self
                         .dspark
                         .as_mut()
@@ -982,11 +1282,14 @@ impl Dsv41SpecSession {
                         anchor_tok,
                         &self.last_dspark_main_hidden,
                         start_pos - 1,
-                        req_k,
+                        draft_k,
                         self.sampling.temperature,
                         self.adaptive_conf_threshold,
                         &mut self.rng,
                     )?;
+                    if want_pipespec_bonus {
+                        dspark_pred_b = extract_high_conf_dspark_pred_b(&mut d_out, req_k);
+                    }
                     self.dspark_next_k = apply_dspark_adaptive_tile8(
                         &mut d_out,
                         base_bsz,
@@ -994,6 +1297,9 @@ impl Dsv41SpecSession {
                         DSPARK_ADAPTIVE_STOP_PROB,
                         DSPARK_ADAPTIVE_EXTEND_PROB,
                     );
+                    if d_out.tokens.len() < req_k {
+                        dspark_pred_b = None;
+                    }
                     if with_lookup {
                         let (toks, logits, lk_used) = resolve_hybrid_lookup_and_neural_with_burst(
                             &self.lookup,
@@ -1088,11 +1394,12 @@ impl Dsv41SpecSession {
         // If no draft tokens were proposed (e.g. standalone PromptLookup miss), run plain 1-token step.
         if draft_tokens.is_empty() {
             let opts = self.capture_opts(false, false);
-            let out = self.forward_target(&[anchor_tok], start_pos, &opts, true)?;
+            let out = self.forward_target(&[anchor_tok], start_pos, &opts, true, None)?;
             let logits = out.logits.as_ref().expect("logits");
             let next_tok = sample_logits_host(logits, &self.sampling, &mut self.rng);
             self.lookup.record_outcome(0, 0);
             self.lookup.observe_one(next_tok);
+            self.history.push(next_tok);
             self.anchor_tok = Some(next_tok);
             self.stats.rounds += 1;
             self.stats.total_tokens += 1;
@@ -1103,8 +1410,23 @@ impl Dsv41SpecSession {
         let mut verify_ids = Vec::with_capacity(draft_tokens.len() + 1);
         verify_ids.push(anchor_tok);
         verify_ids.extend_from_slice(&draft_tokens);
+        let pipespec_pred = if self.pipespec_enabled && self.stage0_client.is_some() {
+            predict_pipespec_next_tokens(
+                &self.history,
+                &verify_ids,
+                self.mode,
+                max_remaining.saturating_sub(verify_ids.len()),
+                self.lookup_burst_max_draft,
+                if used_lookup { None } else { dspark_pred_b },
+            )
+        } else {
+            None
+        };
+        let pipespec_arg = pipespec_pred
+            .as_deref()
+            .map(|toks| (toks, start_pos + verify_ids.len(), true));
         let opts = self.capture_opts(true, true);
-        let out = self.forward_target(&verify_ids, start_pos, &opts, true)?;
+        let out = self.forward_target(&verify_ids, start_pos, &opts, true, pipespec_arg)?;
         let verify_logits = out.logits.as_ref().expect("full verify logits");
 
         // 4. Verification (default Exact lossless, or opt-in Relaxed typical-acceptance).
@@ -1183,7 +1505,8 @@ impl Dsv41SpecSession {
             {
                 let alt_pos = start_pos + branch.slot + 1;
                 let alt_opts = self.capture_opts(false, false);
-                let alt_out = self.forward_target(&[branch.alt_token], alt_pos, &alt_opts, true)?;
+                let alt_out =
+                    self.forward_target(&[branch.alt_token], alt_pos, &alt_opts, true, None)?;
                 let alt_logits = alt_out.logits.as_ref().expect("alt bonus logits");
                 let bonus_alt = sample_logits_host(alt_logits, &self.sampling, &mut self.rng);
                 outcome.emitted.push(bonus_alt);
@@ -1233,6 +1556,7 @@ impl Dsv41SpecSession {
             self.lookup.record_outcome(0, 0);
         }
         self.lookup.observe_slice(&outcome.emitted);
+        self.history.extend_from_slice(&outcome.emitted);
 
         self.anchor_tok = outcome.emitted.last().copied();
         self.stats.rounds += 1;

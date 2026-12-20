@@ -70,8 +70,10 @@ use crate::{
         spec::{
             DSPARK_ADAPTIVE_EXTEND_PROB, DSPARK_ADAPTIVE_MAX_K, DSPARK_ADAPTIVE_STOP_PROB,
             DSparkTreeBranch, Dsv41VerifyPolicy, apply_dspark_adaptive_tile8,
-            resolve_hybrid_lookup_and_neural_with_burst, select_dspark_tree_branch,
-            should_use_lookup_direct, verify_full_vocab_coupled, verify_relaxed_acceptance,
+            dsv41_pipespec_env_enabled, extract_high_conf_dspark_pred_b,
+            predict_pipespec_next_tokens, resolve_hybrid_lookup_and_neural_with_burst,
+            select_dspark_tree_branch, should_use_lookup_direct, verify_full_vocab_coupled,
+            verify_relaxed_acceptance,
         },
         weights::{
             Dsv41HcWeights, Dsv41MoeWeights, SafetensorsShardIndex, TensorLoc,
@@ -6988,6 +6990,9 @@ struct GpuCacheSnapshot {
     has_gpu_final_norm: bool,
     dfly2_gpu_layers: Vec<usize>,
     alt_branch: Option<GpuAltBranchSnapshot>,
+    /// When `true`, SWA undo vectors live in `state.prev_win_undo_gpu` (archived across a
+    /// chained `PipeSpec` speculative prefetch so double rollback stays 100% lossless).
+    use_prev_undo: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -7132,6 +7137,9 @@ pub struct Dsv41CudaState {
     /// Persistent per-layer GPU rollback undo buffers (`[undo_cap * head_dim]`).
     win_undo_gpu: Vec<CudaSlice<u16>>,
     win_undo_gen: u64,
+    /// Secondary per-layer GPU rollback undo buffers preserving the immediately preceding
+    /// speculative verify snapshot across a chained `PipeSpec` Stage-0 prefetch.
+    prev_win_undo_gpu: Vec<CudaSlice<u16>>,
     cuda_graph_enabled: bool,
     graph_cache: Dsv41CudaGraphCache,
     pub engram_hash: Option<NgramHashState>,
@@ -7151,6 +7159,7 @@ pub struct Dsv41CudaState {
     /// Last accepted DSpark target tap row `[n_dspark_targets * hidden_size]` BF16 kept on GPU.
     last_dspark_tap_gpu: CudaSlice<u16>,
     last_snapshot: Option<GpuCacheSnapshot>,
+    prev_snapshot: Option<GpuCacheSnapshot>,
 }
 
 impl Dsv41CudaState {
@@ -7208,6 +7217,47 @@ impl Dsv41CudaState {
         if changed {
             self.win_undo_gen = self.win_undo_gen.wrapping_add(1);
         }
+        Ok(())
+    }
+
+    fn archive_last_snapshot_for_chained_rollback(&mut self, start_pos: usize) -> Result<()> {
+        let should_archive = self
+            .last_snapshot
+            .as_ref()
+            .is_some_and(|prev| prev.end_pos == start_pos && !prev.use_prev_undo);
+        if !should_archive {
+            self.prev_snapshot = None;
+            return Ok(());
+        }
+        let mut prev = self.last_snapshot.take().expect("checked above");
+        let prev_steps = prev.end_pos.saturating_sub(prev.start_pos);
+        if self.prev_win_undo_gpu.len() != self.layers.len() {
+            self.prev_win_undo_gpu = self
+                .layers
+                .iter()
+                .map(|l| {
+                    self.stream
+                        .alloc_zeros::<u16>(prev_steps.max(1) * l.head_dim)
+                })
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+        }
+        for (li, layer) in self.layers.iter().enumerate() {
+            let needed = prev_steps * layer.head_dim;
+            if needed > self.prev_win_undo_gpu[li].len() {
+                let next = needed
+                    .next_power_of_two()
+                    .max(self.prev_win_undo_gpu[li].len() * 2);
+                self.prev_win_undo_gpu[li] = self.stream.alloc_zeros::<u16>(next)?;
+            }
+            if needed > 0 {
+                self.stream.memcpy_dtod(
+                    &self.win_undo_gpu[li].slice(0..needed),
+                    &mut self.prev_win_undo_gpu[li].slice_mut(0..needed),
+                )?;
+            }
+        }
+        prev.use_prev_undo = true;
+        self.prev_snapshot = Some(prev);
         Ok(())
     }
 
@@ -7272,6 +7322,7 @@ impl Dsv41CudaState {
         self.stream.memset_zeros(&mut self.prev_final_norm_gpu)?;
         self.stream.memset_zeros(&mut self.last_dspark_tap_gpu)?;
         self.last_snapshot = None;
+        self.prev_snapshot = None;
         Ok(())
     }
 
@@ -7290,6 +7341,18 @@ impl Dsv41CudaState {
             .last_snapshot
             .take()
             .ok_or_else(|| anyhow::anyhow!("rollback_to({new_len}) called without snapshot"))?;
+        if !snap.use_prev_undo
+            && new_len < snap.start_pos
+            && self
+                .prev_snapshot
+                .as_ref()
+                .is_some_and(|ps| ps.end_pos == snap.start_pos && new_len >= ps.start_pos)
+        {
+            let mid = snap.start_pos;
+            self.last_snapshot = Some(snap);
+            self.rollback_to(mid)?;
+            return self.rollback_to(new_len);
+        }
         ensure!(
             new_len >= snap.start_pos && new_len <= snap.end_pos && self.seq_len == snap.end_pos,
             "rollback_to({new_len}) outside snapshot range [{}..={}] (seq_len={})",
@@ -7299,13 +7362,18 @@ impl Dsv41CudaState {
         );
         let delta = new_len - snap.start_pos;
         let steps = snap.end_pos - snap.start_pos;
+        let undo_bufs = if snap.use_prev_undo {
+            &self.prev_win_undo_gpu
+        } else {
+            &self.win_undo_gpu
+        };
 
         for (li, layer) in self.layers.iter_mut().enumerate() {
             let hd = layer.head_dim;
             for t in (delta..steps).rev() {
                 let slot = snap.win_undo_slots[li][t];
                 self.stream.memcpy_dtod(
-                    &self.win_undo_gpu[li].slice(t * hd..(t + 1) * hd),
+                    &undo_bufs[li].slice(t * hd..(t + 1) * hd),
                     &mut layer.window_kv_gpu.slice_mut(slot * hd..(slot + 1) * hd),
                 )?;
             }
@@ -7395,6 +7463,17 @@ impl Dsv41CudaState {
         }
 
         self.seq_len = new_len;
+        if !snap.use_prev_undo
+            && new_len == snap.start_pos
+            && self
+                .prev_snapshot
+                .as_ref()
+                .is_some_and(|ps| ps.end_pos == new_len)
+        {
+            self.last_snapshot = self.prev_snapshot.take();
+        } else {
+            self.prev_snapshot = None;
+        }
         Ok(())
     }
 
@@ -7829,7 +7908,15 @@ impl Dsv41CudaEngine {
         let engram_token_map = if stage_engram_layers.is_empty() {
             None
         } else {
-            Some(load_or_build_compressed_token_map(dir)?)
+            let (map, csize) = load_or_build_compressed_token_map(dir)?;
+            if cfg.engram_compressed_vocab_size > 0 {
+                ensure!(
+                    csize == cfg.engram_compressed_vocab_size,
+                    "Engram compressed_vocab_size mismatch: built {csize} vs config.json {}",
+                    cfg.engram_compressed_vocab_size
+                );
+            }
+            Some((map, csize))
         };
         let active_engram_cache = if stage_engram_layers.is_empty() {
             0
@@ -8163,6 +8250,7 @@ impl Dsv41CudaEngine {
             scratch,
             win_undo_gpu,
             win_undo_gen: 0,
+            prev_win_undo_gpu: Vec::new(),
             cuda_graph_enabled: dsv41_cuda_graph_env_enabled(),
             graph_cache: Dsv41CudaGraphCache::new(kgen),
             engram_hash,
@@ -8175,6 +8263,7 @@ impl Dsv41CudaEngine {
             prev_final_norm_gpu: stream.alloc_zeros::<u16>(d)?,
             last_dspark_tap_gpu: stream.alloc_zeros::<u16>((n_dspark_targets * d).max(1))?,
             last_snapshot: None,
+            prev_snapshot: None,
         })
     }
 
@@ -8292,7 +8381,10 @@ impl Dsv41CudaEngine {
         // Ensure persistent scratch arena & rollback buffers cover `seq_len` (0 allocs steady-state).
         state.scratch.ensure_seq_len(stream, cfg, seq_len)?;
         if capture.record_rollback_snapshot {
+            state.archive_last_snapshot_for_chained_rollback(start_pos)?;
             state.ensure_win_undo_cap(seq_len)?;
+        } else {
+            state.prev_snapshot = None;
         }
 
         // Canonicalize double-buffered scratch pointers at step start (both buffers are
@@ -9202,6 +9294,7 @@ impl Dsv41CudaEngine {
                 has_gpu_final_norm: is_last,
                 dfly2_gpu_layers: capture.capture_dfly2_target_layers.clone(),
                 alt_branch: alt_branch_snap,
+                use_prev_undo: false,
             })
         } else {
             None
@@ -12289,7 +12382,7 @@ impl Dsv41CudaDSpark {
         let win = cfg.sliding_window;
         let bsz = cfg
             .dspark_block_size
-            .max(DSPARK_ADAPTIVE_MAX_K)
+            .max(DEFAULT_TILE8_MAX_DRAFT)
             .min(DEFAULT_TILE8_MAX_DRAFT);
         let inter = cfg.moe_intermediate_size;
         let mix_hc = (2 + hc) * hc;
@@ -15251,6 +15344,9 @@ pub struct Dsv41CudaSpecSession {
     engine: Arc<Dsv41CudaEngine>,
     state: Dsv41CudaState,
     stage0_client: Option<Dsv41Stage0Client>,
+    pipespec_enabled: bool,
+    has_pending_pipespec: bool,
+    history: Vec<u32>,
     mode: Dsv41SpecMode,
     dspark_gpu: Option<Dsv41CudaDSpark>,
     dfly2_gpu: Option<Result<Dsv41CudaDfly2>>,
@@ -15288,6 +15384,9 @@ impl Dsv41CudaSpecSession {
             engine,
             state,
             stage0_client: None,
+            pipespec_enabled: dsv41_pipespec_env_enabled(),
+            has_pending_pipespec: false,
+            history: Vec::new(),
             mode,
             dspark_gpu,
             dfly2_gpu: None,
@@ -15418,6 +15517,24 @@ impl Dsv41CudaSpecSession {
     #[must_use]
     pub const fn stage0_client_mut(&mut self) -> Option<&mut Dsv41Stage0Client> {
         self.stage0_client.as_mut()
+    }
+
+    /// Returns whether asynchronous 2-stage `PipeSpec` pipeline overlap is enabled.
+    #[must_use]
+    pub const fn pipespec_enabled(&self) -> bool {
+        self.pipespec_enabled
+    }
+
+    /// Enables or disables asynchronous 2-stage `PipeSpec` pipeline overlap on Remote-PP rounds.
+    pub const fn set_pipespec_enabled(&mut self, enabled: bool) {
+        self.pipespec_enabled = enabled;
+    }
+
+    /// Builder configuring asynchronous 2-stage `PipeSpec` pipeline overlap.
+    #[must_use]
+    pub const fn with_pipespec(mut self, enabled: bool) -> Self {
+        self.pipespec_enabled = enabled;
+        self
     }
 
     /// Attaches a DFly-2 drafter, uploading it onto the GPU immediately only when the active mode
@@ -15629,7 +15746,10 @@ impl Dsv41CudaSpecSession {
         self.state.reset()?;
         if let Some(ref mut client) = self.stage0_client {
             client.reset()?;
+            client.reset_pipespec_stats();
         }
+        self.has_pending_pipespec = false;
+        self.history.clear();
         if let Some(ref mut dspark) = self.dspark_gpu {
             dspark.reset()?;
         }
@@ -15662,9 +15782,14 @@ impl Dsv41CudaSpecSession {
             fwd_mode,
             record_decode_timing,
             None,
+            None,
         )
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal CUDA stage forward helper unifying Remote-PP PipeSpec overlap and local single-pass tree verify"
+    )]
     fn forward_target_fast_with_tree(
         &mut self,
         tokens: &[u32],
@@ -15673,6 +15798,7 @@ impl Dsv41CudaSpecSession {
         fwd_mode: GpuForwardMode,
         record_decode_timing: bool,
         tree_branch: Option<usize>,
+        pipespec_prefetch: Option<(&[u32], usize, bool)>,
     ) -> Result<FastStageResult> {
         if let Some(ref mut client) = self.stage0_client {
             ensure!(
@@ -15681,8 +15807,30 @@ impl Dsv41CudaSpecSession {
             );
             let t_s0 = Instant::now();
             let boundary =
-                client.forward_tokens(tokens, start_pos, opts.record_rollback_snapshot)?;
+                if self.pipespec_enabled && record_decode_timing && self.has_pending_pipespec {
+                    self.has_pending_pipespec = false;
+                    let (b, was_hit) = client.consume_or_forward_tokens(
+                        tokens,
+                        start_pos,
+                        opts.record_rollback_snapshot,
+                    )?;
+                    if was_hit {
+                        self.stats.pipespec_hits += 1;
+                    }
+                    b
+                } else {
+                    self.has_pending_pipespec = false;
+                    client.forward_tokens(tokens, start_pos, opts.record_rollback_snapshot)?
+                };
             let s0_ms = t_s0.elapsed().as_secs_f64() * 1e3;
+            if self.pipespec_enabled
+                && record_decode_timing
+                && let Some((pred_tokens, next_pos, pred_record_rollback)) = pipespec_prefetch
+            {
+                client.submit_spec_prefetch(pred_tokens, next_pos, pred_record_rollback)?;
+                self.stats.pipespec_submitted += 1;
+                self.has_pending_pipespec = true;
+            }
             let t_s1 = Instant::now();
             let res = self.engine.forward_stage_cuda_internal(
                 &mut self.state,
@@ -15724,6 +15872,7 @@ impl Dsv41CudaSpecSession {
         if needs_rollback && let Some(ref mut client) = self.stage0_client {
             let t_rb = Instant::now();
             client.rollback_to(new_len)?;
+            self.has_pending_pipespec = false;
             let rb_ms = t_rb.elapsed().as_secs_f64() * 1e3;
             self.stats.stage0_net_ms += rb_ms;
             self.stats.verify_ms += rb_ms;
@@ -15813,6 +15962,8 @@ impl Dsv41CudaSpecSession {
 
         self.lookup.observe_slice(prompt);
         self.lookup.observe_one(first_tok);
+        self.history.extend_from_slice(prompt);
+        self.history.push(first_tok);
         self.anchor_tok = Some(first_tok);
         Ok(first_tok)
     }
@@ -15867,6 +16018,7 @@ impl Dsv41CudaSpecSession {
                 bridge.observe_accepted_taps(&res.output.dflash_taps, 1, start_pos)?;
             }
             self.lookup.observe_one(next_tok);
+            self.history.push(next_tok);
             self.anchor_tok = Some(next_tok);
             self.stats.rounds += 1;
             self.stats.total_tokens += 1;
@@ -15880,6 +16032,7 @@ impl Dsv41CudaSpecSession {
         let mut draft_logits: Option<Vec<Vec<f32>>> = None;
         let mut dflash_step: Option<Dflash2DraftStep> = None;
         let mut tree_branch: Option<DSparkTreeBranch> = None;
+        let mut dspark_pred_b: Option<u32> = None;
         let mut used_lookup = false;
 
         match self.mode {
@@ -15915,6 +16068,16 @@ impl Dsv41CudaSpecSession {
                         tile8_cap
                     };
                     let req_k = self.dspark_next_k.min(tree_max_primary).max(1);
+                    let want_pipespec_bonus = self.pipespec_enabled
+                        && self.stage0_client.is_some()
+                        && is_greedy
+                        && self.verify_policy == Dsv41VerifyPolicy::Exact
+                        && max_remaining > req_k + 1;
+                    let draft_k = if want_pipespec_bonus {
+                        (req_k + 1).min(DEFAULT_TILE8_MAX_DRAFT)
+                    } else {
+                        req_k
+                    };
                     let dspark = self
                         .dspark_gpu
                         .as_mut()
@@ -15924,11 +16087,14 @@ impl Dsv41CudaSpecSession {
                         anchor_tok,
                         &self.state.last_dspark_tap_gpu,
                         start_pos - 1,
-                        req_k,
+                        draft_k,
                         self.sampling.temperature,
                         self.adaptive_conf_threshold,
                         &mut self.rng,
                     )?;
+                    if want_pipespec_bonus {
+                        dspark_pred_b = extract_high_conf_dspark_pred_b(&mut d_out, req_k);
+                    }
                     self.dspark_next_k = apply_dspark_adaptive_tile8(
                         &mut d_out,
                         base_bsz,
@@ -15936,6 +16102,9 @@ impl Dsv41CudaSpecSession {
                         DSPARK_ADAPTIVE_STOP_PROB,
                         DSPARK_ADAPTIVE_EXTEND_PROB,
                     );
+                    if d_out.tokens.len() < req_k {
+                        dspark_pred_b = None;
+                    }
                     let neural_logits_opt =
                         (!d_out.logits.is_empty()).then_some(d_out.logits.as_slice());
                     if with_lookup {
@@ -16051,6 +16220,7 @@ impl Dsv41CudaSpecSession {
             };
             self.lookup.record_outcome(0, 0);
             self.lookup.observe_one(next_tok);
+            self.history.push(next_tok);
             self.anchor_tok = Some(next_tok);
             self.stats.rounds += 1;
             self.stats.total_tokens += 1;
@@ -16066,6 +16236,21 @@ impl Dsv41CudaSpecSession {
         if let Some(br) = single_pass_tree {
             verify_ids.push(br.alt_token);
         }
+        let pipespec_pred = if self.pipespec_enabled && self.stage0_client.is_some() {
+            predict_pipespec_next_tokens(
+                &self.history,
+                &verify_ids,
+                self.mode,
+                max_remaining.saturating_sub(verify_ids.len()),
+                self.lookup_burst_max_draft,
+                if used_lookup { None } else { dspark_pred_b },
+            )
+        } else {
+            None
+        };
+        let pipespec_arg = pipespec_pred
+            .as_deref()
+            .map(|toks| (toks, start_pos + verify_ids.len(), true));
         let opts = self.capture_opts(true, true);
         let verify_mode = match self.verify_policy {
             Dsv41VerifyPolicy::Relaxed { .. } => GpuForwardMode::GpuLogitsAll,
@@ -16084,6 +16269,7 @@ impl Dsv41CudaSpecSession {
             verify_mode,
             true,
             single_pass_tree.map(|b| b.slot),
+            pipespec_arg,
         )?;
 
         let mut outcome: Dflash2VerifyOutcome = match self.verify_policy {
@@ -16282,6 +16468,7 @@ impl Dsv41CudaSpecSession {
             self.lookup.record_outcome(0, 0);
         }
         self.lookup.observe_slice(&outcome.emitted);
+        self.history.extend_from_slice(&outcome.emitted);
 
         self.anchor_tok = outcome.emitted.last().copied();
         self.stats.rounds += 1;

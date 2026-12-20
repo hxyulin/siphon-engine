@@ -1195,20 +1195,25 @@ fn run_decoder_bench_core<B: DecoderBackend>(
     Ok(())
 }
 
-/// Resolves `--spec <MODE>` for DeepSeek-V4.1 checkpoints.
-fn resolve_dsv41_spec_mode_and_policy(
+/// Resolves `--spec <MODE>[:relaxed[=ALPHA]][:pipespec|:nopipespec]` for DeepSeek-V4.1.
+fn resolve_dsv41_spec_options(
     raw: &str,
     has_dfly2: bool,
     has_dspark: bool,
 ) -> Result<(
     siphon_runtime::dsv41::Dsv41SpecMode,
     siphon_runtime::dsv41::Dsv41VerifyPolicy,
+    Option<bool>,
 )> {
     use siphon_runtime::dsv41::{Dsv41SpecMode, Dsv41VerifyPolicy};
     let lower = raw.trim().to_ascii_lowercase();
-    let (mode_str, policy) = if let Some((base, suffix)) = lower.split_once(':') {
-        let pol = if suffix == "relaxed" {
-            Dsv41VerifyPolicy::RELAXED_DEFAULT
+    let mut parts = lower.split(':');
+    let mode_str = parts.next().unwrap_or("");
+    let mut policy = Dsv41VerifyPolicy::Exact;
+    let mut pipespec_override: Option<bool> = None;
+    for suffix in parts {
+        if suffix == "relaxed" {
+            policy = Dsv41VerifyPolicy::RELAXED_DEFAULT;
         } else if let Some(alpha_raw) = suffix.strip_prefix("relaxed=") {
             let alpha: f32 = alpha_raw
                 .parse()
@@ -1217,17 +1222,24 @@ fn resolve_dsv41_spec_mode_and_policy(
                 (0.0..=1.0).contains(&alpha),
                 "relaxed alpha must be in [0.0, 1.0], got {alpha}"
             );
-            Dsv41VerifyPolicy::Relaxed {
+            policy = Dsv41VerifyPolicy::Relaxed {
                 alpha,
                 min_prob: 0.05,
-            }
+            };
+        } else if matches!(
+            suffix,
+            "pipespec" | "pipespec=1" | "pipespec=on" | "pipespec=true"
+        ) {
+            pipespec_override = Some(true);
+        } else if matches!(
+            suffix,
+            "nopipespec" | "pipespec=0" | "pipespec=off" | "pipespec=false"
+        ) {
+            pipespec_override = Some(false);
         } else {
-            bail!("unsupported DeepSeek-V4.1 spec policy suffix `:{suffix}` in `{raw}`");
-        };
-        (base, pol)
-    } else {
-        (lower.as_str(), Dsv41VerifyPolicy::Exact)
-    };
+            bail!("unsupported DeepSeek-V4.1 spec suffix `:{suffix}` in `{raw}`");
+        }
+    }
     let mode = match mode_str {
         "none" => Dsv41SpecMode::None,
         "dspark" => Dsv41SpecMode::DSpark,
@@ -1249,15 +1261,15 @@ fn resolve_dsv41_spec_mode_and_policy(
         }
         other => bail!("unsupported DeepSeek-V4.1 --spec mode `{other}`"),
     };
-    Ok((mode, policy))
+    Ok((mode, policy, pipespec_override))
 }
 
-fn resolve_dsv41_spec_mode(
-    raw: &str,
-    has_dfly2: bool,
-    has_dspark: bool,
-) -> Result<siphon_runtime::dsv41::Dsv41SpecMode> {
-    Ok(resolve_dsv41_spec_mode_and_policy(raw, has_dfly2, has_dspark)?.0)
+fn format_pipespec_suffix(st: &siphon_runtime::dsv41::Dsv41SpecStats) -> String {
+    if st.pipespec_submitted > 0 {
+        format!(" | pipespec={}/{}", st.pipespec_hits, st.pipespec_submitted)
+    } else {
+        String::new()
+    }
 }
 
 /// Benchmarks a DeepSeek-V4.1-Flash checkpoint on CPU or CUDA GPU, supporting single-node
@@ -1396,8 +1408,8 @@ pub(super) fn run_dsv41_bench(
                 }
             };
             let remote = stage0_client.remote_info();
-            let spec_mode =
-                resolve_dsv41_spec_mode(&args.spec, args.dfly2.is_some(), engine.has_dspark())?;
+            let (spec_mode, spec_policy, pipespec_override) =
+                resolve_dsv41_spec_options(&args.spec, args.dfly2.is_some(), engine.has_dspark())?;
             if matches!(
                 spec_mode,
                 Dsv41SpecMode::DFly2 | Dsv41SpecMode::DFly2WithLookup
@@ -1408,24 +1420,29 @@ pub(super) fn run_dsv41_bench(
                     args.spec
                 );
             }
+            let has_dspark = engine.has_dspark();
+            let mut session = Dsv41CudaSpecSession::new(engine, spec_mode)?
+                .with_stage0_client(stage0_client)?
+                .with_sampling(sampling, args.seed)
+                .with_verify_policy(spec_policy);
+            if let Some(en) = pipespec_override {
+                session.set_pipespec_enabled(en);
+            }
+            if let Some(ref dfly_dir) = args.dfly2 {
+                session = session.with_cuda_dfly2_dir(dfly_dir)?;
+            }
             eprintln!(
-                "DeepSeek-V4.1 Remote-PP (Cuda, {spec_mode:?}, wire={}, kv_nvfp4={}, int8_lm_head={}, host_embed={}): stage0={peer_addr} [{}..{}) + local [{}..{})",
+                "DeepSeek-V4.1 Remote-PP (Cuda, {spec_mode:?}, wire={}, pipespec={}, kv_nvfp4={}, int8_lm_head={}, host_embed={}): stage0={peer_addr} [{}..{}) + local [{}..{})",
                 wire_fmt.as_str(),
+                session.pipespec_enabled(),
                 cuda_opts.kv_nvfp4,
                 cuda_opts.int8_lm_head,
                 cuda_opts.host_embed,
                 remote.stage_start,
                 remote.stage_end,
-                engine.stage_start(),
-                engine.stage_end(),
+                remote.stage_end,
+                cfg.num_hidden_layers,
             );
-            let has_dspark = engine.has_dspark();
-            let mut session = Dsv41CudaSpecSession::new(engine, spec_mode)?
-                .with_stage0_client(stage0_client)?
-                .with_sampling(sampling, args.seed);
-            if let Some(ref dfly_dir) = args.dfly2 {
-                session = session.with_cuda_dfly2_dir(dfly_dir)?;
-            }
             eprintln!("{}", session.mem_stats().format_summary());
             if let Some(ref sock_path) = args.control_sock {
                 return serve_dsv41_control_sock(
@@ -1451,8 +1468,9 @@ pub(super) fn run_dsv41_bench(
             let dec_dt = t_dec.elapsed().as_secs_f64();
             let dec_toks = generated.len().saturating_sub(1);
             let st = session.stats();
+            let ps_note = format_pipespec_suffix(&st);
             println!(
-                "DeepSeek-V4.1 CUDA Remote-PP ({spec_mode:?}, wire={}) | Prefill: {} tok in {:.3}s ({:.1} tok/s) | Decode: {} tok in {:.3}s ({:.2} tok/s) | rounds={} accept={}/{} ({:.2} tok/round) | timing: {}",
+                "DeepSeek-V4.1 CUDA Remote-PP ({spec_mode:?}, wire={}) | Prefill: {} tok in {:.3}s ({:.1} tok/s) | Decode: {} tok in {:.3}s ({:.2} tok/s) | rounds={} accept={}/{} ({:.2} tok/round) | timing: {}{ps_note}",
                 wire_fmt.as_str(),
                 prompt_ids.len(),
                 pre_dt,
@@ -1480,7 +1498,8 @@ pub(super) fn run_dsv41_bench(
         };
         let remote = stage0_client.remote_info();
         let has_dspark = !weights.mtp.is_empty() && cfg.dspark_block_size > 0;
-        let spec_mode = resolve_dsv41_spec_mode(&args.spec, args.dfly2.is_some(), has_dspark)?;
+        let (spec_mode, spec_policy, pipespec_override) =
+            resolve_dsv41_spec_options(&args.spec, args.dfly2.is_some(), has_dspark)?;
         let dfly2_weights = args
             .dfly2
             .as_deref()
@@ -1496,23 +1515,28 @@ pub(super) fn run_dsv41_bench(
                 args.spec
             );
         }
+
+        let engine = Arc::new(Dsv41CpuEngine::new(Arc::clone(&weights))?);
+        let mut session = Dsv41SpecSession::new(engine, spec_mode)?
+            .with_stage0_client(stage0_client)?
+            .with_sampling(sampling, args.seed)
+            .with_verify_policy(spec_policy);
+        if let Some(en) = pipespec_override {
+            session.set_pipespec_enabled(en);
+        }
+        if let Some(dw) = dfly2_weights {
+            let dr = Dfly2Drafter::new(Arc::clone(&weights), dw)?;
+            session = session.with_dfly2(dr);
+        }
         eprintln!(
-            "DeepSeek-V4.1 Remote-PP ({backend:?}, {spec_mode:?}, wire={}): stage0={peer_addr} [{}..{}) + local [{}..{})",
+            "DeepSeek-V4.1 Remote-PP ({backend:?}, {spec_mode:?}, wire={}, pipespec={}): stage0={peer_addr} [{}..{}) + local [{}..{})",
             wire_fmt.as_str(),
+            session.pipespec_enabled(),
             remote.stage_start,
             remote.stage_end,
             weights.stage_start,
             weights.stage_end
         );
-
-        let engine = Arc::new(Dsv41CpuEngine::new(Arc::clone(&weights))?);
-        let mut session = Dsv41SpecSession::new(engine, spec_mode)?
-            .with_stage0_client(stage0_client)?
-            .with_sampling(sampling, args.seed);
-        if let Some(dw) = dfly2_weights {
-            let dr = Dfly2Drafter::new(Arc::clone(&weights), dw)?;
-            session = session.with_dfly2(dr);
-        }
         if let Some(ref sock_path) = args.control_sock {
             return serve_dsv41_control_sock(
                 sock_path,
@@ -1537,8 +1561,9 @@ pub(super) fn run_dsv41_bench(
         let dec_dt = t_dec.elapsed().as_secs_f64();
         let dec_toks = generated.len().saturating_sub(1);
         let st = session.stats();
+        let ps_note = format_pipespec_suffix(&st);
         println!(
-            "DeepSeek-V4.1 CPU Remote-PP ({spec_mode:?}, wire={}) | Prefill: {} tok in {:.3}s ({:.1} tok/s) | Decode: {} tok in {:.3}s ({:.2} tok/s) | rounds={} accept={}/{} ({:.2} tok/round) | timing: {}",
+            "DeepSeek-V4.1 CPU Remote-PP ({spec_mode:?}, wire={}) | Prefill: {} tok in {:.3}s ({:.1} tok/s) | Decode: {} tok in {:.3}s ({:.2} tok/s) | rounds={} accept={}/{} ({:.2} tok/round) | timing: {}{ps_note}",
             wire_fmt.as_str(),
             prompt_ids.len(),
             pre_dt,
@@ -1740,8 +1765,8 @@ pub(super) fn run_dsv41_bench(
             dev,
             cuda_opts,
         )?);
-        let spec_mode =
-            resolve_dsv41_spec_mode(&args.spec, args.dfly2.is_some(), engine.has_dspark())?;
+        let (spec_mode, spec_policy, pipespec_override) =
+            resolve_dsv41_spec_options(&args.spec, args.dfly2.is_some(), engine.has_dspark())?;
         if matches!(
             spec_mode,
             Dsv41SpecMode::DFly2 | Dsv41SpecMode::DFly2WithLookup
@@ -1753,8 +1778,12 @@ pub(super) fn run_dsv41_bench(
             );
         }
         let has_dspark = engine.has_dspark();
-        let mut session =
-            Dsv41CudaSpecSession::new(engine, spec_mode)?.with_sampling(sampling, args.seed);
+        let mut session = Dsv41CudaSpecSession::new(engine, spec_mode)?
+            .with_sampling(sampling, args.seed)
+            .with_verify_policy(spec_policy);
+        if let Some(en) = pipespec_override {
+            session.set_pipespec_enabled(en);
+        }
         if let Some(ref dfly_dir) = args.dfly2 {
             session = session.with_cuda_dfly2_dir(dfly_dir)?;
         }
@@ -1808,7 +1837,8 @@ pub(super) fn run_dsv41_bench(
         engram_cache_bytes,
     )?);
     let has_dspark = !weights.mtp.is_empty() && cfg.dspark_block_size > 0;
-    let spec_mode = resolve_dsv41_spec_mode(&args.spec, args.dfly2.is_some(), has_dspark)?;
+    let (spec_mode, spec_policy, pipespec_override) =
+        resolve_dsv41_spec_options(&args.spec, args.dfly2.is_some(), has_dspark)?;
     let dfly2_weights = args
         .dfly2
         .as_deref()
@@ -1826,7 +1856,12 @@ pub(super) fn run_dsv41_bench(
     }
 
     let engine = Arc::new(Dsv41CpuEngine::new(Arc::clone(&weights))?);
-    let mut session = Dsv41SpecSession::new(engine, spec_mode)?.with_sampling(sampling, args.seed);
+    let mut session = Dsv41SpecSession::new(engine, spec_mode)?
+        .with_sampling(sampling, args.seed)
+        .with_verify_policy(spec_policy);
+    if let Some(en) = pipespec_override {
+        session.set_pipespec_enabled(en);
+    }
     if let Some(dw) = dfly2_weights {
         let dr = Dfly2Drafter::new(Arc::clone(&weights), dw)?;
         session = session.with_dfly2(dr);
@@ -1913,50 +1948,75 @@ impl Dsv41ControlBackend {
         }
     }
 
+    fn pipespec_enabled(&self) -> bool {
+        match self {
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            Self::Cuda(s) => s.pipespec_enabled(),
+            Self::Cpu(s) => s.pipespec_enabled(),
+        }
+    }
+
+    fn set_pipespec_enabled(&mut self, enabled: bool) {
+        match self {
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            Self::Cuda(s) => s.set_pipespec_enabled(enabled),
+            Self::Cpu(s) => s.set_pipespec_enabled(enabled),
+        }
+    }
+
     fn run_bench(
         &mut self,
         mode: siphon_runtime::dsv41::Dsv41SpecMode,
         policy: siphon_runtime::dsv41::Dsv41VerifyPolicy,
+        pipespec_override: Option<bool>,
         steps: usize,
         prompt_ids: &[u32],
     ) -> Result<(f64, f64, Vec<u32>, siphon_runtime::dsv41::Dsv41SpecStats)> {
         ensure!(steps > 0, "steps must be > 0");
         ensure!(!prompt_ids.is_empty(), "prompt must be non-empty");
-        match self {
-            #[cfg(any(target_os = "linux", target_os = "windows"))]
-            Self::Cuda(s) => {
-                s.set_mode(mode)?;
-                s.set_verify_policy(policy);
-                let t_pre = Instant::now();
-                let first = s.prefill(prompt_ids)?;
-                let pre_dt = t_pre.elapsed().as_secs_f64();
-                let mut generated = vec![first];
-                let t_dec = Instant::now();
-                while generated.len() < steps {
-                    let chunk = s.step_round(steps - generated.len())?;
-                    generated.extend_from_slice(&chunk);
-                }
-                generated.truncate(steps);
-                let dec_dt = t_dec.elapsed().as_secs_f64();
-                Ok((pre_dt, dec_dt, generated, s.stats()))
-            }
-            Self::Cpu(s) => {
-                s.set_mode(mode)?;
-                s.set_verify_policy(policy);
-                let t_pre = Instant::now();
-                let first = s.prefill(prompt_ids)?;
-                let pre_dt = t_pre.elapsed().as_secs_f64();
-                let mut generated = vec![first];
-                let t_dec = Instant::now();
-                while generated.len() < steps {
-                    let chunk = s.step_round(steps - generated.len())?;
-                    generated.extend_from_slice(&chunk);
-                }
-                generated.truncate(steps);
-                let dec_dt = t_dec.elapsed().as_secs_f64();
-                Ok((pre_dt, dec_dt, generated, s.stats()))
-            }
+        let prev_pipespec = self.pipespec_enabled();
+        if let Some(en) = pipespec_override {
+            self.set_pipespec_enabled(en);
         }
+        let res = match self {
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            Self::Cuda(s) => (|| -> Result<_> {
+                s.set_mode(mode)?;
+                s.set_verify_policy(policy);
+                let t_pre = Instant::now();
+                let first = s.prefill(prompt_ids)?;
+                let pre_dt = t_pre.elapsed().as_secs_f64();
+                let mut generated = vec![first];
+                let t_dec = Instant::now();
+                while generated.len() < steps {
+                    let chunk = s.step_round(steps - generated.len())?;
+                    generated.extend_from_slice(&chunk);
+                }
+                generated.truncate(steps);
+                let dec_dt = t_dec.elapsed().as_secs_f64();
+                Ok((pre_dt, dec_dt, generated, s.stats()))
+            })(),
+            Self::Cpu(s) => (|| -> Result<_> {
+                s.set_mode(mode)?;
+                s.set_verify_policy(policy);
+                let t_pre = Instant::now();
+                let first = s.prefill(prompt_ids)?;
+                let pre_dt = t_pre.elapsed().as_secs_f64();
+                let mut generated = vec![first];
+                let t_dec = Instant::now();
+                while generated.len() < steps {
+                    let chunk = s.step_round(steps - generated.len())?;
+                    generated.extend_from_slice(&chunk);
+                }
+                generated.truncate(steps);
+                let dec_dt = t_dec.elapsed().as_secs_f64();
+                Ok((pre_dt, dec_dt, generated, s.stats()))
+            })(),
+        };
+        if pipespec_override.is_some() {
+            self.set_pipespec_enabled(prev_pipespec);
+        }
+        res
     }
 }
 
@@ -2127,7 +2187,7 @@ fn serve_dsv41_control_sock(
         .with_context(|| format!("binding control socket {}", sock_path.display()))?;
     let _cleanup = SockCleanup(sock_path.to_path_buf());
     eprintln!(
-        "[dsv41-control] listening on {} (commands: ping | mem | reload [local_jit_dir] [remote_jit_dir] | bench <mode> <steps> <prompt...> | quit)",
+        "[dsv41-control] listening on {} (commands: ping | mem | pipespec [on|off|1|0] | reload [local_jit_dir] [remote_jit_dir] | bench <mode[:pipespec]> <steps> <prompt...> | quit)",
         sock_path.display()
     );
 
@@ -2161,6 +2221,34 @@ fn serve_dsv41_control_sock(
                     let summary = backend.mem_summary();
                     eprintln!("{summary}");
                     format!("OK {summary}")
+                }
+                "pipespec" => {
+                    let arg = rest.trim().to_ascii_lowercase();
+                    match arg.as_str() {
+                        "" | "status" => {
+                            format!(
+                                "OK pipespec={}",
+                                if backend.pipespec_enabled() {
+                                    "on"
+                                } else {
+                                    "off"
+                                }
+                            )
+                        }
+                        "1" | "on" | "true" | "yes" => {
+                            backend.set_pipespec_enabled(true);
+                            "OK pipespec=on".to_owned()
+                        }
+                        "0" | "off" | "false" | "no" => {
+                            backend.set_pipespec_enabled(false);
+                            "OK pipespec=off".to_owned()
+                        }
+                        other => {
+                            format!(
+                                "ERR invalid pipespec value `{other}` (expected on|off|1|0|status)"
+                            )
+                        }
+                    }
                 }
                 "reload" => {
                     let mut parts = rest.split_whitespace();
@@ -2198,8 +2286,8 @@ fn serve_dsv41_control_sock(
                         let steps: usize = steps_raw
                             .parse()
                             .with_context(|| format!("invalid steps `{steps_raw}`"))?;
-                        let (mode, policy) =
-                            resolve_dsv41_spec_mode_and_policy(mode_raw, has_dfly2, has_dspark)?;
+                        let (mode, policy, pipespec_override) =
+                            resolve_dsv41_spec_options(mode_raw, has_dfly2, has_dspark)?;
                         let ids = parse_control_prompt(
                             prompt_raw,
                             tokenizer,
@@ -2207,7 +2295,7 @@ fn serve_dsv41_control_sock(
                             bos_token_id,
                         )?;
                         let (pre_dt, dec_dt, generated, st) =
-                            backend.run_bench(mode, policy, steps, &ids)?;
+                            backend.run_bench(mode, policy, pipespec_override, steps, &ids)?;
                         let dec_toks = generated.len().saturating_sub(1);
                         let decoded = if let Some(tok) = tokenizer {
                             tok.decode(&generated, false)
@@ -2217,8 +2305,9 @@ fn serve_dsv41_control_sock(
                         };
                         let escaped = serde_json::to_string(&decoded)
                             .unwrap_or_else(|_| format!("{decoded:?}"));
+                        let ps_note = format_pipespec_suffix(&st);
                         let extra = format!(
-                            " | policy={policy:?} | bursts={} | tree={}/{}",
+                            " | policy={policy:?} | bursts={} | tree={}/{}{ps_note}",
                             st.lookup_bursts, st.tree_hits, st.tree_branches
                         );
                         Ok(format!(
@@ -2243,7 +2332,9 @@ fn serve_dsv41_control_sock(
                     "OK bye".to_owned()
                 }
                 other => {
-                    format!("ERR unknown command `{other}` (expected ping|mem|reload|bench|quit)")
+                    format!(
+                        "ERR unknown command `{other}` (expected ping|mem|pipespec|reload|bench|quit)"
+                    )
                 }
             };
             if writeln!(writer, "{reply}").is_err() || writer.flush().is_err() {
@@ -2370,5 +2461,33 @@ mod tests {
         let raw_toks =
             parse_control_prompt("tokens:0,7,8", Some(&tok), &default_prompt, 0).unwrap();
         assert_eq!(raw_toks, vec![0, 7, 8]);
+    }
+
+    #[test]
+    fn resolve_dsv41_spec_options_parses_pipespec_and_relaxed_suffixes() {
+        use siphon_runtime::dsv41::{Dsv41SpecMode, Dsv41VerifyPolicy};
+
+        let (m, p, ps) = resolve_dsv41_spec_options("dspark+lookup:pipespec", false, true).unwrap();
+        assert_eq!(m, Dsv41SpecMode::DSparkWithLookup);
+        assert_eq!(p, Dsv41VerifyPolicy::Exact);
+        assert_eq!(ps, Some(true));
+
+        let (m, p, ps) =
+            resolve_dsv41_spec_options("dspark+lookup:nopipespec:relaxed=0.6", false, true)
+                .unwrap();
+        assert_eq!(m, Dsv41SpecMode::DSparkWithLookup);
+        assert_eq!(
+            p,
+            Dsv41VerifyPolicy::Relaxed {
+                alpha: 0.6,
+                min_prob: 0.05
+            }
+        );
+        assert_eq!(ps, Some(false));
+
+        let (m, p, ps) = resolve_dsv41_spec_options("lookup", false, true).unwrap();
+        assert_eq!(m, Dsv41SpecMode::PromptLookup);
+        assert_eq!(p, Dsv41VerifyPolicy::Exact);
+        assert_eq!(ps, None);
     }
 }

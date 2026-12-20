@@ -1673,7 +1673,15 @@ impl Dsv41ModelWeights {
         let engram_token_map = if stage_engram_layers.is_empty() {
             None
         } else {
-            Some(load_or_build_compressed_token_map(dir)?)
+            let (map, csize) = load_or_build_compressed_token_map(dir)?;
+            if config.engram_compressed_vocab_size > 0 {
+                ensure!(
+                    csize == config.engram_compressed_vocab_size,
+                    "Engram compressed_vocab_size mismatch: built {csize} vs config.json {}",
+                    config.engram_compressed_vocab_size
+                );
+            }
+            Some((map, csize))
         };
 
         let mut layers = Vec::with_capacity(stage_end - stage_start);
