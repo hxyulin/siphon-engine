@@ -5,7 +5,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs::{self, File},
-    io::{Read as _, Seek as _, SeekFrom},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -704,10 +703,6 @@ pub(crate) struct TensorLoc {
 #[cfg(target_os = "linux")]
 const POSIX_FADV_RANDOM: i32 = 1;
 #[cfg(target_os = "linux")]
-const POSIX_FADV_SEQUENTIAL: i32 = 2;
-#[cfg(target_os = "linux")]
-const POSIX_FADV_WILLNEED: i32 = 3;
-#[cfg(target_os = "linux")]
 const POSIX_FADV_DONTNEED: i32 = 4;
 
 #[cfg(target_os = "linux")]
@@ -719,6 +714,59 @@ fn fadvise_shard(file: &File, advice: i32) {
     // SAFETY: `file.as_raw_fd()` is a live open file descriptor; `offset=0, len=0` applies to
     // the whole file and Linux ignores unsupported hints gracefully.
     let _ = unsafe { posix_fadvise(file.as_raw_fd(), 0, 0, advice) };
+}
+
+/// Evicts a finished `[offset, offset + len)` byte range from OS page cache on Linux via
+/// `POSIX_FADV_DONTNEED` so streaming multi-threaded `pread` uploads keep page cache near 0 GiB.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg_attr(
+    not(target_os = "linux"),
+    expect(
+        unused_variables,
+        reason = "posix_fadvise is a Linux-only kernel hint; no-op on Windows"
+    )
+)]
+pub(crate) fn fadvise_dontneed_range(file: &File, offset: u64, len: u64) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd as _;
+        unsafe extern "C" {
+            fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
+        }
+        if len > 0
+            && let (Ok(off), Ok(l)) = (i64::try_from(offset), i64::try_from(len))
+        {
+            // SAFETY: `file.as_raw_fd()` is a live open file descriptor; Linux ignores
+            // out-of-range/unaligned hints gracefully.
+            let _ = unsafe { posix_fadvise(file.as_raw_fd(), off, l, POSIX_FADV_DONTNEED) };
+        }
+    }
+}
+
+/// Thread-safe positional `pread` reading exactly `buf.len()` bytes starting at `offset` without
+/// mutating or contending on the file descriptor's seek cursor.
+pub(crate) fn read_exact_at_file(file: &File, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt as _;
+        file.read_exact_at(buf, offset)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt as _;
+        let mut done = 0usize;
+        while done < buf.len() {
+            let n = file.seek_read(&mut buf[done..], offset + done as u64)?;
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "unexpected EOF during seek_read",
+                ));
+            }
+            done += n;
+        }
+        Ok(())
+    }
 }
 
 /// Hints random-access I/O (`POSIX_FADV_RANDOM`) on Linux so small row-wise mmap lookups (such as
@@ -736,32 +784,6 @@ pub(crate) fn fadvise_shard_random(file: &File) {
     fadvise_shard(file, POSIX_FADV_RANDOM);
 }
 
-/// Spawns a lightweight background thread issuing `POSIX_FADV_WILLNEED` + `MADV_WILLNEED`
-/// lookahead on `paths` so NVMe read-ahead for layer `L + 1` overlaps with CUDA copy of layer `L`.
-#[cfg(any(target_os = "linux", target_os = "windows"))]
-pub(crate) fn spawn_readahead_shards(paths: Vec<PathBuf>) -> Option<std::thread::JoinHandle<()>> {
-    if paths.is_empty() {
-        return None;
-    }
-    std::thread::Builder::new()
-        .name("siphon-shard-readahead".to_owned())
-        .spawn(move || {
-            for path in paths {
-                let Ok(file) = File::open(&path) else {
-                    continue;
-                };
-                #[cfg(target_os = "linux")]
-                fadvise_shard(&file, POSIX_FADV_WILLNEED);
-                // SAFETY: checkpoint `.safetensors` files are immutable while loaded.
-                if let Ok(mmap) = unsafe { Mmap::map(&file) } {
-                    #[cfg(unix)]
-                    let _ = mmap.advise(memmap2::Advice::WillNeed);
-                }
-            }
-        })
-        .ok()
-}
-
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub(crate) struct StandaloneMmapBf162d {
     pub file: File,
@@ -773,15 +795,13 @@ pub(crate) struct StandaloneMmapBf162d {
 
 pub(crate) struct SafetensorsShardIndex {
     pub tensors: BTreeMap<String, TensorLoc>,
-    files: HashMap<PathBuf, File>,
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
-    mmaps: HashMap<PathBuf, (File, Mmap)>,
+    files: HashMap<PathBuf, Arc<File>>,
 }
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 impl Drop for SafetensorsShardIndex {
     fn drop(&mut self) {
-        self.evict_all_mmap_shards();
+        self.evict_all_shard_files();
     }
 }
 
@@ -878,59 +898,41 @@ impl SafetensorsShardIndex {
         Ok(Self {
             tensors,
             files: HashMap::new(),
-            #[cfg(any(target_os = "linux", target_os = "windows"))]
-            mmaps: HashMap::new(),
         })
     }
 
-    /// Maps the shard owning `name` on demand with sequential read-ahead (`POSIX_FADV_SEQUENTIAL`
-    /// and `MADV_SEQUENTIAL`) and returns a zero-copy byte slice directly into the mmap so CUDA
-    /// callers can `memcpy_htod` without allocating an intermediate `Vec<u8>`.
+    /// Returns metadata for `name` without reading any weight bytes.
     #[cfg(any(target_os = "linux", target_os = "windows"))]
-    pub(crate) fn mmap_tensor_bytes(&mut self, name: &str) -> Result<(TensorLoc, &[u8])> {
-        let loc = self
-            .tensors
+    pub(crate) fn tensor_loc(&self, name: &str) -> Result<TensorLoc> {
+        self.tensors
             .get(name)
             .cloned()
-            .ok_or_else(|| anyhow::anyhow!("missing tensor `{name}`"))?;
-        let entry = match self.mmaps.entry(loc.shard_path.clone()) {
-            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-            std::collections::hash_map::Entry::Vacant(e) => {
-                let file = File::open(&loc.shard_path)
-                    .with_context(|| format!("opening {}", loc.shard_path.display()))?;
-                #[cfg(target_os = "linux")]
-                fadvise_shard(&file, POSIX_FADV_SEQUENTIAL);
-                // SAFETY: checkpoint `.safetensors` files are immutable while loaded.
-                let mmap = unsafe { Mmap::map(&file) }
-                    .with_context(|| format!("mmap {}", loc.shard_path.display()))?;
-                #[cfg(unix)]
-                let _ = mmap.advise(memmap2::Advice::Sequential);
-                e.insert((file, mmap))
-            }
-        };
-        let start = usize::try_from(loc.abs_offset)?;
-        let end = start + loc.byte_len;
-        ensure!(
-            end <= entry.1.len(),
-            "tensor `{name}` range {start}..{end} exceeds mmap len {}",
-            entry.1.len()
-        );
-        Ok((loc, &entry.1[start..end]))
+            .ok_or_else(|| anyhow::anyhow!("missing tensor `{name}`"))
     }
 
-    /// Drops and evicts every mapped shard whose path is NOT in `keep_paths` from OS page cache
-    /// (`MADV_DONTNEED` + `POSIX_FADV_DONTNEED`) so streaming uploads never bloat unified RAM.
+    /// Returns a shared open [`File`] handle for `path`, opening it lazily on first access so
+    /// multiple worker threads can execute concurrent `pread` calls without seeking or locking.
+    pub(crate) fn shard_file(&mut self, path: &Path) -> Result<Arc<File>> {
+        if let Some(f) = self.files.get(path) {
+            return Ok(Arc::clone(f));
+        }
+        let f = Arc::new(File::open(path).with_context(|| format!("opening {}", path.display()))?);
+        self.files.insert(path.to_path_buf(), Arc::clone(&f));
+        Ok(f)
+    }
+
+    /// Drops and evicts every open shard file whose path is NOT in `keep_paths` from OS page cache
+    /// (`POSIX_FADV_DONTNEED`) so streaming uploads keep unified RAM page cache near 0 GiB.
     #[cfg(any(target_os = "linux", target_os = "windows"))]
-    pub(crate) fn evict_mmap_shards_not_in(&mut self, keep_paths: &BTreeSet<PathBuf>) {
+    pub(crate) fn evict_shard_files_not_in(&mut self, keep_paths: &BTreeSet<PathBuf>) {
         let to_evict: Vec<PathBuf> = self
-            .mmaps
+            .files
             .keys()
             .filter(|p| !keep_paths.contains(*p))
             .cloned()
             .collect();
         for path in to_evict {
-            if let Some((file, mmap)) = self.mmaps.remove(&path) {
-                drop(mmap);
+            if let Some(file) = self.files.remove(&path) {
                 #[cfg(target_os = "linux")]
                 fadvise_shard(&file, POSIX_FADV_DONTNEED);
                 drop(file);
@@ -938,23 +940,10 @@ impl SafetensorsShardIndex {
         }
     }
 
-    /// Returns `true` if `path` is currently mapped inside `self.mmaps`.
+    /// Evicts all currently open shard files from OS page cache (`POSIX_FADV_DONTNEED`).
     #[cfg(any(target_os = "linux", target_os = "windows"))]
-    pub(crate) fn is_shard_mapped(&self, path: &Path) -> bool {
-        self.mmaps.contains_key(path)
-    }
-
-    /// Returns the shard path(s) holding any tensor belonging to decoder layer `layer_id`.
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
-    pub(crate) fn shard_paths_for_layer(&self, layer_id: usize) -> BTreeSet<PathBuf> {
-        let prefix = format!("layers.{layer_id}.");
-        let mut out = BTreeSet::new();
-        for (name, loc) in &self.tensors {
-            if name.starts_with(&prefix) {
-                out.insert(loc.shard_path.clone());
-            }
-        }
-        out
+    pub(crate) fn evict_all_shard_files(&mut self) {
+        self.evict_shard_files_not_in(&BTreeSet::new());
     }
 
     /// Opens a standalone read-only `Mmap` directly backing a 2D BF16 tensor (such as
@@ -1017,12 +1006,6 @@ impl SafetensorsShardIndex {
         }))
     }
 
-    /// Evicts all currently mapped shards from OS page cache (`MADV_DONTNEED` + `POSIX_FADV_DONTNEED`).
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
-    pub(crate) fn evict_all_mmap_shards(&mut self) {
-        self.evict_mmap_shards_not_in(&BTreeSet::new());
-    }
-
     /// Returns the set of shard paths containing any tensor whose name starts with `layers.{l}.`
     /// for `l in rem_layers` OR any of `extra_prefixes` (e.g. `norm.`, `head.`).
     #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -1049,33 +1032,6 @@ impl SafetensorsShardIndex {
         keep
     }
 
-    /// Reads a small 1D float vector directly from an active mmap slice (zero extra `File` seek).
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
-    pub(crate) fn mmap_f32_vec(&mut self, name: &str) -> Result<Vec<f32>> {
-        let (loc, bytes) = self.mmap_tensor_bytes(name)?;
-        match loc.dtype.as_str() {
-            "F32" => Ok(bytes
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|c| f32::from_le_bytes(*c))
-                .collect()),
-            "BF16" => Ok(bytes
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| bf16_bits_to_f32(u16::from_le_bytes(*c)))
-                .collect()),
-            "F16" => Ok(bytes
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| f16::from_bits(u16::from_le_bytes(*c)).to_f32())
-                .collect()),
-            other => bail!("unsupported float dtype `{other}` for `{name}`"),
-        }
-    }
-
     pub(crate) fn contains(&self, name: &str) -> bool {
         self.tensors.contains_key(name)
     }
@@ -1093,16 +1049,8 @@ impl SafetensorsShardIndex {
 
     pub(crate) fn read_into(&mut self, loc: &TensorLoc, dst: &mut [u8]) -> Result<()> {
         ensure!(dst.len() == loc.byte_len);
-        let file = match self.files.entry(loc.shard_path.clone()) {
-            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-            std::collections::hash_map::Entry::Vacant(e) => {
-                let f = File::open(&loc.shard_path)
-                    .with_context(|| format!("opening {}", loc.shard_path.display()))?;
-                e.insert(f)
-            }
-        };
-        file.seek(SeekFrom::Start(loc.abs_offset))?;
-        file.read_exact(dst)?;
+        let file = self.shard_file(&loc.shard_path)?;
+        read_exact_at_file(&file, loc.abs_offset, dst)?;
         Ok(())
     }
 

@@ -3695,3 +3695,195 @@ fn remote_tcp_reload_kernels_rpc() {
         );
     }
 }
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[test]
+fn pinned_stream_uploader_multi_chunk_exact_parity() {
+    use std::fs::{self, File};
+
+    use crate::dsv41::cuda::{PinnedStreamUploader, UploadSegment};
+    use crate::gpu::Gpu;
+
+    let gpu = Gpu::new(0).expect("cuda device 0");
+    let stream = gpu.stream();
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    // 1. Multi-file misaligned multi-chunk upload across 64 KiB ping-pong pinned buffers.
+    let data_a: Vec<u8> = (0..290_003usize)
+        .map(|i| ((i.wrapping_mul(131) ^ (i >> 5) ^ 0x5A) & 0xFF) as u8)
+        .collect();
+    let data_b: Vec<u8> = (0..185_537usize)
+        .map(|i| ((i.wrapping_mul(251) ^ (i >> 3) ^ 0xA5) & 0xFF) as u8)
+        .collect();
+    let path_a = dir.path().join("shard_a.bin");
+    let path_b = dir.path().join("shard_b.bin");
+    fs::write(&path_a, &data_a).expect("write shard_a");
+    fs::write(&path_b, &data_b).expect("write shard_b");
+
+    let fa = Arc::new(File::open(&path_a).expect("open a"));
+    let fb = Arc::new(File::open(&path_b).expect("open b"));
+    let ranges: [(Arc<File>, &[u8], usize, usize); 5] = [
+        (Arc::clone(&fa), &data_a, 17, 90_113),
+        (Arc::clone(&fb), &data_b, 4093, 73_219),
+        (Arc::clone(&fa), &data_a, 120_001, 140_009),
+        (Arc::clone(&fb), &data_b, 80_000, 99_991),
+        (Arc::clone(&fa), &data_a, 270_000, 19_997),
+    ];
+    let mut expected = Vec::new();
+    let mut segs = Vec::new();
+    for (file, src, off, len) in &ranges {
+        expected.extend_from_slice(&src[*off..*off + *len]);
+        segs.push(UploadSegment {
+            file: Arc::clone(file),
+            file_offset: *off as u64,
+            byte_len: *len,
+        });
+    }
+
+    let mut uploader = PinnedStreamUploader::with_config(stream, 64 * 1024, 6, 4096)
+        .expect("PinnedStreamUploader 64 KiB");
+    let dev = uploader
+        .upload_segments_u8(stream, &segs, expected.len())
+        .expect("multi-chunk upload");
+    uploader.flush().expect("flush");
+    stream.synchronize().expect("sync");
+    let got = stream.clone_dtoh(&dev).expect("dtoh");
+    assert_eq!(
+        got, expected,
+        "PinnedStreamUploader multi-chunk bytes differed across chunk boundaries"
+    );
+
+    // 2. Single >= 1 MiB tensor crossing multiple 256 KiB double-buffered chunks with 8 workers.
+    let big: Vec<u8> = (0usize..(1_572_864 + 137))
+        .map(|i| ((i.wrapping_mul(37) + (i >> 7)) & 0xFF) as u8)
+        .collect();
+    let path_big = dir.path().join("big.bin");
+    fs::write(&path_big, &big).expect("write big");
+    let fbig = Arc::new(File::open(&path_big).expect("open big"));
+    let mut big_uploader = PinnedStreamUploader::with_config(stream, 256 * 1024, 8, 1024 * 1024)
+        .expect("PinnedStreamUploader 256 KiB");
+    let dev_big = big_uploader
+        .upload_segments_u8(
+            stream,
+            &[UploadSegment {
+                file: fbig,
+                file_offset: 0,
+                byte_len: big.len(),
+            }],
+            big.len(),
+        )
+        .expect("big upload");
+    big_uploader.flush().expect("flush big");
+    stream.synchronize().expect("sync big");
+    let got_big = stream.clone_dtoh(&dev_big).expect("dtoh big");
+    assert_eq!(got_big, big, "PinnedStreamUploader >=1 MiB bytes differed");
+    eprintln!(
+        "[pinned_stream_uploader_multi_chunk_exact_parity] EXACT PASS ({} B multi-seg + {} B big)",
+        expected.len(),
+        big.len()
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[test]
+fn dsv41_cuda_spec_session_exclusive_drafter_slot() {
+    use crate::dsv41::{Dsv41CudaEngine, Dsv41CudaSpecSession};
+
+    let cfg = Dsv41Config::synthetic_small();
+    let weights = Arc::new(Dsv41ModelWeights::new_synthetic(&cfg, 8081));
+    let engine = Arc::new(Dsv41CudaEngine::new(weights, 0).expect("cuda engine"));
+    let dfly_cfg = Dfly2Config::synthetic_for_target(&cfg, vec![4, 5]);
+    let dfly_weights = Dfly2Weights::new_synthetic(&dfly_cfg, 8082);
+    let prompt = vec![0u32, 4, 8, 12, 16, 20];
+
+    // Starting in DSpark and attaching DFly-2 keeps DFly-2 unloaded (exclusive slot!).
+    let mut session = Dsv41CudaSpecSession::new(Arc::clone(&engine), Dsv41SpecMode::DSpark)
+        .expect("dspark session")
+        .with_cuda_dfly2(&dfly_weights)
+        .expect("attach dfly2");
+    assert!(session.is_dspark_loaded());
+    assert!(!session.is_dfly2_loaded());
+    let toks_dspark = session.generate(&prompt, 8).expect("dspark gen");
+    let st_dspark = session.stats();
+    assert!(st_dspark.draft_ms > 0.0 && st_dspark.verify_ms > 0.0);
+    assert_eq!(st_dspark.stage0_net_ms, 0.0);
+
+    // Switching to DFly-2 unloads DSpark first before loading DFly-2.
+    session
+        .set_mode(Dsv41SpecMode::DFly2)
+        .expect("switch to dfly2");
+    assert!(!session.is_dspark_loaded());
+    assert!(session.is_dfly2_loaded());
+    let toks_dfly = session.generate(&prompt, 8).expect("dfly2 gen");
+    assert_eq!(
+        toks_dfly, toks_dspark,
+        "greedy tokens must match across exclusive drafter switches"
+    );
+    let st_dfly = session.stats();
+    assert!(st_dfly.draft_ms > 0.0 && st_dfly.verify_ms > 0.0);
+
+    // Switching back to DSparkWithLookup unloads DFly-2 first before reloading DSpark.
+    session
+        .set_mode(Dsv41SpecMode::DSparkWithLookup)
+        .expect("switch back to dspark+lookup");
+    assert!(session.is_dspark_loaded());
+    assert!(!session.is_dfly2_loaded());
+    let toks_dspark2 = session.generate(&prompt, 8).expect("dspark2 gen");
+    assert_eq!(toks_dspark2, toks_dspark);
+
+    // Switching back to DFly2WithLookup unloads DSpark again.
+    session
+        .set_mode(Dsv41SpecMode::DFly2WithLookup)
+        .expect("switch to dfly2+lookup");
+    assert!(!session.is_dspark_loaded());
+    assert!(session.is_dfly2_loaded());
+    let toks_dfly2 = session.generate(&prompt, 8).expect("dfly2+lookup gen");
+    assert_eq!(toks_dfly2, toks_dspark);
+    eprintln!(
+        "[dsv41_cuda_spec_session_exclusive_drafter_slot] PASS: exclusive slot verified across DSpark <-> DFly2 switches, timing=`{}`",
+        session.stats().format_timing()
+    );
+}
+
+#[test]
+fn dsv41_spec_stats_timing_format_and_decode_breakdown() {
+    use crate::dsv41::Dsv41SpecStats;
+
+    let local = Dsv41SpecStats {
+        draft_ms: 12.34,
+        verify_ms: 45.67,
+        ..Dsv41SpecStats::default()
+    };
+    assert_eq!(local.format_timing(), "draft=12.3ms verify=45.7ms");
+
+    let remote = Dsv41SpecStats {
+        draft_ms: 8.5,
+        verify_ms: 60.0,
+        stage0_net_ms: 22.1,
+        stage1_ms: 37.9,
+        ..Dsv41SpecStats::default()
+    };
+    assert_eq!(
+        remote.format_timing(),
+        "draft=8.5ms stage0=22.1ms stage1=37.9ms"
+    );
+
+    let cfg = Dsv41Config::synthetic_small();
+    let weights = Arc::new(Dsv41ModelWeights::new_synthetic(&cfg, 7071));
+    let engine = Arc::new(Dsv41CpuEngine::new(weights).expect("cpu engine"));
+    let mut sess = Dsv41SpecSession::new(engine, Dsv41SpecMode::DSpark).expect("spec session");
+    let _ = sess.generate(&[0, 3, 6, 9], 6).expect("generate");
+    let st = sess.stats();
+    assert!(st.rounds > 0);
+    assert!(
+        st.draft_ms > 0.0,
+        "expected draft_ms > 0, got {}",
+        st.draft_ms
+    );
+    assert!(
+        st.verify_ms > 0.0,
+        "expected verify_ms > 0, got {}",
+        st.verify_ms
+    );
+    assert_eq!(st.stage0_net_ms, 0.0);
+}

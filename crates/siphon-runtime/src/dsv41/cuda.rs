@@ -24,6 +24,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ffi::c_void,
     fs::File,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, RwLock},
@@ -33,7 +34,8 @@ use std::{
 use anyhow::{Context as _, Result, bail, ensure};
 use cudarc::{
     driver::{
-        CudaContext, CudaFunction, CudaModule, CudaSlice, CudaStream, DevicePtr as _, LaunchConfig,
+        CudaContext, CudaEvent, CudaFunction, CudaModule, CudaSlice, CudaStream, DevicePtr as _,
+        DevicePtrMut as _, LaunchConfig, PinnedHostSlice, sys,
     },
     nvrtc::Ptx,
 };
@@ -63,7 +65,10 @@ use crate::{
         cpu::{precompute_rope_inv_freq, rms_norm_f32, sigmoid_f32},
         pp_net::Dsv41Stage0Client,
         spec::verify_full_vocab_coupled,
-        weights::{Dsv41HcWeights, Dsv41MoeWeights, SafetensorsShardIndex, spawn_readahead_shards},
+        weights::{
+            Dsv41HcWeights, Dsv41MoeWeights, SafetensorsShardIndex, TensorLoc,
+            fadvise_dontneed_range, read_exact_at_file,
+        },
     },
     dsv41_pack::Dsv41QuantManifest,
     engram::{EngramDiskStore, NgramHashState, load_or_build_compressed_token_map},
@@ -3667,6 +3672,7 @@ impl Dsv41EmbedStore {
 
     fn from_reader(
         stream: &Arc<CudaStream>,
+        uploader: &mut PinnedStreamUploader,
         reader: &mut SafetensorsShardIndex,
         prefix: &str,
         host_embed: bool,
@@ -3691,10 +3697,7 @@ impl Dsv41EmbedStore {
                 hidden_size,
             })
         } else {
-            let loc = reader
-                .tensors
-                .get(&w_name)
-                .ok_or_else(|| anyhow::anyhow!("missing tensor `{w_name}`"))?;
+            let loc = reader.tensor_loc(&w_name)?;
             ensure!(
                 loc.shape.len() == 2,
                 "expected 2D embed `{w_name}`, got {:?}",
@@ -3702,7 +3705,7 @@ impl Dsv41EmbedStore {
             );
             let vocab_size = loc.shape[0];
             let hidden_size = loc.shape[1];
-            let table = upload_bf16_table_from_reader(stream, reader, prefix)?;
+            let table = upload_bf16_table_from_reader(stream, uploader, reader, prefix)?;
             Ok(Self::Gpu {
                 table,
                 vocab_size,
@@ -4387,15 +4390,595 @@ fn htod_f32_le_bytes(stream: &Arc<CudaStream>, bytes: &[u8]) -> Result<CudaSlice
     Ok(stream.clone_htod(&vals)?)
 }
 
+/// Default pinned host staging buffer size per double-buffer slot (`32 MiB` × 2 = `64 MiB`).
+const PINNED_STAGE_BUF_BYTES: usize = 32 * 1024 * 1024;
+/// Minimum tensor / contiguous expert-array byte size routed through [`PinnedStreamUploader`].
+const PINNED_LARGE_TENSOR_THRESHOLD: usize = 1024 * 1024;
+/// Default worker thread count for parallel `pread` slices (`6–8` saturates Gen4 NVMe queues).
+const PINNED_DEFAULT_THREADS: usize = 8;
+/// Target per-worker `pread` slice size (`2–4 MiB`) inside each `32 MiB` staging chunk.
+const PINNED_MIN_SLICE_BYTES: usize = 2 * 1024 * 1024;
+const PINNED_MAX_SLICE_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Clone)]
+pub(crate) struct UploadSegment {
+    pub(crate) file: Arc<File>,
+    pub(crate) file_offset: u64,
+    pub(crate) byte_len: usize,
+}
+
+/// Reusable double-buffered page-locked host staging uploader with multi-threaded positional
+/// `pread` (`FileExt::read_exact_at`) and per-chunk `POSIX_FADV_DONTNEED` eviction.
+///
+/// Overlaps `6–8` worker threads filling pinned buffer `A` from disk (`2–4 MiB` slices) with
+/// asynchronous `cuMemcpyHtoDAsync_v2` DMA from pinned buffer `B` directly into pre-allocated
+/// GPU memory, keeping OS page cache near `0 GiB`.
+pub(crate) struct PinnedStreamUploader {
+    bufs: [PinnedHostSlice<u8>; 2],
+    events: [CudaEvent; 2],
+    in_flight: [bool; 2],
+    next_slot: usize,
+    buf_bytes: usize,
+    num_threads: usize,
+    large_threshold: usize,
+}
+
+impl Drop for PinnedStreamUploader {
+    fn drop(&mut self) {
+        for slot in 0..2 {
+            if self.in_flight[slot] {
+                let _ = self.events[slot].synchronize();
+                self.in_flight[slot] = false;
+            }
+        }
+    }
+}
+
+impl PinnedStreamUploader {
+    /// Creates a default `2 × 32 MiB` double-buffered pinned uploader using `6–8` worker threads.
+    pub(crate) fn new(stream: &Arc<CudaStream>) -> Result<Self> {
+        let threads = std::thread::available_parallelism()
+            .map_or(PINNED_DEFAULT_THREADS, |n| n.get().clamp(6, 8));
+        Self::with_config(
+            stream,
+            PINNED_STAGE_BUF_BYTES,
+            threads,
+            PINNED_LARGE_TENSOR_THRESHOLD,
+        )
+    }
+
+    /// Creates a pinned uploader with explicit buffer size, thread count, and size threshold.
+    pub(crate) fn with_config(
+        stream: &Arc<CudaStream>,
+        buf_bytes: usize,
+        num_threads: usize,
+        large_threshold: usize,
+    ) -> Result<Self> {
+        ensure!(
+            buf_bytes >= 4096 && buf_bytes.is_multiple_of(4),
+            "pinned staging buffer size ({buf_bytes}) must be >= 4096 and 4-byte aligned"
+        );
+        let ctx = stream.context();
+        let alloc_buf = || -> Result<PinnedHostSlice<u8>> {
+            // SAFETY: immediately zero-initialized below before any slice reference is formed.
+            let mut buf =
+                unsafe { ctx.alloc_pinned_with_flags::<u8>(buf_bytes, 0) }.with_context(|| {
+                    format!("allocating {} MiB pinned staging buffer", buf_bytes >> 20)
+                })?;
+            let ptr = buf.as_mut_ptr()?;
+            // SAFETY: `ptr` owns `buf_bytes` writable bytes in page-locked host memory.
+            unsafe {
+                std::ptr::write_bytes(ptr, 0, buf_bytes);
+            }
+            Ok(buf)
+        };
+        let b0 = alloc_buf()?;
+        let b1 = alloc_buf()?;
+        let e0 = ctx
+            .new_event(Some(sys::CUevent_flags::CU_EVENT_DISABLE_TIMING))
+            .context("creating pinned uploader event 0")?;
+        let e1 = ctx
+            .new_event(Some(sys::CUevent_flags::CU_EVENT_DISABLE_TIMING))
+            .context("creating pinned uploader event 1")?;
+        Ok(Self {
+            bufs: [b0, b1],
+            events: [e0, e1],
+            in_flight: [false, false],
+            next_slot: 0,
+            buf_bytes,
+            num_threads: num_threads.max(1),
+            large_threshold,
+        })
+    }
+
+    /// Waits for all in-flight asynchronous HtoD transfers from both staging buffers to finish.
+    pub(crate) fn flush(&mut self) -> Result<()> {
+        for slot in 0..2 {
+            if self.in_flight[slot] {
+                self.events[slot].synchronize()?;
+                self.in_flight[slot] = false;
+            }
+        }
+        Ok(())
+    }
+
+    fn acquire_slot(&mut self) -> Result<usize> {
+        let slot = self.next_slot;
+        self.next_slot ^= 1;
+        if self.in_flight[slot] {
+            self.events[slot].synchronize()?;
+            self.in_flight[slot] = false;
+        }
+        Ok(slot)
+    }
+
+    fn parallel_pread_into(
+        num_threads: usize,
+        dst: &mut [u8],
+        ops: &[(Arc<File>, u64, usize)],
+    ) -> Result<()> {
+        let mut tasks: Vec<(&mut [u8], &Arc<File>, u64)> = Vec::with_capacity(ops.len());
+        let mut rem = dst;
+        for (file, off, len) in ops {
+            let (head, tail) = rem.split_at_mut(*len);
+            tasks.push((head, file, *off));
+            rem = tail;
+        }
+        ensure!(
+            rem.is_empty(),
+            "parallel_pread_into op length sum mismatch ({} bytes remaining)",
+            rem.len()
+        );
+        if tasks.len() <= 1 || num_threads <= 1 {
+            for (slice, file, off) in tasks {
+                read_exact_at_file(file, off, slice)
+                    .with_context(|| format!("pread {} bytes at offset {off}", slice.len()))?;
+                fadvise_dontneed_range(file, off, slice.len() as u64);
+            }
+            return Ok(());
+        }
+
+        let n_workers = num_threads.min(tasks.len());
+        let mut buckets: Vec<Vec<(&mut [u8], &Arc<File>, u64)>> =
+            (0..n_workers).map(|_| Vec::new()).collect();
+        for (idx, task) in tasks.into_iter().enumerate() {
+            buckets[idx % n_workers].push(task);
+        }
+
+        let mut first_err: Option<anyhow::Error> = None;
+        std::thread::scope(|s| {
+            let handles: Vec<_> = buckets
+                .into_iter()
+                .map(|bucket| {
+                    s.spawn(move || -> Result<()> {
+                        for (slice, file, off) in bucket {
+                            read_exact_at_file(file, off, slice).with_context(|| {
+                                format!("pread {} bytes at offset {off}", slice.len())
+                            })?;
+                            fadvise_dontneed_range(file, off, slice.len() as u64);
+                        }
+                        Ok(())
+                    })
+                })
+                .collect();
+            for h in handles {
+                match h.join() {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                    Err(_) => {
+                        if first_err.is_none() {
+                            first_err = Some(anyhow::anyhow!("pread worker thread panicked"));
+                        }
+                    }
+                }
+            }
+        });
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn upload_segments_raw(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        dev_ptr: u64,
+        total_bytes: usize,
+        segments: &[UploadSegment],
+    ) -> Result<()> {
+        let seg_sum: usize = segments.iter().map(|s| s.byte_len).sum();
+        ensure!(
+            seg_sum == total_bytes,
+            "PinnedStreamUploader segment sum ({seg_sum}) != total_bytes ({total_bytes})"
+        );
+        if total_bytes == 0 {
+            return Ok(());
+        }
+
+        let mut seg_idx = 0usize;
+        let mut seg_off = 0usize;
+        let mut dst_off = 0usize;
+        let mut ops: Vec<(Arc<File>, u64, usize)> = Vec::new();
+
+        while dst_off < total_bytes {
+            let chunk_len = (total_bytes - dst_off).min(self.buf_bytes);
+            let slice_cap = if chunk_len >= PINNED_MIN_SLICE_BYTES * 2 {
+                (chunk_len / self.num_threads).clamp(PINNED_MIN_SLICE_BYTES, PINNED_MAX_SLICE_BYTES)
+            } else {
+                let min_slice = if self.buf_bytes >= 256 * 1024 {
+                    64 * 1024
+                } else {
+                    4096
+                };
+                chunk_len.div_ceil(self.num_threads).max(min_slice)
+            };
+
+            ops.clear();
+            let mut filled = 0usize;
+            while filled < chunk_len {
+                let seg = &segments[seg_idx];
+                let avail = seg.byte_len - seg_off;
+                let mut take = avail.min(chunk_len - filled);
+                let mut cur_file_off = seg.file_offset + seg_off as u64;
+                seg_off += take;
+                filled += take;
+                while take > 0 {
+                    let piece = take.min(slice_cap);
+                    ops.push((Arc::clone(&seg.file), cur_file_off, piece));
+                    cur_file_off += piece as u64;
+                    take -= piece;
+                }
+                if seg_off == seg.byte_len {
+                    seg_idx += 1;
+                    seg_off = 0;
+                }
+            }
+
+            let slot = self.acquire_slot()?;
+            {
+                let buf_slice = &mut self.bufs[slot].as_mut_slice()?[..chunk_len];
+                Self::parallel_pread_into(self.num_threads, buf_slice, &ops)?;
+            }
+            let host_ptr = self.bufs[slot].as_mut_ptr()?.cast_const();
+            // SAFETY: `host_ptr` points to `chunk_len <= self.buf_bytes` initialized bytes of
+            // page-locked host memory that will not be overwritten until `self.events[slot]`
+            // completes; `dev_ptr + dst_off` lies within the live device allocation of
+            // `total_bytes` bytes.
+            unsafe {
+                sys::cuMemcpyHtoDAsync_v2(
+                    dev_ptr + dst_off as u64,
+                    host_ptr.cast::<c_void>(),
+                    chunk_len,
+                    stream.cu_stream(),
+                )
+            }
+            .result()
+            .context("cuMemcpyHtoDAsync_v2 in PinnedStreamUploader")?;
+            self.events[slot].record(stream)?;
+            self.in_flight[slot] = true;
+            dst_off += chunk_len;
+        }
+        Ok(())
+    }
+
+    /// Uploads a contiguous sequence of file segments into a newly allocated `CudaSlice<u8>`.
+    pub(crate) fn upload_segments_u8(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        segments: &[UploadSegment],
+        total_bytes: usize,
+    ) -> Result<CudaSlice<u8>> {
+        if total_bytes == 0 {
+            return Ok(stream.alloc_zeros::<u8>(0)?);
+        }
+        if total_bytes < self.large_threshold {
+            let mut host = vec![0u8; total_bytes];
+            let mut off = 0usize;
+            for seg in segments {
+                read_exact_at_file(
+                    &seg.file,
+                    seg.file_offset,
+                    &mut host[off..off + seg.byte_len],
+                )?;
+                fadvise_dontneed_range(&seg.file, seg.file_offset, seg.byte_len as u64);
+                off += seg.byte_len;
+            }
+            ensure!(off == total_bytes);
+            return Ok(stream.clone_htod(&host)?);
+        }
+        // SAFETY: `upload_segments_raw` overwrites all `total_bytes` bytes before return.
+        let mut dst: CudaSlice<u8> = unsafe { stream.alloc(total_bytes)? };
+        {
+            let (dev_ptr, _guard) = dst.device_ptr_mut(stream);
+            self.upload_segments_raw(stream, dev_ptr, total_bytes, segments)?;
+        }
+        Ok(dst)
+    }
+
+    fn upload_file_range_u8(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        reader: &mut SafetensorsShardIndex,
+        shard_path: &Path,
+        abs_offset: u64,
+        byte_len: usize,
+    ) -> Result<CudaSlice<u8>> {
+        let file = reader.shard_file(shard_path)?;
+        self.upload_segments_u8(
+            stream,
+            &[UploadSegment {
+                file,
+                file_offset: abs_offset,
+                byte_len,
+            }],
+            byte_len,
+        )
+    }
+
+    fn upload_file_range_u16_le(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        reader: &mut SafetensorsShardIndex,
+        shard_path: &Path,
+        abs_offset: u64,
+        byte_len: usize,
+    ) -> Result<CudaSlice<u16>> {
+        ensure!(
+            byte_len.is_multiple_of(2),
+            "expected even byte length for u16 tensor, got {byte_len}"
+        );
+        if byte_len == 0 {
+            return Ok(stream.alloc_zeros::<u16>(0)?);
+        }
+        let file = reader.shard_file(shard_path)?;
+        #[cfg(target_endian = "little")]
+        if byte_len >= self.large_threshold {
+            // SAFETY: `upload_segments_raw` overwrites all `byte_len` bytes before return.
+            let mut dst: CudaSlice<u16> = unsafe { stream.alloc(byte_len / 2)? };
+            {
+                let (dev_ptr, _guard) = dst.device_ptr_mut(stream);
+                self.upload_segments_raw(
+                    stream,
+                    dev_ptr,
+                    byte_len,
+                    &[UploadSegment {
+                        file,
+                        file_offset: abs_offset,
+                        byte_len,
+                    }],
+                )?;
+            }
+            return Ok(dst);
+        }
+        let mut host = vec![0u8; byte_len];
+        read_exact_at_file(&file, abs_offset, &mut host)?;
+        fadvise_dontneed_range(&file, abs_offset, byte_len as u64);
+        htod_u16_le_bytes(stream, &host)
+    }
+
+    fn upload_file_range_f32_le(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        reader: &mut SafetensorsShardIndex,
+        shard_path: &Path,
+        abs_offset: u64,
+        byte_len: usize,
+    ) -> Result<CudaSlice<f32>> {
+        ensure!(
+            byte_len.is_multiple_of(4),
+            "expected multiple-of-4 byte length for f32 tensor, got {byte_len}"
+        );
+        if byte_len == 0 {
+            return Ok(stream.alloc_zeros::<f32>(0)?);
+        }
+        let file = reader.shard_file(shard_path)?;
+        #[cfg(target_endian = "little")]
+        if byte_len >= self.large_threshold {
+            // SAFETY: `upload_segments_raw` overwrites all `byte_len` bytes before return.
+            let mut dst: CudaSlice<f32> = unsafe { stream.alloc(byte_len / 4)? };
+            {
+                let (dev_ptr, _guard) = dst.device_ptr_mut(stream);
+                self.upload_segments_raw(
+                    stream,
+                    dev_ptr,
+                    byte_len,
+                    &[UploadSegment {
+                        file,
+                        file_offset: abs_offset,
+                        byte_len,
+                    }],
+                )?;
+            }
+            return Ok(dst);
+        }
+        let mut host = vec![0u8; byte_len];
+        read_exact_at_file(&file, abs_offset, &mut host)?;
+        fadvise_dontneed_range(&file, abs_offset, byte_len as u64);
+        htod_f32_le_bytes(stream, &host)
+    }
+
+    fn upload_tensor_u8(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        reader: &mut SafetensorsShardIndex,
+        name: &str,
+    ) -> Result<CudaSlice<u8>> {
+        let loc = reader.tensor_loc(name)?;
+        self.upload_file_range_u8(
+            stream,
+            reader,
+            &loc.shard_path,
+            loc.abs_offset,
+            loc.byte_len,
+        )
+    }
+
+    fn upload_tensor_u16_le(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        reader: &mut SafetensorsShardIndex,
+        name: &str,
+    ) -> Result<CudaSlice<u16>> {
+        let loc = reader.tensor_loc(name)?;
+        self.upload_file_range_u16_le(
+            stream,
+            reader,
+            &loc.shard_path,
+            loc.abs_offset,
+            loc.byte_len,
+        )
+    }
+
+    fn upload_tensor_f32_le(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        reader: &mut SafetensorsShardIndex,
+        name: &str,
+    ) -> Result<CudaSlice<f32>> {
+        let loc = reader.tensor_loc(name)?;
+        self.upload_file_range_f32_le(
+            stream,
+            reader,
+            &loc.shard_path,
+            loc.abs_offset,
+            loc.byte_len,
+        )
+    }
+
+    /// Streams a large 2D BF16 `lm_head` weight from disk in parallel row chunks, quantizes each
+    /// row chunk to symmetric per-row INT8 in parallel directly into the pinned double buffer, and
+    /// uploads via `cuMemcpyHtoDAsync_v2` (bit-exact with `quantize_bf16_slices_to_int8_host`).
+    fn upload_bf16_head_as_int8(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        reader: &mut SafetensorsShardIndex,
+        loc: &TensorLoc,
+    ) -> Result<(CudaSlice<u8>, CudaSlice<f32>)> {
+        let out_dim = loc.shape[0];
+        let in_dim = loc.shape[1];
+        let row_bf16_bytes = in_dim * 2;
+        ensure!(
+            loc.byte_len == out_dim * row_bf16_bytes,
+            "BF16 head byte_len ({}) != shape {:?} * 2",
+            loc.byte_len,
+            loc.shape
+        );
+        let file = reader.shard_file(&loc.shard_path)?;
+        if loc.byte_len < self.large_threshold {
+            let mut bf16_bytes = vec![0u8; loc.byte_len];
+            read_exact_at_file(&file, loc.abs_offset, &mut bf16_bytes)?;
+            fadvise_dontneed_range(&file, loc.abs_offset, loc.byte_len as u64);
+            let (q_u8, s_f32) =
+                quantize_bf16_slices_to_int8_host(&[(&bf16_bytes, out_dim)], in_dim);
+            return Ok((stream.clone_htod(&q_u8)?, stream.clone_htod(&s_f32)?));
+        }
+
+        let rows_per_chunk = (self.buf_bytes / row_bf16_bytes).clamp(1, out_dim);
+        let mut bf16_chunk = vec![0u8; rows_per_chunk * row_bf16_bytes];
+        let mut scales_host = vec![0.0f32; out_dim];
+        // SAFETY: every row `0..out_dim` is written below before return.
+        let mut weight: CudaSlice<u8> = unsafe { stream.alloc(out_dim * in_dim)? };
+        {
+            let (dev_ptr, _guard) = weight.device_ptr_mut(stream);
+            let mut row_start = 0usize;
+            while row_start < out_dim {
+                let n_rows = (out_dim - row_start).min(rows_per_chunk);
+                let chunk_bf16_len = n_rows * row_bf16_bytes;
+                let file_base = loc.abs_offset + (row_start * row_bf16_bytes) as u64;
+
+                let n_workers = self.num_threads.min(n_rows.max(1));
+                let rows_per_w = n_rows.div_ceil(n_workers);
+                let mut ops = Vec::with_capacity(n_workers);
+                let mut r_cur = 0usize;
+                while r_cur < n_rows {
+                    let rc = (n_rows - r_cur).min(rows_per_w);
+                    ops.push((
+                        Arc::clone(&file),
+                        file_base + (r_cur * row_bf16_bytes) as u64,
+                        rc * row_bf16_bytes,
+                    ));
+                    r_cur += rc;
+                }
+                Self::parallel_pread_into(
+                    self.num_threads,
+                    &mut bf16_chunk[..chunk_bf16_len],
+                    &ops,
+                )?;
+
+                let slot = self.acquire_slot()?;
+                let q_bytes = n_rows * in_dim;
+                {
+                    let q_dst = &mut self.bufs[slot].as_mut_slice()?[..q_bytes];
+                    let s_dst = &mut scales_host[row_start..row_start + n_rows];
+                    let bf16_src = &bf16_chunk[..chunk_bf16_len];
+                    if n_workers <= 1 {
+                        let (q_u8, s_f32) =
+                            quantize_bf16_slices_to_int8_host(&[(bf16_src, n_rows)], in_dim);
+                        q_dst.copy_from_slice(&q_u8);
+                        s_dst.copy_from_slice(&s_f32);
+                    } else {
+                        std::thread::scope(|s| {
+                            let mut q_rem = q_dst;
+                            let mut s_rem = s_dst;
+                            let mut r_off = 0usize;
+                            while r_off < n_rows {
+                                let rc = (n_rows - r_off).min(rows_per_w);
+                                let (qh, qt) = q_rem.split_at_mut(rc * in_dim);
+                                let (sh, st) = s_rem.split_at_mut(rc);
+                                let src_part = &bf16_src
+                                    [r_off * row_bf16_bytes..(r_off + rc) * row_bf16_bytes];
+                                s.spawn(move || {
+                                    let (q_u8, s_f32) = quantize_bf16_slices_to_int8_host(
+                                        &[(src_part, rc)],
+                                        in_dim,
+                                    );
+                                    qh.copy_from_slice(&q_u8);
+                                    sh.copy_from_slice(&s_f32);
+                                });
+                                q_rem = qt;
+                                s_rem = st;
+                                r_off += rc;
+                            }
+                        });
+                    }
+                }
+                let host_ptr = self.bufs[slot].as_mut_ptr()?.cast_const();
+                // SAFETY: `host_ptr` holds `q_bytes <= self.buf_bytes` initialized bytes and is
+                // guarded by `self.events[slot]`; `dev_ptr + row_start * in_dim` lies in `weight`.
+                unsafe {
+                    sys::cuMemcpyHtoDAsync_v2(
+                        dev_ptr + (row_start * in_dim) as u64,
+                        host_ptr.cast::<c_void>(),
+                        q_bytes,
+                        stream.cu_stream(),
+                    )
+                }
+                .result()
+                .context("cuMemcpyHtoDAsync_v2 INT8 lm_head chunk")?;
+                self.events[slot].record(stream)?;
+                self.in_flight[slot] = true;
+                row_start += n_rows;
+            }
+        }
+        let scale = stream.clone_htod(&scales_host)?;
+        Ok((weight, scale))
+    }
+}
+
 fn upload_linear_from_reader(
     stream: &Arc<CudaStream>,
+    uploader: &mut PinnedStreamUploader,
     reader: &mut SafetensorsShardIndex,
     prefix: &str,
 ) -> Result<GpuLinearWeight> {
     let w_name = format!("{prefix}.weight");
     let s_name = format!("{prefix}.scale");
     let has_scale = reader.contains(&s_name);
-    let (w_loc, w_bytes) = reader.mmap_tensor_bytes(&w_name)?;
+    let w_loc = reader.tensor_loc(&w_name)?;
     ensure!(
         w_loc.shape.len() == 2,
         "expected 2D linear `{w_name}`, got {:?}",
@@ -4405,9 +4988,14 @@ fn upload_linear_from_reader(
     let in_dim = w_loc.shape[1];
     match w_loc.dtype.as_str() {
         "F8_E4M3" | "U8" if has_scale => {
-            let weight = stream.clone_htod(w_bytes)?;
-            let (_, s_bytes) = reader.mmap_tensor_bytes(&s_name)?;
-            let scale = stream.clone_htod(s_bytes)?;
+            let weight = uploader.upload_file_range_u8(
+                stream,
+                reader,
+                &w_loc.shard_path,
+                w_loc.abs_offset,
+                w_loc.byte_len,
+            )?;
+            let scale = uploader.upload_tensor_u8(stream, reader, &s_name)?;
             Ok(GpuLinearWeight::Fp8B32Ue8m0 {
                 weight,
                 scale,
@@ -4417,11 +5005,18 @@ fn upload_linear_from_reader(
             })
         }
         "BF16" => Ok(GpuLinearWeight::Bf16 {
-            data: htod_u16_le_bytes(stream, w_bytes)?,
+            data: uploader.upload_file_range_u16_le(
+                stream,
+                reader,
+                &w_loc.shard_path,
+                w_loc.abs_offset,
+                w_loc.byte_len,
+            )?,
             out_dim,
             in_dim,
         }),
         "F32" => {
+            let (_, w_bytes) = reader.read_bytes(&w_name)?;
             let bf16_vals: Vec<u16> = w_bytes
                 .as_chunks::<4>()
                 .0
@@ -4440,6 +5035,7 @@ fn upload_linear_from_reader(
 
 fn upload_linear_row_slice_from_reader(
     stream: &Arc<CudaStream>,
+    uploader: &mut PinnedStreamUploader,
     reader: &mut SafetensorsShardIndex,
     prefix: &str,
     row_start: usize,
@@ -4448,21 +5044,29 @@ fn upload_linear_row_slice_from_reader(
     let w_name = format!("{prefix}.weight");
     let s_name = format!("{prefix}.scale");
     let has_scale = reader.contains(&s_name);
-    let (w_loc, w_bytes) = reader.mmap_tensor_bytes(&w_name)?;
+    let w_loc = reader.tensor_loc(&w_name)?;
     ensure!(w_loc.shape.len() == 2);
     let out_dim = w_loc.shape[0];
     let in_dim = w_loc.shape[1];
     ensure!(row_start + row_len <= out_dim);
     match w_loc.dtype.as_str() {
         "BF16" => {
-            let slice = &w_bytes[row_start * in_dim * 2..(row_start + row_len) * in_dim * 2];
+            let byte_off = (row_start * in_dim * 2) as u64;
+            let byte_len = row_len * in_dim * 2;
             Ok(GpuLinearWeight::Bf16 {
-                data: htod_u16_le_bytes(stream, slice)?,
+                data: uploader.upload_file_range_u16_le(
+                    stream,
+                    reader,
+                    &w_loc.shard_path,
+                    w_loc.abs_offset + byte_off,
+                    byte_len,
+                )?,
                 out_dim: row_len,
                 in_dim,
             })
         }
         "F32" => {
+            let (_, w_bytes) = reader.read_bytes(&w_name)?;
             let slice = &w_bytes[row_start * in_dim * 4..(row_start + row_len) * in_dim * 4];
             let bf16_vals: Vec<u16> = slice
                 .as_chunks::<4>()
@@ -4478,12 +5082,23 @@ fn upload_linear_row_slice_from_reader(
         }
         "F8_E4M3" | "U8" if has_scale && row_start.is_multiple_of(32) => {
             let s_stride = in_dim.div_ceil(32);
-            let weight =
-                stream.clone_htod(&w_bytes[row_start * in_dim..(row_start + row_len) * in_dim])?;
-            let (_, s_bytes) = reader.mmap_tensor_bytes(&s_name)?;
+            let weight = uploader.upload_file_range_u8(
+                stream,
+                reader,
+                &w_loc.shard_path,
+                w_loc.abs_offset + (row_start * in_dim) as u64,
+                row_len * in_dim,
+            )?;
+            let s_loc = reader.tensor_loc(&s_name)?;
             let sb0 = row_start / 32;
             let sb_len = row_len.div_ceil(32);
-            let scale = stream.clone_htod(&s_bytes[sb0 * s_stride..(sb0 + sb_len) * s_stride])?;
+            let scale = uploader.upload_file_range_u8(
+                stream,
+                reader,
+                &s_loc.shard_path,
+                s_loc.abs_offset + (sb0 * s_stride) as u64,
+                sb_len * s_stride,
+            )?;
             Ok(GpuLinearWeight::Fp8B32Ue8m0 {
                 weight,
                 scale,
@@ -4501,6 +5116,7 @@ fn upload_linear_row_slice_from_reader(
 
 fn upload_wo_a_groups_from_reader(
     stream: &Arc<CudaStream>,
+    uploader: &mut PinnedStreamUploader,
     reader: &mut SafetensorsShardIndex,
     prefix: &str,
     o_groups: usize,
@@ -4510,6 +5126,7 @@ fn upload_wo_a_groups_from_reader(
     for g in 0..o_groups {
         out.push(upload_linear_row_slice_from_reader(
             stream,
+            uploader,
             reader,
             prefix,
             g * o_lora_rank,
@@ -4521,13 +5138,20 @@ fn upload_wo_a_groups_from_reader(
 
 fn upload_bf16_table_from_reader(
     stream: &Arc<CudaStream>,
+    uploader: &mut PinnedStreamUploader,
     reader: &mut SafetensorsShardIndex,
     prefix: &str,
 ) -> Result<CudaSlice<u16>> {
     let w_name = format!("{prefix}.weight");
-    let (w_loc, w_bytes) = reader.mmap_tensor_bytes(&w_name)?;
+    let w_loc = reader.tensor_loc(&w_name)?;
     if w_loc.dtype == "BF16" {
-        return htod_u16_le_bytes(stream, w_bytes);
+        return uploader.upload_file_range_u16_le(
+            stream,
+            reader,
+            &w_loc.shard_path,
+            w_loc.abs_offset,
+            w_loc.byte_len,
+        );
     }
     let host = reader.load_linear(prefix)?;
     upload_bf16_table(stream, &host)
@@ -4535,24 +5159,25 @@ fn upload_bf16_table_from_reader(
 
 fn upload_head_from_reader(
     stream: &Arc<CudaStream>,
+    uploader: &mut PinnedStreamUploader,
     reader: &mut SafetensorsShardIndex,
     prefix: &str,
     int8_lm_head: bool,
 ) -> Result<GpuHeadWeight> {
     if !int8_lm_head {
         return Ok(GpuHeadWeight::Linear(upload_linear_from_reader(
-            stream, reader, prefix,
+            stream, uploader, reader, prefix,
         )?));
     }
     let w_name = format!("{prefix}.weight");
-    let (w_loc, w_bytes) = reader.mmap_tensor_bytes(&w_name)?;
+    let w_loc = reader.tensor_loc(&w_name)?;
     if w_loc.dtype == "BF16" && w_loc.shape.len() == 2 {
         let out_dim = w_loc.shape[0];
         let in_dim = w_loc.shape[1];
-        let (q_u8, s_f32) = quantize_bf16_slices_to_int8_host(&[(w_bytes, out_dim)], in_dim);
+        let (weight, scale) = uploader.upload_bf16_head_as_int8(stream, reader, &w_loc)?;
         return Ok(GpuHeadWeight::Int8Rowwise {
-            weight: stream.clone_htod(&q_u8)?,
-            scale: stream.clone_htod(&s_f32)?,
+            weight,
+            scale,
             out_dim,
             in_dim,
         });
@@ -4568,9 +5193,9 @@ fn upload_hc_from_reader(
     hc: usize,
     d: usize,
 ) -> Result<GpuHcWeights> {
-    let fn_w = reader.mmap_f32_vec(&format!("{prefix}_fn"))?;
-    let base = reader.mmap_f32_vec(&format!("{prefix}_base"))?;
-    let sc = reader.mmap_f32_vec(&format!("{prefix}_scale"))?;
+    let fn_w = reader.load_f32_vec(&format!("{prefix}_fn"))?;
+    let base = reader.load_f32_vec(&format!("{prefix}_base"))?;
+    let sc = reader.load_f32_vec(&format!("{prefix}_scale"))?;
     ensure!(sc.len() == 3, "`{prefix}_scale` len {} != 3", sc.len());
     let hc_w = Dsv41HcWeights {
         fn_w,
@@ -4582,6 +5207,7 @@ fn upload_hc_from_reader(
 
 fn upload_packed_expert_from_reader(
     stream: &Arc<CudaStream>,
+    uploader: &mut PinnedStreamUploader,
     reader: &mut SafetensorsShardIndex,
     prefix: &str,
     proj: &str,
@@ -4591,10 +5217,8 @@ fn upload_packed_expert_from_reader(
     let base = format!("{prefix}.experts.{proj}");
     match fmt {
         MoeMatrixFormat::AbsVq4d256 => {
-            let (_, code_bytes) = reader.mmap_tensor_bytes(&format!("{base}.weight"))?;
-            let codes = stream.clone_htod(code_bytes)?;
-            let (_, scale_bytes) = reader.mmap_tensor_bytes(&format!("{base}.scale"))?;
-            let scales = htod_u16_le_bytes(stream, scale_bytes)?;
+            let codes = uploader.upload_tensor_u8(stream, reader, &format!("{base}.weight"))?;
+            let scales = uploader.upload_tensor_u16_le(stream, reader, &format!("{base}.scale"))?;
             Ok(GpuExpertWeight::AbsVq4d256 {
                 codes,
                 scales,
@@ -4602,10 +5226,8 @@ fn upload_packed_expert_from_reader(
             })
         }
         MoeMatrixFormat::AbsVq4096 => {
-            let (_, code_bytes) = reader.mmap_tensor_bytes(&format!("{base}.weight"))?;
-            let codes = stream.clone_htod(code_bytes)?;
-            let (_, scale_bytes) = reader.mmap_tensor_bytes(&format!("{base}.scale"))?;
-            let scales = htod_u16_le_bytes(stream, scale_bytes)?;
+            let codes = uploader.upload_tensor_u8(stream, reader, &format!("{base}.weight"))?;
+            let scales = uploader.upload_tensor_u16_le(stream, reader, &format!("{base}.scale"))?;
             Ok(GpuExpertWeight::AbsVq4096 {
                 codes,
                 scales,
@@ -4613,12 +5235,11 @@ fn upload_packed_expert_from_reader(
             })
         }
         MoeMatrixFormat::Nvfp4 => {
-            let (_, w_bytes) = reader.mmap_tensor_bytes(&format!("{base}.weight"))?;
-            let weight = stream.clone_htod(w_bytes)?;
-            let (_, s_bytes) = reader.mmap_tensor_bytes(&format!("{base}.weight_scale"))?;
-            let scale = stream.clone_htod(s_bytes)?;
-            let (_, g2_bytes) = reader.mmap_tensor_bytes(&format!("{base}.weight_scale_2"))?;
-            let gs2 = htod_f32_le_bytes(stream, g2_bytes)?;
+            let weight = uploader.upload_tensor_u8(stream, reader, &format!("{base}.weight"))?;
+            let scale =
+                uploader.upload_tensor_u8(stream, reader, &format!("{base}.weight_scale"))?;
+            let gs2 =
+                uploader.upload_tensor_f32_le(stream, reader, &format!("{base}.weight_scale_2"))?;
             Ok(GpuExpertWeight::Nvfp4Pe { weight, scale, gs2 })
         }
         other => bail!("unsupported packed DeepSeek-V4.1 expert format {other:?}"),
@@ -4627,99 +5248,110 @@ fn upload_packed_expert_from_reader(
 
 fn upload_raw_nvfp4_experts_from_reader(
     stream: &Arc<CudaStream>,
+    uploader: &mut PinnedStreamUploader,
     reader: &mut SafetensorsShardIndex,
     prefix: &str,
     proj: &str,
     num_experts: usize,
 ) -> Result<GpuExpertWeight> {
     let first_w = format!("{prefix}.experts.0.{proj}.weight");
-    let w0 = reader
-        .tensors
-        .get(&first_w)
-        .cloned()
-        .ok_or_else(|| anyhow::anyhow!("missing `{first_w}`"))?;
+    let w0 = reader.tensor_loc(&first_w)?;
     ensure!(w0.shape.len() == 2);
     let out_dim = w0.shape[0];
     let packed_k = w0.shape[1];
     let q_stride = out_dim * packed_k;
     let s_stride = out_dim * (packed_k / 8);
-    let mut weight = stream.alloc_zeros::<u8>(num_experts * q_stride)?;
-    let mut scale = stream.alloc_zeros::<u8>(num_experts * s_stride)?;
+
+    let mut w_segs = Vec::with_capacity(num_experts);
+    let mut s_segs = Vec::with_capacity(num_experts);
     let mut gs2_host = vec![1.0f32; num_experts];
     for (e, g2_dst) in gs2_host.iter_mut().enumerate() {
-        let (_, w_bytes) =
-            reader.mmap_tensor_bytes(&format!("{prefix}.experts.{e}.{proj}.weight"))?;
-        stream.memcpy_htod(
-            w_bytes,
-            &mut weight.slice_mut(e * q_stride..(e + 1) * q_stride),
-        )?;
-        let (_, s_bytes) =
-            reader.mmap_tensor_bytes(&format!("{prefix}.experts.{e}.{proj}.weight_scale"))?;
-        stream.memcpy_htod(
-            s_bytes,
-            &mut scale.slice_mut(e * s_stride..(e + 1) * s_stride),
-        )?;
+        let wl = reader.tensor_loc(&format!("{prefix}.experts.{e}.{proj}.weight"))?;
+        ensure!(wl.byte_len == q_stride);
+        let wf = reader.shard_file(&wl.shard_path)?;
+        w_segs.push(UploadSegment {
+            file: wf,
+            file_offset: wl.abs_offset,
+            byte_len: wl.byte_len,
+        });
+        let sl = reader.tensor_loc(&format!("{prefix}.experts.{e}.{proj}.weight_scale"))?;
+        ensure!(sl.byte_len == s_stride);
+        let sf = reader.shard_file(&sl.shard_path)?;
+        s_segs.push(UploadSegment {
+            file: sf,
+            file_offset: sl.abs_offset,
+            byte_len: sl.byte_len,
+        });
         let (_, g2_bytes) =
-            reader.mmap_tensor_bytes(&format!("{prefix}.experts.{e}.{proj}.weight_scale_2"))?;
+            reader.read_bytes(&format!("{prefix}.experts.{e}.{proj}.weight_scale_2"))?;
         ensure!(g2_bytes.len() >= 4);
         *g2_dst = f32::from_le_bytes([g2_bytes[0], g2_bytes[1], g2_bytes[2], g2_bytes[3]]);
     }
+    let weight = uploader.upload_segments_u8(stream, &w_segs, num_experts * q_stride)?;
+    let scale = uploader.upload_segments_u8(stream, &s_segs, num_experts * s_stride)?;
     let gs2 = stream.clone_htod(&gs2_host)?;
     Ok(GpuExpertWeight::Nvfp4Pe { weight, scale, gs2 })
 }
 
 fn upload_raw_mxfp4_experts_from_reader(
     stream: &Arc<CudaStream>,
+    uploader: &mut PinnedStreamUploader,
     reader: &mut SafetensorsShardIndex,
     prefix: &str,
     proj: &str,
     num_experts: usize,
 ) -> Result<GpuExpertWeight> {
     let first_w = format!("{prefix}.experts.0.{proj}.weight");
-    let w0 = reader
-        .tensors
-        .get(&first_w)
-        .cloned()
-        .ok_or_else(|| anyhow::anyhow!("missing `{first_w}`"))?;
+    let w0 = reader.tensor_loc(&first_w)?;
     ensure!(w0.shape.len() == 2);
     let out_dim = w0.shape[0];
     let packed_k = w0.shape[1];
     let q_stride = out_dim * packed_k;
     let s_stride = out_dim * (packed_k / 16);
-    let mut weight = stream.alloc_zeros::<u8>(num_experts * q_stride)?;
-    let mut scale = stream.alloc_zeros::<u8>(num_experts * s_stride)?;
+
+    let mut w_segs = Vec::with_capacity(num_experts);
+    let mut s_segs = Vec::with_capacity(num_experts);
     for e in 0..num_experts {
-        let (_, w_bytes) =
-            reader.mmap_tensor_bytes(&format!("{prefix}.experts.{e}.{proj}.weight"))?;
-        stream.memcpy_htod(
-            w_bytes,
-            &mut weight.slice_mut(e * q_stride..(e + 1) * q_stride),
-        )?;
-        let (_, s_bytes) =
-            reader.mmap_tensor_bytes(&format!("{prefix}.experts.{e}.{proj}.scale"))?;
-        stream.memcpy_htod(
-            s_bytes,
-            &mut scale.slice_mut(e * s_stride..(e + 1) * s_stride),
-        )?;
+        let wl = reader.tensor_loc(&format!("{prefix}.experts.{e}.{proj}.weight"))?;
+        ensure!(wl.byte_len == q_stride);
+        let wf = reader.shard_file(&wl.shard_path)?;
+        w_segs.push(UploadSegment {
+            file: wf,
+            file_offset: wl.abs_offset,
+            byte_len: wl.byte_len,
+        });
+        let sl = reader.tensor_loc(&format!("{prefix}.experts.{e}.{proj}.scale"))?;
+        ensure!(sl.byte_len == s_stride);
+        let sf = reader.shard_file(&sl.shard_path)?;
+        s_segs.push(UploadSegment {
+            file: sf,
+            file_offset: sl.abs_offset,
+            byte_len: sl.byte_len,
+        });
     }
+    let weight = uploader.upload_segments_u8(stream, &w_segs, num_experts * q_stride)?;
+    let scale = uploader.upload_segments_u8(stream, &s_segs, num_experts * s_stride)?;
     Ok(GpuExpertWeight::Mxfp4 { weight, scale })
 }
 
 fn upload_moe_from_reader(
     stream: &Arc<CudaStream>,
+    uploader: &mut PinnedStreamUploader,
     reader: &mut SafetensorsShardIndex,
     prefix: &str,
     num_experts: usize,
     packed_spec: Option<&crate::dsv41_pack::Dsv41LayerQuantSpec>,
     use_mxfp4_raw: bool,
 ) -> Result<GpuMoeWeights> {
-    let gate_weight = upload_linear_from_reader(stream, reader, &format!("{prefix}.gate"))?;
-    let gate_bias_h = reader.mmap_f32_vec(&format!("{prefix}.gate.bias"))?;
+    let gate_weight =
+        upload_linear_from_reader(stream, uploader, reader, &format!("{prefix}.gate"))?;
+    let gate_bias_h = reader.load_f32_vec(&format!("{prefix}.gate.bias"))?;
     let gate_bias = stream.clone_htod(&gate_bias_h)?;
     let (experts_w1, experts_w2, experts_w3) = if let Some(spec) = packed_spec {
         (
             upload_packed_expert_from_reader(
                 stream,
+                uploader,
                 reader,
                 prefix,
                 "w1",
@@ -4728,6 +5360,7 @@ fn upload_moe_from_reader(
             )?,
             upload_packed_expert_from_reader(
                 stream,
+                uploader,
                 reader,
                 prefix,
                 "w2",
@@ -4736,6 +5369,7 @@ fn upload_moe_from_reader(
             )?,
             upload_packed_expert_from_reader(
                 stream,
+                uploader,
                 reader,
                 prefix,
                 "w3",
@@ -4745,29 +5379,104 @@ fn upload_moe_from_reader(
         )
     } else if use_mxfp4_raw {
         (
-            upload_raw_mxfp4_experts_from_reader(stream, reader, prefix, "w1", num_experts)?,
-            upload_raw_mxfp4_experts_from_reader(stream, reader, prefix, "w2", num_experts)?,
-            upload_raw_mxfp4_experts_from_reader(stream, reader, prefix, "w3", num_experts)?,
+            upload_raw_mxfp4_experts_from_reader(
+                stream,
+                uploader,
+                reader,
+                prefix,
+                "w1",
+                num_experts,
+            )?,
+            upload_raw_mxfp4_experts_from_reader(
+                stream,
+                uploader,
+                reader,
+                prefix,
+                "w2",
+                num_experts,
+            )?,
+            upload_raw_mxfp4_experts_from_reader(
+                stream,
+                uploader,
+                reader,
+                prefix,
+                "w3",
+                num_experts,
+            )?,
         )
     } else if reader.contains(&format!("{prefix}.experts.0.w1.weight_scale")) {
         (
-            upload_raw_nvfp4_experts_from_reader(stream, reader, prefix, "w1", num_experts)?,
-            upload_raw_nvfp4_experts_from_reader(stream, reader, prefix, "w2", num_experts)?,
-            upload_raw_nvfp4_experts_from_reader(stream, reader, prefix, "w3", num_experts)?,
+            upload_raw_nvfp4_experts_from_reader(
+                stream,
+                uploader,
+                reader,
+                prefix,
+                "w1",
+                num_experts,
+            )?,
+            upload_raw_nvfp4_experts_from_reader(
+                stream,
+                uploader,
+                reader,
+                prefix,
+                "w2",
+                num_experts,
+            )?,
+            upload_raw_nvfp4_experts_from_reader(
+                stream,
+                uploader,
+                reader,
+                prefix,
+                "w3",
+                num_experts,
+            )?,
         )
     } else {
         (
-            upload_raw_mxfp4_experts_from_reader(stream, reader, prefix, "w1", num_experts)?,
-            upload_raw_mxfp4_experts_from_reader(stream, reader, prefix, "w2", num_experts)?,
-            upload_raw_mxfp4_experts_from_reader(stream, reader, prefix, "w3", num_experts)?,
+            upload_raw_mxfp4_experts_from_reader(
+                stream,
+                uploader,
+                reader,
+                prefix,
+                "w1",
+                num_experts,
+            )?,
+            upload_raw_mxfp4_experts_from_reader(
+                stream,
+                uploader,
+                reader,
+                prefix,
+                "w2",
+                num_experts,
+            )?,
+            upload_raw_mxfp4_experts_from_reader(
+                stream,
+                uploader,
+                reader,
+                prefix,
+                "w3",
+                num_experts,
+            )?,
         )
     };
-    let shared_w1 =
-        upload_linear_from_reader(stream, reader, &format!("{prefix}.shared_experts.w1"))?;
-    let shared_w2 =
-        upload_linear_from_reader(stream, reader, &format!("{prefix}.shared_experts.w2"))?;
-    let shared_w3 =
-        upload_linear_from_reader(stream, reader, &format!("{prefix}.shared_experts.w3"))?;
+    let shared_w1 = upload_linear_from_reader(
+        stream,
+        uploader,
+        reader,
+        &format!("{prefix}.shared_experts.w1"),
+    )?;
+    let shared_w2 = upload_linear_from_reader(
+        stream,
+        uploader,
+        reader,
+        &format!("{prefix}.shared_experts.w2"),
+    )?;
+    let shared_w3 = upload_linear_from_reader(
+        stream,
+        uploader,
+        reader,
+        &format!("{prefix}.shared_experts.w3"),
+    )?;
     Ok(GpuMoeWeights {
         gate_weight,
         gate_bias,
@@ -4782,10 +5491,12 @@ fn upload_moe_from_reader(
 
 #[expect(
     clippy::too_many_lines,
-    reason = "zero-copy mmap -> CUDA upload of one full decoder layer (engram, attn, compressor, indexer, MoE, mHC)"
+    clippy::too_many_arguments,
+    reason = "pinned double-buffered streaming CUDA upload of one full decoder layer (engram, attn, compressor, indexer, MoE, mHC)"
 )]
 fn upload_layer_from_reader(
     stream: &Arc<CudaStream>,
+    uploader: &mut PinnedStreamUploader,
     reader: &mut SafetensorsShardIndex,
     l: usize,
     cfg: &Dsv41Config,
@@ -4804,16 +5515,14 @@ fn upload_layer_from_reader(
             .position(|&x| x == l)
             .expect("engram layer in stage");
         let wkv_name = format!("{p}.engram.wkv");
-        let wkv_loc = reader
-            .tensors
-            .get(&format!("{wkv_name}.weight"))
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("missing `{wkv_name}.weight`"))?;
+        let wkv_loc = reader.tensor_loc(&format!("{wkv_name}.weight"))?;
         let in_dim = wkv_loc.shape[1];
-        let wk = upload_linear_row_slice_from_reader(stream, reader, &wkv_name, 0, hc * d)?;
-        let wv = upload_linear_row_slice_from_reader(stream, reader, &wkv_name, hc * d, d)?;
-        let q_w = reader.mmap_f32_vec(&format!("{p}.engram.q_weight"))?;
-        let k_w = reader.mmap_f32_vec(&format!("{p}.engram.k_weight"))?;
+        let wk =
+            upload_linear_row_slice_from_reader(stream, uploader, reader, &wkv_name, 0, hc * d)?;
+        let wv =
+            upload_linear_row_slice_from_reader(stream, uploader, reader, &wkv_name, hc * d, d)?;
+        let q_w = reader.load_f32_vec(&format!("{p}.engram.q_weight"))?;
+        let k_w = reader.load_f32_vec(&format!("{p}.engram.k_weight"))?;
         let qk_prod: Vec<u16> = q_w
             .iter()
             .zip(&k_w)
@@ -4839,12 +5548,13 @@ fn upload_layer_from_reader(
     let compressor = if cfg.is_kv_source(l) {
         let ratio = cfg.compress_ratio(l);
         let cp = format!("{ap}.compressor");
-        let norm_f32 = reader.mmap_f32_vec(&format!("{cp}.norm.weight"))?;
+        let norm_f32 = reader.load_f32_vec(&format!("{cp}.norm.weight"))?;
         let norm_bf16 = stream.clone_htod(&f32_slice_to_bf16_bits(&norm_f32))?;
-        let wkv = upload_linear_from_reader(stream, reader, &format!("{cp}.wkv"))?;
+        let wkv = upload_linear_from_reader(stream, uploader, reader, &format!("{cp}.wkv"))?;
         let wgate = if ratio > 1 {
             Some(upload_linear_from_reader(
                 stream,
+                uploader,
                 reader,
                 &format!("{cp}.wgate"),
             )?)
@@ -4867,6 +5577,7 @@ fn upload_layer_from_reader(
         let wk = if owns_k {
             Some(upload_linear_from_reader(
                 stream,
+                uploader,
                 reader,
                 &format!("{ip}.wk"),
             )?)
@@ -4874,15 +5585,20 @@ fn upload_layer_from_reader(
             None
         };
         let k_norm_bf16 = if owns_k {
-            let kn = reader.mmap_f32_vec(&format!("{ip}.k_norm.weight"))?;
+            let kn = reader.load_f32_vec(&format!("{ip}.k_norm.weight"))?;
             Some(stream.clone_htod(&f32_slice_to_bf16_bits(&kn))?)
         } else {
             None
         };
         Some(GpuIndexerWeights {
             owns_k,
-            wq_b: upload_linear_from_reader(stream, reader, &format!("{ip}.wq_b"))?,
-            weights_proj: upload_linear_from_reader(stream, reader, &format!("{ip}.weights_proj"))?,
+            wq_b: upload_linear_from_reader(stream, uploader, reader, &format!("{ip}.wq_b"))?,
+            weights_proj: upload_linear_from_reader(
+                stream,
+                uploader,
+                reader,
+                &format!("{ip}.weights_proj"),
+            )?,
             wk,
             k_norm_bf16,
         })
@@ -4891,24 +5607,25 @@ fn upload_layer_from_reader(
     };
 
     let attn = GpuAttentionWeights {
-        attn_sink: stream.clone_htod(&reader.mmap_f32_vec(&format!("{ap}.attn_sink"))?)?,
-        wq_a: upload_linear_from_reader(stream, reader, &format!("{ap}.wq_a"))?,
+        attn_sink: stream.clone_htod(&reader.load_f32_vec(&format!("{ap}.attn_sink"))?)?,
+        wq_a: upload_linear_from_reader(stream, uploader, reader, &format!("{ap}.wq_a"))?,
         q_norm: stream.clone_htod(&f32_slice_to_bf16_bits(
-            &reader.mmap_f32_vec(&format!("{ap}.q_norm.weight"))?,
+            &reader.load_f32_vec(&format!("{ap}.q_norm.weight"))?,
         ))?,
-        wq_b: upload_linear_from_reader(stream, reader, &format!("{ap}.wq_b"))?,
-        wkv: upload_linear_from_reader(stream, reader, &format!("{ap}.wkv"))?,
+        wq_b: upload_linear_from_reader(stream, uploader, reader, &format!("{ap}.wq_b"))?,
+        wkv: upload_linear_from_reader(stream, uploader, reader, &format!("{ap}.wkv"))?,
         kv_norm: stream.clone_htod(&f32_slice_to_bf16_bits(
-            &reader.mmap_f32_vec(&format!("{ap}.kv_norm.weight"))?,
+            &reader.load_f32_vec(&format!("{ap}.kv_norm.weight"))?,
         ))?,
         wo_a_groups: upload_wo_a_groups_from_reader(
             stream,
+            uploader,
             reader,
             &format!("{ap}.wo_a"),
             cfg.o_groups,
             cfg.o_lora_rank,
         )?,
-        wo_b: upload_linear_from_reader(stream, reader, &format!("{ap}.wo_b"))?,
+        wo_b: upload_linear_from_reader(stream, uploader, reader, &format!("{ap}.wo_b"))?,
         compressor,
         indexer,
     };
@@ -4917,6 +5634,7 @@ fn upload_layer_from_reader(
     let (n_exp, _) = cfg.moe_counts_for_layer(l);
     let ffn = upload_moe_from_reader(
         stream,
+        uploader,
         reader,
         &format!("{p}.ffn"),
         n_exp,
@@ -4928,11 +5646,11 @@ fn upload_layer_from_reader(
         layer_id: l,
         engram,
         attn_norm: stream.clone_htod(&f32_slice_to_bf16_bits(
-            &reader.mmap_f32_vec(&format!("{p}.attn_norm.weight"))?,
+            &reader.load_f32_vec(&format!("{p}.attn_norm.weight"))?,
         ))?,
         attn,
         ffn_norm: stream.clone_htod(&f32_slice_to_bf16_bits(
-            &reader.mmap_f32_vec(&format!("{p}.ffn_norm.weight"))?,
+            &reader.load_f32_vec(&format!("{p}.ffn_norm.weight"))?,
         ))?,
         ffn,
         hc_attn: upload_hc_from_reader(stream, reader, &format!("{p}.hc_attn"), hc, d)?,
@@ -4942,10 +5660,11 @@ fn upload_layer_from_reader(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "shared zero-copy mmap -> CUDA upload for DSpark mtp.* and DFly-2 model.layers.*"
+    reason = "shared pinned streaming CUDA upload for DSpark mtp.* and DFly-2 model.layers.*"
 )]
 fn upload_draft_layer_from_reader(
     stream: &Arc<CudaStream>,
+    uploader: &mut PinnedStreamUploader,
     reader: &mut SafetensorsShardIndex,
     prefix: &str,
     num_experts: usize,
@@ -4957,31 +5676,33 @@ fn upload_draft_layer_from_reader(
     let ap = format!("{prefix}.attn");
     Ok(GpuDsparkLayerWeights {
         attn_norm: stream.clone_htod(&f32_slice_to_bf16_bits(
-            &reader.mmap_f32_vec(&format!("{prefix}.attn_norm.weight"))?,
+            &reader.load_f32_vec(&format!("{prefix}.attn_norm.weight"))?,
         ))?,
-        attn_sink: stream.clone_htod(&reader.mmap_f32_vec(&format!("{ap}.attn_sink"))?)?,
-        wq_a: upload_linear_from_reader(stream, reader, &format!("{ap}.wq_a"))?,
+        attn_sink: stream.clone_htod(&reader.load_f32_vec(&format!("{ap}.attn_sink"))?)?,
+        wq_a: upload_linear_from_reader(stream, uploader, reader, &format!("{ap}.wq_a"))?,
         q_norm: stream.clone_htod(&f32_slice_to_bf16_bits(
-            &reader.mmap_f32_vec(&format!("{ap}.q_norm.weight"))?,
+            &reader.load_f32_vec(&format!("{ap}.q_norm.weight"))?,
         ))?,
-        wq_b: upload_linear_from_reader(stream, reader, &format!("{ap}.wq_b"))?,
-        wkv: upload_linear_from_reader(stream, reader, &format!("{ap}.wkv"))?,
+        wq_b: upload_linear_from_reader(stream, uploader, reader, &format!("{ap}.wq_b"))?,
+        wkv: upload_linear_from_reader(stream, uploader, reader, &format!("{ap}.wkv"))?,
         kv_norm: stream.clone_htod(&f32_slice_to_bf16_bits(
-            &reader.mmap_f32_vec(&format!("{ap}.kv_norm.weight"))?,
+            &reader.load_f32_vec(&format!("{ap}.kv_norm.weight"))?,
         ))?,
         wo_a_groups: upload_wo_a_groups_from_reader(
             stream,
+            uploader,
             reader,
             &format!("{ap}.wo_a"),
             o_groups,
             o_lora_rank,
         )?,
-        wo_b: upload_linear_from_reader(stream, reader, &format!("{ap}.wo_b"))?,
+        wo_b: upload_linear_from_reader(stream, uploader, reader, &format!("{ap}.wo_b"))?,
         ffn_norm: stream.clone_htod(&f32_slice_to_bf16_bits(
-            &reader.mmap_f32_vec(&format!("{prefix}.ffn_norm.weight"))?,
+            &reader.load_f32_vec(&format!("{prefix}.ffn_norm.weight"))?,
         ))?,
         ffn: upload_moe_from_reader(
             stream,
+            uploader,
             reader,
             &format!("{prefix}.ffn"),
             num_experts,
@@ -6070,6 +6791,7 @@ impl Dsv41CudaEngine {
             .with_context(|| format!("opening CUDA device {device_ordinal} for DeepSeek-V4.1"))?;
         let stream = gpu.stream();
         let mut reader = SafetensorsShardIndex::open(dir)?;
+        let mut uploader = PinnedStreamUploader::new(stream)?;
 
         // Detect exact MoE expert formats from headers + manifest alone (0 weight bytes loaded!).
         let (has_bf16_exp, has_absvq, has_mxfp4, has_nvfp4_pe) =
@@ -6084,14 +6806,20 @@ impl Dsv41CudaEngine {
         let is_last = stage_end == cfg.num_hidden_layers;
 
         // Embed: default `host_embed = true` keeps `1.32 GiB` BF16 table zero-copy host-mmapped
-        // (`0 B` GPU VRAM!); `host_embed = false` uploads to GPU and evicts unused shards.
+        // (`0 B` GPU VRAM!); `host_embed = false` streams to GPU via pinned double-buffered DMA.
         let embed = if (is_first || is_last) && reader.contains("embed.weight") {
-            let store =
-                Dsv41EmbedStore::from_reader(stream, &mut reader, "embed", options.host_embed)?;
+            let store = Dsv41EmbedStore::from_reader(
+                stream,
+                &mut uploader,
+                &mut reader,
+                "embed",
+                options.host_embed,
+            )?;
             if !options.host_embed {
+                uploader.flush()?;
                 stream.synchronize()?;
                 let keep = reader.shard_paths_needed_after(stage_start, stage_end, is_last);
-                reader.evict_mmap_shards_not_in(&keep);
+                reader.evict_shard_files_not_in(&keep);
             }
             Some(store)
         } else {
@@ -6125,32 +6853,14 @@ impl Dsv41CudaEngine {
             engram_cache_bytes
         };
 
-        // Stream 1 decoder layer at a time directly from mmap -> CUDA with 1-shard lookahead
-        // (`POSIX_FADV_WILLNEED` + `MADV_WILLNEED` on layer `l + 1` overlapped with CUDA copy of
-        // layer `l`), then synchronize and immediately evict finished shards (`MADV_DONTNEED` +
-        // `POSIX_FADV_DONTNEED`) so OS page cache stays bounded to ~1–2 shards (~10 GiB)!
+        // Stream 1 decoder layer at a time via multi-threaded `pread` into double-buffered 32 MiB
+        // pinned host buffers overlapped with `cuMemcpyHtoDAsync_v2`, evicting each finished chunk
+        // and finished shard (`POSIX_FADV_DONTNEED`) so OS page cache stays near `0 GiB`.
         let mut gpu_layers = Vec::with_capacity(stage_end - stage_start);
-        let mut prefetched_shards: BTreeSet<PathBuf> = BTreeSet::new();
-        let mut readahead_handle: Option<std::thread::JoinHandle<()>> = None;
         for l in stage_start..stage_end {
-            if l + 1 < stage_end {
-                let next_shards: Vec<PathBuf> = reader
-                    .shard_paths_for_layer(l + 1)
-                    .into_iter()
-                    .filter(|p| !reader.is_shard_mapped(p) && !prefetched_shards.contains(p))
-                    .collect();
-                if !next_shards.is_empty() {
-                    if let Some(prev) = readahead_handle.take() {
-                        let _ = prev.join();
-                    }
-                    for p in &next_shards {
-                        prefetched_shards.insert(p.clone());
-                    }
-                    readahead_handle = spawn_readahead_shards(next_shards);
-                }
-            }
             let gpu_layer = upload_layer_from_reader(
                 stream,
+                &mut uploader,
                 &mut reader,
                 l,
                 &cfg,
@@ -6159,16 +6869,14 @@ impl Dsv41CudaEngine {
                 &stage_engram_layers,
             )?;
             gpu_layers.push(gpu_layer);
+            uploader.flush()?;
             stream.synchronize()?;
             let keep = reader.shard_paths_needed_after(l + 1, stage_end, is_last);
-            reader.evict_mmap_shards_not_in(&keep);
-        }
-        if let Some(prev) = readahead_handle.take() {
-            let _ = prev.join();
+            reader.evict_shard_files_not_in(&keep);
         }
 
         let final_norm = if is_last {
-            let norm_host = reader.mmap_f32_vec("norm.weight")?;
+            let norm_host = reader.load_f32_vec("norm.weight")?;
             Some(stream.clone_htod(&f32_slice_to_bf16_bits(&norm_host))?)
         } else {
             None
@@ -6176,6 +6884,7 @@ impl Dsv41CudaEngine {
         let head = if is_last {
             Some(upload_head_from_reader(
                 stream,
+                &mut uploader,
                 &mut reader,
                 "head",
                 options.int8_lm_head,
@@ -6183,8 +6892,10 @@ impl Dsv41CudaEngine {
         } else {
             None
         };
+        uploader.flush()?;
+        drop(uploader);
         stream.synchronize()?;
-        reader.evict_all_mmap_shards();
+        reader.evict_all_shard_files();
 
         let has_mtp = is_last
             && cfg.dspark_block_size > 0
@@ -8461,6 +9172,7 @@ impl Dsv41CudaDSpark {
             }
             Dsv41DsparkSource::StreamingDir(dir) => {
                 let mut reader = SafetensorsShardIndex::open(dir)?;
+                let mut uploader = PinnedStreamUploader::new(&stream)?;
                 let n_mtp = cfg.num_nextn_predict_layers;
                 for m in 0..n_mtp {
                     let p = format!("mtp.{m}");
@@ -8468,15 +9180,17 @@ impl Dsv41CudaDSpark {
                     if m == 0 {
                         main_proj_opt = Some(upload_linear_from_reader(
                             &stream,
+                            &mut uploader,
                             &mut reader,
                             &format!("{p}.main_proj"),
                         )?);
                         main_norm_opt = Some(stream.clone_htod(&f32_slice_to_bf16_bits(
-                            &reader.mmap_f32_vec(&format!("{p}.main_norm.weight"))?,
+                            &reader.load_f32_vec(&format!("{p}.main_norm.weight"))?,
                         ))?);
                     }
                     layers.push(upload_draft_layer_from_reader(
                         &stream,
+                        &mut uploader,
                         &mut reader,
                         &p,
                         n_exp_m,
@@ -8488,25 +9202,29 @@ impl Dsv41CudaDSpark {
                     window_kv_gpu.push(stream.alloc_zeros::<u16>(win * hd)?);
                     if m + 1 == n_mtp {
                         final_norm_opt = Some(stream.clone_htod(&f32_slice_to_bf16_bits(
-                            &reader.mmap_f32_vec(&format!("{p}.norm.weight"))?,
+                            &reader.load_f32_vec(&format!("{p}.norm.weight"))?,
                         ))?);
                         markov_embed_opt = Some(upload_bf16_table_from_reader(
                             &stream,
+                            &mut uploader,
                             &mut reader,
                             &format!("{p}.markov_head.embed"),
                         )?);
                         markov_head_opt = Some(upload_linear_from_reader(
                             &stream,
+                            &mut uploader,
                             &mut reader,
                             &format!("{p}.markov_head.head"),
                         )?);
                         conf_proj_opt = Some(stream.clone_htod(
-                            &reader.mmap_f32_vec(&format!("{p}.confidence_head.proj.weight"))?,
+                            &reader.load_f32_vec(&format!("{p}.confidence_head.proj.weight"))?,
                         )?);
                     }
                 }
+                uploader.flush()?;
+                drop(uploader);
                 stream.synchronize()?;
-                reader.evict_all_mmap_shards();
+                reader.evict_all_shard_files();
             }
         }
 
@@ -9558,6 +10276,7 @@ impl Dsv41CudaDfly2 {
     pub fn load_dir_streaming(engine: &Dsv41CudaEngine, dir: &Path) -> Result<Self> {
         let (cfg, mut reader) = Dfly2Weights::open_streaming_reader(dir)?;
         let stream = Arc::clone(engine.gpu().stream());
+        let mut uploader = PinnedStreamUploader::new(&stream)?;
         ensure!(
             engine.embed.is_some() && engine.head.is_some(),
             "Dsv41CudaDfly2 requires embed and GPU head on target engine"
@@ -9604,15 +10323,20 @@ impl Dsv41CudaDfly2 {
             Some(GpuDfly2MtpFusionWeights {
                 mode,
                 enorm: stream.clone_htod(&f32_slice_to_bf16_bits(
-                    &reader.mmap_f32_vec(&format!("{p}.enorm.weight"))?,
+                    &reader.load_f32_vec(&format!("{p}.enorm.weight"))?,
                 ))?,
                 hnorm: stream.clone_htod(&f32_slice_to_bf16_bits(
-                    &reader.mmap_f32_vec(&format!("{p}.hnorm.weight"))?,
+                    &reader.load_f32_vec(&format!("{p}.hnorm.weight"))?,
                 ))?,
-                eh_proj: upload_linear_from_reader(&stream, &mut reader, &format!("{p}.eh_proj"))?,
-                gate: stream.clone_htod(&reader.mmap_f32_vec(&format!("{p}.gate"))?)?,
+                eh_proj: upload_linear_from_reader(
+                    &stream,
+                    &mut uploader,
+                    &mut reader,
+                    &format!("{p}.eh_proj"),
+                )?,
+                gate: stream.clone_htod(&reader.load_f32_vec(&format!("{p}.gate"))?)?,
                 mask_gate: if reader.contains(&format!("{p}.mask_gate")) {
-                    Some(stream.clone_htod(&reader.mmap_f32_vec(&format!("{p}.mask_gate"))?)?)
+                    Some(stream.clone_htod(&reader.load_f32_vec(&format!("{p}.mask_gate"))?)?)
                 } else {
                     None
                 },
@@ -9627,6 +10351,7 @@ impl Dsv41CudaDfly2 {
         for l in 0..cfg.num_draft_layers {
             layers.push(upload_draft_layer_from_reader(
                 &stream,
+                &mut uploader,
                 &mut reader,
                 &format!("model.layers.{l}"),
                 cfg.n_routed_experts,
@@ -9639,119 +10364,142 @@ impl Dsv41CudaDfly2 {
         }
 
         let final_norm = stream.clone_htod(&f32_slice_to_bf16_bits(
-            &reader.mmap_f32_vec("model.final_norm.weight")?,
+            &reader.load_f32_vec("model.final_norm.weight")?,
         ))?;
 
-        let (hidden_correction, hc_inter) = if cfg.hidden_correction_intermediate_size.is_some()
-            && reader.contains("model.hidden_correction.gate_proj.weight")
-        {
-            let hp = "model.hidden_correction";
-            let gate_proj =
-                upload_linear_from_reader(&stream, &mut reader, &format!("{hp}.gate_proj"))?;
-            let hc_inter_dim = gate_proj.out_dim();
-            let attention = if let Some(ref ac_cfg) = cfg.attentive_correction {
-                let ap = format!("{hp}.attention");
-                let gated = ac_cfg.block_keys && ac_cfg.block_mode == "gated";
-                Some(GpuDfly2AttentiveCorrectionWeights {
-                    cfg: ac_cfg.clone(),
-                    q_in: upload_linear_from_reader(&stream, &mut reader, &format!("{ap}.q_in"))?,
-                    q_norm: stream.clone_htod(&f32_slice_to_bf16_bits(
-                        &reader.mmap_f32_vec(&format!("{ap}.q_norm.weight"))?,
-                    ))?,
-                    wq_b: upload_linear_from_reader(&stream, &mut reader, &format!("{ap}.wq_b"))?,
-                    attn_sink: stream
-                        .clone_htod(&reader.mmap_f32_vec(&format!("{ap}.attn_sink"))?)?,
-                    wo_a_groups: upload_wo_a_groups_from_reader(
-                        &stream,
-                        &mut reader,
-                        &format!("{ap}.wo_a"),
-                        cfg.o_groups,
-                        cfg.o_lora_rank,
-                    )?,
-                    wo_b: upload_linear_from_reader(&stream, &mut reader, &format!("{ap}.wo_b"))?,
-                    kv_in: if ac_cfg.block_keys {
-                        Some(upload_linear_from_reader(
-                            &stream,
-                            &mut reader,
-                            &format!("{ap}.kv_in"),
-                        )?)
-                    } else {
-                        None
-                    },
-                    kv_norm: if ac_cfg.block_keys {
-                        Some(stream.clone_htod(&f32_slice_to_bf16_bits(
-                            &reader.mmap_f32_vec(&format!("{ap}.kv_norm.weight"))?,
-                        ))?)
-                    } else {
-                        None
-                    },
-                    block_sink: if gated {
-                        Some(
-                            stream
-                                .clone_htod(&reader.mmap_f32_vec(&format!("{ap}.block_sink"))?)?,
-                        )
-                    } else {
-                        None
-                    },
-                    block_rel_bias: if gated {
-                        Some(
-                            stream.clone_htod(
-                                &reader.mmap_f32_vec(&format!("{ap}.block_rel_bias"))?,
+        let (hidden_correction, hc_inter) =
+            if cfg.hidden_correction_intermediate_size.is_some()
+                && reader.contains("model.hidden_correction.gate_proj.weight")
+            {
+                let hp = "model.hidden_correction";
+                let gate_proj = upload_linear_from_reader(
+                    &stream,
+                    &mut uploader,
+                    &mut reader,
+                    &format!("{hp}.gate_proj"),
+                )?;
+                let hc_inter_dim = gate_proj.out_dim();
+                let attention =
+                    if let Some(ref ac_cfg) = cfg.attentive_correction {
+                        let ap = format!("{hp}.attention");
+                        let gated = ac_cfg.block_keys && ac_cfg.block_mode == "gated";
+                        Some(GpuDfly2AttentiveCorrectionWeights {
+                            cfg: ac_cfg.clone(),
+                            q_in: upload_linear_from_reader(
+                                &stream,
+                                &mut uploader,
+                                &mut reader,
+                                &format!("{ap}.q_in"),
                             )?,
-                        )
-                    } else {
-                        None
-                    },
-                    block_gate: if gated {
-                        Some(upload_linear_from_reader(
-                            &stream,
-                            &mut reader,
-                            &format!("{ap}.block_gate"),
-                        )?)
-                    } else {
-                        None
-                    },
-                    block_gate_bias: if gated {
-                        Some(
-                            stream.clone_htod(
-                                &reader.mmap_f32_vec(&format!("{ap}.block_gate_bias"))?,
+                            q_norm: stream.clone_htod(&f32_slice_to_bf16_bits(
+                                &reader.load_f32_vec(&format!("{ap}.q_norm.weight"))?,
+                            ))?,
+                            wq_b: upload_linear_from_reader(
+                                &stream,
+                                &mut uploader,
+                                &mut reader,
+                                &format!("{ap}.wq_b"),
                             )?,
-                        )
+                            attn_sink: stream
+                                .clone_htod(&reader.load_f32_vec(&format!("{ap}.attn_sink"))?)?,
+                            wo_a_groups: upload_wo_a_groups_from_reader(
+                                &stream,
+                                &mut uploader,
+                                &mut reader,
+                                &format!("{ap}.wo_a"),
+                                cfg.o_groups,
+                                cfg.o_lora_rank,
+                            )?,
+                            wo_b: upload_linear_from_reader(
+                                &stream,
+                                &mut uploader,
+                                &mut reader,
+                                &format!("{ap}.wo_b"),
+                            )?,
+                            kv_in: if ac_cfg.block_keys {
+                                Some(upload_linear_from_reader(
+                                    &stream,
+                                    &mut uploader,
+                                    &mut reader,
+                                    &format!("{ap}.kv_in"),
+                                )?)
+                            } else {
+                                None
+                            },
+                            kv_norm: if ac_cfg.block_keys {
+                                Some(stream.clone_htod(&f32_slice_to_bf16_bits(
+                                    &reader.load_f32_vec(&format!("{ap}.kv_norm.weight"))?,
+                                ))?)
+                            } else {
+                                None
+                            },
+                            block_sink: if gated {
+                                Some(stream.clone_htod(
+                                    &reader.load_f32_vec(&format!("{ap}.block_sink"))?,
+                                )?)
+                            } else {
+                                None
+                            },
+                            block_rel_bias: if gated {
+                                Some(stream.clone_htod(
+                                    &reader.load_f32_vec(&format!("{ap}.block_rel_bias"))?,
+                                )?)
+                            } else {
+                                None
+                            },
+                            block_gate: if gated {
+                                Some(upload_linear_from_reader(
+                                    &stream,
+                                    &mut uploader,
+                                    &mut reader,
+                                    &format!("{ap}.block_gate"),
+                                )?)
+                            } else {
+                                None
+                            },
+                            block_gate_bias: if gated {
+                                Some(stream.clone_htod(
+                                    &reader.load_f32_vec(&format!("{ap}.block_gate_bias"))?,
+                                )?)
+                            } else {
+                                None
+                            },
+                        })
                     } else {
                         None
-                    },
-                })
+                    };
+                (
+                    Some(GpuDfly2HiddenCorrectionWeights {
+                        hidden_norm: stream.clone_htod(&f32_slice_to_bf16_bits(
+                            &reader.load_f32_vec(&format!("{hp}.hidden_norm.weight"))?,
+                        ))?,
+                        embed_norm: stream.clone_htod(&f32_slice_to_bf16_bits(
+                            &reader.load_f32_vec(&format!("{hp}.embed_norm.weight"))?,
+                        ))?,
+                        gate_proj,
+                        up_proj: upload_linear_from_reader(
+                            &stream,
+                            &mut uploader,
+                            &mut reader,
+                            &format!("{hp}.up_proj"),
+                        )?,
+                        down_proj: upload_linear_from_reader(
+                            &stream,
+                            &mut uploader,
+                            &mut reader,
+                            &format!("{hp}.down_proj"),
+                        )?,
+                        attention,
+                    }),
+                    hc_inter_dim,
+                )
             } else {
-                None
+                (None, 1)
             };
-            (
-                Some(GpuDfly2HiddenCorrectionWeights {
-                    hidden_norm: stream.clone_htod(&f32_slice_to_bf16_bits(
-                        &reader.mmap_f32_vec(&format!("{hp}.hidden_norm.weight"))?,
-                    ))?,
-                    embed_norm: stream.clone_htod(&f32_slice_to_bf16_bits(
-                        &reader.mmap_f32_vec(&format!("{hp}.embed_norm.weight"))?,
-                    ))?,
-                    gate_proj,
-                    up_proj: upload_linear_from_reader(
-                        &stream,
-                        &mut reader,
-                        &format!("{hp}.up_proj"),
-                    )?,
-                    down_proj: upload_linear_from_reader(
-                        &stream,
-                        &mut reader,
-                        &format!("{hp}.down_proj"),
-                    )?,
-                    attention,
-                }),
-                hc_inter_dim,
-            )
-        } else {
-            (None, 1)
-        };
+        uploader.flush()?;
+        drop(uploader);
         stream.synchronize()?;
-        reader.evict_all_mmap_shards();
+        reader.evict_all_shard_files();
 
         Self::finish_init(
             engine,
@@ -11022,9 +11770,19 @@ impl Dsv41CudaDfly2 {
 // 8. GPU Speculative Decoding Session (DSpark, DFly-2, DFlash-2, Prompt Lookup)
 // ---------------------------------------------------------------------------
 
+enum Dsv41Dfly2Source {
+    StreamingDir(PathBuf),
+    InMemory(Dfly2Weights),
+}
+
 /// Unified CUDA GPU speculative decoding session for DeepSeek-V4.1-Flash supporting Plain,
 /// 100% GPU-resident Built-in DSpark, 100% GPU-resident DFly-2, DFlash-2, standalone Prompt
 /// Lookup, and Hybrid modes with 100% lossless GPU cache rollback.
+///
+/// `dspark_gpu` and `dfly2_gpu` share an **exclusive GPU drafter slot**: switching between DSpark
+/// and DFly-2 unloads the currently resident drafter and synchronizes/trims CUDA memory before
+/// loading the target drafter so a 121 GiB unified-memory host (DGX Spark) never holds both
+/// `~8.4 GiB` drafters simultaneously.
 pub struct Dsv41CudaSpecSession {
     engine: Arc<Dsv41CudaEngine>,
     state: Dsv41CudaState,
@@ -11032,6 +11790,7 @@ pub struct Dsv41CudaSpecSession {
     mode: Dsv41SpecMode,
     dspark_gpu: Option<Dsv41CudaDSpark>,
     dfly2_gpu: Option<Result<Dsv41CudaDfly2>>,
+    dfly2_source: Option<Dsv41Dfly2Source>,
     dflash2: Option<Box<dyn Dsv41Dflash2Bridge>>,
     lookup: PromptLookup,
     sampling: SamplingParams,
@@ -11073,6 +11832,7 @@ impl Dsv41CudaSpecSession {
             mode,
             dspark_gpu,
             dfly2_gpu: None,
+            dfly2_source: None,
             dflash2: None,
             lookup: PromptLookup::with_initial_cap(lookup_enabled, initial_cap),
             sampling: SamplingParams::default(),
@@ -11081,6 +11841,47 @@ impl Dsv41CudaSpecSession {
             anchor_tok: None,
             stats: Dsv41SpecStats::default(),
         })
+    }
+
+    fn unload_dspark(&mut self) -> Result<()> {
+        if let Some(old) = self.dspark_gpu.take() {
+            self.engine.gpu().stream().synchronize()?;
+            drop(old);
+            self.engine.gpu().stream().synchronize()?;
+            let _ = self.engine.gpu().trim_mem_pool();
+        }
+        Ok(())
+    }
+
+    fn unload_dfly2(&mut self) -> Result<()> {
+        if let Some(old) = self.dfly2_gpu.take() {
+            self.engine.gpu().stream().synchronize()?;
+            drop(old);
+            self.engine.gpu().stream().synchronize()?;
+            let _ = self.engine.gpu().trim_mem_pool();
+        }
+        Ok(())
+    }
+
+    /// Returns `true` if GPU DSpark is currently resident in VRAM.
+    #[must_use]
+    pub const fn is_dspark_loaded(&self) -> bool {
+        self.dspark_gpu.is_some()
+    }
+
+    /// Returns `true` if GPU DFly-2 is currently resident in VRAM.
+    #[must_use]
+    pub fn is_dfly2_loaded(&self) -> bool {
+        matches!(self.dfly2_gpu, Some(Ok(_)))
+    }
+
+    /// Configured streaming DFly-2 checkpoint directory, if attached via [`Self::with_cuda_dfly2_dir`].
+    #[must_use]
+    pub fn dfly2_dir(&self) -> Option<&Path> {
+        match self.dfly2_source.as_ref() {
+            Some(Dsv41Dfly2Source::StreamingDir(p)) => Some(p.as_path()),
+            _ => None,
+        }
     }
 
     /// Attaches a remote Stage-0 TCP client ([`Dsv41Stage0Client`]) for 2-host pipeline-parallel
@@ -11121,7 +11922,8 @@ impl Dsv41CudaSpecSession {
         self.stage0_client.as_mut()
     }
 
-    /// Attaches a DFly-2 drafter by uploading its weights onto the GPU ([`Dsv41CudaDfly2`]).
+    /// Attaches a DFly-2 drafter, uploading it onto the GPU immediately only when the active mode
+    /// uses DFly-2 (otherwise keeping the exclusive GPU drafter slot free until `set_mode`).
     #[must_use]
     #[expect(
         clippy::needless_pass_by_value,
@@ -11129,32 +11931,56 @@ impl Dsv41CudaSpecSession {
     )]
     pub fn with_dfly2(mut self, drafter: Dfly2Drafter) -> Self {
         let cap = (drafter.config().block_size - 1).clamp(2, MAX_LOOKUP_DRAFT);
-        if matches!(self.mode, Dsv41SpecMode::DFly2WithLookup) {
-            self.lookup = PromptLookup::with_initial_cap(true, cap);
+        self.dfly2_source = Some(Dsv41Dfly2Source::InMemory(drafter.weights().clone()));
+        if matches!(
+            self.mode,
+            Dsv41SpecMode::DFly2 | Dsv41SpecMode::DFly2WithLookup
+        ) {
+            let _ = self.unload_dspark();
+            if matches!(self.mode, Dsv41SpecMode::DFly2WithLookup) {
+                self.lookup = PromptLookup::with_initial_cap(true, cap);
+            }
+            self.dfly2_gpu = Some(Dsv41CudaDfly2::new(&self.engine, drafter.weights()));
         }
-        self.dfly2_gpu = Some(Dsv41CudaDfly2::new(&self.engine, drafter.weights()));
         self
     }
 
-    /// Fallible alternative to [`Self::with_dfly2`] uploading `weights` directly to GPU.
+    /// Fallible alternative to [`Self::with_dfly2`], uploading `weights` immediately only when
+    /// the active mode uses DFly-2 so DSpark and DFly-2 are never simultaneously resident.
     pub fn with_cuda_dfly2(mut self, weights: &Dfly2Weights) -> Result<Self> {
         let cap = (weights.config.block_size - 1).clamp(2, MAX_LOOKUP_DRAFT);
-        if matches!(self.mode, Dsv41SpecMode::DFly2WithLookup) {
-            self.lookup = PromptLookup::with_initial_cap(true, cap);
+        self.dfly2_source = Some(Dsv41Dfly2Source::InMemory(weights.clone()));
+        if matches!(
+            self.mode,
+            Dsv41SpecMode::DFly2 | Dsv41SpecMode::DFly2WithLookup
+        ) {
+            self.unload_dspark()?;
+            if matches!(self.mode, Dsv41SpecMode::DFly2WithLookup) {
+                self.lookup = PromptLookup::with_initial_cap(true, cap);
+            }
+            self.dfly2_gpu = Some(Ok(Dsv41CudaDfly2::new(&self.engine, weights)?));
         }
-        self.dfly2_gpu = Some(Ok(Dsv41CudaDfly2::new(&self.engine, weights)?));
         Ok(self)
     }
 
-    /// Streams a DFly-2 checkpoint directory 1 draft layer at a time directly onto GPU
-    /// (zero host `Vec<u8>` retention!).
+    /// Registers a streaming DFly-2 checkpoint directory and streams it onto GPU immediately only
+    /// when the active mode uses DFly-2; otherwise keeps it ready for exclusive-slot lazy load
+    /// when switching via [`Self::set_mode`].
     pub fn with_cuda_dfly2_dir(mut self, dir: &Path) -> Result<Self> {
-        let dr = Dsv41CudaDfly2::load_dir_streaming(&self.engine, dir)?;
-        let cap = (dr.config().block_size - 1).clamp(2, MAX_LOOKUP_DRAFT);
-        if matches!(self.mode, Dsv41SpecMode::DFly2WithLookup) {
-            self.lookup = PromptLookup::with_initial_cap(true, cap);
+        let _ = Dfly2Config::from_dir(dir)?;
+        self.dfly2_source = Some(Dsv41Dfly2Source::StreamingDir(dir.to_path_buf()));
+        if matches!(
+            self.mode,
+            Dsv41SpecMode::DFly2 | Dsv41SpecMode::DFly2WithLookup
+        ) {
+            self.unload_dspark()?;
+            let dr = Dsv41CudaDfly2::load_dir_streaming(&self.engine, dir)?;
+            let cap = (dr.config().block_size - 1).clamp(2, MAX_LOOKUP_DRAFT);
+            if matches!(self.mode, Dsv41SpecMode::DFly2WithLookup) {
+                self.lookup = PromptLookup::with_initial_cap(true, cap);
+            }
+            self.dfly2_gpu = Some(Ok(dr));
         }
-        self.dfly2_gpu = Some(Ok(dr));
         Ok(self)
     }
 
@@ -11181,23 +12007,45 @@ impl Dsv41CudaSpecSession {
         self.mode
     }
 
-    /// Switches speculative decoding mode without unloading any resident GPU weights.
-    /// Lazily loads built-in GPU DSpark (`mtp.*`) on first switch into `DSpark` / `DSparkWithLookup`.
+    /// Switches speculative decoding mode while enforcing an **exclusive GPU drafter slot**:
+    /// - Switching into `DSpark` / `DSparkWithLookup` unloads any resident `dfly2_gpu` first (with
+    ///   `stream.synchronize()` + `trim_mem_pool()`) before lazily loading `dspark_gpu`.
+    /// - Switching into `DFly2` / `DFly2WithLookup` unloads any resident `dspark_gpu` first (with
+    ///   `stream.synchronize()` + `trim_mem_pool()`) before lazily loading `dfly2_gpu` from
+    ///   `dfly2_source`.
     pub fn set_mode(&mut self, mode: Dsv41SpecMode) -> Result<()> {
         if matches!(
             mode,
             Dsv41SpecMode::DSpark | Dsv41SpecMode::DSparkWithLookup
-        ) && self.dspark_gpu.is_none()
-        {
-            self.dspark_gpu = Some(Dsv41CudaDSpark::new(&self.engine)?);
-        }
-        if matches!(mode, Dsv41SpecMode::DFly2 | Dsv41SpecMode::DFly2WithLookup) {
+        ) {
+            self.unload_dfly2()?;
+            if self.dspark_gpu.is_none() {
+                self.dspark_gpu = Some(Dsv41CudaDSpark::new(&self.engine)?);
+            }
+        } else if matches!(mode, Dsv41SpecMode::DFly2 | Dsv41SpecMode::DFly2WithLookup) {
+            self.unload_dspark()?;
             match self.dfly2_gpu.as_ref() {
                 Some(Ok(_)) => {}
                 Some(Err(err)) => bail!("GPU DFly-2 initialization failed: {err:#}"),
-                None => bail!("mode {mode:?} requires an attached DFly-2 drafter (`--dfly2`)"),
+                None => match self.dfly2_source.as_ref() {
+                    Some(Dsv41Dfly2Source::StreamingDir(dir)) => {
+                        let dr = Dsv41CudaDfly2::load_dir_streaming(&self.engine, dir)?;
+                        self.dfly2_gpu = Some(Ok(dr));
+                    }
+                    Some(Dsv41Dfly2Source::InMemory(weights)) => {
+                        let dr = Dsv41CudaDfly2::new(&self.engine, weights)?;
+                        self.dfly2_gpu = Some(Ok(dr));
+                    }
+                    None => {
+                        bail!("mode {mode:?} requires an attached DFly-2 drafter (`--dfly2`)")
+                    }
+                },
             }
         }
+        debug_assert!(
+            !(self.dspark_gpu.is_some() && self.dfly2_gpu.is_some()),
+            "DSpark and DFly-2 must never both be resident on GPU simultaneously"
+        );
         let lookup_enabled = matches!(
             mode,
             Dsv41SpecMode::PromptLookup
@@ -11290,27 +12138,43 @@ impl Dsv41CudaSpecSession {
         start_pos: usize,
         opts: &Dsv41CaptureOpts,
         fwd_mode: GpuForwardMode,
+        record_decode_timing: bool,
     ) -> Result<FastStageResult> {
         if let Some(ref mut client) = self.stage0_client {
+            let t_s0 = Instant::now();
             let boundary =
                 client.forward_tokens(tokens, start_pos, opts.record_rollback_snapshot)?;
-            self.engine.forward_stage_cuda_internal(
+            let s0_ms = t_s0.elapsed().as_secs_f64() * 1e3;
+            let t_s1 = Instant::now();
+            let res = self.engine.forward_stage_cuda_internal(
                 &mut self.state,
                 Some(tokens),
                 Some(&boundary),
                 start_pos,
                 opts,
                 fwd_mode,
-            )
+            )?;
+            let s1_ms = t_s1.elapsed().as_secs_f64() * 1e3;
+            if record_decode_timing {
+                self.stats.stage0_net_ms += s0_ms;
+                self.stats.stage1_ms += s1_ms;
+                self.stats.verify_ms += s0_ms + s1_ms;
+            }
+            Ok(res)
         } else {
-            self.engine.forward_stage_cuda_internal(
+            let t_v = Instant::now();
+            let res = self.engine.forward_stage_cuda_internal(
                 &mut self.state,
                 Some(tokens),
                 None,
                 start_pos,
                 opts,
                 fwd_mode,
-            )
+            )?;
+            if record_decode_timing {
+                self.stats.verify_ms += t_v.elapsed().as_secs_f64() * 1e3;
+            }
+            Ok(res)
         }
     }
 
@@ -11318,7 +12182,11 @@ impl Dsv41CudaSpecSession {
         let needs_rollback = new_len < self.state.seq_len;
         self.state.rollback_to(new_len)?;
         if needs_rollback && let Some(ref mut client) = self.stage0_client {
+            let t_rb = Instant::now();
             client.rollback_to(new_len)?;
+            let rb_ms = t_rb.elapsed().as_secs_f64() * 1e3;
+            self.stats.stage0_net_ms += rb_ms;
+            self.stats.verify_ms += rb_ms;
         }
         Ok(())
     }
@@ -11370,7 +12238,7 @@ impl Dsv41CudaSpecSession {
         } else {
             GpuForwardMode::GpuLogitsLast
         };
-        let res = self.forward_target_fast(prompt, 0, &opts, fwd_mode)?;
+        let res = self.forward_target_fast(prompt, 0, &opts, fwd_mode, false)?;
         let first_tok = if is_greedy {
             res.argmax_tokens[0]
         } else {
@@ -11437,7 +12305,7 @@ impl Dsv41CudaSpecSession {
             } else {
                 GpuForwardMode::GpuLogitsLast
             };
-            let res = self.forward_target_fast(&[anchor_tok], start_pos, &opts, fwd_mode)?;
+            let res = self.forward_target_fast(&[anchor_tok], start_pos, &opts, fwd_mode, true)?;
             let next_tok = if is_greedy {
                 res.argmax_tokens[0]
             } else {
@@ -11472,6 +12340,7 @@ impl Dsv41CudaSpecSession {
             return Ok(vec![next_tok]);
         }
 
+        let t_draft = Instant::now();
         let max_draft = (max_remaining - 1).min(MAX_LOOKUP_DRAFT);
         let mut draft_tokens: Vec<u32> = Vec::new();
         let mut draft_logits: Option<Vec<Vec<f32>>> = None;
@@ -11564,6 +12433,7 @@ impl Dsv41CudaSpecSession {
                 dflash_step = Some(step);
             }
         }
+        self.stats.draft_ms += t_draft.elapsed().as_secs_f64() * 1e3;
 
         if draft_tokens.is_empty() {
             let opts = self.capture_opts(false, false);
@@ -11572,7 +12442,7 @@ impl Dsv41CudaSpecSession {
             } else {
                 GpuForwardMode::GpuLogitsLast
             };
-            let res = self.forward_target_fast(&[anchor_tok], start_pos, &opts, fwd_mode)?;
+            let res = self.forward_target_fast(&[anchor_tok], start_pos, &opts, fwd_mode, true)?;
             let next_tok = if is_greedy {
                 res.argmax_tokens[0]
             } else {
@@ -11596,7 +12466,7 @@ impl Dsv41CudaSpecSession {
         } else {
             GpuForwardMode::GpuLogitsAll
         };
-        let res = self.forward_target_fast(&verify_ids, start_pos, &opts, verify_mode)?;
+        let res = self.forward_target_fast(&verify_ids, start_pos, &opts, verify_mode, true)?;
 
         let outcome: Dflash2VerifyOutcome = if is_greedy {
             // Greedy verification uses GPU `laminar_argmax_f32` tokens directly (4–24 B DtoH)!

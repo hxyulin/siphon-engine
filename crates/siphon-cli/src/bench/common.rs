@@ -1389,7 +1389,7 @@ pub(super) fn run_dsv41_bench(
             let dec_toks = generated.len().saturating_sub(1);
             let st = session.stats();
             println!(
-                "DeepSeek-V4.1 CUDA Remote-PP ({spec_mode:?}, wire={}) | Prefill: {} tok in {:.3}s ({:.1} tok/s) | Decode: {} tok in {:.3}s ({:.2} tok/s) | rounds={} accept={}/{} ({:.2} tok/round)",
+                "DeepSeek-V4.1 CUDA Remote-PP ({spec_mode:?}, wire={}) | Prefill: {} tok in {:.3}s ({:.1} tok/s) | Decode: {} tok in {:.3}s ({:.2} tok/s) | rounds={} accept={}/{} ({:.2} tok/round) | timing: {}",
                 wire_fmt.as_str(),
                 prompt_ids.len(),
                 pre_dt,
@@ -1401,6 +1401,7 @@ pub(super) fn run_dsv41_bench(
                 st.accepted,
                 st.drafted,
                 st.avg_accept_len(),
+                st.format_timing(),
             );
             return Ok(());
         }
@@ -1469,7 +1470,7 @@ pub(super) fn run_dsv41_bench(
         let dec_toks = generated.len().saturating_sub(1);
         let st = session.stats();
         println!(
-            "DeepSeek-V4.1 CPU Remote-PP ({spec_mode:?}, wire={}) | Prefill: {} tok in {:.3}s ({:.1} tok/s) | Decode: {} tok in {:.3}s ({:.2} tok/s) | rounds={} accept={}/{} ({:.2} tok/round)",
+            "DeepSeek-V4.1 CPU Remote-PP ({spec_mode:?}, wire={}) | Prefill: {} tok in {:.3}s ({:.1} tok/s) | Decode: {} tok in {:.3}s ({:.2} tok/s) | rounds={} accept={}/{} ({:.2} tok/round) | timing: {}",
             wire_fmt.as_str(),
             prompt_ids.len(),
             pre_dt,
@@ -1481,6 +1482,7 @@ pub(super) fn run_dsv41_bench(
             st.accepted,
             st.drafted,
             st.avg_accept_len(),
+            st.format_timing(),
         );
         return Ok(());
     }
@@ -1714,7 +1716,7 @@ pub(super) fn run_dsv41_bench(
         let dec_toks = generated.len().saturating_sub(1);
         let st = session.stats();
         println!(
-            "DeepSeek-V4.1 CUDA ({spec_mode:?}, kv_nvfp4={}, int8_lm_head={}) | Prefill: {} tok in {:.3}s ({:.1} tok/s) | Decode: {} tok in {:.3}s ({:.2} tok/s) | rounds={} accept={}/{} ({:.2} tok/round)",
+            "DeepSeek-V4.1 CUDA ({spec_mode:?}, kv_nvfp4={}, int8_lm_head={}) | Prefill: {} tok in {:.3}s ({:.1} tok/s) | Decode: {} tok in {:.3}s ({:.2} tok/s) | rounds={} accept={}/{} ({:.2} tok/round) | timing: {}",
             cuda_opts.kv_nvfp4,
             cuda_opts.int8_lm_head,
             prompt_ids.len(),
@@ -1727,6 +1729,7 @@ pub(super) fn run_dsv41_bench(
             st.accepted,
             st.drafted,
             st.avg_accept_len(),
+            st.format_timing(),
         );
         return Ok(());
     }
@@ -1785,7 +1788,7 @@ pub(super) fn run_dsv41_bench(
     let dec_toks = generated.len().saturating_sub(1);
     let st = session.stats();
     println!(
-        "DeepSeek-V4.1 CPU ({spec_mode:?}) | Prefill: {} tok in {:.3}s ({:.1} tok/s) | Decode: {} tok in {:.3}s ({:.2} tok/s) | rounds={} accept={}/{} ({:.2} tok/round)",
+        "DeepSeek-V4.1 CPU ({spec_mode:?}) | Prefill: {} tok in {:.3}s ({:.1} tok/s) | Decode: {} tok in {:.3}s ({:.2} tok/s) | rounds={} accept={}/{} ({:.2} tok/round) | timing: {}",
         prompt_ids.len(),
         pre_dt,
         prompt_ids.len() as f64 / pre_dt.max(1e-9),
@@ -1796,6 +1799,7 @@ pub(super) fn run_dsv41_bench(
         st.accepted,
         st.drafted,
         st.avg_accept_len(),
+        st.format_timing(),
     );
     Ok(())
 }
@@ -2117,7 +2121,7 @@ fn serve_dsv41_control_sock(
                         let escaped = serde_json::to_string(&decoded)
                             .unwrap_or_else(|_| format!("{decoded:?}"));
                         Ok(format!(
-                            "OK ({mode:?}) | Prefill: {} tok in {pre_dt:.3}s ({:.1} tok/s) | Decode: {dec_toks} tok in {dec_dt:.3}s ({:.2} tok/s) | rounds={} | accept={}/{} ({:.2} tok/round) | output={escaped}",
+                            "OK ({mode:?}) | Prefill: {} tok in {pre_dt:.3}s ({:.1} tok/s) | Decode: {dec_toks} tok in {dec_dt:.3}s ({:.2} tok/s) | rounds={} | accept={}/{} ({:.2} tok/round) | timing: {} | output={escaped}",
                             ids.len(),
                             ids.len() as f64 / pre_dt.max(1e-9),
                             dec_toks as f64 / dec_dt.max(1e-9),
@@ -2125,6 +2129,7 @@ fn serve_dsv41_control_sock(
                             st.accepted,
                             st.drafted,
                             st.avg_accept_len(),
+                            st.format_timing(),
                         ))
                     })();
                     match res {

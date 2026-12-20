@@ -3,6 +3,7 @@
 //! with 100% lossless greedy (bit-exact vs plain decode) and coupled stochastic verification.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use anyhow::{Result, ensure};
 use siphon::SamplingParams;
@@ -43,7 +44,7 @@ pub enum Dsv41SpecMode {
 }
 
 /// Cumulative speculative decoding statistics across a generation session.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Dsv41SpecStats {
     pub rounds: usize,
     pub total_tokens: usize,
@@ -53,6 +54,14 @@ pub struct Dsv41SpecStats {
     pub lookup_drafted: usize,
     pub lookup_accepted: usize,
     pub dflash2_stats: Dflash2Stats,
+    /// Cumulative wall time spent proposing draft tokens across decode rounds (ms).
+    pub draft_ms: f64,
+    /// Cumulative wall time spent in target forward/verify across decode rounds (ms).
+    pub verify_ms: f64,
+    /// Cumulative wall time spent in Remote-PP Stage-0 RPC calls across decode rounds (ms).
+    pub stage0_net_ms: f64,
+    /// Cumulative wall time spent in local Stage-1 execution during Remote-PP decode rounds (ms).
+    pub stage1_ms: f64,
 }
 
 impl Dsv41SpecStats {
@@ -63,6 +72,24 @@ impl Dsv41SpecStats {
             0.0
         } else {
             (self.total_tokens as f64) / (self.rounds as f64)
+        }
+    }
+
+    /// Formats a concise per-phase decode timing breakdown:
+    /// - Remote-PP (`stage0_net_ms > 0.0`): `draft=X.Xms stage0=Y.Yms stage1=Z.Zms`
+    /// - Single-node: `draft=X.Xms verify=Y.Yms`
+    #[must_use]
+    pub fn format_timing(&self) -> String {
+        if self.stage0_net_ms > 0.0 {
+            format!(
+                "draft={:.1}ms stage0={:.1}ms stage1={:.1}ms",
+                self.draft_ms, self.stage0_net_ms, self.stage1_ms
+            )
+        } else {
+            format!(
+                "draft={:.1}ms verify={:.1}ms",
+                self.draft_ms, self.verify_ms
+            )
         }
     }
 }
@@ -402,20 +429,37 @@ impl Dsv41SpecSession {
         tokens: &[u32],
         start_pos: usize,
         opts: &Dsv41CaptureOpts,
+        record_decode_timing: bool,
     ) -> Result<Dsv41StageOutput> {
         if let Some(ref mut client) = self.stage0_client {
+            let t_s0 = Instant::now();
             let boundary =
                 client.forward_tokens(tokens, start_pos, opts.record_rollback_snapshot)?;
-            self.engine.forward_stage(
+            let s0_ms = t_s0.elapsed().as_secs_f64() * 1e3;
+            let t_s1 = Instant::now();
+            let out = self.engine.forward_stage(
                 &mut self.state,
                 Some(tokens),
                 Some(&boundary),
                 start_pos,
                 opts,
-            )
+            )?;
+            let s1_ms = t_s1.elapsed().as_secs_f64() * 1e3;
+            if record_decode_timing {
+                self.stats.stage0_net_ms += s0_ms;
+                self.stats.stage1_ms += s1_ms;
+                self.stats.verify_ms += s0_ms + s1_ms;
+            }
+            Ok(out)
         } else {
-            self.engine
-                .forward_tokens(&mut self.state, tokens, start_pos, opts)
+            let t_v = Instant::now();
+            let out = self
+                .engine
+                .forward_tokens(&mut self.state, tokens, start_pos, opts)?;
+            if record_decode_timing {
+                self.stats.verify_ms += t_v.elapsed().as_secs_f64() * 1e3;
+            }
+            Ok(out)
         }
     }
 
@@ -423,7 +467,11 @@ impl Dsv41SpecSession {
         let needs_rollback = new_len < self.state.seq_len;
         self.state.rollback_to(new_len)?;
         if needs_rollback && let Some(ref mut client) = self.stage0_client {
+            let t_rb = Instant::now();
             client.rollback_to(new_len)?;
+            let rb_ms = t_rb.elapsed().as_secs_f64() * 1e3;
+            self.stats.stage0_net_ms += rb_ms;
+            self.stats.verify_ms += rb_ms;
         }
         Ok(())
     }
@@ -454,7 +502,7 @@ impl Dsv41SpecSession {
         ensure!(!prompt.is_empty(), "prompt must be non-empty");
         self.reset()?;
         let opts = self.capture_opts(false, false);
-        let out = self.forward_target(prompt, 0, &opts)?;
+        let out = self.forward_target(prompt, 0, &opts, false)?;
         let logits = out
             .logits
             .as_ref()
@@ -499,7 +547,7 @@ impl Dsv41SpecSession {
         // 1. Plain single-token decode (or when only 1 token remains).
         if self.mode == Dsv41SpecMode::None || max_remaining == 1 {
             let opts = self.capture_opts(false, false);
-            let out = self.forward_target(&[anchor_tok], start_pos, &opts)?;
+            let out = self.forward_target(&[anchor_tok], start_pos, &opts, true)?;
             let logits = out.logits.as_ref().expect("logits");
             let next_tok = sample_logits_host(logits, &self.sampling, &mut self.rng);
             if let Some((ref drafter, ref mut st)) = self.dspark
@@ -519,6 +567,7 @@ impl Dsv41SpecSession {
         }
 
         // 2. Propose draft tokens according to active mode.
+        let t_draft = Instant::now();
         let max_draft = (max_remaining - 1).min(MAX_LOOKUP_DRAFT);
         let mut draft_tokens: Vec<u32> = Vec::new();
         let mut draft_logits: Option<Vec<Vec<f32>>> = None;
@@ -611,11 +660,12 @@ impl Dsv41SpecSession {
                 dflash_step = Some(step);
             }
         }
+        self.stats.draft_ms += t_draft.elapsed().as_secs_f64() * 1e3;
 
         // If no draft tokens were proposed (e.g. standalone PromptLookup miss), run plain 1-token step.
         if draft_tokens.is_empty() {
             let opts = self.capture_opts(false, false);
-            let out = self.forward_target(&[anchor_tok], start_pos, &opts)?;
+            let out = self.forward_target(&[anchor_tok], start_pos, &opts, true)?;
             let logits = out.logits.as_ref().expect("logits");
             let next_tok = sample_logits_host(logits, &self.sampling, &mut self.rng);
             self.lookup.record_outcome(0, 0);
@@ -631,7 +681,7 @@ impl Dsv41SpecSession {
         verify_ids.push(anchor_tok);
         verify_ids.extend_from_slice(&draft_tokens);
         let opts = self.capture_opts(true, true);
-        let out = self.forward_target(&verify_ids, start_pos, &opts)?;
+        let out = self.forward_target(&verify_ids, start_pos, &opts, true)?;
         let verify_logits = out.logits.as_ref().expect("full verify logits");
 
         // 4. Lossless verification (greedy or coupled stochastic).
