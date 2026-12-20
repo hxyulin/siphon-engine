@@ -367,6 +367,7 @@ mod tests {
             ("spark-2x-backheavy", None),
             ("spark-2x-heavy-2.6bpw", Some("20..40")),
             ("spark-2x-dense-nvfp4", None),
+            ("spark-2x-2.4bpw-asym", Some("0..20")),
             ("spark-1x-2bpw", None),
             ("spark-1x-extreme", None),
             ("nvfp4", None),
@@ -401,6 +402,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies DFly-2, delta, eval-dsv41-ppl multi-recipe, and Hybrid LDLQ CLI flags"
+    )]
     fn parses_pack_dfly2_delta_and_eval_dsv41_flags() {
         let m_dfly = command()
             .try_get_matches_from([
@@ -468,12 +473,17 @@ mod tests {
                 "eval-dsv41-ppl",
                 "/tmp/raw_ds41",
                 "--recipes",
-                "raw,spark-2x-3bpw,spark-2x-backheavy,spark-2x-heavy-2.6bpw,dense-nvfp4-only,spark-2x-dense-nvfp4,spark-1x-2bpw,spark-1x-extreme",
+                "raw,spark-2x-3bpw,spark-2x-backheavy,spark-2x-heavy-2.6bpw,dense-nvfp4-only,spark-2x-dense-nvfp4,spark-2x-2.4bpw-asym,spark-2x-2.4bpw-asym+ldlq,spark-1x-2bpw,spark-1x-extreme",
                 "--max-tokens",
                 "128",
                 "--cpu",
+                "--ldlq",
+                "--ldlq-damp",
+                "0.20",
+                "--ldlq-cal-tokens",
+                "512",
             ])
-            .expect("eval-dsv41-ppl --recipes should parse");
+            .expect("eval-dsv41-ppl --recipes --ldlq should parse");
         let (sub_m2, mm) = m_multi.subcommand().expect("eval-dsv41");
         assert_eq!(sub_m2, "eval-dsv41");
         let list: Vec<&str> = mm
@@ -481,11 +491,37 @@ mod tests {
             .expect("recipes")
             .map(String::as_str)
             .collect();
-        assert_eq!(list.len(), 8);
+        assert_eq!(list.len(), 10);
         assert_eq!(list[0], "raw");
-        assert_eq!(list[6], "spark-1x-2bpw");
-        assert_eq!(list[7], "spark-1x-extreme");
+        assert_eq!(list[6], "spark-2x-2.4bpw-asym");
+        assert_eq!(list[7], "spark-2x-2.4bpw-asym+ldlq");
+        assert_eq!(list[8], "spark-1x-2bpw");
+        assert_eq!(list[9], "spark-1x-extreme");
         assert!(mm.get_flag("cpu"));
+        assert!(mm.get_flag("ldlq"));
+        assert_eq!(mm.get_one::<f32>("ldlq_damp"), Some(&0.20));
+        assert_eq!(mm.get_one::<usize>("ldlq_cal_tokens"), Some(&512));
         assert_eq!(mm.get_one::<usize>("max_tokens"), Some(&128));
+
+        let m_pack_ldlq = command()
+            .try_get_matches_from([
+                "siphon",
+                "pack",
+                "/tmp/src_ds41",
+                "/tmp/dst_ds41",
+                "--recipe",
+                "spark-2x-2.4bpw-asym",
+                "--ldlq",
+                "--ldlq-damp",
+                "0.20",
+                "--ldlq-cal-tokens",
+                "512",
+            ])
+            .expect("pack --recipe spark-2x-2.4bpw-asym --ldlq should parse");
+        let (sub_pl, plm) = m_pack_ldlq.subcommand().expect("pack");
+        assert_eq!(sub_pl, "pack");
+        assert!(plm.get_flag("ldlq"));
+        assert_eq!(plm.get_one::<f32>("ldlq_damp"), Some(&0.20));
+        assert_eq!(plm.get_one::<usize>("ldlq_cal_tokens"), Some(&512));
     }
 }

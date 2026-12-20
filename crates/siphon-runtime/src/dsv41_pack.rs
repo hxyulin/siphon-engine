@@ -40,6 +40,12 @@ use crate::{
         quantize_nvfp4_slab_to_absvq4096,
     },
     decoder_engine::transport::f32_to_fp8_e4m3,
+    dsv41::Dsv41Config,
+    dsv41_eval::Dsv41CalibStreamer,
+    dsv41_ldlq::{
+        Dsv41LdlqConfig, LayerLdlqFactors, quantize_nvfp4_slab_block256_ldlq,
+        quantize_nvfp4_slab_full_ldlq,
+    },
     engram::read_safetensors_header_json,
     nvfp4_host::{bf16_bits_to_f32, fp8_e4m3_to_f32, ue8m0_to_f32},
 };
@@ -357,6 +363,13 @@ pub enum Dsv41PackRecipe {
     /// `shared_experts`) quantized to NVFP4 (`4.50 bpw`) to ~halve dense read traffic.
     #[serde(rename = "spark-2x-dense-nvfp4")]
     Spark2xDenseNvfp4,
+    /// Asymmetric flagship 2.4-bpw recipe (`2.3958 bpw` avg MoE = `151.6 GiB` MoE + `16.2 GiB`
+    /// untouched dense/embed/head/MTP = `167.8 GiB` total, `-42.2 GiB` smaller than
+    /// `spark-2x-3bpw`): all layers `w1/w3 = AbsVq8d256` (`2.0625 bpw`) + `w2 = AbsVq4d256`
+    /// (`3.0625 bpw`). Paired with Hybrid Hessian LDLQ (`--ldlq`), matches plain `3.06 bpw` on
+    /// strict OOD.
+    #[serde(rename = "spark-2x-2.4bpw-asym")]
+    Spark2x24BpwAsym,
     /// Uniform 2-bpw compression (`2.0625 bpw` MoE = `~130.5 GiB` + NVFP4 dense `~7.5 GiB` =
     /// `~138 GiB`): all layers `w1/w3/w2 = AbsVq8d256` + NVFP4 dense.
     #[serde(rename = "spark-1x-2bpw")]
@@ -381,6 +394,7 @@ impl Dsv41PackRecipe {
             "spark-2x-backheavy" | "backheavy" => Ok(Self::Spark2xBackHeavy),
             "spark-2x-heavy-2.6bpw" | "heavy-2.6bpw" => Ok(Self::Spark2xHeavy26Bpw),
             "spark-2x-dense-nvfp4" | "dense-nvfp4" => Ok(Self::Spark2xDenseNvfp4),
+            "spark-2x-2.4bpw-asym" | "2.4bpw-asym" | "2.4bpw" => Ok(Self::Spark2x24BpwAsym),
             "spark-1x-2bpw" | "1x-2bpw" | "2bpw" => Ok(Self::Spark1x2Bpw),
             "spark-1x-extreme" | "1x-extreme" => Ok(Self::Spark1xExtreme),
             "nvfp4" => Ok(Self::Nvfp4),
@@ -388,7 +402,7 @@ impl Dsv41PackRecipe {
                 "unknown DeepSeek-V4.1 pack recipe `{other}`; expected one of: \
                  spark-2x-3bpw, spark-2x-2.9bpw, spark-2x-2.7bpw, spark-2x-w2-nvfp4, \
                  spark-2x-backheavy, spark-2x-heavy-2.6bpw, spark-2x-dense-nvfp4, \
-                 spark-1x-2bpw, spark-1x-extreme, nvfp4"
+                 spark-2x-2.4bpw-asym, spark-1x-2bpw, spark-1x-extreme, nvfp4"
             ),
         }
     }
@@ -403,6 +417,7 @@ impl Dsv41PackRecipe {
             Self::Spark2xBackHeavy => "spark-2x-backheavy",
             Self::Spark2xHeavy26Bpw => "spark-2x-heavy-2.6bpw",
             Self::Spark2xDenseNvfp4 => "spark-2x-dense-nvfp4",
+            Self::Spark2x24BpwAsym => "spark-2x-2.4bpw-asym",
             Self::Spark1x2Bpw => "spark-1x-2bpw",
             Self::Spark1xExtreme => "spark-1x-extreme",
             Self::Nvfp4 => "nvfp4",
@@ -429,6 +444,7 @@ impl Dsv41PackRecipe {
             | Self::Spark2xBackHeavy
             | Self::Spark2xHeavy26Bpw
             | Self::Spark2xDenseNvfp4
+            | Self::Spark2x24BpwAsym
             | Self::Spark1x2Bpw
             | Self::Spark1xExtreme => 8,
             Self::Nvfp4 => 4,
@@ -488,6 +504,11 @@ impl Dsv41PackRecipe {
                     )
                 }
             }
+            Self::Spark2x24BpwAsym => (
+                MoeMatrixFormat::AbsVq8d256,
+                MoeMatrixFormat::AbsVq8d256,
+                MoeMatrixFormat::AbsVq4d256,
+            ),
             Self::Spark1x2Bpw => (
                 MoeMatrixFormat::AbsVq8d256,
                 MoeMatrixFormat::AbsVq8d256,
@@ -538,6 +559,11 @@ pub struct Dsv41PackOptions {
     /// Optional matrix filter (`"w1"`, `"w2"`, or `"w3"`) used with `delta_from` to upgrade only
     /// that specific expert projection (e.g. `Some("w2".to_owned())`).
     pub only_matrix: Option<String>,
+    /// Hybrid Hessian LDLQ configuration (default disabled for backward compatibility).
+    pub ldlq: Dsv41LdlqConfig,
+    /// Optional explicit calibration token IDs used when `ldlq.enabled == true`. When `None`,
+    /// deterministic fallback token IDs in `0..vocab_size` are generated.
+    pub ldlq_tokens: Option<Vec<u32>>,
 }
 
 impl Dsv41PackOptions {
@@ -550,6 +576,13 @@ impl Dsv41PackOptions {
             include_vision: true,
             delta_from: None,
             only_matrix: None,
+            ldlq: Dsv41LdlqConfig {
+                enabled: false,
+                damp: crate::dsv41_ldlq::DEFAULT_LDLQ_DAMP,
+                cal_tokens: crate::dsv41_ldlq::DEFAULT_LDLQ_CAL_TOKENS,
+                min_expert_tokens: crate::dsv41_ldlq::DEFAULT_MIN_EXPERT_TOKENS,
+            },
+            ldlq_tokens: None,
         }
     }
 
@@ -562,6 +595,13 @@ impl Dsv41PackOptions {
             include_vision: start_layer == 0,
             delta_from: None,
             only_matrix: None,
+            ldlq: Dsv41LdlqConfig {
+                enabled: false,
+                damp: crate::dsv41_ldlq::DEFAULT_LDLQ_DAMP,
+                cal_tokens: crate::dsv41_ldlq::DEFAULT_LDLQ_CAL_TOKENS,
+                min_expert_tokens: crate::dsv41_ldlq::DEFAULT_MIN_EXPERT_TOKENS,
+            },
+            ldlq_tokens: None,
         }
     }
 
@@ -576,6 +616,20 @@ impl Dsv41PackOptions {
     #[must_use]
     pub fn with_only_matrix(mut self, matrix: impl Into<String>) -> Self {
         self.only_matrix = Some(matrix.into());
+        self
+    }
+
+    /// Configures Hybrid Hessian LDLQ (`0.00 bpw` extra) for packing routed AbsVQ experts.
+    #[must_use]
+    pub const fn with_ldlq(mut self, ldlq: Dsv41LdlqConfig) -> Self {
+        self.ldlq = ldlq;
+        self
+    }
+
+    /// Sets explicit calibration token IDs used by Hybrid Hessian LDLQ during packing.
+    #[must_use]
+    pub fn with_ldlq_tokens(mut self, tokens: Vec<u32>) -> Self {
+        self.ldlq_tokens = Some(tokens);
         self
     }
 }
@@ -1135,6 +1189,27 @@ fn hardlink_or_symlink_shard(src_path: &Path, dst_path: &Path) -> Result<()> {
 /// Streams one decoder layer at a time so peak host RAM stays well below `16 GB` even on the
 /// full 40-layer, 384-expert checkpoint, while preserving all dense FP8-32×32-UE8M0, BF16,
 /// mHC, compressor/indexer, shared expert, and MTP/DSpark weights 100% untouched.
+fn resolve_pack_ldlq_tokens(src_dir: &Path, opts: &Dsv41PackOptions) -> Result<Vec<u32>> {
+    let cap = opts.ldlq.cal_tokens.max(2);
+    if let Some(ref toks) = opts.ldlq_tokens
+        && !toks.is_empty()
+    {
+        let mut out = toks.clone();
+        out.truncate(cap);
+        return Ok(out);
+    }
+    let vocab = Dsv41Config::from_dir(src_dir)?.vocab_size.max(4);
+    let mut state = 0x51a0_ca1b_u64;
+    let mut out = Vec::with_capacity(cap);
+    for _ in 0..cap {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        out.push(((state >> 32) as usize % vocab) as u32);
+    }
+    Ok(out)
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "streams embed/vision, per-layer MoE quantization, head/MTP, engram symlinks, and manifest generation"
@@ -1249,7 +1324,25 @@ pub fn pack_dsv41_checkpoint(
 
     // 2. Stream each selected backbone layer one shard at a time.
     let group_shift = opts.recipe.group_shift();
-    let gpu_packer: Option<GpuAbsVqPacker> = if opts.recipe == Dsv41PackRecipe::Nvfp4 {
+    let mut cal_streamer = if opts.ldlq.enabled && opts.recipe != Dsv41PackRecipe::Nvfp4 {
+        let cal_tokens = resolve_pack_ldlq_tokens(src_dir, opts)?;
+        eprintln!(
+            "[pack] Hybrid Hessian LDLQ enabled (damp={:.2}, cal_tokens={}, min_expert_tokens={})",
+            opts.ldlq.damp,
+            cal_tokens.len(),
+            opts.ldlq.min_expert_tokens
+        );
+        Some(Dsv41CalibStreamer::open(
+            src_dir,
+            &cal_tokens,
+            64 * 1024 * 1024,
+        )?)
+    } else {
+        None
+    };
+    let gpu_packer: Option<GpuAbsVqPacker> = if opts.recipe == Dsv41PackRecipe::Nvfp4
+        || cal_streamer.is_some()
+    {
         None
     } else {
         #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -1281,6 +1374,11 @@ pub fn pack_dsv41_checkpoint(
     for (done_idx, l) in (stage_start..stage_end).enumerate() {
         let layer_t0 = Instant::now();
         let (w1_fmt, w3_fmt, w2_fmt) = opts.recipe.layer_formats_for_layer(l, num_hidden_layers);
+        let ldlq_factors = if let Some(ref mut streamer) = cal_streamer {
+            Some(streamer.collect_layer_factors(l, opts.ldlq.damp, opts.ldlq.min_expert_tokens)?)
+        } else {
+            None
+        };
         let mut pool = ShardReaderPool::new();
 
         // 2a. Copy all dense FP8-32x32-UE8M0, BF16 norms, mHC, gate, shared_experts, compressor/indexer untouched.
@@ -1313,6 +1411,7 @@ pub fn pack_dsv41_checkpoint(
                     &mut pool,
                     &mut writer,
                     gpu_packer.as_ref(),
+                    ldlq_factors.as_ref(),
                 )?;
             }
 
@@ -1515,7 +1614,17 @@ fn pack_dsv41_delta(
                 | MoeMatrixFormat::AbsVq8d16
         )
     });
-    let gpu_packer: Option<GpuAbsVqPacker> = if needs_absvq {
+    let mut cal_streamer = if opts.ldlq.enabled && needs_absvq {
+        let cal_tokens = resolve_pack_ldlq_tokens(src_dir, opts)?;
+        Some(Dsv41CalibStreamer::open(
+            src_dir,
+            &cal_tokens,
+            64 * 1024 * 1024,
+        )?)
+    } else {
+        None
+    };
+    let gpu_packer: Option<GpuAbsVqPacker> = if needs_absvq && cal_streamer.is_none() {
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         {
             match GpuAbsVqPacker::new(0) {
@@ -1541,6 +1650,7 @@ fn pack_dsv41_delta(
         None
     };
 
+    let mut cached_ldlq: Option<(usize, LayerLdlqFactors)> = None;
     let mut tmp_writer = StreamingShardWriter::new(dst_dir)?;
     for (idx, &(l, proj, target_fmt)) in work_items.iter().enumerate() {
         let item_t0 = Instant::now();
@@ -1554,6 +1664,14 @@ fn pack_dsv41_delta(
             .map_or(0, |m| m + 1);
         ensure!(n_experts > 0, "layer {l}: no routed experts found");
 
+        if let Some(ref mut streamer) = cal_streamer
+            && cached_ldlq.as_ref().is_none_or(|(cl, _)| *cl != l)
+        {
+            let lf =
+                streamer.collect_layer_factors(l, opts.ldlq.damp, opts.ldlq.min_expert_tokens)?;
+            cached_ldlq = Some((l, lf));
+        }
+
         let mut pool = ShardReaderPool::new();
         pack_layer_expert_proj(
             l,
@@ -1566,6 +1684,7 @@ fn pack_dsv41_delta(
             &mut pool,
             &mut tmp_writer,
             gpu_packer.as_ref(),
+            cached_ldlq.as_ref().map(|(_, lf)| lf),
         )?;
 
         // Prefix `siphon-delta-...` sorts lexicographically AFTER `model-...` so
@@ -1695,7 +1814,7 @@ fn pack_dsv41_delta(
 #[expect(
     clippy::too_many_arguments,
     clippy::too_many_lines,
-    reason = "packs one (layer, proj) NVFP4 routed-expert slab into AbsVq4d256, AbsVq4096, or contiguous NVFP4"
+    reason = "packs one (layer, proj) NVFP4 routed-expert slab into AbsVq4d256, AbsVq4096, AbsVq8d256, AbsVq8d16 (with optional Hybrid LDLQ), or contiguous NVFP4"
 )]
 fn pack_layer_expert_proj(
     layer_id: usize,
@@ -1708,6 +1827,7 @@ fn pack_layer_expert_proj(
     pool: &mut ShardReaderPool,
     writer: &mut StreamingShardWriter,
     gpu_packer: Option<&GpuAbsVqPacker>,
+    ldlq_factors: Option<&LayerLdlqFactors>,
 ) -> Result<()> {
     let first_weight_key = exp_map
         .get(&(0, proj.to_owned(), "weight".to_owned()))
@@ -1775,193 +1895,140 @@ fn pack_layer_expert_proj(
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     let _ = gpu_packer;
     match target_fmt {
-        MoeMatrixFormat::AbsVq4d256 => {
+        MoeMatrixFormat::AbsVq4d256
+        | MoeMatrixFormat::AbsVq4096
+        | MoeMatrixFormat::AbsVq8d256
+        | MoeMatrixFormat::AbsVq8d16 => {
             ensure!(
                 in_dim.is_multiple_of(256),
-                "layer {layer_id} `{proj}` in_dim ({in_dim}) must be a multiple of 256 for AbsVq4d256"
+                "layer {layer_id} `{proj}` in_dim ({in_dim}) must be a multiple of 256 for {target_fmt:?}"
             );
-            #[cfg(any(target_os = "linux", target_os = "windows"))]
-            let (q_bytes, s_bytes) = if let Some(gpu) = gpu_packer {
-                gpu.quantize_slab(
-                    MoeMatrixFormat::AbsVq4d256,
-                    &nvfp4_q,
-                    &nvfp4_s,
-                    &gs2,
-                    n_experts,
-                    out_dim,
-                    in_dim,
-                    group_shift,
-                )?
+            let (q_bytes, s_bytes) = if let Some(lf) = ldlq_factors {
+                if proj == "w2" {
+                    quantize_nvfp4_slab_block256_ldlq(
+                        target_fmt,
+                        &nvfp4_q,
+                        &nvfp4_s,
+                        &gs2,
+                        n_experts,
+                        out_dim,
+                        in_dim,
+                        group_shift,
+                        lf,
+                        None,
+                    )?
+                } else {
+                    quantize_nvfp4_slab_full_ldlq(
+                        target_fmt,
+                        &nvfp4_q,
+                        &nvfp4_s,
+                        &gs2,
+                        n_experts,
+                        out_dim,
+                        in_dim,
+                        group_shift,
+                        &lf.w13,
+                        None,
+                    )?
+                }
             } else {
-                quantize_nvfp4_slab_to_absvq4d256(
-                    &nvfp4_q,
-                    &nvfp4_s,
-                    &gs2,
-                    n_rows,
-                    in_dim,
-                    group_shift,
-                )
+                #[cfg(any(target_os = "linux", target_os = "windows"))]
+                if let Some(gpu) = gpu_packer {
+                    gpu.quantize_slab(
+                        target_fmt,
+                        &nvfp4_q,
+                        &nvfp4_s,
+                        &gs2,
+                        n_experts,
+                        out_dim,
+                        in_dim,
+                        group_shift,
+                    )?
+                } else {
+                    match target_fmt {
+                        MoeMatrixFormat::AbsVq4d256 => quantize_nvfp4_slab_to_absvq4d256(
+                            &nvfp4_q,
+                            &nvfp4_s,
+                            &gs2,
+                            n_rows,
+                            in_dim,
+                            group_shift,
+                        ),
+                        MoeMatrixFormat::AbsVq4096 => quantize_nvfp4_slab_to_absvq4096(
+                            &nvfp4_q,
+                            &nvfp4_s,
+                            &gs2,
+                            n_rows,
+                            in_dim,
+                            group_shift,
+                        ),
+                        MoeMatrixFormat::AbsVq8d256 => quantize_nvfp4_slab_to_absvq8d256(
+                            &nvfp4_q,
+                            &nvfp4_s,
+                            &gs2,
+                            n_rows,
+                            in_dim,
+                            group_shift,
+                        ),
+                        MoeMatrixFormat::AbsVq8d16 => quantize_nvfp4_slab_to_absvq8d16(
+                            &nvfp4_q,
+                            &nvfp4_s,
+                            &gs2,
+                            n_rows,
+                            in_dim,
+                            group_shift,
+                        ),
+                        _ => unreachable!(),
+                    }
+                }
+                #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+                match target_fmt {
+                    MoeMatrixFormat::AbsVq4d256 => quantize_nvfp4_slab_to_absvq4d256(
+                        &nvfp4_q,
+                        &nvfp4_s,
+                        &gs2,
+                        n_rows,
+                        in_dim,
+                        group_shift,
+                    ),
+                    MoeMatrixFormat::AbsVq4096 => quantize_nvfp4_slab_to_absvq4096(
+                        &nvfp4_q,
+                        &nvfp4_s,
+                        &gs2,
+                        n_rows,
+                        in_dim,
+                        group_shift,
+                    ),
+                    MoeMatrixFormat::AbsVq8d256 => quantize_nvfp4_slab_to_absvq8d256(
+                        &nvfp4_q,
+                        &nvfp4_s,
+                        &gs2,
+                        n_rows,
+                        in_dim,
+                        group_shift,
+                    ),
+                    MoeMatrixFormat::AbsVq8d16 => quantize_nvfp4_slab_to_absvq8d16(
+                        &nvfp4_q,
+                        &nvfp4_s,
+                        &gs2,
+                        n_rows,
+                        in_dim,
+                        group_shift,
+                    ),
+                    _ => unreachable!(),
+                }
             };
-            #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-            let (q_bytes, s_bytes) = quantize_nvfp4_slab_to_absvq4d256(
-                &nvfp4_q,
-                &nvfp4_s,
-                &gs2,
-                n_rows,
-                in_dim,
-                group_shift,
-            );
+            let chunk_bytes = match target_fmt {
+                MoeMatrixFormat::AbsVq4d256 => 96,
+                MoeMatrixFormat::AbsVq4096 => 80,
+                MoeMatrixFormat::AbsVq8d256 => 64,
+                MoeMatrixFormat::AbsVq8d16 => 48,
+                _ => unreachable!(),
+            };
             writer.push(
                 format!("layers.{layer_id}.ffn.experts.{proj}.weight"),
                 "U8".to_owned(),
-                vec![n_experts, out_dim, (in_dim / 256) * 96],
-                q_bytes,
-            );
-            writer.push(
-                format!("layers.{layer_id}.ffn.experts.{proj}.scale"),
-                "F16".to_owned(),
-                vec![n_experts, out_dim, in_dim >> group_shift],
-                s_bytes,
-            );
-        }
-        MoeMatrixFormat::AbsVq4096 => {
-            ensure!(
-                in_dim.is_multiple_of(256),
-                "layer {layer_id} `{proj}` in_dim ({in_dim}) must be a multiple of 256 for AbsVq4096"
-            );
-            #[cfg(any(target_os = "linux", target_os = "windows"))]
-            let (q_bytes, s_bytes) = if let Some(gpu) = gpu_packer {
-                gpu.quantize_slab(
-                    MoeMatrixFormat::AbsVq4096,
-                    &nvfp4_q,
-                    &nvfp4_s,
-                    &gs2,
-                    n_experts,
-                    out_dim,
-                    in_dim,
-                    group_shift,
-                )?
-            } else {
-                quantize_nvfp4_slab_to_absvq4096(
-                    &nvfp4_q,
-                    &nvfp4_s,
-                    &gs2,
-                    n_rows,
-                    in_dim,
-                    group_shift,
-                )
-            };
-            #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-            let (q_bytes, s_bytes) = quantize_nvfp4_slab_to_absvq4096(
-                &nvfp4_q,
-                &nvfp4_s,
-                &gs2,
-                n_rows,
-                in_dim,
-                group_shift,
-            );
-            writer.push(
-                format!("layers.{layer_id}.ffn.experts.{proj}.weight"),
-                "U8".to_owned(),
-                vec![n_experts, out_dim, (in_dim / 256) * 80],
-                q_bytes,
-            );
-            writer.push(
-                format!("layers.{layer_id}.ffn.experts.{proj}.scale"),
-                "F16".to_owned(),
-                vec![n_experts, out_dim, in_dim >> group_shift],
-                s_bytes,
-            );
-        }
-        MoeMatrixFormat::AbsVq8d256 => {
-            ensure!(
-                in_dim.is_multiple_of(256),
-                "layer {layer_id} `{proj}` in_dim ({in_dim}) must be a multiple of 256 for AbsVq8d256"
-            );
-            #[cfg(any(target_os = "linux", target_os = "windows"))]
-            let (q_bytes, s_bytes) = if let Some(gpu) = gpu_packer {
-                gpu.quantize_slab(
-                    MoeMatrixFormat::AbsVq8d256,
-                    &nvfp4_q,
-                    &nvfp4_s,
-                    &gs2,
-                    n_experts,
-                    out_dim,
-                    in_dim,
-                    group_shift,
-                )?
-            } else {
-                quantize_nvfp4_slab_to_absvq8d256(
-                    &nvfp4_q,
-                    &nvfp4_s,
-                    &gs2,
-                    n_rows,
-                    in_dim,
-                    group_shift,
-                )
-            };
-            #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-            let (q_bytes, s_bytes) = quantize_nvfp4_slab_to_absvq8d256(
-                &nvfp4_q,
-                &nvfp4_s,
-                &gs2,
-                n_rows,
-                in_dim,
-                group_shift,
-            );
-            writer.push(
-                format!("layers.{layer_id}.ffn.experts.{proj}.weight"),
-                "U8".to_owned(),
-                vec![n_experts, out_dim, (in_dim / 256) * 64],
-                q_bytes,
-            );
-            writer.push(
-                format!("layers.{layer_id}.ffn.experts.{proj}.scale"),
-                "F16".to_owned(),
-                vec![n_experts, out_dim, in_dim >> group_shift],
-                s_bytes,
-            );
-        }
-        MoeMatrixFormat::AbsVq8d16 => {
-            ensure!(
-                in_dim.is_multiple_of(256),
-                "layer {layer_id} `{proj}` in_dim ({in_dim}) must be a multiple of 256 for AbsVq8d16"
-            );
-            #[cfg(any(target_os = "linux", target_os = "windows"))]
-            let (q_bytes, s_bytes) = if let Some(gpu) = gpu_packer {
-                gpu.quantize_slab(
-                    MoeMatrixFormat::AbsVq8d16,
-                    &nvfp4_q,
-                    &nvfp4_s,
-                    &gs2,
-                    n_experts,
-                    out_dim,
-                    in_dim,
-                    group_shift,
-                )?
-            } else {
-                quantize_nvfp4_slab_to_absvq8d16(
-                    &nvfp4_q,
-                    &nvfp4_s,
-                    &gs2,
-                    n_rows,
-                    in_dim,
-                    group_shift,
-                )
-            };
-            #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-            let (q_bytes, s_bytes) = quantize_nvfp4_slab_to_absvq8d16(
-                &nvfp4_q,
-                &nvfp4_s,
-                &gs2,
-                n_rows,
-                in_dim,
-                group_shift,
-            );
-            writer.push(
-                format!("layers.{layer_id}.ffn.experts.{proj}.weight"),
-                "U8".to_owned(),
-                vec![n_experts, out_dim, (in_dim / 256) * 48],
+                vec![n_experts, out_dim, (in_dim / 256) * chunk_bytes],
                 q_bytes,
             );
             writer.push(
@@ -3769,6 +3836,10 @@ mod tests {
             Dsv41PackRecipe::Spark2xDenseNvfp4
         );
         assert_eq!(
+            Dsv41PackRecipe::parse("spark-2x-2.4bpw-asym").unwrap(),
+            Dsv41PackRecipe::Spark2x24BpwAsym
+        );
+        assert_eq!(
             Dsv41PackRecipe::parse("spark-1x-2bpw").unwrap(),
             Dsv41PackRecipe::Spark1x2Bpw
         );
@@ -3778,9 +3849,27 @@ mod tests {
         );
 
         assert!(!Dsv41PackRecipe::Spark2xHeavy26Bpw.quantizes_dense_nvfp4());
+        assert!(!Dsv41PackRecipe::Spark2x24BpwAsym.quantizes_dense_nvfp4());
         assert!(Dsv41PackRecipe::Spark2xDenseNvfp4.quantizes_dense_nvfp4());
         assert!(Dsv41PackRecipe::Spark1x2Bpw.quantizes_dense_nvfp4());
         assert!(Dsv41PackRecipe::Spark1xExtreme.quantizes_dense_nvfp4());
+
+        assert_eq!(
+            Dsv41PackRecipe::Spark2x24BpwAsym.layer_formats_for_layer(0, 40),
+            (
+                MoeMatrixFormat::AbsVq8d256,
+                MoeMatrixFormat::AbsVq8d256,
+                MoeMatrixFormat::AbsVq4d256
+            )
+        );
+        assert_eq!(
+            Dsv41PackRecipe::Spark2x24BpwAsym.layer_formats_for_layer(39, 40),
+            (
+                MoeMatrixFormat::AbsVq8d256,
+                MoeMatrixFormat::AbsVq8d256,
+                MoeMatrixFormat::AbsVq4d256
+            )
+        );
 
         // spark-2x-heavy-2.6bpw: w1/w3=AbsVq4096 everywhere, w2=AbsVq4d256 (0..20) & Nvfp4 (20..40)
         assert_eq!(

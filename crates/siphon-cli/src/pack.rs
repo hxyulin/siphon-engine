@@ -16,6 +16,7 @@ use siphon_runtime::{
         eval_dfly2_quant_dirs, eval_dspark_quant_from_dir, eval_dsv41_multi_recipe_streaming,
         eval_dsv41_streaming, format_multi_recipe_table,
     },
+    dsv41_ldlq::{DEFAULT_LDLQ_CALIBRATION_CORPUS, Dsv41LdlqConfig},
     dsv41_pack::{Dsv41PackOptions, Dsv41PackRecipe, pack_dfly2_dir, pack_dsv41_checkpoint},
 };
 
@@ -29,11 +30,16 @@ const DSV41_PACK_RECIPES: &[&str] = &[
     "spark-2x-backheavy",
     "spark-2x-heavy-2.6bpw",
     "spark-2x-dense-nvfp4",
+    "spark-2x-2.4bpw-asym",
     "spark-1x-2bpw",
     "spark-1x-extreme",
     "nvfp4",
 ];
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "declarative clap subcommand definition for pack (DeepSeek-V4.1, DFly-2, Mistral 5, and Hybrid LDLQ flags)"
+)]
 pub(crate) fn pack_command() -> Command {
     Command::new("pack")
         .about("Pack a DeepSeek-V4.1, DFly-2 drafter, or Mistral 5 checkpoint into a ready-to-serve quantized Hugging Face directory")
@@ -69,10 +75,11 @@ pub(crate) fn pack_command() -> Command {
                     "spark-2x-backheavy",
                     "spark-2x-heavy-2.6bpw",
                     "spark-2x-dense-nvfp4",
+                    "spark-2x-2.4bpw-asym",
                     "spark-1x-2bpw",
                     "spark-1x-extreme",
                 ])
-                .help("Quantization recipe (DeepSeek-V4.1: spark-2x-3bpw, spark-2x-2.9bpw, spark-2x-2.7bpw, spark-2x-w2-nvfp4, spark-2x-backheavy, spark-2x-heavy-2.6bpw, spark-2x-dense-nvfp4, spark-1x-2bpw, spark-1x-extreme, nvfp4; Mistral 5: 5090-maxq, 5090-1m, 24g, nvfp4)"),
+                .help("Quantization recipe (DeepSeek-V4.1: spark-2x-3bpw, spark-2x-2.9bpw, spark-2x-2.7bpw, spark-2x-w2-nvfp4, spark-2x-backheavy, spark-2x-heavy-2.6bpw, spark-2x-dense-nvfp4, spark-2x-2.4bpw-asym, spark-1x-2bpw, spark-1x-extreme, nvfp4; Mistral 5: 5090-maxq, 5090-1m, 24g, nvfp4)"),
         )
         .arg(
             Arg::new("stage")
@@ -115,6 +122,36 @@ pub(crate) fn pack_command() -> Command {
                 .value_parser(value_parser!(PathBuf))
                 .help("Optional shared Sigma_lat calibration file (lat_cov.bin) enabling Mistral 5 V3 Full-768 W1 + GH^0.5 W2 LDLQ"),
         )
+        .arg(
+            Arg::new("ldlq")
+                .long("ldlq")
+                .action(ArgAction::SetTrue)
+                .help("Enable Hybrid Hessian LDLQ (Full-Dim W1/W3 + Block-256 W2, 0.00 bpw extra) during DeepSeek-V4.1 packing"),
+        )
+        .arg(
+            Arg::new("ldlq_damp")
+                .long("ldlq-damp")
+                .value_name("LAMBDA")
+                .default_value("0.20")
+                .value_parser(value_parser!(f32))
+                .help("Relative diagonal Hessian damping lambda for Hybrid LDLQ (default 0.20)"),
+        )
+        .arg(
+            Arg::new("ldlq_cal_tokens")
+                .long("ldlq-cal-tokens")
+                .value_name("N")
+                .default_value("512")
+                .value_parser(value_parser!(usize))
+                .help("Number of calibration tokens streamed per layer for Hybrid LDLQ (default 512)"),
+        )
+        .arg(
+            Arg::new("ldlq_corpus")
+                .long("ldlq-corpus")
+                .value_name("PATH")
+                .value_hint(ValueHint::FilePath)
+                .value_parser(value_parser!(PathBuf))
+                .help("Optional calibration corpus (.txt tokenized via src_dir/tokenizer.json, or .json array of u32 token IDs) for --ldlq packing"),
+        )
 }
 
 #[expect(
@@ -150,6 +187,7 @@ pub(crate) fn eval_dsv41_command() -> Command {
                     "spark-2x-backheavy",
                     "spark-2x-heavy-2.6bpw",
                     "spark-2x-dense-nvfp4",
+                    "spark-2x-2.4bpw-asym",
                     "spark-1x-2bpw",
                     "spark-1x-extreme",
                 ])
@@ -205,6 +243,28 @@ pub(crate) fn eval_dsv41_command() -> Command {
                 .long("no-gpu-quant")
                 .action(ArgAction::SetTrue)
                 .help("Disable CUDA GPU AbsVQ quantizer acceleration even on Linux/Windows"),
+        )
+        .arg(
+            Arg::new("ldlq")
+                .long("ldlq")
+                .action(ArgAction::SetTrue)
+                .help("Enable Hybrid Hessian LDLQ (Full-Dim W1/W3 + Block-256 W2, 0.00 bpw extra) on quantized AbsVQ recipes"),
+        )
+        .arg(
+            Arg::new("ldlq_damp")
+                .long("ldlq-damp")
+                .value_name("LAMBDA")
+                .default_value("0.20")
+                .value_parser(value_parser!(f32))
+                .help("Relative diagonal Hessian damping lambda for Hybrid LDLQ (default 0.20)"),
+        )
+        .arg(
+            Arg::new("ldlq_cal_tokens")
+                .long("ldlq-cal-tokens")
+                .value_name("N")
+                .default_value("512")
+                .value_parser(value_parser!(usize))
+                .help("Maximum calibration tokens used per layer to build Hybrid LDLQ Hessians (default 512)"),
         )
         .arg(
             Arg::new("drafter")
@@ -286,6 +346,12 @@ pub(crate) fn run_pack(mut matches: clap::ArgMatches) -> Result<()> {
     let only_matrix = matches.remove_one::<String>("only_matrix");
     let dfly2_flag = matches.get_flag("dfly2");
     let absvq_experts = matches.get_flag("absvq_experts");
+    let ldlq_flag = matches.get_flag("ldlq");
+    let ldlq_damp = matches.remove_one::<f32>("ldlq_damp").unwrap_or(0.20);
+    let ldlq_cal_tokens = matches
+        .remove_one::<usize>("ldlq_cal_tokens")
+        .unwrap_or(512);
+    let ldlq_corpus = matches.remove_one::<PathBuf>("ldlq_corpus");
 
     if dfly2_flag || (recipe_opt.is_none() && delta_from.is_none() && is_dfly2_checkpoint_dir(&src))
     {
@@ -332,6 +398,17 @@ pub(crate) fn run_pack(mut matches: clap::ArgMatches) -> Result<()> {
         }
         if let Some(mat) = only_matrix {
             opts = opts.with_only_matrix(mat);
+        }
+        if ldlq_flag {
+            opts = opts.with_ldlq(Dsv41LdlqConfig::enabled(ldlq_damp, ldlq_cal_tokens));
+            if let Ok(cal_toks) = load_eval_tokens_with_default(
+                &src,
+                ldlq_corpus.as_deref(),
+                ldlq_cal_tokens,
+                DEFAULT_LDLQ_CALIBRATION_CORPUS,
+            ) {
+                opts = opts.with_ldlq_tokens(cal_toks);
+            }
         }
         let summary = pack_dsv41_checkpoint(&src, &dst, &opts)?;
         if summary.num_reused_shards > 0 {
@@ -388,6 +465,20 @@ fn load_eval_tokens(
     corpus_file: Option<&Path>,
     max_tokens: usize,
 ) -> Result<Vec<u32>> {
+    load_eval_tokens_with_default(
+        model_dir,
+        corpus_file,
+        max_tokens,
+        DEFAULT_CALIBRATION_CORPUS,
+    )
+}
+
+fn load_eval_tokens_with_default(
+    model_dir: &Path,
+    corpus_file: Option<&Path>,
+    max_tokens: usize,
+    default_corpus: &str,
+) -> Result<Vec<u32>> {
     ensure!(max_tokens >= 2, "--max-tokens must be >= 2");
     if let Some(path) = corpus_file
         && path.extension().is_some_and(|e| e == "json")
@@ -405,7 +496,7 @@ fn load_eval_tokens(
         fs::read_to_string(path)
             .with_context(|| format!("reading corpus file {}", path.display()))?
     } else {
-        DEFAULT_CALIBRATION_CORPUS.to_owned()
+        default_corpus.to_owned()
     };
 
     let tok_path = model_dir.join("tokenizer.json");
@@ -441,6 +532,17 @@ pub(crate) fn run_eval_dsv41(mut matches: clap::ArgMatches) -> Result<()> {
     let max_tokens = matches.remove_one::<usize>("max_tokens").unwrap_or(256);
     let cpu_flag = matches.get_flag("cpu");
     let no_gpu_quant = matches.get_flag("no_gpu_quant");
+    let ldlq_flag = matches.get_flag("ldlq");
+    let ldlq_damp = matches.remove_one::<f32>("ldlq_damp").unwrap_or(0.20);
+    let ldlq_cal_tokens = matches
+        .remove_one::<usize>("ldlq_cal_tokens")
+        .unwrap_or(512);
+    let ldlq_cfg = Dsv41LdlqConfig {
+        enabled: ldlq_flag,
+        damp: ldlq_damp,
+        cal_tokens: ldlq_cal_tokens,
+        ..Dsv41LdlqConfig::default()
+    };
     let drafter_opt = matches.remove_one::<String>("drafter");
     let dfly2_dir = matches.remove_one::<PathBuf>("dfly2_dir");
     let dfly2_quant_dir = matches.remove_one::<PathBuf>("dfly2_quant_dir");
@@ -505,6 +607,7 @@ pub(crate) fn run_eval_dsv41(mut matches: clap::ArgMatches) -> Result<()> {
         mcfg.ref_logits_path = ref_logits_path;
         mcfg.use_gpu_forward = !cpu_flag;
         mcfg.use_gpu_quant = !no_gpu_quant;
+        mcfg.ldlq = ldlq_cfg;
 
         let reps = eval_dsv41_multi_recipe_streaming(&mcfg, &tokens)?;
         print!("{}", format_multi_recipe_table(&reps));
@@ -536,6 +639,7 @@ pub(crate) fn run_eval_dsv41(mut matches: clap::ArgMatches) -> Result<()> {
     cfg.ref_logits_path = ref_logits_path;
     cfg.use_gpu_forward = !cpu_flag;
     cfg.use_gpu_quant = !no_gpu_quant;
+    cfg.ldlq = ldlq_cfg;
 
     let rep = eval_dsv41_streaming(&cfg, &tokens)?;
     println!(

@@ -41,6 +41,10 @@ use crate::{
             Dsv41MoeWeights, SafetensorsShardIndex,
         },
     },
+    dsv41_ldlq::{
+        Dsv41LdlqConfig, LayerLdlqFactors, LdlqExpertProj, collect_layer_ldlq_factors,
+        encode_expert_weight_hybrid_ldlq,
+    },
     dsv41_pack::{
         AutoAbsVqQuantizer, DFLY2_DEFAULT_FP8_MIN_NUMEL, Dsv41PackRecipe, Dsv41QuantManifest,
         quantize_bf16_to_fp8_b32_ue8m0,
@@ -139,13 +143,23 @@ pub enum Dsv41EvalQuantOverride {
         group_shift: u32,
         dense_nvfp4: bool,
     },
+    /// Applies Hybrid Hessian LDLQ (`Full-Dim` shared-H for `W1`/`W3` + `Block-256` per-expert
+    /// `H_w2` for `W2`, `0.00 bpw` extra) on top of the inner quantization override.
+    Ldlq(Box<Self>),
 }
 
 impl Dsv41EvalQuantOverride {
-    /// Parses a CLI recipe/override string. `"raw"`, `"none"`, `"ref"`, or `"reference"` returns
-    /// `Ok(None)`.
+    /// Parses a CLI recipe/override string (optionally suffixed with `+ldlq`).
+    /// `"raw"`, `"none"`, `"ref"`, or `"reference"` returns `Ok(None)`.
     pub fn parse(s: &str) -> Result<Option<Self>> {
-        match s.trim() {
+        let trimmed = s.trim();
+        if let Some(base) = trimmed.strip_suffix("+ldlq") {
+            let Some(inner) = Self::parse(base)? else {
+                bail!("cannot apply `+ldlq` to untouched reference recipe `{trimmed}`");
+            };
+            return Ok(Some(inner.with_ldlq(true)));
+        }
+        match trimmed {
             "raw" | "none" | "ref" | "reference" => Ok(None),
             "dense-nvfp4-only" => Ok(Some(Self::DenseNvfp4Only)),
             other => {
@@ -158,9 +172,27 @@ impl Dsv41EvalQuantOverride {
         }
     }
 
+    /// Enables or disables Hybrid Hessian LDLQ on MoE AbsVQ matrices.
+    #[must_use]
+    pub fn with_ldlq(self, enable: bool) -> Self {
+        match (self, enable) {
+            (Self::DenseNvfp4Only, _) => Self::DenseNvfp4Only,
+            (Self::Ldlq(inner), true) => Self::Ldlq(inner),
+            (Self::Ldlq(inner), false) => *inner,
+            (other, true) => Self::Ldlq(Box::new(other)),
+            (other, false) => other,
+        }
+    }
+
+    /// Whether Hybrid Hessian LDLQ is enabled for this override.
+    #[must_use]
+    pub const fn uses_ldlq(&self) -> bool {
+        matches!(self, Self::Ldlq(_))
+    }
+
     /// Enables or disables dense NVFP4 simulation (`wq_b`, `wo_a`, `wo_b`, `shared_experts`).
     #[must_use]
-    pub const fn with_dense_nvfp4(self, enable: bool) -> Self {
+    pub fn with_dense_nvfp4(self, enable: bool) -> Self {
         match self {
             Self::Recipe { recipe, .. } => Self::Recipe {
                 recipe,
@@ -180,22 +212,24 @@ impl Dsv41EvalQuantOverride {
                 group_shift,
                 dense_nvfp4: enable,
             },
+            Self::Ldlq(inner) => Self::Ldlq(Box::new(inner.with_dense_nvfp4(enable))),
         }
     }
 
     /// Whether dense FP8-B32 matrices (`wq_b`, `wo_a`, `wo_b`, `shared_experts`) are simulated in NVFP4.
     #[must_use]
-    pub const fn dense_nvfp4(&self) -> bool {
+    pub fn dense_nvfp4(&self) -> bool {
         match self {
             Self::Recipe { dense_nvfp4, .. } | Self::Custom { dense_nvfp4, .. } => *dense_nvfp4,
             Self::DenseNvfp4Only => true,
+            Self::Ldlq(inner) => inner.dense_nvfp4(),
         }
     }
 
     /// Returns target `(w1_fmt, w3_fmt, w2_fmt, group_shift)` for layer `layer_id`, or `None` if
     /// MoE experts should stay untouched.
     #[must_use]
-    pub const fn layer_moe_formats(
+    pub fn layer_moe_formats(
         &self,
         layer_id: usize,
         num_hidden_layers: usize,
@@ -213,6 +247,7 @@ impl Dsv41EvalQuantOverride {
                 group_shift,
                 ..
             } => Some((*w1, *w3, *w2, *group_shift)),
+            Self::Ldlq(inner) => inner.layer_moe_formats(layer_id, num_hidden_layers),
         }
     }
 
@@ -241,6 +276,7 @@ impl Dsv41EvalQuantOverride {
                 "custom(w1={w1:?},w3={w3:?},w2={w2:?},g={},dense_nvfp4={dense_nvfp4})",
                 1usize << group_shift
             ),
+            Self::Ldlq(inner) => format!("{}+ldlq", inner.label()),
         }
     }
 }
@@ -1328,14 +1364,20 @@ struct EncodedAbsVqSlab {
 }
 
 /// Encodes `w` into compact AbsVQ (`AbsVq4d256`, `AbsVq4096`, `AbsVq8d256`, or `AbsVq8d16`)
-/// bytes using `auto_quant` (GPU on Linux/Windows, CPU fallback otherwise), compacting to
+/// bytes using Hybrid Hessian LDLQ when `ldlq_ctx` is `Some` or `auto_quant` (GPU on
+/// Linux/Windows, CPU fallback otherwise) when `ldlq_ctx` is `None`, compacting to
 /// `active_experts` when strictly fewer than `n_experts`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "handles Hybrid LDLQ dispatch, NVFP4/BF16 source conversion, and active-expert compaction"
+)]
 fn encode_expert_slab_absvq_on_the_fly(
     w: &Dsv41ExpertWeight,
     target_fmt: MoeMatrixFormat,
     group_shift: u32,
     auto_quant: &AutoAbsVqQuantizer,
     active_experts: Option<&[bool]>,
+    ldlq_ctx: Option<(LdlqExpertProj, &LayerLdlqFactors)>,
 ) -> Result<EncodedAbsVqSlab> {
     let n_experts = w.num_experts();
     let out_dim = w.out_dim();
@@ -1344,6 +1386,31 @@ fn encode_expert_slab_absvq_on_the_fly(
         in_dim.is_multiple_of(256),
         "in_dim ({in_dim}) must be a multiple of 256 for {target_fmt:?}"
     );
+
+    let active_list: Option<Vec<usize>> = active_experts.and_then(|mask| {
+        let list: Vec<usize> = mask
+            .iter()
+            .enumerate()
+            .filter_map(|(e, &on)| on.then_some(e))
+            .collect();
+        (list.len() < n_experts).then_some(list)
+    });
+
+    if let Some((proj, layer_factors)) = ldlq_ctx {
+        let (codes, scales) = encode_expert_weight_hybrid_ldlq(
+            w,
+            proj,
+            target_fmt,
+            group_shift,
+            layer_factors,
+            active_list.as_deref(),
+        )?;
+        return Ok(EncodedAbsVqSlab {
+            codes,
+            scales,
+            active_list,
+        });
+    }
 
     // Convert source slab to NVFP4 view (zero-copy when already NVFP4!).
     let owned_nvfp4;
@@ -1381,15 +1448,6 @@ fn encode_expert_slab_absvq_on_the_fly(
             (&owned_nvfp4.0, &owned_nvfp4.1, &owned_nvfp4.2)
         }
     };
-
-    let active_list: Option<Vec<usize>> = active_experts.and_then(|mask| {
-        let list: Vec<usize> = mask
-            .iter()
-            .enumerate()
-            .filter_map(|(e, &on)| on.then_some(e))
-            .collect();
-        (list.len() < n_experts).then_some(list)
-    });
 
     let (encoded_codes, encoded_scales) = if let Some(ref active) = active_list {
         let ce = active.len();
@@ -1445,7 +1503,7 @@ fn encode_expert_slab_absvq_on_the_fly(
 /// experts with `mask[e] == true` are quantized to avoid wasted compute on unrouted experts.
 #[expect(
     clippy::too_many_lines,
-    reason = "handles Nvfp4/Mxfp4/Bf16 source slabs to AbsVq4d256, AbsVq4096, AbsVq8d256, AbsVq8d16, and Nvfp4 targets"
+    reason = "handles Nvfp4/Mxfp4/Bf16 source slabs to AbsVq4d256, AbsVq4096, AbsVq8d256, AbsVq8d16, and Nvfp4 targets with optional Hybrid LDLQ"
 )]
 fn quantize_expert_slab_on_the_fly(
     w: &Dsv41ExpertWeight,
@@ -1453,28 +1511,31 @@ fn quantize_expert_slab_on_the_fly(
     group_shift: u32,
     auto_quant: &AutoAbsVqQuantizer,
     active_experts: Option<&[bool]>,
+    ldlq_ctx: Option<(LdlqExpertProj, &LayerLdlqFactors)>,
 ) -> Result<Dsv41ExpertWeight> {
     let n_experts = w.num_experts();
     let out_dim = w.out_dim();
     let in_dim = w.in_dim();
 
-    // Fast path: already in the exact requested format.
-    match (w, target_fmt) {
-        (Dsv41ExpertWeight::Nvfp4 { .. }, MoeMatrixFormat::Nvfp4)
-        | (Dsv41ExpertWeight::Mxfp4 { .. }, MoeMatrixFormat::Mxfp4) => return Ok(w.clone()),
-        (
-            Dsv41ExpertWeight::AbsVq4d256 {
-                group_shift: gs, ..
-            },
-            MoeMatrixFormat::AbsVq4d256,
-        )
-        | (
-            Dsv41ExpertWeight::AbsVq4096 {
-                group_shift: gs, ..
-            },
-            MoeMatrixFormat::AbsVq4096,
-        ) if *gs == group_shift => return Ok(w.clone()),
-        _ => {}
+    // Fast path: already in the exact requested format (when not applying LDLQ).
+    if ldlq_ctx.is_none() {
+        match (w, target_fmt) {
+            (Dsv41ExpertWeight::Nvfp4 { .. }, MoeMatrixFormat::Nvfp4)
+            | (Dsv41ExpertWeight::Mxfp4 { .. }, MoeMatrixFormat::Mxfp4) => return Ok(w.clone()),
+            (
+                Dsv41ExpertWeight::AbsVq4d256 {
+                    group_shift: gs, ..
+                },
+                MoeMatrixFormat::AbsVq4d256,
+            )
+            | (
+                Dsv41ExpertWeight::AbsVq4096 {
+                    group_shift: gs, ..
+                },
+                MoeMatrixFormat::AbsVq4096,
+            ) if *gs == group_shift => return Ok(w.clone()),
+            _ => {}
+        }
     }
 
     match target_fmt {
@@ -1525,8 +1586,9 @@ fn quantize_expert_slab_on_the_fly(
                 in_dim.is_multiple_of(256),
                 "in_dim ({in_dim}) must be a multiple of 256 for {target_fmt:?}"
             );
-            // Fast MXFP4 -> AbsVq4d256 path (e.g. DSpark / DFly-2).
-            if let Dsv41ExpertWeight::Mxfp4 { weight, scale, .. } = w
+            // Fast MXFP4 -> AbsVq4d256 path (e.g. DSpark / DFly-2) when not using LDLQ.
+            if ldlq_ctx.is_none()
+                && let Dsv41ExpertWeight::Mxfp4 { weight, scale, .. } = w
                 && target_fmt == MoeMatrixFormat::AbsVq4d256
             {
                 let (codes, s_bytes) = quantize_mxfp4_slab_to_absvq4d256(
@@ -1562,6 +1624,7 @@ fn quantize_expert_slab_on_the_fly(
                 group_shift,
                 auto_quant,
                 active_experts,
+                ldlq_ctx,
             )?;
 
             let row_code_bytes = match target_fmt {
@@ -1831,13 +1894,15 @@ impl StreamingDsv41Runner {
     }
 
     /// Executes one backbone layer `lw` across all `seq_len` tokens with optional on-the-fly
-    /// quantization, updating `self.h`, `self.pre_mix`, and active shared KV/indexer state.
+    /// quantization (including Hybrid Hessian LDLQ), updating `self.h`, `self.pre_mix`, and
+    /// active shared KV/indexer state.
     fn run_layer(
         &mut self,
         cfg: &Dsv41Config,
         lw: &mut Dsv41LayerWeights,
         quant_override: Option<&Dsv41EvalQuantOverride>,
         auto_quant: &AutoAbsVqQuantizer,
+        ldlq_cfg: &Dsv41LdlqConfig,
     ) -> Result<()> {
         let layer_id = lw.layer_id;
         if quant_override.is_some_and(Dsv41EvalQuantOverride::dense_nvfp4) {
@@ -1853,12 +1918,38 @@ impl StreamingDsv41Runner {
             && let Some((w1_f, w3_f, w2_f, gs)) =
                 ov.layer_moe_formats(layer_id, cfg.num_hidden_layers)
         {
+            let use_ldlq = ldlq_cfg.enabled || ov.uses_ldlq();
+            let needs_ldlq = use_ldlq
+                && [w1_f, w3_f, w2_f].iter().any(|&f| {
+                    matches!(
+                        f,
+                        MoeMatrixFormat::AbsVq4d256
+                            | MoeMatrixFormat::AbsVq4096
+                            | MoeMatrixFormat::AbsVq8d256
+                            | MoeMatrixFormat::AbsVq8d16
+                    )
+                });
+            let ldlq_factors = if needs_ldlq {
+                let cal_len = self.seq_len.min(ldlq_cfg.cal_tokens.max(1));
+                Some(collect_layer_ldlq_factors(
+                    cfg,
+                    lw,
+                    &pre.x_in[..cal_len * cfg.hidden_size],
+                    cal_len,
+                    ldlq_cfg.damp,
+                    ldlq_cfg.min_expert_tokens,
+                    Some(&pre.active_mask),
+                ))
+            } else {
+                None
+            };
             lw.ffn.experts_w1 = quantize_expert_slab_on_the_fly(
                 &lw.ffn.experts_w1,
                 w1_f,
                 gs,
                 auto_quant,
                 Some(&pre.active_mask),
+                ldlq_factors.as_ref().map(|f| (LdlqExpertProj::W1, f)),
             )?;
             lw.ffn.experts_w3 = quantize_expert_slab_on_the_fly(
                 &lw.ffn.experts_w3,
@@ -1866,6 +1957,7 @@ impl StreamingDsv41Runner {
                 gs,
                 auto_quant,
                 Some(&pre.active_mask),
+                ldlq_factors.as_ref().map(|f| (LdlqExpertProj::W3, f)),
             )?;
             lw.ffn.experts_w2 = quantize_expert_slab_on_the_fly(
                 &lw.ffn.experts_w2,
@@ -1873,6 +1965,7 @@ impl StreamingDsv41Runner {
                 gs,
                 auto_quant,
                 Some(&pre.active_mask),
+                ldlq_factors.as_ref().map(|f| (LdlqExpertProj::W2, f)),
             )?;
         }
         self.run_layer_moe(cfg, &lw.ffn, layer_id, pre);
@@ -2497,6 +2590,135 @@ impl StreamingDsv41Runner {
 }
 
 // ---------------------------------------------------------------------------
+// Reusable 1-Layer Calibration Activation Streamer (for `siphon pack --ldlq`)
+// ---------------------------------------------------------------------------
+
+/// Streams calibration tokens 1 layer at a time through a DeepSeek-V4.1 checkpoint directory
+/// (`< 15 GiB` peak host RAM) and collects Hybrid Hessian LDLQ factors (`H_ffn` + per-expert
+/// Block-256 `H_w2`) for each requested decoder layer.
+pub(crate) struct Dsv41CalibStreamer {
+    cfg: Dsv41Config,
+    manifest: Option<Dsv41QuantManifest>,
+    reader: SafetensorsShardIndex,
+    engram_layers: Vec<usize>,
+    engram_store: Option<Arc<EngramDiskStore>>,
+    runner: StreamingDsv41Runner,
+    next_layer: usize,
+}
+
+impl Dsv41CalibStreamer {
+    /// Opens `model_dir` and embeds `cal_tokens` (dropping `embed` immediately).
+    pub(crate) fn open(
+        model_dir: &Path,
+        cal_tokens: &[u32],
+        engram_cache_bytes: usize,
+    ) -> Result<Self> {
+        ensure!(
+            !cal_tokens.is_empty(),
+            "calibration token slice must be non-empty"
+        );
+        let cfg = Dsv41Config::from_dir(model_dir)?;
+        let manifest = Dsv41QuantManifest::load_optional(model_dir)?;
+        let mut reader = SafetensorsShardIndex::open(model_dir)?;
+        let engram_layers = cfg.engram_layer_ids.clone();
+        let engram_store = if engram_layers.is_empty() {
+            None
+        } else {
+            Some(Arc::new(EngramDiskStore::open_from_dir(
+                model_dir,
+                &engram_layers,
+                engram_cache_bytes,
+            )?))
+        };
+        let engram_token_map = if engram_layers.is_empty() {
+            None
+        } else {
+            Some(load_or_build_compressed_token_map(model_dir)?)
+        };
+        let runner = {
+            let embed = reader.load_linear("embed")?;
+            StreamingDsv41Runner::new(&cfg, &embed, cal_tokens, engram_token_map.as_ref())?
+        };
+        Ok(Self {
+            cfg,
+            manifest,
+            reader,
+            engram_layers,
+            engram_store,
+            runner,
+            next_layer: 0,
+        })
+    }
+
+    /// Streams any skipped layers `self.next_layer..layer_id`, then collects Hybrid Hessian LDLQ
+    /// factors at `layer_id` and advances the hidden state through `layer_id`.
+    pub(crate) fn collect_layer_factors(
+        &mut self,
+        layer_id: usize,
+        damp: f32,
+        min_expert_tokens: usize,
+    ) -> Result<LayerLdlqFactors> {
+        ensure!(
+            layer_id >= self.next_layer && layer_id < self.cfg.num_hidden_layers,
+            "Dsv41CalibStreamer cannot step backwards to layer {layer_id} (at {})",
+            self.next_layer
+        );
+        while self.next_layer < layer_id {
+            let l = self.next_layer;
+            let lw = self.reader.load_single_layer(
+                l,
+                &self.cfg,
+                self.manifest.as_ref(),
+                self.engram_store.as_ref(),
+                &self.engram_layers,
+            )?;
+            let pre = self.runner.run_layer_pre_moe(&self.cfg, &lw, None)?;
+            self.runner.run_layer_moe(&self.cfg, &lw.ffn, l, pre);
+            drop(lw);
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            {
+                let keep =
+                    self.reader
+                        .shard_paths_needed_after(l + 1, self.cfg.num_hidden_layers, false);
+                self.reader.evict_shard_files_not_in(&keep);
+            }
+            self.next_layer += 1;
+        }
+
+        let lw = self.reader.load_single_layer(
+            layer_id,
+            &self.cfg,
+            self.manifest.as_ref(),
+            self.engram_store.as_ref(),
+            &self.engram_layers,
+        )?;
+        let pre = self.runner.run_layer_pre_moe(&self.cfg, &lw, None)?;
+        let factors = collect_layer_ldlq_factors(
+            &self.cfg,
+            &lw,
+            &pre.x_in,
+            self.runner.seq_len,
+            damp,
+            min_expert_tokens,
+            None,
+        );
+        self.runner.run_layer_moe(&self.cfg, &lw.ffn, layer_id, pre);
+        drop(lw);
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        {
+            let keep = self.reader.shard_paths_needed_after(
+                layer_id + 1,
+                self.cfg.num_hidden_layers,
+                false,
+            );
+            self.reader.evict_shard_files_not_in(&keep);
+        }
+        self.next_layer = layer_id + 1;
+        Ok(factors)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Public Streaming Evaluator API
 // ---------------------------------------------------------------------------
 
@@ -2519,6 +2741,8 @@ pub struct Dsv41StreamingEvalConfig {
     pub use_gpu_forward: bool,
     /// Whether to use CUDA GPU AbsVQ quantizer on Linux/Windows when available (default `true`).
     pub use_gpu_quant: bool,
+    /// Hybrid Hessian LDLQ configuration (default disabled for backward compatibility).
+    pub ldlq: Dsv41LdlqConfig,
     /// Emit per-layer timing/progress logs to stderr.
     pub verbose: bool,
 }
@@ -2534,6 +2758,7 @@ impl Dsv41StreamingEvalConfig {
             engram_cache_bytes: 64 * 1024 * 1024,
             use_gpu_forward: true,
             use_gpu_quant: true,
+            ldlq: Dsv41LdlqConfig::default(),
             verbose: true,
         }
     }
@@ -2557,6 +2782,10 @@ pub struct Dsv41MultiRecipeEvalConfig {
     pub use_gpu_forward: bool,
     /// Whether to use CUDA GPU AbsVQ quantizer on Linux/Windows when available (default `true`).
     pub use_gpu_quant: bool,
+    /// Hybrid Hessian LDLQ configuration (default disabled for backward compatibility; when
+    /// `ldlq.enabled == true`, applies Hybrid LDLQ to every quantized recipe in the sweep;
+    /// individual `+ldlq` recipes always use `ldlq.damp` / `ldlq.cal_tokens`).
+    pub ldlq: Dsv41LdlqConfig,
     /// Emit per-layer timing/progress logs to stderr.
     pub verbose: bool,
 }
@@ -2575,6 +2804,7 @@ impl Dsv41MultiRecipeEvalConfig {
             engram_cache_bytes: 64 * 1024 * 1024,
             use_gpu_forward: true,
             use_gpu_quant: true,
+            ldlq: Dsv41LdlqConfig::default(),
             verbose: true,
         }
     }
@@ -2637,6 +2867,7 @@ pub fn eval_dsv41_streaming_gpu(
         engram_cache_bytes: eval_cfg.engram_cache_bytes,
         use_gpu_forward: true,
         use_gpu_quant: eval_cfg.use_gpu_quant,
+        ldlq: eval_cfg.ldlq.clone(),
         verbose: eval_cfg.verbose,
     };
     let mut reps = eval_dsv41_multi_recipe_streaming_inner(&multi_cfg, tokens, true)?;
@@ -2644,14 +2875,33 @@ pub fn eval_dsv41_streaming_gpu(
 }
 
 /// Canonical per-projection routed-expert slab identity at one decoder layer so identical
-/// `(proj, format, group_shift)` slabs are quantized and uploaded ONCE across all recipes.
+/// `(proj, format, group_shift, ldlq)` slabs are quantized and uploaded ONCE across all recipes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum MoeSlabKey {
     Raw,
-    Quant(MoeMatrixFormat, u32),
+    Quant {
+        fmt: MoeMatrixFormat,
+        group_shift: u32,
+        ldlq: bool,
+    },
 }
 
-fn canonical_slab_key(raw: &Dsv41ExpertWeight, req: Option<(MoeMatrixFormat, u32)>) -> MoeSlabKey {
+const fn is_absvq_format(fmt: MoeMatrixFormat) -> bool {
+    matches!(
+        fmt,
+        MoeMatrixFormat::AbsVq4d256
+            | MoeMatrixFormat::AbsVq4096
+            | MoeMatrixFormat::AbsVq8d256
+            | MoeMatrixFormat::AbsVq8d16
+    )
+}
+
+fn canonical_slab_key(
+    raw: &Dsv41ExpertWeight,
+    req: Option<(MoeMatrixFormat, u32)>,
+    use_ldlq: bool,
+) -> MoeSlabKey {
+    let ldlq = use_ldlq && req.is_some_and(|(fmt, _)| is_absvq_format(fmt));
     match (raw, req) {
         (_, None)
         | (Dsv41ExpertWeight::Nvfp4 { .. }, Some((MoeMatrixFormat::Nvfp4, _)))
@@ -2663,8 +2913,12 @@ fn canonical_slab_key(raw: &Dsv41ExpertWeight, req: Option<(MoeMatrixFormat, u32
         | (
             Dsv41ExpertWeight::AbsVq4096 { group_shift, .. },
             Some((MoeMatrixFormat::AbsVq4096, gs)),
-        ) if *group_shift == gs => MoeSlabKey::Raw,
-        (_, Some((fmt, gs))) => MoeSlabKey::Quant(fmt, gs),
+        ) if *group_shift == gs && !ldlq => MoeSlabKey::Raw,
+        (_, Some((fmt, gs))) => MoeSlabKey::Quant {
+            fmt,
+            group_shift: gs,
+            ldlq,
+        },
     }
 }
 
@@ -2672,7 +2926,10 @@ fn canonical_slab_key(raw: &Dsv41ExpertWeight, req: Option<(MoeMatrixFormat, u32
 const fn is_bf16_sim_key(key: MoeSlabKey) -> bool {
     matches!(
         key,
-        MoeSlabKey::Quant(MoeMatrixFormat::AbsVq8d256 | MoeMatrixFormat::AbsVq8d16, _)
+        MoeSlabKey::Quant {
+            fmt: MoeMatrixFormat::AbsVq8d256 | MoeMatrixFormat::AbsVq8d16,
+            ..
+        }
     )
 }
 
@@ -2695,13 +2952,23 @@ fn recipe_slab_triple(
     if let Some(ov) = ov
         && let Some((w1_f, w3_f, w2_f, gs)) = ov.layer_moe_formats(lw.layer_id, num_hidden_layers)
     {
+        let use_ldlq = ov.uses_ldlq();
         (
-            canonical_slab_key(&lw.ffn.experts_w1, Some((w1_f, gs))),
-            canonical_slab_key(&lw.ffn.experts_w3, Some((w3_f, gs))),
-            canonical_slab_key(&lw.ffn.experts_w2, Some((w2_f, gs))),
+            canonical_slab_key(&lw.ffn.experts_w1, Some((w1_f, gs)), use_ldlq),
+            canonical_slab_key(&lw.ffn.experts_w3, Some((w3_f, gs)), use_ldlq),
+            canonical_slab_key(&lw.ffn.experts_w2, Some((w2_f, gs)), use_ldlq),
         )
     } else {
         (MoeSlabKey::Raw, MoeSlabKey::Raw, MoeSlabKey::Raw)
+    }
+}
+
+const fn proj_from_idx(p_idx: u8) -> LdlqExpertProj {
+    match p_idx {
+        0 => LdlqExpertProj::W1,
+        1 => LdlqExpertProj::W3,
+        2 => LdlqExpertProj::W2,
+        _ => unreachable!(),
     }
 }
 
@@ -2740,13 +3007,19 @@ fn build_init_h_bf16(
 }
 
 /// Runs ONE decoder layer `lw` across all `R` recipes on CPU, sharing every unique
-/// `(proj, format, group_shift)` quantized expert slab and dense NVFP4 simulation ONCE.
+/// `(proj, format, group_shift, ldlq)` quantized expert slab, LayerLdlqFactors, and dense NVFP4
+/// simulation ONCE.
+#[expect(
+    clippy::too_many_lines,
+    reason = "coordinates per-recipe pre-MoE, shared Hybrid LDLQ factor collection, deduplicated slab quantization, and O(1) swap MoE execution"
+)]
 fn run_multi_recipe_layer_cpu(
     cfg: &Dsv41Config,
     lw: &mut Dsv41LayerWeights,
     recipes: &[Option<Dsv41EvalQuantOverride>],
     runners: &mut [StreamingDsv41Runner],
     auto_quant: &AutoAbsVqQuantizer,
+    ldlq_cfg: &Dsv41LdlqConfig,
 ) -> Result<(f64, f64)> {
     let layer_id = lw.layer_id;
     let r_count = recipes.len();
@@ -2779,6 +3052,8 @@ fn run_multi_recipe_layer_cpu(
         .map(|r| recipe_slab_triple(lw, r.as_ref(), cfg.num_hidden_layers))
         .collect();
     let mut union_active: BTreeMap<(u8, MoeSlabKey), Vec<bool>> = BTreeMap::new();
+    let mut any_ldlq = false;
+    let mut w2_ldlq_active: Vec<bool> = Vec::new();
     for (r, &(k1, k3, k2)) in triples.iter().enumerate() {
         for (p_idx, key) in [(0u8, k1), (1u8, k3), (2u8, k2)] {
             if key != MoeSlabKey::Raw {
@@ -2786,22 +3061,63 @@ fn run_multi_recipe_layer_cpu(
                     union_active.entry((p_idx, key)).or_default(),
                     &pre_states[r].active_mask,
                 );
+                if matches!(key, MoeSlabKey::Quant { ldlq: true, .. }) {
+                    any_ldlq = true;
+                    if p_idx == 2 {
+                        merge_active_mask(&mut w2_ldlq_active, &pre_states[r].active_mask);
+                    }
+                }
             }
         }
     }
 
-    // Quantize every unique `(proj, fmt, gs)` slab ONCE at this layer.
+    // Build shared Hybrid LDLQ factors ONCE per layer if any recipe uses LDLQ.
     let q_t1 = Instant::now();
+    let ldlq_factors = if any_ldlq {
+        let ref_idx = recipes.iter().position(Option::is_none).unwrap_or(0);
+        let cal_len = runners[ref_idx].seq_len.min(ldlq_cfg.cal_tokens.max(1));
+        let w2_mask = (!w2_ldlq_active.is_empty()).then_some(w2_ldlq_active.as_slice());
+        Some(collect_layer_ldlq_factors(
+            cfg,
+            lw,
+            &pre_states[ref_idx].x_in[..cal_len * cfg.hidden_size],
+            cal_len,
+            ldlq_cfg.damp,
+            ldlq_cfg.min_expert_tokens,
+            w2_mask,
+        ))
+    } else {
+        None
+    };
+
+    // Quantize every unique `(proj, fmt, gs, ldlq)` slab ONCE at this layer.
     let mut quant_slabs: BTreeMap<(u8, MoeSlabKey), Dsv41ExpertWeight> = BTreeMap::new();
     for ((p_idx, key), mask) in &union_active {
-        if let MoeSlabKey::Quant(fmt, gs) = *key {
+        if let MoeSlabKey::Quant {
+            fmt,
+            group_shift: gs,
+            ldlq,
+        } = *key
+        {
             let src_slab = match *p_idx {
                 0 => &lw.ffn.experts_w1,
                 1 => &lw.ffn.experts_w3,
                 2 => &lw.ffn.experts_w2,
                 _ => unreachable!(),
             };
-            let q = quantize_expert_slab_on_the_fly(src_slab, fmt, gs, auto_quant, Some(mask))?;
+            let ldlq_ctx = if ldlq {
+                ldlq_factors.as_ref().map(|f| (proj_from_idx(*p_idx), f))
+            } else {
+                None
+            };
+            let q = quantize_expert_slab_on_the_fly(
+                src_slab,
+                fmt,
+                gs,
+                auto_quant,
+                Some(mask),
+                ldlq_ctx,
+            )?;
             quant_slabs.insert((*p_idx, *key), q);
         }
     }
@@ -2848,12 +3164,13 @@ fn run_multi_recipe_layer_cpu(
 }
 
 /// Runs ONE decoder layer `lw` across all `R` recipes on CUDA GPU, uploading each dense variant
-/// and each unique `(proj, format, group_shift)` routed-expert slab ONCE and evicting GPU slabs
-/// immediately after their last group finishes (`< 15 GiB` peak GPU RAM for compact slabs).
+/// and each unique `(proj, format, group_shift, ldlq)` routed-expert slab ONCE and evicting GPU
+/// slabs immediately after their last group finishes (`< 15 GiB` peak GPU RAM for compact slabs).
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 #[expect(
     clippy::too_many_lines,
-    reason = "coordinates GPU dense upload, per-recipe pre-MoE + router active masks, VRAM-ordered slab sharing, and immediate GPU slab eviction"
+    clippy::too_many_arguments,
+    reason = "coordinates GPU dense upload, per-recipe pre-MoE + router active masks, optional Hybrid LDLQ calibration, VRAM-ordered slab sharing, and immediate GPU slab eviction"
 )]
 fn run_multi_recipe_layer_gpu(
     cfg: &Dsv41Config,
@@ -2862,6 +3179,8 @@ fn run_multi_recipe_layer_gpu(
     cuda_eval: &mut Dsv41CudaStreamEval,
     recipe_states: &mut [crate::dsv41::cuda::Dsv41CudaStreamRecipeState],
     auto_quant: &AutoAbsVqQuantizer,
+    ldlq_cfg: &Dsv41LdlqConfig,
+    cal_runner: Option<&mut StreamingDsv41Runner>,
 ) -> Result<(f64, f64)> {
     let r_count = recipes.len();
     let dense_flags: Vec<bool> = recipes
@@ -2914,6 +3233,8 @@ fn run_multi_recipe_layer_gpu(
     // Compute active-expert union and last-use group index for every `(proj_idx, key)`.
     let mut union_active: BTreeMap<(u8, MoeSlabKey), Vec<bool>> = BTreeMap::new();
     let mut last_group: BTreeMap<(u8, MoeSlabKey), usize> = BTreeMap::new();
+    let mut any_ldlq = false;
+    let mut w2_ldlq_active: Vec<bool> = Vec::new();
     for (gi, &((k1, k3, k2), ref rs)) in groups.iter().enumerate() {
         for (p_idx, key) in [(0u8, k1), (1u8, k3), (2u8, k2)] {
             last_group.insert((p_idx, key), gi);
@@ -2922,9 +3243,42 @@ fn run_multi_recipe_layer_gpu(
                 for &r in rs {
                     merge_active_mask(entry, &active_masks[r]);
                 }
+                if matches!(key, MoeSlabKey::Quant { ldlq: true, .. }) {
+                    any_ldlq = true;
+                    if p_idx == 2 {
+                        for &r in rs {
+                            merge_active_mask(&mut w2_ldlq_active, &active_masks[r]);
+                        }
+                    }
+                }
             }
         }
     }
+
+    // Collect Hybrid LDLQ factors once per layer when any recipe in the sweep uses LDLQ.
+    let ldlq_factors = if let Some(cal) = cal_runner {
+        let qt = Instant::now();
+        let cal_pre = cal.run_layer_pre_moe(cfg, lw, None)?;
+        let factors = if any_ldlq {
+            let w2_mask = (!w2_ldlq_active.is_empty()).then_some(w2_ldlq_active.as_slice());
+            Some(collect_layer_ldlq_factors(
+                cfg,
+                lw,
+                &cal_pre.x_in,
+                cal.seq_len,
+                ldlq_cfg.damp,
+                ldlq_cfg.min_expert_tokens,
+                w2_mask,
+            ))
+        } else {
+            None
+        };
+        cal.run_layer_moe(cfg, &lw.ffn, lw.layer_id, cal_pre);
+        quant_secs += qt.elapsed().as_secs_f64();
+        factors
+    } else {
+        None
+    };
 
     // 3. Execute each group, quantizing & uploading each unique slab ONCE and dropping as soon as
     //    its last consumer group completes.
@@ -2942,13 +3296,19 @@ fn run_multi_recipe_layer_gpu(
                 let qt = Instant::now();
                 let uploaded = match key {
                     MoeSlabKey::Raw => cuda_eval.upload_expert_slab(src_slab)?,
-                    MoeSlabKey::Quant(
-                        fmt @ (MoeMatrixFormat::AbsVq8d256 | MoeMatrixFormat::AbsVq8d16),
-                        gs,
-                    ) => {
+                    MoeSlabKey::Quant {
+                        fmt: fmt @ (MoeMatrixFormat::AbsVq8d256 | MoeMatrixFormat::AbsVq8d16),
+                        group_shift: gs,
+                        ldlq,
+                    } => {
                         let mask = union_active.get(&(p_idx, key)).map(Vec::as_slice);
+                        let ldlq_ctx = if ldlq {
+                            ldlq_factors.as_ref().map(|f| (proj_from_idx(p_idx), f))
+                        } else {
+                            None
+                        };
                         let enc = encode_expert_slab_absvq_on_the_fly(
-                            src_slab, fmt, gs, auto_quant, mask,
+                            src_slab, fmt, gs, auto_quant, mask, ldlq_ctx,
                         )?;
                         cuda_eval.upload_absvq8d_as_bf16(
                             &enc.codes,
@@ -2961,10 +3321,20 @@ fn run_multi_recipe_layer_gpu(
                             gs,
                         )?
                     }
-                    MoeSlabKey::Quant(fmt, gs) => {
+                    MoeSlabKey::Quant {
+                        fmt,
+                        group_shift: gs,
+                        ldlq,
+                    } => {
                         let mask = union_active.get(&(p_idx, key)).map(Vec::as_slice);
-                        let q_host =
-                            quantize_expert_slab_on_the_fly(src_slab, fmt, gs, auto_quant, mask)?;
+                        let ldlq_ctx = if ldlq {
+                            ldlq_factors.as_ref().map(|f| (proj_from_idx(p_idx), f))
+                        } else {
+                            None
+                        };
+                        let q_host = quantize_expert_slab_on_the_fly(
+                            src_slab, fmt, gs, auto_quant, mask, ldlq_ctx,
+                        )?;
                         let slab = cuda_eval.upload_expert_slab(&q_host)?;
                         drop(q_host);
                         slab
@@ -3167,7 +3537,23 @@ fn eval_dsv41_multi_recipe_streaming_inner(
         Some(load_or_build_compressed_token_map(&eval_cfg.model_dir)?)
     };
 
-    let any_quant = eval_cfg.recipes.iter().any(Option::is_some);
+    let effective_recipes: Vec<Option<Dsv41EvalQuantOverride>> = eval_cfg
+        .recipes
+        .iter()
+        .map(|opt| {
+            opt.as_ref().map(|ov| {
+                if eval_cfg.ldlq.enabled {
+                    ov.clone().with_ldlq(true)
+                } else {
+                    ov.clone()
+                }
+            })
+        })
+        .collect();
+    let any_quant = effective_recipes.iter().any(Option::is_some);
+    let any_ldlq = effective_recipes
+        .iter()
+        .any(|r| r.as_ref().is_some_and(Dsv41EvalQuantOverride::uses_ldlq));
     let auto_quant = AutoAbsVqQuantizer::new(eval_cfg.use_gpu_quant && any_quant);
 
     // Load `embed` ONCE, initialize GPU or CPU recipe states, drop `embed` immediately.
@@ -3178,11 +3564,22 @@ fn eval_dsv41_multi_recipe_streaming_inner(
         match Dsv41CudaStreamEval::new(&cfg, tokens, engram_token_map.as_ref(), 0) {
             Ok(eval) => {
                 let init_h = build_init_h_bf16(&cfg, &embed, tokens)?;
-                let mut states = Vec::with_capacity(eval_cfg.recipes.len());
-                for _ in 0..eval_cfg.recipes.len() {
+                let mut states = Vec::with_capacity(effective_recipes.len());
+                for _ in 0..effective_recipes.len() {
                     states.push(eval.new_recipe_state(&init_h)?);
                 }
-                Some((eval, states))
+                let cal_runner = if any_ldlq {
+                    let cal_len = tokens.len().min(eval_cfg.ldlq.cal_tokens.max(1));
+                    Some(StreamingDsv41Runner::new(
+                        &cfg,
+                        &embed,
+                        &tokens[..cal_len],
+                        engram_token_map.as_ref(),
+                    )?)
+                } else {
+                    None
+                };
+                Some((eval, states, cal_runner))
             }
             Err(err) => {
                 if require_gpu {
@@ -3201,6 +3598,7 @@ fn eval_dsv41_multi_recipe_streaming_inner(
     };
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
+        let _ = any_ldlq;
         if require_gpu {
             bail!("CUDA 1-layer GPU streaming is only supported on Linux/Windows");
         }
@@ -3208,8 +3606,8 @@ fn eval_dsv41_multi_recipe_streaming_inner(
 
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     let mut cpu_runners = if gpu_ctx.is_none() {
-        let mut rs = Vec::with_capacity(eval_cfg.recipes.len());
-        for _ in 0..eval_cfg.recipes.len() {
+        let mut rs = Vec::with_capacity(effective_recipes.len());
+        for _ in 0..effective_recipes.len() {
             rs.push(StreamingDsv41Runner::new(
                 &cfg,
                 &embed,
@@ -3223,8 +3621,8 @@ fn eval_dsv41_multi_recipe_streaming_inner(
     };
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     let mut cpu_runners = {
-        let mut rs = Vec::with_capacity(eval_cfg.recipes.len());
-        for _ in 0..eval_cfg.recipes.len() {
+        let mut rs = Vec::with_capacity(effective_recipes.len());
+        for _ in 0..effective_recipes.len() {
             rs.push(StreamingDsv41Runner::new(
                 &cfg,
                 &embed,
@@ -3254,23 +3652,40 @@ fn eval_dsv41_multi_recipe_streaming_inner(
         let io_secs = lt0.elapsed().as_secs_f64();
 
         #[cfg(any(target_os = "linux", target_os = "windows"))]
-        let (quant_secs, fwd_secs) = if let Some((ref mut cuda_eval, ref mut states)) = gpu_ctx {
-            run_multi_recipe_layer_gpu(
-                &cfg,
-                &lw,
-                &eval_cfg.recipes,
-                cuda_eval,
-                states,
-                &auto_quant,
-            )?
-        } else {
-            let runners = cpu_runners.as_mut().expect("cpu runners initialized");
-            run_multi_recipe_layer_cpu(&cfg, &mut lw, &eval_cfg.recipes, runners, &auto_quant)?
-        };
+        let (quant_secs, fwd_secs) =
+            if let Some((ref mut cuda_eval, ref mut states, ref mut cal_runner)) = gpu_ctx {
+                run_multi_recipe_layer_gpu(
+                    &cfg,
+                    &lw,
+                    &effective_recipes,
+                    cuda_eval,
+                    states,
+                    &auto_quant,
+                    &eval_cfg.ldlq,
+                    cal_runner.as_mut(),
+                )?
+            } else {
+                let runners = cpu_runners.as_mut().expect("cpu runners initialized");
+                run_multi_recipe_layer_cpu(
+                    &cfg,
+                    &mut lw,
+                    &effective_recipes,
+                    runners,
+                    &auto_quant,
+                    &eval_cfg.ldlq,
+                )?
+            };
         #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         let (quant_secs, fwd_secs) = {
             let runners = cpu_runners.as_mut().expect("cpu runners initialized");
-            run_multi_recipe_layer_cpu(&cfg, &mut lw, &eval_cfg.recipes, runners, &auto_quant)?
+            run_multi_recipe_layer_cpu(
+                &cfg,
+                &mut lw,
+                &effective_recipes,
+                runners,
+                &auto_quant,
+                &eval_cfg.ldlq,
+            )?
         };
         drop(lw);
 
@@ -3285,8 +3700,12 @@ fn eval_dsv41_multi_recipe_streaming_inner(
                 "[eval-dsv41] layer {}/{} ({} recipe{}, {backend_tag}) done in {:.2}s (nvme={io_secs:.2}s quant={quant_secs:.2}s fwd={fwd_secs:.2}s, elapsed {:.1}s)",
                 l + 1,
                 cfg.num_hidden_layers,
-                eval_cfg.recipes.len(),
-                if eval_cfg.recipes.len() == 1 { "" } else { "s" },
+                effective_recipes.len(),
+                if effective_recipes.len() == 1 {
+                    ""
+                } else {
+                    "s"
+                },
                 lt0.elapsed().as_secs_f64(),
                 t0.elapsed().as_secs_f64()
             );
@@ -3298,7 +3717,7 @@ fn eval_dsv41_multi_recipe_streaming_inner(
     let head_w = reader.load_linear("head")?;
 
     #[cfg(any(target_os = "linux", target_os = "windows"))]
-    let all_logits: Vec<Vec<f32>> = if let Some((ref mut cuda_eval, ref mut states)) = gpu_ctx {
+    let all_logits: Vec<Vec<f32>> = if let Some((ref mut cuda_eval, ref mut states, _)) = gpu_ctx {
         cuda_eval.finish_logits(&norm_w, &head_w, states)?
     } else {
         let runners = cpu_runners.as_ref().expect("cpu runners initialized");
@@ -3320,7 +3739,7 @@ fn eval_dsv41_multi_recipe_streaming_inner(
         &cfg,
         manifest.as_ref(),
         tokens,
-        &eval_cfg.recipes,
+        &effective_recipes,
         &all_logits,
         None,
         eval_cfg.ref_logits_path.as_deref(),
@@ -3393,6 +3812,30 @@ pub fn eval_dsv41_multi_recipe_weights(
     ref_logits: Option<&Dsv41RefLogits>,
     use_gpu: bool,
 ) -> Result<(Vec<Dsv41StreamingEvalReport>, Vec<Vec<f32>>)> {
+    eval_dsv41_multi_recipe_weights_with_ldlq(
+        model,
+        tokens,
+        recipes,
+        ref_logits,
+        use_gpu,
+        &Dsv41LdlqConfig::default(),
+    )
+}
+
+/// Evaluates multiple recipes in ONE single pass over an in-memory [`Dsv41ModelWeights`] with
+/// explicit [`Dsv41LdlqConfig`].
+#[expect(
+    clippy::too_many_lines,
+    reason = "runs multi-recipe streaming evaluation over in-memory model weights on CUDA GPU or CPU with optional Hybrid LDLQ"
+)]
+pub fn eval_dsv41_multi_recipe_weights_with_ldlq(
+    model: &Dsv41ModelWeights,
+    tokens: &[u32],
+    recipes: &[Option<Dsv41EvalQuantOverride>],
+    ref_logits: Option<&Dsv41RefLogits>,
+    use_gpu: bool,
+    ldlq_cfg: &Dsv41LdlqConfig,
+) -> Result<(Vec<Dsv41StreamingEvalReport>, Vec<Vec<f32>>)> {
     let t0 = Instant::now();
     let cfg = &model.config;
     ensure!(!recipes.is_empty(), "recipes must be non-empty");
@@ -3414,7 +3857,22 @@ pub fn eval_dsv41_multi_recipe_weights(
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("model missing head"))?;
 
-    let any_quant = recipes.iter().any(Option::is_some);
+    let effective_recipes: Vec<Option<Dsv41EvalQuantOverride>> = recipes
+        .iter()
+        .map(|opt| {
+            opt.as_ref().map(|ov| {
+                if ldlq_cfg.enabled {
+                    ov.clone().with_ldlq(true)
+                } else {
+                    ov.clone()
+                }
+            })
+        })
+        .collect();
+    let any_quant = effective_recipes.iter().any(Option::is_some);
+    let any_ldlq = effective_recipes
+        .iter()
+        .any(|r| r.as_ref().is_some_and(Dsv41EvalQuantOverride::uses_ldlq));
     let auto_quant = AutoAbsVqQuantizer::new(use_gpu && any_quant);
 
     #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -3422,24 +3880,37 @@ pub fn eval_dsv41_multi_recipe_weights(
         let mut cuda_eval =
             Dsv41CudaStreamEval::new(cfg, tokens, model.engram_token_map.as_ref(), 0)?;
         let init_h = build_init_h_bf16(cfg, embed, tokens)?;
-        let mut states = Vec::with_capacity(recipes.len());
-        for _ in 0..recipes.len() {
+        let mut states = Vec::with_capacity(effective_recipes.len());
+        for _ in 0..effective_recipes.len() {
             states.push(cuda_eval.new_recipe_state(&init_h)?);
         }
+        let mut cal_runner = if any_ldlq {
+            let cal_len = tokens.len().min(ldlq_cfg.cal_tokens.max(1));
+            Some(StreamingDsv41Runner::new(
+                cfg,
+                embed,
+                &tokens[..cal_len],
+                model.engram_token_map.as_ref(),
+            )?)
+        } else {
+            None
+        };
         for layer in model.layers.iter().take(cfg.num_hidden_layers) {
             run_multi_recipe_layer_gpu(
                 cfg,
                 layer,
-                recipes,
+                &effective_recipes,
                 &mut cuda_eval,
                 &mut states,
                 &auto_quant,
+                ldlq_cfg,
+                cal_runner.as_mut(),
             )?;
         }
         cuda_eval.finish_logits(norm_w, head_w, &mut states)?
     } else {
-        let mut runners = Vec::with_capacity(recipes.len());
-        for _ in 0..recipes.len() {
+        let mut runners = Vec::with_capacity(effective_recipes.len());
+        for _ in 0..effective_recipes.len() {
             runners.push(StreamingDsv41Runner::new(
                 cfg,
                 embed,
@@ -3449,7 +3920,14 @@ pub fn eval_dsv41_multi_recipe_weights(
         }
         for layer in model.layers.iter().take(cfg.num_hidden_layers) {
             let mut lw = layer.clone();
-            run_multi_recipe_layer_cpu(cfg, &mut lw, recipes, &mut runners, &auto_quant)?;
+            run_multi_recipe_layer_cpu(
+                cfg,
+                &mut lw,
+                &effective_recipes,
+                &mut runners,
+                &auto_quant,
+                ldlq_cfg,
+            )?;
         }
         runners
             .iter()
@@ -3458,9 +3936,10 @@ pub fn eval_dsv41_multi_recipe_weights(
     };
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     let all_logits: Vec<Vec<f32>> = {
+        let _ = any_ldlq;
         ensure!(!use_gpu, "CUDA GPU eval is only supported on Linux/Windows");
-        let mut runners = Vec::with_capacity(recipes.len());
-        for _ in 0..recipes.len() {
+        let mut runners = Vec::with_capacity(effective_recipes.len());
+        for _ in 0..effective_recipes.len() {
             runners.push(StreamingDsv41Runner::new(
                 cfg,
                 embed,
@@ -3470,7 +3949,14 @@ pub fn eval_dsv41_multi_recipe_weights(
         }
         for layer in model.layers.iter().take(cfg.num_hidden_layers) {
             let mut lw = layer.clone();
-            run_multi_recipe_layer_cpu(cfg, &mut lw, recipes, &mut runners, &auto_quant)?;
+            run_multi_recipe_layer_cpu(
+                cfg,
+                &mut lw,
+                &effective_recipes,
+                &mut runners,
+                &auto_quant,
+                ldlq_cfg,
+            )?;
         }
         runners
             .iter()
@@ -3482,7 +3968,7 @@ pub fn eval_dsv41_multi_recipe_weights(
         cfg,
         None,
         tokens,
-        recipes,
+        &effective_recipes,
         &all_logits,
         ref_logits,
         None,
@@ -3534,8 +4020,15 @@ pub fn eval_dsv41_streaming_cpu(
         StreamingDsv41Runner::new(&cfg, &embed, tokens, engram_token_map.as_ref())?
     };
 
+    let effective_override = eval_cfg.quant_override.as_ref().map(|ov| {
+        if eval_cfg.ldlq.enabled {
+            ov.clone().with_ldlq(true)
+        } else {
+            ov.clone()
+        }
+    });
     let auto_quant =
-        AutoAbsVqQuantizer::new(eval_cfg.use_gpu_quant && eval_cfg.quant_override.is_some());
+        AutoAbsVqQuantizer::new(eval_cfg.use_gpu_quant && effective_override.is_some());
 
     // Stream 1 layer at a time (`l = 0..num_hidden_layers`), dropping each layer immediately.
     for l in 0..cfg.num_hidden_layers {
@@ -3547,7 +4040,13 @@ pub fn eval_dsv41_streaming_cpu(
             engram_store.as_ref(),
             &engram_layers,
         )?;
-        runner.run_layer(&cfg, &mut lw, eval_cfg.quant_override.as_ref(), &auto_quant)?;
+        runner.run_layer(
+            &cfg,
+            &mut lw,
+            effective_override.as_ref(),
+            &auto_quant,
+            &eval_cfg.ldlq,
+        )?;
         drop(lw);
 
         #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -3572,10 +4071,8 @@ pub fn eval_dsv41_streaming_cpu(
     let head_w = reader.load_linear("head")?;
     let full_logits = runner.finish_logits(&cfg, &norm_w, &head_w);
 
-    let size_estimate =
-        estimate_dsv41_size(&cfg, eval_cfg.quant_override.as_ref(), manifest.as_ref());
-    let label = eval_cfg
-        .quant_override
+    let size_estimate = estimate_dsv41_size(&cfg, effective_override.as_ref(), manifest.as_ref());
+    let label = effective_override
         .as_ref()
         .map_or_else(|| "reference".to_owned(), Dsv41EvalQuantOverride::label);
 
@@ -3681,10 +4178,11 @@ pub fn eval_dsv41_streaming_weights(
     let mut runner =
         StreamingDsv41Runner::new(cfg, embed, tokens, model.engram_token_map.as_ref())?;
     let auto_quant = AutoAbsVqQuantizer::new(false);
+    let default_ldlq = Dsv41LdlqConfig::default();
 
     for layer in model.layers.iter().take(cfg.num_hidden_layers) {
         let mut lw = layer.clone();
-        runner.run_layer(cfg, &mut lw, quant_override, &auto_quant)?;
+        runner.run_layer(cfg, &mut lw, quant_override, &auto_quant, &default_ldlq)?;
         drop(lw);
     }
 
@@ -4006,6 +4504,7 @@ pub fn quantize_dfly2_weights_in_memory(
                 8,
                 &auto_quant,
                 None,
+                None,
             )?;
             l.ffn.experts_w2 = quantize_expert_slab_on_the_fly(
                 &l.ffn.experts_w2,
@@ -4013,12 +4512,14 @@ pub fn quantize_dfly2_weights_in_memory(
                 8,
                 &auto_quant,
                 None,
+                None,
             )?;
             l.ffn.experts_w3 = quantize_expert_slab_on_the_fly(
                 &l.ffn.experts_w3,
                 MoeMatrixFormat::AbsVq4d256,
                 8,
                 &auto_quant,
+                None,
                 None,
             )?;
         }
@@ -4259,6 +4760,7 @@ pub fn eval_dspark_quant_in_memory(
                 8,
                 &auto_quant,
                 None,
+                None,
             )?;
             mtp_layer.ffn.experts_w2 = quantize_expert_slab_on_the_fly(
                 &mtp_layer.ffn.experts_w2,
@@ -4266,12 +4768,14 @@ pub fn eval_dspark_quant_in_memory(
                 8,
                 &auto_quant,
                 None,
+                None,
             )?;
             mtp_layer.ffn.experts_w3 = quantize_expert_slab_on_the_fly(
                 &mtp_layer.ffn.experts_w3,
                 MoeMatrixFormat::AbsVq4d256,
                 8,
                 &auto_quant,
+                None,
                 None,
             )?;
         }
@@ -4720,6 +5224,14 @@ mod tests {
             }),
             None,
         );
+        let s_24asym = estimate_dsv41_size(
+            &cfg,
+            Some(&Dsv41EvalQuantOverride::Recipe {
+                recipe: Dsv41PackRecipe::Spark2x24BpwAsym,
+                dense_nvfp4: false,
+            }),
+            None,
+        );
         let s_1x_2bpw = estimate_dsv41_size(
             &cfg,
             Some(&Dsv41EvalQuantOverride::Recipe {
@@ -4741,6 +5253,22 @@ mod tests {
         assert!((s_3bpw.moe_total_gib - 193.80).abs() < 0.5);
         assert!((s_bh.moe_total_gib - 198.42).abs() < 0.5);
         assert!((s_heavy.moe_total_gib - 187.88).abs() < 0.5);
+        assert!(
+            (s_24asym.moe_total_gib - 151.61).abs() < 0.5,
+            "spark-2x-2.4bpw-asym MoE {:.2} GiB != ~151.61 GiB",
+            s_24asym.moe_total_gib
+        );
+        assert!(
+            (s_24asym.avg_moe_bpw - 2.3958).abs() < 0.002,
+            "spark-2x-2.4bpw-asym avg_moe_bpw {:.4} != 2.3958",
+            s_24asym.avg_moe_bpw
+        );
+        assert!(
+            (s_3bpw.estimated_total_gib - s_24asym.estimated_total_gib - 42.19).abs() < 0.5,
+            "spark-2x-2.4bpw-asym should be ~42.2 GiB smaller than spark-2x-3bpw (got {:.2} vs {:.2})",
+            s_24asym.estimated_total_gib,
+            s_3bpw.estimated_total_gib
+        );
         assert!(
             (s_1x_2bpw.moe_total_gib - 130.52).abs() < 0.5,
             "spark-1x-2bpw MoE {:.2} GiB != ~130.52 GiB",
@@ -5074,6 +5602,7 @@ mod tests {
                 m[0] = true;
                 m
             }),
+            None,
         )
         .unwrap();
 
@@ -5083,6 +5612,7 @@ mod tests {
             MoeMatrixFormat::AbsVq8d16,
             8,
             &auto_quant,
+            None,
             None,
         )
         .unwrap();
@@ -5094,6 +5624,7 @@ mod tests {
             MoeMatrixFormat::AbsVq8d256,
             8,
             &auto_quant,
+            None,
             None,
         )
         .unwrap();
@@ -5141,6 +5672,7 @@ mod tests {
             8,
             &auto_quant,
             None,
+            None,
         )
         .unwrap();
         let dt_4096_ms = t2.elapsed().as_secs_f64() * 1e3;
@@ -5164,5 +5696,399 @@ mod tests {
             est_extreme_layer_s < 10.0,
             "unexpectedly slow spark-1x-extreme: {est_extreme_layer_s:.2} s/layer"
         );
+    }
+
+    /// Writes a full synthetic 4-layer `Dsv41ModelWeights` (with NVFP4 per-expert routed slabs)
+    /// to `dir` so both `eval_dsv41_multi_recipe_streaming` and `pack_dsv41_checkpoint --ldlq`
+    /// can be tested end-to-end on disk.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "serializes synthetic 4-layer DeepSeek-V4.1 checkpoint tensors + config.json for end-to-end streaming eval & LDLQ pack tests"
+    )]
+    fn write_synthetic_4layer_nvfp4_dir(model: &Dsv41ModelWeights, dir: &Path) {
+        use crate::dsv41::weights::Dsv41LinearWeight;
+        fs::create_dir_all(dir).unwrap();
+        let cfg = &model.config;
+        let mut tc = serde_json::Map::new();
+        tc.insert("vocab_size".into(), cfg.vocab_size.into());
+        tc.insert("bos_token_id".into(), cfg.bos_token_id.into());
+        tc.insert("eos_token_id".into(), cfg.eos_token_id.into());
+        tc.insert("pad_token_id".into(), cfg.pad_token_id.into());
+        tc.insert("image_token_id".into(), cfg.image_token_id.into());
+        tc.insert("hidden_size".into(), cfg.hidden_size.into());
+        tc.insert(
+            "moe_intermediate_size".into(),
+            cfg.moe_intermediate_size.into(),
+        );
+        tc.insert("num_hidden_layers".into(), cfg.num_hidden_layers.into());
+        tc.insert("num_nextn_predict_layers".into(), 0.into());
+        tc.insert("num_attention_heads".into(), cfg.num_attention_heads.into());
+        tc.insert("head_dim".into(), cfg.head_dim.into());
+        tc.insert("qk_rope_head_dim".into(), cfg.qk_rope_head_dim.into());
+        tc.insert("q_lora_rank".into(), cfg.q_lora_rank.into());
+        tc.insert("o_lora_rank".into(), cfg.o_lora_rank.into());
+        tc.insert("o_groups".into(), cfg.o_groups.into());
+        tc.insert("rms_norm_eps".into(), cfg.rms_norm_eps.into());
+        tc.insert(
+            "max_position_embeddings".into(),
+            cfg.max_position_embeddings.into(),
+        );
+        tc.insert("sliding_window".into(), cfg.sliding_window.into());
+        tc.insert(
+            "compress_ratios".into(),
+            serde_json::to_value(&cfg.compress_ratios).unwrap(),
+        );
+        tc.insert(
+            "kv_source_layer_ids".into(),
+            serde_json::to_value(&cfg.kv_source_layer_ids).unwrap(),
+        );
+        tc.insert(
+            "index_source_layer_ids".into(),
+            serde_json::to_value(&cfg.index_source_layer_ids).unwrap(),
+        );
+        tc.insert("rope_theta".into(), cfg.rope_theta.into());
+        tc.insert("compress_rope_theta".into(), cfg.compress_rope_theta.into());
+        tc.insert("index_n_heads".into(), cfg.index_n_heads.into());
+        tc.insert("index_head_dim".into(), cfg.index_head_dim.into());
+        tc.insert("index_topk".into(), cfg.index_topk.into());
+        tc.insert(
+            "candidate_source_layer_id".into(),
+            serde_json::to_value(cfg.candidate_source_layer_id).unwrap(),
+        );
+        tc.insert(
+            "candidate_topk_blocks".into(),
+            cfg.candidate_topk_blocks.into(),
+        );
+        tc.insert(
+            "candidate_block_size".into(),
+            cfg.candidate_block_size.into(),
+        );
+        tc.insert("hc_mult".into(), cfg.hc_mult.into());
+        tc.insert("hc_sinkhorn_iters".into(), cfg.hc_sinkhorn_iters.into());
+        tc.insert("hc_eps".into(), cfg.hc_eps.into());
+        tc.insert("n_routed_experts".into(), cfg.n_routed_experts.into());
+        tc.insert("n_shared_experts".into(), cfg.n_shared_experts.into());
+        tc.insert("num_experts_per_tok".into(), cfg.num_experts_per_tok.into());
+        tc.insert("scoring_func".into(), "sqrtsoftplus".into());
+        tc.insert("gate_temp".into(), cfg.gate_temp.into());
+        tc.insert("norm_topk_prob".into(), cfg.norm_topk_prob.into());
+        tc.insert(
+            "routed_scaling_factor".into(),
+            cfg.routed_scaling_factor.into(),
+        );
+        tc.insert("swiglu_limit".into(), cfg.swiglu_limit.into());
+        tc.insert(
+            "engram_layer_ids".into(),
+            serde_json::Value::Array(Vec::new()),
+        );
+        let cfg_json = serde_json::json!({
+            "model_type": "deepseek_v41",
+            "text_config": serde_json::Value::Object(tc),
+        });
+        fs::write(
+            dir.join("config.json"),
+            serde_json::to_string_pretty(&cfg_json).unwrap(),
+        )
+        .unwrap();
+
+        let mut entries: Vec<(String, String, Vec<usize>, Vec<u8>)> = Vec::new();
+        let push_f32 =
+            |entries: &mut Vec<(String, String, Vec<usize>, Vec<u8>)>, name: String, v: &[f32]| {
+                let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+                entries.push((name, "F32".to_owned(), vec![v.len()], bytes));
+            };
+        let push_lin = |entries: &mut Vec<(String, String, Vec<usize>, Vec<u8>)>,
+                        prefix: &str,
+                        lin: &Dsv41LinearWeight| {
+            let f = dequant_linear_to_f32(lin);
+            let b: Vec<u8> = f
+                .iter()
+                .flat_map(|&v| bf16::from_f32(v).to_bits().to_le_bytes())
+                .collect();
+            entries.push((
+                format!("{prefix}.weight"),
+                "BF16".to_owned(),
+                vec![lin.out_dim(), lin.in_dim()],
+                b,
+            ));
+        };
+        let push_hc = |entries: &mut Vec<(String, String, Vec<usize>, Vec<u8>)>,
+                       prefix: &str,
+                       hc: &crate::dsv41::weights::Dsv41HcWeights| {
+            push_f32(entries, format!("{prefix}_fn"), &hc.fn_w);
+            push_f32(entries, format!("{prefix}_base"), &hc.base);
+            push_f32(entries, format!("{prefix}_scale"), &hc.scale);
+        };
+        let push_experts_nvfp4 = |entries: &mut Vec<(String, String, Vec<usize>, Vec<u8>)>,
+                                  layer_id: usize,
+                                  proj: &str,
+                                  ew: &Dsv41ExpertWeight| {
+            let n_exp = ew.num_experts();
+            let out_d = ew.out_dim();
+            let in_d = ew.in_dim();
+            let mut bf16_all = vec![0u16; n_exp * out_d * in_d];
+            let mut frow = vec![0.0f32; in_d];
+            for e in 0..n_exp {
+                for r in 0..out_d {
+                    dequant_expert_row_to_f32(ew, e, r, &mut frow);
+                    let gr = e * out_d + r;
+                    for (dst, &v) in bf16_all[gr * in_d..(gr + 1) * in_d].iter_mut().zip(&frow) {
+                        *dst = bf16::from_f32(v).to_bits();
+                    }
+                }
+            }
+            let (q, s, g2) = encode_bf16_experts_to_nvfp4(&bf16_all, n_exp, out_d, in_d);
+            let q_exp = out_d * (in_d / 2);
+            let s_exp = out_d * (in_d / 16);
+            for e in 0..n_exp {
+                entries.push((
+                    format!("layers.{layer_id}.ffn.experts.{e}.{proj}.weight"),
+                    "U8".to_owned(),
+                    vec![out_d, in_d / 2],
+                    q[e * q_exp..(e + 1) * q_exp].to_vec(),
+                ));
+                entries.push((
+                    format!("layers.{layer_id}.ffn.experts.{e}.{proj}.weight_scale"),
+                    "F8_E4M3".to_owned(),
+                    vec![out_d, in_d / 16],
+                    s[e * s_exp..(e + 1) * s_exp].to_vec(),
+                ));
+                entries.push((
+                    format!("layers.{layer_id}.ffn.experts.{e}.{proj}.weight_scale_2"),
+                    "F32".to_owned(),
+                    vec![1],
+                    g2[e].to_le_bytes().to_vec(),
+                ));
+            }
+        };
+
+        push_lin(&mut entries, "embed", model.embed.as_ref().unwrap());
+        push_f32(
+            &mut entries,
+            "norm.weight".to_owned(),
+            model.norm.as_ref().unwrap(),
+        );
+        push_lin(&mut entries, "head", model.head.as_ref().unwrap());
+
+        for lw in &model.layers {
+            let l = lw.layer_id;
+            let p = format!("layers.{l}");
+            push_hc(&mut entries, &format!("{p}.hc_attn"), &lw.hc_attn);
+            push_hc(&mut entries, &format!("{p}.hc_ffn"), &lw.hc_ffn);
+            push_f32(&mut entries, format!("{p}.attn_norm.weight"), &lw.attn_norm);
+            push_f32(&mut entries, format!("{p}.ffn_norm.weight"), &lw.ffn_norm);
+            push_f32(
+                &mut entries,
+                format!("{p}.attn.attn_sink"),
+                &lw.attn.attn_sink,
+            );
+            push_lin(&mut entries, &format!("{p}.attn.wq_a"), &lw.attn.wq_a);
+            push_f32(
+                &mut entries,
+                format!("{p}.attn.q_norm.weight"),
+                &lw.attn.q_norm,
+            );
+            push_lin(&mut entries, &format!("{p}.attn.wq_b"), &lw.attn.wq_b);
+            push_lin(&mut entries, &format!("{p}.attn.wkv"), &lw.attn.wkv);
+            push_f32(
+                &mut entries,
+                format!("{p}.attn.kv_norm.weight"),
+                &lw.attn.kv_norm,
+            );
+            push_lin(&mut entries, &format!("{p}.attn.wo_a"), &lw.attn.wo_a);
+            push_lin(&mut entries, &format!("{p}.attn.wo_b"), &lw.attn.wo_b);
+            if let Some(ref comp) = lw.attn.compressor {
+                let cp = format!("{p}.attn.compressor");
+                push_lin(&mut entries, &format!("{cp}.wkv"), &comp.wkv);
+                push_f32(&mut entries, format!("{cp}.norm.weight"), &comp.norm);
+                if let Some(ref wg) = comp.wgate {
+                    push_lin(&mut entries, &format!("{cp}.wgate"), wg);
+                }
+            }
+            if let Some(ref ix) = lw.attn.indexer {
+                let ip = format!("{p}.attn.indexer");
+                push_lin(&mut entries, &format!("{ip}.wq_b"), &ix.wq_b);
+                push_lin(
+                    &mut entries,
+                    &format!("{ip}.weights_proj"),
+                    &ix.weights_proj,
+                );
+                if let Some(ref wk) = ix.wk {
+                    push_lin(&mut entries, &format!("{ip}.wk"), wk);
+                }
+                if let Some(ref kn) = ix.k_norm {
+                    push_f32(&mut entries, format!("{ip}.k_norm.weight"), kn);
+                }
+            }
+            push_lin(&mut entries, &format!("{p}.ffn.gate"), &lw.ffn.gate_weight);
+            push_f32(
+                &mut entries,
+                format!("{p}.ffn.gate.bias"),
+                &lw.ffn.gate_bias,
+            );
+            push_lin(
+                &mut entries,
+                &format!("{p}.ffn.shared_experts.w1"),
+                &lw.ffn.shared_w1,
+            );
+            push_lin(
+                &mut entries,
+                &format!("{p}.ffn.shared_experts.w2"),
+                &lw.ffn.shared_w2,
+            );
+            push_lin(
+                &mut entries,
+                &format!("{p}.ffn.shared_experts.w3"),
+                &lw.ffn.shared_w3,
+            );
+            push_experts_nvfp4(&mut entries, l, "w1", &lw.ffn.experts_w1);
+            push_experts_nvfp4(&mut entries, l, "w2", &lw.ffn.experts_w2);
+            push_experts_nvfp4(&mut entries, l, "w3", &lw.ffn.experts_w3);
+        }
+
+        // Write single safetensors shard + model.safetensors.index.json.
+        let mut header = serde_json::Map::new();
+        let mut offset = 0usize;
+        let mut weight_map = serde_json::Map::new();
+        for (name, dtype, shape, data) in &entries {
+            let end = offset + data.len();
+            header.insert(
+                name.clone(),
+                serde_json::json!({
+                    "dtype": dtype,
+                    "shape": shape,
+                    "data_offsets": [offset, end],
+                }),
+            );
+            weight_map.insert(
+                name.clone(),
+                serde_json::Value::String("model.safetensors".to_owned()),
+            );
+            offset = end;
+        }
+        let mut hbytes = serde_json::to_vec(&serde_json::Value::Object(header)).unwrap();
+        while !hbytes.len().is_multiple_of(8) {
+            hbytes.push(b' ');
+        }
+        let mut f = File::create(dir.join("model.safetensors")).unwrap();
+        f.write_all(&(hbytes.len() as u64).to_le_bytes()).unwrap();
+        f.write_all(&hbytes).unwrap();
+        for (_, _, _, data) in &entries {
+            f.write_all(data).unwrap();
+        }
+        let idx = serde_json::json!({
+            "metadata": { "total_size": offset },
+            "weight_map": weight_map,
+        });
+        fs::write(
+            dir.join("model.safetensors.index.json"),
+            serde_json::to_string_pretty(&idx).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn multi_recipe_streaming_with_ldlq_reduces_kl_on_synthetic_4layer() {
+        use crate::dsv41_pack::{Dsv41PackOptions, pack_dsv41_checkpoint};
+
+        let mut cfg = synthetic_4layer_256_config();
+        cfg.engram_layer_ids.clear();
+        let mut model = Dsv41ModelWeights::new_synthetic(&cfg, 0x41_1d19);
+        // Inject realistic channel outliers into `ffn_norm` across all 4 layers so activations
+        // have strong anisotropic structure (matching real LLM residual streams!).
+        for lw in &mut model.layers {
+            for (c, w) in lw.ffn_norm.iter_mut().enumerate() {
+                if c.is_multiple_of(16) {
+                    *w *= 12.0;
+                }
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        write_synthetic_4layer_nvfp4_dir(&model, tmp.path());
+
+        let tokens: Vec<u32> = vec![0, 5, 11, 23, 7, 19, 31, 4, 15, 28, 9, 42, 3, 17, 6, 12];
+        let recipes: Vec<Option<Dsv41EvalQuantOverride>> = [
+            "raw",
+            "spark-2x-2.4bpw-asym",
+            "spark-2x-2.4bpw-asym+ldlq",
+            "spark-2x-3bpw",
+            "spark-2x-3bpw+ldlq",
+        ]
+        .iter()
+        .map(|s| Dsv41EvalQuantOverride::parse(s).unwrap())
+        .collect();
+
+        // 1. Disk-backed `eval_dsv41_multi_recipe_streaming` (auto-selects CUDA GPU on Linux, CPU on macOS).
+        let mut mcfg = Dsv41MultiRecipeEvalConfig::new(tmp.path(), recipes.clone());
+        mcfg.verbose = false;
+        mcfg.ldlq = Dsv41LdlqConfig {
+            enabled: false, // explicit `+ldlq` recipes use Hybrid LDLQ while plain recipes stay plain!
+            damp: 0.20,
+            cal_tokens: 64,
+            min_expert_tokens: 4,
+        };
+        let reps = eval_dsv41_multi_recipe_streaming(&mcfg, &tokens).unwrap();
+        let table = format_multi_recipe_table(&reps);
+        eprintln!("\n[multi-recipe streaming plain vs +ldlq]\n{table}");
+        assert_eq!(reps.len(), 5);
+        assert_eq!(reps[1].label, "spark-2x-2.4bpw-asym");
+        assert_eq!(reps[2].label, "spark-2x-2.4bpw-asym+ldlq");
+        assert_eq!(reps[3].label, "spark-2x-3bpw");
+        assert_eq!(reps[4].label, "spark-2x-3bpw+ldlq");
+
+        let kl_24_plain = reps[1].mean_kl.unwrap();
+        let kl_24_ldlq = reps[2].mean_kl.unwrap();
+        let kl_30_plain = reps[3].mean_kl.unwrap();
+        let kl_30_ldlq = reps[4].mean_kl.unwrap();
+        eprintln!(
+            "[ldlq 4-layer KL] 2.4bpw-asym: {kl_24_plain:.6} -> {kl_24_ldlq:.6} ({:+.1}%); 3bpw: {kl_30_plain:.6} -> {kl_30_ldlq:.6} ({:+.1}%)",
+            100.0 * (kl_24_ldlq - kl_24_plain) / kl_24_plain.max(1e-12),
+            100.0 * (kl_30_ldlq - kl_30_plain) / kl_30_plain.max(1e-12),
+        );
+        assert!(
+            kl_24_ldlq < kl_24_plain,
+            "expected Hybrid LDLQ to reduce KL for spark-2x-2.4bpw-asym ({kl_24_ldlq:.6} vs {kl_24_plain:.6})"
+        );
+        assert!(
+            kl_30_ldlq < kl_30_plain,
+            "expected Hybrid LDLQ to reduce KL for spark-2x-3bpw ({kl_30_ldlq:.6} vs {kl_30_plain:.6})"
+        );
+
+        // 2. Global `--ldlq` flag on `eval_dsv41_multi_recipe_streaming` applies LDLQ to all quantized recipes.
+        let mut global_cfg = Dsv41MultiRecipeEvalConfig::new(
+            tmp.path(),
+            vec![
+                None,
+                Dsv41EvalQuantOverride::parse("spark-2x-2.4bpw-asym").unwrap(),
+            ],
+        );
+        global_cfg.verbose = false;
+        global_cfg.ldlq = Dsv41LdlqConfig {
+            enabled: true,
+            damp: 0.20,
+            cal_tokens: 64,
+            min_expert_tokens: 4,
+        };
+        let global_reps = eval_dsv41_multi_recipe_streaming(&global_cfg, &tokens).unwrap();
+        assert_eq!(global_reps[1].label, "spark-2x-2.4bpw-asym+ldlq");
+        assert!(
+            (global_reps[1].mean_kl.unwrap() - kl_24_ldlq).abs() < 1e-6,
+            "global --ldlq KL ({}) should match explicit +ldlq KL ({kl_24_ldlq})",
+            global_reps[1].mean_kl.unwrap()
+        );
+
+        // 3. End-to-end `pack_dsv41_checkpoint` with `Spark2x24BpwAsym` + `--ldlq`.
+        let packed_tmp = tempfile::tempdir().unwrap();
+        let pack_opts = Dsv41PackOptions::full(Dsv41PackRecipe::Spark2x24BpwAsym)
+            .with_ldlq(Dsv41LdlqConfig::enabled(0.20, 16))
+            .with_ldlq_tokens(tokens.clone());
+        let pack_sum = pack_dsv41_checkpoint(tmp.path(), packed_tmp.path(), &pack_opts).unwrap();
+        assert_eq!(pack_sum.recipe, Dsv41PackRecipe::Spark2x24BpwAsym);
+        let manifest = Dsv41QuantManifest::load(packed_tmp.path()).unwrap();
+        assert_eq!(manifest.recipe, Dsv41PackRecipe::Spark2x24BpwAsym);
+        assert_eq!(manifest.layers[&0].w1, MoeMatrixFormat::AbsVq8d256);
+        assert_eq!(manifest.layers[&0].w3, MoeMatrixFormat::AbsVq8d256);
+        assert_eq!(manifest.layers[&0].w2, MoeMatrixFormat::AbsVq4d256);
     }
 }

@@ -1,0 +1,2875 @@
+//! Hybrid Hessian LDLQ (`0.00 bpw` extra, 100% drop-in compatible with `AbsVQ`) for
+//! DeepSeek-V4.1 routed MoE experts (`W1/W3` Full-Dim Shared-H LDLQ + `W2` Block-256 Per-Expert
+//! LDLQ with pooled fallback for `< 8`-token experts).
+//!
+//! # Algorithm
+//!
+//! 1. **`W1` & `W3` (`in_dim = 5120`, shared across all 384 experts)**:
+//!    - Collect empirical second-moment matrix `H_ffn = (X_ffn^T X_ffn) / N` in `f64` from
+//!      calibration activations (`T = 512..1024`).
+//!    - Rotate into the block-256 Walsh-Hadamard domain: `H_rot = H_256 H_ffn H_256^T`.
+//!    - Apply relative diagonal damping `lambda * mean(diag(H_rot))` (default `lambda = 0.20`) and
+//!      compute ONE lower-triangular `f64` Cholesky `H_rot = L L^T` per layer (reused for both
+//!      `W1` and `W3` and across every recipe in a multi-recipe sweep).
+//!    - Quantize right-to-left across 256-col chunks (`ch = n_chunks - 1 .. 0`):
+//!      subtract cross-chunk residual `W_tilde_ch = W_orig_ch - r_cross_ch @ L_{ch,ch}^{-1}`,
+//!      run intra-chunk Block-4 (`AbsVq4d256`) or Block-8 (`AbsVq4096` / `AbsVq8d256` /
+//!      `AbsVq8d16`) LDLQ with `L_{ch,ch}` (`GRID=9` + exact `H`-optimal `f16` scale), compute
+//!      residual `E_orig_ch = Q_ch - W_orig_ch`, and update remaining chunks `0..ch*256` via
+//!      cache-tiled GEMM `r_cross[:, 0..ch*256] += E_orig_ch @ L[ch*256..(ch+1)*256, 0..ch*256]`.
+//!
+//! 2. **`W2` (`in_dim = 2304`, `9` chunks of `256`, expert-specific SwiGLU activations)**:
+//!    - Route calibration tokens through the layer gate and compute exact routed SwiGLU
+//!      activations `act = silu(W1[e] x) * (W3[e] x) * route_w` per expert `e`.
+//!    - Accumulate per-expert block-diagonal `n_chunks x [256, 256]` Hessians `H_w2[e][c]` AND a
+//!      global pooled `pooled_h_w2[c]` across all routed token-expert pairs.
+//!    - Experts with `< min_expert_tokens` (default `8`) cleanly fall back to `pooled_h_w2` so
+//!      zero experts ever have singular or under-determined Hessians.
+//!    - Rotate each `256x256` block by `H_256`, damp by `lambda * mean(diag)`, compute `n_chunks`
+//!      tiny `256x256` Cholesky factors per qualified expert (plus one shared pooled factor set),
+//!      and run intra-chunk right-to-left LDLQ across the `64` (4D) or `32` (8D) sub-vectors.
+
+use std::sync::OnceLock;
+
+use anyhow::{Result, bail, ensure};
+use half::f16;
+
+use crate::{
+    absvq::{
+        ABSVQ_4D256_CB, ABSVQ_8D16_CB, ABSVQ_8D256_CB, ABSVQ_4096_CB, ABSVQ_SCALE_GRID9,
+        MoeMatrixFormat, dequant_mxfp4_row, dequant_nvfp4_row, fwht_256_inplace,
+    },
+    dsv41::{
+        Dsv41Config, Dsv41ScoringFunc,
+        cpu::sigmoid_f32,
+        weights::{Dsv41ExpertWeight, Dsv41LayerWeights},
+    },
+    nvfp4_host::bf16_bits_to_f32,
+};
+
+/// Default relative diagonal damping `lambda` for Hybrid Hessian LDLQ (`0.20`).
+pub const DEFAULT_LDLQ_DAMP: f32 = 0.20;
+
+/// Default calibration token count for Hybrid Hessian LDLQ (`512`).
+pub const DEFAULT_LDLQ_CAL_TOKENS: usize = 512;
+
+/// Minimum routed calibration tokens required for an expert to use its own per-expert `H_w2`
+/// instead of cleanly falling back to the layer's pooled `H_w2` (`8`).
+pub const DEFAULT_MIN_EXPERT_TOKENS: usize = 8;
+
+/// Diverse multi-domain calibration corpus (~1,150+ tokens across BPE tokenizers) spanning
+/// systems engineering prose, Rust & Python code, JSON tool schemas, mathematics/physics,
+/// and general out-of-domain narrative/science text so Hybrid LDLQ Hessians generalize cleanly
+/// to strict OOD prompts without overfitting.
+pub const DEFAULT_LDLQ_CALIBRATION_CORPUS: &str = r#"# Multi-Domain Calibration Corpus for Hessian LDLQ
+
+In modern Mixture-of-Experts (MoE) language models, decoding latency is fundamentally bounded by
+memory bandwidth rather than peak arithmetic throughput. When routing 6 out of 384 experts per
+token, the down-projection matrix W2 carries higher quantization sensitivity than W1 or W3 because
+SwiGLU multiplicative gating amplifies small perturbations right before accumulation into the
+hyper-connected residual stream.
+
+```rust
+pub fn kl_divergence_exact(ref_logits: &[f32], quant_logits: &[f32]) -> f64 {
+    assert_eq!(ref_logits.len(), quant_logits.len());
+    let log_z = |xs: &[f32]| -> f64 {
+        let m = xs.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+        m + xs.iter().map(|&v| ((v as f64) - m).exp()).sum::<f64>().ln()
+    };
+    let (lz_p, lz_q) = (log_z(ref_logits), log_z(quant_logits));
+    ref_logits
+        .iter()
+        .zip(quant_logits)
+        .map(|(&p, &q)| {
+            let lp = (p as f64) - lz_p;
+            let lq = (q as f64) - lz_q;
+            lp.exp() * (lp - lq)
+        })
+        .sum::<f64>()
+        .max(0.0)
+}
+```
+
+Tool call example:
+```json
+{
+  "id": "call_01HZX9K2",
+  "type": "function",
+  "function": {
+    "name": "benchmark_quant_recipe",
+    "arguments": {
+      "recipe": "spark-2x-2.4bpw-asym",
+      "ldlq": true,
+      "ldlq_damp": 0.20,
+      "stage_cut": [20, 40],
+      "max_kl_budget": 0.035
+    }
+  }
+}
+```
+
+Mathematics & Physics Derivation:
+Consider the Gaussian integral I = integral_{-inf}^{inf} exp(-alpha * x^2) dx = sqrt(pi / alpha)
+for alpha > 0. Differentiating with respect to alpha gives the second moment E[X^2] = 1/(2*alpha).
+For an orthogonal Walsh-Hadamard transform H_n satisfying H_n^T H_n = I_n, rotating a heavy-tailed
+weight vector w -> u = H_n w preserves the Euclidean norm ||u||_2 = ||w||_2 while concentrating
+coordinates toward an isotropic Gaussian distribution N(0, sigma^2 I_n), reducing vector-quantizer
+distortion D = (1/n) E[||u - Q(u)||_2^2] by more than 2.4 dB at 3 bits per weight.
+
+## Numerical Linear Algebra & Cholesky Error Feedback
+
+Given a positive-definite Hessian proxy H = (1/N) X^T X + lambda * (tr(H)/d) I, let H = L L^T be
+its lower-triangular Cholesky factorization. Minimizing the expected squared output perturbation
+E[||(Q - W) x||_2^2] = tr((Q - W) H (Q - W)^T) = ||(Q - W) L||_F^2 can be decomposed right-to-left
+across columns or blocks. Because column j of (Q - W) L depends only on entries i >= j, quantizing
+block b and immediately feeding back its residual into earlier columns 0..b cancels low-frequency
+correlated errors that otherwise compound across active activation directions.
+
+```python
+import math
+from dataclasses import dataclass
+
+@dataclass
+class ScheduleState:
+    step: int
+    tokens_per_sec: float
+    kv_utilization: float
+    pending_requests: list[str]
+
+def adaptive_batch_limit(state: ScheduleState, vram_gb: float = 32.0) -> int:
+    headroom = max(0.05, 1.0 - state.kv_utilization)
+    budget = int(math.floor((vram_gb * headroom) / 0.42))
+    return max(1, min(budget, max(1, len(state.pending_requests))))
+```
+
+## Natural Science, History & Everyday Narrative (OOD Mix)
+
+Marine biologists studying deep-sea hydrothermal vents along the East Pacific Rise observed that
+chemosynthetic tubeworms thrive without sunlight by hosting sulfur-oxidizing bacteria inside a
+specialized organ called the trophosome. Water emerging from mineral chimneys can exceed 350
+degrees Celsius, yet the surrounding abyssal ocean remains near 2 degrees Celsius, creating a sharp
+thermal gradient within a few centimeters.
+
+In the fifteenth century, Venetian glassmakers on the island of Murano refined cristallo, a clear
+soda-lime glass decolorized with manganese dioxide. By controlling furnace temperatures and raw
+quartz purity, workshops produced mirrors, lenses, and goblets exported across Europe and the
+Mediterranean basin.
+
+User: Can you summarize why a sourdough starter sometimes slows down in winter and how to recover it?
+Assistant: Cooler kitchen temperatures slow both wild yeast fermentation and lactic acid bacteria
+metabolism. Move the jar to a steady 24-26 C spot, feed it a 1:2:2 ratio with unbleached bread
+flour and 20% whole-rye flour using lukewarm water, and wait for consistent doubling over two
+consecutive refresh cycles before baking.
+
+```json
+{
+  "cluster": "dual-dgx-spark-gb10",
+  "interconnect": "200GbE-RoCEv2",
+  "pipeline_stages": [
+    {"stage": 0, "layers": [0, 20], "resident_gib": 85.4},
+    {"stage": 1, "layers": [20, 40], "resident_gib": 82.4}
+  ],
+  "engram_offload": {"enabled": true, "cache_mib": 256, "compressed_vocab": 99092}
+}
+```
+"#;
+
+/// Configuration controlling Hybrid Hessian LDLQ during packing or streaming evaluation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Dsv41LdlqConfig {
+    /// Whether Hybrid Hessian LDLQ is enabled (default `false` for backward compatibility).
+    pub enabled: bool,
+    /// Relative diagonal damping `lambda * mean(diag(H))` (default `0.20`).
+    pub damp: f32,
+    /// Maximum calibration tokens used to accumulate layer Hessians (default `512`).
+    pub cal_tokens: usize,
+    /// Minimum routed calibration tokens for an expert to use its own `H_w2` rather than falling
+    /// back to the layer's pooled `H_w2` (default `8`).
+    pub min_expert_tokens: usize,
+}
+
+impl Default for Dsv41LdlqConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            damp: DEFAULT_LDLQ_DAMP,
+            cal_tokens: DEFAULT_LDLQ_CAL_TOKENS,
+            min_expert_tokens: DEFAULT_MIN_EXPERT_TOKENS,
+        }
+    }
+}
+
+impl Dsv41LdlqConfig {
+    /// Creates an enabled Hybrid LDLQ config with the given damping and calibration token count.
+    #[must_use]
+    pub const fn enabled(damp: f32, cal_tokens: usize) -> Self {
+        Self {
+            enabled: true,
+            damp,
+            cal_tokens,
+            min_expert_tokens: DEFAULT_MIN_EXPERT_TOKENS,
+        }
+    }
+}
+
+/// Which expert projection is being quantized (selects Full-Dim shared `H_ffn` vs Block-256
+/// per-expert `H_w2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LdlqExpertProj {
+    /// Gate projection `W1` (`in_dim = hidden_size`, shared `H_ffn`).
+    W1,
+    /// Up projection `W3` (`in_dim = hidden_size`, shared `H_ffn`).
+    W3,
+    /// Down projection `W2` (`in_dim = moe_intermediate_size`, per-expert Block-256 `H_w2`).
+    W2,
+}
+
+// ---------------------------------------------------------------------------
+// Pre-transposed SoA Codebooks (SIMD-vectorized nearest-prototype search)
+// ---------------------------------------------------------------------------
+
+struct AbsVq4dSoa {
+    c0: [f32; 256],
+    c1: [f32; 256],
+    c2: [f32; 256],
+    c3: [f32; 256],
+    hn2: [f32; 256],
+}
+
+impl AbsVq4dSoa {
+    fn get() -> &'static Self {
+        static CB: OnceLock<AbsVq4dSoa> = OnceLock::new();
+        CB.get_or_init(|| {
+            let mut c0 = [0.0f32; 256];
+            let mut c1 = [0.0f32; 256];
+            let mut c2 = [0.0f32; 256];
+            let mut c3 = [0.0f32; 256];
+            let mut hn2 = [0.0f32; 256];
+            for k in 0..256 {
+                let v0 = f32::from(ABSVQ_4D256_CB[k * 4]) * (1.0 / 64.0);
+                let v1 = f32::from(ABSVQ_4D256_CB[k * 4 + 1]) * (1.0 / 64.0);
+                let v2 = f32::from(ABSVQ_4D256_CB[k * 4 + 2]) * (1.0 / 64.0);
+                let v3 = f32::from(ABSVQ_4D256_CB[k * 4 + 3]) * (1.0 / 64.0);
+                c0[k] = v0;
+                c1[k] = v1;
+                c2[k] = v2;
+                c3[k] = v3;
+                hn2[k] = 0.5 * (v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3);
+            }
+            Self {
+                c0,
+                c1,
+                c2,
+                c3,
+                hn2,
+            }
+        })
+    }
+
+    #[inline]
+    fn nearest(&self, u: &[f32; 4]) -> usize {
+        let (u0, u1, u2, u3) = (u[0], u[1], u[2], u[3]);
+        let mut scores = [0.0f32; 256];
+        for k in 0..256 {
+            scores[k] = u0.mul_add(
+                self.c0[k],
+                u1.mul_add(
+                    self.c1[k],
+                    u2.mul_add(self.c2[k], u3.mul_add(self.c3[k], -self.hn2[k])),
+                ),
+            );
+        }
+        let mut best_score = f32::NEG_INFINITY;
+        let mut best_idx = 0usize;
+        for (k, &sc) in scores.iter().enumerate() {
+            if sc > best_score {
+                best_score = sc;
+                best_idx = k;
+            }
+        }
+        best_idx
+    }
+}
+
+struct AbsVq8dSoa {
+    k: usize,
+    c: [Vec<f32>; 8],
+    hn2: Vec<f32>,
+}
+
+impl AbsVq8dSoa {
+    fn from_u8_bytes(bytes: &[u8]) -> Self {
+        assert_eq!(bytes.len() % 8, 0);
+        let k = bytes.len() / 8;
+        let mut c: [Vec<f32>; 8] = std::array::from_fn(|_| vec![0.0f32; k]);
+        let mut hn2 = vec![0.0f32; k];
+        for i in 0..k {
+            let mut n2 = 0.0f32;
+            for j in 0..8 {
+                let v = f32::from(bytes[i * 8 + j]) * (1.0 / 64.0);
+                c[j][i] = v;
+                n2 += v * v;
+            }
+            hn2[i] = 0.5 * n2;
+        }
+        Self { k, c, hn2 }
+    }
+
+    fn get_16() -> &'static Self {
+        static CB: OnceLock<AbsVq8dSoa> = OnceLock::new();
+        CB.get_or_init(|| Self::from_u8_bytes(ABSVQ_8D16_CB))
+    }
+
+    fn get_256() -> &'static Self {
+        static CB: OnceLock<AbsVq8dSoa> = OnceLock::new();
+        CB.get_or_init(|| Self::from_u8_bytes(ABSVQ_8D256_CB))
+    }
+
+    fn get_4096() -> &'static Self {
+        static CB: OnceLock<AbsVq8dSoa> = OnceLock::new();
+        CB.get_or_init(|| Self::from_u8_bytes(ABSVQ_4096_CB))
+    }
+
+    #[inline]
+    fn nearest(&self, u: &[f32; 8]) -> usize {
+        let (u0, u1, u2, u3, u4, u5, u6, u7) = (u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7]);
+        let c0 = self.c[0].as_slice();
+        let c1 = self.c[1].as_slice();
+        let c2 = self.c[2].as_slice();
+        let c3 = self.c[3].as_slice();
+        let c4 = self.c[4].as_slice();
+        let c5 = self.c[5].as_slice();
+        let c6 = self.c[6].as_slice();
+        let c7 = self.c[7].as_slice();
+        let hn2 = self.hn2.as_slice();
+
+        let mut best_score = f32::NEG_INFINITY;
+        let mut best_idx = 0usize;
+        // Process in 64-wide tiles so the inner FMA loop auto-vectorizes cleanly with zero heap alloc.
+        let mut base = 0usize;
+        let mut tile = [0.0f32; 64];
+        while base + 64 <= self.k {
+            for (t, slot) in tile.iter_mut().enumerate() {
+                let idx = base + t;
+                let d0 = u0.mul_add(c0[idx], u1 * c1[idx]);
+                let d1 = u2.mul_add(c2[idx], u3 * c3[idx]);
+                let d2 = u4.mul_add(c4[idx], u5 * c5[idx]);
+                let d3 = u6.mul_add(c6[idx], u7 * c7[idx]);
+                *slot = (d0 + d1) + (d2 + d3) - hn2[idx];
+            }
+            for (t, &sc) in tile.iter().enumerate() {
+                if sc > best_score {
+                    best_score = sc;
+                    best_idx = base + t;
+                }
+            }
+            base += 64;
+        }
+        for idx in base..self.k {
+            let d0 = u0.mul_add(c0[idx], u1 * c1[idx]);
+            let d1 = u2.mul_add(c2[idx], u3 * c3[idx]);
+            let d2 = u4.mul_add(c4[idx], u5 * c5[idx]);
+            let d3 = u6.mul_add(c6[idx], u7 * c7[idx]);
+            let sc = (d0 + d1) + (d2 + d3) - hn2[idx];
+            if sc > best_score {
+                best_score = sc;
+                best_idx = idx;
+            }
+        }
+        best_idx
+    }
+
+    #[inline]
+    fn proto(&self, idx: usize) -> [f32; 8] {
+        [
+            self.c[0][idx],
+            self.c[1][idx],
+            self.c[2][idx],
+            self.c[3][idx],
+            self.c[4][idx],
+            self.c[5][idx],
+            self.c[6][idx],
+            self.c[7][idx],
+        ]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Double-Precision FWHT-256 & Hessian / Cholesky Builders
+// ---------------------------------------------------------------------------
+
+/// In-place normalized 256-point Fast Walsh-Hadamard Transform in `f64`
+/// (`H_256 = H_256^T = H_256^{-1}`).
+#[inline]
+fn fwht_256_inplace_f64(vec: &mut [f64; 256]) {
+    let mut stride = 1usize;
+    while stride < 256 {
+        let mut base = 0usize;
+        while base < 256 {
+            for idx in base..base + stride {
+                let lo = vec[idx];
+                let hi = vec[idx + stride];
+                vec[idx] = lo + hi;
+                vec[idx + stride] = lo - hi;
+            }
+            base += 2 * stride;
+        }
+        stride <<= 1;
+    }
+    for elem in vec.iter_mut() {
+        *elem *= 0.0625;
+    }
+}
+
+/// Computes the symmetric empirical Hessian `H = (X^T X) / seq_len` (`[dim, dim]` in `f64`)
+/// using cache-tiled parallel outer products. Falls back to the identity matrix when `seq_len == 0`.
+#[must_use]
+pub fn collect_h_ffn_f64(x_ffn: &[f32], seq_len: usize, dim: usize) -> Vec<f64> {
+    const TILE: usize = 64;
+    assert_eq!(x_ffn.len(), seq_len * dim);
+    let mut h = vec![0.0f64; dim * dim];
+    if seq_len == 0 {
+        for i in 0..dim {
+            h[i * dim + i] = 1.0;
+        }
+        return h;
+    }
+
+    let n_tiles = dim.div_ceil(TILE);
+    let mut tile_pairs: Vec<(usize, usize)> = Vec::with_capacity(n_tiles * (n_tiles + 1) / 2);
+    for ti in 0..n_tiles {
+        for tj in 0..=ti {
+            tile_pairs.push((ti, tj));
+        }
+    }
+
+    let n_threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(tile_pairs.len().max(1));
+    let pairs_per_thread = tile_pairs.len().div_ceil(n_threads);
+    #[expect(clippy::cast_precision_loss, reason = "seq_len fits cleanly in f64")]
+    let inv_n = 1.0 / (seq_len as f64);
+
+    let mut tile_results: Vec<Vec<(usize, usize, Vec<f64>)>> = vec![Vec::new(); n_threads];
+
+    std::thread::scope(|scope| {
+        let mut pair_offset = 0usize;
+        for out_vec in &mut tile_results {
+            if pair_offset >= tile_pairs.len() {
+                break;
+            }
+            let take = pairs_per_thread.min(tile_pairs.len() - pair_offset);
+            let slice = &tile_pairs[pair_offset..pair_offset + take];
+            pair_offset += take;
+            scope.spawn(move || {
+                for &(ti, tj) in slice {
+                    let i0 = ti * TILE;
+                    let i1 = (i0 + TILE).min(dim);
+                    let j0 = tj * TILE;
+                    let j1 = (j0 + TILE).min(dim);
+                    let rows = i1 - i0;
+                    let cols = j1 - j0;
+                    let mut acc = vec![0.0f64; rows * cols];
+                    for t in 0..seq_len {
+                        let base = t * dim;
+                        let xi = &x_ffn[base + i0..base + i1];
+                        let xj = &x_ffn[base + j0..base + j1];
+                        for li in 0..rows {
+                            let vi = f64::from(xi[li]);
+                            let acc_row = &mut acc[li * cols..(li + 1) * cols];
+                            for lj in 0..cols {
+                                acc_row[lj] += vi * f64::from(xj[lj]);
+                            }
+                        }
+                    }
+                    for v in &mut acc {
+                        *v *= inv_n;
+                    }
+                    out_vec.push((ti, tj, acc));
+                }
+            });
+        }
+    });
+
+    for batch in tile_results {
+        for (ti, tj, acc) in batch {
+            let i0 = ti * TILE;
+            let i1 = (i0 + TILE).min(dim);
+            let j0 = tj * TILE;
+            let j1 = (j0 + TILE).min(dim);
+            let rows = i1 - i0;
+            let cols = j1 - j0;
+            for li in 0..rows {
+                let gi = i0 + li;
+                for lj in 0..cols {
+                    let gj = j0 + lj;
+                    let val = acc[li * cols + lj];
+                    h[gi * dim + gj] = val;
+                    h[gj * dim + gi] = val;
+                }
+            }
+        }
+    }
+    h
+}
+
+/// Inverts a lower-triangular `n x n` matrix stored row-major inside `l_src` (stride `l_stride`,
+/// starting at `(row0, col0)`), returning the lower-triangular inverse as `f32` (`n * n`).
+fn invert_lower_tri_block_f64_to_f32(
+    l_src: &[f64],
+    l_stride: usize,
+    row0: usize,
+    col0: usize,
+    n: usize,
+) -> Vec<f32> {
+    let mut inv = vec![0.0f64; n * n];
+    for i in 0..n {
+        let diag = l_src[(row0 + i) * l_stride + (col0 + i)];
+        let inv_diag = if diag.abs() > 1e-18 { 1.0 / diag } else { 0.0 };
+        inv[i * n + i] = inv_diag;
+        for j in 0..i {
+            let mut s = 0.0f64;
+            for k in j..i {
+                s += l_src[(row0 + i) * l_stride + (col0 + k)] * inv[k * n + j];
+            }
+            inv[i * n + j] = -s * inv_diag;
+        }
+    }
+    #[expect(clippy::cast_possible_truncation, reason = "inverse factor fits f32")]
+    inv.into_iter().map(|v| v as f32).collect()
+}
+
+/// Extracts `256 / blk_sz` small lower-triangular diagonal block inverses (`blk_sz in {4, 8}`)
+/// from a `256 x 256` lower-triangular matrix in `f64`.
+fn extract_sub_inv_diag_256(
+    l_256: &[f64],
+    l_stride: usize,
+    base: usize,
+    blk_sz: usize,
+) -> Vec<f32> {
+    let n_blks = 256 / blk_sz;
+    let blk_elems = blk_sz * blk_sz;
+    let mut out = Vec::with_capacity(n_blks * blk_elems);
+    for b in 0..n_blks {
+        let off = base + b * blk_sz;
+        let inv = invert_lower_tri_block_f64_to_f32(l_256, l_stride, off, off, blk_sz);
+        out.extend_from_slice(&inv);
+    }
+    out
+}
+
+/// Precomputed Full-Dim (`dim x dim`, e.g. `5120 x 5120`) Cholesky LDLQ factors in the block-256
+/// Walsh-Hadamard domain, shared across all experts (`W1` and `W3`) and all recipes at one layer.
+#[derive(Debug, Clone)]
+pub struct FullDimLdlqFactors {
+    pub dim: usize,
+    pub n_chunks: usize,
+    pub damp: f32,
+    /// Per-chunk `256 x 256` lower-triangular diagonal block `L_{ch, ch}` (`f32`, row-major).
+    l_diag: Vec<Vec<f32>>,
+    /// Per-chunk `256 x 256` lower-triangular inverse `L_{ch, ch}^{-1}` (`f32`, row-major).
+    l_diag_inv: Vec<Vec<f32>>,
+    /// Per-chunk `64 x (4 x 4)` lower-triangular sub-block inverses for `AbsVq4d256`.
+    inv_diag_4: Vec<Vec<f32>>,
+    /// Per-chunk `32 x (8 x 8)` lower-triangular sub-block inverses for `AbsVq4096/8d256/8d16`.
+    inv_diag_8: Vec<Vec<f32>>,
+    /// Per-chunk off-diagonal block `L[ch*256..(ch+1)*256, 0..ch*256]` (`[256, ch*256]` row-major).
+    l_off: Vec<Vec<f32>>,
+}
+
+impl FullDimLdlqFactors {
+    /// Builds full `[dim, dim]` Hadamard-domain Cholesky factors from symmetric `h_orig` (`f64`)
+    /// with relative diagonal damping `damp * mean(diag(h_orig))`.
+    #[must_use]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "parallel block-256 FWHT rotation + parallel right-looking f64 Cholesky + compact factor extraction"
+    )]
+    pub fn from_hessian_f64(h_orig: &[f64], dim: usize, damp: f32) -> Self {
+        assert_eq!(h_orig.len(), dim * dim);
+        assert_eq!(dim % 256, 0);
+        let n_chunks = dim / 256;
+        let n_threads = std::thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .min(dim.max(1));
+
+        // 1. Row-wise block-256 FWHT (parallel across rows).
+        let mut tmp = vec![0.0f64; dim * dim];
+        {
+            let rows_per_t = dim.div_ceil(n_threads);
+            std::thread::scope(|scope| {
+                let mut rem = tmp.as_mut_slice();
+                let mut r0 = 0usize;
+                while r0 < dim {
+                    let take = rows_per_t.min(dim - r0);
+                    let (part, next) = rem.split_at_mut(take * dim);
+                    rem = next;
+                    let start = r0;
+                    r0 += take;
+                    scope.spawn(move || {
+                        let mut blk = [0.0f64; 256];
+                        for lr in 0..take {
+                            let gr = start + lr;
+                            for ch in 0..n_chunks {
+                                let off = ch * 256;
+                                blk.copy_from_slice(&h_orig[gr * dim + off..gr * dim + off + 256]);
+                                fwht_256_inplace_f64(&mut blk);
+                                part[lr * dim + off..lr * dim + off + 256].copy_from_slice(&blk);
+                            }
+                        }
+                    });
+                }
+            });
+        }
+
+        // 2. Column-wise block-256 FWHT (parallel across columns).
+        let mut h_rot = vec![0.0f64; dim * dim];
+        {
+            let cols_per_t = dim.div_ceil(n_threads);
+            // Store column results into transposed scratch or write directly by chunk-rows.
+            // Parallelize across chunk-rows -> each thread owns disjoint row bands [ch0..ch1]!
+            let ch_per_t = n_chunks.div_ceil(n_threads);
+            let tmp_ref = &tmp;
+            std::thread::scope(|scope| {
+                let mut rem = h_rot.as_mut_slice();
+                let mut ch0 = 0usize;
+                while ch0 < n_chunks {
+                    let take_ch = ch_per_t.min(n_chunks - ch0);
+                    let (part, next) = rem.split_at_mut(take_ch * 256 * dim);
+                    rem = next;
+                    let start_ch = ch0;
+                    ch0 += take_ch;
+                    let _ = cols_per_t;
+                    scope.spawn(move || {
+                        let mut col = [0.0f64; 256];
+                        for lch in 0..take_ch {
+                            let gch = start_ch + lch;
+                            let r_base = gch * 256;
+                            for c in 0..dim {
+                                for r in 0..256 {
+                                    col[r] = tmp_ref[(r_base + r) * dim + c];
+                                }
+                                fwht_256_inplace_f64(&mut col);
+                                for r in 0..256 {
+                                    part[(lch * 256 + r) * dim + c] = col[r];
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+        }
+        drop(tmp);
+
+        let mut trace = 0.0f64;
+        for r in 0..dim {
+            trace += h_orig[r * dim + r];
+        }
+        #[expect(clippy::cast_precision_loss, reason = "dim fits f64")]
+        let diag_add = f64::from(damp.max(1e-6)) * (trace / (dim as f64)).max(1e-8);
+
+        // 3. Symmetrize lower triangle + add relative diagonal damping, then parallel right-looking Cholesky.
+        let mut l_mat = vec![0.0f64; dim * dim];
+        for i in 0..dim {
+            for j in 0..=i {
+                let mut v = f64::midpoint(h_rot[i * dim + j], h_rot[j * dim + i]);
+                if i == j {
+                    v += diag_add;
+                }
+                l_mat[i * dim + j] = v;
+            }
+        }
+        drop(h_rot);
+
+        let mut col_k = vec![0.0f64; dim];
+        for k in 0..dim {
+            let diag = l_mat[k * dim + k].max(1e-18).sqrt();
+            l_mat[k * dim + k] = diag;
+            let inv_diag = 1.0 / diag;
+            let rem_rows = dim - (k + 1);
+            if rem_rows == 0 {
+                break;
+            }
+            for i_off in 0..rem_rows {
+                let v = l_mat[(k + 1 + i_off) * dim + k] * inv_diag;
+                l_mat[(k + 1 + i_off) * dim + k] = v;
+                col_k[i_off] = v;
+            }
+            if rem_rows >= 256 && n_threads > 1 {
+                let chunk = rem_rows.div_ceil(n_threads);
+                let l_rest = &mut l_mat[(k + 1) * dim..];
+                let col_slice = &col_k[..rem_rows];
+                std::thread::scope(|scope| {
+                    let mut slice = l_rest;
+                    let mut r0 = 0usize;
+                    while r0 < rem_rows {
+                        let take = chunk.min(rem_rows - r0);
+                        let (part, next) = slice.split_at_mut(take * dim);
+                        slice = next;
+                        let start = r0;
+                        r0 += take;
+                        scope.spawn(move || {
+                            for lr in 0..take {
+                                let i_off = start + lr;
+                                let li = col_slice[i_off];
+                                let row_slice =
+                                    &mut part[lr * dim + (k + 1)..=lr * dim + k + 1 + i_off];
+                                for (dst, &lj) in row_slice.iter_mut().zip(&col_slice[..=i_off]) {
+                                    *dst -= li * lj;
+                                }
+                            }
+                        });
+                    }
+                });
+            } else {
+                let col_slice = &col_k[..rem_rows];
+                for i_off in 0..rem_rows {
+                    let li = col_slice[i_off];
+                    let row_start = (k + 1 + i_off) * dim + (k + 1);
+                    let row_slice = &mut l_mat[row_start..=row_start + i_off];
+                    for (dst, &lj) in row_slice.iter_mut().zip(&col_slice[..=i_off]) {
+                        *dst -= li * lj;
+                    }
+                }
+            }
+        }
+
+        // 4. Extract compact per-chunk diagonal blocks, their 256x256 inverses, 4x4/8x8 sub-inverses,
+        //    and off-diagonal L blocks.
+        let mut l_diag = Vec::with_capacity(n_chunks);
+        let mut l_diag_inv = Vec::with_capacity(n_chunks);
+        let mut inv_diag_4 = Vec::with_capacity(n_chunks);
+        let mut inv_diag_8 = Vec::with_capacity(n_chunks);
+        let mut l_off = Vec::with_capacity(n_chunks);
+
+        for ch in 0..n_chunks {
+            let b0 = ch * 256;
+            let mut diag_blk = vec![0.0f32; 256 * 256];
+            for r in 0..256 {
+                for c in 0..=r {
+                    #[expect(clippy::cast_possible_truncation, reason = "Cholesky factor fits f32")]
+                    {
+                        diag_blk[r * 256 + c] = l_mat[(b0 + r) * dim + (b0 + c)] as f32;
+                    }
+                }
+            }
+            let diag_inv = invert_lower_tri_block_f64_to_f32(&l_mat, dim, b0, b0, 256);
+            let inv4 = extract_sub_inv_diag_256(&l_mat, dim, b0, 4);
+            let inv8 = extract_sub_inv_diag_256(&l_mat, dim, b0, 8);
+            let off_blk = if b0 > 0 {
+                let mut off = vec![0.0f32; 256 * b0];
+                for r in 0..256 {
+                    let src_row = &l_mat[(b0 + r) * dim..(b0 + r) * dim + b0];
+                    let dst_row = &mut off[r * b0..(r + 1) * b0];
+                    for (dst, &src) in dst_row.iter_mut().zip(src_row) {
+                        #[expect(
+                            clippy::cast_possible_truncation,
+                            reason = "Cholesky factor fits f32"
+                        )]
+                        {
+                            *dst = src as f32;
+                        }
+                    }
+                }
+                off
+            } else {
+                Vec::new()
+            };
+
+            l_diag.push(diag_blk);
+            l_diag_inv.push(diag_inv);
+            inv_diag_4.push(inv4);
+            inv_diag_8.push(inv8);
+            l_off.push(off_blk);
+        }
+
+        Self {
+            dim,
+            n_chunks,
+            damp,
+            l_diag,
+            l_diag_inv,
+            inv_diag_4,
+            inv_diag_8,
+            l_off,
+        }
+    }
+
+    /// Builds an identity-Hessian factor (`H = I_dim`, useful for testing equivalence to unweighted
+    /// `AbsVQ`).
+    #[must_use]
+    pub fn identity(dim: usize, damp: f32) -> Self {
+        let mut h = vec![0.0f64; dim * dim];
+        for i in 0..dim {
+            h[i * dim + i] = 1.0;
+        }
+        Self::from_hessian_f64(&h, dim, damp)
+    }
+}
+
+/// Precomputed Block-256 (`n_chunks` independent `256 x 256` blocks) Cholesky LDLQ factors in the
+/// Walsh-Hadamard domain (used for per-expert `W2` and pooled fallback `W2`).
+#[derive(Debug, Clone)]
+pub struct Block256LdlqFactors {
+    pub dim: usize,
+    pub n_chunks: usize,
+    pub damp: f32,
+    l_diag: Vec<Vec<f32>>,
+    inv_diag_4: Vec<Vec<f32>>,
+    inv_diag_8: Vec<Vec<f32>>,
+}
+
+impl Block256LdlqFactors {
+    /// Builds `n_chunks` independent `256 x 256` Hadamard-domain Cholesky factors from
+    /// `h_blocks` (`n_chunks` slices of `[256 * 256]` symmetric `f64` Hessians).
+    #[must_use]
+    pub fn from_blocks_f64(h_blocks: &[Vec<f64>], damp: f32) -> Self {
+        let n_chunks = h_blocks.len();
+        let dim = n_chunks * 256;
+        let mut l_diag = Vec::with_capacity(n_chunks);
+        let mut inv_diag_4 = Vec::with_capacity(n_chunks);
+        let mut inv_diag_8 = Vec::with_capacity(n_chunks);
+
+        let mut tmp = vec![0.0f64; 256 * 256];
+        let mut h_rot = vec![0.0f64; 256 * 256];
+        let mut l_mat = vec![0.0f64; 256 * 256];
+
+        for h_blk in h_blocks {
+            assert_eq!(h_blk.len(), 256 * 256);
+
+            // Row FWHT
+            let mut row = [0.0f64; 256];
+            for r in 0..256 {
+                row.copy_from_slice(&h_blk[r * 256..(r + 1) * 256]);
+                fwht_256_inplace_f64(&mut row);
+                tmp[r * 256..(r + 1) * 256].copy_from_slice(&row);
+            }
+            // Col FWHT
+            let mut col = [0.0f64; 256];
+            for c in 0..256 {
+                for r in 0..256 {
+                    col[r] = tmp[r * 256 + c];
+                }
+                fwht_256_inplace_f64(&mut col);
+                for r in 0..256 {
+                    h_rot[r * 256 + c] = col[r];
+                }
+            }
+
+            let mut trace = 0.0f64;
+            for r in 0..256 {
+                trace += h_blk[r * 256 + r];
+            }
+            let diag_add = f64::from(damp.max(1e-6)) * (trace / 256.0).max(1e-8);
+
+            l_mat.fill(0.0);
+            for i in 0..256 {
+                let row_i = i * 256;
+                for j in 0..=i {
+                    let mut sum = f64::midpoint(h_rot[row_i + j], h_rot[j * 256 + i]);
+                    if i == j {
+                        sum += diag_add;
+                    }
+                    let row_j = j * 256;
+                    for k in 0..j {
+                        sum -= l_mat[row_i + k] * l_mat[row_j + k];
+                    }
+                    if i == j {
+                        l_mat[row_i + j] = sum.max(1e-18).sqrt();
+                    } else {
+                        l_mat[row_i + j] = sum / l_mat[row_j + j];
+                    }
+                }
+            }
+
+            #[expect(clippy::cast_possible_truncation, reason = "Cholesky factor fits f32")]
+            let l_f32: Vec<f32> = l_mat.iter().map(|&v| v as f32).collect();
+            let inv4 = extract_sub_inv_diag_256(&l_mat, 256, 0, 4);
+            let inv8 = extract_sub_inv_diag_256(&l_mat, 256, 0, 8);
+            l_diag.push(l_f32);
+            inv_diag_4.push(inv4);
+            inv_diag_8.push(inv8);
+        }
+
+        Self {
+            dim,
+            n_chunks,
+            damp,
+            l_diag,
+            inv_diag_4,
+            inv_diag_8,
+        }
+    }
+
+    /// Builds Block-256 factors from the diagonal `256 x 256` blocks of a full `[dim, dim]` Hessian.
+    #[must_use]
+    pub fn from_full_hessian_f64(h_full: &[f64], dim: usize, damp: f32) -> Self {
+        assert_eq!(h_full.len(), dim * dim);
+        assert_eq!(dim % 256, 0);
+        let n_chunks = dim / 256;
+        let mut blocks = Vec::with_capacity(n_chunks);
+        for ch in 0..n_chunks {
+            let b0 = ch * 256;
+            let mut blk = vec![0.0f64; 256 * 256];
+            for r in 0..256 {
+                blk[r * 256..(r + 1) * 256]
+                    .copy_from_slice(&h_full[(b0 + r) * dim + b0..(b0 + r) * dim + b0 + 256]);
+            }
+            blocks.push(blk);
+        }
+        Self::from_blocks_f64(&blocks, damp)
+    }
+
+    /// Builds identity Block-256 factors (`n_chunks` copies of `I_256`).
+    #[must_use]
+    pub fn identity(dim: usize, damp: f32) -> Self {
+        assert_eq!(dim % 256, 0);
+        let n_chunks = dim / 256;
+        let mut id = vec![0.0f64; 256 * 256];
+        for i in 0..256 {
+            id[i * 256 + i] = 1.0;
+        }
+        let blocks = vec![id; n_chunks];
+        Self::from_blocks_f64(&blocks, damp)
+    }
+}
+
+/// Complete Hybrid Hessian LDLQ factors for one DeepSeek-V4.1 decoder layer:
+/// - `w13`: ONE shared Full-Dim `[hidden, hidden]` Cholesky factor for `W1` & `W3`,
+/// - `w2_pooled`: ONE pooled Block-256 factor for fallback (`< min_expert_tokens` experts),
+/// - `w2_experts`: per-expert Block-256 factors (`None` => cleanly fall back to `w2_pooled`).
+#[derive(Debug, Clone)]
+pub struct LayerLdlqFactors {
+    pub w13: FullDimLdlqFactors,
+    pub w2_pooled: Block256LdlqFactors,
+    pub w2_experts: Vec<Option<Block256LdlqFactors>>,
+    /// Diagnostic count of experts with `>= min_expert_tokens` calibration tokens.
+    pub num_dedicated_w2_experts: usize,
+    /// Diagnostic count of experts falling back to pooled `H_w2`.
+    pub num_pooled_w2_experts: usize,
+}
+
+impl LayerLdlqFactors {
+    /// Returns the Block-256 factor for expert `e` (falling back to `&self.w2_pooled`).
+    #[inline]
+    #[must_use]
+    pub fn w2_factors_for_expert(&self, e: usize) -> &Block256LdlqFactors {
+        self.w2_experts
+            .get(e)
+            .and_then(Option::as_ref)
+            .unwrap_or(&self.w2_pooled)
+    }
+}
+
+#[inline]
+fn silu_f32(x: f32) -> f32 {
+    x / (1.0 + (-x).exp())
+}
+
+#[inline]
+fn softplus_f32(x: f32) -> f32 {
+    if x > 20.0 {
+        x
+    } else if x < -20.0 {
+        x.exp()
+    } else {
+        x.exp().ln_1p()
+    }
+}
+
+/// Dequantizes row `(expert_idx, r)` of `w` into `out` (`out.len() == w.in_dim()`).
+fn dequant_expert_weight_row(w: &Dsv41ExpertWeight, expert_idx: usize, r: usize, out: &mut [f32]) {
+    let in_dim = w.in_dim();
+    let out_dim = w.out_dim();
+    let gr = expert_idx * out_dim + r;
+    match w {
+        Dsv41ExpertWeight::Bf16 { data, .. } => {
+            let src = &data[gr * in_dim..(gr + 1) * in_dim];
+            for (d, &b) in out.iter_mut().zip(src) {
+                *d = bf16_bits_to_f32(b);
+            }
+        }
+        Dsv41ExpertWeight::Nvfp4 {
+            weight,
+            weight_scale,
+            weight_scale_2,
+            ..
+        } => {
+            let q_stride = in_dim / 2;
+            let s_stride = in_dim / 16;
+            dequant_nvfp4_row(
+                &weight[gr * q_stride..(gr + 1) * q_stride],
+                &weight_scale[gr * s_stride..(gr + 1) * s_stride],
+                weight_scale_2[expert_idx],
+                out,
+            );
+        }
+        Dsv41ExpertWeight::Mxfp4 { weight, scale, .. } => {
+            let q_stride = in_dim / 2;
+            let s_stride = in_dim / 32;
+            dequant_mxfp4_row(
+                &weight[gr * q_stride..(gr + 1) * q_stride],
+                &scale[gr * s_stride..(gr + 1) * s_stride],
+                out,
+            );
+        }
+        Dsv41ExpertWeight::AbsVq4d256 {
+            codes,
+            scales,
+            group_shift,
+            ..
+        } => {
+            let q_stride = (in_dim / 256) * 96;
+            let s_stride = in_dim >> *group_shift;
+            let s_f16: Vec<f16> = scales[gr * s_stride..(gr + 1) * s_stride]
+                .iter()
+                .map(|&b| f16::from_bits(b))
+                .collect();
+            let deq = crate::absvq::dequant_row_absvq4d256(
+                &codes[gr * q_stride..(gr + 1) * q_stride],
+                &s_f16,
+                ABSVQ_4D256_CB,
+                *group_shift,
+            );
+            out.copy_from_slice(&deq);
+        }
+        Dsv41ExpertWeight::AbsVq4096 {
+            codes,
+            scales,
+            group_shift,
+            ..
+        } => {
+            let q_stride = (in_dim / 256) * 80;
+            let s_stride = in_dim >> *group_shift;
+            let s_f16: Vec<f16> = scales[gr * s_stride..(gr + 1) * s_stride]
+                .iter()
+                .map(|&b| f16::from_bits(b))
+                .collect();
+            let deq = crate::absvq::dequant_row_absvq4096(
+                &codes[gr * q_stride..(gr + 1) * q_stride],
+                &s_f16,
+                ABSVQ_4096_CB,
+                *group_shift,
+            );
+            out.copy_from_slice(&deq);
+        }
+    }
+}
+
+/// Collects `H_ffn` (`[hidden, hidden]`) + per-expert block-256 `H_w2` (with pooled fallback when
+/// an expert receives `< min_expert_tokens` tokens) from layer calibration activations `x_ffn`
+/// (`[seq_len, hidden]`), and computes all Cholesky factors for the layer.
+///
+/// When `active_experts` is `Some(mask)`, per-expert `W2` Cholesky factors are only built for
+/// experts with `mask[e] == true` (while still pooling all routed activations for `w2_pooled`).
+#[must_use]
+#[expect(
+    clippy::too_many_lines,
+    reason = "collects shared H_ffn, routes tokens, computes exact SwiGLU per-expert block-256 H_w2 in parallel, and builds pooled + dedicated Cholesky factors"
+)]
+pub fn collect_layer_ldlq_factors(
+    cfg: &Dsv41Config,
+    lw: &Dsv41LayerWeights,
+    x_ffn: &[f32],
+    seq_len: usize,
+    damp: f32,
+    min_expert_tokens: usize,
+    active_experts: Option<&[bool]>,
+) -> LayerLdlqFactors {
+    type ExpertW2Accum = (usize, Vec<Vec<f64>>, Option<Block256LdlqFactors>);
+
+    let d = cfg.hidden_size;
+    let inter = lw.ffn.experts_w1.out_dim();
+    let n_exp = lw.ffn.experts_w1.num_experts();
+    let n_w2_chunks = inter / 256;
+    assert_eq!(x_ffn.len(), seq_len * d);
+    assert_eq!(d % 256, 0);
+    assert_eq!(inter % 256, 0);
+
+    // 1. Shared Full-Dim H_ffn + ONE Cholesky for W1/W3.
+    let h_ffn = collect_h_ffn_f64(x_ffn, seq_len, d);
+    let w13 = FullDimLdlqFactors::from_hessian_f64(&h_ffn, d, damp);
+    drop(h_ffn);
+
+    // 2. Route all `seq_len` calibration tokens through exact layer gate.
+    let (_, topk) = cfg.moe_counts_for_layer(lw.layer_id);
+    let top_n = topk.min(n_exp);
+    let inv_t = 1.0 / cfg.gate_temp.max(1e-6);
+    let mut routed_by_exp: Vec<Vec<(usize, f32)>> = vec![Vec::new(); n_exp];
+    let mut scores = vec![0.0f32; n_exp];
+
+    for t in 0..seq_len {
+        let xt = &x_ffn[t * d..(t + 1) * d];
+        lw.ffn.gate_weight.matvec(xt, &mut scores);
+        for s in &mut scores {
+            *s *= inv_t;
+        }
+        match cfg.scoring_func {
+            Dsv41ScoringFunc::SqrtSoftplus => {
+                for s in &mut scores {
+                    *s = softplus_f32(*s).sqrt();
+                }
+            }
+            Dsv41ScoringFunc::Sigmoid => {
+                for s in &mut scores {
+                    *s = sigmoid_f32(*s);
+                }
+            }
+            Dsv41ScoringFunc::Softmax => {
+                let max_s = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let mut sum = 0.0f32;
+                for s in &mut scores {
+                    *s = (*s - max_s).exp();
+                    sum += *s;
+                }
+                for s in &mut scores {
+                    *s /= sum;
+                }
+            }
+        }
+        let mut sel: Vec<(usize, f32)> = scores
+            .iter()
+            .zip(&lw.ffn.gate_bias)
+            .enumerate()
+            .map(|(i, (&s, &b))| (i, s + b))
+            .collect();
+        sel.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        let mut weights: Vec<f32> = sel[..top_n].iter().map(|&(e, _)| scores[e]).collect();
+        if cfg.norm_topk_prob && top_n > 1 {
+            let sum: f32 = weights.iter().sum();
+            let denom = sum + 1e-20;
+            for w in &mut weights {
+                *w /= denom;
+            }
+        }
+        for (idx, &(exp_id, _)) in sel[..top_n].iter().enumerate() {
+            routed_by_exp[exp_id].push((t, weights[idx] * cfg.routed_scaling_factor));
+        }
+    }
+
+    // 3. Parallel per-expert SwiGLU activation + Block-256 H_w2 accumulation.
+    //    Each row of W1[e] and W3[e] is dequantized ONCE across all tokens routed to expert `e`.
+    let non_empty_experts: Vec<usize> = (0..n_exp)
+        .filter(|&e| !routed_by_exp[e].is_empty())
+        .collect();
+    let n_threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(non_empty_experts.len().max(1));
+
+    // Each expert computes its unnormalized sum blocks (`n_w2_chunks x 256 x 256`), token count,
+    // and optional dedicated `Block256LdlqFactors` when `n_e >= min_expert_tokens` and active.
+    let mut per_exp_blocks: Vec<Option<Vec<Vec<f64>>>> = vec![None; n_exp];
+    let mut w2_experts: Vec<Option<Block256LdlqFactors>> = vec![None; n_exp];
+
+    let chunk_e = non_empty_experts.len().div_ceil(n_threads);
+    let mut thread_outputs: Vec<Vec<ExpertW2Accum>> = vec![Vec::new(); n_threads];
+
+    std::thread::scope(|scope| {
+        let mut off = 0usize;
+        for out_vec in &mut thread_outputs {
+            if off >= non_empty_experts.len() {
+                break;
+            }
+            let take = chunk_e.min(non_empty_experts.len() - off);
+            let exp_slice = &non_empty_experts[off..off + take];
+            off += take;
+            let routed_ref = &routed_by_exp;
+            let w1_ref = &lw.ffn.experts_w1;
+            let w3_ref = &lw.ffn.experts_w3;
+            let swiglu_limit = cfg.swiglu_limit;
+            scope.spawn(move || {
+                let mut row_w1 = vec![0.0f32; d];
+                let mut row_w3 = vec![0.0f32; d];
+                for &e in exp_slice {
+                    let toks = &routed_ref[e];
+                    let nt = toks.len();
+                    let mut acts = vec![0.0f32; nt * inter];
+
+                    // Single pass over `r in 0..inter`: dequant W1[e, r] and W3[e, r] ONCE for all `nt` tokens!
+                    for r in 0..inter {
+                        dequant_expert_weight_row(w1_ref, e, r, &mut row_w1);
+                        dequant_expert_weight_row(w3_ref, e, r, &mut row_w3);
+                        for (lt, &(tok_idx, route_w)) in toks.iter().enumerate() {
+                            let xt = &x_ffn[tok_idx * d..(tok_idx + 1) * d];
+                            let mut g = 0.0f32;
+                            let mut u = 0.0f32;
+                            for j in 0..d {
+                                let xj = xt[j];
+                                g = row_w1[j].mul_add(xj, g);
+                                u = row_w3[j].mul_add(xj, u);
+                            }
+                            let gv = if swiglu_limit > 0.0 {
+                                g.min(swiglu_limit)
+                            } else {
+                                g
+                            };
+                            let uv = if swiglu_limit > 0.0 {
+                                u.clamp(-swiglu_limit, swiglu_limit)
+                            } else {
+                                u
+                            };
+                            acts[lt * inter + r] = silu_f32(gv) * uv * route_w;
+                        }
+                    }
+
+                    // Accumulate unnormalized Block-256 outer products for expert `e`.
+                    let mut h_sum: Vec<Vec<f64>> =
+                        (0..n_w2_chunks).map(|_| vec![0.0f64; 256 * 256]).collect();
+                    for lt in 0..nt {
+                        let a_row = &acts[lt * inter..(lt + 1) * inter];
+                        for ch in 0..n_w2_chunks {
+                            let ac = &a_row[ch * 256..(ch + 1) * 256];
+                            let hb = &mut h_sum[ch];
+                            for i in 0..256 {
+                                let ai = f64::from(ac[i]);
+                                let row_h = &mut hb[i * 256..(i + 1) * 256];
+                                for j in 0..=i {
+                                    row_h[j] += ai * f64::from(ac[j]);
+                                }
+                            }
+                        }
+                    }
+                    // Symmetrize upper triangle.
+                    for hb in &mut h_sum {
+                        for i in 0..256 {
+                            for j in 0..i {
+                                hb[j * 256 + i] = hb[i * 256 + j];
+                            }
+                        }
+                    }
+
+                    let want_dedicated = nt >= min_expert_tokens
+                        && active_experts.is_none_or(|m| m.get(e).copied().unwrap_or(false));
+                    let dedicated = if want_dedicated {
+                        #[expect(clippy::cast_precision_loss, reason = "nt fits f64")]
+                        let recip_count = 1.0 / (nt as f64);
+                        let h_mean: Vec<Vec<f64>> = h_sum
+                            .iter()
+                            .map(|blk| blk.iter().map(|&v| v * recip_count).collect())
+                            .collect();
+                        Some(Block256LdlqFactors::from_blocks_f64(&h_mean, damp))
+                    } else {
+                        None
+                    };
+                    out_vec.push((e, h_sum, dedicated));
+                }
+            });
+        }
+    });
+
+    let mut total_routed_pairs = 0usize;
+    let mut pooled_sum: Vec<Vec<f64>> = (0..n_w2_chunks).map(|_| vec![0.0f64; 256 * 256]).collect();
+    for batch in thread_outputs {
+        for (e, h_sum, dedicated) in batch {
+            total_routed_pairs += routed_by_exp[e].len();
+            for ch in 0..n_w2_chunks {
+                for (dst, &src) in pooled_sum[ch].iter_mut().zip(&h_sum[ch]) {
+                    *dst += src;
+                }
+            }
+            per_exp_blocks[e] = Some(h_sum);
+            w2_experts[e] = dedicated;
+        }
+    }
+    drop(per_exp_blocks);
+
+    let w2_pooled = if total_routed_pairs > 0 {
+        #[expect(clippy::cast_precision_loss, reason = "total_routed_pairs fits f64")]
+        let inv_tot = 1.0 / (total_routed_pairs as f64);
+        for blk in &mut pooled_sum {
+            for v in blk.iter_mut() {
+                *v *= inv_tot;
+            }
+        }
+        Block256LdlqFactors::from_blocks_f64(&pooled_sum, damp)
+    } else {
+        Block256LdlqFactors::identity(inter, damp)
+    };
+
+    let num_dedicated_w2_experts = w2_experts.iter().filter(|x| x.is_some()).count();
+    let num_pooled_w2_experts = n_exp - num_dedicated_w2_experts;
+
+    LayerLdlqFactors {
+        w13,
+        w2_pooled,
+        w2_experts,
+        num_dedicated_w2_experts,
+        num_pooled_w2_experts,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fast Intra-Chunk Right-to-Left LDLQ Encoders (4d256, 4096, 8d256, 8d16)
+// ---------------------------------------------------------------------------
+
+/// Computes `out[c] = sum_{r = c..256} v[r] * l_256[r * 256 + c]` for lower-triangular `l_256`.
+#[inline]
+fn vec_mul_lower_tri_256(v: &[f32; 256], l_256: &[f32], out: &mut [f32; 256]) {
+    out.fill(0.0);
+    for r in 0..256 {
+        let vr = v[r];
+        let l_row = &l_256[r * 256..=r * 256 + r];
+        for (dst, &lv) in out[..=r].iter_mut().zip(l_row) {
+            *dst = vr.mul_add(lv, *dst);
+        }
+    }
+}
+
+/// Unrolled 4-row `r_acc[0..c0] += sum_{a=0..4} e_j[a] * l_256[(c0 + a) * 256 + 0..c0]`.
+#[inline]
+fn update_r_acc_4(r_acc: &mut [f32; 256], e_j: &[f32; 4], l_256: &[f32], c0: usize) {
+    let (e0, e1, e2, e3) = (e_j[0], e_j[1], e_j[2], e_j[3]);
+    let r0 = &l_256[c0 * 256..c0 * 256 + c0];
+    let r1 = &l_256[(c0 + 1) * 256..(c0 + 1) * 256 + c0];
+    let r2 = &l_256[(c0 + 2) * 256..(c0 + 2) * 256 + c0];
+    let r3 = &l_256[(c0 + 3) * 256..(c0 + 3) * 256 + c0];
+    for col in 0..c0 {
+        let d0 = e0.mul_add(r0[col], e1 * r1[col]);
+        let d1 = e2.mul_add(r2[col], e3 * r3[col]);
+        r_acc[col] += d0 + d1;
+    }
+}
+
+/// Unrolled 8-row `r_acc[0..c0] += sum_{a=0..8} e_j[a] * l_256[(c0 + a) * 256 + 0..c0]`.
+#[inline]
+fn update_r_acc_8(r_acc: &mut [f32; 256], e_j: &[f32; 8], l_256: &[f32], c0: usize) {
+    let (e0, e1, e2, e3, e4, e5, e6, e7) = (
+        e_j[0], e_j[1], e_j[2], e_j[3], e_j[4], e_j[5], e_j[6], e_j[7],
+    );
+    let r0 = &l_256[c0 * 256..c0 * 256 + c0];
+    let r1 = &l_256[(c0 + 1) * 256..(c0 + 1) * 256 + c0];
+    let r2 = &l_256[(c0 + 2) * 256..(c0 + 2) * 256 + c0];
+    let r3 = &l_256[(c0 + 3) * 256..(c0 + 3) * 256 + c0];
+    let r4 = &l_256[(c0 + 4) * 256..(c0 + 4) * 256 + c0];
+    let r5 = &l_256[(c0 + 5) * 256..(c0 + 5) * 256 + c0];
+    let r6 = &l_256[(c0 + 6) * 256..(c0 + 6) * 256 + c0];
+    let r7 = &l_256[(c0 + 7) * 256..(c0 + 7) * 256 + c0];
+    for col in 0..c0 {
+        let d0 = e0.mul_add(r0[col], e1 * r1[col]);
+        let d1 = e2.mul_add(r2[col], e3 * r3[col]);
+        let d2 = e4.mul_add(r4[col], e5 * r5[col]);
+        let d3 = e6.mul_add(r6[col], e7 * r7[col]);
+        r_acc[col] += (d0 + d1) + (d2 + d3);
+    }
+}
+
+/// Encodes one rotated 256-dim target chunk `w_tilde` into `AbsVq4d256` (`96 B` + `f16` scale)
+/// using Block-4 right-to-left LDLQ with `l_256` and `inv_diag_4`. Also writes reconstructed
+/// rotated weights `q_rot = best_c_signed * best_sc` when `q_rot_out` is `Some`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "tight Block-4 LDLQ loop with 9-point grid and exact H-optimal f16 scale"
+)]
+fn encode_chunk_ldlq_4d256(
+    w_tilde: &[f32; 256],
+    l_256: &[f32],
+    inv_diag_4: &[f32],
+    cb: &AbsVq4dSoa,
+    out_96: &mut [u8],
+    q_rot_out: Option<&mut [f32; 256]>,
+) -> f16 {
+    let mut wl = [0.0f32; 256];
+    vec_mul_lower_tri_256(w_tilde, l_256, &mut wl);
+    let sum_sq: f32 = w_tilde.iter().map(|&v| v * v).sum();
+    let rms = (sum_sq / 256.0).sqrt().max(1e-8);
+
+    let mut best_idxs = [0u8; 64];
+    let mut best_sgns = [0u8; 32];
+    let mut best_sc = f16::from_f32(rms);
+    let mut best_err = f64::INFINITY;
+    let mut best_c_signed = [0.0f32; 256];
+
+    let mut cur_idxs = [0u8; 64];
+    let mut cur_sgns = [0u8; 32];
+    let mut c_signed = [0.0f32; 256];
+    let mut r_acc = [0.0f32; 256];
+    let mut cl = [0.0f32; 256];
+
+    for &mult in &ABSVQ_SCALE_GRID9 {
+        let s = f16::from_f32(rms * mult).to_f32();
+        let inv_s = if s > 1e-12 { s.recip() } else { 0.0 };
+        r_acc.fill(0.0);
+        cur_sgns.fill(0);
+
+        for j in (0..64).rev() {
+            let c0 = j * 4;
+            let mut w_tgt = [0.0f32; 4];
+            if j < 63 {
+                let inv_j = &inv_diag_4[j * 16..(j + 1) * 16];
+                for k in 0..4 {
+                    let mut corr = 0.0f32;
+                    for a in k..4 {
+                        corr = r_acc[c0 + a].mul_add(inv_j[a * 4 + k], corr);
+                    }
+                    w_tgt[k] = w_tilde[c0 + k] - corr;
+                }
+            } else {
+                w_tgt.copy_from_slice(&w_tilde[c0..c0 + 4]);
+            }
+
+            let mut u = [0.0f32; 4];
+            let mut sgn4 = 0u8;
+            for k in 0..4 {
+                if w_tgt[k] < 0.0 {
+                    sgn4 |= 1u8 << k;
+                }
+                u[k] = w_tgt[k].abs() * inv_s;
+            }
+            let idx = cb.nearest(&u);
+            #[expect(clippy::cast_possible_truncation, reason = "codebook size is 256")]
+            {
+                cur_idxs[j] = idx as u8;
+            }
+            let lane = j >> 1;
+            if (j & 1) == 0 {
+                cur_sgns[lane] |= sgn4;
+            } else {
+                cur_sgns[lane] |= sgn4 << 4;
+            }
+
+            let proto = [cb.c0[idx], cb.c1[idx], cb.c2[idx], cb.c3[idx]];
+            let mut e_j = [0.0f32; 4];
+            for k in 0..4 {
+                let cs = if (sgn4 & (1u8 << k)) != 0 {
+                    -proto[k]
+                } else {
+                    proto[k]
+                };
+                c_signed[c0 + k] = cs;
+                e_j[k] = cs.mul_add(s, -w_tilde[c0 + k]);
+            }
+            if j > 0 {
+                update_r_acc_4(&mut r_acc, &e_j, l_256, c0);
+            }
+        }
+
+        vec_mul_lower_tri_256(&c_signed, l_256, &mut cl);
+        let mut num = 0.0f64;
+        let mut den = 0.0f64;
+        for c in 0..256 {
+            num += f64::from(wl[c]) * f64::from(cl[c]);
+            den += f64::from(cl[c]) * f64::from(cl[c]);
+        }
+        #[expect(clippy::cast_possible_truncation, reason = "optimal scale fits f32")]
+        let opt_s = if den > 1e-12 { (num / den) as f32 } else { rms };
+        let s_opt_h = f16::from_f32(opt_s);
+        let s_opt = s_opt_h.to_f32();
+        let mut err = 0.0f64;
+        for c in 0..256 {
+            let d = f64::from(cl[c].mul_add(s_opt, -wl[c]));
+            err += d * d;
+        }
+        if err < best_err {
+            best_err = err;
+            best_sc = s_opt_h;
+            best_idxs = cur_idxs;
+            best_sgns = cur_sgns;
+            if q_rot_out.is_some() {
+                best_c_signed.copy_from_slice(&c_signed);
+            }
+        }
+    }
+
+    out_96[..64].copy_from_slice(&best_idxs);
+    out_96[64..96].copy_from_slice(&best_sgns);
+    if let Some(q_out) = q_rot_out {
+        let s_fin = best_sc.to_f32();
+        for i in 0..256 {
+            q_out[i] = best_c_signed[i] * s_fin;
+        }
+    }
+    best_sc
+}
+
+/// Encodes one rotated 256-dim target chunk `w_tilde` into any 8D AbsVQ format (`AbsVq4096`,
+/// `AbsVq8d256`, or `AbsVq8d16`) using Block-8 right-to-left LDLQ with `l_256` and `inv_diag_8`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "tight Block-8 LDLQ loop handling 4096, 8d256, and 8d16 bit-packing"
+)]
+fn encode_chunk_ldlq_8d(
+    fmt: MoeMatrixFormat,
+    w_tilde: &[f32; 256],
+    l_256: &[f32],
+    inv_diag_8: &[f32],
+    cb: &AbsVq8dSoa,
+    out_bytes: &mut [u8],
+    q_rot_out: Option<&mut [f32; 256]>,
+) -> f16 {
+    let mut wl = [0.0f32; 256];
+    vec_mul_lower_tri_256(w_tilde, l_256, &mut wl);
+    let sum_sq: f32 = w_tilde.iter().map(|&v| v * v).sum();
+    let rms = (sum_sq / 256.0).sqrt().max(1e-8);
+
+    let mut best_idxs = [0u16; 32];
+    let mut best_sgns = [0u8; 32];
+    let mut best_sc = f16::from_f32(rms);
+    let mut best_err = f64::INFINITY;
+    let mut best_c_signed = [0.0f32; 256];
+
+    let mut cur_idxs = [0u16; 32];
+    let mut cur_sgns = [0u8; 32];
+    let mut c_signed = [0.0f32; 256];
+    let mut r_acc = [0.0f32; 256];
+    let mut cl = [0.0f32; 256];
+
+    for &mult in &ABSVQ_SCALE_GRID9 {
+        let s = f16::from_f32(rms * mult).to_f32();
+        let inv_s = if s > 1e-12 { s.recip() } else { 0.0 };
+        r_acc.fill(0.0);
+
+        for j in (0..32).rev() {
+            let c0 = j * 8;
+            let mut w_tgt = [0.0f32; 8];
+            if j < 31 {
+                let inv_j = &inv_diag_8[j * 64..(j + 1) * 64];
+                for k in 0..8 {
+                    let mut corr = 0.0f32;
+                    for a in k..8 {
+                        corr = r_acc[c0 + a].mul_add(inv_j[a * 8 + k], corr);
+                    }
+                    w_tgt[k] = w_tilde[c0 + k] - corr;
+                }
+            } else {
+                w_tgt.copy_from_slice(&w_tilde[c0..c0 + 8]);
+            }
+
+            let mut u = [0.0f32; 8];
+            let mut sgn = 0u8;
+            for k in 0..8 {
+                if w_tgt[k] < 0.0 {
+                    sgn |= 1u8 << k;
+                }
+                u[k] = w_tgt[k].abs() * inv_s;
+            }
+            let idx = cb.nearest(&u);
+            #[expect(clippy::cast_possible_truncation, reason = "codebook size <= 4096")]
+            {
+                cur_idxs[j] = idx as u16;
+            }
+            cur_sgns[j] = sgn;
+
+            let proto = cb.proto(idx);
+            let mut e_j = [0.0f32; 8];
+            for k in 0..8 {
+                let cs = if (sgn & (1u8 << k)) != 0 {
+                    -proto[k]
+                } else {
+                    proto[k]
+                };
+                c_signed[c0 + k] = cs;
+                e_j[k] = cs.mul_add(s, -w_tilde[c0 + k]);
+            }
+            if j > 0 {
+                update_r_acc_8(&mut r_acc, &e_j, l_256, c0);
+            }
+        }
+
+        vec_mul_lower_tri_256(&c_signed, l_256, &mut cl);
+        let mut num = 0.0f64;
+        let mut den = 0.0f64;
+        for c in 0..256 {
+            num += f64::from(wl[c]) * f64::from(cl[c]);
+            den += f64::from(cl[c]) * f64::from(cl[c]);
+        }
+        #[expect(clippy::cast_possible_truncation, reason = "optimal scale fits f32")]
+        let opt_s = if den > 1e-12 { (num / den) as f32 } else { rms };
+        let s_opt_h = f16::from_f32(opt_s);
+        let s_opt = s_opt_h.to_f32();
+        let mut err = 0.0f64;
+        for c in 0..256 {
+            let d = f64::from(cl[c].mul_add(s_opt, -wl[c]));
+            err += d * d;
+        }
+        if err < best_err {
+            best_err = err;
+            best_sc = s_opt_h;
+            best_idxs = cur_idxs;
+            best_sgns = cur_sgns;
+            if q_rot_out.is_some() {
+                best_c_signed.copy_from_slice(&c_signed);
+            }
+        }
+    }
+
+    match fmt {
+        MoeMatrixFormat::AbsVq4096 => {
+            for p in 0..16 {
+                let a = best_idxs[2 * p];
+                let b = best_idxs[2 * p + 1];
+                out_bytes[p * 3] = (a & 0xFF) as u8;
+                out_bytes[p * 3 + 1] = ((a >> 8) as u8 & 0x0F) | (((b & 0x0F) as u8) << 4);
+                out_bytes[p * 3 + 2] = (b >> 4) as u8;
+            }
+            out_bytes[48..80].copy_from_slice(&best_sgns);
+        }
+        MoeMatrixFormat::AbsVq8d256 => {
+            for j in 0..32 {
+                out_bytes[2 * j] = (best_idxs[j] & 0xFF) as u8;
+                out_bytes[2 * j + 1] = best_sgns[j];
+            }
+        }
+        MoeMatrixFormat::AbsVq8d16 => {
+            for p in 0..16 {
+                let a = (best_idxs[2 * p] & 0x0F) as u8;
+                let b = (best_idxs[2 * p + 1] & 0x0F) as u8;
+                out_bytes[p] = a | (b << 4);
+            }
+            out_bytes[16..48].copy_from_slice(&best_sgns);
+        }
+        _ => unreachable!("encode_chunk_ldlq_8d only handles 8D AbsVQ formats"),
+    }
+
+    if let Some(q_out) = q_rot_out {
+        let s_fin = best_sc.to_f32();
+        for i in 0..256 {
+            q_out[i] = best_c_signed[i] * s_fin;
+        }
+    }
+    best_sc
+}
+
+#[inline]
+const fn absvq_chunk_bytes(fmt: MoeMatrixFormat) -> Option<usize> {
+    match fmt {
+        MoeMatrixFormat::AbsVq4d256 => Some(96),
+        MoeMatrixFormat::AbsVq4096 => Some(80),
+        MoeMatrixFormat::AbsVq8d256 => Some(64),
+        MoeMatrixFormat::AbsVq8d16 => Some(48),
+        MoeMatrixFormat::Nvfp4 | MoeMatrixFormat::Mxfp4 => None,
+    }
+}
+
+/// Encodes one 256-dim chunk `w_tilde` dispatching to the requested `AbsVq` format.
+#[inline]
+fn encode_chunk_ldlq_dispatch(
+    fmt: MoeMatrixFormat,
+    w_tilde: &[f32; 256],
+    l_256: &[f32],
+    inv_diag_4: &[f32],
+    inv_diag_8: &[f32],
+    out_chunk: &mut [u8],
+    q_rot_out: Option<&mut [f32; 256]>,
+) -> f16 {
+    match fmt {
+        MoeMatrixFormat::AbsVq4d256 => encode_chunk_ldlq_4d256(
+            w_tilde,
+            l_256,
+            inv_diag_4,
+            AbsVq4dSoa::get(),
+            out_chunk,
+            q_rot_out,
+        ),
+        MoeMatrixFormat::AbsVq4096 => encode_chunk_ldlq_8d(
+            fmt,
+            w_tilde,
+            l_256,
+            inv_diag_8,
+            AbsVq8dSoa::get_4096(),
+            out_chunk,
+            q_rot_out,
+        ),
+        MoeMatrixFormat::AbsVq8d256 => encode_chunk_ldlq_8d(
+            fmt,
+            w_tilde,
+            l_256,
+            inv_diag_8,
+            AbsVq8dSoa::get_256(),
+            out_chunk,
+            q_rot_out,
+        ),
+        MoeMatrixFormat::AbsVq8d16 => encode_chunk_ldlq_8d(
+            fmt,
+            w_tilde,
+            l_256,
+            inv_diag_8,
+            AbsVq8dSoa::get_16(),
+            out_chunk,
+            q_rot_out,
+        ),
+        MoeMatrixFormat::Nvfp4 | MoeMatrixFormat::Mxfp4 => {
+            unreachable!("encode_chunk_ldlq_dispatch requires an AbsVQ format")
+        }
+    }
+}
+
+/// Applies `w_tilde[k] = w_orig[k] - sum_{a = k..256} r_cross[a] * l_diag_inv[a * 256 + k]`.
+#[inline]
+fn apply_cross_chunk_correction(
+    w_orig: &[f32],
+    r_cross: &[f32],
+    l_diag_inv: &[f32],
+    w_tilde: &mut [f32; 256],
+) {
+    w_tilde.copy_from_slice(w_orig);
+    for a in 0..256 {
+        let ra = r_cross[a];
+        let inv_row = &l_diag_inv[a * 256..=a * 256 + a];
+        for (wt, &iv) in w_tilde[..=a].iter_mut().zip(inv_row) {
+            *wt = (-ra).mul_add(iv, *wt);
+        }
+    }
+}
+
+/// Cache-blocked GEMM update:
+/// `r_cross[0..b_rows, 0..b0] += e_orig[0..b_rows, 0..256] @ l_off[256, 0..b0]`,
+/// processing 4 rows of `r_cross` simultaneously so `l_off` is streamed once per 4 rows.
+fn accum_cross_chunk_gemm(
+    r_cross: &mut [f32],
+    r_stride: usize,
+    e_orig: &[f32],
+    l_off: &[f32],
+    b_rows: usize,
+    b0: usize,
+) {
+    let mut row = 0usize;
+    while row + 4 <= b_rows {
+        let e0 = &e_orig[row * 256..(row + 1) * 256];
+        let e1 = &e_orig[(row + 1) * 256..(row + 2) * 256];
+        let e2 = &e_orig[(row + 2) * 256..(row + 3) * 256];
+        let e3 = &e_orig[(row + 3) * 256..(row + 4) * 256];
+        let (rc0, rest) = r_cross[row * r_stride..].split_at_mut(r_stride);
+        let (rc1, rest) = rest.split_at_mut(r_stride);
+        let (rc2, rest) = rest.split_at_mut(r_stride);
+        let rc3 = &mut rest[..b0];
+        let rc0 = &mut rc0[..b0];
+        let rc1 = &mut rc1[..b0];
+        let rc2 = &mut rc2[..b0];
+        for k in 0..256 {
+            let (v0, v1, v2, v3) = (e0[k], e1[k], e2[k], e3[k]);
+            let l_row = &l_off[k * b0..(k + 1) * b0];
+            for col in 0..b0 {
+                let lv = l_row[col];
+                rc0[col] = v0.mul_add(lv, rc0[col]);
+                rc1[col] = v1.mul_add(lv, rc1[col]);
+                rc2[col] = v2.mul_add(lv, rc2[col]);
+                rc3[col] = v3.mul_add(lv, rc3[col]);
+            }
+        }
+        row += 4;
+    }
+    while row < b_rows {
+        let er = &e_orig[row * 256..(row + 1) * 256];
+        let rc = &mut r_cross[row * r_stride..row * r_stride + b0];
+        for k in 0..256 {
+            let vk = er[k];
+            let l_row = &l_off[k * b0..(k + 1) * b0];
+            for col in 0..b0 {
+                rc[col] = vk.mul_add(l_row[col], rc[col]);
+            }
+        }
+        row += 1;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public Full-Dim & Block-256 Slab Quantizers (FP32, NVFP4, Dsv41ExpertWeight)
+// ---------------------------------------------------------------------------
+
+/// Quantizes `n_rows` FP32 weight rows (`[n_rows, in_dim]`) into `fmt` (`group_shift == 8`, g256)
+/// using right-to-left Full-Dim Cholesky LDLQ (`factors`).
+#[expect(
+    clippy::too_many_lines,
+    reason = "parallel row-tiled right-to-left Full-Dim LDLQ with cache-blocked cross-chunk GEMM"
+)]
+pub fn quantize_f32_rows_full_ldlq(
+    fmt: MoeMatrixFormat,
+    weights: &[f32],
+    n_rows: usize,
+    in_dim: usize,
+    group_shift: u32,
+    factors: &FullDimLdlqFactors,
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    let Some(chunk_bytes) = absvq_chunk_bytes(fmt) else {
+        bail!("quantize_f32_rows_full_ldlq does not handle {fmt:?}");
+    };
+    ensure!(
+        group_shift == 8,
+        "Hybrid LDLQ requires g256 (group_shift == 8, got {group_shift})"
+    );
+    ensure!(in_dim == factors.dim && in_dim.is_multiple_of(256));
+    ensure!(weights.len() == n_rows * in_dim);
+
+    let n_chunks = in_dim / 256;
+    let row_code_bytes = n_chunks * chunk_bytes;
+    let mut codes = vec![0u8; n_rows * row_code_bytes];
+    let mut scales = vec![f16::ZERO; n_rows * n_chunks];
+    if n_rows == 0 {
+        return Ok((codes, Vec::new()));
+    }
+
+    // Ensure OnceLock codebook is initialized before spawning worker threads.
+    match fmt {
+        MoeMatrixFormat::AbsVq4d256 => {
+            let _ = AbsVq4dSoa::get();
+        }
+        MoeMatrixFormat::AbsVq4096 => {
+            let _ = AbsVq8dSoa::get_4096();
+        }
+        MoeMatrixFormat::AbsVq8d256 => {
+            let _ = AbsVq8dSoa::get_256();
+        }
+        MoeMatrixFormat::AbsVq8d16 => {
+            let _ = AbsVq8dSoa::get_16();
+        }
+        _ => unreachable!(),
+    }
+
+    let n_threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(n_rows);
+    let rows_per_t = n_rows.div_ceil(n_threads);
+
+    std::thread::scope(|scope| {
+        let mut c_rem = codes.as_mut_slice();
+        let mut s_rem = scales.as_mut_slice();
+        let mut r0 = 0usize;
+        while r0 < n_rows {
+            let take = rows_per_t.min(n_rows - r0);
+            let (c_part, c_next) = c_rem.split_at_mut(take * row_code_bytes);
+            let (s_part, s_next) = s_rem.split_at_mut(take * n_chunks);
+            c_rem = c_next;
+            s_rem = s_next;
+            let start = r0;
+            r0 += take;
+            scope.spawn(move || {
+                const TILE_ROWS: usize = 32;
+                let mut w_rot_tile = vec![0.0f32; TILE_ROWS * in_dim];
+                let mut r_cross_tile = vec![0.0f32; TILE_ROWS * in_dim];
+                let mut e_orig_tile = vec![0.0f32; TILE_ROWS * 256];
+                let mut w_tilde = [0.0f32; 256];
+                let mut q_rot = [0.0f32; 256];
+
+                let mut lr0 = 0usize;
+                while lr0 < take {
+                    let b_rows = TILE_ROWS.min(take - lr0);
+                    for br in 0..b_rows {
+                        let gr = start + lr0 + br;
+                        let src_row = &weights[gr * in_dim..(gr + 1) * in_dim];
+                        let dst_rot = &mut w_rot_tile[br * in_dim..(br + 1) * in_dim];
+                        for ch in 0..n_chunks {
+                            let mut blk = [0.0f32; 256];
+                            blk.copy_from_slice(&src_row[ch * 256..(ch + 1) * 256]);
+                            fwht_256_inplace(&mut blk);
+                            dst_rot[ch * 256..(ch + 1) * 256].copy_from_slice(&blk);
+                        }
+                    }
+                    r_cross_tile[..b_rows * in_dim].fill(0.0);
+
+                    for ch in (0..n_chunks).rev() {
+                        let b0 = ch * 256;
+                        let l_diag = &factors.l_diag[ch];
+                        let l_diag_inv = &factors.l_diag_inv[ch];
+                        let inv4 = &factors.inv_diag_4[ch];
+                        let inv8 = &factors.inv_diag_8[ch];
+
+                        for br in 0..b_rows {
+                            let w_orig_ch = &w_rot_tile[br * in_dim + b0..br * in_dim + b0 + 256];
+                            if ch + 1 < n_chunks {
+                                let rc_ch = &r_cross_tile[br * in_dim + b0..br * in_dim + b0 + 256];
+                                apply_cross_chunk_correction(
+                                    w_orig_ch,
+                                    rc_ch,
+                                    l_diag_inv,
+                                    &mut w_tilde,
+                                );
+                            } else {
+                                w_tilde.copy_from_slice(w_orig_ch);
+                            }
+
+                            let local_r = lr0 + br;
+                            let out_chunk = &mut c_part[local_r * row_code_bytes + ch * chunk_bytes
+                                ..local_r * row_code_bytes + (ch + 1) * chunk_bytes];
+                            let sc = encode_chunk_ldlq_dispatch(
+                                fmt,
+                                &w_tilde,
+                                l_diag,
+                                inv4,
+                                inv8,
+                                out_chunk,
+                                if ch > 0 { Some(&mut q_rot) } else { None },
+                            );
+                            s_part[local_r * n_chunks + ch] = sc;
+
+                            if ch > 0 {
+                                let eo = &mut e_orig_tile[br * 256..(br + 1) * 256];
+                                for c in 0..256 {
+                                    eo[c] = q_rot[c] - w_orig_ch[c];
+                                }
+                            }
+                        }
+
+                        if ch > 0 {
+                            accum_cross_chunk_gemm(
+                                &mut r_cross_tile,
+                                in_dim,
+                                &e_orig_tile,
+                                &factors.l_off[ch],
+                                b_rows,
+                                b0,
+                            );
+                        }
+                    }
+
+                    lr0 += b_rows;
+                }
+            });
+        }
+    });
+
+    let mut s_bytes = Vec::with_capacity(scales.len() * 2);
+    for sc in scales {
+        s_bytes.extend_from_slice(&sc.to_le_bytes());
+    }
+    Ok((codes, s_bytes))
+}
+
+/// Quantizes `n_rows` FP32 weight rows (`[n_rows, in_dim]`) into `fmt` (`group_shift == 8`, g256)
+/// using intra-chunk Block-256 right-to-left LDLQ (`factors`).
+pub fn quantize_f32_rows_block256_ldlq(
+    fmt: MoeMatrixFormat,
+    weights: &[f32],
+    n_rows: usize,
+    in_dim: usize,
+    group_shift: u32,
+    factors: &Block256LdlqFactors,
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    let Some(chunk_bytes) = absvq_chunk_bytes(fmt) else {
+        bail!("quantize_f32_rows_block256_ldlq does not handle {fmt:?}");
+    };
+    ensure!(
+        group_shift == 8,
+        "Hybrid LDLQ requires g256 (group_shift == 8, got {group_shift})"
+    );
+    ensure!(in_dim == factors.dim && in_dim.is_multiple_of(256));
+    ensure!(weights.len() == n_rows * in_dim);
+
+    let n_chunks = in_dim / 256;
+    let row_code_bytes = n_chunks * chunk_bytes;
+    let mut codes = vec![0u8; n_rows * row_code_bytes];
+    let mut scales = vec![f16::ZERO; n_rows * n_chunks];
+    if n_rows == 0 {
+        return Ok((codes, Vec::new()));
+    }
+
+    match fmt {
+        MoeMatrixFormat::AbsVq4d256 => {
+            let _ = AbsVq4dSoa::get();
+        }
+        MoeMatrixFormat::AbsVq4096 => {
+            let _ = AbsVq8dSoa::get_4096();
+        }
+        MoeMatrixFormat::AbsVq8d256 => {
+            let _ = AbsVq8dSoa::get_256();
+        }
+        MoeMatrixFormat::AbsVq8d16 => {
+            let _ = AbsVq8dSoa::get_16();
+        }
+        _ => unreachable!(),
+    }
+
+    let n_threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(n_rows);
+    let rows_per_t = n_rows.div_ceil(n_threads);
+
+    std::thread::scope(|scope| {
+        let mut c_rem = codes.as_mut_slice();
+        let mut s_rem = scales.as_mut_slice();
+        let mut r0 = 0usize;
+        while r0 < n_rows {
+            let take = rows_per_t.min(n_rows - r0);
+            let (c_part, c_next) = c_rem.split_at_mut(take * row_code_bytes);
+            let (s_part, s_next) = s_rem.split_at_mut(take * n_chunks);
+            c_rem = c_next;
+            s_rem = s_next;
+            let start = r0;
+            r0 += take;
+            scope.spawn(move || {
+                let mut blk = [0.0f32; 256];
+                for lr in 0..take {
+                    let gr = start + lr;
+                    let src_row = &weights[gr * in_dim..(gr + 1) * in_dim];
+                    for ch in 0..n_chunks {
+                        blk.copy_from_slice(&src_row[ch * 256..(ch + 1) * 256]);
+                        fwht_256_inplace(&mut blk);
+                        let out_chunk = &mut c_part[lr * row_code_bytes + ch * chunk_bytes
+                            ..lr * row_code_bytes + (ch + 1) * chunk_bytes];
+                        let sc = encode_chunk_ldlq_dispatch(
+                            fmt,
+                            &blk,
+                            &factors.l_diag[ch],
+                            &factors.inv_diag_4[ch],
+                            &factors.inv_diag_8[ch],
+                            out_chunk,
+                            None,
+                        );
+                        s_part[lr * n_chunks + ch] = sc;
+                    }
+                }
+            });
+        }
+    });
+
+    let mut s_bytes = Vec::with_capacity(scales.len() * 2);
+    for sc in scales {
+        s_bytes.extend_from_slice(&sc.to_le_bytes());
+    }
+    Ok((codes, s_bytes))
+}
+
+/// Quantizes a contiguous NVFP4 expert slab (`[n_experts, out_dim, in_dim]`) into `fmt` (`g256`)
+/// using Full-Dim shared-H LDLQ (`W1`/`W3`), optionally compacting to `active_list`.
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "quantizes contiguous NVFP4 slab with Full-Dim shared Cholesky factors and optional active-expert compaction"
+)]
+pub fn quantize_nvfp4_slab_full_ldlq(
+    fmt: MoeMatrixFormat,
+    nvfp4_q: &[u8],
+    nvfp4_s: &[u8],
+    gs2: &[f32],
+    n_experts: usize,
+    out_dim: usize,
+    in_dim: usize,
+    group_shift: u32,
+    factors: &FullDimLdlqFactors,
+    active_list: Option<&[usize]>,
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    let Some(chunk_bytes) = absvq_chunk_bytes(fmt) else {
+        bail!("quantize_nvfp4_slab_full_ldlq does not handle {fmt:?}");
+    };
+    ensure!(
+        group_shift == 8,
+        "Hybrid LDLQ requires g256 (group_shift == 8, got {group_shift})"
+    );
+    ensure!(in_dim == factors.dim && in_dim.is_multiple_of(256));
+    ensure!(gs2.len() == n_experts);
+
+    let ce = active_list.map_or(n_experts, <[usize]>::len);
+    let n_chunks = in_dim / 256;
+    let row_code_bytes = n_chunks * chunk_bytes;
+    let total_rows = ce * out_dim;
+    let mut codes = vec![0u8; total_rows * row_code_bytes];
+    let mut scales = vec![f16::ZERO; total_rows * n_chunks];
+    if total_rows == 0 {
+        return Ok((codes, Vec::new()));
+    }
+
+    match fmt {
+        MoeMatrixFormat::AbsVq4d256 => {
+            let _ = AbsVq4dSoa::get();
+        }
+        MoeMatrixFormat::AbsVq4096 => {
+            let _ = AbsVq8dSoa::get_4096();
+        }
+        MoeMatrixFormat::AbsVq8d256 => {
+            let _ = AbsVq8dSoa::get_256();
+        }
+        MoeMatrixFormat::AbsVq8d16 => {
+            let _ = AbsVq8dSoa::get_16();
+        }
+        _ => unreachable!(),
+    }
+
+    let q_row_stride = in_dim / 2;
+    let s_row_stride = in_dim / 16;
+    let n_threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(total_rows);
+    let rows_per_t = total_rows.div_ceil(n_threads);
+
+    std::thread::scope(|scope| {
+        let mut c_rem = codes.as_mut_slice();
+        let mut s_rem = scales.as_mut_slice();
+        let mut r0 = 0usize;
+        while r0 < total_rows {
+            let take = rows_per_t.min(total_rows - r0);
+            let (c_part, c_next) = c_rem.split_at_mut(take * row_code_bytes);
+            let (s_part, s_next) = s_rem.split_at_mut(take * n_chunks);
+            c_rem = c_next;
+            s_rem = s_next;
+            let start = r0;
+            r0 += take;
+            scope.spawn(move || {
+                const TILE_ROWS: usize = 32;
+                let mut frow = vec![0.0f32; in_dim];
+                let mut w_rot_tile = vec![0.0f32; TILE_ROWS * in_dim];
+                let mut r_cross_tile = vec![0.0f32; TILE_ROWS * in_dim];
+                let mut e_orig_tile = vec![0.0f32; TILE_ROWS * 256];
+                let mut w_tilde = [0.0f32; 256];
+                let mut q_rot = [0.0f32; 256];
+
+                let mut lr0 = 0usize;
+                while lr0 < take {
+                    let b_rows = TILE_ROWS.min(take - lr0);
+                    for br in 0..b_rows {
+                        let out_gr = start + lr0 + br;
+                        let comp_e = out_gr / out_dim;
+                        let r_in_e = out_gr % out_dim;
+                        let src_e = active_list.map_or(comp_e, |al| al[comp_e]);
+                        let src_gr = src_e * out_dim + r_in_e;
+                        dequant_nvfp4_row(
+                            &nvfp4_q[src_gr * q_row_stride..(src_gr + 1) * q_row_stride],
+                            &nvfp4_s[src_gr * s_row_stride..(src_gr + 1) * s_row_stride],
+                            gs2[src_e],
+                            &mut frow,
+                        );
+                        let dst_rot = &mut w_rot_tile[br * in_dim..(br + 1) * in_dim];
+                        for ch in 0..n_chunks {
+                            let mut blk = [0.0f32; 256];
+                            blk.copy_from_slice(&frow[ch * 256..(ch + 1) * 256]);
+                            fwht_256_inplace(&mut blk);
+                            dst_rot[ch * 256..(ch + 1) * 256].copy_from_slice(&blk);
+                        }
+                    }
+                    r_cross_tile[..b_rows * in_dim].fill(0.0);
+
+                    for ch in (0..n_chunks).rev() {
+                        let b0 = ch * 256;
+                        let l_diag = &factors.l_diag[ch];
+                        let l_diag_inv = &factors.l_diag_inv[ch];
+                        let inv4 = &factors.inv_diag_4[ch];
+                        let inv8 = &factors.inv_diag_8[ch];
+
+                        for br in 0..b_rows {
+                            let w_orig_ch = &w_rot_tile[br * in_dim + b0..br * in_dim + b0 + 256];
+                            if ch + 1 < n_chunks {
+                                let rc_ch = &r_cross_tile[br * in_dim + b0..br * in_dim + b0 + 256];
+                                apply_cross_chunk_correction(
+                                    w_orig_ch,
+                                    rc_ch,
+                                    l_diag_inv,
+                                    &mut w_tilde,
+                                );
+                            } else {
+                                w_tilde.copy_from_slice(w_orig_ch);
+                            }
+
+                            let local_r = lr0 + br;
+                            let out_chunk = &mut c_part[local_r * row_code_bytes + ch * chunk_bytes
+                                ..local_r * row_code_bytes + (ch + 1) * chunk_bytes];
+                            let sc = encode_chunk_ldlq_dispatch(
+                                fmt,
+                                &w_tilde,
+                                l_diag,
+                                inv4,
+                                inv8,
+                                out_chunk,
+                                if ch > 0 { Some(&mut q_rot) } else { None },
+                            );
+                            s_part[local_r * n_chunks + ch] = sc;
+
+                            if ch > 0 {
+                                let eo = &mut e_orig_tile[br * 256..(br + 1) * 256];
+                                for c in 0..256 {
+                                    eo[c] = q_rot[c] - w_orig_ch[c];
+                                }
+                            }
+                        }
+
+                        if ch > 0 {
+                            accum_cross_chunk_gemm(
+                                &mut r_cross_tile,
+                                in_dim,
+                                &e_orig_tile,
+                                &factors.l_off[ch],
+                                b_rows,
+                                b0,
+                            );
+                        }
+                    }
+
+                    lr0 += b_rows;
+                }
+            });
+        }
+    });
+
+    let mut s_bytes = Vec::with_capacity(scales.len() * 2);
+    for sc in scales {
+        s_bytes.extend_from_slice(&sc.to_le_bytes());
+    }
+    Ok((codes, s_bytes))
+}
+
+/// Quantizes a contiguous NVFP4 `W2` expert slab (`[n_experts, out_dim, in_dim]`) into `fmt`
+/// (`g256`) using per-expert Block-256 LDLQ (with clean pooled fallback for `< 8`-token experts),
+/// optionally compacting to `active_list`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "quantizes contiguous NVFP4 W2 slab with per-expert Block-256 Cholesky factors and optional active-expert compaction"
+)]
+pub fn quantize_nvfp4_slab_block256_ldlq(
+    fmt: MoeMatrixFormat,
+    nvfp4_q: &[u8],
+    nvfp4_s: &[u8],
+    gs2: &[f32],
+    n_experts: usize,
+    out_dim: usize,
+    in_dim: usize,
+    group_shift: u32,
+    layer_factors: &LayerLdlqFactors,
+    active_list: Option<&[usize]>,
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    let Some(chunk_bytes) = absvq_chunk_bytes(fmt) else {
+        bail!("quantize_nvfp4_slab_block256_ldlq does not handle {fmt:?}");
+    };
+    ensure!(
+        group_shift == 8,
+        "Hybrid LDLQ requires g256 (group_shift == 8, got {group_shift})"
+    );
+    ensure!(in_dim == layer_factors.w2_pooled.dim && in_dim.is_multiple_of(256));
+    ensure!(gs2.len() == n_experts);
+
+    let ce = active_list.map_or(n_experts, <[usize]>::len);
+    let n_chunks = in_dim / 256;
+    let row_code_bytes = n_chunks * chunk_bytes;
+    let total_rows = ce * out_dim;
+    let mut codes = vec![0u8; total_rows * row_code_bytes];
+    let mut scales = vec![f16::ZERO; total_rows * n_chunks];
+    if total_rows == 0 {
+        return Ok((codes, Vec::new()));
+    }
+
+    match fmt {
+        MoeMatrixFormat::AbsVq4d256 => {
+            let _ = AbsVq4dSoa::get();
+        }
+        MoeMatrixFormat::AbsVq4096 => {
+            let _ = AbsVq8dSoa::get_4096();
+        }
+        MoeMatrixFormat::AbsVq8d256 => {
+            let _ = AbsVq8dSoa::get_256();
+        }
+        MoeMatrixFormat::AbsVq8d16 => {
+            let _ = AbsVq8dSoa::get_16();
+        }
+        _ => unreachable!(),
+    }
+
+    let q_row_stride = in_dim / 2;
+    let s_row_stride = in_dim / 16;
+    let n_threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(total_rows);
+    let rows_per_t = total_rows.div_ceil(n_threads);
+
+    std::thread::scope(|scope| {
+        let mut c_rem = codes.as_mut_slice();
+        let mut s_rem = scales.as_mut_slice();
+        let mut r0 = 0usize;
+        while r0 < total_rows {
+            let take = rows_per_t.min(total_rows - r0);
+            let (c_part, c_next) = c_rem.split_at_mut(take * row_code_bytes);
+            let (s_part, s_next) = s_rem.split_at_mut(take * n_chunks);
+            c_rem = c_next;
+            s_rem = s_next;
+            let start = r0;
+            r0 += take;
+            scope.spawn(move || {
+                let mut frow = vec![0.0f32; in_dim];
+                let mut blk = [0.0f32; 256];
+                for lr in 0..take {
+                    let out_gr = start + lr;
+                    let comp_e = out_gr / out_dim;
+                    let r_in_e = out_gr % out_dim;
+                    let src_e = active_list.map_or(comp_e, |al| al[comp_e]);
+                    let src_gr = src_e * out_dim + r_in_e;
+                    dequant_nvfp4_row(
+                        &nvfp4_q[src_gr * q_row_stride..(src_gr + 1) * q_row_stride],
+                        &nvfp4_s[src_gr * s_row_stride..(src_gr + 1) * s_row_stride],
+                        gs2[src_e],
+                        &mut frow,
+                    );
+                    let w2_f = layer_factors.w2_factors_for_expert(src_e);
+                    for ch in 0..n_chunks {
+                        blk.copy_from_slice(&frow[ch * 256..(ch + 1) * 256]);
+                        fwht_256_inplace(&mut blk);
+                        let out_chunk = &mut c_part[lr * row_code_bytes + ch * chunk_bytes
+                            ..lr * row_code_bytes + (ch + 1) * chunk_bytes];
+                        let sc = encode_chunk_ldlq_dispatch(
+                            fmt,
+                            &blk,
+                            &w2_f.l_diag[ch],
+                            &w2_f.inv_diag_4[ch],
+                            &w2_f.inv_diag_8[ch],
+                            out_chunk,
+                            None,
+                        );
+                        s_part[lr * n_chunks + ch] = sc;
+                    }
+                }
+            });
+        }
+    });
+
+    let mut s_bytes = Vec::with_capacity(scales.len() * 2);
+    for sc in scales {
+        s_bytes.extend_from_slice(&sc.to_le_bytes());
+    }
+    Ok((codes, s_bytes))
+}
+
+/// Encodes any [`Dsv41ExpertWeight`] (`Nvfp4`, `Bf16`, `Mxfp4`, etc.) into compact AbsVQ bytes
+/// using Hybrid Hessian LDLQ (`Full-Dim` for `W1`/`W3`, `Block-256` for `W2`), optionally
+/// compacting to `active_list`.
+pub fn encode_expert_weight_hybrid_ldlq(
+    w: &Dsv41ExpertWeight,
+    proj: LdlqExpertProj,
+    target_fmt: MoeMatrixFormat,
+    group_shift: u32,
+    layer_factors: &LayerLdlqFactors,
+    active_list: Option<&[usize]>,
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    let n_experts = w.num_experts();
+    let out_dim = w.out_dim();
+    let in_dim = w.in_dim();
+    if let Dsv41ExpertWeight::Nvfp4 {
+        weight,
+        weight_scale,
+        weight_scale_2,
+        ..
+    } = w
+    {
+        return match proj {
+            LdlqExpertProj::W1 | LdlqExpertProj::W3 => quantize_nvfp4_slab_full_ldlq(
+                target_fmt,
+                weight,
+                weight_scale,
+                weight_scale_2,
+                n_experts,
+                out_dim,
+                in_dim,
+                group_shift,
+                &layer_factors.w13,
+                active_list,
+            ),
+            LdlqExpertProj::W2 => quantize_nvfp4_slab_block256_ldlq(
+                target_fmt,
+                weight,
+                weight_scale,
+                weight_scale_2,
+                n_experts,
+                out_dim,
+                in_dim,
+                group_shift,
+                layer_factors,
+                active_list,
+            ),
+        };
+    }
+
+    // Generic path for Bf16 / Mxfp4 / synthetic test weights: dequantize active rows into FP32.
+    let ce = active_list.map_or(n_experts, <[usize]>::len);
+    match proj {
+        LdlqExpertProj::W1 | LdlqExpertProj::W3 => {
+            let mut weights_f32 = vec![0.0f32; ce * out_dim * in_dim];
+            for comp_e in 0..ce {
+                let src_e = active_list.map_or(comp_e, |al| al[comp_e]);
+                for r in 0..out_dim {
+                    let dst = &mut weights_f32
+                        [(comp_e * out_dim + r) * in_dim..(comp_e * out_dim + r + 1) * in_dim];
+                    dequant_expert_weight_row(w, src_e, r, dst);
+                }
+            }
+            quantize_f32_rows_full_ldlq(
+                target_fmt,
+                &weights_f32,
+                ce * out_dim,
+                in_dim,
+                group_shift,
+                &layer_factors.w13,
+            )
+        }
+        LdlqExpertProj::W2 => {
+            let Some(chunk_bytes) = absvq_chunk_bytes(target_fmt) else {
+                bail!("encode_expert_weight_hybrid_ldlq does not handle {target_fmt:?}");
+            };
+            let n_chunks = in_dim / 256;
+            let row_code_bytes = n_chunks * chunk_bytes;
+            let mut codes_all = Vec::with_capacity(ce * out_dim * row_code_bytes);
+            let mut scales_all = Vec::with_capacity(ce * out_dim * n_chunks * 2);
+            let mut exp_w = vec![0.0f32; out_dim * in_dim];
+            for comp_e in 0..ce {
+                let src_e = active_list.map_or(comp_e, |al| al[comp_e]);
+                for r in 0..out_dim {
+                    dequant_expert_weight_row(
+                        w,
+                        src_e,
+                        r,
+                        &mut exp_w[r * in_dim..(r + 1) * in_dim],
+                    );
+                }
+                let f = layer_factors.w2_factors_for_expert(src_e);
+                let (c_e, s_e) = quantize_f32_rows_block256_ldlq(
+                    target_fmt,
+                    &exp_w,
+                    out_dim,
+                    in_dim,
+                    group_shift,
+                    f,
+                )?;
+                codes_all.extend_from_slice(&c_e);
+                scales_all.extend_from_slice(&s_e);
+            }
+            Ok((codes_all, scales_all))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::absvq::{
+        ABSVQ_4D256_CB, ABSVQ_8D16_CB, ABSVQ_8D256_CB, ABSVQ_4096_CB, AbsVq4dCodebook,
+        AbsVqCodebook, dequant_row_absvq4d256, dequant_row_absvq8d16, dequant_row_absvq256,
+        dequant_row_absvq4096, encode_row_absvq4d256, encode_row_absvq8d16, encode_row_absvq256,
+        encode_row_absvq4096_grid9_cd2,
+    };
+
+    fn splitmix64(state: &mut u64) -> u64 {
+        *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = *state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    fn rand_normal(state: &mut u64) -> f32 {
+        let u1 = ((splitmix64(state) >> 11) as f64 + 1.0) / ((1u64 << 53) as f64 + 1.0);
+        let u2 = ((splitmix64(state) >> 11) as f64) / ((1u64 << 53) as f64);
+        ((-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()) as f32
+    }
+
+    fn dequant_absvq_slab_f32(
+        fmt: MoeMatrixFormat,
+        codes: &[u8],
+        scales_bytes: &[u8],
+        n_rows: usize,
+        in_dim: usize,
+    ) -> Vec<f32> {
+        let n_chunks = in_dim / 256;
+        let chunk_b = absvq_chunk_bytes(fmt).expect("absvq fmt");
+        let row_b = n_chunks * chunk_b;
+        let scales_f16: Vec<f16> = scales_bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| f16::from_le_bytes(*c))
+            .collect();
+        let mut out = vec![0.0f32; n_rows * in_dim];
+        for r in 0..n_rows {
+            let c_row = &codes[r * row_b..(r + 1) * row_b];
+            let s_row = &scales_f16[r * n_chunks..(r + 1) * n_chunks];
+            let deq = match fmt {
+                MoeMatrixFormat::AbsVq4d256 => {
+                    dequant_row_absvq4d256(c_row, s_row, ABSVQ_4D256_CB, 8)
+                }
+                MoeMatrixFormat::AbsVq4096 => dequant_row_absvq4096(c_row, s_row, ABSVQ_4096_CB, 8),
+                MoeMatrixFormat::AbsVq8d256 => {
+                    let u16_codes: Vec<u16> = c_row
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|c| u16::from_le_bytes(*c))
+                        .collect();
+                    dequant_row_absvq256(&u16_codes, s_row, ABSVQ_8D256_CB, 8)
+                }
+                MoeMatrixFormat::AbsVq8d16 => dequant_row_absvq8d16(c_row, s_row, ABSVQ_8D16_CB, 8),
+                _ => unreachable!(),
+            };
+            out[r * in_dim..(r + 1) * in_dim].copy_from_slice(&deq);
+        }
+        out
+    }
+
+    fn encode_unweighted_slab(
+        fmt: MoeMatrixFormat,
+        weights: &[f32],
+        n_rows: usize,
+        in_dim: usize,
+    ) -> (Vec<u8>, Vec<u8>) {
+        let n_chunks = in_dim / 256;
+        let chunk_b = absvq_chunk_bytes(fmt).expect("absvq fmt");
+        let row_b = n_chunks * chunk_b;
+        let mut codes = vec![0u8; n_rows * row_b];
+        let mut scales = vec![f16::ZERO; n_rows * n_chunks];
+        match fmt {
+            MoeMatrixFormat::AbsVq4d256 => {
+                let cb = AbsVq4dCodebook::from_u8_bytes(ABSVQ_4D256_CB);
+                for r in 0..n_rows {
+                    encode_row_absvq4d256(
+                        &weights[r * in_dim..(r + 1) * in_dim],
+                        &cb,
+                        8,
+                        &mut codes[r * row_b..(r + 1) * row_b],
+                        &mut scales[r * n_chunks..(r + 1) * n_chunks],
+                    );
+                }
+            }
+            MoeMatrixFormat::AbsVq4096 => {
+                let cb = AbsVqCodebook::from_u8_bytes(ABSVQ_4096_CB);
+                for r in 0..n_rows {
+                    encode_row_absvq4096_grid9_cd2(
+                        &weights[r * in_dim..(r + 1) * in_dim],
+                        &cb,
+                        8,
+                        &mut codes[r * row_b..(r + 1) * row_b],
+                        &mut scales[r * n_chunks..(r + 1) * n_chunks],
+                    );
+                }
+            }
+            MoeMatrixFormat::AbsVq8d256 => {
+                let cb = AbsVqCodebook::from_u8_bytes(ABSVQ_8D256_CB);
+                let mut u16_row = vec![0u16; in_dim / 8];
+                for r in 0..n_rows {
+                    encode_row_absvq256(
+                        &weights[r * in_dim..(r + 1) * in_dim],
+                        &cb,
+                        8,
+                        &mut u16_row,
+                        &mut scales[r * n_chunks..(r + 1) * n_chunks],
+                    );
+                    let dst = &mut codes[r * row_b..(r + 1) * row_b];
+                    for (j, &w) in u16_row.iter().enumerate() {
+                        dst[2 * j..2 * j + 2].copy_from_slice(&w.to_le_bytes());
+                    }
+                }
+            }
+            MoeMatrixFormat::AbsVq8d16 => {
+                let cb = AbsVqCodebook::from_u8_bytes(ABSVQ_8D16_CB);
+                for r in 0..n_rows {
+                    encode_row_absvq8d16(
+                        &weights[r * in_dim..(r + 1) * in_dim],
+                        &cb,
+                        8,
+                        &mut codes[r * row_b..(r + 1) * row_b],
+                        &mut scales[r * n_chunks..(r + 1) * n_chunks],
+                    );
+                }
+            }
+            _ => unreachable!(),
+        }
+        let s_bytes: Vec<u8> = scales.iter().flat_map(|v| v.to_le_bytes()).collect();
+        (codes, s_bytes)
+    }
+
+    fn sqnr_db_slices(a: &[f32], b: &[f32]) -> f64 {
+        let mut sig = 0.0f64;
+        let mut err = 0.0f64;
+        for (&x, &y) in a.iter().zip(b) {
+            let fx = f64::from(x);
+            let d = fx - f64::from(y);
+            sig += fx * fx;
+            err += d * d;
+        }
+        10.0 * (sig / err.max(1e-30)).log10()
+    }
+
+    fn output_sqnr_db(
+        w_ref: &[f32],
+        w_q: &[f32],
+        x_eval: &[f32],
+        n_rows: usize,
+        in_dim: usize,
+        n_tok: usize,
+    ) -> f64 {
+        let mut sig = 0.0f64;
+        let mut err = 0.0f64;
+        for t in 0..n_tok {
+            let xt = &x_eval[t * in_dim..(t + 1) * in_dim];
+            for r in 0..n_rows {
+                let wr = &w_ref[r * in_dim..(r + 1) * in_dim];
+                let wq = &w_q[r * in_dim..(r + 1) * in_dim];
+                let mut y_ref = 0.0f64;
+                let mut y_q = 0.0f64;
+                for c in 0..in_dim {
+                    let xc = f64::from(xt[c]);
+                    y_ref += f64::from(wr[c]) * xc;
+                    y_q += f64::from(wq[c]) * xc;
+                }
+                let d = y_ref - y_q;
+                sig += y_ref * y_ref;
+                err += d * d;
+            }
+        }
+        10.0 * (sig / err.max(1e-30)).log10()
+    }
+
+    #[test]
+    fn cholesky_ldlq_identity_reproduces_unweighted_absvq() {
+        let mut rng = 0x51a0_0001_u64;
+        let n_rows = 32usize;
+        let in_dim = 512usize;
+        let weights: Vec<f32> = (0..n_rows * in_dim)
+            .map(|_| rand_normal(&mut rng) * 0.05)
+            .collect();
+
+        let full_id = FullDimLdlqFactors::identity(in_dim, DEFAULT_LDLQ_DAMP);
+        let blk_id = Block256LdlqFactors::identity(in_dim, DEFAULT_LDLQ_DAMP);
+
+        for fmt in [
+            MoeMatrixFormat::AbsVq4d256,
+            MoeMatrixFormat::AbsVq4096,
+            MoeMatrixFormat::AbsVq8d256,
+            MoeMatrixFormat::AbsVq8d16,
+        ] {
+            let (base_c, base_s) = encode_unweighted_slab(fmt, &weights, n_rows, in_dim);
+            let (full_c, full_s) =
+                quantize_f32_rows_full_ldlq(fmt, &weights, n_rows, in_dim, 8, &full_id).unwrap();
+            let (blk_c, blk_s) =
+                quantize_f32_rows_block256_ldlq(fmt, &weights, n_rows, in_dim, 8, &blk_id).unwrap();
+
+            // Exact 0.00 bpw extra and bit-exact parity between Full-Dim(I) and Block-256(I).
+            assert_eq!(full_c.len(), base_c.len());
+            assert_eq!(full_s.len(), base_s.len());
+            assert_eq!(
+                full_c, blk_c,
+                "{fmt:?}: Full-Dim(H=I) codes must match Block-256(H=I) bit-for-bit"
+            );
+            assert_eq!(
+                full_s, blk_s,
+                "{fmt:?}: Full-Dim(H=I) scales must match Block-256(H=I) bit-for-bit"
+            );
+
+            let w_base = dequant_absvq_slab_f32(fmt, &base_c, &base_s, n_rows, in_dim);
+            let w_ldlq = dequant_absvq_slab_f32(fmt, &full_c, &full_s, n_rows, in_dim);
+            let snr_base = sqnr_db_slices(&weights, &w_base);
+            let snr_ldlq = sqnr_db_slices(&weights, &w_ldlq);
+            let diff_db = (snr_ldlq - snr_base).abs();
+            eprintln!(
+                "[ldlq identity] {fmt:?}: unweighted={snr_base:.3} dB, LDLQ(I)={snr_ldlq:.3} dB, |diff|={diff_db:.3} dB"
+            );
+            assert!(
+                diff_db < 0.15,
+                "{fmt:?}: LDLQ(H=I) ({snr_ldlq:.3} dB) diverged from unweighted AbsVQ ({snr_base:.3} dB)"
+            );
+        }
+    }
+
+    #[test]
+    fn hybrid_ldlq_improves_heldout_sqnr_on_correlated_outliers() {
+        let mut rng = 0x51a0_0002_u64;
+        let n_rows = 48usize;
+        let in_dim = 512usize;
+        let rank = 24usize;
+        let n_cal = 512usize;
+        let n_eval = 128usize;
+
+        // Build correlated low-rank + heavy-outlier channel structure (`max / med >= 20x`).
+        let mut basis = vec![0.0f32; rank * in_dim];
+        for v in &mut basis {
+            *v = rand_normal(&mut rng) / (rank as f32).sqrt();
+        }
+        let mut col_scale = vec![1.0f32; in_dim];
+        for c in (0..in_dim).step_by(32) {
+            col_scale[c] = 20.0; // 20x outlier channels across chunks
+        }
+
+        let gen_acts = |n_tok: usize, rng: &mut u64| -> Vec<f32> {
+            let mut x = vec![0.0f32; n_tok * in_dim];
+            for t in 0..n_tok {
+                let mut z = vec![0.0f32; rank];
+                for zv in &mut z {
+                    *zv = rand_normal(rng);
+                }
+                for c in 0..in_dim {
+                    let mut val = 0.0f32;
+                    for k in 0..rank {
+                        val += z[k] * basis[k * in_dim + c];
+                    }
+                    // Add small isotropic floor + 20x channel outliers.
+                    x[t * in_dim + c] = (val + 0.15 * rand_normal(rng)) * col_scale[c];
+                }
+            }
+            x
+        };
+
+        let x_cal = gen_acts(n_cal, &mut rng);
+        let x_eval = gen_acts(n_eval, &mut rng);
+
+        // Verify max/med channel RMS ratio >= 20x.
+        let mut rms: Vec<f32> = (0..in_dim)
+            .map(|c| {
+                let ss: f32 = (0..n_cal)
+                    .map(|t| x_cal[t * in_dim + c] * x_cal[t * in_dim + c])
+                    .sum();
+                (ss / (n_cal as f32)).sqrt()
+            })
+            .collect();
+        rms.sort_by(f32::total_cmp);
+        let max_over_med = rms[in_dim - 1] / rms[in_dim / 2];
+        assert!(
+            max_over_med >= 18.0,
+            "expected outlier max/med ~ 20x, got {max_over_med:.2}x"
+        );
+
+        let weights: Vec<f32> = (0..n_rows * in_dim)
+            .map(|_| rand_normal(&mut rng) * 0.04)
+            .collect();
+
+        let h_cal = collect_h_ffn_f64(&x_cal, n_cal, in_dim);
+        let full_f = FullDimLdlqFactors::from_hessian_f64(&h_cal, in_dim, DEFAULT_LDLQ_DAMP);
+        let blk_f = Block256LdlqFactors::from_full_hessian_f64(&h_cal, in_dim, DEFAULT_LDLQ_DAMP);
+
+        for fmt in [
+            MoeMatrixFormat::AbsVq4d256,
+            MoeMatrixFormat::AbsVq4096,
+            MoeMatrixFormat::AbsVq8d256,
+            MoeMatrixFormat::AbsVq8d16,
+        ] {
+            let (base_c, base_s) = encode_unweighted_slab(fmt, &weights, n_rows, in_dim);
+            let (full_c, full_s) =
+                quantize_f32_rows_full_ldlq(fmt, &weights, n_rows, in_dim, 8, &full_f).unwrap();
+            let (blk_c, blk_s) =
+                quantize_f32_rows_block256_ldlq(fmt, &weights, n_rows, in_dim, 8, &blk_f).unwrap();
+
+            // Exact 0.00 bpw extra!
+            assert_eq!(full_c.len(), base_c.len());
+            assert_eq!(full_s.len(), base_s.len());
+            assert_eq!(blk_c.len(), base_c.len());
+            assert_eq!(blk_s.len(), base_s.len());
+
+            let w_base = dequant_absvq_slab_f32(fmt, &base_c, &base_s, n_rows, in_dim);
+            let w_full = dequant_absvq_slab_f32(fmt, &full_c, &full_s, n_rows, in_dim);
+            let w_blk = dequant_absvq_slab_f32(fmt, &blk_c, &blk_s, n_rows, in_dim);
+
+            let snr_base = output_sqnr_db(&weights, &w_base, &x_eval, n_rows, in_dim, n_eval);
+            let snr_full = output_sqnr_db(&weights, &w_full, &x_eval, n_rows, in_dim, n_eval);
+            let snr_blk = output_sqnr_db(&weights, &w_blk, &x_eval, n_rows, in_dim, n_eval);
+            let gain_full = snr_full - snr_base;
+            let gain_blk = snr_blk - snr_base;
+            eprintln!(
+                "[ldlq correlated max/med={max_over_med:.1}x] {fmt:?}: base={snr_base:.2} dB, Blk256={snr_blk:.2} dB ({gain_blk:+.2} dB), FullDim={snr_full:.2} dB ({gain_full:+.2} dB)"
+            );
+            if matches!(
+                fmt,
+                MoeMatrixFormat::AbsVq4d256
+                    | MoeMatrixFormat::AbsVq4096
+                    | MoeMatrixFormat::AbsVq8d256
+            ) {
+                assert!(
+                    gain_full >= 2.0,
+                    "{fmt:?}: expected Full-Dim LDLQ gain >= +2.0 dB on held-out activations, got {gain_full:+.2} dB"
+                );
+                assert!(
+                    gain_blk >= 1.5,
+                    "{fmt:?}: expected Block-256 LDLQ gain >= +1.5 dB on held-out activations, got {gain_blk:+.2} dB"
+                );
+            } else {
+                assert!(
+                    gain_full >= 1.5,
+                    "{fmt:?}: expected Full-Dim LDLQ gain >= +1.5 dB, got {gain_full:+.2} dB"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn w2_pooled_fallback_handles_sparse_experts_cleanly() {
+        use crate::dsv41::{Dsv41Config, Dsv41ModelWeights, Dsv41RopeScaling, Dsv41ScoringFunc};
+
+        let cfg = Dsv41Config {
+            vocab_size: 32,
+            bos_token_id: 0,
+            eos_token_id: 1,
+            pad_token_id: 2,
+            image_token_id: 31,
+            hidden_size: 256,
+            moe_intermediate_size: 256,
+            num_hidden_layers: 1,
+            num_nextn_predict_layers: 0,
+            num_attention_heads: 4,
+            head_dim: 32,
+            qk_rope_head_dim: 8,
+            q_lora_rank: 32,
+            o_lora_rank: 32,
+            o_groups: 2,
+            rms_norm_eps: 1e-6,
+            max_position_embeddings: 1024,
+            sliding_window: 8,
+            compress_ratios: vec![0],
+            kv_source_layer_ids: Vec::new(),
+            index_source_layer_ids: Vec::new(),
+            rope_theta: 10_000.0,
+            compress_rope_theta: 160_000.0,
+            rope_scaling: Dsv41RopeScaling::default(),
+            index_n_heads: 4,
+            index_head_dim: 16,
+            index_topk: 4,
+            candidate_source_layer_id: None,
+            candidate_topk_blocks: 2,
+            candidate_block_size: 2,
+            hc_mult: 4,
+            hc_sinkhorn_iters: 10,
+            hc_eps: 1e-6,
+            n_routed_experts: 8,
+            n_shared_experts: 1,
+            num_experts_per_tok: 2,
+            scoring_func: Dsv41ScoringFunc::SqrtSoftplus,
+            gate_temp: 1.0,
+            norm_topk_prob: true,
+            routed_scaling_factor: 1.5,
+            swiglu_limit: 10.0,
+            engram_layer_ids: Vec::new(),
+            engram_num_embeddings: Vec::new(),
+            engram_max_ngram_size: 3,
+            engram_vocab_size: 16,
+            engram_n_heads: 2,
+            engram_head_dim: 32,
+            engram_pad_token_id: 2,
+            engram_compressed_vocab_size: 32,
+            dspark_block_size: 0,
+            dspark_noise_token_id: 30,
+            dspark_target_layer_ids: Vec::new(),
+            dspark_markov_rank: 0,
+            dspark_n_routed_experts: 0,
+            dspark_num_experts_per_tok: 0,
+        };
+        let model = Dsv41ModelWeights::new_synthetic(&cfg, 0x51a0_0003);
+        let lw = &model.layers[0];
+        let mut rng = 0x51a0_0004_u64;
+        // Only 10 tokens with 8 experts & topk=2 => total 20 token-expert assignments (< 8 for most experts!).
+        let seq_len = 10usize;
+        let x_ffn: Vec<f32> = (0..seq_len * cfg.hidden_size)
+            .map(|_| rand_normal(&mut rng))
+            .collect();
+
+        let factors = collect_layer_ldlq_factors(
+            &cfg,
+            lw,
+            &x_ffn,
+            seq_len,
+            DEFAULT_LDLQ_DAMP,
+            DEFAULT_MIN_EXPERT_TOKENS,
+            None,
+        );
+        assert_eq!(
+            factors.num_dedicated_w2_experts + factors.num_pooled_w2_experts,
+            cfg.n_routed_experts
+        );
+        assert!(
+            factors.num_pooled_w2_experts > 0,
+            "sparse routing should exercise pooled W2 fallback"
+        );
+        // Every expert (dedicated or pooled fallback) must quantize cleanly with finite scales.
+        let (codes, scales) = encode_expert_weight_hybrid_ldlq(
+            &lw.ffn.experts_w2,
+            LdlqExpertProj::W2,
+            MoeMatrixFormat::AbsVq4d256,
+            8,
+            &factors,
+            None,
+        )
+        .unwrap();
+        assert_eq!(codes.len(), cfg.n_routed_experts * 256 * 96);
+        assert_eq!(scales.len(), cfg.n_routed_experts * 256 * 2);
+        for chunk in scales.as_chunks::<2>().0 {
+            let v = f16::from_le_bytes(*chunk).to_f32();
+            assert!(v.is_finite(), "non-finite f16 scale produced by fallback");
+        }
+    }
+}
