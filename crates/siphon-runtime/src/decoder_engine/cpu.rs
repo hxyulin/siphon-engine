@@ -22,8 +22,8 @@ use siphon::{
 
 use crate::{
     decoder_engine::{
-        DEFAULT_DECODER_PREFILL_CHUNK, DecoderBackend, DecoderKvAddressing, GenericDecoderEngine,
-        MAX_DECODER_LOGIT_ROWS, norm_plus_one_flag,
+        DEFAULT_DECODER_PREFILL_CHUNK, DecoderBackend, DecoderKvAddressing, DecoderLoadOptions,
+        GenericDecoderEngine, MAX_DECODER_LOGIT_ROWS, StageInput, StageRange, norm_plus_one_flag,
     },
     kv_pool::SwaPrefixSnapshot,
     linear_weights::{
@@ -37,7 +37,7 @@ use super::common::{
     DecoderDimSummary, DecoderScratchSizes, LoadedDecoderWeights, allocate_layer_kv_caches,
     copy_layer_kv_snapshot_to_host, decoder_weight_bytes, load_decoder_core_weights,
     mamba_snapshot_layout, need_sep_mlp, open_decoder_checkpoint, resolve_prefill_chunk,
-    restore_layer_kv_snapshot_from_host, swa_snapshot_layout,
+    resolve_stage, restore_layer_kv_snapshot_from_host, swa_snapshot_layout,
 };
 
 /// Maximum concurrent request slots supported by [`CpuDecoderBackend`].
@@ -70,11 +70,12 @@ struct CpuExec {
 /// [`RustCpuRuntime`] and [`RustHybridPool`].
 pub struct CpuDecoderBackend {
     spec: DecoderArchSpec,
+    stage: StageRange,
     exec: CpuExec,
-    embed_tokens: HostEmbedTable,
+    embed_tokens: Option<HostEmbedTable>,
     layers: Vec<GenericLayerWeights<Vec<u8>>>,
-    final_norm: Vec<u8>,
-    lm_head: LinearWeight<Vec<u8>>,
+    final_norm: Option<Vec<u8>>,
+    lm_head: Option<LinearWeight<Vec<u8>>>,
     total_weight_bytes: usize,
     capacity: usize,
     max_chunk: usize,
@@ -114,8 +115,16 @@ impl GenericCpuDecoderModel {
     /// Auto-detects `config.json`, loads weights (`BF16`, `NVFP4`, `MXFP8`, `FP8`, or `INT8`),
     /// allocates KV caches, and constructs a ready-to-run [`GenericCpuDecoderModel`].
     pub fn load(model_dir: impl AsRef<Path>, capacity: usize, max_batch: usize) -> Result<Self> {
-        let max_batch = max_batch.clamp(1, MAX_GENERIC_CPU_BATCH);
-        let backend = CpuDecoderBackend::load(model_dir.as_ref(), capacity, max_batch)?;
+        Self::load_with_options(model_dir, DecoderLoadOptions::bf16(capacity, max_batch))
+    }
+
+    /// Auto-detects `config.json` and loads a CPU decoder according to `opts`.
+    pub fn load_with_options(
+        model_dir: impl AsRef<Path>,
+        opts: DecoderLoadOptions<'_>,
+    ) -> Result<Self> {
+        let max_batch = opts.max_batch.clamp(1, MAX_GENERIC_CPU_BATCH);
+        let backend = CpuDecoderBackend::load_with_options(model_dir.as_ref(), opts)?;
         let cap = backend.capacity;
         let max_chunk = backend.max_chunk;
         Self::from_backend(backend, cap, max_batch, max_chunk)
@@ -129,8 +138,11 @@ impl GenericCpuDecoderModel {
         max_batch: usize,
     ) -> Result<Self> {
         let max_batch = max_batch.clamp(1, MAX_GENERIC_CPU_BATCH);
-        let backend =
-            CpuDecoderBackend::load_with_spec(model_dir.as_ref(), spec, capacity, max_batch)?;
+        let backend = CpuDecoderBackend::load_with_spec_and_options(
+            model_dir.as_ref(),
+            spec,
+            DecoderLoadOptions::bf16(capacity, max_batch),
+        )?;
         let cap = backend.capacity;
         let max_chunk = backend.max_chunk;
         Self::from_backend(backend, cap, max_batch, max_chunk)
@@ -140,8 +152,13 @@ impl GenericCpuDecoderModel {
 impl CpuDecoderBackend {
     /// Loads a dense Hugging Face checkpoint onto CPU RAM driven by `config.json`.
     pub fn load(model_dir: &Path, capacity: usize, max_batch: usize) -> Result<Self> {
+        Self::load_with_options(model_dir, DecoderLoadOptions::bf16(capacity, max_batch))
+    }
+
+    /// Loads a dense Hugging Face checkpoint (or pipeline stage) onto CPU RAM according to `opts`.
+    pub fn load_with_options(model_dir: &Path, opts: DecoderLoadOptions<'_>) -> Result<Self> {
         let spec = DecoderArchSpec::from_hf_config_json(model_dir)?;
-        Self::load_with_spec(model_dir, spec, capacity, max_batch)
+        Self::load_with_spec_and_options(model_dir, spec, opts)
     }
 
     /// Loads a dense checkpoint onto CPU RAM using an explicit [`DecoderArchSpec`].
@@ -151,12 +168,35 @@ impl CpuDecoderBackend {
         capacity: usize,
         max_batch: usize,
     ) -> Result<Self> {
+        Self::load_with_spec_and_options(
+            model_dir,
+            spec,
+            DecoderLoadOptions::bf16(capacity, max_batch),
+        )
+    }
+
+    /// Loads a dense checkpoint (or pipeline stage) onto CPU RAM using an explicit
+    /// [`DecoderArchSpec`] and [`DecoderLoadOptions`].
+    #[expect(
+        clippy::too_many_lines,
+        reason = "loads DecoderArchSpec stage weights, KV caches, and activation scratch buffers onto CPU"
+    )]
+    pub fn load_with_spec_and_options(
+        model_dir: &Path,
+        spec: DecoderArchSpec,
+        opts: DecoderLoadOptions<'_>,
+    ) -> Result<Self> {
         let t0 = Instant::now();
         spec.validate()?;
         ensure!(
             is_dense_cpu_supported(&spec),
             "CpuDecoderBackend requires a dense GQA architecture (DenseSwiGlu or DenseRelu2), got `{}`",
             spec.arch_name
+        );
+        let stage = resolve_stage(&spec, opts.stage)?;
+        ensure!(
+            opts.dflash_dir.is_none() || stage.is_full(),
+            "DFlash-2 speculative drafter requires a full single-stage model"
         );
 
         let configured_threads = std::env::var("SIPHON_CPU_THREADS")
@@ -172,20 +212,30 @@ impl CpuDecoderBackend {
         let alloc = HostAllocator;
 
         let h = spec.hidden;
-        let embed_tokens = HostEmbedTable::load(&index, &scheme.embed_name(), spec.vocab, h)?;
+        let embed_tokens = if stage.has_embed {
+            Some(HostEmbedTable::load(
+                &index,
+                &scheme.embed_name(),
+                spec.vocab,
+                h,
+            )?)
+        } else {
+            None
+        };
 
-        let dims = DecoderDimSummary::from_spec(&spec, DecoderKvMode::Bf16);
+        let dims = DecoderDimSummary::from_spec_range(&spec, stage, DecoderKvMode::Bf16);
         let LoadedDecoderWeights {
             layers,
             final_norm,
             lm_head,
-        } = load_decoder_core_weights(&index, &alloc, &spec, &scheme)?;
+        } = load_decoder_core_weights(&index, &alloc, &spec, &scheme, stage)?;
 
-        let total_weight_bytes = decoder_weight_bytes(0, &layers, &final_norm, &lm_head);
-        let sizing = dims.kv_sizing(capacity);
-        let max_batch = max_batch.clamp(1, MAX_GENERIC_CPU_BATCH);
+        let total_weight_bytes =
+            decoder_weight_bytes(0, &layers, final_norm.as_ref(), lm_head.as_ref());
+        let sizing = dims.kv_sizing(opts.capacity);
+        let max_batch = opts.max_batch.clamp(1, MAX_GENERIC_CPU_BATCH);
         let (kv_caches, _) =
-            allocate_layer_kv_caches(&spec, &alloc, sizing, max_batch, DecoderKvMode::Bf16)?;
+            allocate_layer_kv_caches(&spec, &alloc, sizing, max_batch, DecoderKvMode::Bf16, stage)?;
 
         let max_chunk = resolve_prefill_chunk(DEFAULT_DECODER_PREFILL_CHUNK, 16, false);
         let scratch = DecoderScratchSizes::from_dims(
@@ -193,7 +243,8 @@ impl CpuDecoderBackend {
             &dims,
             max_chunk,
             need_sep_mlp(&layers),
-            matches!(lm_head, LinearWeight::Bf16 { .. }),
+            matches!(lm_head, Some(LinearWeight::Bf16 { .. })),
+            stage.has_lm_head,
             0,
         );
         let one_le = f32_to_bf16(1.0_f32).to_le_bytes();
@@ -202,13 +253,18 @@ impl CpuDecoderBackend {
             ones_bf16.extend_from_slice(&one_le);
         }
 
+        let embed_mib = embed_tokens
+            .as_ref()
+            .map_or(0.0, |e| e.host_byte_len() as f64 / (1024.0 * 1024.0));
         eprintln!(
-            "[generic-cpu] loaded {} ({} layers, {}, {:.2} GiB weights, {:.1} MiB embed) in {:.2}s",
+            "[generic-cpu] loaded {} (layers {}..{}/{}, {}, {:.2} GiB weights, {:.1} MiB embed) in {:.2}s",
             spec.arch_name,
-            spec.layers.len(),
+            stage.start_layer,
+            stage.end_layer,
+            stage.total_layers,
             runtime.device_name(),
             total_weight_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-            embed_tokens.host_byte_len() as f64 / (1024.0 * 1024.0),
+            embed_mib,
             t0.elapsed().as_secs_f64(),
         );
 
@@ -237,6 +293,7 @@ impl CpuDecoderBackend {
             logits_bytes: vec![0u8; scratch.logits_f32_bytes],
             argmax_bytes: vec![0u8; scratch.logit_rows * 4],
             spec,
+            stage,
             exec: CpuExec {
                 runtime,
                 pool,
@@ -257,17 +314,17 @@ impl CpuDecoderBackend {
 
     #[expect(
         clippy::too_many_lines,
-        reason = "executes one full CPU forward chunk across all layers via laminar_runtime::cpu_rust"
+        reason = "executes one full CPU forward chunk across all stage layers via laminar_runtime::cpu_rust"
     )]
     fn forward_chunk_impl(
         &mut self,
-        tokens: &[u32],
+        input: StageInput<'_>,
+        n_toks: usize,
         kv_mode: DecoderKvAddressing<'_>,
         compute_logits: bool,
         all_rows_logits: bool,
         run_argmax: bool,
     ) -> Result<()> {
-        let n_toks = tokens.len();
         ensure!(
             n_toks <= self.max_chunk,
             "chunk length {n_toks} exceeds max_chunk {}",
@@ -277,13 +334,34 @@ impl CpuDecoderBackend {
         let vocab = self.spec.vocab;
         let emb_bytes = n_toks * h * 2;
 
-        // 1. Embedding gather (NVFP4 or BF16) + optional weightless norm / scale.
-        self.embed_tokens.gather_rows_to_bf16_bytes(
-            tokens,
-            self.spec.embed.norm,
-            self.spec.embed.scale,
-            &mut self.residual[..emb_bytes],
-        )?;
+        // 1. Embedding gather (stage 0) or hidden-state upload (pipeline stage > 0).
+        match input {
+            StageInput::Tokens(tokens) => {
+                ensure!(
+                    tokens.len() == n_toks,
+                    "StageInput::Tokens len {} != n_toks {n_toks}",
+                    tokens.len()
+                );
+                let embed = self
+                    .embed_tokens
+                    .as_ref()
+                    .context("StageInput::Tokens sent to a stage without embed_tokens")?;
+                embed.gather_rows_to_bf16_bytes(
+                    tokens,
+                    self.spec.embed.norm,
+                    self.spec.embed.scale,
+                    &mut self.residual[..emb_bytes],
+                )?;
+            }
+            StageInput::HiddenBf16(hidden) => {
+                ensure!(
+                    hidden.len() == emb_bytes,
+                    "StageInput::HiddenBf16 byte len {} != expected {emb_bytes}",
+                    hidden.len()
+                );
+                self.residual[..emb_bytes].copy_from_slice(hidden);
+            }
+        }
 
         let mut slot_slices_buf =
             [(0usize, 0usize, 0usize, 0usize, 0usize); MAX_DECODER_LOGIT_ROWS];
@@ -314,10 +392,11 @@ impl CpuDecoderBackend {
             DecoderKvAddressing::BatchedSlots { .. } => 1,
         };
 
-        // 2. Decoder layers.
-        for l in 0..self.spec.layers.len() {
-            let lspec = &self.spec.layers[l];
-            let lw = &mut self.layers[l];
+        // 2. Decoder layers for this stage.
+        for local_l in 0..self.layers.len() {
+            let global_l = self.stage.start_layer + local_l;
+            let lspec = &self.spec.layers[global_l];
+            let lw = &mut self.layers[local_l];
 
             // 2a. Sequence mixer (`None`, `GqaAttn`, or `Mamba2`).
             match (&lspec.mixer, &mut lw.mixer) {
@@ -400,7 +479,7 @@ impl CpuDecoderBackend {
                         let kv_len = rows_per_slice * kv_w * 2;
 
                         let (kv_k, kv_v, kv_base_bytes, kv_cap, is_ring) =
-                            match &mut self.kv_caches[l] {
+                            match &mut self.kv_caches[local_l] {
                                 LayerKvCache::SwaBf16 { k, v } => (
                                     k,
                                     v,
@@ -571,7 +650,7 @@ impl CpuDecoderBackend {
                         ssm: ssm_all,
                         conv_slot_bytes,
                         ssm_slot_bytes,
-                    } = &mut self.kv_caches[l]
+                    } = &mut self.kv_caches[local_l]
                     else {
                         unreachable!("Mamba2 layer missing Mamba2State");
                     };
@@ -978,7 +1057,15 @@ impl CpuDecoderBackend {
         }
 
         // 3. Final RMSNorm + LM Head + output_multiplier + optional softcap + optional argmax.
-        if compute_logits {
+        if compute_logits && self.stage.has_lm_head {
+            let final_norm = self
+                .final_norm
+                .as_mut()
+                .context("tail stage missing final_norm")?;
+            let lm_head = self
+                .lm_head
+                .as_mut()
+                .context("tail stage missing lm_head")?;
             let (rows, row_byte_off) = if all_rows_logits {
                 (n_toks, 0usize)
             } else {
@@ -987,7 +1074,7 @@ impl CpuDecoderBackend {
             let norm_bytes = rows * h * 2;
             self.exec.rmsnorm_bf16(
                 &mut self.residual[row_byte_off..row_byte_off + norm_bytes],
-                &mut self.final_norm,
+                final_norm,
                 &mut self.normed[..norm_bytes],
                 rows,
                 h,
@@ -995,7 +1082,7 @@ impl CpuDecoderBackend {
             )?;
             self.exec.lm_head_logits(
                 &mut self.normed[..norm_bytes],
-                &mut self.lm_head,
+                lm_head,
                 &mut self.lm_bf16,
                 &mut self.logits_bytes[..rows * vocab * 4],
                 rows,
@@ -1044,6 +1131,10 @@ impl DecoderBackend for CpuDecoderBackend {
         MAX_GENERIC_CPU_BATCH
     }
 
+    fn stage_range(&self) -> StageRange {
+        self.stage
+    }
+
     fn forward_chunk(
         &mut self,
         tokens: &[u32],
@@ -1052,10 +1143,48 @@ impl DecoderBackend for CpuDecoderBackend {
         all_rows_logits: bool,
         run_argmax: bool,
     ) -> Result<()> {
-        self.forward_chunk_impl(tokens, kv_mode, compute_logits, all_rows_logits, run_argmax)
+        self.forward_chunk_impl(
+            StageInput::Tokens(tokens),
+            tokens.len(),
+            kv_mode,
+            compute_logits,
+            all_rows_logits,
+            run_argmax,
+        )
+    }
+
+    fn forward_hidden_chunk(
+        &mut self,
+        input: StageInput<'_>,
+        n_toks: usize,
+        kv_mode: DecoderKvAddressing<'_>,
+        compute_logits: bool,
+        all_rows_logits: bool,
+        run_argmax: bool,
+    ) -> Result<()> {
+        self.forward_chunk_impl(
+            input,
+            n_toks,
+            kv_mode,
+            compute_logits,
+            all_rows_logits,
+            run_argmax,
+        )
+    }
+
+    fn read_hidden_bf16(&self, n_toks: usize, dst: &mut [u8]) -> Result<()> {
+        let bytes = n_toks * self.spec.hidden * 2;
+        ensure!(
+            dst.len() == bytes,
+            "read_hidden_bf16 dst len {} != expected {bytes}",
+            dst.len()
+        );
+        dst.copy_from_slice(&self.residual[..bytes]);
+        Ok(())
     }
 
     fn read_logits(&self, rows: usize) -> Result<Vec<f32>> {
+        ensure!(self.stage.has_lm_head, "stage has no lm_head");
         Ok(self.logits_bytes[..rows * self.spec.vocab * 4]
             .as_chunks::<4>()
             .0
@@ -1065,6 +1194,7 @@ impl DecoderBackend for CpuDecoderBackend {
     }
 
     fn read_argmax(&self, rows: usize) -> Result<Vec<u32>> {
+        ensure!(self.stage.has_lm_head, "stage has no lm_head");
         Ok(self.argmax_bytes[..rows * 4]
             .as_chunks::<4>()
             .0
@@ -1074,6 +1204,7 @@ impl DecoderBackend for CpuDecoderBackend {
     }
 
     fn read_argmax_one(&self) -> Result<u32> {
+        ensure!(self.stage.has_lm_head, "stage has no lm_head");
         Ok(u32::from_le_bytes(
             self.argmax_bytes[0..4].try_into().expect("4 bytes"),
         ))
@@ -1087,7 +1218,11 @@ impl DecoderBackend for CpuDecoderBackend {
         mamba_snapshot_layout(&self.kv_caches)
     }
 
-    fn copy_swa_snapshot_to_host(&self, slot: usize, snap: &mut SwaPrefixSnapshot) -> Result<()> {
+    fn copy_swa_snapshot_to_host(
+        &mut self,
+        slot: usize,
+        snap: &mut SwaPrefixSnapshot,
+    ) -> Result<()> {
         copy_layer_kv_snapshot_to_host(
             &self.kv_caches,
             self.swa_slot_bytes,

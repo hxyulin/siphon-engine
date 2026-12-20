@@ -75,6 +75,7 @@ impl GpuArchCaps {
         }
         match (self.cc_major, self.cc_minor) {
             (12, 0) => "sm_120a".to_owned(),
+            (12, 1) => "sm_121a".to_owned(),
             (10, 0) => "sm_100a".to_owned(),
             (maj, min) if maj > 0 => format!("sm_{maj}{min}"),
             _ => KERNEL_ARCH.to_owned(),
@@ -119,7 +120,7 @@ impl GpuArchCaps {
             } else if cfg!(sm89) {
                 "RTX 40-series (Ada, sm_89) GPUs"
             } else {
-                "RTX 50-series and RTX PRO Blackwell (sm_120) GPUs"
+                "RTX 50-series, RTX PRO Blackwell, and DGX Spark (sm_120/sm_121) GPUs"
             };
             ensure!(
                 KERNEL_ARCH.trim_end_matches('a') == device,
@@ -142,11 +143,12 @@ impl GpuArchCaps {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| match (major, minor) {
                 (12, 0) => "sm_120a".to_owned(),
+                (12, 1) => "sm_121a".to_owned(),
                 (10, 0) => "sm_100a".to_owned(),
                 _ => device.clone(),
             });
-        let sm89_mode = !arch.starts_with("sm_120");
-        let cluster16 = if sm89_mode {
+        let sm89_mode = !(arch.starts_with("sm_120") || arch.starts_with("sm_121"));
+        let cluster16 = if sm89_mode || arch.starts_with("sm_121") {
             false
         } else {
             match env::var("SIPHON_CLUSTER16").as_deref() {
@@ -155,7 +157,10 @@ impl GpuArchCaps {
                 _ => gpu_name_supports_cluster16(&name),
             }
         };
-        let cublas_fallback = !matches!(arch.as_str(), "sm_120a" | "sm_89" | "sm_86" | "sm_80");
+        let cublas_fallback = !matches!(
+            arch.as_str(),
+            "sm_120a" | "sm_121a" | "sm_89" | "sm_86" | "sm_80"
+        );
         let fast_math = cfg!(fast_math) || env::var("SIPHON_FAST_MATH").as_deref() == Ok("1");
         Ok(Self {
             cc_major: major,
@@ -166,6 +171,19 @@ impl GpuArchCaps {
             cublas_fallback,
             fast_math,
         })
+    }
+}
+
+fn cc_to_arch(cc: &str) -> String {
+    match cc.trim() {
+        "8.0" => "sm_80".to_owned(),
+        "8.6" => "sm_86".to_owned(),
+        "8.9" => "sm_89".to_owned(),
+        "10.0" => "sm_100a".to_owned(),
+        "12.0" => "sm_120a".to_owned(),
+        "12.1" => "sm_121a".to_owned(),
+        other if other.starts_with("sm_") => other.to_owned(),
+        other => format!("sm_{}", other.replace('.', "")),
     }
 }
 
@@ -208,14 +226,14 @@ pub fn runtime_arch_caps() -> GpuArchCaps {
     if cfg!(feature = "aot-embed") {
         return GpuArchCaps::from_compile_defaults();
     }
-    if let Some((arch, name)) = siphon_kernels::detect_nvidia_gpu() {
+    if let Some((cc, name)) = siphon_kernels::detect_nvidia_gpu() {
         let arch = env::var("SIPHON_CUDA_ARCH")
             .ok()
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or(arch);
+            .unwrap_or_else(|| cc_to_arch(&cc));
         let (cc_major, cc_minor) = parse_cc_from_arch(&arch);
-        let sm89_mode = !arch.starts_with("sm_120");
-        let cluster16 = if sm89_mode {
+        let sm89_mode = !(arch.starts_with("sm_120") || arch.starts_with("sm_121"));
+        let cluster16 = if sm89_mode || arch.starts_with("sm_121") {
             false
         } else {
             match env::var("SIPHON_CLUSTER16").as_deref() {
@@ -224,7 +242,10 @@ pub fn runtime_arch_caps() -> GpuArchCaps {
                 _ => gpu_name_supports_cluster16(&name),
             }
         };
-        let cublas_fallback = !matches!(arch.as_str(), "sm_120a" | "sm_89" | "sm_86" | "sm_80");
+        let cublas_fallback = !matches!(
+            arch.as_str(),
+            "sm_120a" | "sm_121a" | "sm_89" | "sm_86" | "sm_80"
+        );
         let fast_math = cfg!(fast_math) || env::var("SIPHON_FAST_MATH").as_deref() == Ok("1");
         return GpuArchCaps {
             cc_major,
@@ -260,6 +281,38 @@ pub(crate) fn is_cublas_fallback() -> bool {
     runtime_arch_caps().cublas_fallback
 }
 
+#[cfg(target_os = "linux")]
+fn read_linux_meminfo() -> Option<(usize, usize)> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    parse_proc_meminfo(&text)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_meminfo(text: &str) -> Option<(usize, usize)> {
+    let mut total_kib = None;
+    let mut avail_kib = None;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            total_kib = rest
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse::<usize>().ok());
+        } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            avail_kib = rest
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse::<usize>().ok());
+        }
+        if total_kib.is_some() && avail_kib.is_some() {
+            break;
+        }
+    }
+    Some((
+        total_kib?.saturating_mul(1024),
+        avail_kib?.saturating_mul(1024),
+    ))
+}
+
 /// One CUDA device and the stream every op launches on.
 ///
 /// All work runs on that one stream, so cudarc's per-buffer events, which order work
@@ -272,6 +325,8 @@ pub struct Gpu {
     ctx: Arc<CudaContext>,
     stream: Arc<CudaStream>,
     caps: GpuArchCaps,
+    ordinal: usize,
+    is_integrated: bool,
 }
 
 impl Gpu {
@@ -285,6 +340,9 @@ impl Gpu {
         let ctx =
             CudaContext::new(ordinal).with_context(|| format!("opening CUDA device {ordinal}"))?;
         let caps = GpuArchCaps::detect_from_context(&ctx, ordinal)?;
+        let is_integrated = ctx
+            .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_INTEGRATED)
+            .is_ok_and(|v| v != 0);
         if let Ok(mut guard) = ACTIVE_ARCH_CAPS.write() {
             *guard = Some(caps);
         }
@@ -292,7 +350,107 @@ impl Gpu {
         // afterwards goes through the one stream below, which orders all work itself.
         unsafe { ctx.disable_event_tracking() };
         let stream = ctx.new_stream()?;
-        Ok(Self { ctx, stream, caps })
+        Ok(Self {
+            ctx,
+            stream,
+            caps,
+            ordinal,
+            is_integrated,
+        })
+    }
+
+    /// Returns the number of available CUDA devices on this host.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the CUDA driver cannot be initialized or queried.
+    pub fn device_count() -> anyhow::Result<usize> {
+        let count = CudaContext::device_count().context("querying CUDA device count")?;
+        usize::try_from(count).context("negative CUDA device count")
+    }
+
+    /// Returns whether CUDA device `src_ordinal` can directly access memory on `dst_ordinal`
+    /// over PCIe or NVLink peer-to-peer (P2P).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the CUDA driver cannot be initialized, an ordinal is invalid, or
+    /// `cuDeviceCanAccessPeer` fails.
+    pub fn can_access_peer(src_ordinal: usize, dst_ordinal: usize) -> anyhow::Result<bool> {
+        if src_ordinal == dst_ordinal {
+            return Ok(false);
+        }
+        cudarc::driver::result::init().context("initializing CUDA driver for P2P query")?;
+        let src_idx =
+            std::ffi::c_int::try_from(src_ordinal).context("source CUDA ordinal out of range")?;
+        let dst_idx =
+            std::ffi::c_int::try_from(dst_ordinal).context("peer CUDA ordinal out of range")?;
+        let src_dev = cudarc::driver::result::device::get(src_idx)
+            .with_context(|| format!("resolving CUDA device {src_ordinal}"))?;
+        let dst_dev = cudarc::driver::result::device::get(dst_idx)
+            .with_context(|| format!("resolving CUDA device {dst_ordinal}"))?;
+        let mut can_access: std::ffi::c_int = 0;
+        // SAFETY: `src_dev` and `dst_dev` are valid handles from `cuDeviceGet`, and
+        // `can_access` is a writable stack `c_int`.
+        unsafe { sys::cuDeviceCanAccessPeer(&raw mut can_access, src_dev, dst_dev) }
+            .result()
+            .with_context(|| {
+                format!("querying P2P capability from CUDA device {src_ordinal} to {dst_ordinal}")
+            })?;
+        Ok(can_access != 0)
+    }
+
+    /// Enables direct peer-to-peer (P2P) memory access from `self` to `peer` if supported.
+    ///
+    /// Returns `Ok(true)` if P2P access is enabled (including when already enabled), and
+    /// `Ok(false)` when `self` and `peer` are the same device or P2P is unsupported.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if capability probing, binding `self`'s context, or
+    /// `cuCtxEnablePeerAccess` fails with an unexpected CUDA error.
+    pub fn enable_peer_access(&self, peer: &Self) -> anyhow::Result<bool> {
+        if self.ordinal == peer.ordinal {
+            return Ok(false);
+        }
+        if !Self::can_access_peer(self.ordinal, peer.ordinal)? {
+            return Ok(false);
+        }
+        self.ctx.bind_to_thread().with_context(|| {
+            format!(
+                "binding CUDA device {} before enabling P2P to device {}",
+                self.ordinal, peer.ordinal
+            )
+        })?;
+        // SAFETY: `self.ctx` is bound to the calling thread, `peer.ctx.cu_ctx()` is a live
+        // CUDA context on a peer-accessible device, and flags must be 0 per the CUDA Driver API.
+        let status = unsafe { sys::cuCtxEnablePeerAccess(peer.ctx.cu_ctx(), 0) };
+        match status {
+            sys::CUresult::CUDA_SUCCESS | sys::CUresult::CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED => {
+                Ok(true)
+            }
+            other => {
+                other.result().with_context(|| {
+                    format!(
+                        "enabling CUDA P2P access from device {} to device {}",
+                        self.ordinal, peer.ordinal
+                    )
+                })?;
+                Ok(true)
+            }
+        }
+    }
+
+    /// Zero-based CUDA device ordinal.
+    #[must_use]
+    pub const fn ordinal(&self) -> usize {
+        self.ordinal
+    }
+
+    /// True when this GPU shares unified system memory with the host CPU (e.g. DGX Spark GB10).
+    #[must_use]
+    pub const fn is_integrated(&self) -> bool {
+        self.is_integrated
     }
 
     /// Runtime architecture capabilities detected for this device.
@@ -343,6 +501,9 @@ impl Gpu {
             let hz = f64::from(clock_khz) * 1e3;
             let bytes_per_transfer = f64::from(bus_bits) / 8.0;
             Ok(2.0 * hz * bytes_per_transfer)
+        } else if (self.caps.cc_major, self.caps.cc_minor) == (12, 1) || self.is_integrated {
+            // DGX Spark GB10 unified LPDDR5X (~273 GB/s).
+            Ok(273e9)
         } else {
             Ok(if self.caps.sm89_mode {
                 1.008e12
@@ -410,7 +571,30 @@ impl Gpu {
         use sys::CUmemPool_attribute as A;
 
         self.ctx.bind_to_thread()?;
-        let (free, total) = self.ctx.mem_get_info()?;
+        let (driver_free, driver_total) = self.ctx.mem_get_info()?;
+        let (free, total) = {
+            #[cfg(target_os = "linux")]
+            {
+                if self.is_integrated
+                    && let Some((sys_total, sys_avail)) = read_linux_meminfo()
+                {
+                    const SAFETY_MARGIN_BYTES: usize = 2 << 30;
+                    let total = if driver_total > 0 {
+                        driver_total
+                    } else {
+                        sys_total
+                    };
+                    let floor = sys_avail.saturating_sub(SAFETY_MARGIN_BYTES).min(total);
+                    (driver_free.max(floor), total)
+                } else {
+                    (driver_free, driver_total)
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                (driver_free, driver_total)
+            }
+        };
         // SAFETY: the device comes from a live context, and each attribute below is a u64.
         let pool = unsafe { cudarc::driver::result::device::get_mem_pool(self.ctx.cu_device()) }?;
         let attribute = |attr| -> anyhow::Result<usize> {
@@ -1876,5 +2060,46 @@ impl<K: Eq + Hash> GraphCache<K> {
         let graph = self.0.get(key).context("cached CUDA graph is missing")?;
         graph.launch()?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cc_to_arch_and_arch_name_handle_sm_121a() {
+        assert_eq!(cc_to_arch("12.0"), "sm_120a");
+        assert_eq!(cc_to_arch("12.1"), "sm_121a");
+        assert_eq!(cc_to_arch("8.9"), "sm_89");
+        assert_eq!(cc_to_arch("sm_121a"), "sm_121a");
+        assert_eq!(parse_cc_from_arch("sm_121a"), (12, 1));
+        assert_eq!(parse_cc_from_arch("sm_120a"), (12, 0));
+
+        let caps = GpuArchCaps {
+            cc_major: 12,
+            cc_minor: 1,
+            sm89_mode: false,
+            block_scaled_mma: true,
+            cluster16: false,
+            cublas_fallback: false,
+            fast_math: false,
+        };
+        if !cfg!(feature = "aot-embed") && env::var("SIPHON_CUDA_ARCH").is_err() {
+            assert_eq!(caps.arch_name(), "sm_121a");
+        }
+    }
+
+    #[test]
+    fn parse_proc_meminfo_extracts_total_and_available_bytes() {
+        let sample = "\
+MemTotal:       131072000 kB
+MemFree:         20000000 kB
+MemAvailable:   120000000 kB
+";
+        assert_eq!(
+            parse_proc_meminfo(sample),
+            Some((131_072_000 * 1024, 120_000_000 * 1024))
+        );
     }
 }

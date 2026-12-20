@@ -84,7 +84,13 @@ pub use gpu::{
     runtime_arch_caps, runtime_block_scaled_mma,
 };
 
-pub use decoder_engine::{CpuDecoderBackend, GenericCpuDecoderModel};
+pub use decoder_engine::{
+    ActivationWireFormat, CpuDecoderBackend, GenericCpuDecoderModel, LocalChannelTransport,
+    PipelineDecoderBackend, PipelineDecoderEngine, StageRange, TcpStageTransport,
+    serve_tcp_stage_worker, serve_tcp_stage_worker_forever,
+};
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub use decoder_engine::{GenericTpCudaDecoderModel, TpCudaDecoderBackend};
 #[cfg(feature = "vulkan")]
 pub use decoder_engine::{GenericVulkanDecoderModel, VulkanDecoderBackend};
 

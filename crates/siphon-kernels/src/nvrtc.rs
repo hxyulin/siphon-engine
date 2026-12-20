@@ -160,10 +160,10 @@ pub fn compile_cubin_nvrtc(
         "--std=c++20".to_owned(),
         format!("-DSIPHON_CLUSTER16={}", u8::from(cluster16)),
     ];
-    if arch != "sm_120a" {
+    if !matches!(arch, "sm_120a" | "sm_121a") {
         opts.push("-DSIPHON_SM89=1".to_owned());
     }
-    if !matches!(arch, "sm_120a" | "sm_89" | "sm_86" | "sm_80") {
+    if !matches!(arch, "sm_120a" | "sm_121a" | "sm_89" | "sm_86" | "sm_80") {
         opts.push("-DSIPHON_CUBLAS_FALLBACK=1".to_owned());
     }
     if fast_math {
@@ -460,7 +460,7 @@ impl NvrtcApi {
         }
     }
 
-    fn load() -> anyhow::Result<Self> {
+    fn candidate_paths() -> Vec<String> {
         let mut candidates: Vec<String> = Vec::new();
         if let Ok(explicit) = env::var(ENV_NVRTC_PATH)
             && !explicit.trim().is_empty()
@@ -468,7 +468,12 @@ impl NvrtcApi {
             candidates.push(explicit);
         }
         let mut push_root_libs = |root: &Path| {
-            for libdir in ["lib64", "lib", "targets/x86_64-linux/lib"] {
+            for libdir in [
+                "lib64",
+                "lib",
+                "targets/x86_64-linux/lib",
+                "targets/sbsa-linux/lib",
+            ] {
                 for soname in ["libnvrtc.so.13", "libnvrtc.so.12", "libnvrtc.so"] {
                     let p = root.join(libdir).join(soname);
                     if p.is_file() {
@@ -494,9 +499,12 @@ impl NvrtcApi {
         for soname in ["libnvrtc.so.13", "libnvrtc.so.12", "libnvrtc.so"] {
             candidates.push(soname.to_owned());
         }
+        candidates
+    }
 
+    fn load() -> anyhow::Result<Self> {
         let mut last_err = None;
-        for cand in candidates {
+        for cand in Self::candidate_paths() {
             match DynLib::open(&cand) {
                 Ok(lib) => {
                     let nvrtc_version_fn = load_sym!(

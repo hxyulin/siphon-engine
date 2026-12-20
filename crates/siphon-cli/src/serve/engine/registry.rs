@@ -211,6 +211,8 @@ fn resolve_serve_decoder_opts<'a>(
             max_batch,
             kv_mode,
             dflash_dir,
+            device_ordinal: opts.gpu_index,
+            stage: None,
         },
         dflash_desc,
     }
@@ -330,6 +332,433 @@ pub(super) fn start_generic_cuda(
         );
         Ok((model, extra))
     })
+}
+
+/// Loads any dense GQA/MoE checkpoint sharded across `2..=8` local NVIDIA CUDA GPUs via
+/// `GenericTpCudaDecoderModel` and spawns Siphon's continuous-batching serving worker thread.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub(super) fn start_generic_tp_cuda(
+    options: &Options,
+    stop: Vec<u32>,
+    spec: &DecoderArchSpec,
+    devices: Vec<usize>,
+) -> Result<Engine> {
+    use anyhow::Context as _;
+    use siphon_runtime::decoder_engine::GenericTpCudaDecoderModel;
+
+    let arch_name = spec.arch_name.clone();
+    start_generic_engine(
+        "siphon-generic-tp-cuda",
+        "CUDA-TP",
+        options,
+        stop,
+        move |opts| {
+            anyhow::ensure!(
+                opts.vision.is_none(),
+                "--vision is not yet supported with CUDA tensor parallelism (--parallel tp)"
+            );
+            let plan = resolve_serve_decoder_opts(opts, &arch_name, 32_768, 65_536, 16);
+            anyhow::ensure!(
+                plan.load_opts.dflash_dir.is_none(),
+                "DFlash-2 speculative drafter is not yet supported with CUDA tensor parallelism (--parallel tp)"
+            );
+            let model = GenericTpCudaDecoderModel::load_with_options(
+                &opts.model_dir,
+                &devices,
+                plan.load_opts,
+            )
+            .with_context(|| {
+                format!("loading CUDA TP model `{arch_name}` across devices {devices:?}")
+            })?;
+            let extra = format!(
+                " | tp={} ({}) | kv={:?}",
+                model.backend().world_size(),
+                if model.backend().is_p2p() {
+                    "P2P"
+                } else {
+                    "HostPinned"
+                },
+                model.kv_mode(),
+            );
+            Ok((model, extra))
+        },
+    )
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+pub(super) fn start_generic_tp_cuda(
+    _options: &Options,
+    _stop: Vec<u32>,
+    _spec: &DecoderArchSpec,
+    _devices: Vec<usize>,
+) -> Result<Engine> {
+    anyhow::bail!(
+        "tensor parallelism (--parallel tp) currently requires NVIDIA CUDA on Linux or Windows"
+    )
+}
+
+/// Configuration for loading a local multi-device, remote TCP, or hybrid
+/// [`siphon_runtime::PipelineDecoderEngine`].
+pub(crate) struct PipelineLoadConfig<'a> {
+    pub model_dir: &'a Path,
+    pub spec: &'a DecoderArchSpec,
+    pub backend: siphon::BackendKind,
+    pub devices: &'a [usize],
+    pub default_device: usize,
+    pub pp_peers: &'a [String],
+    pub wire_fmt: siphon_runtime::ActivationWireFormat,
+    pub layer_split: &'a [usize],
+    pub local_layers: Option<(usize, usize)>,
+    pub capacity: usize,
+    pub max_batch: usize,
+    pub kv_mode: siphon::DecoderKvMode,
+}
+
+fn spawn_one_local_stage(
+    cfg: &PipelineLoadConfig<'_>,
+    idx: usize,
+    stage: siphon_runtime::StageRange,
+    dev_ord: usize,
+) -> Result<siphon_runtime::decoder_engine::transport::PendingLocalStage> {
+    use siphon_runtime::{
+        CpuDecoderBackend, LocalChannelTransport, decoder_engine::DecoderLoadOptions,
+    };
+
+    let dir = cfg.model_dir.to_path_buf();
+    let name = format!("stage{idx}-dev{dev_ord}");
+    let (capacity, max_batch, kv_mode, wire_fmt) =
+        (cfg.capacity, cfg.max_batch, cfg.kv_mode, cfg.wire_fmt);
+
+    match cfg.backend {
+        siphon::BackendKind::Cpu => LocalChannelTransport::spawn_async(
+            name,
+            move || {
+                let opts = DecoderLoadOptions::bf16(capacity, max_batch)
+                    .with_kv_mode(kv_mode)
+                    .with_device(dev_ord)
+                    .with_stage(stage);
+                CpuDecoderBackend::load_with_options(&dir, opts)
+            },
+            wire_fmt,
+        ),
+        siphon::BackendKind::Metal => {
+            #[cfg(target_os = "macos")]
+            {
+                LocalChannelTransport::spawn_async(
+                    name,
+                    move || {
+                        let opts = DecoderLoadOptions::bf16(capacity, max_batch)
+                            .with_kv_mode(kv_mode)
+                            .with_device(dev_ord)
+                            .with_stage(stage);
+                        siphon_runtime::decoder_engine::MetalDecoderBackend::load_with_options(
+                            &dir, opts,
+                        )
+                    },
+                    wire_fmt,
+                )
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = (dir, name, capacity, max_batch, kv_mode, wire_fmt);
+                anyhow::bail!("Metal pipeline stage requires macOS with Apple Silicon");
+            }
+        }
+        siphon::BackendKind::Cuda => {
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            {
+                LocalChannelTransport::spawn_async(
+                    name,
+                    move || {
+                        let opts = DecoderLoadOptions::bf16(capacity, max_batch)
+                            .with_kv_mode(kv_mode)
+                            .with_device(dev_ord)
+                            .with_stage(stage);
+                        siphon_runtime::decoder_engine::CudaDecoderBackend::load_with_options(
+                            &dir, opts,
+                        )
+                    },
+                    wire_fmt,
+                )
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+            {
+                let _ = (dir, name, capacity, max_batch, kv_mode, wire_fmt);
+                anyhow::bail!("CUDA pipeline stage requires Linux or Windows with an NVIDIA GPU");
+            }
+        }
+        siphon::BackendKind::Vulkan => {
+            #[cfg(feature = "vulkan")]
+            {
+                LocalChannelTransport::spawn_async(
+                    name,
+                    move || {
+                        let opts = DecoderLoadOptions::bf16(capacity, max_batch)
+                            .with_kv_mode(kv_mode)
+                            .with_device(dev_ord)
+                            .with_stage(stage);
+                        siphon_runtime::decoder_engine::VulkanDecoderBackend::load_with_options(
+                            &dir, opts,
+                        )
+                    },
+                    wire_fmt,
+                )
+            }
+            #[cfg(not(feature = "vulkan"))]
+            {
+                let _ = (dir, name, capacity, max_batch, kv_mode, wire_fmt);
+                anyhow::bail!(
+                    "Vulkan pipeline stage requires building siphon with `--features vulkan`"
+                );
+            }
+        }
+    }
+}
+
+fn spawn_local_pipeline_stages(
+    cfg: &PipelineLoadConfig<'_>,
+    stage_ranges: &[siphon_runtime::StageRange],
+    device_ordinals: &[usize],
+) -> Result<Vec<Box<dyn siphon_runtime::decoder_engine::StageTransport>>> {
+    anyhow::ensure!(
+        stage_ranges.len() == device_ordinals.len(),
+        "local stage count ({}) != local device count ({})",
+        stage_ranges.len(),
+        device_ordinals.len()
+    );
+
+    let mut pending = Vec::with_capacity(stage_ranges.len());
+    for (idx, (&stage, &dev_ord)) in stage_ranges.iter().zip(device_ordinals.iter()).enumerate() {
+        pending.push(spawn_one_local_stage(cfg, idx, stage, dev_ord)?);
+    }
+
+    let mut stages: Vec<Box<dyn siphon_runtime::decoder_engine::StageTransport>> =
+        Vec::with_capacity(pending.len());
+    for p in pending {
+        stages.push(Box::new(p.wait_ready()?));
+    }
+    Ok(stages)
+}
+
+fn build_local_prefix_stages(
+    prefix_layers: usize,
+    total_layers: usize,
+    num_local_stages: usize,
+    layer_split: &[usize],
+    num_remote_stages: usize,
+) -> Result<Vec<siphon_runtime::StageRange>> {
+    use siphon_runtime::StageRange;
+
+    anyhow::ensure!(
+        num_local_stages > 0 && num_local_stages <= prefix_layers,
+        "local stage count ({num_local_stages}) must be in 1..={prefix_layers}"
+    );
+    let counts: Vec<usize> = if layer_split.is_empty() {
+        let base = prefix_layers / num_local_stages;
+        let rem = prefix_layers % num_local_stages;
+        (0..num_local_stages)
+            .map(|i| base + usize::from(i < rem))
+            .collect()
+    } else {
+        anyhow::ensure!(
+            layer_split.len() == num_local_stages
+                || layer_split.len() == num_local_stages + num_remote_stages,
+            "--layer-split count ({}) must match local stage count ({num_local_stages}) or total stage count ({})",
+            layer_split.len(),
+            num_local_stages + num_remote_stages
+        );
+        let local = &layer_split[..num_local_stages];
+        let sum: usize = local.iter().sum();
+        anyhow::ensure!(
+            sum == prefix_layers,
+            "local --layer-split sum ({sum}) must match first --pp-peers start layer ({prefix_layers})"
+        );
+        for (i, &c) in local.iter().enumerate() {
+            anyhow::ensure!(c > 0, "--layer-split stage {i} must own at least 1 layer");
+        }
+        local.to_vec()
+    };
+
+    let mut cursor = 0usize;
+    let mut out = Vec::with_capacity(counts.len());
+    for (i, c) in counts.into_iter().enumerate() {
+        let end = cursor + c;
+        let stage = StageRange {
+            start_layer: cursor,
+            end_layer: end,
+            total_layers,
+            has_embed: i == 0,
+            has_lm_head: false,
+        };
+        stage.validate()?;
+        out.push(stage);
+        cursor = end;
+    }
+    Ok(out)
+}
+
+fn connect_remote_or_hybrid_stages(
+    cfg: &PipelineLoadConfig<'_>,
+    total_layers: usize,
+) -> Result<Vec<Box<dyn siphon_runtime::decoder_engine::StageTransport>>> {
+    use anyhow::Context as _;
+    use siphon_runtime::{TcpStageTransport, decoder_engine::StageTransport};
+
+    let mut remote_stages: Vec<Box<dyn StageTransport>> = Vec::with_capacity(cfg.pp_peers.len());
+    for addr in cfg.pp_peers {
+        let transport = TcpStageTransport::connect(addr)
+            .with_context(|| format!("connecting to pipeline worker peer {addr}"))?;
+        remote_stages.push(Box::new(transport));
+    }
+
+    let first_peer_start = remote_stages[0].handshake().stage.start_layer;
+    if let Some((start, end)) = cfg.local_layers {
+        anyhow::ensure!(
+            start == 0,
+            "coordinator --layers must start at 0 when paired with --pp-peers, got {start}..{end}"
+        );
+        anyhow::ensure!(
+            first_peer_start > 0,
+            "--layers {start}..{end} cannot be combined with --pp-peers when the first peer already starts at layer 0"
+        );
+        anyhow::ensure!(
+            end == first_peer_start,
+            "coordinator --layers 0..{end} must end where the first --pp-peers worker starts ({first_peer_start})"
+        );
+    }
+
+    if first_peer_start == 0 {
+        return Ok(remote_stages);
+    }
+
+    let local_devices: Vec<usize> = if cfg.devices.is_empty() {
+        vec![cfg.default_device]
+    } else {
+        cfg.devices.to_vec()
+    };
+    let local_ranges = build_local_prefix_stages(
+        first_peer_start,
+        total_layers,
+        local_devices.len(),
+        cfg.layer_split,
+        remote_stages.len(),
+    )?;
+    let mut combined = spawn_local_pipeline_stages(cfg, &local_ranges, &local_devices)?;
+    combined.extend(remote_stages);
+    Ok(combined)
+}
+
+/// Constructs a [`siphon_runtime::PipelineDecoderEngine`] from local multi-device stages,
+/// remote `--pp-peers` TCP workers, or a hybrid of local prefix stage(s) + remote peers.
+pub(crate) fn load_generic_pipeline(
+    cfg: &PipelineLoadConfig<'_>,
+) -> Result<siphon_runtime::PipelineDecoderEngine> {
+    use siphon_runtime::{PipelineDecoderEngine, StageRange};
+
+    anyhow::ensure!(
+        cfg.spec.is_generic_decoder_supported(),
+        "pipeline parallelism currently supports generic decoder checkpoints ({}); got `{}`",
+        ModelRegistry::supported_dense_arches().join(", "),
+        cfg.spec.arch_name
+    );
+    let total_layers = cfg.spec.layers.len();
+
+    let stages = if cfg.pp_peers.is_empty() {
+        anyhow::ensure!(
+            cfg.devices.len() >= 2,
+            "local pipeline parallelism requires at least 2 --devices (or --pp-peers)"
+        );
+        let stage_ranges = if cfg.layer_split.is_empty() {
+            StageRange::split_even(total_layers, cfg.devices.len())?
+        } else {
+            anyhow::ensure!(
+                cfg.layer_split.len() == cfg.devices.len(),
+                "--layer-split count ({}) must match --devices count ({})",
+                cfg.layer_split.len(),
+                cfg.devices.len()
+            );
+            let ranges = StageRange::split_by_counts(cfg.layer_split)?;
+            let covered = ranges.last().map_or(0, |r| r.end_layer);
+            anyhow::ensure!(
+                covered == total_layers,
+                "--layer-split sum ({covered}) must equal model total layers ({total_layers})"
+            );
+            ranges
+        };
+        spawn_local_pipeline_stages(cfg, &stage_ranges, cfg.devices)?
+    } else {
+        connect_remote_or_hybrid_stages(cfg, total_layers)?
+    };
+
+    PipelineDecoderEngine::from_stages(
+        cfg.spec.clone(),
+        stages,
+        cfg.wire_fmt,
+        cfg.capacity,
+        cfg.max_batch,
+    )
+}
+
+/// Loads a pipeline-parallel generic decoder across local `--devices` and/or remote `--pp-peers`
+/// and spawns Siphon's continuous-batching serving worker thread.
+pub(super) fn start_generic_pipeline(options: &Options, stop: Vec<u32>) -> Result<Engine> {
+    use anyhow::Context as _;
+    use siphon::DecoderKvMode;
+
+    let spec = DecoderArchSpec::from_hf_config_json(&options.model_dir)?;
+    anyhow::ensure!(
+        spec.is_generic_decoder_supported(),
+        "pipeline parallelism in `siphon serve` currently supports generic decoder checkpoints ({}); got `{}`",
+        ModelRegistry::supported_dense_arches().join(", "),
+        spec.arch_name
+    );
+
+    start_generic_engine(
+        "siphon-generic-pp",
+        "Pipeline",
+        options,
+        stop,
+        move |opts| {
+            let is_mg = spec.arch_name == "muse_glimmer";
+            let (default_cap, max_streams) = match opts.backend {
+                siphon::BackendKind::Cuda => (if is_mg { 65_536 } else { 32_768 }, 16),
+                siphon::BackendKind::Metal => (if is_mg { 32_768 } else { 16_384 }, 8),
+                siphon::BackendKind::Vulkan => (16_384, 8),
+                siphon::BackendKind::Cpu => (8_192, 16),
+            };
+            let capacity = opts.capacity.unwrap_or(default_cap).max(2048);
+            let max_batch = opts.streams.clamp(1, max_streams);
+            let kv_mode = if opts.kv.eq_ignore_ascii_case("bf16") {
+                DecoderKvMode::Bf16
+            } else if opts.kv.eq_ignore_ascii_case("nvfp4") || is_mg {
+                DecoderKvMode::Nvfp4
+            } else {
+                DecoderKvMode::Bf16
+            };
+            let model = load_generic_pipeline(&PipelineLoadConfig {
+                model_dir: &opts.model_dir,
+                spec: &spec,
+                backend: opts.backend,
+                devices: &opts.devices,
+                default_device: opts.gpu_index,
+                pp_peers: &opts.pp_peers,
+                wire_fmt: opts.pp_compress,
+                layer_split: &opts.layer_split,
+                local_layers: None,
+                capacity,
+                max_batch,
+                kv_mode,
+            })
+            .with_context(|| format!("loading pipeline model `{}`", spec.arch_name))?;
+            let extra = format!(
+                " | stages={} | wire={:?} | kv={:?}",
+                model.backend().num_stages(),
+                model.backend().wire_format(),
+                model.kv_mode(),
+            );
+            Ok((model, extra))
+        },
+    )
 }
 
 #[cfg(test)]

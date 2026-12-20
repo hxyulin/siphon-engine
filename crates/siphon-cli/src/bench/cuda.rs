@@ -62,8 +62,9 @@ fn run_mistral5_cuda(args: &Args) -> anyhow::Result<()> {
         } else {
             M5_DEFAULT_PREFILL_CHUNK.min(capacity)
         };
+        let device_ordinal = args.devices.first().copied().unwrap_or(0);
         Mistral5CudaModel::load_with_options(
-            0,
+            device_ordinal,
             &args.model_dir,
             capacity,
             max_chunk,
@@ -158,7 +159,8 @@ pub(super) fn run(args: Args) -> anyhow::Result<()> {
         dflash_dir = None;
     }
 
-    let gpu = Gpu::new(0)?;
+    let device_ordinal = args.devices.first().copied().unwrap_or(0);
+    let gpu = Gpu::new(device_ordinal)?;
     let config = Qwen4Config::load(&args.model_dir)?;
     let top_k_experts = config.num_experts_per_tok;
     let t0 = Instant::now();

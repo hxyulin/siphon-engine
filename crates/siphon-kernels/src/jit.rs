@@ -628,10 +628,10 @@ fn compile_cuda_cubin_nvcc(
         .arg("--expt-relaxed-constexpr")
         .arg(format!("--gpu-architecture={arch}"))
         .arg(format!("-DSIPHON_CLUSTER16={}", u8::from(cluster16)));
-    if arch != "sm_120a" {
+    if !matches!(arch, "sm_120a" | "sm_121a") {
         cmd.arg("-DSIPHON_SM89=1");
     }
-    if !matches!(arch, "sm_120a" | "sm_89" | "sm_86" | "sm_80") {
+    if !matches!(arch, "sm_120a" | "sm_121a" | "sm_89" | "sm_86" | "sm_80") {
         cmd.arg("-DSIPHON_CUBLAS_FALLBACK=1");
     }
     if fast_math {

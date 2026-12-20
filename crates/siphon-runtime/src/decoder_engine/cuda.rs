@@ -20,7 +20,7 @@ use cudarc::driver::{
 use siphon::{
     DecoderArchSpec, DecoderKvMode, FfnSpec, MAX_ATTN_PART_SLOTS, MixerSpec, MoeActivation,
     MuseGlimmerConfig, MuseGlimmerVramBudget, PosEncSpec, QkNormSpec, RouterKind, SamplingParams,
-    vision::PreparedImage,
+    arch_spec::TpShard, vision::PreparedImage,
 };
 use siphon_kernels::{
     CanonicalBundleSpec, CanonicalMoeKind, CanonicalWeightPrecision, KernelJitCache,
@@ -30,7 +30,7 @@ use siphon_kernels::{
 use crate::{
     decoder_engine::{
         DEFAULT_DECODER_PREFILL_CHUNK, DecoderBackend, DecoderKvAddressing, DecoderLoadOptions,
-        EncodedVisionBatch, GenericDecoderEngine, MAX_DECODER_LOGIT_ROWS,
+        EncodedVisionBatch, GenericDecoderEngine, MAX_DECODER_LOGIT_ROWS, StageInput, StageRange,
         apply_rope_and_kv_append_host, bf16_logits_to_f32_host, cpu::sigmoid_bias_grouped_topk_cpu,
         detect_loaded_weight_precisions, is_plus_one_norm, norm_plus_one_flag, run_gqa_attn_host,
     },
@@ -48,11 +48,12 @@ use crate::{
 use super::common::{
     AttnGeom, DecoderDimSummary, DecoderScratchSizes, LoadedDecoderWeights,
     allocate_layer_kv_caches, can_use_gpu_nvfp4_embed, copy_layer_kv_snapshot_to_host,
-    decoder_weight_bytes, load_and_validate_dense_gqa_spec, load_decoder_core_weights,
-    mamba_snapshot_layout, need_sep_mlp, open_decoder_checkpoint,
+    decoder_weight_bytes, load_and_validate_dense_gqa_spec, load_decoder_core_weights_sharded,
+    mamba_snapshot_layout, need_sep_mlp, open_decoder_checkpoint, resolve_stage,
     restore_layer_kv_snapshot_from_host, swa_snapshot_layout,
 };
 use super::dflash_cuda::{Dflash2CudaState, DflashCudaCtx, DflashCudaKernels, DflashVerifyScratch};
+use super::tp_cuda::TpCudaComm;
 
 /// Maximum concurrent request slots supported by [`CudaDecoderBackend`].
 pub const MAX_GENERIC_CUDA_BATCH: usize = MAX_DECODER_LOGIT_ROWS;
@@ -332,12 +333,13 @@ impl GenericCudaKernels {
 pub struct CudaDecoderBackend {
     gpu: Gpu,
     spec: DecoderArchSpec,
+    stage: StageRange,
     mg_cfg: Option<MuseGlimmerConfig>,
     kernels: GenericCudaKernels,
-    embed_tokens: CudaEmbedTable,
+    embed_tokens: Option<CudaEmbedTable>,
     layers: Vec<GenericLayerWeights<CudaSlice<u8>>>,
-    final_norm: CudaSlice<u8>,
-    lm_head: LinearWeight<CudaSlice<u8>>,
+    final_norm: Option<CudaSlice<u8>>,
+    lm_head: Option<LinearWeight<CudaSlice<u8>>>,
     target_weight_bytes: usize,
     total_weight_bytes: usize,
     kv_mode: DecoderKvMode,
@@ -387,6 +389,7 @@ pub struct CudaDecoderBackend {
     can_cuda_graph: bool,
     no_cuda_graph: bool,
     decode_graphs: GraphCache<DecodeGraphKey>,
+    tp_comm: Option<(usize, Arc<TpCudaComm>)>,
     dflash: Option<Dflash2CudaState>,
     vision: Option<MuseGlimmerVisionCuda>,
 }
@@ -455,8 +458,11 @@ impl GenericCudaDecoderModel {
             return Ok(());
         };
         let b = self.backend();
-        // Only check static Muse Glimmer budget when embeddings stay host-resident (default).
-        if matches!(b.embed_tokens, CudaEmbedTable::GpuNvfp4(_)) {
+        // Only check static Muse Glimmer budget on full single-GPU deployments with host embeddings.
+        if !b.stage.is_full()
+            || b.tp_comm.is_some()
+            || matches!(b.embed_tokens, Some(CudaEmbedTable::GpuNvfp4(_)))
+        {
             return Ok(());
         }
         let actual_target_w = b.target_weight_bytes;
@@ -529,50 +535,110 @@ impl CudaDecoderBackend {
 
     /// Loads a dense Hugging Face checkpoint onto NVIDIA CUDA with explicit KV cache precision
     /// and optional `DFlash-2` speculative drafter.
+    pub fn load_with_options(model_dir: &Path, opts: DecoderLoadOptions<'_>) -> Result<Self> {
+        let gpu = Gpu::new(opts.device_ordinal)?;
+        Self::load_with_gpu_and_tp(model_dir, opts, gpu, TpShard::NONE, None)
+    }
+
+    /// Loads one tensor-parallel shard onto a pre-opened CUDA `gpu` paired with shared
+    /// communicator `tp_comm`.
+    pub(crate) fn load_tp_rank(
+        model_dir: &Path,
+        opts: DecoderLoadOptions<'_>,
+        gpu: Gpu,
+        tp: TpShard,
+        tp_comm: Arc<TpCudaComm>,
+    ) -> Result<Self> {
+        tp.validate()?;
+        ensure!(
+            tp.world_size == tp_comm.world_size(),
+            "TpShard.world_size ({}) != TpCudaComm.world_size ({})",
+            tp.world_size,
+            tp_comm.world_size()
+        );
+        Self::load_with_gpu_and_tp(model_dir, opts, gpu, tp, Some((tp.rank, tp_comm)))
+    }
+
+    /// Configured global KV token capacity for this backend.
+    #[inline]
+    #[must_use]
+    pub(super) const fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Synchronizes this backend's CUDA stream with the host.
+    pub(super) fn synchronize_stream(&self) -> Result<()> {
+        self.gpu.stream().synchronize()?;
+        Ok(())
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "loads DecoderArchSpec, canonical CUDA kernels, weights, hybrid KV caches, DFlash-2, and scratch buffers"
     )]
-    pub fn load_with_options(model_dir: &Path, opts: DecoderLoadOptions<'_>) -> Result<Self> {
+    fn load_with_gpu_and_tp(
+        model_dir: &Path,
+        opts: DecoderLoadOptions<'_>,
+        gpu: Gpu,
+        tp: TpShard,
+        tp_comm: Option<(usize, Arc<TpCudaComm>)>,
+    ) -> Result<Self> {
         let t0 = Instant::now();
-        let spec = load_and_validate_dense_gqa_spec(model_dir)?;
-        let mg_cfg = if spec.arch_name == "muse_glimmer" {
+        tp.validate()?;
+        gpu.context()
+            .bind_to_thread()
+            .with_context(|| format!("binding CUDA device {} context", gpu.ordinal()))?;
+        let full_spec = load_and_validate_dense_gqa_spec(model_dir)?;
+        let stage = resolve_stage(&full_spec, opts.stage)?;
+        ensure!(
+            opts.dflash_dir.is_none() || (stage.is_full() && !tp.is_sharded()),
+            "DFlash-2 speculative drafter requires a full single-GPU model"
+        );
+        let spec = full_spec.shard_for_tp(tp)?;
+        let mg_cfg = if full_spec.arch_name == "muse_glimmer" {
             MuseGlimmerConfig::load(model_dir).ok()
         } else {
             None
         };
 
-        let gpu = Gpu::new(0)?;
         let stream = gpu.stream();
 
-        let (index, scheme) = open_decoder_checkpoint(model_dir, &spec)?;
+        let (index, scheme) = open_decoder_checkpoint(model_dir, &full_spec)?;
 
         let h = spec.hidden;
         let embed_name = scheme.embed_name();
         let want_gpu_embed = std::env::var("SIPHON_CUDA_GPU_EMBED").ok().as_deref() == Some("1");
-        let embed_tokens = if want_gpu_embed && can_use_gpu_nvfp4_embed(&index, &spec, &embed_name)
-        {
-            CudaEmbedTable::GpuNvfp4(load_nvfp4_linear(
-                &index,
-                stream,
-                &embed_name,
-                spec.vocab,
-                h,
-            )?)
+        let embed_tokens = if stage.has_embed {
+            if want_gpu_embed && can_use_gpu_nvfp4_embed(&index, &full_spec, &embed_name) {
+                Some(CudaEmbedTable::GpuNvfp4(load_nvfp4_linear(
+                    &index,
+                    stream,
+                    &embed_name,
+                    spec.vocab,
+                    h,
+                )?))
+            } else {
+                Some(CudaEmbedTable::Host(HostEmbedTable::load(
+                    &index,
+                    &embed_name,
+                    spec.vocab,
+                    h,
+                )?))
+            }
         } else {
-            CudaEmbedTable::Host(HostEmbedTable::load(&index, &embed_name, spec.vocab, h)?)
+            None
         };
 
-        let dims = DecoderDimSummary::from_spec(&spec, opts.kv_mode);
+        let dims = DecoderDimSummary::from_spec_range(&spec, stage, opts.kv_mode);
         let LoadedDecoderWeights {
             layers,
             final_norm,
             lm_head,
-        } = load_decoder_core_weights(&index, stream, &spec, &scheme)?;
+        } = load_decoder_core_weights_sharded(&index, stream, &full_spec, &scheme, stage, tp)?;
         stream.synchronize()?;
 
-        let (layers_nvfp4, has_bf16) = detect_loaded_weight_precisions(&layers, &lm_head);
-        let include_nvfp4_embed = matches!(embed_tokens, CudaEmbedTable::GpuNvfp4(_));
+        let (layers_nvfp4, has_bf16) = detect_loaded_weight_precisions(&layers, lm_head.as_ref());
+        let include_nvfp4_embed = matches!(embed_tokens, Some(CudaEmbedTable::GpuNvfp4(_)));
         let has_nvfp4 = layers_nvfp4 || include_nvfp4_embed;
 
         // Exact k256 Split-K W4A16 is default for decode on both sm_120a and sm_89; Blackwell
@@ -645,13 +711,28 @@ impl CudaDecoderBackend {
         let sizing = dims.kv_sizing(opts.capacity);
         let effective_kv_mode = dims.effective_kv_mode();
         let (kv_caches, kv_bytes) =
-            allocate_layer_kv_caches(&spec, stream, sizing, max_batch, opts.kv_mode)?;
+            allocate_layer_kv_caches(&spec, stream, sizing, max_batch, opts.kv_mode, stage)?;
 
         let max_chunk = DEFAULT_DECODER_PREFILL_CHUNK;
-        let need_bf16_logits = matches!(lm_head, LinearWeight::Bf16 { .. });
+        if let Some((_, comm)) = &tp_comm {
+            ensure!(
+                comm.max_elems() >= max_chunk * h,
+                "TpCudaComm max_elems ({}) < required ({})",
+                comm.max_elems(),
+                max_chunk * h
+            );
+        }
+        let need_bf16_logits = matches!(lm_head, Some(LinearWeight::Bf16 { .. }));
         let sep_mlp = need_sep_mlp(&layers);
-        let scratch =
-            DecoderScratchSizes::from_dims(&spec, &dims, max_chunk, sep_mlp, need_bf16_logits, 16);
+        let scratch = DecoderScratchSizes::from_dims(
+            &spec,
+            &dims,
+            max_chunk,
+            sep_mlp,
+            need_bf16_logits,
+            stage.has_lm_head,
+            16,
+        );
         let logit_rows = scratch.logit_rows;
         let dflash = opts
             .dflash_dir
@@ -665,20 +746,24 @@ impl CudaDecoderBackend {
             );
         }
 
-        let embed_gpu_bytes = match &embed_tokens {
-            CudaEmbedTable::GpuNvfp4(e) => e.byte_len(),
-            CudaEmbedTable::Host(_) => 0,
+        let embed_gpu_bytes = match embed_tokens.as_ref() {
+            Some(CudaEmbedTable::GpuNvfp4(e)) => e.byte_len(),
+            Some(CudaEmbedTable::Host(_)) | None => 0,
         };
-        let embed_host_bytes = match &embed_tokens {
-            CudaEmbedTable::Host(t) => t.host_byte_len(),
-            CudaEmbedTable::GpuNvfp4(_) => 0,
+        let embed_host_bytes = match embed_tokens.as_ref() {
+            Some(CudaEmbedTable::Host(t)) => t.host_byte_len(),
+            Some(CudaEmbedTable::GpuNvfp4(_)) | None => 0,
         };
-        let target_weight_bytes =
-            decoder_weight_bytes(embed_gpu_bytes, &layers, &final_norm, &lm_head);
+        let target_weight_bytes = decoder_weight_bytes(
+            embed_gpu_bytes,
+            &layers,
+            final_norm.as_ref(),
+            lm_head.as_ref(),
+        );
         let total_weight_bytes =
             target_weight_bytes + dflash.as_ref().map_or(0, Dflash2CudaState::total_bytes);
 
-        let logits_bf16 = if need_bf16_logits {
+        let logits_bf16 = if stage.has_lm_head && need_bf16_logits {
             Some(stream.alloc_zeros::<u8>(scratch.logits_bf16_bytes)?)
         } else {
             None
@@ -761,43 +846,62 @@ impl CudaDecoderBackend {
         let verify_scratch =
             DflashVerifyScratch::alloc(stream, max_df_blk, max_df_slots, max_df_cand)?;
 
-        let can_cuda_graph = spec.is_dense_gqa()
-            && matches!(lm_head, LinearWeight::Nvfp4(_))
+        let tp_graph_ok = tp_comm.as_ref().is_none_or(|(_, c)| c.is_p2p());
+        let can_cuda_graph = tp_graph_ok
+            && (!stage.has_lm_head || matches!(lm_head, Some(LinearWeight::Nvfp4(_))))
             && kernels.qk_norm_rope_kv_bf16_batched.is_some()
             && kernels.gqa_attn_bf16_batched.is_some()
             && (!dims.has_nvfp4_kv
                 || (kernels.qk_norm_kv_nvfp4_batched.is_some()
                     && kernels.gqa_attn_nvfp4_splitk_batched.is_some()
                     && kernels.gqa_attn_splitk_reduce.is_some()))
-            && spec.layers.iter().all(|lspec| {
-                let MixerSpec::GqaAttn {
-                    n_q,
-                    n_kv,
-                    head_dim,
-                    ref pos_enc,
-                    qk_norm,
-                    ..
-                } = lspec.mixer
-                else {
-                    return false;
-                };
-                let full_rope = matches!(
-                    *pos_enc,
-                    PosEncSpec::Rope {
-                        partial_rotary_factor,
+            && spec.layers[stage.start_layer..stage.end_layer]
+                .iter()
+                .all(|lspec| {
+                    let MixerSpec::GqaAttn {
+                        n_q,
+                        n_kv,
+                        head_dim,
+                        ref pos_enc,
+                        qk_norm,
                         ..
-                    } if (partial_rotary_factor - 1.0).abs() < 1e-6
-                );
-                head_dim == 128
-                    && (n_q / n_kv) <= 16
-                    && matches!(qk_norm, QkNormSpec::Weightless { .. })
-                    && (matches!(pos_enc, PosEncSpec::None) || full_rope)
-            });
+                    } = lspec.mixer
+                    else {
+                        return false;
+                    };
+                    if !matches!(lspec.ffn, Some(FfnSpec::DenseSwiGlu { .. })) {
+                        return false;
+                    }
+                    let full_rope = matches!(
+                        *pos_enc,
+                        PosEncSpec::Rope {
+                            partial_rotary_factor,
+                            ..
+                        } if (partial_rotary_factor - 1.0).abs() < 1e-6
+                    );
+                    head_dim == 128
+                        && (n_q / n_kv) <= 16
+                        && matches!(qk_norm, QkNormSpec::Weightless { .. })
+                        && (matches!(pos_enc, PosEncSpec::None) || full_rope)
+                });
 
+        let tp_note = if tp.is_sharded() {
+            let mode = if tp_comm.as_ref().is_some_and(|(_, c)| c.is_p2p()) {
+                "P2P"
+            } else {
+                "HostPinned"
+            };
+            format!("tp={}/{} ({mode}), ", tp.rank, tp.world_size)
+        } else {
+            String::new()
+        };
         eprintln!(
-            "[generic-cuda] loaded {} ({} layers, {} canonical laminar_* kernels, kv={:?} {:.2} GiB, {:.2} GiB VRAM weights, {:.1} MiB host embed, prefill={:?}, graph={}) in {:.2}s",
+            "[generic-cuda] loaded {} on GPU {} ({tp_note}layers {}..{}/{}, {} canonical laminar_* kernels, kv={:?} {:.2} GiB, {:.2} GiB VRAM weights, {:.1} MiB host embed, prefill={:?}, graph={}) in {:.2}s",
             spec.arch_name,
-            spec.layers.len(),
+            gpu.ordinal(),
+            stage.start_layer,
+            stage.end_layer,
+            stage.total_layers,
             kernel_count,
             effective_kv_mode,
             kv_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
@@ -807,6 +911,12 @@ impl CudaDecoderBackend {
             can_cuda_graph && !no_cuda_graph,
             t0.elapsed().as_secs_f64(),
         );
+
+        let logits_f32_len = if stage.has_lm_head {
+            logit_rows * spec.vocab
+        } else {
+            1
+        };
 
         Ok(Self {
             embed_staging: vec![0u8; scratch.hidden_bytes],
@@ -834,7 +944,7 @@ impl CudaDecoderBackend {
             part_o: stream.alloc_zeros::<f32>(part_o_len)?,
             part_ml: stream.alloc_zeros::<f32>(part_ml_len)?,
             logits_bf16,
-            logits_f32: stream.alloc_zeros::<f32>(logit_rows * spec.vocab)?,
+            logits_f32: stream.alloc_zeros::<f32>(logits_f32_len)?,
             argmax_ids: stream.alloc_zeros::<u32>(logit_rows)?,
             act_q_u8: stream.alloc_zeros::<u8>(act_q_u8_len)?,
             act_q_sc: stream.alloc_zeros::<u8>(act_q_sc_len)?,
@@ -842,7 +952,11 @@ impl CudaDecoderBackend {
             verify_scratch,
             batch_pos_ids: stream.alloc_zeros::<u32>(logit_rows)?,
             batch_slot_offsets: stream.alloc_zeros::<u32>(logit_rows)?,
-            host_logits_f32: vec![0.0_f32; logit_rows * spec.vocab],
+            host_logits_f32: if stage.has_lm_head {
+                vec![0.0_f32; logit_rows * spec.vocab]
+            } else {
+                Vec::new()
+            },
             host_argmax_ids: vec![0u32; logit_rows],
             host_logits_valid: false,
             use_w4a4,
@@ -851,10 +965,12 @@ impl CudaDecoderBackend {
             can_cuda_graph,
             no_cuda_graph,
             decode_graphs: GraphCache::default(),
+            tp_comm,
             dflash,
             vision: None,
             gpu,
             spec,
+            stage,
             mg_cfg,
             kernels,
             embed_tokens,
@@ -935,7 +1051,11 @@ impl CudaDecoderBackend {
         let n_toks = tokens.len();
         let h = self.spec.hidden;
         let stream = self.gpu.stream();
-        match &self.embed_tokens {
+        let embed = self
+            .embed_tokens
+            .as_ref()
+            .context("StageInput::Tokens sent to a CUDA stage without embed_tokens")?;
+        match embed {
             CudaEmbedTable::Host(host_embed) => {
                 let emb_bytes = n_toks * h * 2;
                 host_embed.gather_rows_to_bf16_bytes(
@@ -981,6 +1101,43 @@ impl CudaDecoderBackend {
         Ok(())
     }
 
+    fn upload_stage_input(&mut self, input: StageInput<'_>, n_toks: usize) -> Result<()> {
+        match input {
+            StageInput::Tokens(tokens) => {
+                ensure!(
+                    tokens.len() == n_toks,
+                    "StageInput::Tokens len {} != n_toks {n_toks}",
+                    tokens.len()
+                );
+                self.upload_embeddings(tokens)
+            }
+            StageInput::HiddenBf16(hidden) => {
+                let expected = n_toks * self.spec.hidden * 2;
+                ensure!(
+                    hidden.len() == expected,
+                    "StageInput::HiddenBf16 byte len {} != expected {expected}",
+                    hidden.len()
+                );
+                self.gpu
+                    .stream()
+                    .memcpy_htod(hidden, &mut self.residual.slice_mut(0..expected))?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Performs an in-place tensor-parallel BF16 AllReduce across all TP ranks on
+    /// `self.sub_out[..n_toks * hidden]`. Zero-cost no-op when `self.tp_comm` is `None`.
+    #[inline]
+    fn maybe_tp_all_reduce_sub_out(&mut self, n_toks: usize) -> Result<()> {
+        if let Some((rank, comm)) = &self.tp_comm {
+            let stream = self.gpu.stream();
+            let n_elems = n_toks * self.spec.hidden;
+            comm.all_reduce_bf16_in_place(*rank, stream, &mut self.sub_out, n_elems)?;
+        }
+        Ok(())
+    }
+
     /// Checks whether this forward call can execute via a persistent CUDA graph, returning the
     /// graph cache key plus stack-resident `pos_ids` and `slot_offsets` arrays.
     fn try_plan_decode_graph(
@@ -993,7 +1150,11 @@ impl CudaDecoderBackend {
         [u32; MAX_DECODER_LOGIT_ROWS],
         [u32; MAX_DECODER_LOGIT_ROWS],
     )> {
-        if !self.can_cuda_graph || n_toks == 0 || n_toks > MAX_DECODER_LOGIT_ROWS {
+        if !self.can_cuda_graph
+            || self.tp_comm.as_ref().is_some_and(|(_, c)| !c.is_p2p())
+            || n_toks == 0
+            || n_toks > MAX_DECODER_LOGIT_ROWS
+        {
             return None;
         }
         let mut pos_host = [0u32; MAX_DECODER_LOGIT_ROWS];
@@ -1070,32 +1231,31 @@ impl CudaDecoderBackend {
 
     /// Enqueues the full decoder decode/verify body + final RMSNorm + LM head + optional argmax
     /// into the active CUDA stream for persistent CUDA graph capture.
-    fn enqueue_decode_graph_body(&self, key: DecodeGraphKey) -> Result<()> {
+    fn enqueue_decode_graph_body(&mut self, key: DecodeGraphKey) -> Result<()> {
         let n_toks = key.batch;
         let h = self.spec.hidden;
-        let stream = self.gpu.stream();
         let w4a4_on = self.use_w4a4 && n_toks > 1 && self.kernels.w4a4.is_some();
-
         let mut pre_normed_ready = false;
 
-        for l in 0..self.spec.layers.len() {
+        for local_l in 0..self.layers.len() {
+            let global_l = self.stage.start_layer + local_l;
             if key.capture_taps
                 && let Some(df) = self.dflash.as_ref()
             {
-                df.capture_tap_2d(stream, l, self.residual.device_ptr(stream).0, h, n_toks)?;
+                let stream = self.gpu.stream();
+                let res_ptr = self.residual.device_ptr(stream).0;
+                df.capture_tap_2d(stream, global_l, res_ptr, h, n_toks)?;
             }
 
-            let lspec = &self.spec.layers[l];
-            let lw = &self.layers[l];
-            let pre_mixer = lspec.pre_mixer_norm.unwrap_or(self.spec.final_norm);
-            let g = AttnGeom::from_mixer(&lspec.mixer);
-            let GenericMixerWeights::GqaAttn(ref attn) = lw.mixer else {
-                unreachable!("can_cuda_graph guarantees GQA attention");
-            };
+            let pre_mixer = self.spec.layers[global_l]
+                .pre_mixer_norm
+                .unwrap_or(self.spec.final_norm);
+            let g = AttnGeom::from_mixer(&self.spec.layers[global_l].mixer);
             let kv_w = g.n_kv * g.head_dim;
 
             if !pre_normed_ready {
-                let input_norm = lw
+                let stream = self.gpu.stream();
+                let input_norm = self.layers[local_l]
                     .input_norm
                     .as_ref()
                     .context("GQA layer requires input_norm")?;
@@ -1112,61 +1272,90 @@ impl CudaDecoderBackend {
                 )?;
             }
 
-            self.launch_qkv_projections(attn, n_toks, w4a4_on, false, false)?;
-            self.launch_layer_kv_attn_graph(l, g, key, kv_w)?;
-            self.launch_single_linear(
-                self.attn_out.device_ptr(stream).0,
-                &attn.o_proj,
-                self.sub_out.device_ptr(stream).0,
-                n_toks,
-                w4a4_on,
-                false,
-                false,
-            )?;
-            self.launch_post_attn_and_pre_ffn_norm(l, n_toks)?;
+            {
+                let GenericMixerWeights::GqaAttn(ref attn) = self.layers[local_l].mixer else {
+                    unreachable!("can_cuda_graph guarantees GQA attention");
+                };
+                self.launch_qkv_projections(attn, n_toks, w4a4_on, false, false)?;
+            }
+            self.launch_layer_kv_attn_graph(local_l, g, key, kv_w)?;
+            {
+                let stream = self.gpu.stream();
+                let GenericMixerWeights::GqaAttn(ref attn) = self.layers[local_l].mixer else {
+                    unreachable!("can_cuda_graph guarantees GQA attention");
+                };
+                self.launch_single_linear(
+                    self.attn_out.device_ptr(stream).0,
+                    &attn.o_proj,
+                    self.sub_out.device_ptr(stream).0,
+                    n_toks,
+                    w4a4_on,
+                    false,
+                    false,
+                )?;
+            }
+            self.maybe_tp_all_reduce_sub_out(n_toks)?;
+            self.launch_post_attn_and_pre_ffn_norm(local_l, n_toks)?;
 
-            let Some(FfnSpec::DenseSwiGlu { intermediate_size }) = lspec.ffn else {
+            let Some(&FfnSpec::DenseSwiGlu { intermediate_size }) =
+                self.spec.layers[global_l].ffn.as_ref()
+            else {
                 unreachable!("validated dense SwiGLU");
             };
-            let Some(GenericFfnWeights::Dense(ref ffn)) = lw.ffn else {
-                unreachable!("validated dense FFN weights");
-            };
-            self.launch_mlp_projections(
-                ffn,
-                intermediate_size,
-                false,
-                n_toks,
-                w4a4_on,
-                false,
-                false,
-            )?;
-            pre_normed_ready = self.launch_post_ffn_and_next_norm(l, n_toks)?;
+            {
+                let Some(GenericFfnWeights::Dense(ref ffn)) = self.layers[local_l].ffn else {
+                    unreachable!("validated dense FFN weights");
+                };
+                self.launch_mlp_projections(
+                    ffn,
+                    intermediate_size,
+                    false,
+                    n_toks,
+                    w4a4_on,
+                    false,
+                    false,
+                )?;
+            }
+            self.maybe_tp_all_reduce_sub_out(n_toks)?;
+            pre_normed_ready = self.launch_post_ffn_and_next_norm(local_l, n_toks)?;
         }
 
-        // Final RMSNorm + NVFP4 LM head + optional argmax across all `n_toks` rows.
+        if self.stage.has_lm_head {
+            self.enqueue_decode_graph_tail(n_toks, key.run_argmax)?;
+        }
+        Ok(())
+    }
+
+    fn enqueue_decode_graph_tail(&self, n_toks: usize, run_argmax: bool) -> Result<()> {
+        let stream = self.gpu.stream();
+        let final_norm = self
+            .final_norm
+            .as_ref()
+            .context("CUDA tail stage missing final_norm")?;
         launch_rmsnorm(
             stream,
             &self.kernels.rmsnorm_bf16,
             self.residual.device_ptr(stream).0,
-            self.final_norm.device_ptr(stream).0,
+            final_norm.device_ptr(stream).0,
             self.normed.device_ptr(stream).0,
             self.spec.final_norm.eps,
-            h as u32,
+            self.spec.hidden as u32,
             n_toks as u32,
             norm_plus_one_flag(self.spec.final_norm.kind),
         )?;
-        let LinearWeight::Nvfp4(lm) = &self.lm_head else {
+        let Some(LinearWeight::Nvfp4(lm)) = self.lm_head.as_ref() else {
             unreachable!("can_cuda_graph guarantees NVFP4 lm_head");
         };
-        self.launch_nvfp4_lm_head(lm, n_toks, key.run_argmax)
+        self.launch_nvfp4_lm_head(lm, n_toks, run_argmax)
     }
 
-    fn launch_post_attn_and_pre_ffn_norm(&self, l: usize, n_toks: usize) -> Result<()> {
+    fn launch_post_attn_and_pre_ffn_norm(&self, local_l: usize, n_toks: usize) -> Result<()> {
         let stream = self.gpu.stream();
         let h = self.spec.hidden;
         let n_elems_h = (n_toks * h) as u32;
-        let lspec = &self.spec.layers[l];
-        let lw = &self.layers[l];
+        let global_l = self.stage.start_layer + local_l;
+        let lspec = &self.spec.layers[global_l];
+        let lw = &self.layers[local_l];
         let has_ffn = lspec.ffn.is_some();
         let pre_ffn_spec = lspec.pre_ffn_norm.unwrap_or(self.spec.final_norm);
         let pre_ffn_w = lw.pre_ffn_norm.as_ref().or(lw.post_attn_norm.as_ref());
@@ -1243,17 +1432,19 @@ impl CudaDecoderBackend {
         Ok(())
     }
 
-    fn launch_post_ffn_and_next_norm(&self, l: usize, n_toks: usize) -> Result<bool> {
+    fn launch_post_ffn_and_next_norm(&self, local_l: usize, n_toks: usize) -> Result<bool> {
         let stream = self.gpu.stream();
         let h = self.spec.hidden;
         let n_elems_h = (n_toks * h) as u32;
-        let lspec = &self.spec.layers[l];
-        let lw = &self.layers[l];
+        let global_l = self.stage.start_layer + local_l;
+        let lspec = &self.spec.layers[global_l];
+        let lw = &self.layers[local_l];
         let pre_mixer = lspec.pre_mixer_norm.unwrap_or(self.spec.final_norm);
+        // Never fuse across pipeline stage boundaries: only fuse when `local_l + 1 < self.layers.len()`.
         let has_next_mixer_norm =
-            l + 1 < self.spec.layers.len() && self.layers[l + 1].input_norm.is_some();
+            local_l + 1 < self.layers.len() && self.layers[local_l + 1].input_norm.is_some();
         let next_pre_mixer = has_next_mixer_norm.then(|| {
-            self.spec.layers[l + 1]
+            self.spec.layers[global_l + 1]
                 .pre_mixer_norm
                 .unwrap_or(self.spec.final_norm)
         });
@@ -1261,12 +1452,15 @@ impl CudaDecoderBackend {
             && is_plus_one_norm(post_ffn.kind)
             && next_pre_mixer.is_none_or(|n| is_plus_one_norm(n.kind))
         {
-            let next_w =
-                if let Some(nw) = self.layers.get(l + 1).and_then(|x| x.input_norm.as_ref()) {
-                    nw.device_ptr(stream).0
-                } else {
-                    post_ffn_w.device_ptr(stream).0
-                };
+            let next_w = if let Some(nw) = self
+                .layers
+                .get(local_l + 1)
+                .and_then(|x| x.input_norm.as_ref())
+            {
+                nw.device_ptr(stream).0
+            } else {
+                post_ffn_w.device_ptr(stream).0
+            };
             let next_eps = next_pre_mixer.map_or(pre_mixer.eps, |n| n.eps);
             launch_post_norm_add_rmsnorm(
                 stream,
@@ -2130,13 +2324,14 @@ impl CudaDecoderBackend {
     )]
     fn launch_mamba2_mixer(
         &mut self,
-        layer: usize,
+        local_l: usize,
         kv_mode: DecoderKvAddressing<'_>,
         n_toks: usize,
         w4a4_on: bool,
         w4a4_prefill_on: bool,
         w4a8_prefill_on: bool,
     ) -> Result<()> {
+        let global_l = self.stage.start_layer + local_l;
         let MixerSpec::Mamba2 {
             num_heads: n_heads,
             head_dim,
@@ -2146,11 +2341,11 @@ impl CudaDecoderBackend {
             norm_group_size,
             time_step_limit,
             ..
-        } = self.spec.layers[layer].mixer
+        } = self.spec.layers[global_l].mixer
         else {
             unreachable!("validated Mamba2 mixer");
         };
-        let norm_eps = self.spec.layers[layer]
+        let norm_eps = self.spec.layers[global_l]
             .pre_mixer_norm
             .unwrap_or(self.spec.final_norm)
             .eps;
@@ -2191,7 +2386,7 @@ impl CudaDecoderBackend {
                 .mamba_norm_out
                 .as_ref()
                 .context("mamba_norm_out allocated")?;
-            let GenericMixerWeights::Mamba2(ref m) = self.layers[layer].mixer else {
+            let GenericMixerWeights::Mamba2(ref m) = self.layers[local_l].mixer else {
                 unreachable!("validated Mamba2 weights");
             };
             let cw = m.conv1d_w.device_ptr(stream).0;
@@ -2213,7 +2408,7 @@ impl CudaDecoderBackend {
             )
         };
 
-        let GenericMixerWeights::Mamba2(ref m) = self.layers[layer].mixer else {
+        let GenericMixerWeights::Mamba2(ref m) = self.layers[local_l].mixer else {
             unreachable!("validated Mamba2 weights");
         };
         self.launch_single_linear(
@@ -2263,7 +2458,7 @@ impl CudaDecoderBackend {
             ref mut ssm,
             conv_slot_bytes,
             ssm_slot_bytes,
-        } = self.kv_caches[layer]
+        } = self.kv_caches[local_l]
         else {
             unreachable!("validated Mamba2State cache");
         };
@@ -2353,7 +2548,7 @@ impl CudaDecoderBackend {
             }
         }
 
-        let GenericMixerWeights::Mamba2(ref m) = self.layers[layer].mixer else {
+        let GenericMixerWeights::Mamba2(ref m) = self.layers[local_l].mixer else {
             unreachable!("validated Mamba2 weights");
         };
         self.launch_single_linear(
@@ -2373,12 +2568,13 @@ impl CudaDecoderBackend {
     )]
     fn launch_moe_ffn(
         &mut self,
-        layer: usize,
+        local_l: usize,
         n_toks: usize,
         w4a4_on: bool,
         w4a4_prefill_on: bool,
         w4a8_prefill_on: bool,
     ) -> Result<()> {
+        let global_l = self.stage.start_layer + local_l;
         let Some(FfnSpec::Moe {
             num_experts,
             top_k,
@@ -2393,7 +2589,7 @@ impl CudaDecoderBackend {
             norm_topk_prob,
             route_scale: routed_scaling_factor,
             ..
-        }) = self.spec.layers[layer].ffn
+        }) = self.spec.layers[global_l].ffn
         else {
             bail!("CUDA generic MoE currently supports SigmoidBias + ReLU^2 only");
         };
@@ -2415,7 +2611,7 @@ impl CudaDecoderBackend {
             .as_ref()
             .context("siphon_router_gemm_bf16_f32 required for MoE")?;
         {
-            let Some(GenericFfnWeights::Moe(ref moe)) = self.layers[layer].ffn else {
+            let Some(GenericFfnWeights::Moe(ref moe)) = self.layers[local_l].ffn else {
                 unreachable!("validated MoE weights");
             };
             let LinearWeight::Bf16 { w: router_w, .. } = &moe.router_w else {
@@ -2443,7 +2639,7 @@ impl CudaDecoderBackend {
 
         let use_gpu_router = n_group <= 1 && (norm_topk_prob || top_k == 1);
         if use_gpu_router {
-            let Some(GenericFfnWeights::Moe(ref moe)) = self.layers[layer].ffn else {
+            let Some(GenericFfnWeights::Moe(ref moe)) = self.layers[local_l].ffn else {
                 unreachable!("validated MoE weights");
             };
             let topk_ids = self
@@ -2478,7 +2674,7 @@ impl CudaDecoderBackend {
             let logits_bytes = n_toks * num_experts * 4;
             let mut h_logits_bytes = vec![0u8; logits_bytes];
             stream.memcpy_dtoh(&router_logits.slice(0..logits_bytes), &mut h_logits_bytes)?;
-            let Some(GenericFfnWeights::Moe(ref moe)) = self.layers[layer].ffn else {
+            let Some(GenericFfnWeights::Moe(ref moe)) = self.layers[local_l].ffn else {
                 unreachable!("validated MoE weights");
             };
             let h_bias_bytes = stream.clone_dtoh(&moe.router_bias)?;
@@ -2510,7 +2706,7 @@ impl CudaDecoderBackend {
             stream.memcpy_htod(&ws_bytes, &mut topk_w_mut.slice_mut(0..tk_bytes))?;
         }
 
-        let Some(GenericFfnWeights::Moe(ref moe)) = self.layers[layer].ffn else {
+        let Some(GenericFfnWeights::Moe(ref moe)) = self.layers[local_l].ffn else {
             unreachable!("validated MoE weights");
         };
         let topk_ids = self
@@ -2712,31 +2908,34 @@ impl CudaDecoderBackend {
 
     #[expect(
         clippy::too_many_lines,
-        reason = "executes one full CUDA forward chunk across all layers with optional CUDA graph and vision splicing"
+        clippy::too_many_arguments,
+        reason = "executes one full CUDA forward chunk across all stage layers with optional CUDA graph and vision splicing"
     )]
     fn forward_chunk_impl(
         &mut self,
-        tokens: &[u32],
+        input: StageInput<'_>,
+        n_toks: usize,
         kv_mode: DecoderKvAddressing<'_>,
         compute_logits: bool,
         all_rows_logits: bool,
         run_argmax: bool,
         vision_spans: &[(usize, &CudaSlice<u8>, usize)],
     ) -> Result<()> {
-        let n_toks = tokens.len();
         let h = self.spec.hidden;
         let vocab = self.spec.vocab;
         self.host_logits_valid = false;
 
         // Fast persistent CUDA graph path for plain/batched decode (`B = 1..=16`) and DFlash-2 verify.
+        // Works for both full single-GPU models and staged pipeline workers (non-tail stages capture
+        // layers without `lm_head`).
+        let graph_tail_ok = !self.stage.has_lm_head || (compute_logits && all_rows_logits);
         if !self.no_cuda_graph
             && vision_spans.is_empty()
-            && compute_logits
-            && all_rows_logits
+            && graph_tail_ok
             && let Some((key, pos_host, off_host)) =
-                self.try_plan_decode_graph(n_toks, kv_mode, run_argmax)
+                self.try_plan_decode_graph(n_toks, kv_mode, run_argmax && self.stage.has_lm_head)
         {
-            self.upload_embeddings(tokens)?;
+            self.upload_stage_input(input, n_toks)?;
             let stream = Arc::clone(self.gpu.stream());
             stream.memcpy_htod(
                 &pos_host[..n_toks],
@@ -2750,8 +2949,10 @@ impl CudaDecoderBackend {
             }
             if !self.decode_graphs.contains_key(&key) {
                 let label = format!(
-                    "decoder_{}_b{}_ss{}_sp{}_tap{}_am{}",
+                    "decoder_{}_s{}_{}_b{}_ss{}_sp{}_tap{}_am{}",
                     self.spec.arch_name,
+                    self.stage.start_layer,
+                    self.stage.end_layer,
                     key.batch,
                     usize::from(key.single_slot_kv),
                     key.n_splits_global,
@@ -2799,8 +3000,8 @@ impl CudaDecoderBackend {
             )?;
         }
 
-        // 1. Embedding gather/lookup -> `residual`.
-        self.upload_embeddings(tokens)?;
+        // 1. Embedding gather/lookup (stage 0) or hidden-state upload (stage > 0) -> `residual`.
+        self.upload_stage_input(input, n_toks)?;
 
         // 2. Splice encoded vision patch embeddings over overlapping `<|patch|>` token positions.
         if !vision_spans.is_empty()
@@ -2829,20 +3030,27 @@ impl CudaDecoderBackend {
             && matches!(kv_mode, DecoderKvAddressing::SingleSlot { slot: 0, .. });
         let mut pre_normed_ready = false;
 
-        for l in 0..self.spec.layers.len() {
+        for local_l in 0..self.layers.len() {
+            let global_l = self.stage.start_layer + local_l;
             if capture_taps && let Some(df) = self.dflash.as_ref() {
                 let stream = self.gpu.stream();
-                df.capture_tap_2d(stream, l, self.residual.device_ptr(stream).0, h, n_toks)?;
+                df.capture_tap_2d(
+                    stream,
+                    global_l,
+                    self.residual.device_ptr(stream).0,
+                    h,
+                    n_toks,
+                )?;
             }
 
-            let lspec = &self.spec.layers[l];
+            let lspec = &self.spec.layers[global_l];
             let has_mixer = !matches!(lspec.mixer, MixerSpec::None);
             let has_ffn = lspec.ffn.is_some();
 
             if has_mixer {
                 let pre_mixer = lspec.pre_mixer_norm.unwrap_or(self.spec.final_norm);
                 if !pre_normed_ready {
-                    let input_norm = self.layers[l]
+                    let input_norm = self.layers[local_l]
                         .input_norm
                         .as_ref()
                         .context("mixer layer requires input_norm")?;
@@ -2865,7 +3073,8 @@ impl CudaDecoderBackend {
                         let g = AttnGeom::from_mixer(&lspec.mixer);
                         let q_w = g.n_q * g.head_dim;
                         let kv_w = g.n_kv * g.head_dim;
-                        let GenericMixerWeights::GqaAttn(ref attn) = self.layers[l].mixer else {
+                        let GenericMixerWeights::GqaAttn(ref attn) = self.layers[local_l].mixer
+                        else {
                             unreachable!("validated GQA weights");
                         };
                         self.launch_qkv_projections(
@@ -2903,7 +3112,7 @@ impl CudaDecoderBackend {
                                     global_limit,
                                 } => {
                                     self.launch_layer_kv_attn_single(
-                                        l,
+                                        local_l,
                                         g,
                                         slot,
                                         pos0,
@@ -2922,7 +3131,7 @@ impl CudaDecoderBackend {
                                     global_limits,
                                 } => {
                                     self.launch_layer_kv_attn_batched(
-                                        l,
+                                        local_l,
                                         g,
                                         slots,
                                         positions,
@@ -2960,7 +3169,7 @@ impl CudaDecoderBackend {
                                 }
                             };
                             let stream = self.gpu.stream();
-                            let GenericMixerWeights::GqaAttn(ref attn) = self.layers[l].mixer
+                            let GenericMixerWeights::GqaAttn(ref attn) = self.layers[local_l].mixer
                             else {
                                 unreachable!("validated GQA weights");
                             };
@@ -2970,7 +3179,7 @@ impl CudaDecoderBackend {
                                 let q_off = row_idx * q_w * 2;
                                 let kv_off = row_idx * kv_w * 2;
                                 let (kv_k, kv_v, kv_base_bytes, kv_cap, is_ring) =
-                                    match &mut self.kv_caches[l] {
+                                    match &mut self.kv_caches[local_l] {
                                         LayerKvCache::SwaBf16 { k, v } => (
                                             k,
                                             v,
@@ -3122,23 +3331,27 @@ impl CudaDecoderBackend {
                         }
 
                         // O proj.
-                        let stream = self.gpu.stream();
-                        let GenericMixerWeights::GqaAttn(ref attn) = self.layers[l].mixer else {
-                            unreachable!("validated GQA weights");
-                        };
-                        self.launch_single_linear(
-                            self.attn_out.device_ptr(stream).0,
-                            &attn.o_proj,
-                            self.sub_out.device_ptr(stream).0,
-                            n_toks,
-                            w4a4_on,
-                            w4a4_prefill_on,
-                            w4a8_prefill_on,
-                        )?;
+                        {
+                            let stream = self.gpu.stream();
+                            let GenericMixerWeights::GqaAttn(ref attn) = self.layers[local_l].mixer
+                            else {
+                                unreachable!("validated GQA weights");
+                            };
+                            self.launch_single_linear(
+                                self.attn_out.device_ptr(stream).0,
+                                &attn.o_proj,
+                                self.sub_out.device_ptr(stream).0,
+                                n_toks,
+                                w4a4_on,
+                                w4a4_prefill_on,
+                                w4a8_prefill_on,
+                            )?;
+                        }
+                        self.maybe_tp_all_reduce_sub_out(n_toks)?;
                     }
                     MixerSpec::Mamba2 { .. } => {
                         self.launch_mamba2_mixer(
-                            l,
+                            local_l,
                             kv_mode,
                             n_toks,
                             w4a4_on,
@@ -3150,16 +3363,16 @@ impl CudaDecoderBackend {
                 }
 
                 // Post-mixer norm + residual add + optional pre-FFN norm.
-                self.launch_post_attn_and_pre_ffn_norm(l, n_toks)?;
+                self.launch_post_attn_and_pre_ffn_norm(local_l, n_toks)?;
                 pre_normed_ready = false;
             } else if has_ffn {
                 // FFN-only layer (e.g. Nemotron-H `E` layer): run pre-FFN norm on residual.
                 let pre_ffn_spec = lspec.pre_ffn_norm.unwrap_or(self.spec.final_norm);
-                let pre_ffn_w = self.layers[l]
+                let pre_ffn_w = self.layers[local_l]
                     .pre_ffn_norm
                     .as_ref()
-                    .or(self.layers[l].post_attn_norm.as_ref())
-                    .or(self.layers[l].input_norm.as_ref())
+                    .or(self.layers[local_l].post_attn_norm.as_ref())
+                    .or(self.layers[local_l].input_norm.as_ref())
                     .context("FFN-only layer requires pre_ffn_norm")?;
                 let stream = self.gpu.stream();
                 launch_rmsnorm(
@@ -3176,10 +3389,11 @@ impl CudaDecoderBackend {
                 pre_normed_ready = false;
             }
 
-            if let Some(ffn_spec) = self.spec.layers[l].ffn.clone() {
+            if let Some(ffn_spec) = self.spec.layers[global_l].ffn.clone() {
                 match ffn_spec {
                     FfnSpec::DenseSwiGlu { intermediate_size } => {
-                        let Some(GenericFfnWeights::Dense(ref ffn)) = self.layers[l].ffn else {
+                        let Some(GenericFfnWeights::Dense(ref ffn)) = self.layers[local_l].ffn
+                        else {
                             unreachable!("validated dense FFN weights");
                         };
                         self.launch_mlp_projections(
@@ -3195,7 +3409,8 @@ impl CudaDecoderBackend {
                     FfnSpec::DenseRelu2 {
                         intermediate_size, ..
                     } => {
-                        let Some(GenericFfnWeights::Dense(ref ffn)) = self.layers[l].ffn else {
+                        let Some(GenericFfnWeights::Dense(ref ffn)) = self.layers[local_l].ffn
+                        else {
                             unreachable!("validated dense FFN weights");
                         };
                         self.launch_mlp_projections(
@@ -3209,14 +3424,29 @@ impl CudaDecoderBackend {
                         )?;
                     }
                     FfnSpec::Moe { .. } => {
-                        self.launch_moe_ffn(l, n_toks, w4a4_on, w4a4_prefill_on, w4a8_prefill_on)?;
+                        self.launch_moe_ffn(
+                            local_l,
+                            n_toks,
+                            w4a4_on,
+                            w4a4_prefill_on,
+                            w4a8_prefill_on,
+                        )?;
                     }
                 }
-                pre_normed_ready = self.launch_post_ffn_and_next_norm(l, n_toks)?;
+                self.maybe_tp_all_reduce_sub_out(n_toks)?;
+                pre_normed_ready = self.launch_post_ffn_and_next_norm(local_l, n_toks)?;
             }
         }
 
-        if compute_logits {
+        if compute_logits && self.stage.has_lm_head {
+            let final_norm = self
+                .final_norm
+                .as_ref()
+                .context("CUDA tail stage missing final_norm")?;
+            let lm_head = self
+                .lm_head
+                .as_ref()
+                .context("CUDA tail stage missing lm_head")?;
             let stream = self.gpu.stream();
             let (rows, row_byte_off) = if all_rows_logits {
                 (n_toks, 0u64)
@@ -3227,7 +3457,7 @@ impl CudaDecoderBackend {
                 stream,
                 &self.kernels.rmsnorm_bf16,
                 self.residual.device_ptr(stream).0 + row_byte_off,
-                self.final_norm.device_ptr(stream).0,
+                final_norm.device_ptr(stream).0,
                 self.normed.device_ptr(stream).0,
                 self.spec.final_norm.eps,
                 h as u32,
@@ -3235,7 +3465,7 @@ impl CudaDecoderBackend {
                 norm_plus_one_flag(self.spec.final_norm.kind),
             )?;
 
-            match &self.lm_head {
+            match lm_head {
                 LinearWeight::Nvfp4(lm) => {
                     self.launch_nvfp4_lm_head(lm, rows, run_argmax)?;
                 }
@@ -3684,6 +3914,10 @@ impl DecoderBackend for CudaDecoderBackend {
         self.kv_mode
     }
 
+    fn stage_range(&self) -> StageRange {
+        self.stage
+    }
+
     fn dflash_spec(&self) -> Option<Dflash2Spec> {
         self.dflash.as_ref().map(Dflash2CudaState::spec)
     }
@@ -3743,8 +3977,14 @@ impl DecoderBackend for CudaDecoderBackend {
             kernels: &self.kernels,
             df_kernels,
             target_spec: &self.spec,
-            target_embed: &self.embed_tokens,
-            target_lm_head: &self.lm_head,
+            target_embed: self
+                .embed_tokens
+                .as_ref()
+                .context("DFlash-2 requires full-stage embed_tokens")?,
+            target_lm_head: self
+                .lm_head
+                .as_ref()
+                .context("DFlash-2 requires full-stage lm_head")?,
             logits_f32: &self.logits_f32,
             use_w4a4: self.use_w4a4,
             lm_head_w4a4: self.lm_head_w4a4,
@@ -3849,13 +4089,47 @@ impl DecoderBackend for CudaDecoderBackend {
         run_argmax: bool,
     ) -> Result<()> {
         self.forward_chunk_impl(
-            tokens,
+            StageInput::Tokens(tokens),
+            tokens.len(),
             kv_mode,
             compute_logits,
             all_rows_logits,
             run_argmax,
             &[],
         )
+    }
+
+    fn forward_hidden_chunk(
+        &mut self,
+        input: StageInput<'_>,
+        n_toks: usize,
+        kv_mode: DecoderKvAddressing<'_>,
+        compute_logits: bool,
+        all_rows_logits: bool,
+        run_argmax: bool,
+    ) -> Result<()> {
+        self.forward_chunk_impl(
+            input,
+            n_toks,
+            kv_mode,
+            compute_logits,
+            all_rows_logits,
+            run_argmax,
+            &[],
+        )
+    }
+
+    fn read_hidden_bf16(&self, n_toks: usize, dst: &mut [u8]) -> Result<()> {
+        let bytes = n_toks * self.spec.hidden * 2;
+        ensure!(
+            dst.len() == bytes,
+            "read_hidden_bf16 dst len {} != expected {bytes}",
+            dst.len()
+        );
+        self.gpu
+            .stream()
+            .memcpy_dtoh(&self.residual.slice(0..bytes), dst)?;
+        Ok(())
     }
 
     fn forward_chunk_with_vision(
@@ -3868,7 +4142,8 @@ impl DecoderBackend for CudaDecoderBackend {
         vision_spans: &[(usize, &Self::VisionSpan, usize)],
     ) -> Result<()> {
         self.forward_chunk_impl(
-            tokens,
+            StageInput::Tokens(tokens),
+            tokens.len(),
             kv_mode,
             compute_logits,
             all_rows_logits,
@@ -3878,6 +4153,7 @@ impl DecoderBackend for CudaDecoderBackend {
     }
 
     fn read_logits(&self, rows: usize) -> Result<Vec<f32>> {
+        ensure!(self.stage.has_lm_head, "CUDA stage has no lm_head");
         let count = rows * self.spec.vocab;
         if self.host_logits_valid {
             return Ok(self.host_logits_f32[..count].to_vec());
@@ -3890,6 +4166,7 @@ impl DecoderBackend for CudaDecoderBackend {
     }
 
     fn read_argmax(&self, rows: usize) -> Result<Vec<u32>> {
+        ensure!(self.stage.has_lm_head, "CUDA stage has no lm_head");
         if self.host_logits_valid {
             return Ok(self.host_argmax_ids[..rows].to_vec());
         }
@@ -3901,6 +4178,7 @@ impl DecoderBackend for CudaDecoderBackend {
     }
 
     fn read_argmax_one(&self) -> Result<u32> {
+        ensure!(self.stage.has_lm_head, "CUDA stage has no lm_head");
         if self.host_logits_valid {
             return Ok(self.host_argmax_ids[0]);
         }
@@ -3929,7 +4207,11 @@ impl DecoderBackend for CudaDecoderBackend {
         }
     }
 
-    fn copy_swa_snapshot_to_host(&self, slot: usize, snap: &mut SwaPrefixSnapshot) -> Result<()> {
+    fn copy_swa_snapshot_to_host(
+        &mut self,
+        slot: usize,
+        snap: &mut SwaPrefixSnapshot,
+    ) -> Result<()> {
         let stream = self.gpu.stream();
         copy_layer_kv_snapshot_to_host(
             &self.kv_caches,
@@ -5063,6 +5345,8 @@ mod tests {
                 max_batch: 1,
                 kv_mode: DecoderKvMode::Nvfp4,
                 dflash_dir: Some(&dflash_dir),
+                device_ordinal: 0,
+                stage: None,
             },
         )?;
 
@@ -5156,6 +5440,8 @@ mod tests {
                 max_batch: 1,
                 kv_mode: DecoderKvMode::Nvfp4,
                 dflash_dir: Some(&dflash_dir),
+                device_ordinal: 0,
+                stage: None,
             },
         )?;
         model.attach_vision(&model_dir)?;

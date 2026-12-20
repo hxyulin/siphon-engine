@@ -20,6 +20,10 @@ mod dflash_cuda;
 mod dflash_metal;
 #[cfg(target_os = "macos")]
 mod metal;
+pub mod pipeline;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+mod tp_cuda;
+pub mod transport;
 #[cfg(feature = "vulkan")]
 mod vulkan;
 
@@ -48,8 +52,138 @@ pub use self::cpu::{CpuDecoderBackend, GenericCpuDecoderModel};
 pub use self::cuda::{CudaDecoderBackend, GenericCudaDecoderModel};
 #[cfg(target_os = "macos")]
 pub use self::metal::{GenericMetalDecoderModel, MetalDecoderBackend};
+pub use self::pipeline::{PipelineDecoderBackend, PipelineDecoderEngine};
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub use self::tp_cuda::{GenericTpCudaDecoderModel, TpCudaDecoderBackend};
+pub use self::transport::{
+    ActivationWireFormat, LocalChannelTransport, OwnedKvAddressing, StageForwardInput,
+    StageForwardOutput, StageHandshake, StageTransport, TcpStageTransport, serve_tcp_stage_worker,
+    serve_tcp_stage_worker_forever,
+};
 #[cfg(feature = "vulkan")]
 pub use self::vulkan::{GenericVulkanDecoderModel, VulkanDecoderBackend};
+
+/// Contiguous layer range `[start_layer, end_layer)` assigned to one pipeline stage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct StageRange {
+    /// Inclusive first global layer index owned by this stage.
+    pub start_layer: usize,
+    /// Exclusive end global layer index owned by this stage.
+    pub end_layer: usize,
+    /// Total number of decoder layers in the full model.
+    pub total_layers: usize,
+    /// Whether this stage owns the token embedding table (stage 0 in a pipeline).
+    pub has_embed: bool,
+    /// Whether this stage owns `final_norm` and `lm_head` (the tail stage in a pipeline).
+    pub has_lm_head: bool,
+}
+
+impl StageRange {
+    /// Returns a full-model stage covering all `0..total_layers` with both embeddings and LM head.
+    #[inline]
+    #[must_use]
+    pub const fn full(total_layers: usize) -> Self {
+        Self {
+            start_layer: 0,
+            end_layer: total_layers,
+            total_layers,
+            has_embed: true,
+            has_lm_head: true,
+        }
+    }
+
+    /// Number of decoder layers owned by this stage.
+    #[inline]
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.end_layer.saturating_sub(self.start_layer)
+    }
+
+    /// Returns `true` if this stage owns zero layers.
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.start_layer >= self.end_layer
+    }
+
+    /// Returns `true` when this stage covers the entire model (all layers, embeddings, and LM head).
+    #[inline]
+    #[must_use]
+    pub const fn is_full(&self) -> bool {
+        self.start_layer == 0
+            && self.end_layer == self.total_layers
+            && self.has_embed
+            && self.has_lm_head
+    }
+
+    /// Validates that this stage covers a non-empty subrange within `0..total_layers`.
+    pub fn validate(&self) -> Result<()> {
+        ensure!(self.total_layers > 0, "StageRange total_layers must be > 0");
+        ensure!(
+            self.start_layer < self.end_layer,
+            "StageRange must be non-empty (got {}..{})",
+            self.start_layer,
+            self.end_layer
+        );
+        ensure!(
+            self.end_layer <= self.total_layers,
+            "StageRange end_layer {} exceeds total_layers {}",
+            self.end_layer,
+            self.total_layers
+        );
+        Ok(())
+    }
+
+    /// Splits `total_layers` as evenly as possible across `num_stages` contiguous stages.
+    pub fn split_even(total_layers: usize, num_stages: usize) -> Result<Vec<Self>> {
+        ensure!(total_layers > 0, "total_layers must be > 0");
+        ensure!(num_stages > 0, "num_stages must be > 0");
+        ensure!(
+            num_stages <= total_layers,
+            "num_stages ({num_stages}) cannot exceed total_layers ({total_layers})"
+        );
+        let base = total_layers / num_stages;
+        let rem = total_layers % num_stages;
+        let counts: Vec<usize> = (0..num_stages)
+            .map(|i| base + usize::from(i < rem))
+            .collect();
+        Self::split_by_counts(&counts)
+    }
+
+    /// Splits a model into contiguous stages whose layer counts match `counts`
+    /// (e.g. `&[20, 32]` for a heterogeneous 52-layer split).
+    pub fn split_by_counts(counts: &[usize]) -> Result<Vec<Self>> {
+        ensure!(!counts.is_empty(), "stage layer counts must be non-empty");
+        for (i, &c) in counts.iter().enumerate() {
+            ensure!(c > 0, "stage {i} must own at least one layer (got 0)");
+        }
+        let total_layers: usize = counts.iter().sum();
+        let last_idx = counts.len() - 1;
+        let mut stages = Vec::with_capacity(counts.len());
+        let mut cursor = 0usize;
+        for (i, &c) in counts.iter().enumerate() {
+            let end = cursor + c;
+            stages.push(Self {
+                start_layer: cursor,
+                end_layer: end,
+                total_layers,
+                has_embed: i == 0,
+                has_lm_head: i == last_idx,
+            });
+            cursor = end;
+        }
+        Ok(stages)
+    }
+}
+
+/// Input fed into a single pipeline stage's forward pass.
+#[derive(Debug, Clone, Copy)]
+pub enum StageInput<'a> {
+    /// Input token IDs (`tokens.len() == n_toks`), valid only when `stage.has_embed == true`.
+    Tokens(&'a [u32]),
+    /// Packed row-major BF16 hidden activations (`n_toks * hidden * 2` bytes).
+    HiddenBf16(&'a [u8]),
+}
 
 /// Default prefill chunk size for [`GenericDecoderEngine`].
 pub const DEFAULT_DECODER_PREFILL_CHUNK: usize = 256;
@@ -69,9 +203,13 @@ pub struct DecoderLoadOptions<'a> {
     pub kv_mode: DecoderKvMode,
     /// Optional external `DFlash-2` speculative drafter checkpoint directory.
     pub dflash_dir: Option<&'a Path>,
+    /// Target device ordinal (e.g. CUDA GPU index `0`, `1`, ...). Defaults to `0`.
+    pub device_ordinal: usize,
+    /// Optional pipeline stage range (`None` loads the full model).
+    pub stage: Option<StageRange>,
 }
 
-impl DecoderLoadOptions<'_> {
+impl<'a> DecoderLoadOptions<'a> {
     /// Standard BF16-KV load options without an external speculative drafter.
     #[must_use]
     pub const fn bf16(capacity: usize, max_batch: usize) -> Self {
@@ -80,7 +218,37 @@ impl DecoderLoadOptions<'_> {
             max_batch,
             kv_mode: DecoderKvMode::Bf16,
             dflash_dir: None,
+            device_ordinal: 0,
+            stage: None,
         }
+    }
+
+    /// Sets the target device ordinal (e.g. CUDA GPU index).
+    #[must_use]
+    pub const fn with_device(mut self, device_ordinal: usize) -> Self {
+        self.device_ordinal = device_ordinal;
+        self
+    }
+
+    /// Restricts loading and execution to the specified contiguous [`StageRange`].
+    #[must_use]
+    pub const fn with_stage(mut self, stage: StageRange) -> Self {
+        self.stage = Some(stage);
+        self
+    }
+
+    /// Sets the global KV cache precision mode.
+    #[must_use]
+    pub const fn with_kv_mode(mut self, kv_mode: DecoderKvMode) -> Self {
+        self.kv_mode = kv_mode;
+        self
+    }
+
+    /// Sets an optional external `DFlash-2` speculative drafter directory.
+    #[must_use]
+    pub const fn with_dflash(mut self, dflash_dir: Option<&'a Path>) -> Self {
+        self.dflash_dir = dflash_dir;
+        self
     }
 }
 
@@ -154,6 +322,11 @@ pub trait DecoderBackend {
     /// Effective global KV cache precision mode.
     fn kv_mode(&self) -> DecoderKvMode {
         DecoderKvMode::Bf16
+    }
+
+    /// Contiguous pipeline layer range owned by this backend (defaults to the full model).
+    fn stage_range(&self) -> StageRange {
+        StageRange::full(self.arch_spec().layers.len())
     }
 
     /// Attached `DFlash-2` speculative drafter geometry, if any.
@@ -254,6 +427,44 @@ pub trait DecoderBackend {
         self.forward_chunk(tokens, kv_mode, compute_logits, all_rows_logits, run_argmax)
     }
 
+    /// Runs one stage forward pass accepting either input token IDs or packed BF16 hidden
+    /// activations (`[n_toks, hidden]`).
+    fn forward_hidden_chunk(
+        &mut self,
+        input: StageInput<'_>,
+        n_toks: usize,
+        kv_mode: DecoderKvAddressing<'_>,
+        compute_logits: bool,
+        all_rows_logits: bool,
+        run_argmax: bool,
+    ) -> Result<()> {
+        match input {
+            StageInput::Tokens(tokens) => {
+                ensure!(
+                    tokens.len() == n_toks,
+                    "StageInput::Tokens length {} != n_toks {n_toks}",
+                    tokens.len()
+                );
+                self.forward_chunk(tokens, kv_mode, compute_logits, all_rows_logits, run_argmax)
+            }
+            StageInput::HiddenBf16(_) => {
+                bail!(
+                    "forward_hidden_chunk(HiddenBf16) is not supported by the {} backend",
+                    self.backend_name()
+                )
+            }
+        }
+    }
+
+    /// Copies the last forward chunk's output hidden activations (`n_toks * hidden * 2` BF16 bytes)
+    /// into `dst` for inter-stage pipeline transport.
+    fn read_hidden_bf16(&self, _n_toks: usize, _dst: &mut [u8]) -> Result<()> {
+        bail!(
+            "read_hidden_bf16 is not supported by the {} backend",
+            self.backend_name()
+        )
+    }
+
     /// Copies `rows` FP32 logit rows (`rows * vocab`) to host memory.
     fn read_logits(&self, rows: usize) -> Result<Vec<f32>>;
 
@@ -283,8 +494,24 @@ pub trait DecoderBackend {
         Vec::new()
     }
 
+    /// Returns `true` when prefix snapshots are stored remotely on pipeline stage workers even
+    /// though local `swa_snapshot_layout` / `mamba_snapshot_layout` are empty.
+    fn has_remote_snapshots(&self) -> bool {
+        false
+    }
+
+    /// Hook invoked when `slot` is reset or invalidated (e.g. to drop remote worker snapshots).
+    fn on_slot_reset(&mut self, _slot: usize) {}
+
+    /// Hook invoked when a cached snapshot with remote handle `snap_id` is evicted from LRU.
+    fn on_snapshot_evicted(&mut self, _slot: usize, _snap_id: u64) {}
+
     /// Copies `slot`'s SWA (+ optional slot-0 DFlash-2) KV ring buffers from device into `snap`.
-    fn copy_swa_snapshot_to_host(&self, _slot: usize, _snap: &mut SwaPrefixSnapshot) -> Result<()> {
+    fn copy_swa_snapshot_to_host(
+        &mut self,
+        _slot: usize,
+        _snap: &mut SwaPrefixSnapshot,
+    ) -> Result<()> {
         Ok(())
     }
 
@@ -439,11 +666,11 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
 
     /// Resets KV position and live token tracking for `slot`.
     pub fn reset_slot(&mut self, slot: usize) {
-        self.slots[slot].pos = 0;
-        self.slots[slot].live_tokens.clear();
+        self.slots[slot].invalidate();
         if slot == 0 {
             self.backend.set_dflash_ctx_len(0);
         }
+        self.backend.on_slot_reset(slot);
     }
 
     /// Returns `true` if `slot` can be admitted for `need_tokens` without evicting active slots.
@@ -456,7 +683,10 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
         let (swa_layers, swa_slot_bytes) = self.backend.swa_snapshot_layout(slot);
         let mamba_bytes = self.backend.mamba_snapshot_layout(slot);
         let df_bytes = self.backend.dflash_snapshot_layer_bytes(slot);
-        if (swa_layers == 0 || swa_slot_bytes == 0) && mamba_bytes.is_empty() && df_bytes.is_empty()
+        if (swa_layers == 0 || swa_slot_bytes == 0)
+            && mamba_bytes.is_empty()
+            && df_bytes.is_empty()
+            && !self.backend.has_remote_snapshots()
         {
             return Ok(());
         }
@@ -466,6 +696,11 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
             &mamba_bytes,
             &df_bytes,
         );
+        if snap.remote_snap_id != 0 {
+            let old_id = snap.remote_snap_id;
+            snap.remote_snap_id = 0;
+            self.backend.on_snapshot_evicted(slot, old_id);
+        }
         snap.tokens.clear();
         snap.tokens.extend_from_slice(&self.slots[slot].live_tokens);
         self.backend.copy_swa_snapshot_to_host(slot, &mut snap)?;
@@ -788,8 +1023,11 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
         let preserved = self
             .slots
             .reserve_slot_global_span(slot, tokens.len(), has_warm_prefix)?;
-        if !preserved && slot == 0 {
-            self.backend.set_dflash_ctx_len(0);
+        if !preserved {
+            if slot == 0 {
+                self.backend.set_dflash_ctx_len(0);
+            }
+            self.backend.on_slot_reset(slot);
         }
 
         let rewind_window = if self.has_mamba2 { 0 } else { self.swa_window };
@@ -1332,7 +1570,7 @@ pub(crate) const fn norm_plus_one_flag(kind: NormKind) -> u32 {
 #[must_use]
 pub(crate) fn detect_loaded_weight_precisions<B>(
     layers: &[crate::linear_weights::GenericLayerWeights<B>],
-    lm_head: &crate::linear_weights::LinearWeight<B>,
+    lm_head: Option<&crate::linear_weights::LinearWeight<B>>,
 ) -> (bool, bool) {
     use crate::linear_weights::{
         GenericFfnWeights, GenericMixerWeights, LinearWeight, StackedExpertWeights,
@@ -1387,7 +1625,9 @@ pub(crate) fn detect_loaded_weight_precisions<B>(
             }
         }
     }
-    inspect(lm_head, &mut has_nvfp4, &mut has_bf16);
+    if let Some(lm) = lm_head {
+        inspect(lm, &mut has_nvfp4, &mut has_bf16);
+    }
     (has_nvfp4, has_bf16)
 }
 
@@ -1596,7 +1836,7 @@ mod tests {
         }
 
         fn copy_swa_snapshot_to_host(
-            &self,
+            &mut self,
             slot: usize,
             snap: &mut SwaPrefixSnapshot,
         ) -> Result<()> {

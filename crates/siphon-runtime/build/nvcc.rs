@@ -85,7 +85,7 @@ pub(super) fn host_env() -> Vec<(OsString, OsString)> {
 }
 
 pub(super) fn flags(arch: &str, cluster16: bool, fast_math: bool) -> Vec<String> {
-    let sm89 = arch != "sm_120a";
+    let sm89 = !matches!(arch, "sm_120a" | "sm_121a");
     let mut flags = ["-cubin", "-O3", "-std=c++20", "-lineinfo"]
         .map(str::to_owned)
         .to_vec();

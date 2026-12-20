@@ -1,0 +1,326 @@
+//! `siphon worker`: standalone pipeline-parallel stage worker listening over TCP.
+//!
+//! Loads a contiguous layer slice `[start..end)` of a generic decoder checkpoint onto CPU,
+//! Metal, CUDA, or Vulkan and serves Siphon's compact binary stage RPC protocol via
+//! [`siphon_runtime::serve_tcp_stage_worker_forever`].
+
+use std::{net::TcpListener, path::PathBuf};
+
+use anyhow::{Context as _, Result, bail, ensure};
+use clap::{ArgMatches, Command, CommandFactory, FromArgMatches, Parser, ValueHint};
+use siphon::{DecoderArchSpec, DecoderKvMode};
+use siphon_runtime::{
+    CpuDecoderBackend, StageRange,
+    decoder_engine::{DecoderBackend, DecoderLoadOptions},
+    serve_tcp_stage_worker_forever,
+};
+
+/// Run a standalone pipeline-parallel stage worker listening for TCP coordinator RPCs.
+#[derive(Debug, Parser)]
+#[command(name = "worker", args_override_self = true)]
+struct Args {
+    /// Directory containing the model configuration and weights.
+    #[arg(value_name = "MODEL_DIR", value_hint = ValueHint::DirPath)]
+    model_dir: PathBuf,
+    /// TCP bind address for coordinator connections (e.g. `0.0.0.0:9001`).
+    #[arg(long, value_name = "ADDR")]
+    listen: String,
+    /// Contiguous half-open layer range owned by this stage (`START..END`, e.g. `26..52`).
+    #[arg(long, value_name = "START..END")]
+    layers: String,
+    /// Execution backend (`auto`, `cuda`, `metal`, `vulkan`, or `cpu`).
+    #[arg(
+        long,
+        visible_alias = "device",
+        value_name = "BACKEND",
+        default_value = "auto",
+        value_parser = ["auto", "cuda", "metal", "vulkan", "cpu"]
+    )]
+    backend: String,
+    /// Device ordinal on multi-GPU hosts (e.g. CUDA GPU index).
+    #[arg(long, value_name = "ORD", default_value_t = 0, env = "SIPHON_GPU")]
+    gpu: usize,
+    /// Global KV cache precision (`bf16`, `fp8`, or `nvfp4`).
+    #[arg(
+        long,
+        value_name = "FORMAT",
+        default_value = "bf16",
+        value_parser = ["bf16", "fp8", "nvfp4"]
+    )]
+    kv: String,
+    /// Aggregate KV cache capacity in token positions.
+    #[arg(long, value_name = "N", default_value_t = 8192)]
+    context: usize,
+    /// Maximum concurrent request streams.
+    #[arg(long, value_name = "N", default_value_t = 4)]
+    streams: usize,
+}
+
+/// Defines the `siphon worker` subcommand.
+#[must_use]
+pub fn command() -> Command {
+    Args::command()
+}
+
+/// Parses a half-open layer range string `START..END` (e.g. `"26..52"`).
+pub(crate) fn parse_layer_range(raw: &str) -> Result<(usize, usize)> {
+    let trimmed = raw.trim();
+    let Some((start_s, end_s)) = trimmed.split_once("..") else {
+        bail!("invalid --layers {raw:?}: expected START..END (e.g. 26..52)");
+    };
+    ensure!(
+        !end_s.contains("..") && !end_s.starts_with('='),
+        "invalid --layers {raw:?}: expected half-open START..END (e.g. 26..52)"
+    );
+    let start: usize = start_s
+        .trim()
+        .parse()
+        .with_context(|| format!("invalid start layer in --layers {raw:?}"))?;
+    let end: usize = end_s
+        .trim()
+        .parse()
+        .with_context(|| format!("invalid end layer in --layers {raw:?}"))?;
+    ensure!(
+        start < end,
+        "invalid --layers {raw:?}: start ({start}) must be less than end ({end})"
+    );
+    Ok((start, end))
+}
+
+/// Builds and validates a [`StageRange`] for `start_layer..end_layer` out of `total_layers`.
+pub(crate) fn build_stage_range(
+    start_layer: usize,
+    end_layer: usize,
+    total_layers: usize,
+) -> Result<StageRange> {
+    let stage = StageRange {
+        start_layer,
+        end_layer,
+        total_layers,
+        has_embed: start_layer == 0,
+        has_lm_head: end_layer == total_layers,
+    };
+    stage.validate()?;
+    Ok(stage)
+}
+
+fn resolve_backend(requested: &str) -> &str {
+    if requested != "auto" {
+        return requested;
+    }
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    {
+        "cuda"
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "metal"
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    {
+        "cpu"
+    }
+}
+
+fn parse_kv_mode(raw: &str, arch_name: &str) -> DecoderKvMode {
+    if raw.eq_ignore_ascii_case("nvfp4") {
+        DecoderKvMode::Nvfp4
+    } else if raw.eq_ignore_ascii_case("bf16") {
+        DecoderKvMode::Bf16
+    } else if arch_name == "muse_glimmer" {
+        DecoderKvMode::Nvfp4
+    } else {
+        DecoderKvMode::Bf16
+    }
+}
+
+fn serve_backend<B: DecoderBackend>(args: &Args, backend: B) -> Result<()> {
+    let stage = backend.stage_range();
+    let gib = backend.total_weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0);
+    let listener = TcpListener::bind(&args.listen)
+        .with_context(|| format!("binding worker TCP listener on {}", args.listen))?;
+    let local_addr = listener
+        .local_addr()
+        .map_or_else(|_| args.listen.clone(), |a| a.to_string());
+    eprintln!(
+        "siphon worker ready: model={} | layers={}..{}/{} (embed={}, lm_head={}) | device={} | kv={:?} | weights={gib:.2} GiB | context={} | streams={} | listen={local_addr}",
+        backend.arch_spec().arch_name,
+        stage.start_layer,
+        stage.end_layer,
+        stage.total_layers,
+        stage.has_embed,
+        stage.has_lm_head,
+        backend.device_name(),
+        backend.kv_mode(),
+        args.context,
+        args.streams,
+    );
+    serve_tcp_stage_worker_forever(listener, backend)
+}
+
+/// Runs `siphon worker` for arguments parsed by [`command`].
+pub fn run(mut matches: ArgMatches) -> Result<()> {
+    let args = Args::from_arg_matches_mut(&mut matches)?;
+    ensure!(args.context > 0, "--context must be > 0");
+    ensure!(args.streams > 0, "--streams must be > 0");
+
+    let (start_layer, end_layer) = parse_layer_range(&args.layers)?;
+    let spec = DecoderArchSpec::from_hf_config_json(&args.model_dir)
+        .with_context(|| format!("loading model config from {}", args.model_dir.display()))?;
+    ensure!(
+        spec.is_generic_decoder_supported(),
+        "siphon worker supports generic decoder checkpoints; got `{}`",
+        spec.arch_name
+    );
+    let stage = build_stage_range(start_layer, end_layer, spec.layers.len())?;
+    let kv_mode = parse_kv_mode(&args.kv, &spec.arch_name);
+    let load_opts = DecoderLoadOptions::bf16(args.context, args.streams)
+        .with_kv_mode(kv_mode)
+        .with_device(args.gpu)
+        .with_stage(stage);
+
+    match resolve_backend(&args.backend) {
+        "cpu" => {
+            let backend = CpuDecoderBackend::load_with_options(&args.model_dir, load_opts)?;
+            serve_backend(&args, backend)
+        }
+        "metal" => {
+            #[cfg(target_os = "macos")]
+            {
+                let backend =
+                    siphon_runtime::decoder_engine::MetalDecoderBackend::load_with_options(
+                        &args.model_dir,
+                        load_opts,
+                    )?;
+                serve_backend(&args, backend)
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = load_opts;
+                bail!("--backend metal requires macOS with Apple Silicon");
+            }
+        }
+        "cuda" => {
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            {
+                let backend =
+                    siphon_runtime::decoder_engine::CudaDecoderBackend::load_with_options(
+                        &args.model_dir,
+                        load_opts,
+                    )?;
+                serve_backend(&args, backend)
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+            {
+                let _ = load_opts;
+                bail!("--backend cuda requires Linux or Windows with an NVIDIA GPU");
+            }
+        }
+        "vulkan" => {
+            #[cfg(feature = "vulkan")]
+            {
+                let backend =
+                    siphon_runtime::decoder_engine::VulkanDecoderBackend::load_with_options(
+                        &args.model_dir,
+                        load_opts,
+                    )?;
+                serve_backend(&args, backend)
+            }
+            #[cfg(not(feature = "vulkan"))]
+            {
+                let _ = load_opts;
+                bail!(
+                    "--backend vulkan requires building siphon with `--features vulkan` \
+                     (e.g. `cargo build --release --features vulkan`)"
+                );
+            }
+        }
+        other => bail!("unsupported worker backend {other:?}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_valid_and_invalid_layer_ranges() {
+        assert_eq!(parse_layer_range("0..26").unwrap(), (0, 26));
+        assert_eq!(parse_layer_range("26..52").unwrap(), (26, 52));
+        assert_eq!(parse_layer_range(" 4..8 ").unwrap(), (4, 8));
+
+        for bad in [
+            "", "26", "26..26", "30..20", "0..=10", "1..2..3", "a..10", "0..b",
+        ] {
+            assert!(
+                parse_layer_range(bad).is_err(),
+                "expected error for invalid layer range {bad:?}"
+            );
+        }
+
+        let head = build_stage_range(0, 26, 52).unwrap();
+        assert!(head.has_embed);
+        assert!(!head.has_lm_head);
+        assert_eq!(head.len(), 26);
+
+        let mid = build_stage_range(16, 32, 52).unwrap();
+        assert!(!mid.has_embed);
+        assert!(!mid.has_lm_head);
+
+        let tail = build_stage_range(26, 52, 52).unwrap();
+        assert!(!tail.has_embed);
+        assert!(tail.has_lm_head);
+
+        assert!(build_stage_range(26, 53, 52).is_err());
+    }
+
+    #[test]
+    fn parses_worker_cli_flags() {
+        let m = command()
+            .try_get_matches_from([
+                "worker",
+                "/tmp/model",
+                "--listen",
+                "0.0.0.0:9001",
+                "--layers",
+                "26..52",
+                "--backend",
+                "cpu",
+                "--gpu",
+                "1",
+                "--kv",
+                "nvfp4",
+                "--context",
+                "16384",
+                "--streams",
+                "8",
+            ])
+            .expect("worker CLI flags should parse");
+        let args = Args::from_arg_matches(&m).expect("from_arg_matches");
+        assert_eq!(args.model_dir, PathBuf::from("/tmp/model"));
+        assert_eq!(args.listen, "0.0.0.0:9001");
+        assert_eq!(args.layers, "26..52");
+        assert_eq!(args.backend, "cpu");
+        assert_eq!(args.gpu, 1);
+        assert_eq!(args.kv, "nvfp4");
+        assert_eq!(args.context, 16384);
+        assert_eq!(args.streams, 8);
+
+        let m_def = command()
+            .try_get_matches_from([
+                "worker",
+                "/tmp/model",
+                "--listen",
+                "127.0.0.1:9002",
+                "--layers",
+                "0..16",
+            ])
+            .expect("worker defaults should parse");
+        let def = Args::from_arg_matches(&m_def).expect("from_arg_matches");
+        assert_eq!(def.backend, "auto");
+        assert_eq!(def.gpu, 0);
+        assert_eq!(def.kv, "bf16");
+        assert_eq!(def.context, 8192);
+        assert_eq!(def.streams, 4);
+    }
+}

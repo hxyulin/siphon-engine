@@ -402,9 +402,9 @@ pub(super) fn resolve_generic_prompt(args: &Args) -> Result<(Option<Vocab>, Vec<
     Ok((vocab, prompt_ids, stop_ids))
 }
 
-/// Resolves generic decoder load options (KV mode, batch size, capacity, and optional DFlash-2
-/// drafter) consistently across CUDA and Metal `siphon bench` runners.
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+/// Resolves generic decoder load options (KV mode, batch size, capacity, device ordinal, and
+/// optional DFlash-2 drafter) consistently across CUDA, Metal, Vulkan, CPU, and PP `siphon bench`
+/// runners.
 pub(super) fn resolve_generic_load_opts<'a>(
     args: &'a Args,
     spec: &DecoderArchSpec,
@@ -437,7 +437,68 @@ pub(super) fn resolve_generic_load_opts<'a>(
         max_batch,
         kv_mode,
         dflash_dir,
+        device_ordinal: args.devices.first().copied().unwrap_or(0),
+        stage: None,
     }
+}
+
+/// Builds a multi-device or multi-machine [`siphon_runtime::PipelineDecoderEngine`] and runs the
+/// standard generic decoder benchmark / parity / PPL suite on it.
+pub(super) fn run_generic_pipeline_bench(args: &Args, backend: siphon::BackendKind) -> Result<()> {
+    use crate::serve::engine::registry::{PipelineLoadConfig, load_generic_pipeline};
+
+    let spec = DecoderArchSpec::from_hf_config_json(&args.model_dir)
+        .with_context(|| format!("loading model config from {}", args.model_dir.display()))?;
+    let max_batch_limit = match backend {
+        siphon::BackendKind::Cuda | siphon::BackendKind::Cpu => 16,
+        siphon::BackendKind::Metal | siphon::BackendKind::Vulkan => 8,
+    };
+    let load_opts = resolve_generic_load_opts(args, &spec, max_batch_limit);
+    let local_layers = args
+        .layers
+        .as_deref()
+        .map(crate::worker::parse_layer_range)
+        .transpose()?;
+    let mut model = load_generic_pipeline(&PipelineLoadConfig {
+        model_dir: &args.model_dir,
+        spec: &spec,
+        backend,
+        devices: &args.devices,
+        default_device: load_opts.device_ordinal,
+        pp_peers: &args.pp_peers,
+        wire_fmt: args.pp_wire_format(),
+        layer_split: &args.layer_split,
+        local_layers,
+        capacity: load_opts.capacity,
+        max_batch: load_opts.max_batch,
+        kv_mode: load_opts.kv_mode,
+    })?;
+    run_generic_decoder_bench(args, &mut model)
+}
+
+/// Builds a same-node multi-GPU CUDA Tensor-Parallel [`GenericTpCudaDecoderModel`] and runs the
+/// standard generic decoder benchmark / parity / PPL suite on it.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub(super) fn run_generic_tp_cuda_bench(args: &Args) -> Result<()> {
+    use siphon_runtime::decoder_engine::GenericTpCudaDecoderModel;
+
+    let spec = DecoderArchSpec::from_hf_config_json(&args.model_dir)
+        .with_context(|| format!("loading model config from {}", args.model_dir.display()))?;
+    ensure!(
+        spec.is_generic_decoder_supported(),
+        "CUDA tensor parallelism currently supports generic decoder checkpoints ({}); got `{}`",
+        crate::serve::engine::ModelRegistry::supported_dense_arches().join(", "),
+        spec.arch_name
+    );
+    let load_opts = resolve_generic_load_opts(args, &spec, 16);
+    let mut model =
+        GenericTpCudaDecoderModel::load_with_options(&args.model_dir, &args.devices, load_opts)?;
+    run_generic_decoder_bench(args, &mut model)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+pub(super) fn run_generic_tp_cuda_bench(_args: &Args) -> Result<()> {
+    bail!("CUDA tensor parallelism (--parallel tp) requires Linux or Windows with NVIDIA GPUs")
 }
 
 #[derive(Deserialize)]

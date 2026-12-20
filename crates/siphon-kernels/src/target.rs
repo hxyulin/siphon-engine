@@ -95,7 +95,7 @@ impl CpuSimd {
 pub enum EngineTarget {
     /// NVIDIA CUDA GPU architecture and compilation policy.
     Cuda {
-        /// NVCC `--gpu-architecture` value (e.g. `"sm_120a"`, `"sm_89"`, `"sm_86"`, `"sm_80"`).
+        /// NVCC `--gpu-architecture` value (e.g. `"sm_120a"`, `"sm_121a"`, `"sm_89"`, `"sm_86"`, `"sm_80"`).
         arch: String,
         /// Whether 16-block thread-block clusters are enabled on GB202 Blackwell (`sm_120a`).
         cluster16: bool,
@@ -118,11 +118,35 @@ impl EngineTarget {
     #[must_use]
     pub fn cuda(arch: impl Into<String>, cluster16: bool, fast_math: bool) -> Self {
         let arch = arch.into();
-        let cluster16 = if arch == "sm_120a" { cluster16 } else { false };
+        let cluster16 = if is_cluster16_cuda_arch(&arch) {
+            cluster16
+        } else {
+            false
+        };
         Self::Cuda {
             arch,
             cluster16,
             fast_math,
+        }
+    }
+
+    /// Maps an `nvidia-smi` `(compute_cap, gpu_name)` probe result into a CUDA target.
+    #[must_use]
+    pub fn from_nvidia_probe(cc: &str, name: &str) -> Self {
+        let arch = match cc.trim() {
+            "8.0" => "sm_80".to_owned(),
+            "8.6" => "sm_86".to_owned(),
+            "8.9" => "sm_89".to_owned(),
+            "12.0" => "sm_120a".to_owned(),
+            "12.1" => "sm_121a".to_owned(),
+            other => format!("sm_{}", other.replace('.', "")),
+        };
+        let cluster16 = is_cluster16_cuda_arch(&arch)
+            && (name.contains("RTX 5090") || name.contains("RTX PRO 6000"));
+        Self::Cuda {
+            arch,
+            cluster16,
+            fast_math: false,
         }
     }
 
@@ -136,20 +160,7 @@ impl EngineTarget {
         #[cfg(not(target_os = "macos"))]
         {
             if let Some((cc, name)) = detect_nvidia_gpu() {
-                let arch = match cc.as_str() {
-                    "8.0" => "sm_80".to_owned(),
-                    "8.6" => "sm_86".to_owned(),
-                    "8.9" => "sm_89".to_owned(),
-                    "12.0" => "sm_120a".to_owned(),
-                    other => format!("sm_{}", other.replace('.', "")),
-                };
-                let cluster16 = arch == "sm_120a"
-                    && (name.contains("RTX 5090") || name.contains("RTX PRO 6000"));
-                return Self::Cuda {
-                    arch,
-                    cluster16,
-                    fast_math: false,
-                };
+                return Self::from_nvidia_probe(&cc, &name);
             }
             Self::Cpu {
                 simd: CpuSimd::detect_host(),
@@ -171,7 +182,7 @@ impl EngineTarget {
             ) = (&mut detected, arch_override)
             {
                 ov.clone_into(arch);
-                if *arch != "sm_120a" {
+                if !is_cluster16_cuda_arch(arch) {
                     *cluster16 = false;
                 }
             }
@@ -180,7 +191,7 @@ impl EngineTarget {
         match EngineBackend::parse(&normalized)? {
             EngineBackend::Cuda => {
                 let (arch, cluster16) = if let Some(ov) = arch_override {
-                    (ov.to_owned(), ov == "sm_120a")
+                    (ov.to_owned(), is_cluster16_cuda_arch(ov))
                 } else if let Self::Cuda {
                     arch, cluster16, ..
                 } = Self::detect_host()
@@ -289,6 +300,18 @@ impl EngineTarget {
     }
 }
 
+/// Returns whether `arch` is a Blackwell `sm_120+` architecture (`sm_120a` or `sm_121a`).
+#[must_use]
+pub fn is_blackwell_cuda_arch(arch: &str) -> bool {
+    matches!(arch, "sm_120a" | "sm_121a")
+}
+
+/// Returns whether `arch` supports 16-block thread-block clusters (GB202 `sm_120a` only).
+#[must_use]
+pub fn is_cluster16_cuda_arch(arch: &str) -> bool {
+    arch == "sm_120a"
+}
+
 /// Maps an NVCC `sm_*` architecture string onto Laminar's [`TargetArch`].
 #[must_use]
 pub fn cuda_arch_to_laminar(arch: &str) -> TargetArch {
@@ -298,6 +321,7 @@ pub fn cuda_arch_to_laminar(arch: &str) -> TargetArch {
         "sm_86" => TargetArch::CudaSm86,
         "sm_89" => TargetArch::CudaSm89,
         "sm_90a" | "sm_90" => TargetArch::CudaSm90a,
+        "sm_121a" | "sm_121" => TargetArch::CudaSm121a,
         _ => TargetArch::CudaSm120a,
     }
 }
@@ -316,4 +340,63 @@ pub fn detect_nvidia_gpu() -> Option<(String, String)> {
     let line = text.lines().next()?.trim();
     let (cc, name) = line.split_once(',')?;
     Some((cc.trim().to_owned(), name.trim().to_owned()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dgx_spark_gb10_maps_to_sm_121a_without_cluster16() {
+        let target = EngineTarget::from_nvidia_probe("12.1", "NVIDIA GB10");
+        assert_eq!(
+            target,
+            EngineTarget::Cuda {
+                arch: "sm_121a".to_owned(),
+                cluster16: false,
+                fast_math: false,
+            }
+        );
+        assert_eq!(target.to_laminar_arch(), TargetArch::CudaSm121a);
+        assert!(is_blackwell_cuda_arch("sm_121a"));
+        assert!(!is_cluster16_cuda_arch("sm_121a"));
+
+        // Explicit constructor and resolver must keep cluster16 disabled on sm_121a.
+        assert_eq!(
+            EngineTarget::cuda("sm_121a", true, false),
+            EngineTarget::Cuda {
+                arch: "sm_121a".to_owned(),
+                cluster16: false,
+                fast_math: false,
+            }
+        );
+        assert_eq!(
+            EngineTarget::resolve("cuda", Some("sm_121a")).expect("resolve sm_121a"),
+            EngineTarget::Cuda {
+                arch: "sm_121a".to_owned(),
+                cluster16: false,
+                fast_math: false,
+            }
+        );
+    }
+
+    #[test]
+    fn cuda_arch_to_laminar_maps_sm_121_and_sm_120_distinctly() {
+        assert_eq!(cuda_arch_to_laminar("sm_121a"), TargetArch::CudaSm121a);
+        assert_eq!(cuda_arch_to_laminar("sm_121"), TargetArch::CudaSm121a);
+        assert_eq!(cuda_arch_to_laminar("sm_120a"), TargetArch::CudaSm120a);
+        assert_eq!(cuda_arch_to_laminar("sm_89"), TargetArch::CudaSm89);
+
+        let rtx5090 = EngineTarget::from_nvidia_probe("12.0", "NVIDIA GeForce RTX 5090");
+        assert_eq!(
+            rtx5090,
+            EngineTarget::Cuda {
+                arch: "sm_120a".to_owned(),
+                cluster16: true,
+                fast_math: false,
+            }
+        );
+        assert!(is_blackwell_cuda_arch("sm_120a"));
+        assert!(is_cluster16_cuda_arch("sm_120a"));
+    }
 }

@@ -22,10 +22,10 @@ use siphon_kernels::{
 
 use crate::{
     decoder_engine::{
-        DEFAULT_DECODER_PREFILL_CHUNK, DecoderBackend, DecoderKvAddressing, GenericDecoderEngine,
-        MAX_DECODER_LOGIT_ROWS, apply_rope_and_kv_append_host, bf16_logits_to_f32_host,
-        cpu::sigmoid_bias_grouped_topk_cpu, detect_loaded_weight_precisions, norm_plus_one_flag,
-        run_gqa_attn_host,
+        DEFAULT_DECODER_PREFILL_CHUNK, DecoderBackend, DecoderKvAddressing, DecoderLoadOptions,
+        GenericDecoderEngine, MAX_DECODER_LOGIT_ROWS, StageInput, StageRange,
+        apply_rope_and_kv_append_host, bf16_logits_to_f32_host, cpu::sigmoid_bias_grouped_topk_cpu,
+        detect_loaded_weight_precisions, norm_plus_one_flag, run_gqa_attn_host,
     },
     kv_pool::SwaPrefixSnapshot,
     linear_weights::{
@@ -38,7 +38,7 @@ use crate::{
 use super::common::{
     AttnGeom, DecoderDimSummary, DecoderScratchSizes, LoadedDecoderWeights, decoder_weight_bytes,
     load_and_validate_dense_gqa_spec, load_decoder_core_weights, need_sep_mlp,
-    open_decoder_checkpoint, resolve_prefill_chunk,
+    open_decoder_checkpoint, resolve_prefill_chunk, resolve_stage,
 };
 
 /// Maximum concurrent request slots supported by [`VulkanDecoderBackend`].
@@ -898,12 +898,13 @@ pub struct VulkanDecoderBackend {
     cached_decode_graph: Option<CachedDecodeGraph>,
     rt: VulkanRuntime,
     spec: DecoderArchSpec,
+    stage: StageRange,
     pipes: GenericVulkanPipelines,
-    embed_tokens: HostEmbedTable,
+    embed_tokens: Option<HostEmbedTable>,
     layers: Vec<GenericLayerWeights<VulkanBuffer>>,
     host_qk_norms: Vec<HostQkNorms>,
-    final_norm: VulkanBuffer,
-    lm_head: LinearWeight<VulkanBuffer>,
+    final_norm: Option<VulkanBuffer>,
+    lm_head: Option<LinearWeight<VulkanBuffer>>,
     total_weight_bytes: usize,
     capacity: usize,
     max_chunk: usize,
@@ -950,8 +951,16 @@ impl GenericVulkanDecoderModel {
     /// Auto-detects `config.json`, loads weights (`NVFP4` or `BF16`), allocates KV caches, and
     /// constructs a ready-to-run [`GenericVulkanDecoderModel`].
     pub fn load(model_dir: impl AsRef<Path>, capacity: usize, max_batch: usize) -> Result<Self> {
-        let max_batch = max_batch.clamp(1, MAX_GENERIC_VULKAN_BATCH);
-        let backend = VulkanDecoderBackend::load(model_dir.as_ref(), capacity, max_batch)?;
+        Self::load_with_options(model_dir, DecoderLoadOptions::bf16(capacity, max_batch))
+    }
+
+    /// Auto-detects `config.json` and loads a Vulkan decoder according to `opts`.
+    pub fn load_with_options(
+        model_dir: impl AsRef<Path>,
+        opts: DecoderLoadOptions<'_>,
+    ) -> Result<Self> {
+        let max_batch = opts.max_batch.clamp(1, MAX_GENERIC_VULKAN_BATCH);
+        let backend = VulkanDecoderBackend::load_with_options(model_dir.as_ref(), opts)?;
         let cap = backend.capacity;
         let max_chunk = backend.max_chunk;
         Self::from_backend(backend, cap, max_batch, max_chunk)
@@ -960,13 +969,29 @@ impl GenericVulkanDecoderModel {
 
 impl VulkanDecoderBackend {
     /// Loads a dense Hugging Face checkpoint onto a Vulkan 1.3 compute device driven by `config.json`.
+    pub fn load(model_dir: &Path, capacity: usize, max_batch: usize) -> Result<Self> {
+        Self::load_with_options(model_dir, DecoderLoadOptions::bf16(capacity, max_batch))
+    }
+
+    /// Loads a dense Hugging Face checkpoint (or pipeline stage) onto a Vulkan 1.3 compute device
+    /// according to `opts`.
     #[expect(
         clippy::too_many_lines,
         reason = "loads DecoderArchSpec, Vulkan pipelines, DEVICE_LOCAL weights, KV caches, and scratch buffers"
     )]
-    pub fn load(model_dir: &Path, capacity: usize, max_batch: usize) -> Result<Self> {
+    pub fn load_with_options(model_dir: &Path, opts: DecoderLoadOptions<'_>) -> Result<Self> {
         let t0 = Instant::now();
         let spec = load_and_validate_dense_gqa_spec(model_dir)?;
+        let stage = resolve_stage(&spec, opts.stage)?;
+        ensure!(
+            opts.dflash_dir.is_none() || stage.is_full(),
+            "DFlash-2 speculative drafter requires a full single-stage model"
+        );
+        ensure!(
+            opts.device_ordinal == 0,
+            "VulkanDecoderBackend currently uses the default Vulkan physical device (device_ordinal == 0), got {}",
+            opts.device_ordinal
+        );
 
         let rt = VulkanRuntime::new().context("initializing Vulkan 1.3 compute runtime")?;
         ensure!(
@@ -977,16 +1002,28 @@ impl VulkanDecoderBackend {
         let (index, scheme) = open_decoder_checkpoint(model_dir, &spec)?;
 
         let h = spec.hidden;
-        let embed_tokens = HostEmbedTable::load(&index, &scheme.embed_name(), spec.vocab, h)?;
+        let embed_tokens = if stage.has_embed {
+            Some(HostEmbedTable::load(
+                &index,
+                &scheme.embed_name(),
+                spec.vocab,
+                h,
+            )?)
+        } else {
+            None
+        };
 
-        let dims = DecoderDimSummary::from_spec(&spec, DecoderKvMode::Bf16);
+        let dims = DecoderDimSummary::from_spec_range(&spec, stage, DecoderKvMode::Bf16);
         let LoadedDecoderWeights {
             layers,
             final_norm,
             lm_head,
-        } = load_decoder_core_weights(&index, &rt, &spec, &scheme)?;
-        let mut host_qk_norms = Vec::with_capacity(spec.layers.len());
-        for (lspec, lw) in spec.layers.iter().zip(layers.iter()) {
+        } = load_decoder_core_weights(&index, &rt, &spec, &scheme, stage)?;
+        let mut host_qk_norms = Vec::with_capacity(stage.len());
+        for (lspec, lw) in spec.layers[stage.start_layer..stage.end_layer]
+            .iter()
+            .zip(layers.iter())
+        {
             if let (MixerSpec::GqaAttn { head_dim, .. }, GenericMixerWeights::GqaAttn(aw)) =
                 (&lspec.mixer, &lw.mixer)
             {
@@ -1010,7 +1047,7 @@ impl VulkanDecoderBackend {
             }
         }
 
-        let (has_nvfp4, has_bf16) = detect_loaded_weight_precisions(&layers, &lm_head);
+        let (has_nvfp4, has_bf16) = detect_loaded_weight_precisions(&layers, lm_head.as_ref());
         let bundle_spec = canonical_bundle_spec_for_generic_decoder_with_options(
             &spec,
             has_nvfp4,
@@ -1024,12 +1061,13 @@ impl VulkanDecoderBackend {
         let kernel_count = bundle_spec.selected_kernel_names().len();
         let pipes = GenericVulkanPipelines::compile(&rt, &bundle_spec)?;
 
-        let total_weight_bytes = decoder_weight_bytes(0, &layers, &final_norm, &lm_head);
-        let sizing = dims.kv_sizing(capacity);
-        let max_batch = max_batch.clamp(1, MAX_GENERIC_VULKAN_BATCH);
+        let total_weight_bytes =
+            decoder_weight_bytes(0, &layers, final_norm.as_ref(), lm_head.as_ref());
+        let sizing = dims.kv_sizing(opts.capacity);
+        let max_batch = opts.max_batch.clamp(1, MAX_GENERIC_VULKAN_BATCH);
 
-        let mut kv_caches = Vec::with_capacity(spec.layers.len());
-        for lspec in &spec.layers {
+        let mut kv_caches = Vec::with_capacity(stage.len());
+        for lspec in &spec.layers[stage.start_layer..stage.end_layer] {
             match lspec.mixer {
                 MixerSpec::None => {
                     kv_caches.push(VulkanLayerKv::None);
@@ -1089,13 +1127,14 @@ impl VulkanDecoderBackend {
         }
 
         let max_chunk = resolve_prefill_chunk(DEFAULT_DECODER_PREFILL_CHUNK, 64, false);
-        let need_bf16_logits = matches!(lm_head, LinearWeight::Bf16 { .. });
+        let need_bf16_logits = matches!(lm_head, Some(LinearWeight::Bf16 { .. }));
         let scratch = DecoderScratchSizes::from_dims(
             &spec,
             &dims,
             max_chunk,
             need_sep_mlp(&layers),
             need_bf16_logits,
+            stage.has_lm_head,
             16,
         );
 
@@ -1106,23 +1145,29 @@ impl VulkanDecoderBackend {
             Some(rt.alloc_buffer(scratch.hidden_bytes)?)
         };
 
-        let mem_mode = if final_norm.is_device_local() && !final_norm.is_host_visible() {
+        let probe_buf = final_norm.as_ref().unwrap_or(&residual);
+        let mem_mode = if probe_buf.is_device_local() && !probe_buf.is_host_visible() {
             "dedicated DEVICE_LOCAL VRAM"
-        } else if final_norm.is_device_local() {
+        } else if probe_buf.is_device_local() {
             "unified DEVICE_LOCAL"
         } else {
             "host-visible"
         };
+        let embed_mib = embed_tokens
+            .as_ref()
+            .map_or(0.0, |e| e.host_byte_len() as f64 / (1024.0 * 1024.0));
 
         eprintln!(
-            "[generic-vulkan] loaded {} on {} ({} layers, {} canonical laminar_* shaders, {:.2} GiB weights in {}, {:.1} MiB host embed) in {:.2}s",
+            "[generic-vulkan] loaded {} on {} (layers {}..{}/{}, {} canonical laminar_* shaders, {:.2} GiB weights in {}, {:.1} MiB host embed) in {:.2}s",
             spec.arch_name,
             rt.device_info().device_name,
-            spec.layers.len(),
+            stage.start_layer,
+            stage.end_layer,
+            stage.total_layers,
             kernel_count,
             total_weight_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
             mem_mode,
-            embed_tokens.host_byte_len() as f64 / (1024.0 * 1024.0),
+            embed_mib,
             t0.elapsed().as_secs_f64(),
         );
 
@@ -1157,7 +1202,7 @@ impl VulkanDecoderBackend {
             moe_shared_out: rt.alloc_device_local_buffer(scratch.moe_shared_bytes)?,
             logits_bf16: rt.alloc_device_local_buffer(scratch.logits_bf16_bytes)?,
             logits_f32: rt.alloc_device_local_buffer(scratch.logits_f32_bytes)?,
-            host_logits_f32: if need_bf16_logits {
+            host_logits_f32: if stage.has_lm_head && need_bf16_logits {
                 vec![0.0_f32; scratch.logit_rows * spec.vocab]
             } else {
                 Vec::new()
@@ -1165,6 +1210,7 @@ impl VulkanDecoderBackend {
             argmax_ids: rt.alloc_buffer(scratch.logit_rows * 4)?,
             rt,
             spec,
+            stage,
             pipes,
             embed_tokens,
             layers,
@@ -1359,8 +1405,9 @@ impl VulkanDecoderBackend {
         Ok(())
     }
 
-    fn can_use_gpu_single_slot_layer(&self, layer_idx: usize, global_base: usize) -> bool {
+    fn can_use_gpu_single_slot_layer(&self, local_l: usize, global_base: usize) -> bool {
         let min_align = self.rt.device_info().min_storage_buffer_offset_alignment;
+        let global_l = self.stage.start_layer + local_l;
         let MixerSpec::GqaAttn {
             n_kv,
             head_dim,
@@ -1368,7 +1415,7 @@ impl VulkanDecoderBackend {
             ref pos_enc,
             qk_norm,
             ..
-        } = self.spec.layers[layer_idx].mixer
+        } = self.spec.layers[global_l].mixer
         else {
             return false;
         };
@@ -1392,24 +1439,31 @@ impl VulkanDecoderBackend {
     }
 
     fn can_use_persistent_decode_graph(&self, global_base: usize, compute_logits: bool) -> bool {
-        (!compute_logits
+        let lm_ok = !compute_logits
+            || !self.stage.has_lm_head
             || matches!(
                 self.lm_head,
-                LinearWeight::Nvfp4(_) | LinearWeight::Bf16 { .. }
-            ))
-            && self.spec.is_dense_gqa()
-            && (0..self.spec.layers.len())
-                .all(|l| self.can_use_gpu_single_slot_layer(l, global_base))
+                Some(LinearWeight::Nvfp4(_) | LinearWeight::Bf16 { .. })
+            );
+        let stage_dense_swiglu = self.spec.layers[self.stage.start_layer..self.stage.end_layer]
+            .iter()
+            .all(|l| {
+                matches!(l.mixer, MixerSpec::GqaAttn { .. })
+                    && matches!(l.ffn, Some(FfnSpec::DenseSwiGlu { .. }))
+            });
+        lm_ok
+            && stage_dense_swiglu
+            && (0..self.layers.len()).all(|l| self.can_use_gpu_single_slot_layer(l, global_base))
     }
 
     fn record_layer_pre_attn(
         &self,
         rec: &mut GraphRecorder,
-        layer_idx: usize,
+        local_l: usize,
         n_toks: usize,
     ) -> Result<()> {
-        let lspec = &self.spec.layers[layer_idx];
-        let lw = &self.layers[layer_idx];
+        let lspec = &self.spec.layers[self.stage.start_layer + local_l];
+        let lw = &self.layers[local_l];
         let GenericMixerWeights::GqaAttn(ref aw) = lw.mixer else {
             unreachable!("record_layer_pre_attn called on non-GqaAttn layer");
         };
@@ -1508,7 +1562,7 @@ impl VulkanDecoderBackend {
     fn record_layer_gpu_attn_only(
         &self,
         rec: &mut GraphRecorder,
-        layer_idx: usize,
+        local_l: usize,
         n_toks: usize,
         slot: usize,
         pos0: usize,
@@ -1516,10 +1570,10 @@ impl VulkanDecoderBackend {
         global_kv_cap: usize,
         n_splits: u32,
     ) -> Result<(usize, DecodeAttnPc)> {
-        let g = AttnGeom::from_mixer(&self.spec.layers[layer_idx].mixer);
+        let g = AttnGeom::from_mixer(&self.spec.layers[self.stage.start_layer + local_l].mixer);
         let kv_w = g.n_kv * g.head_dim;
         let (key_cache_slice, val_cache_slice, kv_cap, is_ring) =
-            self.layer_kv_slices(layer_idx, slot, global_base, global_kv_cap, kv_w)?;
+            self.layer_kv_slices(local_l, slot, global_base, global_kv_cap, kv_w)?;
         let eff_splits = if n_toks == 1 && n_splits > 1 && (g.window == 0 || g.window >= 128) {
             n_splits.min(MAX_VULKAN_ATTN_SPLITS)
         } else {
@@ -1609,7 +1663,7 @@ impl VulkanDecoderBackend {
     fn record_layer_gpu_qk_and_attn(
         &self,
         rec: &mut GraphRecorder,
-        layer_idx: usize,
+        local_l: usize,
         n_toks: usize,
         slot: usize,
         pos0: usize,
@@ -1617,10 +1671,10 @@ impl VulkanDecoderBackend {
         global_kv_cap: usize,
         n_splits: u32,
     ) -> Result<DecodePosStep> {
-        let g = AttnGeom::from_mixer(&self.spec.layers[layer_idx].mixer);
+        let g = AttnGeom::from_mixer(&self.spec.layers[self.stage.start_layer + local_l].mixer);
         let kv_w = g.n_kv * g.head_dim;
         let (key_cache_slice, val_cache_slice, kv_cap, is_ring) =
-            self.layer_kv_slices(layer_idx, slot, global_base, global_kv_cap, kv_w)?;
+            self.layer_kv_slices(local_l, slot, global_base, global_kv_cap, kv_w)?;
         let QkNormSpec::Weightless { eps, .. } = g.qk_norm else {
             unreachable!("guarded by use_gpu_qk");
         };
@@ -1651,7 +1705,7 @@ impl VulkanDecoderBackend {
         )?;
         let (attn_step_idx, attn_pc) = self.record_layer_gpu_attn_only(
             rec,
-            layer_idx,
+            local_l,
             n_toks,
             slot,
             pos0,
@@ -1716,11 +1770,11 @@ impl VulkanDecoderBackend {
     fn record_layer_o_proj_and_residual(
         &self,
         rec: &mut GraphRecorder,
-        layer_idx: usize,
+        local_l: usize,
         n_toks: usize,
     ) -> Result<()> {
-        let lspec = &self.spec.layers[layer_idx];
-        let lw = &self.layers[layer_idx];
+        let lspec = &self.spec.layers[self.stage.start_layer + local_l];
+        let lw = &self.layers[local_l];
         let GenericMixerWeights::GqaAttn(ref aw) = lw.mixer else {
             unreachable!("record_layer_o_proj_and_residual called on non-GqaAttn layer");
         };
@@ -1743,11 +1797,11 @@ impl VulkanDecoderBackend {
     fn record_dense_swiglu_ffn(
         &self,
         rec: &mut GraphRecorder,
-        layer_idx: usize,
+        local_l: usize,
         n_toks: usize,
     ) -> Result<()> {
-        let lspec = &self.spec.layers[layer_idx];
-        let lw = &self.layers[layer_idx];
+        let lspec = &self.spec.layers[self.stage.start_layer + local_l];
+        let lw = &self.layers[local_l];
         let h = self.spec.hidden;
         let pre_ffn_spec = lspec.pre_ffn_norm.unwrap_or(self.spec.final_norm);
         let pre_ffn_w = lw
@@ -1850,11 +1904,11 @@ impl VulkanDecoderBackend {
     fn record_layer_ffn(
         &mut self,
         active_graph: &mut Option<GraphRecorder>,
-        layer_idx: usize,
+        local_l: usize,
         n_toks: usize,
     ) -> Result<()> {
-        let lspec = &self.spec.layers[layer_idx];
-        let lw = &self.layers[layer_idx];
+        let lspec = &self.spec.layers[self.stage.start_layer + local_l];
+        let lw = &self.layers[local_l];
         let (Some(ffn_spec), Some(ffn_w)) = (&lspec.ffn, &lw.ffn) else {
             return Ok(());
         };
@@ -1866,7 +1920,7 @@ impl VulkanDecoderBackend {
                 Some(g) => g,
                 None => active_graph.insert(GraphRecorder::new(self.rt.begin_graph(false)?)),
             };
-            return self.record_dense_swiglu_ffn(rec, layer_idx, n_toks);
+            return self.record_dense_swiglu_ffn(rec, local_l, n_toks);
         }
 
         let h = self.spec.hidden;
@@ -2269,23 +2323,24 @@ impl VulkanDecoderBackend {
     )]
     fn run_host_fallback_kv_attn(
         &mut self,
-        layer_idx: usize,
+        local_l: usize,
         slices: &[(usize, usize, usize, usize, usize)],
         rows_per_slice: usize,
         n_toks: usize,
         use_gpu_attn: bool,
     ) -> Result<()> {
-        let MixerSpec::GqaAttn { ref pos_enc, .. } = self.spec.layers[layer_idx].mixer else {
+        let global_l = self.stage.start_layer + local_l;
+        let MixerSpec::GqaAttn { ref pos_enc, .. } = self.spec.layers[global_l].mixer else {
             unreachable!("validated GqaAttn");
         };
-        let g = AttnGeom::from_mixer(&self.spec.layers[layer_idx].mixer);
+        let g = AttnGeom::from_mixer(&self.spec.layers[global_l].mixer);
         let q_row_bytes = g.n_q * g.head_dim * 2;
         let kv_row_bytes = g.n_kv * g.head_dim * 2;
         let q_slice_bytes = rows_per_slice * q_row_bytes;
         let kv_slice_bytes = rows_per_slice * kv_row_bytes;
-        let q_norm = self.host_qk_norms[layer_idx].q.as_deref();
-        let k_norm = self.host_qk_norms[layer_idx].k.as_deref();
-        let kv_host_visible = match &self.kv_caches[layer_idx] {
+        let q_norm = self.host_qk_norms[local_l].q.as_deref();
+        let k_norm = self.host_qk_norms[local_l].k.as_deref();
+        let kv_host_visible = match &self.kv_caches[local_l] {
             VulkanLayerKv::SwaBf16(slots_kv) => slots_kv[slices[0].0].0.is_host_visible(),
             VulkanLayerKv::GlobalBf16 { k, .. } => k.is_host_visible(),
             _ => unreachable!("GqaAttn missing KV cache"),
@@ -2296,7 +2351,7 @@ impl VulkanDecoderBackend {
                 let q_off = row_idx * q_row_bytes;
                 let kv_off = row_idx * kv_row_bytes;
                 let (kv_k, kv_v, kv_base_bytes, kv_cap, is_ring) =
-                    match &mut self.kv_caches[layer_idx] {
+                    match &mut self.kv_caches[local_l] {
                         VulkanLayerKv::SwaBf16(slots_kv) => {
                             let (k, v) = &mut slots_kv[slot];
                             (k, v, 0usize, self.swa_ring_cap, true)
@@ -2352,7 +2407,7 @@ impl VulkanDecoderBackend {
             vec![0u8; q_total]
         };
 
-        match &mut self.kv_caches[layer_idx] {
+        match &mut self.kv_caches[local_l] {
             VulkanLayerKv::SwaBf16(slots_kv) => {
                 let kv_cap = self.swa_ring_cap;
                 let kv_span_bytes = kv_cap * kv_row_bytes;
@@ -2443,6 +2498,14 @@ impl VulkanDecoderBackend {
         rows: usize,
         run_argmax: bool,
     ) -> Result<()> {
+        let final_norm = self
+            .final_norm
+            .as_ref()
+            .context("Vulkan tail stage missing final_norm")?;
+        let lm_head = self
+            .lm_head
+            .as_ref()
+            .context("Vulkan tail stage missing lm_head")?;
         let h = self.spec.hidden;
         let vocab = self.spec.vocab;
         let final_pc = RmsNormPc {
@@ -2456,7 +2519,7 @@ impl VulkanDecoderBackend {
             &self.pipes.rmsnorm_bf16,
             &[
                 norm_input_slice,
-                self.final_norm.as_slice_full(),
+                final_norm.as_slice_full(),
                 self.normed.as_slice_full(),
             ],
             &final_pc,
@@ -2464,7 +2527,7 @@ impl VulkanDecoderBackend {
             true,
         )?;
 
-        match &self.lm_head {
+        match lm_head {
             LinearWeight::Nvfp4(lm) => {
                 let nvfp4 = self
                     .pipes
@@ -2581,12 +2644,12 @@ impl VulkanDecoderBackend {
         pos0: usize,
     ) -> Result<CachedDecodeGraph> {
         let mut rec = GraphRecorder::new(self.rt.begin_graph(false)?);
-        let mut pos_steps = Vec::with_capacity(self.spec.layers.len());
-        for l in 0..self.spec.layers.len() {
-            self.record_layer_pre_attn(&mut rec, l, 1)?;
+        let mut pos_steps = Vec::with_capacity(self.layers.len());
+        for local_l in 0..self.layers.len() {
+            self.record_layer_pre_attn(&mut rec, local_l, 1)?;
             let ps = self.record_layer_gpu_qk_and_attn(
                 &mut rec,
-                l,
+                local_l,
                 1,
                 key.slot,
                 pos0,
@@ -2595,10 +2658,10 @@ impl VulkanDecoderBackend {
                 key.n_splits,
             )?;
             pos_steps.push(ps);
-            self.record_layer_o_proj_and_residual(&mut rec, l, 1)?;
-            self.record_dense_swiglu_ffn(&mut rec, l, 1)?;
+            self.record_layer_o_proj_and_residual(&mut rec, local_l, 1)?;
+            self.record_dense_swiglu_ffn(&mut rec, local_l, 1)?;
         }
-        if key.compute_logits {
+        if key.compute_logits && self.stage.has_lm_head {
             self.record_final_norm_and_lm_head(
                 &mut rec,
                 self.residual.as_slice_full(),
@@ -2617,17 +2680,17 @@ impl VulkanDecoderBackend {
 
     #[expect(
         clippy::too_many_lines,
-        reason = "executes one full Vulkan forward chunk across all layers for any dense DecoderArchSpec"
+        reason = "executes one full Vulkan forward chunk across all stage layers for any dense DecoderArchSpec"
     )]
     fn forward_chunk_impl(
         &mut self,
-        tokens: &[u32],
+        input: StageInput<'_>,
+        n_toks: usize,
         kv_mode: DecoderKvAddressing<'_>,
         compute_logits: bool,
         all_rows_logits: bool,
         run_argmax: bool,
     ) -> Result<()> {
-        let n_toks = tokens.len();
         ensure!(
             n_toks <= self.max_chunk,
             "chunk length {n_toks} exceeds max_chunk {}",
@@ -2635,25 +2698,52 @@ impl VulkanDecoderBackend {
         );
         let h = self.spec.hidden;
 
-        // 1. Host embedding gather (NVFP4 or BF16) + optional weightless norm / scale, uploaded
-        // into `residual` via direct memcpy (unified GPU) or persistent staging DMA (discrete VRAM).
+        // 1. Host embedding gather (stage 0) or hidden-state upload (pipeline stage > 0) into
+        // `residual` via direct memcpy (unified GPU) or persistent staging DMA (discrete VRAM).
         let emb_bytes = n_toks * h * 2;
-        if let Some(ref mut staging) = self.embed_staging {
-            self.embed_tokens.gather_rows_to_bf16_bytes(
-                tokens,
-                self.spec.embed.norm,
-                self.spec.embed.scale,
-                &mut staging.as_mut_slice()[..emb_bytes],
-            )?;
-            self.rt
-                .copy_buffer_sync(staging, &self.residual, emb_bytes as u64)?;
-        } else {
-            self.embed_tokens.gather_rows_to_bf16_bytes(
-                tokens,
-                self.spec.embed.norm,
-                self.spec.embed.scale,
-                &mut self.residual.as_mut_slice()[..emb_bytes],
-            )?;
+        match input {
+            StageInput::Tokens(tokens) => {
+                ensure!(
+                    tokens.len() == n_toks,
+                    "StageInput::Tokens len {} != n_toks {n_toks}",
+                    tokens.len()
+                );
+                let embed = self
+                    .embed_tokens
+                    .as_ref()
+                    .context("StageInput::Tokens sent to a Vulkan stage without embed_tokens")?;
+                if let Some(ref mut staging) = self.embed_staging {
+                    embed.gather_rows_to_bf16_bytes(
+                        tokens,
+                        self.spec.embed.norm,
+                        self.spec.embed.scale,
+                        &mut staging.as_mut_slice()[..emb_bytes],
+                    )?;
+                    self.rt
+                        .copy_buffer_sync(staging, &self.residual, emb_bytes as u64)?;
+                } else {
+                    embed.gather_rows_to_bf16_bytes(
+                        tokens,
+                        self.spec.embed.norm,
+                        self.spec.embed.scale,
+                        &mut self.residual.as_mut_slice()[..emb_bytes],
+                    )?;
+                }
+            }
+            StageInput::HiddenBf16(hidden) => {
+                ensure!(
+                    hidden.len() == emb_bytes,
+                    "StageInput::HiddenBf16 byte len {} != expected {emb_bytes}",
+                    hidden.len()
+                );
+                if let Some(ref mut staging) = self.embed_staging {
+                    staging.as_mut_slice()[..emb_bytes].copy_from_slice(hidden);
+                    self.rt
+                        .copy_buffer_sync(staging, &self.residual, emb_bytes as u64)?;
+                } else {
+                    self.residual.as_mut_slice()[..emb_bytes].copy_from_slice(hidden);
+                }
+            }
         }
 
         // 2. Persistent M=1 single-slot GPU decode graph fast path: zero per-token descriptor pool,
@@ -2668,14 +2758,15 @@ impl VulkanDecoderBackend {
             } = kv_mode
             && self.can_use_persistent_decode_graph(global_base, compute_logits)
         {
+            let tail_logits = compute_logits && self.stage.has_lm_head;
             let key = DecodeGraphKey {
                 slot,
                 global_base,
                 global_kv_cap: global_limit.max(pos0 + 1),
                 n_splits: bucketed_vulkan_attn_splits(pos0),
-                compute_logits,
-                all_rows_logits,
-                run_argmax,
+                compute_logits: tail_logits,
+                all_rows_logits: tail_logits && all_rows_logits,
+                run_argmax: tail_logits && run_argmax,
             };
             if self
                 .cached_decode_graph
@@ -2714,7 +2805,7 @@ impl VulkanDecoderBackend {
                 cached.last_pos0 = pos0;
             }
             cached.graph.replay_mut()?;
-            if compute_logits && matches!(self.lm_head, LinearWeight::Bf16 { .. }) {
+            if tail_logits && matches!(self.lm_head, Some(LinearWeight::Bf16 { .. })) {
                 self.finish_bf16_lm_head(1, run_argmax)?;
             }
             return Ok(());
@@ -2766,8 +2857,9 @@ impl VulkanDecoderBackend {
         // 3. General chunk forward path (prefill, batched slots, Mamba-2, MoE, or host QK fallback).
         let mut active_graph: Option<GraphRecorder> = None;
 
-        for l in 0..self.spec.layers.len() {
-            let lspec = &self.spec.layers[l];
+        for local_l in 0..self.layers.len() {
+            let global_l = self.stage.start_layer + local_l;
+            let lspec = &self.spec.layers[global_l];
 
             match &lspec.mixer {
                 MixerSpec::None => {}
@@ -2781,7 +2873,7 @@ impl VulkanDecoderBackend {
                     time_step_limit,
                     ..
                 } => {
-                    let lw = &self.layers[l];
+                    let lw = &self.layers[local_l];
                     let GenericMixerWeights::Mamba2(ref mw) = lw.mixer else {
                         unreachable!("Mamba2 layer missing Mamba2 weights");
                     };
@@ -2811,7 +2903,8 @@ impl VulkanDecoderBackend {
                         .as_ref()
                         .context("laminar_mamba_rmsnorm_gated_bf16 Vulkan pipeline compiled")?;
 
-                    let VulkanLayerKv::Mamba2State { slots: m_slots, .. } = &self.kv_caches[l]
+                    let VulkanLayerKv::Mamba2State { slots: m_slots, .. } =
+                        &self.kv_caches[local_l]
                     else {
                         unreachable!("Mamba2 layer missing VulkanLayerKv::Mamba2State");
                     };
@@ -2972,7 +3065,7 @@ impl VulkanDecoderBackend {
                                 active_graph.insert(GraphRecorder::new(self.rt.begin_graph(false)?))
                             }
                         };
-                        self.record_layer_pre_attn(rec, l, n_toks)?;
+                        self.record_layer_pre_attn(rec, local_l, n_toks)?;
                     }
 
                     // Attention + KV append.
@@ -2993,7 +3086,7 @@ impl VulkanDecoderBackend {
                             global_limit,
                         } => {
                             let global_kv_cap = global_limit.max(pos0 + n_toks);
-                            let can_gpu_kv_bind = match &self.kv_caches[l] {
+                            let can_gpu_kv_bind = match &self.kv_caches[local_l] {
                                 VulkanLayerKv::SwaBf16(_) => true,
                                 VulkanLayerKv::GlobalBf16 { .. } => {
                                     is_storage_offset_aligned(global_base * kv_w * 2, min_align)
@@ -3020,7 +3113,7 @@ impl VulkanDecoderBackend {
                                 };
                                 let _ = self.record_layer_gpu_qk_and_attn(
                                     rec,
-                                    l,
+                                    local_l,
                                     n_toks,
                                     slot,
                                     pos0,
@@ -3031,7 +3124,7 @@ impl VulkanDecoderBackend {
                             } else {
                                 Self::flush_graph(&mut active_graph)?;
                                 self.run_host_fallback_kv_attn(
-                                    l,
+                                    local_l,
                                     &[(slot, pos0, global_base, global_limit, 0)],
                                     n_toks,
                                     n_toks,
@@ -3046,7 +3139,7 @@ impl VulkanDecoderBackend {
                                     };
                                     let _ = self.record_layer_gpu_attn_only(
                                         rec,
-                                        l,
+                                        local_l,
                                         n_toks,
                                         slot,
                                         pos0,
@@ -3060,7 +3153,7 @@ impl VulkanDecoderBackend {
                         DecoderKvAddressing::BatchedSlots { .. } => {
                             Self::flush_graph(&mut active_graph)?;
                             self.run_host_fallback_kv_attn(
-                                l,
+                                local_l,
                                 &slot_slices_buf[..n_slices],
                                 1,
                                 n_toks,
@@ -3077,17 +3170,17 @@ impl VulkanDecoderBackend {
                                 active_graph.insert(GraphRecorder::new(self.rt.begin_graph(false)?))
                             }
                         };
-                        self.record_layer_o_proj_and_residual(rec, l, n_toks)?;
+                        self.record_layer_o_proj_and_residual(rec, local_l, n_toks)?;
                     }
                 }
                 other => bail!("VulkanDecoderBackend does not support mixer {other:?}"),
             }
 
             // Optional FFN sublayer (`DenseSwiGlu`, `DenseRelu2`, or `Moe`).
-            self.record_layer_ffn(&mut active_graph, l, n_toks)?;
+            self.record_layer_ffn(&mut active_graph, local_l, n_toks)?;
         }
 
-        if compute_logits {
+        if compute_logits && self.stage.has_lm_head {
             let rows = if all_rows_logits { n_toks } else { 1 };
             let row_bytes = h * 2;
             let min_align = self.rt.device_info().min_storage_buffer_offset_alignment;
@@ -3123,7 +3216,7 @@ impl VulkanDecoderBackend {
             self.record_final_norm_and_lm_head(rec, norm_input_slice, rows, run_argmax)?;
             Self::flush_graph(&mut active_graph)?;
 
-            if matches!(self.lm_head, LinearWeight::Bf16 { .. }) {
+            if matches!(self.lm_head, Some(LinearWeight::Bf16 { .. })) {
                 self.finish_bf16_lm_head(rows, run_argmax)?;
             }
         }
@@ -3189,6 +3282,10 @@ impl DecoderBackend for VulkanDecoderBackend {
         MAX_GENERIC_VULKAN_BATCH
     }
 
+    fn stage_range(&self) -> StageRange {
+        self.stage
+    }
+
     fn forward_chunk(
         &mut self,
         tokens: &[u32],
@@ -3197,10 +3294,53 @@ impl DecoderBackend for VulkanDecoderBackend {
         all_rows_logits: bool,
         run_argmax: bool,
     ) -> Result<()> {
-        self.forward_chunk_impl(tokens, kv_mode, compute_logits, all_rows_logits, run_argmax)
+        self.forward_chunk_impl(
+            StageInput::Tokens(tokens),
+            tokens.len(),
+            kv_mode,
+            compute_logits,
+            all_rows_logits,
+            run_argmax,
+        )
+    }
+
+    fn forward_hidden_chunk(
+        &mut self,
+        input: StageInput<'_>,
+        n_toks: usize,
+        kv_mode: DecoderKvAddressing<'_>,
+        compute_logits: bool,
+        all_rows_logits: bool,
+        run_argmax: bool,
+    ) -> Result<()> {
+        self.forward_chunk_impl(
+            input,
+            n_toks,
+            kv_mode,
+            compute_logits,
+            all_rows_logits,
+            run_argmax,
+        )
+    }
+
+    fn read_hidden_bf16(&self, n_toks: usize, dst: &mut [u8]) -> Result<()> {
+        let bytes = n_toks * self.spec.hidden * 2;
+        ensure!(
+            dst.len() == bytes,
+            "read_hidden_bf16 dst len {} != expected {bytes}",
+            dst.len()
+        );
+        if let Some(s) = self.residual.try_as_slice() {
+            dst.copy_from_slice(&s[..bytes]);
+        } else {
+            let host = self.rt.download_bytes(&self.residual, bytes)?;
+            dst.copy_from_slice(&host);
+        }
+        Ok(())
     }
 
     fn read_logits(&self, rows: usize) -> Result<Vec<f32>> {
+        ensure!(self.stage.has_lm_head, "Vulkan stage has no lm_head");
         let count = rows * self.spec.vocab;
         if self.logits_f32.is_host_visible() {
             self.logits_f32.read_f32(count)
@@ -3216,6 +3356,7 @@ impl DecoderBackend for VulkanDecoderBackend {
     }
 
     fn read_argmax(&self, rows: usize) -> Result<Vec<u32>> {
+        ensure!(self.stage.has_lm_head, "Vulkan stage has no lm_head");
         let bytes = &self.argmax_ids.as_slice()[..rows * 4];
         Ok(bytes
             .as_chunks::<4>()
@@ -3226,6 +3367,7 @@ impl DecoderBackend for VulkanDecoderBackend {
     }
 
     fn read_argmax_one(&self) -> Result<u32> {
+        ensure!(self.stage.has_lm_head, "Vulkan stage has no lm_head");
         let bytes = &self.argmax_ids.as_slice()[..4];
         Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
     }
@@ -3253,7 +3395,11 @@ impl DecoderBackend for VulkanDecoderBackend {
             .collect()
     }
 
-    fn copy_swa_snapshot_to_host(&self, slot: usize, snap: &mut SwaPrefixSnapshot) -> Result<()> {
+    fn copy_swa_snapshot_to_host(
+        &mut self,
+        slot: usize,
+        snap: &mut SwaPrefixSnapshot,
+    ) -> Result<()> {
         let n = self.swa_slot_bytes;
         let mut swa_idx = 0usize;
         let mut mamba_idx = 0usize;

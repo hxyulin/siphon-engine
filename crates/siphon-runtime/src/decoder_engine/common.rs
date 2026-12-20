@@ -6,10 +6,11 @@ use std::path::Path;
 use anyhow::{Result, bail, ensure};
 use siphon::{
     DecoderArchSpec, DecoderKvMode, FfnSpec, MixerSpec, NormKind, NormSpec, PosEncSpec, QkNormSpec,
-    SWA_RING_EXTRA, WeightNameScheme,
+    SWA_RING_EXTRA, WeightNameScheme, arch_spec::TpShard,
 };
 use siphon_kernels::CanonicalKvPrecision;
 
+use super::StageRange;
 use crate::{
     kv_pool::SwaPrefixSnapshot,
     linear_weights::{
@@ -17,7 +18,8 @@ use crate::{
         LinearWeight,
     },
     weight_loader::{
-        DeviceAllocator, ShardIndex, load_bf16_vec, load_target_layer_weights, load_weight_matrix,
+        DeviceAllocator, ShardIndex, load_bf16_vec, load_target_layer_weights_sharded,
+        load_weight_matrix,
     },
 };
 
@@ -130,10 +132,42 @@ pub(super) struct DecoderDimSummary {
     pub has_nvfp4_kv: bool,
 }
 
+/// Resolves an optional [`StageRange`] against `spec`, defaulting to the full model and
+/// validating non-emptiness and layer bounds.
+pub(super) fn resolve_stage(
+    spec: &DecoderArchSpec,
+    stage: Option<StageRange>,
+) -> Result<StageRange> {
+    let stage = stage.unwrap_or_else(|| StageRange::full(spec.layers.len()));
+    stage.validate()?;
+    ensure!(
+        stage.total_layers == spec.layers.len(),
+        "StageRange total_layers ({}) != model layers ({})",
+        stage.total_layers,
+        spec.layers.len()
+    );
+    Ok(stage)
+}
+
 impl DecoderDimSummary {
     /// Scans all layers of `spec` to compute maximum scratch dimensions and KV cache formats.
     #[must_use]
+    #[expect(
+        dead_code,
+        reason = "convenience full-model wrapper over from_spec_range"
+    )]
     pub(super) fn from_spec(spec: &DecoderArchSpec, requested_kv: DecoderKvMode) -> Self {
+        Self::from_spec_range(spec, StageRange::full(spec.layers.len()), requested_kv)
+    }
+
+    /// Scans only `stage.start_layer..stage.end_layer` of `spec` to compute stage-local scratch
+    /// dimensions and KV cache formats.
+    #[must_use]
+    pub(super) fn from_spec_range(
+        spec: &DecoderArchSpec,
+        stage: StageRange,
+        requested_kv: DecoderKvMode,
+    ) -> Self {
         let mut s = Self {
             max_q_w: 0,
             max_kv_w: 0,
@@ -155,7 +189,7 @@ impl DecoderDimSummary {
             has_bf16_kv: false,
             has_nvfp4_kv: false,
         };
-        for lspec in &spec.layers {
+        for lspec in &spec.layers[stage.start_layer..stage.end_layer] {
             match lspec.mixer {
                 MixerSpec::GqaAttn {
                     n_q,
@@ -301,11 +335,12 @@ pub(super) fn open_decoder_checkpoint(
     Ok((index, scheme))
 }
 
-/// Core target decoder weights shared across all backends (`layers`, `final_norm`, `lm_head`).
+/// Core target decoder weights shared across all backends (`layers`, optional `final_norm`,
+/// and optional `lm_head` for pipeline stages without the tail).
 pub(super) struct LoadedDecoderWeights<B> {
     pub layers: Vec<GenericLayerWeights<B>>,
-    pub final_norm: B,
-    pub lm_head: LinearWeight<B>,
+    pub final_norm: Option<B>,
+    pub lm_head: Option<LinearWeight<B>>,
 }
 
 /// Resolves the safetensors base name for `lm_head`, falling back to tied embeddings when enabled.
@@ -324,21 +359,55 @@ fn resolve_lm_head_base(
     }
 }
 
-/// Loads all target decoder layers, `final_norm`, and `lm_head` onto `alloc`.
+/// Loads target decoder layers for `stage.start_layer..stage.end_layer`, plus `final_norm` and
+/// `lm_head` when `stage.has_lm_head` is `true`, onto `alloc`.
 pub(super) fn load_decoder_core_weights<A: DeviceAllocator>(
     index: &ShardIndex,
     alloc: &A,
     spec: &DecoderArchSpec,
     scheme: &WeightNameScheme,
+    stage: StageRange,
 ) -> Result<LoadedDecoderWeights<A::Buf>> {
-    let h = spec.hidden;
-    let mut layers = Vec::with_capacity(spec.layers.len());
-    for l in 0..spec.layers.len() {
-        layers.push(load_target_layer_weights(index, alloc, spec, scheme, l)?);
+    load_decoder_core_weights_sharded(index, alloc, spec, scheme, stage, TpShard::NONE)
+}
+
+/// Loads target decoder layers for `stage.start_layer..stage.end_layer`, sharded for tensor-parallel
+/// rank `tp`, plus replicated `final_norm` and `lm_head` when `stage.has_lm_head` is `true`, onto
+/// `alloc`.
+///
+/// **Important**: `full_spec` MUST be the **unsharded** [`DecoderArchSpec`] (before calling
+/// [`DecoderArchSpec::shard_for_tp`]) so that checkpoint tensor shapes match prior to slicing.
+pub(super) fn load_decoder_core_weights_sharded<A: DeviceAllocator>(
+    index: &ShardIndex,
+    alloc: &A,
+    full_spec: &DecoderArchSpec,
+    scheme: &WeightNameScheme,
+    stage: StageRange,
+    tp: TpShard,
+) -> Result<LoadedDecoderWeights<A::Buf>> {
+    tp.validate()?;
+    stage.validate()?;
+    ensure!(
+        stage.total_layers == full_spec.layers.len(),
+        "StageRange total_layers ({}) != spec layers ({})",
+        stage.total_layers,
+        full_spec.layers.len()
+    );
+    let h = full_spec.hidden;
+    let mut layers = Vec::with_capacity(stage.len());
+    for l in stage.start_layer..stage.end_layer {
+        layers.push(load_target_layer_weights_sharded(
+            index, alloc, full_spec, scheme, l, tp,
+        )?);
     }
-    let final_norm = load_bf16_vec(index, alloc, &scheme.final_norm_name(), h)?;
-    let lm_head_base = resolve_lm_head_base(index, spec, scheme)?;
-    let lm_head = load_weight_matrix(index, alloc, &lm_head_base, spec.vocab, h)?;
+    let (final_norm, lm_head) = if stage.has_lm_head {
+        let final_norm = load_bf16_vec(index, alloc, &scheme.final_norm_name(), h)?;
+        let lm_head_base = resolve_lm_head_base(index, full_spec, scheme)?;
+        let lm_head = load_weight_matrix(index, alloc, &lm_head_base, full_spec.vocab, h)?;
+        (Some(final_norm), Some(lm_head))
+    } else {
+        (None, None)
+    };
     Ok(LoadedDecoderWeights {
         layers,
         final_norm,
@@ -392,6 +461,7 @@ impl DecoderScratchSizes {
         max_chunk: usize,
         need_sep_mlp: bool,
         need_bf16_logits: bool,
+        has_lm_head: bool,
         min_buf_bytes: usize,
     ) -> Self {
         let h = spec.hidden;
@@ -419,12 +489,16 @@ impl DecoderScratchSizes {
             } else {
                 min_buf_bytes
             },
-            logits_bf16_bytes: if need_bf16_logits {
+            logits_bf16_bytes: if has_lm_head && need_bf16_logits {
                 logit_rows * spec.vocab * 2
             } else {
                 min_buf_bytes
             },
-            logits_f32_bytes: logit_rows * spec.vocab * 4,
+            logits_f32_bytes: if has_lm_head {
+                logit_rows * spec.vocab * 4
+            } else {
+                min_buf_bytes
+            },
         }
     }
 }
@@ -448,36 +522,37 @@ pub(super) fn can_use_gpu_nvfp4_embed(
         )
 }
 
-/// Sums loaded device weight bytes across optional device embeddings, decoder layers, final norm,
-/// and LM head.
+/// Sums loaded device weight bytes across optional device embeddings, decoder layers, optional
+/// final norm, and optional LM head.
 #[must_use]
 pub(super) fn decoder_weight_bytes<B: DeviceBuffer>(
     embed_device_bytes: usize,
     layers: &[GenericLayerWeights<B>],
-    final_norm: &B,
-    lm_head: &LinearWeight<B>,
+    final_norm: Option<&B>,
+    lm_head: Option<&LinearWeight<B>>,
 ) -> usize {
     embed_device_bytes
         + layers
             .iter()
             .map(GenericLayerWeights::byte_len)
             .sum::<usize>()
-        + final_norm.byte_len()
-        + lm_head.byte_len()
+        + final_norm.map_or(0, DeviceBuffer::byte_len)
+        + lm_head.map_or(0, LinearWeight::byte_len)
 }
 
-/// Allocates per-layer SWA BF16, global BF16/NVFP4 KV caches, and Mamba-2 recurrent states onto
-/// `alloc`, returning `(kv_caches, total_kv_bytes)`.
+/// Allocates per-layer SWA BF16, global BF16/NVFP4 KV caches, and Mamba-2 recurrent states for
+/// `stage.start_layer..stage.end_layer` onto `alloc`, returning `(kv_caches, total_kv_bytes)`.
 pub(super) fn allocate_layer_kv_caches<A: DeviceAllocator>(
     spec: &DecoderArchSpec,
     alloc: &A,
     sizing: KvSizing,
     max_batch: usize,
     requested_kv: DecoderKvMode,
+    stage: StageRange,
 ) -> Result<(Vec<LayerKvCache<A::Buf>>, usize)> {
-    let mut kv_caches = Vec::with_capacity(spec.layers.len());
+    let mut kv_caches = Vec::with_capacity(stage.len());
     let mut kv_bytes = 0usize;
-    for lspec in &spec.layers {
+    for lspec in &spec.layers[stage.start_layer..stage.end_layer] {
         match lspec.mixer {
             MixerSpec::None => {
                 kv_caches.push(LayerKvCache::None);

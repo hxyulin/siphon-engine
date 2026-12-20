@@ -67,6 +67,25 @@ impl Backend {
     }
 }
 
+/// Inter-stage activation compression for `--pp-compress`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+enum PpCompress {
+    /// Lossless packed BF16 hidden activations.
+    #[default]
+    None,
+    /// Per-row absmax-scaled FP8 E4M3FN hidden activations (2x smaller over TCP/PCIe).
+    Fp8,
+}
+
+impl PpCompress {
+    const fn to_wire_format(self) -> siphon_runtime::ActivationWireFormat {
+        match self {
+            Self::None => siphon_runtime::ActivationWireFormat::Bf16,
+            Self::Fp8 => siphon_runtime::ActivationWireFormat::Fp8E4m3,
+        }
+    }
+}
+
 /// High-level serving preset for `siphon serve --preset`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub(super) enum Preset {
@@ -260,6 +279,36 @@ struct GpuOptions {
     /// CUDA GPU device ordinal to run on.
     #[arg(long, value_name = "INDEX", default_value_t = 0, env = "SIPHON_GPU")]
     gpu: usize,
+    /// Comma-separated device ordinals for multi-GPU DP/PP/TP serving (e.g. `0,1`).
+    #[arg(
+        long,
+        value_name = "LIST",
+        value_delimiter = ',',
+        env = "SIPHON_DEVICES"
+    )]
+    devices: Vec<usize>,
+    /// Multi-device parallelism strategy (`auto`, `dp`, `pp`, or `tp`).
+    #[arg(
+        long,
+        value_enum,
+        default_value_t = engine::ParallelMode::Auto,
+        env = "SIPHON_PARALLEL"
+    )]
+    parallel: engine::ParallelMode,
+    /// Comma-separated remote `siphon worker` TCP addresses (`host:port`) for pipeline parallelism.
+    #[arg(
+        long,
+        value_name = "ADDRS",
+        value_delimiter = ',',
+        env = "SIPHON_PP_PEERS"
+    )]
+    pp_peers: Vec<String>,
+    /// Inter-stage activation compression for pipeline parallelism (`none` or `fp8`).
+    #[arg(long, value_enum, default_value_t = PpCompress::None)]
+    pp_compress: PpCompress,
+    /// Optional comma-separated per-stage layer counts for pipeline parallelism (e.g. `20,32`).
+    #[arg(long, value_name = "COUNTS", value_delimiter = ',')]
+    layer_split: Vec<usize>,
     /// Set the CUDA KV pool size or the MLX per-request context limit.
     /// Defaults to the largest CUDA pool that fits or 8192 positions in MLX.
     #[arg(long, value_name = "POSITIONS", value_parser = RangedU64ValueParser::<usize>::new().range(1..))]
@@ -670,6 +719,11 @@ impl Cli {
                 moe_min_k,
                 moe_prune: self.moe_prune,
                 gpu_index: gpu.gpu,
+                devices: gpu.devices,
+                parallel: gpu.parallel,
+                pp_peers: gpu.pp_peers,
+                pp_compress: gpu.pp_compress.to_wire_format(),
+                layer_split: gpu.layer_split,
                 auto_weights,
                 abliterate: self.abliterate,
                 abliterate_scale: self.abliterate_scale,
@@ -1078,5 +1132,46 @@ mod tests {
         ])
         .expect("low-vram vision explicit nvfp4");
         assert!(low_vis_override.engine.nvfp4_weights);
+    }
+
+    #[test]
+    fn multi_device_dp_pp_tp_serve_flags_parse_cleanly() {
+        let dp = try_parse_from(["model", "--devices", "0,1", "--parallel", "dp"])
+            .expect("multi-GPU DP flags");
+        assert_eq!(dp.engine.devices, vec![0, 1]);
+        assert_eq!(dp.engine.parallel, engine::ParallelMode::DataParallel);
+        assert_eq!(dp.engine.pp_peers, Vec::<String>::new());
+        assert_eq!(
+            dp.engine.pp_compress,
+            siphon_runtime::ActivationWireFormat::Bf16
+        );
+        assert_eq!(dp.engine.layer_split, Vec::<usize>::new());
+
+        let pp = try_parse_from([
+            "model",
+            "--devices",
+            "0",
+            "--parallel",
+            "pp",
+            "--pp-peers",
+            "10.0.0.2:9001,10.0.0.3:9002",
+            "--pp-compress",
+            "fp8",
+            "--layer-split",
+            "16,18,18",
+        ])
+        .expect("PP serve flags");
+        assert_eq!(pp.engine.devices, vec![0]);
+        assert_eq!(pp.engine.parallel, engine::ParallelMode::PipelineParallel);
+        assert_eq!(pp.engine.pp_peers, vec!["10.0.0.2:9001", "10.0.0.3:9002"]);
+        assert_eq!(
+            pp.engine.pp_compress,
+            siphon_runtime::ActivationWireFormat::Fp8E4m3
+        );
+        assert_eq!(pp.engine.layer_split, vec![16, 18, 18]);
+
+        let tp = try_parse_from(["model", "--devices", "0,1", "--parallel", "tp"])
+            .expect("TP serve flags");
+        assert_eq!(tp.engine.parallel, engine::ParallelMode::TensorParallel);
     }
 }

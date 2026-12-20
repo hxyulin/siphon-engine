@@ -6,12 +6,13 @@
 //! from safetensors tensor suffixes and loads complete decoder layers driven by
 //! [`siphon::DecoderArchSpec`] and [`siphon::WeightNameScheme`].
 
-use std::path::Path;
+use std::{borrow::Cow, path::Path};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use half::{bf16, f16};
 use safetensors::Dtype;
 pub use siphon::WeightNameScheme;
+pub use siphon::arch_spec::TpShard;
 use siphon::{
     Checkpoint, DecoderArchSpec, FfnSpec, MixerSpec, MuseGlimmerDflashConfig, NormKind, NormSpec,
     QkNormSpec, TensorEntry,
@@ -28,6 +29,17 @@ use crate::{
     mistral5_types::AbsVqCodebooks,
     nvfp4_host::{HostNvfp4Table, bf16_bits_to_f32, parse_bf16_bytes, parse_nvfp4_slices},
 };
+
+/// Tensor-parallel sharding axis for a 2D linear weight matrix `[out_dim, in_dim]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ShardAxis {
+    /// Keep the full weight matrix replicated on every tensor-parallel rank.
+    Replicated,
+    /// Shard output rows (`out_dim`) evenly across ranks (`[r0..r1, 0..in_dim]`).
+    Row,
+    /// Shard input columns (`in_dim`) evenly across ranks (`[0..out_dim, c0..c1]`).
+    Col,
+}
 
 /// Backend-agnostic device memory allocator implemented for CUDA streams, Metal devices,
 /// and host memory ([`HostAllocator`]).
@@ -305,6 +317,19 @@ impl<'a, A: DeviceAllocator> WeightLoader<'a, A> {
         load_weight_matrix(self.index, self.alloc, base_name, out_dim, in_dim)
     }
 
+    /// Loads a linear projection `[out_dim, in_dim]` sharded along `axis` for tensor-parallel
+    /// rank `tp`, auto-detecting `NVFP4`, `MXFP8`, `FP8`, `INT8`, or `BF16`.
+    pub fn load_weight_matrix_sharded(
+        &self,
+        base_name: &str,
+        out_dim: usize,
+        in_dim: usize,
+        tp: TpShard,
+        axis: ShardAxis,
+    ) -> Result<LinearWeight<A::Buf>> {
+        load_weight_matrix_sharded(self.index, self.alloc, base_name, out_dim, in_dim, tp, axis)
+    }
+
     /// Loads one generic dense decoder layer driven by `spec` and `scheme`.
     pub fn load_target_layer_weights(
         &self,
@@ -313,6 +338,20 @@ impl<'a, A: DeviceAllocator> WeightLoader<'a, A> {
         layer_idx: usize,
     ) -> Result<GenericLayerWeights<A::Buf>> {
         load_target_layer_weights(self.index, self.alloc, spec, scheme, layer_idx)
+    }
+
+    /// Loads one generic decoder layer sharded for tensor-parallel rank `tp`.
+    ///
+    /// `full_spec` must be the **unsharded** [`DecoderArchSpec`] so checkpoint tensor dimensions
+    /// match before row/column slicing.
+    pub fn load_target_layer_weights_sharded(
+        &self,
+        full_spec: &DecoderArchSpec,
+        scheme: &WeightNameScheme,
+        layer_idx: usize,
+        tp: TpShard,
+    ) -> Result<GenericLayerWeights<A::Buf>> {
+        load_target_layer_weights_sharded(self.index, self.alloc, full_spec, scheme, layer_idx, tp)
     }
 }
 
@@ -545,6 +584,323 @@ fn find_existing_scale(index: &ShardIndex, base_name: &str, suffixes: &[&str]) -
     bail!("missing scale tensor for quantized weight `{base_name}.weight` (tried {suffixes:?})")
 }
 
+fn dtype_byte_size(dtype: Dtype, tensor_name: &str) -> Result<usize> {
+    let bits = dtype.bitsize();
+    ensure!(
+        bits > 0 && bits.is_multiple_of(8),
+        "tensor `{tensor_name}` dtype {dtype:?} is not byte-aligned ({bits} bits)"
+    );
+    Ok(bits / 8)
+}
+
+/// Extracts sub-matrix `[r0..r1, col_byte_start..col_byte_end]` from a row-major byte buffer of
+/// shape `[rows, row_bytes]`, borrowing zero-copy when taking full rows.
+fn slice_2d_bytes(
+    raw: &[u8],
+    row_bytes: usize,
+    r0: usize,
+    r1: usize,
+    col_byte_start: usize,
+    col_byte_end: usize,
+) -> Cow<'_, [u8]> {
+    if col_byte_start == 0 && col_byte_end == row_bytes {
+        Cow::Borrowed(&raw[r0 * row_bytes..r1 * row_bytes])
+    } else {
+        let sub_row = col_byte_end - col_byte_start;
+        let mut out = Vec::with_capacity((r1 - r0) * sub_row);
+        for r in r0..r1 {
+            let base = r * row_bytes;
+            out.extend_from_slice(&raw[base + col_byte_start..base + col_byte_end]);
+        }
+        Cow::Owned(out)
+    }
+}
+
+/// Reads a `[r0..r1, c0..c1]` sub-matrix of a floating-point 2D tensor (`BF16`, `F16`, or `F32`)
+/// into packed little-endian `BF16` bytes.
+fn read_bf16_2d_slice<'a>(
+    index: &'a ShardIndex,
+    name: &str,
+    full_shape: (usize, usize),
+    rows: std::ops::Range<usize>,
+    cols: std::ops::Range<usize>,
+) -> Result<Cow<'a, [u8]>> {
+    let (out_dim, in_dim) = full_shape;
+    let (r0, r1) = (rows.start, rows.end);
+    let (c0, c1) = (cols.start, cols.end);
+    let entry = index
+        .get(name)
+        .with_context(|| format!("missing tensor `{name}`"))?;
+    ensure!(
+        entry.shape == [out_dim, in_dim],
+        "shape mismatch for `{name}`: got {:?}, expected [{out_dim}, {in_dim}]",
+        entry.shape
+    );
+    let raw = index.bytes(entry);
+    match entry.dtype {
+        Dtype::BF16 => Ok(slice_2d_bytes(raw, in_dim * 2, r0, r1, c0 * 2, c1 * 2)),
+        Dtype::F16 => {
+            let mut out = Vec::with_capacity((r1 - r0) * (c1 - c0) * 2);
+            let row_bytes = in_dim * 2;
+            for r in r0..r1 {
+                let row = &raw[r * row_bytes + c0 * 2..r * row_bytes + c1 * 2];
+                for chunk in row.as_chunks::<2>().0 {
+                    let v = f16::from_le_bytes(*chunk).to_f32();
+                    out.extend_from_slice(&bf16::from_f32(v).to_le_bytes());
+                }
+            }
+            Ok(Cow::Owned(out))
+        }
+        Dtype::F32 => {
+            let mut out = Vec::with_capacity((r1 - r0) * (c1 - c0) * 2);
+            let row_bytes = in_dim * 4;
+            for r in r0..r1 {
+                let row = &raw[r * row_bytes + c0 * 4..r * row_bytes + c1 * 4];
+                for chunk in row.as_chunks::<4>().0 {
+                    let v = f32::from_le_bytes(*chunk);
+                    out.extend_from_slice(&bf16::from_f32(v).to_le_bytes());
+                }
+            }
+            Ok(Cow::Owned(out))
+        }
+        other => bail!("unsupported floating dtype {other:?} for BF16 tensor `{name}`"),
+    }
+}
+
+/// Computes `(r0, r1, c0, c1)` bounds for sharding a `[out_dim, in_dim]` matrix along `axis`.
+fn resolve_shard_bounds(
+    out_dim: usize,
+    in_dim: usize,
+    tp: TpShard,
+    axis: ShardAxis,
+) -> Result<(usize, usize, usize, usize)> {
+    match axis {
+        ShardAxis::Replicated => Ok((0, out_dim, 0, in_dim)),
+        ShardAxis::Row => {
+            let (r0, r1) = tp.shard_range(out_dim)?;
+            Ok((r0, r1, 0, in_dim))
+        }
+        ShardAxis::Col => {
+            let (c0, c1) = tp.shard_range(in_dim)?;
+            Ok((0, out_dim, c0, c1))
+        }
+    }
+}
+
+/// Loads a linear projection `[out_dim, in_dim]` onto `alloc`, sharded along `axis` for
+/// tensor-parallel rank `tp`.
+///
+/// `out_dim` and `in_dim` are the **full (unsharded)** checkpoint dimensions. When
+/// `!tp.is_sharded()` or `axis == ShardAxis::Replicated`, fast-paths directly to
+/// [`load_weight_matrix`].
+///
+/// Supports row and column sharding across `BF16` (including `F16`/`F32` promotion), `NVFP4`
+/// (requiring 16-element alignment on column shards), `FP8` (block-128×128 requiring 128-element
+/// alignment, per-row, or per-tensor scales), `MXFP8` (requiring 32-element alignment on column
+/// shards), and `INT8` (per-row or per-tensor scales).
+#[expect(
+    clippy::too_many_lines,
+    reason = "handles sharded slicing and alignment validation for BF16, NVFP4, FP8, MXFP8, and INT8"
+)]
+pub fn load_weight_matrix_sharded<A: DeviceAllocator>(
+    index: &ShardIndex,
+    alloc: &A,
+    base: &str,
+    out_dim: usize,
+    in_dim: usize,
+    tp: TpShard,
+    axis: ShardAxis,
+) -> Result<LinearWeight<A::Buf>> {
+    tp.validate()?;
+    if !tp.is_sharded() || axis == ShardAxis::Replicated {
+        return load_weight_matrix(index, alloc, base, out_dim, in_dim);
+    }
+
+    let (r0, r1, c0, c1) = resolve_shard_bounds(out_dim, in_dim, tp, axis)?;
+    let local_out = r1 - r0;
+    let local_in = c1 - c0;
+
+    let fmt = index
+        .detect_quant_format(base)
+        .with_context(|| format!("could not detect tensor format for `{base}.weight`"))?;
+    let w_name = format!("{base}.weight");
+
+    match fmt {
+        LinearQuantFormat::Bf16 => {
+            let bytes = read_bf16_2d_slice(index, &w_name, (out_dim, in_dim), r0..r1, c0..c1)?;
+            Ok(LinearWeight::Bf16 {
+                w: alloc.upload_bytes(&bytes)?,
+                out_dim: local_out,
+                in_dim: local_in,
+            })
+        }
+        LinearQuantFormat::Nvfp4 => {
+            if axis == ShardAxis::Col {
+                ensure!(
+                    c0.is_multiple_of(16) && local_in.is_multiple_of(16),
+                    "NVFP4 Col shard `{base}` requires 16-element alignment (got c0={c0}, local_in={local_in})"
+                );
+            }
+            let raw = parse_nvfp4_slices(index.checkpoint(), base, out_dim, in_dim)?;
+            let w_bytes = slice_2d_bytes(raw.weight, in_dim / 2, r0, r1, c0 / 2, c1 / 2);
+            let s_bytes = slice_2d_bytes(raw.scale, in_dim / 16, r0, r1, c0 / 16, c1 / 16);
+            Ok(LinearWeight::Nvfp4(Nvfp4Linear {
+                w_u8: alloc.upload_bytes(&w_bytes)?,
+                sc_u8: alloc.upload_bytes(&s_bytes)?,
+                gs2: raw.gs2,
+                out_dim: local_out,
+                in_dim: local_in,
+            }))
+        }
+        LinearQuantFormat::Fp8 => {
+            let w_entry = index
+                .get(&w_name)
+                .with_context(|| format!("missing `{w_name}`"))?;
+            ensure!(
+                w_entry.shape == [out_dim, in_dim],
+                "FP8 `{w_name}` shape {:?} != [{out_dim}, {in_dim}]",
+                w_entry.shape
+            );
+            let s_name = find_existing_scale(
+                index,
+                base,
+                &["weight_scale_inv", "weight_scale", "qscale_weight", "scale"],
+            )?;
+            let s_entry = index.get(&s_name).expect("scale found");
+            let s_elem = dtype_byte_size(s_entry.dtype, &s_name)?;
+            let s_raw = index.bytes(s_entry);
+            let sb_out = out_dim.div_ceil(128);
+            let sb_in = in_dim.div_ceil(128);
+
+            let s_bytes: Cow<'_, [u8]> = if s_entry.shape.is_empty()
+                || s_entry.shape == [1]
+                || s_entry.shape == [1, 1]
+            {
+                Cow::Borrowed(s_raw)
+            } else if s_entry.shape == [out_dim] || s_entry.shape == [out_dim, 1] {
+                match axis {
+                    ShardAxis::Row => Cow::Borrowed(&s_raw[r0 * s_elem..r1 * s_elem]),
+                    ShardAxis::Col => Cow::Borrowed(s_raw),
+                    ShardAxis::Replicated => unreachable!(),
+                }
+            } else if s_entry.shape == [sb_out, sb_in] {
+                match axis {
+                    ShardAxis::Row => {
+                        ensure!(
+                            r0.is_multiple_of(128) && local_out.is_multiple_of(128),
+                            "FP8 block-128 Row shard `{base}` requires 128-row alignment (got r0={r0}, local_out={local_out})"
+                        );
+                        slice_2d_bytes(s_raw, sb_in * s_elem, r0 / 128, r1 / 128, 0, sb_in * s_elem)
+                    }
+                    ShardAxis::Col => {
+                        ensure!(
+                            c0.is_multiple_of(128) && local_in.is_multiple_of(128),
+                            "FP8 block-128 Col shard `{base}` requires 128-col alignment (got c0={c0}, local_in={local_in})"
+                        );
+                        slice_2d_bytes(
+                            s_raw,
+                            sb_in * s_elem,
+                            0,
+                            sb_out,
+                            (c0 / 128) * s_elem,
+                            (c1 / 128) * s_elem,
+                        )
+                    }
+                    ShardAxis::Replicated => unreachable!(),
+                }
+            } else {
+                bail!(
+                    "unsupported FP8 scale shape {:?} for sharded `{s_name}` (expected [{sb_out}, {sb_in}], [{out_dim}], or scalar)",
+                    s_entry.shape
+                );
+            };
+
+            let w_bytes = slice_2d_bytes(index.bytes(w_entry), in_dim, r0, r1, c0, c1);
+            Ok(LinearWeight::Fp8 {
+                q: alloc.upload_bytes(&w_bytes)?,
+                s: alloc.upload_bytes(&s_bytes)?,
+                out_dim: local_out,
+                in_dim: local_in,
+            })
+        }
+        LinearQuantFormat::Mxfp8 => {
+            ensure!(
+                in_dim.is_multiple_of(32),
+                "MXFP8 `{base}` in_dim ({in_dim}) must be a multiple of 32"
+            );
+            if axis == ShardAxis::Col {
+                ensure!(
+                    c0.is_multiple_of(32) && local_in.is_multiple_of(32),
+                    "MXFP8 Col shard `{base}` requires 32-element alignment (got c0={c0}, local_in={local_in})"
+                );
+            }
+            let w_entry = index
+                .get(&w_name)
+                .with_context(|| format!("missing `{w_name}`"))?;
+            ensure!(
+                w_entry.shape == [out_dim, in_dim],
+                "MXFP8 `{w_name}` shape {:?} != [{out_dim}, {in_dim}]",
+                w_entry.shape
+            );
+            let s_name =
+                find_existing_scale(index, base, &["weight_scale_inv", "weight_scale", "scale"])?;
+            let s_entry = index.get(&s_name).expect("scale found");
+            ensure!(
+                s_entry.shape == [out_dim, in_dim / 32],
+                "MXFP8 scale `{s_name}` shape {:?} != [{out_dim}, {}]",
+                s_entry.shape,
+                in_dim / 32
+            );
+            let w_bytes = slice_2d_bytes(index.bytes(w_entry), in_dim, r0, r1, c0, c1);
+            let s_bytes =
+                slice_2d_bytes(index.bytes(s_entry), in_dim / 32, r0, r1, c0 / 32, c1 / 32);
+            Ok(LinearWeight::Mxfp8 {
+                q: alloc.upload_bytes(&w_bytes)?,
+                s: alloc.upload_bytes(&s_bytes)?,
+                out_dim: local_out,
+                in_dim: local_in,
+            })
+        }
+        LinearQuantFormat::Int8 => {
+            let w_entry = index
+                .get(&w_name)
+                .with_context(|| format!("missing `{w_name}`"))?;
+            ensure!(
+                w_entry.shape == [out_dim, in_dim],
+                "INT8 `{w_name}` shape {:?} != [{out_dim}, {in_dim}]",
+                w_entry.shape
+            );
+            let s_name = find_existing_scale(index, base, &["weight_scale", "scale"])?;
+            let s_entry = index.get(&s_name).expect("scale found");
+            let s_elem = dtype_byte_size(s_entry.dtype, &s_name)?;
+            let s_raw = index.bytes(s_entry);
+            let s_bytes: Cow<'_, [u8]> = if s_entry.shape == [out_dim]
+                || s_entry.shape == [out_dim, 1]
+            {
+                match axis {
+                    ShardAxis::Row => Cow::Borrowed(&s_raw[r0 * s_elem..r1 * s_elem]),
+                    ShardAxis::Col => Cow::Borrowed(s_raw),
+                    ShardAxis::Replicated => unreachable!(),
+                }
+            } else if s_entry.shape.is_empty() || s_entry.shape == [1] || s_entry.shape == [1, 1] {
+                Cow::Borrowed(s_raw)
+            } else {
+                bail!(
+                    "unsupported INT8 scale shape {:?} for sharded `{s_name}` (expected [{out_dim}] or scalar)",
+                    s_entry.shape
+                );
+            };
+            let w_bytes = slice_2d_bytes(index.bytes(w_entry), in_dim, r0, r1, c0, c1);
+            Ok(LinearWeight::Int8 {
+                q: alloc.upload_bytes(&w_bytes)?,
+                s: alloc.upload_bytes(&s_bytes)?,
+                out_dim: local_out,
+                in_dim: local_in,
+            })
+        }
+    }
+}
+
 /// Reads a floating-point tensor (`F32`, `BF16`, or `F16`) into packed little-endian `F32` bytes,
 /// validating its element count against `expected_elems` (and accepting any shape in
 /// `accepted_shapes`) and applying `transform` to each scalar element.
@@ -608,7 +964,51 @@ pub fn load_stacked_expert_weights<A: DeviceAllocator>(
     out_dim: usize,
     in_dim: usize,
 ) -> Result<StackedExpertWeights<A::Buf>> {
+    load_stacked_expert_weights_sharded(
+        index,
+        alloc,
+        scheme,
+        layer_idx,
+        num_experts,
+        proj_suffix,
+        out_dim,
+        in_dim,
+        TpShard::NONE,
+        ShardAxis::Replicated,
+    )
+}
+
+/// Stacks `num_experts` individual per-expert linear projections into one contiguous
+/// [`StackedExpertWeights`] slab sharded along `axis` for tensor-parallel rank `tp`.
+///
+/// `out_dim` and `in_dim` are the **full (unsharded)** per-expert checkpoint dimensions.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "stacks and shards per-expert safetensors tensors into one contiguous slab buffer"
+)]
+pub fn load_stacked_expert_weights_sharded<A: DeviceAllocator>(
+    index: &ShardIndex,
+    alloc: &A,
+    scheme: &WeightNameScheme,
+    layer_idx: usize,
+    num_experts: usize,
+    proj_suffix: &str,
+    out_dim: usize,
+    in_dim: usize,
+    tp: TpShard,
+    axis: ShardAxis,
+) -> Result<StackedExpertWeights<A::Buf>> {
+    tp.validate()?;
     ensure!(num_experts > 0, "num_experts must be positive");
+    let effective_axis = if tp.is_sharded() {
+        axis
+    } else {
+        ShardAxis::Replicated
+    };
+    let (r0, r1, c0, c1) = resolve_shard_bounds(out_dim, in_dim, tp, effective_axis)?;
+    let local_out = r1 - r0;
+    let local_in = c1 - c0;
+
     let first_prefix = scheme
         .expert_prefix(layer_idx, 0)
         .context("MoE layer requires WeightNameScheme.experts")?;
@@ -619,38 +1019,32 @@ pub fn load_stacked_expert_weights<A: DeviceAllocator>(
 
     match fmt {
         LinearQuantFormat::Bf16 => {
-            let expert_bytes = out_dim * in_dim * 2;
+            let expert_bytes = local_out * local_in * 2;
             let mut slab = Vec::with_capacity(num_experts * expert_bytes);
             for e in 0..num_experts {
                 let ep = scheme
                     .expert_prefix(layer_idx, e)
                     .context("MoE expert prefix")?;
                 let w_name = format!("{ep}.{proj_suffix}.weight");
-                let entry = index
-                    .get(&w_name)
-                    .with_context(|| format!("missing `{w_name}`"))?;
-                ensure!(
-                    entry.shape == [out_dim, in_dim],
-                    "shape mismatch for `{w_name}`: got {:?}, expected [{out_dim}, {in_dim}]",
-                    entry.shape
-                );
-                if entry.dtype == Dtype::BF16 {
-                    slab.extend_from_slice(index.bytes(entry));
-                } else {
-                    let conv = read_tensor_as_bf16_bytes(index, &w_name, &[out_dim, in_dim], 0.0)?;
-                    slab.extend_from_slice(&conv);
-                }
+                let bytes = read_bf16_2d_slice(index, &w_name, (out_dim, in_dim), r0..r1, c0..c1)?;
+                slab.extend_from_slice(&bytes);
             }
             Ok(StackedExpertWeights::Bf16 {
                 w: alloc.upload_bytes(&slab)?,
                 num_experts,
-                out_dim,
-                in_dim,
+                out_dim: local_out,
+                in_dim: local_in,
             })
         }
         LinearQuantFormat::Nvfp4 => {
-            let q_bytes = out_dim * (in_dim / 2);
-            let s_bytes = out_dim * (in_dim / 16);
+            if effective_axis == ShardAxis::Col {
+                ensure!(
+                    c0.is_multiple_of(16) && local_in.is_multiple_of(16),
+                    "NVFP4 stacked expert Col shard `{first_base}` requires 16-element alignment (got c0={c0}, local_in={local_in})"
+                );
+            }
+            let q_bytes = local_out * (local_in / 2);
+            let s_bytes = local_out * (local_in / 16);
             let mut w_slab = Vec::with_capacity(num_experts * q_bytes);
             let mut s_slab = Vec::with_capacity(num_experts * s_bytes);
             let mut shared_gs2: Option<f32> = None;
@@ -670,20 +1064,22 @@ pub fn load_stacked_expert_weights<A: DeviceAllocator>(
                 } else {
                     shared_gs2 = Some(raw.gs2);
                 }
-                w_slab.extend_from_slice(raw.weight);
-                s_slab.extend_from_slice(raw.scale);
+                let wb = slice_2d_bytes(raw.weight, in_dim / 2, r0, r1, c0 / 2, c1 / 2);
+                let sb = slice_2d_bytes(raw.scale, in_dim / 16, r0, r1, c0 / 16, c1 / 16);
+                w_slab.extend_from_slice(&wb);
+                s_slab.extend_from_slice(&sb);
             }
             Ok(StackedExpertWeights::Nvfp4 {
                 w_u8: alloc.upload_bytes(&w_slab)?,
                 sc_u8: alloc.upload_bytes(&s_slab)?,
                 gs2: shared_gs2.unwrap_or(1.0),
                 num_experts,
-                out_dim,
-                in_dim,
+                out_dim: local_out,
+                in_dim: local_in,
             })
         }
         other => bail!(
-            "load_stacked_expert_weights supports BF16 and NVFP4 experts, got {other:?} for `{first_base}`"
+            "load_stacked_expert_weights_sharded supports BF16 and NVFP4 experts, got {other:?} for `{first_base}`"
         ),
     }
 }
@@ -692,10 +1088,6 @@ pub fn load_stacked_expert_weights<A: DeviceAllocator>(
 /// `scheme` (supporting `None` / `GqaAttn` / `Mamba2` mixers paired with `None` / `DenseSwiGlu` /
 /// `DenseRelu2` / `Moe` FFNs across Llama, Qwen 2/3, Gemma 2/3, Mistral, Muse Glimmer, and
 /// Nemotron-H).
-#[expect(
-    clippy::too_many_lines,
-    reason = "loads all generic norms, GqaAttn/Mamba2 mixers, and Dense/MoE FFN weights"
-)]
 pub fn load_target_layer_weights<A: DeviceAllocator>(
     index: &ShardIndex,
     alloc: &A,
@@ -703,13 +1095,43 @@ pub fn load_target_layer_weights<A: DeviceAllocator>(
     scheme: &WeightNameScheme,
     layer_idx: usize,
 ) -> Result<GenericLayerWeights<A::Buf>> {
-    let layer = spec.layers.get(layer_idx).with_context(|| {
+    load_target_layer_weights_sharded(index, alloc, spec, scheme, layer_idx, TpShard::NONE)
+}
+
+/// Loads one generic decoder layer's weights onto `alloc`, sharded for tensor-parallel rank `tp`.
+///
+/// **Important**: `full_spec` MUST be the **unsharded** [`DecoderArchSpec`] (before calling
+/// [`DecoderArchSpec::shard_for_tp`]) so that `out_dim` / `in_dim` match the checkpoint tensor
+/// shapes prior to row/column slicing.
+///
+/// Sharding layout per projection when `tp.is_sharded()`:
+/// - `q_proj`, `attn_gate_proj`: [`ShardAxis::Row`]
+/// - `k_proj`, `v_proj`: [`ShardAxis::Row`] when `n_kv >= tp.world_size`, else
+///   [`ShardAxis::Replicated`]
+/// - `o_proj`: [`ShardAxis::Col`]
+/// - `gate_proj`, `up_proj`, stacked MoE `expert_up_slab`, `shared_up`: [`ShardAxis::Row`]
+/// - `down_proj`, stacked MoE `expert_down_slab`, `shared_down`: [`ShardAxis::Col`]
+/// - All norms, `router_w`, `router_bias`: [`ShardAxis::Replicated`]
+#[expect(
+    clippy::too_many_lines,
+    reason = "loads all generic norms, GqaAttn/Mamba2 mixers, and Dense/MoE FFN weights with TP sharding"
+)]
+pub fn load_target_layer_weights_sharded<A: DeviceAllocator>(
+    index: &ShardIndex,
+    alloc: &A,
+    full_spec: &DecoderArchSpec,
+    scheme: &WeightNameScheme,
+    layer_idx: usize,
+    tp: TpShard,
+) -> Result<GenericLayerWeights<A::Buf>> {
+    tp.validate()?;
+    let layer = full_spec.layers.get(layer_idx).with_context(|| {
         format!(
             "layer index {layer_idx} out of bounds ({})",
-            spec.layers.len()
+            full_spec.layers.len()
         )
     })?;
-    let h = spec.hidden;
+    let h = full_spec.hidden;
 
     let input_norm = if layer.pre_mixer_norm.is_some() {
         Some(load_bf16_vec(
@@ -767,6 +1189,11 @@ pub fn load_target_layer_weights<A: DeviceAllocator>(
         } => {
             let q_w = n_q * head_dim;
             let kv_w = n_kv * head_dim;
+            let kv_axis = if *n_kv >= tp.world_size {
+                ShardAxis::Row
+            } else {
+                ShardAxis::Replicated
+            };
             let (q_norm, k_norm) = match *qk_norm_spec {
                 QkNormSpec::RmsNorm { norm_kind, .. } => {
                     let offset = if norm_kind == NormKind::OnePlusW {
@@ -791,18 +1218,58 @@ pub fn load_target_layer_weights<A: DeviceAllocator>(
                 }
                 _ => (None, None),
             };
-            let q_proj = load_weight_matrix(index, alloc, &scheme.q_proj_name(layer_idx), q_w, h)?;
-            let k_proj = load_weight_matrix(index, alloc, &scheme.k_proj_name(layer_idx), kv_w, h)?;
-            let v_proj = load_weight_matrix(index, alloc, &scheme.v_proj_name(layer_idx), kv_w, h)?;
+            let q_proj = load_weight_matrix_sharded(
+                index,
+                alloc,
+                &scheme.q_proj_name(layer_idx),
+                q_w,
+                h,
+                tp,
+                ShardAxis::Row,
+            )?;
+            let k_proj = load_weight_matrix_sharded(
+                index,
+                alloc,
+                &scheme.k_proj_name(layer_idx),
+                kv_w,
+                h,
+                tp,
+                kv_axis,
+            )?;
+            let v_proj = load_weight_matrix_sharded(
+                index,
+                alloc,
+                &scheme.v_proj_name(layer_idx),
+                kv_w,
+                h,
+                tp,
+                kv_axis,
+            )?;
             let attn_gate_proj = if *output_gate {
                 let g_name = scheme
                     .attn_gate_proj_name(layer_idx)
                     .context("output_gate=true requires WeightNameScheme.attn_gate_proj")?;
-                Some(load_weight_matrix(index, alloc, &g_name, q_w, h)?)
+                Some(load_weight_matrix_sharded(
+                    index,
+                    alloc,
+                    &g_name,
+                    q_w,
+                    h,
+                    tp,
+                    ShardAxis::Row,
+                )?)
             } else {
                 None
             };
-            let o_proj = load_weight_matrix(index, alloc, &scheme.o_proj_name(layer_idx), h, q_w)?;
+            let o_proj = load_weight_matrix_sharded(
+                index,
+                alloc,
+                &scheme.o_proj_name(layer_idx),
+                h,
+                q_w,
+                tp,
+                ShardAxis::Col,
+            )?;
             GenericMixerWeights::GqaAttn(GenericAttnWeights {
                 q_norm,
                 k_norm,
@@ -822,6 +1289,11 @@ pub fn load_target_layer_weights<A: DeviceAllocator>(
             use_conv_bias,
             ..
         } => {
+            ensure!(
+                !tp.is_sharded(),
+                "load_target_layer_weights_sharded: tensor parallelism (world_size={}) is not supported for MixerSpec::Mamba2 at layer {layer_idx}",
+                tp.world_size
+            );
             let d_inner = num_heads * head_dim;
             let conv_dim = d_inner + 2 * n_groups * ssm_state_size;
             let proj_dim = d_inner + conv_dim + num_heads;
@@ -883,33 +1355,41 @@ pub fn load_target_layer_weights<A: DeviceAllocator>(
             })
         }
         other => {
-            bail!("load_target_layer_weights does not support mixer {other:?} at layer {layer_idx}")
+            bail!(
+                "load_target_layer_weights_sharded does not support mixer {other:?} at layer {layer_idx}"
+            )
         }
     };
 
     let ffn = match &layer.ffn {
         None => None,
         Some(FfnSpec::DenseSwiGlu { intermediate_size }) => {
-            let gate = load_weight_matrix(
+            let gate = load_weight_matrix_sharded(
                 index,
                 alloc,
                 &scheme.gate_proj_name(layer_idx),
                 *intermediate_size,
                 h,
+                tp,
+                ShardAxis::Row,
             )?;
-            let up = load_weight_matrix(
+            let up = load_weight_matrix_sharded(
                 index,
                 alloc,
                 &scheme.up_proj_name(layer_idx),
                 *intermediate_size,
                 h,
+                tp,
+                ShardAxis::Row,
             )?;
-            let down = load_weight_matrix(
+            let down = load_weight_matrix_sharded(
                 index,
                 alloc,
                 &scheme.down_proj_name(layer_idx),
                 h,
                 *intermediate_size,
+                tp,
+                ShardAxis::Col,
             )?;
             Some(GenericFfnWeights::Dense(GenericDenseFfnWeights {
                 gate: Some(gate),
@@ -926,13 +1406,23 @@ pub fn load_target_layer_weights<A: DeviceAllocator>(
             } else {
                 scheme.gate_proj_name(layer_idx)
             };
-            let up = load_weight_matrix(index, alloc, &base, *intermediate_size, h)?;
-            let down = load_weight_matrix(
+            let up = load_weight_matrix_sharded(
+                index,
+                alloc,
+                &base,
+                *intermediate_size,
+                h,
+                tp,
+                ShardAxis::Row,
+            )?;
+            let down = load_weight_matrix_sharded(
                 index,
                 alloc,
                 &scheme.down_proj_name(layer_idx),
                 h,
                 *intermediate_size,
+                tp,
+                ShardAxis::Col,
             )?;
             Some(GenericFfnWeights::Dense(GenericDenseFfnWeights {
                 gate: None,
@@ -950,7 +1440,15 @@ pub fn load_target_layer_weights<A: DeviceAllocator>(
             let router_base = scheme
                 .router_name(layer_idx)
                 .context("MoE layer requires WeightNameScheme.router")?;
-            let router_w = load_weight_matrix(index, alloc, &router_base, *num_experts, h)?;
+            let router_w = load_weight_matrix_sharded(
+                index,
+                alloc,
+                &router_base,
+                *num_experts,
+                h,
+                tp,
+                ShardAxis::Replicated,
+            )?;
             let bias_name = format!("{router_base}.e_score_correction_bias");
             let router_bias = if index.contains(&bias_name) {
                 let bytes = read_tensor_as_f32_bytes(index, &bias_name, &[&[*num_experts]], |v| v)?;
@@ -958,7 +1456,7 @@ pub fn load_target_layer_weights<A: DeviceAllocator>(
             } else {
                 alloc.alloc_zeros(*num_experts * 4)?
             };
-            let expert_up_slab = load_stacked_expert_weights(
+            let expert_up_slab = load_stacked_expert_weights_sharded(
                 index,
                 alloc,
                 scheme,
@@ -967,8 +1465,10 @@ pub fn load_target_layer_weights<A: DeviceAllocator>(
                 "up_proj",
                 *expert_intermediate_size,
                 h,
+                tp,
+                ShardAxis::Row,
             )?;
-            let expert_down_slab = load_stacked_expert_weights(
+            let expert_down_slab = load_stacked_expert_weights_sharded(
                 index,
                 alloc,
                 scheme,
@@ -977,24 +1477,30 @@ pub fn load_target_layer_weights<A: DeviceAllocator>(
                 "down_proj",
                 h,
                 *expert_intermediate_size,
+                tp,
+                ShardAxis::Col,
             )?;
             let (shared_up, shared_down) = if *shared_experts > 0 && *shared_intermediate_size > 0 {
                 let sp = scheme
                     .shared_expert_prefix(layer_idx)
                     .context("MoE shared_experts > 0 requires WeightNameScheme.shared_experts")?;
-                let su = load_weight_matrix(
+                let su = load_weight_matrix_sharded(
                     index,
                     alloc,
                     &format!("{sp}.up_proj"),
                     *shared_intermediate_size,
                     h,
+                    tp,
+                    ShardAxis::Row,
                 )?;
-                let sd = load_weight_matrix(
+                let sd = load_weight_matrix_sharded(
                     index,
                     alloc,
                     &format!("{sp}.down_proj"),
                     h,
                     *shared_intermediate_size,
+                    tp,
+                    ShardAxis::Col,
                 )?;
                 (Some(su), Some(sd))
             } else {
@@ -1624,6 +2130,481 @@ mod tests {
 
         let index = ShardIndex::open(&tmp).unwrap();
         assert_eq!(index.detect_weight_prefix(), "backbone.");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    fn host_matvec_f32(w: &LinearWeight<Vec<u8>>, x: &[f32]) -> Vec<f32> {
+        use crate::nvfp4_host::{E2M1_LUT, fp8_e4m3_to_f32};
+        match w {
+            LinearWeight::Bf16 { w, out_dim, in_dim } => {
+                assert_eq!(x.len(), *in_dim);
+                let mut y = vec![0.0_f32; *out_dim];
+                for r in 0..*out_dim {
+                    let row = &w[r * in_dim * 2..(r + 1) * in_dim * 2];
+                    let mut acc = 0.0_f32;
+                    for (c, chunk) in row.as_chunks::<2>().0.iter().enumerate() {
+                        acc += bf16_bits_to_f32(u16::from_le_bytes(*chunk)) * x[c];
+                    }
+                    y[r] = acc;
+                }
+                y
+            }
+            LinearWeight::Nvfp4(nv) => {
+                assert_eq!(x.len(), nv.in_dim);
+                let half_k = nv.in_dim / 2;
+                let n_blk = nv.in_dim / 16;
+                let mut y = vec![0.0_f32; nv.out_dim];
+                for r in 0..nv.out_dim {
+                    let w_row = &nv.w_u8[r * half_k..(r + 1) * half_k];
+                    let s_row = &nv.sc_u8[r * n_blk..(r + 1) * n_blk];
+                    let mut acc = 0.0_f32;
+                    for (blk, &sc_byte) in s_row.iter().enumerate() {
+                        let sc = fp8_e4m3_to_f32(sc_byte) * nv.gs2;
+                        for j in 0..8 {
+                            let byte = w_row[blk * 8 + j];
+                            let v0 = E2M1_LUT[usize::from(byte & 0xF)] * sc;
+                            let v1 = E2M1_LUT[usize::from((byte >> 4) & 0xF)] * sc;
+                            let base = blk * 16 + j * 2;
+                            acc += v0 * x[base];
+                            acc += v1 * x[base + 1];
+                        }
+                    }
+                    y[r] = acc;
+                }
+                y
+            }
+            other => panic!(
+                "host_matvec_f32 called with unsupported format {:?}",
+                other.format()
+            ),
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies bit-for-bit Row and Col TP sharded matmuls for BF16 and NVFP4"
+    )]
+    fn sharded_bf16_and_nvfp4_matmuls_match_unsharded_bit_for_bit() {
+        let tmp = std::env::temp_dir().join(format!(
+            "siphon-weight-loader-tp-matmul-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+
+        let out_dim = 32usize;
+        let in_dim = 64usize;
+
+        // Exact dyadic BF16 values (multiples of 0.25) so FP32 sums are associative & bit-exact.
+        let mut bf16_vals = Vec::with_capacity(out_dim * in_dim);
+        for r in 0..out_dim {
+            for c in 0..in_dim {
+                let mag = (((r * 7 + c * 3) % 9) as f32 - 4.0) * 0.25;
+                bf16_vals.push(mag);
+            }
+        }
+
+        // Varied NVFP4 nibbles + power-of-2 E4M3 scales (0x30=0.5, 0x38=1.0, 0x40=2.0) + gs2=0.5.
+        let scale_palette = [0x30u8, 0x38u8, 0x40u8];
+        let mut nv_w = Vec::with_capacity(out_dim * (in_dim / 2));
+        let mut nv_s = Vec::with_capacity(out_dim * (in_dim / 16));
+        for r in 0..out_dim {
+            for b in 0..(in_dim / 2) {
+                let lo = ((r * 5 + b * 3) % 16) as u8;
+                let hi = ((r * 11 + b * 7 + 1) % 16) as u8;
+                nv_w.push(lo | (hi << 4));
+            }
+            for blk in 0..(in_dim / 16) {
+                nv_s.push(scale_palette[(r + blk) % scale_palette.len()]);
+            }
+        }
+        let nv_gs2 = 0.5_f32;
+
+        let tensors = vec![
+            (
+                "w_bf16.weight",
+                Dtype::BF16,
+                vec![out_dim, in_dim],
+                bf16_bytes(&bf16_vals),
+            ),
+            ("w_nvfp4.weight", Dtype::U8, vec![out_dim, in_dim / 2], nv_w),
+            (
+                "w_nvfp4.weight_scale",
+                Dtype::F8_E4M3,
+                vec![out_dim, in_dim / 16],
+                nv_s,
+            ),
+            (
+                "w_nvfp4.weight_scale_2",
+                Dtype::F32,
+                vec![1],
+                nv_gs2.to_le_bytes().to_vec(),
+            ),
+        ];
+        write_test_safetensors(&tmp, "model.safetensors", &tensors);
+
+        let index = ShardIndex::open(&tmp).unwrap();
+        let loader = WeightLoader::new(&index, &HostAllocator);
+
+        // Input vector with exact dyadic BF16 values.
+        let x: Vec<f32> = (0..in_dim)
+            .map(|i| (((i * 5 + 1) % 7) as f32 - 3.0) * 0.5)
+            .collect();
+
+        for base in ["w_bf16", "w_nvfp4"] {
+            let full_w = loader.load_weight_matrix(base, out_dim, in_dim).unwrap();
+            let full_y = host_matvec_f32(&full_w, &x);
+
+            for world_size in [2usize, 4usize] {
+                // Row-sharded: concatenate per-rank outputs.
+                let mut row_concat = Vec::with_capacity(out_dim);
+                for rank in 0..world_size {
+                    let tp = TpShard { rank, world_size };
+                    let w_shard = loader
+                        .load_weight_matrix_sharded(base, out_dim, in_dim, tp, ShardAxis::Row)
+                        .unwrap();
+                    assert_eq!(w_shard.dims(), (out_dim / world_size, in_dim));
+                    row_concat.extend_from_slice(&host_matvec_f32(&w_shard, &x));
+                }
+                assert_eq!(row_concat.len(), full_y.len());
+                for (i, (&got, &exp)) in row_concat.iter().zip(&full_y).enumerate() {
+                    assert_eq!(
+                        got.to_bits(),
+                        exp.to_bits(),
+                        "{base} Row TP={world_size} mismatch at {i}: got {got}, expected {exp}"
+                    );
+                }
+
+                // Col-sharded: sum per-rank partial outputs across ranks.
+                let mut col_sum = vec![0.0_f32; out_dim];
+                let chunk = in_dim / world_size;
+                for rank in 0..world_size {
+                    let tp = TpShard { rank, world_size };
+                    let w_shard = loader
+                        .load_weight_matrix_sharded(base, out_dim, in_dim, tp, ShardAxis::Col)
+                        .unwrap();
+                    assert_eq!(w_shard.dims(), (out_dim, chunk));
+                    let x_slice = &x[rank * chunk..(rank + 1) * chunk];
+                    let partial = host_matvec_f32(&w_shard, x_slice);
+                    for (acc, &p) in col_sum.iter_mut().zip(&partial) {
+                        *acc += p;
+                    }
+                }
+                for (i, (&got, &exp)) in col_sum.iter().zip(&full_y).enumerate() {
+                    assert_eq!(
+                        got.to_bits(),
+                        exp.to_bits(),
+                        "{base} Col TP={world_size} mismatch at {i}: got {got}, expected {exp}"
+                    );
+                }
+            }
+        }
+
+        // Verify NVFP4 Col alignment rejection (in_dim=64, world_size=8 => local_in=8 not % 16).
+        let err_nv = loader
+            .load_weight_matrix_sharded(
+                "w_nvfp4",
+                out_dim,
+                in_dim,
+                TpShard {
+                    rank: 0,
+                    world_size: 8,
+                },
+                ShardAxis::Col,
+            )
+            .err()
+            .expect("NVFP4 Col shard with local_in=8 should fail");
+        assert!(err_nv.to_string().contains("16-element alignment"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies FP8 block-128, MXFP8, INT8, and full layer/MoE sharded loading"
+    )]
+    fn sharded_fp8_mxfp8_int8_and_target_layer_weights() {
+        let tmp = std::env::temp_dir().join(format!(
+            "siphon-weight-loader-tp-formats-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+
+        // 1. FP8 block-128x128 [256, 256], MXFP8 [16, 64], INT8 [16, 32]
+        let fp8_weights: Vec<u8> = (0usize..(256 * 256)).map(|i| (i % 127) as u8).collect();
+        let fp8_scales: Vec<u8> = [1.0_f32, 2.0, 3.0, 4.0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let mxfp8_weights: Vec<u8> = (0usize..(16 * 64)).map(|i| (i % 127) as u8).collect();
+        let mxfp8_scales: Vec<u8> = (0usize..(16 * 2)).map(|i| 120u8 + (i % 16) as u8).collect();
+        let int8_weights: Vec<u8> = (0usize..(16 * 32)).map(|i| (i % 120) as u8).collect();
+        let int8_scales: Vec<u8> = (0usize..16)
+            .flat_map(|r| (r as f32 + 1.0).to_le_bytes())
+            .collect();
+
+        // 2. Full GQA + Dense layer (n_q=4, n_kv=2, head_dim=16, h=32, inter=64)
+        //    At TP=4: n_q=4 -> 1 (Row), n_kv=2 < 4 -> replicated!, o_proj -> Col, MLP -> Row/Col.
+        let spec = DecoderArchSpec::from_hf_config_str(
+            r#"{
+                "model_type": "qwen3",
+                "hidden_size": 32,
+                "intermediate_size": 64,
+                "num_hidden_layers": 1,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 16,
+                "vocab_size": 16,
+                "rms_norm_eps": 1e-6
+            }"#,
+        )
+        .unwrap();
+        let scheme = WeightNameScheme::for_arch(&spec);
+
+        let tensors: Vec<(&str, Dtype, Vec<usize>, Vec<u8>)> = vec![
+            ("fp8.weight", Dtype::F8_E4M3, vec![256, 256], fp8_weights),
+            ("fp8.weight_scale_inv", Dtype::F32, vec![2, 2], fp8_scales),
+            ("mxfp8.weight", Dtype::F8_E4M3, vec![16, 64], mxfp8_weights),
+            ("mxfp8.weight_scale", Dtype::U8, vec![16, 2], mxfp8_scales),
+            ("int8.weight", Dtype::I8, vec![16, 32], int8_weights),
+            ("int8.weight_scale", Dtype::F32, vec![16], int8_scales),
+            (
+                "model.layers.0.input_layernorm.weight",
+                Dtype::BF16,
+                vec![32],
+                bf16_bytes(&[1.0; 32]),
+            ),
+            (
+                "model.layers.0.post_attention_layernorm.weight",
+                Dtype::BF16,
+                vec![32],
+                bf16_bytes(&[1.0; 32]),
+            ),
+            (
+                "model.layers.0.self_attn.q_norm.weight",
+                Dtype::BF16,
+                vec![16],
+                bf16_bytes(&[1.0; 16]),
+            ),
+            (
+                "model.layers.0.self_attn.k_norm.weight",
+                Dtype::BF16,
+                vec![16],
+                bf16_bytes(&[1.0; 16]),
+            ),
+            (
+                "model.layers.0.self_attn.q_proj.weight",
+                Dtype::BF16,
+                vec![64, 32],
+                bf16_bytes(&vec![0.5; 64 * 32]),
+            ),
+            (
+                "model.layers.0.self_attn.k_proj.weight",
+                Dtype::BF16,
+                vec![32, 32],
+                bf16_bytes(&vec![0.5; 32 * 32]),
+            ),
+            (
+                "model.layers.0.self_attn.v_proj.weight",
+                Dtype::BF16,
+                vec![32, 32],
+                bf16_bytes(&vec![0.5; 32 * 32]),
+            ),
+            (
+                "model.layers.0.self_attn.o_proj.weight",
+                Dtype::BF16,
+                vec![32, 64],
+                bf16_bytes(&vec![0.5; 32 * 64]),
+            ),
+            (
+                "model.layers.0.mlp.gate_proj.weight",
+                Dtype::BF16,
+                vec![64, 32],
+                bf16_bytes(&vec![0.5; 64 * 32]),
+            ),
+            (
+                "model.layers.0.mlp.up_proj.weight",
+                Dtype::BF16,
+                vec![64, 32],
+                bf16_bytes(&vec![0.5; 64 * 32]),
+            ),
+            (
+                "model.layers.0.mlp.down_proj.weight",
+                Dtype::BF16,
+                vec![32, 64],
+                bf16_bytes(&vec![0.5; 32 * 64]),
+            ),
+        ];
+        write_test_safetensors(&tmp, "model.safetensors", &tensors);
+
+        let index = ShardIndex::open(&tmp).unwrap();
+        let loader = WeightLoader::new(&index, &HostAllocator);
+
+        let tp2_r1 = TpShard {
+            rank: 1,
+            world_size: 2,
+        };
+        // FP8 block-128 Row & Col
+        let LinearWeight::Fp8 {
+            q: fp8_row_q,
+            s: fp8_row_scales,
+            out_dim: r_out,
+            in_dim: r_in,
+        } = loader
+            .load_weight_matrix_sharded("fp8", 256, 256, tp2_r1, ShardAxis::Row)
+            .unwrap()
+        else {
+            panic!("expected Fp8");
+        };
+        assert_eq!((r_out, r_in), (128, 256));
+        assert_eq!(fp8_row_q.len(), 128 * 256);
+        assert_eq!(fp8_row_scales.len(), 2 * 4);
+        let rs_vals: Vec<f32> = fp8_row_scales
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect();
+        assert_eq!(rs_vals, vec![3.0, 4.0]);
+
+        let LinearWeight::Fp8 {
+            s: fp8_col_scales,
+            out_dim: c_out,
+            in_dim: c_in,
+            ..
+        } = loader
+            .load_weight_matrix_sharded("fp8", 256, 256, tp2_r1, ShardAxis::Col)
+            .unwrap()
+        else {
+            panic!("expected Fp8");
+        };
+        assert_eq!((c_out, c_in), (256, 128));
+        let cs_vals: Vec<f32> = fp8_col_scales
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect();
+        assert_eq!(cs_vals, vec![2.0, 4.0]);
+
+        // FP8 misaligned block-128 rejected (world_size=4 => local=64 not % 128)
+        assert!(
+            loader
+                .load_weight_matrix_sharded(
+                    "fp8",
+                    256,
+                    256,
+                    TpShard {
+                        rank: 0,
+                        world_size: 4
+                    },
+                    ShardAxis::Row
+                )
+                .is_err()
+        );
+
+        // MXFP8 Row & Col + alignment error
+        let LinearWeight::Mxfp8 {
+            q: mx_col_payload,
+            s: mx_col_scales,
+            out_dim: mx_out,
+            in_dim: mx_in,
+        } = loader
+            .load_weight_matrix_sharded("mxfp8", 16, 64, tp2_r1, ShardAxis::Col)
+            .unwrap()
+        else {
+            panic!("expected Mxfp8");
+        };
+        assert_eq!((mx_out, mx_in), (16, 32));
+        assert_eq!(mx_col_payload.len(), 16 * 32);
+        assert_eq!(mx_col_scales.len(), 16);
+        assert!(
+            loader
+                .load_weight_matrix_sharded(
+                    "mxfp8",
+                    16,
+                    64,
+                    TpShard {
+                        rank: 0,
+                        world_size: 4
+                    },
+                    ShardAxis::Col
+                )
+                .is_err()
+        );
+
+        // INT8 Row (scales sliced) & Col (scales replicated)
+        let LinearWeight::Int8 {
+            s: int8_row_scales,
+            out_dim: int8_row_out,
+            in_dim: int8_row_in,
+            ..
+        } = loader
+            .load_weight_matrix_sharded("int8", 16, 32, tp2_r1, ShardAxis::Row)
+            .unwrap()
+        else {
+            panic!("expected Int8");
+        };
+        assert_eq!((int8_row_out, int8_row_in), (8, 32));
+        assert_eq!(int8_row_scales.len(), 8 * 4);
+        let LinearWeight::Int8 {
+            s: int8_col_scales,
+            out_dim: int8_col_out,
+            in_dim: int8_col_in,
+            ..
+        } = loader
+            .load_weight_matrix_sharded("int8", 16, 32, tp2_r1, ShardAxis::Col)
+            .unwrap()
+        else {
+            panic!("expected Int8");
+        };
+        assert_eq!((int8_col_out, int8_col_in), (16, 16));
+        assert_eq!(int8_col_scales.len(), 16 * 4);
+
+        // Layer sharding: TP=2 shards KV (n_kv=2 >= 2), TP=4 replicates KV (n_kv=2 < 4)
+        let layer_tp2 = loader
+            .load_target_layer_weights_sharded(&spec, &scheme, 0, tp2_r1)
+            .unwrap();
+        let GenericMixerWeights::GqaAttn(ref a2) = layer_tp2.mixer else {
+            panic!("expected GqaAttn");
+        };
+        assert_eq!(a2.q_proj.dims(), (32, 32));
+        assert_eq!(a2.k_proj.dims(), (16, 32));
+        assert_eq!(a2.v_proj.dims(), (16, 32));
+        assert_eq!(a2.o_proj.dims(), (32, 32));
+        let Some(GenericFfnWeights::Dense(ref f2)) = layer_tp2.ffn else {
+            panic!("expected Dense FFN");
+        };
+        assert_eq!(f2.gate.as_ref().unwrap().dims(), (32, 32));
+        assert_eq!(f2.up.dims(), (32, 32));
+        assert_eq!(f2.down.dims(), (32, 32));
+
+        let layer_tp4 = loader
+            .load_target_layer_weights_sharded(
+                &spec,
+                &scheme,
+                0,
+                TpShard {
+                    rank: 3,
+                    world_size: 4,
+                },
+            )
+            .unwrap();
+        let GenericMixerWeights::GqaAttn(ref a4) = layer_tp4.mixer else {
+            panic!("expected GqaAttn");
+        };
+        assert_eq!(a4.q_proj.dims(), (16, 32));
+        // KV replicated because n_kv (2) < world_size (4)
+        assert_eq!(a4.k_proj.dims(), (32, 32));
+        assert_eq!(a4.v_proj.dims(), (32, 32));
+        assert_eq!(a4.o_proj.dims(), (32, 16));
+        let Some(GenericFfnWeights::Dense(ref f4)) = layer_tp4.ffn else {
+            panic!("expected Dense FFN");
+        };
+        assert_eq!(f4.up.dims(), (16, 32));
+        assert_eq!(f4.down.dims(), (32, 16));
 
         let _ = fs::remove_dir_all(&tmp);
     }

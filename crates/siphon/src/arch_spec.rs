@@ -34,6 +34,68 @@ pub enum DecoderKvMode {
     Bf16,
 }
 
+/// Tensor-parallel rank and world-size descriptor for sharding a [`DecoderArchSpec`] and its
+/// linear projections across `world_size` GPUs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TpShard {
+    /// Zero-based rank of this shard (`0..world_size`).
+    pub rank: usize,
+    /// Total number of tensor-parallel ranks (`>= 1`).
+    pub world_size: usize,
+}
+
+impl Default for TpShard {
+    fn default() -> Self {
+        Self::NONE
+    }
+}
+
+impl TpShard {
+    /// Unsharded single-device configuration (`rank = 0`, `world_size = 1`).
+    pub const NONE: Self = Self {
+        rank: 0,
+        world_size: 1,
+    };
+
+    /// Returns `true` when tensor parallelism is active (`world_size > 1`).
+    #[must_use]
+    pub const fn is_sharded(self) -> bool {
+        self.world_size > 1
+    }
+
+    /// Validates that `world_size >= 1` and `rank < world_size`.
+    pub fn validate(self) -> Result<()> {
+        ensure!(
+            self.world_size > 0,
+            "TpShard.world_size must be positive (got 0)"
+        );
+        ensure!(
+            self.rank < self.world_size,
+            "TpShard.rank ({}) must be < world_size ({})",
+            self.rank,
+            self.world_size
+        );
+        Ok(())
+    }
+
+    /// Computes the `[start, end)` index range owned by this rank when partitioning `total`
+    /// evenly across `world_size` ranks.
+    pub fn shard_range(self, total: usize) -> Result<(usize, usize)> {
+        self.validate()?;
+        if !self.is_sharded() {
+            return Ok((0, total));
+        }
+        ensure!(
+            total.is_multiple_of(self.world_size),
+            "dimension {total} is not divisible by TP world_size ({})",
+            self.world_size
+        );
+        let chunk = total / self.world_size;
+        let start = self.rank * chunk;
+        Ok((start, start + chunk))
+    }
+}
+
 /// Normalization weight formula applied by a layer or final RMSNorm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1729,6 +1791,90 @@ impl DecoderArchSpec {
         Ok(())
     }
 
+    /// Returns a per-rank [`DecoderArchSpec`] with attention heads and FFN intermediate widths
+    /// sharded for tensor-parallel configuration `tp`.
+    ///
+    /// - When `!tp.is_sharded()` (`world_size == 1`), returns an exact clone after validating `tp`.
+    /// - For [`MixerSpec::GqaAttn`]: divides `n_q` by `tp.world_size`; divides `n_kv` by
+    ///   `tp.world_size` when `n_kv >= tp.world_size`, or keeps `n_kv` replicated when
+    ///   `n_kv < tp.world_size`.
+    /// - For [`FfnSpec::DenseSwiGlu`] and [`FfnSpec::DenseRelu2`]: divides `intermediate_size`
+    ///   by `tp.world_size`.
+    /// - For [`FfnSpec::Moe`]: divides `expert_intermediate_size` (and `shared_intermediate_size`
+    ///   when non-zero) by `tp.world_size`.
+    /// - Rejects [`MixerSpec::Mamba2`] and other non-GQA mixers cleanly for TP v1.
+    pub fn shard_for_tp(&self, tp: TpShard) -> Result<Self> {
+        tp.validate()?;
+        if !tp.is_sharded() {
+            return Ok(self.clone());
+        }
+        let ws = tp.world_size;
+        let mut sharded = self.clone();
+        for (idx, layer) in sharded.layers.iter_mut().enumerate() {
+            match &mut layer.mixer {
+                MixerSpec::None => {}
+                MixerSpec::GqaAttn { n_q, n_kv, .. } => {
+                    ensure!(
+                        n_q.is_multiple_of(ws),
+                        "layer {idx}: GQA num_q_heads ({n_q}) is not divisible by TP world_size ({ws})"
+                    );
+                    *n_q /= ws;
+                    if *n_kv >= ws {
+                        ensure!(
+                            n_kv.is_multiple_of(ws),
+                            "layer {idx}: GQA num_kv_heads ({n_kv}) is not divisible by TP world_size ({ws})"
+                        );
+                        *n_kv /= ws;
+                    }
+                }
+                MixerSpec::Mamba2 { .. } => {
+                    bail!(
+                        "layer {idx}: tensor parallelism (world_size={ws}) is not supported for MixerSpec::Mamba2 in TP v1"
+                    );
+                }
+                other => {
+                    bail!(
+                        "layer {idx}: tensor parallelism (world_size={ws}) is not supported for mixer {other:?}"
+                    );
+                }
+            }
+            if let Some(ffn) = &mut layer.ffn {
+                match ffn {
+                    FfnSpec::DenseSwiGlu { intermediate_size }
+                    | FfnSpec::DenseRelu2 {
+                        intermediate_size, ..
+                    } => {
+                        ensure!(
+                            intermediate_size.is_multiple_of(ws),
+                            "layer {idx}: FFN intermediate_size ({intermediate_size}) is not divisible by TP world_size ({ws})"
+                        );
+                        *intermediate_size /= ws;
+                    }
+                    FfnSpec::Moe {
+                        expert_intermediate_size,
+                        shared_intermediate_size,
+                        ..
+                    } => {
+                        ensure!(
+                            expert_intermediate_size.is_multiple_of(ws),
+                            "layer {idx}: MoE expert_intermediate_size ({expert_intermediate_size}) is not divisible by TP world_size ({ws})"
+                        );
+                        *expert_intermediate_size /= ws;
+                        if *shared_intermediate_size > 0 {
+                            ensure!(
+                                shared_intermediate_size.is_multiple_of(ws),
+                                "layer {idx}: MoE shared_intermediate_size ({shared_intermediate_size}) is not divisible by TP world_size ({ws})"
+                            );
+                            *shared_intermediate_size /= ws;
+                        }
+                    }
+                }
+            }
+        }
+        sharded.validate()?;
+        Ok(sharded)
+    }
+
     /// Returns `true` if any layer uses a non-GQA mixer (sparse attention, GDN, or GDP) or
     /// multiple residual streams.
     #[must_use]
@@ -3389,5 +3535,333 @@ mod tests {
                 tanh_clamp: None
             })
         );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies TpShard validation and DecoderArchSpec::shard_for_tp across Llama 3, Qwen 3, Gemma 3, Muse Glimmer, MoE, and error cases"
+    )]
+    fn shard_for_tp_shards_llama3_qwen3_gemma3_muse_glimmer_and_rejects_invalid_configs() {
+        // TpShard validation & helpers
+        assert!(!TpShard::NONE.is_sharded());
+        TpShard::NONE.validate().unwrap();
+        assert_eq!(TpShard::NONE.shard_range(128).unwrap(), (0, 128));
+        assert!(
+            TpShard {
+                rank: 0,
+                world_size: 0
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            TpShard {
+                rank: 2,
+                world_size: 2
+            }
+            .validate()
+            .is_err()
+        );
+        let tp2_r1 = TpShard {
+            rank: 1,
+            world_size: 2,
+        };
+        assert!(tp2_r1.is_sharded());
+        assert_eq!(tp2_r1.shard_range(128).unwrap(), (64, 128));
+        assert!(tp2_r1.shard_range(127).is_err());
+
+        // 1. Llama 3.1 8B (n_q=32, n_kv=8, inter=14336) at TP=1, TP=4, TP=8
+        let llama3 = DecoderArchSpec::from_hf_config_str(
+            r#"{
+                "model_type": "llama",
+                "hidden_size": 4096,
+                "intermediate_size": 14336,
+                "num_hidden_layers": 4,
+                "num_attention_heads": 32,
+                "num_key_value_heads": 8,
+                "vocab_size": 128256
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(llama3.shard_for_tp(TpShard::NONE).unwrap(), llama3);
+        let llama_tp4 = llama3
+            .shard_for_tp(TpShard {
+                rank: 2,
+                world_size: 4,
+            })
+            .unwrap();
+        assert_eq!(llama_tp4.hidden, 4096);
+        assert!(matches!(
+            llama_tp4.layers[0].mixer,
+            MixerSpec::GqaAttn {
+                n_q: 8,
+                n_kv: 2,
+                head_dim: 128,
+                ..
+            }
+        ));
+        assert_eq!(
+            llama_tp4.layers[0].ffn,
+            Some(FfnSpec::DenseSwiGlu {
+                intermediate_size: 3584
+            })
+        );
+
+        // 2. Qwen 3 dense & Qwen 3 MoE (including shared experts)
+        let qwen3 = DecoderArchSpec::from_hf_config_str(
+            r#"{
+                "model_type": "qwen3",
+                "hidden_size": 4096,
+                "intermediate_size": 12288,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 32,
+                "num_key_value_heads": 8,
+                "head_dim": 128,
+                "vocab_size": 151936
+            }"#,
+        )
+        .unwrap();
+        let qwen3_tp2 = qwen3
+            .shard_for_tp(TpShard {
+                rank: 0,
+                world_size: 2,
+            })
+            .unwrap();
+        assert!(matches!(
+            qwen3_tp2.layers[0].mixer,
+            MixerSpec::GqaAttn {
+                n_q: 16,
+                n_kv: 4,
+                ..
+            }
+        ));
+        assert_eq!(
+            qwen3_tp2.layers[0].ffn,
+            Some(FfnSpec::DenseSwiGlu {
+                intermediate_size: 6144
+            })
+        );
+
+        let deepseek_moe = DecoderArchSpec::from_hf_config_str(
+            r#"{
+                "model_type": "deepseek_v3",
+                "hidden_size": 2048,
+                "intermediate_size": 4096,
+                "moe_intermediate_size": 1024,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 16,
+                "num_key_value_heads": 4,
+                "vocab_size": 32000,
+                "n_routed_experts": 16,
+                "num_experts_per_tok": 2,
+                "n_shared_experts": 1,
+                "first_k_dense_replace": 1
+            }"#,
+        )
+        .unwrap();
+        let moe_tp4 = deepseek_moe
+            .shard_for_tp(TpShard {
+                rank: 3,
+                world_size: 4,
+            })
+            .unwrap();
+        assert_eq!(
+            moe_tp4.layers[0].ffn,
+            Some(FfnSpec::DenseSwiGlu {
+                intermediate_size: 1024
+            })
+        );
+        assert!(matches!(
+            moe_tp4.layers[1].ffn,
+            Some(FfnSpec::Moe {
+                num_experts: 16,
+                top_k: 2,
+                expert_intermediate_size: 256,
+                shared_experts: 1,
+                shared_intermediate_size: 256,
+                ..
+            })
+        ));
+
+        // 3. Gemma 3 (n_q=32, n_kv=16, inter=21504)
+        let gemma3 = DecoderArchSpec::from_hf_config_str(
+            r#"{
+                "model_type": "gemma3",
+                "text_config": {
+                    "model_type": "gemma3_text",
+                    "hidden_size": 5376,
+                    "intermediate_size": 21504,
+                    "num_hidden_layers": 6,
+                    "num_attention_heads": 32,
+                    "num_key_value_heads": 16,
+                    "head_dim": 128,
+                    "vocab_size": 262208,
+                    "sliding_window": 1024,
+                    "sliding_window_pattern": 6
+                }
+            }"#,
+        )
+        .unwrap();
+        let gemma3_tp4 = gemma3
+            .shard_for_tp(TpShard {
+                rank: 1,
+                world_size: 4,
+            })
+            .unwrap();
+        assert!(matches!(
+            gemma3_tp4.layers[0].mixer,
+            MixerSpec::GqaAttn {
+                n_q: 8,
+                n_kv: 4,
+                window: Some(1024),
+                ..
+            }
+        ));
+        assert_eq!(
+            gemma3_tp4.layers[0].ffn,
+            Some(FfnSpec::DenseSwiGlu {
+                intermediate_size: 5376
+            })
+        );
+
+        // 4. Muse Glimmer (n_q=32, n_kv=2, inter=19968):
+        //    - TP=2 shards KV heads (2 -> 1)
+        //    - TP=4 replicates KV heads (2 < 4 => stays 2!)
+        let mg = DecoderArchSpec::from_hf_config_str(r#"{"model_type": "muse_glimmer"}"#).unwrap();
+        let mg_tp2 = mg
+            .shard_for_tp(TpShard {
+                rank: 1,
+                world_size: 2,
+            })
+            .unwrap();
+        assert!(matches!(
+            mg_tp2.layers[0].mixer,
+            MixerSpec::GqaAttn {
+                n_q: 16,
+                n_kv: 1,
+                ..
+            }
+        ));
+        assert_eq!(
+            mg_tp2.layers[0].ffn,
+            Some(FfnSpec::DenseSwiGlu {
+                intermediate_size: 9984
+            })
+        );
+        let mg_tp4 = mg
+            .shard_for_tp(TpShard {
+                rank: 3,
+                world_size: 4,
+            })
+            .unwrap();
+        assert!(matches!(
+            mg_tp4.layers[0].mixer,
+            MixerSpec::GqaAttn {
+                n_q: 8,
+                n_kv: 2,
+                ..
+            }
+        ));
+        assert_eq!(
+            mg_tp4.layers[0].ffn,
+            Some(FfnSpec::DenseSwiGlu {
+                intermediate_size: 4992
+            })
+        );
+
+        // 5. Error cases: indivisible n_q, indivisible n_kv, indivisible intermediate, and Mamba2
+        let err_nq = llama3
+            .shard_for_tp(TpShard {
+                rank: 0,
+                world_size: 3,
+            })
+            .unwrap_err();
+        assert!(err_nq.to_string().contains("num_q_heads"));
+
+        let odd_kv = DecoderArchSpec::from_hf_config_str(
+            r#"{
+                "model_type": "llama",
+                "hidden_size": 1536,
+                "intermediate_size": 3072,
+                "num_hidden_layers": 1,
+                "num_attention_heads": 12,
+                "num_key_value_heads": 6,
+                "vocab_size": 1000
+            }"#,
+        )
+        .unwrap();
+        let err_nkv = odd_kv
+            .shard_for_tp(TpShard {
+                rank: 0,
+                world_size: 4,
+            })
+            .unwrap_err();
+        assert!(err_nkv.to_string().contains("num_kv_heads"));
+
+        let bad_inter = DecoderArchSpec::from_hf_config_str(
+            r#"{
+                "model_type": "llama",
+                "hidden_size": 512,
+                "intermediate_size": 1000,
+                "num_hidden_layers": 1,
+                "num_attention_heads": 8,
+                "num_key_value_heads": 8,
+                "vocab_size": 1000
+            }"#,
+        )
+        .unwrap();
+        let err_inter = bad_inter
+            .shard_for_tp(TpShard {
+                rank: 0,
+                world_size: 3,
+            })
+            .unwrap_err();
+        assert!(err_inter.to_string().contains("num_q_heads"));
+        // Make n_q divisible by 3, intermediate not divisible by 3:
+        let bad_inter2 = DecoderArchSpec::from_hf_config_str(
+            r#"{
+                "model_type": "llama",
+                "hidden_size": 768,
+                "intermediate_size": 1000,
+                "num_hidden_layers": 1,
+                "num_attention_heads": 6,
+                "num_key_value_heads": 6,
+                "vocab_size": 1000
+            }"#,
+        )
+        .unwrap();
+        let err_inter2 = bad_inter2
+            .shard_for_tp(TpShard {
+                rank: 0,
+                world_size: 3,
+            })
+            .unwrap_err();
+        assert!(err_inter2.to_string().contains("intermediate_size"));
+
+        // Mamba2 rejected cleanly
+        let mamba_spec = DecoderArchSpec::from_hf_config_str(
+            r#"{
+                "model_type": "nemotron_h",
+                "hidden_size": 512,
+                "vocab_size": 1024,
+                "hybrid_override_pattern": "M*",
+                "intermediate_size": 2048,
+                "num_attention_heads": 8,
+                "num_key_value_heads": 2,
+                "mamba_num_heads": 8,
+                "mamba_head_dim": 64,
+                "ssm_state_size": 64,
+                "n_groups": 4
+            }"#,
+        )
+        .unwrap();
+        let err_mamba = mamba_spec
+            .shard_for_tp(TpShard {
+                rank: 0,
+                world_size: 2,
+            })
+            .unwrap_err();
+        assert!(err_mamba.to_string().contains("Mamba2"));
     }
 }

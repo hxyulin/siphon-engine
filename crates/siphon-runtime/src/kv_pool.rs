@@ -324,6 +324,9 @@ pub struct SwaPrefixSnapshot {
     pub dflash_k: Vec<Vec<u8>>,
     /// Optional per-drafter-layer V ring bytes (slot 0 only).
     pub dflash_v: Vec<Vec<u8>>,
+    /// Monotonic handle identifying a remote snapshot stored across pipeline stage workers
+    /// (`0` when this snapshot is host-local only).
+    pub remote_snap_id: u64,
 }
 
 impl PrefixSnapshot for SwaPrefixSnapshot {
@@ -441,6 +444,7 @@ impl SlotKvState {
             mamba_ssm,
             dflash_k,
             dflash_v,
+            remote_snap_id: 0,
         }
     }
 }
@@ -851,6 +855,7 @@ mod tests {
             mamba_ssm: Vec::new(),
             dflash_k: Vec::new(),
             dflash_v: Vec::new(),
+            remote_snap_id: 0,
         });
 
         // Prompt diverges at 2600 (> swa_window=2048) -> cannot rewind live SWA ring, must use snapshot.

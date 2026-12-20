@@ -21,8 +21,8 @@ use siphon_kernels::{
 use crate::{
     decoder_engine::{
         DEFAULT_DECODER_PREFILL_CHUNK, DecoderBackend, DecoderKvAddressing, DecoderLoadOptions,
-        GenericDecoderEngine, MAX_DECODER_LOGIT_ROWS, apply_rope_and_kv_append_host,
-        bf16_logits_to_f32_host, cpu::sigmoid_bias_grouped_topk_cpu,
+        GenericDecoderEngine, MAX_DECODER_LOGIT_ROWS, StageInput, StageRange,
+        apply_rope_and_kv_append_host, bf16_logits_to_f32_host, cpu::sigmoid_bias_grouped_topk_cpu,
         detect_loaded_weight_precisions, is_plus_one_norm, norm_plus_one_flag, run_gqa_attn_host,
     },
     dflash2_generic::{Dflash2DraftStep, Dflash2Spec, Dflash2VerifyOutcome},
@@ -54,7 +54,7 @@ use super::common::{
     allocate_layer_kv_caches, can_use_gpu_nvfp4_embed, copy_layer_kv_snapshot_to_host,
     decoder_weight_bytes, load_and_validate_dense_gqa_spec, load_decoder_core_weights,
     mamba_snapshot_layout, need_sep_mlp, open_decoder_checkpoint, resolve_prefill_chunk,
-    restore_layer_kv_snapshot_from_host, swa_snapshot_layout,
+    resolve_stage, restore_layer_kv_snapshot_from_host, swa_snapshot_layout,
 };
 use super::dflash_metal::{Dflash2MetalState, DflashMetalCtx, DflashMetalPipelines};
 
@@ -208,11 +208,12 @@ impl GenericMetalPipelines {
 pub struct MetalDecoderBackend {
     dev: MetalDevice,
     spec: DecoderArchSpec,
+    stage: StageRange,
     pipes: GenericMetalPipelines,
-    embed_tokens: MetalEmbedTable,
+    embed_tokens: Option<MetalEmbedTable>,
     layers: Vec<GenericLayerWeights<MetalBuffer>>,
-    final_norm: MetalBuffer,
-    lm_head: LinearWeight<MetalBuffer>,
+    final_norm: Option<MetalBuffer>,
+    lm_head: Option<LinearWeight<MetalBuffer>>,
     total_weight_bytes: usize,
     kv_mode: DecoderKvMode,
     capacity: usize,
@@ -290,26 +291,51 @@ impl MetalDecoderBackend {
     pub fn load_with_options(model_dir: &Path, opts: DecoderLoadOptions<'_>) -> Result<Self> {
         let t0 = Instant::now();
         let spec = load_and_validate_dense_gqa_spec(model_dir)?;
+        let stage = resolve_stage(&spec, opts.stage)?;
+        ensure!(
+            opts.dflash_dir.is_none() || stage.is_full(),
+            "DFlash-2 speculative drafter requires a full single-stage model"
+        );
+        ensure!(
+            opts.device_ordinal == 0,
+            "MetalDecoderBackend supports system default GPU (device_ordinal == 0), got {}",
+            opts.device_ordinal
+        );
 
         let dev = MetalDevice::system_default()?;
         let (index, scheme) = open_decoder_checkpoint(model_dir, &spec)?;
         let h = spec.hidden;
         let embed_name = scheme.embed_name();
-        let embed_tokens = if can_use_gpu_nvfp4_embed(&index, &spec, &embed_name) {
-            MetalEmbedTable::GpuNvfp4(load_nvfp4_linear(&index, &dev, &embed_name, spec.vocab, h)?)
+        let embed_tokens = if stage.has_embed {
+            if can_use_gpu_nvfp4_embed(&index, &spec, &embed_name) {
+                Some(MetalEmbedTable::GpuNvfp4(load_nvfp4_linear(
+                    &index,
+                    &dev,
+                    &embed_name,
+                    spec.vocab,
+                    h,
+                )?))
+            } else {
+                Some(MetalEmbedTable::Host(HostEmbedTable::load(
+                    &index,
+                    &embed_name,
+                    spec.vocab,
+                    h,
+                )?))
+            }
         } else {
-            MetalEmbedTable::Host(HostEmbedTable::load(&index, &embed_name, spec.vocab, h)?)
+            None
         };
 
-        let dims = DecoderDimSummary::from_spec(&spec, opts.kv_mode);
+        let dims = DecoderDimSummary::from_spec_range(&spec, stage, opts.kv_mode);
         let LoadedDecoderWeights {
             layers,
             final_norm,
             lm_head,
-        } = load_decoder_core_weights(&index, &dev, &spec, &scheme)?;
+        } = load_decoder_core_weights(&index, &dev, &spec, &scheme, stage)?;
 
-        let (layers_nvfp4, has_bf16) = detect_loaded_weight_precisions(&layers, &lm_head);
-        let include_nvfp4_embed = matches!(embed_tokens, MetalEmbedTable::GpuNvfp4(_));
+        let (layers_nvfp4, has_bf16) = detect_loaded_weight_precisions(&layers, lm_head.as_ref());
+        let include_nvfp4_embed = matches!(embed_tokens, Some(MetalEmbedTable::GpuNvfp4(_)));
         let has_nvfp4 = layers_nvfp4 || include_nvfp4_embed;
         let max_batch = opts.max_batch.clamp(1, MAX_GENERIC_METAL_BATCH);
         let include_splitk = dims.has_nvfp4_kv || dims.has_weightless_128;
@@ -330,7 +356,7 @@ impl MetalDecoderBackend {
         let sizing = dims.kv_sizing(opts.capacity);
         let effective_kv_mode = dims.effective_kv_mode();
         let (kv_caches, kv_bytes) =
-            allocate_layer_kv_caches(&spec, &dev, sizing, max_batch, opts.kv_mode)?;
+            allocate_layer_kv_caches(&spec, &dev, sizing, max_batch, opts.kv_mode, stage)?;
 
         let default_chunk = if pipes.is_metal4 {
             DEFAULT_DECODER_METAL4_PREFILL_CHUNK
@@ -344,20 +370,24 @@ impl MetalDecoderBackend {
             .map(|dir| Dflash2MetalState::load(&dev, dir, &spec, max_chunk))
             .transpose()?;
 
-        let embed_gpu_bytes = match &embed_tokens {
-            MetalEmbedTable::GpuNvfp4(e) => e.byte_len(),
-            MetalEmbedTable::Host(_) => 0,
+        let embed_gpu_bytes = match embed_tokens.as_ref() {
+            Some(MetalEmbedTable::GpuNvfp4(e)) => e.byte_len(),
+            Some(MetalEmbedTable::Host(_)) | None => 0,
         };
-        let total_weight_bytes =
-            decoder_weight_bytes(embed_gpu_bytes, &layers, &final_norm, &lm_head)
-                + dflash.as_ref().map_or(0, Dflash2MetalState::total_bytes);
+        let total_weight_bytes = decoder_weight_bytes(
+            embed_gpu_bytes,
+            &layers,
+            final_norm.as_ref(),
+            lm_head.as_ref(),
+        ) + dflash.as_ref().map_or(0, Dflash2MetalState::total_bytes);
 
         let scratch = DecoderScratchSizes::from_dims(
             &spec,
             &dims,
             max_chunk,
             need_sep_mlp(&layers),
-            matches!(lm_head, LinearWeight::Bf16 { .. }),
+            matches!(lm_head, Some(LinearWeight::Bf16 { .. })),
+            stage.has_lm_head,
             16,
         );
         let part_slots = MAX_ATTN_PART_SLOTS.max(max_chunk);
@@ -369,17 +399,20 @@ impl MetalDecoderBackend {
         } else {
             (16, 16)
         };
-        let embed_desc = match &embed_tokens {
-            MetalEmbedTable::GpuNvfp4(_) => "GPU NVFP4 embed".to_owned(),
-            MetalEmbedTable::Host(he) => format!(
+        let embed_desc = match embed_tokens.as_ref() {
+            Some(MetalEmbedTable::GpuNvfp4(_)) => "GPU NVFP4 embed".to_owned(),
+            Some(MetalEmbedTable::Host(he)) => format!(
                 "{:.1} MiB host embed",
                 he.host_byte_len() as f64 / (1024.0 * 1024.0)
             ),
+            None => "no embed (stage>0)".to_owned(),
         };
         eprintln!(
-            "[generic-metal] loaded {} ({} layers, {} canonical laminar_* shaders, kv={:?}, {:.2} GiB weights, {:.2} GiB KV, {}) in {:.2}s",
+            "[generic-metal] loaded {} (layers {}..{}/{}, {} canonical laminar_* shaders, kv={:?}, {:.2} GiB weights, {:.2} GiB KV, {}) in {:.2}s",
             spec.arch_name,
-            spec.layers.len(),
+            stage.start_layer,
+            stage.end_layer,
+            stage.total_layers,
             kernel_count,
             effective_kv_mode,
             total_weight_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
@@ -423,6 +456,7 @@ impl MetalDecoderBackend {
             batch_slot_offsets: dev.alloc_buffer(MAX_GENERIC_METAL_BATCH * 4)?,
             dev,
             spec,
+            stage,
             pipes,
             embed_tokens,
             layers,
@@ -1072,13 +1106,18 @@ impl MetalDecoderBackend {
     )]
     fn forward_chunk_impl(
         &mut self,
-        tokens: &[u32],
+        input: StageInput<'_>,
+        n_toks: usize,
         kv_mode: DecoderKvAddressing<'_>,
         compute_logits: bool,
         all_rows_logits: bool,
         run_argmax: bool,
     ) -> Result<()> {
-        let n_toks = tokens.len();
+        ensure!(
+            n_toks <= self.max_chunk,
+            "chunk length {n_toks} exceeds max_chunk {}",
+            self.max_chunk
+        );
         let h = self.spec.hidden;
         let vocab = self.spec.vocab;
         let capture_taps = self.dflash.is_some()
@@ -1104,47 +1143,69 @@ impl MetalDecoderBackend {
         }
 
         let mut active_cmd: Option<MetalCmdEncoder> = None;
-        match &self.embed_tokens {
-            MetalEmbedTable::GpuNvfp4(emb) => {
-                write_u32s(&mut self.tok_buf, tokens);
-                let pipe = self
-                    .pipes
-                    .embed_nvfp4
-                    .as_ref()
-                    .context("laminar_embed_nvfp4_bf16 compiled for GPU NVFP4 embed")?;
-                let (apply_norm, eps) = self
-                    .spec
-                    .embed
-                    .norm
-                    .map_or((0u32, self.spec.final_norm.eps), |n| (1u32, n.eps));
-                let cmd = active_cmd.insert(self.dev.begin_cmd()?);
-                metal_dispatch(
-                    cmd,
-                    pipe,
-                    [n_toks as u32, 1, 1],
-                    [256, 1, 1],
-                    &[
-                        (&self.tok_buf, 0),
-                        (&emb.w_u8, 0),
-                        (&emb.sc_u8, 0),
-                        (&self.residual, 0),
-                    ],
-                    &EmbedParams {
-                        gs2: emb.gs2,
-                        eps,
-                        hidden: h as u32,
-                        n_toks: n_toks as u32,
-                        apply_norm,
-                    },
+        match input {
+            StageInput::Tokens(tokens) => {
+                ensure!(
+                    tokens.len() == n_toks,
+                    "StageInput::Tokens len {} != n_toks {n_toks}",
+                    tokens.len()
                 );
+                let embed = self
+                    .embed_tokens
+                    .as_ref()
+                    .context("StageInput::Tokens sent to a Metal stage without embed_tokens")?;
+                match embed {
+                    MetalEmbedTable::GpuNvfp4(emb) => {
+                        write_u32s(&mut self.tok_buf, tokens);
+                        let pipe = self
+                            .pipes
+                            .embed_nvfp4
+                            .as_ref()
+                            .context("laminar_embed_nvfp4_bf16 compiled for GPU NVFP4 embed")?;
+                        let (apply_norm, eps) = self
+                            .spec
+                            .embed
+                            .norm
+                            .map_or((0u32, self.spec.final_norm.eps), |n| (1u32, n.eps));
+                        let cmd = active_cmd.insert(self.dev.begin_cmd()?);
+                        metal_dispatch(
+                            cmd,
+                            pipe,
+                            [n_toks as u32, 1, 1],
+                            [256, 1, 1],
+                            &[
+                                (&self.tok_buf, 0),
+                                (&emb.w_u8, 0),
+                                (&emb.sc_u8, 0),
+                                (&self.residual, 0),
+                            ],
+                            &EmbedParams {
+                                gs2: emb.gs2,
+                                eps,
+                                hidden: h as u32,
+                                n_toks: n_toks as u32,
+                                apply_norm,
+                            },
+                        );
+                    }
+                    MetalEmbedTable::Host(host_embed) => {
+                        host_embed.gather_rows_to_bf16_bytes(
+                            tokens,
+                            self.spec.embed.norm,
+                            self.spec.embed.scale,
+                            &mut self.residual.as_bytes_mut()[..n_toks * h * 2],
+                        )?;
+                    }
+                }
             }
-            MetalEmbedTable::Host(host_embed) => {
-                host_embed.gather_rows_to_bf16_bytes(
-                    tokens,
-                    self.spec.embed.norm,
-                    self.spec.embed.scale,
-                    &mut self.residual.as_bytes_mut()[..n_toks * h * 2],
-                )?;
+            StageInput::HiddenBf16(hidden) => {
+                let emb_bytes = n_toks * h * 2;
+                ensure!(
+                    hidden.len() == emb_bytes,
+                    "StageInput::HiddenBf16 byte len {} != expected {emb_bytes}",
+                    hidden.len()
+                );
+                self.residual.as_bytes_mut()[..emb_bytes].copy_from_slice(hidden);
             }
         }
 
@@ -1196,17 +1257,18 @@ impl MetalDecoderBackend {
         let tap_copy_bytes = (n_toks * h * 2) as u64;
         let n_elems_h = (n_toks * h) as u32;
 
-        for l in 0..self.spec.layers.len() {
-            let lspec = &self.spec.layers[l];
-            let lw = &self.layers[l];
+        for local_l in 0..self.layers.len() {
+            let global_l = self.stage.start_layer + local_l;
+            let lspec = &self.spec.layers[global_l];
+            let lw = &self.layers[local_l];
 
-            // Capture DFlash-2 target tap before layer `l`.
+            // Capture DFlash-2 target tap before layer `global_l`.
             if capture_taps && let Some(df) = self.dflash.as_ref() {
                 let cmd = match active_cmd.as_mut() {
                     Some(c) => c,
                     None => active_cmd.insert(self.dev.begin_cmd()?),
                 };
-                df.capture_tap(cmd, l, &self.residual, tap_copy_bytes);
+                df.capture_tap(cmd, global_l, &self.residual, tap_copy_bytes);
             }
 
             // 2a. Sequence mixer (`None`, `GqaAttn`, or `Mamba2`).
@@ -1344,7 +1406,7 @@ impl MetalDecoderBackend {
                             } => {
                                 self.encode_layer_kv_attn_single(
                                     cmd,
-                                    l,
+                                    local_l,
                                     slot,
                                     pos0,
                                     global_base,
@@ -1362,7 +1424,7 @@ impl MetalDecoderBackend {
                             } => {
                                 self.encode_layer_kv_attn_batched(
                                     cmd,
-                                    l,
+                                    local_l,
                                     slots,
                                     positions,
                                     global_bases,
@@ -1380,7 +1442,7 @@ impl MetalDecoderBackend {
                         {
                             let (q_off, kv_off) = (row_idx * q_w * 2, row_idx * kv_w * 2);
                             let (kv_base, kv_cap, is_ring) = {
-                                let (k, v, base, cap, ring) = match &mut self.kv_caches[l] {
+                                let (k, v, base, cap, ring) = match &mut self.kv_caches[local_l] {
                                     LayerKvCache::SwaBf16 { k, v } => (
                                         k,
                                         v,
@@ -1424,7 +1486,8 @@ impl MetalDecoderBackend {
                                 (base, cap, ring)
                             };
                             let (LayerKvCache::SwaBf16 { k: kv_k, v: kv_v }
-                            | LayerKvCache::GlobalBf16 { k: kv_k, v: kv_v }) = &self.kv_caches[l]
+                            | LayerKvCache::GlobalBf16 { k: kv_k, v: kv_v }) =
+                                &self.kv_caches[local_l]
                             else {
                                 unreachable!()
                             };
@@ -1601,7 +1664,7 @@ impl MetalDecoderBackend {
                         ssm: ssm_all,
                         conv_slot_bytes,
                         ssm_slot_bytes,
-                    } = &self.kv_caches[l]
+                    } = &self.kv_caches[local_l]
                     else {
                         unreachable!("Mamba2 layer missing Mamba2State");
                     };
@@ -2183,11 +2246,16 @@ impl MetalDecoderBackend {
                     (lspec.post_ffn_norm, lw.post_ffn_norm.as_ref())
                 {
                     if is_plus_one_norm(post_ffn.kind) {
-                        let next_info = self.spec.layers.get(l + 1).and_then(|nl| {
-                            let np = nl.pre_mixer_norm?;
-                            let nw = self.layers[l + 1].input_norm.as_ref()?;
-                            is_plus_one_norm(np.kind).then_some((nw, np.eps))
-                        });
+                        // Never fuse past the last layer owned by this pipeline stage.
+                        let next_info = if local_l + 1 < self.layers.len() {
+                            self.spec.layers.get(global_l + 1).and_then(|nl| {
+                                let np = nl.pre_mixer_norm?;
+                                let nw = self.layers[local_l + 1].input_norm.as_ref()?;
+                                is_plus_one_norm(np.kind).then_some((nw, np.eps))
+                            })
+                        } else {
+                            None
+                        };
                         let (fuse_next, next_w, next_eps) = match next_info {
                             Some((nw, eps)) => (true, nw, eps),
                             None => (false, post_ffn_w, post_ffn.eps),
@@ -2248,7 +2316,15 @@ impl MetalDecoderBackend {
             }
         }
 
-        if compute_logits {
+        if compute_logits && self.stage.has_lm_head {
+            let final_norm = self
+                .final_norm
+                .as_ref()
+                .context("tail stage missing final_norm")?;
+            let lm_head = self
+                .lm_head
+                .as_ref()
+                .context("tail stage missing lm_head")?;
             let (rows, row_off) = if all_rows_logits {
                 (n_toks, 0u64)
             } else {
@@ -2263,14 +2339,14 @@ impl MetalDecoderBackend {
                 &self.pipes.rmsnorm_bf16,
                 &self.residual,
                 row_off,
-                &self.final_norm,
+                final_norm,
                 &self.normed,
                 self.spec.final_norm.eps,
                 h,
                 rows,
                 norm_plus_one_flag(self.spec.final_norm.kind),
             );
-            match &self.lm_head {
+            match lm_head {
                 LinearWeight::Nvfp4(lm) => {
                     let nvfp4 = self
                         .pipes
@@ -2363,8 +2439,14 @@ impl MetalDecoderBackend {
                 .as_ref()
                 .context("DFlash-2 pipelines compiled when drafter is loaded")?,
             is_metal4: self.pipes.is_metal4,
-            target_embed: &self.embed_tokens,
-            target_lm_head: &self.lm_head,
+            target_embed: self
+                .embed_tokens
+                .as_ref()
+                .context("DFlash-2 requires full-stage embed_tokens")?,
+            target_lm_head: self
+                .lm_head
+                .as_ref()
+                .context("DFlash-2 requires full-stage lm_head")?,
             target_spec: &self.spec,
         })
     }
@@ -2420,6 +2502,10 @@ impl DecoderBackend for MetalDecoderBackend {
 
     fn kv_mode(&self) -> DecoderKvMode {
         self.kv_mode
+    }
+
+    fn stage_range(&self) -> StageRange {
+        self.stage
     }
 
     fn dflash_spec(&self) -> Option<Dflash2Spec> {
@@ -2494,18 +2580,58 @@ impl DecoderBackend for MetalDecoderBackend {
         all_rows_logits: bool,
         run_argmax: bool,
     ) -> Result<()> {
-        self.forward_chunk_impl(tokens, kv_mode, compute_logits, all_rows_logits, run_argmax)
+        self.forward_chunk_impl(
+            StageInput::Tokens(tokens),
+            tokens.len(),
+            kv_mode,
+            compute_logits,
+            all_rows_logits,
+            run_argmax,
+        )
+    }
+
+    fn forward_hidden_chunk(
+        &mut self,
+        input: StageInput<'_>,
+        n_toks: usize,
+        kv_mode: DecoderKvAddressing<'_>,
+        compute_logits: bool,
+        all_rows_logits: bool,
+        run_argmax: bool,
+    ) -> Result<()> {
+        self.forward_chunk_impl(
+            input,
+            n_toks,
+            kv_mode,
+            compute_logits,
+            all_rows_logits,
+            run_argmax,
+        )
+    }
+
+    fn read_hidden_bf16(&self, n_toks: usize, dst: &mut [u8]) -> Result<()> {
+        let bytes = n_toks * self.spec.hidden * 2;
+        ensure!(
+            dst.len() == bytes,
+            "read_hidden_bf16 dst len {} != expected {bytes}",
+            dst.len()
+        );
+        dst.copy_from_slice(&self.residual.as_bytes()[..bytes]);
+        Ok(())
     }
 
     fn read_logits(&self, rows: usize) -> Result<Vec<f32>> {
+        ensure!(self.stage.has_lm_head, "Metal stage has no lm_head");
         Ok(self.logits_f32.as_f32()[..rows * self.spec.vocab].to_vec())
     }
 
     fn read_argmax(&self, rows: usize) -> Result<Vec<u32>> {
+        ensure!(self.stage.has_lm_head, "Metal stage has no lm_head");
         Ok(self.argmax_ids.as_u32()[..rows].to_vec())
     }
 
     fn read_argmax_one(&self) -> Result<u32> {
+        ensure!(self.stage.has_lm_head, "Metal stage has no lm_head");
         Ok(self.argmax_ids.as_u32()[0])
     }
 
@@ -2527,7 +2653,11 @@ impl DecoderBackend for MetalDecoderBackend {
         }
     }
 
-    fn copy_swa_snapshot_to_host(&self, slot: usize, snap: &mut SwaPrefixSnapshot) -> Result<()> {
+    fn copy_swa_snapshot_to_host(
+        &mut self,
+        slot: usize,
+        snap: &mut SwaPrefixSnapshot,
+    ) -> Result<()> {
         copy_layer_kv_snapshot_to_host(
             &self.kv_caches,
             self.swa_slot_bytes,
@@ -2676,6 +2806,8 @@ mod tests {
                 max_batch: 2,
                 kv_mode: DecoderKvMode::Nvfp4,
                 dflash_dir: None,
+                device_ordinal: 0,
+                stage: None,
             },
         )?;
         let greedy = SamplingParams {

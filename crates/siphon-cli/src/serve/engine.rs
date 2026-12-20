@@ -208,6 +208,8 @@ struct Control {
     /// Where the engine thread reports once it has stopped ([`Engine::stop`]); it stops
     /// when this is set and no job is left.
     stopped: Mutex<Option<mpsc::Sender<String>>>,
+    /// Optional multi-GPU data-parallel router (`None` for all single-device engines).
+    dp: Option<Arc<dp::DpRouter>>,
 }
 
 /// One job's count in a [`Load`]: waiting until [`Ticket::start`], then running until
@@ -342,6 +344,23 @@ pub(crate) fn starts_with_chained(first: &[u32], second: &[u32], prefix: &[u32])
     first[..split] == prefix[..split] && second[..prefix.len() - split] == prefix[split..]
 }
 
+/// Multi-device parallelism strategy for `siphon serve --parallel`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum ParallelMode {
+    /// Automatically choose DP for multi-GPU `--devices`, or PP when `--pp-peers` is set.
+    #[default]
+    Auto,
+    /// Data parallelism: one full model replica per GPU with prefix-cache-aware routing.
+    #[value(name = "dp")]
+    DataParallel,
+    /// Pipeline parallelism: contiguous layer stages across local devices and/or remote TCP peers.
+    #[value(name = "pp")]
+    PipelineParallel,
+    /// Tensor parallelism: intra-layer sharding across local GPUs.
+    #[value(name = "tp")]
+    TensorParallel,
+}
+
 /// How to load the model.
 #[expect(
     clippy::struct_excessive_bools,
@@ -467,6 +486,16 @@ pub struct Options {
     pub moe_prune: f32,
     /// CUDA device ordinal (`--gpu`, default `0`).
     pub gpu_index: usize,
+    /// Multi-GPU device ordinals (`--devices 0,1`, `SIPHON_DEVICES`). Empty uses `gpu_index`.
+    pub devices: Vec<usize>,
+    /// Multi-device parallelism strategy (`auto`, `dp`, `pp`, `tp`).
+    pub parallel: ParallelMode,
+    /// Remote `siphon worker` TCP addresses (`host:port`) for pipeline parallelism (`--pp-peers`).
+    pub pp_peers: Vec<String>,
+    /// Inter-stage activation wire format for pipeline parallelism (`--pp-compress`).
+    pub pp_compress: siphon_runtime::ActivationWireFormat,
+    /// Optional explicit per-stage layer counts for pipeline parallelism (`--layer-split`).
+    pub layer_split: Vec<usize>,
     /// Auto-select weight precision from checkpoint metadata (`--weights auto` or `--preset`).
     pub auto_weights: bool,
     /// Optional runtime output-space directional ablation file (`--abliterate`, Qwen 4 only).
@@ -548,6 +577,11 @@ impl Options {
             moe_min_k: 4,
             moe_prune: 0.0,
             gpu_index: 0,
+            devices: Vec::new(),
+            parallel: ParallelMode::Auto,
+            pp_peers: Vec::new(),
+            pp_compress: siphon_runtime::ActivationWireFormat::Bf16,
+            layer_split: Vec::new(),
             auto_weights: false,
             abliterate: None,
             abliterate_scale: 1.0,
@@ -592,6 +626,26 @@ impl Refused {
 }
 
 impl Engine {
+    /// Wraps a multi-GPU [`dp::DpRouter`] behind the standard [`Engine`] handle so HTTP
+    /// handlers remain unchanged and single-GPU engines pay zero overhead.
+    pub(crate) fn from_dp(dp: Arc<dp::DpRouter>) -> Self {
+        let (jobs, _rx) = mpsc::sync_channel(1);
+        let max_context = dp.max_context();
+        let (queue, streams) = dp.capacity_totals();
+        let control = Arc::new(Control {
+            dp: Some(dp),
+            ..Control::default()
+        });
+        Self {
+            jobs,
+            max_context,
+            load: Arc::default(),
+            queue,
+            streams,
+            control,
+        }
+    }
+
     /// Prompt and generated tokens that one job may hold together.
     #[must_use]
     pub fn max_context(&self) -> usize {
@@ -600,6 +654,10 @@ impl Engine {
 
     /// Writes server-wide metrics from the scheduler.
     pub fn write_metrics(&self, out: &mut String) {
+        if let Some(dp) = &self.control.dp {
+            dp.write_metrics(out);
+            return;
+        }
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         let pages = self
             .control
@@ -614,6 +672,9 @@ impl Engine {
     /// Jobs that one submission may hold: as many as run and wait at once.
     #[must_use]
     pub fn max_jobs(&self) -> usize {
+        if let Some(dp) = &self.control.dp {
+            return dp.max_jobs();
+        }
         self.queue + self.streams
     }
 
@@ -621,57 +682,93 @@ impl Engine {
     /// when they do not fit the queue beside the jobs already there or the engine has
     /// stopped.
     pub fn submit(&self, jobs: Vec<Job>) -> Result<(), Refused> {
-        self.submit_jobs(jobs)
-            .inspect_err(|&reason| self.control.metrics.reject(reason))
+        if let Some(dp) = &self.control.dp {
+            return dp.submit(jobs);
+        }
+        self.try_submit_single(jobs).map_err(|(_, reason)| {
+            self.control.metrics.reject(reason);
+            reason
+        })
     }
 
-    fn submit_jobs(&self, mut jobs: Vec<Job>) -> Result<(), Refused> {
+    /// Attempts to submit `jobs` to a single-device engine, returning the untouched `Vec<Job>`
+    /// alongside the refusal reason on failure so [`dp::DpRouter`] can retry another replica.
+    pub(super) fn try_submit_single(&self, mut jobs: Vec<Job>) -> Result<(), (Vec<Job>, Refused)> {
         static GROUPS: AtomicU64 = AtomicU64::new(0);
         if self.draining() {
-            return Err(Refused::Draining);
+            return Err((jobs, Refused::Draining));
         }
         if !self.load.reserve(jobs.len(), self.queue, self.streams) {
-            return Err(Refused::Busy);
+            return Err((jobs, Refused::Busy));
         }
         let group = GROUPS.fetch_add(1, Ordering::Relaxed);
         for job in &mut jobs {
             job.group = group;
-            // Each ticket gives back its reservation when its job is dropped, so a refused
-            // send below gives them all back.
+            // Each ticket gives back its reservation when its job is dropped, so clearing it on
+            // a refused send below immediately releases the reservation before returning `jobs`.
             job.ticket = Some(Ticket::new(&self.load));
             job.control = Some(Arc::clone(&self.control));
         }
         self.jobs.try_send(jobs).map_err(|e| match e {
-            TrySendError::Full(_) => Refused::Busy,
-            TrySendError::Disconnected(_) => Refused::Stopped,
+            TrySendError::Full(mut returned) => {
+                for job in &mut returned {
+                    job.ticket = None;
+                    job.control = None;
+                }
+                (returned, Refused::Busy)
+            }
+            TrySendError::Disconnected(mut returned) => {
+                for job in &mut returned {
+                    job.ticket = None;
+                    job.control = None;
+                }
+                (returned, Refused::Stopped)
+            }
         })
     }
 
     /// Refuses new jobs from now on; the running and waiting ones go on.
     pub fn drain(&self) {
+        if let Some(dp) = &self.control.dp {
+            dp.drain();
+            return;
+        }
         self.control.draining.store(true, Ordering::Relaxed);
     }
 
     #[must_use]
     pub fn draining(&self) -> bool {
+        if let Some(dp) = &self.control.dp {
+            return dp.draining();
+        }
         self.control.draining.load(Ordering::Relaxed)
     }
 
     /// Jobs running and jobs waiting.
     #[must_use]
     pub fn counts(&self) -> (usize, usize) {
+        if let Some(dp) = &self.control.dp {
+            return dp.counts();
+        }
         let counts = self.load.counts();
         (counts.running, counts.waiting)
     }
 
     /// Ends every job left, running or waiting, with an error at its next step.
     pub fn cancel(&self) {
+        if let Some(dp) = &self.control.dp {
+            dp.cancel();
+            return;
+        }
         self.control.cancel.store(true, Ordering::Relaxed);
     }
 
     /// Stops the engine thread once no job is left, after it saves the prefix cache's host
     /// tier to `--cache-dir`, and returns its report. Blocks until then.
     pub fn stop(&self) -> String {
+        if let Some(dp) = &self.control.dp {
+            return dp.stop();
+        }
         let (sender, receiver) = mpsc::channel();
         *self
             .control
@@ -691,13 +788,23 @@ impl Engine {
     /// An engine without a GPU thread: its jobs arrive on the receiver, for tests.
     #[must_use]
     pub fn fake(max_context: usize) -> (Self, mpsc::Receiver<Vec<Job>>) {
-        let (jobs, receiver) = mpsc::sync_channel(8);
+        Self::fake_with_capacity(max_context, 8, 1)
+    }
+
+    /// Like [`Engine::fake`], with explicit `(queue, streams)` capacities for router tests.
+    #[must_use]
+    pub(crate) fn fake_with_capacity(
+        max_context: usize,
+        queue: usize,
+        streams: usize,
+    ) -> (Self, mpsc::Receiver<Vec<Job>>) {
+        let (jobs, receiver) = mpsc::sync_channel(queue.saturating_add(streams).max(1));
         let engine = Self {
             jobs,
             max_context,
             load: Arc::default(),
-            queue: 8,
-            streams: 1,
+            queue,
+            streams,
             control: Arc::default(),
         };
         (engine, receiver)
@@ -707,6 +814,7 @@ impl Engine {
 mod batch;
 pub use batch::start_continuous_batch as start_batch_model;
 mod common;
+mod dp;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod inkling2;
 mod mistral5;
@@ -749,8 +857,137 @@ fn start_vulkan_dispatch(_options: &Options, _stop: Vec<u32>) -> anyhow::Result<
 }
 
 /// Loads the requested model architecture on the selected backend (`cuda`, `metal`, `vulkan`, or
-/// `cpu`) on a dedicated worker thread and returns once it is ready to accept jobs.
+/// `cpu`) — supporting single-device, multi-GPU data-parallel (`DP`), same-node CUDA
+/// tensor-parallel (`TP`), and local/remote pipeline-parallel (`PP`) execution — and returns once
+/// ready to accept jobs.
 pub fn start(
+    options: &Options,
+    stop: Vec<u32>,
+    warmup: Vec<u32>,
+    calibrate: Vec<u32>,
+) -> anyhow::Result<Engine> {
+    let devices: Vec<usize> = if options.devices.is_empty() {
+        vec![options.gpu_index]
+    } else {
+        options.devices.clone()
+    };
+
+    if !options.pp_peers.is_empty() {
+        anyhow::ensure!(
+            matches!(
+                options.parallel,
+                ParallelMode::Auto | ParallelMode::PipelineParallel
+            ),
+            "--pp-peers requires --parallel pp or --parallel auto (got {:?})",
+            options.parallel
+        );
+        return registry::start_generic_pipeline(options, stop);
+    }
+
+    if devices.len() > 1 && options.parallel == ParallelMode::PipelineParallel {
+        return registry::start_generic_pipeline(options, stop);
+    }
+
+    if options.parallel == ParallelMode::TensorParallel {
+        anyhow::ensure!(
+            devices.len() >= 2,
+            "--parallel tp requires at least 2 CUDA GPUs via --devices (e.g. --devices 0,1 --parallel tp)"
+        );
+        anyhow::ensure!(
+            options.backend == siphon::BackendKind::Cuda,
+            "--parallel tp currently supports only the CUDA backend (got {:?})",
+            options.backend
+        );
+        let spec = load_dense_gqa_spec(&options.model_dir, "CUDA tensor parallelism")?;
+        return registry::start_generic_tp_cuda(options, stop, &spec, devices);
+    }
+
+    if devices.len() > 1
+        && matches!(
+            options.parallel,
+            ParallelMode::Auto | ParallelMode::DataParallel
+        )
+    {
+        return start_data_parallel(options, &devices, &stop, &warmup, &calibrate);
+    }
+
+    if devices.len() == 1 && devices[0] != options.gpu_index {
+        let mut single_opts = options.clone();
+        single_opts.gpu_index = devices[0];
+        return start_single(&single_opts, stop, warmup, calibrate);
+    }
+
+    start_single(options, stop, warmup, calibrate)
+}
+
+fn start_data_parallel(
+    options: &Options,
+    devices: &[usize],
+    stop: &[u32],
+    warmup: &[u32],
+    calibrate: &[u32],
+) -> anyhow::Result<Engine> {
+    crate::serve::log::log!(
+        "starting {} data-parallel replicas across devices {:?}...",
+        devices.len(),
+        devices
+    );
+    let results: Vec<anyhow::Result<Engine>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = devices
+            .iter()
+            .map(|&dev_ord| {
+                let mut replica_opts = options.clone();
+                replica_opts.gpu_index = dev_ord;
+                replica_opts.devices.clear();
+                replica_opts.parallel = ParallelMode::Auto;
+                replica_opts.pp_peers.clear();
+                let stop_c = stop.to_vec();
+                let warmup_c = warmup.to_vec();
+                let calibrate_c = calibrate.to_vec();
+                scope.spawn(move || start_single(&replica_opts, stop_c, warmup_c, calibrate_c))
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("DP replica loader thread panicked")))
+            })
+            .collect()
+    });
+
+    let mut replicas = Vec::with_capacity(results.len());
+    let mut first_err = None;
+    for res in results {
+        match res {
+            Ok(engine) => replicas.push(engine),
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
+    }
+    if let Some(err) = first_err {
+        for r in replicas {
+            let _ = r.stop();
+        }
+        return Err(err);
+    }
+
+    let router = Arc::new(dp::DpRouter::new(replicas));
+    let (total_queue, total_streams) = router.capacity_totals();
+    crate::serve::log::log!(
+        "Data-parallel router ready: {} replicas | max_context={} | total_streams={} | total_queue={}",
+        router.num_replicas(),
+        router.max_context(),
+        total_streams,
+        total_queue
+    );
+    Ok(Engine::from_dp(router))
+}
+
+fn start_single(
     options: &Options,
     stop: Vec<u32>,
     warmup: Vec<u32>,

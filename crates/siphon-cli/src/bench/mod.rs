@@ -31,6 +31,34 @@ struct Args {
         value_parser = ["auto", "cuda", "metal", "vulkan", "cpu"]
     )]
     backend: String,
+    /// Comma-separated device ordinals for multi-GPU pipeline or tensor parallelism (e.g. `0,1`).
+    #[arg(long, value_name = "LIST", value_delimiter = ',')]
+    devices: Vec<usize>,
+    /// Multi-device parallelism strategy (`auto`, `pp`, or `tp`).
+    #[arg(
+        long,
+        value_name = "MODE",
+        default_value = "auto",
+        value_parser = ["auto", "pp", "tp"]
+    )]
+    parallel: String,
+    /// Comma-separated remote `siphon worker` TCP addresses (`host:port`) for pipeline parallelism.
+    #[arg(long, value_name = "ADDRS", value_delimiter = ',')]
+    pp_peers: Vec<String>,
+    /// Inter-stage activation compression for pipeline parallelism (`none` or `fp8`).
+    #[arg(
+        long,
+        value_name = "FORMAT",
+        default_value = "none",
+        value_parser = ["none", "fp8"]
+    )]
+    pp_compress: String,
+    /// Optional comma-separated per-stage layer counts for pipeline parallelism (e.g. `20,32`).
+    #[arg(long, value_name = "COUNTS", value_delimiter = ',')]
+    layer_split: Vec<usize>,
+    /// Optional local stage 0 half-open layer range (`0..K`) when pairing with `--pp-peers`.
+    #[arg(long, value_name = "START..END")]
+    layers: Option<String>,
     /// Optional prebuilt Laminar kernel bundle directory (manifest.json + cubins) to load instead of auto-JIT.
     #[arg(long, value_name = "DIR", value_hint = ValueHint::DirPath)]
     kernels: Option<PathBuf>,
@@ -207,6 +235,78 @@ struct Args {
     json_out: Option<PathBuf>,
 }
 
+impl Args {
+    fn is_tensor_parallel(&self) -> bool {
+        self.parallel.eq_ignore_ascii_case("tp")
+    }
+
+    fn is_pipeline(&self) -> bool {
+        !self.is_tensor_parallel() && (!self.pp_peers.is_empty() || self.devices.len() >= 2)
+    }
+
+    fn pp_wire_format(&self) -> siphon_runtime::ActivationWireFormat {
+        if self.pp_compress.eq_ignore_ascii_case("fp8") {
+            siphon_runtime::ActivationWireFormat::Fp8E4m3
+        } else {
+            siphon_runtime::ActivationWireFormat::Bf16
+        }
+    }
+}
+
+fn resolve_bench_backend(requested: &str) -> anyhow::Result<siphon::BackendKind> {
+    if requested == "auto" {
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        {
+            return Ok(siphon::BackendKind::Cuda);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            return Ok(siphon::BackendKind::Metal);
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+        {
+            return Ok(siphon::BackendKind::Cpu);
+        }
+    }
+    match requested {
+        "cpu" => Ok(siphon::BackendKind::Cpu),
+        "vulkan" => {
+            #[cfg(feature = "vulkan")]
+            {
+                Ok(siphon::BackendKind::Vulkan)
+            }
+            #[cfg(not(feature = "vulkan"))]
+            {
+                anyhow::bail!(
+                    "--backend vulkan requires building siphon with `--features vulkan` \
+                     (e.g. `cargo build --release --features vulkan`)"
+                )
+            }
+        }
+        "cuda" => {
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            {
+                Ok(siphon::BackendKind::Cuda)
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+            {
+                anyhow::bail!("--backend cuda requires Linux or Windows with an NVIDIA GPU")
+            }
+        }
+        "metal" => {
+            #[cfg(target_os = "macos")]
+            {
+                Ok(siphon::BackendKind::Metal)
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                anyhow::bail!("--backend metal requires macOS with Apple Silicon")
+            }
+        }
+        other => anyhow::bail!("unsupported backend {other:?}"),
+    }
+}
+
 /// Defines the `siphon bench` subcommand.
 #[must_use]
 pub fn command() -> Command {
@@ -252,6 +352,26 @@ fn run_vulkan(_args: &Args) -> anyhow::Result<()> {
 pub fn run(mut matches: ArgMatches) -> anyhow::Result<()> {
     let args = Args::from_arg_matches_mut(&mut matches)?;
     siphon_runtime::jit::set_kernel_bundle_dir(args.kernels.clone());
+    if args.is_tensor_parallel() {
+        anyhow::ensure!(
+            args.pp_peers.is_empty(),
+            "--parallel tp cannot be combined with --pp-peers"
+        );
+        anyhow::ensure!(
+            args.devices.len() >= 2,
+            "--parallel tp requires at least 2 CUDA GPUs via --devices (e.g. --devices 0,1 --parallel tp)"
+        );
+        let backend = resolve_bench_backend(&args.backend)?;
+        anyhow::ensure!(
+            backend == siphon::BackendKind::Cuda,
+            "--parallel tp currently supports only the CUDA backend (got {backend:?})"
+        );
+        return common::run_generic_tp_cuda_bench(&args);
+    }
+    if args.is_pipeline() {
+        let backend = resolve_bench_backend(&args.backend)?;
+        return common::run_generic_pipeline_bench(&args, backend);
+    }
     if args.backend == "cpu" {
         return run_cpu(&args);
     }
@@ -307,5 +427,57 @@ mod tests {
             .expect("--backend vulkan");
         let a3 = Args::from_arg_matches(&m3).expect("from_arg_matches");
         assert_eq!(a3.backend, "vulkan");
+    }
+
+    #[test]
+    fn bench_parses_pipeline_parallel_flags() {
+        let m = command()
+            .try_get_matches_from([
+                "bench",
+                "/tmp/model",
+                "--backend",
+                "cpu",
+                "--devices",
+                "0,1",
+                "--pp-peers",
+                "127.0.0.1:9001,127.0.0.1:9002",
+                "--pp-compress",
+                "fp8",
+                "--layer-split",
+                "20,32",
+                "--layers",
+                "0..20",
+            ])
+            .expect("PP bench flags");
+        let a = Args::from_arg_matches(&m).expect("from_arg_matches");
+        assert!(a.is_pipeline());
+        assert_eq!(a.devices, vec![0, 1]);
+        assert_eq!(a.pp_peers, vec!["127.0.0.1:9001", "127.0.0.1:9002"]);
+        assert_eq!(
+            a.pp_wire_format(),
+            siphon_runtime::ActivationWireFormat::Fp8E4m3
+        );
+        assert_eq!(a.layer_split, vec![20, 32]);
+        assert_eq!(a.layers.as_deref(), Some("0..20"));
+    }
+
+    #[test]
+    fn bench_parses_tensor_parallel_flags() {
+        let m = command()
+            .try_get_matches_from([
+                "bench",
+                "/tmp/model",
+                "--backend",
+                "cuda",
+                "--devices",
+                "0,1",
+                "--parallel",
+                "tp",
+            ])
+            .expect("TP bench flags");
+        let a = Args::from_arg_matches(&m).expect("from_arg_matches");
+        assert!(a.is_tensor_parallel());
+        assert!(!a.is_pipeline());
+        assert_eq!(a.devices, vec![0, 1]);
     }
 }

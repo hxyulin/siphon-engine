@@ -11,6 +11,7 @@ mod kernels;
 mod plan;
 pub mod sdk;
 mod serve;
+mod worker;
 
 use std::{
     collections::BTreeMap,
@@ -27,7 +28,8 @@ pub use sdk::{ChatMessage, ChatRequest, ChatResponse, Siphon, load_vocab_and_con
 pub use serve::{
     chat,
     engine::{
-        self, Engine, Event, Finish, Job, Options as EngineOptions, Refused, start_batch_model,
+        self, Engine, Event, Finish, Job, Options as EngineOptions, ParallelMode, Refused,
+        start_batch_model,
     },
     invalid, parse,
     request::SamplingDefaults,
@@ -155,6 +157,7 @@ fn command() -> Command {
             plan::command(),
             serve::command(),
             bench::command(),
+            worker::command(),
             kernels::command(),
             pack_command(),
             #[cfg(feature = "archive")]
@@ -207,6 +210,7 @@ pub fn run_cli() -> ExitCode {
         }
         "plan" => plan::run(matches),
         "bench" => bench::run(matches),
+        "worker" => worker::run(matches),
         "kernels" => kernels::run(matches),
         "pack" => {
             let src = matches

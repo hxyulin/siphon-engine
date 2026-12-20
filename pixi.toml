@@ -2,7 +2,7 @@
 [workspace]
 name = "siphon"
 channels = ["conda-forge"]
-platforms = ["linux-64"]
+platforms = ["linux-64", "linux-aarch64"]
 
 [dependencies]
 # CUDA 13.5 matches the host driver's CUDA version. From 13.3 on, the driver runs an sm_120

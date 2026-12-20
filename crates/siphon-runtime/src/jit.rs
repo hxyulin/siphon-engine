@@ -828,17 +828,25 @@ fn discover_system_include_paths() -> Vec<PathBuf> {
     add_if_dir(PathBuf::from("src/ops/include"));
 
     // CUDA toolkit headers from env vars (pixi/conda, CUDA_HOME, CUDA_PATH, system default).
-    for var in ["CUDA_HOME", "CUDA_PATH"] {
-        if let Some(root) = env::var_os(var).map(PathBuf::from) {
-            add_if_dir(root.join("include"));
-            add_if_dir(root.join("targets/x86_64-linux/include"));
+    let mut add_cuda_root = |root: &Path| {
+        for sub in [
+            "targets/x86_64-linux/include",
+            "targets/x86_64-linux/include/cccl",
+            "targets/sbsa-linux/include",
+            "targets/sbsa-linux/include/cccl",
+            "include",
+            "include/cccl",
+        ] {
+            add_if_dir(root.join(sub));
+        }
+    };
+
+    for var in ["CUDA_HOME", "CUDA_PATH", "CONDA_PREFIX"] {
+        if let Some(root) = env::var_os(var).filter(|v| !v.is_empty()) {
+            add_cuda_root(Path::new(&root));
         }
     }
-    if let Some(prefix) = env::var_os("CONDA_PREFIX").map(PathBuf::from) {
-        add_if_dir(prefix.join("targets/x86_64-linux/include"));
-        add_if_dir(prefix.join("include"));
-    }
-    add_if_dir(PathBuf::from("/usr/local/cuda/include"));
+    add_cuda_root(Path::new("/usr/local/cuda"));
     dirs
 }
 
