@@ -53,6 +53,7 @@ pub(crate) mod mistral5_loader;
 pub mod mistral5_pack;
 pub mod mistral5_types;
 pub mod nvfp4_host;
+pub mod nvme_sparse_kv;
 pub mod prompt_lookup;
 pub mod weight_loader;
 
@@ -99,6 +100,9 @@ pub use decoder_engine::{
 pub use decoder_engine::{GenericTpCudaDecoderModel, TpCudaDecoderBackend};
 #[cfg(feature = "vulkan")]
 pub use decoder_engine::{GenericVulkanDecoderModel, VulkanDecoderBackend};
+pub use nvme_sparse_kv::{
+    NvmeKvBlockFormat, NvmeSparseKvConfig, NvmeSparseKvPool, NvmeSparseKvStats,
+};
 
 /// A hash of the compiled kernel images (or JIT target tag), recorded in prefix-cache entries.
 #[cfg(any(target_os = "linux", target_os = "windows"))]

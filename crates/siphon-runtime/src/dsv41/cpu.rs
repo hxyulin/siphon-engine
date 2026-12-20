@@ -17,6 +17,7 @@ use crate::{
         },
     },
     engram::NgramHashState,
+    nvme_sparse_kv::NvmeSparseKvPool,
 };
 
 // ---------------------------------------------------------------------------
@@ -642,14 +643,29 @@ pub struct Dsv41State {
     pub dfly2_last_final_norm_hidden: Vec<f32>,
     /// Undo log for the most recent `forward_stage` call with `record_rollback_snapshot = true`.
     pub last_snapshot: Option<Dsv41CacheSnapshot>,
+    /// Optional MFlashKV-inspired NVMe block-sparse KV tier for `kv_source` layers (`None` by
+    /// default for zero overhead when unused).
+    pub nvme_kv_pool: Option<Arc<NvmeSparseKvPool>>,
 }
 
 impl Dsv41State {
-    /// Clears all KV, Compressor, Indexer, Engram, and DFly-2 caches for a fresh sequence.
+    /// Attaches an [`NvmeSparseKvPool`] so `kv_source` layers spill/gather compressed KV blocks
+    /// through the NVMe tier and `candidate_source_layer_id` triggers MFlashKV lookahead prefetch.
+    pub fn attach_nvme_kv_pool(&mut self, pool: Arc<NvmeSparseKvPool>) {
+        self.nvme_kv_pool = Some(pool);
+    }
+
+    /// Clears all KV, Compressor, Indexer, Engram, DFly-2, and attached NVMe sparse KV caches for
+    /// a fresh sequence.
     pub fn reset(&mut self) {
         self.seq_len = 0;
         for l in &mut self.layers {
             l.reset();
+            if let Some(ref pool) = self.nvme_kv_pool
+                && pool.layer_len(l.layer_id) > 0
+            {
+                let _ = pool.truncate(l.layer_id, 0);
+            }
         }
         if let Some(ref mut eh) = self.engram_hash {
             eh.reset();
@@ -701,6 +717,11 @@ impl Dsv41State {
                     let (ref kvs, ref scs) = snap.comp_states[li][delta];
                     layer.comp_kv_state.copy_from_slice(kvs);
                     layer.comp_score_state.copy_from_slice(scs);
+                }
+                if let Some(ref pool) = self.nvme_kv_pool
+                    && pool.layer_len(layer.layer_id) > target_comp
+                {
+                    pool.truncate(layer.layer_id, target_comp)?;
                 }
             }
         }
@@ -843,6 +864,7 @@ impl Dsv41CpuEngine {
             dfly2_last_topk_idxs: BTreeMap::new(),
             dfly2_last_final_norm_hidden: Vec::new(),
             last_snapshot: None,
+            nvme_kv_pool: None,
         })
     }
 
@@ -876,6 +898,13 @@ impl Dsv41CpuEngine {
             "start_pos ({start_pos}) != state.seq_len ({})",
             state.seq_len
         );
+        if let Some(ref pool) = state.nvme_kv_pool {
+            ensure!(
+                pool.format().head_dim() == hd,
+                "attached NvmeSparseKvPool head_dim ({}) != model head_dim ({hd})",
+                pool.format().head_dim()
+            );
+        }
 
         let (seq_len, mut h, mut pre_mix) = if is_first {
             let toks = input_ids.ok_or_else(|| anyhow::anyhow!("stage 0 requires input_ids"))?;
@@ -1097,6 +1126,7 @@ impl Dsv41CpuEngine {
                 seq_len,
                 start_pos,
                 &mut state.layers,
+                state.nvme_kv_pool.as_deref(),
                 &mut active_topk_idxs,
                 &mut active_candidates,
                 if capture.record_rollback_snapshot {
@@ -1389,6 +1419,7 @@ impl Dsv41CpuEngine {
         seq_len: usize,
         start_pos: usize,
         layer_states: &mut [LayerKvState],
+        nvme_kv_pool: Option<&NvmeSparseKvPool>,
         active_topk_idxs: &mut [Vec<usize>],
         active_candidates: &mut [Vec<bool>],
         mut win_undo: Option<&mut Vec<(usize, Vec<f32>)>>,
@@ -1592,12 +1623,46 @@ impl Dsv41CpuEngine {
                     }
                 }
 
-                // Append RoPE'd compressed latent to `compress_kv_cache`.
+                // Append RoPE'd compressed latent to `compress_kv_cache` (and NVMe sparse KV tier).
+                let kv_src_layer_id = layer_states[kv_src_local].layer_id;
                 if let Some(mut latent) = pre_rope_latent {
                     apply_rope_inplace(&mut latent, inv_freq, pos + 1 - ratio, false);
+                    let comp_idx = layer_states[kv_src_local].compress_kv.len() / hd;
                     layer_states[kv_src_local]
                         .compress_kv
                         .extend_from_slice(&latent);
+                    if let Some(pool) = nvme_kv_pool {
+                        let mut tok_bytes = vec![0u8; pool.format().token_bytes()];
+                        pool.format().encode_f32_token(&latent, &mut tok_bytes);
+                        pool.append_tokens(kv_src_layer_id, comp_idx, &tok_bytes)?;
+                    }
+                }
+
+                // MFlashKV lookahead prefetch: right after `candidate_source_layer_id` selects
+                // `candidate_topk_blocks`, asynchronously prefetch those cold NVMe KV blocks
+                // before downstream layers (e.g., Layers 24/28/32/36) read them!
+                if is_idx_src
+                    && is_cand_src
+                    && let Some(pool) = nvme_kv_pool
+                    && !active_candidates[t].is_empty()
+                {
+                    let cand_bs = cfg.candidate_block_size.max(1);
+                    let pool_bs = pool.block_tokens();
+                    let cand_len = active_candidates[t].len();
+                    let mut selected_blocks = Vec::new();
+                    for cb_start in (0..cand_len).step_by(cand_bs) {
+                        if active_candidates[t][cb_start] {
+                            let cb_end = (cb_start + cand_bs).min(cand_len);
+                            let first_b = (cb_start / pool_bs) as u32;
+                            let last_b = ((cb_end - 1) / pool_bs) as u32;
+                            for b in first_b..=last_b {
+                                selected_blocks.push(b);
+                            }
+                        }
+                    }
+                    if !selected_blocks.is_empty() {
+                        pool.prefetch_blocks(kv_src_layer_id, &selected_blocks);
+                    }
                 }
             }
 
@@ -1624,12 +1689,33 @@ impl Dsv41CpuEngine {
             for s in 0..win_valid {
                 key_slices.push(&win_buf[s * hd..(s + 1) * hd]);
             }
+            let mut nvme_gathered_f32: Vec<f32> = Vec::new();
             if ratio > 0
                 && let Some(kv_src_local) = active_kv_source_local
+                && !active_topk_idxs[t].is_empty()
             {
-                let comp_buf = &layer_states[kv_src_local].compress_kv;
-                for &c_idx in &active_topk_idxs[t] {
-                    key_slices.push(&comp_buf[c_idx * hd..(c_idx + 1) * hd]);
+                if let Some(pool) = nvme_kv_pool {
+                    let kv_src_layer_id = layer_states[kv_src_local].layer_id;
+                    let tok_bytes = pool.format().token_bytes();
+                    let topk_u32: Vec<u32> = active_topk_idxs[t]
+                        .iter()
+                        .map(|&idx| u32::try_from(idx).expect("compressed kv index fits u32"))
+                        .collect();
+                    let mut raw_buf = vec![0u8; topk_u32.len() * tok_bytes];
+                    pool.gather_tokens(kv_src_layer_id, &topk_u32, &mut raw_buf)?;
+                    nvme_gathered_f32.resize(topk_u32.len() * hd, 0.0);
+                    for (i, chunk) in raw_buf.chunks_exact(tok_bytes).enumerate() {
+                        pool.format()
+                            .decode_f32_token(chunk, &mut nvme_gathered_f32[i * hd..(i + 1) * hd]);
+                    }
+                    for i in 0..topk_u32.len() {
+                        key_slices.push(&nvme_gathered_f32[i * hd..(i + 1) * hd]);
+                    }
+                } else {
+                    let comp_buf = &layer_states[kv_src_local].compress_kv;
+                    for &c_idx in &active_topk_idxs[t] {
+                        key_slices.push(&comp_buf[c_idx * hd..(c_idx + 1) * hd]);
+                    }
                 }
             }
 
