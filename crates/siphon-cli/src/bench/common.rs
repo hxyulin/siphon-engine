@@ -459,6 +459,9 @@ pub(super) fn run_generic_pipeline_bench(args: &Args, backend: siphon::BackendKi
         .as_deref()
         .map(crate::worker::parse_layer_range)
         .transpose()?;
+    let layer_split = args.parsed_layer_split()?;
+    let cpu_ram_bytes = args.parsed_cpu_ram_bytes()?;
+    let peer_specs = crate::plan::placement::parse_peer_hardware_specs(&args.peer_specs)?;
     let mut model = load_generic_pipeline(&PipelineLoadConfig {
         model_dir: &args.model_dir,
         spec: &spec,
@@ -468,11 +471,13 @@ pub(super) fn run_generic_pipeline_bench(args: &Args, backend: siphon::BackendKi
         pp_peers: &args.pp_peers,
         pp_transport: args.pp_transport_mode(),
         wire_fmt: args.pp_wire_format(),
-        layer_split: &args.layer_split,
+        layer_split: &layer_split,
         local_layers,
         capacity: load_opts.capacity,
         max_batch: load_opts.max_batch,
         kv_mode: load_opts.kv_mode,
+        cpu_ram_bytes,
+        peer_specs: &peer_specs,
     })?;
     run_generic_decoder_bench(args, &mut model)
 }
@@ -1187,5 +1192,346 @@ fn run_decoder_bench_core<B: DecoderBackend>(
     if let Some(v) = vocab {
         println!("--- Output ---\n{}\n--------------", v.decode(&generated));
     }
+    Ok(())
+}
+
+/// Resolves `--spec <MODE>` for DeepSeek-V4.1 checkpoints.
+fn resolve_dsv41_spec_mode(
+    raw: &str,
+    has_dfly2: bool,
+    has_dspark: bool,
+) -> Result<siphon_runtime::dsv41::Dsv41SpecMode> {
+    use siphon_runtime::dsv41::Dsv41SpecMode;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "none" => Ok(Dsv41SpecMode::None),
+        "dspark" => Ok(Dsv41SpecMode::DSpark),
+        "dfly2" => Ok(Dsv41SpecMode::DFly2),
+        "dflash2" => Ok(Dsv41SpecMode::DFlash2),
+        "lookup" => Ok(Dsv41SpecMode::PromptLookup),
+        "dspark+lookup" => Ok(Dsv41SpecMode::DSparkWithLookup),
+        "dfly2+lookup" => Ok(Dsv41SpecMode::DFly2WithLookup),
+        "auto" => {
+            if has_dfly2 {
+                Ok(Dsv41SpecMode::DFly2WithLookup)
+            } else if has_dspark {
+                Ok(Dsv41SpecMode::DSparkWithLookup)
+            } else {
+                Ok(Dsv41SpecMode::None)
+            }
+        }
+        other => bail!("unsupported DeepSeek-V4.1 --spec mode `{other}`"),
+    }
+}
+
+/// Benchmarks a DeepSeek-V4.1-Flash checkpoint on CPU or CUDA GPU, supporting single-node
+/// execution, multi-device pipeline parallelism (with Laminar auto-split), and all speculative
+/// decoding modes (`none`, `dspark`, `dfly2`, `lookup`, `dspark+lookup`, `dfly2+lookup`, `auto`).
+#[expect(
+    clippy::too_many_lines,
+    reason = "orchestrates DeepSeek-V4.1 prompt parsing, single/PP stage loading, CPU/CUDA dispatch, and spec reporting"
+)]
+pub(super) fn run_dsv41_bench(args: &Args, backend: siphon::BackendKind) -> Result<()> {
+    use siphon_runtime::{
+        dsv41::{
+            Dfly2Drafter, Dfly2Weights, Dsv41CaptureOpts, Dsv41Config, Dsv41CpuEngine,
+            Dsv41ModelWeights, Dsv41SpecMode, Dsv41SpecSession,
+        },
+        engram::DEFAULT_ENGRAM_CACHE_BYTES,
+    };
+    use std::sync::Arc;
+
+    let cfg = Dsv41Config::from_dir(&args.model_dir)?;
+    let prompt_ids: Vec<u32> = if let Some(path) = &args.tokens_file {
+        parse_tokens_file(path)?
+    } else if let Some(toks) = &args.tokens {
+        toks.split(',')
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| {
+                s.trim()
+                    .parse::<u32>()
+                    .with_context(|| format!("invalid token id `{s}`"))
+            })
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        vec![cfg.bos_token_id, 10, 20, 30, 40, 50, 60, 70]
+    };
+    ensure!(!prompt_ids.is_empty(), "prompt must be non-empty");
+
+    let sampling = SamplingParams {
+        temperature: args.temp,
+        top_p: args.top_p,
+        top_k: args.top_k,
+        min_p: args.min_p,
+        ..SamplingParams::default()
+    };
+
+    let is_pp = args.devices.len() >= 2;
+    if is_pp {
+        let spec = DecoderArchSpec::from_hf_config_json(&args.model_dir)?;
+        let explicit_split = args.parsed_layer_split()?;
+        let cpu_ram_bytes = args.parsed_cpu_ram_bytes()?;
+        let peer_specs = crate::plan::placement::parse_peer_hardware_specs(&args.peer_specs)?;
+        let counts = if explicit_split.is_empty() {
+            crate::plan::placement::auto_layer_split(
+                &spec,
+                args.devices.len(),
+                args.capacity.unwrap_or(32_768),
+                cpu_ram_bytes,
+                &peer_specs,
+            )?
+        } else {
+            explicit_split
+        };
+        ensure!(
+            counts.len() == args.devices.len()
+                && counts.iter().sum::<usize>() == cfg.num_hidden_layers,
+            "DeepSeek-V4.1 PP layer split {counts:?} must cover {} layers across {} devices",
+            cfg.num_hidden_layers,
+            args.devices.len()
+        );
+        let mut ranges = Vec::with_capacity(counts.len());
+        let mut cursor = 0usize;
+        for c in counts {
+            ranges.push((cursor, cursor + c));
+            cursor += c;
+        }
+        eprintln!(
+            "DeepSeek-V4.1 PP bench ({backend:?}): devices={:?} stages={ranges:?} steps={}",
+            args.devices, args.steps
+        );
+
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        if backend == siphon::BackendKind::Cuda {
+            use siphon_runtime::dsv41::Dsv41CudaEngine;
+            let mut engines = Vec::with_capacity(ranges.len());
+            let mut states = Vec::with_capacity(ranges.len());
+            for (&dev, &(s, e)) in args.devices.iter().zip(&ranges) {
+                let w = Arc::new(Dsv41ModelWeights::load_dir(
+                    &args.model_dir,
+                    Some((s, e)),
+                    DEFAULT_ENGRAM_CACHE_BYTES,
+                )?);
+                let eng = Dsv41CudaEngine::new(w, dev)?;
+                let st = eng.new_state()?;
+                engines.push(eng);
+                states.push(st);
+            }
+            let opts = Dsv41CaptureOpts::default();
+            let mut rng = args.seed;
+            let t_pre = Instant::now();
+            let mut boundary = None;
+            let mut last_logits = Vec::new();
+            for (i, (eng, st)) in engines.iter().zip(states.iter_mut()).enumerate() {
+                let ids = if i == 0 || eng.weights().layers.iter().any(|l| l.engram.is_some()) {
+                    Some(prompt_ids.as_slice())
+                } else {
+                    None
+                };
+                let out = eng.forward_stage_cuda(st, ids, boundary.as_ref(), 0, &opts)?;
+                if let Some(l) = out.logits {
+                    last_logits = l;
+                }
+                boundary = Some(out.boundary);
+            }
+            let pre_dt = t_pre.elapsed().as_secs_f64();
+            let mut cur = sample_logits_host(&last_logits, &sampling, &mut rng);
+            let mut generated = vec![cur];
+            let t_dec = Instant::now();
+            for step in 0..args.steps.saturating_sub(1) {
+                let pos = prompt_ids.len() + step;
+                let mut b = None;
+                for (i, (eng, st)) in engines.iter().zip(states.iter_mut()).enumerate() {
+                    let ids = if i == 0 || eng.weights().layers.iter().any(|l| l.engram.is_some()) {
+                        Some(std::slice::from_ref(&cur))
+                    } else {
+                        None
+                    };
+                    let out = eng.forward_stage_cuda(st, ids, b.as_ref(), pos, &opts)?;
+                    if let Some(l) = out.logits {
+                        last_logits = l;
+                    }
+                    b = Some(out.boundary);
+                }
+                cur = sample_logits_host(&last_logits, &sampling, &mut rng);
+                generated.push(cur);
+            }
+            let dec_dt = t_dec.elapsed().as_secs_f64();
+            let dec_toks = generated.len().saturating_sub(1);
+            println!(
+                "DeepSeek-V4.1 CUDA PP ({} stages) | Prefill: {} tok in {:.3}s ({:.1} tok/s) | Decode: {} tok in {:.3}s ({:.2} tok/s)",
+                engines.len(),
+                prompt_ids.len(),
+                pre_dt,
+                prompt_ids.len() as f64 / pre_dt.max(1e-9),
+                dec_toks,
+                dec_dt,
+                dec_toks as f64 / dec_dt.max(1e-9),
+            );
+            return Ok(());
+        }
+
+        let mut engines = Vec::with_capacity(ranges.len());
+        let mut states = Vec::with_capacity(ranges.len());
+        for &(s, e) in &ranges {
+            let w = Arc::new(Dsv41ModelWeights::load_dir(
+                &args.model_dir,
+                Some((s, e)),
+                DEFAULT_ENGRAM_CACHE_BYTES,
+            )?);
+            let eng = Dsv41CpuEngine::new(w)?;
+            let st = eng.new_state()?;
+            engines.push(eng);
+            states.push(st);
+        }
+        let opts = Dsv41CaptureOpts::default();
+        let mut rng = args.seed;
+        let t_pre = Instant::now();
+        let mut boundary = None;
+        let mut last_logits = Vec::new();
+        for (i, (eng, st)) in engines.iter().zip(states.iter_mut()).enumerate() {
+            let ids = if i == 0 || eng.weights().layers.iter().any(|l| l.engram.is_some()) {
+                Some(prompt_ids.as_slice())
+            } else {
+                None
+            };
+            let out = eng.forward_stage(st, ids, boundary.as_ref(), 0, &opts)?;
+            if let Some(l) = out.logits {
+                last_logits = l;
+            }
+            boundary = Some(out.boundary);
+        }
+        let pre_dt = t_pre.elapsed().as_secs_f64();
+        let mut cur = sample_logits_host(&last_logits, &sampling, &mut rng);
+        let mut generated = vec![cur];
+        let t_dec = Instant::now();
+        for step in 0..args.steps.saturating_sub(1) {
+            let pos = prompt_ids.len() + step;
+            let mut b = None;
+            for (i, (eng, st)) in engines.iter().zip(states.iter_mut()).enumerate() {
+                let ids = if i == 0 || eng.weights().layers.iter().any(|l| l.engram.is_some()) {
+                    Some(std::slice::from_ref(&cur))
+                } else {
+                    None
+                };
+                let out = eng.forward_stage(st, ids, b.as_ref(), pos, &opts)?;
+                if let Some(l) = out.logits {
+                    last_logits = l;
+                }
+                b = Some(out.boundary);
+            }
+            cur = sample_logits_host(&last_logits, &sampling, &mut rng);
+            generated.push(cur);
+        }
+        let dec_dt = t_dec.elapsed().as_secs_f64();
+        let dec_toks = generated.len().saturating_sub(1);
+        println!(
+            "DeepSeek-V4.1 CPU PP ({} stages) | Prefill: {} tok in {:.3}s ({:.1} tok/s) | Decode: {} tok in {:.3}s ({:.2} tok/s)",
+            engines.len(),
+            prompt_ids.len(),
+            pre_dt,
+            prompt_ids.len() as f64 / pre_dt.max(1e-9),
+            dec_toks,
+            dec_dt,
+            dec_toks as f64 / dec_dt.max(1e-9),
+        );
+        return Ok(());
+    }
+
+    // Single-node DeepSeek-V4.1 benchmark (CPU or CUDA GPU) with full speculator support.
+    let weights = Arc::new(Dsv41ModelWeights::load_dir(
+        &args.model_dir,
+        None,
+        DEFAULT_ENGRAM_CACHE_BYTES,
+    )?);
+    let has_dspark = !weights.mtp.is_empty() && cfg.dspark_block_size > 0;
+    let spec_mode = resolve_dsv41_spec_mode(&args.spec, args.dfly2.is_some(), has_dspark)?;
+    let dfly2_weights = args
+        .dfly2
+        .as_deref()
+        .map(Dfly2Weights::load_dir)
+        .transpose()?;
+    if matches!(
+        spec_mode,
+        Dsv41SpecMode::DFly2 | Dsv41SpecMode::DFly2WithLookup
+    ) {
+        ensure!(
+            dfly2_weights.is_some(),
+            "--spec {} requires `--dfly2 <PATH>`",
+            args.spec
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    if backend == siphon::BackendKind::Cuda {
+        use siphon_runtime::dsv41::{Dsv41CudaEngine, Dsv41CudaSpecSession};
+        let dev = args.devices.first().copied().unwrap_or(0);
+        let engine = Arc::new(Dsv41CudaEngine::new(Arc::clone(&weights), dev)?);
+        let mut session =
+            Dsv41CudaSpecSession::new(engine, spec_mode)?.with_sampling(sampling, args.seed);
+        if let Some(dw) = dfly2_weights {
+            let dr = Dfly2Drafter::new(Arc::clone(&weights), dw)?;
+            session = session.with_dfly2(dr);
+        }
+        let t_pre = Instant::now();
+        let first = session.prefill(&prompt_ids)?;
+        let pre_dt = t_pre.elapsed().as_secs_f64();
+        let mut generated = vec![first];
+        let t_dec = Instant::now();
+        while generated.len() < args.steps {
+            let chunk = session.step_round(args.steps - generated.len())?;
+            generated.extend_from_slice(&chunk);
+        }
+        generated.truncate(args.steps);
+        let dec_dt = t_dec.elapsed().as_secs_f64();
+        let dec_toks = generated.len().saturating_sub(1);
+        let st = session.stats();
+        println!(
+            "DeepSeek-V4.1 CUDA ({spec_mode:?}) | Prefill: {} tok in {:.3}s ({:.1} tok/s) | Decode: {} tok in {:.3}s ({:.2} tok/s) | rounds={} accept={}/{} ({:.2} tok/round)",
+            prompt_ids.len(),
+            pre_dt,
+            prompt_ids.len() as f64 / pre_dt.max(1e-9),
+            dec_toks,
+            dec_dt,
+            dec_toks as f64 / dec_dt.max(1e-9),
+            st.rounds,
+            st.accepted,
+            st.drafted,
+            st.avg_accept_len(),
+        );
+        return Ok(());
+    }
+
+    let engine = Arc::new(Dsv41CpuEngine::new(Arc::clone(&weights))?);
+    let mut session = Dsv41SpecSession::new(engine, spec_mode)?.with_sampling(sampling, args.seed);
+    if let Some(dw) = dfly2_weights {
+        let dr = Dfly2Drafter::new(Arc::clone(&weights), dw)?;
+        session = session.with_dfly2(dr);
+    }
+    let t_pre = Instant::now();
+    let first = session.prefill(&prompt_ids)?;
+    let pre_dt = t_pre.elapsed().as_secs_f64();
+    let mut generated = vec![first];
+    let t_dec = Instant::now();
+    while generated.len() < args.steps {
+        let chunk = session.step_round(args.steps - generated.len())?;
+        generated.extend_from_slice(&chunk);
+    }
+    generated.truncate(args.steps);
+    let dec_dt = t_dec.elapsed().as_secs_f64();
+    let dec_toks = generated.len().saturating_sub(1);
+    let st = session.stats();
+    println!(
+        "DeepSeek-V4.1 CPU ({spec_mode:?}) | Prefill: {} tok in {:.3}s ({:.1} tok/s) | Decode: {} tok in {:.3}s ({:.2} tok/s) | rounds={} accept={}/{} ({:.2} tok/round)",
+        prompt_ids.len(),
+        pre_dt,
+        prompt_ids.len() as f64 / pre_dt.max(1e-9),
+        dec_toks,
+        dec_dt,
+        dec_toks as f64 / dec_dt.max(1e-9),
+        st.rounds,
+        st.accepted,
+        st.drafted,
+        st.avg_accept_len(),
+    );
     Ok(())
 }

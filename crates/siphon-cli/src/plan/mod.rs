@@ -3,6 +3,7 @@
 //!
 mod app;
 mod device;
+pub(crate) mod placement;
 mod ui;
 
 use std::{
@@ -52,6 +53,10 @@ const PRINT_WIDTH: u16 = ui::SIDE_BY_SIDE_WIDTH;
 /// Prints one plan by default. Use --interactive to explore and export a server command.
 #[derive(Parser)]
 #[command(name = "plan", args_override_self = true)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent CLI flag switches for siphon plan"
+)]
 struct Args {
     /// Directory containing the model configuration and weights.
     #[arg(value_name = "MODEL_DIR", value_hint = ValueHint::DirPath)]
@@ -132,6 +137,27 @@ struct Args {
     /// Open the planner and print a server command for the selection on exit.
     #[arg(long, short)]
     interactive: bool,
+    /// Opt-in Tier-2 host CPU RAM budget for hybrid GPU+CPU placement (`0` = off [default], `64G`, `64GiB`, or `auto`).
+    #[arg(long, value_name = "SIZE", default_value = "0")]
+    cpu_ram: String,
+    /// Additional heterogeneous remote peer specs for multi-host cluster planning
+    /// (e.g. `host=spark-b,vram=115G,bw=273,tier=unified,disk=234G` or `spark-b:115G:273:unified:234G`).
+    #[arg(long = "peer-specs", value_name = "SPEC")]
+    peer_specs: Vec<String>,
+    /// Plan with an external DFly-2 speculative drafter attached (DeepSeek-V4.1).
+    #[arg(long)]
+    dfly2: bool,
+    /// Cluster placement objective (`latency`, `throughput`, or `balanced`).
+    #[arg(
+        long,
+        value_name = "OBJ",
+        default_value = "latency",
+        value_parser = ["latency", "throughput", "balanced"]
+    )]
+    objective: String,
+    /// Always print the Laminar automatic cluster placement & pipeline-split plan.
+    #[arg(long)]
+    cluster: bool,
 }
 
 impl Args {
@@ -204,6 +230,27 @@ pub fn command() -> Command {
 /// Returns an error if loading the checkpoint, planning its memory, or displaying the plan fails.
 pub fn run(mut matches: ArgMatches) -> anyhow::Result<()> {
     let args = Args::from_arg_matches_mut(&mut matches)?;
+    let force_cluster = args.cluster || !args.peer_specs.is_empty() || args.cpu_ram != "0";
+    if force_cluster {
+        let spec = siphon::DecoderArchSpec::from_hf_config_json(&args.model)?;
+        let cpu_ram_bytes = placement::parse_cpu_ram_arg(&args.cpu_ram)?;
+        let mut hosts = placement::build_local_host_hardware(cpu_ram_bytes);
+        hosts.extend(placement::parse_peer_hardware_specs(&args.peer_specs)?);
+        let objective = placement::parse_placement_objective(&args.objective)?;
+        let ctx = args.context.unwrap_or(32_768);
+        let plan = placement::plan_for_arch_spec(&spec, &hosts, ctx, args.dfly2, objective)?;
+        let mut out = io::stdout().lock();
+        writeln!(
+            out,
+            "model: {} | layers={} | hidden={} | vocab={} | target_ctx={ctx}",
+            spec.arch_name,
+            spec.layers.len(),
+            spec.hidden,
+            spec.vocab
+        )?;
+        write!(out, "{}", placement::format_cluster_placement_plan(&plan))?;
+        return Ok(());
+    }
     let model_config = ModelConfig::load(&args.model)?;
     if !model_config.capabilities().plan {
         ensure!(
@@ -303,6 +350,17 @@ fn print_arch_summary(args: &Args, model_config: &ModelConfig) -> anyhow::Result
         | ModelConfig::MuseGlimmer(_)
         | ModelConfig::NemotronH(_)
         | ModelConfig::Other(_) => {}
+    }
+
+    if let Ok(spec) = siphon::DecoderArchSpec::from_hf_config_json(&args.model) {
+        let cpu_ram_bytes = placement::parse_cpu_ram_arg(&args.cpu_ram)?;
+        let mut hosts = placement::build_local_host_hardware(cpu_ram_bytes);
+        hosts.extend(placement::parse_peer_hardware_specs(&args.peer_specs)?);
+        let objective = placement::parse_placement_objective(&args.objective)?;
+        let ctx = args.context.unwrap_or(32_768);
+        if let Ok(plan) = placement::plan_for_arch_spec(&spec, &hosts, ctx, args.dfly2, objective) {
+            write!(out, "{}", placement::format_cluster_placement_plan(&plan))?;
+        }
     }
     Ok(())
 }

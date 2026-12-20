@@ -34,6 +34,8 @@ serde_json.workspace = true
 sha2.workspace = true
 siphon.workspace = true
 siphon-kernels.workspace = true
+unicode-normalization-alignments = "0.1.12"
+unicode_categories = "0.1.1"
 
 [target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
 cudarc.workspace = true

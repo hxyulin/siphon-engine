@@ -17,7 +17,9 @@ use laminar_core::dsl::{
     emit_canonical_decoder_cuda_source, emit_canonical_decoder_metal_source, emit_metal_bundle,
     mistral5_suite_programs, select_canonical_decoder_programs,
 };
-use siphon::{DecoderArchSpec, FfnSpec, KvCacheEncSpec, MixerSpec, MoeActivation, SpeculatorSpec};
+use siphon::{
+    DecoderArchSpec, FfnSpec, KvCacheEncSpec, MixerSpec, MoeActivation, RouterKind, SpeculatorSpec,
+};
 
 use crate::{
     profile::{GenericDenseProfile, Inkling2Profile, ModelKernelProfile, Qwen4ExpertKind},
@@ -459,6 +461,39 @@ pub fn canonical_bundle_spec_for_muse_glimmer() -> CanonicalBundleSpec {
         include_dflash: true,
         include_nvfp4_embed: true,
         include_mamba2: false,
+        include_frontier_ops: false,
+    }
+}
+
+/// Returns the canonical [`CanonicalBundleSpec`] for DeepSeek-V4.1-Flash (and DSpark / DFly-2):
+/// dense BF16 + FP8 block-32x32 UE8M0 GEMMs, frontier mHC / Engram / interleaved partial RoPE /
+/// sparse shared-KV attention / indexer / clipped-SwiGLU / grouped-router ops, plus the requested
+/// routed MoE expert families (`AbsVqSwiGlu`, `Mxfp4SwiGlu`, `Nvfp4PeSwiGlu`, or BF16).
+#[must_use]
+pub fn canonical_bundle_spec_for_dsv41(
+    include_absvq: bool,
+    include_mxfp4: bool,
+    include_nvfp4_pe: bool,
+) -> CanonicalBundleSpec {
+    let moe = match (include_absvq, include_mxfp4, include_nvfp4_pe) {
+        (true, false, false) => CanonicalMoeKind::AbsVqSwiGlu,
+        (false, true, false) => CanonicalMoeKind::Mxfp4SwiGlu,
+        (false, false, true) => CanonicalMoeKind::Nvfp4PeSwiGlu,
+        (false, false, false) => CanonicalMoeKind::SoftmaxBf16SwiGlu,
+        _ => CanonicalMoeKind::All,
+    };
+    CanonicalBundleSpec {
+        weight_precisions: vec![
+            CanonicalWeightPrecision::Bf16,
+            CanonicalWeightPrecision::Fp8B32Ue8m0,
+        ],
+        kv_precision: CanonicalKvPrecision::Bf16,
+        attention_modes: vec![CanonicalAttentionKind::GqaSingleSlot],
+        moe,
+        include_dflash: false,
+        include_nvfp4_embed: false,
+        include_mamba2: false,
+        include_frontier_ops: true,
     }
 }
 
@@ -523,7 +558,9 @@ pub fn canonical_bundle_spec_for_arch_spec(
                         CanonicalMoeKind::SigmoidBiasBf16Relu2
                     }
                 }
-                MoeActivation::SwiGlu | MoeActivation::SoftcappedSwiGlu { .. } => {
+                MoeActivation::SwiGlu
+                | MoeActivation::SoftcappedSwiGlu { .. }
+                | MoeActivation::ClippedSwiGlu { .. } => {
                     if has_nvfp4_weights {
                         CanonicalMoeKind::SoftmaxNvfp4SwiGlu
                     } else {
@@ -537,6 +574,22 @@ pub fn canonical_bundle_spec_for_arch_spec(
 
     let include_dflash = matches!(spec.speculator, SpeculatorSpec::DFlash2 { .. });
     let include_mamba2 = spec.has_mamba2();
+    let include_frontier_ops = spec.residual_streams > 1
+        || spec.layers.iter().any(|layer| {
+            matches!(layer.mixer, MixerSpec::SparseAttn { .. })
+                || matches!(
+                    &layer.ffn,
+                    Some(
+                        FfnSpec::Moe {
+                            activation: MoeActivation::ClippedSwiGlu { .. },
+                            ..
+                        } | FfnSpec::Moe {
+                            router: RouterKind::SqrtSoftplusBias,
+                            ..
+                        }
+                    )
+                )
+        });
 
     CanonicalBundleSpec {
         weight_precisions,
@@ -546,6 +599,7 @@ pub fn canonical_bundle_spec_for_arch_spec(
         include_dflash,
         include_nvfp4_embed: false,
         include_mamba2,
+        include_frontier_ops,
     }
 }
 

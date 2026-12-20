@@ -1,0 +1,1696 @@
+//! Weight storage enums, header-only streaming safetensors loader (raw NVFP4 & packed
+//! `dsv41_quant.json` including stage-sharded dirs), and deterministic synthetic weight builders
+//! for DeepSeek-V4.1-Flash.
+
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    fs::{self, File},
+    io::{Read as _, Seek as _, SeekFrom},
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use anyhow::{Context as _, Result, bail, ensure};
+use half::{bf16, f16};
+use serde_json::Value;
+
+use crate::{
+    absvq::{
+        ABSVQ_4D256_CB, ABSVQ_4096_CB, MoeMatrixFormat, dequant_mxfp4_row, dequant_nvfp4_row,
+        fwht_256_inplace,
+    },
+    dsv41::Dsv41Config,
+    dsv41_pack::Dsv41QuantManifest,
+    engram::{EngramDiskStore, load_or_build_compressed_token_map, read_safetensors_header_json},
+    host_sampling::splitmix64_f32,
+    nvfp4_host::{bf16_bits_to_f32, fp8_e4m3_to_f32, ue8m0_to_f32},
+};
+
+// ---------------------------------------------------------------------------
+// Generic Dense Linear & MoE Expert Weight Enums
+// ---------------------------------------------------------------------------
+
+/// Dense weight matrix supporting BF16, FP32, and block-32×32 FP8-E4M3 + UE8M0 scales.
+#[derive(Debug, Clone)]
+pub enum Dsv41LinearWeight {
+    Bf16 {
+        data: Vec<u16>,
+        out_dim: usize,
+        in_dim: usize,
+    },
+    Fp32 {
+        data: Vec<f32>,
+        out_dim: usize,
+        in_dim: usize,
+    },
+    Fp8B32Ue8m0 {
+        weight: Vec<u8>,
+        scale: Vec<u8>,
+        out_dim: usize,
+        in_dim: usize,
+    },
+}
+
+impl Dsv41LinearWeight {
+    #[must_use]
+    pub const fn out_dim(&self) -> usize {
+        match self {
+            Self::Bf16 { out_dim, .. }
+            | Self::Fp32 { out_dim, .. }
+            | Self::Fp8B32Ue8m0 { out_dim, .. } => *out_dim,
+        }
+    }
+
+    #[must_use]
+    pub const fn in_dim(&self) -> usize {
+        match self {
+            Self::Bf16 { in_dim, .. }
+            | Self::Fp32 { in_dim, .. }
+            | Self::Fp8B32Ue8m0 { in_dim, .. } => *in_dim,
+        }
+    }
+
+    /// Computes `out = W @ x` (`[out_dim] = [out_dim, in_dim] @ [in_dim]`).
+    pub fn matvec(&self, x: &[f32], out: &mut [f32]) {
+        debug_assert_eq!(x.len(), self.in_dim());
+        debug_assert_eq!(out.len(), self.out_dim());
+        match self {
+            Self::Bf16 {
+                data,
+                out_dim,
+                in_dim,
+            } => {
+                for (r, dst) in out.iter_mut().enumerate().take(*out_dim) {
+                    let row = &data[r * *in_dim..(r + 1) * *in_dim];
+                    let mut acc = 0.0f32;
+                    for (&wb, &xv) in row.iter().zip(x) {
+                        acc = bf16_bits_to_f32(wb).mul_add(xv, acc);
+                    }
+                    *dst = acc;
+                }
+            }
+            Self::Fp32 {
+                data,
+                out_dim,
+                in_dim,
+            } => {
+                for (r, dst) in out.iter_mut().enumerate().take(*out_dim) {
+                    let row = &data[r * *in_dim..(r + 1) * *in_dim];
+                    let mut acc = 0.0f32;
+                    for (&wv, &xv) in row.iter().zip(x) {
+                        acc = wv.mul_add(xv, acc);
+                    }
+                    *dst = acc;
+                }
+            }
+            Self::Fp8B32Ue8m0 {
+                weight,
+                scale,
+                out_dim,
+                in_dim,
+            } => {
+                let s_cols = in_dim.div_ceil(32);
+                for (r, dst) in out.iter_mut().enumerate().take(*out_dim) {
+                    let s_row = (r / 32) * s_cols;
+                    let w_row = &weight[r * *in_dim..(r + 1) * *in_dim];
+                    let mut acc = 0.0f32;
+                    for cb in 0..s_cols {
+                        let sc = ue8m0_to_f32(scale[s_row + cb]);
+                        let c0 = cb * 32;
+                        let c1 = (c0 + 32).min(*in_dim);
+                        let mut blk = 0.0f32;
+                        for c in c0..c1 {
+                            blk = fp8_e4m3_to_f32(w_row[c]).mul_add(x[c], blk);
+                        }
+                        acc = blk.mul_add(sc, acc);
+                    }
+                    *dst = acc;
+                }
+            }
+        }
+    }
+
+    /// Convenience allocating `W @ x`.
+    #[must_use]
+    pub fn matvec_vec(&self, x: &[f32]) -> Vec<f32> {
+        let mut out = vec![0.0f32; self.out_dim()];
+        self.matvec(x, &mut out);
+        out
+    }
+
+    /// Grouped block-diagonal `wo_a`: `o` has `[n_groups * group_in_dim]`, `self` has
+    /// `[n_groups * o_lora_rank, group_in_dim]`, output has `[n_groups * o_lora_rank]`.
+    pub fn grouped_matvec(&self, o: &[f32], n_groups: usize, o_lora_rank: usize, out: &mut [f32]) {
+        let group_in = self.in_dim();
+        debug_assert_eq!(self.out_dim(), n_groups * o_lora_rank);
+        debug_assert_eq!(o.len(), n_groups * group_in);
+        debug_assert_eq!(out.len(), n_groups * o_lora_rank);
+        match self {
+            Self::Bf16 { data, .. } => {
+                for g in 0..n_groups {
+                    let og = &o[g * group_in..(g + 1) * group_in];
+                    for lr in 0..o_lora_rank {
+                        let r = g * o_lora_rank + lr;
+                        let row = &data[r * group_in..(r + 1) * group_in];
+                        let mut acc = 0.0f32;
+                        for (&wb, &ov) in row.iter().zip(og) {
+                            acc = bf16_bits_to_f32(wb).mul_add(ov, acc);
+                        }
+                        out[r] = acc;
+                    }
+                }
+            }
+            Self::Fp32 { data, .. } => {
+                for g in 0..n_groups {
+                    let og = &o[g * group_in..(g + 1) * group_in];
+                    for lr in 0..o_lora_rank {
+                        let r = g * o_lora_rank + lr;
+                        let row = &data[r * group_in..(r + 1) * group_in];
+                        let mut acc = 0.0f32;
+                        for (&wv, &ov) in row.iter().zip(og) {
+                            acc = wv.mul_add(ov, acc);
+                        }
+                        out[r] = acc;
+                    }
+                }
+            }
+            Self::Fp8B32Ue8m0 { weight, scale, .. } => {
+                let s_cols = group_in.div_ceil(32);
+                for g in 0..n_groups {
+                    let og = &o[g * group_in..(g + 1) * group_in];
+                    for lr in 0..o_lora_rank {
+                        let r = g * o_lora_rank + lr;
+                        let s_row = (r / 32) * s_cols;
+                        let w_row = &weight[r * group_in..(r + 1) * group_in];
+                        let mut acc = 0.0f32;
+                        for cb in 0..s_cols {
+                            let sc = ue8m0_to_f32(scale[s_row + cb]);
+                            let c0 = cb * 32;
+                            let c1 = (c0 + 32).min(group_in);
+                            let mut blk = 0.0f32;
+                            for c in c0..c1 {
+                                blk = fp8_e4m3_to_f32(w_row[c]).mul_add(og[c], blk);
+                            }
+                            acc = blk.mul_add(sc, acc);
+                        }
+                        out[r] = acc;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Reads row `idx` (used for token embeddings `[vocab_size, dim]`) into `out`.
+    pub fn embed_row(&self, idx: usize, out: &mut [f32]) -> Result<()> {
+        ensure!(
+            idx < self.out_dim(),
+            "embedding index {idx} out of bounds ({})",
+            self.out_dim()
+        );
+        ensure!(out.len() == self.in_dim());
+        let in_dim = self.in_dim();
+        match self {
+            Self::Bf16 { data, .. } => {
+                for (dst, &wb) in out.iter_mut().zip(&data[idx * in_dim..(idx + 1) * in_dim]) {
+                    *dst = bf16_bits_to_f32(wb);
+                }
+            }
+            Self::Fp32 { data, .. } => {
+                out.copy_from_slice(&data[idx * in_dim..(idx + 1) * in_dim]);
+            }
+            Self::Fp8B32Ue8m0 { weight, scale, .. } => {
+                let s_cols = in_dim.div_ceil(32);
+                let s_row = (idx / 32) * s_cols;
+                let w_row = &weight[idx * in_dim..(idx + 1) * in_dim];
+                for (c, dst) in out.iter_mut().enumerate() {
+                    let sc = ue8m0_to_f32(scale[s_row + c / 32]);
+                    *dst = fp8_e4m3_to_f32(w_row[c]) * sc;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Contiguous MoE expert weight slab across all experts of one projection (`w1`, `w2`, or `w3`).
+#[derive(Debug, Clone)]
+pub enum Dsv41ExpertWeight {
+    Bf16 {
+        data: Vec<u16>,
+        num_experts: usize,
+        out_dim: usize,
+        in_dim: usize,
+    },
+    Nvfp4 {
+        weight: Vec<u8>,
+        weight_scale: Vec<u8>,
+        weight_scale_2: Vec<f32>,
+        num_experts: usize,
+        out_dim: usize,
+        in_dim: usize,
+    },
+    Mxfp4 {
+        weight: Vec<u8>,
+        scale: Vec<u8>,
+        num_experts: usize,
+        out_dim: usize,
+        in_dim: usize,
+    },
+    AbsVq4d256 {
+        codes: Vec<u8>,
+        scales: Vec<u16>,
+        num_experts: usize,
+        out_dim: usize,
+        in_dim: usize,
+        group_shift: u32,
+    },
+    AbsVq4096 {
+        codes: Vec<u8>,
+        scales: Vec<u16>,
+        num_experts: usize,
+        out_dim: usize,
+        in_dim: usize,
+        group_shift: u32,
+    },
+}
+
+impl Dsv41ExpertWeight {
+    #[must_use]
+    pub const fn num_experts(&self) -> usize {
+        match self {
+            Self::Bf16 { num_experts, .. }
+            | Self::Nvfp4 { num_experts, .. }
+            | Self::Mxfp4 { num_experts, .. }
+            | Self::AbsVq4d256 { num_experts, .. }
+            | Self::AbsVq4096 { num_experts, .. } => *num_experts,
+        }
+    }
+
+    #[must_use]
+    pub const fn out_dim(&self) -> usize {
+        match self {
+            Self::Bf16 { out_dim, .. }
+            | Self::Nvfp4 { out_dim, .. }
+            | Self::Mxfp4 { out_dim, .. }
+            | Self::AbsVq4d256 { out_dim, .. }
+            | Self::AbsVq4096 { out_dim, .. } => *out_dim,
+        }
+    }
+
+    #[must_use]
+    pub const fn in_dim(&self) -> usize {
+        match self {
+            Self::Bf16 { in_dim, .. }
+            | Self::Nvfp4 { in_dim, .. }
+            | Self::Mxfp4 { in_dim, .. }
+            | Self::AbsVq4d256 { in_dim, .. }
+            | Self::AbsVq4096 { in_dim, .. } => *in_dim,
+        }
+    }
+
+    /// Computes `out = W_expert @ x` for a single routed expert `expert_idx`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "dispatches BF16, NVFP4, MXFP4, AbsVQ-4D-256, and AbsVQ-8D-4096 expert matvecs"
+    )]
+    pub fn expert_matvec(&self, expert_idx: usize, x: &[f32], out: &mut [f32]) {
+        debug_assert!(expert_idx < self.num_experts());
+        debug_assert_eq!(x.len(), self.in_dim());
+        debug_assert_eq!(out.len(), self.out_dim());
+        match self {
+            Self::Bf16 {
+                data,
+                out_dim,
+                in_dim,
+                ..
+            } => {
+                let e_base = expert_idx * *out_dim * *in_dim;
+                for (r, dst) in out.iter_mut().enumerate().take(*out_dim) {
+                    let row = &data[e_base + r * *in_dim..e_base + (r + 1) * *in_dim];
+                    let mut acc = 0.0f32;
+                    for (&wb, &xv) in row.iter().zip(x) {
+                        acc = bf16_bits_to_f32(wb).mul_add(xv, acc);
+                    }
+                    *dst = acc;
+                }
+            }
+            Self::Nvfp4 {
+                weight,
+                weight_scale,
+                weight_scale_2,
+                out_dim,
+                in_dim,
+                ..
+            } => {
+                let q_row_len = *in_dim / 2;
+                let s_row_len = *in_dim / 16;
+                let gs2 = weight_scale_2[expert_idx];
+                let mut row_f32 = vec![0.0f32; *in_dim];
+                let row_base = expert_idx * *out_dim;
+                for (r, dst) in out.iter_mut().enumerate().take(*out_dim) {
+                    let gr = row_base + r;
+                    dequant_nvfp4_row(
+                        &weight[gr * q_row_len..(gr + 1) * q_row_len],
+                        &weight_scale[gr * s_row_len..(gr + 1) * s_row_len],
+                        gs2,
+                        &mut row_f32,
+                    );
+                    let mut acc = 0.0f32;
+                    for (&wv, &xv) in row_f32.iter().zip(x) {
+                        acc = wv.mul_add(xv, acc);
+                    }
+                    *dst = acc;
+                }
+            }
+            Self::Mxfp4 {
+                weight,
+                scale,
+                out_dim,
+                in_dim,
+                ..
+            } => {
+                let q_row_len = *in_dim / 2;
+                let s_row_len = *in_dim / 32;
+                let mut row_f32 = vec![0.0f32; *in_dim];
+                let row_base = expert_idx * *out_dim;
+                for (r, dst) in out.iter_mut().enumerate().take(*out_dim) {
+                    let gr = row_base + r;
+                    dequant_mxfp4_row(
+                        &weight[gr * q_row_len..(gr + 1) * q_row_len],
+                        &scale[gr * s_row_len..(gr + 1) * s_row_len],
+                        &mut row_f32,
+                    );
+                    let mut acc = 0.0f32;
+                    for (&wv, &xv) in row_f32.iter().zip(x) {
+                        acc = wv.mul_add(xv, acc);
+                    }
+                    *dst = acc;
+                }
+            }
+            Self::AbsVq4d256 {
+                codes,
+                scales,
+                out_dim,
+                in_dim,
+                group_shift,
+                ..
+            } => {
+                // H_256 is symmetric orthogonal: dot(x, H_256(w_rot)) == dot(H_256(x), w_rot).
+                let n_chunks = *in_dim / 256;
+                let mut x_rot = x.to_vec();
+                for ch in 0..n_chunks {
+                    let mut blk = [0.0f32; 256];
+                    blk.copy_from_slice(&x_rot[ch * 256..(ch + 1) * 256]);
+                    fwht_256_inplace(&mut blk);
+                    x_rot[ch * 256..(ch + 1) * 256].copy_from_slice(&blk);
+                }
+                let q_row_len = n_chunks * 96;
+                let s_row_len = *in_dim >> *group_shift;
+                let row_base = expert_idx * *out_dim;
+                for (r, dst) in out.iter_mut().enumerate().take(*out_dim) {
+                    let gr = row_base + r;
+                    let q_row = &codes[gr * q_row_len..(gr + 1) * q_row_len];
+                    let s_row = &scales[gr * s_row_len..(gr + 1) * s_row_len];
+                    let mut acc = 0.0f32;
+                    for ch in 0..n_chunks {
+                        let ch_q = &q_row[ch * 96..(ch + 1) * 96];
+                        let x_ch = &x_rot[ch * 256..(ch + 1) * 256];
+                        for lane in 0..32 {
+                            let idx0 = usize::from(ch_q[lane * 2]);
+                            let idx1 = usize::from(ch_q[lane * 2 + 1]);
+                            let sgn = ch_q[64 + lane];
+                            let sc64 = f16::from_bits(s_row[(ch * 256 + lane * 8) >> *group_shift])
+                                .to_f32()
+                                * (1.0 / 64.0);
+                            let mut lane_acc = 0.0f32;
+                            let base = lane * 8;
+                            for j in 0..4 {
+                                let c0 = f32::from(ABSVQ_4D256_CB[idx0 * 4 + j]);
+                                let w0 = if (sgn & (1u8 << j)) != 0 { -c0 } else { c0 };
+                                lane_acc = w0.mul_add(x_ch[base + j], lane_acc);
+                                let c1 = f32::from(ABSVQ_4D256_CB[idx1 * 4 + j]);
+                                let w1 = if (sgn & (1u8 << (j + 4))) != 0 {
+                                    -c1
+                                } else {
+                                    c1
+                                };
+                                lane_acc = w1.mul_add(x_ch[base + 4 + j], lane_acc);
+                            }
+                            acc = lane_acc.mul_add(sc64, acc);
+                        }
+                    }
+                    *dst = acc;
+                }
+            }
+            Self::AbsVq4096 {
+                codes,
+                scales,
+                out_dim,
+                in_dim,
+                group_shift,
+                ..
+            } => {
+                let n_chunks = *in_dim / 256;
+                let mut x_rot = x.to_vec();
+                for ch in 0..n_chunks {
+                    let mut blk = [0.0f32; 256];
+                    blk.copy_from_slice(&x_rot[ch * 256..(ch + 1) * 256]);
+                    fwht_256_inplace(&mut blk);
+                    x_rot[ch * 256..(ch + 1) * 256].copy_from_slice(&blk);
+                }
+                let q_row_len = n_chunks * 80;
+                let s_row_len = *in_dim >> *group_shift;
+                let row_base = expert_idx * *out_dim;
+                for (r, dst) in out.iter_mut().enumerate().take(*out_dim) {
+                    let gr = row_base + r;
+                    let q_row = &codes[gr * q_row_len..(gr + 1) * q_row_len];
+                    let s_row = &scales[gr * s_row_len..(gr + 1) * s_row_len];
+                    let mut acc = 0.0f32;
+                    for ch in 0..n_chunks {
+                        let ch_q = &q_row[ch * 80..(ch + 1) * 80];
+                        let x_ch = &x_rot[ch * 256..(ch + 1) * 256];
+                        for lane in 0..32 {
+                            let p = (lane >> 1) * 3;
+                            let idx = if (lane & 1) == 0 {
+                                usize::from(ch_q[p]) | (usize::from(ch_q[p + 1] & 0x0F) << 8)
+                            } else {
+                                usize::from(ch_q[p + 1] >> 4) | (usize::from(ch_q[p + 2]) << 4)
+                            };
+                            let sgn = ch_q[48 + lane];
+                            let sc64 = f16::from_bits(s_row[(ch * 256 + lane * 8) >> *group_shift])
+                                .to_f32()
+                                * (1.0 / 64.0);
+                            let mut lane_acc = 0.0f32;
+                            let base = lane * 8;
+                            for j in 0..8 {
+                                let c = f32::from(ABSVQ_4096_CB[idx * 8 + j]);
+                                let w = if (sgn & (1u8 << j)) != 0 { -c } else { c };
+                                lane_acc = w.mul_add(x_ch[base + j], lane_acc);
+                            }
+                            acc = lane_acc.mul_add(sc64, acc);
+                        }
+                    }
+                    *dst = acc;
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Component Weight Structs
+// ---------------------------------------------------------------------------
+
+/// Backing table for one Engram layer (NVMe disk store or in-memory synthetic BF16 rows).
+#[derive(Clone)]
+pub enum Dsv41EngramTable {
+    Disk {
+        store: Arc<EngramDiskStore>,
+        store_layer_idx: usize,
+        head_dim: usize,
+    },
+    InMemory {
+        data: Vec<u16>,
+        num_rows: usize,
+        head_dim: usize,
+    },
+}
+
+impl Dsv41EngramTable {
+    /// Fetches `rows` into `out` (`rows.len() * head_dim` FP32 values).
+    pub fn fetch_rows_f32(&self, rows: &[u64], out: &mut [f32]) -> Result<()> {
+        match self {
+            Self::Disk {
+                store,
+                store_layer_idx,
+                head_dim,
+            } => {
+                ensure!(out.len() == rows.len() * *head_dim);
+                let mut bf16_buf = vec![bf16::ZERO; out.len()];
+                store.fetch_rows_bf16(*store_layer_idx, rows, &mut bf16_buf)?;
+                for (dst, &src) in out.iter_mut().zip(&bf16_buf) {
+                    *dst = src.to_f32();
+                }
+                Ok(())
+            }
+            Self::InMemory {
+                data,
+                num_rows,
+                head_dim,
+            } => {
+                ensure!(out.len() == rows.len() * *head_dim);
+                for (i, &r) in rows.iter().enumerate() {
+                    let row = usize::try_from(r)?;
+                    ensure!(row < *num_rows, "synthetic engram row {row} >= {num_rows}");
+                    let src = &data[row * *head_dim..(row + 1) * *head_dim];
+                    let dst = &mut out[i * *head_dim..(i + 1) * *head_dim];
+                    for (d, &b) in dst.iter_mut().zip(src) {
+                        *d = bf16_bits_to_f32(b);
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Engram module weights for one Engram-equipped backbone layer (`1`, `14`).
+#[derive(Clone)]
+pub struct Dsv41EngramWeights {
+    pub layer_hash_index: usize,
+    pub table: Dsv41EngramTable,
+    pub wkv: Dsv41LinearWeight,
+    /// `[hc_mult * dim]` (`q_weight * k_weight` can be kept separately or read directly).
+    pub q_weight: Vec<f32>,
+    pub k_weight: Vec<f32>,
+}
+
+/// KV compressor weights for `kv_source_layer_ids`.
+#[derive(Debug, Clone)]
+pub struct Dsv41CompressorWeights {
+    pub compress_ratio: usize,
+    pub norm: Vec<f32>,
+    pub wkv: Dsv41LinearWeight,
+    /// Present only when `compress_ratio > 1` (`r = 2` softmax pooling gate).
+    pub wgate: Option<Dsv41LinearWeight>,
+}
+
+/// Sparse-attention indexer weights for `index_source_layer_ids`.
+#[derive(Debug, Clone)]
+pub struct Dsv41IndexerWeights {
+    pub owns_k: bool,
+    pub wq_b: Dsv41LinearWeight,
+    pub weights_proj: Dsv41LinearWeight,
+    pub wk: Option<Dsv41LinearWeight>,
+    pub k_norm: Option<Vec<f32>>,
+}
+
+/// Latent MQA + SWA + optional Compressor/Indexer weights.
+#[derive(Debug, Clone)]
+pub struct Dsv41AttentionWeights {
+    pub attn_sink: Vec<f32>,
+    pub wq_a: Dsv41LinearWeight,
+    pub q_norm: Vec<f32>,
+    pub wq_b: Dsv41LinearWeight,
+    pub wkv: Dsv41LinearWeight,
+    pub kv_norm: Vec<f32>,
+    pub wo_a: Dsv41LinearWeight,
+    pub wo_b: Dsv41LinearWeight,
+    pub compressor: Option<Dsv41CompressorWeights>,
+    pub indexer: Option<Dsv41IndexerWeights>,
+}
+
+/// MoE weights (router + routed expert slabs + 1 shared expert).
+#[derive(Debug, Clone)]
+pub struct Dsv41MoeWeights {
+    pub gate_weight: Dsv41LinearWeight,
+    pub gate_bias: Vec<f32>,
+    pub gate_bias_vl: Option<Vec<f32>>,
+    pub experts_w1: Dsv41ExpertWeight,
+    pub experts_w2: Dsv41ExpertWeight,
+    pub experts_w3: Dsv41ExpertWeight,
+    pub shared_w1: Dsv41LinearWeight,
+    pub shared_w2: Dsv41LinearWeight,
+    pub shared_w3: Dsv41LinearWeight,
+}
+
+/// mHC parameters for one sub-block (`attn` or `ffn`).
+#[derive(Debug, Clone)]
+pub struct Dsv41HcWeights {
+    /// `[(2 + hc_mult) * hc_mult, hc_mult * dim]` FP32.
+    pub fn_w: Vec<f32>,
+    /// `[(2 + hc_mult) * hc_mult]` FP32.
+    pub base: Vec<f32>,
+    /// `[3]` FP32.
+    pub scale: [f32; 3],
+}
+
+/// One backbone decoder layer.
+#[derive(Clone)]
+pub struct Dsv41LayerWeights {
+    pub layer_id: usize,
+    pub engram: Option<Dsv41EngramWeights>,
+    pub attn_norm: Vec<f32>,
+    pub attn: Dsv41AttentionWeights,
+    pub ffn_norm: Vec<f32>,
+    pub ffn: Dsv41MoeWeights,
+    pub hc_attn: Dsv41HcWeights,
+    pub hc_ffn: Dsv41HcWeights,
+}
+
+/// DSpark low-rank bigram Markov head weights (on last `mtp` layer).
+#[derive(Debug, Clone)]
+pub struct Dsv41MarkovHeadWeights {
+    pub embed: Dsv41LinearWeight,
+    pub head: Dsv41LinearWeight,
+}
+
+/// DSpark per-slot acceptance-confidence head (on last `mtp` layer).
+#[derive(Debug, Clone)]
+pub struct Dsv41ConfidenceHeadWeights {
+    /// `[dim + markov_rank]` FP32 weights projecting to 1 scalar logit.
+    pub proj: Vec<f32>,
+}
+
+/// One built-in DSpark (`mtp.{m}`) draft layer.
+#[derive(Debug, Clone)]
+pub struct Dsv41MtpLayerWeights {
+    pub mtp_idx: usize,
+    /// Present on `mtp.0`: `[dim, n_target_layers * dim]` + RMSNorm.
+    pub main_proj: Option<Dsv41LinearWeight>,
+    pub main_norm: Option<Vec<f32>>,
+    pub attn_norm: Vec<f32>,
+    pub attn: Dsv41AttentionWeights,
+    pub ffn_norm: Vec<f32>,
+    pub ffn: Dsv41MoeWeights,
+    pub hc_attn: Dsv41HcWeights,
+    pub hc_ffn: Dsv41HcWeights,
+    /// Present on last MTP layer (`mtp.{n_mtp - 1}`).
+    pub final_norm: Option<Vec<f32>>,
+    pub markov_head: Option<Dsv41MarkovHeadWeights>,
+    pub confidence_head: Option<Dsv41ConfidenceHeadWeights>,
+}
+
+/// Complete or pipeline-stage-sliced DeepSeek-V4.1-Flash model weights.
+#[derive(Clone)]
+pub struct Dsv41ModelWeights {
+    pub config: Dsv41Config,
+    pub stage_start: usize,
+    pub stage_end: usize,
+    pub embed: Option<Dsv41LinearWeight>,
+    pub layers: Vec<Dsv41LayerWeights>,
+    pub norm: Option<Vec<f32>>,
+    pub head: Option<Dsv41LinearWeight>,
+    pub mtp: Vec<Dsv41MtpLayerWeights>,
+    /// `(token_map, compressed_vocab_size)` used to initialize `NgramHashState`.
+    pub engram_token_map: Option<(Vec<i32>, usize)>,
+}
+
+// ---------------------------------------------------------------------------
+// Header-Only Streaming Safetensors Index (Zero Mmap of 100 GB Engram Shards!)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub(crate) struct TensorLoc {
+    pub shard_path: PathBuf,
+    pub dtype: String,
+    pub shape: Vec<usize>,
+    pub abs_offset: u64,
+    pub byte_len: usize,
+}
+
+pub(crate) struct SafetensorsShardIndex {
+    pub tensors: BTreeMap<String, TensorLoc>,
+    files: HashMap<PathBuf, File>,
+}
+
+impl SafetensorsShardIndex {
+    pub(crate) fn open(dir: &Path) -> Result<Self> {
+        let mut shard_paths: BTreeSet<PathBuf> = BTreeSet::new();
+        let index_path = dir.join("model.safetensors.index.json");
+        if index_path.is_file() {
+            let text = fs::read_to_string(&index_path)
+                .with_context(|| format!("reading {}", index_path.display()))?;
+            let root: Value = serde_json::from_str(&text)
+                .with_context(|| format!("parsing {}", index_path.display()))?;
+            if let Some(wm) = root.get("weight_map").and_then(Value::as_object) {
+                for val in wm.values() {
+                    if let Some(fname) = val.as_str() {
+                        let p = Path::new(fname);
+                        let full = if p.is_absolute() {
+                            p.to_path_buf()
+                        } else {
+                            dir.join(fname)
+                        };
+                        if full.exists() {
+                            shard_paths.insert(full);
+                        }
+                    }
+                }
+            }
+        }
+        if shard_paths.is_empty() {
+            for entry in fs::read_dir(dir).with_context(|| format!("listing {}", dir.display()))? {
+                let path = entry?.path();
+                if path.extension().is_some_and(|e| e == "safetensors") {
+                    shard_paths.insert(path);
+                }
+            }
+        }
+        ensure!(
+            !shard_paths.is_empty(),
+            "no .safetensors files found in {}",
+            dir.display()
+        );
+
+        let mut tensors = BTreeMap::new();
+        for path in shard_paths {
+            let (header, data_base) = read_safetensors_header_json(&path)?;
+            for (name, val) in header {
+                if name == "__metadata__" {
+                    continue;
+                }
+                let Some(obj) = val.as_object() else {
+                    continue;
+                };
+                let dtype = obj
+                    .get("dtype")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| anyhow::anyhow!("missing dtype for `{name}`"))?
+                    .to_owned();
+                let shape: Vec<usize> = obj
+                    .get("shape")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| anyhow::anyhow!("missing shape for `{name}`"))?
+                    .iter()
+                    .map(|v| {
+                        v.as_u64()
+                            .and_then(|u| usize::try_from(u).ok())
+                            .ok_or_else(|| anyhow::anyhow!("invalid dim for `{name}`"))
+                    })
+                    .collect::<Result<_>>()?;
+                let offs = obj
+                    .get("data_offsets")
+                    .and_then(Value::as_array)
+                    .filter(|a| a.len() == 2)
+                    .ok_or_else(|| anyhow::anyhow!("missing data_offsets for `{name}`"))?;
+                let start = offs[0].as_u64().ok_or_else(|| anyhow::anyhow!("start"))?;
+                let end = offs[1].as_u64().ok_or_else(|| anyhow::anyhow!("end"))?;
+                tensors.insert(
+                    name,
+                    TensorLoc {
+                        shard_path: path.clone(),
+                        dtype,
+                        shape,
+                        abs_offset: data_base + start,
+                        byte_len: usize::try_from(end - start)?,
+                    },
+                );
+            }
+        }
+
+        Ok(Self {
+            tensors,
+            files: HashMap::new(),
+        })
+    }
+
+    pub(crate) fn contains(&self, name: &str) -> bool {
+        self.tensors.contains_key(name)
+    }
+
+    pub(crate) fn read_bytes(&mut self, name: &str) -> Result<(TensorLoc, Vec<u8>)> {
+        let loc = self
+            .tensors
+            .get(name)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("missing tensor `{name}`"))?;
+        let mut buf = vec![0u8; loc.byte_len];
+        self.read_into(&loc, &mut buf)?;
+        Ok((loc, buf))
+    }
+
+    pub(crate) fn read_into(&mut self, loc: &TensorLoc, dst: &mut [u8]) -> Result<()> {
+        ensure!(dst.len() == loc.byte_len);
+        let file = match self.files.entry(loc.shard_path.clone()) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let f = File::open(&loc.shard_path)
+                    .with_context(|| format!("opening {}", loc.shard_path.display()))?;
+                e.insert(f)
+            }
+        };
+        file.seek(SeekFrom::Start(loc.abs_offset))?;
+        file.read_exact(dst)?;
+        Ok(())
+    }
+
+    pub(crate) fn load_f32_vec(&mut self, name: &str) -> Result<Vec<f32>> {
+        let (loc, bytes) = self.read_bytes(name)?;
+        match loc.dtype.as_str() {
+            "F32" => Ok(bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
+                .collect()),
+            "BF16" => Ok(bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| bf16_bits_to_f32(u16::from_le_bytes(*c)))
+                .collect()),
+            "F16" => Ok(bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| f16::from_bits(u16::from_le_bytes(*c)).to_f32())
+                .collect()),
+            other => bail!("unsupported float dtype `{other}` for `{name}`"),
+        }
+    }
+
+    pub(crate) fn load_linear(&mut self, prefix: &str) -> Result<Dsv41LinearWeight> {
+        let w_name = format!("{prefix}.weight");
+        let s_name = format!("{prefix}.scale");
+        let (w_loc, w_bytes) = self.read_bytes(&w_name)?;
+        ensure!(
+            w_loc.shape.len() == 2,
+            "expected 2D linear `{w_name}`, got {:?}",
+            w_loc.shape
+        );
+        let out_dim = w_loc.shape[0];
+        let in_dim = w_loc.shape[1];
+        match w_loc.dtype.as_str() {
+            "F8_E4M3" | "U8" if self.contains(&s_name) => {
+                let (_, s_bytes) = self.read_bytes(&s_name)?;
+                Ok(Dsv41LinearWeight::Fp8B32Ue8m0 {
+                    weight: w_bytes,
+                    scale: s_bytes,
+                    out_dim,
+                    in_dim,
+                })
+            }
+            "BF16" => {
+                let data: Vec<u16> = w_bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| u16::from_le_bytes(*c))
+                    .collect();
+                Ok(Dsv41LinearWeight::Bf16 {
+                    data,
+                    out_dim,
+                    in_dim,
+                })
+            }
+            "F32" => {
+                let data: Vec<f32> = w_bytes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| f32::from_le_bytes(*c))
+                    .collect();
+                Ok(Dsv41LinearWeight::Fp32 {
+                    data,
+                    out_dim,
+                    in_dim,
+                })
+            }
+            other => bail!("unsupported linear dtype `{other}` for `{w_name}`"),
+        }
+    }
+
+    pub(crate) fn load_hc(&mut self, prefix: &str) -> Result<Dsv41HcWeights> {
+        let fn_w = self.load_f32_vec(&format!("{prefix}_fn"))?;
+        let base = self.load_f32_vec(&format!("{prefix}_base"))?;
+        let sc = self.load_f32_vec(&format!("{prefix}_scale"))?;
+        ensure!(sc.len() == 3, "`{prefix}_scale` len {} != 3", sc.len());
+        Ok(Dsv41HcWeights {
+            fn_w,
+            base,
+            scale: [sc[0], sc[1], sc[2]],
+        })
+    }
+
+    /// Loads per-expert MXFP4 (`{prefix}.experts.{e}.{proj}.{weight,scale}`) into one slab.
+    pub(crate) fn load_mxfp4_experts(
+        &mut self,
+        prefix: &str,
+        proj: &str,
+        num_experts: usize,
+    ) -> Result<Dsv41ExpertWeight> {
+        let first_w = format!("{prefix}.experts.0.{proj}.weight");
+        let w0 = self
+            .tensors
+            .get(&first_w)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("missing `{first_w}`"))?;
+        ensure!(w0.shape.len() == 2);
+        let out_dim = w0.shape[0];
+        let packed_k = w0.shape[1];
+        let in_dim = packed_k * 2;
+        let s_cols = in_dim / 32;
+        let q_stride = out_dim * packed_k;
+        let s_stride = out_dim * s_cols;
+        let mut weight = vec![0u8; num_experts * q_stride];
+        let mut scale = vec![0u8; num_experts * s_stride];
+        for e in 0..num_experts {
+            let w_loc = self
+                .tensors
+                .get(&format!("{prefix}.experts.{e}.{proj}.weight"))
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("missing expert {e} {proj}.weight"))?;
+            let s_loc = self
+                .tensors
+                .get(&format!("{prefix}.experts.{e}.{proj}.scale"))
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("missing expert {e} {proj}.scale"))?;
+            self.read_into(&w_loc, &mut weight[e * q_stride..(e + 1) * q_stride])?;
+            self.read_into(&s_loc, &mut scale[e * s_stride..(e + 1) * s_stride])?;
+        }
+        Ok(Dsv41ExpertWeight::Mxfp4 {
+            weight,
+            scale,
+            num_experts,
+            out_dim,
+            in_dim,
+        })
+    }
+
+    /// Loads per-expert raw ModelOpt NVFP4 (`{prefix}.experts.{e}.{proj}.{weight,weight_scale,weight_scale_2}`).
+    pub(crate) fn load_raw_nvfp4_experts(
+        &mut self,
+        prefix: &str,
+        proj: &str,
+        num_experts: usize,
+    ) -> Result<Dsv41ExpertWeight> {
+        let first_w = format!("{prefix}.experts.0.{proj}.weight");
+        let w0 = self
+            .tensors
+            .get(&first_w)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("missing `{first_w}`"))?;
+        ensure!(w0.shape.len() == 2);
+        let out_dim = w0.shape[0];
+        let packed_k = w0.shape[1];
+        let in_dim = packed_k * 2;
+        let s_cols = in_dim / 16;
+        let q_stride = out_dim * packed_k;
+        let s_stride = out_dim * s_cols;
+        let mut weight = vec![0u8; num_experts * q_stride];
+        let mut weight_scale = vec![0u8; num_experts * s_stride];
+        let mut weight_scale_2 = vec![1.0f32; num_experts];
+        for e in 0..num_experts {
+            let w_loc = self
+                .tensors
+                .get(&format!("{prefix}.experts.{e}.{proj}.weight"))
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("missing expert {e} {proj}.weight"))?;
+            let s_loc = self
+                .tensors
+                .get(&format!("{prefix}.experts.{e}.{proj}.weight_scale"))
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("missing expert {e} {proj}.weight_scale"))?;
+            let g2_loc = self
+                .tensors
+                .get(&format!("{prefix}.experts.{e}.{proj}.weight_scale_2"))
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("missing expert {e} {proj}.weight_scale_2"))?;
+            self.read_into(&w_loc, &mut weight[e * q_stride..(e + 1) * q_stride])?;
+            self.read_into(&s_loc, &mut weight_scale[e * s_stride..(e + 1) * s_stride])?;
+            let mut g2 = [0u8; 4];
+            self.read_into(&g2_loc, &mut g2)?;
+            weight_scale_2[e] = f32::from_le_bytes(g2);
+        }
+        Ok(Dsv41ExpertWeight::Nvfp4 {
+            weight,
+            weight_scale,
+            weight_scale_2,
+            num_experts,
+            out_dim,
+            in_dim,
+        })
+    }
+
+    /// Loads a packed contiguous expert slab (`layers.{L}.ffn.experts.{proj}.*`) from `dsv41_quant.json`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "reads contiguous packed expert slab with explicit shape and quantization metadata"
+    )]
+    pub(crate) fn load_packed_slab_experts(
+        &mut self,
+        prefix: &str,
+        proj: &str,
+        fmt: MoeMatrixFormat,
+        group_shift: u32,
+        out_dim: usize,
+        in_dim: usize,
+        num_experts: usize,
+    ) -> Result<Dsv41ExpertWeight> {
+        let base = format!("{prefix}.experts.{proj}");
+        match fmt {
+            MoeMatrixFormat::AbsVq4d256 => {
+                let (_, codes) = self.read_bytes(&format!("{base}.weight"))?;
+                let (_, s_bytes) = self.read_bytes(&format!("{base}.scale"))?;
+                let scales: Vec<u16> = s_bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| u16::from_le_bytes(*c))
+                    .collect();
+                Ok(Dsv41ExpertWeight::AbsVq4d256 {
+                    codes,
+                    scales,
+                    num_experts,
+                    out_dim,
+                    in_dim,
+                    group_shift,
+                })
+            }
+            MoeMatrixFormat::AbsVq4096 => {
+                let (_, codes) = self.read_bytes(&format!("{base}.weight"))?;
+                let (_, s_bytes) = self.read_bytes(&format!("{base}.scale"))?;
+                let scales: Vec<u16> = s_bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| u16::from_le_bytes(*c))
+                    .collect();
+                Ok(Dsv41ExpertWeight::AbsVq4096 {
+                    codes,
+                    scales,
+                    num_experts,
+                    out_dim,
+                    in_dim,
+                    group_shift,
+                })
+            }
+            MoeMatrixFormat::Nvfp4 => {
+                let (_, weight) = self.read_bytes(&format!("{base}.weight"))?;
+                let (_, weight_scale) = self.read_bytes(&format!("{base}.weight_scale"))?;
+                let weight_scale_2 = self.load_f32_vec(&format!("{base}.weight_scale_2"))?;
+                Ok(Dsv41ExpertWeight::Nvfp4 {
+                    weight,
+                    weight_scale,
+                    weight_scale_2,
+                    num_experts,
+                    out_dim,
+                    in_dim,
+                })
+            }
+            other => bail!("unsupported packed DeepSeek-V4.1 expert format {other:?}"),
+        }
+    }
+
+    pub(crate) fn load_moe(
+        &mut self,
+        prefix: &str,
+        num_experts: usize,
+        hidden_size: usize,
+        moe_inter: usize,
+        packed_spec: Option<&crate::dsv41_pack::Dsv41LayerQuantSpec>,
+        use_mxfp4_raw: bool,
+    ) -> Result<Dsv41MoeWeights> {
+        let gate_weight = self.load_linear(&format!("{prefix}.gate"))?;
+        let gate_bias = self.load_f32_vec(&format!("{prefix}.gate.bias"))?;
+        let gate_bias_vl = if self.contains(&format!("{prefix}.gate.bias_vl")) {
+            Some(self.load_f32_vec(&format!("{prefix}.gate.bias_vl"))?)
+        } else {
+            None
+        };
+        let (experts_w1, experts_w2, experts_w3) = if let Some(spec) = packed_spec {
+            (
+                self.load_packed_slab_experts(
+                    prefix,
+                    "w1",
+                    spec.w1,
+                    spec.group_shift,
+                    moe_inter,
+                    hidden_size,
+                    num_experts,
+                )?,
+                self.load_packed_slab_experts(
+                    prefix,
+                    "w2",
+                    spec.w2,
+                    spec.group_shift,
+                    hidden_size,
+                    moe_inter,
+                    num_experts,
+                )?,
+                self.load_packed_slab_experts(
+                    prefix,
+                    "w3",
+                    spec.w3,
+                    spec.group_shift,
+                    moe_inter,
+                    hidden_size,
+                    num_experts,
+                )?,
+            )
+        } else if use_mxfp4_raw {
+            (
+                self.load_mxfp4_experts(prefix, "w1", num_experts)?,
+                self.load_mxfp4_experts(prefix, "w2", num_experts)?,
+                self.load_mxfp4_experts(prefix, "w3", num_experts)?,
+            )
+        } else if self.contains(&format!("{prefix}.experts.0.w1.weight_scale")) {
+            (
+                self.load_raw_nvfp4_experts(prefix, "w1", num_experts)?,
+                self.load_raw_nvfp4_experts(prefix, "w2", num_experts)?,
+                self.load_raw_nvfp4_experts(prefix, "w3", num_experts)?,
+            )
+        } else {
+            (
+                self.load_mxfp4_experts(prefix, "w1", num_experts)?,
+                self.load_mxfp4_experts(prefix, "w2", num_experts)?,
+                self.load_mxfp4_experts(prefix, "w3", num_experts)?,
+            )
+        };
+        let shared_w1 = self.load_linear(&format!("{prefix}.shared_experts.w1"))?;
+        let shared_w2 = self.load_linear(&format!("{prefix}.shared_experts.w2"))?;
+        let shared_w3 = self.load_linear(&format!("{prefix}.shared_experts.w3"))?;
+        Ok(Dsv41MoeWeights {
+            gate_weight,
+            gate_bias,
+            gate_bias_vl,
+            experts_w1,
+            experts_w2,
+            experts_w3,
+            shared_w1,
+            shared_w2,
+            shared_w3,
+        })
+    }
+
+    pub(crate) fn load_attention_core(&mut self, prefix: &str) -> Result<Dsv41AttentionWeights> {
+        Ok(Dsv41AttentionWeights {
+            attn_sink: self.load_f32_vec(&format!("{prefix}.attn_sink"))?,
+            wq_a: self.load_linear(&format!("{prefix}.wq_a"))?,
+            q_norm: self.load_f32_vec(&format!("{prefix}.q_norm.weight"))?,
+            wq_b: self.load_linear(&format!("{prefix}.wq_b"))?,
+            wkv: self.load_linear(&format!("{prefix}.wkv"))?,
+            kv_norm: self.load_f32_vec(&format!("{prefix}.kv_norm.weight"))?,
+            wo_a: self.load_linear(&format!("{prefix}.wo_a"))?,
+            wo_b: self.load_linear(&format!("{prefix}.wo_b"))?,
+            compressor: None,
+            indexer: None,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dsv41ModelWeights Loader, Stage Slicer & Synthetic Builder
+// ---------------------------------------------------------------------------
+
+impl Dsv41ModelWeights {
+    /// Loads a raw or packed (`dsv41_quant.json`) DeepSeek-V4.1 checkpoint (or pipeline stage
+    /// `stage_range`) without mmap'ing disk-offloaded Engram tables.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "loads stage-scoped embed, Engram disk store, backbone layers, norm/head, and MTP layers"
+    )]
+    pub fn load_dir(
+        dir: &Path,
+        stage_range: Option<(usize, usize)>,
+        engram_cache_bytes: usize,
+    ) -> Result<Self> {
+        let config = Dsv41Config::from_dir(dir)?;
+        let manifest = Dsv41QuantManifest::load_optional(dir)?;
+        let (stage_start, stage_end) = match stage_range.or_else(|| manifest.as_ref()?.stage) {
+            Some((s, e)) => {
+                ensure!(
+                    s < e && e <= config.num_hidden_layers,
+                    "invalid stage range ({s}, {e}) for num_hidden_layers={}",
+                    config.num_hidden_layers
+                );
+                (s, e)
+            }
+            None => (0, config.num_hidden_layers),
+        };
+
+        let mut reader = SafetensorsShardIndex::open(dir)?;
+        let is_first = stage_start == 0;
+        let is_last = stage_end == config.num_hidden_layers;
+
+        let embed = if (is_first || is_last) && reader.contains("embed.weight") {
+            Some(reader.load_linear("embed")?)
+        } else {
+            None
+        };
+
+        // Open EngramDiskStore only for Engram layers owned by this stage.
+        let stage_engram_layers: Vec<usize> = config
+            .engram_layer_ids
+            .iter()
+            .copied()
+            .filter(|&l| l >= stage_start && l < stage_end)
+            .collect();
+        let engram_store = if stage_engram_layers.is_empty() {
+            None
+        } else {
+            Some(Arc::new(EngramDiskStore::open_from_dir(
+                dir,
+                &stage_engram_layers,
+                engram_cache_bytes,
+            )?))
+        };
+        let engram_token_map = if stage_engram_layers.is_empty() {
+            None
+        } else {
+            Some(load_or_build_compressed_token_map(dir)?)
+        };
+
+        let mut layers = Vec::with_capacity(stage_end - stage_start);
+        for l in stage_start..stage_end {
+            let p = format!("layers.{l}");
+            let engram =
+                if let Some(hash_idx) = config.engram_layer_ids.iter().position(|&x| x == l) {
+                    let store = Arc::clone(engram_store.as_ref().expect("engram store open"));
+                    let store_layer_idx = stage_engram_layers
+                        .iter()
+                        .position(|&x| x == l)
+                        .expect("engram layer in stage");
+                    Some(Dsv41EngramWeights {
+                        layer_hash_index: hash_idx,
+                        table: Dsv41EngramTable::Disk {
+                            store,
+                            store_layer_idx,
+                            head_dim: config.engram_head_dim,
+                        },
+                        wkv: reader.load_linear(&format!("{p}.engram.wkv"))?,
+                        q_weight: reader.load_f32_vec(&format!("{p}.engram.q_weight"))?,
+                        k_weight: reader.load_f32_vec(&format!("{p}.engram.k_weight"))?,
+                    })
+                } else {
+                    None
+                };
+
+            let mut attn = reader.load_attention_core(&format!("{p}.attn"))?;
+            if config.is_kv_source(l) {
+                let ratio = config.compress_ratio(l);
+                let cp = format!("{p}.attn.compressor");
+                let wgate = if ratio > 1 {
+                    Some(reader.load_linear(&format!("{cp}.wgate"))?)
+                } else {
+                    None
+                };
+                attn.compressor = Some(Dsv41CompressorWeights {
+                    compress_ratio: ratio,
+                    norm: reader.load_f32_vec(&format!("{cp}.norm.weight"))?,
+                    wkv: reader.load_linear(&format!("{cp}.wkv"))?,
+                    wgate,
+                });
+            }
+            if config.is_index_source(l) {
+                let owns_k = config.is_kv_source(l);
+                let ip = format!("{p}.attn.indexer");
+                attn.indexer = Some(Dsv41IndexerWeights {
+                    owns_k,
+                    wq_b: reader.load_linear(&format!("{ip}.wq_b"))?,
+                    weights_proj: reader.load_linear(&format!("{ip}.weights_proj"))?,
+                    wk: if owns_k {
+                        Some(reader.load_linear(&format!("{ip}.wk"))?)
+                    } else {
+                        None
+                    },
+                    k_norm: if owns_k {
+                        Some(reader.load_f32_vec(&format!("{ip}.k_norm.weight"))?)
+                    } else {
+                        None
+                    },
+                });
+            }
+
+            let packed_spec = manifest.as_ref().and_then(|m| m.layers.get(&l));
+            let (n_exp, _) = config.moe_counts_for_layer(l);
+            let ffn = reader.load_moe(
+                &format!("{p}.ffn"),
+                n_exp,
+                config.hidden_size,
+                config.moe_intermediate_size,
+                packed_spec,
+                false,
+            )?;
+
+            layers.push(Dsv41LayerWeights {
+                layer_id: l,
+                engram,
+                attn_norm: reader.load_f32_vec(&format!("{p}.attn_norm.weight"))?,
+                attn,
+                ffn_norm: reader.load_f32_vec(&format!("{p}.ffn_norm.weight"))?,
+                ffn,
+                hc_attn: reader.load_hc(&format!("{p}.hc_attn"))?,
+                hc_ffn: reader.load_hc(&format!("{p}.hc_ffn"))?,
+            });
+        }
+
+        let norm = if is_last {
+            Some(reader.load_f32_vec("norm.weight")?)
+        } else {
+            None
+        };
+        let head = if is_last {
+            Some(reader.load_linear("head")?)
+        } else {
+            None
+        };
+
+        let mut mtp = Vec::new();
+        if is_last && config.dspark_block_size > 0 && reader.contains("mtp.0.attn_norm.weight") {
+            let n_mtp = config.num_nextn_predict_layers;
+            for m in 0..n_mtp {
+                let p = format!("mtp.{m}");
+                let (n_exp, _) = config.moe_counts_for_layer(config.num_hidden_layers + m);
+                let main_proj = if m == 0 {
+                    Some(reader.load_linear(&format!("{p}.main_proj"))?)
+                } else {
+                    None
+                };
+                let main_norm = if m == 0 {
+                    Some(reader.load_f32_vec(&format!("{p}.main_norm.weight"))?)
+                } else {
+                    None
+                };
+                let final_norm = if m + 1 == n_mtp {
+                    Some(reader.load_f32_vec(&format!("{p}.norm.weight"))?)
+                } else {
+                    None
+                };
+                let markov_head = if m + 1 == n_mtp {
+                    Some(Dsv41MarkovHeadWeights {
+                        embed: reader.load_linear(&format!("{p}.markov_head.embed"))?,
+                        head: reader.load_linear(&format!("{p}.markov_head.head"))?,
+                    })
+                } else {
+                    None
+                };
+                let confidence_head = if m + 1 == n_mtp {
+                    Some(Dsv41ConfidenceHeadWeights {
+                        proj: reader.load_f32_vec(&format!("{p}.confidence_head.proj.weight"))?,
+                    })
+                } else {
+                    None
+                };
+                mtp.push(Dsv41MtpLayerWeights {
+                    mtp_idx: m,
+                    main_proj,
+                    main_norm,
+                    attn_norm: reader.load_f32_vec(&format!("{p}.attn_norm.weight"))?,
+                    attn: reader.load_attention_core(&format!("{p}.attn"))?,
+                    ffn_norm: reader.load_f32_vec(&format!("{p}.ffn_norm.weight"))?,
+                    ffn: reader.load_moe(
+                        &format!("{p}.ffn"),
+                        n_exp,
+                        config.hidden_size,
+                        config.moe_intermediate_size,
+                        None,
+                        true,
+                    )?,
+                    hc_attn: reader.load_hc(&format!("{p}.hc_attn"))?,
+                    hc_ffn: reader.load_hc(&format!("{p}.hc_ffn"))?,
+                    final_norm,
+                    markov_head,
+                    confidence_head,
+                });
+            }
+        }
+
+        Ok(Self {
+            config,
+            stage_start,
+            stage_end,
+            embed,
+            layers,
+            norm,
+            head,
+            mtp,
+            engram_token_map,
+        })
+    }
+
+    /// Slices a full model into pipeline stage `[stage_start..stage_end)` with zero cross-stage
+    /// weight sharing (Stage 0 keeps embed + layers `0..cut` + its Engrams; Stage 1 keeps embed +
+    /// layers `cut..N` + norm + head + MTP).
+    pub fn slice_stage(&self, stage_start: usize, stage_end: usize) -> Result<Self> {
+        ensure!(
+            stage_start >= self.stage_start
+                && stage_end <= self.stage_end
+                && stage_start < stage_end,
+            "invalid slice [{stage_start}..{stage_end}) within [{}, {})",
+            self.stage_start,
+            self.stage_end
+        );
+        let is_first = stage_start == 0;
+        let is_last = stage_end == self.config.num_hidden_layers;
+        let layers: Vec<Dsv41LayerWeights> = self
+            .layers
+            .iter()
+            .filter(|l| l.layer_id >= stage_start && l.layer_id < stage_end)
+            .cloned()
+            .collect();
+        let has_engram = layers.iter().any(|l| l.engram.is_some());
+        Ok(Self {
+            config: self.config.clone(),
+            stage_start,
+            stage_end,
+            embed: if is_first || is_last {
+                self.embed.clone()
+            } else {
+                None
+            },
+            layers,
+            norm: if is_last { self.norm.clone() } else { None },
+            head: if is_last { self.head.clone() } else { None },
+            mtp: if is_last {
+                self.mtp.clone()
+            } else {
+                Vec::new()
+            },
+            engram_token_map: if has_engram {
+                self.engram_token_map.clone()
+            } else {
+                None
+            },
+        })
+    }
+
+    /// Builds a deterministic synthetic model (BF16 dense + BF16 experts + in-memory Engram +
+    /// built-in DSpark `mtp.*`) for fast unit and parity testing.
+    #[must_use]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "synthesizes complete backbone, Engram, compressor/indexer, MoE, and DSpark MTP layers"
+    )]
+    pub fn new_synthetic(cfg: &Dsv41Config, seed: u64) -> Self {
+        let mut rng = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let d = cfg.hidden_size;
+        let mi = cfg.moe_intermediate_size;
+        let hd = cfg.head_dim;
+        let nh = cfg.num_attention_heads;
+        let qr = cfg.q_lora_rank;
+        let or = cfg.o_lora_rank;
+        let og = cfg.o_groups;
+        let hc = cfg.hc_mult;
+        let mix_hc = (2 + hc) * hc;
+
+        let engram_layout = cfg.engram_layout().ok().flatten();
+        let embed = Some(synth_bf16(&mut rng, cfg.vocab_size, d, 0.35));
+
+        let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
+        for l in 0..cfg.num_hidden_layers {
+            let engram = engram_layout.as_ref().and_then(|layout| {
+                let hash_idx = layout.layer_index(l)?;
+                let num_rows = usize::try_from(layout.num_embeddings[hash_idx]).expect("small");
+                let n_hash_cols = layout.n_hash_cols();
+                let mut data = Vec::with_capacity(num_rows * layout.head_dim);
+                for _ in 0..(num_rows * layout.head_dim) {
+                    data.push(bf16::from_f32((splitmix64_f32(&mut rng) - 0.5) * 0.4).to_bits());
+                }
+                Some(Dsv41EngramWeights {
+                    layer_hash_index: hash_idx,
+                    table: Dsv41EngramTable::InMemory {
+                        data,
+                        num_rows,
+                        head_dim: layout.head_dim,
+                    },
+                    wkv: synth_bf16(&mut rng, (hc + 1) * d, n_hash_cols * layout.head_dim, 0.15),
+                    q_weight: synth_f32_near_one(&mut rng, hc * d),
+                    k_weight: synth_f32_near_one(&mut rng, hc * d),
+                })
+            });
+
+            let mut attn = synth_attention(&mut rng, d, nh, hd, qr, or, og);
+            if cfg.is_kv_source(l) {
+                let ratio = cfg.compress_ratio(l);
+                attn.compressor = Some(Dsv41CompressorWeights {
+                    compress_ratio: ratio,
+                    norm: synth_f32_near_one(&mut rng, hd),
+                    wkv: if ratio > 1 {
+                        synth_fp32(&mut rng, hd, d, 0.15)
+                    } else {
+                        synth_bf16(&mut rng, hd, d, 0.15)
+                    },
+                    wgate: (ratio > 1).then(|| synth_fp32(&mut rng, hd, d, 0.15)),
+                });
+            }
+            if cfg.is_index_source(l) {
+                let owns_k = cfg.is_kv_source(l);
+                attn.indexer = Some(Dsv41IndexerWeights {
+                    owns_k,
+                    wq_b: synth_bf16(&mut rng, cfg.index_n_heads * cfg.index_head_dim, qr, 0.15),
+                    weights_proj: synth_bf16(&mut rng, cfg.index_n_heads, d, 0.15),
+                    wk: owns_k.then(|| synth_bf16(&mut rng, cfg.index_head_dim, hd, 0.15)),
+                    k_norm: owns_k.then(|| synth_f32_near_one(&mut rng, cfg.index_head_dim)),
+                });
+            }
+
+            let (n_exp, _) = cfg.moe_counts_for_layer(l);
+            layers.push(Dsv41LayerWeights {
+                layer_id: l,
+                engram,
+                attn_norm: synth_f32_near_one(&mut rng, d),
+                attn,
+                ffn_norm: synth_f32_near_one(&mut rng, d),
+                ffn: synth_moe(&mut rng, n_exp, d, mi),
+                hc_attn: synth_hc(&mut rng, mix_hc, hc * d),
+                hc_ffn: synth_hc(&mut rng, mix_hc, hc * d),
+            });
+        }
+
+        let norm = Some(synth_f32_near_one(&mut rng, d));
+        let head = Some(synth_fp32(&mut rng, cfg.vocab_size, d, 0.25));
+
+        let mut mtp = Vec::new();
+        if cfg.dspark_block_size > 0 && cfg.num_nextn_predict_layers > 0 {
+            let n_mtp = cfg.num_nextn_predict_layers;
+            for m in 0..n_mtp {
+                let (n_exp, _) = cfg.moe_counts_for_layer(cfg.num_hidden_layers + m);
+                mtp.push(Dsv41MtpLayerWeights {
+                    mtp_idx: m,
+                    main_proj: (m == 0).then(|| {
+                        synth_bf16(&mut rng, d, cfg.dspark_target_layer_ids.len() * d, 0.15)
+                    }),
+                    main_norm: (m == 0).then(|| synth_f32_near_one(&mut rng, d)),
+                    attn_norm: synth_f32_near_one(&mut rng, d),
+                    attn: synth_attention(&mut rng, d, nh, hd, qr, or, og),
+                    ffn_norm: synth_f32_near_one(&mut rng, d),
+                    ffn: synth_moe(&mut rng, n_exp, d, mi),
+                    hc_attn: synth_hc(&mut rng, mix_hc, hc * d),
+                    hc_ffn: synth_hc(&mut rng, mix_hc, hc * d),
+                    final_norm: (m + 1 == n_mtp).then(|| synth_f32_near_one(&mut rng, d)),
+                    markov_head: (m + 1 == n_mtp).then(|| Dsv41MarkovHeadWeights {
+                        embed: synth_bf16(&mut rng, cfg.vocab_size, cfg.dspark_markov_rank, 0.2),
+                        head: synth_fp32(&mut rng, cfg.vocab_size, cfg.dspark_markov_rank, 0.2),
+                    }),
+                    confidence_head: (m + 1 == n_mtp).then(|| Dsv41ConfidenceHeadWeights {
+                        proj: synth_f32(&mut rng, d + cfg.dspark_markov_rank, 0.15),
+                    }),
+                });
+            }
+        }
+
+        let engram_token_map = engram_layout.map(|_| {
+            let map: Vec<i32> = (0..cfg.vocab_size)
+                .map(|i| i32::try_from(i).expect("vocab fits i32"))
+                .collect();
+            (map, cfg.engram_compressed_vocab_size.max(cfg.vocab_size))
+        });
+
+        Self {
+            config: cfg.clone(),
+            stage_start: 0,
+            stage_end: cfg.num_hidden_layers,
+            embed,
+            layers,
+            norm,
+            head,
+            mtp,
+            engram_token_map,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared Synthetic Weight Helpers (Reused by dfly2.rs)
+// ---------------------------------------------------------------------------
+
+pub(crate) fn synth_f32(rng: &mut u64, len: usize, scale: f32) -> Vec<f32> {
+    (0..len)
+        .map(|_| (splitmix64_f32(rng) * 2.0 - 1.0) * scale)
+        .collect()
+}
+
+pub(crate) fn synth_f32_near_one(rng: &mut u64, len: usize) -> Vec<f32> {
+    (0..len).map(|_| 0.8 + splitmix64_f32(rng) * 0.4).collect()
+}
+
+pub(crate) fn synth_bf16(
+    rng: &mut u64,
+    out_dim: usize,
+    in_dim: usize,
+    scale: f32,
+) -> Dsv41LinearWeight {
+    let s = scale / (in_dim as f32).sqrt().max(1.0);
+    let data: Vec<u16> = (0..out_dim * in_dim)
+        .map(|_| bf16::from_f32((splitmix64_f32(rng) * 2.0 - 1.0) * s).to_bits())
+        .collect();
+    Dsv41LinearWeight::Bf16 {
+        data,
+        out_dim,
+        in_dim,
+    }
+}
+
+pub(crate) fn synth_fp32(
+    rng: &mut u64,
+    out_dim: usize,
+    in_dim: usize,
+    scale: f32,
+) -> Dsv41LinearWeight {
+    let s = scale / (in_dim as f32).sqrt().max(1.0);
+    let data = synth_f32(rng, out_dim * in_dim, s);
+    Dsv41LinearWeight::Fp32 {
+        data,
+        out_dim,
+        in_dim,
+    }
+}
+
+pub(crate) fn synth_hc(rng: &mut u64, mix_hc: usize, hc_dim: usize) -> Dsv41HcWeights {
+    Dsv41HcWeights {
+        fn_w: synth_f32(rng, mix_hc * hc_dim, 0.25 / (hc_dim as f32).sqrt()),
+        base: synth_f32(rng, mix_hc, 0.2),
+        scale: [0.3, 0.3, 0.3],
+    }
+}
+
+pub(crate) fn synth_attention(
+    rng: &mut u64,
+    d: usize,
+    nh: usize,
+    hd: usize,
+    qr: usize,
+    or: usize,
+    og: usize,
+) -> Dsv41AttentionWeights {
+    Dsv41AttentionWeights {
+        attn_sink: synth_f32(rng, nh, 0.5),
+        wq_a: synth_bf16(rng, qr, d, 0.3),
+        q_norm: synth_f32_near_one(rng, qr),
+        wq_b: synth_bf16(rng, nh * hd, qr, 0.3),
+        wkv: synth_bf16(rng, hd, d, 0.3),
+        kv_norm: synth_f32_near_one(rng, hd),
+        wo_a: synth_bf16(rng, og * or, (nh * hd) / og, 0.3),
+        wo_b: synth_bf16(rng, d, og * or, 0.3),
+        compressor: None,
+        indexer: None,
+    }
+}
+
+pub(crate) fn synth_moe(rng: &mut u64, n_exp: usize, d: usize, mi: usize) -> Dsv41MoeWeights {
+    let make_exp = |rng: &mut u64, out_dim: usize, in_dim: usize| {
+        let s = 0.3 / (in_dim as f32).sqrt().max(1.0);
+        let data: Vec<u16> = (0..n_exp * out_dim * in_dim)
+            .map(|_| bf16::from_f32((splitmix64_f32(rng) * 2.0 - 1.0) * s).to_bits())
+            .collect();
+        Dsv41ExpertWeight::Bf16 {
+            data,
+            num_experts: n_exp,
+            out_dim,
+            in_dim,
+        }
+    };
+    Dsv41MoeWeights {
+        gate_weight: synth_fp32(rng, n_exp, d, 0.4),
+        gate_bias: synth_f32(rng, n_exp, 0.1),
+        gate_bias_vl: None,
+        experts_w1: make_exp(rng, mi, d),
+        experts_w2: make_exp(rng, d, mi),
+        experts_w3: make_exp(rng, mi, d),
+        shared_w1: synth_bf16(rng, mi, d, 0.25),
+        shared_w2: synth_bf16(rng, d, mi, 0.25),
+        shared_w3: synth_bf16(rng, mi, d, 0.25),
+    }
+}

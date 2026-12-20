@@ -378,6 +378,11 @@ pub enum MoeActivation {
         /// Softcap applied to up projection.
         up_softcap: f32,
     },
+    /// Clipped SwiGLU (`silu(min(gate, limit)) * clamp(up, -limit, limit)`, DeepSeek-V4.1).
+    ClippedSwiGlu {
+        /// Clamp threshold applied symmetrically to up-proj and above to gate-proj.
+        limit: f32,
+    },
 }
 
 /// Router scoring and top-k selection policy for a Mixture-of-Experts sublayer.
@@ -395,6 +400,8 @@ pub enum RouterKind {
         /// Number of groups selected per token (`topk_group`; `1` = ungrouped).
         topk_group: usize,
     },
+    /// `sqrt(softplus(logits))` scoring with learned bias (`noaux_tc`, DeepSeek-V4.1).
+    SqrtSoftplusBias,
 }
 
 /// Feed-forward operator inside a decoder layer.
@@ -454,6 +461,14 @@ pub struct LayerSpec {
     pub post_ffn_norm: Option<NormSpec>,
     /// Feed-forward operator (`None` for mixer-only hybrid blocks such as Mistral 5).
     pub ffn: Option<FfnSpec>,
+    /// Optional KV-cache owner layer index (`Some(src)` when this layer consumes/shares `src`'s
+    /// compressed KV cache; `None` for self-contained layers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv_source_layer: Option<usize>,
+    /// Optional sparse-attention candidate-block source layer index (`Some(src)` when this layer
+    /// restricts its indexer search to candidate blocks selected by `src`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_source_layer: Option<usize>,
 }
 
 /// Token embedding stage configuration.
@@ -463,8 +478,12 @@ pub struct EmbedSpec {
     pub norm: Option<NormSpec>,
     /// Optional scalar multiplier applied to embeddings (e.g. Gemma `sqrt(hidden_size)`).
     pub scale: Option<f32>,
-    /// Zero-indexed decoder layers that inject a per-layer n-gram embedding (Qwen 4 PLE).
+    /// Zero-indexed decoder layers that inject a per-layer n-gram embedding (Qwen 4 PLE, DeepSeek-V4.1 Engram).
     pub per_layer_embed_layers: Vec<usize>,
+    /// Optional per-layer sparse lookup table byte sizes aligned with `per_layer_embed_layers`
+    /// (e.g., disk-offloadable MXFP4 Engram tables).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub per_layer_table_bytes: Vec<u64>,
 }
 
 /// Language-modeling output head configuration.
@@ -512,10 +531,43 @@ pub enum SpeculatorSpec {
         /// Whether MTP layers use MoE FFNs.
         is_moe: bool,
     },
-    /// Bundled DSpark speculative drafter (Inkling 2 Mini).
+    /// Bundled DSpark speculative drafter (Inkling 2 Mini, DeepSeek-V4.1 `mtp.*`).
     DSpark {
-        /// Number of DSpark draft layers.
+        /// Draft block length (`dspark_block_size`, e.g. `5`; `0` when unspecified).
+        #[serde(default)]
+        block_size: usize,
+        /// Number of DSpark draft layers (`num_nextn_predict_layers`, e.g. `3`).
         num_layers: usize,
+        /// Low-rank Markov head embedding/projection rank (`dspark_markov_rank`, e.g. `256`).
+        #[serde(default)]
+        markov_rank: usize,
+        /// Backbone layer indices tapped as DSpark context (`dspark_target_layer_ids`).
+        #[serde(default)]
+        target_layer_ids: Vec<usize>,
+        /// Number of routed experts inside each DSpark layer (`dspark_n_routed_experts`).
+        #[serde(default)]
+        n_routed_experts: usize,
+        /// Active routed experts per token inside each DSpark layer (`dspark_num_experts_per_tok`).
+        #[serde(default)]
+        num_experts_per_tok: usize,
+        /// Noise token id placed in draft slots `1..block_size` (`dspark_noise_token_id`).
+        #[serde(default)]
+        noise_token_id: u32,
+    },
+    /// External parallel block drafter sharing target sparse KV & indexer layers (DFly-2 for DeepSeek-V4.1).
+    DFly2 {
+        /// Draft block length (`dfly_config.block_size`, e.g. `6`).
+        block_size: usize,
+        /// Number of draft transformer layers (`num_nextn_predict_layers`, e.g. `3`).
+        num_layers: usize,
+        /// Target backbone KV source layers tapped by DFly-2 (`target_kv_layers`).
+        target_kv_layers: Vec<usize>,
+        /// Target backbone indexer layers tapped by DFly-2 (`target_index_layers`).
+        target_index_layers: Vec<usize>,
+        /// Sparse indexer top-k budget (`dfly_config.index_topk`, e.g. `512`).
+        index_topk: usize,
+        /// Mask token id placed in draft slots (`dfly_config.mask_token_id`, e.g. `128799`).
+        mask_token_id: u32,
     },
 }
 
@@ -585,6 +637,8 @@ impl DecoderArchSpec {
                 ffn: Some(FfnSpec::DenseSwiGlu {
                     intermediate_size: cfg.intermediate_size,
                 }),
+                kv_source_layer: None,
+                candidate_source_layer: None,
             })
             .collect();
 
@@ -599,6 +653,7 @@ impl DecoderArchSpec {
                 norm: Some(NormSpec::weightless(cfg.rms_norm_eps)),
                 scale: None,
                 per_layer_embed_layers: Vec::new(),
+                per_layer_table_bytes: Vec::new(),
             },
             layers,
             final_norm: NormSpec::standard(cfg.rms_norm_eps),
@@ -726,6 +781,8 @@ impl DecoderArchSpec {
                 pre_ffn_norm: ffn.as_ref().map(|_| NormSpec::standard(cfg.norm_eps)),
                 post_ffn_norm: None,
                 ffn,
+                kv_source_layer: None,
+                candidate_source_layer: None,
             });
         }
 
@@ -814,6 +871,8 @@ impl DecoderArchSpec {
                         route_scale: 1.0,
                         norm_topk_prob: cfg.norm_topk_prob,
                     }),
+                    kv_source_layer: None,
+                    candidate_source_layer: None,
                 }
             })
             .collect();
@@ -845,6 +904,7 @@ impl DecoderArchSpec {
                 norm: None,
                 scale: None,
                 per_layer_embed_layers: ple_layers,
+                per_layer_table_bytes: Vec::new(),
             },
             layers,
             final_norm: NormSpec::one_plus_w(cfg.rms_norm_eps),
@@ -909,6 +969,8 @@ impl DecoderArchSpec {
                         route_scale: tc.route_scale,
                         norm_topk_prob: true,
                     }),
+                    kv_source_layer: None,
+                    candidate_source_layer: None,
                 }
             })
             .collect();
@@ -929,7 +991,15 @@ impl DecoderArchSpec {
                 logit_softcap: (tc.final_logit_softcapping > 0.0)
                     .then_some(tc.final_logit_softcapping),
             },
-            speculator: SpeculatorSpec::DSpark { num_layers: 1 },
+            speculator: SpeculatorSpec::DSpark {
+                block_size: 0,
+                num_layers: 1,
+                markov_rank: 0,
+                target_layer_ids: Vec::new(),
+                n_routed_experts: 0,
+                num_experts_per_tok: 0,
+                noise_token_id: 0,
+            },
         }
     }
 
@@ -1006,6 +1076,8 @@ impl DecoderArchSpec {
                 pre_ffn_norm: Some(norm),
                 post_ffn_norm: is_gemma.then_some(norm),
                 ffn: Some(ffn.clone()),
+                kv_source_layer: None,
+                candidate_source_layer: None,
             })
             .collect();
 
@@ -1026,6 +1098,7 @@ impl DecoderArchSpec {
                 norm: None,
                 scale: is_gemma.then_some((cfg.hidden_size as f32).sqrt()),
                 per_layer_embed_layers: Vec::new(),
+                per_layer_table_bytes: Vec::new(),
             },
             layers,
             final_norm: norm,
@@ -1161,6 +1234,16 @@ impl DecoderArchSpec {
             || archs.iter().any(|a| a.starts_with("nemotronh"))
         {
             return Self::from_nemotron_h_json(inner, &root);
+        }
+
+        if raw_model_type == "deepseek_v41"
+            || raw_model_type == "deepseek_v41_text"
+            || top_model_type == "deepseek_v41"
+            || archs
+                .iter()
+                .any(|a| a.starts_with("deepseekv41") || a.starts_with("dflydeepseekv41"))
+        {
+            return Self::from_deepseek_v41_json(inner, &root);
         }
 
         // 2. Standard Hugging Face decoder families
@@ -1412,6 +1495,8 @@ impl DecoderArchSpec {
                 pre_ffn_norm: Some(norm),
                 post_ffn_norm: is_gemma.then_some(norm),
                 ffn: Some(ffn),
+                kv_source_layer: None,
+                candidate_source_layer: None,
             });
         }
 
@@ -1432,6 +1517,7 @@ impl DecoderArchSpec {
                 norm: None,
                 scale: is_gemma.then_some((hidden as f32).sqrt()),
                 per_layer_embed_layers: Vec::new(),
+                per_layer_table_bytes: Vec::new(),
             },
             layers,
             final_norm: norm,
@@ -1558,6 +1644,8 @@ impl DecoderArchSpec {
                     pre_ffn_norm: None,
                     post_ffn_norm: None,
                     ffn: None,
+                    kv_source_layer: None,
+                    candidate_source_layer: None,
                 },
                 '*' => LayerSpec {
                     pre_mixer_norm: Some(norm),
@@ -1575,6 +1663,8 @@ impl DecoderArchSpec {
                     pre_ffn_norm: None,
                     post_ffn_norm: None,
                     ffn: None,
+                    kv_source_layer: None,
+                    candidate_source_layer: None,
                 },
                 'E' => {
                     let ne = num_experts.ok_or_else(|| {
@@ -1612,6 +1702,8 @@ impl DecoderArchSpec {
                             route_scale,
                             norm_topk_prob,
                         }),
+                        kv_source_layer: None,
+                        candidate_source_layer: None,
                     }
                 }
                 '-' => LayerSpec {
@@ -1624,6 +1716,8 @@ impl DecoderArchSpec {
                         intermediate_size: dense_inter,
                         tanh_clamp: None,
                     }),
+                    kv_source_layer: None,
+                    candidate_source_layer: None,
                 },
                 other => {
                     bail!(
@@ -1650,6 +1744,254 @@ impl DecoderArchSpec {
                 logit_softcap: None,
             },
             speculator: SpeculatorSpec::None,
+        };
+        spec.validate()?;
+        Ok(spec)
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "parses DeepSeek-V4.1 (SWA + DSA compressed KV + 4-stream mHC + Engram + ClippedSwiGLU MoE + DSpark/DFly-2)"
+    )]
+    fn from_deepseek_v41_json(inner: &Value, root: &Value) -> Result<Self> {
+        let hidden = json_req_usize(inner, root, &["hidden_size"])?;
+        let num_layers = json_req_usize(inner, root, &["num_hidden_layers"])?;
+        let vocab = json_req_usize(inner, root, &["vocab_size"])?;
+        let max_pos = json_opt_usize(
+            inner,
+            root,
+            &["max_position_embeddings", "model_max_length"],
+        )
+        .unwrap_or(1_048_576);
+        let residual_streams = json_opt_usize(inner, root, &["hc_mult"]).unwrap_or(4);
+        let rms_eps = json_opt_f32(inner, root, &["rms_norm_eps"]).unwrap_or(1e-20);
+        let tied_embeddings = json_opt_bool(inner, root, &["tie_word_embeddings"]).unwrap_or(false);
+        let norm = NormSpec::standard(rms_eps);
+
+        let n_q = json_req_usize(inner, root, &["num_attention_heads"])?;
+        let n_kv = json_opt_usize(inner, root, &["num_key_value_heads"]).unwrap_or(1);
+        let head_dim = json_opt_usize(inner, root, &["head_dim"]).unwrap_or(512);
+        let qk_rope_head_dim = json_opt_usize(inner, root, &["qk_rope_head_dim"]).unwrap_or(64);
+        let partial_rotary_factor = (qk_rope_head_dim as f64) / (head_dim.max(1) as f64);
+        let sliding_window = json_opt_usize(inner, root, &["sliding_window"]).unwrap_or(128);
+        let rope_theta = json_opt_f64(inner, root, &["rope_theta"]).unwrap_or(10_000.0);
+        let compress_rope_theta =
+            json_opt_f64(inner, root, &["compress_rope_theta"]).unwrap_or(160_000.0);
+        let index_n_heads = json_opt_usize(inner, root, &["index_n_heads"]).unwrap_or(32);
+        let index_head_dim = json_opt_usize(inner, root, &["index_head_dim"]).unwrap_or(128);
+        let index_topk = json_opt_usize(inner, root, &["index_topk"]).unwrap_or(512);
+
+        let compress_ratios = json_opt_usize_vec(inner, root, &["compress_ratios"]);
+        let kv_source_layer_ids = json_opt_usize_vec(inner, root, &["kv_source_layer_ids"]);
+        let index_source_layers = json_opt_usize_vec(inner, root, &["index_source_layer_ids"]);
+        let candidate_source_layer_id = json_lookup(inner, root, &["candidate_source_layer_id"])
+            .and_then(Value::as_i64)
+            .and_then(|v| (v >= 0).then(|| usize::try_from(v).ok()).flatten());
+        let engram_layer_ids = json_opt_usize_vec(inner, root, &["engram_layer_ids"]);
+        let engram_head_dim = json_opt_usize(inner, root, &["engram_head_dim"]).unwrap_or(256);
+        let engram_row_bytes = ((engram_head_dim / 2) + engram_head_dim.div_ceil(32)) as u64;
+        let engram_num_embeddings: Vec<u64> = json_lookup(inner, root, &["engram_num_embeddings"])
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(Value::as_u64).collect())
+            .unwrap_or_default();
+        let engram_table_bytes: Vec<u64> = if !engram_num_embeddings.is_empty() {
+            engram_num_embeddings
+                .iter()
+                .map(|&rows| rows.saturating_mul(engram_row_bytes))
+                .collect()
+        } else if !engram_layer_ids.is_empty() {
+            let eng_vocab = json_lookup(inner, root, &["engram_vocab_size"])
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let eng_n_heads = json_opt_usize(inner, root, &["engram_n_heads"]).unwrap_or(8) as u64;
+            let eng_max_ngram =
+                json_opt_usize(inner, root, &["engram_max_ngram_size"]).unwrap_or(4) as u64;
+            let est_rows = eng_vocab
+                .saturating_mul(eng_n_heads)
+                .saturating_mul(eng_max_ngram.saturating_sub(1));
+            vec![est_rows.saturating_mul(engram_row_bytes); engram_layer_ids.len()]
+        } else {
+            Vec::new()
+        };
+
+        let num_experts =
+            json_opt_usize(inner, root, &["n_routed_experts", "num_experts"]).unwrap_or(384);
+        let top_k = json_opt_usize(inner, root, &["num_experts_per_tok"]).unwrap_or(6);
+        let moe_inter = json_opt_usize(inner, root, &["moe_intermediate_size"]).unwrap_or(2304);
+        let shared_experts = json_opt_usize(inner, root, &["n_shared_experts"]).unwrap_or(1);
+        let shared_inter = if shared_experts > 0 {
+            json_opt_usize(inner, root, &["shared_expert_intermediate_size"])
+                .unwrap_or(moe_inter * shared_experts)
+        } else {
+            0
+        };
+        let swiglu_limit = json_opt_f32(inner, root, &["swiglu_limit"]).unwrap_or(10.0);
+        let activation = if swiglu_limit > 0.0 {
+            MoeActivation::ClippedSwiGlu {
+                limit: swiglu_limit,
+            }
+        } else {
+            MoeActivation::SwiGlu
+        };
+        let scoring_func = json_lookup(inner, root, &["scoring_func"])
+            .and_then(Value::as_str)
+            .unwrap_or("sqrtsoftplus");
+        let n_group = json_opt_usize(inner, root, &["n_group"]).unwrap_or(1);
+        let topk_group = json_opt_usize(inner, root, &["topk_group"]).unwrap_or(1);
+        let router = if scoring_func.eq_ignore_ascii_case("sqrtsoftplus") {
+            RouterKind::SqrtSoftplusBias
+        } else if scoring_func.eq_ignore_ascii_case("sigmoid") {
+            RouterKind::SigmoidBias {
+                n_group,
+                topk_group,
+            }
+        } else {
+            RouterKind::Softmax
+        };
+        let route_scale = json_opt_f32(inner, root, &["routed_scaling_factor"]).unwrap_or(1.5);
+        let norm_topk_prob = json_opt_bool(inner, root, &["norm_topk_prob"]).unwrap_or(true);
+
+        let mut layers = Vec::with_capacity(num_layers);
+        for l in 0..num_layers {
+            let compress_ratio = compress_ratios.get(l).copied().unwrap_or(0);
+            let mixer = if compress_ratio > 0 {
+                MixerSpec::SparseAttn {
+                    kind: SparseAttnKind::Dsa,
+                    n_q,
+                    n_kv,
+                    head_dim,
+                    pos_enc: PosEncSpec::Rope {
+                        theta: compress_rope_theta,
+                        partial_rotary_factor,
+                    },
+                    qk_norm: QkNormSpec::None,
+                    output_gate: false,
+                    kv_enc: KvCacheEncSpec::Nvfp4,
+                    top_k: index_topk,
+                    indexer_heads: index_n_heads,
+                    indexer_head_dim: index_head_dim,
+                    has_indexer: index_source_layers.contains(&l),
+                }
+            } else {
+                MixerSpec::GqaAttn {
+                    n_q,
+                    n_kv,
+                    head_dim,
+                    window: Some(sliding_window),
+                    pos_enc: PosEncSpec::Rope {
+                        theta: rope_theta,
+                        partial_rotary_factor,
+                    },
+                    qk_norm: QkNormSpec::None,
+                    output_gate: false,
+                    kv_enc: KvCacheEncSpec::Fp8E4m3,
+                }
+            };
+            let kv_source_layer = if compress_ratio > 0 {
+                kv_source_layer_ids
+                    .iter()
+                    .copied()
+                    .filter(|&s| s <= l)
+                    .max()
+                    .filter(|&s| s < l)
+            } else {
+                None
+            };
+            let candidate_source_layer = if compress_ratio > 0 {
+                candidate_source_layer_id.filter(|&src| src < l)
+            } else {
+                None
+            };
+            layers.push(LayerSpec {
+                pre_mixer_norm: Some(norm),
+                post_mixer_norm: None,
+                mixer,
+                pre_ffn_norm: Some(norm),
+                post_ffn_norm: None,
+                ffn: Some(FfnSpec::Moe {
+                    num_experts,
+                    top_k,
+                    expert_intermediate_size: moe_inter,
+                    shared_experts,
+                    shared_intermediate_size: shared_inter,
+                    latent_dim: None,
+                    activation,
+                    router,
+                    route_scale,
+                    norm_topk_prob,
+                }),
+                kv_source_layer,
+                candidate_source_layer,
+            });
+        }
+
+        let num_mtp = json_opt_usize(inner, root, &["num_nextn_predict_layers"]).unwrap_or(0);
+        let speculator = if let Some(dfly) = root.get("dfly_config").filter(|v| v.is_object()) {
+            let block_size = json_opt_usize(dfly, root, &["block_size"]).unwrap_or(6);
+            let target_kv_layers = json_opt_usize_vec(dfly, root, &["target_kv_layers"]);
+            let target_index_layers = json_opt_usize_vec(dfly, root, &["target_index_layers"]);
+            let dfly_layers = json_opt_usize(dfly, root, &["num_hidden_layers"])
+                .or((num_mtp > 0).then_some(num_mtp))
+                .unwrap_or_else(|| target_kv_layers.len().max(1));
+            let dfly_topk = json_opt_usize(dfly, root, &["index_topk"]).unwrap_or(index_topk);
+            let mask_token_id =
+                u32::try_from(json_opt_usize(dfly, root, &["mask_token_id"]).unwrap_or(128_799))
+                    .unwrap_or(128_799);
+            SpeculatorSpec::DFly2 {
+                block_size,
+                num_layers: dfly_layers,
+                target_kv_layers,
+                target_index_layers,
+                index_topk: dfly_topk,
+                mask_token_id,
+            }
+        } else if let Some(block_size) =
+            json_opt_usize(inner, root, &["dspark_block_size"]).filter(|&b| b > 0)
+        {
+            let target_layer_ids = json_opt_usize_vec(inner, root, &["dspark_target_layer_ids"]);
+            let markov_rank = json_opt_usize(inner, root, &["dspark_markov_rank"]).unwrap_or(256);
+            let dspark_experts =
+                json_opt_usize(inner, root, &["dspark_n_routed_experts"]).unwrap_or(num_experts);
+            let dspark_topk =
+                json_opt_usize(inner, root, &["dspark_num_experts_per_tok"]).unwrap_or(top_k);
+            let noise_token_id = u32::try_from(
+                json_opt_usize(inner, root, &["dspark_noise_token_id"]).unwrap_or(128_799),
+            )
+            .unwrap_or(128_799);
+            SpeculatorSpec::DSpark {
+                block_size,
+                num_layers: num_mtp.max(1),
+                markov_rank,
+                target_layer_ids,
+                n_routed_experts: dspark_experts,
+                num_experts_per_tok: dspark_topk,
+                noise_token_id,
+            }
+        } else {
+            SpeculatorSpec::None
+        };
+
+        let spec = Self {
+            arch_name: "deepseek_v41".to_owned(),
+            hidden,
+            vocab,
+            max_position_embeddings: max_pos,
+            residual_streams,
+            loop_config: None,
+            embed: EmbedSpec {
+                norm: None,
+                scale: None,
+                per_layer_embed_layers: engram_layer_ids,
+                per_layer_table_bytes: engram_table_bytes,
+            },
+            layers,
+            final_norm: norm,
+            lm_head: LmHeadSpec {
+                tied_embeddings,
+                output_multiplier: 1.0,
+                logit_softcap: None,
+            },
+            speculator,
         };
         spec.validate()?;
         Ok(spec)
@@ -2165,6 +2507,18 @@ fn json_opt_bool(inner: &Value, root: &Value, keys: &[&str]) -> Option<bool> {
     json_lookup(inner, root, keys).and_then(Value::as_bool)
 }
 
+fn json_opt_usize_vec(inner: &Value, root: &Value, keys: &[&str]) -> Vec<usize> {
+    json_lookup(inner, root, keys)
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_u64)
+                .filter_map(|v| usize::try_from(v).ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Declarative checkpoint tensor-name templates for loading weights across Hugging Face and
 /// flagship Siphon architectures without per-model boilerplate.
 ///
@@ -2220,6 +2574,15 @@ pub struct WeightNameScheme {
     /// Optional per-layer Mamba-2 mixer prefix template.
     #[serde(default)]
     pub mamba_mixer: Option<String>,
+    /// Optional per-layer Hyper-Connections prefix template (`{prefix}layers.{layer}`).
+    #[serde(default)]
+    pub hc_prefix: Option<String>,
+    /// Optional per-layer Engram module prefix template (`{prefix}layers.{layer}.engram`).
+    #[serde(default)]
+    pub engram: Option<String>,
+    /// Optional bundled MTP / DSpark layer prefix template (`{prefix}mtp.{layer}`).
+    #[serde(default)]
+    pub mtp: Option<String>,
 }
 
 impl WeightNameScheme {
@@ -2249,6 +2612,9 @@ impl WeightNameScheme {
             experts: None,
             shared_experts: None,
             mamba_mixer: None,
+            hc_prefix: None,
+            engram: None,
+            mtp: None,
         }
     }
 
@@ -2293,6 +2659,41 @@ impl WeightNameScheme {
             experts: Some("layers.{layer}.feed_forward.experts.{expert}".to_owned()),
             shared_experts: Some("layers.{layer}.feed_forward.shared_experts".to_owned()),
             mamba_mixer: None,
+            hc_prefix: None,
+            engram: None,
+            mtp: None,
+        }
+    }
+
+    /// DeepSeek-V4.1 (`deepseek_v41` / `DeepseekV41ForCausalLM`) naming convention.
+    #[must_use]
+    pub fn deepseek_v41() -> Self {
+        Self {
+            prefix: String::new(),
+            embed: "{prefix}embed".to_owned(),
+            final_norm: "{prefix}norm.weight".to_owned(),
+            lm_head: "{prefix}head".to_owned(),
+            input_norm: "{prefix}layers.{layer}.attn_norm.weight".to_owned(),
+            post_attn_norm: "{prefix}layers.{layer}.ffn_norm.weight".to_owned(),
+            pre_ffn_norm: Some("{prefix}layers.{layer}.ffn_norm.weight".to_owned()),
+            post_ffn_norm: None,
+            q_proj: "{prefix}layers.{layer}.attn.wq_a".to_owned(),
+            k_proj: "{prefix}layers.{layer}.attn.wkv".to_owned(),
+            v_proj: "{prefix}layers.{layer}.attn.wkv".to_owned(),
+            o_proj: "{prefix}layers.{layer}.attn.wo_b".to_owned(),
+            attn_gate_proj: None,
+            q_norm: Some("{prefix}layers.{layer}.attn.q_norm.weight".to_owned()),
+            k_norm: Some("{prefix}layers.{layer}.attn.kv_norm.weight".to_owned()),
+            gate_proj: "{prefix}layers.{layer}.ffn.w1".to_owned(),
+            up_proj: "{prefix}layers.{layer}.ffn.w3".to_owned(),
+            down_proj: "{prefix}layers.{layer}.ffn.w2".to_owned(),
+            router: Some("{prefix}layers.{layer}.ffn.gate".to_owned()),
+            experts: Some("{prefix}layers.{layer}.ffn.experts.{expert}".to_owned()),
+            shared_experts: Some("{prefix}layers.{layer}.ffn.shared_experts".to_owned()),
+            mamba_mixer: None,
+            hc_prefix: Some("{prefix}layers.{layer}".to_owned()),
+            engram: Some("{prefix}layers.{layer}.engram".to_owned()),
+            mtp: Some("{prefix}mtp.{layer}".to_owned()),
         }
     }
 
@@ -2322,6 +2723,9 @@ impl WeightNameScheme {
             experts: Some("{prefix}layers.{layer}.mixer.experts.{expert}".to_owned()),
             shared_experts: Some("{prefix}layers.{layer}.mixer.shared_experts".to_owned()),
             mamba_mixer: Some("{prefix}layers.{layer}.mixer".to_owned()),
+            hc_prefix: None,
+            engram: None,
+            mtp: None,
         }
     }
 
@@ -2388,6 +2792,7 @@ impl WeightNameScheme {
                 experts: Some("{prefix}layers.{layer}.mlp.experts.{expert}".to_owned()),
                 ..Self::huggingface_standard()
             },
+            "deepseek_v41" | "deepseek_v41_text" => Self::deepseek_v41(),
             _ => Self::huggingface_standard(),
         };
 
@@ -2645,6 +3050,68 @@ impl WeightNameScheme {
     #[must_use]
     pub fn mamba_d_name(&self, layer: usize) -> Option<String> {
         self.mamba_mixer_prefix(layer).map(|m| format!("{m}.D"))
+    }
+
+    /// Resolved optional per-layer Hyper-Connections prefix (e.g. `layers.0`).
+    #[must_use]
+    pub fn hc_layer_prefix(&self, layer: usize) -> Option<String> {
+        self.hc_prefix
+            .as_deref()
+            .map(|t| self.resolve_layer(t, layer))
+    }
+
+    /// Resolved optional per-layer `hc_attn_base` tensor name.
+    #[must_use]
+    pub fn hc_attn_base_name(&self, layer: usize) -> Option<String> {
+        self.hc_layer_prefix(layer)
+            .map(|p| format!("{p}.hc_attn_base"))
+    }
+
+    /// Resolved optional per-layer `hc_attn_fn` tensor name.
+    #[must_use]
+    pub fn hc_attn_fn_name(&self, layer: usize) -> Option<String> {
+        self.hc_layer_prefix(layer)
+            .map(|p| format!("{p}.hc_attn_fn"))
+    }
+
+    /// Resolved optional per-layer `hc_attn_scale` tensor name.
+    #[must_use]
+    pub fn hc_attn_scale_name(&self, layer: usize) -> Option<String> {
+        self.hc_layer_prefix(layer)
+            .map(|p| format!("{p}.hc_attn_scale"))
+    }
+
+    /// Resolved optional per-layer `hc_ffn_base` tensor name.
+    #[must_use]
+    pub fn hc_ffn_base_name(&self, layer: usize) -> Option<String> {
+        self.hc_layer_prefix(layer)
+            .map(|p| format!("{p}.hc_ffn_base"))
+    }
+
+    /// Resolved optional per-layer `hc_ffn_fn` tensor name.
+    #[must_use]
+    pub fn hc_ffn_fn_name(&self, layer: usize) -> Option<String> {
+        self.hc_layer_prefix(layer)
+            .map(|p| format!("{p}.hc_ffn_fn"))
+    }
+
+    /// Resolved optional per-layer `hc_ffn_scale` tensor name.
+    #[must_use]
+    pub fn hc_ffn_scale_name(&self, layer: usize) -> Option<String> {
+        self.hc_layer_prefix(layer)
+            .map(|p| format!("{p}.hc_ffn_scale"))
+    }
+
+    /// Resolved optional per-layer Engram module prefix (e.g. `layers.1.engram`).
+    #[must_use]
+    pub fn engram_prefix(&self, layer: usize) -> Option<String> {
+        self.engram.as_deref().map(|t| self.resolve_layer(t, layer))
+    }
+
+    /// Resolved optional bundled MTP / DSpark layer prefix (e.g. `mtp.0`).
+    #[must_use]
+    pub fn mtp_prefix(&self, layer: usize) -> Option<String> {
+        self.mtp.as_deref().map(|t| self.resolve_layer(t, layer))
     }
 }
 
@@ -2937,7 +3404,18 @@ mod tests {
         assert_eq!(spec.layer_visits(), 12);
         assert_eq!(spec.final_norm.kind, NormKind::Standard);
         assert_eq!(spec.lm_head.logit_softcap, Some(30.0));
-        assert_eq!(spec.speculator, SpeculatorSpec::DSpark { num_layers: 1 });
+        assert_eq!(
+            spec.speculator,
+            SpeculatorSpec::DSpark {
+                block_size: 0,
+                num_layers: 1,
+                markov_rank: 0,
+                target_layer_ids: Vec::new(),
+                n_routed_experts: 0,
+                num_experts_per_tok: 0,
+                noise_token_id: 0,
+            }
+        );
         assert!(matches!(
             spec.layers[0].mixer,
             MixerSpec::GqaAttn {
@@ -3863,5 +4341,315 @@ mod tests {
             })
             .unwrap_err();
         assert!(err_mamba.to_string().contains("Mamba2"));
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "inlines real DeepSeek-V4.1 and DFly-2 config.json fixtures and verifies all parsed fields and WeightNameScheme keys"
+    )]
+    fn from_hf_config_str_parses_deepseek_v41_and_dfly2_draft() {
+        // Inlined fixture matching DeepSeek-V4.1-Flash `config.json`
+        let ds41_json = r#"{
+          "architectures": ["DeepseekV41ForCausalLM"],
+          "bos_token_id": 0,
+          "dtype": "bfloat16",
+          "eos_token_id": 1,
+          "image_token_id": 129264,
+          "model_type": "deepseek_v41",
+          "pad_token_id": 2,
+          "text_config": {
+            "attention_bias": false,
+            "attention_dropout": 0.0,
+            "candidate_block_size": 8,
+            "candidate_source_layer_id": 20,
+            "candidate_topk_blocks": 2048,
+            "compress_ratios": [
+              0, 0,
+              2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+              1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+              0, 0, 0
+            ],
+            "compress_rope_theta": 160000,
+            "dspark_block_size": 5,
+            "dspark_markov_rank": 256,
+            "dspark_n_routed_experts": 128,
+            "dspark_noise_token_id": 128799,
+            "dspark_num_experts_per_tok": 3,
+            "dspark_target_layer_ids": [37, 38, 39],
+            "engram_compressed_vocab_size": 99092,
+            "engram_head_dim": 256,
+            "engram_layer_ids": [1, 14],
+            "engram_max_ngram_size": 4,
+            "engram_n_heads": 8,
+            "engram_num_embeddings": [384006168, 384016682],
+            "engram_pad_token_id": 2,
+            "engram_vocab_size": 16000000,
+            "hc_eps": 1e-06,
+            "hc_mult": 4,
+            "hc_sinkhorn_iters": 20,
+            "head_dim": 512,
+            "hidden_act": "silu",
+            "hidden_size": 5120,
+            "index_head_dim": 128,
+            "index_n_heads": 32,
+            "index_source_layer_ids": [2, 8, 14, 20, 24, 28, 32, 36],
+            "index_topk": 512,
+            "kv_source_layer_ids": [2, 8, 14, 20],
+            "max_position_embeddings": 1048576,
+            "model_type": "deepseek_v41_text",
+            "moe_intermediate_size": 2304,
+            "n_routed_experts": 384,
+            "n_shared_experts": 1,
+            "norm_topk_prob": true,
+            "num_attention_heads": 64,
+            "num_experts_per_tok": 6,
+            "num_hidden_layers": 40,
+            "num_key_value_heads": 1,
+            "num_nextn_predict_layers": 3,
+            "o_groups": 8,
+            "o_lora_rank": 1024,
+            "q_lora_rank": 1280,
+            "qk_rope_head_dim": 64,
+            "rms_norm_eps": 1e-20,
+            "rope_scaling": {
+              "beta_fast": 32,
+              "beta_slow": 1,
+              "factor": 16,
+              "original_max_position_embeddings": 65536,
+              "rope_type": "yarn"
+            },
+            "rope_theta": 10000,
+            "routed_scaling_factor": 1.5,
+            "scoring_func": "sqrtsoftplus",
+            "sliding_window": 128,
+            "swiglu_limit": 10.0,
+            "tie_word_embeddings": false,
+            "topk_method": "noaux_tc",
+            "use_cache": true,
+            "vocab_size": 129280
+          }
+        }"#;
+
+        let spec = DecoderArchSpec::from_hf_config_str(ds41_json).unwrap();
+        assert_eq!(spec.arch_name, "deepseek_v41");
+        assert_eq!(spec.arch(), ModelArch::DeepSeek);
+        assert_eq!(spec.hidden, 5120);
+        assert_eq!(spec.vocab, 129_280);
+        assert_eq!(spec.max_position_embeddings, 1_048_576);
+        assert_eq!(spec.residual_streams, 4);
+        assert_eq!(spec.layers.len(), 40);
+        assert_eq!(spec.embed.per_layer_embed_layers, vec![1, 14]);
+        assert!(spec.is_hybrid());
+        assert!(spec.has_moe());
+        assert!(!spec.lm_head.tied_embeddings);
+        assert_eq!(spec.final_norm, NormSpec::standard(1e-20));
+
+        // Layers 0 and 1 are pure SWA (compress_ratio == 0)
+        for l in [0, 1] {
+            assert!(matches!(
+                spec.layers[l].mixer,
+                MixerSpec::GqaAttn {
+                    n_q: 64,
+                    n_kv: 1,
+                    head_dim: 512,
+                    window: Some(128),
+                    pos_enc: PosEncSpec::Rope { theta, partial_rotary_factor },
+                    kv_enc: KvCacheEncSpec::Fp8E4m3,
+                    ..
+                } if (theta - 10_000.0).abs() < 1e-6 && (partial_rotary_factor - 0.125).abs() < 1e-9
+            ));
+        }
+
+        // Layers 2..40 are DSA sparse attention, with indexers on [2, 8, 14, 20, 24, 28, 32, 36]
+        let expected_indexers = [2usize, 8, 14, 20, 24, 28, 32, 36];
+        for (l, layer) in spec.layers.iter().enumerate().skip(2) {
+            let want_idx = expected_indexers.contains(&l);
+            assert!(matches!(
+                layer.mixer,
+                MixerSpec::SparseAttn {
+                    kind: SparseAttnKind::Dsa,
+                    n_q: 64,
+                    n_kv: 1,
+                    head_dim: 512,
+                    pos_enc: PosEncSpec::Rope { theta, partial_rotary_factor },
+                    kv_enc: KvCacheEncSpec::Nvfp4,
+                    top_k: 512,
+                    indexer_heads: 32,
+                    indexer_head_dim: 128,
+                    has_indexer,
+                    ..
+                } if has_indexer == want_idx
+                    && (theta - 160_000.0).abs() < 1e-6
+                    && (partial_rotary_factor - 0.125).abs() < 1e-9
+            ));
+        }
+
+        // All layers have ClippedSwiGlu { limit: 10.0 } + SqrtSoftplusBias MoE
+        assert!(matches!(
+            spec.layers[0].ffn,
+            Some(FfnSpec::Moe {
+                num_experts: 384,
+                top_k: 6,
+                expert_intermediate_size: 2304,
+                shared_experts: 1,
+                shared_intermediate_size: 2304,
+                latent_dim: None,
+                activation: MoeActivation::ClippedSwiGlu { limit },
+                router: RouterKind::SqrtSoftplusBias,
+                route_scale,
+                norm_topk_prob: true,
+            }) if (limit - 10.0).abs() < 1e-6 && (route_scale - 1.5).abs() < 1e-6
+        ));
+
+        // DSpark speculator metadata
+        assert_eq!(
+            spec.speculator,
+            SpeculatorSpec::DSpark {
+                block_size: 5,
+                num_layers: 3,
+                markov_rank: 256,
+                target_layer_ids: vec![37, 38, 39],
+                n_routed_experts: 128,
+                num_experts_per_tok: 3,
+                noise_token_id: 128_799,
+            }
+        );
+
+        // WeightNameScheme::for_arch("deepseek_v41") exact checkpoint keys
+        let scheme = WeightNameScheme::for_arch(&spec);
+        assert_eq!(scheme.prefix, "");
+        assert_eq!(scheme.embed_name(), "embed");
+        assert_eq!(scheme.lm_head_name(), "head");
+        assert_eq!(scheme.final_norm_name(), "norm.weight");
+        assert_eq!(scheme.input_norm_name(0), "layers.0.attn_norm.weight");
+        assert_eq!(scheme.post_attn_norm_name(0), "layers.0.ffn_norm.weight");
+        assert_eq!(scheme.q_proj_name(2), "layers.2.attn.wq_a");
+        assert_eq!(scheme.k_proj_name(2), "layers.2.attn.wkv");
+        assert_eq!(scheme.o_proj_name(2), "layers.2.attn.wo_b");
+        assert_eq!(
+            scheme.q_norm_name(2).as_deref(),
+            Some("layers.2.attn.q_norm.weight")
+        );
+        assert_eq!(
+            scheme.k_norm_name(2).as_deref(),
+            Some("layers.2.attn.kv_norm.weight")
+        );
+        assert_eq!(scheme.router_name(0).as_deref(), Some("layers.0.ffn.gate"));
+        assert_eq!(
+            scheme.expert_prefix(0, 7).as_deref(),
+            Some("layers.0.ffn.experts.7")
+        );
+        assert_eq!(
+            scheme.shared_expert_prefix(0).as_deref(),
+            Some("layers.0.ffn.shared_experts")
+        );
+        assert_eq!(
+            scheme.hc_attn_base_name(3).as_deref(),
+            Some("layers.3.hc_attn_base")
+        );
+        assert_eq!(
+            scheme.hc_attn_fn_name(3).as_deref(),
+            Some("layers.3.hc_attn_fn")
+        );
+        assert_eq!(
+            scheme.hc_attn_scale_name(3).as_deref(),
+            Some("layers.3.hc_attn_scale")
+        );
+        assert_eq!(
+            scheme.hc_ffn_base_name(3).as_deref(),
+            Some("layers.3.hc_ffn_base")
+        );
+        assert_eq!(
+            scheme.hc_ffn_fn_name(3).as_deref(),
+            Some("layers.3.hc_ffn_fn")
+        );
+        assert_eq!(
+            scheme.hc_ffn_scale_name(3).as_deref(),
+            Some("layers.3.hc_ffn_scale")
+        );
+        assert_eq!(scheme.engram_prefix(1).as_deref(), Some("layers.1.engram"));
+        assert_eq!(
+            scheme.engram_prefix(14).as_deref(),
+            Some("layers.14.engram")
+        );
+        assert_eq!(scheme.mtp_prefix(0).as_deref(), Some("mtp.0"));
+
+        // Inlined fixture matching DFly-2 draft model `dfly2/config.json`
+        let dfly2_json = r#"{
+          "architectures": ["DFlyDeepseekV41DraftModel"],
+          "model_type": "deepseek_v41",
+          "dtype": "bfloat16",
+          "bos_token_id": 0,
+          "eos_token_id": 1,
+          "pad_token_id": 2,
+          "text_config": {
+            "model_type": "deepseek_v41_text",
+            "vocab_size": 129280,
+            "hidden_size": 5120,
+            "moe_intermediate_size": 2304,
+            "num_hidden_layers": 40,
+            "num_attention_heads": 64,
+            "num_key_value_heads": 1,
+            "head_dim": 512,
+            "qk_rope_head_dim": 64,
+            "q_lora_rank": 1280,
+            "o_lora_rank": 1024,
+            "o_groups": 8,
+            "swiglu_limit": 10.0,
+            "rms_norm_eps": 1e-20,
+            "tie_word_embeddings": false,
+            "max_position_embeddings": 1048576,
+            "rope_theta": 10000,
+            "n_routed_experts": 384,
+            "n_shared_experts": 1,
+            "num_experts_per_tok": 6,
+            "scoring_func": "sqrtsoftplus",
+            "topk_method": "noaux_tc",
+            "norm_topk_prob": true,
+            "routed_scaling_factor": 1.5,
+            "sliding_window": 128,
+            "compress_ratios": [
+              0, 0,
+              2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+              1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+              0, 0, 0
+            ],
+            "compress_rope_theta": 160000,
+            "kv_source_layer_ids": [2, 8, 14, 20],
+            "index_source_layer_ids": [2, 8, 14, 20, 24, 28, 32, 36],
+            "index_n_heads": 32,
+            "index_head_dim": 128,
+            "index_topk": 512,
+            "hc_mult": 4,
+            "engram_layer_ids": [1, 14],
+            "num_nextn_predict_layers": 3
+          },
+          "dfly_config": {
+            "block_size": 6,
+            "causal_block": false,
+            "target_kv_layers": [28, 32, 36],
+            "target_index_layers": [28, 32, 36],
+            "index_topk": 512,
+            "mask_token_id": 128799,
+            "dense_dtype": "bfloat16"
+          }
+        }"#;
+
+        let dfly_spec = DecoderArchSpec::from_hf_config_str(dfly2_json).unwrap();
+        assert_eq!(dfly_spec.arch_name, "deepseek_v41");
+        assert_eq!(dfly_spec.residual_streams, 4);
+        assert_eq!(dfly_spec.layers.len(), 40);
+        assert_eq!(
+            dfly_spec.speculator,
+            SpeculatorSpec::DFly2 {
+                block_size: 6,
+                num_layers: 3,
+                target_kv_layers: vec![28, 32, 36],
+                target_index_layers: vec![28, 32, 36],
+                index_topk: 512,
+                mask_token_id: 128_799,
+            }
+        );
     }
 }

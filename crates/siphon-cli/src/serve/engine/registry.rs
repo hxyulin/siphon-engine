@@ -413,6 +413,8 @@ pub(crate) struct PipelineLoadConfig<'a> {
     pub capacity: usize,
     pub max_batch: usize,
     pub kv_mode: siphon::DecoderKvMode,
+    pub cpu_ram_bytes: u64,
+    pub peer_specs: &'a [laminar_core::graph::placement::HostHardwareSpec],
 }
 
 fn spawn_one_local_stage(
@@ -674,7 +676,14 @@ pub(crate) fn load_generic_pipeline(
             "local pipeline parallelism requires at least 2 --devices (or --pp-peers)"
         );
         let stage_ranges = if cfg.layer_split.is_empty() {
-            StageRange::split_even(total_layers, cfg.devices.len())?
+            let counts = crate::plan::placement::auto_layer_split(
+                cfg.spec,
+                cfg.devices.len(),
+                cfg.capacity,
+                cfg.cpu_ram_bytes,
+                cfg.peer_specs,
+            )?;
+            StageRange::split_by_counts(&counts)?
         } else {
             anyhow::ensure!(
                 cfg.layer_split.len() == cfg.devices.len(),
@@ -740,6 +749,7 @@ pub(super) fn start_generic_pipeline(options: &Options, stop: Vec<u32>) -> Resul
             } else {
                 DecoderKvMode::Bf16
             };
+            let peer_specs = crate::plan::placement::parse_peer_hardware_specs(&opts.peer_specs)?;
             let model = load_generic_pipeline(&PipelineLoadConfig {
                 model_dir: &opts.model_dir,
                 spec: &spec,
@@ -754,6 +764,8 @@ pub(super) fn start_generic_pipeline(options: &Options, stop: Vec<u32>) -> Resul
                 capacity,
                 max_batch,
                 kv_mode,
+                cpu_ram_bytes: opts.cpu_ram_bytes,
+                peer_specs: &peer_specs,
             })
             .with_context(|| format!("loading pipeline model `{}`", spec.arch_name))?;
             let extra = format!(

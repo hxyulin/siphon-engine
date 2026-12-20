@@ -1,0 +1,1540 @@
+use std::sync::Arc;
+
+use anyhow::Result;
+use half::f16;
+use siphon::SamplingParams;
+
+use crate::{
+    absvq::{
+        ABSVQ_4D256_CB, ABSVQ_4096_CB, AbsVqCodebook, dequant_row_absvq4d256,
+        dequant_row_absvq4096, encode_row_absvq4096, quantize_nvfp4_slab_to_absvq4d256,
+        quantize_nvfp4_slab_to_absvq4096,
+    },
+    dflash2_generic::{Dflash2DraftStep, Dflash2Spec},
+    dsv41::{
+        Dfly2Config, Dfly2Drafter, Dfly2Weights, Dsv41CaptureOpts, Dsv41Config, Dsv41CpuEngine,
+        Dsv41Dflash2Bridge, Dsv41ExpertWeight, Dsv41ModelWeights, Dsv41SpecMode, Dsv41SpecSession,
+        cpu::{
+            apply_rope_inplace, hc_split_sinkhorn, precompute_rope_inv_freq,
+            select_candidate_blocks,
+        },
+    },
+    host_sampling::{argmax_f32, splitmix64_f32},
+    nvfp4_host::bf16_bits_to_f32,
+};
+
+/// Minimal synthetic DFlash-2 bridge consuming `dflash_taps` for end-to-end verification tests.
+struct SyntheticDflash2Bridge {
+    spec: Dflash2Spec,
+    tap_layers: Vec<usize>,
+    observed_tokens: usize,
+    last_tap_hash: u32,
+    vocab: usize,
+    cand_ids: Vec<u32>,
+}
+
+impl SyntheticDflash2Bridge {
+    fn new(tap_layers: Vec<usize>, block_size: usize, vocab: usize) -> Self {
+        Self {
+            spec: Dflash2Spec::new(block_size, 4),
+            tap_layers,
+            observed_tokens: 0,
+            last_tap_hash: 0,
+            vocab,
+            cand_ids: Vec::new(),
+        }
+    }
+}
+
+impl Dsv41Dflash2Bridge for SyntheticDflash2Bridge {
+    fn spec(&self) -> Dflash2Spec {
+        self.spec
+    }
+
+    fn tap_layer_ids(&self) -> &[usize] {
+        &self.tap_layers
+    }
+
+    fn reset(&mut self) {
+        self.observed_tokens = 0;
+        self.last_tap_hash = 0;
+        self.cand_ids.clear();
+    }
+
+    fn observe_accepted_taps(
+        &mut self,
+        taps: &[Vec<f32>],
+        n_accepted: usize,
+        start_pos: usize,
+    ) -> Result<()> {
+        assert_eq!(taps.len(), self.tap_layers.len());
+        assert_eq!(start_pos, self.observed_tokens);
+        let mut h = 0u32;
+        for t in taps {
+            for &v in t.iter().take(8) {
+                h = h.wrapping_add(v.to_bits());
+            }
+        }
+        self.last_tap_hash = h;
+        self.observed_tokens += n_accepted;
+        Ok(())
+    }
+
+    fn propose_draft(
+        &mut self,
+        anchor_tok: u32,
+        _anchor_pos: usize,
+        _sampling: &SamplingParams,
+        _rng: &mut u64,
+    ) -> Result<Dflash2DraftStep> {
+        let n = self.spec.num_draft_tokens;
+        let top_k = self.spec.selector_top_k;
+        let mut draft_tokens = Vec::with_capacity(n);
+        let mut proposal_q_rows = Vec::with_capacity(n);
+        self.cand_ids.clear();
+        for s in 0..n {
+            let base =
+                ((anchor_tok as usize + s + (self.last_tap_hash as usize)) % self.vocab) as u32;
+            draft_tokens.push(base);
+            let mut q = [0.0f32; 16];
+            q[0] = 0.7;
+            q[1] = 0.1;
+            q[2] = 0.1;
+            q[3] = 0.1;
+            proposal_q_rows.push(q);
+            for c in 0..top_k {
+                self.cand_ids
+                    .push(((base as usize + c) % self.vocab) as u32);
+            }
+        }
+        Ok(Dflash2DraftStep {
+            anchor_tok,
+            draft_tokens,
+            proposal_q_rows,
+        })
+    }
+
+    fn last_cand_ids(&self) -> Option<&[u32]> {
+        Some(&self.cand_ids)
+    }
+}
+
+/// Converts a BF16 `[E, out_dim, in_dim]` expert slab into ModelOpt NVFP4 bytes (`E2M1` +
+/// block-16 `F8_E4M3` + per-expert `gs2`) so we can test NVFP4, AbsVQ-4D-256, and AbsVQ-8D-4096.
+fn bf16_experts_to_nvfp4(
+    data: &[u16],
+    num_experts: usize,
+    out_dim: usize,
+    in_dim: usize,
+) -> (Vec<u8>, Vec<u8>, Vec<f32>) {
+    let q_cols = in_dim / 2;
+    let s_cols = in_dim / 16;
+    let n_rows = num_experts * out_dim;
+    let mut weight = vec![0u8; n_rows * q_cols];
+    let mut scale = vec![0u8; n_rows * s_cols];
+    let gs2 = vec![1.0f32; num_experts];
+
+    let encode_e2m1 = |v: f32| -> u8 {
+        const MAGS: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+        let sign = if v < 0.0 { 8u8 } else { 0u8 };
+        let av = v.abs();
+        let mut best = 0u8;
+        let mut best_d = f32::INFINITY;
+        for (i, &m) in MAGS.iter().enumerate() {
+            let d = (av - m).abs();
+            if d < best_d {
+                best_d = d;
+                best = i as u8;
+            }
+        }
+        sign | best
+    };
+
+    // Simple positive E4M3FN encoder (1..=448 / subnormals) for block-16 scales.
+    let encode_e4m3_pos = |val: f32| -> (u8, f32) {
+        let mut best_b = 0x38u8;
+        let mut best_v = 1.0f32;
+        let mut best_err = f32::INFINITY;
+        for b in 1u8..0x7Fu8 {
+            let v = crate::nvfp4_host::fp8_e4m3_to_f32(b);
+            if v <= 0.0 {
+                continue;
+            }
+            let err = (v - val).abs();
+            if err < best_err {
+                best_err = err;
+                best_b = b;
+                best_v = v;
+            }
+        }
+        (best_b, best_v)
+    };
+
+    for r in 0..n_rows {
+        let src = &data[r * in_dim..(r + 1) * in_dim];
+        for b in 0..s_cols {
+            let mut amax = 0.0f32;
+            for j in 0..16 {
+                amax = amax.max(bf16_bits_to_f32(src[b * 16 + j]).abs());
+            }
+            let (sb, sc) = encode_e4m3_pos((amax / 6.0).max(1.0 / 512.0));
+            scale[r * s_cols + b] = sb;
+            let inv_sc = 1.0 / sc;
+            for j in 0..8 {
+                let lo = encode_e2m1(bf16_bits_to_f32(src[b * 16 + 2 * j]) * inv_sc);
+                let hi = encode_e2m1(bf16_bits_to_f32(src[b * 16 + 2 * j + 1]) * inv_sc);
+                weight[r * q_cols + b * 8 + j] = lo | (hi << 4);
+            }
+        }
+    }
+
+    (weight, scale, gs2)
+}
+
+fn cosine_sim(a: &[f32], b: &[f32]) -> f32 {
+    let mut dot = 0.0f64;
+    let mut na = 0.0f64;
+    let mut nb = 0.0f64;
+    for (&x, &y) in a.iter().zip(b) {
+        dot += f64::from(x) * f64::from(y);
+        na += f64::from(x) * f64::from(x);
+        nb += f64::from(y) * f64::from(y);
+    }
+    (dot / (na.sqrt() * nb.sqrt()).max(1e-12)) as f32
+}
+
+#[test]
+fn hf_config_and_dfly2_config_parse_reference_json() {
+    let ref_cfg = std::path::Path::new("/tmp/ds41_ref/config.json");
+    if ref_cfg.is_file() {
+        let text = std::fs::read_to_string(ref_cfg).unwrap();
+        let cfg = Dsv41Config::from_hf_config_str(&text).unwrap();
+        assert_eq!(cfg.num_hidden_layers, 40);
+        assert_eq!(cfg.num_nextn_predict_layers, 3);
+        assert_eq!(cfg.hidden_size, 5120);
+        assert_eq!(cfg.moe_intermediate_size, 2304);
+        assert_eq!(cfg.n_routed_experts, 384);
+        assert_eq!(cfg.num_experts_per_tok, 6);
+        assert_eq!(cfg.kv_source_layer_ids, vec![2, 8, 14, 20]);
+        assert_eq!(
+            cfg.index_source_layer_ids,
+            vec![2, 8, 14, 20, 24, 28, 32, 36]
+        );
+        assert_eq!(cfg.candidate_source_layer_id, Some(20));
+        assert_eq!(cfg.engram_layer_ids, vec![1, 14]);
+        assert_eq!(cfg.dspark_block_size, 5);
+        assert_eq!(cfg.dspark_target_layer_ids, vec![37, 38, 39]);
+        assert_eq!(cfg.dspark_n_routed_experts, 128);
+        assert_eq!(cfg.dspark_num_experts_per_tok, 3);
+        assert_eq!(cfg.kv_source_for_layer(28), Some(20));
+        assert_eq!(cfg.kv_source_for_layer(1), None);
+    }
+
+    let ref_dfly = std::path::Path::new("/tmp/ds41_ref/dfly2/config.json");
+    if ref_dfly.is_file() {
+        let text = std::fs::read_to_string(ref_dfly).unwrap();
+        let dcfg = Dfly2Config::from_hf_config_str(&text).unwrap();
+        assert_eq!(dcfg.block_size, 6);
+        assert!(!dcfg.causal_block);
+        assert_eq!(dcfg.target_kv_layers, vec![28, 32, 36]);
+        assert_eq!(dcfg.target_index_layers, vec![28, 32, 36]);
+        assert_eq!(dcfg.index_topk, 512);
+        assert_eq!(dcfg.mtp_fusion.as_deref(), Some("slot0"));
+        assert_eq!(dcfg.hidden_correction_intermediate_size, Some(5120));
+        let ac = dcfg.attentive_correction.as_ref().unwrap();
+        assert_eq!(ac.source_layer, -1);
+        assert!(ac.block_keys);
+        assert_eq!(ac.block_mode, "gated");
+        assert_eq!(ac.block_kv_in, "hidden_embed");
+    }
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "checks Sinkhorn, plain/YaRN RoPE inverse, candidate pinning, and Python golden vectors"
+)]
+fn math_invariants_sinkhorn_rope_inverse_and_candidate_pinning() {
+    // 1. Sinkhorn-Knopp column sums == 1.0 (±1e-5) and doubly stochasticity.
+    let mut rng = 42u64;
+    let hc = 4usize;
+    let mix_len = (2 + hc) * hc;
+    let mixes: Vec<f32> = (0..mix_len)
+        .map(|_| (splitmix64_f32(&mut rng) - 0.5) * 4.0)
+        .collect();
+    let base: Vec<f32> = (0..mix_len)
+        .map(|_| (splitmix64_f32(&mut rng) - 0.5) * 1.5)
+        .collect();
+    let (pre, post, comb) = hc_split_sinkhorn(&mixes, &[0.7, 0.5, 0.9], &base, hc, 20, 1e-6);
+    assert!(pre.iter().all(|&p| p > 0.0 && p <= 1.0 + 1e-5));
+    assert!(post.iter().all(|&p| (0.0..=2.0).contains(&p)));
+    for k in 0..hc {
+        let col_sum: f32 = (0..hc).map(|j| comb[j * hc + k]).sum();
+        assert!((col_sum - 1.0).abs() < 1e-5, "col {k} sum = {col_sum}");
+    }
+    for j in 0..hc {
+        let row_sum: f32 = (0..hc).map(|k| comb[j * hc + k]).sum();
+        assert!((row_sum - 1.0).abs() < 2e-4, "row {j} sum = {row_sum}");
+    }
+
+    // 2. RoPE forward then inverse recovers x (±1e-5) for both plain and YaRN RoPE.
+    for (orig_len, base_theta, factor) in [(0usize, 10_000.0f32, 1.0f32), (65_536, 160_000.0, 16.0)]
+    {
+        let inv_freq = precompute_rope_inv_freq(64, base_theta, orig_len, factor, 32.0, 1.0);
+        for &pos in &[0usize, 1, 77, 65_536, 140_000] {
+            let orig: Vec<f32> = (0..128).map(|i| ((i as f32) * 0.13).sin() - 0.3).collect();
+            let mut v = orig.clone();
+            apply_rope_inplace(&mut v, &inv_freq, pos, false);
+            apply_rope_inplace(&mut v, &inv_freq, pos, true);
+            let max_err = orig
+                .iter()
+                .zip(&v)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_err < 1e-5,
+                "rope inverse error {max_err} at pos={pos}, orig_len={orig_len}"
+            );
+        }
+    }
+
+    // 3. select_candidate_blocks ALWAYS pins the newest block even with the lowest score.
+    let scores = vec![
+        10.0, 9.0, 8.0, 7.0, // block 0 (highest)
+        6.0, 5.0, 4.0, 3.0, // block 1 (2nd highest)
+        2.0, 1.0, 0.5, 0.2, // block 2
+        -99.0, -98.0, // block 3 (partial newest block with terrible scores!)
+    ];
+    let keep = select_candidate_blocks(&scores, scores.len(), 2, 4);
+    assert_eq!(keep.len(), scores.len());
+    // Block 0 (best) and Block 3 (pinned newest!) must be kept; Blocks 1 & 2 dropped.
+    assert!(keep[0..4].iter().all(|&k| k));
+    assert!(keep[4..12].iter().all(|&k| !k));
+    assert!(keep[12..14].iter().all(|&k| k));
+
+    // 4. Cross-check Sinkhorn & YaRN frequencies against Python reference golden vectors.
+    let py_mixes: Vec<f32> = (0..24)
+        .map(|i| (((i * 17 + 3) % 29) as f32 - 14.0) * 0.15)
+        .collect();
+    let py_base: Vec<f32> = (0..24)
+        .map(|i| (((i * 11 + 5) % 19) as f32 - 9.0) * 0.08)
+        .collect();
+    let (g_pre, g_post, g_comb) =
+        hc_split_sinkhorn(&py_mixes, &[0.7, 0.5, 0.9], &py_base, 4, 20, 1e-6);
+    let want_pre = [0.186_184_8_f32, 0.766_742_1, 0.329_599_8, 0.607_068];
+    let want_post = [1.042_474_4_f32, 0.378_466_5, 1.336_375_5, 0.603_069_6];
+    let want_comb = [
+        0.342_677_4_f32,
+        0.175_695_7,
+        0.305_930_9,
+        0.175_694_9,
+        0.004_163_5,
+        0.489_419_5,
+        0.016_994_2,
+        0.489_421_8,
+        0.163_736_9,
+        0.083_951_7,
+        0.668_36,
+        0.083_950_4,
+        0.489_421_1,
+        0.250_932_1,
+        0.008_713_9,
+        0.250_931_9,
+    ];
+    for (a, b) in g_pre.iter().zip(&want_pre) {
+        assert!((a - b).abs() < 1e-5, "pre mismatch: {a} vs {b}");
+    }
+    for (a, b) in g_post.iter().zip(&want_post) {
+        assert!((a - b).abs() < 1e-5, "post mismatch: {a} vs {b}");
+    }
+    for (a, b) in g_comb.iter().zip(&want_comb) {
+        assert!((a - b).abs() < 1e-5, "comb mismatch: {a} vs {b}");
+    }
+
+    let yarn = precompute_rope_inv_freq(64, 160_000.0, 65_536, 16.0, 32.0, 1.0);
+    let want_yarn = [
+        (0usize, 1.0_f32),
+        (1, 0.687_656_02),
+        (8, 0.05),
+        (15, 0.003_635_538_6),
+        (24, 1.953_12e-5),
+        (31, 5.681e-7),
+    ];
+    for (idx, want) in want_yarn {
+        assert!(
+            (yarn[idx] - want).abs() < 1e-6,
+            "yarn[{idx}] mismatch: {} vs {want}",
+            yarn[idx]
+        );
+    }
+}
+
+#[test]
+fn backbone_two_stage_pipeline_parity_is_bit_exact() {
+    let cfg = Dsv41Config::synthetic_small();
+    let full_weights = Arc::new(Dsv41ModelWeights::new_synthetic(&cfg, 101));
+    let stage0_weights = Arc::new(full_weights.slice_stage(0, 4).unwrap());
+    let stage1_weights = Arc::new(full_weights.slice_stage(4, 6).unwrap());
+
+    let full_engine = Dsv41CpuEngine::new(full_weights).unwrap();
+    let s0_engine = Dsv41CpuEngine::new(stage0_weights).unwrap();
+    let s1_engine = Dsv41CpuEngine::new(stage1_weights).unwrap();
+
+    let mut full_st = full_engine.new_state().unwrap();
+    let mut s0_st = s0_engine.new_state().unwrap();
+    let mut s1_st = s1_engine.new_state().unwrap();
+
+    // Prompt length 15 > sliding_window (8) AND odd (tests r=2 compressor remainder + ring wrap!).
+    let prompt: Vec<u32> = (0..15)
+        .map(|i| (i * 7 + 3) % (cfg.vocab_size as u32))
+        .collect();
+    let opts = Dsv41CaptureOpts {
+        full_logits: true,
+        capture_dspark_hidden: true,
+        ..Dsv41CaptureOpts::default()
+    };
+
+    let full_pre = full_engine
+        .forward_tokens(&mut full_st, &prompt, 0, &opts)
+        .unwrap();
+    let s0_pre = s0_engine
+        .forward_stage(
+            &mut s0_st,
+            Some(&prompt),
+            None,
+            0,
+            &Dsv41CaptureOpts::default(),
+        )
+        .unwrap();
+    let s1_pre = s1_engine
+        .forward_stage(&mut s1_st, None, Some(&s0_pre.boundary), 0, &opts)
+        .unwrap();
+
+    let fl = full_pre.logits.as_ref().unwrap();
+    let pl = s1_pre.logits.as_ref().unwrap();
+    let pre_max_diff = fl
+        .iter()
+        .zip(pl)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert_eq!(
+        pre_max_diff, 0.0,
+        "prefill 2-stage pipeline diff = {pre_max_diff}"
+    );
+
+    let mut next_tok = argmax_f32(&fl[(prompt.len() - 1) * cfg.vocab_size..]);
+    for step in 0..10 {
+        let pos = prompt.len() + step;
+        let f_out = full_engine
+            .forward_tokens(&mut full_st, &[next_tok], pos, &opts)
+            .unwrap();
+        let s0_out = s0_engine
+            .forward_stage(
+                &mut s0_st,
+                Some(&[next_tok]),
+                None,
+                pos,
+                &Dsv41CaptureOpts::default(),
+            )
+            .unwrap();
+        let s1_out = s1_engine
+            .forward_stage(&mut s1_st, None, Some(&s0_out.boundary), pos, &opts)
+            .unwrap();
+
+        let fl = f_out.logits.as_ref().unwrap();
+        let pl = s1_out.logits.as_ref().unwrap();
+        let diff = fl
+            .iter()
+            .zip(pl)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert_eq!(diff, 0.0, "step {step} 2-stage pipeline diff = {diff}");
+        next_tok = argmax_f32(fl);
+    }
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies NVFP4, AbsVQ-4D-256, and AbsVQ-8D-4096 expert slabs end-to-end against BF16"
+)]
+fn absvq_4d256_and_4096_and_nvfp4_moe_paths_correlate_with_bf16() {
+    let mut cfg = Dsv41Config::synthetic_small();
+    cfg.num_hidden_layers = 2;
+    cfg.num_nextn_predict_layers = 0;
+    cfg.dspark_block_size = 0;
+    cfg.dspark_target_layer_ids.clear();
+    cfg.engram_layer_ids.clear();
+    cfg.compress_ratios = vec![0, 0];
+    cfg.kv_source_layer_ids.clear();
+    cfg.index_source_layer_ids.clear();
+    cfg.candidate_source_layer_id = None;
+    cfg.hidden_size = 256;
+    cfg.moe_intermediate_size = 256;
+    cfg.n_routed_experts = 4;
+    cfg.num_experts_per_tok = 2;
+
+    let base_weights = Dsv41ModelWeights::new_synthetic(&cfg, 777);
+
+    // Build NVFP4, AbsVQ-4D-256, and AbsVQ-8D-4096 clones from base BF16 experts.
+    let mut nvfp4_weights = base_weights.clone();
+    let mut avq4d_weights = base_weights.clone();
+    let mut avq4096_weights = base_weights.clone();
+
+    let cb4096 = AbsVqCodebook::from_u8_bytes(ABSVQ_4096_CB);
+    for l in 0..cfg.num_hidden_layers {
+        for proj in 0..3 {
+            let src_exp = match proj {
+                0 => &base_weights.layers[l].ffn.experts_w1,
+                1 => &base_weights.layers[l].ffn.experts_w2,
+                _ => &base_weights.layers[l].ffn.experts_w3,
+            };
+            let Dsv41ExpertWeight::Bf16 {
+                data,
+                num_experts,
+                out_dim,
+                in_dim,
+            } = src_exp
+            else {
+                unreachable!()
+            };
+
+            let (nq, ns, gs2) = bf16_experts_to_nvfp4(data, *num_experts, *out_dim, *in_dim);
+            let n_rows = num_experts * out_dim;
+            let (q4d, s4d_bytes) =
+                quantize_nvfp4_slab_to_absvq4d256(&nq, &ns, &gs2, n_rows, *in_dim, 8);
+            let s4d: Vec<u16> = s4d_bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes(*c))
+                .collect();
+
+            let (q4096, s4096_bytes) =
+                quantize_nvfp4_slab_to_absvq4096(&nq, &ns, &gs2, n_rows, *in_dim, 8);
+            let s4096: Vec<u16> = s4096_bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes(*c))
+                .collect();
+
+            // Verify our fast orthogonal H_256 expert_matvec matches dequant_row_absvq* bit-closely!
+            if l == 0 && proj == 0 {
+                let x: Vec<f32> = (0..*in_dim).map(|i| ((i as f32) * 0.17).cos()).collect();
+                let exp_4d = Dsv41ExpertWeight::AbsVq4d256 {
+                    codes: q4d.clone(),
+                    scales: s4d.clone(),
+                    num_experts: *num_experts,
+                    out_dim: *out_dim,
+                    in_dim: *in_dim,
+                    group_shift: 8,
+                };
+                let mut fast_out = vec![0.0f32; *out_dim];
+                exp_4d.expert_matvec(0, &x, &mut fast_out);
+                let scales_f16: Vec<f16> = s4d.iter().map(|&b| f16::from_bits(b)).collect();
+                let deq_r0 =
+                    dequant_row_absvq4d256(&q4d[..96], &scales_f16[..1], ABSVQ_4D256_CB, 8);
+                let ref_dot: f32 = deq_r0.iter().zip(&x).map(|(a, b)| a * b).sum();
+                assert!(
+                    (fast_out[0] - ref_dot).abs() < 1e-4,
+                    "AbsVq4d256 fast matvec ({}) != dequant dot ({ref_dot})",
+                    fast_out[0]
+                );
+
+                // Also test direct encode_row_absvq4096 + dequant_row_absvq4096 consistency.
+                let mut payload = vec![0u8; 80];
+                let mut sc_f16 = vec![f16::ZERO; 1];
+                let row0_f32: Vec<f32> = data[..256].iter().map(|&b| bf16_bits_to_f32(b)).collect();
+                encode_row_absvq4096(&row0_f32, &cb4096, 8, &mut payload, &mut sc_f16);
+                let deq_4096 = dequant_row_absvq4096(&payload, &sc_f16, ABSVQ_4096_CB, 8);
+                assert!(cosine_sim(&row0_f32, &deq_4096) > 0.90);
+            }
+
+            let nv = Dsv41ExpertWeight::Nvfp4 {
+                weight: nq,
+                weight_scale: ns,
+                weight_scale_2: gs2,
+                num_experts: *num_experts,
+                out_dim: *out_dim,
+                in_dim: *in_dim,
+            };
+            let a4d = Dsv41ExpertWeight::AbsVq4d256 {
+                codes: q4d,
+                scales: s4d,
+                num_experts: *num_experts,
+                out_dim: *out_dim,
+                in_dim: *in_dim,
+                group_shift: 8,
+            };
+            let a4096 = Dsv41ExpertWeight::AbsVq4096 {
+                codes: q4096,
+                scales: s4096,
+                num_experts: *num_experts,
+                out_dim: *out_dim,
+                in_dim: *in_dim,
+                group_shift: 8,
+            };
+
+            match proj {
+                0 => {
+                    nvfp4_weights.layers[l].ffn.experts_w1 = nv;
+                    avq4d_weights.layers[l].ffn.experts_w1 = a4d;
+                    avq4096_weights.layers[l].ffn.experts_w1 = a4096;
+                }
+                1 => {
+                    nvfp4_weights.layers[l].ffn.experts_w2 = nv;
+                    avq4d_weights.layers[l].ffn.experts_w2 = a4d;
+                    avq4096_weights.layers[l].ffn.experts_w2 = a4096;
+                }
+                _ => {
+                    nvfp4_weights.layers[l].ffn.experts_w3 = nv;
+                    avq4d_weights.layers[l].ffn.experts_w3 = a4d;
+                    avq4096_weights.layers[l].ffn.experts_w3 = a4096;
+                }
+            }
+        }
+    }
+
+    let prompt = vec![3u32, 11, 27, 45];
+    let run = |w: Dsv41ModelWeights| -> Vec<f32> {
+        let eng = Dsv41CpuEngine::new(Arc::new(w)).unwrap();
+        let mut st = eng.new_state().unwrap();
+        eng.forward_tokens(&mut st, &prompt, 0, &Dsv41CaptureOpts::default())
+            .unwrap()
+            .logits
+            .unwrap()
+    };
+
+    let l_bf16 = run(base_weights);
+    let l_nvfp4 = run(nvfp4_weights);
+    let l_4d = run(avq4d_weights);
+    let l_4096 = run(avq4096_weights);
+
+    assert!(
+        cosine_sim(&l_bf16, &l_nvfp4) > 0.99,
+        "NVFP4 cosine sim too low: {}",
+        cosine_sim(&l_bf16, &l_nvfp4)
+    );
+    assert!(
+        cosine_sim(&l_bf16, &l_4d) > 0.98,
+        "AbsVQ-4D-256 cosine sim too low: {}",
+        cosine_sim(&l_bf16, &l_4d)
+    );
+    assert!(
+        cosine_sim(&l_bf16, &l_4096) > 0.98,
+        "AbsVQ-8D-4096 cosine sim too low: {}",
+        cosine_sim(&l_bf16, &l_4096)
+    );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies bit-exact greedy parity and coupled stochastic runs across all 7 speculative modes"
+)]
+fn speculative_modes_all_match_plain_greedy_bit_exact_and_rollback_caches_exactly() {
+    let cfg = Dsv41Config::synthetic_small();
+    let weights = Arc::new(Dsv41ModelWeights::new_synthetic(&cfg, 2026));
+    let engine = Arc::new(Dsv41CpuEngine::new(Arc::clone(&weights)).unwrap());
+    let dfly_cfg = Dfly2Config::synthetic_for_target(&cfg, vec![4, 5]);
+    let dfly_weights = Dfly2Weights::new_synthetic(&dfly_cfg, 3030);
+
+    // 1. Plain baseline over a prompt (len 11, crosses SWA window & r=2 remainder during 24 steps!).
+    let base_prompt: Vec<u32> = vec![5, 12, 23, 34, 45, 56, 67, 78, 89, 10, 21];
+    let n_gen = 24usize;
+    let mut plain_sess = Dsv41SpecSession::new(Arc::clone(&engine), Dsv41SpecMode::None).unwrap();
+    let plain_tokens = plain_sess.generate(&base_prompt, n_gen).unwrap();
+    assert_eq!(plain_tokens.len(), n_gen);
+
+    // Build a second prompt that embeds a repeated span matching the model's own greedy output so
+    // PromptLookup, DSparkWithLookup, and DFly2WithLookup are GUARANTEED to fire lookup hits!
+    let mut copy_prompt = Vec::new();
+    copy_prompt.extend_from_slice(&base_prompt);
+    copy_prompt.extend_from_slice(&plain_tokens[..10]);
+    // Re-run Plain on `copy_prompt` for exact reference on the copy-heavy prompt too.
+    let mut plain_copy_sess =
+        Dsv41SpecSession::new(Arc::clone(&engine), Dsv41SpecMode::None).unwrap();
+    let plain_copy_tokens = plain_copy_sess.generate(&copy_prompt, n_gen).unwrap();
+
+    // Also construct a prompt whose tail repeats a 10-token span from earlier in the SAME prompt
+    // (guaranteed standalone 7-gram lookup trigger on step 1!).
+    let mut lookup_prompt = Vec::new();
+    lookup_prompt.extend_from_slice(&[11, 22, 33, 44, 55, 66, 77, 88, 99, 101, 102, 103, 104, 105]);
+    lookup_prompt.extend_from_slice(&[3, 4, 11, 22, 33, 44, 55, 66, 77]); // 7-gram match!
+    let mut plain_lookup_sess =
+        Dsv41SpecSession::new(Arc::clone(&engine), Dsv41SpecMode::None).unwrap();
+    let plain_lookup_tokens = plain_lookup_sess.generate(&lookup_prompt, n_gen).unwrap();
+
+    // 2. DSpark (full block + adaptive confidence truncation).
+    let mut dspark_sess =
+        Dsv41SpecSession::new(Arc::clone(&engine), Dsv41SpecMode::DSpark).unwrap();
+    let dspark_tokens = dspark_sess.generate(&base_prompt, n_gen).unwrap();
+    assert_eq!(
+        dspark_tokens, plain_tokens,
+        "DSpark tokens diverged from Plain!"
+    );
+    assert!(dspark_sess.stats().drafted > 0);
+    // Target KV / Compressor / SWA / Engram caches after 24 tokens MUST match Plain bit-for-bit!
+    assert!(
+        dspark_sess
+            .target_state()
+            .max_cache_diff(plain_sess.target_state())
+            < 1e-6,
+        "DSpark rollback cache drift = {}",
+        dspark_sess
+            .target_state()
+            .max_cache_diff(plain_sess.target_state())
+    );
+
+    let mut dspark_adapt = Dsv41SpecSession::new(Arc::clone(&engine), Dsv41SpecMode::DSpark)
+        .unwrap()
+        .with_adaptive_conf_threshold(Some(0.55));
+    let dspark_adapt_tokens = dspark_adapt.generate(&base_prompt, n_gen).unwrap();
+    assert_eq!(
+        dspark_adapt_tokens, plain_tokens,
+        "DSpark adaptive-confidence tokens diverged from Plain!"
+    );
+
+    // 3. DFly-2 (zero drafter KV cache, reads target [4, 5] KV + topk indices + mtp_fusion +
+    //    hidden_correction + gated attentive_correction).
+    let dfly_drafter = Dfly2Drafter::new(Arc::clone(&weights), dfly_weights.clone()).unwrap();
+    let mut dfly_sess = Dsv41SpecSession::new(Arc::clone(&engine), Dsv41SpecMode::DFly2)
+        .unwrap()
+        .with_dfly2(dfly_drafter);
+    let dfly_tokens = dfly_sess.generate(&base_prompt, n_gen).unwrap();
+    assert_eq!(
+        dfly_tokens, plain_tokens,
+        "DFly-2 tokens diverged from Plain!"
+    );
+    assert!(dfly_sess.stats().drafted > 0);
+    assert!(
+        dfly_sess
+            .target_state()
+            .max_cache_diff(plain_sess.target_state())
+            < 1e-6,
+        "DFly-2 rollback cache drift = {}",
+        dfly_sess
+            .target_state()
+            .max_cache_diff(plain_sess.target_state())
+    );
+
+    // 4. Standalone PromptLookup (on both base_prompt and lookup_prompt).
+    let mut pl_sess =
+        Dsv41SpecSession::new(Arc::clone(&engine), Dsv41SpecMode::PromptLookup).unwrap();
+    let pl_tokens = pl_sess.generate(&lookup_prompt, n_gen).unwrap();
+    assert_eq!(
+        pl_tokens, plain_lookup_tokens,
+        "PromptLookup tokens diverged from Plain!"
+    );
+    assert!(
+        pl_sess
+            .target_state()
+            .max_cache_diff(plain_lookup_sess.target_state())
+            < 1e-6,
+        "PromptLookup rollback cache drift"
+    );
+
+    // 5. DSparkWithLookup & DFly2WithLookup (hybrid neural + T1-gated PromptLookup).
+    let mut dspark_pl =
+        Dsv41SpecSession::new(Arc::clone(&engine), Dsv41SpecMode::DSparkWithLookup).unwrap();
+    let dspark_pl_tokens = dspark_pl.generate(&copy_prompt, n_gen).unwrap();
+    assert_eq!(
+        dspark_pl_tokens, plain_copy_tokens,
+        "DSparkWithLookup tokens diverged from Plain!"
+    );
+    assert!(
+        dspark_pl
+            .target_state()
+            .max_cache_diff(plain_copy_sess.target_state())
+            < 1e-6
+    );
+
+    let dfly_drafter2 = Dfly2Drafter::new(Arc::clone(&weights), dfly_weights.clone()).unwrap();
+    let mut dfly_pl = Dsv41SpecSession::new(Arc::clone(&engine), Dsv41SpecMode::DFly2WithLookup)
+        .unwrap()
+        .with_dfly2(dfly_drafter2);
+    let dfly_pl_tokens = dfly_pl.generate(&copy_prompt, n_gen).unwrap();
+    assert_eq!(
+        dfly_pl_tokens, plain_copy_tokens,
+        "DFly2WithLookup tokens diverged from Plain!"
+    );
+    assert!(
+        dfly_pl
+            .target_state()
+            .max_cache_diff(plain_copy_sess.target_state())
+            < 1e-6
+    );
+
+    // 6. DFlash-2 bridge consuming `dflash_taps` + `verify_dflash2_greedy`.
+    let bridge = SyntheticDflash2Bridge::new(vec![1, 3, 5], 5, cfg.vocab_size);
+    let mut dflash_sess = Dsv41SpecSession::new(Arc::clone(&engine), Dsv41SpecMode::DFlash2)
+        .unwrap()
+        .with_dflash2(Box::new(bridge));
+    let dflash_tokens = dflash_sess.generate(&base_prompt, n_gen).unwrap();
+    assert_eq!(
+        dflash_tokens, plain_tokens,
+        "DFlash-2 tokens diverged from Plain!"
+    );
+    assert!(dflash_sess.stats().dflash2_stats.rounds > 0);
+    assert!(
+        dflash_sess
+            .target_state()
+            .max_cache_diff(plain_sess.target_state())
+            < 1e-6
+    );
+
+    // 7. Coupled stochastic verification (temperature > 0) across DSpark, DFly-2, and DFlash-2.
+    let stoch = SamplingParams {
+        temperature: 0.8,
+        top_p: 0.95,
+        ..SamplingParams::default()
+    };
+    let mut stoch_dspark = Dsv41SpecSession::new(Arc::clone(&engine), Dsv41SpecMode::DSpark)
+        .unwrap()
+        .with_sampling(stoch, 999);
+    let s1 = stoch_dspark.generate(&base_prompt, 12).unwrap();
+    assert_eq!(s1.len(), 12);
+
+    let dfly_drafter3 = Dfly2Drafter::new(Arc::clone(&weights), dfly_weights).unwrap();
+    let mut stoch_dfly = Dsv41SpecSession::new(Arc::clone(&engine), Dsv41SpecMode::DFly2)
+        .unwrap()
+        .with_dfly2(dfly_drafter3)
+        .with_sampling(stoch, 1001);
+    let s2 = stoch_dfly.generate(&base_prompt, 12).unwrap();
+    assert_eq!(s2.len(), 12);
+
+    let bridge2 = SyntheticDflash2Bridge::new(vec![2, 5], 4, cfg.vocab_size);
+    let mut stoch_dflash = Dsv41SpecSession::new(Arc::clone(&engine), Dsv41SpecMode::DFlash2)
+        .unwrap()
+        .with_dflash2(Box::new(bridge2))
+        .with_sampling(stoch, 1003);
+    let s3 = stoch_dflash.generate(&base_prompt, 12).unwrap();
+    assert_eq!(s3.len(), 12);
+}
+
+#[test]
+fn rollback_restores_exact_cache_state_across_swa_wrap_and_r2_compressor() {
+    let cfg = Dsv41Config::synthetic_small();
+    let weights = Arc::new(Dsv41ModelWeights::new_synthetic(&cfg, 5150));
+    let engine = Dsv41CpuEngine::new(weights).unwrap();
+
+    let mut st_ref = engine.new_state().unwrap();
+    let mut st_rb = engine.new_state().unwrap();
+
+    // Prefill 9 tokens (> sliding_window=8, odd length so r=2 compressor has partial state!).
+    let prompt: Vec<u32> = vec![1, 2, 3, 4, 5, 6, 7, 8, 9];
+    let opts = Dsv41CaptureOpts {
+        capture_dfly2_target_layers: vec![4, 5],
+        ..Dsv41CaptureOpts::default()
+    };
+    engine
+        .forward_tokens(&mut st_ref, &prompt, 0, &opts)
+        .unwrap();
+    engine
+        .forward_tokens(&mut st_rb, &prompt, 0, &opts)
+        .unwrap();
+
+    // Advance reference by 2 tokens sequentially (9 -> 10 -> 11).
+    engine.forward_tokens(&mut st_ref, &[10], 9, &opts).unwrap();
+    engine
+        .forward_tokens(&mut st_ref, &[20], 10, &opts)
+        .unwrap();
+
+    // Advance rollback state by 6 tokens in one verify pass ([10, 20, 30, 40, 50, 60] at 9..15),
+    // overwriting SWA ring slots and advancing r=2 compressor by 3 groups, then roll back to 11!
+    let verify_opts = Dsv41CaptureOpts {
+        full_logits: true,
+        capture_dfly2_target_layers: vec![4, 5],
+        record_rollback_snapshot: true,
+        ..Dsv41CaptureOpts::default()
+    };
+    engine
+        .forward_tokens(&mut st_rb, &[10, 20, 30, 40, 50, 60], 9, &verify_opts)
+        .unwrap();
+    st_rb.rollback_to(11).unwrap();
+
+    assert_eq!(st_rb.seq_len, st_ref.seq_len);
+    assert_eq!(
+        st_rb.max_cache_diff(&st_ref),
+        0.0,
+        "rollback_to must restore SWA/Compressor/Indexer/Engram caches bit-exact!"
+    );
+    assert_eq!(st_rb.dfly2_last_topk_idxs, st_ref.dfly2_last_topk_idxs);
+    assert_eq!(
+        st_rb.dfly2_last_final_norm_hidden,
+        st_ref.dfly2_last_final_norm_hidden
+    );
+
+    // Next decode token after rollback MUST produce bit-exact identical logits!
+    let l_ref = engine
+        .forward_tokens(&mut st_ref, &[77], 11, &opts)
+        .unwrap()
+        .logits
+        .unwrap();
+    let l_rb = engine
+        .forward_tokens(&mut st_rb, &[77], 11, &opts)
+        .unwrap()
+        .logits
+        .unwrap();
+    let max_d = l_ref
+        .iter()
+        .zip(&l_rb)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert_eq!(max_d, 0.0, "post-rollback logits differed by {max_d}");
+}
+
+/// Generates a binary De Bruijn sequence `B(2, n)` containing every `n`-bit tuple as a contiguous
+/// window, extended by `extra` wrap-around bits so every window has continuation tokens.
+fn de_bruijn_binary(n: usize, extra: usize) -> Vec<u32> {
+    fn db(t: usize, p: usize, n: usize, a: &mut [usize], seq: &mut Vec<u32>) {
+        if t > n {
+            if n.is_multiple_of(p) {
+                for &v in &a[1..=p] {
+                    seq.push(v as u32);
+                }
+            }
+        } else {
+            a[t] = a[t - p];
+            db(t + 1, p, n, a, seq);
+            for j in (a[t - p] + 1)..2 {
+                a[t] = j;
+                db(t + 1, t, n, a, seq);
+            }
+        }
+    }
+    let mut a = vec![0usize; 2 * n];
+    let mut seq = Vec::with_capacity((1usize << n) + n + extra);
+    db(1, 1, n, &mut a, &mut seq);
+    let wrap = n + extra;
+    for i in 0..wrap {
+        seq.push(seq[i]);
+    }
+    seq
+}
+
+#[test]
+fn prompt_lookup_and_hybrid_modes_fire_hits_and_match_plain_bit_exact() {
+    let mut cfg = Dsv41Config::synthetic_small();
+    cfg.vocab_size = 4;
+    cfg.bos_token_id = 0;
+    cfg.eos_token_id = 1;
+    cfg.pad_token_id = 0;
+    cfg.engram_pad_token_id = 0;
+    cfg.image_token_id = 3;
+    cfg.dspark_noise_token_id = 2;
+    cfg.engram_compressed_vocab_size = 4;
+    let mut weights = Dsv41ModelWeights::new_synthetic(&cfg, 9090);
+    // Make row 1 = -row 0 and rows 2..4 = 0 in `head` & `markov_head.head` so argmax is always
+    // in {0, 1} (max(x, -x) >= 0), matching B(2, 7) on EVERY round!
+    if let Some(crate::dsv41::Dsv41LinearWeight::Fp32 {
+        ref mut data,
+        in_dim,
+        ..
+    }) = weights.head
+    {
+        for c in 0..in_dim {
+            let v0 = data[c];
+            data[in_dim + c] = -v0;
+            data[2 * in_dim + c] = 0.0;
+            data[3 * in_dim + c] = 0.0;
+        }
+    }
+    if let Some(last_mtp) = weights.mtp.last_mut()
+        && let Some(ref mut mh) = last_mtp.markov_head
+        && let crate::dsv41::Dsv41LinearWeight::Fp32 {
+            ref mut data,
+            in_dim,
+            ..
+        } = mh.head
+    {
+        for c in 0..in_dim {
+            let v0 = data[c];
+            data[in_dim + c] = -v0;
+            data[2 * in_dim + c] = 0.0;
+            data[3 * in_dim + c] = 0.0;
+        }
+    }
+    let weights = Arc::new(weights);
+    let engine = Arc::new(Dsv41CpuEngine::new(Arc::clone(&weights)).unwrap());
+    let dfly_cfg = Dfly2Config::synthetic_for_target(&cfg, vec![4, 5]);
+    let dfly_weights = Dfly2Weights::new_synthetic(&dfly_cfg, 9191);
+
+    // Every 7-gram of {0, 1} (and every 6-gram + T1 in {0, 1}) appears in B(2, 7)!
+    let prompt = de_bruijn_binary(7, 10);
+    let n_gen = 16usize;
+
+    let mut plain = Dsv41SpecSession::new(Arc::clone(&engine), Dsv41SpecMode::None).unwrap();
+    let plain_toks = plain.generate(&prompt, n_gen).unwrap();
+    assert!(plain_toks.iter().all(|&t| t <= 1));
+
+    // 1. Standalone PromptLookup fires hits and matches Plain bit-exact.
+    let mut pl = Dsv41SpecSession::new(Arc::clone(&engine), Dsv41SpecMode::PromptLookup).unwrap();
+    let pl_toks = pl.generate(&prompt, n_gen).unwrap();
+    assert_eq!(pl_toks, plain_toks, "PromptLookup diverged from Plain!");
+    assert!(
+        pl.stats().lookup_rounds > 0,
+        "expected PromptLookup hits on B(2, 7), got {:?}",
+        pl.stats()
+    );
+    assert!(pl.target_state().max_cache_diff(plain.target_state()) < 1e-6);
+
+    // 2. Hybrid DSparkWithLookup fires T1-gated lookup hits and matches Plain bit-exact.
+    let mut dspark_pl =
+        Dsv41SpecSession::new(Arc::clone(&engine), Dsv41SpecMode::DSparkWithLookup).unwrap();
+    let dspark_pl_toks = dspark_pl.generate(&prompt, n_gen).unwrap();
+    assert_eq!(dspark_pl_toks, plain_toks, "DSparkWithLookup diverged!");
+    assert!(
+        dspark_pl.stats().lookup_rounds > 0,
+        "expected DSparkWithLookup hits on B(2, 7), got {:?}",
+        dspark_pl.stats()
+    );
+    assert!(
+        dspark_pl
+            .target_state()
+            .max_cache_diff(plain.target_state())
+            < 1e-6
+    );
+
+    // 3. Hybrid DFly2WithLookup fires T1-gated lookup hits and matches Plain bit-exact.
+    let dfly_dr = Dfly2Drafter::new(Arc::clone(&weights), dfly_weights).unwrap();
+    let mut dfly_pl = Dsv41SpecSession::new(Arc::clone(&engine), Dsv41SpecMode::DFly2WithLookup)
+        .unwrap()
+        .with_dfly2(dfly_dr);
+    let dfly_pl_toks = dfly_pl.generate(&prompt, n_gen).unwrap();
+    assert_eq!(dfly_pl_toks, plain_toks, "DFly2WithLookup diverged!");
+    assert!(
+        dfly_pl.stats().lookup_rounds > 0,
+        "expected DFly2WithLookup hits on B(2, 7), got {:?}",
+        dfly_pl.stats()
+    );
+    assert!(dfly_pl.target_state().max_cache_diff(plain.target_state()) < 1e-6);
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn bf16_experts_to_mxfp4(
+    data: &[u16],
+    num_experts: usize,
+    out_dim: usize,
+    in_dim: usize,
+) -> (Vec<u8>, Vec<u8>) {
+    let q_cols = in_dim / 2;
+    let s_cols = in_dim / 32;
+    let n_rows = num_experts * out_dim;
+    let mut weight = vec![0u8; n_rows * q_cols];
+    let mut scale = vec![0u8; n_rows * s_cols];
+    let encode_e2m1 = |v: f32| -> u8 {
+        const MAGS: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+        let sign = if v < 0.0 { 8u8 } else { 0u8 };
+        let av = v.abs();
+        let mut best = 0u8;
+        let mut best_d = f32::INFINITY;
+        for (i, &m) in MAGS.iter().enumerate() {
+            let d = (av - m).abs();
+            if d < best_d {
+                best_d = d;
+                best = i as u8;
+            }
+        }
+        sign | best
+    };
+    for r in 0..n_rows {
+        let src = &data[r * in_dim..(r + 1) * in_dim];
+        for b in 0..s_cols {
+            let mut amax = 0.0f32;
+            for j in 0..32 {
+                amax = amax.max(bf16_bits_to_f32(src[b * 32 + j]).abs());
+            }
+            let target_sc = (amax / 6.0).max(2.0f32.powi(-126));
+            let exp_i = target_sc.log2().ceil().clamp(-126.0, 127.0) as i32;
+            let sb = u8::try_from(exp_i + 127).expect("exp_i in -126..=127");
+            let sc = 2.0f32.powi(exp_i);
+            scale[r * s_cols + b] = sb;
+            let inv_sc = 1.0 / sc;
+            for j in 0..16 {
+                let lo = encode_e2m1(bf16_bits_to_f32(src[b * 32 + 2 * j]) * inv_sc);
+                let hi = encode_e2m1(bf16_bits_to_f32(src[b * 32 + 2 * j + 1]) * inv_sc);
+                weight[r * q_cols + b * 16 + j] = lo | (hi << 4);
+            }
+        }
+    }
+    (weight, scale)
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "comprehensive live CUDA vs CPU parity test across all 5 MoE formats, 2-stage PP, and DSpark/DFly-2/Lookup spec"
+)]
+fn dsv41_cuda_matches_cpu_parity() {
+    use crate::dsv41::{Dsv41CudaEngine, Dsv41CudaSpecSession};
+
+    let assert_cpu_cuda_parity = |label: &str, weights: Arc<Dsv41ModelWeights>, prompt: &[u32]| {
+        let cpu = Dsv41CpuEngine::new(Arc::clone(&weights)).expect("cpu engine");
+        let cuda = Dsv41CudaEngine::new(weights, 0).expect("cuda engine");
+
+        let mut cpu_st = cpu.new_state().expect("cpu state");
+        let mut cuda_st = cuda.new_state().expect("cuda state");
+        let opts = Dsv41CaptureOpts::default();
+
+        // Prefill
+        let cpu_pre = cpu
+            .forward_tokens(&mut cpu_st, prompt, 0, &opts)
+            .expect("cpu prefill")
+            .logits
+            .expect("cpu prefill logits");
+        let cuda_pre = cuda
+            .forward_tokens_cuda(&mut cuda_st, prompt, 0, &opts)
+            .expect("cuda prefill")
+            .logits
+            .expect("cuda prefill logits");
+
+        let pre_max_diff = cpu_pre
+            .iter()
+            .zip(&cuda_pre)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let pre_cos = cosine_sim(&cpu_pre, &cuda_pre);
+        let pre_cpu_tok = argmax_f32(&cpu_pre);
+        let pre_cuda_tok = argmax_f32(&cuda_pre);
+        eprintln!(
+            "[{label}] prefill: max_abs_diff={pre_max_diff:.5} cos={pre_cos:.6} cpu_tok={pre_cpu_tok} cuda_tok={pre_cuda_tok}"
+        );
+        assert!(
+            pre_max_diff < 5e-2,
+            "[{label}] prefill max_abs_diff {pre_max_diff} >= 5e-2"
+        );
+        assert!(
+            pre_cos > 0.999,
+            "[{label}] prefill cosine sim {pre_cos} <= 0.999"
+        );
+        assert_eq!(
+            pre_cuda_tok, pre_cpu_tok,
+            "[{label}] prefill argmax token mismatch"
+        );
+
+        // Multi-step decode (4 steps crossing SWA wrap and r=2 compressor boundaries)
+        let mut tok = pre_cpu_tok;
+        for step in 0..4usize {
+            let pos = prompt.len() + step;
+            let cpu_l = cpu
+                .forward_tokens(&mut cpu_st, &[tok], pos, &opts)
+                .expect("cpu step")
+                .logits
+                .expect("cpu step logits");
+            let cuda_l = cuda
+                .forward_tokens_cuda(&mut cuda_st, &[tok], pos, &opts)
+                .expect("cuda step")
+                .logits
+                .expect("cuda step logits");
+            let md = cpu_l
+                .iter()
+                .zip(&cuda_l)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            let cs = cosine_sim(&cpu_l, &cuda_l);
+            let ct = argmax_f32(&cpu_l);
+            let gt = argmax_f32(&cuda_l);
+            eprintln!(
+                "[{label}] decode step {step} (pos={pos}): max_abs_diff={md:.5} cos={cs:.6} cpu_tok={ct} cuda_tok={gt}"
+            );
+            assert!(md < 5e-2, "[{label}] step {step} max_abs_diff {md} >= 5e-2");
+            assert!(cs > 0.999, "[{label}] step {step} cos {cs} <= 0.999");
+            assert_eq!(gt, ct, "[{label}] step {step} argmax mismatch");
+            tok = ct;
+        }
+    };
+
+    let prompt: Vec<u32> = vec![3, 7, 11, 5, 19, 2, 13, 29, 4];
+
+    // 1. BF16 routed experts (full 6-layer synthetic_small with SWA + r=2 + r=1 + Engram + mHC-4).
+    //    Use vocab_size=32 so synthetic Gaussian top-1/top-2 logit margins stay above BF16 ULP (~0.002).
+    let mut cfg = Dsv41Config::synthetic_small();
+    cfg.vocab_size = 32;
+    cfg.image_token_id = 31;
+    cfg.dspark_noise_token_id = 30;
+    cfg.engram_compressed_vocab_size = 32;
+    let mut bf16_raw = Dsv41ModelWeights::new_synthetic(&cfg, 7001);
+    // Give synthetic router biases clear per-expert separation so BF16 vs FP32 doesn't flip
+    // near-0.0005 random Gaussian ties across 6 layers × 8 experts.
+    for (li, lw) in bf16_raw.layers.iter_mut().enumerate() {
+        let ne = lw.ffn.gate_bias.len();
+        for (ei, b) in lw.ffn.gate_bias.iter_mut().enumerate() {
+            *b += 0.15 * (((li * 3 + ei) % ne) as f32);
+        }
+    }
+    let bf16_weights = Arc::new(bf16_raw);
+    assert_cpu_cuda_parity("bf16", Arc::clone(&bf16_weights), &prompt);
+
+    // 2. NVFP4-PE routed experts
+    let mut nvfp4_w = (*bf16_weights).clone();
+    for lw in &mut nvfp4_w.layers {
+        let to_nvfp4 = |ew: &Dsv41ExpertWeight| -> Dsv41ExpertWeight {
+            match ew {
+                Dsv41ExpertWeight::Bf16 {
+                    data,
+                    num_experts,
+                    out_dim,
+                    in_dim,
+                } => {
+                    let (weight, weight_scale, weight_scale_2) =
+                        bf16_experts_to_nvfp4(data, *num_experts, *out_dim, *in_dim);
+                    Dsv41ExpertWeight::Nvfp4 {
+                        weight,
+                        weight_scale,
+                        weight_scale_2,
+                        num_experts: *num_experts,
+                        out_dim: *out_dim,
+                        in_dim: *in_dim,
+                    }
+                }
+                other => other.clone(),
+            }
+        };
+        lw.ffn.experts_w1 = to_nvfp4(&lw.ffn.experts_w1);
+        lw.ffn.experts_w3 = to_nvfp4(&lw.ffn.experts_w3);
+        lw.ffn.experts_w2 = to_nvfp4(&lw.ffn.experts_w2);
+    }
+    assert_cpu_cuda_parity("nvfp4_pe", Arc::new(nvfp4_w), &prompt);
+
+    // 3. MXFP4 routed experts
+    let mut mxfp4_w = (*bf16_weights).clone();
+    for lw in &mut mxfp4_w.layers {
+        let to_mxfp4 = |ew: &Dsv41ExpertWeight| -> Dsv41ExpertWeight {
+            match ew {
+                Dsv41ExpertWeight::Bf16 {
+                    data,
+                    num_experts,
+                    out_dim,
+                    in_dim,
+                } => {
+                    let (weight, scale) =
+                        bf16_experts_to_mxfp4(data, *num_experts, *out_dim, *in_dim);
+                    Dsv41ExpertWeight::Mxfp4 {
+                        weight,
+                        scale,
+                        num_experts: *num_experts,
+                        out_dim: *out_dim,
+                        in_dim: *in_dim,
+                    }
+                }
+                other => other.clone(),
+            }
+        };
+        lw.ffn.experts_w1 = to_mxfp4(&lw.ffn.experts_w1);
+        lw.ffn.experts_w3 = to_mxfp4(&lw.ffn.experts_w3);
+        lw.ffn.experts_w2 = to_mxfp4(&lw.ffn.experts_w2);
+    }
+    assert_cpu_cuda_parity("mxfp4", Arc::new(mxfp4_w), &prompt);
+
+    // 4. AbsVQ-4D-256 (w1/w3/w2) AND AbsVQ-4D-256 (w1/w3) + AbsVQ-8D-4096 (w2)
+    //    (requires hidden_size & moe_intermediate_size divisible by 256 for H_256)
+    let mut cfg_vq = cfg.clone();
+    cfg_vq.hidden_size = 256;
+    cfg_vq.moe_intermediate_size = 256;
+    cfg_vq.num_hidden_layers = 2;
+    cfg_vq.num_nextn_predict_layers = 0;
+    cfg_vq.compress_ratios = vec![0, 1];
+    cfg_vq.kv_source_layer_ids = vec![1];
+    cfg_vq.index_source_layer_ids = vec![1];
+    cfg_vq.candidate_source_layer_id = None;
+    cfg_vq.engram_layer_ids = vec![1];
+    cfg_vq.n_routed_experts = 4;
+    cfg_vq.num_experts_per_tok = 2;
+    let mut base_vq = Dsv41ModelWeights::new_synthetic(&cfg_vq, 7002);
+    for (li, lw) in base_vq.layers.iter_mut().enumerate() {
+        let ne = lw.ffn.gate_bias.len();
+        for (ei, b) in lw.ffn.gate_bias.iter_mut().enumerate() {
+            *b += 0.25 * (((li + ei) % ne) as f32);
+        }
+    }
+
+    let mut absvq_3bpw = base_vq.clone();
+    let mut absvq_29bpw = base_vq;
+    for (li, (lw3, lw29)) in absvq_3bpw
+        .layers
+        .iter_mut()
+        .zip(absvq_29bpw.layers.iter_mut())
+        .enumerate()
+    {
+        let _ = li;
+        let quant_to_4d256 = |ew: &Dsv41ExpertWeight| -> Dsv41ExpertWeight {
+            let Dsv41ExpertWeight::Bf16 {
+                data,
+                num_experts,
+                out_dim,
+                in_dim,
+            } = ew
+            else {
+                unreachable!()
+            };
+            let (wq, ws, gs2) = bf16_experts_to_nvfp4(data, *num_experts, *out_dim, *in_dim);
+            let (codes, scale_bytes) = quantize_nvfp4_slab_to_absvq4d256(
+                &wq,
+                &ws,
+                &gs2,
+                *num_experts * *out_dim,
+                *in_dim,
+                8,
+            );
+            let scales: Vec<u16> = scale_bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes(*c))
+                .collect();
+            Dsv41ExpertWeight::AbsVq4d256 {
+                codes,
+                scales,
+                num_experts: *num_experts,
+                out_dim: *out_dim,
+                in_dim: *in_dim,
+                group_shift: 8,
+            }
+        };
+        let quant_to_4096 = |ew: &Dsv41ExpertWeight| -> Dsv41ExpertWeight {
+            let Dsv41ExpertWeight::Bf16 {
+                data,
+                num_experts,
+                out_dim,
+                in_dim,
+            } = ew
+            else {
+                unreachable!()
+            };
+            let (wq, ws, gs2) = bf16_experts_to_nvfp4(data, *num_experts, *out_dim, *in_dim);
+            let (codes, scale_bytes) = quantize_nvfp4_slab_to_absvq4096(
+                &wq,
+                &ws,
+                &gs2,
+                *num_experts * *out_dim,
+                *in_dim,
+                8,
+            );
+            let scales: Vec<u16> = scale_bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes(*c))
+                .collect();
+            Dsv41ExpertWeight::AbsVq4096 {
+                codes,
+                scales,
+                num_experts: *num_experts,
+                out_dim: *out_dim,
+                in_dim: *in_dim,
+                group_shift: 8,
+            }
+        };
+        let w1_q = quant_to_4d256(&lw3.ffn.experts_w1);
+        let w3_q = quant_to_4d256(&lw3.ffn.experts_w3);
+        let w2_4d = quant_to_4d256(&lw3.ffn.experts_w2);
+        let w2_4096 = quant_to_4096(&lw3.ffn.experts_w2);
+
+        lw3.ffn.experts_w1 = w1_q.clone();
+        lw3.ffn.experts_w3 = w3_q.clone();
+        lw3.ffn.experts_w2 = w2_4d;
+
+        lw29.ffn.experts_w1 = w1_q;
+        lw29.ffn.experts_w3 = w3_q;
+        lw29.ffn.experts_w2 = w2_4096;
+    }
+    let short_prompt = &[3u32, 7, 11, 5, 19];
+    // Also convert Engram wkv & attention wo_b to FP8 block-32x32 UE8M0 on `absvq_3bpw`
+    // so `laminar_gemm_fp8_b32_ue8m0_bf16` is live-verified end-to-end on CUDA vs CPU!
+    let bf16_linear_to_fp8_b32 =
+        |w: &crate::dsv41::Dsv41LinearWeight| -> crate::dsv41::Dsv41LinearWeight {
+            let crate::dsv41::Dsv41LinearWeight::Bf16 {
+                data,
+                out_dim,
+                in_dim,
+            } = w
+            else {
+                return w.clone();
+            };
+            let s_rows = out_dim.div_ceil(32);
+            let s_cols = in_dim.div_ceil(32);
+            let mut weight = vec![0u8; out_dim * in_dim];
+            let mut scale = vec![127u8; s_rows * s_cols];
+            for rb in 0..s_rows {
+                for cb in 0..s_cols {
+                    let r0 = rb * 32;
+                    let r1 = (r0 + 32).min(*out_dim);
+                    let c0 = cb * 32;
+                    let c1 = (c0 + 32).min(*in_dim);
+                    let mut amax = 0.0f32;
+                    for r in r0..r1 {
+                        for c in c0..c1 {
+                            amax = amax.max(bf16_bits_to_f32(data[r * *in_dim + c]).abs());
+                        }
+                    }
+                    let target_sc = (amax / 240.0).max(2.0f32.powi(-126));
+                    let exp_i = target_sc.log2().ceil().clamp(-126.0, 127.0) as i32;
+                    let sb = u8::try_from(exp_i + 127).expect("exp_i in range");
+                    let sc = 2.0f32.powi(exp_i);
+                    scale[rb * s_cols + cb] = sb;
+                    let inv_sc = 1.0 / sc;
+                    for r in r0..r1 {
+                        for c in c0..c1 {
+                            let v = bf16_bits_to_f32(data[r * *in_dim + c]) * inv_sc;
+                            let sign = if v < 0.0 { 0x80u8 } else { 0u8 };
+                            let av = v.abs();
+                            let mut best_b = 0u8;
+                            let mut best_err = f32::INFINITY;
+                            for b in 0u8..0x7Fu8 {
+                                let fv = crate::nvfp4_host::fp8_e4m3_to_f32(b);
+                                let err = (fv - av).abs();
+                                if err < best_err {
+                                    best_err = err;
+                                    best_b = b;
+                                }
+                            }
+                            weight[r * *in_dim + c] = sign | best_b;
+                        }
+                    }
+                }
+            }
+            crate::dsv41::Dsv41LinearWeight::Fp8B32Ue8m0 {
+                weight,
+                scale,
+                out_dim: *out_dim,
+                in_dim: *in_dim,
+            }
+        };
+    for lw in &mut absvq_3bpw.layers {
+        lw.attn.wo_b = bf16_linear_to_fp8_b32(&lw.attn.wo_b);
+        if let Some(ref mut eng) = lw.engram {
+            eng.wkv = bf16_linear_to_fp8_b32(&eng.wkv);
+        }
+    }
+    assert_cpu_cuda_parity("absvq4d256_fp8b32_3bpw", Arc::new(absvq_3bpw), short_prompt);
+    assert_cpu_cuda_parity("absvq4096_2.9bpw", Arc::new(absvq_29bpw), short_prompt);
+
+    // 5. 2-stage Pipeline Parallelism `[0..4] -> [4..6]` on CUDA GPU vs single-stage CPU & CUDA
+    let stage0_w = Arc::new(bf16_weights.slice_stage(0, 4).expect("slice 0..4"));
+    let stage1_w = Arc::new(bf16_weights.slice_stage(4, 6).expect("slice 4..6"));
+    let cuda_s0 = Dsv41CudaEngine::new(stage0_w, 0).expect("cuda stage 0");
+    let cuda_s1 = Dsv41CudaEngine::new(stage1_w, 0).expect("cuda stage 1");
+    let cpu_full = Dsv41CpuEngine::new(Arc::clone(&bf16_weights)).expect("cpu full");
+
+    let mut st0 = cuda_s0.new_state().expect("st0");
+    let mut st1 = cuda_s1.new_state().expect("st1");
+    let mut st_cpu = cpu_full.new_state().expect("st_cpu");
+    let opts = Dsv41CaptureOpts::default();
+
+    let o0 = cuda_s0
+        .forward_stage_cuda(&mut st0, Some(&prompt), None, 0, &opts)
+        .expect("stage0 prefill");
+    let o1 = cuda_s1
+        .forward_stage_cuda(&mut st1, None, Some(&o0.boundary), 0, &opts)
+        .expect("stage1 prefill");
+    let ref_pre = cpu_full
+        .forward_tokens(&mut st_cpu, &prompt, 0, &opts)
+        .expect("cpu prefill")
+        .logits
+        .expect("cpu logits");
+    let pp_pre = o1.logits.expect("stage1 logits");
+    let pp_md = ref_pre
+        .iter()
+        .zip(&pp_pre)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    let pp_cos = cosine_sim(&ref_pre, &pp_pre);
+    eprintln!("[pp_2stage] prefill: max_abs_diff={pp_md:.5} cos={pp_cos:.6}");
+    assert!(pp_md < 5e-2, "2-stage PP prefill diff {pp_md} >= 5e-2");
+    assert!(pp_cos > 0.999, "2-stage PP prefill cos {pp_cos} <= 0.999");
+    assert_eq!(argmax_f32(&pp_pre), argmax_f32(&ref_pre));
+
+    let mut tok = argmax_f32(&ref_pre);
+    for step in 0..3usize {
+        let pos = prompt.len() + step;
+        let s0 = cuda_s0
+            .forward_stage_cuda(&mut st0, Some(&[tok]), None, pos, &opts)
+            .expect("stage0 step");
+        let s1 = cuda_s1
+            .forward_stage_cuda(&mut st1, None, Some(&s0.boundary), pos, &opts)
+            .expect("stage1 step");
+        let rc = cpu_full
+            .forward_tokens(&mut st_cpu, &[tok], pos, &opts)
+            .expect("cpu step")
+            .logits
+            .expect("cpu step logits");
+        let pl = s1.logits.expect("stage1 step logits");
+        let md = rc
+            .iter()
+            .zip(&pl)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let cs = cosine_sim(&rc, &pl);
+        assert!(md < 5e-2, "2-stage PP step {step} diff {md} >= 5e-2");
+        assert!(cs > 0.999, "2-stage PP step {step} cos {cs} <= 0.999");
+        assert_eq!(argmax_f32(&pl), argmax_f32(&rc));
+        tok = argmax_f32(&rc);
+    }
+
+    // 6. Speculative decoding on CUDA GPU: Plain == DSpark == DFly-2 == PromptLookup == Hybrids == CPU Plain!
+    let cuda_full =
+        Arc::new(Dsv41CudaEngine::new(Arc::clone(&bf16_weights), 0).expect("cuda full"));
+    let cpu_arc = Arc::new(cpu_full);
+    let dfly_cfg = Dfly2Config::synthetic_for_target(&cfg, vec![4, 5]);
+    let dfly_weights = Dfly2Weights::new_synthetic(&dfly_cfg, 7003);
+
+    let n_cpu_gpu = 6usize;
+    let n_gen = 12usize;
+    let mut cpu_plain = Dsv41SpecSession::new(cpu_arc, Dsv41SpecMode::None).unwrap();
+    let cpu_tokens = cpu_plain.generate(&prompt, n_cpu_gpu).unwrap();
+
+    let mut gpu_plain =
+        Dsv41CudaSpecSession::new(Arc::clone(&cuda_full), Dsv41SpecMode::None).unwrap();
+    let gpu_plain_tokens = gpu_plain.generate(&prompt, n_gen).unwrap();
+    assert_eq!(
+        &gpu_plain_tokens[..n_cpu_gpu],
+        cpu_tokens.as_slice(),
+        "GPU plain decode tokens diverged from CPU plain"
+    );
+
+    let mut gpu_dspark =
+        Dsv41CudaSpecSession::new(Arc::clone(&cuda_full), Dsv41SpecMode::DSpark).unwrap();
+    let gpu_dspark_tokens = gpu_dspark.generate(&prompt, n_gen).unwrap();
+    assert_eq!(
+        gpu_dspark_tokens, gpu_plain_tokens,
+        "GPU DSpark greedy decode diverged from GPU plain"
+    );
+    assert!(gpu_dspark.stats().drafted > 0);
+
+    let dfly_dr1 = Dfly2Drafter::new(Arc::clone(&bf16_weights), dfly_weights.clone()).unwrap();
+    let mut gpu_dfly = Dsv41CudaSpecSession::new(Arc::clone(&cuda_full), Dsv41SpecMode::DFly2)
+        .unwrap()
+        .with_dfly2(dfly_dr1);
+    let gpu_dfly_tokens = gpu_dfly.generate(&prompt, n_gen).unwrap();
+    assert_eq!(
+        gpu_dfly_tokens, gpu_plain_tokens,
+        "GPU DFly-2 greedy decode diverged from GPU plain"
+    );
+    assert!(gpu_dfly.stats().drafted > 0);
+
+    let mut gpu_dspark_pl =
+        Dsv41CudaSpecSession::new(Arc::clone(&cuda_full), Dsv41SpecMode::DSparkWithLookup).unwrap();
+    let gpu_dspark_pl_tokens = gpu_dspark_pl.generate(&prompt, n_gen).unwrap();
+    assert_eq!(
+        gpu_dspark_pl_tokens, gpu_plain_tokens,
+        "GPU DSparkWithLookup greedy decode diverged from GPU plain"
+    );
+
+    let dfly_dr2 = Dfly2Drafter::new(Arc::clone(&bf16_weights), dfly_weights).unwrap();
+    let mut gpu_dfly_pl =
+        Dsv41CudaSpecSession::new(Arc::clone(&cuda_full), Dsv41SpecMode::DFly2WithLookup)
+            .unwrap()
+            .with_dfly2(dfly_dr2);
+    let gpu_dfly_pl_tokens = gpu_dfly_pl.generate(&prompt, n_gen).unwrap();
+    assert_eq!(
+        gpu_dfly_pl_tokens, gpu_plain_tokens,
+        "GPU DFly2WithLookup greedy decode diverged from GPU plain"
+    );
+
+    eprintln!(
+        "[dsv41_cuda_matches_cpu_parity] ALL PASSED (BF16, NVFP4-PE, MXFP4, AbsVQ-4D-256, AbsVQ-8D-4096, 2-stage PP, DSpark, DFly-2, Hybrids)!"
+    );
+}

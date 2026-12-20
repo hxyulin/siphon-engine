@@ -62,9 +62,27 @@ struct Args {
         value_parser = ["auto", "tcp", "rdma"]
     )]
     pp_transport: String,
-    /// Optional comma-separated per-stage layer counts for pipeline parallelism (e.g. `20,32`).
-    #[arg(long, value_name = "COUNTS", value_delimiter = ',')]
-    layer_split: Vec<usize>,
+    /// Optional comma-separated per-stage layer counts for pipeline parallelism, or `auto`
+    /// to derive the optimal split via Laminar's cluster planner (e.g. `auto` or `20,32`).
+    #[arg(long, value_name = "AUTO|COUNTS")]
+    layer_split: Option<String>,
+    /// Opt-in Tier-2 host CPU RAM budget for hybrid GPU+CPU placement (`0` = off [default], `64G`, `64GiB`, or `auto`).
+    #[arg(long, value_name = "SIZE", default_value = "0")]
+    cpu_ram: String,
+    /// Optional heterogeneous remote peer hardware specs for auto-split cluster planning.
+    #[arg(long = "peer-specs", value_name = "SPEC")]
+    peer_specs: Vec<String>,
+    /// Speculative decoding mode (`auto`, `none`, `dspark`, `dfly2`, `dflash2`, `lookup`, `dspark+lookup`, `dfly2+lookup`).
+    #[arg(
+        long,
+        value_name = "MODE",
+        default_value = "auto",
+        value_parser = ["auto", "none", "dspark", "dfly2", "dflash2", "lookup", "dspark+lookup", "dfly2+lookup"]
+    )]
+    spec: String,
+    /// External DFly-2 drafter directory (DeepSeek-V4.1 zero-KV-cache drafter).
+    #[arg(long, value_name = "DIR", value_hint = ValueHint::DirPath)]
+    dfly2: Option<PathBuf>,
     /// Optional local stage 0 half-open layer range (`0..K`) when pairing with `--pp-peers`.
     #[arg(long, value_name = "START..END")]
     layers: Option<String>,
@@ -266,6 +284,14 @@ impl Args {
             .parse()
             .unwrap_or(siphon_runtime::RdmaTransport::Auto)
     }
+
+    fn parsed_layer_split(&self) -> anyhow::Result<Vec<usize>> {
+        crate::plan::placement::parse_layer_split_arg(self.layer_split.as_deref())
+    }
+
+    fn parsed_cpu_ram_bytes(&self) -> anyhow::Result<u64> {
+        crate::plan::placement::parse_cpu_ram_arg(&self.cpu_ram)
+    }
 }
 
 fn resolve_bench_backend(requested: &str) -> anyhow::Result<siphon::BackendKind> {
@@ -367,6 +393,10 @@ fn run_vulkan(_args: &Args) -> anyhow::Result<()> {
 pub fn run(mut matches: ArgMatches) -> anyhow::Result<()> {
     let args = Args::from_arg_matches_mut(&mut matches)?;
     siphon_runtime::jit::set_kernel_bundle_dir(args.kernels.clone());
+    if crate::is_dsv41_checkpoint_dir(&args.model_dir) {
+        let backend = resolve_bench_backend(&args.backend)?;
+        return common::run_dsv41_bench(&args, backend);
+    }
     if args.is_tensor_parallel() {
         anyhow::ensure!(
             args.pp_peers.is_empty(),
@@ -475,8 +505,31 @@ mod tests {
             siphon_runtime::ActivationWireFormat::Fp8E4m3
         );
         assert_eq!(a.pp_transport_mode(), siphon_runtime::RdmaTransport::Rdma);
-        assert_eq!(a.layer_split, vec![20, 32]);
+        assert_eq!(a.parsed_layer_split().unwrap(), vec![20, 32]);
         assert_eq!(a.layers.as_deref(), Some("0..20"));
+
+        let m_auto = command()
+            .try_get_matches_from([
+                "bench",
+                "/tmp/model",
+                "--layer-split",
+                "auto",
+                "--cpu-ram",
+                "64G",
+                "--spec",
+                "dspark+lookup",
+                "--dfly2",
+                "/tmp/dfly2",
+            ])
+            .expect("bench auto/cpu-ram/spec/dfly2 flags");
+        let a_auto = Args::from_arg_matches(&m_auto).expect("from_arg_matches");
+        assert_eq!(a_auto.parsed_layer_split().unwrap(), Vec::<usize>::new());
+        assert_eq!(
+            a_auto.parsed_cpu_ram_bytes().unwrap(),
+            64 * 1024 * 1024 * 1024
+        );
+        assert_eq!(a_auto.spec, "dspark+lookup");
+        assert_eq!(a_auto.dfly2, Some(PathBuf::from("/tmp/dfly2")));
 
         for (raw, expected) in [
             ("auto", siphon_runtime::RdmaTransport::Auto),

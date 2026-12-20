@@ -20,7 +20,7 @@ pub mod tune;
 
 pub use catalog::{
     CANONICAL_KERNELS, KernelUnit, MISTRAL5_KERNELS, canonical_bundle_spec_for_arch_spec,
-    canonical_bundle_spec_for_generic_decoder,
+    canonical_bundle_spec_for_dsv41, canonical_bundle_spec_for_generic_decoder,
     canonical_bundle_spec_for_generic_decoder_with_options, canonical_bundle_spec_for_muse_glimmer,
     canonical_programs_for_bundle, emit_canonical_cuda_bundle, emit_canonical_metal_bundle,
     emit_mistral5_metal_source, emit_muse_glimmer_metal_source, plan_units,
@@ -457,5 +457,100 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn dsv41_canonical_bundle_and_arch_spec_frontier_gating() {
+        // 1. DeepSeek-V4.1 bundle helpers cover each MoE family cleanly.
+        let absvq = canonical_bundle_spec_for_dsv41(true, false, false);
+        assert!(absvq.include_frontier_ops);
+        assert_eq!(absvq.moe, CanonicalMoeKind::AbsVqSwiGlu);
+        let absvq_names = absvq.selected_kernel_names();
+        for required in [
+            "laminar_rmsnorm_bf16",
+            "laminar_gemm_bf16",
+            "laminar_gemm_bf16_small_n",
+            "laminar_gemm_fp8_b32_ue8m0_bf16",
+            "laminar_add_inplace_bf16",
+            "laminar_mhc_sinkhorn_f32",
+            "laminar_mhc_pre_bf16",
+            "laminar_mhc_post_bf16",
+            "laminar_gated_stream_inject_bf16",
+            "laminar_rope_interleaved_partial_bf16",
+            "laminar_sparse_kv_attn_sink_bf16",
+            "laminar_indexer_score_bf16",
+            "laminar_moe_router_group_topk",
+            "laminar_clipped_swiglu_bf16",
+            "laminar_fwht256_bf16_to_f32",
+            "laminar_moe_absvq4d256_gate_up_swiglu",
+            "laminar_moe_absvq4d256_w2_combine",
+            "laminar_moe_absvq4096_w2_combine",
+        ] {
+            assert!(
+                absvq_names.contains(&required),
+                "AbsVQ dsv41 bundle missing `{required}`"
+            );
+        }
+
+        let mxfp4 = canonical_bundle_spec_for_dsv41(false, true, false);
+        assert_eq!(mxfp4.moe, CanonicalMoeKind::Mxfp4SwiGlu);
+        assert!(
+            mxfp4
+                .selected_kernel_names()
+                .contains(&"laminar_moe_mxfp4_gate_up_swiglu")
+        );
+
+        let nvfp4_pe = canonical_bundle_spec_for_dsv41(false, false, true);
+        assert_eq!(nvfp4_pe.moe, CanonicalMoeKind::Nvfp4PeSwiGlu);
+        assert!(
+            nvfp4_pe
+                .selected_kernel_names()
+                .contains(&"laminar_moe_nvfp4_pe_gate_up_swiglu")
+        );
+
+        let mixed = canonical_bundle_spec_for_dsv41(true, true, true);
+        assert_eq!(mixed.moe, CanonicalMoeKind::All);
+        let mixed_names = mixed.selected_kernel_names();
+        assert!(mixed_names.contains(&"laminar_moe_bf16_gate_up_swiglu"));
+        assert!(mixed_names.contains(&"laminar_moe_absvq4d256_gate_up_swiglu"));
+        assert!(mixed_names.contains(&"laminar_moe_mxfp4_gate_up_swiglu"));
+        assert!(mixed_names.contains(&"laminar_moe_nvfp4_pe_gate_up_swiglu"));
+
+        // 2. Arch spec frontier gating turns on for DeepSeek-V4.1 and stays off for dense Llama.
+        let ds_spec = siphon::DecoderArchSpec::from_hf_config_str(
+            r#"{
+                "model_type": "deepseek_v41",
+                "hidden_size": 5120,
+                "num_hidden_layers": 4,
+                "vocab_size": 129280,
+                "num_attention_heads": 64,
+                "head_dim": 512,
+                "qk_rope_head_dim": 64,
+                "hc_mult": 4,
+                "n_routed_experts": 384,
+                "num_experts_per_tok": 6,
+                "moe_intermediate_size": 2304,
+                "compress_ratios": [0, 0, 2, 1],
+                "index_source_layer_ids": [2, 3],
+                "scoring_func": "sqrtsoftplus",
+                "swiglu_limit": 10.0
+            }"#,
+        )
+        .expect("parse dsv41 spec");
+        let ds_bundle = canonical_bundle_spec_for_arch_spec(
+            &ds_spec,
+            vec![
+                CanonicalWeightPrecision::Bf16,
+                CanonicalWeightPrecision::Fp8B32Ue8m0,
+            ],
+            Some(CanonicalKvPrecision::Bf16),
+            vec![CanonicalAttentionKind::GqaSingleSlot],
+        );
+        assert!(ds_bundle.include_frontier_ops);
+
+        // Dense Muse Glimmer stays lean (no frontier bloat).
+        let mg = canonical_bundle_spec_for_muse_glimmer();
+        assert!(!mg.include_frontier_ops);
+        assert_eq!(mg.moe, CanonicalMoeKind::None);
     }
 }

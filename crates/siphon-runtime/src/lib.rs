@@ -41,6 +41,9 @@
 pub mod absvq;
 pub mod decoder_engine;
 pub mod dflash2_generic;
+pub mod dsv41;
+pub mod dsv41_pack;
+pub mod engram;
 pub mod host_sampling;
 pub mod jit;
 pub mod kv_pool;
@@ -50,6 +53,7 @@ pub(crate) mod mistral5_loader;
 pub mod mistral5_pack;
 pub mod mistral5_types;
 pub mod nvfp4_host;
+pub mod prompt_lookup;
 pub mod weight_loader;
 
 #[cfg(target_os = "macos")]

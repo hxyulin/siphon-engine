@@ -498,6 +498,14 @@ pub struct Options {
     pub pp_transport: siphon_runtime::RdmaTransport,
     /// Optional explicit per-stage layer counts for pipeline parallelism (`--layer-split`).
     pub layer_split: Vec<usize>,
+    /// Opt-in Tier-2 host CPU RAM offload budget (`--cpu-ram`, `0` = disabled).
+    pub cpu_ram_bytes: u64,
+    /// Optional heterogeneous remote peer hardware specs for auto-split cluster planning.
+    pub peer_specs: Vec<String>,
+    /// Unified speculative decoding mode (`auto`, `none`, `dspark`, `dfly2`, `dflash2`, `lookup`, `dspark+lookup`, `dfly2+lookup`).
+    pub spec_mode: String,
+    /// Optional external DFly-2 drafter directory (`--dfly2`).
+    pub dfly2: Option<PathBuf>,
     /// Auto-select weight precision from checkpoint metadata (`--weights auto` or `--preset`).
     pub auto_weights: bool,
     /// Optional runtime output-space directional ablation file (`--abliterate`, Qwen 4 only).
@@ -585,6 +593,10 @@ impl Options {
             pp_compress: siphon_runtime::ActivationWireFormat::Bf16,
             pp_transport: siphon_runtime::RdmaTransport::Auto,
             layer_split: Vec::new(),
+            cpu_ram_bytes: 0,
+            peer_specs: Vec::new(),
+            spec_mode: "auto".to_owned(),
+            dfly2: None,
             auto_weights: false,
             abliterate: None,
             abliterate_scale: 1.0,

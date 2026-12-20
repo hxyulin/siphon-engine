@@ -1130,7 +1130,7 @@ dependencies = [
 [[package]]
 name = "laminar-core"
 version = "0.3.0"
-source = "git+https://github.com/hxyulin/laminar.git?rev=5f2e6b5562134e277dc9400040526d6f3d50e29c#5f2e6b5562134e277dc9400040526d6f3d50e29c"
+source = "git+https://github.com/hxyulin/laminar.git?rev=f8a0b982a6551270bf7b0288a7881c59fb7915b6#f8a0b982a6551270bf7b0288a7881c59fb7915b6"
 dependencies = [
  "anyhow",
  "serde",
@@ -1140,7 +1140,7 @@ dependencies = [
 [[package]]
 name = "laminar-runtime"
 version = "0.3.0"
-source = "git+https://github.com/hxyulin/laminar.git?rev=5f2e6b5562134e277dc9400040526d6f3d50e29c#5f2e6b5562134e277dc9400040526d6f3d50e29c"
+source = "git+https://github.com/hxyulin/laminar.git?rev=f8a0b982a6551270bf7b0288a7881c59fb7915b6#f8a0b982a6551270bf7b0288a7881c59fb7915b6"
 dependencies = [
  "anyhow",
  "ash",
@@ -1997,6 +1997,8 @@ dependencies = [
  "siphon-engine",
  "siphon-kernels",
  "tempfile",
+ "unicode-normalization-alignments",
+ "unicode_categories",
 ]
 
 [[package]]

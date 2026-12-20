@@ -336,9 +336,27 @@ struct GpuOptions {
         env = "SIPHON_PP_TRANSPORT"
     )]
     pp_transport: PpTransport,
-    /// Optional comma-separated per-stage layer counts for pipeline parallelism (e.g. `20,32`).
-    #[arg(long, value_name = "COUNTS", value_delimiter = ',')]
-    layer_split: Vec<usize>,
+    /// Optional comma-separated per-stage layer counts for pipeline parallelism, or `auto`
+    /// to derive the optimal split via Laminar's cluster planner (e.g. `auto` or `20,32`).
+    #[arg(long, value_name = "AUTO|COUNTS")]
+    layer_split: Option<String>,
+    /// Opt-in Tier-2 host CPU RAM budget for hybrid GPU+CPU placement (`0` = off [default], `64G`, `64GiB`, or `auto`).
+    #[arg(long, value_name = "SIZE", default_value = "0")]
+    cpu_ram: String,
+    /// Optional heterogeneous remote peer hardware specs for auto-split cluster planning.
+    #[arg(long = "peer-specs", value_name = "SPEC")]
+    peer_specs: Vec<String>,
+    /// Unified speculative decoding mode (`auto`, `none`, `dspark`, `dfly2`, `dflash2`, `lookup`, `dspark+lookup`, `dfly2+lookup`).
+    #[arg(
+        long,
+        value_name = "MODE",
+        default_value = "auto",
+        value_parser = ["auto", "none", "dspark", "dfly2", "dflash2", "lookup", "dspark+lookup", "dfly2+lookup"]
+    )]
+    spec: String,
+    /// External DFly-2 speculative drafter directory (DeepSeek-V4.1 zero-KV-cache drafter).
+    #[arg(long, value_name = "DIR", value_hint = ValueHint::DirPath)]
+    dfly2: Option<PathBuf>,
     /// Set the CUDA KV pool size or the MLX per-request context limit.
     /// Defaults to the largest CUDA pool that fits or 8192 positions in MLX.
     #[arg(long, value_name = "POSITIONS", value_parser = RangedU64ValueParser::<usize>::new().range(1..))]
@@ -754,7 +772,13 @@ impl Cli {
                 pp_peers: gpu.pp_peers,
                 pp_compress: gpu.pp_compress.to_wire_format(),
                 pp_transport: gpu.pp_transport.to_rdma_transport(),
-                layer_split: gpu.layer_split,
+                layer_split: crate::plan::placement::parse_layer_split_arg(
+                    gpu.layer_split.as_deref(),
+                )?,
+                cpu_ram_bytes: crate::plan::placement::parse_cpu_ram_arg(&gpu.cpu_ram)?,
+                peer_specs: gpu.peer_specs,
+                spec_mode: gpu.spec,
+                dfly2: gpu.dfly2,
                 auto_weights,
                 abliterate: self.abliterate,
                 abliterate_scale: self.abliterate_scale,
@@ -1215,5 +1239,26 @@ mod tests {
         let tp = try_parse_from(["model", "--devices", "0,1", "--parallel", "tp"])
             .expect("TP serve flags");
         assert_eq!(tp.engine.parallel, engine::ParallelMode::TensorParallel);
+
+        let auto_split = try_parse_from([
+            "model",
+            "--devices",
+            "0,1",
+            "--parallel",
+            "auto",
+            "--layer-split",
+            "auto",
+            "--cpu-ram",
+            "64G",
+            "--spec",
+            "dfly2+lookup",
+            "--dfly2",
+            "/tmp/dfly2",
+        ])
+        .expect("serve auto-split + cpu-ram + spec + dfly2 flags");
+        assert_eq!(auto_split.engine.layer_split, Vec::<usize>::new());
+        assert_eq!(auto_split.engine.cpu_ram_bytes, 64 * 1024 * 1024 * 1024);
+        assert_eq!(auto_split.engine.spec_mode, "dfly2+lookup");
+        assert_eq!(auto_split.engine.dfly2, Some(PathBuf::from("/tmp/dfly2")));
     }
 }

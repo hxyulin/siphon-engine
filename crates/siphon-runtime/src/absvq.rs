@@ -385,19 +385,10 @@ impl AbsVqCodebook {
         Self { k, vecs, half_n2 }
     }
 
-    /// Finds `(proto_idx, sign_mask_u8)` minimizing `||u - sgn * cb[idx]||^2`.
+    /// Finds `proto_idx` minimizing `||a - cb[idx]||^2` for a non-negative 8D vector `a`.
+    #[inline]
     #[must_use]
-    pub fn encode_vec8(&self, u: &[f32; 8]) -> (u16, u8) {
-        let mut a = [0.0f32; 8];
-        let mut sgn = 0u8;
-        for j in 0..8 {
-            if u[j] < 0.0 {
-                sgn |= 1u8 << j;
-                a[j] = -u[j];
-            } else {
-                a[j] = u[j];
-            }
-        }
+    pub fn encode_abs_vec8(&self, a: &[f32; 8]) -> u16 {
         let mut best_score = f32::NEG_INFINITY;
         let mut best_idx = 0usize;
         for (idx, (c, &hn2)) in self.vecs.iter().zip(self.half_n2.iter()).enumerate() {
@@ -416,7 +407,23 @@ impl AbsVqCodebook {
             }
         }
         #[expect(clippy::cast_possible_truncation, reason = "codebook size <= 4096")]
-        (best_idx as u16, sgn)
+        (best_idx as u16)
+    }
+
+    /// Finds `(proto_idx, sign_mask_u8)` minimizing `||u - sgn * cb[idx]||^2`.
+    #[must_use]
+    pub fn encode_vec8(&self, u: &[f32; 8]) -> (u16, u8) {
+        let mut a = [0.0f32; 8];
+        let mut sgn = 0u8;
+        for j in 0..8 {
+            if u[j] < 0.0 {
+                sgn |= 1u8 << j;
+                a[j] = -u[j];
+            } else {
+                a[j] = u[j];
+            }
+        }
+        (self.encode_abs_vec8(&a), sgn)
     }
 }
 
@@ -592,6 +599,100 @@ pub fn encode_row_absvq4096(
                 idxs[lane] = idx;
                 sgns[lane] = sgn;
             }
+        }
+
+        let dst = &mut payload_out[ch * 80..(ch + 1) * 80];
+        for p in 0..16 {
+            let a = idxs[2 * p];
+            let b = idxs[2 * p + 1];
+            dst[p * 3] = (a & 0xFF) as u8;
+            dst[p * 3 + 1] = ((a >> 8) as u8 & 0x0F) | (((b & 0x0F) as u8) << 4);
+            dst[p * 3 + 2] = (b >> 4) as u8;
+        }
+        dst[48..80].copy_from_slice(&sgns);
+    }
+}
+
+/// Encodes an FP32 row (`k % 256 == 0`) into `AbsVQ-8D-4096` (`80B / 256w` packed payload + `f16` scales)
+/// using 9-point multi-start scale-grid coordinate descent (`GRID=9, CD=2`).
+pub fn encode_row_absvq4096_grid9_cd2(
+    row: &[f32],
+    cb: &AbsVqCodebook,
+    group_shift: u32,
+    payload_out: &mut [u8],
+    scales_out: &mut [f16],
+) {
+    assert_eq!(cb.k, 4096);
+    let k = row.len();
+    assert_eq!(k % 256, 0);
+    let group_size = 1usize << group_shift;
+    assert!(group_size == 64 || group_size == 128 || group_size == 256);
+    let n_v8 = group_size / 8;
+
+    for ch in 0..(k / 256) {
+        let mut buf = [0.0f32; 256];
+        buf.copy_from_slice(&row[ch * 256..(ch + 1) * 256]);
+        fwht_256_inplace(&mut buf);
+
+        let mut idxs = [0u16; 32];
+        let mut sgns = [0u8; 32];
+
+        for g in 0..(256 / group_size) {
+            let g_start = g * group_size;
+            let (g_sgns, abs_g, rms) = split_signs_abs_rms(&buf[g_start..g_start + group_size]);
+
+            let mut best_idxs = [0u16; 32];
+            let mut cur_idxs = [0u16; 32];
+            let mut best_s = f16::from_f32(rms);
+            let mut best_err = f64::INFINITY;
+
+            for &mult in &ABSVQ_SCALE_GRID9 {
+                let mut s = rms * mult;
+                for _cd in 0..2 {
+                    let inv_s = if s > 1e-12 { s.recip() } else { 0.0 };
+                    let mut num = 0.0f64;
+                    let mut den = 0.0f64;
+                    for (v8, idx_slot) in cur_idxs.iter_mut().enumerate().take(n_v8) {
+                        let off = v8 * 8;
+                        let mut u = [0.0f32; 8];
+                        for j in 0..8 {
+                            u[j] = abs_g[off + j] * inv_s;
+                        }
+                        let idx = cb.encode_abs_vec8(&u);
+                        *idx_slot = idx;
+                        let c = cb.vecs[usize::from(idx)];
+                        for j in 0..8 {
+                            num += f64::from(abs_g[off + j]) * f64::from(c[j]);
+                            den += f64::from(c[j]) * f64::from(c[j]);
+                        }
+                    }
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        reason = "optimal group scale fits f32/f16"
+                    )]
+                    let opt_s = if den > 1e-12 { (num / den) as f32 } else { rms };
+                    s = f16::from_f32(opt_s).to_f32();
+                }
+                let mut err = 0.0f64;
+                for (v8, &idx) in cur_idxs.iter().enumerate().take(n_v8) {
+                    let off = v8 * 8;
+                    let c = cb.vecs[usize::from(idx)];
+                    for j in 0..8 {
+                        let d = f64::from(abs_g[off + j]) - f64::from(c[j] * s);
+                        err += d * d;
+                    }
+                }
+                if err < best_err {
+                    best_err = err;
+                    best_s = f16::from_f32(s);
+                    best_idxs[..n_v8].copy_from_slice(&cur_idxs[..n_v8]);
+                }
+            }
+
+            scales_out[(ch * 256 + g_start) >> group_shift] = best_s;
+            let lane_base = g_start / 8;
+            idxs[lane_base..lane_base + n_v8].copy_from_slice(&best_idxs[..n_v8]);
+            sgns[lane_base..lane_base + n_v8].copy_from_slice(&g_sgns[..n_v8]);
         }
 
         let dst = &mut payload_out[ch * 80..(ch + 1) * 80];
@@ -3299,6 +3400,164 @@ pub fn quantize_mxfp4_slab(
     }
 }
 
+/// Parallel CPU encoder converting a contiguous ModelOpt NVFP4 expert slab (`[n_rows, k]`)
+/// with per-expert `weight_scale_2` (`per_expert_gs2`) into `AbsVQ-4D-256` (`96B / 256w`
+/// payload bytes + `f16` LE scale bytes, `3.0625 bpw` at `group_shift = 8`, `GRID=9, CD=2`).
+#[must_use]
+pub fn quantize_nvfp4_slab_to_absvq4d256(
+    nvfp4_q: &[u8],
+    nvfp4_s: &[u8],
+    per_expert_gs2: &[f32],
+    n_rows: usize,
+    k: usize,
+    group_shift: u32,
+) -> (Vec<u8>, Vec<u8>) {
+    assert!(
+        !per_expert_gs2.is_empty(),
+        "per_expert_gs2 must not be empty"
+    );
+    assert_eq!(
+        n_rows % per_expert_gs2.len(),
+        0,
+        "n_rows ({n_rows}) must be divisible by per_expert_gs2.len() ({})",
+        per_expert_gs2.len()
+    );
+    assert_eq!(k % 256, 0, "k ({k}) must be a multiple of 256");
+
+    let rows_per_expert = n_rows / per_expert_gs2.len();
+    let cb = AbsVq4dCodebook::from_u8_bytes(ABSVQ_4D256_CB);
+    let row_bytes = (k / 256) * 96;
+    let row_scales = k >> group_shift;
+    let mut payload = vec![0u8; n_rows * row_bytes];
+    let mut scales = vec![f16::ZERO; n_rows * row_scales];
+
+    let n_threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(n_rows.max(1));
+    let chunk_rows = n_rows.div_ceil(n_threads);
+    let nvfp4_q_stride = k / 2;
+    let nvfp4_scale_stride = k / 16;
+
+    std::thread::scope(|scope| {
+        let mut p_rem = payload.as_mut_slice();
+        let mut s_rem = scales.as_mut_slice();
+        let mut r0 = 0usize;
+        while r0 < n_rows {
+            let take = chunk_rows.min(n_rows - r0);
+            let (p_ch, p_next) = p_rem.split_at_mut(take * row_bytes);
+            let (s_ch, s_next) = s_rem.split_at_mut(take * row_scales);
+            p_rem = p_next;
+            s_rem = s_next;
+            let start = r0;
+            r0 += take;
+            let cb_ref = &cb;
+
+            scope.spawn(move || {
+                let mut frow = vec![0.0f32; k];
+                for lr in 0..take {
+                    let gr = start + lr;
+                    let gs2 = per_expert_gs2[gr / rows_per_expert];
+                    dequant_nvfp4_row(
+                        &nvfp4_q[gr * nvfp4_q_stride..(gr + 1) * nvfp4_q_stride],
+                        &nvfp4_s[gr * nvfp4_scale_stride..(gr + 1) * nvfp4_scale_stride],
+                        gs2,
+                        &mut frow,
+                    );
+                    encode_row_absvq4d256(
+                        &frow,
+                        cb_ref,
+                        group_shift,
+                        &mut p_ch[lr * row_bytes..(lr + 1) * row_bytes],
+                        &mut s_ch[lr * row_scales..(lr + 1) * row_scales],
+                    );
+                }
+            });
+        }
+    });
+
+    let s_bytes: Vec<u8> = scales.iter().flat_map(|v| v.to_le_bytes()).collect();
+    (payload, s_bytes)
+}
+
+/// Parallel CPU encoder converting a contiguous ModelOpt NVFP4 expert slab (`[n_rows, k]`)
+/// with per-expert `weight_scale_2` (`per_expert_gs2`) into `AbsVQ-8D-4096` (`80B / 256w`
+/// payload bytes + `f16` LE scale bytes, `2.5625 bpw` at `group_shift = 8`, `GRID=9, CD=2`).
+#[must_use]
+pub fn quantize_nvfp4_slab_to_absvq4096(
+    nvfp4_q: &[u8],
+    nvfp4_s: &[u8],
+    per_expert_gs2: &[f32],
+    n_rows: usize,
+    k: usize,
+    group_shift: u32,
+) -> (Vec<u8>, Vec<u8>) {
+    assert!(
+        !per_expert_gs2.is_empty(),
+        "per_expert_gs2 must not be empty"
+    );
+    assert_eq!(
+        n_rows % per_expert_gs2.len(),
+        0,
+        "n_rows ({n_rows}) must be divisible by per_expert_gs2.len() ({})",
+        per_expert_gs2.len()
+    );
+    assert_eq!(k % 256, 0, "k ({k}) must be a multiple of 256");
+
+    let rows_per_expert = n_rows / per_expert_gs2.len();
+    let cb = AbsVqCodebook::from_u8_bytes(ABSVQ_4096_CB);
+    let row_bytes = (k / 256) * 80;
+    let row_scales = k >> group_shift;
+    let mut payload = vec![0u8; n_rows * row_bytes];
+    let mut scales = vec![f16::ZERO; n_rows * row_scales];
+
+    let n_threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(n_rows.max(1));
+    let chunk_rows = n_rows.div_ceil(n_threads);
+    let nvfp4_q_stride = k / 2;
+    let nvfp4_scale_stride = k / 16;
+
+    std::thread::scope(|scope| {
+        let mut p_rem = payload.as_mut_slice();
+        let mut s_rem = scales.as_mut_slice();
+        let mut r0 = 0usize;
+        while r0 < n_rows {
+            let take = chunk_rows.min(n_rows - r0);
+            let (p_ch, p_next) = p_rem.split_at_mut(take * row_bytes);
+            let (s_ch, s_next) = s_rem.split_at_mut(take * row_scales);
+            p_rem = p_next;
+            s_rem = s_next;
+            let start = r0;
+            r0 += take;
+            let cb_ref = &cb;
+
+            scope.spawn(move || {
+                let mut frow = vec![0.0f32; k];
+                for lr in 0..take {
+                    let gr = start + lr;
+                    let gs2 = per_expert_gs2[gr / rows_per_expert];
+                    dequant_nvfp4_row(
+                        &nvfp4_q[gr * nvfp4_q_stride..(gr + 1) * nvfp4_q_stride],
+                        &nvfp4_s[gr * nvfp4_scale_stride..(gr + 1) * nvfp4_scale_stride],
+                        gs2,
+                        &mut frow,
+                    );
+                    encode_row_absvq4096_grid9_cd2(
+                        &frow,
+                        cb_ref,
+                        group_shift,
+                        &mut p_ch[lr * row_bytes..(lr + 1) * row_bytes],
+                        &mut s_ch[lr * row_scales..(lr + 1) * row_scales],
+                    );
+                }
+            });
+        }
+    });
+
+    let s_bytes: Vec<u8> = scales.iter().flat_map(|v| v.to_le_bytes()).collect();
+    (payload, s_bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3504,6 +3763,158 @@ mod tests {
         assert!(
             snr8_ldlq > snr8_base + 2.0,
             "8D-256 Sigma_lat LDLQ ({snr8_ldlq:.2} dB) should beat unweighted ({snr8_base:.2} dB) by > 2.0 dB"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "synthesizes multi-expert Gaussian NVFP4 slabs and verifies both AbsVQ-4D-256 (>16 dB) and AbsVQ-8D-4096 (>13 dB) round-trip SQNR"
+    )]
+    fn nvfp4_slab_to_absvq4d256_and_absvq4096_roundtrip_high_sqnr() {
+        // Synthesize a 2-expert Gaussian NVFP4 matrix `[n_rows = 8, k = 512]` with distinct
+        // per-expert global scales (`weight_scale_2`), then quantize to AbsVQ-4D-256 (3.0625 bpw)
+        // and AbsVQ-8D-4096 (2.5625 bpw) at g256 (`group_shift = 8`) and measure round-trip SQNR.
+        let n_experts = 2usize;
+        let rows_per_expert = 4usize;
+        let n_rows = n_experts * rows_per_expert;
+        let k = 512usize;
+        let gs2 = [0.75f32, 1.5f32];
+
+        let mut nv_q = vec![0u8; n_rows * (k / 2)];
+        let mut nv_s = vec![0u8; n_rows * (k / 16)];
+        let mut ref_fp32 = vec![0.0f32; n_rows * k];
+
+        let mut st = 0x243f_6a88_85a3_08d3u64;
+        let mut next_gauss = || -> f32 {
+            let mut sum = 0.0f32;
+            for _ in 0..12 {
+                st ^= st << 13;
+                st ^= st >> 7;
+                st ^= st << 17;
+                #[expect(clippy::cast_precision_loss, reason = "test PRNG")]
+                let u = ((st >> 40) as f32) * (1.0 / 16_777_216.0);
+                sum += u;
+            }
+            sum - 6.0
+        };
+
+        // Quantize synthetic Gaussian rows into ModelOpt NVFP4 (block-16 E4M3 + E2M1 nibbles).
+        for r in 0..n_rows {
+            let exp_gs = gs2[r / rows_per_expert];
+            let mut row = vec![0.0f32; k];
+            for v in &mut row {
+                *v = next_gauss() * exp_gs;
+            }
+            for b in 0..(k / 16) {
+                let blk = &row[b * 16..(b + 1) * 16];
+                let amax = blk.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+                // Find closest positive E4M3 scale byte to `amax / (6.0 * exp_gs)`
+                let target = (amax / (6.0 * exp_gs)).max(1e-4);
+                let mut best_sb = 0x38u8;
+                let mut best_diff = f32::INFINITY;
+                for sb in 1u8..0x7Fu8 {
+                    let val = fp8_e4m3_to_f32(sb);
+                    let diff = (val - target).abs();
+                    if diff < best_diff {
+                        best_diff = diff;
+                        best_sb = sb;
+                    }
+                }
+                nv_s[r * (k / 16) + b] = best_sb;
+                let sc = fp8_e4m3_to_f32(best_sb) * exp_gs;
+                let inv_sc = if sc > 1e-12 { sc.recip() } else { 0.0 };
+                for j in 0..8 {
+                    let q_nib = |val: f32| -> u8 {
+                        let scaled = val * inv_sc;
+                        let mut best_i = 0u8;
+                        let mut best_e = f32::INFINITY;
+                        for (idx, &lv) in E2M1_LUT.iter().enumerate() {
+                            let e = (scaled - lv).abs();
+                            if e < best_e {
+                                best_e = e;
+                                #[expect(clippy::cast_possible_truncation, reason = "idx < 16")]
+                                {
+                                    best_i = idx as u8;
+                                }
+                            }
+                        }
+                        best_i
+                    };
+                    let n0 = q_nib(blk[2 * j]);
+                    let n1 = q_nib(blk[2 * j + 1]);
+                    nv_q[r * (k / 2) + b * 8 + j] = (n0 & 0x0F) | ((n1 & 0x0F) << 4);
+                }
+            }
+            dequant_nvfp4_row(
+                &nv_q[r * (k / 2)..(r + 1) * (k / 2)],
+                &nv_s[r * (k / 16)..(r + 1) * (k / 16)],
+                exp_gs,
+                &mut ref_fp32[r * k..(r + 1) * k],
+            );
+        }
+
+        // 1. AbsVQ-4D-256 (3.0625 bpw, g256, GRID=9, CD=2) must achieve > 16 dB SQNR
+        let (q4d, s4d_bytes) = quantize_nvfp4_slab_to_absvq4d256(&nv_q, &nv_s, &gs2, n_rows, k, 8);
+        assert_eq!(q4d.len(), n_rows * (k / 256) * 96);
+        assert_eq!(s4d_bytes.len(), n_rows * (k >> 8) * 2);
+        let s4d: Vec<f16> = s4d_bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| f16::from_le_bytes(c))
+            .collect();
+        let mut sig_4d = 0.0f64;
+        let mut nse_4d = 0.0f64;
+        for r in 0..n_rows {
+            let dq = dequant_row_absvq4d256(
+                &q4d[r * (k / 256) * 96..(r + 1) * (k / 256) * 96],
+                &s4d[r * (k >> 8)..(r + 1) * (k >> 8)],
+                ABSVQ_4D256_CB,
+                8,
+            );
+            for (a, b) in ref_fp32[r * k..(r + 1) * k].iter().zip(dq.iter()) {
+                sig_4d += f64::from(*a) * f64::from(*a);
+                let d = f64::from(*a) - f64::from(*b);
+                nse_4d += d * d;
+            }
+        }
+        let snr_4d = 10.0 * (sig_4d / nse_4d).log10();
+        assert!(
+            snr_4d > 16.0,
+            "NVFP4 -> AbsVQ-4D-256 SQNR too low: {snr_4d:.2} dB (expected > 16.0 dB)"
+        );
+
+        // 2. AbsVQ-8D-4096 (2.5625 bpw, g256, GRID=9, CD=2) must achieve > 13 dB SQNR
+        let (q4096, s4096_bytes) =
+            quantize_nvfp4_slab_to_absvq4096(&nv_q, &nv_s, &gs2, n_rows, k, 8);
+        assert_eq!(q4096.len(), n_rows * (k / 256) * 80);
+        assert_eq!(s4096_bytes.len(), n_rows * (k >> 8) * 2);
+        let s4096: Vec<f16> = s4096_bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| f16::from_le_bytes(c))
+            .collect();
+        let mut sig_4096 = 0.0f64;
+        let mut nse_4096 = 0.0f64;
+        for r in 0..n_rows {
+            let dq = dequant_row_absvq4096(
+                &q4096[r * (k / 256) * 80..(r + 1) * (k / 256) * 80],
+                &s4096[r * (k >> 8)..(r + 1) * (k >> 8)],
+                ABSVQ_4096_CB,
+                8,
+            );
+            for (a, b) in ref_fp32[r * k..(r + 1) * k].iter().zip(dq.iter()) {
+                sig_4096 += f64::from(*a) * f64::from(*a);
+                let d = f64::from(*a) - f64::from(*b);
+                nse_4096 += d * d;
+            }
+        }
+        let snr_4096 = 10.0 * (sig_4096 / nse_4096).log10();
+        assert!(
+            snr_4096 > 13.0,
+            "NVFP4 -> AbsVQ-8D-4096 SQNR too low: {snr_4096:.2} dB (expected > 13.0 dB)"
         );
     }
 }
