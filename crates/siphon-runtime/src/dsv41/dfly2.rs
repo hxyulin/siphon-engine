@@ -650,6 +650,11 @@ impl Dfly2Drafter {
         &self.weights.config
     }
 
+    #[must_use]
+    pub const fn weights(&self) -> &Dfly2Weights {
+        &self.weights
+    }
+
     /// Drafts `block_size - 1` tokens in one forward pass with **zero drafter KV cache**.
     ///
     /// - `anchor_tok`: last emitted token (placed at block slot `0`, position `anchor_pos`).

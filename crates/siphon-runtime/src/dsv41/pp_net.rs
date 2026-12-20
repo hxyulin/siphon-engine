@@ -364,12 +364,12 @@ pub fn decode_boundary_payload(payload: &[u8]) -> Result<Dsv41StageBoundary> {
 enum Stage0Executor {
     Cpu {
         engine: Arc<Dsv41CpuEngine>,
-        state: Dsv41State,
+        state: Box<Dsv41State>,
     },
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     Cuda {
         engine: Arc<Dsv41CudaEngine>,
-        state: Dsv41CudaState,
+        state: Box<Dsv41CudaState>,
     },
 }
 
@@ -469,7 +469,7 @@ impl Dsv41Stage0Server {
             "Dsv41Stage0Server requires stage_start == 0 (got {})",
             engine.weights().stage_start
         );
-        let state = engine.new_state()?;
+        let state = Box::new(engine.new_state()?);
         Ok(Self {
             exec: Stage0Executor::Cpu { engine, state },
         })
@@ -483,7 +483,7 @@ impl Dsv41Stage0Server {
             "Dsv41Stage0Server requires stage_start == 0 (got {})",
             engine.weights().stage_start
         );
-        let state = engine.new_state()?;
+        let state = Box::new(engine.new_state()?);
         Ok(Self {
             exec: Stage0Executor::Cuda { engine, state },
         })

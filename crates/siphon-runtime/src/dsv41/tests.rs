@@ -1525,7 +1525,7 @@ fn dsv41_cuda_matches_cpu_parity() {
         "GPU DSparkWithLookup greedy decode diverged from GPU plain"
     );
 
-    let dfly_dr2 = Dfly2Drafter::new(Arc::clone(&bf16_weights), dfly_weights).unwrap();
+    let dfly_dr2 = Dfly2Drafter::new(Arc::clone(&bf16_weights), dfly_weights.clone()).unwrap();
     let mut gpu_dfly_pl =
         Dsv41CudaSpecSession::new(Arc::clone(&cuda_full), Dsv41SpecMode::DFly2WithLookup)
             .unwrap()
@@ -1536,8 +1536,417 @@ fn dsv41_cuda_matches_cpu_parity() {
         "GPU DFly2WithLookup greedy decode diverged from GPU plain"
     );
 
+    // 7. Direct GPU vs CPU drafter parity for `Dsv41CudaDSpark` (including confidence head) and
+    //    `Dsv41CudaDfly2` (BF16 AND MXFP4 experts, zero target KV download, gated attentive
+    //    correction), plus stochastic temperature > 0.0 GPU spec smoke verification.
+    {
+        use crate::dsv41::{DSparkDrafter, Dsv41CudaDSpark, Dsv41CudaDfly2};
+
+        let mut dspark_bf16_w = (*bf16_weights).clone();
+        // Give MTP routers clean per-expert separation so BF16 vs FP32 doesn't flip random ties.
+        for (mi, mtp) in dspark_bf16_w.mtp.iter_mut().enumerate() {
+            let ne = mtp.ffn.gate_bias.len();
+            for (ei, b) in mtp.ffn.gate_bias.iter_mut().enumerate() {
+                *b += 0.2 * (((mi * 2 + ei) % ne) as f32);
+            }
+        }
+        let dspark_w_arc = Arc::new(dspark_bf16_w);
+        let cpu_eng = Dsv41CpuEngine::new(Arc::clone(&dspark_w_arc)).unwrap();
+        let gpu_eng = Dsv41CudaEngine::new(Arc::clone(&dspark_w_arc), 0).unwrap();
+        let mut cpu_st = cpu_eng.new_state().unwrap();
+        let mut gpu_st = gpu_eng.new_state().unwrap();
+
+        let cap_opts = Dsv41CaptureOpts {
+            full_logits: false,
+            capture_dspark_hidden: true,
+            dflash_tap_layers: Vec::new(),
+            capture_dfly2_target_layers: dfly_cfg.target_index_layers.clone(),
+            record_rollback_snapshot: false,
+        };
+        let cpu_pre = cpu_eng
+            .forward_tokens(&mut cpu_st, &prompt, 0, &cap_opts)
+            .unwrap();
+        let gpu_pre = gpu_eng
+            .forward_tokens_cuda(&mut gpu_st, &prompt, 0, &cap_opts)
+            .unwrap();
+        let anchor_tok = argmax_f32(cpu_pre.logits.as_ref().unwrap());
+        assert_eq!(argmax_f32(gpu_pre.logits.as_ref().unwrap()), anchor_tok);
+
+        // 7a. Direct DSpark GPU vs CPU parity (tokens + confidence head).
+        let cpu_dspark = DSparkDrafter::new(Arc::clone(&dspark_w_arc)).unwrap();
+        let mut cpu_dsp_st = cpu_dspark.new_state();
+        let mh = cpu_pre.dspark_main_hidden.as_ref().unwrap();
+        cpu_dspark
+            .seed_prefill(&mut cpu_dsp_st, mh, prompt.len())
+            .unwrap();
+        let row_dim = cfg.dspark_target_layer_ids.len() * cfg.hidden_size;
+        let last_mh = &mh[(prompt.len() - 1) * row_dim..];
+        let mut cpu_seed = 11u64;
+        let cpu_dsp_out = cpu_dspark
+            .draft_block(
+                &mut cpu_dsp_st,
+                anchor_tok,
+                last_mh,
+                prompt.len() - 1,
+                0.0,
+                None,
+                &mut cpu_seed,
+            )
+            .unwrap();
+
+        let mut gpu_dspark = Dsv41CudaDSpark::new(&gpu_eng).unwrap();
+        gpu_dspark
+            .seed_prefill_gpu(&gpu_eng, gpu_st.dspark_taps_gpu(), prompt.len())
+            .unwrap();
+        // Copy last prefill tap row into `last_dspark_tap_gpu` (just as `Dsv41CudaSpecSession` does).
+        let last_tap_gpu = gpu_eng
+            .gpu()
+            .stream()
+            .clone_htod(
+                &last_mh
+                    .iter()
+                    .map(|&v| half::bf16::from_f32(v).to_bits())
+                    .collect::<Vec<u16>>(),
+            )
+            .unwrap();
+        let _ = gpu_st.last_dspark_tap_gpu();
+        let mut gpu_seed = 11u64;
+        let gpu_dsp_out = gpu_dspark
+            .draft_block_gpu(
+                &gpu_eng,
+                anchor_tok,
+                &last_tap_gpu,
+                prompt.len() - 1,
+                0.0,
+                None,
+                &mut gpu_seed,
+            )
+            .unwrap();
+        let conf_diff = cpu_dsp_out
+            .confidence
+            .iter()
+            .zip(&gpu_dsp_out.confidence)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        eprintln!(
+            "[dspark_gpu_parity] cpu_toks={:?} gpu_toks={:?} conf_max_diff={conf_diff:.5}",
+            cpu_dsp_out.tokens, gpu_dsp_out.tokens
+        );
+        assert_eq!(
+            gpu_dsp_out.tokens, cpu_dsp_out.tokens,
+            "GPU DSpark drafted tokens diverged from CPU DSpark"
+        );
+        assert!(
+            conf_diff < 5e-2,
+            "GPU DSpark confidence diverged from CPU ({conf_diff} >= 5e-2)"
+        );
+        // Verify slot-0 full-vocab post-Markov logits cosine & max_abs_diff directly.
+        let mut r_tmp = 99u64;
+        let gpu_dsp_s0 = gpu_dspark
+            .draft_block_gpu(
+                &gpu_eng,
+                anchor_tok,
+                &last_tap_gpu,
+                prompt.len() - 1,
+                1.0,
+                None,
+                &mut r_tmp,
+            )
+            .unwrap();
+        let dsp_l_md = cpu_dsp_out.logits[0]
+            .iter()
+            .zip(&gpu_dsp_s0.logits[0])
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let dsp_l_cos = cosine_sim(&cpu_dsp_out.logits[0], &gpu_dsp_s0.logits[0]);
+        eprintln!(
+            "[dspark_gpu_parity] slot0 logits: max_abs_diff={dsp_l_md:.5} cos={dsp_l_cos:.6}"
+        );
+        assert!(dsp_l_md < 5e-2 && dsp_l_cos > 0.999);
+
+        // 7b. Direct DFly-2 GPU vs CPU parity (BF16 AND MXFP4 experts on BF16 target!).
+        let mut dfly_sep_w = dfly_weights;
+        for (li, lw) in dfly_sep_w.layers.iter_mut().enumerate() {
+            let ne = lw.ffn.gate_bias.len();
+            for (ei, b) in lw.ffn.gate_bias.iter_mut().enumerate() {
+                *b += 0.2 * (((li * 2 + ei) % ne) as f32);
+            }
+        }
+        let target_st_cpu = cpu_eng
+            .build_dfly2_target_state(
+                &cpu_st,
+                &dfly_cfg.target_kv_layers,
+                &dfly_cfg.target_index_layers,
+            )
+            .unwrap();
+        let cpu_dfly = Dfly2Drafter::new(Arc::clone(&dspark_w_arc), dfly_sep_w.clone()).unwrap();
+        let cpu_dfly_out = cpu_dfly
+            .draft_block(
+                anchor_tok,
+                &target_st_cpu.last_final_norm_hidden,
+                &target_st_cpu.layer_contexts,
+                prompt.len(),
+                0.0,
+                &mut cpu_seed,
+            )
+            .unwrap();
+
+        let mut gpu_dfly_dr = Dsv41CudaDfly2::new(&gpu_eng, &dfly_sep_w).unwrap();
+        let gpu_dfly_out = gpu_dfly_dr
+            .draft_block_gpu(
+                &gpu_eng,
+                &gpu_st,
+                anchor_tok,
+                prompt.len(),
+                0.0,
+                &mut gpu_seed,
+            )
+            .unwrap();
+        let gpu_dfly_s0 = gpu_dfly_dr
+            .draft_block_gpu(&gpu_eng, &gpu_st, anchor_tok, prompt.len(), 1.0, &mut r_tmp)
+            .unwrap();
+        let dfly_l_md = cpu_dfly_out.logits[0]
+            .iter()
+            .zip(&gpu_dfly_s0.logits[0])
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let dfly_l_cos = cosine_sim(&cpu_dfly_out.logits[0], &gpu_dfly_s0.logits[0]);
+        eprintln!(
+            "[dfly2_bf16_gpu_parity] cpu_toks={:?} gpu_toks={:?} slot0_md={dfly_l_md:.5} slot0_cos={dfly_l_cos:.6}",
+            cpu_dfly_out.tokens, gpu_dfly_out.tokens
+        );
+        assert_eq!(
+            gpu_dfly_out.tokens, cpu_dfly_out.tokens,
+            "GPU DFly-2 (BF16) drafted tokens diverged from CPU DFly-2"
+        );
+        assert!(
+            dfly_l_md < 5e-2 && dfly_l_cos > 0.999,
+            "GPU DFly-2 (BF16) slot0 logits diverged (md={dfly_l_md}, cos={dfly_l_cos})"
+        );
+
+        // Convert DFly-2 routed experts to MXFP4 (while target stays BF16 -> exercises cross-format
+        // kernel compilation AND MXFP4 drafter MoE parity!).
+        let mut dfly_mxfp4_w = dfly_sep_w;
+        for lw in &mut dfly_mxfp4_w.layers {
+            let to_mxfp4 = |ew: &Dsv41ExpertWeight| -> Dsv41ExpertWeight {
+                match ew {
+                    Dsv41ExpertWeight::Bf16 {
+                        data,
+                        num_experts,
+                        out_dim,
+                        in_dim,
+                    } => {
+                        let (weight, scale) =
+                            bf16_experts_to_mxfp4(data, *num_experts, *out_dim, *in_dim);
+                        Dsv41ExpertWeight::Mxfp4 {
+                            weight,
+                            scale,
+                            num_experts: *num_experts,
+                            out_dim: *out_dim,
+                            in_dim: *in_dim,
+                        }
+                    }
+                    other => other.clone(),
+                }
+            };
+            lw.ffn.experts_w1 = to_mxfp4(&lw.ffn.experts_w1);
+            lw.ffn.experts_w3 = to_mxfp4(&lw.ffn.experts_w3);
+            lw.ffn.experts_w2 = to_mxfp4(&lw.ffn.experts_w2);
+        }
+        let cpu_dfly_mx =
+            Dfly2Drafter::new(Arc::clone(&dspark_w_arc), dfly_mxfp4_w.clone()).unwrap();
+        let cpu_dfly_mx_out = cpu_dfly_mx
+            .draft_block(
+                anchor_tok,
+                &target_st_cpu.last_final_norm_hidden,
+                &target_st_cpu.layer_contexts,
+                prompt.len(),
+                0.0,
+                &mut cpu_seed,
+            )
+            .unwrap();
+        let mut gpu_dfly_mx = Dsv41CudaDfly2::new(&gpu_eng, &dfly_mxfp4_w).unwrap();
+        let gpu_dfly_mx_out = gpu_dfly_mx
+            .draft_block_gpu(
+                &gpu_eng,
+                &gpu_st,
+                anchor_tok,
+                prompt.len(),
+                0.0,
+                &mut gpu_seed,
+            )
+            .unwrap();
+        let gpu_dfly_mx_s0 = gpu_dfly_mx
+            .draft_block_gpu(&gpu_eng, &gpu_st, anchor_tok, prompt.len(), 1.0, &mut r_tmp)
+            .unwrap();
+        let dfly_mx_md = cpu_dfly_mx_out.logits[0]
+            .iter()
+            .zip(&gpu_dfly_mx_s0.logits[0])
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let dfly_mx_cos = cosine_sim(&cpu_dfly_mx_out.logits[0], &gpu_dfly_mx_s0.logits[0]);
+        eprintln!(
+            "[dfly2_mxfp4_gpu_parity] cpu_toks={:?} gpu_toks={:?} slot0_md={dfly_mx_md:.5} slot0_cos={dfly_mx_cos:.6}",
+            cpu_dfly_mx_out.tokens, gpu_dfly_mx_out.tokens
+        );
+        assert_eq!(
+            gpu_dfly_mx_out.tokens, cpu_dfly_mx_out.tokens,
+            "GPU DFly-2 (MXFP4) drafted tokens diverged from CPU DFly-2"
+        );
+        assert!(
+            dfly_mx_md < 5e-2 && dfly_mx_cos > 0.999,
+            "GPU DFly-2 (MXFP4) slot0 logits diverged (md={dfly_mx_md}, cos={dfly_mx_cos})"
+        );
+
+        // 7c. Stochastic (temperature > 0.0) GPU DSpark & DFly-2 smoke test.
+        let stoch_sampling = siphon::SamplingParams {
+            temperature: 0.7,
+            top_k: 16,
+            top_p: 0.9,
+            ..siphon::SamplingParams::default()
+        };
+        let gpu_arc = Arc::new(gpu_eng);
+        let mut stoch_dsp = Dsv41CudaSpecSession::new(Arc::clone(&gpu_arc), Dsv41SpecMode::DSpark)
+            .unwrap()
+            .with_sampling(stoch_sampling, 12345);
+        let s1 = stoch_dsp.generate(&prompt, 8).unwrap();
+        assert_eq!(s1.len(), 8);
+
+        let mut stoch_dfly = Dsv41CudaSpecSession::new(gpu_arc, Dsv41SpecMode::DFly2)
+            .unwrap()
+            .with_cuda_dfly2(&dfly_mxfp4_w)
+            .unwrap()
+            .with_sampling(stoch_sampling, 12345);
+        let s2 = stoch_dfly.generate(&prompt, 8).unwrap();
+        assert_eq!(s2.len(), 8);
+    }
+
     eprintln!(
-        "[dsv41_cuda_matches_cpu_parity] ALL PASSED (BF16, NVFP4-PE, MXFP4, AbsVQ-4D-256, AbsVQ-8D-4096, 2-stage PP, DSpark, DFly-2, Hybrids)!"
+        "[dsv41_cuda_matches_cpu_parity] ALL PASSED (BF16, NVFP4-PE, MXFP4, AbsVQ-4D-256, AbsVQ-8D-4096, 2-stage PP, GPU DSpark, GPU DFly-2 BF16+MXFP4, Hybrids, Stochastic)!"
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[test]
+#[ignore = "live GPU latency microbenchmark; run with -- --ignored --nocapture --test-threads=1"]
+#[expect(
+    clippy::too_many_lines,
+    reason = "microbenchmark comparing plain, DSpark, and DFly-2 CUDA step/round latency"
+)]
+fn dsv41_cuda_latency_microbench() {
+    use std::time::Instant;
+
+    use crate::dsv41::{Dsv41CudaEngine, Dsv41CudaSpecSession};
+
+    let cfg = Dsv41Config {
+        vocab_size: 16_384,
+        bos_token_id: 0,
+        eos_token_id: 1,
+        pad_token_id: 2,
+        image_token_id: 16_383,
+        hidden_size: 512,
+        moe_intermediate_size: 512,
+        num_hidden_layers: 8,
+        num_nextn_predict_layers: 3,
+        num_attention_heads: 16,
+        head_dim: 128,
+        qk_rope_head_dim: 32,
+        q_lora_rank: 128,
+        o_lora_rank: 128,
+        o_groups: 4,
+        rms_norm_eps: 1e-6,
+        max_position_embeddings: 4096,
+        sliding_window: 32,
+        compress_ratios: vec![0, 0, 2, 2, 1, 1, 1, 1, 0, 0, 0],
+        kv_source_layer_ids: vec![2, 4],
+        index_source_layer_ids: vec![2, 4, 6],
+        rope_theta: 10_000.0,
+        compress_rope_theta: 160_000.0,
+        rope_scaling: crate::dsv41::Dsv41RopeScaling::default(),
+        index_n_heads: 8,
+        index_head_dim: 64,
+        index_topk: 32,
+        candidate_source_layer_id: Some(4),
+        candidate_topk_blocks: 8,
+        candidate_block_size: 4,
+        hc_mult: 4,
+        hc_sinkhorn_iters: 20,
+        hc_eps: 1e-6,
+        n_routed_experts: 16,
+        n_shared_experts: 1,
+        num_experts_per_tok: 4,
+        scoring_func: crate::dsv41::Dsv41ScoringFunc::SqrtSoftplus,
+        gate_temp: 1.0,
+        norm_topk_prob: true,
+        routed_scaling_factor: 1.5,
+        swiglu_limit: 10.0,
+        engram_layer_ids: Vec::new(),
+        engram_num_embeddings: Vec::new(),
+        engram_max_ngram_size: 3,
+        engram_vocab_size: 0,
+        engram_n_heads: 0,
+        engram_head_dim: 0,
+        engram_pad_token_id: 2,
+        engram_compressed_vocab_size: 0,
+        dspark_block_size: 5,
+        dspark_noise_token_id: 16_382,
+        dspark_target_layer_ids: vec![4, 6, 7],
+        dspark_markov_rank: 64,
+        dspark_n_routed_experts: 16,
+        dspark_num_experts_per_tok: 4,
+    };
+    let weights = Arc::new(Dsv41ModelWeights::new_synthetic(&cfg, 9001));
+    let mut dfly_cfg = Dfly2Config::synthetic_for_target(&cfg, vec![4, 6, 7]);
+    dfly_cfg.target_index_layers = vec![4, 6, 6];
+    let dfly_weights = Dfly2Weights::new_synthetic(&dfly_cfg, 9002);
+
+    let engine = Arc::new(Dsv41CudaEngine::new(Arc::clone(&weights), 0).expect("cuda engine"));
+    let prompt: Vec<u32> = (0u32..16).map(|i| i * 7 + 3).collect();
+
+    // 1. Plain greedy decode latency
+    let mut plain = Dsv41CudaSpecSession::new(Arc::clone(&engine), Dsv41SpecMode::None).unwrap();
+    plain.prefill(&prompt).unwrap();
+    for _ in 0..3 {
+        plain.step_round(64).unwrap();
+    }
+    let t0 = Instant::now();
+    let n_plain = 20usize;
+    for _ in 0..n_plain {
+        plain.step_round(64).unwrap();
+    }
+    let plain_ms = t0.elapsed().as_secs_f64() * 1e3 / (n_plain as f64);
+
+    // 2. DSpark speculative round latency
+    let mut dspark = Dsv41CudaSpecSession::new(Arc::clone(&engine), Dsv41SpecMode::DSpark).unwrap();
+    dspark.prefill(&prompt).unwrap();
+    for _ in 0..2 {
+        dspark.step_round(64).unwrap();
+    }
+    let t1 = Instant::now();
+    let n_spec = 10usize;
+    for _ in 0..n_spec {
+        dspark.step_round(64).unwrap();
+    }
+    let dspark_ms = t1.elapsed().as_secs_f64() * 1e3 / (n_spec as f64);
+
+    // 3. DFly-2 speculative round latency
+    let dfly_dr = Dfly2Drafter::new(Arc::clone(&weights), dfly_weights).unwrap();
+    let mut dfly = Dsv41CudaSpecSession::new(Arc::clone(&engine), Dsv41SpecMode::DFly2)
+        .unwrap()
+        .with_dfly2(dfly_dr);
+    dfly.prefill(&prompt).unwrap();
+    for _ in 0..2 {
+        dfly.step_round(64).unwrap();
+    }
+    let t2 = Instant::now();
+    for _ in 0..n_spec {
+        dfly.step_round(64).unwrap();
+    }
+    let dfly_ms = t2.elapsed().as_secs_f64() * 1e3 / (n_spec as f64);
+
+    eprintln!(
+        "[dsv41_cuda_latency_microbench] (d=512, 8L, 16E/4, vocab=16384): \
+         plain={plain_ms:.2} ms/step, dspark_round={dspark_ms:.2} ms/round, dfly2_round={dfly_ms:.2} ms/round"
     );
 }
 

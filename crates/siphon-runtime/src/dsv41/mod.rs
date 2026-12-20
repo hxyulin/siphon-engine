@@ -29,7 +29,10 @@ pub use cpu::{
     Dsv41StageBoundary, Dsv41StageOutput, Dsv41State, Dsv41StepOutput,
 };
 #[cfg(any(target_os = "linux", target_os = "windows"))]
-pub use cuda::{Dsv41CudaEngine, Dsv41CudaKernels, Dsv41CudaSpecSession, Dsv41CudaState};
+pub use cuda::{
+    Dsv41CudaDSpark, Dsv41CudaDfly2, Dsv41CudaEngine, Dsv41CudaKernels, Dsv41CudaSpecSession,
+    Dsv41CudaState,
+};
 pub use dfly2::{
     Dfly2AttentiveCorrectionConfig, Dfly2Config, Dfly2DraftOutput, Dfly2Drafter, Dfly2RopeConfig,
     Dfly2TargetLayerContext, Dfly2Weights,
