@@ -2,12 +2,18 @@
 //! Hugging Face directories (`*.safetensors` + `model.safetensors.index.json` + `dsv41_quant.json`).
 //!
 //! Supported recipes ([`Dsv41PackRecipe`]):
-//! - **`spark-2x-3bpw`** (`Spark2x3Bpw`): Conservative max-quality — all 40 layers
+//! - **`spark-2x-3bpw`** (`Spark2x3Bpw`): Uniform max-quality — all 40 layers
 //!   `w1/w3/w2 = AbsVq4d256` (`3.0625 bpw` g256, `GRID=9, CD=2`) -> `~193.8 GiB` MoE +
 //!   `~9.3 GiB` untouched FP8/BF16 dense = `~203 GiB` across 2× DGX Sparks.
-//! - **`spark-2x-2.9bpw`** (`Spark2x29Bpw`): Extra headroom — all 40 layers
-//!   `w1/w3 = AbsVq4d256` (`3.0625 bpw`) + `w2 = AbsVq4096` (`2.5625 bpw`) -> `~183.2 GiB` MoE +
-//!   `~9.3 GiB` dense = `~192.5 GiB` across 2× DGX Sparks.
+//! - **`spark-2x-2.9bpw`** / **`spark-2x-2.7bpw`** (`Spark2x29Bpw`): Extra headroom — protects
+//!   sensitive `w2` (`3.8–4.5×` more sensitive than `w1/w3` on SwiGLU) with `w2 = AbsVq4d256`
+//!   (`3.0625 bpw`) and `w1/w3 = AbsVq4096` (`2.5625 bpw`) -> `2.73 bpw`, `~173 GiB` MoE.
+//! - **`spark-2x-w2-nvfp4`** (`Spark2xW2Nvfp4`): Zero quant loss on `w2` — `w2` kept 100%
+//!   untouched native ModelOpt NVFP4 (`4.50 bpw`) + `w1/w3 = AbsVq4096` (`2.5625 bpw`) ->
+//!   `3.21 bpw` avg, `~203 GiB` MoE.
+//! - **`spark-2x-backheavy`** (`Spark2xBackHeavy`): Matches layer + `w2` sensitivity curve —
+//!   front half (`0..N/2`) uses `w2 = AbsVq4d256` + `w1/w3 = AbsVq4096`, back half (`N/2..N`)
+//!   uses `w2 = native NVFP4` + `w1/w3 = AbsVq4d256` -> `~3.14 bpw` avg, `~199 GiB` MoE.
 //! - **`nvfp4`** (`Nvfp4`): Lossless contiguous-slab repack keeping ModelOpt NVFP4 intact
 //!   (for 4× Sparks / multi-GPU nodes).
 //!
@@ -42,12 +48,22 @@ const MAX_MISC_SHARD_BYTES: usize = 4_500_000_000;
 /// Supported DeepSeek-V4.1 packing recipes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Dsv41PackRecipe {
-    /// Conservative max-quality: all layers `w1/w3/w2 = AbsVq4d256` (`3.0625 bpw` g256).
+    /// Uniform max-quality: all layers `w1/w3/w2 = AbsVq4d256` (`3.0625 bpw` g256).
     #[serde(rename = "spark-2x-3bpw")]
     Spark2x3Bpw,
-    /// Extra headroom: all layers `w1/w3 = AbsVq4d256` (`3.0625 bpw`) + `w2 = AbsVq4096` (`2.5625 bpw`).
+    /// Extra headroom (`w2`-protected): all layers `w2 = AbsVq4d256` (`3.0625 bpw`) +
+    /// `w1/w3 = AbsVq4096` (`2.5625 bpw`, `2.73 bpw` avg, `~173 GiB` MoE).
     #[serde(rename = "spark-2x-2.9bpw")]
     Spark2x29Bpw,
+    /// Zero quant loss on `w2`: all layers `w2 = native NVFP4` (`4.50 bpw`) +
+    /// `w1/w3 = AbsVq4096` (`2.5625 bpw`, `3.21 bpw` avg, `~203 GiB` MoE).
+    #[serde(rename = "spark-2x-w2-nvfp4")]
+    Spark2xW2Nvfp4,
+    /// Sensitivity-matched back-heavy split: front half (`layer < N/2`) uses `w2 = AbsVq4d256` +
+    /// `w1/w3 = AbsVq4096`; back half (`layer >= N/2`) uses `w2 = native NVFP4` +
+    /// `w1/w3 = AbsVq4d256` (`~3.14 bpw` avg, `~199 GiB` MoE).
+    #[serde(rename = "spark-2x-backheavy")]
+    Spark2xBackHeavy,
     /// Lossless contiguous-slab repack keeping ModelOpt NVFP4 intact.
     #[serde(rename = "nvfp4")]
     Nvfp4,
@@ -58,10 +74,14 @@ impl Dsv41PackRecipe {
     pub fn parse(s: &str) -> Result<Self> {
         match s {
             "spark-2x-3bpw" | "3bpw" => Ok(Self::Spark2x3Bpw),
-            "spark-2x-2.9bpw" | "2.9bpw" => Ok(Self::Spark2x29Bpw),
+            "spark-2x-2.9bpw" | "spark-2x-2.7bpw" | "2.9bpw" | "2.7bpw" => Ok(Self::Spark2x29Bpw),
+            "spark-2x-w2-nvfp4" | "w2-nvfp4" => Ok(Self::Spark2xW2Nvfp4),
+            "spark-2x-backheavy" | "backheavy" => Ok(Self::Spark2xBackHeavy),
             "nvfp4" => Ok(Self::Nvfp4),
             other => bail!(
-                "unknown DeepSeek-V4.1 pack recipe `{other}`; expected one of: spark-2x-3bpw, spark-2x-2.9bpw, nvfp4"
+                "unknown DeepSeek-V4.1 pack recipe `{other}`; expected one of: \
+                 spark-2x-3bpw, spark-2x-2.9bpw, spark-2x-2.7bpw, spark-2x-w2-nvfp4, \
+                 spark-2x-backheavy, nvfp4"
             ),
         }
     }
@@ -72,22 +92,31 @@ impl Dsv41PackRecipe {
         match self {
             Self::Spark2x3Bpw => "spark-2x-3bpw",
             Self::Spark2x29Bpw => "spark-2x-2.9bpw",
+            Self::Spark2xW2Nvfp4 => "spark-2x-w2-nvfp4",
+            Self::Spark2xBackHeavy => "spark-2x-backheavy",
             Self::Nvfp4 => "nvfp4",
         }
     }
 
-    /// Log2 scale group size (`8` = g256 for AbsVQ recipes, `4` = block-16 for NVFP4).
+    /// Log2 scale group size (`8` = g256 for AbsVQ recipes, `4` = block-16 for pure NVFP4).
     #[must_use]
     pub const fn group_shift(self) -> u32 {
         match self {
-            Self::Spark2x3Bpw | Self::Spark2x29Bpw => 8,
+            Self::Spark2x3Bpw
+            | Self::Spark2x29Bpw
+            | Self::Spark2xW2Nvfp4
+            | Self::Spark2xBackHeavy => 8,
             Self::Nvfp4 => 4,
         }
     }
 
-    /// Returns `(w1_fmt, w3_fmt, w2_fmt)` for every backbone MoE layer.
+    /// Returns `(w1_fmt, w3_fmt, w2_fmt)` for decoder layer `layer_id` out of `num_hidden_layers`.
     #[must_use]
-    pub const fn layer_formats(self) -> (MoeMatrixFormat, MoeMatrixFormat, MoeMatrixFormat) {
+    pub const fn layer_formats_for_layer(
+        self,
+        layer_id: usize,
+        num_hidden_layers: usize,
+    ) -> (MoeMatrixFormat, MoeMatrixFormat, MoeMatrixFormat) {
         match self {
             Self::Spark2x3Bpw => (
                 MoeMatrixFormat::AbsVq4d256,
@@ -95,16 +124,43 @@ impl Dsv41PackRecipe {
                 MoeMatrixFormat::AbsVq4d256,
             ),
             Self::Spark2x29Bpw => (
-                MoeMatrixFormat::AbsVq4d256,
-                MoeMatrixFormat::AbsVq4d256,
                 MoeMatrixFormat::AbsVq4096,
+                MoeMatrixFormat::AbsVq4096,
+                MoeMatrixFormat::AbsVq4d256,
             ),
+            Self::Spark2xW2Nvfp4 => (
+                MoeMatrixFormat::AbsVq4096,
+                MoeMatrixFormat::AbsVq4096,
+                MoeMatrixFormat::Nvfp4,
+            ),
+            Self::Spark2xBackHeavy => {
+                if layer_id < num_hidden_layers / 2 {
+                    (
+                        MoeMatrixFormat::AbsVq4096,
+                        MoeMatrixFormat::AbsVq4096,
+                        MoeMatrixFormat::AbsVq4d256,
+                    )
+                } else {
+                    (
+                        MoeMatrixFormat::AbsVq4d256,
+                        MoeMatrixFormat::AbsVq4d256,
+                        MoeMatrixFormat::Nvfp4,
+                    )
+                }
+            }
             Self::Nvfp4 => (
                 MoeMatrixFormat::Nvfp4,
                 MoeMatrixFormat::Nvfp4,
                 MoeMatrixFormat::Nvfp4,
             ),
         }
+    }
+
+    /// Returns `(w1_fmt, w3_fmt, w2_fmt)` for uniform recipes (or front-half default for
+    /// layer-varying recipes like [`Self::Spark2xBackHeavy`]).
+    #[must_use]
+    pub const fn layer_formats(self) -> (MoeMatrixFormat, MoeMatrixFormat, MoeMatrixFormat) {
+        self.layer_formats_for_layer(0, 40)
     }
 }
 
@@ -730,11 +786,14 @@ pub fn pack_dsv41_checkpoint(
     }
 
     // 2. Stream each selected backbone layer one shard at a time.
-    let (w1_fmt, w3_fmt, w2_fmt) = opts.recipe.layer_formats();
     let group_shift = opts.recipe.group_shift();
     let mut manifest_layers = BTreeMap::new();
+    let total_stage_layers = stage_end - stage_start;
+    let layer_loop_t0 = Instant::now();
 
-    for l in stage_start..stage_end {
+    for (done_idx, l) in (stage_start..stage_end).enumerate() {
+        let layer_t0 = Instant::now();
+        let (w1_fmt, w3_fmt, w2_fmt) = opts.recipe.layer_formats_for_layer(l, num_hidden_layers);
         let mut pool = ShardReaderPool::new();
 
         // 2a. Copy all dense FP8-32x32-UE8M0, BF16 norms, mHC, gate, shared_experts, compressor/indexer untouched.
@@ -782,6 +841,15 @@ pub fn pack_dsv41_checkpoint(
 
         // Flush ONE output shard per decoder layer and immediately release RAM + file handles.
         writer.flush_shard()?;
+
+        let layer_dt = layer_t0.elapsed().as_secs_f64();
+        let completed = done_idx + 1;
+        let rem_layers = total_stage_layers - completed;
+        let avg_per_layer = layer_loop_t0.elapsed().as_secs_f64() / (completed as f64);
+        let est_rem_min = (avg_per_layer * (rem_layers as f64)) / 60.0;
+        eprintln!(
+            "[pack] layer {completed}/{total_stage_layers} (L{l}) done in {layer_dt:.1}s (est remaining {est_rem_min:.1}m)"
+        );
     }
 
     // 3. Head + final norm + MTP/DSpark (included on last stage / full pack, 100% untouched).
@@ -1333,9 +1401,9 @@ mod tests {
         assert_eq!(m1.stage, Some((2, 4)));
         assert_eq!(m0.layers.keys().copied().collect::<Vec<_>>(), vec![0, 1]);
         assert_eq!(m1.layers.keys().copied().collect::<Vec<_>>(), vec![2, 3]);
-        assert_eq!(m0.layers[&0].w1, MoeMatrixFormat::AbsVq4d256);
-        assert_eq!(m0.layers[&0].w3, MoeMatrixFormat::AbsVq4d256);
-        assert_eq!(m0.layers[&0].w2, MoeMatrixFormat::AbsVq4096);
+        assert_eq!(m0.layers[&0].w1, MoeMatrixFormat::AbsVq4096);
+        assert_eq!(m0.layers[&0].w3, MoeMatrixFormat::AbsVq4096);
+        assert_eq!(m0.layers[&0].w2, MoeMatrixFormat::AbsVq4d256);
 
         let idx0 = StreamingSourceIndex::open(s0_tmp.path()).unwrap();
         assert!(idx0.tensors.contains_key("embed.weight"));
@@ -1345,8 +1413,16 @@ mod tests {
         assert!(!idx0.tensors.contains_key("mtp.0.attn_norm.weight"));
         assert!(!idx0.tensors.contains_key("layers.2.attn_norm.weight"));
         assert_eq!(
-            idx0.tensors["layers.0.ffn.experts.w2.weight"].shape,
+            idx0.tensors["layers.0.ffn.experts.w1.weight"].shape,
             vec![2, 256, 80]
+        );
+        assert_eq!(
+            idx0.tensors["layers.0.ffn.experts.w3.weight"].shape,
+            vec![2, 256, 80]
+        );
+        assert_eq!(
+            idx0.tensors["layers.0.ffn.experts.w2.weight"].shape,
+            vec![2, 256, 96]
         );
 
         let idx1 = StreamingSourceIndex::open(s1_tmp.path()).unwrap();
@@ -1382,6 +1458,95 @@ mod tests {
         assert_eq!(
             nv_idx.tensors["layers.0.ffn.experts.w1.weight_scale_2"].shape,
             vec![2]
+        );
+
+        // 4. Spark2xW2Nvfp4: w1/w3 = AbsVq4096, w2 = untouched native NVFP4
+        let w2nv_tmp = tempfile::tempdir().unwrap();
+        pack_dsv41_checkpoint(
+            src_tmp.path(),
+            w2nv_tmp.path(),
+            &Dsv41PackOptions::full(Dsv41PackRecipe::Spark2xW2Nvfp4),
+        )
+        .unwrap();
+        let w2nv_m = Dsv41QuantManifest::load(w2nv_tmp.path()).unwrap();
+        assert_eq!(w2nv_m.recipe, Dsv41PackRecipe::Spark2xW2Nvfp4);
+        assert_eq!(w2nv_m.moe_group_shift, 8);
+        for l in 0..4 {
+            assert_eq!(w2nv_m.layers[&l].w1, MoeMatrixFormat::AbsVq4096);
+            assert_eq!(w2nv_m.layers[&l].w3, MoeMatrixFormat::AbsVq4096);
+            assert_eq!(w2nv_m.layers[&l].w2, MoeMatrixFormat::Nvfp4);
+        }
+        let w2nv_idx = StreamingSourceIndex::open(w2nv_tmp.path()).unwrap();
+        assert_eq!(
+            w2nv_idx.tensors["layers.0.ffn.experts.w1.weight"].shape,
+            vec![2, 256, 80]
+        );
+        assert_eq!(
+            w2nv_idx.tensors["layers.0.ffn.experts.w2.weight"].shape,
+            vec![2, 256, 128]
+        );
+        assert_eq!(
+            w2nv_idx.tensors["layers.0.ffn.experts.w2.weight_scale"].shape,
+            vec![2, 256, 16]
+        );
+        assert_eq!(
+            w2nv_idx.tensors["layers.0.ffn.experts.w2.weight_scale_2"].shape,
+            vec![2]
+        );
+
+        // 5. Spark2xBackHeavy: front half [0..2) w1/w3=AbsVq4096 w2=AbsVq4d256;
+        //    back half [2..4) w1/w3=AbsVq4d256 w2=Nvfp4
+        let bh_tmp = tempfile::tempdir().unwrap();
+        pack_dsv41_checkpoint(
+            src_tmp.path(),
+            bh_tmp.path(),
+            &Dsv41PackOptions::full(Dsv41PackRecipe::Spark2xBackHeavy),
+        )
+        .unwrap();
+        let bh_m = Dsv41QuantManifest::load(bh_tmp.path()).unwrap();
+        assert_eq!(bh_m.recipe, Dsv41PackRecipe::Spark2xBackHeavy);
+        for l in 0..2 {
+            assert_eq!(bh_m.layers[&l].w1, MoeMatrixFormat::AbsVq4096);
+            assert_eq!(bh_m.layers[&l].w3, MoeMatrixFormat::AbsVq4096);
+            assert_eq!(bh_m.layers[&l].w2, MoeMatrixFormat::AbsVq4d256);
+        }
+        for l in 2..4 {
+            assert_eq!(bh_m.layers[&l].w1, MoeMatrixFormat::AbsVq4d256);
+            assert_eq!(bh_m.layers[&l].w3, MoeMatrixFormat::AbsVq4d256);
+            assert_eq!(bh_m.layers[&l].w2, MoeMatrixFormat::Nvfp4);
+        }
+        let bh_idx = StreamingSourceIndex::open(bh_tmp.path()).unwrap();
+        assert_eq!(
+            bh_idx.tensors["layers.1.ffn.experts.w1.weight"].shape,
+            vec![2, 256, 80]
+        );
+        assert_eq!(
+            bh_idx.tensors["layers.1.ffn.experts.w2.weight"].shape,
+            vec![2, 256, 96]
+        );
+        assert_eq!(
+            bh_idx.tensors["layers.2.ffn.experts.w1.weight"].shape,
+            vec![2, 256, 96]
+        );
+        assert_eq!(
+            bh_idx.tensors["layers.2.ffn.experts.w2.weight"].shape,
+            vec![2, 256, 128]
+        );
+    }
+
+    #[test]
+    fn recipe_parse_aliases_roundtrip() {
+        assert_eq!(
+            Dsv41PackRecipe::parse("spark-2x-2.7bpw").unwrap(),
+            Dsv41PackRecipe::Spark2x29Bpw
+        );
+        assert_eq!(
+            Dsv41PackRecipe::parse("spark-2x-w2-nvfp4").unwrap(),
+            Dsv41PackRecipe::Spark2xW2Nvfp4
+        );
+        assert_eq!(
+            Dsv41PackRecipe::parse("spark-2x-backheavy").unwrap(),
+            Dsv41PackRecipe::Spark2xBackHeavy
         );
     }
 }

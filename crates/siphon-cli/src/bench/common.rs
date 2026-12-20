@@ -1234,7 +1234,7 @@ pub(super) fn run_dsv41_bench(args: &Args, backend: siphon::BackendKind) -> Resu
     use siphon_runtime::{
         dsv41::{
             Dfly2Drafter, Dfly2Weights, Dsv41CaptureOpts, Dsv41Config, Dsv41CpuEngine,
-            Dsv41ModelWeights, Dsv41SpecMode, Dsv41SpecSession,
+            Dsv41ModelWeights, Dsv41SpecMode, Dsv41SpecSession, Dsv41Stage0Client, Dsv41WireFormat,
         },
         engram::DEFAULT_ENGRAM_CACHE_BYTES,
     };
@@ -1264,6 +1264,136 @@ pub(super) fn run_dsv41_bench(args: &Args, backend: siphon::BackendKind) -> Resu
         min_p: args.min_p,
         ..SamplingParams::default()
     };
+
+    // Remote 2-host LAN/RDMA Pipeline Parallelism:
+    // Host A (`--pp-peers <hostA:port>` / `--stage0-peer <hostA:port>`) runs Stage 0 `[0..cut)` +
+    // NVMe Engram; Host B (this coordinator) runs Stage 1 `[cut..N)` + lm_head + ALL spec modes
+    // (`Plain`, `DSpark`, `DFly2`, `DFlash2`, `PromptLookup`, `DSparkWithLookup`, `DFly2WithLookup`).
+    if !args.pp_peers.is_empty() {
+        ensure!(
+            args.pp_peers.len() == 1,
+            "DeepSeek-V4.1 remote PP expects exactly one Stage-0 worker in --pp-peers (got {:?})",
+            args.pp_peers
+        );
+        let peer_addr = &args.pp_peers[0];
+        let wire_fmt = Dsv41WireFormat::from(args.pp_wire_format());
+        let stage0_client = Dsv41Stage0Client::connect(peer_addr, wire_fmt)?;
+        let remote = stage0_client.remote_info();
+        let stage1_range = if let Some(ref raw) = args.layers {
+            Some(crate::worker::parse_layer_range(raw)?)
+        } else {
+            Some((remote.stage_end, cfg.num_hidden_layers))
+        };
+        let weights = Arc::new(Dsv41ModelWeights::load_dir(
+            &args.model_dir,
+            stage1_range,
+            DEFAULT_ENGRAM_CACHE_BYTES,
+        )?);
+        let has_dspark = !weights.mtp.is_empty() && cfg.dspark_block_size > 0;
+        let spec_mode = resolve_dsv41_spec_mode(&args.spec, args.dfly2.is_some(), has_dspark)?;
+        let dfly2_weights = args
+            .dfly2
+            .as_deref()
+            .map(Dfly2Weights::load_dir)
+            .transpose()?;
+        if matches!(
+            spec_mode,
+            Dsv41SpecMode::DFly2 | Dsv41SpecMode::DFly2WithLookup
+        ) {
+            ensure!(
+                dfly2_weights.is_some(),
+                "--spec {} requires `--dfly2 <PATH>`",
+                args.spec
+            );
+        }
+        eprintln!(
+            "DeepSeek-V4.1 Remote-PP ({backend:?}, {spec_mode:?}, wire={}): stage0={peer_addr} [{}..{}) + local [{}..{})",
+            wire_fmt.as_str(),
+            remote.stage_start,
+            remote.stage_end,
+            weights.stage_start,
+            weights.stage_end
+        );
+
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        if backend == siphon::BackendKind::Cuda {
+            use siphon_runtime::dsv41::{Dsv41CudaEngine, Dsv41CudaSpecSession};
+            let dev = args.devices.first().copied().unwrap_or(0);
+            let engine = Arc::new(Dsv41CudaEngine::new(Arc::clone(&weights), dev)?);
+            let mut session = Dsv41CudaSpecSession::new(engine, spec_mode)?
+                .with_stage0_client(stage0_client)?
+                .with_sampling(sampling, args.seed);
+            if let Some(dw) = dfly2_weights {
+                let dr = Dfly2Drafter::new(Arc::clone(&weights), dw)?;
+                session = session.with_dfly2(dr);
+            }
+            let t_pre = Instant::now();
+            let first = session.prefill(&prompt_ids)?;
+            let pre_dt = t_pre.elapsed().as_secs_f64();
+            let mut generated = vec![first];
+            let t_dec = Instant::now();
+            while generated.len() < args.steps {
+                let chunk = session.step_round(args.steps - generated.len())?;
+                generated.extend_from_slice(&chunk);
+            }
+            generated.truncate(args.steps);
+            let dec_dt = t_dec.elapsed().as_secs_f64();
+            let dec_toks = generated.len().saturating_sub(1);
+            let st = session.stats();
+            println!(
+                "DeepSeek-V4.1 CUDA Remote-PP ({spec_mode:?}, wire={}) | Prefill: {} tok in {:.3}s ({:.1} tok/s) | Decode: {} tok in {:.3}s ({:.2} tok/s) | rounds={} accept={}/{} ({:.2} tok/round)",
+                wire_fmt.as_str(),
+                prompt_ids.len(),
+                pre_dt,
+                prompt_ids.len() as f64 / pre_dt.max(1e-9),
+                dec_toks,
+                dec_dt,
+                dec_toks as f64 / dec_dt.max(1e-9),
+                st.rounds,
+                st.accepted,
+                st.drafted,
+                st.avg_accept_len(),
+            );
+            return Ok(());
+        }
+
+        let engine = Arc::new(Dsv41CpuEngine::new(Arc::clone(&weights))?);
+        let mut session = Dsv41SpecSession::new(engine, spec_mode)?
+            .with_stage0_client(stage0_client)?
+            .with_sampling(sampling, args.seed);
+        if let Some(dw) = dfly2_weights {
+            let dr = Dfly2Drafter::new(Arc::clone(&weights), dw)?;
+            session = session.with_dfly2(dr);
+        }
+        let t_pre = Instant::now();
+        let first = session.prefill(&prompt_ids)?;
+        let pre_dt = t_pre.elapsed().as_secs_f64();
+        let mut generated = vec![first];
+        let t_dec = Instant::now();
+        while generated.len() < args.steps {
+            let chunk = session.step_round(args.steps - generated.len())?;
+            generated.extend_from_slice(&chunk);
+        }
+        generated.truncate(args.steps);
+        let dec_dt = t_dec.elapsed().as_secs_f64();
+        let dec_toks = generated.len().saturating_sub(1);
+        let st = session.stats();
+        println!(
+            "DeepSeek-V4.1 CPU Remote-PP ({spec_mode:?}, wire={}) | Prefill: {} tok in {:.3}s ({:.1} tok/s) | Decode: {} tok in {:.3}s ({:.2} tok/s) | rounds={} accept={}/{} ({:.2} tok/round)",
+            wire_fmt.as_str(),
+            prompt_ids.len(),
+            pre_dt,
+            prompt_ids.len() as f64 / pre_dt.max(1e-9),
+            dec_toks,
+            dec_dt,
+            dec_toks as f64 / dec_dt.max(1e-9),
+            st.rounds,
+            st.accepted,
+            st.drafted,
+            st.avg_accept_len(),
+        );
+        return Ok(());
+    }
 
     let is_pp = args.devices.len() >= 2;
     if is_pp {

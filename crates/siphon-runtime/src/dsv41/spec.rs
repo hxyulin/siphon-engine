@@ -13,9 +13,10 @@ use crate::{
         verify_dflash2_stochastic,
     },
     dsv41::{
-        cpu::{Dsv41CaptureOpts, Dsv41CpuEngine, Dsv41State},
+        cpu::{Dsv41CaptureOpts, Dsv41CpuEngine, Dsv41StageOutput, Dsv41State},
         dfly2::Dfly2Drafter,
         dspark::{DSparkDrafter, DSparkState},
+        pp_net::Dsv41Stage0Client,
     },
     host_sampling::{argmax_f32, sample_logits_host, softmax_with_sampling, splitmix64_f32},
     prompt_lookup::{MAX_LOOKUP_DRAFT, PromptLookup},
@@ -186,6 +187,7 @@ pub fn verify_full_vocab_coupled(
 pub struct Dsv41SpecSession {
     engine: Arc<Dsv41CpuEngine>,
     state: Dsv41State,
+    stage0_client: Option<Dsv41Stage0Client>,
     mode: Dsv41SpecMode,
     dspark: Option<(DSparkDrafter, DSparkState)>,
     dfly2: Option<Dfly2Drafter>,
@@ -233,6 +235,7 @@ impl Dsv41SpecSession {
         Ok(Self {
             engine,
             state,
+            stage0_client: None,
             mode,
             dspark,
             dfly2: None,
@@ -245,6 +248,45 @@ impl Dsv41SpecSession {
             last_dspark_main_hidden: Vec::new(),
             stats: Dsv41SpecStats::default(),
         })
+    }
+
+    /// Attaches a remote Stage-0 TCP client ([`Dsv41Stage0Client`]) for 2-host pipeline-parallel
+    /// execution (Host A = Stage 0 `[0..cut)` + NVMe Engram, Host B = local Stage 1 `[cut..N)` +
+    /// `lm_head` + `DSpark` / `DFly-2` / `DFlash-2` / `PromptLookup`).
+    pub fn with_stage0_client(mut self, client: Dsv41Stage0Client) -> Result<Self> {
+        let info = client.remote_info();
+        let w = self.engine.weights();
+        let cfg = &w.config;
+        ensure!(
+            info.stage_start == 0 && info.stage_end == w.stage_start,
+            "remote stage0 range [{}..{}) does not join local stage1 range [{}..{})",
+            info.stage_start,
+            info.stage_end,
+            w.stage_start,
+            w.stage_end
+        );
+        ensure!(
+            w.stage_end == cfg.num_hidden_layers,
+            "local coordinator stage must end at num_hidden_layers ({}) (got {})",
+            cfg.num_hidden_layers,
+            w.stage_end
+        );
+        ensure!(
+            info.hc_mult == cfg.hc_mult && info.hidden_size == cfg.hidden_size,
+            "remote stage0 geometry (hc_mult={}, hidden_size={}) != local (hc_mult={}, hidden_size={})",
+            info.hc_mult,
+            info.hidden_size,
+            cfg.hc_mult,
+            cfg.hidden_size
+        );
+        self.stage0_client = Some(client);
+        Ok(self)
+    }
+
+    /// Mutable reference to the attached remote Stage-0 client, if any.
+    #[must_use]
+    pub const fn stage0_client_mut(&mut self) -> Option<&mut Dsv41Stage0Client> {
+        self.stage0_client.as_mut()
     }
 
     /// Attaches a [`Dfly2Drafter`] (required for [`Dsv41SpecMode::DFly2`] / `DFly2WithLookup`).
@@ -295,9 +337,13 @@ impl Dsv41SpecSession {
         self.mode
     }
 
-    /// Resets target state, drafter state, lookup index, and stats for a fresh sequence.
-    pub fn reset(&mut self) {
+    /// Resets target state (including remote Stage 0 if attached), drafter state, lookup index,
+    /// and stats for a fresh sequence.
+    pub fn reset(&mut self) -> Result<()> {
         self.state.reset();
+        if let Some(ref mut client) = self.stage0_client {
+            client.reset()?;
+        }
         if let Some((_, ref mut st)) = self.dspark {
             st.reset();
         }
@@ -308,6 +354,38 @@ impl Dsv41SpecSession {
         self.anchor_tok = None;
         self.last_dspark_main_hidden.clear();
         self.stats = Dsv41SpecStats::default();
+        Ok(())
+    }
+
+    fn forward_target(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+        opts: &Dsv41CaptureOpts,
+    ) -> Result<Dsv41StageOutput> {
+        if let Some(ref mut client) = self.stage0_client {
+            let boundary =
+                client.forward_tokens(tokens, start_pos, opts.record_rollback_snapshot)?;
+            self.engine.forward_stage(
+                &mut self.state,
+                Some(tokens),
+                Some(&boundary),
+                start_pos,
+                opts,
+            )
+        } else {
+            self.engine
+                .forward_tokens(&mut self.state, tokens, start_pos, opts)
+        }
+    }
+
+    fn rollback_target(&mut self, new_len: usize) -> Result<()> {
+        let needs_rollback = new_len < self.state.seq_len;
+        self.state.rollback_to(new_len)?;
+        if needs_rollback && let Some(ref mut client) = self.stage0_client {
+            client.rollback_to(new_len)?;
+        }
+        Ok(())
     }
 
     fn capture_opts(&self, full_logits: bool, record_rollback: bool) -> Dsv41CaptureOpts {
@@ -334,11 +412,9 @@ impl Dsv41SpecSession {
     /// Prefills `prompt`, seeds active drafters/lookup, and returns the first generated token.
     pub fn prefill(&mut self, prompt: &[u32]) -> Result<u32> {
         ensure!(!prompt.is_empty(), "prompt must be non-empty");
-        self.reset();
+        self.reset()?;
         let opts = self.capture_opts(false, false);
-        let out = self
-            .engine
-            .forward_tokens(&mut self.state, prompt, 0, &opts)?;
+        let out = self.forward_target(prompt, 0, &opts)?;
         let logits = out
             .logits
             .as_ref()
@@ -383,9 +459,7 @@ impl Dsv41SpecSession {
         // 1. Plain single-token decode (or when only 1 token remains).
         if self.mode == Dsv41SpecMode::None || max_remaining == 1 {
             let opts = self.capture_opts(false, false);
-            let out =
-                self.engine
-                    .forward_tokens(&mut self.state, &[anchor_tok], start_pos, &opts)?;
+            let out = self.forward_target(&[anchor_tok], start_pos, &opts)?;
             let logits = out.logits.as_ref().expect("logits");
             let next_tok = sample_logits_host(logits, &self.sampling, &mut self.rng);
             if let Some((ref drafter, ref mut st)) = self.dspark
@@ -501,9 +575,7 @@ impl Dsv41SpecSession {
         // If no draft tokens were proposed (e.g. standalone PromptLookup miss), run plain 1-token step.
         if draft_tokens.is_empty() {
             let opts = self.capture_opts(false, false);
-            let out =
-                self.engine
-                    .forward_tokens(&mut self.state, &[anchor_tok], start_pos, &opts)?;
+            let out = self.forward_target(&[anchor_tok], start_pos, &opts)?;
             let logits = out.logits.as_ref().expect("logits");
             let next_tok = sample_logits_host(logits, &self.sampling, &mut self.rng);
             self.lookup.record_outcome(0, 0);
@@ -519,9 +591,7 @@ impl Dsv41SpecSession {
         verify_ids.push(anchor_tok);
         verify_ids.extend_from_slice(&draft_tokens);
         let opts = self.capture_opts(true, true);
-        let out = self
-            .engine
-            .forward_tokens(&mut self.state, &verify_ids, start_pos, &opts)?;
+        let out = self.forward_target(&verify_ids, start_pos, &opts)?;
         let verify_logits = out.logits.as_ref().expect("full verify logits");
 
         // 4. Lossless verification (greedy or coupled stochastic).
@@ -567,7 +637,7 @@ impl Dsv41SpecSession {
 
         // 5. Roll back target KV / Compressor / SWA / Engram / DFly-2 state to `start_pos + committed_tokens`.
         let committed = outcome.committed_tokens;
-        self.state.rollback_to(start_pos + committed)?;
+        self.rollback_target(start_pos + committed)?;
 
         // 6. Update drafters & lookup with the exact accepted prefix.
         if let Some((ref drafter, ref mut st)) = self.dspark

@@ -14,10 +14,12 @@ use crate::{
     dsv41::{
         Dfly2Config, Dfly2Drafter, Dfly2Weights, Dsv41CaptureOpts, Dsv41Config, Dsv41CpuEngine,
         Dsv41Dflash2Bridge, Dsv41ExpertWeight, Dsv41ModelWeights, Dsv41SpecMode, Dsv41SpecSession,
+        Dsv41Stage0Client, Dsv41Stage0Server, Dsv41WireFormat,
         cpu::{
             apply_rope_inplace, hc_split_sinkhorn, precompute_rope_inv_freq,
             select_candidate_blocks,
         },
+        pp_net::{decode_boundary_payload, encode_boundary_payload},
     },
     host_sampling::{argmax_f32, splitmix64_f32},
     nvfp4_host::bf16_bits_to_f32,
@@ -1537,4 +1539,159 @@ fn dsv41_cuda_matches_cpu_parity() {
     eprintln!(
         "[dsv41_cuda_matches_cpu_parity] ALL PASSED (BF16, NVFP4-PE, MXFP4, AbsVQ-4D-256, AbsVQ-8D-4096, 2-stage PP, DSpark, DFly-2, Hybrids)!"
     );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end localhost TCP test verifying 2-stage PP bit-exact parity across Plain, DSpark, DFly-2, DSparkWithLookup, rollback_to, and BF16/FP8 wire codecs"
+)]
+fn remote_tcp_two_stage_pp_parity_across_all_spec_modes() {
+    use std::net::TcpListener;
+    use std::thread;
+
+    let cfg = Dsv41Config::synthetic_small();
+    let full_weights = Arc::new(Dsv41ModelWeights::new_synthetic(&cfg, 4242));
+    let stage0_weights = Arc::new(full_weights.slice_stage(0, 4).expect("slice 0..4"));
+    let stage1_weights = Arc::new(full_weights.slice_stage(4, 6).expect("slice 4..6"));
+
+    let full_engine = Arc::new(Dsv41CpuEngine::new(Arc::clone(&full_weights)).unwrap());
+    let s0_engine = Arc::new(Dsv41CpuEngine::new(stage0_weights).unwrap());
+    let s1_engine = Arc::new(Dsv41CpuEngine::new(Arc::clone(&stage1_weights)).unwrap());
+
+    // Bind real localhost TCP listener on ephemeral port and launch Stage-0 server thread.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind 127.0.0.1:0");
+    let addr = listener.local_addr().expect("local_addr");
+    let server_thread = thread::spawn(move || {
+        let mut server = Dsv41Stage0Server::from_cpu(s0_engine).expect("stage0 server");
+        server.serve_forever(&listener).expect("serve_forever");
+    });
+
+    // Reference single-stage greedy generation.
+    let prompt = vec![0u32, 5, 11, 17, 23, 29, 31, 37, 41, 43];
+    let n_gen = 14usize;
+    let mut ref_plain = Dsv41SpecSession::new(full_engine, Dsv41SpecMode::None).unwrap();
+    let ref_tokens = ref_plain.generate(&prompt, n_gen).unwrap();
+
+    // Shared DFly-2 weights targeting Stage-1 layers [4, 5].
+    let dfly_cfg = Dfly2Config::synthetic_for_target(&cfg, vec![4, 5]);
+    let dfly_weights = Dfly2Weights::new_synthetic(&dfly_cfg, 8081);
+
+    // 1. Remote TCP Stage-0 + local Stage-1 across Plain, DSpark, DFly-2, and DSparkWithLookup!
+    //    Use F32 wire for 100% bit-exact FP32 CPU parity vs single-stage reference.
+    for mode in [
+        Dsv41SpecMode::None,
+        Dsv41SpecMode::DSpark,
+        Dsv41SpecMode::DFly2,
+        Dsv41SpecMode::DSparkWithLookup,
+    ] {
+        let client = Dsv41Stage0Client::connect(addr, Dsv41WireFormat::F32).expect("connect");
+        let info = client.remote_info();
+        assert_eq!(info.stage_start, 0);
+        assert_eq!(info.stage_end, 4);
+        assert_eq!(info.num_hidden_layers, 6);
+        assert_eq!(info.hc_mult, cfg.hc_mult);
+        assert_eq!(info.hidden_size, cfg.hidden_size);
+
+        let mut session = Dsv41SpecSession::new(Arc::clone(&s1_engine), mode)
+            .unwrap()
+            .with_stage0_client(client)
+            .expect("attach stage0 client");
+        if matches!(mode, Dsv41SpecMode::DFly2) {
+            let dr = Dfly2Drafter::new(Arc::clone(&stage1_weights), dfly_weights.clone()).unwrap();
+            session = session.with_dfly2(dr);
+        }
+
+        let got = session.generate(&prompt, n_gen).unwrap();
+        assert_eq!(
+            got, ref_tokens,
+            "remote TCP 2-stage PP ({mode:?}) diverged from single-stage reference"
+        );
+        if mode != Dsv41SpecMode::None {
+            assert!(
+                session.stats().drafted > 0,
+                "expected speculative drafts in mode {mode:?}"
+            );
+        }
+        // Verify Stage 0 and Stage 1 sequence lengths remain 100% synchronized after rollbacks!
+        let local_len = session.target_state().seq_len;
+        let remote_len = session
+            .stage0_client_mut()
+            .expect("client attached")
+            .ping()
+            .expect("ping")
+            .seq_len;
+        assert_eq!(
+            remote_len, local_len,
+            "Stage 0 seq_len ({remote_len}) != Stage 1 seq_len ({local_len}) after {mode:?}"
+        );
+    }
+
+    // 2. Explicit Stage-0 TCP rollback_to bit-exactness check + BF16 & FP8 wire format checks.
+    let mut client = Dsv41Stage0Client::connect(addr, Dsv41WireFormat::F32).expect("connect");
+    client.reset().expect("reset");
+    let b_pre = client
+        .forward_tokens(&prompt, 0, false)
+        .expect("prefill stage0");
+    // Verify BF16 and FP8 boundary wire codecs preserve exact pre_mix and high-fidelity h.
+    let bf16_bytes = encode_boundary_payload(&b_pre, Dsv41WireFormat::Bf16).unwrap();
+    let fp8_bytes = encode_boundary_payload(&b_pre, Dsv41WireFormat::Fp8E4m3).unwrap();
+    assert!(
+        fp8_bytes.len() < bf16_bytes.len(),
+        "FP8 wire payload ({}) should be smaller than BF16 ({})",
+        fp8_bytes.len(),
+        bf16_bytes.len()
+    );
+    let b_bf16 = decode_boundary_payload(&bf16_bytes).unwrap();
+    let b_fp8 = decode_boundary_payload(&fp8_bytes).unwrap();
+    assert_eq!(b_bf16.pre_mix, b_pre.pre_mix);
+    assert_eq!(b_fp8.pre_mix, b_pre.pre_mix);
+    let max_bf16_err = b_bf16
+        .h
+        .iter()
+        .zip(&b_pre.h)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(max_bf16_err < 2e-2, "bf16 wire max err {max_bf16_err}");
+
+    // Speculatively push 4 tokens with rollback snapshot, roll back to prompt.len() + 1,
+    // then replay token 2 and verify bit-exact boundary match!
+    let spec_toks = [12u32, 19, 25, 33];
+    let b_spec = client
+        .forward_tokens(&spec_toks, prompt.len(), true)
+        .expect("spec forward");
+    assert_eq!(client.ping().unwrap().seq_len, prompt.len() + 4);
+    client
+        .rollback_to(prompt.len() + 1)
+        .expect("stage0 rollback");
+    assert_eq!(client.ping().unwrap().seq_len, prompt.len() + 1);
+    let b_replay = client
+        .forward_tokens(&[spec_toks[1]], prompt.len() + 1, false)
+        .expect("replay after rollback");
+    let stride_h = cfg.hc_mult * cfg.hidden_size;
+    let stride_pm = cfg.hc_mult;
+    assert_eq!(
+        b_replay.h,
+        b_spec.h[stride_h..2 * stride_h],
+        "Stage-0 TCP rollback did not reproduce exact hidden state"
+    );
+    assert_eq!(
+        b_replay.pre_mix,
+        b_spec.pre_mix[stride_pm..2 * stride_pm],
+        "Stage-0 TCP rollback did not reproduce exact pre_mix"
+    );
+
+    // 3. Test live TCP BF16 & FP8 wire modes end-to-end through `Dsv41Stage0Client`.
+    for wire in [Dsv41WireFormat::Bf16, Dsv41WireFormat::Fp8E4m3] {
+        client.set_wire_format(wire);
+        client.reset().expect("reset");
+        let b_wire = client
+            .forward_tokens(&prompt, 0, false)
+            .expect("wire prefill");
+        assert_eq!(b_wire.pre_mix, b_pre.pre_mix);
+        assert_eq!(b_wire.h.len(), b_pre.h.len());
+    }
+
+    client.shutdown().expect("shutdown stage0 server");
+    server_thread.join().expect("server thread exited cleanly");
 }

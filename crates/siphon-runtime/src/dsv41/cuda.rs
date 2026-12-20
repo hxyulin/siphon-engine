@@ -40,6 +40,7 @@ use crate::{
         Dsv41ExpertWeight, Dsv41LinearWeight, Dsv41ModelWeights, Dsv41ScoringFunc, Dsv41SpecMode,
         Dsv41SpecStats, Dsv41StageBoundary, Dsv41StageOutput, Dsv41StepOutput,
         cpu::{precompute_rope_inv_freq, rms_norm_f32, select_candidate_blocks},
+        pp_net::Dsv41Stage0Client,
         spec::verify_full_vocab_coupled,
     },
     engram::NgramHashState,
@@ -96,6 +97,7 @@ pub struct Dsv41CudaKernels {
     pub fwht256_bf16_to_f32: Option<CudaFunction>,
     pub moe_absvq4d256_gate_up_swiglu: Option<CudaFunction>,
     pub moe_absvq4d256_w2_combine: Option<CudaFunction>,
+    pub moe_absvq4096_gate_up_swiglu: Option<CudaFunction>,
     pub moe_absvq4096_w2_combine: Option<CudaFunction>,
     pub moe_mxfp4_gate_up_swiglu: Option<CudaFunction>,
     pub moe_mxfp4_w2_combine: Option<CudaFunction>,
@@ -158,6 +160,12 @@ impl Dsv41CudaKernels {
             fwht256_bf16_to_f32: opt("laminar_fwht256_bf16_to_f32")?,
             moe_absvq4d256_gate_up_swiglu: opt("laminar_moe_absvq4d256_gate_up_swiglu")?,
             moe_absvq4d256_w2_combine: opt("laminar_moe_absvq4d256_w2_combine")?,
+            // Optional forward-binding: binds automatically as soon as Laminar emits
+            // `laminar_moe_absvq4096_gate_up_swiglu` in the canonical bundle; until then
+            // `run_layer_moe_gpu` uses a clean host fallback for AbsVQ-8D-4096 w1/w3.
+            moe_absvq4096_gate_up_swiglu: module
+                .load_function("laminar_moe_absvq4096_gate_up_swiglu")
+                .ok(),
             moe_absvq4096_w2_combine: opt("laminar_moe_absvq4096_w2_combine")?,
             moe_mxfp4_gate_up_swiglu: opt("laminar_moe_mxfp4_gate_up_swiglu")?,
             moe_mxfp4_w2_combine: opt("laminar_moe_mxfp4_w2_combine")?,
@@ -1639,7 +1647,7 @@ impl Dsv41CudaEngine {
         let mut router_logits_f32_gpu = stream.alloc_zeros::<f32>(seq_len * max_exp)?;
         let topk_ids_gpu = stream.alloc_zeros::<u32>(seq_len * max_topk)?;
         let topk_weights_gpu = stream.alloc_zeros::<f32>(seq_len * max_topk)?;
-        let expert_hidden_gpu = stream.alloc_zeros::<u16>(seq_len * max_topk * inter)?;
+        let mut expert_hidden_gpu = stream.alloc_zeros::<u16>(seq_len * max_topk * inter)?;
         let sh_gate_gpu = stream.alloc_zeros::<u16>(seq_len * inter)?;
         let sh_up_gpu = stream.alloc_zeros::<u16>(seq_len * inter)?;
         let sh_act_gpu = stream.alloc_zeros::<u16>(seq_len * inter)?;
@@ -1878,13 +1886,14 @@ impl Dsv41CudaEngine {
 
             let (_, topk_exp) = cfg.moe_counts_for_layer(layer_id);
             self.run_layer_moe_gpu(
+                li,
                 &lw.ffn,
                 &x_in_gpu,
                 &router_logits_bf16_gpu,
                 &mut router_logits_f32_gpu,
                 &topk_ids_gpu,
                 &topk_weights_gpu,
-                &expert_hidden_gpu,
+                &mut expert_hidden_gpu,
                 &sh_gate_gpu,
                 &sh_up_gpu,
                 &sh_act_gpu,
@@ -2931,13 +2940,14 @@ impl Dsv41CudaEngine {
     )]
     fn run_layer_moe_gpu(
         &self,
+        local_li: usize,
         moe: &GpuMoeWeights,
         x_in_gpu: &CudaSlice<u16>,
         router_logits_bf16_gpu: &CudaSlice<u16>,
         router_logits_f32_gpu: &mut CudaSlice<f32>,
         topk_ids_gpu: &CudaSlice<u32>,
         topk_weights_gpu: &CudaSlice<f32>,
-        expert_hidden_gpu: &CudaSlice<u16>,
+        expert_hidden_gpu: &mut CudaSlice<u16>,
         sh_gate_gpu: &CudaSlice<u16>,
         sh_up_gpu: &CudaSlice<u16>,
         sh_act_gpu: &CudaSlice<u16>,
@@ -3115,6 +3125,79 @@ impl Dsv41CudaEngine {
                 // SAFETY: exact ABI match for `laminar_moe_absvq4d256_gate_up_swiglu`.
                 unsafe { a.launch(stream, func, lcfg(gate_up_grid, (128, 1, 1))) }?;
             }
+            (
+                GpuExpertWeight::AbsVq4096 {
+                    codes: c1,
+                    scales: s1,
+                    group_shift: gs1,
+                },
+                GpuExpertWeight::AbsVq4096 {
+                    codes: c3,
+                    scales: s3,
+                    group_shift: gs3,
+                },
+            ) => {
+                ensure!(
+                    *gs1 == *gs3,
+                    "AbsVQ-8D-4096 w1/w3 group_shift mismatch ({gs1} != {gs3})"
+                );
+                if let Some(func) = self.kernels.moe_absvq4096_gate_up_swiglu.as_ref() {
+                    let mut a = KernelArgs::default();
+                    a.arg(x_in_gpu.device_ptr(stream).0)
+                        .arg(topk_ids_gpu.device_ptr(stream).0)
+                        .arg(c1.device_ptr(stream).0)
+                        .arg(s1.device_ptr(stream).0)
+                        .arg(c3.device_ptr(stream).0)
+                        .arg(s3.device_ptr(stream).0)
+                        .arg(self.absvq_4096_cb.device_ptr(stream).0)
+                        .arg(expert_hidden_gpu.device_ptr(stream).0)
+                        .arg(seq_len as u32)
+                        .arg(top_n as u32)
+                        .arg(d as u32)
+                        .arg(inter as u32)
+                        .arg(*gs1)
+                        .arg(cfg.swiglu_limit);
+                    // SAFETY: exact ABI match for `laminar_moe_absvq4096_gate_up_swiglu`.
+                    unsafe { a.launch(stream, func, lcfg(gate_up_grid, (128, 1, 1))) }?;
+                } else {
+                    // Clean CPU fallback for AbsVQ-8D-4096 w1/w3 until Laminar emits
+                    // `laminar_moe_absvq4096_gate_up_swiglu`.
+                    let x_bf16 = stream.clone_dtoh(&x_in_gpu.slice(0..seq_len * d))?;
+                    let topk_ids = stream.clone_dtoh(&topk_ids_gpu.slice(0..seq_len * top_n))?;
+                    let host_ffn = &self.weights.layers[local_li].ffn;
+                    let mut expert_hidden_bf16 = vec![0u16; seq_len * top_n * inter];
+                    let mut g_buf = vec![0.0f32; inter];
+                    let mut u_buf = vec![0.0f32; inter];
+                    for t in 0..seq_len {
+                        let x_f32 = bf16_bits_slice_to_f32(&x_bf16[t * d..(t + 1) * d]);
+                        for k in 0..top_n {
+                            let e = topk_ids[t * top_n + k] as usize;
+                            host_ffn.experts_w1.expert_matvec(e, &x_f32, &mut g_buf);
+                            host_ffn.experts_w3.expert_matvec(e, &x_f32, &mut u_buf);
+                            let dst = &mut expert_hidden_bf16
+                                [(t * top_n + k) * inter..(t * top_n + k + 1) * inter];
+                            for j in 0..inter {
+                                let gv = if cfg.swiglu_limit > 0.0 {
+                                    g_buf[j].clamp(-cfg.swiglu_limit, cfg.swiglu_limit)
+                                } else {
+                                    g_buf[j]
+                                };
+                                let uv = if cfg.swiglu_limit > 0.0 {
+                                    u_buf[j].clamp(-cfg.swiglu_limit, cfg.swiglu_limit)
+                                } else {
+                                    u_buf[j]
+                                };
+                                let silu = gv / (1.0 + (-gv).exp());
+                                dst[j] = bf16::from_f32(silu * uv).to_bits();
+                            }
+                        }
+                    }
+                    stream.memcpy_htod(
+                        &expert_hidden_bf16,
+                        &mut expert_hidden_gpu.slice_mut(0..seq_len * top_n * inter),
+                    )?;
+                }
+            }
             _ => bail!("mismatched or unsupported GPU expert w1/w3 pair format"),
         }
 
@@ -3291,6 +3374,7 @@ impl Dsv41CudaEngine {
 pub struct Dsv41CudaSpecSession {
     engine: Arc<Dsv41CudaEngine>,
     state: Dsv41CudaState,
+    stage0_client: Option<Dsv41Stage0Client>,
     mode: Dsv41SpecMode,
     dspark: Option<(DSparkDrafter, DSparkState)>,
     dfly2: Option<Dfly2Drafter>,
@@ -3334,6 +3418,7 @@ impl Dsv41CudaSpecSession {
         Ok(Self {
             engine,
             state,
+            stage0_client: None,
             mode,
             dspark,
             dfly2: None,
@@ -3346,6 +3431,45 @@ impl Dsv41CudaSpecSession {
             last_dspark_main_hidden: Vec::new(),
             stats: Dsv41SpecStats::default(),
         })
+    }
+
+    /// Attaches a remote Stage-0 TCP client ([`Dsv41Stage0Client`]) for 2-host pipeline-parallel
+    /// CUDA execution (Host A = Stage 0 `[0..cut)` + NVMe Engram, Host B = local Stage 1 `[cut..N)`
+    /// + `lm_head` + `DSpark` / `DFly-2` / `DFlash-2` / `PromptLookup`).
+    pub fn with_stage0_client(mut self, client: Dsv41Stage0Client) -> Result<Self> {
+        let info = client.remote_info();
+        let w = self.engine.weights();
+        let cfg = &w.config;
+        ensure!(
+            info.stage_start == 0 && info.stage_end == w.stage_start,
+            "remote stage0 range [{}..{}) does not join local stage1 range [{}..{})",
+            info.stage_start,
+            info.stage_end,
+            w.stage_start,
+            w.stage_end
+        );
+        ensure!(
+            w.stage_end == cfg.num_hidden_layers,
+            "local coordinator stage must end at num_hidden_layers ({}) (got {})",
+            cfg.num_hidden_layers,
+            w.stage_end
+        );
+        ensure!(
+            info.hc_mult == cfg.hc_mult && info.hidden_size == cfg.hidden_size,
+            "remote stage0 geometry (hc_mult={}, hidden_size={}) != local (hc_mult={}, hidden_size={})",
+            info.hc_mult,
+            info.hidden_size,
+            cfg.hc_mult,
+            cfg.hidden_size
+        );
+        self.stage0_client = Some(client);
+        Ok(self)
+    }
+
+    /// Mutable reference to the attached remote Stage-0 client, if any.
+    #[must_use]
+    pub const fn stage0_client_mut(&mut self) -> Option<&mut Dsv41Stage0Client> {
+        self.stage0_client.as_mut()
     }
 
     #[must_use]
@@ -3381,9 +3505,13 @@ impl Dsv41CudaSpecSession {
         self.mode
     }
 
-    /// Resets GPU caches, drafter state, lookup index, and stats for a fresh sequence.
+    /// Resets GPU caches (including remote Stage 0 if attached), drafter state, lookup index, and
+    /// stats for a fresh sequence.
     pub fn reset(&mut self) -> Result<()> {
         self.state.reset()?;
+        if let Some(ref mut client) = self.stage0_client {
+            client.reset()?;
+        }
         if let Some((_, ref mut st)) = self.dspark {
             st.reset();
         }
@@ -3394,6 +3522,37 @@ impl Dsv41CudaSpecSession {
         self.anchor_tok = None;
         self.last_dspark_main_hidden.clear();
         self.stats = Dsv41SpecStats::default();
+        Ok(())
+    }
+
+    fn forward_target(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+        opts: &Dsv41CaptureOpts,
+    ) -> Result<Dsv41StageOutput> {
+        if let Some(ref mut client) = self.stage0_client {
+            let boundary =
+                client.forward_tokens(tokens, start_pos, opts.record_rollback_snapshot)?;
+            self.engine.forward_stage_cuda(
+                &mut self.state,
+                Some(tokens),
+                Some(&boundary),
+                start_pos,
+                opts,
+            )
+        } else {
+            self.engine
+                .forward_tokens_cuda(&mut self.state, tokens, start_pos, opts)
+        }
+    }
+
+    fn rollback_target(&mut self, new_len: usize) -> Result<()> {
+        let needs_rollback = new_len < self.state.seq_len;
+        self.state.rollback_to(new_len)?;
+        if needs_rollback && let Some(ref mut client) = self.stage0_client {
+            client.rollback_to(new_len)?;
+        }
         Ok(())
     }
 
@@ -3423,9 +3582,7 @@ impl Dsv41CudaSpecSession {
         ensure!(!prompt.is_empty(), "prompt must be non-empty");
         self.reset()?;
         let opts = self.capture_opts(false, false);
-        let out = self
-            .engine
-            .forward_tokens_cuda(&mut self.state, prompt, 0, &opts)?;
+        let out = self.forward_target(prompt, 0, &opts)?;
         let logits = out
             .logits
             .as_ref()
@@ -3469,12 +3626,7 @@ impl Dsv41CudaSpecSession {
 
         if self.mode == Dsv41SpecMode::None || max_remaining == 1 {
             let opts = self.capture_opts(false, false);
-            let out = self.engine.forward_tokens_cuda(
-                &mut self.state,
-                &[anchor_tok],
-                start_pos,
-                &opts,
-            )?;
+            let out = self.forward_target(&[anchor_tok], start_pos, &opts)?;
             let logits = out.logits.as_ref().expect("logits");
             let next_tok = sample_logits_host(logits, &self.sampling, &mut self.rng);
             if let Some((ref drafter, ref mut st)) = self.dspark
@@ -3588,12 +3740,7 @@ impl Dsv41CudaSpecSession {
 
         if draft_tokens.is_empty() {
             let opts = self.capture_opts(false, false);
-            let out = self.engine.forward_tokens_cuda(
-                &mut self.state,
-                &[anchor_tok],
-                start_pos,
-                &opts,
-            )?;
+            let out = self.forward_target(&[anchor_tok], start_pos, &opts)?;
             let logits = out.logits.as_ref().expect("logits");
             let next_tok = sample_logits_host(logits, &self.sampling, &mut self.rng);
             self.lookup.record_outcome(0, 0);
@@ -3608,9 +3755,7 @@ impl Dsv41CudaSpecSession {
         verify_ids.push(anchor_tok);
         verify_ids.extend_from_slice(&draft_tokens);
         let opts = self.capture_opts(true, true);
-        let out =
-            self.engine
-                .forward_tokens_cuda(&mut self.state, &verify_ids, start_pos, &opts)?;
+        let out = self.forward_target(&verify_ids, start_pos, &opts)?;
         let verify_logits = out.logits.as_ref().expect("full verify logits");
 
         let outcome: Dflash2VerifyOutcome = if let Some(ref step) = dflash_step {
@@ -3654,7 +3799,7 @@ impl Dsv41CudaSpecSession {
         };
 
         let committed = outcome.committed_tokens;
-        self.state.rollback_to(start_pos + committed)?;
+        self.rollback_target(start_pos + committed)?;
 
         if let Some((ref drafter, ref mut st)) = self.dspark
             && let Some(ref mh) = out.dspark_main_hidden

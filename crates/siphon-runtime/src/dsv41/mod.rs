@@ -8,6 +8,7 @@ pub mod cpu;
 pub mod cuda;
 pub mod dfly2;
 pub mod dspark;
+pub mod pp_net;
 pub mod spec;
 pub mod weights;
 
@@ -34,6 +35,10 @@ pub use dfly2::{
     Dfly2TargetLayerContext, Dfly2Weights,
 };
 pub use dspark::{DSparkDraftOutput, DSparkDrafter, DSparkState};
+pub use pp_net::{
+    Dsv41Stage0Client, Dsv41Stage0Info, Dsv41Stage0Server, Dsv41WireFormat,
+    decode_boundary_payload, encode_boundary_payload,
+};
 pub use spec::{
     Dsv41Dflash2Bridge, Dsv41SpecMode, Dsv41SpecRunner, Dsv41SpecSession, Dsv41SpecStats,
 };

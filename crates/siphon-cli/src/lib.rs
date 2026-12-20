@@ -70,8 +70,11 @@ fn pack_command() -> Command {
                     "nvfp4",
                     "spark-2x-3bpw",
                     "spark-2x-2.9bpw",
+                    "spark-2x-2.7bpw",
+                    "spark-2x-w2-nvfp4",
+                    "spark-2x-backheavy",
                 ])
-                .help("Quantization recipe (DeepSeek-V4.1: spark-2x-3bpw, spark-2x-2.9bpw, nvfp4; Mistral 5: 5090-maxq, 5090-1m, 24g, nvfp4)"),
+                .help("Quantization recipe (DeepSeek-V4.1: spark-2x-3bpw, spark-2x-2.9bpw, spark-2x-2.7bpw, spark-2x-w2-nvfp4, spark-2x-backheavy, nvfp4; Mistral 5: 5090-maxq, 5090-1m, 24g, nvfp4)"),
         )
         .arg(
             Arg::new("stage")
@@ -284,7 +287,13 @@ fn run_pack(mut matches: clap::ArgMatches) -> anyhow::Result<()> {
     let is_dsv41 = is_dsv41_checkpoint_dir(&src)
         || matches!(
             recipe_opt.as_deref(),
-            Some("spark-2x-3bpw" | "spark-2x-2.9bpw")
+            Some(
+                "spark-2x-3bpw"
+                    | "spark-2x-2.9bpw"
+                    | "spark-2x-2.7bpw"
+                    | "spark-2x-w2-nvfp4"
+                    | "spark-2x-backheavy"
+            )
         );
     if is_dsv41 {
         let recipe_str = recipe_opt.as_deref().unwrap_or("spark-2x-3bpw");
@@ -481,6 +490,9 @@ mod tests {
         for (recipe, stage) in [
             ("spark-2x-3bpw", Some("0..20")),
             ("spark-2x-2.9bpw", Some("20..40")),
+            ("spark-2x-2.7bpw", Some("0..20")),
+            ("spark-2x-w2-nvfp4", Some("20..40")),
+            ("spark-2x-backheavy", None),
             ("nvfp4", None),
         ] {
             let mut argv = vec![

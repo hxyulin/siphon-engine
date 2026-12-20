@@ -43,7 +43,12 @@ struct Args {
     )]
     parallel: String,
     /// Comma-separated remote `siphon worker` TCP addresses (`host:port`) for pipeline parallelism.
-    #[arg(long, value_name = "ADDRS", value_delimiter = ',')]
+    #[arg(
+        long,
+        visible_alias = "stage0-peer",
+        value_name = "ADDRS",
+        value_delimiter = ','
+    )]
     pp_peers: Vec<String>,
     /// Inter-stage activation compression for pipeline parallelism (`none` or `fp8`).
     #[arg(

@@ -4,7 +4,7 @@
 //! Metal, CUDA, or Vulkan and serves Siphon's compact binary stage RPC protocol via
 //! [`siphon_runtime::serve_tcp_stage_worker_forever`].
 
-use std::{net::TcpListener, path::PathBuf};
+use std::{net::TcpListener, path::PathBuf, sync::Arc};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use clap::{ArgMatches, Command, CommandFactory, FromArgMatches, Parser, ValueHint};
@@ -12,6 +12,8 @@ use siphon::{DecoderArchSpec, DecoderKvMode};
 use siphon_runtime::{
     CpuDecoderBackend, RdmaTransport, StageRange,
     decoder_engine::{DecoderBackend, DecoderLoadOptions},
+    dsv41::{Dsv41CpuEngine, Dsv41ModelWeights, Dsv41Stage0Server},
+    engram::DEFAULT_ENGRAM_CACHE_BYTES,
     probe_rdma_devices, serve_rdma_stage_worker_forever,
 };
 
@@ -21,13 +23,17 @@ use siphon_runtime::{
 struct Args {
     /// Directory containing the model configuration and weights.
     #[arg(value_name = "MODEL_DIR", value_hint = ValueHint::DirPath)]
-    model_dir: PathBuf,
+    model_dir: Option<PathBuf>,
+    /// Optional flag form for the model directory (`--model <MODEL_DIR>`).
+    #[arg(long = "model", value_name = "MODEL_DIR", value_hint = ValueHint::DirPath)]
+    model_flag: Option<PathBuf>,
     /// TCP bind address for coordinator connections (e.g. `0.0.0.0:9001`).
     #[arg(long, value_name = "ADDR")]
     listen: String,
     /// Contiguous half-open layer range owned by this stage (`START..END`, e.g. `26..52`).
+    /// Optional for pre-split DeepSeek-V4.1 stage directories (`dsv41_quant.json`).
     #[arg(long, value_name = "START..END")]
-    layers: String,
+    layers: Option<String>,
     /// Execution backend (`auto`, `cuda`, `metal`, `vulkan`, or `cpu`).
     #[arg(
         long,
@@ -187,19 +193,80 @@ fn serve_backend<B: DecoderBackend>(
     serve_rdma_stage_worker_forever(listener, backend, transport)
 }
 
+fn run_dsv41_stage0_worker(args: &Args, model_dir: &std::path::Path) -> Result<()> {
+    let stage_range = args.layers.as_deref().map(parse_layer_range).transpose()?;
+    let weights = Arc::new(Dsv41ModelWeights::load_dir(
+        model_dir,
+        stage_range,
+        DEFAULT_ENGRAM_CACHE_BYTES,
+    )?);
+    ensure!(
+        weights.stage_start == 0,
+        "DeepSeek-V4.1 worker must host Stage 0 (start_layer == 0, got {}..{})",
+        weights.stage_start,
+        weights.stage_end
+    );
+    let resolved = resolve_backend(&args.backend);
+    let listener = TcpListener::bind(&args.listen)
+        .with_context(|| format!("binding DeepSeek-V4.1 stage0 listener on {}", args.listen))?;
+    let local_addr = listener
+        .local_addr()
+        .map_or_else(|_| args.listen.clone(), |a| a.to_string());
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    if resolved == "cuda" {
+        use siphon_runtime::dsv41::Dsv41CudaEngine;
+        let engine = Arc::new(Dsv41CudaEngine::new(Arc::clone(&weights), args.gpu)?);
+        let mut server = Dsv41Stage0Server::from_cuda(engine)?;
+        let info = server.info();
+        eprintln!(
+            "siphon worker (deepseek_v41 stage0) ready: layers={}..{}/{} | backend=cuda(gpu={}) | listen={local_addr}",
+            info.stage_start, info.stage_end, info.num_hidden_layers, args.gpu
+        );
+        return server.serve_forever(&listener);
+    }
+
+    if resolved == "cuda" {
+        bail!("--backend cuda requires Linux or Windows with an NVIDIA GPU");
+    }
+    let engine = Arc::new(Dsv41CpuEngine::new(weights)?);
+    let mut server = Dsv41Stage0Server::from_cpu(engine)?;
+    let info = server.info();
+    eprintln!(
+        "siphon worker (deepseek_v41 stage0) ready: layers={}..{}/{} | backend=cpu | listen={local_addr}",
+        info.stage_start, info.stage_end, info.num_hidden_layers
+    );
+    server.serve_forever(&listener)
+}
+
 /// Runs `siphon worker` for arguments parsed by [`command`].
 pub fn run(mut matches: ArgMatches) -> Result<()> {
     let args = Args::from_arg_matches_mut(&mut matches)?;
+    let model_dir = args
+        .model_dir
+        .clone()
+        .or_else(|| args.model_flag.clone())
+        .ok_or_else(|| {
+            anyhow::anyhow!("missing model directory (pass <MODEL_DIR> or --model <MODEL_DIR>)")
+        })?;
+
+    if crate::is_dsv41_checkpoint_dir(&model_dir) {
+        return run_dsv41_stage0_worker(&args, &model_dir);
+    }
+
     ensure!(args.context > 0, "--context must be > 0");
     ensure!(args.streams > 0, "--streams must be > 0");
     let transport: RdmaTransport = args.pp_transport.parse()?;
 
-    let (start_layer, end_layer) = parse_layer_range(&args.layers)?;
-    let spec = DecoderArchSpec::from_hf_config_json(&args.model_dir)
-        .with_context(|| format!("loading model config from {}", args.model_dir.display()))?;
+    let layers_raw = args.layers.as_deref().ok_or_else(|| {
+        anyhow::anyhow!("--layers START..END is required for generic decoder workers")
+    })?;
+    let (start_layer, end_layer) = parse_layer_range(layers_raw)?;
+    let spec = DecoderArchSpec::from_hf_config_json(&model_dir)
+        .with_context(|| format!("loading model config from {}", model_dir.display()))?;
     ensure!(
         spec.is_generic_decoder_supported(),
-        "siphon worker supports generic decoder checkpoints; got `{}`",
+        "siphon worker supports generic decoder or DeepSeek-V4.1 checkpoints; got `{}`",
         spec.arch_name
     );
     let stage = build_stage_range(start_layer, end_layer, spec.layers.len())?;
@@ -211,7 +278,7 @@ pub fn run(mut matches: ArgMatches) -> Result<()> {
 
     match resolve_backend(&args.backend) {
         "cpu" => {
-            let backend = CpuDecoderBackend::load_with_options(&args.model_dir, load_opts)?;
+            let backend = CpuDecoderBackend::load_with_options(&model_dir, load_opts)?;
             serve_backend(&args, transport, backend)
         }
         "metal" => {
@@ -219,8 +286,7 @@ pub fn run(mut matches: ArgMatches) -> Result<()> {
             {
                 let backend =
                     siphon_runtime::decoder_engine::MetalDecoderBackend::load_with_options(
-                        &args.model_dir,
-                        load_opts,
+                        &model_dir, load_opts,
                     )?;
                 serve_backend(&args, transport, backend)
             }
@@ -235,8 +301,7 @@ pub fn run(mut matches: ArgMatches) -> Result<()> {
             {
                 let backend =
                     siphon_runtime::decoder_engine::CudaDecoderBackend::load_with_options(
-                        &args.model_dir,
-                        load_opts,
+                        &model_dir, load_opts,
                     )?;
                 serve_backend(&args, transport, backend)
             }
@@ -251,8 +316,7 @@ pub fn run(mut matches: ArgMatches) -> Result<()> {
             {
                 let backend =
                     siphon_runtime::decoder_engine::VulkanDecoderBackend::load_with_options(
-                        &args.model_dir,
-                        load_opts,
+                        &model_dir, load_opts,
                     )?;
                 serve_backend(&args, transport, backend)
             }
@@ -329,9 +393,9 @@ mod tests {
             ])
             .expect("worker CLI flags should parse");
         let args = Args::from_arg_matches(&m).expect("from_arg_matches");
-        assert_eq!(args.model_dir, PathBuf::from("/tmp/model"));
+        assert_eq!(args.model_dir, Some(PathBuf::from("/tmp/model")));
         assert_eq!(args.listen, "0.0.0.0:9001");
-        assert_eq!(args.layers, "26..52");
+        assert_eq!(args.layers.as_deref(), Some("26..52"));
         assert_eq!(args.backend, "cpu");
         assert_eq!(args.gpu, 1);
         assert_eq!(args.kv, "nvfp4");
@@ -378,5 +442,18 @@ mod tests {
             tcp.pp_transport.parse::<RdmaTransport>().unwrap(),
             RdmaTransport::Tcp
         );
+
+        let m_dsv41 = command()
+            .try_get_matches_from([
+                "worker",
+                "--model",
+                "/tmp/dsv41_stage0",
+                "--listen",
+                "0.0.0.0:50051",
+            ])
+            .expect("worker --model without --layers should parse for DeepSeek-V4.1");
+        let dsv41 = Args::from_arg_matches(&m_dsv41).expect("from_arg_matches");
+        assert_eq!(dsv41.model_flag, Some(PathBuf::from("/tmp/dsv41_stage0")));
+        assert_eq!(dsv41.layers, None);
     }
 }

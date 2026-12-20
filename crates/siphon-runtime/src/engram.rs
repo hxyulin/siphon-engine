@@ -35,6 +35,9 @@ pub const DEFAULT_ENGRAM_CACHE_BYTES: usize = 4 * 1024 * 1024 * 1024;
 const CACHE_STRIPES: usize = 64;
 /// Number of background `pread` prefetch worker threads.
 const PREFETCH_WORKERS: usize = 4;
+/// Row-count threshold above which prefill fetches deduplicate and sort by ascending file offset
+/// before issuing parallel `pread` calls (`> 24`, i.e., more than a single decode token's hashes).
+const PREFILL_DEDUP_THRESHOLD: usize = 24;
 /// Magic header for binary cached `engram_token_map.bin` files.
 const TOKEN_MAP_MAGIC: &[u8; 4] = b"ENGR";
 /// Sentinel marking a dead token (e.g. an image span) that blocks n-gram lookback.
@@ -1126,6 +1129,23 @@ impl EngramSharedState {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn advise_random_access(file: &File) {
+    use std::os::unix::io::AsRawFd as _;
+    // POSIX_FADV_RANDOM = 1 across Linux architectures; suppresses 128 KiB kernel readahead
+    // wasted on 136-byte random decode lookups.
+    const POSIX_FADV_RANDOM: i32 = 1;
+    unsafe extern "C" {
+        fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
+    }
+    // SAFETY: `file.as_raw_fd()` is a valid open file descriptor; `offset = 0, len = 0` applies
+    // the hint to the entire file; return value is best-effort and ignored on unsupported FSes.
+    let _ = unsafe { posix_fadvise(file.as_raw_fd(), 0, 0, POSIX_FADV_RANDOM) };
+}
+
+#[cfg(not(target_os = "linux"))]
+fn advise_random_access(_file: &File) {}
+
 /// Zero-copy NVMe disk-offloaded Engram embedding store with striped RAM LRU cache and
 /// background async prefetch workers.
 pub struct EngramDiskStore {
@@ -1151,6 +1171,7 @@ impl EngramDiskStore {
             let info = parse_engram_layer_header(*layer_id, path)?;
             max_row_packed = max_row_packed.max(info.row_packed_bytes());
             let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+            advise_random_access(&file);
             layers.push(OpenLayerBacking {
                 info,
                 #[cfg(unix)]
@@ -1322,17 +1343,30 @@ impl EngramDiskStore {
 
     /// Dispatches asynchronous background `pread` prefetching of `rows` for `layer_idx`,
     /// splitting batches across worker threads so NVMe I/O overlaps with GPU layer execution.
+    ///
+    /// For prefill-sized batches (`rows.len() > 24`), deduplicates unique row indices and sorts
+    /// them by ascending file offset before dispatching to workers for sequential-friendly I/O.
     pub fn prefetch_hashes(&self, layer_idx: usize, rows: &[u64]) {
         if rows.is_empty() || layer_idx >= self.shared.layers.len() {
             return;
         }
-        let chunk_size = rows.len().div_ceil(PREFETCH_WORKERS).max(1);
+        let deduped: Vec<u64>;
+        let work: &[u64] = if rows.len() > PREFILL_DEDUP_THRESHOLD {
+            let mut u = rows.to_vec();
+            u.sort_unstable();
+            u.dedup();
+            deduped = u;
+            &deduped
+        } else {
+            rows
+        };
+        let chunk_size = work.len().div_ceil(PREFETCH_WORKERS).max(1);
         let mut q = self
             .shared
             .prefetch_mu
             .lock()
             .expect("prefetch mutex poisoned");
-        for chunk in rows.chunks(chunk_size) {
+        for chunk in work.chunks(chunk_size) {
             q.tasks.push_back((layer_idx, chunk.to_vec()));
         }
         self.shared.prefetch_cv.notify_all();
@@ -1355,6 +1389,10 @@ impl EngramDiskStore {
     }
 
     /// Fetches and dequantizes `rows` for `layer_idx` into `out` (`rows.len() * head_dim` BF16 values).
+    ///
+    /// For prefill-sized batches (`rows.len() > 24`), deduplicates unique row indices and sorts
+    /// them by ascending file offset before issuing parallel `pread` calls, then scatters the
+    /// dequantized BF16 rows back into `out` in original order.
     pub fn fetch_rows_bf16(&self, layer_idx: usize, rows: &[u64], out: &mut [bf16]) -> Result<()> {
         ensure!(
             layer_idx < self.shared.layers.len(),
@@ -1371,6 +1409,67 @@ impl EngramDiskStore {
             out.len(),
             rows.len() * head_dim
         );
+
+        if rows.len() > PREFILL_DEDUP_THRESHOLD {
+            let mut unique_rows = rows.to_vec();
+            unique_rows.sort_unstable();
+            unique_rows.dedup();
+            let n_unique = unique_rows.len();
+            let mut unique_bf16 = vec![bf16::ZERO; n_unique * head_dim];
+            let packed_len = self.shared.row_packed_bytes;
+
+            if n_unique >= 16 {
+                let n_workers = PREFETCH_WORKERS.min(n_unique);
+                let chunk_rows = n_unique.div_ceil(n_workers);
+                let shared = &self.shared;
+                thread::scope(|scope| -> Result<()> {
+                    let mut handles = Vec::with_capacity(n_workers);
+                    for (row_chunk, out_chunk) in unique_rows
+                        .chunks(chunk_rows)
+                        .zip(unique_bf16.chunks_mut(chunk_rows * head_dim))
+                    {
+                        handles.push(scope.spawn(move || -> Result<()> {
+                            let mut packed = vec![0u8; packed_len];
+                            for (i, &row) in row_chunk.iter().enumerate() {
+                                shared.fetch_row_packed_into(layer_idx, row, &mut packed)?;
+                                dequant_engram_row_to_bf16(
+                                    &packed[..w_bytes],
+                                    &packed[w_bytes..],
+                                    is_mxfp4,
+                                    &mut out_chunk[i * head_dim..(i + 1) * head_dim],
+                                );
+                            }
+                            Ok(())
+                        }));
+                    }
+                    for h in handles {
+                        h.join().expect("engram prefill worker panicked")?;
+                    }
+                    Ok(())
+                })?;
+            } else {
+                let mut packed = vec![0u8; packed_len];
+                for (i, &row) in unique_rows.iter().enumerate() {
+                    self.shared
+                        .fetch_row_packed_into(layer_idx, row, &mut packed)?;
+                    dequant_engram_row_to_bf16(
+                        &packed[..w_bytes],
+                        &packed[w_bytes..],
+                        is_mxfp4,
+                        &mut unique_bf16[i * head_dim..(i + 1) * head_dim],
+                    );
+                }
+            }
+
+            for (i, &row) in rows.iter().enumerate() {
+                let u_idx = unique_rows
+                    .binary_search(&row)
+                    .expect("row present in deduplicated list");
+                out[i * head_dim..(i + 1) * head_dim]
+                    .copy_from_slice(&unique_bf16[u_idx * head_dim..(u_idx + 1) * head_dim]);
+            }
+            return Ok(());
+        }
 
         let mut packed = vec![0u8; self.shared.row_packed_bytes];
         for (i, &row) in rows.iter().enumerate() {
@@ -1818,5 +1917,65 @@ mod tests {
         let out_fp8 = store_fp8.fetch_rows_bf16_vec(0, &[0]).unwrap();
         assert!((out_fp8[0].to_f32() - 4.0).abs() < 1e-3);
         assert!((out_fp8[1].to_f32() + 6.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn prefill_dedup_sorted_fetch_matches_direct_per_row_bit_for_bit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let num_rows = 128usize;
+        let head_dim = 64usize; // 2 blocks of 32
+        let mut w_mxfp4 = vec![0u8; num_rows * (head_dim / 2)];
+        let mut s_mxfp4 = vec![0u8; num_rows * (head_dim / 32)];
+        for r in 0..num_rows {
+            for j in 0..(head_dim / 2) {
+                w_mxfp4[r * (head_dim / 2) + j] =
+                    ((r.wrapping_mul(17) + j.wrapping_mul(7)) & 0xFF) as u8;
+            }
+            s_mxfp4[r * 2] = 125 + (r % 5) as u8;
+            s_mxfp4[r * 2 + 1] = 126 + (r % 4) as u8;
+        }
+        let shard = tmp.path().join("engram_prefill.safetensors");
+        write_synthetic_engram_shard(&shard, 1, num_rows, head_dim, true, &w_mxfp4, &s_mxfp4);
+
+        // Build an unsorted prefill batch (> 24 rows) with heavy duplicates (~3x duplication).
+        let mut query_rows = Vec::with_capacity(180);
+        for i in 0..180usize {
+            let unique_bucket = (i * 13 + 7) % 45;
+            query_rows.push(((unique_bucket * 29 + 3) % num_rows) as u64);
+        }
+        let mut expected_unique = query_rows.clone();
+        expected_unique.sort_unstable();
+        expected_unique.dedup();
+        assert_eq!(expected_unique.len(), 45);
+
+        // 1. Cold deduplicated parallel prefill fetch (with zero-capacity cache to prove
+        //    deduplication works independently of LRU size AND issues exactly 45 disk reads).
+        let store_dedup = EngramDiskStore::open_layers(&[(1, shard.clone())], 0).unwrap();
+        let batch_out = store_dedup.fetch_rows_bf16_vec(0, &query_rows).unwrap();
+        assert_eq!(
+            store_dedup.cache_stats().misses,
+            expected_unique.len() as u64,
+            "dedup prefill should read each unique row from disk only once"
+        );
+
+        // 2. Direct per-row fetch (`len == 1`, bypassing prefill dedup path) must match bit-for-bit!
+        let store_direct = EngramDiskStore::open_layers(&[(1, shard.clone())], 0).unwrap();
+        let mut direct_out = Vec::with_capacity(query_rows.len() * head_dim);
+        for &r in &query_rows {
+            direct_out.extend_from_slice(&store_direct.fetch_rows_bf16_vec(0, &[r]).unwrap());
+        }
+        assert_eq!(batch_out.len(), direct_out.len());
+        for (i, (a, b)) in batch_out.iter().zip(&direct_out).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "bit mismatch at bf16 elem {i}");
+        }
+
+        // 3. Prefill prefetch_hashes deduplicates + warms cache cleanly (0 misses afterward).
+        let store_pf = EngramDiskStore::open_layers(&[(1, shard)], 256 * 1024).unwrap();
+        store_pf.prefetch_hashes(0, &query_rows);
+        store_pf.wait_prefetch();
+        let cached_out = store_pf.fetch_rows_bf16_vec(0, &query_rows).unwrap();
+        assert_eq!(cached_out, batch_out);
+        assert_eq!(store_pf.cache_stats().misses, 0);
+        assert_eq!(store_pf.cache_stats().hits, expected_unique.len() as u64);
     }
 }
