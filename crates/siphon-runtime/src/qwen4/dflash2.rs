@@ -30,7 +30,6 @@ use super::{
 };
 use crate::{
     Gpu,
-    dflash2_generic::Dflash2Spec,
     draft::rope_inv_freq_theta,
     gpu::{GraphCache, HostMapped, capture_graph},
     ops::{
@@ -676,12 +675,6 @@ impl Qwen4Dflash2Weights {
     #[must_use]
     pub const fn ring_slots(&self) -> usize {
         self.sliding_window + DFLASH2_BLOCK
-    }
-
-    /// Model-agnostic [`Dflash2Spec`] geometry for this drafter.
-    #[must_use]
-    pub const fn dflash2_spec(&self) -> Dflash2Spec {
-        Dflash2Spec::new(DFLASH2_BLOCK, DFLASH2_SELECTOR_TOP_K)
     }
 }
 

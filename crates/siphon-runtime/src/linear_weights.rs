@@ -510,6 +510,23 @@ pub struct DflashLayerWeights<B> {
     pub mlp_conv: DflashConvWeights<B>,
 }
 
+/// Shared device-resident `DFlash-2` drafter weights (`fc`, norms, layers, and selector hidden
+/// projection), excluding backend-specific selector codebook residency.
+pub struct Dflash2BaseWeights<B> {
+    /// Target hidden-tap fusion projection (`[H, 5 * H]`).
+    pub fc: DflashLinear<B>,
+    /// Post-fusion context `RMSNorm` weight (`[H]` BF16).
+    pub hidden_norm: B,
+    /// Final drafter `RMSNorm` weight (`[H]` BF16).
+    pub final_norm: B,
+    /// Drafter transformer layers.
+    pub layers: Vec<DflashLayerWeights<B>>,
+    /// Candidate selector hidden projection (`[selector_rank, H]` BF16).
+    pub sel_hidden_proj: B,
+    /// Total device bytes occupied by all fields in this container.
+    pub total_bytes: usize,
+}
+
 /// Per-layer KV / recurrent state storage for hybrid SWA, global attention, and Mamba-2 models
 /// parameterized over device buffer type.
 pub enum LayerKvCache<B> {

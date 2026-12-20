@@ -4,8 +4,7 @@
 //! greedy & coupled stochastic verification, rollback accounting, and acceptance statistics
 //! into one reusable module shared by Muse Glimmer 1.5, Qwen 4, and generic decoders.
 
-use anyhow::Result;
-use siphon::{Dflash2StepResult, SamplingParams};
+use siphon::{DecoderArchSpec, Dflash2StepResult, MuseGlimmerDflashConfig, SamplingParams};
 
 use crate::host_sampling::{
     verify_dflash_stochastic_host, walk_selector_lattice, walk_selector_lattice_host,
@@ -291,301 +290,91 @@ pub fn walk_dflash2_selector_lattice(
     }
 }
 
-/// Backend hooks for a reusable [`Dflash2Speculator`] decoupled from any specific target model.
-pub trait Dflash2DrafterBackend {
-    /// Drafter block geometry.
-    fn spec(&self) -> Dflash2Spec;
-
-    /// Target vocabulary size.
-    fn vocab_size(&self) -> usize;
-
-    /// Resets or rewinds the drafter's conditioned context length.
-    fn set_ctx_len(&mut self, ctx_len: usize);
-
-    /// Commits `n_toks` verified target hidden taps starting at `pos0` into drafter context KV.
-    fn commit_context(&mut self, pos0: usize, n_toks: usize) -> Result<()>;
-
-    /// Drafts one parallel block anchored at `anchor_tok`.
-    fn draft_block(
-        &mut self,
-        anchor_tok: u32,
-        temperature: f32,
-        rng: &mut u64,
-    ) -> Result<Dflash2DraftStep>;
-
-    /// Reads the `n_slots * selector_top_k` candidate IDs produced by the most recent `draft_block`.
-    fn read_cand_ids(&self) -> Result<Vec<u32>>;
+/// Builds a [`Dflash2Spec`] from a loaded [`MuseGlimmerDflashConfig`].
+#[inline]
+#[must_use]
+pub const fn dflash2_spec_from_config(cfg: &MuseGlimmerDflashConfig) -> Dflash2Spec {
+    Dflash2Spec {
+        block_size: cfg.block_size,
+        num_draft_tokens: cfg.num_draft_tokens(),
+        selector_top_k: cfg.selector_top_k,
+    }
 }
 
-/// Target verification output supplied to [`Dflash2Speculator::verify_and_commit`].
-pub enum Dflash2TargetVerify {
-    /// Greedy target argmax IDs (`len == block_size`).
-    GreedyArgmax(Vec<u32>),
-    /// Full FP32 target logits (`len == block_size * vocab_size`) for host stochastic verification.
-    StochasticLogits(Vec<f32>),
-    /// Pre-verified outcome produced by a backend GPU stochastic verification kernel.
-    PreVerified(Dflash2VerifyOutcome),
+/// Returns the `0..5` tap slot index if `layer_idx` is tapped by `cfg`, else `None`.
+#[inline]
+#[must_use]
+pub fn dflash2_tap_index(cfg: &MuseGlimmerDflashConfig, layer_idx: usize) -> Option<usize> {
+    cfg.target_layer_ids.iter().position(|&id| id == layer_idx)
 }
 
-/// Reusable, statically-dispatched `DFlash-2` speculative decoding controller tracking context
-/// conditioning, accept/reject/rollback accounting, and cumulative acceptance statistics.
-pub struct Dflash2Speculator<D: Dflash2DrafterBackend> {
-    drafter: D,
-    ctx_len: usize,
-    stats: Dflash2Stats,
+/// Builds the `block_size`-token draft input block `[anchor_tok, mask_token_id, ...]`.
+#[must_use]
+pub fn build_dflash2_mask_block(cfg: &MuseGlimmerDflashConfig, anchor_tok: u32) -> Vec<u32> {
+    let mut toks = vec![cfg.mask_token_id; cfg.block_size];
+    toks[0] = anchor_tok;
+    toks
 }
 
-impl<D: Dflash2DrafterBackend> Dflash2Speculator<D> {
-    /// Wraps a drafter backend in a fresh [`Dflash2Speculator`].
-    #[must_use]
-    pub const fn new(drafter: D) -> Self {
-        Self {
-            drafter,
-            ctx_len: 0,
-            stats: Dflash2Stats {
-                rounds: 0,
-                proposed: 0,
-                accepted: 0,
-                emitted: 0,
-                rolled_back: 0,
-            },
-        }
-    }
-
-    /// Borrows the underlying drafter backend.
-    #[inline]
-    #[must_use]
-    pub const fn drafter(&self) -> &D {
-        &self.drafter
-    }
-
-    /// Mutably borrows the underlying drafter backend.
-    #[inline]
-    #[must_use]
-    pub fn drafter_mut(&mut self) -> &mut D {
-        &mut self.drafter
-    }
-
-    /// Drafter block geometry.
-    #[inline]
-    #[must_use]
-    pub fn spec(&self) -> Dflash2Spec {
-        self.drafter.spec()
-    }
-
-    /// Current conditioned context length.
-    #[inline]
-    #[must_use]
-    pub const fn ctx_len(&self) -> usize {
-        self.ctx_len
-    }
-
-    /// Cumulative speculative decoding statistics.
-    #[inline]
-    #[must_use]
-    pub const fn stats(&self) -> Dflash2Stats {
-        self.stats
-    }
-
-    /// Resets context length to `0` (retaining cumulative stats unless cleared separately).
-    pub fn reset(&mut self) {
-        self.rewind(0);
-    }
-
-    /// Rewinds the drafter context position to `ctx_len` (e.g. on prefix snapshot restore).
-    pub fn rewind(&mut self, ctx_len: usize) {
-        self.ctx_len = ctx_len;
-        self.drafter.set_ctx_len(ctx_len);
-    }
-
-    /// Conditions the drafter context KV on `n_toks` verified target tokens starting at `pos0`.
-    pub fn condition_context(&mut self, pos0: usize, n_toks: usize) -> Result<()> {
-        self.drafter.commit_context(pos0, n_toks)?;
-        self.ctx_len = pos0 + n_toks;
-        Ok(())
-    }
-
-    /// Runs one complete draft + target-verify + commit/rollback round at target position `pos0`.
-    pub fn run_round<F>(
-        &mut self,
-        pos0: usize,
-        anchor_tok: u32,
-        sampling: &SamplingParams,
-        rng: &mut u64,
-        verify_target: F,
-    ) -> Result<Dflash2VerifyOutcome>
-    where
-        F: FnOnce(&[u32], &Dflash2DraftStep) -> Result<Dflash2TargetVerify>,
-    {
-        let draft = self
-            .drafter
-            .draft_block(anchor_tok, sampling.temperature, rng)?;
-        let verify_block = draft.build_verify_block();
-        let target_out = verify_target(&verify_block, &draft)?;
-        self.verify_and_commit(pos0, &draft, target_out, sampling, rng)
-    }
-
-    /// Verifies `draft` against `target_out`, commits `accepted + 1` verified tokens to drafter
-    /// context (implicitly rolling back rejected draft slots), and updates cumulative statistics.
-    pub fn verify_and_commit(
-        &mut self,
-        pos0: usize,
-        draft: &Dflash2DraftStep,
-        target_out: Dflash2TargetVerify,
-        sampling: &SamplingParams,
-        rng: &mut u64,
-    ) -> Result<Dflash2VerifyOutcome> {
-        let spec = self.drafter.spec();
-        let outcome = match target_out {
-            Dflash2TargetVerify::GreedyArgmax(argmax) => {
-                verify_dflash2_greedy(&draft.draft_tokens, &argmax)
-            }
-            Dflash2TargetVerify::StochasticLogits(logits) => {
-                let cand_ids = self.drafter.read_cand_ids()?;
-                verify_dflash2_stochastic(
-                    &logits,
-                    &cand_ids,
-                    &draft.draft_tokens,
-                    &draft.proposal_q_rows,
-                    self.drafter.vocab_size(),
-                    spec.selector_top_k,
-                    sampling,
-                    rng,
-                )
-            }
-            Dflash2TargetVerify::PreVerified(outcome) => outcome,
-        };
-        self.drafter
-            .commit_context(pos0, outcome.committed_tokens)?;
-        self.ctx_len = pos0 + outcome.committed_tokens;
-        self.stats.record(&outcome);
-        Ok(outcome)
-    }
+/// Resolves `DFlash-2` draft embedding norm and target LM-head `(out_mul, softcap)` overrides
+/// from `SIPHON_DFLASH_NORM_EMBED` and `SIPHON_DFLASH_SOFTCAP`.
+#[must_use]
+pub fn resolve_dflash2_lm_head_params(
+    cfg: &MuseGlimmerDflashConfig,
+    target_spec: &DecoderArchSpec,
+) -> (bool, f32, f32) {
+    let norm_embed = std::env::var("SIPHON_DFLASH_NORM_EMBED").ok().as_deref() == Some("1");
+    let apply_target_softcap = std::env::var("SIPHON_DFLASH_SOFTCAP").ok().as_deref() == Some("1");
+    let (out_mul, softcap) = if apply_target_softcap {
+        (
+            target_spec.lm_head.output_multiplier,
+            target_spec.lm_head.logit_softcap.unwrap_or(0.0),
+        )
+    } else {
+        (cfg.output_multiplier, cfg.final_logit_softcapping)
+    };
+    (norm_embed, out_mul, softcap)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    struct MockDrafter {
-        spec: Dflash2Spec,
-        vocab: usize,
-        ctx_len: usize,
-        commits: Vec<(usize, usize)>,
-        scripted: Vec<u32>,
-        cands: Vec<u32>,
-    }
-
-    impl Dflash2DrafterBackend for MockDrafter {
-        fn spec(&self) -> Dflash2Spec {
-            self.spec
-        }
-
-        fn vocab_size(&self) -> usize {
-            self.vocab
-        }
-
-        fn set_ctx_len(&mut self, ctx_len: usize) {
-            self.ctx_len = ctx_len;
-        }
-
-        fn commit_context(&mut self, pos0: usize, n_toks: usize) -> Result<()> {
-            self.commits.push((pos0, n_toks));
-            self.ctx_len = pos0 + n_toks;
-            Ok(())
-        }
-
-        fn draft_block(
-            &mut self,
-            anchor_tok: u32,
-            _temperature: f32,
-            _rng: &mut u64,
-        ) -> Result<Dflash2DraftStep> {
-            let n = self.spec.num_draft_tokens;
-            let mut toks = Vec::with_capacity(n);
-            let mut qs = Vec::with_capacity(n);
-            self.cands.clear();
-            for e in 0..n {
-                let t = self
-                    .scripted
-                    .get(e)
-                    .copied()
-                    .unwrap_or(anchor_tok + e as u32 + 1);
-                toks.push(t);
-                let mut q = [0.0_f32; 16];
-                q[0] = 1.0;
-                qs.push(q);
-                for c in 0..self.spec.selector_top_k {
-                    self.cands.push((t + c as u32) % self.vocab as u32);
-                }
-            }
-            Ok(Dflash2DraftStep {
-                anchor_tok,
-                draft_tokens: toks,
-                proposal_q_rows: qs,
-            })
-        }
-
-        fn read_cand_ids(&self) -> Result<Vec<u32>> {
-            Ok(self.cands.clone())
-        }
-    }
-
     #[test]
-    fn speculator_handles_partial_accept_full_accept_rollback_and_stats() {
-        let drafter = MockDrafter {
-            spec: Dflash2Spec::new(4, 4),
-            vocab: 32,
-            ctx_len: 0,
-            commits: Vec::new(),
-            scripted: vec![10, 11, 99 % 32],
-            cands: Vec::new(),
+    fn greedy_verify_and_stats_track_partial_and_full_accept() {
+        let step = Dflash2DraftStep {
+            anchor_tok: 9,
+            draft_tokens: vec![10, 11, 3],
+            proposal_q_rows: vec![[0.0; 16]; 3],
         };
-        let mut spec = Dflash2Speculator::new(drafter);
-        spec.condition_context(0, 5).unwrap();
-        assert_eq!(spec.ctx_len(), 5);
+        assert_eq!(step.num_proposed(), 3);
+        assert_eq!(step.build_verify_block(), vec![9, 10, 11, 3]);
 
-        let greedy = SamplingParams {
-            temperature: 0.0,
-            top_p: 1.0,
-            min_p: 0.0,
-            top_k: 0,
-            seed: 1,
-        };
-        let mut rng = 7u64;
+        let mut stats = Dflash2Stats::default();
+        assert!((stats.acceptance_rate() - 0.0).abs() < 1e-12);
+        assert!((stats.mean_tokens_per_round() - 0.0).abs() < 1e-12);
 
         // Partial accept: 10 accepted, 11 rejected -> target predicts 12.
-        let o1 = spec
-            .run_round(5, 9, &greedy, &mut rng, |block, _| {
-                assert_eq!(block, &[9, 10, 11, 99 % 32]);
-                Ok(Dflash2TargetVerify::GreedyArgmax(vec![10, 12, 13, 14]))
-            })
-            .unwrap();
+        let o1 = verify_dflash2_greedy(&step.draft_tokens, &[10, 12, 13, 14]);
         assert_eq!(o1.accepted_drafts, 1);
         assert_eq!(o1.emitted, vec![10, 12]);
         assert_eq!(o1.committed_tokens, 2);
-        assert_eq!(spec.ctx_len(), 7);
-        assert_eq!(spec.stats().rolled_back, 2);
+        stats.record(&o1);
+        assert_eq!(stats.rolled_back, 2);
 
         // Full accept + bonus token.
-        spec.drafter_mut().scripted = vec![20, 21, 22];
-        let o2 = spec
-            .run_round(7, 12, &greedy, &mut rng, |_, _| {
-                Ok(Dflash2TargetVerify::GreedyArgmax(vec![20, 21, 22, 23]))
-            })
-            .unwrap();
+        let o2 = verify_dflash2_greedy(&[20, 21, 22], &[20, 21, 22, 23]);
         assert_eq!(o2.accepted_drafts, 3);
         assert_eq!(o2.emitted, vec![20, 21, 22, 23]);
-        assert_eq!(spec.ctx_len(), 11);
-        assert_eq!(spec.stats().rounds, 2);
-        assert_eq!(spec.stats().accepted, 4);
-        assert_eq!(spec.stats().proposed, 6);
-        assert!((spec.stats().mean_tokens_per_round() - 3.0).abs() < 1e-6);
+        assert_eq!(o2.committed_tokens, 4);
+        stats.record(&o2);
 
-        // Rewind works cleanly for prefix snapshot restore.
-        spec.rewind(5);
-        assert_eq!(spec.ctx_len(), 5);
-        assert_eq!(spec.drafter().ctx_len, 5);
+        assert_eq!(stats.rounds, 2);
+        assert_eq!(stats.accepted, 4);
+        assert_eq!(stats.proposed, 6);
+        assert_eq!(stats.emitted, 6);
+        assert!((stats.acceptance_rate() - 4.0 / 6.0).abs() < 1e-6);
+        assert!((stats.mean_tokens_per_round() - 3.0).abs() < 1e-6);
     }
 
     #[test]

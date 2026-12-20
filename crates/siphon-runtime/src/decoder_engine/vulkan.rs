@@ -12,8 +12,8 @@ use laminar_runtime::vulkan::{
     VulkanBuffer, VulkanBufferSlice, VulkanGraph, VulkanGraphBuilder, VulkanPipeline, VulkanRuntime,
 };
 use siphon::{
-    DecoderArchSpec, DecoderKvMode, FfnSpec, MixerSpec, MoeActivation, PosEncSpec, QkNormSpec,
-    RouterKind,
+    DecoderArchSpec, DecoderKvMode, FfnSpec, MixerSpec, MoeActivation, NormSpec, PosEncSpec,
+    QkNormSpec, RouterKind,
 };
 use siphon_kernels::{
     CanonicalBundleSpec, CanonicalKvPrecision, CanonicalMoeKind, CanonicalWeightPrecision,
@@ -32,12 +32,13 @@ use crate::{
         GenericFfnWeights, GenericLayerWeights, GenericMixerWeights, LinearWeight, Nvfp4Linear,
         StackedExpertWeights,
     },
-    weight_loader::{HostEmbedTable, load_bf16_vec, load_target_layer_weights, load_weight_matrix},
+    weight_loader::HostEmbedTable,
 };
 
 use super::common::{
-    DecoderDimSummary, decoder_weight_bytes, load_and_validate_dense_gqa_spec,
-    open_decoder_checkpoint, resolve_lm_head_base, resolve_prefill_chunk,
+    AttnGeom, DecoderDimSummary, DecoderScratchSizes, LoadedDecoderWeights, decoder_weight_bytes,
+    load_and_validate_dense_gqa_spec, load_decoder_core_weights, need_sep_mlp,
+    open_decoder_checkpoint, resolve_prefill_chunk,
 };
 
 /// Maximum concurrent request slots supported by [`VulkanDecoderBackend`].
@@ -979,10 +980,13 @@ impl VulkanDecoderBackend {
         let embed_tokens = HostEmbedTable::load(&index, &scheme.embed_name(), spec.vocab, h)?;
 
         let dims = DecoderDimSummary::from_spec(&spec, DecoderKvMode::Bf16);
-        let mut layers = Vec::with_capacity(spec.layers.len());
+        let LoadedDecoderWeights {
+            layers,
+            final_norm,
+            lm_head,
+        } = load_decoder_core_weights(&index, &rt, &spec, &scheme)?;
         let mut host_qk_norms = Vec::with_capacity(spec.layers.len());
-        for (l, lspec) in spec.layers.iter().enumerate() {
-            let lw = load_target_layer_weights(&index, &rt, &spec, &scheme, l)?;
+        for (lspec, lw) in spec.layers.iter().zip(layers.iter()) {
             if let (MixerSpec::GqaAttn { head_dim, .. }, GenericMixerWeights::GqaAttn(aw)) =
                 (&lspec.mixer, &lw.mixer)
             {
@@ -1004,12 +1008,7 @@ impl VulkanDecoderBackend {
             } else {
                 host_qk_norms.push(HostQkNorms { q: None, k: None });
             }
-            layers.push(lw);
         }
-
-        let final_norm = load_bf16_vec(&index, &rt, &scheme.final_norm_name(), h)?;
-        let lm_head_base = resolve_lm_head_base(&index, &spec, &scheme)?;
-        let lm_head = load_weight_matrix(&index, &rt, &lm_head_base, spec.vocab, h)?;
 
         let (has_nvfp4, has_bf16) = detect_loaded_weight_precisions(&layers, &lm_head);
         let bundle_spec = canonical_bundle_spec_for_generic_decoder_with_options(
@@ -1090,20 +1089,21 @@ impl VulkanDecoderBackend {
         }
 
         let max_chunk = resolve_prefill_chunk(DEFAULT_DECODER_PREFILL_CHUNK, 64, false);
-        let logit_rows = MAX_DECODER_LOGIT_ROWS.min(max_chunk);
         let need_bf16_logits = matches!(lm_head, LinearWeight::Bf16 { .. });
-        let logits_bf16_bytes = if need_bf16_logits {
-            logit_rows * spec.vocab * 2
-        } else {
-            16
-        };
+        let scratch = DecoderScratchSizes::from_dims(
+            &spec,
+            &dims,
+            max_chunk,
+            need_sep_mlp(&layers),
+            need_bf16_logits,
+            16,
+        );
 
-        let residual_bytes = max_chunk * h * 2;
-        let residual = rt.alloc_device_local_buffer(residual_bytes)?;
+        let residual = rt.alloc_device_local_buffer(scratch.hidden_bytes)?;
         let embed_staging = if residual.is_host_visible() {
             None
         } else {
-            Some(rt.alloc_buffer(residual_bytes)?)
+            Some(rt.alloc_buffer(scratch.hidden_bytes)?)
         };
 
         let mem_mode = if final_norm.is_device_local() && !final_norm.is_host_visible() {
@@ -1126,57 +1126,43 @@ impl VulkanDecoderBackend {
             t0.elapsed().as_secs_f64(),
         );
 
-        let q_buf_bytes = (max_chunk * dims.max_q_w * 2).max(16);
-        let kv_buf_bytes = (max_chunk * dims.max_kv_w * 2).max(16);
-        let inter_buf_bytes = (max_chunk * dims.max_inter * 2).max(16);
         let part_o_bytes =
             ((MAX_VULKAN_ATTN_SPLITS as usize) * dims.max_n_q * dims.max_hd * 4).max(16);
         let part_ml_bytes = ((MAX_VULKAN_ATTN_SPLITS as usize) * dims.max_n_q * 8).max(16);
-        let mamba_proj_bytes = (max_chunk * dims.max_mamba_in_proj * 2).max(16);
-        let mamba_conv_bytes = (max_chunk * dims.max_mamba_conv_dim * 2).max(16);
-        let mamba_din_bytes = (max_chunk * dims.max_mamba_d_inner * 2).max(16);
-        let moe_rl_bytes = (max_chunk * dims.max_moe_experts * 4).max(16);
-        let moe_tk_bytes = (max_chunk * dims.max_moe_topk * 4).max(16);
-        let moe_eh_bytes = (max_chunk * dims.max_moe_topk * dims.max_moe_inter * 2).max(16);
-        let moe_shared_bytes = if dims.max_shared_inter > 0 {
-            max_chunk * h * 2
-        } else {
-            16
-        };
 
         Ok(Self {
             cached_decode_graph: None,
             embed_staging,
             residual,
-            normed: rt.alloc_device_local_buffer(max_chunk * h * 2)?,
-            q_buf: rt.alloc_device_local_buffer(q_buf_bytes)?,
-            k_buf: rt.alloc_device_local_buffer(kv_buf_bytes)?,
-            v_buf: rt.alloc_device_local_buffer(kv_buf_bytes)?,
-            gate_buf: rt.alloc_device_local_buffer(q_buf_bytes)?,
-            attn_out: rt.alloc_device_local_buffer(q_buf_bytes)?,
+            normed: rt.alloc_device_local_buffer(scratch.hidden_bytes)?,
+            q_buf: rt.alloc_device_local_buffer(scratch.q_bytes)?,
+            k_buf: rt.alloc_device_local_buffer(scratch.kv_bytes)?,
+            v_buf: rt.alloc_device_local_buffer(scratch.kv_bytes)?,
+            gate_buf: rt.alloc_device_local_buffer(scratch.q_bytes)?,
+            attn_out: rt.alloc_device_local_buffer(scratch.q_bytes)?,
             attn_part_o: rt.alloc_device_local_buffer(part_o_bytes)?,
             attn_part_ml: rt.alloc_device_local_buffer(part_ml_bytes)?,
-            sub_out: rt.alloc_device_local_buffer(max_chunk * h * 2)?,
-            mlp_gate_buf: rt.alloc_device_local_buffer(inter_buf_bytes)?,
-            mlp_up_buf: rt.alloc_device_local_buffer(inter_buf_bytes)?,
-            mlp_act: rt.alloc_device_local_buffer(inter_buf_bytes)?,
-            mamba_proj_buf: rt.alloc_device_local_buffer(mamba_proj_bytes)?,
-            mamba_conv_out: rt.alloc_device_local_buffer(mamba_conv_bytes)?,
-            mamba_ssm_out: rt.alloc_device_local_buffer(mamba_din_bytes)?,
-            mamba_norm_out: rt.alloc_device_local_buffer(mamba_din_bytes)?,
-            moe_router_logits: rt.alloc_device_local_buffer(moe_rl_bytes)?,
-            moe_topk_ids: rt.alloc_device_local_buffer(moe_tk_bytes)?,
-            moe_topk_weights: rt.alloc_device_local_buffer(moe_tk_bytes)?,
-            moe_expert_hidden: rt.alloc_device_local_buffer(moe_eh_bytes)?,
-            moe_shared_out: rt.alloc_device_local_buffer(moe_shared_bytes)?,
-            logits_bf16: rt.alloc_device_local_buffer(logits_bf16_bytes)?,
-            logits_f32: rt.alloc_device_local_buffer(logit_rows * spec.vocab * 4)?,
+            sub_out: rt.alloc_device_local_buffer(scratch.hidden_bytes)?,
+            mlp_gate_buf: rt.alloc_device_local_buffer(scratch.mlp_sep_bytes)?,
+            mlp_up_buf: rt.alloc_device_local_buffer(scratch.mlp_sep_bytes)?,
+            mlp_act: rt.alloc_device_local_buffer(scratch.mlp_act_bytes)?,
+            mamba_proj_buf: rt.alloc_device_local_buffer(scratch.mamba_proj_bytes)?,
+            mamba_conv_out: rt.alloc_device_local_buffer(scratch.mamba_conv_bytes)?,
+            mamba_ssm_out: rt.alloc_device_local_buffer(scratch.mamba_din_bytes)?,
+            mamba_norm_out: rt.alloc_device_local_buffer(scratch.mamba_din_bytes)?,
+            moe_router_logits: rt.alloc_device_local_buffer(scratch.moe_router_logits_bytes)?,
+            moe_topk_ids: rt.alloc_device_local_buffer(scratch.moe_topk_bytes)?,
+            moe_topk_weights: rt.alloc_device_local_buffer(scratch.moe_topk_bytes)?,
+            moe_expert_hidden: rt.alloc_device_local_buffer(scratch.moe_expert_hidden_bytes)?,
+            moe_shared_out: rt.alloc_device_local_buffer(scratch.moe_shared_bytes)?,
+            logits_bf16: rt.alloc_device_local_buffer(scratch.logits_bf16_bytes)?,
+            logits_f32: rt.alloc_device_local_buffer(scratch.logits_f32_bytes)?,
             host_logits_f32: if need_bf16_logits {
-                vec![0.0_f32; logit_rows * spec.vocab]
+                vec![0.0_f32; scratch.logit_rows * spec.vocab]
             } else {
                 Vec::new()
             },
-            argmax_ids: rt.alloc_buffer(logit_rows * 4)?,
+            argmax_ids: rt.alloc_buffer(scratch.logit_rows * 4)?,
             rt,
             spec,
             pipes,
@@ -1489,41 +1475,14 @@ impl VulkanDecoderBackend {
         Ok(())
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        clippy::too_many_lines,
-        reason = "records both GPU QK-norm/RoPE/KV-append and GQA (or Split-K) attention for one layer"
-    )]
-    fn record_layer_gpu_qk_and_attn(
+    fn layer_kv_slices(
         &self,
-        rec: &mut GraphRecorder,
         layer_idx: usize,
-        n_toks: usize,
         slot: usize,
-        pos0: usize,
         global_base: usize,
         global_kv_cap: usize,
-        n_splits: u32,
-    ) -> Result<DecodePosStep> {
-        let lspec = &self.spec.layers[layer_idx];
-        let MixerSpec::GqaAttn {
-            n_q,
-            n_kv,
-            head_dim,
-            window,
-            ref pos_enc,
-            qk_norm,
-            output_gate,
-            ..
-        } = lspec.mixer
-        else {
-            unreachable!("validated GqaAttn");
-        };
-        let kv_w = n_kv * head_dim;
-        let attn_scale = match qk_norm {
-            QkNormSpec::Weightless { scale_factor, .. } => scale_factor / (head_dim as f32).sqrt(),
-            _ => 1.0_f32 / (head_dim as f32).sqrt(),
-        };
+        kv_w: usize,
+    ) -> Result<(VulkanBufferSlice<'_>, VulkanBufferSlice<'_>, usize, bool)> {
         let (kv_k, kv_v, kv_base_bytes, kv_cap, is_ring) = match &self.kv_caches[layer_idx] {
             VulkanLayerKv::SwaBf16(slots_kv) => {
                 let (k, v) = &slots_kv[slot];
@@ -1537,56 +1496,44 @@ impl VulkanDecoderBackend {
             }
         };
         let kv_span_bytes = kv_cap * kv_w * 2;
-        let key_cache_slice = kv_k.slice(kv_base_bytes as u64, kv_span_bytes as u64)?;
-        let val_cache_slice = kv_v.slice(kv_base_bytes as u64, kv_span_bytes as u64)?;
-        let (use_rope, rope_theta) = match *pos_enc {
-            PosEncSpec::Rope { theta, .. } => (1u32, theta as f32),
-            _ => (0u32, 10_000.0_f32),
-        };
-        let QkNormSpec::Weightless { eps, .. } = qk_norm else {
-            unreachable!("guarded by use_gpu_qk");
-        };
-        let qk_pc = QkNormRopeKvBf16Pc {
-            pos0: pos0 as u32,
-            n_toks: n_toks as u32,
-            n_q: n_q as u32,
-            n_kv: n_kv as u32,
-            head_dim: head_dim as u32,
-            eps,
-            rope_theta,
-            use_rope,
-            kv_cap: kv_cap as u32,
-            is_ring: u32::from(is_ring),
-        };
-        let qk_step_idx = rec.add_dispatch_slices(
-            &self.pipes.qk_norm_rope_kv_bf16,
-            &[
-                self.q_buf.as_slice_full(),
-                self.k_buf.as_slice_full(),
-                self.v_buf.as_slice_full(),
-                key_cache_slice,
-                val_cache_slice,
-            ],
-            &qk_pc.to_le_bytes(),
-            grid_qk_norm_rope_kv(n_q, n_kv, n_toks),
-            true,
-        )?;
+        let key_slice = kv_k.slice(kv_base_bytes as u64, kv_span_bytes as u64)?;
+        let val_slice = kv_v.slice(kv_base_bytes as u64, kv_span_bytes as u64)?;
+        Ok((key_slice, val_slice, kv_cap, is_ring))
+    }
 
-        let eff_splits = if n_toks == 1 && n_splits > 1 && window.is_none_or(|w| w >= 128) {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "records single-K or Split-K GPU BF16 GQA attention for one layer"
+    )]
+    fn record_layer_gpu_attn_only(
+        &self,
+        rec: &mut GraphRecorder,
+        layer_idx: usize,
+        n_toks: usize,
+        slot: usize,
+        pos0: usize,
+        global_base: usize,
+        global_kv_cap: usize,
+        n_splits: u32,
+    ) -> Result<(usize, DecodeAttnPc)> {
+        let g = AttnGeom::from_mixer(&self.spec.layers[layer_idx].mixer);
+        let kv_w = g.n_kv * g.head_dim;
+        let (key_cache_slice, val_cache_slice, kv_cap, is_ring) =
+            self.layer_kv_slices(layer_idx, slot, global_base, global_kv_cap, kv_w)?;
+        let eff_splits = if n_toks == 1 && n_splits > 1 && (g.window == 0 || g.window >= 128) {
             n_splits.min(MAX_VULKAN_ATTN_SPLITS)
         } else {
             1
         };
-
-        let (attn_step_idx, attn_pc) = if eff_splits > 1 {
+        if eff_splits > 1 {
             let split_pc = GqaAttnBf16SplitkPc {
                 pos0: pos0 as u32,
                 n_toks: n_toks as u32,
-                n_q: n_q as u32,
-                n_kv: n_kv as u32,
-                head_dim: head_dim as u32,
-                scale: attn_scale,
-                window: window.unwrap_or(0) as u32,
+                n_q: g.n_q as u32,
+                n_kv: g.n_kv as u32,
+                head_dim: g.head_dim as u32,
+                scale: g.scale,
+                window: g.window as u32,
                 kv_cap: kv_cap as u32,
                 is_ring: u32::from(is_ring),
                 n_splits: eff_splits,
@@ -1601,15 +1548,15 @@ impl VulkanDecoderBackend {
                     self.attn_part_ml.as_slice_full(),
                 ],
                 &split_pc.to_le_bytes(),
-                grid_gqa_attn_splitk(n_q, n_toks, eff_splits),
+                grid_gqa_attn_splitk(g.n_q, n_toks, eff_splits),
                 true,
             )?;
             let red_pc = GqaAttnSplitkReducePc {
                 n_toks: n_toks as u32,
-                n_q: n_q as u32,
-                head_dim: head_dim as u32,
+                n_q: g.n_q as u32,
+                head_dim: g.head_dim as u32,
                 n_splits: eff_splits,
-                use_gate: u32::from(output_gate),
+                use_gate: u32::from(g.output_gate),
             }
             .to_le_bytes();
             rec.add_dispatch(
@@ -1621,22 +1568,22 @@ impl VulkanDecoderBackend {
                     &self.attn_out,
                 ],
                 &red_pc,
-                grid_gqa_attn(n_q, n_toks),
+                grid_gqa_attn(g.n_q, n_toks),
                 true,
             )?;
-            (idx, DecodeAttnPc::SplitK(split_pc))
+            Ok((idx, DecodeAttnPc::SplitK(split_pc)))
         } else {
             let single_pc = GqaAttnBf16Pc {
                 pos0: pos0 as u32,
                 n_toks: n_toks as u32,
-                n_q: n_q as u32,
-                n_kv: n_kv as u32,
-                head_dim: head_dim as u32,
-                scale: attn_scale,
-                window: window.unwrap_or(0) as u32,
+                n_q: g.n_q as u32,
+                n_kv: g.n_kv as u32,
+                head_dim: g.head_dim as u32,
+                scale: g.scale,
+                window: g.window as u32,
                 kv_cap: kv_cap as u32,
                 is_ring: u32::from(is_ring),
-                use_gate: u32::from(output_gate),
+                use_gate: u32::from(g.output_gate),
             };
             let idx = rec.add_dispatch_slices(
                 &self.pipes.gqa_attn_bf16,
@@ -1648,11 +1595,70 @@ impl VulkanDecoderBackend {
                     self.attn_out.as_slice_full(),
                 ],
                 &single_pc.to_le_bytes(),
-                grid_gqa_attn(n_q, n_toks),
+                grid_gqa_attn(g.n_q, n_toks),
                 true,
             )?;
-            (idx, DecodeAttnPc::Single(single_pc))
+            Ok((idx, DecodeAttnPc::Single(single_pc)))
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "records both GPU QK-norm/RoPE/KV-append and GQA (or Split-K) attention for one layer"
+    )]
+    fn record_layer_gpu_qk_and_attn(
+        &self,
+        rec: &mut GraphRecorder,
+        layer_idx: usize,
+        n_toks: usize,
+        slot: usize,
+        pos0: usize,
+        global_base: usize,
+        global_kv_cap: usize,
+        n_splits: u32,
+    ) -> Result<DecodePosStep> {
+        let g = AttnGeom::from_mixer(&self.spec.layers[layer_idx].mixer);
+        let kv_w = g.n_kv * g.head_dim;
+        let (key_cache_slice, val_cache_slice, kv_cap, is_ring) =
+            self.layer_kv_slices(layer_idx, slot, global_base, global_kv_cap, kv_w)?;
+        let QkNormSpec::Weightless { eps, .. } = g.qk_norm else {
+            unreachable!("guarded by use_gpu_qk");
         };
+        let qk_pc = QkNormRopeKvBf16Pc {
+            pos0: pos0 as u32,
+            n_toks: n_toks as u32,
+            n_q: g.n_q as u32,
+            n_kv: g.n_kv as u32,
+            head_dim: g.head_dim as u32,
+            eps,
+            rope_theta: g.rope_theta,
+            use_rope: g.use_rope,
+            kv_cap: kv_cap as u32,
+            is_ring: u32::from(is_ring),
+        };
+        let qk_step_idx = rec.add_dispatch_slices(
+            &self.pipes.qk_norm_rope_kv_bf16,
+            &[
+                self.q_buf.as_slice_full(),
+                self.k_buf.as_slice_full(),
+                self.v_buf.as_slice_full(),
+                key_cache_slice,
+                val_cache_slice,
+            ],
+            &qk_pc.to_le_bytes(),
+            grid_qk_norm_rope_kv(g.n_q, g.n_kv, n_toks),
+            true,
+        )?;
+        let (attn_step_idx, attn_pc) = self.record_layer_gpu_attn_only(
+            rec,
+            layer_idx,
+            n_toks,
+            slot,
+            pos0,
+            global_base,
+            global_kv_cap,
+            n_splits,
+        )?;
         Ok(DecodePosStep {
             qk_step_idx,
             qk_pc,
@@ -1661,47 +1667,29 @@ impl VulkanDecoderBackend {
         })
     }
 
-    fn record_layer_o_proj_and_residual(
+    fn record_post_norm_and_residual(
         &self,
         rec: &mut GraphRecorder,
-        layer_idx: usize,
+        post_norm: Option<(NormSpec, &VulkanBuffer)>,
         n_toks: usize,
     ) -> Result<()> {
-        let lspec = &self.spec.layers[layer_idx];
-        let lw = &self.layers[layer_idx];
-        let GenericMixerWeights::GqaAttn(ref aw) = lw.mixer else {
-            unreachable!("record_layer_o_proj_and_residual called on non-GqaAttn layer");
-        };
         let h = self.spec.hidden;
-
-        Self::dispatch_linear(
-            rec,
-            &self.pipes,
-            &self.attn_out,
-            &aw.o_proj,
-            &self.sub_out,
-            n_toks,
-            true,
-        )?;
-
         let n_elems_h = n_toks * h;
         let elem_h_pc = ElemPc {
             n_elems: n_elems_h as u32,
         }
         .to_le_bytes();
-        if let (Some(post_attn_spec), Some(post_attn_w)) =
-            (lspec.post_mixer_norm, lw.post_attn_norm.as_ref())
-        {
+        if let Some((post_spec, post_w)) = post_norm {
             let norm_pc = RmsNormPc {
-                eps: post_attn_spec.eps,
+                eps: post_spec.eps,
                 dim: h as u32,
                 rows: n_toks as u32,
-                plus_one: norm_plus_one_flag(post_attn_spec.kind),
+                plus_one: norm_plus_one_flag(post_spec.kind),
             }
             .to_le_bytes();
             rec.add_dispatch(
                 &self.pipes.rmsnorm_bf16,
-                &[&self.sub_out, post_attn_w, &self.normed],
+                &[&self.sub_out, post_w, &self.normed],
                 &norm_pc,
                 grid_rmsnorm(n_toks),
                 true,
@@ -1725,6 +1713,136 @@ impl VulkanDecoderBackend {
         Ok(())
     }
 
+    fn record_layer_o_proj_and_residual(
+        &self,
+        rec: &mut GraphRecorder,
+        layer_idx: usize,
+        n_toks: usize,
+    ) -> Result<()> {
+        let lspec = &self.spec.layers[layer_idx];
+        let lw = &self.layers[layer_idx];
+        let GenericMixerWeights::GqaAttn(ref aw) = lw.mixer else {
+            unreachable!("record_layer_o_proj_and_residual called on non-GqaAttn layer");
+        };
+        Self::dispatch_linear(
+            rec,
+            &self.pipes,
+            &self.attn_out,
+            &aw.o_proj,
+            &self.sub_out,
+            n_toks,
+            true,
+        )?;
+        self.record_post_norm_and_residual(
+            rec,
+            lspec.post_mixer_norm.zip(lw.post_attn_norm.as_ref()),
+            n_toks,
+        )
+    }
+
+    fn record_dense_swiglu_ffn(
+        &self,
+        rec: &mut GraphRecorder,
+        layer_idx: usize,
+        n_toks: usize,
+    ) -> Result<()> {
+        let lspec = &self.spec.layers[layer_idx];
+        let lw = &self.layers[layer_idx];
+        let h = self.spec.hidden;
+        let pre_ffn_spec = lspec.pre_ffn_norm.unwrap_or(self.spec.final_norm);
+        let pre_ffn_w = lw
+            .pre_ffn_norm
+            .as_ref()
+            .or(lw.post_attn_norm.as_ref())
+            .context("dense GQA layer missing pre_ffn_norm / post_attn_norm")?;
+        let pre_ffn_pc = RmsNormPc {
+            eps: pre_ffn_spec.eps,
+            dim: h as u32,
+            rows: n_toks as u32,
+            plus_one: norm_plus_one_flag(pre_ffn_spec.kind),
+        }
+        .to_le_bytes();
+        rec.add_dispatch(
+            &self.pipes.rmsnorm_bf16,
+            &[&self.residual, pre_ffn_w, &self.normed],
+            &pre_ffn_pc,
+            grid_rmsnorm(n_toks),
+            true,
+        )?;
+        let (Some(FfnSpec::DenseSwiGlu { intermediate_size }), Some(GenericFfnWeights::Dense(dw))) =
+            (&lspec.ffn, &lw.ffn)
+        else {
+            unreachable!("record_dense_swiglu_ffn called on non-DenseSwiGlu layer");
+        };
+        if let (Some(LinearWeight::Nvfp4(gp)), LinearWeight::Nvfp4(up)) = (dw.gate.as_ref(), &dw.up)
+        {
+            let nvfp4 = self
+                .pipes
+                .nvfp4
+                .as_ref()
+                .context("NVFP4 canonical pipelines compiled for NVFP4 weights")?;
+            Self::dispatch_nvfp4_gate_up_swiglu(
+                rec,
+                nvfp4,
+                &self.normed,
+                gp,
+                up,
+                &self.mlp_act,
+                n_toks,
+                true,
+            )?;
+        } else {
+            let mlp_gate = dw
+                .gate
+                .as_ref()
+                .context("DenseSwiGlu requires mlp_gate weight")?;
+            Self::dispatch_linear(
+                rec,
+                &self.pipes,
+                &self.normed,
+                mlp_gate,
+                &self.mlp_gate_buf,
+                n_toks,
+                false,
+            )?;
+            Self::dispatch_linear(
+                rec,
+                &self.pipes,
+                &self.normed,
+                &dw.up,
+                &self.mlp_up_buf,
+                n_toks,
+                true,
+            )?;
+            let n_inter = n_toks * *intermediate_size;
+            let swiglu_pc = ElemPc {
+                n_elems: n_inter as u32,
+            }
+            .to_le_bytes();
+            rec.add_dispatch(
+                &self.pipes.swiglu_bf16,
+                &[&self.mlp_gate_buf, &self.mlp_up_buf, &self.mlp_act],
+                &swiglu_pc,
+                grid_elemwise_256(n_inter),
+                true,
+            )?;
+        }
+        Self::dispatch_linear(
+            rec,
+            &self.pipes,
+            &self.mlp_act,
+            &dw.down,
+            &self.sub_out,
+            n_toks,
+            true,
+        )?;
+        self.record_post_norm_and_residual(
+            rec,
+            lspec.post_ffn_norm.zip(lw.post_ffn_norm.as_ref()),
+            n_toks,
+        )
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "records pre-FFN norm, DenseSwiGlu/DenseRelu2/MoE FFN, and post-FFN norm/residual"
@@ -1740,6 +1858,17 @@ impl VulkanDecoderBackend {
         let (Some(ffn_spec), Some(ffn_w)) = (&lspec.ffn, &lw.ffn) else {
             return Ok(());
         };
+        if matches!(
+            (ffn_spec, ffn_w),
+            (FfnSpec::DenseSwiGlu { .. }, GenericFfnWeights::Dense(_))
+        ) {
+            let rec = match active_graph.as_mut() {
+                Some(g) => g,
+                None => active_graph.insert(GraphRecorder::new(self.rt.begin_graph(false)?)),
+            };
+            return self.record_dense_swiglu_ffn(rec, layer_idx, n_toks);
+        }
+
         let h = self.spec.hidden;
         let n_elems_h = n_toks * h;
         let elem_h_pc = ElemPc {
@@ -1776,75 +1905,6 @@ impl VulkanDecoderBackend {
         }
 
         match (ffn_spec, ffn_w) {
-            (FfnSpec::DenseSwiGlu { intermediate_size }, GenericFfnWeights::Dense(dw)) => {
-                let rec = match active_graph.as_mut() {
-                    Some(g) => g,
-                    None => active_graph.insert(GraphRecorder::new(self.rt.begin_graph(false)?)),
-                };
-                if let (Some(LinearWeight::Nvfp4(gp)), LinearWeight::Nvfp4(up)) =
-                    (dw.gate.as_ref(), &dw.up)
-                {
-                    let nvfp4 = self
-                        .pipes
-                        .nvfp4
-                        .as_ref()
-                        .context("NVFP4 canonical pipelines compiled for NVFP4 weights")?;
-                    Self::dispatch_nvfp4_gate_up_swiglu(
-                        rec,
-                        nvfp4,
-                        &self.normed,
-                        gp,
-                        up,
-                        &self.mlp_act,
-                        n_toks,
-                        true,
-                    )?;
-                } else {
-                    let mlp_gate = dw
-                        .gate
-                        .as_ref()
-                        .context("DenseSwiGlu requires mlp_gate weight")?;
-                    Self::dispatch_linear(
-                        rec,
-                        &self.pipes,
-                        &self.normed,
-                        mlp_gate,
-                        &self.mlp_gate_buf,
-                        n_toks,
-                        false,
-                    )?;
-                    Self::dispatch_linear(
-                        rec,
-                        &self.pipes,
-                        &self.normed,
-                        &dw.up,
-                        &self.mlp_up_buf,
-                        n_toks,
-                        true,
-                    )?;
-                    let n_inter = n_toks * *intermediate_size;
-                    let swiglu_pc = ElemPc {
-                        n_elems: n_inter as u32,
-                    }
-                    .to_le_bytes();
-                    rec.add_dispatch(
-                        &self.pipes.swiglu_bf16,
-                        &[&self.mlp_gate_buf, &self.mlp_up_buf, &self.mlp_act],
-                        &swiglu_pc,
-                        grid_elemwise_256(n_inter),
-                        true,
-                    )?;
-                }
-                Self::dispatch_linear(
-                    rec,
-                    &self.pipes,
-                    &self.mlp_act,
-                    &dw.down,
-                    &self.sub_out,
-                    n_toks,
-                    true,
-                )?;
-            }
             (
                 FfnSpec::DenseRelu2 {
                     intermediate_size,
@@ -2196,180 +2256,182 @@ impl VulkanDecoderBackend {
             Some(g) => g,
             None => active_graph.insert(GraphRecorder::new(self.rt.begin_graph(false)?)),
         };
-        if let (Some(post_ffn_spec), Some(post_ffn_w)) =
-            (lspec.post_ffn_norm, lw.post_ffn_norm.as_ref())
-        {
-            let norm_pc = RmsNormPc {
-                eps: post_ffn_spec.eps,
-                dim: h as u32,
-                rows: n_toks as u32,
-                plus_one: norm_plus_one_flag(post_ffn_spec.kind),
-            }
-            .to_le_bytes();
-            rec.add_dispatch(
-                &self.pipes.rmsnorm_bf16,
-                &[&self.sub_out, post_ffn_w, &self.normed],
-                &norm_pc,
-                grid_rmsnorm(n_toks),
-                true,
-            )?;
-            rec.add_dispatch(
-                &self.pipes.add_inplace_bf16,
-                &[&self.residual, &self.normed],
-                &elem_h_pc,
-                grid_elemwise_256(n_elems_h),
-                true,
-            )?;
-        } else {
-            rec.add_dispatch(
-                &self.pipes.add_inplace_bf16,
-                &[&self.residual, &self.sub_out],
-                &elem_h_pc,
-                grid_elemwise_256(n_elems_h),
-                true,
-            )?;
-        }
-        Ok(())
+        self.record_post_norm_and_residual(
+            rec,
+            lspec.post_ffn_norm.zip(lw.post_ffn_norm.as_ref()),
+            n_toks,
+        )
     }
 
     #[expect(
         clippy::too_many_lines,
-        reason = "records post-attn residual add, SwiGLU/ReLU^2 FFN, and post-FFN residual add"
+        reason = "handles unified host-visible and discrete single-shot DMA staging for both SWA and Global KV caches"
     )]
-    fn record_layer_post_attn(
-        &self,
-        rec: &mut GraphRecorder,
+    fn run_host_fallback_kv_attn(
+        &mut self,
         layer_idx: usize,
+        slices: &[(usize, usize, usize, usize, usize)],
+        rows_per_slice: usize,
         n_toks: usize,
+        use_gpu_attn: bool,
     ) -> Result<()> {
-        self.record_layer_o_proj_and_residual(rec, layer_idx, n_toks)?;
-        let lspec = &self.spec.layers[layer_idx];
-        let lw = &self.layers[layer_idx];
-        let h = self.spec.hidden;
-        let n_elems_h = n_toks * h;
-        let elem_h_pc = ElemPc {
-            n_elems: n_elems_h as u32,
-        }
-        .to_le_bytes();
-        let pre_ffn_spec = lspec.pre_ffn_norm.unwrap_or(self.spec.final_norm);
-        let pre_ffn_w = lw
-            .pre_ffn_norm
-            .as_ref()
-            .or(lw.post_attn_norm.as_ref())
-            .context("dense GQA layer missing pre_ffn_norm / post_attn_norm")?;
-        let pre_ffn_pc = RmsNormPc {
-            eps: pre_ffn_spec.eps,
-            dim: h as u32,
-            rows: n_toks as u32,
-            plus_one: norm_plus_one_flag(pre_ffn_spec.kind),
-        }
-        .to_le_bytes();
-        rec.add_dispatch(
-            &self.pipes.rmsnorm_bf16,
-            &[&self.residual, pre_ffn_w, &self.normed],
-            &pre_ffn_pc,
-            grid_rmsnorm(n_toks),
-            true,
-        )?;
-        let (Some(FfnSpec::DenseSwiGlu { intermediate_size }), Some(GenericFfnWeights::Dense(dw))) =
-            (&lspec.ffn, &lw.ffn)
-        else {
-            unreachable!("persistent decode graph only runs on validated dense SwiGLU GQA");
+        let MixerSpec::GqaAttn { ref pos_enc, .. } = self.spec.layers[layer_idx].mixer else {
+            unreachable!("validated GqaAttn");
         };
-        if let (Some(LinearWeight::Nvfp4(gp)), LinearWeight::Nvfp4(up)) = (dw.gate.as_ref(), &dw.up)
-        {
-            let nvfp4 = self
-                .pipes
-                .nvfp4
-                .as_ref()
-                .context("NVFP4 canonical pipelines compiled for NVFP4 weights")?;
-            Self::dispatch_nvfp4_gate_up_swiglu(
-                rec,
-                nvfp4,
-                &self.normed,
-                gp,
-                up,
-                &self.mlp_act,
-                n_toks,
-                true,
-            )?;
-        } else {
-            let mlp_gate = dw
-                .gate
-                .as_ref()
-                .context("DenseSwiGlu requires mlp_gate weight")?;
-            Self::dispatch_linear(
-                rec,
-                &self.pipes,
-                &self.normed,
-                mlp_gate,
-                &self.mlp_gate_buf,
-                n_toks,
-                false,
-            )?;
-            Self::dispatch_linear(
-                rec,
-                &self.pipes,
-                &self.normed,
-                &dw.up,
-                &self.mlp_up_buf,
-                n_toks,
-                true,
-            )?;
-            let n_inter = n_toks * *intermediate_size;
-            let swiglu_pc = ElemPc {
-                n_elems: n_inter as u32,
+        let g = AttnGeom::from_mixer(&self.spec.layers[layer_idx].mixer);
+        let q_row_bytes = g.n_q * g.head_dim * 2;
+        let kv_row_bytes = g.n_kv * g.head_dim * 2;
+        let q_slice_bytes = rows_per_slice * q_row_bytes;
+        let kv_slice_bytes = rows_per_slice * kv_row_bytes;
+        let q_norm = self.host_qk_norms[layer_idx].q.as_deref();
+        let k_norm = self.host_qk_norms[layer_idx].k.as_deref();
+        let kv_host_visible = match &self.kv_caches[layer_idx] {
+            VulkanLayerKv::SwaBf16(slots_kv) => slots_kv[slices[0].0].0.is_host_visible(),
+            VulkanLayerKv::GlobalBf16 { k, .. } => k.is_host_visible(),
+            _ => unreachable!("GqaAttn missing KV cache"),
+        };
+
+        if self.q_buf.is_host_visible() && kv_host_visible {
+            for &(slot, pos0, global_base, global_limit, row_idx) in slices {
+                let q_off = row_idx * q_row_bytes;
+                let kv_off = row_idx * kv_row_bytes;
+                let (kv_k, kv_v, kv_base_bytes, kv_cap, is_ring) =
+                    match &mut self.kv_caches[layer_idx] {
+                        VulkanLayerKv::SwaBf16(slots_kv) => {
+                            let (k, v) = &mut slots_kv[slot];
+                            (k, v, 0usize, self.swa_ring_cap, true)
+                        }
+                        VulkanLayerKv::GlobalBf16 { k, v } => (
+                            k,
+                            v,
+                            global_base * kv_row_bytes,
+                            global_limit.max(pos0 + rows_per_slice),
+                            false,
+                        ),
+                        _ => unreachable!("GqaAttn missing KV cache"),
+                    };
+                let kv_end = kv_base_bytes + kv_cap * kv_row_bytes;
+                let gate_slice = (!use_gpu_attn && g.output_gate)
+                    .then(|| &self.gate_buf.as_slice()[q_off..q_off + q_slice_bytes]);
+                let attn_out_slice = (!use_gpu_attn)
+                    .then(|| &mut self.attn_out.as_mut_slice()[q_off..q_off + q_slice_bytes]);
+                run_host_kv_and_attn_slices(
+                    &mut self.q_buf.as_mut_slice()[q_off..q_off + q_slice_bytes],
+                    &mut self.k_buf.as_mut_slice()[kv_off..kv_off + kv_slice_bytes],
+                    &self.v_buf.as_slice()[kv_off..kv_off + kv_slice_bytes],
+                    &mut kv_k.as_mut_slice()[kv_base_bytes..kv_end],
+                    &mut kv_v.as_mut_slice()[kv_base_bytes..kv_end],
+                    gate_slice,
+                    attn_out_slice,
+                    pos0,
+                    rows_per_slice,
+                    g,
+                    pos_enc,
+                    q_norm,
+                    k_norm,
+                    kv_cap,
+                    is_ring,
+                );
             }
-            .to_le_bytes();
-            rec.add_dispatch(
-                &self.pipes.swiglu_bf16,
-                &[&self.mlp_gate_buf, &self.mlp_up_buf, &self.mlp_act],
-                &swiglu_pc,
-                grid_elemwise_256(n_inter),
-                true,
-            )?;
+            return Ok(());
         }
-        Self::dispatch_linear(
-            rec,
-            &self.pipes,
-            &self.mlp_act,
-            &dw.down,
-            &self.sub_out,
-            n_toks,
-            true,
-        )?;
-        if let (Some(post_ffn_spec), Some(post_ffn_w)) =
-            (lspec.post_ffn_norm, lw.post_ffn_norm.as_ref())
-        {
-            let norm_pc = RmsNormPc {
-                eps: post_ffn_spec.eps,
-                dim: h as u32,
-                rows: n_toks as u32,
-                plus_one: norm_plus_one_flag(post_ffn_spec.kind),
-            }
-            .to_le_bytes();
-            rec.add_dispatch(
-                &self.pipes.rmsnorm_bf16,
-                &[&self.sub_out, post_ffn_w, &self.normed],
-                &norm_pc,
-                grid_rmsnorm(n_toks),
-                true,
-            )?;
-            rec.add_dispatch(
-                &self.pipes.add_inplace_bf16,
-                &[&self.residual, &self.normed],
-                &elem_h_pc,
-                grid_elemwise_256(n_elems_h),
-                true,
-            )?;
+
+        let q_total = n_toks * q_row_bytes;
+        let kv_total = n_toks * kv_row_bytes;
+        let mut q_host = self.rt.download_bytes(&self.q_buf, q_total)?;
+        let mut k_host = self.rt.download_bytes(&self.k_buf, kv_total)?;
+        let v_host = self.rt.download_bytes(&self.v_buf, kv_total)?;
+        let gate_host = if !use_gpu_attn && g.output_gate {
+            Some(self.rt.download_bytes(&self.gate_buf, q_total)?)
         } else {
-            rec.add_dispatch(
-                &self.pipes.add_inplace_bf16,
-                &[&self.residual, &self.sub_out],
-                &elem_h_pc,
-                grid_elemwise_256(n_elems_h),
-                true,
-            )?;
+            None
+        };
+        let mut attn_host = if use_gpu_attn {
+            Vec::new()
+        } else {
+            vec![0u8; q_total]
+        };
+
+        match &mut self.kv_caches[layer_idx] {
+            VulkanLayerKv::SwaBf16(slots_kv) => {
+                let kv_cap = self.swa_ring_cap;
+                let kv_span_bytes = kv_cap * kv_row_bytes;
+                for &(slot, pos0, _, _, row_idx) in slices {
+                    let q_off = row_idx * q_row_bytes;
+                    let kv_off = row_idx * kv_row_bytes;
+                    let (kv_k, kv_v) = &mut slots_kv[slot];
+                    let mut key_cache_host = self.rt.download_bytes(kv_k, kv_span_bytes)?;
+                    let mut val_cache_host = self.rt.download_bytes(kv_v, kv_span_bytes)?;
+                    run_host_kv_and_attn_slices(
+                        &mut q_host[q_off..q_off + q_slice_bytes],
+                        &mut k_host[kv_off..kv_off + kv_slice_bytes],
+                        &v_host[kv_off..kv_off + kv_slice_bytes],
+                        &mut key_cache_host,
+                        &mut val_cache_host,
+                        gate_host
+                            .as_deref()
+                            .map(|gb| &gb[q_off..q_off + q_slice_bytes]),
+                        (!use_gpu_attn).then(|| &mut attn_host[q_off..q_off + q_slice_bytes]),
+                        pos0,
+                        rows_per_slice,
+                        g,
+                        pos_enc,
+                        q_norm,
+                        k_norm,
+                        kv_cap,
+                        true,
+                    );
+                    self.rt.upload_bytes(kv_k, &key_cache_host)?;
+                    self.rt.upload_bytes(kv_v, &val_cache_host)?;
+                }
+            }
+            VulkanLayerKv::GlobalBf16 { k: kv_k, v: kv_v } => {
+                let max_end = slices
+                    .iter()
+                    .map(|&(_, pos0, base, limit, _)| {
+                        let cap = limit.max(pos0 + rows_per_slice);
+                        (base + cap) * kv_row_bytes
+                    })
+                    .max()
+                    .unwrap_or(0);
+                let mut key_cache_host = self.rt.download_bytes(kv_k, max_end)?;
+                let mut val_cache_host = self.rt.download_bytes(kv_v, max_end)?;
+                for &(_, pos0, global_base, global_limit, row_idx) in slices {
+                    let q_off = row_idx * q_row_bytes;
+                    let kv_off = row_idx * kv_row_bytes;
+                    let kv_base_bytes = global_base * kv_row_bytes;
+                    let kv_cap = global_limit.max(pos0 + rows_per_slice);
+                    let kv_end = kv_base_bytes + kv_cap * kv_row_bytes;
+                    run_host_kv_and_attn_slices(
+                        &mut q_host[q_off..q_off + q_slice_bytes],
+                        &mut k_host[kv_off..kv_off + kv_slice_bytes],
+                        &v_host[kv_off..kv_off + kv_slice_bytes],
+                        &mut key_cache_host[kv_base_bytes..kv_end],
+                        &mut val_cache_host[kv_base_bytes..kv_end],
+                        gate_host
+                            .as_deref()
+                            .map(|gb| &gb[q_off..q_off + q_slice_bytes]),
+                        (!use_gpu_attn).then(|| &mut attn_host[q_off..q_off + q_slice_bytes]),
+                        pos0,
+                        rows_per_slice,
+                        g,
+                        pos_enc,
+                        q_norm,
+                        k_norm,
+                        kv_cap,
+                        false,
+                    );
+                }
+                self.rt.upload_bytes(kv_k, &key_cache_host)?;
+                self.rt.upload_bytes(kv_v, &val_cache_host)?;
+            }
+            _ => unreachable!("GqaAttn missing KV cache"),
+        }
+
+        if use_gpu_attn {
+            self.rt.upload_bytes(&mut self.q_buf, &q_host)?;
+        } else {
+            self.rt.upload_bytes(&mut self.attn_out, &attn_host)?;
         }
         Ok(())
     }
@@ -2533,7 +2595,8 @@ impl VulkanDecoderBackend {
                 key.n_splits,
             )?;
             pos_steps.push(ps);
-            self.record_layer_post_attn(&mut rec, l, 1)?;
+            self.record_layer_o_proj_and_residual(&mut rec, l, 1)?;
+            self.record_dense_swiglu_ffn(&mut rec, l, 1)?;
         }
         if key.compute_logits {
             self.record_final_norm_and_lm_head(
@@ -2891,65 +2954,15 @@ impl VulkanDecoderBackend {
                         n_toks,
                         true,
                     )?;
-                    let n_elems_h = n_toks * h;
-                    let elem_h_pc = ElemPc {
-                        n_elems: n_elems_h as u32,
-                    }
-                    .to_le_bytes();
-                    if let (Some(post_m), Some(post_m_w)) =
-                        (lspec.post_mixer_norm, lw.post_attn_norm.as_ref())
-                    {
-                        let pnorm_pc = RmsNormPc {
-                            eps: post_m.eps,
-                            dim: h as u32,
-                            rows: n_toks as u32,
-                            plus_one: norm_plus_one_flag(post_m.kind),
-                        }
-                        .to_le_bytes();
-                        rec.add_dispatch(
-                            &self.pipes.rmsnorm_bf16,
-                            &[&self.sub_out, post_m_w, &self.normed],
-                            &pnorm_pc,
-                            grid_rmsnorm(n_toks),
-                            true,
-                        )?;
-                        rec.add_dispatch(
-                            &self.pipes.add_inplace_bf16,
-                            &[&self.residual, &self.normed],
-                            &elem_h_pc,
-                            grid_elemwise_256(n_elems_h),
-                            true,
-                        )?;
-                    } else {
-                        rec.add_dispatch(
-                            &self.pipes.add_inplace_bf16,
-                            &[&self.residual, &self.sub_out],
-                            &elem_h_pc,
-                            grid_elemwise_256(n_elems_h),
-                            true,
-                        )?;
-                    }
+                    self.record_post_norm_and_residual(
+                        rec,
+                        lspec.post_mixer_norm.zip(lw.post_attn_norm.as_ref()),
+                        n_toks,
+                    )?;
                 }
-                MixerSpec::GqaAttn {
-                    n_q,
-                    n_kv,
-                    head_dim,
-                    window,
-                    pos_enc,
-                    qk_norm,
-                    output_gate,
-                    ..
-                } => {
-                    let (n_q, n_kv, head_dim, window, qk_norm, output_gate) =
-                        (*n_q, *n_kv, *head_dim, *window, *qk_norm, *output_gate);
-                    let q_w = n_q * head_dim;
-                    let kv_w = n_kv * head_dim;
-                    let attn_scale = match qk_norm {
-                        QkNormSpec::Weightless { scale_factor, .. } => {
-                            scale_factor / (head_dim as f32).sqrt()
-                        }
-                        _ => 1.0_f32 / (head_dim as f32).sqrt(),
-                    };
+                MixerSpec::GqaAttn { pos_enc, .. } => {
+                    let g = AttnGeom::from_mixer(&lspec.mixer);
+                    let kv_w = g.n_kv * g.head_dim;
 
                     // Pre-attention RMSNorm + Q/K/V/(Gate) projections.
                     {
@@ -2989,21 +3002,21 @@ impl VulkanDecoderBackend {
                             };
 
                             let use_gpu_qk = can_gpu_kv_bind
-                                && matches!(qk_norm, QkNormSpec::Weightless { .. })
+                                && matches!(g.qk_norm, QkNormSpec::Weightless { .. })
                                 && (matches!(pos_enc, PosEncSpec::None) || full_rope);
                             let use_gpu_attn =
-                                can_gpu_kv_bind && head_dim <= MAX_VULKAN_GPU_ATTN_HEAD_DIM;
+                                can_gpu_kv_bind && g.head_dim <= MAX_VULKAN_GPU_ATTN_HEAD_DIM;
+                            let n_splits = if n_toks == 1 {
+                                bucketed_vulkan_attn_splits(pos0)
+                            } else {
+                                1
+                            };
 
                             if use_gpu_qk && use_gpu_attn {
                                 let rec = match active_graph.as_mut() {
                                     Some(g) => g,
                                     None => active_graph
                                         .insert(GraphRecorder::new(self.rt.begin_graph(false)?)),
-                                };
-                                let n_splits = if n_toks == 1 {
-                                    bucketed_vulkan_attn_splits(pos0)
-                                } else {
-                                    1
                                 };
                                 let _ = self.record_layer_gpu_qk_and_attn(
                                     rec,
@@ -3017,122 +3030,13 @@ impl VulkanDecoderBackend {
                                 )?;
                             } else {
                                 Self::flush_graph(&mut active_graph)?;
-                                let (kv_k, kv_v, kv_base_bytes, kv_cap, is_ring) =
-                                    match &mut self.kv_caches[l] {
-                                        VulkanLayerKv::SwaBf16(slots_kv) => {
-                                            let (k, v) = &mut slots_kv[slot];
-                                            (k, v, 0usize, self.swa_ring_cap, true)
-                                        }
-                                        VulkanLayerKv::GlobalBf16 { k, v } => {
-                                            (k, v, global_base * kv_w * 2, global_kv_cap, false)
-                                        }
-                                        _ => unreachable!("GqaAttn missing KV cache"),
-                                    };
-                                let kv_span_bytes = kv_cap * kv_w * 2;
-                                let kv_end = kv_base_bytes + kv_span_bytes;
-                                let q_bytes = n_toks * q_w * 2;
-                                let kv_bytes = n_toks * kv_w * 2;
-                                let q_norm_slice = self.host_qk_norms[l].q.as_deref();
-                                let k_norm_slice = self.host_qk_norms[l].k.as_deref();
-
-                                if self.q_buf.is_host_visible() && kv_k.is_host_visible() {
-                                    apply_rope_and_kv_append_host(
-                                        &mut self.q_buf.as_mut_slice()[..q_bytes],
-                                        &mut self.k_buf.as_mut_slice()[..kv_bytes],
-                                        &self.v_buf.as_slice()[..kv_bytes],
-                                        &mut kv_k.as_mut_slice()[kv_base_bytes..kv_end],
-                                        &mut kv_v.as_mut_slice()[kv_base_bytes..kv_end],
-                                        pos0,
-                                        n_toks,
-                                        n_q,
-                                        n_kv,
-                                        head_dim,
-                                        qk_norm,
-                                        q_norm_slice,
-                                        k_norm_slice,
-                                        pos_enc,
-                                        kv_cap,
-                                        is_ring,
-                                    );
-                                    if !use_gpu_attn {
-                                        let gate_slice = output_gate
-                                            .then(|| &self.gate_buf.as_slice()[..q_bytes]);
-                                        run_gqa_attn_host(
-                                            &self.q_buf.as_slice()[..q_bytes],
-                                            &kv_k.as_slice()[kv_base_bytes..kv_end],
-                                            &kv_v.as_slice()[kv_base_bytes..kv_end],
-                                            gate_slice,
-                                            &mut self.attn_out.as_mut_slice()[..q_bytes],
-                                            pos0,
-                                            n_toks,
-                                            n_q,
-                                            n_kv,
-                                            head_dim,
-                                            attn_scale,
-                                            window.unwrap_or(0),
-                                            kv_cap,
-                                            is_ring,
-                                        );
-                                    }
-                                } else {
-                                    let mut q_host =
-                                        self.rt.download_bytes(&self.q_buf, q_bytes)?;
-                                    let mut k_host =
-                                        self.rt.download_bytes(&self.k_buf, kv_bytes)?;
-                                    let v_host = self.rt.download_bytes(&self.v_buf, kv_bytes)?;
-                                    let mut key_cache_host =
-                                        self.rt.download_bytes(kv_k, kv_end)?;
-                                    let mut val_cache_host =
-                                        self.rt.download_bytes(kv_v, kv_end)?;
-                                    apply_rope_and_kv_append_host(
-                                        &mut q_host,
-                                        &mut k_host,
-                                        &v_host,
-                                        &mut key_cache_host[kv_base_bytes..kv_end],
-                                        &mut val_cache_host[kv_base_bytes..kv_end],
-                                        pos0,
-                                        n_toks,
-                                        n_q,
-                                        n_kv,
-                                        head_dim,
-                                        qk_norm,
-                                        q_norm_slice,
-                                        k_norm_slice,
-                                        pos_enc,
-                                        kv_cap,
-                                        is_ring,
-                                    );
-                                    self.rt.upload_bytes(kv_k, &key_cache_host)?;
-                                    self.rt.upload_bytes(kv_v, &val_cache_host)?;
-                                    if use_gpu_attn {
-                                        self.rt.upload_bytes(&mut self.q_buf, &q_host)?;
-                                    } else {
-                                        let gate_host = if output_gate {
-                                            Some(self.rt.download_bytes(&self.gate_buf, q_bytes)?)
-                                        } else {
-                                            None
-                                        };
-                                        let mut attn_host = vec![0u8; q_bytes];
-                                        run_gqa_attn_host(
-                                            &q_host,
-                                            &key_cache_host[kv_base_bytes..kv_end],
-                                            &val_cache_host[kv_base_bytes..kv_end],
-                                            gate_host.as_deref(),
-                                            &mut attn_host,
-                                            pos0,
-                                            n_toks,
-                                            n_q,
-                                            n_kv,
-                                            head_dim,
-                                            attn_scale,
-                                            window.unwrap_or(0),
-                                            kv_cap,
-                                            is_ring,
-                                        );
-                                        self.rt.upload_bytes(&mut self.attn_out, &attn_host)?;
-                                    }
-                                }
-
+                                self.run_host_fallback_kv_attn(
+                                    l,
+                                    &[(slot, pos0, global_base, global_limit, 0)],
+                                    n_toks,
+                                    n_toks,
+                                    use_gpu_attn,
+                                )?;
                                 if use_gpu_attn {
                                     let rec = match active_graph.as_mut() {
                                         Some(g) => g,
@@ -3140,302 +3044,28 @@ impl VulkanDecoderBackend {
                                             self.rt.begin_graph(false)?,
                                         )),
                                     };
-                                    let key_cache_slice =
-                                        kv_k.slice(kv_base_bytes as u64, kv_span_bytes as u64)?;
-                                    let val_cache_slice =
-                                        kv_v.slice(kv_base_bytes as u64, kv_span_bytes as u64)?;
-                                    let eff_splits =
-                                        if n_toks == 1 && window.is_none_or(|w| w >= 128) {
-                                            bucketed_vulkan_attn_splits(pos0)
-                                        } else {
-                                            1
-                                        };
-                                    if eff_splits > 1 {
-                                        let split_pc = GqaAttnBf16SplitkPc {
-                                            pos0: pos0 as u32,
-                                            n_toks: n_toks as u32,
-                                            n_q: n_q as u32,
-                                            n_kv: n_kv as u32,
-                                            head_dim: head_dim as u32,
-                                            scale: attn_scale,
-                                            window: window.unwrap_or(0) as u32,
-                                            kv_cap: kv_cap as u32,
-                                            is_ring: u32::from(is_ring),
-                                            n_splits: eff_splits,
-                                        }
-                                        .to_le_bytes();
-                                        rec.add_dispatch_slices(
-                                            &self.pipes.gqa_attn_bf16_splitk,
-                                            &[
-                                                self.q_buf.as_slice_full(),
-                                                key_cache_slice,
-                                                val_cache_slice,
-                                                self.attn_part_o.as_slice_full(),
-                                                self.attn_part_ml.as_slice_full(),
-                                            ],
-                                            &split_pc,
-                                            grid_gqa_attn_splitk(n_q, n_toks, eff_splits),
-                                            true,
-                                        )?;
-                                        let red_pc = GqaAttnSplitkReducePc {
-                                            n_toks: n_toks as u32,
-                                            n_q: n_q as u32,
-                                            head_dim: head_dim as u32,
-                                            n_splits: eff_splits,
-                                            use_gate: u32::from(output_gate),
-                                        }
-                                        .to_le_bytes();
-                                        rec.add_dispatch(
-                                            &self.pipes.gqa_attn_splitk_reduce,
-                                            &[
-                                                &self.attn_part_o,
-                                                &self.attn_part_ml,
-                                                &self.gate_buf,
-                                                &self.attn_out,
-                                            ],
-                                            &red_pc,
-                                            grid_gqa_attn(n_q, n_toks),
-                                            true,
-                                        )?;
-                                    } else {
-                                        let attn_pc = GqaAttnBf16Pc {
-                                            pos0: pos0 as u32,
-                                            n_toks: n_toks as u32,
-                                            n_q: n_q as u32,
-                                            n_kv: n_kv as u32,
-                                            head_dim: head_dim as u32,
-                                            scale: attn_scale,
-                                            window: window.unwrap_or(0) as u32,
-                                            kv_cap: kv_cap as u32,
-                                            is_ring: u32::from(is_ring),
-                                            use_gate: u32::from(output_gate),
-                                        }
-                                        .to_le_bytes();
-                                        rec.add_dispatch_slices(
-                                            &self.pipes.gqa_attn_bf16,
-                                            &[
-                                                self.q_buf.as_slice_full(),
-                                                key_cache_slice,
-                                                val_cache_slice,
-                                                self.gate_buf.as_slice_full(),
-                                                self.attn_out.as_slice_full(),
-                                            ],
-                                            &attn_pc,
-                                            grid_gqa_attn(n_q, n_toks),
-                                            true,
-                                        )?;
-                                    }
+                                    let _ = self.record_layer_gpu_attn_only(
+                                        rec,
+                                        l,
+                                        n_toks,
+                                        slot,
+                                        pos0,
+                                        global_base,
+                                        global_kv_cap,
+                                        n_splits,
+                                    )?;
                                 }
                             }
                         }
-                        DecoderKvAddressing::BatchedSlots {
-                            slots,
-                            positions,
-                            global_bases,
-                            global_limits,
-                        } => {
+                        DecoderKvAddressing::BatchedSlots { .. } => {
                             Self::flush_graph(&mut active_graph)?;
-                            let q_norm_slice = self.host_qk_norms[l].q.as_deref();
-                            let k_norm_slice = self.host_qk_norms[l].k.as_deref();
-                            if self.q_buf.is_host_visible() {
-                                for (row_idx, &slot) in slots.iter().enumerate() {
-                                    let pos0 = positions[row_idx];
-                                    let global_base = global_bases[row_idx];
-                                    let global_limit = global_limits[row_idx];
-                                    let q_off = row_idx * q_w * 2;
-                                    let kv_off = row_idx * kv_w * 2;
-                                    let (kv_k, kv_v, kv_base_bytes, kv_cap, is_ring) =
-                                        match &mut self.kv_caches[l] {
-                                            VulkanLayerKv::SwaBf16(slots_kv) => {
-                                                let (k, v) = &mut slots_kv[slot];
-                                                (k, v, 0usize, self.swa_ring_cap, true)
-                                            }
-                                            VulkanLayerKv::GlobalBf16 { k, v } => (
-                                                k,
-                                                v,
-                                                global_base * kv_w * 2,
-                                                global_limit.max(pos0 + 1),
-                                                false,
-                                            ),
-                                            _ => unreachable!("GqaAttn missing KV cache"),
-                                        };
-                                    let kv_span_bytes = kv_cap * kv_w * 2;
-                                    apply_rope_and_kv_append_host(
-                                        &mut self.q_buf.as_mut_slice()[q_off..q_off + q_w * 2],
-                                        &mut self.k_buf.as_mut_slice()[kv_off..kv_off + kv_w * 2],
-                                        &self.v_buf.as_slice()[kv_off..kv_off + kv_w * 2],
-                                        &mut kv_k.as_mut_slice()
-                                            [kv_base_bytes..kv_base_bytes + kv_span_bytes],
-                                        &mut kv_v.as_mut_slice()
-                                            [kv_base_bytes..kv_base_bytes + kv_span_bytes],
-                                        pos0,
-                                        1,
-                                        n_q,
-                                        n_kv,
-                                        head_dim,
-                                        qk_norm,
-                                        q_norm_slice,
-                                        k_norm_slice,
-                                        pos_enc,
-                                        kv_cap,
-                                        is_ring,
-                                    );
-                                    let gate_slice = output_gate
-                                        .then(|| &self.gate_buf.as_slice()[q_off..q_off + q_w * 2]);
-                                    run_gqa_attn_host(
-                                        &self.q_buf.as_slice()[q_off..q_off + q_w * 2],
-                                        &kv_k.as_slice()
-                                            [kv_base_bytes..kv_base_bytes + kv_span_bytes],
-                                        &kv_v.as_slice()
-                                            [kv_base_bytes..kv_base_bytes + kv_span_bytes],
-                                        gate_slice,
-                                        &mut self.attn_out.as_mut_slice()[q_off..q_off + q_w * 2],
-                                        pos0,
-                                        1,
-                                        n_q,
-                                        n_kv,
-                                        head_dim,
-                                        attn_scale,
-                                        window.unwrap_or(0),
-                                        kv_cap,
-                                        is_ring,
-                                    );
-                                }
-                            } else {
-                                let q_total = n_toks * q_w * 2;
-                                let kv_total = n_toks * kv_w * 2;
-                                let mut q_host = self.rt.download_bytes(&self.q_buf, q_total)?;
-                                let mut k_host = self.rt.download_bytes(&self.k_buf, kv_total)?;
-                                let v_host = self.rt.download_bytes(&self.v_buf, kv_total)?;
-                                let gate_host = if output_gate {
-                                    Some(self.rt.download_bytes(&self.gate_buf, q_total)?)
-                                } else {
-                                    None
-                                };
-                                let mut attn_host = vec![0u8; q_total];
-
-                                match &mut self.kv_caches[l] {
-                                    VulkanLayerKv::SwaBf16(slots_kv) => {
-                                        let kv_cap = self.swa_ring_cap;
-                                        let kv_span_bytes = kv_cap * kv_w * 2;
-                                        for (row_idx, &slot) in slots.iter().enumerate() {
-                                            let pos0 = positions[row_idx];
-                                            let q_off = row_idx * q_w * 2;
-                                            let kv_off = row_idx * kv_w * 2;
-                                            let (kv_k, kv_v) = &mut slots_kv[slot];
-                                            let mut key_cache_host =
-                                                self.rt.download_bytes(kv_k, kv_span_bytes)?;
-                                            let mut val_cache_host =
-                                                self.rt.download_bytes(kv_v, kv_span_bytes)?;
-                                            apply_rope_and_kv_append_host(
-                                                &mut q_host[q_off..q_off + q_w * 2],
-                                                &mut k_host[kv_off..kv_off + kv_w * 2],
-                                                &v_host[kv_off..kv_off + kv_w * 2],
-                                                &mut key_cache_host,
-                                                &mut val_cache_host,
-                                                pos0,
-                                                1,
-                                                n_q,
-                                                n_kv,
-                                                head_dim,
-                                                qk_norm,
-                                                q_norm_slice,
-                                                k_norm_slice,
-                                                pos_enc,
-                                                kv_cap,
-                                                true,
-                                            );
-                                            let gate_slice = gate_host
-                                                .as_deref()
-                                                .map(|g| &g[q_off..q_off + q_w * 2]);
-                                            run_gqa_attn_host(
-                                                &q_host[q_off..q_off + q_w * 2],
-                                                &key_cache_host,
-                                                &val_cache_host,
-                                                gate_slice,
-                                                &mut attn_host[q_off..q_off + q_w * 2],
-                                                pos0,
-                                                1,
-                                                n_q,
-                                                n_kv,
-                                                head_dim,
-                                                attn_scale,
-                                                window.unwrap_or(0),
-                                                kv_cap,
-                                                true,
-                                            );
-                                            self.rt.upload_bytes(kv_k, &key_cache_host)?;
-                                            self.rt.upload_bytes(kv_v, &val_cache_host)?;
-                                        }
-                                    }
-                                    VulkanLayerKv::GlobalBf16 { k: kv_k, v: kv_v } => {
-                                        let max_end = slots
-                                            .iter()
-                                            .enumerate()
-                                            .map(|(row_idx, _)| {
-                                                let pos0 = positions[row_idx];
-                                                let base = global_bases[row_idx];
-                                                let cap = global_limits[row_idx].max(pos0 + 1);
-                                                (base + cap) * kv_w * 2
-                                            })
-                                            .max()
-                                            .unwrap_or(0);
-                                        let mut key_cache_host =
-                                            self.rt.download_bytes(kv_k, max_end)?;
-                                        let mut val_cache_host =
-                                            self.rt.download_bytes(kv_v, max_end)?;
-                                        for (row_idx, _) in slots.iter().enumerate() {
-                                            let pos0 = positions[row_idx];
-                                            let kv_base_bytes = global_bases[row_idx] * kv_w * 2;
-                                            let kv_cap = global_limits[row_idx].max(pos0 + 1);
-                                            let kv_end = kv_base_bytes + kv_cap * kv_w * 2;
-                                            let q_off = row_idx * q_w * 2;
-                                            let kv_off = row_idx * kv_w * 2;
-                                            apply_rope_and_kv_append_host(
-                                                &mut q_host[q_off..q_off + q_w * 2],
-                                                &mut k_host[kv_off..kv_off + kv_w * 2],
-                                                &v_host[kv_off..kv_off + kv_w * 2],
-                                                &mut key_cache_host[kv_base_bytes..kv_end],
-                                                &mut val_cache_host[kv_base_bytes..kv_end],
-                                                pos0,
-                                                1,
-                                                n_q,
-                                                n_kv,
-                                                head_dim,
-                                                qk_norm,
-                                                q_norm_slice,
-                                                k_norm_slice,
-                                                pos_enc,
-                                                kv_cap,
-                                                false,
-                                            );
-                                            let gate_slice = gate_host
-                                                .as_deref()
-                                                .map(|g| &g[q_off..q_off + q_w * 2]);
-                                            run_gqa_attn_host(
-                                                &q_host[q_off..q_off + q_w * 2],
-                                                &key_cache_host[kv_base_bytes..kv_end],
-                                                &val_cache_host[kv_base_bytes..kv_end],
-                                                gate_slice,
-                                                &mut attn_host[q_off..q_off + q_w * 2],
-                                                pos0,
-                                                1,
-                                                n_q,
-                                                n_kv,
-                                                head_dim,
-                                                attn_scale,
-                                                window.unwrap_or(0),
-                                                kv_cap,
-                                                false,
-                                            );
-                                        }
-                                        self.rt.upload_bytes(kv_k, &key_cache_host)?;
-                                        self.rt.upload_bytes(kv_v, &val_cache_host)?;
-                                    }
-                                    _ => unreachable!("GqaAttn missing KV cache"),
-                                }
-                                self.rt.upload_bytes(&mut self.attn_out, &attn_host)?;
-                            }
+                            self.run_host_fallback_kv_attn(
+                                l,
+                                &slot_slices_buf[..n_slices],
+                                1,
+                                n_toks,
+                                false,
+                            )?;
                         }
                     }
 
@@ -3500,6 +3130,39 @@ impl VulkanDecoderBackend {
 
         Self::flush_graph(&mut active_graph)?;
         Ok(())
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "runs host QK-norm/RoPE/KV-append and optional host GQA attention on byte slices"
+)]
+fn run_host_kv_and_attn_slices(
+    q_slice: &mut [u8],
+    k_slice: &mut [u8],
+    v_slice: &[u8],
+    key_cache: &mut [u8],
+    val_cache: &mut [u8],
+    gate_slice: Option<&[u8]>,
+    attn_out_slice: Option<&mut [u8]>,
+    pos0: usize,
+    n_toks: usize,
+    g: AttnGeom,
+    pos_enc: &PosEncSpec,
+    q_norm: Option<&[u8]>,
+    k_norm: Option<&[u8]>,
+    kv_cap: usize,
+    is_ring: bool,
+) {
+    apply_rope_and_kv_append_host(
+        q_slice, k_slice, v_slice, key_cache, val_cache, pos0, n_toks, g.n_q, g.n_kv, g.head_dim,
+        g.qk_norm, q_norm, k_norm, pos_enc, kv_cap, is_ring,
+    );
+    if let Some(out_slice) = attn_out_slice {
+        run_gqa_attn_host(
+            q_slice, key_cache, val_cache, gate_slice, out_slice, pos0, n_toks, g.n_q, g.n_kv,
+            g.head_dim, g.scale, g.window, kv_cap, is_ring,
+        );
     }
 }
 

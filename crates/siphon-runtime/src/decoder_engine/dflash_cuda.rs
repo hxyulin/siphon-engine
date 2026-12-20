@@ -13,14 +13,16 @@ use siphon::{DecoderArchSpec, MuseGlimmerDflashConfig, NormSpec, SamplingParams}
 
 use crate::{
     dflash2_generic::{
-        Dflash2DraftStep, Dflash2Spec, Dflash2VerifyOutcome, verify_dflash2_from_accept_flags,
+        Dflash2DraftStep, Dflash2Spec, Dflash2VerifyOutcome, build_dflash2_mask_block,
+        dflash2_spec_from_config, dflash2_tap_index, resolve_dflash2_lm_head_params,
+        verify_dflash2_from_accept_flags, walk_dflash2_selector_host,
     },
     gpu::KernelArgs,
-    host_sampling::{splitmix64_f32, walk_selector_lattice_host},
+    host_sampling::splitmix64_f32,
     kv_pool::SwaPrefixSnapshot,
-    linear_weights::{DflashLayerWeights, DflashLinear, LinearWeight},
+    linear_weights::{Dflash2BaseWeights, DflashLinear, LinearWeight},
     nvfp4_host::parse_bf16_u16,
-    weight_loader::{ShardIndex, load_bf16_tensor, load_dflash_linear, load_dflash2_layers},
+    weight_loader::{ShardIndex, load_dflash2_base_weights},
 };
 
 use super::cuda::{
@@ -122,11 +124,7 @@ pub(super) struct DflashCudaCtx<'a> {
 /// attached `DFlash-2` speculative drafter on NVIDIA CUDA.
 pub(super) struct Dflash2CudaState {
     pub(super) cfg: MuseGlimmerDflashConfig,
-    fc: DflashLinear<CudaSlice<u8>>,
-    hidden_norm: CudaSlice<u8>,
-    final_norm: CudaSlice<u8>,
-    layers: Vec<DflashLayerWeights<CudaSlice<u8>>>,
-    sel_hidden_proj: CudaSlice<u8>,
+    weights: Dflash2BaseWeights<CudaSlice<u8>>,
     /// Host-resident candidate selector predecessor codebook (`[vocab, 256]` BF16, `0 B` VRAM).
     sel_pred_cb: Vec<u16>,
     /// Host-resident candidate selector successor codebook (`[vocab, 256]` BF16, `0 B` VRAM).
@@ -172,17 +170,7 @@ impl Dflash2CudaState {
         let num_groups = h / cfg.conv_group_size;
         let conv_coeffs = 2 * cfg.conv_kernel_size * num_groups;
 
-        let fc = load_dflash_linear(&index, stream, "fc", h, 5 * h, cfg.is_nvfp4)?;
-        let hidden_norm = load_bf16_tensor(&index, stream, "hidden_norm.weight", &[h])?;
-        let final_norm = load_bf16_tensor(&index, stream, "norm.weight", &[h])?;
-        let (layers, layers_bytes) = load_dflash2_layers(&index, stream, &cfg)?;
-
-        let sel_hidden_proj = load_bf16_tensor(
-            &index,
-            stream,
-            "candidate_selector.hidden_projection.weight",
-            &[cfg.selector_rank, h],
-        )?;
+        let weights = load_dflash2_base_weights(&index, stream, &cfg)?;
         let sel_pred_cb = parse_bf16_u16(
             index.checkpoint(),
             "candidate_selector.predecessor_codebook",
@@ -193,11 +181,7 @@ impl Dflash2CudaState {
             "candidate_selector.successor_codebook",
             &[cfg.vocab_size, cfg.selector_rank],
         )?;
-        let total_bytes = fc.byte_len()
-            + hidden_norm.len()
-            + final_norm.len()
-            + layers_bytes
-            + sel_hidden_proj.len();
+        let total_bytes = weights.total_bytes;
         let host_cb_bytes = (sel_pred_cb.len() + sel_succ_cb.len()) * 2;
 
         let ring_bytes = cfg.sliding_window * kv_w * 2;
@@ -224,11 +208,7 @@ impl Dflash2CudaState {
 
         Ok(Self {
             cfg,
-            fc,
-            hidden_norm,
-            final_norm,
-            layers,
-            sel_hidden_proj,
+            weights,
             sel_pred_cb,
             sel_succ_cb,
             kv_k,
@@ -263,11 +243,7 @@ impl Dflash2CudaState {
 
     #[inline]
     pub(super) const fn spec(&self) -> Dflash2Spec {
-        Dflash2Spec {
-            block_size: self.cfg.block_size,
-            num_draft_tokens: self.cfg.num_draft_tokens(),
-            selector_top_k: self.cfg.selector_top_k,
-        }
+        dflash2_spec_from_config(&self.cfg)
     }
 
     #[inline]
@@ -346,12 +322,7 @@ impl Dflash2CudaState {
         hidden: usize,
         n_toks: usize,
     ) -> Result<()> {
-        if let Some(tap_idx) = self
-            .cfg
-            .target_layer_ids
-            .iter()
-            .position(|&id| id == layer_idx)
-        {
+        if let Some(tap_idx) = dflash2_tap_index(&self.cfg, layer_idx) {
             let row_bytes = hidden * 2;
             let copy = sys::CUDA_MEMCPY2D_v2 {
                 srcXInBytes: 0,
@@ -409,7 +380,8 @@ impl Dflash2CudaState {
         let aq_out = act_q_outer.device_ptr(stream).0;
 
         if w4a4_ctx
-            && let (Some(w4a4), DflashLinear::Nvfp4(fc_l)) = (kernels.w4a4.as_ref(), &self.fc)
+            && let (Some(w4a4), DflashLinear::Nvfp4(fc_l)) =
+                (kernels.w4a4.as_ref(), &self.weights.fc)
         {
             launch_quant_act_nvfp4(
                 stream,
@@ -428,7 +400,7 @@ impl Dflash2CudaState {
                 kernels,
                 df_kernels,
                 self.packed_taps.device_ptr(stream).0,
-                &self.fc,
+                &self.weights.fc,
                 normed_ptr,
                 n_toks,
             )?;
@@ -437,7 +409,7 @@ impl Dflash2CudaState {
             stream,
             &kernels.rmsnorm_bf16,
             normed_ptr,
-            self.hidden_norm.device_ptr(stream).0,
+            self.weights.hidden_norm.device_ptr(stream).0,
             ctx_hidden_ptr,
             self.cfg.rms_norm_eps,
             h as u32,
@@ -458,7 +430,7 @@ impl Dflash2CudaState {
             )?;
         }
 
-        for (l, lw) in self.layers.iter().enumerate() {
+        for (l, lw) in self.weights.layers.iter().enumerate() {
             if w4a4_ctx
                 && let (Some(w4a4), DflashLinear::Nvfp4(kp), DflashLinear::Nvfp4(vp)) =
                     (kernels.w4a4.as_ref(), &lw.k_proj, &lw.v_proj)
@@ -560,12 +532,9 @@ impl Dflash2CudaState {
         let inter = self.cfg.intermediate_size;
         let vocab = ctx.target_spec.vocab;
 
-        let mut toks = vec![self.cfg.mask_token_id; b];
-        toks[0] = anchor_tok;
-
-        let norm_embed = std::env::var("SIPHON_DFLASH_NORM_EMBED").ok().as_deref() == Some("1");
-        let apply_target_softcap =
-            std::env::var("SIPHON_DFLASH_SOFTCAP").ok().as_deref() == Some("1");
+        let toks = build_dflash2_mask_block(&self.cfg, anchor_tok);
+        let (norm_embed, out_mul, softcap) =
+            resolve_dflash2_lm_head_params(&self.cfg, ctx.target_spec);
 
         // 1. Target embed_tokens (RAW un-normed by default) -> BF16 in `self.blk_h`.
         let blk_embed_bytes = b * h * 2;
@@ -611,7 +580,7 @@ impl Dflash2CudaState {
         let aq_sc = ctx.act_q_sc.device_ptr(stream).0;
         let aq_out = ctx.act_q_outer.device_ptr(stream).0;
 
-        for (l, lw) in self.layers.iter().enumerate() {
+        for (l, lw) in self.weights.layers.iter().enumerate() {
             launch_rmsnorm(
                 stream,
                 &ctx.kernels.rmsnorm_bf16,
@@ -1035,21 +1004,13 @@ impl Dflash2CudaState {
             stream,
             &ctx.kernels.rmsnorm_bf16,
             self.blk_h.device_ptr(stream).0 + mask_row_byte_off,
-            self.final_norm.device_ptr(stream).0,
+            self.weights.final_norm.device_ptr(stream).0,
             self.blk_norm.device_ptr(stream).0,
             self.cfg.rms_norm_eps,
             h as u32,
             n_slots as u32,
             0,
         )?;
-        let (out_mul, softcap) = if apply_target_softcap {
-            (
-                ctx.target_spec.lm_head.output_multiplier,
-                ctx.target_spec.lm_head.logit_softcap.unwrap_or(0.0),
-            )
-        } else {
-            (self.cfg.output_multiplier, self.cfg.final_logit_softcapping)
-        };
         let LinearWeight::Nvfp4(lm_head) = ctx.target_lm_head else {
             bail!(
                 "CUDA DFlash-2 draft pass requires an NVFP4 target lm_head, got {:?}",
@@ -1149,7 +1110,7 @@ impl Dflash2CudaState {
             stream,
             &ctx.df_kernels.gemm_bf16_small_n,
             self.blk_norm.device_ptr(stream).0,
-            self.sel_hidden_proj.device_ptr(stream).0,
+            self.weights.sel_hidden_proj.device_ptr(stream).0,
             self.h_proj.device_ptr(stream).0,
             n_slots,
             self.cfg.selector_rank,
@@ -1171,7 +1132,7 @@ impl Dflash2CudaState {
             .iter()
             .map(|c| u16::from_le_bytes(*c))
             .collect();
-        let (draft_tokens, proposal_q_rows) = walk_selector_lattice_host(
+        Ok(walk_dflash2_selector_host(
             anchor_tok,
             &ids,
             &vals,
@@ -1183,12 +1144,7 @@ impl Dflash2CudaState {
             rank,
             temperature,
             rng,
-        );
-        Ok(Dflash2DraftStep {
-            anchor_tok,
-            draft_tokens,
-            proposal_q_rows,
-        })
+        ))
     }
 
     /// Runs GPU-side exact top-k/top-p/min-p coupled rejection sampling (124 B DtoH vs 12.93 MB).

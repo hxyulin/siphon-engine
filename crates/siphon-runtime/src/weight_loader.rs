@@ -20,10 +20,10 @@ use siphon::{
 use crate::{
     absvq::{ABSVQ_4D256_CB, ABSVQ_8D16_CB, ABSVQ_256_CB, ABSVQ_4096_CB},
     linear_weights::{
-        DeviceBuffer, DflashConvWeights, DflashLayerWeights, DflashLinear, GenericAttnWeights,
-        GenericDenseFfnWeights, GenericFfnWeights, GenericLayerWeights, GenericMamba2Weights,
-        GenericMixerWeights, GenericMoeWeights, LinearQuantFormat, LinearWeight, Nvfp4Linear,
-        StackedExpertWeights,
+        DeviceBuffer, Dflash2BaseWeights, DflashConvWeights, DflashLayerWeights, DflashLinear,
+        GenericAttnWeights, GenericDenseFfnWeights, GenericFfnWeights, GenericLayerWeights,
+        GenericMamba2Weights, GenericMixerWeights, GenericMoeWeights, LinearQuantFormat,
+        LinearWeight, Nvfp4Linear, StackedExpertWeights,
     },
     mistral5_types::AbsVqCodebooks,
     nvfp4_host::{HostNvfp4Table, bf16_bits_to_f32, parse_bf16_bytes, parse_nvfp4_slices},
@@ -1156,6 +1156,39 @@ pub fn load_dflash2_layers<A: DeviceAllocator>(
         layers.push(layer);
     }
     Ok((layers, w_bytes))
+}
+
+/// Loads the shared device-resident `DFlash-2` drafter weights (`fc`, `hidden_norm`,
+/// `final_norm`, `layers`, and `candidate_selector.hidden_projection.weight`) onto `alloc`.
+pub fn load_dflash2_base_weights<A: DeviceAllocator>(
+    index: &ShardIndex,
+    alloc: &A,
+    cfg: &MuseGlimmerDflashConfig,
+) -> Result<Dflash2BaseWeights<A::Buf>> {
+    let h = cfg.hidden_size;
+    let fc = load_dflash_linear(index, alloc, "fc", h, 5 * h, cfg.is_nvfp4)?;
+    let hidden_norm = load_bf16_tensor(index, alloc, "hidden_norm.weight", &[h])?;
+    let final_norm = load_bf16_tensor(index, alloc, "norm.weight", &[h])?;
+    let (layers, layers_bytes) = load_dflash2_layers(index, alloc, cfg)?;
+    let sel_hidden_proj = load_bf16_tensor(
+        index,
+        alloc,
+        "candidate_selector.hidden_projection.weight",
+        &[cfg.selector_rank, h],
+    )?;
+    let total_bytes = fc.byte_len()
+        + hidden_norm.byte_len()
+        + final_norm.byte_len()
+        + layers_bytes
+        + sel_hidden_proj.byte_len();
+    Ok(Dflash2BaseWeights {
+        fc,
+        hidden_norm,
+        final_norm,
+        layers,
+        sel_hidden_proj,
+        total_bytes,
+    })
 }
 
 /// Uploads the four static AbsVQ codebooks onto `alloc` (shared by Mistral 5 CUDA & Metal).

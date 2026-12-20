@@ -12,19 +12,20 @@ pub(crate) use crate::mistral5_types::WideConnLogits;
 use crate::{
     absvq::{Mistral5MoePrecision, SiphonQuantManifest},
     linear_weights::WeightMatrix as GenericWeightMatrix,
-    mistral5_loader::{EmbedLoaded, load_mistral5_weights_generic},
+    mistral5_loader::{EmbedLoaded, LoadedMistral5Weights, load_mistral5_weights_generic},
     mistral5_types::{
-        AbsVqCodebooks as GenericAbsVqCodebooks, BlockWeights as GenericBlockWeights,
-        FfnWeights as GenericFfnWeights, Mistral5MtpWeights as GenericMistral5MtpWeights,
-        MixerWeights as GenericMixerWeights, MoeFfnWeights as GenericMoeFfnWeights,
+        AbsVqCodebooks as GenericAbsVqCodebooks, DenseFfnWeights as GenericDenseFfnWeights,
+        DsaWeights as GenericDsaWeights, FfnWeights as GenericFfnWeights,
+        Mistral5MtpWeights as GenericMistral5MtpWeights, MixerWeights as GenericMixerWeights,
+        MoeFfnWeights as GenericMoeFfnWeights,
     },
 };
 #[cfg(test)]
 use crate::{
     mistral5_loader::quantize_bf16_slices_to_mxfp8 as quantize_bf16_slices_to_mxfp8_generic,
     mistral5_types::{
-        DenseFfnWeights as GenericDenseFfnWeights, DsaIndexerWeights as GenericDsaIndexerWeights,
-        DsaWeights as GenericDsaWeights, GdpWeights as GenericGdpWeights,
+        BlockWeights as GenericBlockWeights, DsaIndexerWeights as GenericDsaIndexerWeights,
+        GdpWeights as GenericGdpWeights,
     },
     weight_loader::load_absvq_codebooks,
 };
@@ -34,21 +35,15 @@ pub(crate) type WeightMatrix = GenericWeightMatrix<CudaSlice<u8>>;
 pub(crate) type GdpWeights = GenericGdpWeights<CudaSlice<u8>>;
 #[cfg(test)]
 pub(crate) type DsaIndexerWeights = GenericDsaIndexerWeights<CudaSlice<u8>>;
-#[cfg(test)]
 pub(crate) type DsaWeights = GenericDsaWeights<CudaSlice<u8>>;
 pub(crate) type MixerWeights = GenericMixerWeights<CudaSlice<u8>>;
-#[cfg(test)]
 pub(crate) type DenseFfnWeights = GenericDenseFfnWeights<CudaSlice<u8>>;
 pub(crate) type AbsVqCodebooks = GenericAbsVqCodebooks<CudaSlice<u8>>;
 pub(crate) type MoeFfnWeights = GenericMoeFfnWeights<CudaSlice<u8>>;
 pub(crate) type FfnWeights = GenericFfnWeights<CudaSlice<u8>>;
+#[cfg(test)]
 pub(crate) type BlockWeights = GenericBlockWeights<CudaSlice<u8>>;
 pub(crate) type Mistral5MtpWeights = GenericMistral5MtpWeights<CudaSlice<u8>>;
-
-pub(crate) enum EmbedStorage {
-    Gpu(CudaSlice<u8>),
-    Host(Vec<u8>),
-}
 
 #[cfg(test)]
 pub(crate) fn upload_absvq_codebooks(stream: &Arc<CudaStream>) -> Result<AbsVqCodebooks> {
@@ -73,29 +68,20 @@ pub(crate) fn quantize_bf16_slices_to_mxfp8(
 
 /// Complete Mistral 5 (`NemoChonk`) weights resident in CUDA VRAM (with optional host-pinned embeddings).
 pub struct Mistral5CudaWeights {
-    pub(crate) embed_tokens: EmbedStorage,
-    pub(crate) final_read_logit: [f32; 4],
-    pub(crate) final_norm_w: CudaSlice<u8>,
-    pub(crate) lm_head: WeightMatrix,
-    pub(crate) blocks: Vec<BlockWeights>,
-    pub(crate) mtp: Option<Box<Mistral5MtpWeights>>,
-    pub(crate) absvq_cbs: AbsVqCodebooks,
-    pub(crate) moe_precision: Mistral5MoePrecision,
-    pub(crate) total_bytes: usize,
-    pub(crate) precision: Mistral5DensePrecision,
+    pub(crate) inner: LoadedMistral5Weights<CudaSlice<u8>>,
 }
 
 impl Mistral5CudaWeights {
     /// Total bytes allocated across all CUDA VRAM weight buffers.
     #[must_use]
     pub const fn total_bytes(&self) -> usize {
-        self.total_bytes
+        self.inner.total_bytes
     }
 
     /// Active dense linear precision (`Bf16` or `Mxfp8`).
     #[must_use]
     pub const fn precision(&self) -> Mistral5DensePrecision {
-        self.precision
+        self.inner.precision
     }
 
     /// Loads all text-decoder weights of a Mistral 5 checkpoint directory into CUDA VRAM.
@@ -152,19 +138,15 @@ impl Mistral5CudaWeights {
         )?;
         stream.synchronize()?;
 
-        let embed_tokens = match loaded.embed_tokens {
-            EmbedLoaded::Device(buf) => EmbedStorage::Gpu(buf),
-            EmbedLoaded::Host(host) => EmbedStorage::Host(host),
-        };
         #[expect(clippy::cast_precision_loss, reason = "display GiB")]
         let gib = loaded.total_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
         let mtp_tag = loaded
             .mtp
             .as_ref()
             .map_or_else(|| "off".to_owned(), |m| format!("depth={}", m.depth));
-        let embed_tag = match &embed_tokens {
-            EmbedStorage::Gpu(_) => "vram",
-            EmbedStorage::Host(_) => "host",
+        let embed_tag = match &loaded.embed_tokens {
+            EmbedLoaded::Device(_) => "vram",
+            EmbedLoaded::Host(_) => "host",
         };
         eprintln!(
             "[mistral5-cuda] loaded {} blocks ({gib:.2} GiB VRAM, embed={embed_tag}, dense={:?}, moe={}, mtp={mtp_tag}) in {:.2}s",
@@ -174,17 +156,6 @@ impl Mistral5CudaWeights {
             t0.elapsed().as_secs_f64()
         );
 
-        Ok(Self {
-            embed_tokens,
-            final_read_logit: loaded.final_read_logit,
-            final_norm_w: loaded.final_norm_w,
-            lm_head: loaded.lm_head,
-            blocks: loaded.blocks,
-            mtp: loaded.mtp,
-            absvq_cbs: loaded.absvq_cbs,
-            moe_precision: loaded.moe_precision,
-            total_bytes: loaded.total_bytes,
-            precision: loaded.precision,
-        })
+        Ok(Self { inner: loaded })
     }
 }

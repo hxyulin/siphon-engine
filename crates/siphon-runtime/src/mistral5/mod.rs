@@ -9,12 +9,17 @@ use std::path::Path;
 
 use anyhow::{Context as _, Result, ensure};
 use cudarc::driver::{CudaSlice, CudaStream};
-use siphon::Mistral5Config;
+use siphon::{Mistral5Config, Mistral5DsaConfig};
 use siphon_kernels::{Mistral5Profile, ModelKernelProfile};
 
 use crate::{
     gpu::{Cubins, Gpu, HostMapped, KernelArgs},
     mistral5_engine::{CapturedPrefixState, Mistral5Backend, Mistral5Engine},
+    mistral5_loader::EmbedLoaded,
+    mistral5_types::{
+        GdpState as GenericGdpState, LogitsMode, Mistral5MtpScratch, Mistral5RuntimeDims,
+        ScratchBuffers as GenericScratchBuffers,
+    },
 };
 
 use self::{
@@ -23,7 +28,8 @@ use self::{
         dispatch_linear_wm_f32, launch_wide_residual_op, ptr_at,
     },
     weights::{
-        AbsVqCodebooks, EmbedStorage, FfnWeights, Mistral5MtpWeights, MixerWeights, MoeFfnWeights,
+        AbsVqCodebooks, DenseFfnWeights, DsaWeights, FfnWeights, Mistral5MtpWeights, MixerWeights,
+        MoeFfnWeights,
     },
 };
 
@@ -36,18 +42,8 @@ pub use crate::{
 /// Default prefill chunk size for Mistral 5 CUDA execution.
 pub const DEFAULT_PREFILL_CHUNK: usize = 256;
 
-struct GdpState {
-    /// `[conv_dim * (conv_kernel_size - 1)]` F32 causal conv state.
-    conv_state: CudaSlice<u8>,
-    /// `[n_v_heads * v_head_dim * qk_head_dim]` F32 recurrent state.
-    ssm_state: CudaSlice<u8>,
-    /// `[max_verify, conv_elems]` F32 speculative rollback snapshots.
-    conv_snapshots: CudaSlice<u8>,
-    /// `[max_verify, ssm_elems]` F32 speculative rollback snapshots.
-    ssm_snapshots: CudaSlice<u8>,
-    conv_elems: usize,
-    ssm_elems: usize,
-}
+type GdpState = GenericGdpState<CudaSlice<u8>>;
+type ScratchBuffers = GenericScratchBuffers<CudaSlice<u8>>;
 
 /// Maximum rows computed simultaneously in `scratch.idx_scores` (`8 * 256K * 4B = 8 MiB`).
 const IDX_SCORE_CHUNK: usize = 8;
@@ -169,50 +165,14 @@ struct Mistral5MtpState {
     pos: usize,
     ready: bool,
     ready_h_offset: usize,
-    concat_buf: CudaSlice<u8>,
-    residual_buf: CudaSlice<u8>,
-    h_in_buf: CudaSlice<u8>,
-    h_out_buf: CudaSlice<u8>,
-    draft_logits: CudaSlice<u8>,
+    scratch: Mistral5MtpScratch<CudaSlice<u8>>,
 }
-
-use crate::mistral5_types::LogitsMode;
 
 struct KvStageScratch {
     k_q: CudaSlice<u8>,
     k_s: CudaSlice<u8>,
     v_q: CudaSlice<u8>,
     v_s: CudaSlice<u8>,
-}
-
-struct ScratchBuffers {
-    token_ids: CudaSlice<u8>,
-    embed_gathered: CudaSlice<u8>,
-    streams: CudaSlice<u8>,
-    normed1: CudaSlice<u8>,
-    normed2: CudaSlice<u8>,
-    qkv_buf: CudaSlice<u8>,
-    decay_beta: CudaSlice<u8>,
-    mixer_tmp: CudaSlice<u8>,
-    mixer_out: CudaSlice<u8>,
-    idx_q_norm: CudaSlice<u8>,
-    idx_q: CudaSlice<u8>,
-    idx_kw: CudaSlice<u8>,
-    idx_scores: CudaSlice<u8>,
-    topk_indices: CudaSlice<u8>,
-    kv_stage: Option<KvStageScratch>,
-    ffn_hidden: CudaSlice<u8>,
-    ffn_out: CudaSlice<u8>,
-    router_logits: CudaSlice<u8>,
-    moe_topk_ids: CudaSlice<u8>,
-    moe_topk_weights: CudaSlice<u8>,
-    moe_latent_in: CudaSlice<u8>,
-    moe_rot_buf: CudaSlice<u8>,
-    moe_expert_hidden: CudaSlice<u8>,
-    moe_latent_out: CudaSlice<u8>,
-    moe_routed_out: CudaSlice<u8>,
-    target_h: CudaSlice<u8>,
-    logits: CudaSlice<u8>,
 }
 
 /// Optional offline calibration collector for routed MoE `W2` input activations (`x = clamped_relu2(W1 h)`).
@@ -239,9 +199,9 @@ impl W2ActCollector {
             return None;
         }
         let mc = config.moe.as_ref()?;
-        let mut block_to_moe = vec![None; weights.blocks.len()];
+        let mut block_to_moe = vec![None; weights.inner.blocks.len()];
         let mut moe_blocks = Vec::new();
-        for (b_idx, blk) in weights.blocks.iter().enumerate() {
+        for (b_idx, blk) in weights.inner.blocks.iter().enumerate() {
             if matches!(blk.ffn, FfnWeights::Moe { .. }) {
                 block_to_moe[b_idx] = Some(moe_blocks.len());
                 #[expect(clippy::cast_possible_truncation, reason = "block index < 64")]
@@ -373,13 +333,14 @@ impl CudaLatentCovCollector {
     fn from_env(weights: &Mistral5CudaWeights, config: &Mistral5Config) -> Option<Self> {
         let mc = config.moe.as_ref()?;
         let moe_blocks: Vec<usize> = weights
+            .inner
             .blocks
             .iter()
             .enumerate()
             .filter_map(|(i, b)| matches!(b.ffn, FfnWeights::Moe { .. }).then_some(i))
             .collect();
         let inner = crate::absvq::LatentCovCollector::from_env(
-            weights.blocks.len(),
+            weights.inner.blocks.len(),
             &moe_blocks,
             mc.expert_latent_dim,
         )?;
@@ -427,6 +388,8 @@ pub struct CudaMistral5Backend {
     dsa_states: Vec<Option<DsaState>>,
     mtp_state: Option<Mistral5MtpState>,
     scratch: ScratchBuffers,
+    embed_gathered: CudaSlice<u8>,
+    kv_stage: Option<KvStageScratch>,
     logits_host: Vec<f32>,
     draft_logits_host: Vec<f32>,
     w2_calib: Option<W2ActCollector>,
@@ -534,52 +497,27 @@ impl Mistral5CudaModel {
             .unwrap_or_else(|_| "NVIDIA CUDA GPU".to_owned());
         let max_chunk = max_chunk.max(1);
         let capacity = capacity.max(max_chunk);
-        let dim = config.dim;
-        let num_streams = config.num_residual_streams();
-
+        let mtp_depth = weights.inner.mtp.as_ref().map_or(0, |m| m.depth);
+        let dims = Mistral5RuntimeDims::from_config(&config, mtp_depth);
+        let max_verify = dims.max_verify;
         let gdp_cfg = config.gdp.as_ref();
-        let dsa_cfg = config.dsa.as_ref();
-        let moe_cfg = config.moe.as_ref();
 
-        let gdp_conv_dim = gdp_cfg.map_or(0, |g| {
-            g.n_qk_heads * g.qk_head_dim
-                + g.n_qk_heads * g.num_householder * g.qk_head_dim
-                + g.n_v_heads * g.num_householder * g.v_head_dim
-        });
-        let gdp_out_dim = gdp_cfg.map_or(0, |g| g.n_v_heads * g.v_head_dim);
-        let gdp_qkv_stride = gdp_conv_dim + gdp_out_dim;
-        let gdp_db_stride = gdp_cfg.map_or(0, |g| g.n_v_heads * (1 + g.num_householder));
-
-        let dsa_qkv_stride = (config.n_heads + 2 * config.n_kv_heads) * config.head_dim;
-        let dsa_out_dim = config.n_heads * config.head_dim;
-        let idx_heads = dsa_cfg.map_or(4, |d| d.n_heads);
-        let idx_dim = dsa_cfg.map_or(128, |d| d.head_dim);
-        let topk_dsa = dsa_cfg.map_or(2048, |d| d.topk);
-
-        let num_experts = moe_cfg.map_or(1, |m| m.num_experts);
-        let moe_topk = moe_cfg.map_or(1, |m| m.num_experts_per_tok);
-        let moe_latent = moe_cfg.map_or(dim, |m| m.expert_latent_dim);
-        let moe_hidden = moe_cfg.map_or(config.hidden_dim, |m| m.expert_hidden_dim);
-        let max_ffn_hidden = config.hidden_dim.max(moe_hidden);
-
-        let max_verify = weights
-            .mtp
-            .as_ref()
-            .map_or(1, |m| (m.depth + 1).clamp(1, 8));
         // Auto-promote NVFP4 KV to zero-copy UVA host-pinned memory when remaining VRAM is
         // tight (e.g. 256K-1M context on a 32 GB RTX 5090), and pick the fastest DSA indexer
         // tier that fits remaining VRAM: FP8 VRAM (132 B/tok) -> block-32 INT4 VRAM (72 B/tok)
         // -> zero-copy UVA FP8Host (0 B VRAM, unlocks 1M-2M+ even on tight 29.7 GiB checkpoints).
         let n_main_dsa = weights
+            .inner
             .blocks
             .iter()
             .filter(|b| matches!(b.mixer, MixerWeights::Dsa(_)))
             .count();
-        let n_dsa_layers = n_main_dsa + usize::from(weights.mtp.is_some());
+        let n_dsa_layers = n_main_dsa + usize::from(weights.inner.mtp.is_some());
         let free_vram = stream
             .context()
             .mem_get_info()
             .map_or(usize::MAX, |(f, _)| f);
+        let idx_dim = dims.idx_dim;
         let fp8_idx_bytes = n_dsa_layers * capacity * (idx_dim + 4);
         let int4_idx_all_bytes = n_dsa_layers * capacity * (idx_dim / 2 + (idx_dim / 32) * 2);
         let int4_idx_main_bytes = n_main_dsa * capacity * (idx_dim / 2 + (idx_dim / 32) * 2);
@@ -630,22 +568,13 @@ impl Mistral5CudaModel {
             );
         }
 
-        let mut gdp_states = Vec::with_capacity(weights.blocks.len());
-        let mut dsa_states = Vec::with_capacity(weights.blocks.len());
-        for blk in &weights.blocks {
+        let mut gdp_states = Vec::with_capacity(weights.inner.blocks.len());
+        let mut dsa_states = Vec::with_capacity(weights.inner.blocks.len());
+        for blk in &weights.inner.blocks {
             match &blk.mixer {
                 MixerWeights::Gdp(_) => {
                     let g = gdp_cfg.context("GDP layer missing `gdp` config")?;
-                    let conv_elems = gdp_conv_dim * (g.conv_kernel_size - 1);
-                    let ssm_elems = g.n_v_heads * g.v_head_dim * g.qk_head_dim;
-                    gdp_states.push(Some(GdpState {
-                        conv_state: stream.alloc_zeros::<u8>(conv_elems * 4)?,
-                        ssm_state: stream.alloc_zeros::<u8>(ssm_elems * 4)?,
-                        conv_snapshots: stream.alloc_zeros::<u8>(max_verify * conv_elems * 4)?,
-                        ssm_snapshots: stream.alloc_zeros::<u8>(max_verify * ssm_elems * 4)?,
-                        conv_elems,
-                        ssm_elems,
-                    }));
+                    gdp_states.push(Some(GdpState::alloc(stream, g, &dims)?));
                     dsa_states.push(None);
                 }
                 MixerWeights::Dsa(dsa_w) => {
@@ -661,8 +590,8 @@ impl Mistral5CudaModel {
             }
         }
 
-        let mtp_draft_slots = weights.mtp.as_ref().map_or(0, |m| m.depth.max(1));
-        let mtp_state = if let Some(mtp_w) = weights.mtp.as_ref() {
+        let mtp_draft_slots = weights.inner.mtp.as_ref().map_or(0, |m| m.depth.max(1));
+        let mtp_state = if let Some(mtp_w) = weights.inner.mtp.as_ref() {
             let mtp_idx_dim = mtp_w.dsa_cfg.head_dim;
             let kv = DsaKvCache::alloc(stream, capacity, config.head_dim, kv_precision)?;
             let idx_k_cache = if mtp_w.dsa.indexer.is_some() {
@@ -680,21 +609,15 @@ impl Mistral5CudaModel {
                 pos: 0,
                 ready: false,
                 ready_h_offset: 0,
-                concat_buf: stream.alloc_zeros::<u8>(max_chunk * 2 * dim * 2)?,
-                residual_buf: stream.alloc_zeros::<u8>(max_chunk * dim * 2)?,
-                h_in_buf: stream.alloc_zeros::<u8>(max_chunk * dim * 2)?,
-                h_out_buf: stream.alloc_zeros::<u8>(max_chunk * dim * 2)?,
-                draft_logits: stream.alloc_zeros::<u8>(mtp_draft_slots * config.vocab_size * 4)?,
+                scratch: Mistral5MtpScratch::alloc(stream, &dims, max_chunk, mtp_w.depth)?,
             })
         } else {
             None
         };
 
-        let max_qkv_stride = gdp_qkv_stride.max(dsa_qkv_stride).max(dim);
-        let max_mixer_tmp = gdp_out_dim.max(dsa_out_dim).max(dim);
-
-        let kv_stage_cap = topk_dsa
-            .max(weights.mtp.as_ref().map_or(0, |m| m.dsa_cfg.topk))
+        let kv_stage_cap = dims
+            .topk_dsa
+            .max(weights.inner.mtp.as_ref().map_or(0, |m| m.dsa_cfg.topk))
             .max(1);
         let kv_stage = if kv_precision == Mistral5KvPrecision::Nvfp4Host {
             let q_bytes = kv_stage_cap * (config.head_dim / 2);
@@ -709,36 +632,14 @@ impl Mistral5CudaModel {
             None
         };
 
-        let scratch = ScratchBuffers {
-            token_ids: stream.alloc_zeros::<u8>(max_chunk * 4)?,
-            embed_gathered: stream.alloc_zeros::<u8>(max_chunk * dim * 2)?,
-            streams: stream.alloc_zeros::<u8>(max_chunk * num_streams * dim * 4)?,
-            normed1: stream.alloc_zeros::<u8>(max_chunk * dim * 2)?,
-            normed2: stream.alloc_zeros::<u8>(max_chunk * dim * 2)?,
-            qkv_buf: stream.alloc_zeros::<u8>(max_chunk * max_qkv_stride * 2)?,
-            decay_beta: stream.alloc_zeros::<u8>(max_chunk * gdp_db_stride.max(1) * 2)?,
-            mixer_tmp: stream.alloc_zeros::<u8>(max_chunk * max_mixer_tmp * 2)?,
-            mixer_out: stream.alloc_zeros::<u8>(max_chunk * dim * 2)?,
-            idx_q_norm: stream.alloc_zeros::<u8>(max_chunk * dim * 2)?,
-            idx_q: stream.alloc_zeros::<u8>(max_chunk * idx_heads * idx_dim * 2)?,
-            idx_kw: stream.alloc_zeros::<u8>(max_chunk * (idx_dim + idx_heads) * 2)?,
-            idx_scores: stream.alloc_zeros::<u8>(idx_score_chunk.min(max_chunk) * capacity * 4)?,
-            topk_indices: stream.alloc_zeros::<u8>(max_chunk * topk_dsa * 4)?,
-            kv_stage,
-            ffn_hidden: stream.alloc_zeros::<u8>(max_chunk * max_ffn_hidden * 2)?,
-            ffn_out: stream.alloc_zeros::<u8>(max_chunk * dim * 2)?,
-            router_logits: stream.alloc_zeros::<u8>(max_chunk * num_experts * 4)?,
-            moe_topk_ids: stream.alloc_zeros::<u8>(max_chunk * moe_topk * 4)?,
-            moe_topk_weights: stream.alloc_zeros::<u8>(max_chunk * moe_topk * 4)?,
-            moe_latent_in: stream.alloc_zeros::<u8>(max_chunk * moe_latent * 2)?,
-            moe_rot_buf: stream
-                .alloc_zeros::<u8>(max_chunk * (moe_topk * moe_hidden).max(moe_latent) * 4)?,
-            moe_expert_hidden: stream.alloc_zeros::<u8>(max_chunk * moe_topk * moe_hidden * 2)?,
-            moe_latent_out: stream.alloc_zeros::<u8>(max_chunk * moe_latent * 2)?,
-            moe_routed_out: stream.alloc_zeros::<u8>(max_chunk * dim * 2)?,
-            target_h: stream.alloc_zeros::<u8>(max_chunk * dim * 2)?,
-            logits: stream.alloc_zeros::<u8>(max_verify * config.vocab_size * 4)?,
-        };
+        let embed_gathered = stream.alloc_zeros::<u8>(max_chunk * dims.dim * 2)?;
+        let scratch = ScratchBuffers::alloc(
+            stream,
+            &dims,
+            max_chunk,
+            capacity,
+            idx_score_chunk.min(max_chunk),
+        )?;
 
         let logits_host = vec![0.0f32; max_verify * config.vocab_size];
         let draft_logits_host = vec![0.0f32; mtp_draft_slots * config.vocab_size];
@@ -755,6 +656,8 @@ impl Mistral5CudaModel {
             dsa_states,
             mtp_state,
             scratch,
+            embed_gathered,
+            kv_stage,
             logits_host,
             draft_logits_host,
             w2_calib,
@@ -783,7 +686,7 @@ impl Mistral5Backend for CudaMistral5Backend {
     }
 
     fn dense_precision(&self) -> Mistral5DensePrecision {
-        self.weights.precision
+        self.weights.inner.precision
     }
 
     fn kv_precision(&self) -> Mistral5KvPrecision {
@@ -791,15 +694,15 @@ impl Mistral5Backend for CudaMistral5Backend {
     }
 
     fn moe_precision(&self) -> Mistral5MoePrecision {
-        self.weights.moe_precision
+        self.weights.inner.moe_precision
     }
 
     fn has_mtp(&self) -> bool {
-        self.weights.mtp.is_some() && self.mtp_state.is_some()
+        self.weights.inner.mtp.is_some() && self.mtp_state.is_some()
     }
 
     fn mtp_depth(&self) -> usize {
-        self.weights.mtp.as_ref().map_or(0, |m| m.depth)
+        self.weights.inner.mtp.as_ref().map_or(0, |m| m.depth)
     }
 
     fn reset_gpu_state(&mut self) -> Result<()> {
@@ -925,8 +828,8 @@ impl Mistral5Backend for CudaMistral5Backend {
         let dim_bytes = self.config.dim * 2;
         let mtp_st = self.mtp_state.as_mut().context("MTP state missing")?;
         let src_off = if step == 1 { mtp_st.ready_h_offset } else { 0 };
-        let src_slice = mtp_st.h_out_buf.slice(src_off..src_off + dim_bytes);
-        let mut dst_slice = mtp_st.h_in_buf.slice_mut(..dim_bytes);
+        let src_slice = mtp_st.scratch.h_out_buf.slice(src_off..src_off + dim_bytes);
+        let mut dst_slice = mtp_st.scratch.h_in_buf.slice_mut(..dim_bytes);
         self.gpu.stream().memcpy_dtod(&src_slice, &mut dst_slice)?;
         Ok(())
     }
@@ -985,22 +888,22 @@ impl CudaMistral5Backend {
         };
         self.gpu
             .stream()
-            .memcpy_dtoh(&mtp_st.draft_logits.slice(start..end), host_bytes)?;
+            .memcpy_dtoh(&mtp_st.scratch.draft_logits.slice(start..end), host_bytes)?;
         self.gpu.stream().synchronize()?;
         Ok(())
     }
 
     fn embed_table_ptr(&self, stream: &CudaStream) -> u64 {
-        match &self.weights.embed_tokens {
-            EmbedStorage::Gpu(buf) => ptr_at(buf, stream, 0),
-            EmbedStorage::Host(_) => ptr_at(&self.scratch.embed_gathered, stream, 0),
+        match &self.weights.inner.embed_tokens {
+            EmbedLoaded::Device(buf) => ptr_at(buf, stream, 0),
+            EmbedLoaded::Host(_) => ptr_at(&self.embed_gathered, stream, 0),
         }
     }
 
     fn upload_tokens(&mut self, tokens: &[u32]) -> Result<()> {
         let byte_len = tokens.len() * 4;
-        match &self.weights.embed_tokens {
-            EmbedStorage::Gpu(_) => {
+        match &self.weights.inner.embed_tokens {
+            EmbedLoaded::Device(_) => {
                 // SAFETY: `tokens` is a valid slice of `u32` (4 bytes each, little-endian).
                 let bytes =
                     unsafe { std::slice::from_raw_parts(tokens.as_ptr().cast::<u8>(), byte_len) };
@@ -1008,7 +911,7 @@ impl CudaMistral5Backend {
                     .stream()
                     .memcpy_htod(bytes, &mut self.scratch.token_ids.slice_mut(..byte_len))?;
             }
-            EmbedStorage::Host(host_embed) => {
+            EmbedLoaded::Host(host_embed) => {
                 let row_bytes = self.config.dim * 2;
                 let mut gathered = vec![0u8; tokens.len() * row_bytes];
                 let mut identity_ids = Vec::with_capacity(tokens.len());
@@ -1024,10 +927,9 @@ impl CudaMistral5Backend {
                     identity_ids.push(i as u32);
                 }
                 let g_len = gathered.len();
-                self.gpu.stream().memcpy_htod(
-                    &gathered,
-                    &mut self.scratch.embed_gathered.slice_mut(..g_len),
-                )?;
+                self.gpu
+                    .stream()
+                    .memcpy_htod(&gathered, &mut self.embed_gathered.slice_mut(..g_len))?;
                 // SAFETY: `identity_ids` is a valid slice of `u32` (4 bytes each, little-endian).
                 let id_bytes = unsafe {
                     std::slice::from_raw_parts(identity_ids.as_ptr().cast::<u8>(), byte_len)
@@ -1038,6 +940,224 @@ impl CudaMistral5Backend {
             }
         }
         Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        clippy::cast_possible_truncation,
+        reason = "shared CUDA DSA sparse MQA + lightning indexer dispatch for decoder blocks and MTP"
+    )]
+    fn encode_dsa_layer(
+        &self,
+        stream: &CudaStream,
+        dsa_w: &DsaWeights,
+        dsa_cfg: &Mistral5DsaConfig,
+        st: &DsaState,
+        m: u32,
+        start_pos: u32,
+    ) -> Result<()> {
+        let k = &self.kernels;
+        let dim = self.config.dim as u32;
+        let n_heads = self.config.n_heads as u32;
+        let head_dim = self.config.head_dim as u32;
+        let q_size = n_heads * head_dim;
+        let qkv_stride = q_size + 2 * head_dim;
+        let topk = dsa_cfg.topk as u32;
+        let idx_heads = dsa_cfg.n_heads as u32;
+        let idx_dim = dsa_cfg.head_dim as u32;
+        let kw_stride = idx_dim + idx_heads;
+
+        dispatch_linear_wm(
+            stream,
+            k,
+            ptr_at(&self.scratch.normed1, stream, 0),
+            &dsa_w.wqkv,
+            ptr_at(&self.scratch.qkv_buf, stream, 0),
+            m,
+            qkv_stride,
+            dim,
+            dim,
+            qkv_stride,
+            0,
+            0,
+        )?;
+        launch_dsa_kv_append(
+            stream,
+            k,
+            &self.scratch.qkv_buf,
+            &st.kv,
+            m,
+            start_pos,
+            head_dim,
+            qkv_stride,
+            q_size,
+            q_size + head_dim,
+        )?;
+
+        if let (Some(idx_w), Some(idx_k_cache)) = (dsa_w.indexer.as_ref(), st.idx_k_cache.as_ref())
+        {
+            dispatch_linear_bf16(
+                stream,
+                k,
+                ptr_at(&self.scratch.normed1, stream, 0),
+                ptr_at(&idx_w.wk_weights_proj, stream, 0),
+                ptr_at(&self.scratch.idx_kw, stream, 0),
+                m,
+                kw_stride,
+                dim,
+                dim,
+                kw_stride,
+                0,
+                0,
+            )?;
+            launch_dsa_indexer_append(
+                stream,
+                k,
+                &self.scratch.idx_kw,
+                &idx_w.k_norm_w,
+                &idx_w.k_norm_b,
+                idx_k_cache,
+                m,
+                start_pos,
+                idx_dim,
+                kw_stride,
+                dsa_cfg.norm_eps,
+            )?;
+            if (start_pos as usize) + (m as usize) > dsa_cfg.topk {
+                {
+                    let mut args = KernelArgs::default();
+                    args.u64(ptr_at(&self.scratch.normed1, stream, 0))
+                        .u64(ptr_at(&idx_w.q_input_norm_w, stream, 0))
+                        .u64(ptr_at(&idx_w.q_input_norm_b, stream, 0))
+                        .u64(ptr_at(&self.scratch.idx_q_norm, stream, 0))
+                        .u32(m)
+                        .u32(dim)
+                        .f32(dsa_cfg.norm_eps);
+                    // SAFETY: arguments match `ml5_layernorm_bf16` ABI.
+                    unsafe {
+                        args.launch(stream, &k.layernorm_bf16, cfg((m, 1, 1), (256, 1, 1)))?;
+                    }
+                }
+                dispatch_linear_wm(
+                    stream,
+                    k,
+                    ptr_at(&self.scratch.idx_q_norm, stream, 0),
+                    &idx_w.wq_b,
+                    ptr_at(&self.scratch.idx_q, stream, 0),
+                    m,
+                    idx_heads * idx_dim,
+                    dim,
+                    dim,
+                    idx_heads * idx_dim,
+                    0,
+                    0,
+                )?;
+                launch_dsa_indexer_scores_and_topk(
+                    stream,
+                    k,
+                    &self.scratch.idx_q,
+                    &self.scratch.idx_kw,
+                    idx_k_cache,
+                    &self.scratch.idx_scores,
+                    &self.scratch.topk_indices,
+                    m,
+                    start_pos,
+                    idx_heads,
+                    idx_dim,
+                    kw_stride,
+                    topk,
+                    self.capacity as u32,
+                )?;
+            }
+        }
+
+        {
+            #[expect(clippy::cast_precision_loss, reason = "head_dim=256")]
+            let attn_scale = (head_dim as f32).sqrt().recip();
+            launch_dsa_mqa_attention(
+                stream,
+                k,
+                &self.scratch.qkv_buf,
+                &st.kv,
+                self.kv_stage.as_ref(),
+                &self.scratch.topk_indices,
+                &self.scratch.mixer_tmp,
+                m,
+                start_pos,
+                n_heads,
+                head_dim,
+                qkv_stride,
+                topk,
+                attn_scale,
+            )?;
+        }
+        dispatch_linear_wm(
+            stream,
+            k,
+            ptr_at(&self.scratch.mixer_tmp, stream, 0),
+            &dsa_w.o_proj,
+            ptr_at(&self.scratch.mixer_out, stream, 0),
+            m,
+            dim,
+            q_size,
+            q_size,
+            dim,
+            0,
+            0,
+        )
+    }
+
+    #[expect(clippy::cast_possible_truncation, reason = "dimensions fit in u32")]
+    fn encode_dense_ffn(&self, stream: &CudaStream, dense: &DenseFfnWeights, m: u32) -> Result<()> {
+        let k = &self.kernels;
+        let dim = self.config.dim as u32;
+        let inter = self.config.hidden_dim as u32;
+        let clamp_scale = self.config.squared_relu_tanh_clamp_scale;
+        let inv_clamp_scale = 1.0f32 / clamp_scale;
+        dispatch_linear_wm(
+            stream,
+            k,
+            ptr_at(&self.scratch.normed1, stream, 0),
+            &dense.w1,
+            ptr_at(&self.scratch.ffn_hidden, stream, 0),
+            m,
+            inter,
+            dim,
+            dim,
+            inter,
+            0,
+            0,
+        )?;
+        {
+            let n_el = m * inter;
+            let mut args = KernelArgs::default();
+            args.u64(ptr_at(&self.scratch.ffn_hidden, stream, 0))
+                .u32(n_el)
+                .f32(clamp_scale)
+                .f32(inv_clamp_scale);
+            // SAFETY: arguments match `ml5_clamped_relu2_inplace` ABI.
+            unsafe {
+                args.launch(
+                    stream,
+                    &k.clamped_relu2_inplace,
+                    cfg((n_el.div_ceil(256), 1, 1), (256, 1, 1)),
+                )?;
+            }
+        }
+        dispatch_linear_wm(
+            stream,
+            k,
+            ptr_at(&self.scratch.ffn_hidden, stream, 0),
+            &dense.w2,
+            ptr_at(&self.scratch.ffn_out, stream, 0),
+            m,
+            dim,
+            inter,
+            inter,
+            dim,
+            0,
+            0,
+        )
     }
 
     #[expect(
@@ -1065,8 +1185,6 @@ impl CudaMistral5Backend {
         let num_streams = self.config.num_residual_streams() as u32;
         let eps = self.config.norm_eps;
         let max_forget = self.config.wide_residual_max_forget();
-        let clamp_scale = self.config.squared_relu_tanh_clamp_scale;
-        let inv_clamp_scale = 1.0f32 / clamp_scale;
         let m = t_len as u32;
 
         // 1. Initialize wide residual streams from token embeddings.
@@ -1089,8 +1207,8 @@ impl CudaMistral5Backend {
         }
 
         // 2. Run all hybrid decoder blocks on `stream`.
-        for b_idx in 0..self.weights.blocks.len() {
-            let blk = &self.weights.blocks[b_idx];
+        for b_idx in 0..self.weights.inner.blocks.len() {
+            let blk = &self.weights.inner.blocks[b_idx];
 
             // 2a. Block start: read mixer input (and shortcut MoE input BEFORE mixer writes).
             match &blk.ffn {
@@ -1270,158 +1388,7 @@ impl CudaMistral5Backend {
                 MixerWeights::Dsa(dsa_w) => {
                     let dsa_cfg = self.config.dsa.as_ref().expect("dsa config");
                     let st = self.dsa_states[b_idx].as_ref().expect("dsa state");
-                    let n_heads = self.config.n_heads as u32;
-                    let head_dim = self.config.head_dim as u32;
-                    let q_size = n_heads * head_dim;
-                    let qkv_stride = q_size + 2 * head_dim;
-                    let topk = dsa_cfg.topk as u32;
-                    let idx_heads = dsa_cfg.n_heads as u32;
-                    let idx_dim = dsa_cfg.head_dim as u32;
-                    let kw_stride = idx_dim + idx_heads;
-
-                    dispatch_linear_wm(
-                        stream,
-                        k,
-                        ptr_at(&self.scratch.normed1, stream, 0),
-                        &dsa_w.wqkv,
-                        ptr_at(&self.scratch.qkv_buf, stream, 0),
-                        m,
-                        qkv_stride,
-                        dim,
-                        dim,
-                        qkv_stride,
-                        0,
-                        0,
-                    )?;
-                    launch_dsa_kv_append(
-                        stream,
-                        k,
-                        &self.scratch.qkv_buf,
-                        &st.kv,
-                        m,
-                        start_pos as u32,
-                        head_dim,
-                        qkv_stride,
-                        q_size,
-                        q_size + head_dim,
-                    )?;
-
-                    if let (Some(idx_w), Some(idx_k_cache)) =
-                        (dsa_w.indexer.as_ref(), st.idx_k_cache.as_ref())
-                    {
-                        dispatch_linear_bf16(
-                            stream,
-                            k,
-                            ptr_at(&self.scratch.normed1, stream, 0),
-                            ptr_at(&idx_w.wk_weights_proj, stream, 0),
-                            ptr_at(&self.scratch.idx_kw, stream, 0),
-                            m,
-                            kw_stride,
-                            dim,
-                            dim,
-                            kw_stride,
-                            0,
-                            0,
-                        )?;
-                        launch_dsa_indexer_append(
-                            stream,
-                            k,
-                            &self.scratch.idx_kw,
-                            &idx_w.k_norm_w,
-                            &idx_w.k_norm_b,
-                            idx_k_cache,
-                            m,
-                            start_pos as u32,
-                            idx_dim,
-                            kw_stride,
-                            dsa_cfg.norm_eps,
-                        )?;
-                        if start_pos + t_len > dsa_cfg.topk {
-                            {
-                                let mut args = KernelArgs::default();
-                                args.u64(ptr_at(&self.scratch.normed1, stream, 0))
-                                    .u64(ptr_at(&idx_w.q_input_norm_w, stream, 0))
-                                    .u64(ptr_at(&idx_w.q_input_norm_b, stream, 0))
-                                    .u64(ptr_at(&self.scratch.idx_q_norm, stream, 0))
-                                    .u32(m)
-                                    .u32(dim)
-                                    .f32(dsa_cfg.norm_eps);
-                                // SAFETY: arguments match `ml5_layernorm_bf16` ABI.
-                                unsafe {
-                                    args.launch(
-                                        stream,
-                                        &k.layernorm_bf16,
-                                        cfg((m, 1, 1), (256, 1, 1)),
-                                    )?;
-                                }
-                            }
-                            dispatch_linear_wm(
-                                stream,
-                                k,
-                                ptr_at(&self.scratch.idx_q_norm, stream, 0),
-                                &idx_w.wq_b,
-                                ptr_at(&self.scratch.idx_q, stream, 0),
-                                m,
-                                idx_heads * idx_dim,
-                                dim,
-                                dim,
-                                idx_heads * idx_dim,
-                                0,
-                                0,
-                            )?;
-                            launch_dsa_indexer_scores_and_topk(
-                                stream,
-                                k,
-                                &self.scratch.idx_q,
-                                &self.scratch.idx_kw,
-                                idx_k_cache,
-                                &self.scratch.idx_scores,
-                                &self.scratch.topk_indices,
-                                m,
-                                start_pos as u32,
-                                idx_heads,
-                                idx_dim,
-                                kw_stride,
-                                topk,
-                                self.capacity as u32,
-                            )?;
-                        }
-                    }
-
-                    {
-                        #[expect(clippy::cast_precision_loss, reason = "head_dim=256")]
-                        let attn_scale = (head_dim as f32).sqrt().recip();
-                        launch_dsa_mqa_attention(
-                            stream,
-                            k,
-                            &self.scratch.qkv_buf,
-                            &st.kv,
-                            self.scratch.kv_stage.as_ref(),
-                            &self.scratch.topk_indices,
-                            &self.scratch.mixer_tmp,
-                            m,
-                            start_pos as u32,
-                            n_heads,
-                            head_dim,
-                            qkv_stride,
-                            topk,
-                            attn_scale,
-                        )?;
-                    }
-                    dispatch_linear_wm(
-                        stream,
-                        k,
-                        ptr_at(&self.scratch.mixer_tmp, stream, 0),
-                        &dsa_w.o_proj,
-                        ptr_at(&self.scratch.mixer_out, stream, 0),
-                        m,
-                        dim,
-                        q_size,
-                        q_size,
-                        dim,
-                        0,
-                        0,
-                    )?;
+                    self.encode_dsa_layer(stream, dsa_w, dsa_cfg, st, m, start_pos as u32)?;
                 }
             }
 
@@ -1476,51 +1443,7 @@ impl CudaMistral5Backend {
                         conn.read,
                         [0.0; 4],
                     )?;
-                    let inter = self.config.hidden_dim as u32;
-                    dispatch_linear_wm(
-                        stream,
-                        k,
-                        ptr_at(&self.scratch.normed1, stream, 0),
-                        &dense.w1,
-                        ptr_at(&self.scratch.ffn_hidden, stream, 0),
-                        m,
-                        inter,
-                        dim,
-                        dim,
-                        inter,
-                        0,
-                        0,
-                    )?;
-                    {
-                        let n_el = m * inter;
-                        let mut args = KernelArgs::default();
-                        args.u64(ptr_at(&self.scratch.ffn_hidden, stream, 0))
-                            .u32(n_el)
-                            .f32(clamp_scale)
-                            .f32(inv_clamp_scale);
-                        // SAFETY: arguments match `ml5_clamped_relu2_inplace` ABI.
-                        unsafe {
-                            args.launch(
-                                stream,
-                                &k.clamped_relu2_inplace,
-                                cfg((n_el.div_ceil(256), 1, 1), (256, 1, 1)),
-                            )?;
-                        }
-                    }
-                    dispatch_linear_wm(
-                        stream,
-                        k,
-                        ptr_at(&self.scratch.ffn_hidden, stream, 0),
-                        &dense.w2,
-                        ptr_at(&self.scratch.ffn_out, stream, 0),
-                        m,
-                        dim,
-                        inter,
-                        inter,
-                        dim,
-                        0,
-                        0,
-                    )?;
+                    self.encode_dense_ffn(stream, dense, m)?;
                     launch_wide_residual_op(
                         stream,
                         k,
@@ -1544,13 +1467,6 @@ impl CudaMistral5Backend {
                     )?;
                 }
                 FfnWeights::Moe { conn, norm_w, moe } => {
-                    let mc = self.config.moe.as_ref().expect("moe config");
-                    let num_experts = mc.num_experts as u32;
-                    let topk = mc.num_experts_per_tok as u32;
-                    let latent_dim = mc.expert_latent_dim as u32;
-                    let expert_hidden = mc.expert_hidden_dim as u32;
-                    let shared_hidden = (mc.expert_hidden_dim * mc.num_shared_experts) as u32;
-
                     launch_wide_residual_op(
                         stream,
                         k,
@@ -1572,145 +1488,16 @@ impl CudaMistral5Backend {
                         conn.read,
                         [0.0; 4],
                     )?;
-
-                    // Routed Latent MoE branch (reads pre-mixer shortcut `normed2`).
-                    dispatch_linear_bf16_f32(
+                    encode_moe_ffn(
                         stream,
                         k,
-                        ptr_at(&self.scratch.normed2, stream, 0),
-                        ptr_at(&moe.gate, stream, 0),
-                        ptr_at(&self.scratch.router_logits, stream, 0),
-                        m,
-                        num_experts,
-                        dim,
-                        dim,
-                        num_experts,
-                        0,
-                        0,
-                    )?;
-                    {
-                        let mut args = KernelArgs::default();
-                        args.u64(ptr_at(&self.scratch.router_logits, stream, 0))
-                            .u64(ptr_at(&moe.router_biases, stream, 0))
-                            .u64(ptr_at(&self.scratch.moe_topk_ids, stream, 0))
-                            .u64(ptr_at(&self.scratch.moe_topk_weights, stream, 0))
-                            .u32(m)
-                            .u32(num_experts)
-                            .u32(topk)
-                            .u32(u32::from(mc.router_bias_space == "logit"))
-                            .f32(mc.routed_scale);
-                        // SAFETY: arguments match `ml5_moe_sigmoid_bias_topk` ABI.
-                        unsafe {
-                            args.launch(
-                                stream,
-                                &k.moe_sigmoid_bias_topk,
-                                cfg((m, 1, 1), (128, 1, 1)),
-                            )?;
-                        }
-                    }
-                    dispatch_linear_wm(
-                        stream,
-                        k,
-                        ptr_at(&self.scratch.normed2, stream, 0),
-                        &moe.down_proj,
-                        ptr_at(&self.scratch.moe_latent_in, stream, 0),
-                        m,
-                        latent_dim,
-                        dim,
-                        dim,
-                        latent_dim,
-                        0,
-                        0,
-                    )?;
-                    if let Some(lat_col) = self.lat_calib.as_mut() {
-                        lat_col.record(stream, &self.scratch, b_idx, m as usize)?;
-                    }
-                    launch_moe_experts(
-                        stream,
-                        k,
-                        &self.weights.absvq_cbs,
-                        moe,
+                        &self.weights.inner.absvq_cbs,
+                        &self.config,
                         &self.scratch,
+                        moe,
+                        ptr_at(&self.scratch.normed2, stream, 0),
                         m,
-                        topk,
-                        latent_dim,
-                        expert_hidden,
-                        clamp_scale,
-                        inv_clamp_scale,
-                        self.w2_calib.as_mut().map(|c| (c, stream, b_idx)),
-                    )?;
-                    {
-                        let mut args = KernelArgs::default();
-                        args.u64(ptr_at(&self.scratch.moe_latent_out, stream, 0))
-                            .u64(ptr_at(&moe.latent_norm_w, stream, 0))
-                            .u64(ptr_at(&self.scratch.moe_latent_in, stream, 0))
-                            .u32(m)
-                            .u32(latent_dim)
-                            .f32(eps);
-                        // SAFETY: arguments match `ml5_rmsnorm_bf16` ABI.
-                        unsafe {
-                            args.launch(stream, &k.rmsnorm_bf16, cfg((m, 1, 1), (256, 1, 1)))?;
-                        }
-                    }
-                    dispatch_linear_wm(
-                        stream,
-                        k,
-                        ptr_at(&self.scratch.moe_latent_in, stream, 0),
-                        &moe.up_proj,
-                        ptr_at(&self.scratch.moe_routed_out, stream, 0),
-                        m,
-                        dim,
-                        latent_dim,
-                        latent_dim,
-                        dim,
-                        0,
-                        0,
-                    )?;
-
-                    // Shared Expert branch (reads post-mixer `normed1`).
-                    dispatch_linear_wm(
-                        stream,
-                        k,
-                        ptr_at(&self.scratch.normed1, stream, 0),
-                        &moe.shared_w1,
-                        ptr_at(&self.scratch.ffn_hidden, stream, 0),
-                        m,
-                        shared_hidden,
-                        dim,
-                        dim,
-                        shared_hidden,
-                        0,
-                        0,
-                    )?;
-                    {
-                        let n_el = m * shared_hidden;
-                        let mut args = KernelArgs::default();
-                        args.u64(ptr_at(&self.scratch.ffn_hidden, stream, 0))
-                            .u32(n_el)
-                            .f32(clamp_scale)
-                            .f32(inv_clamp_scale);
-                        // SAFETY: arguments match `ml5_clamped_relu2_inplace` ABI.
-                        unsafe {
-                            args.launch(
-                                stream,
-                                &k.clamped_relu2_inplace,
-                                cfg((n_el.div_ceil(256), 1, 1), (256, 1, 1)),
-                            )?;
-                        }
-                    }
-                    dispatch_linear_wm(
-                        stream,
-                        k,
-                        ptr_at(&self.scratch.ffn_hidden, stream, 0),
-                        &moe.shared_w2,
-                        ptr_at(&self.scratch.ffn_out, stream, 0),
-                        m,
-                        dim,
-                        shared_hidden,
-                        shared_hidden,
-                        dim,
-                        0,
-                        0,
+                        Some((b_idx, self.lat_calib.as_mut(), self.w2_calib.as_mut())),
                     )?;
                     launch_wide_residual_op(
                         stream,
@@ -1750,9 +1537,9 @@ impl CudaMistral5Backend {
                     ptr_at(&self.scratch.streams, stream, last_stream_off),
                     ptr_at(&self.scratch.mixer_out, stream, 0),
                     ptr_at(&self.scratch.ffn_out, stream, 0),
-                    ptr_at(&self.weights.final_norm_w, stream, 0),
+                    ptr_at(&self.weights.inner.final_norm_w, stream, 0),
                     ptr_at(&self.scratch.normed1, stream, 0),
-                    ptr_at(&self.weights.final_norm_w, stream, 0),
+                    ptr_at(&self.weights.inner.final_norm_w, stream, 0),
                     ptr_at(&self.scratch.normed2, stream, 0),
                     1,
                     dim,
@@ -1762,14 +1549,14 @@ impl CudaMistral5Backend {
                     max_forget,
                     [0.0; 4],
                     [0.0; 4],
-                    self.weights.final_read_logit,
+                    self.weights.inner.final_read_logit,
                     [0.0; 4],
                 )?;
                 dispatch_linear_wm_f32(
                     stream,
                     k,
                     ptr_at(&self.scratch.normed1, stream, 0),
-                    &self.weights.lm_head,
+                    &self.weights.inner.lm_head,
                     ptr_at(&self.scratch.logits, stream, 0),
                     1,
                     vocab_u32,
@@ -1789,9 +1576,9 @@ impl CudaMistral5Backend {
                     ptr_at(&self.scratch.streams, stream, 0),
                     ptr_at(&self.scratch.mixer_out, stream, 0),
                     ptr_at(&self.scratch.ffn_out, stream, 0),
-                    ptr_at(&self.weights.final_norm_w, stream, 0),
+                    ptr_at(&self.weights.inner.final_norm_w, stream, 0),
                     ptr_at(&self.scratch.target_h, stream, 0),
-                    ptr_at(&self.weights.final_norm_w, stream, 0),
+                    ptr_at(&self.weights.inner.final_norm_w, stream, 0),
                     ptr_at(&self.scratch.normed2, stream, 0),
                     m,
                     dim,
@@ -1801,7 +1588,7 @@ impl CudaMistral5Backend {
                     max_forget,
                     [0.0; 4],
                     [0.0; 4],
-                    self.weights.final_read_logit,
+                    self.weights.inner.final_read_logit,
                     [0.0; 4],
                 )?;
                 match logits_mode {
@@ -1811,7 +1598,7 @@ impl CudaMistral5Backend {
                             stream,
                             k,
                             ptr_at(&self.scratch.target_h, stream, last_h_off),
-                            &self.weights.lm_head,
+                            &self.weights.inner.lm_head,
                             ptr_at(&self.scratch.logits, stream, 0),
                             1,
                             vocab_u32,
@@ -1827,7 +1614,7 @@ impl CudaMistral5Backend {
                             stream,
                             k,
                             ptr_at(&self.scratch.target_h, stream, 0),
-                            &self.weights.lm_head,
+                            &self.weights.inner.lm_head,
                             ptr_at(&self.scratch.logits, stream, 0),
                             m,
                             vocab_u32,
@@ -1865,6 +1652,7 @@ impl CudaMistral5Backend {
         }
         let mtp_w = self
             .weights
+            .inner
             .mtp
             .as_ref()
             .context("MTP weights not loaded")?;
@@ -1878,7 +1666,7 @@ impl CudaMistral5Backend {
             start_pos as u32,
             ptr_at(&self.scratch.target_h, stream, 0),
             compute_last_logits,
-            ptr_at(&mtp_st.draft_logits, stream, 0),
+            ptr_at(&mtp_st.scratch.draft_logits, stream, 0),
         )?;
         let mtp_st = self.mtp_state.as_mut().expect("checked above");
         mtp_st.pos = start_pos + t_len;
@@ -1897,6 +1685,7 @@ impl CudaMistral5Backend {
         let stream = self.gpu.stream();
         let mtp_w = self
             .weights
+            .inner
             .mtp
             .as_ref()
             .context("MTP weights not loaded")?;
@@ -1908,9 +1697,9 @@ impl CudaMistral5Backend {
             mtp_st,
             1,
             mtp_pos as u32,
-            ptr_at(&mtp_st.h_in_buf, stream, 0),
+            ptr_at(&mtp_st.scratch.h_in_buf, stream, 0),
             true,
-            ptr_at(&mtp_st.draft_logits, stream, logits_off),
+            ptr_at(&mtp_st.scratch.draft_logits, stream, logits_off),
         )
     }
 
@@ -1961,7 +1750,7 @@ impl CudaMistral5Backend {
     )]
     fn encode_mtp_forward(
         &self,
-        stream: &CudaStream,
+        stream: &std::sync::Arc<CudaStream>,
         mtp_w: &Mistral5MtpWeights,
         mtp_st: &Mistral5MtpState,
         m: u32,
@@ -1973,10 +1762,8 @@ impl CudaMistral5Backend {
         let k = &self.kernels;
         let dim = self.config.dim as u32;
         let eps = self.config.norm_eps;
-        let clamp_scale = self.config.squared_relu_tanh_clamp_scale;
-        let inv_clamp_scale = 1.0f32 / clamp_scale;
 
-        // 1. [norm_e(embed(tok)) || norm_h(h_in)] -> mtp_st.concat_buf [m, 2*dim]
+        // 1. [norm_e(embed(tok)) || norm_h(h_in)] -> mtp_st.scratch.concat_buf [m, 2*dim]
         let embed_norm_ref = mtp_w.norm_e_w.as_ref().unwrap_or(&mtp_w.final_norm_w);
         let hidden_norm_ref = mtp_w.norm_h_w.as_ref().unwrap_or(&mtp_w.final_norm_w);
         {
@@ -1986,7 +1773,7 @@ impl CudaMistral5Backend {
                 .u64(h_in_ptr)
                 .u64(ptr_at(embed_norm_ref, stream, 0))
                 .u64(ptr_at(hidden_norm_ref, stream, 0))
-                .u64(ptr_at(&mtp_st.concat_buf, stream, 0))
+                .u64(ptr_at(&mtp_st.scratch.concat_buf, stream, 0))
                 .u32(m)
                 .u32(dim)
                 .u32(u32::from(mtp_w.apply_norms))
@@ -2001,13 +1788,13 @@ impl CudaMistral5Backend {
             }
         }
 
-        // 2. Project [2*dim -> dim] into mtp_st.residual_buf
+        // 2. Project [2*dim -> dim] into mtp_st.scratch.residual_buf
         dispatch_linear_wm(
             stream,
             k,
-            ptr_at(&mtp_st.concat_buf, stream, 0),
+            ptr_at(&mtp_st.scratch.concat_buf, stream, 0),
             &mtp_w.linear,
-            ptr_at(&mtp_st.residual_buf, stream, 0),
+            ptr_at(&mtp_st.scratch.residual_buf, stream, 0),
             m,
             dim,
             2 * dim,
@@ -2020,7 +1807,7 @@ impl CudaMistral5Backend {
         // 3. Attention pre-norm (and shortcut MoE pre-norm BEFORE attention mutates residual).
         {
             let mut args = KernelArgs::default();
-            args.u64(ptr_at(&mtp_st.residual_buf, stream, 0))
+            args.u64(ptr_at(&mtp_st.scratch.residual_buf, stream, 0))
                 .u64(ptr_at(&mtp_w.attn_norm_w, stream, 0))
                 .u64(ptr_at(&self.scratch.normed1, stream, 0))
                 .u32(m)
@@ -2035,7 +1822,7 @@ impl CudaMistral5Backend {
             && let Some(moe) = mtp_w.moe.as_ref()
         {
             let mut args = KernelArgs::default();
-            args.u64(ptr_at(&mtp_st.residual_buf, stream, 0))
+            args.u64(ptr_at(&mtp_st.scratch.residual_buf, stream, 0))
                 .u64(ptr_at(&moe.shortcut_norm_w, stream, 0))
                 .u64(ptr_at(&self.scratch.normed2, stream, 0))
                 .u32(m)
@@ -2048,162 +1835,19 @@ impl CudaMistral5Backend {
         }
 
         // 4. DSA Sparse MQA + Lightning Indexer using MTP's dedicated KV/indexer cache.
-        {
-            let dsa_w = &mtp_w.dsa;
-            let dsa_cfg = &mtp_w.dsa_cfg;
-            let st = &mtp_st.dsa;
-            let n_heads = self.config.n_heads as u32;
-            let head_dim = self.config.head_dim as u32;
-            let q_size = n_heads * head_dim;
-            let qkv_stride = q_size + 2 * head_dim;
-            let topk = dsa_cfg.topk as u32;
-            let idx_heads = dsa_cfg.n_heads as u32;
-            let idx_dim = dsa_cfg.head_dim as u32;
-            let kw_stride = idx_dim + idx_heads;
-
-            dispatch_linear_wm(
-                stream,
-                k,
-                ptr_at(&self.scratch.normed1, stream, 0),
-                &dsa_w.wqkv,
-                ptr_at(&self.scratch.qkv_buf, stream, 0),
-                m,
-                qkv_stride,
-                dim,
-                dim,
-                qkv_stride,
-                0,
-                0,
-            )?;
-            launch_dsa_kv_append(
-                stream,
-                k,
-                &self.scratch.qkv_buf,
-                &st.kv,
-                m,
-                start_pos,
-                head_dim,
-                qkv_stride,
-                q_size,
-                q_size + head_dim,
-            )?;
-            if let (Some(idx_w), Some(idx_k_cache)) =
-                (dsa_w.indexer.as_ref(), st.idx_k_cache.as_ref())
-            {
-                dispatch_linear_bf16(
-                    stream,
-                    k,
-                    ptr_at(&self.scratch.normed1, stream, 0),
-                    ptr_at(&idx_w.wk_weights_proj, stream, 0),
-                    ptr_at(&self.scratch.idx_kw, stream, 0),
-                    m,
-                    kw_stride,
-                    dim,
-                    dim,
-                    kw_stride,
-                    0,
-                    0,
-                )?;
-                launch_dsa_indexer_append(
-                    stream,
-                    k,
-                    &self.scratch.idx_kw,
-                    &idx_w.k_norm_w,
-                    &idx_w.k_norm_b,
-                    idx_k_cache,
-                    m,
-                    start_pos,
-                    idx_dim,
-                    kw_stride,
-                    dsa_cfg.norm_eps,
-                )?;
-                if (start_pos + m) as usize > dsa_cfg.topk {
-                    {
-                        let mut args = KernelArgs::default();
-                        args.u64(ptr_at(&self.scratch.normed1, stream, 0))
-                            .u64(ptr_at(&idx_w.q_input_norm_w, stream, 0))
-                            .u64(ptr_at(&idx_w.q_input_norm_b, stream, 0))
-                            .u64(ptr_at(&self.scratch.idx_q_norm, stream, 0))
-                            .u32(m)
-                            .u32(dim)
-                            .f32(dsa_cfg.norm_eps);
-                        // SAFETY: arguments match `ml5_layernorm_bf16` ABI.
-                        unsafe {
-                            args.launch(stream, &k.layernorm_bf16, cfg((m, 1, 1), (256, 1, 1)))?;
-                        }
-                    }
-                    dispatch_linear_wm(
-                        stream,
-                        k,
-                        ptr_at(&self.scratch.idx_q_norm, stream, 0),
-                        &idx_w.wq_b,
-                        ptr_at(&self.scratch.idx_q, stream, 0),
-                        m,
-                        idx_heads * idx_dim,
-                        dim,
-                        dim,
-                        idx_heads * idx_dim,
-                        0,
-                        0,
-                    )?;
-                    launch_dsa_indexer_scores_and_topk(
-                        stream,
-                        k,
-                        &self.scratch.idx_q,
-                        &self.scratch.idx_kw,
-                        idx_k_cache,
-                        &self.scratch.idx_scores,
-                        &self.scratch.topk_indices,
-                        m,
-                        start_pos,
-                        idx_heads,
-                        idx_dim,
-                        kw_stride,
-                        topk,
-                        self.capacity as u32,
-                    )?;
-                }
-            }
-            {
-                #[expect(clippy::cast_precision_loss, reason = "head_dim=256")]
-                let attn_scale = (head_dim as f32).sqrt().recip();
-                launch_dsa_mqa_attention(
-                    stream,
-                    k,
-                    &self.scratch.qkv_buf,
-                    &st.kv,
-                    self.scratch.kv_stage.as_ref(),
-                    &self.scratch.topk_indices,
-                    &self.scratch.mixer_tmp,
-                    m,
-                    start_pos,
-                    n_heads,
-                    head_dim,
-                    qkv_stride,
-                    topk,
-                    attn_scale,
-                )?;
-            }
-            dispatch_linear_wm(
-                stream,
-                k,
-                ptr_at(&self.scratch.mixer_tmp, stream, 0),
-                &dsa_w.o_proj,
-                ptr_at(&self.scratch.mixer_out, stream, 0),
-                m,
-                dim,
-                q_size,
-                q_size,
-                dim,
-                0,
-                0,
-            )?;
-        }
+        self.encode_dsa_layer(
+            stream,
+            &mtp_w.dsa,
+            &mtp_w.dsa_cfg,
+            &mtp_st.dsa,
+            m,
+            start_pos,
+        )?;
 
         // 5. residual += attn_out; normed1 = RMSNorm(residual, ffn_norm_w)
         {
             let mut args = KernelArgs::default();
-            args.u64(ptr_at(&mtp_st.residual_buf, stream, 0))
+            args.u64(ptr_at(&mtp_st.scratch.residual_buf, stream, 0))
                 .u64(ptr_at(&self.scratch.mixer_out, stream, 0))
                 .u64(ptr_at(&self.scratch.ffn_out, stream, 0))
                 .u64(ptr_at(&mtp_w.ffn_norm_w, stream, 0))
@@ -2218,160 +1862,31 @@ impl CudaMistral5Backend {
             }
         }
 
-        // 6. MoE or Dense FFN, then residual += ffn_out & final mtp_norm -> mtp_st.h_out_buf.
+        // 6. MoE or Dense FFN, then residual += ffn_out & final mtp_norm -> mtp_st.scratch.h_out_buf.
         if let Some(moe) = mtp_w.moe.as_ref() {
-            let mc = self.config.moe.as_ref().expect("moe config");
-            let num_experts = mc.num_experts as u32;
-            let topk = mc.num_experts_per_tok as u32;
-            let latent_dim = mc.expert_latent_dim as u32;
-            let expert_hidden = mc.expert_hidden_dim as u32;
-            let shared_hidden = (mc.expert_hidden_dim * mc.num_shared_experts) as u32;
-
             let routed_in = if mtp_w.has_shortcut {
                 ptr_at(&self.scratch.normed2, stream, 0)
             } else {
                 ptr_at(&self.scratch.normed1, stream, 0)
             };
-            dispatch_linear_bf16_f32(
+            encode_moe_ffn(
                 stream,
                 k,
-                routed_in,
-                ptr_at(&moe.gate, stream, 0),
-                ptr_at(&self.scratch.router_logits, stream, 0),
-                m,
-                num_experts,
-                dim,
-                dim,
-                num_experts,
-                0,
-                0,
-            )?;
-            {
-                let mut args = KernelArgs::default();
-                args.u64(ptr_at(&self.scratch.router_logits, stream, 0))
-                    .u64(ptr_at(&moe.router_biases, stream, 0))
-                    .u64(ptr_at(&self.scratch.moe_topk_ids, stream, 0))
-                    .u64(ptr_at(&self.scratch.moe_topk_weights, stream, 0))
-                    .u32(m)
-                    .u32(num_experts)
-                    .u32(topk)
-                    .u32(u32::from(mc.router_bias_space == "logit"))
-                    .f32(mc.routed_scale);
-                // SAFETY: arguments match `ml5_moe_sigmoid_bias_topk` ABI.
-                unsafe {
-                    args.launch(
-                        stream,
-                        &k.moe_sigmoid_bias_topk,
-                        cfg((m, 1, 1), (128, 1, 1)),
-                    )?;
-                }
-            }
-            dispatch_linear_wm(
-                stream,
-                k,
-                routed_in,
-                &moe.down_proj,
-                ptr_at(&self.scratch.moe_latent_in, stream, 0),
-                m,
-                latent_dim,
-                dim,
-                dim,
-                latent_dim,
-                0,
-                0,
-            )?;
-            launch_moe_experts(
-                stream,
-                k,
-                &self.weights.absvq_cbs,
-                moe,
+                &self.weights.inner.absvq_cbs,
+                &self.config,
                 &self.scratch,
+                moe,
+                routed_in,
                 m,
-                topk,
-                latent_dim,
-                expert_hidden,
-                clamp_scale,
-                inv_clamp_scale,
                 None,
             )?;
             {
                 let mut args = KernelArgs::default();
-                args.u64(ptr_at(&self.scratch.moe_latent_out, stream, 0))
-                    .u64(ptr_at(&moe.latent_norm_w, stream, 0))
-                    .u64(ptr_at(&self.scratch.moe_latent_in, stream, 0))
-                    .u32(m)
-                    .u32(latent_dim)
-                    .f32(eps);
-                // SAFETY: arguments match `ml5_rmsnorm_bf16` ABI.
-                unsafe {
-                    args.launch(stream, &k.rmsnorm_bf16, cfg((m, 1, 1), (256, 1, 1)))?;
-                }
-            }
-            dispatch_linear_wm(
-                stream,
-                k,
-                ptr_at(&self.scratch.moe_latent_in, stream, 0),
-                &moe.up_proj,
-                ptr_at(&self.scratch.moe_routed_out, stream, 0),
-                m,
-                dim,
-                latent_dim,
-                latent_dim,
-                dim,
-                0,
-                0,
-            )?;
-            dispatch_linear_wm(
-                stream,
-                k,
-                ptr_at(&self.scratch.normed1, stream, 0),
-                &moe.shared_w1,
-                ptr_at(&self.scratch.ffn_hidden, stream, 0),
-                m,
-                shared_hidden,
-                dim,
-                dim,
-                shared_hidden,
-                0,
-                0,
-            )?;
-            {
-                let n_el = m * shared_hidden;
-                let mut args = KernelArgs::default();
-                args.u64(ptr_at(&self.scratch.ffn_hidden, stream, 0))
-                    .u32(n_el)
-                    .f32(clamp_scale)
-                    .f32(inv_clamp_scale);
-                // SAFETY: arguments match `ml5_clamped_relu2_inplace` ABI.
-                unsafe {
-                    args.launch(
-                        stream,
-                        &k.clamped_relu2_inplace,
-                        cfg((n_el.div_ceil(256), 1, 1), (256, 1, 1)),
-                    )?;
-                }
-            }
-            dispatch_linear_wm(
-                stream,
-                k,
-                ptr_at(&self.scratch.ffn_hidden, stream, 0),
-                &moe.shared_w2,
-                ptr_at(&self.scratch.ffn_out, stream, 0),
-                m,
-                dim,
-                shared_hidden,
-                shared_hidden,
-                dim,
-                0,
-                0,
-            )?;
-            {
-                let mut args = KernelArgs::default();
-                args.u64(ptr_at(&mtp_st.residual_buf, stream, 0))
+                args.u64(ptr_at(&mtp_st.scratch.residual_buf, stream, 0))
                     .u64(ptr_at(&self.scratch.moe_routed_out, stream, 0))
                     .u64(ptr_at(&self.scratch.ffn_out, stream, 0))
                     .u64(ptr_at(&mtp_w.final_norm_w, stream, 0))
-                    .u64(ptr_at(&mtp_st.h_out_buf, stream, 0))
+                    .u64(ptr_at(&mtp_st.scratch.h_out_buf, stream, 0))
                     .u32(m)
                     .u32(dim)
                     .u32(1)
@@ -2382,58 +1897,14 @@ impl CudaMistral5Backend {
                 }
             }
         } else if let Some(dense) = mtp_w.dense.as_ref() {
-            let inter = self.config.hidden_dim as u32;
-            dispatch_linear_wm(
-                stream,
-                k,
-                ptr_at(&self.scratch.normed1, stream, 0),
-                &dense.w1,
-                ptr_at(&self.scratch.ffn_hidden, stream, 0),
-                m,
-                inter,
-                dim,
-                dim,
-                inter,
-                0,
-                0,
-            )?;
-            {
-                let n_el = m * inter;
-                let mut args = KernelArgs::default();
-                args.u64(ptr_at(&self.scratch.ffn_hidden, stream, 0))
-                    .u32(n_el)
-                    .f32(clamp_scale)
-                    .f32(inv_clamp_scale);
-                // SAFETY: arguments match `ml5_clamped_relu2_inplace` ABI.
-                unsafe {
-                    args.launch(
-                        stream,
-                        &k.clamped_relu2_inplace,
-                        cfg((n_el.div_ceil(256), 1, 1), (256, 1, 1)),
-                    )?;
-                }
-            }
-            dispatch_linear_wm(
-                stream,
-                k,
-                ptr_at(&self.scratch.ffn_hidden, stream, 0),
-                &dense.w2,
-                ptr_at(&self.scratch.ffn_out, stream, 0),
-                m,
-                dim,
-                inter,
-                inter,
-                dim,
-                0,
-                0,
-            )?;
+            self.encode_dense_ffn(stream, dense, m)?;
             {
                 let mut args = KernelArgs::default();
-                args.u64(ptr_at(&mtp_st.residual_buf, stream, 0))
+                args.u64(ptr_at(&mtp_st.scratch.residual_buf, stream, 0))
                     .u64(ptr_at(&self.scratch.ffn_out, stream, 0))
                     .u64(ptr_at(&self.scratch.ffn_out, stream, 0))
                     .u64(ptr_at(&mtp_w.final_norm_w, stream, 0))
-                    .u64(ptr_at(&mtp_st.h_out_buf, stream, 0))
+                    .u64(ptr_at(&mtp_st.scratch.h_out_buf, stream, 0))
                     .u32(m)
                     .u32(dim)
                     .u32(0)
@@ -2445,15 +1916,15 @@ impl CudaMistral5Backend {
             }
         }
 
-        // 7. Shared LM head on the last token of `mtp_st.h_out_buf` -> `logits_dst_ptr`.
+        // 7. Shared LM head on the last token of `mtp_st.scratch.h_out_buf` -> `logits_dst_ptr`.
         if compute_last_logits {
             let last_off = u64::from(m - 1) * u64::from(dim) * 2;
             let vocab_u32 = self.config.vocab_size as u32;
             dispatch_linear_wm_f32(
                 stream,
                 k,
-                ptr_at(&mtp_st.h_out_buf, stream, last_off),
-                &self.weights.lm_head,
+                ptr_at(&mtp_st.scratch.h_out_buf, stream, last_off),
+                &self.weights.inner.lm_head,
                 logits_dst_ptr,
                 1,
                 vocab_u32,
@@ -2466,6 +1937,183 @@ impl CudaMistral5Backend {
         }
         Ok(())
     }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    clippy::cast_possible_truncation,
+    reason = "shared CUDA MoE routed + shared expert FFN dispatch for decoder blocks and MTP"
+)]
+fn encode_moe_ffn(
+    stream: &std::sync::Arc<CudaStream>,
+    k: &Mistral5Kernels,
+    cbs: &AbsVqCodebooks,
+    config: &Mistral5Config,
+    scratch: &ScratchBuffers,
+    moe: &MoeFfnWeights,
+    routed_in_ptr: u64,
+    m: u32,
+    calib_block: Option<(
+        usize,
+        Option<&mut CudaLatentCovCollector>,
+        Option<&mut W2ActCollector>,
+    )>,
+) -> Result<()> {
+    let mc = config.moe.as_ref().expect("moe config");
+    let dim = config.dim as u32;
+    let eps = config.norm_eps;
+    let clamp_scale = config.squared_relu_tanh_clamp_scale;
+    let inv_clamp_scale = 1.0f32 / clamp_scale;
+    let num_experts = mc.num_experts as u32;
+    let topk = mc.num_experts_per_tok as u32;
+    let latent_dim = mc.expert_latent_dim as u32;
+    let expert_hidden = mc.expert_hidden_dim as u32;
+    let shared_hidden = (mc.expert_hidden_dim * mc.num_shared_experts) as u32;
+    let (b_idx, lat_calib, w2_calib) = match calib_block {
+        Some((blk, lat, w2)) => (Some(blk), lat, w2),
+        None => (None, None, None),
+    };
+
+    // Routed Latent MoE branch.
+    dispatch_linear_bf16_f32(
+        stream,
+        k,
+        routed_in_ptr,
+        ptr_at(&moe.gate, stream, 0),
+        ptr_at(&scratch.router_logits, stream, 0),
+        m,
+        num_experts,
+        dim,
+        dim,
+        num_experts,
+        0,
+        0,
+    )?;
+    {
+        let mut args = KernelArgs::default();
+        args.u64(ptr_at(&scratch.router_logits, stream, 0))
+            .u64(ptr_at(&moe.router_biases, stream, 0))
+            .u64(ptr_at(&scratch.moe_topk_ids, stream, 0))
+            .u64(ptr_at(&scratch.moe_topk_weights, stream, 0))
+            .u32(m)
+            .u32(num_experts)
+            .u32(topk)
+            .u32(u32::from(mc.router_bias_space == "logit"))
+            .f32(mc.routed_scale);
+        // SAFETY: arguments match `ml5_moe_sigmoid_bias_topk` ABI.
+        unsafe {
+            args.launch(
+                stream,
+                &k.moe_sigmoid_bias_topk,
+                cfg((m, 1, 1), (128, 1, 1)),
+            )?;
+        }
+    }
+    dispatch_linear_wm(
+        stream,
+        k,
+        routed_in_ptr,
+        &moe.down_proj,
+        ptr_at(&scratch.moe_latent_in, stream, 0),
+        m,
+        latent_dim,
+        dim,
+        dim,
+        latent_dim,
+        0,
+        0,
+    )?;
+    if let (Some(b_idx), Some(lat_col)) = (b_idx, lat_calib) {
+        lat_col.record(stream, scratch, b_idx, m as usize)?;
+    }
+    launch_moe_experts(
+        stream,
+        k,
+        cbs,
+        moe,
+        scratch,
+        m,
+        topk,
+        latent_dim,
+        expert_hidden,
+        clamp_scale,
+        inv_clamp_scale,
+        w2_calib.zip(b_idx).map(|(c, b)| (c, stream, b)),
+    )?;
+    {
+        let mut args = KernelArgs::default();
+        args.u64(ptr_at(&scratch.moe_latent_out, stream, 0))
+            .u64(ptr_at(&moe.latent_norm_w, stream, 0))
+            .u64(ptr_at(&scratch.moe_latent_in, stream, 0))
+            .u32(m)
+            .u32(latent_dim)
+            .f32(eps);
+        // SAFETY: arguments match `ml5_rmsnorm_bf16` ABI.
+        unsafe {
+            args.launch(stream, &k.rmsnorm_bf16, cfg((m, 1, 1), (256, 1, 1)))?;
+        }
+    }
+    dispatch_linear_wm(
+        stream,
+        k,
+        ptr_at(&scratch.moe_latent_in, stream, 0),
+        &moe.up_proj,
+        ptr_at(&scratch.moe_routed_out, stream, 0),
+        m,
+        dim,
+        latent_dim,
+        latent_dim,
+        dim,
+        0,
+        0,
+    )?;
+
+    // Shared Expert branch (reads post-mixer `normed1`).
+    dispatch_linear_wm(
+        stream,
+        k,
+        ptr_at(&scratch.normed1, stream, 0),
+        &moe.shared_w1,
+        ptr_at(&scratch.ffn_hidden, stream, 0),
+        m,
+        shared_hidden,
+        dim,
+        dim,
+        shared_hidden,
+        0,
+        0,
+    )?;
+    {
+        let n_el = m * shared_hidden;
+        let mut args = KernelArgs::default();
+        args.u64(ptr_at(&scratch.ffn_hidden, stream, 0))
+            .u32(n_el)
+            .f32(clamp_scale)
+            .f32(inv_clamp_scale);
+        // SAFETY: arguments match `ml5_clamped_relu2_inplace` ABI.
+        unsafe {
+            args.launch(
+                stream,
+                &k.clamped_relu2_inplace,
+                cfg((n_el.div_ceil(256), 1, 1), (256, 1, 1)),
+            )?;
+        }
+    }
+    dispatch_linear_wm(
+        stream,
+        k,
+        ptr_at(&scratch.ffn_hidden, stream, 0),
+        &moe.shared_w2,
+        ptr_at(&scratch.ffn_out, stream, 0),
+        m,
+        dim,
+        shared_hidden,
+        shared_hidden,
+        dim,
+        0,
+        0,
+    )
 }
 
 pub use crate::host_sampling::sample_logits_sparse as sample_logits;
@@ -3236,7 +2884,10 @@ mod tests {
     };
     use std::sync::Arc;
 
-    use crate::absvq::{quantize_bf16_slices_to_int8_host, quantize_mxfp4_slab};
+    use crate::{
+        absvq::{quantize_bf16_slices_to_int8_host, quantize_mxfp4_slab},
+        mistral5_loader::LoadedMistral5Weights,
+    };
     use half::bf16;
 
     fn det_bf16_bytes(len: usize, seed: u64, scale: f32) -> Vec<u8> {
@@ -3508,21 +3159,24 @@ mod tests {
         let absvq_cbs = weights::upload_absvq_codebooks(stream)?;
         let embed_raw = det_bf16_bytes(vocab_size * dim, 1, 0.2);
         let embed_tokens = if host_embed {
-            EmbedStorage::Host(embed_raw)
+            EmbedLoaded::Host(embed_raw)
         } else {
-            EmbedStorage::Gpu(upload_bytes(stream, &embed_raw)?)
+            EmbedLoaded::Device(upload_bytes(stream, &embed_raw)?)
         };
         let weights = Mistral5CudaWeights {
-            embed_tokens,
-            final_read_logit: [0.2, 0.3, 0.5, 0.0],
-            final_norm_w: upload_bytes(stream, &det_bf16_bytes(dim, 2, 1.0))?,
-            lm_head: det_wm(stream, vocab_size, dim, 3, 0.2, precision)?,
-            blocks: vec![blk0, blk1],
-            mtp: Some(Box::new(mtp)),
-            absvq_cbs,
-            moe_precision,
-            total_bytes: 0,
-            precision,
+            inner: LoadedMistral5Weights {
+                embed_tokens,
+                final_read_logit: [0.2, 0.3, 0.5, 0.0],
+                final_norm_w: upload_bytes(stream, &det_bf16_bytes(dim, 2, 1.0))?,
+                lm_head: det_wm(stream, vocab_size, dim, 3, 0.2, precision)?,
+                blocks: vec![blk0, blk1],
+                mtp: Some(Box::new(mtp)),
+                absvq_cbs,
+                moe_precision,
+                total_bytes: 0,
+                precision,
+                recipe_tag: String::new(),
+            },
         };
 
         let profile = ModelKernelProfile::Mistral5(Mistral5Profile::default());

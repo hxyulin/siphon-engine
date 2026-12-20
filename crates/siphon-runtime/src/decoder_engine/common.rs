@@ -11,10 +11,14 @@ use siphon::{
 use siphon_kernels::CanonicalKvPrecision;
 
 use crate::{
+    kv_pool::SwaPrefixSnapshot,
     linear_weights::{
-        DeviceBuffer, GenericLayerWeights, LayerKvCache, LinearQuantFormat, LinearWeight,
+        DeviceBuffer, GenericFfnWeights, GenericLayerWeights, LayerKvCache, LinearQuantFormat,
+        LinearWeight,
     },
-    weight_loader::{DeviceAllocator, ShardIndex},
+    weight_loader::{
+        DeviceAllocator, ShardIndex, load_bf16_vec, load_target_layer_weights, load_weight_matrix,
+    },
 };
 
 /// Flattened per-layer GQA attention geometry extracted from [`MixerSpec::GqaAttn`].
@@ -297,8 +301,15 @@ pub(super) fn open_decoder_checkpoint(
     Ok((index, scheme))
 }
 
+/// Core target decoder weights shared across all backends (`layers`, `final_norm`, `lm_head`).
+pub(super) struct LoadedDecoderWeights<B> {
+    pub layers: Vec<GenericLayerWeights<B>>,
+    pub final_norm: B,
+    pub lm_head: LinearWeight<B>,
+}
+
 /// Resolves the safetensors base name for `lm_head`, falling back to tied embeddings when enabled.
-pub(super) fn resolve_lm_head_base(
+fn resolve_lm_head_base(
     index: &ShardIndex,
     spec: &DecoderArchSpec,
     scheme: &WeightNameScheme,
@@ -310,6 +321,111 @@ pub(super) fn resolve_lm_head_base(
         Ok(scheme.embed_name())
     } else {
         bail!("missing `{lm_head}.weight` and `tie_word_embeddings` is false");
+    }
+}
+
+/// Loads all target decoder layers, `final_norm`, and `lm_head` onto `alloc`.
+pub(super) fn load_decoder_core_weights<A: DeviceAllocator>(
+    index: &ShardIndex,
+    alloc: &A,
+    spec: &DecoderArchSpec,
+    scheme: &WeightNameScheme,
+) -> Result<LoadedDecoderWeights<A::Buf>> {
+    let h = spec.hidden;
+    let mut layers = Vec::with_capacity(spec.layers.len());
+    for l in 0..spec.layers.len() {
+        layers.push(load_target_layer_weights(index, alloc, spec, scheme, l)?);
+    }
+    let final_norm = load_bf16_vec(index, alloc, &scheme.final_norm_name(), h)?;
+    let lm_head_base = resolve_lm_head_base(index, spec, scheme)?;
+    let lm_head = load_weight_matrix(index, alloc, &lm_head_base, spec.vocab, h)?;
+    Ok(LoadedDecoderWeights {
+        layers,
+        final_norm,
+        lm_head,
+    })
+}
+
+/// Returns `true` when any layer requires separate `mlp_gate_buf` / `mlp_up_buf` scratch buffers
+/// (non-NVFP4 `DenseSwiGlu`, `DenseRelu2`, or `Moe` with a shared expert).
+#[must_use]
+pub(super) fn need_sep_mlp<B>(layers: &[GenericLayerWeights<B>]) -> bool {
+    layers.iter().any(|lw| match &lw.ffn {
+        Some(GenericFfnWeights::Dense(dw)) => !matches!(
+            (dw.gate.as_ref(), &dw.up),
+            (Some(LinearWeight::Nvfp4(_)), LinearWeight::Nvfp4(_))
+        ),
+        Some(GenericFfnWeights::Moe(mw)) => mw.shared_up.is_some(),
+        None => false,
+    })
+}
+
+/// Resolved per-backend activation and staging scratch byte sizes derived from
+/// [`DecoderDimSummary`] and `max_chunk`.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct DecoderScratchSizes {
+    pub logit_rows: usize,
+    pub hidden_bytes: usize,
+    pub q_bytes: usize,
+    pub kv_bytes: usize,
+    pub mlp_sep_bytes: usize,
+    pub mlp_act_bytes: usize,
+    pub mamba_proj_bytes: usize,
+    pub mamba_conv_bytes: usize,
+    pub mamba_din_bytes: usize,
+    pub moe_router_logits_bytes: usize,
+    pub moe_topk_bytes: usize,
+    pub moe_expert_hidden_bytes: usize,
+    pub moe_shared_bytes: usize,
+    pub logits_bf16_bytes: usize,
+    pub logits_f32_bytes: usize,
+}
+
+impl DecoderScratchSizes {
+    /// Computes activation scratch byte footprints for `spec` and `dims` at `max_chunk`,
+    /// clamping unused optional buffers to `min_buf_bytes` (`0` for host `Vec<u8>`, `16` for GPU
+    /// buffers that require non-zero allocation size).
+    #[must_use]
+    pub(super) fn from_dims(
+        spec: &DecoderArchSpec,
+        dims: &DecoderDimSummary,
+        max_chunk: usize,
+        need_sep_mlp: bool,
+        need_bf16_logits: bool,
+        min_buf_bytes: usize,
+    ) -> Self {
+        let h = spec.hidden;
+        let logit_rows = super::MAX_DECODER_LOGIT_ROWS.min(max_chunk);
+        Self {
+            logit_rows,
+            hidden_bytes: max_chunk * h * 2,
+            q_bytes: (max_chunk * dims.max_q_w * 2).max(min_buf_bytes),
+            kv_bytes: (max_chunk * dims.max_kv_w * 2).max(min_buf_bytes),
+            mlp_sep_bytes: if need_sep_mlp && dims.max_inter > 0 {
+                max_chunk * dims.max_inter * 2
+            } else {
+                min_buf_bytes
+            },
+            mlp_act_bytes: (max_chunk * dims.max_inter * 2).max(min_buf_bytes),
+            mamba_proj_bytes: (max_chunk * dims.max_mamba_in_proj * 2).max(min_buf_bytes),
+            mamba_conv_bytes: (max_chunk * dims.max_mamba_conv_dim * 2).max(min_buf_bytes),
+            mamba_din_bytes: (max_chunk * dims.max_mamba_d_inner * 2).max(min_buf_bytes),
+            moe_router_logits_bytes: (max_chunk * dims.max_moe_experts * 4).max(min_buf_bytes),
+            moe_topk_bytes: (max_chunk * dims.max_moe_topk * 4).max(min_buf_bytes),
+            moe_expert_hidden_bytes: (max_chunk * dims.max_moe_topk * dims.max_moe_inter * 2)
+                .max(min_buf_bytes),
+            moe_shared_bytes: if dims.max_shared_inter > 0 {
+                max_chunk * h * 2
+            } else {
+                min_buf_bytes
+            },
+            logits_bf16_bytes: if need_bf16_logits {
+                logit_rows * spec.vocab * 2
+            } else {
+                min_buf_bytes
+            },
+            logits_f32_bytes: logit_rows * spec.vocab * 4,
+        }
     }
 }
 
@@ -450,4 +566,123 @@ pub(super) fn resolve_prefill_chunk(
     env_val
         .and_then(|s| s.parse::<usize>().ok())
         .map_or(default_chunk, |c| c.clamp(min_chunk, 4096))
+}
+
+/// Returns `(num_swa_layers, swa_slot_bytes)` for `LayerKvCache` SWA prefix snapshots.
+#[must_use]
+pub(super) fn swa_snapshot_layout<B>(
+    kv_caches: &[LayerKvCache<B>],
+    swa_slot_bytes: usize,
+) -> (usize, usize) {
+    let swa_layers = kv_caches
+        .iter()
+        .filter(|c| matches!(c, LayerKvCache::SwaBf16 { .. }))
+        .count();
+    (swa_layers, swa_slot_bytes)
+}
+
+/// Returns per-Mamba-2-layer `(conv_slot_bytes, ssm_slot_bytes)` for `LayerKvCache` prefix snapshots.
+#[must_use]
+pub(super) fn mamba_snapshot_layout<B>(kv_caches: &[LayerKvCache<B>]) -> Vec<(usize, usize)> {
+    kv_caches
+        .iter()
+        .filter_map(|c| match c {
+            LayerKvCache::Mamba2State {
+                conv_slot_bytes,
+                ssm_slot_bytes,
+                ..
+            } => Some((*conv_slot_bytes, *ssm_slot_bytes)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Copies `slot`'s SWA and Mamba-2 KV/recurrent state slices from `kv_caches` into `snap`.
+pub(super) fn copy_layer_kv_snapshot_to_host<B, E, F>(
+    kv_caches: &[LayerKvCache<B>],
+    swa_slot_bytes: usize,
+    slot: usize,
+    snap: &mut SwaPrefixSnapshot,
+    mut copy_from_dev: F,
+) -> std::result::Result<(), E>
+where
+    F: FnMut(&B, usize, usize, &mut [u8]) -> std::result::Result<(), E>,
+{
+    let swa_off = slot * swa_slot_bytes;
+    let swa_end = swa_off + swa_slot_bytes;
+    let mut swa_idx = 0usize;
+    let mut mamba_idx = 0usize;
+    for cache in kv_caches {
+        match cache {
+            LayerKvCache::SwaBf16 { k, v } => {
+                copy_from_dev(k, swa_off, swa_end, &mut snap.swa_k[swa_idx])?;
+                copy_from_dev(v, swa_off, swa_end, &mut snap.swa_v[swa_idx])?;
+                swa_idx += 1;
+            }
+            LayerKvCache::Mamba2State {
+                conv,
+                ssm,
+                conv_slot_bytes,
+                ssm_slot_bytes,
+            } => {
+                let cs = slot * *conv_slot_bytes;
+                let ss = slot * *ssm_slot_bytes;
+                copy_from_dev(
+                    conv,
+                    cs,
+                    cs + *conv_slot_bytes,
+                    &mut snap.mamba_conv[mamba_idx],
+                )?;
+                copy_from_dev(
+                    ssm,
+                    ss,
+                    ss + *ssm_slot_bytes,
+                    &mut snap.mamba_ssm[mamba_idx],
+                )?;
+                mamba_idx += 1;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Restores `slot`'s SWA and Mamba-2 KV/recurrent state slices from `snap` into `kv_caches`.
+pub(super) fn restore_layer_kv_snapshot_from_host<B, E, F>(
+    kv_caches: &mut [LayerKvCache<B>],
+    swa_slot_bytes: usize,
+    slot: usize,
+    snap: &SwaPrefixSnapshot,
+    mut copy_to_dev: F,
+) -> std::result::Result<(), E>
+where
+    F: FnMut(&[u8], &mut B, usize, usize) -> std::result::Result<(), E>,
+{
+    let swa_off = slot * swa_slot_bytes;
+    let swa_end = swa_off + swa_slot_bytes;
+    let mut swa_idx = 0usize;
+    let mut mamba_idx = 0usize;
+    for cache in kv_caches {
+        match cache {
+            LayerKvCache::SwaBf16 { k, v } => {
+                copy_to_dev(&snap.swa_k[swa_idx], k, swa_off, swa_end)?;
+                copy_to_dev(&snap.swa_v[swa_idx], v, swa_off, swa_end)?;
+                swa_idx += 1;
+            }
+            LayerKvCache::Mamba2State {
+                conv,
+                ssm,
+                conv_slot_bytes,
+                ssm_slot_bytes,
+            } => {
+                let cs = slot * *conv_slot_bytes;
+                let ss = slot * *ssm_slot_bytes;
+                copy_to_dev(&snap.mamba_conv[mamba_idx], conv, cs, cs + *conv_slot_bytes)?;
+                copy_to_dev(&snap.mamba_ssm[mamba_idx], ssm, ss, ss + *ssm_slot_bytes)?;
+                mamba_idx += 1;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }

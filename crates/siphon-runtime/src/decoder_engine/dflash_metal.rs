@@ -7,11 +7,12 @@ use siphon::{DecoderArchSpec, MuseGlimmerDflashConfig, NormSpec, SamplingParams}
 
 use crate::{
     dflash2_generic::{
-        Dflash2DraftStep, Dflash2Spec, Dflash2VerifyOutcome, verify_dflash2_stochastic,
-        walk_dflash2_selector_lattice,
+        Dflash2DraftStep, Dflash2Spec, Dflash2VerifyOutcome, build_dflash2_mask_block,
+        dflash2_spec_from_config, dflash2_tap_index, resolve_dflash2_lm_head_params,
+        verify_dflash2_stochastic, walk_dflash2_selector_lattice,
     },
     kv_pool::SwaPrefixSnapshot,
-    linear_weights::{DflashConvWeights, DflashLayerWeights, DflashLinear, LinearWeight},
+    linear_weights::{Dflash2BaseWeights, DflashConvWeights, DflashLinear, LinearWeight},
     metal::{
         canonical::{
             DflashAttnParams, DflashConvParams, DflashQkNormRopeKvParams, ElemParams, EmbedParams,
@@ -22,7 +23,7 @@ use crate::{
         },
         device::{MetalBuffer, MetalCmdEncoder, MetalDevice, MetalLibrary, MetalPipeline},
     },
-    weight_loader::{ShardIndex, load_bf16_tensor, load_dflash_linear, load_dflash2_layers},
+    weight_loader::{ShardIndex, load_bf16_tensor, load_dflash2_base_weights},
 };
 
 use super::metal::MetalEmbedTable;
@@ -76,11 +77,7 @@ pub(super) struct DflashMetalCtx<'a> {
 /// for an attached `DFlash-2` speculative drafter on Apple Silicon Metal.
 pub(super) struct Dflash2MetalState {
     cfg: MuseGlimmerDflashConfig,
-    fc: DflashLinear<MetalBuffer>,
-    hidden_norm: MetalBuffer,
-    final_norm: MetalBuffer,
-    layers: Vec<DflashLayerWeights<MetalBuffer>>,
-    sel_hidden_proj: MetalBuffer,
+    weights: Dflash2BaseWeights<MetalBuffer>,
     sel_pred_cb: MetalBuffer,
     sel_succ_cb: MetalBuffer,
     kv_k: Vec<MetalBuffer>,
@@ -130,16 +127,7 @@ impl Dflash2MetalState {
         let kv_w = cfg.num_key_value_heads * cfg.head_dim;
         let conv_coeffs = 2 * cfg.conv_kernel_size * (h / cfg.conv_group_size);
 
-        let fc = load_dflash_linear(&index, dev, "fc", h, 5 * h, cfg.is_nvfp4)?;
-        let hidden_norm = load_bf16_tensor(&index, dev, "hidden_norm.weight", &[h])?;
-        let final_norm = load_bf16_tensor(&index, dev, "norm.weight", &[h])?;
-        let (layers, layers_bytes) = load_dflash2_layers(&index, dev, &cfg)?;
-        let sel_hidden_proj = load_bf16_tensor(
-            &index,
-            dev,
-            "candidate_selector.hidden_projection.weight",
-            &[cfg.selector_rank, h],
-        )?;
+        let weights = load_dflash2_base_weights(&index, dev, &cfg)?;
         let sel_pred_cb = load_bf16_tensor(
             &index,
             dev,
@@ -152,13 +140,7 @@ impl Dflash2MetalState {
             "candidate_selector.successor_codebook",
             &[cfg.vocab_size, cfg.selector_rank],
         )?;
-        let total_bytes = fc.byte_len()
-            + hidden_norm.len()
-            + final_norm.len()
-            + layers_bytes
-            + sel_hidden_proj.len()
-            + sel_pred_cb.len()
-            + sel_succ_cb.len();
+        let total_bytes = weights.total_bytes + sel_pred_cb.len() + sel_succ_cb.len();
 
         let ring_bytes = cfg.sliding_window * kv_w * 2;
         let kv_k = (0..cfg.num_hidden_layers)
@@ -184,11 +166,7 @@ impl Dflash2MetalState {
 
         Ok(Self {
             cfg,
-            fc,
-            hidden_norm,
-            final_norm,
-            layers,
-            sel_hidden_proj,
+            weights,
             sel_pred_cb,
             sel_succ_cb,
             kv_k,
@@ -230,11 +208,7 @@ impl Dflash2MetalState {
 
     #[inline]
     pub(super) const fn spec(&self) -> Dflash2Spec {
-        Dflash2Spec {
-            block_size: self.cfg.block_size,
-            num_draft_tokens: self.cfg.num_draft_tokens(),
-            selector_top_k: self.cfg.selector_top_k,
-        }
+        dflash2_spec_from_config(&self.cfg)
     }
 
     #[inline]
@@ -250,12 +224,7 @@ impl Dflash2MetalState {
         residual: &MetalBuffer,
         copy_bytes: u64,
     ) {
-        if let Some(tap_idx) = self
-            .cfg
-            .target_layer_ids
-            .iter()
-            .position(|&id| id == layer_idx)
-        {
+        if let Some(tap_idx) = dflash2_tap_index(&self.cfg, layer_idx) {
             cmd.copy_buffer(residual, 0, &self.tap_bufs[tap_idx], 0, copy_bytes);
         }
     }
@@ -382,7 +351,7 @@ impl Dflash2MetalState {
             &mut cmd,
             ctx,
             &self.packed_taps,
-            &self.fc,
+            &self.weights.fc,
             normed_scratch,
             n_toks,
         )?;
@@ -391,7 +360,7 @@ impl Dflash2MetalState {
             ctx.rmsnorm_bf16,
             normed_scratch,
             0,
-            &self.hidden_norm,
+            &self.weights.hidden_norm,
             &self.ctx_hidden,
             self.cfg.rms_norm_eps,
             h,
@@ -399,7 +368,7 @@ impl Dflash2MetalState {
             0,
         );
 
-        for (l, lw) in self.layers.iter().enumerate() {
+        for (l, lw) in self.weights.layers.iter().enumerate() {
             dispatch_dflash_linear(
                 &mut cmd,
                 ctx,
@@ -469,11 +438,9 @@ impl Dflash2MetalState {
         let inter = self.cfg.intermediate_size;
         let vocab = ctx.target_spec.vocab;
 
-        let mut toks = vec![self.cfg.mask_token_id; b];
-        toks[0] = anchor_tok;
-        let norm_embed = std::env::var("SIPHON_DFLASH_NORM_EMBED").ok().as_deref() == Some("1");
-        let apply_target_softcap =
-            std::env::var("SIPHON_DFLASH_SOFTCAP").ok().as_deref() == Some("1");
+        let toks = build_dflash2_mask_block(&self.cfg, anchor_tok);
+        let (norm_embed, out_mul, softcap) =
+            resolve_dflash2_lm_head_params(&self.cfg, ctx.target_spec);
 
         match ctx.target_embed {
             MetalEmbedTable::GpuNvfp4(_) => write_u32s(&mut self.blk_toks, &toks),
@@ -519,7 +486,7 @@ impl Dflash2MetalState {
         let n_blk_h = (b * h) as u32;
         let n_blk_inter = (b * inter) as u32;
 
-        for (l, lw) in self.layers.iter().enumerate() {
+        for (l, lw) in self.weights.layers.iter().enumerate() {
             dispatch_rmsnorm(
                 &mut cmd,
                 ctx.rmsnorm_bf16,
@@ -790,21 +757,13 @@ impl Dflash2MetalState {
             ctx.rmsnorm_bf16,
             &self.blk_h,
             (h * 2) as u64,
-            &self.final_norm,
+            &self.weights.final_norm,
             &self.blk_norm,
             self.cfg.rms_norm_eps,
             h,
             n_slots,
             0,
         );
-        let (out_mul, softcap) = if apply_target_softcap {
-            (
-                ctx.target_spec.lm_head.output_multiplier,
-                ctx.target_spec.lm_head.logit_softcap.unwrap_or(0.0),
-            )
-        } else {
-            (self.cfg.output_multiplier, self.cfg.final_logit_softcapping)
-        };
         match ctx.target_lm_head {
             LinearWeight::Nvfp4(lm) => {
                 let nvfp4 = ctx
@@ -850,7 +809,7 @@ impl Dflash2MetalState {
             &ctx.df_pipes.gemm_bf16,
             Some(&ctx.df_pipes.gemm_bf16_small_n),
             &self.blk_norm,
-            &self.sel_hidden_proj,
+            &self.weights.sel_hidden_proj,
             &self.h_proj,
             n_slots,
             self.cfg.selector_rank,

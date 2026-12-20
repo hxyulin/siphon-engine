@@ -30,14 +30,14 @@ use crate::{
         GenericFfnWeights, GenericLayerWeights, GenericMixerWeights, LayerKvCache, LinearWeight,
         Nvfp4Linear, StackedExpertWeights,
     },
-    weight_loader::{
-        HostAllocator, HostEmbedTable, load_bf16_vec, load_target_layer_weights, load_weight_matrix,
-    },
+    weight_loader::{HostAllocator, HostEmbedTable},
 };
 
 use super::common::{
-    DecoderDimSummary, allocate_layer_kv_caches, decoder_weight_bytes, open_decoder_checkpoint,
-    resolve_lm_head_base, resolve_prefill_chunk,
+    DecoderDimSummary, DecoderScratchSizes, LoadedDecoderWeights, allocate_layer_kv_caches,
+    copy_layer_kv_snapshot_to_host, decoder_weight_bytes, load_decoder_core_weights,
+    mamba_snapshot_layout, need_sep_mlp, open_decoder_checkpoint, resolve_prefill_chunk,
+    restore_layer_kv_snapshot_from_host, swa_snapshot_layout,
 };
 
 /// Maximum concurrent request slots supported by [`CpuDecoderBackend`].
@@ -175,15 +175,11 @@ impl CpuDecoderBackend {
         let embed_tokens = HostEmbedTable::load(&index, &scheme.embed_name(), spec.vocab, h)?;
 
         let dims = DecoderDimSummary::from_spec(&spec, DecoderKvMode::Bf16);
-        let mut layers = Vec::with_capacity(spec.layers.len());
-        for l in 0..spec.layers.len() {
-            layers.push(load_target_layer_weights(
-                &index, &alloc, &spec, &scheme, l,
-            )?);
-        }
-        let final_norm = load_bf16_vec(&index, &alloc, &scheme.final_norm_name(), h)?;
-        let lm_head_base = resolve_lm_head_base(&index, &spec, &scheme)?;
-        let lm_head = load_weight_matrix(&index, &alloc, &lm_head_base, spec.vocab, h)?;
+        let LoadedDecoderWeights {
+            layers,
+            final_norm,
+            lm_head,
+        } = load_decoder_core_weights(&index, &alloc, &spec, &scheme)?;
 
         let total_weight_bytes = decoder_weight_bytes(0, &layers, &final_norm, &lm_head);
         let sizing = dims.kv_sizing(capacity);
@@ -192,12 +188,14 @@ impl CpuDecoderBackend {
             allocate_layer_kv_caches(&spec, &alloc, sizing, max_batch, DecoderKvMode::Bf16)?;
 
         let max_chunk = resolve_prefill_chunk(DEFAULT_DECODER_PREFILL_CHUNK, 16, false);
-        let logit_rows = MAX_DECODER_LOGIT_ROWS.min(max_chunk);
-        let lm_bf16 = if matches!(lm_head, LinearWeight::Bf16 { .. }) {
-            vec![0u8; logit_rows * spec.vocab * 2]
-        } else {
-            Vec::new()
-        };
+        let scratch = DecoderScratchSizes::from_dims(
+            &spec,
+            &dims,
+            max_chunk,
+            need_sep_mlp(&layers),
+            matches!(lm_head, LinearWeight::Bf16 { .. }),
+            0,
+        );
         let one_le = f32_to_bf16(1.0_f32).to_le_bytes();
         let mut ones_bf16 = Vec::with_capacity(h * 2);
         for _ in 0..h {
@@ -215,33 +213,29 @@ impl CpuDecoderBackend {
         );
 
         Ok(Self {
-            residual: vec![0u8; max_chunk * h * 2],
-            normed: vec![0u8; max_chunk * h * 2],
-            q_buf: vec![0u8; max_chunk * dims.max_q_w * 2],
-            k_buf: vec![0u8; max_chunk * dims.max_kv_w * 2],
-            v_buf: vec![0u8; max_chunk * dims.max_kv_w * 2],
-            gate_buf: vec![0u8; max_chunk * dims.max_q_w * 2],
-            attn_out: vec![0u8; max_chunk * dims.max_q_w * 2],
-            sub_out: vec![0u8; max_chunk * h * 2],
-            mlp_gate_buf: vec![0u8; max_chunk * dims.max_inter * 2],
-            mlp_up_buf: vec![0u8; max_chunk * dims.max_inter * 2],
-            mlp_act: vec![0u8; max_chunk * dims.max_inter * 2],
-            mamba_proj_buf: vec![0u8; max_chunk * dims.max_mamba_in_proj * 2],
-            mamba_conv_out: vec![0u8; max_chunk * dims.max_mamba_conv_dim * 2],
-            mamba_ssm_out: vec![0u8; max_chunk * dims.max_mamba_d_inner * 2],
-            mamba_norm_out: vec![0u8; max_chunk * dims.max_mamba_d_inner * 2],
-            moe_router_logits: vec![0u8; max_chunk * dims.max_moe_experts * 4],
-            moe_topk_ids: vec![0u8; max_chunk * dims.max_moe_topk * 4],
-            moe_topk_weights: vec![0u8; max_chunk * dims.max_moe_topk * 4],
-            moe_expert_hidden: vec![0u8; max_chunk * dims.max_moe_topk * dims.max_moe_inter * 2],
-            moe_shared_out: if dims.max_shared_inter > 0 {
-                vec![0u8; max_chunk * h * 2]
-            } else {
-                Vec::new()
-            },
-            lm_bf16,
-            logits_bytes: vec![0u8; logit_rows * spec.vocab * 4],
-            argmax_bytes: vec![0u8; logit_rows * 4],
+            residual: vec![0u8; scratch.hidden_bytes],
+            normed: vec![0u8; scratch.hidden_bytes],
+            q_buf: vec![0u8; scratch.q_bytes],
+            k_buf: vec![0u8; scratch.kv_bytes],
+            v_buf: vec![0u8; scratch.kv_bytes],
+            gate_buf: vec![0u8; scratch.q_bytes],
+            attn_out: vec![0u8; scratch.q_bytes],
+            sub_out: vec![0u8; scratch.hidden_bytes],
+            mlp_gate_buf: vec![0u8; scratch.mlp_sep_bytes],
+            mlp_up_buf: vec![0u8; scratch.mlp_sep_bytes],
+            mlp_act: vec![0u8; scratch.mlp_act_bytes],
+            mamba_proj_buf: vec![0u8; scratch.mamba_proj_bytes],
+            mamba_conv_out: vec![0u8; scratch.mamba_conv_bytes],
+            mamba_ssm_out: vec![0u8; scratch.mamba_din_bytes],
+            mamba_norm_out: vec![0u8; scratch.mamba_din_bytes],
+            moe_router_logits: vec![0u8; scratch.moe_router_logits_bytes],
+            moe_topk_ids: vec![0u8; scratch.moe_topk_bytes],
+            moe_topk_weights: vec![0u8; scratch.moe_topk_bytes],
+            moe_expert_hidden: vec![0u8; scratch.moe_expert_hidden_bytes],
+            moe_shared_out: vec![0u8; scratch.moe_shared_bytes],
+            lm_bf16: vec![0u8; scratch.logits_bf16_bytes],
+            logits_bytes: vec![0u8; scratch.logits_f32_bytes],
+            argmax_bytes: vec![0u8; scratch.logit_rows * 4],
             spec,
             exec: CpuExec {
                 runtime,
@@ -1086,56 +1080,24 @@ impl DecoderBackend for CpuDecoderBackend {
     }
 
     fn swa_snapshot_layout(&self, _slot: usize) -> (usize, usize) {
-        let swa_layers = self
-            .kv_caches
-            .iter()
-            .filter(|c| matches!(c, LayerKvCache::SwaBf16 { .. }))
-            .count();
-        (swa_layers, self.swa_slot_bytes)
+        swa_snapshot_layout(&self.kv_caches, self.swa_slot_bytes)
     }
 
     fn mamba_snapshot_layout(&self, _slot: usize) -> Vec<(usize, usize)> {
-        self.kv_caches
-            .iter()
-            .filter_map(|c| match c {
-                LayerKvCache::Mamba2State {
-                    conv_slot_bytes,
-                    ssm_slot_bytes,
-                    ..
-                } => Some((*conv_slot_bytes, *ssm_slot_bytes)),
-                _ => None,
-            })
-            .collect()
+        mamba_snapshot_layout(&self.kv_caches)
     }
 
     fn copy_swa_snapshot_to_host(&self, slot: usize, snap: &mut SwaPrefixSnapshot) -> Result<()> {
-        let swa_off = slot * self.swa_slot_bytes;
-        let swa_end = swa_off + self.swa_slot_bytes;
-        let mut swa_idx = 0usize;
-        let mut mamba_idx = 0usize;
-        for cache in &self.kv_caches {
-            match cache {
-                LayerKvCache::SwaBf16 { k, v } => {
-                    snap.swa_k[swa_idx].copy_from_slice(&k[swa_off..swa_end]);
-                    snap.swa_v[swa_idx].copy_from_slice(&v[swa_off..swa_end]);
-                    swa_idx += 1;
-                }
-                LayerKvCache::Mamba2State {
-                    conv,
-                    ssm,
-                    conv_slot_bytes,
-                    ssm_slot_bytes,
-                } => {
-                    let cs = slot * *conv_slot_bytes;
-                    let ss = slot * *ssm_slot_bytes;
-                    snap.mamba_conv[mamba_idx].copy_from_slice(&conv[cs..cs + *conv_slot_bytes]);
-                    snap.mamba_ssm[mamba_idx].copy_from_slice(&ssm[ss..ss + *ssm_slot_bytes]);
-                    mamba_idx += 1;
-                }
-                _ => {}
-            }
-        }
-        Ok(())
+        copy_layer_kv_snapshot_to_host(
+            &self.kv_caches,
+            self.swa_slot_bytes,
+            slot,
+            snap,
+            |buf, start, end, dst| {
+                dst.copy_from_slice(&buf[start..end]);
+                Ok(())
+            },
+        )
     }
 
     fn restore_swa_snapshot_from_host(
@@ -1143,33 +1105,16 @@ impl DecoderBackend for CpuDecoderBackend {
         slot: usize,
         snap: &SwaPrefixSnapshot,
     ) -> Result<()> {
-        let swa_off = slot * self.swa_slot_bytes;
-        let swa_end = swa_off + self.swa_slot_bytes;
-        let mut swa_idx = 0usize;
-        let mut mamba_idx = 0usize;
-        for cache in &mut self.kv_caches {
-            match cache {
-                LayerKvCache::SwaBf16 { k, v } => {
-                    k[swa_off..swa_end].copy_from_slice(&snap.swa_k[swa_idx]);
-                    v[swa_off..swa_end].copy_from_slice(&snap.swa_v[swa_idx]);
-                    swa_idx += 1;
-                }
-                LayerKvCache::Mamba2State {
-                    conv,
-                    ssm,
-                    conv_slot_bytes,
-                    ssm_slot_bytes,
-                } => {
-                    let cs = slot * *conv_slot_bytes;
-                    let ss = slot * *ssm_slot_bytes;
-                    conv[cs..cs + *conv_slot_bytes].copy_from_slice(&snap.mamba_conv[mamba_idx]);
-                    ssm[ss..ss + *ssm_slot_bytes].copy_from_slice(&snap.mamba_ssm[mamba_idx]);
-                    mamba_idx += 1;
-                }
-                _ => {}
-            }
-        }
-        Ok(())
+        restore_layer_kv_snapshot_from_host(
+            &mut self.kv_caches,
+            self.swa_slot_bytes,
+            slot,
+            snap,
+            |src, buf, start, end| {
+                buf[start..end].copy_from_slice(src);
+                Ok(())
+            },
+        )
     }
 }
 

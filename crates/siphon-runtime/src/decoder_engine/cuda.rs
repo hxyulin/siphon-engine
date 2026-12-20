@@ -19,8 +19,8 @@ use cudarc::driver::{
 };
 use siphon::{
     DecoderArchSpec, DecoderKvMode, FfnSpec, MAX_ATTN_PART_SLOTS, MixerSpec, MoeActivation,
-    MuseGlimmerConfig, MuseGlimmerVramBudget, NormKind, PosEncSpec, QkNormSpec, RouterKind,
-    SamplingParams, vision::PreparedImage,
+    MuseGlimmerConfig, MuseGlimmerVramBudget, PosEncSpec, QkNormSpec, RouterKind, SamplingParams,
+    vision::PreparedImage,
 };
 use siphon_kernels::{
     CanonicalBundleSpec, CanonicalMoeKind, CanonicalWeightPrecision, KernelJitCache,
@@ -32,7 +32,7 @@ use crate::{
         DEFAULT_DECODER_PREFILL_CHUNK, DecoderBackend, DecoderKvAddressing, DecoderLoadOptions,
         EncodedVisionBatch, GenericDecoderEngine, MAX_DECODER_LOGIT_ROWS,
         apply_rope_and_kv_append_host, bf16_logits_to_f32_host, cpu::sigmoid_bias_grouped_topk_cpu,
-        detect_loaded_weight_precisions, norm_plus_one_flag, run_gqa_attn_host,
+        detect_loaded_weight_precisions, is_plus_one_norm, norm_plus_one_flag, run_gqa_attn_host,
     },
     dflash2_generic::{Dflash2DraftStep, Dflash2Spec, Dflash2VerifyOutcome},
     gpu::{Gpu, GraphCache, KernelArgs, capture_graph, load_module},
@@ -42,16 +42,15 @@ use crate::{
         GenericMixerWeights, LayerKvCache, LinearWeight, Nvfp4Linear, StackedExpertWeights,
     },
     muse_glimmer_vision::MuseGlimmerVisionCuda,
-    weight_loader::{
-        HostEmbedTable, load_bf16_vec, load_nvfp4_linear, load_target_layer_weights,
-        load_weight_matrix,
-    },
+    weight_loader::{HostEmbedTable, load_nvfp4_linear},
 };
 
 use super::common::{
-    AttnGeom, DecoderDimSummary, allocate_layer_kv_caches, can_use_gpu_nvfp4_embed,
-    decoder_weight_bytes, load_and_validate_dense_gqa_spec, open_decoder_checkpoint,
-    resolve_lm_head_base,
+    AttnGeom, DecoderDimSummary, DecoderScratchSizes, LoadedDecoderWeights,
+    allocate_layer_kv_caches, can_use_gpu_nvfp4_embed, copy_layer_kv_snapshot_to_host,
+    decoder_weight_bytes, load_and_validate_dense_gqa_spec, load_decoder_core_weights,
+    mamba_snapshot_layout, need_sep_mlp, open_decoder_checkpoint,
+    restore_layer_kv_snapshot_from_host, swa_snapshot_layout,
 };
 use super::dflash_cuda::{Dflash2CudaState, DflashCudaCtx, DflashCudaKernels, DflashVerifyScratch};
 
@@ -565,15 +564,11 @@ impl CudaDecoderBackend {
         };
 
         let dims = DecoderDimSummary::from_spec(&spec, opts.kv_mode);
-        let mut layers = Vec::with_capacity(spec.layers.len());
-        for l in 0..spec.layers.len() {
-            layers.push(load_target_layer_weights(
-                &index, stream, &spec, &scheme, l,
-            )?);
-        }
-        let final_norm = load_bf16_vec(&index, stream, &scheme.final_norm_name(), h)?;
-        let lm_head_base = resolve_lm_head_base(&index, &spec, &scheme)?;
-        let lm_head = load_weight_matrix(&index, stream, &lm_head_base, spec.vocab, h)?;
+        let LoadedDecoderWeights {
+            layers,
+            final_norm,
+            lm_head,
+        } = load_decoder_core_weights(&index, stream, &spec, &scheme)?;
         stream.synchronize()?;
 
         let (layers_nvfp4, has_bf16) = detect_loaded_weight_precisions(&layers, &lm_head);
@@ -653,7 +648,11 @@ impl CudaDecoderBackend {
             allocate_layer_kv_caches(&spec, stream, sizing, max_batch, opts.kv_mode)?;
 
         let max_chunk = DEFAULT_DECODER_PREFILL_CHUNK;
-        let logit_rows = MAX_DECODER_LOGIT_ROWS.min(max_chunk);
+        let need_bf16_logits = matches!(lm_head, LinearWeight::Bf16 { .. });
+        let sep_mlp = need_sep_mlp(&layers);
+        let scratch =
+            DecoderScratchSizes::from_dims(&spec, &dims, max_chunk, sep_mlp, need_bf16_logits, 16);
+        let logit_rows = scratch.logit_rows;
         let dflash = opts
             .dflash_dir
             .map(|dir| Dflash2CudaState::load(stream, dir, &spec, max_chunk))
@@ -679,34 +678,25 @@ impl CudaDecoderBackend {
         let total_weight_bytes =
             target_weight_bytes + dflash.as_ref().map_or(0, Dflash2CudaState::total_bytes);
 
-        let need_bf16_logits = matches!(lm_head, LinearWeight::Bf16 { .. });
         let logits_bf16 = if need_bf16_logits {
-            Some(stream.alloc_zeros::<u8>(logit_rows * spec.vocab * 2)?)
+            Some(stream.alloc_zeros::<u8>(scratch.logits_bf16_bytes)?)
         } else {
             None
         };
-        let need_sep_mlp = layers.iter().any(|lw| match &lw.ffn {
-            Some(GenericFfnWeights::Dense(dw)) => !matches!(
-                (dw.gate.as_ref(), &dw.up),
-                (Some(LinearWeight::Nvfp4(_)), LinearWeight::Nvfp4(_))
-            ),
-            Some(GenericFfnWeights::Moe(mw)) => mw.shared_up.is_some(),
-            None => false,
-        });
-        let (mlp_gate_buf, mlp_up_buf) = if need_sep_mlp && dims.max_inter > 0 {
+        let (mlp_gate_buf, mlp_up_buf) = if sep_mlp && dims.max_inter > 0 {
             (
-                Some(stream.alloc_zeros::<u8>(max_chunk * dims.max_inter * 2)?),
-                Some(stream.alloc_zeros::<u8>(max_chunk * dims.max_inter * 2)?),
+                Some(stream.alloc_zeros::<u8>(scratch.mlp_sep_bytes)?),
+                Some(stream.alloc_zeros::<u8>(scratch.mlp_sep_bytes)?),
             )
         } else {
             (None, None)
         };
         let (mamba_proj_buf, mamba_conv_out, mamba_ssm_out, mamba_norm_out) = if dims.has_mamba2 {
             (
-                Some(stream.alloc_zeros::<u8>(max_chunk * dims.max_mamba_in_proj * 2)?),
-                Some(stream.alloc_zeros::<u8>(max_chunk * dims.max_mamba_conv_dim * 2)?),
-                Some(stream.alloc_zeros::<u8>(max_chunk * dims.max_mamba_d_inner * 2)?),
-                Some(stream.alloc_zeros::<u8>(max_chunk * dims.max_mamba_d_inner * 2)?),
+                Some(stream.alloc_zeros::<u8>(scratch.mamba_proj_bytes)?),
+                Some(stream.alloc_zeros::<u8>(scratch.mamba_conv_bytes)?),
+                Some(stream.alloc_zeros::<u8>(scratch.mamba_din_bytes)?),
+                Some(stream.alloc_zeros::<u8>(scratch.mamba_din_bytes)?),
             )
         } else {
             (None, None, None, None)
@@ -714,14 +704,12 @@ impl CudaDecoderBackend {
         let (moe_router_logits, moe_topk_ids, moe_topk_weights, moe_expert_hidden, moe_shared_out) =
             if dims.has_moe {
                 (
-                    Some(stream.alloc_zeros::<u8>(max_chunk * dims.max_moe_experts * 4)?),
-                    Some(stream.alloc_zeros::<u8>(max_chunk * dims.max_moe_topk * 4)?),
-                    Some(stream.alloc_zeros::<u8>(max_chunk * dims.max_moe_topk * 4)?),
-                    Some(stream.alloc_zeros::<u8>(
-                        max_chunk * dims.max_moe_topk * dims.max_moe_inter * 2,
-                    )?),
+                    Some(stream.alloc_zeros::<u8>(scratch.moe_router_logits_bytes)?),
+                    Some(stream.alloc_zeros::<u8>(scratch.moe_topk_bytes)?),
+                    Some(stream.alloc_zeros::<u8>(scratch.moe_topk_bytes)?),
+                    Some(stream.alloc_zeros::<u8>(scratch.moe_expert_hidden_bytes)?),
                     if dims.max_shared_inter > 0 {
-                        Some(stream.alloc_zeros::<u8>(max_chunk * h * 2)?)
+                        Some(stream.alloc_zeros::<u8>(scratch.moe_shared_bytes)?)
                     } else {
                         None
                     },
@@ -821,19 +809,19 @@ impl CudaDecoderBackend {
         );
 
         Ok(Self {
-            embed_staging: vec![0u8; max_chunk * h * 2],
+            embed_staging: vec![0u8; scratch.hidden_bytes],
             tok_buf,
-            residual: stream.alloc_zeros::<u8>(max_chunk * h * 2)?,
-            normed: stream.alloc_zeros::<u8>(max_chunk * h * 2)?,
-            q_buf: stream.alloc_zeros::<u8>((max_chunk * dims.max_q_w * 2).max(16))?,
-            k_buf: stream.alloc_zeros::<u8>((max_chunk * dims.max_kv_w * 2).max(16))?,
-            v_buf: stream.alloc_zeros::<u8>((max_chunk * dims.max_kv_w * 2).max(16))?,
-            gate_buf: stream.alloc_zeros::<u8>((max_chunk * dims.max_q_w * 2).max(16))?,
-            attn_out: stream.alloc_zeros::<u8>((max_chunk * dims.max_q_w * 2).max(16))?,
-            sub_out: stream.alloc_zeros::<u8>(max_chunk * h * 2)?,
+            residual: stream.alloc_zeros::<u8>(scratch.hidden_bytes)?,
+            normed: stream.alloc_zeros::<u8>(scratch.hidden_bytes)?,
+            q_buf: stream.alloc_zeros::<u8>(scratch.q_bytes)?,
+            k_buf: stream.alloc_zeros::<u8>(scratch.kv_bytes)?,
+            v_buf: stream.alloc_zeros::<u8>(scratch.kv_bytes)?,
+            gate_buf: stream.alloc_zeros::<u8>(scratch.q_bytes)?,
+            attn_out: stream.alloc_zeros::<u8>(scratch.q_bytes)?,
+            sub_out: stream.alloc_zeros::<u8>(scratch.hidden_bytes)?,
             mlp_gate_buf,
             mlp_up_buf,
-            mlp_act: stream.alloc_zeros::<u8>((max_chunk * dims.max_inter * 2).max(16))?,
+            mlp_act: stream.alloc_zeros::<u8>(scratch.mlp_act_bytes)?,
             mamba_proj_buf,
             mamba_conv_out,
             mamba_ssm_out,
@@ -3924,26 +3912,11 @@ impl DecoderBackend for CudaDecoderBackend {
     }
 
     fn swa_snapshot_layout(&self, _slot: usize) -> (usize, usize) {
-        let swa_layers = self
-            .kv_caches
-            .iter()
-            .filter(|c| matches!(c, LayerKvCache::SwaBf16 { .. }))
-            .count();
-        (swa_layers, self.swa_slot_bytes)
+        swa_snapshot_layout(&self.kv_caches, self.swa_slot_bytes)
     }
 
     fn mamba_snapshot_layout(&self, _slot: usize) -> Vec<(usize, usize)> {
-        self.kv_caches
-            .iter()
-            .filter_map(|c| match c {
-                LayerKvCache::Mamba2State {
-                    conv_slot_bytes,
-                    ssm_slot_bytes,
-                    ..
-                } => Some((*conv_slot_bytes, *ssm_slot_bytes)),
-                _ => None,
-            })
-            .collect()
+        mamba_snapshot_layout(&self.kv_caches)
     }
 
     fn dflash_snapshot_layer_bytes(&self, slot: usize) -> Vec<usize> {
@@ -3957,39 +3930,14 @@ impl DecoderBackend for CudaDecoderBackend {
     }
 
     fn copy_swa_snapshot_to_host(&self, slot: usize, snap: &mut SwaPrefixSnapshot) -> Result<()> {
-        let swa_off = slot * self.swa_slot_bytes;
-        let swa_end = swa_off + self.swa_slot_bytes;
         let stream = self.gpu.stream();
-        let mut swa_idx = 0usize;
-        let mut mamba_idx = 0usize;
-        for cache in &self.kv_caches {
-            match cache {
-                LayerKvCache::SwaBf16 { k, v } => {
-                    stream.memcpy_dtoh(&k.slice(swa_off..swa_end), &mut snap.swa_k[swa_idx])?;
-                    stream.memcpy_dtoh(&v.slice(swa_off..swa_end), &mut snap.swa_v[swa_idx])?;
-                    swa_idx += 1;
-                }
-                LayerKvCache::Mamba2State {
-                    conv,
-                    ssm,
-                    conv_slot_bytes,
-                    ssm_slot_bytes,
-                } => {
-                    let c_off = slot * conv_slot_bytes;
-                    let s_off = slot * ssm_slot_bytes;
-                    stream.memcpy_dtoh(
-                        &conv.slice(c_off..c_off + conv_slot_bytes),
-                        &mut snap.mamba_conv[mamba_idx],
-                    )?;
-                    stream.memcpy_dtoh(
-                        &ssm.slice(s_off..s_off + ssm_slot_bytes),
-                        &mut snap.mamba_ssm[mamba_idx],
-                    )?;
-                    mamba_idx += 1;
-                }
-                _ => {}
-            }
-        }
+        copy_layer_kv_snapshot_to_host(
+            &self.kv_caches,
+            self.swa_slot_bytes,
+            slot,
+            snap,
+            |buf, start, end, dst| stream.memcpy_dtoh(&buf.slice(start..end), dst),
+        )?;
         if slot == 0
             && let Some(df) = self.dflash.as_ref()
         {
@@ -4003,39 +3951,14 @@ impl DecoderBackend for CudaDecoderBackend {
         slot: usize,
         snap: &SwaPrefixSnapshot,
     ) -> Result<()> {
-        let swa_off = slot * self.swa_slot_bytes;
-        let swa_end = swa_off + self.swa_slot_bytes;
         let stream = self.gpu.stream();
-        let mut swa_idx = 0usize;
-        let mut mamba_idx = 0usize;
-        for cache in &mut self.kv_caches {
-            match cache {
-                LayerKvCache::SwaBf16 { k, v } => {
-                    stream.memcpy_htod(&snap.swa_k[swa_idx], &mut k.slice_mut(swa_off..swa_end))?;
-                    stream.memcpy_htod(&snap.swa_v[swa_idx], &mut v.slice_mut(swa_off..swa_end))?;
-                    swa_idx += 1;
-                }
-                LayerKvCache::Mamba2State {
-                    conv,
-                    ssm,
-                    conv_slot_bytes,
-                    ssm_slot_bytes,
-                } => {
-                    let c_off = slot * *conv_slot_bytes;
-                    let s_off = slot * *ssm_slot_bytes;
-                    stream.memcpy_htod(
-                        &snap.mamba_conv[mamba_idx],
-                        &mut conv.slice_mut(c_off..c_off + *conv_slot_bytes),
-                    )?;
-                    stream.memcpy_htod(
-                        &snap.mamba_ssm[mamba_idx],
-                        &mut ssm.slice_mut(s_off..s_off + *ssm_slot_bytes),
-                    )?;
-                    mamba_idx += 1;
-                }
-                _ => {}
-            }
-        }
+        restore_layer_kv_snapshot_from_host(
+            &mut self.kv_caches,
+            self.swa_slot_bytes,
+            slot,
+            snap,
+            |src, buf, start, end| stream.memcpy_htod(src, &mut buf.slice_mut(start..end)),
+        )?;
         if slot == 0
             && let Some(df) = self.dflash.as_mut()
         {
@@ -4043,11 +3966,6 @@ impl DecoderBackend for CudaDecoderBackend {
         }
         Ok(())
     }
-}
-
-#[inline]
-const fn is_plus_one_norm(kind: NormKind) -> bool {
-    matches!(kind, NormKind::OnePlusW | NormKind::Centered)
 }
 
 const fn choose_attn_splits(seq_end: usize, n_toks: usize) -> u32 {

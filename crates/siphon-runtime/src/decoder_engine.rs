@@ -1313,14 +1313,18 @@ pub(crate) fn bf16_logits_to_f32_host(
     }
 }
 
+/// Helper returning `true` for `OnePlusW` / `Centered` RMSNorm (`(1 + w)` gamma).
+#[inline]
+#[must_use]
+pub(crate) const fn is_plus_one_norm(kind: NormKind) -> bool {
+    matches!(kind, NormKind::OnePlusW | NormKind::Centered)
+}
+
 /// Helper returning `1` for `OnePlusW` / `Centered` RMSNorm and `0` for `Standard`.
 #[inline]
 #[must_use]
 pub(crate) const fn norm_plus_one_flag(kind: NormKind) -> u32 {
-    match kind {
-        NormKind::OnePlusW | NormKind::Centered => 1,
-        NormKind::Standard | NormKind::Weightless => 0,
-    }
+    if is_plus_one_norm(kind) { 1 } else { 0 }
 }
 
 /// Scans loaded generic decoder layers and `lm_head` to determine the exact weight precision

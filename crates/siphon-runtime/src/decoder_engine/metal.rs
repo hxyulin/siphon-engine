@@ -11,7 +11,7 @@ use std::{collections::BTreeSet, path::Path, time::Instant};
 use anyhow::{Context as _, Result, bail, ensure};
 use siphon::{
     DecoderArchSpec, DecoderKvMode, FfnSpec, MAX_ATTN_PART_SLOTS, MixerSpec, MoeActivation,
-    NormKind, PosEncSpec, QkNormSpec, RouterKind, SamplingParams,
+    PosEncSpec, QkNormSpec, RouterKind, SamplingParams,
 };
 use siphon_kernels::{
     CanonicalBundleSpec, CanonicalWeightPrecision,
@@ -23,7 +23,7 @@ use crate::{
         DEFAULT_DECODER_PREFILL_CHUNK, DecoderBackend, DecoderKvAddressing, DecoderLoadOptions,
         GenericDecoderEngine, MAX_DECODER_LOGIT_ROWS, apply_rope_and_kv_append_host,
         bf16_logits_to_f32_host, cpu::sigmoid_bias_grouped_topk_cpu,
-        detect_loaded_weight_precisions, norm_plus_one_flag, run_gqa_attn_host,
+        detect_loaded_weight_precisions, is_plus_one_norm, norm_plus_one_flag, run_gqa_attn_host,
     },
     dflash2_generic::{Dflash2DraftStep, Dflash2Spec, Dflash2VerifyOutcome},
     kv_pool::SwaPrefixSnapshot,
@@ -46,16 +46,15 @@ use crate::{
         },
         device::{MetalBuffer, MetalCmdEncoder, MetalDevice, MetalLibrary, MetalPipeline},
     },
-    weight_loader::{
-        HostEmbedTable, load_bf16_vec, load_nvfp4_linear, load_target_layer_weights,
-        load_weight_matrix,
-    },
+    weight_loader::{HostEmbedTable, load_nvfp4_linear},
 };
 
 use super::common::{
-    AttnGeom, DecoderDimSummary, allocate_layer_kv_caches, can_use_gpu_nvfp4_embed,
-    decoder_weight_bytes, load_and_validate_dense_gqa_spec, open_decoder_checkpoint,
-    resolve_lm_head_base, resolve_prefill_chunk,
+    AttnGeom, DecoderDimSummary, DecoderScratchSizes, LoadedDecoderWeights,
+    allocate_layer_kv_caches, can_use_gpu_nvfp4_embed, copy_layer_kv_snapshot_to_host,
+    decoder_weight_bytes, load_and_validate_dense_gqa_spec, load_decoder_core_weights,
+    mamba_snapshot_layout, need_sep_mlp, open_decoder_checkpoint, resolve_prefill_chunk,
+    restore_layer_kv_snapshot_from_host, swa_snapshot_layout,
 };
 use super::dflash_metal::{Dflash2MetalState, DflashMetalCtx, DflashMetalPipelines};
 
@@ -303,13 +302,11 @@ impl MetalDecoderBackend {
         };
 
         let dims = DecoderDimSummary::from_spec(&spec, opts.kv_mode);
-        let mut layers = Vec::with_capacity(spec.layers.len());
-        for l in 0..spec.layers.len() {
-            layers.push(load_target_layer_weights(&index, &dev, &spec, &scheme, l)?);
-        }
-        let final_norm = load_bf16_vec(&index, &dev, &scheme.final_norm_name(), h)?;
-        let lm_head_base = resolve_lm_head_base(&index, &spec, &scheme)?;
-        let lm_head = load_weight_matrix(&index, &dev, &lm_head_base, spec.vocab, h)?;
+        let LoadedDecoderWeights {
+            layers,
+            final_norm,
+            lm_head,
+        } = load_decoder_core_weights(&index, &dev, &spec, &scheme)?;
 
         let (layers_nvfp4, has_bf16) = detect_loaded_weight_precisions(&layers, &lm_head);
         let include_nvfp4_embed = matches!(embed_tokens, MetalEmbedTable::GpuNvfp4(_));
@@ -355,28 +352,14 @@ impl MetalDecoderBackend {
             decoder_weight_bytes(embed_gpu_bytes, &layers, &final_norm, &lm_head)
                 + dflash.as_ref().map_or(0, Dflash2MetalState::total_bytes);
 
-        let logit_rows = MAX_DECODER_LOGIT_ROWS.min(max_chunk);
-        let logits_bf16_bytes = if matches!(lm_head, LinearWeight::Bf16 { .. }) {
-            logit_rows * spec.vocab * 2
-        } else {
-            16
-        };
-        let need_sep_mlp = layers.iter().any(|lw| match &lw.ffn {
-            Some(GenericFfnWeights::Dense(dw)) => !matches!(
-                (dw.gate.as_ref(), &dw.up),
-                (Some(LinearWeight::Nvfp4(_)), LinearWeight::Nvfp4(_))
-            ),
-            Some(GenericFfnWeights::Moe(mw)) => mw.shared_up.is_some(),
-            None => false,
-        });
-        let mlp_sep_bytes = if need_sep_mlp && dims.max_inter > 0 {
-            max_chunk * dims.max_inter * 2
-        } else {
-            16
-        };
-        let mlp_act_bytes = (max_chunk * dims.max_inter * 2).max(16);
-        let q_buf_bytes = (max_chunk * dims.max_q_w * 2).max(16);
-        let kv_buf_bytes = (max_chunk * dims.max_kv_w * 2).max(16);
+        let scratch = DecoderScratchSizes::from_dims(
+            &spec,
+            &dims,
+            max_chunk,
+            need_sep_mlp(&layers),
+            matches!(lm_head, LinearWeight::Bf16 { .. }),
+            16,
+        );
         let part_slots = MAX_ATTN_PART_SLOTS.max(max_chunk);
         let (part_o_bytes, part_ml_bytes) = if include_splitk && dims.has_gqa {
             (
@@ -385,17 +368,6 @@ impl MetalDecoderBackend {
             )
         } else {
             (16, 16)
-        };
-        let mamba_proj_bytes = (max_chunk * dims.max_mamba_in_proj * 2).max(16);
-        let mamba_conv_bytes = (max_chunk * dims.max_mamba_conv_dim * 2).max(16);
-        let mamba_din_bytes = (max_chunk * dims.max_mamba_d_inner * 2).max(16);
-        let moe_rl_bytes = (max_chunk * dims.max_moe_experts * 4).max(16);
-        let moe_tk_bytes = (max_chunk * dims.max_moe_topk * 4).max(16);
-        let moe_eh_bytes = (max_chunk * dims.max_moe_topk * dims.max_moe_inter * 2).max(16);
-        let moe_shared_bytes = if dims.max_shared_inter > 0 {
-            max_chunk * h * 2
-        } else {
-            16
         };
         let embed_desc = match &embed_tokens {
             MetalEmbedTable::GpuNvfp4(_) => "GPU NVFP4 embed".to_owned(),
@@ -422,31 +394,31 @@ impl MetalDecoderBackend {
             } else {
                 16
             })?,
-            residual: dev.alloc_buffer(max_chunk * h * 2)?,
-            normed: dev.alloc_buffer(max_chunk * h * 2)?,
-            q_buf: dev.alloc_buffer(q_buf_bytes)?,
-            k_buf: dev.alloc_buffer(kv_buf_bytes)?,
-            v_buf: dev.alloc_buffer(kv_buf_bytes)?,
-            gate_buf: dev.alloc_buffer(q_buf_bytes)?,
-            attn_out: dev.alloc_buffer(q_buf_bytes)?,
-            sub_out: dev.alloc_buffer(max_chunk * h * 2)?,
-            mlp_gate_buf: dev.alloc_buffer(mlp_sep_bytes)?,
-            mlp_up_buf: dev.alloc_buffer(mlp_sep_bytes)?,
-            mlp_act: dev.alloc_buffer(mlp_act_bytes)?,
-            mamba_proj_buf: dev.alloc_buffer(mamba_proj_bytes)?,
-            mamba_conv_out: dev.alloc_buffer(mamba_conv_bytes)?,
-            mamba_ssm_out: dev.alloc_buffer(mamba_din_bytes)?,
-            mamba_norm_out: dev.alloc_buffer(mamba_din_bytes)?,
-            moe_router_logits: dev.alloc_buffer(moe_rl_bytes)?,
-            moe_topk_ids: dev.alloc_buffer(moe_tk_bytes)?,
-            moe_topk_weights: dev.alloc_buffer(moe_tk_bytes)?,
-            moe_expert_hidden: dev.alloc_buffer(moe_eh_bytes)?,
-            moe_shared_out: dev.alloc_buffer(moe_shared_bytes)?,
+            residual: dev.alloc_buffer(scratch.hidden_bytes)?,
+            normed: dev.alloc_buffer(scratch.hidden_bytes)?,
+            q_buf: dev.alloc_buffer(scratch.q_bytes)?,
+            k_buf: dev.alloc_buffer(scratch.kv_bytes)?,
+            v_buf: dev.alloc_buffer(scratch.kv_bytes)?,
+            gate_buf: dev.alloc_buffer(scratch.q_bytes)?,
+            attn_out: dev.alloc_buffer(scratch.q_bytes)?,
+            sub_out: dev.alloc_buffer(scratch.hidden_bytes)?,
+            mlp_gate_buf: dev.alloc_buffer(scratch.mlp_sep_bytes)?,
+            mlp_up_buf: dev.alloc_buffer(scratch.mlp_sep_bytes)?,
+            mlp_act: dev.alloc_buffer(scratch.mlp_act_bytes)?,
+            mamba_proj_buf: dev.alloc_buffer(scratch.mamba_proj_bytes)?,
+            mamba_conv_out: dev.alloc_buffer(scratch.mamba_conv_bytes)?,
+            mamba_ssm_out: dev.alloc_buffer(scratch.mamba_din_bytes)?,
+            mamba_norm_out: dev.alloc_buffer(scratch.mamba_din_bytes)?,
+            moe_router_logits: dev.alloc_buffer(scratch.moe_router_logits_bytes)?,
+            moe_topk_ids: dev.alloc_buffer(scratch.moe_topk_bytes)?,
+            moe_topk_weights: dev.alloc_buffer(scratch.moe_topk_bytes)?,
+            moe_expert_hidden: dev.alloc_buffer(scratch.moe_expert_hidden_bytes)?,
+            moe_shared_out: dev.alloc_buffer(scratch.moe_shared_bytes)?,
             part_o: dev.alloc_buffer(part_o_bytes)?,
             part_ml: dev.alloc_buffer(part_ml_bytes)?,
-            logits_bf16: dev.alloc_buffer(logits_bf16_bytes)?,
-            logits_f32: dev.alloc_buffer(logit_rows * spec.vocab * 4)?,
-            argmax_ids: dev.alloc_buffer(logit_rows * 4)?,
+            logits_bf16: dev.alloc_buffer(scratch.logits_bf16_bytes)?,
+            logits_f32: dev.alloc_buffer(scratch.logits_f32_bytes)?,
+            argmax_ids: dev.alloc_buffer(scratch.logit_rows * 4)?,
             batch_pos_ids: dev.alloc_buffer(MAX_GENERIC_METAL_BATCH * 4)?,
             batch_slot_offsets: dev.alloc_buffer(MAX_GENERIC_METAL_BATCH * 4)?,
             dev,
@@ -2398,11 +2370,6 @@ impl MetalDecoderBackend {
     }
 }
 
-#[inline]
-const fn is_plus_one_norm(kind: NormKind) -> bool {
-    matches!(kind, NormKind::OnePlusW | NormKind::Centered)
-}
-
 const fn choose_attn_splits_metal(eff_kv_len: usize, n_toks: usize) -> u32 {
     if n_toks >= 32 || eff_kv_len <= 256 {
         return 1;
@@ -2543,26 +2510,11 @@ impl DecoderBackend for MetalDecoderBackend {
     }
 
     fn swa_snapshot_layout(&self, _slot: usize) -> (usize, usize) {
-        let swa_layers = self
-            .kv_caches
-            .iter()
-            .filter(|c| matches!(c, LayerKvCache::SwaBf16 { .. }))
-            .count();
-        (swa_layers, self.swa_slot_bytes)
+        swa_snapshot_layout(&self.kv_caches, self.swa_slot_bytes)
     }
 
     fn mamba_snapshot_layout(&self, _slot: usize) -> Vec<(usize, usize)> {
-        self.kv_caches
-            .iter()
-            .filter_map(|c| match c {
-                LayerKvCache::Mamba2State {
-                    conv_slot_bytes,
-                    ssm_slot_bytes,
-                    ..
-                } => Some((*conv_slot_bytes, *ssm_slot_bytes)),
-                _ => None,
-            })
-            .collect()
+        mamba_snapshot_layout(&self.kv_caches)
     }
 
     fn dflash_snapshot_layer_bytes(&self, slot: usize) -> Vec<usize> {
@@ -2576,34 +2528,16 @@ impl DecoderBackend for MetalDecoderBackend {
     }
 
     fn copy_swa_snapshot_to_host(&self, slot: usize, snap: &mut SwaPrefixSnapshot) -> Result<()> {
-        let swa_off = slot * self.swa_slot_bytes;
-        let swa_end = swa_off + self.swa_slot_bytes;
-        let mut swa_idx = 0usize;
-        let mut mamba_idx = 0usize;
-        for cache in &self.kv_caches {
-            match cache {
-                LayerKvCache::SwaBf16 { k, v } => {
-                    snap.swa_k[swa_idx].copy_from_slice(&k.as_bytes()[swa_off..swa_end]);
-                    snap.swa_v[swa_idx].copy_from_slice(&v.as_bytes()[swa_off..swa_end]);
-                    swa_idx += 1;
-                }
-                LayerKvCache::Mamba2State {
-                    conv,
-                    ssm,
-                    conv_slot_bytes,
-                    ssm_slot_bytes,
-                } => {
-                    let cs = slot * *conv_slot_bytes;
-                    let ss = slot * *ssm_slot_bytes;
-                    snap.mamba_conv[mamba_idx]
-                        .copy_from_slice(&conv.as_bytes()[cs..cs + *conv_slot_bytes]);
-                    snap.mamba_ssm[mamba_idx]
-                        .copy_from_slice(&ssm.as_bytes()[ss..ss + *ssm_slot_bytes]);
-                    mamba_idx += 1;
-                }
-                _ => {}
-            }
-        }
+        copy_layer_kv_snapshot_to_host(
+            &self.kv_caches,
+            self.swa_slot_bytes,
+            slot,
+            snap,
+            |buf, start, end, dst| {
+                dst.copy_from_slice(&buf.as_bytes()[start..end]);
+                Ok::<(), anyhow::Error>(())
+            },
+        )?;
         if slot == 0
             && let Some(df) = self.dflash.as_ref()
         {
@@ -2617,34 +2551,16 @@ impl DecoderBackend for MetalDecoderBackend {
         slot: usize,
         snap: &SwaPrefixSnapshot,
     ) -> Result<()> {
-        let swa_off = slot * self.swa_slot_bytes;
-        let swa_end = swa_off + self.swa_slot_bytes;
-        let mut swa_idx = 0usize;
-        let mut mamba_idx = 0usize;
-        for cache in &mut self.kv_caches {
-            match cache {
-                LayerKvCache::SwaBf16 { k, v } => {
-                    k.as_bytes_mut()[swa_off..swa_end].copy_from_slice(&snap.swa_k[swa_idx]);
-                    v.as_bytes_mut()[swa_off..swa_end].copy_from_slice(&snap.swa_v[swa_idx]);
-                    swa_idx += 1;
-                }
-                LayerKvCache::Mamba2State {
-                    conv,
-                    ssm,
-                    conv_slot_bytes,
-                    ssm_slot_bytes,
-                } => {
-                    let cs = slot * *conv_slot_bytes;
-                    let ss = slot * *ssm_slot_bytes;
-                    conv.as_bytes_mut()[cs..cs + *conv_slot_bytes]
-                        .copy_from_slice(&snap.mamba_conv[mamba_idx]);
-                    ssm.as_bytes_mut()[ss..ss + *ssm_slot_bytes]
-                        .copy_from_slice(&snap.mamba_ssm[mamba_idx]);
-                    mamba_idx += 1;
-                }
-                _ => {}
-            }
-        }
+        restore_layer_kv_snapshot_from_host(
+            &mut self.kv_caches,
+            self.swa_slot_bytes,
+            slot,
+            snap,
+            |src, buf, start, end| {
+                buf.as_bytes_mut()[start..end].copy_from_slice(src);
+                Ok::<(), anyhow::Error>(())
+            },
+        )?;
         if slot == 0
             && let Some(df) = self.dflash.as_mut()
         {
