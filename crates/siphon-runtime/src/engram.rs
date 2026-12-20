@@ -440,13 +440,16 @@ pub fn compute_hash_multipliers(
 
 /// Applies DeepSeek-V4.1's exact Engram token normalizer:
 /// `NFKC -> NFD -> StripAccents -> Lowercase -> collapse [ \t\r\n]+ -> preserve single " " -> Strip`.
+///
+/// Matches Hugging Face `tokenizers::normalizers::StripAccents`, which strips all Unicode Mark
+/// categories (`Mn` nonspacing + `Mc` spacing combining + `Me` enclosing via `is_mark()`).
 #[must_use]
 pub fn normalize_engram_str(text: &str) -> String {
     let nfkc: String = text.nfkc().map(|(c, _)| c).collect();
     let stripped: String = nfkc
         .nfd()
         .map(|(c, _)| c)
-        .filter(|c| !c.is_mark_nonspacing())
+        .filter(|c| !c.is_mark())
         .flat_map(char::to_lowercase)
         .collect();
 
