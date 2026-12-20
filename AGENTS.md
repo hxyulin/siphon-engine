@@ -58,6 +58,11 @@ Wrap heavy Cargo builds, Clippy, and tests with `~/.local/bin/keel-lock`:
 
 ## Mandatory Verification Gates
 
+### Fast Iteration vs. Final Push Gate
+To avoid redundant full-workspace rebuilds and multi-SSH roundtrips during development:
+- **During iteration (and intermediate subagents)**: run **targeted** checks only (`cargo check -p <crate>` + `cargo test --release -p <crate> --lib <module>`), keep briefs focused (3–5 tightly-coupled items), reuse an active subagent via follow-up messages when editing the same large file, and batch remote Talos checks into **one single SSH script** (never 5–7 separate `scripts/remote.sh` calls).
+- **Final push / release gate (once before pushing)**: run the full matrix below.
+
 Run all applicable gates before committing or reporting completion:
 
 1. **Formatting & Dependency Hygiene**:

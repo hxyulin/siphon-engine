@@ -586,6 +586,49 @@ fn find_nvcc() -> PathBuf {
     PathBuf::from("nvcc")
 }
 
+/// Compiles a standalone CUDA `.cu` source file to `.cubin` bytes for `target` via NVRTC
+/// (falling back to `nvcc` according to `SIPHON_CUDA_JIT_COMPILER`).
+///
+/// Used by runtime kernel hot-reload when a `.cu` override is dropped into a JIT directory.
+pub fn compile_cuda_source_to_cubin(src: &Path, target: &EngineTarget) -> anyhow::Result<Vec<u8>> {
+    let EngineTarget::Cuda {
+        arch,
+        cluster16,
+        fast_math,
+    } = target
+    else {
+        bail!(
+            "compile_cuda_source_to_cubin requires a CUDA target, got {}",
+            target.backend()
+        );
+    };
+    let policy = CudaJitCompiler::from_env();
+    if policy != CudaJitCompiler::Nvcc {
+        match compile_cubin_nvrtc(src, arch, *cluster16, *fast_math) {
+            Ok(cubin) => return Ok(cubin),
+            Err(err) if policy == CudaJitCompiler::Nvrtc => return Err(err),
+            Err(err) => {
+                eprintln!(
+                    "[siphon-jit] NVRTC fallback to nvcc for {}: {err}",
+                    src.file_name().and_then(|s| s.to_str()).unwrap_or("module")
+                );
+            }
+        }
+    }
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let out_cubin = env::temp_dir().join(format!(
+        "siphon_hotreload_{}_{seq}.cubin",
+        std::process::id()
+    ));
+    let res = compile_cuda_cubin_nvcc(src, &out_cubin, arch, *cluster16, *fast_math);
+    let bytes = res.and_then(|()| {
+        fs::read(&out_cubin)
+            .with_context(|| format!("reading compiled cubin {}", out_cubin.display()))
+    });
+    let _ = fs::remove_file(&out_cubin);
+    bytes
+}
+
 fn compile_cuda_cubin(
     src: &Path,
     out_cubin: &Path,

@@ -30,8 +30,8 @@ pub use cpu::{
 };
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub use cuda::{
-    Dsv41CudaDSpark, Dsv41CudaDfly2, Dsv41CudaEngine, Dsv41CudaKernels, Dsv41CudaOptions,
-    Dsv41CudaSpecSession, Dsv41CudaState,
+    Dsv41CudaDSpark, Dsv41CudaDfly2, Dsv41CudaEngine, Dsv41CudaKernels, Dsv41CudaMemStats,
+    Dsv41CudaOptions, Dsv41CudaSpecSession, Dsv41CudaState, Dsv41EmbedStore,
 };
 pub use dfly2::{
     Dfly2AttentiveCorrectionConfig, Dfly2Config, Dfly2DraftOutput, Dfly2Drafter, Dfly2RopeConfig,

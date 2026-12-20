@@ -24,18 +24,25 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fs::File,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, RwLock},
+    time::Instant,
 };
 
 use anyhow::{Context as _, Result, bail, ensure};
-use cudarc::driver::{
-    CudaFunction, CudaModule, CudaSlice, CudaStream, DevicePtr as _, LaunchConfig,
+use cudarc::{
+    driver::{
+        CudaContext, CudaFunction, CudaModule, CudaSlice, CudaStream, DevicePtr as _, LaunchConfig,
+    },
+    nvrtc::Ptx,
 };
 use half::bf16;
+use memmap2::Mmap;
 use siphon::SamplingParams;
 use siphon_kernels::{
     CanonicalBundleSpec, CanonicalMoeKind, KernelJitCache, canonical_bundle_spec_for_dsv41,
+    jit::compile_cuda_source_to_cubin,
 };
 
 use crate::{
@@ -56,17 +63,18 @@ use crate::{
         cpu::{precompute_rope_inv_freq, rms_norm_f32, sigmoid_f32},
         pp_net::Dsv41Stage0Client,
         spec::verify_full_vocab_coupled,
-        weights::{Dsv41HcWeights, Dsv41MoeWeights, SafetensorsShardIndex},
+        weights::{Dsv41HcWeights, Dsv41MoeWeights, SafetensorsShardIndex, spawn_readahead_shards},
     },
     dsv41_pack::Dsv41QuantManifest,
     engram::{EngramDiskStore, NgramHashState, load_or_build_compressed_token_map},
-    gpu::{Gpu, KernelArgs, load_module},
+    gpu::{Gpu, GpuArchCaps, KernelArgs, load_module},
     host_sampling::sample_logits_host,
+    jit::{ENV_JIT_DIR, JitRegistry, kernel_bundle_dir},
     nvfp4_host::bf16_bits_to_f32,
     prompt_lookup::{MAX_LOOKUP_DRAFT, PromptLookup},
 };
 
-/// Runtime precision options for [`Dsv41CudaEngine`].
+/// Runtime precision and residency options for [`Dsv41CudaEngine`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Dsv41CudaOptions {
     /// Store `compress_ratio > 0` compressed KV caches in model-native block-16 NVFP4
@@ -79,15 +87,23 @@ pub struct Dsv41CudaOptions {
     /// Quantize `lm_head` (`head.weight`) to per-row symmetric INT8 at load time and execute
     /// via `laminar_gemv_int8_rowwise_f32` (`2x` smaller `lm_head` bandwidth).
     pub int8_lm_head: bool,
+    /// Keep `embed.weight` (`1.32 GiB` per host at `[129280, 5120]` BF16) host-resident via
+    /// zero-copy `Mmap` (or `HostVec` for in-memory weights) and gather only the `1–6` active rows
+    /// (`10–60 KiB`) per step before HtoD transfer.
+    ///
+    /// Defaults to `true` (`~2.64 GiB` saved across 2× DGX Sparks with `< 5 µs` CPU lookup!).
+    pub host_embed: bool,
 }
 
 impl Dsv41CudaOptions {
-    /// Default options for `cfg` (`kv_nvfp4 = cfg.head_dim >= 512`, `int8_lm_head = false`).
+    /// Default options for `cfg` (`kv_nvfp4 = cfg.head_dim >= 512`, `int8_lm_head = false`,
+    /// `host_embed = true`).
     #[must_use]
     pub const fn for_config(cfg: &Dsv41Config) -> Self {
         Self {
             kv_nvfp4: cfg.head_dim >= 512,
             int8_lm_head: false,
+            host_embed: true,
         }
     }
 }
@@ -719,13 +735,16 @@ struct Dsv41CudaGlueKernels {
 }
 
 impl Dsv41CudaGlueKernels {
-    fn compile_and_load(gpu: &Gpu) -> Result<Self> {
+    fn compile_and_load_on(ctx: &Arc<CudaContext>) -> Result<Self> {
         let ptx = cudarc::nvrtc::compile_ptx(DSV41_GLUE_CUDA_SRC)
             .context("compiling DeepSeek-V4.1 NVRTC elementwise/gather glue PTX")?;
-        let module = gpu
-            .context()
+        let module = ctx
             .load_module(ptx)
             .context("loading DeepSeek-V4.1 glue CUDA module")?;
+        Self::from_module(module)
+    }
+
+    fn from_module(module: Arc<CudaModule>) -> Result<Self> {
         let req = |name: &str| {
             module
                 .load_function(name)
@@ -793,6 +812,15 @@ impl GpuMoeCsrScratch {
             eh_rot_bf16: stream.alloc_zeros::<u16>((cap_slots * inter).max(1))?,
         })
     }
+
+    fn gpu_bytes(&self) -> u64 {
+        ((self.unique_expert_ids.len()
+            + self.csr_offsets.len()
+            + self.sorted_tok_slot.len()
+            + self.num_unique_out.len())
+            * size_of::<u32>()
+            + (self.x_rot_bf16.len() + self.eh_rot_bf16.len()) * size_of::<u16>()) as u64
+    }
 }
 
 /// Loaded canonical Laminar `laminar_*` CUDA functions for DeepSeek-V4.1-Flash.
@@ -838,38 +866,147 @@ pub struct Dsv41CudaKernels {
     pub moe_nvfp4_pe_w2_combine_csr: Option<CudaFunction>,
     pub moe_bf16_gate_up_swiglu: Option<CudaFunction>,
     pub moe_bf16_down_combine: Option<CudaFunction>,
-    glue: Dsv41CudaGlueKernels,
+    glue: Arc<Dsv41CudaGlueKernels>,
     _module: Arc<CudaModule>,
+    _override_modules: Vec<Arc<CudaModule>>,
+}
+
+fn load_canonical_module_from_cache(
+    ctx: &Arc<CudaContext>,
+    cache: &KernelJitCache,
+    arch_caps: &GpuArchCaps,
+    bundle_spec: &CanonicalBundleSpec,
+) -> Result<Arc<CudaModule>> {
+    let target = arch_caps.to_engine_target();
+    let stem = "laminar_dsv41";
+    let artifact = cache
+        .compile_canonical_cuda_bundle(&target, stem, bundle_spec)
+        .context("compiling canonical DeepSeek-V4.1 CUDA kernel bundle")?;
+    let cubin_bytes = std::fs::read(&artifact.artifact_path).with_context(|| {
+        format!(
+            "reading compiled canonical cubin {}",
+            artifact.artifact_path.display()
+        )
+    })?;
+    load_module(ctx, stem, &cubin_bytes)
 }
 
 impl Dsv41CudaKernels {
     /// Compiles (or hits disk cache for) the exact minimal canonical CUDA bundle for
-    /// `bundle_spec` via [`KernelJitCache`] and binds all `laminar_*` entry points.
+    /// `bundle_spec` via [`KernelJitCache`] (or `SIPHON_JIT_DIR` / `--kernels` if set) and binds
+    /// all `laminar_*` entry points.
     pub fn compile_and_load(gpu: &Gpu, bundle_spec: &CanonicalBundleSpec) -> Result<Self> {
-        let target = gpu.arch_caps().to_engine_target();
-        let cache = KernelJitCache::default_root();
+        Self::compile_and_load_with_dir(gpu.context(), &gpu.arch_caps(), bundle_spec, None, None)
+    }
+
+    /// Loads or hot-reloads canonical Laminar `laminar_*` kernels via `cuModuleLoadData`.
+    ///
+    /// - When `jit_dir` is `Some(path)`: supports a direct `.cubin`/`.ptx`/`.cu` file, a flat
+    ///   override directory (`manifest.json`, `laminar_dsv41.{cubin,ptx,cu}`, and/or per-function
+    ///   `<laminar_fn>.{cubin,ptx,cu}` overrides), or a `KernelJitCache` root directory.
+    /// - When `jit_dir` is `None`: honors `--kernels` / `SIPHON_JIT_DIR` if set, otherwise reads
+    ///   fresh from [`KernelJitCache::default_root()`] (picking up updated `.cubin` files on disk!).
+    /// - Reuses `reuse_glue` whenever no `dsv41_glue` override is present so hot-reload avoids
+    ///   recompiling glue PTX (`< 15 ms` total reload!).
+    fn compile_and_load_with_dir(
+        ctx: &Arc<CudaContext>,
+        arch_caps: &GpuArchCaps,
+        bundle_spec: &CanonicalBundleSpec,
+        jit_dir: Option<&Path>,
+        reuse_glue: Option<&Arc<Dsv41CudaGlueKernels>>,
+    ) -> Result<Self> {
         let stem = "laminar_dsv41";
-        let artifact = cache
-            .compile_canonical_cuda_bundle(&target, stem, bundle_spec)
-            .context("compiling canonical DeepSeek-V4.1 CUDA kernel bundle")?;
-        let cubin_bytes = std::fs::read(&artifact.artifact_path).with_context(|| {
-            format!(
-                "reading compiled canonical cubin {}",
-                artifact.artifact_path.display()
-            )
-        })?;
-        let module = load_module(gpu.context(), stem, &cubin_bytes)?;
-        let glue = Dsv41CudaGlueKernels::compile_and_load(gpu)?;
-        Self::load(module, glue, bundle_spec)
+        let target = arch_caps.to_engine_target();
+        let effective_dir: Option<PathBuf> = jit_dir
+            .map(Path::to_path_buf)
+            .or_else(kernel_bundle_dir)
+            .or_else(|| {
+                std::env::var(ENV_JIT_DIR)
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(PathBuf::from)
+            });
+
+        let (module, registry) = if let Some(ref path) = effective_dir {
+            if path.is_file() {
+                let ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or_default();
+                let loaded = if ext.eq_ignore_ascii_case("cubin") {
+                    let bytes = std::fs::read(path)
+                        .with_context(|| format!("reading hot-reload cubin {}", path.display()))?;
+                    load_module(ctx, stem, &bytes)?
+                } else if ext.eq_ignore_ascii_case("ptx") {
+                    let text = std::fs::read_to_string(path)
+                        .with_context(|| format!("reading hot-reload PTX {}", path.display()))?;
+                    ctx.load_module(Ptx::from_src(text))
+                        .with_context(|| format!("loading hot-reload PTX {}", path.display()))?
+                } else if ext.eq_ignore_ascii_case("cu") {
+                    let cubin = compile_cuda_source_to_cubin(path, &target)?;
+                    load_module(ctx, stem, &cubin)?
+                } else {
+                    bail!(
+                        "unsupported hot-reload kernel file {} (expected .cubin, .ptx, or .cu)",
+                        path.display()
+                    );
+                };
+                (loaded, None)
+            } else {
+                ensure!(
+                    path.is_dir(),
+                    "hot-reload kernel directory {} does not exist or is not a directory",
+                    path.display()
+                );
+                let reg = JitRegistry::from_dir(path, &arch_caps.arch_name(), Vec::new())?;
+                let loaded = if let Some(m) = reg.load_module_override(ctx, stem)? {
+                    m
+                } else if path.join(format!("{stem}.cu")).is_file() {
+                    let cu_path = path.join(format!("{stem}.cu"));
+                    let cubin = compile_cuda_source_to_cubin(&cu_path, &target)?;
+                    load_module(ctx, stem, &cubin)?
+                } else if path.join(target.cache_key()).is_dir() {
+                    let custom_cache = KernelJitCache::new(path);
+                    load_canonical_module_from_cache(ctx, &custom_cache, arch_caps, bundle_spec)?
+                } else {
+                    let default_cache = KernelJitCache::default_root();
+                    load_canonical_module_from_cache(ctx, &default_cache, arch_caps, bundle_spec)?
+                };
+                (loaded, Some(reg))
+            }
+        } else {
+            let cache = KernelJitCache::default_root();
+            let loaded = load_canonical_module_from_cache(ctx, &cache, arch_caps, bundle_spec)?;
+            (loaded, None)
+        };
+
+        let glue = if let Some(ref reg) = registry
+            && let Some(glue_mod) = reg.load_module_override(ctx, "dsv41_glue")?
+        {
+            Arc::new(Dsv41CudaGlueKernels::from_module(glue_mod)?)
+        } else if let Some(existing) = reuse_glue {
+            Arc::clone(existing)
+        } else {
+            Arc::new(Dsv41CudaGlueKernels::compile_and_load_on(ctx)?)
+        };
+
+        Self::load(ctx, module, registry.as_ref(), glue, bundle_spec)
     }
 
     fn load(
+        ctx: &Arc<CudaContext>,
         module: Arc<CudaModule>,
-        glue: Dsv41CudaGlueKernels,
+        registry: Option<&JitRegistry>,
+        glue: Arc<Dsv41CudaGlueKernels>,
         bundle_spec: &CanonicalBundleSpec,
     ) -> Result<Self> {
         let selected: BTreeSet<&str> = bundle_spec.selected_kernel_names().into_iter().collect();
-        let req = |name: &str| {
+        let req = |name: &str| -> Result<CudaFunction> {
+            if let Some(reg) = registry
+                && let Some(func) = reg.load_function_override(ctx, name)?
+            {
+                return Ok(func);
+            }
             module
                 .load_function(name)
                 .with_context(|| format!("loading canonical CUDA kernel `{name}`"))
@@ -881,7 +1018,7 @@ impl Dsv41CudaKernels {
                 Ok(None)
             }
         };
-        Ok(Self {
+        let loaded = Self {
             rmsnorm_bf16: req("laminar_rmsnorm_bf16")?,
             gemm_bf16: req("laminar_gemm_bf16")?,
             gemm_bf16_small_n: req("laminar_gemm_bf16_small_n")?,
@@ -925,7 +1062,9 @@ impl Dsv41CudaKernels {
             moe_bf16_down_combine: opt("laminar_moe_bf16_down_combine")?,
             glue,
             _module: module,
-        })
+            _override_modules: registry.map_or_else(Vec::new, JitRegistry::cached_override_modules),
+        };
+        Ok(loaded)
     }
 
     const fn supports_expert(&self, w: &Dsv41ExpertWeight) -> bool {
@@ -3360,6 +3499,13 @@ impl GpuLinearWeight {
             Self::Bf16 { out_dim, .. } | Self::Fp8B32Ue8m0 { out_dim, .. } => *out_dim,
         }
     }
+
+    fn gpu_bytes(&self) -> u64 {
+        match self {
+            Self::Bf16 { data, .. } => (data.len() * size_of::<u16>()) as u64,
+            Self::Fp8B32Ue8m0 { weight, scale, .. } => (weight.len() + scale.len()) as u64,
+        }
+    }
 }
 
 fn linear_to_bf16_bytes(w: &Dsv41LinearWeight) -> Vec<u8> {
@@ -3426,6 +3572,374 @@ impl GpuHeadWeight {
         } else {
             Ok(Self::Linear(GpuLinearWeight::upload(stream, w)?))
         }
+    }
+
+    fn gpu_bytes(&self) -> u64 {
+        match self {
+            Self::Linear(w) => w.gpu_bytes(),
+            Self::Int8Rowwise { weight, scale, .. } => {
+                (weight.len() + scale.len() * size_of::<f32>()) as u64
+            }
+        }
+    }
+}
+
+fn linear_to_bf16_vec(w: &Dsv41LinearWeight) -> Vec<u16> {
+    match w {
+        Dsv41LinearWeight::Bf16 { data, .. } => data.clone(),
+        Dsv41LinearWeight::Fp32 { data, .. } => f32_slice_to_bf16_bits(data),
+        Dsv41LinearWeight::Fp8B32Ue8m0 {
+            weight,
+            scale,
+            out_dim,
+            in_dim,
+        } => {
+            let s_stride = in_dim.div_ceil(32);
+            let mut bf16_rows = vec![0u16; out_dim * in_dim];
+            for r in 0..*out_dim {
+                let s_row = (r / 32) * s_stride;
+                for c in 0..*in_dim {
+                    let sc = crate::nvfp4_host::ue8m0_to_f32(scale[s_row + c / 32]);
+                    let v = crate::nvfp4_host::fp8_e4m3_to_f32(weight[r * *in_dim + c]) * sc;
+                    bf16_rows[r * *in_dim + c] = bf16::from_f32(v).to_bits();
+                }
+            }
+            bf16_rows
+        }
+    }
+}
+
+/// Token embedding storage for [`Dsv41CudaEngine`], [`Dsv41CudaDSpark`], and [`Dsv41CudaDfly2`].
+///
+/// Keeping `embed.weight` (`[129280, 5120]` BF16 = `1.32 GiB` per host) host-resident via
+/// [`Self::HostMmap`] frees `~2.64 GiB` across a 2× DGX Spark cluster while gathering only the
+/// `1–6` active rows (`10–60 KiB`) per step in `< 5 µs`.
+pub enum Dsv41EmbedStore {
+    /// Full `[vocab_size, hidden_size]` BF16 table resident in GPU VRAM.
+    Gpu {
+        table: CudaSlice<u16>,
+        vocab_size: usize,
+        hidden_size: usize,
+    },
+    /// Zero-copy read-only `Mmap` over the checkpoint's `embed.weight` BF16 safetensors shard
+    /// (`0 B` GPU VRAM; reads only the `1–6` active rows on CPU before HtoD copy).
+    HostMmap {
+        _file: File,
+        mmap: Mmap,
+        data_offset: usize,
+        vocab_size: usize,
+        hidden_size: usize,
+    },
+    /// In-memory host BF16 table (used for synthetic tests or non-BF16 embed checkpoints when
+    /// `host_embed = true`).
+    HostVec {
+        data: Vec<u16>,
+        vocab_size: usize,
+        hidden_size: usize,
+    },
+}
+
+impl Dsv41EmbedStore {
+    fn from_linear(
+        stream: &Arc<CudaStream>,
+        w: &Dsv41LinearWeight,
+        host_embed: bool,
+    ) -> Result<Self> {
+        let vocab_size = w.out_dim();
+        let hidden_size = w.in_dim();
+        if host_embed {
+            Ok(Self::HostVec {
+                data: linear_to_bf16_vec(w),
+                vocab_size,
+                hidden_size,
+            })
+        } else {
+            Ok(Self::Gpu {
+                table: upload_bf16_table(stream, w)?,
+                vocab_size,
+                hidden_size,
+            })
+        }
+    }
+
+    fn from_reader(
+        stream: &Arc<CudaStream>,
+        reader: &mut SafetensorsShardIndex,
+        prefix: &str,
+        host_embed: bool,
+    ) -> Result<Self> {
+        let w_name = format!("{prefix}.weight");
+        if host_embed {
+            if let Some(m) = reader.open_standalone_mmap_bf16_2d(&w_name)? {
+                return Ok(Self::HostMmap {
+                    _file: m.file,
+                    mmap: m.mmap,
+                    data_offset: m.data_offset,
+                    vocab_size: m.rows,
+                    hidden_size: m.cols,
+                });
+            }
+            let host = reader.load_linear(prefix)?;
+            let vocab_size = host.out_dim();
+            let hidden_size = host.in_dim();
+            Ok(Self::HostVec {
+                data: linear_to_bf16_vec(&host),
+                vocab_size,
+                hidden_size,
+            })
+        } else {
+            let loc = reader
+                .tensors
+                .get(&w_name)
+                .ok_or_else(|| anyhow::anyhow!("missing tensor `{w_name}`"))?;
+            ensure!(
+                loc.shape.len() == 2,
+                "expected 2D embed `{w_name}`, got {:?}",
+                loc.shape
+            );
+            let vocab_size = loc.shape[0];
+            let hidden_size = loc.shape[1];
+            let table = upload_bf16_table_from_reader(stream, reader, prefix)?;
+            Ok(Self::Gpu {
+                table,
+                vocab_size,
+                hidden_size,
+            })
+        }
+    }
+
+    /// Bytes occupied in GPU VRAM (`0` for `HostMmap` and `HostVec`).
+    #[must_use]
+    pub fn gpu_bytes(&self) -> u64 {
+        match self {
+            Self::Gpu { table, .. } => (table.len() * size_of::<u16>()) as u64,
+            Self::HostMmap { .. } | Self::HostVec { .. } => 0,
+        }
+    }
+
+    /// Logical BF16 table bytes kept on host/mmap (`0` for `Gpu`).
+    #[must_use]
+    pub const fn host_bytes(&self) -> u64 {
+        match self {
+            Self::Gpu { .. } => 0,
+            Self::HostMmap {
+                vocab_size,
+                hidden_size,
+                ..
+            }
+            | Self::HostVec {
+                vocab_size,
+                hidden_size,
+                ..
+            } => (*vocab_size * *hidden_size * size_of::<u16>()) as u64,
+        }
+    }
+
+    /// Concise residency mode label for `[dsv41-mem]` diagnostics.
+    #[must_use]
+    pub const fn mode_label(&self) -> &'static str {
+        match self {
+            Self::Gpu { .. } => "gpu",
+            Self::HostMmap { .. } => "host-mmap",
+            Self::HostVec { .. } => "host-vec",
+        }
+    }
+
+    fn gather_host_rows_bf16(&self, tokens: &[u32], hidden_size: usize) -> Result<Vec<u16>> {
+        let mut out = Vec::with_capacity(tokens.len() * hidden_size);
+        match self {
+            Self::HostMmap {
+                mmap,
+                data_offset,
+                vocab_size,
+                hidden_size: d,
+                ..
+            } => {
+                ensure!(
+                    *d == hidden_size,
+                    "embed hidden_size ({d}) != expected ({hidden_size})"
+                );
+                let row_bytes = hidden_size * size_of::<u16>();
+                for &tok in tokens {
+                    let row = tok as usize;
+                    ensure!(
+                        row < *vocab_size,
+                        "embed token id {row} out of bounds (vocab_size={vocab_size})"
+                    );
+                    let off = *data_offset + row * row_bytes;
+                    let slice = &mmap[off..off + row_bytes];
+                    #[cfg(target_endian = "little")]
+                    {
+                        // SAFETY: `u16` accepts any bit pattern; `align_to` validates alignment.
+                        let (pre, mid, suf) = unsafe { slice.align_to::<u16>() };
+                        if pre.is_empty() && suf.is_empty() {
+                            out.extend_from_slice(mid);
+                            continue;
+                        }
+                    }
+                    for ch in slice.as_chunks::<2>().0 {
+                        out.push(u16::from_le_bytes(*ch));
+                    }
+                }
+            }
+            Self::HostVec {
+                data,
+                vocab_size,
+                hidden_size: d,
+            } => {
+                ensure!(
+                    *d == hidden_size,
+                    "embed hidden_size ({d}) != expected ({hidden_size})"
+                );
+                for &tok in tokens {
+                    let row = tok as usize;
+                    ensure!(
+                        row < *vocab_size,
+                        "embed token id {row} out of bounds (vocab_size={vocab_size})"
+                    );
+                    out.extend_from_slice(&data[row * hidden_size..(row + 1) * hidden_size]);
+                }
+            }
+            Self::Gpu { .. } => bail!("gather_host_rows_bf16 called on GPU embed store"),
+        }
+        Ok(out)
+    }
+
+    /// Gathers `tokens` into `dst_gpu` (`[tokens.len(), hc_mult, dim]` BF16).
+    ///
+    /// On `HostMmap` / `HostVec`, copies ONLY the tiny `[tokens.len(), dim]` BF16 slice (`10 KiB`
+    /// per token!) over HtoD, then expands across `hc_mult` streams on GPU when `hc_mult > 1`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared GPU/host-mmap embed gather helper across backbone, DSpark, and DFly-2"
+    )]
+    fn gather_expand_to_gpu(
+        &self,
+        kernels: &Dsv41CudaKernels,
+        stream: &Arc<CudaStream>,
+        tokens: &[u32],
+        tok_ids_gpu: &mut CudaSlice<u32>,
+        row_scratch_gpu: Option<&mut CudaSlice<u16>>,
+        dst_gpu: &mut CudaSlice<u16>,
+        hc_mult: usize,
+        dim: usize,
+    ) -> Result<()> {
+        let n_toks = tokens.len();
+        match self {
+            Self::Gpu { table, .. } => {
+                stream.memcpy_htod(tokens, &mut tok_ids_gpu.slice_mut(0..n_toks))?;
+                kernels.launch_embed_gather_expand_bf16(
+                    stream,
+                    table.device_ptr(stream).0,
+                    tok_ids_gpu.device_ptr(stream).0,
+                    dst_gpu.device_ptr(stream).0,
+                    n_toks,
+                    hc_mult,
+                    dim,
+                )
+            }
+            Self::HostMmap { .. } | Self::HostVec { .. } => {
+                let rows = self.gather_host_rows_bf16(tokens, dim)?;
+                if hc_mult == 1 {
+                    stream.memcpy_htod(&rows, &mut dst_gpu.slice_mut(0..n_toks * dim))?;
+                    Ok(())
+                } else {
+                    let scratch = row_scratch_gpu.ok_or_else(|| {
+                        anyhow::anyhow!("row_scratch_gpu required when hc_mult ({hc_mult}) > 1")
+                    })?;
+                    stream.memcpy_htod(&rows, &mut scratch.slice_mut(0..n_toks * dim))?;
+                    kernels.launch_expand_hc_bf16(
+                        stream,
+                        scratch.device_ptr(stream).0,
+                        dst_gpu.device_ptr(stream).0,
+                        n_toks,
+                        hc_mult,
+                        dim,
+                    )
+                }
+            }
+        }
+    }
+
+    /// Gathers a single token row (`[1, dim]` BF16) into `dst_gpu` for DFly-2 `hidden_correction`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "DFly-2 single-token embed helper"
+    )]
+    fn gather_single_row_to_gpu(
+        &self,
+        kernels: &Dsv41CudaKernels,
+        stream: &Arc<CudaStream>,
+        known_host_tok: Option<u32>,
+        device_tok_slice: &cudarc::driver::CudaView<'_, u32>,
+        device_tok_ptr: u64,
+        dst_gpu: &mut CudaSlice<u16>,
+        dim: usize,
+    ) -> Result<()> {
+        match self {
+            Self::Gpu { table, .. } => kernels.launch_embed_gather_expand_bf16(
+                stream,
+                table.device_ptr(stream).0,
+                device_tok_ptr,
+                dst_gpu.device_ptr(stream).0,
+                1,
+                1,
+                dim,
+            ),
+            Self::HostMmap { .. } | Self::HostVec { .. } => {
+                let tok = match known_host_tok {
+                    Some(t) => t,
+                    None => stream.clone_dtoh(device_tok_slice)?[0],
+                };
+                let row = self.gather_host_rows_bf16(&[tok], dim)?;
+                stream.memcpy_htod(&row, &mut dst_gpu.slice_mut(0..dim))?;
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Structured GPU & host memory residency breakdown for `[dsv41-mem]` diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Dsv41CudaMemStats {
+    pub stage_start: usize,
+    pub stage_end: usize,
+    pub gpu_backbone_bytes: u64,
+    pub gpu_drafter_bytes: u64,
+    pub gpu_kv_bytes: u64,
+    pub gpu_scratch_bytes: u64,
+    pub host_embed_bytes: u64,
+    pub embed_mode: &'static str,
+    pub engram_lru_bytes: u64,
+}
+
+impl Dsv41CudaMemStats {
+    /// Total GPU VRAM allocated across backbone, drafter(s), KV caches, and scratch arenas.
+    #[must_use]
+    pub const fn gpu_total_bytes(&self) -> u64 {
+        self.gpu_backbone_bytes
+            + self.gpu_drafter_bytes
+            + self.gpu_kv_bytes
+            + self.gpu_scratch_bytes
+    }
+
+    /// Formats a clean single-line `[dsv41-mem]` breakdown in GiB.
+    #[must_use]
+    pub fn format_summary(&self) -> String {
+        const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+        format!(
+            "[dsv41-mem] stage=[{}..{}) | GPU backbone={:.2} GiB | GPU drafter={:.2} GiB | GPU KV={:.3} GiB | GPU scratch={:.3} GiB | GPU total={:.2} GiB | Host/mmap embed={:.2} GiB ({}) | Engram LRU={:.2} GiB",
+            self.stage_start,
+            self.stage_end,
+            self.gpu_backbone_bytes as f64 / GIB,
+            self.gpu_drafter_bytes as f64 / GIB,
+            self.gpu_kv_bytes as f64 / GIB,
+            self.gpu_scratch_bytes as f64 / GIB,
+            self.gpu_total_bytes() as f64 / GIB,
+            self.host_embed_bytes as f64 / GIB,
+            self.embed_mode,
+            self.engram_lru_bytes as f64 / GIB,
+        )
     }
 }
 
@@ -3523,6 +4037,19 @@ impl GpuExpertWeight {
             }),
         }
     }
+
+    fn gpu_bytes(&self) -> u64 {
+        match self {
+            Self::Bf16 { data } => (data.len() * size_of::<u16>()) as u64,
+            Self::Nvfp4Pe { weight, scale, gs2 } => {
+                (weight.len() + scale.len() + gs2.len() * size_of::<f32>()) as u64
+            }
+            Self::Mxfp4 { weight, scale } => (weight.len() + scale.len()) as u64,
+            Self::AbsVq4d256 { codes, scales, .. } | Self::AbsVq4096 { codes, scales, .. } => {
+                (codes.len() + scales.len() * size_of::<u16>()) as u64
+            }
+        }
+    }
 }
 
 struct GpuHcWeights {
@@ -3550,6 +4077,11 @@ impl GpuHcWeights {
             scale: stream.clone_htod(&hc_w.scale)?,
         })
     }
+
+    fn gpu_bytes(&self) -> u64 {
+        self.fn_w_bf16.gpu_bytes()
+            + ((self.base.len() + self.scale.len()) * size_of::<f32>()) as u64
+    }
 }
 
 struct GpuEngramWeights {
@@ -3561,11 +4093,25 @@ struct GpuEngramWeights {
     in_dim: usize,
 }
 
+impl GpuEngramWeights {
+    fn gpu_bytes(&self) -> u64 {
+        self.wk.gpu_bytes() + self.wv.gpu_bytes() + (self.qk_weight.len() * size_of::<u16>()) as u64
+    }
+}
+
 struct GpuCompressorWeights {
     norm_bf16: CudaSlice<u16>,
     norm_f32: Vec<f32>,
     wkv: GpuLinearWeight,
     wgate: Option<GpuLinearWeight>,
+}
+
+impl GpuCompressorWeights {
+    fn gpu_bytes(&self) -> u64 {
+        (self.norm_bf16.len() * size_of::<u16>()) as u64
+            + self.wkv.gpu_bytes()
+            + self.wgate.as_ref().map_or(0, GpuLinearWeight::gpu_bytes)
+    }
 }
 
 struct GpuIndexerWeights {
@@ -3574,6 +4120,18 @@ struct GpuIndexerWeights {
     weights_proj: GpuLinearWeight,
     wk: Option<GpuLinearWeight>,
     k_norm_bf16: Option<CudaSlice<u16>>,
+}
+
+impl GpuIndexerWeights {
+    fn gpu_bytes(&self) -> u64 {
+        self.wq_b.gpu_bytes()
+            + self.weights_proj.gpu_bytes()
+            + self.wk.as_ref().map_or(0, GpuLinearWeight::gpu_bytes)
+            + self
+                .k_norm_bf16
+                .as_ref()
+                .map_or(0, |b| (b.len() * size_of::<u16>()) as u64)
+    }
 }
 
 struct GpuAttentionWeights {
@@ -3587,6 +4145,30 @@ struct GpuAttentionWeights {
     wo_b: GpuLinearWeight,
     compressor: Option<GpuCompressorWeights>,
     indexer: Option<GpuIndexerWeights>,
+}
+
+impl GpuAttentionWeights {
+    fn gpu_bytes(&self) -> u64 {
+        (self.attn_sink.len() * size_of::<f32>()
+            + (self.q_norm.len() + self.kv_norm.len()) * size_of::<u16>()) as u64
+            + self.wq_a.gpu_bytes()
+            + self.wq_b.gpu_bytes()
+            + self.wkv.gpu_bytes()
+            + self
+                .wo_a_groups
+                .iter()
+                .map(GpuLinearWeight::gpu_bytes)
+                .sum::<u64>()
+            + self.wo_b.gpu_bytes()
+            + self
+                .compressor
+                .as_ref()
+                .map_or(0, GpuCompressorWeights::gpu_bytes)
+            + self
+                .indexer
+                .as_ref()
+                .map_or(0, GpuIndexerWeights::gpu_bytes)
+    }
 }
 
 struct GpuMoeWeights {
@@ -3612,6 +4194,17 @@ impl GpuMoeWeights {
             shared_w2: GpuLinearWeight::upload(stream, &ffn.shared_w2)?,
             shared_w3: GpuLinearWeight::upload(stream, &ffn.shared_w3)?,
         })
+    }
+
+    fn gpu_bytes(&self) -> u64 {
+        self.gate_weight.gpu_bytes()
+            + (self.gate_bias.len() * size_of::<f32>()) as u64
+            + self.experts_w1.gpu_bytes()
+            + self.experts_w2.gpu_bytes()
+            + self.experts_w3.gpu_bytes()
+            + self.shared_w1.gpu_bytes()
+            + self.shared_w2.gpu_bytes()
+            + self.shared_w3.gpu_bytes()
     }
 }
 
@@ -3712,6 +4305,15 @@ impl GpuLayerWeights {
             hc_attn: GpuHcWeights::upload(stream, &lw.hc_attn, hc, d)?,
             hc_ffn: GpuHcWeights::upload(stream, &lw.hc_ffn, hc, d)?,
         })
+    }
+
+    fn gpu_bytes(&self) -> u64 {
+        self.engram.as_ref().map_or(0, GpuEngramWeights::gpu_bytes)
+            + ((self.attn_norm.len() + self.ffn_norm.len()) * size_of::<u16>()) as u64
+            + self.attn.gpu_bytes()
+            + self.ffn.gpu_bytes()
+            + self.hc_attn.gpu_bytes()
+            + self.hc_ffn.gpu_bytes()
     }
 }
 
@@ -4433,6 +5035,10 @@ impl RopeTableGpu {
         self.max_pos = next_cap;
         Ok(())
     }
+
+    fn gpu_bytes(&self) -> u64 {
+        ((self.cos.len() + self.sin.len()) * size_of::<f32>()) as u64
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -4716,6 +5322,73 @@ impl GpuScratchArena {
         }
         Ok(())
     }
+
+    fn gpu_bytes(&self) -> u64 {
+        let u8_b =
+            self.cand_mask_gpu.len() + self.scratch_kv_cat_q.len() + self.scratch_kv_cat_s.len();
+        let u16_b = (self.h_gpu.len()
+            + self.scratch_h_alt.len()
+            + self.h_normed_gpu.len()
+            + self.scratch_mixes_bf16.len()
+            + self.pre_collapsed_gpu.len()
+            + self.x_in_gpu.len()
+            + self.scratch_ffn_out.len()
+            + self.scratch_qr_raw.len()
+            + self.scratch_qr.len()
+            + self.scratch_q.len()
+            + self.wkv_raw_gpu.len()
+            + self.wkv_normed_gpu.len()
+            + self.scratch_o.len()
+            + self.wo_proj_gpu.len()
+            + self.wo_g_in_gpu.len()
+            + self.wo_g_out_gpu.len()
+            + self.comp_raw.len()
+            + self.comp_normed.len()
+            + self.comp_sc_all.len()
+            + self.idx_k_raw.len()
+            + self.idx_k_normed.len()
+            + self.idx_q.len()
+            + self.idx_w_bf16.len()
+            + self.scratch_kv_cat.len()
+            + self.scratch_win_step.len()
+            + self.eng_in_gpu.len()
+            + self.eng_key_gpu.len()
+            + self.eng_val_gpu.len()
+            + self.router_logits_bf16.len()
+            + self.scratch_moe_hidden.len()
+            + self.sh_gate.len()
+            + self.sh_up.len()
+            + self.sh_act.len()
+            + self.sh_out.len()
+            + self.logits_bf16.len()
+            + self.dspark_taps_gpu.len()
+            + self.final_norm_history_gpu.len())
+            * size_of::<u16>();
+        let u32_f32_b = (self.tok_ids_gpu.len()
+            + self.pos_ids_gpu.len()
+            + self.cpos_gpu.len()
+            + self.pre_mix_gpu.len()
+            + self.scratch_mixes.len()
+            + self.scratch_pre.len()
+            + self.scratch_post.len()
+            + self.scratch_comb.len()
+            + self.scratch_ffn_pre.len()
+            + self.scratch_ffn_post.len()
+            + self.scratch_ffn_comb.len()
+            + self.idx_w_f32.len()
+            + self.scratch_scores.len()
+            + self.active_topk_gpu.len()
+            + self.cand_block_scores_gpu.len()
+            + self.cand_topk_blocks_gpu.len()
+            + self.scratch_topk_idxs.len()
+            + self.scratch_router_logits.len()
+            + self.topk_ids.len()
+            + self.topk_weights.len()
+            + self.logits_f32.len()
+            + self.argmax_ids.len())
+            * size_of::<u32>();
+        (u8_b + u16_b + u32_f32_b) as u64 + self.csr.gpu_bytes()
+    }
 }
 
 struct GpuLayerKvState {
@@ -4800,6 +5473,13 @@ impl GpuLayerKvState {
         self.comp_kv_state.fill(0.0);
         self.comp_score_state.fill(f32::NEG_INFINITY);
         Ok(())
+    }
+
+    fn gpu_bytes(&self) -> u64 {
+        ((self.window_kv_gpu.len() + self.compress_kv_gpu.len() + self.index_k_gpu.len())
+            * size_of::<u16>()
+            + self.compress_kv_q_gpu.len()
+            + self.compress_kv_s_gpu.len()) as u64
     }
 
     fn ensure_compress_cap(&mut self, stream: &Arc<CudaStream>, needed: usize) -> Result<()> {
@@ -5110,6 +5790,35 @@ impl Dsv41CudaState {
         self.seq_len = new_len;
         Ok(())
     }
+
+    /// Bytes currently allocated on GPU for KV, Compressor, Indexer, and SWA undo buffers.
+    #[must_use]
+    pub fn gpu_kv_bytes(&self) -> u64 {
+        let layer_kv: u64 = self.layers.iter().map(GpuLayerKvState::gpu_bytes).sum();
+        let undo: u64 = self
+            .win_undo_gpu
+            .iter()
+            .map(|b| (b.len() * size_of::<u16>()) as u64)
+            .sum();
+        layer_kv + undo
+    }
+
+    /// Bytes currently allocated on GPU for persistent scratch & drafter-tap buffers.
+    #[must_use]
+    pub fn gpu_scratch_bytes(&self) -> u64 {
+        let extra = ((self.last_final_norm_gpu.len()
+            + self.prev_final_norm_gpu.len()
+            + self.last_dspark_tap_gpu.len())
+            * size_of::<u16>()) as u64;
+        let topk_hist: u64 = self
+            .dfly2_last_topk_idxs_gpu
+            .values()
+            .chain(self.dfly2_prev_topk_gpu.values())
+            .chain(self.dfly2_topk_history_gpu.values())
+            .map(|(b, _)| (b.len() * size_of::<i32>()) as u64)
+            .sum();
+        self.scratch.gpu_bytes() + extra + topk_hist
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -5146,14 +5855,16 @@ enum Dsv41DsparkSource {
 /// systems like DGX Spark where double-buffering 105 GiB of host + device weights would OOM!).
 pub struct Dsv41CudaEngine {
     gpu: Gpu,
-    kernels: Arc<Dsv41CudaKernels>,
+    bundle_spec: CanonicalBundleSpec,
+    kernels: Arc<RwLock<Arc<Dsv41CudaKernels>>>,
     config: Dsv41Config,
     stage_start: usize,
     stage_end: usize,
     options: Dsv41CudaOptions,
+    engram_cache_bytes: usize,
     engram_token_map: Option<(Vec<i32>, usize)>,
     dspark_source: Option<Dsv41DsparkSource>,
-    embed_gpu: Option<CudaSlice<u16>>,
+    embed: Option<Dsv41EmbedStore>,
     layers: Vec<GpuLayerWeights>,
     final_norm: Option<CudaSlice<u16>>,
     head: Option<GpuHeadWeight>,
@@ -5173,7 +5884,7 @@ impl Dsv41CudaEngine {
     }
 
     /// Uploads `weights` onto CUDA device `device_ordinal` with explicit [`Dsv41CudaOptions`]
-    /// (`kv_nvfp4`, `int8_lm_head`). Drops all host layer weights after upload.
+    /// (`kv_nvfp4`, `int8_lm_head`, `host_embed`). Drops all host layer weights after upload.
     #[expect(
         clippy::too_many_lines,
         clippy::needless_pass_by_value,
@@ -5257,10 +5968,10 @@ impl Dsv41CudaEngine {
         }
         let kernels = Arc::new(Dsv41CudaKernels::compile_and_load(&gpu, &bundle_spec)?);
 
-        let embed_gpu = weights
+        let embed = weights
             .embed
             .as_ref()
-            .map(|e| upload_bf16_table(stream, e))
+            .map(|e| Dsv41EmbedStore::from_linear(stream, e, options.host_embed))
             .transpose()?;
 
         let mut gpu_layers = Vec::with_capacity(weights.layers.len());
@@ -5287,14 +5998,16 @@ impl Dsv41CudaEngine {
 
         Self::finish_init(
             gpu,
+            bundle_spec,
             kernels,
             cfg,
             weights.stage_start,
             weights.stage_end,
             options,
+            0,
             weights.engram_token_map.clone(),
             dspark_source,
-            embed_gpu,
+            embed,
             gpu_layers,
             final_norm,
             head,
@@ -5322,10 +6035,12 @@ impl Dsv41CudaEngine {
     }
 
     /// Streaming 1-layer-at-a-time CUDA loader with explicit [`Dsv41CudaOptions`] (`kv_nvfp4`,
-    /// `int8_lm_head`). Keeps **zero** host `Vec<u8>` layer weights in RAM after upload.
+    /// `int8_lm_head`, `host_embed`). Overlaps NVMe read-ahead (`POSIX_FADV_WILLNEED` +
+    /// `MADV_WILLNEED`) for layer `L + 1` with CUDA upload of layer `L`, skips unused `vision.*`
+    /// shards completely, and evicts finished shards via `MADV_DONTNEED` + `POSIX_FADV_DONTNEED`.
     #[expect(
         clippy::too_many_lines,
-        reason = "streams embed, 1-layer-at-a-time GPU uploads, norm/head, and Engram disk handles with zero host layer retention"
+        reason = "streams embed, pipelined 1-layer-at-a-time GPU uploads with 1-shard lookahead, norm/head, and Engram disk handles"
     )]
     pub fn load_dir_streaming_with_options(
         dir: &Path,
@@ -5365,13 +6080,17 @@ impl Dsv41CudaEngine {
         let is_first = stage_start == 0;
         let is_last = stage_end == cfg.num_hidden_layers;
 
-        // Zero-copy mmap -> CUDA upload of embed, then immediately evict unused shard(s).
-        let embed_gpu = if (is_first || is_last) && reader.contains("embed.weight") {
-            let uploaded = upload_bf16_table_from_reader(stream, &mut reader, "embed")?;
-            stream.synchronize()?;
-            let keep = reader.shard_paths_needed_after(stage_start, stage_end, is_last);
-            reader.evict_mmap_shards_not_in(&keep);
-            Some(uploaded)
+        // Embed: default `host_embed = true` keeps `1.32 GiB` BF16 table zero-copy host-mmapped
+        // (`0 B` GPU VRAM!); `host_embed = false` uploads to GPU and evicts unused shards.
+        let embed = if (is_first || is_last) && reader.contains("embed.weight") {
+            let store =
+                Dsv41EmbedStore::from_reader(stream, &mut reader, "embed", options.host_embed)?;
+            if !options.host_embed {
+                stream.synchronize()?;
+                let keep = reader.shard_paths_needed_after(stage_start, stage_end, is_last);
+                reader.evict_mmap_shards_not_in(&keep);
+            }
+            Some(store)
         } else {
             None
         };
@@ -5397,12 +6116,36 @@ impl Dsv41CudaEngine {
         } else {
             Some(load_or_build_compressed_token_map(dir)?)
         };
+        let active_engram_cache = if stage_engram_layers.is_empty() {
+            0
+        } else {
+            engram_cache_bytes
+        };
 
-        // Stream 1 decoder layer at a time directly from mmap -> CUDA (`POSIX_FADV_SEQUENTIAL`
-        // + `MADV_SEQUENTIAL`), then synchronize and immediately evict finished shards from OS
-        // page cache (`MADV_DONTNEED` + `POSIX_FADV_DONTNEED`) so unified RAM stays flat!
+        // Stream 1 decoder layer at a time directly from mmap -> CUDA with 1-shard lookahead
+        // (`POSIX_FADV_WILLNEED` + `MADV_WILLNEED` on layer `l + 1` overlapped with CUDA copy of
+        // layer `l`), then synchronize and immediately evict finished shards (`MADV_DONTNEED` +
+        // `POSIX_FADV_DONTNEED`) so OS page cache stays bounded to ~1–2 shards (~10 GiB)!
         let mut gpu_layers = Vec::with_capacity(stage_end - stage_start);
+        let mut prefetched_shards: BTreeSet<PathBuf> = BTreeSet::new();
+        let mut readahead_handle: Option<std::thread::JoinHandle<()>> = None;
         for l in stage_start..stage_end {
+            if l + 1 < stage_end {
+                let next_shards: Vec<PathBuf> = reader
+                    .shard_paths_for_layer(l + 1)
+                    .into_iter()
+                    .filter(|p| !reader.is_shard_mapped(p) && !prefetched_shards.contains(p))
+                    .collect();
+                if !next_shards.is_empty() {
+                    if let Some(prev) = readahead_handle.take() {
+                        let _ = prev.join();
+                    }
+                    for p in &next_shards {
+                        prefetched_shards.insert(p.clone());
+                    }
+                    readahead_handle = spawn_readahead_shards(next_shards);
+                }
+            }
             let gpu_layer = upload_layer_from_reader(
                 stream,
                 &mut reader,
@@ -5416,6 +6159,9 @@ impl Dsv41CudaEngine {
             stream.synchronize()?;
             let keep = reader.shard_paths_needed_after(l + 1, stage_end, is_last);
             reader.evict_mmap_shards_not_in(&keep);
+        }
+        if let Some(prev) = readahead_handle.take() {
+            let _ = prev.join();
         }
 
         let final_norm = if is_last {
@@ -5445,14 +6191,16 @@ impl Dsv41CudaEngine {
 
         Self::finish_init(
             gpu,
+            bundle_spec,
             kernels,
             cfg,
             stage_start,
             stage_end,
             options,
+            active_engram_cache,
             engram_token_map,
             dspark_source,
-            embed_gpu,
+            embed,
             gpu_layers,
             final_norm,
             head,
@@ -5462,14 +6210,16 @@ impl Dsv41CudaEngine {
     #[expect(clippy::too_many_arguments, reason = "shared constructor finalizer")]
     fn finish_init(
         gpu: Gpu,
+        bundle_spec: CanonicalBundleSpec,
         kernels: Arc<Dsv41CudaKernels>,
         config: Dsv41Config,
         stage_start: usize,
         stage_end: usize,
         options: Dsv41CudaOptions,
+        engram_cache_bytes: usize,
         engram_token_map: Option<(Vec<i32>, usize)>,
         dspark_source: Option<Dsv41DsparkSource>,
-        embed_gpu: Option<CudaSlice<u16>>,
+        embed: Option<Dsv41EmbedStore>,
         layers: Vec<GpuLayerWeights>,
         final_norm: Option<CudaSlice<u16>>,
         head: Option<GpuHeadWeight>,
@@ -5504,14 +6254,16 @@ impl Dsv41CudaEngine {
 
         Ok(Self {
             gpu,
-            kernels,
+            bundle_spec,
+            kernels: Arc::new(RwLock::new(kernels)),
             config,
             stage_start,
             stage_end,
             options,
+            engram_cache_bytes,
             engram_token_map,
             dspark_source,
-            embed_gpu,
+            embed,
             layers,
             final_norm,
             head,
@@ -5559,8 +6311,103 @@ impl Dsv41CudaEngine {
     }
 
     #[must_use]
-    pub fn kernels(&self) -> &Dsv41CudaKernels {
-        &self.kernels
+    pub fn kernels(&self) -> Arc<Dsv41CudaKernels> {
+        Arc::clone(&self.kernels.read().expect("kernels rwlock"))
+    }
+
+    #[must_use]
+    pub const fn embed_store(&self) -> Option<&Dsv41EmbedStore> {
+        self.embed.as_ref()
+    }
+
+    /// Hot-reloads Laminar CUDA kernels via `cuModuleLoadData` while keeping 100% of GPU weights
+    /// resident (**ZERO** weight reallocation, **ZERO** weight reload, `< 50 ms`).
+    ///
+    /// - `jit_dir = Some(dir)`: loads updated `.cubin`/`.ptx` (or compiles `.cu` via NVRTC/`nvcc`)
+    ///   from `dir`, atomically swaps `self.kernels`, and drops the previous `CudaModule`.
+    /// - `jit_dir = None`: re-reads fresh from [`KernelJitCache::default_root()`] (picking up any
+    ///   updated `.cubin` written into the cache directory!).
+    pub fn reload_kernels(&mut self, jit_dir: Option<&Path>) -> Result<()> {
+        self.reload_kernels_shared(jit_dir)
+    }
+
+    /// Shared-reference variant of [`Self::reload_kernels`] usable when the engine is held behind
+    /// `Arc<Dsv41CudaEngine>` (e.g. inside [`Dsv41CudaSpecSession`] or [`Dsv41Stage0Server`]).
+    pub fn reload_kernels_shared(&self, jit_dir: Option<&Path>) -> Result<()> {
+        // Ensure no in-flight kernels on our stream still reference the outgoing `CudaModule`.
+        self.gpu.stream().synchronize()?;
+        let existing_glue = Arc::clone(&self.kernels().glue);
+        let new_kernels = Dsv41CudaKernels::compile_and_load_with_dir(
+            self.gpu.context(),
+            &self.gpu.arch_caps(),
+            &self.bundle_spec,
+            jit_dir,
+            Some(&existing_glue),
+        )?;
+        // Atomic swap: new `CudaModule` is fully loaded BEFORE old `Arc<Dsv41CudaKernels>` drops.
+        let mut guard = self.kernels.write().expect("kernels rwlock");
+        let _old = std::mem::replace(&mut *guard, Arc::new(new_kernels));
+        Ok(())
+    }
+
+    /// Computes exact GPU & host memory residency breakdown for `[dsv41-mem]` logging.
+    #[must_use]
+    pub fn mem_stats(
+        &self,
+        state: Option<&Dsv41CudaState>,
+        dspark: Option<&Dsv41CudaDSpark>,
+        dfly2: Option<&Dsv41CudaDfly2>,
+    ) -> Dsv41CudaMemStats {
+        let layers_bytes: u64 = self.layers.iter().map(GpuLayerWeights::gpu_bytes).sum();
+        let embed_gpu_bytes = self.embed.as_ref().map_or(0, Dsv41EmbedStore::gpu_bytes);
+        let host_embed_bytes = self.embed.as_ref().map_or(0, Dsv41EmbedStore::host_bytes);
+        let embed_mode = self
+            .embed
+            .as_ref()
+            .map_or("none", Dsv41EmbedStore::mode_label);
+        let norm_bytes = self
+            .final_norm
+            .as_ref()
+            .map_or(0, |b| (b.len() * size_of::<u16>()) as u64);
+        let head_bytes = self.head.as_ref().map_or(0, GpuHeadWeight::gpu_bytes);
+        let misc_bytes = (self.ones_hc_dim.len() * size_of::<u16>()
+            + self.absvq_4d256_cb.len()
+            + self.absvq_4096_cb.len()) as u64
+            + self.swa_rope.lock().expect("swa_rope lock").gpu_bytes()
+            + self
+                .compress_rope
+                .lock()
+                .expect("compress_rope lock")
+                .gpu_bytes();
+        let gpu_backbone_bytes =
+            layers_bytes + embed_gpu_bytes + norm_bytes + head_bytes + misc_bytes;
+        let gpu_drafter_bytes = dspark.map_or(0, Dsv41CudaDSpark::gpu_bytes)
+            + dfly2.map_or(0, Dsv41CudaDfly2::gpu_bytes);
+        let gpu_kv_bytes = state.map_or(0, Dsv41CudaState::gpu_kv_bytes);
+        let gpu_scratch_bytes = state.map_or(0, Dsv41CudaState::gpu_scratch_bytes);
+        Dsv41CudaMemStats {
+            stage_start: self.stage_start,
+            stage_end: self.stage_end,
+            gpu_backbone_bytes,
+            gpu_drafter_bytes,
+            gpu_kv_bytes,
+            gpu_scratch_bytes,
+            host_embed_bytes,
+            embed_mode,
+            engram_lru_bytes: self.engram_cache_bytes as u64,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn first_layer_weight_ptr(&self) -> u64 {
+        self.layers
+            .first()
+            .map_or(0, |l| l.attn_norm.device_ptr(self.gpu.stream()).0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bundle_spec(&self) -> &CanonicalBundleSpec {
+        &self.bundle_spec
     }
 
     /// Allocates fresh per-sequence GPU KV / Compressor / Indexer / Engram state + persistent
@@ -5661,6 +6508,7 @@ impl Dsv41CudaEngine {
     ) -> Result<FastStageResult> {
         let cfg = &self.config;
         let stream = self.gpu.stream();
+        let kernels = self.kernels();
         let d = cfg.hidden_size;
         let hc = cfg.hc_mult;
         let inter = cfg.moe_intermediate_size;
@@ -5697,21 +6545,21 @@ impl Dsv41CudaEngine {
         // Load inputs into `state.scratch.h_gpu` and `state.scratch.pre_mix_gpu`.
         if is_first {
             let toks = input_ids.expect("validated above");
-            let embed_gpu = self
-                .embed_gpu
+            let embed = self
+                .embed
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("stage 0 missing embed"))?;
-            stream.memcpy_htod(toks, &mut state.scratch.tok_ids_gpu.slice_mut(0..seq_len))?;
-            self.kernels.launch_embed_gather_expand_bf16(
+            embed.gather_expand_to_gpu(
+                &kernels,
                 stream,
-                embed_gpu.device_ptr(stream).0,
-                state.scratch.tok_ids_gpu.device_ptr(stream).0,
-                state.scratch.h_gpu.device_ptr(stream).0,
-                seq_len,
+                toks,
+                &mut state.scratch.tok_ids_gpu,
+                Some(&mut state.scratch.x_in_gpu),
+                &mut state.scratch.h_gpu,
                 hc,
                 d,
             )?;
-            self.kernels.launch_init_pre_mix_f32(
+            kernels.launch_init_pre_mix_f32(
                 stream,
                 state.scratch.pre_mix_gpu.device_ptr(stream).0,
                 seq_len,
@@ -5858,21 +6706,21 @@ impl Dsv41CudaEngine {
                     &rows_bf16_u16,
                     &mut state.scratch.eng_in_gpu.slice_mut(0..total_elems),
                 )?;
-                self.kernels.launch_linear(
+                kernels.launch_linear(
                     stream,
                     &eng.wk,
                     state.scratch.eng_in_gpu.device_ptr(stream).0,
                     state.scratch.eng_key_gpu.device_ptr(stream).0,
                     seq_len,
                 )?;
-                self.kernels.launch_linear(
+                kernels.launch_linear(
                     stream,
                     &eng.wv,
                     state.scratch.eng_in_gpu.device_ptr(stream).0,
                     state.scratch.eng_val_gpu.device_ptr(stream).0,
                     seq_len,
                 )?;
-                self.kernels.launch_gated_stream_inject(
+                kernels.launch_gated_stream_inject(
                     stream,
                     state.scratch.h_gpu.device_ptr(stream).0,
                     state.scratch.eng_key_gpu.device_ptr(stream).0,
@@ -5895,7 +6743,7 @@ impl Dsv41CudaEngine {
                     .iter()
                     .position(|&id| id == layer_id)
             {
-                self.kernels.launch_stream_mean_scatter_bf16(
+                kernels.launch_stream_mean_scatter_bf16(
                     stream,
                     state.scratch.h_gpu.device_ptr(stream).0,
                     state.scratch.dspark_taps_gpu.device_ptr(stream).0,
@@ -5928,7 +6776,7 @@ impl Dsv41CudaEngine {
             }
 
             // 3. Attention sub-block: zero-sync mHC -> mhc_pre -> attn_norm -> Attn -> mhc_post.
-            self.kernels.run_hc_mixes_gpu(
+            kernels.run_hc_mixes_gpu(
                 stream,
                 &self.ones_hc_dim,
                 &state.scratch.h_gpu,
@@ -5946,7 +6794,7 @@ impl Dsv41CudaEngine {
                 cfg.hc_eps,
                 cfg.rms_norm_eps,
             )?;
-            self.kernels.launch_mhc_pre(
+            kernels.launch_mhc_pre(
                 stream,
                 state.scratch.h_gpu.device_ptr(stream).0,
                 state.scratch.pre_mix_gpu.device_ptr(stream).0,
@@ -5955,7 +6803,7 @@ impl Dsv41CudaEngine {
                 hc,
                 d,
             )?;
-            self.kernels.launch_rmsnorm(
+            kernels.launch_rmsnorm(
                 stream,
                 state.scratch.pre_collapsed_gpu.device_ptr(stream).0,
                 lw.attn_norm.device_ptr(stream).0,
@@ -5973,6 +6821,7 @@ impl Dsv41CudaEngine {
             }
 
             self.run_layer_attention_gpu(
+                &kernels,
                 &lw.attn,
                 layer_id,
                 li,
@@ -6080,7 +6929,7 @@ impl Dsv41CudaEngine {
                 }
             }
 
-            self.kernels.launch_mhc_post(
+            kernels.launch_mhc_post(
                 stream,
                 state.scratch.h_gpu.device_ptr(stream).0,
                 state.scratch.scratch_ffn_out.device_ptr(stream).0,
@@ -6094,7 +6943,7 @@ impl Dsv41CudaEngine {
             std::mem::swap(&mut state.scratch.h_gpu, &mut state.scratch.scratch_h_alt);
 
             // 4. FFN/MoE sub-block: zero-sync mHC -> mhc_pre -> ffn_norm -> zero-sync MoE -> mhc_post.
-            self.kernels.run_hc_mixes_gpu(
+            kernels.run_hc_mixes_gpu(
                 stream,
                 &self.ones_hc_dim,
                 &state.scratch.h_gpu,
@@ -6112,7 +6961,7 @@ impl Dsv41CudaEngine {
                 cfg.hc_eps,
                 cfg.rms_norm_eps,
             )?;
-            self.kernels.launch_mhc_pre(
+            kernels.launch_mhc_pre(
                 stream,
                 state.scratch.h_gpu.device_ptr(stream).0,
                 state.scratch.scratch_pre.device_ptr(stream).0,
@@ -6121,7 +6970,7 @@ impl Dsv41CudaEngine {
                 hc,
                 d,
             )?;
-            self.kernels.launch_rmsnorm(
+            kernels.launch_rmsnorm(
                 stream,
                 state.scratch.pre_collapsed_gpu.device_ptr(stream).0,
                 lw.ffn_norm.device_ptr(stream).0,
@@ -6132,7 +6981,7 @@ impl Dsv41CudaEngine {
             )?;
 
             let (_, topk_exp) = cfg.moe_counts_for_layer(layer_id);
-            self.kernels.run_moe_gpu(
+            kernels.run_moe_gpu(
                 stream,
                 &lw.ffn,
                 &self.absvq_4d256_cb,
@@ -6160,7 +7009,7 @@ impl Dsv41CudaEngine {
                 cfg.swiglu_limit,
             )?;
 
-            self.kernels.launch_mhc_post(
+            kernels.launch_mhc_post(
                 stream,
                 state.scratch.h_gpu.device_ptr(stream).0,
                 state.scratch.scratch_ffn_out.device_ptr(stream).0,
@@ -6189,7 +7038,7 @@ impl Dsv41CudaEngine {
                 .head
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("last stage missing head"))?;
-            self.kernels.launch_mhc_pre(
+            kernels.launch_mhc_pre(
                 stream,
                 state.scratch.h_gpu.device_ptr(stream).0,
                 state.scratch.pre_mix_gpu.device_ptr(stream).0,
@@ -6198,7 +7047,7 @@ impl Dsv41CudaEngine {
                 hc,
                 d,
             )?;
-            self.kernels.launch_rmsnorm(
+            kernels.launch_rmsnorm(
                 stream,
                 state.scratch.pre_collapsed_gpu.device_ptr(stream).0,
                 norm_w.device_ptr(stream).0,
@@ -6256,7 +7105,7 @@ impl Dsv41CudaEngine {
                 state.scratch.x_in_gpu.device_ptr(stream).0
                     + ((seq_len - 1) * d * size_of::<u16>()) as u64
             };
-            self.kernels.launch_head_to_f32(
+            kernels.launch_head_to_f32(
                 stream,
                 head_w,
                 x_head_ptr,
@@ -6267,7 +7116,7 @@ impl Dsv41CudaEngine {
 
             let logits_opt = match fwd_mode {
                 GpuForwardMode::GpuArgmaxLast | GpuForwardMode::GpuArgmaxAll => {
-                    self.kernels.launch_argmax_f32(
+                    kernels.launch_argmax_f32(
                         stream,
                         state.scratch.logits_f32.device_ptr(stream).0,
                         state.scratch.argmax_ids.device_ptr(stream).0,
@@ -6496,6 +7345,7 @@ impl Dsv41CudaEngine {
     )]
     fn run_layer_attention_gpu(
         &self,
+        kernels: &Dsv41CudaKernels,
         attn: &GpuAttentionWeights,
         layer_id: usize,
         li: usize,
@@ -6543,14 +7393,14 @@ impl Dsv41CudaEngine {
             .is_some_and(|src| src < layer_id);
 
         // 1. Query: wq_a -> q_norm -> wq_b -> RoPE.
-        self.kernels.launch_linear(
+        kernels.launch_linear(
             stream,
             &attn.wq_a,
             scratch.x_in_gpu.device_ptr(stream).0,
             scratch.scratch_qr_raw.device_ptr(stream).0,
             seq_len,
         )?;
-        self.kernels.launch_rmsnorm(
+        kernels.launch_rmsnorm(
             stream,
             scratch.scratch_qr_raw.device_ptr(stream).0,
             attn.q_norm.device_ptr(stream).0,
@@ -6559,14 +7409,14 @@ impl Dsv41CudaEngine {
             qr_dim,
             seq_len,
         )?;
-        self.kernels.launch_linear(
+        kernels.launch_linear(
             stream,
             &attn.wq_b,
             scratch.scratch_qr.device_ptr(stream).0,
             scratch.scratch_q.device_ptr(stream).0,
             seq_len,
         )?;
-        self.kernels.launch_rope_partial(
+        kernels.launch_rope_partial(
             stream,
             scratch.scratch_q.device_ptr(stream).0,
             cos_ptr,
@@ -6580,14 +7430,14 @@ impl Dsv41CudaEngine {
         )?;
 
         // 2. SWA KV: wkv -> kv_norm -> RoPE -> incremental GPU ring write + GPU rollback undo.
-        self.kernels.launch_linear(
+        kernels.launch_linear(
             stream,
             &attn.wkv,
             scratch.x_in_gpu.device_ptr(stream).0,
             scratch.wkv_raw_gpu.device_ptr(stream).0,
             seq_len,
         )?;
-        self.kernels.launch_rmsnorm(
+        kernels.launch_rmsnorm(
             stream,
             scratch.wkv_raw_gpu.device_ptr(stream).0,
             attn.kv_norm.device_ptr(stream).0,
@@ -6596,7 +7446,7 @@ impl Dsv41CudaEngine {
             hd,
             seq_len,
         )?;
-        self.kernels.launch_rope_partial(
+        kernels.launch_rope_partial(
             stream,
             scratch.wkv_normed_gpu.device_ptr(stream).0,
             cos_ptr,
@@ -6648,14 +7498,14 @@ impl Dsv41CudaEngine {
                     anyhow::anyhow!("kv source layer {layer_id} missing compressor")
                 })?;
                 if ratio == 1 {
-                    self.kernels.launch_linear(
+                    kernels.launch_linear(
                         stream,
                         &comp.wkv,
                         scratch.x_in_gpu.device_ptr(stream).0,
                         scratch.comp_raw.device_ptr(stream).0,
                         seq_len,
                     )?;
-                    self.kernels.launch_rmsnorm(
+                    kernels.launch_rmsnorm(
                         stream,
                         scratch.comp_raw.device_ptr(stream).0,
                         comp.norm_bf16.device_ptr(stream).0,
@@ -6673,14 +7523,14 @@ impl Dsv41CudaEngine {
                         .wgate
                         .as_ref()
                         .ok_or_else(|| anyhow::anyhow!("r>1 compressor missing wgate"))?;
-                    self.kernels.launch_linear(
+                    kernels.launch_linear(
                         stream,
                         &comp.wkv,
                         scratch.x_in_gpu.device_ptr(stream).0,
                         scratch.comp_raw.device_ptr(stream).0,
                         seq_len,
                     )?;
-                    self.kernels.launch_linear(
+                    kernels.launch_linear(
                         stream,
                         wgate,
                         scratch.x_in_gpu.device_ptr(stream).0,
@@ -6765,14 +7615,14 @@ impl Dsv41CudaEngine {
                     let n_new = new_comp_pos_ids.len();
                     let wk = indexer.wk.as_ref().expect("indexer owns wk");
                     let kn = indexer.k_norm_bf16.as_ref().expect("indexer owns k_norm");
-                    self.kernels.launch_linear(
+                    kernels.launch_linear(
                         stream,
                         wk,
                         scratch.comp_normed.device_ptr(stream).0,
                         scratch.idx_k_raw.device_ptr(stream).0,
                         n_new,
                     )?;
-                    self.kernels.launch_rmsnorm(
+                    kernels.launch_rmsnorm(
                         stream,
                         scratch.idx_k_raw.device_ptr(stream).0,
                         kn.device_ptr(stream).0,
@@ -6781,7 +7631,7 @@ impl Dsv41CudaEngine {
                         idx_hd,
                         n_new,
                     )?;
-                    self.kernels.launch_rope_partial(
+                    kernels.launch_rope_partial(
                         stream,
                         scratch.idx_k_normed.device_ptr(stream).0,
                         cos_ptr,
@@ -6807,7 +7657,7 @@ impl Dsv41CudaEngine {
                 let comp_len_max = layer_states[kv_src_local].index_k_len;
                 *active_comp_len_max = comp_len_max;
                 if comp_len_max == 0 {
-                    self.kernels.launch_fill_i32(
+                    kernels.launch_fill_i32(
                         stream,
                         scratch.active_topk_gpu.device_ptr(stream).0,
                         seq_len * cfg.index_topk,
@@ -6823,14 +7673,14 @@ impl Dsv41CudaEngine {
                         "GPU laminar_topk_f32_i32 requires index_topk <= 512 (got {})",
                         cfg.index_topk
                     );
-                    self.kernels.launch_linear(
+                    kernels.launch_linear(
                         stream,
                         &indexer.wq_b,
                         scratch.scratch_qr.device_ptr(stream).0,
                         scratch.idx_q.device_ptr(stream).0,
                         seq_len,
                     )?;
-                    self.kernels.launch_rope_partial(
+                    kernels.launch_rope_partial(
                         stream,
                         scratch.idx_q.device_ptr(stream).0,
                         cos_ptr,
@@ -6842,7 +7692,7 @@ impl Dsv41CudaEngine {
                         rope_dim,
                         false,
                     )?;
-                    self.kernels.launch_linear(
+                    kernels.launch_linear(
                         stream,
                         &indexer.weights_proj,
                         scratch.x_in_gpu.device_ptr(stream).0,
@@ -6850,7 +7700,7 @@ impl Dsv41CudaEngine {
                         seq_len,
                     )?;
                     let iw_scale = 1.0 / ((idx_hd as f32).sqrt() * (idx_nh as f32).sqrt());
-                    self.kernels.launch_bf16_to_f32_scale(
+                    kernels.launch_bf16_to_f32_scale(
                         stream,
                         scratch.idx_w_bf16.device_ptr(stream).0,
                         scratch.idx_w_f32.device_ptr(stream).0,
@@ -6859,7 +7709,7 @@ impl Dsv41CudaEngine {
                     )?;
 
                     scratch.ensure_scores(stream, seq_len * comp_len_max)?;
-                    self.kernels.launch_indexer_score(
+                    kernels.launch_indexer_score(
                         stream,
                         scratch.idx_q.device_ptr(stream).0,
                         layer_states[kv_src_local].index_k_gpu.device_ptr(stream).0,
@@ -6871,7 +7721,7 @@ impl Dsv41CudaEngine {
                         comp_len_max,
                     )?;
                     if seq_len > 1 {
-                        self.kernels.launch_indexer_causal_mask_f32(
+                        kernels.launch_indexer_causal_mask_f32(
                             stream,
                             scratch.scratch_scores.device_ptr(stream).0,
                             seq_len,
@@ -6900,7 +7750,7 @@ impl Dsv41CudaEngine {
                                     seq_len * n_blocks,
                                     seq_len * cand_topk,
                                 )?;
-                                self.kernels.launch_block_max_scores_f32(
+                                kernels.launch_block_max_scores_f32(
                                     stream,
                                     scratch.scratch_scores.device_ptr(stream).0,
                                     scratch.cand_block_scores_gpu.device_ptr(stream).0,
@@ -6912,7 +7762,7 @@ impl Dsv41CudaEngine {
                                     ratio,
                                 )?;
                                 if cand_topk <= 512 {
-                                    self.kernels.launch_topk_f32_i32(
+                                    kernels.launch_topk_f32_i32(
                                         stream,
                                         scratch.cand_block_scores_gpu.device_ptr(stream).0,
                                         scratch.cand_topk_blocks_gpu.device_ptr(stream).0,
@@ -6957,7 +7807,7 @@ impl Dsv41CudaEngine {
                                 stream.memset_zeros(
                                     &mut scratch.cand_mask_gpu.slice_mut(0..seq_len * n_blocks),
                                 )?;
-                                self.kernels.launch_mark_selected_blocks_u8(
+                                kernels.launch_mark_selected_blocks_u8(
                                     stream,
                                     scratch.cand_topk_blocks_gpu.device_ptr(stream).0,
                                     scratch.cand_mask_gpu.device_ptr(stream).0,
@@ -6971,14 +7821,14 @@ impl Dsv41CudaEngine {
                         }
                     } else if uses_cands && !*cand_all_valid {
                         if *cand_num_blocks == 0 || cand_bs == 0 {
-                            self.kernels.launch_fill_i32(
+                            kernels.launch_fill_i32(
                                 stream,
                                 scratch.active_topk_gpu.device_ptr(stream).0,
                                 seq_len * cfg.index_topk,
                                 -1,
                             )?;
                         } else {
-                            self.kernels.launch_apply_block_mask_f32(
+                            kernels.launch_apply_block_mask_f32(
                                 stream,
                                 scratch.scratch_scores.device_ptr(stream).0,
                                 scratch.cand_mask_gpu.device_ptr(stream).0,
@@ -6994,7 +7844,7 @@ impl Dsv41CudaEngine {
                     // top-`index_topk` indices sorted ascending with `-1` sentinel padding!
                     if !(uses_cands && !*cand_all_valid && (*cand_num_blocks == 0 || cand_bs == 0))
                     {
-                        self.kernels.launch_topk_f32_i32(
+                        kernels.launch_topk_f32_i32(
                             stream,
                             scratch.scratch_scores.device_ptr(stream).0,
                             scratch.active_topk_gpu.device_ptr(stream).0,
@@ -7013,7 +7863,7 @@ impl Dsv41CudaEngine {
             // `laminar_quant_pack_nvfp4_b16_bf16`, 3.56x smaller KV cache!).
             if has_new_latents {
                 let n_new = new_comp_pos_ids.len();
-                self.kernels.launch_rope_partial(
+                kernels.launch_rope_partial(
                     stream,
                     scratch.comp_normed.device_ptr(stream).0,
                     cos_ptr,
@@ -7040,7 +7890,7 @@ impl Dsv41CudaEngine {
                         .device_ptr(stream)
                         .0
                         + (old_len * n_blk) as u64;
-                    self.kernels.launch_quant_pack_nvfp4_b16_bf16(
+                    kernels.launch_quant_pack_nvfp4_b16_bf16(
                         stream,
                         scratch.comp_normed.device_ptr(stream).0,
                         dst_nibbles_ptr,
@@ -7081,7 +7931,7 @@ impl Dsv41CudaEngine {
 
                 if ratio == 0 {
                     scratch.ensure_topk_idxs(stream, valid.max(1))?;
-                    self.kernels.launch_fill_dense_kv_idxs(
+                    kernels.launch_fill_dense_kv_idxs(
                         stream,
                         scratch.scratch_topk_idxs.device_ptr(stream).0,
                         1,
@@ -7089,7 +7939,7 @@ impl Dsv41CudaEngine {
                         valid,
                         false,
                     )?;
-                    self.kernels.launch_sparse_kv_attn_sink(
+                    kernels.launch_sparse_kv_attn_sink(
                         stream,
                         q_t_ptr,
                         scratch.scratch_win_step.device_ptr(stream).0,
@@ -7111,7 +7961,7 @@ impl Dsv41CudaEngine {
                     let topk_t_ptr = scratch.active_topk_gpu.device_ptr(stream).0
                         + (t * cfg.index_topk * size_of::<i32>()) as u64;
                     scratch.ensure_topk_idxs(stream, kv_len_t.max(1))?;
-                    self.kernels.launch_build_swa_plus_topk_idxs_i32(
+                    kernels.launch_build_swa_plus_topk_idxs_i32(
                         stream,
                         topk_t_ptr,
                         scratch.scratch_topk_idxs.device_ptr(stream).0,
@@ -7124,7 +7974,7 @@ impl Dsv41CudaEngine {
                     )?;
                     if kv_nvfp4 {
                         scratch.ensure_kv_cat_nvfp4(stream, kv_len_t.max(1), hd)?;
-                        self.kernels.launch_quant_pack_nvfp4_b16_bf16(
+                        kernels.launch_quant_pack_nvfp4_b16_bf16(
                             stream,
                             scratch.scratch_win_step.device_ptr(stream).0,
                             scratch.scratch_kv_cat_q.device_ptr(stream).0,
@@ -7133,7 +7983,7 @@ impl Dsv41CudaEngine {
                             hd,
                         )?;
                         if n_comp_slots > 0 {
-                            self.kernels.launch_gather_rows_i32_nvfp4(
+                            kernels.launch_gather_rows_i32_nvfp4(
                                 stream,
                                 layer_states[kv_src_local]
                                     .compress_kv_q_gpu
@@ -7152,7 +8002,7 @@ impl Dsv41CudaEngine {
                                 comp_len,
                             )?;
                         }
-                        self.kernels.launch_sparse_kv_attn_sink_nvfp4(
+                        kernels.launch_sparse_kv_attn_sink_nvfp4(
                             stream,
                             q_t_ptr,
                             scratch.scratch_kv_cat_q.device_ptr(stream).0,
@@ -7174,7 +8024,7 @@ impl Dsv41CudaEngine {
                             &mut scratch.scratch_kv_cat.slice_mut(0..valid * hd),
                         )?;
                         if n_comp_slots > 0 {
-                            self.kernels.launch_gather_rows_i32_bf16(
+                            kernels.launch_gather_rows_i32_bf16(
                                 stream,
                                 layer_states[kv_src_local]
                                     .compress_kv_gpu
@@ -7188,7 +8038,7 @@ impl Dsv41CudaEngine {
                                 comp_len,
                             )?;
                         }
-                        self.kernels.launch_sparse_kv_attn_sink(
+                        kernels.launch_sparse_kv_attn_sink(
                             stream,
                             q_t_ptr,
                             scratch.scratch_kv_cat.device_ptr(stream).0,
@@ -7211,7 +8061,7 @@ impl Dsv41CudaEngine {
                 let max_k = win_valid_max.max(1);
                 scratch.ensure_topk_idxs(stream, seq_len * max_k)?;
                 let base_valid = (start_pos + 1).min(win);
-                self.kernels.launch_fill_dense_kv_idxs(
+                kernels.launch_fill_dense_kv_idxs(
                     stream,
                     scratch.scratch_topk_idxs.device_ptr(stream).0,
                     seq_len,
@@ -7219,7 +8069,7 @@ impl Dsv41CudaEngine {
                     base_valid,
                     seq_len > 1,
                 )?;
-                self.kernels.launch_sparse_kv_attn_sink(
+                kernels.launch_sparse_kv_attn_sink(
                     stream,
                     scratch.scratch_q.device_ptr(stream).0,
                     layer_states[li].window_kv_gpu.device_ptr(stream).0,
@@ -7242,7 +8092,7 @@ impl Dsv41CudaEngine {
                 let max_k = (win_valid_max + n_comp_slots).max(1);
 
                 scratch.ensure_topk_idxs(stream, seq_len * max_k)?;
-                self.kernels.launch_build_swa_plus_topk_idxs_i32(
+                kernels.launch_build_swa_plus_topk_idxs_i32(
                     stream,
                     scratch.active_topk_gpu.device_ptr(stream).0,
                     scratch.scratch_topk_idxs.device_ptr(stream).0,
@@ -7257,7 +8107,7 @@ impl Dsv41CudaEngine {
                 if kv_nvfp4 {
                     scratch.ensure_kv_cat_nvfp4(stream, kv_len_s.max(1), hd)?;
                     if win_valid_max > 0 {
-                        self.kernels.launch_quant_pack_nvfp4_b16_bf16(
+                        kernels.launch_quant_pack_nvfp4_b16_bf16(
                             stream,
                             layer_states[li].window_kv_gpu.device_ptr(stream).0,
                             scratch.scratch_kv_cat_q.device_ptr(stream).0,
@@ -7267,7 +8117,7 @@ impl Dsv41CudaEngine {
                         )?;
                     }
                     if total_comp_gather > 0 {
-                        self.kernels.launch_gather_rows_i32_nvfp4(
+                        kernels.launch_gather_rows_i32_nvfp4(
                             stream,
                             layer_states[kv_src_local]
                                 .compress_kv_q_gpu
@@ -7286,7 +8136,7 @@ impl Dsv41CudaEngine {
                             comp_len,
                         )?;
                     }
-                    self.kernels.launch_sparse_kv_attn_sink_nvfp4(
+                    kernels.launch_sparse_kv_attn_sink_nvfp4(
                         stream,
                         scratch.scratch_q.device_ptr(stream).0,
                         scratch.scratch_kv_cat_q.device_ptr(stream).0,
@@ -7310,7 +8160,7 @@ impl Dsv41CudaEngine {
                         )?;
                     }
                     if total_comp_gather > 0 {
-                        self.kernels.launch_gather_rows_i32_bf16(
+                        kernels.launch_gather_rows_i32_bf16(
                             stream,
                             layer_states[kv_src_local]
                                 .compress_kv_gpu
@@ -7324,7 +8174,7 @@ impl Dsv41CudaEngine {
                             comp_len,
                         )?;
                     }
-                    self.kernels.launch_sparse_kv_attn_sink(
+                    kernels.launch_sparse_kv_attn_sink(
                         stream,
                         scratch.scratch_q.device_ptr(stream).0,
                         scratch.scratch_kv_cat.device_ptr(stream).0,
@@ -7343,7 +8193,7 @@ impl Dsv41CudaEngine {
         }
 
         // 5. Inverse RoPE on `attn_o` + Grouped `wo_a` + `wo_b`.
-        self.kernels.launch_rope_partial(
+        kernels.launch_rope_partial(
             stream,
             scratch.scratch_o.device_ptr(stream).0,
             cos_ptr,
@@ -7355,7 +8205,7 @@ impl Dsv41CudaEngine {
             rope_dim,
             true,
         )?;
-        self.kernels.run_grouped_wo_gpu(
+        kernels.run_grouped_wo_gpu(
             stream,
             &attn.wo_a_groups,
             &attn.wo_b,
@@ -7393,14 +8243,37 @@ struct GpuDsparkLayerWeights {
     hc_ffn: GpuHcWeights,
 }
 
+impl GpuDsparkLayerWeights {
+    fn gpu_bytes(&self) -> u64 {
+        ((self.attn_norm.len() + self.q_norm.len() + self.kv_norm.len() + self.ffn_norm.len())
+            * size_of::<u16>()
+            + self.attn_sink.len() * size_of::<f32>()) as u64
+            + self.wq_a.gpu_bytes()
+            + self.wq_b.gpu_bytes()
+            + self.wkv.gpu_bytes()
+            + self
+                .wo_a_groups
+                .iter()
+                .map(GpuLinearWeight::gpu_bytes)
+                .sum::<u64>()
+            + self.wo_b.gpu_bytes()
+            + self.ffn.gpu_bytes()
+            + self.hc_attn.gpu_bytes()
+            + self.hc_ffn.gpu_bytes()
+    }
+}
+
 /// 100% GPU-resident DeepSeek-V4.1 built-in DSpark drafter (`mtp.0..2`, `block_size = 5`,
 /// 128-token SWA rings, 128-expert MXFP4/BF16 MoE, rank-256 Markov head, and confidence head).
 ///
-/// Shares target `embed_gpu`, `head`, `swa_rope`, and canonical `laminar_*` kernels with
-/// [`Dsv41CudaEngine`]; in greedy mode downloads ONLY `block_size` `u32` draft tokens +
+/// Shares target `embed` (GPU or HostMmap), `head`, `swa_rope`, and canonical `laminar_*` kernels
+/// with [`Dsv41CudaEngine`]; in greedy mode downloads ONLY `block_size` `u32` draft tokens +
 /// `block_size` `f32` confidence scores (`40 bytes` DtoH total!).
 pub struct Dsv41CudaDSpark {
     stream: Arc<CudaStream>,
+    arch_caps: GpuArchCaps,
+    bundle_spec: CanonicalBundleSpec,
+    shared_kernels: Arc<RwLock<Arc<Dsv41CudaKernels>>>,
     main_proj: GpuLinearWeight,
     main_norm: CudaSlice<u16>,
     layers: Vec<GpuDsparkLayerWeights>,
@@ -7487,8 +8360,8 @@ impl Dsv41CudaDSpark {
             "Dsv41CudaDSpark requires dspark_block_size > 0 and num_nextn_predict_layers > 0"
         );
         ensure!(
-            engine.embed_gpu.is_some() && engine.head.is_some(),
-            "Dsv41CudaDSpark requires GPU-resident embed and head on target engine"
+            engine.embed.is_some() && engine.head.is_some(),
+            "Dsv41CudaDSpark requires embed and GPU head on target engine"
         );
 
         let d = cfg.hidden_size;
@@ -7711,8 +8584,102 @@ impl Dsv41CudaDSpark {
             slot_logits_f32_gpu: stream.alloc_zeros::<f32>(vocab)?,
             draft_toks_gpu: stream.alloc_zeros::<u32>(bsz + 1)?,
             conf_gpu: stream.alloc_zeros::<f32>(bsz)?,
+            arch_caps: engine.gpu().arch_caps(),
+            bundle_spec: engine.bundle_spec.clone(),
+            shared_kernels: Arc::clone(&engine.kernels),
             stream,
         })
+    }
+
+    /// Hot-reloads the shared Laminar CUDA kernels via `cuModuleLoadData` without touching any
+    /// resident weights.
+    pub fn reload_kernels(&mut self, jit_dir: Option<&Path>) -> Result<()> {
+        self.stream.synchronize()?;
+        let existing_glue = Arc::clone(&self.shared_kernels.read().expect("kernels rwlock").glue);
+        let new_kernels = Dsv41CudaKernels::compile_and_load_with_dir(
+            self.stream.context(),
+            &self.arch_caps,
+            &self.bundle_spec,
+            jit_dir,
+            Some(&existing_glue),
+        )?;
+        let mut guard = self.shared_kernels.write().expect("kernels rwlock");
+        let _old = std::mem::replace(&mut *guard, Arc::new(new_kernels));
+        Ok(())
+    }
+
+    /// Total GPU VRAM bytes occupied by DSpark weights, SWA rings, and scratch buffers.
+    #[must_use]
+    pub fn gpu_bytes(&self) -> u64 {
+        let weights = self.main_proj.gpu_bytes()
+            + self.markov_head.gpu_bytes()
+            + ((self.main_norm.len() + self.final_norm.len() + self.markov_embed.len())
+                * size_of::<u16>()
+                + self.conf_proj.len() * size_of::<f32>()) as u64
+            + self
+                .layers
+                .iter()
+                .map(GpuDsparkLayerWeights::gpu_bytes)
+                .sum::<u64>();
+        let rings: u64 = self
+            .window_kv_gpu
+            .iter()
+            .map(|b| (b.len() * size_of::<u16>()) as u64)
+            .sum();
+        let scratch_u16 = ((self.commit_proj_raw.len()
+            + self.commit_main_x.len()
+            + self.commit_mkv_raw.len()
+            + self.commit_mkv_normed.len()
+            + self.h_gpu.len()
+            + self.h_alt_gpu.len()
+            + self.h_normed_gpu.len()
+            + self.mixes_bf16_gpu.len()
+            + self.pre_collapsed_gpu.len()
+            + self.x_in_gpu.len()
+            + self.sub_out_gpu.len()
+            + self.qr_raw_gpu.len()
+            + self.qr_gpu.len()
+            + self.q_gpu.len()
+            + self.draft_kv_raw_gpu.len()
+            + self.draft_kv_gpu.len()
+            + self.attn_o_gpu.len()
+            + self.wo_proj_gpu.len()
+            + self.wo_g_in_gpu.len()
+            + self.wo_g_out_gpu.len()
+            + self.kv_cat_gpu.len()
+            + self.router_logits_bf16.len()
+            + self.expert_hidden_gpu.len()
+            + self.sh_gate_gpu.len()
+            + self.sh_up_gpu.len()
+            + self.sh_act_gpu.len()
+            + self.sh_out_gpu.len()
+            + self.x_slots_gpu.len()
+            + self.x_normed_gpu.len()
+            + self.base_logits_bf16_gpu.len()
+            + self.markov_emb_gpu.len()
+            + self.markov_bias_bf16_gpu.len())
+            * size_of::<u16>()) as u64;
+        let scratch_u32 = ((self.commit_pos_ids.len()
+            + self.tok_ids_gpu.len()
+            + self.pos_ids_gpu.len()
+            + self.pre_mix_gpu.len()
+            + self.mixes_f32_gpu.len()
+            + self.attn_pre_gpu.len()
+            + self.attn_post_gpu.len()
+            + self.attn_comb_gpu.len()
+            + self.ffn_pre_gpu.len()
+            + self.ffn_post_gpu.len()
+            + self.ffn_comb_gpu.len()
+            + self.idxs_gpu.len()
+            + self.router_logits_f32.len()
+            + self.topk_ids_gpu.len()
+            + self.topk_weights_gpu.len()
+            + self.base_logits_f32_gpu.len()
+            + self.slot_logits_f32_gpu.len()
+            + self.draft_toks_gpu.len()
+            + self.conf_gpu.len())
+            * size_of::<u32>()) as u64;
+        weights + rings + scratch_u16 + scratch_u32 + self.csr.gpu_bytes()
     }
 
     #[must_use]
@@ -7890,10 +8857,10 @@ impl Dsv41CudaDSpark {
         let mrank = cfg.dspark_markov_rank;
         let scale = 1.0 / (hd as f32).sqrt();
 
-        let embed_gpu = engine
-            .embed_gpu
+        let embed = engine
+            .embed
             .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("Dsv41CudaDSpark requires GPU embed"))?;
+            .ok_or_else(|| anyhow::anyhow!("Dsv41CudaDSpark requires embed"))?;
         let head_gpu = engine
             .head
             .as_ref()
@@ -7932,13 +8899,13 @@ impl Dsv41CudaDSpark {
 
         let mut tok_ids_h = vec![cfg.dspark_noise_token_id; bsz];
         tok_ids_h[0] = anchor_tok;
-        stream.memcpy_htod(&tok_ids_h, &mut self.tok_ids_gpu.slice_mut(0..bsz))?;
-        kernels.launch_embed_gather_expand_bf16(
+        embed.gather_expand_to_gpu(
+            &kernels,
             stream,
-            embed_gpu.device_ptr(stream).0,
-            self.tok_ids_gpu.device_ptr(stream).0,
-            self.h_gpu.device_ptr(stream).0,
-            bsz,
+            &tok_ids_h,
+            &mut self.tok_ids_gpu,
+            Some(&mut self.x_in_gpu),
+            &mut self.h_gpu,
             hc,
             d,
         )?;
@@ -8419,6 +9386,15 @@ struct GpuDfly2MtpFusionWeights {
     mask_gate: Option<CudaSlice<f32>>,
 }
 
+impl GpuDfly2MtpFusionWeights {
+    fn gpu_bytes(&self) -> u64 {
+        ((self.enorm.len() + self.hnorm.len()) * size_of::<u16>()
+            + (self.gate.len() + self.mask_gate.as_ref().map_or(0, CudaSlice::len))
+                * size_of::<f32>()) as u64
+            + self.eh_proj.gpu_bytes()
+    }
+}
+
 struct GpuDfly2AttentiveCorrectionWeights {
     cfg: Dfly2AttentiveCorrectionConfig,
     q_in: GpuLinearWeight,
@@ -8435,6 +9411,32 @@ struct GpuDfly2AttentiveCorrectionWeights {
     block_gate_bias: Option<CudaSlice<f32>>,
 }
 
+impl GpuDfly2AttentiveCorrectionWeights {
+    fn gpu_bytes(&self) -> u64 {
+        let u16_b = (self.q_norm.len() + self.kv_norm.as_ref().map_or(0, CudaSlice::len))
+            * size_of::<u16>();
+        let f32_b = (self.attn_sink.len()
+            + self.block_sink.as_ref().map_or(0, CudaSlice::len)
+            + self.block_rel_bias.as_ref().map_or(0, CudaSlice::len)
+            + self.block_gate_bias.as_ref().map_or(0, CudaSlice::len))
+            * size_of::<f32>();
+        (u16_b + f32_b) as u64
+            + self.q_in.gpu_bytes()
+            + self.wq_b.gpu_bytes()
+            + self
+                .wo_a_groups
+                .iter()
+                .map(GpuLinearWeight::gpu_bytes)
+                .sum::<u64>()
+            + self.wo_b.gpu_bytes()
+            + self.kv_in.as_ref().map_or(0, GpuLinearWeight::gpu_bytes)
+            + self
+                .block_gate
+                .as_ref()
+                .map_or(0, GpuLinearWeight::gpu_bytes)
+    }
+}
+
 struct GpuDfly2HiddenCorrectionWeights {
     hidden_norm: CudaSlice<u16>,
     embed_norm: CudaSlice<u16>,
@@ -8442,6 +9444,19 @@ struct GpuDfly2HiddenCorrectionWeights {
     up_proj: GpuLinearWeight,
     down_proj: GpuLinearWeight,
     attention: Option<GpuDfly2AttentiveCorrectionWeights>,
+}
+
+impl GpuDfly2HiddenCorrectionWeights {
+    fn gpu_bytes(&self) -> u64 {
+        ((self.hidden_norm.len() + self.embed_norm.len()) * size_of::<u16>()) as u64
+            + self.gate_proj.gpu_bytes()
+            + self.up_proj.gpu_bytes()
+            + self.down_proj.gpu_bytes()
+            + self
+                .attention
+                .as_ref()
+                .map_or(0, GpuDfly2AttentiveCorrectionWeights::gpu_bytes)
+    }
 }
 
 /// 100% GPU-resident zero-KV-cache DFly-2 drafter (`AngelSlim/DS-V4.1-Flash-DFly2-B6`).
@@ -8453,6 +9468,9 @@ struct GpuDfly2HiddenCorrectionWeights {
 /// — downloading only `block_size - 1` `u32` draft tokens (`20–24 bytes` DtoH!).
 pub struct Dsv41CudaDfly2 {
     stream: Arc<CudaStream>,
+    arch_caps: GpuArchCaps,
+    bundle_spec: CanonicalBundleSpec,
+    shares_engine_kernels: bool,
     config: Dfly2Config,
     kernels: Arc<Dsv41CudaKernels>,
     rope: Mutex<RopeTableGpu>,
@@ -8538,8 +9556,8 @@ impl Dsv41CudaDfly2 {
         let (cfg, mut reader) = Dfly2Weights::open_streaming_reader(dir)?;
         let stream = Arc::clone(engine.gpu().stream());
         ensure!(
-            engine.embed_gpu.is_some() && engine.head.is_some(),
-            "Dsv41CudaDfly2 requires GPU-resident embed and head on target engine"
+            engine.embed.is_some() && engine.head.is_some(),
+            "Dsv41CudaDfly2 requires embed and GPU head on target engine"
         );
         ensure!(
             cfg.block_size >= 2,
@@ -8559,18 +9577,18 @@ impl Dsv41CudaDfly2 {
                 has_bf16 = true;
             }
         }
-        let kernels = if engine
-            .kernels
-            .supports_moe_families(has_bf16, false, has_mxfp4, has_nvfp4)
-        {
-            Arc::clone(&engine.kernels)
-        } else {
-            let mut spec = canonical_bundle_spec_for_dsv41(false, has_mxfp4, has_nvfp4);
-            if has_bf16 && (has_mxfp4 || has_nvfp4) {
-                spec.moe = CanonicalMoeKind::All;
-            }
-            Arc::new(Dsv41CudaKernels::compile_and_load(engine.gpu(), &spec)?)
-        };
+        let eng_kernels = engine.kernels();
+        let (kernels, bundle_spec, shares_engine_kernels) =
+            if eng_kernels.supports_moe_families(has_bf16, false, has_mxfp4, has_nvfp4) {
+                (eng_kernels, engine.bundle_spec.clone(), true)
+            } else {
+                let mut spec = canonical_bundle_spec_for_dsv41(false, has_mxfp4, has_nvfp4);
+                if has_bf16 && (has_mxfp4 || has_nvfp4) {
+                    spec.moe = CanonicalMoeKind::All;
+                }
+                let k = Arc::new(Dsv41CudaKernels::compile_and_load(engine.gpu(), &spec)?);
+                (k, spec, false)
+            };
 
         let mtp_fusion = if let Some(ref mode_str) = cfg.mtp_fusion {
             let p = "model.mtp_fusion";
@@ -8737,6 +9755,8 @@ impl Dsv41CudaDfly2 {
             stream,
             &cfg,
             kernels,
+            bundle_spec,
+            shares_engine_kernels,
             mtp_fusion,
             layers,
             final_norm,
@@ -8753,8 +9773,8 @@ impl Dsv41CudaDfly2 {
         let cfg = &weights.config;
         let stream = Arc::clone(engine.gpu().stream());
         ensure!(
-            engine.embed_gpu.is_some() && engine.head.is_some(),
-            "Dsv41CudaDfly2 requires GPU-resident embed and head on target engine"
+            engine.embed.is_some() && engine.head.is_some(),
+            "Dsv41CudaDfly2 requires embed and GPU head on target engine"
         );
         ensure!(
             cfg.block_size >= 2,
@@ -8762,12 +9782,13 @@ impl Dsv41CudaDfly2 {
             cfg.block_size
         );
 
+        let eng_kernels = engine.kernels();
         let need_compile = weights.layers.iter().any(|l| {
-            !engine.kernels.supports_expert(&l.ffn.experts_w1)
-                || !engine.kernels.supports_expert(&l.ffn.experts_w2)
-                || !engine.kernels.supports_expert(&l.ffn.experts_w3)
+            !eng_kernels.supports_expert(&l.ffn.experts_w1)
+                || !eng_kernels.supports_expert(&l.ffn.experts_w2)
+                || !eng_kernels.supports_expert(&l.ffn.experts_w3)
         });
-        let kernels = if need_compile {
+        let (kernels, bundle_spec, shares_engine_kernels) = if need_compile {
             let mut has_bf16 = false;
             let mut has_absvq = false;
             let mut has_mxfp4 = false;
@@ -8787,9 +9808,10 @@ impl Dsv41CudaDfly2 {
             if has_bf16 && (has_absvq || has_mxfp4 || has_nvfp4) {
                 spec.moe = CanonicalMoeKind::All;
             }
-            Arc::new(Dsv41CudaKernels::compile_and_load(engine.gpu(), &spec)?)
+            let k = Arc::new(Dsv41CudaKernels::compile_and_load(engine.gpu(), &spec)?);
+            (k, spec, false)
         } else {
-            Arc::clone(&engine.kernels)
+            (eng_kernels, engine.bundle_spec.clone(), true)
         };
 
         let mtp_fusion = weights
@@ -8822,6 +9844,8 @@ impl Dsv41CudaDfly2 {
             stream,
             cfg,
             kernels,
+            bundle_spec,
+            shares_engine_kernels,
             mtp_fusion,
             layers,
             final_norm,
@@ -8942,6 +9966,8 @@ impl Dsv41CudaDfly2 {
         stream: Arc<CudaStream>,
         cfg: &Dfly2Config,
         kernels: Arc<Dsv41CudaKernels>,
+        bundle_spec: CanonicalBundleSpec,
+        shares_engine_kernels: bool,
         mtp_fusion: Option<GpuDfly2MtpFusionWeights>,
         layers: Vec<GpuDsparkLayerWeights>,
         final_norm: CudaSlice<u16>,
@@ -8975,6 +10001,9 @@ impl Dsv41CudaDfly2 {
         let ones_hc_dim = stream.clone_htod(&vec![bf16::ONE.to_bits(); hc * d])?;
 
         Ok(Self {
+            arch_caps: engine.gpu().arch_caps(),
+            bundle_spec,
+            shares_engine_kernels,
             config: cfg.clone(),
             kernels,
             rope: Mutex::new(rope),
@@ -9054,6 +10083,113 @@ impl Dsv41CudaDfly2 {
         &self.config
     }
 
+    /// Hot-reloads DFly-2's Laminar CUDA kernels via `cuModuleLoadData` while keeping 100% of
+    /// DFly-2 GPU weights resident.
+    pub fn reload_kernels(&mut self, jit_dir: Option<&Path>) -> Result<()> {
+        self.stream.synchronize()?;
+        let existing_glue = Arc::clone(&self.kernels.glue);
+        let new_kernels = Dsv41CudaKernels::compile_and_load_with_dir(
+            self.stream.context(),
+            &self.arch_caps,
+            &self.bundle_spec,
+            jit_dir,
+            Some(&existing_glue),
+        )?;
+        let _old = std::mem::replace(&mut self.kernels, Arc::new(new_kernels));
+        Ok(())
+    }
+
+    fn rebind_kernels(&mut self, kernels: Arc<Dsv41CudaKernels>) {
+        self.kernels = kernels;
+    }
+
+    /// Total GPU VRAM bytes occupied by DFly-2 weights, target-KV staging buffers, and scratch.
+    #[must_use]
+    pub fn gpu_bytes(&self) -> u64 {
+        let weights = self
+            .mtp_fusion
+            .as_ref()
+            .map_or(0, GpuDfly2MtpFusionWeights::gpu_bytes)
+            + self
+                .layers
+                .iter()
+                .map(GpuDsparkLayerWeights::gpu_bytes)
+                .sum::<u64>()
+            + ((self.final_norm.len() + self.ones_hc_dim.len()) * size_of::<u16>()) as u64
+            + self
+                .hidden_correction
+                .as_ref()
+                .map_or(0, GpuDfly2HiddenCorrectionWeights::gpu_bytes)
+            + self.rope.lock().expect("dfly2 rope lock").gpu_bytes();
+        let kv_stage: u64 = self
+            .target_kv_bufs
+            .iter()
+            .map(|b| (b.len() * size_of::<u16>()) as u64)
+            .sum();
+        let scratch_u16 = ((self.draft_hidden_gpu.len()
+            + self.eh_cat_gpu.len()
+            + self.eh_fused_gpu.len()
+            + self.h_gpu.len()
+            + self.h_alt_gpu.len()
+            + self.h_normed_gpu.len()
+            + self.collapsed_gpu.len()
+            + self.mixes_bf16_gpu.len()
+            + self.norm_tmp_gpu.len()
+            + self.x_in_gpu.len()
+            + self.sub_out_gpu.len()
+            + self.qr_raw_gpu.len()
+            + self.qr_gpu.len()
+            + self.q_gpu.len()
+            + self.draft_kv_raw_gpu.len()
+            + self.draft_latents_gpu.len()
+            + self.attn_o_gpu.len()
+            + self.wo_proj_gpu.len()
+            + self.wo_g_in_gpu.len()
+            + self.wo_g_out_gpu.len()
+            + self.router_logits_bf16.len()
+            + self.expert_hidden_gpu.len()
+            + self.sh_gate_gpu.len()
+            + self.sh_up_gpu.len()
+            + self.sh_act_gpu.len()
+            + self.sh_out_gpu.len()
+            + self.hidden_final_gpu.len()
+            + self.hc_prev_embed_gpu.len()
+            + self.hc_inputs_gpu.len()
+            + self.hc_gate_gpu.len()
+            + self.hc_up_gpu.len()
+            + self.hc_act_gpu.len()
+            + self.hc_delta_gpu.len()
+            + self.h_corr_gpu.len()
+            + self.ac_qr_raw_gpu.len()
+            + self.ac_qr_gpu.len()
+            + self.ac_q_gpu.len()
+            + self.ac_bk_raw_gpu.len()
+            + self.ac_block_keys_gpu.len()
+            + self.ac_read_gpu.len()
+            + self.ac_gate_lin_gpu.len()
+            + self.ac_wo_proj_gpu.len()
+            + self.ac_out_gpu.len()
+            + self.slot_logits_bf16_gpu.len())
+            * size_of::<u16>()) as u64;
+        let scratch_u32 = ((self.tok_ids_gpu.len()
+            + self.pos_ids_gpu.len()
+            + self.mixes_f32_gpu.len()
+            + self.attn_pre_gpu.len()
+            + self.attn_post_gpu.len()
+            + self.attn_comb_gpu.len()
+            + self.ffn_pre_gpu.len()
+            + self.ffn_post_gpu.len()
+            + self.ffn_comb_gpu.len()
+            + self.idxs_gpu.len()
+            + self.router_logits_f32.len()
+            + self.topk_ids_gpu.len()
+            + self.topk_weights_gpu.len()
+            + self.slot_logits_f32_gpu.len()
+            + self.draft_toks_gpu.len())
+            * size_of::<u32>()) as u64;
+        weights + kv_stage + scratch_u16 + scratch_u32 + self.csr.gpu_bytes()
+    }
+
     /// Runs one full DFly-2 draft round 100% on GPU, reading `target_state`'s already-resident
     /// `window_kv_gpu`, `compress_kv_gpu`, `dfly2_last_topk_idxs_gpu`, and `last_final_norm_gpu`
     /// directly on GPU (**0 bytes** target KV download to host!).
@@ -9089,10 +10225,10 @@ impl Dsv41CudaDfly2 {
         let vocab = cfg.vocab_size;
         let scale = 1.0 / (hd as f32).sqrt();
 
-        let embed_gpu = engine
-            .embed_gpu
+        let embed = engine
+            .embed
             .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("Dsv41CudaDfly2 requires GPU embed"))?;
+            .ok_or_else(|| anyhow::anyhow!("Dsv41CudaDfly2 requires embed"))?;
         let head_gpu = engine
             .head
             .as_ref()
@@ -9201,13 +10337,13 @@ impl Dsv41CudaDfly2 {
         // 1. Embed `[anchor_tok, mask, mask, ...]` -> `draft_hidden` (`[bsz, d]`).
         let mut tok_ids_h = vec![cfg.mask_token_id; bsz];
         tok_ids_h[0] = anchor_tok;
-        stream.memcpy_htod(&tok_ids_h, &mut self.tok_ids_gpu.slice_mut(0..bsz))?;
-        kernels.launch_embed_gather_expand_bf16(
+        embed.gather_expand_to_gpu(
+            kernels,
             stream,
-            embed_gpu.device_ptr(stream).0,
-            self.tok_ids_gpu.device_ptr(stream).0,
-            self.draft_hidden_gpu.device_ptr(stream).0,
-            bsz,
+            &tok_ids_h,
+            &mut self.tok_ids_gpu,
+            None,
+            &mut self.draft_hidden_gpu,
             1,
             d,
         )?;
@@ -9574,13 +10710,20 @@ impl Dsv41CudaDfly2 {
             )?;
 
             if let Some(ref hc_mod) = self.hidden_correction {
-                kernels.launch_embed_gather_expand_bf16(
+                let known_prev_tok = if s == 0 {
+                    Some(anchor_tok)
+                } else if temperature > 0.0 {
+                    stoch_tokens.get(s - 1).copied()
+                } else {
+                    None
+                };
+                embed.gather_single_row_to_gpu(
+                    kernels,
                     stream,
-                    embed_gpu.device_ptr(stream).0,
+                    known_prev_tok,
+                    &self.draft_toks_gpu.slice(s..=s),
                     prev_tok_ptr,
-                    self.hc_prev_embed_gpu.device_ptr(stream).0,
-                    1,
-                    1,
+                    &mut self.hc_prev_embed_gpu,
                     d,
                 )?;
                 let hc_inputs_ptr = self.hc_inputs_gpu.device_ptr(stream).0;
@@ -10035,6 +11178,90 @@ impl Dsv41CudaSpecSession {
         self.mode
     }
 
+    /// Switches speculative decoding mode without unloading any resident GPU weights.
+    /// Lazily loads built-in GPU DSpark (`mtp.*`) on first switch into `DSpark` / `DSparkWithLookup`.
+    pub fn set_mode(&mut self, mode: Dsv41SpecMode) -> Result<()> {
+        if matches!(
+            mode,
+            Dsv41SpecMode::DSpark | Dsv41SpecMode::DSparkWithLookup
+        ) && self.dspark_gpu.is_none()
+        {
+            self.dspark_gpu = Some(Dsv41CudaDSpark::new(&self.engine)?);
+        }
+        if matches!(mode, Dsv41SpecMode::DFly2 | Dsv41SpecMode::DFly2WithLookup) {
+            match self.dfly2_gpu.as_ref() {
+                Some(Ok(_)) => {}
+                Some(Err(err)) => bail!("GPU DFly-2 initialization failed: {err:#}"),
+                None => bail!("mode {mode:?} requires an attached DFly-2 drafter (`--dfly2`)"),
+            }
+        }
+        let lookup_enabled = matches!(
+            mode,
+            Dsv41SpecMode::PromptLookup
+                | Dsv41SpecMode::DSparkWithLookup
+                | Dsv41SpecMode::DFly2WithLookup
+        );
+        let initial_cap = match mode {
+            Dsv41SpecMode::DSparkWithLookup => self
+                .engine
+                .config()
+                .dspark_block_size
+                .clamp(2, MAX_LOOKUP_DRAFT),
+            Dsv41SpecMode::DFly2WithLookup => self
+                .dfly2_gpu
+                .as_ref()
+                .and_then(|r| r.as_ref().ok())
+                .map_or(6, |d| {
+                    (d.config().block_size - 1).clamp(2, MAX_LOOKUP_DRAFT)
+                }),
+            _ => 7,
+        };
+        self.mode = mode;
+        self.lookup = PromptLookup::with_initial_cap(lookup_enabled, initial_cap);
+        self.reset()
+    }
+
+    /// Hot-reloads Laminar CUDA kernels across Backbone, DSpark, and DFly-2 via `cuModuleLoadData`
+    /// while keeping 100% of resident weights untouched (`< 50 ms`).
+    pub fn reload_kernels(&mut self, jit_dir: Option<&Path>) -> Result<()> {
+        self.engine.reload_kernels_shared(jit_dir)?;
+        if let Some(Ok(ref mut dfly)) = self.dfly2_gpu {
+            if dfly.shares_engine_kernels {
+                dfly.rebind_kernels(self.engine.kernels());
+            } else {
+                dfly.reload_kernels(jit_dir)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Hot-reloads local Stage-1 (+ drafter) kernels AND remote Stage-0 kernels (when connected
+    /// via [`Self::with_stage0_client`]), returning `(local_ms, remote_stage0_ms)`.
+    pub fn reload_all_kernels(
+        &mut self,
+        local_jit_dir: Option<&Path>,
+        remote_jit_dir: Option<&str>,
+    ) -> Result<(f64, Option<f64>)> {
+        let t_local = Instant::now();
+        self.reload_kernels(local_jit_dir)?;
+        let local_ms = t_local.elapsed().as_secs_f64() * 1e3;
+        let remote_ms = if let Some(ref mut client) = self.stage0_client {
+            Some(client.reload_kernels(remote_jit_dir)?)
+        } else {
+            None
+        };
+        Ok((local_ms, remote_ms))
+    }
+
+    /// Returns exact GPU & host memory residency breakdown across engine, KV/scratch state, and
+    /// any loaded GPU drafters (DSpark / DFly-2).
+    #[must_use]
+    pub fn mem_stats(&self) -> Dsv41CudaMemStats {
+        let dfly2 = self.dfly2_gpu.as_ref().and_then(|r| r.as_ref().ok());
+        self.engine
+            .mem_stats(Some(&self.state), self.dspark_gpu.as_ref(), dfly2)
+    }
+
     /// Resets GPU caches (including remote Stage 0 if attached), drafter state, lookup index, and
     /// stats for a fresh sequence.
     pub fn reset(&mut self) -> Result<()> {
@@ -10094,18 +11321,29 @@ impl Dsv41CudaSpecSession {
     }
 
     fn capture_opts(&self, full_logits: bool, record_rollback: bool) -> Dsv41CaptureOpts {
-        let capture_dspark_hidden = self.dspark_gpu.is_some();
+        let use_dspark = matches!(
+            self.mode,
+            Dsv41SpecMode::DSpark | Dsv41SpecMode::DSparkWithLookup
+        );
+        let use_dfly2 = matches!(
+            self.mode,
+            Dsv41SpecMode::DFly2 | Dsv41SpecMode::DFly2WithLookup
+        );
+        let capture_dspark_hidden = use_dspark && self.dspark_gpu.is_some();
         let dflash_tap_layers = self
             .dflash2
             .as_ref()
             .map(|b| b.tap_layer_ids().to_vec())
             .unwrap_or_default();
-        let capture_dfly2_target_layers = self
-            .dfly2_gpu
-            .as_ref()
-            .and_then(|r| r.as_ref().ok())
-            .map(|d| d.config().target_index_layers.clone())
-            .unwrap_or_default();
+        let capture_dfly2_target_layers = if use_dfly2 {
+            self.dfly2_gpu
+                .as_ref()
+                .and_then(|r| r.as_ref().ok())
+                .map(|d| d.config().target_index_layers.clone())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         Dsv41CaptureOpts {
             full_logits,
             capture_dspark_hidden,
@@ -10141,7 +11379,11 @@ impl Dsv41CudaSpecSession {
             sample_logits_host(logits, &self.sampling, &mut self.rng)
         };
 
-        if let Some(ref mut dspark) = self.dspark_gpu {
+        if matches!(
+            self.mode,
+            Dsv41SpecMode::DSpark | Dsv41SpecMode::DSparkWithLookup
+        ) && let Some(ref mut dspark) = self.dspark_gpu
+        {
             let row_dim = self.engine.config().dspark_target_layer_ids.len()
                 * self.engine.config().hidden_size;
             dspark.seed_prefill_gpu(
@@ -10199,7 +11441,11 @@ impl Dsv41CudaSpecSession {
                 let logits = res.output.logits.as_ref().expect("logits");
                 sample_logits_host(logits, &self.sampling, &mut self.rng)
             };
-            if let Some(ref mut dspark) = self.dspark_gpu {
+            if matches!(
+                self.mode,
+                Dsv41SpecMode::DSpark | Dsv41SpecMode::DSparkWithLookup
+            ) && let Some(ref mut dspark) = self.dspark_gpu
+            {
                 let row_dim = self.engine.config().dspark_target_layer_ids.len()
                     * self.engine.config().hidden_size;
                 dspark.commit_accepted_gpu(
@@ -10395,7 +11641,11 @@ impl Dsv41CudaSpecSession {
         let committed = outcome.committed_tokens;
         self.rollback_target(start_pos + committed)?;
 
-        if let Some(ref mut dspark) = self.dspark_gpu {
+        if matches!(
+            self.mode,
+            Dsv41SpecMode::DSpark | Dsv41SpecMode::DSparkWithLookup
+        ) && let Some(ref mut dspark) = self.dspark_gpu
+        {
             let row_dim = self.engine.config().dspark_target_layer_ids.len()
                 * self.engine.config().hidden_size;
             dspark.commit_accepted_gpu(

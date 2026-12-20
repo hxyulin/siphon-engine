@@ -60,6 +60,12 @@ struct Args {
     /// Maximum concurrent request streams.
     #[arg(long, value_name = "N", default_value_t = 4)]
     streams: usize,
+    /// Keep `embed.weight` host-mmapped (`0 B` GPU VRAM; default for DeepSeek-V4.1).
+    #[arg(long, overrides_with = "gpu_embed")]
+    host_embed: bool,
+    /// Upload `embed.weight` into GPU VRAM instead of host-mmap row lookup (DeepSeek-V4.1).
+    #[arg(long, overrides_with = "host_embed")]
+    gpu_embed: bool,
     /// Inter-stage transport protocol (`auto`, `tcp`, or `rdma`).
     #[arg(
         long,
@@ -214,6 +220,7 @@ fn run_dsv41_stage0_worker(
         if kv_explicit {
             opts.kv_nvfp4 = args.kv.eq_ignore_ascii_case("nvfp4");
         }
+        opts.host_embed = !args.gpu_embed;
         let engine = Arc::new(Dsv41CudaEngine::load_dir_streaming_with_options(
             model_dir,
             stage_range,
@@ -227,11 +234,18 @@ fn run_dsv41_stage0_worker(
             engine.stage_start(),
             engine.stage_end()
         );
+        let mem_line = engine.mem_stats(None, None, None).format_summary();
         let mut server = Dsv41Stage0Server::from_cuda(engine)?;
         let info = server.info();
+        eprintln!("{mem_line}");
         eprintln!(
-            "siphon worker (deepseek_v41 stage0) ready: layers={}..{}/{} | backend=cuda(gpu={}, kv_nvfp4={}) | listen={local_addr}",
-            info.stage_start, info.stage_end, info.num_hidden_layers, args.gpu, opts.kv_nvfp4
+            "siphon worker (deepseek_v41 stage0) ready: layers={}..{}/{} | backend=cuda(gpu={}, kv_nvfp4={}, host_embed={}) | listen={local_addr}",
+            info.stage_start,
+            info.stage_end,
+            info.num_hidden_layers,
+            args.gpu,
+            opts.kv_nvfp4,
+            opts.host_embed,
         );
         return server.serve_forever(&listener);
     }

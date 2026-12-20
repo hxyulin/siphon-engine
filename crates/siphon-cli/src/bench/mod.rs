@@ -94,6 +94,15 @@ struct Args {
     /// Optional prebuilt Laminar kernel bundle directory (manifest.json + cubins) to load instead of auto-JIT.
     #[arg(long, value_name = "DIR", value_hint = ValueHint::DirPath)]
     kernels: Option<PathBuf>,
+    /// Keep `embed.weight` host-mmapped (`0 B` GPU VRAM; default for DeepSeek-V4.1).
+    #[arg(long, overrides_with = "gpu_embed")]
+    host_embed: bool,
+    /// Upload `embed.weight` into GPU VRAM instead of host-mmap row lookup (DeepSeek-V4.1).
+    #[arg(long, overrides_with = "host_embed")]
+    gpu_embed: bool,
+    /// Persistent Unix domain control socket for DeepSeek-V4.1 (accepts `ping`, `mem`, `reload`, `bench`, `quit` while keeping weights resident).
+    #[arg(long, value_name = "PATH", value_hint = ValueHint::FilePath)]
+    control_sock: Option<PathBuf>,
     /// Comma-separated prompt token IDs.
     #[arg(long, value_name = "IDS")]
     tokens: Option<String>,
@@ -526,8 +535,11 @@ mod tests {
                 "dspark+lookup",
                 "--dfly2",
                 "/tmp/dfly2",
+                "--gpu-embed",
+                "--control-sock",
+                "/tmp/dsv41_bench.sock",
             ])
-            .expect("bench auto/cpu-ram/spec/dfly2 flags");
+            .expect("bench auto/cpu-ram/spec/dfly2/control-sock flags");
         let a_auto = Args::from_arg_matches(&m_auto).expect("from_arg_matches");
         assert_eq!(a_auto.parsed_layer_split().unwrap(), Vec::<usize>::new());
         assert_eq!(
@@ -536,6 +548,12 @@ mod tests {
         );
         assert_eq!(a_auto.spec, "dspark+lookup");
         assert_eq!(a_auto.dfly2, Some(PathBuf::from("/tmp/dfly2")));
+        assert!(a_auto.gpu_embed);
+        assert!(!a_auto.host_embed);
+        assert_eq!(
+            a_auto.control_sock,
+            Some(PathBuf::from("/tmp/dsv41_bench.sock"))
+        );
 
         for (raw, expected) in [
             ("auto", siphon_runtime::RdmaTransport::Auto),

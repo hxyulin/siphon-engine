@@ -16,6 +16,7 @@
 use std::{
     io::{ErrorKind, Read, Write},
     net::{TcpListener, TcpStream, ToSocketAddrs},
+    path::Path,
     sync::Arc,
 };
 
@@ -46,6 +47,7 @@ enum Opcode {
     Rollback = 0x03,
     Reset = 0x04,
     Shutdown = 0x05,
+    ReloadKernels = 0x06,
     RespOk = 0x80,
     RespErr = 0xFF,
 }
@@ -58,6 +60,7 @@ impl Opcode {
             0x03 => Ok(Self::Rollback),
             0x04 => Ok(Self::Reset),
             0x05 => Ok(Self::Shutdown),
+            0x06 => Ok(Self::ReloadKernels),
             0x80 => Ok(Self::RespOk),
             0xFF => Ok(Self::RespErr),
             other => bail!("unknown DeepSeek-V4.1 PP wire opcode 0x{other:02X}"),
@@ -453,6 +456,26 @@ impl Stage0Executor {
             Self::Cuda { state, .. } => state.reset(),
         }
     }
+
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "windows")),
+        expect(
+            clippy::unnecessary_wraps,
+            unused_variables,
+            reason = "CUDA reload_kernels returns Result<f64> on Linux/Windows; CPU stage is a no-op"
+        )
+    )]
+    fn reload_kernels(&mut self, jit_dir: Option<&Path>) -> Result<f64> {
+        match self {
+            Self::Cpu { .. } => Ok(0.0),
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            Self::Cuda { engine, .. } => {
+                let t0 = std::time::Instant::now();
+                engine.reload_kernels_shared(jit_dir)?;
+                Ok(t0.elapsed().as_secs_f64() * 1e3)
+            }
+        }
+    }
 }
 
 /// Standalone TCP server running DeepSeek-V4.1 Stage 0 (`layers 0..cut` + NVMe Engram) and
@@ -548,6 +571,24 @@ impl Dsv41Stage0Server {
                         write_frame(&mut stream, Opcode::RespErr, msg.as_bytes())?;
                     }
                 },
+                Opcode::ReloadKernels => {
+                    let res = (|| -> Result<f64> {
+                        let raw = std::str::from_utf8(&payload)
+                            .context("ReloadKernels jit_dir must be valid UTF-8")?
+                            .trim();
+                        let dir = (!raw.is_empty()).then(|| Path::new(raw));
+                        self.exec.reload_kernels(dir)
+                    })();
+                    match res {
+                        Ok(elapsed_ms) => {
+                            write_frame(&mut stream, Opcode::RespOk, &elapsed_ms.to_le_bytes())?;
+                        }
+                        Err(err) => {
+                            let msg = format!("{err:#}");
+                            write_frame(&mut stream, Opcode::RespErr, msg.as_bytes())?;
+                        }
+                    }
+                }
                 Opcode::Shutdown => {
                     write_frame(&mut stream, Opcode::RespOk, &[])?;
                     return Ok(true);
@@ -725,6 +766,19 @@ impl Dsv41Stage0Client {
     pub fn reset(&mut self) -> Result<()> {
         let _ = self.rpc(Opcode::Reset, &[])?;
         Ok(())
+    }
+
+    /// Hot-reloads the remote Stage-0 worker's Laminar CUDA kernels in `< 50 ms` while keeping
+    /// all Stage-0 weights resident (`jit_dir = None` reloads from `KernelJitCache::default_root()`).
+    ///
+    /// Returns the remote worker's reload elapsed time in milliseconds.
+    pub fn reload_kernels(&mut self, jit_dir: Option<&str>) -> Result<f64> {
+        let payload = jit_dir.unwrap_or("").trim().as_bytes();
+        let reply = self.rpc(Opcode::ReloadKernels, payload)?;
+        let mut r = ByteReader::new(&reply);
+        let bytes = r.read_bytes(8)?;
+        let arr: [u8; 8] = bytes.try_into().expect("8 bytes read");
+        Ok(f64::from_le_bytes(arr))
     }
 
     /// Requests graceful shutdown of the remote Stage-0 worker.

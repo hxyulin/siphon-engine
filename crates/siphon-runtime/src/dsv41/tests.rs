@@ -1014,7 +1014,6 @@ fn prompt_lookup_and_hybrid_modes_fire_hits_and_match_plain_bit_exact() {
     assert!(dfly_pl.target_state().max_cache_diff(plain.target_state()) < 1e-6);
 }
 
-#[cfg(any(target_os = "linux", target_os = "windows"))]
 fn bf16_experts_to_mxfp4(
     data: &[u16],
     num_experts: usize,
@@ -1839,6 +1838,7 @@ fn dsv41_cuda_matches_cpu_parity() {
                 crate::dsv41::Dsv41CudaOptions {
                     kv_nvfp4: true,
                     int8_lm_head: false,
+                    host_embed: true,
                 },
             )
             .unwrap(),
@@ -1901,6 +1901,7 @@ fn dsv41_cuda_matches_cpu_parity() {
                 crate::dsv41::Dsv41CudaOptions {
                     kv_nvfp4: false,
                     int8_lm_head: true,
+                    host_embed: true,
                 },
             )
             .unwrap(),
@@ -2426,6 +2427,7 @@ fn dsv41_cuda_streaming_loader_matches_load_dir() {
     let opts = Dsv41CudaOptions {
         kv_nvfp4: true,
         int8_lm_head: true,
+        host_embed: true,
     };
     let loaded_w = Arc::new(Dsv41ModelWeights::load_dir(model_dir.path(), None, 0).unwrap());
     let eng_eager =
@@ -2677,6 +2679,7 @@ fn dsv41_cuda_latency_microbench() {
             crate::dsv41::Dsv41CudaOptions {
                 kv_nvfp4: true,
                 int8_lm_head: true,
+                host_embed: true,
             },
         )
         .expect("absvq+nvfp4kv+int8head cuda engine"),
@@ -2878,4 +2881,817 @@ fn remote_tcp_two_stage_pp_parity_across_all_spec_modes() {
 
     client.shutdown().expect("shutdown stage0 server");
     server_thread.join().expect("server thread exited cleanly");
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies zero-copy HostMmap embed vs GPU embed bit-exactness across backbone, DSpark, DFly-2, and vision.* shard skipping"
+)]
+fn host_mmap_embed_matches_gpu_embed_bit_exact() {
+    use std::fs;
+    use std::io::Write as _;
+
+    use crate::{
+        dsv41::{Dsv41LinearWeight, weights::SafetensorsShardIndex},
+        nvfp4_host::bf16_bits_to_f32,
+    };
+
+    fn write_safetensors_file(
+        path: &std::path::Path,
+        tensors: &[(&str, &str, Vec<usize>, Vec<u8>)],
+    ) {
+        let mut hdr = serde_json::Map::new();
+        let mut offset = 0usize;
+        for (name, dtype, shape, data) in tensors {
+            let end = offset + data.len();
+            hdr.insert(
+                (*name).to_owned(),
+                serde_json::json!({
+                    "dtype": dtype,
+                    "shape": shape,
+                    "data_offsets": [offset, end],
+                }),
+            );
+            offset = end;
+        }
+        let mut hdr_bytes = serde_json::to_vec(&serde_json::Value::Object(hdr)).unwrap();
+        while !hdr_bytes.len().is_multiple_of(8) {
+            hdr_bytes.push(b' ');
+        }
+        let mut f = fs::File::create(path).unwrap();
+        f.write_all(&(hdr_bytes.len() as u64).to_le_bytes())
+            .unwrap();
+        f.write_all(&hdr_bytes).unwrap();
+        for (_, _, _, data) in tensors {
+            f.write_all(data).unwrap();
+        }
+    }
+
+    // Build a synthetic checkpoint with 2 shards:
+    // - `model-00001-of-00002.safetensors`: all text + embed + mtp weights (BF16 embed)
+    // - `model-00002-of-00002.safetensors`: unused `vision.*` shard (MUST be skipped completely!)
+    let mut cfg = Dsv41Config::synthetic_small();
+    cfg.engram_layer_ids.clear();
+    cfg.engram_num_embeddings.clear();
+    cfg.engram_n_heads = 0;
+    cfg.engram_head_dim = 0;
+    cfg.num_hidden_layers = 2;
+    cfg.compress_ratios = vec![0, 1, 0];
+    cfg.kv_source_layer_ids = vec![1];
+    cfg.index_source_layer_ids = vec![1];
+    cfg.candidate_source_layer_id = None;
+    cfg.dspark_target_layer_ids = vec![0, 1];
+    cfg.num_nextn_predict_layers = 1;
+
+    let weights = Dsv41ModelWeights::new_synthetic(&cfg, 7711);
+    let model_dir = tempfile::tempdir().expect("tempdir");
+    fs::write(
+        model_dir.path().join("config.json"),
+        serde_json::to_string_pretty(&cfg).unwrap(),
+    )
+    .unwrap();
+
+    let encode_f32 = |v: &[f32]| -> Vec<u8> {
+        let mut out = Vec::with_capacity(v.len() * 4);
+        for &x in v {
+            out.extend_from_slice(&x.to_le_bytes());
+        }
+        out
+    };
+    let encode_bf16 = |v: &[u16]| -> Vec<u8> {
+        let mut out = Vec::with_capacity(v.len() * 2);
+        for &b in v {
+            out.extend_from_slice(&b.to_le_bytes());
+        }
+        out
+    };
+    let push_lin = |ts: &mut Vec<(String, &'static str, Vec<usize>, Vec<u8>)>,
+                    prefix: &str,
+                    w: &Dsv41LinearWeight| match w {
+        Dsv41LinearWeight::Bf16 {
+            data,
+            out_dim,
+            in_dim,
+        } => ts.push((
+            format!("{prefix}.weight"),
+            "BF16",
+            vec![*out_dim, *in_dim],
+            encode_bf16(data),
+        )),
+        Dsv41LinearWeight::Fp32 {
+            data,
+            out_dim,
+            in_dim,
+        } => {
+            let bf: Vec<u16> = data
+                .iter()
+                .map(|&v| half::bf16::from_f32(v).to_bits())
+                .collect();
+            ts.push((
+                format!("{prefix}.weight"),
+                "BF16",
+                vec![*out_dim, *in_dim],
+                encode_bf16(&bf),
+            ));
+        }
+        Dsv41LinearWeight::Fp8B32Ue8m0 {
+            weight,
+            scale,
+            out_dim,
+            in_dim,
+        } => {
+            ts.push((
+                format!("{prefix}.weight"),
+                "F8_E4M3",
+                vec![*out_dim, *in_dim],
+                weight.clone(),
+            ));
+            ts.push((
+                format!("{prefix}.scale"),
+                "U8",
+                vec![out_dim.div_ceil(32), in_dim.div_ceil(32)],
+                scale.clone(),
+            ));
+        }
+    };
+    let push_hc = |ts: &mut Vec<(String, &'static str, Vec<usize>, Vec<u8>)>,
+                   prefix: &str,
+                   hc: &crate::dsv41::weights::Dsv41HcWeights| {
+        let rows = (2 + cfg.hc_mult) * cfg.hc_mult;
+        ts.push((
+            format!("{prefix}_fn"),
+            "F32",
+            vec![rows, cfg.hc_mult * cfg.hidden_size],
+            encode_f32(&hc.fn_w),
+        ));
+        ts.push((
+            format!("{prefix}_base"),
+            "F32",
+            vec![rows],
+            encode_f32(&hc.base),
+        ));
+        ts.push((
+            format!("{prefix}_scale"),
+            "F32",
+            vec![3],
+            encode_f32(&hc.scale),
+        ));
+    };
+
+    let mut ts: Vec<(String, &'static str, Vec<usize>, Vec<u8>)> = Vec::new();
+    push_lin(&mut ts, "embed", weights.embed.as_ref().unwrap());
+    ts.push((
+        "norm.weight".to_owned(),
+        "F32",
+        vec![cfg.hidden_size],
+        encode_f32(weights.norm.as_ref().unwrap()),
+    ));
+    push_lin(&mut ts, "head", weights.head.as_ref().unwrap());
+    for lw in &weights.layers {
+        let p = format!("layers.{}", lw.layer_id);
+        ts.push((
+            format!("{p}.attn_norm.weight"),
+            "F32",
+            vec![cfg.hidden_size],
+            encode_f32(&lw.attn_norm),
+        ));
+        ts.push((
+            format!("{p}.ffn_norm.weight"),
+            "F32",
+            vec![cfg.hidden_size],
+            encode_f32(&lw.ffn_norm),
+        ));
+        ts.push((
+            format!("{p}.attn.attn_sink"),
+            "F32",
+            vec![cfg.num_attention_heads],
+            encode_f32(&lw.attn.attn_sink),
+        ));
+        push_lin(&mut ts, &format!("{p}.attn.wq_a"), &lw.attn.wq_a);
+        ts.push((
+            format!("{p}.attn.q_norm.weight"),
+            "F32",
+            vec![cfg.q_lora_rank],
+            encode_f32(&lw.attn.q_norm),
+        ));
+        push_lin(&mut ts, &format!("{p}.attn.wq_b"), &lw.attn.wq_b);
+        push_lin(&mut ts, &format!("{p}.attn.wkv"), &lw.attn.wkv);
+        ts.push((
+            format!("{p}.attn.kv_norm.weight"),
+            "F32",
+            vec![cfg.head_dim],
+            encode_f32(&lw.attn.kv_norm),
+        ));
+        push_lin(&mut ts, &format!("{p}.attn.wo_a"), &lw.attn.wo_a);
+        push_lin(&mut ts, &format!("{p}.attn.wo_b"), &lw.attn.wo_b);
+        if let Some(ref c) = lw.attn.compressor {
+            ts.push((
+                format!("{p}.attn.compressor.norm.weight"),
+                "F32",
+                vec![cfg.hidden_size],
+                encode_f32(&c.norm),
+            ));
+            push_lin(&mut ts, &format!("{p}.attn.compressor.wkv"), &c.wkv);
+        }
+        if let Some(ref idx) = lw.attn.indexer {
+            push_lin(&mut ts, &format!("{p}.attn.indexer.wq_b"), &idx.wq_b);
+            push_lin(
+                &mut ts,
+                &format!("{p}.attn.indexer.weights_proj"),
+                &idx.weights_proj,
+            );
+            if let Some(ref wk) = idx.wk {
+                push_lin(&mut ts, &format!("{p}.attn.indexer.wk"), wk);
+            }
+            if let Some(ref kn) = idx.k_norm {
+                ts.push((
+                    format!("{p}.attn.indexer.k_norm.weight"),
+                    "F32",
+                    vec![cfg.index_head_dim],
+                    encode_f32(kn),
+                ));
+            }
+        }
+        push_lin(&mut ts, &format!("{p}.ffn.gate"), &lw.ffn.gate_weight);
+        ts.push((
+            format!("{p}.ffn.gate.bias"),
+            "F32",
+            vec![cfg.n_routed_experts],
+            encode_f32(&lw.ffn.gate_bias),
+        ));
+        for (proj, ew) in [
+            ("w1", &lw.ffn.experts_w1),
+            ("w2", &lw.ffn.experts_w2),
+            ("w3", &lw.ffn.experts_w3),
+        ] {
+            let Dsv41ExpertWeight::Bf16 {
+                data,
+                num_experts,
+                out_dim,
+                in_dim,
+            } = ew
+            else {
+                unreachable!()
+            };
+            let (wq, ws) = bf16_experts_to_mxfp4(data, *num_experts, *out_dim, *in_dim);
+            let q_stride = out_dim * (in_dim / 2);
+            let s_stride = out_dim * (in_dim / 32);
+            for e in 0..*num_experts {
+                ts.push((
+                    format!("{p}.ffn.experts.{e}.{proj}.weight"),
+                    "U8",
+                    vec![*out_dim, *in_dim / 2],
+                    wq[e * q_stride..(e + 1) * q_stride].to_vec(),
+                ));
+                ts.push((
+                    format!("{p}.ffn.experts.{e}.{proj}.scale"),
+                    "U8",
+                    vec![*out_dim, *in_dim / 32],
+                    ws[e * s_stride..(e + 1) * s_stride].to_vec(),
+                ));
+            }
+        }
+        push_lin(
+            &mut ts,
+            &format!("{p}.ffn.shared_experts.w1"),
+            &lw.ffn.shared_w1,
+        );
+        push_lin(
+            &mut ts,
+            &format!("{p}.ffn.shared_experts.w2"),
+            &lw.ffn.shared_w2,
+        );
+        push_lin(
+            &mut ts,
+            &format!("{p}.ffn.shared_experts.w3"),
+            &lw.ffn.shared_w3,
+        );
+        push_hc(&mut ts, &format!("{p}.hc_attn"), &lw.hc_attn);
+        push_hc(&mut ts, &format!("{p}.hc_ffn"), &lw.hc_ffn);
+    }
+
+    let mtp0 = &weights.mtp[0];
+    let mp = "mtp.0";
+    push_lin(
+        &mut ts,
+        &format!("{mp}.main_proj"),
+        mtp0.main_proj.as_ref().unwrap(),
+    );
+    ts.push((
+        format!("{mp}.main_norm.weight"),
+        "F32",
+        vec![cfg.hidden_size],
+        encode_f32(mtp0.main_norm.as_ref().unwrap()),
+    ));
+    ts.push((
+        format!("{mp}.attn_norm.weight"),
+        "F32",
+        vec![cfg.hidden_size],
+        encode_f32(&mtp0.attn_norm),
+    ));
+    ts.push((
+        format!("{mp}.ffn_norm.weight"),
+        "F32",
+        vec![cfg.hidden_size],
+        encode_f32(&mtp0.ffn_norm),
+    ));
+    ts.push((
+        format!("{mp}.attn.attn_sink"),
+        "F32",
+        vec![cfg.num_attention_heads],
+        encode_f32(&mtp0.attn.attn_sink),
+    ));
+    push_lin(&mut ts, &format!("{mp}.attn.wq_a"), &mtp0.attn.wq_a);
+    ts.push((
+        format!("{mp}.attn.q_norm.weight"),
+        "F32",
+        vec![cfg.q_lora_rank],
+        encode_f32(&mtp0.attn.q_norm),
+    ));
+    push_lin(&mut ts, &format!("{mp}.attn.wq_b"), &mtp0.attn.wq_b);
+    push_lin(&mut ts, &format!("{mp}.attn.wkv"), &mtp0.attn.wkv);
+    ts.push((
+        format!("{mp}.attn.kv_norm.weight"),
+        "F32",
+        vec![cfg.head_dim],
+        encode_f32(&mtp0.attn.kv_norm),
+    ));
+    push_lin(&mut ts, &format!("{mp}.attn.wo_a"), &mtp0.attn.wo_a);
+    push_lin(&mut ts, &format!("{mp}.attn.wo_b"), &mtp0.attn.wo_b);
+    push_lin(&mut ts, &format!("{mp}.ffn.gate"), &mtp0.ffn.gate_weight);
+    ts.push((
+        format!("{mp}.ffn.gate.bias"),
+        "F32",
+        vec![cfg.dspark_n_routed_experts],
+        encode_f32(&mtp0.ffn.gate_bias),
+    ));
+    for (proj, ew) in [
+        ("w1", &mtp0.ffn.experts_w1),
+        ("w2", &mtp0.ffn.experts_w2),
+        ("w3", &mtp0.ffn.experts_w3),
+    ] {
+        let Dsv41ExpertWeight::Bf16 {
+            data,
+            num_experts,
+            out_dim,
+            in_dim,
+        } = ew
+        else {
+            unreachable!()
+        };
+        let (wq, ws) = bf16_experts_to_mxfp4(data, *num_experts, *out_dim, *in_dim);
+        let q_stride = out_dim * (in_dim / 2);
+        let s_stride = out_dim * (in_dim / 32);
+        for e in 0..*num_experts {
+            ts.push((
+                format!("{mp}.ffn.experts.{e}.{proj}.weight"),
+                "U8",
+                vec![*out_dim, *in_dim / 2],
+                wq[e * q_stride..(e + 1) * q_stride].to_vec(),
+            ));
+            ts.push((
+                format!("{mp}.ffn.experts.{e}.{proj}.scale"),
+                "U8",
+                vec![*out_dim, *in_dim / 32],
+                ws[e * s_stride..(e + 1) * s_stride].to_vec(),
+            ));
+        }
+    }
+    push_lin(
+        &mut ts,
+        &format!("{mp}.ffn.shared_experts.w1"),
+        &mtp0.ffn.shared_w1,
+    );
+    push_lin(
+        &mut ts,
+        &format!("{mp}.ffn.shared_experts.w2"),
+        &mtp0.ffn.shared_w2,
+    );
+    push_lin(
+        &mut ts,
+        &format!("{mp}.ffn.shared_experts.w3"),
+        &mtp0.ffn.shared_w3,
+    );
+    push_hc(&mut ts, &format!("{mp}.hc_attn"), &mtp0.hc_attn);
+    push_hc(&mut ts, &format!("{mp}.hc_ffn"), &mtp0.hc_ffn);
+    ts.push((
+        format!("{mp}.norm.weight"),
+        "F32",
+        vec![cfg.hidden_size],
+        encode_f32(mtp0.final_norm.as_ref().unwrap()),
+    ));
+    push_lin(
+        &mut ts,
+        &format!("{mp}.markov_head.embed"),
+        &mtp0.markov_head.as_ref().unwrap().embed,
+    );
+    push_lin(
+        &mut ts,
+        &format!("{mp}.markov_head.head"),
+        &mtp0.markov_head.as_ref().unwrap().head,
+    );
+    ts.push((
+        format!("{mp}.confidence_head.proj.weight"),
+        "F32",
+        vec![cfg.hidden_size + cfg.dspark_markov_rank],
+        encode_f32(&mtp0.confidence_head.as_ref().unwrap().proj),
+    ));
+
+    let text_shard = "model-00001-of-00002.safetensors";
+    let vision_shard = "model-00002-of-00002.safetensors";
+    let refs: Vec<(&str, &str, Vec<usize>, Vec<u8>)> = ts
+        .iter()
+        .map(|(n, d, s, b)| (n.as_str(), *d, s.clone(), b.clone()))
+        .collect();
+    write_safetensors_file(&model_dir.path().join(text_shard), &refs);
+    // Write a deliberately unreadable/invalid `vision.*` shard file: if the text-only loader ever
+    // tries to open or parse it, `open()` will fail!
+    fs::write(
+        model_dir.path().join(vision_shard),
+        b"INVALID_SAFETENSORS_VISION_SHARD_MUST_BE_SKIPPED",
+    )
+    .unwrap();
+    let mut weight_map = serde_json::Map::new();
+    for (n, _, _, _) in &ts {
+        weight_map.insert(n.clone(), serde_json::Value::String(text_shard.to_owned()));
+    }
+    weight_map.insert(
+        "vision.patch_embed.weight".to_owned(),
+        serde_json::Value::String(vision_shard.to_owned()),
+    );
+    fs::write(
+        model_dir.path().join("model.safetensors.index.json"),
+        serde_json::json!({ "weight_map": weight_map }).to_string(),
+    )
+    .unwrap();
+
+    // 1. CPU / cross-platform verification: `vision.*` shard skipped completely AND row-wise BF16
+    //    lookup matches `Dsv41LinearWeight::embed_row` bit-for-bit!
+    let mut reader = SafetensorsShardIndex::open(model_dir.path()).expect("open text-only index");
+    assert!(
+        !reader.contains("vision.patch_embed.weight"),
+        "vision.* tensors must be skipped in text-only loader"
+    );
+    let embed_lin = reader.load_linear("embed").expect("load_linear embed");
+    let (_, raw_embed_bytes) = reader
+        .read_bytes("embed.weight")
+        .expect("read embed.weight");
+    for &tok in &[0usize, 1, 7, 13, cfg.vocab_size - 1] {
+        let mut expected = vec![0.0f32; cfg.hidden_size];
+        embed_lin.embed_row(tok, &mut expected).unwrap();
+        let off = tok * cfg.hidden_size * 2;
+        let got: Vec<f32> = raw_embed_bytes[off..off + cfg.hidden_size * 2]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| bf16_bits_to_f32(u16::from_le_bytes(*c)))
+            .collect();
+        assert_eq!(
+            got, expected,
+            "Host BF16 row {tok} differed from load_linear::embed_row"
+        );
+    }
+
+    // 2. Live CUDA + HostMmap verification: `host_embed: true` (`HostMmap`, `0 B` GPU embed) vs
+    //    `host_embed: false` (`Gpu`) across Backbone, DSpark, and DFly-2 (including hidden_correction)!
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    {
+        use crate::dsv41::{Dsv41CudaEngine, Dsv41CudaOptions, Dsv41CudaSpecSession};
+
+        let m = reader
+            .open_standalone_mmap_bf16_2d("embed.weight")
+            .expect("open mmap embed")
+            .expect("embed.weight is BF16");
+        assert_eq!(m.rows, cfg.vocab_size);
+        assert_eq!(m.cols, cfg.hidden_size);
+        for &tok in &[0usize, 1, 7, 13, m.rows - 1] {
+            let mut expected = vec![0.0f32; m.cols];
+            embed_lin.embed_row(tok, &mut expected).unwrap();
+            let off = m.data_offset + tok * m.cols * 2;
+            let got: Vec<f32> = m.mmap[off..off + m.cols * 2]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| bf16_bits_to_f32(u16::from_le_bytes(*c)))
+                .collect();
+            assert_eq!(
+                got, expected,
+                "HostMmap BF16 row {tok} differed from load_linear::embed_row"
+            );
+        }
+
+        let opts_host = Dsv41CudaOptions {
+            kv_nvfp4: false,
+            int8_lm_head: false,
+            host_embed: true,
+        };
+        let opts_gpu = Dsv41CudaOptions {
+            kv_nvfp4: false,
+            int8_lm_head: false,
+            host_embed: false,
+        };
+        let eng_host = Arc::new(
+            Dsv41CudaEngine::load_dir_streaming_with_options(
+                model_dir.path(),
+                None,
+                0,
+                0,
+                opts_host,
+            )
+            .expect("host_embed streaming cuda"),
+        );
+        let eng_gpu = Arc::new(
+            Dsv41CudaEngine::load_dir_streaming_with_options(
+                model_dir.path(),
+                None,
+                0,
+                0,
+                opts_gpu,
+            )
+            .expect("gpu_embed streaming cuda"),
+        );
+
+        let host_store = eng_host.embed_store().expect("host embed store");
+        let gpu_store = eng_gpu.embed_store().expect("gpu embed store");
+        assert_eq!(host_store.mode_label(), "host-mmap");
+        assert_eq!(host_store.gpu_bytes(), 0);
+        assert_eq!(
+            host_store.host_bytes(),
+            (cfg.vocab_size * cfg.hidden_size * 2) as u64
+        );
+        assert_eq!(gpu_store.mode_label(), "gpu");
+        assert_eq!(gpu_store.gpu_bytes(), host_store.host_bytes());
+        assert_eq!(gpu_store.host_bytes(), 0);
+
+        let mem_host = eng_host.mem_stats(None, None, None);
+        let mem_gpu = eng_gpu.mem_stats(None, None, None);
+        assert_eq!(
+            mem_gpu.gpu_backbone_bytes - mem_host.gpu_backbone_bytes,
+            host_store.host_bytes(),
+            "host_embed must free exact embed.weight VRAM bytes"
+        );
+        assert!(mem_host.format_summary().contains("[dsv41-mem]"));
+        assert!(mem_host.format_summary().contains("host-mmap"));
+
+        let prompt = vec![2u32, 7, 13, 5, 19];
+        let cap = Dsv41CaptureOpts::default();
+        let mut st_h = eng_host.new_state().unwrap();
+        let mut st_g = eng_gpu.new_state().unwrap();
+        let l_h = eng_host
+            .forward_tokens_cuda(&mut st_h, &prompt, 0, &cap)
+            .unwrap()
+            .logits
+            .unwrap();
+        let l_g = eng_gpu
+            .forward_tokens_cuda(&mut st_g, &prompt, 0, &cap)
+            .unwrap()
+            .logits
+            .unwrap();
+        let md = l_h
+            .iter()
+            .zip(&l_g)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert_eq!(
+            md, 0.0,
+            "HostMmap embed logits differed from GPU embed logits (max_abs_diff={md})"
+        );
+
+        let dfly_cfg = Dfly2Config::synthetic_for_target(&cfg, vec![0, 1]);
+        let dfly_weights = Dfly2Weights::new_synthetic(&dfly_cfg, 7712);
+
+        for mode in [
+            Dsv41SpecMode::None,
+            Dsv41SpecMode::DSpark,
+            Dsv41SpecMode::DFly2,
+        ] {
+            let mut sess_h = Dsv41CudaSpecSession::new(Arc::clone(&eng_host), mode).unwrap();
+            let mut sess_g = Dsv41CudaSpecSession::new(Arc::clone(&eng_gpu), mode).unwrap();
+            if mode == Dsv41SpecMode::DFly2 {
+                sess_h = sess_h.with_cuda_dfly2(&dfly_weights).unwrap();
+                sess_g = sess_g.with_cuda_dfly2(&dfly_weights).unwrap();
+            }
+            let toks_h = sess_h.generate(&prompt, 10).unwrap();
+            let toks_g = sess_g.generate(&prompt, 10).unwrap();
+            assert_eq!(
+                toks_h, toks_g,
+                "HostMmap embed diverged from GPU embed in mode {mode:?}"
+            );
+        }
+        eprintln!(
+            "[host_mmap_embed_matches_gpu_embed_bit_exact] BIT-EXACT PASS (max_abs_diff={md}, saved={} B GPU VRAM, {})",
+            host_store.host_bytes(),
+            mem_host.format_summary()
+        );
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[test]
+fn hot_reload_kernels_preserves_weights_and_exact_logits() {
+    use std::time::Instant;
+
+    use crate::dsv41::{Dsv41CudaEngine, Dsv41CudaSpecSession};
+
+    let cfg = Dsv41Config::synthetic_small();
+    let weights = Arc::new(Dsv41ModelWeights::new_synthetic(&cfg, 9191));
+    let engine = Arc::new(Dsv41CudaEngine::new(Arc::clone(&weights), 0).expect("cuda engine"));
+    let ptr_before = engine.first_layer_weight_ptr();
+    assert_ne!(ptr_before, 0);
+
+    let dfly_cfg = Dfly2Config::synthetic_for_target(&cfg, vec![4, 5]);
+    let dfly_weights = Dfly2Weights::new_synthetic(&dfly_cfg, 9192);
+
+    let prompt = vec![0u32, 3, 9, 15, 21, 27];
+    let cap = Dsv41CaptureOpts::default();
+    let mut st_before = engine.new_state().unwrap();
+    let logits_before = engine
+        .forward_tokens_cuda(&mut st_before, &prompt, 0, &cap)
+        .unwrap()
+        .logits
+        .unwrap();
+
+    let mut session = Dsv41CudaSpecSession::new(Arc::clone(&engine), Dsv41SpecMode::DSpark)
+        .unwrap()
+        .with_cuda_dfly2(&dfly_weights)
+        .unwrap();
+    let dspark_before = session.generate(&prompt, 10).unwrap();
+    session.set_mode(Dsv41SpecMode::DFly2).unwrap();
+    let dfly_before = session.generate(&prompt, 10).unwrap();
+
+    // Prepare an explicit `jit_dir` containing `laminar_dsv41.cubin` copied from the cache.
+    let target = engine.gpu().arch_caps().to_engine_target();
+    let cache = siphon_kernels::KernelJitCache::default_root();
+    let art = cache
+        .compile_canonical_cuda_bundle(&target, "laminar_dsv41", engine.bundle_spec())
+        .expect("cached cubin");
+    let jit_dir = tempfile::tempdir().expect("jit_dir");
+    std::fs::copy(
+        &art.artifact_path,
+        jit_dir.path().join("laminar_dsv41.cubin"),
+    )
+    .expect("copy cubin");
+
+    // 1. Hot-reload from explicit `jit_dir`!
+    let t0 = Instant::now();
+    session
+        .reload_kernels(Some(jit_dir.path()))
+        .expect("hot reload from jit_dir");
+    let dir_reload_ms = t0.elapsed().as_secs_f64() * 1e3;
+    assert!(
+        dir_reload_ms < 200.0,
+        "hot reload from jit_dir took {dir_reload_ms:.1} ms (>= 200 ms)"
+    );
+    assert_eq!(
+        engine.first_layer_weight_ptr(),
+        ptr_before,
+        "hot reload must NOT reallocate GPU weights"
+    );
+
+    // 2. Hot-reload from default `KernelJitCache::default_root()` (`None`)!
+    let t1 = Instant::now();
+    session
+        .reload_kernels(None)
+        .expect("hot reload from default cache");
+    let cache_reload_ms = t1.elapsed().as_secs_f64() * 1e3;
+    assert!(
+        cache_reload_ms < 200.0,
+        "hot reload from default cache took {cache_reload_ms:.1} ms (>= 200 ms)"
+    );
+    assert_eq!(
+        engine.first_layer_weight_ptr(),
+        ptr_before,
+        "hot reload (None) must NOT reallocate GPU weights"
+    );
+
+    // 3. Verify 0.0 logit diff + identical DSpark and DFly-2 generation after reload!
+    let mut st_after = engine.new_state().unwrap();
+    let logits_after = engine
+        .forward_tokens_cuda(&mut st_after, &prompt, 0, &cap)
+        .unwrap()
+        .logits
+        .unwrap();
+    let md = logits_before
+        .iter()
+        .zip(&logits_after)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert_eq!(
+        md, 0.0,
+        "logits differed after hot reload (max_abs_diff={md})"
+    );
+
+    let dfly_after = session.generate(&prompt, 10).unwrap();
+    assert_eq!(
+        dfly_after, dfly_before,
+        "DFly-2 tokens differed after reload"
+    );
+    session.set_mode(Dsv41SpecMode::DSpark).unwrap();
+    let dspark_after = session.generate(&prompt, 10).unwrap();
+    assert_eq!(
+        dspark_after, dspark_before,
+        "DSpark tokens differed after reload"
+    );
+
+    eprintln!(
+        "[hot_reload_kernels_preserves_weights_and_exact_logits] PASS: jit_dir={dir_reload_ms:.2} ms, cache={cache_reload_ms:.2} ms, max_abs_diff={md}, weight_ptr=0x{ptr_before:x} (unchanged)"
+    );
+}
+
+#[test]
+fn remote_tcp_reload_kernels_rpc() {
+    use std::net::TcpListener;
+    use std::thread;
+
+    let cfg = Dsv41Config::synthetic_small();
+    let full_weights = Arc::new(Dsv41ModelWeights::new_synthetic(&cfg, 5151));
+    let stage0_weights = Arc::new(full_weights.slice_stage(0, 4).expect("slice 0..4"));
+    let prompt = vec![0u32, 5, 11, 17, 23];
+
+    // 1. CPU Stage-0 TCP RPC test (runs on all platforms including macOS).
+    {
+        let s0_engine = Arc::new(Dsv41CpuEngine::new(Arc::clone(&stage0_weights)).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind 127.0.0.1:0");
+        let addr = listener.local_addr().expect("local_addr");
+        let server_thread = thread::spawn(move || {
+            let mut server = Dsv41Stage0Server::from_cpu(s0_engine).expect("stage0 cpu server");
+            server.serve_forever(&listener).expect("serve_forever");
+        });
+
+        let mut client = Dsv41Stage0Client::connect(addr, Dsv41WireFormat::F32).expect("connect");
+        let b_before = client
+            .forward_tokens(&prompt, 0, false)
+            .expect("fwd before");
+        let ms = client.reload_kernels(None).expect("reload_kernels cpu rpc");
+        assert!((0.0..200.0).contains(&ms));
+        client.reset().expect("reset");
+        let b_after = client.forward_tokens(&prompt, 0, false).expect("fwd after");
+        assert_eq!(b_after.h, b_before.h);
+        assert_eq!(b_after.pre_mix, b_before.pre_mix);
+        client.shutdown().expect("shutdown");
+        server_thread.join().expect("server thread joined");
+    }
+
+    // 2. Live CUDA Stage-0 TCP `ReloadKernels` RPC (Linux/Windows GPU)!
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    {
+        use crate::dsv41::Dsv41CudaEngine;
+
+        let s0_cuda = Arc::new(Dsv41CudaEngine::new(stage0_weights, 0).expect("cuda stage0"));
+        let ptr_before = s0_cuda.first_layer_weight_ptr();
+        let target = s0_cuda.gpu().arch_caps().to_engine_target();
+        let cache = siphon_kernels::KernelJitCache::default_root();
+        let art = cache
+            .compile_canonical_cuda_bundle(&target, "laminar_dsv41", s0_cuda.bundle_spec())
+            .expect("cached cubin");
+        let jit_dir = tempfile::tempdir().expect("jit_dir");
+        std::fs::copy(
+            &art.artifact_path,
+            jit_dir.path().join("laminar_dsv41.cubin"),
+        )
+        .expect("copy cubin");
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind 127.0.0.1:0");
+        let addr = listener.local_addr().expect("local_addr");
+        let s0_clone = Arc::clone(&s0_cuda);
+        let server_thread = thread::spawn(move || {
+            let mut server = Dsv41Stage0Server::from_cuda(s0_clone).expect("stage0 cuda server");
+            server.serve_forever(&listener).expect("serve_forever");
+        });
+
+        let mut client = Dsv41Stage0Client::connect(addr, Dsv41WireFormat::Bf16).expect("connect");
+        let b_before = client
+            .forward_tokens(&prompt, 0, false)
+            .expect("fwd before");
+        let ms_dir = client
+            .reload_kernels(Some(jit_dir.path().to_str().expect("utf8 path")))
+            .expect("reload_kernels(jit_dir)");
+        assert!(
+            ms_dir < 200.0,
+            "remote Stage-0 reload from jit_dir took {ms_dir:.1} ms (>= 200 ms)"
+        );
+        let ms_default = client.reload_kernels(None).expect("reload_kernels(None)");
+        assert!(
+            ms_default < 200.0,
+            "remote Stage-0 reload from default cache took {ms_default:.1} ms (>= 200 ms)"
+        );
+        assert_eq!(
+            s0_cuda.first_layer_weight_ptr(),
+            ptr_before,
+            "remote Stage-0 reload must keep weights resident"
+        );
+        client.reset().expect("reset");
+        let b_after = client.forward_tokens(&prompt, 0, false).expect("fwd after");
+        assert_eq!(b_after.h, b_before.h, "Stage-0 h differed after TCP reload");
+        assert_eq!(
+            b_after.pre_mix, b_before.pre_mix,
+            "Stage-0 pre_mix differed after TCP reload"
+        );
+        client.shutdown().expect("shutdown");
+        server_thread.join().expect("server thread joined");
+        eprintln!(
+            "[remote_tcp_reload_kernels_rpc] CUDA TCP PASS: jit_dir={ms_dir:.2} ms, default={ms_default:.2} ms, 0.0 boundary diff"
+        );
+    }
 }

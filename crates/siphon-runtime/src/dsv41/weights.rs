@@ -702,7 +702,11 @@ pub(crate) struct TensorLoc {
 }
 
 #[cfg(target_os = "linux")]
+const POSIX_FADV_RANDOM: i32 = 1;
+#[cfg(target_os = "linux")]
 const POSIX_FADV_SEQUENTIAL: i32 = 2;
+#[cfg(target_os = "linux")]
+const POSIX_FADV_WILLNEED: i32 = 3;
 #[cfg(target_os = "linux")]
 const POSIX_FADV_DONTNEED: i32 = 4;
 
@@ -715,6 +719,56 @@ fn fadvise_shard(file: &File, advice: i32) {
     // SAFETY: `file.as_raw_fd()` is a live open file descriptor; `offset=0, len=0` applies to
     // the whole file and Linux ignores unsupported hints gracefully.
     let _ = unsafe { posix_fadvise(file.as_raw_fd(), 0, 0, advice) };
+}
+
+/// Hints random-access I/O (`POSIX_FADV_RANDOM`) on Linux so small row-wise mmap lookups (such as
+/// `embed.weight`) do not trigger speculative page-cache readahead.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg_attr(
+    not(target_os = "linux"),
+    expect(
+        unused_variables,
+        reason = "posix_fadvise is a Linux-only kernel hint; no-op on Windows"
+    )
+)]
+pub(crate) fn fadvise_shard_random(file: &File) {
+    #[cfg(target_os = "linux")]
+    fadvise_shard(file, POSIX_FADV_RANDOM);
+}
+
+/// Spawns a lightweight background thread issuing `POSIX_FADV_WILLNEED` + `MADV_WILLNEED`
+/// lookahead on `paths` so NVMe read-ahead for layer `L + 1` overlaps with CUDA copy of layer `L`.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub(crate) fn spawn_readahead_shards(paths: Vec<PathBuf>) -> Option<std::thread::JoinHandle<()>> {
+    if paths.is_empty() {
+        return None;
+    }
+    std::thread::Builder::new()
+        .name("siphon-shard-readahead".to_owned())
+        .spawn(move || {
+            for path in paths {
+                let Ok(file) = File::open(&path) else {
+                    continue;
+                };
+                #[cfg(target_os = "linux")]
+                fadvise_shard(&file, POSIX_FADV_WILLNEED);
+                // SAFETY: checkpoint `.safetensors` files are immutable while loaded.
+                if let Ok(mmap) = unsafe { Mmap::map(&file) } {
+                    #[cfg(unix)]
+                    let _ = mmap.advise(memmap2::Advice::WillNeed);
+                }
+            }
+        })
+        .ok()
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub(crate) struct StandaloneMmapBf162d {
+    pub file: File,
+    pub mmap: Mmap,
+    pub data_offset: usize,
+    pub rows: usize,
+    pub cols: usize,
 }
 
 pub(crate) struct SafetensorsShardIndex {
@@ -741,7 +795,12 @@ impl SafetensorsShardIndex {
             let root: Value = serde_json::from_str(&text)
                 .with_context(|| format!("parsing {}", index_path.display()))?;
             if let Some(wm) = root.get("weight_map").and_then(Value::as_object) {
-                for val in wm.values() {
+                for (tensor_name, val) in wm {
+                    // Text-only streaming loader skips unused `vision.*` shards completely
+                    // (0 B opened, 0 B mmapped, ~0.97 GiB saved on Spark A!).
+                    if tensor_name.starts_with("vision.") {
+                        continue;
+                    }
                     if let Some(fname) = val.as_str() {
                         let p = Path::new(fname);
                         let full = if p.is_absolute() {
@@ -774,7 +833,7 @@ impl SafetensorsShardIndex {
         for path in shard_paths {
             let (header, data_base) = read_safetensors_header_json(&path)?;
             for (name, val) in header {
-                if name == "__metadata__" {
+                if name == "__metadata__" || name.starts_with("vision.") {
                     continue;
                 }
                 let Some(obj) = val.as_object() else {
@@ -877,6 +936,85 @@ impl SafetensorsShardIndex {
                 drop(file);
             }
         }
+    }
+
+    /// Returns `true` if `path` is currently mapped inside `self.mmaps`.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    pub(crate) fn is_shard_mapped(&self, path: &Path) -> bool {
+        self.mmaps.contains_key(path)
+    }
+
+    /// Returns the shard path(s) holding any tensor belonging to decoder layer `layer_id`.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    pub(crate) fn shard_paths_for_layer(&self, layer_id: usize) -> BTreeSet<PathBuf> {
+        let prefix = format!("layers.{layer_id}.");
+        let mut out = BTreeSet::new();
+        for (name, loc) in &self.tensors {
+            if name.starts_with(&prefix) {
+                out.insert(loc.shard_path.clone());
+            }
+        }
+        out
+    }
+
+    /// Opens a standalone read-only `Mmap` directly backing a 2D BF16 tensor (such as
+    /// `embed.weight`) with `POSIX_FADV_RANDOM` + `MADV_RANDOM` so tiny 1–6 row lookups
+    /// never bloat GPU VRAM or OS page cache.
+    ///
+    /// Returns `Ok(None)` if the tensor exists but is not `BF16` (caller falls back to
+    /// `load_linear` -> `HostVec`).
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    pub(crate) fn open_standalone_mmap_bf16_2d(
+        &self,
+        name: &str,
+    ) -> Result<Option<StandaloneMmapBf162d>> {
+        let loc = self
+            .tensors
+            .get(name)
+            .ok_or_else(|| anyhow::anyhow!("missing tensor `{name}`"))?;
+        ensure!(
+            loc.shape.len() == 2,
+            "expected 2D tensor `{name}`, got {:?}",
+            loc.shape
+        );
+        if loc.dtype != "BF16" {
+            return Ok(None);
+        }
+        let rows = loc.shape[0];
+        let cols = loc.shape[1];
+        let expected_bytes = rows
+            .checked_mul(cols)
+            .and_then(|n| n.checked_mul(2))
+            .ok_or_else(|| anyhow::anyhow!("BF16 table size overflow for `{name}`"))?;
+        ensure!(
+            loc.byte_len == expected_bytes,
+            "tensor `{name}` byte_len ({}) != shape {:?} * 2 ({expected_bytes})",
+            loc.byte_len,
+            loc.shape
+        );
+        let file = File::open(&loc.shard_path)
+            .with_context(|| format!("opening {}", loc.shard_path.display()))?;
+        fadvise_shard_random(&file);
+        // SAFETY: checkpoint `.safetensors` files are immutable while loaded.
+        let mmap = unsafe { Mmap::map(&file) }
+            .with_context(|| format!("mmap {}", loc.shard_path.display()))?;
+        #[cfg(unix)]
+        let _ = mmap.advise(memmap2::Advice::Random);
+        let data_offset = usize::try_from(loc.abs_offset)?;
+        ensure!(
+            data_offset + expected_bytes <= mmap.len(),
+            "tensor `{name}` mmap range {}..{} exceeds file len {}",
+            data_offset,
+            data_offset + expected_bytes,
+            mmap.len()
+        );
+        Ok(Some(StandaloneMmapBf162d {
+            file,
+            mmap,
+            data_offset,
+            rows,
+            cols,
+        }))
     }
 
     /// Evicts all currently mapped shards from OS page cache (`MADV_DONTNEED` + `POSIX_FADV_DONTNEED`).

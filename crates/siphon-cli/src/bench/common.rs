@@ -1245,6 +1245,14 @@ pub(super) fn run_dsv41_bench(
     use std::sync::Arc;
 
     let cfg = Dsv41Config::from_dir(&args.model_dir)?;
+    let tokenizer: Option<tokenizers::Tokenizer> = {
+        let tok_path = args.model_dir.join("tokenizer.json");
+        if tok_path.is_file() {
+            tokenizers::Tokenizer::from_file(&tok_path).ok()
+        } else {
+            None
+        }
+    };
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     let _ = kv_explicit;
     #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -1255,6 +1263,7 @@ pub(super) fn run_dsv41_bench(
             opts.kv_nvfp4 = args.kv.eq_ignore_ascii_case("nvfp4");
         }
         opts.int8_lm_head = args.lm_head.as_deref() == Some("int8");
+        opts.host_embed = !args.gpu_embed;
         opts
     };
     let prompt_ids: Vec<u32> = if let Some(path) = &args.tokens_file {
@@ -1268,6 +1277,18 @@ pub(super) fn run_dsv41_bench(
                     .with_context(|| format!("invalid token id `{s}`"))
             })
             .collect::<Result<Vec<_>>>()?
+    } else if let Some(text) = &args.prompt
+        && let Some(ref tok) = tokenizer
+    {
+        let enc = tok
+            .encode(text.as_str(), true)
+            .map_err(|e| anyhow::anyhow!("encoding --prompt: {e}"))?;
+        let ids = enc.get_ids().to_vec();
+        if ids.is_empty() {
+            vec![cfg.bos_token_id]
+        } else {
+            ids
+        }
     } else {
         vec![cfg.bos_token_id, 10, 20, 30, 40, 50, 60, 70]
     };
@@ -1325,20 +1346,34 @@ pub(super) fn run_dsv41_bench(
                 );
             }
             eprintln!(
-                "DeepSeek-V4.1 Remote-PP (Cuda, {spec_mode:?}, wire={}, kv_nvfp4={}, int8_lm_head={}): stage0={peer_addr} [{}..{}) + local [{}..{})",
+                "DeepSeek-V4.1 Remote-PP (Cuda, {spec_mode:?}, wire={}, kv_nvfp4={}, int8_lm_head={}, host_embed={}): stage0={peer_addr} [{}..{}) + local [{}..{})",
                 wire_fmt.as_str(),
                 cuda_opts.kv_nvfp4,
                 cuda_opts.int8_lm_head,
+                cuda_opts.host_embed,
                 remote.stage_start,
                 remote.stage_end,
                 engine.stage_start(),
                 engine.stage_end(),
             );
+            let has_dspark = engine.has_dspark();
             let mut session = Dsv41CudaSpecSession::new(engine, spec_mode)?
                 .with_stage0_client(stage0_client)?
                 .with_sampling(sampling, args.seed);
             if let Some(ref dfly_dir) = args.dfly2 {
                 session = session.with_cuda_dfly2_dir(dfly_dir)?;
+            }
+            eprintln!("{}", session.mem_stats().format_summary());
+            if let Some(ref sock_path) = args.control_sock {
+                return serve_dsv41_control_sock(
+                    sock_path,
+                    Dsv41ControlBackend::Cuda(Box::new(session)),
+                    tokenizer.as_ref(),
+                    &prompt_ids,
+                    args.dfly2.is_some(),
+                    has_dspark,
+                    cfg.bos_token_id,
+                );
             }
             let t_pre = Instant::now();
             let first = session.prefill(&prompt_ids)?;
@@ -1408,6 +1443,17 @@ pub(super) fn run_dsv41_bench(
         if let Some(dw) = dfly2_weights {
             let dr = Dfly2Drafter::new(Arc::clone(&weights), dw)?;
             session = session.with_dfly2(dr);
+        }
+        if let Some(ref sock_path) = args.control_sock {
+            return serve_dsv41_control_sock(
+                sock_path,
+                Dsv41ControlBackend::Cpu(Box::new(session)),
+                tokenizer.as_ref(),
+                &prompt_ids,
+                args.dfly2.is_some(),
+                has_dspark,
+                cfg.bos_token_id,
+            );
         }
         let t_pre = Instant::now();
         let first = session.prefill(&prompt_ids)?;
@@ -1636,10 +1682,23 @@ pub(super) fn run_dsv41_bench(
                 args.spec
             );
         }
+        let has_dspark = engine.has_dspark();
         let mut session =
             Dsv41CudaSpecSession::new(engine, spec_mode)?.with_sampling(sampling, args.seed);
         if let Some(ref dfly_dir) = args.dfly2 {
             session = session.with_cuda_dfly2_dir(dfly_dir)?;
+        }
+        eprintln!("{}", session.mem_stats().format_summary());
+        if let Some(ref sock_path) = args.control_sock {
+            return serve_dsv41_control_sock(
+                sock_path,
+                Dsv41ControlBackend::Cuda(Box::new(session)),
+                tokenizer.as_ref(),
+                &prompt_ids,
+                args.dfly2.is_some(),
+                has_dspark,
+                cfg.bos_token_id,
+            );
         }
         let t_pre = Instant::now();
         let first = session.prefill(&prompt_ids)?;
@@ -1701,6 +1760,17 @@ pub(super) fn run_dsv41_bench(
         let dr = Dfly2Drafter::new(Arc::clone(&weights), dw)?;
         session = session.with_dfly2(dr);
     }
+    if let Some(ref sock_path) = args.control_sock {
+        return serve_dsv41_control_sock(
+            sock_path,
+            Dsv41ControlBackend::Cpu(Box::new(session)),
+            tokenizer.as_ref(),
+            &prompt_ids,
+            args.dfly2.is_some(),
+            has_dspark,
+            cfg.bos_token_id,
+        );
+    }
     let t_pre = Instant::now();
     let first = session.prefill(&prompt_ids)?;
     let pre_dt = t_pre.elapsed().as_secs_f64();
@@ -1728,4 +1798,372 @@ pub(super) fn run_dsv41_bench(
         st.avg_accept_len(),
     );
     Ok(())
+}
+
+enum Dsv41ControlBackend {
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    Cuda(Box<siphon_runtime::dsv41::Dsv41CudaSpecSession>),
+    Cpu(Box<siphon_runtime::dsv41::Dsv41SpecSession>),
+}
+
+impl Dsv41ControlBackend {
+    fn mem_summary(&self) -> String {
+        let base = match self {
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            Self::Cuda(s) => s.mem_stats().format_summary(),
+            Self::Cpu(_) => "[dsv41-mem] backend=cpu".to_owned(),
+        };
+        let proc_info = read_proc_meminfo_summary();
+        if proc_info.is_empty() {
+            base
+        } else {
+            format!("{base} | {proc_info}")
+        }
+    }
+
+    fn reload(
+        &mut self,
+        local_jit_dir: Option<&Path>,
+        remote_jit_dir: Option<&str>,
+    ) -> Result<(f64, Option<f64>)> {
+        match self {
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            Self::Cuda(s) => s.reload_all_kernels(local_jit_dir, remote_jit_dir),
+            Self::Cpu(s) => {
+                let _ = local_jit_dir;
+                let remote_ms = if let Some(client) = s.stage0_client_mut() {
+                    Some(client.reload_kernels(remote_jit_dir)?)
+                } else {
+                    None
+                };
+                Ok((0.0, remote_ms))
+            }
+        }
+    }
+
+    fn run_bench(
+        &mut self,
+        mode: siphon_runtime::dsv41::Dsv41SpecMode,
+        steps: usize,
+        prompt_ids: &[u32],
+    ) -> Result<(f64, f64, Vec<u32>, siphon_runtime::dsv41::Dsv41SpecStats)> {
+        ensure!(steps > 0, "steps must be > 0");
+        ensure!(!prompt_ids.is_empty(), "prompt must be non-empty");
+        match self {
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            Self::Cuda(s) => {
+                s.set_mode(mode)?;
+                let t_pre = Instant::now();
+                let first = s.prefill(prompt_ids)?;
+                let pre_dt = t_pre.elapsed().as_secs_f64();
+                let mut generated = vec![first];
+                let t_dec = Instant::now();
+                while generated.len() < steps {
+                    let chunk = s.step_round(steps - generated.len())?;
+                    generated.extend_from_slice(&chunk);
+                }
+                generated.truncate(steps);
+                let dec_dt = t_dec.elapsed().as_secs_f64();
+                Ok((pre_dt, dec_dt, generated, s.stats()))
+            }
+            Self::Cpu(s) => {
+                s.set_mode(mode)?;
+                let t_pre = Instant::now();
+                let first = s.prefill(prompt_ids)?;
+                let pre_dt = t_pre.elapsed().as_secs_f64();
+                let mut generated = vec![first];
+                let t_dec = Instant::now();
+                while generated.len() < steps {
+                    let chunk = s.step_round(steps - generated.len())?;
+                    generated.extend_from_slice(&chunk);
+                }
+                generated.truncate(steps);
+                let dec_dt = t_dec.elapsed().as_secs_f64();
+                Ok((pre_dt, dec_dt, generated, s.stats()))
+            }
+        }
+    }
+}
+
+fn read_proc_meminfo_summary() -> String {
+    #[cfg(target_os = "linux")]
+    {
+        const KIB_PER_GIB: f64 = 1024.0 * 1024.0;
+        let mut parts = Vec::new();
+        if let Ok(text) = std::fs::read_to_string("/proc/meminfo") {
+            let mut total_kib = None;
+            let mut avail_kib = None;
+            let mut cached_kib = None;
+            for line in text.lines() {
+                let mut it = line.split_whitespace();
+                let Some(key) = it.next() else {
+                    continue;
+                };
+                let val = it.next().and_then(|s| s.parse::<u64>().ok());
+                match key {
+                    "MemTotal:" => total_kib = val,
+                    "MemAvailable:" => avail_kib = val,
+                    "Cached:" => cached_kib = val,
+                    _ => {}
+                }
+            }
+            if let (Some(tot), Some(avail)) = (total_kib, avail_kib) {
+                let used = tot.saturating_sub(avail);
+                parts.push(format!(
+                    "RAM used={:.2}/{:.2} GiB avail={:.2} GiB",
+                    used as f64 / KIB_PER_GIB,
+                    tot as f64 / KIB_PER_GIB,
+                    avail as f64 / KIB_PER_GIB
+                ));
+            }
+            if let Some(c) = cached_kib {
+                parts.push(format!("Cached={:.2} GiB", c as f64 / KIB_PER_GIB));
+            }
+        }
+        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+            for line in status.lines() {
+                if let Some(rest) = line.strip_prefix("VmRSS:")
+                    && let Some(kib) = rest
+                        .split_whitespace()
+                        .next()
+                        .and_then(|s| s.parse::<u64>().ok())
+                {
+                    parts.push(format!("VmRSS={:.2} GiB", kib as f64 / (1024.0 * 1024.0)));
+                    break;
+                }
+            }
+        }
+        parts.join(" ")
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        String::new()
+    }
+}
+
+fn parse_control_prompt(
+    raw_prompt: &str,
+    tokenizer: Option<&tokenizers::Tokenizer>,
+    default_prompt: &[u32],
+    bos_token_id: u32,
+) -> Result<Vec<u32>> {
+    let trimmed = raw_prompt.trim();
+    if trimmed.is_empty() {
+        return Ok(default_prompt.to_vec());
+    }
+    if let Some(csv) = trimmed.strip_prefix("tokens:") {
+        let ids: Vec<u32> = csv
+            .split(',')
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| {
+                s.trim()
+                    .parse::<u32>()
+                    .with_context(|| format!("invalid token id `{s}`"))
+            })
+            .collect::<Result<_>>()?;
+        ensure!(!ids.is_empty(), "empty token list after `tokens:`");
+        return Ok(ids);
+    }
+    if let Some(tok) = tokenizer {
+        let enc = tok
+            .encode(trimmed, true)
+            .map_err(|e| anyhow::anyhow!("encoding prompt: {e}"))?;
+        let ids = enc.get_ids().to_vec();
+        return Ok(if ids.is_empty() {
+            vec![bos_token_id]
+        } else {
+            ids
+        });
+    }
+    // Fallback when no `tokenizer.json` exists: accept comma/whitespace-separated integer IDs.
+    let ids: Result<Vec<u32>, _> = trimmed
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|s| !s.is_empty())
+        .map(str::parse::<u32>)
+        .collect();
+    ids.with_context(|| {
+        format!("no tokenizer.json in model_dir and prompt `{trimmed}` is not integer token IDs")
+    })
+}
+
+fn parse_optional_dir_arg(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "-" && !s.eq_ignore_ascii_case("default"))
+}
+
+#[cfg(unix)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "persistent Unix domain control socket command dispatcher (`ping`, `mem`, `reload`, `bench`, `quit`)"
+)]
+fn serve_dsv41_control_sock(
+    sock_path: &Path,
+    mut backend: Dsv41ControlBackend,
+    tokenizer: Option<&tokenizers::Tokenizer>,
+    default_prompt: &[u32],
+    has_dfly2: bool,
+    has_dspark: bool,
+    bos_token_id: u32,
+) -> Result<()> {
+    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::os::unix::net::UnixListener;
+
+    struct SockCleanup(std::path::PathBuf);
+    impl Drop for SockCleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    if sock_path.exists() {
+        let _ = std::fs::remove_file(sock_path);
+    }
+    if let Some(parent) = sock_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let listener = UnixListener::bind(sock_path)
+        .with_context(|| format!("binding control socket {}", sock_path.display()))?;
+    let _cleanup = SockCleanup(sock_path.to_path_buf());
+    eprintln!(
+        "[dsv41-control] listening on {} (commands: ping | mem | reload [local_jit_dir] [remote_jit_dir] | bench <mode> <steps> <prompt...> | quit)",
+        sock_path.display()
+    );
+
+    for incoming in listener.incoming() {
+        let stream = match incoming {
+            Ok(s) => s,
+            Err(err) => {
+                eprintln!("[dsv41-control] accept error: {err}");
+                continue;
+            }
+        };
+        let mut writer = stream.try_clone()?;
+        let reader = BufReader::new(stream);
+        let mut should_quit = false;
+
+        for line_res in reader.lines() {
+            let Ok(line) = line_res else {
+                break;
+            };
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let (cmd, rest) = match trimmed.split_once(char::is_whitespace) {
+                Some((c, r)) => (c, r.trim()),
+                None => (trimmed, ""),
+            };
+            let reply = match cmd {
+                "ping" => "OK pong".to_owned(),
+                "mem" => {
+                    let summary = backend.mem_summary();
+                    eprintln!("{summary}");
+                    format!("OK {summary}")
+                }
+                "reload" => {
+                    let mut parts = rest.split_whitespace();
+                    let local_arg = parse_optional_dir_arg(parts.next());
+                    let remote_arg = parse_optional_dir_arg(parts.next());
+                    let t0 = Instant::now();
+                    match backend.reload(local_arg.map(Path::new), remote_arg) {
+                        Ok((local_ms, Some(remote_ms))) => {
+                            let total_ms = t0.elapsed().as_secs_f64() * 1e3;
+                            let msg = format!(
+                                "OK reloaded in {total_ms:.1} ms (local={local_ms:.1} ms, stage0={remote_ms:.1} ms)"
+                            );
+                            eprintln!("[dsv41-control] {msg}");
+                            msg
+                        }
+                        Ok((local_ms, None)) => {
+                            let msg = format!("OK reloaded in {local_ms:.1} ms");
+                            eprintln!("[dsv41-control] {msg}");
+                            msg
+                        }
+                        Err(err) => format!("ERR {err:#}"),
+                    }
+                }
+                "bench" => {
+                    let res = (|| -> Result<String> {
+                        let mut parts = rest.splitn(3, char::is_whitespace);
+                        let mode_raw = parts.next().filter(|s| !s.is_empty()).ok_or_else(|| {
+                            anyhow::anyhow!("usage: bench <mode> <steps> <prompt...>")
+                        })?;
+                        let steps_raw =
+                            parts.next().filter(|s| !s.is_empty()).ok_or_else(|| {
+                                anyhow::anyhow!("usage: bench <mode> <steps> <prompt...>")
+                            })?;
+                        let prompt_raw = parts.next().unwrap_or("");
+                        let steps: usize = steps_raw
+                            .parse()
+                            .with_context(|| format!("invalid steps `{steps_raw}`"))?;
+                        let mode = resolve_dsv41_spec_mode(mode_raw, has_dfly2, has_dspark)?;
+                        let ids = parse_control_prompt(
+                            prompt_raw,
+                            tokenizer,
+                            default_prompt,
+                            bos_token_id,
+                        )?;
+                        let (pre_dt, dec_dt, generated, st) =
+                            backend.run_bench(mode, steps, &ids)?;
+                        let dec_toks = generated.len().saturating_sub(1);
+                        let decoded = if let Some(tok) = tokenizer {
+                            tok.decode(&generated, false)
+                                .unwrap_or_else(|_| format!("{generated:?}"))
+                        } else {
+                            format!("{generated:?}")
+                        };
+                        let escaped = serde_json::to_string(&decoded)
+                            .unwrap_or_else(|_| format!("{decoded:?}"));
+                        Ok(format!(
+                            "OK ({mode:?}) | Prefill: {} tok in {pre_dt:.3}s ({:.1} tok/s) | Decode: {dec_toks} tok in {dec_dt:.3}s ({:.2} tok/s) | rounds={} | accept={}/{} ({:.2} tok/round) | output={escaped}",
+                            ids.len(),
+                            ids.len() as f64 / pre_dt.max(1e-9),
+                            dec_toks as f64 / dec_dt.max(1e-9),
+                            st.rounds,
+                            st.accepted,
+                            st.drafted,
+                            st.avg_accept_len(),
+                        ))
+                    })();
+                    match res {
+                        Ok(msg) => msg,
+                        Err(err) => format!("ERR {err:#}"),
+                    }
+                }
+                "quit" => {
+                    should_quit = true;
+                    "OK bye".to_owned()
+                }
+                other => {
+                    format!("ERR unknown command `{other}` (expected ping|mem|reload|bench|quit)")
+                }
+            };
+            if writeln!(writer, "{reply}").is_err() || writer.flush().is_err() {
+                break;
+            }
+            if should_quit {
+                break;
+            }
+        }
+        if should_quit {
+            break;
+        }
+    }
+    eprintln!("[dsv41-control] shutting down cleanly");
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn serve_dsv41_control_sock(
+    _sock_path: &Path,
+    _backend: Dsv41ControlBackend,
+    _tokenizer: Option<&tokenizers::Tokenizer>,
+    _default_prompt: &[u32],
+    _has_dfly2: bool,
+    _has_dspark: bool,
+    _bos_token_id: u32,
+) -> Result<()> {
+    bail!("--control-sock requires a Unix domain socket (Linux/macOS)")
 }

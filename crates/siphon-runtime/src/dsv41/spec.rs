@@ -337,6 +337,46 @@ impl Dsv41SpecSession {
         self.mode
     }
 
+    /// Switches speculative decoding mode without reloading weights, resetting sequence state.
+    pub fn set_mode(&mut self, mode: Dsv41SpecMode) -> Result<()> {
+        if matches!(
+            mode,
+            Dsv41SpecMode::DSpark | Dsv41SpecMode::DSparkWithLookup
+        ) && self.dspark.is_none()
+        {
+            let dr = DSparkDrafter::new(Arc::clone(self.engine.weights()))?;
+            let st = dr.new_state();
+            self.dspark = Some((dr, st));
+        }
+        if matches!(mode, Dsv41SpecMode::DFly2 | Dsv41SpecMode::DFly2WithLookup) {
+            ensure!(
+                self.dfly2.is_some(),
+                "mode {mode:?} requires an attached DFly-2 drafter"
+            );
+        }
+        let lookup_enabled = matches!(
+            mode,
+            Dsv41SpecMode::PromptLookup
+                | Dsv41SpecMode::DSparkWithLookup
+                | Dsv41SpecMode::DFly2WithLookup
+        );
+        let initial_cap = match mode {
+            Dsv41SpecMode::DSparkWithLookup => self
+                .engine
+                .weights()
+                .config
+                .dspark_block_size
+                .clamp(2, MAX_LOOKUP_DRAFT),
+            Dsv41SpecMode::DFly2WithLookup => self.dfly2.as_ref().map_or(6, |d| {
+                (d.config().block_size - 1).clamp(2, MAX_LOOKUP_DRAFT)
+            }),
+            _ => 7,
+        };
+        self.mode = mode;
+        self.lookup = PromptLookup::with_initial_cap(lookup_enabled, initial_cap);
+        self.reset()
+    }
+
     /// Resets target state (including remote Stage 0 if attached), drafter state, lookup index,
     /// and stats for a fresh sequence.
     pub fn reset(&mut self) -> Result<()> {

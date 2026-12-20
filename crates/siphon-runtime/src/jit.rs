@@ -1033,6 +1033,12 @@ impl JitRegistry {
         );
         Ok(Some(func))
     }
+
+    /// Returns all per-function override modules loaded through [`Self::load_function_override`]
+    /// so callers can retain them for the lifetime of the bound `CudaFunction` handles.
+    pub(crate) fn cached_override_modules(&self) -> Vec<Arc<CudaModule>> {
+        self.cached_fn_modules.borrow().values().cloned().collect()
+    }
 }
 
 #[cfg(test)]
