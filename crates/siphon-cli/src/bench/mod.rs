@@ -53,6 +53,15 @@ struct Args {
         value_parser = ["none", "fp8"]
     )]
     pp_compress: String,
+    /// Inter-stage transport protocol for remote `--pp-peers` (`auto`, `tcp`, or `rdma`).
+    #[arg(
+        long,
+        value_name = "TRANSPORT",
+        default_value = "auto",
+        env = "SIPHON_PP_TRANSPORT",
+        value_parser = ["auto", "tcp", "rdma"]
+    )]
+    pp_transport: String,
     /// Optional comma-separated per-stage layer counts for pipeline parallelism (e.g. `20,32`).
     #[arg(long, value_name = "COUNTS", value_delimiter = ',')]
     layer_split: Vec<usize>,
@@ -251,6 +260,12 @@ impl Args {
             siphon_runtime::ActivationWireFormat::Bf16
         }
     }
+
+    fn pp_transport_mode(&self) -> siphon_runtime::RdmaTransport {
+        self.pp_transport
+            .parse()
+            .unwrap_or(siphon_runtime::RdmaTransport::Auto)
+    }
 }
 
 fn resolve_bench_backend(requested: &str) -> anyhow::Result<siphon::BackendKind> {
@@ -443,6 +458,8 @@ mod tests {
                 "127.0.0.1:9001,127.0.0.1:9002",
                 "--pp-compress",
                 "fp8",
+                "--pp-transport",
+                "rdma",
                 "--layer-split",
                 "20,32",
                 "--layers",
@@ -457,8 +474,21 @@ mod tests {
             a.pp_wire_format(),
             siphon_runtime::ActivationWireFormat::Fp8E4m3
         );
+        assert_eq!(a.pp_transport_mode(), siphon_runtime::RdmaTransport::Rdma);
         assert_eq!(a.layer_split, vec![20, 32]);
         assert_eq!(a.layers.as_deref(), Some("0..20"));
+
+        for (raw, expected) in [
+            ("auto", siphon_runtime::RdmaTransport::Auto),
+            ("tcp", siphon_runtime::RdmaTransport::Tcp),
+            ("rdma", siphon_runtime::RdmaTransport::Rdma),
+        ] {
+            let mt = command()
+                .try_get_matches_from(["bench", "/tmp/model", "--pp-transport", raw])
+                .expect("--pp-transport should parse");
+            let at = Args::from_arg_matches(&mt).expect("from_arg_matches");
+            assert_eq!(at.pp_transport_mode(), expected);
+        }
     }
 
     #[test]

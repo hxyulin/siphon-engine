@@ -11,7 +11,9 @@ use cudarc::driver::{CudaSlice, CudaStream};
 use siphon::qwen4::Qwen4Config;
 
 use crate::gpu::HostMapped;
-use crate::qwen4::weights::{Qwen4RoutedExperts, Qwen4Weights};
+#[cfg(has_cpu_moe_avx512)]
+use crate::qwen4::weights::Qwen4RoutedExperts;
+use crate::qwen4::weights::Qwen4Weights;
 
 #[cfg(has_cpu_moe_avx512)]
 mod ffi {

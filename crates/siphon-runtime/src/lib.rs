@@ -86,8 +86,10 @@ pub use gpu::{
 
 pub use decoder_engine::{
     ActivationWireFormat, CpuDecoderBackend, GenericCpuDecoderModel, LocalChannelTransport,
-    PipelineDecoderBackend, PipelineDecoderEngine, StageRange, TcpStageTransport,
-    serve_tcp_stage_worker, serve_tcp_stage_worker_forever,
+    PipelineDecoderBackend, PipelineDecoderEngine, RdmaAllReduce, RdmaDeviceInfo,
+    RdmaStageTransport, RdmaTransport, StageRange, TcpStageTransport, probe_rdma_devices,
+    serve_rdma_stage_worker, serve_rdma_stage_worker_forever, serve_tcp_stage_worker,
+    serve_tcp_stage_worker_forever,
 };
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub use decoder_engine::{GenericTpCudaDecoderModel, TpCudaDecoderBackend};

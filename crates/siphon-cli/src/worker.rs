@@ -10,9 +10,9 @@ use anyhow::{Context as _, Result, bail, ensure};
 use clap::{ArgMatches, Command, CommandFactory, FromArgMatches, Parser, ValueHint};
 use siphon::{DecoderArchSpec, DecoderKvMode};
 use siphon_runtime::{
-    CpuDecoderBackend, StageRange,
+    CpuDecoderBackend, RdmaTransport, StageRange,
     decoder_engine::{DecoderBackend, DecoderLoadOptions},
-    serve_tcp_stage_worker_forever,
+    probe_rdma_devices, serve_rdma_stage_worker_forever,
 };
 
 /// Run a standalone pipeline-parallel stage worker listening for TCP coordinator RPCs.
@@ -54,6 +54,15 @@ struct Args {
     /// Maximum concurrent request streams.
     #[arg(long, value_name = "N", default_value_t = 4)]
     streams: usize,
+    /// Inter-stage transport protocol (`auto`, `tcp`, or `rdma`).
+    #[arg(
+        long,
+        value_name = "TRANSPORT",
+        default_value = "auto",
+        env = "SIPHON_PP_TRANSPORT",
+        value_parser = ["auto", "tcp", "rdma"]
+    )]
+    pp_transport: String,
 }
 
 /// Defines the `siphon worker` subcommand.
@@ -134,16 +143,35 @@ fn parse_kv_mode(raw: &str, arch_name: &str) -> DecoderKvMode {
     }
 }
 
-fn serve_backend<B: DecoderBackend>(args: &Args, backend: B) -> Result<()> {
+fn serve_backend<B: DecoderBackend>(
+    args: &Args,
+    transport: RdmaTransport,
+    backend: B,
+) -> Result<()> {
     let stage = backend.stage_range();
     let gib = backend.total_weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0);
+    let rdma_summary = if transport == RdmaTransport::Tcp {
+        "disabled".to_owned()
+    } else {
+        let devs = probe_rdma_devices();
+        let active: Vec<&str> = devs
+            .iter()
+            .filter(|d| d.active)
+            .map(|d| d.name.as_str())
+            .collect();
+        if active.is_empty() {
+            "none".to_owned()
+        } else {
+            active.join(",")
+        }
+    };
     let listener = TcpListener::bind(&args.listen)
         .with_context(|| format!("binding worker TCP listener on {}", args.listen))?;
     let local_addr = listener
         .local_addr()
         .map_or_else(|_| args.listen.clone(), |a| a.to_string());
     eprintln!(
-        "siphon worker ready: model={} | layers={}..{}/{} (embed={}, lm_head={}) | device={} | kv={:?} | weights={gib:.2} GiB | context={} | streams={} | listen={local_addr}",
+        "siphon worker ready: model={} | layers={}..{}/{} (embed={}, lm_head={}) | device={} | kv={:?} | weights={gib:.2} GiB | context={} | streams={} | transport={} (rdma={rdma_summary}) | listen={local_addr}",
         backend.arch_spec().arch_name,
         stage.start_layer,
         stage.end_layer,
@@ -154,8 +182,9 @@ fn serve_backend<B: DecoderBackend>(args: &Args, backend: B) -> Result<()> {
         backend.kv_mode(),
         args.context,
         args.streams,
+        transport.as_str(),
     );
-    serve_tcp_stage_worker_forever(listener, backend)
+    serve_rdma_stage_worker_forever(listener, backend, transport)
 }
 
 /// Runs `siphon worker` for arguments parsed by [`command`].
@@ -163,6 +192,7 @@ pub fn run(mut matches: ArgMatches) -> Result<()> {
     let args = Args::from_arg_matches_mut(&mut matches)?;
     ensure!(args.context > 0, "--context must be > 0");
     ensure!(args.streams > 0, "--streams must be > 0");
+    let transport: RdmaTransport = args.pp_transport.parse()?;
 
     let (start_layer, end_layer) = parse_layer_range(&args.layers)?;
     let spec = DecoderArchSpec::from_hf_config_json(&args.model_dir)
@@ -182,7 +212,7 @@ pub fn run(mut matches: ArgMatches) -> Result<()> {
     match resolve_backend(&args.backend) {
         "cpu" => {
             let backend = CpuDecoderBackend::load_with_options(&args.model_dir, load_opts)?;
-            serve_backend(&args, backend)
+            serve_backend(&args, transport, backend)
         }
         "metal" => {
             #[cfg(target_os = "macos")]
@@ -192,11 +222,11 @@ pub fn run(mut matches: ArgMatches) -> Result<()> {
                         &args.model_dir,
                         load_opts,
                     )?;
-                serve_backend(&args, backend)
+                serve_backend(&args, transport, backend)
             }
             #[cfg(not(target_os = "macos"))]
             {
-                let _ = load_opts;
+                let _ = (load_opts, transport);
                 bail!("--backend metal requires macOS with Apple Silicon");
             }
         }
@@ -208,11 +238,11 @@ pub fn run(mut matches: ArgMatches) -> Result<()> {
                         &args.model_dir,
                         load_opts,
                     )?;
-                serve_backend(&args, backend)
+                serve_backend(&args, transport, backend)
             }
             #[cfg(not(any(target_os = "linux", target_os = "windows")))]
             {
-                let _ = load_opts;
+                let _ = (load_opts, transport);
                 bail!("--backend cuda requires Linux or Windows with an NVIDIA GPU");
             }
         }
@@ -224,11 +254,11 @@ pub fn run(mut matches: ArgMatches) -> Result<()> {
                         &args.model_dir,
                         load_opts,
                     )?;
-                serve_backend(&args, backend)
+                serve_backend(&args, transport, backend)
             }
             #[cfg(not(feature = "vulkan"))]
             {
-                let _ = load_opts;
+                let _ = (load_opts, transport);
                 bail!(
                     "--backend vulkan requires building siphon with `--features vulkan` \
                      (e.g. `cargo build --release --features vulkan`)"
@@ -294,6 +324,8 @@ mod tests {
                 "16384",
                 "--streams",
                 "8",
+                "--pp-transport",
+                "rdma",
             ])
             .expect("worker CLI flags should parse");
         let args = Args::from_arg_matches(&m).expect("from_arg_matches");
@@ -305,6 +337,11 @@ mod tests {
         assert_eq!(args.kv, "nvfp4");
         assert_eq!(args.context, 16384);
         assert_eq!(args.streams, 8);
+        assert_eq!(args.pp_transport, "rdma");
+        assert_eq!(
+            args.pp_transport.parse::<RdmaTransport>().unwrap(),
+            RdmaTransport::Rdma
+        );
 
         let m_def = command()
             .try_get_matches_from([
@@ -322,5 +359,24 @@ mod tests {
         assert_eq!(def.kv, "bf16");
         assert_eq!(def.context, 8192);
         assert_eq!(def.streams, 4);
+        assert_eq!(def.pp_transport, "auto");
+
+        let m_tcp = command()
+            .try_get_matches_from([
+                "worker",
+                "/tmp/model",
+                "--listen",
+                "127.0.0.1:9002",
+                "--layers",
+                "0..16",
+                "--pp-transport",
+                "tcp",
+            ])
+            .expect("worker --pp-transport tcp should parse");
+        let tcp = Args::from_arg_matches(&m_tcp).expect("from_arg_matches");
+        assert_eq!(
+            tcp.pp_transport.parse::<RdmaTransport>().unwrap(),
+            RdmaTransport::Tcp
+        );
     }
 }

@@ -86,6 +86,28 @@ impl PpCompress {
     }
 }
 
+/// Inter-stage transport protocol for `--pp-transport`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+enum PpTransport {
+    /// Prefer dynamic `libibverbs` RDMA when available on both peers, else fall back to TCP.
+    #[default]
+    Auto,
+    /// Always use TCP (`TcpStageTransport`).
+    Tcp,
+    /// Require dynamic `libibverbs` RDMA (`RdmaStageTransport`).
+    Rdma,
+}
+
+impl PpTransport {
+    const fn to_rdma_transport(self) -> siphon_runtime::RdmaTransport {
+        match self {
+            Self::Auto => siphon_runtime::RdmaTransport::Auto,
+            Self::Tcp => siphon_runtime::RdmaTransport::Tcp,
+            Self::Rdma => siphon_runtime::RdmaTransport::Rdma,
+        }
+    }
+}
+
 /// High-level serving preset for `siphon serve --preset`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub(super) enum Preset {
@@ -306,6 +328,14 @@ struct GpuOptions {
     /// Inter-stage activation compression for pipeline parallelism (`none` or `fp8`).
     #[arg(long, value_enum, default_value_t = PpCompress::None)]
     pp_compress: PpCompress,
+    /// Inter-stage transport protocol for remote `--pp-peers` (`auto`, `tcp`, or `rdma`).
+    #[arg(
+        long,
+        value_enum,
+        default_value_t = PpTransport::Auto,
+        env = "SIPHON_PP_TRANSPORT"
+    )]
+    pp_transport: PpTransport,
     /// Optional comma-separated per-stage layer counts for pipeline parallelism (e.g. `20,32`).
     #[arg(long, value_name = "COUNTS", value_delimiter = ',')]
     layer_split: Vec<usize>,
@@ -723,6 +753,7 @@ impl Cli {
                 parallel: gpu.parallel,
                 pp_peers: gpu.pp_peers,
                 pp_compress: gpu.pp_compress.to_wire_format(),
+                pp_transport: gpu.pp_transport.to_rdma_transport(),
                 layer_split: gpu.layer_split,
                 auto_weights,
                 abliterate: self.abliterate,
@@ -1145,6 +1176,7 @@ mod tests {
             dp.engine.pp_compress,
             siphon_runtime::ActivationWireFormat::Bf16
         );
+        assert_eq!(dp.engine.pp_transport, siphon_runtime::RdmaTransport::Auto);
         assert_eq!(dp.engine.layer_split, Vec::<usize>::new());
 
         let pp = try_parse_from([
@@ -1157,6 +1189,8 @@ mod tests {
             "10.0.0.2:9001,10.0.0.3:9002",
             "--pp-compress",
             "fp8",
+            "--pp-transport",
+            "rdma",
             "--layer-split",
             "16,18,18",
         ])
@@ -1168,7 +1202,15 @@ mod tests {
             pp.engine.pp_compress,
             siphon_runtime::ActivationWireFormat::Fp8E4m3
         );
+        assert_eq!(pp.engine.pp_transport, siphon_runtime::RdmaTransport::Rdma);
         assert_eq!(pp.engine.layer_split, vec![16, 18, 18]);
+
+        let pp_tcp =
+            try_parse_from(["model", "--pp-transport", "tcp"]).expect("serve --pp-transport tcp");
+        assert_eq!(
+            pp_tcp.engine.pp_transport,
+            siphon_runtime::RdmaTransport::Tcp
+        );
 
         let tp = try_parse_from(["model", "--devices", "0,1", "--parallel", "tp"])
             .expect("TP serve flags");

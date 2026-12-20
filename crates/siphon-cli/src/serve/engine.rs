@@ -494,6 +494,8 @@ pub struct Options {
     pub pp_peers: Vec<String>,
     /// Inter-stage activation wire format for pipeline parallelism (`--pp-compress`).
     pub pp_compress: siphon_runtime::ActivationWireFormat,
+    /// Inter-stage transport protocol for remote `--pp-peers` (`--pp-transport`).
+    pub pp_transport: siphon_runtime::RdmaTransport,
     /// Optional explicit per-stage layer counts for pipeline parallelism (`--layer-split`).
     pub layer_split: Vec<usize>,
     /// Auto-select weight precision from checkpoint metadata (`--weights auto` or `--preset`).
@@ -581,6 +583,7 @@ impl Options {
             parallel: ParallelMode::Auto,
             pp_peers: Vec::new(),
             pp_compress: siphon_runtime::ActivationWireFormat::Bf16,
+            pp_transport: siphon_runtime::RdmaTransport::Auto,
             layer_split: Vec::new(),
             auto_weights: false,
             abliterate: None,

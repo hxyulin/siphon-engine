@@ -21,6 +21,7 @@ mod dflash_metal;
 #[cfg(target_os = "macos")]
 mod metal;
 pub mod pipeline;
+pub mod rdma;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod tp_cuda;
 pub mod transport;
@@ -53,6 +54,11 @@ pub use self::cuda::{CudaDecoderBackend, GenericCudaDecoderModel};
 #[cfg(target_os = "macos")]
 pub use self::metal::{GenericMetalDecoderModel, MetalDecoderBackend};
 pub use self::pipeline::{PipelineDecoderBackend, PipelineDecoderEngine};
+pub use self::rdma::{
+    DEFAULT_RDMA_SLAB_BYTES, IbvApi, RdmaAllReduce, RdmaDeviceInfo, RdmaLink, RdmaQpInfo,
+    RdmaStageTransport, RdmaTransport, probe_rdma_devices, serve_rdma_stage_worker,
+    serve_rdma_stage_worker_forever,
+};
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub use self::tp_cuda::{GenericTpCudaDecoderModel, TpCudaDecoderBackend};
 pub use self::transport::{

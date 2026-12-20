@@ -1989,6 +1989,7 @@ dependencies = [
  "half",
  "jobserver",
  "laminar-runtime",
+ "libloading 0.8.9",
  "safetensors",
  "serde",
  "serde_json",

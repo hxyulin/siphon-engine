@@ -466,6 +466,7 @@ pub(super) fn run_generic_pipeline_bench(args: &Args, backend: siphon::BackendKi
         devices: &args.devices,
         default_device: load_opts.device_ordinal,
         pp_peers: &args.pp_peers,
+        pp_transport: args.pp_transport_mode(),
         wire_fmt: args.pp_wire_format(),
         layer_split: &args.layer_split,
         local_layers,

@@ -406,6 +406,7 @@ pub(crate) struct PipelineLoadConfig<'a> {
     pub devices: &'a [usize],
     pub default_device: usize,
     pub pp_peers: &'a [String],
+    pub pp_transport: siphon_runtime::RdmaTransport,
     pub wire_fmt: siphon_runtime::ActivationWireFormat,
     pub layer_split: &'a [usize],
     pub local_layers: Option<(usize, usize)>,
@@ -602,13 +603,17 @@ fn connect_remote_or_hybrid_stages(
     total_layers: usize,
 ) -> Result<Vec<Box<dyn siphon_runtime::decoder_engine::StageTransport>>> {
     use anyhow::Context as _;
-    use siphon_runtime::{TcpStageTransport, decoder_engine::StageTransport};
+    use siphon_runtime::decoder_engine::StageTransport;
 
     let mut remote_stages: Vec<Box<dyn StageTransport>> = Vec::with_capacity(cfg.pp_peers.len());
     for addr in cfg.pp_peers {
-        let transport = TcpStageTransport::connect(addr)
-            .with_context(|| format!("connecting to pipeline worker peer {addr}"))?;
-        remote_stages.push(Box::new(transport));
+        let transport = cfg.pp_transport.connect_stage(addr).with_context(|| {
+            format!(
+                "connecting to pipeline worker peer {addr} via --pp-transport {}",
+                cfg.pp_transport.as_str()
+            )
+        })?;
+        remote_stages.push(transport);
     }
 
     let first_peer_start = remote_stages[0].handshake().stage.start_layer;
@@ -742,6 +747,7 @@ pub(super) fn start_generic_pipeline(options: &Options, stop: Vec<u32>) -> Resul
                 devices: &opts.devices,
                 default_device: opts.gpu_index,
                 pp_peers: &opts.pp_peers,
+                pp_transport: opts.pp_transport,
                 wire_fmt: opts.pp_compress,
                 layer_split: &opts.layer_split,
                 local_layers: None,

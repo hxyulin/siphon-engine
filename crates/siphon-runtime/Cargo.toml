@@ -27,6 +27,7 @@ vulkan = ["laminar-runtime/vulkan"]
 anyhow.workspace = true
 half.workspace = true
 laminar-runtime.workspace = true
+libloading.workspace = true
 safetensors.workspace = true
 serde.workspace = true
 serde_json.workspace = true

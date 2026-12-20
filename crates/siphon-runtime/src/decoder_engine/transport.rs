@@ -35,7 +35,7 @@ const MAX_FRAME_BYTES: usize = 512 * 1024 * 1024;
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Opcode {
+pub(crate) enum Opcode {
     Hello = 0x01,
     ForwardChunk = 0x02,
     ResetSlot = 0x03,
@@ -43,6 +43,9 @@ enum Opcode {
     RestoreSnapshot = 0x05,
     EvictSnapshot = 0x06,
     Shutdown = 0x07,
+    RdmaHandshake = 0x08,
+    RdmaReady = 0x09,
+    ForwardChunkRdma = 0x0A,
     RespOk = 0x80,
     RespErr = 0xFF,
 }
@@ -57,6 +60,9 @@ impl Opcode {
             0x05 => Ok(Self::RestoreSnapshot),
             0x06 => Ok(Self::EvictSnapshot),
             0x07 => Ok(Self::Shutdown),
+            0x08 => Ok(Self::RdmaHandshake),
+            0x09 => Ok(Self::RdmaReady),
+            0x0A => Ok(Self::ForwardChunkRdma),
             0x80 => Ok(Self::RespOk),
             0xFF => Ok(Self::RespErr),
             other => bail!("unknown pipeline wire opcode 0x{other:02X}"),
@@ -142,7 +148,7 @@ impl OwnedKvAddressing {
         }
     }
 
-    fn encode_into(&self, dst: &mut Vec<u8>) {
+    pub(crate) fn encode_into(&self, dst: &mut Vec<u8>) {
         match self {
             Self::SingleSlot {
                 slot,
@@ -174,7 +180,7 @@ impl OwnedKvAddressing {
         }
     }
 
-    fn decode_from(r: &mut ByteReader<'_>) -> Result<Self> {
+    pub(crate) fn decode_from(r: &mut ByteReader<'_>) -> Result<Self> {
         let tag = r.read_u8()?;
         match tag {
             0 => Ok(Self::SingleSlot {
@@ -218,7 +224,7 @@ pub enum ActivationWireFormat {
 }
 
 impl ActivationWireFormat {
-    fn from_u8(v: u8) -> Result<Self> {
+    pub(crate) fn from_u8(v: u8) -> Result<Self> {
         match v {
             0 => Ok(Self::Bf16),
             1 => Ok(Self::Fp8E4m3),
@@ -403,7 +409,7 @@ impl StageHandshake {
         }
     }
 
-    fn encode_into(&self, dst: &mut Vec<u8>) {
+    pub(crate) fn encode_into(&self, dst: &mut Vec<u8>) {
         write_u32(dst, self.stage.start_layer as u32);
         write_u32(dst, self.stage.end_layer as u32);
         write_u32(dst, self.stage.total_layers as u32);
@@ -423,7 +429,7 @@ impl StageHandshake {
         dst.push(u8::from(self.has_snapshots));
     }
 
-    fn decode_from(r: &mut ByteReader<'_>) -> Result<Self> {
+    pub(crate) fn decode_from(r: &mut ByteReader<'_>) -> Result<Self> {
         let stage = StageRange {
             start_layer: r.read_u32()? as usize,
             end_layer: r.read_u32()? as usize,
@@ -528,15 +534,15 @@ pub trait StageTransport: Send {
 // Shared Stage Worker State Machine (used by both LocalChannel & TCP workers)
 // ============================================================================
 
-struct StageWorkerState<B: DecoderBackend> {
-    backend: B,
-    handshake: StageHandshake,
-    snapshots: HashMap<(usize, u64), SwaPrefixSnapshot>,
-    hidden_scratch: Vec<u8>,
+pub(crate) struct StageWorkerState<B: DecoderBackend> {
+    pub(crate) backend: B,
+    pub(crate) handshake: StageHandshake,
+    pub(crate) snapshots: HashMap<(usize, u64), SwaPrefixSnapshot>,
+    pub(crate) hidden_scratch: Vec<u8>,
 }
 
 impl<B: DecoderBackend> StageWorkerState<B> {
-    fn new(backend: B) -> Self {
+    pub(crate) fn new(backend: B) -> Self {
         let handshake = StageHandshake::from_backend(&backend);
         Self {
             backend,
@@ -550,7 +556,7 @@ impl<B: DecoderBackend> StageWorkerState<B> {
         clippy::too_many_arguments,
         reason = "executes one full stage forward RPC"
     )]
-    fn handle_forward(
+    pub(crate) fn handle_forward(
         &mut self,
         input: StageForwardInput,
         n_toks: usize,
@@ -648,12 +654,62 @@ impl<B: DecoderBackend> StageWorkerState<B> {
         }
     }
 
-    fn handle_reset_slot(&mut self, slot: usize) {
+    /// Executes a stage forward pass when hidden input bytes are already resident in a
+    /// borrowed buffer (such as a registered RDMA RX memory region), avoiding an extra copy.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "executes one full stage forward RPC with borrowed RDMA input"
+    )]
+    pub(crate) fn handle_forward_borrowed_hidden(
+        &mut self,
+        format: ActivationWireFormat,
+        data: &[u8],
+        n_toks: usize,
+        kv_mode: &OwnedKvAddressing,
+        compute_logits: bool,
+        all_rows_logits: bool,
+        run_argmax: bool,
+    ) -> Result<()> {
+        let h = self.handshake.hidden;
+        let bf16_bytes = n_toks * h * 2;
+        let borrowed_kv = kv_mode.as_borrowed();
+        match format {
+            ActivationWireFormat::Bf16 => self.backend.forward_hidden_chunk(
+                StageInput::HiddenBf16(data),
+                n_toks,
+                borrowed_kv,
+                compute_logits,
+                all_rows_logits,
+                run_argmax,
+            ),
+            ActivationWireFormat::Fp8E4m3 => {
+                if self.hidden_scratch.len() < bf16_bytes {
+                    self.hidden_scratch.resize(bf16_bytes, 0);
+                }
+                dequantize_fp8_e4m3_to_bf16_rows(
+                    data,
+                    n_toks,
+                    h,
+                    &mut self.hidden_scratch[..bf16_bytes],
+                )?;
+                self.backend.forward_hidden_chunk(
+                    StageInput::HiddenBf16(&self.hidden_scratch[..bf16_bytes]),
+                    n_toks,
+                    borrowed_kv,
+                    compute_logits,
+                    all_rows_logits,
+                    run_argmax,
+                )
+            }
+        }
+    }
+
+    pub(crate) fn handle_reset_slot(&mut self, slot: usize) {
         self.snapshots.retain(|&(s, _), _| s != slot);
         self.backend.on_slot_reset(slot);
     }
 
-    fn handle_save_snapshot(&mut self, slot: usize, snap_id: u64) -> Result<()> {
+    pub(crate) fn handle_save_snapshot(&mut self, slot: usize, snap_id: u64) -> Result<()> {
         let (swa_layers, swa_slot_bytes) = self.backend.swa_snapshot_layout(slot);
         let mamba_bytes = self.backend.mamba_snapshot_layout(slot);
         if (swa_layers == 0 || swa_slot_bytes == 0) && mamba_bytes.is_empty() {
@@ -686,7 +742,7 @@ impl<B: DecoderBackend> StageWorkerState<B> {
         Ok(())
     }
 
-    fn handle_restore_snapshot(&mut self, slot: usize, snap_id: u64) -> Result<()> {
+    pub(crate) fn handle_restore_snapshot(&mut self, slot: usize, snap_id: u64) -> Result<()> {
         let (swa_layers, swa_slot_bytes) = self.backend.swa_snapshot_layout(slot);
         let mamba_bytes = self.backend.mamba_snapshot_layout(slot);
         if (swa_layers == 0 || swa_slot_bytes == 0) && mamba_bytes.is_empty() {
@@ -701,7 +757,7 @@ impl<B: DecoderBackend> StageWorkerState<B> {
         self.backend.restore_swa_snapshot_from_host(slot, snap)
     }
 
-    fn handle_evict_snapshot(&mut self, slot: usize, snap_id: u64) {
+    pub(crate) fn handle_evict_snapshot(&mut self, slot: usize, snap_id: u64) {
         self.snapshots.remove(&(slot, snap_id));
         self.backend.on_snapshot_evicted(slot, snap_id);
     }
@@ -1051,6 +1107,21 @@ impl TcpStageTransport {
         })
     }
 
+    /// Adopts an already-connected `TcpStream` that completed the initial [`Opcode::Hello`]
+    /// exchange (used when `RdmaTransport::Auto` falls back cleanly to TCP without reconnecting).
+    pub(crate) const fn from_connected(
+        stream: TcpStream,
+        handshake: StageHandshake,
+        frame_buf: Vec<u8>,
+    ) -> Self {
+        Self {
+            stream,
+            handshake,
+            frame_buf,
+            shut_down: false,
+        }
+    }
+
     fn rpc(&mut self, opcode: Opcode, payload: &[u8]) -> Result<Vec<u8>> {
         ensure!(!self.shut_down, "TcpStageTransport already shut down");
         write_frame(&mut self.stream, &mut self.frame_buf, opcode, payload)?;
@@ -1252,6 +1323,9 @@ fn serve_tcp_session<B: DecoderBackend>(
                 Ok(false)
             })(),
             Opcode::Shutdown => Ok(true),
+            Opcode::RdmaHandshake | Opcode::RdmaReady | Opcode::ForwardChunkRdma => Err(anyhow!(
+                "RDMA transport is disabled on this TCP stage worker"
+            )),
             Opcode::RespOk | Opcode::RespErr => {
                 Err(anyhow!("unexpected response opcode {opcode:?} from client"))
             }
@@ -1276,7 +1350,7 @@ fn serve_tcp_session<B: DecoderBackend>(
 // Binary Wire Codec Helpers
 // ============================================================================
 
-fn write_frame(
+pub(crate) fn write_frame(
     stream: &mut TcpStream,
     frame_buf: &mut Vec<u8>,
     opcode: Opcode,
@@ -1299,7 +1373,7 @@ fn write_frame(
         .context("writing pipeline TCP frame")
 }
 
-fn read_frame_or_eof(stream: &mut TcpStream) -> Result<Option<(Opcode, Vec<u8>)>> {
+pub(crate) fn read_frame_or_eof(stream: &mut TcpStream) -> Result<Option<(Opcode, Vec<u8>)>> {
     let mut hdr = [0u8; 8];
     let mut got = 0usize;
     while got < 8 {
@@ -1338,7 +1412,7 @@ fn read_frame_or_eof(stream: &mut TcpStream) -> Result<Option<(Opcode, Vec<u8>)>
     Ok(Some((opcode, payload)))
 }
 
-fn read_ok_response(stream: &mut TcpStream) -> Result<Vec<u8>> {
+pub(crate) fn read_ok_response(stream: &mut TcpStream) -> Result<Vec<u8>> {
     let Some((opcode, payload)) = read_frame_or_eof(stream)? else {
         bail!("remote pipeline stage closed connection unexpectedly");
     };
@@ -1352,7 +1426,7 @@ fn read_ok_response(stream: &mut TcpStream) -> Result<Vec<u8>> {
     }
 }
 
-fn encode_forward_input(input: &StageForwardInput, dst: &mut Vec<u8>) {
+pub(crate) fn encode_forward_input(input: &StageForwardInput, dst: &mut Vec<u8>) {
     match input {
         StageForwardInput::Tokens(toks) => {
             dst.push(0u8);
@@ -1371,7 +1445,7 @@ fn encode_forward_input(input: &StageForwardInput, dst: &mut Vec<u8>) {
     }
 }
 
-fn decode_forward_input(r: &mut ByteReader<'_>) -> Result<StageForwardInput> {
+pub(crate) fn decode_forward_input(r: &mut ByteReader<'_>) -> Result<StageForwardInput> {
     match r.read_u8()? {
         0 => {
             let n = r.read_u32()? as usize;
@@ -1394,7 +1468,7 @@ fn decode_forward_input(r: &mut ByteReader<'_>) -> Result<StageForwardInput> {
     }
 }
 
-fn encode_forward_output(out: &StageForwardOutput, dst: &mut Vec<u8>) {
+pub(crate) fn encode_forward_output(out: &StageForwardOutput, dst: &mut Vec<u8>) {
     match out {
         StageForwardOutput::Hidden { format, data } => {
             dst.push(0u8);
@@ -1424,7 +1498,7 @@ fn encode_forward_output(out: &StageForwardOutput, dst: &mut Vec<u8>) {
     }
 }
 
-fn decode_forward_output(r: &mut ByteReader<'_>) -> Result<StageForwardOutput> {
+pub(crate) fn decode_forward_output(r: &mut ByteReader<'_>) -> Result<StageForwardOutput> {
     match r.read_u8()? {
         0 => {
             let format = ActivationWireFormat::from_u8(r.read_u8()?)?;
@@ -1460,12 +1534,12 @@ fn decode_forward_output(r: &mut ByteReader<'_>) -> Result<StageForwardOutput> {
 }
 
 #[inline]
-fn write_u32(dst: &mut Vec<u8>, v: u32) {
+pub(crate) fn write_u32(dst: &mut Vec<u8>, v: u32) {
     dst.extend_from_slice(&v.to_le_bytes());
 }
 
 #[inline]
-fn write_u64(dst: &mut Vec<u8>, v: u64) {
+pub(crate) fn write_u64(dst: &mut Vec<u8>, v: u64) {
     dst.extend_from_slice(&v.to_le_bytes());
 }
 
@@ -1474,17 +1548,17 @@ fn write_str(dst: &mut Vec<u8>, s: &str) {
     dst.extend_from_slice(s.as_bytes());
 }
 
-struct ByteReader<'a> {
+pub(crate) struct ByteReader<'a> {
     buf: &'a [u8],
     pos: usize,
 }
 
 impl<'a> ByteReader<'a> {
-    const fn new(buf: &'a [u8]) -> Self {
+    pub(crate) const fn new(buf: &'a [u8]) -> Self {
         Self { buf, pos: 0 }
     }
 
-    fn read_bytes(&mut self, n: usize) -> Result<&'a [u8]> {
+    pub(crate) fn read_bytes(&mut self, n: usize) -> Result<&'a [u8]> {
         let end = self
             .pos
             .checked_add(n)
@@ -1500,29 +1574,29 @@ impl<'a> ByteReader<'a> {
         Ok(slice)
     }
 
-    fn read_u8(&mut self) -> Result<u8> {
+    pub(crate) fn read_u8(&mut self) -> Result<u8> {
         Ok(self.read_bytes(1)?[0])
     }
 
-    fn read_u32(&mut self) -> Result<u32> {
+    pub(crate) fn read_u32(&mut self) -> Result<u32> {
         Ok(u32::from_le_bytes(
             self.read_bytes(4)?.try_into().expect("4 bytes"),
         ))
     }
 
-    fn read_u64(&mut self) -> Result<u64> {
+    pub(crate) fn read_u64(&mut self) -> Result<u64> {
         Ok(u64::from_le_bytes(
             self.read_bytes(8)?.try_into().expect("8 bytes"),
         ))
     }
 
-    fn read_str(&mut self) -> Result<String> {
+    pub(crate) fn read_str(&mut self) -> Result<String> {
         let len = self.read_u32()? as usize;
         let bytes = self.read_bytes(len)?;
         String::from_utf8(bytes.to_vec()).context("invalid UTF-8 string in pipeline wire buffer")
     }
 
-    fn ensure_eof(&self) -> Result<()> {
+    pub(crate) fn ensure_eof(&self) -> Result<()> {
         ensure!(
             self.pos == self.buf.len(),
             "trailing {} bytes in pipeline wire payload",
