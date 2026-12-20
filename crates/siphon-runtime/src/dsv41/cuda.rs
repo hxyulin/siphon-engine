@@ -1215,7 +1215,10 @@ impl Dsv41CudaKernels {
                     a.launch(
                         stream,
                         &self.gemm_fp8_b32_ue8m0_bf16,
-                        lcfg(((*out_dim as u32).div_ceil(4), m as u32, 1), (128, 1, 1)),
+                        lcfg(
+                            ((*out_dim as u32).div_ceil(4), (m as u32).div_ceil(8), 1),
+                            (128, 1, 1),
+                        ),
                     )
                 }
             }
