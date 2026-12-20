@@ -1,47 +1,84 @@
-# AGENTS.md
-## Remote Linux/CUDA Host Workflow
+# AGENTS.md — Siphon Engine
 
-Development often happens on macOS with builds/tests/benchmarks synced to a Linux GPU host.
+**Siphon** is a generic, high-performance native Rust LLM inference engine powered by [**Laminar**](https://github.com/hxyulin/laminar) across NVIDIA CUDA (`sm_120a`, `sm_121a`, `sm_89`, `sm_86`, `sm_80`), Apple Metal (`Metal 4` Neural Accelerators + `MSL 3.1`), Vulkan 1.3/1.4 (`--features vulkan`), and pure-Rust CPU (`RustCpuRuntime`).
 
-- **Default to the main checkout on the remote host** when working independently. Use a separate worktree only when the user asks.
+## Architectural Boundary vs. Laminar (`/Users/hxyulin/dev/projects/laminar`)
+
+- **Laminar owns**: `.lam` tile-schedule DSL, `BlockIr` + 4-pass memory-model verifier, canonical `stdlib/core_ops.lam` & `stdlib/mistral5.lam`, multi-backend codegen (CUDA / Metal / Vulkan / Level Zero / pure-Rust CPU / opt-in Keel JIT), `laminar audit` (PTX + SASS spill & PDL audit), and `laminar verify` (FP64 oracle parity).
+- **Siphon owns**: Zero handwritten `.cu`/`.metal`/`.comp` files. Siphon owns declarative model specs (`DecoderArchSpec`), generic safetensors weight loading (`ShardIndex`, `DeviceAllocator`, `WeightNameScheme`), `GenericDecoderEngine<B: DecoderBackend>`, KV/GDN/Mamba-2 cache & prefix-snapshot pools, continuous batching, speculative decoding (MTP / DFlash-2 / prompt lookup), multi-device parallelism (PP / LAN TCP / TP / DP), and OpenAI/Anthropic/Responses HTTP serving.
+- **Generic-first rule**: New model architectures belong in `DecoderArchSpec` + `GenericDecoderEngine<B>` using canonical `laminar_*` ops — never introduce model-specific kernel aliases (`mg_*`, `ml5_*`, `nemotron_*`) or per-model engine silos.
+- **Zero default Vulkan/Keel bloat**: Keep `siphon-runtime` default builds 100% `ash`-free and `keel`-free (`cargo tree -p siphon-runtime | grep -cE '\b(ash|keel)\b'` must remain `0`; `laminar-runtime` stays `default-features = false` in workspace `Cargo.toml`).
+
+---
+
+## Host & Locking Protocols
+
+### Local macOS (`Axiom`, Apple M5 Max — 128 GiB Unified)
+Wrap heavy Cargo builds, Clippy, and tests with `~/.local/bin/keel-lock`:
+- Shared lock for builds / Clippy / tests:
+  ```sh
+  ~/.local/bin/keel-lock -s siphon-<label> -- cargo test --release --workspace
+  ```
+- Exclusive lock for timed macOS Metal/CPU benchmarks:
+  ```sh
+  ~/.local/bin/keel-lock -x siphon-<label> -- target/release/siphon bench ...
+  ```
+- Edits, `cargo fmt`, and light reads run unlocked.
+
+### Remote Linux/CUDA GPU Host (`hxyulin_talos` — RTX 5090 `sm_120a`, 32 GB VRAM, Vulkan 1.4)
 - **Use `scripts/remote.sh`** (handles `rsync`, remote `fish` shells, `PATH`, `pixi run`, env forwarding, and optional `--lock <file>`):
   ```sh
   scripts/remote.sh [--checkout | --no-sync] [--lock /tmp/gpu.lock] <host> <remote-dir> <cmd...>
   ```
-- **If running manual `ssh` commands:**
-  - Always pipe into **`ssh -o BatchMode=yes <host> 'bash -s' <<'EOF'`** — remote login shells may be `fish`, which breaks bash heredocs, `$'...'`, `$|`, and `${...}`.
+- **If running manual `ssh` commands**:
+  - Always pipe into **`ssh -o BatchMode=yes <host> 'bash -s' <<'EOF'`** — remote login shells may be `fish`.
   - Always put pixi/cargo on `PATH`: `export PATH="$HOME/.pixi/bin:$HOME/.cargo/bin:$PATH"`.
-  - Always invoke CUDA tools through **`pixi run`** (`pixi run cargo ...`, `pixi run nvcc ...`, `pixi run nsys ...`, `pixi run ncu ...`). Never assume `/usr/local/cuda/bin` or global `nsys`/`nvcc` exists on `PATH`.
-  - `cuobjdump` is not in `pixi.toml`; run it via `pixi exec --spec cuda-cuobjdump=13.5 cuobjdump ...` (matching CUDA 13.5).
-- **Never copy or symlink `.pixi/` between directories.** Pixi environments are non-relocatable (`the environment directory has moved`). Always exclude `.pixi`, `/target`, `/target-sm89`, `/target-c0`, and `/.git` when `rsync`ing.
-- **Use `--checkout` for real remote Git worktrees.** By default the script syncs local edits into a dedicated mirror directory. Give each local worktree its own mirror and keep benchmark artifacts outside it because the mirror uses `rsync --delete`. `--no-sync` reuses an existing mirror.
-- **Serialize GPU workloads** with `flock /tmp/gpu.lock ...` when multiple agents or jobs share a GPU.
+  - Invoke CUDA tools through **`pixi run`** (`pixi run cargo ...`, `pixi run nvcc ...`, `pixi run nsys ...`, `pixi run ncu ...`).
+  - `cuobjdump` runs via `pixi exec --spec cuda-cuobjdump=13.5 cuobjdump ...`.
+- **Never copy or symlink `.pixi/` between directories.** Always exclude `.pixi`, `/target`, `/target-sm89`, `/target-c0`, and `/.git` when syncing.
+- **Serialize live GPU workloads** with `flock /tmp/gpu.lock ...` and always pass `-- --test-threads=1` for GPU tests so parallel model loads do not OOM 32 GB VRAM.
+- **Do NOT disturb `herkules_rtx4090`** unless explicitly asked (it runs a persistent production `siphon` service).
 
-## Running Tests Without OOM or Silent Skips
+---
 
-- **Always pass `-- --test-threads=1` for GPU checkpoint/model tests** (`megakernel`, `verify`, `batch`, `spec_tree`, `draft_batch`, `prefix`, `determinism`, etc.). Running multiple model-loading tests in parallel exhausts 32 GB VRAM (`CUDA_ERROR_OUT_OF_MEMORY`).
-- **Checkpoint tests are `#[ignore]`** and require `-- --ignored --test-threads=1` plus environment variables:
-  - `SIPHON_MODEL`: Inkling 2 Mini checkpoint directory
-  - `SIPHON_DFLASH`: DFlash 2 drafter directory (optional for non-spec tests)
-  - `SIPHON_CAPTURE`: reference `.safetensors` capture path (default looks in `reference/out/`)
-  - `SIPHON_TAPS` / `SIPHON_DSPARK_REF` / `SIPHON_DFLASH_REF`: required by specialized parity tests
-- Example:
+## Running Tests
+
+- **Fast multi-backend synthetic parity (no checkpoint required)**:
+  - Runs `RustCpu == Metal == CUDA == Vulkan` exact logit/token parity across Llama 3, Qwen 3, Gemma 3 (SWA + Global + softcap), Muse Glimmer NVFP4 + SWA wrap, Nemotron-H (Mamba-2 + ReLU² MoE + snapshots), and Mistral 5:
+  ```sh
+  cargo test --release -p siphon-runtime --features vulkan --lib -- --test-threads=1
+  ```
+- **Checkpoint tests are `#[ignore]`** and require `-- --ignored --test-threads=1` plus env vars (`SIPHON_MODEL`, optional `SIPHON_DFLASH`, `SIPHON_CAPTURE`, `SIPHON_TAPS`, `SIPHON_DSPARK_REF`, `SIPHON_DFLASH_REF`):
   ```sh
   SIPHON_MODEL="$MODEL" SIPHON_DFLASH="$DFLASH" \
     pixi run cargo test --release -p siphon-runtime --test verify -- --ignored --test-threads=1
   ```
 
+---
+
 ## Mandatory Verification Gates
 
 Run all applicable gates before committing or reporting completion:
 
-1. **Formatting:** `cargo fmt --all -- --check` (enforced by `prek` pre-commit hook).
-2. **Clippy (`-D warnings`):**
-   - Local: `cargo clippy --workspace --all-targets -- -D warnings`
-   - Linux/CUDA (check all 3 targets when touching kernels or `siphon-runtime`):
+1. **Formatting & Dependency Hygiene**:
+   ```sh
+   cargo fmt --all -- --check
+   test "$(cargo tree -p siphon-runtime | grep -cE '\b(ash|keel)\b' || true)" -eq 0
+   ```
+2. **Clippy (`-D warnings`, `clippy::pedantic`)** — prefer `#[expect(clippy::..., reason = "...")]` over `#[allow(...)]`:
+   - Local macOS:
+     ```sh
+     ~/.local/bin/keel-lock -s siphon-verify -- cargo clippy --workspace --all-targets -- -D warnings
+     ~/.local/bin/keel-lock -s siphon-verify -- cargo clippy -p siphon-runtime --features vulkan --all-targets -- -D warnings
+     ```
+   - Linux/CUDA (check all 4 targets when touching `siphon-kernels`, `siphon-runtime`, or `siphon-cli`):
      - `pixi run cargo clippy --workspace --all-targets -- -D warnings` (`sm_120a`)
+     - `pixi run cargo clippy -p siphon-runtime --features vulkan --all-targets -- -D warnings` (`sm_120a + vulkan`)
      - `SIPHON_CUDA_ARCH=sm_89 CARGO_TARGET_DIR=target-sm89 pixi run cargo clippy --workspace --all-targets -- -D warnings`
      - `SIPHON_CLUSTER16=0 CARGO_TARGET_DIR=target-c0 pixi run cargo clippy --workspace --all-targets -- -D warnings`
-   - Repo uses `clippy::pedantic`; prefer `#[expect(clippy::..., reason = "...")]` over `#[allow(...)]`.
-3. **Commit conventions:** `prek` enforces Conventional Commits (`feat`, `fix`, `perf`, `chore`, `docs`, `refactor`, `test`).
-4. **Dirty-worktree hygiene:** Never run blind `git checkout -- <file>` on files that may contain pre-existing unstaged edits from outside your task; check `git diff` first.
+3. **Tests**:
+   - Local macOS: `cargo test --release --workspace` + `cargo test --release -p siphon-runtime --features vulkan --lib`
+   - Linux/CUDA (when touching CUDA/Vulkan runtime or bumping Laminar): `flock /tmp/gpu.lock pixi run cargo test --release -p siphon-runtime --features vulkan --lib -- --test-threads=1`
+4. **Commit conventions & dirty-worktree hygiene**:
+   - `prek` enforces Conventional Commits (`feat`, `fix`, `perf`, `chore`, `docs`, `refactor`, `test`) and `cargo fmt --all -- --check`.
+   - Never run blind `git checkout -- <file>` on files that may contain pre-existing edits; check `git diff` first.
