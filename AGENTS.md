@@ -58,9 +58,12 @@ Wrap heavy Cargo builds, Clippy, and tests with `~/.local/bin/keel-lock`:
 
 ## Mandatory Verification Gates
 
-### Fast Iteration vs. Final Push Gate
-To avoid redundant full-workspace rebuilds and multi-SSH roundtrips during development:
-- **During iteration (and intermediate subagents)**: run **targeted** checks only (`cargo check -p <crate>` + `cargo test --release -p <crate> --lib <module>`), keep briefs focused (3–5 tightly-coupled items), reuse an active subagent via follow-up messages when editing the same large file, and batch remote Talos checks into **one single SSH script** (never 5–7 separate `scripts/remote.sh` calls).
+### Fast Iteration vs. Final Push Gate & Token/Turn Efficiency
+To avoid redundant full-workspace rebuilds, multi-SSH roundtrips, and high input/output token burn during development:
+- **Minimize Cargo turns & compile time**: During edits, use `cargo check -p <crate> --tests` (fast typecheck, no codegen) and targeted unit tests (`cargo test --release -p <crate> --lib <filter>`). For verification, chain `cargo fmt --all -- --check && cargo clippy ... && cargo test ...` into a single `keel-lock` invocation instead of separate turns.
+- **Batch remote Talos work into ONE SSH script**: `rsync` once, then run all Linux/CUDA checks (`clippy`, `sm_89`, `c0`, `flock /tmp/gpu.lock` tests, live benchmarks) inside a single `ssh -o BatchMode=yes hxyulin_talos 'bash -s' <<'EOF'` script (never 5–10 separate `scripts/remote.sh` turns).
+- **Keep files small & modular (<= ~1,500 lines) to save read/write tokens**: Do NOT append new features into giant monoliths (`dsv41/cuda.rs`, `dsv41_eval.rs`, `absvq.rs`, `model/prefill.rs`). Put new subsystems in focused submodules (e.g. `dsv41/<feature>.rs`), locate symbols with `rg -n` before reading only tight `StartLine`/`EndLine` slices with `read_file`, and batch multiple hunks per file into one `edit_file(Edits=[...])` call.
+- **Reuse active subagents** via follow-up messages when iterating on the same module, and keep scopes focused (3–5 tightly-coupled items).
 - **Final push / release gate (once before pushing)**: run the full matrix below.
 
 Run all applicable gates before committing or reporting completion:
