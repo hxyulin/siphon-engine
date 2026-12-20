@@ -367,6 +367,7 @@ mod tests {
             ("spark-2x-backheavy", None),
             ("spark-2x-heavy-2.6bpw", Some("20..40")),
             ("spark-2x-dense-nvfp4", None),
+            ("spark-1x-2bpw", None),
             ("spark-1x-extreme", None),
             ("nvfp4", None),
         ] {
@@ -467,7 +468,7 @@ mod tests {
                 "eval-dsv41-ppl",
                 "/tmp/raw_ds41",
                 "--recipes",
-                "raw,spark-2x-3bpw,spark-2x-backheavy,spark-2x-heavy-2.6bpw,dense-nvfp4-only,spark-2x-dense-nvfp4,spark-1x-extreme",
+                "raw,spark-2x-3bpw,spark-2x-backheavy,spark-2x-heavy-2.6bpw,dense-nvfp4-only,spark-2x-dense-nvfp4,spark-1x-2bpw,spark-1x-extreme",
                 "--max-tokens",
                 "128",
                 "--cpu",
@@ -480,9 +481,10 @@ mod tests {
             .expect("recipes")
             .map(String::as_str)
             .collect();
-        assert_eq!(list.len(), 7);
+        assert_eq!(list.len(), 8);
         assert_eq!(list[0], "raw");
-        assert_eq!(list[6], "spark-1x-extreme");
+        assert_eq!(list[6], "spark-1x-2bpw");
+        assert_eq!(list[7], "spark-1x-extreme");
         assert!(mm.get_flag("cpu"));
         assert_eq!(mm.get_one::<usize>("max_tokens"), Some(&128));
     }

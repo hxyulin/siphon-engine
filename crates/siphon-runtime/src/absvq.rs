@@ -22,6 +22,9 @@ pub const ABSVQ_8D16_CB: &[u8; 16 * 8] = include_bytes!("../assets/absvq8d_u8_k1
 /// Trained strictly on synthetic `|N(0, 1)|^8` Gaussian noise (zero model data / zero domain bias).
 pub const ABSVQ_256_CB: &[u8; 256 * 8] = include_bytes!("../assets/absvq8d_u8_k256.bin");
 
+/// Canonical alias for [`ABSVQ_256_CB`] (`AbsVQ-8D-256`, 256×8 `u8` prototypes, 2 KiB).
+pub const ABSVQ_8D256_CB: &[u8; 256 * 8] = ABSVQ_256_CB;
+
 /// Universal 4096-entry 8D unsigned Gaussian codebook (`u8` fixed-point, scale `1/64`, 32 KiB).
 ///
 /// Trained strictly on synthetic `|N(0, 1)|^8` Gaussian noise (zero model data / zero domain bias).
@@ -3545,6 +3548,167 @@ pub fn quantize_nvfp4_slab_to_absvq4096(
                         &mut frow,
                     );
                     encode_row_absvq4096_grid9_cd2(
+                        &frow,
+                        cb_ref,
+                        group_shift,
+                        &mut p_ch[lr * row_bytes..(lr + 1) * row_bytes],
+                        &mut s_ch[lr * row_scales..(lr + 1) * row_scales],
+                    );
+                }
+            });
+        }
+    });
+
+    let s_bytes: Vec<u8> = scales.iter().flat_map(|v| v.to_le_bytes()).collect();
+    (payload, s_bytes)
+}
+
+/// Parallel CPU encoder converting a contiguous ModelOpt NVFP4 expert slab (`[n_rows, k]`)
+/// with per-expert `weight_scale_2` (`per_expert_gs2`) into `AbsVQ-8D-256` (`64B / 256w`
+/// packed `[idx: u8, sgn: u8]` bytes + `f16` LE scale bytes, `2.0625 bpw` at `group_shift = 8`,
+/// `GRID=9, CD=2`).
+#[must_use]
+pub fn quantize_nvfp4_slab_to_absvq8d256(
+    nvfp4_q: &[u8],
+    nvfp4_s: &[u8],
+    per_expert_gs2: &[f32],
+    n_rows: usize,
+    k: usize,
+    group_shift: u32,
+) -> (Vec<u8>, Vec<u8>) {
+    assert!(
+        !per_expert_gs2.is_empty(),
+        "per_expert_gs2 must not be empty"
+    );
+    assert_eq!(
+        n_rows % per_expert_gs2.len(),
+        0,
+        "n_rows ({n_rows}) must be divisible by per_expert_gs2.len() ({})",
+        per_expert_gs2.len()
+    );
+    assert_eq!(k % 256, 0, "k ({k}) must be a multiple of 256");
+
+    let rows_per_expert = n_rows / per_expert_gs2.len();
+    let cb = AbsVqCodebook::from_u8_bytes(ABSVQ_8D256_CB);
+    let row_codes = k / 8;
+    let row_scales = k >> group_shift;
+    let mut codes = vec![0u16; n_rows * row_codes];
+    let mut scales = vec![f16::ZERO; n_rows * row_scales];
+
+    let n_threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(n_rows.max(1));
+    let chunk_rows = n_rows.div_ceil(n_threads);
+    let nvfp4_q_stride = k / 2;
+    let nvfp4_scale_stride = k / 16;
+
+    std::thread::scope(|scope| {
+        let mut c_rem = codes.as_mut_slice();
+        let mut s_rem = scales.as_mut_slice();
+        let mut r0 = 0usize;
+        while r0 < n_rows {
+            let take = chunk_rows.min(n_rows - r0);
+            let (c_ch, c_next) = c_rem.split_at_mut(take * row_codes);
+            let (s_ch, s_next) = s_rem.split_at_mut(take * row_scales);
+            c_rem = c_next;
+            s_rem = s_next;
+            let start = r0;
+            r0 += take;
+            let cb_ref = &cb;
+
+            scope.spawn(move || {
+                let mut frow = vec![0.0f32; k];
+                for lr in 0..take {
+                    let gr = start + lr;
+                    let gs2 = per_expert_gs2[gr / rows_per_expert];
+                    dequant_nvfp4_row(
+                        &nvfp4_q[gr * nvfp4_q_stride..(gr + 1) * nvfp4_q_stride],
+                        &nvfp4_s[gr * nvfp4_scale_stride..(gr + 1) * nvfp4_scale_stride],
+                        gs2,
+                        &mut frow,
+                    );
+                    encode_row_absvq256(
+                        &frow,
+                        cb_ref,
+                        group_shift,
+                        &mut c_ch[lr * row_codes..(lr + 1) * row_codes],
+                        &mut s_ch[lr * row_scales..(lr + 1) * row_scales],
+                    );
+                }
+            });
+        }
+    });
+
+    let q_bytes: Vec<u8> = codes.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let s_bytes: Vec<u8> = scales.iter().flat_map(|v| v.to_le_bytes()).collect();
+    (q_bytes, s_bytes)
+}
+
+/// Parallel CPU encoder converting a contiguous ModelOpt NVFP4 expert slab (`[n_rows, k]`)
+/// with per-expert `weight_scale_2` (`per_expert_gs2`) into `AbsVQ-8D-16` (`48B / 256w`
+/// payload bytes: `16B` nibbles + `32B` signs + `f16` LE scale bytes, `1.5625 bpw` at
+/// `group_shift = 8`, `GRID=9, CD=2`).
+#[must_use]
+pub fn quantize_nvfp4_slab_to_absvq8d16(
+    nvfp4_q: &[u8],
+    nvfp4_s: &[u8],
+    per_expert_gs2: &[f32],
+    n_rows: usize,
+    k: usize,
+    group_shift: u32,
+) -> (Vec<u8>, Vec<u8>) {
+    assert!(
+        !per_expert_gs2.is_empty(),
+        "per_expert_gs2 must not be empty"
+    );
+    assert_eq!(
+        n_rows % per_expert_gs2.len(),
+        0,
+        "n_rows ({n_rows}) must be divisible by per_expert_gs2.len() ({})",
+        per_expert_gs2.len()
+    );
+    assert_eq!(k % 256, 0, "k ({k}) must be a multiple of 256");
+
+    let rows_per_expert = n_rows / per_expert_gs2.len();
+    let cb = AbsVqCodebook::from_u8_bytes(ABSVQ_8D16_CB);
+    let row_bytes = (k / 256) * 48;
+    let row_scales = k >> group_shift;
+    let mut payload = vec![0u8; n_rows * row_bytes];
+    let mut scales = vec![f16::ZERO; n_rows * row_scales];
+
+    let n_threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(n_rows.max(1));
+    let chunk_rows = n_rows.div_ceil(n_threads);
+    let nvfp4_q_stride = k / 2;
+    let nvfp4_scale_stride = k / 16;
+
+    std::thread::scope(|scope| {
+        let mut p_rem = payload.as_mut_slice();
+        let mut s_rem = scales.as_mut_slice();
+        let mut r0 = 0usize;
+        while r0 < n_rows {
+            let take = chunk_rows.min(n_rows - r0);
+            let (p_ch, p_next) = p_rem.split_at_mut(take * row_bytes);
+            let (s_ch, s_next) = s_rem.split_at_mut(take * row_scales);
+            p_rem = p_next;
+            s_rem = s_next;
+            let start = r0;
+            r0 += take;
+            let cb_ref = &cb;
+
+            scope.spawn(move || {
+                let mut frow = vec![0.0f32; k];
+                for lr in 0..take {
+                    let gr = start + lr;
+                    let gs2 = per_expert_gs2[gr / rows_per_expert];
+                    dequant_nvfp4_row(
+                        &nvfp4_q[gr * nvfp4_q_stride..(gr + 1) * nvfp4_q_stride],
+                        &nvfp4_s[gr * nvfp4_scale_stride..(gr + 1) * nvfp4_scale_stride],
+                        gs2,
+                        &mut frow,
+                    );
+                    encode_row_absvq8d16(
                         &frow,
                         cb_ref,
                         group_shift,

@@ -490,6 +490,8 @@ mod tests {
             "laminar_fwht256_bf16",
             "laminar_quant_nvfp4_to_absvq4d256",
             "laminar_quant_nvfp4_to_absvq4096",
+            "laminar_quant_nvfp4_to_absvq8d256",
+            "laminar_quant_nvfp4_to_absvq8d16",
             "laminar_moe_absvq4d256_gate_up_swiglu",
             "laminar_moe_absvq4d256_w2_combine",
             "laminar_moe_absvq4d256_gate_up_swiglu_csr",

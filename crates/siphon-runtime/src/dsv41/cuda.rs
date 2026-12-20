@@ -52,8 +52,8 @@ use siphon_kernels::{
 
 use crate::{
     absvq::{
-        ABSVQ_4D256_CB, ABSVQ_4096_CB, MoeMatrixFormat, dequant_nvfp4_row,
-        quantize_bf16_slices_to_int8_host,
+        ABSVQ_4D256_CB, ABSVQ_8D16_CB, ABSVQ_8D256_CB, ABSVQ_4096_CB, MoeMatrixFormat,
+        dequant_nvfp4_row, quantize_bf16_slices_to_int8_host,
     },
     dflash2_generic::{
         Dflash2DraftStep, Dflash2VerifyOutcome, verify_dflash2_greedy, verify_dflash2_stochastic,
@@ -1057,6 +1057,100 @@ extern "C" __global__ void dsv41_top2_softmax_probs_f32(
         out_top2_prob[out_idx] = (vocab > 1u) ? (expf(row_second - row_max) * inv) : 0.0f;
     }
 }
+
+__device__ __forceinline__ float dsv41_f16_to_f32(unsigned short h) {
+    unsigned int s = ((unsigned int)(h & 0x8000u)) << 16u;
+    unsigned int e = (h >> 10u) & 0x1Fu;
+    unsigned int m = h & 0x3FFu;
+    if (e == 0u) {
+        if (m == 0u) return __uint_as_float(s);
+        float v = ldexpf((float)m, -24);
+        return s ? -v : v;
+    }
+    if (e == 31u) {
+        return __uint_as_float(s | 0x7F800000u | (m << 13u));
+    }
+    return __uint_as_float(s | ((e + 112u) << 23u) | (m << 13u));
+}
+
+extern "C" __global__ void dsv41_dequant_absvq8d_to_bf16(
+    const unsigned char* __restrict__ codes,
+    const unsigned short* __restrict__ scales,
+    const unsigned char* __restrict__ cb_u8,
+    const unsigned int* __restrict__ expert_map,
+    unsigned short* __restrict__ dst_bf16,
+    unsigned int ce,
+    unsigned int out_dim,
+    unsigned int in_dim,
+    unsigned int group_shift,
+    unsigned int is_16
+) {
+    unsigned int tid = threadIdx.x;
+    unsigned int warp_id = tid >> 5u;
+    unsigned int lane = tid & 31u;
+    unsigned int n_chunks_row = in_dim >> 8u;
+    unsigned long long total_chunks = (unsigned long long)ce * out_dim * n_chunks_row;
+    unsigned long long chunk_id = (unsigned long long)blockIdx.x * 4ull + warp_id;
+    if (chunk_id >= total_chunks || n_chunks_row == 0u) return;
+
+    unsigned int sub_row = (unsigned int)(chunk_id / n_chunks_row);
+    unsigned int ch = (unsigned int)(chunk_id % n_chunks_row);
+    unsigned int sub_e = sub_row / out_dim;
+    unsigned int r = sub_row % out_dim;
+    unsigned int dst_e = (expert_map != 0) ? expert_map[sub_e] : sub_e;
+    unsigned int c0 = (ch << 8u) + (lane << 3u);
+
+    unsigned int idx, sgn;
+    if (is_16) {
+        const unsigned char* ch_q = codes + chunk_id * 48ull;
+        unsigned char nb = ch_q[lane >> 1u];
+        idx = (lane & 1u) ? ((nb >> 4u) & 0xFu) : (nb & 0xFu);
+        sgn = ch_q[16u + lane];
+    } else {
+        const unsigned char* ch_q = codes + chunk_id * 64ull;
+        idx = ch_q[lane * 2u];
+        sgn = ch_q[lane * 2u + 1u];
+    }
+
+    unsigned int s_stride = in_dim >> group_shift;
+    float sc64 = dsv41_f16_to_f32(scales[(unsigned long long)sub_row * s_stride + (c0 >> group_shift)]) * 0.015625f;
+    const unsigned char* cp = cb_u8 + idx * 8u;
+    float v0 = ((sgn & 1u) ? -1.0f : 1.0f) * (float)cp[0] * sc64;
+    float v1 = ((sgn & 2u) ? -1.0f : 1.0f) * (float)cp[1] * sc64;
+    float v2 = ((sgn & 4u) ? -1.0f : 1.0f) * (float)cp[2] * sc64;
+    float v3 = ((sgn & 8u) ? -1.0f : 1.0f) * (float)cp[3] * sc64;
+    float v4 = ((sgn & 16u) ? -1.0f : 1.0f) * (float)cp[4] * sc64;
+    float v5 = ((sgn & 32u) ? -1.0f : 1.0f) * (float)cp[5] * sc64;
+    float v6 = ((sgn & 64u) ? -1.0f : 1.0f) * (float)cp[6] * sc64;
+    float v7 = ((sgn & 128u) ? -1.0f : 1.0f) * (float)cp[7] * sc64;
+
+    { float t; t = v0 - v1; v0 = v0 + v1; v1 = t; t = v2 - v3; v2 = v2 + v3; v3 = t; t = v4 - v5; v4 = v4 + v5; v5 = t; t = v6 - v7; v6 = v6 + v7; v7 = t; }
+    { float a0 = v0, a1 = v1, b0 = v2, b1 = v3; v0 = a0 + b0; v1 = a1 + b1; v2 = a0 - b0; v3 = a1 - b1; }
+    { float a0 = v4, a1 = v5, b0 = v6, b1 = v7; v4 = a0 + b0; v5 = a1 + b1; v6 = a0 - b0; v7 = a1 - b1; }
+    { float t; t = v0 - v4; v0 = v0 + v4; v4 = t; t = v1 - v5; v1 = v1 + v5; v5 = t; t = v2 - v6; v2 = v2 + v6; v6 = t; t = v3 - v7; v3 = v3 + v7; v7 = t; }
+    #pragma unroll
+    for (unsigned int bit = 1u; bit <= 16u; bit <<= 1u) {
+        bool lower = ((lane & bit) == 0u);
+        float o0 = __shfl_xor_sync(0xffffffffu, v0, (int)bit); v0 = lower ? (v0 + o0) : (o0 - v0);
+        float o1 = __shfl_xor_sync(0xffffffffu, v1, (int)bit); v1 = lower ? (v1 + o1) : (o1 - v1);
+        float o2 = __shfl_xor_sync(0xffffffffu, v2, (int)bit); v2 = lower ? (v2 + o2) : (o2 - v2);
+        float o3 = __shfl_xor_sync(0xffffffffu, v3, (int)bit); v3 = lower ? (v3 + o3) : (o3 - v3);
+        float o4 = __shfl_xor_sync(0xffffffffu, v4, (int)bit); v4 = lower ? (v4 + o4) : (o4 - v4);
+        float o5 = __shfl_xor_sync(0xffffffffu, v5, (int)bit); v5 = lower ? (v5 + o5) : (o5 - v5);
+        float o6 = __shfl_xor_sync(0xffffffffu, v6, (int)bit); v6 = lower ? (v6 + o6) : (o6 - v6);
+        float o7 = __shfl_xor_sync(0xffffffffu, v7, (int)bit); v7 = lower ? (v7 + o7) : (o7 - v7);
+    }
+
+    unsigned long long dst_off = ((unsigned long long)dst_e * out_dim + r) * in_dim + c0;
+    dst_bf16[dst_off + 0u] = dsv41_f32_to_bf16(v0 * 0.0625f);
+    dst_bf16[dst_off + 1u] = dsv41_f32_to_bf16(v1 * 0.0625f);
+    dst_bf16[dst_off + 2u] = dsv41_f32_to_bf16(v2 * 0.0625f);
+    dst_bf16[dst_off + 3u] = dsv41_f32_to_bf16(v3 * 0.0625f);
+    dst_bf16[dst_off + 4u] = dsv41_f32_to_bf16(v4 * 0.0625f);
+    dst_bf16[dst_off + 5u] = dsv41_f32_to_bf16(v5 * 0.0625f);
+    dst_bf16[dst_off + 6u] = dsv41_f32_to_bf16(v6 * 0.0625f);
+    dst_bf16[dst_off + 7u] = dsv41_f32_to_bf16(v7 * 0.0625f);
+}
 "#;
 
 struct Dsv41CudaGlueKernels {
@@ -1093,6 +1187,7 @@ struct Dsv41CudaGlueKernels {
     gather_rows_i32_nvfp4_devlen: CudaFunction,
     fill_pos_ids_u32: CudaFunction,
     set_u32: CudaFunction,
+    dequant_absvq8d_to_bf16: CudaFunction,
     _module: Arc<CudaModule>,
 }
 
@@ -1146,6 +1241,7 @@ impl Dsv41CudaGlueKernels {
             gather_rows_i32_nvfp4_devlen: req("dsv41_gather_rows_i32_nvfp4_devlen")?,
             fill_pos_ids_u32: req("dsv41_fill_pos_ids_u32")?,
             set_u32: req("dsv41_set_u32")?,
+            dequant_absvq8d_to_bf16: req("dsv41_dequant_absvq8d_to_bf16")?,
             _module: module,
         })
     }
@@ -16983,6 +17079,92 @@ impl Dsv41CudaStreamEval {
     ) -> Result<Dsv41CudaStreamExpertSlab> {
         Ok(Dsv41CudaStreamExpertSlab {
             weight: GpuExpertWeight::upload(self.engine.gpu.stream(), w)?,
+        })
+    }
+
+    /// Uploads compact `AbsVQ-8D-256` (`64 B/chunk`) or `AbsVQ-8D-16` (`48 B/chunk`) encoded
+    /// bytes and dequantizes them directly on GPU into a `GpuExpertWeight::Bf16` slab (`~5 ms`
+    /// at RTX 5090 bandwidth, avoiding both 9 GiB host BF16 allocation and 9 GiB PCIe upload).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "uploads compact AbsVQ-8D codes/scales in VRAM-bounded batches and dequantizes straight to GPU BF16"
+    )]
+    pub(crate) fn upload_absvq8d_as_bf16(
+        &self,
+        codes: &[u8],
+        scales_bytes: &[u8],
+        is_16: bool,
+        n_experts: usize,
+        active_list: Option<&[usize]>,
+        out_dim: usize,
+        in_dim: usize,
+        group_shift: u32,
+    ) -> Result<Dsv41CudaStreamExpertSlab> {
+        ensure!(
+            in_dim.is_multiple_of(256),
+            "in_dim ({in_dim}) must be a multiple of 256"
+        );
+        let stream = self.engine.gpu.stream();
+        let mut data_gpu = stream.alloc_zeros::<u16>(n_experts * out_dim * in_dim)?;
+        let ce = active_list.map_or(n_experts, <[usize]>::len);
+        if ce == 0 || out_dim == 0 || in_dim == 0 {
+            return Ok(Dsv41CudaStreamExpertSlab {
+                weight: GpuExpertWeight::Bf16 { data: data_gpu },
+            });
+        }
+
+        let n_chunks_row = in_dim / 256;
+        let code_exp_bytes = out_dim * n_chunks_row * if is_16 { 48 } else { 64 };
+        let scale_exp_bytes = out_dim * (in_dim >> group_shift) * 2;
+        ensure!(codes.len() == ce * code_exp_bytes);
+        ensure!(scales_bytes.len() == ce * scale_exp_bytes);
+
+        let cb_host: &[u8] = if is_16 { ABSVQ_8D16_CB } else { ABSVQ_8D256_CB };
+        let cb_gpu = stream.clone_htod(cb_host)?;
+        let func = &self.engine.kernels().glue.dequant_absvq8d_to_bf16;
+
+        // Bound temporary upload buffers to ~128 MiB so peak VRAM stays well inside 32 GiB.
+        let bytes_per_exp = (code_exp_bytes + scale_exp_bytes).max(1);
+        let exp_per_batch = (128 * 1024 * 1024 / bytes_per_exp).clamp(1, ce);
+
+        for b0 in (0..ce).step_by(exp_per_batch) {
+            let b1 = (b0 + exp_per_batch).min(ce);
+            let b_ce = b1 - b0;
+            let codes_gpu = stream.clone_htod(&codes[b0 * code_exp_bytes..b1 * code_exp_bytes])?;
+            let scales_gpu =
+                stream.clone_htod(&scales_bytes[b0 * scale_exp_bytes..b1 * scale_exp_bytes])?;
+            let map_gpu: Option<CudaSlice<u32>> = match active_list {
+                Some(active) => {
+                    let slice: Vec<u32> = active[b0..b1].iter().map(|&e| e as u32).collect();
+                    Some(stream.clone_htod(&slice)?)
+                }
+                None if b0 > 0 => {
+                    let slice: Vec<u32> = (b0..b1).map(|e| e as u32).collect();
+                    Some(stream.clone_htod(&slice)?)
+                }
+                None => None,
+            };
+            let map_ptr: u64 = map_gpu.as_ref().map_or(0u64, |m| m.device_ptr(stream).0);
+            let total_chunks = b_ce * out_dim * n_chunks_row;
+            let mut args = KernelArgs::default();
+            args.arg(codes_gpu.device_ptr(stream).0)
+                .arg(scales_gpu.device_ptr(stream).0)
+                .arg(cb_gpu.device_ptr(stream).0)
+                .arg(map_ptr)
+                .arg(data_gpu.device_ptr_mut(stream).0)
+                .arg(b_ce as u32)
+                .arg(out_dim as u32)
+                .arg(in_dim as u32)
+                .arg(group_shift)
+                .arg(u32::from(is_16));
+            let cfg = lcfg(((total_chunks as u32).div_ceil(4), 1, 1), (128, 1, 1));
+            // SAFETY: exact ABI match for `dsv41_dequant_absvq8d_to_bf16`.
+            unsafe { args.launch(stream, func, cfg) }?;
+        }
+        stream.synchronize()?;
+
+        Ok(Dsv41CudaStreamExpertSlab {
+            weight: GpuExpertWeight::Bf16 { data: data_gpu },
         })
     }
 

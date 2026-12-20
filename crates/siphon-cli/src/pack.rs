@@ -29,6 +29,7 @@ const DSV41_PACK_RECIPES: &[&str] = &[
     "spark-2x-backheavy",
     "spark-2x-heavy-2.6bpw",
     "spark-2x-dense-nvfp4",
+    "spark-1x-2bpw",
     "spark-1x-extreme",
     "nvfp4",
 ];
@@ -68,9 +69,10 @@ pub(crate) fn pack_command() -> Command {
                     "spark-2x-backheavy",
                     "spark-2x-heavy-2.6bpw",
                     "spark-2x-dense-nvfp4",
+                    "spark-1x-2bpw",
                     "spark-1x-extreme",
                 ])
-                .help("Quantization recipe (DeepSeek-V4.1: spark-2x-3bpw, spark-2x-2.9bpw, spark-2x-2.7bpw, spark-2x-w2-nvfp4, spark-2x-backheavy, spark-2x-heavy-2.6bpw, spark-2x-dense-nvfp4, spark-1x-extreme, nvfp4; Mistral 5: 5090-maxq, 5090-1m, 24g, nvfp4)"),
+                .help("Quantization recipe (DeepSeek-V4.1: spark-2x-3bpw, spark-2x-2.9bpw, spark-2x-2.7bpw, spark-2x-w2-nvfp4, spark-2x-backheavy, spark-2x-heavy-2.6bpw, spark-2x-dense-nvfp4, spark-1x-2bpw, spark-1x-extreme, nvfp4; Mistral 5: 5090-maxq, 5090-1m, 24g, nvfp4)"),
         )
         .arg(
             Arg::new("stage")
@@ -148,6 +150,7 @@ pub(crate) fn eval_dsv41_command() -> Command {
                     "spark-2x-backheavy",
                     "spark-2x-heavy-2.6bpw",
                     "spark-2x-dense-nvfp4",
+                    "spark-1x-2bpw",
                     "spark-1x-extreme",
                 ])
                 .conflicts_with("recipes")
@@ -159,7 +162,7 @@ pub(crate) fn eval_dsv41_command() -> Command {
                 .value_name("LIST")
                 .value_delimiter(',')
                 .num_args(1..)
-                .help("Comma-separated list of recipes to evaluate in ONE single NVMe pass (e.g. raw,spark-2x-3bpw,spark-2x-backheavy,spark-2x-heavy-2.6bpw,dense-nvfp4-only,spark-2x-dense-nvfp4,spark-1x-extreme)"),
+                .help("Comma-separated list of recipes to evaluate in ONE single NVMe pass (e.g. raw,spark-2x-3bpw,spark-2x-backheavy,spark-2x-heavy-2.6bpw,dense-nvfp4-only,spark-2x-dense-nvfp4,spark-1x-2bpw,spark-1x-extreme)"),
         )
         .arg(
             Arg::new("dense_nvfp4")

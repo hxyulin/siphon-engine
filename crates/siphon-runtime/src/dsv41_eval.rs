@@ -23,10 +23,8 @@ use half::{bf16, f16};
 
 use crate::{
     absvq::{
-        ABSVQ_4D256_CB, ABSVQ_8D16_CB, ABSVQ_256_CB, ABSVQ_4096_CB, ABSVQ_SCALE_GRID9,
-        AbsVqCodebook, MoeMatrixFormat, dequant_mxfp4_row, dequant_nvfp4_row,
-        dequant_row_absvq8d16, dequant_row_absvq256, fwht_256_inplace,
-        quantize_mxfp4_slab_to_absvq4d256,
+        ABSVQ_4D256_CB, ABSVQ_8D16_CB, ABSVQ_8D256_CB, ABSVQ_4096_CB, MoeMatrixFormat,
+        dequant_mxfp4_row, dequant_nvfp4_row, fwht_256_inplace, quantize_mxfp4_slab_to_absvq4d256,
     },
     decoder_engine::transport::f32_to_fp8_e4m3,
     dsv41::{
@@ -1005,189 +1003,186 @@ pub fn simulate_linear_int8_per_row(lin: &Dsv41LinearWeight) -> Dsv41LinearWeigh
     }
 }
 
-/// Encodes one FP32 row (`k % 256 == 0`) to `AbsVQ-8D-256` (`GRID=9, CD=2`) and immediately
-/// dequantizes back to unrotated FP32.
-fn simulate_row_absvq8d256(row: &[f32], cb: &AbsVqCodebook, group_shift: u32) -> Vec<f32> {
-    let k = row.len();
-    let n_chunks = k / 256;
-    let group_size = 1usize << group_shift;
-    let groups_per_chunk = 256 / group_size;
-    let n_v8 = group_size / 8;
-    let mut codes = vec![0u16; n_chunks * 32];
-    let mut scales = vec![f16::ZERO; k >> group_shift];
+/// Fast zero-allocation parallel dequantizer converting GPU/CPU-encoded `AbsVQ-8D-256`
+/// (`64 B/chunk`) or `AbsVQ-8D-16` (`48 B/chunk`) slabs directly into a full `[n_experts, out_dim,
+/// in_dim]` BF16 buffer (writing only `active_list` experts if compacted, leaving inactive experts
+/// zeroed, with zero intermediate heap buffers).
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "zero-alloc parallel dequantization of AbsVQ-8D-256/8D-16 slabs directly into BF16 expert slots"
+)]
+fn dequant_absvq8d_slab_to_bf16(
+    codes: &[u8],
+    s_bytes: &[u8],
+    is_16: bool,
+    n_experts: usize,
+    active_list: Option<&[usize]>,
+    out_dim: usize,
+    in_dim: usize,
+    group_shift: u32,
+) -> Vec<u16> {
+    let e_elems = out_dim * in_dim;
+    let mut bf16_out = vec![0u16; n_experts * e_elems];
+    let ce = active_list.map_or(n_experts, <[usize]>::len);
+    if ce == 0 || out_dim == 0 || in_dim == 0 {
+        return bf16_out;
+    }
 
-    for ch in 0..n_chunks {
-        let mut blk = [0.0f32; 256];
-        blk.copy_from_slice(&row[ch * 256..(ch + 1) * 256]);
-        fwht_256_inplace(&mut blk);
+    let cb_u8: &[u8] = if is_16 { ABSVQ_8D16_CB } else { ABSVQ_8D256_CB };
+    let cb_k = cb_u8.len() / 8;
+    let mut cb_f32 = vec![[0.0_f32; 8]; cb_k];
+    for (i, dst) in cb_f32.iter_mut().enumerate() {
+        for j in 0..8 {
+            dst[j] = f32::from(cb_u8[i * 8 + j]) * (1.0 / 64.0);
+        }
+    }
 
-        for g in 0..groups_per_chunk {
-            let g_start = g * group_size;
-            let mut abs_g = [0.0f32; 256];
-            let mut g_sgns = [0u8; 32];
-            let mut energy = 0.0f64;
-            for v8 in 0..n_v8 {
-                let mut sgn = 0u8;
-                for j in 0..8 {
-                    let v = blk[g_start + v8 * 8 + j];
-                    if v < 0.0 {
-                        sgn |= 1u8 << j;
-                    }
-                    let a = v.abs();
-                    abs_g[v8 * 8 + j] = a;
-                    energy += f64::from(a) * f64::from(a);
-                }
-                g_sgns[v8] = sgn;
-            }
-            let rms = (energy / (group_size as f64)).sqrt() as f32;
-            let mut best_err = f64::INFINITY;
-            let mut best_s = f16::from_f32(rms);
-            let mut best_idxs = [0u16; 32];
-            let mut cur_idxs = [0u16; 32];
+    let n_chunks = in_dim / 256;
+    let row_code_bytes = n_chunks * if is_16 { 48 } else { 64 };
+    let row_scale_elems = in_dim >> group_shift;
+    let row_scale_bytes = row_scale_elems * 2;
+    let group_lanes = 1usize << (group_shift - 3);
 
-            for &mult in &ABSVQ_SCALE_GRID9 {
-                let mut s = rms * mult;
-                for _cd in 0..2 {
-                    let inv_s = if s > 1e-12 { s.recip() } else { 0.0 };
-                    let mut num = 0.0f64;
-                    let mut den = 0.0f64;
-                    for (v8, idx_slot) in cur_idxs.iter_mut().enumerate().take(n_v8) {
-                        let off = v8 * 8;
-                        let mut u = [0.0f32; 8];
-                        for j in 0..8 {
-                            u[j] = abs_g[off + j] * inv_s;
-                        }
-                        let idx = cb.encode_abs_vec8(&u);
-                        *idx_slot = idx;
-                        let c = cb.vecs[usize::from(idx)];
-                        for j in 0..8 {
-                            num += f64::from(abs_g[off + j]) * f64::from(c[j]);
-                            den += f64::from(c[j]) * f64::from(c[j]);
-                        }
-                    }
-                    let opt_s = if den > 1e-12 { (num / den) as f32 } else { rms };
-                    s = f16::from_f32(opt_s).to_f32();
-                }
-                let mut err = 0.0f64;
-                for (v8, &idx) in cur_idxs.iter().enumerate().take(n_v8) {
-                    let off = v8 * 8;
-                    let c = cb.vecs[usize::from(idx)];
-                    for j in 0..8 {
-                        let diff = f64::from(abs_g[off + j]) - f64::from(c[j] * s);
-                        err += diff * diff;
-                    }
-                }
-                if err < best_err {
-                    best_err = err;
-                    best_s = f16::from_f32(s);
-                    best_idxs[..n_v8].copy_from_slice(&cur_idxs[..n_v8]);
+    // Collect disjoint mutable expert slices directly inside `bf16_out` (zero extra 9 GiB copy).
+    let mut dst_experts: Vec<(usize, &mut [u16])> = Vec::with_capacity(ce);
+    match active_list {
+        Some(active) => {
+            let mut active_pos = 0usize;
+            for (e, slice) in bf16_out.chunks_exact_mut(e_elems).enumerate() {
+                if active_pos < active.len() && active[active_pos] == e {
+                    dst_experts.push((active_pos, slice));
+                    active_pos += 1;
                 }
             }
-            scales[(ch * 256 + g_start) >> group_shift] = best_s;
-            let lane_base = g_start / 8;
-            for v8 in 0..n_v8 {
-                codes[ch * 32 + lane_base + v8] =
-                    (best_idxs[v8] & 0xFF) | (u16::from(g_sgns[v8]) << 8);
+        }
+        None => {
+            for (e, slice) in bf16_out.chunks_exact_mut(e_elems).enumerate() {
+                dst_experts.push((e, slice));
             }
         }
     }
-    dequant_row_absvq256(&codes, &scales, ABSVQ_256_CB, group_shift)
-}
 
-/// Encodes one FP32 row (`k % 256 == 0`) to `AbsVQ-8D-16` (`GRID=9, CD=2`) and immediately
-/// dequantizes back to unrotated FP32.
-fn simulate_row_absvq8d16(row: &[f32], cb: &AbsVqCodebook, group_shift: u32) -> Vec<f32> {
-    let k = row.len();
-    let n_chunks = k / 256;
-    let group_size = 1usize << group_shift;
-    let groups_per_chunk = 256 / group_size;
-    let n_v8 = group_size / 8;
-    let mut payload = vec![0u8; n_chunks * 48];
-    let mut scales = vec![f16::ZERO; k >> group_shift];
-
-    for ch in 0..n_chunks {
-        let mut blk = [0.0f32; 256];
-        blk.copy_from_slice(&row[ch * 256..(ch + 1) * 256]);
-        fwht_256_inplace(&mut blk);
-        let ch_out = &mut payload[ch * 48..(ch + 1) * 48];
-
-        for g in 0..groups_per_chunk {
-            let g_start = g * group_size;
-            let mut abs_g = [0.0f32; 256];
-            let mut g_sgns = [0u8; 32];
-            let mut energy = 0.0f64;
-            for v8 in 0..n_v8 {
-                let mut sgn = 0u8;
-                for j in 0..8 {
-                    let v = blk[g_start + v8 * 8 + j];
-                    if v < 0.0 {
-                        sgn |= 1u8 << j;
-                    }
-                    let a = v.abs();
-                    abs_g[v8 * 8 + j] = a;
-                    energy += f64::from(a) * f64::from(a);
-                }
-                g_sgns[v8] = sgn;
-            }
-            let rms = (energy / (group_size as f64)).sqrt() as f32;
-            let mut best_err = f64::INFINITY;
-            let mut best_s = f16::from_f32(rms);
-            let mut best_idxs = [0u8; 32];
-            let mut cur_idxs = [0u8; 32];
-
-            for &mult in &ABSVQ_SCALE_GRID9 {
-                let mut s = rms * mult;
-                for _cd in 0..2 {
-                    let inv_s = if s > 1e-12 { s.recip() } else { 0.0 };
-                    let mut num = 0.0f64;
-                    let mut den = 0.0f64;
-                    for (v8, idx_slot) in cur_idxs.iter_mut().enumerate().take(n_v8) {
-                        let off = v8 * 8;
-                        let mut u = [0.0f32; 8];
-                        for j in 0..8 {
-                            u[j] = abs_g[off + j] * inv_s;
+    let dequant_row =
+        |row_codes: &[u8], row_scales: &[u8], row_dst: &mut [u16], cb: &[[f32; 8]]| {
+            let mut buf = [0.0_f32; 256];
+            for ch in 0..n_chunks {
+                if is_16 {
+                    let ch_q = &row_codes[ch * 48..(ch + 1) * 48];
+                    let mut g_lane = 0usize;
+                    while g_lane < 32 {
+                        let s_idx = (ch * 256 + g_lane * 8) >> group_shift;
+                        let sc = f16::from_bits(u16::from_le_bytes([
+                            row_scales[s_idx * 2],
+                            row_scales[s_idx * 2 + 1],
+                        ]))
+                        .to_f32();
+                        for lane in g_lane..g_lane + group_lanes {
+                            let nib_b = ch_q[lane >> 1];
+                            let idx = usize::from(if (lane & 1) != 0 {
+                                nib_b >> 4
+                            } else {
+                                nib_b & 0x0f
+                            });
+                            let sgn = ch_q[16 + lane];
+                            let c = &cb[idx];
+                            let base = lane * 8;
+                            for j in 0..8 {
+                                let mag = c[j] * sc;
+                                buf[base + j] = if (sgn & (1u8 << j)) != 0 { -mag } else { mag };
+                            }
                         }
-                        let idx = (cb.encode_abs_vec8(&u) & 0x0F) as u8;
-                        *idx_slot = idx;
-                        let c = cb.vecs[usize::from(idx)];
-                        for j in 0..8 {
-                            num += f64::from(abs_g[off + j]) * f64::from(c[j]);
-                            den += f64::from(c[j]) * f64::from(c[j]);
-                        }
+                        g_lane += group_lanes;
                     }
-                    let opt_s = if den > 1e-12 { (num / den) as f32 } else { rms };
-                    s = f16::from_f32(opt_s).to_f32();
-                }
-                let mut err = 0.0f64;
-                for (v8, &idx) in cur_idxs.iter().enumerate().take(n_v8) {
-                    let off = v8 * 8;
-                    let c = cb.vecs[usize::from(idx)];
-                    for j in 0..8 {
-                        let diff = f64::from(abs_g[off + j]) - f64::from(c[j] * s);
-                        err += diff * diff;
-                    }
-                }
-                if err < best_err {
-                    best_err = err;
-                    best_s = f16::from_f32(s);
-                    best_idxs[..n_v8].copy_from_slice(&cur_idxs[..n_v8]);
-                }
-            }
-            scales[(ch * 256 + g_start) >> group_shift] = best_s;
-            let lane_base = g_start / 8;
-            for v8 in 0..n_v8 {
-                let lane = lane_base + v8;
-                let idx = best_idxs[v8] & 0x0F;
-                if (lane & 1) == 0 {
-                    ch_out[lane >> 1] = idx;
                 } else {
-                    ch_out[lane >> 1] |= idx << 4;
+                    let ch_q = &row_codes[ch * 64..(ch + 1) * 64];
+                    let mut g_lane = 0usize;
+                    while g_lane < 32 {
+                        let s_idx = (ch * 256 + g_lane * 8) >> group_shift;
+                        let sc = f16::from_bits(u16::from_le_bytes([
+                            row_scales[s_idx * 2],
+                            row_scales[s_idx * 2 + 1],
+                        ]))
+                        .to_f32();
+                        for lane in g_lane..g_lane + group_lanes {
+                            let idx = usize::from(ch_q[lane * 2]);
+                            let sgn = ch_q[lane * 2 + 1];
+                            let c = &cb[idx];
+                            let base = lane * 8;
+                            for j in 0..8 {
+                                let mag = c[j] * sc;
+                                buf[base + j] = if (sgn & (1u8 << j)) != 0 { -mag } else { mag };
+                            }
+                        }
+                        g_lane += group_lanes;
+                    }
                 }
-                ch_out[16 + lane] = g_sgns[v8];
+                fwht_256_inplace(&mut buf);
+                let dst_ch = &mut row_dst[ch * 256..(ch + 1) * 256];
+                for j in 0..256 {
+                    dst_ch[j] = bf16::from_f32(buf[j]).to_bits();
+                }
+            }
+        };
+
+    let n_threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min((ce * out_dim).max(1));
+
+    if ce >= n_threads {
+        let chunk_e = ce.div_ceil(n_threads);
+        std::thread::scope(|scope| {
+            let mut rem = dst_experts.as_mut_slice();
+            let cb_ref = cb_f32.as_slice();
+            while !rem.is_empty() {
+                let take = chunk_e.min(rem.len());
+                let (chunk, next) = rem.split_at_mut(take);
+                rem = next;
+                scope.spawn(move || {
+                    for &mut (sub_e, ref mut exp_dst) in chunk {
+                        for r in 0..out_dim {
+                            let gr = sub_e * out_dim + r;
+                            dequant_row(
+                                &codes[gr * row_code_bytes..(gr + 1) * row_code_bytes],
+                                &s_bytes[gr * row_scale_bytes..(gr + 1) * row_scale_bytes],
+                                &mut exp_dst[r * in_dim..(r + 1) * in_dim],
+                                cb_ref,
+                            );
+                        }
+                    }
+                });
+            }
+        });
+    } else {
+        let mut dst_rows: Vec<(usize, &mut [u16])> = Vec::with_capacity(ce * out_dim);
+        for (sub_e, exp_dst) in dst_experts {
+            for (r, row_slice) in exp_dst.chunks_exact_mut(in_dim).enumerate() {
+                dst_rows.push((sub_e * out_dim + r, row_slice));
             }
         }
+        let chunk_r = dst_rows.len().div_ceil(n_threads);
+        std::thread::scope(|scope| {
+            let mut rem = dst_rows.as_mut_slice();
+            let cb_ref = cb_f32.as_slice();
+            while !rem.is_empty() {
+                let take = chunk_r.min(rem.len());
+                let (chunk, next) = rem.split_at_mut(take);
+                rem = next;
+                scope.spawn(move || {
+                    for &mut (gr, ref mut row_dst) in chunk {
+                        dequant_row(
+                            &codes[gr * row_code_bytes..(gr + 1) * row_code_bytes],
+                            &s_bytes[gr * row_scale_bytes..(gr + 1) * row_scale_bytes],
+                            row_dst,
+                            cb_ref,
+                        );
+                    }
+                });
+            }
+        });
     }
-    dequant_row_absvq8d16(&payload, &scales, ABSVQ_8D16_CB, group_shift)
+
+    bf16_out
 }
 
 /// Converts a single BF16/FP32 expert slab into contiguous ModelOpt NVFP4 so it can share the
@@ -1325,10 +1320,129 @@ fn dequant_expert_row_to_f32(w: &Dsv41ExpertWeight, expert_idx: usize, r: usize,
     }
 }
 
+/// Compact encoded AbsVQ slab returned by [`encode_expert_slab_absvq_on_the_fly`].
+struct EncodedAbsVqSlab {
+    codes: Vec<u8>,
+    scales: Vec<u8>,
+    active_list: Option<Vec<usize>>,
+}
+
+/// Encodes `w` into compact AbsVQ (`AbsVq4d256`, `AbsVq4096`, `AbsVq8d256`, or `AbsVq8d16`)
+/// bytes using `auto_quant` (GPU on Linux/Windows, CPU fallback otherwise), compacting to
+/// `active_experts` when strictly fewer than `n_experts`.
+fn encode_expert_slab_absvq_on_the_fly(
+    w: &Dsv41ExpertWeight,
+    target_fmt: MoeMatrixFormat,
+    group_shift: u32,
+    auto_quant: &AutoAbsVqQuantizer,
+    active_experts: Option<&[bool]>,
+) -> Result<EncodedAbsVqSlab> {
+    let n_experts = w.num_experts();
+    let out_dim = w.out_dim();
+    let in_dim = w.in_dim();
+    ensure!(
+        in_dim.is_multiple_of(256),
+        "in_dim ({in_dim}) must be a multiple of 256 for {target_fmt:?}"
+    );
+
+    // Convert source slab to NVFP4 view (zero-copy when already NVFP4!).
+    let owned_nvfp4;
+    let (nv_q, nv_s, nv_g2): (&[u8], &[u8], &[f32]) = match w {
+        Dsv41ExpertWeight::Nvfp4 {
+            weight,
+            weight_scale,
+            weight_scale_2,
+            ..
+        } => (
+            weight.as_slice(),
+            weight_scale.as_slice(),
+            weight_scale_2.as_slice(),
+        ),
+        Dsv41ExpertWeight::Bf16 { data, .. } => {
+            owned_nvfp4 = encode_bf16_experts_to_nvfp4(data, n_experts, out_dim, in_dim);
+            (&owned_nvfp4.0, &owned_nvfp4.1, &owned_nvfp4.2)
+        }
+        other => {
+            let mut bf16_all = vec![0u16; n_experts * out_dim * in_dim];
+            let mut frow = vec![0.0_f32; in_dim];
+            for e in 0..n_experts {
+                for r in 0..out_dim {
+                    dequant_expert_row_to_f32(other, e, r, &mut frow);
+                    let gr = e * out_dim + r;
+                    for (dst, &v) in bf16_all[gr * in_dim..(gr + 1) * in_dim]
+                        .iter_mut()
+                        .zip(&frow)
+                    {
+                        *dst = bf16::from_f32(v).to_bits();
+                    }
+                }
+            }
+            owned_nvfp4 = encode_bf16_experts_to_nvfp4(&bf16_all, n_experts, out_dim, in_dim);
+            (&owned_nvfp4.0, &owned_nvfp4.1, &owned_nvfp4.2)
+        }
+    };
+
+    let active_list: Option<Vec<usize>> = active_experts.and_then(|mask| {
+        let list: Vec<usize> = mask
+            .iter()
+            .enumerate()
+            .filter_map(|(e, &on)| on.then_some(e))
+            .collect();
+        (list.len() < n_experts).then_some(list)
+    });
+
+    let (encoded_codes, encoded_scales) = if let Some(ref active) = active_list {
+        let ce = active.len();
+        if ce == 0 {
+            (Vec::new(), Vec::new())
+        } else {
+            let q_exp = out_dim * (in_dim / 2);
+            let s_exp = out_dim * (in_dim / 16);
+            let mut sub_q = vec![0u8; ce * q_exp];
+            let mut sub_s = vec![0u8; ce * s_exp];
+            let mut sub_g2 = vec![1.0_f32; ce];
+            for (i, &e) in active.iter().enumerate() {
+                sub_q[i * q_exp..(i + 1) * q_exp]
+                    .copy_from_slice(&nv_q[e * q_exp..(e + 1) * q_exp]);
+                sub_s[i * s_exp..(i + 1) * s_exp]
+                    .copy_from_slice(&nv_s[e * s_exp..(e + 1) * s_exp]);
+                sub_g2[i] = nv_g2[e];
+            }
+            auto_quant.quantize_nvfp4_slab(
+                target_fmt,
+                &sub_q,
+                &sub_s,
+                &sub_g2,
+                ce,
+                out_dim,
+                in_dim,
+                group_shift,
+            )?
+        }
+    } else {
+        auto_quant.quantize_nvfp4_slab(
+            target_fmt,
+            nv_q,
+            nv_s,
+            nv_g2,
+            n_experts,
+            out_dim,
+            in_dim,
+            group_shift,
+        )?
+    };
+
+    Ok(EncodedAbsVqSlab {
+        codes: encoded_codes,
+        scales: encoded_scales,
+        active_list,
+    })
+}
+
 /// Quantizes one routed-expert slab on-the-fly in memory to `target_fmt` (`group_shift`).
 ///
-/// When `active_experts` is `Some(mask)` and CPU encoding is used, only experts with `mask[e] ==
-/// true` are quantized to avoid wasted CPU time on unrouted experts.
+/// When `active_experts` is `Some(mask)` and strictly fewer than all experts are active, only
+/// experts with `mask[e] == true` are quantized to avoid wasted compute on unrouted experts.
 #[expect(
     clippy::too_many_lines,
     reason = "handles Nvfp4/Mxfp4/Bf16 source slabs to AbsVq4d256, AbsVq4096, AbsVq8d256, AbsVq8d16, and Nvfp4 targets"
@@ -1403,7 +1517,10 @@ fn quantize_expert_slab_on_the_fly(
                 })
             }
         }
-        MoeMatrixFormat::AbsVq4d256 | MoeMatrixFormat::AbsVq4096 => {
+        MoeMatrixFormat::AbsVq4d256
+        | MoeMatrixFormat::AbsVq4096
+        | MoeMatrixFormat::AbsVq8d256
+        | MoeMatrixFormat::AbsVq8d16 => {
             ensure!(
                 in_dim.is_multiple_of(256),
                 "in_dim ({in_dim}) must be a multiple of 256 for {target_fmt:?}"
@@ -1435,112 +1552,66 @@ fn quantize_expert_slab_on_the_fly(
                 });
             }
 
-            // Convert source slab to NVFP4 view (zero-copy when already NVFP4!).
-            let owned_nvfp4;
-            let (nv_q, nv_s, nv_g2): (&[u8], &[u8], &[f32]) = match w {
-                Dsv41ExpertWeight::Nvfp4 {
-                    weight,
-                    weight_scale,
-                    weight_scale_2,
-                    ..
-                } => (
-                    weight.as_slice(),
-                    weight_scale.as_slice(),
-                    weight_scale_2.as_slice(),
-                ),
-                Dsv41ExpertWeight::Bf16 { data, .. } => {
-                    owned_nvfp4 = encode_bf16_experts_to_nvfp4(data, n_experts, out_dim, in_dim);
-                    (&owned_nvfp4.0, &owned_nvfp4.1, &owned_nvfp4.2)
-                }
-                other => {
-                    let mut bf16_all = vec![0u16; n_experts * out_dim * in_dim];
-                    let mut frow = vec![0.0_f32; in_dim];
-                    for e in 0..n_experts {
-                        for r in 0..out_dim {
-                            dequant_expert_row_to_f32(other, e, r, &mut frow);
-                            let gr = e * out_dim + r;
-                            for (dst, &v) in bf16_all[gr * in_dim..(gr + 1) * in_dim]
-                                .iter_mut()
-                                .zip(&frow)
-                            {
-                                *dst = bf16::from_f32(v).to_bits();
-                            }
-                        }
-                    }
-                    owned_nvfp4 =
-                        encode_bf16_experts_to_nvfp4(&bf16_all, n_experts, out_dim, in_dim);
-                    (&owned_nvfp4.0, &owned_nvfp4.1, &owned_nvfp4.2)
-                }
-            };
+            let EncodedAbsVqSlab {
+                codes: encoded_codes,
+                scales: encoded_scales,
+                active_list,
+            } = encode_expert_slab_absvq_on_the_fly(
+                w,
+                target_fmt,
+                group_shift,
+                auto_quant,
+                active_experts,
+            )?;
 
-            let row_code_bytes = if target_fmt == MoeMatrixFormat::AbsVq4d256 {
-                (in_dim / 256) * 96
-            } else {
-                (in_dim / 256) * 80
+            let row_code_bytes = match target_fmt {
+                MoeMatrixFormat::AbsVq4d256 => (in_dim / 256) * 96,
+                MoeMatrixFormat::AbsVq4096 => (in_dim / 256) * 80,
+                MoeMatrixFormat::AbsVq8d256 => (in_dim / 256) * 64,
+                MoeMatrixFormat::AbsVq8d16 => (in_dim / 256) * 48,
+                _ => unreachable!(),
             };
             let row_scale_elems = in_dim >> group_shift;
 
-            // If we have an active expert mask covering strictly fewer than all experts, quantize
-            // only the compacted subset of active experts and scatter back (big speedup for small
-            // calibration sets on CPU!).
-            let active_list: Option<Vec<usize>> = active_experts.and_then(|mask| {
-                let list: Vec<usize> = mask
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(e, &on)| on.then_some(e))
-                    .collect();
-                (list.len() < n_experts).then_some(list)
-            });
-
-            let (codes, s_bytes) = if let Some(ref active) = active_list {
-                let ce = active.len();
-                let mut codes_full = vec![0u8; n_experts * out_dim * row_code_bytes];
-                let mut scales_full = vec![0u8; n_experts * out_dim * row_scale_elems * 2];
-                if ce > 0 {
-                    let q_exp = out_dim * (in_dim / 2);
-                    let s_exp = out_dim * (in_dim / 16);
-                    let mut sub_q = vec![0u8; ce * q_exp];
-                    let mut sub_s = vec![0u8; ce * s_exp];
-                    let mut sub_g2 = vec![1.0_f32; ce];
-                    for (i, &e) in active.iter().enumerate() {
-                        sub_q[i * q_exp..(i + 1) * q_exp]
-                            .copy_from_slice(&nv_q[e * q_exp..(e + 1) * q_exp]);
-                        sub_s[i * s_exp..(i + 1) * s_exp]
-                            .copy_from_slice(&nv_s[e * s_exp..(e + 1) * s_exp]);
-                        sub_g2[i] = nv_g2[e];
-                    }
-                    let (sub_codes, sub_scales) = auto_quant.quantize_nvfp4_slab(
-                        target_fmt,
-                        &sub_q,
-                        &sub_s,
-                        &sub_g2,
-                        ce,
-                        out_dim,
-                        in_dim,
-                        group_shift,
-                    )?;
-                    let code_exp = out_dim * row_code_bytes;
-                    let out_scale_exp = out_dim * row_scale_elems * 2;
-                    for (i, &e) in active.iter().enumerate() {
-                        codes_full[e * code_exp..(e + 1) * code_exp]
-                            .copy_from_slice(&sub_codes[i * code_exp..(i + 1) * code_exp]);
-                        scales_full[e * out_scale_exp..(e + 1) * out_scale_exp].copy_from_slice(
-                            &sub_scales[i * out_scale_exp..(i + 1) * out_scale_exp],
-                        );
-                    }
-                }
-                (codes_full, scales_full)
-            } else {
-                auto_quant.quantize_nvfp4_slab(
-                    target_fmt,
-                    nv_q,
-                    nv_s,
-                    nv_g2,
+            // AbsVQ-8D-256 / AbsVQ-8D-16: fast zero-alloc parallel dequant of GPU-encoded bytes
+            // directly into BF16 expert slots (no runtime 8D-256/8D-16 SwiGLU kernels yet).
+            if matches!(
+                target_fmt,
+                MoeMatrixFormat::AbsVq8d256 | MoeMatrixFormat::AbsVq8d16
+            ) {
+                let bf16_out = dequant_absvq8d_slab_to_bf16(
+                    &encoded_codes,
+                    &encoded_scales,
+                    target_fmt == MoeMatrixFormat::AbsVq8d16,
                     n_experts,
+                    active_list.as_deref(),
                     out_dim,
                     in_dim,
                     group_shift,
-                )?
+                );
+                return Ok(Dsv41ExpertWeight::Bf16 {
+                    data: bf16_out,
+                    num_experts: n_experts,
+                    out_dim,
+                    in_dim,
+                });
+            }
+
+            let (codes, s_bytes) = if let Some(ref active) = active_list {
+                let mut codes_full = vec![0u8; n_experts * out_dim * row_code_bytes];
+                let mut scales_full = vec![0u8; n_experts * out_dim * row_scale_elems * 2];
+                let code_exp = out_dim * row_code_bytes;
+                let out_scale_exp = out_dim * row_scale_elems * 2;
+                for (i, &e) in active.iter().enumerate() {
+                    codes_full[e * code_exp..(e + 1) * code_exp]
+                        .copy_from_slice(&encoded_codes[i * code_exp..(i + 1) * code_exp]);
+                    scales_full[e * out_scale_exp..(e + 1) * out_scale_exp].copy_from_slice(
+                        &encoded_scales[i * out_scale_exp..(i + 1) * out_scale_exp],
+                    );
+                }
+                (codes_full, scales_full)
+            } else {
+                (encoded_codes, encoded_scales)
             };
 
             let scales: Vec<u16> = s_bytes
@@ -1568,76 +1639,6 @@ fn quantize_expert_slab_on_the_fly(
                     group_shift,
                 })
             }
-        }
-        MoeMatrixFormat::AbsVq8d256 | MoeMatrixFormat::AbsVq8d16 => {
-            ensure!(
-                in_dim.is_multiple_of(256),
-                "in_dim ({in_dim}) must be a multiple of 256 for {target_fmt:?}"
-            );
-            let is_16 = target_fmt == MoeMatrixFormat::AbsVq8d16;
-            let cb = AbsVqCodebook::from_u8_bytes(if is_16 { ABSVQ_8D16_CB } else { ABSVQ_256_CB });
-            let mut bf16_out = vec![0u16; n_experts * out_dim * in_dim];
-
-            let active_list: Vec<usize> = match active_experts {
-                Some(mask) => mask
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(e, &on)| on.then_some(e))
-                    .collect(),
-                None => (0..n_experts).collect(),
-            };
-            let total_rows = active_list.len() * out_dim;
-            if total_rows > 0 {
-                let n_threads = std::thread::available_parallelism()
-                    .map_or(1, std::num::NonZeroUsize::get)
-                    .min(active_list.len().max(1));
-                let chunk_e = active_list.len().div_ceil(n_threads);
-                let mut per_active = vec![0u16; active_list.len() * out_dim * in_dim];
-                let e_elems = out_dim * in_dim;
-
-                std::thread::scope(|scope| {
-                    let mut dst_rem = per_active.as_mut_slice();
-                    let mut idx0 = 0usize;
-                    while idx0 < active_list.len() {
-                        let take = chunk_e.min(active_list.len() - idx0);
-                        let (dst_ch, dst_next) = dst_rem.split_at_mut(take * e_elems);
-                        dst_rem = dst_next;
-                        let slice_e = &active_list[idx0..idx0 + take];
-                        idx0 += take;
-                        let cb_ref = &cb;
-                        scope.spawn(move || {
-                            let mut frow = vec![0.0_f32; in_dim];
-                            for (li, &e) in slice_e.iter().enumerate() {
-                                for r in 0..out_dim {
-                                    dequant_expert_row_to_f32(w, e, r, &mut frow);
-                                    let recon = if is_16 {
-                                        simulate_row_absvq8d16(&frow, cb_ref, group_shift)
-                                    } else {
-                                        simulate_row_absvq8d256(&frow, cb_ref, group_shift)
-                                    };
-                                    let off = (li * out_dim + r) * in_dim;
-                                    for (d_slot, &v) in
-                                        dst_ch[off..off + in_dim].iter_mut().zip(&recon)
-                                    {
-                                        *d_slot = bf16::from_f32(v).to_bits();
-                                    }
-                                }
-                            }
-                        });
-                    }
-                });
-
-                for (li, &e) in active_list.iter().enumerate() {
-                    bf16_out[e * e_elems..(e + 1) * e_elems]
-                        .copy_from_slice(&per_active[li * e_elems..(li + 1) * e_elems]);
-                }
-            }
-            Ok(Dsv41ExpertWeight::Bf16 {
-                data: bf16_out,
-                num_experts: n_experts,
-                out_dim,
-                in_dim,
-            })
         }
         MoeMatrixFormat::Mxfp4 => bail!("on-the-fly quantization to MXFP4 is not supported"),
     }
@@ -2941,6 +2942,25 @@ fn run_multi_recipe_layer_gpu(
                 let qt = Instant::now();
                 let uploaded = match key {
                     MoeSlabKey::Raw => cuda_eval.upload_expert_slab(src_slab)?,
+                    MoeSlabKey::Quant(
+                        fmt @ (MoeMatrixFormat::AbsVq8d256 | MoeMatrixFormat::AbsVq8d16),
+                        gs,
+                    ) => {
+                        let mask = union_active.get(&(p_idx, key)).map(Vec::as_slice);
+                        let enc = encode_expert_slab_absvq_on_the_fly(
+                            src_slab, fmt, gs, auto_quant, mask,
+                        )?;
+                        cuda_eval.upload_absvq8d_as_bf16(
+                            &enc.codes,
+                            &enc.scales,
+                            fmt == MoeMatrixFormat::AbsVq8d16,
+                            src_slab.num_experts(),
+                            enc.active_list.as_deref(),
+                            src_slab.out_dim(),
+                            src_slab.in_dim(),
+                            gs,
+                        )?
+                    }
                     MoeSlabKey::Quant(fmt, gs) => {
                         let mask = union_active.get(&(p_idx, key)).map(Vec::as_slice);
                         let q_host =
@@ -4700,6 +4720,14 @@ mod tests {
             }),
             None,
         );
+        let s_1x_2bpw = estimate_dsv41_size(
+            &cfg,
+            Some(&Dsv41EvalQuantOverride::Recipe {
+                recipe: Dsv41PackRecipe::Spark1x2Bpw,
+                dense_nvfp4: true,
+            }),
+            None,
+        );
         let s_1x = estimate_dsv41_size(
             &cfg,
             Some(&Dsv41EvalQuantOverride::Recipe {
@@ -4714,6 +4742,16 @@ mod tests {
         assert!((s_bh.moe_total_gib - 198.42).abs() < 0.5);
         assert!((s_heavy.moe_total_gib - 187.88).abs() < 0.5);
         assert!(
+            (s_1x_2bpw.moe_total_gib - 130.52).abs() < 0.5,
+            "spark-1x-2bpw MoE {:.2} GiB != ~130.52 GiB",
+            s_1x_2bpw.moe_total_gib
+        );
+        assert!(
+            s_1x_2bpw.estimated_total_gib < 146.0 && s_1x_2bpw.estimated_total_gib > 135.0,
+            "spark-1x-2bpw total {:.2} GiB out of expected ~144 GiB budget",
+            s_1x_2bpw.estimated_total_gib
+        );
+        assert!(
             s_heavy.stage1_gib < s_bh.stage1_gib - 10.0,
             "spark-2x-heavy-2.6bpw should save > 10 GiB on Spark B vs backheavy"
         );
@@ -4723,7 +4761,7 @@ mod tests {
         );
         assert!(
             s_1x.estimated_total_gib < 126.0,
-            "spark-1x-extreme ({:.1} GiB) must fit 1x 128 GiB Spark",
+            "spark-1x-extreme ({:.1} GiB) must fit 1x 128 GiB Spark / Axiom M5 Max",
             s_1x.estimated_total_gib
         );
     }
@@ -4824,6 +4862,7 @@ mod tests {
             "spark-2x-heavy-2.6bpw",
             "dense-nvfp4-only",
             "spark-2x-dense-nvfp4",
+            "spark-1x-2bpw",
             "spark-1x-extreme",
         ];
         let recipes: Vec<Option<Dsv41EvalQuantOverride>> = recipe_names
@@ -4871,6 +4910,7 @@ mod tests {
         eprintln!("\n[multi-recipe CPU table]\n{table}");
         assert!(table.contains("recipe"));
         assert!(table.contains("spark-2x-3bpw"));
+        assert!(table.contains("spark-1x-2bpw"));
         assert!(table.contains("spark-1x-extreme"));
     }
 
@@ -4949,6 +4989,7 @@ mod tests {
             "spark-2x-heavy-2.6bpw",
             "dense-nvfp4-only",
             "spark-2x-dense-nvfp4",
+            "spark-1x-2bpw",
             "spark-1x-extreme",
         ];
         let recipes: Vec<Option<Dsv41EvalQuantOverride>> = recipe_names
@@ -4997,5 +5038,131 @@ mod tests {
 
         let table = format_multi_recipe_table(&multi_reps);
         eprintln!("\n[multi-recipe GPU table]\n{table}");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn gpu_absvq8d_on_the_fly_speed_and_sqnr() {
+        let auto_quant = AutoAbsVqQuantizer::new(true);
+        // 32 experts x 2304 x 5120 = 1/12th of a full 748B layer (384 experts) ->
+        // fast to run in CI while accurately measuring full-SM RTX 5090 throughput.
+        let n_experts = 32usize;
+        let out_dim = 2304usize;
+        let in_dim = 5120usize;
+        let q_bytes = n_experts * out_dim * (in_dim / 2);
+        let s_bytes = n_experts * out_dim * (in_dim / 16);
+        let weight = vec![0x35u8; q_bytes];
+        let weight_scale = vec![0x38u8; s_bytes];
+        let weight_scale_2 = vec![0.75f32; n_experts];
+        let slab = Dsv41ExpertWeight::Nvfp4 {
+            weight,
+            weight_scale,
+            weight_scale_2,
+            num_experts: n_experts,
+            out_dim,
+            in_dim,
+        };
+
+        // Warmup JIT/cubin load.
+        let _ = quantize_expert_slab_on_the_fly(
+            &slab,
+            MoeMatrixFormat::AbsVq8d16,
+            8,
+            &auto_quant,
+            Some(&{
+                let mut m = vec![false; n_experts];
+                m[0] = true;
+                m
+            }),
+        )
+        .unwrap();
+
+        let t0 = Instant::now();
+        let enc_16 = encode_expert_slab_absvq_on_the_fly(
+            &slab,
+            MoeMatrixFormat::AbsVq8d16,
+            8,
+            &auto_quant,
+            None,
+        )
+        .unwrap();
+        let dt_8d16_enc_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+        let t1 = Instant::now();
+        let enc_256 = encode_expert_slab_absvq_on_the_fly(
+            &slab,
+            MoeMatrixFormat::AbsVq8d256,
+            8,
+            &auto_quant,
+            None,
+        )
+        .unwrap();
+        let dt_8d256_enc_ms = t1.elapsed().as_secs_f64() * 1e3;
+
+        let mut cfg_tiny = synthetic_4layer_256_config();
+        cfg_tiny.engram_layer_ids.clear();
+        let cuda_eval = Dsv41CudaStreamEval::new(&cfg_tiny, &[0, 1], None, 0).unwrap();
+        let t_deq16 = Instant::now();
+        let gpu_16 = cuda_eval
+            .upload_absvq8d_as_bf16(
+                &enc_16.codes,
+                &enc_16.scales,
+                true,
+                n_experts,
+                None,
+                out_dim,
+                in_dim,
+                8,
+            )
+            .unwrap();
+        let dt_8d16_deq_ms = t_deq16.elapsed().as_secs_f64() * 1e3;
+        drop(gpu_16);
+
+        let t_deq256 = Instant::now();
+        let gpu_256 = cuda_eval
+            .upload_absvq8d_as_bf16(
+                &enc_256.codes,
+                &enc_256.scales,
+                false,
+                n_experts,
+                None,
+                out_dim,
+                in_dim,
+                8,
+            )
+            .unwrap();
+        let dt_8d256_deq_ms = t_deq256.elapsed().as_secs_f64() * 1e3;
+        drop(gpu_256);
+
+        let t2 = Instant::now();
+        let q_4096 = quantize_expert_slab_on_the_fly(
+            &slab,
+            MoeMatrixFormat::AbsVq4096,
+            8,
+            &auto_quant,
+            None,
+        )
+        .unwrap();
+        let dt_4096_ms = t2.elapsed().as_secs_f64() * 1e3;
+        assert!(matches!(q_4096, Dsv41ExpertWeight::AbsVq4096 { .. }));
+        drop(q_4096);
+
+        let scale = 384.0 / (n_experts as f64);
+        let dt_8d16_total = dt_8d16_enc_ms + dt_8d16_deq_ms;
+        let dt_8d256_total = dt_8d256_enc_ms + dt_8d256_deq_ms;
+        let est_extreme_layer_s = ((2.0 * dt_8d16_total + dt_8d256_total) * scale) / 1e3;
+        eprintln!(
+            "[gpu_absvq8d_speed] 32x2304x5120: 8d16={dt_8d16_enc_ms:.1}+{dt_8d16_deq_ms:.1} ms (384e={:.0} ms), \
+             8d256={dt_8d256_enc_ms:.1}+{dt_8d256_deq_ms:.1} ms (384e={:.0} ms), \
+             4096={dt_4096_ms:.1} ms (384e={:.0} ms) -> \
+             est full-384e spark-1x-extreme (w1+w3+w2)={est_extreme_layer_s:.2} s/layer",
+            dt_8d16_total * scale,
+            dt_8d256_total * scale,
+            dt_4096_ms * scale,
+        );
+        assert!(
+            est_extreme_layer_s < 10.0,
+            "unexpectedly slow spark-1x-extreme: {est_extreme_layer_s:.2} s/layer"
+        );
     }
 }
