@@ -358,8 +358,8 @@ extern "C" __global__ void dsv41_gather_rows_i32_bf16(
     unsigned int dst_row_offset,
     unsigned int max_src_rows
 ) {
-    unsigned int j = blockIdx.x * blockDim.x + threadIdx.x;
-    unsigned int t = blockIdx.y;
+    unsigned int j = blockIdx.y * blockDim.x + threadIdx.x;
+    unsigned int t = blockIdx.x;
     if (j >= row_dim || t >= n_idx) return;
     int src_row = indices[t];
     if (src_row >= 0 && (unsigned int)src_row < max_src_rows) {
@@ -379,8 +379,8 @@ extern "C" __global__ void dsv41_gather_rows_i32_nvfp4(
     unsigned int dst_row_offset,
     unsigned int max_src_rows
 ) {
-    unsigned int j = blockIdx.x * blockDim.x + threadIdx.x;
-    unsigned int t = blockIdx.y;
+    unsigned int j = blockIdx.y * blockDim.x + threadIdx.x;
+    unsigned int t = blockIdx.x;
     unsigned int half_d = head_dim >> 1u;
     unsigned int n_blk = head_dim >> 4u;
     if (j >= half_d || t >= n_idx) return;
@@ -856,8 +856,8 @@ extern "C" __global__ void dsv41_gather_rows_i32_bf16_devlen(
     unsigned int dst_row_offset,
     const unsigned int* __restrict__ max_src_rows_ptr
 ) {
-    unsigned int j = blockIdx.x * blockDim.x + threadIdx.x;
-    unsigned int t = blockIdx.y;
+    unsigned int j = blockIdx.y * blockDim.x + threadIdx.x;
+    unsigned int t = blockIdx.x;
     if (j >= row_dim || t >= n_idx) return;
     unsigned int max_src_rows = *max_src_rows_ptr;
     int src_row = indices[t];
@@ -878,8 +878,8 @@ extern "C" __global__ void dsv41_gather_rows_i32_nvfp4_devlen(
     unsigned int dst_row_offset,
     const unsigned int* __restrict__ max_src_rows_ptr
 ) {
-    unsigned int j = blockIdx.x * blockDim.x + threadIdx.x;
-    unsigned int t = blockIdx.y;
+    unsigned int j = blockIdx.y * blockDim.x + threadIdx.x;
+    unsigned int t = blockIdx.x;
     unsigned int half_d = head_dim >> 1u;
     unsigned int n_blk = head_dim >> 4u;
     if (j >= half_d || t >= n_idx) return;
@@ -2695,7 +2695,7 @@ impl Dsv41CudaKernels {
                 stream,
                 &self.glue.gather_rows_i32_bf16,
                 lcfg(
-                    ((row_dim as u32).div_ceil(256), n_idx as u32, 1),
+                    (n_idx as u32, (row_dim as u32).div_ceil(256), 1),
                     (256, 1, 1),
                 ),
             )
@@ -2736,7 +2736,7 @@ impl Dsv41CudaKernels {
                 stream,
                 &self.glue.gather_rows_i32_nvfp4,
                 lcfg(
-                    ((half_d as u32).div_ceil(256), n_idx as u32, 1),
+                    (n_idx as u32, (half_d as u32).div_ceil(256), 1),
                     (256, 1, 1),
                 ),
             )
@@ -3099,7 +3099,7 @@ impl Dsv41CudaKernels {
                 stream,
                 &self.glue.gather_rows_i32_bf16_devlen,
                 lcfg(
-                    ((row_dim as u32).div_ceil(256), n_idx as u32, 1),
+                    (n_idx as u32, (row_dim as u32).div_ceil(256), 1),
                     (256, 1, 1),
                 ),
             )
@@ -3140,7 +3140,7 @@ impl Dsv41CudaKernels {
                 stream,
                 &self.glue.gather_rows_i32_nvfp4_devlen,
                 lcfg(
-                    ((half_d as u32).div_ceil(256), n_idx as u32, 1),
+                    (n_idx as u32, (half_d as u32).div_ceil(256), 1),
                     (256, 1, 1),
                 ),
             )
