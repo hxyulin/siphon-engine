@@ -389,13 +389,13 @@ impl Stage0Executor {
             }
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             Self::Cuda { engine, state } => {
-                let w = engine.weights();
+                let cfg = engine.config();
                 Dsv41Stage0Info {
-                    stage_start: w.stage_start,
-                    stage_end: w.stage_end,
-                    num_hidden_layers: w.config.num_hidden_layers,
-                    hc_mult: w.config.hc_mult,
-                    hidden_size: w.config.hidden_size,
+                    stage_start: engine.stage_start(),
+                    stage_end: engine.stage_end(),
+                    num_hidden_layers: cfg.num_hidden_layers,
+                    hc_mult: cfg.hc_mult,
+                    hidden_size: cfg.hidden_size,
                     seq_len: state.seq_len,
                 }
             }
@@ -475,13 +475,13 @@ impl Dsv41Stage0Server {
         })
     }
 
-    /// Creates a CUDA GPU-backed Stage 0 server (`weights.stage_start == 0`).
+    /// Creates a CUDA GPU-backed Stage 0 server (`engine.stage_start() == 0`).
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     pub fn from_cuda(engine: Arc<Dsv41CudaEngine>) -> Result<Self> {
         ensure!(
-            engine.weights().stage_start == 0,
+            engine.stage_start() == 0,
             "Dsv41Stage0Server requires stage_start == 0 (got {})",
-            engine.weights().stage_start
+            engine.stage_start()
         );
         let state = Box::new(engine.new_state()?);
         Ok(Self {

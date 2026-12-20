@@ -1130,7 +1130,7 @@ dependencies = [
 [[package]]
 name = "laminar-core"
 version = "0.3.0"
-source = "git+https://github.com/hxyulin/laminar.git?rev=f8a0b982a6551270bf7b0288a7881c59fb7915b6#f8a0b982a6551270bf7b0288a7881c59fb7915b6"
+source = "git+https://github.com/hxyulin/laminar.git?rev=477d2851a0eb423f1ff8f9ba00bc994c1e92ec0f#477d2851a0eb423f1ff8f9ba00bc994c1e92ec0f"
 dependencies = [
  "anyhow",
  "serde",
@@ -1140,7 +1140,7 @@ dependencies = [
 [[package]]
 name = "laminar-runtime"
 version = "0.3.0"
-source = "git+https://github.com/hxyulin/laminar.git?rev=f8a0b982a6551270bf7b0288a7881c59fb7915b6#f8a0b982a6551270bf7b0288a7881c59fb7915b6"
+source = "git+https://github.com/hxyulin/laminar.git?rev=477d2851a0eb423f1ff8f9ba00bc994c1e92ec0f#477d2851a0eb423f1ff8f9ba00bc994c1e92ec0f"
 dependencies = [
  "anyhow",
  "ash",
@@ -1990,6 +1990,7 @@ dependencies = [
  "jobserver",
  "laminar-runtime",
  "libloading 0.8.9",
+ "memmap2",
  "safetensors",
  "serde",
  "serde_json",

@@ -372,16 +372,11 @@ pub struct Dfly2Weights {
 }
 
 impl Dfly2Weights {
-    /// Loads a DFly-2 checkpoint directory (`AngelSlim/DS-V4.1-Flash-DFly2-B6`).
-    #[expect(
-        clippy::too_many_lines,
-        reason = "loads mtp_fusion, draft MoE layers, final_norm, hidden_correction, and gated attentive_correction"
-    )]
-    pub fn load_dir(dir: &Path) -> Result<Self> {
+    pub(crate) fn open_streaming_reader(
+        dir: &Path,
+    ) -> Result<(Dfly2Config, SafetensorsShardIndex)> {
         let mut config = Dfly2Config::from_dir(dir)?;
-        let mut reader = SafetensorsShardIndex::open(dir)?;
-
-        // Auto-detect routed expert count from layer 0 keys if present.
+        let reader = SafetensorsShardIndex::open(dir)?;
         let mut max_exp: Option<usize> = None;
         for name in reader.tensors.keys() {
             if let Some(rest) = name.strip_prefix("model.layers.0.ffn.experts.")
@@ -394,17 +389,102 @@ impl Dfly2Weights {
         if let Some(m) = max_exp {
             config.n_routed_experts = m + 1;
         }
+        Ok((config, reader))
+    }
 
-        let mtp_fusion = if let Some(ref mode) = config.mtp_fusion {
-            let p = "model.mtp_fusion";
-            Some(Dfly2MtpFusionWeights {
-                mode: mode.clone(),
-                enorm: reader.load_f32_vec(&format!("{p}.enorm.weight"))?,
-                hnorm: reader.load_f32_vec(&format!("{p}.hnorm.weight"))?,
-                eh_proj: reader.load_linear(&format!("{p}.eh_proj"))?,
-                gate: reader.load_f32_vec(&format!("{p}.gate"))?,
-                mask_gate: if reader.contains(&format!("{p}.mask_gate")) {
-                    Some(reader.load_f32_vec(&format!("{p}.mask_gate"))?)
+    pub(crate) fn load_mtp_fusion_from_reader(
+        config: &Dfly2Config,
+        reader: &mut SafetensorsShardIndex,
+    ) -> Result<Option<Dfly2MtpFusionWeights>> {
+        let Some(ref mode) = config.mtp_fusion else {
+            return Ok(None);
+        };
+        let p = "model.mtp_fusion";
+        Ok(Some(Dfly2MtpFusionWeights {
+            mode: mode.clone(),
+            enorm: reader.load_f32_vec(&format!("{p}.enorm.weight"))?,
+            hnorm: reader.load_f32_vec(&format!("{p}.hnorm.weight"))?,
+            eh_proj: reader.load_linear(&format!("{p}.eh_proj"))?,
+            gate: reader.load_f32_vec(&format!("{p}.gate"))?,
+            mask_gate: if reader.contains(&format!("{p}.mask_gate")) {
+                Some(reader.load_f32_vec(&format!("{p}.mask_gate"))?)
+            } else {
+                None
+            },
+        }))
+    }
+
+    pub(crate) fn load_single_layer_from_reader(
+        config: &Dfly2Config,
+        reader: &mut SafetensorsShardIndex,
+        l: usize,
+    ) -> Result<Dfly2LayerWeights> {
+        let p = format!("model.layers.{l}");
+        Ok(Dfly2LayerWeights {
+            attn_norm: reader.load_f32_vec(&format!("{p}.attn_norm.weight"))?,
+            attn: reader.load_attention_core(&format!("{p}.attn"))?,
+            ffn_norm: reader.load_f32_vec(&format!("{p}.ffn_norm.weight"))?,
+            ffn: reader.load_moe(
+                &format!("{p}.ffn"),
+                config.n_routed_experts,
+                config.hidden_size,
+                config.moe_intermediate_size,
+                None,
+                true,
+            )?,
+            hc_attn: reader.load_hc(&format!("{p}.hc_attn"))?,
+            hc_ffn: reader.load_hc(&format!("{p}.hc_ffn"))?,
+        })
+    }
+
+    pub(crate) fn load_hidden_correction_from_reader(
+        config: &Dfly2Config,
+        reader: &mut SafetensorsShardIndex,
+    ) -> Result<Option<Dfly2HiddenCorrectionWeights>> {
+        if !(config.hidden_correction_intermediate_size.is_some()
+            && reader.contains("model.hidden_correction.gate_proj.weight"))
+        {
+            return Ok(None);
+        }
+        let hp = "model.hidden_correction";
+        let attention = if let Some(ref ac_cfg) = config.attentive_correction {
+            let ap = format!("{hp}.attention");
+            let gated = ac_cfg.block_keys && ac_cfg.block_mode == "gated";
+            Some(Dfly2AttentiveCorrectionWeights {
+                cfg: ac_cfg.clone(),
+                q_in: reader.load_linear(&format!("{ap}.q_in"))?,
+                q_norm: reader.load_f32_vec(&format!("{ap}.q_norm.weight"))?,
+                wq_b: reader.load_linear(&format!("{ap}.wq_b"))?,
+                attn_sink: reader.load_f32_vec(&format!("{ap}.attn_sink"))?,
+                wo_a: reader.load_linear(&format!("{ap}.wo_a"))?,
+                wo_b: reader.load_linear(&format!("{ap}.wo_b"))?,
+                kv_in: if ac_cfg.block_keys {
+                    Some(reader.load_linear(&format!("{ap}.kv_in"))?)
+                } else {
+                    None
+                },
+                kv_norm: if ac_cfg.block_keys {
+                    Some(reader.load_f32_vec(&format!("{ap}.kv_norm.weight"))?)
+                } else {
+                    None
+                },
+                block_sink: if gated {
+                    Some(reader.load_f32_vec(&format!("{ap}.block_sink"))?)
+                } else {
+                    None
+                },
+                block_rel_bias: if gated {
+                    Some(reader.load_f32_vec(&format!("{ap}.block_rel_bias"))?)
+                } else {
+                    None
+                },
+                block_gate: if gated {
+                    Some(reader.load_linear(&format!("{ap}.block_gate"))?)
+                } else {
+                    None
+                },
+                block_gate_bias: if gated {
+                    Some(reader.load_f32_vec(&format!("{ap}.block_gate_bias"))?)
                 } else {
                     None
                 },
@@ -412,89 +492,30 @@ impl Dfly2Weights {
         } else {
             None
         };
+        Ok(Some(Dfly2HiddenCorrectionWeights {
+            hidden_norm: reader.load_f32_vec(&format!("{hp}.hidden_norm.weight"))?,
+            embed_norm: reader.load_f32_vec(&format!("{hp}.embed_norm.weight"))?,
+            gate_proj: reader.load_linear(&format!("{hp}.gate_proj"))?,
+            up_proj: reader.load_linear(&format!("{hp}.up_proj"))?,
+            down_proj: reader.load_linear(&format!("{hp}.down_proj"))?,
+            attention,
+        }))
+    }
 
+    /// Loads a DFly-2 checkpoint directory (`AngelSlim/DS-V4.1-Flash-DFly2-B6`).
+    pub fn load_dir(dir: &Path) -> Result<Self> {
+        let (config, mut reader) = Self::open_streaming_reader(dir)?;
+        let mtp_fusion = Self::load_mtp_fusion_from_reader(&config, &mut reader)?;
         let mut layers = Vec::with_capacity(config.num_draft_layers);
         for l in 0..config.num_draft_layers {
-            let p = format!("model.layers.{l}");
-            layers.push(Dfly2LayerWeights {
-                attn_norm: reader.load_f32_vec(&format!("{p}.attn_norm.weight"))?,
-                attn: reader.load_attention_core(&format!("{p}.attn"))?,
-                ffn_norm: reader.load_f32_vec(&format!("{p}.ffn_norm.weight"))?,
-                ffn: reader.load_moe(
-                    &format!("{p}.ffn"),
-                    config.n_routed_experts,
-                    config.hidden_size,
-                    config.moe_intermediate_size,
-                    None,
-                    true,
-                )?,
-                hc_attn: reader.load_hc(&format!("{p}.hc_attn"))?,
-                hc_ffn: reader.load_hc(&format!("{p}.hc_ffn"))?,
-            });
+            layers.push(Self::load_single_layer_from_reader(
+                &config,
+                &mut reader,
+                l,
+            )?);
         }
-
         let final_norm = reader.load_f32_vec("model.final_norm.weight")?;
-
-        let hidden_correction = if config.hidden_correction_intermediate_size.is_some()
-            && reader.contains("model.hidden_correction.gate_proj.weight")
-        {
-            let hp = "model.hidden_correction";
-            let attention = if let Some(ref ac_cfg) = config.attentive_correction {
-                let ap = format!("{hp}.attention");
-                let gated = ac_cfg.block_keys && ac_cfg.block_mode == "gated";
-                Some(Dfly2AttentiveCorrectionWeights {
-                    cfg: ac_cfg.clone(),
-                    q_in: reader.load_linear(&format!("{ap}.q_in"))?,
-                    q_norm: reader.load_f32_vec(&format!("{ap}.q_norm.weight"))?,
-                    wq_b: reader.load_linear(&format!("{ap}.wq_b"))?,
-                    attn_sink: reader.load_f32_vec(&format!("{ap}.attn_sink"))?,
-                    wo_a: reader.load_linear(&format!("{ap}.wo_a"))?,
-                    wo_b: reader.load_linear(&format!("{ap}.wo_b"))?,
-                    kv_in: if ac_cfg.block_keys {
-                        Some(reader.load_linear(&format!("{ap}.kv_in"))?)
-                    } else {
-                        None
-                    },
-                    kv_norm: if ac_cfg.block_keys {
-                        Some(reader.load_f32_vec(&format!("{ap}.kv_norm.weight"))?)
-                    } else {
-                        None
-                    },
-                    block_sink: if gated {
-                        Some(reader.load_f32_vec(&format!("{ap}.block_sink"))?)
-                    } else {
-                        None
-                    },
-                    block_rel_bias: if gated {
-                        Some(reader.load_f32_vec(&format!("{ap}.block_rel_bias"))?)
-                    } else {
-                        None
-                    },
-                    block_gate: if gated {
-                        Some(reader.load_linear(&format!("{ap}.block_gate"))?)
-                    } else {
-                        None
-                    },
-                    block_gate_bias: if gated {
-                        Some(reader.load_f32_vec(&format!("{ap}.block_gate_bias"))?)
-                    } else {
-                        None
-                    },
-                })
-            } else {
-                None
-            };
-            Some(Dfly2HiddenCorrectionWeights {
-                hidden_norm: reader.load_f32_vec(&format!("{hp}.hidden_norm.weight"))?,
-                embed_norm: reader.load_f32_vec(&format!("{hp}.embed_norm.weight"))?,
-                gate_proj: reader.load_linear(&format!("{hp}.gate_proj"))?,
-                up_proj: reader.load_linear(&format!("{hp}.up_proj"))?,
-                down_proj: reader.load_linear(&format!("{hp}.down_proj"))?,
-                attention,
-            })
-        } else {
-            None
-        };
+        let hidden_correction = Self::load_hidden_correction_from_reader(&config, &mut reader)?;
 
         Ok(Self {
             config,

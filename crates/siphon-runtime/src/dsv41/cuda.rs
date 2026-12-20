@@ -23,7 +23,8 @@
 //!   cache rollback.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
@@ -38,7 +39,10 @@ use siphon_kernels::{
 };
 
 use crate::{
-    absvq::{ABSVQ_4D256_CB, ABSVQ_4096_CB},
+    absvq::{
+        ABSVQ_4D256_CB, ABSVQ_4096_CB, MoeMatrixFormat, dequant_nvfp4_row,
+        quantize_bf16_slices_to_int8_host,
+    },
     dflash2_generic::{
         Dflash2DraftStep, Dflash2VerifyOutcome, verify_dflash2_greedy, verify_dflash2_stochastic,
     },
@@ -46,19 +50,47 @@ use crate::{
         DSparkDraftOutput, Dfly2AttentiveCorrectionConfig, Dfly2Config, Dfly2DraftOutput,
         Dfly2Drafter, Dfly2TargetLayerContext, Dfly2Weights, Dsv41CaptureOpts, Dsv41Config,
         Dsv41Dflash2Bridge, Dsv41Dfly2TargetState, Dsv41EngramTable, Dsv41ExpertWeight,
-        Dsv41LinearWeight, Dsv41ModelWeights, Dsv41ScoringFunc, Dsv41SpecMode, Dsv41SpecStats,
-        Dsv41StageBoundary, Dsv41StageOutput, Dsv41StepOutput,
-        cpu::{precompute_rope_inv_freq, rms_norm_f32, select_candidate_blocks, sigmoid_f32},
+        Dsv41LayerWeights, Dsv41LinearWeight, Dsv41ModelWeights, Dsv41MtpLayerWeights,
+        Dsv41ScoringFunc, Dsv41SpecMode, Dsv41SpecStats, Dsv41StageBoundary, Dsv41StageOutput,
+        Dsv41StepOutput,
+        cpu::{precompute_rope_inv_freq, rms_norm_f32, sigmoid_f32},
         pp_net::Dsv41Stage0Client,
         spec::verify_full_vocab_coupled,
-        weights::{Dsv41HcWeights, Dsv41MoeWeights},
+        weights::{Dsv41HcWeights, Dsv41MoeWeights, SafetensorsShardIndex},
     },
-    engram::NgramHashState,
+    dsv41_pack::Dsv41QuantManifest,
+    engram::{EngramDiskStore, NgramHashState, load_or_build_compressed_token_map},
     gpu::{Gpu, KernelArgs, load_module},
     host_sampling::sample_logits_host,
     nvfp4_host::bf16_bits_to_f32,
     prompt_lookup::{MAX_LOOKUP_DRAFT, PromptLookup},
 };
+
+/// Runtime precision options for [`Dsv41CudaEngine`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Dsv41CudaOptions {
+    /// Store `compress_ratio > 0` compressed KV caches in model-native block-16 NVFP4
+    /// (`288 B/tok` vs `1024 B/tok` at `head_dim = 512`, `3.56x` smaller) and attend directly
+    /// via `laminar_sparse_kv_attn_sink_nvfp4`.
+    ///
+    /// Defaults to `true` for real 512-dim models (`head_dim >= 512`) and `false` for smaller
+    /// synthetic test configs unless explicitly enabled.
+    pub kv_nvfp4: bool,
+    /// Quantize `lm_head` (`head.weight`) to per-row symmetric INT8 at load time and execute
+    /// via `laminar_gemv_int8_rowwise_f32` (`2x` smaller `lm_head` bandwidth).
+    pub int8_lm_head: bool,
+}
+
+impl Dsv41CudaOptions {
+    /// Default options for `cfg` (`kv_nvfp4 = cfg.head_dim >= 512`, `int8_lm_head = false`).
+    #[must_use]
+    pub const fn for_config(cfg: &Dsv41Config) -> Self {
+        Self {
+            kv_nvfp4: cfg.head_dim >= 512,
+            int8_lm_head: false,
+        }
+    }
+}
 
 #[inline]
 const fn lcfg(grid: (u32, u32, u32), block: (u32, u32, u32)) -> LaunchConfig {
@@ -77,11 +109,6 @@ fn f32_slice_to_bf16_bits(src: &[f32]) -> Vec<u16> {
 #[inline]
 fn bf16_bits_slice_to_f32(src: &[u16]) -> Vec<f32> {
     src.iter().map(|&b| bf16_bits_to_f32(b)).collect()
-}
-
-#[inline]
-fn to_i32(v: usize) -> i32 {
-    i32::try_from(v).expect("KV index fits in i32")
 }
 
 // ---------------------------------------------------------------------------
@@ -116,16 +143,269 @@ extern "C" __global__ void dsv41_bf16_to_f32_scale(
     }
 }
 
-extern "C" __global__ void dsv41_add_bf16_to_f32(
-    const unsigned short* __restrict__ a,
+extern "C" __global__ void dsv41_add_f32_bf16_to_f32(
+    const float* __restrict__ a,
     const unsigned short* __restrict__ b,
     float* __restrict__ dst,
     unsigned int n
 ) {
     unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
-        dst[i] = dsv41_bf16_to_f32(a[i]) + dsv41_bf16_to_f32(b[i]);
+        dst[i] = a[i] + dsv41_bf16_to_f32(b[i]);
     }
+}
+
+extern "C" __global__ void dsv41_fill_i32(
+    int* __restrict__ dst,
+    unsigned int n,
+    int val
+) {
+    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        dst[i] = val;
+    }
+}
+
+extern "C" __global__ void dsv41_indexer_causal_mask_f32(
+    float* __restrict__ scores,
+    unsigned int seq_len,
+    unsigned int comp_len_max,
+    unsigned int start_pos,
+    unsigned int ratio
+) {
+    unsigned int j = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned int t = blockIdx.y;
+    if (j >= comp_len_max || t >= seq_len) return;
+    unsigned int comp_len_t = (start_pos + t + 1u) / ratio;
+    if (j >= comp_len_t) {
+        scores[(unsigned long long)t * comp_len_max + j] = __int_as_float(0xff800000);
+    }
+}
+
+extern "C" __global__ void dsv41_block_max_scores_f32(
+    const float* __restrict__ scores,
+    float* __restrict__ block_scores,
+    unsigned int seq_len,
+    unsigned int comp_len_max,
+    unsigned int num_blocks,
+    unsigned int block_size,
+    unsigned int start_pos,
+    unsigned int ratio
+) {
+    unsigned int b = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned int t = blockIdx.y;
+    if (b >= num_blocks || t >= seq_len) return;
+    unsigned int comp_len_t = (start_pos + t + 1u) / ratio;
+    float neg_inf = __int_as_float(0xff800000);
+    if (comp_len_t == 0u || b * block_size >= comp_len_t) {
+        block_scores[(unsigned long long)t * num_blocks + b] = neg_inf;
+        return;
+    }
+    unsigned int last_block = (comp_len_t - 1u) / block_size;
+    if (b == last_block) {
+        block_scores[(unsigned long long)t * num_blocks + b] = 3.4028234e38f;
+        return;
+    }
+    unsigned int j0 = b * block_size;
+    unsigned int j1 = j0 + block_size;
+    if (j1 > comp_len_t) j1 = comp_len_t;
+    const float* row = scores + (unsigned long long)t * comp_len_max;
+    float mx = neg_inf;
+    for (unsigned int j = j0; j < j1; ++j) {
+        float v = row[j];
+        if (v > mx) mx = v;
+    }
+    block_scores[(unsigned long long)t * num_blocks + b] = mx;
+}
+
+extern "C" __global__ void dsv41_mark_selected_blocks_u8(
+    const int* __restrict__ topk_blocks,
+    unsigned char* __restrict__ block_mask,
+    unsigned int seq_len,
+    unsigned int topk_n,
+    unsigned int num_blocks
+) {
+    unsigned int k = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned int t = blockIdx.y;
+    if (k >= topk_n || t >= seq_len) return;
+    int b = topk_blocks[(unsigned long long)t * topk_n + k];
+    if (b >= 0 && (unsigned int)b < num_blocks) {
+        block_mask[(unsigned long long)t * num_blocks + (unsigned int)b] = 1u;
+    }
+}
+
+extern "C" __global__ void dsv41_apply_block_mask_f32(
+    float* __restrict__ scores,
+    const unsigned char* __restrict__ block_mask,
+    unsigned int seq_len,
+    unsigned int comp_len_max,
+    unsigned int block_size,
+    unsigned int num_blocks
+) {
+    unsigned int j = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned int t = blockIdx.y;
+    if (j >= comp_len_max || t >= seq_len) return;
+    unsigned int b = j / block_size;
+    if (b >= num_blocks || block_mask[(unsigned long long)t * num_blocks + b] == 0u) {
+        scores[(unsigned long long)t * comp_len_max + j] = __int_as_float(0xff800000);
+    }
+}
+
+extern "C" __global__ void dsv41_gather_rows_i32_bf16(
+    const unsigned short* __restrict__ src,
+    const int* __restrict__ indices,
+    unsigned short* __restrict__ dst,
+    unsigned int n_idx,
+    unsigned int row_dim,
+    unsigned int dst_row_offset,
+    unsigned int max_src_rows
+) {
+    unsigned int j = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned int t = blockIdx.y;
+    if (j >= row_dim || t >= n_idx) return;
+    int src_row = indices[t];
+    if (src_row >= 0 && (unsigned int)src_row < max_src_rows) {
+        dst[(unsigned long long)(dst_row_offset + t) * row_dim + j] =
+            src[(unsigned long long)(unsigned int)src_row * row_dim + j];
+    }
+}
+
+extern "C" __global__ void dsv41_gather_rows_i32_nvfp4(
+    const unsigned char* __restrict__ src_q,
+    const unsigned char* __restrict__ src_s,
+    const int* __restrict__ indices,
+    unsigned char* __restrict__ dst_q,
+    unsigned char* __restrict__ dst_s,
+    unsigned int n_idx,
+    unsigned int head_dim,
+    unsigned int dst_row_offset,
+    unsigned int max_src_rows
+) {
+    unsigned int j = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned int t = blockIdx.y;
+    unsigned int half_d = head_dim >> 1u;
+    unsigned int n_blk = head_dim >> 4u;
+    if (j >= half_d || t >= n_idx) return;
+    int src_row = indices[t];
+    if (src_row >= 0 && (unsigned int)src_row < max_src_rows) {
+        unsigned long long s_off = (unsigned long long)(unsigned int)src_row;
+        unsigned long long d_off = (unsigned long long)(dst_row_offset + t);
+        dst_q[d_off * half_d + j] = src_q[s_off * half_d + j];
+        if (j < n_blk) {
+            dst_s[d_off * n_blk + j] = src_s[s_off * n_blk + j];
+        }
+    }
+}
+
+__device__ __forceinline__ float dsv41_fp8_e4m3_to_f32(unsigned char b) {
+    unsigned int sign = (b >> 7u) & 1u;
+    unsigned int exp = (b >> 3u) & 0xFu;
+    unsigned int mant = b & 7u;
+    float val;
+    if (exp == 0u) {
+        val = ldexpf((float)mant, -9);
+    } else if (exp == 15u && mant == 7u) {
+        val = 0.0f;
+    } else {
+        val = ldexpf(1.0f + (float)mant * 0.125f, (int)exp - 7);
+    }
+    return sign ? -val : val;
+}
+
+__device__ __forceinline__ float dsv41_e2m1_to_f32(unsigned int nib) {
+    const float lut[16] = {
+        0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+        -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+    };
+    return lut[nib & 0xFu];
+}
+
+extern "C" __global__ void dsv41_gather_dequant_nvfp4_i32_bf16(
+    const unsigned char* __restrict__ src_q,
+    const unsigned char* __restrict__ src_s,
+    const int* __restrict__ indices,
+    unsigned short* __restrict__ dst_bf16,
+    unsigned int n_idx,
+    unsigned int head_dim,
+    unsigned int dst_row_offset,
+    unsigned int max_src_rows
+) {
+    unsigned int j = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned int t = blockIdx.y;
+    if (j >= head_dim || t >= n_idx) return;
+    int src_row = indices[t];
+    if (src_row < 0 || (unsigned int)src_row >= max_src_rows) return;
+    unsigned long long s_off = (unsigned long long)(unsigned int)src_row;
+    unsigned int half_d = head_dim >> 1u;
+    unsigned int n_blk = head_dim >> 4u;
+    unsigned char qb = src_q[s_off * half_d + (j >> 1u)];
+    unsigned int nib = (j & 1u) ? ((qb >> 4u) & 0xFu) : (qb & 0xFu);
+    float sc = dsv41_fp8_e4m3_to_f32(src_s[s_off * n_blk + (j >> 4u)]);
+    dst_bf16[(unsigned long long)(dst_row_offset + t) * head_dim + j] =
+        dsv41_f32_to_bf16(dsv41_e2m1_to_f32(nib) * sc);
+}
+
+extern "C" __global__ void dsv41_build_swa_plus_topk_idxs_i32(
+    const int* __restrict__ topk_i32,
+    int* __restrict__ out_idxs,
+    unsigned int seq_len,
+    unsigned int start_pos,
+    unsigned int win,
+    unsigned int win_valid_max,
+    unsigned int n_comp_slots,
+    unsigned int comp_len
+) {
+    unsigned int max_k = win_valid_max + n_comp_slots;
+    unsigned int j = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned int t = blockIdx.y;
+    if (j >= max_k || t >= seq_len) return;
+    unsigned int valid_t = start_pos + t + 1u;
+    if (valid_t > win) valid_t = win;
+    int val = -1;
+    if (j < win_valid_max) {
+        if (j < valid_t) val = (int)j;
+    } else {
+        unsigned int k = j - win_valid_max;
+        int idx = topk_i32[(unsigned long long)t * n_comp_slots + k];
+        if (idx >= 0 && (unsigned int)idx < comp_len) {
+            val = (int)(win_valid_max + t * n_comp_slots + k);
+        }
+    }
+    out_idxs[(unsigned long long)t * max_k + j] = val;
+}
+
+extern "C" __global__ void dsv41_build_dfly2_kv_idxs_i32(
+    const int* __restrict__ topk_i32,
+    int* __restrict__ out_idxs,
+    unsigned int n_rows,
+    unsigned int win_len,
+    unsigned int n_comp_slots,
+    unsigned int comp_len,
+    unsigned int extra_base_valid,
+    unsigned int extra_total,
+    unsigned int causal_extra
+) {
+    unsigned int max_k = win_len + n_comp_slots + extra_total;
+    unsigned int j = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned int r = blockIdx.y;
+    if (j >= max_k || r >= n_rows) return;
+    int val = -1;
+    if (j < win_len) {
+        val = (int)j;
+    } else if (j < win_len + n_comp_slots) {
+        unsigned int k = j - win_len;
+        int idx = topk_i32[k];
+        if (idx >= 0 && (unsigned int)idx < comp_len) {
+            val = (int)j;
+        }
+    } else {
+        unsigned int e = j - (win_len + n_comp_slots);
+        unsigned int valid_e = extra_base_valid + (causal_extra ? r : 0u);
+        if (e < valid_e) {
+            val = (int)j;
+        }
+    }
+    out_idxs[(unsigned long long)r * max_k + j] = val;
 }
 
 extern "C" __global__ void dsv41_init_pre_mix_f32(
@@ -254,22 +534,6 @@ extern "C" __global__ void dsv41_copy_swa_ring_ordered_bf16(
     unsigned int slot = (seq_len <= win_size) ? t : (((seq_len % win_size) + t) % win_size);
     dst[(unsigned long long)t * head_dim + j] =
         ring[(unsigned long long)slot * head_dim + j];
-}
-
-extern "C" __global__ void dsv41_gather_rows_bf16(
-    const unsigned short* __restrict__ src,
-    const unsigned int* __restrict__ indices,
-    unsigned short* __restrict__ dst,
-    unsigned int n_idx,
-    unsigned int row_dim,
-    unsigned int dst_row_offset
-) {
-    unsigned int j = blockIdx.x * blockDim.x + threadIdx.x;
-    unsigned int t = blockIdx.y;
-    if (j >= row_dim || t >= n_idx) return;
-    unsigned int src_row = indices[t];
-    dst[(unsigned long long)(dst_row_offset + t) * row_dim + j] =
-        src[(unsigned long long)src_row * row_dim + j];
 }
 
 extern "C" __global__ void dsv41_fill_dense_kv_idxs(
@@ -428,7 +692,17 @@ extern "C" __global__ void dsv41_dfly2_gated_block_attn_bf16(
 
 struct Dsv41CudaGlueKernels {
     bf16_to_f32_scale: CudaFunction,
-    add_bf16_to_f32: CudaFunction,
+    add_f32_bf16_to_f32: CudaFunction,
+    fill_i32: CudaFunction,
+    indexer_causal_mask_f32: CudaFunction,
+    block_max_scores_f32: CudaFunction,
+    mark_selected_blocks_u8: CudaFunction,
+    apply_block_mask_f32: CudaFunction,
+    gather_rows_i32_bf16: CudaFunction,
+    gather_rows_i32_nvfp4: CudaFunction,
+    gather_dequant_nvfp4_i32_bf16: CudaFunction,
+    build_swa_plus_topk_idxs_i32: CudaFunction,
+    build_dfly2_kv_idxs_i32: CudaFunction,
     init_pre_mix_f32: CudaFunction,
     embed_gather_expand_bf16: CudaFunction,
     expand_hc_bf16: CudaFunction,
@@ -437,7 +711,6 @@ struct Dsv41CudaGlueKernels {
     unpack_grouped_bf16: CudaFunction,
     write_swa_ring_bf16: CudaFunction,
     copy_swa_ring_ordered_bf16: CudaFunction,
-    gather_rows_bf16: CudaFunction,
     fill_dense_kv_idxs: CudaFunction,
     dspark_confidence_dot: CudaFunction,
     dfly2_mtp_fusion_bf16: CudaFunction,
@@ -460,7 +733,17 @@ impl Dsv41CudaGlueKernels {
         };
         Ok(Self {
             bf16_to_f32_scale: req("dsv41_bf16_to_f32_scale")?,
-            add_bf16_to_f32: req("dsv41_add_bf16_to_f32")?,
+            add_f32_bf16_to_f32: req("dsv41_add_f32_bf16_to_f32")?,
+            fill_i32: req("dsv41_fill_i32")?,
+            indexer_causal_mask_f32: req("dsv41_indexer_causal_mask_f32")?,
+            block_max_scores_f32: req("dsv41_block_max_scores_f32")?,
+            mark_selected_blocks_u8: req("dsv41_mark_selected_blocks_u8")?,
+            apply_block_mask_f32: req("dsv41_apply_block_mask_f32")?,
+            gather_rows_i32_bf16: req("dsv41_gather_rows_i32_bf16")?,
+            gather_rows_i32_nvfp4: req("dsv41_gather_rows_i32_nvfp4")?,
+            gather_dequant_nvfp4_i32_bf16: req("dsv41_gather_dequant_nvfp4_i32_bf16")?,
+            build_swa_plus_topk_idxs_i32: req("dsv41_build_swa_plus_topk_idxs_i32")?,
+            build_dfly2_kv_idxs_i32: req("dsv41_build_dfly2_kv_idxs_i32")?,
             init_pre_mix_f32: req("dsv41_init_pre_mix_f32")?,
             embed_gather_expand_bf16: req("dsv41_embed_gather_expand_bf16")?,
             expand_hc_bf16: req("dsv41_expand_hc_bf16")?,
@@ -469,7 +752,6 @@ impl Dsv41CudaGlueKernels {
             unpack_grouped_bf16: req("dsv41_unpack_grouped_bf16")?,
             write_swa_ring_bf16: req("dsv41_write_swa_ring_bf16")?,
             copy_swa_ring_ordered_bf16: req("dsv41_copy_swa_ring_ordered_bf16")?,
-            gather_rows_bf16: req("dsv41_gather_rows_bf16")?,
             fill_dense_kv_idxs: req("dsv41_fill_dense_kv_idxs")?,
             dspark_confidence_dot: req("dsv41_dspark_confidence_dot")?,
             dfly2_mtp_fusion_bf16: req("dsv41_dfly2_mtp_fusion_bf16")?,
@@ -483,33 +765,77 @@ impl Dsv41CudaGlueKernels {
 // 2. Canonical Laminar CUDA Kernel Bindings
 // ---------------------------------------------------------------------------
 
+/// Pre-allocated GPU scratch buffers for unique-expert CSR grouping + hoisted FWHT (`M > 1`).
+struct GpuMoeCsrScratch {
+    unique_expert_ids: CudaSlice<u32>,
+    csr_offsets: CudaSlice<u32>,
+    sorted_tok_slot: CudaSlice<u32>,
+    num_unique_out: CudaSlice<u32>,
+    x_rot_bf16: CudaSlice<u16>,
+    eh_rot_bf16: CudaSlice<u16>,
+}
+
+impl GpuMoeCsrScratch {
+    fn new(
+        stream: &Arc<CudaStream>,
+        cap_seq: usize,
+        max_topk: usize,
+        d: usize,
+        inter: usize,
+    ) -> Result<Self> {
+        let cap_slots = (cap_seq * max_topk).max(1);
+        Ok(Self {
+            unique_expert_ids: stream.alloc_zeros::<u32>(cap_slots)?,
+            csr_offsets: stream.alloc_zeros::<u32>(cap_slots + 1)?,
+            sorted_tok_slot: stream.alloc_zeros::<u32>(cap_slots)?,
+            num_unique_out: stream.alloc_zeros::<u32>(1)?,
+            x_rot_bf16: stream.alloc_zeros::<u16>((cap_seq * d).max(1))?,
+            eh_rot_bf16: stream.alloc_zeros::<u16>((cap_slots * inter).max(1))?,
+        })
+    }
+}
+
 /// Loaded canonical Laminar `laminar_*` CUDA functions for DeepSeek-V4.1-Flash.
 pub struct Dsv41CudaKernels {
     pub rmsnorm_bf16: CudaFunction,
     pub gemm_bf16: CudaFunction,
     pub gemm_bf16_small_n: CudaFunction,
     pub gemm_fp8_b32_ue8m0_bf16: CudaFunction,
+    pub gemv_int8_rowwise_f32: CudaFunction,
     pub add_inplace_bf16: CudaFunction,
     pub swiglu_bf16: CudaFunction,
     pub argmax_f32: CudaFunction,
+    pub topk_f32_i32: CudaFunction,
+    pub quant_pack_nvfp4_b16_bf16: CudaFunction,
     pub mhc_sinkhorn_f32: CudaFunction,
     pub mhc_pre_bf16: CudaFunction,
     pub mhc_post_bf16: CudaFunction,
     pub gated_stream_inject_bf16: CudaFunction,
     pub rope_interleaved_partial_bf16: CudaFunction,
     pub sparse_kv_attn_sink_bf16: CudaFunction,
+    pub sparse_kv_attn_sink_nvfp4: CudaFunction,
     pub indexer_score_bf16: CudaFunction,
     pub moe_router_group_topk: CudaFunction,
+    pub moe_csr_group_u32: Option<CudaFunction>,
     pub clipped_swiglu_bf16: CudaFunction,
     pub fwht256_bf16_to_f32: Option<CudaFunction>,
+    pub fwht256_bf16: Option<CudaFunction>,
     pub moe_absvq4d256_gate_up_swiglu: Option<CudaFunction>,
     pub moe_absvq4d256_w2_combine: Option<CudaFunction>,
+    pub moe_absvq4d256_gate_up_swiglu_csr: Option<CudaFunction>,
+    pub moe_absvq4d256_w2_combine_csr: Option<CudaFunction>,
     pub moe_absvq4096_gate_up_swiglu: Option<CudaFunction>,
     pub moe_absvq4096_w2_combine: Option<CudaFunction>,
+    pub moe_absvq4096_gate_up_swiglu_csr: Option<CudaFunction>,
+    pub moe_absvq4096_w2_combine_csr: Option<CudaFunction>,
     pub moe_mxfp4_gate_up_swiglu: Option<CudaFunction>,
     pub moe_mxfp4_w2_combine: Option<CudaFunction>,
+    pub moe_mxfp4_gate_up_swiglu_csr: Option<CudaFunction>,
+    pub moe_mxfp4_w2_combine_csr: Option<CudaFunction>,
     pub moe_nvfp4_pe_gate_up_swiglu: Option<CudaFunction>,
     pub moe_nvfp4_pe_w2_combine: Option<CudaFunction>,
+    pub moe_nvfp4_pe_gate_up_swiglu_csr: Option<CudaFunction>,
+    pub moe_nvfp4_pe_w2_combine_csr: Option<CudaFunction>,
     pub moe_bf16_gate_up_swiglu: Option<CudaFunction>,
     pub moe_bf16_down_combine: Option<CudaFunction>,
     glue: Dsv41CudaGlueKernels,
@@ -560,29 +886,41 @@ impl Dsv41CudaKernels {
             gemm_bf16: req("laminar_gemm_bf16")?,
             gemm_bf16_small_n: req("laminar_gemm_bf16_small_n")?,
             gemm_fp8_b32_ue8m0_bf16: req("laminar_gemm_fp8_b32_ue8m0_bf16")?,
+            gemv_int8_rowwise_f32: req("laminar_gemv_int8_rowwise_f32")?,
             add_inplace_bf16: req("laminar_add_inplace_bf16")?,
             swiglu_bf16: req("laminar_swiglu_bf16")?,
             argmax_f32: req("laminar_argmax_f32")?,
+            topk_f32_i32: req("laminar_topk_f32_i32")?,
+            quant_pack_nvfp4_b16_bf16: req("laminar_quant_pack_nvfp4_b16_bf16")?,
             mhc_sinkhorn_f32: req("laminar_mhc_sinkhorn_f32")?,
             mhc_pre_bf16: req("laminar_mhc_pre_bf16")?,
             mhc_post_bf16: req("laminar_mhc_post_bf16")?,
             gated_stream_inject_bf16: req("laminar_gated_stream_inject_bf16")?,
             rope_interleaved_partial_bf16: req("laminar_rope_interleaved_partial_bf16")?,
             sparse_kv_attn_sink_bf16: req("laminar_sparse_kv_attn_sink_bf16")?,
+            sparse_kv_attn_sink_nvfp4: req("laminar_sparse_kv_attn_sink_nvfp4")?,
             indexer_score_bf16: req("laminar_indexer_score_bf16")?,
             moe_router_group_topk: req("laminar_moe_router_group_topk")?,
+            moe_csr_group_u32: opt("laminar_moe_csr_group_u32")?,
             clipped_swiglu_bf16: req("laminar_clipped_swiglu_bf16")?,
             fwht256_bf16_to_f32: opt("laminar_fwht256_bf16_to_f32")?,
+            fwht256_bf16: opt("laminar_fwht256_bf16")?,
             moe_absvq4d256_gate_up_swiglu: opt("laminar_moe_absvq4d256_gate_up_swiglu")?,
             moe_absvq4d256_w2_combine: opt("laminar_moe_absvq4d256_w2_combine")?,
-            moe_absvq4096_gate_up_swiglu: module
-                .load_function("laminar_moe_absvq4096_gate_up_swiglu")
-                .ok(),
+            moe_absvq4d256_gate_up_swiglu_csr: opt("laminar_moe_absvq4d256_gate_up_swiglu_csr")?,
+            moe_absvq4d256_w2_combine_csr: opt("laminar_moe_absvq4d256_w2_combine_csr")?,
+            moe_absvq4096_gate_up_swiglu: opt("laminar_moe_absvq4096_gate_up_swiglu")?,
             moe_absvq4096_w2_combine: opt("laminar_moe_absvq4096_w2_combine")?,
+            moe_absvq4096_gate_up_swiglu_csr: opt("laminar_moe_absvq4096_gate_up_swiglu_csr")?,
+            moe_absvq4096_w2_combine_csr: opt("laminar_moe_absvq4096_w2_combine_csr")?,
             moe_mxfp4_gate_up_swiglu: opt("laminar_moe_mxfp4_gate_up_swiglu")?,
             moe_mxfp4_w2_combine: opt("laminar_moe_mxfp4_w2_combine")?,
+            moe_mxfp4_gate_up_swiglu_csr: opt("laminar_moe_mxfp4_gate_up_swiglu_csr")?,
+            moe_mxfp4_w2_combine_csr: opt("laminar_moe_mxfp4_w2_combine_csr")?,
             moe_nvfp4_pe_gate_up_swiglu: opt("laminar_moe_nvfp4_pe_gate_up_swiglu")?,
             moe_nvfp4_pe_w2_combine: opt("laminar_moe_nvfp4_pe_w2_combine")?,
+            moe_nvfp4_pe_gate_up_swiglu_csr: opt("laminar_moe_nvfp4_pe_gate_up_swiglu_csr")?,
+            moe_nvfp4_pe_w2_combine_csr: opt("laminar_moe_nvfp4_pe_w2_combine_csr")?,
             moe_bf16_gate_up_swiglu: opt("laminar_moe_bf16_gate_up_swiglu")?,
             moe_bf16_down_combine: opt("laminar_moe_bf16_down_combine")?,
             glue,
@@ -605,8 +943,36 @@ impl Dsv41CudaKernels {
                 self.moe_absvq4d256_gate_up_swiglu.is_some()
                     && self.moe_absvq4d256_w2_combine.is_some()
             }
-            Dsv41ExpertWeight::AbsVq4096 { .. } => self.moe_absvq4096_w2_combine.is_some(),
+            Dsv41ExpertWeight::AbsVq4096 { .. } => {
+                self.moe_absvq4096_gate_up_swiglu.is_some()
+                    && self.moe_absvq4096_w2_combine.is_some()
+            }
         }
+    }
+
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "mirrors the 4 orthogonal MoE expert weight families"
+    )]
+    const fn supports_moe_families(
+        &self,
+        has_bf16: bool,
+        has_absvq: bool,
+        has_mxfp4: bool,
+        has_nvfp4_pe: bool,
+    ) -> bool {
+        (!has_bf16
+            || (self.moe_bf16_gate_up_swiglu.is_some() && self.moe_bf16_down_combine.is_some()))
+            && (!has_absvq
+                || (self.moe_absvq4d256_gate_up_swiglu.is_some()
+                    && self.moe_absvq4d256_w2_combine.is_some()
+                    && self.moe_absvq4096_gate_up_swiglu.is_some()
+                    && self.moe_absvq4096_w2_combine.is_some()))
+            && (!has_mxfp4
+                || (self.moe_mxfp4_gate_up_swiglu.is_some() && self.moe_mxfp4_w2_combine.is_some()))
+            && (!has_nvfp4_pe
+                || (self.moe_nvfp4_pe_gate_up_swiglu.is_some()
+                    && self.moe_nvfp4_pe_w2_combine.is_some()))
     }
 
     #[expect(clippy::too_many_arguments, reason = "kernel ABI parameters")]
@@ -777,6 +1143,190 @@ impl Dsv41CudaKernels {
                 lcfg((rows as u32, 1, 1), (256, 1, 1)),
             )
         }
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "kernel ABI parameters")]
+    fn launch_topk_f32_i32(
+        &self,
+        stream: &CudaStream,
+        scores_ptr: u64,
+        topk_out_ptr: u64,
+        n_rows: usize,
+        len: usize,
+        score_stride: usize,
+        top_k: usize,
+        index_offset: i32,
+    ) -> Result<()> {
+        if n_rows == 0 || top_k == 0 {
+            return Ok(());
+        }
+        let mut a = KernelArgs::default();
+        a.arg(scores_ptr)
+            .arg(topk_out_ptr)
+            .arg(n_rows as u32)
+            .arg(len as u32)
+            .arg(score_stride as u32)
+            .arg(top_k as u32)
+            .arg(index_offset);
+        // SAFETY: exact ABI match for `laminar_topk_f32_i32`.
+        unsafe {
+            a.launch(
+                stream,
+                &self.topk_f32_i32,
+                lcfg((n_rows as u32, 1, 1), (256, 1, 1)),
+            )
+        }
+    }
+
+    fn launch_quant_pack_nvfp4_b16_bf16(
+        &self,
+        stream: &CudaStream,
+        src_bf16_ptr: u64,
+        dst_nibbles_ptr: u64,
+        dst_scales_ptr: u64,
+        n_rows: usize,
+        dim: usize,
+    ) -> Result<()> {
+        if n_rows == 0 {
+            return Ok(());
+        }
+        let mut a = KernelArgs::default();
+        a.arg(src_bf16_ptr)
+            .arg(dst_nibbles_ptr)
+            .arg(dst_scales_ptr)
+            .arg(n_rows as u32)
+            .arg(dim as u32);
+        // SAFETY: exact ABI match for `laminar_quant_pack_nvfp4_b16_bf16`.
+        unsafe {
+            a.launch(
+                stream,
+                &self.quant_pack_nvfp4_b16_bf16,
+                lcfg((n_rows as u32, 1, 1), (64, 1, 1)),
+            )
+        }
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "kernel ABI parameters")]
+    fn launch_gemv_int8_rowwise_f32(
+        &self,
+        stream: &CudaStream,
+        x_ptr: u64,
+        w_q_ptr: u64,
+        w_scale_ptr: u64,
+        y_f32_ptr: u64,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<()> {
+        let mut a = KernelArgs::default();
+        a.arg(x_ptr)
+            .arg(w_q_ptr)
+            .arg(w_scale_ptr)
+            .arg(y_f32_ptr)
+            .arg(m as u32)
+            .arg(n as u32)
+            .arg(k as u32)
+            .arg(1.0f32)
+            .arg(0.0f32);
+        // SAFETY: exact ABI match for `laminar_gemv_int8_rowwise_f32`.
+        unsafe {
+            a.launch(
+                stream,
+                &self.gemv_int8_rowwise_f32,
+                lcfg(
+                    ((n as u32).div_ceil(4), (m as u32).div_ceil(4), 1),
+                    (128, 1, 1),
+                ),
+            )
+        }
+    }
+
+    /// Launches `lm_head` producing FP32 logits directly in `logits_f32_ptr` (using
+    /// `laminar_gemv_int8_rowwise_f32` for INT8 heads or BF16/FP8 GEMM + BF16->F32 cast).
+    fn launch_head_to_f32(
+        &self,
+        stream: &CudaStream,
+        head: &GpuHeadWeight,
+        x_ptr: u64,
+        scratch_bf16_ptr: u64,
+        logits_f32_ptr: u64,
+        m: usize,
+    ) -> Result<()> {
+        match head {
+            GpuHeadWeight::Int8Rowwise {
+                weight,
+                scale,
+                out_dim,
+                in_dim,
+            } => self.launch_gemv_int8_rowwise_f32(
+                stream,
+                x_ptr,
+                weight.device_ptr(stream).0,
+                scale.device_ptr(stream).0,
+                logits_f32_ptr,
+                m,
+                *out_dim,
+                *in_dim,
+            ),
+            GpuHeadWeight::Linear(lin) => {
+                self.launch_linear(stream, lin, x_ptr, scratch_bf16_ptr, m)?;
+                self.launch_bf16_to_f32_scale(
+                    stream,
+                    scratch_bf16_ptr,
+                    logits_f32_ptr,
+                    m * lin.out_dim(),
+                    1.0,
+                )
+            }
+        }
+    }
+
+    fn launch_fwht256_bf16(
+        &self,
+        stream: &CudaStream,
+        src_ptr: u64,
+        dst_ptr: u64,
+        rows: usize,
+        k: usize,
+    ) -> Result<()> {
+        let func = self
+            .fwht256_bf16
+            .as_ref()
+            .context("missing laminar_fwht256_bf16")?;
+        let mut a = KernelArgs::default();
+        a.arg(src_ptr).arg(dst_ptr).arg(rows as u32).arg(k as u32);
+        // SAFETY: exact ABI match for `laminar_fwht256_bf16`.
+        unsafe {
+            a.launch(
+                stream,
+                func,
+                lcfg(((k / 256) as u32, rows as u32, 1), (32, 1, 1)),
+            )
+        }
+    }
+
+    fn launch_moe_csr_group_u32(
+        &self,
+        stream: &CudaStream,
+        topk_ids_ptr: u64,
+        csr: &GpuMoeCsrScratch,
+        total_slots: usize,
+        num_experts: usize,
+    ) -> Result<()> {
+        let func = self
+            .moe_csr_group_u32
+            .as_ref()
+            .context("missing laminar_moe_csr_group_u32")?;
+        let mut a = KernelArgs::default();
+        a.arg(topk_ids_ptr)
+            .arg(csr.unique_expert_ids.device_ptr(stream).0)
+            .arg(csr.csr_offsets.device_ptr(stream).0)
+            .arg(csr.sorted_tok_slot.device_ptr(stream).0)
+            .arg(csr.num_unique_out.device_ptr(stream).0)
+            .arg(total_slots as u32)
+            .arg(num_experts as u32);
+        // SAFETY: exact ABI match for `laminar_moe_csr_group_u32`.
+        unsafe { a.launch(stream, func, lcfg((1, 1, 1), (256, 1, 1))) }
     }
 
     fn launch_clipped_swiglu(
@@ -1056,6 +1606,46 @@ impl Dsv41CudaKernels {
     }
 
     #[expect(clippy::too_many_arguments, reason = "kernel ABI parameters")]
+    fn launch_sparse_kv_attn_sink_nvfp4(
+        &self,
+        stream: &CudaStream,
+        q_ptr: u64,
+        kv_nibbles_ptr: u64,
+        kv_scales_ptr: u64,
+        topk_idxs_ptr: u64,
+        attn_sink_ptr: u64,
+        out_ptr: u64,
+        n_tokens: usize,
+        n_heads: usize,
+        head_dim: usize,
+        kv_len: usize,
+        max_k: usize,
+        softmax_scale: f32,
+    ) -> Result<()> {
+        let mut a = KernelArgs::default();
+        a.arg(q_ptr)
+            .arg(kv_nibbles_ptr)
+            .arg(kv_scales_ptr)
+            .arg(topk_idxs_ptr)
+            .arg(attn_sink_ptr)
+            .arg(out_ptr)
+            .arg(n_tokens as u32)
+            .arg(n_heads as u32)
+            .arg(head_dim as u32)
+            .arg(kv_len as u32)
+            .arg(max_k as u32)
+            .arg(softmax_scale);
+        // SAFETY: exact ABI match for `laminar_sparse_kv_attn_sink_nvfp4`.
+        unsafe {
+            a.launch(
+                stream,
+                &self.sparse_kv_attn_sink_nvfp4,
+                lcfg((n_heads as u32, n_tokens as u32, 1), (128, 1, 1)),
+            )
+        }
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "kernel ABI parameters")]
     fn launch_moe_router_group_topk(
         &self,
         stream: &CudaStream,
@@ -1124,25 +1714,178 @@ impl Dsv41CudaKernels {
         }
     }
 
-    fn launch_add_bf16_to_f32(
+    fn launch_add_f32_bf16_to_f32(
         &self,
         stream: &CudaStream,
-        a_ptr: u64,
-        b_ptr: u64,
-        dst_ptr: u64,
+        a_f32_ptr: u64,
+        b_bf16_ptr: u64,
+        dst_f32_ptr: u64,
         n: usize,
     ) -> Result<()> {
         if n == 0 {
             return Ok(());
         }
         let mut a = KernelArgs::default();
-        a.arg(a_ptr).arg(b_ptr).arg(dst_ptr).arg(n as u32);
-        // SAFETY: matches `dsv41_add_bf16_to_f32`.
+        a.arg(a_f32_ptr)
+            .arg(b_bf16_ptr)
+            .arg(dst_f32_ptr)
+            .arg(n as u32);
+        // SAFETY: matches `dsv41_add_f32_bf16_to_f32`.
         unsafe {
             a.launch(
                 stream,
-                &self.glue.add_bf16_to_f32,
+                &self.glue.add_f32_bf16_to_f32,
                 lcfg(((n as u32).div_ceil(256), 1, 1), (256, 1, 1)),
+            )
+        }
+    }
+
+    fn launch_fill_i32(&self, stream: &CudaStream, dst_ptr: u64, n: usize, val: i32) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        let mut a = KernelArgs::default();
+        a.arg(dst_ptr).arg(n as u32).arg(val);
+        // SAFETY: matches `dsv41_fill_i32`.
+        unsafe {
+            a.launch(
+                stream,
+                &self.glue.fill_i32,
+                lcfg(((n as u32).div_ceil(256), 1, 1), (256, 1, 1)),
+            )
+        }
+    }
+
+    fn launch_indexer_causal_mask_f32(
+        &self,
+        stream: &CudaStream,
+        scores_ptr: u64,
+        seq_len: usize,
+        comp_len_max: usize,
+        start_pos: usize,
+        ratio: usize,
+    ) -> Result<()> {
+        if seq_len == 0 || comp_len_max == 0 {
+            return Ok(());
+        }
+        let mut a = KernelArgs::default();
+        a.arg(scores_ptr)
+            .arg(seq_len as u32)
+            .arg(comp_len_max as u32)
+            .arg(start_pos as u32)
+            .arg(ratio as u32);
+        // SAFETY: matches `dsv41_indexer_causal_mask_f32`.
+        unsafe {
+            a.launch(
+                stream,
+                &self.glue.indexer_causal_mask_f32,
+                lcfg(
+                    ((comp_len_max as u32).div_ceil(256), seq_len as u32, 1),
+                    (256, 1, 1),
+                ),
+            )
+        }
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "glue kernel ABI")]
+    fn launch_block_max_scores_f32(
+        &self,
+        stream: &CudaStream,
+        scores_ptr: u64,
+        block_scores_ptr: u64,
+        seq_len: usize,
+        comp_len_max: usize,
+        num_blocks: usize,
+        block_size: usize,
+        start_pos: usize,
+        ratio: usize,
+    ) -> Result<()> {
+        if seq_len == 0 || num_blocks == 0 {
+            return Ok(());
+        }
+        let mut a = KernelArgs::default();
+        a.arg(scores_ptr)
+            .arg(block_scores_ptr)
+            .arg(seq_len as u32)
+            .arg(comp_len_max as u32)
+            .arg(num_blocks as u32)
+            .arg(block_size as u32)
+            .arg(start_pos as u32)
+            .arg(ratio as u32);
+        // SAFETY: matches `dsv41_block_max_scores_f32`.
+        unsafe {
+            a.launch(
+                stream,
+                &self.glue.block_max_scores_f32,
+                lcfg(
+                    ((num_blocks as u32).div_ceil(256), seq_len as u32, 1),
+                    (256, 1, 1),
+                ),
+            )
+        }
+    }
+
+    fn launch_mark_selected_blocks_u8(
+        &self,
+        stream: &CudaStream,
+        topk_blocks_ptr: u64,
+        block_mask_ptr: u64,
+        seq_len: usize,
+        topk_n: usize,
+        num_blocks: usize,
+    ) -> Result<()> {
+        if seq_len == 0 || topk_n == 0 || num_blocks == 0 {
+            return Ok(());
+        }
+        let mut a = KernelArgs::default();
+        a.arg(topk_blocks_ptr)
+            .arg(block_mask_ptr)
+            .arg(seq_len as u32)
+            .arg(topk_n as u32)
+            .arg(num_blocks as u32);
+        // SAFETY: matches `dsv41_mark_selected_blocks_u8`.
+        unsafe {
+            a.launch(
+                stream,
+                &self.glue.mark_selected_blocks_u8,
+                lcfg(
+                    ((topk_n as u32).div_ceil(256), seq_len as u32, 1),
+                    (256, 1, 1),
+                ),
+            )
+        }
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "glue kernel ABI")]
+    fn launch_apply_block_mask_f32(
+        &self,
+        stream: &CudaStream,
+        scores_ptr: u64,
+        block_mask_ptr: u64,
+        seq_len: usize,
+        comp_len_max: usize,
+        block_size: usize,
+        num_blocks: usize,
+    ) -> Result<()> {
+        if seq_len == 0 || comp_len_max == 0 {
+            return Ok(());
+        }
+        let mut a = KernelArgs::default();
+        a.arg(scores_ptr)
+            .arg(block_mask_ptr)
+            .arg(seq_len as u32)
+            .arg(comp_len_max as u32)
+            .arg(block_size as u32)
+            .arg(num_blocks as u32);
+        // SAFETY: matches `dsv41_apply_block_mask_f32`.
+        unsafe {
+            a.launch(
+                stream,
+                &self.glue.apply_block_mask_f32,
+                lcfg(
+                    ((comp_len_max as u32).div_ceil(256), seq_len as u32, 1),
+                    (256, 1, 1),
+                ),
             )
         }
     }
@@ -1385,33 +2128,194 @@ impl Dsv41CudaKernels {
     }
 
     #[expect(clippy::too_many_arguments, reason = "glue kernel ABI")]
-    fn launch_gather_rows_bf16(
+    fn launch_gather_rows_i32_bf16(
         &self,
         stream: &CudaStream,
         src_ptr: u64,
-        indices_ptr: u64,
+        indices_i32_ptr: u64,
         dst_ptr: u64,
         n_idx: usize,
         row_dim: usize,
         dst_row_offset: usize,
+        max_src_rows: usize,
     ) -> Result<()> {
         if n_idx == 0 {
             return Ok(());
         }
         let mut a = KernelArgs::default();
         a.arg(src_ptr)
-            .arg(indices_ptr)
+            .arg(indices_i32_ptr)
             .arg(dst_ptr)
             .arg(n_idx as u32)
             .arg(row_dim as u32)
-            .arg(dst_row_offset as u32);
-        // SAFETY: matches `dsv41_gather_rows_bf16`.
+            .arg(dst_row_offset as u32)
+            .arg(max_src_rows as u32);
+        // SAFETY: matches `dsv41_gather_rows_i32_bf16`.
         unsafe {
             a.launch(
                 stream,
-                &self.glue.gather_rows_bf16,
+                &self.glue.gather_rows_i32_bf16,
                 lcfg(
                     ((row_dim as u32).div_ceil(256), n_idx as u32, 1),
+                    (256, 1, 1),
+                ),
+            )
+        }
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "glue kernel ABI")]
+    fn launch_gather_rows_i32_nvfp4(
+        &self,
+        stream: &CudaStream,
+        src_nibbles_ptr: u64,
+        src_scales_ptr: u64,
+        indices_i32_ptr: u64,
+        dst_nibbles_ptr: u64,
+        dst_scales_ptr: u64,
+        n_idx: usize,
+        head_dim: usize,
+        dst_row_offset: usize,
+        max_src_rows: usize,
+    ) -> Result<()> {
+        if n_idx == 0 {
+            return Ok(());
+        }
+        let half_d = head_dim / 2;
+        let mut a = KernelArgs::default();
+        a.arg(src_nibbles_ptr)
+            .arg(src_scales_ptr)
+            .arg(indices_i32_ptr)
+            .arg(dst_nibbles_ptr)
+            .arg(dst_scales_ptr)
+            .arg(n_idx as u32)
+            .arg(head_dim as u32)
+            .arg(dst_row_offset as u32)
+            .arg(max_src_rows as u32);
+        // SAFETY: matches `dsv41_gather_rows_i32_nvfp4`.
+        unsafe {
+            a.launch(
+                stream,
+                &self.glue.gather_rows_i32_nvfp4,
+                lcfg(
+                    ((half_d as u32).div_ceil(256), n_idx as u32, 1),
+                    (256, 1, 1),
+                ),
+            )
+        }
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "glue kernel ABI")]
+    fn launch_gather_dequant_nvfp4_i32_bf16(
+        &self,
+        stream: &CudaStream,
+        src_nibbles_ptr: u64,
+        src_scales_ptr: u64,
+        indices_i32_ptr: u64,
+        dst_bf16_ptr: u64,
+        n_idx: usize,
+        head_dim: usize,
+        dst_row_offset: usize,
+        max_src_rows: usize,
+    ) -> Result<()> {
+        if n_idx == 0 {
+            return Ok(());
+        }
+        let mut a = KernelArgs::default();
+        a.arg(src_nibbles_ptr)
+            .arg(src_scales_ptr)
+            .arg(indices_i32_ptr)
+            .arg(dst_bf16_ptr)
+            .arg(n_idx as u32)
+            .arg(head_dim as u32)
+            .arg(dst_row_offset as u32)
+            .arg(max_src_rows as u32);
+        // SAFETY: matches `dsv41_gather_dequant_nvfp4_i32_bf16`.
+        unsafe {
+            a.launch(
+                stream,
+                &self.glue.gather_dequant_nvfp4_i32_bf16,
+                lcfg(
+                    ((head_dim as u32).div_ceil(256), n_idx as u32, 1),
+                    (256, 1, 1),
+                ),
+            )
+        }
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "glue kernel ABI")]
+    fn launch_build_swa_plus_topk_idxs_i32(
+        &self,
+        stream: &CudaStream,
+        topk_i32_ptr: u64,
+        out_idxs_ptr: u64,
+        seq_len: usize,
+        start_pos: usize,
+        win: usize,
+        win_valid_max: usize,
+        n_comp_slots: usize,
+        comp_len: usize,
+    ) -> Result<()> {
+        let max_k = win_valid_max + n_comp_slots;
+        if seq_len == 0 || max_k == 0 {
+            return Ok(());
+        }
+        let mut a = KernelArgs::default();
+        a.arg(topk_i32_ptr)
+            .arg(out_idxs_ptr)
+            .arg(seq_len as u32)
+            .arg(start_pos as u32)
+            .arg(win as u32)
+            .arg(win_valid_max as u32)
+            .arg(n_comp_slots as u32)
+            .arg(comp_len as u32);
+        // SAFETY: matches `dsv41_build_swa_plus_topk_idxs_i32`.
+        unsafe {
+            a.launch(
+                stream,
+                &self.glue.build_swa_plus_topk_idxs_i32,
+                lcfg(
+                    ((max_k as u32).div_ceil(256), seq_len as u32, 1),
+                    (256, 1, 1),
+                ),
+            )
+        }
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "glue kernel ABI")]
+    fn launch_build_dfly2_kv_idxs_i32(
+        &self,
+        stream: &CudaStream,
+        topk_i32_ptr: u64,
+        out_idxs_ptr: u64,
+        n_rows: usize,
+        win_len: usize,
+        n_comp_slots: usize,
+        comp_len: usize,
+        extra_base_valid: usize,
+        extra_total: usize,
+        causal_extra: bool,
+    ) -> Result<()> {
+        let max_k = win_len + n_comp_slots + extra_total;
+        if n_rows == 0 || max_k == 0 {
+            return Ok(());
+        }
+        let mut a = KernelArgs::default();
+        a.arg(topk_i32_ptr)
+            .arg(out_idxs_ptr)
+            .arg(n_rows as u32)
+            .arg(win_len as u32)
+            .arg(n_comp_slots as u32)
+            .arg(comp_len as u32)
+            .arg(extra_base_valid as u32)
+            .arg(extra_total as u32)
+            .arg(u32::from(causal_extra));
+        // SAFETY: matches `dsv41_build_dfly2_kv_idxs_i32`.
+        unsafe {
+            a.launch(
+                stream,
+                &self.glue.build_dfly2_kv_idxs_i32,
+                lcfg(
+                    ((max_k as u32).div_ceil(256), n_rows as u32, 1),
                     (256, 1, 1),
                 ),
             )
@@ -1685,17 +2589,17 @@ impl Dsv41CudaKernels {
         )
     }
 
-    /// Zero-sync GPU MoE sub-block (router -> routed experts -> shared expert -> residual add).
+    /// Zero-sync GPU MoE sub-block (router -> optional CSR grouping + hoisted FWHT -> routed
+    /// experts -> shared expert -> residual add).
     #[expect(
         clippy::too_many_arguments,
         clippy::too_many_lines,
-        reason = "dispatches all 5 routed expert formats + shared expert with zero host syncs"
+        reason = "dispatches all 5 routed expert formats (decode + M>1 CSR with hoisted FWHT) + shared expert with zero host syncs"
     )]
     fn run_moe_gpu(
         &self,
         stream: &Arc<CudaStream>,
         moe: &GpuMoeWeights,
-        host_ffn_fallback: Option<&Dsv41MoeWeights>,
         absvq_4d256_cb: &CudaSlice<u8>,
         absvq_4096_cb: &CudaSlice<u8>,
         x_in_gpu: &CudaSlice<u16>,
@@ -1703,7 +2607,8 @@ impl Dsv41CudaKernels {
         router_logits_f32_gpu: &CudaSlice<f32>,
         topk_ids_gpu: &CudaSlice<u32>,
         topk_weights_gpu: &CudaSlice<f32>,
-        expert_hidden_gpu: &mut CudaSlice<u16>,
+        csr: &GpuMoeCsrScratch,
+        expert_hidden_gpu: &CudaSlice<u16>,
         sh_gate_gpu: &CudaSlice<u16>,
         sh_up_gpu: &CudaSlice<u16>,
         sh_act_gpu: &CudaSlice<u16>,
@@ -1757,8 +2662,34 @@ impl Dsv41CudaKernels {
             routed_scaling_factor,
         )?;
 
+        // 1b. For M > 1 (verify/prefill) with quantized experts, group unique active experts
+        //     into CSR on GPU once (`<= 512` experts) so duplicate expert weights are read ONCE!
+        let use_csr_w13 = seq_len > 1
+            && n_exp <= 512
+            && self.moe_csr_group_u32.is_some()
+            && !matches!(moe.experts_w1, GpuExpertWeight::Bf16 { .. });
+        let use_csr_w2 = seq_len > 1
+            && n_exp <= 512
+            && self.moe_csr_group_u32.is_some()
+            && !matches!(moe.experts_w2, GpuExpertWeight::Bf16 { .. });
+        if use_csr_w13 || use_csr_w2 {
+            self.launch_moe_csr_group_u32(
+                stream,
+                topk_ids_gpu.device_ptr(stream).0,
+                csr,
+                seq_len * top_n,
+                n_exp,
+            )?;
+        }
+        let max_unique = (seq_len * top_n).min(n_exp) as u32;
+        let csr_ue_ptr = csr.unique_expert_ids.device_ptr(stream).0;
+        let csr_off_ptr = csr.csr_offsets.device_ptr(stream).0;
+        let csr_sts_ptr = csr.sorted_tok_slot.device_ptr(stream).0;
+        let csr_nu_ptr = csr.num_unique_out.device_ptr(stream).0;
+
         // 2. Routed experts Gate + Up + Clamped SwiGLU.
         let gate_up_grid = ((inter as u32).div_ceil(4), top_n as u32, seq_len as u32);
+        let gate_up_csr_grid = ((inter as u32).div_ceil(4), max_unique, 1);
         match (&moe.experts_w1, &moe.experts_w3) {
             (GpuExpertWeight::Bf16 { data: wg }, GpuExpertWeight::Bf16 { data: wu }) => {
                 let func = self
@@ -1790,27 +2721,50 @@ impl Dsv41CudaKernels {
                     gs2: gs3,
                 },
             ) => {
-                let func = self
-                    .moe_nvfp4_pe_gate_up_swiglu
-                    .as_ref()
-                    .context("missing laminar_moe_nvfp4_pe_gate_up_swiglu")?;
-                let mut a = KernelArgs::default();
-                a.arg(x_in_gpu.device_ptr(stream).0)
-                    .arg(topk_ids_gpu.device_ptr(stream).0)
-                    .arg(wq1.device_ptr(stream).0)
-                    .arg(ws1.device_ptr(stream).0)
-                    .arg(gs1.device_ptr(stream).0)
-                    .arg(wq3.device_ptr(stream).0)
-                    .arg(ws3.device_ptr(stream).0)
-                    .arg(gs3.device_ptr(stream).0)
-                    .arg(expert_hidden_gpu.device_ptr(stream).0)
-                    .arg(seq_len as u32)
-                    .arg(top_n as u32)
-                    .arg(d as u32)
-                    .arg(inter as u32)
-                    .arg(swiglu_limit);
-                // SAFETY: exact ABI match for `laminar_moe_nvfp4_pe_gate_up_swiglu`.
-                unsafe { a.launch(stream, func, lcfg(gate_up_grid, (128, 1, 1))) }?;
+                if use_csr_w13 && let Some(func) = self.moe_nvfp4_pe_gate_up_swiglu_csr.as_ref() {
+                    let mut a = KernelArgs::default();
+                    a.arg(x_in_gpu.device_ptr(stream).0)
+                        .arg(csr_ue_ptr)
+                        .arg(csr_off_ptr)
+                        .arg(csr_sts_ptr)
+                        .arg(csr_nu_ptr)
+                        .arg(wq1.device_ptr(stream).0)
+                        .arg(ws1.device_ptr(stream).0)
+                        .arg(gs1.device_ptr(stream).0)
+                        .arg(wq3.device_ptr(stream).0)
+                        .arg(ws3.device_ptr(stream).0)
+                        .arg(gs3.device_ptr(stream).0)
+                        .arg(expert_hidden_gpu.device_ptr(stream).0)
+                        .arg(seq_len as u32)
+                        .arg(top_n as u32)
+                        .arg(d as u32)
+                        .arg(inter as u32)
+                        .arg(swiglu_limit);
+                    // SAFETY: exact ABI match for `laminar_moe_nvfp4_pe_gate_up_swiglu_csr`.
+                    unsafe { a.launch(stream, func, lcfg(gate_up_csr_grid, (128, 1, 1))) }?;
+                } else {
+                    let func = self
+                        .moe_nvfp4_pe_gate_up_swiglu
+                        .as_ref()
+                        .context("missing laminar_moe_nvfp4_pe_gate_up_swiglu")?;
+                    let mut a = KernelArgs::default();
+                    a.arg(x_in_gpu.device_ptr(stream).0)
+                        .arg(topk_ids_gpu.device_ptr(stream).0)
+                        .arg(wq1.device_ptr(stream).0)
+                        .arg(ws1.device_ptr(stream).0)
+                        .arg(gs1.device_ptr(stream).0)
+                        .arg(wq3.device_ptr(stream).0)
+                        .arg(ws3.device_ptr(stream).0)
+                        .arg(gs3.device_ptr(stream).0)
+                        .arg(expert_hidden_gpu.device_ptr(stream).0)
+                        .arg(seq_len as u32)
+                        .arg(top_n as u32)
+                        .arg(d as u32)
+                        .arg(inter as u32)
+                        .arg(swiglu_limit);
+                    // SAFETY: exact ABI match for `laminar_moe_nvfp4_pe_gate_up_swiglu`.
+                    unsafe { a.launch(stream, func, lcfg(gate_up_grid, (128, 1, 1))) }?;
+                }
             }
             (
                 GpuExpertWeight::Mxfp4 {
@@ -1822,25 +2776,46 @@ impl Dsv41CudaKernels {
                     scale: ws3,
                 },
             ) => {
-                let func = self
-                    .moe_mxfp4_gate_up_swiglu
-                    .as_ref()
-                    .context("missing laminar_moe_mxfp4_gate_up_swiglu")?;
-                let mut a = KernelArgs::default();
-                a.arg(x_in_gpu.device_ptr(stream).0)
-                    .arg(topk_ids_gpu.device_ptr(stream).0)
-                    .arg(wq1.device_ptr(stream).0)
-                    .arg(ws1.device_ptr(stream).0)
-                    .arg(wq3.device_ptr(stream).0)
-                    .arg(ws3.device_ptr(stream).0)
-                    .arg(expert_hidden_gpu.device_ptr(stream).0)
-                    .arg(seq_len as u32)
-                    .arg(top_n as u32)
-                    .arg(d as u32)
-                    .arg(inter as u32)
-                    .arg(swiglu_limit);
-                // SAFETY: exact ABI match for `laminar_moe_mxfp4_gate_up_swiglu`.
-                unsafe { a.launch(stream, func, lcfg(gate_up_grid, (128, 1, 1))) }?;
+                if use_csr_w13 && let Some(func) = self.moe_mxfp4_gate_up_swiglu_csr.as_ref() {
+                    let mut a = KernelArgs::default();
+                    a.arg(x_in_gpu.device_ptr(stream).0)
+                        .arg(csr_ue_ptr)
+                        .arg(csr_off_ptr)
+                        .arg(csr_sts_ptr)
+                        .arg(csr_nu_ptr)
+                        .arg(wq1.device_ptr(stream).0)
+                        .arg(ws1.device_ptr(stream).0)
+                        .arg(wq3.device_ptr(stream).0)
+                        .arg(ws3.device_ptr(stream).0)
+                        .arg(expert_hidden_gpu.device_ptr(stream).0)
+                        .arg(seq_len as u32)
+                        .arg(top_n as u32)
+                        .arg(d as u32)
+                        .arg(inter as u32)
+                        .arg(swiglu_limit);
+                    // SAFETY: exact ABI match for `laminar_moe_mxfp4_gate_up_swiglu_csr`.
+                    unsafe { a.launch(stream, func, lcfg(gate_up_csr_grid, (128, 1, 1))) }?;
+                } else {
+                    let func = self
+                        .moe_mxfp4_gate_up_swiglu
+                        .as_ref()
+                        .context("missing laminar_moe_mxfp4_gate_up_swiglu")?;
+                    let mut a = KernelArgs::default();
+                    a.arg(x_in_gpu.device_ptr(stream).0)
+                        .arg(topk_ids_gpu.device_ptr(stream).0)
+                        .arg(wq1.device_ptr(stream).0)
+                        .arg(ws1.device_ptr(stream).0)
+                        .arg(wq3.device_ptr(stream).0)
+                        .arg(ws3.device_ptr(stream).0)
+                        .arg(expert_hidden_gpu.device_ptr(stream).0)
+                        .arg(seq_len as u32)
+                        .arg(top_n as u32)
+                        .arg(d as u32)
+                        .arg(inter as u32)
+                        .arg(swiglu_limit);
+                    // SAFETY: exact ABI match for `laminar_moe_mxfp4_gate_up_swiglu`.
+                    unsafe { a.launch(stream, func, lcfg(gate_up_grid, (128, 1, 1))) }?;
+                }
             }
             (
                 GpuExpertWeight::AbsVq4d256 {
@@ -1858,27 +2833,63 @@ impl Dsv41CudaKernels {
                     *gs1 == *gs3,
                     "AbsVQ-4D-256 w1/w3 group_shift mismatch ({gs1} != {gs3})"
                 );
-                let func = self
-                    .moe_absvq4d256_gate_up_swiglu
-                    .as_ref()
-                    .context("missing laminar_moe_absvq4d256_gate_up_swiglu")?;
-                let mut a = KernelArgs::default();
-                a.arg(x_in_gpu.device_ptr(stream).0)
-                    .arg(topk_ids_gpu.device_ptr(stream).0)
-                    .arg(c1.device_ptr(stream).0)
-                    .arg(s1.device_ptr(stream).0)
-                    .arg(c3.device_ptr(stream).0)
-                    .arg(s3.device_ptr(stream).0)
-                    .arg(absvq_4d256_cb.device_ptr(stream).0)
-                    .arg(expert_hidden_gpu.device_ptr(stream).0)
-                    .arg(seq_len as u32)
-                    .arg(top_n as u32)
-                    .arg(d as u32)
-                    .arg(inter as u32)
-                    .arg(*gs1)
-                    .arg(swiglu_limit);
-                // SAFETY: exact ABI match for `laminar_moe_absvq4d256_gate_up_swiglu`.
-                unsafe { a.launch(stream, func, lcfg(gate_up_grid, (128, 1, 1))) }?;
+                if use_csr_w13 && let Some(func) = self.moe_absvq4d256_gate_up_swiglu_csr.as_ref() {
+                    let (x_ptr, pre_rot) = if self.fwht256_bf16.is_some() {
+                        self.launch_fwht256_bf16(
+                            stream,
+                            x_in_gpu.device_ptr(stream).0,
+                            csr.x_rot_bf16.device_ptr(stream).0,
+                            seq_len,
+                            d,
+                        )?;
+                        (csr.x_rot_bf16.device_ptr(stream).0, 1u32)
+                    } else {
+                        (x_in_gpu.device_ptr(stream).0, 0u32)
+                    };
+                    let mut a = KernelArgs::default();
+                    a.arg(x_ptr)
+                        .arg(csr_ue_ptr)
+                        .arg(csr_off_ptr)
+                        .arg(csr_sts_ptr)
+                        .arg(csr_nu_ptr)
+                        .arg(c1.device_ptr(stream).0)
+                        .arg(s1.device_ptr(stream).0)
+                        .arg(c3.device_ptr(stream).0)
+                        .arg(s3.device_ptr(stream).0)
+                        .arg(absvq_4d256_cb.device_ptr(stream).0)
+                        .arg(expert_hidden_gpu.device_ptr(stream).0)
+                        .arg(seq_len as u32)
+                        .arg(top_n as u32)
+                        .arg(d as u32)
+                        .arg(inter as u32)
+                        .arg(*gs1)
+                        .arg(swiglu_limit)
+                        .arg(pre_rot);
+                    // SAFETY: exact ABI match for `laminar_moe_absvq4d256_gate_up_swiglu_csr`.
+                    unsafe { a.launch(stream, func, lcfg(gate_up_csr_grid, (128, 1, 1))) }?;
+                } else {
+                    let func = self
+                        .moe_absvq4d256_gate_up_swiglu
+                        .as_ref()
+                        .context("missing laminar_moe_absvq4d256_gate_up_swiglu")?;
+                    let mut a = KernelArgs::default();
+                    a.arg(x_in_gpu.device_ptr(stream).0)
+                        .arg(topk_ids_gpu.device_ptr(stream).0)
+                        .arg(c1.device_ptr(stream).0)
+                        .arg(s1.device_ptr(stream).0)
+                        .arg(c3.device_ptr(stream).0)
+                        .arg(s3.device_ptr(stream).0)
+                        .arg(absvq_4d256_cb.device_ptr(stream).0)
+                        .arg(expert_hidden_gpu.device_ptr(stream).0)
+                        .arg(seq_len as u32)
+                        .arg(top_n as u32)
+                        .arg(d as u32)
+                        .arg(inter as u32)
+                        .arg(*gs1)
+                        .arg(swiglu_limit);
+                    // SAFETY: exact ABI match for `laminar_moe_absvq4d256_gate_up_swiglu`.
+                    unsafe { a.launch(stream, func, lcfg(gate_up_grid, (128, 1, 1))) }?;
+                }
             }
             (
                 GpuExpertWeight::AbsVq4096 {
@@ -1896,7 +2907,45 @@ impl Dsv41CudaKernels {
                     *gs1 == *gs3,
                     "AbsVQ-8D-4096 w1/w3 group_shift mismatch ({gs1} != {gs3})"
                 );
-                if let Some(func) = self.moe_absvq4096_gate_up_swiglu.as_ref() {
+                if use_csr_w13 && let Some(func) = self.moe_absvq4096_gate_up_swiglu_csr.as_ref() {
+                    let (x_ptr, pre_rot) = if self.fwht256_bf16.is_some() {
+                        self.launch_fwht256_bf16(
+                            stream,
+                            x_in_gpu.device_ptr(stream).0,
+                            csr.x_rot_bf16.device_ptr(stream).0,
+                            seq_len,
+                            d,
+                        )?;
+                        (csr.x_rot_bf16.device_ptr(stream).0, 1u32)
+                    } else {
+                        (x_in_gpu.device_ptr(stream).0, 0u32)
+                    };
+                    let mut a = KernelArgs::default();
+                    a.arg(x_ptr)
+                        .arg(csr_ue_ptr)
+                        .arg(csr_off_ptr)
+                        .arg(csr_sts_ptr)
+                        .arg(csr_nu_ptr)
+                        .arg(c1.device_ptr(stream).0)
+                        .arg(s1.device_ptr(stream).0)
+                        .arg(c3.device_ptr(stream).0)
+                        .arg(s3.device_ptr(stream).0)
+                        .arg(absvq_4096_cb.device_ptr(stream).0)
+                        .arg(expert_hidden_gpu.device_ptr(stream).0)
+                        .arg(seq_len as u32)
+                        .arg(top_n as u32)
+                        .arg(d as u32)
+                        .arg(inter as u32)
+                        .arg(*gs1)
+                        .arg(swiglu_limit)
+                        .arg(pre_rot);
+                    // SAFETY: exact ABI match for `laminar_moe_absvq4096_gate_up_swiglu_csr`.
+                    unsafe { a.launch(stream, func, lcfg(gate_up_csr_grid, (128, 1, 1))) }?;
+                } else {
+                    let func = self
+                        .moe_absvq4096_gate_up_swiglu
+                        .as_ref()
+                        .context("missing laminar_moe_absvq4096_gate_up_swiglu")?;
                     let mut a = KernelArgs::default();
                     a.arg(x_in_gpu.device_ptr(stream).0)
                         .arg(topk_ids_gpu.device_ptr(stream).0)
@@ -1914,43 +2963,6 @@ impl Dsv41CudaKernels {
                         .arg(swiglu_limit);
                     // SAFETY: exact ABI match for `laminar_moe_absvq4096_gate_up_swiglu`.
                     unsafe { a.launch(stream, func, lcfg(gate_up_grid, (128, 1, 1))) }?;
-                } else {
-                    let host_ffn = host_ffn_fallback.context(
-                        "AbsVQ-8D-4096 w1/w3 fallback requires host weights when GPU kernel absent",
-                    )?;
-                    let x_bf16 = stream.clone_dtoh(&x_in_gpu.slice(0..seq_len * d))?;
-                    let topk_ids = stream.clone_dtoh(&topk_ids_gpu.slice(0..seq_len * top_n))?;
-                    let mut expert_hidden_bf16 = vec![0u16; seq_len * top_n * inter];
-                    let mut g_buf = vec![0.0f32; inter];
-                    let mut u_buf = vec![0.0f32; inter];
-                    for t in 0..seq_len {
-                        let x_f32 = bf16_bits_slice_to_f32(&x_bf16[t * d..(t + 1) * d]);
-                        for k in 0..top_n {
-                            let e = topk_ids[t * top_n + k] as usize;
-                            host_ffn.experts_w1.expert_matvec(e, &x_f32, &mut g_buf);
-                            host_ffn.experts_w3.expert_matvec(e, &x_f32, &mut u_buf);
-                            let dst = &mut expert_hidden_bf16
-                                [(t * top_n + k) * inter..(t * top_n + k + 1) * inter];
-                            for j in 0..inter {
-                                let gv = if swiglu_limit > 0.0 {
-                                    g_buf[j].clamp(-swiglu_limit, swiglu_limit)
-                                } else {
-                                    g_buf[j]
-                                };
-                                let uv = if swiglu_limit > 0.0 {
-                                    u_buf[j].clamp(-swiglu_limit, swiglu_limit)
-                                } else {
-                                    u_buf[j]
-                                };
-                                let silu = gv / (1.0 + (-gv).exp());
-                                dst[j] = bf16::from_f32(silu * uv).to_bits();
-                            }
-                        }
-                    }
-                    stream.memcpy_htod(
-                        &expert_hidden_bf16,
-                        &mut expert_hidden_gpu.slice_mut(0..seq_len * top_n * inter),
-                    )?;
                 }
             }
             _ => bail!("mismatched or unsupported GPU expert w1/w3 pair format"),
@@ -1958,6 +2970,7 @@ impl Dsv41CudaKernels {
 
         // 3. Routed experts W2 + weighted combine.
         let down_grid = ((d as u32).div_ceil(4), seq_len as u32, 1);
+        let down_csr_grid = ((d as u32).div_ceil(4), (seq_len as u32).div_ceil(8), 1);
         match &moe.experts_w2 {
             GpuExpertWeight::Bf16 { data: w2 } => {
                 let func = self
@@ -1982,96 +2995,203 @@ impl Dsv41CudaKernels {
                 scale: w2s,
                 gs2: w2g,
             } => {
-                let func = self
-                    .moe_nvfp4_pe_w2_combine
-                    .as_ref()
-                    .context("missing laminar_moe_nvfp4_pe_w2_combine")?;
-                let mut a = KernelArgs::default();
-                a.arg(expert_hidden_gpu.device_ptr(stream).0)
-                    .arg(topk_ids_gpu.device_ptr(stream).0)
-                    .arg(topk_weights_gpu.device_ptr(stream).0)
-                    .arg(w2q.device_ptr(stream).0)
-                    .arg(w2s.device_ptr(stream).0)
-                    .arg(w2g.device_ptr(stream).0)
-                    .arg(out_gpu.device_ptr(stream).0)
-                    .arg(seq_len as u32)
-                    .arg(top_n as u32)
-                    .arg(d as u32)
-                    .arg(inter as u32);
-                // SAFETY: exact ABI match for `laminar_moe_nvfp4_pe_w2_combine`.
-                unsafe { a.launch(stream, func, lcfg(down_grid, (128, 1, 1))) }?;
+                if use_csr_w2 && let Some(func) = self.moe_nvfp4_pe_w2_combine_csr.as_ref() {
+                    let mut a = KernelArgs::default();
+                    a.arg(expert_hidden_gpu.device_ptr(stream).0)
+                        .arg(topk_weights_gpu.device_ptr(stream).0)
+                        .arg(csr_ue_ptr)
+                        .arg(csr_off_ptr)
+                        .arg(csr_sts_ptr)
+                        .arg(csr_nu_ptr)
+                        .arg(w2q.device_ptr(stream).0)
+                        .arg(w2s.device_ptr(stream).0)
+                        .arg(w2g.device_ptr(stream).0)
+                        .arg(out_gpu.device_ptr(stream).0)
+                        .arg(seq_len as u32)
+                        .arg(top_n as u32)
+                        .arg(d as u32)
+                        .arg(inter as u32);
+                    // SAFETY: exact ABI match for `laminar_moe_nvfp4_pe_w2_combine_csr`.
+                    unsafe { a.launch(stream, func, lcfg(down_csr_grid, (128, 1, 1))) }?;
+                } else {
+                    let func = self
+                        .moe_nvfp4_pe_w2_combine
+                        .as_ref()
+                        .context("missing laminar_moe_nvfp4_pe_w2_combine")?;
+                    let mut a = KernelArgs::default();
+                    a.arg(expert_hidden_gpu.device_ptr(stream).0)
+                        .arg(topk_ids_gpu.device_ptr(stream).0)
+                        .arg(topk_weights_gpu.device_ptr(stream).0)
+                        .arg(w2q.device_ptr(stream).0)
+                        .arg(w2s.device_ptr(stream).0)
+                        .arg(w2g.device_ptr(stream).0)
+                        .arg(out_gpu.device_ptr(stream).0)
+                        .arg(seq_len as u32)
+                        .arg(top_n as u32)
+                        .arg(d as u32)
+                        .arg(inter as u32);
+                    // SAFETY: exact ABI match for `laminar_moe_nvfp4_pe_w2_combine`.
+                    unsafe { a.launch(stream, func, lcfg(down_grid, (128, 1, 1))) }?;
+                }
             }
             GpuExpertWeight::Mxfp4 {
                 weight: w2q,
                 scale: w2s,
             } => {
-                let func = self
-                    .moe_mxfp4_w2_combine
-                    .as_ref()
-                    .context("missing laminar_moe_mxfp4_w2_combine")?;
-                let mut a = KernelArgs::default();
-                a.arg(expert_hidden_gpu.device_ptr(stream).0)
-                    .arg(topk_ids_gpu.device_ptr(stream).0)
-                    .arg(topk_weights_gpu.device_ptr(stream).0)
-                    .arg(w2q.device_ptr(stream).0)
-                    .arg(w2s.device_ptr(stream).0)
-                    .arg(out_gpu.device_ptr(stream).0)
-                    .arg(seq_len as u32)
-                    .arg(top_n as u32)
-                    .arg(d as u32)
-                    .arg(inter as u32);
-                // SAFETY: exact ABI match for `laminar_moe_mxfp4_w2_combine`.
-                unsafe { a.launch(stream, func, lcfg(down_grid, (128, 1, 1))) }?;
+                if use_csr_w2 && let Some(func) = self.moe_mxfp4_w2_combine_csr.as_ref() {
+                    let mut a = KernelArgs::default();
+                    a.arg(expert_hidden_gpu.device_ptr(stream).0)
+                        .arg(topk_weights_gpu.device_ptr(stream).0)
+                        .arg(csr_ue_ptr)
+                        .arg(csr_off_ptr)
+                        .arg(csr_sts_ptr)
+                        .arg(csr_nu_ptr)
+                        .arg(w2q.device_ptr(stream).0)
+                        .arg(w2s.device_ptr(stream).0)
+                        .arg(out_gpu.device_ptr(stream).0)
+                        .arg(seq_len as u32)
+                        .arg(top_n as u32)
+                        .arg(d as u32)
+                        .arg(inter as u32);
+                    // SAFETY: exact ABI match for `laminar_moe_mxfp4_w2_combine_csr`.
+                    unsafe { a.launch(stream, func, lcfg(down_csr_grid, (128, 1, 1))) }?;
+                } else {
+                    let func = self
+                        .moe_mxfp4_w2_combine
+                        .as_ref()
+                        .context("missing laminar_moe_mxfp4_w2_combine")?;
+                    let mut a = KernelArgs::default();
+                    a.arg(expert_hidden_gpu.device_ptr(stream).0)
+                        .arg(topk_ids_gpu.device_ptr(stream).0)
+                        .arg(topk_weights_gpu.device_ptr(stream).0)
+                        .arg(w2q.device_ptr(stream).0)
+                        .arg(w2s.device_ptr(stream).0)
+                        .arg(out_gpu.device_ptr(stream).0)
+                        .arg(seq_len as u32)
+                        .arg(top_n as u32)
+                        .arg(d as u32)
+                        .arg(inter as u32);
+                    // SAFETY: exact ABI match for `laminar_moe_mxfp4_w2_combine`.
+                    unsafe { a.launch(stream, func, lcfg(down_grid, (128, 1, 1))) }?;
+                }
             }
             GpuExpertWeight::AbsVq4d256 {
                 codes: c2,
                 scales: s2,
                 group_shift,
             } => {
-                let func = self
-                    .moe_absvq4d256_w2_combine
-                    .as_ref()
-                    .context("missing laminar_moe_absvq4d256_w2_combine")?;
-                let mut a = KernelArgs::default();
-                a.arg(expert_hidden_gpu.device_ptr(stream).0)
-                    .arg(topk_ids_gpu.device_ptr(stream).0)
-                    .arg(topk_weights_gpu.device_ptr(stream).0)
-                    .arg(c2.device_ptr(stream).0)
-                    .arg(s2.device_ptr(stream).0)
-                    .arg(absvq_4d256_cb.device_ptr(stream).0)
-                    .arg(out_gpu.device_ptr(stream).0)
-                    .arg(seq_len as u32)
-                    .arg(top_n as u32)
-                    .arg(d as u32)
-                    .arg(inter as u32)
-                    .arg(*group_shift);
-                // SAFETY: exact ABI match for `laminar_moe_absvq4d256_w2_combine`.
-                unsafe { a.launch(stream, func, lcfg(down_grid, (128, 1, 1))) }?;
+                if use_csr_w2 && let Some(func) = self.moe_absvq4d256_w2_combine_csr.as_ref() {
+                    let (eh_ptr, pre_rot) = if self.fwht256_bf16.is_some() {
+                        self.launch_fwht256_bf16(
+                            stream,
+                            expert_hidden_gpu.device_ptr(stream).0,
+                            csr.eh_rot_bf16.device_ptr(stream).0,
+                            seq_len * top_n,
+                            inter,
+                        )?;
+                        (csr.eh_rot_bf16.device_ptr(stream).0, 1u32)
+                    } else {
+                        (expert_hidden_gpu.device_ptr(stream).0, 0u32)
+                    };
+                    let mut a = KernelArgs::default();
+                    a.arg(eh_ptr)
+                        .arg(topk_weights_gpu.device_ptr(stream).0)
+                        .arg(csr_ue_ptr)
+                        .arg(csr_off_ptr)
+                        .arg(csr_sts_ptr)
+                        .arg(csr_nu_ptr)
+                        .arg(c2.device_ptr(stream).0)
+                        .arg(s2.device_ptr(stream).0)
+                        .arg(absvq_4d256_cb.device_ptr(stream).0)
+                        .arg(out_gpu.device_ptr(stream).0)
+                        .arg(seq_len as u32)
+                        .arg(top_n as u32)
+                        .arg(d as u32)
+                        .arg(inter as u32)
+                        .arg(*group_shift)
+                        .arg(pre_rot);
+                    // SAFETY: exact ABI match for `laminar_moe_absvq4d256_w2_combine_csr`.
+                    unsafe { a.launch(stream, func, lcfg(down_csr_grid, (128, 1, 1))) }?;
+                } else {
+                    let func = self
+                        .moe_absvq4d256_w2_combine
+                        .as_ref()
+                        .context("missing laminar_moe_absvq4d256_w2_combine")?;
+                    let mut a = KernelArgs::default();
+                    a.arg(expert_hidden_gpu.device_ptr(stream).0)
+                        .arg(topk_ids_gpu.device_ptr(stream).0)
+                        .arg(topk_weights_gpu.device_ptr(stream).0)
+                        .arg(c2.device_ptr(stream).0)
+                        .arg(s2.device_ptr(stream).0)
+                        .arg(absvq_4d256_cb.device_ptr(stream).0)
+                        .arg(out_gpu.device_ptr(stream).0)
+                        .arg(seq_len as u32)
+                        .arg(top_n as u32)
+                        .arg(d as u32)
+                        .arg(inter as u32)
+                        .arg(*group_shift);
+                    // SAFETY: exact ABI match for `laminar_moe_absvq4d256_w2_combine`.
+                    unsafe { a.launch(stream, func, lcfg(down_grid, (128, 1, 1))) }?;
+                }
             }
             GpuExpertWeight::AbsVq4096 {
                 codes: c2,
                 scales: s2,
                 group_shift,
             } => {
-                let func = self
-                    .moe_absvq4096_w2_combine
-                    .as_ref()
-                    .context("missing laminar_moe_absvq4096_w2_combine")?;
-                let mut a = KernelArgs::default();
-                a.arg(expert_hidden_gpu.device_ptr(stream).0)
-                    .arg(topk_ids_gpu.device_ptr(stream).0)
-                    .arg(topk_weights_gpu.device_ptr(stream).0)
-                    .arg(c2.device_ptr(stream).0)
-                    .arg(s2.device_ptr(stream).0)
-                    .arg(absvq_4096_cb.device_ptr(stream).0)
-                    .arg(out_gpu.device_ptr(stream).0)
-                    .arg(seq_len as u32)
-                    .arg(top_n as u32)
-                    .arg(d as u32)
-                    .arg(inter as u32)
-                    .arg(*group_shift);
-                // SAFETY: exact ABI match for `laminar_moe_absvq4096_w2_combine`.
-                unsafe { a.launch(stream, func, lcfg(down_grid, (128, 1, 1))) }?;
+                if use_csr_w2 && let Some(func) = self.moe_absvq4096_w2_combine_csr.as_ref() {
+                    let (eh_ptr, pre_rot) = if self.fwht256_bf16.is_some() {
+                        self.launch_fwht256_bf16(
+                            stream,
+                            expert_hidden_gpu.device_ptr(stream).0,
+                            csr.eh_rot_bf16.device_ptr(stream).0,
+                            seq_len * top_n,
+                            inter,
+                        )?;
+                        (csr.eh_rot_bf16.device_ptr(stream).0, 1u32)
+                    } else {
+                        (expert_hidden_gpu.device_ptr(stream).0, 0u32)
+                    };
+                    let mut a = KernelArgs::default();
+                    a.arg(eh_ptr)
+                        .arg(topk_weights_gpu.device_ptr(stream).0)
+                        .arg(csr_ue_ptr)
+                        .arg(csr_off_ptr)
+                        .arg(csr_sts_ptr)
+                        .arg(csr_nu_ptr)
+                        .arg(c2.device_ptr(stream).0)
+                        .arg(s2.device_ptr(stream).0)
+                        .arg(absvq_4096_cb.device_ptr(stream).0)
+                        .arg(out_gpu.device_ptr(stream).0)
+                        .arg(seq_len as u32)
+                        .arg(top_n as u32)
+                        .arg(d as u32)
+                        .arg(inter as u32)
+                        .arg(*group_shift)
+                        .arg(pre_rot);
+                    // SAFETY: exact ABI match for `laminar_moe_absvq4096_w2_combine_csr`.
+                    unsafe { a.launch(stream, func, lcfg(down_csr_grid, (128, 1, 1))) }?;
+                } else {
+                    let func = self
+                        .moe_absvq4096_w2_combine
+                        .as_ref()
+                        .context("missing laminar_moe_absvq4096_w2_combine")?;
+                    let mut a = KernelArgs::default();
+                    a.arg(expert_hidden_gpu.device_ptr(stream).0)
+                        .arg(topk_ids_gpu.device_ptr(stream).0)
+                        .arg(topk_weights_gpu.device_ptr(stream).0)
+                        .arg(c2.device_ptr(stream).0)
+                        .arg(s2.device_ptr(stream).0)
+                        .arg(absvq_4096_cb.device_ptr(stream).0)
+                        .arg(out_gpu.device_ptr(stream).0)
+                        .arg(seq_len as u32)
+                        .arg(top_n as u32)
+                        .arg(d as u32)
+                        .arg(inter as u32)
+                        .arg(*group_shift);
+                    // SAFETY: exact ABI match for `laminar_moe_absvq4096_w2_combine`.
+                    unsafe { a.launch(stream, func, lcfg(down_grid, (128, 1, 1))) }?;
+                }
             }
         }
 
@@ -2238,6 +3358,73 @@ impl GpuLinearWeight {
     const fn out_dim(&self) -> usize {
         match self {
             Self::Bf16 { out_dim, .. } | Self::Fp8B32Ue8m0 { out_dim, .. } => *out_dim,
+        }
+    }
+}
+
+fn linear_to_bf16_bytes(w: &Dsv41LinearWeight) -> Vec<u8> {
+    match w {
+        Dsv41LinearWeight::Bf16 { data, .. } => {
+            let mut out = Vec::with_capacity(data.len() * 2);
+            for &bits in data {
+                out.extend_from_slice(&bits.to_le_bytes());
+            }
+            out
+        }
+        Dsv41LinearWeight::Fp32 { data, .. } => {
+            let mut out = Vec::with_capacity(data.len() * 2);
+            for &v in data {
+                out.extend_from_slice(&bf16::from_f32(v).to_bits().to_le_bytes());
+            }
+            out
+        }
+        Dsv41LinearWeight::Fp8B32Ue8m0 {
+            weight,
+            scale,
+            out_dim,
+            in_dim,
+        } => {
+            let s_stride = in_dim.div_ceil(32);
+            let mut out = Vec::with_capacity(out_dim * in_dim * 2);
+            for r in 0..*out_dim {
+                let s_row = (r / 32) * s_stride;
+                for c in 0..*in_dim {
+                    let sc = crate::nvfp4_host::ue8m0_to_f32(scale[s_row + c / 32]);
+                    let v = crate::nvfp4_host::fp8_e4m3_to_f32(weight[r * *in_dim + c]) * sc;
+                    out.extend_from_slice(&bf16::from_f32(v).to_bits().to_le_bytes());
+                }
+            }
+            out
+        }
+    }
+}
+
+enum GpuHeadWeight {
+    Linear(GpuLinearWeight),
+    Int8Rowwise {
+        weight: CudaSlice<u8>,
+        scale: CudaSlice<f32>,
+        out_dim: usize,
+        in_dim: usize,
+    },
+}
+
+impl GpuHeadWeight {
+    fn upload(stream: &Arc<CudaStream>, w: &Dsv41LinearWeight, int8_lm_head: bool) -> Result<Self> {
+        if int8_lm_head {
+            let out_dim = w.out_dim();
+            let in_dim = w.in_dim();
+            let bf16_bytes = linear_to_bf16_bytes(w);
+            let (q_u8, s_f32) =
+                quantize_bf16_slices_to_int8_host(&[(&bf16_bytes, out_dim)], in_dim);
+            Ok(Self::Int8Rowwise {
+                weight: stream.clone_htod(&q_u8)?,
+                scale: stream.clone_htod(&s_f32)?,
+                out_dim,
+                in_dim,
+            })
+        } else {
+            Ok(Self::Linear(GpuLinearWeight::upload(stream, w)?))
         }
     }
 }
@@ -2439,6 +3626,95 @@ struct GpuLayerWeights {
     hc_ffn: GpuHcWeights,
 }
 
+impl GpuLayerWeights {
+    fn upload(stream: &Arc<CudaStream>, cfg: &Dsv41Config, lw: &Dsv41LayerWeights) -> Result<Self> {
+        let hc = cfg.hc_mult;
+        let d = cfg.hidden_size;
+        let engram = if let Some(ref eng) = lw.engram {
+            let wk = GpuLinearWeight::upload_row_slice(stream, &eng.wkv, 0, hc * d)?;
+            let wv = GpuLinearWeight::upload_row_slice(stream, &eng.wkv, hc * d, d)?;
+            let qk_prod: Vec<u16> = eng
+                .q_weight
+                .iter()
+                .zip(&eng.k_weight)
+                .map(|(&q, &k)| bf16::from_f32(q * k).to_bits())
+                .collect();
+            Some(GpuEngramWeights {
+                layer_hash_index: eng.layer_hash_index,
+                table: eng.table.clone(),
+                wk,
+                wv,
+                qk_weight: stream.clone_htod(&qk_prod)?,
+                in_dim: eng.wkv.in_dim(),
+            })
+        } else {
+            None
+        };
+
+        let wo_a_groups = upload_wo_a_groups(stream, &lw.attn.wo_a, cfg.o_groups, cfg.o_lora_rank)?;
+
+        let compressor = if let Some(ref comp) = lw.attn.compressor {
+            Some(GpuCompressorWeights {
+                norm_bf16: stream.clone_htod(&f32_slice_to_bf16_bits(&comp.norm))?,
+                norm_f32: comp.norm.clone(),
+                wkv: GpuLinearWeight::upload(stream, &comp.wkv)?,
+                wgate: comp
+                    .wgate
+                    .as_ref()
+                    .map(|wg| GpuLinearWeight::upload(stream, wg))
+                    .transpose()?,
+            })
+        } else {
+            None
+        };
+
+        let indexer = if let Some(ref idx) = lw.attn.indexer {
+            Some(GpuIndexerWeights {
+                owns_k: idx.owns_k,
+                wq_b: GpuLinearWeight::upload(stream, &idx.wq_b)?,
+                weights_proj: GpuLinearWeight::upload(stream, &idx.weights_proj)?,
+                wk: idx
+                    .wk
+                    .as_ref()
+                    .map(|w| GpuLinearWeight::upload(stream, w))
+                    .transpose()?,
+                k_norm_bf16: idx
+                    .k_norm
+                    .as_ref()
+                    .map(|n| stream.clone_htod(&f32_slice_to_bf16_bits(n)))
+                    .transpose()?,
+            })
+        } else {
+            None
+        };
+
+        let attn = GpuAttentionWeights {
+            attn_sink: stream.clone_htod(&lw.attn.attn_sink)?,
+            wq_a: GpuLinearWeight::upload(stream, &lw.attn.wq_a)?,
+            q_norm: stream.clone_htod(&f32_slice_to_bf16_bits(&lw.attn.q_norm))?,
+            wq_b: GpuLinearWeight::upload(stream, &lw.attn.wq_b)?,
+            wkv: GpuLinearWeight::upload(stream, &lw.attn.wkv)?,
+            kv_norm: stream.clone_htod(&f32_slice_to_bf16_bits(&lw.attn.kv_norm))?,
+            wo_a_groups,
+            wo_b: GpuLinearWeight::upload(stream, &lw.attn.wo_b)?,
+            compressor,
+            indexer,
+        };
+
+        let ffn = GpuMoeWeights::upload(stream, &lw.ffn)?;
+        Ok(Self {
+            layer_id: lw.layer_id,
+            engram,
+            attn_norm: stream.clone_htod(&f32_slice_to_bf16_bits(&lw.attn_norm))?,
+            attn,
+            ffn_norm: stream.clone_htod(&f32_slice_to_bf16_bits(&lw.ffn_norm))?,
+            ffn,
+            hc_attn: GpuHcWeights::upload(stream, &lw.hc_attn, hc, d)?,
+            hc_ffn: GpuHcWeights::upload(stream, &lw.hc_ffn, hc, d)?,
+        })
+    }
+}
+
 fn upload_wo_a_groups(
     stream: &Arc<CudaStream>,
     wo_a: &Dsv41LinearWeight,
@@ -2455,6 +3731,661 @@ fn upload_wo_a_groups(
         )?);
     }
     Ok(out)
+}
+
+/// Zero-copy HtoD copy of little-endian `u16` bytes directly from an mmap slice when aligned,
+/// falling back to a conversion buffer only for unaligned headers.
+fn htod_u16_le_bytes(stream: &Arc<CudaStream>, bytes: &[u8]) -> Result<CudaSlice<u16>> {
+    ensure!(
+        bytes.len().is_multiple_of(2),
+        "expected even byte length for u16 tensor, got {}",
+        bytes.len()
+    );
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: `u16` has no invalid bit patterns; `align_to` checks alignment & length.
+        let (pre, mid, suf) = unsafe { bytes.align_to::<u16>() };
+        if pre.is_empty() && suf.is_empty() {
+            return Ok(stream.clone_htod(mid)?);
+        }
+    }
+    let vals: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes(*c))
+        .collect();
+    Ok(stream.clone_htod(&vals)?)
+}
+
+/// Zero-copy HtoD copy of little-endian `f32` bytes directly from an mmap slice when aligned.
+fn htod_f32_le_bytes(stream: &Arc<CudaStream>, bytes: &[u8]) -> Result<CudaSlice<f32>> {
+    ensure!(
+        bytes.len().is_multiple_of(4),
+        "expected multiple-of-4 byte length for f32 tensor, got {}",
+        bytes.len()
+    );
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: `f32` accepts all 32-bit bit patterns; `align_to` checks alignment & length.
+        let (pre, mid, suf) = unsafe { bytes.align_to::<f32>() };
+        if pre.is_empty() && suf.is_empty() {
+            return Ok(stream.clone_htod(mid)?);
+        }
+    }
+    let vals: Vec<f32> = bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
+        .collect();
+    Ok(stream.clone_htod(&vals)?)
+}
+
+fn upload_linear_from_reader(
+    stream: &Arc<CudaStream>,
+    reader: &mut SafetensorsShardIndex,
+    prefix: &str,
+) -> Result<GpuLinearWeight> {
+    let w_name = format!("{prefix}.weight");
+    let s_name = format!("{prefix}.scale");
+    let has_scale = reader.contains(&s_name);
+    let (w_loc, w_bytes) = reader.mmap_tensor_bytes(&w_name)?;
+    ensure!(
+        w_loc.shape.len() == 2,
+        "expected 2D linear `{w_name}`, got {:?}",
+        w_loc.shape
+    );
+    let out_dim = w_loc.shape[0];
+    let in_dim = w_loc.shape[1];
+    match w_loc.dtype.as_str() {
+        "F8_E4M3" | "U8" if has_scale => {
+            let weight = stream.clone_htod(w_bytes)?;
+            let (_, s_bytes) = reader.mmap_tensor_bytes(&s_name)?;
+            let scale = stream.clone_htod(s_bytes)?;
+            Ok(GpuLinearWeight::Fp8B32Ue8m0 {
+                weight,
+                scale,
+                out_dim,
+                in_dim,
+                s_stride: in_dim.div_ceil(32),
+            })
+        }
+        "BF16" => Ok(GpuLinearWeight::Bf16 {
+            data: htod_u16_le_bytes(stream, w_bytes)?,
+            out_dim,
+            in_dim,
+        }),
+        "F32" => {
+            let bf16_vals: Vec<u16> = w_bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| bf16::from_f32(f32::from_le_bytes(*c)).to_bits())
+                .collect();
+            Ok(GpuLinearWeight::Bf16 {
+                data: stream.clone_htod(&bf16_vals)?,
+                out_dim,
+                in_dim,
+            })
+        }
+        other => bail!("unsupported linear dtype `{other}` for `{w_name}`"),
+    }
+}
+
+fn upload_linear_row_slice_from_reader(
+    stream: &Arc<CudaStream>,
+    reader: &mut SafetensorsShardIndex,
+    prefix: &str,
+    row_start: usize,
+    row_len: usize,
+) -> Result<GpuLinearWeight> {
+    let w_name = format!("{prefix}.weight");
+    let s_name = format!("{prefix}.scale");
+    let has_scale = reader.contains(&s_name);
+    let (w_loc, w_bytes) = reader.mmap_tensor_bytes(&w_name)?;
+    ensure!(w_loc.shape.len() == 2);
+    let out_dim = w_loc.shape[0];
+    let in_dim = w_loc.shape[1];
+    ensure!(row_start + row_len <= out_dim);
+    match w_loc.dtype.as_str() {
+        "BF16" => {
+            let slice = &w_bytes[row_start * in_dim * 2..(row_start + row_len) * in_dim * 2];
+            Ok(GpuLinearWeight::Bf16 {
+                data: htod_u16_le_bytes(stream, slice)?,
+                out_dim: row_len,
+                in_dim,
+            })
+        }
+        "F32" => {
+            let slice = &w_bytes[row_start * in_dim * 4..(row_start + row_len) * in_dim * 4];
+            let bf16_vals: Vec<u16> = slice
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| bf16::from_f32(f32::from_le_bytes(*c)).to_bits())
+                .collect();
+            Ok(GpuLinearWeight::Bf16 {
+                data: stream.clone_htod(&bf16_vals)?,
+                out_dim: row_len,
+                in_dim,
+            })
+        }
+        "F8_E4M3" | "U8" if has_scale && row_start.is_multiple_of(32) => {
+            let s_stride = in_dim.div_ceil(32);
+            let weight =
+                stream.clone_htod(&w_bytes[row_start * in_dim..(row_start + row_len) * in_dim])?;
+            let (_, s_bytes) = reader.mmap_tensor_bytes(&s_name)?;
+            let sb0 = row_start / 32;
+            let sb_len = row_len.div_ceil(32);
+            let scale = stream.clone_htod(&s_bytes[sb0 * s_stride..(sb0 + sb_len) * s_stride])?;
+            Ok(GpuLinearWeight::Fp8B32Ue8m0 {
+                weight,
+                scale,
+                out_dim: row_len,
+                in_dim,
+                s_stride,
+            })
+        }
+        _ => {
+            let host = reader.load_linear(prefix)?;
+            GpuLinearWeight::upload_row_slice(stream, &host, row_start, row_len)
+        }
+    }
+}
+
+fn upload_wo_a_groups_from_reader(
+    stream: &Arc<CudaStream>,
+    reader: &mut SafetensorsShardIndex,
+    prefix: &str,
+    o_groups: usize,
+    o_lora_rank: usize,
+) -> Result<Vec<GpuLinearWeight>> {
+    let mut out = Vec::with_capacity(o_groups);
+    for g in 0..o_groups {
+        out.push(upload_linear_row_slice_from_reader(
+            stream,
+            reader,
+            prefix,
+            g * o_lora_rank,
+            o_lora_rank,
+        )?);
+    }
+    Ok(out)
+}
+
+fn upload_bf16_table_from_reader(
+    stream: &Arc<CudaStream>,
+    reader: &mut SafetensorsShardIndex,
+    prefix: &str,
+) -> Result<CudaSlice<u16>> {
+    let w_name = format!("{prefix}.weight");
+    let (w_loc, w_bytes) = reader.mmap_tensor_bytes(&w_name)?;
+    if w_loc.dtype == "BF16" {
+        return htod_u16_le_bytes(stream, w_bytes);
+    }
+    let host = reader.load_linear(prefix)?;
+    upload_bf16_table(stream, &host)
+}
+
+fn upload_head_from_reader(
+    stream: &Arc<CudaStream>,
+    reader: &mut SafetensorsShardIndex,
+    prefix: &str,
+    int8_lm_head: bool,
+) -> Result<GpuHeadWeight> {
+    if !int8_lm_head {
+        return Ok(GpuHeadWeight::Linear(upload_linear_from_reader(
+            stream, reader, prefix,
+        )?));
+    }
+    let w_name = format!("{prefix}.weight");
+    let (w_loc, w_bytes) = reader.mmap_tensor_bytes(&w_name)?;
+    if w_loc.dtype == "BF16" && w_loc.shape.len() == 2 {
+        let out_dim = w_loc.shape[0];
+        let in_dim = w_loc.shape[1];
+        let (q_u8, s_f32) = quantize_bf16_slices_to_int8_host(&[(w_bytes, out_dim)], in_dim);
+        return Ok(GpuHeadWeight::Int8Rowwise {
+            weight: stream.clone_htod(&q_u8)?,
+            scale: stream.clone_htod(&s_f32)?,
+            out_dim,
+            in_dim,
+        });
+    }
+    let host = reader.load_linear(prefix)?;
+    GpuHeadWeight::upload(stream, &host, true)
+}
+
+fn upload_hc_from_reader(
+    stream: &Arc<CudaStream>,
+    reader: &mut SafetensorsShardIndex,
+    prefix: &str,
+    hc: usize,
+    d: usize,
+) -> Result<GpuHcWeights> {
+    let fn_w = reader.mmap_f32_vec(&format!("{prefix}_fn"))?;
+    let base = reader.mmap_f32_vec(&format!("{prefix}_base"))?;
+    let sc = reader.mmap_f32_vec(&format!("{prefix}_scale"))?;
+    ensure!(sc.len() == 3, "`{prefix}_scale` len {} != 3", sc.len());
+    let hc_w = Dsv41HcWeights {
+        fn_w,
+        base,
+        scale: [sc[0], sc[1], sc[2]],
+    };
+    GpuHcWeights::upload(stream, &hc_w, hc, d)
+}
+
+fn upload_packed_expert_from_reader(
+    stream: &Arc<CudaStream>,
+    reader: &mut SafetensorsShardIndex,
+    prefix: &str,
+    proj: &str,
+    fmt: MoeMatrixFormat,
+    group_shift: u32,
+) -> Result<GpuExpertWeight> {
+    let base = format!("{prefix}.experts.{proj}");
+    match fmt {
+        MoeMatrixFormat::AbsVq4d256 => {
+            let (_, code_bytes) = reader.mmap_tensor_bytes(&format!("{base}.weight"))?;
+            let codes = stream.clone_htod(code_bytes)?;
+            let (_, scale_bytes) = reader.mmap_tensor_bytes(&format!("{base}.scale"))?;
+            let scales = htod_u16_le_bytes(stream, scale_bytes)?;
+            Ok(GpuExpertWeight::AbsVq4d256 {
+                codes,
+                scales,
+                group_shift,
+            })
+        }
+        MoeMatrixFormat::AbsVq4096 => {
+            let (_, code_bytes) = reader.mmap_tensor_bytes(&format!("{base}.weight"))?;
+            let codes = stream.clone_htod(code_bytes)?;
+            let (_, scale_bytes) = reader.mmap_tensor_bytes(&format!("{base}.scale"))?;
+            let scales = htod_u16_le_bytes(stream, scale_bytes)?;
+            Ok(GpuExpertWeight::AbsVq4096 {
+                codes,
+                scales,
+                group_shift,
+            })
+        }
+        MoeMatrixFormat::Nvfp4 => {
+            let (_, w_bytes) = reader.mmap_tensor_bytes(&format!("{base}.weight"))?;
+            let weight = stream.clone_htod(w_bytes)?;
+            let (_, s_bytes) = reader.mmap_tensor_bytes(&format!("{base}.weight_scale"))?;
+            let scale = stream.clone_htod(s_bytes)?;
+            let (_, g2_bytes) = reader.mmap_tensor_bytes(&format!("{base}.weight_scale_2"))?;
+            let gs2 = htod_f32_le_bytes(stream, g2_bytes)?;
+            Ok(GpuExpertWeight::Nvfp4Pe { weight, scale, gs2 })
+        }
+        other => bail!("unsupported packed DeepSeek-V4.1 expert format {other:?}"),
+    }
+}
+
+fn upload_raw_nvfp4_experts_from_reader(
+    stream: &Arc<CudaStream>,
+    reader: &mut SafetensorsShardIndex,
+    prefix: &str,
+    proj: &str,
+    num_experts: usize,
+) -> Result<GpuExpertWeight> {
+    let first_w = format!("{prefix}.experts.0.{proj}.weight");
+    let w0 = reader
+        .tensors
+        .get(&first_w)
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("missing `{first_w}`"))?;
+    ensure!(w0.shape.len() == 2);
+    let out_dim = w0.shape[0];
+    let packed_k = w0.shape[1];
+    let q_stride = out_dim * packed_k;
+    let s_stride = out_dim * (packed_k / 8);
+    let mut weight = stream.alloc_zeros::<u8>(num_experts * q_stride)?;
+    let mut scale = stream.alloc_zeros::<u8>(num_experts * s_stride)?;
+    let mut gs2_host = vec![1.0f32; num_experts];
+    for (e, g2_dst) in gs2_host.iter_mut().enumerate() {
+        let (_, w_bytes) =
+            reader.mmap_tensor_bytes(&format!("{prefix}.experts.{e}.{proj}.weight"))?;
+        stream.memcpy_htod(
+            w_bytes,
+            &mut weight.slice_mut(e * q_stride..(e + 1) * q_stride),
+        )?;
+        let (_, s_bytes) =
+            reader.mmap_tensor_bytes(&format!("{prefix}.experts.{e}.{proj}.weight_scale"))?;
+        stream.memcpy_htod(
+            s_bytes,
+            &mut scale.slice_mut(e * s_stride..(e + 1) * s_stride),
+        )?;
+        let (_, g2_bytes) =
+            reader.mmap_tensor_bytes(&format!("{prefix}.experts.{e}.{proj}.weight_scale_2"))?;
+        ensure!(g2_bytes.len() >= 4);
+        *g2_dst = f32::from_le_bytes([g2_bytes[0], g2_bytes[1], g2_bytes[2], g2_bytes[3]]);
+    }
+    let gs2 = stream.clone_htod(&gs2_host)?;
+    Ok(GpuExpertWeight::Nvfp4Pe { weight, scale, gs2 })
+}
+
+fn upload_raw_mxfp4_experts_from_reader(
+    stream: &Arc<CudaStream>,
+    reader: &mut SafetensorsShardIndex,
+    prefix: &str,
+    proj: &str,
+    num_experts: usize,
+) -> Result<GpuExpertWeight> {
+    let first_w = format!("{prefix}.experts.0.{proj}.weight");
+    let w0 = reader
+        .tensors
+        .get(&first_w)
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("missing `{first_w}`"))?;
+    ensure!(w0.shape.len() == 2);
+    let out_dim = w0.shape[0];
+    let packed_k = w0.shape[1];
+    let q_stride = out_dim * packed_k;
+    let s_stride = out_dim * (packed_k / 16);
+    let mut weight = stream.alloc_zeros::<u8>(num_experts * q_stride)?;
+    let mut scale = stream.alloc_zeros::<u8>(num_experts * s_stride)?;
+    for e in 0..num_experts {
+        let (_, w_bytes) =
+            reader.mmap_tensor_bytes(&format!("{prefix}.experts.{e}.{proj}.weight"))?;
+        stream.memcpy_htod(
+            w_bytes,
+            &mut weight.slice_mut(e * q_stride..(e + 1) * q_stride),
+        )?;
+        let (_, s_bytes) =
+            reader.mmap_tensor_bytes(&format!("{prefix}.experts.{e}.{proj}.scale"))?;
+        stream.memcpy_htod(
+            s_bytes,
+            &mut scale.slice_mut(e * s_stride..(e + 1) * s_stride),
+        )?;
+    }
+    Ok(GpuExpertWeight::Mxfp4 { weight, scale })
+}
+
+fn upload_moe_from_reader(
+    stream: &Arc<CudaStream>,
+    reader: &mut SafetensorsShardIndex,
+    prefix: &str,
+    num_experts: usize,
+    packed_spec: Option<&crate::dsv41_pack::Dsv41LayerQuantSpec>,
+    use_mxfp4_raw: bool,
+) -> Result<GpuMoeWeights> {
+    let gate_weight = upload_linear_from_reader(stream, reader, &format!("{prefix}.gate"))?;
+    let gate_bias_h = reader.mmap_f32_vec(&format!("{prefix}.gate.bias"))?;
+    let gate_bias = stream.clone_htod(&gate_bias_h)?;
+    let (experts_w1, experts_w2, experts_w3) = if let Some(spec) = packed_spec {
+        (
+            upload_packed_expert_from_reader(
+                stream,
+                reader,
+                prefix,
+                "w1",
+                spec.w1,
+                spec.group_shift,
+            )?,
+            upload_packed_expert_from_reader(
+                stream,
+                reader,
+                prefix,
+                "w2",
+                spec.w2,
+                spec.group_shift,
+            )?,
+            upload_packed_expert_from_reader(
+                stream,
+                reader,
+                prefix,
+                "w3",
+                spec.w3,
+                spec.group_shift,
+            )?,
+        )
+    } else if use_mxfp4_raw {
+        (
+            upload_raw_mxfp4_experts_from_reader(stream, reader, prefix, "w1", num_experts)?,
+            upload_raw_mxfp4_experts_from_reader(stream, reader, prefix, "w2", num_experts)?,
+            upload_raw_mxfp4_experts_from_reader(stream, reader, prefix, "w3", num_experts)?,
+        )
+    } else if reader.contains(&format!("{prefix}.experts.0.w1.weight_scale")) {
+        (
+            upload_raw_nvfp4_experts_from_reader(stream, reader, prefix, "w1", num_experts)?,
+            upload_raw_nvfp4_experts_from_reader(stream, reader, prefix, "w2", num_experts)?,
+            upload_raw_nvfp4_experts_from_reader(stream, reader, prefix, "w3", num_experts)?,
+        )
+    } else {
+        (
+            upload_raw_mxfp4_experts_from_reader(stream, reader, prefix, "w1", num_experts)?,
+            upload_raw_mxfp4_experts_from_reader(stream, reader, prefix, "w2", num_experts)?,
+            upload_raw_mxfp4_experts_from_reader(stream, reader, prefix, "w3", num_experts)?,
+        )
+    };
+    let shared_w1 =
+        upload_linear_from_reader(stream, reader, &format!("{prefix}.shared_experts.w1"))?;
+    let shared_w2 =
+        upload_linear_from_reader(stream, reader, &format!("{prefix}.shared_experts.w2"))?;
+    let shared_w3 =
+        upload_linear_from_reader(stream, reader, &format!("{prefix}.shared_experts.w3"))?;
+    Ok(GpuMoeWeights {
+        gate_weight,
+        gate_bias,
+        experts_w1,
+        experts_w2,
+        experts_w3,
+        shared_w1,
+        shared_w2,
+        shared_w3,
+    })
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "zero-copy mmap -> CUDA upload of one full decoder layer (engram, attn, compressor, indexer, MoE, mHC)"
+)]
+fn upload_layer_from_reader(
+    stream: &Arc<CudaStream>,
+    reader: &mut SafetensorsShardIndex,
+    l: usize,
+    cfg: &Dsv41Config,
+    manifest: Option<&Dsv41QuantManifest>,
+    engram_store: Option<&Arc<EngramDiskStore>>,
+    stage_engram_layers: &[usize],
+) -> Result<GpuLayerWeights> {
+    let p = format!("layers.{l}");
+    let hc = cfg.hc_mult;
+    let d = cfg.hidden_size;
+
+    let engram = if let Some(hash_idx) = cfg.engram_layer_ids.iter().position(|&x| x == l) {
+        let store = Arc::clone(engram_store.expect("engram store open"));
+        let store_layer_idx = stage_engram_layers
+            .iter()
+            .position(|&x| x == l)
+            .expect("engram layer in stage");
+        let wkv_name = format!("{p}.engram.wkv");
+        let wkv_loc = reader
+            .tensors
+            .get(&format!("{wkv_name}.weight"))
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("missing `{wkv_name}.weight`"))?;
+        let in_dim = wkv_loc.shape[1];
+        let wk = upload_linear_row_slice_from_reader(stream, reader, &wkv_name, 0, hc * d)?;
+        let wv = upload_linear_row_slice_from_reader(stream, reader, &wkv_name, hc * d, d)?;
+        let q_w = reader.mmap_f32_vec(&format!("{p}.engram.q_weight"))?;
+        let k_w = reader.mmap_f32_vec(&format!("{p}.engram.k_weight"))?;
+        let qk_prod: Vec<u16> = q_w
+            .iter()
+            .zip(&k_w)
+            .map(|(&q, &k)| bf16::from_f32(q * k).to_bits())
+            .collect();
+        Some(GpuEngramWeights {
+            layer_hash_index: hash_idx,
+            table: Dsv41EngramTable::Disk {
+                store,
+                store_layer_idx,
+                head_dim: cfg.engram_head_dim,
+            },
+            wk,
+            wv,
+            qk_weight: stream.clone_htod(&qk_prod)?,
+            in_dim,
+        })
+    } else {
+        None
+    };
+
+    let ap = format!("{p}.attn");
+    let compressor = if cfg.is_kv_source(l) {
+        let ratio = cfg.compress_ratio(l);
+        let cp = format!("{ap}.compressor");
+        let norm_f32 = reader.mmap_f32_vec(&format!("{cp}.norm.weight"))?;
+        let norm_bf16 = stream.clone_htod(&f32_slice_to_bf16_bits(&norm_f32))?;
+        let wkv = upload_linear_from_reader(stream, reader, &format!("{cp}.wkv"))?;
+        let wgate = if ratio > 1 {
+            Some(upload_linear_from_reader(
+                stream,
+                reader,
+                &format!("{cp}.wgate"),
+            )?)
+        } else {
+            None
+        };
+        Some(GpuCompressorWeights {
+            norm_bf16,
+            norm_f32,
+            wkv,
+            wgate,
+        })
+    } else {
+        None
+    };
+
+    let indexer = if cfg.is_index_source(l) {
+        let owns_k = cfg.is_kv_source(l);
+        let ip = format!("{ap}.indexer");
+        let wk = if owns_k {
+            Some(upload_linear_from_reader(
+                stream,
+                reader,
+                &format!("{ip}.wk"),
+            )?)
+        } else {
+            None
+        };
+        let k_norm_bf16 = if owns_k {
+            let kn = reader.mmap_f32_vec(&format!("{ip}.k_norm.weight"))?;
+            Some(stream.clone_htod(&f32_slice_to_bf16_bits(&kn))?)
+        } else {
+            None
+        };
+        Some(GpuIndexerWeights {
+            owns_k,
+            wq_b: upload_linear_from_reader(stream, reader, &format!("{ip}.wq_b"))?,
+            weights_proj: upload_linear_from_reader(stream, reader, &format!("{ip}.weights_proj"))?,
+            wk,
+            k_norm_bf16,
+        })
+    } else {
+        None
+    };
+
+    let attn = GpuAttentionWeights {
+        attn_sink: stream.clone_htod(&reader.mmap_f32_vec(&format!("{ap}.attn_sink"))?)?,
+        wq_a: upload_linear_from_reader(stream, reader, &format!("{ap}.wq_a"))?,
+        q_norm: stream.clone_htod(&f32_slice_to_bf16_bits(
+            &reader.mmap_f32_vec(&format!("{ap}.q_norm.weight"))?,
+        ))?,
+        wq_b: upload_linear_from_reader(stream, reader, &format!("{ap}.wq_b"))?,
+        wkv: upload_linear_from_reader(stream, reader, &format!("{ap}.wkv"))?,
+        kv_norm: stream.clone_htod(&f32_slice_to_bf16_bits(
+            &reader.mmap_f32_vec(&format!("{ap}.kv_norm.weight"))?,
+        ))?,
+        wo_a_groups: upload_wo_a_groups_from_reader(
+            stream,
+            reader,
+            &format!("{ap}.wo_a"),
+            cfg.o_groups,
+            cfg.o_lora_rank,
+        )?,
+        wo_b: upload_linear_from_reader(stream, reader, &format!("{ap}.wo_b"))?,
+        compressor,
+        indexer,
+    };
+
+    let packed_spec = manifest.and_then(|m| m.layers.get(&l));
+    let (n_exp, _) = cfg.moe_counts_for_layer(l);
+    let ffn = upload_moe_from_reader(
+        stream,
+        reader,
+        &format!("{p}.ffn"),
+        n_exp,
+        packed_spec,
+        false,
+    )?;
+
+    Ok(GpuLayerWeights {
+        layer_id: l,
+        engram,
+        attn_norm: stream.clone_htod(&f32_slice_to_bf16_bits(
+            &reader.mmap_f32_vec(&format!("{p}.attn_norm.weight"))?,
+        ))?,
+        attn,
+        ffn_norm: stream.clone_htod(&f32_slice_to_bf16_bits(
+            &reader.mmap_f32_vec(&format!("{p}.ffn_norm.weight"))?,
+        ))?,
+        ffn,
+        hc_attn: upload_hc_from_reader(stream, reader, &format!("{p}.hc_attn"), hc, d)?,
+        hc_ffn: upload_hc_from_reader(stream, reader, &format!("{p}.hc_ffn"), hc, d)?,
+    })
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared zero-copy mmap -> CUDA upload for DSpark mtp.* and DFly-2 model.layers.*"
+)]
+fn upload_draft_layer_from_reader(
+    stream: &Arc<CudaStream>,
+    reader: &mut SafetensorsShardIndex,
+    prefix: &str,
+    num_experts: usize,
+    o_groups: usize,
+    o_lora_rank: usize,
+    hc: usize,
+    d: usize,
+) -> Result<GpuDsparkLayerWeights> {
+    let ap = format!("{prefix}.attn");
+    Ok(GpuDsparkLayerWeights {
+        attn_norm: stream.clone_htod(&f32_slice_to_bf16_bits(
+            &reader.mmap_f32_vec(&format!("{prefix}.attn_norm.weight"))?,
+        ))?,
+        attn_sink: stream.clone_htod(&reader.mmap_f32_vec(&format!("{ap}.attn_sink"))?)?,
+        wq_a: upload_linear_from_reader(stream, reader, &format!("{ap}.wq_a"))?,
+        q_norm: stream.clone_htod(&f32_slice_to_bf16_bits(
+            &reader.mmap_f32_vec(&format!("{ap}.q_norm.weight"))?,
+        ))?,
+        wq_b: upload_linear_from_reader(stream, reader, &format!("{ap}.wq_b"))?,
+        wkv: upload_linear_from_reader(stream, reader, &format!("{ap}.wkv"))?,
+        kv_norm: stream.clone_htod(&f32_slice_to_bf16_bits(
+            &reader.mmap_f32_vec(&format!("{ap}.kv_norm.weight"))?,
+        ))?,
+        wo_a_groups: upload_wo_a_groups_from_reader(
+            stream,
+            reader,
+            &format!("{ap}.wo_a"),
+            o_groups,
+            o_lora_rank,
+        )?,
+        wo_b: upload_linear_from_reader(stream, reader, &format!("{ap}.wo_b"))?,
+        ffn_norm: stream.clone_htod(&f32_slice_to_bf16_bits(
+            &reader.mmap_f32_vec(&format!("{prefix}.ffn_norm.weight"))?,
+        ))?,
+        ffn: upload_moe_from_reader(
+            stream,
+            reader,
+            &format!("{prefix}.ffn"),
+            num_experts,
+            None,
+            true,
+        )?,
+        hc_attn: upload_hc_from_reader(stream, reader, &format!("{prefix}.hc_attn"), hc, d)?,
+        hc_ffn: upload_hc_from_reader(stream, reader, &format!("{prefix}.hc_ffn"), hc, d)?,
+    })
 }
 
 struct RopeTableGpu {
@@ -2549,9 +4480,14 @@ struct GpuScratchArena {
     idx_w_bf16: CudaSlice<u16>,
     idx_w_f32: CudaSlice<f32>,
     scratch_scores: CudaSlice<f32>,
+    active_topk_gpu: CudaSlice<i32>,
+    cand_block_scores_gpu: CudaSlice<f32>,
+    cand_topk_blocks_gpu: CudaSlice<i32>,
+    cand_mask_gpu: CudaSlice<u8>,
     scratch_kv_cat: CudaSlice<u16>,
+    scratch_kv_cat_q: CudaSlice<u8>,
+    scratch_kv_cat_s: CudaSlice<u8>,
     scratch_topk_idxs: CudaSlice<i32>,
-    scratch_gather_u32: CudaSlice<u32>,
     scratch_win_step: CudaSlice<u16>,
     eng_in_gpu: CudaSlice<u16>,
     eng_key_gpu: CudaSlice<u16>,
@@ -2560,6 +4496,7 @@ struct GpuScratchArena {
     scratch_router_logits: CudaSlice<f32>,
     topk_ids: CudaSlice<u32>,
     topk_weights: CudaSlice<f32>,
+    csr: GpuMoeCsrScratch,
     scratch_moe_hidden: CudaSlice<u16>,
     sh_gate: CudaSlice<u16>,
     sh_up: CudaSlice<u16>,
@@ -2597,7 +4534,7 @@ impl GpuScratchArena {
         let idx_nh = cfg.index_n_heads.max(1);
         let win = cfg.sliding_window.max(1);
         let n_dspark_targets = cfg.dspark_target_layer_ids.len();
-        let init_kv_rows = win + cfg.index_topk + cap_seq;
+        let init_kv_rows = win + cap_seq * cfg.index_topk.max(1);
 
         Ok(Self {
             cap_seq,
@@ -2637,9 +4574,15 @@ impl GpuScratchArena {
             idx_w_bf16: stream.alloc_zeros::<u16>(cap_seq * idx_nh)?,
             idx_w_f32: stream.alloc_zeros::<f32>(cap_seq * idx_nh)?,
             scratch_scores: stream.alloc_zeros::<f32>((cap_seq * 256).max(1))?,
+            active_topk_gpu: stream.alloc_zeros::<i32>((cap_seq * cfg.index_topk).max(1))?,
+            cand_block_scores_gpu: stream.alloc_zeros::<f32>((cap_seq * 64).max(1))?,
+            cand_topk_blocks_gpu: stream.alloc_zeros::<i32>((cap_seq * 64).max(1))?,
+            cand_mask_gpu: stream.alloc_zeros::<u8>((cap_seq * 64).max(1))?,
             scratch_kv_cat: stream.alloc_zeros::<u16>(init_kv_rows * hd)?,
-            scratch_topk_idxs: stream.alloc_zeros::<i32>(cap_seq * init_kv_rows)?,
-            scratch_gather_u32: stream.alloc_zeros::<u32>(init_kv_rows.max(64))?,
+            scratch_kv_cat_q: stream.alloc_zeros::<u8>((init_kv_rows * (hd / 2)).max(1))?,
+            scratch_kv_cat_s: stream.alloc_zeros::<u8>((init_kv_rows * (hd / 16)).max(1))?,
+            scratch_topk_idxs: stream
+                .alloc_zeros::<i32>(cap_seq * (win + cfg.index_topk).max(1))?,
             scratch_win_step: stream.alloc_zeros::<u16>(win * hd)?,
             eng_in_gpu: stream.alloc_zeros::<u16>((cap_seq * max_engram_in).max(1))?,
             eng_key_gpu: stream.alloc_zeros::<u16>(if max_engram_in > 0 {
@@ -2656,6 +4599,7 @@ impl GpuScratchArena {
             scratch_router_logits: stream.alloc_zeros::<f32>(cap_seq * max_exp)?,
             topk_ids: stream.alloc_zeros::<u32>(cap_seq * max_topk)?,
             topk_weights: stream.alloc_zeros::<f32>(cap_seq * max_topk)?,
+            csr: GpuMoeCsrScratch::new(stream, cap_seq, max_topk, d, inter)?,
             scratch_moe_hidden: stream.alloc_zeros::<u16>(cap_seq * max_topk * inter)?,
             sh_gate: stream.alloc_zeros::<u16>(cap_seq * inter)?,
             sh_up: stream.alloc_zeros::<u16>(cap_seq * inter)?,
@@ -2694,6 +4638,33 @@ impl GpuScratchArena {
         Ok(())
     }
 
+    fn ensure_cand_buffers(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        needed_blocks: usize,
+        needed_topk: usize,
+    ) -> Result<()> {
+        if needed_blocks > self.cand_block_scores_gpu.len() {
+            let next = needed_blocks
+                .next_power_of_two()
+                .max(self.cand_block_scores_gpu.len() * 2);
+            self.cand_block_scores_gpu = stream.alloc_zeros::<f32>(next)?;
+        }
+        if needed_blocks > self.cand_mask_gpu.len() {
+            let next = needed_blocks
+                .next_power_of_two()
+                .max(self.cand_mask_gpu.len() * 2);
+            self.cand_mask_gpu = stream.alloc_zeros::<u8>(next)?;
+        }
+        if needed_topk > self.cand_topk_blocks_gpu.len() {
+            let next = needed_topk
+                .next_power_of_two()
+                .max(self.cand_topk_blocks_gpu.len() * 2);
+            self.cand_topk_blocks_gpu = stream.alloc_zeros::<i32>(next)?;
+        }
+        Ok(())
+    }
+
     fn ensure_kv_cat(&mut self, stream: &Arc<CudaStream>, needed_elems: usize) -> Result<()> {
         if needed_elems > self.scratch_kv_cat.len() {
             let next = needed_elems
@@ -2704,22 +4675,35 @@ impl GpuScratchArena {
         Ok(())
     }
 
+    fn ensure_kv_cat_nvfp4(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        needed_rows: usize,
+        head_dim: usize,
+    ) -> Result<()> {
+        let need_q = needed_rows * (head_dim / 2);
+        let need_s = needed_rows * (head_dim / 16);
+        if need_q > self.scratch_kv_cat_q.len() {
+            let next = need_q
+                .next_power_of_two()
+                .max(self.scratch_kv_cat_q.len() * 2);
+            self.scratch_kv_cat_q = stream.alloc_zeros::<u8>(next)?;
+        }
+        if need_s > self.scratch_kv_cat_s.len() {
+            let next = need_s
+                .next_power_of_two()
+                .max(self.scratch_kv_cat_s.len() * 2);
+            self.scratch_kv_cat_s = stream.alloc_zeros::<u8>(next)?;
+        }
+        Ok(())
+    }
+
     fn ensure_topk_idxs(&mut self, stream: &Arc<CudaStream>, needed: usize) -> Result<()> {
         if needed > self.scratch_topk_idxs.len() {
             let next = needed
                 .next_power_of_two()
                 .max(self.scratch_topk_idxs.len() * 2);
             self.scratch_topk_idxs = stream.alloc_zeros::<i32>(next)?;
-        }
-        Ok(())
-    }
-
-    fn ensure_gather_u32(&mut self, stream: &Arc<CudaStream>, needed: usize) -> Result<()> {
-        if needed > self.scratch_gather_u32.len() {
-            let next = needed
-                .next_power_of_two()
-                .max(self.scratch_gather_u32.len() * 2);
-            self.scratch_gather_u32 = stream.alloc_zeros::<u32>(next)?;
         }
         Ok(())
     }
@@ -2740,8 +4724,11 @@ struct GpuLayerKvState {
     head_dim: usize,
     index_head_dim: usize,
     is_kv_source: bool,
+    kv_nvfp4: bool,
     window_kv_gpu: CudaSlice<u16>,
     compress_kv_gpu: CudaSlice<u16>,
+    compress_kv_q_gpu: CudaSlice<u8>,
+    compress_kv_s_gpu: CudaSlice<u8>,
     compress_kv_cap: usize,
     compress_len: usize,
     index_k_gpu: CudaSlice<u16>,
@@ -2752,7 +4739,12 @@ struct GpuLayerKvState {
 }
 
 impl GpuLayerKvState {
-    fn new(stream: &Arc<CudaStream>, cfg: &Dsv41Config, layer_id: usize) -> Result<Self> {
+    fn new(
+        stream: &Arc<CudaStream>,
+        cfg: &Dsv41Config,
+        layer_id: usize,
+        kv_nvfp4: bool,
+    ) -> Result<Self> {
         let ratio = cfg.compress_ratio(layer_id);
         let is_kv_src = cfg.is_kv_source(layer_id);
         let win = cfg.sliding_window;
@@ -2767,14 +4759,30 @@ impl GpuLayerKvState {
         } else {
             (Vec::new(), Vec::new())
         };
+        let (compress_kv_gpu, compress_kv_nibbles, compress_kv_scales) = if is_kv_src && kv_nvfp4 {
+            (
+                stream.alloc_zeros::<u16>(1)?,
+                stream.alloc_zeros::<u8>((init_comp_cap * (hd / 2)).max(1))?,
+                stream.alloc_zeros::<u8>((init_comp_cap * (hd / 16)).max(1))?,
+            )
+        } else {
+            (
+                stream.alloc_zeros::<u16>((init_comp_cap * hd).max(1))?,
+                stream.alloc_zeros::<u8>(1)?,
+                stream.alloc_zeros::<u8>(1)?,
+            )
+        };
         Ok(Self {
             compress_ratio: ratio,
             window_size: win,
             head_dim: hd,
             index_head_dim: idx_hd,
             is_kv_source: is_kv_src,
+            kv_nvfp4,
             window_kv_gpu: stream.alloc_zeros::<u16>(win * hd)?,
-            compress_kv_gpu: stream.alloc_zeros::<u16>((init_comp_cap * hd).max(1))?,
+            compress_kv_gpu,
+            compress_kv_q_gpu: compress_kv_nibbles,
+            compress_kv_s_gpu: compress_kv_scales,
             compress_kv_cap: init_comp_cap,
             compress_len: 0,
             index_k_gpu: stream.alloc_zeros::<u16>((init_comp_cap * idx_hd).max(1))?,
@@ -2802,15 +4810,36 @@ impl GpuLayerKvState {
             .next_power_of_two()
             .max(self.compress_kv_cap * 2)
             .max(64);
-        let mut new_buf = stream.alloc_zeros::<u16>(next_cap * self.head_dim)?;
-        if self.compress_len > 0 {
-            let copy_elems = self.compress_len * self.head_dim;
-            stream.memcpy_dtod(
-                &self.compress_kv_gpu.slice(0..copy_elems),
-                &mut new_buf.slice_mut(0..copy_elems),
-            )?;
+        if self.kv_nvfp4 {
+            let half_d = self.head_dim / 2;
+            let n_blk = self.head_dim / 16;
+            let mut new_q = stream.alloc_zeros::<u8>(next_cap * half_d)?;
+            let mut new_s = stream.alloc_zeros::<u8>(next_cap * n_blk)?;
+            if self.compress_len > 0 {
+                let copy_q = self.compress_len * half_d;
+                let copy_s = self.compress_len * n_blk;
+                stream.memcpy_dtod(
+                    &self.compress_kv_q_gpu.slice(0..copy_q),
+                    &mut new_q.slice_mut(0..copy_q),
+                )?;
+                stream.memcpy_dtod(
+                    &self.compress_kv_s_gpu.slice(0..copy_s),
+                    &mut new_s.slice_mut(0..copy_s),
+                )?;
+            }
+            self.compress_kv_q_gpu = new_q;
+            self.compress_kv_s_gpu = new_s;
+        } else {
+            let mut new_buf = stream.alloc_zeros::<u16>(next_cap * self.head_dim)?;
+            if self.compress_len > 0 {
+                let copy_elems = self.compress_len * self.head_dim;
+                stream.memcpy_dtod(
+                    &self.compress_kv_gpu.slice(0..copy_elems),
+                    &mut new_buf.slice_mut(0..copy_elems),
+                )?;
+            }
+            self.compress_kv_gpu = new_buf;
         }
-        self.compress_kv_gpu = new_buf;
         self.compress_kv_cap = next_cap;
         Ok(())
     }
@@ -2848,6 +4877,7 @@ struct GpuCacheSnapshot {
     dfly2_topk_history: BTreeMap<usize, Vec<Vec<u32>>>,
     final_norm_history: Vec<Vec<f32>>,
     has_gpu_final_norm: bool,
+    dfly2_gpu_layers: Vec<usize>,
 }
 
 /// Mutable per-sequence GPU inference state for one DeepSeek-V4.1 CUDA stage (or full model).
@@ -2863,8 +4893,13 @@ pub struct Dsv41CudaState {
     win_undo_gpu: Vec<CudaSlice<u16>>,
     pub engram_hash: Option<NgramHashState>,
     pub dfly2_last_topk_idxs: BTreeMap<usize, Vec<u32>>,
-    /// Cached GPU copy of `dfly2_last_topk_idxs` per tracked index layer (`(gpu_buf, valid_len)`).
-    dfly2_last_topk_idxs_gpu: BTreeMap<usize, (CudaSlice<u32>, usize)>,
+    /// GPU-resident last top-K compressed KV indices per tracked index layer (`(i32_buf, valid_slots)`).
+    /// Unused slots contain `-1` (output of `laminar_topk_f32_i32`, zero host sync!).
+    dfly2_last_topk_idxs_gpu: BTreeMap<usize, (CudaSlice<i32>, usize)>,
+    /// Previous `dfly2_last_topk_idxs_gpu` saved before verify for `delta == 0` GPU-to-GPU rollback.
+    dfly2_prev_topk_gpu: BTreeMap<usize, (CudaSlice<i32>, usize)>,
+    /// Per-step `[seq_len, k_slots]` top-K history on GPU for `delta > 0` GPU-to-GPU rollback.
+    dfly2_topk_history_gpu: BTreeMap<usize, (CudaSlice<i32>, usize)>,
     pub dfly2_last_final_norm_hidden: Vec<f32>,
     /// Last post-`final_norm` hidden state `[hidden_size]` BF16 kept resident on GPU for DFly-2.
     last_final_norm_gpu: CudaSlice<u16>,
@@ -2889,29 +4924,30 @@ impl Dsv41CudaState {
         Ok(())
     }
 
-    fn sync_dfly2_topk_gpu(&mut self, layer_id: usize, idxs: &[u32]) -> Result<()> {
-        let len = idxs.len();
-        let entry = self
-            .dfly2_last_topk_idxs_gpu
-            .entry(layer_id)
-            .or_insert_with(|| {
+    fn save_prev_dfly2_topk_gpu(&mut self, layer_ids: &[usize]) -> Result<()> {
+        for &layer_id in layer_ids {
+            let Some((cur_buf, cur_len)) = self.dfly2_last_topk_idxs_gpu.get(&layer_id) else {
+                continue;
+            };
+            let len = *cur_len;
+            let prev = self.dfly2_prev_topk_gpu.entry(layer_id).or_insert_with(|| {
                 let cap = len.max(64).next_power_of_two();
                 (
                     self.stream
-                        .alloc_zeros::<u32>(cap)
-                        .expect("alloc dfly2 topk gpu"),
+                        .alloc_zeros::<i32>(cap)
+                        .expect("alloc dfly2 prev topk gpu"),
                     0,
                 )
             });
-        if len > entry.0.len() {
-            let cap = len.next_power_of_two();
-            entry.0 = self.stream.alloc_zeros::<u32>(cap)?;
+            if len > prev.0.len() {
+                prev.0 = self.stream.alloc_zeros::<i32>(len.next_power_of_two())?;
+            }
+            if len > 0 {
+                self.stream
+                    .memcpy_dtod(&cur_buf.slice(0..len), &mut prev.0.slice_mut(0..len))?;
+            }
+            prev.1 = len;
         }
-        if len > 0 {
-            self.stream
-                .memcpy_htod(idxs, &mut entry.0.slice_mut(0..len))?;
-        }
-        entry.1 = len;
         Ok(())
     }
 
@@ -2938,6 +4974,12 @@ impl Dsv41CudaState {
         for (_, len) in self.dfly2_last_topk_idxs_gpu.values_mut() {
             *len = 0;
         }
+        for (_, len) in self.dfly2_prev_topk_gpu.values_mut() {
+            *len = 0;
+        }
+        for (_, len) in self.dfly2_topk_history_gpu.values_mut() {
+            *len = 0;
+        }
         self.dfly2_last_final_norm_hidden.clear();
         self.stream.memset_zeros(&mut self.last_final_norm_gpu)?;
         self.stream.memset_zeros(&mut self.prev_final_norm_gpu)?;
@@ -2949,6 +4991,10 @@ impl Dsv41CudaState {
     /// Rewinds GPU SWA rings, compressed KV lengths, indexer K lengths, `r=2` Compressor state,
     /// Engram n-gram cursor, and DFly-2 last-token state back to `new_len` — 100% lossless and
     /// GPU-to-GPU (`memcpy_dtod`, zero host SWA downloads/uploads).
+    #[expect(
+        clippy::too_many_lines,
+        reason = "restores GPU SWA rings, compressed/indexer lengths, r=2 compressor state, Engram cursor, and GPU DFly-2 top-K state"
+    )]
     pub fn rollback_to(&mut self, new_len: usize) -> Result<()> {
         if new_len == self.seq_len {
             return Ok(());
@@ -3005,6 +5051,25 @@ impl Dsv41CudaState {
                     &mut self.last_final_norm_gpu.slice_mut(0..d),
                 )?;
             }
+            for &layer_id in &snap.dfly2_gpu_layers {
+                if let Some((prev_buf, prev_len)) = self.dfly2_prev_topk_gpu.get(&layer_id) {
+                    let len = *prev_len;
+                    if let Some((dst_buf, dst_len)) =
+                        self.dfly2_last_topk_idxs_gpu.get_mut(&layer_id)
+                    {
+                        if len > 0 {
+                            self.stream.memcpy_dtod(
+                                &prev_buf.slice(0..len),
+                                &mut dst_buf.slice_mut(0..len),
+                            )?;
+                        }
+                        *dst_len = len;
+                    }
+                } else if let Some((_, dst_len)) = self.dfly2_last_topk_idxs_gpu.get_mut(&layer_id)
+                {
+                    *dst_len = 0;
+                }
+            }
         } else {
             self.dfly2_last_topk_idxs.clear();
             for (&layer_id, hist) in &snap.dfly2_topk_history {
@@ -3023,18 +5088,23 @@ impl Dsv41CudaState {
                     &mut self.last_final_norm_gpu.slice_mut(0..d),
                 )?;
             }
-        }
-        // Keep GPU top-K index cache synchronized with rolled-back `dfly2_last_topk_idxs`.
-        let restored_topk: Vec<(usize, Vec<u32>)> = self
-            .dfly2_last_topk_idxs
-            .iter()
-            .map(|(&k, v)| (k, v.clone()))
-            .collect();
-        for (_, len) in self.dfly2_last_topk_idxs_gpu.values_mut() {
-            *len = 0;
-        }
-        for (layer_id, idxs) in restored_topk {
-            self.sync_dfly2_topk_gpu(layer_id, &idxs)?;
+            for &layer_id in &snap.dfly2_gpu_layers {
+                if let Some((hist_buf, k_slots)) = self.dfly2_topk_history_gpu.get(&layer_id) {
+                    let ks = *k_slots;
+                    if let Some((dst_buf, dst_len)) =
+                        self.dfly2_last_topk_idxs_gpu.get_mut(&layer_id)
+                    {
+                        if ks > 0 {
+                            let off = (delta - 1) * ks;
+                            self.stream.memcpy_dtod(
+                                &hist_buf.slice(off..off + ks),
+                                &mut dst_buf.slice_mut(0..ks),
+                            )?;
+                        }
+                        *dst_len = ks;
+                    }
+                }
+            }
         }
 
         self.seq_len = new_len;
@@ -3065,15 +5135,28 @@ struct FastStageResult {
     argmax_tokens: Vec<u32>,
 }
 
+enum Dsv41DsparkSource {
+    InMemory(Vec<Dsv41MtpLayerWeights>),
+    StreamingDir(PathBuf),
+}
+
 /// Live NVIDIA CUDA engine for a full DeepSeek-V4.1 model or pipeline stage `[stage_start..stage_end)`.
+///
+/// Retains **zero** host `Vec<u8>` layer weights after GPU upload (critical for 121 GiB unified-RAM
+/// systems like DGX Spark where double-buffering 105 GiB of host + device weights would OOM!).
 pub struct Dsv41CudaEngine {
     gpu: Gpu,
     kernels: Arc<Dsv41CudaKernels>,
-    weights: Arc<Dsv41ModelWeights>,
+    config: Dsv41Config,
+    stage_start: usize,
+    stage_end: usize,
+    options: Dsv41CudaOptions,
+    engram_token_map: Option<(Vec<i32>, usize)>,
+    dspark_source: Option<Dsv41DsparkSource>,
     embed_gpu: Option<CudaSlice<u16>>,
     layers: Vec<GpuLayerWeights>,
     final_norm: Option<CudaSlice<u16>>,
-    head: Option<GpuLinearWeight>,
+    head: Option<GpuHeadWeight>,
     ones_hc_dim: CudaSlice<u16>,
     absvq_4d256_cb: CudaSlice<u8>,
     absvq_4096_cb: CudaSlice<u8>,
@@ -3083,17 +5166,28 @@ pub struct Dsv41CudaEngine {
 
 impl Dsv41CudaEngine {
     /// Uploads `weights` (for the stage range `weights.stage_start..weights.stage_end`) onto CUDA
-    /// device `device_ordinal`, compiles/caches the minimal canonical Laminar kernel bundle, and
-    /// prepares GPU embeddings, RoPE tables, and universal AbsVQ codebooks.
+    /// device `device_ordinal` with default options (`Dsv41CudaOptions::for_config`).
+    pub fn new(weights: Arc<Dsv41ModelWeights>, device_ordinal: usize) -> Result<Self> {
+        let opts = Dsv41CudaOptions::for_config(&weights.config);
+        Self::new_with_options(weights, device_ordinal, opts)
+    }
+
+    /// Uploads `weights` onto CUDA device `device_ordinal` with explicit [`Dsv41CudaOptions`]
+    /// (`kv_nvfp4`, `int8_lm_head`). Drops all host layer weights after upload.
     #[expect(
         clippy::too_many_lines,
-        reason = "uploads full stage weights, shared embed/head, codebooks, and RoPE tables cleanly onto CUDA"
+        clippy::needless_pass_by_value,
+        reason = "uploads stage weights onto CUDA while keeping ergonomic Arc<Dsv41ModelWeights> API parity with Dsv41CudaEngine::new"
     )]
-    pub fn new(weights: Arc<Dsv41ModelWeights>, device_ordinal: usize) -> Result<Self> {
+    pub fn new_with_options(
+        weights: Arc<Dsv41ModelWeights>,
+        device_ordinal: usize,
+        options: Dsv41CudaOptions,
+    ) -> Result<Self> {
         let gpu = Gpu::new(device_ordinal)
             .with_context(|| format!("opening CUDA device {device_ordinal} for DeepSeek-V4.1"))?;
         let stream = gpu.stream();
-        let cfg = &weights.config;
+        let cfg = weights.config.clone();
 
         // Detect exact MoE expert formats across backbone AND built-in DSpark `mtp.*` layers.
         let mut has_bf16_exp = false;
@@ -3163,101 +5257,15 @@ impl Dsv41CudaEngine {
         }
         let kernels = Arc::new(Dsv41CudaKernels::compile_and_load(&gpu, &bundle_spec)?);
 
-        // Upload shared embedding table to GPU (used by Stage 0, DSpark, and DFly-2).
         let embed_gpu = weights
             .embed
             .as_ref()
             .map(|e| upload_bf16_table(stream, e))
             .transpose()?;
 
-        // Upload per-layer weights.
-        let hc = cfg.hc_mult;
-        let d = cfg.hidden_size;
         let mut gpu_layers = Vec::with_capacity(weights.layers.len());
         for lw in &weights.layers {
-            let engram = if let Some(ref eng) = lw.engram {
-                let wk = GpuLinearWeight::upload_row_slice(stream, &eng.wkv, 0, hc * d)?;
-                let wv = GpuLinearWeight::upload_row_slice(stream, &eng.wkv, hc * d, d)?;
-                let qk_prod: Vec<u16> = eng
-                    .q_weight
-                    .iter()
-                    .zip(&eng.k_weight)
-                    .map(|(&q, &k)| bf16::from_f32(q * k).to_bits())
-                    .collect();
-                Some(GpuEngramWeights {
-                    layer_hash_index: eng.layer_hash_index,
-                    table: eng.table.clone(),
-                    wk,
-                    wv,
-                    qk_weight: stream.clone_htod(&qk_prod)?,
-                    in_dim: eng.wkv.in_dim(),
-                })
-            } else {
-                None
-            };
-
-            let wo_a_groups =
-                upload_wo_a_groups(stream, &lw.attn.wo_a, cfg.o_groups, cfg.o_lora_rank)?;
-
-            let compressor = if let Some(ref comp) = lw.attn.compressor {
-                Some(GpuCompressorWeights {
-                    norm_bf16: stream.clone_htod(&f32_slice_to_bf16_bits(&comp.norm))?,
-                    norm_f32: comp.norm.clone(),
-                    wkv: GpuLinearWeight::upload(stream, &comp.wkv)?,
-                    wgate: comp
-                        .wgate
-                        .as_ref()
-                        .map(|wg| GpuLinearWeight::upload(stream, wg))
-                        .transpose()?,
-                })
-            } else {
-                None
-            };
-
-            let indexer = if let Some(ref idx) = lw.attn.indexer {
-                Some(GpuIndexerWeights {
-                    owns_k: idx.owns_k,
-                    wq_b: GpuLinearWeight::upload(stream, &idx.wq_b)?,
-                    weights_proj: GpuLinearWeight::upload(stream, &idx.weights_proj)?,
-                    wk: idx
-                        .wk
-                        .as_ref()
-                        .map(|w| GpuLinearWeight::upload(stream, w))
-                        .transpose()?,
-                    k_norm_bf16: idx
-                        .k_norm
-                        .as_ref()
-                        .map(|n| stream.clone_htod(&f32_slice_to_bf16_bits(n)))
-                        .transpose()?,
-                })
-            } else {
-                None
-            };
-
-            let attn = GpuAttentionWeights {
-                attn_sink: stream.clone_htod(&lw.attn.attn_sink)?,
-                wq_a: GpuLinearWeight::upload(stream, &lw.attn.wq_a)?,
-                q_norm: stream.clone_htod(&f32_slice_to_bf16_bits(&lw.attn.q_norm))?,
-                wq_b: GpuLinearWeight::upload(stream, &lw.attn.wq_b)?,
-                wkv: GpuLinearWeight::upload(stream, &lw.attn.wkv)?,
-                kv_norm: stream.clone_htod(&f32_slice_to_bf16_bits(&lw.attn.kv_norm))?,
-                wo_a_groups,
-                wo_b: GpuLinearWeight::upload(stream, &lw.attn.wo_b)?,
-                compressor,
-                indexer,
-            };
-
-            let ffn = GpuMoeWeights::upload(stream, &lw.ffn)?;
-            gpu_layers.push(GpuLayerWeights {
-                layer_id: lw.layer_id,
-                engram,
-                attn_norm: stream.clone_htod(&f32_slice_to_bf16_bits(&lw.attn_norm))?,
-                attn,
-                ffn_norm: stream.clone_htod(&f32_slice_to_bf16_bits(&lw.ffn_norm))?,
-                ffn,
-                hc_attn: GpuHcWeights::upload(stream, &lw.hc_attn, hc, d)?,
-                hc_ffn: GpuHcWeights::upload(stream, &lw.hc_ffn, hc, d)?,
-            });
+            gpu_layers.push(GpuLayerWeights::upload(stream, &cfg, lw)?);
         }
 
         let final_norm = weights
@@ -3268,40 +5276,243 @@ impl Dsv41CudaEngine {
         let head = weights
             .head
             .as_ref()
-            .map(|h| GpuLinearWeight::upload(stream, h))
+            .map(|h| GpuHeadWeight::upload(stream, h, options.int8_lm_head))
             .transpose()?;
 
+        let dspark_source = if !weights.mtp.is_empty() && cfg.dspark_block_size > 0 {
+            Some(Dsv41DsparkSource::InMemory(weights.mtp.clone()))
+        } else {
+            None
+        };
+
+        Self::finish_init(
+            gpu,
+            kernels,
+            cfg,
+            weights.stage_start,
+            weights.stage_end,
+            options,
+            weights.engram_token_map.clone(),
+            dspark_source,
+            embed_gpu,
+            gpu_layers,
+            final_norm,
+            head,
+        )
+    }
+
+    /// Streams a raw or packed (`dsv41_quant.json`) DeepSeek-V4.1 checkpoint (or pipeline stage)
+    /// **1 layer at a time** from disk directly onto CUDA device `device_ordinal`, immediately
+    /// dropping each host layer after upload (`~105 GiB` peak unified RAM instead of `~210 GiB`!).
+    pub fn load_dir_streaming(
+        dir: &Path,
+        stage_range: Option<(usize, usize)>,
+        engram_cache_bytes: usize,
+        device_ordinal: usize,
+    ) -> Result<Self> {
+        let cfg = Dsv41Config::from_dir(dir)?;
+        let opts = Dsv41CudaOptions::for_config(&cfg);
+        Self::load_dir_streaming_with_options(
+            dir,
+            stage_range,
+            engram_cache_bytes,
+            device_ordinal,
+            opts,
+        )
+    }
+
+    /// Streaming 1-layer-at-a-time CUDA loader with explicit [`Dsv41CudaOptions`] (`kv_nvfp4`,
+    /// `int8_lm_head`). Keeps **zero** host `Vec<u8>` layer weights in RAM after upload.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "streams embed, 1-layer-at-a-time GPU uploads, norm/head, and Engram disk handles with zero host layer retention"
+    )]
+    pub fn load_dir_streaming_with_options(
+        dir: &Path,
+        stage_range: Option<(usize, usize)>,
+        engram_cache_bytes: usize,
+        device_ordinal: usize,
+        options: Dsv41CudaOptions,
+    ) -> Result<Self> {
+        let cfg = Dsv41Config::from_dir(dir)?;
+        let manifest = Dsv41QuantManifest::load_optional(dir)?;
+        let (stage_start, stage_end) = match stage_range.or_else(|| manifest.as_ref()?.stage) {
+            Some((s, e)) => {
+                ensure!(
+                    s < e && e <= cfg.num_hidden_layers,
+                    "invalid stage range ({s}, {e}) for num_hidden_layers={}",
+                    cfg.num_hidden_layers
+                );
+                (s, e)
+            }
+            None => (0, cfg.num_hidden_layers),
+        };
+
+        let gpu = Gpu::new(device_ordinal)
+            .with_context(|| format!("opening CUDA device {device_ordinal} for DeepSeek-V4.1"))?;
+        let stream = gpu.stream();
+        let mut reader = SafetensorsShardIndex::open(dir)?;
+
+        // Detect exact MoE expert formats from headers + manifest alone (0 weight bytes loaded!).
+        let (has_bf16_exp, has_absvq, has_mxfp4, has_nvfp4_pe) =
+            reader.detect_dsv41_moe_families(stage_start, stage_end, &cfg, manifest.as_ref());
+        let mut bundle_spec = canonical_bundle_spec_for_dsv41(has_absvq, has_mxfp4, has_nvfp4_pe);
+        if has_bf16_exp && (has_absvq || has_mxfp4 || has_nvfp4_pe) {
+            bundle_spec.moe = CanonicalMoeKind::All;
+        }
+        let kernels = Arc::new(Dsv41CudaKernels::compile_and_load(&gpu, &bundle_spec)?);
+
+        let is_first = stage_start == 0;
+        let is_last = stage_end == cfg.num_hidden_layers;
+
+        // Zero-copy mmap -> CUDA upload of embed, then immediately evict unused shard(s).
+        let embed_gpu = if (is_first || is_last) && reader.contains("embed.weight") {
+            let uploaded = upload_bf16_table_from_reader(stream, &mut reader, "embed")?;
+            stream.synchronize()?;
+            let keep = reader.shard_paths_needed_after(stage_start, stage_end, is_last);
+            reader.evict_mmap_shards_not_in(&keep);
+            Some(uploaded)
+        } else {
+            None
+        };
+
+        // Open EngramDiskStore only for Engram layers owned by this stage.
+        let stage_engram_layers: Vec<usize> = cfg
+            .engram_layer_ids
+            .iter()
+            .copied()
+            .filter(|&l| l >= stage_start && l < stage_end)
+            .collect();
+        let engram_store = if stage_engram_layers.is_empty() {
+            None
+        } else {
+            Some(Arc::new(EngramDiskStore::open_from_dir(
+                dir,
+                &stage_engram_layers,
+                engram_cache_bytes,
+            )?))
+        };
+        let engram_token_map = if stage_engram_layers.is_empty() {
+            None
+        } else {
+            Some(load_or_build_compressed_token_map(dir)?)
+        };
+
+        // Stream 1 decoder layer at a time directly from mmap -> CUDA (`POSIX_FADV_SEQUENTIAL`
+        // + `MADV_SEQUENTIAL`), then synchronize and immediately evict finished shards from OS
+        // page cache (`MADV_DONTNEED` + `POSIX_FADV_DONTNEED`) so unified RAM stays flat!
+        let mut gpu_layers = Vec::with_capacity(stage_end - stage_start);
+        for l in stage_start..stage_end {
+            let gpu_layer = upload_layer_from_reader(
+                stream,
+                &mut reader,
+                l,
+                &cfg,
+                manifest.as_ref(),
+                engram_store.as_ref(),
+                &stage_engram_layers,
+            )?;
+            gpu_layers.push(gpu_layer);
+            stream.synchronize()?;
+            let keep = reader.shard_paths_needed_after(l + 1, stage_end, is_last);
+            reader.evict_mmap_shards_not_in(&keep);
+        }
+
+        let final_norm = if is_last {
+            let norm_host = reader.mmap_f32_vec("norm.weight")?;
+            Some(stream.clone_htod(&f32_slice_to_bf16_bits(&norm_host))?)
+        } else {
+            None
+        };
+        let head = if is_last {
+            Some(upload_head_from_reader(
+                stream,
+                &mut reader,
+                "head",
+                options.int8_lm_head,
+            )?)
+        } else {
+            None
+        };
+        stream.synchronize()?;
+        reader.evict_all_mmap_shards();
+
+        let has_mtp = is_last
+            && cfg.dspark_block_size > 0
+            && cfg.num_nextn_predict_layers > 0
+            && reader.contains("mtp.0.attn_norm.weight");
+        let dspark_source = has_mtp.then(|| Dsv41DsparkSource::StreamingDir(dir.to_path_buf()));
+
+        Self::finish_init(
+            gpu,
+            kernels,
+            cfg,
+            stage_start,
+            stage_end,
+            options,
+            engram_token_map,
+            dspark_source,
+            embed_gpu,
+            gpu_layers,
+            final_norm,
+            head,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "shared constructor finalizer")]
+    fn finish_init(
+        gpu: Gpu,
+        kernels: Arc<Dsv41CudaKernels>,
+        config: Dsv41Config,
+        stage_start: usize,
+        stage_end: usize,
+        options: Dsv41CudaOptions,
+        engram_token_map: Option<(Vec<i32>, usize)>,
+        dspark_source: Option<Dsv41DsparkSource>,
+        embed_gpu: Option<CudaSlice<u16>>,
+        layers: Vec<GpuLayerWeights>,
+        final_norm: Option<CudaSlice<u16>>,
+        head: Option<GpuHeadWeight>,
+    ) -> Result<Self> {
+        let stream = gpu.stream();
+        let hc = config.hc_mult;
+        let d = config.hidden_size;
         let ones_hc = vec![bf16::ONE.to_bits(); hc * d];
         let ones_hc_dim = stream.clone_htod(&ones_hc)?;
         let absvq_4d256_cb = stream.clone_htod(ABSVQ_4D256_CB.as_slice())?;
         let absvq_4096_cb = stream.clone_htod(ABSVQ_4096_CB.as_slice())?;
 
         let swa_inv = precompute_rope_inv_freq(
-            cfg.qk_rope_head_dim,
-            cfg.rope_theta,
+            config.qk_rope_head_dim,
+            config.rope_theta,
             0,
             1.0,
-            cfg.rope_scaling.beta_fast,
-            cfg.rope_scaling.beta_slow,
+            config.rope_scaling.beta_fast,
+            config.rope_scaling.beta_slow,
         );
         let comp_inv = precompute_rope_inv_freq(
-            cfg.qk_rope_head_dim,
-            cfg.compress_rope_theta,
-            cfg.rope_scaling.original_max_position_embeddings,
-            cfg.rope_scaling.factor,
-            cfg.rope_scaling.beta_fast,
-            cfg.rope_scaling.beta_slow,
+            config.qk_rope_head_dim,
+            config.compress_rope_theta,
+            config.rope_scaling.original_max_position_embeddings,
+            config.rope_scaling.factor,
+            config.rope_scaling.beta_fast,
+            config.rope_scaling.beta_slow,
         );
-        let init_rope = cfg.max_position_embeddings.clamp(256, 4096);
+        let init_rope = config.max_position_embeddings.clamp(256, 4096);
         let swa_rope = RopeTableGpu::new(stream, swa_inv, init_rope)?;
         let compress_rope = RopeTableGpu::new(stream, comp_inv, init_rope)?;
 
         Ok(Self {
             gpu,
             kernels,
-            weights,
+            config,
+            stage_start,
+            stage_end,
+            options,
+            engram_token_map,
+            dspark_source,
             embed_gpu,
-            layers: gpu_layers,
+            layers,
             final_norm,
             head,
             ones_hc_dim,
@@ -3313,13 +5524,33 @@ impl Dsv41CudaEngine {
     }
 
     #[must_use]
-    pub fn config(&self) -> &Dsv41Config {
-        &self.weights.config
+    pub const fn config(&self) -> &Dsv41Config {
+        &self.config
     }
 
     #[must_use]
-    pub fn weights(&self) -> &Arc<Dsv41ModelWeights> {
-        &self.weights
+    pub const fn stage_start(&self) -> usize {
+        self.stage_start
+    }
+
+    #[must_use]
+    pub const fn stage_end(&self) -> usize {
+        self.stage_end
+    }
+
+    #[must_use]
+    pub const fn options(&self) -> Dsv41CudaOptions {
+        self.options
+    }
+
+    #[must_use]
+    pub fn has_engram(&self) -> bool {
+        self.layers.iter().any(|l| l.engram.is_some())
+    }
+
+    #[must_use]
+    pub const fn has_dspark(&self) -> bool {
+        self.dspark_source.is_some()
     }
 
     #[must_use]
@@ -3335,12 +5566,12 @@ impl Dsv41CudaEngine {
     /// Allocates fresh per-sequence GPU KV / Compressor / Indexer / Engram state + persistent
     /// scratch arena for this stage.
     pub fn new_state(&self) -> Result<Dsv41CudaState> {
-        let cfg = &self.weights.config;
+        let cfg = &self.config;
         let stream = self.gpu.stream();
-        let mut layers = Vec::with_capacity(self.weights.layers.len());
-        let mut win_undo_gpu = Vec::with_capacity(self.weights.layers.len());
-        for l in self.weights.stage_start..self.weights.stage_end {
-            layers.push(GpuLayerKvState::new(stream, cfg, l)?);
+        let mut layers = Vec::with_capacity(self.layers.len());
+        let mut win_undo_gpu = Vec::with_capacity(self.layers.len());
+        for l in self.stage_start..self.stage_end {
+            layers.push(GpuLayerKvState::new(stream, cfg, l, self.options.kv_nvfp4)?);
             win_undo_gpu.push(stream.alloc_zeros::<u16>(8 * cfg.head_dim)?);
         }
         let max_engram_in = self
@@ -3350,13 +5581,12 @@ impl Dsv41CudaEngine {
             .max()
             .unwrap_or(0);
         let scratch = Box::new(GpuScratchArena::new(stream, cfg, max_engram_in, 16)?);
-        let has_stage_engram = self.layers.iter().any(|l| l.engram.is_some());
+        let has_stage_engram = self.has_engram();
         let engram_hash = if has_stage_engram {
             let layout = cfg
                 .engram_layout()?
                 .ok_or_else(|| anyhow::anyhow!("engram layer present without valid layout"))?;
             let (token_map, compressed_vocab) = self
-                .weights
                 .engram_token_map
                 .clone()
                 .ok_or_else(|| anyhow::anyhow!("missing engram_token_map"))?;
@@ -3374,8 +5604,8 @@ impl Dsv41CudaEngine {
         Ok(Dsv41CudaState {
             stream: Arc::clone(stream),
             seq_len: 0,
-            stage_start: self.weights.stage_start,
-            stage_end: self.weights.stage_end,
+            stage_start: self.stage_start,
+            stage_end: self.stage_end,
             hidden_size: d,
             layers,
             scratch,
@@ -3383,6 +5613,8 @@ impl Dsv41CudaEngine {
             engram_hash,
             dfly2_last_topk_idxs: BTreeMap::new(),
             dfly2_last_topk_idxs_gpu: BTreeMap::new(),
+            dfly2_prev_topk_gpu: BTreeMap::new(),
+            dfly2_topk_history_gpu: BTreeMap::new(),
             dfly2_last_final_norm_hidden: Vec::new(),
             last_final_norm_gpu: stream.alloc_zeros::<u16>(d)?,
             prev_final_norm_gpu: stream.alloc_zeros::<u16>(d)?,
@@ -3427,13 +5659,13 @@ impl Dsv41CudaEngine {
         capture: &Dsv41CaptureOpts,
         fwd_mode: GpuForwardMode,
     ) -> Result<FastStageResult> {
-        let cfg = &self.weights.config;
+        let cfg = &self.config;
         let stream = self.gpu.stream();
         let d = cfg.hidden_size;
         let hc = cfg.hc_mult;
         let inter = cfg.moe_intermediate_size;
-        let is_first = self.weights.stage_start == 0;
-        let is_last = self.weights.stage_end == cfg.num_hidden_layers;
+        let is_first = self.stage_start == 0;
+        let is_last = self.stage_end == cfg.num_hidden_layers;
 
         ensure!(
             start_pos == state.seq_len,
@@ -3562,11 +5794,16 @@ impl Dsv41CudaEngine {
         };
         let prev_dfly2_topk_idxs = state.dfly2_last_topk_idxs.clone();
         let prev_final_norm_hidden = state.dfly2_last_final_norm_hidden.clone();
-        if capture.record_rollback_snapshot && is_last {
-            stream.memcpy_dtod(
-                &state.last_final_norm_gpu.slice(0..d),
-                &mut state.prev_final_norm_gpu.slice_mut(0..d),
-            )?;
+        if capture.record_rollback_snapshot {
+            if is_last {
+                stream.memcpy_dtod(
+                    &state.last_final_norm_gpu.slice(0..d),
+                    &mut state.prev_final_norm_gpu.slice_mut(0..d),
+                )?;
+            }
+            if !capture.capture_dfly2_target_layers.is_empty() {
+                state.save_prev_dfly2_topk_gpu(&capture.capture_dfly2_target_layers)?;
+            }
         }
 
         // Capture accumulators.
@@ -3575,10 +5812,11 @@ impl Dsv41CudaEngine {
         let mut dflash_taps: Vec<Vec<f32>> = vec![Vec::new(); capture.dflash_tap_layers.len()];
         let mut dfly2_topk_idxs_per_layer: BTreeMap<usize, Vec<Vec<u32>>> = BTreeMap::new();
 
-        // Intra-stage shared attention state.
+        // Intra-stage shared attention state (100% GPU-resident via `state.scratch.active_topk_gpu`).
         let mut active_kv_source_local: Option<usize> = None;
-        let mut active_topk_idxs: Vec<Vec<usize>> = vec![Vec::new(); seq_len];
-        let mut active_candidates: Vec<Vec<bool>> = vec![Vec::new(); seq_len];
+        let mut active_comp_len_max: usize = 0;
+        let mut cand_all_valid: bool = true;
+        let mut cand_num_blocks: usize = 0;
 
         for (li, lw) in self.layers.iter().enumerate() {
             let layer_id = lw.layer_id;
@@ -3734,13 +5972,6 @@ impl Dsv41CudaEngine {
                 active_kv_source_local = Some(li);
             }
 
-            let mut step_topk_for_dfly = if capture.capture_dfly2_target_layers.contains(&layer_id)
-            {
-                Some(Vec::with_capacity(seq_len))
-            } else {
-                None
-            };
-
             self.run_layer_attention_gpu(
                 &lw.attn,
                 layer_id,
@@ -3753,8 +5984,9 @@ impl Dsv41CudaEngine {
                 start_pos,
                 &mut state.layers,
                 &mut state.scratch,
-                &mut active_topk_idxs,
-                &mut active_candidates,
+                &mut active_comp_len_max,
+                &mut cand_all_valid,
+                &mut cand_num_blocks,
                 if capture.record_rollback_snapshot {
                     Some((&mut win_undo_slots[li], &mut state.win_undo_gpu[li]))
                 } else {
@@ -3765,15 +5997,87 @@ impl Dsv41CudaEngine {
                 } else {
                     None
                 },
-                step_topk_for_dfly.as_mut(),
             )?;
 
-            if let Some(per_tok) = step_topk_for_dfly {
-                if let Some(last) = per_tok.last() {
-                    state.dfly2_last_topk_idxs.insert(layer_id, last.clone());
-                    state.sync_dfly2_topk_gpu(layer_id, last)?;
+            if capture.capture_dfly2_target_layers.contains(&layer_id) {
+                let k_slots = if ratio > 0 && active_comp_len_max > 0 {
+                    cfg.index_topk
+                } else {
+                    0
+                };
+                // Keep DFly-2 target top-K indices 100% GPU-resident (zero host sync!).
+                let active_topk_src = &state.scratch.active_topk_gpu;
+                let entry = state
+                    .dfly2_last_topk_idxs_gpu
+                    .entry(layer_id)
+                    .or_insert_with(|| {
+                        let cap = k_slots.max(64).next_power_of_two();
+                        (
+                            stream
+                                .alloc_zeros::<i32>(cap)
+                                .expect("alloc dfly2 topk gpu"),
+                            0,
+                        )
+                    });
+                if k_slots > entry.0.len() {
+                    entry.0 = stream.alloc_zeros::<i32>(k_slots.next_power_of_two())?;
                 }
-                dfly2_topk_idxs_per_layer.insert(layer_id, per_tok);
+                if k_slots > 0 {
+                    let last_off = (seq_len - 1) * k_slots;
+                    stream.memcpy_dtod(
+                        &active_topk_src.slice(last_off..last_off + k_slots),
+                        &mut entry.0.slice_mut(0..k_slots),
+                    )?;
+                }
+                entry.1 = k_slots;
+
+                if capture.record_rollback_snapshot {
+                    let total = seq_len * k_slots;
+                    let hist = state
+                        .dfly2_topk_history_gpu
+                        .entry(layer_id)
+                        .or_insert_with(|| {
+                            let cap = total.max(64).next_power_of_two();
+                            (
+                                stream
+                                    .alloc_zeros::<i32>(cap)
+                                    .expect("alloc dfly2 topk history gpu"),
+                                0,
+                            )
+                        });
+                    if total > hist.0.len() {
+                        hist.0 = stream.alloc_zeros::<i32>(total.next_power_of_two())?;
+                    }
+                    if total > 0 {
+                        stream.memcpy_dtod(
+                            &active_topk_src.slice(0..total),
+                            &mut hist.0.slice_mut(0..total),
+                        )?;
+                    }
+                    hist.1 = k_slots;
+                }
+
+                // Populate host `Vec<u32>` mirror ONLY for `HostFull` public API callers.
+                if fwd_mode == GpuForwardMode::HostFull {
+                    let per_tok: Vec<Vec<u32>> = if k_slots > 0 {
+                        let raw_i32 =
+                            stream.clone_dtoh(&active_topk_src.slice(0..seq_len * k_slots))?;
+                        (0..seq_len)
+                            .map(|t| {
+                                raw_i32[t * k_slots..(t + 1) * k_slots]
+                                    .iter()
+                                    .filter_map(|&v| u32::try_from(v).ok())
+                                    .collect()
+                            })
+                            .collect()
+                    } else {
+                        vec![Vec::new(); seq_len]
+                    };
+                    if let Some(last) = per_tok.last() {
+                        state.dfly2_last_topk_idxs.insert(layer_id, last.clone());
+                    }
+                    dfly2_topk_idxs_per_layer.insert(layer_id, per_tok);
+                }
             }
 
             self.kernels.launch_mhc_post(
@@ -3831,7 +6135,6 @@ impl Dsv41CudaEngine {
             self.kernels.run_moe_gpu(
                 stream,
                 &lw.ffn,
-                Some(&self.weights.layers[li].ffn),
                 &self.absvq_4d256_cb,
                 &self.absvq_4096_cb,
                 &state.scratch.x_in_gpu,
@@ -3839,7 +6142,8 @@ impl Dsv41CudaEngine {
                 &state.scratch.scratch_router_logits,
                 &state.scratch.topk_ids,
                 &state.scratch.topk_weights,
-                &mut state.scratch.scratch_moe_hidden,
+                &state.scratch.csr,
+                &state.scratch.scratch_moe_hidden,
                 &state.scratch.sh_gate,
                 &state.scratch.sh_up,
                 &state.scratch.sh_act,
@@ -3952,23 +6256,17 @@ impl Dsv41CudaEngine {
                 state.scratch.x_in_gpu.device_ptr(stream).0
                     + ((seq_len - 1) * d * size_of::<u16>()) as u64
             };
-            self.kernels.launch_linear(
+            self.kernels.launch_head_to_f32(
                 stream,
                 head_w,
                 x_head_ptr,
                 state.scratch.logits_bf16.device_ptr(stream).0,
+                state.scratch.logits_f32.device_ptr(stream).0,
                 n_logit_rows,
             )?;
 
             let logits_opt = match fwd_mode {
                 GpuForwardMode::GpuArgmaxLast | GpuForwardMode::GpuArgmaxAll => {
-                    self.kernels.launch_bf16_to_f32_scale(
-                        stream,
-                        state.scratch.logits_bf16.device_ptr(stream).0,
-                        state.scratch.logits_f32.device_ptr(stream).0,
-                        n_logit_rows * vocab,
-                        1.0,
-                    )?;
                     self.kernels.launch_argmax_f32(
                         stream,
                         state.scratch.logits_f32.device_ptr(stream).0,
@@ -3983,11 +6281,9 @@ impl Dsv41CudaEngine {
                 }
                 GpuForwardMode::HostFull
                 | GpuForwardMode::GpuLogitsLast
-                | GpuForwardMode::GpuLogitsAll => {
-                    let raw = stream
-                        .clone_dtoh(&state.scratch.logits_bf16.slice(0..n_logit_rows * vocab))?;
-                    Some(bf16_bits_slice_to_f32(&raw))
-                }
+                | GpuForwardMode::GpuLogitsAll => Some(
+                    stream.clone_dtoh(&state.scratch.logits_f32.slice(0..n_logit_rows * vocab))?,
+                ),
             };
             (logits_opt, fn_opt, fn_hist)
         } else {
@@ -4036,6 +6332,7 @@ impl Dsv41CudaEngine {
                 dfly2_topk_history: dfly2_topk_idxs_per_layer.clone(),
                 final_norm_history,
                 has_gpu_final_norm: is_last,
+                dfly2_gpu_layers: capture.capture_dfly2_target_layers.clone(),
             })
         } else {
             None
@@ -4068,13 +6365,17 @@ impl Dsv41CudaEngine {
     /// Builds a host-side DFly-2 target context snapshot from GPU `state` (for host parity / CPU
     /// drafter inspection). GPU-resident [`Dsv41CudaDfly2`] reads GPU KV caches directly without
     /// calling this method!
+    #[expect(
+        clippy::too_many_lines,
+        reason = "builds host-side DFly-2 target snapshot from BF16 or packed NVFP4 GPU caches"
+    )]
     pub fn build_dfly2_target_state(
         &self,
         state: &Dsv41CudaState,
         target_kv_layers: &[usize],
         target_index_layers: &[usize],
     ) -> Result<Dsv41Dfly2TargetState> {
-        let cfg = &self.weights.config;
+        let cfg = &self.config;
         let stream = self.gpu.stream();
         let hd = cfg.head_dim;
         ensure!(
@@ -4117,21 +6418,55 @@ impl Dsv41CudaEngine {
                 }
             }
 
-            if let Some(kv_src_id) = cfg.kv_source_for_layer(kv_layer)
-                && let Some(idxs) = state.dfly2_last_topk_idxs.get(&idx_layer)
-            {
-                let src_local = kv_src_id - state.stage_start;
-                let src_ls = &state.layers[src_local];
-                let comp_len = src_ls.compress_len;
-                for &idx_u32 in idxs {
-                    let idx = idx_u32 as usize;
-                    if idx < comp_len {
-                        let row_bf16 = stream
-                            .clone_dtoh(&src_ls.compress_kv_gpu.slice(idx * hd..(idx + 1) * hd))?;
-                        for b in row_bf16 {
-                            keys.push(bf16_bits_to_f32(b));
+            if let Some(kv_src_id) = cfg.kv_source_for_layer(kv_layer) {
+                let idxs_vec: Vec<u32> = if let Some(host_idxs) =
+                    state.dfly2_last_topk_idxs.get(&idx_layer)
+                {
+                    host_idxs.clone()
+                } else if let Some((gpu_buf, len)) = state.dfly2_last_topk_idxs_gpu.get(&idx_layer)
+                    && *len > 0
+                {
+                    stream
+                        .clone_dtoh(&gpu_buf.slice(0..*len))?
+                        .into_iter()
+                        .filter_map(|v| u32::try_from(v).ok())
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                if !idxs_vec.is_empty() {
+                    let src_local = kv_src_id - state.stage_start;
+                    let src_ls = &state.layers[src_local];
+                    let comp_len = src_ls.compress_len;
+                    let half_d = hd / 2;
+                    let n_blk = hd / 16;
+                    let mut deq_tmp = vec![0.0f32; hd];
+                    for idx_u32 in idxs_vec {
+                        let idx = idx_u32 as usize;
+                        if idx < comp_len {
+                            if src_ls.kv_nvfp4 {
+                                let q_row = stream.clone_dtoh(
+                                    &src_ls
+                                        .compress_kv_q_gpu
+                                        .slice(idx * half_d..(idx + 1) * half_d),
+                                )?;
+                                let s_row = stream.clone_dtoh(
+                                    &src_ls
+                                        .compress_kv_s_gpu
+                                        .slice(idx * n_blk..(idx + 1) * n_blk),
+                                )?;
+                                dequant_nvfp4_row(&q_row, &s_row, 1.0, &mut deq_tmp);
+                                keys.extend_from_slice(&deq_tmp);
+                            } else {
+                                let row_bf16 = stream.clone_dtoh(
+                                    &src_ls.compress_kv_gpu.slice(idx * hd..(idx + 1) * hd),
+                                )?;
+                                for b in row_bf16 {
+                                    keys.push(bf16_bits_to_f32(b));
+                                }
+                            }
+                            num_keys += 1;
                         }
-                        num_keys += 1;
                     }
                 }
             }
@@ -4157,7 +6492,7 @@ impl Dsv41CudaEngine {
     #[expect(
         clippy::too_many_arguments,
         clippy::too_many_lines,
-        reason = "GPU attention sub-block using pre-allocated scratch arena: Q/SWA/Compressor/Indexer/SparseAttn/InverseRoPE/GroupedWoA/WoB"
+        reason = "GPU attention sub-block using pre-allocated scratch arena: Q/SWA/Compressor/GPU-TopK-Indexer/NVFP4-or-BF16-SparseAttn/InverseRoPE/GroupedWoA/WoB"
     )]
     fn run_layer_attention_gpu(
         &self,
@@ -4172,13 +6507,13 @@ impl Dsv41CudaEngine {
         start_pos: usize,
         layer_states: &mut [GpuLayerKvState],
         scratch: &mut GpuScratchArena,
-        active_topk_idxs: &mut [Vec<usize>],
-        active_candidates: &mut [Vec<bool>],
+        active_comp_len_max: &mut usize,
+        cand_all_valid: &mut bool,
+        cand_num_blocks: &mut usize,
         mut win_undo: Option<(&mut Vec<usize>, &mut CudaSlice<u16>)>,
         mut comp_undo: Option<&mut Vec<(Vec<f32>, Vec<f32>)>>,
-        mut dfly2_topk_out: Option<&mut Vec<Vec<u32>>>,
     ) -> Result<()> {
-        let cfg = &self.weights.config;
+        let cfg = &self.config;
         let stream = self.gpu.stream();
         let nh = cfg.num_attention_heads;
         let hd = cfg.head_dim;
@@ -4186,6 +6521,7 @@ impl Dsv41CudaEngine {
         let rope_dim = cfg.qk_rope_head_dim;
         let win = cfg.sliding_window;
         let scale = 1.0 / (hd as f32).sqrt();
+        let kv_nvfp4 = self.options.kv_nvfp4;
 
         let (cos_ptr, sin_ptr) = if ratio > 0 {
             let guard = self.compress_rope.lock().expect("compress_rope lock");
@@ -4469,14 +6805,24 @@ impl Dsv41CudaEngine {
                 }
 
                 let comp_len_max = layer_states[kv_src_local].index_k_len;
+                *active_comp_len_max = comp_len_max;
                 if comp_len_max == 0 {
-                    for t in 0..seq_len {
-                        active_topk_idxs[t].clear();
-                        if is_cand_src {
-                            active_candidates[t].clear();
-                        }
+                    self.kernels.launch_fill_i32(
+                        stream,
+                        scratch.active_topk_gpu.device_ptr(stream).0,
+                        seq_len * cfg.index_topk,
+                        -1,
+                    )?;
+                    if is_cand_src {
+                        *cand_all_valid = true;
+                        *cand_num_blocks = 0;
                     }
                 } else {
+                    ensure!(
+                        cfg.index_topk <= 512,
+                        "GPU laminar_topk_f32_i32 requires index_topk <= 512 (got {})",
+                        cfg.index_topk
+                    );
                     self.kernels.launch_linear(
                         stream,
                         &indexer.wq_b,
@@ -4524,54 +6870,147 @@ impl Dsv41CudaEngine {
                         idx_hd,
                         comp_len_max,
                     )?;
-                    let scores_host = stream
-                        .clone_dtoh(&scratch.scratch_scores.slice(0..seq_len * comp_len_max))?;
+                    if seq_len > 1 {
+                        self.kernels.launch_indexer_causal_mask_f32(
+                            stream,
+                            scratch.scratch_scores.device_ptr(stream).0,
+                            seq_len,
+                            comp_len_max,
+                            start_pos,
+                            ratio,
+                        )?;
+                    }
 
-                    for t in 0..seq_len {
-                        let pos = start_pos + t;
-                        let comp_len_t = (pos + 1) / ratio;
-                        if comp_len_t == 0 {
-                            active_topk_idxs[t].clear();
-                            if is_cand_src {
-                                active_candidates[t].clear();
-                            }
-                            continue;
-                        }
-                        let row_scores =
-                            &scores_host[t * comp_len_max..t * comp_len_max + comp_len_t];
-                        let mut masked_scores = row_scores.to_vec();
-                        if is_cand_src {
-                            active_candidates[t] = select_candidate_blocks(
-                                &masked_scores,
-                                comp_len_t,
-                                cfg.candidate_topk_blocks,
-                                cfg.candidate_block_size,
-                            );
-                        } else if uses_cands {
-                            let cands = &active_candidates[t];
-                            for (j, sc) in masked_scores.iter_mut().enumerate().take(comp_len_t) {
-                                if !cands.get(j).copied().unwrap_or(false) {
-                                    *sc = f32::NEG_INFINITY;
+                    // Candidate block selection / filtering on GPU (zero host sync for
+                    // num_blocks <= candidate_topk_blocks OR candidate_topk_blocks <= 512!).
+                    let cand_bs = cfg.candidate_block_size;
+                    let cand_topk = cfg.candidate_topk_blocks;
+                    if is_cand_src {
+                        if cand_bs == 0 || cand_topk == 0 {
+                            *cand_all_valid = false;
+                            *cand_num_blocks = 0;
+                        } else {
+                            let n_blocks = comp_len_max.div_ceil(cand_bs);
+                            if n_blocks <= cand_topk {
+                                *cand_all_valid = true;
+                                *cand_num_blocks = n_blocks;
+                            } else {
+                                scratch.ensure_cand_buffers(
+                                    stream,
+                                    seq_len * n_blocks,
+                                    seq_len * cand_topk,
+                                )?;
+                                self.kernels.launch_block_max_scores_f32(
+                                    stream,
+                                    scratch.scratch_scores.device_ptr(stream).0,
+                                    scratch.cand_block_scores_gpu.device_ptr(stream).0,
+                                    seq_len,
+                                    comp_len_max,
+                                    n_blocks,
+                                    cand_bs,
+                                    start_pos,
+                                    ratio,
+                                )?;
+                                if cand_topk <= 512 {
+                                    self.kernels.launch_topk_f32_i32(
+                                        stream,
+                                        scratch.cand_block_scores_gpu.device_ptr(stream).0,
+                                        scratch.cand_topk_blocks_gpu.device_ptr(stream).0,
+                                        seq_len,
+                                        n_blocks,
+                                        n_blocks,
+                                        cand_topk,
+                                        0,
+                                    )?;
+                                } else {
+                                    // > 512 candidate blocks (>16K context on real DSV4.1):
+                                    // rank compact block max scores once on host.
+                                    let bscores = stream.clone_dtoh(
+                                        &scratch.cand_block_scores_gpu.slice(0..seq_len * n_blocks),
+                                    )?;
+                                    let mut picked = vec![-1i32; seq_len * cand_topk];
+                                    for t in 0..seq_len {
+                                        let mut ranked: Vec<(usize, f32)> = bscores
+                                            [t * n_blocks..(t + 1) * n_blocks]
+                                            .iter()
+                                            .copied()
+                                            .enumerate()
+                                            .filter(|&(_, s)| s > f32::NEG_INFINITY)
+                                            .collect();
+                                        ranked.sort_by(|a, b| {
+                                            b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+                                        });
+                                        for (k, &(b, _)) in
+                                            ranked.iter().take(cand_topk).enumerate()
+                                        {
+                                            picked[t * cand_topk + k] =
+                                                i32::try_from(b).expect("block index fits i32");
+                                        }
+                                    }
+                                    stream.memcpy_htod(
+                                        &picked,
+                                        &mut scratch
+                                            .cand_topk_blocks_gpu
+                                            .slice_mut(0..seq_len * cand_topk),
+                                    )?;
                                 }
+                                stream.memset_zeros(
+                                    &mut scratch.cand_mask_gpu.slice_mut(0..seq_len * n_blocks),
+                                )?;
+                                self.kernels.launch_mark_selected_blocks_u8(
+                                    stream,
+                                    scratch.cand_topk_blocks_gpu.device_ptr(stream).0,
+                                    scratch.cand_mask_gpu.device_ptr(stream).0,
+                                    seq_len,
+                                    cand_topk,
+                                    n_blocks,
+                                )?;
+                                *cand_all_valid = false;
+                                *cand_num_blocks = n_blocks;
                             }
                         }
-                        let mut ranked: Vec<(usize, f32)> = masked_scores
-                            .iter()
-                            .copied()
-                            .enumerate()
-                            .filter(|&(_, s)| s.is_finite())
-                            .collect();
-                        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-                        let keep = cfg.index_topk.min(ranked.len());
-                        let mut picks: Vec<usize> =
-                            ranked[..keep].iter().map(|&(idx, _)| idx).collect();
-                        picks.sort_unstable();
-                        active_topk_idxs[t] = picks;
+                    } else if uses_cands && !*cand_all_valid {
+                        if *cand_num_blocks == 0 || cand_bs == 0 {
+                            self.kernels.launch_fill_i32(
+                                stream,
+                                scratch.active_topk_gpu.device_ptr(stream).0,
+                                seq_len * cfg.index_topk,
+                                -1,
+                            )?;
+                        } else {
+                            self.kernels.launch_apply_block_mask_f32(
+                                stream,
+                                scratch.scratch_scores.device_ptr(stream).0,
+                                scratch.cand_mask_gpu.device_ptr(stream).0,
+                                seq_len,
+                                comp_len_max,
+                                cand_bs,
+                                *cand_num_blocks,
+                            )?;
+                        }
+                    }
+
+                    // Zero-host-sync GPU radix top-K (`laminar_topk_f32_i32`): selects exact
+                    // top-`index_topk` indices sorted ascending with `-1` sentinel padding!
+                    if !(uses_cands && !*cand_all_valid && (*cand_num_blocks == 0 || cand_bs == 0))
+                    {
+                        self.kernels.launch_topk_f32_i32(
+                            stream,
+                            scratch.scratch_scores.device_ptr(stream).0,
+                            scratch.active_topk_gpu.device_ptr(stream).0,
+                            seq_len,
+                            comp_len_max,
+                            comp_len_max,
+                            cfg.index_topk,
+                            0,
+                        )?;
                     }
                 }
             }
 
-            // Append RoPE'd compressed latents into `compress_kv_gpu`.
+            // Append RoPE'd compressed latents into `compress_kv_gpu` (BF16) or
+            // model-native block-16 NVFP4 (`compress_kv_{q,s}_gpu` via
+            // `laminar_quant_pack_nvfp4_b16_bf16`, 3.56x smaller KV cache!).
             if has_new_latents {
                 let n_new = new_comp_pos_ids.len();
                 self.kernels.launch_rope_partial(
@@ -4588,31 +7027,43 @@ impl Dsv41CudaEngine {
                 )?;
                 let old_len = layer_states[kv_src_local].compress_len;
                 layer_states[kv_src_local].ensure_compress_cap(stream, old_len + n_new)?;
-                stream.memcpy_dtod(
-                    &scratch.comp_normed.slice(0..n_new * hd),
-                    &mut layer_states[kv_src_local]
-                        .compress_kv_gpu
-                        .slice_mut(old_len * hd..(old_len + n_new) * hd),
-                )?;
+                if kv_nvfp4 {
+                    let half_d = hd / 2;
+                    let n_blk = hd / 16;
+                    let dst_nibbles_ptr = layer_states[kv_src_local]
+                        .compress_kv_q_gpu
+                        .device_ptr(stream)
+                        .0
+                        + (old_len * half_d) as u64;
+                    let dst_scales_ptr = layer_states[kv_src_local]
+                        .compress_kv_s_gpu
+                        .device_ptr(stream)
+                        .0
+                        + (old_len * n_blk) as u64;
+                    self.kernels.launch_quant_pack_nvfp4_b16_bf16(
+                        stream,
+                        scratch.comp_normed.device_ptr(stream).0,
+                        dst_nibbles_ptr,
+                        dst_scales_ptr,
+                        n_new,
+                        hd,
+                    )?;
+                } else {
+                    stream.memcpy_dtod(
+                        &scratch.comp_normed.slice(0..n_new * hd),
+                        &mut layer_states[kv_src_local]
+                            .compress_kv_gpu
+                            .slice_mut(old_len * hd..(old_len + n_new) * hd),
+                    )?;
+                }
                 layer_states[kv_src_local].compress_len = old_len + n_new;
             }
         }
 
-        // Record DFly-2 topk_idxs for this token batch if requested.
-        if let Some(ref mut out_list) = dfly2_topk_out {
-            for topk_row in active_topk_idxs.iter().take(seq_len) {
-                if ratio > 0 {
-                    out_list.push(topk_row.iter().map(|&i| i as u32).collect());
-                } else {
-                    out_list.push(Vec::new());
-                }
-            }
-        }
-
-        // 4. Sparse Shared-KV Attention (`laminar_sparse_kv_attn_sink_bf16`) with zero allocs.
+        // 4. Zero-host-sync Sparse Shared-KV Attention (`laminar_sparse_kv_attn_sink_{bf16,nvfp4}`).
         if ring_wrapped_in_batch {
             // `scratch.scratch_win_step` already holds the exact pre-batch SWA ring on GPU!
-            for (t, topk_row) in active_topk_idxs.iter().enumerate().take(seq_len) {
+            for t in 0..seq_len {
                 let pos = start_pos + t;
                 let slot = pos % win;
                 stream.memcpy_dtod(
@@ -4654,56 +7105,104 @@ impl Dsv41CudaEngine {
                     )?;
                 } else {
                     let kv_src_local = active_kv_source_local.expect("kv source active");
-                    let n_sel = topk_row.len();
-                    let kv_len_t = valid + n_sel;
-                    scratch.ensure_kv_cat(stream, kv_len_t.max(1) * hd)?;
-                    stream.memcpy_dtod(
-                        &scratch.scratch_win_step.slice(0..valid * hd),
-                        &mut scratch.scratch_kv_cat.slice_mut(0..valid * hd),
+                    let comp_len = layer_states[kv_src_local].compress_len;
+                    let n_comp_slots = if comp_len > 0 { cfg.index_topk } else { 0 };
+                    let kv_len_t = valid + n_comp_slots;
+                    let topk_t_ptr = scratch.active_topk_gpu.device_ptr(stream).0
+                        + (t * cfg.index_topk * size_of::<i32>()) as u64;
+                    scratch.ensure_topk_idxs(stream, kv_len_t.max(1))?;
+                    self.kernels.launch_build_swa_plus_topk_idxs_i32(
+                        stream,
+                        topk_t_ptr,
+                        scratch.scratch_topk_idxs.device_ptr(stream).0,
+                        1,
+                        valid.saturating_sub(1),
+                        valid.max(1),
+                        valid,
+                        n_comp_slots,
+                        comp_len,
                     )?;
-                    if n_sel > 0 {
-                        let sel_u32: Vec<u32> = topk_row.iter().map(|&idx| idx as u32).collect();
-                        scratch.ensure_gather_u32(stream, n_sel)?;
-                        stream.memcpy_htod(
-                            &sel_u32,
-                            &mut scratch.scratch_gather_u32.slice_mut(0..n_sel),
-                        )?;
-                        self.kernels.launch_gather_rows_bf16(
+                    if kv_nvfp4 {
+                        scratch.ensure_kv_cat_nvfp4(stream, kv_len_t.max(1), hd)?;
+                        self.kernels.launch_quant_pack_nvfp4_b16_bf16(
                             stream,
-                            layer_states[kv_src_local]
-                                .compress_kv_gpu
-                                .device_ptr(stream)
-                                .0,
-                            scratch.scratch_gather_u32.device_ptr(stream).0,
-                            scratch.scratch_kv_cat.device_ptr(stream).0,
-                            n_sel,
-                            hd,
+                            scratch.scratch_win_step.device_ptr(stream).0,
+                            scratch.scratch_kv_cat_q.device_ptr(stream).0,
+                            scratch.scratch_kv_cat_s.device_ptr(stream).0,
                             valid,
+                            hd,
+                        )?;
+                        if n_comp_slots > 0 {
+                            self.kernels.launch_gather_rows_i32_nvfp4(
+                                stream,
+                                layer_states[kv_src_local]
+                                    .compress_kv_q_gpu
+                                    .device_ptr(stream)
+                                    .0,
+                                layer_states[kv_src_local]
+                                    .compress_kv_s_gpu
+                                    .device_ptr(stream)
+                                    .0,
+                                topk_t_ptr,
+                                scratch.scratch_kv_cat_q.device_ptr(stream).0,
+                                scratch.scratch_kv_cat_s.device_ptr(stream).0,
+                                n_comp_slots,
+                                hd,
+                                valid,
+                                comp_len,
+                            )?;
+                        }
+                        self.kernels.launch_sparse_kv_attn_sink_nvfp4(
+                            stream,
+                            q_t_ptr,
+                            scratch.scratch_kv_cat_q.device_ptr(stream).0,
+                            scratch.scratch_kv_cat_s.device_ptr(stream).0,
+                            scratch.scratch_topk_idxs.device_ptr(stream).0,
+                            attn.attn_sink.device_ptr(stream).0,
+                            o_t_ptr,
+                            1,
+                            nh,
+                            hd,
+                            kv_len_t,
+                            kv_len_t.max(1),
+                            scale,
+                        )?;
+                    } else {
+                        scratch.ensure_kv_cat(stream, kv_len_t.max(1) * hd)?;
+                        stream.memcpy_dtod(
+                            &scratch.scratch_win_step.slice(0..valid * hd),
+                            &mut scratch.scratch_kv_cat.slice_mut(0..valid * hd),
+                        )?;
+                        if n_comp_slots > 0 {
+                            self.kernels.launch_gather_rows_i32_bf16(
+                                stream,
+                                layer_states[kv_src_local]
+                                    .compress_kv_gpu
+                                    .device_ptr(stream)
+                                    .0,
+                                topk_t_ptr,
+                                scratch.scratch_kv_cat.device_ptr(stream).0,
+                                n_comp_slots,
+                                hd,
+                                valid,
+                                comp_len,
+                            )?;
+                        }
+                        self.kernels.launch_sparse_kv_attn_sink(
+                            stream,
+                            q_t_ptr,
+                            scratch.scratch_kv_cat.device_ptr(stream).0,
+                            scratch.scratch_topk_idxs.device_ptr(stream).0,
+                            attn.attn_sink.device_ptr(stream).0,
+                            o_t_ptr,
+                            1,
+                            nh,
+                            hd,
+                            kv_len_t,
+                            kv_len_t.max(1),
+                            scale,
                         )?;
                     }
-                    scratch.ensure_topk_idxs(stream, kv_len_t.max(1))?;
-                    self.kernels.launch_fill_dense_kv_idxs(
-                        stream,
-                        scratch.scratch_topk_idxs.device_ptr(stream).0,
-                        1,
-                        kv_len_t.max(1),
-                        kv_len_t,
-                        false,
-                    )?;
-                    self.kernels.launch_sparse_kv_attn_sink(
-                        stream,
-                        q_t_ptr,
-                        scratch.scratch_kv_cat.device_ptr(stream).0,
-                        scratch.scratch_topk_idxs.device_ptr(stream).0,
-                        attn.attn_sink.device_ptr(stream).0,
-                        o_t_ptr,
-                        1,
-                        nh,
-                        hd,
-                        kv_len_t,
-                        kv_len_t.max(1),
-                        scale,
-                    )?;
                 }
             }
         } else {
@@ -4736,82 +7235,73 @@ impl Dsv41CudaEngine {
                 )?;
             } else {
                 let kv_src_local = active_kv_source_local.expect("kv source active");
-                if seq_len == 1 {
-                    // Hot decode fast path: gather ONLY the `<= index_topk` selected compressed
-                    // rows on GPU and fill dense indices on GPU (zero allocs!).
-                    let n_sel = active_topk_idxs[0].len();
-                    let kv_len_s = win_valid_max + n_sel;
-                    scratch.ensure_kv_cat(stream, kv_len_s.max(1) * hd)?;
+                let comp_len = layer_states[kv_src_local].compress_len;
+                let n_comp_slots = if comp_len > 0 { cfg.index_topk } else { 0 };
+                let total_comp_gather = seq_len * n_comp_slots;
+                let kv_len_s = win_valid_max + total_comp_gather;
+                let max_k = (win_valid_max + n_comp_slots).max(1);
+
+                scratch.ensure_topk_idxs(stream, seq_len * max_k)?;
+                self.kernels.launch_build_swa_plus_topk_idxs_i32(
+                    stream,
+                    scratch.active_topk_gpu.device_ptr(stream).0,
+                    scratch.scratch_topk_idxs.device_ptr(stream).0,
+                    seq_len,
+                    start_pos,
+                    win,
+                    win_valid_max,
+                    n_comp_slots,
+                    comp_len,
+                )?;
+
+                if kv_nvfp4 {
+                    scratch.ensure_kv_cat_nvfp4(stream, kv_len_s.max(1), hd)?;
                     if win_valid_max > 0 {
-                        stream.memcpy_dtod(
-                            &layer_states[li].window_kv_gpu.slice(0..win_valid_max * hd),
-                            &mut scratch.scratch_kv_cat.slice_mut(0..win_valid_max * hd),
+                        self.kernels.launch_quant_pack_nvfp4_b16_bf16(
+                            stream,
+                            layer_states[li].window_kv_gpu.device_ptr(stream).0,
+                            scratch.scratch_kv_cat_q.device_ptr(stream).0,
+                            scratch.scratch_kv_cat_s.device_ptr(stream).0,
+                            win_valid_max,
+                            hd,
                         )?;
                     }
-                    if n_sel > 0 {
-                        let sel_u32: Vec<u32> =
-                            active_topk_idxs[0].iter().map(|&idx| idx as u32).collect();
-                        scratch.ensure_gather_u32(stream, n_sel)?;
-                        stream.memcpy_htod(
-                            &sel_u32,
-                            &mut scratch.scratch_gather_u32.slice_mut(0..n_sel),
-                        )?;
-                        self.kernels.launch_gather_rows_bf16(
+                    if total_comp_gather > 0 {
+                        self.kernels.launch_gather_rows_i32_nvfp4(
                             stream,
                             layer_states[kv_src_local]
-                                .compress_kv_gpu
+                                .compress_kv_q_gpu
                                 .device_ptr(stream)
                                 .0,
-                            scratch.scratch_gather_u32.device_ptr(stream).0,
-                            scratch.scratch_kv_cat.device_ptr(stream).0,
-                            n_sel,
+                            layer_states[kv_src_local]
+                                .compress_kv_s_gpu
+                                .device_ptr(stream)
+                                .0,
+                            scratch.active_topk_gpu.device_ptr(stream).0,
+                            scratch.scratch_kv_cat_q.device_ptr(stream).0,
+                            scratch.scratch_kv_cat_s.device_ptr(stream).0,
+                            total_comp_gather,
                             hd,
                             win_valid_max,
+                            comp_len,
                         )?;
                     }
-                    scratch.ensure_topk_idxs(stream, kv_len_s.max(1))?;
-                    self.kernels.launch_fill_dense_kv_idxs(
-                        stream,
-                        scratch.scratch_topk_idxs.device_ptr(stream).0,
-                        1,
-                        kv_len_s.max(1),
-                        kv_len_s,
-                        false,
-                    )?;
-                    self.kernels.launch_sparse_kv_attn_sink(
+                    self.kernels.launch_sparse_kv_attn_sink_nvfp4(
                         stream,
                         scratch.scratch_q.device_ptr(stream).0,
-                        scratch.scratch_kv_cat.device_ptr(stream).0,
+                        scratch.scratch_kv_cat_q.device_ptr(stream).0,
+                        scratch.scratch_kv_cat_s.device_ptr(stream).0,
                         scratch.scratch_topk_idxs.device_ptr(stream).0,
                         attn.attn_sink.device_ptr(stream).0,
                         scratch.scratch_o.device_ptr(stream).0,
-                        1,
+                        seq_len,
                         nh,
                         hd,
                         kv_len_s,
-                        kv_len_s.max(1),
+                        max_k,
                         scale,
                     )?;
                 } else {
-                    // Multi-token batch (prefill / verify): gather unique selected compressed rows
-                    // in ONE GPU kernel launch into `scratch.scratch_kv_cat`!
-                    let mut unique_map: HashMap<usize, usize> = HashMap::new();
-                    let mut unique_list: Vec<u32> = Vec::new();
-                    let mut max_comp_sel = 0usize;
-                    for topk_row in active_topk_idxs.iter().take(seq_len) {
-                        max_comp_sel = max_comp_sel.max(topk_row.len());
-                        for &c_idx in topk_row {
-                            if let std::collections::hash_map::Entry::Vacant(e) =
-                                unique_map.entry(c_idx)
-                            {
-                                let mapped = win_valid_max + unique_list.len();
-                                e.insert(mapped);
-                                unique_list.push(c_idx as u32);
-                            }
-                        }
-                    }
-                    let kv_len_s = win_valid_max + unique_list.len();
-                    let max_k = (win_valid_max + max_comp_sel).max(1);
                     scratch.ensure_kv_cat(stream, kv_len_s.max(1) * hd)?;
                     if win_valid_max > 0 {
                         stream.memcpy_dtod(
@@ -4819,40 +7309,21 @@ impl Dsv41CudaEngine {
                             &mut scratch.scratch_kv_cat.slice_mut(0..win_valid_max * hd),
                         )?;
                     }
-                    if !unique_list.is_empty() {
-                        scratch.ensure_gather_u32(stream, unique_list.len())?;
-                        stream.memcpy_htod(
-                            &unique_list,
-                            &mut scratch.scratch_gather_u32.slice_mut(0..unique_list.len()),
-                        )?;
-                        self.kernels.launch_gather_rows_bf16(
+                    if total_comp_gather > 0 {
+                        self.kernels.launch_gather_rows_i32_bf16(
                             stream,
                             layer_states[kv_src_local]
                                 .compress_kv_gpu
                                 .device_ptr(stream)
                                 .0,
-                            scratch.scratch_gather_u32.device_ptr(stream).0,
+                            scratch.active_topk_gpu.device_ptr(stream).0,
                             scratch.scratch_kv_cat.device_ptr(stream).0,
-                            unique_list.len(),
+                            total_comp_gather,
                             hd,
                             win_valid_max,
+                            comp_len,
                         )?;
                     }
-                    let mut idxs = vec![-1i32; seq_len * max_k];
-                    for t in 0..seq_len {
-                        let valid = (start_pos + t + 1).min(win);
-                        for s in 0..valid {
-                            idxs[t * max_k + s] = to_i32(s);
-                        }
-                        for (ci, &c_idx) in active_topk_idxs[t].iter().enumerate() {
-                            idxs[t * max_k + valid + ci] = to_i32(unique_map[&c_idx]);
-                        }
-                    }
-                    scratch.ensure_topk_idxs(stream, seq_len * max_k)?;
-                    stream.memcpy_htod(
-                        &idxs,
-                        &mut scratch.scratch_topk_idxs.slice_mut(0..seq_len * max_k),
-                    )?;
                     self.kernels.launch_sparse_kv_attn_sink(
                         stream,
                         scratch.scratch_q.device_ptr(stream).0,
@@ -4979,6 +7450,7 @@ pub struct Dsv41CudaDSpark {
     router_logits_f32: CudaSlice<f32>,
     topk_ids_gpu: CudaSlice<u32>,
     topk_weights_gpu: CudaSlice<f32>,
+    csr: GpuMoeCsrScratch,
     expert_hidden_gpu: CudaSlice<u16>,
     sh_gate_gpu: CudaSlice<u16>,
     sh_up_gpu: CudaSlice<u16>,
@@ -4987,6 +7459,7 @@ pub struct Dsv41CudaDSpark {
     x_slots_gpu: CudaSlice<u16>,
     x_normed_gpu: CudaSlice<u16>,
     base_logits_bf16_gpu: CudaSlice<u16>,
+    base_logits_f32_gpu: CudaSlice<f32>,
     markov_emb_gpu: CudaSlice<u16>,
     markov_bias_bf16_gpu: CudaSlice<u16>,
     slot_logits_f32_gpu: CudaSlice<f32>,
@@ -4995,37 +7468,28 @@ pub struct Dsv41CudaDSpark {
 }
 
 impl Dsv41CudaDSpark {
-    /// Uploads `mtp.0..N` weights onto the same CUDA device as `engine` and pre-allocates all
-    /// SWA ring & draft scratch buffers.
+    /// Uploads `mtp.0..N` weights onto the same CUDA device as `engine` (streaming 1 MTP layer
+    /// at a time from disk when `engine` was created via [`Dsv41CudaEngine::load_dir_streaming`])
+    /// and pre-allocates all SWA ring & draft scratch buffers.
     #[expect(
         clippy::too_many_lines,
-        reason = "uploads all DSpark mtp layers, Markov/confidence heads, and pre-allocated GPU scratch buffers"
+        reason = "uploads all DSpark mtp layers (streaming or in-memory), Markov/confidence heads, and pre-allocated GPU scratch buffers"
     )]
     pub fn new(engine: &Dsv41CudaEngine) -> Result<Self> {
-        let weights = engine.weights();
-        let cfg = &weights.config;
+        let cfg = engine.config();
         let stream = Arc::clone(engine.gpu().stream());
+        let dspark_src = engine
+            .dspark_source
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Dsv41CudaDSpark requires loaded mtp layers"))?;
         ensure!(
-            cfg.dspark_block_size > 0 && !weights.mtp.is_empty(),
-            "Dsv41CudaDSpark requires dspark_block_size > 0 and loaded mtp layers"
+            cfg.dspark_block_size > 0 && cfg.num_nextn_predict_layers > 0,
+            "Dsv41CudaDSpark requires dspark_block_size > 0 and num_nextn_predict_layers > 0"
         );
         ensure!(
             engine.embed_gpu.is_some() && engine.head.is_some(),
             "Dsv41CudaDSpark requires GPU-resident embed and head on target engine"
         );
-
-        let mtp0 = &weights.mtp[0];
-        let main_proj = GpuLinearWeight::upload(
-            &stream,
-            mtp0.main_proj
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("mtp.0 missing main_proj"))?,
-        )?;
-        let main_norm = stream.clone_htod(&f32_slice_to_bf16_bits(
-            mtp0.main_norm
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("mtp.0 missing main_norm"))?,
-        ))?;
 
         let d = cfg.hidden_size;
         let hc = cfg.hc_mult;
@@ -5039,10 +7503,8 @@ impl Dsv41CudaDSpark {
         let vocab = cfg.vocab_size;
         let group_in = (nh / cfg.o_groups) * hd;
 
-        let mut layers = Vec::with_capacity(weights.mtp.len());
-        let mut window_kv_gpu = Vec::with_capacity(weights.mtp.len());
-        for mtp in &weights.mtp {
-            layers.push(GpuDsparkLayerWeights {
+        let upload_mtp_layer = |mtp: &Dsv41MtpLayerWeights| -> Result<GpuDsparkLayerWeights> {
+            Ok(GpuDsparkLayerWeights {
                 attn_norm: stream.clone_htod(&f32_slice_to_bf16_bits(&mtp.attn_norm))?,
                 attn_sink: stream.clone_htod(&mtp.attn.attn_sink)?,
                 wq_a: GpuLinearWeight::upload(&stream, &mtp.attn.wq_a)?,
@@ -5061,28 +7523,127 @@ impl Dsv41CudaDSpark {
                 ffn: GpuMoeWeights::upload(&stream, &mtp.ffn)?,
                 hc_attn: GpuHcWeights::upload(&stream, &mtp.hc_attn, hc, d)?,
                 hc_ffn: GpuHcWeights::upload(&stream, &mtp.hc_ffn, hc, d)?,
-            });
+            })
+        };
+
+        let mut main_proj_opt: Option<GpuLinearWeight> = None;
+        let mut main_norm_opt: Option<CudaSlice<u16>> = None;
+        let mut final_norm_opt: Option<CudaSlice<u16>> = None;
+        let mut markov_embed_opt: Option<CudaSlice<u16>> = None;
+        let mut markov_head_opt: Option<GpuLinearWeight> = None;
+        let mut conf_proj_opt: Option<CudaSlice<f32>> = None;
+        let mut layers: Vec<GpuDsparkLayerWeights> = Vec::new();
+        let mut window_kv_gpu: Vec<CudaSlice<u16>> = Vec::new();
+
+        let mut ingest_mtp = |mtp: &Dsv41MtpLayerWeights, m: usize, n_mtp: usize| -> Result<()> {
+            if m == 0 {
+                main_proj_opt = Some(GpuLinearWeight::upload(
+                    &stream,
+                    mtp.main_proj
+                        .as_ref()
+                        .ok_or_else(|| anyhow::anyhow!("mtp.0 missing main_proj"))?,
+                )?);
+                main_norm_opt = Some(
+                    stream.clone_htod(&f32_slice_to_bf16_bits(
+                        mtp.main_norm
+                            .as_ref()
+                            .ok_or_else(|| anyhow::anyhow!("mtp.0 missing main_norm"))?,
+                    ))?,
+                );
+            }
+            layers.push(upload_mtp_layer(mtp)?);
             window_kv_gpu.push(stream.alloc_zeros::<u16>(win * hd)?);
+            if m + 1 == n_mtp {
+                final_norm_opt = Some(
+                    stream.clone_htod(&f32_slice_to_bf16_bits(
+                        mtp.final_norm
+                            .as_ref()
+                            .ok_or_else(|| anyhow::anyhow!("last mtp layer missing norm"))?,
+                    ))?,
+                );
+                let markov = mtp
+                    .markov_head
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("last mtp layer missing markov_head"))?;
+                markov_embed_opt = Some(upload_bf16_table(&stream, &markov.embed)?);
+                markov_head_opt = Some(GpuLinearWeight::upload(&stream, &markov.head)?);
+                let conf_head = mtp
+                    .confidence_head
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("last mtp layer missing confidence_head"))?;
+                conf_proj_opt = Some(stream.clone_htod(&conf_head.proj)?);
+            }
+            Ok(())
+        };
+
+        match dspark_src {
+            Dsv41DsparkSource::InMemory(mtps) => {
+                let n_mtp = mtps.len();
+                for (m, mtp) in mtps.iter().enumerate() {
+                    ingest_mtp(mtp, m, n_mtp)?;
+                }
+            }
+            Dsv41DsparkSource::StreamingDir(dir) => {
+                let mut reader = SafetensorsShardIndex::open(dir)?;
+                let n_mtp = cfg.num_nextn_predict_layers;
+                for m in 0..n_mtp {
+                    let p = format!("mtp.{m}");
+                    let (n_exp_m, _) = cfg.moe_counts_for_layer(cfg.num_hidden_layers + m);
+                    if m == 0 {
+                        main_proj_opt = Some(upload_linear_from_reader(
+                            &stream,
+                            &mut reader,
+                            &format!("{p}.main_proj"),
+                        )?);
+                        main_norm_opt = Some(stream.clone_htod(&f32_slice_to_bf16_bits(
+                            &reader.mmap_f32_vec(&format!("{p}.main_norm.weight"))?,
+                        ))?);
+                    }
+                    layers.push(upload_draft_layer_from_reader(
+                        &stream,
+                        &mut reader,
+                        &p,
+                        n_exp_m,
+                        cfg.o_groups,
+                        cfg.o_lora_rank,
+                        hc,
+                        d,
+                    )?);
+                    window_kv_gpu.push(stream.alloc_zeros::<u16>(win * hd)?);
+                    if m + 1 == n_mtp {
+                        final_norm_opt = Some(stream.clone_htod(&f32_slice_to_bf16_bits(
+                            &reader.mmap_f32_vec(&format!("{p}.norm.weight"))?,
+                        ))?);
+                        markov_embed_opt = Some(upload_bf16_table_from_reader(
+                            &stream,
+                            &mut reader,
+                            &format!("{p}.markov_head.embed"),
+                        )?);
+                        markov_head_opt = Some(upload_linear_from_reader(
+                            &stream,
+                            &mut reader,
+                            &format!("{p}.markov_head.head"),
+                        )?);
+                        conf_proj_opt = Some(stream.clone_htod(
+                            &reader.mmap_f32_vec(&format!("{p}.confidence_head.proj.weight"))?,
+                        )?);
+                    }
+                }
+                stream.synchronize()?;
+                reader.evict_all_mmap_shards();
+            }
         }
 
-        let last_mtp = weights.mtp.last().expect("non-empty mtp");
-        let final_norm = stream.clone_htod(&f32_slice_to_bf16_bits(
-            last_mtp
-                .final_norm
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("last mtp layer missing norm"))?,
-        ))?;
-        let markov = last_mtp
-            .markov_head
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("last mtp layer missing markov_head"))?;
-        let markov_embed = upload_bf16_table(&stream, &markov.embed)?;
-        let markov_head = GpuLinearWeight::upload(&stream, &markov.head)?;
-        let conf_head = last_mtp
-            .confidence_head
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("last mtp layer missing confidence_head"))?;
-        let conf_proj = stream.clone_htod(&conf_head.proj)?;
+        let main_proj = main_proj_opt.ok_or_else(|| anyhow::anyhow!("missing mtp.0 main_proj"))?;
+        let main_norm = main_norm_opt.ok_or_else(|| anyhow::anyhow!("missing mtp.0 main_norm"))?;
+        let final_norm =
+            final_norm_opt.ok_or_else(|| anyhow::anyhow!("missing last mtp final_norm"))?;
+        let markov_embed =
+            markov_embed_opt.ok_or_else(|| anyhow::anyhow!("missing last mtp markov_embed"))?;
+        let markov_head =
+            markov_head_opt.ok_or_else(|| anyhow::anyhow!("missing last mtp markov_head"))?;
+        let conf_proj =
+            conf_proj_opt.ok_or_else(|| anyhow::anyhow!("missing last mtp conf_proj"))?;
 
         let (n_exp, topk_exp) = cfg.moe_counts_for_layer(cfg.num_hidden_layers);
         let commit_cap = bsz.max(16);
@@ -5135,6 +7696,7 @@ impl Dsv41CudaDSpark {
             router_logits_f32: stream.alloc_zeros::<f32>(bsz * n_exp.max(1))?,
             topk_ids_gpu: stream.alloc_zeros::<u32>(bsz * topk_exp.max(1))?,
             topk_weights_gpu: stream.alloc_zeros::<f32>(bsz * topk_exp.max(1))?,
+            csr: GpuMoeCsrScratch::new(&stream, bsz, topk_exp.max(1), d, inter)?,
             expert_hidden_gpu: stream.alloc_zeros::<u16>(bsz * topk_exp.max(1) * inter)?,
             sh_gate_gpu: stream.alloc_zeros::<u16>(bsz * inter)?,
             sh_up_gpu: stream.alloc_zeros::<u16>(bsz * inter)?,
@@ -5143,6 +7705,7 @@ impl Dsv41CudaDSpark {
             x_slots_gpu: stream.alloc_zeros::<u16>(bsz * d)?,
             x_normed_gpu: stream.alloc_zeros::<u16>(bsz * d)?,
             base_logits_bf16_gpu: stream.alloc_zeros::<u16>(bsz * vocab)?,
+            base_logits_f32_gpu: stream.alloc_zeros::<f32>(bsz * vocab)?,
             markov_emb_gpu: stream.alloc_zeros::<u16>(mrank.max(1))?,
             markov_bias_bf16_gpu: stream.alloc_zeros::<u16>(vocab)?,
             slot_logits_f32_gpu: stream.alloc_zeros::<f32>(vocab)?,
@@ -5642,7 +8205,6 @@ impl Dsv41CudaDSpark {
             kernels.run_moe_gpu(
                 stream,
                 &layer.ffn,
-                Some(&engine.weights().mtp[m].ffn),
                 &engine.absvq_4d256_cb,
                 &engine.absvq_4096_cb,
                 &self.x_in_gpu,
@@ -5650,7 +8212,8 @@ impl Dsv41CudaDSpark {
                 &self.router_logits_f32,
                 &self.topk_ids_gpu,
                 &self.topk_weights_gpu,
-                &mut self.expert_hidden_gpu,
+                &self.csr,
+                &self.expert_hidden_gpu,
                 &self.sh_gate_gpu,
                 &self.sh_up_gpu,
                 &self.sh_act_gpu,
@@ -5701,18 +8264,19 @@ impl Dsv41CudaDSpark {
             d,
             bsz,
         )?;
-        kernels.launch_linear(
+        kernels.launch_head_to_f32(
             stream,
             head_gpu,
             self.x_normed_gpu.device_ptr(stream).0,
             self.base_logits_bf16_gpu.device_ptr(stream).0,
+            self.base_logits_f32_gpu.device_ptr(stream).0,
             bsz,
         )?;
 
         // Seed `draft_toks_gpu[0] = anchor_tok`.
         stream.memcpy_htod(&[anchor_tok], &mut self.draft_toks_gpu.slice_mut(0..1))?;
         let draft_toks_base = self.draft_toks_gpu.device_ptr(stream).0;
-        let base_logits_base = self.base_logits_bf16_gpu.device_ptr(stream).0;
+        let base_logits_f32_base = self.base_logits_f32_gpu.device_ptr(stream).0;
         let x_slots_base = self.x_slots_gpu.device_ptr(stream).0;
 
         let (mut tokens, mut logits_out, confidence) = if temperature <= 0.0 {
@@ -5721,7 +8285,7 @@ impl Dsv41CudaDSpark {
             for s in 0..bsz {
                 let prev_tok_ptr = draft_toks_base + (s * size_of::<u32>()) as u64;
                 let next_tok_ptr = draft_toks_base + ((s + 1) * size_of::<u32>()) as u64;
-                let base_slot_ptr = base_logits_base + (s * vocab * size_of::<u16>()) as u64;
+                let base_slot_ptr = base_logits_f32_base + (s * vocab * size_of::<f32>()) as u64;
                 let x_slot_ptr = x_slots_base + (s * d * size_of::<u16>()) as u64;
 
                 kernels.launch_embed_gather_expand_bf16(
@@ -5740,7 +8304,7 @@ impl Dsv41CudaDSpark {
                     self.markov_bias_bf16_gpu.device_ptr(stream).0,
                     1,
                 )?;
-                kernels.launch_add_bf16_to_f32(
+                kernels.launch_add_f32_bf16_to_f32(
                     stream,
                     base_slot_ptr,
                     self.markov_bias_bf16_gpu.device_ptr(stream).0,
@@ -5777,7 +8341,7 @@ impl Dsv41CudaDSpark {
             let mut logits_rows = Vec::with_capacity(bsz);
             for s in 0..bsz {
                 let prev_tok_ptr = draft_toks_base + (s * size_of::<u32>()) as u64;
-                let base_slot_ptr = base_logits_base + (s * vocab * size_of::<u16>()) as u64;
+                let base_slot_ptr = base_logits_f32_base + (s * vocab * size_of::<f32>()) as u64;
                 let x_slot_ptr = x_slots_base + (s * d * size_of::<u16>()) as u64;
 
                 kernels.launch_embed_gather_expand_bf16(
@@ -5796,7 +8360,7 @@ impl Dsv41CudaDSpark {
                     self.markov_bias_bf16_gpu.device_ptr(stream).0,
                     1,
                 )?;
-                kernels.launch_add_bf16_to_f32(
+                kernels.launch_add_f32_bf16_to_f32(
                     stream,
                     base_slot_ptr,
                     self.markov_bias_bf16_gpu.device_ptr(stream).0,
@@ -5894,7 +8458,6 @@ pub struct Dsv41CudaDfly2 {
     rope: Mutex<RopeTableGpu>,
     mtp_fusion: Option<GpuDfly2MtpFusionWeights>,
     layers: Vec<GpuDsparkLayerWeights>,
-    host_ffns: Vec<Dsv41MoeWeights>,
     final_norm: CudaSlice<u16>,
     hidden_correction: Option<GpuDfly2HiddenCorrectionWeights>,
     ones_hc_dim: CudaSlice<u16>,
@@ -5934,6 +8497,7 @@ pub struct Dsv41CudaDfly2 {
     router_logits_f32: CudaSlice<f32>,
     topk_ids_gpu: CudaSlice<u32>,
     topk_weights_gpu: CudaSlice<f32>,
+    csr: GpuMoeCsrScratch,
     expert_hidden_gpu: CudaSlice<u16>,
     sh_gate_gpu: CudaSlice<u16>,
     sh_up_gpu: CudaSlice<u16>,
@@ -5963,12 +8527,228 @@ pub struct Dsv41CudaDfly2 {
 }
 
 impl Dsv41CudaDfly2 {
-    /// Uploads `weights` onto `engine`'s CUDA device, sharing `engine.kernels` whenever all
-    /// required expert formats are already compiled.
+    /// Streams a DFly-2 checkpoint directory (`AngelSlim/DS-V4.1-Flash-DFly2-B6`) **1 draft layer
+    /// at a time** onto `engine`'s CUDA device, dropping each host draft layer immediately after
+    /// GPU upload (zero host `Vec<u8>` retention!).
     #[expect(
         clippy::too_many_lines,
-        reason = "uploads mtp_fusion, draft mHC+CSA2+MoE layers, hidden_correction, attentive_correction, and pre-allocated GPU scratch"
+        reason = "zero-copy mmap -> CUDA streaming upload of DFly-2 mtp_fusion, draft layers, final_norm, and hidden_correction"
     )]
+    pub fn load_dir_streaming(engine: &Dsv41CudaEngine, dir: &Path) -> Result<Self> {
+        let (cfg, mut reader) = Dfly2Weights::open_streaming_reader(dir)?;
+        let stream = Arc::clone(engine.gpu().stream());
+        ensure!(
+            engine.embed_gpu.is_some() && engine.head.is_some(),
+            "Dsv41CudaDfly2 requires GPU-resident embed and head on target engine"
+        );
+        ensure!(
+            cfg.block_size >= 2,
+            "DFly-2 block_size ({}) must be >= 2",
+            cfg.block_size
+        );
+
+        let mut has_bf16 = false;
+        let mut has_mxfp4 = false;
+        let mut has_nvfp4 = false;
+        for l in 0..cfg.num_draft_layers {
+            if reader.contains(&format!("model.layers.{l}.ffn.experts.0.w1.weight_scale")) {
+                has_nvfp4 = true;
+            } else if reader.contains(&format!("model.layers.{l}.ffn.experts.0.w1.scale")) {
+                has_mxfp4 = true;
+            } else {
+                has_bf16 = true;
+            }
+        }
+        let kernels = if engine
+            .kernels
+            .supports_moe_families(has_bf16, false, has_mxfp4, has_nvfp4)
+        {
+            Arc::clone(&engine.kernels)
+        } else {
+            let mut spec = canonical_bundle_spec_for_dsv41(false, has_mxfp4, has_nvfp4);
+            if has_bf16 && (has_mxfp4 || has_nvfp4) {
+                spec.moe = CanonicalMoeKind::All;
+            }
+            Arc::new(Dsv41CudaKernels::compile_and_load(engine.gpu(), &spec)?)
+        };
+
+        let mtp_fusion = if let Some(ref mode_str) = cfg.mtp_fusion {
+            let p = "model.mtp_fusion";
+            let mode = match mode_str.as_str() {
+                "slot0" => 0,
+                "slot1" => 1,
+                "broadcast" => 2,
+                _ => 3,
+            };
+            Some(GpuDfly2MtpFusionWeights {
+                mode,
+                enorm: stream.clone_htod(&f32_slice_to_bf16_bits(
+                    &reader.mmap_f32_vec(&format!("{p}.enorm.weight"))?,
+                ))?,
+                hnorm: stream.clone_htod(&f32_slice_to_bf16_bits(
+                    &reader.mmap_f32_vec(&format!("{p}.hnorm.weight"))?,
+                ))?,
+                eh_proj: upload_linear_from_reader(&stream, &mut reader, &format!("{p}.eh_proj"))?,
+                gate: stream.clone_htod(&reader.mmap_f32_vec(&format!("{p}.gate"))?)?,
+                mask_gate: if reader.contains(&format!("{p}.mask_gate")) {
+                    Some(stream.clone_htod(&reader.mmap_f32_vec(&format!("{p}.mask_gate"))?)?)
+                } else {
+                    None
+                },
+            })
+        } else {
+            None
+        };
+
+        let init_kv_rows = engine.config().sliding_window + cfg.index_topk + cfg.block_size + 8;
+        let mut layers = Vec::with_capacity(cfg.num_draft_layers);
+        let mut target_kv_bufs = Vec::with_capacity(cfg.num_draft_layers);
+        for l in 0..cfg.num_draft_layers {
+            layers.push(upload_draft_layer_from_reader(
+                &stream,
+                &mut reader,
+                &format!("model.layers.{l}"),
+                cfg.n_routed_experts,
+                cfg.o_groups,
+                cfg.o_lora_rank,
+                cfg.hc_mult,
+                cfg.hidden_size,
+            )?);
+            target_kv_bufs.push(stream.alloc_zeros::<u16>(init_kv_rows * cfg.head_dim)?);
+        }
+
+        let final_norm = stream.clone_htod(&f32_slice_to_bf16_bits(
+            &reader.mmap_f32_vec("model.final_norm.weight")?,
+        ))?;
+
+        let (hidden_correction, hc_inter) = if cfg.hidden_correction_intermediate_size.is_some()
+            && reader.contains("model.hidden_correction.gate_proj.weight")
+        {
+            let hp = "model.hidden_correction";
+            let gate_proj =
+                upload_linear_from_reader(&stream, &mut reader, &format!("{hp}.gate_proj"))?;
+            let hc_inter_dim = gate_proj.out_dim();
+            let attention = if let Some(ref ac_cfg) = cfg.attentive_correction {
+                let ap = format!("{hp}.attention");
+                let gated = ac_cfg.block_keys && ac_cfg.block_mode == "gated";
+                Some(GpuDfly2AttentiveCorrectionWeights {
+                    cfg: ac_cfg.clone(),
+                    q_in: upload_linear_from_reader(&stream, &mut reader, &format!("{ap}.q_in"))?,
+                    q_norm: stream.clone_htod(&f32_slice_to_bf16_bits(
+                        &reader.mmap_f32_vec(&format!("{ap}.q_norm.weight"))?,
+                    ))?,
+                    wq_b: upload_linear_from_reader(&stream, &mut reader, &format!("{ap}.wq_b"))?,
+                    attn_sink: stream
+                        .clone_htod(&reader.mmap_f32_vec(&format!("{ap}.attn_sink"))?)?,
+                    wo_a_groups: upload_wo_a_groups_from_reader(
+                        &stream,
+                        &mut reader,
+                        &format!("{ap}.wo_a"),
+                        cfg.o_groups,
+                        cfg.o_lora_rank,
+                    )?,
+                    wo_b: upload_linear_from_reader(&stream, &mut reader, &format!("{ap}.wo_b"))?,
+                    kv_in: if ac_cfg.block_keys {
+                        Some(upload_linear_from_reader(
+                            &stream,
+                            &mut reader,
+                            &format!("{ap}.kv_in"),
+                        )?)
+                    } else {
+                        None
+                    },
+                    kv_norm: if ac_cfg.block_keys {
+                        Some(stream.clone_htod(&f32_slice_to_bf16_bits(
+                            &reader.mmap_f32_vec(&format!("{ap}.kv_norm.weight"))?,
+                        ))?)
+                    } else {
+                        None
+                    },
+                    block_sink: if gated {
+                        Some(
+                            stream
+                                .clone_htod(&reader.mmap_f32_vec(&format!("{ap}.block_sink"))?)?,
+                        )
+                    } else {
+                        None
+                    },
+                    block_rel_bias: if gated {
+                        Some(
+                            stream.clone_htod(
+                                &reader.mmap_f32_vec(&format!("{ap}.block_rel_bias"))?,
+                            )?,
+                        )
+                    } else {
+                        None
+                    },
+                    block_gate: if gated {
+                        Some(upload_linear_from_reader(
+                            &stream,
+                            &mut reader,
+                            &format!("{ap}.block_gate"),
+                        )?)
+                    } else {
+                        None
+                    },
+                    block_gate_bias: if gated {
+                        Some(
+                            stream.clone_htod(
+                                &reader.mmap_f32_vec(&format!("{ap}.block_gate_bias"))?,
+                            )?,
+                        )
+                    } else {
+                        None
+                    },
+                })
+            } else {
+                None
+            };
+            (
+                Some(GpuDfly2HiddenCorrectionWeights {
+                    hidden_norm: stream.clone_htod(&f32_slice_to_bf16_bits(
+                        &reader.mmap_f32_vec(&format!("{hp}.hidden_norm.weight"))?,
+                    ))?,
+                    embed_norm: stream.clone_htod(&f32_slice_to_bf16_bits(
+                        &reader.mmap_f32_vec(&format!("{hp}.embed_norm.weight"))?,
+                    ))?,
+                    gate_proj,
+                    up_proj: upload_linear_from_reader(
+                        &stream,
+                        &mut reader,
+                        &format!("{hp}.up_proj"),
+                    )?,
+                    down_proj: upload_linear_from_reader(
+                        &stream,
+                        &mut reader,
+                        &format!("{hp}.down_proj"),
+                    )?,
+                    attention,
+                }),
+                hc_inter_dim,
+            )
+        } else {
+            (None, 1)
+        };
+        stream.synchronize()?;
+        reader.evict_all_mmap_shards();
+
+        Self::finish_init(
+            engine,
+            stream,
+            &cfg,
+            kernels,
+            mtp_fusion,
+            layers,
+            final_norm,
+            hidden_correction,
+            hc_inter,
+            target_kv_bufs,
+            init_kv_rows,
+        )
+    }
+
+    /// Uploads `weights` onto `engine`'s CUDA device, sharing `engine.kernels` whenever all
+    /// required expert formats are already compiled.
     pub fn new(engine: &Dsv41CudaEngine, weights: &Dfly2Weights) -> Result<Self> {
         let cfg = &weights.config;
         let stream = Arc::clone(engine.gpu().stream());
@@ -5982,7 +8762,6 @@ impl Dsv41CudaDfly2 {
             cfg.block_size
         );
 
-        // Reuse target's canonical kernel bundle if it already covers all DFly-2 expert formats.
         let need_compile = weights.layers.iter().any(|l| {
             !engine.kernels.supports_expert(&l.ffn.experts_w1)
                 || !engine.kernels.supports_expert(&l.ffn.experts_w2)
@@ -6013,6 +8792,164 @@ impl Dsv41CudaDfly2 {
             Arc::clone(&engine.kernels)
         };
 
+        let mtp_fusion = weights
+            .mtp_fusion
+            .as_ref()
+            .map(|mf| Self::upload_mtp_fusion(&stream, mf))
+            .transpose()?;
+
+        let init_kv_rows = engine.config().sliding_window + cfg.index_topk + cfg.block_size + 8;
+        let mut layers = Vec::with_capacity(weights.layers.len());
+        let mut target_kv_bufs = Vec::with_capacity(weights.layers.len());
+        for lw in &weights.layers {
+            layers.push(Self::upload_draft_layer(&stream, cfg, lw)?);
+            target_kv_bufs.push(stream.alloc_zeros::<u16>(init_kv_rows * cfg.head_dim)?);
+        }
+
+        let final_norm = stream.clone_htod(&f32_slice_to_bf16_bits(&weights.final_norm))?;
+        let hc_inter = weights
+            .hidden_correction
+            .as_ref()
+            .map_or(1, |h| h.gate_proj.out_dim());
+        let hidden_correction = weights
+            .hidden_correction
+            .as_ref()
+            .map(|hc_mod| Self::upload_hidden_correction(&stream, cfg, hc_mod))
+            .transpose()?;
+
+        Self::finish_init(
+            engine,
+            stream,
+            cfg,
+            kernels,
+            mtp_fusion,
+            layers,
+            final_norm,
+            hidden_correction,
+            hc_inter,
+            target_kv_bufs,
+            init_kv_rows,
+        )
+    }
+
+    fn upload_mtp_fusion(
+        stream: &Arc<CudaStream>,
+        mf: &crate::dsv41::dfly2::Dfly2MtpFusionWeights,
+    ) -> Result<GpuDfly2MtpFusionWeights> {
+        let mode = match mf.mode.as_str() {
+            "slot0" => 0,
+            "slot1" => 1,
+            "broadcast" => 2,
+            _ => 3,
+        };
+        Ok(GpuDfly2MtpFusionWeights {
+            mode,
+            enorm: stream.clone_htod(&f32_slice_to_bf16_bits(&mf.enorm))?,
+            hnorm: stream.clone_htod(&f32_slice_to_bf16_bits(&mf.hnorm))?,
+            eh_proj: GpuLinearWeight::upload(stream, &mf.eh_proj)?,
+            gate: stream.clone_htod(&mf.gate)?,
+            mask_gate: mf
+                .mask_gate
+                .as_ref()
+                .map(|mg| stream.clone_htod(mg))
+                .transpose()?,
+        })
+    }
+
+    fn upload_draft_layer(
+        stream: &Arc<CudaStream>,
+        cfg: &Dfly2Config,
+        lw: &crate::dsv41::dfly2::Dfly2LayerWeights,
+    ) -> Result<GpuDsparkLayerWeights> {
+        Ok(GpuDsparkLayerWeights {
+            attn_norm: stream.clone_htod(&f32_slice_to_bf16_bits(&lw.attn_norm))?,
+            attn_sink: stream.clone_htod(&lw.attn.attn_sink)?,
+            wq_a: GpuLinearWeight::upload(stream, &lw.attn.wq_a)?,
+            q_norm: stream.clone_htod(&f32_slice_to_bf16_bits(&lw.attn.q_norm))?,
+            wq_b: GpuLinearWeight::upload(stream, &lw.attn.wq_b)?,
+            wkv: GpuLinearWeight::upload(stream, &lw.attn.wkv)?,
+            kv_norm: stream.clone_htod(&f32_slice_to_bf16_bits(&lw.attn.kv_norm))?,
+            wo_a_groups: upload_wo_a_groups(stream, &lw.attn.wo_a, cfg.o_groups, cfg.o_lora_rank)?,
+            wo_b: GpuLinearWeight::upload(stream, &lw.attn.wo_b)?,
+            ffn_norm: stream.clone_htod(&f32_slice_to_bf16_bits(&lw.ffn_norm))?,
+            ffn: GpuMoeWeights::upload(stream, &lw.ffn)?,
+            hc_attn: GpuHcWeights::upload(stream, &lw.hc_attn, cfg.hc_mult, cfg.hidden_size)?,
+            hc_ffn: GpuHcWeights::upload(stream, &lw.hc_ffn, cfg.hc_mult, cfg.hidden_size)?,
+        })
+    }
+
+    fn upload_hidden_correction(
+        stream: &Arc<CudaStream>,
+        cfg: &Dfly2Config,
+        hc_mod: &crate::dsv41::dfly2::Dfly2HiddenCorrectionWeights,
+    ) -> Result<GpuDfly2HiddenCorrectionWeights> {
+        let attention = if let Some(ref ac) = hc_mod.attention {
+            Some(GpuDfly2AttentiveCorrectionWeights {
+                cfg: ac.cfg.clone(),
+                q_in: GpuLinearWeight::upload(stream, &ac.q_in)?,
+                q_norm: stream.clone_htod(&f32_slice_to_bf16_bits(&ac.q_norm))?,
+                wq_b: GpuLinearWeight::upload(stream, &ac.wq_b)?,
+                attn_sink: stream.clone_htod(&ac.attn_sink)?,
+                wo_a_groups: upload_wo_a_groups(stream, &ac.wo_a, cfg.o_groups, cfg.o_lora_rank)?,
+                wo_b: GpuLinearWeight::upload(stream, &ac.wo_b)?,
+                kv_in: ac
+                    .kv_in
+                    .as_ref()
+                    .map(|w| GpuLinearWeight::upload(stream, w))
+                    .transpose()?,
+                kv_norm: ac
+                    .kv_norm
+                    .as_ref()
+                    .map(|n| stream.clone_htod(&f32_slice_to_bf16_bits(n)))
+                    .transpose()?,
+                block_sink: ac
+                    .block_sink
+                    .as_ref()
+                    .map(|v| stream.clone_htod(v))
+                    .transpose()?,
+                block_rel_bias: ac
+                    .block_rel_bias
+                    .as_ref()
+                    .map(|v| stream.clone_htod(v))
+                    .transpose()?,
+                block_gate: ac
+                    .block_gate
+                    .as_ref()
+                    .map(|w| GpuLinearWeight::upload(stream, w))
+                    .transpose()?,
+                block_gate_bias: ac
+                    .block_gate_bias
+                    .as_ref()
+                    .map(|v| stream.clone_htod(v))
+                    .transpose()?,
+            })
+        } else {
+            None
+        };
+        Ok(GpuDfly2HiddenCorrectionWeights {
+            hidden_norm: stream.clone_htod(&f32_slice_to_bf16_bits(&hc_mod.hidden_norm))?,
+            embed_norm: stream.clone_htod(&f32_slice_to_bf16_bits(&hc_mod.embed_norm))?,
+            gate_proj: GpuLinearWeight::upload(stream, &hc_mod.gate_proj)?,
+            up_proj: GpuLinearWeight::upload(stream, &hc_mod.up_proj)?,
+            down_proj: GpuLinearWeight::upload(stream, &hc_mod.down_proj)?,
+            attention,
+        })
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "shared DFly-2 GPU finalizer")]
+    fn finish_init(
+        engine: &Dsv41CudaEngine,
+        stream: Arc<CudaStream>,
+        cfg: &Dfly2Config,
+        kernels: Arc<Dsv41CudaKernels>,
+        mtp_fusion: Option<GpuDfly2MtpFusionWeights>,
+        layers: Vec<GpuDsparkLayerWeights>,
+        final_norm: CudaSlice<u16>,
+        hidden_correction: Option<GpuDfly2HiddenCorrectionWeights>,
+        hc_inter: usize,
+        target_kv_bufs: Vec<CudaSlice<u16>>,
+        init_kv_rows: usize,
+    ) -> Result<Self> {
         let d = cfg.hidden_size;
         let hc = cfg.hc_mult;
         let hd = cfg.head_dim;
@@ -6035,126 +8972,6 @@ impl Dsv41CudaDfly2 {
         );
         let init_rope = engine.config().max_position_embeddings.clamp(256, 4096);
         let rope = RopeTableGpu::new(&stream, inv_freq, init_rope)?;
-
-        let mtp_fusion = if let Some(ref mf) = weights.mtp_fusion {
-            let mode = match mf.mode.as_str() {
-                "slot0" => 0,
-                "slot1" => 1,
-                "broadcast" => 2,
-                _ => 3,
-            };
-            Some(GpuDfly2MtpFusionWeights {
-                mode,
-                enorm: stream.clone_htod(&f32_slice_to_bf16_bits(&mf.enorm))?,
-                hnorm: stream.clone_htod(&f32_slice_to_bf16_bits(&mf.hnorm))?,
-                eh_proj: GpuLinearWeight::upload(&stream, &mf.eh_proj)?,
-                gate: stream.clone_htod(&mf.gate)?,
-                mask_gate: mf
-                    .mask_gate
-                    .as_ref()
-                    .map(|mg| stream.clone_htod(mg))
-                    .transpose()?,
-            })
-        } else {
-            None
-        };
-
-        let init_kv_rows = engine.config().sliding_window + cfg.index_topk + bsz + 8;
-        let mut layers = Vec::with_capacity(weights.layers.len());
-        let mut host_ffns = Vec::with_capacity(weights.layers.len());
-        let mut target_kv_bufs = Vec::with_capacity(weights.layers.len());
-        for lw in &weights.layers {
-            layers.push(GpuDsparkLayerWeights {
-                attn_norm: stream.clone_htod(&f32_slice_to_bf16_bits(&lw.attn_norm))?,
-                attn_sink: stream.clone_htod(&lw.attn.attn_sink)?,
-                wq_a: GpuLinearWeight::upload(&stream, &lw.attn.wq_a)?,
-                q_norm: stream.clone_htod(&f32_slice_to_bf16_bits(&lw.attn.q_norm))?,
-                wq_b: GpuLinearWeight::upload(&stream, &lw.attn.wq_b)?,
-                wkv: GpuLinearWeight::upload(&stream, &lw.attn.wkv)?,
-                kv_norm: stream.clone_htod(&f32_slice_to_bf16_bits(&lw.attn.kv_norm))?,
-                wo_a_groups: upload_wo_a_groups(
-                    &stream,
-                    &lw.attn.wo_a,
-                    cfg.o_groups,
-                    cfg.o_lora_rank,
-                )?,
-                wo_b: GpuLinearWeight::upload(&stream, &lw.attn.wo_b)?,
-                ffn_norm: stream.clone_htod(&f32_slice_to_bf16_bits(&lw.ffn_norm))?,
-                ffn: GpuMoeWeights::upload(&stream, &lw.ffn)?,
-                hc_attn: GpuHcWeights::upload(&stream, &lw.hc_attn, hc, d)?,
-                hc_ffn: GpuHcWeights::upload(&stream, &lw.hc_ffn, hc, d)?,
-            });
-            host_ffns.push(lw.ffn.clone());
-            target_kv_bufs.push(stream.alloc_zeros::<u16>(init_kv_rows * hd)?);
-        }
-
-        let final_norm = stream.clone_htod(&f32_slice_to_bf16_bits(&weights.final_norm))?;
-
-        let hidden_correction = if let Some(ref hc_mod) = weights.hidden_correction {
-            let attention = if let Some(ref ac) = hc_mod.attention {
-                Some(GpuDfly2AttentiveCorrectionWeights {
-                    cfg: ac.cfg.clone(),
-                    q_in: GpuLinearWeight::upload(&stream, &ac.q_in)?,
-                    q_norm: stream.clone_htod(&f32_slice_to_bf16_bits(&ac.q_norm))?,
-                    wq_b: GpuLinearWeight::upload(&stream, &ac.wq_b)?,
-                    attn_sink: stream.clone_htod(&ac.attn_sink)?,
-                    wo_a_groups: upload_wo_a_groups(
-                        &stream,
-                        &ac.wo_a,
-                        cfg.o_groups,
-                        cfg.o_lora_rank,
-                    )?,
-                    wo_b: GpuLinearWeight::upload(&stream, &ac.wo_b)?,
-                    kv_in: ac
-                        .kv_in
-                        .as_ref()
-                        .map(|w| GpuLinearWeight::upload(&stream, w))
-                        .transpose()?,
-                    kv_norm: ac
-                        .kv_norm
-                        .as_ref()
-                        .map(|n| stream.clone_htod(&f32_slice_to_bf16_bits(n)))
-                        .transpose()?,
-                    block_sink: ac
-                        .block_sink
-                        .as_ref()
-                        .map(|v| stream.clone_htod(v))
-                        .transpose()?,
-                    block_rel_bias: ac
-                        .block_rel_bias
-                        .as_ref()
-                        .map(|v| stream.clone_htod(v))
-                        .transpose()?,
-                    block_gate: ac
-                        .block_gate
-                        .as_ref()
-                        .map(|w| GpuLinearWeight::upload(&stream, w))
-                        .transpose()?,
-                    block_gate_bias: ac
-                        .block_gate_bias
-                        .as_ref()
-                        .map(|v| stream.clone_htod(v))
-                        .transpose()?,
-                })
-            } else {
-                None
-            };
-            Some(GpuDfly2HiddenCorrectionWeights {
-                hidden_norm: stream.clone_htod(&f32_slice_to_bf16_bits(&hc_mod.hidden_norm))?,
-                embed_norm: stream.clone_htod(&f32_slice_to_bf16_bits(&hc_mod.embed_norm))?,
-                gate_proj: GpuLinearWeight::upload(&stream, &hc_mod.gate_proj)?,
-                up_proj: GpuLinearWeight::upload(&stream, &hc_mod.up_proj)?,
-                down_proj: GpuLinearWeight::upload(&stream, &hc_mod.down_proj)?,
-                attention,
-            })
-        } else {
-            None
-        };
-
-        let hc_inter = weights
-            .hidden_correction
-            .as_ref()
-            .map_or(1, |h| h.gate_proj.out_dim());
         let ones_hc_dim = stream.clone_htod(&vec![bf16::ONE.to_bits(); hc * d])?;
 
         Ok(Self {
@@ -6163,7 +8980,6 @@ impl Dsv41CudaDfly2 {
             rope: Mutex::new(rope),
             mtp_fusion,
             layers,
-            host_ffns,
             final_norm,
             hidden_correction,
             ones_hc_dim,
@@ -6202,6 +9018,7 @@ impl Dsv41CudaDfly2 {
             router_logits_f32: stream.alloc_zeros::<f32>(bsz * cfg.n_routed_experts.max(1))?,
             topk_ids_gpu: stream.alloc_zeros::<u32>(bsz * cfg.num_experts_per_tok.max(1))?,
             topk_weights_gpu: stream.alloc_zeros::<f32>(bsz * cfg.num_experts_per_tok.max(1))?,
+            csr: GpuMoeCsrScratch::new(&stream, bsz, cfg.num_experts_per_tok.max(1), d, inter)?,
             expert_hidden_gpu: stream
                 .alloc_zeros::<u16>(bsz * cfg.num_experts_per_tok.max(1) * inter)?,
             sh_gate_gpu: stream.alloc_zeros::<u16>(bsz * inter)?,
@@ -6299,8 +9116,11 @@ impl Dsv41CudaDfly2 {
             )
         };
 
-        // 0. Gather each target layer's `[ordered_win_kv, selected_compress_kv]` 100% on GPU!
-        let mut target_num_keys = vec![0usize; self.layers.len()];
+        // 0. Gather each target layer's `[ordered_win_kv, selected_compress_kv]` 100% on GPU
+        //    (supporting both BF16 and packed NVFP4 target `compress_kv` with 0 host syncs!).
+        //    Stores `(win_len, n_comp_slots, comp_len, topk_i32_ptr)` per draft layer.
+        let mut target_kv_meta: Vec<(usize, usize, usize, u64)> =
+            Vec::with_capacity(self.layers.len());
         for (l_idx, (&kv_layer, &idx_layer)) in cfg
             .target_kv_layers
             .iter()
@@ -6317,7 +9137,7 @@ impl Dsv41CudaDfly2 {
             let ls = &target_state.layers[local_kv];
             let win_len = target_state.seq_len.min(ls.window_size);
 
-            let (comp_src_opt, n_comp) = if let Some(kv_src_id) =
+            let (comp_src_opt, n_comp, comp_len, topk_ptr) = if let Some(kv_src_id) =
                 t_cfg.kv_source_for_layer(kv_layer)
                 && let Some((idx_buf, n_idx)) =
                     target_state.dfly2_last_topk_idxs_gpu.get(&idx_layer)
@@ -6326,12 +9146,13 @@ impl Dsv41CudaDfly2 {
                 let src_local = kv_src_id - target_state.stage_start;
                 let src_ls = &target_state.layers[src_local];
                 if src_ls.compress_len > 0 {
-                    (Some((src_ls, idx_buf)), *n_idx)
+                    let ptr = idx_buf.device_ptr(stream).0;
+                    (Some((src_ls, ptr)), *n_idx, src_ls.compress_len, ptr)
                 } else {
-                    (None, 0)
+                    (None, 0, 0, 0u64)
                 }
             } else {
-                (None, 0)
+                (None, 0, 0, 0u64)
             };
 
             let nk = win_len + n_comp;
@@ -6348,18 +9169,33 @@ impl Dsv41CudaDfly2 {
                 ls.window_size,
                 hd,
             )?;
-            if let Some((src_ls, idx_buf)) = comp_src_opt {
-                kernels.launch_gather_rows_bf16(
-                    stream,
-                    src_ls.compress_kv_gpu.device_ptr(stream).0,
-                    idx_buf.device_ptr(stream).0,
-                    self.target_kv_bufs[l_idx].device_ptr(stream).0,
-                    n_comp,
-                    hd,
-                    win_len,
-                )?;
+            if let Some((src_ls, idx_ptr)) = comp_src_opt {
+                if src_ls.kv_nvfp4 {
+                    kernels.launch_gather_dequant_nvfp4_i32_bf16(
+                        stream,
+                        src_ls.compress_kv_q_gpu.device_ptr(stream).0,
+                        src_ls.compress_kv_s_gpu.device_ptr(stream).0,
+                        idx_ptr,
+                        self.target_kv_bufs[l_idx].device_ptr(stream).0,
+                        n_comp,
+                        hd,
+                        win_len,
+                        comp_len,
+                    )?;
+                } else {
+                    kernels.launch_gather_rows_i32_bf16(
+                        stream,
+                        src_ls.compress_kv_gpu.device_ptr(stream).0,
+                        idx_ptr,
+                        self.target_kv_bufs[l_idx].device_ptr(stream).0,
+                        n_comp,
+                        hd,
+                        win_len,
+                        comp_len,
+                    )?;
+                }
             }
-            target_num_keys[l_idx] = nk;
+            target_kv_meta.push((win_len, n_comp, comp_len, topk_ptr));
         }
 
         // 1. Embed `[anchor_tok, mask, mask, ...]` -> `draft_hidden` (`[bsz, d]`).
@@ -6439,7 +9275,8 @@ impl Dsv41CudaDfly2 {
 
         // 4. Draft transformer stack (`mHC + DSV41DraftAttention + MoE`) 100% on GPU.
         for (l_idx, layer) in self.layers.iter().enumerate() {
-            let nk = target_num_keys[l_idx];
+            let (win_len, n_comp, comp_len, topk_ptr) = target_kv_meta[l_idx];
+            let nk = win_len + n_comp;
             let total_kv = nk + bsz;
 
             kernels.run_hc_mixes_gpu(
@@ -6543,13 +9380,17 @@ impl Dsv41CudaDfly2 {
                 let next = (bsz * total_kv).next_power_of_two();
                 self.idxs_gpu = stream.alloc_zeros::<i32>(next)?;
             }
-            let base_valid = if cfg.causal_block { nk + 1 } else { total_kv };
-            kernels.launch_fill_dense_kv_idxs(
+            let extra_base_valid = if cfg.causal_block { 1 } else { bsz };
+            kernels.launch_build_dfly2_kv_idxs_i32(
                 stream,
+                topk_ptr,
                 self.idxs_gpu.device_ptr(stream).0,
                 bsz,
-                total_kv,
-                base_valid,
+                win_len,
+                n_comp,
+                comp_len,
+                extra_base_valid,
+                bsz,
                 cfg.causal_block,
             )?;
             kernels.launch_sparse_kv_attn_sink(
@@ -6646,7 +9487,6 @@ impl Dsv41CudaDfly2 {
             kernels.run_moe_gpu(
                 stream,
                 &layer.ffn,
-                Some(&self.host_ffns[l_idx]),
                 &engine.absvq_4d256_cb,
                 &engine.absvq_4096_cb,
                 &self.x_in_gpu,
@@ -6654,7 +9494,8 @@ impl Dsv41CudaDfly2 {
                 &self.router_logits_f32,
                 &self.topk_ids_gpu,
                 &self.topk_weights_gpu,
-                &mut self.expert_hidden_gpu,
+                &self.csr,
+                &self.expert_hidden_gpu,
                 &self.sh_gate_gpu,
                 &self.sh_up_gpu,
                 &self.sh_act_gpu,
@@ -6797,7 +9638,8 @@ impl Dsv41CudaDfly2 {
                     } else {
                         ac.cfg.source_layer.cast_unsigned()
                     };
-                    let src_nk = target_num_keys[src_idx];
+                    let (src_win, src_n_comp, src_comp_len, src_topk_ptr) = target_kv_meta[src_idx];
+                    let src_nk = src_win + src_n_comp;
 
                     kernels.launch_linear(
                         stream,
@@ -6873,26 +9715,31 @@ impl Dsv41CudaDfly2 {
                     }
 
                     // Attend over target KV context (and shared block keys if `!gated`).
-                    let ac_kv_len = if ac.cfg.block_keys && !gated {
+                    let ac_extra = if ac.cfg.block_keys && !gated {
                         // Reuse slots `src_nk + s` after draft layers finished (zero extra alloc!).
                         stream.memcpy_dtod(
                             &self.ac_block_keys_gpu.slice(s * hd..(s + 1) * hd),
                             &mut self.target_kv_bufs[src_idx]
                                 .slice_mut((src_nk + s) * hd..(src_nk + s + 1) * hd),
                         )?;
-                        src_nk + s + 1
+                        s + 1
                     } else {
-                        src_nk
+                        0
                     };
+                    let ac_kv_len = src_nk + ac_extra;
                     if ac_kv_len > self.idxs_gpu.len() {
                         self.idxs_gpu = stream.alloc_zeros::<i32>(ac_kv_len.next_power_of_two())?;
                     }
-                    kernels.launch_fill_dense_kv_idxs(
+                    kernels.launch_build_dfly2_kv_idxs_i32(
                         stream,
+                        src_topk_ptr,
                         self.idxs_gpu.device_ptr(stream).0,
                         1,
-                        ac_kv_len.max(1),
-                        ac_kv_len,
+                        src_win,
+                        src_n_comp,
+                        src_comp_len,
+                        ac_extra,
+                        ac_extra,
                         false,
                     )?;
                     kernels.launch_sparse_kv_attn_sink(
@@ -6983,20 +9830,14 @@ impl Dsv41CudaDfly2 {
                 )?;
             }
 
-            // Shared target LM head on GPU.
-            kernels.launch_linear(
+            // Shared target LM head on GPU (supports both BF16/FP8 and fast row-wise INT8).
+            kernels.launch_head_to_f32(
                 stream,
                 head_gpu,
                 self.h_corr_gpu.device_ptr(stream).0,
                 self.slot_logits_bf16_gpu.device_ptr(stream).0,
-                1,
-            )?;
-            kernels.launch_bf16_to_f32_scale(
-                stream,
-                self.slot_logits_bf16_gpu.device_ptr(stream).0,
                 self.slot_logits_f32_gpu.device_ptr(stream).0,
-                vocab,
-                1.0,
+                1,
             )?;
             if temperature <= 0.0 {
                 kernels.launch_argmax_f32(
@@ -7101,21 +9942,20 @@ impl Dsv41CudaSpecSession {
     /// + `lm_head` + GPU `DSpark` / GPU `DFly-2` / `DFlash-2` / `PromptLookup`).
     pub fn with_stage0_client(mut self, client: Dsv41Stage0Client) -> Result<Self> {
         let info = client.remote_info();
-        let w = self.engine.weights();
-        let cfg = &w.config;
+        let cfg = self.engine.config();
         ensure!(
-            info.stage_start == 0 && info.stage_end == w.stage_start,
+            info.stage_start == 0 && info.stage_end == self.engine.stage_start(),
             "remote stage0 range [{}..{}) does not join local stage1 range [{}..{})",
             info.stage_start,
             info.stage_end,
-            w.stage_start,
-            w.stage_end
+            self.engine.stage_start(),
+            self.engine.stage_end()
         );
         ensure!(
-            w.stage_end == cfg.num_hidden_layers,
+            self.engine.stage_end() == cfg.num_hidden_layers,
             "local coordinator stage must end at num_hidden_layers ({}) (got {})",
             cfg.num_hidden_layers,
-            w.stage_end
+            self.engine.stage_end()
         );
         ensure!(
             info.hc_mult == cfg.hc_mult && info.hidden_size == cfg.hidden_size,
@@ -7157,6 +9997,18 @@ impl Dsv41CudaSpecSession {
             self.lookup = PromptLookup::with_initial_cap(true, cap);
         }
         self.dfly2_gpu = Some(Ok(Dsv41CudaDfly2::new(&self.engine, weights)?));
+        Ok(self)
+    }
+
+    /// Streams a DFly-2 checkpoint directory 1 draft layer at a time directly onto GPU
+    /// (zero host `Vec<u8>` retention!).
+    pub fn with_cuda_dfly2_dir(mut self, dir: &Path) -> Result<Self> {
+        let dr = Dsv41CudaDfly2::load_dir_streaming(&self.engine, dir)?;
+        let cap = (dr.config().block_size - 1).clamp(2, MAX_LOOKUP_DRAFT);
+        if matches!(self.mode, Dsv41SpecMode::DFly2WithLookup) {
+            self.lookup = PromptLookup::with_initial_cap(true, cap);
+        }
+        self.dfly2_gpu = Some(Ok(dr));
         Ok(self)
     }
 

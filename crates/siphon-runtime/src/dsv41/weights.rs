@@ -12,6 +12,8 @@ use std::{
 
 use anyhow::{Context as _, Result, bail, ensure};
 use half::{bf16, f16};
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+use memmap2::Mmap;
 use serde_json::Value;
 
 use crate::{
@@ -699,9 +701,34 @@ pub(crate) struct TensorLoc {
     pub byte_len: usize,
 }
 
+#[cfg(target_os = "linux")]
+const POSIX_FADV_SEQUENTIAL: i32 = 2;
+#[cfg(target_os = "linux")]
+const POSIX_FADV_DONTNEED: i32 = 4;
+
+#[cfg(target_os = "linux")]
+fn fadvise_shard(file: &File, advice: i32) {
+    use std::os::unix::io::AsRawFd as _;
+    unsafe extern "C" {
+        fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
+    }
+    // SAFETY: `file.as_raw_fd()` is a live open file descriptor; `offset=0, len=0` applies to
+    // the whole file and Linux ignores unsupported hints gracefully.
+    let _ = unsafe { posix_fadvise(file.as_raw_fd(), 0, 0, advice) };
+}
+
 pub(crate) struct SafetensorsShardIndex {
     pub tensors: BTreeMap<String, TensorLoc>,
     files: HashMap<PathBuf, File>,
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    mmaps: HashMap<PathBuf, (File, Mmap)>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+impl Drop for SafetensorsShardIndex {
+    fn drop(&mut self) {
+        self.evict_all_mmap_shards();
+    }
 }
 
 impl SafetensorsShardIndex {
@@ -792,7 +819,123 @@ impl SafetensorsShardIndex {
         Ok(Self {
             tensors,
             files: HashMap::new(),
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            mmaps: HashMap::new(),
         })
+    }
+
+    /// Maps the shard owning `name` on demand with sequential read-ahead (`POSIX_FADV_SEQUENTIAL`
+    /// and `MADV_SEQUENTIAL`) and returns a zero-copy byte slice directly into the mmap so CUDA
+    /// callers can `memcpy_htod` without allocating an intermediate `Vec<u8>`.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    pub(crate) fn mmap_tensor_bytes(&mut self, name: &str) -> Result<(TensorLoc, &[u8])> {
+        let loc = self
+            .tensors
+            .get(name)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("missing tensor `{name}`"))?;
+        let entry = match self.mmaps.entry(loc.shard_path.clone()) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let file = File::open(&loc.shard_path)
+                    .with_context(|| format!("opening {}", loc.shard_path.display()))?;
+                #[cfg(target_os = "linux")]
+                fadvise_shard(&file, POSIX_FADV_SEQUENTIAL);
+                // SAFETY: checkpoint `.safetensors` files are immutable while loaded.
+                let mmap = unsafe { Mmap::map(&file) }
+                    .with_context(|| format!("mmap {}", loc.shard_path.display()))?;
+                #[cfg(unix)]
+                let _ = mmap.advise(memmap2::Advice::Sequential);
+                e.insert((file, mmap))
+            }
+        };
+        let start = usize::try_from(loc.abs_offset)?;
+        let end = start + loc.byte_len;
+        ensure!(
+            end <= entry.1.len(),
+            "tensor `{name}` range {start}..{end} exceeds mmap len {}",
+            entry.1.len()
+        );
+        Ok((loc, &entry.1[start..end]))
+    }
+
+    /// Drops and evicts every mapped shard whose path is NOT in `keep_paths` from OS page cache
+    /// (`MADV_DONTNEED` + `POSIX_FADV_DONTNEED`) so streaming uploads never bloat unified RAM.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    pub(crate) fn evict_mmap_shards_not_in(&mut self, keep_paths: &BTreeSet<PathBuf>) {
+        let to_evict: Vec<PathBuf> = self
+            .mmaps
+            .keys()
+            .filter(|p| !keep_paths.contains(*p))
+            .cloned()
+            .collect();
+        for path in to_evict {
+            if let Some((file, mmap)) = self.mmaps.remove(&path) {
+                drop(mmap);
+                #[cfg(target_os = "linux")]
+                fadvise_shard(&file, POSIX_FADV_DONTNEED);
+                drop(file);
+            }
+        }
+    }
+
+    /// Evicts all currently mapped shards from OS page cache (`MADV_DONTNEED` + `POSIX_FADV_DONTNEED`).
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    pub(crate) fn evict_all_mmap_shards(&mut self) {
+        self.evict_mmap_shards_not_in(&BTreeSet::new());
+    }
+
+    /// Returns the set of shard paths containing any tensor whose name starts with `layers.{l}.`
+    /// for `l in rem_layers` OR any of `extra_prefixes` (e.g. `norm.`, `head.`).
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    pub(crate) fn shard_paths_needed_after(
+        &self,
+        next_layer: usize,
+        stage_end: usize,
+        keep_tail: bool,
+    ) -> BTreeSet<PathBuf> {
+        let mut keep = BTreeSet::new();
+        for (name, loc) in &self.tensors {
+            if let Some(rest) = name.strip_prefix("layers.") {
+                if let Some((num_str, _)) = rest.split_once('.')
+                    && let Ok(lid) = num_str.parse::<usize>()
+                    && lid >= next_layer
+                    && lid < stage_end
+                {
+                    keep.insert(loc.shard_path.clone());
+                }
+            } else if keep_tail && (name.starts_with("norm.") || name.starts_with("head.")) {
+                keep.insert(loc.shard_path.clone());
+            }
+        }
+        keep
+    }
+
+    /// Reads a small 1D float vector directly from an active mmap slice (zero extra `File` seek).
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    pub(crate) fn mmap_f32_vec(&mut self, name: &str) -> Result<Vec<f32>> {
+        let (loc, bytes) = self.mmap_tensor_bytes(name)?;
+        match loc.dtype.as_str() {
+            "F32" => Ok(bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
+                .collect()),
+            "BF16" => Ok(bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| bf16_bits_to_f32(u16::from_le_bytes(*c)))
+                .collect()),
+            "F16" => Ok(bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| f16::from_bits(u16::from_le_bytes(*c)).to_f32())
+                .collect()),
+            other => bail!("unsupported float dtype `{other}` for `{name}`"),
+        }
     }
 
     pub(crate) fn contains(&self, name: &str) -> bool {
@@ -1178,6 +1321,215 @@ impl SafetensorsShardIndex {
             indexer: None,
         })
     }
+
+    /// Detects which routed MoE expert weight formats exist across `stage_start..stage_end`
+    /// and any bundled `mtp.*` layers from safetensors headers + manifest alone (0 bytes read).
+    ///
+    /// Returns `(has_bf16, has_absvq, has_mxfp4, has_nvfp4_pe)`.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[must_use]
+    pub(crate) fn detect_dsv41_moe_families(
+        &self,
+        stage_start: usize,
+        stage_end: usize,
+        config: &Dsv41Config,
+        manifest: Option<&Dsv41QuantManifest>,
+    ) -> (bool, bool, bool, bool) {
+        let mut has_bf16 = false;
+        let mut has_absvq = false;
+        let mut has_mxfp4 = false;
+        let mut has_nvfp4_pe = false;
+
+        let inspect_fmt =
+            |fmt: MoeMatrixFormat, av: &mut bool, mx: &mut bool, nv: &mut bool| match fmt {
+                MoeMatrixFormat::AbsVq4d256
+                | MoeMatrixFormat::AbsVq4096
+                | MoeMatrixFormat::AbsVq8d256
+                | MoeMatrixFormat::AbsVq8d16 => *av = true,
+                MoeMatrixFormat::Mxfp4 => *mx = true,
+                MoeMatrixFormat::Nvfp4 => *nv = true,
+            };
+
+        for l in stage_start..stage_end {
+            if let Some(spec) = manifest.and_then(|m| m.layers.get(&l)) {
+                inspect_fmt(spec.w1, &mut has_absvq, &mut has_mxfp4, &mut has_nvfp4_pe);
+                inspect_fmt(spec.w2, &mut has_absvq, &mut has_mxfp4, &mut has_nvfp4_pe);
+                inspect_fmt(spec.w3, &mut has_absvq, &mut has_mxfp4, &mut has_nvfp4_pe);
+            } else if self.contains(&format!("layers.{l}.ffn.experts.0.w1.weight_scale")) {
+                has_nvfp4_pe = true;
+            } else if self.contains(&format!("layers.{l}.ffn.experts.0.w1.scale")) {
+                has_mxfp4 = true;
+            } else {
+                has_bf16 = true;
+            }
+        }
+
+        let is_last = stage_end == config.num_hidden_layers;
+        if is_last && config.dspark_block_size > 0 && self.contains("mtp.0.attn_norm.weight") {
+            if self.contains("mtp.0.ffn.experts.0.w1.weight_scale") {
+                has_nvfp4_pe = true;
+            } else if self.contains("mtp.0.ffn.experts.0.w1.scale") {
+                has_mxfp4 = true;
+            } else {
+                has_bf16 = true;
+            }
+        }
+
+        (has_bf16, has_absvq, has_mxfp4, has_nvfp4_pe)
+    }
+
+    /// Loads one decoder layer `l` from disk so callers can stream 1 layer at a time onto GPU
+    /// and drop host `Vec<u8>` allocations immediately.
+    pub(crate) fn load_single_layer(
+        &mut self,
+        l: usize,
+        config: &Dsv41Config,
+        manifest: Option<&Dsv41QuantManifest>,
+        engram_store: Option<&Arc<EngramDiskStore>>,
+        stage_engram_layers: &[usize],
+    ) -> Result<Dsv41LayerWeights> {
+        let p = format!("layers.{l}");
+        let engram = if let Some(hash_idx) = config.engram_layer_ids.iter().position(|&x| x == l) {
+            let store = Arc::clone(engram_store.expect("engram store open"));
+            let store_layer_idx = stage_engram_layers
+                .iter()
+                .position(|&x| x == l)
+                .expect("engram layer in stage");
+            Some(Dsv41EngramWeights {
+                layer_hash_index: hash_idx,
+                table: Dsv41EngramTable::Disk {
+                    store,
+                    store_layer_idx,
+                    head_dim: config.engram_head_dim,
+                },
+                wkv: self.load_linear(&format!("{p}.engram.wkv"))?,
+                q_weight: self.load_f32_vec(&format!("{p}.engram.q_weight"))?,
+                k_weight: self.load_f32_vec(&format!("{p}.engram.k_weight"))?,
+            })
+        } else {
+            None
+        };
+
+        let mut attn = self.load_attention_core(&format!("{p}.attn"))?;
+        if config.is_kv_source(l) {
+            let ratio = config.compress_ratio(l);
+            let cp = format!("{p}.attn.compressor");
+            let wgate = if ratio > 1 {
+                Some(self.load_linear(&format!("{cp}.wgate"))?)
+            } else {
+                None
+            };
+            attn.compressor = Some(Dsv41CompressorWeights {
+                compress_ratio: ratio,
+                norm: self.load_f32_vec(&format!("{cp}.norm.weight"))?,
+                wkv: self.load_linear(&format!("{cp}.wkv"))?,
+                wgate,
+            });
+        }
+        if config.is_index_source(l) {
+            let owns_k = config.is_kv_source(l);
+            let ip = format!("{p}.attn.indexer");
+            attn.indexer = Some(Dsv41IndexerWeights {
+                owns_k,
+                wq_b: self.load_linear(&format!("{ip}.wq_b"))?,
+                weights_proj: self.load_linear(&format!("{ip}.weights_proj"))?,
+                wk: if owns_k {
+                    Some(self.load_linear(&format!("{ip}.wk"))?)
+                } else {
+                    None
+                },
+                k_norm: if owns_k {
+                    Some(self.load_f32_vec(&format!("{ip}.k_norm.weight"))?)
+                } else {
+                    None
+                },
+            });
+        }
+
+        let packed_spec = manifest.and_then(|m| m.layers.get(&l));
+        let (n_exp, _) = config.moe_counts_for_layer(l);
+        let ffn = self.load_moe(
+            &format!("{p}.ffn"),
+            n_exp,
+            config.hidden_size,
+            config.moe_intermediate_size,
+            packed_spec,
+            false,
+        )?;
+
+        Ok(Dsv41LayerWeights {
+            layer_id: l,
+            engram,
+            attn_norm: self.load_f32_vec(&format!("{p}.attn_norm.weight"))?,
+            attn,
+            ffn_norm: self.load_f32_vec(&format!("{p}.ffn_norm.weight"))?,
+            ffn,
+            hc_attn: self.load_hc(&format!("{p}.hc_attn"))?,
+            hc_ffn: self.load_hc(&format!("{p}.hc_ffn"))?,
+        })
+    }
+
+    /// Loads one built-in DSpark `mtp.{m}` layer from disk for streaming upload.
+    pub(crate) fn load_single_mtp_layer(
+        &mut self,
+        m: usize,
+        n_mtp: usize,
+        config: &Dsv41Config,
+    ) -> Result<Dsv41MtpLayerWeights> {
+        let p = format!("mtp.{m}");
+        let (n_exp, _) = config.moe_counts_for_layer(config.num_hidden_layers + m);
+        let main_proj = if m == 0 {
+            Some(self.load_linear(&format!("{p}.main_proj"))?)
+        } else {
+            None
+        };
+        let main_norm = if m == 0 {
+            Some(self.load_f32_vec(&format!("{p}.main_norm.weight"))?)
+        } else {
+            None
+        };
+        let final_norm = if m + 1 == n_mtp {
+            Some(self.load_f32_vec(&format!("{p}.norm.weight"))?)
+        } else {
+            None
+        };
+        let markov_head = if m + 1 == n_mtp {
+            Some(Dsv41MarkovHeadWeights {
+                embed: self.load_linear(&format!("{p}.markov_head.embed"))?,
+                head: self.load_linear(&format!("{p}.markov_head.head"))?,
+            })
+        } else {
+            None
+        };
+        let confidence_head = if m + 1 == n_mtp {
+            Some(Dsv41ConfidenceHeadWeights {
+                proj: self.load_f32_vec(&format!("{p}.confidence_head.proj.weight"))?,
+            })
+        } else {
+            None
+        };
+        Ok(Dsv41MtpLayerWeights {
+            mtp_idx: m,
+            main_proj,
+            main_norm,
+            attn_norm: self.load_f32_vec(&format!("{p}.attn_norm.weight"))?,
+            attn: self.load_attention_core(&format!("{p}.attn"))?,
+            ffn_norm: self.load_f32_vec(&format!("{p}.ffn_norm.weight"))?,
+            ffn: self.load_moe(
+                &format!("{p}.ffn"),
+                n_exp,
+                config.hidden_size,
+                config.moe_intermediate_size,
+                None,
+                true,
+            )?,
+            hc_attn: self.load_hc(&format!("{p}.hc_attn"))?,
+            hc_ffn: self.load_hc(&format!("{p}.hc_ffn"))?,
+            final_norm,
+            markov_head,
+            confidence_head,
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1187,10 +1539,6 @@ impl SafetensorsShardIndex {
 impl Dsv41ModelWeights {
     /// Loads a raw or packed (`dsv41_quant.json`) DeepSeek-V4.1 checkpoint (or pipeline stage
     /// `stage_range`) without mmap'ing disk-offloaded Engram tables.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "loads stage-scoped embed, Engram disk store, backbone layers, norm/head, and MTP layers"
-    )]
     pub fn load_dir(
         dir: &Path,
         stage_range: Option<(usize, usize)>,
@@ -1244,86 +1592,13 @@ impl Dsv41ModelWeights {
 
         let mut layers = Vec::with_capacity(stage_end - stage_start);
         for l in stage_start..stage_end {
-            let p = format!("layers.{l}");
-            let engram =
-                if let Some(hash_idx) = config.engram_layer_ids.iter().position(|&x| x == l) {
-                    let store = Arc::clone(engram_store.as_ref().expect("engram store open"));
-                    let store_layer_idx = stage_engram_layers
-                        .iter()
-                        .position(|&x| x == l)
-                        .expect("engram layer in stage");
-                    Some(Dsv41EngramWeights {
-                        layer_hash_index: hash_idx,
-                        table: Dsv41EngramTable::Disk {
-                            store,
-                            store_layer_idx,
-                            head_dim: config.engram_head_dim,
-                        },
-                        wkv: reader.load_linear(&format!("{p}.engram.wkv"))?,
-                        q_weight: reader.load_f32_vec(&format!("{p}.engram.q_weight"))?,
-                        k_weight: reader.load_f32_vec(&format!("{p}.engram.k_weight"))?,
-                    })
-                } else {
-                    None
-                };
-
-            let mut attn = reader.load_attention_core(&format!("{p}.attn"))?;
-            if config.is_kv_source(l) {
-                let ratio = config.compress_ratio(l);
-                let cp = format!("{p}.attn.compressor");
-                let wgate = if ratio > 1 {
-                    Some(reader.load_linear(&format!("{cp}.wgate"))?)
-                } else {
-                    None
-                };
-                attn.compressor = Some(Dsv41CompressorWeights {
-                    compress_ratio: ratio,
-                    norm: reader.load_f32_vec(&format!("{cp}.norm.weight"))?,
-                    wkv: reader.load_linear(&format!("{cp}.wkv"))?,
-                    wgate,
-                });
-            }
-            if config.is_index_source(l) {
-                let owns_k = config.is_kv_source(l);
-                let ip = format!("{p}.attn.indexer");
-                attn.indexer = Some(Dsv41IndexerWeights {
-                    owns_k,
-                    wq_b: reader.load_linear(&format!("{ip}.wq_b"))?,
-                    weights_proj: reader.load_linear(&format!("{ip}.weights_proj"))?,
-                    wk: if owns_k {
-                        Some(reader.load_linear(&format!("{ip}.wk"))?)
-                    } else {
-                        None
-                    },
-                    k_norm: if owns_k {
-                        Some(reader.load_f32_vec(&format!("{ip}.k_norm.weight"))?)
-                    } else {
-                        None
-                    },
-                });
-            }
-
-            let packed_spec = manifest.as_ref().and_then(|m| m.layers.get(&l));
-            let (n_exp, _) = config.moe_counts_for_layer(l);
-            let ffn = reader.load_moe(
-                &format!("{p}.ffn"),
-                n_exp,
-                config.hidden_size,
-                config.moe_intermediate_size,
-                packed_spec,
-                false,
-            )?;
-
-            layers.push(Dsv41LayerWeights {
-                layer_id: l,
-                engram,
-                attn_norm: reader.load_f32_vec(&format!("{p}.attn_norm.weight"))?,
-                attn,
-                ffn_norm: reader.load_f32_vec(&format!("{p}.ffn_norm.weight"))?,
-                ffn,
-                hc_attn: reader.load_hc(&format!("{p}.hc_attn"))?,
-                hc_ffn: reader.load_hc(&format!("{p}.hc_ffn"))?,
-            });
+            layers.push(reader.load_single_layer(
+                l,
+                &config,
+                manifest.as_ref(),
+                engram_store.as_ref(),
+                &stage_engram_layers,
+            )?);
         }
 
         let norm = if is_last {
@@ -1341,59 +1616,7 @@ impl Dsv41ModelWeights {
         if is_last && config.dspark_block_size > 0 && reader.contains("mtp.0.attn_norm.weight") {
             let n_mtp = config.num_nextn_predict_layers;
             for m in 0..n_mtp {
-                let p = format!("mtp.{m}");
-                let (n_exp, _) = config.moe_counts_for_layer(config.num_hidden_layers + m);
-                let main_proj = if m == 0 {
-                    Some(reader.load_linear(&format!("{p}.main_proj"))?)
-                } else {
-                    None
-                };
-                let main_norm = if m == 0 {
-                    Some(reader.load_f32_vec(&format!("{p}.main_norm.weight"))?)
-                } else {
-                    None
-                };
-                let final_norm = if m + 1 == n_mtp {
-                    Some(reader.load_f32_vec(&format!("{p}.norm.weight"))?)
-                } else {
-                    None
-                };
-                let markov_head = if m + 1 == n_mtp {
-                    Some(Dsv41MarkovHeadWeights {
-                        embed: reader.load_linear(&format!("{p}.markov_head.embed"))?,
-                        head: reader.load_linear(&format!("{p}.markov_head.head"))?,
-                    })
-                } else {
-                    None
-                };
-                let confidence_head = if m + 1 == n_mtp {
-                    Some(Dsv41ConfidenceHeadWeights {
-                        proj: reader.load_f32_vec(&format!("{p}.confidence_head.proj.weight"))?,
-                    })
-                } else {
-                    None
-                };
-                mtp.push(Dsv41MtpLayerWeights {
-                    mtp_idx: m,
-                    main_proj,
-                    main_norm,
-                    attn_norm: reader.load_f32_vec(&format!("{p}.attn_norm.weight"))?,
-                    attn: reader.load_attention_core(&format!("{p}.attn"))?,
-                    ffn_norm: reader.load_f32_vec(&format!("{p}.ffn_norm.weight"))?,
-                    ffn: reader.load_moe(
-                        &format!("{p}.ffn"),
-                        n_exp,
-                        config.hidden_size,
-                        config.moe_intermediate_size,
-                        None,
-                        true,
-                    )?,
-                    hc_attn: reader.load_hc(&format!("{p}.hc_attn"))?,
-                    hc_ffn: reader.load_hc(&format!("{p}.hc_ffn"))?,
-                    final_norm,
-                    markov_head,
-                    confidence_head,
-                });
+                mtp.push(reader.load_single_mtp_layer(m, n_mtp, &config)?);
             }
         }
 

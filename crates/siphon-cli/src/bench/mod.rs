@@ -396,11 +396,12 @@ fn run_vulkan(_args: &Args) -> anyhow::Result<()> {
 ///
 /// Returns an error if arguments are invalid, CUDA is unavailable, or execution fails.
 pub fn run(mut matches: ArgMatches) -> anyhow::Result<()> {
+    let kv_explicit = matches.value_source("kv") == Some(clap::parser::ValueSource::CommandLine);
     let args = Args::from_arg_matches_mut(&mut matches)?;
     siphon_runtime::jit::set_kernel_bundle_dir(args.kernels.clone());
     if crate::is_dsv41_checkpoint_dir(&args.model_dir) {
         let backend = resolve_bench_backend(&args.backend)?;
-        return common::run_dsv41_bench(&args, backend);
+        return common::run_dsv41_bench(&args, backend, kv_explicit);
     }
     if args.is_tensor_parallel() {
         anyhow::ensure!(

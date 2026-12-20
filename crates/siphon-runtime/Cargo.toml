@@ -39,6 +39,7 @@ unicode_categories = "0.1.1"
 
 [target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
 cudarc.workspace = true
+memmap2.workspace = true
 
 [build-dependencies]
 jobserver = "0.1"

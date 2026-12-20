@@ -1254,14 +1254,14 @@ fn dsv41_cuda_matches_cpu_parity() {
     }
 
     let mut absvq_3bpw = base_vq.clone();
-    let mut absvq_29bpw = base_vq;
-    for (li, (lw3, lw29)) in absvq_3bpw
+    let mut absvq_29bpw = base_vq.clone();
+    let mut absvq_4096_all = base_vq;
+    for ((lw3, lw29), lw4096) in absvq_3bpw
         .layers
         .iter_mut()
         .zip(absvq_29bpw.layers.iter_mut())
-        .enumerate()
+        .zip(absvq_4096_all.layers.iter_mut())
     {
-        let _ = li;
         let quant_to_4d256 = |ew: &Dsv41ExpertWeight| -> Dsv41ExpertWeight {
             let Dsv41ExpertWeight::Bf16 {
                 data,
@@ -1330,18 +1330,26 @@ fn dsv41_cuda_matches_cpu_parity() {
                 group_shift: 8,
             }
         };
-        let w1_q = quant_to_4d256(&lw3.ffn.experts_w1);
-        let w3_q = quant_to_4d256(&lw3.ffn.experts_w3);
+        let w1_4d = quant_to_4d256(&lw3.ffn.experts_w1);
+        let w3_4d = quant_to_4d256(&lw3.ffn.experts_w3);
         let w2_4d = quant_to_4d256(&lw3.ffn.experts_w2);
+        let w1_4096 = quant_to_4096(&lw3.ffn.experts_w1);
+        let w3_4096 = quant_to_4096(&lw3.ffn.experts_w3);
         let w2_4096 = quant_to_4096(&lw3.ffn.experts_w2);
 
-        lw3.ffn.experts_w1 = w1_q.clone();
-        lw3.ffn.experts_w3 = w3_q.clone();
-        lw3.ffn.experts_w2 = w2_4d;
+        lw3.ffn.experts_w1 = w1_4d;
+        lw3.ffn.experts_w3 = w3_4d;
+        lw3.ffn.experts_w2 = w2_4d.clone();
 
-        lw29.ffn.experts_w1 = w1_q;
-        lw29.ffn.experts_w3 = w3_q;
-        lw29.ffn.experts_w2 = w2_4096;
+        // Real `spark-2x-2.9bpw` recipe: w1/w3 = AbsVQ-8D-4096, w2 = AbsVQ-4D-256!
+        lw29.ffn.experts_w1 = w1_4096.clone();
+        lw29.ffn.experts_w3 = w3_4096.clone();
+        lw29.ffn.experts_w2 = w2_4d;
+
+        // Pure AbsVQ-8D-4096 on w1, w3, AND w2 (exercises both GateUp+CSR and W2+CSR!)
+        lw4096.ffn.experts_w1 = w1_4096;
+        lw4096.ffn.experts_w3 = w3_4096;
+        lw4096.ffn.experts_w2 = w2_4096;
     }
     let short_prompt = &[3u32, 7, 11, 5, 19];
     // Also convert Engram wkv & attention wo_b to FP8 block-32x32 UE8M0 on `absvq_3bpw`
@@ -1413,6 +1421,7 @@ fn dsv41_cuda_matches_cpu_parity() {
     }
     assert_cpu_cuda_parity("absvq4d256_fp8b32_3bpw", Arc::new(absvq_3bpw), short_prompt);
     assert_cpu_cuda_parity("absvq4096_2.9bpw", Arc::new(absvq_29bpw), short_prompt);
+    assert_cpu_cuda_parity("absvq4096_all", Arc::new(absvq_4096_all), short_prompt);
 
     // 5. 2-stage Pipeline Parallelism `[0..4] -> [4..6]` on CUDA GPU vs single-stage CPU & CUDA
     let stage0_w = Arc::new(bf16_weights.slice_stage(0, 4).expect("slice 0..4"));
@@ -1819,10 +1828,647 @@ fn dsv41_cuda_matches_cpu_parity() {
             .with_sampling(stoch_sampling, 12345);
         let s2 = stoch_dfly.generate(&prompt, 8).unwrap();
         assert_eq!(s2.len(), 8);
+
+        // 8. Model-native packed NVFP4 compressed KV (`kv_nvfp4 = true`) + DFly-2 reading
+        //    packed NVFP4 target KV (`laminar_quant_pack_nvfp4_b16_bf16` +
+        //    `laminar_sparse_kv_attn_sink_nvfp4`)!
+        let kv_nvfp4_eng = Arc::new(
+            Dsv41CudaEngine::new_with_options(
+                Arc::clone(&dspark_w_arc),
+                0,
+                crate::dsv41::Dsv41CudaOptions {
+                    kv_nvfp4: true,
+                    int8_lm_head: false,
+                },
+            )
+            .unwrap(),
+        );
+        let mut cpu_st_kv = cpu_eng.new_state().unwrap();
+        let mut gpu_st_kv = kv_nvfp4_eng.new_state().unwrap();
+        let cpu_pre_kv = cpu_eng
+            .forward_tokens(&mut cpu_st_kv, &prompt, 0, &opts)
+            .unwrap()
+            .logits
+            .unwrap();
+        let gpu_pre_kv = kv_nvfp4_eng
+            .forward_tokens_cuda(&mut gpu_st_kv, &prompt, 0, &opts)
+            .unwrap()
+            .logits
+            .unwrap();
+        let kv_pre_cos = cosine_sim(&cpu_pre_kv, &gpu_pre_kv);
+        eprintln!("[kv_nvfp4] prefill cos={kv_pre_cos:.6}");
+        assert!(
+            kv_pre_cos > 0.99,
+            "[kv_nvfp4] prefill cos {kv_pre_cos} <= 0.99"
+        );
+        let mut tok_kv = argmax_f32(&gpu_pre_kv);
+        for step in 0..4usize {
+            let pos = prompt.len() + step;
+            let cl = cpu_eng
+                .forward_tokens(&mut cpu_st_kv, &[tok_kv], pos, &opts)
+                .unwrap()
+                .logits
+                .unwrap();
+            let gl = kv_nvfp4_eng
+                .forward_tokens_cuda(&mut gpu_st_kv, &[tok_kv], pos, &opts)
+                .unwrap()
+                .logits
+                .unwrap();
+            let cs = cosine_sim(&cl, &gl);
+            assert!(cs > 0.99, "[kv_nvfp4] step {step} cos {cs} <= 0.99");
+            tok_kv = argmax_f32(&gl);
+        }
+        // Speculative Plain == DSpark == DFly-2 under packed NVFP4 compressed KV!
+        let mut kv_plain =
+            Dsv41CudaSpecSession::new(Arc::clone(&kv_nvfp4_eng), Dsv41SpecMode::None).unwrap();
+        let kv_plain_toks = kv_plain.generate(&prompt, 10).unwrap();
+        let mut kv_dspark =
+            Dsv41CudaSpecSession::new(Arc::clone(&kv_nvfp4_eng), Dsv41SpecMode::DSpark).unwrap();
+        assert_eq!(kv_dspark.generate(&prompt, 10).unwrap(), kv_plain_toks);
+        let mut kv_dfly = Dsv41CudaSpecSession::new(kv_nvfp4_eng, Dsv41SpecMode::DFly2)
+            .unwrap()
+            .with_cuda_dfly2(&dfly_mxfp4_w)
+            .unwrap();
+        assert_eq!(kv_dfly.generate(&prompt, 10).unwrap(), kv_plain_toks);
+        eprintln!("[kv_nvfp4] Plain == DSpark == DFly-2 greedy tokens exact match!");
+
+        // 9. Fast Row-Wise INT8 `lm_head` (`int8_lm_head = true`, `laminar_gemv_int8_rowwise_f32`)
+        //    across Backbone, DSpark, and DFly-2!
+        let int8_head_eng = Arc::new(
+            Dsv41CudaEngine::new_with_options(
+                Arc::clone(&dspark_w_arc),
+                0,
+                crate::dsv41::Dsv41CudaOptions {
+                    kv_nvfp4: false,
+                    int8_lm_head: true,
+                },
+            )
+            .unwrap(),
+        );
+        let mut cpu_st_i8 = cpu_eng.new_state().unwrap();
+        let mut gpu_st_i8 = int8_head_eng.new_state().unwrap();
+        let cpu_pre_i8 = cpu_eng
+            .forward_tokens(&mut cpu_st_i8, &prompt, 0, &opts)
+            .unwrap()
+            .logits
+            .unwrap();
+        let gpu_pre_i8 = int8_head_eng
+            .forward_tokens_cuda(&mut gpu_st_i8, &prompt, 0, &opts)
+            .unwrap()
+            .logits
+            .unwrap();
+        let i8_md = cpu_pre_i8
+            .iter()
+            .zip(&gpu_pre_i8)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let i8_cos = cosine_sim(&cpu_pre_i8, &gpu_pre_i8);
+        eprintln!("[int8_lm_head] prefill max_abs_diff={i8_md:.5} cos={i8_cos:.6}");
+        assert!(i8_md < 5e-2 && i8_cos > 0.999);
+        assert_eq!(argmax_f32(&gpu_pre_i8), argmax_f32(&cpu_pre_i8));
+        let mut i8_plain =
+            Dsv41CudaSpecSession::new(Arc::clone(&int8_head_eng), Dsv41SpecMode::None).unwrap();
+        let i8_plain_toks = i8_plain.generate(&prompt, 10).unwrap();
+        let mut i8_dspark =
+            Dsv41CudaSpecSession::new(Arc::clone(&int8_head_eng), Dsv41SpecMode::DSpark).unwrap();
+        assert_eq!(i8_dspark.generate(&prompt, 10).unwrap(), i8_plain_toks);
+        let mut i8_dfly = Dsv41CudaSpecSession::new(int8_head_eng, Dsv41SpecMode::DFly2)
+            .unwrap()
+            .with_cuda_dfly2(&dfly_mxfp4_w)
+            .unwrap();
+        assert_eq!(i8_dfly.generate(&prompt, 10).unwrap(), i8_plain_toks);
+        eprintln!("[int8_lm_head] Plain == DSpark == DFly-2 greedy tokens exact match!");
     }
 
     eprintln!(
-        "[dsv41_cuda_matches_cpu_parity] ALL PASSED (BF16, NVFP4-PE, MXFP4, AbsVQ-4D-256, AbsVQ-8D-4096, 2-stage PP, GPU DSpark, GPU DFly-2 BF16+MXFP4, Hybrids, Stochastic)!"
+        "[dsv41_cuda_matches_cpu_parity] ALL PASSED (BF16, NVFP4-PE+CSR, MXFP4+CSR, AbsVQ-4D-256+CSR, AbsVQ-8D-4096+CSR+HoistedFWHT, GPU TopK, NVFP4 Packed KV, INT8 lm_head, 2-stage PP, GPU DSpark, GPU DFly-2 BF16+MXFP4, Hybrids, Stochastic)!"
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "writes a full packed synthetic DeepSeek-V4.1 + DFly-2 directory and asserts bit-exact streaming CUDA loader parity vs load_dir + new"
+)]
+fn dsv41_cuda_streaming_loader_matches_load_dir() {
+    use std::{collections::BTreeMap, fs, io::Write as _};
+
+    use crate::{
+        absvq::MoeMatrixFormat,
+        dsv41::{Dsv41CudaEngine, Dsv41CudaOptions, Dsv41CudaSpecSession},
+        dsv41_pack::{
+            DSV41_MANIFEST_FILENAME, DSV41_MANIFEST_FORMAT, Dsv41LayerQuantSpec, Dsv41PackRecipe,
+            Dsv41QuantManifest,
+        },
+    };
+
+    fn write_safetensors_file(
+        path: &std::path::Path,
+        tensors: &[(&str, &str, Vec<usize>, Vec<u8>)],
+    ) {
+        let mut hdr = serde_json::Map::new();
+        let mut offset = 0usize;
+        for (name, dtype, shape, data) in tensors {
+            let end = offset + data.len();
+            hdr.insert(
+                (*name).to_owned(),
+                serde_json::json!({
+                    "dtype": dtype,
+                    "shape": shape,
+                    "data_offsets": [offset, end],
+                }),
+            );
+            offset = end;
+        }
+        let mut hdr_bytes = serde_json::to_vec(&serde_json::Value::Object(hdr)).unwrap();
+        while !hdr_bytes.len().is_multiple_of(8) {
+            hdr_bytes.push(b' ');
+        }
+        let mut f = fs::File::create(path).unwrap();
+        f.write_all(&(hdr_bytes.len() as u64).to_le_bytes())
+            .unwrap();
+        f.write_all(&hdr_bytes).unwrap();
+        for (_, _, _, data) in tensors {
+            f.write_all(data).unwrap();
+        }
+        f.flush().unwrap();
+    }
+
+    let encode_f32 = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+    let encode_bf16 = |v: &[u16]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+    let push_linear = |ts: &mut Vec<(String, &'static str, Vec<usize>, Vec<u8>)>,
+                       prefix: &str,
+                       w: &crate::dsv41::Dsv41LinearWeight| match w {
+        crate::dsv41::Dsv41LinearWeight::Bf16 {
+            data,
+            out_dim,
+            in_dim,
+        } => {
+            ts.push((
+                format!("{prefix}.weight"),
+                "BF16",
+                vec![*out_dim, *in_dim],
+                encode_bf16(data),
+            ));
+        }
+        crate::dsv41::Dsv41LinearWeight::Fp32 {
+            data,
+            out_dim,
+            in_dim,
+        } => {
+            ts.push((
+                format!("{prefix}.weight"),
+                "F32",
+                vec![*out_dim, *in_dim],
+                encode_f32(data),
+            ));
+        }
+        crate::dsv41::Dsv41LinearWeight::Fp8B32Ue8m0 {
+            weight,
+            scale,
+            out_dim,
+            in_dim,
+        } => {
+            ts.push((
+                format!("{prefix}.weight"),
+                "F8_E4M3",
+                vec![*out_dim, *in_dim],
+                weight.clone(),
+            ));
+            ts.push((
+                format!("{prefix}.scale"),
+                "F8_E8M0",
+                vec![out_dim.div_ceil(32), in_dim.div_ceil(32)],
+                scale.clone(),
+            ));
+        }
+    };
+    let push_hc = |ts: &mut Vec<(String, &'static str, Vec<usize>, Vec<u8>)>,
+                   prefix: &str,
+                   hc: &crate::dsv41::weights::Dsv41HcWeights| {
+        ts.push((
+            format!("{prefix}_fn"),
+            "F32",
+            vec![hc.fn_w.len()],
+            encode_f32(&hc.fn_w),
+        ));
+        ts.push((
+            format!("{prefix}_base"),
+            "F32",
+            vec![hc.base.len()],
+            encode_f32(&hc.base),
+        ));
+        ts.push((
+            format!("{prefix}_scale"),
+            "F32",
+            vec![3],
+            encode_f32(&hc.scale),
+        ));
+    };
+    let push_attn_core = |ts: &mut Vec<(String, &'static str, Vec<usize>, Vec<u8>)>,
+                          prefix: &str,
+                          a: &crate::dsv41::Dsv41AttentionWeights| {
+        ts.push((
+            format!("{prefix}.attn_sink"),
+            "F32",
+            vec![a.attn_sink.len()],
+            encode_f32(&a.attn_sink),
+        ));
+        push_linear(ts, &format!("{prefix}.wq_a"), &a.wq_a);
+        ts.push((
+            format!("{prefix}.q_norm.weight"),
+            "F32",
+            vec![a.q_norm.len()],
+            encode_f32(&a.q_norm),
+        ));
+        push_linear(ts, &format!("{prefix}.wq_b"), &a.wq_b);
+        push_linear(ts, &format!("{prefix}.wkv"), &a.wkv);
+        ts.push((
+            format!("{prefix}.kv_norm.weight"),
+            "F32",
+            vec![a.kv_norm.len()],
+            encode_f32(&a.kv_norm),
+        ));
+        push_linear(ts, &format!("{prefix}.wo_a"), &a.wo_a);
+        push_linear(ts, &format!("{prefix}.wo_b"), &a.wo_b);
+    };
+
+    // Build a 2-layer + 1-MTP synthetic model (hidden=256, inter=256) with packed AbsVQ-4096
+    // w1/w3 + AbsVQ-4D-256 w2 on layer 0, AbsVQ-4D-256 w1/w3 + NVFP4 w2 on layer 1, and MXFP4
+    // experts on mtp.0 & DFly-2!
+    let mut cfg = Dsv41Config::synthetic_small();
+    cfg.vocab_size = 32;
+    cfg.image_token_id = 31;
+    cfg.dspark_noise_token_id = 30;
+    cfg.hidden_size = 256;
+    cfg.moe_intermediate_size = 256;
+    cfg.num_hidden_layers = 2;
+    cfg.num_nextn_predict_layers = 1;
+    cfg.dspark_target_layer_ids = vec![0, 1];
+    cfg.compress_ratios = vec![0, 1, 0];
+    cfg.kv_source_layer_ids = vec![1];
+    cfg.index_source_layer_ids = vec![1];
+    cfg.candidate_source_layer_id = None;
+    cfg.engram_layer_ids = Vec::new();
+    cfg.engram_num_embeddings = Vec::new();
+    cfg.n_routed_experts = 4;
+    cfg.num_experts_per_tok = 2;
+    cfg.dspark_n_routed_experts = 4;
+    cfg.dspark_num_experts_per_tok = 2;
+    let w = Dsv41ModelWeights::new_synthetic(&cfg, 8181);
+
+    let model_dir = tempfile::tempdir().unwrap();
+    let mut cfg_val = serde_json::to_value(&cfg).unwrap();
+    if let Some(obj) = cfg_val.as_object_mut() {
+        obj.insert(
+            "model_type".to_owned(),
+            serde_json::Value::String("deepseek_v41".to_owned()),
+        );
+    }
+    fs::write(
+        model_dir.path().join("config.json"),
+        serde_json::to_string_pretty(&cfg_val).unwrap(),
+    )
+    .unwrap();
+
+    let mut ts: Vec<(String, &'static str, Vec<usize>, Vec<u8>)> = Vec::new();
+    push_linear(&mut ts, "embed", w.embed.as_ref().unwrap());
+    ts.push((
+        "norm.weight".to_owned(),
+        "F32",
+        vec![cfg.hidden_size],
+        encode_f32(w.norm.as_ref().unwrap()),
+    ));
+    push_linear(&mut ts, "head", w.head.as_ref().unwrap());
+
+    let mut manifest_layers = BTreeMap::new();
+    for (l, lw) in w.layers.iter().enumerate() {
+        let p = format!("layers.{l}");
+        ts.push((
+            format!("{p}.attn_norm.weight"),
+            "F32",
+            vec![cfg.hidden_size],
+            encode_f32(&lw.attn_norm),
+        ));
+        ts.push((
+            format!("{p}.ffn_norm.weight"),
+            "F32",
+            vec![cfg.hidden_size],
+            encode_f32(&lw.ffn_norm),
+        ));
+        push_attn_core(&mut ts, &format!("{p}.attn"), &lw.attn);
+        if let Some(ref comp) = lw.attn.compressor {
+            ts.push((
+                format!("{p}.attn.compressor.norm.weight"),
+                "F32",
+                vec![comp.norm.len()],
+                encode_f32(&comp.norm),
+            ));
+            push_linear(&mut ts, &format!("{p}.attn.compressor.wkv"), &comp.wkv);
+        }
+        if let Some(ref idx) = lw.attn.indexer {
+            push_linear(&mut ts, &format!("{p}.attn.indexer.wq_b"), &idx.wq_b);
+            push_linear(
+                &mut ts,
+                &format!("{p}.attn.indexer.weights_proj"),
+                &idx.weights_proj,
+            );
+            if let Some(ref wk) = idx.wk {
+                push_linear(&mut ts, &format!("{p}.attn.indexer.wk"), wk);
+            }
+            if let Some(ref kn) = idx.k_norm {
+                ts.push((
+                    format!("{p}.attn.indexer.k_norm.weight"),
+                    "F32",
+                    vec![kn.len()],
+                    encode_f32(kn),
+                ));
+            }
+        }
+        push_hc(&mut ts, &format!("{p}.hc_attn"), &lw.hc_attn);
+        push_hc(&mut ts, &format!("{p}.hc_ffn"), &lw.hc_ffn);
+        push_linear(&mut ts, &format!("{p}.ffn.gate"), &lw.ffn.gate_weight);
+        ts.push((
+            format!("{p}.ffn.gate.bias"),
+            "F32",
+            vec![lw.ffn.gate_bias.len()],
+            encode_f32(&lw.ffn.gate_bias),
+        ));
+        push_linear(
+            &mut ts,
+            &format!("{p}.ffn.shared_experts.w1"),
+            &lw.ffn.shared_w1,
+        );
+        push_linear(
+            &mut ts,
+            &format!("{p}.ffn.shared_experts.w2"),
+            &lw.ffn.shared_w2,
+        );
+        push_linear(
+            &mut ts,
+            &format!("{p}.ffn.shared_experts.w3"),
+            &lw.ffn.shared_w3,
+        );
+
+        let (f1, f3, f2) = if l == 0 {
+            (
+                MoeMatrixFormat::AbsVq4096,
+                MoeMatrixFormat::AbsVq4096,
+                MoeMatrixFormat::AbsVq4d256,
+            )
+        } else {
+            (
+                MoeMatrixFormat::AbsVq4d256,
+                MoeMatrixFormat::AbsVq4d256,
+                MoeMatrixFormat::Nvfp4,
+            )
+        };
+        for (proj, ew, fmt) in [
+            ("w1", &lw.ffn.experts_w1, f1),
+            ("w3", &lw.ffn.experts_w3, f3),
+            ("w2", &lw.ffn.experts_w2, f2),
+        ] {
+            let Dsv41ExpertWeight::Bf16 {
+                data,
+                num_experts,
+                out_dim,
+                in_dim,
+            } = ew
+            else {
+                unreachable!()
+            };
+            let (wq, ws, gs2) = bf16_experts_to_nvfp4(data, *num_experts, *out_dim, *in_dim);
+            match fmt {
+                MoeMatrixFormat::AbsVq4d256 => {
+                    let (q, s) = quantize_nvfp4_slab_to_absvq4d256(
+                        &wq,
+                        &ws,
+                        &gs2,
+                        *num_experts * *out_dim,
+                        *in_dim,
+                        8,
+                    );
+                    ts.push((
+                        format!("{p}.ffn.experts.{proj}.weight"),
+                        "U8",
+                        vec![*num_experts, *out_dim, (*in_dim / 256) * 96],
+                        q,
+                    ));
+                    ts.push((
+                        format!("{p}.ffn.experts.{proj}.scale"),
+                        "F16",
+                        vec![*num_experts, *out_dim, *in_dim >> 8],
+                        s,
+                    ));
+                }
+                MoeMatrixFormat::AbsVq4096 => {
+                    let (q, s) = quantize_nvfp4_slab_to_absvq4096(
+                        &wq,
+                        &ws,
+                        &gs2,
+                        *num_experts * *out_dim,
+                        *in_dim,
+                        8,
+                    );
+                    ts.push((
+                        format!("{p}.ffn.experts.{proj}.weight"),
+                        "U8",
+                        vec![*num_experts, *out_dim, (*in_dim / 256) * 80],
+                        q,
+                    ));
+                    ts.push((
+                        format!("{p}.ffn.experts.{proj}.scale"),
+                        "F16",
+                        vec![*num_experts, *out_dim, *in_dim >> 8],
+                        s,
+                    ));
+                }
+                MoeMatrixFormat::Nvfp4 => {
+                    ts.push((
+                        format!("{p}.ffn.experts.{proj}.weight"),
+                        "U8",
+                        vec![*num_experts, *out_dim, *in_dim / 2],
+                        wq,
+                    ));
+                    ts.push((
+                        format!("{p}.ffn.experts.{proj}.weight_scale"),
+                        "F8_E4M3",
+                        vec![*num_experts, *out_dim, *in_dim / 16],
+                        ws,
+                    ));
+                    ts.push((
+                        format!("{p}.ffn.experts.{proj}.weight_scale_2"),
+                        "F32",
+                        vec![*num_experts],
+                        encode_f32(&gs2),
+                    ));
+                }
+                _ => unreachable!(),
+            }
+        }
+        manifest_layers.insert(
+            l,
+            Dsv41LayerQuantSpec {
+                w1: f1,
+                w3: f3,
+                w2: f2,
+                group_shift: 8,
+            },
+        );
+    }
+
+    // Serialize mtp.0 with MXFP4 experts (exercises streaming DSpark MTP upload too!).
+    let mtp0 = &w.mtp[0];
+    push_linear(&mut ts, "mtp.0.main_proj", mtp0.main_proj.as_ref().unwrap());
+    ts.push((
+        "mtp.0.main_norm.weight".to_owned(),
+        "F32",
+        vec![cfg.hidden_size],
+        encode_f32(mtp0.main_norm.as_ref().unwrap()),
+    ));
+    ts.push((
+        "mtp.0.attn_norm.weight".to_owned(),
+        "F32",
+        vec![cfg.hidden_size],
+        encode_f32(&mtp0.attn_norm),
+    ));
+    ts.push((
+        "mtp.0.ffn_norm.weight".to_owned(),
+        "F32",
+        vec![cfg.hidden_size],
+        encode_f32(&mtp0.ffn_norm),
+    ));
+    push_attn_core(&mut ts, "mtp.0.attn", &mtp0.attn);
+    push_hc(&mut ts, "mtp.0.hc_attn", &mtp0.hc_attn);
+    push_hc(&mut ts, "mtp.0.hc_ffn", &mtp0.hc_ffn);
+    push_linear(&mut ts, "mtp.0.ffn.gate", &mtp0.ffn.gate_weight);
+    ts.push((
+        "mtp.0.ffn.gate.bias".to_owned(),
+        "F32",
+        vec![mtp0.ffn.gate_bias.len()],
+        encode_f32(&mtp0.ffn.gate_bias),
+    ));
+    push_linear(&mut ts, "mtp.0.ffn.shared_experts.w1", &mtp0.ffn.shared_w1);
+    push_linear(&mut ts, "mtp.0.ffn.shared_experts.w2", &mtp0.ffn.shared_w2);
+    push_linear(&mut ts, "mtp.0.ffn.shared_experts.w3", &mtp0.ffn.shared_w3);
+    for (proj, ew) in [
+        ("w1", &mtp0.ffn.experts_w1),
+        ("w3", &mtp0.ffn.experts_w3),
+        ("w2", &mtp0.ffn.experts_w2),
+    ] {
+        let Dsv41ExpertWeight::Bf16 {
+            data,
+            num_experts,
+            out_dim,
+            in_dim,
+        } = ew
+        else {
+            unreachable!()
+        };
+        let (wq, ws) = bf16_experts_to_mxfp4(data, *num_experts, *out_dim, *in_dim);
+        let q_stride = *out_dim * (*in_dim / 2);
+        let s_stride = *out_dim * (*in_dim / 32);
+        for e in 0..*num_experts {
+            ts.push((
+                format!("mtp.0.ffn.experts.{e}.{proj}.weight"),
+                "U8",
+                vec![*out_dim, *in_dim / 2],
+                wq[e * q_stride..(e + 1) * q_stride].to_vec(),
+            ));
+            ts.push((
+                format!("mtp.0.ffn.experts.{e}.{proj}.scale"),
+                "F8_E8M0",
+                vec![*out_dim, *in_dim / 32],
+                ws[e * s_stride..(e + 1) * s_stride].to_vec(),
+            ));
+        }
+    }
+    ts.push((
+        "mtp.0.norm.weight".to_owned(),
+        "F32",
+        vec![cfg.hidden_size],
+        encode_f32(mtp0.final_norm.as_ref().unwrap()),
+    ));
+    let mh = mtp0.markov_head.as_ref().unwrap();
+    push_linear(&mut ts, "mtp.0.markov_head.embed", &mh.embed);
+    push_linear(&mut ts, "mtp.0.markov_head.head", &mh.head);
+    ts.push((
+        "mtp.0.confidence_head.proj.weight".to_owned(),
+        "F32",
+        vec![mtp0.confidence_head.as_ref().unwrap().proj.len()],
+        encode_f32(&mtp0.confidence_head.as_ref().unwrap().proj),
+    ));
+
+    let refs: Vec<(&str, &str, Vec<usize>, Vec<u8>)> = ts
+        .iter()
+        .map(|(n, d, s, b)| (n.as_str(), *d, s.clone(), b.clone()))
+        .collect();
+    write_safetensors_file(&model_dir.path().join("model.safetensors"), &refs);
+
+    let manifest = Dsv41QuantManifest {
+        format: DSV41_MANIFEST_FORMAT.to_owned(),
+        recipe: Dsv41PackRecipe::Spark2xBackHeavy,
+        moe_group_shift: 8,
+        contiguous_moe_slabs: true,
+        num_hidden_layers: 2,
+        stage: None,
+        layers: manifest_layers,
+        engram_shards: BTreeMap::new(),
+    };
+    fs::write(
+        model_dir.path().join(DSV41_MANIFEST_FILENAME),
+        serde_json::to_string_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    // Load via traditional `load_dir + new` AND via new `load_dir_streaming`!
+    let opts = Dsv41CudaOptions {
+        kv_nvfp4: true,
+        int8_lm_head: true,
+    };
+    let loaded_w = Arc::new(Dsv41ModelWeights::load_dir(model_dir.path(), None, 0).unwrap());
+    let eng_eager =
+        Arc::new(Dsv41CudaEngine::new_with_options(loaded_w, 0, opts).expect("eager cuda"));
+    let eng_stream = Arc::new(
+        Dsv41CudaEngine::load_dir_streaming_with_options(model_dir.path(), None, 0, 0, opts)
+            .expect("streaming cuda"),
+    );
+
+    let prompt = vec![2u32, 7, 13, 5, 19];
+    let cap = Dsv41CaptureOpts::default();
+    let mut st_e = eng_eager.new_state().unwrap();
+    let mut st_s = eng_stream.new_state().unwrap();
+    let l_e = eng_eager
+        .forward_tokens_cuda(&mut st_e, &prompt, 0, &cap)
+        .unwrap()
+        .logits
+        .unwrap();
+    let l_s = eng_stream
+        .forward_tokens_cuda(&mut st_s, &prompt, 0, &cap)
+        .unwrap()
+        .logits
+        .unwrap();
+    let md = l_e
+        .iter()
+        .zip(&l_s)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert_eq!(
+        md, 0.0,
+        "load_dir_streaming prefill logits differed from load_dir + new (max_abs_diff={md})"
+    );
+
+    let mut sess_e = Dsv41CudaSpecSession::new(eng_eager, Dsv41SpecMode::DSpark).unwrap();
+    let mut sess_s = Dsv41CudaSpecSession::new(eng_stream, Dsv41SpecMode::DSpark).unwrap();
+    let toks_e = sess_e.generate(&prompt, 10).unwrap();
+    let toks_s = sess_s.generate(&prompt, 10).unwrap();
+    assert_eq!(
+        toks_s, toks_e,
+        "load_dir_streaming DSpark generated tokens differed from load_dir + new"
+    );
+    eprintln!(
+        "[dsv41_cuda_streaming_loader_matches_load_dir] BIT-EXACT PASS (max_abs_diff={md:.6}, DSpark tokens={toks_s:?})!"
     );
 }
 
@@ -1930,7 +2576,7 @@ fn dsv41_cuda_latency_microbench() {
     let dspark_ms = t1.elapsed().as_secs_f64() * 1e3 / (n_spec as f64);
 
     // 3. DFly-2 speculative round latency
-    let dfly_dr = Dfly2Drafter::new(Arc::clone(&weights), dfly_weights).unwrap();
+    let dfly_dr = Dfly2Drafter::new(Arc::clone(&weights), dfly_weights.clone()).unwrap();
     let mut dfly = Dsv41CudaSpecSession::new(Arc::clone(&engine), Dsv41SpecMode::DFly2)
         .unwrap()
         .with_dfly2(dfly_dr);
@@ -1945,8 +2591,137 @@ fn dsv41_cuda_latency_microbench() {
     let dfly_ms = t2.elapsed().as_secs_f64() * 1e3 / (n_spec as f64);
 
     eprintln!(
-        "[dsv41_cuda_latency_microbench] (d=512, 8L, 16E/4, vocab=16384): \
+        "[dsv41_cuda_latency_microbench] (d=512, 8L, 16E/4, vocab=16384, BF16+BF16-KV+BF16-head): \
          plain={plain_ms:.2} ms/step, dspark_round={dspark_ms:.2} ms/round, dfly2_round={dfly_ms:.2} ms/round"
+    );
+
+    // 4. Same geometry with Packed NVFP4 KV + Row-Wise INT8 lm_head + AbsVQ-4096(w1/w3)/AbsVQ-4D-256(w2) CSR!
+    let mut vq_w = (*weights).clone();
+    for lw in &mut vq_w.layers {
+        let q4096 = |ew: &Dsv41ExpertWeight| -> Dsv41ExpertWeight {
+            let Dsv41ExpertWeight::Bf16 {
+                data,
+                num_experts,
+                out_dim,
+                in_dim,
+            } = ew
+            else {
+                unreachable!()
+            };
+            let (wq, ws, gs2) = bf16_experts_to_nvfp4(data, *num_experts, *out_dim, *in_dim);
+            let (codes, scale_bytes) = quantize_nvfp4_slab_to_absvq4096(
+                &wq,
+                &ws,
+                &gs2,
+                *num_experts * *out_dim,
+                *in_dim,
+                8,
+            );
+            let scales: Vec<u16> = scale_bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes(*c))
+                .collect();
+            Dsv41ExpertWeight::AbsVq4096 {
+                codes,
+                scales,
+                num_experts: *num_experts,
+                out_dim: *out_dim,
+                in_dim: *in_dim,
+                group_shift: 8,
+            }
+        };
+        let q4d = |ew: &Dsv41ExpertWeight| -> Dsv41ExpertWeight {
+            let Dsv41ExpertWeight::Bf16 {
+                data,
+                num_experts,
+                out_dim,
+                in_dim,
+            } = ew
+            else {
+                unreachable!()
+            };
+            let (wq, ws, gs2) = bf16_experts_to_nvfp4(data, *num_experts, *out_dim, *in_dim);
+            let (codes, scale_bytes) = quantize_nvfp4_slab_to_absvq4d256(
+                &wq,
+                &ws,
+                &gs2,
+                *num_experts * *out_dim,
+                *in_dim,
+                8,
+            );
+            let scales: Vec<u16> = scale_bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes(*c))
+                .collect();
+            Dsv41ExpertWeight::AbsVq4d256 {
+                codes,
+                scales,
+                num_experts: *num_experts,
+                out_dim: *out_dim,
+                in_dim: *in_dim,
+                group_shift: 8,
+            }
+        };
+        lw.ffn.experts_w1 = q4096(&lw.ffn.experts_w1);
+        lw.ffn.experts_w3 = q4096(&lw.ffn.experts_w3);
+        lw.ffn.experts_w2 = q4d(&lw.ffn.experts_w2);
+    }
+    let vq_eng = Arc::new(
+        Dsv41CudaEngine::new_with_options(
+            Arc::new(vq_w),
+            0,
+            crate::dsv41::Dsv41CudaOptions {
+                kv_nvfp4: true,
+                int8_lm_head: true,
+            },
+        )
+        .expect("absvq+nvfp4kv+int8head cuda engine"),
+    );
+
+    let mut vq_plain = Dsv41CudaSpecSession::new(Arc::clone(&vq_eng), Dsv41SpecMode::None).unwrap();
+    vq_plain.prefill(&prompt).unwrap();
+    for _ in 0..3 {
+        vq_plain.step_round(64).unwrap();
+    }
+    let t3 = Instant::now();
+    for _ in 0..n_plain {
+        vq_plain.step_round(64).unwrap();
+    }
+    let vq_plain_ms = t3.elapsed().as_secs_f64() * 1e3 / (n_plain as f64);
+
+    let mut vq_dspark =
+        Dsv41CudaSpecSession::new(Arc::clone(&vq_eng), Dsv41SpecMode::DSpark).unwrap();
+    vq_dspark.prefill(&prompt).unwrap();
+    for _ in 0..2 {
+        vq_dspark.step_round(64).unwrap();
+    }
+    let t4 = Instant::now();
+    for _ in 0..n_spec {
+        vq_dspark.step_round(64).unwrap();
+    }
+    let vq_dspark_ms = t4.elapsed().as_secs_f64() * 1e3 / (n_spec as f64);
+
+    let mut vq_dfly = Dsv41CudaSpecSession::new(vq_eng, Dsv41SpecMode::DFly2)
+        .unwrap()
+        .with_cuda_dfly2(&dfly_weights)
+        .unwrap();
+    vq_dfly.prefill(&prompt).unwrap();
+    for _ in 0..2 {
+        vq_dfly.step_round(64).unwrap();
+    }
+    let t5 = Instant::now();
+    for _ in 0..n_spec {
+        vq_dfly.step_round(64).unwrap();
+    }
+    let vq_dfly_ms = t5.elapsed().as_secs_f64() * 1e3 / (n_spec as f64);
+
+    eprintln!(
+        "[dsv41_cuda_latency_microbench] (d=512, 8L, 16E/4, vocab=16384, AbsVQ-2.9bpw+CSR+NVFP4-KV+INT8-head): \
+         plain={vq_plain_ms:.2} ms/step, dspark_round={vq_dspark_ms:.2} ms/round, dfly2_round={vq_dfly_ms:.2} ms/round"
     );
 }
 

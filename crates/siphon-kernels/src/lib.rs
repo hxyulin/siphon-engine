@@ -478,13 +478,26 @@ mod tests {
             "laminar_gated_stream_inject_bf16",
             "laminar_rope_interleaved_partial_bf16",
             "laminar_sparse_kv_attn_sink_bf16",
+            "laminar_sparse_kv_attn_sink_nvfp4",
+            "laminar_quant_pack_nvfp4_b16_bf16",
+            "laminar_topk_f32_i32",
+            "laminar_gemv_int8_rowwise_f32",
             "laminar_indexer_score_bf16",
             "laminar_moe_router_group_topk",
+            "laminar_moe_csr_group_u32",
             "laminar_clipped_swiglu_bf16",
             "laminar_fwht256_bf16_to_f32",
+            "laminar_fwht256_bf16",
+            "laminar_quant_nvfp4_to_absvq4d256",
+            "laminar_quant_nvfp4_to_absvq4096",
             "laminar_moe_absvq4d256_gate_up_swiglu",
             "laminar_moe_absvq4d256_w2_combine",
+            "laminar_moe_absvq4d256_gate_up_swiglu_csr",
+            "laminar_moe_absvq4d256_w2_combine_csr",
+            "laminar_moe_absvq4096_gate_up_swiglu",
             "laminar_moe_absvq4096_w2_combine",
+            "laminar_moe_absvq4096_gate_up_swiglu_csr",
+            "laminar_moe_absvq4096_w2_combine_csr",
         ] {
             assert!(
                 absvq_names.contains(&required),
@@ -494,19 +507,19 @@ mod tests {
 
         let mxfp4 = canonical_bundle_spec_for_dsv41(false, true, false);
         assert_eq!(mxfp4.moe, CanonicalMoeKind::Mxfp4SwiGlu);
-        assert!(
-            mxfp4
-                .selected_kernel_names()
-                .contains(&"laminar_moe_mxfp4_gate_up_swiglu")
-        );
+        let mxfp4_names = mxfp4.selected_kernel_names();
+        assert!(mxfp4_names.contains(&"laminar_moe_csr_group_u32"));
+        assert!(mxfp4_names.contains(&"laminar_moe_mxfp4_gate_up_swiglu"));
+        assert!(mxfp4_names.contains(&"laminar_moe_mxfp4_gate_up_swiglu_csr"));
+        assert!(mxfp4_names.contains(&"laminar_moe_mxfp4_w2_combine_csr"));
 
         let nvfp4_pe = canonical_bundle_spec_for_dsv41(false, false, true);
         assert_eq!(nvfp4_pe.moe, CanonicalMoeKind::Nvfp4PeSwiGlu);
-        assert!(
-            nvfp4_pe
-                .selected_kernel_names()
-                .contains(&"laminar_moe_nvfp4_pe_gate_up_swiglu")
-        );
+        let nvfp4_pe_names = nvfp4_pe.selected_kernel_names();
+        assert!(nvfp4_pe_names.contains(&"laminar_moe_csr_group_u32"));
+        assert!(nvfp4_pe_names.contains(&"laminar_moe_nvfp4_pe_gate_up_swiglu"));
+        assert!(nvfp4_pe_names.contains(&"laminar_moe_nvfp4_pe_gate_up_swiglu_csr"));
+        assert!(nvfp4_pe_names.contains(&"laminar_moe_nvfp4_pe_w2_combine_csr"));
 
         let mixed = canonical_bundle_spec_for_dsv41(true, true, true);
         assert_eq!(mixed.moe, CanonicalMoeKind::All);

@@ -193,8 +193,55 @@ fn serve_backend<B: DecoderBackend>(
     serve_rdma_stage_worker_forever(listener, backend, transport)
 }
 
-fn run_dsv41_stage0_worker(args: &Args, model_dir: &std::path::Path) -> Result<()> {
+fn run_dsv41_stage0_worker(
+    args: &Args,
+    model_dir: &std::path::Path,
+    kv_explicit: bool,
+) -> Result<()> {
     let stage_range = args.layers.as_deref().map(parse_layer_range).transpose()?;
+    let resolved = resolve_backend(&args.backend);
+    let listener = TcpListener::bind(&args.listen)
+        .with_context(|| format!("binding DeepSeek-V4.1 stage0 listener on {}", args.listen))?;
+    let local_addr = listener
+        .local_addr()
+        .map_or_else(|_| args.listen.clone(), |a| a.to_string());
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    if resolved == "cuda" {
+        use siphon_runtime::dsv41::{Dsv41Config, Dsv41CudaEngine, Dsv41CudaOptions};
+        let cfg = Dsv41Config::from_dir(model_dir)?;
+        let mut opts = Dsv41CudaOptions::for_config(&cfg);
+        if kv_explicit {
+            opts.kv_nvfp4 = args.kv.eq_ignore_ascii_case("nvfp4");
+        }
+        let engine = Arc::new(Dsv41CudaEngine::load_dir_streaming_with_options(
+            model_dir,
+            stage_range,
+            DEFAULT_ENGRAM_CACHE_BYTES,
+            args.gpu,
+            opts,
+        )?);
+        ensure!(
+            engine.stage_start() == 0,
+            "DeepSeek-V4.1 worker must host Stage 0 (start_layer == 0, got {}..{})",
+            engine.stage_start(),
+            engine.stage_end()
+        );
+        let mut server = Dsv41Stage0Server::from_cuda(engine)?;
+        let info = server.info();
+        eprintln!(
+            "siphon worker (deepseek_v41 stage0) ready: layers={}..{}/{} | backend=cuda(gpu={}, kv_nvfp4={}) | listen={local_addr}",
+            info.stage_start, info.stage_end, info.num_hidden_layers, args.gpu, opts.kv_nvfp4
+        );
+        return server.serve_forever(&listener);
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    let _ = kv_explicit;
+
+    if resolved == "cuda" {
+        bail!("--backend cuda requires Linux or Windows with an NVIDIA GPU");
+    }
     let weights = Arc::new(Dsv41ModelWeights::load_dir(
         model_dir,
         stage_range,
@@ -206,29 +253,6 @@ fn run_dsv41_stage0_worker(args: &Args, model_dir: &std::path::Path) -> Result<(
         weights.stage_start,
         weights.stage_end
     );
-    let resolved = resolve_backend(&args.backend);
-    let listener = TcpListener::bind(&args.listen)
-        .with_context(|| format!("binding DeepSeek-V4.1 stage0 listener on {}", args.listen))?;
-    let local_addr = listener
-        .local_addr()
-        .map_or_else(|_| args.listen.clone(), |a| a.to_string());
-
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
-    if resolved == "cuda" {
-        use siphon_runtime::dsv41::Dsv41CudaEngine;
-        let engine = Arc::new(Dsv41CudaEngine::new(Arc::clone(&weights), args.gpu)?);
-        let mut server = Dsv41Stage0Server::from_cuda(engine)?;
-        let info = server.info();
-        eprintln!(
-            "siphon worker (deepseek_v41 stage0) ready: layers={}..{}/{} | backend=cuda(gpu={}) | listen={local_addr}",
-            info.stage_start, info.stage_end, info.num_hidden_layers, args.gpu
-        );
-        return server.serve_forever(&listener);
-    }
-
-    if resolved == "cuda" {
-        bail!("--backend cuda requires Linux or Windows with an NVIDIA GPU");
-    }
     let engine = Arc::new(Dsv41CpuEngine::new(weights)?);
     let mut server = Dsv41Stage0Server::from_cpu(engine)?;
     let info = server.info();
@@ -241,6 +265,7 @@ fn run_dsv41_stage0_worker(args: &Args, model_dir: &std::path::Path) -> Result<(
 
 /// Runs `siphon worker` for arguments parsed by [`command`].
 pub fn run(mut matches: ArgMatches) -> Result<()> {
+    let kv_explicit = matches.value_source("kv") == Some(clap::parser::ValueSource::CommandLine);
     let args = Args::from_arg_matches_mut(&mut matches)?;
     let model_dir = args
         .model_dir
@@ -251,7 +276,7 @@ pub fn run(mut matches: ArgMatches) -> Result<()> {
         })?;
 
     if crate::is_dsv41_checkpoint_dir(&model_dir) {
-        return run_dsv41_stage0_worker(&args, &model_dir);
+        return run_dsv41_stage0_worker(&args, &model_dir, kv_explicit);
     }
 
     ensure!(args.context > 0, "--context must be > 0");
