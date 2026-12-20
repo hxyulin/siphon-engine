@@ -41,12 +41,32 @@ impl DSparkState {
 /// Output of one DSpark parallel block draft round.
 #[derive(Debug, Clone)]
 pub struct DSparkDraftOutput {
-    /// Drafted tokens (length `1..=dspark_block_size`; truncated if adaptive confidence fires).
+    /// Drafted tokens (length `1..=eff_block_size`; truncated if adaptive confidence fires).
     pub tokens: Vec<u32>,
     /// Full post-Markov logit rows corresponding to `tokens`.
     pub logits: Vec<Vec<f32>>,
-    /// Raw FP32 confidence logits for all `dspark_block_size` slots (`sigmoid(c[i])` = accept prob).
+    /// Raw FP32 confidence logits for all slots (`sigmoid(c[i])` = accept prob).
     pub confidence: Vec<f32>,
+    /// Exact post-Markov top-1 softmax probability (`max_v softmax(logits)[v]`) per slot.
+    pub top1_probs: Vec<f32>,
+}
+
+#[inline]
+fn top1_softmax_prob_f32(logits: &[f32]) -> f32 {
+    if logits.is_empty() {
+        return 0.0;
+    }
+    let mut max_v = f32::NEG_INFINITY;
+    for &v in logits {
+        if v > max_v {
+            max_v = v;
+        }
+    }
+    let mut sum_e = 0.0f32;
+    for &v in logits {
+        sum_e += (v - max_v).exp();
+    }
+    if sum_e > 0.0 { 1.0 / sum_e } else { 0.0 }
 }
 
 /// Built-in DeepSeek-V4.1 DSpark drafter sharing the target model's `embed` and `head`.
@@ -166,7 +186,6 @@ impl DSparkDrafter {
     /// `anchor_main_hidden` is the target tap vector from `last_pos = anchor_pos - 1`.
     #[expect(
         clippy::too_many_arguments,
-        clippy::too_many_lines,
         reason = "implements full DSpark embed -> mtp layers -> Markov head -> confidence head adaptive truncation"
     )]
     pub fn draft_block(
@@ -179,6 +198,36 @@ impl DSparkDrafter {
         adaptive_conf_threshold: Option<f32>,
         rng: &mut u64,
     ) -> Result<DSparkDraftOutput> {
+        self.draft_block_with_len(
+            state,
+            anchor_tok,
+            anchor_main_hidden,
+            last_pos,
+            self.weights.config.dspark_block_size,
+            temperature,
+            adaptive_conf_threshold,
+            rng,
+        )
+    }
+
+    /// Runs one DSpark draft round proposing up to `draft_len` parallel slots (supporting adaptive
+    /// `T_TILE=8` draft lengths such as `5..=6` in addition to the default `dspark_block_size`).
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "implements full DSpark embed -> mtp layers -> Markov head -> confidence head adaptive truncation"
+    )]
+    pub fn draft_block_with_len(
+        &self,
+        state: &mut DSparkState,
+        anchor_tok: u32,
+        anchor_main_hidden: &[f32],
+        last_pos: usize,
+        draft_len: usize,
+        temperature: f32,
+        adaptive_conf_threshold: Option<f32>,
+        rng: &mut u64,
+    ) -> Result<DSparkDraftOutput> {
         let cfg = &self.weights.config;
         let d = cfg.hidden_size;
         let hd = cfg.head_dim;
@@ -186,7 +235,7 @@ impl DSparkDrafter {
         let qr_dim = cfg.q_lora_rank;
         let hc = cfg.hc_mult;
         let win = cfg.sliding_window;
-        let block_size = cfg.dspark_block_size;
+        let block_size = draft_len.max(1);
         let scale = 1.0 / (hd as f32).sqrt();
 
         let embed = self.weights.embed.as_ref().expect("embed present");
@@ -410,6 +459,7 @@ impl DSparkDrafter {
         let mut tokens = Vec::with_capacity(block_size);
         let mut logits_out = Vec::with_capacity(block_size);
         let mut confidence = Vec::with_capacity(block_size);
+        let mut top1_probs = Vec::with_capacity(block_size);
 
         let mut x_slot = vec![0.0f32; d];
         let mut x_normed = vec![0.0f32; d];
@@ -435,6 +485,7 @@ impl DSparkDrafter {
                 *l += b;
             }
 
+            let top1_p = top1_softmax_prob_f32(&slot_logits);
             let tok = if temperature <= 0.0 {
                 argmax_f32(&slot_logits)
             } else {
@@ -450,6 +501,7 @@ impl DSparkDrafter {
                 conf = v.mul_add(conf_head.proj[d + i], conf);
             }
             confidence.push(conf);
+            top1_probs.push(top1_p);
             tokens.push(tok);
             logits_out.push(slot_logits);
             prev_tok = tok;
@@ -469,6 +521,7 @@ impl DSparkDrafter {
             tokens,
             logits: logits_out,
             confidence,
+            top1_probs,
         })
     }
 }

@@ -3887,3 +3887,551 @@ fn dsv41_spec_stats_timing_format_and_decode_breakdown() {
     );
     assert_eq!(st.stage0_net_ms, 0.0);
 }
+
+#[test]
+fn dsv41_tile8_hybrid_lookup_stitching_and_adaptive_dspark() {
+    use crate::{
+        dsv41::{
+            DSPARK_ADAPTIVE_EXTEND_PROB, DSPARK_ADAPTIVE_MAX_K, DSPARK_ADAPTIVE_STOP_PROB,
+            DSparkDraftOutput,
+            spec::{
+                apply_dspark_adaptive_tile8, resolve_hybrid_lookup_and_neural,
+                should_use_lookup_direct,
+            },
+        },
+        prompt_lookup::{DEFAULT_TILE8_MAX_DRAFT, PromptLookup, PromptLookupDraft},
+    };
+
+    // 1. Direct exact-span bypass (`>= 5` tokens on `>= 4`-gram exact span, up to K=7).
+    let exact_k7 = PromptLookupDraft {
+        tokens: vec![10, 11, 12, 13, 14, 15, 16],
+        matched_ngram: 4,
+        is_exact_span: true,
+    };
+    assert!(should_use_lookup_direct(&exact_k7, DEFAULT_TILE8_MAX_DRAFT));
+    let short_exact = PromptLookupDraft {
+        tokens: vec![10, 11, 12],
+        matched_ngram: 4,
+        is_exact_span: true,
+    };
+    assert!(!should_use_lookup_direct(
+        &short_exact,
+        DEFAULT_TILE8_MAX_DRAFT
+    ));
+    let non_exact_long = PromptLookupDraft {
+        tokens: vec![10, 11, 12, 13, 14, 15],
+        matched_ngram: 3,
+        is_exact_span: false,
+    };
+    assert!(!should_use_lookup_direct(
+        &non_exact_long,
+        DEFAULT_TILE8_MAX_DRAFT
+    ));
+
+    // 2. Short lookup hit + neural continuation stitching when neural agrees on prefix.
+    let mut pl = PromptLookup::new(true);
+    pl.observe_slice(&[1, 2, 3, 4, 10, 11, 12, 99, 2, 3, 4]);
+    let lk = pl.draft_observed_with_meta(None, DEFAULT_TILE8_MAX_DRAFT);
+    assert_eq!(lk.matched_ngram, 3);
+    assert_eq!(lk.tokens, vec![10, 11, 12, 99, 2, 3, 4]);
+
+    let short_hit = PromptLookupDraft {
+        tokens: vec![10, 11],
+        matched_ngram: 3,
+        is_exact_span: false,
+    };
+    let neural_toks = vec![10, 11, 20, 21, 22];
+    let neural_logits: Vec<Vec<f32>> = (0..5).map(|i| vec![i as f32; 4]).collect();
+    let (toks, logits, used_lk) = resolve_hybrid_lookup_and_neural(
+        &PromptLookup::new(true),
+        &short_hit,
+        &neural_toks,
+        Some(&neural_logits),
+        DEFAULT_TILE8_MAX_DRAFT,
+        true,
+    );
+    assert!(
+        used_lk,
+        "prefix-agreed short hit should count as stitched lookup"
+    );
+    assert_eq!(toks, vec![10, 11, 20, 21, 22]);
+    assert_eq!(logits.as_ref().map(Vec::len), Some(5));
+
+    // 3. Adaptive DSpark `T_TILE=8` confidence-gated stopping (< 0.35) and extension (> 0.85 -> K=6).
+    let mut low_conf = DSparkDraftOutput {
+        tokens: vec![1, 2, 3, 4, 5],
+        logits: vec![vec![0.0]; 5],
+        confidence: vec![0.0; 5],
+        top1_probs: vec![0.90, 0.72, 0.28, 0.15, 0.10],
+    };
+    let next_k_low = apply_dspark_adaptive_tile8(
+        &mut low_conf,
+        5,
+        DEFAULT_TILE8_MAX_DRAFT,
+        DSPARK_ADAPTIVE_STOP_PROB,
+        DSPARK_ADAPTIVE_EXTEND_PROB,
+    );
+    assert_eq!(low_conf.tokens, vec![1, 2]);
+    assert_eq!(low_conf.logits.len(), 2);
+    assert_eq!(next_k_low, 5);
+
+    let mut high_conf = DSparkDraftOutput {
+        tokens: vec![1, 2, 3, 4, 5],
+        logits: vec![vec![0.0]; 5],
+        confidence: vec![2.0; 5],
+        top1_probs: vec![0.95, 0.93, 0.91, 0.90, 0.89],
+    };
+    let next_k_high = apply_dspark_adaptive_tile8(
+        &mut high_conf,
+        5,
+        DEFAULT_TILE8_MAX_DRAFT,
+        DSPARK_ADAPTIVE_STOP_PROB,
+        DSPARK_ADAPTIVE_EXTEND_PROB,
+    );
+    assert_eq!(high_conf.tokens.len(), 5);
+    assert_eq!(next_k_high, DSPARK_ADAPTIVE_MAX_K);
+
+    // 4. End-to-end CPU exact greedy parity across all T_TILE=8 modes including K=1..7 PromptLookup.
+    let cfg = Dsv41Config::synthetic_small();
+    let weights = Arc::new(Dsv41ModelWeights::new_synthetic(&cfg, 9191));
+    let engine = Arc::new(Dsv41CpuEngine::new(Arc::clone(&weights)).expect("cpu engine"));
+    let dfly_cfg = Dfly2Config::synthetic_for_target(&cfg, vec![4, 5]);
+    let dfly_weights = Dfly2Weights::new_synthetic(&dfly_cfg, 9192);
+    let prompt = vec![0u32, 1, 2, 3, 4, 5, 6, 7, 1, 2, 3, 4];
+    let n_gen = 16usize;
+
+    let mut plain = Dsv41SpecSession::new(Arc::clone(&engine), Dsv41SpecMode::None).unwrap();
+    let ref_toks = plain.generate(&prompt, n_gen).unwrap();
+
+    for mode in [
+        Dsv41SpecMode::PromptLookup,
+        Dsv41SpecMode::DSpark,
+        Dsv41SpecMode::DSparkWithLookup,
+        Dsv41SpecMode::DFly2,
+        Dsv41SpecMode::DFly2WithLookup,
+    ] {
+        let mut sess = Dsv41SpecSession::new(Arc::clone(&engine), mode).unwrap();
+        if matches!(mode, Dsv41SpecMode::DFly2 | Dsv41SpecMode::DFly2WithLookup) {
+            let dr = Dfly2Drafter::new(Arc::clone(&weights), dfly_weights.clone()).unwrap();
+            sess = sess.with_dfly2(dr);
+        }
+        let got = sess.generate(&prompt, n_gen).unwrap();
+        assert_eq!(got, ref_toks, "CPU mode {mode:?} diverged from Plain!");
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[test]
+fn dsv41_cuda_graph_bit_exact_decode_verify_pp_and_reload() {
+    use crate::dsv41::{Dsv41CudaEngine, Dsv41CudaSpecSession};
+
+    let cfg = Dsv41Config::synthetic_small();
+    let weights = Arc::new(Dsv41ModelWeights::new_synthetic(&cfg, 9291));
+    let engine = Arc::new(Dsv41CudaEngine::new(Arc::clone(&weights), 0).expect("cuda engine"));
+    let opts_full = Dsv41CaptureOpts {
+        full_logits: true,
+        capture_dspark_hidden: true,
+        dflash_tap_layers: Vec::new(),
+        capture_dfly2_target_layers: vec![4, 5],
+        record_rollback_snapshot: true,
+    };
+
+    // Prefill past `sliding_window` (8) so both per-layer graphs AND steady-state super-segment
+    // graphs execute on every subsequent M=1 and M=2..=8 step!
+    let prefill_toks: Vec<u32> = (0..12).map(|i| (i * 3) % cfg.vocab_size as u32).collect();
+    let mut st_eager = engine.new_state().expect("eager state");
+    let mut st_graph = engine.new_state().expect("graph state");
+    st_eager.set_cuda_graph_enabled(false);
+    st_graph.set_cuda_graph_enabled(true);
+
+    let out_e0 = engine
+        .forward_tokens_cuda(&mut st_eager, &prefill_toks, 0, &opts_full)
+        .expect("eager prefill");
+    let out_g0 = engine
+        .forward_tokens_cuda(&mut st_graph, &prefill_toks, 0, &opts_full)
+        .expect("graph prefill");
+    let prefill_diff = out_e0
+        .logits
+        .as_ref()
+        .unwrap()
+        .iter()
+        .zip(out_g0.logits.as_ref().unwrap())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert_eq!(prefill_diff, 0.0, "prefill logits diff {prefill_diff}");
+
+    // 1. Multi-step M=1 plain decode (exercises both capture and replay of M=1 graphs).
+    let mut max_diff_all = 0.0f32;
+    for step in 0..6usize {
+        let pos = st_eager.seq_len;
+        let tok = [(step as u32 * 5 + 1) % cfg.vocab_size as u32];
+        let oe = engine
+            .forward_tokens_cuda(&mut st_eager, &tok, pos, &opts_full)
+            .expect("eager M=1");
+        let og = engine
+            .forward_tokens_cuda(&mut st_graph, &tok, pos, &opts_full)
+            .expect("graph M=1");
+        let md = oe
+            .logits
+            .as_ref()
+            .unwrap()
+            .iter()
+            .zip(og.logits.as_ref().unwrap())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        max_diff_all = max_diff_all.max(md);
+        assert_eq!(
+            md, 0.0,
+            "M=1 step {step} CUDA Graph vs Eager max_abs_diff={md} != 0.0"
+        );
+    }
+
+    // 2. Multi-step M=2..=8 speculative verify + rollback (exercises ring-wrapped M=2..=8 graphs!).
+    for m in 2..=8usize {
+        let pos = st_eager.seq_len;
+        let toks: Vec<u32> = (0..m)
+            .map(|k| ((pos + k * 7) % cfg.vocab_size) as u32)
+            .collect();
+        // Run twice per M (capture on pass 1, rollback, replay on pass 2) to verify both capture & replay!
+        for pass in 0..2 {
+            let oe = engine
+                .forward_tokens_cuda(&mut st_eager, &toks, pos, &opts_full)
+                .expect("eager verify");
+            let og = engine
+                .forward_tokens_cuda(&mut st_graph, &toks, pos, &opts_full)
+                .expect("graph verify");
+            let md = oe
+                .logits
+                .as_ref()
+                .unwrap()
+                .iter()
+                .zip(og.logits.as_ref().unwrap())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            max_diff_all = max_diff_all.max(md);
+            assert_eq!(
+                md, 0.0,
+                "M={m} pass={pass} CUDA Graph vs Eager max_abs_diff={md} != 0.0"
+            );
+            let keep = if pass == 0 { 0 } else { (m / 2).max(1) };
+            st_eager.rollback_to(pos + keep).expect("eager rollback");
+            st_graph.rollback_to(pos + keep).expect("graph rollback");
+        }
+    }
+
+    let gstats_before_reload = st_graph.cuda_graph_stats();
+    assert!(
+        gstats_before_reload.num_graphs > 0,
+        "expected captured CUDA graphs, got {gstats_before_reload:?}"
+    );
+    assert!(
+        gstats_before_reload.super_segment_graphs > 0,
+        "expected super-segment CUDA graphs, got {gstats_before_reload:?}"
+    );
+    assert!(
+        gstats_before_reload.graph_launches > gstats_before_reload.graph_captures,
+        "expected graph replays > captures, got {gstats_before_reload:?}"
+    );
+
+    // 3. `reload_kernels` MUST invalidate cached graphs and cleanly re-capture bit-exact graphs!
+    engine.reload_kernels_shared(None).expect("reload_kernels");
+    let pos_post = st_eager.seq_len;
+    let tok_post = [7u32 % cfg.vocab_size as u32];
+    let oe_post = engine
+        .forward_tokens_cuda(&mut st_eager, &tok_post, pos_post, &opts_full)
+        .expect("eager post-reload");
+    let og_post = engine
+        .forward_tokens_cuda(&mut st_graph, &tok_post, pos_post, &opts_full)
+        .expect("graph post-reload");
+    let md_post = oe_post
+        .logits
+        .as_ref()
+        .unwrap()
+        .iter()
+        .zip(og_post.logits.as_ref().unwrap())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert_eq!(md_post, 0.0, "post-reload max_abs_diff={md_post} != 0.0");
+    let gstats_after_reload = st_graph.cuda_graph_stats();
+    assert!(
+        gstats_after_reload.graph_captures > gstats_before_reload.graph_captures,
+        "reload_kernels must invalidate and re-capture CUDA graphs! before={gstats_before_reload:?} after={gstats_after_reload:?}"
+    );
+
+    // 4. 2-Stage Pipeline Parallelism (Stage 0 + Stage 1) CUDA Graph OFF vs ON bit-exact parity!
+    let w_s0 = Arc::new(weights.slice_stage(0, 4).expect("stage 0 slice"));
+    let w_s1 = Arc::new(
+        weights
+            .slice_stage(4, cfg.num_hidden_layers)
+            .expect("stage 1 slice"),
+    );
+    let eng_s0 = Dsv41CudaEngine::new(w_s0, 0).expect("cuda s0");
+    let eng_s1 = Dsv41CudaEngine::new(w_s1, 0).expect("cuda s1");
+    let mut s0_e = eng_s0.new_state().unwrap();
+    let mut s1_e = eng_s1.new_state().unwrap();
+    let mut s0_g = eng_s0.new_state().unwrap();
+    let mut s1_g = eng_s1.new_state().unwrap();
+    s0_e.set_cuda_graph_enabled(false);
+    s1_e.set_cuda_graph_enabled(false);
+    s0_g.set_cuda_graph_enabled(true);
+    s1_g.set_cuda_graph_enabled(true);
+    let pp_opts = Dsv41CaptureOpts {
+        full_logits: true,
+        record_rollback_snapshot: false,
+        ..Dsv41CaptureOpts::default()
+    };
+    let b_e0 = eng_s0
+        .forward_stage_cuda(&mut s0_e, Some(&prefill_toks), None, 0, &pp_opts)
+        .unwrap();
+    let _ = eng_s1
+        .forward_stage_cuda(
+            &mut s1_e,
+            Some(&prefill_toks),
+            Some(&b_e0.boundary),
+            0,
+            &pp_opts,
+        )
+        .unwrap();
+    let b_g0 = eng_s0
+        .forward_stage_cuda(&mut s0_g, Some(&prefill_toks), None, 0, &pp_opts)
+        .unwrap();
+    let _ = eng_s1
+        .forward_stage_cuda(
+            &mut s1_g,
+            Some(&prefill_toks),
+            Some(&b_g0.boundary),
+            0,
+            &pp_opts,
+        )
+        .unwrap();
+    for chunk in [&[3u32][..], &[4u32, 5, 6, 7, 8, 9][..]] {
+        let pos = s0_e.seq_len;
+        let be = eng_s0
+            .forward_stage_cuda(&mut s0_e, Some(chunk), None, pos, &pp_opts)
+            .unwrap();
+        let oe = eng_s1
+            .forward_stage_cuda(&mut s1_e, Some(chunk), Some(&be.boundary), pos, &pp_opts)
+            .unwrap();
+        let bg = eng_s0
+            .forward_stage_cuda(&mut s0_g, Some(chunk), None, pos, &pp_opts)
+            .unwrap();
+        let og = eng_s1
+            .forward_stage_cuda(&mut s1_g, Some(chunk), Some(&bg.boundary), pos, &pp_opts)
+            .unwrap();
+        let md = oe
+            .logits
+            .as_ref()
+            .unwrap()
+            .iter()
+            .zip(og.logits.as_ref().unwrap())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert_eq!(
+            md,
+            0.0,
+            "2-stage PP M={} max_abs_diff={md} != 0.0",
+            chunk.len()
+        );
+    }
+    assert!(s0_g.cuda_graph_stats().num_graphs > 0);
+    assert!(s1_g.cuda_graph_stats().num_graphs > 0);
+
+    // 5. End-to-end GPU SpecSession across all T_TILE=8 modes (Graph ON == Graph OFF == Plain!).
+    let dfly_cfg = Dfly2Config::synthetic_for_target(&cfg, vec![4, 5]);
+    let dfly_weights = Dfly2Weights::new_synthetic(&dfly_cfg, 9292);
+    let mut plain_off =
+        Dsv41CudaSpecSession::new(Arc::clone(&engine), Dsv41SpecMode::None).unwrap();
+    plain_off.set_cuda_graph_enabled(false);
+    let ref_toks = plain_off.generate(&prefill_toks, 16).unwrap();
+
+    for mode in [
+        Dsv41SpecMode::None,
+        Dsv41SpecMode::PromptLookup,
+        Dsv41SpecMode::DSpark,
+        Dsv41SpecMode::DSparkWithLookup,
+        Dsv41SpecMode::DFly2,
+        Dsv41SpecMode::DFly2WithLookup,
+    ] {
+        let mut sess = Dsv41CudaSpecSession::new(Arc::clone(&engine), mode).unwrap();
+        if matches!(mode, Dsv41SpecMode::DFly2 | Dsv41SpecMode::DFly2WithLookup) {
+            sess = sess.with_cuda_dfly2(&dfly_weights).unwrap();
+        }
+        sess.set_cuda_graph_enabled(true);
+        let toks = sess.generate(&prefill_toks, 16).unwrap();
+        assert_eq!(
+            toks, ref_toks,
+            "CUDA Graph ON spec mode {mode:?} diverged from eager Plain!"
+        );
+        assert!(
+            sess.cuda_graph_stats().graph_launches > 0,
+            "expected CUDA graph launches in mode {mode:?}"
+        );
+    }
+
+    eprintln!(
+        "[dsv41_cuda_graph_bit_exact_decode_verify_pp_and_reload] PASS: max_abs_diff={max_diff_all:.6}, graphs={} (super_seg={}), nodes={}, launches={}, replayed_nodes={}",
+        gstats_before_reload.num_graphs,
+        gstats_before_reload.super_segment_graphs,
+        gstats_before_reload.total_captured_nodes,
+        gstats_before_reload.graph_launches,
+        gstats_before_reload.nodes_replayed
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[test]
+fn dsv41_cuda_graph_ab_latency_rtx5090() {
+    use crate::dsv41::Dsv41CudaEngine;
+    use std::time::Instant;
+
+    // 20-layer Stage-1-shaped DeepSeek-V4.1 topology (5 index sources + 15 follower layers in
+    // 5 super-segments of 3 layers each -> ~1,000+ eager kernel launches per verify step!).
+    let mut cfg = Dsv41Config::synthetic_small();
+    cfg.num_hidden_layers = 20;
+    cfg.sliding_window = 16;
+    cfg.compress_ratios = vec![1; 20];
+    cfg.kv_source_layer_ids = vec![0];
+    cfg.index_source_layer_ids = vec![0, 4, 8, 12, 16];
+    cfg.candidate_source_layer_id = None;
+    cfg.engram_layer_ids.clear();
+    cfg.dspark_target_layer_ids = vec![0, 10, 19];
+
+    let weights = Arc::new(Dsv41ModelWeights::new_synthetic(&cfg, 9393));
+    let engine = Dsv41CudaEngine::new(weights, 0).expect("20-layer cuda engine");
+    let opts_m1 = Dsv41CaptureOpts {
+        full_logits: false,
+        record_rollback_snapshot: false,
+        ..Dsv41CaptureOpts::default()
+    };
+    let opts_m6 = Dsv41CaptureOpts {
+        full_logits: true,
+        record_rollback_snapshot: true,
+        ..Dsv41CaptureOpts::default()
+    };
+    let prompt: Vec<u32> = (0..20).map(|i| (i * 5) % cfg.vocab_size as u32).collect();
+
+    let mut st_off = engine.new_state().unwrap();
+    let mut st_on = engine.new_state().unwrap();
+    st_off.set_cuda_graph_enabled(false);
+    st_on.set_cuda_graph_enabled(true);
+
+    // Prefill + 2 warmup steps so graphs are captured & uploaded before timed window.
+    let _ = engine
+        .forward_tokens_cuda(&mut st_off, &prompt, 0, &opts_m1)
+        .unwrap();
+    let _ = engine
+        .forward_tokens_cuda(&mut st_on, &prompt, 0, &opts_m1)
+        .unwrap();
+    for w in 0..2u32 {
+        let p = st_off.seq_len;
+        let _ = engine
+            .forward_tokens_cuda(&mut st_off, &[w], p, &opts_m1)
+            .unwrap();
+        let _ = engine
+            .forward_tokens_cuda(&mut st_on, &[w], p, &opts_m1)
+            .unwrap();
+    }
+    engine.gpu().stream().synchronize().unwrap();
+
+    // Timed M=1 decode (24 steps) — A/B OFF vs ON + bit-exact check.
+    let n_m1 = 24usize;
+    let base_m1_pos = st_off.seq_len;
+    let mut logits_off_m1 = Vec::new();
+    let t0 = Instant::now();
+    for s in 0..n_m1 {
+        let tok = [(s as u32 + 3) % cfg.vocab_size as u32];
+        let o = engine
+            .forward_tokens_cuda(&mut st_off, &tok, base_m1_pos + s, &opts_m1)
+            .unwrap();
+        if s + 1 == n_m1 {
+            logits_off_m1 = o.logits.unwrap();
+        }
+    }
+    engine.gpu().stream().synchronize().unwrap();
+    let eager_m1_ms = (t0.elapsed().as_secs_f64() * 1e3) / (n_m1 as f64);
+
+    let mut logits_on_m1 = Vec::new();
+    let t1 = Instant::now();
+    for s in 0..n_m1 {
+        let tok = [(s as u32 + 3) % cfg.vocab_size as u32];
+        let o = engine
+            .forward_tokens_cuda(&mut st_on, &tok, base_m1_pos + s, &opts_m1)
+            .unwrap();
+        if s + 1 == n_m1 {
+            logits_on_m1 = o.logits.unwrap();
+        }
+    }
+    engine.gpu().stream().synchronize().unwrap();
+    let graph_m1_ms = (t1.elapsed().as_secs_f64() * 1e3) / (n_m1 as f64);
+    let diff_m1 = logits_off_m1
+        .iter()
+        .zip(&logits_on_m1)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert_eq!(diff_m1, 0.0, "M=1 A/B diff={diff_m1}");
+
+    // Warmup M=6 verify once, then time 12 verify steps (M=6).
+    let vtoks = [1u32, 2, 3, 4, 5, 6];
+    let p_warm = st_off.seq_len;
+    let _ = engine
+        .forward_tokens_cuda(&mut st_off, &vtoks, p_warm, &opts_m6)
+        .unwrap();
+    let _ = engine
+        .forward_tokens_cuda(&mut st_on, &vtoks, p_warm, &opts_m6)
+        .unwrap();
+    st_off.rollback_to(p_warm).unwrap();
+    st_on.rollback_to(p_warm).unwrap();
+    engine.gpu().stream().synchronize().unwrap();
+
+    let n_m6 = 12usize;
+    let mut logits_off_m6 = Vec::new();
+    let t2 = Instant::now();
+    for s in 0..n_m6 {
+        let pos = st_off.seq_len;
+        let o = engine
+            .forward_tokens_cuda(&mut st_off, &vtoks, pos, &opts_m6)
+            .unwrap();
+        if s + 1 == n_m6 {
+            logits_off_m6 = o.logits.unwrap();
+        }
+        st_off.rollback_to(pos + 2).unwrap();
+    }
+    engine.gpu().stream().synchronize().unwrap();
+    let eager_m6_ms = (t2.elapsed().as_secs_f64() * 1e3) / (n_m6 as f64);
+
+    let mut logits_on_m6 = Vec::new();
+    let t3 = Instant::now();
+    for s in 0..n_m6 {
+        let pos = st_on.seq_len;
+        let o = engine
+            .forward_tokens_cuda(&mut st_on, &vtoks, pos, &opts_m6)
+            .unwrap();
+        if s + 1 == n_m6 {
+            logits_on_m6 = o.logits.unwrap();
+        }
+        st_on.rollback_to(pos + 2).unwrap();
+    }
+    engine.gpu().stream().synchronize().unwrap();
+    let graph_m6_ms = (t3.elapsed().as_secs_f64() * 1e3) / (n_m6 as f64);
+    let diff_m6 = logits_off_m6
+        .iter()
+        .zip(&logits_on_m6)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert_eq!(diff_m6, 0.0, "M=6 A/B diff={diff_m6}");
+
+    let gs = st_on.cuda_graph_stats();
+    eprintln!(
+        "[dsv41_cuda_graph_ab_latency_rtx5090] 20-layer A/B PASS:\n  \
+         M=1 decode: Eager={eager_m1_ms:.3} ms/step vs Graph={graph_m1_ms:.3} ms/step ({:.2}x) max_abs_diff={diff_m1:.6}\n  \
+         M=6 verify: Eager={eager_m6_ms:.3} ms/step vs Graph={graph_m6_ms:.3} ms/step ({:.2}x) max_abs_diff={diff_m6:.6}\n  \
+         Graphs: cached={} (super_seg={}), captured_nodes={}, launches={}, nodes_replayed={}",
+        eager_m1_ms / graph_m1_ms.max(1e-6),
+        eager_m6_ms / graph_m6_ms.max(1e-6),
+        gs.num_graphs,
+        gs.super_segment_graphs,
+        gs.total_captured_nodes,
+        gs.graph_launches,
+        gs.nodes_replayed
+    );
+}

@@ -30,8 +30,8 @@ pub use cpu::{
 };
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub use cuda::{
-    Dsv41CudaDSpark, Dsv41CudaDfly2, Dsv41CudaEngine, Dsv41CudaKernels, Dsv41CudaMemStats,
-    Dsv41CudaOptions, Dsv41CudaSpecSession, Dsv41CudaState, Dsv41EmbedStore,
+    Dsv41CudaDSpark, Dsv41CudaDfly2, Dsv41CudaEngine, Dsv41CudaGraphStats, Dsv41CudaKernels,
+    Dsv41CudaMemStats, Dsv41CudaOptions, Dsv41CudaSpecSession, Dsv41CudaState, Dsv41EmbedStore,
 };
 pub use dfly2::{
     Dfly2AttentiveCorrectionConfig, Dfly2Config, Dfly2DraftOutput, Dfly2Drafter, Dfly2RopeConfig,
@@ -43,7 +43,9 @@ pub use pp_net::{
     decode_boundary_payload, encode_boundary_payload,
 };
 pub use spec::{
+    DSPARK_ADAPTIVE_EXTEND_PROB, DSPARK_ADAPTIVE_MAX_K, DSPARK_ADAPTIVE_STOP_PROB,
     Dsv41Dflash2Bridge, Dsv41SpecMode, Dsv41SpecRunner, Dsv41SpecSession, Dsv41SpecStats,
+    HYBRID_EXACT_SPAN_DIRECT_MIN_LEN,
 };
 pub use weights::{
     Dsv41AttentionWeights, Dsv41CompressorWeights, Dsv41ConfidenceHeadWeights, Dsv41EngramTable,

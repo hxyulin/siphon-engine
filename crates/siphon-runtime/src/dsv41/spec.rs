@@ -16,12 +16,126 @@ use crate::{
     dsv41::{
         cpu::{Dsv41CaptureOpts, Dsv41CpuEngine, Dsv41StageOutput, Dsv41State},
         dfly2::Dfly2Drafter,
-        dspark::{DSparkDrafter, DSparkState},
+        dspark::{DSparkDraftOutput, DSparkDrafter, DSparkState},
         pp_net::Dsv41Stage0Client,
     },
     host_sampling::{argmax_f32, sample_logits_host, softmax_with_sampling, splitmix64_f32},
-    prompt_lookup::{MAX_LOOKUP_DRAFT, PromptLookup},
+    prompt_lookup::{DEFAULT_TILE8_MAX_DRAFT, MAX_LOOKUP_DRAFT, PromptLookup, PromptLookupDraft},
 };
+
+/// Default early-stop top-1 softmax probability for adaptive `T_TILE=8` DSpark drafting.
+///
+/// Whenever slot `s >= 1` falls below `0.35`, DSpark truncates the draft block early instead of
+/// wasting target verification slots on low-probability continuations.
+pub const DSPARK_ADAPTIVE_STOP_PROB: f32 = 0.35;
+/// Default high-confidence top-1 softmax probability to extend DSpark up to `K=6` (`> 0.85`),
+/// filling a `T_TILE=8` verification tile (`1 bonus + 6 draft = 7 <= 8`).
+pub const DSPARK_ADAPTIVE_EXTEND_PROB: f32 = 0.85;
+/// Maximum adaptive DSpark draft length inside a `T_TILE=8` verification tile (`K = 6`).
+pub const DSPARK_ADAPTIVE_MAX_K: usize = 6;
+/// Minimum exact-span (`>= 4`-gram) lookup length to bypass neural drafting directly (`0.01 ms`).
+pub const HYBRID_EXACT_SPAN_DIRECT_MIN_LEN: usize = 5;
+
+/// Returns `true` when an exact-span `PromptLookup` hit is long enough (`>= 5` tokens, or the
+/// full remaining `tile8_cap` when `< 5`) to bypass neural drafting directly (`0` GPU draft steps).
+#[must_use]
+pub(crate) fn should_use_lookup_direct(draft: &PromptLookupDraft, tile8_cap: usize) -> bool {
+    if draft.is_empty() || !draft.is_exact_span {
+        return false;
+    }
+    draft.len() >= HYBRID_EXACT_SPAN_DIRECT_MIN_LEN.min(tile8_cap)
+}
+
+/// Resolves a hybrid (`DSparkWithLookup` / `DFly2WithLookup`) draft when the initial lookup
+/// either missed or returned a short (`1..4` token) hit and the neural drafter has now proposed
+/// `neural_tokens` (+ optional `neural_logits`).
+///
+/// Returns `(draft_tokens, draft_logits, used_lookup)` while preserving 100% lossless exact greedy
+/// and coupled stochastic verification:
+/// 1. Re-probes `lookup` with neural's `T1` hint: if a `T1`-disambiguated exact span (`>= 4`-gram)
+///    is strictly longer than `neural_tokens`, takes that full lookup span (up to `K = 7`!).
+/// 2. If `initial_lk` was a strong short match (`matched_ngram >= 3`) and `neural_tokens` agrees
+///    on the full lookup prefix `initial_lk.tokens[..L]`, stitches `initial_lk` + neural's
+///    continuation (`neural_tokens[..take]`, retaining `neural_logits` for stochastic coupling).
+/// 3. If `initial_lk` was a strong `>= 3`-gram match of `L >= 4` tokens (or an exact `>= 4`-gram
+///    span of `L >= 3` tokens) that diverges from neural, takes `initial_lk.tokens` (and on greedy
+///    when neural reconverges on `initial_lk.tokens[L - 1]`, stitches neural's remaining tail).
+/// 4. Otherwise uses the neural draft cleanly.
+#[must_use]
+pub(crate) fn resolve_hybrid_lookup_and_neural(
+    lookup: &PromptLookup,
+    initial_lk: &PromptLookupDraft,
+    neural_tokens: &[u32],
+    neural_logits: Option<&[Vec<f32>]>,
+    tile8_cap: usize,
+    is_greedy: bool,
+) -> (Vec<u32>, Option<Vec<Vec<f32>>>, bool) {
+    let take_neural = neural_tokens.len().min(tile8_cap);
+
+    if let Some(&t1) = neural_tokens.first() {
+        let hint_lk = lookup.draft_observed_with_meta(Some(t1), tile8_cap);
+        if hint_lk.is_exact_span && hint_lk.len() > take_neural {
+            return (hint_lk.tokens, None, true);
+        }
+    }
+
+    let l = initial_lk.len();
+    if l > 0 && initial_lk.matched_ngram >= 3 {
+        if take_neural >= l && neural_tokens[..l] == initial_lk.tokens[..l] {
+            let logits = neural_logits.map(|nl| nl[..take_neural].to_vec());
+            return (neural_tokens[..take_neural].to_vec(), logits, true);
+        }
+        if l >= 4 || (initial_lk.is_exact_span && l >= 3) {
+            let mut stitched = initial_lk.tokens.clone();
+            if is_greedy && take_neural > l && neural_tokens.get(l - 1) == stitched.last() {
+                stitched.extend_from_slice(&neural_tokens[l..take_neural]);
+                stitched.truncate(tile8_cap);
+            }
+            return (stitched, None, true);
+        }
+    }
+
+    let logits = neural_logits.map(|nl| nl[..take_neural].to_vec());
+    (neural_tokens[..take_neural].to_vec(), logits, false)
+}
+
+/// Applies confidence-gated adaptive truncation (`top1_probs[s] < stop_prob`) to a DSpark draft
+/// and returns the recommended next-round target block length (`base_bsz` or extended up to
+/// [`DSPARK_ADAPTIVE_MAX_K`] when every slot stays confident and the final slot exceeds
+/// `extend_prob`).
+pub(crate) fn apply_dspark_adaptive_tile8(
+    d_out: &mut DSparkDraftOutput,
+    base_bsz: usize,
+    max_draft: usize,
+    stop_prob: f32,
+    extend_prob: f32,
+) -> usize {
+    let n = d_out.tokens.len().min(d_out.top1_probs.len());
+    if n == 0 {
+        return base_bsz.max(1);
+    }
+    let mut keep = 1usize;
+    while keep < n && d_out.top1_probs[keep] >= stop_prob {
+        keep += 1;
+    }
+    let kept_all = keep == n;
+    let last_high = kept_all && d_out.top1_probs[n - 1] > extend_prob;
+    d_out.tokens.truncate(keep);
+    if !d_out.logits.is_empty() {
+        d_out.logits.truncate(keep);
+    }
+    if last_high {
+        let cap = base_bsz
+            .max(DSPARK_ADAPTIVE_MAX_K)
+            .min(max_draft)
+            .min(DEFAULT_TILE8_MAX_DRAFT);
+        (n + 1).min(cap).max(base_bsz.max(1))
+    } else if !kept_all {
+        base_bsz.max(1)
+    } else {
+        n.max(base_bsz.max(1))
+    }
+}
 
 /// Active speculative decoding mode for [`Dsv41SpecSession`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -223,6 +337,7 @@ pub struct Dsv41SpecSession {
     sampling: SamplingParams,
     rng: u64,
     adaptive_conf_threshold: Option<f32>,
+    dspark_next_k: usize,
     anchor_tok: Option<u32>,
     /// Last accepted target main_hidden row (`[n_targets * dim]`) for DSpark drafting.
     last_dspark_main_hidden: Vec<f32>,
@@ -236,13 +351,6 @@ impl Dsv41SpecSession {
     /// Creates a new speculative session in `mode` with default greedy sampling.
     pub fn new(engine: Arc<Dsv41CpuEngine>, mode: Dsv41SpecMode) -> Result<Self> {
         let state = engine.new_state()?;
-        let initial_cap = match mode {
-            Dsv41SpecMode::DSparkWithLookup => {
-                engine.config().dspark_block_size.clamp(2, MAX_LOOKUP_DRAFT)
-            }
-            Dsv41SpecMode::DFly2WithLookup => 6,
-            _ => 7,
-        };
         let lookup_enabled = matches!(
             mode,
             Dsv41SpecMode::PromptLookup
@@ -259,6 +367,10 @@ impl Dsv41SpecSession {
         } else {
             None
         };
+        let dspark_next_k = engine
+            .config()
+            .dspark_block_size
+            .clamp(1, DEFAULT_TILE8_MAX_DRAFT);
         Ok(Self {
             engine,
             state,
@@ -267,10 +379,11 @@ impl Dsv41SpecSession {
             dspark,
             dfly2: None,
             dflash2: None,
-            lookup: PromptLookup::with_initial_cap(lookup_enabled, initial_cap),
+            lookup: PromptLookup::with_initial_cap(lookup_enabled, DEFAULT_TILE8_MAX_DRAFT),
             sampling: SamplingParams::default(),
             rng: 0x1234_5678_9abc_def0,
             adaptive_conf_threshold: None,
+            dspark_next_k,
             anchor_tok: None,
             last_dspark_main_hidden: Vec::new(),
             stats: Dsv41SpecStats::default(),
@@ -319,9 +432,8 @@ impl Dsv41SpecSession {
     /// Attaches a [`Dfly2Drafter`] (required for [`Dsv41SpecMode::DFly2`] / `DFly2WithLookup`).
     #[must_use]
     pub fn with_dfly2(mut self, drafter: Dfly2Drafter) -> Self {
-        let cap = (drafter.config().block_size - 1).clamp(2, MAX_LOOKUP_DRAFT);
         if matches!(self.mode, Dsv41SpecMode::DFly2WithLookup) {
-            self.lookup = PromptLookup::with_initial_cap(true, cap);
+            self.lookup = PromptLookup::with_initial_cap(true, DEFAULT_TILE8_MAX_DRAFT);
         }
         self.dfly2 = Some(drafter);
         self
@@ -387,20 +499,8 @@ impl Dsv41SpecSession {
                 | Dsv41SpecMode::DSparkWithLookup
                 | Dsv41SpecMode::DFly2WithLookup
         );
-        let initial_cap = match mode {
-            Dsv41SpecMode::DSparkWithLookup => self
-                .engine
-                .weights()
-                .config
-                .dspark_block_size
-                .clamp(2, MAX_LOOKUP_DRAFT),
-            Dsv41SpecMode::DFly2WithLookup => self.dfly2.as_ref().map_or(6, |d| {
-                (d.config().block_size - 1).clamp(2, MAX_LOOKUP_DRAFT)
-            }),
-            _ => 7,
-        };
         self.mode = mode;
-        self.lookup = PromptLookup::with_initial_cap(lookup_enabled, initial_cap);
+        self.lookup = PromptLookup::with_initial_cap(lookup_enabled, DEFAULT_TILE8_MAX_DRAFT);
         self.reset()
     }
 
@@ -418,6 +518,11 @@ impl Dsv41SpecSession {
             df.reset();
         }
         self.lookup.reset();
+        self.dspark_next_k = self
+            .engine
+            .config()
+            .dspark_block_size
+            .clamp(1, DEFAULT_TILE8_MAX_DRAFT);
         self.anchor_tok = None;
         self.last_dspark_main_hidden.clear();
         self.stats = Dsv41SpecStats::default();
@@ -566,9 +671,10 @@ impl Dsv41SpecSession {
             return Ok(vec![next_tok]);
         }
 
-        // 2. Propose draft tokens according to active mode.
+        // 2. Propose draft tokens according to active mode (`T_TILE=8`: up to `K = 7` drafts).
         let t_draft = Instant::now();
-        let max_draft = (max_remaining - 1).min(MAX_LOOKUP_DRAFT);
+        let tile8_cap = (max_remaining - 1).min(DEFAULT_TILE8_MAX_DRAFT);
+        let is_greedy = self.sampling.temperature <= 0.0;
         let mut draft_tokens: Vec<u32> = Vec::new();
         let mut draft_logits: Option<Vec<Vec<f32>>> = None;
         let mut dflash_step: Option<Dflash2DraftStep> = None;
@@ -577,84 +683,125 @@ impl Dsv41SpecSession {
         match self.mode {
             Dsv41SpecMode::None => unreachable!(),
             Dsv41SpecMode::PromptLookup => {
-                let mut buf = Vec::new();
-                if self.lookup.propose_with_hint(None, max_draft, &mut buf) {
-                    draft_tokens = buf;
+                let lk = self.lookup.draft_observed_with_meta(None, tile8_cap);
+                if !lk.is_empty() {
+                    draft_tokens = lk.tokens;
                     used_lookup = true;
                 }
             }
             Dsv41SpecMode::DSpark | Dsv41SpecMode::DSparkWithLookup => {
-                let (drafter, st) = self
-                    .dspark
-                    .as_mut()
-                    .ok_or_else(|| anyhow::anyhow!("DSpark drafter not initialized"))?;
-                let d_out = drafter.draft_block(
-                    st,
-                    anchor_tok,
-                    &self.last_dspark_main_hidden,
-                    start_pos - 1,
-                    self.sampling.temperature,
-                    self.adaptive_conf_threshold,
-                    &mut self.rng,
-                )?;
-                let t1_hint = d_out.tokens.first().copied();
-                let mut lookup_buf = Vec::new();
+                let initial_lk = if self.mode == Dsv41SpecMode::DSparkWithLookup {
+                    self.lookup.draft_observed_with_meta(None, tile8_cap)
+                } else {
+                    PromptLookupDraft::empty()
+                };
                 if self.mode == Dsv41SpecMode::DSparkWithLookup
-                    && self
-                        .lookup
-                        .propose_with_hint(t1_hint, max_draft, &mut lookup_buf)
+                    && should_use_lookup_direct(&initial_lk, tile8_cap)
                 {
-                    draft_tokens = lookup_buf;
+                    draft_tokens = initial_lk.tokens;
                     used_lookup = true;
                 } else {
-                    let take = d_out.tokens.len().min(max_draft);
-                    draft_tokens = d_out.tokens[..take].to_vec();
-                    draft_logits = Some(d_out.logits[..take].to_vec());
+                    let base_bsz = self.engine.config().dspark_block_size;
+                    let req_k = self.dspark_next_k.min(tile8_cap).max(1);
+                    let (drafter, st) = self
+                        .dspark
+                        .as_mut()
+                        .ok_or_else(|| anyhow::anyhow!("DSpark drafter not initialized"))?;
+                    let mut d_out = drafter.draft_block_with_len(
+                        st,
+                        anchor_tok,
+                        &self.last_dspark_main_hidden,
+                        start_pos - 1,
+                        req_k,
+                        self.sampling.temperature,
+                        self.adaptive_conf_threshold,
+                        &mut self.rng,
+                    )?;
+                    self.dspark_next_k = apply_dspark_adaptive_tile8(
+                        &mut d_out,
+                        base_bsz,
+                        tile8_cap,
+                        DSPARK_ADAPTIVE_STOP_PROB,
+                        DSPARK_ADAPTIVE_EXTEND_PROB,
+                    );
+                    if self.mode == Dsv41SpecMode::DSparkWithLookup {
+                        let (toks, logits, lk_used) = resolve_hybrid_lookup_and_neural(
+                            &self.lookup,
+                            &initial_lk,
+                            &d_out.tokens,
+                            Some(&d_out.logits),
+                            tile8_cap,
+                            is_greedy,
+                        );
+                        draft_tokens = toks;
+                        draft_logits = logits;
+                        used_lookup = lk_used;
+                    } else {
+                        let take = d_out.tokens.len().min(tile8_cap);
+                        draft_tokens = d_out.tokens[..take].to_vec();
+                        draft_logits = Some(d_out.logits[..take].to_vec());
+                    }
                 }
             }
             Dsv41SpecMode::DFly2 | Dsv41SpecMode::DFly2WithLookup => {
-                let drafter = self
-                    .dfly2
-                    .as_ref()
-                    .ok_or_else(|| anyhow::anyhow!("DFly-2 drafter not attached"))?;
-                let target_st = self.engine.build_dfly2_target_state(
-                    &self.state,
-                    &drafter.config().target_kv_layers,
-                    &drafter.config().target_index_layers,
-                )?;
-                let d_out = drafter.draft_block(
-                    anchor_tok,
-                    &target_st.last_final_norm_hidden,
-                    &target_st.layer_contexts,
-                    start_pos,
-                    self.sampling.temperature,
-                    &mut self.rng,
-                )?;
-                let t1_hint = d_out.tokens.first().copied();
-                let mut lookup_buf = Vec::new();
+                let initial_lk = if self.mode == Dsv41SpecMode::DFly2WithLookup {
+                    self.lookup.draft_observed_with_meta(None, tile8_cap)
+                } else {
+                    PromptLookupDraft::empty()
+                };
                 if self.mode == Dsv41SpecMode::DFly2WithLookup
-                    && self
-                        .lookup
-                        .propose_with_hint(t1_hint, max_draft, &mut lookup_buf)
+                    && should_use_lookup_direct(&initial_lk, tile8_cap)
                 {
-                    draft_tokens = lookup_buf;
+                    draft_tokens = initial_lk.tokens;
                     used_lookup = true;
                 } else {
-                    let take = d_out.tokens.len().min(max_draft);
-                    draft_tokens = d_out.tokens[..take].to_vec();
-                    draft_logits = Some(d_out.logits[..take].to_vec());
+                    let drafter = self
+                        .dfly2
+                        .as_ref()
+                        .ok_or_else(|| anyhow::anyhow!("DFly-2 drafter not attached"))?;
+                    let target_st = self.engine.build_dfly2_target_state(
+                        &self.state,
+                        &drafter.config().target_kv_layers,
+                        &drafter.config().target_index_layers,
+                    )?;
+                    let d_out = drafter.draft_block(
+                        anchor_tok,
+                        &target_st.last_final_norm_hidden,
+                        &target_st.layer_contexts,
+                        start_pos,
+                        self.sampling.temperature,
+                        &mut self.rng,
+                    )?;
+                    if self.mode == Dsv41SpecMode::DFly2WithLookup {
+                        let (toks, logits, lk_used) = resolve_hybrid_lookup_and_neural(
+                            &self.lookup,
+                            &initial_lk,
+                            &d_out.tokens,
+                            Some(&d_out.logits),
+                            tile8_cap,
+                            is_greedy,
+                        );
+                        draft_tokens = toks;
+                        draft_logits = logits;
+                        used_lookup = lk_used;
+                    } else {
+                        let take = d_out.tokens.len().min(tile8_cap);
+                        draft_tokens = d_out.tokens[..take].to_vec();
+                        draft_logits = Some(d_out.logits[..take].to_vec());
+                    }
                 }
             }
             Dsv41SpecMode::DFlash2 => {
+                let dflash_cap = (max_remaining - 1).min(MAX_LOOKUP_DRAFT);
                 let bridge = self
                     .dflash2
                     .as_mut()
                     .ok_or_else(|| anyhow::anyhow!("DFlash-2 bridge not attached"))?;
                 let mut step =
                     bridge.propose_draft(anchor_tok, start_pos, &self.sampling, &mut self.rng)?;
-                if step.draft_tokens.len() > max_draft {
-                    step.draft_tokens.truncate(max_draft);
-                    step.proposal_q_rows.truncate(max_draft);
+                if step.draft_tokens.len() > dflash_cap {
+                    step.draft_tokens.truncate(dflash_cap);
+                    step.proposal_q_rows.truncate(dflash_cap);
                 }
                 draft_tokens.clone_from(&step.draft_tokens);
                 dflash_step = Some(step);
