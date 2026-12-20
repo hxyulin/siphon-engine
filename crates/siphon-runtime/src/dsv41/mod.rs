@@ -44,8 +44,9 @@ pub use pp_net::{
 };
 pub use spec::{
     DSPARK_ADAPTIVE_EXTEND_PROB, DSPARK_ADAPTIVE_MAX_K, DSPARK_ADAPTIVE_STOP_PROB,
-    Dsv41Dflash2Bridge, Dsv41SpecMode, Dsv41SpecRunner, Dsv41SpecSession, Dsv41SpecStats,
-    HYBRID_EXACT_SPAN_DIRECT_MIN_LEN,
+    DSPARK_TREE_MAX_TOP1_PROB, DSPARK_TREE_MIN_TOP2_PROB, DSparkTreeBranch, Dsv41Dflash2Bridge,
+    Dsv41SpecMode, Dsv41SpecRunner, Dsv41SpecSession, Dsv41SpecStats, Dsv41VerifyPolicy,
+    HYBRID_EXACT_SPAN_DIRECT_MIN_LEN, select_dspark_tree_branch, verify_relaxed_acceptance,
 };
 pub use weights::{
     Dsv41AttentionWeights, Dsv41CompressorWeights, Dsv41ConfidenceHeadWeights, Dsv41EngramTable,

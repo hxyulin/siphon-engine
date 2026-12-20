@@ -13,7 +13,7 @@ use siphon_runtime::{
     CpuDecoderBackend, RdmaTransport, StageRange,
     decoder_engine::{DecoderBackend, DecoderLoadOptions},
     dsv41::{Dsv41CpuEngine, Dsv41ModelWeights, Dsv41Stage0Server},
-    engram::DEFAULT_ENGRAM_CACHE_BYTES,
+    engram::resolve_engram_cache_bytes,
     probe_rdma_devices, serve_rdma_stage_worker_forever,
 };
 
@@ -66,6 +66,10 @@ struct Args {
     /// Upload `embed.weight` into GPU VRAM instead of host-mmap row lookup (DeepSeek-V4.1).
     #[arg(long, overrides_with = "host_embed")]
     gpu_embed: bool,
+    /// RAM LRU cache budget in GiB for disk-offloaded DeepSeek-V4.1 Engram tables
+    /// (overrides `SIPHON_ENGRAM_CACHE_MIB`; defaults to `4` GiB when neither is set).
+    #[arg(long, value_name = "GIB")]
+    engram_cache_gb: Option<f64>,
     /// Inter-stage transport protocol (`auto`, `tcp`, or `rdma`).
     #[arg(
         long,
@@ -199,11 +203,34 @@ fn serve_backend<B: DecoderBackend>(
     serve_rdma_stage_worker_forever(listener, backend, transport)
 }
 
+fn resolve_worker_engram_cache_bytes(engram_cache_gb: Option<f64>) -> Result<usize> {
+    if let Some(gb) = engram_cache_gb {
+        ensure!(
+            gb.is_finite() && gb >= 0.0,
+            "--engram-cache-gb ({gb}) must be a finite non-negative number"
+        );
+        let bytes_f = (gb * (1024.0 * 1024.0 * 1024.0)).round();
+        ensure!(
+            bytes_f <= usize::MAX as f64,
+            "--engram-cache-gb ({gb}) overflows usize bytes"
+        );
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "validated finite, non-negative, and <= usize::MAX"
+        )]
+        return Ok(bytes_f as usize);
+    }
+    resolve_engram_cache_bytes()
+}
+
 fn run_dsv41_stage0_worker(
     args: &Args,
     model_dir: &std::path::Path,
     kv_explicit: bool,
 ) -> Result<()> {
+    let engram_cache_bytes = resolve_worker_engram_cache_bytes(args.engram_cache_gb)?;
+    let engram_cache_gib = engram_cache_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
     let stage_range = args.layers.as_deref().map(parse_layer_range).transpose()?;
     let resolved = resolve_backend(&args.backend);
     let listener = TcpListener::bind(&args.listen)
@@ -224,7 +251,7 @@ fn run_dsv41_stage0_worker(
         let engine = Arc::new(Dsv41CudaEngine::load_dir_streaming_with_options(
             model_dir,
             stage_range,
-            DEFAULT_ENGRAM_CACHE_BYTES,
+            engram_cache_bytes,
             args.gpu,
             opts,
         )?);
@@ -239,7 +266,7 @@ fn run_dsv41_stage0_worker(
         let info = server.info();
         eprintln!("{mem_line}");
         eprintln!(
-            "siphon worker (deepseek_v41 stage0) ready: layers={}..{}/{} | backend=cuda(gpu={}, kv_nvfp4={}, host_embed={}) | listen={local_addr}",
+            "siphon worker (deepseek_v41 stage0) ready: layers={}..{}/{} | backend=cuda(gpu={}, kv_nvfp4={}, host_embed={}) | engram_cache={engram_cache_gib:.2} GiB | listen={local_addr}",
             info.stage_start,
             info.stage_end,
             info.num_hidden_layers,
@@ -259,7 +286,7 @@ fn run_dsv41_stage0_worker(
     let weights = Arc::new(Dsv41ModelWeights::load_dir(
         model_dir,
         stage_range,
-        DEFAULT_ENGRAM_CACHE_BYTES,
+        engram_cache_bytes,
     )?);
     ensure!(
         weights.stage_start == 0,
@@ -271,7 +298,7 @@ fn run_dsv41_stage0_worker(
     let mut server = Dsv41Stage0Server::from_cpu(engine)?;
     let info = server.info();
     eprintln!(
-        "siphon worker (deepseek_v41 stage0) ready: layers={}..{}/{} | backend=cpu | listen={local_addr}",
+        "siphon worker (deepseek_v41 stage0) ready: layers={}..{}/{} | backend=cpu | engram_cache={engram_cache_gib:.2} GiB | listen={local_addr}",
         info.stage_start, info.stage_end, info.num_hidden_layers
     );
     server.serve_forever(&listener)
@@ -489,10 +516,20 @@ mod tests {
                 "/tmp/dsv41_stage0",
                 "--listen",
                 "0.0.0.0:50051",
+                "--engram-cache-gb",
+                "10",
             ])
             .expect("worker --model without --layers should parse for DeepSeek-V4.1");
         let dsv41 = Args::from_arg_matches(&m_dsv41).expect("from_arg_matches");
         assert_eq!(dsv41.model_flag, Some(PathBuf::from("/tmp/dsv41_stage0")));
         assert_eq!(dsv41.layers, None);
+        assert_eq!(dsv41.engram_cache_gb, Some(10.0));
+        assert_eq!(
+            resolve_worker_engram_cache_bytes(dsv41.engram_cache_gb).unwrap(),
+            10 * 1024 * 1024 * 1024
+        );
+        assert_eq!(resolve_worker_engram_cache_bytes(Some(0.0)).unwrap(), 0);
+        assert!(resolve_worker_engram_cache_bytes(Some(-1.0)).is_err());
+        assert!(resolve_worker_engram_cache_bytes(Some(f64::NAN)).is_err());
     }
 }

@@ -3963,6 +3963,8 @@ fn dsv41_tile8_hybrid_lookup_stitching_and_adaptive_dspark() {
         logits: vec![vec![0.0]; 5],
         confidence: vec![0.0; 5],
         top1_probs: vec![0.90, 0.72, 0.28, 0.15, 0.10],
+        top2_tokens: vec![11, 12, 13, 14, 15],
+        top2_probs: vec![0.05, 0.20, 0.25, 0.12, 0.08],
     };
     let next_k_low = apply_dspark_adaptive_tile8(
         &mut low_conf,
@@ -3980,6 +3982,8 @@ fn dsv41_tile8_hybrid_lookup_stitching_and_adaptive_dspark() {
         logits: vec![vec![0.0]; 5],
         confidence: vec![2.0; 5],
         top1_probs: vec![0.95, 0.93, 0.91, 0.90, 0.89],
+        top2_tokens: vec![21, 22, 23, 24, 25],
+        top2_probs: vec![0.02, 0.03, 0.04, 0.04, 0.05],
     };
     let next_k_high = apply_dspark_adaptive_tile8(
         &mut high_conf,
@@ -4433,5 +4437,683 @@ fn dsv41_cuda_graph_ab_latency_rtx5090() {
         gs.total_captured_nodes,
         gs.graph_launches,
         gs.nodes_replayed
+    );
+}
+
+#[test]
+fn dsv41_burst_k16_lookup_tree_select_and_relaxed_policy_cpu() {
+    use crate::dsv41::{
+        DSparkDraftOutput, DSparkTreeBranch, Dsv41VerifyPolicy, select_dspark_tree_branch,
+        verify_relaxed_acceptance,
+    };
+    use siphon::SamplingParams;
+
+    // 1. Unit test: `select_dspark_tree_branch` picks the single lowest-margin uncertain slot
+    //    (`top1_prob < 0.70 && top2_prob >= 0.15`).
+    let d_out = DSparkDraftOutput {
+        tokens: vec![10, 20, 30, 40, 50],
+        logits: Vec::new(),
+        confidence: vec![0.0; 5],
+        // Slot 0: confident (0.85 -> skip)
+        // Slot 1: uncertain margin = 0.60 - 0.25 = 0.35
+        // Slot 2: uncertain margin = 0.48 - 0.42 = 0.06  <-- lowest margin!
+        // Slot 3: top2 too small (0.10 < 0.15 -> skip)
+        // Slot 4: uncertain margin = 0.55 - 0.30 = 0.25
+        top1_probs: vec![0.85, 0.60, 0.48, 0.65, 0.55],
+        top2_tokens: vec![11, 21, 31, 41, 51],
+        top2_probs: vec![0.10, 0.25, 0.42, 0.10, 0.30],
+    };
+    assert_eq!(
+        select_dspark_tree_branch(&d_out, 5),
+        Some(DSparkTreeBranch {
+            slot: 2,
+            alt_token: 31
+        })
+    );
+    let confident = DSparkDraftOutput {
+        tokens: vec![10, 20],
+        logits: Vec::new(),
+        confidence: vec![2.0; 2],
+        top1_probs: vec![0.91, 0.75],
+        top2_tokens: vec![11, 21],
+        top2_probs: vec![0.05, 0.20],
+    };
+    assert_eq!(select_dspark_tree_branch(&confident, 2), None);
+
+    // 2. Unit test: opt-in `verify_relaxed_acceptance` (`alpha = 0.60, min_prob = 0.05`).
+    //    Slot 0: argmax = 0 (logit 2.0), runner-up = 1 (logit 1.8 -> exp(-0.2) = 0.819 >= 0.60, prob ~0.45 >= 0.05) -> ACCEPTED!
+    //    Slot 1: argmax = 2 (logit 4.0), draft = 3 (logit 0.0 -> exp(-4.0) = 0.018 < 0.60) -> REJECTED with corr = 2!
+    let vocab = 4usize;
+    let target_logits = vec![
+        2.0, 1.8, -5.0, -5.0, // slot 0
+        -5.0, -5.0, 4.0, 0.0, // slot 1
+        0.0, 0.0, 0.0, 5.0, // bonus slot 2
+    ];
+    let mut rng = 77u64;
+    let out_rel = verify_relaxed_acceptance(
+        &target_logits,
+        vocab,
+        &[1, 3],
+        0.60,
+        0.05,
+        &SamplingParams::default(),
+        &mut rng,
+    );
+    assert_eq!(out_rel.accepted_drafts, 1);
+    assert_eq!(out_rel.emitted, vec![1, 2]);
+    assert_eq!(out_rel.committed_tokens, 2);
+
+    // 3. End-to-end CPU tests: `K = 16` PromptLookup burst, `DSparkTree`, `DSparkTreeWithLookup`,
+    //    and `Dsv41VerifyPolicy` (`Exact` default == `None`; opt-in `Relaxed`).
+    let cfg = Dsv41Config::synthetic_small();
+    let weights = Arc::new(Dsv41ModelWeights::new_synthetic(&cfg, 9494));
+    let engine = Arc::new(Dsv41CpuEngine::new(Arc::clone(&weights)).expect("cpu engine"));
+    let dfly_cfg = Dfly2Config::synthetic_for_target(&cfg, vec![4, 5]);
+    let dfly_weights = Dfly2Weights::new_synthetic(&dfly_cfg, 9495);
+
+    // Construct a prompt where `[span[0..6], first_tok]` appears earlier with 24 continuation
+    // tokens so step 1 triggers a guaranteed `>= 6`-gram `K = 16` (`M = 17`) PromptLookup burst!
+    let span: Vec<u32> = (10..42).map(|x| x % cfg.vocab_size as u32).collect();
+    let mut final_burst_prompt = Vec::new();
+    final_burst_prompt.extend_from_slice(&span[..6]);
+    final_burst_prompt.push(0); // patched to match exact `first_tok` via fixed-point below
+    final_burst_prompt.extend_from_slice(&span[7..31]);
+    final_burst_prompt.push(99 % cfg.vocab_size as u32);
+    final_burst_prompt.extend_from_slice(&span[..6]);
+    let mut p_check = Dsv41SpecSession::new(Arc::clone(&engine), Dsv41SpecMode::None).unwrap();
+    let mut converged = false;
+    for _ in 0..8 {
+        let ft = p_check.prefill(&final_burst_prompt).unwrap();
+        if final_burst_prompt[6] == ft {
+            converged = true;
+            break;
+        }
+        final_burst_prompt[6] = ft;
+    }
+    assert!(
+        converged,
+        "expected 7-gram burst prompt fixed-point to converge"
+    );
+
+    let n_gen = 24usize;
+    let mut plain = Dsv41SpecSession::new(Arc::clone(&engine), Dsv41SpecMode::None).unwrap();
+    assert_eq!(plain.verify_policy(), Dsv41VerifyPolicy::Exact);
+    let ref_toks = plain.generate(&final_burst_prompt, n_gen).unwrap();
+
+    for mode in [
+        Dsv41SpecMode::PromptLookup,
+        Dsv41SpecMode::DSpark,
+        Dsv41SpecMode::DSparkTree,
+        Dsv41SpecMode::DSparkWithLookup,
+        Dsv41SpecMode::DSparkTreeWithLookup,
+        Dsv41SpecMode::DFly2WithLookup,
+    ] {
+        let mut sess = Dsv41SpecSession::new(Arc::clone(&engine), mode).unwrap();
+        assert_eq!(sess.verify_policy(), Dsv41VerifyPolicy::Exact);
+        if matches!(mode, Dsv41SpecMode::DFly2 | Dsv41SpecMode::DFly2WithLookup) {
+            let dr = Dfly2Drafter::new(Arc::clone(&weights), dfly_weights.clone()).unwrap();
+            sess = sess.with_dfly2(dr);
+        }
+        let got = sess.generate(&final_burst_prompt, n_gen).unwrap();
+        assert_eq!(got, ref_toks, "CPU mode {mode:?} diverged from Plain!");
+        if mode.uses_lookup() {
+            assert!(
+                sess.stats().lookup_bursts > 0,
+                "expected >= 1 K=16 PromptLookup burst in CPU mode {mode:?}, got {:?}",
+                sess.stats()
+            );
+        }
+    }
+
+    // Opt-in Relaxed policy runs cleanly without altering Exact default.
+    let mut rel_sess = Dsv41SpecSession::new(Arc::clone(&engine), Dsv41SpecMode::DSpark).unwrap();
+    rel_sess.set_verify_policy(Dsv41VerifyPolicy::RELAXED_DEFAULT);
+    assert_eq!(
+        rel_sess.verify_policy(),
+        Dsv41VerifyPolicy::Relaxed {
+            alpha: 0.60,
+            min_prob: 0.05
+        }
+    );
+    let rel_toks = rel_sess.generate(&final_burst_prompt, 12).unwrap();
+    assert_eq!(rel_toks.len(), 12);
+    rel_sess.set_verify_policy(Dsv41VerifyPolicy::Exact);
+    assert_eq!(
+        rel_sess.generate(&final_burst_prompt, 12).unwrap(),
+        ref_toks[..12]
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[test]
+fn dsv41_cuda_tree_burst_k16_and_relaxed_verify() {
+    use crate::dsv41::{
+        Dsv41CudaEngine, Dsv41CudaOptions, Dsv41CudaSpecSession, Dsv41VerifyPolicy,
+    };
+
+    let cfg = Dsv41Config::synthetic_small();
+    let weights = Arc::new(Dsv41ModelWeights::new_synthetic(&cfg, 9595));
+
+    // 1. Direct single-pass GPU 2-branch tree verification bit-exact check vs isolated 2-pass
+    //    reference across BOTH BF16 KV and NVFP4 KV, AND across `b = 0` (even/odd r=2) & `b = 2`,
+    //    including full SWA wrap, r=2 compressor, r=1 compressor, candidate blocks, and Engram!
+    let opts_full = Dsv41CaptureOpts {
+        full_logits: true,
+        capture_dspark_hidden: true,
+        dflash_tap_layers: Vec::new(),
+        capture_dfly2_target_layers: Vec::new(),
+        record_rollback_snapshot: true,
+    };
+    let prefill: Vec<u32> = (0..13)
+        .map(|i| ((i * 5 + 1) % cfg.vocab_size) as u32)
+        .collect();
+    let primary_chain = [7u32, 11, 13, 17, 19, 23]; // anchor + K=5 drafts
+    let alt_tok = 41u32;
+    let followup = [29u32, 31, 37];
+
+    for kv_nvfp4 in [false, true] {
+        let mut cuda_opts = Dsv41CudaOptions::for_config(&cfg);
+        cuda_opts.kv_nvfp4 = kv_nvfp4;
+        let engine = Arc::new(
+            Dsv41CudaEngine::new_with_options(Arc::clone(&weights), 0, cuda_opts)
+                .expect("cuda engine"),
+        );
+
+        for branch_slot in [0usize, 2usize] {
+            let mut st_tree = engine.new_state().unwrap();
+            let mut st_ref = engine.new_state().unwrap();
+            let _ = engine
+                .forward_tokens_cuda(&mut st_tree, &prefill, 0, &opts_full)
+                .unwrap();
+            let _ = engine
+                .forward_tokens_cuda(&mut st_ref, &prefill, 0, &opts_full)
+                .unwrap();
+
+            let start_pos = st_tree.seq_len;
+            let mut tree_ids = primary_chain.to_vec();
+            tree_ids.push(alt_tok);
+            let out_tree = engine
+                .forward_tokens_tree_cuda(
+                    &mut st_tree,
+                    &tree_ids,
+                    start_pos,
+                    branch_slot,
+                    &opts_full,
+                )
+                .unwrap();
+
+            // Reference pass 1: linear primary chain.
+            let out_ref_primary = engine
+                .forward_tokens_cuda(&mut st_ref, &primary_chain, start_pos, &opts_full)
+                .unwrap();
+            let vocab = cfg.vocab_size;
+            let tree_logits = out_tree.logits.as_ref().unwrap();
+            let ref_primary_logits = out_ref_primary.logits.as_ref().unwrap();
+            let primary_diff = tree_logits[..primary_chain.len() * vocab]
+                .iter()
+                .zip(ref_primary_logits.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert_eq!(
+                primary_diff, 0.0,
+                "kv_nvfp4={kv_nvfp4} b={branch_slot}: primary chain logits diff={primary_diff} != 0.0"
+            );
+
+            // Reference pass 2: rollback to `start_pos + branch_slot + 1` and run `[alt_tok]` in isolation!
+            let alt_pos = start_pos + branch_slot + 1;
+            st_ref.rollback_to(alt_pos).unwrap();
+            let out_ref_alt = engine
+                .forward_tokens_cuda(&mut st_ref, &[alt_tok], alt_pos, &opts_full)
+                .unwrap();
+            let alt_logits_tree = &tree_logits[primary_chain.len() * vocab..];
+            let alt_logits_ref = out_ref_alt.logits.as_ref().unwrap();
+            let alt_diff = alt_logits_tree
+                .iter()
+                .zip(alt_logits_ref.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert_eq!(
+                alt_diff, 0.0,
+                "kv_nvfp4={kv_nvfp4} b={branch_slot}: alt branch logits diff={alt_diff} != 0.0 (cross-branch bleed!)"
+            );
+
+            // Verify `commit_alt_branch()` patches SWA/Compressor/Indexer/Engram 100% bit-exact!
+            st_tree.commit_alt_branch().unwrap();
+            assert_eq!(st_tree.seq_len, st_ref.seq_len);
+            let next_pos = st_tree.seq_len;
+            let out_tree_next = engine
+                .forward_tokens_cuda(&mut st_tree, &followup, next_pos, &opts_full)
+                .unwrap();
+            let out_ref_next = engine
+                .forward_tokens_cuda(&mut st_ref, &followup, next_pos, &opts_full)
+                .unwrap();
+            let next_diff = out_tree_next
+                .logits
+                .as_ref()
+                .unwrap()
+                .iter()
+                .zip(out_ref_next.logits.as_ref().unwrap().iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert_eq!(
+                next_diff, 0.0,
+                "kv_nvfp4={kv_nvfp4} b={branch_slot}: post-commit_alt_branch followup diff={next_diff} != 0.0"
+            );
+        }
+    }
+
+    // 2. End-to-end CUDA SpecSession: `DSparkTree`, `DSparkTreeWithLookup`, dynamic `K = 16`
+    //    (`M = 17`) `PromptLookup` burst with CUDA Graphs ON, and opt-in `Relaxed` policy!
+    let engine = Arc::new(Dsv41CudaEngine::new(Arc::clone(&weights), 0).expect("cuda engine"));
+    let mut plain = Dsv41CudaSpecSession::new(Arc::clone(&engine), Dsv41SpecMode::None).unwrap();
+    plain.set_cuda_graph_enabled(true);
+    let base_prompt: Vec<u32> = (0..28)
+        .map(|i| ((i * 3 + 2) % cfg.vocab_size) as u32)
+        .collect();
+    let ref_base = plain.generate(&base_prompt, 24).unwrap();
+
+    // Build a prompt where `[base[6..12], first_tok]` appears earlier with 18 continuation tokens
+    // so step 1 triggers a guaranteed `>= 6`-gram `K = 16` (`M = 17`) PromptLookup burst on GPU!
+    let mut m17_prompt = Vec::new();
+    m17_prompt.extend_from_slice(&base_prompt[6..12]);
+    m17_prompt.push(0);
+    for k in 0..18u32 {
+        m17_prompt.push((k * 5 + 3) % cfg.vocab_size as u32);
+    }
+    m17_prompt.push(121 % cfg.vocab_size as u32);
+    m17_prompt.extend_from_slice(&base_prompt[6..12]);
+    let mut probe = Dsv41CudaSpecSession::new(Arc::clone(&engine), Dsv41SpecMode::None).unwrap();
+    let mut m17_converged = false;
+    for _ in 0..8 {
+        let ft = probe.prefill(&m17_prompt).unwrap();
+        if m17_prompt[6] == ft {
+            m17_converged = true;
+            break;
+        }
+        m17_prompt[6] = ft;
+    }
+    assert!(
+        m17_converged,
+        "expected CUDA 7-gram burst prompt fixed-point to converge"
+    );
+    let _ = ref_base;
+    let ref_m17 = plain.generate(&m17_prompt, 24).unwrap();
+
+    // Test direct M=17 eager verify + rollback with CUDA Graph ON!
+    {
+        let mut st_g = engine.new_state().unwrap();
+        let mut st_e = engine.new_state().unwrap();
+        st_g.set_cuda_graph_enabled(true);
+        st_e.set_cuda_graph_enabled(false);
+        let _ = engine
+            .forward_tokens_cuda(&mut st_g, &m17_prompt, 0, &opts_full)
+            .unwrap();
+        let _ = engine
+            .forward_tokens_cuda(&mut st_e, &m17_prompt, 0, &opts_full)
+            .unwrap();
+        // Run M=1 (captures M=1 graphs), then M=17 burst (eager, zero realloc/OOB), then M=1 again!
+        let pos0 = st_g.seq_len;
+        let _ = engine
+            .forward_tokens_cuda(&mut st_g, &[1], pos0, &opts_full)
+            .unwrap();
+        let _ = engine
+            .forward_tokens_cuda(&mut st_e, &[1], pos0, &opts_full)
+            .unwrap();
+        let m17_toks: Vec<u32> = (0..17)
+            .map(|i| (i * 7 + 1) % cfg.vocab_size as u32)
+            .collect();
+        let pos1 = st_g.seq_len;
+        let og17 = engine
+            .forward_tokens_cuda(&mut st_g, &m17_toks, pos1, &opts_full)
+            .unwrap();
+        let oe17 = engine
+            .forward_tokens_cuda(&mut st_e, &m17_toks, pos1, &opts_full)
+            .unwrap();
+        let diff17 = og17
+            .logits
+            .as_ref()
+            .unwrap()
+            .iter()
+            .zip(oe17.logits.as_ref().unwrap().iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert_eq!(diff17, 0.0, "M=17 burst forward diff={diff17} != 0.0");
+        st_g.rollback_to(pos1 + 9).unwrap();
+        st_e.rollback_to(pos1 + 9).unwrap();
+        let og_after = engine
+            .forward_tokens_cuda(&mut st_g, &[5], pos1 + 9, &opts_full)
+            .unwrap();
+        let oe_after = engine
+            .forward_tokens_cuda(&mut st_e, &[5], pos1 + 9, &opts_full)
+            .unwrap();
+        let diff_after = og_after
+            .logits
+            .as_ref()
+            .unwrap()
+            .iter()
+            .zip(oe_after.logits.as_ref().unwrap().iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert_eq!(
+            diff_after, 0.0,
+            "post-M=17 rollback M=1 graph replay diff={diff_after} != 0.0"
+        );
+    }
+
+    for mode in [
+        Dsv41SpecMode::PromptLookup,
+        Dsv41SpecMode::DSpark,
+        Dsv41SpecMode::DSparkTree,
+        Dsv41SpecMode::DSparkWithLookup,
+        Dsv41SpecMode::DSparkTreeWithLookup,
+    ] {
+        let mut sess = Dsv41CudaSpecSession::new(Arc::clone(&engine), mode).unwrap();
+        sess.set_cuda_graph_enabled(true);
+        assert_eq!(sess.verify_policy(), Dsv41VerifyPolicy::Exact);
+        let got = sess.generate(&m17_prompt, 24).unwrap();
+        assert_eq!(
+            got, ref_m17,
+            "CUDA mode {mode:?} diverged from Plain greedy!"
+        );
+        if mode.uses_lookup() {
+            assert!(
+                sess.stats().lookup_bursts > 0,
+                "expected >= 1 K=16 PromptLookup burst in CUDA mode {mode:?}, got {:?}",
+                sess.stats()
+            );
+        }
+    }
+
+    // Opt-in Relaxed policy on CUDA SpecSession.
+    let mut rel_cuda =
+        Dsv41CudaSpecSession::new(Arc::clone(&engine), Dsv41SpecMode::DSpark).unwrap();
+    rel_cuda.set_verify_policy(Dsv41VerifyPolicy::RELAXED_DEFAULT);
+    assert_eq!(rel_cuda.verify_policy(), Dsv41VerifyPolicy::RELAXED_DEFAULT);
+    let rel_out = rel_cuda.generate(&m17_prompt, 12).unwrap();
+    assert_eq!(rel_out.len(), 12);
+    rel_cuda.set_verify_policy(Dsv41VerifyPolicy::Exact);
+    assert_eq!(rel_cuda.generate(&m17_prompt, 12).unwrap(), ref_m17[..12]);
+
+    eprintln!(
+        "[dsv41_cuda_tree_burst_k16_and_relaxed_verify] PASS: 2-branch tree max_abs_diff=0.0 (BF16+NVFP4, b=0&2, commit_alt_branch), M=17 burst diff=0.0, DSparkTree/DSparkTreeWithLookup exact parity, Relaxed policy PASS"
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[test]
+fn dsv41_cuda_dspark_graph_int8_markov_and_ab_latency_rtx5090() {
+    use crate::dsv41::{Dsv41CudaDSpark, Dsv41CudaEngine, Dsv41CudaOptions};
+    use std::time::Instant;
+
+    // 3 MTP layers (`num_nextn_predict_layers = 3`, `dspark_markov_rank = 256` like real DeepSeek-V4.1!)
+    // so odd MTP layer count + full 256-rank Markov head + ~180 eager kernel launches are exercised!
+    let mut cfg = Dsv41Config::synthetic_small();
+    cfg.num_nextn_predict_layers = 3;
+    cfg.compress_ratios = vec![0, 0, 2, 2, 1, 1, 0, 0, 0];
+    cfg.dspark_markov_rank = 256;
+    cfg.vocab_size = 512;
+    cfg.sliding_window = 16;
+
+    let weights = Arc::new(Dsv41ModelWeights::new_synthetic(&cfg, 9696));
+    let engine = Arc::new(Dsv41CudaEngine::new(Arc::clone(&weights), 0).expect("bf16 engine"));
+    let opts = Dsv41CaptureOpts {
+        full_logits: false,
+        capture_dspark_hidden: true,
+        ..Dsv41CaptureOpts::default()
+    };
+    let prompt: Vec<u32> = (0..20)
+        .map(|i| ((i * 7 + 1) % cfg.vocab_size) as u32)
+        .collect();
+    let mut st = engine.new_state().unwrap();
+    let _ = engine
+        .forward_tokens_cuda(&mut st, &prompt, 0, &opts)
+        .unwrap();
+    let row_dim = cfg.dspark_target_layer_ids.len() * cfg.hidden_size;
+    let last_off = (prompt.len() - 1) * row_dim;
+    let tap_row = engine
+        .gpu()
+        .stream()
+        .clone_dtoh(&st.dspark_taps_gpu().slice(last_off..last_off + row_dim))
+        .unwrap();
+    let anchor_tap_gpu = engine.gpu().stream().clone_htod(&tap_row).unwrap();
+
+    // 1. Bit-exact parity: DSpark Graph OFF vs Graph ON across multiple rounds + `reload_kernels`!
+    let mut ds_eager = Dsv41CudaDSpark::new(&engine).expect("dspark eager");
+    let mut ds_graph = Dsv41CudaDSpark::new(&engine).expect("dspark graph");
+    ds_eager.set_cuda_graph_enabled(false);
+    ds_graph.set_cuda_graph_enabled(true);
+    ds_eager
+        .seed_prefill_gpu(&engine, st.dspark_taps_gpu(), prompt.len())
+        .unwrap();
+    ds_graph
+        .seed_prefill_gpu(&engine, st.dspark_taps_gpu(), prompt.len())
+        .unwrap();
+
+    let mut max_abs_diff = 0.0f32;
+    let mut rng_e = 1u64;
+    let mut rng_g = 1u64;
+    for step in 0..8usize {
+        let anchor_tok = ((step * 11 + 3) % cfg.vocab_size) as u32;
+        let last_pos = prompt.len() - 1 + step;
+        let oe = ds_eager
+            .draft_block_gpu_with_len(
+                &engine,
+                anchor_tok,
+                &anchor_tap_gpu,
+                last_pos,
+                5,
+                0.0,
+                None,
+                &mut rng_e,
+            )
+            .unwrap();
+        let og = ds_graph
+            .draft_block_gpu_with_len(
+                &engine,
+                anchor_tok,
+                &anchor_tap_gpu,
+                last_pos,
+                5,
+                0.0,
+                None,
+                &mut rng_g,
+            )
+            .unwrap();
+        assert_eq!(oe.tokens, og.tokens, "step {step} tokens mismatch");
+        assert_eq!(
+            oe.top2_tokens, og.top2_tokens,
+            "step {step} top2_tokens mismatch"
+        );
+        for (a, b) in oe
+            .confidence
+            .iter()
+            .zip(&og.confidence)
+            .chain(oe.top1_probs.iter().zip(&og.top1_probs))
+            .chain(oe.top2_probs.iter().zip(&og.top2_probs))
+        {
+            max_abs_diff = max_abs_diff.max((a - b).abs());
+        }
+    }
+    assert_eq!(
+        max_abs_diff, 0.0,
+        "Dsv41CudaDSpark Graph vs Eager max_abs_diff={max_abs_diff} != 0.0"
+    );
+    let gs_before = ds_graph.cuda_graph_stats();
+    assert!(
+        gs_before.num_graphs >= 1,
+        "expected captured DSpark graph: {gs_before:?}"
+    );
+    assert!(
+        gs_before.graph_launches > gs_before.graph_captures,
+        "expected DSpark graph replays > captures: {gs_before:?}"
+    );
+
+    // Hot-reload kernels must invalidate & re-capture bit-exact DSpark graphs!
+    ds_graph.reload_kernels(None).unwrap();
+    let oe_post = ds_eager
+        .draft_block_gpu_with_len(
+            &engine,
+            13,
+            &anchor_tap_gpu,
+            prompt.len() + 7,
+            5,
+            0.0,
+            None,
+            &mut rng_e,
+        )
+        .unwrap();
+    let og_post = ds_graph
+        .draft_block_gpu_with_len(
+            &engine,
+            13,
+            &anchor_tap_gpu,
+            prompt.len() + 7,
+            5,
+            0.0,
+            None,
+            &mut rng_g,
+        )
+        .unwrap();
+    assert_eq!(oe_post.tokens, og_post.tokens);
+    let gs_after = ds_graph.cuda_graph_stats();
+    assert!(
+        gs_after.graph_captures > gs_before.graph_captures,
+        "reload_kernels must invalidate & re-capture DSpark CUDA graph! before={gs_before:?} after={gs_after:?}"
+    );
+
+    // 2. Timed RTX 5090 A/B latency: Eager vs CUDA Graph (`32` rounds, 3 MTP layers + K=5 Markov).
+    let n_rounds = 32usize;
+    engine.gpu().stream().synchronize().unwrap();
+    let t0 = Instant::now();
+    for s in 0..n_rounds {
+        let _ = ds_eager
+            .draft_block_gpu_with_len(
+                &engine,
+                (s as u32 * 5) % cfg.vocab_size as u32,
+                &anchor_tap_gpu,
+                prompt.len() + s,
+                5,
+                0.0,
+                None,
+                &mut rng_e,
+            )
+            .unwrap();
+    }
+    engine.gpu().stream().synchronize().unwrap();
+    let eager_ms = (t0.elapsed().as_secs_f64() * 1e3) / (n_rounds as f64);
+
+    let t1 = Instant::now();
+    for s in 0..n_rounds {
+        let _ = ds_graph
+            .draft_block_gpu_with_len(
+                &engine,
+                (s as u32 * 5) % cfg.vocab_size as u32,
+                &anchor_tap_gpu,
+                prompt.len() + s,
+                5,
+                0.0,
+                None,
+                &mut rng_g,
+            )
+            .unwrap();
+    }
+    engine.gpu().stream().synchronize().unwrap();
+    let graph_ms = (t1.elapsed().as_secs_f64() * 1e3) / (n_rounds as f64);
+
+    // 3. Optional Row-Wise INT8 `markov_head` (`options.int8_lm_head = true`):
+    //    ~2x smaller VRAM + bit-exact Graph ON vs Graph OFF!
+    let mut i8_opts = Dsv41CudaOptions::for_config(&cfg);
+    i8_opts.int8_lm_head = true;
+    let i8_engine =
+        Arc::new(Dsv41CudaEngine::new_with_options(Arc::clone(&weights), 0, i8_opts).unwrap());
+    let mut ds_i8_eager = Dsv41CudaDSpark::new(&i8_engine).expect("dspark int8 eager");
+    let mut ds_i8_graph = Dsv41CudaDSpark::new(&i8_engine).expect("dspark int8 graph");
+    assert!(ds_i8_graph.is_markov_head_int8());
+    assert!(!ds_graph.is_markov_head_int8());
+    assert!(
+        ds_i8_graph.markov_head_gpu_bytes() < ds_graph.markov_head_gpu_bytes(),
+        "INT8 markov_head ({}) should be smaller than BF16 ({})",
+        ds_i8_graph.markov_head_gpu_bytes(),
+        ds_graph.markov_head_gpu_bytes()
+    );
+    ds_i8_eager.set_cuda_graph_enabled(false);
+    ds_i8_graph.set_cuda_graph_enabled(true);
+    let mut st_i8 = i8_engine.new_state().unwrap();
+    let _ = i8_engine
+        .forward_tokens_cuda(&mut st_i8, &prompt, 0, &opts)
+        .unwrap();
+    ds_i8_eager
+        .seed_prefill_gpu(&i8_engine, st_i8.dspark_taps_gpu(), prompt.len())
+        .unwrap();
+    ds_i8_graph
+        .seed_prefill_gpu(&i8_engine, st_i8.dspark_taps_gpu(), prompt.len())
+        .unwrap();
+    let i8_tap_row = i8_engine
+        .gpu()
+        .stream()
+        .clone_dtoh(&st_i8.dspark_taps_gpu().slice(last_off..last_off + row_dim))
+        .unwrap();
+    let i8_anchor_tap = i8_engine.gpu().stream().clone_htod(&i8_tap_row).unwrap();
+    let mut i8_max_diff = 0.0f32;
+    for step in 0..4usize {
+        let tok = ((step * 13 + 7) % cfg.vocab_size) as u32;
+        let oe = ds_i8_eager
+            .draft_block_gpu_with_len(
+                &i8_engine,
+                tok,
+                &i8_anchor_tap,
+                prompt.len() + step,
+                5,
+                0.0,
+                None,
+                &mut rng_e,
+            )
+            .unwrap();
+        let og = ds_i8_graph
+            .draft_block_gpu_with_len(
+                &i8_engine,
+                tok,
+                &i8_anchor_tap,
+                prompt.len() + step,
+                5,
+                0.0,
+                None,
+                &mut rng_g,
+            )
+            .unwrap();
+        assert_eq!(oe.tokens, og.tokens, "INT8 step {step} tokens mismatch");
+        assert_eq!(
+            oe.top2_tokens, og.top2_tokens,
+            "INT8 step {step} top2 mismatch"
+        );
+        for (a, b) in oe
+            .confidence
+            .iter()
+            .zip(&og.confidence)
+            .chain(oe.top1_probs.iter().zip(&og.top1_probs))
+            .chain(oe.top2_probs.iter().zip(&og.top2_probs))
+        {
+            i8_max_diff = i8_max_diff.max((a - b).abs());
+        }
+    }
+    assert_eq!(
+        i8_max_diff, 0.0,
+        "INT8 DSpark Graph vs Eager diff={i8_max_diff}"
+    );
+
+    let gs_final = ds_graph.cuda_graph_stats();
+    eprintln!(
+        "[dsv41_cuda_dspark_graph_int8_markov_and_ab_latency_rtx5090] 3-MTP DSpark A/B PASS:\n  \
+         DSpark K=5 round: Eager={eager_ms:.3} ms/round vs Graph={graph_ms:.3} ms/round ({:.2}x) max_abs_diff={max_abs_diff:.6}\n  \
+         INT8 markov_head: {} B vs BF16 {} B ({:.2}x smaller), Graph vs Eager max_abs_diff={i8_max_diff:.6}\n  \
+         DSpark Graphs: cached={}, captured_nodes={}, launches={}, nodes_replayed={}",
+        eager_ms / graph_ms.max(1e-6),
+        ds_i8_graph.markov_head_gpu_bytes(),
+        ds_graph.markov_head_gpu_bytes(),
+        ds_graph.markov_head_gpu_bytes() as f64 / ds_i8_graph.markov_head_gpu_bytes().max(1) as f64,
+        gs_final.num_graphs,
+        gs_final.total_captured_nodes,
+        gs_final.graph_launches,
+        gs_final.nodes_replayed
     );
 }

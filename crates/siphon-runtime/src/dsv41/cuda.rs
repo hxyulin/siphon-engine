@@ -69,8 +69,9 @@ use crate::{
         pp_net::Dsv41Stage0Client,
         spec::{
             DSPARK_ADAPTIVE_EXTEND_PROB, DSPARK_ADAPTIVE_MAX_K, DSPARK_ADAPTIVE_STOP_PROB,
-            apply_dspark_adaptive_tile8, resolve_hybrid_lookup_and_neural,
-            should_use_lookup_direct, verify_full_vocab_coupled,
+            DSparkTreeBranch, Dsv41VerifyPolicy, apply_dspark_adaptive_tile8,
+            resolve_hybrid_lookup_and_neural_with_burst, select_dspark_tree_branch,
+            should_use_lookup_direct, verify_full_vocab_coupled, verify_relaxed_acceptance,
         },
         weights::{
             Dsv41HcWeights, Dsv41MoeWeights, SafetensorsShardIndex, TensorLoc,
@@ -83,7 +84,10 @@ use crate::{
     host_sampling::sample_logits_host,
     jit::{ENV_JIT_DIR, JitRegistry, kernel_bundle_dir},
     nvfp4_host::bf16_bits_to_f32,
-    prompt_lookup::{DEFAULT_TILE8_MAX_DRAFT, MAX_LOOKUP_DRAFT, PromptLookup, PromptLookupDraft},
+    prompt_lookup::{
+        DEFAULT_TILE8_MAX_DRAFT, MAX_LOOKUP_DRAFT, PROMPT_LOOKUP_BURST_CAP_LIMIT,
+        PROMPT_LOOKUP_BURST_MAX_DRAFT, PromptLookup, PromptLookupDraft,
+    },
 };
 
 /// Opt-out environment variable controlling CUDA Graph capture & replay in [`Dsv41CudaEngine`].
@@ -232,6 +236,18 @@ extern "C" __global__ void dsv41_add_f32_bf16_to_f32(
     unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
         dst[i] = a[i] + dsv41_bf16_to_f32(b[i]);
+    }
+}
+
+extern "C" __global__ void dsv41_add_f32_f32_to_f32(
+    const float* __restrict__ a,
+    const float* __restrict__ b,
+    float* __restrict__ dst,
+    unsigned int n
+) {
+    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        dst[i] = a[i] + b[i];
     }
 }
 
@@ -936,11 +952,115 @@ extern "C" __global__ void dsv41_top1_softmax_prob_f32(
         out_prob[out_idx] = (s_red[0] > 0.0f) ? (1.0f / s_red[0]) : 0.0f;
     }
 }
+
+extern "C" __global__ void dsv41_top2_softmax_probs_f32(
+    const float* __restrict__ logits,
+    float* __restrict__ out_top1_prob,
+    unsigned int* __restrict__ out_top2_tok,
+    float* __restrict__ out_top2_prob,
+    unsigned int vocab,
+    unsigned int out_idx
+) {
+    __shared__ float s_v1[256];
+    __shared__ unsigned int s_i1[256];
+    __shared__ float s_v2[256];
+    __shared__ unsigned int s_i2[256];
+    __shared__ float s_sum[256];
+
+    unsigned int tid = threadIdx.x;
+    float v1 = -3.402823466e38f;
+    unsigned int i1 = 0u;
+    float v2 = -3.402823466e38f;
+    unsigned int i2 = 0u;
+    for (unsigned int i = tid; i < vocab; i += 256u) {
+        float v = logits[i];
+        if (v > v1 || (v == v1 && i < i1)) {
+            v2 = v1;
+            i2 = i1;
+            v1 = v;
+            i1 = i;
+        } else if (v > v2 || (v == v2 && i < i2)) {
+            v2 = v;
+            i2 = i;
+        }
+    }
+    s_v1[tid] = v1;
+    s_i1[tid] = i1;
+    s_v2[tid] = v2;
+    s_i2[tid] = i2;
+    __syncthreads();
+
+    for (unsigned int off = 128u; off > 0u; off >>= 1u) {
+        if (tid < off) {
+            float av1 = s_v1[tid];
+            unsigned int ai1 = s_i1[tid];
+            float av2 = s_v2[tid];
+            unsigned int ai2 = s_i2[tid];
+            float bv1 = s_v1[tid + off];
+            unsigned int bi1 = s_i1[tid + off];
+            float bv2 = s_v2[tid + off];
+            unsigned int bi2 = s_i2[tid + off];
+            float nv1, nv2;
+            unsigned int ni1, ni2;
+            if (bv1 > av1 || (bv1 == av1 && bi1 < ai1)) {
+                nv1 = bv1;
+                ni1 = bi1;
+                if (av1 > bv2 || (av1 == bv2 && ai1 < bi2)) {
+                    nv2 = av1;
+                    ni2 = ai1;
+                } else {
+                    nv2 = bv2;
+                    ni2 = bi2;
+                }
+            } else {
+                nv1 = av1;
+                ni1 = ai1;
+                if (bv1 > av2 || (bv1 == av2 && bi1 < ai2)) {
+                    nv2 = bv1;
+                    ni2 = bi1;
+                } else {
+                    nv2 = av2;
+                    ni2 = ai2;
+                }
+            }
+            s_v1[tid] = nv1;
+            s_i1[tid] = ni1;
+            s_v2[tid] = nv2;
+            s_i2[tid] = ni2;
+        }
+        __syncthreads();
+    }
+
+    float row_max = s_v1[0];
+    float row_second = s_v2[0];
+    unsigned int second_id = s_i2[0];
+    __syncthreads();
+
+    float sum_e = 0.0f;
+    for (unsigned int i = tid; i < vocab; i += 256u) {
+        sum_e += expf(logits[i] - row_max);
+    }
+    s_sum[tid] = sum_e;
+    __syncthreads();
+    for (unsigned int off = 128u; off > 0u; off >>= 1u) {
+        if (tid < off) {
+            s_sum[tid] += s_sum[tid + off];
+        }
+        __syncthreads();
+    }
+    if (tid == 0u) {
+        float inv = (s_sum[0] > 0.0f) ? (1.0f / s_sum[0]) : 0.0f;
+        out_top1_prob[out_idx] = inv;
+        out_top2_tok[out_idx] = second_id;
+        out_top2_prob[out_idx] = (vocab > 1u) ? (expf(row_second - row_max) * inv) : 0.0f;
+    }
+}
 "#;
 
 struct Dsv41CudaGlueKernels {
     bf16_to_f32_scale: CudaFunction,
     add_f32_bf16_to_f32: CudaFunction,
+    add_f32_f32_to_f32: CudaFunction,
     fill_i32: CudaFunction,
     indexer_causal_mask_f32: CudaFunction,
     block_max_scores_f32: CudaFunction,
@@ -963,7 +1083,7 @@ struct Dsv41CudaGlueKernels {
     copy_swa_ring_ordered_bf16: CudaFunction,
     fill_dense_kv_idxs: CudaFunction,
     dspark_confidence_dot: CudaFunction,
-    top1_softmax_prob_f32: CudaFunction,
+    top2_softmax_probs_f32: CudaFunction,
     dfly2_mtp_fusion_bf16: CudaFunction,
     dfly2_gated_block_attn_bf16: CudaFunction,
     build_swa_plus_topk_idxs_i32_devlen: CudaFunction,
@@ -993,6 +1113,7 @@ impl Dsv41CudaGlueKernels {
         Ok(Self {
             bf16_to_f32_scale: req("dsv41_bf16_to_f32_scale")?,
             add_f32_bf16_to_f32: req("dsv41_add_f32_bf16_to_f32")?,
+            add_f32_f32_to_f32: req("dsv41_add_f32_f32_to_f32")?,
             fill_i32: req("dsv41_fill_i32")?,
             indexer_causal_mask_f32: req("dsv41_indexer_causal_mask_f32")?,
             block_max_scores_f32: req("dsv41_block_max_scores_f32")?,
@@ -1015,7 +1136,7 @@ impl Dsv41CudaGlueKernels {
             copy_swa_ring_ordered_bf16: req("dsv41_copy_swa_ring_ordered_bf16")?,
             fill_dense_kv_idxs: req("dsv41_fill_dense_kv_idxs")?,
             dspark_confidence_dot: req("dsv41_dspark_confidence_dot")?,
-            top1_softmax_prob_f32: req("dsv41_top1_softmax_prob_f32")?,
+            top2_softmax_probs_f32: req("dsv41_top2_softmax_probs_f32")?,
             dfly2_mtp_fusion_bf16: req("dsv41_dfly2_mtp_fusion_bf16")?,
             dfly2_gated_block_attn_bf16: req("dsv41_dfly2_gated_block_attn_bf16")?,
             build_swa_plus_topk_idxs_i32_devlen: req("dsv41_build_swa_plus_topk_idxs_i32_devlen")?,
@@ -2130,6 +2251,32 @@ impl Dsv41CudaKernels {
         }
     }
 
+    fn launch_add_f32_f32_to_f32(
+        &self,
+        stream: &CudaStream,
+        a_f32_ptr: u64,
+        b_f32_ptr: u64,
+        dst_f32_ptr: u64,
+        n: usize,
+    ) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        let mut a = KernelArgs::default();
+        a.arg(a_f32_ptr)
+            .arg(b_f32_ptr)
+            .arg(dst_f32_ptr)
+            .arg(n as u32);
+        // SAFETY: matches `dsv41_add_f32_f32_to_f32`.
+        unsafe {
+            a.launch(
+                stream,
+                &self.glue.add_f32_f32_to_f32,
+                lcfg(((n as u32).div_ceil(256), 1, 1), (256, 1, 1)),
+            )
+        }
+    }
+
     fn launch_fill_i32(&self, stream: &CudaStream, dst_ptr: u64, n: usize, val: i32) -> Result<()> {
         if n == 0 {
             return Ok(());
@@ -2799,24 +2946,29 @@ impl Dsv41CudaKernels {
         unsafe { a.launch(stream, &self.glue.set_u32, lcfg((1, 1, 1), (1, 1, 1))) }
     }
 
-    fn launch_top1_softmax_prob_f32(
+    #[expect(clippy::too_many_arguments, reason = "glue kernel ABI")]
+    fn launch_top2_softmax_probs_f32(
         &self,
         stream: &CudaStream,
         logits_ptr: u64,
-        out_prob_ptr: u64,
+        out_top1_prob_ptr: u64,
+        out_top2_tok_ptr: u64,
+        out_top2_prob_ptr: u64,
         vocab: usize,
         out_idx: usize,
     ) -> Result<()> {
         let mut a = KernelArgs::default();
         a.arg(logits_ptr)
-            .arg(out_prob_ptr)
+            .arg(out_top1_prob_ptr)
+            .arg(out_top2_tok_ptr)
+            .arg(out_top2_prob_ptr)
             .arg(vocab as u32)
             .arg(out_idx as u32);
-        // SAFETY: matches `dsv41_top1_softmax_prob_f32`.
+        // SAFETY: matches `dsv41_top2_softmax_probs_f32`.
         unsafe {
             a.launch(
                 stream,
-                &self.glue.top1_softmax_prob_f32,
+                &self.glue.top2_softmax_probs_f32,
                 lcfg((1, 1, 1), (256, 1, 1)),
             )
         }
@@ -6356,7 +6508,7 @@ impl GpuScratchArena {
         max_engram_in: usize,
         initial_seq: usize,
     ) -> Result<Self> {
-        let cap_seq = initial_seq.max(8);
+        let cap_seq = initial_seq.max(PROMPT_LOOKUP_BURST_MAX_DRAFT + 1);
         let d = cfg.hidden_size;
         let hc = cfg.hc_mult;
         let hd = cfg.head_dim;
@@ -6801,6 +6953,25 @@ impl GpuLayerKvState {
     }
 }
 
+struct GpuAltBranchLayerState {
+    alt_wkv_gpu: CudaSlice<u16>,
+    alt_emits_comp: bool,
+    alt_comp_idx: usize,
+    alt_comp_kv_bf16: Option<CudaSlice<u16>>,
+    alt_comp_kv_q: Option<CudaSlice<u8>>,
+    alt_comp_kv_s: Option<CudaSlice<u8>>,
+    alt_index_k_gpu: Option<CudaSlice<u16>>,
+    alt_comp_state: Option<(Vec<f32>, Vec<f32>)>,
+}
+
+struct GpuAltBranchSnapshot {
+    branch_pos: usize,
+    alt_tok: u32,
+    alt_idx: usize,
+    kv_nvfp4: bool,
+    layers: Vec<GpuAltBranchLayerState>,
+}
+
 struct GpuCacheSnapshot {
     start_pos: usize,
     end_pos: usize,
@@ -6816,6 +6987,7 @@ struct GpuCacheSnapshot {
     final_norm_history: Vec<Vec<f32>>,
     has_gpu_final_norm: bool,
     dfly2_gpu_layers: Vec<usize>,
+    alt_branch: Option<GpuAltBranchSnapshot>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -7223,6 +7395,106 @@ impl Dsv41CudaState {
         }
 
         self.seq_len = new_len;
+        Ok(())
+    }
+
+    /// Commits the alternate branch (`alt`) from the immediately preceding single-pass 2-branch
+    /// tree verification: rewinds primary tokens `>= branch_pos` cleanly via [`Self::rollback_to`],
+    /// patches `alt`'s exact 1-row SWA / Compressor / Indexer / Engram / `last_final_norm_gpu`
+    /// state at `branch_pos`, and advances `seq_len` to `branch_pos + 1` with ZERO extra target
+    /// forward passes!
+    pub fn commit_alt_branch(&mut self) -> Result<()> {
+        let alt = self
+            .last_snapshot
+            .as_mut()
+            .and_then(|s| s.alt_branch.take())
+            .ok_or_else(|| {
+                anyhow::anyhow!("commit_alt_branch called without alt_branch snapshot")
+            })?;
+        let has_gpu_final_norm = self
+            .last_snapshot
+            .as_ref()
+            .is_some_and(|s| s.has_gpu_final_norm);
+
+        self.rollback_to(alt.branch_pos)?;
+
+        for (li, layer) in self.layers.iter_mut().enumerate() {
+            let hd = layer.head_dim;
+            let al = &alt.layers[li];
+            let slot = alt.branch_pos % layer.window_size;
+            self.stream.memcpy_dtod(
+                &al.alt_wkv_gpu.slice(0..hd),
+                &mut layer.window_kv_gpu.slice_mut(slot * hd..(slot + 1) * hd),
+            )?;
+
+            if layer.is_kv_source && layer.compress_ratio > 0 {
+                if let Some((ref kvs, ref scs)) = al.alt_comp_state {
+                    layer.comp_kv_state.copy_from_slice(kvs);
+                    layer.comp_score_state.copy_from_slice(scs);
+                }
+                if al.alt_emits_comp {
+                    let c_idx = al.alt_comp_idx;
+                    layer.ensure_compress_cap(&self.stream, c_idx + 1)?;
+                    if alt.kv_nvfp4 {
+                        let half_d = hd / 2;
+                        let n_blk = hd / 16;
+                        if let (Some(q_row), Some(s_row)) = (&al.alt_comp_kv_q, &al.alt_comp_kv_s) {
+                            self.stream.memcpy_dtod(
+                                &q_row.slice(0..half_d),
+                                &mut layer
+                                    .compress_kv_q_gpu
+                                    .slice_mut(c_idx * half_d..(c_idx + 1) * half_d),
+                            )?;
+                            self.stream.memcpy_dtod(
+                                &s_row.slice(0..n_blk),
+                                &mut layer
+                                    .compress_kv_s_gpu
+                                    .slice_mut(c_idx * n_blk..(c_idx + 1) * n_blk),
+                            )?;
+                        }
+                    } else if let Some(ref kv_row) = al.alt_comp_kv_bf16 {
+                        self.stream.memcpy_dtod(
+                            &kv_row.slice(0..hd),
+                            &mut layer
+                                .compress_kv_gpu
+                                .slice_mut(c_idx * hd..(c_idx + 1) * hd),
+                        )?;
+                    }
+                    layer.compress_len = c_idx + 1;
+                }
+            }
+            if al.alt_emits_comp
+                && let Some(ref ik_row) = al.alt_index_k_gpu
+            {
+                let c_idx = al.alt_comp_idx;
+                let idx_hd = layer.index_head_dim;
+                layer.ensure_index_k_cap(&self.stream, c_idx + 1)?;
+                self.stream.memcpy_dtod(
+                    &ik_row.slice(0..idx_hd),
+                    &mut layer
+                        .index_k_gpu
+                        .slice_mut(c_idx * idx_hd..(c_idx + 1) * idx_hd),
+                )?;
+                layer.index_k_len = c_idx + 1;
+            }
+        }
+
+        if let Some(ref mut eh) = self.engram_hash {
+            let _ = eh.hash_tokens(&[alt.alt_tok], alt.branch_pos, None)?;
+        }
+
+        if has_gpu_final_norm {
+            let d = self.hidden_size;
+            self.stream.memcpy_dtod(
+                &self
+                    .scratch
+                    .final_norm_history_gpu
+                    .slice(alt.alt_idx * d..(alt.alt_idx + 1) * d),
+                &mut self.last_final_norm_gpu.slice_mut(0..d),
+            )?;
+        }
+
+        self.seq_len = alt.branch_pos + 1;
         Ok(())
     }
 
@@ -7846,11 +8118,12 @@ impl Dsv41CudaEngine {
     pub fn new_state(&self) -> Result<Dsv41CudaState> {
         let cfg = &self.config;
         let stream = self.gpu.stream();
+        let init_undo_steps = PROMPT_LOOKUP_BURST_MAX_DRAFT + 1;
         let mut layers = Vec::with_capacity(self.layers.len());
         let mut win_undo_gpu = Vec::with_capacity(self.layers.len());
         for l in self.stage_start..self.stage_end {
             layers.push(GpuLayerKvState::new(stream, cfg, l, self.options.kv_nvfp4)?);
-            win_undo_gpu.push(stream.alloc_zeros::<u16>(8 * cfg.head_dim)?);
+            win_undo_gpu.push(stream.alloc_zeros::<u16>(init_undo_steps * cfg.head_dim)?);
         }
         let max_engram_in = self
             .layers
@@ -7922,15 +8195,47 @@ impl Dsv41CudaEngine {
                 start_pos,
                 capture,
                 GpuForwardMode::HostFull,
+                None,
+            )?
+            .output)
+    }
+
+    /// Single-pass 2-branch tree forward on CUDA GPU: `input_ids` has layout
+    /// `[anchor_tok, p_0, ..., p_{K-1}, alt_tok]` where `alt_tok` branches off at draft slot
+    /// `branch_slot` (`0 <= branch_slot < K`, logical position `start_pos + branch_slot + 1`).
+    ///
+    /// Guarantees ZERO cross-branch bleed across SWA, Compressor (`r=1`/`r=2`), Indexer,
+    /// Candidate Blocks, and Engram; leaves `state` at the primary chain (`start_pos + K + 1`)
+    /// with rollback + `commit_alt_branch()` snapshot recorded.
+    #[cfg(test)]
+    pub(crate) fn forward_tokens_tree_cuda(
+        &self,
+        state: &mut Dsv41CudaState,
+        input_ids: &[u32],
+        start_pos: usize,
+        branch_slot: usize,
+        capture: &Dsv41CaptureOpts,
+    ) -> Result<Dsv41StepOutput> {
+        Ok(self
+            .forward_stage_cuda_internal(
+                state,
+                Some(input_ids),
+                None,
+                start_pos,
+                capture,
+                GpuForwardMode::HostFull,
+                Some(branch_slot),
             )?
             .output)
     }
 
     /// Internal unified stage forward supporting both public full-logits output and zero-sync
-    /// GPU-resident greedy argmax / GPU-resident drafter taps.
+    /// GPU-resident greedy argmax / GPU-resident drafter taps, plus optional single-pass 2-branch
+    /// tree verification (`tree_branch = Some(b)`).
     #[expect(
+        clippy::too_many_arguments,
         clippy::too_many_lines,
-        reason = "orchestrates zero-alloc GPU stage execution: Engram, mHC, SWA+Compressor+Indexer+SparseAttn, MoE, GPU taps, GPU argmax, and GPU rollback"
+        reason = "orchestrates zero-alloc GPU stage execution: Engram, mHC, SWA+Compressor+Indexer+SparseAttn, MoE, 2-branch tree isolation, GPU taps, GPU argmax, and GPU rollback"
     )]
     fn forward_stage_cuda_internal(
         &self,
@@ -7940,6 +8245,7 @@ impl Dsv41CudaEngine {
         start_pos: usize,
         capture: &Dsv41CaptureOpts,
         fwd_mode: GpuForwardMode,
+        tree_branch: Option<usize>,
     ) -> Result<FastStageResult> {
         let cfg = &self.config;
         let stream = self.gpu.stream();
@@ -7968,6 +8274,19 @@ impl Dsv41CudaEngine {
             );
             ensure!(b.seq_len > 0, "seq_len must be positive");
             b.seq_len
+        };
+        let primary_len = if let Some(b) = tree_branch {
+            ensure!(
+                is_first && is_last,
+                "single-pass GPU 2-branch tree verification requires a single-node full stage"
+            );
+            ensure!(
+                seq_len >= 3 && b + 2 < seq_len,
+                "invalid tree_branch slot {b} for seq_len {seq_len} (need seq_len >= 3 and b + 2 < seq_len)"
+            );
+            seq_len - 1
+        } else {
+            seq_len
         };
 
         // Ensure persistent scratch arena & rollback buffers cover `seq_len` (0 allocs steady-state).
@@ -8062,7 +8381,17 @@ impl Dsv41CudaEngine {
             let toks =
                 input_ids.ok_or_else(|| anyhow::anyhow!("stage with Engram requires input_ids"))?;
             ensure!(toks.len() == seq_len);
-            let hashes = eh.hash_tokens(toks, start_pos, None)?;
+            let hashes = if let Some(b) = tree_branch {
+                let mut h_all = eh.hash_tokens(&toks[..primary_len], start_pos, None)?;
+                let h_alt = eh.hash_tokens(&[toks[primary_len]], start_pos + b + 1, None)?;
+                let _ = eh.hash_tokens(&toks[b + 1..primary_len], start_pos + b + 1, None)?;
+                for (dst, src) in h_all.iter_mut().zip(h_alt) {
+                    dst.extend_from_slice(&src);
+                }
+                h_all
+            } else {
+                eh.hash_tokens(toks, start_pos, None)?
+            };
             for lw in &self.layers {
                 if let Some(ref eng) = lw.engram
                     && let Dsv41EngramTable::Disk {
@@ -8079,17 +8408,43 @@ impl Dsv41CudaEngine {
             None
         };
 
-        kernels.launch_fill_pos_ids_u32(
-            stream,
-            state.scratch.pos_ids_gpu.device_ptr(stream).0,
-            start_pos,
-            seq_len,
-        )?;
+        if let Some(b) = tree_branch {
+            let mut pos_h = Vec::with_capacity(seq_len);
+            for t in 0..primary_len {
+                pos_h.push((start_pos + t) as u32);
+            }
+            pos_h.push((start_pos + b + 1) as u32);
+            stream.memcpy_htod(&pos_h, &mut state.scratch.pos_ids_gpu.slice_mut(0..seq_len))?;
+        } else {
+            kernels.launch_fill_pos_ids_u32(
+                stream,
+                state.scratch.pos_ids_gpu.device_ptr(stream).0,
+                start_pos,
+                seq_len,
+            )?;
+        }
+
+        let n_local = self.layers.len();
+        let mut alt_tree_rec = if let Some(b) = tree_branch {
+            let alt_tok = input_ids.expect("validated")[primary_len];
+            Some(AltTreeRec {
+                branch_slot: b,
+                branch_pos: start_pos + b + 1,
+                alt_tok,
+                alt_idx: primary_len,
+                kv_nvfp4: self.options.kv_nvfp4,
+                layers: (0..n_local).map(|_| None).collect(),
+                alt_cand_all_valid: true,
+                alt_cand_num_blocks: 0,
+                alt_cand_mask_gpu: stream.alloc_zeros::<u8>(64)?,
+            })
+        } else {
+            None
+        };
 
         // Rollback snapshot recording (100% GPU-to-GPU for SWA & final_norm!).
-        let n_local = self.layers.len();
         let mut win_undo_slots: Vec<Vec<usize>> = if capture.record_rollback_snapshot {
-            vec![Vec::with_capacity(seq_len); n_local]
+            vec![Vec::with_capacity(primary_len); n_local]
         } else {
             Vec::new()
         };
@@ -8098,7 +8453,7 @@ impl Dsv41CudaEngine {
                 .map(|li| {
                     let ls = &state.layers[li];
                     if ls.is_kv_source && ls.compress_ratio > 1 {
-                        let mut v = Vec::with_capacity(seq_len + 1);
+                        let mut v = Vec::with_capacity(primary_len + 1);
                         v.push((ls.comp_kv_state.clone(), ls.comp_score_state.clone()));
                         v
                     } else {
@@ -8140,8 +8495,8 @@ impl Dsv41CudaEngine {
         let mut li = 0usize;
         while li < n_local {
             // Fast path: fuse contiguous steady-state follower layers (`start_pos >= win`, no
-            // Engram / KV-source / Index-source / host taps) into ONE multi-layer CUDA Graph!
-            if use_cuda_graph && start_pos >= win {
+            // Engram / KV-source / Index-source / host taps / tree branch) into ONE multi-layer CUDA Graph!
+            if use_cuda_graph && start_pos >= win && tree_branch.is_none() {
                 let can_fuse = |j: usize, kv_src_opt: Option<usize>| -> bool {
                     let lw_j = &self.layers[j];
                     let lid_j = lw_j.layer_id;
@@ -8470,35 +8825,68 @@ impl Dsv41CudaEngine {
             }
 
             // 3b. Dynamic Attention Core (SWA ring write + Compressor + Indexer + Sparse Attn).
-            self.run_layer_attn_core_gpu(
-                &kernels,
-                &lw.attn,
-                layer_id,
-                li,
-                ratio,
-                is_kv_src,
-                is_idx_src,
-                active_kv_source_local,
-                cos_ptr,
-                sin_ptr,
-                seq_len,
-                start_pos,
-                &mut state.layers,
-                &mut state.scratch,
-                &mut active_comp_len_max,
-                &mut cand_all_valid,
-                &mut cand_num_blocks,
-                if capture.record_rollback_snapshot {
-                    Some((&mut win_undo_slots[li], &mut state.win_undo_gpu[li]))
-                } else {
-                    None
-                },
-                if capture.record_rollback_snapshot && is_kv_src && ratio > 1 {
-                    Some(&mut comp_states[li])
-                } else {
-                    None
-                },
-            )?;
+            if let Some(ref mut alt_rec) = alt_tree_rec {
+                self.run_layer_attn_core_tree_gpu(
+                    &kernels,
+                    &lw.attn,
+                    layer_id,
+                    li,
+                    ratio,
+                    is_kv_src,
+                    is_idx_src,
+                    active_kv_source_local,
+                    cos_ptr,
+                    sin_ptr,
+                    seq_len,
+                    start_pos,
+                    &mut state.layers,
+                    &mut state.scratch,
+                    &mut active_comp_len_max,
+                    &mut cand_all_valid,
+                    &mut cand_num_blocks,
+                    if capture.record_rollback_snapshot {
+                        Some((&mut win_undo_slots[li], &mut state.win_undo_gpu[li]))
+                    } else {
+                        None
+                    },
+                    if capture.record_rollback_snapshot && is_kv_src && ratio > 1 {
+                        Some(&mut comp_states[li])
+                    } else {
+                        None
+                    },
+                    alt_rec,
+                )?;
+            } else {
+                self.run_layer_attn_core_gpu(
+                    &kernels,
+                    &lw.attn,
+                    layer_id,
+                    li,
+                    ratio,
+                    is_kv_src,
+                    is_idx_src,
+                    active_kv_source_local,
+                    cos_ptr,
+                    sin_ptr,
+                    seq_len,
+                    start_pos,
+                    &mut state.layers,
+                    &mut state.scratch,
+                    &mut active_comp_len_max,
+                    &mut cand_all_valid,
+                    &mut cand_num_blocks,
+                    if capture.record_rollback_snapshot {
+                        Some((&mut win_undo_slots[li], &mut state.win_undo_gpu[li]))
+                    } else {
+                        None
+                    },
+                    if capture.record_rollback_snapshot && is_kv_src && ratio > 1 {
+                        Some(&mut comp_states[li])
+                    } else {
+                        None
+                    },
+                )?;
+            }
 
             if capture.capture_dfly2_target_layers.contains(&layer_id) {
                 let k_slots = if ratio > 0 && active_comp_len_max > 0 {
@@ -8775,7 +9163,32 @@ impl Dsv41CudaEngine {
             }
         };
 
-        state.seq_len = start_pos + seq_len;
+        if tree_branch.is_some() && is_last {
+            // `enqueue_final_head_gpu` copied row `seq_len - 1` (`alt_idx`) to `last_final_norm_gpu`;
+            // restore `last_final_norm_gpu` to the end of the primary chain (`primary_len - 1`).
+            let src_fn = if capture.record_rollback_snapshot {
+                &state.scratch.final_norm_history_gpu
+            } else {
+                &state.scratch.x_in_gpu
+            };
+            stream.memcpy_dtod(
+                &src_fn.slice((primary_len - 1) * d..primary_len * d),
+                &mut state.last_final_norm_gpu.slice_mut(0..d),
+            )?;
+        }
+
+        state.seq_len = start_pos + primary_len;
+        let alt_branch_snap = alt_tree_rec.map(|rec| GpuAltBranchSnapshot {
+            branch_pos: rec.branch_pos,
+            alt_tok: rec.alt_tok,
+            alt_idx: rec.alt_idx,
+            kv_nvfp4: rec.kv_nvfp4,
+            layers: rec
+                .layers
+                .into_iter()
+                .map(|o| o.expect("all local layers recorded alt state"))
+                .collect(),
+        });
         state.last_snapshot = if capture.record_rollback_snapshot {
             Some(GpuCacheSnapshot {
                 start_pos,
@@ -8788,6 +9201,7 @@ impl Dsv41CudaEngine {
                 final_norm_history,
                 has_gpu_final_norm: is_last,
                 dfly2_gpu_layers: capture.capture_dfly2_target_layers.clone(),
+                alt_branch: alt_branch_snap,
             })
         } else {
             None
@@ -10471,6 +10885,1175 @@ impl Dsv41CudaEngine {
 
         Ok(())
     }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "single-row sparse attention helper"
+    )]
+    fn run_single_row_sparse_attn_gpu(
+        &self,
+        kernels: &Dsv41CudaKernels,
+        attn: &GpuAttentionWeights,
+        ratio: usize,
+        active_kv_source_local: Option<usize>,
+        row_idx: usize,
+        valid_win: usize,
+        comp_len_row: usize,
+        layer_states: &[GpuLayerKvState],
+        scratch: &mut GpuScratchArena,
+    ) -> Result<()> {
+        let cfg = &self.config;
+        let stream = self.gpu.stream();
+        let nh = cfg.num_attention_heads;
+        let hd = cfg.head_dim;
+        let scale = 1.0 / (hd as f32).sqrt();
+        let kv_nvfp4 = self.options.kv_nvfp4;
+
+        let q_ptr =
+            scratch.scratch_q.device_ptr(stream).0 + (row_idx * nh * hd * size_of::<u16>()) as u64;
+        let o_ptr =
+            scratch.scratch_o.device_ptr(stream).0 + (row_idx * nh * hd * size_of::<u16>()) as u64;
+
+        if ratio == 0 {
+            scratch.ensure_topk_idxs(stream, valid_win.max(1))?;
+            kernels.launch_fill_dense_kv_idxs(
+                stream,
+                scratch.scratch_topk_idxs.device_ptr(stream).0,
+                1,
+                valid_win.max(1),
+                valid_win,
+                false,
+            )?;
+            kernels.launch_sparse_kv_attn_sink(
+                stream,
+                q_ptr,
+                scratch.scratch_win_step.device_ptr(stream).0,
+                scratch.scratch_topk_idxs.device_ptr(stream).0,
+                attn.attn_sink.device_ptr(stream).0,
+                o_ptr,
+                1,
+                nh,
+                hd,
+                valid_win,
+                valid_win.max(1),
+                scale,
+            )?;
+            return Ok(());
+        }
+
+        let kv_src_local = active_kv_source_local.expect("kv source active");
+        let n_comp_slots = if comp_len_row > 0 { cfg.index_topk } else { 0 };
+        let kv_len_t = valid_win + n_comp_slots;
+        let topk_ptr = scratch.active_topk_gpu.device_ptr(stream).0
+            + (row_idx * cfg.index_topk * size_of::<i32>()) as u64;
+        scratch.ensure_topk_idxs(stream, kv_len_t.max(1))?;
+        kernels.launch_build_swa_plus_topk_idxs_i32(
+            stream,
+            topk_ptr,
+            scratch.scratch_topk_idxs.device_ptr(stream).0,
+            1,
+            valid_win.saturating_sub(1),
+            valid_win.max(1),
+            valid_win,
+            n_comp_slots,
+            comp_len_row,
+        )?;
+        if kv_nvfp4 {
+            scratch.ensure_kv_cat_nvfp4(stream, kv_len_t.max(1), hd)?;
+            kernels.launch_quant_pack_nvfp4_b16_bf16(
+                stream,
+                scratch.scratch_win_step.device_ptr(stream).0,
+                scratch.scratch_kv_cat_q.device_ptr(stream).0,
+                scratch.scratch_kv_cat_s.device_ptr(stream).0,
+                valid_win,
+                hd,
+            )?;
+            if n_comp_slots > 0 {
+                kernels.launch_gather_rows_i32_nvfp4(
+                    stream,
+                    layer_states[kv_src_local]
+                        .compress_kv_q_gpu
+                        .device_ptr(stream)
+                        .0,
+                    layer_states[kv_src_local]
+                        .compress_kv_s_gpu
+                        .device_ptr(stream)
+                        .0,
+                    topk_ptr,
+                    scratch.scratch_kv_cat_q.device_ptr(stream).0,
+                    scratch.scratch_kv_cat_s.device_ptr(stream).0,
+                    n_comp_slots,
+                    hd,
+                    valid_win,
+                    comp_len_row,
+                )?;
+            }
+            kernels.launch_sparse_kv_attn_sink_nvfp4(
+                stream,
+                q_ptr,
+                scratch.scratch_kv_cat_q.device_ptr(stream).0,
+                scratch.scratch_kv_cat_s.device_ptr(stream).0,
+                scratch.scratch_topk_idxs.device_ptr(stream).0,
+                attn.attn_sink.device_ptr(stream).0,
+                o_ptr,
+                1,
+                nh,
+                hd,
+                kv_len_t,
+                kv_len_t.max(1),
+                scale,
+            )?;
+        } else {
+            scratch.ensure_kv_cat(stream, kv_len_t.max(1) * hd)?;
+            stream.memcpy_dtod(
+                &scratch.scratch_win_step.slice(0..valid_win * hd),
+                &mut scratch.scratch_kv_cat.slice_mut(0..valid_win * hd),
+            )?;
+            if n_comp_slots > 0 {
+                kernels.launch_gather_rows_i32_bf16(
+                    stream,
+                    layer_states[kv_src_local]
+                        .compress_kv_gpu
+                        .device_ptr(stream)
+                        .0,
+                    topk_ptr,
+                    scratch.scratch_kv_cat.device_ptr(stream).0,
+                    n_comp_slots,
+                    hd,
+                    valid_win,
+                    comp_len_row,
+                )?;
+            }
+            kernels.launch_sparse_kv_attn_sink(
+                stream,
+                q_ptr,
+                scratch.scratch_kv_cat.device_ptr(stream).0,
+                scratch.scratch_topk_idxs.device_ptr(stream).0,
+                attn.attn_sink.device_ptr(stream).0,
+                o_ptr,
+                1,
+                nh,
+                hd,
+                kv_len_t,
+                kv_len_t.max(1),
+                scale,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Single-pass 2-branch tree Attention Core with 100% strict sibling isolation across SWA,
+    /// Compressor (`r=1`/`r=2`), Indexer, and Candidate Blocks (ZERO cross-branch attention bleed!).
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "exact single-pass 2-branch tree isolation across SWA, r=1/r=2 Compressor, Indexer, Candidate Blocks, and NVFP4/BF16 Sparse Attn"
+    )]
+    fn run_layer_attn_core_tree_gpu(
+        &self,
+        kernels: &Dsv41CudaKernels,
+        attn: &GpuAttentionWeights,
+        layer_id: usize,
+        li: usize,
+        ratio: usize,
+        is_kv_src: bool,
+        is_idx_src: bool,
+        active_kv_source_local: Option<usize>,
+        cos_ptr: u64,
+        sin_ptr: u64,
+        seq_len: usize,
+        start_pos: usize,
+        layer_states: &mut [GpuLayerKvState],
+        scratch: &mut GpuScratchArena,
+        active_comp_len_max: &mut usize,
+        cand_all_valid: &mut bool,
+        cand_num_blocks: &mut usize,
+        mut win_undo: Option<(&mut Vec<usize>, &mut CudaSlice<u16>)>,
+        mut comp_undo: Option<&mut Vec<(Vec<f32>, Vec<f32>)>>,
+        alt_rec: &mut AltTreeRec,
+    ) -> Result<()> {
+        let cfg = &self.config;
+        let stream = self.gpu.stream();
+        let hd = cfg.head_dim;
+        let rope_dim = cfg.qk_rope_head_dim;
+        let win = cfg.sliding_window;
+        let kv_nvfp4 = self.options.kv_nvfp4;
+        let primary_len = seq_len - 1;
+        let alt_idx = alt_rec.alt_idx;
+        let b = alt_rec.branch_slot;
+        let pos_alt = alt_rec.branch_pos;
+
+        let is_cand_src = cfg.candidate_source_layer_id == Some(layer_id);
+        let uses_cands = cfg
+            .candidate_source_layer_id
+            .is_some_and(|src| src < layer_id);
+
+        // 1. Save `alt`'s SWA KV row and snapshot pre-batch SWA ring; write ONLY primary chain
+        //    `0..primary_len` into persistent `window_kv_gpu` (+ rollback undo).
+        let mut alt_wkv_gpu = stream.alloc_zeros::<u16>(hd)?;
+        stream.memcpy_dtod(
+            &scratch
+                .wkv_normed_gpu
+                .slice(alt_idx * hd..(alt_idx + 1) * hd),
+            &mut alt_wkv_gpu.slice_mut(0..hd),
+        )?;
+        stream.memcpy_dtod(
+            &layer_states[li].window_kv_gpu.slice(0..win * hd),
+            &mut scratch.scratch_win_step.slice_mut(0..win * hd),
+        )?;
+        for t in 0..primary_len {
+            let pos = start_pos + t;
+            let slot = pos % win;
+            if let Some((ref mut undo_slots, ref mut undo_gpu)) = win_undo {
+                stream.memcpy_dtod(
+                    &layer_states[li]
+                        .window_kv_gpu
+                        .slice(slot * hd..(slot + 1) * hd),
+                    &mut undo_gpu.slice_mut(t * hd..(t + 1) * hd),
+                )?;
+                undo_slots.push(slot);
+            }
+            stream.memcpy_dtod(
+                &scratch.wkv_normed_gpu.slice(t * hd..(t + 1) * hd),
+                &mut layer_states[li]
+                    .window_kv_gpu
+                    .slice_mut(slot * hd..(slot + 1) * hd),
+            )?;
+        }
+
+        let mut alt_emits_comp = false;
+        let mut alt_comp_idx = 0usize;
+        let mut alt_comp_pos = 0usize;
+        let mut alt_latent_row = 0usize;
+        let mut alt_comp_state: Option<(Vec<f32>, Vec<f32>)> = None;
+        let mut alt_index_k_gpu: Option<CudaSlice<u16>> = None;
+        let mut alt_comp_kv_bf16: Option<CudaSlice<u16>> = None;
+        let mut alt_comp_kv_q: Option<CudaSlice<u8>> = None;
+        let mut alt_comp_kv_s: Option<CudaSlice<u8>> = None;
+
+        // 2. Compressor + Indexer (when compress_ratio > 0).
+        if ratio > 0 {
+            let mut n_new_primary = 0usize;
+            let mut new_comp_pos_ids: Vec<u32> = Vec::new();
+
+            if is_kv_src {
+                let comp = attn.compressor.as_ref().ok_or_else(|| {
+                    anyhow::anyhow!("kv source layer {layer_id} missing compressor")
+                })?;
+                if ratio == 1 {
+                    kernels.launch_linear(
+                        stream,
+                        &comp.wkv,
+                        scratch.x_in_gpu.device_ptr(stream).0,
+                        scratch.comp_raw.device_ptr(stream).0,
+                        seq_len,
+                    )?;
+                    kernels.launch_rmsnorm(
+                        stream,
+                        scratch.comp_raw.device_ptr(stream).0,
+                        comp.norm_bf16.device_ptr(stream).0,
+                        scratch.comp_normed.device_ptr(stream).0,
+                        cfg.rms_norm_eps,
+                        hd,
+                        seq_len,
+                    )?;
+                    for t in 0..primary_len {
+                        new_comp_pos_ids.push((start_pos + t) as u32);
+                    }
+                    n_new_primary = primary_len;
+                    alt_emits_comp = true;
+                    alt_comp_idx = pos_alt;
+                    alt_comp_pos = pos_alt;
+                    alt_latent_row = alt_idx;
+                } else {
+                    let wgate = comp
+                        .wgate
+                        .as_ref()
+                        .ok_or_else(|| anyhow::anyhow!("r>1 compressor missing wgate"))?;
+                    kernels.launch_linear(
+                        stream,
+                        &comp.wkv,
+                        scratch.x_in_gpu.device_ptr(stream).0,
+                        scratch.comp_raw.device_ptr(stream).0,
+                        seq_len,
+                    )?;
+                    kernels.launch_linear(
+                        stream,
+                        wgate,
+                        scratch.x_in_gpu.device_ptr(stream).0,
+                        scratch.comp_sc_all.device_ptr(stream).0,
+                        seq_len,
+                    )?;
+                    let kv_h = bf16_bits_slice_to_f32(
+                        &stream.clone_dtoh(&scratch.comp_raw.slice(0..seq_len * hd))?,
+                    );
+                    let sc_h = bf16_bits_slice_to_f32(
+                        &stream.clone_dtoh(&scratch.comp_sc_all.slice(0..seq_len * hd))?,
+                    );
+                    let mut pooled_bf16: Vec<u16> = Vec::new();
+                    let mut pooled = vec![0.0f32; hd];
+                    let mut normed = vec![0.0f32; hd];
+                    let mut state_after_b: Option<(Vec<f32>, Vec<f32>)> = None;
+                    let ls = &mut layer_states[li];
+                    for t in 0..primary_len {
+                        let pos = start_pos + t;
+                        let c_slot = pos % ratio;
+                        ls.comp_kv_state[c_slot * hd..(c_slot + 1) * hd]
+                            .copy_from_slice(&kv_h[t * hd..(t + 1) * hd]);
+                        ls.comp_score_state[c_slot * hd..(c_slot + 1) * hd]
+                            .copy_from_slice(&sc_h[t * hd..(t + 1) * hd]);
+                        if (pos + 1).is_multiple_of(ratio) {
+                            for j in 0..hd {
+                                let mut m = f32::NEG_INFINITY;
+                                for s in 0..ratio {
+                                    m = m.max(ls.comp_score_state[s * hd + j]);
+                                }
+                                let mut sum = 0.0f32;
+                                let mut val = 0.0f32;
+                                for s in 0..ratio {
+                                    let e = (ls.comp_score_state[s * hd + j] - m).exp();
+                                    sum += e;
+                                    val += e * ls.comp_kv_state[s * hd + j];
+                                }
+                                pooled[j] = val / sum;
+                            }
+                            rms_norm_f32(&pooled, &comp.norm_f32, cfg.rms_norm_eps, &mut normed);
+                            for &v in &normed {
+                                pooled_bf16.push(bf16::from_f32(v).to_bits());
+                            }
+                            new_comp_pos_ids.push((pos + 1 - ratio) as u32);
+                        }
+                        if t == b {
+                            state_after_b =
+                                Some((ls.comp_kv_state.clone(), ls.comp_score_state.clone()));
+                        }
+                        if let Some(ref mut cundo) = comp_undo {
+                            cundo.push((ls.comp_kv_state.clone(), ls.comp_score_state.clone()));
+                        }
+                    }
+                    n_new_primary = new_comp_pos_ids.len();
+
+                    // Compute `alt`'s exact isolated r>1 compressor state branching from `t == b`.
+                    let (mut alt_kv_st, mut alt_sc_st) =
+                        state_after_b.expect("b < primary_len always visits t == b");
+                    let c_slot_alt = pos_alt % ratio;
+                    alt_kv_st[c_slot_alt * hd..(c_slot_alt + 1) * hd]
+                        .copy_from_slice(&kv_h[alt_idx * hd..(alt_idx + 1) * hd]);
+                    alt_sc_st[c_slot_alt * hd..(c_slot_alt + 1) * hd]
+                        .copy_from_slice(&sc_h[alt_idx * hd..(alt_idx + 1) * hd]);
+                    if (pos_alt + 1).is_multiple_of(ratio) {
+                        for j in 0..hd {
+                            let mut m = f32::NEG_INFINITY;
+                            for s in 0..ratio {
+                                m = m.max(alt_sc_st[s * hd + j]);
+                            }
+                            let mut sum = 0.0f32;
+                            let mut val = 0.0f32;
+                            for s in 0..ratio {
+                                let e = (alt_sc_st[s * hd + j] - m).exp();
+                                sum += e;
+                                val += e * alt_kv_st[s * hd + j];
+                            }
+                            pooled[j] = val / sum;
+                        }
+                        rms_norm_f32(&pooled, &comp.norm_f32, cfg.rms_norm_eps, &mut normed);
+                        for &v in &normed {
+                            pooled_bf16.push(bf16::from_f32(v).to_bits());
+                        }
+                        alt_emits_comp = true;
+                        alt_comp_idx = (pos_alt + 1) / ratio - 1;
+                        alt_comp_pos = pos_alt + 1 - ratio;
+                        alt_latent_row = n_new_primary;
+                    }
+                    alt_comp_state = Some((alt_kv_st, alt_sc_st));
+
+                    let total_pooled_rows = n_new_primary + usize::from(alt_emits_comp);
+                    if total_pooled_rows > 0 {
+                        stream.memcpy_htod(
+                            &pooled_bf16,
+                            &mut scratch.comp_normed.slice_mut(0..total_pooled_rows * hd),
+                        )?;
+                    }
+                }
+            }
+
+            let kv_src_local = active_kv_source_local.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "layer {layer_id} has compress_ratio={ratio} without active KV source in stage"
+                )
+            })?;
+
+            // Prepare `cpos_gpu`: `[0..n_new_primary]` for primary, `[n_new_primary]` for `alt`.
+            let (cpos_primary_ptr, cpos_alt_ptr) = if is_kv_src && ratio == 1 {
+                let p = scratch.pos_ids_gpu.device_ptr(stream).0;
+                (p, p + (alt_idx * size_of::<u32>()) as u64)
+            } else {
+                let mut cpos_all = new_comp_pos_ids.clone();
+                if alt_emits_comp {
+                    cpos_all.push(alt_comp_pos as u32);
+                }
+                if !cpos_all.is_empty() {
+                    stream.memcpy_htod(
+                        &cpos_all,
+                        &mut scratch.cpos_gpu.slice_mut(0..cpos_all.len()),
+                    )?;
+                }
+                let p = scratch.cpos_gpu.device_ptr(stream).0;
+                (p, p + (n_new_primary * size_of::<u32>()) as u64)
+            };
+
+            // Indexer runs BEFORE RoPE mutates `scratch.comp_normed`.
+            if is_idx_src {
+                let indexer = attn.indexer.as_ref().ok_or_else(|| {
+                    anyhow::anyhow!("index source layer {layer_id} missing indexer")
+                })?;
+                let idx_hd = cfg.index_head_dim;
+                let idx_nh = cfg.index_n_heads;
+
+                if indexer.owns_k {
+                    let wk = indexer.wk.as_ref().expect("indexer owns wk");
+                    let kn = indexer.k_norm_bf16.as_ref().expect("indexer owns k_norm");
+                    if n_new_primary > 0 {
+                        kernels.launch_linear(
+                            stream,
+                            wk,
+                            scratch.comp_normed.device_ptr(stream).0,
+                            scratch.idx_k_raw.device_ptr(stream).0,
+                            n_new_primary,
+                        )?;
+                        kernels.launch_rmsnorm(
+                            stream,
+                            scratch.idx_k_raw.device_ptr(stream).0,
+                            kn.device_ptr(stream).0,
+                            scratch.idx_k_normed.device_ptr(stream).0,
+                            cfg.rms_norm_eps,
+                            idx_hd,
+                            n_new_primary,
+                        )?;
+                        kernels.launch_rope_partial(
+                            stream,
+                            scratch.idx_k_normed.device_ptr(stream).0,
+                            cos_ptr,
+                            sin_ptr,
+                            cpos_primary_ptr,
+                            n_new_primary,
+                            1,
+                            idx_hd,
+                            rope_dim,
+                            false,
+                        )?;
+                        let old_len = layer_states[kv_src_local].index_k_len;
+                        layer_states[kv_src_local]
+                            .ensure_index_k_cap(stream, old_len + n_new_primary)?;
+                        stream.memcpy_dtod(
+                            &scratch.idx_k_normed.slice(0..n_new_primary * idx_hd),
+                            &mut layer_states[kv_src_local]
+                                .index_k_gpu
+                                .slice_mut(old_len * idx_hd..(old_len + n_new_primary) * idx_hd),
+                        )?;
+                        layer_states[kv_src_local].index_k_len = old_len + n_new_primary;
+                    }
+                    if alt_emits_comp {
+                        let alt_comp_in_ptr = scratch.comp_normed.device_ptr(stream).0
+                            + (alt_latent_row * hd * size_of::<u16>()) as u64;
+                        kernels.launch_linear(
+                            stream,
+                            wk,
+                            alt_comp_in_ptr,
+                            scratch.idx_k_raw.device_ptr(stream).0,
+                            1,
+                        )?;
+                        kernels.launch_rmsnorm(
+                            stream,
+                            scratch.idx_k_raw.device_ptr(stream).0,
+                            kn.device_ptr(stream).0,
+                            scratch.idx_k_normed.device_ptr(stream).0,
+                            cfg.rms_norm_eps,
+                            idx_hd,
+                            1,
+                        )?;
+                        kernels.launch_rope_partial(
+                            stream,
+                            scratch.idx_k_normed.device_ptr(stream).0,
+                            cos_ptr,
+                            sin_ptr,
+                            cpos_alt_ptr,
+                            1,
+                            1,
+                            idx_hd,
+                            rope_dim,
+                            false,
+                        )?;
+                        let mut ik_buf = stream.alloc_zeros::<u16>(idx_hd)?;
+                        stream.memcpy_dtod(
+                            &scratch.idx_k_normed.slice(0..idx_hd),
+                            &mut ik_buf.slice_mut(0..idx_hd),
+                        )?;
+                        alt_index_k_gpu = Some(ik_buf);
+                    }
+                }
+
+                let comp_len_max = layer_states[kv_src_local].index_k_len;
+                *active_comp_len_max = comp_len_max;
+                if comp_len_max == 0 {
+                    kernels.launch_fill_i32(
+                        stream,
+                        scratch.active_topk_gpu.device_ptr(stream).0,
+                        seq_len * cfg.index_topk,
+                        -1,
+                    )?;
+                    if is_cand_src {
+                        *cand_all_valid = true;
+                        *cand_num_blocks = 0;
+                        alt_rec.alt_cand_all_valid = true;
+                        alt_rec.alt_cand_num_blocks = 0;
+                    }
+                } else {
+                    ensure!(
+                        cfg.index_topk <= 512,
+                        "GPU laminar_topk_f32_i32 requires index_topk <= 512 (got {})",
+                        cfg.index_topk
+                    );
+                    kernels.launch_linear(
+                        stream,
+                        &indexer.wq_b,
+                        scratch.scratch_qr.device_ptr(stream).0,
+                        scratch.idx_q.device_ptr(stream).0,
+                        seq_len,
+                    )?;
+                    kernels.launch_rope_partial(
+                        stream,
+                        scratch.idx_q.device_ptr(stream).0,
+                        cos_ptr,
+                        sin_ptr,
+                        scratch.pos_ids_gpu.device_ptr(stream).0,
+                        seq_len,
+                        idx_nh,
+                        idx_hd,
+                        rope_dim,
+                        false,
+                    )?;
+                    kernels.launch_linear(
+                        stream,
+                        &indexer.weights_proj,
+                        scratch.x_in_gpu.device_ptr(stream).0,
+                        scratch.idx_w_bf16.device_ptr(stream).0,
+                        seq_len,
+                    )?;
+                    let iw_scale = 1.0 / ((idx_hd as f32).sqrt() * (idx_nh as f32).sqrt());
+                    kernels.launch_bf16_to_f32_scale(
+                        stream,
+                        scratch.idx_w_bf16.device_ptr(stream).0,
+                        scratch.idx_w_f32.device_ptr(stream).0,
+                        seq_len * idx_nh,
+                        iw_scale,
+                    )?;
+
+                    // 2a. Primary chain (`0..primary_len`) indexer scoring + candidate mask + top-K.
+                    scratch.ensure_scores(stream, primary_len * comp_len_max)?;
+                    kernels.launch_indexer_score(
+                        stream,
+                        scratch.idx_q.device_ptr(stream).0,
+                        layer_states[kv_src_local].index_k_gpu.device_ptr(stream).0,
+                        scratch.idx_w_f32.device_ptr(stream).0,
+                        scratch.scratch_scores.device_ptr(stream).0,
+                        primary_len,
+                        idx_nh,
+                        idx_hd,
+                        comp_len_max,
+                    )?;
+                    if primary_len > 1 {
+                        kernels.launch_indexer_causal_mask_f32(
+                            stream,
+                            scratch.scratch_scores.device_ptr(stream).0,
+                            primary_len,
+                            comp_len_max,
+                            start_pos,
+                            ratio,
+                        )?;
+                    }
+
+                    let cand_bs = cfg.candidate_block_size;
+                    let cand_topk = cfg.candidate_topk_blocks;
+                    if is_cand_src {
+                        if cand_bs == 0 || cand_topk == 0 {
+                            *cand_all_valid = false;
+                            *cand_num_blocks = 0;
+                        } else {
+                            let n_blocks = comp_len_max.div_ceil(cand_bs);
+                            if n_blocks <= cand_topk {
+                                *cand_all_valid = true;
+                                *cand_num_blocks = n_blocks;
+                            } else {
+                                scratch.ensure_cand_buffers(
+                                    stream,
+                                    primary_len * n_blocks,
+                                    primary_len * cand_topk,
+                                )?;
+                                kernels.launch_block_max_scores_f32(
+                                    stream,
+                                    scratch.scratch_scores.device_ptr(stream).0,
+                                    scratch.cand_block_scores_gpu.device_ptr(stream).0,
+                                    primary_len,
+                                    comp_len_max,
+                                    n_blocks,
+                                    cand_bs,
+                                    start_pos,
+                                    ratio,
+                                )?;
+                                if cand_topk <= 512 {
+                                    kernels.launch_topk_f32_i32(
+                                        stream,
+                                        scratch.cand_block_scores_gpu.device_ptr(stream).0,
+                                        scratch.cand_topk_blocks_gpu.device_ptr(stream).0,
+                                        primary_len,
+                                        n_blocks,
+                                        n_blocks,
+                                        cand_topk,
+                                        0,
+                                    )?;
+                                } else {
+                                    let bscores = stream.clone_dtoh(
+                                        &scratch
+                                            .cand_block_scores_gpu
+                                            .slice(0..primary_len * n_blocks),
+                                    )?;
+                                    let mut picked = vec![-1i32; primary_len * cand_topk];
+                                    for t in 0..primary_len {
+                                        let mut ranked: Vec<(usize, f32)> = bscores
+                                            [t * n_blocks..(t + 1) * n_blocks]
+                                            .iter()
+                                            .copied()
+                                            .enumerate()
+                                            .filter(|&(_, s)| s > f32::NEG_INFINITY)
+                                            .collect();
+                                        ranked.sort_by(|a, b| {
+                                            b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+                                        });
+                                        for (k, &(bk, _)) in
+                                            ranked.iter().take(cand_topk).enumerate()
+                                        {
+                                            picked[t * cand_topk + k] =
+                                                i32::try_from(bk).expect("block index fits i32");
+                                        }
+                                    }
+                                    stream.memcpy_htod(
+                                        &picked,
+                                        &mut scratch
+                                            .cand_topk_blocks_gpu
+                                            .slice_mut(0..primary_len * cand_topk),
+                                    )?;
+                                }
+                                stream.memset_zeros(
+                                    &mut scratch.cand_mask_gpu.slice_mut(0..primary_len * n_blocks),
+                                )?;
+                                kernels.launch_mark_selected_blocks_u8(
+                                    stream,
+                                    scratch.cand_topk_blocks_gpu.device_ptr(stream).0,
+                                    scratch.cand_mask_gpu.device_ptr(stream).0,
+                                    primary_len,
+                                    cand_topk,
+                                    n_blocks,
+                                )?;
+                                *cand_all_valid = false;
+                                *cand_num_blocks = n_blocks;
+                            }
+                        }
+                    } else if uses_cands && !*cand_all_valid {
+                        if *cand_num_blocks == 0 || cand_bs == 0 {
+                            kernels.launch_fill_i32(
+                                stream,
+                                scratch.active_topk_gpu.device_ptr(stream).0,
+                                primary_len * cfg.index_topk,
+                                -1,
+                            )?;
+                        } else {
+                            kernels.launch_apply_block_mask_f32(
+                                stream,
+                                scratch.scratch_scores.device_ptr(stream).0,
+                                scratch.cand_mask_gpu.device_ptr(stream).0,
+                                primary_len,
+                                comp_len_max,
+                                cand_bs,
+                                *cand_num_blocks,
+                            )?;
+                        }
+                    }
+
+                    if !(uses_cands && !*cand_all_valid && (*cand_num_blocks == 0 || cand_bs == 0))
+                    {
+                        kernels.launch_topk_f32_i32(
+                            stream,
+                            scratch.scratch_scores.device_ptr(stream).0,
+                            scratch.active_topk_gpu.device_ptr(stream).0,
+                            primary_len,
+                            comp_len_max,
+                            comp_len_max,
+                            cfg.index_topk,
+                            0,
+                        )?;
+                    }
+
+                    // 2b. Isolated `alt` row (`alt_idx`) indexer scoring + candidate mask + top-K.
+                    let comp_len_alt = (pos_alt + 1) / ratio;
+                    let topk_alt_ptr = scratch.active_topk_gpu.device_ptr(stream).0
+                        + (alt_idx * cfg.index_topk * size_of::<i32>()) as u64;
+                    if comp_len_alt == 0 {
+                        kernels.launch_fill_i32(stream, topk_alt_ptr, cfg.index_topk, -1)?;
+                        if is_cand_src {
+                            alt_rec.alt_cand_all_valid = true;
+                            alt_rec.alt_cand_num_blocks = 0;
+                        }
+                    } else {
+                        // Temporarily patch `index_k_gpu[alt_comp_idx]` with `alt`'s key if emitted.
+                        let (src_alt_emits, src_alt_cidx, src_alt_ik_ptr) = if li == kv_src_local {
+                            (
+                                alt_emits_comp,
+                                alt_comp_idx,
+                                alt_index_k_gpu.as_ref().map(|b| b.device_ptr(stream).0),
+                            )
+                        } else if let Some(ref kv_alt) = alt_rec.layers[kv_src_local] {
+                            (
+                                kv_alt.alt_emits_comp,
+                                kv_alt.alt_comp_idx,
+                                kv_alt
+                                    .alt_index_k_gpu
+                                    .as_ref()
+                                    .map(|b| b.device_ptr(stream).0),
+                            )
+                        } else {
+                            (false, 0, None)
+                        };
+                        let saved_ik = if src_alt_emits && let Some(ik_ptr) = src_alt_ik_ptr {
+                            let mut tmp = stream.alloc_zeros::<u16>(idx_hd)?;
+                            stream.memcpy_dtod(
+                                &layer_states[kv_src_local]
+                                    .index_k_gpu
+                                    .slice(src_alt_cidx * idx_hd..(src_alt_cidx + 1) * idx_hd),
+                                &mut tmp.slice_mut(0..idx_hd),
+                            )?;
+                            launch_memcpy_dtod_bytes(
+                                stream,
+                                layer_states[kv_src_local].index_k_gpu.device_ptr(stream).0
+                                    + (src_alt_cidx * idx_hd * size_of::<u16>()) as u64,
+                                ik_ptr,
+                                idx_hd * size_of::<u16>(),
+                            )?;
+                            Some((src_alt_cidx, tmp))
+                        } else {
+                            None
+                        };
+
+                        scratch.ensure_scores(stream, comp_len_alt)?;
+                        let idx_q_alt_ptr = scratch.idx_q.device_ptr(stream).0
+                            + (alt_idx * idx_nh * idx_hd * size_of::<u16>()) as u64;
+                        let idx_w_alt_ptr = scratch.idx_w_f32.device_ptr(stream).0
+                            + (alt_idx * idx_nh * size_of::<f32>()) as u64;
+                        kernels.launch_indexer_score(
+                            stream,
+                            idx_q_alt_ptr,
+                            layer_states[kv_src_local].index_k_gpu.device_ptr(stream).0,
+                            idx_w_alt_ptr,
+                            scratch.scratch_scores.device_ptr(stream).0,
+                            1,
+                            idx_nh,
+                            idx_hd,
+                            comp_len_alt,
+                        )?;
+
+                        if is_cand_src {
+                            if cand_bs == 0 || cand_topk == 0 {
+                                alt_rec.alt_cand_all_valid = false;
+                                alt_rec.alt_cand_num_blocks = 0;
+                            } else {
+                                let n_blocks_alt = comp_len_alt.div_ceil(cand_bs);
+                                if n_blocks_alt <= cand_topk {
+                                    alt_rec.alt_cand_all_valid = true;
+                                    alt_rec.alt_cand_num_blocks = n_blocks_alt;
+                                } else {
+                                    scratch.ensure_cand_buffers(stream, n_blocks_alt, cand_topk)?;
+                                    if n_blocks_alt > alt_rec.alt_cand_mask_gpu.len() {
+                                        alt_rec.alt_cand_mask_gpu = stream
+                                            .alloc_zeros::<u8>(n_blocks_alt.next_power_of_two())?;
+                                    }
+                                    kernels.launch_block_max_scores_f32(
+                                        stream,
+                                        scratch.scratch_scores.device_ptr(stream).0,
+                                        scratch.cand_block_scores_gpu.device_ptr(stream).0,
+                                        1,
+                                        comp_len_alt,
+                                        n_blocks_alt,
+                                        cand_bs,
+                                        pos_alt,
+                                        ratio,
+                                    )?;
+                                    if cand_topk <= 512 {
+                                        kernels.launch_topk_f32_i32(
+                                            stream,
+                                            scratch.cand_block_scores_gpu.device_ptr(stream).0,
+                                            scratch.cand_topk_blocks_gpu.device_ptr(stream).0,
+                                            1,
+                                            n_blocks_alt,
+                                            n_blocks_alt,
+                                            cand_topk,
+                                            0,
+                                        )?;
+                                    } else {
+                                        let bscores = stream.clone_dtoh(
+                                            &scratch.cand_block_scores_gpu.slice(0..n_blocks_alt),
+                                        )?;
+                                        let mut ranked: Vec<(usize, f32)> = bscores
+                                            .iter()
+                                            .copied()
+                                            .enumerate()
+                                            .filter(|&(_, s)| s > f32::NEG_INFINITY)
+                                            .collect();
+                                        ranked.sort_by(|a, b| {
+                                            b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+                                        });
+                                        let mut picked = vec![-1i32; cand_topk];
+                                        for (k, &(bk, _)) in
+                                            ranked.iter().take(cand_topk).enumerate()
+                                        {
+                                            picked[k] =
+                                                i32::try_from(bk).expect("block index fits i32");
+                                        }
+                                        stream.memcpy_htod(
+                                            &picked,
+                                            &mut scratch
+                                                .cand_topk_blocks_gpu
+                                                .slice_mut(0..cand_topk),
+                                        )?;
+                                    }
+                                    stream.memset_zeros(
+                                        &mut alt_rec.alt_cand_mask_gpu.slice_mut(0..n_blocks_alt),
+                                    )?;
+                                    kernels.launch_mark_selected_blocks_u8(
+                                        stream,
+                                        scratch.cand_topk_blocks_gpu.device_ptr(stream).0,
+                                        alt_rec.alt_cand_mask_gpu.device_ptr(stream).0,
+                                        1,
+                                        cand_topk,
+                                        n_blocks_alt,
+                                    )?;
+                                    alt_rec.alt_cand_all_valid = false;
+                                    alt_rec.alt_cand_num_blocks = n_blocks_alt;
+                                }
+                            }
+                        } else if uses_cands && !alt_rec.alt_cand_all_valid {
+                            if alt_rec.alt_cand_num_blocks == 0 || cand_bs == 0 {
+                                kernels.launch_fill_i32(
+                                    stream,
+                                    topk_alt_ptr,
+                                    cfg.index_topk,
+                                    -1,
+                                )?;
+                            } else {
+                                kernels.launch_apply_block_mask_f32(
+                                    stream,
+                                    scratch.scratch_scores.device_ptr(stream).0,
+                                    alt_rec.alt_cand_mask_gpu.device_ptr(stream).0,
+                                    1,
+                                    comp_len_alt,
+                                    cand_bs,
+                                    alt_rec.alt_cand_num_blocks,
+                                )?;
+                            }
+                        }
+
+                        if !(uses_cands
+                            && !alt_rec.alt_cand_all_valid
+                            && (alt_rec.alt_cand_num_blocks == 0 || cand_bs == 0))
+                        {
+                            kernels.launch_topk_f32_i32(
+                                stream,
+                                scratch.scratch_scores.device_ptr(stream).0,
+                                topk_alt_ptr,
+                                1,
+                                comp_len_alt,
+                                comp_len_alt,
+                                cfg.index_topk,
+                                0,
+                            )?;
+                        }
+
+                        if let Some((cidx, tmp)) = saved_ik {
+                            stream.memcpy_dtod(
+                                &tmp.slice(0..idx_hd),
+                                &mut layer_states[kv_src_local]
+                                    .index_k_gpu
+                                    .slice_mut(cidx * idx_hd..(cidx + 1) * idx_hd),
+                            )?;
+                        }
+                    }
+                }
+            }
+
+            // 3. Append primary RoPE'd compressed latents and save `alt`'s RoPE'd latent.
+            if is_kv_src {
+                if n_new_primary > 0 {
+                    kernels.launch_rope_partial(
+                        stream,
+                        scratch.comp_normed.device_ptr(stream).0,
+                        cos_ptr,
+                        sin_ptr,
+                        cpos_primary_ptr,
+                        n_new_primary,
+                        1,
+                        hd,
+                        rope_dim,
+                        false,
+                    )?;
+                    let old_len = layer_states[kv_src_local].compress_len;
+                    layer_states[kv_src_local]
+                        .ensure_compress_cap(stream, old_len + n_new_primary)?;
+                    if kv_nvfp4 {
+                        let half_d = hd / 2;
+                        let n_blk = hd / 16;
+                        let dst_q = layer_states[kv_src_local]
+                            .compress_kv_q_gpu
+                            .device_ptr(stream)
+                            .0
+                            + (old_len * half_d) as u64;
+                        let dst_s = layer_states[kv_src_local]
+                            .compress_kv_s_gpu
+                            .device_ptr(stream)
+                            .0
+                            + (old_len * n_blk) as u64;
+                        kernels.launch_quant_pack_nvfp4_b16_bf16(
+                            stream,
+                            scratch.comp_normed.device_ptr(stream).0,
+                            dst_q,
+                            dst_s,
+                            n_new_primary,
+                            hd,
+                        )?;
+                    } else {
+                        stream.memcpy_dtod(
+                            &scratch.comp_normed.slice(0..n_new_primary * hd),
+                            &mut layer_states[kv_src_local]
+                                .compress_kv_gpu
+                                .slice_mut(old_len * hd..(old_len + n_new_primary) * hd),
+                        )?;
+                    }
+                    layer_states[kv_src_local].compress_len = old_len + n_new_primary;
+                }
+                if alt_emits_comp {
+                    let alt_row_ptr = scratch.comp_normed.device_ptr(stream).0
+                        + (alt_latent_row * hd * size_of::<u16>()) as u64;
+                    kernels.launch_rope_partial(
+                        stream,
+                        alt_row_ptr,
+                        cos_ptr,
+                        sin_ptr,
+                        cpos_alt_ptr,
+                        1,
+                        1,
+                        hd,
+                        rope_dim,
+                        false,
+                    )?;
+                    if kv_nvfp4 {
+                        let q_buf = stream.alloc_zeros::<u8>(hd / 2)?;
+                        let s_buf = stream.alloc_zeros::<u8>(hd / 16)?;
+                        kernels.launch_quant_pack_nvfp4_b16_bf16(
+                            stream,
+                            alt_row_ptr,
+                            q_buf.device_ptr(stream).0,
+                            s_buf.device_ptr(stream).0,
+                            1,
+                            hd,
+                        )?;
+                        alt_comp_kv_q = Some(q_buf);
+                        alt_comp_kv_s = Some(s_buf);
+                    } else {
+                        let mut kv_buf = stream.alloc_zeros::<u16>(hd)?;
+                        stream.memcpy_dtod(
+                            &scratch
+                                .comp_normed
+                                .slice(alt_latent_row * hd..(alt_latent_row + 1) * hd),
+                            &mut kv_buf.slice_mut(0..hd),
+                        )?;
+                        alt_comp_kv_bf16 = Some(kv_buf);
+                    }
+                }
+            }
+        }
+
+        alt_rec.layers[li] = Some(GpuAltBranchLayerState {
+            alt_wkv_gpu,
+            alt_emits_comp,
+            alt_comp_idx,
+            alt_comp_kv_bf16,
+            alt_comp_kv_q,
+            alt_comp_kv_s,
+            alt_index_k_gpu,
+            alt_comp_state,
+        });
+
+        // 4. Isolated single-row Sparse Shared-KV Attention replay:
+        //    primary `0..=b` -> `alt_idx` (zero bleed from `p_b..p_{K-1}`!) -> primary `b+1..primary_len`
+        //    (immediately overwrites `pos_alt % win` with `p_b`, zero bleed from `alt`!).
+        let primary_comp_len = if ratio > 0 {
+            let kv_src_local = active_kv_source_local.expect("kv source active");
+            layer_states[kv_src_local].compress_len
+        } else {
+            0
+        };
+        for t in 0..primary_len {
+            let pos = start_pos + t;
+            let slot = pos % win;
+            stream.memcpy_dtod(
+                &scratch.wkv_normed_gpu.slice(t * hd..(t + 1) * hd),
+                &mut scratch
+                    .scratch_win_step
+                    .slice_mut(slot * hd..(slot + 1) * hd),
+            )?;
+            let valid = (pos + 1).min(win);
+            self.run_single_row_sparse_attn_gpu(
+                kernels,
+                attn,
+                ratio,
+                active_kv_source_local,
+                t,
+                valid,
+                primary_comp_len,
+                layer_states,
+                scratch,
+            )?;
+
+            if t == b {
+                let slot_alt = pos_alt % win;
+                let valid_alt = (pos_alt + 1).min(win);
+                stream.memcpy_dtod(
+                    &scratch
+                        .wkv_normed_gpu
+                        .slice(alt_idx * hd..(alt_idx + 1) * hd),
+                    &mut scratch
+                        .scratch_win_step
+                        .slice_mut(slot_alt * hd..(slot_alt + 1) * hd),
+                )?;
+                let comp_len_alt = if ratio > 0 { (pos_alt + 1) / ratio } else { 0 };
+                let patched = if ratio > 0 {
+                    let kv_src_local = active_kv_source_local.expect("kv source active");
+                    if let Some(ref kv_alt) = alt_rec.layers[kv_src_local]
+                        && kv_alt.alt_emits_comp
+                    {
+                        let cidx = kv_alt.alt_comp_idx;
+                        if kv_nvfp4 {
+                            let half_d = hd / 2;
+                            let n_blk = hd / 16;
+                            let mut saved_q = stream.alloc_zeros::<u8>(half_d)?;
+                            let mut saved_s = stream.alloc_zeros::<u8>(n_blk)?;
+                            stream.memcpy_dtod(
+                                &layer_states[kv_src_local]
+                                    .compress_kv_q_gpu
+                                    .slice(cidx * half_d..(cidx + 1) * half_d),
+                                &mut saved_q.slice_mut(0..half_d),
+                            )?;
+                            stream.memcpy_dtod(
+                                &layer_states[kv_src_local]
+                                    .compress_kv_s_gpu
+                                    .slice(cidx * n_blk..(cidx + 1) * n_blk),
+                                &mut saved_s.slice_mut(0..n_blk),
+                            )?;
+                            if let (Some(aq), Some(as_)) =
+                                (&kv_alt.alt_comp_kv_q, &kv_alt.alt_comp_kv_s)
+                            {
+                                stream.memcpy_dtod(
+                                    &aq.slice(0..half_d),
+                                    &mut layer_states[kv_src_local]
+                                        .compress_kv_q_gpu
+                                        .slice_mut(cidx * half_d..(cidx + 1) * half_d),
+                                )?;
+                                stream.memcpy_dtod(
+                                    &as_.slice(0..n_blk),
+                                    &mut layer_states[kv_src_local]
+                                        .compress_kv_s_gpu
+                                        .slice_mut(cidx * n_blk..(cidx + 1) * n_blk),
+                                )?;
+                            }
+                            Some((kv_src_local, cidx, None, Some((saved_q, saved_s))))
+                        } else {
+                            let mut saved_bf16 = stream.alloc_zeros::<u16>(hd)?;
+                            stream.memcpy_dtod(
+                                &layer_states[kv_src_local]
+                                    .compress_kv_gpu
+                                    .slice(cidx * hd..(cidx + 1) * hd),
+                                &mut saved_bf16.slice_mut(0..hd),
+                            )?;
+                            if let Some(ref akv) = kv_alt.alt_comp_kv_bf16 {
+                                stream.memcpy_dtod(
+                                    &akv.slice(0..hd),
+                                    &mut layer_states[kv_src_local]
+                                        .compress_kv_gpu
+                                        .slice_mut(cidx * hd..(cidx + 1) * hd),
+                                )?;
+                            }
+                            Some((kv_src_local, cidx, Some(saved_bf16), None))
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                self.run_single_row_sparse_attn_gpu(
+                    kernels,
+                    attn,
+                    ratio,
+                    active_kv_source_local,
+                    alt_idx,
+                    valid_alt,
+                    comp_len_alt,
+                    layer_states,
+                    scratch,
+                )?;
+
+                if let Some((kv_src_local, cidx, saved_bf16, saved_nvfp4)) = patched {
+                    if let Some(sb) = saved_bf16 {
+                        stream.memcpy_dtod(
+                            &sb.slice(0..hd),
+                            &mut layer_states[kv_src_local]
+                                .compress_kv_gpu
+                                .slice_mut(cidx * hd..(cidx + 1) * hd),
+                        )?;
+                    }
+                    if let Some((sq, ss)) = saved_nvfp4 {
+                        let half_d = hd / 2;
+                        let n_blk = hd / 16;
+                        stream.memcpy_dtod(
+                            &sq.slice(0..half_d),
+                            &mut layer_states[kv_src_local]
+                                .compress_kv_q_gpu
+                                .slice_mut(cidx * half_d..(cidx + 1) * half_d),
+                        )?;
+                        stream.memcpy_dtod(
+                            &ss.slice(0..n_blk),
+                            &mut layer_states[kv_src_local]
+                                .compress_kv_s_gpu
+                                .slice_mut(cidx * n_blk..(cidx + 1) * n_blk),
+                        )?;
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+}
+
+struct AltTreeRec {
+    branch_slot: usize,
+    branch_pos: usize,
+    alt_tok: u32,
+    alt_idx: usize,
+    kv_nvfp4: bool,
+    layers: Vec<Option<GpuAltBranchLayerState>>,
+    alt_cand_all_valid: bool,
+    alt_cand_num_blocks: usize,
+    alt_cand_mask_gpu: CudaSlice<u8>,
 }
 
 // ---------------------------------------------------------------------------
@@ -10513,12 +12096,89 @@ impl GpuDsparkLayerWeights {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct DSparkGraphKey {
+    bsz: usize,
+    anchor_ptr: u64,
+    greedy: bool,
+    h_ptr: u64,
+    pre_mix_ptr: u64,
+}
+
+/// Per-`Dsv41CudaDSpark` CUDA Graph cache capturing all MTP layers + base LM head + greedy
+/// autoregressive Markov walk into a single `cuGraphLaunch`. Automatically invalidated on
+/// kernel hot-reload (`kernel_generation`) or `swa_rope` reallocation (`swa_rope_gen`).
+struct Dsv41DSparkGraphCache {
+    kernel_generation: u64,
+    swa_rope_gen: u64,
+    bound_kernels: Option<Arc<Dsv41CudaKernels>>,
+    graphs: GraphCache<DSparkGraphKey>,
+    nodes: HashMap<DSparkGraphKey, usize>,
+    stats: Dsv41CudaGraphStats,
+}
+
+impl Dsv41DSparkGraphCache {
+    fn new(kernel_generation: u64) -> Self {
+        Self {
+            kernel_generation,
+            swa_rope_gen: 0,
+            bound_kernels: None,
+            graphs: GraphCache::default(),
+            nodes: HashMap::new(),
+            stats: Dsv41CudaGraphStats::default(),
+        }
+    }
+
+    fn clear(&mut self, kernel_generation: u64, swa_rope_gen: u64) {
+        self.graphs.clear();
+        self.nodes.clear();
+        self.stats.num_graphs = 0;
+        self.stats.total_captured_nodes = 0;
+        self.stats.super_segment_graphs = 0;
+        self.kernel_generation = kernel_generation;
+        self.swa_rope_gen = swa_rope_gen;
+        self.bound_kernels = None;
+    }
+
+    fn sync_generations(
+        &mut self,
+        kernel_generation: u64,
+        swa_rope_gen: u64,
+        kernels: &Arc<Dsv41CudaKernels>,
+    ) {
+        if self.kernel_generation != kernel_generation || self.swa_rope_gen != swa_rope_gen {
+            self.clear(kernel_generation, swa_rope_gen);
+        }
+        if self.bound_kernels.is_none() {
+            self.bound_kernels = Some(Arc::clone(kernels));
+        }
+    }
+
+    fn record_capture(&mut self, n_nodes: usize) {
+        self.stats.num_graphs += 1;
+        self.stats.total_captured_nodes += n_nodes;
+        self.stats.super_segment_graphs += 1;
+        self.stats.graph_captures += 1;
+    }
+
+    fn record_launch(&mut self, n_nodes: usize) {
+        self.stats.graph_launches += 1;
+        self.stats.nodes_replayed += n_nodes;
+    }
+}
+
+impl Drop for Dsv41DSparkGraphCache {
+    fn drop(&mut self) {
+        self.clear(0, 0);
+    }
+}
+
 /// 100% GPU-resident DeepSeek-V4.1 built-in DSpark drafter (`mtp.0..2`, `block_size = 5`,
 /// 128-token SWA rings, 128-expert MXFP4/BF16 MoE, rank-256 Markov head, and confidence head).
 ///
 /// Shares target `embed` (GPU or HostMmap), `head`, `swa_rope`, and canonical `laminar_*` kernels
-/// with [`Dsv41CudaEngine`]; in greedy mode downloads ONLY `block_size` `u32` draft tokens +
-/// `block_size` `f32` confidence scores (`40 bytes` DtoH total!).
+/// with [`Dsv41CudaEngine`]; supports bit-exact CUDA Graph capture (collapsing ~150+ launches
+/// into ONE `cuGraphLaunch`) and optional row-wise INT8 `markov_head` (`33.1 MB` vs `66.2 MB`).
 pub struct Dsv41CudaDSpark {
     stream: Arc<CudaStream>,
     arch_caps: GpuArchCaps,
@@ -10529,12 +12189,15 @@ pub struct Dsv41CudaDSpark {
     layers: Vec<GpuDsparkLayerWeights>,
     final_norm: CudaSlice<u16>,
     markov_embed: CudaSlice<u16>,
-    markov_head: GpuLinearWeight,
+    markov_head: GpuHeadWeight,
     conf_proj: CudaSlice<f32>,
     /// Per-MTP-layer SWA ring buffer (`[window_size * head_dim]` BF16) kept 100% on GPU.
     window_kv_gpu: Vec<CudaSlice<u16>>,
     kv_len: usize,
     max_bsz: usize,
+    cuda_graph_enabled: bool,
+    local_kernel_gen: u64,
+    graph_cache: Dsv41DSparkGraphCache,
     // Pre-allocated scratch buffers (zero allocations during steady-state rounds!).
     commit_cap: usize,
     commit_proj_raw: CudaSlice<u16>,
@@ -10586,10 +12249,13 @@ pub struct Dsv41CudaDSpark {
     base_logits_f32_gpu: CudaSlice<f32>,
     markov_emb_gpu: CudaSlice<u16>,
     markov_bias_bf16_gpu: CudaSlice<u16>,
+    markov_bias_f32_gpu: CudaSlice<f32>,
     slot_logits_f32_gpu: CudaSlice<f32>,
     draft_toks_gpu: CudaSlice<u32>,
     conf_gpu: CudaSlice<f32>,
     top1_probs_gpu: CudaSlice<f32>,
+    top2_toks_gpu: CudaSlice<u32>,
+    top2_probs_gpu: CudaSlice<f32>,
 }
 
 impl Dsv41CudaDSpark {
@@ -10658,10 +12324,11 @@ impl Dsv41CudaDSpark {
         let mut main_norm_opt: Option<CudaSlice<u16>> = None;
         let mut final_norm_opt: Option<CudaSlice<u16>> = None;
         let mut markov_embed_opt: Option<CudaSlice<u16>> = None;
-        let mut markov_head_opt: Option<GpuLinearWeight> = None;
+        let mut markov_head_opt: Option<GpuHeadWeight> = None;
         let mut conf_proj_opt: Option<CudaSlice<f32>> = None;
         let mut layers: Vec<GpuDsparkLayerWeights> = Vec::new();
         let mut window_kv_gpu: Vec<CudaSlice<u16>> = Vec::new();
+        let int8_markov = engine.options.int8_lm_head;
 
         let mut ingest_mtp = |mtp: &Dsv41MtpLayerWeights, m: usize, n_mtp: usize| -> Result<()> {
             if m == 0 {
@@ -10694,7 +12361,7 @@ impl Dsv41CudaDSpark {
                     .as_ref()
                     .ok_or_else(|| anyhow::anyhow!("last mtp layer missing markov_head"))?;
                 markov_embed_opt = Some(upload_bf16_table(&stream, &markov.embed)?);
-                markov_head_opt = Some(GpuLinearWeight::upload(&stream, &markov.head)?);
+                markov_head_opt = Some(GpuHeadWeight::upload(&stream, &markov.head, int8_markov)?);
                 let conf_head = mtp
                     .confidence_head
                     .as_ref()
@@ -10751,11 +12418,12 @@ impl Dsv41CudaDSpark {
                             &mut reader,
                             &format!("{p}.markov_head.embed"),
                         )?);
-                        markov_head_opt = Some(upload_linear_from_reader(
+                        markov_head_opt = Some(upload_head_from_reader(
                             &stream,
                             &mut uploader,
                             &mut reader,
                             &format!("{p}.markov_head.head"),
+                            int8_markov,
                         )?);
                         conf_proj_opt = Some(stream.clone_htod(
                             &reader.load_f32_vec(&format!("{p}.confidence_head.proj.weight"))?,
@@ -10782,6 +12450,12 @@ impl Dsv41CudaDSpark {
 
         let (n_exp, topk_exp) = cfg.moe_counts_for_layer(cfg.num_hidden_layers);
         let commit_cap = bsz.max(16);
+        let init_kgen = engine.kernel_generation.load(Ordering::Acquire);
+        let markov_bias_f32_len = if matches!(markov_head, GpuHeadWeight::Int8Rowwise { .. }) {
+            vocab
+        } else {
+            1
+        };
 
         Ok(Self {
             main_proj,
@@ -10794,6 +12468,9 @@ impl Dsv41CudaDSpark {
             window_kv_gpu,
             kv_len: 0,
             max_bsz: bsz,
+            cuda_graph_enabled: dsv41_cuda_graph_env_enabled(),
+            local_kernel_gen: 0,
+            graph_cache: Dsv41DSparkGraphCache::new(init_kgen),
             commit_cap,
             commit_proj_raw: stream.alloc_zeros::<u16>(commit_cap * d)?,
             commit_main_x: stream.alloc_zeros::<u16>(commit_cap * d)?,
@@ -10844,10 +12521,13 @@ impl Dsv41CudaDSpark {
             base_logits_f32_gpu: stream.alloc_zeros::<f32>(bsz * vocab)?,
             markov_emb_gpu: stream.alloc_zeros::<u16>(mrank.max(1))?,
             markov_bias_bf16_gpu: stream.alloc_zeros::<u16>(vocab)?,
+            markov_bias_f32_gpu: stream.alloc_zeros::<f32>(markov_bias_f32_len)?,
             slot_logits_f32_gpu: stream.alloc_zeros::<f32>(vocab)?,
             draft_toks_gpu: stream.alloc_zeros::<u32>(bsz + 1)?,
             conf_gpu: stream.alloc_zeros::<f32>(bsz)?,
             top1_probs_gpu: stream.alloc_zeros::<f32>(bsz)?,
+            top2_toks_gpu: stream.alloc_zeros::<u32>(bsz)?,
+            top2_probs_gpu: stream.alloc_zeros::<f32>(bsz)?,
             arch_caps: engine.gpu().arch_caps(),
             bundle_spec: engine.bundle_spec.clone(),
             shared_kernels: Arc::clone(&engine.kernels),
@@ -10855,9 +12535,46 @@ impl Dsv41CudaDSpark {
         })
     }
 
+    /// Returns `true` when `markov_head` is quantized to row-wise INT8 (`2x` lower DRAM bandwidth).
+    #[must_use]
+    pub const fn is_markov_head_int8(&self) -> bool {
+        matches!(self.markov_head, GpuHeadWeight::Int8Rowwise { .. })
+    }
+
+    /// GPU bytes occupied by `markov_head` weights alone (BF16 or row-wise INT8).
+    #[must_use]
+    pub fn markov_head_gpu_bytes(&self) -> u64 {
+        self.markov_head.gpu_bytes()
+    }
+
+    /// Returns whether CUDA Graph capture & replay is enabled on this DSpark drafter.
+    #[must_use]
+    pub const fn cuda_graph_enabled(&self) -> bool {
+        self.cuda_graph_enabled
+    }
+
+    /// Enables or disables CUDA Graph capture & replay on this DSpark drafter.
+    pub fn set_cuda_graph_enabled(&mut self, enabled: bool) {
+        self.cuda_graph_enabled = enabled;
+    }
+
+    /// Clears all cached CUDA graphs on this DSpark drafter.
+    pub fn clear_cuda_graphs(&mut self) {
+        let kgen = self.graph_cache.kernel_generation;
+        let rgen = self.graph_cache.swa_rope_gen;
+        self.graph_cache.clear(kgen, rgen);
+    }
+
+    /// Returns cumulative CUDA Graph capture & replay statistics for this DSpark drafter.
+    #[must_use]
+    pub const fn cuda_graph_stats(&self) -> Dsv41CudaGraphStats {
+        self.graph_cache.stats
+    }
+
     /// Hot-reloads the shared Laminar CUDA kernels via `cuModuleLoadData` without touching any
-    /// resident weights.
+    /// resident weights, invalidating all cached DSpark CUDA graphs cleanly.
     pub fn reload_kernels(&mut self, jit_dir: Option<&Path>) -> Result<()> {
+        self.clear_cuda_graphs();
         self.stream.synchronize()?;
         let existing_glue = Arc::clone(&self.shared_kernels.read().expect("kernels rwlock").glue);
         let new_kernels = Dsv41CudaKernels::compile_and_load_with_dir(
@@ -10869,6 +12586,7 @@ impl Dsv41CudaDSpark {
         )?;
         let mut guard = self.shared_kernels.write().expect("kernels rwlock");
         let _old = std::mem::replace(&mut *guard, Arc::new(new_kernels));
+        self.local_kernel_gen = self.local_kernel_gen.wrapping_add(1);
         Ok(())
     }
 
@@ -10939,10 +12657,13 @@ impl Dsv41CudaDSpark {
             + self.topk_ids_gpu.len()
             + self.topk_weights_gpu.len()
             + self.base_logits_f32_gpu.len()
+            + self.markov_bias_f32_gpu.len()
             + self.slot_logits_f32_gpu.len()
             + self.draft_toks_gpu.len()
             + self.conf_gpu.len()
-            + self.top1_probs_gpu.len())
+            + self.top1_probs_gpu.len()
+            + self.top2_toks_gpu.len()
+            + self.top2_probs_gpu.len())
             * size_of::<u32>()) as u64;
         weights + rings + scratch_u16 + scratch_u32 + self.csr.gpu_bytes()
     }
@@ -11117,28 +12838,84 @@ impl Dsv41CudaDSpark {
         )
     }
 
-    /// Runs one GPU-resident DSpark draft round proposing `draft_len` parallel slots (`1..=max_bsz`,
-    /// supporting adaptive `T_TILE=8` draft lengths up to `K = 6` alongside exact per-slot top-1
-    /// softmax probabilities).
+    fn enqueue_markov_bias_add_gpu(
+        &self,
+        kernels: &Dsv41CudaKernels,
+        base_slot_ptr: u64,
+        vocab: usize,
+    ) -> Result<usize> {
+        let stream = &self.stream;
+        match &self.markov_head {
+            GpuHeadWeight::Linear(lin) => {
+                kernels.launch_linear(
+                    stream,
+                    lin,
+                    self.markov_emb_gpu.device_ptr(stream).0,
+                    self.markov_bias_bf16_gpu.device_ptr(stream).0,
+                    1,
+                )?;
+                kernels.launch_add_f32_bf16_to_f32(
+                    stream,
+                    base_slot_ptr,
+                    self.markov_bias_bf16_gpu.device_ptr(stream).0,
+                    self.slot_logits_f32_gpu.device_ptr(stream).0,
+                    vocab,
+                )?;
+                Ok(2)
+            }
+            GpuHeadWeight::Int8Rowwise {
+                weight,
+                scale,
+                out_dim,
+                in_dim,
+            } => {
+                kernels.launch_gemv_int8_rowwise_f32(
+                    stream,
+                    self.markov_emb_gpu.device_ptr(stream).0,
+                    weight.device_ptr(stream).0,
+                    scale.device_ptr(stream).0,
+                    self.markov_bias_f32_gpu.device_ptr(stream).0,
+                    1,
+                    *out_dim,
+                    *in_dim,
+                )?;
+                kernels.launch_add_f32_f32_to_f32(
+                    stream,
+                    base_slot_ptr,
+                    self.markov_bias_f32_gpu.device_ptr(stream).0,
+                    self.slot_logits_f32_gpu.device_ptr(stream).0,
+                    vocab,
+                )?;
+                Ok(2)
+            }
+        }
+    }
+
+    /// Graph-capturable DSpark execution body (`main_proj` -> all MTP layers -> `final_norm` ->
+    /// base `lm_head` -> optional greedy autoregressive Markov walk + top2 + confidence head).
+    ///
+    /// Uses device-side `last_pos_ptr` (`launch_write_swa_ring_one_pos_bf16`) and explicit
+    /// ping-pong `pre_mix` slices with zero host syncs so the ENTIRE ~150+ kernel sequence
+    /// captures into ONE single `CUgraphExec` with bit-exact parity (`max_abs_diff == 0.0`).
     #[expect(
         clippy::too_many_arguments,
         clippy::too_many_lines,
-        reason = "full 100% GPU-resident DSpark forward: main_proj -> mtp layers -> base head -> Markov loop -> confidence + top1_prob"
+        reason = "single graph-capturable DSpark body shared identically between eager and CUDA Graph capture"
     )]
-    pub fn draft_block_gpu_with_len(
-        &mut self,
+    fn enqueue_draft_body_gpu(
+        &self,
         engine: &Dsv41CudaEngine,
-        anchor_tok: u32,
-        anchor_main_hidden_gpu: &CudaSlice<u16>,
-        last_pos: usize,
-        draft_len: usize,
-        temperature: f32,
-        adaptive_conf_threshold: Option<f32>,
-        rng: &mut u64,
-    ) -> Result<DSparkDraftOutput> {
+        kernels: &Dsv41CudaKernels,
+        head_gpu: &GpuHeadWeight,
+        cos_ptr: u64,
+        sin_ptr: u64,
+        anchor_main_hidden_ptr: u64,
+        bsz: usize,
+        valid_ring: usize,
+        greedy_markov: bool,
+    ) -> Result<usize> {
         let cfg = engine.config();
         let stream = &self.stream;
-        let kernels = engine.kernels();
         let d = cfg.hidden_size;
         let hd = cfg.head_dim;
         let nh = cfg.num_attention_heads;
@@ -11146,39 +12923,20 @@ impl Dsv41CudaDSpark {
         let rope_dim = cfg.qk_rope_head_dim;
         let hc = cfg.hc_mult;
         let win = cfg.sliding_window;
-        let bsz = draft_len.clamp(1, self.max_bsz);
         let inter = cfg.moe_intermediate_size;
         let vocab = cfg.vocab_size;
         let mrank = cfg.dspark_markov_rank;
         let scale = 1.0 / (hd as f32).sqrt();
+        let last_pos_ptr = self.pos_ids_gpu.device_ptr(stream).0;
+        let draft_pos_ptr = last_pos_ptr + size_of::<u32>() as u64;
+        let total_kv = valid_ring + bsz;
+        let mut nodes = 0usize;
 
-        let embed = engine
-            .embed
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("Dsv41CudaDSpark requires embed"))?;
-        let head_gpu = engine
-            .head
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("Dsv41CudaDSpark requires GPU head"))?;
-
-        engine
-            .swa_rope
-            .lock()
-            .expect("swa_rope lock")
-            .ensure_len(stream, last_pos + bsz + 2)?;
-        let (cos_ptr, sin_ptr) = {
-            let guard = engine.swa_rope.lock().expect("swa_rope lock");
-            (
-                guard.cos.device_ptr(stream).0,
-                guard.sin.device_ptr(stream).0,
-            )
-        };
-
-        // 1. Project anchor target tap -> `main_x` (`[1, d]`), embed `[anchor_tok, noise, ...]`.
+        // 1. Project anchor target tap -> `main_x` (`[1, d]`) & init `pre_mix` + dense KV indices.
         kernels.launch_linear(
             stream,
             &self.main_proj,
-            anchor_main_hidden_gpu.device_ptr(stream).0,
+            anchor_main_hidden_ptr,
             self.commit_proj_raw.device_ptr(stream).0,
             1,
         )?;
@@ -11191,31 +12949,7 @@ impl Dsv41CudaDSpark {
             d,
             1,
         )?;
-
-        let mut tok_ids_h = vec![cfg.dspark_noise_token_id; bsz];
-        tok_ids_h[0] = anchor_tok;
-        embed.gather_expand_to_gpu(
-            &kernels,
-            stream,
-            &tok_ids_h,
-            &mut self.tok_ids_gpu,
-            Some(&mut self.x_in_gpu),
-            &mut self.h_gpu,
-            hc,
-            d,
-        )?;
         kernels.launch_init_pre_mix_f32(stream, self.pre_mix_gpu.device_ptr(stream).0, bsz, hc)?;
-
-        // Upload `[last_pos, last_pos + 1, ..., last_pos + bsz]` once (`24 B`).
-        let pos_ids_h: Vec<u32> = (0..=bsz).map(|s| (last_pos + s) as u32).collect();
-        stream.memcpy_htod(&pos_ids_h, &mut self.pos_ids_gpu.slice_mut(0..=bsz))?;
-        let last_pos_ptr = self.pos_ids_gpu.device_ptr(stream).0;
-        let draft_pos_ptr = last_pos_ptr + size_of::<u32>() as u64;
-
-        // 2. Run all MTP layers on GPU with bidirectional `[ring_window, draft_block]` SWA + MoE.
-        let valid_ring = (last_pos + 1).min(win);
-        let main_slot = last_pos % win;
-        let total_kv = valid_ring + bsz;
         kernels.launch_fill_dense_kv_idxs(
             stream,
             self.idxs_gpu.device_ptr(stream).0,
@@ -11224,9 +12958,17 @@ impl Dsv41CudaDSpark {
             total_kv,
             false,
         )?;
+        nodes += 4;
 
+        // 2. All MTP layers with bidirectional `[ring_window, draft_block]` SWA + MoE.
+        //    `h_gpu -> h_alt_gpu -> h_gpu` every layer; `pre_mix` ping-pongs cleanly on `m % 2`.
         for (m, layer) in self.layers.iter().enumerate() {
-            // Write `last_pos` main_kv into this MTP layer's SWA ring (idempotent with commit).
+            let (cur_pm, next_pm) = if m.is_multiple_of(2) {
+                (&self.pre_mix_gpu, &self.ffn_pre_gpu)
+            } else {
+                (&self.ffn_pre_gpu, &self.pre_mix_gpu)
+            };
+
             kernels.launch_linear(
                 stream,
                 &layer.wkv,
@@ -11255,12 +12997,16 @@ impl Dsv41CudaDSpark {
                 rope_dim,
                 false,
             )?;
-            stream.memcpy_dtod(
-                &self.commit_mkv_normed.slice(0..hd),
-                &mut self.window_kv_gpu[m].slice_mut(main_slot * hd..(main_slot + 1) * hd),
+            kernels.launch_write_swa_ring_one_pos_bf16(
+                stream,
+                self.commit_mkv_normed.device_ptr(stream).0,
+                self.window_kv_gpu[m].device_ptr(stream).0,
+                last_pos_ptr,
+                win,
+                hd,
             )?;
+            nodes += 4;
 
-            // Attention sub-block.
             kernels.run_hc_mixes_gpu(
                 stream,
                 &engine.ones_hc_dim,
@@ -11282,7 +13028,7 @@ impl Dsv41CudaDSpark {
             kernels.launch_mhc_pre(
                 stream,
                 self.h_gpu.device_ptr(stream).0,
-                self.pre_mix_gpu.device_ptr(stream).0,
+                cur_pm.device_ptr(stream).0,
                 self.pre_collapsed_gpu.device_ptr(stream).0,
                 bsz,
                 hc,
@@ -11332,7 +13078,6 @@ impl Dsv41CudaDSpark {
                 rope_dim,
                 false,
             )?;
-
             kernels.launch_linear(
                 stream,
                 &layer.wkv,
@@ -11361,17 +13106,18 @@ impl Dsv41CudaDSpark {
                 rope_dim,
                 false,
             )?;
-
-            // Concatenate `[window_kv[0..valid_ring], draft_kv[0..bsz]]` on GPU.
-            stream.memcpy_dtod(
-                &self.window_kv_gpu[m].slice(0..valid_ring * hd),
-                &mut self.kv_cat_gpu.slice_mut(0..valid_ring * hd),
+            launch_memcpy_dtod_bytes(
+                stream,
+                self.kv_cat_gpu.device_ptr(stream).0,
+                self.window_kv_gpu[m].device_ptr(stream).0,
+                valid_ring * hd * size_of::<u16>(),
             )?;
-            stream.memcpy_dtod(
-                &self.draft_kv_gpu.slice(0..bsz * hd),
-                &mut self.kv_cat_gpu.slice_mut(valid_ring * hd..total_kv * hd),
+            launch_memcpy_dtod_bytes(
+                stream,
+                self.kv_cat_gpu.device_ptr(stream).0 + (valid_ring * hd * size_of::<u16>()) as u64,
+                self.draft_kv_gpu.device_ptr(stream).0,
+                bsz * hd * size_of::<u16>(),
             )?;
-
             kernels.launch_sparse_kv_attn_sink(
                 stream,
                 self.q_gpu.device_ptr(stream).0,
@@ -11424,18 +13170,18 @@ impl Dsv41CudaDSpark {
                 hc,
                 d,
             )?;
-            std::mem::swap(&mut self.h_gpu, &mut self.h_alt_gpu);
+            nodes += 20 + cfg.o_groups * 3;
 
-            // FFN/MoE sub-block.
+            // FFN/MoE sub-block (`h_alt_gpu -> h_gpu`).
             kernels.run_hc_mixes_gpu(
                 stream,
                 &engine.ones_hc_dim,
-                &self.h_gpu,
+                &self.h_alt_gpu,
                 &layer.hc_ffn,
                 &self.h_normed_gpu,
                 &self.mixes_bf16_gpu,
                 &self.mixes_f32_gpu,
-                &self.ffn_pre_gpu,
+                next_pm,
                 &self.ffn_post_gpu,
                 &self.ffn_comb_gpu,
                 bsz,
@@ -11447,7 +13193,7 @@ impl Dsv41CudaDSpark {
             )?;
             kernels.launch_mhc_pre(
                 stream,
-                self.h_gpu.device_ptr(stream).0,
+                self.h_alt_gpu.device_ptr(stream).0,
                 self.attn_pre_gpu.device_ptr(stream).0,
                 self.pre_collapsed_gpu.device_ptr(stream).0,
                 bsz,
@@ -11493,25 +13239,28 @@ impl Dsv41CudaDSpark {
             )?;
             kernels.launch_mhc_post(
                 stream,
-                self.h_gpu.device_ptr(stream).0,
+                self.h_alt_gpu.device_ptr(stream).0,
                 self.sub_out_gpu.device_ptr(stream).0,
                 self.ffn_post_gpu.device_ptr(stream).0,
                 self.ffn_comb_gpu.device_ptr(stream).0,
-                self.h_alt_gpu.device_ptr(stream).0,
+                self.h_gpu.device_ptr(stream).0,
                 bsz,
                 hc,
                 d,
             )?;
-            std::mem::swap(&mut self.h_gpu, &mut self.h_alt_gpu);
-            std::mem::swap(&mut self.pre_mix_gpu, &mut self.ffn_pre_gpu);
+            nodes += 16;
         }
-        self.kv_len = self.kv_len.max(last_pos + 1);
 
-        // 3. Final collapse + norm + batched base LM head (`[bsz, vocab]`) on GPU.
+        // 3. Final collapse + norm + batched base LM head (`[bsz, vocab]`).
+        let final_pm = if self.layers.len().is_multiple_of(2) {
+            &self.pre_mix_gpu
+        } else {
+            &self.ffn_pre_gpu
+        };
         kernels.launch_mhc_pre(
             stream,
             self.h_gpu.device_ptr(stream).0,
-            self.pre_mix_gpu.device_ptr(stream).0,
+            final_pm.device_ptr(stream).0,
             self.x_slots_gpu.device_ptr(stream).0,
             bsz,
             hc,
@@ -11534,16 +13283,14 @@ impl Dsv41CudaDSpark {
             self.base_logits_f32_gpu.device_ptr(stream).0,
             bsz,
         )?;
+        nodes += 4;
 
-        // Seed `draft_toks_gpu[0] = anchor_tok`.
-        stream.memcpy_htod(&[anchor_tok], &mut self.draft_toks_gpu.slice_mut(0..1))?;
-        let draft_toks_base = self.draft_toks_gpu.device_ptr(stream).0;
-        let base_logits_f32_base = self.base_logits_f32_gpu.device_ptr(stream).0;
-        let x_slots_base = self.x_slots_gpu.device_ptr(stream).0;
-
-        let (mut tokens, mut logits_out, confidence, top1_probs) = if temperature <= 0.0 {
-            // Greedy fast path: ALL `bsz` Markov + argmax + top1_prob + confidence slots run
-            // back-to-back on GPU with ZERO host syncs -> `bsz * 12` bytes DtoH total!
+        // 4. Greedy autoregressive Markov walk + argmax + top2_softmax_probs + confidence head
+        //    (captured inside the SAME CUDA Graph!).
+        if greedy_markov {
+            let draft_toks_base = self.draft_toks_gpu.device_ptr(stream).0;
+            let base_logits_f32_base = self.base_logits_f32_gpu.device_ptr(stream).0;
+            let x_slots_base = self.x_slots_gpu.device_ptr(stream).0;
             for s in 0..bsz {
                 let prev_tok_ptr = draft_toks_base + (s * size_of::<u32>()) as u64;
                 let next_tok_ptr = draft_toks_base + ((s + 1) * size_of::<u32>()) as u64;
@@ -11559,20 +13306,7 @@ impl Dsv41CudaDSpark {
                     1,
                     mrank,
                 )?;
-                kernels.launch_linear(
-                    stream,
-                    &self.markov_head,
-                    self.markov_emb_gpu.device_ptr(stream).0,
-                    self.markov_bias_bf16_gpu.device_ptr(stream).0,
-                    1,
-                )?;
-                kernels.launch_add_f32_bf16_to_f32(
-                    stream,
-                    base_slot_ptr,
-                    self.markov_bias_bf16_gpu.device_ptr(stream).0,
-                    self.slot_logits_f32_gpu.device_ptr(stream).0,
-                    vocab,
-                )?;
+                nodes += 1 + self.enqueue_markov_bias_add_gpu(kernels, base_slot_ptr, vocab)?;
                 kernels.launch_argmax_f32(
                     stream,
                     self.slot_logits_f32_gpu.device_ptr(stream).0,
@@ -11580,10 +13314,12 @@ impl Dsv41CudaDSpark {
                     1,
                     vocab,
                 )?;
-                kernels.launch_top1_softmax_prob_f32(
+                kernels.launch_top2_softmax_probs_f32(
                     stream,
                     self.slot_logits_f32_gpu.device_ptr(stream).0,
                     self.top1_probs_gpu.device_ptr(stream).0,
+                    self.top2_toks_gpu.device_ptr(stream).0,
+                    self.top2_probs_gpu.device_ptr(stream).0,
                     vocab,
                     s,
                 )?;
@@ -11597,12 +13333,153 @@ impl Dsv41CudaDSpark {
                     mrank,
                     s,
                 )?;
+                nodes += 3;
             }
+        }
+
+        Ok(nodes)
+    }
+
+    /// Runs one GPU-resident DSpark draft round proposing `draft_len` parallel slots (`1..=max_bsz`,
+    /// supporting adaptive `T_TILE=8` draft lengths up to `K = 6`, bit-exact CUDA Graph capture,
+    /// optional row-wise INT8 `markov_head`, and exact per-slot `top1`/`top2` probabilities).
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "full 100% GPU-resident DSpark forward with CUDA Graph capture/replay, INT8 markov_head, and top1/top2 extraction"
+    )]
+    pub fn draft_block_gpu_with_len(
+        &mut self,
+        engine: &Dsv41CudaEngine,
+        anchor_tok: u32,
+        anchor_main_hidden_gpu: &CudaSlice<u16>,
+        last_pos: usize,
+        draft_len: usize,
+        temperature: f32,
+        adaptive_conf_threshold: Option<f32>,
+        rng: &mut u64,
+    ) -> Result<DSparkDraftOutput> {
+        let cfg = engine.config();
+        let stream = &self.stream;
+        let kernels = engine.kernels();
+        let d = cfg.hidden_size;
+        let hc = cfg.hc_mult;
+        let win = cfg.sliding_window;
+        let bsz = draft_len.clamp(1, self.max_bsz);
+        let vocab = cfg.vocab_size;
+        let mrank = cfg.dspark_markov_rank;
+        let is_greedy = temperature <= 0.0;
+
+        let embed = engine
+            .embed
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Dsv41CudaDSpark requires embed"))?;
+        let head_gpu = engine
+            .head
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Dsv41CudaDSpark requires GPU head"))?;
+
+        let (cos_ptr, sin_ptr, swa_rope_gen) = {
+            let mut guard = engine.swa_rope.lock().expect("swa_rope lock");
+            guard.ensure_len(stream, last_pos + bsz + 2)?;
+            (
+                guard.cos.device_ptr(stream).0,
+                guard.sin.device_ptr(stream).0,
+                guard.generation,
+            )
+        };
+
+        // Canonicalize double-buffered scratch pointers so graph keys remain invariant.
+        if self.h_gpu.device_ptr(stream).0 > self.h_alt_gpu.device_ptr(stream).0 {
+            std::mem::swap(&mut self.h_gpu, &mut self.h_alt_gpu);
+        }
+        if self.pre_mix_gpu.device_ptr(stream).0 > self.ffn_pre_gpu.device_ptr(stream).0 {
+            std::mem::swap(&mut self.pre_mix_gpu, &mut self.ffn_pre_gpu);
+        }
+
+        // Pre-graph tiny HtoD inputs: embed `[anchor_tok, noise, ...]`, `pos_ids`, `draft_toks[0]`.
+        let mut tok_ids_h = vec![cfg.dspark_noise_token_id; bsz];
+        tok_ids_h[0] = anchor_tok;
+        embed.gather_expand_to_gpu(
+            &kernels,
+            stream,
+            &tok_ids_h,
+            &mut self.tok_ids_gpu,
+            Some(&mut self.x_in_gpu),
+            &mut self.h_gpu,
+            hc,
+            d,
+        )?;
+        let pos_ids_h: Vec<u32> = (0..=bsz).map(|s| (last_pos + s) as u32).collect();
+        stream.memcpy_htod(&pos_ids_h, &mut self.pos_ids_gpu.slice_mut(0..=bsz))?;
+        stream.memcpy_htod(&[anchor_tok], &mut self.draft_toks_gpu.slice_mut(0..1))?;
+
+        let valid_ring = (last_pos + 1).min(win);
+        let anchor_ptr = anchor_main_hidden_gpu.device_ptr(stream).0;
+        let kgen = engine
+            .kernel_generation
+            .load(Ordering::Acquire)
+            .wrapping_add(self.local_kernel_gen);
+        if self.graph_cache.kernel_generation != kgen
+            || self.graph_cache.swa_rope_gen != swa_rope_gen
+        {
+            self.graph_cache.clear(kgen, swa_rope_gen);
+        }
+
+        let can_graph = self.cuda_graph_enabled && valid_ring == win;
+        if can_graph {
+            self.graph_cache
+                .sync_generations(kgen, swa_rope_gen, &kernels);
+            let gkey = DSparkGraphKey {
+                bsz,
+                anchor_ptr,
+                greedy: is_greedy,
+                h_ptr: self.h_gpu.device_ptr(stream).0,
+                pre_mix_ptr: self.pre_mix_gpu.device_ptr(stream).0,
+            };
+            if !self.graph_cache.graphs.contains_key(&gkey) {
+                let label = format!("dsv41_dspark_k{bsz}_g{}", usize::from(is_greedy));
+                let mut n_nodes = 0usize;
+                let graph = capture_graph(stream, &label, || {
+                    n_nodes = self.enqueue_draft_body_gpu(
+                        engine, &kernels, head_gpu, cos_ptr, sin_ptr, anchor_ptr, bsz, valid_ring,
+                        is_greedy,
+                    )?;
+                    Ok(())
+                })?;
+                self.graph_cache.graphs.insert(gkey, graph);
+                self.graph_cache.nodes.insert(gkey, n_nodes);
+                self.graph_cache.record_capture(n_nodes);
+            }
+            self.graph_cache.graphs.launch(&gkey)?;
+            let n_nodes = self.graph_cache.nodes[&gkey];
+            self.graph_cache.record_launch(n_nodes);
+        } else {
+            self.enqueue_draft_body_gpu(
+                engine, &kernels, head_gpu, cos_ptr, sin_ptr, anchor_ptr, bsz, valid_ring,
+                is_greedy,
+            )?;
+        }
+        self.kv_len = self.kv_len.max(last_pos + 1);
+
+        let (
+            mut tokens,
+            mut logits_out,
+            confidence,
+            mut top1_probs,
+            mut top2_tokens,
+            mut top2_probs,
+        ) = if is_greedy {
             let toks = stream.clone_dtoh(&self.draft_toks_gpu.slice(1..=bsz))?;
             let conf = stream.clone_dtoh(&self.conf_gpu.slice(0..bsz))?;
-            let probs = stream.clone_dtoh(&self.top1_probs_gpu.slice(0..bsz))?;
-            (toks, Vec::new(), conf, probs)
+            let p1 = stream.clone_dtoh(&self.top1_probs_gpu.slice(0..bsz))?;
+            let t2 = stream.clone_dtoh(&self.top2_toks_gpu.slice(0..bsz))?;
+            let p2 = stream.clone_dtoh(&self.top2_probs_gpu.slice(0..bsz))?;
+            (toks, Vec::new(), conf, p1, t2, p2)
         } else {
+            let draft_toks_base = self.draft_toks_gpu.device_ptr(stream).0;
+            let base_logits_f32_base = self.base_logits_f32_gpu.device_ptr(stream).0;
+            let x_slots_base = self.x_slots_gpu.device_ptr(stream).0;
             let sampling = SamplingParams {
                 temperature,
                 ..SamplingParams::default()
@@ -11623,24 +13500,13 @@ impl Dsv41CudaDSpark {
                     1,
                     mrank,
                 )?;
-                kernels.launch_linear(
-                    stream,
-                    &self.markov_head,
-                    self.markov_emb_gpu.device_ptr(stream).0,
-                    self.markov_bias_bf16_gpu.device_ptr(stream).0,
-                    1,
-                )?;
-                kernels.launch_add_f32_bf16_to_f32(
-                    stream,
-                    base_slot_ptr,
-                    self.markov_bias_bf16_gpu.device_ptr(stream).0,
-                    self.slot_logits_f32_gpu.device_ptr(stream).0,
-                    vocab,
-                )?;
-                kernels.launch_top1_softmax_prob_f32(
+                let _ = self.enqueue_markov_bias_add_gpu(&kernels, base_slot_ptr, vocab)?;
+                kernels.launch_top2_softmax_probs_f32(
                     stream,
                     self.slot_logits_f32_gpu.device_ptr(stream).0,
                     self.top1_probs_gpu.device_ptr(stream).0,
+                    self.top2_toks_gpu.device_ptr(stream).0,
+                    self.top2_probs_gpu.device_ptr(stream).0,
                     vocab,
                     s,
                 )?;
@@ -11661,8 +13527,10 @@ impl Dsv41CudaDSpark {
                 logits_rows.push(slot_logits);
             }
             let conf = stream.clone_dtoh(&self.conf_gpu.slice(0..bsz))?;
-            let probs = stream.clone_dtoh(&self.top1_probs_gpu.slice(0..bsz))?;
-            (toks, logits_rows, conf, probs)
+            let p1 = stream.clone_dtoh(&self.top1_probs_gpu.slice(0..bsz))?;
+            let t2 = stream.clone_dtoh(&self.top2_toks_gpu.slice(0..bsz))?;
+            let p2 = stream.clone_dtoh(&self.top2_probs_gpu.slice(0..bsz))?;
+            (toks, logits_rows, conf, p1, t2, p2)
         };
 
         if let Some(thresh) = adaptive_conf_threshold {
@@ -11674,6 +13542,9 @@ impl Dsv41CudaDSpark {
             if !logits_out.is_empty() {
                 logits_out.truncate(keep);
             }
+            top1_probs.truncate(keep);
+            top2_tokens.truncate(keep);
+            top2_probs.truncate(keep);
         }
 
         Ok(DSparkDraftOutput {
@@ -11681,6 +13552,8 @@ impl Dsv41CudaDSpark {
             logits: logits_out,
             confidence,
             top1_probs,
+            top2_tokens,
+            top2_probs,
         })
     }
 }
@@ -13384,7 +15257,9 @@ pub struct Dsv41CudaSpecSession {
     dfly2_source: Option<Dsv41Dfly2Source>,
     dflash2: Option<Box<dyn Dsv41Dflash2Bridge>>,
     lookup: PromptLookup,
+    lookup_burst_max_draft: usize,
     sampling: SamplingParams,
+    verify_policy: Dsv41VerifyPolicy,
     rng: u64,
     adaptive_conf_threshold: Option<f32>,
     dspark_next_k: usize,
@@ -13393,20 +15268,15 @@ pub struct Dsv41CudaSpecSession {
 }
 
 impl Dsv41CudaSpecSession {
-    /// Creates a new CUDA speculative session in `mode` with default greedy sampling.
+    /// Creates a new CUDA speculative session in `mode` with default greedy sampling and
+    /// [`Dsv41VerifyPolicy::Exact`].
     pub fn new(engine: Arc<Dsv41CudaEngine>, mode: Dsv41SpecMode) -> Result<Self> {
         let state = engine.new_state()?;
-        let lookup_enabled = matches!(
-            mode,
-            Dsv41SpecMode::PromptLookup
-                | Dsv41SpecMode::DSparkWithLookup
-                | Dsv41SpecMode::DFly2WithLookup
-        );
-        let dspark_gpu = if matches!(
-            mode,
-            Dsv41SpecMode::DSpark | Dsv41SpecMode::DSparkWithLookup
-        ) {
-            Some(Dsv41CudaDSpark::new(&engine)?)
+        let lookup_enabled = mode.uses_lookup();
+        let dspark_gpu = if mode.uses_dspark() {
+            let mut dr = Dsv41CudaDSpark::new(&engine)?;
+            dr.set_cuda_graph_enabled(state.cuda_graph_enabled());
+            Some(dr)
         } else {
             None
         };
@@ -13424,7 +15294,9 @@ impl Dsv41CudaSpecSession {
             dfly2_source: None,
             dflash2: None,
             lookup: PromptLookup::with_initial_cap(lookup_enabled, DEFAULT_TILE8_MAX_DRAFT),
+            lookup_burst_max_draft: PROMPT_LOOKUP_BURST_MAX_DRAFT,
             sampling: SamplingParams::default(),
+            verify_policy: Dsv41VerifyPolicy::Exact,
             rng: 0x1234_5678_9abc_def0,
             adaptive_conf_threshold: None,
             dspark_next_k,
@@ -13439,20 +15311,34 @@ impl Dsv41CudaSpecSession {
         self.state.cuda_graph_enabled()
     }
 
-    /// Enables or disables CUDA Graph capture & replay on this session's target state.
+    /// Enables or disables CUDA Graph capture & replay on this session's target state and DSpark drafter.
     pub fn set_cuda_graph_enabled(&mut self, enabled: bool) {
         self.state.set_cuda_graph_enabled(enabled);
+        if let Some(ref mut dspark) = self.dspark_gpu {
+            dspark.set_cuda_graph_enabled(enabled);
+        }
     }
 
-    /// Clears all cached CUDA graphs on this session's target state.
+    /// Clears all cached CUDA graphs on this session's target state and DSpark drafter.
     pub fn clear_cuda_graphs(&mut self) {
         self.state.clear_cuda_graphs();
+        if let Some(ref mut dspark) = self.dspark_gpu {
+            dspark.clear_cuda_graphs();
+        }
     }
 
-    /// Returns cumulative CUDA Graph capture & replay statistics for this session.
+    /// Returns cumulative CUDA Graph capture & replay statistics for this session's target state.
     #[must_use]
     pub const fn cuda_graph_stats(&self) -> Dsv41CudaGraphStats {
         self.state.cuda_graph_stats()
+    }
+
+    /// Returns cumulative CUDA Graph capture & replay statistics for the GPU DSpark drafter, if loaded.
+    #[must_use]
+    pub fn dspark_cuda_graph_stats(&self) -> Option<Dsv41CudaGraphStats> {
+        self.dspark_gpu
+            .as_ref()
+            .map(Dsv41CudaDSpark::cuda_graph_stats)
     }
 
     fn unload_dspark(&mut self) -> Result<()> {
@@ -13606,6 +15492,36 @@ impl Dsv41CudaSpecSession {
         self
     }
 
+    /// Builder configuring the opt-in verification acceptance policy (default [`Dsv41VerifyPolicy::Exact`]).
+    #[must_use]
+    pub const fn with_verify_policy(mut self, policy: Dsv41VerifyPolicy) -> Self {
+        self.verify_policy = policy;
+        self
+    }
+
+    /// Sets the active verification acceptance policy (`Exact` or opt-in `Relaxed`).
+    pub const fn set_verify_policy(&mut self, policy: Dsv41VerifyPolicy) {
+        self.verify_policy = policy;
+    }
+
+    /// Returns the active verification acceptance policy.
+    #[must_use]
+    pub const fn verify_policy(&self) -> Dsv41VerifyPolicy {
+        self.verify_policy
+    }
+
+    /// Configures the dynamic exact-span `PromptLookup` burst cap (clamped to `7..=24`, default `16`).
+    pub fn set_lookup_burst_max_draft(&mut self, max_draft: usize) {
+        self.lookup_burst_max_draft =
+            max_draft.clamp(DEFAULT_TILE8_MAX_DRAFT, PROMPT_LOOKUP_BURST_CAP_LIMIT);
+    }
+
+    /// Returns the configured dynamic exact-span `PromptLookup` burst cap.
+    #[must_use]
+    pub const fn lookup_burst_max_draft(&self) -> usize {
+        self.lookup_burst_max_draft
+    }
+
     #[must_use]
     pub const fn stats(&self) -> Dsv41SpecStats {
         self.stats
@@ -13617,19 +15533,19 @@ impl Dsv41CudaSpecSession {
     }
 
     /// Switches speculative decoding mode while enforcing an **exclusive GPU drafter slot**:
-    /// - Switching into `DSpark` / `DSparkWithLookup` unloads any resident `dfly2_gpu` first (with
-    ///   `stream.synchronize()` + `trim_mem_pool()`) before lazily loading `dspark_gpu`.
+    /// - Switching into `DSpark` / `DSparkWithLookup` / `DSparkTree` / `DSparkTreeWithLookup`
+    ///   unloads any resident `dfly2_gpu` first (with `stream.synchronize()` + `trim_mem_pool()`)
+    ///   before lazily loading `dspark_gpu`.
     /// - Switching into `DFly2` / `DFly2WithLookup` unloads any resident `dspark_gpu` first (with
     ///   `stream.synchronize()` + `trim_mem_pool()`) before lazily loading `dfly2_gpu` from
     ///   `dfly2_source`.
     pub fn set_mode(&mut self, mode: Dsv41SpecMode) -> Result<()> {
-        if matches!(
-            mode,
-            Dsv41SpecMode::DSpark | Dsv41SpecMode::DSparkWithLookup
-        ) {
+        if mode.uses_dspark() {
             self.unload_dfly2()?;
             if self.dspark_gpu.is_none() {
-                self.dspark_gpu = Some(Dsv41CudaDSpark::new(&self.engine)?);
+                let mut dr = Dsv41CudaDSpark::new(&self.engine)?;
+                dr.set_cuda_graph_enabled(self.state.cuda_graph_enabled());
+                self.dspark_gpu = Some(dr);
             }
         } else if matches!(mode, Dsv41SpecMode::DFly2 | Dsv41SpecMode::DFly2WithLookup) {
             self.unload_dspark()?;
@@ -13655,12 +15571,7 @@ impl Dsv41CudaSpecSession {
             !(self.dspark_gpu.is_some() && self.dfly2_gpu.is_some()),
             "DSpark and DFly-2 must never both be resident on GPU simultaneously"
         );
-        let lookup_enabled = matches!(
-            mode,
-            Dsv41SpecMode::PromptLookup
-                | Dsv41SpecMode::DSparkWithLookup
-                | Dsv41SpecMode::DFly2WithLookup
-        );
+        let lookup_enabled = mode.uses_lookup();
         self.mode = mode;
         self.lookup = PromptLookup::with_initial_cap(lookup_enabled, DEFAULT_TILE8_MAX_DRAFT);
         self.reset()
@@ -13671,6 +15582,9 @@ impl Dsv41CudaSpecSession {
     /// CUDA graphs so subsequent steps re-capture fresh graphs using the reloaded kernels.
     pub fn reload_kernels(&mut self, jit_dir: Option<&Path>) -> Result<()> {
         self.state.clear_cuda_graphs();
+        if let Some(ref mut dspark) = self.dspark_gpu {
+            dspark.clear_cuda_graphs();
+        }
         self.engine.reload_kernels_shared(jit_dir)?;
         if let Some(Ok(ref mut dfly)) = self.dfly2_gpu {
             if dfly.shares_engine_kernels {
@@ -13741,7 +15655,30 @@ impl Dsv41CudaSpecSession {
         fwd_mode: GpuForwardMode,
         record_decode_timing: bool,
     ) -> Result<FastStageResult> {
+        self.forward_target_fast_with_tree(
+            tokens,
+            start_pos,
+            opts,
+            fwd_mode,
+            record_decode_timing,
+            None,
+        )
+    }
+
+    fn forward_target_fast_with_tree(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+        opts: &Dsv41CaptureOpts,
+        fwd_mode: GpuForwardMode,
+        record_decode_timing: bool,
+        tree_branch: Option<usize>,
+    ) -> Result<FastStageResult> {
         if let Some(ref mut client) = self.stage0_client {
+            ensure!(
+                tree_branch.is_none(),
+                "single-pass tree_branch is only supported on local single-node CUDA stages"
+            );
             let t_s0 = Instant::now();
             let boundary =
                 client.forward_tokens(tokens, start_pos, opts.record_rollback_snapshot)?;
@@ -13754,6 +15691,7 @@ impl Dsv41CudaSpecSession {
                 start_pos,
                 opts,
                 fwd_mode,
+                None,
             )?;
             let s1_ms = t_s1.elapsed().as_secs_f64() * 1e3;
             if record_decode_timing {
@@ -13771,6 +15709,7 @@ impl Dsv41CudaSpecSession {
                 start_pos,
                 opts,
                 fwd_mode,
+                tree_branch,
             )?;
             if record_decode_timing {
                 self.stats.verify_ms += t_v.elapsed().as_secs_f64() * 1e3;
@@ -13793,10 +15732,7 @@ impl Dsv41CudaSpecSession {
     }
 
     fn capture_opts(&self, full_logits: bool, record_rollback: bool) -> Dsv41CaptureOpts {
-        let use_dspark = matches!(
-            self.mode,
-            Dsv41SpecMode::DSpark | Dsv41SpecMode::DSparkWithLookup
-        );
+        let use_dspark = self.mode.uses_dspark();
         let use_dfly2 = matches!(
             self.mode,
             Dsv41SpecMode::DFly2 | Dsv41SpecMode::DFly2WithLookup
@@ -13851,10 +15787,8 @@ impl Dsv41CudaSpecSession {
             sample_logits_host(logits, &self.sampling, &mut self.rng)
         };
 
-        if matches!(
-            self.mode,
-            Dsv41SpecMode::DSpark | Dsv41SpecMode::DSparkWithLookup
-        ) && let Some(ref mut dspark) = self.dspark_gpu
+        if self.mode.uses_dspark()
+            && let Some(ref mut dspark) = self.dspark_gpu
         {
             let row_dim = self.engine.config().dspark_target_layer_ids.len()
                 * self.engine.config().hidden_size;
@@ -13913,10 +15847,8 @@ impl Dsv41CudaSpecSession {
                 let logits = res.output.logits.as_ref().expect("logits");
                 sample_logits_host(logits, &self.sampling, &mut self.rng)
             };
-            if matches!(
-                self.mode,
-                Dsv41SpecMode::DSpark | Dsv41SpecMode::DSparkWithLookup
-            ) && let Some(ref mut dspark) = self.dspark_gpu
+            if self.mode.uses_dspark()
+                && let Some(ref mut dspark) = self.dspark_gpu
             {
                 let row_dim = self.engine.config().dspark_target_layer_ids.len()
                     * self.engine.config().hidden_size;
@@ -13943,34 +15875,46 @@ impl Dsv41CudaSpecSession {
 
         let t_draft = Instant::now();
         let tile8_cap = (max_remaining - 1).min(DEFAULT_TILE8_MAX_DRAFT);
+        let burst_cap = (max_remaining - 1).min(self.lookup_burst_max_draft);
         let mut draft_tokens: Vec<u32> = Vec::new();
         let mut draft_logits: Option<Vec<Vec<f32>>> = None;
         let mut dflash_step: Option<Dflash2DraftStep> = None;
+        let mut tree_branch: Option<DSparkTreeBranch> = None;
         let mut used_lookup = false;
 
         match self.mode {
             Dsv41SpecMode::None => unreachable!(),
             Dsv41SpecMode::PromptLookup => {
-                let lk = self.lookup.draft_observed_with_meta(None, tile8_cap);
+                let lk = self
+                    .lookup
+                    .draft_burst_with_meta(None, tile8_cap, burst_cap);
                 if !lk.is_empty() {
                     draft_tokens = lk.tokens;
                     used_lookup = true;
                 }
             }
-            Dsv41SpecMode::DSpark | Dsv41SpecMode::DSparkWithLookup => {
-                let initial_lk = if self.mode == Dsv41SpecMode::DSparkWithLookup {
-                    self.lookup.draft_observed_with_meta(None, tile8_cap)
+            Dsv41SpecMode::DSpark
+            | Dsv41SpecMode::DSparkWithLookup
+            | Dsv41SpecMode::DSparkTree
+            | Dsv41SpecMode::DSparkTreeWithLookup => {
+                let with_lookup = self.mode.uses_lookup();
+                let initial_lk = if with_lookup {
+                    self.lookup
+                        .draft_burst_with_meta(None, tile8_cap, burst_cap)
                 } else {
                     PromptLookupDraft::empty()
                 };
-                if self.mode == Dsv41SpecMode::DSparkWithLookup
-                    && should_use_lookup_direct(&initial_lk, tile8_cap)
-                {
+                if with_lookup && should_use_lookup_direct(&initial_lk, tile8_cap) {
                     draft_tokens = initial_lk.tokens;
                     used_lookup = true;
                 } else {
                     let base_bsz = self.engine.config().dspark_block_size;
-                    let req_k = self.dspark_next_k.min(tile8_cap).max(1);
+                    let tree_max_primary = if self.mode.uses_dspark_tree() {
+                        tile8_cap.min(DSPARK_ADAPTIVE_MAX_K)
+                    } else {
+                        tile8_cap
+                    };
+                    let req_k = self.dspark_next_k.min(tree_max_primary).max(1);
                     let dspark = self
                         .dspark_gpu
                         .as_mut()
@@ -13988,36 +15932,45 @@ impl Dsv41CudaSpecSession {
                     self.dspark_next_k = apply_dspark_adaptive_tile8(
                         &mut d_out,
                         base_bsz,
-                        tile8_cap,
+                        tree_max_primary,
                         DSPARK_ADAPTIVE_STOP_PROB,
                         DSPARK_ADAPTIVE_EXTEND_PROB,
                     );
                     let neural_logits_opt =
                         (!d_out.logits.is_empty()).then_some(d_out.logits.as_slice());
-                    if self.mode == Dsv41SpecMode::DSparkWithLookup {
-                        let (toks, logits, lk_used) = resolve_hybrid_lookup_and_neural(
+                    if with_lookup {
+                        let (toks, logits, lk_used) = resolve_hybrid_lookup_and_neural_with_burst(
                             &self.lookup,
                             &initial_lk,
                             &d_out.tokens,
                             neural_logits_opt,
                             tile8_cap,
+                            burst_cap,
                             is_greedy,
                         );
                         draft_tokens = toks;
                         draft_logits = logits;
                         used_lookup = lk_used;
                     } else {
-                        let take = d_out.tokens.len().min(tile8_cap);
+                        let take = d_out.tokens.len().min(tree_max_primary);
                         draft_tokens = d_out.tokens[..take].to_vec();
                         if !d_out.logits.is_empty() {
                             draft_logits = Some(d_out.logits[..take].to_vec());
                         }
                     }
+                    if self.mode.uses_dspark_tree()
+                        && !used_lookup
+                        && is_greedy
+                        && self.verify_policy == Dsv41VerifyPolicy::Exact
+                    {
+                        tree_branch = select_dspark_tree_branch(&d_out, draft_tokens.len());
+                    }
                 }
             }
             Dsv41SpecMode::DFly2 | Dsv41SpecMode::DFly2WithLookup => {
                 let initial_lk = if self.mode == Dsv41SpecMode::DFly2WithLookup {
-                    self.lookup.draft_observed_with_meta(None, tile8_cap)
+                    self.lookup
+                        .draft_burst_with_meta(None, tile8_cap, burst_cap)
                 } else {
                     PromptLookupDraft::empty()
                 };
@@ -14043,12 +15996,13 @@ impl Dsv41CudaSpecSession {
                     let neural_logits_opt =
                         (!d_out.logits.is_empty()).then_some(d_out.logits.as_slice());
                     if self.mode == Dsv41SpecMode::DFly2WithLookup {
-                        let (toks, logits, lk_used) = resolve_hybrid_lookup_and_neural(
+                        let (toks, logits, lk_used) = resolve_hybrid_lookup_and_neural_with_burst(
                             &self.lookup,
                             &initial_lk,
                             &d_out.tokens,
                             neural_logits_opt,
                             tile8_cap,
+                            burst_cap,
                             is_greedy,
                         );
                         draft_tokens = toks;
@@ -14103,85 +16057,205 @@ impl Dsv41CudaSpecSession {
             return Ok(vec![next_tok]);
         }
 
-        let mut verify_ids = Vec::with_capacity(draft_tokens.len() + 1);
+        let single_pass_tree = tree_branch.filter(|_| self.stage0_client.is_none());
+        let primary_k = draft_tokens.len();
+        let mut verify_ids =
+            Vec::with_capacity(primary_k + 1 + usize::from(single_pass_tree.is_some()));
         verify_ids.push(anchor_tok);
         verify_ids.extend_from_slice(&draft_tokens);
+        if let Some(br) = single_pass_tree {
+            verify_ids.push(br.alt_token);
+        }
         let opts = self.capture_opts(true, true);
-        let verify_mode = if is_greedy {
-            GpuForwardMode::GpuArgmaxAll
-        } else {
-            GpuForwardMode::GpuLogitsAll
-        };
-        let res = self.forward_target_fast(&verify_ids, start_pos, &opts, verify_mode, true)?;
-
-        let outcome: Dflash2VerifyOutcome = if is_greedy {
-            // Greedy verification uses GPU `laminar_argmax_f32` tokens directly (4–24 B DtoH)!
-            let drafts = dflash_step
-                .as_ref()
-                .map_or(draft_tokens.as_slice(), |s| s.draft_tokens.as_slice());
-            verify_dflash2_greedy(drafts, &res.argmax_tokens)
-        } else {
-            let verify_logits = res.output.logits.as_ref().expect("full verify logits");
-            if let Some(ref step) = dflash_step {
-                let bridge = self.dflash2.as_ref().expect("dflash2 bridge");
-                if let Some(cand_ids) = bridge.last_cand_ids() {
-                    verify_dflash2_stochastic(
-                        verify_logits,
-                        cand_ids,
-                        &step.draft_tokens,
-                        &step.proposal_q_rows,
-                        vocab,
-                        bridge.spec().selector_top_k,
-                        &self.sampling,
-                        &mut self.rng,
-                    )
+        let verify_mode = match self.verify_policy {
+            Dsv41VerifyPolicy::Relaxed { .. } => GpuForwardMode::GpuLogitsAll,
+            Dsv41VerifyPolicy::Exact => {
+                if is_greedy {
+                    GpuForwardMode::GpuArgmaxAll
                 } else {
-                    verify_full_vocab_coupled(
-                        verify_logits,
-                        vocab,
-                        &step.draft_tokens,
-                        None,
-                        &self.sampling,
-                        &mut self.rng,
-                    )
+                    GpuForwardMode::GpuLogitsAll
                 }
-            } else {
-                verify_full_vocab_coupled(
+            }
+        };
+        let res = self.forward_target_fast_with_tree(
+            &verify_ids,
+            start_pos,
+            &opts,
+            verify_mode,
+            true,
+            single_pass_tree.map(|b| b.slot),
+        )?;
+
+        let mut outcome: Dflash2VerifyOutcome = match self.verify_policy {
+            Dsv41VerifyPolicy::Relaxed { alpha, min_prob } => {
+                let verify_logits = res.output.logits.as_ref().expect("full verify logits");
+                let drafts = dflash_step
+                    .as_ref()
+                    .map_or(draft_tokens.as_slice(), |s| s.draft_tokens.as_slice());
+                verify_relaxed_acceptance(
                     verify_logits,
                     vocab,
-                    &draft_tokens,
-                    draft_logits.as_deref(),
+                    drafts,
+                    alpha,
+                    min_prob,
                     &self.sampling,
                     &mut self.rng,
                 )
             }
+            Dsv41VerifyPolicy::Exact => {
+                if is_greedy {
+                    // Greedy verification uses GPU `laminar_argmax_f32` tokens directly (4–32 B DtoH)!
+                    let drafts = dflash_step
+                        .as_ref()
+                        .map_or(draft_tokens.as_slice(), |s| s.draft_tokens.as_slice());
+                    verify_dflash2_greedy(drafts, &res.argmax_tokens[..=primary_k])
+                } else {
+                    let verify_logits = res.output.logits.as_ref().expect("full verify logits");
+                    if let Some(ref step) = dflash_step {
+                        let bridge = self.dflash2.as_ref().expect("dflash2 bridge");
+                        if let Some(cand_ids) = bridge.last_cand_ids() {
+                            verify_dflash2_stochastic(
+                                verify_logits,
+                                cand_ids,
+                                &step.draft_tokens,
+                                &step.proposal_q_rows,
+                                vocab,
+                                bridge.spec().selector_top_k,
+                                &self.sampling,
+                                &mut self.rng,
+                            )
+                        } else {
+                            verify_full_vocab_coupled(
+                                verify_logits,
+                                vocab,
+                                &step.draft_tokens,
+                                None,
+                                &self.sampling,
+                                &mut self.rng,
+                            )
+                        }
+                    } else {
+                        verify_full_vocab_coupled(
+                            verify_logits,
+                            vocab,
+                            &draft_tokens,
+                            draft_logits.as_deref(),
+                            &self.sampling,
+                            &mut self.rng,
+                        )
+                    }
+                }
+            }
         };
 
-        let committed = outcome.committed_tokens;
-        self.rollback_target(start_pos + committed)?;
+        let committed_primary = outcome.committed_tokens;
+        let row_dim =
+            self.engine.config().dspark_target_layer_ids.len() * self.engine.config().hidden_size;
+        let mut committed_alt_single_pass = false;
+        let mut committed_alt_remote_pp = false;
 
-        if matches!(
-            self.mode,
-            Dsv41SpecMode::DSpark | Dsv41SpecMode::DSparkWithLookup
-        ) && let Some(ref mut dspark) = self.dspark_gpu
+        if let Some(branch) = tree_branch {
+            self.stats.tree_branches += 1;
+            let hit = outcome.accepted_drafts == branch.slot
+                && outcome.emitted.get(branch.slot) == Some(&branch.alt_token)
+                && outcome.emitted.len() < max_remaining;
+            if hit {
+                if single_pass_tree.is_some() {
+                    // Single-pass GPU tree hit! Zero extra target forward passes!
+                    self.state.commit_alt_branch()?;
+                    let bonus_alt = res.argmax_tokens[primary_k + 1];
+                    outcome.emitted.push(bonus_alt);
+                    outcome.accepted_drafts += 1;
+                    outcome.committed_tokens += 1;
+                    committed_alt_single_pass = true;
+                } else {
+                    // Remote-PP fallback: commit primary DSpark taps BEFORE overwriting `dspark_taps_gpu`.
+                    self.rollback_target(start_pos + committed_primary)?;
+                    if self.mode.uses_dspark()
+                        && let Some(ref mut dspark) = self.dspark_gpu
+                    {
+                        dspark.commit_accepted_gpu(
+                            &self.engine,
+                            &self.state.scratch.dspark_taps_gpu,
+                            committed_primary,
+                            start_pos,
+                        )?;
+                    }
+                    let alt_opts = self.capture_opts(false, false);
+                    let alt_res = self.forward_target_fast(
+                        &[branch.alt_token],
+                        start_pos + committed_primary,
+                        &alt_opts,
+                        GpuForwardMode::GpuArgmaxLast,
+                        true,
+                    )?;
+                    let bonus_alt = alt_res.argmax_tokens[0];
+                    outcome.emitted.push(bonus_alt);
+                    outcome.accepted_drafts += 1;
+                    outcome.committed_tokens += 1;
+                    committed_alt_remote_pp = true;
+                }
+                self.stats.tree_hits += 1;
+            } else {
+                self.rollback_target(start_pos + committed_primary)?;
+            }
+        } else {
+            self.rollback_target(start_pos + committed_primary)?;
+        }
+
+        if self.mode.uses_dspark()
+            && let Some(ref mut dspark) = self.dspark_gpu
         {
-            let row_dim = self.engine.config().dspark_target_layer_ids.len()
-                * self.engine.config().hidden_size;
-            dspark.commit_accepted_gpu(
-                &self.engine,
-                &self.state.scratch.dspark_taps_gpu,
-                committed,
-                start_pos,
-            )?;
-            let last_off = (committed - 1) * row_dim;
-            self.engine.gpu().stream().memcpy_dtod(
-                &self
-                    .state
-                    .scratch
-                    .dspark_taps_gpu
-                    .slice(last_off..last_off + row_dim),
-                &mut self.state.last_dspark_tap_gpu.slice_mut(0..row_dim),
-            )?;
+            if committed_alt_single_pass {
+                dspark.commit_accepted_gpu(
+                    &self.engine,
+                    &self.state.scratch.dspark_taps_gpu,
+                    committed_primary,
+                    start_pos,
+                )?;
+                let alt_off = (primary_k + 1) * row_dim;
+                self.engine.gpu().stream().memcpy_dtod(
+                    &self
+                        .state
+                        .scratch
+                        .dspark_taps_gpu
+                        .slice(alt_off..alt_off + row_dim),
+                    &mut self.state.last_dspark_tap_gpu.slice_mut(0..row_dim),
+                )?;
+                dspark.commit_accepted_gpu(
+                    &self.engine,
+                    &self.state.last_dspark_tap_gpu,
+                    1,
+                    start_pos + committed_primary,
+                )?;
+            } else if committed_alt_remote_pp {
+                self.engine.gpu().stream().memcpy_dtod(
+                    &self.state.scratch.dspark_taps_gpu.slice(0..row_dim),
+                    &mut self.state.last_dspark_tap_gpu.slice_mut(0..row_dim),
+                )?;
+                dspark.commit_accepted_gpu(
+                    &self.engine,
+                    &self.state.last_dspark_tap_gpu,
+                    1,
+                    start_pos + committed_primary,
+                )?;
+            } else {
+                dspark.commit_accepted_gpu(
+                    &self.engine,
+                    &self.state.scratch.dspark_taps_gpu,
+                    committed_primary,
+                    start_pos,
+                )?;
+                let last_off = (committed_primary - 1) * row_dim;
+                self.engine.gpu().stream().memcpy_dtod(
+                    &self
+                        .state
+                        .scratch
+                        .dspark_taps_gpu
+                        .slice(last_off..last_off + row_dim),
+                    &mut self.state.last_dspark_tap_gpu.slice_mut(0..row_dim),
+                )?;
+            }
         }
         if let Some(ref mut bridge) = self.dflash2 {
             let d = self.engine.config().hidden_size;
@@ -14189,9 +16263,9 @@ impl Dsv41CudaSpecSession {
                 .output
                 .dflash_taps
                 .iter()
-                .map(|t| t[..committed * d].to_vec())
+                .map(|t| t[..committed_primary * d].to_vec())
                 .collect();
-            bridge.observe_accepted_taps(&trimmed, committed, start_pos)?;
+            bridge.observe_accepted_taps(&trimmed, committed_primary, start_pos)?;
             self.stats.dflash2_stats.record(&outcome);
         }
 
@@ -14201,6 +16275,9 @@ impl Dsv41CudaSpecSession {
             self.stats.lookup_rounds += 1;
             self.stats.lookup_drafted += outcome.proposed_drafts;
             self.stats.lookup_accepted += outcome.accepted_drafts;
+            if outcome.proposed_drafts > tile8_cap {
+                self.stats.lookup_bursts += 1;
+            }
         } else {
             self.lookup.record_outcome(0, 0);
         }

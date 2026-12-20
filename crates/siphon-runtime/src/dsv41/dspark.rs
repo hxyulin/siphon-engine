@@ -49,24 +49,52 @@ pub struct DSparkDraftOutput {
     pub confidence: Vec<f32>,
     /// Exact post-Markov top-1 softmax probability (`max_v softmax(logits)[v]`) per slot.
     pub top1_probs: Vec<f32>,
+    /// Exact post-Markov runner-up (`top2`) token ID per slot (from the same `markov_head` logits).
+    pub top2_tokens: Vec<u32>,
+    /// Exact post-Markov runner-up (`top2`) softmax probability per slot.
+    pub top2_probs: Vec<f32>,
 }
 
 #[inline]
-fn top1_softmax_prob_f32(logits: &[f32]) -> f32 {
+#[expect(
+    clippy::float_cmp,
+    reason = "exact bit tie-break by smaller token index"
+)]
+fn top2_softmax_probs_f32(logits: &[f32]) -> (f32, u32, f32) {
     if logits.is_empty() {
-        return 0.0;
+        return (0.0, 0, 0.0);
     }
-    let mut max_v = f32::NEG_INFINITY;
-    for &v in logits {
-        if v > max_v {
-            max_v = v;
+    let mut v1 = f32::NEG_INFINITY;
+    let mut i1 = 0u32;
+    let mut v2 = f32::NEG_INFINITY;
+    let mut i2 = 0u32;
+    for (idx, &v) in logits.iter().enumerate() {
+        let i = idx as u32;
+        if v > v1 || (v == v1 && i < i1) {
+            v2 = v1;
+            i2 = i1;
+            v1 = v;
+            i1 = i;
+        } else if v > v2 || (v == v2 && i < i2) {
+            v2 = v;
+            i2 = i;
         }
     }
     let mut sum_e = 0.0f32;
     for &v in logits {
-        sum_e += (v - max_v).exp();
+        sum_e += (v - v1).exp();
     }
-    if sum_e > 0.0 { 1.0 / sum_e } else { 0.0 }
+    if sum_e > 0.0 {
+        let inv = 1.0 / sum_e;
+        let p2 = if logits.len() > 1 {
+            (v2 - v1).exp() * inv
+        } else {
+            0.0
+        };
+        (inv, i2, p2)
+    } else {
+        (0.0, i2, 0.0)
+    }
 }
 
 /// Built-in DeepSeek-V4.1 DSpark drafter sharing the target model's `embed` and `head`.
@@ -460,6 +488,8 @@ impl DSparkDrafter {
         let mut logits_out = Vec::with_capacity(block_size);
         let mut confidence = Vec::with_capacity(block_size);
         let mut top1_probs = Vec::with_capacity(block_size);
+        let mut top2_tokens = Vec::with_capacity(block_size);
+        let mut top2_probs = Vec::with_capacity(block_size);
 
         let mut x_slot = vec![0.0f32; d];
         let mut x_normed = vec![0.0f32; d];
@@ -485,7 +515,7 @@ impl DSparkDrafter {
                 *l += b;
             }
 
-            let top1_p = top1_softmax_prob_f32(&slot_logits);
+            let (top1_p, top2_tok, top2_p) = top2_softmax_probs_f32(&slot_logits);
             let tok = if temperature <= 0.0 {
                 argmax_f32(&slot_logits)
             } else {
@@ -502,6 +532,8 @@ impl DSparkDrafter {
             }
             confidence.push(conf);
             top1_probs.push(top1_p);
+            top2_tokens.push(top2_tok);
+            top2_probs.push(top2_p);
             tokens.push(tok);
             logits_out.push(slot_logits);
             prev_tok = tok;
@@ -522,6 +554,8 @@ impl DSparkDrafter {
             logits: logits_out,
             confidence,
             top1_probs,
+            top2_tokens,
+            top2_probs,
         })
     }
 }

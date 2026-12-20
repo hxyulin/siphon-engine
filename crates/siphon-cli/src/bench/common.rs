@@ -1196,31 +1196,68 @@ fn run_decoder_bench_core<B: DecoderBackend>(
 }
 
 /// Resolves `--spec <MODE>` for DeepSeek-V4.1 checkpoints.
+fn resolve_dsv41_spec_mode_and_policy(
+    raw: &str,
+    has_dfly2: bool,
+    has_dspark: bool,
+) -> Result<(
+    siphon_runtime::dsv41::Dsv41SpecMode,
+    siphon_runtime::dsv41::Dsv41VerifyPolicy,
+)> {
+    use siphon_runtime::dsv41::{Dsv41SpecMode, Dsv41VerifyPolicy};
+    let lower = raw.trim().to_ascii_lowercase();
+    let (mode_str, policy) = if let Some((base, suffix)) = lower.split_once(':') {
+        let pol = if suffix == "relaxed" {
+            Dsv41VerifyPolicy::RELAXED_DEFAULT
+        } else if let Some(alpha_raw) = suffix.strip_prefix("relaxed=") {
+            let alpha: f32 = alpha_raw
+                .parse()
+                .with_context(|| format!("invalid relaxed alpha `{alpha_raw}` in `{raw}`"))?;
+            ensure!(
+                (0.0..=1.0).contains(&alpha),
+                "relaxed alpha must be in [0.0, 1.0], got {alpha}"
+            );
+            Dsv41VerifyPolicy::Relaxed {
+                alpha,
+                min_prob: 0.05,
+            }
+        } else {
+            bail!("unsupported DeepSeek-V4.1 spec policy suffix `:{suffix}` in `{raw}`");
+        };
+        (base, pol)
+    } else {
+        (lower.as_str(), Dsv41VerifyPolicy::Exact)
+    };
+    let mode = match mode_str {
+        "none" => Dsv41SpecMode::None,
+        "dspark" => Dsv41SpecMode::DSpark,
+        "dspark-tree" => Dsv41SpecMode::DSparkTree,
+        "dfly2" => Dsv41SpecMode::DFly2,
+        "dflash2" => Dsv41SpecMode::DFlash2,
+        "lookup" => Dsv41SpecMode::PromptLookup,
+        "dspark+lookup" => Dsv41SpecMode::DSparkWithLookup,
+        "dspark-tree+lookup" => Dsv41SpecMode::DSparkTreeWithLookup,
+        "dfly2+lookup" => Dsv41SpecMode::DFly2WithLookup,
+        "auto" => {
+            if has_dspark {
+                Dsv41SpecMode::DSparkWithLookup
+            } else if has_dfly2 {
+                Dsv41SpecMode::DFly2WithLookup
+            } else {
+                Dsv41SpecMode::None
+            }
+        }
+        other => bail!("unsupported DeepSeek-V4.1 --spec mode `{other}`"),
+    };
+    Ok((mode, policy))
+}
+
 fn resolve_dsv41_spec_mode(
     raw: &str,
     has_dfly2: bool,
     has_dspark: bool,
 ) -> Result<siphon_runtime::dsv41::Dsv41SpecMode> {
-    use siphon_runtime::dsv41::Dsv41SpecMode;
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "none" => Ok(Dsv41SpecMode::None),
-        "dspark" => Ok(Dsv41SpecMode::DSpark),
-        "dfly2" => Ok(Dsv41SpecMode::DFly2),
-        "dflash2" => Ok(Dsv41SpecMode::DFlash2),
-        "lookup" => Ok(Dsv41SpecMode::PromptLookup),
-        "dspark+lookup" => Ok(Dsv41SpecMode::DSparkWithLookup),
-        "dfly2+lookup" => Ok(Dsv41SpecMode::DFly2WithLookup),
-        "auto" => {
-            if has_dfly2 {
-                Ok(Dsv41SpecMode::DFly2WithLookup)
-            } else if has_dspark {
-                Ok(Dsv41SpecMode::DSparkWithLookup)
-            } else {
-                Ok(Dsv41SpecMode::None)
-            }
-        }
-        other => bail!("unsupported DeepSeek-V4.1 --spec mode `{other}`"),
-    }
+    Ok(resolve_dsv41_spec_mode_and_policy(raw, has_dfly2, has_dspark)?.0)
 }
 
 /// Benchmarks a DeepSeek-V4.1-Flash checkpoint on CPU or CUDA GPU, supporting single-node
@@ -1240,10 +1277,11 @@ pub(super) fn run_dsv41_bench(
             Dfly2Drafter, Dfly2Weights, Dsv41CaptureOpts, Dsv41Config, Dsv41CpuEngine,
             Dsv41ModelWeights, Dsv41SpecMode, Dsv41SpecSession, Dsv41Stage0Client, Dsv41WireFormat,
         },
-        engram::DEFAULT_ENGRAM_CACHE_BYTES,
+        engram::resolve_engram_cache_bytes,
     };
     use std::sync::Arc;
 
+    let engram_cache_bytes = resolve_engram_cache_bytes()?;
     let cfg = Dsv41Config::from_dir(&args.model_dir)?;
     let tokenizer: Option<tokenizers::Tokenizer> = {
         let tok_path = args.model_dir.join("tokenizer.json");
@@ -1280,15 +1318,8 @@ pub(super) fn run_dsv41_bench(
     } else if let Some(text) = &args.prompt
         && let Some(ref tok) = tokenizer
     {
-        let enc = tok
-            .encode(text.as_str(), true)
-            .map_err(|e| anyhow::anyhow!("encoding --prompt: {e}"))?;
-        let ids = enc.get_ids().to_vec();
-        if ids.is_empty() {
-            vec![cfg.bos_token_id]
-        } else {
-            ids
-        }
+        encode_dsv41_prompt_text(text.as_str(), tok, cfg.bos_token_id)
+            .context("encoding --prompt")?
     } else {
         vec![cfg.bos_token_id, 10, 20, 30, 40, 50, 60, 70]
     };
@@ -1314,11 +1345,26 @@ pub(super) fn run_dsv41_bench(
         );
         let peer_addr = &args.pp_peers[0];
         let wire_fmt = Dsv41WireFormat::from(args.pp_wire_format());
-        let stage0_client = Dsv41Stage0Client::connect(peer_addr, wire_fmt)?;
-        let remote = stage0_client.remote_info();
-        let stage1_range = if let Some(ref raw) = args.layers {
-            Some(crate::worker::parse_layer_range(raw)?)
+        // If `--layers` is explicitly given, load Stage 1 locally FIRST so Spark A and Spark B
+        // stream their 100+ GiB shards from NVMe 100% in parallel (~2x faster cold start!), then
+        // connect to Stage 0 (retrying briefly if Stage 0 is still finishing its load).
+        let explicit_stage1 = args
+            .layers
+            .as_ref()
+            .map(|raw| crate::worker::parse_layer_range(raw))
+            .transpose()?;
+        let mut stage0_client_opt = if explicit_stage1.is_none() {
+            Some(Dsv41Stage0Client::connect(peer_addr, wire_fmt)?)
         } else {
+            None
+        };
+        let stage1_range = if let Some(range) = explicit_stage1 {
+            Some(range)
+        } else {
+            let remote = stage0_client_opt
+                .as_ref()
+                .expect("connected when --layers is omitted")
+                .remote_info();
             Some((remote.stage_end, cfg.num_hidden_layers))
         };
 
@@ -1329,10 +1375,27 @@ pub(super) fn run_dsv41_bench(
             let engine = Arc::new(Dsv41CudaEngine::load_dir_streaming_with_options(
                 &args.model_dir,
                 stage1_range,
-                DEFAULT_ENGRAM_CACHE_BYTES,
+                engram_cache_bytes,
                 dev,
                 cuda_opts,
             )?);
+            let stage0_client = match stage0_client_opt.take() {
+                Some(c) => c,
+                None => {
+                    let deadline = Instant::now() + std::time::Duration::from_secs(300);
+                    loop {
+                        match Dsv41Stage0Client::connect(peer_addr, wire_fmt) {
+                            Ok(c) => break c,
+                            Err(err) if Instant::now() < deadline => {
+                                std::thread::sleep(std::time::Duration::from_secs(1));
+                                let _ = err;
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    }
+                }
+            };
+            let remote = stage0_client.remote_info();
             let spec_mode =
                 resolve_dsv41_spec_mode(&args.spec, args.dfly2.is_some(), engine.has_dspark())?;
             if matches!(
@@ -1409,8 +1472,13 @@ pub(super) fn run_dsv41_bench(
         let weights = Arc::new(Dsv41ModelWeights::load_dir(
             &args.model_dir,
             stage1_range,
-            DEFAULT_ENGRAM_CACHE_BYTES,
+            engram_cache_bytes,
         )?);
+        let stage0_client = match stage0_client_opt.take() {
+            Some(c) => c,
+            None => Dsv41Stage0Client::connect(peer_addr, wire_fmt)?,
+        };
+        let remote = stage0_client.remote_info();
         let has_dspark = !weights.mtp.is_empty() && cfg.dspark_block_size > 0;
         let spec_mode = resolve_dsv41_spec_mode(&args.spec, args.dfly2.is_some(), has_dspark)?;
         let dfly2_weights = args
@@ -1531,7 +1599,7 @@ pub(super) fn run_dsv41_bench(
                 let eng = Dsv41CudaEngine::load_dir_streaming_with_options(
                     &args.model_dir,
                     Some((s, e)),
-                    DEFAULT_ENGRAM_CACHE_BYTES,
+                    engram_cache_bytes,
                     dev,
                     cuda_opts,
                 )?;
@@ -1599,7 +1667,7 @@ pub(super) fn run_dsv41_bench(
             let w = Arc::new(Dsv41ModelWeights::load_dir(
                 &args.model_dir,
                 Some((s, e)),
-                DEFAULT_ENGRAM_CACHE_BYTES,
+                engram_cache_bytes,
             )?);
             let eng = Dsv41CpuEngine::new(w)?;
             let st = eng.new_state()?;
@@ -1668,7 +1736,7 @@ pub(super) fn run_dsv41_bench(
         let engine = Arc::new(Dsv41CudaEngine::load_dir_streaming_with_options(
             &args.model_dir,
             None,
-            DEFAULT_ENGRAM_CACHE_BYTES,
+            engram_cache_bytes,
             dev,
             cuda_opts,
         )?);
@@ -1737,7 +1805,7 @@ pub(super) fn run_dsv41_bench(
     let weights = Arc::new(Dsv41ModelWeights::load_dir(
         &args.model_dir,
         None,
-        DEFAULT_ENGRAM_CACHE_BYTES,
+        engram_cache_bytes,
     )?);
     let has_dspark = !weights.mtp.is_empty() && cfg.dspark_block_size > 0;
     let spec_mode = resolve_dsv41_spec_mode(&args.spec, args.dfly2.is_some(), has_dspark)?;
@@ -1848,6 +1916,7 @@ impl Dsv41ControlBackend {
     fn run_bench(
         &mut self,
         mode: siphon_runtime::dsv41::Dsv41SpecMode,
+        policy: siphon_runtime::dsv41::Dsv41VerifyPolicy,
         steps: usize,
         prompt_ids: &[u32],
     ) -> Result<(f64, f64, Vec<u32>, siphon_runtime::dsv41::Dsv41SpecStats)> {
@@ -1857,6 +1926,7 @@ impl Dsv41ControlBackend {
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             Self::Cuda(s) => {
                 s.set_mode(mode)?;
+                s.set_verify_policy(policy);
                 let t_pre = Instant::now();
                 let first = s.prefill(prompt_ids)?;
                 let pre_dt = t_pre.elapsed().as_secs_f64();
@@ -1872,6 +1942,7 @@ impl Dsv41ControlBackend {
             }
             Self::Cpu(s) => {
                 s.set_mode(mode)?;
+                s.set_verify_policy(policy);
                 let t_pre = Instant::now();
                 let first = s.prefill(prompt_ids)?;
                 let pre_dt = t_pre.elapsed().as_secs_f64();
@@ -1945,6 +2016,31 @@ fn read_proc_meminfo_summary() -> String {
     }
 }
 
+fn prompt_has_leading_bos_marker(text: &str) -> bool {
+    const BOS_MARKERS: [&str; 3] = ["<｜begin▁of▁sentence｜>", "<s>", "<|begin_of_text|>"];
+    BOS_MARKERS.iter().any(|marker| text.starts_with(marker))
+}
+
+fn encode_dsv41_prompt_text(
+    text: &str,
+    tok: &tokenizers::Tokenizer,
+    bos_token_id: u32,
+) -> Result<Vec<u32>> {
+    let add_special_tokens = !prompt_has_leading_bos_marker(text);
+    let enc = tok
+        .encode(text, add_special_tokens)
+        .map_err(|e| anyhow::anyhow!("encoding prompt: {e}"))?;
+    let mut ids = enc.get_ids().to_vec();
+    if add_special_tokens && ids.len() >= 2 && ids[0] == bos_token_id && ids[1] == bos_token_id {
+        ids.remove(0);
+    }
+    Ok(if ids.is_empty() {
+        vec![bos_token_id]
+    } else {
+        ids
+    })
+}
+
 fn parse_control_prompt(
     raw_prompt: &str,
     tokenizer: Option<&tokenizers::Tokenizer>,
@@ -1968,19 +2064,19 @@ fn parse_control_prompt(
         ensure!(!ids.is_empty(), "empty token list after `tokens:`");
         return Ok(ids);
     }
+    let decoded_json: Option<String> = if let Some(json_payload) = trimmed.strip_prefix("json:") {
+        let s: String = serde_json::from_str(json_payload.trim())
+            .context("parsing JSON-escaped string after `json:`")?;
+        Some(s)
+    } else {
+        None
+    };
+    let text = decoded_json.as_deref().unwrap_or(trimmed);
     if let Some(tok) = tokenizer {
-        let enc = tok
-            .encode(trimmed, true)
-            .map_err(|e| anyhow::anyhow!("encoding prompt: {e}"))?;
-        let ids = enc.get_ids().to_vec();
-        return Ok(if ids.is_empty() {
-            vec![bos_token_id]
-        } else {
-            ids
-        });
+        return encode_dsv41_prompt_text(text, tok, bos_token_id);
     }
     // Fallback when no `tokenizer.json` exists: accept comma/whitespace-separated integer IDs.
-    let ids: Result<Vec<u32>, _> = trimmed
+    let ids: Result<Vec<u32>, _> = text
         .split(|c: char| c == ',' || c.is_whitespace())
         .filter(|s| !s.is_empty())
         .map(str::parse::<u32>)
@@ -2102,7 +2198,8 @@ fn serve_dsv41_control_sock(
                         let steps: usize = steps_raw
                             .parse()
                             .with_context(|| format!("invalid steps `{steps_raw}`"))?;
-                        let mode = resolve_dsv41_spec_mode(mode_raw, has_dfly2, has_dspark)?;
+                        let (mode, policy) =
+                            resolve_dsv41_spec_mode_and_policy(mode_raw, has_dfly2, has_dspark)?;
                         let ids = parse_control_prompt(
                             prompt_raw,
                             tokenizer,
@@ -2110,7 +2207,7 @@ fn serve_dsv41_control_sock(
                             bos_token_id,
                         )?;
                         let (pre_dt, dec_dt, generated, st) =
-                            backend.run_bench(mode, steps, &ids)?;
+                            backend.run_bench(mode, policy, steps, &ids)?;
                         let dec_toks = generated.len().saturating_sub(1);
                         let decoded = if let Some(tok) = tokenizer {
                             tok.decode(&generated, false)
@@ -2120,8 +2217,12 @@ fn serve_dsv41_control_sock(
                         };
                         let escaped = serde_json::to_string(&decoded)
                             .unwrap_or_else(|_| format!("{decoded:?}"));
+                        let extra = format!(
+                            " | policy={policy:?} | bursts={} | tree={}/{}",
+                            st.lookup_bursts, st.tree_hits, st.tree_branches
+                        );
                         Ok(format!(
-                            "OK ({mode:?}) | Prefill: {} tok in {pre_dt:.3}s ({:.1} tok/s) | Decode: {dec_toks} tok in {dec_dt:.3}s ({:.2} tok/s) | rounds={} | accept={}/{} ({:.2} tok/round) | timing: {} | output={escaped}",
+                            "OK ({mode:?}) | Prefill: {} tok in {pre_dt:.3}s ({:.1} tok/s) | Decode: {dec_toks} tok in {dec_dt:.3}s ({:.2} tok/s) | rounds={} | accept={}/{} ({:.2} tok/round) | timing: {}{extra} | output={escaped}",
                             ids.len(),
                             ids.len() as f64 / pre_dt.max(1e-9),
                             dec_toks as f64 / dec_dt.max(1e-9),
@@ -2171,4 +2272,103 @@ fn serve_dsv41_control_sock(
     _bos_token_id: u32,
 ) -> Result<()> {
     bail!("--control-sock requires a Unix domain socket (Linux/macOS)")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn synthetic_dsv41_tokenizer() -> tokenizers::Tokenizer {
+        let json = r#"{
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": [
+                {"id": 0, "content": "<｜begin▁of▁sentence｜>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 1, "content": "<s>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 2, "content": "<|begin_of_text|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+            ],
+            "normalizer": null,
+            "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": false},
+            "post_processor": {
+                "type": "TemplateProcessing",
+                "single": [
+                    {"SpecialToken": {"id": "<｜begin▁of▁sentence｜>", "type_id": 0}},
+                    {"Sequence": {"id": "A", "type_id": 0}}
+                ],
+                "pair": [
+                    {"SpecialToken": {"id": "<｜begin▁of▁sentence｜>", "type_id": 0}},
+                    {"Sequence": {"id": "A", "type_id": 0}},
+                    {"Sequence": {"id": "B", "type_id": 0}}
+                ],
+                "special_tokens": {
+                    "<｜begin▁of▁sentence｜>": {"id": "<｜begin▁of▁sentence｜>", "ids": [0], "tokens": ["<｜begin▁of▁sentence｜>"]}
+                }
+            },
+            "decoder": {"type": "ByteLevel", "add_prefix_space": true, "trim_offsets": true, "use_regex": true},
+            "model": {
+                "type": "BPE",
+                "vocab": {
+                    "<｜begin▁of▁sentence｜>": 0,
+                    "<s>": 1,
+                    "<|begin_of_text|>": 2,
+                    "h": 3,
+                    "i": 4,
+                    "Ċ": 5,
+                    "ĉ": 6,
+                    "a": 7,
+                    "b": 8
+                },
+                "merges": []
+            }
+        }"#;
+        tokenizers::Tokenizer::from_bytes(json.as_bytes()).expect("valid synthetic tokenizer")
+    }
+
+    #[test]
+    fn control_prompt_prevents_double_bos_and_decodes_json_multiline() {
+        let tok = synthetic_dsv41_tokenizer();
+        let default_prompt = [0u32, 3, 4];
+
+        // 1. Plain prompt gets a single prepended BOS.
+        let plain = parse_control_prompt("hi", Some(&tok), &default_prompt, 0).unwrap();
+        assert_eq!(plain, vec![0, 3, 4]);
+
+        // 2. Explicit DeepSeek BOS marker must NOT produce double BOS `[0, 0, ...]`.
+        let with_ds_bos =
+            parse_control_prompt("<｜begin▁of▁sentence｜>hi", Some(&tok), &default_prompt, 0)
+                .unwrap();
+        assert_eq!(with_ds_bos, vec![0, 3, 4]);
+        assert_ne!(&with_ds_bos[..2], &[0, 0]);
+
+        // 3. `<s>` and `<|begin_of_text|>` also pass `add_special_tokens = false`.
+        let with_s = parse_control_prompt("<s>hi", Some(&tok), &default_prompt, 0).unwrap();
+        assert_eq!(with_s, vec![1, 3, 4]);
+        let with_bot =
+            parse_control_prompt("<|begin_of_text|>hi", Some(&tok), &default_prompt, 0).unwrap();
+        assert_eq!(with_bot, vec![2, 3, 4]);
+
+        // 4. `json:` unescapes `\n` (ByteLevel `Ċ` = id 5) and `\t` (`ĉ` = id 6) cleanly
+        //    and avoids double-BOS when the decoded string starts with the BOS marker.
+        let json_with_bos = parse_control_prompt(
+            r#"json:"<｜begin▁of▁sentence｜>a\n\tb""#,
+            Some(&tok),
+            &default_prompt,
+            0,
+        )
+        .unwrap();
+        assert_eq!(json_with_bos, vec![0, 7, 5, 6, 8]);
+
+        let json_plain =
+            parse_control_prompt(r#"json:"a\n\tb""#, Some(&tok), &default_prompt, 0).unwrap();
+        assert_eq!(json_plain, vec![0, 7, 5, 6, 8]);
+
+        // 5. Invalid JSON after `json:` returns an error; `tokens:` continues working.
+        assert!(
+            parse_control_prompt("json:{not-a-string}", Some(&tok), &default_prompt, 0).is_err()
+        );
+        let raw_toks =
+            parse_control_prompt("tokens:0,7,8", Some(&tok), &default_prompt, 0).unwrap();
+        assert_eq!(raw_toks, vec![0, 7, 8]);
+    }
 }

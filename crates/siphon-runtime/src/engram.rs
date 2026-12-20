@@ -12,7 +12,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering},
     },
     thread::{self, JoinHandle},
 };
@@ -30,14 +30,40 @@ use crate::nvfp4_host::{E2M1_LUT, fp8_e4m3_to_f32, ue8m0_to_f32};
 
 /// Default striped RAM LRU cache budget for Engram rows (`4 GiB`, ~31.5M MXFP4 rows at 136 B/row).
 pub const DEFAULT_ENGRAM_CACHE_BYTES: usize = 4 * 1024 * 1024 * 1024;
+/// Environment variable overriding the default Engram RAM LRU cache budget in MiB
+/// (e.g., `SIPHON_ENGRAM_CACHE_MIB=10240` for `10 GiB`; `0` disables RAM caching).
+pub const ENGRAM_CACHE_MIB_ENV: &str = "SIPHON_ENGRAM_CACHE_MIB";
 /// Number of independent LRU cache stripes (power of 2) to minimize lock contention across
 /// concurrent prefetch workers and foreground decode lookups.
 const CACHE_STRIPES: usize = 64;
-/// Number of background `pread` prefetch worker threads.
-const PREFETCH_WORKERS: usize = 4;
-/// Row-count threshold above which prefill fetches deduplicate and sort by ascending file offset
-/// before issuing parallel `pread` calls (`> 24`, i.e., more than a single decode token's hashes).
-const PREFILL_DEDUP_THRESHOLD: usize = 24;
+/// Number of concurrent `pread` worker threads (matches Gen4 NVMe queue depth).
+const PREFETCH_WORKERS: usize = 8;
+/// Row-count threshold (`>= 2`) at which fetches deduplicate, sort by ascending file offset
+/// for NVMe elevator coalescing, and parallelize disk misses across [`PREFETCH_WORKERS`] threads.
+const PREFILL_DEDUP_THRESHOLD: usize = 2;
+
+/// Parses an optional `SIPHON_ENGRAM_CACHE_MIB` string into a byte budget, falling back to
+/// [`DEFAULT_ENGRAM_CACHE_BYTES`] (`4 GiB`) when unset or blank.
+pub fn parse_engram_cache_mib(raw: Option<&str>) -> Result<usize> {
+    let Some(val) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(DEFAULT_ENGRAM_CACHE_BYTES);
+    };
+    let mib: u64 = val.parse().with_context(|| {
+        format!("invalid {ENGRAM_CACHE_MIB_ENV}={val:?}: expected non-negative integer MiB")
+    })?;
+    let bytes_u64 = mib
+        .checked_mul(1024 * 1024)
+        .ok_or_else(|| anyhow::anyhow!("{ENGRAM_CACHE_MIB_ENV}={mib} overflows u64 bytes"))?;
+    usize::try_from(bytes_u64)
+        .with_context(|| format!("{ENGRAM_CACHE_MIB_ENV}={mib} MiB overflows usize"))
+}
+
+/// Resolves the Engram RAM LRU cache budget in bytes from [`ENGRAM_CACHE_MIB_ENV`]
+/// (`SIPHON_ENGRAM_CACHE_MIB`) or falls back to [`DEFAULT_ENGRAM_CACHE_BYTES`] (`4 GiB`).
+pub fn resolve_engram_cache_bytes() -> Result<usize> {
+    let raw = std::env::var(ENGRAM_CACHE_MIB_ENV).ok();
+    parse_engram_cache_mib(raw.as_deref())
+}
 /// Magic header for binary cached `engram_token_map.bin` files.
 const TOKEN_MAP_MAGIC: &[u8; 4] = b"ENGR";
 /// Sentinel marking a dead token (e.g. an image span) that blocks n-gram lookback.
@@ -811,6 +837,97 @@ impl NgramHashState {
 
         Ok(out)
     }
+
+    /// Computes hash row indices for a single decoder `layer_id` and candidate `input_ids`
+    /// starting at `start_pos` without mutating cached token history (for zero-side-effect
+    /// lookahead prefetching via [`EngramDiskStore::prefetch_for_tokens`]).
+    ///
+    /// Returns `Ok(None)` when `layer_id` does not host an Engram module in this layout.
+    pub fn peek_hashes_for_layer(
+        &self,
+        layer_id: usize,
+        input_ids: &[u32],
+        start_pos: usize,
+        token_mask: Option<&[bool]>,
+    ) -> Result<Option<Vec<u64>>> {
+        let Some(layer_idx) = self.layout.layer_index(layer_id) else {
+            return Ok(None);
+        };
+        let seqlen = input_ids.len();
+        ensure!(
+            start_pos <= self.cache.len(),
+            "NgramHashState start_pos ({start_pos}) > cached len ({})",
+            self.cache.len()
+        );
+        if let Some(mask) = token_mask {
+            ensure!(
+                mask.len() == seqlen,
+                "token_mask len ({}) != input_ids len ({seqlen})",
+                mask.len()
+            );
+        }
+
+        let mut compressed_new = Vec::with_capacity(seqlen);
+        for (t, &tok) in input_ids.iter().enumerate() {
+            let active = token_mask.is_none_or(|m| m[t]);
+            if active {
+                let idx = tok as usize;
+                ensure!(
+                    idx < self.token_map.len(),
+                    "token id {tok} out of range for engram token_map ({})",
+                    self.token_map.len()
+                );
+                compressed_new.push(self.token_map[idx]);
+            } else {
+                compressed_new.push(Self::DEAD);
+            }
+        }
+
+        let max_ngram = self.layout.max_ngram_size;
+        let n_heads = self.layout.n_heads;
+        let n_hash_cols = self.layout.n_hash_cols();
+        let mults = &self.multipliers[layer_idx];
+        let layer_primes = &self.layout.primes[layer_idx];
+        let layer_offsets = &self.layout.offsets[layer_idx];
+
+        let mut dst = Vec::with_capacity(seqlen * n_hash_cols);
+        let mut lookback = vec![0i64; max_ngram];
+
+        for t in 0..seqlen {
+            let pos = start_pos + t;
+            let mut blocked = false;
+            for (shift, slot) in lookback.iter_mut().enumerate().take(max_ngram) {
+                if pos < shift {
+                    blocked = true;
+                    *slot = i64::from(self.pad_id);
+                } else {
+                    let src_pos = pos - shift;
+                    let src = if src_pos < start_pos {
+                        self.cache[src_pos]
+                    } else {
+                        compressed_new[src_pos - start_pos]
+                    };
+                    if src == Self::DEAD {
+                        blocked = true;
+                    }
+                    *slot = i64::from(if blocked { self.pad_id } else { src });
+                }
+            }
+
+            let mut rolling = lookback[0] * mults[0];
+            let mut col = 0usize;
+            for i in 1..max_ngram {
+                rolling ^= lookback[i] * mults[i];
+                let rolling_u64 = rolling.cast_unsigned();
+                for &p in &layer_primes[i - 1][..n_heads] {
+                    dst.push((rolling_u64 % p) + layer_offsets[col]);
+                    col += 1;
+                }
+            }
+        }
+
+        Ok(Some(dst))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1066,43 +1183,150 @@ pub fn dequant_engram_row_to_bf16(
     }
 }
 
-struct PrefetchQueue {
-    tasks: VecDeque<(usize, Vec<u64>)>,
-    in_flight: usize,
+#[inline]
+fn dequant_packed_row(info: &EngramLayerFileInfo, packed: &[u8], out: &mut [bf16]) {
+    let w_bytes = info.row_weight_bytes;
+    dequant_engram_row_to_bf16(&packed[..w_bytes], &packed[w_bytes..], info.is_mxfp4, out);
+}
+
+struct CacheStripe {
+    lru: LruStripe,
+    /// Keys currently being fetched from NVMe by a worker or foreground thread.
+    /// Prevents redundant concurrent `pread`s for duplicate in-flight keys across the 8 workers.
+    in_flight: HashSet<u64>,
+}
+
+struct PrefetchBatch {
+    layer_idx: usize,
+    rows: Vec<u64>,
+    next_idx: AtomicUsize,
+}
+
+struct ForegroundBatch {
+    layer_idx: usize,
+    rows: Vec<u64>,
+    head_dim: usize,
+    w_bytes: usize,
+    is_mxfp4: bool,
+    out_bits: Vec<AtomicU16>,
+    next_idx: AtomicUsize,
+    remaining: Mutex<usize>,
+    done_cv: Condvar,
+    first_err: Mutex<Option<anyhow::Error>>,
+}
+
+struct WorkerQueue {
+    foreground_jobs: VecDeque<Arc<ForegroundBatch>>,
+    prefetch_batches: VecDeque<Arc<PrefetchBatch>>,
+    in_flight_prefetch: usize,
     shutdown: bool,
 }
 
 struct EngramSharedState {
     layers: Vec<OpenLayerBacking>,
-    stripes: Vec<Mutex<LruStripe>>,
+    stripes: Vec<Mutex<CacheStripe>>,
+    stripe_cvs: Vec<Condvar>,
     row_packed_bytes: usize,
+    max_head_dim: usize,
     capacity_rows: usize,
     hits: AtomicU64,
     misses: AtomicU64,
-    prefetch_mu: Mutex<PrefetchQueue>,
-    prefetch_cv: Condvar,
+    disk_reads: AtomicU64,
+    foreground_active: AtomicUsize,
+    queue_mu: Mutex<WorkerQueue>,
+    queue_cv: Condvar,
     prefetch_done_cv: Condvar,
 }
 
+struct InFlightGuard<'a> {
+    shared: &'a EngramSharedState,
+    stripe_idx: usize,
+    key: u64,
+    active: bool,
+}
+
+impl InFlightGuard<'_> {
+    fn complete_with_insert(mut self, packed: &[u8]) {
+        let mut stripe = self.shared.stripes[self.stripe_idx]
+            .lock()
+            .expect("lru stripe poisoned");
+        stripe.lru.insert(self.key, packed);
+        stripe.in_flight.remove(&self.key);
+        self.active = false;
+        self.shared.stripe_cvs[self.stripe_idx].notify_all();
+    }
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            if let Ok(mut stripe) = self.shared.stripes[self.stripe_idx].lock() {
+                stripe.in_flight.remove(&self.key);
+            }
+            self.shared.stripe_cvs[self.stripe_idx].notify_all();
+        }
+    }
+}
+
+struct ForegroundActiveGuard<'a> {
+    shared: &'a EngramSharedState,
+    job: Arc<ForegroundBatch>,
+}
+
+impl Drop for ForegroundActiveGuard<'_> {
+    fn drop(&mut self) {
+        self.shared
+            .foreground_active
+            .fetch_sub(1, Ordering::Release);
+        if let Ok(mut q) = self.shared.queue_mu.lock() {
+            q.foreground_jobs.retain(|j| !Arc::ptr_eq(j, &self.job));
+        }
+    }
+}
+
 impl EngramSharedState {
-    fn fetch_row_packed_into(&self, layer_idx: usize, row: u64, dst: &mut [u8]) -> Result<()> {
+    /// Non-blocking RAM-only probe. Returns `true` and populates `dst` on an LRU hit without
+    /// waiting on in-flight disk I/O or issuing any `pread`.
+    fn try_get_cached_packed(&self, layer_idx: usize, row: u64, dst: &mut [u8]) -> bool {
         let key = cache_key(layer_idx, row);
         let stripe_idx = stripe_for_key(key);
-        {
-            let mut stripe = self.stripes[stripe_idx]
-                .lock()
-                .expect("lru stripe poisoned");
-            if stripe.get_into(key, dst) {
-                self.hits.fetch_add(1, Ordering::Relaxed);
-                return Ok(());
-            }
-        }
-        self.misses.fetch_add(1, Ordering::Relaxed);
-        self.layers[layer_idx].read_row_packed(row, dst)?;
         let mut stripe = self.stripes[stripe_idx]
             .lock()
             .expect("lru stripe poisoned");
-        stripe.insert(key, dst);
+        stripe.lru.get_into(key, dst)
+    }
+
+    fn fetch_row_packed_into(&self, layer_idx: usize, row: u64, dst: &mut [u8]) -> Result<()> {
+        let key = cache_key(layer_idx, row);
+        let stripe_idx = stripe_for_key(key);
+        let guard = {
+            let mut stripe = self.stripes[stripe_idx]
+                .lock()
+                .expect("lru stripe poisoned");
+            loop {
+                if stripe.lru.get_into(key, dst) {
+                    self.hits.fetch_add(1, Ordering::Relaxed);
+                    return Ok(());
+                }
+                if stripe.in_flight.contains(&key) {
+                    stripe = self.stripe_cvs[stripe_idx]
+                        .wait(stripe)
+                        .expect("stripe condvar poisoned");
+                    continue;
+                }
+                stripe.in_flight.insert(key);
+                break InFlightGuard {
+                    shared: self,
+                    stripe_idx,
+                    key,
+                    active: true,
+                };
+            }
+        };
+        self.misses.fetch_add(1, Ordering::Relaxed);
+        self.disk_reads.fetch_add(1, Ordering::Relaxed);
+        self.layers[layer_idx].read_row_packed(row, dst)?;
+        guard.complete_with_insert(dst);
         Ok(())
     }
 
@@ -1112,19 +1336,173 @@ impl EngramSharedState {
         }
         let key = cache_key(layer_idx, row);
         let stripe_idx = stripe_for_key(key);
-        {
-            let stripe = self.stripes[stripe_idx]
-                .lock()
-                .expect("lru stripe poisoned");
-            if stripe.contains(key) {
-                return;
-            }
-        }
-        if self.layers[layer_idx].read_row_packed(row, scratch).is_ok() {
+        let guard = {
             let mut stripe = self.stripes[stripe_idx]
                 .lock()
                 .expect("lru stripe poisoned");
-            stripe.insert(key, scratch);
+            if stripe.lru.capacity == 0
+                || stripe.lru.contains(key)
+                || stripe.in_flight.contains(&key)
+            {
+                return;
+            }
+            stripe.in_flight.insert(key);
+            InFlightGuard {
+                shared: self,
+                stripe_idx,
+                key,
+                active: true,
+            }
+        };
+        self.disk_reads.fetch_add(1, Ordering::Relaxed);
+        if self.layers[layer_idx].read_row_packed(row, scratch).is_ok() {
+            guard.complete_with_insert(scratch);
+        }
+    }
+
+    fn run_foreground_batch(
+        &self,
+        job: &ForegroundBatch,
+        packed: &mut [u8],
+        bf16_row: &mut [bf16],
+    ) {
+        let total = job.rows.len();
+        let row_slice = &mut bf16_row[..job.head_dim];
+        let mut done_here = 0usize;
+        loop {
+            let idx = job.next_idx.fetch_add(1, Ordering::Relaxed);
+            if idx >= total {
+                break;
+            }
+            let row = job.rows[idx];
+            match self.fetch_row_packed_into(job.layer_idx, row, packed) {
+                Ok(()) => {
+                    dequant_engram_row_to_bf16(
+                        &packed[..job.w_bytes],
+                        &packed[job.w_bytes..],
+                        job.is_mxfp4,
+                        row_slice,
+                    );
+                    let dst = &job.out_bits[idx * job.head_dim..(idx + 1) * job.head_dim];
+                    for (slot, &val) in dst.iter().zip(row_slice.iter()) {
+                        slot.store(val.to_bits(), Ordering::Relaxed);
+                    }
+                }
+                Err(err) => {
+                    let mut err_guard = job.first_err.lock().expect("first_err mutex poisoned");
+                    if err_guard.is_none() {
+                        *err_guard = Some(err);
+                    }
+                }
+            }
+            done_here += 1;
+        }
+        if done_here > 0 {
+            let mut rem = job.remaining.lock().expect("remaining mutex poisoned");
+            *rem -= done_here;
+            if *rem == 0 {
+                job.done_cv.notify_all();
+            }
+        }
+    }
+
+    fn help_active_foreground(&self, scratch: &mut [u8], bf16_row: &mut [bf16]) {
+        loop {
+            let maybe_job = {
+                let mut q = self.queue_mu.lock().expect("worker queue mutex poisoned");
+                while let Some(front) = q.foreground_jobs.front() {
+                    if front.next_idx.load(Ordering::Relaxed) >= front.rows.len() {
+                        q.foreground_jobs.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+                q.foreground_jobs.front().cloned()
+            };
+            let Some(job) = maybe_job else {
+                break;
+            };
+            self.run_foreground_batch(&job, scratch, bf16_row);
+        }
+    }
+
+    fn worker_loop(&self) {
+        enum WorkItem {
+            Foreground(Arc<ForegroundBatch>),
+            Prefetch(Arc<PrefetchBatch>),
+            Exit,
+        }
+        let mut scratch = vec![0u8; self.row_packed_bytes];
+        let mut bf16_row = vec![bf16::ZERO; self.max_head_dim];
+        loop {
+            let item = {
+                let mut q = self.queue_mu.lock().expect("worker queue mutex poisoned");
+                loop {
+                    while let Some(front) = q.foreground_jobs.front() {
+                        if front.next_idx.load(Ordering::Relaxed) >= front.rows.len() {
+                            q.foreground_jobs.pop_front();
+                        } else {
+                            break;
+                        }
+                    }
+                    if let Some(job) = q.foreground_jobs.front().cloned() {
+                        break WorkItem::Foreground(job);
+                    }
+                    while let Some(front) = q.prefetch_batches.front() {
+                        if front.next_idx.load(Ordering::Relaxed) >= front.rows.len() {
+                            q.prefetch_batches.pop_front();
+                        } else {
+                            break;
+                        }
+                    }
+                    if q.prefetch_batches.is_empty() && q.in_flight_prefetch == 0 {
+                        self.prefetch_done_cv.notify_all();
+                    }
+                    if let Some(batch) = q.prefetch_batches.front().cloned() {
+                        q.in_flight_prefetch += 1;
+                        break WorkItem::Prefetch(batch);
+                    }
+                    if q.shutdown {
+                        break WorkItem::Exit;
+                    }
+                    q = self
+                        .queue_cv
+                        .wait(q)
+                        .expect("worker queue condvar poisoned");
+                }
+            };
+
+            match item {
+                WorkItem::Foreground(job) => {
+                    self.run_foreground_batch(&job, &mut scratch, &mut bf16_row);
+                }
+                WorkItem::Prefetch(batch) => {
+                    let total = batch.rows.len();
+                    loop {
+                        if self.foreground_active.load(Ordering::Acquire) > 0 {
+                            self.help_active_foreground(&mut scratch, &mut bf16_row);
+                        }
+                        let idx = batch.next_idx.fetch_add(1, Ordering::Relaxed);
+                        if idx >= total {
+                            break;
+                        }
+                        self.prefetch_one_row(batch.layer_idx, batch.rows[idx], &mut scratch);
+                    }
+                    let mut q = self.queue_mu.lock().expect("worker queue mutex poisoned");
+                    q.in_flight_prefetch -= 1;
+                    while let Some(front) = q.prefetch_batches.front() {
+                        if front.next_idx.load(Ordering::Relaxed) >= front.rows.len() {
+                            q.prefetch_batches.pop_front();
+                        } else {
+                            break;
+                        }
+                    }
+                    if q.prefetch_batches.is_empty() && q.in_flight_prefetch == 0 {
+                        self.prefetch_done_cv.notify_all();
+                    }
+                }
+                WorkItem::Exit => return,
+            }
         }
     }
 }
@@ -1147,7 +1525,7 @@ fn advise_random_access(file: &File) {
 fn advise_random_access(_file: &File) {}
 
 /// Zero-copy NVMe disk-offloaded Engram embedding store with striped RAM LRU cache and
-/// background async prefetch workers.
+/// persistent 8-worker async prefetch + parallel foreground miss engine.
 pub struct EngramDiskStore {
     shared: Arc<EngramSharedState>,
     workers: Vec<JoinHandle<()>>,
@@ -1166,10 +1544,12 @@ impl EngramDiskStore {
         );
         let mut layers = Vec::with_capacity(layer_shards.len());
         let mut max_row_packed = 0usize;
+        let mut max_head_dim = 0usize;
 
         for (layer_id, path) in layer_shards {
             let info = parse_engram_layer_header(*layer_id, path)?;
             max_row_packed = max_row_packed.max(info.row_packed_bytes());
+            max_head_dim = max_head_dim.max(info.head_dim);
             let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
             advise_random_access(&file);
             layers.push(OpenLayerBacking {
@@ -1194,59 +1574,42 @@ impl EngramDiskStore {
         let total_cap_rows = cache_budget_bytes.checked_div(max_row_packed).unwrap_or(0);
         let per_stripe = total_cap_rows / CACHE_STRIPES;
         let remainder = total_cap_rows % CACHE_STRIPES;
-        let stripes: Vec<Mutex<LruStripe>> = (0..CACHE_STRIPES)
+        let stripes: Vec<Mutex<CacheStripe>> = (0..CACHE_STRIPES)
             .map(|i| {
                 let cap = per_stripe + usize::from(i < remainder);
-                Mutex::new(LruStripe::new(cap, max_row_packed))
+                Mutex::new(CacheStripe {
+                    lru: LruStripe::new(cap, max_row_packed),
+                    in_flight: HashSet::new(),
+                })
             })
             .collect();
+        let stripe_cvs: Vec<Condvar> = (0..CACHE_STRIPES).map(|_| Condvar::new()).collect();
 
         let shared = Arc::new(EngramSharedState {
             layers,
             stripes,
+            stripe_cvs,
             row_packed_bytes: max_row_packed,
+            max_head_dim,
             capacity_rows: total_cap_rows,
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
-            prefetch_mu: Mutex::new(PrefetchQueue {
-                tasks: VecDeque::new(),
-                in_flight: 0,
+            disk_reads: AtomicU64::new(0),
+            foreground_active: AtomicUsize::new(0),
+            queue_mu: Mutex::new(WorkerQueue {
+                foreground_jobs: VecDeque::new(),
+                prefetch_batches: VecDeque::new(),
+                in_flight_prefetch: 0,
                 shutdown: false,
             }),
-            prefetch_cv: Condvar::new(),
+            queue_cv: Condvar::new(),
             prefetch_done_cv: Condvar::new(),
         });
 
         let mut workers = Vec::with_capacity(PREFETCH_WORKERS);
         for _ in 0..PREFETCH_WORKERS {
             let st = Arc::clone(&shared);
-            let handle = thread::spawn(move || {
-                let mut scratch = vec![0u8; st.row_packed_bytes];
-                loop {
-                    let task = {
-                        let mut q = st.prefetch_mu.lock().expect("prefetch mutex poisoned");
-                        while q.tasks.is_empty() && !q.shutdown {
-                            q = st.prefetch_cv.wait(q).expect("prefetch condvar poisoned");
-                        }
-                        if q.shutdown && q.tasks.is_empty() {
-                            return;
-                        }
-                        let item = q.tasks.pop_front().expect("non-empty queue");
-                        q.in_flight += 1;
-                        item
-                    };
-                    let (layer_idx, rows) = task;
-                    for row in rows {
-                        st.prefetch_one_row(layer_idx, row, &mut scratch);
-                    }
-                    let mut q = st.prefetch_mu.lock().expect("prefetch mutex poisoned");
-                    q.in_flight -= 1;
-                    if q.tasks.is_empty() && q.in_flight == 0 {
-                        st.prefetch_done_cv.notify_all();
-                    }
-                }
-            });
-            workers.push(handle);
+            workers.push(thread::spawn(move || st.worker_loop()));
         }
 
         Ok(Self { shared, workers })
@@ -1324,6 +1687,15 @@ impl EngramDiskStore {
         self.shared.layers.iter().map(|l| l.info.clone()).collect()
     }
 
+    /// Returns the store's internal `layer_idx` for decoder `layer_id` (e.g. `1` or `14`), if opened.
+    #[must_use]
+    pub fn layer_index_by_id(&self, layer_id: usize) -> Option<usize> {
+        self.shared
+            .layers
+            .iter()
+            .position(|l| l.info.layer_id == layer_id)
+    }
+
     /// Current LRU cache hit/miss and occupancy statistics.
     #[must_use]
     pub fn cache_stats(&self) -> EngramCacheStats {
@@ -1331,7 +1703,7 @@ impl EngramDiskStore {
             .shared
             .stripes
             .iter()
-            .map(|s| s.lock().expect("lru stripe poisoned").len())
+            .map(|s| s.lock().expect("lru stripe poisoned").lru.len())
             .sum();
         EngramCacheStats {
             hits: self.shared.hits.load(Ordering::Relaxed),
@@ -1341,45 +1713,86 @@ impl EngramDiskStore {
         }
     }
 
-    /// Dispatches asynchronous background `pread` prefetching of `rows` for `layer_idx`,
-    /// splitting batches across worker threads so NVMe I/O overlaps with GPU layer execution.
+    /// Cumulative number of physical disk row reads issued across foreground fetches and prefetch workers.
+    #[must_use]
+    pub fn disk_reads(&self) -> u64 {
+        self.shared.disk_reads.load(Ordering::Relaxed)
+    }
+
+    /// Dispatches zero-blocking background `pread` prefetching of `rows` for internal `layer_idx`
+    /// across all [`PREFETCH_WORKERS`] (`8`) threads.
     ///
-    /// For prefill-sized batches (`rows.len() > 24`), deduplicates unique row indices and sorts
-    /// them by ascending file offset before dispatching to workers for sequential-friendly I/O.
+    /// For any batch with `rows.len() >= 2`, deduplicates unique row indices and sorts them by
+    /// ascending file offset for NVMe elevator coalescing; per-stripe in-flight tracking ensures
+    /// duplicate keys never trigger redundant disk reads across workers.
     pub fn prefetch_hashes(&self, layer_idx: usize, rows: &[u64]) {
         if rows.is_empty() || layer_idx >= self.shared.layers.len() {
             return;
         }
-        let deduped: Vec<u64>;
-        let work: &[u64] = if rows.len() > PREFILL_DEDUP_THRESHOLD {
+        let work = if rows.len() >= PREFILL_DEDUP_THRESHOLD {
             let mut u = rows.to_vec();
             u.sort_unstable();
             u.dedup();
-            deduped = u;
-            &deduped
+            u
         } else {
-            rows
+            rows.to_vec()
         };
-        let chunk_size = work.len().div_ceil(PREFETCH_WORKERS).max(1);
+        let batch = Arc::new(PrefetchBatch {
+            layer_idx,
+            rows: work,
+            next_idx: AtomicUsize::new(0),
+        });
         let mut q = self
             .shared
-            .prefetch_mu
+            .queue_mu
             .lock()
-            .expect("prefetch mutex poisoned");
-        for chunk in work.chunks(chunk_size) {
-            q.tasks.push_back((layer_idx, chunk.to_vec()));
+            .expect("worker queue mutex poisoned");
+        q.prefetch_batches.push_back(batch);
+        self.shared.queue_cv.notify_all();
+    }
+
+    /// Dispatches zero-blocking background `pread` prefetching of `rows` addressed by decoder
+    /// `layer_id` (e.g. `1` or `14`). No-op if `layer_id` is not hosted by this store.
+    pub fn prefetch_rows(&self, layer_id: usize, rows: &[u64]) {
+        if let Some(layer_idx) = self.layer_index_by_id(layer_id) {
+            self.prefetch_hashes(layer_idx, rows);
         }
-        self.shared.prefetch_cv.notify_all();
+    }
+
+    /// Computes Engram row hashes for candidate `input_ids` at `start_pos` without mutating
+    /// `hasher` and dispatches zero-blocking background `pread` prefetching for decoder `layer_id`.
+    ///
+    /// No-op (`Ok(())`) if `layer_id` is not hosted by this store or not present in `hasher`.
+    pub fn prefetch_for_tokens(
+        &self,
+        layer_id: usize,
+        hasher: &NgramHashState,
+        input_ids: &[u32],
+        start_pos: usize,
+        token_mask: Option<&[bool]>,
+    ) -> Result<()> {
+        let Some(layer_idx) = self.layer_index_by_id(layer_id) else {
+            return Ok(());
+        };
+        if input_ids.is_empty() {
+            return Ok(());
+        }
+        if let Some(rows) =
+            hasher.peek_hashes_for_layer(layer_id, input_ids, start_pos, token_mask)?
+        {
+            self.prefetch_hashes(layer_idx, &rows);
+        }
+        Ok(())
     }
 
     /// Blocks until all queued background prefetch jobs have finished populating the RAM cache.
     pub fn wait_prefetch(&self) {
         let mut q = self
             .shared
-            .prefetch_mu
+            .queue_mu
             .lock()
-            .expect("prefetch mutex poisoned");
-        while !q.tasks.is_empty() || q.in_flight > 0 {
+            .expect("worker queue mutex poisoned");
+        while !q.prefetch_batches.is_empty() || q.in_flight_prefetch > 0 {
             q = self
                 .shared
                 .prefetch_done_cv
@@ -1390,9 +1803,11 @@ impl EngramDiskStore {
 
     /// Fetches and dequantizes `rows` for `layer_idx` into `out` (`rows.len() * head_dim` BF16 values).
     ///
-    /// For prefill-sized batches (`rows.len() > 24`), deduplicates unique row indices and sorts
-    /// them by ascending file offset before issuing parallel `pread` calls, then scatters the
-    /// dequantized BF16 rows back into `out` in original order.
+    /// For any batch with `rows.len() >= 2`, deduplicates unique rows, sorts by ascending file
+    /// offset for NVMe elevator coalescing, serves RAM LRU hits immediately with zero disk I/O
+    /// or thread wakeups, and parallelizes any `>= 2` cache misses across the persistent
+    /// [`PREFETCH_WORKERS`] (`8`) thread pool + caller thread before scattering back in original
+    /// order.
     pub fn fetch_rows_bf16(&self, layer_idx: usize, rows: &[u64], out: &mut [bf16]) -> Result<()> {
         ensure!(
             layer_idx < self.shared.layers.len(),
@@ -1401,86 +1816,171 @@ impl EngramDiskStore {
         );
         let info = &self.shared.layers[layer_idx].info;
         let head_dim = info.head_dim;
-        let w_bytes = info.row_weight_bytes;
-        let is_mxfp4 = info.is_mxfp4;
         ensure!(
             out.len() == rows.len() * head_dim,
             "output BF16 slice len ({}) != rows.len() * head_dim ({})",
             out.len(),
             rows.len() * head_dim
         );
-
-        if rows.len() > PREFILL_DEDUP_THRESHOLD {
-            let mut unique_rows = rows.to_vec();
-            unique_rows.sort_unstable();
-            unique_rows.dedup();
-            let n_unique = unique_rows.len();
-            let mut unique_bf16 = vec![bf16::ZERO; n_unique * head_dim];
-            let packed_len = self.shared.row_packed_bytes;
-
-            if n_unique >= 16 {
-                let n_workers = PREFETCH_WORKERS.min(n_unique);
-                let chunk_rows = n_unique.div_ceil(n_workers);
-                let shared = &self.shared;
-                thread::scope(|scope| -> Result<()> {
-                    let mut handles = Vec::with_capacity(n_workers);
-                    for (row_chunk, out_chunk) in unique_rows
-                        .chunks(chunk_rows)
-                        .zip(unique_bf16.chunks_mut(chunk_rows * head_dim))
-                    {
-                        handles.push(scope.spawn(move || -> Result<()> {
-                            let mut packed = vec![0u8; packed_len];
-                            for (i, &row) in row_chunk.iter().enumerate() {
-                                shared.fetch_row_packed_into(layer_idx, row, &mut packed)?;
-                                dequant_engram_row_to_bf16(
-                                    &packed[..w_bytes],
-                                    &packed[w_bytes..],
-                                    is_mxfp4,
-                                    &mut out_chunk[i * head_dim..(i + 1) * head_dim],
-                                );
-                            }
-                            Ok(())
-                        }));
-                    }
-                    for h in handles {
-                        h.join().expect("engram prefill worker panicked")?;
-                    }
-                    Ok(())
-                })?;
-            } else {
-                let mut packed = vec![0u8; packed_len];
-                for (i, &row) in unique_rows.iter().enumerate() {
-                    self.shared
-                        .fetch_row_packed_into(layer_idx, row, &mut packed)?;
-                    dequant_engram_row_to_bf16(
-                        &packed[..w_bytes],
-                        &packed[w_bytes..],
-                        is_mxfp4,
-                        &mut unique_bf16[i * head_dim..(i + 1) * head_dim],
-                    );
-                }
-            }
-
-            for (i, &row) in rows.iter().enumerate() {
-                let u_idx = unique_rows
-                    .binary_search(&row)
-                    .expect("row present in deduplicated list");
-                out[i * head_dim..(i + 1) * head_dim]
-                    .copy_from_slice(&unique_bf16[u_idx * head_dim..(u_idx + 1) * head_dim]);
-            }
+        if rows.is_empty() {
             return Ok(());
         }
 
         let mut packed = vec![0u8; self.shared.row_packed_bytes];
-        for (i, &row) in rows.iter().enumerate() {
-            self.shared
-                .fetch_row_packed_into(layer_idx, row, &mut packed)?;
-            dequant_engram_row_to_bf16(
-                &packed[..w_bytes],
-                &packed[w_bytes..],
-                is_mxfp4,
-                &mut out[i * head_dim..(i + 1) * head_dim],
+        if rows.len() < PREFILL_DEDUP_THRESHOLD {
+            for (i, &row) in rows.iter().enumerate() {
+                self.shared
+                    .fetch_row_packed_into(layer_idx, row, &mut packed)?;
+                dequant_packed_row(info, &packed, &mut out[i * head_dim..(i + 1) * head_dim]);
+            }
+            return Ok(());
+        }
+
+        let mut unique_rows = rows.to_vec();
+        unique_rows.sort_unstable();
+        unique_rows.dedup();
+        if let Some(&max_row) = unique_rows.last() {
+            ensure!(
+                max_row < info.num_rows,
+                "engram row {max_row} out of range (num_rows={}) for layer {}",
+                info.num_rows,
+                info.layer_id
             );
+        }
+
+        let mut unique_bf16 = vec![bf16::ZERO; unique_rows.len() * head_dim];
+        let mut missed_rows = Vec::new();
+        let mut missed_u_idxs = Vec::new();
+        let mut local_hits = 0u64;
+
+        // Fast RAM-only probe: cache hits perform 0 disk I/O and 0 worker wakeups.
+        for (u_idx, &row) in unique_rows.iter().enumerate() {
+            if self
+                .shared
+                .try_get_cached_packed(layer_idx, row, &mut packed)
+            {
+                local_hits += 1;
+                dequant_packed_row(
+                    info,
+                    &packed,
+                    &mut unique_bf16[u_idx * head_dim..(u_idx + 1) * head_dim],
+                );
+            } else {
+                missed_rows.push(row);
+                missed_u_idxs.push(u_idx);
+            }
+        }
+        if local_hits > 0 {
+            self.shared.hits.fetch_add(local_hits, Ordering::Relaxed);
+        }
+
+        match missed_rows.len() {
+            0 => {}
+            1 => {
+                let u_idx = missed_u_idxs[0];
+                self.shared
+                    .fetch_row_packed_into(layer_idx, missed_rows[0], &mut packed)?;
+                dequant_packed_row(
+                    info,
+                    &packed,
+                    &mut unique_bf16[u_idx * head_dim..(u_idx + 1) * head_dim],
+                );
+            }
+            _ => {
+                self.fetch_missed_rows_parallel(
+                    layer_idx,
+                    missed_rows,
+                    &missed_u_idxs,
+                    info,
+                    &mut packed,
+                    &mut unique_bf16,
+                )?;
+            }
+        }
+
+        for (i, &row) in rows.iter().enumerate() {
+            let u_idx = unique_rows
+                .binary_search(&row)
+                .expect("row present in deduplicated list");
+            out[i * head_dim..(i + 1) * head_dim]
+                .copy_from_slice(&unique_bf16[u_idx * head_dim..(u_idx + 1) * head_dim]);
+        }
+        Ok(())
+    }
+
+    fn fetch_missed_rows_parallel(
+        &self,
+        layer_idx: usize,
+        missed_rows: Vec<u64>,
+        missed_u_idxs: &[usize],
+        info: &EngramLayerFileInfo,
+        packed: &mut [u8],
+        unique_bf16: &mut [bf16],
+    ) -> Result<()> {
+        let head_dim = info.head_dim;
+        let n_miss = missed_rows.len();
+        // `missed_rows` preserves strictly ascending file-offset order from `unique_rows`.
+        let out_bits: Vec<AtomicU16> = (0..n_miss * head_dim).map(|_| AtomicU16::new(0)).collect();
+        let job = Arc::new(ForegroundBatch {
+            layer_idx,
+            rows: missed_rows,
+            head_dim,
+            w_bytes: info.row_weight_bytes,
+            is_mxfp4: info.is_mxfp4,
+            out_bits,
+            next_idx: AtomicUsize::new(0),
+            remaining: Mutex::new(n_miss),
+            done_cv: Condvar::new(),
+            first_err: Mutex::new(None),
+        });
+
+        self.shared
+            .foreground_active
+            .fetch_add(1, Ordering::Release);
+        let _active_guard = ForegroundActiveGuard {
+            shared: &self.shared,
+            job: Arc::clone(&job),
+        };
+        {
+            let mut q = self
+                .shared
+                .queue_mu
+                .lock()
+                .expect("worker queue mutex poisoned");
+            q.foreground_jobs.push_back(Arc::clone(&job));
+            self.shared.queue_cv.notify_all();
+        }
+
+        // Caller thread participates directly so progress never stalls on worker wakeups.
+        let mut bf16_row = vec![bf16::ZERO; head_dim];
+        self.shared
+            .run_foreground_batch(&job, packed, &mut bf16_row);
+
+        // Wait for any remaining in-flight rows being completed by pool workers.
+        {
+            let mut rem = job.remaining.lock().expect("remaining mutex poisoned");
+            while *rem > 0 {
+                rem = job
+                    .done_cv
+                    .wait(rem)
+                    .expect("foreground done condvar poisoned");
+            }
+        }
+        if let Some(err) = job
+            .first_err
+            .lock()
+            .expect("first_err mutex poisoned")
+            .take()
+        {
+            return Err(err);
+        }
+
+        for (m_idx, &u_idx) in missed_u_idxs.iter().enumerate() {
+            let src = &job.out_bits[m_idx * head_dim..(m_idx + 1) * head_dim];
+            let dst = &mut unique_bf16[u_idx * head_dim..(u_idx + 1) * head_dim];
+            for (d, s) in dst.iter_mut().zip(src.iter()) {
+                *d = bf16::from_bits(s.load(Ordering::Relaxed));
+            }
         }
         Ok(())
     }
@@ -1504,11 +2004,11 @@ impl Drop for EngramDiskStore {
         {
             let mut q = self
                 .shared
-                .prefetch_mu
+                .queue_mu
                 .lock()
-                .expect("prefetch mutex poisoned");
+                .expect("worker queue mutex poisoned");
             q.shutdown = true;
-            self.shared.prefetch_cv.notify_all();
+            self.shared.queue_cv.notify_all();
         }
         for handle in self.workers.drain(..) {
             let _ = handle.join();
@@ -1973,9 +2473,181 @@ mod tests {
         let store_pf = EngramDiskStore::open_layers(&[(1, shard)], 256 * 1024).unwrap();
         store_pf.prefetch_hashes(0, &query_rows);
         store_pf.wait_prefetch();
+        let reads_after_prefetch = store_pf.disk_reads();
+        assert_eq!(reads_after_prefetch, expected_unique.len() as u64);
         let cached_out = store_pf.fetch_rows_bf16_vec(0, &query_rows).unwrap();
         assert_eq!(cached_out, batch_out);
         assert_eq!(store_pf.cache_stats().misses, 0);
         assert_eq!(store_pf.cache_stats().hits, expected_unique.len() as u64);
+        assert_eq!(
+            store_pf.disk_reads(),
+            reads_after_prefetch,
+            "cache hits must issue zero disk reads"
+        );
+    }
+
+    #[test]
+    fn parallel_decode_m1_16_misses_and_m8_128_misses_bit_exact_and_zero_io_on_hits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let num_rows = 256usize;
+        let head_dim = 64usize; // 2 blocks of 32
+        let mut w_mxfp4 = vec![0u8; num_rows * (head_dim / 2)];
+        let mut s_mxfp4 = vec![0u8; num_rows * (head_dim / 32)];
+        for r in 0..num_rows {
+            for j in 0..(head_dim / 2) {
+                w_mxfp4[r * (head_dim / 2) + j] =
+                    ((r.wrapping_mul(31) ^ j.wrapping_mul(13) ^ 0x5A) & 0xFF) as u8;
+            }
+            s_mxfp4[r * 2] = 124 + (r % 7) as u8;
+            s_mxfp4[r * 2 + 1] = 125 + (r % 6) as u8;
+        }
+        let shard = tmp.path().join("engram_parallel_decode.safetensors");
+        write_synthetic_engram_shard(&shard, 1, num_rows, head_dim, true, &w_mxfp4, &s_mxfp4);
+
+        // Single-threaded direct per-row oracle (1 row at a time, bypassing parallel path).
+        let store_ref = EngramDiskStore::open_layers(&[(1, shard.clone())], 0).unwrap();
+        let fetch_ref = |rows: &[u64]| -> Vec<bf16> {
+            let mut out = Vec::with_capacity(rows.len() * head_dim);
+            for &r in rows {
+                out.extend_from_slice(&store_ref.fetch_rows_bf16_vec(0, &[r]).unwrap());
+            }
+            out
+        };
+
+        // 1. M=1 cold decode batch: 16 distinct unsorted misses (formerly <= 24 single-threaded!).
+        let m1_rows: Vec<u64> = (0..16u64)
+            .map(|i| ((15 - i) * 13 + 5) % num_rows as u64)
+            .collect();
+        let m1_ref = fetch_ref(&m1_rows);
+
+        let store_m1 = EngramDiskStore::open_layers(&[(1, shard.clone())], 512 * 1024).unwrap();
+        let m1_out = store_m1.fetch_rows_bf16_vec(0, &m1_rows).unwrap();
+        assert_eq!(m1_out.len(), m1_ref.len());
+        for (i, (a, b)) in m1_out.iter().zip(&m1_ref).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "M=1 bit mismatch at elem {i}");
+        }
+        assert_eq!(store_m1.cache_stats().misses, 16);
+        assert_eq!(store_m1.disk_reads(), 16);
+
+        // Repeat M=1 fetch -> 100% cache hit, zero disk I/O!
+        let m1_hit = store_m1.fetch_rows_bf16_vec(0, &m1_rows).unwrap();
+        assert_eq!(m1_hit, m1_ref);
+        assert_eq!(store_m1.cache_stats().hits, 16);
+        assert_eq!(store_m1.cache_stats().misses, 16);
+        assert_eq!(
+            store_m1.disk_reads(),
+            16,
+            "M=1 cache hit must do 0 disk I/O"
+        );
+
+        // 2. M=8 cold speculative verify batch: 128 distinct unsorted misses.
+        let m8_rows: Vec<u64> = (0..128u64)
+            .map(|i| ((127 - i) * 19 + 11) % num_rows as u64)
+            .collect();
+        let m8_ref = fetch_ref(&m8_rows);
+
+        let store_m8 = EngramDiskStore::open_layers(&[(1, shard.clone())], 512 * 1024).unwrap();
+        let m8_out = store_m8.fetch_rows_bf16_vec(0, &m8_rows).unwrap();
+        assert_eq!(m8_out.len(), m8_ref.len());
+        for (i, (a, b)) in m8_out.iter().zip(&m8_ref).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "M=8 bit mismatch at elem {i}");
+        }
+        assert_eq!(store_m8.cache_stats().misses, 128);
+        assert_eq!(store_m8.disk_reads(), 128);
+
+        // Repeat M=8 fetch -> 100% cache hit, zero disk I/O!
+        let m8_hit = store_m8.fetch_rows_bf16_vec(0, &m8_rows).unwrap();
+        assert_eq!(m8_hit, m8_ref);
+        assert_eq!(store_m8.cache_stats().hits, 128);
+        assert_eq!(store_m8.cache_stats().misses, 128);
+        assert_eq!(
+            store_m8.disk_reads(),
+            128,
+            "M=8 cache hit must do 0 disk I/O"
+        );
+
+        // 3. Duplicate in-flight prefetch + concurrent foreground fetch must coalesce cleanly
+        //    with bit-exact output and zero redundant disk reads (disk_reads == 128).
+        let store_race = EngramDiskStore::open_layers(&[(1, shard)], 512 * 1024).unwrap();
+        // Queue duplicate overlapping prefetch batches across all 8 workers.
+        store_race.prefetch_rows(1, &m8_rows);
+        store_race.prefetch_rows(1, &m8_rows);
+        // Immediately race foreground fetch against the active prefetch workers!
+        let race_out = store_race.fetch_rows_bf16_vec(0, &m8_rows).unwrap();
+        store_race.wait_prefetch();
+        assert_eq!(race_out, m8_ref);
+        assert_eq!(
+            store_race.disk_reads(),
+            128,
+            "in-flight deduplication must prevent redundant disk reads across 8 workers"
+        );
+    }
+
+    #[test]
+    fn prefetch_for_tokens_is_non_mutating_and_warms_exact_rows() {
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = EngramLayout::build(vec![1, 14], 4, 32, 2, 32, &[]).unwrap();
+        let num_rows = usize::try_from(layout.num_embeddings[0]).unwrap();
+        let head_dim = 32usize;
+        let mut w_mxfp4 = vec![0u8; num_rows * (head_dim / 2)];
+        let mut s_mxfp4 = vec![0u8; num_rows * (head_dim / 32)];
+        for r in 0..num_rows {
+            w_mxfp4[r * 16..(r + 1) * 16].fill(((r * 7 + 3) & 0xFF) as u8);
+            s_mxfp4[r] = 127;
+        }
+        let shard1 = tmp.path().join("engram_l1.safetensors");
+        write_synthetic_engram_shard(&shard1, 1, num_rows, head_dim, true, &w_mxfp4, &s_mxfp4);
+
+        let token_map = vec![0, 1, 2, 3, 4, 5, 6, 7];
+        let mut hasher = NgramHashState::new(layout.clone(), token_map, 8, 2).unwrap();
+        let _ = hasher.hash_tokens(&[1, 3, 4], 0, None).unwrap();
+        let len_before = hasher.len();
+
+        let store = EngramDiskStore::open_layers(&[(1, shard1)], 512 * 1024).unwrap();
+        // Prefetch candidate tokens [5, 6] for layer 1 without mutating hasher.
+        store
+            .prefetch_for_tokens(1, &hasher, &[5, 6], len_before, None)
+            .unwrap();
+        assert_eq!(
+            hasher.len(),
+            len_before,
+            "prefetch_for_tokens must not mutate NgramHashState"
+        );
+        // Prefetching an unhosted layer_id is a clean no-op.
+        store
+            .prefetch_for_tokens(14, &hasher, &[5, 6], len_before, None)
+            .unwrap();
+        store.wait_prefetch();
+
+        let expected_hashes = hasher.hash_tokens(&[5, 6], len_before, None).unwrap();
+        let mut unique = expected_hashes[0].clone();
+        unique.sort_unstable();
+        unique.dedup();
+        let reads_before = store.disk_reads();
+        assert_eq!(reads_before, unique.len() as u64);
+
+        let _out = store.fetch_rows_bf16_vec(0, &expected_hashes[0]).unwrap();
+        assert_eq!(store.cache_stats().misses, 0);
+        assert_eq!(store.cache_stats().hits, unique.len() as u64);
+        assert_eq!(store.disk_reads(), reads_before);
+    }
+
+    #[test]
+    fn parse_engram_cache_mib_handles_defaults_custom_and_invalid() {
+        assert_eq!(
+            parse_engram_cache_mib(None).unwrap(),
+            DEFAULT_ENGRAM_CACHE_BYTES
+        );
+        assert_eq!(
+            parse_engram_cache_mib(Some("  ")).unwrap(),
+            DEFAULT_ENGRAM_CACHE_BYTES
+        );
+        assert_eq!(parse_engram_cache_mib(Some("0")).unwrap(), 0);
+        assert_eq!(
+            parse_engram_cache_mib(Some("10240")).unwrap(),
+            10 * 1024 * 1024 * 1024
+        );
+        assert!(parse_engram_cache_mib(Some("-1")).is_err());
+        assert!(parse_engram_cache_mib(Some("abc")).is_err());
     }
 }

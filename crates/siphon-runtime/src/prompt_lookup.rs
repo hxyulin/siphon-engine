@@ -25,6 +25,13 @@
 pub const DEFAULT_INITIAL_LOOKUP_DRAFT: usize = 7;
 /// Default draft cap for `T_TILE=8` verification tiles (`1 bonus + 7 draft = 8`).
 pub const DEFAULT_TILE8_MAX_DRAFT: usize = DEFAULT_INITIAL_LOOKUP_DRAFT;
+/// Minimum exact suffix match length (`>= 6` tokens) required to trigger a high-confidence burst
+/// draft beyond [`DEFAULT_TILE8_MAX_DRAFT`].
+pub const PROMPT_LOOKUP_BURST_MIN_NGRAM: usize = 6;
+/// Default dynamic burst draft cap (`16`, so `1 bonus + 16 draft = 17` verified in ONE forward pass).
+pub const PROMPT_LOOKUP_BURST_MAX_DRAFT: usize = 16;
+/// Upper configurable cap (`24`) for [`PromptLookup::draft_burst_with_meta`].
+pub const PROMPT_LOOKUP_BURST_CAP_LIMIT: usize = 24;
 /// Intermediate copy-streak draft cap (tier 1) before escalating to [`MAX_LOOKUP_DRAFT`].
 pub const MID_STREAK_LOOKUP_DRAFT: usize = 15;
 /// Maximum draft tokens proposed by prompt lookup during a sustained copy streak (`31`).
@@ -861,6 +868,32 @@ impl PromptLookup {
         }
     }
 
+    /// Zero-sync immutable (`&self`) dynamic-burst draft over already-observed history:
+    ///
+    /// - When a long exact suffix match is found (`matched_ngram >= PROMPT_LOOKUP_BURST_MIN_NGRAM`,
+    ///   i.e., `>= 6` trailing tokens), bursts up to
+    ///   `burst_max_draft.clamp(base_max_draft, PROMPT_LOOKUP_BURST_CAP_LIMIT)` continuation tokens
+    ///   (default `16`, verifying `M = 17` tokens in ONE forward pass!).
+    /// - Otherwise caps continuation length at `base_max_draft` (default `7` for `T_TILE=8`).
+    #[must_use]
+    pub fn draft_burst_with_meta(
+        &self,
+        hint_tok: Option<u32>,
+        base_max_draft: usize,
+        burst_max_draft: usize,
+    ) -> PromptLookupDraft {
+        let eff_base = base_max_draft.min(PROMPT_LOOKUP_BURST_CAP_LIMIT);
+        if eff_base == 0 {
+            return PromptLookupDraft::empty();
+        }
+        let eff_burst = burst_max_draft.clamp(eff_base, PROMPT_LOOKUP_BURST_CAP_LIMIT);
+        let mut draft = self.draft_observed_with_meta(hint_tok, eff_burst);
+        if draft.matched_ngram < PROMPT_LOOKUP_BURST_MIN_NGRAM {
+            draft.tokens.truncate(eff_base);
+        }
+        draft
+    }
+
     /// Records the outcome of a speculative round:
     /// - `drafted > 0`: updates lookup hit counters and streak/cooldown state.
     /// - `drafted == 0`: marks a non-lookup round (resets streak and decays cooldown).
@@ -1412,5 +1445,50 @@ mod tests {
             elapsed,
             avg_us
         );
+    }
+
+    #[test]
+    fn draft_burst_with_meta_escalates_on_6gram_and_respects_caps() {
+        let mut pl = PromptLookup::new(true);
+        // Span of 40 unique tokens [1000..1040].
+        let span: Vec<u32> = (1000..1040).collect();
+        pl.observe_slice(&span);
+
+        // 1. 4-gram match (< 6) stays capped at base_max_draft = 7.
+        pl.observe_slice(&[9999, 1000, 1001, 1002, 1003]);
+        let d4 =
+            pl.draft_burst_with_meta(None, DEFAULT_TILE8_MAX_DRAFT, PROMPT_LOOKUP_BURST_MAX_DRAFT);
+        assert!(d4.is_exact_span);
+        assert_eq!(d4.matched_ngram, 4);
+        assert_eq!(d4.len(), DEFAULT_TILE8_MAX_DRAFT);
+        assert_eq!(d4.tokens, span[4..4 + DEFAULT_TILE8_MAX_DRAFT]);
+
+        // 2. 6-gram exact suffix match bursts to K = 16!
+        pl.observe_slice(&[1004, 1005]);
+        let d6 =
+            pl.draft_burst_with_meta(None, DEFAULT_TILE8_MAX_DRAFT, PROMPT_LOOKUP_BURST_MAX_DRAFT);
+        assert!(d6.is_exact_span);
+        assert_eq!(d6.matched_ngram, 6);
+        assert_eq!(d6.len(), PROMPT_LOOKUP_BURST_MAX_DRAFT);
+        assert_eq!(d6.tokens, span[6..6 + PROMPT_LOOKUP_BURST_MAX_DRAFT]);
+
+        // 3. Configurable burst cap up to 24 (and clamped at 24 when caller passes > 24).
+        let d24 = pl.draft_burst_with_meta(None, DEFAULT_TILE8_MAX_DRAFT, 32);
+        assert_eq!(d24.len(), PROMPT_LOOKUP_BURST_CAP_LIMIT);
+        assert_eq!(d24.tokens, span[6..6 + PROMPT_LOOKUP_BURST_CAP_LIMIT]);
+
+        // 4. T1 hint disambiguates burst matches cleanly.
+        let d_hint_ok = pl.draft_burst_with_meta(
+            Some(1006),
+            DEFAULT_TILE8_MAX_DRAFT,
+            PROMPT_LOOKUP_BURST_MAX_DRAFT,
+        );
+        assert_eq!(d_hint_ok.len(), PROMPT_LOOKUP_BURST_MAX_DRAFT);
+        let d_hint_miss = pl.draft_burst_with_meta(
+            Some(4242),
+            DEFAULT_TILE8_MAX_DRAFT,
+            PROMPT_LOOKUP_BURST_MAX_DRAFT,
+        );
+        assert!(d_hint_miss.is_empty());
     }
 }
