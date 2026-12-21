@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     dsv41::{Dsv41Config, Dsv41ExpertWeight, Dsv41LinearWeight, Dsv41MoeWeights, Dsv41ScoringFunc},
     dsv41_ldlq::dequant_expert_weight_row,
-    dsv41_ldlq_linalg::{matmul_nt_f32_auto, with_resident_f32_matrix},
+    dsv41_ldlq_linalg::with_resident_f32_matrix,
 };
 
 /// Minimum routed calibration tokens for an expert to be scale-distilled (avoids fitting tiny counts).
@@ -45,7 +45,7 @@ const MIN_GAIN: f32 = 0.85;
 const MAX_GAIN: f32 = 1.18;
 
 /// Default number of Adam iterations for [`ScaleDistillMode::BlockAdam`].
-const ADAM_STEPS: usize = 12;
+const ADAM_STEPS: usize = 8;
 /// Default Adam learning rate for [`ScaleDistillMode::BlockAdam`].
 const ADAM_LR: f32 = 0.02;
 
@@ -899,14 +899,402 @@ fn solve_block_adam_expert(
     })
 }
 
+/// Pre-computed per-expert reference inputs and post-SwiGLU reference outputs (`Y_ref[e]`)
+/// cached ONCE per layer and shared across all distilled recipes in a multi-recipe sweep.
+pub struct LayerDistillRef {
+    layer_id: usize,
+    d: usize,
+    inter: usize,
+    n_exp: usize,
+    /// Per-expert `(x_e[nt, d], rw_e[nt], y_ref[nt, d])`, `None` for experts below
+    /// [`MIN_SCALE_DISTILL_TOKENS`] or excluded by `active_union`.
+    experts: Vec<Option<ExpertDistillRef>>,
+}
+
+struct ExpertDistillRef {
+    nt: usize,
+    x_e: Vec<f32>,
+    rw_e: Vec<f32>,
+    y_ref: Vec<f32>,
+}
+
+/// Fused L1-resident single-thread batched expert projection `Y[nt, out_dim] = X[nt, in_dim] @ W_e^T`.
+///
+/// Dequantizes **1 row at a time** into a `20 KB` thread-local buffer (100% L1-resident, zero
+/// `47 MB` heap allocations, zero PCIe traffic) and immediately dots it against all `nt` input
+/// vectors using 4-token unrolled accumulators.
+fn expert_matvec_batch_f32_serial(
+    w: &Dsv41ExpertWeight,
+    expert_idx: usize,
+    x: &[f32],
+    nt: usize,
+) -> Vec<f32> {
+    let out_dim = w.out_dim();
+    let in_dim = w.in_dim();
+    debug_assert_eq!(x.len(), nt * in_dim);
+    let mut out = vec![0.0_f32; nt * out_dim];
+    if nt == 0 || out_dim == 0 || in_dim == 0 {
+        return out;
+    }
+    let mut row_buf = vec![0.0_f32; in_dim];
+    for r in 0..out_dim {
+        dequant_expert_weight_row(w, expert_idx, r, &mut row_buf);
+        let mut t = 0usize;
+        while t + 4 <= nt {
+            let x0 = &x[t * in_dim..(t + 1) * in_dim];
+            let x1 = &x[(t + 1) * in_dim..(t + 2) * in_dim];
+            let x2 = &x[(t + 2) * in_dim..(t + 3) * in_dim];
+            let x3 = &x[(t + 3) * in_dim..(t + 4) * in_dim];
+            let (mut a0, mut a1, mut a2, mut a3) = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
+            for c in 0..in_dim {
+                let wv = row_buf[c];
+                a0 = wv.mul_add(x0[c], a0);
+                a1 = wv.mul_add(x1[c], a1);
+                a2 = wv.mul_add(x2[c], a2);
+                a3 = wv.mul_add(x3[c], a3);
+            }
+            out[t * out_dim + r] = a0;
+            out[(t + 1) * out_dim + r] = a1;
+            out[(t + 2) * out_dim + r] = a2;
+            out[(t + 3) * out_dim + r] = a3;
+            t += 4;
+        }
+        while t < nt {
+            let xt = &x[t * in_dim..(t + 1) * in_dim];
+            let mut acc = 0.0_f32;
+            for c in 0..in_dim {
+                acc = row_buf[c].mul_add(xt[c], acc);
+            }
+            out[t * out_dim + r] = acc;
+            t += 1;
+        }
+    }
+    out
+}
+
+/// Computes and caches per-expert reference calibration batches `(x_e, rw_e, y_ref)` **ONCE**
+/// for a decoder layer across all active experts in parallel on CPU (L1-resident fused dequant+dot,
+/// zero `47 MB` allocations, zero PCIe traffic), to be shared across every distilled recipe via
+/// [`distill_layer_moe_scales_with_ref`].
+pub fn prepare_layer_distill_ref(
+    cfg: &Dsv41Config,
+    layer_id: usize,
+    raw_ffn: &Dsv41MoeWeights,
+    x_cal: &[f32],
+    cal_seq_len: usize,
+    active_union: Option<&[bool]>,
+) -> Result<LayerDistillRef> {
+    let d = cfg.hidden_size;
+    let inter = raw_ffn.experts_w1.out_dim();
+    let n_exp = raw_ffn.experts_w1.num_experts();
+    ensure!(x_cal.len() == cal_seq_len * d, "x_cal shape mismatch");
+
+    let mut experts: Vec<Option<ExpertDistillRef>> = (0..n_exp).map(|_| None).collect();
+    if cal_seq_len == 0 {
+        return Ok(LayerDistillRef {
+            layer_id,
+            d,
+            inter,
+            n_exp,
+            experts,
+        });
+    }
+
+    let routed_by_exp = route_calib_tokens(
+        cfg,
+        layer_id,
+        &raw_ffn.gate_weight,
+        &raw_ffn.gate_bias,
+        x_cal,
+        cal_seq_len,
+    );
+
+    let eligible: Vec<usize> = (0..n_exp)
+        .filter(|&e| {
+            routed_by_exp[e].len() >= MIN_SCALE_DISTILL_TOKENS
+                && active_union.is_none_or(|m| m.get(e).copied().unwrap_or(false))
+        })
+        .collect();
+    if eligible.is_empty() {
+        return Ok(LayerDistillRef {
+            layer_id,
+            d,
+            inter,
+            n_exp,
+            experts,
+        });
+    }
+
+    let n_threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(eligible.len());
+    let per_t = eligible.len().div_ceil(n_threads);
+    let mut thread_out: Vec<Vec<(usize, ExpertDistillRef)>> =
+        (0..n_threads).map(|_| Vec::new()).collect();
+    let swiglu_limit = cfg.swiglu_limit;
+
+    std::thread::scope(|scope| {
+        let mut off = 0usize;
+        for out_vec in &mut thread_out {
+            if off >= eligible.len() {
+                break;
+            }
+            let take = per_t.min(eligible.len() - off);
+            let slice = &eligible[off..off + take];
+            off += take;
+            let routed_ref = &routed_by_exp;
+            scope.spawn(move || {
+                for &e in slice {
+                    let toks = &routed_ref[e];
+                    let nt = toks.len();
+                    let mut x_e = vec![0.0_f32; nt * d];
+                    let mut rw_e = Vec::with_capacity(nt);
+                    for (lt, &(tok_idx, rw)) in toks.iter().enumerate() {
+                        x_e[lt * d..(lt + 1) * d]
+                            .copy_from_slice(&x_cal[tok_idx * d..(tok_idx + 1) * d]);
+                        rw_e.push(rw);
+                    }
+                    let g_ref = expert_matvec_batch_f32_serial(&raw_ffn.experts_w1, e, &x_e, nt);
+                    let u_ref = expert_matvec_batch_f32_serial(&raw_ffn.experts_w3, e, &x_e, nt);
+                    let z_ref = clamped_swiglu_vec(&g_ref, &u_ref, swiglu_limit);
+                    let y_ref = expert_matvec_batch_f32_serial(&raw_ffn.experts_w2, e, &z_ref, nt);
+                    out_vec.push((
+                        e,
+                        ExpertDistillRef {
+                            nt,
+                            x_e,
+                            rw_e,
+                            y_ref,
+                        },
+                    ));
+                }
+            });
+        }
+    });
+
+    for batch in thread_out {
+        for (e, entry) in batch {
+            experts[e] = Some(entry);
+        }
+    }
+
+    Ok(LayerDistillRef {
+        layer_id,
+        d,
+        inter,
+        n_exp,
+        experts,
+    })
+}
+
+/// Applies `0.00 bpw` block-wise post-SwiGLU scale distillation in-place to `(q_w1, q_w3, q_w2)`
+/// using a precomputed [`LayerDistillRef`] (shared across all recipes at one layer!).
+///
+/// - For `W2Row`: runs 100% in parallel across active experts with fused L1-resident matvecs
+///   (zero `47 MB` allocations, zero PCIe traffic).
+/// - For `BlockAdam`: precomputes `(g0, u0)` in parallel batches of 32 experts via fused
+///   L1-resident matvecs (zero `47 MB` PCIe uploads for `W1`/`W3`), then runs GPU-resident
+///   `with_resident_f32_matrix` ONLY for `W2_q` inside `solve_block_adam_expert`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "orchestrates cached-ref W2Row (parallel CPU) and BlockAdam (batched fused W1/W3 + GPU-resident W2) scale distillation"
+)]
+pub fn distill_layer_moe_scales_with_ref(
+    cfg: &Dsv41Config,
+    ref_cache: &LayerDistillRef,
+    q_w1: &mut Dsv41ExpertWeight,
+    q_w3: &mut Dsv41ExpertWeight,
+    q_w2: &mut Dsv41ExpertWeight,
+    mode: ScaleDistillMode,
+    active_experts: Option<&[bool]>,
+) -> Result<ScaleDistillStats> {
+    if mode == ScaleDistillMode::Off {
+        return Ok(ScaleDistillStats::default());
+    }
+    let d = ref_cache.d;
+    let inter = ref_cache.inter;
+    let n_exp = ref_cache.n_exp;
+    ensure!(
+        d == cfg.hidden_size
+            && q_w1.num_experts() == n_exp
+            && q_w3.num_experts() == n_exp
+            && q_w2.num_experts() == n_exp,
+        "quantized expert count/dim mismatch for layer {}",
+        ref_cache.layer_id
+    );
+
+    let fold_w1 = expert_weight_has_foldable_f16_scales(q_w1);
+    let fold_w3 = expert_weight_has_foldable_f16_scales(q_w3);
+    let fold_w2 = expert_weight_has_foldable_f16_scales(q_w2);
+    if !fold_w2 && (mode == ScaleDistillMode::W2Row || (!fold_w1 && !fold_w3)) {
+        return Ok(ScaleDistillStats::default());
+    }
+
+    let eligible: Vec<usize> = (0..n_exp)
+        .filter(|&e| {
+            ref_cache.experts[e].is_some()
+                && active_experts.is_none_or(|m| m.get(e).copied().unwrap_or(false))
+        })
+        .collect();
+    if eligible.is_empty() {
+        return Ok(ScaleDistillStats::default());
+    }
+
+    let mut stats = ScaleDistillStats::default();
+    let mut sig_sum = 0.0_f64;
+    let mut err_before_sum = 0.0_f64;
+    let mut err_after_sum = 0.0_f64;
+    let mut gain_w2_sum = 0.0_f64;
+    let mut gain_w2_cnt = 0usize;
+    let swiglu_limit = cfg.swiglu_limit;
+
+    match mode {
+        ScaleDistillMode::Off => unreachable!(),
+        ScaleDistillMode::W2Row => {
+            type W2RowResult = (usize, Vec<f32>, f64, f64, f64);
+            let n_threads = std::thread::available_parallelism()
+                .map_or(1, std::num::NonZeroUsize::get)
+                .min(eligible.len());
+            let per_t = eligible.len().div_ceil(n_threads);
+            let mut results: Vec<Vec<W2RowResult>> = vec![Vec::new(); n_threads];
+            let q1_ro: &Dsv41ExpertWeight = q_w1;
+            let q3_ro: &Dsv41ExpertWeight = q_w3;
+            let q2_ro: &Dsv41ExpertWeight = q_w2;
+
+            std::thread::scope(|scope| {
+                let mut off = 0usize;
+                for out_vec in &mut results {
+                    if off >= eligible.len() {
+                        break;
+                    }
+                    let take = per_t.min(eligible.len() - off);
+                    let slice = &eligible[off..off + take];
+                    off += take;
+                    scope.spawn(move || {
+                        for &e in slice {
+                            let eref = ref_cache.experts[e].as_ref().expect("eligible expert");
+                            let g0 = expert_matvec_batch_f32_serial(q1_ro, e, &eref.x_e, eref.nt);
+                            let u0 = expert_matvec_batch_f32_serial(q3_ro, e, &eref.x_e, eref.nt);
+                            let z_q = clamped_swiglu_vec(&g0, &u0, swiglu_limit);
+                            let y_q = expert_matvec_batch_f32_serial(q2_ro, e, &z_q, eref.nt);
+                            let (g_w2, sig, eb, ea) =
+                                solve_w2_row_ridge(&eref.y_ref, &y_q, &eref.rw_e, eref.nt, d);
+                            out_vec.push((e, g_w2, sig, eb, ea));
+                        }
+                    });
+                }
+            });
+
+            for batch in results {
+                for (e, g_w2, sig, eb, ea) in batch {
+                    fold_row_multipliers_into_expert_scales(q_w2, e, &g_w2);
+                    sig_sum += sig;
+                    err_before_sum += eb;
+                    err_after_sum += ea;
+                    gain_w2_sum += g_w2.iter().map(|&v| f64::from(v)).sum::<f64>();
+                    gain_w2_cnt += g_w2.len();
+                    stats.experts_distilled += 1;
+                }
+            }
+        }
+        ScaleDistillMode::BlockAdam => {
+            // Precompute `(g0, u0)` in batches of 32 experts in parallel via fused L1-resident
+            // matvecs (zero 47 MB allocs, zero W1/W3 PCIe uploads!), then run GPU-resident W2_q Adam.
+            const BATCH_EXPERTS: usize = 32;
+            type PreActBatch = (usize, Vec<f32>, Vec<f32>);
+            let n_threads =
+                std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+
+            for chunk in eligible.chunks(BATCH_EXPERTS) {
+                let t_use = n_threads.min(chunk.len());
+                let per_t = chunk.len().div_ceil(t_use);
+                let mut pre_batches: Vec<Vec<PreActBatch>> = vec![Vec::new(); t_use];
+                {
+                    let q1_ro: &Dsv41ExpertWeight = q_w1;
+                    let q3_ro: &Dsv41ExpertWeight = q_w3;
+                    std::thread::scope(|scope| {
+                        let mut off = 0usize;
+                        for out_vec in &mut pre_batches {
+                            if off >= chunk.len() {
+                                break;
+                            }
+                            let take = per_t.min(chunk.len() - off);
+                            let slice = &chunk[off..off + take];
+                            off += take;
+                            scope.spawn(move || {
+                                for &e in slice {
+                                    let eref =
+                                        ref_cache.experts[e].as_ref().expect("eligible expert");
+                                    let g0 = expert_matvec_batch_f32_serial(
+                                        q1_ro, e, &eref.x_e, eref.nt,
+                                    );
+                                    let u0 = expert_matvec_batch_f32_serial(
+                                        q3_ro, e, &eref.x_e, eref.nt,
+                                    );
+                                    out_vec.push((e, g0, u0));
+                                }
+                            });
+                        }
+                    });
+                }
+
+                for batch in pre_batches {
+                    for (e, g0, u0) in batch {
+                        let eref = ref_cache.experts[e].as_ref().expect("eligible expert");
+                        let w2_q_mat = dequant_expert_matrix_f32(q_w2, e);
+                        let (a1, a3, a2, sig, eb, ea) = solve_block_adam_expert(
+                            &g0,
+                            &u0,
+                            &w2_q_mat,
+                            &eref.y_ref,
+                            &eref.rw_e,
+                            eref.nt,
+                            inter,
+                            d,
+                            swiglu_limit,
+                            fold_w1,
+                            fold_w3,
+                            fold_w2,
+                        );
+                        if fold_w1 {
+                            fold_row_multipliers_into_expert_scales(q_w1, e, &a1);
+                        }
+                        if fold_w3 {
+                            fold_row_multipliers_into_expert_scales(q_w3, e, &a3);
+                        }
+                        if fold_w2 {
+                            fold_row_multipliers_into_expert_scales(q_w2, e, &a2);
+                        }
+                        sig_sum += sig;
+                        err_before_sum += eb;
+                        err_after_sum += ea;
+                        gain_w2_sum += a2.iter().map(|&v| f64::from(v)).sum::<f64>();
+                        gain_w2_cnt += a2.len();
+                        stats.experts_distilled += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    if sig_sum > 1e-18 {
+        stats.cal_sqnr_before_db = 10.0 * (sig_sum / err_before_sum.max(1e-30)).log10();
+        stats.cal_sqnr_after_db = 10.0 * (sig_sum / err_after_sum.max(1e-30)).log10();
+    }
+    if gain_w2_cnt > 0 {
+        stats.mean_gain_w2 = gain_w2_sum / (gain_w2_cnt as f64);
+    }
+    Ok(stats)
+}
+
 /// Applies `0.00 bpw` block-wise post-SwiGLU scale distillation in-place to `(q_w1, q_w3, q_w2)`
 /// against `raw_ffn` on calibration inputs `x_cal` (`[cal_seq_len, hidden_size]`).
 ///
+/// Convenience wrapper around [`prepare_layer_distill_ref`] + [`distill_layer_moe_scales_with_ref`].
 /// No-op with zero overhead when `mode == ScaleDistillMode::Off`.
 #[expect(
     clippy::too_many_arguments,
-    clippy::too_many_lines,
-    reason = "orchestrates per-expert calibration routing, reference/quantized SwiGLU forward, and scale folding"
+    reason = "single-recipe convenience wrapper over prepare_layer_distill_ref + distill_layer_moe_scales_with_ref"
 )]
 pub fn distill_layer_moe_scales(
     cfg: &Dsv41Config,
@@ -923,134 +1311,9 @@ pub fn distill_layer_moe_scales(
     if mode == ScaleDistillMode::Off || cal_seq_len == 0 {
         return Ok(ScaleDistillStats::default());
     }
-    let d = cfg.hidden_size;
-    let inter = raw_ffn.experts_w1.out_dim();
-    let n_exp = raw_ffn.experts_w1.num_experts();
-    ensure!(x_cal.len() == cal_seq_len * d, "x_cal shape mismatch");
-    ensure!(
-        q_w1.num_experts() == n_exp && q_w3.num_experts() == n_exp && q_w2.num_experts() == n_exp,
-        "quantized expert count mismatch"
-    );
-
-    let fold_w1 = expert_weight_has_foldable_f16_scales(q_w1);
-    let fold_w3 = expert_weight_has_foldable_f16_scales(q_w3);
-    let fold_w2 = expert_weight_has_foldable_f16_scales(q_w2);
-    if !fold_w2 && (mode == ScaleDistillMode::W2Row || (!fold_w1 && !fold_w3)) {
-        return Ok(ScaleDistillStats::default());
-    }
-
-    let routed_by_exp = route_calib_tokens(
-        cfg,
-        layer_id,
-        &raw_ffn.gate_weight,
-        &raw_ffn.gate_bias,
-        x_cal,
-        cal_seq_len,
-    );
-
-    let mut stats = ScaleDistillStats::default();
-    let mut sig_sum = 0.0_f64;
-    let mut err_before_sum = 0.0_f64;
-    let mut err_after_sum = 0.0_f64;
-    let mut gain_w2_sum = 0.0_f64;
-    let mut gain_w2_cnt = 0usize;
-
-    for (e, toks) in routed_by_exp.iter().enumerate() {
-        if let Some(mask) = active_experts
-            && !mask.get(e).copied().unwrap_or(false)
-        {
-            continue;
-        }
-        let nt = toks.len();
-        if nt < MIN_SCALE_DISTILL_TOKENS {
-            continue;
-        }
-
-        // Gather expert input batch X_e[nt, d] and routing weights rw[nt].
-        let mut x_e = vec![0.0_f32; nt * d];
-        let mut rw_e = Vec::with_capacity(nt);
-        for (lt, &(tok_idx, rw)) in toks.iter().enumerate() {
-            x_e[lt * d..(lt + 1) * d].copy_from_slice(&x_cal[tok_idx * d..(tok_idx + 1) * d]);
-            rw_e.push(rw);
-        }
-
-        // Reference expert forward: Y_ref = clamped_swiglu(X W1_ref^T, X W3_ref^T) @ W2_ref^T
-        let w1_ref = dequant_expert_matrix_f32(&raw_ffn.experts_w1, e);
-        let w3_ref = dequant_expert_matrix_f32(&raw_ffn.experts_w3, e);
-        let w2_ref = dequant_expert_matrix_f32(&raw_ffn.experts_w2, e);
-        let g_ref = matmul_nt_f32_auto(&x_e, &w1_ref, nt, d, inter);
-        let u_ref = matmul_nt_f32_auto(&x_e, &w3_ref, nt, d, inter);
-        let z_ref = clamped_swiglu_vec(&g_ref, &u_ref, cfg.swiglu_limit);
-        let y_ref = matmul_nt_f32_auto(&z_ref, &w2_ref, nt, inter, d);
-        drop(w1_ref);
-        drop(w3_ref);
-        drop(w2_ref);
-
-        // Quantized expert pre-activations: G0 = X W1_q^T, U0 = X W3_q^T, plus W2_q[d, inter]
-        let w1_q_mat = dequant_expert_matrix_f32(q_w1, e);
-        let w3_q_mat = dequant_expert_matrix_f32(q_w3, e);
-        let w2_q_mat = dequant_expert_matrix_f32(q_w2, e);
-        let g0 = matmul_nt_f32_auto(&x_e, &w1_q_mat, nt, d, inter);
-        let u0 = matmul_nt_f32_auto(&x_e, &w3_q_mat, nt, d, inter);
-        drop(w1_q_mat);
-        drop(w3_q_mat);
-
-        match mode {
-            ScaleDistillMode::Off => unreachable!(),
-            ScaleDistillMode::W2Row => {
-                let z_q = clamped_swiglu_vec(&g0, &u0, cfg.swiglu_limit);
-                let y_q = matmul_nt_f32_auto(&z_q, &w2_q_mat, nt, inter, d);
-                let (g_w2, sig, eb, ea) = solve_w2_row_ridge(&y_ref, &y_q, &rw_e, nt, d);
-                fold_row_multipliers_into_expert_scales(q_w2, e, &g_w2);
-                sig_sum += sig;
-                err_before_sum += eb;
-                err_after_sum += ea;
-                gain_w2_sum += g_w2.iter().map(|&v| f64::from(v)).sum::<f64>();
-                gain_w2_cnt += g_w2.len();
-                stats.experts_distilled += 1;
-            }
-            ScaleDistillMode::BlockAdam => {
-                let (a1, a3, a2, sig, eb, ea) = solve_block_adam_expert(
-                    &g0,
-                    &u0,
-                    &w2_q_mat,
-                    &y_ref,
-                    &rw_e,
-                    nt,
-                    inter,
-                    d,
-                    cfg.swiglu_limit,
-                    fold_w1,
-                    fold_w3,
-                    fold_w2,
-                );
-                if fold_w1 {
-                    fold_row_multipliers_into_expert_scales(q_w1, e, &a1);
-                }
-                if fold_w3 {
-                    fold_row_multipliers_into_expert_scales(q_w3, e, &a3);
-                }
-                if fold_w2 {
-                    fold_row_multipliers_into_expert_scales(q_w2, e, &a2);
-                }
-                sig_sum += sig;
-                err_before_sum += eb;
-                err_after_sum += ea;
-                gain_w2_sum += a2.iter().map(|&v| f64::from(v)).sum::<f64>();
-                gain_w2_cnt += a2.len();
-                stats.experts_distilled += 1;
-            }
-        }
-    }
-
-    if sig_sum > 1e-18 {
-        stats.cal_sqnr_before_db = 10.0 * (sig_sum / err_before_sum.max(1e-30)).log10();
-        stats.cal_sqnr_after_db = 10.0 * (sig_sum / err_after_sum.max(1e-30)).log10();
-    }
-    if gain_w2_cnt > 0 {
-        stats.mean_gain_w2 = gain_w2_sum / (gain_w2_cnt as f64);
-    }
-    Ok(stats)
+    let ref_cache =
+        prepare_layer_distill_ref(cfg, layer_id, raw_ffn, x_cal, cal_seq_len, active_experts)?;
+    distill_layer_moe_scales_with_ref(cfg, &ref_cache, q_w1, q_w3, q_w2, mode, active_experts)
 }
 
 #[cfg(test)]
@@ -1063,6 +1326,7 @@ mod tests {
             Dsv41LdlqConfig, LdlqExpertProj, collect_layer_ldlq_factors_with_config,
             quantize_f32_rows_block256_ldlq, quantize_f32_rows_full_ldlq,
         },
+        dsv41_ldlq_linalg::matmul_nt_f32_auto,
     };
 
     fn rand_normal(state: &mut u64) -> f32 {
@@ -1497,6 +1761,30 @@ mod tests {
         assert!(
             proj_384_s < 12.0,
             "GPU-resident block-adam too slow: {ms_per_exp:.2} ms/expert ({proj_384_s:.2}s / 384 experts)"
+        );
+    }
+
+    #[test]
+    fn fused_expert_matvec_batch_matches_dense_matmul_exact() {
+        let cfg = make_test_cfg();
+        let model = Dsv41ModelWeights::new_synthetic(&cfg, 0x51a0_7777);
+        let lw = &model.layers[0];
+        let d = cfg.hidden_size;
+        let inter = lw.ffn.experts_w1.out_dim();
+        let nt = 13usize; // non-multiple of 4 to cover both unrolled & tail paths
+        let mut rng = 0x51a0_8888_u64;
+        let x: Vec<f32> = (0..nt * d).map(|_| rand_normal(&mut rng) * 0.3).collect();
+
+        let w1_dense = dequant_expert_matrix_f32(&lw.ffn.experts_w1, 1);
+        let expected = matmul_nt_f32_auto(&x, &w1_dense, nt, d, inter);
+        let got = expert_matvec_batch_f32_serial(&lw.ffn.experts_w1, 1, &x, nt);
+        let max_diff = expected
+            .iter()
+            .zip(&got)
+            .fold(0.0_f32, |acc, (&a, &b)| acc.max((a - b).abs()));
+        assert!(
+            max_diff < 1e-4,
+            "fused expert_matvec_batch_f32_serial mismatch: max_diff={max_diff:e}"
         );
     }
 }

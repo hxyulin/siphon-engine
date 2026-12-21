@@ -357,6 +357,20 @@ fn run_multi_recipe_layer_cpu(
         (Dsv41ExpertWeight, Dsv41ExpertWeight, Dsv41ExpertWeight),
     > = BTreeMap::new();
     if let Some((ref x_cal, cal_len)) = distill_x_cal {
+        let mut all_mask = Vec::new();
+        for (r, &t) in triples.iter().enumerate() {
+            if t != (MoeSlabKey::Raw, MoeSlabKey::Raw, MoeSlabKey::Raw) {
+                merge_active_mask(&mut all_mask, &pre_states[r].active_mask);
+            }
+        }
+        let ref_cache = crate::dsv41_scale_distill::prepare_layer_distill_ref(
+            cfg,
+            layer_id,
+            &lw.ffn,
+            x_cal,
+            cal_len,
+            (!all_mask.is_empty()).then_some(all_mask.as_slice()),
+        )?;
         for &(k1, k3, k2) in &triples {
             if (k1, k3, k2) == (MoeSlabKey::Raw, MoeSlabKey::Raw, MoeSlabKey::Raw)
                 || distilled_triples.contains_key(&(k1, k3, k2))
@@ -381,15 +395,12 @@ fn run_multi_recipe_layer_cpu(
                     merge_active_mask(&mut mask, &pre_states[r].active_mask);
                 }
             }
-            let _ = crate::dsv41_scale_distill::distill_layer_moe_scales(
+            let _ = crate::dsv41_scale_distill::distill_layer_moe_scales_with_ref(
                 cfg,
-                layer_id,
-                &lw.ffn,
+                &ref_cache,
                 &mut q1,
                 &mut q3,
                 &mut q2,
-                x_cal,
-                cal_len,
                 ldlq_cfg.scale_distill,
                 (!mask.is_empty()).then_some(mask.as_slice()),
             )?;

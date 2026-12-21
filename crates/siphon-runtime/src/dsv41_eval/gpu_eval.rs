@@ -308,6 +308,36 @@ pub(super) fn run_multi_recipe_layer_gpu(
     // 3. Execute each non-compensated group, quantizing & uploading each unique slab ONCE and
     //    dropping as soon as its last consumer group completes.
     let use_distill = ldlq_cfg.scale_distill != crate::dsv41_scale_distill::ScaleDistillMode::Off;
+    let distill_ref_cache = if use_distill
+        && let Some((ref x_cal, cal_n)) = x_ref_cal
+        && groups
+            .iter()
+            .any(|&(t, _)| t != (MoeSlabKey::Raw, MoeSlabKey::Raw, MoeSlabKey::Raw))
+    {
+        let qt = Instant::now();
+        let mut all_distill_active: Vec<bool> = Vec::new();
+        for &(t, ref rs) in &groups {
+            if t != (MoeSlabKey::Raw, MoeSlabKey::Raw, MoeSlabKey::Raw) {
+                for &r in rs {
+                    merge_active_mask(&mut all_distill_active, &active_masks[r]);
+                }
+            }
+        }
+        let ref_c = crate::dsv41_scale_distill::prepare_layer_distill_ref(
+            cfg,
+            lw.layer_id,
+            &lw.ffn,
+            x_cal,
+            cal_n,
+            (!all_distill_active.is_empty()).then_some(all_distill_active.as_slice()),
+        )?;
+        quant_secs += qt.elapsed().as_secs_f64();
+        Some(ref_c)
+    } else {
+        None
+    };
+    let mut host_slab_cache: BTreeMap<(u8, MoeSlabKey), Dsv41ExpertWeight> = BTreeMap::new();
+
     for (gi, &((k1, k3, k2), ref rs)) in groups.iter().enumerate() {
         if use_distill && (k1, k3, k2) != (MoeSlabKey::Raw, MoeSlabKey::Raw, MoeSlabKey::Raw) {
             let qt = Instant::now();
@@ -316,41 +346,62 @@ pub(super) fn run_multi_recipe_layer_gpu(
                 merge_active_mask(&mut group_mask, &active_masks[r]);
             }
             let mask_opt = (!group_mask.is_empty()).then_some(group_mask.as_slice());
-            let build_host = |p_idx: u8,
-                              key: MoeSlabKey,
-                              src: &Dsv41ExpertWeight|
-             -> Result<Dsv41ExpertWeight> {
-                match key {
-                    MoeSlabKey::Raw => Ok(src.clone()),
-                    MoeSlabKey::Quant {
-                        fmt,
-                        group_shift: gs,
-                        ldlq,
-                    } => {
-                        let ldlq_ctx = if ldlq {
-                            ldlq_factors.as_ref().map(|f| (proj_from_idx(p_idx), f))
-                        } else {
-                            None
-                        };
-                        quantize_expert_slab_on_the_fly_with_cfg(
-                            src, fmt, gs, auto_quant, mask_opt, ldlq_ctx, ldlq_cfg,
-                        )
-                    }
+
+            // Quantize each unique base `(proj, MoeSlabKey)` ONCE across all distilled groups in
+            // this layer, cloning the compact compressed slab before per-group scale distillation.
+            for (p_idx, key) in [(0u8, k1), (1u8, k3), (2u8, k2)] {
+                if let MoeSlabKey::Quant {
+                    fmt,
+                    group_shift: gs,
+                    ldlq,
+                } = key
+                    && let std::collections::btree_map::Entry::Vacant(entry) =
+                        host_slab_cache.entry((p_idx, key))
+                {
+                    let src = match p_idx {
+                        0 => &lw.ffn.experts_w1,
+                        1 => &lw.ffn.experts_w3,
+                        2 => &lw.ffn.experts_w2,
+                        _ => unreachable!(),
+                    };
+                    let mask = union_active.get(&(p_idx, key)).map(Vec::as_slice);
+                    let ldlq_ctx = if ldlq {
+                        ldlq_factors.as_ref().map(|f| (proj_from_idx(p_idx), f))
+                    } else {
+                        None
+                    };
+                    let q_host = quantize_expert_slab_on_the_fly_with_cfg(
+                        src, fmt, gs, auto_quant, mask, ldlq_ctx, ldlq_cfg,
+                    )?;
+                    entry.insert(q_host);
+                }
+            }
+
+            let take_base = |p_idx: u8,
+                             key: MoeSlabKey,
+                             src: &Dsv41ExpertWeight,
+                             cache: &mut BTreeMap<(u8, MoeSlabKey), Dsv41ExpertWeight>|
+             -> Dsv41ExpertWeight {
+                if key == MoeSlabKey::Raw {
+                    src.clone()
+                } else if last_group.get(&(p_idx, key)).copied() == Some(gi) {
+                    cache
+                        .remove(&(p_idx, key))
+                        .expect("base host slab cached for distilled group")
+                } else {
+                    cache[&(p_idx, key)].clone()
                 }
             };
-            let mut q1_host = build_host(0, k1, &lw.ffn.experts_w1)?;
-            let mut q3_host = build_host(1, k3, &lw.ffn.experts_w3)?;
-            let mut q2_host = build_host(2, k2, &lw.ffn.experts_w2)?;
-            if let Some((ref x_cal, cal_n)) = x_ref_cal {
-                let _ = crate::dsv41_scale_distill::distill_layer_moe_scales(
+            let mut q1_host = take_base(0, k1, &lw.ffn.experts_w1, &mut host_slab_cache);
+            let mut q3_host = take_base(1, k3, &lw.ffn.experts_w3, &mut host_slab_cache);
+            let mut q2_host = take_base(2, k2, &lw.ffn.experts_w2, &mut host_slab_cache);
+            if let Some(ref ref_c) = distill_ref_cache {
+                let _ = crate::dsv41_scale_distill::distill_layer_moe_scales_with_ref(
                     cfg,
-                    lw.layer_id,
-                    &lw.ffn,
+                    ref_c,
                     &mut q1_host,
                     &mut q3_host,
                     &mut q2_host,
-                    x_cal,
-                    cal_n,
                     ldlq_cfg.scale_distill,
                     mask_opt,
                 )?;
@@ -438,6 +489,8 @@ pub(super) fn run_multi_recipe_layer_gpu(
         probe_raw_w2 = gpu_slabs.remove(&(2, MoeSlabKey::Raw));
     }
     drop(gpu_slabs);
+    drop(host_slab_cache);
+    drop(distill_ref_cache);
 
     // 4. Execute each drift-compensated `+ldlq` recipe `r` with its own drifted calibration
     //    trajectory `cal_states_q[r]`:
