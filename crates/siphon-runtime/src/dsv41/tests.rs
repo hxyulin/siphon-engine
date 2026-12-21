@@ -2608,6 +2608,9 @@ fn dsv41_cuda_streaming_loader_matches_load_dir() {
         stage: None,
         layers: manifest_layers,
         engram_shards: BTreeMap::new(),
+        t16_state_bits: None,
+        t16_mul: None,
+        output_gain_correction: None,
     };
     fs::write(
         model_dir.path().join(DSV41_MANIFEST_FILENAME),
