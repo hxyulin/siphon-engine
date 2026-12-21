@@ -399,6 +399,14 @@ pub enum Dsv41ExpertWeight {
         in_dim: usize,
         group_shift: u32,
     },
+    T16K2 {
+        codes: Vec<u8>,
+        scales: Vec<u16>,
+        num_experts: usize,
+        out_dim: usize,
+        in_dim: usize,
+        group_shift: u32,
+    },
     T16K3 {
         codes: Vec<u8>,
         scales: Vec<u16>,
@@ -439,6 +447,14 @@ pub enum Dsv41ExpertWeight {
         in_dim: usize,
         group_shift: u32,
     },
+    T16K8 {
+        codes: Vec<u8>,
+        scales: Vec<u16>,
+        num_experts: usize,
+        out_dim: usize,
+        in_dim: usize,
+        group_shift: u32,
+    },
 }
 
 impl Dsv41ExpertWeight {
@@ -457,11 +473,13 @@ impl Dsv41ExpertWeight {
             | Self::QtipV2K5 { num_experts, .. }
             | Self::QtipV2K6 { num_experts, .. }
             | Self::QtipV2K7 { num_experts, .. }
+            | Self::T16K2 { num_experts, .. }
             | Self::T16K3 { num_experts, .. }
             | Self::T16K4 { num_experts, .. }
             | Self::T16K5 { num_experts, .. }
             | Self::T16K6 { num_experts, .. }
-            | Self::T16K7 { num_experts, .. } => *num_experts,
+            | Self::T16K7 { num_experts, .. }
+            | Self::T16K8 { num_experts, .. } => *num_experts,
         }
     }
 
@@ -480,11 +498,13 @@ impl Dsv41ExpertWeight {
             | Self::QtipV2K5 { out_dim, .. }
             | Self::QtipV2K6 { out_dim, .. }
             | Self::QtipV2K7 { out_dim, .. }
+            | Self::T16K2 { out_dim, .. }
             | Self::T16K3 { out_dim, .. }
             | Self::T16K4 { out_dim, .. }
             | Self::T16K5 { out_dim, .. }
             | Self::T16K6 { out_dim, .. }
-            | Self::T16K7 { out_dim, .. } => *out_dim,
+            | Self::T16K7 { out_dim, .. }
+            | Self::T16K8 { out_dim, .. } => *out_dim,
         }
     }
 
@@ -503,11 +523,13 @@ impl Dsv41ExpertWeight {
             | Self::QtipV2K5 { in_dim, .. }
             | Self::QtipV2K6 { in_dim, .. }
             | Self::QtipV2K7 { in_dim, .. }
+            | Self::T16K2 { in_dim, .. }
             | Self::T16K3 { in_dim, .. }
             | Self::T16K4 { in_dim, .. }
             | Self::T16K5 { in_dim, .. }
             | Self::T16K6 { in_dim, .. }
-            | Self::T16K7 { in_dim, .. } => *in_dim,
+            | Self::T16K7 { in_dim, .. }
+            | Self::T16K8 { in_dim, .. } => *in_dim,
         }
     }
 
@@ -863,7 +885,15 @@ impl Dsv41ExpertWeight {
                     );
                 }
             }
-            Self::T16K3 {
+            Self::T16K2 {
+                codes,
+                scales,
+                out_dim,
+                in_dim,
+                group_shift,
+                ..
+            }
+            | Self::T16K3 {
                 codes,
                 scales,
                 out_dim,
@@ -902,13 +932,23 @@ impl Dsv41ExpertWeight {
                 in_dim,
                 group_shift,
                 ..
+            }
+            | Self::T16K8 {
+                codes,
+                scales,
+                out_dim,
+                in_dim,
+                group_shift,
+                ..
             } => {
                 let k_bits = match self {
+                    Self::T16K2 { .. } => 2u32,
                     Self::T16K3 { .. } => 3u32,
                     Self::T16K4 { .. } => 4u32,
                     Self::T16K5 { .. } => 5u32,
                     Self::T16K6 { .. } => 6u32,
                     Self::T16K7 { .. } => 7u32,
+                    Self::T16K8 { .. } => 8u32,
                     _ => unreachable!(),
                 };
                 let n_chunks = *in_dim / 256;
@@ -1902,11 +1942,13 @@ impl SafetensorsShardIndex {
             | MoeMatrixFormat::QtipV2K5
             | MoeMatrixFormat::QtipV2K6
             | MoeMatrixFormat::QtipV2K7
+            | MoeMatrixFormat::T16K2
             | MoeMatrixFormat::T16K3
             | MoeMatrixFormat::T16K4
             | MoeMatrixFormat::T16K5
             | MoeMatrixFormat::T16K6
-            | MoeMatrixFormat::T16K7 => {
+            | MoeMatrixFormat::T16K7
+            | MoeMatrixFormat::T16K8 => {
                 let (_, codes) = self.read_bytes(&format!("{base}.weight"))?;
                 let (_, s_bytes) = self.read_bytes(&format!("{base}.scale"))?;
                 let scales: Vec<u16> = s_bytes
@@ -1956,6 +1998,14 @@ impl SafetensorsShardIndex {
                         in_dim,
                         group_shift,
                     }),
+                    MoeMatrixFormat::T16K2 => Ok(Dsv41ExpertWeight::T16K2 {
+                        codes,
+                        scales,
+                        num_experts,
+                        out_dim,
+                        in_dim,
+                        group_shift,
+                    }),
                     MoeMatrixFormat::T16K3 => Ok(Dsv41ExpertWeight::T16K3 {
                         codes,
                         scales,
@@ -1989,6 +2039,14 @@ impl SafetensorsShardIndex {
                         group_shift,
                     }),
                     MoeMatrixFormat::T16K7 => Ok(Dsv41ExpertWeight::T16K7 {
+                        codes,
+                        scales,
+                        num_experts,
+                        out_dim,
+                        in_dim,
+                        group_shift,
+                    }),
+                    MoeMatrixFormat::T16K8 => Ok(Dsv41ExpertWeight::T16K8 {
                         codes,
                         scales,
                         num_experts,
@@ -2143,11 +2201,13 @@ impl SafetensorsShardIndex {
                 | MoeMatrixFormat::QtipV2K5
                 | MoeMatrixFormat::QtipV2K6
                 | MoeMatrixFormat::QtipV2K7
+                | MoeMatrixFormat::T16K2
                 | MoeMatrixFormat::T16K3
                 | MoeMatrixFormat::T16K4
                 | MoeMatrixFormat::T16K5
                 | MoeMatrixFormat::T16K6
-                | MoeMatrixFormat::T16K7 => *av = true,
+                | MoeMatrixFormat::T16K7
+                | MoeMatrixFormat::T16K8 => *av = true,
                 MoeMatrixFormat::Mxfp4 => *mx = true,
                 MoeMatrixFormat::Nvfp4 => *nv = true,
             };

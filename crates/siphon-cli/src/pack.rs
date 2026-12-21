@@ -23,6 +23,7 @@ use siphon_runtime::{
         DEFAULT_LDLQ_HW2_SHRINKAGE, Dsv41LdlqConfig, OutputGainMode,
     },
     dsv41_pack::{Dsv41PackOptions, Dsv41PackRecipe, pack_dfly2_dir, pack_dsv41_checkpoint},
+    dsv41_scale_distill::ScaleDistillMode,
 };
 
 use crate::worker;
@@ -52,16 +53,20 @@ const DSV41_PACK_RECIPES: &[&str] = &[
     "qtip-168gib-asym",
     "qtip-138gib-asym",
     "qtip-120gib-asym",
+    "t16-4.06bpw",
     "t16-3.56bpw",
     "t16-3.06bpw",
     "t16-2.56bpw",
     "t16-2.06bpw",
     "t16-1.56bpw",
+    "t16-1.06bpw",
+    "t16-k2",
     "t16-k3",
     "t16-k4",
     "t16-k5",
     "t16-k6",
     "t16-k7",
+    "t16-k8",
     "t16-225gib-asym",
     "nvfp4",
 ];
@@ -123,19 +128,23 @@ pub(crate) fn pack_command() -> Command {
                     "qtip-168gib-asym",
                     "qtip-138gib-asym",
                     "qtip-120gib-asym",
+                    "t16-4.06bpw",
                     "t16-3.56bpw",
                     "t16-3.06bpw",
                     "t16-2.56bpw",
                     "t16-2.06bpw",
                     "t16-1.56bpw",
+                    "t16-1.06bpw",
+                    "t16-k2",
                     "t16-k3",
                     "t16-k4",
                     "t16-k5",
                     "t16-k6",
                     "t16-k7",
+                    "t16-k8",
                     "t16-225gib-asym",
                 ])
-                .help("Quantization recipe (DeepSeek-V4.1: spark-2x-*, spark-1x-*, qtip-k3..k7, qtip-225gib-asym, t16-k3..k7, t16-225gib-asym, nvfp4; Mistral 5: 5090-maxq, 5090-1m, 24g, nvfp4)"),
+                .help("Quantization recipe (DeepSeek-V4.1: spark-2x-*, spark-1x-*, qtip-k3..k7, qtip-225gib-asym, t16-k2..k8, t16-225gib-asym, nvfp4; Mistral 5: 5090-maxq, 5090-1m, 24g, nvfp4)"),
         )
         .arg(
             Arg::new("stage")
@@ -212,7 +221,7 @@ pub(crate) fn pack_command() -> Command {
                 .long("output-gain-correction")
                 .value_name("MODE")
                 .default_value("off")
-                .value_parser(["off", "data-free", "hessian"])
+                .value_parser(["off", "data-free", "data-free-var", "hessian", "hessian-var"])
                 .help("MSE-shrinkage output-gain correction folded into f16 scales (0.00 bpw, 0 decode overhead): off | data-free | hessian (default off)"),
         )
         .arg(
@@ -220,6 +229,14 @@ pub(crate) fn pack_command() -> Command {
                 .long("ldlq-joint-scale-refit")
                 .action(ArgAction::SetTrue)
                 .help("Jointly refit all n_chunks f16 scales per row via H-optimal SPD solve after LDLQ quantization (0.00 bpw)"),
+        )
+        .arg(
+            Arg::new("ldlq_scale_distill")
+                .long("ldlq-scale-distill")
+                .value_name("MODE")
+                .default_value("off")
+                .value_parser(["off", "w2-row", "block-adam"])
+                .help("Block-wise post-SwiGLU scale distillation folded into f16 scales (0.00 bpw, 0 decode overhead): off | w2-row | block-adam (default off)"),
         )
         .arg(
             Arg::new("ldlq_cal_tokens")
@@ -363,7 +380,7 @@ pub(crate) fn eval_dsv41_command() -> Command {
                 .long("output-gain-correction")
                 .value_name("MODE")
                 .default_value("off")
-                .value_parser(["off", "data-free", "hessian"])
+                .value_parser(["off", "data-free", "data-free-var", "hessian", "hessian-var"])
                 .help("MSE-shrinkage output-gain correction folded into f16 scales (0.00 bpw, 0 decode overhead): off | data-free | hessian (default off)"),
         )
         .arg(
@@ -371,6 +388,14 @@ pub(crate) fn eval_dsv41_command() -> Command {
                 .long("ldlq-joint-scale-refit")
                 .action(ArgAction::SetTrue)
                 .help("Jointly refit all n_chunks f16 scales per row via H-optimal SPD solve after LDLQ quantization (0.00 bpw)"),
+        )
+        .arg(
+            Arg::new("ldlq_scale_distill")
+                .long("ldlq-scale-distill")
+                .value_name("MODE")
+                .default_value("off")
+                .value_parser(["off", "w2-row", "block-adam"])
+                .help("Block-wise post-SwiGLU scale distillation folded into f16 scales (0.00 bpw, 0 decode overhead): off | w2-row | block-adam (default off)"),
         )
         .arg(
             Arg::new("ldlq_cal_tokens")
@@ -540,6 +565,10 @@ pub(crate) fn run_pack(mut matches: clap::ArgMatches) -> Result<()> {
         .unwrap_or_else(|| "off".to_owned());
     let output_gain = OutputGainMode::parse(&output_gain_str)?;
     let ldlq_joint_scale_refit = matches.get_flag("ldlq_joint_scale_refit");
+    let ldlq_scale_distill_str = matches
+        .remove_one::<String>("ldlq_scale_distill")
+        .unwrap_or_else(|| "off".to_owned());
+    let ldlq_scale_distill = ScaleDistillMode::parse(&ldlq_scale_distill_str)?;
     let ldlq_cal_tokens = matches
         .remove_one::<usize>("ldlq_cal_tokens")
         .unwrap_or(512);
@@ -597,7 +626,8 @@ pub(crate) fn run_pack(mut matches: clap::ArgMatches) -> Result<()> {
                     .with_w2_damp(ldlq_w2_damp)
                     .with_hw2_shrinkage(ldlq_hw2_shrinkage)
                     .with_output_gain(output_gain)
-                    .with_joint_scale_refit(ldlq_joint_scale_refit),
+                    .with_joint_scale_refit(ldlq_joint_scale_refit)
+                    .with_scale_distill(ldlq_scale_distill),
             );
             if let Ok(cal_toks) = load_eval_tokens_with_default(
                 &src,
@@ -607,8 +637,23 @@ pub(crate) fn run_pack(mut matches: clap::ArgMatches) -> Result<()> {
             ) {
                 opts = opts.with_ldlq_tokens(cal_toks);
             }
-        } else if output_gain != OutputGainMode::Off {
-            opts = opts.with_ldlq(Dsv41LdlqConfig::disabled().with_output_gain(output_gain));
+        } else if output_gain != OutputGainMode::Off || ldlq_scale_distill != ScaleDistillMode::Off
+        {
+            opts = opts.with_ldlq(
+                Dsv41LdlqConfig::disabled()
+                    .with_output_gain(output_gain)
+                    .with_scale_distill(ldlq_scale_distill),
+            );
+            if ldlq_scale_distill != ScaleDistillMode::Off
+                && let Ok(cal_toks) = load_eval_tokens_with_default(
+                    &src,
+                    ldlq_corpus.as_deref(),
+                    ldlq_cal_tokens,
+                    DEFAULT_LDLQ_CALIBRATION_CORPUS,
+                )
+            {
+                opts = opts.with_ldlq_tokens(cal_toks);
+            }
         }
         let summary = pack_dsv41_checkpoint(&src, &dst, &opts)?;
         if summary.num_reused_shards > 0 {
@@ -730,6 +775,10 @@ pub(crate) fn run_eval_dsv41(mut matches: clap::ArgMatches) -> Result<()> {
         .unwrap_or_else(|| "off".to_owned());
     let output_gain = OutputGainMode::parse(&output_gain_str)?;
     let ldlq_joint_scale_refit = matches.get_flag("ldlq_joint_scale_refit");
+    let ldlq_scale_distill_str = matches
+        .remove_one::<String>("ldlq_scale_distill")
+        .unwrap_or_else(|| "off".to_owned());
+    let ldlq_scale_distill = ScaleDistillMode::parse(&ldlq_scale_distill_str)?;
     let ldlq_cal_tokens = matches
         .remove_one::<usize>("ldlq_cal_tokens")
         .unwrap_or(512);
@@ -759,6 +808,7 @@ pub(crate) fn run_eval_dsv41(mut matches: clap::ArgMatches) -> Result<()> {
         comp_damp: ldlq_comp_damp,
         output_gain,
         joint_scale_refit: ldlq_joint_scale_refit,
+        scale_distill: ldlq_scale_distill,
         ..Dsv41LdlqConfig::default()
     };
     let drafter_opt = matches.remove_one::<String>("drafter");

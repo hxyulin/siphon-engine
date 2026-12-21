@@ -844,6 +844,10 @@ mod cuda_impl {
             let mut d_out = self.stream.alloc_zeros::<f64>(dim * dim)?;
             self.fwht_2d_block256_on_device_f64(&d_in, &mut d_tmp, &mut d_out, dim, 1.0)?;
             let out = self.stream.clone_dtoh(&d_out)?;
+            drop(d_out);
+            drop(d_tmp);
+            drop(d_in);
+            self.stream.synchronize()?;
             Ok(out)
         }
 
@@ -1314,7 +1318,218 @@ mod cuda_impl {
                 )?;
             }
             let out = self.stream.clone_dtoh(&d_out)?;
+            drop(d_out);
+            drop(d_rhs);
+            drop(d_lhs);
+            self.stream.synchronize()?;
             Ok(out)
+        }
+
+        /// Row-major FP32/TF32 matrix multiply `C[rows, cols] = lhs[rows, inner] @ rhs[cols, inner]^T`
+        /// via `cublasSgemm_v2` (zero transpose copy for weight-shaped row-major `rhs[cols, inner]`).
+        pub(super) fn matmul_nt_f32(
+            &self,
+            lhs: &[f32],
+            rhs: &[f32],
+            rows: usize,
+            inner: usize,
+            cols: usize,
+        ) -> Result<Vec<f32>> {
+            self.bind()?;
+            ensure!(lhs.len() == rows * inner && rhs.len() == cols * inner);
+            if rows == 0 || inner == 0 || cols == 0 {
+                return Ok(vec![0.0_f32; rows * cols]);
+            }
+            let d_lhs = self.stream.clone_htod(lhs)?;
+            let d_rhs = self.stream.clone_htod(rhs)?;
+            let mut d_out = self.stream.alloc_zeros::<f32>(rows * cols)?;
+            let m_i = i32::try_from(rows)?;
+            let k_i = i32::try_from(inner)?;
+            let n_i = i32::try_from(cols)?;
+            let one = 1.0_f32;
+            let zero = 0.0_f32;
+            {
+                let (a_ptr, _ga) = d_lhs.device_ptr(&self.stream);
+                let (b_ptr, _gb) = d_rhs.device_ptr(&self.stream);
+                let (c_ptr, _gc) = d_out.device_ptr_mut(&self.stream);
+                // Row-major C[m,n] = A[m,k] @ B[n,k]^T <=> Col-major C_cm[n,m] = B_cm^T[n,k] @ A_cm[k,m].
+                // SAFETY: valid device pointers and dimensions.
+                check_cublas(
+                    unsafe {
+                        (self.api.sgemm)(
+                            self.handle,
+                            CUBLAS_OP_T,
+                            CUBLAS_OP_N,
+                            n_i,
+                            m_i,
+                            k_i,
+                            &raw const one,
+                            b_ptr as *const f32,
+                            k_i,
+                            a_ptr as *const f32,
+                            k_i,
+                            &raw const zero,
+                            c_ptr as *mut f32,
+                            n_i,
+                        )
+                    },
+                    "cublasSgemm_v2(matmul_nt_f32)",
+                )?;
+            }
+            let out = self.stream.clone_dtoh(&d_out)?;
+            drop(d_out);
+            drop(d_rhs);
+            drop(d_lhs);
+            self.stream.synchronize()?;
+            Ok(out)
+        }
+
+        /// GPU batched outer-product accumulation for per-expert Block-256 `H_w2` Hessians via
+        /// `cublasDgemmStridedBatched`: for each expert `e` in `non_empty_experts`, computes all
+        /// `n_chunks = inter / 256` symmetric `[256, 256]` blocks
+        /// `H_sum[e][ch] = sum_{(slot, rw)} (rw * hidden[slot, ch*256..])^T (rw * hidden[slot, ch*256..])`
+        /// in exact FP64 with VRAM bounded to `<= 320 MiB` per expert batch.
+        #[expect(
+            clippy::too_many_lines,
+            reason = "VRAM-bounded batched H2D/cublasDgemmStridedBatched/D2H for per-expert Block-256 H_w2"
+        )]
+        #[expect(
+            clippy::type_complexity,
+            reason = "returns per-expert (expert_id, token_count, n_chunks x 256x256 f64 blocks)"
+        )]
+        pub(super) fn accumulate_w2_diag_blocks_f64(
+            &self,
+            expert_hidden: &[f32],
+            inter: usize,
+            routed_by_exp: &[Vec<(usize, f32)>],
+            non_empty_experts: &[usize],
+        ) -> Result<Vec<(usize, usize, Vec<Vec<f64>>)>> {
+            self.bind()?;
+            ensure!(inter.is_multiple_of(256));
+            let n_chunks = inter / 256;
+            if non_empty_experts.is_empty() || n_chunks == 0 {
+                return Ok(Vec::new());
+            }
+
+            // Cap output buffer to <= 256 MiB (`n_chunks * 65536 * 8 B` per expert).
+            let out_bytes_per_exp = n_chunks * 256 * 256 * size_of::<f64>();
+            let max_exp_per_batch =
+                (256usize * 1024 * 1024 / out_bytes_per_exp.max(1)).clamp(1, 64);
+            let max_slots_per_batch = (64usize * 1024 * 1024 / (inter * size_of::<f64>())).max(1);
+
+            let mut results = Vec::with_capacity(non_empty_experts.len());
+            let mut batch_x_f64 = Vec::<f64>::new();
+            let mut batch_meta = Vec::<(usize, usize, usize)>::new(); // (expert_id, nt, x_elem_off)
+            let one = 1.0_f64;
+            let zero = 0.0_f64;
+            let n_chunks_i = i32::try_from(n_chunks)?;
+            let stride_c = i64::from(256 * 256);
+
+            let mut idx = 0usize;
+            while idx < non_empty_experts.len() {
+                batch_x_f64.clear();
+                batch_meta.clear();
+                let mut slots_in_batch = 0usize;
+
+                while idx < non_empty_experts.len() && batch_meta.len() < max_exp_per_batch {
+                    let e = non_empty_experts[idx];
+                    let slots = &routed_by_exp[e];
+                    let nt = slots.len();
+                    if !batch_meta.is_empty() && slots_in_batch + nt > max_slots_per_batch {
+                        break;
+                    }
+                    let x_off = batch_x_f64.len();
+                    // Pack expert `e` as `[n_chunks, nt, 256]` row-major f64 (col-major `[256, nt]` per chunk).
+                    batch_x_f64.resize(x_off + n_chunks * nt * 256, 0.0_f64);
+                    for ch in 0..n_chunks {
+                        let ch_base = x_off + ch * nt * 256;
+                        let col_off = ch * 256;
+                        for (t_i, &(slot, rw)) in slots.iter().enumerate() {
+                            let rw64 = f64::from(rw);
+                            let src = &expert_hidden
+                                [slot * inter + col_off..slot * inter + col_off + 256];
+                            let dst =
+                                &mut batch_x_f64[ch_base + t_i * 256..ch_base + (t_i + 1) * 256];
+                            for (d, &s) in dst.iter_mut().zip(src) {
+                                *d = f64::from(s) * rw64;
+                            }
+                        }
+                    }
+                    batch_meta.push((e, nt, x_off));
+                    slots_in_batch += nt;
+                    idx += 1;
+                }
+
+                let batch_n = batch_meta.len();
+                let d_x = self.stream.clone_htod(&batch_x_f64)?;
+                let mut d_h = self
+                    .stream
+                    .alloc_zeros::<f64>(batch_n * n_chunks * 256 * 256)?;
+                {
+                    let (x_base, _gx) = d_x.device_ptr(&self.stream);
+                    let (h_base, _gh) = d_h.device_ptr_mut(&self.stream);
+                    let x_ptr_base = x_base as *const f64;
+                    let h_ptr_base = h_base as *mut f64;
+                    for (bi, &(_, nt, x_off)) in batch_meta.iter().enumerate() {
+                        let nt_i = i32::try_from(nt)?;
+                        let stride_a = i64::try_from(nt * 256)?;
+                        // SAFETY: offsets stay strictly within `d_x` and `d_h`.
+                        unsafe {
+                            let xe_ptr = x_ptr_base.add(x_off);
+                            let he_ptr = h_ptr_base.add(bi * n_chunks * 256 * 256);
+                            // Col-major `C_cm[256, 256] = A_cm[256, nt] @ A_cm^T[nt, 256]`
+                            // equals row-major symmetric `X_ch^T X_ch`.
+                            check_cublas(
+                                (self.api.dgemm_strided_batched)(
+                                    self.handle,
+                                    CUBLAS_OP_N,
+                                    CUBLAS_OP_T,
+                                    256,
+                                    256,
+                                    nt_i,
+                                    &raw const one,
+                                    xe_ptr,
+                                    256,
+                                    stride_a,
+                                    xe_ptr,
+                                    256,
+                                    stride_a,
+                                    &raw const zero,
+                                    he_ptr,
+                                    256,
+                                    stride_c,
+                                    n_chunks_i,
+                                ),
+                                "cublasDgemmStridedBatched(H_w2)",
+                            )?;
+                        }
+                    }
+                }
+                let h_host = self.stream.clone_dtoh(&d_h)?;
+                drop(d_h);
+                drop(d_x);
+                self.stream.synchronize()?;
+
+                for (bi, &(e, nt, _)) in batch_meta.iter().enumerate() {
+                    let exp_base = bi * n_chunks * 256 * 256;
+                    let mut h_sum = Vec::with_capacity(n_chunks);
+                    for ch in 0..n_chunks {
+                        let c0 = exp_base + ch * 65536;
+                        let mut hb = h_host[c0..c0 + 65536].to_vec();
+                        // Enforce exact symmetry against minor floating-point asymmetry.
+                        for i in 0..256 {
+                            for j in 0..i {
+                                let v = f64::midpoint(hb[i * 256 + j], hb[j * 256 + i]);
+                                hb[i * 256 + j] = v;
+                                hb[j * 256 + i] = v;
+                            }
+                        }
+                        h_sum.push(hb);
+                    }
+                    results.push((e, nt, h_sum));
+                }
+            }
+            Ok(results)
         }
     }
 
@@ -1554,6 +1769,321 @@ pub fn gpu_matmul_f32(
         let _ = (lhs, rhs, rows, inner, cols);
         anyhow::bail!("cuBLAS GPU linear algebra is only supported on Linux/Windows")
     }
+}
+
+/// GPU row-major FP32/TF32 matrix multiply `C[rows, cols] = A[rows, inner] @ B[cols, inner]^T`
+/// via `cublasSgemm_v2` (zero transpose copy for weight-shaped `[cols, inner]` `rhs`).
+pub fn gpu_matmul_nt_f32(
+    lhs: &[f32],
+    rhs: &[f32],
+    rows: usize,
+    inner: usize,
+    cols: usize,
+) -> Result<Vec<f32>> {
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    {
+        let mtx = cuda_impl::get_cublas()
+            .ok_or_else(|| anyhow::anyhow!("cuBLAS GPU linear algebra is unavailable"))?;
+        let guard = mtx.lock().expect("cuBLAS linalg mutex poisoned");
+        guard.matmul_nt_f32(lhs, rhs, rows, inner, cols)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        let _ = (lhs, rhs, rows, inner, cols);
+        anyhow::bail!("cuBLAS GPU linear algebra is only supported on Linux/Windows")
+    }
+}
+
+/// Cross-platform row-major FP32 matrix multiply `C[rows, cols] = lhs[rows, inner] @ rhs[inner, cols]`,
+/// dispatching to GPU `cublasSgemm_v2` when available on CUDA and falling back to parallel CPU.
+#[must_use]
+pub fn matmul_f32_auto(
+    lhs: &[f32],
+    rhs: &[f32],
+    rows: usize,
+    inner: usize,
+    cols: usize,
+) -> Vec<f32> {
+    assert_eq!(lhs.len(), rows * inner);
+    assert_eq!(rhs.len(), inner * cols);
+    if rows == 0 || inner == 0 || cols == 0 {
+        return vec![0.0_f32; rows * cols];
+    }
+    if rows.saturating_mul(inner).saturating_mul(cols) >= 65_536
+        && cublas_linalg_available()
+        && let Ok(out) = gpu_matmul_f32(lhs, rhs, rows, inner, cols)
+    {
+        return out;
+    }
+    let mut out = vec![0.0_f32; rows * cols];
+    let n_threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(rows);
+    if n_threads <= 1 || rows * inner * cols < 131_072 {
+        for r in 0..rows {
+            let lrow = &lhs[r * inner..(r + 1) * inner];
+            let orow = &mut out[r * cols..(r + 1) * cols];
+            for (k, &lv) in lrow.iter().enumerate() {
+                let rrow = &rhs[k * cols..(k + 1) * cols];
+                for (dst, &rv) in orow.iter_mut().zip(rrow) {
+                    *dst = lv.mul_add(rv, *dst);
+                }
+            }
+        }
+        return out;
+    }
+    let rows_per_t = rows.div_ceil(n_threads);
+    std::thread::scope(|scope| {
+        let mut rem = out.as_mut_slice();
+        let mut r0 = 0usize;
+        while r0 < rows {
+            let take = rows_per_t.min(rows - r0);
+            let (part, next) = rem.split_at_mut(take * cols);
+            rem = next;
+            let start = r0;
+            r0 += take;
+            scope.spawn(move || {
+                for lr in 0..take {
+                    let lrow = &lhs[(start + lr) * inner..(start + lr + 1) * inner];
+                    let orow = &mut part[lr * cols..(lr + 1) * cols];
+                    for (k, &lv) in lrow.iter().enumerate() {
+                        let rrow = &rhs[k * cols..(k + 1) * cols];
+                        for (dst, &rv) in orow.iter_mut().zip(rrow) {
+                            *dst = lv.mul_add(rv, *dst);
+                        }
+                    }
+                }
+            });
+        }
+    });
+    out
+}
+
+/// Cross-platform row-major FP32 matrix multiply `C[rows, cols] = lhs[rows, inner] @ rhs[cols, inner]^T`,
+/// dispatching to GPU `cublasSgemm_v2` (`OP_T, OP_N`) on CUDA and falling back to parallel CPU.
+#[must_use]
+pub fn matmul_nt_f32_auto(
+    lhs: &[f32],
+    rhs: &[f32],
+    rows: usize,
+    inner: usize,
+    cols: usize,
+) -> Vec<f32> {
+    assert_eq!(lhs.len(), rows * inner);
+    assert_eq!(rhs.len(), cols * inner);
+    if rows == 0 || inner == 0 || cols == 0 {
+        return vec![0.0_f32; rows * cols];
+    }
+    if rows.saturating_mul(inner).saturating_mul(cols) >= 65_536
+        && cublas_linalg_available()
+        && let Ok(out) = gpu_matmul_nt_f32(lhs, rhs, rows, inner, cols)
+    {
+        return out;
+    }
+    let mut out = vec![0.0_f32; rows * cols];
+    let n_threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(cols);
+    if n_threads <= 1 || rows * inner * cols < 131_072 {
+        for r in 0..rows {
+            let lrow = &lhs[r * inner..(r + 1) * inner];
+            let orow = &mut out[r * cols..(r + 1) * cols];
+            for (c, dst) in orow.iter_mut().enumerate() {
+                let rrow = &rhs[c * inner..(c + 1) * inner];
+                let mut acc = 0.0_f32;
+                for (&lv, &rv) in lrow.iter().zip(rrow) {
+                    acc = lv.mul_add(rv, acc);
+                }
+                *dst = acc;
+            }
+        }
+        return out;
+    }
+    // Parallelize over output rows when `rows >= 4`, else over output columns (common for small `nt`).
+    if rows >= n_threads {
+        let rows_per_t = rows.div_ceil(n_threads);
+        std::thread::scope(|scope| {
+            let mut rem = out.as_mut_slice();
+            let mut r0 = 0usize;
+            while r0 < rows {
+                let take = rows_per_t.min(rows - r0);
+                let (part, next) = rem.split_at_mut(take * cols);
+                rem = next;
+                let start = r0;
+                r0 += take;
+                scope.spawn(move || {
+                    for lr in 0..take {
+                        let lrow = &lhs[(start + lr) * inner..(start + lr + 1) * inner];
+                        let orow = &mut part[lr * cols..(lr + 1) * cols];
+                        for (c, dst) in orow.iter_mut().enumerate() {
+                            let rrow = &rhs[c * inner..(c + 1) * inner];
+                            let mut acc = 0.0_f32;
+                            for (&lv, &rv) in lrow.iter().zip(rrow) {
+                                acc = lv.mul_add(rv, acc);
+                            }
+                            *dst = acc;
+                        }
+                    }
+                });
+            }
+        });
+    } else {
+        let cols_per_t = cols.div_ceil(n_threads);
+        let mut col_chunks: Vec<(usize, usize, Vec<f32>)> = Vec::new();
+        let mut c0 = 0usize;
+        while c0 < cols {
+            let take = cols_per_t.min(cols - c0);
+            col_chunks.push((c0, take, vec![0.0_f32; rows * take]));
+            c0 += take;
+        }
+        std::thread::scope(|scope| {
+            for (start_c, take_c, buf) in &mut col_chunks {
+                let sc = *start_c;
+                let tc = *take_c;
+                scope.spawn(move || {
+                    for r in 0..rows {
+                        let lrow = &lhs[r * inner..(r + 1) * inner];
+                        for lc in 0..tc {
+                            let c = sc + lc;
+                            let rrow = &rhs[c * inner..(c + 1) * inner];
+                            let mut acc = 0.0_f32;
+                            for (&lv, &rv) in lrow.iter().zip(rrow) {
+                                acc = lv.mul_add(rv, acc);
+                            }
+                            buf[r * tc + lc] = acc;
+                        }
+                    }
+                });
+            }
+        });
+        for (sc, tc, buf) in col_chunks {
+            for r in 0..rows {
+                out[r * cols + sc..r * cols + sc + tc].copy_from_slice(&buf[r * tc..(r + 1) * tc]);
+            }
+        }
+    }
+    out
+}
+
+/// Per-expert Block-256 `H_w2` unnormalized outer-product sum `(expert_id, token_count, h_blocks)`.
+pub type ExpertW2BlockSums = Vec<(usize, usize, Vec<Vec<f64>>)>;
+
+/// GPU batched outer-product accumulation for per-expert Block-256 `H_w2` Hessians via
+/// `cublasDgemmStridedBatched` (exact FP64, zero custom CUDA kernels).
+pub fn gpu_accumulate_w2_diag_blocks_f64(
+    expert_hidden: &[f32],
+    inter: usize,
+    routed_by_exp: &[Vec<(usize, f32)>],
+    non_empty_experts: &[usize],
+) -> Result<ExpertW2BlockSums> {
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    {
+        let mtx = cuda_impl::get_cublas()
+            .ok_or_else(|| anyhow::anyhow!("cuBLAS GPU linear algebra is unavailable"))?;
+        let guard = mtx.lock().expect("cuBLAS linalg mutex poisoned");
+        guard.accumulate_w2_diag_blocks_f64(expert_hidden, inter, routed_by_exp, non_empty_experts)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        let _ = (expert_hidden, inter, routed_by_exp, non_empty_experts);
+        anyhow::bail!("cuBLAS GPU linear algebra is only supported on Linux/Windows")
+    }
+}
+
+/// Exact parallel CPU outer-product accumulation for per-expert Block-256 `H_w2` Hessians.
+#[must_use]
+pub fn accumulate_w2_diag_blocks_cpu_f64(
+    expert_hidden: &[f32],
+    inter: usize,
+    routed_by_exp: &[Vec<(usize, f32)>],
+    non_empty_experts: &[usize],
+) -> ExpertW2BlockSums {
+    assert!(inter.is_multiple_of(256));
+    let n_w2_chunks = inter / 256;
+    if non_empty_experts.is_empty() || n_w2_chunks == 0 {
+        return Vec::new();
+    }
+    let n_threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(non_empty_experts.len());
+    let chunk_e = non_empty_experts.len().div_ceil(n_threads);
+    let mut thread_outputs: Vec<ExpertW2BlockSums> = vec![Vec::new(); n_threads];
+
+    std::thread::scope(|scope| {
+        let mut off = 0usize;
+        for out_vec in &mut thread_outputs {
+            if off >= non_empty_experts.len() {
+                break;
+            }
+            let take = chunk_e.min(non_empty_experts.len() - off);
+            let exp_slice = &non_empty_experts[off..off + take];
+            off += take;
+            scope.spawn(move || {
+                for &e in exp_slice {
+                    let slots = &routed_by_exp[e];
+                    let nt = slots.len();
+                    let mut h_sum: Vec<Vec<f64>> =
+                        (0..n_w2_chunks).map(|_| vec![0.0_f64; 256 * 256]).collect();
+                    for &(slot, route_w) in slots {
+                        let a_row = &expert_hidden[slot * inter..(slot + 1) * inter];
+                        let rw2 = f64::from(route_w) * f64::from(route_w);
+                        for ch in 0..n_w2_chunks {
+                            let ac = &a_row[ch * 256..(ch + 1) * 256];
+                            let hb = &mut h_sum[ch];
+                            for i in 0..256 {
+                                let ai = f64::from(ac[i]) * rw2;
+                                let row_h = &mut hb[i * 256..(i + 1) * 256];
+                                for j in 0..=i {
+                                    row_h[j] += ai * f64::from(ac[j]);
+                                }
+                            }
+                        }
+                    }
+                    for hb in &mut h_sum {
+                        for i in 0..256 {
+                            for j in 0..i {
+                                hb[j * 256 + i] = hb[i * 256 + j];
+                            }
+                        }
+                    }
+                    out_vec.push((e, nt, h_sum));
+                }
+            });
+        }
+    });
+
+    let mut out = Vec::with_capacity(non_empty_experts.len());
+    for batch in thread_outputs {
+        out.extend(batch);
+    }
+    out
+}
+
+/// Cross-platform per-expert Block-256 `H_w2` outer-product accumulation: offloads to GPU
+/// `cublasDgemmStridedBatched` on CUDA when `total_slots >= 32`, falling back to parallel CPU.
+#[must_use]
+pub fn accumulate_w2_diag_blocks_auto_f64(
+    expert_hidden: &[f32],
+    inter: usize,
+    routed_by_exp: &[Vec<(usize, f32)>],
+    non_empty_experts: &[usize],
+) -> ExpertW2BlockSums {
+    let total_slots: usize = non_empty_experts
+        .iter()
+        .map(|&e| routed_by_exp[e].len())
+        .sum();
+    if total_slots >= 32
+        && cublas_linalg_available()
+        && let Ok(res) = gpu_accumulate_w2_diag_blocks_f64(
+            expert_hidden,
+            inter,
+            routed_by_exp,
+            non_empty_experts,
+        )
+    {
+        return res;
+    }
+    accumulate_w2_diag_blocks_cpu_f64(expert_hidden, inter, routed_by_exp, non_empty_experts)
 }
 
 #[cfg(test)]
@@ -1862,5 +2392,107 @@ mod tests {
             "[cpu-linalg-5120] CPU: H_ffn={ms_h_cpu:.1} ms | Chol(f64)={ms_chol_cpu:.1} ms | CompRidge+FWHT={ms_comp_cpu:.1} ms | TOTAL={cpu_total:.1} ms | SPEEDUP={:.1}x",
             cpu_total / gpu_total
         );
+    }
+
+    #[test]
+    fn matmul_auto_nn_and_nt_match_fp64_reference() {
+        let mut rng = 0x51a0_aa01_u64;
+        let rows = 24usize;
+        let inner = 128usize;
+        let cols = 48usize;
+        let lhs: Vec<f32> = (0..rows * inner).map(|_| next_f32(&mut rng)).collect();
+        let rhs_nn: Vec<f32> = (0..inner * cols).map(|_| next_f32(&mut rng)).collect();
+        let mut rhs_nt = vec![0.0_f32; cols * inner];
+        for c in 0..cols {
+            for k in 0..inner {
+                rhs_nt[c * inner + k] = rhs_nn[k * cols + c];
+            }
+        }
+        let prod_nn = matmul_f32_auto(&lhs, &rhs_nn, rows, inner, cols);
+        let prod_trans = matmul_nt_f32_auto(&lhs, &rhs_nt, rows, inner, cols);
+        let mut max_err_nn = 0.0_f64;
+        let mut max_err_trans = 0.0_f64;
+        for r in 0..rows {
+            for c in 0..cols {
+                let mut exact = 0.0_f64;
+                for k in 0..inner {
+                    exact += f64::from(lhs[r * inner + k]) * f64::from(rhs_nn[k * cols + c]);
+                }
+                max_err_nn = max_err_nn.max((f64::from(prod_nn[r * cols + c]) - exact).abs());
+                max_err_trans =
+                    max_err_trans.max((f64::from(prod_trans[r * cols + c]) - exact).abs());
+            }
+        }
+        // On CUDA `cublasSgemm_v2` uses TF32 Tensor Cores (`10`-bit mantissa -> ~3.5e-3 max err on
+        // `inner = 128`); CPU fallback runs exact IEEE FP32 (`< 1e-4`).
+        let tol = if cublas_linalg_available() {
+            1e-2
+        } else {
+            1e-4
+        };
+        assert!(
+            max_err_nn < tol,
+            "matmul_f32_auto max_err={max_err_nn} (tol={tol})"
+        );
+        assert!(
+            max_err_trans < tol,
+            "matmul_nt_f32_auto max_err={max_err_trans} (tol={tol})"
+        );
+    }
+
+    #[test]
+    fn accumulate_w2_diag_blocks_matches_reference_and_gpu_parity() {
+        let mut rng = 0x51a0_aa02_u64;
+        let inter = 512usize; // 2 blocks of 256
+        let n_slots = 64usize;
+        let n_exp = 6usize;
+        let hidden: Vec<f32> = (0..n_slots * inter)
+            .map(|_| next_f32(&mut rng) * 0.5)
+            .collect();
+        let mut routed_by_exp: Vec<Vec<(usize, f32)>> = vec![Vec::new(); n_exp];
+        for slot in 0..n_slots {
+            let e = slot % (n_exp - 1); // leave expert 5 empty
+            let rw = 0.2 + 0.8 * next_f32(&mut rng).abs();
+            routed_by_exp[e].push((slot, rw));
+        }
+        let non_empty: Vec<usize> = (0..n_exp)
+            .filter(|&e| !routed_by_exp[e].is_empty())
+            .collect();
+
+        let cpu = accumulate_w2_diag_blocks_cpu_f64(&hidden, inter, &routed_by_exp, &non_empty);
+        let auto = accumulate_w2_diag_blocks_auto_f64(&hidden, inter, &routed_by_exp, &non_empty);
+        assert_eq!(cpu.len(), auto.len());
+        let mut max_diff = 0.0_f64;
+        for (a, b) in cpu.iter().zip(&auto) {
+            assert_eq!(a.0, b.0);
+            assert_eq!(a.1, b.1);
+            assert_eq!(a.2.len(), b.2.len());
+            for (ha, hb) in a.2.iter().zip(&b.2) {
+                for (&va, &vb) in ha.iter().zip(hb) {
+                    max_diff = max_diff.max((va - vb).abs());
+                }
+            }
+        }
+        assert!(
+            max_diff < 1e-10,
+            "accumulate_w2_diag_blocks auto vs cpu max_diff={max_diff:e}"
+        );
+
+        // Verify symmetry and exact diagonal sum `sum_t (rw * x[t, i])^2` on expert 0.
+        let (e0, nt0, ref blocks0) = cpu[0];
+        assert_eq!(e0, 0);
+        assert_eq!(nt0, routed_by_exp[0].len());
+        let mut diag_err = 0.0_f64;
+        for ch in 0..2 {
+            for i in 0..256 {
+                let mut expect = 0.0_f64;
+                for &(slot, rw) in &routed_by_exp[0] {
+                    let v = f64::from(hidden[slot * inter + ch * 256 + i]) * f64::from(rw);
+                    expect += v * v;
+                }
+                diag_err = diag_err.max((blocks0[ch][i * 256 + i] - expect).abs());
+            }
+        }
+        assert!(diag_err < 1e-11, "H_w2 diag_err={diag_err:e}");
     }
 }

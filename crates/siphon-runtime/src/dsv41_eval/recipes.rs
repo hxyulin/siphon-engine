@@ -226,11 +226,12 @@ fn moe_slab_bytes(
     let row_bytes = match fmt {
         MoeMatrixFormat::Nvfp4 => in_u / 2 + in_u / 16,
         MoeMatrixFormat::Mxfp4 => in_u / 2 + in_u / 32,
-        MoeMatrixFormat::AbsVq4d256 | MoeMatrixFormat::QtipV2K6 | MoeMatrixFormat::T16K6 => {
-            (in_u / 256) * 96 + (in_u >> group_shift) * 2
-        }
+        MoeMatrixFormat::T16K8 => (in_u / 256) * 128 + (in_u >> group_shift) * 2,
         MoeMatrixFormat::QtipV2K7 | MoeMatrixFormat::T16K7 => {
             (in_u / 256) * 112 + (in_u >> group_shift) * 2
+        }
+        MoeMatrixFormat::AbsVq4d256 | MoeMatrixFormat::QtipV2K6 | MoeMatrixFormat::T16K6 => {
+            (in_u / 256) * 96 + (in_u >> group_shift) * 2
         }
         MoeMatrixFormat::AbsVq4096 | MoeMatrixFormat::QtipV2K5 | MoeMatrixFormat::T16K5 => {
             (in_u / 256) * 80 + (in_u >> group_shift) * 2
@@ -241,6 +242,7 @@ fn moe_slab_bytes(
         MoeMatrixFormat::AbsVq8d16 | MoeMatrixFormat::QtipV2K3 | MoeMatrixFormat::T16K3 => {
             (in_u / 256) * 48 + (in_u >> group_shift) * 2
         }
+        MoeMatrixFormat::T16K2 => (in_u / 256) * 32 + (in_u >> group_shift) * 2,
     };
     let gs2_extra = if fmt == MoeMatrixFormat::Nvfp4 {
         (n_experts as u64) * 4

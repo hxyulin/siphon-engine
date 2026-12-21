@@ -75,11 +75,13 @@ pub(super) const fn is_absvq_format(fmt: MoeMatrixFormat) -> bool {
             | MoeMatrixFormat::QtipV2K5
             | MoeMatrixFormat::QtipV2K6
             | MoeMatrixFormat::QtipV2K7
+            | MoeMatrixFormat::T16K2
             | MoeMatrixFormat::T16K3
             | MoeMatrixFormat::T16K4
             | MoeMatrixFormat::T16K5
             | MoeMatrixFormat::T16K6
             | MoeMatrixFormat::T16K7
+            | MoeMatrixFormat::T16K8
     )
 }
 
@@ -129,11 +131,13 @@ pub(super) fn canonical_slab_key(
             Dsv41ExpertWeight::QtipV2K7 { group_shift, .. },
             Some((MoeMatrixFormat::QtipV2K7, gs)),
         )
+        | (Dsv41ExpertWeight::T16K2 { group_shift, .. }, Some((MoeMatrixFormat::T16K2, gs)))
         | (Dsv41ExpertWeight::T16K3 { group_shift, .. }, Some((MoeMatrixFormat::T16K3, gs)))
         | (Dsv41ExpertWeight::T16K4 { group_shift, .. }, Some((MoeMatrixFormat::T16K4, gs)))
         | (Dsv41ExpertWeight::T16K5 { group_shift, .. }, Some((MoeMatrixFormat::T16K5, gs)))
         | (Dsv41ExpertWeight::T16K6 { group_shift, .. }, Some((MoeMatrixFormat::T16K6, gs)))
         | (Dsv41ExpertWeight::T16K7 { group_shift, .. }, Some((MoeMatrixFormat::T16K7, gs)))
+        | (Dsv41ExpertWeight::T16K8 { group_shift, .. }, Some((MoeMatrixFormat::T16K8, gs)))
             if *group_shift == gs && !ldlq =>
         {
             MoeSlabKey::Raw
@@ -284,6 +288,22 @@ fn run_multi_recipe_layer_cpu(
     } else {
         None
     };
+    // Capture calibration x_in slice before consuming `cal_pre` when scale distillation is active.
+    let distill_x_cal: Option<(Vec<f32>, usize)> =
+        if ldlq_cfg.scale_distill == crate::dsv41_scale_distill::ScaleDistillMode::Off {
+            None
+        } else if let (Some(cr), Some(cpre)) = (cal_runner.as_deref(), cal_pre.as_ref()) {
+            let cal_len = cr.seq_len.min(ldlq_cfg.cal_tokens.max(1));
+            Some((cpre.x_in[..cal_len * cfg.hidden_size].to_vec(), cal_len))
+        } else {
+            let ref_idx = recipes.iter().position(Option::is_none).unwrap_or(0);
+            let cal_len = runners[ref_idx].seq_len.min(ldlq_cfg.cal_tokens.max(1));
+            Some((
+                pre_states[ref_idx].x_in[..cal_len * cfg.hidden_size].to_vec(),
+                cal_len,
+            ))
+        };
+
     if let (Some(cr), Some(cpre)) = (cal_runner, cal_pre) {
         let ft = Instant::now();
         cr.run_layer_moe(cfg, &lw.ffn, layer_id, cpre);
@@ -322,6 +342,51 @@ fn run_multi_recipe_layer_cpu(
             quant_slabs.insert((*p_idx, *key), q);
         }
     }
+    // Optional 0.00 bpw post-SwiGLU scale distillation per unique quantized triple `(k1, k3, k2)`.
+    let mut distilled_triples: BTreeMap<
+        (MoeSlabKey, MoeSlabKey, MoeSlabKey),
+        (Dsv41ExpertWeight, Dsv41ExpertWeight, Dsv41ExpertWeight),
+    > = BTreeMap::new();
+    if let Some((ref x_cal, cal_len)) = distill_x_cal {
+        for &(k1, k3, k2) in &triples {
+            if (k1, k3, k2) == (MoeSlabKey::Raw, MoeSlabKey::Raw, MoeSlabKey::Raw)
+                || distilled_triples.contains_key(&(k1, k3, k2))
+            {
+                continue;
+            }
+            let mut q1 = quant_slabs
+                .get(&(0, k1))
+                .cloned()
+                .unwrap_or_else(|| lw.ffn.experts_w1.clone());
+            let mut q3 = quant_slabs
+                .get(&(1, k3))
+                .cloned()
+                .unwrap_or_else(|| lw.ffn.experts_w3.clone());
+            let mut q2 = quant_slabs
+                .get(&(2, k2))
+                .cloned()
+                .unwrap_or_else(|| lw.ffn.experts_w2.clone());
+            let mut mask = Vec::new();
+            for (r, &t) in triples.iter().enumerate() {
+                if t == (k1, k3, k2) {
+                    merge_active_mask(&mut mask, &pre_states[r].active_mask);
+                }
+            }
+            let _ = crate::dsv41_scale_distill::distill_layer_moe_scales(
+                cfg,
+                layer_id,
+                &lw.ffn,
+                &mut q1,
+                &mut q3,
+                &mut q2,
+                x_cal,
+                cal_len,
+                ldlq_cfg.scale_distill,
+                (!mask.is_empty()).then_some(mask.as_slice()),
+            )?;
+            distilled_triples.insert((k1, k3, k2), (q1, q3, q2));
+        }
+    }
     quant_secs += q_t1.elapsed().as_secs_f64();
 
     // 3. Run MoE for every recipe via O(1) slab swap into `lw.ffn` (zero cloning!).
@@ -333,26 +398,36 @@ fn run_multi_recipe_layer_cpu(
             std::mem::swap(&mut lw.ffn.shared_w2, &mut dov.shared_w2);
             std::mem::swap(&mut lw.ffn.shared_w3, &mut dov.shared_w3);
         }
-        if let Some(q1) = quant_slabs.get_mut(&(0, k1)) {
+        if let Some((q1, q3, q2)) = distilled_triples.get_mut(&(k1, k3, k2)) {
             std::mem::swap(&mut lw.ffn.experts_w1, q1);
-        }
-        if let Some(q3) = quant_slabs.get_mut(&(1, k3)) {
             std::mem::swap(&mut lw.ffn.experts_w3, q3);
-        }
-        if let Some(q2) = quant_slabs.get_mut(&(2, k2)) {
             std::mem::swap(&mut lw.ffn.experts_w2, q2);
-        }
-
-        runners[r].run_layer_moe(cfg, &lw.ffn, layer_id, pre);
-
-        if let Some(q2) = quant_slabs.get_mut(&(2, k2)) {
+            runners[r].run_layer_moe(cfg, &lw.ffn, layer_id, pre);
             std::mem::swap(&mut lw.ffn.experts_w2, q2);
-        }
-        if let Some(q3) = quant_slabs.get_mut(&(1, k3)) {
             std::mem::swap(&mut lw.ffn.experts_w3, q3);
-        }
-        if let Some(q1) = quant_slabs.get_mut(&(0, k1)) {
             std::mem::swap(&mut lw.ffn.experts_w1, q1);
+        } else {
+            if let Some(q1) = quant_slabs.get_mut(&(0, k1)) {
+                std::mem::swap(&mut lw.ffn.experts_w1, q1);
+            }
+            if let Some(q3) = quant_slabs.get_mut(&(1, k3)) {
+                std::mem::swap(&mut lw.ffn.experts_w3, q3);
+            }
+            if let Some(q2) = quant_slabs.get_mut(&(2, k2)) {
+                std::mem::swap(&mut lw.ffn.experts_w2, q2);
+            }
+
+            runners[r].run_layer_moe(cfg, &lw.ffn, layer_id, pre);
+
+            if let Some(q2) = quant_slabs.get_mut(&(2, k2)) {
+                std::mem::swap(&mut lw.ffn.experts_w2, q2);
+            }
+            if let Some(q3) = quant_slabs.get_mut(&(1, k3)) {
+                std::mem::swap(&mut lw.ffn.experts_w3, q3);
+            }
+            if let Some(q1) = quant_slabs.get_mut(&(0, k1)) {
+                std::mem::swap(&mut lw.ffn.experts_w1, q1);
+            }
         }
         if swapped_dense && let Some(ref mut dov) = dense_ov {
             std::mem::swap(&mut lw.ffn.shared_w1, &mut dov.shared_w1);
@@ -540,6 +615,9 @@ pub(super) fn eval_dsv41_multi_recipe_streaming_inner(
     let any_ldlq = effective_recipes
         .iter()
         .any(|r| r.as_ref().is_some_and(Dsv41EvalQuantOverride::uses_ldlq));
+    let need_cal = any_ldlq
+        || (any_quant
+            && eval_cfg.ldlq.scale_distill != crate::dsv41_scale_distill::ScaleDistillMode::Off);
     let auto_quant = AutoAbsVqQuantizer::new(eval_cfg.use_gpu_quant && any_quant);
 
     // Load `embed` ONCE, initialize GPU or CPU recipe states, drop `embed` immediately.
@@ -562,7 +640,7 @@ pub(super) fn eval_dsv41_multi_recipe_streaming_inner(
                 for _ in 0..effective_recipes.len() {
                     states.push(eval.new_recipe_state(&init_h)?);
                 }
-                let (cal_state, cal_states_q, cal_seq_len) = if any_ldlq {
+                let (cal_state, cal_states_q, cal_seq_len) = if need_cal {
                     if let Some(ct) = cal_tokens_slice {
                         let init_cal_h = build_init_h_bf16(&cfg, &embed, ct)?;
                         let ref_st = eval.new_recipe_state_for_tokens(ct, &init_cal_h)?;
@@ -625,7 +703,7 @@ pub(super) fn eval_dsv41_multi_recipe_streaming_inner(
     };
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
-        let _ = any_ldlq;
+        let _ = (any_ldlq, need_cal);
         if require_gpu {
             anyhow::bail!("CUDA 1-layer GPU streaming is only supported on Linux/Windows");
         }
@@ -660,7 +738,7 @@ pub(super) fn eval_dsv41_multi_recipe_streaming_inner(
         Some(rs)
     };
     #[cfg(any(target_os = "linux", target_os = "windows"))]
-    let mut cpu_cal_runner = if gpu_ctx.is_none() && any_ldlq {
+    let mut cpu_cal_runner = if gpu_ctx.is_none() && need_cal {
         cal_tokens_slice
             .map(|ct| StreamingDsv41Runner::new(&cfg, &embed, ct, engram_token_map.as_ref()))
             .transpose()?

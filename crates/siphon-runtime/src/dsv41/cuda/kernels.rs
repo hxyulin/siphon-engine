@@ -115,6 +115,8 @@ pub struct Dsv41CudaKernels {
     pub moe_qtip_v2_k6_w2_combine_csr: Option<CudaFunction>,
     pub moe_qtip_v2_k7_gate_up_swiglu_csr: Option<CudaFunction>,
     pub moe_qtip_v2_k7_w2_combine_csr: Option<CudaFunction>,
+    pub moe_t16_k2_gate_up_swiglu_csr: Option<CudaFunction>,
+    pub moe_t16_k2_w2_combine_csr: Option<CudaFunction>,
     pub moe_t16_k3_gate_up_swiglu_csr: Option<CudaFunction>,
     pub moe_t16_k3_w2_combine_csr: Option<CudaFunction>,
     pub moe_t16_k4_gate_up_swiglu_csr: Option<CudaFunction>,
@@ -125,6 +127,8 @@ pub struct Dsv41CudaKernels {
     pub moe_t16_k6_w2_combine_csr: Option<CudaFunction>,
     pub moe_t16_k7_gate_up_swiglu_csr: Option<CudaFunction>,
     pub moe_t16_k7_w2_combine_csr: Option<CudaFunction>,
+    pub moe_t16_k8_gate_up_swiglu_csr: Option<CudaFunction>,
+    pub moe_t16_k8_w2_combine_csr: Option<CudaFunction>,
     pub moe_mxfp4_gate_up_swiglu: Option<CudaFunction>,
     pub moe_mxfp4_w2_combine: Option<CudaFunction>,
     pub moe_mxfp4_gate_up_swiglu_csr: Option<CudaFunction>,
@@ -262,6 +266,10 @@ impl Dsv41CudaKernels {
         Self::load(ctx, module, registry.as_ref(), glue, bundle_spec)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "loads all canonical DeepSeek-V4.1 attention, dense, AbsVQ, QTIP, and T16 K2..K8 CSR kernels"
+    )]
     pub(super) fn load(
         ctx: &Arc<CudaContext>,
         module: Arc<CudaModule>,
@@ -341,6 +349,8 @@ impl Dsv41CudaKernels {
             moe_qtip_v2_k6_w2_combine_csr: opt("laminar_moe_qtip_v2_k6_w2_combine_csr")?,
             moe_qtip_v2_k7_gate_up_swiglu_csr: opt("laminar_moe_qtip_v2_k7_gate_up_swiglu_csr")?,
             moe_qtip_v2_k7_w2_combine_csr: opt("laminar_moe_qtip_v2_k7_w2_combine_csr")?,
+            moe_t16_k2_gate_up_swiglu_csr: opt("laminar_moe_t16_k2_gate_up_swiglu_csr")?,
+            moe_t16_k2_w2_combine_csr: opt("laminar_moe_t16_k2_w2_combine_csr")?,
             moe_t16_k3_gate_up_swiglu_csr: opt("laminar_moe_t16_k3_gate_up_swiglu_csr")?,
             moe_t16_k3_w2_combine_csr: opt("laminar_moe_t16_k3_w2_combine_csr")?,
             moe_t16_k4_gate_up_swiglu_csr: opt("laminar_moe_t16_k4_gate_up_swiglu_csr")?,
@@ -351,6 +361,8 @@ impl Dsv41CudaKernels {
             moe_t16_k6_w2_combine_csr: opt("laminar_moe_t16_k6_w2_combine_csr")?,
             moe_t16_k7_gate_up_swiglu_csr: opt("laminar_moe_t16_k7_gate_up_swiglu_csr")?,
             moe_t16_k7_w2_combine_csr: opt("laminar_moe_t16_k7_w2_combine_csr")?,
+            moe_t16_k8_gate_up_swiglu_csr: opt("laminar_moe_t16_k8_gate_up_swiglu_csr")?,
+            moe_t16_k8_w2_combine_csr: opt("laminar_moe_t16_k8_w2_combine_csr")?,
             moe_mxfp4_gate_up_swiglu: opt("laminar_moe_mxfp4_gate_up_swiglu")?,
             moe_mxfp4_w2_combine: opt("laminar_moe_mxfp4_w2_combine")?,
             moe_mxfp4_gate_up_swiglu_csr: opt("laminar_moe_mxfp4_gate_up_swiglu_csr")?,
@@ -415,6 +427,10 @@ impl Dsv41CudaKernels {
                 self.moe_qtip_v2_k7_gate_up_swiglu_csr.is_some()
                     && self.moe_qtip_v2_k7_w2_combine_csr.is_some()
             }
+            Dsv41ExpertWeight::T16K2 { .. } => {
+                self.moe_t16_k2_gate_up_swiglu_csr.is_some()
+                    && self.moe_t16_k2_w2_combine_csr.is_some()
+            }
             Dsv41ExpertWeight::T16K3 { .. } => {
                 self.moe_t16_k3_gate_up_swiglu_csr.is_some()
                     && self.moe_t16_k3_w2_combine_csr.is_some()
@@ -434,6 +450,10 @@ impl Dsv41CudaKernels {
             Dsv41ExpertWeight::T16K7 { .. } => {
                 self.moe_t16_k7_gate_up_swiglu_csr.is_some()
                     && self.moe_t16_k7_w2_combine_csr.is_some()
+            }
+            Dsv41ExpertWeight::T16K8 { .. } => {
+                self.moe_t16_k8_gate_up_swiglu_csr.is_some()
+                    && self.moe_t16_k8_w2_combine_csr.is_some()
             }
         }
     }
@@ -470,6 +490,8 @@ impl Dsv41CudaKernels {
                     && self.moe_qtip_v2_k6_w2_combine_csr.is_some()
                     && self.moe_qtip_v2_k7_gate_up_swiglu_csr.is_some()
                     && self.moe_qtip_v2_k7_w2_combine_csr.is_some()
+                    && self.moe_t16_k2_gate_up_swiglu_csr.is_some()
+                    && self.moe_t16_k2_w2_combine_csr.is_some()
                     && self.moe_t16_k3_gate_up_swiglu_csr.is_some()
                     && self.moe_t16_k3_w2_combine_csr.is_some()
                     && self.moe_t16_k4_gate_up_swiglu_csr.is_some()
@@ -479,7 +501,9 @@ impl Dsv41CudaKernels {
                     && self.moe_t16_k6_gate_up_swiglu_csr.is_some()
                     && self.moe_t16_k6_w2_combine_csr.is_some()
                     && self.moe_t16_k7_gate_up_swiglu_csr.is_some()
-                    && self.moe_t16_k7_w2_combine_csr.is_some()))
+                    && self.moe_t16_k7_w2_combine_csr.is_some()
+                    && self.moe_t16_k8_gate_up_swiglu_csr.is_some()
+                    && self.moe_t16_k8_w2_combine_csr.is_some()))
             && (!has_mxfp4
                 || (self.moe_mxfp4_gate_up_swiglu.is_some() && self.moe_mxfp4_w2_combine.is_some()))
             && (!has_nvfp4_pe

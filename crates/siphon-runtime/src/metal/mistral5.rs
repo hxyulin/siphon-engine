@@ -2452,11 +2452,13 @@ fn dispatch_moe_experts(
         | MoeMatrixFormat::QtipV2K5
         | MoeMatrixFormat::QtipV2K6
         | MoeMatrixFormat::QtipV2K7
+        | MoeMatrixFormat::T16K2
         | MoeMatrixFormat::T16K3
         | MoeMatrixFormat::T16K4
         | MoeMatrixFormat::T16K5
         | MoeMatrixFormat::T16K6
-        | MoeMatrixFormat::T16K7 => {
+        | MoeMatrixFormat::T16K7
+        | MoeMatrixFormat::T16K8 => {
             unimplemented!(
                 "Mistral 5 Metal MoE dispatch does not yet support {:?}",
                 moe.w1_fmt
@@ -2585,11 +2587,13 @@ fn dispatch_moe_experts(
         | MoeMatrixFormat::QtipV2K5
         | MoeMatrixFormat::QtipV2K6
         | MoeMatrixFormat::QtipV2K7
+        | MoeMatrixFormat::T16K2
         | MoeMatrixFormat::T16K3
         | MoeMatrixFormat::T16K4
         | MoeMatrixFormat::T16K5
         | MoeMatrixFormat::T16K6
-        | MoeMatrixFormat::T16K7 => {
+        | MoeMatrixFormat::T16K7
+        | MoeMatrixFormat::T16K8 => {
             unimplemented!(
                 "Mistral 5 Metal MoE dispatch does not yet support {:?}",
                 moe.w2_fmt

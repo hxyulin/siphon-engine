@@ -30,16 +30,18 @@ pub const T16_INV_RMS_F64: f64 = 0.019_227_505_778_162_33;
 /// Single-precision inverse RMS matching CUDA `kT16InvRms` (`0.0192275058f`).
 pub const T16_INV_RMS_F32: f32 = 0.019_227_506;
 
-/// Returns packed payload byte count per 256-weight chunk (`48`, `64`, `80`, `96`, or `112` bytes).
+/// Returns packed payload byte count per 256-weight chunk (`32`, `48`, `64`, `80`, `96`, `112`, or `128` bytes).
 #[must_use]
 pub const fn t16_chunk_bytes(k_bits: u32) -> usize {
     match k_bits {
+        2 => 32,
         3 => 48,
         4 => 64,
         5 => 80,
         6 => 96,
         7 => 112,
-        _ => panic!("T16 only supports k_bits in 3..=7"),
+        8 => 128,
+        _ => panic!("T16 only supports k_bits in 2..=8"),
     }
 }
 
@@ -158,21 +160,8 @@ pub fn dot_t16_rot_row(
     acc
 }
 
-/// Computes `out[c] = sum_{r = c..256} v[r] * l_256[r * 256 + c]` for lower-triangular `l_256`.
-#[inline]
-fn vec_mul_lower_tri_256(v: &[f32; 256], l_256: &[f32], out: &mut [f32; 256]) {
-    out.fill(0.0);
-    for r in 0..256 {
-        let vr = v[r];
-        let l_row = &l_256[r * 256..=r * 256 + r];
-        for (dst, &lv) in out[..=r].iter_mut().zip(l_row) {
-            *dst = vr.mul_add(lv, *dst);
-        }
-    }
-}
-
 /// Core 256-weight `T16` (`S=10`, `MUL=0x9597`) radix-factored 1,024-state Viterbi + 32-step
-/// Seam-Stitch circular closure + exact `L_256`-weighted closed-form optimal `f16` scale encoder,
+/// Seam-Stitch circular closure + diagonal-weighted closed-form optimal `f16` scale encoder,
 /// matching Laminar `laminar_ldlq_chunk_t16_k{3,4,5,6,7}` bit-for-bit.
 #[expect(
     clippy::too_many_lines,
@@ -204,7 +193,12 @@ fn encode_chunk_t16_core(
 
     let sum_sq: f32 = w_tilde.iter().map(|&v| v * v).sum();
     let rms = (sum_sq / 256.0).sqrt().max(1e-8);
-    let init_mult = if k_bits >= 6 { 1.14_f32 } else { 1.10_f32 };
+    let init_mult: f32 = match k_bits {
+        2 => 0.90,
+        3..=5 => 1.10,
+        6..=7 => 1.14,
+        _ => 1.20,
+    };
     let s_cand = f16::from_f32(rms * init_mult).to_f32().max(1e-7);
 
     let mut dp = [0.0_f32; T16_N_STATES];
@@ -307,15 +301,14 @@ fn encode_chunk_t16_core(
 
     let q_unit: [f32; 256] = std::array::from_fn(|i| unit[states[i]]);
     let (num, den) = if let Some(lm) = l_256 {
-        let mut wl = [0.0_f32; 256];
-        let mut ql = [0.0_f32; 256];
-        vec_mul_lower_tri_256(w_tilde, lm, &mut wl);
-        vec_mul_lower_tri_256(&q_unit, lm, &mut ql);
         let mut n = 0.0_f64;
         let mut d = 0.0_f64;
         for c in 0..256 {
-            n += f64::from(wl[c]) * f64::from(ql[c]);
-            d += f64::from(ql[c]) * f64::from(ql[c]);
+            let ld = lm[c * 256 + c];
+            let wl = f64::from(w_tilde[c] * ld);
+            let ql = f64::from(q_unit[c] * ld);
+            n += wl * ql;
+            d += ql * ql;
         }
         (n, d)
     } else {
@@ -502,7 +495,7 @@ mod tests {
         }
 
         let mut prev_sqnr = 0.0_f64;
-        for k_bits in 3u32..=7 {
+        for k_bits in 2u32..=8 {
             let ch_b = t16_chunk_bytes(k_bits);
             let n_chunks = dim / 256;
             let mut codes = vec![0u8; n_chunks * ch_b];

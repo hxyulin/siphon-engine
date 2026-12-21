@@ -535,7 +535,13 @@ pub(super) fn dequant_expert_row_to_f32(
             );
             out.copy_from_slice(&deq);
         }
-        Dsv41ExpertWeight::T16K3 {
+        Dsv41ExpertWeight::T16K2 {
+            codes,
+            scales,
+            group_shift,
+            ..
+        }
+        | Dsv41ExpertWeight::T16K3 {
             codes,
             scales,
             group_shift,
@@ -564,13 +570,21 @@ pub(super) fn dequant_expert_row_to_f32(
             scales,
             group_shift,
             ..
+        }
+        | Dsv41ExpertWeight::T16K8 {
+            codes,
+            scales,
+            group_shift,
+            ..
         } => {
             let k_bits = match w {
+                Dsv41ExpertWeight::T16K2 { .. } => 2u32,
                 Dsv41ExpertWeight::T16K3 { .. } => 3u32,
                 Dsv41ExpertWeight::T16K4 { .. } => 4u32,
                 Dsv41ExpertWeight::T16K5 { .. } => 5u32,
                 Dsv41ExpertWeight::T16K6 { .. } => 6u32,
                 Dsv41ExpertWeight::T16K7 { .. } => 7u32,
+                Dsv41ExpertWeight::T16K8 { .. } => 8u32,
                 _ => unreachable!(),
             };
             let n_chunks = in_dim / 256;
@@ -640,34 +654,45 @@ pub(super) fn encode_expert_slab_absvq_on_the_fly(
             ..
         } = w
         {
-            let (c, mut s) = auto_quant.quantize_nvfp4_slab_hybrid_ldlq(
-                target_fmt,
-                proj,
-                weight,
-                weight_scale,
-                weight_scale_2,
-                n_experts,
-                out_dim,
-                in_dim,
-                group_shift,
-                layer_factors,
-                active_list.as_deref(),
-            )?;
-            postprocess_nvfp4_quantized_slab(
-                target_fmt,
-                weight,
-                weight_scale,
-                weight_scale_2,
-                n_experts,
-                out_dim,
-                in_dim,
-                group_shift,
-                &c,
-                &mut s,
-                active_list.as_deref(),
-                Some((proj, layer_factors)),
-                ldlq_cfg,
-            )?;
+            let want_refit = ldlq_cfg.joint_scale_refit
+                && matches!(proj, LdlqExpertProj::W1 | LdlqExpertProj::W3);
+            let gpu_gain = if want_refit {
+                OutputGainMode::Off
+            } else {
+                ldlq_cfg.output_gain
+            };
+            let (c, mut s, gain_applied_on_gpu) = auto_quant
+                .quantize_nvfp4_slab_hybrid_ldlq_with_gain(
+                    target_fmt,
+                    proj,
+                    weight,
+                    weight_scale,
+                    weight_scale_2,
+                    n_experts,
+                    out_dim,
+                    in_dim,
+                    group_shift,
+                    layer_factors,
+                    active_list.as_deref(),
+                    gpu_gain,
+                )?;
+            if want_refit || (ldlq_cfg.output_gain != OutputGainMode::Off && !gain_applied_on_gpu) {
+                postprocess_nvfp4_quantized_slab(
+                    target_fmt,
+                    weight,
+                    weight_scale,
+                    weight_scale_2,
+                    n_experts,
+                    out_dim,
+                    in_dim,
+                    group_shift,
+                    &c,
+                    &mut s,
+                    active_list.as_deref(),
+                    Some((proj, layer_factors)),
+                    ldlq_cfg,
+                )?;
+            }
             (c, s)
         } else {
             let (c, mut s) = encode_expert_weight_hybrid_ldlq(
@@ -750,48 +775,51 @@ pub(super) fn encode_expert_slab_absvq_on_the_fly(
         }
     };
 
-    let (encoded_codes, mut encoded_scales) = if let Some(ref active) = active_list {
-        let ce = active.len();
-        if ce == 0 {
-            (Vec::new(), Vec::new())
-        } else {
-            let q_exp = out_dim * (in_dim / 2);
-            let s_exp = out_dim * (in_dim / 16);
-            let mut sub_q = vec![0u8; ce * q_exp];
-            let mut sub_s = vec![0u8; ce * s_exp];
-            let mut sub_g2 = vec![1.0_f32; ce];
-            for (i, &e) in active.iter().enumerate() {
-                sub_q[i * q_exp..(i + 1) * q_exp]
-                    .copy_from_slice(&nv_q[e * q_exp..(e + 1) * q_exp]);
-                sub_s[i * s_exp..(i + 1) * s_exp]
-                    .copy_from_slice(&nv_s[e * s_exp..(e + 1) * s_exp]);
-                sub_g2[i] = nv_g2[e];
+    let (encoded_codes, mut encoded_scales, gain_applied_on_gpu) =
+        if let Some(ref active) = active_list {
+            let ce = active.len();
+            if ce == 0 {
+                (Vec::new(), Vec::new(), true)
+            } else {
+                let q_exp = out_dim * (in_dim / 2);
+                let s_exp = out_dim * (in_dim / 16);
+                let mut sub_q = vec![0u8; ce * q_exp];
+                let mut sub_s = vec![0u8; ce * s_exp];
+                let mut sub_g2 = vec![1.0_f32; ce];
+                for (i, &e) in active.iter().enumerate() {
+                    sub_q[i * q_exp..(i + 1) * q_exp]
+                        .copy_from_slice(&nv_q[e * q_exp..(e + 1) * q_exp]);
+                    sub_s[i * s_exp..(i + 1) * s_exp]
+                        .copy_from_slice(&nv_s[e * s_exp..(e + 1) * s_exp]);
+                    sub_g2[i] = nv_g2[e];
+                }
+                auto_quant.quantize_nvfp4_slab_with_gain(
+                    target_fmt,
+                    &sub_q,
+                    &sub_s,
+                    &sub_g2,
+                    ce,
+                    out_dim,
+                    in_dim,
+                    group_shift,
+                    ldlq_cfg.output_gain,
+                )?
             }
-            auto_quant.quantize_nvfp4_slab(
+        } else {
+            auto_quant.quantize_nvfp4_slab_with_gain(
                 target_fmt,
-                &sub_q,
-                &sub_s,
-                &sub_g2,
-                ce,
+                nv_q,
+                nv_s,
+                nv_g2,
+                n_experts,
                 out_dim,
                 in_dim,
                 group_shift,
+                ldlq_cfg.output_gain,
             )?
-        }
-    } else {
-        auto_quant.quantize_nvfp4_slab(
-            target_fmt,
-            nv_q,
-            nv_s,
-            nv_g2,
-            n_experts,
-            out_dim,
-            in_dim,
-            group_shift,
-        )?
-    };
+        };
 
-    if ldlq_cfg.output_gain != OutputGainMode::Off {
+    if ldlq_cfg.output_gain != OutputGainMode::Off && !gain_applied_on_gpu {
         postprocess_nvfp4_quantized_slab(
             target_fmt,
             nv_q,
@@ -916,6 +944,12 @@ pub(super) fn quantize_expert_slab_on_the_fly_with_cfg(
                 MoeMatrixFormat::QtipV2K7,
             )
             | (
+                Dsv41ExpertWeight::T16K2 {
+                    group_shift: gs, ..
+                },
+                MoeMatrixFormat::T16K2,
+            )
+            | (
                 Dsv41ExpertWeight::T16K3 {
                     group_shift: gs, ..
                 },
@@ -944,6 +978,12 @@ pub(super) fn quantize_expert_slab_on_the_fly_with_cfg(
                     group_shift: gs, ..
                 },
                 MoeMatrixFormat::T16K7,
+            )
+            | (
+                Dsv41ExpertWeight::T16K8 {
+                    group_shift: gs, ..
+                },
+                MoeMatrixFormat::T16K8,
             ) if *gs == group_shift => return Ok(w.clone()),
             _ => {}
         }
@@ -998,11 +1038,13 @@ pub(super) fn quantize_expert_slab_on_the_fly_with_cfg(
         | MoeMatrixFormat::QtipV2K5
         | MoeMatrixFormat::QtipV2K6
         | MoeMatrixFormat::QtipV2K7
+        | MoeMatrixFormat::T16K2
         | MoeMatrixFormat::T16K3
         | MoeMatrixFormat::T16K4
         | MoeMatrixFormat::T16K5
         | MoeMatrixFormat::T16K6
-        | MoeMatrixFormat::T16K7 => {
+        | MoeMatrixFormat::T16K7
+        | MoeMatrixFormat::T16K8 => {
             ensure!(
                 in_dim.is_multiple_of(256),
                 "in_dim ({in_dim}) must be a multiple of 256 for {target_fmt:?}"
@@ -1151,6 +1193,14 @@ pub(super) fn quantize_expert_slab_on_the_fly_with_cfg(
                     in_dim,
                     group_shift,
                 }),
+                MoeMatrixFormat::T16K2 => Ok(Dsv41ExpertWeight::T16K2 {
+                    codes,
+                    scales,
+                    num_experts: n_experts,
+                    out_dim,
+                    in_dim,
+                    group_shift,
+                }),
                 MoeMatrixFormat::T16K3 => Ok(Dsv41ExpertWeight::T16K3 {
                     codes,
                     scales,
@@ -1184,6 +1234,14 @@ pub(super) fn quantize_expert_slab_on_the_fly_with_cfg(
                     group_shift,
                 }),
                 MoeMatrixFormat::T16K7 => Ok(Dsv41ExpertWeight::T16K7 {
+                    codes,
+                    scales,
+                    num_experts: n_experts,
+                    out_dim,
+                    in_dim,
+                    group_shift,
+                }),
+                MoeMatrixFormat::T16K8 => Ok(Dsv41ExpertWeight::T16K8 {
                     codes,
                     scales,
                     num_experts: n_experts,

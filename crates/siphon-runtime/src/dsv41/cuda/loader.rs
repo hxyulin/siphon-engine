@@ -1005,6 +1005,15 @@ fn upload_packed_expert_from_reader(
                 group_shift,
             })
         }
+        MoeMatrixFormat::T16K2 => {
+            let codes = uploader.upload_tensor_u8(stream, reader, &format!("{base}.weight"))?;
+            let scales = uploader.upload_tensor_u16_le(stream, reader, &format!("{base}.scale"))?;
+            Ok(GpuExpertWeight::T16K2 {
+                codes,
+                scales,
+                group_shift,
+            })
+        }
         MoeMatrixFormat::T16K3 => {
             let codes = uploader.upload_tensor_u8(stream, reader, &format!("{base}.weight"))?;
             let scales = uploader.upload_tensor_u16_le(stream, reader, &format!("{base}.scale"))?;
@@ -1045,6 +1054,15 @@ fn upload_packed_expert_from_reader(
             let codes = uploader.upload_tensor_u8(stream, reader, &format!("{base}.weight"))?;
             let scales = uploader.upload_tensor_u16_le(stream, reader, &format!("{base}.scale"))?;
             Ok(GpuExpertWeight::T16K7 {
+                codes,
+                scales,
+                group_shift,
+            })
+        }
+        MoeMatrixFormat::T16K8 => {
+            let codes = uploader.upload_tensor_u8(stream, reader, &format!("{base}.weight"))?;
+            let scales = uploader.upload_tensor_u16_le(stream, reader, &format!("{base}.scale"))?;
+            Ok(GpuExpertWeight::T16K8 {
                 codes,
                 scales,
                 group_shift,

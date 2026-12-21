@@ -2129,11 +2129,13 @@ kernel void pack_absvq8d16_ldlq_slab(
                 | MoeMatrixFormat::QtipV2K5
                 | MoeMatrixFormat::QtipV2K6
                 | MoeMatrixFormat::QtipV2K7
+                | MoeMatrixFormat::T16K2
                 | MoeMatrixFormat::T16K3
                 | MoeMatrixFormat::T16K4
                 | MoeMatrixFormat::T16K5
                 | MoeMatrixFormat::T16K6
-                | MoeMatrixFormat::T16K7 => {
+                | MoeMatrixFormat::T16K7
+                | MoeMatrixFormat::T16K8 => {
                     return Ok(quantize_mxfp4_slab(
                         mxfp4_q,
                         mxfp4_s,

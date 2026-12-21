@@ -76,6 +76,8 @@ pub enum MoeMatrixFormat {
     QtipV2K6,
     /// `H_256` + `QTIP V=2` (`PAIR1`, `S=6`, `K=7`, `3.5625 bpw` g256, 112B/256w, 512 B Gaussian LUT).
     QtipV2K7,
+    /// `H_256` + `T16` Lookup-Free INT8 Trellis (`S=10`, `MUL=0x9597`, `K=2`, `1.0625 bpw` g256, 32B/256w, 0 B LUT).
+    T16K2,
     /// `H_256` + `T16` Lookup-Free INT8 Trellis (`S=10`, `MUL=0x9597`, `K=3`, `1.5625 bpw` g256, 48B/256w, 0 B LUT).
     T16K3,
     /// `H_256` + `T16` Lookup-Free INT8 Trellis (`S=10`, `MUL=0x9597`, `K=4`, `2.0625 bpw` g256, 64B/256w, 0 B LUT).
@@ -86,6 +88,8 @@ pub enum MoeMatrixFormat {
     T16K6,
     /// `H_256` + `T16` Lookup-Free INT8 Trellis (`S=10`, `MUL=0x9597`, `K=7`, `3.5625 bpw` g256, 112B/256w, 0 B LUT).
     T16K7,
+    /// `H_256` + `T16` Lookup-Free INT8 Trellis (`S=10`, `MUL=0x9597`, `K=8`, `4.0625 bpw` g256, 128B/256w, 0 B LUT).
+    T16K8,
 }
 
 impl MoeMatrixFormat {
@@ -108,21 +112,23 @@ impl MoeMatrixFormat {
         self.qtip_v2_k_bits().is_some()
     }
 
-    /// Returns `Some(k_bits)` (`3`, `4`, `5`, `6`, or `7`) for `T16` lookup-free INT8 trellis
-    /// formats (`T16K3 / K4 / K5 / K6 / K7`), or `None` otherwise.
+    /// Returns `Some(k_bits)` (`2`, `3`, `4`, `5`, `6`, `7`, or `8`) for `T16` lookup-free INT8 trellis
+    /// formats (`T16K2..=K8`), or `None` otherwise.
     #[must_use]
     pub const fn t16_k_bits(self) -> Option<u32> {
         match self {
+            Self::T16K2 => Some(2),
             Self::T16K3 => Some(3),
             Self::T16K4 => Some(4),
             Self::T16K5 => Some(5),
             Self::T16K6 => Some(6),
             Self::T16K7 => Some(7),
+            Self::T16K8 => Some(8),
             _ => None,
         }
     }
 
-    /// Returns `true` for Hadamard-rotated `T16` lookup-free INT8 trellis formats (`T16K3..=K7`).
+    /// Returns `true` for Hadamard-rotated `T16` lookup-free INT8 trellis formats (`T16K2..=K8`).
     #[must_use]
     pub const fn is_t16(self) -> bool {
         self.t16_k_bits().is_some()
@@ -132,11 +138,13 @@ impl MoeMatrixFormat {
     #[must_use]
     pub const fn rotated_chunk_bytes(self) -> Option<usize> {
         match self {
+            Self::T16K8 => Some(128),
+            Self::QtipV2K7 | Self::T16K7 => Some(112),
             Self::AbsVq4d256 | Self::QtipV2K6 | Self::T16K6 => Some(96),
             Self::AbsVq4096 | Self::QtipV2K5 | Self::T16K5 => Some(80),
             Self::AbsVq8d256 | Self::QtipV2K4 | Self::T16K4 => Some(64),
             Self::AbsVq8d16 | Self::QtipV2K3 | Self::T16K3 => Some(48),
-            Self::QtipV2K7 | Self::T16K7 => Some(112),
+            Self::T16K2 => Some(32),
             Self::Mxfp4 | Self::Nvfp4 => None,
         }
     }
@@ -3481,11 +3489,13 @@ pub fn quantize_mxfp4_slab(
         | MoeMatrixFormat::QtipV2K5
         | MoeMatrixFormat::QtipV2K6
         | MoeMatrixFormat::QtipV2K7
+        | MoeMatrixFormat::T16K2
         | MoeMatrixFormat::T16K3
         | MoeMatrixFormat::T16K4
         | MoeMatrixFormat::T16K5
         | MoeMatrixFormat::T16K6
-        | MoeMatrixFormat::T16K7 => {
+        | MoeMatrixFormat::T16K7
+        | MoeMatrixFormat::T16K8 => {
             let k_bits = fmt.qtip_v2_k_bits().expect("qtip_v2_k_bits");
             let (q, s) = crate::qtip::quantize_mxfp4_slab_to_qtip_v2(
                 k_bits,

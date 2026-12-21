@@ -1479,6 +1479,16 @@ fn t16_recipes_schedule_json_and_pack_roundtrip() {
     // 1. Named T16 recipe parsing + `+ldlq` suffix + aliases.
     for (name, expected_recipe, expected_ldlq, expected_fmts) in [
         (
+            "t16-k2",
+            Dsv41PackRecipe::T16106Bpw,
+            false,
+            (
+                MoeMatrixFormat::T16K2,
+                MoeMatrixFormat::T16K2,
+                MoeMatrixFormat::T16K2,
+            ),
+        ),
+        (
             "t16-k3",
             Dsv41PackRecipe::T16156Bpw,
             false,
@@ -1529,6 +1539,16 @@ fn t16_recipes_schedule_json_and_pack_roundtrip() {
             ),
         ),
         (
+            "t16-k8+ldlq",
+            Dsv41PackRecipe::T16406Bpw,
+            true,
+            (
+                MoeMatrixFormat::T16K8,
+                MoeMatrixFormat::T16K8,
+                MoeMatrixFormat::T16K8,
+            ),
+        ),
+        (
             "t16-225gib-asym+ldlq",
             Dsv41PackRecipe::T16225GibAsym,
             true,
@@ -1566,18 +1586,20 @@ fn t16_recipes_schedule_json_and_pack_roundtrip() {
         "group_shift": 8,
         "dense_nvfp4": false,
         "layers": [
-            {"layer_id": 0, "w1": "t16k3", "w3": "t16k3", "w2": "t16k4"},
+            {"layer_id": 0, "w1": "t16k2", "w3": "t16k3", "w2": "t16k4"},
             {"layer_id": 1, "w1": "t16k4", "w3": "t16k4", "w2": "t16k5"},
-            {"layer_id": 2, "w1": "t16k6", "w3": "t16k6", "w2": "t16k7"}
+            {"layer_id": 2, "w1": "t16k6", "w3": "t16k7", "w2": "t16k8"}
         ]
     }"#;
     std::fs::write(&sched_path, sched_json).unwrap();
     let sched = Dsv41LayerSchedule::load_json(&sched_path).unwrap();
-    assert_eq!(sched.layers[0].w1, MoeMatrixFormat::T16K3);
+    assert_eq!(sched.layers[0].w1, MoeMatrixFormat::T16K2);
+    assert_eq!(sched.layers[0].w3, MoeMatrixFormat::T16K3);
     assert_eq!(sched.layers[0].w2, MoeMatrixFormat::T16K4);
     assert_eq!(sched.layers[1].w2, MoeMatrixFormat::T16K5);
     assert_eq!(sched.layers[2].w1, MoeMatrixFormat::T16K6);
-    assert_eq!(sched.layers[2].w2, MoeMatrixFormat::T16K7);
+    assert_eq!(sched.layers[2].w3, MoeMatrixFormat::T16K7);
+    assert_eq!(sched.layers[2].w2, MoeMatrixFormat::T16K8);
     let ov_sched = Dsv41EvalQuantOverride::parse(&format!("@{}+ldlq", sched_path.display()))
         .unwrap()
         .unwrap();
@@ -1586,8 +1608,8 @@ fn t16_recipes_schedule_json_and_pack_roundtrip() {
         ov_sched.layer_moe_formats(2, 3),
         Some((
             MoeMatrixFormat::T16K6,
-            MoeMatrixFormat::T16K6,
             MoeMatrixFormat::T16K7,
+            MoeMatrixFormat::T16K8,
             8
         ))
     );

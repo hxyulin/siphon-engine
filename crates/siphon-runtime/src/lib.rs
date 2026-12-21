@@ -47,6 +47,7 @@ pub mod dsv41_ldlq;
 pub mod dsv41_ldlq_linalg;
 pub mod dsv41_ldlq_post;
 pub mod dsv41_pack;
+pub mod dsv41_scale_distill;
 pub mod engram;
 pub mod host_sampling;
 pub mod jit;

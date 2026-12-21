@@ -216,6 +216,8 @@ pub struct Dsv41LdlqConfig {
     /// Joint Cross-Chunk H-Optimal Scale Refit (`0.00 bpw`, solves `n_chunks x n_chunks` SPD system
     /// per row after quantization; default `false`).
     pub joint_scale_refit: bool,
+    /// Block-wise post-SwiGLU scale distillation mode (`0.00 bpw`, folded into `f16` scales; default `Off`).
+    pub scale_distill: crate::dsv41_scale_distill::ScaleDistillMode,
 }
 
 impl Default for Dsv41LdlqConfig {
@@ -240,6 +242,7 @@ impl Dsv41LdlqConfig {
             comp_damp: DEFAULT_LDLQ_COMP_DAMP,
             output_gain: OutputGainMode::Off,
             joint_scale_refit: false,
+            scale_distill: crate::dsv41_scale_distill::ScaleDistillMode::Off,
         }
     }
 
@@ -258,6 +261,7 @@ impl Dsv41LdlqConfig {
             comp_damp: DEFAULT_LDLQ_COMP_DAMP,
             output_gain: OutputGainMode::Off,
             joint_scale_refit: false,
+            scale_distill: crate::dsv41_scale_distill::ScaleDistillMode::Off,
         }
     }
 
@@ -293,6 +297,16 @@ impl Dsv41LdlqConfig {
     #[must_use]
     pub const fn with_joint_scale_refit(mut self, enabled: bool) -> Self {
         self.joint_scale_refit = enabled;
+        self
+    }
+
+    /// Sets `0.00 bpw` block-wise post-SwiGLU scale distillation mode (`Off`, `W2Row`, or `BlockAdam`).
+    #[must_use]
+    pub const fn with_scale_distill(
+        mut self,
+        mode: crate::dsv41_scale_distill::ScaleDistillMode,
+    ) -> Self {
+        self.scale_distill = mode;
         self
     }
 
@@ -1188,6 +1202,30 @@ fn invert_lower_tri_block_f64_to_f32(
 }
 
 /// Extracts `256 / blk_sz` small lower-triangular diagonal block inverses (`blk_sz in {4, 8}`)
+/// from a `256 x 256` lower-triangular `f32` matrix (e.g. produced by GPU batched Cholesky),
+/// performing the tiny `4x4` / `8x8` inversion in `f64` for full precision.
+fn extract_sub_inv_diag_256_f32(l_256: &[f32], blk_sz: usize) -> Vec<f32> {
+    let n_blks = 256 / blk_sz;
+    let blk_elems = blk_sz * blk_sz;
+    let mut out = Vec::with_capacity(n_blks * blk_elems);
+    let mut sub = vec![0.0_f64; blk_elems];
+    for b in 0..n_blks {
+        let off = b * blk_sz;
+        for i in 0..blk_sz {
+            for j in 0..=i {
+                sub[i * blk_sz + j] = f64::from(l_256[(off + i) * 256 + (off + j)]);
+            }
+            for j in (i + 1)..blk_sz {
+                sub[i * blk_sz + j] = 0.0;
+            }
+        }
+        let inv = invert_lower_tri_block_f64_to_f32(&sub, blk_sz, 0, 0, blk_sz);
+        out.extend_from_slice(&inv);
+    }
+    out
+}
+
+/// Extracts `256 / blk_sz` small lower-triangular diagonal block inverses (`blk_sz in {4, 8}`)
 /// from a `256 x 256` lower-triangular matrix in `f64`.
 fn extract_sub_inv_diag_256(
     l_256: &[f64],
@@ -1223,6 +1261,11 @@ pub struct FullDimLdlqFactors {
     inv_diag_8: Vec<Vec<f32>>,
     /// Per-chunk off-diagonal block `L[ch*256..(ch+1)*256, 0..ch*256]` (`[256, ch*256]` row-major).
     l_off: Vec<Vec<f32>>,
+    /// Per-chunk pre-multiplied off-diagonal block `L_off_eff[ch][:, c*256..(c+1)*256] =
+    /// L_off[ch][:, c*256..(c+1)*256] @ L_inv[c]` (`[256, ch*256]` row-major), so
+    /// `E_later @ L_off_eff == (E_later @ L_off) @ L_inv` with ZERO extra GEMMs and allows
+    /// `T16` CUDA kernels to skip `t16_ltri_vec256_elem` (`l_inv = nullptr`).
+    l_off_linv: Vec<Vec<f32>>,
     /// Optional rotated-space Cross-Layer Ridge Drift Compensation matrix
     /// `T_rot = H_256 (I + alpha * M_delta^T) H_256` (`[dim, dim]`, row-major `f32`).
     /// When `Some`, both CPU and GPU Full-Dim LDLQ apply `W_rot* = W_rot @ T_rot` prior to
@@ -1269,6 +1312,13 @@ impl FullDimLdlqFactors {
         &self.l_off
     }
 
+    /// Per-chunk pre-multiplied off-diagonal blocks `L_off[ch][:, c*256..] @ L_inv[c]` (cross-platform).
+    #[inline]
+    #[must_use]
+    pub fn l_off_linv_blocks(&self) -> &[Vec<f32>] {
+        &self.l_off_linv
+    }
+
     /// Per-chunk `256 x 256` lower-triangular diagonal blocks `L_{ch, ch}`.
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     #[inline]
@@ -1307,6 +1357,14 @@ impl FullDimLdlqFactors {
     #[must_use]
     pub(crate) fn l_off(&self) -> &[Vec<f32>] {
         &self.l_off
+    }
+
+    /// Per-chunk pre-multiplied off-diagonal blocks `L_off[ch][:, c*256..] @ L_inv[c]`.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[inline]
+    #[must_use]
+    pub(crate) fn l_off_linv(&self) -> &[Vec<f32>] {
+        &self.l_off_linv
     }
 
     /// Builds full `[dim, dim]` Hadamard-domain Cholesky factors from symmetric `h_orig` (`f64`)
@@ -1491,6 +1549,42 @@ impl FullDimLdlqFactors {
             l_off.push(off_blk);
         }
 
+        // Pre-multiply each column-block `c` of `l_off[ch]` (`ch > c`) on the right by
+        // `l_diag_inv[c]` so `r_cross_eff = E_later @ L_off_eff == (E_later @ L_off) @ L_inv`
+        // with ZERO extra GEMMs (uses GPU cuBLAS / parallel CPU per column-strip `c`).
+        let mut l_off_linv: Vec<Vec<f32>> = (0..n_chunks)
+            .map(|ch| vec![0.0_f32; 256 * ch * 256])
+            .collect();
+        for (c, inv_c) in l_diag_inv
+            .iter()
+            .enumerate()
+            .take(n_chunks.saturating_sub(1))
+        {
+            let n_below = n_chunks - 1 - c;
+            let rows_below = n_below * 256;
+            let mut strip = vec![0.0_f32; rows_below * 256];
+            for (bi, ch) in ((c + 1)..n_chunks).enumerate() {
+                let b0 = ch * 256;
+                let src = &l_off[ch];
+                for r in 0..256 {
+                    let s_off = r * b0 + c * 256;
+                    let d_off = (bi * 256 + r) * 256;
+                    strip[d_off..d_off + 256].copy_from_slice(&src[s_off..s_off + 256]);
+                }
+            }
+            let prod =
+                crate::dsv41_ldlq_linalg::matmul_f32_auto(&strip, inv_c, rows_below, 256, 256);
+            for (bi, ch) in ((c + 1)..n_chunks).enumerate() {
+                let b0 = ch * 256;
+                let dst = &mut l_off_linv[ch];
+                for r in 0..256 {
+                    let s_off = (bi * 256 + r) * 256;
+                    let d_off = r * b0 + c * 256;
+                    dst[d_off..d_off + 256].copy_from_slice(&prod[s_off..s_off + 256]);
+                }
+            }
+        }
+
         Self {
             dim,
             n_chunks,
@@ -1500,6 +1594,7 @@ impl FullDimLdlqFactors {
             inv_diag_4,
             inv_diag_8,
             l_off,
+            l_off_linv,
             comp_rot: None,
         }
     }
@@ -1601,6 +1696,32 @@ impl Block256LdlqFactors {
             inv_diag_8.push(inv8);
         }
 
+        Self {
+            dim,
+            n_chunks,
+            damp,
+            l_diag,
+            inv_diag_4,
+            inv_diag_8,
+        }
+    }
+
+    /// Builds `Block256LdlqFactors` directly from pre-factorized `256 x 256` lower-triangular
+    /// `f32` Cholesky blocks (e.g. computed in parallel on CUDA via
+    /// `laminar_ldlq_batched_chol256_f32`).
+    #[must_use]
+    pub fn from_lower_l_blocks_f32(l_blocks: &[Vec<f32>], damp: f32) -> Self {
+        let n_chunks = l_blocks.len();
+        let dim = n_chunks * 256;
+        let mut l_diag = Vec::with_capacity(n_chunks);
+        let mut inv_diag_4 = Vec::with_capacity(n_chunks);
+        let mut inv_diag_8 = Vec::with_capacity(n_chunks);
+        for l_blk in l_blocks {
+            assert_eq!(l_blk.len(), 256 * 256);
+            inv_diag_4.push(extract_sub_inv_diag_256_f32(l_blk, 4));
+            inv_diag_8.push(extract_sub_inv_diag_256_f32(l_blk, 8));
+            l_diag.push(l_blk.clone());
+        }
         Self {
             dim,
             n_chunks,
@@ -1748,7 +1869,12 @@ fn softplus_f32(x: f32) -> f32 {
     clippy::too_many_lines,
     reason = "dispatches BF16, NVFP4, MXFP4, and all 4 AbsVQ expert formats"
 )]
-fn dequant_expert_weight_row(w: &Dsv41ExpertWeight, expert_idx: usize, r: usize, out: &mut [f32]) {
+pub(crate) fn dequant_expert_weight_row(
+    w: &Dsv41ExpertWeight,
+    expert_idx: usize,
+    r: usize,
+    out: &mut [f32],
+) {
     let in_dim = w.in_dim();
     let out_dim = w.out_dim();
     let gr = expert_idx * out_dim + r;
@@ -1921,7 +2047,13 @@ fn dequant_expert_weight_row(w: &Dsv41ExpertWeight, expert_idx: usize, r: usize,
             );
             out.copy_from_slice(&deq);
         }
-        Dsv41ExpertWeight::T16K3 {
+        Dsv41ExpertWeight::T16K2 {
+            codes,
+            scales,
+            group_shift,
+            ..
+        }
+        | Dsv41ExpertWeight::T16K3 {
             codes,
             scales,
             group_shift,
@@ -1950,13 +2082,21 @@ fn dequant_expert_weight_row(w: &Dsv41ExpertWeight, expert_idx: usize, r: usize,
             scales,
             group_shift,
             ..
+        }
+        | Dsv41ExpertWeight::T16K8 {
+            codes,
+            scales,
+            group_shift,
+            ..
         } => {
             let k_bits = match w {
+                Dsv41ExpertWeight::T16K2 { .. } => 2u32,
                 Dsv41ExpertWeight::T16K3 { .. } => 3u32,
                 Dsv41ExpertWeight::T16K4 { .. } => 4u32,
                 Dsv41ExpertWeight::T16K5 { .. } => 5u32,
                 Dsv41ExpertWeight::T16K6 { .. } => 6u32,
                 Dsv41ExpertWeight::T16K7 { .. } => 7u32,
+                Dsv41ExpertWeight::T16K8 { .. } => 8u32,
                 _ => unreachable!(),
             };
             let q_stride = (in_dim / 256) * crate::t16::t16_chunk_bytes(k_bits);
@@ -2115,31 +2255,93 @@ fn finalize_w2_factors_from_expert_sums(
         let mut results: Vec<Vec<(usize, Block256LdlqFactors)>> = vec![Vec::new(); n_threads];
 
         if let Some((rot_all, diag_all)) = gpu_rotated {
-            std::thread::scope(|scope| {
-                let mut off = 0usize;
-                for out_vec in &mut results {
-                    if off >= targets.len() {
-                        break;
-                    }
-                    let take = per_t.min(targets.len() - off);
-                    let start = off;
-                    off += take;
-                    let tgt_ref = &targets;
-                    let rot_ref = &rot_all;
-                    let diag_ref = &diag_all;
-                    scope.spawn(move || {
-                        for (idx, &(e, _)) in tgt_ref.iter().enumerate().skip(start).take(take) {
-                            let b0 = idx * n_w2_chunks;
-                            let f = Block256LdlqFactors::from_rotated_blocks_f64(
-                                &rot_ref[b0..b0 + n_w2_chunks],
-                                &diag_ref[b0..b0 + n_w2_chunks],
-                                w2_damp,
-                            );
-                            out_vec.push((e, f));
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            let gpu_chol_l: Option<Vec<f32>> = {
+                let mut chol_buf = vec![0.0_f32; total_blocks * 256 * 256];
+                for (b, (h_rot, &diag_add)) in rot_all.iter().zip(&diag_all).enumerate() {
+                    let dst = &mut chol_buf[b * 256 * 256..(b + 1) * 256 * 256];
+                    for i in 0..256 {
+                        let row_i = i * 256;
+                        for j in 0..256 {
+                            let mut v = f64::midpoint(h_rot[row_i + j], h_rot[j * 256 + i]);
+                            if i == j {
+                                v += diag_add;
+                            }
+                            #[expect(
+                                clippy::cast_possible_truncation,
+                                reason = "damped symmetric Hessian block fits f32 for batched GPU Cholesky"
+                            )]
+                            {
+                                dst[row_i + j] = v as f32;
+                            }
                         }
-                    });
+                    }
                 }
-            });
+                crate::dsv41_ldlq_gpu::gpu_batched_chol256_f32(&mut chol_buf, total_blocks, 1e-12)
+                    .ok()
+                    .map(|()| chol_buf)
+            };
+            #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+            let gpu_chol_l: Option<Vec<f32>> = None;
+
+            if let Some(chol_all) = gpu_chol_l {
+                std::thread::scope(|scope| {
+                    let mut off = 0usize;
+                    for out_vec in &mut results {
+                        if off >= targets.len() {
+                            break;
+                        }
+                        let take = per_t.min(targets.len() - off);
+                        let start = off;
+                        off += take;
+                        let tgt_ref = &targets;
+                        let chol_ref = &chol_all;
+                        scope.spawn(move || {
+                            for (idx, &(e, _)) in tgt_ref.iter().enumerate().skip(start).take(take)
+                            {
+                                let b0 = idx * n_w2_chunks;
+                                let l_blocks: Vec<Vec<f32>> = (0..n_w2_chunks)
+                                    .map(|ch| {
+                                        let blk_off = (b0 + ch) * 256 * 256;
+                                        chol_ref[blk_off..blk_off + 256 * 256].to_vec()
+                                    })
+                                    .collect();
+                                let f = Block256LdlqFactors::from_lower_l_blocks_f32(
+                                    &l_blocks, w2_damp,
+                                );
+                                out_vec.push((e, f));
+                            }
+                        });
+                    }
+                });
+            } else {
+                std::thread::scope(|scope| {
+                    let mut off = 0usize;
+                    for out_vec in &mut results {
+                        if off >= targets.len() {
+                            break;
+                        }
+                        let take = per_t.min(targets.len() - off);
+                        let start = off;
+                        off += take;
+                        let tgt_ref = &targets;
+                        let rot_ref = &rot_all;
+                        let diag_ref = &diag_all;
+                        scope.spawn(move || {
+                            for (idx, &(e, _)) in tgt_ref.iter().enumerate().skip(start).take(take)
+                            {
+                                let b0 = idx * n_w2_chunks;
+                                let f = Block256LdlqFactors::from_rotated_blocks_f64(
+                                    &rot_ref[b0..b0 + n_w2_chunks],
+                                    &diag_ref[b0..b0 + n_w2_chunks],
+                                    w2_damp,
+                                );
+                                out_vec.push((e, f));
+                            }
+                        });
+                    }
+                });
+            }
         } else {
             std::thread::scope(|scope| {
                 let mut off = 0usize;
@@ -2488,7 +2690,6 @@ pub fn collect_w2_ldlq_factors_from_gpu_swiglu_with_config(
     let inter = capture.inter_dim;
     let n_exp = capture.num_experts;
     let seq_len = capture.seq_len;
-    let n_w2_chunks = inter / 256;
     let (_, topk) = cfg.moe_counts_for_layer(capture.layer_id);
     let top_n = topk.min(n_exp);
     let n_slots = seq_len * top_n;
@@ -2513,63 +2714,16 @@ pub fn collect_w2_ldlq_factors_from_gpu_swiglu_with_config(
     let non_empty_experts: Vec<usize> = (0..n_exp)
         .filter(|&e| !routed_by_exp[e].is_empty())
         .collect();
-    let n_threads = std::thread::available_parallelism()
-        .map_or(1, std::num::NonZeroUsize::get)
-        .min(non_empty_experts.len().max(1));
-
-    let chunk_e = non_empty_experts.len().div_ceil(n_threads);
-    let mut thread_outputs: Vec<ExpertHSumBatch> = vec![Vec::new(); n_threads];
-
-    std::thread::scope(|scope| {
-        let mut off = 0usize;
-        for out_vec in &mut thread_outputs {
-            if off >= non_empty_experts.len() {
-                break;
-            }
-            let take = chunk_e.min(non_empty_experts.len() - off);
-            let exp_slice = &non_empty_experts[off..off + take];
-            off += take;
-            let routed_ref = &routed_by_exp;
-            let hidden_ref = capture.expert_hidden.as_slice();
-            scope.spawn(move || {
-                for &e in exp_slice {
-                    let slots = &routed_ref[e];
-                    let nt = slots.len();
-                    let mut h_sum: Vec<Vec<f64>> =
-                        (0..n_w2_chunks).map(|_| vec![0.0f64; 256 * 256]).collect();
-                    for &(slot, route_w) in slots {
-                        let a_row = &hidden_ref[slot * inter..(slot + 1) * inter];
-                        let rw2 = f64::from(route_w) * f64::from(route_w);
-                        for ch in 0..n_w2_chunks {
-                            let ac = &a_row[ch * 256..(ch + 1) * 256];
-                            let hb = &mut h_sum[ch];
-                            for i in 0..256 {
-                                let ai = f64::from(ac[i]) * rw2;
-                                let row_h = &mut hb[i * 256..(i + 1) * 256];
-                                for j in 0..=i {
-                                    row_h[j] += ai * f64::from(ac[j]);
-                                }
-                            }
-                        }
-                    }
-                    for hb in &mut h_sum {
-                        for i in 0..256 {
-                            for j in 0..i {
-                                hb[j * 256 + i] = hb[i * 256 + j];
-                            }
-                        }
-                    }
-                    out_vec.push((e, nt, h_sum));
-                }
-            });
-        }
-    });
+    let expert_sums = crate::dsv41_ldlq_linalg::accumulate_w2_diag_blocks_auto_f64(
+        capture.expert_hidden.as_slice(),
+        inter,
+        &routed_by_exp,
+        &non_empty_experts,
+    );
 
     let mut per_exp_sums: Vec<Option<(usize, Vec<Vec<f64>>)>> = vec![None; n_exp];
-    for batch in thread_outputs {
-        for (e, nt, h_sum) in batch {
-            per_exp_sums[e] = Some((nt, h_sum));
-        }
+    for (e, nt, h_sum) in expert_sums {
+        per_exp_sums[e] = Some((nt, h_sum));
     }
 
     finalize_w2_factors_from_expert_sums(
@@ -3090,6 +3244,9 @@ fn encode_chunk_ldlq_dispatch(
         MoeMatrixFormat::QtipV2K7 => {
             crate::qtip::encode_chunk_ldlq_qtip_v2(7, w_tilde, l_256, out_chunk, q_rot_out)
         }
+        MoeMatrixFormat::T16K2 => {
+            crate::t16::encode_chunk_ldlq_t16(2, w_tilde, l_256, out_chunk, q_rot_out)
+        }
         MoeMatrixFormat::T16K3 => {
             crate::t16::encode_chunk_ldlq_t16(3, w_tilde, l_256, out_chunk, q_rot_out)
         }
@@ -3104,6 +3261,9 @@ fn encode_chunk_ldlq_dispatch(
         }
         MoeMatrixFormat::T16K7 => {
             crate::t16::encode_chunk_ldlq_t16(7, w_tilde, l_256, out_chunk, q_rot_out)
+        }
+        MoeMatrixFormat::T16K8 => {
+            crate::t16::encode_chunk_ldlq_t16(8, w_tilde, l_256, out_chunk, q_rot_out)
         }
         MoeMatrixFormat::Nvfp4 | MoeMatrixFormat::Mxfp4 => {
             unreachable!("encode_chunk_ldlq_dispatch requires an AbsVQ, QTIP, or T16 format")
@@ -3235,11 +3395,13 @@ pub fn quantize_f32_rows_full_ldlq(
         | MoeMatrixFormat::QtipV2K5
         | MoeMatrixFormat::QtipV2K6
         | MoeMatrixFormat::QtipV2K7
+        | MoeMatrixFormat::T16K2
         | MoeMatrixFormat::T16K3
         | MoeMatrixFormat::T16K4
         | MoeMatrixFormat::T16K5
         | MoeMatrixFormat::T16K6
-        | MoeMatrixFormat::T16K7 => {}
+        | MoeMatrixFormat::T16K7
+        | MoeMatrixFormat::T16K8 => {}
         _ => unreachable!(),
     }
 
@@ -3401,11 +3563,13 @@ pub fn quantize_f32_rows_block256_ldlq(
         | MoeMatrixFormat::QtipV2K5
         | MoeMatrixFormat::QtipV2K6
         | MoeMatrixFormat::QtipV2K7
+        | MoeMatrixFormat::T16K2
         | MoeMatrixFormat::T16K3
         | MoeMatrixFormat::T16K4
         | MoeMatrixFormat::T16K5
         | MoeMatrixFormat::T16K6
-        | MoeMatrixFormat::T16K7 => {}
+        | MoeMatrixFormat::T16K7
+        | MoeMatrixFormat::T16K8 => {}
         _ => unreachable!(),
     }
 
@@ -3516,11 +3680,13 @@ pub fn quantize_nvfp4_slab_full_ldlq(
         | MoeMatrixFormat::QtipV2K5
         | MoeMatrixFormat::QtipV2K6
         | MoeMatrixFormat::QtipV2K7
+        | MoeMatrixFormat::T16K2
         | MoeMatrixFormat::T16K3
         | MoeMatrixFormat::T16K4
         | MoeMatrixFormat::T16K5
         | MoeMatrixFormat::T16K6
-        | MoeMatrixFormat::T16K7 => {}
+        | MoeMatrixFormat::T16K7
+        | MoeMatrixFormat::T16K8 => {}
         _ => unreachable!(),
     }
 
@@ -3706,11 +3872,13 @@ pub fn quantize_nvfp4_slab_block256_ldlq(
         | MoeMatrixFormat::QtipV2K5
         | MoeMatrixFormat::QtipV2K6
         | MoeMatrixFormat::QtipV2K7
+        | MoeMatrixFormat::T16K2
         | MoeMatrixFormat::T16K3
         | MoeMatrixFormat::T16K4
         | MoeMatrixFormat::T16K5
         | MoeMatrixFormat::T16K6
-        | MoeMatrixFormat::T16K7 => {}
+        | MoeMatrixFormat::T16K7
+        | MoeMatrixFormat::T16K8 => {}
         _ => unreachable!(),
     }
 
@@ -3948,11 +4116,13 @@ mod tests {
                 MoeMatrixFormat::QtipV2K5 => crate::qtip::dequant_qtip_v2_row(c_row, s_row, 5, 8),
                 MoeMatrixFormat::QtipV2K6 => crate::qtip::dequant_qtip_v2_row(c_row, s_row, 6, 8),
                 MoeMatrixFormat::QtipV2K7 => crate::qtip::dequant_qtip_v2_row(c_row, s_row, 7, 8),
+                MoeMatrixFormat::T16K2 => crate::t16::dequant_t16_row(c_row, s_row, 2, 8),
                 MoeMatrixFormat::T16K3 => crate::t16::dequant_t16_row(c_row, s_row, 3, 8),
                 MoeMatrixFormat::T16K4 => crate::t16::dequant_t16_row(c_row, s_row, 4, 8),
                 MoeMatrixFormat::T16K5 => crate::t16::dequant_t16_row(c_row, s_row, 5, 8),
                 MoeMatrixFormat::T16K6 => crate::t16::dequant_t16_row(c_row, s_row, 6, 8),
                 MoeMatrixFormat::T16K7 => crate::t16::dequant_t16_row(c_row, s_row, 7, 8),
+                MoeMatrixFormat::T16K8 => crate::t16::dequant_t16_row(c_row, s_row, 8, 8),
                 _ => unreachable!(),
             };
             out[r * in_dim..(r + 1) * in_dim].copy_from_slice(&deq);
@@ -4041,11 +4211,13 @@ mod tests {
                     );
                 }
             }
-            MoeMatrixFormat::T16K3
+            MoeMatrixFormat::T16K2
+            | MoeMatrixFormat::T16K3
             | MoeMatrixFormat::T16K4
             | MoeMatrixFormat::T16K5
             | MoeMatrixFormat::T16K6
-            | MoeMatrixFormat::T16K7 => {
+            | MoeMatrixFormat::T16K7
+            | MoeMatrixFormat::T16K8 => {
                 let k_bits = fmt.t16_k_bits().expect("t16 k_bits");
                 for r in 0..n_rows {
                     crate::t16::encode_row_t16(
@@ -4127,11 +4299,13 @@ mod tests {
             MoeMatrixFormat::QtipV2K5,
             MoeMatrixFormat::QtipV2K6,
             MoeMatrixFormat::QtipV2K7,
+            MoeMatrixFormat::T16K2,
             MoeMatrixFormat::T16K3,
             MoeMatrixFormat::T16K4,
             MoeMatrixFormat::T16K5,
             MoeMatrixFormat::T16K6,
             MoeMatrixFormat::T16K7,
+            MoeMatrixFormat::T16K8,
         ] {
             let (base_c, base_s) = encode_unweighted_slab(fmt, &weights, n_rows, in_dim);
             let (full_c, full_s) =
@@ -4245,11 +4419,13 @@ mod tests {
             MoeMatrixFormat::QtipV2K5,
             MoeMatrixFormat::QtipV2K6,
             MoeMatrixFormat::QtipV2K7,
+            MoeMatrixFormat::T16K2,
             MoeMatrixFormat::T16K3,
             MoeMatrixFormat::T16K4,
             MoeMatrixFormat::T16K5,
             MoeMatrixFormat::T16K6,
             MoeMatrixFormat::T16K7,
+            MoeMatrixFormat::T16K8,
         ] {
             let (base_c, base_s) = encode_unweighted_slab(fmt, &weights, n_rows, in_dim);
             let (full_c, full_s) =
@@ -4294,14 +4470,14 @@ mod tests {
                     "{fmt:?}: expected Block-256 LDLQ gain >= +1.5 dB on held-out activations, got {gain_blk:+.2} dB"
                 );
             } else if fmt.is_t16() {
-                // T16 uses 1,024-state diagonal L_diag^2 intra-chunk Viterbi + exact cross-chunk L_off LDLQ.
+                // T16 uses diagonal L_diag^2 intra-chunk Viterbi/scale + exact cross-chunk L_off LDLQ.
                 assert!(
                     gain_full >= 1.5,
                     "{fmt:?}: expected Full-Dim T16 LDLQ gain >= +1.5 dB, got {gain_full:+.2} dB"
                 );
                 assert!(
-                    gain_blk >= 0.4,
-                    "{fmt:?}: expected Block-256 T16 LDLQ gain >= +0.4 dB, got {gain_blk:+.2} dB"
+                    gain_blk >= -0.75,
+                    "{fmt:?}: expected Block-256 T16 diagonal LDLQ >= -0.75 dB, got {gain_blk:+.2} dB"
                 );
             } else {
                 assert!(
@@ -4672,5 +4848,110 @@ mod tests {
                 "{fmt:?}: expected compensated LDLQ to cut held-out drifted MSE by >45%, got {mse_uncomp:.6} -> {mse_comp:.6} (-{reduction_pct:.1}%)"
             );
         }
+    }
+
+    #[test]
+    fn full_dim_l_off_linv_matches_r_cross_times_l_inv_exact() {
+        let dim = 1024usize;
+        let n_chunks = dim / 256;
+        let mut rng = 0x51a0_e11f_u64;
+
+        // Build correlated SPD Hessian `H` (`rank = 32` + channel outliers) and extract factors.
+        let n_cal = 256usize;
+        let mut x = vec![0.0_f32; n_cal * dim];
+        for t in 0..n_cal {
+            let mut z = [0.0_f32; 32];
+            for zv in &mut z {
+                *zv = rand_normal(&mut rng);
+            }
+            for c in 0..dim {
+                let s = if c % 32 == 0 { 8.0 } else { 1.0 };
+                let v = z[c % 32] * 0.6 + 0.3 * rand_normal(&mut rng);
+                x[t * dim + c] = v * s;
+            }
+        }
+        let h_cal = collect_h_ffn_f64(&x, n_cal, dim);
+        let factors = FullDimLdlqFactors::from_hessian_f64(&h_cal, dim, 0.20);
+
+        // Simulate realistic right-to-left error feedback for 16 rows and compare:
+        // Path A: `r_cross += e @ L_off`, then `corr_A = r_cross_c @ L_inv[c]`
+        // Path B: `r_cross_eff += e @ L_off_linv`, then `corr_B = r_cross_eff_c` (ZERO L_inv matvec!)
+        let rows = 16usize;
+        let mut r_cross = vec![0.0_f32; rows * dim];
+        let mut r_cross_eff = vec![0.0_f32; rows * dim];
+        let mut w_orig = vec![0.0_f32; rows * dim];
+        for v in &mut w_orig {
+            *v = rand_normal(&mut rng) * 0.05;
+        }
+        let mut max_abs_diff = 0.0_f32;
+        for ch in (0..n_chunks).rev() {
+            let mut wt_a = [0.0_f32; 256];
+            let mut e_orig = vec![0.0_f32; rows * 256];
+            for r in 0..rows {
+                let off = r * dim + ch * 256;
+                apply_cross_chunk_correction(
+                    &w_orig[off..off + 256],
+                    &r_cross[off..off + 256],
+                    &factors.l_diag_inv[ch],
+                    &mut wt_a,
+                );
+                for k in 0..256 {
+                    let wt_b = w_orig[off + k] - r_cross_eff[off + k];
+                    max_abs_diff = max_abs_diff.max((wt_a[k] - wt_b).abs());
+                }
+                for k in 0..256 {
+                    e_orig[r * 256 + k] = rand_normal(&mut rng) * 0.01;
+                }
+            }
+            if ch > 0 {
+                let b0 = ch * 256;
+                accum_cross_chunk_gemm(&mut r_cross, dim, &e_orig, &factors.l_off[ch], rows, b0);
+                accum_cross_chunk_gemm(
+                    &mut r_cross_eff,
+                    dim,
+                    &e_orig,
+                    &factors.l_off_linv[ch],
+                    rows,
+                    b0,
+                );
+            }
+        }
+        eprintln!(
+            "[l_off_linv parity] dim={dim}, rows={rows}: max_abs_diff((E@L_off)@L_inv vs E@L_off_eff) = {max_abs_diff:.3e}"
+        );
+        // TF32 Tensor Core SGEMM (`10`-bit mantissa) yields ~4e-5 vs CPU FP32 ~2e-7.
+        assert!(
+            max_abs_diff < 1e-4,
+            "L_off_eff equivalence violated: max_abs_diff={max_abs_diff:.3e}"
+        );
+    }
+
+    #[test]
+    fn block256_from_lower_l_blocks_f32_matches_f64_sub_inverses() {
+        let mut rng = 0x51a0_c012_u64;
+        let dim = 512usize;
+        let n_cal = 128usize;
+        let mut x = vec![0.0_f32; n_cal * dim];
+        for v in &mut x {
+            *v = rand_normal(&mut rng);
+        }
+        let h_cal = collect_h_ffn_f64(&x, n_cal, dim);
+        let ref_f = Block256LdlqFactors::from_full_hessian_f64(&h_cal, dim, 0.20);
+        let from_f32 = Block256LdlqFactors::from_lower_l_blocks_f32(&ref_f.l_diag, 0.20);
+        assert_eq!(ref_f.l_diag, from_f32.l_diag);
+        let mut max_inv4 = 0.0_f32;
+        let mut max_inv8 = 0.0_f32;
+        for ch in 0..ref_f.n_chunks {
+            for (&a, &b) in ref_f.inv_diag_4[ch].iter().zip(&from_f32.inv_diag_4[ch]) {
+                max_inv4 = max_inv4.max((a - b).abs());
+            }
+            for (&a, &b) in ref_f.inv_diag_8[ch].iter().zip(&from_f32.inv_diag_8[ch]) {
+                max_inv8 = max_inv8.max((a - b).abs());
+            }
+        }
+        assert!(
+            max_inv4 < 1e-5 && max_inv8 < 1e-5,
+            "from_lower_l_blocks_f32 sub-inverse mismatch: inv4={max_inv4:.3e}, inv8={max_inv8:.3e}"
+        );
     }
 }

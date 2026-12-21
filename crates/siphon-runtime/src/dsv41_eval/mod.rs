@@ -191,6 +191,18 @@ impl Dsv41CalibStreamer {
         layer_id: usize,
         ldlq_cfg: &Dsv41LdlqConfig,
     ) -> Result<LayerLdlqFactors> {
+        let (factors, _) = self.collect_layer_with_distill(layer_id, ldlq_cfg, false)?;
+        Ok(factors.expect("collect_layer_factors always computes LDLQ factors"))
+    }
+
+    /// Streams to `layer_id`, optionally collecting [`LayerLdlqFactors`] (when `ldlq_cfg.enabled`)
+    /// and/or a calibration snapshot [`CalibDistillContext`] (when `want_distill` is true).
+    pub(crate) fn collect_layer_with_distill(
+        &mut self,
+        layer_id: usize,
+        ldlq_cfg: &Dsv41LdlqConfig,
+        want_distill: bool,
+    ) -> Result<(Option<LayerLdlqFactors>, Option<CalibDistillContext>)> {
         ensure!(
             layer_id >= self.next_layer && layer_id < self.cfg.num_hidden_layers,
             "Dsv41CalibStreamer cannot step backwards to layer {layer_id} (at {})",
@@ -226,16 +238,26 @@ impl Dsv41CalibStreamer {
             &self.engram_layers,
         )?;
         let pre = self.runner.run_layer_pre_moe(&self.cfg, &lw, None)?;
-        let factors = collect_layer_ldlq_factors_with_config(
-            &self.cfg,
-            &lw,
-            &pre.x_in,
-            self.runner.seq_len,
-            ldlq_cfg,
-            None,
-        );
+        let factors = if ldlq_cfg.enabled || !want_distill {
+            Some(collect_layer_ldlq_factors_with_config(
+                &self.cfg,
+                &lw,
+                &pre.x_in,
+                self.runner.seq_len,
+                ldlq_cfg,
+                None,
+            ))
+        } else {
+            None
+        };
+        let x_in_saved = want_distill.then(|| pre.x_in.clone());
         self.runner.run_layer_moe(&self.cfg, &lw.ffn, layer_id, pre);
-        drop(lw);
+        let distill_ctx = x_in_saved.map(|x_in| CalibDistillContext {
+            cfg: self.cfg.clone(),
+            raw_ffn: lw.ffn,
+            x_in,
+            seq_len: self.runner.seq_len,
+        });
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         {
             let keep = self.reader.shard_paths_needed_after(
@@ -246,8 +268,17 @@ impl Dsv41CalibStreamer {
             self.reader.evict_shard_files_not_in(&keep);
         }
         self.next_layer = layer_id + 1;
-        Ok(factors)
+        Ok((factors, distill_ctx))
     }
+}
+
+/// Calibration snapshot for one decoder layer used by `dsv41_pack` when
+/// `--ldlq-scale-distill` (`w2-row` / `block-adam`) is enabled.
+pub(crate) struct CalibDistillContext {
+    pub(crate) cfg: Dsv41Config,
+    pub(crate) raw_ffn: crate::dsv41::Dsv41MoeWeights,
+    pub(crate) x_in: Vec<f32>,
+    pub(crate) seq_len: usize,
 }
 
 // ---------------------------------------------------------------------------

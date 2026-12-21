@@ -157,11 +157,13 @@ fn expert_weight_bytes(w: &Dsv41ExpertWeight) -> u64 {
         | Dsv41ExpertWeight::QtipV2K5 { codes, scales, .. }
         | Dsv41ExpertWeight::QtipV2K6 { codes, scales, .. }
         | Dsv41ExpertWeight::QtipV2K7 { codes, scales, .. }
+        | Dsv41ExpertWeight::T16K2 { codes, scales, .. }
         | Dsv41ExpertWeight::T16K3 { codes, scales, .. }
         | Dsv41ExpertWeight::T16K4 { codes, scales, .. }
         | Dsv41ExpertWeight::T16K5 { codes, scales, .. }
         | Dsv41ExpertWeight::T16K6 { codes, scales, .. }
-        | Dsv41ExpertWeight::T16K7 { codes, scales, .. } => (codes.len() + scales.len() * 2) as u64,
+        | Dsv41ExpertWeight::T16K7 { codes, scales, .. }
+        | Dsv41ExpertWeight::T16K8 { codes, scales, .. } => (codes.len() + scales.len() * 2) as u64,
     }
 }
 

@@ -229,11 +229,13 @@ pub const fn format_key(fmt: MoeMatrixFormat) -> &'static str {
         MoeMatrixFormat::QtipV2K5 => "qtipv2k5",
         MoeMatrixFormat::QtipV2K6 => "qtipv2k6",
         MoeMatrixFormat::QtipV2K7 => "qtipv2k7",
+        MoeMatrixFormat::T16K2 => "t16k2",
         MoeMatrixFormat::T16K3 => "t16k3",
         MoeMatrixFormat::T16K4 => "t16k4",
         MoeMatrixFormat::T16K5 => "t16k5",
         MoeMatrixFormat::T16K6 => "t16k6",
         MoeMatrixFormat::T16K7 => "t16k7",
+        MoeMatrixFormat::T16K8 => "t16k8",
     }
 }
 
@@ -254,11 +256,12 @@ pub const fn proj_slab_bytes(
             rows * (in_u64 / 2) + rows * (in_u64 / 16) + (n_experts as u64) * 4
         }
         MoeMatrixFormat::Mxfp4 => rows * (in_u64 / 2) + rows * (in_u64 / 32),
-        MoeMatrixFormat::AbsVq4d256 | MoeMatrixFormat::QtipV2K6 | MoeMatrixFormat::T16K6 => {
-            rows * (in_u64 / 256) * 96 + rows * (in_u64 >> group_shift) * 2
-        }
+        MoeMatrixFormat::T16K8 => rows * (in_u64 / 256) * 128 + rows * (in_u64 >> group_shift) * 2,
         MoeMatrixFormat::QtipV2K7 | MoeMatrixFormat::T16K7 => {
             rows * (in_u64 / 256) * 112 + rows * (in_u64 >> group_shift) * 2
+        }
+        MoeMatrixFormat::AbsVq4d256 | MoeMatrixFormat::QtipV2K6 | MoeMatrixFormat::T16K6 => {
+            rows * (in_u64 / 256) * 96 + rows * (in_u64 >> group_shift) * 2
         }
         MoeMatrixFormat::AbsVq4096 | MoeMatrixFormat::QtipV2K5 | MoeMatrixFormat::T16K5 => {
             rows * (in_u64 / 256) * 80 + rows * (in_u64 >> group_shift) * 2
@@ -269,6 +272,7 @@ pub const fn proj_slab_bytes(
         MoeMatrixFormat::AbsVq8d16 | MoeMatrixFormat::QtipV2K3 | MoeMatrixFormat::T16K3 => {
             rows * (in_u64 / 256) * 48 + rows * (in_u64 >> group_shift) * 2
         }
+        MoeMatrixFormat::T16K2 => rows * (in_u64 / 256) * 32 + rows * (in_u64 >> group_shift) * 2,
     }
 }
 

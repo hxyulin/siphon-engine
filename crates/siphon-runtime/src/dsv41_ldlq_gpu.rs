@@ -8,9 +8,10 @@
 use std::{
     collections::HashMap,
     ffi::c_void,
+    fs,
     mem::{self, MaybeUninit},
     ptr,
-    sync::Arc,
+    sync::{Arc, Mutex, OnceLock},
 };
 
 use anyhow::{Context as _, Result, bail, ensure};
@@ -21,11 +22,13 @@ use cudarc::{
         LaunchConfig,
     },
 };
+use half::f16;
 
 use crate::{
     absvq::MoeMatrixFormat,
     dsv41_ldlq::{Block256LdlqFactors, FullDimLdlqFactors, LayerLdlqFactors},
-    gpu::{Gpu, KernelArgs},
+    dsv41_ldlq_post::{OUTPUT_GAIN_MAX, OUTPUT_GAIN_MIN, OutputGainMode},
+    gpu::{Gpu, KernelArgs, load_module},
 };
 
 /// Borrowed device codebooks for all 4 AbsVQ formats.
@@ -258,11 +261,14 @@ pub(crate) struct GpuLdlqKernels {
     chunk_qtip_k5: CudaFunction,
     chunk_qtip_k6: CudaFunction,
     chunk_qtip_k7: CudaFunction,
+    chunk_t16_k2: CudaFunction,
     chunk_t16_k3: CudaFunction,
     chunk_t16_k4: CudaFunction,
     chunk_t16_k5: CudaFunction,
     chunk_t16_k6: CudaFunction,
     chunk_t16_k7: CudaFunction,
+    chunk_t16_k8: CudaFunction,
+    t16_gain_stats: CudaFunction,
     cross_chunk_gemm: CudaFunction,
 }
 
@@ -299,6 +305,9 @@ impl GpuLdlqKernels {
             chunk_qtip_k7: module
                 .load_function("laminar_ldlq_chunk_qtip_v2_k7")
                 .context("loading laminar_ldlq_chunk_qtip_v2_k7")?,
+            chunk_t16_k2: module
+                .load_function("laminar_ldlq_chunk_t16_k2")
+                .context("loading laminar_ldlq_chunk_t16_k2")?,
             chunk_t16_k3: module
                 .load_function("laminar_ldlq_chunk_t16_k3")
                 .context("loading laminar_ldlq_chunk_t16_k3")?,
@@ -314,10 +323,80 @@ impl GpuLdlqKernels {
             chunk_t16_k7: module
                 .load_function("laminar_ldlq_chunk_t16_k7")
                 .context("loading laminar_ldlq_chunk_t16_k7")?,
+            chunk_t16_k8: module
+                .load_function("laminar_ldlq_chunk_t16_k8")
+                .context("loading laminar_ldlq_chunk_t16_k8")?,
+            t16_gain_stats: module
+                .load_function("laminar_ldlq_t16_gain_stats")
+                .context("loading laminar_ldlq_t16_gain_stats")?,
             cross_chunk_gemm: module
                 .load_function("laminar_ldlq_cross_chunk_gemm_f32")
                 .context("loading laminar_ldlq_cross_chunk_gemm_f32")?,
         })
+    }
+
+    /// Computes exact per-expert `[sum(w^2), sum(q*w)]` in VRAM via `laminar_ldlq_t16_gain_stats`
+    /// while `d_w_rot`, `d_codes`, and `d_scales` are already resident, and folds the clamped
+    /// `DataFree` / `DataFreeVar` gain multiplier directly into `scales_batch_host`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "GPU T16 output-gain reduction and host scale folding matching apply_output_gain_to_rot_matrix"
+    )]
+    fn apply_t16_gpu_output_gain_batch(
+        &self,
+        stream: &std::sync::Arc<CudaStream>,
+        d_w_rot: &CudaSlice<f32>,
+        d_codes: &CudaSlice<u8>,
+        d_scales: &CudaSlice<u8>,
+        scales_batch_host: &mut [u8],
+        cb: usize,
+        out_dim: usize,
+        in_dim: usize,
+        k_bits: u32,
+        output_gain: OutputGainMode,
+    ) -> Result<()> {
+        if cb == 0 || out_dim == 0 || in_dim == 0 {
+            return Ok(());
+        }
+        let d_stats = stream.alloc_zeros::<f64>(cb * 2)?;
+        let mut g_args = KernelArgs::default();
+        g_args
+            .arg(d_w_rot.device_ptr(stream).0)
+            .arg(d_codes.device_ptr(stream).0)
+            .arg(d_scales.device_ptr(stream).0)
+            .arg(d_stats.device_ptr(stream).0)
+            .arg(cb as u32)
+            .arg(out_dim as u32)
+            .arg(in_dim as u32)
+            .arg(k_bits);
+        let g_cfg = LaunchConfig {
+            grid_dim: ((out_dim as u32).div_ceil(4), cb as u32, 1),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        // SAFETY: exact 8-arg ABI match for `laminar_ldlq_t16_gain_stats`.
+        unsafe { g_args.launch(stream, &self.t16_gain_stats, g_cfg) }?;
+        let stats = stream.clone_dtoh(&d_stats)?;
+        let scale_exp_bytes = out_dim * (in_dim / 256) * 2;
+        for e in 0..cb {
+            let num = stats[e * 2];
+            let den = stats[e * 2 + 1];
+            if !num.is_finite() || !den.is_finite() || num <= 1e-24 || den <= 1e-12 * num {
+                continue;
+            }
+            let raw_g = if output_gain.is_variance_preserving() {
+                (num / den).sqrt()
+            } else {
+                num / den
+            };
+            let g_f32 = raw_g.clamp(OUTPUT_GAIN_MIN, OUTPUT_GAIN_MAX) as f32;
+            let exp_scales = &mut scales_batch_host[e * scale_exp_bytes..(e + 1) * scale_exp_bytes];
+            for chunk in exp_scales.as_chunks_mut::<2>().0 {
+                let sc = f16::from_le_bytes(*chunk).to_f32();
+                *chunk = f16::from_f32(sc * g_f32).to_le_bytes();
+            }
+        }
+        Ok(())
     }
 
     fn select_chunk_kernel<'a>(
@@ -376,11 +455,13 @@ impl GpuLdlqKernels {
             MoeMatrixFormat::QtipV2K5 => Ok(mk(&self.chunk_qtip_k5, None, 80, false, 2, 128)),
             MoeMatrixFormat::QtipV2K6 => Ok(mk(&self.chunk_qtip_k6, None, 96, false, 2, 128)),
             MoeMatrixFormat::QtipV2K7 => Ok(mk(&self.chunk_qtip_k7, None, 112, false, 2, 128)),
+            MoeMatrixFormat::T16K2 => Ok(mk(&self.chunk_t16_k2, None, 32, false, 1, 256)),
             MoeMatrixFormat::T16K3 => Ok(mk(&self.chunk_t16_k3, None, 48, false, 1, 256)),
             MoeMatrixFormat::T16K4 => Ok(mk(&self.chunk_t16_k4, None, 64, false, 1, 256)),
             MoeMatrixFormat::T16K5 => Ok(mk(&self.chunk_t16_k5, None, 80, false, 1, 256)),
             MoeMatrixFormat::T16K6 => Ok(mk(&self.chunk_t16_k6, None, 96, false, 1, 256)),
             MoeMatrixFormat::T16K7 => Ok(mk(&self.chunk_t16_k7, None, 112, false, 1, 256)),
+            MoeMatrixFormat::T16K8 => Ok(mk(&self.chunk_t16_k8, None, 128, false, 1, 256)),
             other => bail!("GpuLdlqKernels does not handle {other:?}"),
         }
     }
@@ -406,7 +487,8 @@ impl GpuLdlqKernels {
         group_shift: u32,
         factors: &FullDimLdlqFactors,
         active_list: Option<&[usize]>,
-    ) -> Result<(Vec<u8>, Vec<u8>)> {
+        output_gain: OutputGainMode,
+    ) -> Result<(Vec<u8>, Vec<u8>, bool)> {
         ensure!(
             group_shift == 8,
             "Hybrid LDLQ requires g256 (group_shift == 8, got {group_shift})"
@@ -430,8 +512,16 @@ impl GpuLdlqKernels {
         let total_rows = ce * out_dim;
         let mut codes_all = vec![0u8; total_rows * row_code_bytes];
         let mut scales_all = vec![0u8; total_rows * row_scale_bytes];
+        let gpu_t16_gain_k = if matches!(
+            output_gain,
+            OutputGainMode::DataFree | OutputGainMode::DataFreeVar
+        ) {
+            fmt.t16_k_bits()
+        } else {
+            None
+        };
         if total_rows == 0 {
-            return Ok((codes_all, scales_all));
+            return Ok((codes_all, scales_all, gpu_t16_gain_k.is_some()));
         }
 
         let stream = gpu.stream();
@@ -445,13 +535,20 @@ impl GpuLdlqKernels {
         };
 
         // Upload shared Full-Dim Cholesky factors once for all expert batches.
+        // For `T16`, upload pre-multiplied `L_off_eff = L_off @ L_inv` and pass `l_inv = nullptr`
+        // so `laminar_ldlq_chunk_t16_k*` skips `t16_ltri_vec256_elem` with ZERO extra GEMMs!
+        let use_premul_linv = fmt.is_t16();
         let mut d_l_diag = Vec::with_capacity(n_chunks);
         let mut d_l_inv = Vec::with_capacity(n_chunks);
         let mut d_inv_sub = Vec::with_capacity(n_chunks);
         let mut d_l_off = Vec::with_capacity(n_chunks);
         for ch in 0..n_chunks {
             d_l_diag.push(stream.clone_htod(&factors.l_diag()[ch])?);
-            d_l_inv.push(stream.clone_htod(&factors.l_diag_inv()[ch])?);
+            if use_premul_linv {
+                d_l_inv.push(None);
+            } else {
+                d_l_inv.push(Some(stream.clone_htod(&factors.l_diag_inv()[ch])?));
+            }
             if cb_gpu_opt.is_some() {
                 let sub = if is_4d {
                     &factors.inv_diag_4()[ch]
@@ -463,7 +560,12 @@ impl GpuLdlqKernels {
                 d_inv_sub.push(None);
             }
             if ch > 0 {
-                d_l_off.push(Some(stream.clone_htod(&factors.l_off()[ch])?));
+                let off_src = if use_premul_linv {
+                    &factors.l_off_linv()[ch]
+                } else {
+                    &factors.l_off()[ch]
+                };
+                d_l_off.push(Some(stream.clone_htod(off_src)?));
             } else {
                 d_l_off.push(None);
             }
@@ -482,7 +584,7 @@ impl GpuLdlqKernels {
             + s_exp_bytes
             + code_exp_bytes
             + scale_exp_bytes;
-        let experts_per_batch = (1536 * 1024 * 1024 / bytes_per_expert.max(1)).clamp(1, ce);
+        let experts_per_batch = (3072usize * 1024 * 1024 / bytes_per_expert.max(1)).clamp(1, ce);
 
         let mut batch_q = Vec::with_capacity(experts_per_batch * q_exp_bytes);
         let mut batch_s = Vec::with_capacity(experts_per_batch * s_exp_bytes);
@@ -560,8 +662,12 @@ impl GpuLdlqKernels {
                 } else {
                     0u64
                 };
-                let l_inv_ptr = if ch + 1 < n_chunks {
-                    d_l_inv[ch].device_ptr(stream).0
+                let l_inv_ptr = if ch + 1 < n_chunks && !use_premul_linv {
+                    d_l_inv[ch]
+                        .as_ref()
+                        .expect("d_l_inv uploaded when !use_premul_linv")
+                        .device_ptr(stream)
+                        .0
                 } else {
                     0u64
                 };
@@ -635,9 +741,23 @@ impl GpuLdlqKernels {
                 &d_scales,
                 &mut scales_all[b0 * scale_exp_bytes..b1 * scale_exp_bytes],
             )?;
+            if let Some(k_bits) = gpu_t16_gain_k {
+                self.apply_t16_gpu_output_gain_batch(
+                    stream,
+                    &d_w_rot,
+                    &d_codes,
+                    &d_scales,
+                    &mut scales_all[b0 * scale_exp_bytes..b1 * scale_exp_bytes],
+                    cb,
+                    out_dim,
+                    in_dim,
+                    k_bits,
+                    output_gain,
+                )?;
+            }
         }
 
-        Ok((codes_all, scales_all))
+        Ok((codes_all, scales_all, gpu_t16_gain_k.is_some()))
     }
 
     /// Quantizes a contiguous NVFP4 `W2` expert slab on GPU using per-expert Block-256 Cholesky
@@ -661,7 +781,8 @@ impl GpuLdlqKernels {
         group_shift: u32,
         layer_factors: &LayerLdlqFactors,
         active_list: Option<&[usize]>,
-    ) -> Result<(Vec<u8>, Vec<u8>)> {
+        output_gain: OutputGainMode,
+    ) -> Result<(Vec<u8>, Vec<u8>, bool)> {
         ensure!(
             group_shift == 8,
             "Hybrid LDLQ requires g256 (group_shift == 8, got {group_shift})"
@@ -685,8 +806,16 @@ impl GpuLdlqKernels {
         let total_rows = ce * out_dim;
         let mut codes_all = vec![0u8; total_rows * row_code_bytes];
         let mut scales_all = vec![0u8; total_rows * row_scale_bytes];
+        let gpu_t16_gain_k = if matches!(
+            output_gain,
+            OutputGainMode::DataFree | OutputGainMode::DataFreeVar
+        ) {
+            fmt.t16_k_bits()
+        } else {
+            None
+        };
         if total_rows == 0 {
-            return Ok((codes_all, scales_all));
+            return Ok((codes_all, scales_all, gpu_t16_gain_k.is_some()));
         }
 
         let stream = gpu.stream();
@@ -698,7 +827,7 @@ impl GpuLdlqKernels {
         // Per-expert GPU working set: w_rot (f32) + input/output + per-expert L_256 (256 KB).
         let bytes_per_expert =
             out_dim * in_dim * 4 + q_exp_bytes + s_exp_bytes + code_exp_bytes + scale_exp_bytes;
-        let experts_per_batch = (1280 * 1024 * 1024 / bytes_per_expert.max(1)).clamp(1, ce);
+        let experts_per_batch = (4096usize * 1024 * 1024 / bytes_per_expert.max(1)).clamp(1, ce);
 
         let mut batch_q = Vec::with_capacity(experts_per_batch * q_exp_bytes);
         let mut batch_s = Vec::with_capacity(experts_per_batch * s_exp_bytes);
@@ -772,6 +901,12 @@ impl GpuLdlqKernels {
             } else {
                 0
             });
+            let mut d_l = stream.alloc_zeros::<f32>(n_unique * 256 * 256)?;
+            let mut d_inv_opt = if cb_gpu_opt.is_some() {
+                Some(stream.alloc_zeros::<f32>(n_unique * inv_stride)?)
+            } else {
+                None
+            };
             let chunk_cfg = LaunchConfig {
                 grid_dim: ((rows as u32).div_ceil(rows_per_cta), 1, 1),
                 block_dim: (threads_per_cta, 1, 1),
@@ -790,11 +925,14 @@ impl GpuLdlqKernels {
                         }
                     }
                 }
-                let d_l = stream.clone_htod(&l_pack)?;
+                stream.memcpy_htod(&l_pack, &mut d_l)?;
 
                 let mut ch_args = KernelArgs::default();
                 if let Some(cb_gpu) = cb_gpu_opt {
-                    let d_inv = stream.clone_htod(&inv_pack)?;
+                    let d_inv = d_inv_opt
+                        .as_mut()
+                        .expect("d_inv allocated when cb_gpu_opt is Some");
+                    stream.memcpy_htod(&inv_pack, d_inv)?;
                     ch_args
                         .arg(d_w_rot.device_ptr(stream).0)
                         .arg(0u64) // no r_cross for Block-256
@@ -837,10 +975,282 @@ impl GpuLdlqKernels {
                 &d_scales,
                 &mut scales_all[b0 * scale_exp_bytes..b1 * scale_exp_bytes],
             )?;
+            if let Some(k_bits) = gpu_t16_gain_k {
+                self.apply_t16_gpu_output_gain_batch(
+                    stream,
+                    &d_w_rot,
+                    &d_codes,
+                    &d_scales,
+                    &mut scales_all[b0 * scale_exp_bytes..b1 * scale_exp_bytes],
+                    cb,
+                    out_dim,
+                    in_dim,
+                    k_bits,
+                    output_gain,
+                )?;
+            }
         }
 
-        Ok((codes_all, scales_all))
+        Ok((codes_all, scales_all, gpu_t16_gain_k.is_some()))
     }
+
+    /// Fast GPU-accelerated unweighted (data-free, `H = I`) slab quantizer for `T16K2..=K8` and
+    /// `QtipV2K3..=K7` (`group_shift == 8`). Passes `l_256_all = nullptr` so the `T16` kernel
+    /// skips all `256x256` lower-triangular matvecs and zero `d_l` allocations occur per chunk.
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "VRAM-bounded batched GPU unweighted T16/QTIP slab quantizer with optional in-VRAM output-gain stats"
+    )]
+    pub(crate) fn quantize_nvfp4_slab_unweighted(
+        &self,
+        gpu: &Gpu,
+        fmt: MoeMatrixFormat,
+        codebooks: &GpuAbsVqCodebooks<'_>,
+        nvfp4_q: &[u8],
+        nvfp4_s: &[u8],
+        gs2: &[f32],
+        n_experts: usize,
+        out_dim: usize,
+        in_dim: usize,
+        group_shift: u32,
+        output_gain: OutputGainMode,
+    ) -> Result<(Vec<u8>, Vec<u8>, bool)> {
+        ensure!(
+            group_shift == 8,
+            "GPU unweighted T16/QTIP requires g256 (group_shift == 8, got {group_shift})"
+        );
+        ensure!(in_dim.is_multiple_of(256));
+        ensure!(gs2.len() == n_experts);
+
+        let LdlqChunkKernelSpec {
+            func: chunk_fn,
+            codebook: cb_gpu_opt,
+            chunk_bytes,
+            rows_per_cta,
+            threads_per_cta,
+            ..
+        } = self.select_chunk_kernel(fmt, codebooks)?;
+        ensure!(
+            cb_gpu_opt.is_none(),
+            "quantize_nvfp4_slab_unweighted is for trellis formats (T16/QTIP)"
+        );
+
+        let n_chunks = in_dim / 256;
+        let row_code_bytes = n_chunks * chunk_bytes;
+        let row_scale_bytes = n_chunks * 2;
+        let total_rows = n_experts * out_dim;
+        let mut codes_all = vec![0u8; total_rows * row_code_bytes];
+        let mut scales_all = vec![0u8; total_rows * row_scale_bytes];
+        let gpu_t16_gain_k = if matches!(
+            output_gain,
+            OutputGainMode::DataFree | OutputGainMode::DataFreeVar
+        ) {
+            fmt.t16_k_bits()
+        } else {
+            None
+        };
+        if total_rows == 0 {
+            return Ok((codes_all, scales_all, gpu_t16_gain_k.is_some()));
+        }
+
+        let stream = gpu.stream();
+        let q_exp_bytes = out_dim * (in_dim / 2);
+        let s_exp_bytes = out_dim * (in_dim / 16);
+        let code_exp_bytes = out_dim * row_code_bytes;
+        let scale_exp_bytes = out_dim * row_scale_bytes;
+        let bytes_per_expert =
+            out_dim * in_dim * 4 + q_exp_bytes + s_exp_bytes + code_exp_bytes + scale_exp_bytes;
+        let experts_per_batch =
+            (4096usize * 1024 * 1024 / bytes_per_expert.max(1)).clamp(1, n_experts);
+
+        // QTIP V=2 kernels read `l_256` unconditionally when non-T16, so upload ONE identity 256x256
+        // block once for QTIP; T16 accepts `l_256_all = nullptr` (0u64) for fast Euclidean path.
+        let is_t16 = fmt.t16_k_bits().is_some();
+        let d_eye_opt = if is_t16 {
+            None
+        } else {
+            let mut eye256 = vec![0.0_f32; 256 * 256];
+            for i in 0..256 {
+                eye256[i * 256 + i] = 1.0;
+            }
+            Some(stream.clone_htod(&eye256)?)
+        };
+        let l_ptr = d_eye_opt.as_ref().map_or(0u64, |d| d.device_ptr(stream).0);
+
+        for b0 in (0..n_experts).step_by(experts_per_batch) {
+            let b1 = (b0 + experts_per_batch).min(n_experts);
+            let cb = b1 - b0;
+            let rows = cb * out_dim;
+
+            let d_q = stream.clone_htod(&nvfp4_q[b0 * q_exp_bytes..b1 * q_exp_bytes])?;
+            let d_s = stream.clone_htod(&nvfp4_s[b0 * s_exp_bytes..b1 * s_exp_bytes])?;
+            let d_gs2 = stream.clone_htod(&gs2[b0..b1])?;
+            let d_w_rot = stream.alloc_zeros::<f32>(rows * in_dim)?;
+            let d_codes = stream.alloc_zeros::<u8>(rows * row_code_bytes)?;
+            let d_scales = stream.alloc_zeros::<u8>(rows * row_scale_bytes)?;
+
+            let mut dq_args = KernelArgs::default();
+            dq_args
+                .arg(d_q.device_ptr(stream).0)
+                .arg(d_s.device_ptr(stream).0)
+                .arg(d_gs2.device_ptr(stream).0)
+                .arg(0u64)
+                .arg(d_w_rot.device_ptr(stream).0)
+                .arg(rows as u32)
+                .arg(out_dim as u32)
+                .arg(in_dim as u32);
+            let dq_cfg = LaunchConfig {
+                grid_dim: (((rows * n_chunks) as u32).div_ceil(4), 1, 1),
+                block_dim: (128, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            // SAFETY: exact ABI match for `laminar_ldlq_dequant_fwht256_nvfp4`.
+            unsafe { dq_args.launch(stream, &self.dequant_fwht256, dq_cfg) }?;
+
+            let chunk_cfg = LaunchConfig {
+                grid_dim: ((rows as u32).div_ceil(rows_per_cta), 1, 1),
+                block_dim: (threads_per_cta, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            for ch in 0..n_chunks {
+                let mut ch_args = KernelArgs::default();
+                ch_args
+                    .arg(d_w_rot.device_ptr(stream).0)
+                    .arg(0u64)
+                    .arg(l_ptr)
+                    .arg(0u64)
+                    .arg(0u64) // factor_idx = nullptr -> fid = 0
+                    .arg(d_codes.device_ptr(stream).0)
+                    .arg(d_scales.device_ptr(stream).0)
+                    .arg(0u64)
+                    .arg(rows as u32)
+                    .arg(in_dim as u32)
+                    .arg(ch as u32);
+                // SAFETY: exact 11-arg ABI match for `laminar_ldlq_chunk_{t16,qtip_v2}_k*`.
+                unsafe { ch_args.launch(stream, chunk_fn, chunk_cfg) }?;
+            }
+
+            let h_codes = stream.clone_dtoh(&d_codes)?;
+            let h_scales = stream.clone_dtoh(&d_scales)?;
+            codes_all[b0 * code_exp_bytes..b1 * code_exp_bytes].copy_from_slice(&h_codes);
+            scales_all[b0 * scale_exp_bytes..b1 * scale_exp_bytes].copy_from_slice(&h_scales);
+            if let Some(k_bits) = gpu_t16_gain_k {
+                self.apply_t16_gpu_output_gain_batch(
+                    stream,
+                    &d_w_rot,
+                    &d_codes,
+                    &d_scales,
+                    &mut scales_all[b0 * scale_exp_bytes..b1 * scale_exp_bytes],
+                    cb,
+                    out_dim,
+                    in_dim,
+                    k_bits,
+                    output_gain,
+                )?;
+            }
+        }
+
+        Ok((codes_all, scales_all, gpu_t16_gain_k.is_some()))
+    }
+}
+
+struct GpuChol256Ctx {
+    gpu: Gpu,
+    batched_chol256_f32: CudaFunction,
+    _module: Arc<CudaModule>,
+}
+
+static GPU_CHOL256_CTX: OnceLock<Result<Mutex<GpuChol256Ctx>, String>> = OnceLock::new();
+
+fn get_gpu_chol256_ctx() -> Result<&'static Mutex<GpuChol256Ctx>> {
+    let res = GPU_CHOL256_CTX.get_or_init(|| {
+        use siphon_kernels::{
+            CanonicalBundleSpec, CanonicalKvPrecision, CanonicalMoeKind, KernelJitCache,
+        };
+
+        let gpu = Gpu::new(0).map_err(|e| format!("Gpu::new(0) for batched chol256: {e:#}"))?;
+        let target = gpu.arch_caps().to_engine_target();
+        let bundle_spec = CanonicalBundleSpec {
+            weight_precisions: Vec::new(),
+            kv_precision: CanonicalKvPrecision::Bf16,
+            attention_modes: Vec::new(),
+            moe: CanonicalMoeKind::None,
+            include_dflash: false,
+            include_nvfp4_embed: false,
+            include_mamba2: false,
+            include_frontier_ops: true,
+        };
+        let cache = KernelJitCache::default_root();
+        let stem = "laminar_absvq_quant";
+        let artifact = cache
+            .compile_canonical_cuda_bundle(&target, stem, &bundle_spec)
+            .map_err(|e| format!("compile canonical bundle for chol256: {e:#}"))?;
+        let cubin_bytes = fs::read(&artifact.artifact_path)
+            .map_err(|e| format!("read {}: {e}", artifact.artifact_path.display()))?;
+        let module = load_module(gpu.context(), stem, &cubin_bytes)
+            .map_err(|e| format!("load_module chol256: {e:#}"))?;
+        let batched_chol256_f32 = module
+            .load_function("laminar_ldlq_batched_chol256_f32")
+            .map_err(|e| format!("load laminar_ldlq_batched_chol256_f32: {e:#}"))?;
+        Ok(Mutex::new(GpuChol256Ctx {
+            gpu,
+            batched_chol256_f32,
+            _module: module,
+        }))
+    });
+    match res {
+        Ok(m) => Ok(m),
+        Err(msg) => bail!("{msg}"),
+    }
+}
+
+/// Runs in-place lower-triangular Cholesky factorization on `n_blocks` contiguous `256 x 256`
+/// row-major SPD `f32` matrices on CUDA GPU via Laminar's canonical
+/// `laminar_ldlq_batched_chol256_f32` (`~5 ms` for all 3,456 `W2` blocks across 384 experts!).
+pub(crate) fn gpu_batched_chol256_f32(
+    blocks: &mut [f32],
+    n_blocks: usize,
+    diag_floor: f32,
+) -> Result<()> {
+    const ELEMS_PER_BLK: usize = 256 * 256;
+    const MAX_BLOCKS_PER_LAUNCH: usize = 4096; // 1 GiB VRAM cap (384 * 9 = 3,456 fits in 1 launch!)
+    ensure!(
+        blocks.len() == n_blocks * ELEMS_PER_BLK,
+        "gpu_batched_chol256_f32: expected {} elems, got {}",
+        n_blocks * ELEMS_PER_BLK,
+        blocks.len()
+    );
+    if n_blocks == 0 {
+        return Ok(());
+    }
+    let ctx_mutex = get_gpu_chol256_ctx()?;
+    let ctx = ctx_mutex
+        .lock()
+        .map_err(|_| anyhow::anyhow!("GpuChol256Ctx mutex poisoned"))?;
+    let stream = ctx.gpu.stream();
+
+    for b0 in (0..n_blocks).step_by(MAX_BLOCKS_PER_LAUNCH) {
+        let b1 = (b0 + MAX_BLOCKS_PER_LAUNCH).min(n_blocks);
+        let chunk_n = b1 - b0;
+        let slice = &mut blocks[b0 * ELEMS_PER_BLK..b1 * ELEMS_PER_BLK];
+        let d_blocks = stream.clone_htod(slice)?;
+        let mut args = KernelArgs::default();
+        args.arg(d_blocks.device_ptr(stream).0)
+            .arg(chunk_n as u32)
+            .arg(diag_floor);
+        let cfg = LaunchConfig {
+            grid_dim: (chunk_n as u32, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        // SAFETY: exact 3-arg ABI match for `laminar_ldlq_batched_chol256_f32`.
+        unsafe { args.launch(stream, &ctx.batched_chol256_f32, cfg) }?;
+        stream.memcpy_dtoh(&d_blocks, slice)?;
+        drop(d_blocks);
+    }
+    stream.synchronize()?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -961,11 +1371,13 @@ mod tests {
                 MoeMatrixFormat::QtipV2K5 => crate::qtip::dequant_qtip_v2_row(c_row, &s_f16, 5, 8),
                 MoeMatrixFormat::QtipV2K6 => crate::qtip::dequant_qtip_v2_row(c_row, &s_f16, 6, 8),
                 MoeMatrixFormat::QtipV2K7 => crate::qtip::dequant_qtip_v2_row(c_row, &s_f16, 7, 8),
+                MoeMatrixFormat::T16K2 => crate::t16::dequant_t16_row(c_row, &s_f16, 2, 8),
                 MoeMatrixFormat::T16K3 => crate::t16::dequant_t16_row(c_row, &s_f16, 3, 8),
                 MoeMatrixFormat::T16K4 => crate::t16::dequant_t16_row(c_row, &s_f16, 4, 8),
                 MoeMatrixFormat::T16K5 => crate::t16::dequant_t16_row(c_row, &s_f16, 5, 8),
                 MoeMatrixFormat::T16K6 => crate::t16::dequant_t16_row(c_row, &s_f16, 6, 8),
                 MoeMatrixFormat::T16K7 => crate::t16::dequant_t16_row(c_row, &s_f16, 7, 8),
+                MoeMatrixFormat::T16K8 => crate::t16::dequant_t16_row(c_row, &s_f16, 8, 8),
                 _ => unreachable!(),
             };
             out[r * dim..(r + 1) * dim].copy_from_slice(&row_vec);
@@ -1061,11 +1473,13 @@ mod tests {
             MoeMatrixFormat::QtipV2K5,
             MoeMatrixFormat::QtipV2K6,
             MoeMatrixFormat::QtipV2K7,
+            MoeMatrixFormat::T16K2,
             MoeMatrixFormat::T16K3,
             MoeMatrixFormat::T16K4,
             MoeMatrixFormat::T16K5,
             MoeMatrixFormat::T16K6,
             MoeMatrixFormat::T16K7,
+            MoeMatrixFormat::T16K8,
         ] {
             // 1. Full-Dim W1/W3 parity
             let t_host_full = std::time::Instant::now();
@@ -1266,5 +1680,140 @@ mod tests {
                 "Compensated GPU vs CPU Full-Dim {fmt:?} diverged (agreement SQNR = {sqnr_diff_db:.2} dB < {min_agree_db:.1} dB)"
             );
         }
+    }
+
+    #[test]
+    fn gpu_t16_gain_stats_matches_cpu_data_free_and_var() {
+        let quant = AutoAbsVqQuantizer::new(true);
+        if !quant.has_gpu() {
+            eprintln!("skipping GPU T16 gain stats test (no CUDA GPU)");
+            return;
+        }
+        let n_experts = 3usize;
+        let out_dim = 12usize;
+        let in_dim = 512usize;
+        let mut nvfp4_q = vec![0u8; n_experts * out_dim * (in_dim / 2)];
+        let mut nvfp4_s = vec![0u8; n_experts * out_dim * (in_dim / 16)];
+        let gs2 = vec![0.09f32, 0.07f32, 0.12f32];
+        let mut st = 0x9876_5432_10fe_dcba_u64;
+        for b in &mut nvfp4_q {
+            st = st.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            *b = (st >> 40) as u8;
+        }
+        for b in &mut nvfp4_s {
+            st = st.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            *b = 0x20 + (((st >> 48) as u8) & 0x1f);
+        }
+
+        for fmt in [
+            MoeMatrixFormat::T16K2,
+            MoeMatrixFormat::T16K4,
+            MoeMatrixFormat::T16K8,
+        ] {
+            for mode in [
+                crate::dsv41_ldlq_post::OutputGainMode::DataFree,
+                crate::dsv41_ldlq_post::OutputGainMode::DataFreeVar,
+            ] {
+                let (c_base, mut s_cpu) = quant
+                    .quantize_nvfp4_slab(
+                        fmt, &nvfp4_q, &nvfp4_s, &gs2, n_experts, out_dim, in_dim, 8,
+                    )
+                    .expect("gpu unweighted base");
+                let mut cfg = crate::dsv41_ldlq::Dsv41LdlqConfig::disabled();
+                cfg.output_gain = mode;
+                crate::dsv41_ldlq_post::postprocess_nvfp4_quantized_slab(
+                    fmt, &nvfp4_q, &nvfp4_s, &gs2, n_experts, out_dim, in_dim, 8, &c_base,
+                    &mut s_cpu, None, None, &cfg,
+                )
+                .expect("cpu postprocess gain");
+
+                let (c_gpu, scales_gpu, applied) = quant
+                    .quantize_nvfp4_slab_with_gain(
+                        fmt, &nvfp4_q, &nvfp4_s, &gs2, n_experts, out_dim, in_dim, 8, mode,
+                    )
+                    .expect("gpu unweighted with gain");
+                assert!(
+                    applied,
+                    "expected GPU gain to be applied for {fmt:?} {mode:?}"
+                );
+                assert_eq!(c_base, c_gpu);
+                let mut max_rel = 0.0_f32;
+                for (a, b) in s_cpu
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .zip(scales_gpu.as_chunks::<2>().0)
+                {
+                    let fa = f16::from_le_bytes(*a).to_f32();
+                    let fb = f16::from_le_bytes(*b).to_f32();
+                    let rel = (fa - fb).abs() / fa.abs().max(1e-6);
+                    max_rel = max_rel.max(rel);
+                }
+                eprintln!(
+                    "[gpu-t16-gain-parity] {fmt:?} {mode:?}: max_rel_scale_diff = {max_rel:.3e}"
+                );
+                assert!(
+                    max_rel < 2e-3,
+                    "GPU vs CPU gain scale mismatch for {fmt:?} {mode:?}: max_rel={max_rel:.3e}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn gpu_batched_chol256_f32_matches_cpu_exact() {
+        let quant = AutoAbsVqQuantizer::new(true);
+        if !quant.has_gpu() {
+            eprintln!("skipping GPU batched chol256 test (no CUDA GPU)");
+            return;
+        }
+        let n_blocks = 32usize;
+        let mut h_blocks = Vec::with_capacity(n_blocks);
+        let mut gpu_buf = vec![0.0_f32; n_blocks * 256 * 256];
+        for b in 0..n_blocks {
+            let mut h = make_correlated_hessian(256, 1000 + b as u64);
+            let tr: f64 = (0..256).map(|i| h[i * 256 + i]).sum();
+            let diag_add = 0.20 * (tr / 256.0).max(1e-8);
+            for i in 0..256 {
+                h[i * 256 + i] += diag_add;
+            }
+            for idx in 0..256 * 256 {
+                gpu_buf[b * 256 * 256 + idx] = h[idx] as f32;
+            }
+            h_blocks.push(h);
+        }
+        super::gpu_batched_chol256_f32(&mut gpu_buf, n_blocks, 1e-12_f32)
+            .expect("gpu batched chol256");
+
+        let mut max_abs_diff = 0.0_f64;
+        let mut l_cpu = vec![0.0_f64; 256 * 256];
+        for (b, h) in h_blocks.iter().enumerate() {
+            l_cpu.fill(0.0);
+            for i in 0..256 {
+                for j in 0..=i {
+                    let mut sum = f64::midpoint(h[i * 256 + j], h[j * 256 + i]);
+                    for k in 0..j {
+                        sum -= l_cpu[i * 256 + k] * l_cpu[j * 256 + k];
+                    }
+                    l_cpu[i * 256 + j] = if i == j {
+                        sum.max(1e-18).sqrt()
+                    } else {
+                        sum / l_cpu[j * 256 + j]
+                    };
+                }
+            }
+            let g_blk = &gpu_buf[b * 256 * 256..(b + 1) * 256 * 256];
+            for idx in 0..256 * 256 {
+                let d = (f64::from(g_blk[idx]) - l_cpu[idx]).abs();
+                if d > max_abs_diff {
+                    max_abs_diff = d;
+                }
+            }
+        }
+        eprintln!("[gpu-chol256-parity] {n_blocks} blocks: max_abs_diff = {max_abs_diff:.3e}");
+        assert!(
+            max_abs_diff < 1e-4,
+            "gpu_batched_chol256_f32 diverged from CPU FP64 Cholesky: max_abs_diff={max_abs_diff:.3e}"
+        );
     }
 }

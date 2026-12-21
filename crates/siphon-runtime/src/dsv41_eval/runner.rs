@@ -9,7 +9,6 @@ use super::{
     },
 };
 use crate::{
-    absvq::MoeMatrixFormat,
     dsv41::{
         Dsv41Config,
         cpu::{
@@ -171,25 +170,9 @@ impl StreamingDsv41Runner {
         {
             let use_ldlq = ldlq_cfg.enabled || ov.uses_ldlq();
             let needs_ldlq = use_ldlq
-                && [w1_f, w3_f, w2_f].iter().any(|&f| {
-                    matches!(
-                        f,
-                        MoeMatrixFormat::AbsVq4d256
-                            | MoeMatrixFormat::AbsVq4096
-                            | MoeMatrixFormat::AbsVq8d256
-                            | MoeMatrixFormat::AbsVq8d16
-                            | MoeMatrixFormat::QtipV2K3
-                            | MoeMatrixFormat::QtipV2K4
-                            | MoeMatrixFormat::QtipV2K5
-                            | MoeMatrixFormat::QtipV2K6
-                            | MoeMatrixFormat::QtipV2K7
-                            | MoeMatrixFormat::T16K3
-                            | MoeMatrixFormat::T16K4
-                            | MoeMatrixFormat::T16K5
-                            | MoeMatrixFormat::T16K6
-                            | MoeMatrixFormat::T16K7
-                    )
-                });
+                && [w1_f, w3_f, w2_f]
+                    .iter()
+                    .any(|&f| f.rotated_chunk_bytes().is_some());
             let ldlq_factors = if needs_ldlq {
                 let cal_len = self.seq_len.min(ldlq_cfg.cal_tokens.max(1));
                 Some(collect_layer_ldlq_factors_with_config(
@@ -203,7 +186,7 @@ impl StreamingDsv41Runner {
             } else {
                 None
             };
-            lw.ffn.experts_w1 = quantize_expert_slab_on_the_fly_with_cfg(
+            let q_w1 = quantize_expert_slab_on_the_fly_with_cfg(
                 &lw.ffn.experts_w1,
                 w1_f,
                 gs,
@@ -212,7 +195,7 @@ impl StreamingDsv41Runner {
                 ldlq_factors.as_ref().map(|f| (LdlqExpertProj::W1, f)),
                 ldlq_cfg,
             )?;
-            lw.ffn.experts_w3 = quantize_expert_slab_on_the_fly_with_cfg(
+            let q_w3 = quantize_expert_slab_on_the_fly_with_cfg(
                 &lw.ffn.experts_w3,
                 w3_f,
                 gs,
@@ -221,7 +204,7 @@ impl StreamingDsv41Runner {
                 ldlq_factors.as_ref().map(|f| (LdlqExpertProj::W3, f)),
                 ldlq_cfg,
             )?;
-            lw.ffn.experts_w2 = quantize_expert_slab_on_the_fly_with_cfg(
+            let q_w2 = quantize_expert_slab_on_the_fly_with_cfg(
                 &lw.ffn.experts_w2,
                 w2_f,
                 gs,
@@ -230,6 +213,27 @@ impl StreamingDsv41Runner {
                 ldlq_factors.as_ref().map(|f| (LdlqExpertProj::W2, f)),
                 ldlq_cfg,
             )?;
+            let mut q_w1 = q_w1;
+            let mut q_w3 = q_w3;
+            let mut q_w2 = q_w2;
+            if ldlq_cfg.scale_distill != crate::dsv41_scale_distill::ScaleDistillMode::Off {
+                let cal_len = self.seq_len.min(ldlq_cfg.cal_tokens.max(1));
+                let _ = crate::dsv41_scale_distill::distill_layer_moe_scales(
+                    cfg,
+                    layer_id,
+                    &lw.ffn,
+                    &mut q_w1,
+                    &mut q_w3,
+                    &mut q_w2,
+                    &pre.x_in[..cal_len * cfg.hidden_size],
+                    cal_len,
+                    ldlq_cfg.scale_distill,
+                    Some(&pre.active_mask),
+                )?;
+            }
+            lw.ffn.experts_w1 = q_w1;
+            lw.ffn.experts_w3 = q_w3;
+            lw.ffn.experts_w2 = q_w2;
         }
         self.run_layer_moe(cfg, &lw.ffn, layer_id, pre);
         Ok(())

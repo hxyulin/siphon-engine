@@ -37,21 +37,28 @@ pub enum OutputGainMode {
     /// Disabled (default — leaves existing quantized baselines bit-identical).
     #[default]
     Off,
-    /// Data-free per-expert variance restoration `g = sum(w^2) / sum(q * w)`, clamped `[0.95, 1.15]`.
+    /// Data-free per-expert unbiased gain `g = sum(w^2) / sum(q * w)`, clamped `[0.95, 1.15]`.
     DataFree,
-    /// Hessian-weighted per-expert gain `g = tr(W H W^T) / tr(Q H W^T)`, clamped `[0.95, 1.15]`.
+    /// Data-free per-expert variance-preserving gain `g = sqrt(sum(w^2) / sum(q * w))`
+    /// (`Var(y_q) == Var(y_ref)`, avoids high-bitrate PPL over-sharpening).
+    DataFreeVar,
+    /// Hessian-weighted per-expert unbiased gain `g = tr(W H W^T) / tr(Q H W^T)`.
     Hessian,
+    /// Hessian-weighted per-expert variance-preserving gain `g = sqrt(tr(W H W^T) / tr(Q H W^T))`.
+    HessianVar,
 }
 
 impl OutputGainMode {
-    /// Parses CLI string (`"off"`, `"data-free"`, `"hessian"`).
+    /// Parses CLI string (`"off"`, `"data-free"`, `"data-free-var"`, `"hessian"`, `"hessian-var"`).
     pub fn parse(s: &str) -> Result<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "off" | "none" => Ok(Self::Off),
             "data-free" | "data_free" | "datafree" => Ok(Self::DataFree),
+            "data-free-var" | "data_free_var" | "datafree-var" => Ok(Self::DataFreeVar),
             "hessian" | "h" => Ok(Self::Hessian),
+            "hessian-var" | "hessian_var" | "h-var" => Ok(Self::HessianVar),
             other => bail!(
-                "unsupported --output-gain-correction `{other}` (expected `off`, `data-free`, or `hessian`)"
+                "unsupported --output-gain-correction `{other}` (expected `off`, `data-free`, `data-free-var`, `hessian`, or `hessian-var`)"
             ),
         }
     }
@@ -62,8 +69,22 @@ impl OutputGainMode {
         match self {
             Self::Off => "off",
             Self::DataFree => "data-free",
+            Self::DataFreeVar => "data-free-var",
             Self::Hessian => "hessian",
+            Self::HessianVar => "hessian-var",
         }
+    }
+
+    /// Whether this mode uses Hessian weighting.
+    #[must_use]
+    pub const fn uses_hessian(self) -> bool {
+        matches!(self, Self::Hessian | Self::HessianVar)
+    }
+
+    /// Whether this mode takes `sqrt(num / den)` (variance-preserving) vs `num / den`.
+    #[must_use]
+    pub const fn is_variance_preserving(self) -> bool {
+        matches!(self, Self::DataFreeVar | Self::HessianVar)
     }
 }
 
@@ -624,7 +645,7 @@ pub fn apply_output_gain_to_rot_matrix(
 
     let (num, den) = match mode {
         OutputGainMode::Off => return Ok(1.0),
-        OutputGainMode::DataFree => {
+        OutputGainMode::DataFree | OutputGainMode::DataFreeVar => {
             let mut num = 0.0_f64;
             let mut den = 0.0_f64;
             for (&w, &q) in w_rot.iter().zip(&q_rot) {
@@ -634,7 +655,7 @@ pub fn apply_output_gain_to_rot_matrix(
             }
             (num, den)
         }
-        OutputGainMode::Hessian => {
+        OutputGainMode::Hessian | OutputGainMode::HessianVar => {
             if let Some(h_rot) = full_h_rot {
                 // `tr(W H W^T) = sum(W * (W H))`, `tr(Q H W^T) = sum(Q * (W H))`
                 let hw = matmul_f32_auto(w_rot, h_rot, n_rows, dim, dim);
@@ -696,7 +717,12 @@ pub fn apply_output_gain_to_rot_matrix(
     if !num.is_finite() || !den.is_finite() || num <= 1e-24 || den <= 1e-12 * num {
         return Ok(1.0);
     }
-    let g = (num / den).clamp(OUTPUT_GAIN_MIN, OUTPUT_GAIN_MAX);
+    let raw_g = if mode.is_variance_preserving() {
+        (num / den).sqrt()
+    } else {
+        num / den
+    };
+    let g = raw_g.clamp(OUTPUT_GAIN_MIN, OUTPUT_GAIN_MAX);
     let g_f32 = g as f32;
     for chunk in scales_bytes.as_chunks_mut::<2>().0 {
         let sc = f16::from_le_bytes(*chunk).to_f32();
@@ -752,7 +778,7 @@ pub fn postprocess_nvfp4_quantized_slab(
 
     // Precompute full `H_rot = L L^T` ONCE for the entire slab if needed for W1/W3.
     let full_h_rot = if let Some((LdlqExpertProj::W1 | LdlqExpertProj::W3, lf)) = ldlq_ctx {
-        if want_refit || ldlq_cfg.output_gain == OutputGainMode::Hessian {
+        if want_refit || ldlq_cfg.output_gain.uses_hessian() {
             Some(reconstruct_full_h_rot_f32(&lf.w13))
         } else {
             None
@@ -883,7 +909,7 @@ pub fn postprocess_f32_quantized_slab(
     let exp_code_bytes = out_dim * n_chunks * chunk_bytes;
     let exp_scale_bytes = out_dim * n_chunks * 2;
     let full_h_rot = if let Some((LdlqExpertProj::W1 | LdlqExpertProj::W3, lf)) = ldlq_ctx {
-        if want_refit || ldlq_cfg.output_gain == OutputGainMode::Hessian {
+        if want_refit || ldlq_cfg.output_gain.uses_hessian() {
             Some(reconstruct_full_h_rot_f32(&lf.w13))
         } else {
             None
@@ -1048,11 +1074,13 @@ mod tests {
             MoeMatrixFormat::QtipV2K5,
             MoeMatrixFormat::QtipV2K6,
             MoeMatrixFormat::QtipV2K7,
+            MoeMatrixFormat::T16K2,
             MoeMatrixFormat::T16K3,
             MoeMatrixFormat::T16K4,
             MoeMatrixFormat::T16K5,
             MoeMatrixFormat::T16K6,
             MoeMatrixFormat::T16K7,
+            MoeMatrixFormat::T16K8,
         ] {
             let (codes, scales_bytes) =
                 quantize_f32_rows_full_ldlq(fmt, &w, 1, dim, 8, &factors).unwrap();
@@ -1086,11 +1114,13 @@ mod tests {
                 MoeMatrixFormat::QtipV2K5 => dequant_qtip_v2_row(&codes, &scales, 5, 8),
                 MoeMatrixFormat::QtipV2K6 => dequant_qtip_v2_row(&codes, &scales, 6, 8),
                 MoeMatrixFormat::QtipV2K7 => dequant_qtip_v2_row(&codes, &scales, 7, 8),
+                MoeMatrixFormat::T16K2 => crate::t16::dequant_t16_row(&codes, &scales, 2, 8),
                 MoeMatrixFormat::T16K3 => crate::t16::dequant_t16_row(&codes, &scales, 3, 8),
                 MoeMatrixFormat::T16K4 => crate::t16::dequant_t16_row(&codes, &scales, 4, 8),
                 MoeMatrixFormat::T16K5 => crate::t16::dequant_t16_row(&codes, &scales, 5, 8),
                 MoeMatrixFormat::T16K6 => crate::t16::dequant_t16_row(&codes, &scales, 6, 8),
                 MoeMatrixFormat::T16K7 => crate::t16::dequant_t16_row(&codes, &scales, 7, 8),
+                MoeMatrixFormat::T16K8 => crate::t16::dequant_t16_row(&codes, &scales, 8, 8),
                 _ => unreachable!(),
             };
 

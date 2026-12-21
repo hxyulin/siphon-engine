@@ -18,7 +18,7 @@ use crate::{
     dsv41::{
         Dsv41Config,
         cuda::{Dsv41CudaStreamEval, Dsv41CudaStreamExpertSlab},
-        weights::{Dsv41LayerWeights, Dsv41LinearWeight, Dsv41ModelWeights},
+        weights::{Dsv41ExpertWeight, Dsv41LayerWeights, Dsv41LinearWeight, Dsv41ModelWeights},
     },
     dsv41_ldlq::{
         Block256LdlqFactors, Dsv41LdlqConfig, LayerLdlqFactors,
@@ -236,7 +236,9 @@ pub(super) fn run_multi_recipe_layer_gpu(
         )?;
         cuda_eval.synchronize()?;
         fwd_secs += ft.elapsed().as_secs_f64();
-        if any_comp_recipe {
+        if any_comp_recipe
+            || ldlq_cfg.scale_distill != crate::dsv41_scale_distill::ScaleDistillMode::Off
+        {
             let qt = Instant::now();
             x_ref_cal = Some(cuda_eval.download_recipe_x_in_f32(cs, ldlq_cfg.cal_tokens)?);
             quant_secs += qt.elapsed().as_secs_f64();
@@ -278,15 +280,96 @@ pub(super) fn run_multi_recipe_layer_gpu(
         let w2_mask = (!w2_ldlq_active.is_empty()).then_some(w2_ldlq_active.as_slice());
         let factors =
             collect_layer_ldlq_factors_with_config(cfg, lw, &x_ffn, cal_seq_n, ldlq_cfg, w2_mask);
+        if ldlq_cfg.scale_distill != crate::dsv41_scale_distill::ScaleDistillMode::Off {
+            x_ref_cal = Some((x_ffn, cal_seq_n));
+        }
         quant_secs += qt.elapsed().as_secs_f64();
         Some(factors)
     } else {
+        if ldlq_cfg.scale_distill != crate::dsv41_scale_distill::ScaleDistillMode::Off {
+            let qt = Instant::now();
+            let cal_src = if let Some(raw_idx) = raw_recipe_idx {
+                &recipe_states[raw_idx]
+            } else {
+                &recipe_states[0]
+            };
+            x_ref_cal = Some(cuda_eval.download_recipe_x_in_f32(cal_src, ldlq_cfg.cal_tokens)?);
+            quant_secs += qt.elapsed().as_secs_f64();
+        }
         None
     };
 
     // 3. Execute each non-compensated group, quantizing & uploading each unique slab ONCE and
     //    dropping as soon as its last consumer group completes.
+    let use_distill = ldlq_cfg.scale_distill != crate::dsv41_scale_distill::ScaleDistillMode::Off;
     for (gi, &((k1, k3, k2), ref rs)) in groups.iter().enumerate() {
+        if use_distill && (k1, k3, k2) != (MoeSlabKey::Raw, MoeSlabKey::Raw, MoeSlabKey::Raw) {
+            let qt = Instant::now();
+            let mut group_mask: Vec<bool> = Vec::new();
+            for &r in rs {
+                merge_active_mask(&mut group_mask, &active_masks[r]);
+            }
+            let mask_opt = (!group_mask.is_empty()).then_some(group_mask.as_slice());
+            let build_host = |p_idx: u8,
+                              key: MoeSlabKey,
+                              src: &Dsv41ExpertWeight|
+             -> Result<Dsv41ExpertWeight> {
+                match key {
+                    MoeSlabKey::Raw => Ok(src.clone()),
+                    MoeSlabKey::Quant {
+                        fmt,
+                        group_shift: gs,
+                        ldlq,
+                    } => {
+                        let ldlq_ctx = if ldlq {
+                            ldlq_factors.as_ref().map(|f| (proj_from_idx(p_idx), f))
+                        } else {
+                            None
+                        };
+                        quantize_expert_slab_on_the_fly_with_cfg(
+                            src, fmt, gs, auto_quant, mask_opt, ldlq_ctx, ldlq_cfg,
+                        )
+                    }
+                }
+            };
+            let mut q1_host = build_host(0, k1, &lw.ffn.experts_w1)?;
+            let mut q3_host = build_host(1, k3, &lw.ffn.experts_w3)?;
+            let mut q2_host = build_host(2, k2, &lw.ffn.experts_w2)?;
+            if let Some((ref x_cal, cal_n)) = x_ref_cal {
+                let _ = crate::dsv41_scale_distill::distill_layer_moe_scales(
+                    cfg,
+                    lw.layer_id,
+                    &lw.ffn,
+                    &mut q1_host,
+                    &mut q3_host,
+                    &mut q2_host,
+                    x_cal,
+                    cal_n,
+                    ldlq_cfg.scale_distill,
+                    mask_opt,
+                )?;
+            }
+            let w1_gpu = cuda_eval.upload_expert_slab(&q1_host)?;
+            let w3_gpu = cuda_eval.upload_expert_slab(&q3_host)?;
+            let w2_gpu = cuda_eval.upload_expert_slab(&q2_host)?;
+            drop(q1_host);
+            drop(q3_host);
+            drop(q2_host);
+            quant_secs += qt.elapsed().as_secs_f64();
+
+            let ft = Instant::now();
+            for &r in rs {
+                let dense = if dense_flags[r] {
+                    dense_nvfp4.as_ref().expect("dense_nvfp4 uploaded")
+                } else {
+                    dense_raw.as_ref().expect("dense_raw uploaded")
+                };
+                cuda_eval.run_layer_moe(dense, &w1_gpu, &w2_gpu, &w3_gpu, &mut recipe_states[r])?;
+            }
+            cuda_eval.synchronize()?;
+            fwd_secs += ft.elapsed().as_secs_f64();
+            continue;
+        }
         for (p_idx, key) in [(0u8, k1), (1u8, k3), (2u8, k2)] {
             if let std::collections::btree_map::Entry::Vacant(entry) = gpu_slabs.entry((p_idx, key))
             {
@@ -423,8 +506,8 @@ pub(super) fn run_multi_recipe_layer_gpu(
                 num_pooled_w2_experts: n_exp,
             };
 
-            let slab_w1 = match k1 {
-                MoeSlabKey::Raw => cuda_eval.upload_expert_slab(&lw.ffn.experts_w1)?,
+            let (mut q1_host_opt, mut slab_w1) = match k1 {
+                MoeSlabKey::Raw => (None, cuda_eval.upload_expert_slab(&lw.ffn.experts_w1)?),
                 MoeSlabKey::Quant {
                     fmt,
                     group_shift: gs,
@@ -440,11 +523,12 @@ pub(super) fn run_multi_recipe_layer_gpu(
                         ldlq_ctx,
                         ldlq_cfg,
                     )?;
-                    cuda_eval.upload_expert_slab(&q_host)?
+                    let slab = cuda_eval.upload_expert_slab(&q_host)?;
+                    (use_distill.then_some(q_host), slab)
                 }
             };
-            let slab_w3 = match k3 {
-                MoeSlabKey::Raw => cuda_eval.upload_expert_slab(&lw.ffn.experts_w3)?,
+            let (mut q3_host_opt, mut slab_w3) = match k3 {
+                MoeSlabKey::Raw => (None, cuda_eval.upload_expert_slab(&lw.ffn.experts_w3)?),
                 MoeSlabKey::Quant {
                     fmt,
                     group_shift: gs,
@@ -460,12 +544,13 @@ pub(super) fn run_multi_recipe_layer_gpu(
                         ldlq_ctx,
                         ldlq_cfg,
                     )?;
-                    cuda_eval.upload_expert_slab(&q_host)?
+                    let slab = cuda_eval.upload_expert_slab(&q_host)?;
+                    (use_distill.then_some(q_host), slab)
                 }
             };
             quant_secs += qt.elapsed().as_secs_f64();
 
-            let slab_w2 = match k2 {
+            let mut slab_w2 = match k2 {
                 MoeSlabKey::Raw => None,
                 MoeSlabKey::Quant {
                     fmt,
@@ -504,7 +589,7 @@ pub(super) fn run_multi_recipe_layer_gpu(
                         comp_factors.num_pooled_w2_experts = n_pool;
                     }
                     let ldlq_ctx = ldlq.then_some((proj_from_idx(2), &comp_factors));
-                    let q_host = quantize_expert_slab_on_the_fly_with_cfg(
+                    let mut q2_host = quantize_expert_slab_on_the_fly_with_cfg(
                         &lw.ffn.experts_w2,
                         fmt,
                         gs,
@@ -513,11 +598,44 @@ pub(super) fn run_multi_recipe_layer_gpu(
                         ldlq_ctx,
                         ldlq_cfg,
                     )?;
-                    let slab = cuda_eval.upload_expert_slab(&q_host)?;
+                    if use_distill {
+                        let mut q1_h = q1_host_opt
+                            .take()
+                            .unwrap_or_else(|| lw.ffn.experts_w1.clone());
+                        let mut q3_h = q3_host_opt
+                            .take()
+                            .unwrap_or_else(|| lw.ffn.experts_w3.clone());
+                        let _ = crate::dsv41_scale_distill::distill_layer_moe_scales(
+                            cfg,
+                            lw.layer_id,
+                            &lw.ffn,
+                            &mut q1_h,
+                            &mut q3_h,
+                            &mut q2_host,
+                            &x_q_full[..comp_elems],
+                            comp_seq,
+                            ldlq_cfg.scale_distill,
+                            Some(&merged_mask),
+                        )?;
+                        if ldlq_cfg.scale_distill
+                            == crate::dsv41_scale_distill::ScaleDistillMode::BlockAdam
+                        {
+                            if k1 != MoeSlabKey::Raw {
+                                slab_w1 = cuda_eval.upload_expert_slab(&q1_h)?;
+                            }
+                            if k3 != MoeSlabKey::Raw {
+                                slab_w3 = cuda_eval.upload_expert_slab(&q3_h)?;
+                            }
+                        }
+                    }
+                    let slab = cuda_eval.upload_expert_slab(&q2_host)?;
                     quant_secs += qt_w2.elapsed().as_secs_f64();
                     Some(slab)
                 }
             };
+            drop(q1_host_opt);
+            drop(q3_host_opt);
+            let _ = &mut slab_w2;
 
             let ft = Instant::now();
             let w2_ref = slab_w2.as_ref().unwrap_or(&raw_w2_for_probe);

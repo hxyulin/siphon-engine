@@ -791,6 +791,11 @@ pub(super) enum GpuExpertWeight {
         scales: CudaSlice<u16>,
         group_shift: u32,
     },
+    T16K2 {
+        codes: CudaSlice<u8>,
+        scales: CudaSlice<u16>,
+        group_shift: u32,
+    },
     T16K3 {
         codes: CudaSlice<u8>,
         scales: CudaSlice<u16>,
@@ -812,6 +817,11 @@ pub(super) enum GpuExpertWeight {
         group_shift: u32,
     },
     T16K7 {
+        codes: CudaSlice<u8>,
+        scales: CudaSlice<u16>,
+        group_shift: u32,
+    },
+    T16K8 {
         codes: CudaSlice<u8>,
         scales: CudaSlice<u16>,
         group_shift: u32,
@@ -932,6 +942,16 @@ impl GpuExpertWeight {
                 scales: stream.clone_htod(scales)?,
                 group_shift: *group_shift,
             }),
+            Dsv41ExpertWeight::T16K2 {
+                codes,
+                scales,
+                group_shift,
+                ..
+            } => Ok(Self::T16K2 {
+                codes: stream.clone_htod(codes)?,
+                scales: stream.clone_htod(scales)?,
+                group_shift: *group_shift,
+            }),
             Dsv41ExpertWeight::T16K3 {
                 codes,
                 scales,
@@ -982,6 +1002,16 @@ impl GpuExpertWeight {
                 scales: stream.clone_htod(scales)?,
                 group_shift: *group_shift,
             }),
+            Dsv41ExpertWeight::T16K8 {
+                codes,
+                scales,
+                group_shift,
+                ..
+            } => Ok(Self::T16K8 {
+                codes: stream.clone_htod(codes)?,
+                scales: stream.clone_htod(scales)?,
+                group_shift: *group_shift,
+            }),
         }
     }
 
@@ -1001,11 +1031,13 @@ impl GpuExpertWeight {
             | Self::QtipV2K5 { codes, scales, .. }
             | Self::QtipV2K6 { codes, scales, .. }
             | Self::QtipV2K7 { codes, scales, .. }
+            | Self::T16K2 { codes, scales, .. }
             | Self::T16K3 { codes, scales, .. }
             | Self::T16K4 { codes, scales, .. }
             | Self::T16K5 { codes, scales, .. }
             | Self::T16K6 { codes, scales, .. }
-            | Self::T16K7 { codes, scales, .. } => {
+            | Self::T16K7 { codes, scales, .. }
+            | Self::T16K8 { codes, scales, .. } => {
                 (codes.len() + scales.len() * size_of::<u16>()) as u64
             }
         }
