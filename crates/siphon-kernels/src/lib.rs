@@ -526,6 +526,16 @@ mod tests {
             "laminar_moe_qtip_v2_k6_w2_combine_csr",
             "laminar_moe_qtip_v2_k7_gate_up_swiglu_csr",
             "laminar_moe_qtip_v2_k7_w2_combine_csr",
+            "laminar_moe_t16_k3_gate_up_swiglu_csr",
+            "laminar_moe_t16_k3_w2_combine_csr",
+            "laminar_moe_t16_k4_gate_up_swiglu_csr",
+            "laminar_moe_t16_k4_w2_combine_csr",
+            "laminar_moe_t16_k5_gate_up_swiglu_csr",
+            "laminar_moe_t16_k5_w2_combine_csr",
+            "laminar_moe_t16_k6_gate_up_swiglu_csr",
+            "laminar_moe_t16_k6_w2_combine_csr",
+            "laminar_moe_t16_k7_gate_up_swiglu_csr",
+            "laminar_moe_t16_k7_w2_combine_csr",
         ] {
             assert!(
                 absvq_names.contains(&required),

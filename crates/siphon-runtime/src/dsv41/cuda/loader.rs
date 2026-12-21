@@ -909,6 +909,10 @@ fn upload_hc_from_reader(
     GpuHcWeights::upload(stream, &hc_w, hc, d)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "exhaustive upload match over all 14 AbsVQ/QTIP/T16 + NVFP4 packed expert formats"
+)]
 fn upload_packed_expert_from_reader(
     stream: &Arc<CudaStream>,
     uploader: &mut PinnedStreamUploader,
@@ -996,6 +1000,51 @@ fn upload_packed_expert_from_reader(
             let codes = uploader.upload_tensor_u8(stream, reader, &format!("{base}.weight"))?;
             let scales = uploader.upload_tensor_u16_le(stream, reader, &format!("{base}.scale"))?;
             Ok(GpuExpertWeight::QtipV2K7 {
+                codes,
+                scales,
+                group_shift,
+            })
+        }
+        MoeMatrixFormat::T16K3 => {
+            let codes = uploader.upload_tensor_u8(stream, reader, &format!("{base}.weight"))?;
+            let scales = uploader.upload_tensor_u16_le(stream, reader, &format!("{base}.scale"))?;
+            Ok(GpuExpertWeight::T16K3 {
+                codes,
+                scales,
+                group_shift,
+            })
+        }
+        MoeMatrixFormat::T16K4 => {
+            let codes = uploader.upload_tensor_u8(stream, reader, &format!("{base}.weight"))?;
+            let scales = uploader.upload_tensor_u16_le(stream, reader, &format!("{base}.scale"))?;
+            Ok(GpuExpertWeight::T16K4 {
+                codes,
+                scales,
+                group_shift,
+            })
+        }
+        MoeMatrixFormat::T16K5 => {
+            let codes = uploader.upload_tensor_u8(stream, reader, &format!("{base}.weight"))?;
+            let scales = uploader.upload_tensor_u16_le(stream, reader, &format!("{base}.scale"))?;
+            Ok(GpuExpertWeight::T16K5 {
+                codes,
+                scales,
+                group_shift,
+            })
+        }
+        MoeMatrixFormat::T16K6 => {
+            let codes = uploader.upload_tensor_u8(stream, reader, &format!("{base}.weight"))?;
+            let scales = uploader.upload_tensor_u16_le(stream, reader, &format!("{base}.scale"))?;
+            Ok(GpuExpertWeight::T16K6 {
+                codes,
+                scales,
+                group_shift,
+            })
+        }
+        MoeMatrixFormat::T16K7 => {
+            let codes = uploader.upload_tensor_u8(stream, reader, &format!("{base}.weight"))?;
+            let scales = uploader.upload_tensor_u16_le(stream, reader, &format!("{base}.scale"))?;
+            Ok(GpuExpertWeight::T16K7 {
                 codes,
                 scales,
                 group_shift,

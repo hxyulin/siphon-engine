@@ -1466,3 +1466,175 @@ fn qtip_v2_recipes_schedule_json_and_pack_roundtrip() {
     loaded.layers[0].ffn.experts_w1.expert_matvec(0, &x, &mut y);
     assert!(y.iter().all(|v| v.is_finite()));
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies all named T16 recipes, @schedule.json+ldlq parsing, size parity, and pack/load/matvec roundtrip"
+)]
+fn t16_recipes_schedule_json_and_pack_roundtrip() {
+    use crate::dsv41_eval::{Dsv41EvalQuantOverride, Dsv41LayerSchedule, estimate_dsv41_size};
+    use crate::dsv41_pack::{Dsv41PackOptions, Dsv41PackRecipe, pack_dsv41_checkpoint};
+
+    // 1. Named T16 recipe parsing + `+ldlq` suffix + aliases.
+    for (name, expected_recipe, expected_ldlq, expected_fmts) in [
+        (
+            "t16-k3",
+            Dsv41PackRecipe::T16156Bpw,
+            false,
+            (
+                MoeMatrixFormat::T16K3,
+                MoeMatrixFormat::T16K3,
+                MoeMatrixFormat::T16K3,
+            ),
+        ),
+        (
+            "t16-k4+ldlq",
+            Dsv41PackRecipe::T16206Bpw,
+            true,
+            (
+                MoeMatrixFormat::T16K4,
+                MoeMatrixFormat::T16K4,
+                MoeMatrixFormat::T16K4,
+            ),
+        ),
+        (
+            "t16-k5+ldlq",
+            Dsv41PackRecipe::T16256Bpw,
+            true,
+            (
+                MoeMatrixFormat::T16K5,
+                MoeMatrixFormat::T16K5,
+                MoeMatrixFormat::T16K5,
+            ),
+        ),
+        (
+            "t16-k6",
+            Dsv41PackRecipe::T16306Bpw,
+            false,
+            (
+                MoeMatrixFormat::T16K6,
+                MoeMatrixFormat::T16K6,
+                MoeMatrixFormat::T16K6,
+            ),
+        ),
+        (
+            "t16-k7+ldlq",
+            Dsv41PackRecipe::T16356Bpw,
+            true,
+            (
+                MoeMatrixFormat::T16K7,
+                MoeMatrixFormat::T16K7,
+                MoeMatrixFormat::T16K7,
+            ),
+        ),
+        (
+            "t16-225gib-asym+ldlq",
+            Dsv41PackRecipe::T16225GibAsym,
+            true,
+            (
+                MoeMatrixFormat::T16K6,
+                MoeMatrixFormat::T16K6,
+                MoeMatrixFormat::T16K7,
+            ),
+        ),
+    ] {
+        let ov = Dsv41EvalQuantOverride::parse(name)
+            .unwrap_or_else(|e| panic!("failed to parse {name}: {e}"))
+            .expect("expected Some override");
+        assert_eq!(
+            ov.uses_ldlq(),
+            expected_ldlq,
+            "ldlq flag mismatch for {name}"
+        );
+        assert_eq!(
+            ov.layer_moe_formats(0, 40),
+            Some((expected_fmts.0, expected_fmts.1, expected_fmts.2, 8)),
+            "format triple mismatch for {name}"
+        );
+        assert_eq!(
+            expected_recipe.layer_formats_for_layer(0, 40),
+            expected_fmts
+        );
+    }
+
+    // 2. `@schedule.json+ldlq` with serde lowercase `"t16k3"`..`"t16k7"`.
+    let tmp = tempfile::tempdir().unwrap();
+    let sched_path = tmp.path().join("t16_sched.json");
+    let sched_json = r#"{
+        "name": "t16-mixed-test",
+        "group_shift": 8,
+        "dense_nvfp4": false,
+        "layers": [
+            {"layer_id": 0, "w1": "t16k3", "w3": "t16k3", "w2": "t16k4"},
+            {"layer_id": 1, "w1": "t16k4", "w3": "t16k4", "w2": "t16k5"},
+            {"layer_id": 2, "w1": "t16k6", "w3": "t16k6", "w2": "t16k7"}
+        ]
+    }"#;
+    std::fs::write(&sched_path, sched_json).unwrap();
+    let sched = Dsv41LayerSchedule::load_json(&sched_path).unwrap();
+    assert_eq!(sched.layers[0].w1, MoeMatrixFormat::T16K3);
+    assert_eq!(sched.layers[0].w2, MoeMatrixFormat::T16K4);
+    assert_eq!(sched.layers[1].w2, MoeMatrixFormat::T16K5);
+    assert_eq!(sched.layers[2].w1, MoeMatrixFormat::T16K6);
+    assert_eq!(sched.layers[2].w2, MoeMatrixFormat::T16K7);
+    let ov_sched = Dsv41EvalQuantOverride::parse(&format!("@{}+ldlq", sched_path.display()))
+        .unwrap()
+        .unwrap();
+    assert!(ov_sched.uses_ldlq());
+    assert_eq!(
+        ov_sched.layer_moe_formats(2, 3),
+        Some((
+            MoeMatrixFormat::T16K6,
+            MoeMatrixFormat::T16K6,
+            MoeMatrixFormat::T16K7,
+            8
+        ))
+    );
+
+    // 3. Exact byte-size parity: `t16-225gib-asym` matches `qtip-225gib-asym` byte-for-byte.
+    let mut cfg = synthetic_4layer_256_config();
+    cfg.engram_layer_ids.clear();
+    let sz_qtip = estimate_dsv41_size(
+        &cfg,
+        Some(
+            &Dsv41EvalQuantOverride::parse("qtip-225gib-asym")
+                .unwrap()
+                .unwrap(),
+        ),
+        None,
+    );
+    let sz_t16 = estimate_dsv41_size(
+        &cfg,
+        Some(
+            &Dsv41EvalQuantOverride::parse("t16-225gib-asym")
+                .unwrap()
+                .unwrap(),
+        ),
+        None,
+    );
+    assert!((sz_qtip.moe_total_gib - sz_t16.moe_total_gib).abs() < 1e-12);
+    assert!((sz_qtip.avg_moe_bpw - sz_t16.avg_moe_bpw).abs() < 1e-12);
+
+    // 4. End-to-end `T16225GibAsym` pack + reload + CPU matvec sanity check.
+    let model = Dsv41ModelWeights::new_synthetic(&cfg, 910);
+    let src_dir = tempfile::tempdir().unwrap();
+    write_synthetic_4layer_nvfp4_dir(&model, src_dir.path());
+    let dst_dir = tempfile::tempdir().unwrap();
+    let opts = Dsv41PackOptions::full(Dsv41PackRecipe::T16225GibAsym);
+    let sum = pack_dsv41_checkpoint(src_dir.path(), dst_dir.path(), &opts).unwrap();
+    assert_eq!(sum.recipe, Dsv41PackRecipe::T16225GibAsym);
+    let loaded = Dsv41ModelWeights::load_dir(dst_dir.path(), None, 0).unwrap();
+    assert!(matches!(
+        loaded.layers[0].ffn.experts_w1,
+        Dsv41ExpertWeight::T16K6 { .. }
+    ));
+    assert!(matches!(
+        loaded.layers[0].ffn.experts_w2,
+        Dsv41ExpertWeight::T16K7 { .. }
+    ));
+    let x = vec![0.25_f32; cfg.hidden_size];
+    let mut y = vec![0.0_f32; cfg.moe_intermediate_size];
+    loaded.layers[0].ffn.experts_w1.expert_matvec(0, &x, &mut y);
+    assert!(y.iter().all(|v| v.is_finite()));
+}

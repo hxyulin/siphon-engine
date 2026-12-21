@@ -535,6 +535,59 @@ pub(super) fn dequant_expert_row_to_f32(
             );
             out.copy_from_slice(&deq);
         }
+        Dsv41ExpertWeight::T16K3 {
+            codes,
+            scales,
+            group_shift,
+            ..
+        }
+        | Dsv41ExpertWeight::T16K4 {
+            codes,
+            scales,
+            group_shift,
+            ..
+        }
+        | Dsv41ExpertWeight::T16K5 {
+            codes,
+            scales,
+            group_shift,
+            ..
+        }
+        | Dsv41ExpertWeight::T16K6 {
+            codes,
+            scales,
+            group_shift,
+            ..
+        }
+        | Dsv41ExpertWeight::T16K7 {
+            codes,
+            scales,
+            group_shift,
+            ..
+        } => {
+            let k_bits = match w {
+                Dsv41ExpertWeight::T16K3 { .. } => 3u32,
+                Dsv41ExpertWeight::T16K4 { .. } => 4u32,
+                Dsv41ExpertWeight::T16K5 { .. } => 5u32,
+                Dsv41ExpertWeight::T16K6 { .. } => 6u32,
+                Dsv41ExpertWeight::T16K7 { .. } => 7u32,
+                _ => unreachable!(),
+            };
+            let n_chunks = in_dim / 256;
+            let q_stride = n_chunks * crate::t16::t16_chunk_bytes(k_bits);
+            let s_stride = in_dim >> *group_shift;
+            let s_f16: Vec<f16> = scales[gr * s_stride..(gr + 1) * s_stride]
+                .iter()
+                .map(|&b| f16::from_bits(b))
+                .collect();
+            let deq = crate::t16::dequant_t16_row(
+                &codes[gr * q_stride..(gr + 1) * q_stride],
+                &s_f16,
+                k_bits,
+                *group_shift,
+            );
+            out.copy_from_slice(&deq);
+        }
     }
 }
 
@@ -861,6 +914,36 @@ pub(super) fn quantize_expert_slab_on_the_fly_with_cfg(
                     group_shift: gs, ..
                 },
                 MoeMatrixFormat::QtipV2K7,
+            )
+            | (
+                Dsv41ExpertWeight::T16K3 {
+                    group_shift: gs, ..
+                },
+                MoeMatrixFormat::T16K3,
+            )
+            | (
+                Dsv41ExpertWeight::T16K4 {
+                    group_shift: gs, ..
+                },
+                MoeMatrixFormat::T16K4,
+            )
+            | (
+                Dsv41ExpertWeight::T16K5 {
+                    group_shift: gs, ..
+                },
+                MoeMatrixFormat::T16K5,
+            )
+            | (
+                Dsv41ExpertWeight::T16K6 {
+                    group_shift: gs, ..
+                },
+                MoeMatrixFormat::T16K6,
+            )
+            | (
+                Dsv41ExpertWeight::T16K7 {
+                    group_shift: gs, ..
+                },
+                MoeMatrixFormat::T16K7,
             ) if *gs == group_shift => return Ok(w.clone()),
             _ => {}
         }
@@ -914,7 +997,12 @@ pub(super) fn quantize_expert_slab_on_the_fly_with_cfg(
         | MoeMatrixFormat::QtipV2K4
         | MoeMatrixFormat::QtipV2K5
         | MoeMatrixFormat::QtipV2K6
-        | MoeMatrixFormat::QtipV2K7 => {
+        | MoeMatrixFormat::QtipV2K7
+        | MoeMatrixFormat::T16K3
+        | MoeMatrixFormat::T16K4
+        | MoeMatrixFormat::T16K5
+        | MoeMatrixFormat::T16K6
+        | MoeMatrixFormat::T16K7 => {
             ensure!(
                 in_dim.is_multiple_of(256),
                 "in_dim ({in_dim}) must be a multiple of 256 for {target_fmt:?}"
@@ -1056,6 +1144,46 @@ pub(super) fn quantize_expert_slab_on_the_fly_with_cfg(
                     group_shift,
                 }),
                 MoeMatrixFormat::QtipV2K7 => Ok(Dsv41ExpertWeight::QtipV2K7 {
+                    codes,
+                    scales,
+                    num_experts: n_experts,
+                    out_dim,
+                    in_dim,
+                    group_shift,
+                }),
+                MoeMatrixFormat::T16K3 => Ok(Dsv41ExpertWeight::T16K3 {
+                    codes,
+                    scales,
+                    num_experts: n_experts,
+                    out_dim,
+                    in_dim,
+                    group_shift,
+                }),
+                MoeMatrixFormat::T16K4 => Ok(Dsv41ExpertWeight::T16K4 {
+                    codes,
+                    scales,
+                    num_experts: n_experts,
+                    out_dim,
+                    in_dim,
+                    group_shift,
+                }),
+                MoeMatrixFormat::T16K5 => Ok(Dsv41ExpertWeight::T16K5 {
+                    codes,
+                    scales,
+                    num_experts: n_experts,
+                    out_dim,
+                    in_dim,
+                    group_shift,
+                }),
+                MoeMatrixFormat::T16K6 => Ok(Dsv41ExpertWeight::T16K6 {
+                    codes,
+                    scales,
+                    num_experts: n_experts,
+                    out_dim,
+                    in_dim,
+                    group_shift,
+                }),
+                MoeMatrixFormat::T16K7 => Ok(Dsv41ExpertWeight::T16K7 {
                     codes,
                     scales,
                     num_experts: n_experts,

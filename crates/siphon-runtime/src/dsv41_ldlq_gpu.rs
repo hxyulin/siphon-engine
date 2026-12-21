@@ -237,13 +237,14 @@ impl Drop for CublasLtF32Sgemm {
     }
 }
 
-type LdlqChunkKernelSpec<'a> = (
-    &'a CudaFunction,
-    Option<&'a CudaSlice<u8>>,
-    usize,
-    bool,
-    u32,
-);
+struct LdlqChunkKernelSpec<'a> {
+    func: &'a CudaFunction,
+    codebook: Option<&'a CudaSlice<u8>>,
+    chunk_bytes: usize,
+    is_4d: bool,
+    rows_per_cta: u32,
+    threads_per_cta: u32,
+}
 
 /// Loaded canonical `laminar_ldlq_*` CUDA functions from the `laminar_absvq_quant` bundle.
 pub(crate) struct GpuLdlqKernels {
@@ -257,6 +258,11 @@ pub(crate) struct GpuLdlqKernels {
     chunk_qtip_k5: CudaFunction,
     chunk_qtip_k6: CudaFunction,
     chunk_qtip_k7: CudaFunction,
+    chunk_t16_k3: CudaFunction,
+    chunk_t16_k4: CudaFunction,
+    chunk_t16_k5: CudaFunction,
+    chunk_t16_k6: CudaFunction,
+    chunk_t16_k7: CudaFunction,
     cross_chunk_gemm: CudaFunction,
 }
 
@@ -293,6 +299,21 @@ impl GpuLdlqKernels {
             chunk_qtip_k7: module
                 .load_function("laminar_ldlq_chunk_qtip_v2_k7")
                 .context("loading laminar_ldlq_chunk_qtip_v2_k7")?,
+            chunk_t16_k3: module
+                .load_function("laminar_ldlq_chunk_t16_k3")
+                .context("loading laminar_ldlq_chunk_t16_k3")?,
+            chunk_t16_k4: module
+                .load_function("laminar_ldlq_chunk_t16_k4")
+                .context("loading laminar_ldlq_chunk_t16_k4")?,
+            chunk_t16_k5: module
+                .load_function("laminar_ldlq_chunk_t16_k5")
+                .context("loading laminar_ldlq_chunk_t16_k5")?,
+            chunk_t16_k6: module
+                .load_function("laminar_ldlq_chunk_t16_k6")
+                .context("loading laminar_ldlq_chunk_t16_k6")?,
+            chunk_t16_k7: module
+                .load_function("laminar_ldlq_chunk_t16_k7")
+                .context("loading laminar_ldlq_chunk_t16_k7")?,
             cross_chunk_gemm: module
                 .load_function("laminar_ldlq_cross_chunk_gemm_f32")
                 .context("loading laminar_ldlq_cross_chunk_gemm_f32")?,
@@ -304,32 +325,62 @@ impl GpuLdlqKernels {
         fmt: MoeMatrixFormat,
         codebooks: &GpuAbsVqCodebooks<'a>,
     ) -> Result<LdlqChunkKernelSpec<'a>> {
+        let mk = |func: &'a CudaFunction,
+                  codebook: Option<&'a CudaSlice<u8>>,
+                  chunk_bytes: usize,
+                  is_4d: bool,
+                  rows_per_cta: u32,
+                  threads_per_cta: u32| LdlqChunkKernelSpec {
+            func,
+            codebook,
+            chunk_bytes,
+            is_4d,
+            rows_per_cta,
+            threads_per_cta,
+        };
         match fmt {
-            MoeMatrixFormat::AbsVq4d256 => {
-                Ok((&self.chunk_4d256, Some(codebooks.four_d_256), 96, true, 16))
-            }
-            MoeMatrixFormat::AbsVq4096 => Ok((
+            MoeMatrixFormat::AbsVq4d256 => Ok(mk(
+                &self.chunk_4d256,
+                Some(codebooks.four_d_256),
+                96,
+                true,
+                16,
+                128,
+            )),
+            MoeMatrixFormat::AbsVq4096 => Ok(mk(
                 &self.chunk_4096,
                 Some(codebooks.eight_d_4096),
                 80,
                 false,
                 16,
+                128,
             )),
-            MoeMatrixFormat::AbsVq8d256 => Ok((
+            MoeMatrixFormat::AbsVq8d256 => Ok(mk(
                 &self.chunk_8d256,
                 Some(codebooks.eight_d_256),
                 64,
                 false,
                 16,
+                128,
             )),
-            MoeMatrixFormat::AbsVq8d16 => {
-                Ok((&self.chunk_8d16, Some(codebooks.eight_d_16), 48, false, 16))
-            }
-            MoeMatrixFormat::QtipV2K3 => Ok((&self.chunk_qtip_k3, None, 48, false, 2)),
-            MoeMatrixFormat::QtipV2K4 => Ok((&self.chunk_qtip_k4, None, 64, false, 2)),
-            MoeMatrixFormat::QtipV2K5 => Ok((&self.chunk_qtip_k5, None, 80, false, 2)),
-            MoeMatrixFormat::QtipV2K6 => Ok((&self.chunk_qtip_k6, None, 96, false, 2)),
-            MoeMatrixFormat::QtipV2K7 => Ok((&self.chunk_qtip_k7, None, 112, false, 2)),
+            MoeMatrixFormat::AbsVq8d16 => Ok(mk(
+                &self.chunk_8d16,
+                Some(codebooks.eight_d_16),
+                48,
+                false,
+                16,
+                128,
+            )),
+            MoeMatrixFormat::QtipV2K3 => Ok(mk(&self.chunk_qtip_k3, None, 48, false, 2, 128)),
+            MoeMatrixFormat::QtipV2K4 => Ok(mk(&self.chunk_qtip_k4, None, 64, false, 2, 128)),
+            MoeMatrixFormat::QtipV2K5 => Ok(mk(&self.chunk_qtip_k5, None, 80, false, 2, 128)),
+            MoeMatrixFormat::QtipV2K6 => Ok(mk(&self.chunk_qtip_k6, None, 96, false, 2, 128)),
+            MoeMatrixFormat::QtipV2K7 => Ok(mk(&self.chunk_qtip_k7, None, 112, false, 2, 128)),
+            MoeMatrixFormat::T16K3 => Ok(mk(&self.chunk_t16_k3, None, 48, false, 1, 256)),
+            MoeMatrixFormat::T16K4 => Ok(mk(&self.chunk_t16_k4, None, 64, false, 1, 256)),
+            MoeMatrixFormat::T16K5 => Ok(mk(&self.chunk_t16_k5, None, 80, false, 1, 256)),
+            MoeMatrixFormat::T16K6 => Ok(mk(&self.chunk_t16_k6, None, 96, false, 1, 256)),
+            MoeMatrixFormat::T16K7 => Ok(mk(&self.chunk_t16_k7, None, 112, false, 1, 256)),
             other => bail!("GpuLdlqKernels does not handle {other:?}"),
         }
     }
@@ -363,8 +414,14 @@ impl GpuLdlqKernels {
         ensure!(in_dim == factors.dim && in_dim.is_multiple_of(256));
         ensure!(gs2.len() == n_experts);
 
-        let (chunk_fn, cb_gpu_opt, chunk_bytes, is_4d, rows_per_cta) =
-            self.select_chunk_kernel(fmt, codebooks)?;
+        let LdlqChunkKernelSpec {
+            func: chunk_fn,
+            codebook: cb_gpu_opt,
+            chunk_bytes,
+            is_4d,
+            rows_per_cta,
+            threads_per_cta,
+        } = self.select_chunk_kernel(fmt, codebooks)?;
 
         let ce = active_list.map_or(n_experts, <[usize]>::len);
         let n_chunks = in_dim / 256;
@@ -494,7 +551,7 @@ impl GpuLdlqKernels {
             // Step 2: Right-to-left Full-Dim chunk LDLQ + cross-chunk SGEMM error feedback
             let chunk_cfg = LaunchConfig {
                 grid_dim: ((rows as u32).div_ceil(rows_per_cta), 1, 1),
-                block_dim: (128, 1, 1),
+                block_dim: (threads_per_cta, 1, 1),
                 shared_mem_bytes: 0,
             };
             for ch in (0..n_chunks).rev() {
@@ -612,8 +669,14 @@ impl GpuLdlqKernels {
         ensure!(in_dim == layer_factors.w2_pooled.dim && in_dim.is_multiple_of(256));
         ensure!(gs2.len() == n_experts);
 
-        let (chunk_fn, cb_gpu_opt, chunk_bytes, is_4d, rows_per_cta) =
-            self.select_chunk_kernel(fmt, codebooks)?;
+        let LdlqChunkKernelSpec {
+            func: chunk_fn,
+            codebook: cb_gpu_opt,
+            chunk_bytes,
+            is_4d,
+            rows_per_cta,
+            threads_per_cta,
+        } = self.select_chunk_kernel(fmt, codebooks)?;
 
         let ce = active_list.map_or(n_experts, <[usize]>::len);
         let n_chunks = in_dim / 256;
@@ -711,7 +774,7 @@ impl GpuLdlqKernels {
             });
             let chunk_cfg = LaunchConfig {
                 grid_dim: ((rows as u32).div_ceil(rows_per_cta), 1, 1),
-                block_dim: (128, 1, 1),
+                block_dim: (threads_per_cta, 1, 1),
                 shared_mem_bytes: 0,
             };
             for ch in 0..n_chunks {
@@ -898,6 +961,11 @@ mod tests {
                 MoeMatrixFormat::QtipV2K5 => crate::qtip::dequant_qtip_v2_row(c_row, &s_f16, 5, 8),
                 MoeMatrixFormat::QtipV2K6 => crate::qtip::dequant_qtip_v2_row(c_row, &s_f16, 6, 8),
                 MoeMatrixFormat::QtipV2K7 => crate::qtip::dequant_qtip_v2_row(c_row, &s_f16, 7, 8),
+                MoeMatrixFormat::T16K3 => crate::t16::dequant_t16_row(c_row, &s_f16, 3, 8),
+                MoeMatrixFormat::T16K4 => crate::t16::dequant_t16_row(c_row, &s_f16, 4, 8),
+                MoeMatrixFormat::T16K5 => crate::t16::dequant_t16_row(c_row, &s_f16, 5, 8),
+                MoeMatrixFormat::T16K6 => crate::t16::dequant_t16_row(c_row, &s_f16, 6, 8),
+                MoeMatrixFormat::T16K7 => crate::t16::dequant_t16_row(c_row, &s_f16, 7, 8),
                 _ => unreachable!(),
             };
             out[r * dim..(r + 1) * dim].copy_from_slice(&row_vec);
@@ -993,8 +1061,14 @@ mod tests {
             MoeMatrixFormat::QtipV2K5,
             MoeMatrixFormat::QtipV2K6,
             MoeMatrixFormat::QtipV2K7,
+            MoeMatrixFormat::T16K3,
+            MoeMatrixFormat::T16K4,
+            MoeMatrixFormat::T16K5,
+            MoeMatrixFormat::T16K6,
+            MoeMatrixFormat::T16K7,
         ] {
             // 1. Full-Dim W1/W3 parity
+            let t_host_full = std::time::Instant::now();
             let (host_codes, host_scales) = quantize_nvfp4_slab_full_ldlq(
                 fmt,
                 &nvfp4_q,
@@ -1008,6 +1082,8 @@ mod tests {
                 Some(&active_list),
             )
             .expect("cpu full ldlq");
+            let host_full_ms = t_host_full.elapsed().as_secs_f64() * 1e3;
+            let t_dev_full = std::time::Instant::now();
             let (dev_codes, dev_scales) = quant
                 .quantize_nvfp4_slab_hybrid_ldlq(
                     fmt,
@@ -1023,6 +1099,7 @@ mod tests {
                     Some(&active_list),
                 )
                 .expect("gpu full ldlq");
+            let dev_full_ms = t_dev_full.elapsed().as_secs_f64() * 1e3;
             assert_eq!(host_codes.len(), dev_codes.len());
             assert_eq!(host_scales.len(), dev_scales.len());
 
@@ -1033,7 +1110,7 @@ mod tests {
             let dev_sqnr =
                 h_weighted_sqnr_db(&orig_active, &dev_recon, &h_w13_damped, total_rows, in_dim);
             eprintln!(
-                "[gpu-ldlq-parity] Full-Dim {fmt:?}: host={host_sqnr:.3} dB, dev={dev_sqnr:.3} dB"
+                "[gpu-ldlq-parity] Full-Dim {fmt:?}: host={host_sqnr:.3} dB ({host_full_ms:.2} ms), dev={dev_sqnr:.3} dB ({dev_full_ms:.2} ms)"
             );
             assert!(
                 dev_sqnr >= host_sqnr - 0.25 && (dev_sqnr - host_sqnr).abs() < 0.50,
@@ -1041,6 +1118,7 @@ mod tests {
             );
 
             // 2. Block-256 W2 parity (mixed pooled expert 0 + dedicated expert 2 straddling 16-row CTA!)
+            let t_host_w2 = std::time::Instant::now();
             let (w2_host_codes, w2_host_scales) = quantize_nvfp4_slab_block256_ldlq(
                 fmt,
                 &nvfp4_q,
@@ -1054,6 +1132,8 @@ mod tests {
                 Some(&active_list),
             )
             .expect("cpu block256 ldlq");
+            let host_w2_ms = t_host_w2.elapsed().as_secs_f64() * 1e3;
+            let t_dev_w2 = std::time::Instant::now();
             let (w2_dev_codes, w2_dev_scales) = quant
                 .quantize_nvfp4_slab_hybrid_ldlq(
                     fmt,
@@ -1069,6 +1149,7 @@ mod tests {
                     Some(&active_list),
                 )
                 .expect("gpu block256 ldlq");
+            let dev_w2_ms = t_dev_w2.elapsed().as_secs_f64() * 1e3;
             assert_eq!(w2_host_codes.len(), w2_dev_codes.len());
             assert_eq!(w2_host_scales.len(), w2_dev_scales.len());
             let w2_host_recon =
@@ -1107,7 +1188,7 @@ mod tests {
             let w2_host_sqnr = eval_w2_h_sqnr(&w2_host_recon);
             let w2_dev_sqnr = eval_w2_h_sqnr(&w2_dev_recon);
             eprintln!(
-                "[gpu-ldlq-parity] Block-256 W2 {fmt:?}: host={w2_host_sqnr:.3} dB, dev={w2_dev_sqnr:.3} dB"
+                "[gpu-ldlq-parity] Block-256 W2 {fmt:?}: host={w2_host_sqnr:.3} dB ({host_w2_ms:.2} ms), dev={w2_dev_sqnr:.3} dB ({dev_w2_ms:.2} ms)"
             );
             assert!(
                 w2_dev_sqnr >= w2_host_sqnr - 0.25 && (w2_dev_sqnr - w2_host_sqnr).abs() < 0.50,
@@ -1133,6 +1214,7 @@ mod tests {
             MoeMatrixFormat::AbsVq4d256,
             MoeMatrixFormat::AbsVq8d256,
             MoeMatrixFormat::QtipV2K4,
+            MoeMatrixFormat::T16K4,
         ] {
             let (host_c, host_s) = quantize_nvfp4_slab_full_ldlq(
                 fmt,

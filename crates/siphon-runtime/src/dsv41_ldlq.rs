@@ -1921,6 +1921,58 @@ fn dequant_expert_weight_row(w: &Dsv41ExpertWeight, expert_idx: usize, r: usize,
             );
             out.copy_from_slice(&deq);
         }
+        Dsv41ExpertWeight::T16K3 {
+            codes,
+            scales,
+            group_shift,
+            ..
+        }
+        | Dsv41ExpertWeight::T16K4 {
+            codes,
+            scales,
+            group_shift,
+            ..
+        }
+        | Dsv41ExpertWeight::T16K5 {
+            codes,
+            scales,
+            group_shift,
+            ..
+        }
+        | Dsv41ExpertWeight::T16K6 {
+            codes,
+            scales,
+            group_shift,
+            ..
+        }
+        | Dsv41ExpertWeight::T16K7 {
+            codes,
+            scales,
+            group_shift,
+            ..
+        } => {
+            let k_bits = match w {
+                Dsv41ExpertWeight::T16K3 { .. } => 3u32,
+                Dsv41ExpertWeight::T16K4 { .. } => 4u32,
+                Dsv41ExpertWeight::T16K5 { .. } => 5u32,
+                Dsv41ExpertWeight::T16K6 { .. } => 6u32,
+                Dsv41ExpertWeight::T16K7 { .. } => 7u32,
+                _ => unreachable!(),
+            };
+            let q_stride = (in_dim / 256) * crate::t16::t16_chunk_bytes(k_bits);
+            let s_stride = in_dim >> *group_shift;
+            let s_f16: Vec<f16> = scales[gr * s_stride..(gr + 1) * s_stride]
+                .iter()
+                .map(|&b| f16::from_bits(b))
+                .collect();
+            let deq = crate::t16::dequant_t16_row(
+                &codes[gr * q_stride..(gr + 1) * q_stride],
+                &s_f16,
+                k_bits,
+                *group_shift,
+            );
+            out.copy_from_slice(&deq);
+        }
     }
 }
 
@@ -3038,8 +3090,23 @@ fn encode_chunk_ldlq_dispatch(
         MoeMatrixFormat::QtipV2K7 => {
             crate::qtip::encode_chunk_ldlq_qtip_v2(7, w_tilde, l_256, out_chunk, q_rot_out)
         }
+        MoeMatrixFormat::T16K3 => {
+            crate::t16::encode_chunk_ldlq_t16(3, w_tilde, l_256, out_chunk, q_rot_out)
+        }
+        MoeMatrixFormat::T16K4 => {
+            crate::t16::encode_chunk_ldlq_t16(4, w_tilde, l_256, out_chunk, q_rot_out)
+        }
+        MoeMatrixFormat::T16K5 => {
+            crate::t16::encode_chunk_ldlq_t16(5, w_tilde, l_256, out_chunk, q_rot_out)
+        }
+        MoeMatrixFormat::T16K6 => {
+            crate::t16::encode_chunk_ldlq_t16(6, w_tilde, l_256, out_chunk, q_rot_out)
+        }
+        MoeMatrixFormat::T16K7 => {
+            crate::t16::encode_chunk_ldlq_t16(7, w_tilde, l_256, out_chunk, q_rot_out)
+        }
         MoeMatrixFormat::Nvfp4 | MoeMatrixFormat::Mxfp4 => {
-            unreachable!("encode_chunk_ldlq_dispatch requires an AbsVQ or QTIP format")
+            unreachable!("encode_chunk_ldlq_dispatch requires an AbsVQ, QTIP, or T16 format")
         }
     }
 }
@@ -3167,7 +3234,12 @@ pub fn quantize_f32_rows_full_ldlq(
         | MoeMatrixFormat::QtipV2K4
         | MoeMatrixFormat::QtipV2K5
         | MoeMatrixFormat::QtipV2K6
-        | MoeMatrixFormat::QtipV2K7 => {}
+        | MoeMatrixFormat::QtipV2K7
+        | MoeMatrixFormat::T16K3
+        | MoeMatrixFormat::T16K4
+        | MoeMatrixFormat::T16K5
+        | MoeMatrixFormat::T16K6
+        | MoeMatrixFormat::T16K7 => {}
         _ => unreachable!(),
     }
 
@@ -3328,7 +3400,12 @@ pub fn quantize_f32_rows_block256_ldlq(
         | MoeMatrixFormat::QtipV2K4
         | MoeMatrixFormat::QtipV2K5
         | MoeMatrixFormat::QtipV2K6
-        | MoeMatrixFormat::QtipV2K7 => {}
+        | MoeMatrixFormat::QtipV2K7
+        | MoeMatrixFormat::T16K3
+        | MoeMatrixFormat::T16K4
+        | MoeMatrixFormat::T16K5
+        | MoeMatrixFormat::T16K6
+        | MoeMatrixFormat::T16K7 => {}
         _ => unreachable!(),
     }
 
@@ -3438,7 +3515,12 @@ pub fn quantize_nvfp4_slab_full_ldlq(
         | MoeMatrixFormat::QtipV2K4
         | MoeMatrixFormat::QtipV2K5
         | MoeMatrixFormat::QtipV2K6
-        | MoeMatrixFormat::QtipV2K7 => {}
+        | MoeMatrixFormat::QtipV2K7
+        | MoeMatrixFormat::T16K3
+        | MoeMatrixFormat::T16K4
+        | MoeMatrixFormat::T16K5
+        | MoeMatrixFormat::T16K6
+        | MoeMatrixFormat::T16K7 => {}
         _ => unreachable!(),
     }
 
@@ -3571,6 +3653,7 @@ pub fn quantize_nvfp4_slab_full_ldlq(
 /// optionally compacting to `active_list`.
 #[expect(
     clippy::too_many_arguments,
+    clippy::too_many_lines,
     reason = "quantizes contiguous NVFP4 W2 slab with per-expert Block-256 Cholesky factors and optional active-expert compaction"
 )]
 pub fn quantize_nvfp4_slab_block256_ldlq(
@@ -3622,7 +3705,12 @@ pub fn quantize_nvfp4_slab_block256_ldlq(
         | MoeMatrixFormat::QtipV2K4
         | MoeMatrixFormat::QtipV2K5
         | MoeMatrixFormat::QtipV2K6
-        | MoeMatrixFormat::QtipV2K7 => {}
+        | MoeMatrixFormat::QtipV2K7
+        | MoeMatrixFormat::T16K3
+        | MoeMatrixFormat::T16K4
+        | MoeMatrixFormat::T16K5
+        | MoeMatrixFormat::T16K6
+        | MoeMatrixFormat::T16K7 => {}
         _ => unreachable!(),
     }
 
@@ -3860,6 +3948,11 @@ mod tests {
                 MoeMatrixFormat::QtipV2K5 => crate::qtip::dequant_qtip_v2_row(c_row, s_row, 5, 8),
                 MoeMatrixFormat::QtipV2K6 => crate::qtip::dequant_qtip_v2_row(c_row, s_row, 6, 8),
                 MoeMatrixFormat::QtipV2K7 => crate::qtip::dequant_qtip_v2_row(c_row, s_row, 7, 8),
+                MoeMatrixFormat::T16K3 => crate::t16::dequant_t16_row(c_row, s_row, 3, 8),
+                MoeMatrixFormat::T16K4 => crate::t16::dequant_t16_row(c_row, s_row, 4, 8),
+                MoeMatrixFormat::T16K5 => crate::t16::dequant_t16_row(c_row, s_row, 5, 8),
+                MoeMatrixFormat::T16K6 => crate::t16::dequant_t16_row(c_row, s_row, 6, 8),
+                MoeMatrixFormat::T16K7 => crate::t16::dequant_t16_row(c_row, s_row, 7, 8),
                 _ => unreachable!(),
             };
             out[r * in_dim..(r + 1) * in_dim].copy_from_slice(&deq);
@@ -3948,6 +4041,22 @@ mod tests {
                     );
                 }
             }
+            MoeMatrixFormat::T16K3
+            | MoeMatrixFormat::T16K4
+            | MoeMatrixFormat::T16K5
+            | MoeMatrixFormat::T16K6
+            | MoeMatrixFormat::T16K7 => {
+                let k_bits = fmt.t16_k_bits().expect("t16 k_bits");
+                for r in 0..n_rows {
+                    crate::t16::encode_row_t16(
+                        k_bits,
+                        &weights[r * in_dim..(r + 1) * in_dim],
+                        8,
+                        &mut codes[r * row_b..(r + 1) * row_b],
+                        &mut scales[r * n_chunks..(r + 1) * n_chunks],
+                    );
+                }
+            }
             _ => unreachable!(),
         }
         let s_bytes: Vec<u8> = scales.iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -4018,6 +4127,11 @@ mod tests {
             MoeMatrixFormat::QtipV2K5,
             MoeMatrixFormat::QtipV2K6,
             MoeMatrixFormat::QtipV2K7,
+            MoeMatrixFormat::T16K3,
+            MoeMatrixFormat::T16K4,
+            MoeMatrixFormat::T16K5,
+            MoeMatrixFormat::T16K6,
+            MoeMatrixFormat::T16K7,
         ] {
             let (base_c, base_s) = encode_unweighted_slab(fmt, &weights, n_rows, in_dim);
             let (full_c, full_s) =
@@ -4131,6 +4245,11 @@ mod tests {
             MoeMatrixFormat::QtipV2K5,
             MoeMatrixFormat::QtipV2K6,
             MoeMatrixFormat::QtipV2K7,
+            MoeMatrixFormat::T16K3,
+            MoeMatrixFormat::T16K4,
+            MoeMatrixFormat::T16K5,
+            MoeMatrixFormat::T16K6,
+            MoeMatrixFormat::T16K7,
         ] {
             let (base_c, base_s) = encode_unweighted_slab(fmt, &weights, n_rows, in_dim);
             let (full_c, full_s) =
@@ -4173,6 +4292,16 @@ mod tests {
                 assert!(
                     gain_blk >= 1.5,
                     "{fmt:?}: expected Block-256 LDLQ gain >= +1.5 dB on held-out activations, got {gain_blk:+.2} dB"
+                );
+            } else if fmt.is_t16() {
+                // T16 uses 1,024-state diagonal L_diag^2 intra-chunk Viterbi + exact cross-chunk L_off LDLQ.
+                assert!(
+                    gain_full >= 1.5,
+                    "{fmt:?}: expected Full-Dim T16 LDLQ gain >= +1.5 dB, got {gain_full:+.2} dB"
+                );
+                assert!(
+                    gain_blk >= 0.4,
+                    "{fmt:?}: expected Block-256 T16 LDLQ gain >= +0.4 dB, got {gain_blk:+.2} dB"
                 );
             } else {
                 assert!(

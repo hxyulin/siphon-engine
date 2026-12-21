@@ -403,6 +403,22 @@ impl AutoAbsVqQuantizer {
                     group_shift,
                 ))
             }
+            MoeMatrixFormat::T16K3
+            | MoeMatrixFormat::T16K4
+            | MoeMatrixFormat::T16K5
+            | MoeMatrixFormat::T16K6
+            | MoeMatrixFormat::T16K7 => {
+                let k_bits = fmt.t16_k_bits().expect("t16 k_bits");
+                Ok(crate::t16::quantize_nvfp4_slab_to_t16(
+                    k_bits,
+                    nvfp4_q,
+                    nvfp4_s,
+                    gs2,
+                    n_rows,
+                    in_dim,
+                    group_shift,
+                ))
+            }
             other => bail!("AutoAbsVqQuantizer does not handle {other:?}"),
         }
     }
@@ -440,6 +456,11 @@ impl AutoAbsVqQuantizer {
                     | MoeMatrixFormat::QtipV2K5
                     | MoeMatrixFormat::QtipV2K6
                     | MoeMatrixFormat::QtipV2K7
+                    | MoeMatrixFormat::T16K3
+                    | MoeMatrixFormat::T16K4
+                    | MoeMatrixFormat::T16K5
+                    | MoeMatrixFormat::T16K6
+                    | MoeMatrixFormat::T16K7
             )
         {
             return gpu.quantize_slab_hybrid_ldlq(
@@ -579,6 +600,31 @@ pub enum Dsv41PackRecipe {
     /// `w2 = QtipV2K7` (`3.5625 bpw`).
     #[serde(rename = "qtip-225gib-asym")]
     Qtip225GibAsym,
+    /// Uniform `T16` Lookup-Free INT8 Trellis `K=3` (`1.5625 bpw` MoE = `~98.9 GiB` + `16.2 GiB`
+    /// untouched dense = `~115.1 GiB`): all layers `w1/w3/w2 = T16K3` (`S=10`, `0 B` LUT, `__dp4a`).
+    #[serde(rename = "t16-1.56bpw")]
+    T16156Bpw,
+    /// Uniform `T16` Lookup-Free INT8 Trellis `K=4` (`2.0625 bpw` MoE = `~130.5 GiB` + `16.2 GiB`
+    /// untouched dense = `~146.7 GiB`): all layers `w1/w3/w2 = T16K4` (`S=10`, `0 B` LUT, `__dp4a`).
+    #[serde(rename = "t16-2.06bpw")]
+    T16206Bpw,
+    /// Uniform `T16` Lookup-Free INT8 Trellis `K=5` (`2.5625 bpw` MoE = `~162.2 GiB` + `16.2 GiB`
+    /// untouched dense = `~178.4 GiB`): all layers `w1/w3/w2 = T16K5` (`S=10`, `0 B` LUT, `__dp4a`).
+    #[serde(rename = "t16-2.56bpw")]
+    T16256Bpw,
+    /// Uniform `T16` Lookup-Free INT8 Trellis `K=6` (`3.0625 bpw` MoE = `~193.8 GiB` + `16.2 GiB`
+    /// untouched dense = `~210.0 GiB`): all layers `w1/w3/w2 = T16K6` (`S=10`, `0 B` LUT, `__dp4a`).
+    #[serde(rename = "t16-3.06bpw")]
+    T16306Bpw,
+    /// Uniform `T16` Lookup-Free INT8 Trellis `K=7` (`3.5625 bpw` MoE = `~225.4 GiB` + `16.2 GiB`
+    /// untouched dense = `~241.6 GiB`): all layers `w1/w3/w2 = T16K7` (`S=10`, `0 B` LUT, `__dp4a`).
+    #[serde(rename = "t16-3.56bpw")]
+    T16356Bpw,
+    /// Near-lossless asymmetric `< 225 GiB` `T16` recipe (`3.2292 bpw` avg MoE = `204.3 GiB` +
+    /// `16.2 GiB` untouched dense = `~220.5 GiB`): `w1/w3 = T16K6` (`3.0625 bpw`) +
+    /// `w2 = T16K7` (`3.5625 bpw`).
+    #[serde(rename = "t16-225gib-asym")]
+    T16225GibAsym,
     /// Lossless contiguous-slab repack keeping ModelOpt NVFP4 intact.
     #[serde(rename = "nvfp4")]
     Nvfp4,
@@ -606,6 +652,12 @@ impl Dsv41PackRecipe {
             "qtip-3.06bpw" | "qtip-k6" | "qtip_v2_k6" | "qtipv2k6" => Ok(Self::Qtip306Bpw),
             "qtip-3.56bpw" | "qtip-k7" | "qtip_v2_k7" | "qtipv2k7" => Ok(Self::Qtip356Bpw),
             "qtip-225gib-asym" => Ok(Self::Qtip225GibAsym),
+            "t16-1.56bpw" | "t16-k3" | "t16_k3" | "t16k3" => Ok(Self::T16156Bpw),
+            "t16-2.06bpw" | "t16-k4" | "t16_k4" | "t16k4" => Ok(Self::T16206Bpw),
+            "t16-2.56bpw" | "t16-k5" | "t16_k5" | "t16k5" => Ok(Self::T16256Bpw),
+            "t16-3.06bpw" | "t16-k6" | "t16_k6" | "t16k6" => Ok(Self::T16306Bpw),
+            "t16-3.56bpw" | "t16-k7" | "t16_k7" | "t16k7" => Ok(Self::T16356Bpw),
+            "t16-225gib-asym" => Ok(Self::T16225GibAsym),
             "nvfp4" => Ok(Self::Nvfp4),
             other => bail!(
                 "unknown DeepSeek-V4.1 pack recipe `{other}`; expected one of: \
@@ -613,7 +665,8 @@ impl Dsv41PackRecipe {
                  spark-2x-backheavy, spark-2x-heavy-2.6bpw, spark-2x-dense-nvfp4, \
                  spark-2x-2.4bpw-asym, spark-1x-2bpw, spark-1x-extreme, \
                  qtip-3.56bpw, qtip-3.06bpw, qtip-2.56bpw, qtip-2.06bpw, qtip-1.56bpw, \
-                 qtip-225gib-asym, qtip-168gib-asym, qtip-138gib-asym, qtip-120gib-asym, nvfp4"
+                 qtip-225gib-asym, qtip-168gib-asym, qtip-138gib-asym, qtip-120gib-asym, \
+                 t16-k3, t16-k4, t16-k5, t16-k6, t16-k7, t16-225gib-asym, nvfp4"
             ),
         }
     }
@@ -640,6 +693,12 @@ impl Dsv41PackRecipe {
             Self::Qtip306Bpw => "qtip-3.06bpw",
             Self::Qtip356Bpw => "qtip-3.56bpw",
             Self::Qtip225GibAsym => "qtip-225gib-asym",
+            Self::T16156Bpw => "t16-1.56bpw",
+            Self::T16206Bpw => "t16-2.06bpw",
+            Self::T16256Bpw => "t16-2.56bpw",
+            Self::T16306Bpw => "t16-3.06bpw",
+            Self::T16356Bpw => "t16-3.56bpw",
+            Self::T16225GibAsym => "t16-225gib-asym",
             Self::Nvfp4 => "nvfp4",
         }
     }
@@ -678,7 +737,13 @@ impl Dsv41PackRecipe {
             | Self::Qtip120GibAsym
             | Self::Qtip306Bpw
             | Self::Qtip356Bpw
-            | Self::Qtip225GibAsym => 8,
+            | Self::Qtip225GibAsym
+            | Self::T16156Bpw
+            | Self::T16206Bpw
+            | Self::T16256Bpw
+            | Self::T16306Bpw
+            | Self::T16356Bpw
+            | Self::T16225GibAsym => 8,
             Self::Nvfp4 => 4,
         }
     }
@@ -799,6 +864,36 @@ impl Dsv41PackRecipe {
                 MoeMatrixFormat::QtipV2K6,
                 MoeMatrixFormat::QtipV2K6,
                 MoeMatrixFormat::QtipV2K7,
+            ),
+            Self::T16156Bpw => (
+                MoeMatrixFormat::T16K3,
+                MoeMatrixFormat::T16K3,
+                MoeMatrixFormat::T16K3,
+            ),
+            Self::T16206Bpw => (
+                MoeMatrixFormat::T16K4,
+                MoeMatrixFormat::T16K4,
+                MoeMatrixFormat::T16K4,
+            ),
+            Self::T16256Bpw => (
+                MoeMatrixFormat::T16K5,
+                MoeMatrixFormat::T16K5,
+                MoeMatrixFormat::T16K5,
+            ),
+            Self::T16306Bpw => (
+                MoeMatrixFormat::T16K6,
+                MoeMatrixFormat::T16K6,
+                MoeMatrixFormat::T16K6,
+            ),
+            Self::T16356Bpw => (
+                MoeMatrixFormat::T16K7,
+                MoeMatrixFormat::T16K7,
+                MoeMatrixFormat::T16K7,
+            ),
+            Self::T16225GibAsym => (
+                MoeMatrixFormat::T16K6,
+                MoeMatrixFormat::T16K6,
+                MoeMatrixFormat::T16K7,
             ),
             Self::Nvfp4 => (
                 MoeMatrixFormat::Nvfp4,
@@ -1981,6 +2076,11 @@ fn pack_dsv41_delta(
                 | MoeMatrixFormat::QtipV2K5
                 | MoeMatrixFormat::QtipV2K6
                 | MoeMatrixFormat::QtipV2K7
+                | MoeMatrixFormat::T16K3
+                | MoeMatrixFormat::T16K4
+                | MoeMatrixFormat::T16K5
+                | MoeMatrixFormat::T16K6
+                | MoeMatrixFormat::T16K7
         )
     });
     let mut cal_streamer = if opts.ldlq.enabled && needs_absvq {
@@ -2273,7 +2373,12 @@ fn pack_layer_expert_proj(
         | MoeMatrixFormat::QtipV2K4
         | MoeMatrixFormat::QtipV2K5
         | MoeMatrixFormat::QtipV2K6
-        | MoeMatrixFormat::QtipV2K7 => {
+        | MoeMatrixFormat::QtipV2K7
+        | MoeMatrixFormat::T16K3
+        | MoeMatrixFormat::T16K4
+        | MoeMatrixFormat::T16K5
+        | MoeMatrixFormat::T16K6
+        | MoeMatrixFormat::T16K7 => {
             ensure!(
                 in_dim.is_multiple_of(256),
                 "layer {layer_id} `{proj}` in_dim ({in_dim}) must be a multiple of 256 for {target_fmt:?}"
@@ -2358,6 +2463,7 @@ fn pack_layer_expert_proj(
                 #[cfg(any(target_os = "linux", target_os = "windows"))]
                 if let Some(gpu) = gpu_packer
                     && !target_fmt.is_qtip_v2()
+                    && !target_fmt.is_t16()
                 {
                     gpu.quantize_slab(
                         target_fmt,
@@ -2419,6 +2525,22 @@ fn pack_layer_expert_proj(
                                 group_shift,
                             )
                         }
+                        MoeMatrixFormat::T16K3
+                        | MoeMatrixFormat::T16K4
+                        | MoeMatrixFormat::T16K5
+                        | MoeMatrixFormat::T16K6
+                        | MoeMatrixFormat::T16K7 => {
+                            let k_bits = target_fmt.t16_k_bits().expect("t16 k_bits");
+                            crate::t16::quantize_nvfp4_slab_to_t16(
+                                k_bits,
+                                &nvfp4_q,
+                                &nvfp4_s,
+                                &gs2,
+                                n_rows,
+                                in_dim,
+                                group_shift,
+                            )
+                        }
                         _ => unreachable!(),
                     }
                 }
@@ -2463,6 +2585,22 @@ fn pack_layer_expert_proj(
                     | MoeMatrixFormat::QtipV2K7 => {
                         let k_bits = target_fmt.qtip_v2_k_bits().expect("qtip k_bits");
                         crate::qtip::quantize_nvfp4_slab_to_qtip_v2(
+                            k_bits,
+                            &nvfp4_q,
+                            &nvfp4_s,
+                            &gs2,
+                            n_rows,
+                            in_dim,
+                            group_shift,
+                        )
+                    }
+                    MoeMatrixFormat::T16K3
+                    | MoeMatrixFormat::T16K4
+                    | MoeMatrixFormat::T16K5
+                    | MoeMatrixFormat::T16K6
+                    | MoeMatrixFormat::T16K7 => {
+                        let k_bits = target_fmt.t16_k_bits().expect("t16 k_bits");
+                        crate::t16::quantize_nvfp4_slab_to_t16(
                             k_bits,
                             &nvfp4_q,
                             &nvfp4_s,

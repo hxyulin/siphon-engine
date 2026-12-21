@@ -791,6 +791,31 @@ pub(super) enum GpuExpertWeight {
         scales: CudaSlice<u16>,
         group_shift: u32,
     },
+    T16K3 {
+        codes: CudaSlice<u8>,
+        scales: CudaSlice<u16>,
+        group_shift: u32,
+    },
+    T16K4 {
+        codes: CudaSlice<u8>,
+        scales: CudaSlice<u16>,
+        group_shift: u32,
+    },
+    T16K5 {
+        codes: CudaSlice<u8>,
+        scales: CudaSlice<u16>,
+        group_shift: u32,
+    },
+    T16K6 {
+        codes: CudaSlice<u8>,
+        scales: CudaSlice<u16>,
+        group_shift: u32,
+    },
+    T16K7 {
+        codes: CudaSlice<u8>,
+        scales: CudaSlice<u16>,
+        group_shift: u32,
+    },
 }
 
 impl GpuExpertWeight {
@@ -907,6 +932,56 @@ impl GpuExpertWeight {
                 scales: stream.clone_htod(scales)?,
                 group_shift: *group_shift,
             }),
+            Dsv41ExpertWeight::T16K3 {
+                codes,
+                scales,
+                group_shift,
+                ..
+            } => Ok(Self::T16K3 {
+                codes: stream.clone_htod(codes)?,
+                scales: stream.clone_htod(scales)?,
+                group_shift: *group_shift,
+            }),
+            Dsv41ExpertWeight::T16K4 {
+                codes,
+                scales,
+                group_shift,
+                ..
+            } => Ok(Self::T16K4 {
+                codes: stream.clone_htod(codes)?,
+                scales: stream.clone_htod(scales)?,
+                group_shift: *group_shift,
+            }),
+            Dsv41ExpertWeight::T16K5 {
+                codes,
+                scales,
+                group_shift,
+                ..
+            } => Ok(Self::T16K5 {
+                codes: stream.clone_htod(codes)?,
+                scales: stream.clone_htod(scales)?,
+                group_shift: *group_shift,
+            }),
+            Dsv41ExpertWeight::T16K6 {
+                codes,
+                scales,
+                group_shift,
+                ..
+            } => Ok(Self::T16K6 {
+                codes: stream.clone_htod(codes)?,
+                scales: stream.clone_htod(scales)?,
+                group_shift: *group_shift,
+            }),
+            Dsv41ExpertWeight::T16K7 {
+                codes,
+                scales,
+                group_shift,
+                ..
+            } => Ok(Self::T16K7 {
+                codes: stream.clone_htod(codes)?,
+                scales: stream.clone_htod(scales)?,
+                group_shift: *group_shift,
+            }),
         }
     }
 
@@ -925,7 +1000,12 @@ impl GpuExpertWeight {
             | Self::QtipV2K4 { codes, scales, .. }
             | Self::QtipV2K5 { codes, scales, .. }
             | Self::QtipV2K6 { codes, scales, .. }
-            | Self::QtipV2K7 { codes, scales, .. } => {
+            | Self::QtipV2K7 { codes, scales, .. }
+            | Self::T16K3 { codes, scales, .. }
+            | Self::T16K4 { codes, scales, .. }
+            | Self::T16K5 { codes, scales, .. }
+            | Self::T16K6 { codes, scales, .. }
+            | Self::T16K7 { codes, scales, .. } => {
                 (codes.len() + scales.len() * size_of::<u16>()) as u64
             }
         }

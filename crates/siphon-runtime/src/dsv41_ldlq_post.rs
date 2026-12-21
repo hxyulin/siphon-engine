@@ -141,20 +141,24 @@ pub fn decode_chunk_unit_rot(
             }
             Ok(())
         }
-        MoeMatrixFormat::QtipV2K3
-        | MoeMatrixFormat::QtipV2K4
-        | MoeMatrixFormat::QtipV2K5
-        | MoeMatrixFormat::QtipV2K6
-        | MoeMatrixFormat::QtipV2K7 => {
-            let k_bits = match fmt {
-                MoeMatrixFormat::QtipV2K3 => 3u32,
-                MoeMatrixFormat::QtipV2K4 => 4u32,
-                MoeMatrixFormat::QtipV2K5 => 5u32,
-                MoeMatrixFormat::QtipV2K6 => 6u32,
-                MoeMatrixFormat::QtipV2K7 => 7u32,
-                _ => unreachable!(),
-            };
-            dequant_qtip_v2_chunk_rot(chunk_bytes, &[f16::ONE], k_bits, 8, out);
+        f if f.is_qtip_v2() => {
+            dequant_qtip_v2_chunk_rot(
+                chunk_bytes,
+                &[f16::ONE],
+                f.qtip_v2_k_bits().unwrap_or(4),
+                8,
+                out,
+            );
+            Ok(())
+        }
+        f if f.is_t16() => {
+            crate::t16::dequant_t16_chunk_rot(
+                chunk_bytes,
+                &[f16::ONE],
+                f.t16_k_bits().unwrap_or(4),
+                8,
+                out,
+            );
             Ok(())
         }
         other => bail!("decode_chunk_unit_rot does not support {other:?}"),
@@ -1044,6 +1048,11 @@ mod tests {
             MoeMatrixFormat::QtipV2K5,
             MoeMatrixFormat::QtipV2K6,
             MoeMatrixFormat::QtipV2K7,
+            MoeMatrixFormat::T16K3,
+            MoeMatrixFormat::T16K4,
+            MoeMatrixFormat::T16K5,
+            MoeMatrixFormat::T16K6,
+            MoeMatrixFormat::T16K7,
         ] {
             let (codes, scales_bytes) =
                 quantize_f32_rows_full_ldlq(fmt, &w, 1, dim, 8, &factors).unwrap();
@@ -1077,6 +1086,11 @@ mod tests {
                 MoeMatrixFormat::QtipV2K5 => dequant_qtip_v2_row(&codes, &scales, 5, 8),
                 MoeMatrixFormat::QtipV2K6 => dequant_qtip_v2_row(&codes, &scales, 6, 8),
                 MoeMatrixFormat::QtipV2K7 => dequant_qtip_v2_row(&codes, &scales, 7, 8),
+                MoeMatrixFormat::T16K3 => crate::t16::dequant_t16_row(&codes, &scales, 3, 8),
+                MoeMatrixFormat::T16K4 => crate::t16::dequant_t16_row(&codes, &scales, 4, 8),
+                MoeMatrixFormat::T16K5 => crate::t16::dequant_t16_row(&codes, &scales, 5, 8),
+                MoeMatrixFormat::T16K6 => crate::t16::dequant_t16_row(&codes, &scales, 6, 8),
+                MoeMatrixFormat::T16K7 => crate::t16::dequant_t16_row(&codes, &scales, 7, 8),
                 _ => unreachable!(),
             };
 
@@ -1130,6 +1144,7 @@ mod tests {
             MoeMatrixFormat::AbsVq4096,
             MoeMatrixFormat::AbsVq8d256,
             MoeMatrixFormat::QtipV2K4,
+            MoeMatrixFormat::T16K4,
         ] {
             let (codes, mut scales) =
                 quantize_f32_rows_full_ldlq(fmt, &w, n_rows, dim, 8, &factors).unwrap();

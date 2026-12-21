@@ -60,6 +60,7 @@ pub mod nvfp4_host;
 pub mod nvme_sparse_kv;
 pub mod prompt_lookup;
 pub mod qtip;
+pub mod t16;
 pub mod weight_loader;
 
 #[cfg(target_os = "macos")]
