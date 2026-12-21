@@ -471,6 +471,7 @@ fn run_multi_recipe_layer_cpu(
 
 #[expect(
     clippy::too_many_arguments,
+    clippy::too_many_lines,
     reason = "computes final PPL/KL/Top-1/Top-5 reports for all recipes from shared logits and optional reference"
 )]
 fn finalize_multi_recipe_reports(
@@ -485,7 +486,18 @@ fn finalize_multi_recipe_reports(
 ) -> Result<Vec<Dsv41StreamingEvalReport>> {
     ensure!(recipes.len() == all_logits.len());
 
-    let raw_idx = recipes.iter().position(Option::is_none);
+    // When evaluating a pre-packed quantized checkpoint on disk (`manifest.is_some()`, no
+    // on-the-fly `--recipe` override) against an existing `--ref-logits` file, load and compare
+    // against that reference instead of overwriting it with the packed checkpoint's own logits.
+    let packed_against_existing_ref = recipes.len() == 1
+        && recipes[0].is_none()
+        && manifest.is_some()
+        && ref_logits_path.is_some_and(Path::is_file);
+    let raw_idx = if packed_against_existing_ref {
+        None
+    } else {
+        recipes.iter().position(Option::is_none)
+    };
     let owned_ref: Option<Dsv41RefLogits> = if explicit_ref.is_some() {
         None
     } else if let Some(ri) = raw_idx {
@@ -519,9 +531,16 @@ fn finalize_multi_recipe_reports(
     let mut reports = Vec::with_capacity(recipes.len());
     for (r, ov) in recipes.iter().enumerate() {
         let size_estimate = estimate_dsv41_size(cfg, ov.as_ref(), manifest);
-        let label = ov
-            .as_ref()
-            .map_or_else(|| "reference".to_owned(), Dsv41EvalQuantOverride::label);
+        let label = ov.as_ref().map_or_else(
+            || {
+                if packed_against_existing_ref {
+                    manifest.map_or_else(|| "packed".to_owned(), |m| m.recipe.as_str().to_owned())
+                } else {
+                    "reference".to_owned()
+                }
+            },
+            Dsv41EvalQuantOverride::label,
+        );
         let is_self_ref = explicit_ref.is_none() && raw_idx == Some(r);
 
         let (mean_nll, ppl, ref_ppl, delta_ppl, mean_kl, max_kl, top1_agree_pct, top5_agree_pct) =
