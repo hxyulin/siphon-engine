@@ -520,11 +520,11 @@ pub fn profile_dsv41_layer_sensitivity(
 
     use super::{
         Dsv41EvalQuantOverride, estimate_dsv41_size, gpu_eval::build_init_h_bf16,
-        quant_sim::quantize_expert_slab_on_the_fly,
+        quant_sim::quantize_expert_slab_on_the_fly_with_cfg,
     };
     use crate::{
         dsv41::{Dsv41Config, cuda::Dsv41CudaStreamEval, weights::SafetensorsShardIndex},
-        dsv41_ldlq::{LdlqExpertProj, collect_layer_ldlq_factors_from_gpu_swiglu},
+        dsv41_ldlq::{LdlqExpertProj, collect_layer_ldlq_factors_from_gpu_swiglu_with_config},
         dsv41_pack::{AutoAbsVqQuantizer, Dsv41QuantManifest},
         engram::{EngramDiskStore, load_or_build_compressed_token_map},
     };
@@ -615,11 +615,10 @@ pub fn profile_dsv41_layer_sensitivity(
             lw.ffn.experts_w1.num_experts(),
             ldlq_cfg.cal_tokens,
         )?;
-        let ldlq_factors = collect_layer_ldlq_factors_from_gpu_swiglu(
+        let ldlq_factors = collect_layer_ldlq_factors_from_gpu_swiglu_with_config(
             &cfg,
             &cal_capture,
-            ldlq_cfg.damp,
-            ldlq_cfg.min_expert_tokens,
+            ldlq_cfg,
             Some(&eval_active),
         );
         cuda_eval.run_layer_moe(&dense_raw, &raw_w1, &raw_w2, &raw_w3, &mut eval_state)?;
@@ -649,21 +648,23 @@ pub fn profile_dsv41_layer_sensitivity(
         for &fmt in &absvq_fmts {
             let k = format_key(fmt).to_owned();
             w13_bytes.insert(k.clone(), 2 * proj_slab_bytes(fmt, n_exp, inter, hidden, 8));
-            let q1 = quantize_expert_slab_on_the_fly(
+            let q1 = quantize_expert_slab_on_the_fly_with_cfg(
                 &lw.ffn.experts_w1,
                 fmt,
                 8,
                 &auto_quant,
                 Some(&eval_active),
                 Some((LdlqExpertProj::W1, &ldlq_factors)),
+                ldlq_cfg,
             )?;
-            let q3 = quantize_expert_slab_on_the_fly(
+            let q3 = quantize_expert_slab_on_the_fly_with_cfg(
                 &lw.ffn.experts_w3,
                 fmt,
                 8,
                 &auto_quant,
                 Some(&eval_active),
                 Some((LdlqExpertProj::W3, &ldlq_factors)),
+                ldlq_cfg,
             )?;
             let d_q1 = cuda_eval.upload_expert_slab(&q1)?;
             let d_q3 = cuda_eval.upload_expert_slab(&q3)?;
@@ -682,13 +683,14 @@ pub fn profile_dsv41_layer_sensitivity(
         for &fmt in &absvq_fmts {
             let k = format_key(fmt).to_owned();
             w2_bytes.insert(k.clone(), proj_slab_bytes(fmt, n_exp, hidden, inter, 8));
-            let q2 = quantize_expert_slab_on_the_fly(
+            let q2 = quantize_expert_slab_on_the_fly_with_cfg(
                 &lw.ffn.experts_w2,
                 fmt,
                 8,
                 &auto_quant,
                 Some(&eval_active),
                 Some((LdlqExpertProj::W2, &ldlq_factors)),
+                ldlq_cfg,
             )?;
             let d_q2 = cuda_eval.upload_expert_slab(&q2)?;
             let (rel_mse, _) = cuda_eval.eval_layer_moe_probe_rel_err(

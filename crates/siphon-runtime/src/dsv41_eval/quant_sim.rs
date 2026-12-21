@@ -14,7 +14,11 @@ use crate::{
         cpu::sigmoid_f32,
         weights::{Dsv41ExpertWeight, Dsv41LayerWeights, Dsv41LinearWeight},
     },
-    dsv41_ldlq::{LayerLdlqFactors, LdlqExpertProj, encode_expert_weight_hybrid_ldlq},
+    dsv41_ldlq::{
+        Dsv41LdlqConfig, LayerLdlqFactors, LdlqExpertProj, OutputGainMode,
+        encode_expert_weight_hybrid_ldlq,
+    },
+    dsv41_ldlq_post::{postprocess_f32_quantized_slab, postprocess_nvfp4_quantized_slab},
     dsv41_pack::AutoAbsVqQuantizer,
     nvfp4_host::{E2M1_LUT, bf16_bits_to_f32, fp8_e4m3_to_f32, ue8m0_to_f32},
 };
@@ -547,7 +551,7 @@ pub(super) struct EncodedAbsVqSlab {
 /// `active_experts` when strictly fewer than `n_experts`.
 #[expect(
     clippy::too_many_lines,
-    reason = "handles Hybrid LDLQ dispatch, NVFP4/BF16 source conversion, and active-expert compaction"
+    reason = "handles Hybrid LDLQ dispatch, NVFP4/BF16 source conversion, active-expert compaction, and optional scale refit / output-gain correction"
 )]
 pub(super) fn encode_expert_slab_absvq_on_the_fly(
     w: &Dsv41ExpertWeight,
@@ -556,6 +560,7 @@ pub(super) fn encode_expert_slab_absvq_on_the_fly(
     auto_quant: &AutoAbsVqQuantizer,
     active_experts: Option<&[bool]>,
     ldlq_ctx: Option<(LdlqExpertProj, &LayerLdlqFactors)>,
+    ldlq_cfg: &Dsv41LdlqConfig,
 ) -> Result<EncodedAbsVqSlab> {
     let n_experts = w.num_experts();
     let out_dim = w.out_dim();
@@ -575,14 +580,14 @@ pub(super) fn encode_expert_slab_absvq_on_the_fly(
     });
 
     if let Some((proj, layer_factors)) = ldlq_ctx {
-        let (codes, scales) = if let Dsv41ExpertWeight::Nvfp4 {
+        let (codes, mut scales) = if let Dsv41ExpertWeight::Nvfp4 {
             weight,
             weight_scale,
             weight_scale_2,
             ..
         } = w
         {
-            auto_quant.quantize_nvfp4_slab_hybrid_ldlq(
+            let (c, mut s) = auto_quant.quantize_nvfp4_slab_hybrid_ldlq(
                 target_fmt,
                 proj,
                 weight,
@@ -594,17 +599,60 @@ pub(super) fn encode_expert_slab_absvq_on_the_fly(
                 group_shift,
                 layer_factors,
                 active_list.as_deref(),
-            )?
+            )?;
+            postprocess_nvfp4_quantized_slab(
+                target_fmt,
+                weight,
+                weight_scale,
+                weight_scale_2,
+                n_experts,
+                out_dim,
+                in_dim,
+                group_shift,
+                &c,
+                &mut s,
+                active_list.as_deref(),
+                Some((proj, layer_factors)),
+                ldlq_cfg,
+            )?;
+            (c, s)
         } else {
-            encode_expert_weight_hybrid_ldlq(
+            let (c, mut s) = encode_expert_weight_hybrid_ldlq(
                 w,
                 proj,
                 target_fmt,
                 group_shift,
                 layer_factors,
                 active_list.as_deref(),
-            )?
+            )?;
+            if ldlq_cfg.joint_scale_refit || ldlq_cfg.output_gain != OutputGainMode::Off {
+                let ce = active_list.as_ref().map_or(n_experts, Vec::len);
+                let mut f32_rows = vec![0.0_f32; ce * out_dim * in_dim];
+                for comp_e in 0..ce {
+                    let src_e = active_list.as_ref().map_or(comp_e, |al| al[comp_e]);
+                    for r in 0..out_dim {
+                        let dst = &mut f32_rows
+                            [(comp_e * out_dim + r) * in_dim..(comp_e * out_dim + r + 1) * in_dim];
+                        dequant_expert_row_to_f32(w, src_e, r, dst);
+                    }
+                }
+                postprocess_f32_quantized_slab(
+                    target_fmt,
+                    &f32_rows,
+                    ce,
+                    out_dim,
+                    in_dim,
+                    group_shift,
+                    &c,
+                    &mut s,
+                    active_list.as_deref(),
+                    Some((proj, layer_factors)),
+                    ldlq_cfg,
+                )?;
+            }
+            (c, s)
         };
+        let _ = &mut scales;
         return Ok(EncodedAbsVqSlab {
             codes,
             scales,
@@ -649,7 +697,7 @@ pub(super) fn encode_expert_slab_absvq_on_the_fly(
         }
     };
 
-    let (encoded_codes, encoded_scales) = if let Some(ref active) = active_list {
+    let (encoded_codes, mut encoded_scales) = if let Some(ref active) = active_list {
         let ce = active.len();
         if ce == 0 {
             (Vec::new(), Vec::new())
@@ -690,6 +738,24 @@ pub(super) fn encode_expert_slab_absvq_on_the_fly(
         )?
     };
 
+    if ldlq_cfg.output_gain != OutputGainMode::Off {
+        postprocess_nvfp4_quantized_slab(
+            target_fmt,
+            nv_q,
+            nv_s,
+            nv_g2,
+            n_experts,
+            out_dim,
+            in_dim,
+            group_shift,
+            &encoded_codes,
+            &mut encoded_scales,
+            active_list.as_deref(),
+            None,
+            ldlq_cfg,
+        )?;
+    }
+
     Ok(EncodedAbsVqSlab {
         codes: encoded_codes,
         scales: encoded_scales,
@@ -697,14 +763,8 @@ pub(super) fn encode_expert_slab_absvq_on_the_fly(
     })
 }
 
-/// Quantizes one routed-expert slab on-the-fly in memory to `target_fmt` (`group_shift`).
-///
-/// When `active_experts` is `Some(mask)` and strictly fewer than all experts are active, only
-/// experts with `mask[e] == true` are quantized to avoid wasted compute on unrouted experts.
-#[expect(
-    clippy::too_many_lines,
-    reason = "handles Nvfp4/Mxfp4/Bf16 source slabs to AbsVq4d256, AbsVq4096, AbsVq8d256, AbsVq8d16, and Nvfp4 targets with optional Hybrid LDLQ"
-)]
+/// Quantizes one routed-expert slab on-the-fly in memory to `target_fmt` (`group_shift`) with
+/// default post-processing (`OutputGainMode::Off`, `joint_scale_refit = false`).
 pub(super) fn quantize_expert_slab_on_the_fly(
     w: &Dsv41ExpertWeight,
     target_fmt: MoeMatrixFormat,
@@ -712,6 +772,32 @@ pub(super) fn quantize_expert_slab_on_the_fly(
     auto_quant: &AutoAbsVqQuantizer,
     active_experts: Option<&[bool]>,
     ldlq_ctx: Option<(LdlqExpertProj, &LayerLdlqFactors)>,
+) -> Result<Dsv41ExpertWeight> {
+    quantize_expert_slab_on_the_fly_with_cfg(
+        w,
+        target_fmt,
+        group_shift,
+        auto_quant,
+        active_experts,
+        ldlq_ctx,
+        &Dsv41LdlqConfig::default(),
+    )
+}
+
+/// Quantizes one routed-expert slab on-the-fly in memory to `target_fmt` (`group_shift`),
+/// honoring `ldlq_cfg` (`output_gain`, `joint_scale_refit`) on both LDLQ and data-free paths.
+#[expect(
+    clippy::too_many_lines,
+    reason = "handles Nvfp4/Mxfp4/Bf16 source slabs to AbsVq4d256, AbsVq4096, AbsVq8d256, AbsVq8d16, QtipV2K3..=K7, and Nvfp4 targets with optional Hybrid LDLQ"
+)]
+pub(super) fn quantize_expert_slab_on_the_fly_with_cfg(
+    w: &Dsv41ExpertWeight,
+    target_fmt: MoeMatrixFormat,
+    group_shift: u32,
+    auto_quant: &AutoAbsVqQuantizer,
+    active_experts: Option<&[bool]>,
+    ldlq_ctx: Option<(LdlqExpertProj, &LayerLdlqFactors)>,
+    ldlq_cfg: &Dsv41LdlqConfig,
 ) -> Result<Dsv41ExpertWeight> {
     let n_experts = w.num_experts();
     let out_dim = w.out_dim();
@@ -872,6 +958,7 @@ pub(super) fn quantize_expert_slab_on_the_fly(
                 auto_quant,
                 active_experts,
                 ldlq_ctx,
+                ldlq_cfg,
             )?;
 
             let row_code_bytes = (in_dim / 256)

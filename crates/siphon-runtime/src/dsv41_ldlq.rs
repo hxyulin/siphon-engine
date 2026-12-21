@@ -34,6 +34,7 @@ use std::sync::OnceLock;
 use anyhow::{Result, bail, ensure};
 use half::f16;
 
+pub use crate::dsv41_ldlq_post::OutputGainMode;
 use crate::{
     absvq::{
         ABSVQ_4D256_CB, ABSVQ_8D16_CB, ABSVQ_8D256_CB, ABSVQ_4096_CB, MoeMatrixFormat,
@@ -54,8 +55,13 @@ pub const DEFAULT_LDLQ_DAMP: f32 = 0.20;
 pub const DEFAULT_LDLQ_CAL_TOKENS: usize = 512;
 
 /// Minimum routed calibration tokens required for an expert to use its own per-expert `H_w2`
-/// instead of cleanly falling back to the layer's pooled `H_w2` (`8`).
+/// when legacy hard fallback (`hw2_shrinkage <= 0.0`) is selected (`8`).
 pub const DEFAULT_MIN_EXPERT_TOKENS: usize = 8;
+
+/// Default Smooth Empirical-Bayes `H_w2` shrinkage strength `alpha` (`16.0`):
+/// `H_eff[e] = (H_sum[e] + alpha * H_shared) / (count[e] + alpha)`.
+/// Set `<= 0.0` to opt out back to the legacy hard `count < min_expert_tokens` cliff.
+pub const DEFAULT_LDLQ_HW2_SHRINKAGE: f64 = 16.0;
 
 /// Default blending strength `alpha` for Cross-Layer Ridge Drift Compensation (`0.75`).
 pub const DEFAULT_LDLQ_COMP_ALPHA: f32 = 0.75;
@@ -185,13 +191,18 @@ consecutive refresh cycles before baking.
 pub struct Dsv41LdlqConfig {
     /// Whether Hybrid Hessian LDLQ is enabled (default `false` for backward compatibility).
     pub enabled: bool,
-    /// Relative diagonal damping `lambda * mean(diag(H))` (default `0.20`).
+    /// Relative diagonal damping `lambda * mean(diag(H))` for `W1`/`W3` (and `W2` when `w2_damp` is `None`; default `0.20`).
     pub damp: f32,
+    /// Optional separate relative diagonal damping for `W2` Block-256 Hessians (defaults to `damp` when `None`).
+    pub w2_damp: Option<f32>,
     /// Maximum calibration tokens used to accumulate layer Hessians (default `512`).
     pub cal_tokens: usize,
-    /// Minimum routed calibration tokens for an expert to use its own `H_w2` rather than falling
-    /// back to the layer's pooled `H_w2` (default `8`).
+    /// Minimum routed calibration tokens for an expert to use its own `H_w2` when legacy hard
+    /// fallback (`hw2_shrinkage <= 0.0`) is selected (default `8`).
     pub min_expert_tokens: usize,
+    /// Smooth Empirical-Bayes `H_w2` shrinkage strength `alpha` (`H_eff[e] = (H_sum[e] + alpha * H_shared) / (count[e] + alpha)`).
+    /// Default `16.0`; set `<= 0.0` to opt out back to legacy hard `min_expert_tokens` fallback.
+    pub hw2_shrinkage: f64,
     /// Whether Cross-Layer & Intra-Layer Ridge Drift Compensation (`W* = W (I + alpha * M_delta^T)`)
     /// is enabled (default `false` for backward compatibility).
     pub compensated: bool,
@@ -200,6 +211,11 @@ pub struct Dsv41LdlqConfig {
     /// Relative diagonal ridge damping on `H_qq` for shrinkage-safe drift compensation
     /// (`M_delta -> 0` as `comp_damp -> inf`, never shrinking `W -> 0`; default `1.0`).
     pub comp_damp: f32,
+    /// MSE-Shrinkage Output-Gain Correction mode (`0.00 bpw`, folded into `f16` scales; default `Off`).
+    pub output_gain: OutputGainMode,
+    /// Joint Cross-Chunk H-Optimal Scale Refit (`0.00 bpw`, solves `n_chunks x n_chunks` SPD system
+    /// per row after quantization; default `false`).
+    pub joint_scale_refit: bool,
 }
 
 impl Default for Dsv41LdlqConfig {
@@ -215,11 +231,15 @@ impl Dsv41LdlqConfig {
         Self {
             enabled: false,
             damp: DEFAULT_LDLQ_DAMP,
+            w2_damp: None,
             cal_tokens: DEFAULT_LDLQ_CAL_TOKENS,
             min_expert_tokens: DEFAULT_MIN_EXPERT_TOKENS,
+            hw2_shrinkage: DEFAULT_LDLQ_HW2_SHRINKAGE,
             compensated: false,
             comp_alpha: DEFAULT_LDLQ_COMP_ALPHA,
             comp_damp: DEFAULT_LDLQ_COMP_DAMP,
+            output_gain: OutputGainMode::Off,
+            joint_scale_refit: false,
         }
     }
 
@@ -229,12 +249,51 @@ impl Dsv41LdlqConfig {
         Self {
             enabled: true,
             damp,
+            w2_damp: None,
             cal_tokens,
             min_expert_tokens: DEFAULT_MIN_EXPERT_TOKENS,
+            hw2_shrinkage: DEFAULT_LDLQ_HW2_SHRINKAGE,
             compensated: false,
             comp_alpha: DEFAULT_LDLQ_COMP_ALPHA,
             comp_damp: DEFAULT_LDLQ_COMP_DAMP,
+            output_gain: OutputGainMode::Off,
+            joint_scale_refit: false,
         }
+    }
+
+    /// Returns the effective `W2` damping (`w2_damp.unwrap_or(damp)`).
+    #[inline]
+    #[must_use]
+    pub fn effective_w2_damp(&self) -> f32 {
+        self.w2_damp.unwrap_or(self.damp)
+    }
+
+    /// Sets an explicit `W2` damping override.
+    #[must_use]
+    pub const fn with_w2_damp(mut self, w2_damp: Option<f32>) -> Self {
+        self.w2_damp = w2_damp;
+        self
+    }
+
+    /// Sets the Smooth Empirical-Bayes `H_w2` shrinkage strength `alpha` (`<= 0.0` = legacy hard cliff).
+    #[must_use]
+    pub const fn with_hw2_shrinkage(mut self, alpha: f64) -> Self {
+        self.hw2_shrinkage = alpha;
+        self
+    }
+
+    /// Sets MSE-Shrinkage Output-Gain Correction mode (`Off`, `DataFree`, or `Hessian`).
+    #[must_use]
+    pub const fn with_output_gain(mut self, mode: OutputGainMode) -> Self {
+        self.output_gain = mode;
+        self
+    }
+
+    /// Enables or disables Joint Cross-Chunk H-Optimal Scale Refit (`0.00 bpw`).
+    #[must_use]
+    pub const fn with_joint_scale_refit(mut self, enabled: bool) -> Self {
+        self.joint_scale_refit = enabled;
+        self
     }
 
     /// Enables Cross-Layer & Intra-Layer Ridge Drift Compensation with the given blending strength
@@ -567,10 +626,25 @@ fn fwht_256_inplace_f64(vec: &mut [f64; 256]) {
     }
 }
 
-/// Computes the symmetric empirical Hessian `H = (X^T X) / seq_len` (`[dim, dim]` in `f64`)
-/// using cache-tiled parallel outer products. Falls back to the identity matrix when `seq_len == 0`.
+/// Computes the symmetric empirical Hessian `H = (X^T X) / seq_len` (`[dim, dim]` in `f64`),
+/// offloading to GPU `cublasDgemm_v2` on CUDA hosts when `dim >= 512` and falling back to
+/// cache-tiled parallel CPU outer products otherwise. Falls back to the identity matrix when `seq_len == 0`.
 #[must_use]
 pub fn collect_h_ffn_f64(x_ffn: &[f32], seq_len: usize, dim: usize) -> Vec<f64> {
+    assert_eq!(x_ffn.len(), seq_len * dim);
+    if seq_len > 0
+        && dim >= 512
+        && crate::dsv41_ldlq_linalg::cublas_linalg_available()
+        && let Ok(h) = crate::dsv41_ldlq_linalg::gpu_collect_h_ffn_f64(x_ffn, seq_len, dim)
+    {
+        return h;
+    }
+    collect_h_ffn_f64_cpu(x_ffn, seq_len, dim)
+}
+
+/// Pure-CPU reference implementation of `H = (X^T X) / seq_len` (`[dim, dim]` in `f64`).
+#[must_use]
+pub(crate) fn collect_h_ffn_f64_cpu(x_ffn: &[f32], seq_len: usize, dim: usize) -> Vec<f64> {
     const TILE: usize = 64;
     assert_eq!(x_ffn.len(), seq_len * dim);
     let mut h = vec![0.0f64; dim * dim];
@@ -659,9 +733,13 @@ pub fn collect_h_ffn_f64(x_ffn: &[f32], seq_len: usize, dim: usize) -> Vec<f64> 
     h
 }
 
-/// Computes the (non-symmetric) empirical cross-covariance `C = (A^T B) / seq_len` (`[dim, dim]`
-/// row-major `f64`) using cache-tiled parallel outer products (`TILE = 64`).
-fn collect_cross_cov_f64(a: &[f32], b: &[f32], seq_len: usize, dim: usize) -> Vec<f64> {
+/// Pure-CPU reference cross-covariance `C = (A^T B) / seq_len` (`[dim, dim]` row-major `f64`).
+pub(crate) fn collect_cross_cov_f64_cpu(
+    a: &[f32],
+    b: &[f32],
+    seq_len: usize,
+    dim: usize,
+) -> Vec<f64> {
     const TILE: usize = 64;
     assert_eq!(a.len(), seq_len * dim);
     assert_eq!(b.len(), seq_len * dim);
@@ -735,7 +813,7 @@ fn collect_cross_cov_f64(a: &[f32], b: &[f32], seq_len: usize, dim: usize) -> Ve
 /// Parallel right-looking in-place lower-triangular Cholesky factorization (`A = L L^T`) on
 /// `[dim, dim]` row-major `l_mat` whose lower triangle contains the symmetric positive-definite
 /// matrix `A`.
-fn cholesky_lower_f64_inplace(l_mat: &mut [f64], dim: usize) {
+pub(crate) fn cholesky_lower_f64_inplace_cpu(l_mat: &mut [f64], dim: usize) {
     assert_eq!(l_mat.len(), dim * dim);
     let n_threads = std::thread::available_parallelism()
         .map_or(1, std::num::NonZeroUsize::get)
@@ -794,14 +872,41 @@ fn cholesky_lower_f64_inplace(l_mat: &mut [f64], dim: usize) {
     }
 }
 
-/// Internal helper computing `T_rot = H_256 (I + alpha * M_delta^T) H_256` (`[dim, dim]`,
-/// row-major `f32`) given a precomputed `h_qq = (1/N) X_q^T X_q` so callers building both
-/// `FullDimLdlqFactors` and `T_rot` avoid computing `X_q^T X_q` twice.
+/// Computes `T_rot = H_256 (I + alpha * M_delta^T) H_256` (`[dim, dim]`, row-major `f32`) given
+/// a precomputed `h_qq = (1/N) X_q^T X_q`, offloading to GPU `libcublas` when available.
+fn compute_full_dim_comp_rot_from_hqq_f32(
+    h_qq: &[f64],
+    x_q: &[f32],
+    x_ref: &[f32],
+    seq_len: usize,
+    dim: usize,
+    alpha: f32,
+    comp_damp: f32,
+) -> Option<Vec<f32>> {
+    if seq_len > 0
+        && dim >= 512
+        && alpha > 0.0
+        && crate::dsv41_ldlq_linalg::cublas_linalg_available()
+        && let Ok(res) = crate::dsv41_ldlq_linalg::gpu_compute_full_dim_comp_rot_f32(
+            Some(h_qq),
+            x_q,
+            x_ref,
+            seq_len,
+            dim,
+            alpha,
+            comp_damp,
+        )
+    {
+        return res;
+    }
+    compute_full_dim_comp_rot_from_hqq_f32_cpu(h_qq, x_q, x_ref, seq_len, dim, alpha, comp_damp)
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "computes cross-covariance, parallel damped Cholesky, parallel L L^T solve for M_delta, and two-sided block-256 FWHT into T_rot"
 )]
-fn compute_full_dim_comp_rot_from_hqq_f32(
+pub(crate) fn compute_full_dim_comp_rot_from_hqq_f32_cpu(
     h_qq: &[f64],
     x_q: &[f32],
     x_ref: &[f32],
@@ -831,7 +936,7 @@ fn compute_full_dim_comp_rot_from_hqq_f32(
         return None;
     }
 
-    let c_qd = collect_cross_cov_f64(x_q, &dx, seq_len, dim);
+    let c_qd = collect_cross_cov_f64_cpu(x_q, &dx, seq_len, dim);
     drop(dx);
 
     // Build damped lower-triangular Cholesky `H_qq + comp_damp * mean(diag(H_qq)) * I = L L^T`.
@@ -851,7 +956,7 @@ fn compute_full_dim_comp_rot_from_hqq_f32(
             l_mat[i * dim + j] = v;
         }
     }
-    cholesky_lower_f64_inplace(&mut l_mat, dim);
+    cholesky_lower_f64_inplace_cpu(&mut l_mat, dim);
 
     let n_chunks = dim / 256;
     let n_threads = std::thread::available_parallelism()
@@ -1149,6 +1254,21 @@ impl FullDimLdlqFactors {
     pub fn comp_rot(&self) -> Option<&[f32]> {
         self.comp_rot.as_deref()
     }
+
+    /// Per-chunk `256 x 256` lower-triangular diagonal blocks `L_{ch, ch}` (cross-platform).
+    #[inline]
+    #[must_use]
+    pub(crate) fn l_diag_blocks(&self) -> &[Vec<f32>] {
+        &self.l_diag
+    }
+
+    /// Per-chunk off-diagonal blocks `L[ch*256..(ch+1)*256, 0..ch*256]` (cross-platform).
+    #[inline]
+    #[must_use]
+    pub(crate) fn l_off_blocks(&self) -> &[Vec<f32>] {
+        &self.l_off
+    }
+
     /// Per-chunk `256 x 256` lower-triangular diagonal blocks `L_{ch, ch}`.
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     #[inline]
@@ -1191,14 +1311,42 @@ impl FullDimLdlqFactors {
 
     /// Builds full `[dim, dim]` Hadamard-domain Cholesky factors from symmetric `h_orig` (`f64`)
     /// with relative diagonal damping `damp * mean(diag(h_orig))`.
+    /// Offloads 2D Block-256 FWHT + Blocked Cholesky to GPU `libcublas` when `dim >= 512` on CUDA hosts.
     #[must_use]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "parallel block-256 FWHT rotation + parallel right-looking f64 Cholesky + compact factor extraction"
-    )]
     pub fn from_hessian_f64(h_orig: &[f64], dim: usize, damp: f32) -> Self {
         assert_eq!(h_orig.len(), dim * dim);
         assert_eq!(dim % 256, 0);
+        if dim >= 512
+            && crate::dsv41_ldlq_linalg::cublas_linalg_available()
+            && let Ok(l_mat) =
+                crate::dsv41_ldlq_linalg::gpu_build_full_dim_cholesky_from_h_f64(h_orig, dim, damp)
+        {
+            return Self::extract_from_lower_l_f64(&l_mat, dim, damp);
+        }
+        Self::from_hessian_f64_cpu(h_orig, dim, damp)
+    }
+
+    /// Builds full `[dim, dim]` Hadamard-domain Cholesky factors directly from activations
+    /// `x_ffn` (`[seq_len, dim]`), keeping `H_ffn -> 2D FWHT -> damped Blocked Cholesky` 100%
+    /// resident on GPU when `libcublas` is available and `dim >= 512`.
+    #[must_use]
+    pub fn from_activations_f32(x_ffn: &[f32], seq_len: usize, dim: usize, damp: f32) -> Self {
+        assert_eq!(x_ffn.len(), seq_len * dim);
+        assert_eq!(dim % 256, 0);
+        if seq_len > 0
+            && dim >= 512
+            && crate::dsv41_ldlq_linalg::cublas_linalg_available()
+            && let Ok(l_mat) = crate::dsv41_ldlq_linalg::gpu_build_full_dim_cholesky_from_x_f32(
+                x_ffn, seq_len, dim, damp,
+            )
+        {
+            return Self::extract_from_lower_l_f64(&l_mat, dim, damp);
+        }
+        let h_ffn = collect_h_ffn_f64(x_ffn, seq_len, dim);
+        Self::from_hessian_f64(&h_ffn, dim, damp)
+    }
+
+    fn from_hessian_f64_cpu(h_orig: &[f64], dim: usize, damp: f32) -> Self {
         let n_chunks = dim / 256;
         let n_threads = std::thread::available_parallelism()
             .map_or(1, std::num::NonZeroUsize::get)
@@ -1233,12 +1381,9 @@ impl FullDimLdlqFactors {
             });
         }
 
-        // 2. Column-wise block-256 FWHT (parallel across columns).
+        // 2. Column-wise block-256 FWHT (parallel across chunk-rows).
         let mut h_rot = vec![0.0f64; dim * dim];
         {
-            let cols_per_t = dim.div_ceil(n_threads);
-            // Store column results into transposed scratch or write directly by chunk-rows.
-            // Parallelize across chunk-rows -> each thread owns disjoint row bands [ch0..ch1]!
             let ch_per_t = n_chunks.div_ceil(n_threads);
             let tmp_ref = &tmp;
             std::thread::scope(|scope| {
@@ -1250,7 +1395,6 @@ impl FullDimLdlqFactors {
                     rem = next;
                     let start_ch = ch0;
                     ch0 += take_ch;
-                    let _ = cols_per_t;
                     scope.spawn(move || {
                         let mut col = [0.0f64; 256];
                         for lch in 0..take_ch {
@@ -1292,8 +1436,12 @@ impl FullDimLdlqFactors {
         }
         drop(h_rot);
 
-        cholesky_lower_f64_inplace(&mut l_mat, dim);
+        cholesky_lower_f64_inplace_cpu(&mut l_mat, dim);
+        Self::extract_from_lower_l_f64(&l_mat, dim, damp)
+    }
 
+    fn extract_from_lower_l_f64(l_mat: &[f64], dim: usize, damp: f32) -> Self {
+        let n_chunks = dim / 256;
         // 4. Extract compact per-chunk diagonal blocks, their 256x256 inverses, 4x4/8x8 sub-inverses,
         //    and off-diagonal L blocks.
         let mut l_diag = Vec::with_capacity(n_chunks);
@@ -1313,9 +1461,9 @@ impl FullDimLdlqFactors {
                     }
                 }
             }
-            let diag_inv = invert_lower_tri_block_f64_to_f32(&l_mat, dim, b0, b0, 256);
-            let inv4 = extract_sub_inv_diag_256(&l_mat, dim, b0, 4);
-            let inv8 = extract_sub_inv_diag_256(&l_mat, dim, b0, 8);
+            let diag_inv = invert_lower_tri_block_f64_to_f32(l_mat, dim, b0, b0, 256);
+            let inv4 = extract_sub_inv_diag_256(l_mat, dim, b0, 4);
+            let inv8 = extract_sub_inv_diag_256(l_mat, dim, b0, 8);
             let off_blk = if b0 > 0 {
                 let mut off = vec![0.0f32; 256 * b0];
                 for r in 0..256 {
@@ -1381,6 +1529,13 @@ pub struct Block256LdlqFactors {
 }
 
 impl Block256LdlqFactors {
+    /// Per-chunk `256 x 256` lower-triangular diagonal blocks `L_{ch, ch}` (cross-platform).
+    #[inline]
+    #[must_use]
+    pub(crate) fn l_diag_blocks(&self) -> &[Vec<f32>] {
+        &self.l_diag
+    }
+
     /// Per-chunk `256 x 256` lower-triangular diagonal blocks `L_{ch, ch}`.
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     #[inline]
@@ -1405,48 +1560,19 @@ impl Block256LdlqFactors {
         &self.inv_diag_8
     }
 
-    /// Builds `n_chunks` independent `256 x 256` Hadamard-domain Cholesky factors from
-    /// `h_blocks` (`n_chunks` slices of `[256 * 256]` symmetric `f64` Hessians).
-    #[must_use]
-    pub fn from_blocks_f64(h_blocks: &[Vec<f64>], damp: f32) -> Self {
-        let n_chunks = h_blocks.len();
+    /// Builds `n_chunks` independent `256 x 256` Hadamard-domain Cholesky factors from already
+    /// rotated `h_rot_blocks` (`n_chunks` slices of `[256 * 256]` `f64` matrices in `H_256` space)
+    /// and their corresponding diagonal damping offsets `diag_adds`.
+    fn from_rotated_blocks_f64(h_rot_blocks: &[Vec<f64>], diag_adds: &[f64], damp: f32) -> Self {
+        let n_chunks = h_rot_blocks.len();
         let dim = n_chunks * 256;
         let mut l_diag = Vec::with_capacity(n_chunks);
         let mut inv_diag_4 = Vec::with_capacity(n_chunks);
         let mut inv_diag_8 = Vec::with_capacity(n_chunks);
-
-        let mut tmp = vec![0.0f64; 256 * 256];
-        let mut h_rot = vec![0.0f64; 256 * 256];
         let mut l_mat = vec![0.0f64; 256 * 256];
 
-        for h_blk in h_blocks {
-            assert_eq!(h_blk.len(), 256 * 256);
-
-            // Row FWHT
-            let mut row = [0.0f64; 256];
-            for r in 0..256 {
-                row.copy_from_slice(&h_blk[r * 256..(r + 1) * 256]);
-                fwht_256_inplace_f64(&mut row);
-                tmp[r * 256..(r + 1) * 256].copy_from_slice(&row);
-            }
-            // Col FWHT
-            let mut col = [0.0f64; 256];
-            for c in 0..256 {
-                for r in 0..256 {
-                    col[r] = tmp[r * 256 + c];
-                }
-                fwht_256_inplace_f64(&mut col);
-                for r in 0..256 {
-                    h_rot[r * 256 + c] = col[r];
-                }
-            }
-
-            let mut trace = 0.0f64;
-            for r in 0..256 {
-                trace += h_blk[r * 256 + r];
-            }
-            let diag_add = f64::from(damp.max(1e-6)) * (trace / 256.0).max(1e-8);
-
+        for (h_rot, &diag_add) in h_rot_blocks.iter().zip(diag_adds) {
+            assert_eq!(h_rot.len(), 256 * 256);
             l_mat.fill(0.0);
             for i in 0..256 {
                 let row_i = i * 256;
@@ -1466,7 +1592,6 @@ impl Block256LdlqFactors {
                     }
                 }
             }
-
             #[expect(clippy::cast_possible_truncation, reason = "Cholesky factor fits f32")]
             let l_f32: Vec<f32> = l_mat.iter().map(|&v| v as f32).collect();
             let inv4 = extract_sub_inv_diag_256(&l_mat, 256, 0, 4);
@@ -1484,6 +1609,55 @@ impl Block256LdlqFactors {
             inv_diag_4,
             inv_diag_8,
         }
+    }
+
+    /// Builds `n_chunks` independent `256 x 256` Hadamard-domain Cholesky factors from
+    /// `h_blocks` (`n_chunks` slices of `[256 * 256]` symmetric `f64` Hessians).
+    #[must_use]
+    pub fn from_blocks_f64(h_blocks: &[Vec<f64>], damp: f32) -> Self {
+        let diag_adds: Vec<f64> = h_blocks
+            .iter()
+            .map(|h_blk| {
+                assert_eq!(h_blk.len(), 256 * 256);
+                let mut trace = 0.0f64;
+                for r in 0..256 {
+                    trace += h_blk[r * 256 + r];
+                }
+                f64::from(damp.max(1e-6)) * (trace / 256.0).max(1e-8)
+            })
+            .collect();
+
+        if h_blocks.len() >= 16
+            && crate::dsv41_ldlq_linalg::cublas_linalg_available()
+            && let Ok(rot) = crate::dsv41_ldlq_linalg::gpu_fwht_2d_blocks_256_f64(h_blocks)
+        {
+            return Self::from_rotated_blocks_f64(&rot, &diag_adds, damp);
+        }
+
+        let mut tmp = vec![0.0f64; 256 * 256];
+        let mut h_rot_blocks = Vec::with_capacity(h_blocks.len());
+        let mut row = [0.0f64; 256];
+        let mut col = [0.0f64; 256];
+        for h_blk in h_blocks {
+            for r in 0..256 {
+                row.copy_from_slice(&h_blk[r * 256..(r + 1) * 256]);
+                fwht_256_inplace_f64(&mut row);
+                tmp[r * 256..(r + 1) * 256].copy_from_slice(&row);
+            }
+            let mut h_rot = vec![0.0f64; 256 * 256];
+            for c in 0..256 {
+                for r in 0..256 {
+                    col[r] = tmp[r * 256 + c];
+                }
+                fwht_256_inplace_f64(&mut col);
+                for r in 0..256 {
+                    h_rot[r * 256 + c] = col[r];
+                }
+            }
+            h_rot_blocks.push(h_rot);
+        }
+
+        Self::from_rotated_blocks_f64(&h_rot_blocks, &diag_adds, damp)
     }
 
     /// Builds Block-256 factors from the diagonal `256 x 256` blocks of a full `[dim, dim]` Hessian.
@@ -1750,17 +1924,212 @@ fn dequant_expert_weight_row(w: &Dsv41ExpertWeight, expert_idx: usize, r: usize,
     }
 }
 
-/// Collects `H_ffn` (`[hidden, hidden]`) + per-expert block-256 `H_w2` (with pooled fallback when
-/// an expert receives `< min_expert_tokens` tokens) from layer calibration activations `x_ffn`
-/// (`[seq_len, hidden]`), and computes all Cholesky factors for the layer.
+type ExpertHSumBatch = Vec<(usize, usize, Vec<Vec<f64>>)>;
+
+/// Finalizes pooled + per-expert Block-256 `W2` Cholesky factors from per-expert unnormalized
+/// `H_sum[e]` blocks and token counts `counts[e]`.
 ///
-/// When `active_experts` is `Some(mask)`, per-expert `W2` Cholesky factors are only built for
-/// experts with `mask[e] == true` (while still pooling all routed activations for `w2_pooled`).
-#[must_use]
+/// - When `hw2_shrinkage > 0.0`: applies Smooth Empirical-Bayes shrinkage
+///   `H_eff[e] = (H_sum[e] + alpha * H_shared) / (count[e] + alpha)` for every active expert with
+///   `count[e] > 0` (eliminating the hard `< 8`-token fallback cliff!). Experts with `count[e] == 0`
+///   cleanly share `w2_pooled` (`H_eff == H_shared`).
+/// - When `hw2_shrinkage <= 0.0`: legacy hard threshold (`count[e] >= min_expert_tokens` uses
+///   `H_sum[e] / count[e]`, otherwise falls back to `w2_pooled`).
 #[expect(
     clippy::too_many_lines,
-    reason = "collects shared H_ffn, routes tokens, computes exact SwiGLU per-expert block-256 H_w2 in parallel, and builds pooled + dedicated Cholesky factors"
+    reason = "computes pooled H_shared, Smooth Empirical-Bayes H_eff shrinkage, optional GPU batched 2D FWHT, and parallel per-expert Block-256 Cholesky"
 )]
+fn finalize_w2_factors_from_expert_sums(
+    per_exp_sums: Vec<Option<(usize, Vec<Vec<f64>>)>>,
+    inter: usize,
+    w2_damp: f32,
+    min_expert_tokens: usize,
+    hw2_shrinkage: f64,
+    active_experts: Option<&[bool]>,
+) -> (
+    Block256LdlqFactors,
+    Vec<Option<Block256LdlqFactors>>,
+    usize,
+    usize,
+) {
+    let n_exp = per_exp_sums.len();
+    let n_w2_chunks = inter / 256;
+    let mut total_routed_pairs = 0usize;
+    let mut pooled_sum: Vec<Vec<f64>> = (0..n_w2_chunks).map(|_| vec![0.0f64; 256 * 256]).collect();
+    for entry in per_exp_sums.iter().flatten() {
+        total_routed_pairs += entry.0;
+        for ch in 0..n_w2_chunks {
+            for (dst, &src) in pooled_sum[ch].iter_mut().zip(&entry.1[ch]) {
+                *dst += src;
+            }
+        }
+    }
+
+    let h_shared: Vec<Vec<f64>> = if total_routed_pairs > 0 {
+        #[expect(clippy::cast_precision_loss, reason = "total_routed_pairs fits f64")]
+        let inv_tot = 1.0 / (total_routed_pairs as f64);
+        pooled_sum
+            .into_iter()
+            .map(|mut blk| {
+                for v in &mut blk {
+                    *v *= inv_tot;
+                }
+                blk
+            })
+            .collect()
+    } else {
+        let mut id = vec![0.0f64; 256 * 256];
+        for i in 0..256 {
+            id[i * 256 + i] = 1.0;
+        }
+        vec![id; n_w2_chunks]
+    };
+
+    let w2_pooled = Block256LdlqFactors::from_blocks_f64(&h_shared, w2_damp);
+
+    // Select active experts that get dedicated (shrunk or empirical) Block-256 factors.
+    let use_eb = hw2_shrinkage > 0.0;
+    let mut targets: Vec<(usize, Vec<Vec<f64>>)> = Vec::new();
+    for (e, opt) in per_exp_sums.into_iter().enumerate() {
+        if active_experts.is_some_and(|m| !m.get(e).copied().unwrap_or(false)) {
+            continue;
+        }
+        let Some((nt, h_sum)) = opt else {
+            continue;
+        };
+        if use_eb {
+            if nt == 0 {
+                continue;
+            }
+            #[expect(clippy::cast_precision_loss, reason = "nt fits f64")]
+            let denom = (nt as f64) + hw2_shrinkage;
+            let inv_denom = 1.0 / denom;
+            let h_eff: Vec<Vec<f64>> = h_sum
+                .into_iter()
+                .zip(&h_shared)
+                .map(|(mut blk, sh)| {
+                    for (v, &s) in blk.iter_mut().zip(sh) {
+                        *v = (*v + hw2_shrinkage * s) * inv_denom;
+                    }
+                    blk
+                })
+                .collect();
+            targets.push((e, h_eff));
+        } else if nt >= min_expert_tokens {
+            #[expect(clippy::cast_precision_loss, reason = "nt fits f64")]
+            let inv_nt = 1.0 / (nt as f64);
+            let h_mean: Vec<Vec<f64>> = h_sum
+                .into_iter()
+                .map(|mut blk| {
+                    for v in &mut blk {
+                        *v *= inv_nt;
+                    }
+                    blk
+                })
+                .collect();
+            targets.push((e, h_mean));
+        }
+    }
+
+    let mut w2_experts: Vec<Option<Block256LdlqFactors>> = vec![None; n_exp];
+    if !targets.is_empty() {
+        let total_blocks = targets.len() * n_w2_chunks;
+        // Batched GPU 2D FWHT for all active experts' blocks in ONE cuBLAS pass when available!
+        let gpu_rotated: Option<(Vec<Vec<f64>>, Vec<f64>)> =
+            if total_blocks >= 32 && crate::dsv41_ldlq_linalg::cublas_linalg_available() {
+                let mut all_blks = Vec::with_capacity(total_blocks);
+                let mut all_diags = Vec::with_capacity(total_blocks);
+                for (_, h_eff) in &targets {
+                    for blk in h_eff {
+                        let mut tr = 0.0f64;
+                        for r in 0..256 {
+                            tr += blk[r * 256 + r];
+                        }
+                        all_diags.push(f64::from(w2_damp.max(1e-6)) * (tr / 256.0).max(1e-8));
+                        all_blks.push(blk.clone());
+                    }
+                }
+                crate::dsv41_ldlq_linalg::gpu_fwht_2d_blocks_256_f64(&all_blks)
+                    .ok()
+                    .map(|rot| (rot, all_diags))
+            } else {
+                None
+            };
+
+        let n_threads = std::thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .min(targets.len());
+        let per_t = targets.len().div_ceil(n_threads);
+        let mut results: Vec<Vec<(usize, Block256LdlqFactors)>> = vec![Vec::new(); n_threads];
+
+        if let Some((rot_all, diag_all)) = gpu_rotated {
+            std::thread::scope(|scope| {
+                let mut off = 0usize;
+                for out_vec in &mut results {
+                    if off >= targets.len() {
+                        break;
+                    }
+                    let take = per_t.min(targets.len() - off);
+                    let start = off;
+                    off += take;
+                    let tgt_ref = &targets;
+                    let rot_ref = &rot_all;
+                    let diag_ref = &diag_all;
+                    scope.spawn(move || {
+                        for (idx, &(e, _)) in tgt_ref.iter().enumerate().skip(start).take(take) {
+                            let b0 = idx * n_w2_chunks;
+                            let f = Block256LdlqFactors::from_rotated_blocks_f64(
+                                &rot_ref[b0..b0 + n_w2_chunks],
+                                &diag_ref[b0..b0 + n_w2_chunks],
+                                w2_damp,
+                            );
+                            out_vec.push((e, f));
+                        }
+                    });
+                }
+            });
+        } else {
+            std::thread::scope(|scope| {
+                let mut off = 0usize;
+                for out_vec in &mut results {
+                    if off >= targets.len() {
+                        break;
+                    }
+                    let take = per_t.min(targets.len() - off);
+                    let slice = &targets[off..off + take];
+                    off += take;
+                    scope.spawn(move || {
+                        for (e, h_eff) in slice {
+                            let f = Block256LdlqFactors::from_blocks_f64(h_eff, w2_damp);
+                            out_vec.push((*e, f));
+                        }
+                    });
+                }
+            });
+        }
+
+        for batch in results {
+            for (e, f) in batch {
+                w2_experts[e] = Some(f);
+            }
+        }
+    }
+
+    let num_dedicated_w2_experts = w2_experts.iter().filter(|x| x.is_some()).count();
+    let num_pooled_w2_experts = n_exp - num_dedicated_w2_experts;
+    (
+        w2_pooled,
+        w2_experts,
+        num_dedicated_w2_experts,
+        num_pooled_w2_experts,
+    )
+}
+
+/// Collects `H_ffn` (`[hidden, hidden]`) + per-expert block-256 `H_w2` using legacy hard
+/// `min_expert_tokens` fallback (`hw2_shrinkage = 0.0` for backward compatibility).
+/// Prefer [`collect_layer_ldlq_factors_with_config`] to enable Smooth Empirical-Bayes `H_w2`
+/// shrinkage and separate `w2_damp`.
+#[must_use]
 pub fn collect_layer_ldlq_factors(
     cfg: &Dsv41Config,
     lw: &Dsv41LayerWeights,
@@ -1770,8 +2139,32 @@ pub fn collect_layer_ldlq_factors(
     min_expert_tokens: usize,
     active_experts: Option<&[bool]>,
 ) -> LayerLdlqFactors {
-    type ExpertW2Accum = (usize, Vec<Vec<f64>>, Option<Block256LdlqFactors>);
+    let ldlq_cfg = Dsv41LdlqConfig {
+        enabled: true,
+        damp,
+        min_expert_tokens,
+        hw2_shrinkage: 0.0,
+        ..Dsv41LdlqConfig::default()
+    };
+    collect_layer_ldlq_factors_with_config(cfg, lw, x_ffn, seq_len, &ldlq_cfg, active_experts)
+}
 
+/// Collects `H_ffn` (`[hidden, hidden]`) + per-expert block-256 `H_w2` (with Smooth Empirical-Bayes
+/// shrinkage when `ldlq_cfg.hw2_shrinkage > 0.0`, or legacy hard `min_expert_tokens` fallback when
+/// `<= 0.0`) from layer calibration activations `x_ffn` (`[seq_len, hidden]`).
+#[must_use]
+#[expect(
+    clippy::too_many_lines,
+    reason = "collects shared H_ffn, routes tokens, computes exact SwiGLU per-expert block-256 H_w2 in parallel, and builds pooled + EB-shrunk Cholesky factors"
+)]
+pub fn collect_layer_ldlq_factors_with_config(
+    cfg: &Dsv41Config,
+    lw: &Dsv41LayerWeights,
+    x_ffn: &[f32],
+    seq_len: usize,
+    ldlq_cfg: &Dsv41LdlqConfig,
+    active_experts: Option<&[bool]>,
+) -> LayerLdlqFactors {
     let d = cfg.hidden_size;
     let inter = lw.ffn.experts_w1.out_dim();
     let n_exp = lw.ffn.experts_w1.num_experts();
@@ -1780,10 +2173,8 @@ pub fn collect_layer_ldlq_factors(
     assert_eq!(d % 256, 0);
     assert_eq!(inter % 256, 0);
 
-    // 1. Shared Full-Dim H_ffn + ONE Cholesky for W1/W3.
-    let h_ffn = collect_h_ffn_f64(x_ffn, seq_len, d);
-    let w13 = FullDimLdlqFactors::from_hessian_f64(&h_ffn, d, damp);
-    drop(h_ffn);
+    // 1. Shared Full-Dim H_ffn + ONE Cholesky for W1/W3 (fused on GPU when cuBLAS available!).
+    let w13 = FullDimLdlqFactors::from_activations_f32(x_ffn, seq_len, d, ldlq_cfg.damp);
 
     // 2. Route all `seq_len` calibration tokens through exact layer gate.
     let (_, topk) = cfg.moe_counts_for_layer(lw.layer_id);
@@ -1842,8 +2233,7 @@ pub fn collect_layer_ldlq_factors(
         }
     }
 
-    // 3. Parallel per-expert SwiGLU activation + Block-256 H_w2 accumulation.
-    //    Each row of W1[e] and W3[e] is dequantized ONCE across all tokens routed to expert `e`.
+    // 3. Parallel per-expert SwiGLU activation + unnormalized Block-256 H_w2 sum accumulation.
     let non_empty_experts: Vec<usize> = (0..n_exp)
         .filter(|&e| !routed_by_exp[e].is_empty())
         .collect();
@@ -1851,13 +2241,8 @@ pub fn collect_layer_ldlq_factors(
         .map_or(1, std::num::NonZeroUsize::get)
         .min(non_empty_experts.len().max(1));
 
-    // Each expert computes its unnormalized sum blocks (`n_w2_chunks x 256 x 256`), token count,
-    // and optional dedicated `Block256LdlqFactors` when `n_e >= min_expert_tokens` and active.
-    let mut per_exp_blocks: Vec<Option<Vec<Vec<f64>>>> = vec![None; n_exp];
-    let mut w2_experts: Vec<Option<Block256LdlqFactors>> = vec![None; n_exp];
-
     let chunk_e = non_empty_experts.len().div_ceil(n_threads);
-    let mut thread_outputs: Vec<Vec<ExpertW2Accum>> = vec![Vec::new(); n_threads];
+    let mut thread_outputs: Vec<ExpertHSumBatch> = vec![Vec::new(); n_threads];
 
     std::thread::scope(|scope| {
         let mut off = 0usize;
@@ -1880,7 +2265,6 @@ pub fn collect_layer_ldlq_factors(
                     let nt = toks.len();
                     let mut acts = vec![0.0f32; nt * inter];
 
-                    // Single pass over `r in 0..inter`: dequant W1[e, r] and W3[e, r] ONCE for all `nt` tokens!
                     for r in 0..inter {
                         dequant_expert_weight_row(w1_ref, e, r, &mut row_w1);
                         dequant_expert_weight_row(w3_ref, e, r, &mut row_w3);
@@ -1907,7 +2291,6 @@ pub fn collect_layer_ldlq_factors(
                         }
                     }
 
-                    // Accumulate unnormalized Block-256 outer products for expert `e`.
                     let mut h_sum: Vec<Vec<f64>> =
                         (0..n_w2_chunks).map(|_| vec![0.0f64; 256 * 256]).collect();
                     for lt in 0..nt {
@@ -1924,7 +2307,6 @@ pub fn collect_layer_ldlq_factors(
                             }
                         }
                     }
-                    // Symmetrize upper triangle.
                     for hb in &mut h_sum {
                         for i in 0..256 {
                             for j in 0..i {
@@ -1932,57 +2314,28 @@ pub fn collect_layer_ldlq_factors(
                             }
                         }
                     }
-
-                    let want_dedicated = nt >= min_expert_tokens
-                        && active_experts.is_none_or(|m| m.get(e).copied().unwrap_or(false));
-                    let dedicated = if want_dedicated {
-                        #[expect(clippy::cast_precision_loss, reason = "nt fits f64")]
-                        let recip_count = 1.0 / (nt as f64);
-                        let h_mean: Vec<Vec<f64>> = h_sum
-                            .iter()
-                            .map(|blk| blk.iter().map(|&v| v * recip_count).collect())
-                            .collect();
-                        Some(Block256LdlqFactors::from_blocks_f64(&h_mean, damp))
-                    } else {
-                        None
-                    };
-                    out_vec.push((e, h_sum, dedicated));
+                    out_vec.push((e, nt, h_sum));
                 }
             });
         }
     });
 
-    let mut total_routed_pairs = 0usize;
-    let mut pooled_sum: Vec<Vec<f64>> = (0..n_w2_chunks).map(|_| vec![0.0f64; 256 * 256]).collect();
+    let mut per_exp_sums: Vec<Option<(usize, Vec<Vec<f64>>)>> = vec![None; n_exp];
     for batch in thread_outputs {
-        for (e, h_sum, dedicated) in batch {
-            total_routed_pairs += routed_by_exp[e].len();
-            for ch in 0..n_w2_chunks {
-                for (dst, &src) in pooled_sum[ch].iter_mut().zip(&h_sum[ch]) {
-                    *dst += src;
-                }
-            }
-            per_exp_blocks[e] = Some(h_sum);
-            w2_experts[e] = dedicated;
+        for (e, nt, h_sum) in batch {
+            per_exp_sums[e] = Some((nt, h_sum));
         }
     }
-    drop(per_exp_blocks);
 
-    let w2_pooled = if total_routed_pairs > 0 {
-        #[expect(clippy::cast_precision_loss, reason = "total_routed_pairs fits f64")]
-        let inv_tot = 1.0 / (total_routed_pairs as f64);
-        for blk in &mut pooled_sum {
-            for v in blk.iter_mut() {
-                *v *= inv_tot;
-            }
-        }
-        Block256LdlqFactors::from_blocks_f64(&pooled_sum, damp)
-    } else {
-        Block256LdlqFactors::identity(inter, damp)
-    };
-
-    let num_dedicated_w2_experts = w2_experts.iter().filter(|x| x.is_some()).count();
-    let num_pooled_w2_experts = n_exp - num_dedicated_w2_experts;
+    let (w2_pooled, w2_experts, num_dedicated_w2_experts, num_pooled_w2_experts) =
+        finalize_w2_factors_from_expert_sums(
+            per_exp_sums,
+            inter,
+            ldlq_cfg.effective_w2_damp(),
+            ldlq_cfg.min_expert_tokens,
+            ldlq_cfg.hw2_shrinkage,
+            active_experts,
+        );
 
     LayerLdlqFactors {
         w13,
@@ -2039,15 +2392,10 @@ pub fn collect_w13_ldlq_factors_compensated(
     FullDimLdlqFactors::from_hessian_f64(&h_qq, dim, damp).with_comp_rot(comp_rot)
 }
 
-/// Collects per-expert Block-256 `W2` LDLQ factors (plus pooled fallback) directly from a
-/// GPU-captured routed SwiGLU activation buffer (`GpuMoeSwigluCapture`).
-///
-/// Returns `(w2_pooled, w2_experts, num_dedicated_w2_experts, num_pooled_w2_experts)`.
+/// Collects per-expert Block-256 `W2` LDLQ factors using legacy hard `min_expert_tokens` fallback
+/// (`hw2_shrinkage = 0.0`). Prefer [`collect_w2_ldlq_factors_from_gpu_swiglu_with_config`] for
+/// Smooth Empirical-Bayes shrinkage and configurable `w2_damp`.
 #[must_use]
-#[expect(
-    clippy::too_many_lines,
-    reason = "computes parallel per-expert block-256 H_w2 outer products and pooled fallback directly from GPU SwiGLU captures"
-)]
 pub fn collect_w2_ldlq_factors_from_gpu_swiglu(
     cfg: &Dsv41Config,
     capture: &GpuMoeSwigluCapture,
@@ -2060,8 +2408,31 @@ pub fn collect_w2_ldlq_factors_from_gpu_swiglu(
     usize,
     usize,
 ) {
-    type ExpertW2Accum = (usize, Vec<Vec<f64>>, Option<Block256LdlqFactors>);
+    let ldlq_cfg = Dsv41LdlqConfig {
+        enabled: true,
+        damp,
+        min_expert_tokens,
+        hw2_shrinkage: 0.0,
+        ..Dsv41LdlqConfig::default()
+    };
+    collect_w2_ldlq_factors_from_gpu_swiglu_with_config(cfg, capture, &ldlq_cfg, active_experts)
+}
 
+/// Collects per-expert Block-256 `W2` LDLQ factors (plus pooled fallback) directly from a
+/// GPU-captured routed SwiGLU activation buffer (`GpuMoeSwigluCapture`), honoring Smooth
+/// Empirical-Bayes `hw2_shrinkage` and `w2_damp` from `ldlq_cfg`.
+#[must_use]
+pub fn collect_w2_ldlq_factors_from_gpu_swiglu_with_config(
+    cfg: &Dsv41Config,
+    capture: &GpuMoeSwigluCapture,
+    ldlq_cfg: &Dsv41LdlqConfig,
+    active_experts: Option<&[bool]>,
+) -> (
+    Block256LdlqFactors,
+    Vec<Option<Block256LdlqFactors>>,
+    usize,
+    usize,
+) {
     let inter = capture.inter_dim;
     let n_exp = capture.num_experts;
     let seq_len = capture.seq_len;
@@ -2074,7 +2445,6 @@ pub fn collect_w2_ldlq_factors_from_gpu_swiglu(
     assert_eq!(capture.expert_hidden.len(), n_slots * inter);
     assert!(inter.is_multiple_of(256));
 
-    // Group GPU-routed `(slot, route_w)` assignments by expert.
     let mut routed_by_exp: Vec<Vec<(usize, f32)>> = vec![Vec::new(); n_exp];
     for (slot, (&eid, &rw)) in capture
         .topk_ids
@@ -2088,7 +2458,6 @@ pub fn collect_w2_ldlq_factors_from_gpu_swiglu(
         }
     }
 
-    // Parallel per-expert Block-256 H_w2 accumulation directly from GPU SwiGLU activations.
     let non_empty_experts: Vec<usize> = (0..n_exp)
         .filter(|&e| !routed_by_exp[e].is_empty())
         .collect();
@@ -2096,9 +2465,8 @@ pub fn collect_w2_ldlq_factors_from_gpu_swiglu(
         .map_or(1, std::num::NonZeroUsize::get)
         .min(non_empty_experts.len().max(1));
 
-    let mut w2_experts: Vec<Option<Block256LdlqFactors>> = vec![None; n_exp];
     let chunk_e = non_empty_experts.len().div_ceil(n_threads);
-    let mut thread_outputs: Vec<Vec<ExpertW2Accum>> = vec![Vec::new(); n_threads];
+    let mut thread_outputs: Vec<ExpertHSumBatch> = vec![Vec::new(); n_threads];
 
     std::thread::scope(|scope| {
         let mut off = 0usize;
@@ -2139,64 +2507,32 @@ pub fn collect_w2_ldlq_factors_from_gpu_swiglu(
                             }
                         }
                     }
-                    let want_dedicated = nt >= min_expert_tokens
-                        && active_experts.is_none_or(|m| m.get(e).copied().unwrap_or(false));
-                    let dedicated = if want_dedicated {
-                        #[expect(clippy::cast_precision_loss, reason = "nt fits f64")]
-                        let recip_count = 1.0 / (nt as f64);
-                        let h_mean: Vec<Vec<f64>> = h_sum
-                            .iter()
-                            .map(|blk| blk.iter().map(|&v| v * recip_count).collect())
-                            .collect();
-                        Some(Block256LdlqFactors::from_blocks_f64(&h_mean, damp))
-                    } else {
-                        None
-                    };
-                    out_vec.push((e, h_sum, dedicated));
+                    out_vec.push((e, nt, h_sum));
                 }
             });
         }
     });
 
-    let mut total_routed_pairs = 0usize;
-    let mut pooled_sum: Vec<Vec<f64>> = (0..n_w2_chunks).map(|_| vec![0.0f64; 256 * 256]).collect();
+    let mut per_exp_sums: Vec<Option<(usize, Vec<Vec<f64>>)>> = vec![None; n_exp];
     for batch in thread_outputs {
-        for (e, h_sum, dedicated) in batch {
-            total_routed_pairs += routed_by_exp[e].len();
-            for ch in 0..n_w2_chunks {
-                for (dst, &src) in pooled_sum[ch].iter_mut().zip(&h_sum[ch]) {
-                    *dst += src;
-                }
-            }
-            w2_experts[e] = dedicated;
+        for (e, nt, h_sum) in batch {
+            per_exp_sums[e] = Some((nt, h_sum));
         }
     }
 
-    let w2_pooled = if total_routed_pairs > 0 {
-        #[expect(clippy::cast_precision_loss, reason = "total_routed_pairs fits f64")]
-        let inv_tot = 1.0 / (total_routed_pairs as f64);
-        for blk in &mut pooled_sum {
-            for v in blk.iter_mut() {
-                *v *= inv_tot;
-            }
-        }
-        Block256LdlqFactors::from_blocks_f64(&pooled_sum, damp)
-    } else {
-        Block256LdlqFactors::identity(inter, damp)
-    };
-
-    let num_dedicated_w2_experts = w2_experts.iter().filter(|x| x.is_some()).count();
-    let num_pooled_w2_experts = n_exp - num_dedicated_w2_experts;
-    (
-        w2_pooled,
-        w2_experts,
-        num_dedicated_w2_experts,
-        num_pooled_w2_experts,
+    finalize_w2_factors_from_expert_sums(
+        per_exp_sums,
+        inter,
+        ldlq_cfg.effective_w2_damp(),
+        ldlq_cfg.min_expert_tokens,
+        ldlq_cfg.hw2_shrinkage,
+        active_experts,
     )
 }
 
 /// Collects `H_ffn` + per-expert block-256 `H_w2` Cholesky factors directly from GPU-captured
-/// routed SwiGLU activations (`GpuMoeSwigluCapture`), eliminating CPU `W1`/`W3` replay.
+/// routed SwiGLU activations (`GpuMoeSwigluCapture`) using legacy hard `min_expert_tokens`
+/// fallback (`hw2_shrinkage = 0.0`).
 #[must_use]
 pub fn collect_layer_ldlq_factors_from_gpu_swiglu(
     cfg: &Dsv41Config,
@@ -2205,22 +2541,34 @@ pub fn collect_layer_ldlq_factors_from_gpu_swiglu(
     min_expert_tokens: usize,
     active_experts: Option<&[bool]>,
 ) -> LayerLdlqFactors {
+    let ldlq_cfg = Dsv41LdlqConfig {
+        enabled: true,
+        damp,
+        min_expert_tokens,
+        hw2_shrinkage: 0.0,
+        ..Dsv41LdlqConfig::default()
+    };
+    collect_layer_ldlq_factors_from_gpu_swiglu_with_config(cfg, capture, &ldlq_cfg, active_experts)
+}
+
+/// Collects `H_ffn` + per-expert block-256 `H_w2` Cholesky factors directly from GPU-captured
+/// routed SwiGLU activations (`GpuMoeSwigluCapture`), honoring all [`Dsv41LdlqConfig`]
+/// hyperparameters (`damp`, `w2_damp`, `hw2_shrinkage`, `min_expert_tokens`).
+#[must_use]
+pub fn collect_layer_ldlq_factors_from_gpu_swiglu_with_config(
+    cfg: &Dsv41Config,
+    capture: &GpuMoeSwigluCapture,
+    ldlq_cfg: &Dsv41LdlqConfig,
+    active_experts: Option<&[bool]>,
+) -> LayerLdlqFactors {
     let d = cfg.hidden_size;
     assert_eq!(capture.x_ffn.len(), capture.seq_len * d);
     assert!(d.is_multiple_of(256));
 
-    let h_ffn = collect_h_ffn_f64(&capture.x_ffn, capture.seq_len, d);
-    let w13 = FullDimLdlqFactors::from_hessian_f64(&h_ffn, d, damp);
-    drop(h_ffn);
-
+    let w13 =
+        FullDimLdlqFactors::from_activations_f32(&capture.x_ffn, capture.seq_len, d, ldlq_cfg.damp);
     let (w2_pooled, w2_experts, num_dedicated_w2_experts, num_pooled_w2_experts) =
-        collect_w2_ldlq_factors_from_gpu_swiglu(
-            cfg,
-            capture,
-            damp,
-            min_expert_tokens,
-            active_experts,
-        );
+        collect_w2_ldlq_factors_from_gpu_swiglu_with_config(cfg, capture, ldlq_cfg, active_experts);
 
     LayerLdlqFactors {
         w13,
@@ -2233,10 +2581,7 @@ pub fn collect_layer_ldlq_factors_from_gpu_swiglu(
 
 /// Collects Cross-Layer & Intra-Layer Ridge Drift Compensated Hybrid LDLQ factors directly from
 /// GPU-captured drifted routed SwiGLU activations (`capture_q`, evaluated on `X_q`) and reference
-/// (unquantized) layer FFN inputs `x_ref`:
-/// - `w13` uses `H_qq = (1/N) X_q^T X_q` for its Full-Dim Cholesky AND attaches
-///   `T_rot = H_256 (I + comp_alpha * M_delta^T) H_256` computed from `(X_q, X_ref)`,
-/// - `w2_pooled` / `w2_experts` use the drifted routed SwiGLU activations from `capture_q`.
+/// (unquantized) layer FFN inputs `x_ref`.
 #[must_use]
 #[expect(
     clippy::too_many_arguments,
@@ -2252,6 +2597,36 @@ pub fn collect_layer_ldlq_factors_compensated_from_gpu_swiglu(
     comp_damp: f32,
     active_experts: Option<&[bool]>,
 ) -> LayerLdlqFactors {
+    let ldlq_cfg = Dsv41LdlqConfig {
+        enabled: true,
+        damp,
+        min_expert_tokens,
+        hw2_shrinkage: 0.0,
+        compensated: true,
+        comp_alpha,
+        comp_damp,
+        ..Dsv41LdlqConfig::default()
+    };
+    collect_layer_ldlq_factors_compensated_from_gpu_swiglu_with_config(
+        cfg,
+        capture_q,
+        x_ref,
+        &ldlq_cfg,
+        active_experts,
+    )
+}
+
+/// Collects Cross-Layer & Intra-Layer Ridge Drift Compensated Hybrid LDLQ factors directly from
+/// GPU-captured drifted routed SwiGLU activations (`capture_q`) and reference inputs `x_ref`,
+/// honoring all [`Dsv41LdlqConfig`] hyperparameters (`damp`, `w2_damp`, `hw2_shrinkage`, etc.).
+#[must_use]
+pub fn collect_layer_ldlq_factors_compensated_from_gpu_swiglu_with_config(
+    cfg: &Dsv41Config,
+    capture_q: &GpuMoeSwigluCapture,
+    x_ref: &[f32],
+    ldlq_cfg: &Dsv41LdlqConfig,
+    active_experts: Option<&[bool]>,
+) -> LayerLdlqFactors {
     let d = cfg.hidden_size;
     let seq_len = capture_q.seq_len;
     assert_eq!(capture_q.x_ffn.len(), seq_len * d);
@@ -2262,16 +2637,15 @@ pub fn collect_layer_ldlq_factors_compensated_from_gpu_swiglu(
         x_ref,
         seq_len,
         d,
-        damp,
-        comp_alpha,
-        comp_damp,
+        ldlq_cfg.damp,
+        ldlq_cfg.comp_alpha,
+        ldlq_cfg.comp_damp,
     );
     let (w2_pooled, w2_experts, num_dedicated_w2_experts, num_pooled_w2_experts) =
-        collect_w2_ldlq_factors_from_gpu_swiglu(
+        collect_w2_ldlq_factors_from_gpu_swiglu_with_config(
             cfg,
             capture_q,
-            damp,
-            min_expert_tokens,
+            ldlq_cfg,
             active_experts,
         );
 

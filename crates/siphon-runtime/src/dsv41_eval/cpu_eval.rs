@@ -9,7 +9,7 @@ use super::gpu_eval::{build_init_h_bf16, eval_dsv41_streaming_gpu, run_multi_rec
 use super::{
     Dsv41EvalQuantOverride, Dsv41MultiRecipeEvalConfig, Dsv41RefLogits, Dsv41StreamingEvalConfig,
     Dsv41StreamingEvalReport, compare_logits_against_ref, estimate_dsv41_size,
-    quant_sim::quantize_expert_slab_on_the_fly,
+    quant_sim::quantize_expert_slab_on_the_fly_with_cfg,
     ref_logits::DEFAULT_REF_TOP_K,
     runner::{CpuDenseNvfp4Overrides, StreamingDsv41Runner},
 };
@@ -19,7 +19,7 @@ use crate::{
         Dsv41Config,
         weights::{Dsv41ExpertWeight, Dsv41LayerWeights, Dsv41ModelWeights, SafetensorsShardIndex},
     },
-    dsv41_ldlq::{Dsv41LdlqConfig, LdlqExpertProj, collect_layer_ldlq_factors},
+    dsv41_ldlq::{Dsv41LdlqConfig, LdlqExpertProj, collect_layer_ldlq_factors_with_config},
     dsv41_pack::{AutoAbsVqQuantizer, Dsv41QuantManifest},
     engram::{EngramDiskStore, load_or_build_compressed_token_map},
 };
@@ -247,25 +247,23 @@ fn run_multi_recipe_layer_cpu(
         let w2_mask = (!w2_ldlq_active.is_empty()).then_some(w2_ldlq_active.as_slice());
         if let (Some(cr), Some(cpre)) = (cal_runner.as_deref(), cal_pre.as_ref()) {
             let cal_len = cr.seq_len.min(ldlq_cfg.cal_tokens.max(1));
-            Some(collect_layer_ldlq_factors(
+            Some(collect_layer_ldlq_factors_with_config(
                 cfg,
                 lw,
                 &cpre.x_in[..cal_len * cfg.hidden_size],
                 cal_len,
-                ldlq_cfg.damp,
-                ldlq_cfg.min_expert_tokens,
+                ldlq_cfg,
                 w2_mask,
             ))
         } else {
             let ref_idx = recipes.iter().position(Option::is_none).unwrap_or(0);
             let cal_len = runners[ref_idx].seq_len.min(ldlq_cfg.cal_tokens.max(1));
-            Some(collect_layer_ldlq_factors(
+            Some(collect_layer_ldlq_factors_with_config(
                 cfg,
                 lw,
                 &pre_states[ref_idx].x_in[..cal_len * cfg.hidden_size],
                 cal_len,
-                ldlq_cfg.damp,
-                ldlq_cfg.min_expert_tokens,
+                ldlq_cfg,
                 w2_mask,
             ))
         }
@@ -298,13 +296,14 @@ fn run_multi_recipe_layer_cpu(
             } else {
                 None
             };
-            let q = quantize_expert_slab_on_the_fly(
+            let q = quantize_expert_slab_on_the_fly_with_cfg(
                 src_slab,
                 fmt,
                 gs,
                 auto_quant,
                 Some(mask),
                 ldlq_ctx,
+                ldlq_cfg,
             )?;
             quant_slabs.insert((*p_idx, *key), q);
         }
@@ -1028,6 +1027,21 @@ pub fn eval_dsv41_streaming_cpu(
     eval_cfg: &Dsv41StreamingEvalConfig,
     tokens: &[u32],
 ) -> Result<Dsv41StreamingEvalReport> {
+    if eval_cfg.cal_tokens.is_some() {
+        let multi_cfg = Dsv41MultiRecipeEvalConfig {
+            model_dir: eval_cfg.model_dir.clone(),
+            recipes: vec![eval_cfg.quant_override.clone()],
+            ref_logits_path: eval_cfg.ref_logits_path.clone(),
+            engram_cache_bytes: eval_cfg.engram_cache_bytes,
+            use_gpu_forward: false,
+            use_gpu_quant: eval_cfg.use_gpu_quant,
+            ldlq: eval_cfg.ldlq.clone(),
+            cal_tokens: eval_cfg.cal_tokens.clone(),
+            verbose: eval_cfg.verbose,
+        };
+        let mut reps = eval_dsv41_multi_recipe_streaming_inner(&multi_cfg, tokens, false)?;
+        return Ok(reps.remove(0));
+    }
     let t0 = Instant::now();
     ensure!(
         tokens.len() >= 2,

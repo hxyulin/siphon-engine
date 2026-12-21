@@ -4,7 +4,9 @@ use anyhow::{Result, ensure};
 
 use super::{
     Dsv41EvalQuantOverride,
-    quant_sim::{detect_active_experts, quantize_expert_slab_on_the_fly, simulate_linear_nvfp4},
+    quant_sim::{
+        detect_active_experts, quantize_expert_slab_on_the_fly_with_cfg, simulate_linear_nvfp4,
+    },
 };
 use crate::{
     absvq::MoeMatrixFormat,
@@ -17,7 +19,7 @@ use crate::{
         },
         weights::{Dsv41LayerWeights, Dsv41LinearWeight, Dsv41MoeWeights},
     },
-    dsv41_ldlq::{Dsv41LdlqConfig, LdlqExpertProj, collect_layer_ldlq_factors},
+    dsv41_ldlq::{Dsv41LdlqConfig, LdlqExpertProj, collect_layer_ldlq_factors_with_config},
     dsv41_pack::AutoAbsVqQuantizer,
     engram::NgramHashState,
 };
@@ -185,41 +187,43 @@ impl StreamingDsv41Runner {
                 });
             let ldlq_factors = if needs_ldlq {
                 let cal_len = self.seq_len.min(ldlq_cfg.cal_tokens.max(1));
-                Some(collect_layer_ldlq_factors(
+                Some(collect_layer_ldlq_factors_with_config(
                     cfg,
                     lw,
                     &pre.x_in[..cal_len * cfg.hidden_size],
                     cal_len,
-                    ldlq_cfg.damp,
-                    ldlq_cfg.min_expert_tokens,
+                    ldlq_cfg,
                     Some(&pre.active_mask),
                 ))
             } else {
                 None
             };
-            lw.ffn.experts_w1 = quantize_expert_slab_on_the_fly(
+            lw.ffn.experts_w1 = quantize_expert_slab_on_the_fly_with_cfg(
                 &lw.ffn.experts_w1,
                 w1_f,
                 gs,
                 auto_quant,
                 Some(&pre.active_mask),
                 ldlq_factors.as_ref().map(|f| (LdlqExpertProj::W1, f)),
+                ldlq_cfg,
             )?;
-            lw.ffn.experts_w3 = quantize_expert_slab_on_the_fly(
+            lw.ffn.experts_w3 = quantize_expert_slab_on_the_fly_with_cfg(
                 &lw.ffn.experts_w3,
                 w3_f,
                 gs,
                 auto_quant,
                 Some(&pre.active_mask),
                 ldlq_factors.as_ref().map(|f| (LdlqExpertProj::W3, f)),
+                ldlq_cfg,
             )?;
-            lw.ffn.experts_w2 = quantize_expert_slab_on_the_fly(
+            lw.ffn.experts_w2 = quantize_expert_slab_on_the_fly_with_cfg(
                 &lw.ffn.experts_w2,
                 w2_f,
                 gs,
                 auto_quant,
                 Some(&pre.active_mask),
                 ldlq_factors.as_ref().map(|f| (LdlqExpertProj::W2, f)),
+                ldlq_cfg,
             )?;
         }
         self.run_layer_moe(cfg, &lw.ffn, layer_id, pre);

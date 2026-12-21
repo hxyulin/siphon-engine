@@ -12,7 +12,7 @@ use super::{
         MoeSlabKey, eval_dsv41_multi_recipe_streaming_inner, eval_dsv41_multi_recipe_weights,
         merge_active_mask, proj_from_idx, recipe_slab_triple,
     },
-    quant_sim::quantize_expert_slab_on_the_fly,
+    quant_sim::quantize_expert_slab_on_the_fly_with_cfg,
 };
 use crate::{
     dsv41::{
@@ -21,9 +21,10 @@ use crate::{
         weights::{Dsv41LayerWeights, Dsv41LinearWeight, Dsv41ModelWeights},
     },
     dsv41_ldlq::{
-        Block256LdlqFactors, Dsv41LdlqConfig, LayerLdlqFactors, collect_layer_ldlq_factors,
-        collect_layer_ldlq_factors_from_gpu_swiglu, collect_w2_ldlq_factors_from_gpu_swiglu,
-        collect_w13_ldlq_factors_compensated,
+        Block256LdlqFactors, Dsv41LdlqConfig, LayerLdlqFactors,
+        collect_layer_ldlq_factors_from_gpu_swiglu_with_config,
+        collect_layer_ldlq_factors_with_config,
+        collect_w2_ldlq_factors_from_gpu_swiglu_with_config, collect_w13_ldlq_factors_compensated,
     },
     dsv41_pack::AutoAbsVqQuantizer,
 };
@@ -43,7 +44,7 @@ pub fn eval_dsv41_streaming_gpu(
         use_gpu_forward: true,
         use_gpu_quant: eval_cfg.use_gpu_quant,
         ldlq: eval_cfg.ldlq.clone(),
-        cal_tokens: None,
+        cal_tokens: eval_cfg.cal_tokens.clone(),
         verbose: eval_cfg.verbose,
     };
     let mut reps = eval_dsv41_multi_recipe_streaming_inner(&multi_cfg, tokens, true)?;
@@ -249,12 +250,8 @@ pub(super) fn run_multi_recipe_layer_gpu(
                 ldlq_cfg.cal_tokens,
             )?;
             let w2_mask = (!w2_ldlq_active.is_empty()).then_some(w2_ldlq_active.as_slice());
-            let f = collect_layer_ldlq_factors_from_gpu_swiglu(
-                cfg,
-                &capture,
-                ldlq_cfg.damp,
-                ldlq_cfg.min_expert_tokens,
-                w2_mask,
+            let f = collect_layer_ldlq_factors_from_gpu_swiglu_with_config(
+                cfg, &capture, ldlq_cfg, w2_mask,
             );
             quant_secs += qt.elapsed().as_secs_f64();
             Some(f)
@@ -279,15 +276,8 @@ pub(super) fn run_multi_recipe_layer_gpu(
         let (x_ffn, cal_seq_n) =
             cuda_eval.download_recipe_x_in_f32(cal_src, ldlq_cfg.cal_tokens)?;
         let w2_mask = (!w2_ldlq_active.is_empty()).then_some(w2_ldlq_active.as_slice());
-        let factors = collect_layer_ldlq_factors(
-            cfg,
-            lw,
-            &x_ffn,
-            cal_seq_n,
-            ldlq_cfg.damp,
-            ldlq_cfg.min_expert_tokens,
-            w2_mask,
-        );
+        let factors =
+            collect_layer_ldlq_factors_with_config(cfg, lw, &x_ffn, cal_seq_n, ldlq_cfg, w2_mask);
         quant_secs += qt.elapsed().as_secs_f64();
         Some(factors)
     } else {
@@ -320,8 +310,8 @@ pub(super) fn run_multi_recipe_layer_gpu(
                         } else {
                             None
                         };
-                        let q_host = quantize_expert_slab_on_the_fly(
-                            src_slab, fmt, gs, auto_quant, mask, ldlq_ctx,
+                        let q_host = quantize_expert_slab_on_the_fly_with_cfg(
+                            src_slab, fmt, gs, auto_quant, mask, ldlq_ctx, ldlq_cfg,
                         )?;
                         let slab = cuda_eval.upload_expert_slab(&q_host)?;
                         drop(q_host);
@@ -427,7 +417,7 @@ pub(super) fn run_multi_recipe_layer_gpu(
             );
             let mut comp_factors = LayerLdlqFactors {
                 w13,
-                w2_pooled: Block256LdlqFactors::identity(inter_dim, ldlq_cfg.damp),
+                w2_pooled: Block256LdlqFactors::identity(inter_dim, ldlq_cfg.effective_w2_damp()),
                 w2_experts: Vec::new(),
                 num_dedicated_w2_experts: 0,
                 num_pooled_w2_experts: n_exp,
@@ -441,13 +431,14 @@ pub(super) fn run_multi_recipe_layer_gpu(
                     ldlq,
                 } => {
                     let ldlq_ctx = ldlq.then_some((proj_from_idx(0), &comp_factors));
-                    let q_host = quantize_expert_slab_on_the_fly(
+                    let q_host = quantize_expert_slab_on_the_fly_with_cfg(
                         &lw.ffn.experts_w1,
                         fmt,
                         gs,
                         auto_quant,
                         Some(&merged_mask),
                         ldlq_ctx,
+                        ldlq_cfg,
                     )?;
                     cuda_eval.upload_expert_slab(&q_host)?
                 }
@@ -460,13 +451,14 @@ pub(super) fn run_multi_recipe_layer_gpu(
                     ldlq,
                 } => {
                     let ldlq_ctx = ldlq.then_some((proj_from_idx(1), &comp_factors));
-                    let q_host = quantize_expert_slab_on_the_fly(
+                    let q_host = quantize_expert_slab_on_the_fly_with_cfg(
                         &lw.ffn.experts_w3,
                         fmt,
                         gs,
                         auto_quant,
                         Some(&merged_mask),
                         ldlq_ctx,
+                        ldlq_cfg,
                     )?;
                     cuda_eval.upload_expert_slab(&q_host)?
                 }
@@ -500,11 +492,10 @@ pub(super) fn run_multi_recipe_layer_gpu(
                             ldlq_cfg.cal_tokens,
                         )?;
                         let (w2_pooled, w2_experts, n_ded, n_pool) =
-                            collect_w2_ldlq_factors_from_gpu_swiglu(
+                            collect_w2_ldlq_factors_from_gpu_swiglu_with_config(
                                 cfg,
                                 &capture_q,
-                                ldlq_cfg.damp,
-                                ldlq_cfg.min_expert_tokens,
+                                ldlq_cfg,
                                 Some(&merged_mask),
                             );
                         comp_factors.w2_pooled = w2_pooled;
@@ -513,13 +504,14 @@ pub(super) fn run_multi_recipe_layer_gpu(
                         comp_factors.num_pooled_w2_experts = n_pool;
                     }
                     let ldlq_ctx = ldlq.then_some((proj_from_idx(2), &comp_factors));
-                    let q_host = quantize_expert_slab_on_the_fly(
+                    let q_host = quantize_expert_slab_on_the_fly_with_cfg(
                         &lw.ffn.experts_w2,
                         fmt,
                         gs,
                         auto_quant,
                         Some(&merged_mask),
                         ldlq_ctx,
+                        ldlq_cfg,
                     )?;
                     let slab = cuda_eval.upload_expert_slab(&q_host)?;
                     quant_secs += qt_w2.elapsed().as_secs_f64();

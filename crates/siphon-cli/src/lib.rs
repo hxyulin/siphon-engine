@@ -499,29 +499,51 @@ mod tests {
         assert_eq!(list[9], "spark-1x-extreme");
         assert!(mm.get_flag("cpu"));
         assert!(mm.get_flag("ldlq"));
-        assert_eq!(mm.get_one::<f32>("ldlq_damp"), Some(&0.20));
+        assert_eq!(mm.get_one::<f64>("ldlq_damp"), Some(&0.20));
+        assert_eq!(mm.get_one::<f64>("ldlq_hw2_shrinkage"), Some(&16.0));
+        assert_eq!(
+            mm.get_one::<String>("output_gain_correction")
+                .map(String::as_str),
+            Some("off")
+        );
+        assert!(!mm.get_flag("ldlq_joint_scale_refit"));
         assert_eq!(mm.get_one::<usize>("ldlq_cal_tokens"), Some(&512));
         assert_eq!(mm.get_one::<usize>("max_tokens"), Some(&128));
 
         let m_pack_ldlq = command()
             .try_get_matches_from([
                 "siphon",
-                "pack",
+                "pack-dsv41",
                 "/tmp/src_ds41",
                 "/tmp/dst_ds41",
                 "--recipe",
                 "spark-2x-2.4bpw-asym",
                 "--ldlq",
                 "--ldlq-damp",
-                "0.20",
+                "0.50",
+                "--ldlq-w2-damp",
+                "0.10",
+                "--ldlq-hw2-shrinkage",
+                "24.0",
+                "--output-gain-correction",
+                "hessian",
+                "--ldlq-joint-scale-refit",
                 "--ldlq-cal-tokens",
-                "512",
+                "2048",
             ])
-            .expect("pack --recipe spark-2x-2.4bpw-asym --ldlq should parse");
+            .expect("pack-dsv41 --recipe spark-2x-2.4bpw-asym --ldlq should parse");
         let (sub_pl, plm) = m_pack_ldlq.subcommand().expect("pack");
         assert_eq!(sub_pl, "pack");
         assert!(plm.get_flag("ldlq"));
-        assert_eq!(plm.get_one::<f32>("ldlq_damp"), Some(&0.20));
-        assert_eq!(plm.get_one::<usize>("ldlq_cal_tokens"), Some(&512));
+        assert_eq!(plm.get_one::<f64>("ldlq_damp"), Some(&0.50));
+        assert_eq!(plm.get_one::<f64>("ldlq_w2_damp"), Some(&0.10));
+        assert_eq!(plm.get_one::<f64>("ldlq_hw2_shrinkage"), Some(&24.0));
+        assert_eq!(
+            plm.get_one::<String>("output_gain_correction")
+                .map(String::as_str),
+            Some("hessian")
+        );
+        assert!(plm.get_flag("ldlq_joint_scale_refit"));
+        assert_eq!(plm.get_one::<usize>("ldlq_cal_tokens"), Some(&2048));
     }
 }

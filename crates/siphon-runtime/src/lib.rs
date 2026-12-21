@@ -44,6 +44,8 @@ pub mod dflash2_generic;
 pub mod dsv41;
 pub mod dsv41_eval;
 pub mod dsv41_ldlq;
+pub mod dsv41_ldlq_linalg;
+pub mod dsv41_ldlq_post;
 pub mod dsv41_pack;
 pub mod engram;
 pub mod host_sampling;

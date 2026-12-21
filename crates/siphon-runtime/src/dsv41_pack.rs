@@ -1644,7 +1644,7 @@ pub fn pack_dsv41_checkpoint(
         let layer_t0 = Instant::now();
         let (w1_fmt, w3_fmt, w2_fmt) = opts.recipe.layer_formats_for_layer(l, num_hidden_layers);
         let ldlq_factors = if let Some(ref mut streamer) = cal_streamer {
-            Some(streamer.collect_layer_factors(l, opts.ldlq.damp, opts.ldlq.min_expert_tokens)?)
+            Some(streamer.collect_layer_factors(l, &opts.ldlq)?)
         } else {
             None
         };
@@ -1775,6 +1775,7 @@ pub fn pack_dsv41_checkpoint(
                     &mut writer,
                     gpu_packer.as_ref(),
                     ldlq_factors.as_ref(),
+                    &opts.ldlq,
                 )?;
             }
 
@@ -2035,8 +2036,7 @@ fn pack_dsv41_delta(
         if let Some(ref mut streamer) = cal_streamer
             && cached_ldlq.as_ref().is_none_or(|(cl, _)| *cl != l)
         {
-            let lf =
-                streamer.collect_layer_factors(l, opts.ldlq.damp, opts.ldlq.min_expert_tokens)?;
+            let lf = streamer.collect_layer_factors(l, &opts.ldlq)?;
             cached_ldlq = Some((l, lf));
         }
 
@@ -2053,6 +2053,7 @@ fn pack_dsv41_delta(
             &mut tmp_writer,
             gpu_packer.as_ref(),
             cached_ldlq.as_ref().map(|(_, lf)| lf),
+            &opts.ldlq,
         )?;
 
         // Prefix `siphon-delta-...` sorts lexicographically AFTER `model-...` so
@@ -2196,6 +2197,7 @@ fn pack_layer_expert_proj(
     writer: &mut StreamingShardWriter,
     gpu_packer: Option<&GpuAbsVqPacker>,
     ldlq_factors: Option<&LayerLdlqFactors>,
+    ldlq_cfg: &Dsv41LdlqConfig,
 ) -> Result<()> {
     let first_weight_key = exp_map
         .get(&(0, proj.to_owned(), "weight".to_owned()))
@@ -2276,7 +2278,7 @@ fn pack_layer_expert_proj(
                 in_dim.is_multiple_of(256),
                 "layer {layer_id} `{proj}` in_dim ({in_dim}) must be a multiple of 256 for {target_fmt:?}"
             );
-            let (q_bytes, s_bytes) = if let Some(lf) = ldlq_factors {
+            let (q_bytes, mut s_bytes) = if let Some(lf) = ldlq_factors {
                 let ldlq_proj = match proj {
                     "w2" => LdlqExpertProj::W2,
                     "w3" => LdlqExpertProj::W3,
@@ -2473,6 +2475,26 @@ fn pack_layer_expert_proj(
                     _ => unreachable!(),
                 }
             };
+            let ldlq_proj = match proj {
+                "w2" => LdlqExpertProj::W2,
+                "w3" => LdlqExpertProj::W3,
+                _ => LdlqExpertProj::W1,
+            };
+            crate::dsv41_ldlq_post::postprocess_nvfp4_quantized_slab(
+                target_fmt,
+                &nvfp4_q,
+                &nvfp4_s,
+                &gs2,
+                n_experts,
+                out_dim,
+                in_dim,
+                group_shift,
+                &q_bytes,
+                &mut s_bytes,
+                None,
+                ldlq_factors.map(|lf| (ldlq_proj, lf)),
+                ldlq_cfg,
+            )?;
             let chunk_bytes = target_fmt
                 .rotated_chunk_bytes()
                 .expect("AbsVQ/QTIP format has chunk bytes");

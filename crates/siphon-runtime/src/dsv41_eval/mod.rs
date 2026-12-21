@@ -32,7 +32,7 @@ use anyhow::{Result, ensure};
 use self::runner::StreamingDsv41Runner;
 use crate::{
     dsv41::{Dsv41Config, weights::SafetensorsShardIndex},
-    dsv41_ldlq::{Dsv41LdlqConfig, LayerLdlqFactors, collect_layer_ldlq_factors},
+    dsv41_ldlq::{Dsv41LdlqConfig, LayerLdlqFactors, collect_layer_ldlq_factors_with_config},
     dsv41_pack::Dsv41QuantManifest,
     engram::{EngramDiskStore, load_or_build_compressed_token_map},
 };
@@ -184,12 +184,12 @@ impl Dsv41CalibStreamer {
     }
 
     /// Streams any skipped layers `self.next_layer..layer_id`, then collects Hybrid Hessian LDLQ
-    /// factors at `layer_id` and advances the hidden state through `layer_id`.
+    /// factors at `layer_id` (honoring all [`Dsv41LdlqConfig`] hyperparameters) and advances the
+    /// hidden state through `layer_id`.
     pub(crate) fn collect_layer_factors(
         &mut self,
         layer_id: usize,
-        damp: f32,
-        min_expert_tokens: usize,
+        ldlq_cfg: &Dsv41LdlqConfig,
     ) -> Result<LayerLdlqFactors> {
         ensure!(
             layer_id >= self.next_layer && layer_id < self.cfg.num_hidden_layers,
@@ -226,13 +226,12 @@ impl Dsv41CalibStreamer {
             &self.engram_layers,
         )?;
         let pre = self.runner.run_layer_pre_moe(&self.cfg, &lw, None)?;
-        let factors = collect_layer_ldlq_factors(
+        let factors = collect_layer_ldlq_factors_with_config(
             &self.cfg,
             &lw,
             &pre.x_in,
             self.runner.seq_len,
-            damp,
-            min_expert_tokens,
+            ldlq_cfg,
             None,
         );
         self.runner.run_layer_moe(&self.cfg, &lw.ffn, layer_id, pre);
@@ -276,6 +275,9 @@ pub struct Dsv41StreamingEvalConfig {
     pub use_gpu_quant: bool,
     /// Hybrid Hessian LDLQ configuration (default disabled for backward compatibility).
     pub ldlq: Dsv41LdlqConfig,
+    /// Optional strictly disjoint calibration token IDs used exclusively for Hybrid LDLQ Hessian
+    /// collection (preventing calibration/eval leakage). When `None`, falls back to the eval tokens.
+    pub cal_tokens: Option<Vec<u32>>,
     /// Emit per-layer timing/progress logs to stderr.
     pub verbose: bool,
 }
@@ -292,6 +294,7 @@ impl Dsv41StreamingEvalConfig {
             use_gpu_forward: true,
             use_gpu_quant: true,
             ldlq: Dsv41LdlqConfig::default(),
+            cal_tokens: None,
             verbose: true,
         }
     }

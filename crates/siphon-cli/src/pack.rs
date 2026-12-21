@@ -20,7 +20,7 @@ use siphon_runtime::{
     },
     dsv41_ldlq::{
         DEFAULT_LDLQ_CALIBRATION_CORPUS, DEFAULT_LDLQ_COMP_ALPHA, DEFAULT_LDLQ_COMP_DAMP,
-        Dsv41LdlqConfig,
+        DEFAULT_LDLQ_HW2_SHRINKAGE, Dsv41LdlqConfig, OutputGainMode,
     },
     dsv41_pack::{Dsv41PackOptions, Dsv41PackRecipe, pack_dfly2_dir, pack_dsv41_checkpoint},
 };
@@ -47,6 +47,7 @@ const DSV41_PACK_RECIPES: &[&str] = &[
 )]
 pub(crate) fn pack_command() -> Command {
     Command::new("pack")
+        .visible_alias("pack-dsv41")
         .about("Pack a DeepSeek-V4.1, DFly-2 drafter, or Mistral 5 checkpoint into a ready-to-serve quantized Hugging Face directory")
         .arg(
             Arg::new("src_dir")
@@ -138,8 +139,37 @@ pub(crate) fn pack_command() -> Command {
                 .long("ldlq-damp")
                 .value_name("LAMBDA")
                 .default_value("0.20")
-                .value_parser(value_parser!(f32))
-                .help("Relative diagonal Hessian damping lambda for Hybrid LDLQ (default 0.20)"),
+                .value_parser(value_parser!(f64))
+                .help("Relative diagonal Hessian damping lambda for Hybrid LDLQ W1/W3 (and W2 unless --ldlq-w2-damp is set; default 0.20)"),
+        )
+        .arg(
+            Arg::new("ldlq_w2_damp")
+                .long("ldlq-w2-damp")
+                .value_name("LAMBDA")
+                .value_parser(value_parser!(f64))
+                .help("Optional separate relative diagonal Hessian damping lambda for W2 Block-256 LDLQ (defaults to --ldlq-damp)"),
+        )
+        .arg(
+            Arg::new("ldlq_hw2_shrinkage")
+                .long("ldlq-hw2-shrinkage")
+                .value_name("ALPHA")
+                .default_value("16.0")
+                .value_parser(value_parser!(f64))
+                .help("Smooth Empirical-Bayes H_w2 shrinkage alpha: H_eff[e] = (H_sum[e] + alpha * H_shared) / (count[e] + alpha) (default 16.0; <=0 for legacy hard <8 cliff)"),
+        )
+        .arg(
+            Arg::new("output_gain_correction")
+                .long("output-gain-correction")
+                .value_name("MODE")
+                .default_value("off")
+                .value_parser(["off", "data-free", "hessian"])
+                .help("MSE-shrinkage output-gain correction folded into f16 scales (0.00 bpw, 0 decode overhead): off | data-free | hessian (default off)"),
+        )
+        .arg(
+            Arg::new("ldlq_joint_scale_refit")
+                .long("ldlq-joint-scale-refit")
+                .action(ArgAction::SetTrue)
+                .help("Jointly refit all n_chunks f16 scales per row via H-optimal SPD solve after LDLQ quantization (0.00 bpw)"),
         )
         .arg(
             Arg::new("ldlq_cal_tokens")
@@ -260,8 +290,37 @@ pub(crate) fn eval_dsv41_command() -> Command {
                 .long("ldlq-damp")
                 .value_name("LAMBDA")
                 .default_value("0.20")
-                .value_parser(value_parser!(f32))
-                .help("Relative diagonal Hessian damping lambda for Hybrid LDLQ (default 0.20)"),
+                .value_parser(value_parser!(f64))
+                .help("Relative diagonal Hessian damping lambda for Hybrid LDLQ W1/W3 (and W2 unless --ldlq-w2-damp is set; default 0.20)"),
+        )
+        .arg(
+            Arg::new("ldlq_w2_damp")
+                .long("ldlq-w2-damp")
+                .value_name("LAMBDA")
+                .value_parser(value_parser!(f64))
+                .help("Optional separate relative diagonal Hessian damping lambda for W2 Block-256 LDLQ (defaults to --ldlq-damp)"),
+        )
+        .arg(
+            Arg::new("ldlq_hw2_shrinkage")
+                .long("ldlq-hw2-shrinkage")
+                .value_name("ALPHA")
+                .default_value("16.0")
+                .value_parser(value_parser!(f64))
+                .help("Smooth Empirical-Bayes H_w2 shrinkage alpha: H_eff[e] = (H_sum[e] + alpha * H_shared) / (count[e] + alpha) (default 16.0; <=0 for legacy hard <8 cliff)"),
+        )
+        .arg(
+            Arg::new("output_gain_correction")
+                .long("output-gain-correction")
+                .value_name("MODE")
+                .default_value("off")
+                .value_parser(["off", "data-free", "hessian"])
+                .help("MSE-shrinkage output-gain correction folded into f16 scales (0.00 bpw, 0 decode overhead): off | data-free | hessian (default off)"),
+        )
+        .arg(
+            Arg::new("ldlq_joint_scale_refit")
+                .long("ldlq-joint-scale-refit")
+                .action(ArgAction::SetTrue)
+                .help("Jointly refit all n_chunks f16 scales per row via H-optimal SPD solve after LDLQ quantization (0.00 bpw)"),
         )
         .arg(
             Arg::new("ldlq_cal_tokens")
@@ -421,7 +480,16 @@ pub(crate) fn run_pack(mut matches: clap::ArgMatches) -> Result<()> {
     let dfly2_flag = matches.get_flag("dfly2");
     let absvq_experts = matches.get_flag("absvq_experts");
     let ldlq_flag = matches.get_flag("ldlq");
-    let ldlq_damp = matches.remove_one::<f32>("ldlq_damp").unwrap_or(0.20);
+    let ldlq_damp = matches.remove_one::<f64>("ldlq_damp").unwrap_or(0.20) as f32;
+    let ldlq_w2_damp = matches.remove_one::<f64>("ldlq_w2_damp").map(|v| v as f32);
+    let ldlq_hw2_shrinkage = matches
+        .remove_one::<f64>("ldlq_hw2_shrinkage")
+        .unwrap_or(DEFAULT_LDLQ_HW2_SHRINKAGE);
+    let output_gain_str = matches
+        .remove_one::<String>("output_gain_correction")
+        .unwrap_or_else(|| "off".to_owned());
+    let output_gain = OutputGainMode::parse(&output_gain_str)?;
+    let ldlq_joint_scale_refit = matches.get_flag("ldlq_joint_scale_refit");
     let ldlq_cal_tokens = matches
         .remove_one::<usize>("ldlq_cal_tokens")
         .unwrap_or(512);
@@ -474,7 +542,13 @@ pub(crate) fn run_pack(mut matches: clap::ArgMatches) -> Result<()> {
             opts = opts.with_only_matrix(mat);
         }
         if ldlq_flag {
-            opts = opts.with_ldlq(Dsv41LdlqConfig::enabled(ldlq_damp, ldlq_cal_tokens));
+            opts = opts.with_ldlq(
+                Dsv41LdlqConfig::enabled(ldlq_damp, ldlq_cal_tokens)
+                    .with_w2_damp(ldlq_w2_damp)
+                    .with_hw2_shrinkage(ldlq_hw2_shrinkage)
+                    .with_output_gain(output_gain)
+                    .with_joint_scale_refit(ldlq_joint_scale_refit),
+            );
             if let Ok(cal_toks) = load_eval_tokens_with_default(
                 &src,
                 ldlq_corpus.as_deref(),
@@ -483,6 +557,8 @@ pub(crate) fn run_pack(mut matches: clap::ArgMatches) -> Result<()> {
             ) {
                 opts = opts.with_ldlq_tokens(cal_toks);
             }
+        } else if output_gain != OutputGainMode::Off {
+            opts = opts.with_ldlq(Dsv41LdlqConfig::disabled().with_output_gain(output_gain));
         }
         let summary = pack_dsv41_checkpoint(&src, &dst, &opts)?;
         if summary.num_reused_shards > 0 {
@@ -594,7 +670,16 @@ pub(crate) fn run_eval_dsv41(mut matches: clap::ArgMatches) -> Result<()> {
     let cpu_flag = matches.get_flag("cpu");
     let no_gpu_quant = matches.get_flag("no_gpu_quant");
     let ldlq_flag = matches.get_flag("ldlq");
-    let ldlq_damp = matches.remove_one::<f32>("ldlq_damp").unwrap_or(0.20);
+    let ldlq_damp = matches.remove_one::<f64>("ldlq_damp").unwrap_or(0.20) as f32;
+    let ldlq_w2_damp = matches.remove_one::<f64>("ldlq_w2_damp").map(|v| v as f32);
+    let ldlq_hw2_shrinkage = matches
+        .remove_one::<f64>("ldlq_hw2_shrinkage")
+        .unwrap_or(DEFAULT_LDLQ_HW2_SHRINKAGE);
+    let output_gain_str = matches
+        .remove_one::<String>("output_gain_correction")
+        .unwrap_or_else(|| "off".to_owned());
+    let output_gain = OutputGainMode::parse(&output_gain_str)?;
+    let ldlq_joint_scale_refit = matches.get_flag("ldlq_joint_scale_refit");
     let ldlq_cal_tokens = matches
         .remove_one::<usize>("ldlq_cal_tokens")
         .unwrap_or(512);
@@ -616,10 +701,14 @@ pub(crate) fn run_eval_dsv41(mut matches: clap::ArgMatches) -> Result<()> {
     let ldlq_cfg = Dsv41LdlqConfig {
         enabled: ldlq_flag,
         damp: ldlq_damp,
+        w2_damp: ldlq_w2_damp,
         cal_tokens: ldlq_cal_tokens,
+        hw2_shrinkage: ldlq_hw2_shrinkage,
         compensated: ldlq_compensated,
         comp_alpha: ldlq_comp_alpha,
         comp_damp: ldlq_comp_damp,
+        output_gain,
+        joint_scale_refit: ldlq_joint_scale_refit,
         ..Dsv41LdlqConfig::default()
     };
     let drafter_opt = matches.remove_one::<String>("drafter");
@@ -812,6 +901,7 @@ pub(crate) fn run_eval_dsv41(mut matches: clap::ArgMatches) -> Result<()> {
     cfg.use_gpu_forward = !cpu_flag;
     cfg.use_gpu_quant = !no_gpu_quant;
     cfg.ldlq = ldlq_cfg;
+    cfg.cal_tokens = Some(cal_tokens);
 
     let rep = eval_dsv41_streaming(&cfg, &tokens)?;
     println!(
