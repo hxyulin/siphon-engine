@@ -20,7 +20,9 @@ use crate::{
         cuda::{Dsv41CudaStreamEval, Dsv41CudaStreamExpertSlab},
         weights::{Dsv41LayerWeights, Dsv41LinearWeight, Dsv41ModelWeights},
     },
-    dsv41_ldlq::{Dsv41LdlqConfig, collect_layer_ldlq_factors},
+    dsv41_ldlq::{
+        Dsv41LdlqConfig, collect_layer_ldlq_factors, collect_layer_ldlq_factors_from_gpu_swiglu,
+    },
     dsv41_pack::AutoAbsVqQuantizer,
 };
 
@@ -171,14 +173,62 @@ pub(super) fn run_multi_recipe_layer_gpu(
         }
     }
 
-    // Collect Hybrid LDLQ factors once per layer directly from GPU `x_in_gpu` (~0.2 ms DtoH,
-    // zero slow CPU forward pass!). Prefer explicit disjoint `cal_state` whenever present so
-    // calibration never leaks eval tokens!
-    let ldlq_factors = if any_ldlq {
+    // Advance `cal_state` FIRST on GPU with raw NVFP4 weights so we capture GPU-computed routed
+    // SwiGLU activations (`~0.15s` GPU vs `~8-10s` CPU `W1`/`W3` replay) for Hybrid LDLQ!
+    // When group 0 is `(Raw, Raw, Raw)`, keep the uploaded raw slabs in `gpu_slabs` so group 0
+    // reuses them directly without uploading twice.
+    let mut gpu_slabs: BTreeMap<(u8, MoeSlabKey), Dsv41CudaStreamExpertSlab> = BTreeMap::new();
+    let cal_reuses_raw_group = cal_state.is_some()
+        && groups.first().is_some_and(|&(t, _)| {
+            matches!(t, (MoeSlabKey::Raw, MoeSlabKey::Raw, MoeSlabKey::Raw))
+        });
+
+    let ldlq_factors = if let Some(cs) = cal_state.as_mut() {
         let qt = Instant::now();
-        let cal_src = if let Some(cs) = cal_state.as_deref() {
-            cs
-        } else if let Some(raw_idx) = raw_recipe_idx {
+        let raw_w1 = cuda_eval.upload_expert_slab(&lw.ffn.experts_w1)?;
+        let raw_w3 = cuda_eval.upload_expert_slab(&lw.ffn.experts_w3)?;
+        let raw_w2 = cuda_eval.upload_expert_slab(&lw.ffn.experts_w2)?;
+        quant_secs += qt.elapsed().as_secs_f64();
+        let ft = Instant::now();
+        cuda_eval.run_layer_moe(
+            dense_raw.as_ref().expect("dense_raw uploaded"),
+            &raw_w1,
+            &raw_w2,
+            &raw_w3,
+            cs,
+        )?;
+        cuda_eval.synchronize()?;
+        fwd_secs += ft.elapsed().as_secs_f64();
+        let factors = if any_ldlq {
+            let qt = Instant::now();
+            let capture = cuda_eval.capture_last_moe_swiglu(
+                cs,
+                lw.layer_id,
+                lw.ffn.experts_w1.num_experts(),
+                ldlq_cfg.cal_tokens,
+            )?;
+            let w2_mask = (!w2_ldlq_active.is_empty()).then_some(w2_ldlq_active.as_slice());
+            let f = collect_layer_ldlq_factors_from_gpu_swiglu(
+                cfg,
+                &capture,
+                ldlq_cfg.damp,
+                ldlq_cfg.min_expert_tokens,
+                w2_mask,
+            );
+            quant_secs += qt.elapsed().as_secs_f64();
+            Some(f)
+        } else {
+            None
+        };
+        if cal_reuses_raw_group {
+            gpu_slabs.insert((0, MoeSlabKey::Raw), raw_w1);
+            gpu_slabs.insert((1, MoeSlabKey::Raw), raw_w3);
+            gpu_slabs.insert((2, MoeSlabKey::Raw), raw_w2);
+        }
+        factors
+    } else if any_ldlq {
+        let qt = Instant::now();
+        let cal_src = if let Some(raw_idx) = raw_recipe_idx {
             &recipe_states[raw_idx]
         } else {
             &recipe_states[0]
@@ -201,34 +251,8 @@ pub(super) fn run_multi_recipe_layer_gpu(
         None
     };
 
-    // If `cal_state` is present and no `(Raw, Raw, Raw)` recipe group will upload raw slabs,
-    // advance `cal_state` right now and drop the raw slabs immediately. Otherwise, reuse group 0's
-    // uploaded raw slabs below to avoid uploading raw NVFP4 weights twice!
-    let cal_reuses_raw_group = cal_state.is_some()
-        && groups.first().is_some_and(|&(t, _)| {
-            matches!(t, (MoeSlabKey::Raw, MoeSlabKey::Raw, MoeSlabKey::Raw))
-        });
-    if !cal_reuses_raw_group && let Some(cs) = cal_state.as_mut() {
-        let qt = Instant::now();
-        let raw_w1 = cuda_eval.upload_expert_slab(&lw.ffn.experts_w1)?;
-        let raw_w3 = cuda_eval.upload_expert_slab(&lw.ffn.experts_w3)?;
-        let raw_w2 = cuda_eval.upload_expert_slab(&lw.ffn.experts_w2)?;
-        quant_secs += qt.elapsed().as_secs_f64();
-        let ft = Instant::now();
-        cuda_eval.run_layer_moe(
-            dense_raw.as_ref().expect("dense_raw uploaded"),
-            &raw_w1,
-            &raw_w2,
-            &raw_w3,
-            cs,
-        )?;
-        cuda_eval.synchronize()?;
-        fwd_secs += ft.elapsed().as_secs_f64();
-    }
-
     // 3. Execute each group, quantizing & uploading each unique slab ONCE and dropping as soon as
     //    its last consumer group completes.
-    let mut gpu_slabs: BTreeMap<(u8, MoeSlabKey), Dsv41CudaStreamExpertSlab> = BTreeMap::new();
     for (gi, &((k1, k3, k2), ref rs)) in groups.iter().enumerate() {
         for (p_idx, key) in [(0u8, k1), (1u8, k3), (2u8, k2)] {
             if let std::collections::btree_map::Entry::Vacant(entry) = gpu_slabs.entry((p_idx, key))
@@ -277,18 +301,6 @@ pub(super) fn run_multi_recipe_layer_gpu(
                 dense_raw.as_ref().expect("dense_raw uploaded")
             };
             cuda_eval.run_layer_moe(dense, w1_gpu, w2_gpu, w3_gpu, &mut recipe_states[r])?;
-        }
-        if gi == 0
-            && cal_reuses_raw_group
-            && let Some(cs) = cal_state.as_mut()
-        {
-            cuda_eval.run_layer_moe(
-                dense_raw.as_ref().expect("dense_raw uploaded"),
-                w1_gpu,
-                w2_gpu,
-                w3_gpu,
-                cs,
-            )?;
         }
         cuda_eval.synchronize()?;
         fwd_secs += ft.elapsed().as_secs_f64();

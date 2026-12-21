@@ -516,7 +516,7 @@ pub fn profile_dsv41_layer_sensitivity(
     };
     use crate::{
         dsv41::{Dsv41Config, cuda::Dsv41CudaStreamEval, weights::SafetensorsShardIndex},
-        dsv41_ldlq::{LdlqExpertProj, collect_layer_ldlq_factors},
+        dsv41_ldlq::{LdlqExpertProj, collect_layer_ldlq_factors_from_gpu_swiglu},
         dsv41_pack::{AutoAbsVqQuantizer, Dsv41QuantManifest},
         engram::{EngramDiskStore, load_or_build_compressed_token_map},
     };
@@ -590,26 +590,30 @@ pub fn profile_dsv41_layer_sensitivity(
         )?;
         let dense_raw = cuda_eval.upload_dense_layer(&lw, false)?;
 
-        // 1. Disjoint calibration pre-MoE + Hybrid LDLQ factors
+        // 1. Disjoint calibration + eval pre-MoE
         let _ = cuda_eval.run_layer_pre_moe(&dense_raw, &mut cal_state)?;
         let eval_active = cuda_eval.run_layer_pre_moe(&dense_raw, &mut eval_state)?;
-        let (x_ffn_cal, cal_seq_len) =
-            cuda_eval.download_recipe_x_in_f32(&cal_state, ldlq_cfg.cal_tokens)?;
-        let ldlq_factors = collect_layer_ldlq_factors(
-            &cfg,
-            &lw,
-            &x_ffn_cal,
-            cal_seq_len,
-            ldlq_cfg.damp,
-            ldlq_cfg.min_expert_tokens,
-            Some(&eval_active),
-        );
 
-        // 2. Upload raw NVFP4 experts ONCE -> advance cal_state & eval_state -> capture h_ref
+        // 2. Upload raw NVFP4 experts ONCE -> advance cal_state & capture GPU SwiGLU for LDLQ
+        //    (eliminates CPU W1/W3 replay!), then advance eval_state & capture h_ref.
         let raw_w1 = cuda_eval.upload_expert_slab(&lw.ffn.experts_w1)?;
         let raw_w3 = cuda_eval.upload_expert_slab(&lw.ffn.experts_w3)?;
         let raw_w2 = cuda_eval.upload_expert_slab(&lw.ffn.experts_w2)?;
         cuda_eval.run_layer_moe(&dense_raw, &raw_w1, &raw_w2, &raw_w3, &mut cal_state)?;
+        cuda_eval.synchronize()?;
+        let cal_capture = cuda_eval.capture_last_moe_swiglu(
+            &cal_state,
+            lw.layer_id,
+            lw.ffn.experts_w1.num_experts(),
+            ldlq_cfg.cal_tokens,
+        )?;
+        let ldlq_factors = collect_layer_ldlq_factors_from_gpu_swiglu(
+            &cfg,
+            &cal_capture,
+            ldlq_cfg.damp,
+            ldlq_cfg.min_expert_tokens,
+            Some(&eval_active),
+        );
         cuda_eval.run_layer_moe(&dense_raw, &raw_w1, &raw_w2, &raw_w3, &mut eval_state)?;
         cuda_eval.synchronize()?;
         let h_ref_f32 = cuda_eval.download_recipe_h_f32(&eval_state)?;

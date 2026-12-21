@@ -788,6 +788,39 @@ impl Dsv41CudaStreamEval {
         Ok((super::bf16_bits_slice_to_f32(&bf16_bits), n_tok))
     }
 
+    /// Downloads `(x_ffn, topk_ids, topk_weights, expert_hidden)` produced by the immediately
+    /// preceding `run_layer_moe` call on `recipe`, enabling zero-CPU-matmul `H_w2` accumulation.
+    pub(crate) fn capture_last_moe_swiglu(
+        &self,
+        recipe: &Dsv41CudaStreamRecipeState,
+        layer_id: usize,
+        num_experts: usize,
+        max_tokens: usize,
+    ) -> Result<crate::dsv41_ldlq::GpuMoeSwigluCapture> {
+        let n_tok = recipe.seq_len.min(max_tokens.max(1));
+        let d = self.engine.config.hidden_size;
+        let inter = self.engine.config.moe_intermediate_size;
+        let (_, topk_exp) = self.engine.config.moe_counts_for_layer(layer_id);
+        let top_n = topk_exp.min(num_experts);
+        let n_slots = n_tok * top_n;
+        let stream = self.engine.gpu.stream();
+        let x_bits = stream.clone_dtoh(&recipe.x_in_gpu.slice(0..n_tok * d))?;
+        let topk_ids = stream.clone_dtoh(&self.scratch.topk_ids.slice(0..n_slots))?;
+        let topk_weights = stream.clone_dtoh(&self.scratch.topk_weights.slice(0..n_slots))?;
+        let hidden_bits =
+            stream.clone_dtoh(&self.scratch.scratch_moe_hidden.slice(0..n_slots * inter))?;
+        Ok(crate::dsv41_ldlq::GpuMoeSwigluCapture {
+            layer_id,
+            num_experts,
+            inter_dim: inter,
+            seq_len: n_tok,
+            x_ffn: super::bf16_bits_slice_to_f32(&x_bits),
+            topk_ids,
+            topk_weights,
+            expert_hidden: super::bf16_bits_slice_to_f32(&hidden_bits),
+        })
+    }
+
     /// Downloads `recipe.h_gpu[0..seq_len * hc * d]` (`BF16 -> f32`) for layer sensitivity probing.
     pub(crate) fn download_recipe_h_f32(
         &self,

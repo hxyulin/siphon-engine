@@ -36,8 +36,8 @@ use half::f16;
 
 use crate::{
     absvq::{
-        ABSVQ_4D256_CB, ABSVQ_8D16_CB, ABSVQ_8D256_CB, ABSVQ_4096_CB, ABSVQ_SCALE_GRID9,
-        MoeMatrixFormat, dequant_mxfp4_row, dequant_nvfp4_row, fwht_256_inplace,
+        ABSVQ_4D256_CB, ABSVQ_8D16_CB, ABSVQ_8D256_CB, ABSVQ_4096_CB, MoeMatrixFormat,
+        dequant_mxfp4_row, dequant_nvfp4_row, fwht_256_inplace,
     },
     dsv41::{
         Dsv41Config, Dsv41ScoringFunc,
@@ -1413,6 +1413,186 @@ pub fn collect_layer_ldlq_factors(
     }
 }
 
+/// GPU-captured routed SwiGLU activations and router assignments for one calibration layer,
+/// avoiding CPU `W1`/`W3` NVFP4 dequantization and matmul during Hybrid LDLQ factor collection.
+pub struct GpuMoeSwigluCapture {
+    /// Layer index (for `cfg.moe_counts_for_layer`).
+    pub layer_id: usize,
+    /// Total routed experts in the layer.
+    pub num_experts: usize,
+    /// MoE intermediate dimension (`inter`).
+    pub inter_dim: usize,
+    /// Number of captured calibration tokens.
+    pub seq_len: usize,
+    /// Flattened FFN input activations `[seq_len, hidden_size]`.
+    pub x_ffn: Vec<f32>,
+    /// Flattened GPU router top-K expert IDs `[seq_len * top_n]`.
+    pub topk_ids: Vec<u32>,
+    /// Flattened GPU router top-K scaling weights `[seq_len * top_n]`.
+    pub topk_weights: Vec<f32>,
+    /// Flattened GPU unweighted SwiGLU activations `[seq_len * top_n, inter_dim]`.
+    pub expert_hidden: Vec<f32>,
+}
+
+/// Collects `H_ffn` + per-expert block-256 `H_w2` Cholesky factors directly from GPU-captured
+/// routed SwiGLU activations (`GpuMoeSwigluCapture`), eliminating CPU `W1`/`W3` replay.
+#[must_use]
+#[expect(
+    clippy::too_many_lines,
+    reason = "computes shared H_ffn and parallel per-expert block-256 H_w2 outer products directly from GPU SwiGLU captures"
+)]
+pub fn collect_layer_ldlq_factors_from_gpu_swiglu(
+    cfg: &Dsv41Config,
+    capture: &GpuMoeSwigluCapture,
+    damp: f32,
+    min_expert_tokens: usize,
+    active_experts: Option<&[bool]>,
+) -> LayerLdlqFactors {
+    type ExpertW2Accum = (usize, Vec<Vec<f64>>, Option<Block256LdlqFactors>);
+
+    let d = cfg.hidden_size;
+    let inter = capture.inter_dim;
+    let n_exp = capture.num_experts;
+    let seq_len = capture.seq_len;
+    let n_w2_chunks = inter / 256;
+    let (_, topk) = cfg.moe_counts_for_layer(capture.layer_id);
+    let top_n = topk.min(n_exp);
+    let n_slots = seq_len * top_n;
+    assert_eq!(capture.x_ffn.len(), seq_len * d);
+    assert_eq!(capture.topk_ids.len(), n_slots);
+    assert_eq!(capture.topk_weights.len(), n_slots);
+    assert_eq!(capture.expert_hidden.len(), n_slots * inter);
+    assert_eq!(d % 256, 0);
+    assert_eq!(inter % 256, 0);
+
+    // 1. Shared Full-Dim H_ffn + ONE Cholesky for W1/W3.
+    let h_ffn = collect_h_ffn_f64(&capture.x_ffn, seq_len, d);
+    let w13 = FullDimLdlqFactors::from_hessian_f64(&h_ffn, d, damp);
+    drop(h_ffn);
+
+    // 2. Group GPU-routed `(slot, route_w)` assignments by expert.
+    let mut routed_by_exp: Vec<Vec<(usize, f32)>> = vec![Vec::new(); n_exp];
+    for (slot, (&eid, &rw)) in capture
+        .topk_ids
+        .iter()
+        .zip(&capture.topk_weights)
+        .enumerate()
+    {
+        let e = eid as usize;
+        if e < n_exp {
+            routed_by_exp[e].push((slot, rw));
+        }
+    }
+
+    // 3. Parallel per-expert Block-256 H_w2 accumulation directly from GPU SwiGLU activations.
+    let non_empty_experts: Vec<usize> = (0..n_exp)
+        .filter(|&e| !routed_by_exp[e].is_empty())
+        .collect();
+    let n_threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(non_empty_experts.len().max(1));
+
+    let mut w2_experts: Vec<Option<Block256LdlqFactors>> = vec![None; n_exp];
+    let chunk_e = non_empty_experts.len().div_ceil(n_threads);
+    let mut thread_outputs: Vec<Vec<ExpertW2Accum>> = vec![Vec::new(); n_threads];
+
+    std::thread::scope(|scope| {
+        let mut off = 0usize;
+        for out_vec in &mut thread_outputs {
+            if off >= non_empty_experts.len() {
+                break;
+            }
+            let take = chunk_e.min(non_empty_experts.len() - off);
+            let exp_slice = &non_empty_experts[off..off + take];
+            off += take;
+            let routed_ref = &routed_by_exp;
+            let hidden_ref = capture.expert_hidden.as_slice();
+            scope.spawn(move || {
+                for &e in exp_slice {
+                    let slots = &routed_ref[e];
+                    let nt = slots.len();
+                    let mut h_sum: Vec<Vec<f64>> =
+                        (0..n_w2_chunks).map(|_| vec![0.0f64; 256 * 256]).collect();
+                    for &(slot, route_w) in slots {
+                        let a_row = &hidden_ref[slot * inter..(slot + 1) * inter];
+                        let rw2 = f64::from(route_w) * f64::from(route_w);
+                        for ch in 0..n_w2_chunks {
+                            let ac = &a_row[ch * 256..(ch + 1) * 256];
+                            let hb = &mut h_sum[ch];
+                            for i in 0..256 {
+                                let ai = f64::from(ac[i]) * rw2;
+                                let row_h = &mut hb[i * 256..(i + 1) * 256];
+                                for j in 0..=i {
+                                    row_h[j] += ai * f64::from(ac[j]);
+                                }
+                            }
+                        }
+                    }
+                    for hb in &mut h_sum {
+                        for i in 0..256 {
+                            for j in 0..i {
+                                hb[j * 256 + i] = hb[i * 256 + j];
+                            }
+                        }
+                    }
+                    let want_dedicated = nt >= min_expert_tokens
+                        && active_experts.is_none_or(|m| m.get(e).copied().unwrap_or(false));
+                    let dedicated = if want_dedicated {
+                        #[expect(clippy::cast_precision_loss, reason = "nt fits f64")]
+                        let recip_count = 1.0 / (nt as f64);
+                        let h_mean: Vec<Vec<f64>> = h_sum
+                            .iter()
+                            .map(|blk| blk.iter().map(|&v| v * recip_count).collect())
+                            .collect();
+                        Some(Block256LdlqFactors::from_blocks_f64(&h_mean, damp))
+                    } else {
+                        None
+                    };
+                    out_vec.push((e, h_sum, dedicated));
+                }
+            });
+        }
+    });
+
+    let mut total_routed_pairs = 0usize;
+    let mut pooled_sum: Vec<Vec<f64>> = (0..n_w2_chunks).map(|_| vec![0.0f64; 256 * 256]).collect();
+    for batch in thread_outputs {
+        for (e, h_sum, dedicated) in batch {
+            total_routed_pairs += routed_by_exp[e].len();
+            for ch in 0..n_w2_chunks {
+                for (dst, &src) in pooled_sum[ch].iter_mut().zip(&h_sum[ch]) {
+                    *dst += src;
+                }
+            }
+            w2_experts[e] = dedicated;
+        }
+    }
+
+    let w2_pooled = if total_routed_pairs > 0 {
+        #[expect(clippy::cast_precision_loss, reason = "total_routed_pairs fits f64")]
+        let inv_tot = 1.0 / (total_routed_pairs as f64);
+        for blk in &mut pooled_sum {
+            for v in blk.iter_mut() {
+                *v *= inv_tot;
+            }
+        }
+        Block256LdlqFactors::from_blocks_f64(&pooled_sum, damp)
+    } else {
+        Block256LdlqFactors::identity(inter, damp)
+    };
+
+    let num_dedicated_w2_experts = w2_experts.iter().filter(|x| x.is_some()).count();
+    let num_pooled_w2_experts = n_exp - num_dedicated_w2_experts;
+
+    LayerLdlqFactors {
+        w13,
+        w2_pooled,
+        w2_experts,
+        num_dedicated_w2_experts,
+        num_pooled_w2_experts,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Fast Intra-Chunk Right-to-Left LDLQ Encoders (4d256, 4096, 8d256, 8d16)
 // ---------------------------------------------------------------------------
@@ -1468,12 +1648,15 @@ fn update_r_acc_8(r_acc: &mut [f32; 256], e_j: &[f32; 8], l_256: &[f32], c0: usi
     }
 }
 
+/// 5-point scale search grid shared by both CPU and Laminar GPU Hybrid LDLQ chunk encoders.
+const ABSVQ_LDLQ_SCALE_GRID5: [f32; 5] = [0.84, 0.92, 1.00, 1.08, 1.18];
+
 /// Encodes one rotated 256-dim target chunk `w_tilde` into `AbsVq4d256` (`96 B` + `f16` scale)
 /// using Block-4 right-to-left LDLQ with `l_256` and `inv_diag_4`. Also writes reconstructed
 /// rotated weights `q_rot = best_c_signed * best_sc` when `q_rot_out` is `Some`.
 #[expect(
     clippy::too_many_lines,
-    reason = "tight Block-4 LDLQ loop with 9-point grid and exact H-optimal f16 scale"
+    reason = "tight Block-4 LDLQ loop with 5-point grid and exact H-optimal f16 scale"
 )]
 fn encode_chunk_ldlq_4d256(
     w_tilde: &[f32; 256],
@@ -1500,7 +1683,7 @@ fn encode_chunk_ldlq_4d256(
     let mut r_acc = [0.0f32; 256];
     let mut cl = [0.0f32; 256];
 
-    for &mult in &ABSVQ_SCALE_GRID9 {
+    for &mult in &ABSVQ_LDLQ_SCALE_GRID5 {
         let s = f16::from_f32(rms * mult).to_f32();
         let inv_s = if s > 1e-12 { s.recip() } else { 0.0 };
         r_acc.fill(0.0);
@@ -1628,7 +1811,7 @@ fn encode_chunk_ldlq_8d(
     let mut r_acc = [0.0f32; 256];
     let mut cl = [0.0f32; 256];
 
-    for &mult in &ABSVQ_SCALE_GRID9 {
+    for &mult in &ABSVQ_LDLQ_SCALE_GRID5 {
         let s = f16::from_f32(rms * mult).to_f32();
         let inv_s = if s > 1e-12 { s.recip() } else { 0.0 };
         r_acc.fill(0.0);

@@ -603,17 +603,25 @@ mod tests {
             *b = 0x20 + (((st >> 48) as u8) & 0x1f);
         }
 
+        let damp_h = |h: &[f64], dim: usize| -> Vec<f64> {
+            let mut out = h.to_vec();
+            let dm = (0..dim).map(|i| h[i * dim + i]).sum::<f64>() / (dim as f64);
+            for i in 0..dim {
+                out[i * dim + i] += 0.20 * dm;
+            }
+            out
+        };
         let h_w13 = make_correlated_hessian(in_dim, 101);
-        let mut h_w13_damped = h_w13.clone();
-        let diag_mean = (0..in_dim).map(|i| h_w13[i * in_dim + i]).sum::<f64>() / (in_dim as f64);
-        for i in 0..in_dim {
-            h_w13_damped[i * in_dim + i] += 0.20 * diag_mean;
-        }
+        let h_w13_damped = damp_h(&h_w13, in_dim);
         let w13_factors = FullDimLdlqFactors::from_hessian_f64(&h_w13, in_dim, 0.20);
         let h_w2_b0 = make_correlated_hessian(256, 202);
         let h_w2_b1 = make_correlated_hessian(256, 303);
         let h_w2_e2_b0 = make_correlated_hessian(256, 404);
         let h_w2_e2_b1 = make_correlated_hessian(256, 505);
+        let h_w2_b0_damped = damp_h(&h_w2_b0, 256);
+        let h_w2_b1_damped = damp_h(&h_w2_b1, 256);
+        let h_w2_e2_b0_damped = damp_h(&h_w2_e2_b0, 256);
+        let h_w2_e2_b1_damped = damp_h(&h_w2_e2_b1, 256);
         let w2_pooled = Block256LdlqFactors::from_blocks_f64(&[h_w2_b0, h_w2_b1], 0.20);
         let w2_e2 = Block256LdlqFactors::from_blocks_f64(&[h_w2_e2_b0, h_w2_e2_b1], 0.20);
         let layer_factors = LayerLdlqFactors {
@@ -726,20 +734,37 @@ mod tests {
                 dequant_absvq_all(fmt, &w2_host_codes, &w2_host_scales, total_rows, in_dim);
             let w2_dev_recon =
                 dequant_absvq_all(fmt, &w2_dev_codes, &w2_dev_scales, total_rows, in_dim);
-            let w2_host_sqnr = h_weighted_sqnr_db(
-                &orig_active,
-                &w2_host_recon,
-                &h_w13_damped,
-                total_rows,
-                in_dim,
-            );
-            let w2_dev_sqnr = h_weighted_sqnr_db(
-                &orig_active,
-                &w2_dev_recon,
-                &h_w13_damped,
-                total_rows,
-                in_dim,
-            );
+            let eval_w2_h_sqnr = |recon: &[f32]| -> f64 {
+                let mut sig = 0.0f64;
+                let mut err = 0.0f64;
+                let blocks: [(&[f64], &[f64]); 2] = [
+                    (&h_w2_b0_damped, &h_w2_b1_damped),
+                    (&h_w2_e2_b0_damped, &h_w2_e2_b1_damped),
+                ];
+                for (ci, &(hb0, hb1)) in blocks.iter().enumerate() {
+                    for r in 0..out_dim {
+                        let row = ci * out_dim + r;
+                        for (ch, hb) in [(0usize, hb0), (1usize, hb1)] {
+                            let off = row * in_dim + ch * 256;
+                            let o = &orig_active[off..off + 256];
+                            let q = &recon[off..off + 256];
+                            for i in 0..256 {
+                                let oi = f64::from(o[i]);
+                                let ei = f64::from(q[i]) - oi;
+                                let hrow = &hb[i * 256..(i + 1) * 256];
+                                for j in 0..256 {
+                                    let hv = hrow[j];
+                                    sig += oi * hv * f64::from(o[j]);
+                                    err += ei * hv * (f64::from(q[j]) - f64::from(o[j]));
+                                }
+                            }
+                        }
+                    }
+                }
+                10.0 * (sig / err.max(1e-30)).log10()
+            };
+            let w2_host_sqnr = eval_w2_h_sqnr(&w2_host_recon);
+            let w2_dev_sqnr = eval_w2_h_sqnr(&w2_dev_recon);
             eprintln!(
                 "[gpu-ldlq-parity] Block-256 W2 {fmt:?}: host={w2_host_sqnr:.3} dB, dev={w2_dev_sqnr:.3} dB"
             );
