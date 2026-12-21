@@ -116,14 +116,17 @@ pub struct Dsv41CudaOptions {
     pub hybrid_prefetch: bool,
     /// Reserve VRAM for the built-in `DSpark` (`mtp.*`, ~`7.4 GiB`) drafter when auto-sizing
     /// hybrid `T16` GPU expert caches on the last stage (default `true`; set `false` for
-    /// `--spec none` / `--spec lookup` to give `+7.4 GiB` more VRAM to the GPU expert cache).
+    /// `--spec none` / `--spec lookup` / `--spec dfly2` to reclaim `+7.4 GiB` of VRAM).
     pub reserve_dspark_vram: bool,
+    /// Extra VRAM bytes to reserve for external drafters (such as `--dfly2`) when auto-sizing
+    /// hybrid `T16` GPU expert caches.
+    pub extra_vram_reserve_bytes: u64,
 }
 
 impl Dsv41CudaOptions {
     /// Default options for `cfg` (`kv_nvfp4 = cfg.head_dim >= 512`, `int8_lm_head = false`,
     /// `host_embed = true`, auto hybrid `T16` offload when needed, `hybrid_prefetch = true`,
-    /// `reserve_dspark_vram = true`).
+    /// `reserve_dspark_vram = true`, `extra_vram_reserve_bytes = 0`).
     #[must_use]
     pub const fn for_config(cfg: &Dsv41Config) -> Self {
         Self {
@@ -134,6 +137,7 @@ impl Dsv41CudaOptions {
             hybrid_expert_slots: None,
             hybrid_prefetch: true,
             reserve_dspark_vram: true,
+            extra_vram_reserve_bytes: 0,
         }
     }
 }

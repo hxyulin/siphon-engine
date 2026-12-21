@@ -1202,8 +1202,13 @@ fn upload_moe_from_reader(
                 inter,
             )?
         {
+            let layer_hot = prefix
+                .strip_prefix("layers.")
+                .and_then(|s| s.split('.').next())
+                .and_then(|s| s.parse::<usize>().ok())
+                .and_then(|lid| mmap_pool.hot_order_for_layer(lid));
             let (cache, w1, w2, w3) =
-                GpuT16ExpertCache::new_with_gpu_buffers(stream, host_store, cap_slots)?;
+                GpuT16ExpertCache::new_with_gpu_buffers(stream, host_store, cap_slots, layer_hot)?;
             (w1, w2, w3, Some(Arc::new(cache)))
         } else if let Some(spec) = packed_spec {
             (

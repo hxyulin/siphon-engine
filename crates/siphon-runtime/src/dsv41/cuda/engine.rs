@@ -391,6 +391,9 @@ impl Dsv41CudaEngine {
             options,
         );
         let mut hybrid_mmap_pool = HostT16MmapPool::default();
+        if !hybrid_plan.slots_by_layer.is_empty() {
+            hybrid_mmap_pool.load_hot_order_optional(dir);
+        }
 
         // Stream 1 decoder layer at a time via multi-threaded `pread` into double-buffered 32 MiB
         // pinned host buffers overlapped with `cuMemcpyHtoDAsync_v2`, evicting each finished chunk

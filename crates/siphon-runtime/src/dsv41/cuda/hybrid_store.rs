@@ -15,7 +15,7 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-const AUTO_RESERVE_BYTES_LARGE_GPU: u64 = 3 * 1024 * 1024 * 1024;
+const AUTO_RESERVE_BYTES_LARGE_GPU: u64 = 1792 * 1024 * 1024;
 const LARGE_GPU_VRAM_THRESHOLD: u64 = 20 * 1024 * 1024 * 1024;
 
 // ---------------------------------------------------------------------------
@@ -111,9 +111,87 @@ impl Dsv41HybridMoeStats {
 pub(super) struct HostT16MmapPool {
     shards: HashMap<PathBuf, (Arc<File>, Arc<Mmap>)>,
     pinned_paths: BTreeSet<PathBuf>,
+    hot_experts_by_layer: HashMap<usize, Vec<usize>>,
 }
 
 impl HostT16MmapPool {
+    /// Optionally loads per-layer hot-expert frequency order from `SIPHON_HYBRID_FREQ_JSON` or
+    /// `<model_dir>/expert_hot_order.json` so GPU expert LRU caches pre-warm with the hottest
+    /// Zipfian experts instead of arbitrary `0..cap_slots`.
+    pub(super) fn load_hot_order_optional(&mut self, model_dir: &Path) {
+        let candidate = std::env::var_os("SIPHON_HYBRID_FREQ_JSON")
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+            .or_else(|| {
+                let p = model_dir.join("expert_hot_order.json");
+                p.is_file().then_some(p)
+            });
+        let Some(path) = candidate else {
+            return;
+        };
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return;
+        };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else {
+            return;
+        };
+        if let Some(arr) = val.get("layers").and_then(serde_json::Value::as_array) {
+            for item in arr {
+                let Some(lid) = item
+                    .get("layer_id")
+                    .and_then(serde_json::Value::as_u64)
+                    .and_then(|v| usize::try_from(v).ok())
+                else {
+                    continue;
+                };
+                if let Some(counts) = item.get("counts").and_then(serde_json::Value::as_array) {
+                    let mut pairs: Vec<(usize, u64)> = counts
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, c)| (idx, c.as_u64().unwrap_or(0)))
+                        .collect();
+                    pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                    self.hot_experts_by_layer
+                        .insert(lid, pairs.into_iter().map(|(i, _)| i).collect());
+                } else if let Some(order) = item.get("order").and_then(serde_json::Value::as_array)
+                {
+                    let ids: Vec<usize> = order
+                        .iter()
+                        .filter_map(|v| v.as_u64().and_then(|x| usize::try_from(x).ok()))
+                        .collect();
+                    if !ids.is_empty() {
+                        self.hot_experts_by_layer.insert(lid, ids);
+                    }
+                }
+            }
+        } else if let Some(map) = val.get("layers").and_then(serde_json::Value::as_object) {
+            for (k, v) in map {
+                let Ok(lid) = k.parse::<usize>() else {
+                    continue;
+                };
+                if let Some(order) = v.as_array() {
+                    let ids: Vec<usize> = order
+                        .iter()
+                        .filter_map(|x| x.as_u64().and_then(|n| usize::try_from(n).ok()))
+                        .collect();
+                    if !ids.is_empty() {
+                        self.hot_experts_by_layer.insert(lid, ids);
+                    }
+                }
+            }
+        }
+        if !self.hot_experts_by_layer.is_empty() {
+            eprintln!(
+                "[dsv41-hybrid] loaded Zipfian hot-expert pre-warm order for {} layers from {}",
+                self.hot_experts_by_layer.len(),
+                path.display()
+            );
+        }
+    }
+
+    pub(super) fn hot_order_for_layer(&self, layer_id: usize) -> Option<&[usize]> {
+        self.hot_experts_by_layer.get(&layer_id).map(Vec::as_slice)
+    }
     fn open_or_get(&mut self, path: &Path) -> Result<(Arc<File>, Arc<Mmap>)> {
         if let Some((f, m)) = self.shards.get(path) {
             return Ok((Arc::clone(f), Arc::clone(m)));
@@ -664,11 +742,12 @@ pub(super) fn plan_hybrid_slots_from_reader(
     let dense_bytes = sum_stage_dense_bytes(reader, stage_start, stage_end, cfg, options);
     let (free_usize, total_usize) = stream.context().mem_get_info().unwrap_or((0, 0));
     let (free_vram, total_vram) = (free_usize as u64, total_usize as u64);
-    let reserve_bytes = if total_vram >= LARGE_GPU_VRAM_THRESHOLD {
+    let base_reserve = if total_vram >= LARGE_GPU_VRAM_THRESHOLD {
         AUTO_RESERVE_BYTES_LARGE_GPU
     } else {
         free_vram / 8
     };
+    let reserve_bytes = base_reserve.saturating_add(options.extra_vram_reserve_bytes);
     let expert_budget = if let Some(explicit) = options.hybrid_moe_vram_bytes {
         explicit
     } else {
@@ -679,11 +758,15 @@ pub(super) fn plan_hybrid_slots_from_reader(
         if free_vram == 0 || full_needed <= free_88 {
             return HybridSlotPlan::default();
         }
-        let free_90 = (free_vram / 100) * 90;
+        let free_93 = (free_vram / 100) * 93;
         free_vram
             .saturating_sub(dense_bytes)
             .saturating_sub(reserve_bytes)
-            .min(free_90.saturating_sub(dense_bytes))
+            .min(
+                free_93
+                    .saturating_sub(dense_bytes)
+                    .saturating_sub(options.extra_vram_reserve_bytes),
+            )
     };
 
     let (plan, min_slots, max_slots, cache_bytes) =

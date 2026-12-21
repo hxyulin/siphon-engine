@@ -1333,12 +1333,32 @@ pub(super) fn run_dsv41_bench(
         }
         opts.hybrid_expert_slots = args.hybrid_slots;
         opts.hybrid_prefetch = !args.no_hybrid_prefetch;
-        // Without `--control-sock`, `--spec none` and `--spec lookup` never load DSpark (`mtp.*`),
-        // freeing ~7.4 GiB of VRAM for the hybrid T16 GPU expert LRU cache!
+        // Without `--control-sock`, `--spec none`, `--spec lookup`, `--spec dfly2`, and
+        // `--spec dfly2+lookup` skip loading DSpark (`mtp.*`), freeing ~7.4 GiB of VRAM for the
+        // hybrid T16 GPU expert LRU cache (or an external DFly-2 drafter).
         if args.control_sock.is_none()
-            && matches!(args.spec.split(':').next(), Some("none" | "lookup"))
+            && matches!(
+                args.spec.split(':').next(),
+                Some("none" | "lookup" | "dfly2" | "dfly2+lookup")
+            )
         {
             opts.reserve_dspark_vram = false;
+        }
+        if let Some(ref dfly_dir) = args.dfly2
+            && let Ok(rd) = std::fs::read_dir(dfly_dir)
+        {
+            let mut dfly_bytes = 0u64;
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p.extension().is_some_and(|e| e == "safetensors")
+                    && let Ok(m) = entry.metadata()
+                {
+                    dfly_bytes = dfly_bytes.saturating_add(m.len());
+                }
+            }
+            if dfly_bytes > 0 {
+                opts.extra_vram_reserve_bytes = dfly_bytes.saturating_add(256 * 1024 * 1024);
+            }
         }
         opts
     };
@@ -2021,6 +2041,7 @@ impl Dsv41ControlBackend {
         pipespec_override: Option<bool>,
         steps: usize,
         prompt_ids: &[u32],
+        stop_eos: Option<u32>,
     ) -> Result<(f64, f64, Vec<u32>, siphon_runtime::dsv41::Dsv41SpecStats)> {
         ensure!(steps > 0, "steps must be > 0");
         ensure!(!prompt_ids.is_empty(), "prompt must be non-empty");
@@ -2038,9 +2059,17 @@ impl Dsv41ControlBackend {
                 let pre_dt = t_pre.elapsed().as_secs_f64();
                 let mut generated = vec![first];
                 let t_dec = Instant::now();
-                while generated.len() < steps {
-                    let chunk = s.step_round(steps - generated.len())?;
-                    generated.extend_from_slice(&chunk);
+                if stop_eos != Some(first) {
+                    while generated.len() < steps {
+                        let chunk = s.step_round(steps - generated.len())?;
+                        if let Some(eos) = stop_eos
+                            && let Some(pos) = chunk.iter().position(|&t| t == eos)
+                        {
+                            generated.extend_from_slice(&chunk[..=pos]);
+                            break;
+                        }
+                        generated.extend_from_slice(&chunk);
+                    }
                 }
                 generated.truncate(steps);
                 let dec_dt = t_dec.elapsed().as_secs_f64();
@@ -2054,9 +2083,17 @@ impl Dsv41ControlBackend {
                 let pre_dt = t_pre.elapsed().as_secs_f64();
                 let mut generated = vec![first];
                 let t_dec = Instant::now();
-                while generated.len() < steps {
-                    let chunk = s.step_round(steps - generated.len())?;
-                    generated.extend_from_slice(&chunk);
+                if stop_eos != Some(first) {
+                    while generated.len() < steps {
+                        let chunk = s.step_round(steps - generated.len())?;
+                        if let Some(eos) = stop_eos
+                            && let Some(pos) = chunk.iter().position(|&t| t == eos)
+                        {
+                            generated.extend_from_slice(&chunk[..=pos]);
+                            break;
+                        }
+                        generated.extend_from_slice(&chunk);
+                    }
                 }
                 generated.truncate(steps);
                 let dec_dt = t_dec.elapsed().as_secs_f64();
@@ -2322,15 +2359,24 @@ fn serve_dsv41_control_sock(
                         Err(err) => format!("ERR {err:#}"),
                     }
                 }
-                "bench" => {
+                "bench" | "gen" => {
+                    let stop_eos = if cmd == "gen" {
+                        Some(
+                            tokenizer
+                                .and_then(|t| t.token_to_id("<｜end▁of▁sentence｜>"))
+                                .unwrap_or(1),
+                        )
+                    } else {
+                        None
+                    };
                     let res = (|| -> Result<String> {
                         let mut parts = rest.splitn(3, char::is_whitespace);
                         let mode_raw = parts.next().filter(|s| !s.is_empty()).ok_or_else(|| {
-                            anyhow::anyhow!("usage: bench <mode> <steps> <prompt...>")
+                            anyhow::anyhow!("usage: {cmd} <mode> <steps> <prompt...>")
                         })?;
                         let steps_raw =
                             parts.next().filter(|s| !s.is_empty()).ok_or_else(|| {
-                                anyhow::anyhow!("usage: bench <mode> <steps> <prompt...>")
+                                anyhow::anyhow!("usage: {cmd} <mode> <steps> <prompt...>")
                             })?;
                         let prompt_raw = parts.next().unwrap_or("");
                         let steps: usize = steps_raw
@@ -2344,8 +2390,14 @@ fn serve_dsv41_control_sock(
                             default_prompt,
                             bos_token_id,
                         )?;
-                        let (pre_dt, dec_dt, generated, st) =
-                            backend.run_bench(mode, policy, pipespec_override, steps, &ids)?;
+                        let (pre_dt, dec_dt, generated, st) = backend.run_bench(
+                            mode,
+                            policy,
+                            pipespec_override,
+                            steps,
+                            &ids,
+                            stop_eos,
+                        )?;
                         let dec_toks = generated.len().saturating_sub(1);
                         let decoded = if let Some(tok) = tokenizer {
                             tok.decode(&generated, false)

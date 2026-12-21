@@ -5937,6 +5937,7 @@ fn dsv41_cuda_hybrid_t16_matches_full_vram_decode_and_prefill() {
         hybrid_expert_slots: None,
         hybrid_prefetch: false,
         reserve_dspark_vram: false,
+        extra_vram_reserve_bytes: 0,
     };
     let hybrid_opts = Dsv41CudaOptions {
         kv_nvfp4: false,
@@ -5946,6 +5947,7 @@ fn dsv41_cuda_hybrid_t16_matches_full_vram_decode_and_prefill() {
         hybrid_expert_slots: Some(3),
         hybrid_prefetch: true,
         reserve_dspark_vram: false,
+        extra_vram_reserve_bytes: 0,
     };
 
     let full_eng =

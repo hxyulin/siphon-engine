@@ -1223,7 +1223,7 @@ impl GpuMoeWeights {
                 inter,
             )? {
             let (cache, w1, w2, w3) =
-                GpuT16ExpertCache::new_with_gpu_buffers(stream, host, cap_slots)?;
+                GpuT16ExpertCache::new_with_gpu_buffers(stream, host, cap_slots, None)?;
             (w1, w2, w3, Some(Arc::new(cache)))
         } else {
             (

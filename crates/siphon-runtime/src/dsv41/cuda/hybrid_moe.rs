@@ -23,9 +23,50 @@ pub(super) use super::hybrid_store::{
 };
 
 const PREFETCH_STAGING_SLOTS: usize = 6;
-const MAX_LOOKAHEAD_PREFETCH_PER_LAYER: usize = 3;
+const MAX_LOOKAHEAD_PREFETCH_DECODE: usize = 1;
+const MAX_LOOKAHEAD_PREFETCH_VERIFY: usize = 3;
 const MAX_LOOKAHEAD_SEQ_LEN: usize = 16;
 const MAX_PROMOTE_PER_LAYER: usize = 1;
+const LARGE_EXPERT_NONBLOCKING_THRESHOLD_BYTES: usize = 512 * 1024;
+const MAX_QUEUED_PREFETCH_JOBS: usize = 3;
+const DEFAULT_LARGE_PROMOTE_HITS: u16 = 2;
+
+fn large_promote_hits_threshold() -> u16 {
+    static VAL: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+    *VAL.get_or_init(|| {
+        std::env::var("SIPHON_HYBRID_PROMOTE_HITS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u16>().ok())
+            .unwrap_or(DEFAULT_LARGE_PROMOTE_HITS)
+            .max(1)
+    })
+}
+
+fn hybrid_profile_enabled() -> bool {
+    static EN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *EN.get_or_init(|| {
+        std::env::var("SIPHON_HYBRID_PROFILE")
+            .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "yes" | "on"))
+    })
+}
+
+struct HybridPhaseTimers {
+    calls: AtomicU64,
+    router_sync_ns: AtomicU64,
+    gpu_launch_ns: AtomicU64,
+    cpu_pool_ns: AtomicU64,
+    cpu_htod_ns: AtomicU64,
+    total_ns: AtomicU64,
+}
+
+static HYBRID_TIMERS: HybridPhaseTimers = HybridPhaseTimers {
+    calls: AtomicU64::new(0),
+    router_sync_ns: AtomicU64::new(0),
+    gpu_launch_ns: AtomicU64::new(0),
+    cpu_pool_ns: AtomicU64::new(0),
+    cpu_htod_ns: AtomicU64::new(0),
+    total_ns: AtomicU64::new(0),
+};
 
 // ---------------------------------------------------------------------------
 // 1. Per-Layer GPU T16 Expert LRU Cache
@@ -39,6 +80,7 @@ struct CacheMeta {
     miss_hits: Vec<u16>,
     slot_ready_events: Vec<CudaEvent>,
     slot_pending: Vec<bool>,
+    slot_loading: Vec<bool>,
     slot_prefetched_unused: Vec<bool>,
     last_compute_done: CudaEvent,
     has_compute_done: bool,
@@ -152,12 +194,17 @@ pub(super) struct HybridPartitionOut {
 }
 
 impl GpuT16ExpertCache {
-    /// Allocates `cap_slots` GPU VRAM buffers for `(W1, W3, W2)`, pre-warms experts `0..cap_slots`
-    /// from `host`, and returns `(cache, w1_gpu, w2_gpu, w3_gpu)`.
+    /// Allocates `cap_slots` GPU VRAM buffers for `(W1, W3, W2)`, pre-warms experts from
+    /// `initial_experts` (if provided, otherwise `0..cap_slots`), and returns `(cache, w1, w2, w3)`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "allocates GPU VRAM expert cache slabs, pre-warms either prefix or Zipfian hot order, and initializes slot events"
+    )]
     pub(super) fn new_with_gpu_buffers(
         stream: &Arc<CudaStream>,
         host: HostT16LayerStore,
         cap_slots: usize,
+        initial_experts: Option<&[usize]>,
     ) -> Result<(Self, GpuExpertWeight, GpuExpertWeight, GpuExpertWeight)> {
         let num_experts = host.num_experts;
         ensure!(
@@ -169,20 +216,72 @@ impl GpuT16ExpertCache {
             "expert count ({num_experts}) or slot cap ({cap_slots}) exceeds index range"
         );
 
-        let [
-            w1_codes_prefix,
-            w1_scales_prefix,
-            w3_codes_prefix,
-            w3_scales_prefix,
-            w2_codes_prefix,
-            w2_scales_prefix,
-        ] = host.prefix_slices(cap_slots);
-        let w1_c = stream.clone_htod(w1_codes_prefix)?;
-        let w1_s = htod_le_u16_slice(stream, w1_scales_prefix)?;
-        let w3_c = stream.clone_htod(w3_codes_prefix)?;
-        let w3_s = htod_le_u16_slice(stream, w3_scales_prefix)?;
-        let w2_c = stream.clone_htod(w2_codes_prefix)?;
-        let w2_s = htod_le_u16_slice(stream, w2_scales_prefix)?;
+        let mut selected: Vec<usize> = Vec::with_capacity(cap_slots);
+        let mut custom_order = false;
+        if let Some(order) = initial_experts {
+            let mut seen = vec![false; num_experts];
+            for &eid in order {
+                if selected.len() >= cap_slots {
+                    break;
+                }
+                if eid < num_experts && !seen[eid] {
+                    seen[eid] = true;
+                    selected.push(eid);
+                }
+            }
+            for (eid, &used) in seen.iter().enumerate() {
+                if selected.len() >= cap_slots {
+                    break;
+                }
+                if !used {
+                    selected.push(eid);
+                }
+            }
+            custom_order = selected.iter().enumerate().any(|(i, &e)| i != e);
+        }
+
+        let (w1_c, w1_s, w3_c, w3_s, w2_c, w2_s) = if custom_order {
+            let mut w1_codes_buf = Vec::with_capacity(cap_slots * host.w1_exp_code_bytes);
+            let mut w1_scales_buf = Vec::with_capacity(cap_slots * host.w1_exp_scale_bytes);
+            let mut w3_codes_buf = Vec::with_capacity(cap_slots * host.w3_exp_code_bytes);
+            let mut w3_scales_buf = Vec::with_capacity(cap_slots * host.w3_exp_scale_bytes);
+            let mut w2_codes_buf = Vec::with_capacity(cap_slots * host.w2_exp_code_bytes);
+            let mut w2_scales_buf = Vec::with_capacity(cap_slots * host.w2_exp_scale_bytes);
+            for &eid in &selected {
+                let v = host.expert_view(eid);
+                w1_codes_buf.extend_from_slice(v.w1_codes);
+                w1_scales_buf.extend_from_slice(v.w1_scales_le);
+                w3_codes_buf.extend_from_slice(v.w3_codes);
+                w3_scales_buf.extend_from_slice(v.w3_scales_le);
+                w2_codes_buf.extend_from_slice(v.w2_codes);
+                w2_scales_buf.extend_from_slice(v.w2_scales_le);
+            }
+            (
+                stream.clone_htod(&w1_codes_buf)?,
+                htod_le_u16_slice(stream, &w1_scales_buf)?,
+                stream.clone_htod(&w3_codes_buf)?,
+                htod_le_u16_slice(stream, &w3_scales_buf)?,
+                stream.clone_htod(&w2_codes_buf)?,
+                htod_le_u16_slice(stream, &w2_scales_buf)?,
+            )
+        } else {
+            let [
+                w1_codes_prefix,
+                w1_scales_prefix,
+                w3_codes_prefix,
+                w3_scales_prefix,
+                w2_codes_prefix,
+                w2_scales_prefix,
+            ] = host.prefix_slices(cap_slots);
+            (
+                stream.clone_htod(w1_codes_prefix)?,
+                htod_le_u16_slice(stream, w1_scales_prefix)?,
+                stream.clone_htod(w3_codes_prefix)?,
+                htod_le_u16_slice(stream, w3_scales_prefix)?,
+                stream.clone_htod(w2_codes_prefix)?,
+                htod_le_u16_slice(stream, w2_scales_prefix)?,
+            )
+        };
 
         let (w1_codes_ptr, w1_scales_ptr) = (w1_c.device_ptr(stream).0, w1_s.device_ptr(stream).0);
         let (w3_codes_ptr, w3_scales_ptr) = (w3_c.device_ptr(stream).0, w3_s.device_ptr(stream).0);
@@ -209,8 +308,9 @@ impl GpuT16ExpertCache {
         let mut expert_to_slot = vec![-1i16; num_experts];
         let mut slot_to_expert = vec![0u16; cap_slots];
         for (s, dst) in slot_to_expert.iter_mut().enumerate() {
-            expert_to_slot[s] = i16::try_from(s).expect("cap_slots validated <= i16::MAX");
-            *dst = u16::try_from(s).expect("cap_slots validated <= u16::MAX");
+            let eid = if custom_order { selected[s] } else { s };
+            expert_to_slot[eid] = i16::try_from(s).expect("cap_slots validated <= i16::MAX");
+            *dst = u16::try_from(eid).expect("num_experts validated <= u16::MAX");
         }
 
         let cache = Self {
@@ -235,6 +335,7 @@ impl GpuT16ExpertCache {
                 miss_hits: vec![0u16; num_experts],
                 slot_ready_events,
                 slot_pending: vec![false; cap_slots],
+                slot_loading: vec![false; cap_slots],
                 slot_prefetched_unused: vec![false; cap_slots],
                 last_compute_done,
                 has_compute_done: false,
@@ -309,7 +410,10 @@ impl GpuT16ExpertCache {
         top_n: usize,
         out: &mut HybridPartitionOut,
     ) -> Result<()> {
-        self.wait_pending_prefetch_jobs();
+        let nonblocking_large = self.max_expert_bytes() >= LARGE_EXPERT_NONBLOCKING_THRESHOLD_BYTES;
+        if !nonblocking_large {
+            self.wait_pending_prefetch_jobs();
+        }
         out.unique_slot_ids.clear();
         out.csr_offsets.clear();
         out.sorted_tok_slot.clear();
@@ -340,22 +444,47 @@ impl GpuT16ExpertCache {
                         self.num_experts
                     );
                     if let Ok(s) = usize::try_from(meta.expert_to_slot[exp_id]) {
+                        let dma_ready = if meta.slot_pending[s] {
+                            if nonblocking_large {
+                                if meta.slot_ready_events[s].is_complete() {
+                                    meta.slot_pending[s] = false;
+                                    true
+                                } else {
+                                    // DMA still in flight: skip GPU stall and compute on CPU in
+                                    // ~0.11 ms while letting the slot finish arriving for next step.
+                                    false
+                                }
+                            } else {
+                                compute_stream.wait(&meta.slot_ready_events[s])?;
+                                meta.slot_pending[s] = false;
+                                true
+                            }
+                        } else {
+                            true
+                        };
                         meta.last_used[s] = cur_tick;
                         meta.miss_hits[exp_id] = 0;
-                        if meta.slot_pending[s] {
-                            compute_stream.wait(&meta.slot_ready_events[s])?;
-                            meta.slot_pending[s] = false;
+                        if dma_ready {
+                            if meta.slot_prefetched_unused[s] {
+                                pref_hits += 1;
+                                meta.slot_prefetched_unused[s] = false;
+                            }
+                            slot_groups.entry(s as u32).or_default().push(ts as u32);
+                            hits += 1;
+                        } else {
+                            out.cpu_misses_per_tok[tok].push((exp_id, weight));
+                            out.has_cpu_misses = true;
+                            misses += 1;
                         }
-                        if meta.slot_prefetched_unused[s] {
-                            pref_hits += 1;
-                            meta.slot_prefetched_unused[s] = false;
-                        }
-                        slot_groups.entry(s as u32).or_default().push(ts as u32);
-                        hits += 1;
                     } else {
                         let mh = meta.miss_hits[exp_id].saturating_add(1);
                         meta.miss_hits[exp_id] = mh;
-                        if mh >= 2 && !out.promote_candidates.contains(&exp_id) {
+                        let promote_min = if nonblocking_large {
+                            large_promote_hits_threshold()
+                        } else {
+                            2
+                        };
+                        if mh >= promote_min && !out.promote_candidates.contains(&exp_id) {
                             out.promote_candidates.push(exp_id);
                         }
                         out.cpu_misses_per_tok[tok].push((exp_id, weight));
@@ -435,7 +564,6 @@ impl PrefetchWorkerState {
         if job.candidates.is_empty() || job.max_count == 0 {
             return Ok(0);
         }
-        let mut meta = cache.meta.lock().expect("hybrid cache meta lock");
         let mut waited_compute = false;
         let mut launched = 0usize;
 
@@ -443,33 +571,48 @@ impl PrefetchWorkerState {
             if launched >= job.max_count {
                 break;
             }
-            if exp_id >= cache.num_experts || meta.expert_to_slot[exp_id] >= 0 {
-                continue;
-            }
-            let mut best_slot: Option<(bool, u64, usize)> = None;
-            for s in 0..cache.cap_slots {
-                let resident = usize::from(meta.slot_to_expert[s]);
-                if job.protected_experts.contains(&resident) {
+            // Phase A (< 1 us under meta lock): reserve victim slot and unmap evicted expert so
+            // `lookup_and_partition` never blocks on the multi-MB `mmap -> PinnedBuf` copy below.
+            let victim_slot = {
+                let mut meta = cache.meta.lock().expect("hybrid cache meta lock");
+                if exp_id >= cache.num_experts || meta.expert_to_slot[exp_id] >= 0 {
                     continue;
                 }
-                if let Some(cutoff) = job.max_evict_tick
-                    && meta.last_used[s] >= cutoff
-                {
-                    continue;
+                let mut best_slot: Option<(bool, u64, usize)> = None;
+                for s in 0..cache.cap_slots {
+                    if meta.slot_loading[s] {
+                        continue;
+                    }
+                    let resident = usize::from(meta.slot_to_expert[s]);
+                    if job.protected_experts.contains(&resident) {
+                        continue;
+                    }
+                    if let Some(cutoff) = job.max_evict_tick
+                        && meta.last_used[s] >= cutoff
+                    {
+                        continue;
+                    }
+                    let key = (meta.slot_prefetched_unused[s], meta.last_used[s], s);
+                    if best_slot.is_none_or(|cur| key < cur) {
+                        best_slot = Some(key);
+                    }
                 }
-                let key = (meta.slot_prefetched_unused[s], meta.last_used[s], s);
-                if best_slot.is_none_or(|cur| key < cur) {
-                    best_slot = Some(key);
+                let Some((_, _, victim_slot)) = best_slot else {
+                    break;
+                };
+                if !waited_compute && meta.has_compute_done {
+                    self.prefetch_stream.wait(&meta.last_compute_done)?;
+                    waited_compute = true;
                 }
-            }
-            let Some((_, _, victim_slot)) = best_slot else {
-                break;
+                let old_exp = usize::from(meta.slot_to_expert[victim_slot]);
+                meta.expert_to_slot[old_exp] = -1;
+                meta.slot_loading[victim_slot] = true;
+                meta.slot_pending[victim_slot] = false;
+                victim_slot
             };
-            if !waited_compute && meta.has_compute_done {
-                self.prefetch_stream.wait(&meta.last_compute_done)?;
-                waited_compute = true;
-            }
 
+            // Phase B (unlocked): wait staging slot, pack 6 slices into pinned memory, and queue
+            // async HtoD DMA on `prefetch_stream`.
             let st_idx = self.next_staging;
             self.next_staging = (self.next_staging + 1) % self.staging.len();
             let stage = &mut self.staging[st_idx];
@@ -518,20 +661,23 @@ impl PrefetchWorkerState {
                 .result()
                 .context("cuMemcpyHtoDAsync_v2 hybrid T16 expert slot")?;
             }
-            meta.slot_ready_events[victim_slot].record(&self.prefetch_stream)?;
             stage.copy_done.record(&self.prefetch_stream)?;
             stage.in_flight = true;
 
-            let old_exp = usize::from(meta.slot_to_expert[victim_slot]);
-            meta.expert_to_slot[old_exp] = -1;
-            meta.expert_to_slot[exp_id] =
-                i16::try_from(victim_slot).expect("victim_slot < cap_slots <= i16::MAX");
-            meta.slot_to_expert[victim_slot] =
-                u16::try_from(exp_id).expect("exp_id < num_experts <= u16::MAX");
-            meta.slot_pending[victim_slot] = true;
-            meta.slot_prefetched_unused[victim_slot] = job.is_lookahead;
-            meta.miss_hits[exp_id] = 0;
-            meta.last_used[victim_slot] = meta.tick;
+            // Phase C (< 1 us under meta lock): publish slot mapping + completion event.
+            {
+                let mut meta = cache.meta.lock().expect("hybrid cache meta lock");
+                meta.slot_ready_events[victim_slot].record(&self.prefetch_stream)?;
+                meta.expert_to_slot[exp_id] =
+                    i16::try_from(victim_slot).expect("victim_slot < cap_slots <= i16::MAX");
+                meta.slot_to_expert[victim_slot] =
+                    u16::try_from(exp_id).expect("exp_id < num_experts <= u16::MAX");
+                meta.slot_pending[victim_slot] = true;
+                meta.slot_loading[victim_slot] = false;
+                meta.slot_prefetched_unused[victim_slot] = job.is_lookahead;
+                meta.miss_hits[exp_id] = 0;
+                meta.last_used[victim_slot] = meta.tick;
+            }
             launched += 1;
         }
 
@@ -668,6 +814,15 @@ impl HybridPrefetchResources {
             drop(q);
             cache.finish_prefetch_job();
             return;
+        }
+        // Keep the background prefetch thread locked onto the active layer frontier on real
+        // multi-MB models so stale backlog never delays the upcoming layer.
+        if cache.max_expert_bytes() >= LARGE_EXPERT_NONBLOCKING_THRESHOLD_BYTES {
+            while q.jobs.len() >= MAX_QUEUED_PREFETCH_JOBS {
+                if let Some(stale) = q.jobs.pop_front() {
+                    stale.cache.finish_prefetch_job();
+                }
+            }
         }
         q.jobs.push_back(PrefetchJob {
             cache,
@@ -933,6 +1088,8 @@ pub(super) fn run_hybrid_moe_gpu(
     routed_scaling_factor: f32,
     swiglu_limit: f32,
 ) -> Result<()> {
+    let prof = hybrid_profile_enabled();
+    let t0 = prof.then(std::time::Instant::now);
     host_scratch.ensure_seq_len(stream, seq_len)?;
     let top_n = topk_exp.min(moe.gate_weight.out_dim());
     let inv_t = if (gate_temp - 1.0).abs() < 1e-7 {
@@ -1003,14 +1160,21 @@ pub(super) fn run_hybrid_moe_gpu(
         .context("DtoH x_in in hybrid MoE")?;
     }
 
-    // 1b. Optional Rung-0 `+1`-lead lookahead router on `next_layer` using the frontier token
-    //     (`seq_len == 1` decode AND `seq_len <= 16` DSpark/DFly-2 verify rounds!).
-    let next_hybrid_cache =
-        if seq_len <= MAX_LOOKAHEAD_SEQ_LEN && enable_prefetch && prefetch_res.is_some() {
-            next_layer.and_then(|nl| nl.ffn.hybrid_cache.as_ref().map(|c| (nl, c)))
-        } else {
-            None
-        };
+    // 1b. Optional Rung-0 `+1`-lead lookahead router on `next_layer` using the frontier token:
+    //     on real multi-MB models, skip 1-use lookahead for `seq_len == 1` (single-use copies cost
+    //     3x DDR5 bandwidth vs 1x CPU miss, whereas 2-hit dynamic LRU gets 30.6 tok/s raw) while
+    //     enabling frontier lookahead for `seq_len in 2..=16` (DSpark / DFly-2 verify rounds).
+    let nonblocking_large = cache.max_expert_bytes() >= LARGE_EXPERT_NONBLOCKING_THRESHOLD_BYTES;
+    let allow_lookahead = if nonblocking_large {
+        seq_len > 1 && seq_len <= MAX_LOOKAHEAD_SEQ_LEN
+    } else {
+        seq_len <= MAX_LOOKAHEAD_SEQ_LEN
+    };
+    let next_hybrid_cache = if allow_lookahead && enable_prefetch && prefetch_res.is_some() {
+        next_layer.and_then(|nl| nl.ffn.hybrid_cache.as_ref().map(|c| (nl, c)))
+    } else {
+        None
+    };
     let mut next_top_n_eff = 0usize;
     if let Some((nl, _)) = next_hybrid_cache {
         next_top_n_eff = next_topk_exp
@@ -1051,8 +1215,9 @@ pub(super) fn run_hybrid_moe_gpu(
     }
 
     stream.synchronize()?;
+    let t1 = prof.then(std::time::Instant::now);
 
-    // 2. Cache lookup + wait ONLY on hitting slots' pending prefetch events.
+    // 2. Cache lookup + non-blocking DMA check -> partition into GPU CSR hits vs CPU misses.
     cache.lookup_and_partition(
         stream,
         &host_scratch.topk_ids_pin.as_slice()[..n_slots_total],
@@ -1200,11 +1365,16 @@ pub(super) fn run_hybrid_moe_gpu(
                 .iter()
                 .map(|&id| id as usize)
                 .collect();
+            let max_lookahead = if seq_len == 1 {
+                MAX_LOOKAHEAD_PREFETCH_DECODE
+            } else {
+                MAX_LOOKAHEAD_PREFETCH_VERIFY
+            };
             pref.submit(
                 Arc::clone(next_cache),
                 ids.clone(),
                 ids,
-                MAX_LOOKAHEAD_PREFETCH_PER_LAYER,
+                max_lookahead,
                 true,
                 None,
             );
@@ -1222,6 +1392,8 @@ pub(super) fn run_hybrid_moe_gpu(
     }
 
     // 5. Execute CPU-miss experts in parallel on host DDR5 via `T16CpuPool::global()`.
+    let t2 = prof.then(std::time::Instant::now);
+    let mut t3_opt = t2;
     if host_scratch.partition.has_cpu_misses {
         let x_bf16 = &host_scratch.x_in_pin.as_slice()[..n_x_elems];
         for (dst, &bits) in host_scratch.x_f32[..n_x_elems].iter_mut().zip(x_bf16) {
@@ -1249,6 +1421,7 @@ pub(super) fn run_hybrid_moe_gpu(
             swiglu_limit,
             &mut host_scratch.cpu_out_f32[..n_x_elems],
         );
+        t3_opt = prof.then(std::time::Instant::now);
 
         host_scratch.wait_cpu_out_free()?;
         let out_pin = &mut host_scratch.cpu_out_pin.as_mut_slice()[..n_x_elems];
@@ -1282,6 +1455,42 @@ pub(super) fn run_hybrid_moe_gpu(
             cpu_out_gpu.device_ptr(stream).0,
             n_x_elems,
         )?;
+    }
+    if let (Some(ts0), Some(ts1), Some(ts2), Some(ts3)) = (t0, t1, t2, t3_opt) {
+        let ts4 = std::time::Instant::now();
+        let to_u64 = |d: std::time::Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
+        HYBRID_TIMERS.router_sync_ns.fetch_add(
+            to_u64(ts1.saturating_duration_since(ts0)),
+            Ordering::Relaxed,
+        );
+        HYBRID_TIMERS.gpu_launch_ns.fetch_add(
+            to_u64(ts2.saturating_duration_since(ts1)),
+            Ordering::Relaxed,
+        );
+        HYBRID_TIMERS.cpu_pool_ns.fetch_add(
+            to_u64(ts3.saturating_duration_since(ts2)),
+            Ordering::Relaxed,
+        );
+        HYBRID_TIMERS.cpu_htod_ns.fetch_add(
+            to_u64(ts4.saturating_duration_since(ts3)),
+            Ordering::Relaxed,
+        );
+        HYBRID_TIMERS.total_ns.fetch_add(
+            to_u64(ts4.saturating_duration_since(ts0)),
+            Ordering::Relaxed,
+        );
+        let n = HYBRID_TIMERS.calls.fetch_add(1, Ordering::Relaxed) + 1;
+        if n.is_multiple_of(1600) {
+            let nf = n as f64;
+            let rs = HYBRID_TIMERS.router_sync_ns.load(Ordering::Relaxed) as f64 / (nf * 1e3);
+            let gl = HYBRID_TIMERS.gpu_launch_ns.load(Ordering::Relaxed) as f64 / (nf * 1e3);
+            let cp = HYBRID_TIMERS.cpu_pool_ns.load(Ordering::Relaxed) as f64 / (nf * 1e3);
+            let ch = HYBRID_TIMERS.cpu_htod_ns.load(Ordering::Relaxed) as f64 / (nf * 1e3);
+            let tot = HYBRID_TIMERS.total_ns.load(Ordering::Relaxed) as f64 / (nf * 1e3);
+            eprintln!(
+                "[dsv41-hybrid-prof] calls={n} avg/layer: router+attn_sync={rs:.0}us gpu_launch={gl:.0}us cpu_pool={cp:.0}us cpu_htod={ch:.0}us total={tot:.0}us"
+            );
+        }
     }
     Ok(())
 }
