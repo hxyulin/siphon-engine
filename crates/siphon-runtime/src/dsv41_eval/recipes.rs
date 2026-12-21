@@ -1,7 +1,10 @@
 //! Quantization override descriptors and checkpoint size/bandwidth estimators.
 
+use std::{path::Path, sync::Arc};
+
 use anyhow::{Result, bail};
 
+use super::sensitivity::Dsv41LayerSchedule;
 use crate::{
     absvq::MoeMatrixFormat,
     dsv41::Dsv41Config,
@@ -35,6 +38,8 @@ pub enum Dsv41EvalQuantOverride {
         group_shift: u32,
         dense_nvfp4: bool,
     },
+    /// Explicit per-layer mixed-precision schedule loaded from JSON (e.g. from knapsack solver).
+    Schedule(Arc<Dsv41LayerSchedule>),
     /// Applies Hybrid Hessian LDLQ (`Full-Dim` shared-H for `W1`/`W3` + `Block-256` per-expert
     /// `H_w2` for `W2`, `0.00 bpw` extra) on top of the inner quantization override.
     Ldlq(Box<Self>),
@@ -54,6 +59,11 @@ impl Dsv41EvalQuantOverride {
         match trimmed {
             "raw" | "none" | "ref" | "reference" => Ok(None),
             "dense-nvfp4-only" => Ok(Some(Self::DenseNvfp4Only)),
+            other if other.starts_with('@') => {
+                let path = Path::new(&other[1..]);
+                let sched = Dsv41LayerSchedule::load_json(path)?;
+                Ok(Some(Self::Schedule(Arc::new(sched))))
+            }
             other => {
                 let recipe = Dsv41PackRecipe::parse(other)?;
                 Ok(Some(Self::Recipe {
@@ -104,6 +114,11 @@ impl Dsv41EvalQuantOverride {
                 group_shift,
                 dense_nvfp4: enable,
             },
+            Self::Schedule(sched) => {
+                let mut s = (*sched).clone();
+                s.dense_nvfp4 = enable;
+                Self::Schedule(Arc::new(s))
+            }
             Self::Ldlq(inner) => Self::Ldlq(Box::new(inner.with_dense_nvfp4(enable))),
         }
     }
@@ -113,6 +128,7 @@ impl Dsv41EvalQuantOverride {
     pub fn dense_nvfp4(&self) -> bool {
         match self {
             Self::Recipe { dense_nvfp4, .. } | Self::Custom { dense_nvfp4, .. } => *dense_nvfp4,
+            Self::Schedule(sched) => sched.dense_nvfp4,
             Self::DenseNvfp4Only => true,
             Self::Ldlq(inner) => inner.dense_nvfp4(),
         }
@@ -139,6 +155,10 @@ impl Dsv41EvalQuantOverride {
                 group_shift,
                 ..
             } => Some((*w1, *w3, *w2, *group_shift)),
+            Self::Schedule(sched) => {
+                let lf = sched.layers.get(layer_id).or_else(|| sched.layers.last())?;
+                Some((lf.w1, lf.w3, lf.w2, sched.group_shift))
+            }
             Self::Ldlq(inner) => inner.layer_moe_formats(layer_id, num_hidden_layers),
         }
     }
@@ -168,6 +188,7 @@ impl Dsv41EvalQuantOverride {
                 "custom(w1={w1:?},w3={w3:?},w2={w2:?},g={},dense_nvfp4={dense_nvfp4})",
                 1usize << group_shift
             ),
+            Self::Schedule(sched) => sched.name.clone(),
             Self::Ldlq(inner) => format!("{}+ldlq", inner.label()),
         }
     }

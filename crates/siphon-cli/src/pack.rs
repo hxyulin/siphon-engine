@@ -11,10 +11,11 @@ use anyhow::{Context as _, Result, bail, ensure};
 use clap::{Arg, ArgAction, Command, ValueHint, value_parser};
 use siphon_runtime::{
     dsv41_eval::{
-        DEFAULT_CALIBRATION_CORPUS, DSparkQuantEvalVariant, Dfly2QuantEvalVariant,
+        DEFAULT_OOD_EVAL_CORPUS, DSparkQuantEvalVariant, Dfly2QuantEvalVariant,
         Dsv41EvalQuantOverride, Dsv41MultiRecipeEvalConfig, Dsv41StreamingEvalConfig,
         eval_dfly2_quant_dirs, eval_dspark_quant_from_dir, eval_dsv41_multi_recipe_streaming,
-        eval_dsv41_streaming, format_multi_recipe_table,
+        eval_dsv41_streaming, format_multi_recipe_table, profile_dsv41_layer_sensitivity,
+        solve_dsv41_layer_knapsack,
     },
     dsv41_ldlq::{DEFAULT_LDLQ_CALIBRATION_CORPUS, Dsv41LdlqConfig},
     dsv41_pack::{Dsv41PackOptions, Dsv41PackRecipe, pack_dfly2_dir, pack_dsv41_checkpoint},
@@ -264,7 +265,32 @@ pub(crate) fn eval_dsv41_command() -> Command {
                 .value_name("N")
                 .default_value("512")
                 .value_parser(value_parser!(usize))
-                .help("Maximum calibration tokens used per layer to build Hybrid LDLQ Hessians (default 512)"),
+                .help("Maximum disjoint calibration tokens used per layer to build Hybrid LDLQ Hessians (default 512)"),
+        )
+        .arg(
+            Arg::new("cal_corpus_file")
+                .long("cal-corpus-file")
+                .value_name("PATH")
+                .value_hint(ValueHint::FilePath)
+                .value_parser(value_parser!(PathBuf))
+                .help("Optional separate calibration corpus for Hybrid LDLQ (defaults to built-in multi-domain calibration corpus disjoint from OOD eval)"),
+        )
+        .arg(
+            Arg::new("profile_sensitivity")
+                .long("profile-sensitivity")
+                .value_name("OUT_JSON")
+                .value_hint(ValueHint::FilePath)
+                .value_parser(value_parser!(PathBuf))
+                .help("Run 1-pass 40-layer OOD sensitivity profiler (disjoint cal/eval) and write JSON profile to OUT_JSON"),
+        )
+        .arg(
+            Arg::new("knapsack_budgets")
+                .long("knapsack-budgets")
+                .value_name("GIB_LIST")
+                .value_delimiter(',')
+                .num_args(1..)
+                .value_parser(value_parser!(f64))
+                .help("Comma-separated total GiB targets (e.g. 225,138,113) to solve globally optimal per-layer knapsack schedules from --profile-sensitivity"),
         )
         .arg(
             Arg::new("drafter")
@@ -460,19 +486,6 @@ pub(crate) fn run_pack(mut matches: clap::ArgMatches) -> Result<()> {
     Ok(())
 }
 
-fn load_eval_tokens(
-    model_dir: &Path,
-    corpus_file: Option<&Path>,
-    max_tokens: usize,
-) -> Result<Vec<u32>> {
-    load_eval_tokens_with_default(
-        model_dir,
-        corpus_file,
-        max_tokens,
-        DEFAULT_CALIBRATION_CORPUS,
-    )
-}
-
 fn load_eval_tokens_with_default(
     model_dir: &Path,
     corpus_file: Option<&Path>,
@@ -537,6 +550,11 @@ pub(crate) fn run_eval_dsv41(mut matches: clap::ArgMatches) -> Result<()> {
     let ldlq_cal_tokens = matches
         .remove_one::<usize>("ldlq_cal_tokens")
         .unwrap_or(512);
+    let cal_corpus_file = matches.remove_one::<PathBuf>("cal_corpus_file");
+    let profile_sensitivity_out = matches.remove_one::<PathBuf>("profile_sensitivity");
+    let knapsack_budgets: Option<Vec<f64>> = matches
+        .remove_many::<f64>("knapsack_budgets")
+        .map(Iterator::collect);
     let ldlq_cfg = Dsv41LdlqConfig {
         enabled: ldlq_flag,
         damp: ldlq_damp,
@@ -548,7 +566,59 @@ pub(crate) fn run_eval_dsv41(mut matches: clap::ArgMatches) -> Result<()> {
     let dfly2_quant_dir = matches.remove_one::<PathBuf>("dfly2_quant_dir");
     let drafter_variant = matches.remove_one::<String>("drafter_variant");
 
-    let tokens = load_eval_tokens(&model_dir, corpus_file.as_deref(), max_tokens)?;
+    // Eval uses strictly disjoint OOD corpus by default; LDLQ calibration uses the separate
+    // multi-domain calibration corpus so calibration tokens NEVER leak into OOD eval!
+    let tokens = load_eval_tokens_with_default(
+        &model_dir,
+        corpus_file.as_deref(),
+        max_tokens,
+        DEFAULT_OOD_EVAL_CORPUS,
+    )?;
+    let cal_tokens = load_eval_tokens_with_default(
+        &model_dir,
+        cal_corpus_file.as_deref(),
+        ldlq_cal_tokens,
+        DEFAULT_LDLQ_CALIBRATION_CORPUS,
+    )?;
+
+    if let Some(out_json) = profile_sensitivity_out {
+        eprintln!(
+            "[sensitivity] profiling 40-layer OOD sensitivity with {} cal tokens (disjoint) vs {} eval tokens (damp={:.2})",
+            cal_tokens.len(),
+            tokens.len(),
+            ldlq_cfg.damp
+        );
+        let profile = profile_dsv41_layer_sensitivity(
+            &model_dir,
+            &cal_tokens,
+            &tokens,
+            &ldlq_cfg,
+            64 * 1024 * 1024,
+            true,
+        )?;
+        profile.save_json(&out_json)?;
+        print!("{}", profile.format_summary_table());
+        eprintln!("[sensitivity] wrote profile to {}", out_json.display());
+
+        if let Some(budgets) = knapsack_budgets {
+            let parent = out_json.parent().unwrap_or_else(|| Path::new("."));
+            for target_gib in budgets {
+                let use_dense_nvfp4 = dense_nvfp4_flag || target_gib < 150.0;
+                #[expect(clippy::cast_sign_loss, reason = "target_gib is clamped non-negative")]
+                let gib_tag = target_gib.max(0.0).round() as u64;
+                let name = format!("knapsack-{gib_tag}gib");
+                let (sched, actual_gib, est_err) =
+                    solve_dsv41_layer_knapsack(&profile, target_gib, use_dense_nvfp4, &name)?;
+                let out_sched = parent.join(format!("schedule_{gib_tag}gib.json"));
+                sched.save_json(&out_sched)?;
+                eprintln!(
+                    "[knapsack] {name}: target={target_gib:.1} GiB -> actual={actual_gib:.1} GiB (dense_nvfp4={use_dense_nvfp4}, sum_rel_mse={est_err:.4e}) -> {}",
+                    out_sched.display()
+                );
+            }
+        }
+        return Ok(());
+    }
 
     if let Some(drafter) = drafter_opt {
         let rep = match drafter.as_str() {
@@ -608,7 +678,13 @@ pub(crate) fn run_eval_dsv41(mut matches: clap::ArgMatches) -> Result<()> {
         mcfg.use_gpu_forward = !cpu_flag;
         mcfg.use_gpu_quant = !no_gpu_quant;
         mcfg.ldlq = ldlq_cfg;
+        mcfg.cal_tokens = Some(cal_tokens);
 
+        eprintln!(
+            "[eval-dsv41] disjoint calibration ({} tok) vs OOD eval ({} tok)",
+            mcfg.cal_tokens.as_ref().map_or(0, Vec::len),
+            tokens.len()
+        );
         let reps = eval_dsv41_multi_recipe_streaming(&mcfg, &tokens)?;
         print!("{}", format_multi_recipe_table(&reps));
         if let Some(first) = reps.first() {

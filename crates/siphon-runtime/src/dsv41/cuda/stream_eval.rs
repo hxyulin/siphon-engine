@@ -206,6 +206,8 @@ pub(crate) struct Dsv41CudaStreamExpertSlab {
 /// Persistent per-recipe GPU activation & shared-KV state across 1-layer streaming evaluation
 /// (`~7 MiB` for `T = 128`, `~22 MiB` for `T = 512`).
 pub(crate) struct Dsv41CudaStreamRecipeState {
+    pub(super) seq_len: usize,
+    pub(super) engram_hashes: Option<Vec<Vec<u64>>>,
     pub(super) h_gpu: CudaSlice<u16>,
     pub(super) pre_mix_gpu: CudaSlice<f32>,
     kv_src_state: GpuLayerKvState,
@@ -228,6 +230,7 @@ pub(crate) struct Dsv41CudaStreamRecipeState {
 pub(crate) struct Dsv41CudaStreamEval {
     pub(super) engine: Dsv41CudaEngine,
     pub(super) seq_len: usize,
+    pub(super) engram_token_map: Option<(Vec<i32>, usize)>,
     pub(super) engram_hashes: Option<Vec<Vec<u64>>>,
     pub(super) scratch: GpuScratchArena,
     kv_states: [GpuLayerKvState; 2],
@@ -242,7 +245,20 @@ impl Dsv41CudaStreamEval {
         engram_token_map: Option<&(Vec<i32>, usize)>,
         device_ordinal: usize,
     ) -> Result<Self> {
+        Self::new_with_cap_seq(cfg, tokens, tokens.len(), engram_token_map, device_ordinal)
+    }
+
+    /// Opens CUDA device `device_ordinal` with scratch capacity `cap_seq` (allowing disjoint
+    /// calibration and evaluation sequences of different lengths on the same GPU context).
+    pub(crate) fn new_with_cap_seq(
+        cfg: &Dsv41Config,
+        tokens: &[u32],
+        cap_seq: usize,
+        engram_token_map: Option<&(Vec<i32>, usize)>,
+        device_ordinal: usize,
+    ) -> Result<Self> {
         let seq_len = tokens.len();
+        let cap_seq = cap_seq.max(seq_len);
         ensure!(seq_len > 0, "tokens must be non-empty");
 
         let gpu = Gpu::new(device_ordinal).with_context(|| {
@@ -299,41 +315,77 @@ impl Dsv41CudaStreamEval {
         };
 
         let stream = engine.gpu.stream();
-        let scratch = GpuScratchArena::new(stream, cfg, max_engram_in, seq_len)?;
+        let scratch = GpuScratchArena::new(stream, cfg, max_engram_in, cap_seq)?;
         let kernels_ref = engine.kernels();
         kernels_ref.launch_fill_pos_ids_u32(
             stream,
             scratch.pos_ids_gpu.device_ptr(stream).0,
             0,
-            seq_len,
+            cap_seq,
         )?;
 
         {
             let mut guard = engine.swa_rope.lock().expect("swa_rope lock");
-            guard.ensure_len(stream, seq_len + 1)?;
+            guard.ensure_len(stream, cap_seq + 1)?;
         }
         {
             let mut guard = engine.compress_rope.lock().expect("compress_rope lock");
-            guard.ensure_len(stream, seq_len + 1)?;
+            guard.ensure_len(stream, cap_seq + 1)?;
         }
 
         let kv_states = [
-            GpuLayerKvState::new_streaming_slot(stream, cfg, true, seq_len)?,
+            GpuLayerKvState::new_streaming_slot(stream, cfg, true, cap_seq)?,
             GpuLayerKvState::new_streaming_slot(stream, cfg, false, 0)?,
         ];
 
         Ok(Self {
             engine,
             seq_len,
+            engram_token_map: engram_token_map.cloned(),
             engram_hashes,
             scratch,
             kv_states,
         })
     }
 
-    /// Allocates one per-recipe GPU state initialized from `init_h_bf16` (`[seq_len * hc * d]`).
+    /// Allocates one per-recipe GPU state initialized from `init_h_bf16` (`[self.seq_len * hc * d]`).
     pub(crate) fn new_recipe_state(
         &self,
+        init_h_bf16: &[u16],
+    ) -> Result<Dsv41CudaStreamRecipeState> {
+        self.new_recipe_state_inner(self.seq_len, self.engram_hashes.clone(), init_h_bf16)
+    }
+
+    /// Allocates one per-recipe GPU state for an arbitrary disjoint token sequence `tokens`
+    /// (`tokens.len() <= self.scratch.cap_seq`), hashing its own Engram IDs cleanly.
+    pub(crate) fn new_recipe_state_for_tokens(
+        &self,
+        tokens: &[u32],
+        init_h_bf16: &[u16],
+    ) -> Result<Dsv41CudaStreamRecipeState> {
+        let cfg = &self.engine.config;
+        let hashes = if let Some(layout) = cfg.engram_layout()? {
+            let (token_map, compressed_vocab) = self
+                .engram_token_map
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("engram layers configured without token map"))?;
+            let mut hash_state = NgramHashState::new(
+                layout,
+                token_map.clone(),
+                *compressed_vocab,
+                cfg.engram_pad_token_id,
+            )?;
+            Some(hash_state.hash_tokens(tokens, 0, None)?)
+        } else {
+            None
+        };
+        self.new_recipe_state_inner(tokens.len(), hashes, init_h_bf16)
+    }
+
+    fn new_recipe_state_inner(
+        &self,
+        seq_len: usize,
+        engram_hashes: Option<Vec<Vec<u64>>>,
         init_h_bf16: &[u16],
     ) -> Result<Dsv41CudaStreamRecipeState> {
         let cfg = &self.engine.config;
@@ -343,27 +395,28 @@ impl Dsv41CudaStreamEval {
         let d = cfg.hidden_size;
         let hc = cfg.hc_mult;
         ensure!(
-            init_h_bf16.len() == self.seq_len * hc * d,
+            seq_len <= cap_seq,
+            "recipe seq_len ({seq_len}) exceeds scratch cap_seq ({cap_seq})"
+        );
+        ensure!(
+            init_h_bf16.len() == seq_len * hc * d,
             "init_h_bf16 len ({}) != seq_len * hc * d ({})",
             init_h_bf16.len(),
-            self.seq_len * hc * d
+            seq_len * hc * d
         );
 
         let mut h_gpu = stream.alloc_zeros::<u16>(cap_seq * hc * d)?;
         stream.memcpy_htod(init_h_bf16, &mut h_gpu.slice_mut(0..init_h_bf16.len()))?;
 
         let pre_mix_gpu = stream.alloc_zeros::<f32>(cap_seq * hc)?;
-        kernels.launch_init_pre_mix_f32(
-            stream,
-            pre_mix_gpu.device_ptr(stream).0,
-            self.seq_len,
-            hc,
-        )?;
+        kernels.launch_init_pre_mix_f32(stream, pre_mix_gpu.device_ptr(stream).0, seq_len, hc)?;
 
         Ok(Dsv41CudaStreamRecipeState {
+            seq_len,
+            engram_hashes,
             h_gpu,
             pre_mix_gpu,
-            kv_src_state: GpuLayerKvState::new_streaming_slot(stream, cfg, true, self.seq_len)?,
+            kv_src_state: GpuLayerKvState::new_streaming_slot(stream, cfg, true, cap_seq)?,
             has_kv_src: false,
             active_comp_len_max: 0,
             active_topk_gpu: stream.alloc_zeros::<i32>((cap_seq * cfg.index_topk).max(1))?,
@@ -422,7 +475,7 @@ impl Dsv41CudaStreamEval {
         let cfg = &self.engine.config;
         let stream = self.engine.gpu.stream();
         let kernels = self.engine.kernels();
-        let seq_len = self.seq_len;
+        let seq_len = recipe.seq_len;
         let layer_id = dense.layer_id;
         let d = cfg.hidden_size;
         let hc = cfg.hc_mult;
@@ -477,8 +530,10 @@ impl Dsv41CudaStreamEval {
 
         // 1. Engram injection (exact match to Dsv41CudaEngine).
         if let Some(ref eng) = dense.engram {
-            let hashes = self.engram_hashes.as_ref().expect("engram_hashes present")
-                [eng.layer_hash_index]
+            let hashes = recipe
+                .engram_hashes
+                .as_ref()
+                .expect("engram_hashes present")[eng.layer_hash_index]
                 .as_slice();
             let e_hd = cfg.engram_head_dim;
             let total_elems = hashes.len() * e_hd;
@@ -723,7 +778,7 @@ impl Dsv41CudaStreamEval {
         recipe: &Dsv41CudaStreamRecipeState,
         max_tokens: usize,
     ) -> Result<(Vec<f32>, usize)> {
-        let n_tok = self.seq_len.min(max_tokens.max(1));
+        let n_tok = recipe.seq_len.min(max_tokens.max(1));
         let d = self.engine.config.hidden_size;
         let bf16_bits = self
             .engine
@@ -731,6 +786,105 @@ impl Dsv41CudaStreamEval {
             .stream()
             .clone_dtoh(&recipe.x_in_gpu.slice(0..n_tok * d))?;
         Ok((super::bf16_bits_slice_to_f32(&bf16_bits), n_tok))
+    }
+
+    /// Downloads `recipe.h_gpu[0..seq_len * hc * d]` (`BF16 -> f32`) for layer sensitivity probing.
+    pub(crate) fn download_recipe_h_f32(
+        &self,
+        recipe: &Dsv41CudaStreamRecipeState,
+    ) -> Result<Vec<f32>> {
+        let n_elems = recipe.seq_len * self.engine.config.hc_mult * self.engine.config.hidden_size;
+        let bf16_bits = self
+            .engine
+            .gpu
+            .stream()
+            .clone_dtoh(&recipe.h_gpu.slice(0..n_elems))?;
+        Ok(super::bf16_bits_slice_to_f32(&bf16_bits))
+    }
+
+    /// Non-mutating GPU probe: runs MoE + `mhc_post` using candidate expert slabs `(w1, w2, w3)`
+    /// against `recipe`'s pre-MoE state (`x_in_gpu`, `h_alt_gpu`, `ffn_post_gpu`, `ffn_comb_gpu`)
+    /// into a scratch output buffer and returns `(rel_mse, max_abs)` vs `ref_h_f32`.
+    pub(crate) fn eval_layer_moe_probe_rel_err(
+        &mut self,
+        dense: &Dsv41CudaStreamDenseLayer,
+        w1: &Dsv41CudaStreamExpertSlab,
+        w2: &Dsv41CudaStreamExpertSlab,
+        w3: &Dsv41CudaStreamExpertSlab,
+        recipe: &Dsv41CudaStreamRecipeState,
+        ref_h_f32: &[f32],
+    ) -> Result<(f64, f64)> {
+        let cfg = &self.engine.config;
+        let stream = self.engine.gpu.stream();
+        let kernels = self.engine.kernels();
+        let seq_len = recipe.seq_len;
+        let d = cfg.hidden_size;
+        let hc = cfg.hc_mult;
+        let inter = cfg.moe_intermediate_size;
+        let (_, topk_exp) = cfg.moe_counts_for_layer(dense.layer_id);
+
+        let moe_ref = GpuMoeWeightsRef {
+            gate_weight: &dense.gate_weight,
+            gate_bias: &dense.gate_bias,
+            experts_w1: &w1.weight,
+            experts_w2: &w2.weight,
+            experts_w3: &w3.weight,
+            shared_w1: &dense.shared_w1,
+            shared_w2: &dense.shared_w2,
+            shared_w3: &dense.shared_w3,
+        };
+        kernels.run_moe_gpu_ref(
+            stream,
+            moe_ref,
+            &self.engine.absvq_cbs,
+            &recipe.x_in_gpu,
+            &self.scratch.router_logits_bf16,
+            &self.scratch.scratch_router_logits,
+            &self.scratch.topk_ids,
+            &self.scratch.topk_weights,
+            &self.scratch.csr,
+            &self.scratch.scratch_moe_hidden,
+            &self.scratch.sh_gate,
+            &self.scratch.sh_up,
+            &self.scratch.sh_act,
+            &self.scratch.sh_out,
+            &self.scratch.scratch_ffn_out,
+            seq_len,
+            d,
+            inter,
+            topk_exp,
+            cfg.scoring_func,
+            cfg.gate_temp,
+            cfg.norm_topk_prob,
+            cfg.routed_scaling_factor,
+            cfg.swiglu_limit,
+        )?;
+        let n_elems = seq_len * hc * d;
+        let probe_h_gpu = stream.alloc_zeros::<u16>(n_elems)?;
+        kernels.launch_mhc_post(
+            stream,
+            recipe.h_alt_gpu.device_ptr(stream).0,
+            self.scratch.scratch_ffn_out.device_ptr(stream).0,
+            recipe.ffn_post_gpu.device_ptr(stream).0,
+            recipe.ffn_comb_gpu.device_ptr(stream).0,
+            probe_h_gpu.device_ptr(stream).0,
+            seq_len,
+            hc,
+            d,
+        )?;
+        let probe_bits = stream.clone_dtoh(&probe_h_gpu)?;
+        let probe_f32 = super::bf16_bits_slice_to_f32(&probe_bits);
+        ensure!(probe_f32.len() == ref_h_f32.len());
+        let mut diff_sq = 0.0f64;
+        let mut ref_sq = 0.0f64;
+        let mut max_abs = 0.0f64;
+        for (&p, &r) in probe_f32.iter().zip(ref_h_f32) {
+            let d_val = f64::from(p) - f64::from(r);
+            diff_sq += d_val * d_val;
+            ref_sq += f64::from(r) * f64::from(r);
+            max_abs = max_abs.max(d_val.abs());
+        }
+        Ok((diff_sq / ref_sq.max(1e-30), max_abs))
     }
 
     /// Runs MoE + FFN residual `mhc_post` on GPU for `recipe` using shared dense + expert slabs.
@@ -745,7 +899,7 @@ impl Dsv41CudaStreamEval {
         let cfg = &self.engine.config;
         let stream = self.engine.gpu.stream();
         let kernels = self.engine.kernels();
-        let seq_len = self.seq_len;
+        let seq_len = recipe.seq_len;
         let d = cfg.hidden_size;
         let hc = cfg.hc_mult;
         let inter = cfg.moe_intermediate_size;
@@ -813,31 +967,30 @@ impl Dsv41CudaStreamEval {
         let cfg = &self.engine.config;
         let stream = self.engine.gpu.stream();
         let kernels = self.engine.kernels();
-        let seq_len = self.seq_len;
         let d = cfg.hidden_size;
         let vocab = cfg.vocab_size;
 
         let norm_gpu = stream.clone_htod(&f32_slice_to_bf16_bits(norm_w))?;
         let head_gpu = GpuHeadWeight::upload(stream, head_w, false)?;
         let last_final_norm_gpu = stream.alloc_zeros::<u16>(d)?;
-        self.scratch.ensure_logits(stream, seq_len * vocab)?;
-
         let mut all_logits = Vec::with_capacity(recipes.len());
         for recipe in recipes {
+            let r_seq = recipe.seq_len;
+            self.scratch.ensure_logits(stream, r_seq * vocab)?;
             std::mem::swap(&mut self.scratch.h_gpu, &mut recipe.h_gpu);
             std::mem::swap(&mut self.scratch.pre_mix_gpu, &mut recipe.pre_mix_gpu);
             self.engine.enqueue_final_head_gpu(
                 &kernels,
                 &norm_gpu,
                 &head_gpu,
-                seq_len,
+                r_seq,
                 true,
                 false,
                 false,
                 &last_final_norm_gpu,
                 &self.scratch,
             )?;
-            let logits = stream.clone_dtoh(&self.scratch.logits_f32.slice(0..seq_len * vocab))?;
+            let logits = stream.clone_dtoh(&self.scratch.logits_f32.slice(0..r_seq * vocab))?;
             std::mem::swap(&mut self.scratch.h_gpu, &mut recipe.h_gpu);
             std::mem::swap(&mut self.scratch.pre_mix_gpu, &mut recipe.pre_mix_gpu);
             all_logits.push(logits);

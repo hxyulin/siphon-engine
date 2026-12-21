@@ -159,6 +159,7 @@ fn run_multi_recipe_layer_cpu(
     runners: &mut [StreamingDsv41Runner],
     auto_quant: &AutoAbsVqQuantizer,
     ldlq_cfg: &Dsv41LdlqConfig,
+    mut cal_runner: Option<&mut StreamingDsv41Runner>,
 ) -> Result<(f64, f64)> {
     let layer_id = lw.layer_id;
     let r_count = recipes.len();
@@ -183,6 +184,11 @@ fn run_multi_recipe_layer_cpu(
         };
         pre_states.push(runners[r].run_layer_pre_moe(cfg, lw, ov_ref)?);
     }
+    let cal_pre = if let Some(cr) = cal_runner.as_mut() {
+        Some(cr.run_layer_pre_moe(cfg, lw, None)?)
+    } else {
+        None
+    };
     let mut fwd_secs = fwd_t0.elapsed().as_secs_f64();
 
     // 2. Collect unique quantized `(proj, key)` slabs and union their active-expert masks.
@@ -213,21 +219,39 @@ fn run_multi_recipe_layer_cpu(
     // Build shared Hybrid LDLQ factors ONCE per layer if any recipe uses LDLQ.
     let q_t1 = Instant::now();
     let ldlq_factors = if any_ldlq {
-        let ref_idx = recipes.iter().position(Option::is_none).unwrap_or(0);
-        let cal_len = runners[ref_idx].seq_len.min(ldlq_cfg.cal_tokens.max(1));
         let w2_mask = (!w2_ldlq_active.is_empty()).then_some(w2_ldlq_active.as_slice());
-        Some(collect_layer_ldlq_factors(
-            cfg,
-            lw,
-            &pre_states[ref_idx].x_in[..cal_len * cfg.hidden_size],
-            cal_len,
-            ldlq_cfg.damp,
-            ldlq_cfg.min_expert_tokens,
-            w2_mask,
-        ))
+        if let (Some(cr), Some(cpre)) = (cal_runner.as_deref(), cal_pre.as_ref()) {
+            let cal_len = cr.seq_len.min(ldlq_cfg.cal_tokens.max(1));
+            Some(collect_layer_ldlq_factors(
+                cfg,
+                lw,
+                &cpre.x_in[..cal_len * cfg.hidden_size],
+                cal_len,
+                ldlq_cfg.damp,
+                ldlq_cfg.min_expert_tokens,
+                w2_mask,
+            ))
+        } else {
+            let ref_idx = recipes.iter().position(Option::is_none).unwrap_or(0);
+            let cal_len = runners[ref_idx].seq_len.min(ldlq_cfg.cal_tokens.max(1));
+            Some(collect_layer_ldlq_factors(
+                cfg,
+                lw,
+                &pre_states[ref_idx].x_in[..cal_len * cfg.hidden_size],
+                cal_len,
+                ldlq_cfg.damp,
+                ldlq_cfg.min_expert_tokens,
+                w2_mask,
+            ))
+        }
     } else {
         None
     };
+    if let (Some(cr), Some(cpre)) = (cal_runner, cal_pre) {
+        let ft = Instant::now();
+        cr.run_layer_moe(cfg, &lw.ffn, layer_id, cpre);
+        fwd_secs += ft.elapsed().as_secs_f64();
+    }
 
     // Quantize every unique `(proj, fmt, gs, ldlq)` slab ONCE at this layer.
     let mut quant_slabs: BTreeMap<(u8, MoeSlabKey), Dsv41ExpertWeight> = BTreeMap::new();
@@ -483,17 +507,32 @@ pub(super) fn eval_dsv41_multi_recipe_streaming_inner(
     // Load `embed` ONCE, initialize GPU or CPU recipe states, drop `embed` immediately.
     let embed = reader.load_linear("embed")?;
 
+    let cal_tokens_slice = eval_cfg.cal_tokens.as_deref();
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     let mut gpu_ctx = if eval_cfg.use_gpu_forward {
-        match Dsv41CudaStreamEval::new(&cfg, tokens, engram_token_map.as_ref(), 0) {
+        let cap_seq = tokens.len().max(cal_tokens_slice.map_or(0, <[u32]>::len));
+        match Dsv41CudaStreamEval::new_with_cap_seq(
+            &cfg,
+            tokens,
+            cap_seq,
+            engram_token_map.as_ref(),
+            0,
+        ) {
             Ok(eval) => {
                 let init_h = build_init_h_bf16(&cfg, &embed, tokens)?;
                 let mut states = Vec::with_capacity(effective_recipes.len());
                 for _ in 0..effective_recipes.len() {
                     states.push(eval.new_recipe_state(&init_h)?);
                 }
-                let cal_state = if any_ldlq && !effective_recipes.iter().any(Option::is_none) {
-                    Some(eval.new_recipe_state(&init_h)?)
+                let cal_state = if any_ldlq {
+                    if let Some(ct) = cal_tokens_slice {
+                        let init_cal_h = build_init_h_bf16(&cfg, &embed, ct)?;
+                        Some(eval.new_recipe_state_for_tokens(ct, &init_cal_h)?)
+                    } else if !effective_recipes.iter().any(Option::is_none) {
+                        Some(eval.new_recipe_state(&init_h)?)
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 };
@@ -550,6 +589,22 @@ pub(super) fn eval_dsv41_multi_recipe_streaming_inner(
         }
         Some(rs)
     };
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    let mut cpu_cal_runner = if gpu_ctx.is_none() && any_ldlq {
+        cal_tokens_slice
+            .map(|ct| StreamingDsv41Runner::new(&cfg, &embed, ct, engram_token_map.as_ref()))
+            .transpose()?
+    } else {
+        None
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    let mut cpu_cal_runner = if any_ldlq {
+        cal_tokens_slice
+            .map(|ct| StreamingDsv41Runner::new(&cfg, &embed, ct, engram_token_map.as_ref()))
+            .transpose()?
+    } else {
+        None
+    };
     drop(embed);
 
     #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -591,6 +646,7 @@ pub(super) fn eval_dsv41_multi_recipe_streaming_inner(
                     runners,
                     &auto_quant,
                     &eval_cfg.ldlq,
+                    cpu_cal_runner.as_mut(),
                 )?
             };
         #[cfg(not(any(target_os = "linux", target_os = "windows")))]
@@ -603,6 +659,7 @@ pub(super) fn eval_dsv41_multi_recipe_streaming_inner(
                 runners,
                 &auto_quant,
                 &eval_cfg.ldlq,
+                cpu_cal_runner.as_mut(),
             )?
         };
         drop(lw);
@@ -825,6 +882,7 @@ pub fn eval_dsv41_multi_recipe_weights_with_ldlq(
                 &mut runners,
                 &auto_quant,
                 ldlq_cfg,
+                None,
             )?;
         }
         runners
@@ -854,6 +912,7 @@ pub fn eval_dsv41_multi_recipe_weights_with_ldlq(
                 &mut runners,
                 &auto_quant,
                 ldlq_cfg,
+                None,
             )?;
         }
         runners

@@ -16,6 +16,7 @@ mod quant_sim;
 mod recipes;
 mod ref_logits;
 mod runner;
+mod sensitivity;
 
 #[cfg(test)]
 mod tests;
@@ -53,6 +54,10 @@ pub use quant_sim::{
 pub use recipes::{Dsv41EvalQuantOverride, Dsv41SizeEstimate, estimate_dsv41_size};
 pub use ref_logits::{
     Dsv41LogitMetrics, Dsv41RefLogits, Dsv41RefPosition, compare_logits_against_ref,
+};
+pub use sensitivity::{
+    DEFAULT_OOD_EVAL_CORPUS, Dsv41LayerFormats, Dsv41LayerSchedule, Dsv41LayerSensitivity,
+    Dsv41SensitivityProfile, profile_dsv41_layer_sensitivity, solve_dsv41_layer_knapsack,
 };
 
 /// Default multi-domain calibration corpus (~380–450 tokens across most BPE tokenizers) covering
@@ -309,6 +314,9 @@ pub struct Dsv41MultiRecipeEvalConfig {
     /// `ldlq.enabled == true`, applies Hybrid LDLQ to every quantized recipe in the sweep;
     /// individual `+ldlq` recipes always use `ldlq.damp` / `ldlq.cal_tokens`).
     pub ldlq: Dsv41LdlqConfig,
+    /// Optional strictly disjoint calibration token IDs used exclusively for Hybrid LDLQ Hessian
+    /// collection (preventing calibration/eval leakage). When `None`, falls back to the eval tokens.
+    pub cal_tokens: Option<Vec<u32>>,
     /// Emit per-layer timing/progress logs to stderr.
     pub verbose: bool,
 }
@@ -328,6 +336,7 @@ impl Dsv41MultiRecipeEvalConfig {
             use_gpu_forward: true,
             use_gpu_quant: true,
             ldlq: Dsv41LdlqConfig::default(),
+            cal_tokens: None,
             verbose: true,
         }
     }

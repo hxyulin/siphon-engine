@@ -39,6 +39,7 @@ pub fn eval_dsv41_streaming_gpu(
         use_gpu_forward: true,
         use_gpu_quant: eval_cfg.use_gpu_quant,
         ldlq: eval_cfg.ldlq.clone(),
+        cal_tokens: None,
         verbose: eval_cfg.verbose,
     };
     let mut reps = eval_dsv41_multi_recipe_streaming_inner(&multi_cfg, tokens, true)?;
@@ -171,13 +172,14 @@ pub(super) fn run_multi_recipe_layer_gpu(
     }
 
     // Collect Hybrid LDLQ factors once per layer directly from GPU `x_in_gpu` (~0.2 ms DtoH,
-    // zero slow CPU forward pass!).
+    // zero slow CPU forward pass!). Prefer explicit disjoint `cal_state` whenever present so
+    // calibration never leaks eval tokens!
     let ldlq_factors = if any_ldlq {
         let qt = Instant::now();
-        let cal_src = if let Some(raw_idx) = raw_recipe_idx {
-            &recipe_states[raw_idx]
-        } else if let Some(cs) = cal_state.as_deref() {
+        let cal_src = if let Some(cs) = cal_state.as_deref() {
             cs
+        } else if let Some(raw_idx) = raw_recipe_idx {
+            &recipe_states[raw_idx]
         } else {
             &recipe_states[0]
         };
@@ -199,8 +201,14 @@ pub(super) fn run_multi_recipe_layer_gpu(
         None
     };
 
-    // Advance dedicated GPU calibration state (only used when no `raw` recipe is in the sweep).
-    if let Some(cs) = cal_state {
+    // If `cal_state` is present and no `(Raw, Raw, Raw)` recipe group will upload raw slabs,
+    // advance `cal_state` right now and drop the raw slabs immediately. Otherwise, reuse group 0's
+    // uploaded raw slabs below to avoid uploading raw NVFP4 weights twice!
+    let cal_reuses_raw_group = cal_state.is_some()
+        && groups.first().is_some_and(|&(t, _)| {
+            matches!(t, (MoeSlabKey::Raw, MoeSlabKey::Raw, MoeSlabKey::Raw))
+        });
+    if !cal_reuses_raw_group && let Some(cs) = cal_state.as_mut() {
         let qt = Instant::now();
         let raw_w1 = cuda_eval.upload_expert_slab(&lw.ffn.experts_w1)?;
         let raw_w3 = cuda_eval.upload_expert_slab(&lw.ffn.experts_w3)?;
@@ -269,6 +277,18 @@ pub(super) fn run_multi_recipe_layer_gpu(
                 dense_raw.as_ref().expect("dense_raw uploaded")
             };
             cuda_eval.run_layer_moe(dense, w1_gpu, w2_gpu, w3_gpu, &mut recipe_states[r])?;
+        }
+        if gi == 0
+            && cal_reuses_raw_group
+            && let Some(cs) = cal_state.as_mut()
+        {
+            cuda_eval.run_layer_moe(
+                dense_raw.as_ref().expect("dense_raw uploaded"),
+                w1_gpu,
+                w2_gpu,
+                w3_gpu,
+                cs,
+            )?;
         }
         cuda_eval.synchronize()?;
         fwd_secs += ft.elapsed().as_secs_f64();
