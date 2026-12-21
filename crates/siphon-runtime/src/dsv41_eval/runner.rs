@@ -176,6 +176,11 @@ impl StreamingDsv41Runner {
                             | MoeMatrixFormat::AbsVq4096
                             | MoeMatrixFormat::AbsVq8d256
                             | MoeMatrixFormat::AbsVq8d16
+                            | MoeMatrixFormat::QtipV2K3
+                            | MoeMatrixFormat::QtipV2K4
+                            | MoeMatrixFormat::QtipV2K5
+                            | MoeMatrixFormat::QtipV2K6
+                            | MoeMatrixFormat::QtipV2K7
                     )
                 });
             let ldlq_factors = if needs_ldlq {

@@ -2744,6 +2744,16 @@ fn launch_moe_experts(
                 )?;
             }
         }
+        MoeMatrixFormat::QtipV2K3
+        | MoeMatrixFormat::QtipV2K4
+        | MoeMatrixFormat::QtipV2K5
+        | MoeMatrixFormat::QtipV2K6
+        | MoeMatrixFormat::QtipV2K7 => {
+            anyhow::bail!(
+                "Mistral 5 CUDA MoE dispatch does not yet support {:?}",
+                moe.w1_fmt
+            );
+        }
     }
 
     if let Some((col, arc_stream, b_idx)) = w2_calib {
@@ -2866,6 +2876,16 @@ fn launch_moe_experts(
                     cfg((latent_dim.div_ceil(4), m, 1), (128, 1, 1)),
                 )
             }
+        }
+        MoeMatrixFormat::QtipV2K3
+        | MoeMatrixFormat::QtipV2K4
+        | MoeMatrixFormat::QtipV2K5
+        | MoeMatrixFormat::QtipV2K6
+        | MoeMatrixFormat::QtipV2K7 => {
+            anyhow::bail!(
+                "Mistral 5 CUDA MoE dispatch does not yet support {:?}",
+                moe.w2_fmt
+            );
         }
     }
 }

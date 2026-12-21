@@ -66,6 +66,50 @@ pub enum MoeMatrixFormat {
     AbsVq8d16,
     /// Universal `H_256` + `AbsVQ-8D-4096` (`2.5625 bpw` g256 / `2.625 bpw` g128, 80B/256w, 32 KiB LUT).
     AbsVq4096,
+    /// `H_256` + `QTIP V=2` (`PAIR1`, `S=6`, `K=3`, `1.5625 bpw` g256, 48B/256w, 512 B Gaussian LUT).
+    QtipV2K3,
+    /// `H_256` + `QTIP V=2` (`PAIR1`, `S=6`, `K=4`, `2.0625 bpw` g256, 64B/256w, 512 B Gaussian LUT).
+    QtipV2K4,
+    /// `H_256` + `QTIP V=2` (`PAIR1`, `S=6`, `K=5`, `2.5625 bpw` g256, 80B/256w, 512 B Gaussian LUT).
+    QtipV2K5,
+    /// `H_256` + `QTIP V=2` (`PAIR1`, `S=6`, `K=6`, `3.0625 bpw` g256, 96B/256w, 512 B Gaussian LUT).
+    QtipV2K6,
+    /// `H_256` + `QTIP V=2` (`PAIR1`, `S=6`, `K=7`, `3.5625 bpw` g256, 112B/256w, 512 B Gaussian LUT).
+    QtipV2K7,
+}
+
+impl MoeMatrixFormat {
+    /// Returns `Some(k_bits)` (`3`, `4`, `5`, `6`, or `7`) for QTIP V=2 formats, or `None` otherwise.
+    #[must_use]
+    pub const fn qtip_v2_k_bits(self) -> Option<u32> {
+        match self {
+            Self::QtipV2K3 => Some(3),
+            Self::QtipV2K4 => Some(4),
+            Self::QtipV2K5 => Some(5),
+            Self::QtipV2K6 => Some(6),
+            Self::QtipV2K7 => Some(7),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` for Hadamard-rotated QTIP V=2 formats (`QtipV2K3 / K4 / K5 / K6 / K7`).
+    #[must_use]
+    pub const fn is_qtip_v2(self) -> bool {
+        self.qtip_v2_k_bits().is_some()
+    }
+
+    /// Returns packed payload bytes per 256-weight chunk for Hadamard-rotated VQ/trellis formats.
+    #[must_use]
+    pub const fn rotated_chunk_bytes(self) -> Option<usize> {
+        match self {
+            Self::AbsVq4d256 | Self::QtipV2K6 => Some(96),
+            Self::AbsVq4096 | Self::QtipV2K5 => Some(80),
+            Self::AbsVq8d256 | Self::QtipV2K4 => Some(64),
+            Self::AbsVq8d16 | Self::QtipV2K3 => Some(48),
+            Self::QtipV2K7 => Some(112),
+            Self::Mxfp4 | Self::Nvfp4 => None,
+        }
+    }
 }
 
 /// High-level routed MoE precision preset for Mistral 5 (`NemoChonk`).
@@ -3400,6 +3444,22 @@ pub fn quantize_mxfp4_slab(
         }
         MoeMatrixFormat::AbsVq4096 => {
             let (q, s) = quantize_mxfp4_slab_to_absvq4096(mxfp4_q, mxfp4_s, n_rows, k, group_shift);
+            (q, s, 1.0)
+        }
+        MoeMatrixFormat::QtipV2K3
+        | MoeMatrixFormat::QtipV2K4
+        | MoeMatrixFormat::QtipV2K5
+        | MoeMatrixFormat::QtipV2K6
+        | MoeMatrixFormat::QtipV2K7 => {
+            let k_bits = fmt.qtip_v2_k_bits().expect("qtip_v2_k_bits");
+            let (q, s) = crate::qtip::quantize_mxfp4_slab_to_qtip_v2(
+                k_bits,
+                mxfp4_q,
+                mxfp4_s,
+                n_rows,
+                k,
+                group_shift,
+            );
             (q, s, 1.0)
         }
     }

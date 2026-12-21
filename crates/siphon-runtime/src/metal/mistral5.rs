@@ -2447,6 +2447,16 @@ fn dispatch_moe_experts(
                 Some(&w1_p),
             );
         }
+        MoeMatrixFormat::QtipV2K3
+        | MoeMatrixFormat::QtipV2K4
+        | MoeMatrixFormat::QtipV2K5
+        | MoeMatrixFormat::QtipV2K6
+        | MoeMatrixFormat::QtipV2K7 => {
+            unimplemented!(
+                "Mistral 5 Metal MoE dispatch does not yet support {:?}",
+                moe.w1_fmt
+            );
+        }
     }
 
     // 2. Dispatch W2 + weighted combine independently according to `moe.w2_fmt`.
@@ -2563,6 +2573,16 @@ fn dispatch_moe_experts(
                     (&scratch.moe_latent_out, 0),
                 ],
                 Some(&w2_p),
+            );
+        }
+        MoeMatrixFormat::QtipV2K3
+        | MoeMatrixFormat::QtipV2K4
+        | MoeMatrixFormat::QtipV2K5
+        | MoeMatrixFormat::QtipV2K6
+        | MoeMatrixFormat::QtipV2K7 => {
+            unimplemented!(
+                "Mistral 5 Metal MoE dispatch does not yet support {:?}",
+                moe.w2_fmt
             );
         }
     }

@@ -237,6 +237,14 @@ impl Drop for CublasLtF32Sgemm {
     }
 }
 
+type LdlqChunkKernelSpec<'a> = (
+    &'a CudaFunction,
+    Option<&'a CudaSlice<u8>>,
+    usize,
+    bool,
+    u32,
+);
+
 /// Loaded canonical `laminar_ldlq_*` CUDA functions from the `laminar_absvq_quant` bundle.
 pub(crate) struct GpuLdlqKernels {
     dequant_fwht256: CudaFunction,
@@ -244,6 +252,11 @@ pub(crate) struct GpuLdlqKernels {
     chunk_4096: CudaFunction,
     chunk_8d256: CudaFunction,
     chunk_8d16: CudaFunction,
+    chunk_qtip_k3: CudaFunction,
+    chunk_qtip_k4: CudaFunction,
+    chunk_qtip_k5: CudaFunction,
+    chunk_qtip_k6: CudaFunction,
+    chunk_qtip_k7: CudaFunction,
     cross_chunk_gemm: CudaFunction,
 }
 
@@ -265,6 +278,21 @@ impl GpuLdlqKernels {
             chunk_8d16: module
                 .load_function("laminar_ldlq_chunk_absvq8d16")
                 .context("loading laminar_ldlq_chunk_absvq8d16")?,
+            chunk_qtip_k3: module
+                .load_function("laminar_ldlq_chunk_qtip_v2_k3")
+                .context("loading laminar_ldlq_chunk_qtip_v2_k3")?,
+            chunk_qtip_k4: module
+                .load_function("laminar_ldlq_chunk_qtip_v2_k4")
+                .context("loading laminar_ldlq_chunk_qtip_v2_k4")?,
+            chunk_qtip_k5: module
+                .load_function("laminar_ldlq_chunk_qtip_v2_k5")
+                .context("loading laminar_ldlq_chunk_qtip_v2_k5")?,
+            chunk_qtip_k6: module
+                .load_function("laminar_ldlq_chunk_qtip_v2_k6")
+                .context("loading laminar_ldlq_chunk_qtip_v2_k6")?,
+            chunk_qtip_k7: module
+                .load_function("laminar_ldlq_chunk_qtip_v2_k7")
+                .context("loading laminar_ldlq_chunk_qtip_v2_k7")?,
             cross_chunk_gemm: module
                 .load_function("laminar_ldlq_cross_chunk_gemm_f32")
                 .context("loading laminar_ldlq_cross_chunk_gemm_f32")?,
@@ -275,14 +303,33 @@ impl GpuLdlqKernels {
         &'a self,
         fmt: MoeMatrixFormat,
         codebooks: &GpuAbsVqCodebooks<'a>,
-    ) -> Result<(&'a CudaFunction, &'a CudaSlice<u8>, usize, bool)> {
+    ) -> Result<LdlqChunkKernelSpec<'a>> {
         match fmt {
-            MoeMatrixFormat::AbsVq4d256 => Ok((&self.chunk_4d256, codebooks.four_d_256, 96, true)),
-            MoeMatrixFormat::AbsVq4096 => Ok((&self.chunk_4096, codebooks.eight_d_4096, 80, false)),
-            MoeMatrixFormat::AbsVq8d256 => {
-                Ok((&self.chunk_8d256, codebooks.eight_d_256, 64, false))
+            MoeMatrixFormat::AbsVq4d256 => {
+                Ok((&self.chunk_4d256, Some(codebooks.four_d_256), 96, true, 16))
             }
-            MoeMatrixFormat::AbsVq8d16 => Ok((&self.chunk_8d16, codebooks.eight_d_16, 48, false)),
+            MoeMatrixFormat::AbsVq4096 => Ok((
+                &self.chunk_4096,
+                Some(codebooks.eight_d_4096),
+                80,
+                false,
+                16,
+            )),
+            MoeMatrixFormat::AbsVq8d256 => Ok((
+                &self.chunk_8d256,
+                Some(codebooks.eight_d_256),
+                64,
+                false,
+                16,
+            )),
+            MoeMatrixFormat::AbsVq8d16 => {
+                Ok((&self.chunk_8d16, Some(codebooks.eight_d_16), 48, false, 16))
+            }
+            MoeMatrixFormat::QtipV2K3 => Ok((&self.chunk_qtip_k3, None, 48, false, 2)),
+            MoeMatrixFormat::QtipV2K4 => Ok((&self.chunk_qtip_k4, None, 64, false, 2)),
+            MoeMatrixFormat::QtipV2K5 => Ok((&self.chunk_qtip_k5, None, 80, false, 2)),
+            MoeMatrixFormat::QtipV2K6 => Ok((&self.chunk_qtip_k6, None, 96, false, 2)),
+            MoeMatrixFormat::QtipV2K7 => Ok((&self.chunk_qtip_k7, None, 112, false, 2)),
             other => bail!("GpuLdlqKernels does not handle {other:?}"),
         }
     }
@@ -316,7 +363,8 @@ impl GpuLdlqKernels {
         ensure!(in_dim == factors.dim && in_dim.is_multiple_of(256));
         ensure!(gs2.len() == n_experts);
 
-        let (chunk_fn, cb_gpu, chunk_bytes, is_4d) = self.select_chunk_kernel(fmt, codebooks)?;
+        let (chunk_fn, cb_gpu_opt, chunk_bytes, is_4d, rows_per_cta) =
+            self.select_chunk_kernel(fmt, codebooks)?;
 
         let ce = active_list.map_or(n_experts, <[usize]>::len);
         let n_chunks = in_dim / 256;
@@ -347,12 +395,16 @@ impl GpuLdlqKernels {
         for ch in 0..n_chunks {
             d_l_diag.push(stream.clone_htod(&factors.l_diag()[ch])?);
             d_l_inv.push(stream.clone_htod(&factors.l_diag_inv()[ch])?);
-            let sub = if is_4d {
-                &factors.inv_diag_4()[ch]
+            if cb_gpu_opt.is_some() {
+                let sub = if is_4d {
+                    &factors.inv_diag_4()[ch]
+                } else {
+                    &factors.inv_diag_8()[ch]
+                };
+                d_inv_sub.push(Some(stream.clone_htod(sub)?));
             } else {
-                &factors.inv_diag_8()[ch]
-            };
-            d_inv_sub.push(stream.clone_htod(sub)?);
+                d_inv_sub.push(None);
+            }
             if ch > 0 {
                 d_l_off.push(Some(stream.clone_htod(&factors.l_off()[ch])?));
             } else {
@@ -441,7 +493,7 @@ impl GpuLdlqKernels {
 
             // Step 2: Right-to-left Full-Dim chunk LDLQ + cross-chunk SGEMM error feedback
             let chunk_cfg = LaunchConfig {
-                grid_dim: ((rows as u32).div_ceil(16), 1, 1),
+                grid_dim: ((rows as u32).div_ceil(rows_per_cta), 1, 1),
                 block_dim: (128, 1, 1),
                 shared_mem_bytes: 0,
             };
@@ -458,22 +510,42 @@ impl GpuLdlqKernels {
                 };
 
                 let mut ch_args = KernelArgs::default();
-                ch_args
-                    .arg(d_w_rot.device_ptr(stream).0)
-                    .arg(r_cross_ptr)
-                    .arg(d_l_diag[ch].device_ptr(stream).0)
-                    .arg(l_inv_ptr)
-                    .arg(d_inv_sub[ch].device_ptr(stream).0)
-                    .arg(0u64) // shared factor across all rows (fid = 0)
-                    .arg(cb_gpu.device_ptr(stream).0)
-                    .arg(d_codes.device_ptr(stream).0)
-                    .arg(d_scales.device_ptr(stream).0)
-                    .arg(d_e_orig.device_ptr(stream).0)
-                    .arg(rows as u32)
-                    .arg(in_dim as u32)
-                    .arg(ch as u32);
-                // SAFETY: exact ABI match for `laminar_ldlq_chunk_absvq*`.
-                unsafe { ch_args.launch(stream, chunk_fn, chunk_cfg) }?;
+                if let Some(cb_gpu) = cb_gpu_opt {
+                    let d_inv_ch = d_inv_sub[ch]
+                        .as_ref()
+                        .expect("inv_diag uploaded for AbsVQ formats");
+                    ch_args
+                        .arg(d_w_rot.device_ptr(stream).0)
+                        .arg(r_cross_ptr)
+                        .arg(d_l_diag[ch].device_ptr(stream).0)
+                        .arg(l_inv_ptr)
+                        .arg(d_inv_ch.device_ptr(stream).0)
+                        .arg(0u64) // shared factor across all rows (fid = 0)
+                        .arg(cb_gpu.device_ptr(stream).0)
+                        .arg(d_codes.device_ptr(stream).0)
+                        .arg(d_scales.device_ptr(stream).0)
+                        .arg(d_e_orig.device_ptr(stream).0)
+                        .arg(rows as u32)
+                        .arg(in_dim as u32)
+                        .arg(ch as u32);
+                    // SAFETY: exact 13-arg ABI match for `laminar_ldlq_chunk_absvq*`.
+                    unsafe { ch_args.launch(stream, chunk_fn, chunk_cfg) }?;
+                } else {
+                    ch_args
+                        .arg(d_w_rot.device_ptr(stream).0)
+                        .arg(r_cross_ptr)
+                        .arg(d_l_diag[ch].device_ptr(stream).0)
+                        .arg(l_inv_ptr)
+                        .arg(0u64) // shared factor across all rows (fid = 0)
+                        .arg(d_codes.device_ptr(stream).0)
+                        .arg(d_scales.device_ptr(stream).0)
+                        .arg(d_e_orig.device_ptr(stream).0)
+                        .arg(rows as u32)
+                        .arg(in_dim as u32)
+                        .arg(ch as u32);
+                    // SAFETY: exact 11-arg ABI match for `laminar_ldlq_chunk_qtip_v2_k{3,4,5}`.
+                    unsafe { ch_args.launch(stream, chunk_fn, chunk_cfg) }?;
+                }
 
                 if ch > 0 {
                     let b0_cols = (ch * 256) as u32;
@@ -540,7 +612,8 @@ impl GpuLdlqKernels {
         ensure!(in_dim == layer_factors.w2_pooled.dim && in_dim.is_multiple_of(256));
         ensure!(gs2.len() == n_experts);
 
-        let (chunk_fn, cb_gpu, chunk_bytes, is_4d) = self.select_chunk_kernel(fmt, codebooks)?;
+        let (chunk_fn, cb_gpu_opt, chunk_bytes, is_4d, rows_per_cta) =
+            self.select_chunk_kernel(fmt, codebooks)?;
 
         let ce = active_list.map_or(n_experts, <[usize]>::len);
         let n_chunks = in_dim / 256;
@@ -631,9 +704,13 @@ impl GpuLdlqKernels {
             let n_unique = unique_factors.len();
             let inv_stride = if is_4d { 64 * 16 } else { 32 * 64 };
             let mut l_pack = Vec::with_capacity(n_unique * 256 * 256);
-            let mut inv_pack = Vec::with_capacity(n_unique * inv_stride);
+            let mut inv_pack = Vec::with_capacity(if cb_gpu_opt.is_some() {
+                n_unique * inv_stride
+            } else {
+                0
+            });
             let chunk_cfg = LaunchConfig {
-                grid_dim: ((rows as u32).div_ceil(16), 1, 1),
+                grid_dim: ((rows as u32).div_ceil(rows_per_cta), 1, 1),
                 block_dim: (128, 1, 1),
                 shared_mem_bytes: 0,
             };
@@ -642,32 +719,51 @@ impl GpuLdlqKernels {
                 inv_pack.clear();
                 for f in &unique_factors {
                     l_pack.extend_from_slice(&f.l_diag()[ch]);
-                    if is_4d {
-                        inv_pack.extend_from_slice(&f.inv_diag_4()[ch]);
-                    } else {
-                        inv_pack.extend_from_slice(&f.inv_diag_8()[ch]);
+                    if cb_gpu_opt.is_some() {
+                        if is_4d {
+                            inv_pack.extend_from_slice(&f.inv_diag_4()[ch]);
+                        } else {
+                            inv_pack.extend_from_slice(&f.inv_diag_8()[ch]);
+                        }
                     }
                 }
                 let d_l = stream.clone_htod(&l_pack)?;
-                let d_inv = stream.clone_htod(&inv_pack)?;
 
                 let mut ch_args = KernelArgs::default();
-                ch_args
-                    .arg(d_w_rot.device_ptr(stream).0)
-                    .arg(0u64) // no r_cross for Block-256
-                    .arg(d_l.device_ptr(stream).0)
-                    .arg(0u64) // no l_inv for Block-256
-                    .arg(d_inv.device_ptr(stream).0)
-                    .arg(d_factor_idx.device_ptr(stream).0)
-                    .arg(cb_gpu.device_ptr(stream).0)
-                    .arg(d_codes.device_ptr(stream).0)
-                    .arg(d_scales.device_ptr(stream).0)
-                    .arg(0u64) // no e_orig_out for Block-256
-                    .arg(rows as u32)
-                    .arg(in_dim as u32)
-                    .arg(ch as u32);
-                // SAFETY: exact ABI match for `laminar_ldlq_chunk_absvq*`.
-                unsafe { ch_args.launch(stream, chunk_fn, chunk_cfg) }?;
+                if let Some(cb_gpu) = cb_gpu_opt {
+                    let d_inv = stream.clone_htod(&inv_pack)?;
+                    ch_args
+                        .arg(d_w_rot.device_ptr(stream).0)
+                        .arg(0u64) // no r_cross for Block-256
+                        .arg(d_l.device_ptr(stream).0)
+                        .arg(0u64) // no l_inv for Block-256
+                        .arg(d_inv.device_ptr(stream).0)
+                        .arg(d_factor_idx.device_ptr(stream).0)
+                        .arg(cb_gpu.device_ptr(stream).0)
+                        .arg(d_codes.device_ptr(stream).0)
+                        .arg(d_scales.device_ptr(stream).0)
+                        .arg(0u64) // no e_orig_out for Block-256
+                        .arg(rows as u32)
+                        .arg(in_dim as u32)
+                        .arg(ch as u32);
+                    // SAFETY: exact 13-arg ABI match for `laminar_ldlq_chunk_absvq*`.
+                    unsafe { ch_args.launch(stream, chunk_fn, chunk_cfg) }?;
+                } else {
+                    ch_args
+                        .arg(d_w_rot.device_ptr(stream).0)
+                        .arg(0u64) // no r_cross for Block-256
+                        .arg(d_l.device_ptr(stream).0)
+                        .arg(0u64) // no l_inv for Block-256
+                        .arg(d_factor_idx.device_ptr(stream).0)
+                        .arg(d_codes.device_ptr(stream).0)
+                        .arg(d_scales.device_ptr(stream).0)
+                        .arg(0u64) // no e_orig_out for Block-256
+                        .arg(rows as u32)
+                        .arg(in_dim as u32)
+                        .arg(ch as u32);
+                    // SAFETY: exact 11-arg ABI match for `laminar_ldlq_chunk_qtip_v2_k{3,4,5}`.
+                    unsafe { ch_args.launch(stream, chunk_fn, chunk_cfg) }?;
+                }
             }
 
             stream.memcpy_dtoh(
@@ -765,13 +861,9 @@ mod tests {
         dim: usize,
     ) -> Vec<f32> {
         let n_chunks = dim / 256;
-        let chunk_bytes = match fmt {
-            MoeMatrixFormat::AbsVq4d256 => 96,
-            MoeMatrixFormat::AbsVq4096 => 80,
-            MoeMatrixFormat::AbsVq8d256 => 64,
-            MoeMatrixFormat::AbsVq8d16 => 48,
-            _ => unreachable!(),
-        };
+        let chunk_bytes = fmt
+            .rotated_chunk_bytes()
+            .expect("dequant_absvq_all only handles AbsVQ/QTIP formats");
         let mut out = vec![0.0f32; rows * dim];
         for r in 0..rows {
             let c_row = &codes[r * n_chunks * chunk_bytes..(r + 1) * n_chunks * chunk_bytes];
@@ -801,6 +893,11 @@ mod tests {
                 MoeMatrixFormat::AbsVq8d16 => {
                     dequant_row_absvq8d16(c_row, &s_f16, ABSVQ_8D16_CB.as_slice(), 8)
                 }
+                MoeMatrixFormat::QtipV2K3 => crate::qtip::dequant_qtip_v2_row(c_row, &s_f16, 3, 8),
+                MoeMatrixFormat::QtipV2K4 => crate::qtip::dequant_qtip_v2_row(c_row, &s_f16, 4, 8),
+                MoeMatrixFormat::QtipV2K5 => crate::qtip::dequant_qtip_v2_row(c_row, &s_f16, 5, 8),
+                MoeMatrixFormat::QtipV2K6 => crate::qtip::dequant_qtip_v2_row(c_row, &s_f16, 6, 8),
+                MoeMatrixFormat::QtipV2K7 => crate::qtip::dequant_qtip_v2_row(c_row, &s_f16, 7, 8),
                 _ => unreachable!(),
             };
             out[r * dim..(r + 1) * dim].copy_from_slice(&row_vec);
@@ -891,6 +988,11 @@ mod tests {
             MoeMatrixFormat::AbsVq4096,
             MoeMatrixFormat::AbsVq8d256,
             MoeMatrixFormat::AbsVq8d16,
+            MoeMatrixFormat::QtipV2K3,
+            MoeMatrixFormat::QtipV2K4,
+            MoeMatrixFormat::QtipV2K5,
+            MoeMatrixFormat::QtipV2K6,
+            MoeMatrixFormat::QtipV2K7,
         ] {
             // 1. Full-Dim W1/W3 parity
             let (host_codes, host_scales) = quantize_nvfp4_slab_full_ldlq(
@@ -1027,7 +1129,11 @@ mod tests {
             num_dedicated_w2_experts: layer_factors.num_dedicated_w2_experts,
             num_pooled_w2_experts: layer_factors.num_pooled_w2_experts,
         };
-        for fmt in [MoeMatrixFormat::AbsVq4d256, MoeMatrixFormat::AbsVq8d256] {
+        for fmt in [
+            MoeMatrixFormat::AbsVq4d256,
+            MoeMatrixFormat::AbsVq8d256,
+            MoeMatrixFormat::QtipV2K4,
+        ] {
             let (host_c, host_s) = quantize_nvfp4_slab_full_ldlq(
                 fmt,
                 &nvfp4_q,

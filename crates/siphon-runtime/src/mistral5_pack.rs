@@ -2121,7 +2121,14 @@ kernel void pack_absvq8d16_ldlq_slab(
                 MoeMatrixFormat::AbsVq4d256 => (&self.p_4d256, &self.cb_4d256, (k / 256) * 96),
                 MoeMatrixFormat::AbsVq8d256 => (&self.p_8d256, &self.cb_8d256, (k / 256) * 64),
                 MoeMatrixFormat::AbsVq8d16 => (&self.p_8d16, &self.cb_8d16, (k / 256) * 48),
-                MoeMatrixFormat::Mxfp4 | MoeMatrixFormat::Nvfp4 | MoeMatrixFormat::AbsVq4096 => {
+                MoeMatrixFormat::Mxfp4
+                | MoeMatrixFormat::Nvfp4
+                | MoeMatrixFormat::AbsVq4096
+                | MoeMatrixFormat::QtipV2K3
+                | MoeMatrixFormat::QtipV2K4
+                | MoeMatrixFormat::QtipV2K5
+                | MoeMatrixFormat::QtipV2K6
+                | MoeMatrixFormat::QtipV2K7 => {
                     return Ok(quantize_mxfp4_slab(
                         mxfp4_q,
                         mxfp4_s,

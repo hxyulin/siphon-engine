@@ -956,6 +956,51 @@ fn upload_packed_expert_from_reader(
                 group_shift,
             })
         }
+        MoeMatrixFormat::QtipV2K3 => {
+            let codes = uploader.upload_tensor_u8(stream, reader, &format!("{base}.weight"))?;
+            let scales = uploader.upload_tensor_u16_le(stream, reader, &format!("{base}.scale"))?;
+            Ok(GpuExpertWeight::QtipV2K3 {
+                codes,
+                scales,
+                group_shift,
+            })
+        }
+        MoeMatrixFormat::QtipV2K4 => {
+            let codes = uploader.upload_tensor_u8(stream, reader, &format!("{base}.weight"))?;
+            let scales = uploader.upload_tensor_u16_le(stream, reader, &format!("{base}.scale"))?;
+            Ok(GpuExpertWeight::QtipV2K4 {
+                codes,
+                scales,
+                group_shift,
+            })
+        }
+        MoeMatrixFormat::QtipV2K5 => {
+            let codes = uploader.upload_tensor_u8(stream, reader, &format!("{base}.weight"))?;
+            let scales = uploader.upload_tensor_u16_le(stream, reader, &format!("{base}.scale"))?;
+            Ok(GpuExpertWeight::QtipV2K5 {
+                codes,
+                scales,
+                group_shift,
+            })
+        }
+        MoeMatrixFormat::QtipV2K6 => {
+            let codes = uploader.upload_tensor_u8(stream, reader, &format!("{base}.weight"))?;
+            let scales = uploader.upload_tensor_u16_le(stream, reader, &format!("{base}.scale"))?;
+            Ok(GpuExpertWeight::QtipV2K6 {
+                codes,
+                scales,
+                group_shift,
+            })
+        }
+        MoeMatrixFormat::QtipV2K7 => {
+            let codes = uploader.upload_tensor_u8(stream, reader, &format!("{base}.weight"))?;
+            let scales = uploader.upload_tensor_u16_le(stream, reader, &format!("{base}.scale"))?;
+            Ok(GpuExpertWeight::QtipV2K7 {
+                codes,
+                scales,
+                group_shift,
+            })
+        }
         MoeMatrixFormat::Nvfp4 => {
             let weight = uploader.upload_tensor_u8(stream, reader, &format!("{base}.weight"))?;
             let scale =

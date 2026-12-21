@@ -34,7 +34,7 @@ pub use jit::{CachedKernelArtifact, ENV_KERNEL_CACHE, JitBuildReport, KernelJitC
 pub use laminar_core::dsl::{
     CANONICAL_CORE_KERNEL_NAMES, CanonicalAttentionKind, CanonicalBundleSpec, CanonicalKvPrecision,
     CanonicalMoeKind, CanonicalWeightPrecision, KernelAbi, KernelAbiParam, KernelLaunchMeta,
-    LoweredBackend, ScalarParam, TargetArch, canonical_core_programs,
+    LoweredBackend, QTIP_GAUSS_LUT_256_F16_BITS, ScalarParam, TargetArch, canonical_core_programs,
     emit_canonical_decoder_cuda_source, emit_canonical_decoder_metal_source,
     emit_canonical_decoder_vulkan_shaders, emit_canonical_rust_param_structs,
     select_canonical_decoder_programs, verify_lowered_source,
@@ -516,6 +516,16 @@ mod tests {
             "laminar_moe_absvq8d16_w2_combine",
             "laminar_moe_absvq8d16_gate_up_swiglu_csr",
             "laminar_moe_absvq8d16_w2_combine_csr",
+            "laminar_moe_qtip_v2_k3_gate_up_swiglu_csr",
+            "laminar_moe_qtip_v2_k3_w2_combine_csr",
+            "laminar_moe_qtip_v2_k4_gate_up_swiglu_csr",
+            "laminar_moe_qtip_v2_k4_w2_combine_csr",
+            "laminar_moe_qtip_v2_k5_gate_up_swiglu_csr",
+            "laminar_moe_qtip_v2_k5_w2_combine_csr",
+            "laminar_moe_qtip_v2_k6_gate_up_swiglu_csr",
+            "laminar_moe_qtip_v2_k6_w2_combine_csr",
+            "laminar_moe_qtip_v2_k7_gate_up_swiglu_csr",
+            "laminar_moe_qtip_v2_k7_w2_combine_csr",
         ] {
             assert!(
                 absvq_names.contains(&required),

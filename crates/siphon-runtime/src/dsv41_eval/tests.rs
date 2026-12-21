@@ -1254,3 +1254,215 @@ fn packed_dense_nvfp4_matches_simulated_nvfp4_bit_for_bit_and_roundtrips() {
         "expected layers.0.ffn.shared_experts.w1 to be packed natively as Nvfp4"
     );
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies all named QTIP recipes, @schedule.json+ldlq parsing, size parity, and pack/load/matvec roundtrip"
+)]
+fn qtip_v2_recipes_schedule_json_and_pack_roundtrip() {
+    use crate::dsv41_eval::{Dsv41EvalQuantOverride, Dsv41LayerSchedule, estimate_dsv41_size};
+    use crate::dsv41_pack::{Dsv41PackOptions, Dsv41PackRecipe, pack_dsv41_checkpoint};
+
+    // 1. Named QTIP recipe parsing + `+ldlq` suffix + aliases.
+    for (name, expected_recipe, expected_ldlq, expected_fmts) in [
+        (
+            "qtip-2.56bpw",
+            Dsv41PackRecipe::Qtip256Bpw,
+            false,
+            (
+                MoeMatrixFormat::QtipV2K5,
+                MoeMatrixFormat::QtipV2K5,
+                MoeMatrixFormat::QtipV2K5,
+            ),
+        ),
+        (
+            "qtip-k5+ldlq",
+            Dsv41PackRecipe::Qtip256Bpw,
+            true,
+            (
+                MoeMatrixFormat::QtipV2K5,
+                MoeMatrixFormat::QtipV2K5,
+                MoeMatrixFormat::QtipV2K5,
+            ),
+        ),
+        (
+            "qtip-2.06bpw+ldlq",
+            Dsv41PackRecipe::Qtip206Bpw,
+            true,
+            (
+                MoeMatrixFormat::QtipV2K4,
+                MoeMatrixFormat::QtipV2K4,
+                MoeMatrixFormat::QtipV2K4,
+            ),
+        ),
+        (
+            "qtip-1.56bpw",
+            Dsv41PackRecipe::Qtip156Bpw,
+            false,
+            (
+                MoeMatrixFormat::QtipV2K3,
+                MoeMatrixFormat::QtipV2K3,
+                MoeMatrixFormat::QtipV2K3,
+            ),
+        ),
+        (
+            "qtip-168gib-asym+ldlq",
+            Dsv41PackRecipe::Qtip168GibAsym,
+            true,
+            (
+                MoeMatrixFormat::QtipV2K4,
+                MoeMatrixFormat::QtipV2K4,
+                MoeMatrixFormat::AbsVq4d256,
+            ),
+        ),
+        (
+            "qtip-138gib-asym+ldlq",
+            Dsv41PackRecipe::Qtip138GibAsym,
+            true,
+            (
+                MoeMatrixFormat::QtipV2K3,
+                MoeMatrixFormat::QtipV2K3,
+                MoeMatrixFormat::QtipV2K5,
+            ),
+        ),
+        (
+            "qtip-120gib-asym+ldlq",
+            Dsv41PackRecipe::Qtip120GibAsym,
+            true,
+            (
+                MoeMatrixFormat::QtipV2K3,
+                MoeMatrixFormat::QtipV2K3,
+                MoeMatrixFormat::QtipV2K4,
+            ),
+        ),
+        (
+            "qtip-3.06bpw",
+            Dsv41PackRecipe::Qtip306Bpw,
+            false,
+            (
+                MoeMatrixFormat::QtipV2K6,
+                MoeMatrixFormat::QtipV2K6,
+                MoeMatrixFormat::QtipV2K6,
+            ),
+        ),
+        (
+            "qtip-k7+ldlq",
+            Dsv41PackRecipe::Qtip356Bpw,
+            true,
+            (
+                MoeMatrixFormat::QtipV2K7,
+                MoeMatrixFormat::QtipV2K7,
+                MoeMatrixFormat::QtipV2K7,
+            ),
+        ),
+        (
+            "qtip-225gib-asym+ldlq",
+            Dsv41PackRecipe::Qtip225GibAsym,
+            true,
+            (
+                MoeMatrixFormat::QtipV2K6,
+                MoeMatrixFormat::QtipV2K6,
+                MoeMatrixFormat::QtipV2K7,
+            ),
+        ),
+    ] {
+        let ov = Dsv41EvalQuantOverride::parse(name)
+            .unwrap_or_else(|e| panic!("failed to parse {name}: {e}"))
+            .expect("expected Some override");
+        assert_eq!(
+            ov.uses_ldlq(),
+            expected_ldlq,
+            "ldlq flag mismatch for {name}"
+        );
+        assert_eq!(
+            ov.layer_moe_formats(0, 40),
+            Some((expected_fmts.0, expected_fmts.1, expected_fmts.2, 8)),
+            "format triple mismatch for {name}"
+        );
+        assert_eq!(
+            expected_recipe.layer_formats_for_layer(0, 40),
+            expected_fmts
+        );
+    }
+
+    // 2. `@schedule.json+ldlq` with serde lowercase `"qtipv2k3"`, `"qtipv2k4"`, `"qtipv2k5"`.
+    let tmp = tempfile::tempdir().unwrap();
+    let sched_path = tmp.path().join("qtip_sched.json");
+    let sched_json = r#"{
+        "name": "qtip-mixed-test",
+        "group_shift": 8,
+        "dense_nvfp4": false,
+        "layers": [
+            {"layer_id": 0, "w1": "qtipv2k3", "w3": "qtipv2k3", "w2": "qtipv2k4"},
+            {"layer_id": 1, "w1": "qtipv2k4", "w3": "qtipv2k4", "w2": "qtipv2k5"},
+            {"layer_id": 2, "w1": "qtipv2k6", "w3": "qtipv2k6", "w2": "qtipv2k7"}
+        ]
+    }"#;
+    std::fs::write(&sched_path, sched_json).unwrap();
+    let sched = Dsv41LayerSchedule::load_json(&sched_path).unwrap();
+    assert_eq!(sched.layers[0].w1, MoeMatrixFormat::QtipV2K3);
+    assert_eq!(sched.layers[0].w2, MoeMatrixFormat::QtipV2K4);
+    assert_eq!(sched.layers[1].w2, MoeMatrixFormat::QtipV2K5);
+    assert_eq!(sched.layers[2].w1, MoeMatrixFormat::QtipV2K6);
+    assert_eq!(sched.layers[2].w2, MoeMatrixFormat::QtipV2K7);
+    let ov_sched = Dsv41EvalQuantOverride::parse(&format!("@{}+ldlq", sched_path.display()))
+        .unwrap()
+        .unwrap();
+    assert!(ov_sched.uses_ldlq());
+    assert_eq!(
+        ov_sched.layer_moe_formats(0, 2),
+        Some((
+            MoeMatrixFormat::QtipV2K3,
+            MoeMatrixFormat::QtipV2K3,
+            MoeMatrixFormat::QtipV2K4,
+            8
+        ))
+    );
+
+    // 3. Exact byte-size parity: `qtip-168gib-asym` matches `spark-2x-2.4bpw-asym` byte-for-byte.
+    let mut cfg = synthetic_4layer_256_config();
+    cfg.engram_layer_ids.clear();
+    let sz_absvq = estimate_dsv41_size(
+        &cfg,
+        Some(
+            &Dsv41EvalQuantOverride::parse("spark-2x-2.4bpw-asym")
+                .unwrap()
+                .unwrap(),
+        ),
+        None,
+    );
+    let sz_qtip = estimate_dsv41_size(
+        &cfg,
+        Some(
+            &Dsv41EvalQuantOverride::parse("qtip-168gib-asym")
+                .unwrap()
+                .unwrap(),
+        ),
+        None,
+    );
+    assert!((sz_absvq.moe_total_gib - sz_qtip.moe_total_gib).abs() < 1e-12);
+    assert!((sz_absvq.avg_moe_bpw - sz_qtip.avg_moe_bpw).abs() < 1e-12);
+
+    // 4. End-to-end `Qtip138GibAsym` pack + reload + CPU matvec sanity check.
+    let model = Dsv41ModelWeights::new_synthetic(&cfg, 909);
+    let src_dir = tempfile::tempdir().unwrap();
+    write_synthetic_4layer_nvfp4_dir(&model, src_dir.path());
+    let dst_dir = tempfile::tempdir().unwrap();
+    let opts = Dsv41PackOptions::full(Dsv41PackRecipe::Qtip138GibAsym);
+    let sum = pack_dsv41_checkpoint(src_dir.path(), dst_dir.path(), &opts).unwrap();
+    assert_eq!(sum.recipe, Dsv41PackRecipe::Qtip138GibAsym);
+    let loaded = Dsv41ModelWeights::load_dir(dst_dir.path(), None, 0).unwrap();
+    assert!(matches!(
+        loaded.layers[0].ffn.experts_w1,
+        Dsv41ExpertWeight::QtipV2K3 { .. }
+    ));
+    assert!(matches!(
+        loaded.layers[0].ffn.experts_w2,
+        Dsv41ExpertWeight::QtipV2K5 { .. }
+    ));
+    let x = vec![0.25_f32; cfg.hidden_size];
+    let mut y = vec![0.0_f32; cfg.moe_intermediate_size];
+    loaded.layers[0].ffn.experts_w1.expert_matvec(0, &x, &mut y);
+    assert!(y.iter().all(|v| v.is_finite()));
+}

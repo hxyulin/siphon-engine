@@ -1695,6 +1695,58 @@ fn dequant_expert_weight_row(w: &Dsv41ExpertWeight, expert_idx: usize, r: usize,
             );
             out.copy_from_slice(&deq);
         }
+        Dsv41ExpertWeight::QtipV2K3 {
+            codes,
+            scales,
+            group_shift,
+            ..
+        }
+        | Dsv41ExpertWeight::QtipV2K4 {
+            codes,
+            scales,
+            group_shift,
+            ..
+        }
+        | Dsv41ExpertWeight::QtipV2K5 {
+            codes,
+            scales,
+            group_shift,
+            ..
+        }
+        | Dsv41ExpertWeight::QtipV2K6 {
+            codes,
+            scales,
+            group_shift,
+            ..
+        }
+        | Dsv41ExpertWeight::QtipV2K7 {
+            codes,
+            scales,
+            group_shift,
+            ..
+        } => {
+            let k_bits = match w {
+                Dsv41ExpertWeight::QtipV2K3 { .. } => 3u32,
+                Dsv41ExpertWeight::QtipV2K4 { .. } => 4u32,
+                Dsv41ExpertWeight::QtipV2K5 { .. } => 5u32,
+                Dsv41ExpertWeight::QtipV2K6 { .. } => 6u32,
+                Dsv41ExpertWeight::QtipV2K7 { .. } => 7u32,
+                _ => unreachable!(),
+            };
+            let q_stride = (in_dim / 256) * crate::qtip::qtip_v2_chunk_bytes(k_bits);
+            let s_stride = in_dim >> *group_shift;
+            let s_f16: Vec<f16> = scales[gr * s_stride..(gr + 1) * s_stride]
+                .iter()
+                .map(|&b| f16::from_bits(b))
+                .collect();
+            let deq = crate::qtip::dequant_qtip_v2_row(
+                &codes[gr * q_stride..(gr + 1) * q_stride],
+                &s_f16,
+                k_bits,
+                *group_shift,
+            );
+            out.copy_from_slice(&deq);
+        }
     }
 }
 
@@ -2547,16 +2599,10 @@ fn encode_chunk_ldlq_8d(
 
 #[inline]
 const fn absvq_chunk_bytes(fmt: MoeMatrixFormat) -> Option<usize> {
-    match fmt {
-        MoeMatrixFormat::AbsVq4d256 => Some(96),
-        MoeMatrixFormat::AbsVq4096 => Some(80),
-        MoeMatrixFormat::AbsVq8d256 => Some(64),
-        MoeMatrixFormat::AbsVq8d16 => Some(48),
-        MoeMatrixFormat::Nvfp4 | MoeMatrixFormat::Mxfp4 => None,
-    }
+    fmt.rotated_chunk_bytes()
 }
 
-/// Encodes one 256-dim chunk `w_tilde` dispatching to the requested `AbsVq` format.
+/// Encodes one 256-dim chunk `w_tilde` dispatching to the requested `AbsVq` or `QTIP V=2` format.
 #[inline]
 fn encode_chunk_ldlq_dispatch(
     fmt: MoeMatrixFormat,
@@ -2603,8 +2649,23 @@ fn encode_chunk_ldlq_dispatch(
             out_chunk,
             q_rot_out,
         ),
+        MoeMatrixFormat::QtipV2K3 => {
+            crate::qtip::encode_chunk_ldlq_qtip_v2(3, w_tilde, l_256, out_chunk, q_rot_out)
+        }
+        MoeMatrixFormat::QtipV2K4 => {
+            crate::qtip::encode_chunk_ldlq_qtip_v2(4, w_tilde, l_256, out_chunk, q_rot_out)
+        }
+        MoeMatrixFormat::QtipV2K5 => {
+            crate::qtip::encode_chunk_ldlq_qtip_v2(5, w_tilde, l_256, out_chunk, q_rot_out)
+        }
+        MoeMatrixFormat::QtipV2K6 => {
+            crate::qtip::encode_chunk_ldlq_qtip_v2(6, w_tilde, l_256, out_chunk, q_rot_out)
+        }
+        MoeMatrixFormat::QtipV2K7 => {
+            crate::qtip::encode_chunk_ldlq_qtip_v2(7, w_tilde, l_256, out_chunk, q_rot_out)
+        }
         MoeMatrixFormat::Nvfp4 | MoeMatrixFormat::Mxfp4 => {
-            unreachable!("encode_chunk_ldlq_dispatch requires an AbsVQ format")
+            unreachable!("encode_chunk_ldlq_dispatch requires an AbsVQ or QTIP format")
         }
     }
 }
@@ -2728,6 +2789,11 @@ pub fn quantize_f32_rows_full_ldlq(
         MoeMatrixFormat::AbsVq8d16 => {
             let _ = AbsVq8dSoa::get_16();
         }
+        MoeMatrixFormat::QtipV2K3
+        | MoeMatrixFormat::QtipV2K4
+        | MoeMatrixFormat::QtipV2K5
+        | MoeMatrixFormat::QtipV2K6
+        | MoeMatrixFormat::QtipV2K7 => {}
         _ => unreachable!(),
     }
 
@@ -2884,6 +2950,11 @@ pub fn quantize_f32_rows_block256_ldlq(
         MoeMatrixFormat::AbsVq8d16 => {
             let _ = AbsVq8dSoa::get_16();
         }
+        MoeMatrixFormat::QtipV2K3
+        | MoeMatrixFormat::QtipV2K4
+        | MoeMatrixFormat::QtipV2K5
+        | MoeMatrixFormat::QtipV2K6
+        | MoeMatrixFormat::QtipV2K7 => {}
         _ => unreachable!(),
     }
 
@@ -2989,6 +3060,11 @@ pub fn quantize_nvfp4_slab_full_ldlq(
         MoeMatrixFormat::AbsVq8d16 => {
             let _ = AbsVq8dSoa::get_16();
         }
+        MoeMatrixFormat::QtipV2K3
+        | MoeMatrixFormat::QtipV2K4
+        | MoeMatrixFormat::QtipV2K5
+        | MoeMatrixFormat::QtipV2K6
+        | MoeMatrixFormat::QtipV2K7 => {}
         _ => unreachable!(),
     }
 
@@ -3168,6 +3244,11 @@ pub fn quantize_nvfp4_slab_block256_ldlq(
         MoeMatrixFormat::AbsVq8d16 => {
             let _ = AbsVq8dSoa::get_16();
         }
+        MoeMatrixFormat::QtipV2K3
+        | MoeMatrixFormat::QtipV2K4
+        | MoeMatrixFormat::QtipV2K5
+        | MoeMatrixFormat::QtipV2K6
+        | MoeMatrixFormat::QtipV2K7 => {}
         _ => unreachable!(),
     }
 
@@ -3400,6 +3481,11 @@ mod tests {
                     dequant_row_absvq256(&u16_codes, s_row, ABSVQ_8D256_CB, 8)
                 }
                 MoeMatrixFormat::AbsVq8d16 => dequant_row_absvq8d16(c_row, s_row, ABSVQ_8D16_CB, 8),
+                MoeMatrixFormat::QtipV2K3 => crate::qtip::dequant_qtip_v2_row(c_row, s_row, 3, 8),
+                MoeMatrixFormat::QtipV2K4 => crate::qtip::dequant_qtip_v2_row(c_row, s_row, 4, 8),
+                MoeMatrixFormat::QtipV2K5 => crate::qtip::dequant_qtip_v2_row(c_row, s_row, 5, 8),
+                MoeMatrixFormat::QtipV2K6 => crate::qtip::dequant_qtip_v2_row(c_row, s_row, 6, 8),
+                MoeMatrixFormat::QtipV2K7 => crate::qtip::dequant_qtip_v2_row(c_row, s_row, 7, 8),
                 _ => unreachable!(),
             };
             out[r * in_dim..(r + 1) * in_dim].copy_from_slice(&deq);
@@ -3472,6 +3558,22 @@ mod tests {
                     );
                 }
             }
+            MoeMatrixFormat::QtipV2K3
+            | MoeMatrixFormat::QtipV2K4
+            | MoeMatrixFormat::QtipV2K5
+            | MoeMatrixFormat::QtipV2K6
+            | MoeMatrixFormat::QtipV2K7 => {
+                let k_bits = fmt.qtip_v2_k_bits().expect("qtip k_bits");
+                for r in 0..n_rows {
+                    crate::qtip::encode_row_qtip_v2(
+                        k_bits,
+                        &weights[r * in_dim..(r + 1) * in_dim],
+                        8,
+                        &mut codes[r * row_b..(r + 1) * row_b],
+                        &mut scales[r * n_chunks..(r + 1) * n_chunks],
+                    );
+                }
+            }
             _ => unreachable!(),
         }
         let s_bytes: Vec<u8> = scales.iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -3537,6 +3639,11 @@ mod tests {
             MoeMatrixFormat::AbsVq4096,
             MoeMatrixFormat::AbsVq8d256,
             MoeMatrixFormat::AbsVq8d16,
+            MoeMatrixFormat::QtipV2K3,
+            MoeMatrixFormat::QtipV2K4,
+            MoeMatrixFormat::QtipV2K5,
+            MoeMatrixFormat::QtipV2K6,
+            MoeMatrixFormat::QtipV2K7,
         ] {
             let (base_c, base_s) = encode_unweighted_slab(fmt, &weights, n_rows, in_dim);
             let (full_c, full_s) =
@@ -3572,6 +3679,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "evaluates held-out correlated outlier H-SQNR across all 4 AbsVQ + 3 QTIP V=2 formats"
+    )]
     fn hybrid_ldlq_improves_heldout_sqnr_on_correlated_outliers() {
         let mut rng = 0x51a0_0002_u64;
         let n_rows = 48usize;
@@ -3641,6 +3752,11 @@ mod tests {
             MoeMatrixFormat::AbsVq4096,
             MoeMatrixFormat::AbsVq8d256,
             MoeMatrixFormat::AbsVq8d16,
+            MoeMatrixFormat::QtipV2K3,
+            MoeMatrixFormat::QtipV2K4,
+            MoeMatrixFormat::QtipV2K5,
+            MoeMatrixFormat::QtipV2K6,
+            MoeMatrixFormat::QtipV2K7,
         ] {
             let (base_c, base_s) = encode_unweighted_slab(fmt, &weights, n_rows, in_dim);
             let (full_c, full_s) =
@@ -3671,6 +3787,10 @@ mod tests {
                 MoeMatrixFormat::AbsVq4d256
                     | MoeMatrixFormat::AbsVq4096
                     | MoeMatrixFormat::AbsVq8d256
+                    | MoeMatrixFormat::QtipV2K4
+                    | MoeMatrixFormat::QtipV2K5
+                    | MoeMatrixFormat::QtipV2K6
+                    | MoeMatrixFormat::QtipV2K7
             ) {
                 assert!(
                     gain_full >= 2.0,
@@ -4022,7 +4142,11 @@ mod tests {
             mse / ((n_eval * n_rows) as f64)
         };
 
-        for fmt in [MoeMatrixFormat::AbsVq4d256, MoeMatrixFormat::AbsVq8d256] {
+        for fmt in [
+            MoeMatrixFormat::AbsVq4d256,
+            MoeMatrixFormat::AbsVq8d256,
+            MoeMatrixFormat::QtipV2K4,
+        ] {
             let (uc_c, uc_s) =
                 quantize_f32_rows_full_ldlq(fmt, &weights, n_rows, in_dim, 8, &uncomp_factors)
                     .unwrap();

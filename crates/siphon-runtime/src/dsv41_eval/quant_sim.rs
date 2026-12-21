@@ -478,6 +478,59 @@ pub(super) fn dequant_expert_row_to_f32(
             );
             out.copy_from_slice(&deq);
         }
+        Dsv41ExpertWeight::QtipV2K3 {
+            codes,
+            scales,
+            group_shift,
+            ..
+        }
+        | Dsv41ExpertWeight::QtipV2K4 {
+            codes,
+            scales,
+            group_shift,
+            ..
+        }
+        | Dsv41ExpertWeight::QtipV2K5 {
+            codes,
+            scales,
+            group_shift,
+            ..
+        }
+        | Dsv41ExpertWeight::QtipV2K6 {
+            codes,
+            scales,
+            group_shift,
+            ..
+        }
+        | Dsv41ExpertWeight::QtipV2K7 {
+            codes,
+            scales,
+            group_shift,
+            ..
+        } => {
+            let k_bits = match w {
+                Dsv41ExpertWeight::QtipV2K3 { .. } => 3u32,
+                Dsv41ExpertWeight::QtipV2K4 { .. } => 4u32,
+                Dsv41ExpertWeight::QtipV2K5 { .. } => 5u32,
+                Dsv41ExpertWeight::QtipV2K6 { .. } => 6u32,
+                Dsv41ExpertWeight::QtipV2K7 { .. } => 7u32,
+                _ => unreachable!(),
+            };
+            let n_chunks = in_dim / 256;
+            let q_stride = n_chunks * crate::qtip::qtip_v2_chunk_bytes(k_bits);
+            let s_stride = in_dim >> *group_shift;
+            let s_f16: Vec<f16> = scales[gr * s_stride..(gr + 1) * s_stride]
+                .iter()
+                .map(|&b| f16::from_bits(b))
+                .collect();
+            let deq = crate::qtip::dequant_qtip_v2_row(
+                &codes[gr * q_stride..(gr + 1) * q_stride],
+                &s_f16,
+                k_bits,
+                *group_shift,
+            );
+            out.copy_from_slice(&deq);
+        }
     }
 }
 
@@ -692,6 +745,36 @@ pub(super) fn quantize_expert_slab_on_the_fly(
                     group_shift: gs, ..
                 },
                 MoeMatrixFormat::AbsVq8d16,
+            )
+            | (
+                Dsv41ExpertWeight::QtipV2K3 {
+                    group_shift: gs, ..
+                },
+                MoeMatrixFormat::QtipV2K3,
+            )
+            | (
+                Dsv41ExpertWeight::QtipV2K4 {
+                    group_shift: gs, ..
+                },
+                MoeMatrixFormat::QtipV2K4,
+            )
+            | (
+                Dsv41ExpertWeight::QtipV2K5 {
+                    group_shift: gs, ..
+                },
+                MoeMatrixFormat::QtipV2K5,
+            )
+            | (
+                Dsv41ExpertWeight::QtipV2K6 {
+                    group_shift: gs, ..
+                },
+                MoeMatrixFormat::QtipV2K6,
+            )
+            | (
+                Dsv41ExpertWeight::QtipV2K7 {
+                    group_shift: gs, ..
+                },
+                MoeMatrixFormat::QtipV2K7,
             ) if *gs == group_shift => return Ok(w.clone()),
             _ => {}
         }
@@ -740,7 +823,12 @@ pub(super) fn quantize_expert_slab_on_the_fly(
         MoeMatrixFormat::AbsVq4d256
         | MoeMatrixFormat::AbsVq4096
         | MoeMatrixFormat::AbsVq8d256
-        | MoeMatrixFormat::AbsVq8d16 => {
+        | MoeMatrixFormat::AbsVq8d16
+        | MoeMatrixFormat::QtipV2K3
+        | MoeMatrixFormat::QtipV2K4
+        | MoeMatrixFormat::QtipV2K5
+        | MoeMatrixFormat::QtipV2K6
+        | MoeMatrixFormat::QtipV2K7 => {
             ensure!(
                 in_dim.is_multiple_of(256),
                 "in_dim ({in_dim}) must be a multiple of 256 for {target_fmt:?}"
@@ -786,13 +874,10 @@ pub(super) fn quantize_expert_slab_on_the_fly(
                 ldlq_ctx,
             )?;
 
-            let row_code_bytes = match target_fmt {
-                MoeMatrixFormat::AbsVq4d256 => (in_dim / 256) * 96,
-                MoeMatrixFormat::AbsVq4096 => (in_dim / 256) * 80,
-                MoeMatrixFormat::AbsVq8d256 => (in_dim / 256) * 64,
-                MoeMatrixFormat::AbsVq8d16 => (in_dim / 256) * 48,
-                _ => unreachable!(),
-            };
+            let row_code_bytes = (in_dim / 256)
+                * target_fmt
+                    .rotated_chunk_bytes()
+                    .expect("AbsVQ/QTIP format has chunk bytes");
             let row_scale_elems = in_dim >> group_shift;
 
             let (codes, s_bytes) = if let Some(ref active) = active_list {
@@ -844,6 +929,46 @@ pub(super) fn quantize_expert_slab_on_the_fly(
                     group_shift,
                 }),
                 MoeMatrixFormat::AbsVq8d16 => Ok(Dsv41ExpertWeight::AbsVq8d16 {
+                    codes,
+                    scales,
+                    num_experts: n_experts,
+                    out_dim,
+                    in_dim,
+                    group_shift,
+                }),
+                MoeMatrixFormat::QtipV2K3 => Ok(Dsv41ExpertWeight::QtipV2K3 {
+                    codes,
+                    scales,
+                    num_experts: n_experts,
+                    out_dim,
+                    in_dim,
+                    group_shift,
+                }),
+                MoeMatrixFormat::QtipV2K4 => Ok(Dsv41ExpertWeight::QtipV2K4 {
+                    codes,
+                    scales,
+                    num_experts: n_experts,
+                    out_dim,
+                    in_dim,
+                    group_shift,
+                }),
+                MoeMatrixFormat::QtipV2K5 => Ok(Dsv41ExpertWeight::QtipV2K5 {
+                    codes,
+                    scales,
+                    num_experts: n_experts,
+                    out_dim,
+                    in_dim,
+                    group_shift,
+                }),
+                MoeMatrixFormat::QtipV2K6 => Ok(Dsv41ExpertWeight::QtipV2K6 {
+                    codes,
+                    scales,
+                    num_experts: n_experts,
+                    out_dim,
+                    in_dim,
+                    group_shift,
+                }),
+                MoeMatrixFormat::QtipV2K7 => Ok(Dsv41ExpertWeight::QtipV2K7 {
                     codes,
                     scales,
                     num_experts: n_experts,

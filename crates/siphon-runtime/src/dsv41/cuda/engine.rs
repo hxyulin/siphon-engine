@@ -126,7 +126,12 @@ impl Dsv41CudaEngine {
                     Dsv41ExpertWeight::AbsVq4d256 { .. }
                     | Dsv41ExpertWeight::AbsVq4096 { .. }
                     | Dsv41ExpertWeight::AbsVq8d256 { .. }
-                    | Dsv41ExpertWeight::AbsVq8d16 { .. } => {
+                    | Dsv41ExpertWeight::AbsVq8d16 { .. }
+                    | Dsv41ExpertWeight::QtipV2K3 { .. }
+                    | Dsv41ExpertWeight::QtipV2K4 { .. }
+                    | Dsv41ExpertWeight::QtipV2K5 { .. }
+                    | Dsv41ExpertWeight::QtipV2K6 { .. }
+                    | Dsv41ExpertWeight::QtipV2K7 { .. } => {
                         *av = true;
                     }
                     Dsv41ExpertWeight::Mxfp4 { .. } => *mx = true,

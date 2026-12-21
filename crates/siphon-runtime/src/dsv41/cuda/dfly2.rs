@@ -481,7 +481,12 @@ impl Dsv41CudaDfly2 {
                         Dsv41ExpertWeight::AbsVq4d256 { .. }
                         | Dsv41ExpertWeight::AbsVq4096 { .. }
                         | Dsv41ExpertWeight::AbsVq8d256 { .. }
-                        | Dsv41ExpertWeight::AbsVq8d16 { .. } => has_absvq = true,
+                        | Dsv41ExpertWeight::AbsVq8d16 { .. }
+                        | Dsv41ExpertWeight::QtipV2K3 { .. }
+                        | Dsv41ExpertWeight::QtipV2K4 { .. }
+                        | Dsv41ExpertWeight::QtipV2K5 { .. }
+                        | Dsv41ExpertWeight::QtipV2K6 { .. }
+                        | Dsv41ExpertWeight::QtipV2K7 { .. } => has_absvq = true,
                         Dsv41ExpertWeight::Mxfp4 { .. } => has_mxfp4 = true,
                         Dsv41ExpertWeight::Nvfp4 { .. } => has_nvfp4 = true,
                     }

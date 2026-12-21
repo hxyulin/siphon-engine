@@ -359,6 +359,46 @@ pub enum Dsv41ExpertWeight {
         in_dim: usize,
         group_shift: u32,
     },
+    QtipV2K3 {
+        codes: Vec<u8>,
+        scales: Vec<u16>,
+        num_experts: usize,
+        out_dim: usize,
+        in_dim: usize,
+        group_shift: u32,
+    },
+    QtipV2K4 {
+        codes: Vec<u8>,
+        scales: Vec<u16>,
+        num_experts: usize,
+        out_dim: usize,
+        in_dim: usize,
+        group_shift: u32,
+    },
+    QtipV2K5 {
+        codes: Vec<u8>,
+        scales: Vec<u16>,
+        num_experts: usize,
+        out_dim: usize,
+        in_dim: usize,
+        group_shift: u32,
+    },
+    QtipV2K6 {
+        codes: Vec<u8>,
+        scales: Vec<u16>,
+        num_experts: usize,
+        out_dim: usize,
+        in_dim: usize,
+        group_shift: u32,
+    },
+    QtipV2K7 {
+        codes: Vec<u8>,
+        scales: Vec<u16>,
+        num_experts: usize,
+        out_dim: usize,
+        in_dim: usize,
+        group_shift: u32,
+    },
 }
 
 impl Dsv41ExpertWeight {
@@ -371,7 +411,12 @@ impl Dsv41ExpertWeight {
             | Self::AbsVq4d256 { num_experts, .. }
             | Self::AbsVq4096 { num_experts, .. }
             | Self::AbsVq8d256 { num_experts, .. }
-            | Self::AbsVq8d16 { num_experts, .. } => *num_experts,
+            | Self::AbsVq8d16 { num_experts, .. }
+            | Self::QtipV2K3 { num_experts, .. }
+            | Self::QtipV2K4 { num_experts, .. }
+            | Self::QtipV2K5 { num_experts, .. }
+            | Self::QtipV2K6 { num_experts, .. }
+            | Self::QtipV2K7 { num_experts, .. } => *num_experts,
         }
     }
 
@@ -384,7 +429,12 @@ impl Dsv41ExpertWeight {
             | Self::AbsVq4d256 { out_dim, .. }
             | Self::AbsVq4096 { out_dim, .. }
             | Self::AbsVq8d256 { out_dim, .. }
-            | Self::AbsVq8d16 { out_dim, .. } => *out_dim,
+            | Self::AbsVq8d16 { out_dim, .. }
+            | Self::QtipV2K3 { out_dim, .. }
+            | Self::QtipV2K4 { out_dim, .. }
+            | Self::QtipV2K5 { out_dim, .. }
+            | Self::QtipV2K6 { out_dim, .. }
+            | Self::QtipV2K7 { out_dim, .. } => *out_dim,
         }
     }
 
@@ -397,7 +447,12 @@ impl Dsv41ExpertWeight {
             | Self::AbsVq4d256 { in_dim, .. }
             | Self::AbsVq4096 { in_dim, .. }
             | Self::AbsVq8d256 { in_dim, .. }
-            | Self::AbsVq8d16 { in_dim, .. } => *in_dim,
+            | Self::AbsVq8d16 { in_dim, .. }
+            | Self::QtipV2K3 { in_dim, .. }
+            | Self::QtipV2K4 { in_dim, .. }
+            | Self::QtipV2K5 { in_dim, .. }
+            | Self::QtipV2K6 { in_dim, .. }
+            | Self::QtipV2K7 { in_dim, .. } => *in_dim,
         }
     }
 
@@ -681,6 +736,76 @@ impl Dsv41ExpertWeight {
                         }
                     }
                     *dst = acc;
+                }
+            }
+            Self::QtipV2K3 {
+                codes,
+                scales,
+                out_dim,
+                in_dim,
+                group_shift,
+                ..
+            }
+            | Self::QtipV2K4 {
+                codes,
+                scales,
+                out_dim,
+                in_dim,
+                group_shift,
+                ..
+            }
+            | Self::QtipV2K5 {
+                codes,
+                scales,
+                out_dim,
+                in_dim,
+                group_shift,
+                ..
+            }
+            | Self::QtipV2K6 {
+                codes,
+                scales,
+                out_dim,
+                in_dim,
+                group_shift,
+                ..
+            }
+            | Self::QtipV2K7 {
+                codes,
+                scales,
+                out_dim,
+                in_dim,
+                group_shift,
+                ..
+            } => {
+                let k_bits = match self {
+                    Self::QtipV2K3 { .. } => 3u32,
+                    Self::QtipV2K4 { .. } => 4u32,
+                    Self::QtipV2K5 { .. } => 5u32,
+                    Self::QtipV2K6 { .. } => 6u32,
+                    Self::QtipV2K7 { .. } => 7u32,
+                    _ => unreachable!(),
+                };
+                let n_chunks = *in_dim / 256;
+                let mut x_rot = x.to_vec();
+                for ch in 0..n_chunks {
+                    let mut blk = [0.0f32; 256];
+                    blk.copy_from_slice(&x_rot[ch * 256..(ch + 1) * 256]);
+                    fwht_256_inplace(&mut blk);
+                    x_rot[ch * 256..(ch + 1) * 256].copy_from_slice(&blk);
+                }
+                let q_row_len = n_chunks * crate::qtip::qtip_v2_chunk_bytes(k_bits);
+                let s_row_len = *in_dim >> *group_shift;
+                let row_base = expert_idx * *out_dim;
+                for (r, dst) in out.iter_mut().enumerate().take(*out_dim) {
+                    let gr = row_base + r;
+                    *dst = crate::qtip::dot_qtip_v2_rot_row(
+                        &x_rot,
+                        &codes[gr * q_row_len..(gr + 1) * q_row_len],
+                        &scales[gr * s_row_len..(gr + 1) * s_row_len],
+                        k_bits,
+                        *group_shift,
+                    );
                 }
             }
         }
@@ -1560,7 +1685,8 @@ impl SafetensorsShardIndex {
     /// Loads a packed contiguous expert slab (`layers.{L}.ffn.experts.{proj}.*`) from `dsv41_quant.json`.
     #[expect(
         clippy::too_many_arguments,
-        reason = "reads contiguous packed expert slab with explicit shape and quantization metadata"
+        clippy::too_many_lines,
+        reason = "reads contiguous packed expert slab across all supported MoE weight formats"
     )]
     pub(crate) fn load_packed_slab_experts(
         &mut self,
@@ -1645,6 +1771,63 @@ impl SafetensorsShardIndex {
                     in_dim,
                     group_shift,
                 })
+            }
+            MoeMatrixFormat::QtipV2K3
+            | MoeMatrixFormat::QtipV2K4
+            | MoeMatrixFormat::QtipV2K5
+            | MoeMatrixFormat::QtipV2K6
+            | MoeMatrixFormat::QtipV2K7 => {
+                let (_, codes) = self.read_bytes(&format!("{base}.weight"))?;
+                let (_, s_bytes) = self.read_bytes(&format!("{base}.scale"))?;
+                let scales: Vec<u16> = s_bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| u16::from_le_bytes(*c))
+                    .collect();
+                match fmt {
+                    MoeMatrixFormat::QtipV2K3 => Ok(Dsv41ExpertWeight::QtipV2K3 {
+                        codes,
+                        scales,
+                        num_experts,
+                        out_dim,
+                        in_dim,
+                        group_shift,
+                    }),
+                    MoeMatrixFormat::QtipV2K4 => Ok(Dsv41ExpertWeight::QtipV2K4 {
+                        codes,
+                        scales,
+                        num_experts,
+                        out_dim,
+                        in_dim,
+                        group_shift,
+                    }),
+                    MoeMatrixFormat::QtipV2K5 => Ok(Dsv41ExpertWeight::QtipV2K5 {
+                        codes,
+                        scales,
+                        num_experts,
+                        out_dim,
+                        in_dim,
+                        group_shift,
+                    }),
+                    MoeMatrixFormat::QtipV2K6 => Ok(Dsv41ExpertWeight::QtipV2K6 {
+                        codes,
+                        scales,
+                        num_experts,
+                        out_dim,
+                        in_dim,
+                        group_shift,
+                    }),
+                    MoeMatrixFormat::QtipV2K7 => Ok(Dsv41ExpertWeight::QtipV2K7 {
+                        codes,
+                        scales,
+                        num_experts,
+                        out_dim,
+                        in_dim,
+                        group_shift,
+                    }),
+                    _ => unreachable!(),
+                }
             }
             MoeMatrixFormat::Nvfp4 => {
                 let (_, weight) = self.read_bytes(&format!("{base}.weight"))?;
@@ -1784,7 +1967,12 @@ impl SafetensorsShardIndex {
                 MoeMatrixFormat::AbsVq4d256
                 | MoeMatrixFormat::AbsVq4096
                 | MoeMatrixFormat::AbsVq8d256
-                | MoeMatrixFormat::AbsVq8d16 => *av = true,
+                | MoeMatrixFormat::AbsVq8d16
+                | MoeMatrixFormat::QtipV2K3
+                | MoeMatrixFormat::QtipV2K4
+                | MoeMatrixFormat::QtipV2K5
+                | MoeMatrixFormat::QtipV2K6
+                | MoeMatrixFormat::QtipV2K7 => *av = true,
                 MoeMatrixFormat::Mxfp4 => *mx = true,
                 MoeMatrixFormat::Nvfp4 => *nv = true,
             };

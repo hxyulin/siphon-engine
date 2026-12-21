@@ -1303,13 +1303,30 @@ impl Dsv41CudaKernels {
             routed_scaling_factor,
         )?;
 
-        // 1b. For M > 1 (verify/prefill) with quantized experts, group unique active experts
-        //     into CSR on GPU once (`<= 512` experts) so duplicate expert weights are read ONCE!
-        let use_csr_w13 = seq_len > 1
+        // 1b. For M > 1 (verify/prefill) with quantized experts — or ANY M for QTIP V=2
+        //     (which uses CSR for both M=1 decode and M>1 prefill/verify) — group unique active
+        //     experts into CSR on GPU once (`<= 512` experts) so duplicate weights are read ONCE!
+        let is_qtip_w1 = matches!(
+            moe.experts_w1,
+            GpuExpertWeight::QtipV2K3 { .. }
+                | GpuExpertWeight::QtipV2K4 { .. }
+                | GpuExpertWeight::QtipV2K5 { .. }
+                | GpuExpertWeight::QtipV2K6 { .. }
+                | GpuExpertWeight::QtipV2K7 { .. }
+        );
+        let is_qtip_w2 = matches!(
+            moe.experts_w2,
+            GpuExpertWeight::QtipV2K3 { .. }
+                | GpuExpertWeight::QtipV2K4 { .. }
+                | GpuExpertWeight::QtipV2K5 { .. }
+                | GpuExpertWeight::QtipV2K6 { .. }
+                | GpuExpertWeight::QtipV2K7 { .. }
+        );
+        let use_csr_w13 = (seq_len > 1 || is_qtip_w1)
             && n_exp <= 512
             && self.moe_csr_group_u32.is_some()
             && !matches!(moe.experts_w1, GpuExpertWeight::Bf16 { .. });
-        let use_csr_w2 = seq_len > 1
+        let use_csr_w2 = (seq_len > 1 || is_qtip_w2)
             && n_exp <= 512
             && self.moe_csr_group_u32.is_some()
             && !matches!(moe.experts_w2, GpuExpertWeight::Bf16 { .. });
@@ -1505,6 +1522,66 @@ impl Dsv41CudaKernels {
                     scales: s3,
                     group_shift: gs3,
                 },
+            )
+            | (
+                GpuExpertWeight::QtipV2K3 {
+                    codes: c1,
+                    scales: s1,
+                    group_shift: gs1,
+                },
+                GpuExpertWeight::QtipV2K3 {
+                    codes: c3,
+                    scales: s3,
+                    group_shift: gs3,
+                },
+            )
+            | (
+                GpuExpertWeight::QtipV2K4 {
+                    codes: c1,
+                    scales: s1,
+                    group_shift: gs1,
+                },
+                GpuExpertWeight::QtipV2K4 {
+                    codes: c3,
+                    scales: s3,
+                    group_shift: gs3,
+                },
+            )
+            | (
+                GpuExpertWeight::QtipV2K5 {
+                    codes: c1,
+                    scales: s1,
+                    group_shift: gs1,
+                },
+                GpuExpertWeight::QtipV2K5 {
+                    codes: c3,
+                    scales: s3,
+                    group_shift: gs3,
+                },
+            )
+            | (
+                GpuExpertWeight::QtipV2K6 {
+                    codes: c1,
+                    scales: s1,
+                    group_shift: gs1,
+                },
+                GpuExpertWeight::QtipV2K6 {
+                    codes: c3,
+                    scales: s3,
+                    group_shift: gs3,
+                },
+            )
+            | (
+                GpuExpertWeight::QtipV2K7 {
+                    codes: c1,
+                    scales: s1,
+                    group_shift: gs1,
+                },
+                GpuExpertWeight::QtipV2K7 {
+                    codes: c3,
+                    scales: s3,
+                    group_shift: gs3,
+                },
             ) => {
                 let (label, cb_gpu, func_csr, func_direct, missing_msg) = match moe.experts_w1 {
                     GpuExpertWeight::AbsVq4d256 { .. } => (
@@ -1534,6 +1611,41 @@ impl Dsv41CudaKernels {
                         self.moe_absvq8d16_gate_up_swiglu_csr.as_ref(),
                         self.moe_absvq8d16_gate_up_swiglu.as_ref(),
                         "missing laminar_moe_absvq8d16_gate_up_swiglu",
+                    ),
+                    GpuExpertWeight::QtipV2K3 { .. } => (
+                        "QTIP-V2-K3",
+                        &absvq_cbs.cb_8d16,
+                        self.moe_qtip_v2_k3_gate_up_swiglu_csr.as_ref(),
+                        None,
+                        "missing laminar_moe_qtip_v2_k3_gate_up_swiglu_csr",
+                    ),
+                    GpuExpertWeight::QtipV2K4 { .. } => (
+                        "QTIP-V2-K4",
+                        &absvq_cbs.cb_8d16,
+                        self.moe_qtip_v2_k4_gate_up_swiglu_csr.as_ref(),
+                        None,
+                        "missing laminar_moe_qtip_v2_k4_gate_up_swiglu_csr",
+                    ),
+                    GpuExpertWeight::QtipV2K5 { .. } => (
+                        "QTIP-V2-K5",
+                        &absvq_cbs.cb_8d16,
+                        self.moe_qtip_v2_k5_gate_up_swiglu_csr.as_ref(),
+                        None,
+                        "missing laminar_moe_qtip_v2_k5_gate_up_swiglu_csr",
+                    ),
+                    GpuExpertWeight::QtipV2K6 { .. } => (
+                        "QTIP-V2-K6",
+                        &absvq_cbs.cb_8d16,
+                        self.moe_qtip_v2_k6_gate_up_swiglu_csr.as_ref(),
+                        None,
+                        "missing laminar_moe_qtip_v2_k6_gate_up_swiglu_csr",
+                    ),
+                    GpuExpertWeight::QtipV2K7 { .. } => (
+                        "QTIP-V2-K7",
+                        &absvq_cbs.cb_8d16,
+                        self.moe_qtip_v2_k7_gate_up_swiglu_csr.as_ref(),
+                        None,
+                        "missing laminar_moe_qtip_v2_k7_gate_up_swiglu_csr",
                     ),
                     _ => unreachable!(),
                 };
@@ -1725,6 +1837,31 @@ impl Dsv41CudaKernels {
                 codes: c2,
                 scales: s2,
                 group_shift,
+            }
+            | GpuExpertWeight::QtipV2K3 {
+                codes: c2,
+                scales: s2,
+                group_shift,
+            }
+            | GpuExpertWeight::QtipV2K4 {
+                codes: c2,
+                scales: s2,
+                group_shift,
+            }
+            | GpuExpertWeight::QtipV2K5 {
+                codes: c2,
+                scales: s2,
+                group_shift,
+            }
+            | GpuExpertWeight::QtipV2K6 {
+                codes: c2,
+                scales: s2,
+                group_shift,
+            }
+            | GpuExpertWeight::QtipV2K7 {
+                codes: c2,
+                scales: s2,
+                group_shift,
             } => {
                 let (cb_gpu, func_csr, func_direct, missing_msg) = match moe.experts_w2 {
                     GpuExpertWeight::AbsVq4d256 { .. } => (
@@ -1750,6 +1887,36 @@ impl Dsv41CudaKernels {
                         self.moe_absvq8d16_w2_combine_csr.as_ref(),
                         self.moe_absvq8d16_w2_combine.as_ref(),
                         "missing laminar_moe_absvq8d16_w2_combine",
+                    ),
+                    GpuExpertWeight::QtipV2K3 { .. } => (
+                        &absvq_cbs.cb_8d16,
+                        self.moe_qtip_v2_k3_w2_combine_csr.as_ref(),
+                        None,
+                        "missing laminar_moe_qtip_v2_k3_w2_combine_csr",
+                    ),
+                    GpuExpertWeight::QtipV2K4 { .. } => (
+                        &absvq_cbs.cb_8d16,
+                        self.moe_qtip_v2_k4_w2_combine_csr.as_ref(),
+                        None,
+                        "missing laminar_moe_qtip_v2_k4_w2_combine_csr",
+                    ),
+                    GpuExpertWeight::QtipV2K5 { .. } => (
+                        &absvq_cbs.cb_8d16,
+                        self.moe_qtip_v2_k5_w2_combine_csr.as_ref(),
+                        None,
+                        "missing laminar_moe_qtip_v2_k5_w2_combine_csr",
+                    ),
+                    GpuExpertWeight::QtipV2K6 { .. } => (
+                        &absvq_cbs.cb_8d16,
+                        self.moe_qtip_v2_k6_w2_combine_csr.as_ref(),
+                        None,
+                        "missing laminar_moe_qtip_v2_k6_w2_combine_csr",
+                    ),
+                    GpuExpertWeight::QtipV2K7 { .. } => (
+                        &absvq_cbs.cb_8d16,
+                        self.moe_qtip_v2_k7_w2_combine_csr.as_ref(),
+                        None,
+                        "missing laminar_moe_qtip_v2_k7_w2_combine_csr",
                     ),
                     _ => unreachable!(),
                 };
@@ -1848,11 +2015,27 @@ impl Dsv41CudaKernels {
     #[must_use]
     pub(super) fn exact_moe_nodes(&self, moe: &GpuMoeWeights, seq_len: usize) -> usize {
         let n_exp = moe.gate_weight.out_dim();
-        let use_csr_w13 = seq_len > 1
+        let is_qtip_w1 = matches!(
+            moe.experts_w1,
+            GpuExpertWeight::QtipV2K3 { .. }
+                | GpuExpertWeight::QtipV2K4 { .. }
+                | GpuExpertWeight::QtipV2K5 { .. }
+                | GpuExpertWeight::QtipV2K6 { .. }
+                | GpuExpertWeight::QtipV2K7 { .. }
+        );
+        let is_qtip_w2 = matches!(
+            moe.experts_w2,
+            GpuExpertWeight::QtipV2K3 { .. }
+                | GpuExpertWeight::QtipV2K4 { .. }
+                | GpuExpertWeight::QtipV2K5 { .. }
+                | GpuExpertWeight::QtipV2K6 { .. }
+                | GpuExpertWeight::QtipV2K7 { .. }
+        );
+        let use_csr_w13 = (seq_len > 1 || is_qtip_w1)
             && n_exp <= 512
             && self.moe_csr_group_u32.is_some()
             && !matches!(moe.experts_w1, GpuExpertWeight::Bf16 { .. });
-        let use_csr_w2 = seq_len > 1
+        let use_csr_w2 = (seq_len > 1 || is_qtip_w2)
             && n_exp <= 512
             && self.moe_csr_group_u32.is_some()
             && !matches!(moe.experts_w2, GpuExpertWeight::Bf16 { .. });
@@ -1868,6 +2051,11 @@ impl Dsv41CudaKernels {
                     | GpuExpertWeight::AbsVq4096 { .. }
                     | GpuExpertWeight::AbsVq8d256 { .. }
                     | GpuExpertWeight::AbsVq8d16 { .. }
+                    | GpuExpertWeight::QtipV2K3 { .. }
+                    | GpuExpertWeight::QtipV2K4 { .. }
+                    | GpuExpertWeight::QtipV2K5 { .. }
+                    | GpuExpertWeight::QtipV2K6 { .. }
+                    | GpuExpertWeight::QtipV2K7 { .. }
             )
         {
             nodes += 1;
@@ -1880,6 +2068,11 @@ impl Dsv41CudaKernels {
                     | GpuExpertWeight::AbsVq4096 { .. }
                     | GpuExpertWeight::AbsVq8d256 { .. }
                     | GpuExpertWeight::AbsVq8d16 { .. }
+                    | GpuExpertWeight::QtipV2K3 { .. }
+                    | GpuExpertWeight::QtipV2K4 { .. }
+                    | GpuExpertWeight::QtipV2K5 { .. }
+                    | GpuExpertWeight::QtipV2K6 { .. }
+                    | GpuExpertWeight::QtipV2K7 { .. }
             )
         {
             nodes += 1;

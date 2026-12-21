@@ -70,6 +70,11 @@ pub(super) const fn is_absvq_format(fmt: MoeMatrixFormat) -> bool {
             | MoeMatrixFormat::AbsVq4096
             | MoeMatrixFormat::AbsVq8d256
             | MoeMatrixFormat::AbsVq8d16
+            | MoeMatrixFormat::QtipV2K3
+            | MoeMatrixFormat::QtipV2K4
+            | MoeMatrixFormat::QtipV2K5
+            | MoeMatrixFormat::QtipV2K6
+            | MoeMatrixFormat::QtipV2K7
     )
 }
 
@@ -98,6 +103,26 @@ pub(super) fn canonical_slab_key(
         | (
             Dsv41ExpertWeight::AbsVq8d16 { group_shift, .. },
             Some((MoeMatrixFormat::AbsVq8d16, gs)),
+        )
+        | (
+            Dsv41ExpertWeight::QtipV2K3 { group_shift, .. },
+            Some((MoeMatrixFormat::QtipV2K3, gs)),
+        )
+        | (
+            Dsv41ExpertWeight::QtipV2K4 { group_shift, .. },
+            Some((MoeMatrixFormat::QtipV2K4, gs)),
+        )
+        | (
+            Dsv41ExpertWeight::QtipV2K5 { group_shift, .. },
+            Some((MoeMatrixFormat::QtipV2K5, gs)),
+        )
+        | (
+            Dsv41ExpertWeight::QtipV2K6 { group_shift, .. },
+            Some((MoeMatrixFormat::QtipV2K6, gs)),
+        )
+        | (
+            Dsv41ExpertWeight::QtipV2K7 { group_shift, .. },
+            Some((MoeMatrixFormat::QtipV2K7, gs)),
         ) if *group_shift == gs && !ldlq => MoeSlabKey::Raw,
         (_, Some((fmt, gs))) => MoeSlabKey::Quant {
             fmt,

@@ -387,6 +387,22 @@ impl AutoAbsVqQuantizer {
                 in_dim,
                 group_shift,
             )),
+            MoeMatrixFormat::QtipV2K3
+            | MoeMatrixFormat::QtipV2K4
+            | MoeMatrixFormat::QtipV2K5
+            | MoeMatrixFormat::QtipV2K6
+            | MoeMatrixFormat::QtipV2K7 => {
+                let k_bits = fmt.qtip_v2_k_bits().expect("qtip k_bits");
+                Ok(crate::qtip::quantize_nvfp4_slab_to_qtip_v2(
+                    k_bits,
+                    nvfp4_q,
+                    nvfp4_s,
+                    gs2,
+                    n_rows,
+                    in_dim,
+                    group_shift,
+                ))
+            }
             other => bail!("AutoAbsVqQuantizer does not handle {other:?}"),
         }
     }
@@ -419,6 +435,11 @@ impl AutoAbsVqQuantizer {
                     | MoeMatrixFormat::AbsVq4096
                     | MoeMatrixFormat::AbsVq8d256
                     | MoeMatrixFormat::AbsVq8d16
+                    | MoeMatrixFormat::QtipV2K3
+                    | MoeMatrixFormat::QtipV2K4
+                    | MoeMatrixFormat::QtipV2K5
+                    | MoeMatrixFormat::QtipV2K6
+                    | MoeMatrixFormat::QtipV2K7
             )
         {
             return gpu.quantize_slab_hybrid_ldlq(
@@ -518,6 +539,46 @@ pub enum Dsv41PackRecipe {
     /// `w2 = AbsVq8d256` (`2.0625 bpw`) + NVFP4 dense.
     #[serde(rename = "spark-1x-extreme")]
     Spark1xExtreme,
+    /// Uniform QTIP V=2 `K=5` (`2.5625 bpw` MoE = `~162.2 GiB` + `16.2 GiB` untouched dense =
+    /// `~178.4 GiB`): all layers `w1/w3/w2 = QtipV2K5` (`64`-state tail-biting bitshift trellis).
+    #[serde(rename = "qtip-2.56bpw")]
+    Qtip256Bpw,
+    /// Uniform QTIP V=2 `K=4` (`2.0625 bpw` MoE = `~130.5 GiB` + `16.2 GiB` untouched dense =
+    /// `~146.7 GiB`): all layers `w1/w3/w2 = QtipV2K4` (`64`-state tail-biting bitshift trellis).
+    #[serde(rename = "qtip-2.06bpw")]
+    Qtip206Bpw,
+    /// Uniform QTIP V=2 `K=3` (`1.5625 bpw` MoE = `~98.9 GiB` + `16.2 GiB` untouched dense =
+    /// `~115.1 GiB`): all layers `w1/w3/w2 = QtipV2K3` (`64`-state tail-biting bitshift trellis).
+    #[serde(rename = "qtip-1.56bpw")]
+    Qtip156Bpw,
+    /// Asymmetric 168 GiB QTIP recipe (`2.3958 bpw` avg MoE = `151.6 GiB` + `16.2 GiB` untouched
+    /// dense = `167.8 GiB`, byte-identical twin of `spark-2x-2.4bpw-asym`): `w1/w3 = QtipV2K4`
+    /// (`2.0625 bpw`) + `w2 = AbsVq4d256` (`3.0625 bpw`).
+    #[serde(rename = "qtip-168gib-asym")]
+    Qtip168GibAsym,
+    /// Asymmetric 138 GiB QTIP recipe (`1.8958 bpw` avg MoE = `120.0 GiB` + `16.2 GiB` untouched
+    /// dense = `136.2 GiB`): `w1/w3 = QtipV2K3` (`1.5625 bpw`) + `w2 = QtipV2K5` (`2.5625 bpw`).
+    #[serde(rename = "qtip-138gib-asym")]
+    Qtip138GibAsym,
+    /// Asymmetric `< 120 GiB` single-Spark / Axiom M5 Max QTIP recipe (`1.7292 bpw` avg MoE =
+    /// `109.4 GiB` + `~7.5 GiB` NVFP4 dense = `~117 GiB`, byte-identical twin of
+    /// `spark-1x-extreme`): `w1/w3 = QtipV2K3` (`1.5625 bpw`) + `w2 = QtipV2K4` (`2.0625 bpw`) +
+    /// NVFP4 dense.
+    #[serde(rename = "qtip-120gib-asym")]
+    Qtip120GibAsym,
+    /// Uniform QTIP V=2 `K=6` (`3.0625 bpw` MoE = `~193.8 GiB` + `16.2 GiB` untouched dense =
+    /// `~210.0 GiB`, byte-identical twin of `spark-2x-3bpw`): all layers `w1/w3/w2 = QtipV2K6`.
+    #[serde(rename = "qtip-3.06bpw")]
+    Qtip306Bpw,
+    /// Uniform QTIP V=2 `K=7` (`3.5625 bpw` MoE = `~225.4 GiB` + `16.2 GiB` untouched dense =
+    /// `~241.6 GiB`, `-57 GiB` smaller than NVFP4): all layers `w1/w3/w2 = QtipV2K7`.
+    #[serde(rename = "qtip-3.56bpw")]
+    Qtip356Bpw,
+    /// Near-lossless asymmetric `< 225 GiB` QTIP recipe (`3.2292 bpw` avg MoE = `204.3 GiB` +
+    /// `16.2 GiB` untouched dense = `~220.5 GiB`): `w1/w3 = QtipV2K6` (`3.0625 bpw`) +
+    /// `w2 = QtipV2K7` (`3.5625 bpw`).
+    #[serde(rename = "qtip-225gib-asym")]
+    Qtip225GibAsym,
     /// Lossless contiguous-slab repack keeping ModelOpt NVFP4 intact.
     #[serde(rename = "nvfp4")]
     Nvfp4,
@@ -536,12 +597,23 @@ impl Dsv41PackRecipe {
             "spark-2x-2.4bpw-asym" | "2.4bpw-asym" | "2.4bpw" => Ok(Self::Spark2x24BpwAsym),
             "spark-1x-2bpw" | "1x-2bpw" | "2bpw" => Ok(Self::Spark1x2Bpw),
             "spark-1x-extreme" | "1x-extreme" => Ok(Self::Spark1xExtreme),
+            "qtip-2.56bpw" | "qtip-k5" | "qtip_v2_k5" | "qtipv2k5" => Ok(Self::Qtip256Bpw),
+            "qtip-2.06bpw" | "qtip-k4" | "qtip_v2_k4" | "qtipv2k4" => Ok(Self::Qtip206Bpw),
+            "qtip-1.56bpw" | "qtip-k3" | "qtip_v2_k3" | "qtipv2k3" => Ok(Self::Qtip156Bpw),
+            "qtip-168gib-asym" => Ok(Self::Qtip168GibAsym),
+            "qtip-138gib-asym" => Ok(Self::Qtip138GibAsym),
+            "qtip-120gib-asym" => Ok(Self::Qtip120GibAsym),
+            "qtip-3.06bpw" | "qtip-k6" | "qtip_v2_k6" | "qtipv2k6" => Ok(Self::Qtip306Bpw),
+            "qtip-3.56bpw" | "qtip-k7" | "qtip_v2_k7" | "qtipv2k7" => Ok(Self::Qtip356Bpw),
+            "qtip-225gib-asym" => Ok(Self::Qtip225GibAsym),
             "nvfp4" => Ok(Self::Nvfp4),
             other => bail!(
                 "unknown DeepSeek-V4.1 pack recipe `{other}`; expected one of: \
                  spark-2x-3bpw, spark-2x-2.9bpw, spark-2x-2.7bpw, spark-2x-w2-nvfp4, \
                  spark-2x-backheavy, spark-2x-heavy-2.6bpw, spark-2x-dense-nvfp4, \
-                 spark-2x-2.4bpw-asym, spark-1x-2bpw, spark-1x-extreme, nvfp4"
+                 spark-2x-2.4bpw-asym, spark-1x-2bpw, spark-1x-extreme, \
+                 qtip-3.56bpw, qtip-3.06bpw, qtip-2.56bpw, qtip-2.06bpw, qtip-1.56bpw, \
+                 qtip-225gib-asym, qtip-168gib-asym, qtip-138gib-asym, qtip-120gib-asym, nvfp4"
             ),
         }
     }
@@ -559,6 +631,15 @@ impl Dsv41PackRecipe {
             Self::Spark2x24BpwAsym => "spark-2x-2.4bpw-asym",
             Self::Spark1x2Bpw => "spark-1x-2bpw",
             Self::Spark1xExtreme => "spark-1x-extreme",
+            Self::Qtip256Bpw => "qtip-2.56bpw",
+            Self::Qtip206Bpw => "qtip-2.06bpw",
+            Self::Qtip156Bpw => "qtip-1.56bpw",
+            Self::Qtip168GibAsym => "qtip-168gib-asym",
+            Self::Qtip138GibAsym => "qtip-138gib-asym",
+            Self::Qtip120GibAsym => "qtip-120gib-asym",
+            Self::Qtip306Bpw => "qtip-3.06bpw",
+            Self::Qtip356Bpw => "qtip-3.56bpw",
+            Self::Qtip225GibAsym => "qtip-225gib-asym",
             Self::Nvfp4 => "nvfp4",
         }
     }
@@ -569,11 +650,14 @@ impl Dsv41PackRecipe {
     pub const fn quantizes_dense_nvfp4(self) -> bool {
         matches!(
             self,
-            Self::Spark2xDenseNvfp4 | Self::Spark1x2Bpw | Self::Spark1xExtreme
+            Self::Spark2xDenseNvfp4
+                | Self::Spark1x2Bpw
+                | Self::Spark1xExtreme
+                | Self::Qtip120GibAsym
         )
     }
 
-    /// Log2 scale group size (`8` = g256 for AbsVQ recipes, `4` = block-16 for pure NVFP4).
+    /// Log2 scale group size (`8` = g256 for AbsVQ/QTIP recipes, `4` = block-16 for pure NVFP4).
     #[must_use]
     pub const fn group_shift(self) -> u32 {
         match self {
@@ -585,13 +669,26 @@ impl Dsv41PackRecipe {
             | Self::Spark2xDenseNvfp4
             | Self::Spark2x24BpwAsym
             | Self::Spark1x2Bpw
-            | Self::Spark1xExtreme => 8,
+            | Self::Spark1xExtreme
+            | Self::Qtip256Bpw
+            | Self::Qtip206Bpw
+            | Self::Qtip156Bpw
+            | Self::Qtip168GibAsym
+            | Self::Qtip138GibAsym
+            | Self::Qtip120GibAsym
+            | Self::Qtip306Bpw
+            | Self::Qtip356Bpw
+            | Self::Qtip225GibAsym => 8,
             Self::Nvfp4 => 4,
         }
     }
 
     /// Returns `(w1_fmt, w3_fmt, w2_fmt)` for decoder layer `layer_id` out of `num_hidden_layers`.
     #[must_use]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "declarative table mapping every named pack recipe to its (w1, w3, w2) MoE formats"
+    )]
     pub const fn layer_formats_for_layer(
         self,
         layer_id: usize,
@@ -657,6 +754,51 @@ impl Dsv41PackRecipe {
                 MoeMatrixFormat::AbsVq8d16,
                 MoeMatrixFormat::AbsVq8d16,
                 MoeMatrixFormat::AbsVq8d256,
+            ),
+            Self::Qtip256Bpw => (
+                MoeMatrixFormat::QtipV2K5,
+                MoeMatrixFormat::QtipV2K5,
+                MoeMatrixFormat::QtipV2K5,
+            ),
+            Self::Qtip206Bpw => (
+                MoeMatrixFormat::QtipV2K4,
+                MoeMatrixFormat::QtipV2K4,
+                MoeMatrixFormat::QtipV2K4,
+            ),
+            Self::Qtip156Bpw => (
+                MoeMatrixFormat::QtipV2K3,
+                MoeMatrixFormat::QtipV2K3,
+                MoeMatrixFormat::QtipV2K3,
+            ),
+            Self::Qtip168GibAsym => (
+                MoeMatrixFormat::QtipV2K4,
+                MoeMatrixFormat::QtipV2K4,
+                MoeMatrixFormat::AbsVq4d256,
+            ),
+            Self::Qtip138GibAsym => (
+                MoeMatrixFormat::QtipV2K3,
+                MoeMatrixFormat::QtipV2K3,
+                MoeMatrixFormat::QtipV2K5,
+            ),
+            Self::Qtip120GibAsym => (
+                MoeMatrixFormat::QtipV2K3,
+                MoeMatrixFormat::QtipV2K3,
+                MoeMatrixFormat::QtipV2K4,
+            ),
+            Self::Qtip306Bpw => (
+                MoeMatrixFormat::QtipV2K6,
+                MoeMatrixFormat::QtipV2K6,
+                MoeMatrixFormat::QtipV2K6,
+            ),
+            Self::Qtip356Bpw => (
+                MoeMatrixFormat::QtipV2K7,
+                MoeMatrixFormat::QtipV2K7,
+                MoeMatrixFormat::QtipV2K7,
+            ),
+            Self::Qtip225GibAsym => (
+                MoeMatrixFormat::QtipV2K6,
+                MoeMatrixFormat::QtipV2K6,
+                MoeMatrixFormat::QtipV2K7,
             ),
             Self::Nvfp4 => (
                 MoeMatrixFormat::Nvfp4,
@@ -1833,6 +1975,11 @@ fn pack_dsv41_delta(
                 | MoeMatrixFormat::AbsVq4096
                 | MoeMatrixFormat::AbsVq8d256
                 | MoeMatrixFormat::AbsVq8d16
+                | MoeMatrixFormat::QtipV2K3
+                | MoeMatrixFormat::QtipV2K4
+                | MoeMatrixFormat::QtipV2K5
+                | MoeMatrixFormat::QtipV2K6
+                | MoeMatrixFormat::QtipV2K7
         )
     });
     let mut cal_streamer = if opts.ldlq.enabled && needs_absvq {
@@ -2119,7 +2266,12 @@ fn pack_layer_expert_proj(
         MoeMatrixFormat::AbsVq4d256
         | MoeMatrixFormat::AbsVq4096
         | MoeMatrixFormat::AbsVq8d256
-        | MoeMatrixFormat::AbsVq8d16 => {
+        | MoeMatrixFormat::AbsVq8d16
+        | MoeMatrixFormat::QtipV2K3
+        | MoeMatrixFormat::QtipV2K4
+        | MoeMatrixFormat::QtipV2K5
+        | MoeMatrixFormat::QtipV2K6
+        | MoeMatrixFormat::QtipV2K7 => {
             ensure!(
                 in_dim.is_multiple_of(256),
                 "layer {layer_id} `{proj}` in_dim ({in_dim}) must be a multiple of 256 for {target_fmt:?}"
@@ -2202,7 +2354,9 @@ fn pack_layer_expert_proj(
                 }
             } else {
                 #[cfg(any(target_os = "linux", target_os = "windows"))]
-                if let Some(gpu) = gpu_packer {
+                if let Some(gpu) = gpu_packer
+                    && !target_fmt.is_qtip_v2()
+                {
                     gpu.quantize_slab(
                         target_fmt,
                         &nvfp4_q,
@@ -2247,6 +2401,22 @@ fn pack_layer_expert_proj(
                             in_dim,
                             group_shift,
                         ),
+                        MoeMatrixFormat::QtipV2K3
+                        | MoeMatrixFormat::QtipV2K4
+                        | MoeMatrixFormat::QtipV2K5
+                        | MoeMatrixFormat::QtipV2K6
+                        | MoeMatrixFormat::QtipV2K7 => {
+                            let k_bits = target_fmt.qtip_v2_k_bits().expect("qtip k_bits");
+                            crate::qtip::quantize_nvfp4_slab_to_qtip_v2(
+                                k_bits,
+                                &nvfp4_q,
+                                &nvfp4_s,
+                                &gs2,
+                                n_rows,
+                                in_dim,
+                                group_shift,
+                            )
+                        }
                         _ => unreachable!(),
                     }
                 }
@@ -2284,16 +2454,28 @@ fn pack_layer_expert_proj(
                         in_dim,
                         group_shift,
                     ),
+                    MoeMatrixFormat::QtipV2K3
+                    | MoeMatrixFormat::QtipV2K4
+                    | MoeMatrixFormat::QtipV2K5
+                    | MoeMatrixFormat::QtipV2K6
+                    | MoeMatrixFormat::QtipV2K7 => {
+                        let k_bits = target_fmt.qtip_v2_k_bits().expect("qtip k_bits");
+                        crate::qtip::quantize_nvfp4_slab_to_qtip_v2(
+                            k_bits,
+                            &nvfp4_q,
+                            &nvfp4_s,
+                            &gs2,
+                            n_rows,
+                            in_dim,
+                            group_shift,
+                        )
+                    }
                     _ => unreachable!(),
                 }
             };
-            let chunk_bytes = match target_fmt {
-                MoeMatrixFormat::AbsVq4d256 => 96,
-                MoeMatrixFormat::AbsVq4096 => 80,
-                MoeMatrixFormat::AbsVq8d256 => 64,
-                MoeMatrixFormat::AbsVq8d16 => 48,
-                _ => unreachable!(),
-            };
+            let chunk_bytes = target_fmt
+                .rotated_chunk_bytes()
+                .expect("AbsVQ/QTIP format has chunk bytes");
             writer.push(
                 format!("layers.{layer_id}.ffn.experts.{proj}.weight"),
                 "U8".to_owned(),
