@@ -1998,7 +1998,7 @@ fn apply_qk_norm_rope_kv_append_fallback(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::{collections::BTreeMap, fs};
 
     use half::bf16;
@@ -2082,6 +2082,11 @@ mod tests {
     }
 
     /// Writes a tiny 2-layer Qwen 3 / Llama 3 style BF16 checkpoint (QK-norm + RoPE + SwiGLU).
+    #[cfg(feature = "wgpu")]
+    pub(crate) fn write_synthetic_qwen3_bf16_ckpt_for_test(dir: &Path) {
+        write_synthetic_qwen3_bf16_ckpt(dir);
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "constructs a complete 2-layer HF Qwen 3 BF16 safetensors fixture"

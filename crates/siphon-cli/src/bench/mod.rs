@@ -22,13 +22,13 @@ struct Args {
     /// Directory containing the model configuration and weights.
     #[arg(value_name = "MODEL_DIR", value_hint = ValueHint::DirPath)]
     model_dir: PathBuf,
-    /// Execution backend (`auto`, `cuda`, `metal`, `vulkan`, or `cpu`).
+    /// Execution backend (`auto`, `cuda`, `metal`, `vulkan`, `wgpu`, or `cpu`).
     #[arg(
         long,
         visible_alias = "device",
         value_name = "BACKEND",
         default_value = "auto",
-        value_parser = ["auto", "cuda", "metal", "vulkan", "cpu"]
+        value_parser = ["auto", "cuda", "metal", "vulkan", "wgpu", "cpu"]
     )]
     backend: String,
     /// Comma-separated device ordinals for multi-GPU pipeline or tensor parallelism (e.g. `0,1`).
@@ -338,6 +338,19 @@ fn resolve_bench_backend(requested: &str) -> anyhow::Result<siphon::BackendKind>
                 )
             }
         }
+        "wgpu" => {
+            #[cfg(feature = "wgpu")]
+            {
+                Ok(siphon::BackendKind::Wgpu)
+            }
+            #[cfg(not(feature = "wgpu"))]
+            {
+                anyhow::bail!(
+                    "--backend wgpu requires building siphon with `--features wgpu` \
+                     (e.g. `cargo build --release --features wgpu`)"
+                )
+            }
+        }
         "cuda" => {
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             {
@@ -399,6 +412,26 @@ fn run_vulkan(_args: &Args) -> anyhow::Result<()> {
     )
 }
 
+#[cfg(feature = "wgpu")]
+fn run_wgpu(args: &Args) -> anyhow::Result<()> {
+    let batch = args.batch.clamp(1, 8);
+    let capacity = args.capacity.unwrap_or(4096);
+    let mut model = siphon_runtime::decoder_engine::GenericWgpuDecoderModel::load(
+        &args.model_dir,
+        capacity,
+        batch,
+    )?;
+    common::run_generic_decoder_bench(args, &mut model)
+}
+
+#[cfg(not(feature = "wgpu"))]
+fn run_wgpu(_args: &Args) -> anyhow::Result<()> {
+    anyhow::bail!(
+        "--backend wgpu requires building siphon with `--features wgpu` \
+         (e.g. `cargo build --release --features wgpu`)"
+    )
+}
+
 /// Runs `siphon bench` for arguments parsed by [`command`].
 ///
 /// # Errors
@@ -437,6 +470,9 @@ pub fn run(mut matches: ArgMatches) -> anyhow::Result<()> {
     }
     if args.backend == "vulkan" {
         return run_vulkan(&args);
+    }
+    if args.backend == "wgpu" {
+        return run_wgpu(&args);
     }
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     {

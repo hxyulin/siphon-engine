@@ -454,7 +454,7 @@ fn compile_or_fetch_unit(
     );
     let key = &sha256_hex(key_material.as_bytes())[..16];
 
-    if !compile_binaries || target.backend() == EngineBackend::Cpu {
+    if !compile_binaries || matches!(target.backend(), EngineBackend::Cpu | EngineBackend::Wgpu) {
         let artifact_path =
             obj_dir.join(format!("{}-{key}.{}", unit.stem, target.source_extension()));
         let cache_hit = artifact_path.is_file();
@@ -500,7 +500,7 @@ fn compile_or_fetch_unit(
             EngineTarget::Vulkan => {
                 compile_vulkan_spirv(&unit.source_path, &artifact_path)?;
             }
-            EngineTarget::Cpu { .. } => unreachable!(),
+            EngineTarget::Cpu { .. } | EngineTarget::Wgpu => unreachable!(),
         }
     }
 
@@ -567,6 +567,7 @@ fn detect_compiler_signature(target: &EngineTarget) -> String {
                 .unwrap_or_default();
             sha256_hex(format!("vulkan|{ver}").as_bytes())
         }
+        EngineTarget::Wgpu => "wgpu-wgsl-1.0".to_owned(),
         EngineTarget::Cpu { simd } => format!("cpu-{}", simd.as_str()),
     }
 }
@@ -740,6 +741,7 @@ fn write_jit_manifest(
             }
             EngineBackend::Metal => "metallib",
             EngineBackend::Vulkan => "spv",
+            EngineBackend::Wgpu => "wgsl",
             EngineBackend::Cpu => "cpp",
         };
         modules.insert(

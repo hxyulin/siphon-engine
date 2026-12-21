@@ -123,6 +123,9 @@ pub fn render_unit_source(
             EngineBackend::Vulkan => bail!(
                 "CanonicalBundle `{stem}` emits multiple Vulkan shaders; use emit_canonical_decoder_vulkan_shaders"
             ),
+            EngineBackend::Wgpu => bail!(
+                "CanonicalBundle `{stem}` emits multiple WGSL shaders; use laminar_core::dsl::lower_wgsl::emit_webgpu_bf16_decoder_shaders"
+            ),
             EngineBackend::Cpu => {
                 let programs = select_canonical_decoder_programs(spec);
                 let mut combined = String::new();
@@ -157,6 +160,24 @@ pub fn render_unit_source(
                 let out = emit_vulkan(&programs[0])
                     .with_context(|| format!("laminar emit_vulkan({stem})"))?;
                 Ok(out.source)
+            }
+            EngineBackend::Wgpu => {
+                #[cfg(feature = "wgpu")]
+                {
+                    ensure!(
+                        programs.len() == 1,
+                        "WebGPU shader unit `{stem}` expects exactly 1 kernel, got {}",
+                        programs.len()
+                    );
+                    let target_spec = laminar_core::target::TargetSpec::for_arch(arch);
+                    let out = laminar_core::dsl::lower_wgsl::emit_wgsl(&programs[0], &target_spec)
+                        .with_context(|| format!("laminar emit_wgsl({stem})"))?;
+                    Ok(out.source)
+                }
+                #[cfg(not(feature = "wgpu"))]
+                {
+                    bail!("WebGPU WGSL emission requires `siphon-kernels` feature `wgpu`")
+                }
             }
             EngineBackend::Cpu => {
                 let mut combined = String::new();

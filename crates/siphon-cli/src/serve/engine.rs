@@ -871,6 +871,20 @@ fn start_vulkan_dispatch(_options: &Options, _stop: Vec<u32>) -> anyhow::Result<
     )
 }
 
+#[cfg(feature = "wgpu")]
+fn start_wgpu_dispatch(options: &Options, stop: Vec<u32>) -> anyhow::Result<Engine> {
+    let spec = load_dense_gqa_spec(&options.model_dir, "WebGPU")?;
+    registry::start_generic_wgpu(options, stop, &spec)
+}
+
+#[cfg(not(feature = "wgpu"))]
+fn start_wgpu_dispatch(_options: &Options, _stop: Vec<u32>) -> anyhow::Result<Engine> {
+    anyhow::bail!(
+        "the WebGPU backend requires building siphon with `--features wgpu` \
+         (e.g. `cargo build --release --features wgpu`)"
+    )
+}
+
 /// Loads the requested model architecture on the selected backend (`cuda`, `metal`, `vulkan`, or
 /// `cpu`) — supporting single-device, multi-GPU data-parallel (`DP`), same-node CUDA
 /// tensor-parallel (`TP`), and local/remote pipeline-parallel (`PP`) execution — and returns once
@@ -1013,6 +1027,9 @@ fn start_single(
     }
     if options.backend == siphon::BackendKind::Vulkan {
         return start_vulkan_dispatch(options, stop);
+    }
+    if options.backend == siphon::BackendKind::Wgpu {
+        return start_wgpu_dispatch(options, stop);
     }
 
     #[cfg(any(target_os = "linux", target_os = "windows"))]

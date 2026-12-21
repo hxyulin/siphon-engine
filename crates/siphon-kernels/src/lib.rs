@@ -31,6 +31,11 @@ pub use emit::{
     emit_qwen4_cuda_bindings, emit_rust_host_bindings, emit_sources, emit_sources_with_recipes,
 };
 pub use jit::{CachedKernelArtifact, ENV_KERNEL_CACHE, JitBuildReport, KernelJitCache};
+#[cfg(feature = "wgpu")]
+pub use laminar_core::dsl::lower_wgsl::{
+    WebGpuBf16DecoderShaderSet, WebGpuLlmShaderSet, emit_webgpu_bf16_decoder_shaders,
+    emit_webgpu_llm_shaders,
+};
 pub use laminar_core::dsl::{
     CANONICAL_CORE_KERNEL_NAMES, CanonicalAttentionKind, CanonicalBundleSpec, CanonicalKvPrecision,
     CanonicalMoeKind, CanonicalWeightPrecision, KernelAbi, KernelAbiParam, KernelLaunchMeta,

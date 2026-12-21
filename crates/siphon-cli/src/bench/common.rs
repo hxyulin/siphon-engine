@@ -451,7 +451,7 @@ pub(super) fn run_generic_pipeline_bench(args: &Args, backend: siphon::BackendKi
         .with_context(|| format!("loading model config from {}", args.model_dir.display()))?;
     let max_batch_limit = match backend {
         siphon::BackendKind::Cuda | siphon::BackendKind::Cpu => 16,
-        siphon::BackendKind::Metal | siphon::BackendKind::Vulkan => 8,
+        siphon::BackendKind::Metal | siphon::BackendKind::Vulkan | siphon::BackendKind::Wgpu => 8,
     };
     let load_opts = resolve_generic_load_opts(args, &spec, max_batch_limit);
     let local_layers = args

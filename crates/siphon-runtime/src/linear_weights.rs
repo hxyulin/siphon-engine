@@ -40,6 +40,14 @@ impl DeviceBuffer for laminar_runtime::vulkan::VulkanBuffer {
     }
 }
 
+#[cfg(feature = "wgpu")]
+impl DeviceBuffer for laminar_runtime::wgpu_rt::wgpu::Buffer {
+    #[inline]
+    fn byte_len(&self) -> usize {
+        self.size() as usize
+    }
+}
+
 /// Dense linear weight matrix supporting `BF16`, `OCP MXFP8` (block-32 UE8M0), or per-row `INT8`.
 pub enum WeightMatrix<B> {
     /// Native `BF16` row-major weight matrix.

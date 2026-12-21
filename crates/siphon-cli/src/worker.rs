@@ -34,13 +34,13 @@ struct Args {
     /// Optional for pre-split DeepSeek-V4.1 stage directories (`dsv41_quant.json`).
     #[arg(long, value_name = "START..END")]
     layers: Option<String>,
-    /// Execution backend (`auto`, `cuda`, `metal`, `vulkan`, or `cpu`).
+    /// Execution backend (`auto`, `cuda`, `metal`, `vulkan`, `wgpu`, or `cpu`).
     #[arg(
         long,
         visible_alias = "device",
         value_name = "BACKEND",
         default_value = "auto",
-        value_parser = ["auto", "cuda", "metal", "vulkan", "cpu"]
+        value_parser = ["auto", "cuda", "metal", "vulkan", "wgpu", "cpu"]
     )]
     backend: String,
     /// Device ordinal on multi-GPU hosts (e.g. CUDA GPU index).
@@ -305,6 +305,10 @@ fn run_dsv41_stage0_worker(
 }
 
 /// Runs `siphon worker` for arguments parsed by [`command`].
+#[expect(
+    clippy::too_many_lines,
+    reason = "CLI worker setup and backend dispatch across CPU, Metal, CUDA, Vulkan, and Wgpu"
+)]
 pub fn run(mut matches: ArgMatches) -> Result<()> {
     let kv_explicit = matches.value_source("kv") == Some(clap::parser::ValueSource::CommandLine);
     let args = Args::from_arg_matches_mut(&mut matches)?;
@@ -392,6 +396,24 @@ pub fn run(mut matches: ArgMatches) -> Result<()> {
                 bail!(
                     "--backend vulkan requires building siphon with `--features vulkan` \
                      (e.g. `cargo build --release --features vulkan`)"
+                );
+            }
+        }
+        "wgpu" => {
+            #[cfg(feature = "wgpu")]
+            {
+                let backend =
+                    siphon_runtime::decoder_engine::WgpuDecoderBackend::load_with_options(
+                        &model_dir, load_opts,
+                    )?;
+                serve_backend(&args, transport, backend)
+            }
+            #[cfg(not(feature = "wgpu"))]
+            {
+                let _ = (load_opts, transport);
+                bail!(
+                    "--backend wgpu requires building siphon with `--features wgpu` \
+                     (e.g. `cargo build --release --features wgpu`)"
                 );
             }
         }

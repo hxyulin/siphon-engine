@@ -16,6 +16,8 @@ pub enum EngineBackend {
     Metal,
     /// Cross-vendor Vulkan 1.3 compute (`.comp` GLSL 4.60 -> `.spv` SPIR-V).
     Vulkan,
+    /// Portable WebGPU WGSL 1.0 compute (`.wgsl` via `wgpu` on Metal/Vulkan/DX12/Browser).
+    Wgpu,
     /// Multi-core CPU C++20 SIMD (`.cpp` NEON / AVX2 / AVX-512).
     Cpu,
 }
@@ -27,9 +29,12 @@ impl EngineBackend {
             "cuda" => Ok(Self::Cuda),
             "metal" => Ok(Self::Metal),
             "vulkan" | "vk" => Ok(Self::Vulkan),
+            "wgpu" | "webgpu" => Ok(Self::Wgpu),
             "cpu" => Ok(Self::Cpu),
             other => {
-                bail!("unknown kernel backend `{other}`; expected cuda, metal, vulkan, or cpu")
+                bail!(
+                    "unknown kernel backend `{other}`; expected cuda, metal, vulkan, wgpu, or cpu"
+                )
             }
         }
     }
@@ -41,6 +46,7 @@ impl EngineBackend {
             Self::Cuda => "cuda",
             Self::Metal => "metal",
             Self::Vulkan => "vulkan",
+            Self::Wgpu => "wgpu",
             Self::Cpu => "cpu",
         }
     }
@@ -106,6 +112,8 @@ pub enum EngineTarget {
     Metal,
     /// Vulkan 1.3 compute shader target (GLSL 4.60 + optional `VK_KHR_cooperative_matrix`).
     Vulkan,
+    /// Portable WebGPU WGSL 1.0 compute shader target (`wgpu`).
+    Wgpu,
     /// Multi-core CPU C++20 SIMD target.
     Cpu {
         /// Target SIMD instruction set.
@@ -204,6 +212,7 @@ impl EngineTarget {
             }
             EngineBackend::Metal => Ok(Self::Metal),
             EngineBackend::Vulkan => Ok(Self::Vulkan),
+            EngineBackend::Wgpu => Ok(Self::Wgpu),
             EngineBackend::Cpu => {
                 let simd = match arch_override.map(str::to_ascii_lowercase).as_deref() {
                     Some("neon" | "aarch64") => CpuSimd::Neon,
@@ -226,6 +235,7 @@ impl EngineTarget {
             Self::Cuda { .. } => EngineBackend::Cuda,
             Self::Metal => EngineBackend::Metal,
             Self::Vulkan => EngineBackend::Vulkan,
+            Self::Wgpu => EngineBackend::Wgpu,
             Self::Cpu { .. } => EngineBackend::Cpu,
         }
     }
@@ -237,6 +247,7 @@ impl EngineTarget {
             Self::Cuda { arch, .. } => cuda_arch_to_laminar(arch),
             Self::Metal => TargetArch::Metal,
             Self::Vulkan => TargetArch::VulkanCoopMat,
+            Self::Wgpu => TargetArch::WebGpu,
             Self::Cpu { simd } => match simd {
                 CpuSimd::Neon => TargetArch::CpuNeon,
                 CpuSimd::Avx2 => TargetArch::CpuAvx2,
@@ -273,6 +284,7 @@ impl EngineTarget {
             ),
             Self::Metal => "metal".to_owned(),
             Self::Vulkan => "vulkan".to_owned(),
+            Self::Wgpu => "wgpu".to_owned(),
             Self::Cpu { simd } => format!("cpu-{}", simd.as_str()),
         }
     }
@@ -284,6 +296,7 @@ impl EngineTarget {
             Self::Cuda { .. } => "cu",
             Self::Metal => "metal",
             Self::Vulkan => "comp",
+            Self::Wgpu => "wgsl",
             Self::Cpu { .. } => "cpp",
         }
     }
@@ -295,6 +308,7 @@ impl EngineTarget {
             Self::Cuda { .. } => "cubin",
             Self::Metal => "metallib",
             Self::Vulkan => "spv",
+            Self::Wgpu => "wgsl",
             Self::Cpu { .. } => "cpp",
         }
     }

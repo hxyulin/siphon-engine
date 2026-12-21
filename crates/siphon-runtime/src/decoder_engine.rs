@@ -27,6 +27,8 @@ mod tp_cuda;
 pub mod transport;
 #[cfg(feature = "vulkan")]
 mod vulkan;
+#[cfg(feature = "wgpu")]
+mod wgpu;
 
 use std::path::Path;
 
@@ -68,6 +70,8 @@ pub use self::transport::{
 };
 #[cfg(feature = "vulkan")]
 pub use self::vulkan::{GenericVulkanDecoderModel, VulkanDecoderBackend};
+#[cfg(feature = "wgpu")]
+pub use self::wgpu::{GenericWgpuDecoderModel, WgpuDecoderBackend};
 
 /// Contiguous layer range `[start_layer, end_layer)` assigned to one pipeline stage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

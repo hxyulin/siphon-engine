@@ -241,6 +241,13 @@ fn validate_arch_options(args: &Args, model_config: &siphon::ModelConfig) -> any
             model_config.arch()
         );
     }
+    if args.backend == Backend::Wgpu && !caps.serve_vulkan {
+        anyhow::bail!(
+            "architecture '{}' is not supported by the WebGPU backend \
+             (supported WebGPU architectures: llama, qwen2, qwen3, gemma2, gemma3, mistral)",
+            model_config.arch()
+        );
+    }
     if args.backend == Backend::Cpu && !caps.serve_cpu {
         anyhow::bail!(
             "architecture '{}' is not supported by the portable CPU backend \

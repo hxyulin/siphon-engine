@@ -13,6 +13,8 @@ pub enum BackendKind {
     Metal,
     /// Cross-platform Vulkan 1.3 compute (`siphon-runtime::decoder_engine::VulkanDecoderBackend`).
     Vulkan,
+    /// Portable WebGPU / WGSL 1.0 compute (`siphon-runtime::decoder_engine::WgpuDecoderBackend`).
+    Wgpu,
     /// Portable multi-threaded CPU backend (`siphon-runtime::decoder_engine::CpuDecoderBackend`).
     Cpu,
 }
@@ -25,6 +27,7 @@ impl BackendKind {
             Self::Cuda => "CUDA",
             Self::Metal => "Metal",
             Self::Vulkan => "Vulkan",
+            Self::Wgpu => "WebGPU",
             Self::Cpu => "CPU",
         }
     }

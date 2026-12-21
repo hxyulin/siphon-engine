@@ -108,6 +108,8 @@ pub use decoder_engine::{
 pub use decoder_engine::{GenericTpCudaDecoderModel, TpCudaDecoderBackend};
 #[cfg(feature = "vulkan")]
 pub use decoder_engine::{GenericVulkanDecoderModel, VulkanDecoderBackend};
+#[cfg(feature = "wgpu")]
+pub use decoder_engine::{GenericWgpuDecoderModel, WgpuDecoderBackend};
 pub use nvme_sparse_kv::{
     NvmeKvBlockFormat, NvmeSparseKvConfig, NvmeSparseKvPool, NvmeSparseKvStats,
 };
@@ -143,6 +145,8 @@ pub fn available_backends() -> Vec<siphon_kernels::EngineBackend> {
     }
     #[cfg(feature = "vulkan")]
     backends.push(siphon_kernels::EngineBackend::Vulkan);
+    #[cfg(feature = "wgpu")]
+    backends.push(siphon_kernels::EngineBackend::Wgpu);
     backends.push(siphon_kernels::EngineBackend::Cpu);
     backends
 }

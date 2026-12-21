@@ -265,6 +265,33 @@ pub(super) fn start_generic_vulkan(
     )
 }
 
+/// Loads any standard dense BF16 HF checkpoint on portable `wgpu` via
+/// `GenericWgpuDecoderModel` and spawns Siphon's continuous-batching serving worker thread.
+#[cfg(feature = "wgpu")]
+pub(super) fn start_generic_wgpu(
+    options: &Options,
+    stop: Vec<u32>,
+    spec: &DecoderArchSpec,
+) -> Result<Engine> {
+    use anyhow::Context as _;
+    use siphon_runtime::decoder_engine::GenericWgpuDecoderModel;
+
+    let arch_name = spec.arch_name.clone();
+    start_generic_engine(
+        "siphon-generic-wgpu",
+        "WebGPU",
+        options,
+        stop,
+        move |opts| {
+            let capacity = opts.capacity.unwrap_or(16_384).max(2048);
+            let streams = opts.streams.clamp(1, 8);
+            let model = GenericWgpuDecoderModel::load(&opts.model_dir, capacity, streams)
+                .with_context(|| format!("loading generic WebGPU model `{arch_name}`"))?;
+            Ok((model, String::new()))
+        },
+    )
+}
+
 /// Loads any standard dense HF checkpoint (or Muse Glimmer 1.5 with optional hybrid NVFP4 KV and
 /// `DFlash-2` drafter) on Apple Silicon Metal via `GenericMetalDecoderModel` and spawns Siphon's
 /// continuous-batching serving worker thread.
@@ -417,6 +444,10 @@ pub(crate) struct PipelineLoadConfig<'a> {
     pub peer_specs: &'a [laminar_core::graph::placement::HostHardwareSpec],
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "backend dispatch across CPU, Metal, CUDA, Vulkan, and Wgpu pipeline stages"
+)]
 fn spawn_one_local_stage(
     cfg: &PipelineLoadConfig<'_>,
     idx: usize,
@@ -512,6 +543,31 @@ fn spawn_one_local_stage(
                 let _ = (dir, name, capacity, max_batch, kv_mode, wire_fmt);
                 anyhow::bail!(
                     "Vulkan pipeline stage requires building siphon with `--features vulkan`"
+                );
+            }
+        }
+        siphon::BackendKind::Wgpu => {
+            #[cfg(feature = "wgpu")]
+            {
+                LocalChannelTransport::spawn_async(
+                    name,
+                    move || {
+                        let opts = DecoderLoadOptions::bf16(capacity, max_batch)
+                            .with_kv_mode(kv_mode)
+                            .with_device(dev_ord)
+                            .with_stage(stage);
+                        siphon_runtime::decoder_engine::WgpuDecoderBackend::load_with_options(
+                            &dir, opts,
+                        )
+                    },
+                    wire_fmt,
+                )
+            }
+            #[cfg(not(feature = "wgpu"))]
+            {
+                let _ = (dir, name, capacity, max_batch, kv_mode, wire_fmt);
+                anyhow::bail!(
+                    "WebGPU pipeline stage requires building siphon with `--features wgpu`"
                 );
             }
         }
@@ -737,7 +793,7 @@ pub(super) fn start_generic_pipeline(options: &Options, stop: Vec<u32>) -> Resul
             let (default_cap, max_streams) = match opts.backend {
                 siphon::BackendKind::Cuda => (if is_mg { 65_536 } else { 32_768 }, 16),
                 siphon::BackendKind::Metal => (if is_mg { 32_768 } else { 16_384 }, 8),
-                siphon::BackendKind::Vulkan => (16_384, 8),
+                siphon::BackendKind::Vulkan | siphon::BackendKind::Wgpu => (16_384, 8),
                 siphon::BackendKind::Cpu => (8_192, 16),
             };
             let capacity = opts.capacity.unwrap_or(default_cap).max(2048);

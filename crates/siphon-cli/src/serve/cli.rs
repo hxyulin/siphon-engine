@@ -25,6 +25,8 @@ pub(super) enum Backend {
     Metal,
     /// Cross-platform Vulkan 1.3 compute (requires `--features vulkan`).
     Vulkan,
+    /// Portable WebGPU / WGSL 1.0 compute (requires `--features wgpu`).
+    Wgpu,
     /// Portable multi-threaded CPU execution for dense GQA checkpoints.
     Cpu,
 }
@@ -44,6 +46,7 @@ impl Backend {
         match self {
             Self::Cpu => true,
             Self::Vulkan => cfg!(feature = "vulkan"),
+            Self::Wgpu => cfg!(feature = "wgpu"),
             Self::Cuda | Self::Metal => native == Some(self),
         }
     }
@@ -53,6 +56,7 @@ impl Backend {
             Self::Cuda => siphon::BackendKind::Cuda,
             Self::Metal => siphon::BackendKind::Metal,
             Self::Vulkan => siphon::BackendKind::Vulkan,
+            Self::Wgpu => siphon::BackendKind::Wgpu,
             Self::Cpu => siphon::BackendKind::Cpu,
         }
     }
@@ -62,6 +66,7 @@ impl Backend {
             Self::Cuda => "CUDA",
             Self::Metal => "Metal",
             Self::Vulkan => "Vulkan",
+            Self::Wgpu => "WebGPU",
             Self::Cpu => "CPU",
         }
     }
@@ -544,6 +549,7 @@ impl Args {
                 Backend::Cuda => "Linux or Windows with an NVIDIA GPU",
                 Backend::Metal => "macOS with Apple Silicon",
                 Backend::Vulkan => "building siphon with `--features vulkan`",
+                Backend::Wgpu => "building siphon with `--features wgpu`",
                 Backend::Cpu => unreachable!("CPU backend is supported on all platforms"),
             };
             return Err(command.error(

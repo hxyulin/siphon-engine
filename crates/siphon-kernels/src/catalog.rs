@@ -765,6 +765,7 @@ pub fn plan_units(
         EngineBackend::Cuda => plan_cuda_units(profile, arch),
         EngineBackend::Metal => plan_metal_units(profile, arch),
         EngineBackend::Vulkan => plan_portable_units(profile, arch, "vulkan"),
+        EngineBackend::Wgpu => plan_portable_units(profile, arch, "wgpu"),
         EngineBackend::Cpu => plan_portable_units(profile, arch, "cpu"),
     }
 }
