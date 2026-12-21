@@ -65,6 +65,8 @@ pub mod metal;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub mod draft;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
+pub(crate) mod dsv41_ldlq_gpu;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 mod gpu;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub mod mistral5;

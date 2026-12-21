@@ -522,14 +522,36 @@ pub(super) fn encode_expert_slab_absvq_on_the_fly(
     });
 
     if let Some((proj, layer_factors)) = ldlq_ctx {
-        let (codes, scales) = encode_expert_weight_hybrid_ldlq(
-            w,
-            proj,
-            target_fmt,
-            group_shift,
-            layer_factors,
-            active_list.as_deref(),
-        )?;
+        let (codes, scales) = if let Dsv41ExpertWeight::Nvfp4 {
+            weight,
+            weight_scale,
+            weight_scale_2,
+            ..
+        } = w
+        {
+            auto_quant.quantize_nvfp4_slab_hybrid_ldlq(
+                target_fmt,
+                proj,
+                weight,
+                weight_scale,
+                weight_scale_2,
+                n_experts,
+                out_dim,
+                in_dim,
+                group_shift,
+                layer_factors,
+                active_list.as_deref(),
+            )?
+        } else {
+            encode_expert_weight_hybrid_ldlq(
+                w,
+                proj,
+                target_fmt,
+                group_shift,
+                layer_factors,
+                active_list.as_deref(),
+            )?
+        };
         return Ok(EncodedAbsVqSlab {
             codes,
             scales,

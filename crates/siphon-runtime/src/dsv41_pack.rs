@@ -43,7 +43,7 @@ use crate::{
     dsv41::Dsv41Config,
     dsv41_eval::Dsv41CalibStreamer,
     dsv41_ldlq::{
-        Dsv41LdlqConfig, LayerLdlqFactors, quantize_nvfp4_slab_block256_ldlq,
+        Dsv41LdlqConfig, LayerLdlqFactors, LdlqExpertProj, quantize_nvfp4_slab_block256_ldlq,
         quantize_nvfp4_slab_full_ldlq,
     },
     engram::read_safetensors_header_json,
@@ -63,6 +63,7 @@ struct GpuAbsVqPacker {
     quant_4096: cudarc::driver::CudaFunction,
     quant_8d256: cudarc::driver::CudaFunction,
     quant_8d16: cudarc::driver::CudaFunction,
+    ldlq: crate::dsv41_ldlq_gpu::GpuLdlqKernels,
     cb_4d256: cudarc::driver::CudaSlice<u8>,
     cb_4096: cudarc::driver::CudaSlice<u8>,
     cb_8d256: cudarc::driver::CudaSlice<u8>,
@@ -116,6 +117,7 @@ impl GpuAbsVqPacker {
             quant_8d16: module
                 .load_function("laminar_quant_nvfp4_to_absvq8d16")
                 .context("loading laminar_quant_nvfp4_to_absvq8d16")?,
+            ldlq: crate::dsv41_ldlq_gpu::GpuLdlqKernels::load(&module)?,
             cb_4d256: stream.clone_htod(ABSVQ_4D256_CB.as_slice())?,
             cb_4096: stream.clone_htod(ABSVQ_4096_CB.as_slice())?,
             cb_8d256: stream.clone_htod(ABSVQ_8D256_CB.as_slice())?,
@@ -214,6 +216,62 @@ impl GpuAbsVqPacker {
 
         Ok((codes_all, scales_all))
     }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "quantizes one contiguous NVFP4 routed-expert slab on CUDA GPU using Hybrid Hessian LDLQ"
+    )]
+    fn quantize_slab_hybrid_ldlq(
+        &self,
+        fmt: MoeMatrixFormat,
+        proj: LdlqExpertProj,
+        nvfp4_q: &[u8],
+        nvfp4_s: &[u8],
+        gs2: &[f32],
+        n_experts: usize,
+        out_dim: usize,
+        in_dim: usize,
+        group_shift: u32,
+        layer_factors: &LayerLdlqFactors,
+        active_list: Option<&[usize]>,
+    ) -> Result<(Vec<u8>, Vec<u8>)> {
+        let codebooks = crate::dsv41_ldlq_gpu::GpuAbsVqCodebooks {
+            four_d_256: &self.cb_4d256,
+            eight_d_4096: &self.cb_4096,
+            eight_d_256: &self.cb_8d256,
+            eight_d_16: &self.cb_8d16,
+        };
+        match proj {
+            LdlqExpertProj::W1 | LdlqExpertProj::W3 => self.ldlq.quantize_nvfp4_slab_full_ldlq(
+                &self.gpu,
+                fmt,
+                &codebooks,
+                nvfp4_q,
+                nvfp4_s,
+                gs2,
+                n_experts,
+                out_dim,
+                in_dim,
+                group_shift,
+                &layer_factors.w13,
+                active_list,
+            ),
+            LdlqExpertProj::W2 => self.ldlq.quantize_nvfp4_slab_block256_ldlq(
+                &self.gpu,
+                fmt,
+                &codebooks,
+                nvfp4_q,
+                nvfp4_s,
+                gs2,
+                n_experts,
+                out_dim,
+                in_dim,
+                group_shift,
+                layer_factors,
+                active_list,
+            ),
+        }
+    }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
@@ -226,6 +284,13 @@ pub(crate) struct AutoAbsVqQuantizer {
 }
 
 impl AutoAbsVqQuantizer {
+    /// Returns whether CUDA GPU acceleration is active.
+    #[cfg(all(test, any(target_os = "linux", target_os = "windows")))]
+    #[must_use]
+    pub(crate) const fn has_gpu(&self) -> bool {
+        self.gpu.is_some()
+    }
+
     /// Initializes CUDA AbsVQ quantizer when `try_gpu` is true (Linux/Windows); falls back to CPU.
     pub(crate) fn new(try_gpu: bool) -> Self {
         #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -323,6 +388,80 @@ impl AutoAbsVqQuantizer {
                 group_shift,
             )),
             other => bail!("AutoAbsVqQuantizer does not handle {other:?}"),
+        }
+    }
+
+    /// Quantizes a contiguous NVFP4 expert slab using Hybrid Hessian LDLQ (`Full-Dim` for `W1`/`W3`,
+    /// `Block-256` for `W2`), dispatching to CUDA GPU when available and falling back to CPU.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "quantizes a contiguous NVFP4 expert slab with Hybrid Hessian LDLQ on GPU or CPU"
+    )]
+    pub(crate) fn quantize_nvfp4_slab_hybrid_ldlq(
+        &self,
+        fmt: MoeMatrixFormat,
+        proj: LdlqExpertProj,
+        nvfp4_q: &[u8],
+        nvfp4_s: &[u8],
+        gs2: &[f32],
+        n_experts: usize,
+        out_dim: usize,
+        in_dim: usize,
+        group_shift: u32,
+        layer_factors: &LayerLdlqFactors,
+        active_list: Option<&[usize]>,
+    ) -> Result<(Vec<u8>, Vec<u8>)> {
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        if let Some(ref gpu) = self.gpu
+            && matches!(
+                fmt,
+                MoeMatrixFormat::AbsVq4d256
+                    | MoeMatrixFormat::AbsVq4096
+                    | MoeMatrixFormat::AbsVq8d256
+                    | MoeMatrixFormat::AbsVq8d16
+            )
+        {
+            return gpu.quantize_slab_hybrid_ldlq(
+                fmt,
+                proj,
+                nvfp4_q,
+                nvfp4_s,
+                gs2,
+                n_experts,
+                out_dim,
+                in_dim,
+                group_shift,
+                layer_factors,
+                active_list,
+            );
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        let _ = &self.gpu;
+        match proj {
+            LdlqExpertProj::W1 | LdlqExpertProj::W3 => quantize_nvfp4_slab_full_ldlq(
+                fmt,
+                nvfp4_q,
+                nvfp4_s,
+                gs2,
+                n_experts,
+                out_dim,
+                in_dim,
+                group_shift,
+                &layer_factors.w13,
+                active_list,
+            ),
+            LdlqExpertProj::W2 => quantize_nvfp4_slab_block256_ldlq(
+                fmt,
+                nvfp4_q,
+                nvfp4_s,
+                gs2,
+                n_experts,
+                out_dim,
+                in_dim,
+                group_shift,
+                layer_factors,
+                active_list,
+            ),
         }
     }
 }
@@ -1340,9 +1479,7 @@ pub fn pack_dsv41_checkpoint(
     } else {
         None
     };
-    let gpu_packer: Option<GpuAbsVqPacker> = if opts.recipe == Dsv41PackRecipe::Nvfp4
-        || cal_streamer.is_some()
-    {
+    let gpu_packer: Option<GpuAbsVqPacker> = if opts.recipe == Dsv41PackRecipe::Nvfp4 {
         None
     } else {
         #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -1350,7 +1487,7 @@ pub fn pack_dsv41_checkpoint(
             match GpuAbsVqPacker::new(0) {
                 Ok(p) => {
                     eprintln!(
-                        "[pack] using CUDA GPU canonical AbsVQ quantizer (laminar_quant_nvfp4_to_absvq*)"
+                        "[pack] using CUDA GPU canonical AbsVQ quantizer (laminar_quant_nvfp4_to_absvq* + laminar_ldlq_*)"
                     );
                     Some(p)
                 }
@@ -1718,13 +1855,13 @@ fn pack_dsv41_delta(
     } else {
         None
     };
-    let gpu_packer: Option<GpuAbsVqPacker> = if needs_absvq && cal_streamer.is_none() {
+    let gpu_packer: Option<GpuAbsVqPacker> = if needs_absvq {
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         {
             match GpuAbsVqPacker::new(0) {
                 Ok(p) => {
                     eprintln!(
-                        "[pack-delta] using CUDA GPU canonical AbsVQ quantizer (laminar_quant_nvfp4_to_absvq*)"
+                        "[pack-delta] using CUDA GPU canonical AbsVQ quantizer (laminar_quant_nvfp4_to_absvq* + laminar_ldlq_*)"
                     );
                     Some(p)
                 }
@@ -1998,7 +2135,55 @@ fn pack_layer_expert_proj(
                 "layer {layer_id} `{proj}` in_dim ({in_dim}) must be a multiple of 256 for {target_fmt:?}"
             );
             let (q_bytes, s_bytes) = if let Some(lf) = ldlq_factors {
-                if proj == "w2" {
+                let ldlq_proj = match proj {
+                    "w2" => LdlqExpertProj::W2,
+                    "w3" => LdlqExpertProj::W3,
+                    _ => LdlqExpertProj::W1,
+                };
+                #[cfg(any(target_os = "linux", target_os = "windows"))]
+                if let Some(gpu) = gpu_packer {
+                    gpu.quantize_slab_hybrid_ldlq(
+                        target_fmt,
+                        ldlq_proj,
+                        &nvfp4_q,
+                        &nvfp4_s,
+                        &gs2,
+                        n_experts,
+                        out_dim,
+                        in_dim,
+                        group_shift,
+                        lf,
+                        None,
+                    )?
+                } else if ldlq_proj == LdlqExpertProj::W2 {
+                    quantize_nvfp4_slab_block256_ldlq(
+                        target_fmt,
+                        &nvfp4_q,
+                        &nvfp4_s,
+                        &gs2,
+                        n_experts,
+                        out_dim,
+                        in_dim,
+                        group_shift,
+                        lf,
+                        None,
+                    )?
+                } else {
+                    quantize_nvfp4_slab_full_ldlq(
+                        target_fmt,
+                        &nvfp4_q,
+                        &nvfp4_s,
+                        &gs2,
+                        n_experts,
+                        out_dim,
+                        in_dim,
+                        group_shift,
+                        &lf.w13,
+                        None,
+                    )?
+                }
+                #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+                if ldlq_proj == LdlqExpertProj::W2 {
                     quantize_nvfp4_slab_block256_ldlq(
                         target_fmt,
                         &nvfp4_q,

@@ -578,6 +578,46 @@ pub struct FullDimLdlqFactors {
 }
 
 impl FullDimLdlqFactors {
+    /// Per-chunk `256 x 256` lower-triangular diagonal blocks `L_{ch, ch}`.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[inline]
+    #[must_use]
+    pub(crate) fn l_diag(&self) -> &[Vec<f32>] {
+        &self.l_diag
+    }
+
+    /// Per-chunk `256 x 256` lower-triangular inverses `L_{ch, ch}^{-1}`.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[inline]
+    #[must_use]
+    pub(crate) fn l_diag_inv(&self) -> &[Vec<f32>] {
+        &self.l_diag_inv
+    }
+
+    /// Per-chunk `64 x (4 x 4)` sub-block inverses for `AbsVq4d256`.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[inline]
+    #[must_use]
+    pub(crate) fn inv_diag_4(&self) -> &[Vec<f32>] {
+        &self.inv_diag_4
+    }
+
+    /// Per-chunk `32 x (8 x 8)` sub-block inverses for `AbsVq4096/8d256/8d16`.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[inline]
+    #[must_use]
+    pub(crate) fn inv_diag_8(&self) -> &[Vec<f32>] {
+        &self.inv_diag_8
+    }
+
+    /// Per-chunk off-diagonal blocks `L[ch*256..(ch+1)*256, 0..ch*256]`.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[inline]
+    #[must_use]
+    pub(crate) fn l_off(&self) -> &[Vec<f32>] {
+        &self.l_off
+    }
+
     /// Builds full `[dim, dim]` Hadamard-domain Cholesky factors from symmetric `h_orig` (`f64`)
     /// with relative diagonal damping `damp * mean(diag(h_orig))`.
     #[must_use]
@@ -820,6 +860,30 @@ pub struct Block256LdlqFactors {
 }
 
 impl Block256LdlqFactors {
+    /// Per-chunk `256 x 256` lower-triangular diagonal blocks `L_{ch, ch}`.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[inline]
+    #[must_use]
+    pub(crate) fn l_diag(&self) -> &[Vec<f32>] {
+        &self.l_diag
+    }
+
+    /// Per-chunk `64 x (4 x 4)` sub-block inverses for `AbsVq4d256`.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[inline]
+    #[must_use]
+    pub(crate) fn inv_diag_4(&self) -> &[Vec<f32>] {
+        &self.inv_diag_4
+    }
+
+    /// Per-chunk `32 x (8 x 8)` sub-block inverses for `AbsVq4096/8d256/8d16`.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[inline]
+    #[must_use]
+    pub(crate) fn inv_diag_8(&self) -> &[Vec<f32>] {
+        &self.inv_diag_8
+    }
+
     /// Builds `n_chunks` independent `256 x 256` Hadamard-domain Cholesky factors from
     /// `h_blocks` (`n_chunks` slices of `[256 * 256]` symmetric `f64` Hessians).
     #[must_use]
