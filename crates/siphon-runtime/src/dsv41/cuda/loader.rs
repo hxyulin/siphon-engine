@@ -614,7 +614,10 @@ pub(super) fn upload_linear_from_reader(
 ) -> Result<GpuLinearWeight> {
     let w_name = format!("{prefix}.weight");
     let s_name = format!("{prefix}.scale");
+    let nv_scale_name = format!("{prefix}.weight_scale");
+    let nv_gs2_name = format!("{prefix}.weight_scale_2");
     let has_scale = reader.contains(&s_name);
+    let has_nvfp4 = reader.contains(&nv_scale_name) && reader.contains(&nv_gs2_name);
     let w_loc = reader.tensor_loc(&w_name)?;
     ensure!(
         w_loc.shape.len() == 2,
@@ -624,6 +627,30 @@ pub(super) fn upload_linear_from_reader(
     let out_dim = w_loc.shape[0];
     let in_dim = w_loc.shape[1];
     match w_loc.dtype.as_str() {
+        "U8" if has_nvfp4 => {
+            let weight = uploader.upload_file_range_u8(
+                stream,
+                reader,
+                &w_loc.shard_path,
+                w_loc.abs_offset,
+                w_loc.byte_len,
+            )?;
+            let scale = uploader.upload_tensor_u8(stream, reader, &nv_scale_name)?;
+            let (_, gs2_bytes) = reader.read_bytes(&nv_gs2_name)?;
+            ensure!(
+                gs2_bytes.len() == 4,
+                "expected 4-byte f32 `{nv_gs2_name}`, got {} bytes",
+                gs2_bytes.len()
+            );
+            let gs2 = f32::from_le_bytes(gs2_bytes[..4].try_into().expect("4 bytes"));
+            Ok(GpuLinearWeight::Nvfp4 {
+                weight,
+                scale,
+                gs2,
+                out_dim,
+                in_dim: in_dim * 2,
+            })
+        }
         "F8_E4M3" | "U8" if has_scale => {
             let weight = uploader.upload_file_range_u8(
                 stream,
@@ -670,6 +697,10 @@ pub(super) fn upload_linear_from_reader(
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "handles zero-copy row-sliced HtoD upload across NVFP4, BF16, F32, and FP8-B32 linear formats"
+)]
 fn upload_linear_row_slice_from_reader(
     stream: &Arc<CudaStream>,
     uploader: &mut PinnedStreamUploader,
@@ -680,13 +711,49 @@ fn upload_linear_row_slice_from_reader(
 ) -> Result<GpuLinearWeight> {
     let w_name = format!("{prefix}.weight");
     let s_name = format!("{prefix}.scale");
+    let nv_scale_name = format!("{prefix}.weight_scale");
+    let nv_gs2_name = format!("{prefix}.weight_scale_2");
     let has_scale = reader.contains(&s_name);
+    let has_nvfp4 = reader.contains(&nv_scale_name) && reader.contains(&nv_gs2_name);
     let w_loc = reader.tensor_loc(&w_name)?;
     ensure!(w_loc.shape.len() == 2);
     let out_dim = w_loc.shape[0];
     let in_dim = w_loc.shape[1];
     ensure!(row_start + row_len <= out_dim);
     match w_loc.dtype.as_str() {
+        "U8" if has_nvfp4 => {
+            let full_in_dim = in_dim * 2;
+            let s_stride = full_in_dim / 16;
+            let weight = uploader.upload_file_range_u8(
+                stream,
+                reader,
+                &w_loc.shard_path,
+                w_loc.abs_offset + (row_start * in_dim) as u64,
+                row_len * in_dim,
+            )?;
+            let s_loc = reader.tensor_loc(&nv_scale_name)?;
+            let scale = uploader.upload_file_range_u8(
+                stream,
+                reader,
+                &s_loc.shard_path,
+                s_loc.abs_offset + (row_start * s_stride) as u64,
+                row_len * s_stride,
+            )?;
+            let (_, gs2_bytes) = reader.read_bytes(&nv_gs2_name)?;
+            ensure!(
+                gs2_bytes.len() == 4,
+                "expected 4-byte f32 `{nv_gs2_name}`, got {} bytes",
+                gs2_bytes.len()
+            );
+            let gs2 = f32::from_le_bytes(gs2_bytes[..4].try_into().expect("4 bytes"));
+            Ok(GpuLinearWeight::Nvfp4 {
+                weight,
+                scale,
+                gs2,
+                out_dim: row_len,
+                in_dim: full_in_dim,
+            })
+        }
         "BF16" => {
             let byte_off = (row_start * in_dim * 2) as u64;
             let byte_len = row_len * in_dim * 2;

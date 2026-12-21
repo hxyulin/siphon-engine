@@ -1285,23 +1285,17 @@ impl Dsv41CudaDfly2 {
                 cfg.hc_eps,
                 cfg.rms_norm_eps,
             )?;
-            kernels.launch_mhc_pre(
+            let _ = kernels.launch_mhc_pre_rmsnorm(
                 stream,
                 self.h_gpu.device_ptr(stream).0,
                 self.attn_pre_gpu.device_ptr(stream).0,
+                layer.ffn_norm.device_ptr(stream).0,
                 self.norm_tmp_gpu.device_ptr(stream).0,
+                self.x_in_gpu.device_ptr(stream).0,
                 bsz,
                 hc,
                 d,
-            )?;
-            kernels.launch_rmsnorm(
-                stream,
-                self.norm_tmp_gpu.device_ptr(stream).0,
-                layer.ffn_norm.device_ptr(stream).0,
-                self.x_in_gpu.device_ptr(stream).0,
                 cfg.rms_norm_eps,
-                d,
-                bsz,
             )?;
             kernels.run_moe_gpu(
                 stream,

@@ -2210,6 +2210,32 @@ fn dsv41_cuda_streaming_loader_matches_load_dir() {
                 scale.clone(),
             ));
         }
+        crate::dsv41::Dsv41LinearWeight::Nvfp4 {
+            weight,
+            scale,
+            gs2,
+            out_dim,
+            in_dim,
+        } => {
+            ts.push((
+                format!("{prefix}.weight"),
+                "U8",
+                vec![*out_dim, *in_dim / 2],
+                weight.clone(),
+            ));
+            ts.push((
+                format!("{prefix}.weight_scale"),
+                "F8_E4M3",
+                vec![*out_dim, *in_dim / 16],
+                scale.clone(),
+            ));
+            ts.push((
+                format!("{prefix}.weight_scale_2"),
+                "F32",
+                vec![1],
+                gs2.to_le_bytes().to_vec(),
+            ));
+        }
     };
     let push_hc = |ts: &mut Vec<(String, &'static str, Vec<usize>, Vec<u8>)>,
                    prefix: &str,
@@ -3178,6 +3204,32 @@ fn host_mmap_embed_matches_gpu_embed_bit_exact() {
                 "U8",
                 vec![out_dim.div_ceil(32), in_dim.div_ceil(32)],
                 scale.clone(),
+            ));
+        }
+        Dsv41LinearWeight::Nvfp4 {
+            weight,
+            scale,
+            gs2,
+            out_dim,
+            in_dim,
+        } => {
+            ts.push((
+                format!("{prefix}.weight"),
+                "U8",
+                vec![*out_dim, *in_dim / 2],
+                weight.clone(),
+            ));
+            ts.push((
+                format!("{prefix}.weight_scale"),
+                "F8_E4M3",
+                vec![*out_dim, *in_dim / 16],
+                scale.clone(),
+            ));
+            ts.push((
+                format!("{prefix}.weight_scale_2"),
+                "F32",
+                vec![1],
+                gs2.to_le_bytes().to_vec(),
             ));
         }
     };
@@ -5373,7 +5425,8 @@ fn build_pipespec_synthetic_weights(
                 match mh.head {
                     crate::dsv41::Dsv41LinearWeight::Fp32 { ref mut data, .. } => data.fill(0.0),
                     crate::dsv41::Dsv41LinearWeight::Bf16 { ref mut data, .. } => data.fill(0),
-                    crate::dsv41::Dsv41LinearWeight::Fp8B32Ue8m0 { .. } => {}
+                    crate::dsv41::Dsv41LinearWeight::Fp8B32Ue8m0 { .. }
+                    | crate::dsv41::Dsv41LinearWeight::Nvfp4 { .. } => {}
                 }
             }
         }

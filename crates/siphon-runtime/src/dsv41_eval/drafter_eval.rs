@@ -134,6 +134,7 @@ fn linear_weight_bytes(lin: &Dsv41LinearWeight) -> u64 {
         Dsv41LinearWeight::Bf16 { data, .. } => (data.len() as u64) * 2,
         Dsv41LinearWeight::Fp32 { data, .. } => (data.len() as u64) * 4,
         Dsv41LinearWeight::Fp8B32Ue8m0 { weight, scale, .. } => (weight.len() + scale.len()) as u64,
+        Dsv41LinearWeight::Nvfp4 { weight, scale, .. } => (weight.len() + scale.len() + 4) as u64,
     }
 }
 

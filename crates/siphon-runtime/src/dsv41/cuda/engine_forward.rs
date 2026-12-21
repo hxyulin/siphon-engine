@@ -1167,25 +1167,18 @@ impl Dsv41CudaEngine {
         )?;
         nodes += 4;
 
-        kernels.launch_mhc_pre(
+        nodes += kernels.launch_mhc_pre_rmsnorm(
             stream,
             h_gpu.device_ptr(stream).0,
             pre_mix_gpu.device_ptr(stream).0,
+            attn_norm.device_ptr(stream).0,
             scratch.pre_collapsed_gpu.device_ptr(stream).0,
+            scratch.x_in_gpu.device_ptr(stream).0,
             seq_len,
             hc,
             d,
-        )?;
-        kernels.launch_rmsnorm(
-            stream,
-            scratch.pre_collapsed_gpu.device_ptr(stream).0,
-            attn_norm.device_ptr(stream).0,
-            scratch.x_in_gpu.device_ptr(stream).0,
             cfg.rms_norm_eps,
-            d,
-            seq_len,
         )?;
-        nodes += 2;
 
         // Query: wq_a -> q_norm -> wq_b -> RoPE.
         kernels.launch_linear(
@@ -1688,25 +1681,19 @@ impl Dsv41CudaEngine {
             cfg.hc_eps,
             cfg.rms_norm_eps,
         )?;
-        kernels.launch_mhc_pre(
+        let pre_norm_nodes = kernels.launch_mhc_pre_rmsnorm(
             stream,
             h_alt.device_ptr(stream).0,
             scratch.scratch_pre.device_ptr(stream).0,
+            lw.ffn_norm.device_ptr(stream).0,
             scratch.pre_collapsed_gpu.device_ptr(stream).0,
+            scratch.x_in_gpu.device_ptr(stream).0,
             seq_len,
             hc,
             d,
-        )?;
-        kernels.launch_rmsnorm(
-            stream,
-            scratch.pre_collapsed_gpu.device_ptr(stream).0,
-            lw.ffn_norm.device_ptr(stream).0,
-            scratch.x_in_gpu.device_ptr(stream).0,
             cfg.rms_norm_eps,
-            d,
-            seq_len,
         )?;
-        nodes += 6;
+        nodes += 4 + pre_norm_nodes;
 
         let (_, topk_exp) = cfg.moe_counts_for_layer(lw.layer_id);
         kernels.run_moe_gpu(
@@ -1778,23 +1765,17 @@ impl Dsv41CudaEngine {
         let n_logit_rows = if want_all_rows { seq_len } else { 1 };
         let mut nodes = 0usize;
 
-        kernels.launch_mhc_pre(
+        nodes += kernels.launch_mhc_pre_rmsnorm(
             stream,
             scratch.h_gpu.device_ptr(stream).0,
             scratch.pre_mix_gpu.device_ptr(stream).0,
+            norm_w.device_ptr(stream).0,
             scratch.pre_collapsed_gpu.device_ptr(stream).0,
+            scratch.x_in_gpu.device_ptr(stream).0,
             seq_len,
             hc,
             d,
-        )?;
-        kernels.launch_rmsnorm(
-            stream,
-            scratch.pre_collapsed_gpu.device_ptr(stream).0,
-            norm_w.device_ptr(stream).0,
-            scratch.x_in_gpu.device_ptr(stream).0,
             cfg.rms_norm_eps,
-            d,
-            seq_len,
         )?;
         let x_in_ptr = scratch.x_in_gpu.device_ptr(stream).0;
         let last_row_ptr = x_in_ptr + ((seq_len - 1) * d * size_of::<u16>()) as u64;
@@ -1804,7 +1785,7 @@ impl Dsv41CudaEngine {
             last_row_ptr,
             d * size_of::<u16>(),
         )?;
-        nodes += 3;
+        nodes += 1;
         if record_rollback {
             launch_memcpy_dtod_bytes(
                 stream,

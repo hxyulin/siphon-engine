@@ -921,23 +921,17 @@ impl Dsv41CudaDSpark {
                 cfg.hc_eps,
                 cfg.rms_norm_eps,
             )?;
-            kernels.launch_mhc_pre(
+            let _ = kernels.launch_mhc_pre_rmsnorm(
                 stream,
                 self.h_gpu.device_ptr(stream).0,
                 cur_pm.device_ptr(stream).0,
+                layer.attn_norm.device_ptr(stream).0,
                 self.pre_collapsed_gpu.device_ptr(stream).0,
+                self.x_in_gpu.device_ptr(stream).0,
                 bsz,
                 hc,
                 d,
-            )?;
-            kernels.launch_rmsnorm(
-                stream,
-                self.pre_collapsed_gpu.device_ptr(stream).0,
-                layer.attn_norm.device_ptr(stream).0,
-                self.x_in_gpu.device_ptr(stream).0,
                 cfg.rms_norm_eps,
-                d,
-                bsz,
             )?;
             kernels.launch_linear(
                 stream,
@@ -1087,23 +1081,17 @@ impl Dsv41CudaDSpark {
                 cfg.hc_eps,
                 cfg.rms_norm_eps,
             )?;
-            kernels.launch_mhc_pre(
+            let _ = kernels.launch_mhc_pre_rmsnorm(
                 stream,
                 self.h_alt_gpu.device_ptr(stream).0,
                 self.attn_pre_gpu.device_ptr(stream).0,
+                layer.ffn_norm.device_ptr(stream).0,
                 self.pre_collapsed_gpu.device_ptr(stream).0,
+                self.x_in_gpu.device_ptr(stream).0,
                 bsz,
                 hc,
                 d,
-            )?;
-            kernels.launch_rmsnorm(
-                stream,
-                self.pre_collapsed_gpu.device_ptr(stream).0,
-                layer.ffn_norm.device_ptr(stream).0,
-                self.x_in_gpu.device_ptr(stream).0,
                 cfg.rms_norm_eps,
-                d,
-                bsz,
             )?;
             let (_, topk_exp) = cfg.moe_counts_for_layer(cfg.num_hidden_layers + m);
             kernels.run_moe_gpu(
@@ -1152,23 +1140,17 @@ impl Dsv41CudaDSpark {
         } else {
             &self.ffn_pre_gpu
         };
-        kernels.launch_mhc_pre(
+        let _ = kernels.launch_mhc_pre_rmsnorm(
             stream,
             self.h_gpu.device_ptr(stream).0,
             final_pm.device_ptr(stream).0,
+            self.final_norm.device_ptr(stream).0,
             self.x_slots_gpu.device_ptr(stream).0,
+            self.x_normed_gpu.device_ptr(stream).0,
             bsz,
             hc,
             d,
-        )?;
-        kernels.launch_rmsnorm(
-            stream,
-            self.x_slots_gpu.device_ptr(stream).0,
-            self.final_norm.device_ptr(stream).0,
-            self.x_normed_gpu.device_ptr(stream).0,
             cfg.rms_norm_eps,
-            d,
-            bsz,
         )?;
         kernels.launch_head_to_f32(
             stream,

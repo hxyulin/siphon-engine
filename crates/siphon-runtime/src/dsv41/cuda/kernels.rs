@@ -66,6 +66,9 @@ pub struct Dsv41CudaKernels {
     pub gemm_bf16: CudaFunction,
     pub gemm_bf16_small_n: CudaFunction,
     pub gemm_fp8_b32_ue8m0_bf16: CudaFunction,
+    pub gemv_nvfp4_bf16: Option<CudaFunction>,
+    pub gemm_nvfp4_bf16: Option<CudaFunction>,
+    pub gemm_nvfp4_prefill_bf16: Option<CudaFunction>,
     pub gemv_int8_rowwise_f32: CudaFunction,
     pub add_inplace_bf16: CudaFunction,
     pub swiglu_bf16: CudaFunction,
@@ -74,6 +77,7 @@ pub struct Dsv41CudaKernels {
     pub quant_pack_nvfp4_b16_bf16: CudaFunction,
     pub mhc_sinkhorn_f32: CudaFunction,
     pub mhc_pre_bf16: CudaFunction,
+    pub mhc_pre_rmsnorm_bf16: Option<CudaFunction>,
     pub mhc_post_bf16: CudaFunction,
     pub gated_stream_inject_bf16: CudaFunction,
     pub rope_interleaved_partial_bf16: CudaFunction,
@@ -268,6 +272,9 @@ impl Dsv41CudaKernels {
             gemm_bf16: req("laminar_gemm_bf16")?,
             gemm_bf16_small_n: req("laminar_gemm_bf16_small_n")?,
             gemm_fp8_b32_ue8m0_bf16: req("laminar_gemm_fp8_b32_ue8m0_bf16")?,
+            gemv_nvfp4_bf16: opt("laminar_gemv_nvfp4_bf16")?,
+            gemm_nvfp4_bf16: opt("laminar_gemm_nvfp4_bf16")?,
+            gemm_nvfp4_prefill_bf16: opt("laminar_gemm_nvfp4_prefill_bf16")?,
             gemv_int8_rowwise_f32: req("laminar_gemv_int8_rowwise_f32")?,
             add_inplace_bf16: req("laminar_add_inplace_bf16")?,
             swiglu_bf16: req("laminar_swiglu_bf16")?,
@@ -276,6 +283,7 @@ impl Dsv41CudaKernels {
             quant_pack_nvfp4_b16_bf16: req("laminar_quant_pack_nvfp4_b16_bf16")?,
             mhc_sinkhorn_f32: req("laminar_mhc_sinkhorn_f32")?,
             mhc_pre_bf16: req("laminar_mhc_pre_bf16")?,
+            mhc_pre_rmsnorm_bf16: opt("laminar_mhc_pre_rmsnorm_bf16")?,
             mhc_post_bf16: req("laminar_mhc_post_bf16")?,
             gated_stream_inject_bf16: req("laminar_gated_stream_inject_bf16")?,
             rope_interleaved_partial_bf16: req("laminar_rope_interleaved_partial_bf16")?,
@@ -408,6 +416,10 @@ impl Dsv41CudaKernels {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "dispatches BF16, FP8-B32, and NVFP4 linear projections across M=1, small-M, and prefill tiles"
+    )]
     pub(super) fn launch_linear(
         &self,
         stream: &CudaStream,
@@ -485,6 +497,83 @@ impl Dsv41CudaKernels {
                             (128, 1, 1),
                         ),
                     )
+                }
+            }
+            GpuLinearWeight::Nvfp4 {
+                weight,
+                scale,
+                gs2,
+                out_dim,
+                in_dim,
+            } => {
+                let mut a = KernelArgs::default();
+                if m == 1 {
+                    let func = self
+                        .gemv_nvfp4_bf16
+                        .as_ref()
+                        .context("missing laminar_gemv_nvfp4_bf16 for dense NVFP4 weight")?;
+                    a.arg(x_ptr)
+                        .arg(weight.device_ptr(stream).0)
+                        .arg(scale.device_ptr(stream).0)
+                        .arg(y_ptr)
+                        .arg(*gs2)
+                        .arg(*out_dim as u32)
+                        .arg(*in_dim as u32);
+                    // SAFETY: exact ABI match for `laminar_gemv_nvfp4_bf16`.
+                    unsafe {
+                        a.launch(
+                            stream,
+                            func,
+                            lcfg(((*out_dim as u32).div_ceil(8), 1, 1), (128, 1, 1)),
+                        )
+                    }
+                } else if m >= 32 {
+                    let func = self.gemm_nvfp4_prefill_bf16.as_ref().context(
+                        "missing laminar_gemm_nvfp4_prefill_bf16 for dense NVFP4 weight",
+                    )?;
+                    a.arg(x_ptr)
+                        .arg(weight.device_ptr(stream).0)
+                        .arg(scale.device_ptr(stream).0)
+                        .arg(y_ptr)
+                        .arg(*gs2)
+                        .arg(m as u32)
+                        .arg(*out_dim as u32)
+                        .arg(*in_dim as u32);
+                    // SAFETY: exact ABI match for `laminar_gemm_nvfp4_prefill_bf16`.
+                    unsafe {
+                        a.launch(
+                            stream,
+                            func,
+                            lcfg(
+                                ((*out_dim as u32).div_ceil(64), (m as u32).div_ceil(64), 1),
+                                (128, 1, 1),
+                            ),
+                        )
+                    }
+                } else {
+                    let func = self
+                        .gemm_nvfp4_bf16
+                        .as_ref()
+                        .context("missing laminar_gemm_nvfp4_bf16 for dense NVFP4 weight")?;
+                    a.arg(x_ptr)
+                        .arg(weight.device_ptr(stream).0)
+                        .arg(scale.device_ptr(stream).0)
+                        .arg(y_ptr)
+                        .arg(*gs2)
+                        .arg(m as u32)
+                        .arg(*out_dim as u32)
+                        .arg(*in_dim as u32);
+                    // SAFETY: exact ABI match for `laminar_gemm_nvfp4_bf16`.
+                    unsafe {
+                        a.launch(
+                            stream,
+                            func,
+                            lcfg(
+                                ((*out_dim as u32).div_ceil(16), (m as u32).div_ceil(16), 1),
+                                (128, 1, 1),
+                            ),
+                        )
+                    }
                 }
             }
         }
@@ -828,6 +917,60 @@ impl Dsv41CudaKernels {
                     (256, 1, 1),
                 ),
             )
+        }
+    }
+
+    /// Fused dynamic mHC stream pre-contraction + RMSNorm (`laminar_mhc_pre_rmsnorm_bf16`),
+    /// returning the number of CUDA kernel launches enqueued (`1` when fused, `2` on fallback).
+    #[expect(clippy::too_many_arguments, reason = "kernel ABI parameters")]
+    pub(super) fn launch_mhc_pre_rmsnorm(
+        &self,
+        stream: &CudaStream,
+        x_ptr: u64,
+        pre_ptr: u64,
+        norm_w_ptr: u64,
+        scratch_collapsed_ptr: u64,
+        y_ptr: u64,
+        n_tokens: usize,
+        num_streams: usize,
+        dim: usize,
+        eps: f32,
+    ) -> Result<usize> {
+        if let Some(func) = self.mhc_pre_rmsnorm_bf16.as_ref() {
+            let mut a = KernelArgs::default();
+            a.arg(x_ptr)
+                .arg(pre_ptr)
+                .arg(norm_w_ptr)
+                .arg(y_ptr)
+                .arg(n_tokens as u32)
+                .arg(num_streams as u32)
+                .arg(dim as u32)
+                .arg(eps);
+            // SAFETY: exact ABI match for `laminar_mhc_pre_rmsnorm_bf16`.
+            unsafe {
+                a.launch(stream, func, lcfg((n_tokens as u32, 1, 1), (256, 1, 1)))?;
+            }
+            Ok(1)
+        } else {
+            self.launch_mhc_pre(
+                stream,
+                x_ptr,
+                pre_ptr,
+                scratch_collapsed_ptr,
+                n_tokens,
+                num_streams,
+                dim,
+            )?;
+            self.launch_rmsnorm(
+                stream,
+                scratch_collapsed_ptr,
+                norm_w_ptr,
+                y_ptr,
+                eps,
+                dim,
+                n_tokens,
+            )?;
+            Ok(2)
         }
     }
 

@@ -1381,9 +1381,103 @@ pub fn pack_dsv41_checkpoint(
         };
         let mut pool = ShardReaderPool::new();
 
-        // 2a. Copy all dense FP8-32x32-UE8M0, BF16 norms, mHC, gate, shared_experts, compressor/indexer untouched.
+        // 2a. Copy all dense BF16 norms, mHC, gate, compressor/indexer untouched, and optionally
+        //     pack eligible dense projections (`wq_b`, `wo_a`, `wo_b`, `shared_experts.{w1,w2,w3}`)
+        //     to native ModelOpt NVFP4 (`4.50 bpw`) when `opts.recipe.quantizes_dense_nvfp4()`.
         if let Some(non_exp) = layer_non_expert.get(&l) {
+            let quant_dense_nvfp4 = opts.recipe.quantizes_dense_nvfp4();
+            let mut skipped_scales: std::collections::BTreeSet<String> =
+                std::collections::BTreeSet::new();
+            let is_dense_nvfp4_target = |weight_key: &str| -> bool {
+                weight_key.ends_with(".attn.wq_b.weight")
+                    || weight_key.ends_with(".attn.wo_a.weight")
+                    || weight_key.ends_with(".attn.wo_b.weight")
+                    || weight_key.ends_with(".ffn.shared_experts.w1.weight")
+                    || weight_key.ends_with(".ffn.shared_experts.w2.weight")
+                    || weight_key.ends_with(".ffn.shared_experts.w3.weight")
+            };
+            if quant_dense_nvfp4 {
+                for name in non_exp {
+                    if !is_dense_nvfp4_target(name) {
+                        continue;
+                    }
+                    let prefix = name.trim_end_matches(".weight");
+                    let scale_key = format!("{prefix}.scale");
+                    let w_loc = &src_index.tensors[name];
+                    if w_loc.shape.len() != 2 || !w_loc.shape[1].is_multiple_of(16) {
+                        continue;
+                    }
+                    let out_dim = w_loc.shape[0];
+                    let in_dim = w_loc.shape[1];
+                    let w_bytes = pool.read_tensor_bytes(w_loc)?;
+                    let lin = match w_loc.dtype.as_str() {
+                        "F8_E4M3" | "U8" if src_index.tensors.contains_key(&scale_key) => {
+                            let s_bytes = pool.read_tensor_bytes(&src_index.tensors[&scale_key])?;
+                            skipped_scales.insert(scale_key);
+                            crate::dsv41::Dsv41LinearWeight::Fp8B32Ue8m0 {
+                                weight: w_bytes,
+                                scale: s_bytes,
+                                out_dim,
+                                in_dim,
+                            }
+                        }
+                        "BF16" => crate::dsv41::Dsv41LinearWeight::Bf16 {
+                            data: w_bytes
+                                .as_chunks::<2>()
+                                .0
+                                .iter()
+                                .map(|c| u16::from_le_bytes(*c))
+                                .collect(),
+                            out_dim,
+                            in_dim,
+                        },
+                        "F32" => crate::dsv41::Dsv41LinearWeight::Fp32 {
+                            data: w_bytes
+                                .as_chunks::<4>()
+                                .0
+                                .iter()
+                                .map(|c| f32::from_le_bytes(*c))
+                                .collect(),
+                            out_dim,
+                            in_dim,
+                        },
+                        _ => continue,
+                    };
+                    let packed = crate::dsv41_eval::quantize_linear_to_nvfp4(&lin)?;
+                    if let crate::dsv41::Dsv41LinearWeight::Nvfp4 {
+                        weight,
+                        scale,
+                        gs2,
+                        out_dim,
+                        in_dim,
+                    } = packed
+                    {
+                        writer.push(
+                            format!("{prefix}.weight"),
+                            "U8".to_owned(),
+                            vec![out_dim, in_dim / 2],
+                            weight,
+                        );
+                        writer.push(
+                            format!("{prefix}.weight_scale"),
+                            "F8_E4M3".to_owned(),
+                            vec![out_dim, in_dim / 16],
+                            scale,
+                        );
+                        writer.push(
+                            format!("{prefix}.weight_scale_2"),
+                            "F32".to_owned(),
+                            vec![1],
+                            gs2.to_le_bytes().to_vec(),
+                        );
+                        skipped_scales.insert(name.clone());
+                    }
+                }
+            }
             for name in non_exp {
+                if skipped_scales.contains(name) {
+                    continue;
+                }
                 let loc = &src_index.tensors[name];
                 let data = pool.read_tensor_bytes(loc)?;
                 writer.push(name.clone(), loc.dtype.clone(), loc.shape.clone(), data);

@@ -34,6 +34,13 @@ pub(super) enum GpuLinearWeight {
         in_dim: usize,
         s_stride: usize,
     },
+    Nvfp4 {
+        weight: CudaSlice<u8>,
+        scale: CudaSlice<u8>,
+        gs2: f32,
+        out_dim: usize,
+        in_dim: usize,
+    },
 }
 
 impl GpuLinearWeight {
@@ -71,6 +78,19 @@ impl GpuLinearWeight {
                 out_dim: *out_dim,
                 in_dim: *in_dim,
                 s_stride: in_dim.div_ceil(32),
+            }),
+            Dsv41LinearWeight::Nvfp4 {
+                weight,
+                scale,
+                gs2,
+                out_dim,
+                in_dim,
+            } => Ok(Self::Nvfp4 {
+                weight: stream.clone_htod(weight)?,
+                scale: stream.clone_htod(scale)?,
+                gs2: *gs2,
+                out_dim: *out_dim,
+                in_dim: *in_dim,
             }),
         }
     }
@@ -135,19 +155,38 @@ impl GpuLinearWeight {
                     })
                 }
             }
+            Dsv41LinearWeight::Nvfp4 {
+                weight, scale, gs2, ..
+            } => {
+                let w_stride = in_dim / 2;
+                let s_stride = in_dim / 16;
+                let w_slice = &weight[row_start * w_stride..(row_start + row_len) * w_stride];
+                let s_slice = &scale[row_start * s_stride..(row_start + row_len) * s_stride];
+                Ok(Self::Nvfp4 {
+                    weight: stream.clone_htod(w_slice)?,
+                    scale: stream.clone_htod(s_slice)?,
+                    gs2: *gs2,
+                    out_dim: row_len,
+                    in_dim,
+                })
+            }
         }
     }
 
     pub(super) const fn out_dim(&self) -> usize {
         match self {
-            Self::Bf16 { out_dim, .. } | Self::Fp8B32Ue8m0 { out_dim, .. } => *out_dim,
+            Self::Bf16 { out_dim, .. }
+            | Self::Fp8B32Ue8m0 { out_dim, .. }
+            | Self::Nvfp4 { out_dim, .. } => *out_dim,
         }
     }
 
     pub(super) fn gpu_bytes(&self) -> u64 {
         match self {
             Self::Bf16 { data, .. } => (data.len() * size_of::<u16>()) as u64,
-            Self::Fp8B32Ue8m0 { weight, scale, .. } => (weight.len() + scale.len()) as u64,
+            Self::Fp8B32Ue8m0 { weight, scale, .. } | Self::Nvfp4 { weight, scale, .. } => {
+                (weight.len() + scale.len()) as u64
+            }
         }
     }
 }
@@ -181,6 +220,30 @@ fn linear_to_bf16_bytes(w: &Dsv41LinearWeight) -> Vec<u8> {
                 for c in 0..*in_dim {
                     let sc = crate::nvfp4_host::ue8m0_to_f32(scale[s_row + c / 32]);
                     let v = crate::nvfp4_host::fp8_e4m3_to_f32(weight[r * *in_dim + c]) * sc;
+                    out.extend_from_slice(&bf16::from_f32(v).to_bits().to_le_bytes());
+                }
+            }
+            out
+        }
+        Dsv41LinearWeight::Nvfp4 {
+            weight,
+            scale,
+            gs2,
+            out_dim,
+            in_dim,
+        } => {
+            let w_stride = in_dim / 2;
+            let s_stride = in_dim / 16;
+            let mut row_f32 = vec![0.0_f32; *in_dim];
+            let mut out = Vec::with_capacity(out_dim * in_dim * 2);
+            for r in 0..*out_dim {
+                crate::absvq::dequant_nvfp4_row(
+                    &weight[r * w_stride..(r + 1) * w_stride],
+                    &scale[r * s_stride..(r + 1) * s_stride],
+                    *gs2,
+                    &mut row_f32,
+                );
+                for &v in &row_f32 {
                     out.extend_from_slice(&bf16::from_f32(v).to_bits().to_le_bytes());
                 }
             }
@@ -250,6 +313,30 @@ fn linear_to_bf16_vec(w: &Dsv41LinearWeight) -> Vec<u16> {
                     let sc = crate::nvfp4_host::ue8m0_to_f32(scale[s_row + c / 32]);
                     let v = crate::nvfp4_host::fp8_e4m3_to_f32(weight[r * *in_dim + c]) * sc;
                     bf16_rows[r * *in_dim + c] = bf16::from_f32(v).to_bits();
+                }
+            }
+            bf16_rows
+        }
+        Dsv41LinearWeight::Nvfp4 {
+            weight,
+            scale,
+            gs2,
+            out_dim,
+            in_dim,
+        } => {
+            let w_stride = in_dim / 2;
+            let s_stride = in_dim / 16;
+            let mut row_f32 = vec![0.0_f32; *in_dim];
+            let mut bf16_rows = Vec::with_capacity(out_dim * in_dim);
+            for r in 0..*out_dim {
+                crate::absvq::dequant_nvfp4_row(
+                    &weight[r * w_stride..(r + 1) * w_stride],
+                    &scale[r * s_stride..(r + 1) * s_stride],
+                    *gs2,
+                    &mut row_f32,
+                );
+                for &v in &row_f32 {
+                    bf16_rows.push(bf16::from_f32(v).to_bits());
                 }
             }
             bf16_rows
@@ -616,6 +703,7 @@ pub(super) fn upload_bf16_table(
             }
             Ok(stream.clone_htod(&bf16_rows)?)
         }
+        Dsv41LinearWeight::Nvfp4 { .. } => Ok(stream.clone_htod(&linear_to_bf16_vec(w))?),
     }
 }
 

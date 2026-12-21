@@ -1196,3 +1196,59 @@ fn multi_recipe_streaming_with_ldlq_reduces_kl_on_synthetic_4layer() {
     assert_eq!(manifest.layers[&0].w3, MoeMatrixFormat::AbsVq8d256);
     assert_eq!(manifest.layers[&0].w2, MoeMatrixFormat::AbsVq4d256);
 }
+
+#[test]
+fn packed_dense_nvfp4_matches_simulated_nvfp4_bit_for_bit_and_roundtrips() {
+    use crate::dsv41::Dsv41LinearWeight;
+    use crate::dsv41_eval::{quantize_linear_to_nvfp4, simulate_linear_nvfp4};
+    use crate::dsv41_pack::{Dsv41PackOptions, Dsv41PackRecipe, pack_dsv41_checkpoint};
+
+    let (out_dim, in_dim) = (32usize, 64usize);
+    let mut data = vec![0.0_f32; out_dim * in_dim];
+    for (i, v) in data.iter_mut().enumerate() {
+        *v = (((i as f32) * 0.137).sin() * 1.75) + (((i as f32) * 0.031).cos() * 0.45);
+    }
+    let src = Dsv41LinearWeight::Fp32 {
+        data,
+        out_dim,
+        in_dim,
+    };
+    let sim = simulate_linear_nvfp4(&src);
+    let packed = quantize_linear_to_nvfp4(&src).expect("pack nvfp4");
+    assert!(matches!(packed, Dsv41LinearWeight::Nvfp4 { .. }));
+
+    let x: Vec<f32> = (0..in_dim)
+        .map(|i| ((i as f32) * 0.23).cos() * 0.8)
+        .collect();
+    let y_sim = sim.matvec_vec(&x);
+    let y_packed = packed.matvec_vec(&x);
+    for (a, b) in y_sim.iter().zip(&y_packed) {
+        assert!(
+            (a - b).abs() < 1e-5,
+            "packed NVFP4 matvec ({b}) diverged from simulated NVFP4 ({a})"
+        );
+    }
+
+    // End-to-end `Spark2xDenseNvfp4` pack + reload verifies dense projections are stored & loaded as `Nvfp4`.
+    let mut cfg = synthetic_4layer_256_config();
+    cfg.engram_layer_ids.clear();
+    let model = Dsv41ModelWeights::new_synthetic(&cfg, 707);
+    let src_dir = tempfile::tempdir().unwrap();
+    write_synthetic_4layer_nvfp4_dir(&model, src_dir.path());
+    let dst_dir = tempfile::tempdir().unwrap();
+    let opts = Dsv41PackOptions::full(Dsv41PackRecipe::Spark2xDenseNvfp4);
+    let _sum = pack_dsv41_checkpoint(src_dir.path(), dst_dir.path(), &opts).unwrap();
+    let mut reader = crate::dsv41::weights::SafetensorsShardIndex::open(dst_dir.path()).unwrap();
+    let wq_b = reader.load_linear("layers.0.attn.wq_b").unwrap();
+    let sh_w1 = reader
+        .load_linear("layers.0.ffn.shared_experts.w1")
+        .unwrap();
+    assert!(
+        matches!(wq_b, Dsv41LinearWeight::Nvfp4 { .. }),
+        "expected layers.0.attn.wq_b to be packed natively as Nvfp4"
+    );
+    assert!(
+        matches!(sh_w1, Dsv41LinearWeight::Nvfp4 { .. }),
+        "expected layers.0.ffn.shared_experts.w1 to be packed natively as Nvfp4"
+    );
+}

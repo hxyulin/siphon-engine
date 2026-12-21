@@ -74,6 +74,10 @@ pub(crate) struct Dsv41CudaStreamDenseLayer {
 }
 
 impl Dsv41CudaStreamDenseLayer {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "uploads all dense layer projections (optionally packing to native NVFP4), norms, mHC, and Engram weights"
+    )]
     pub(super) fn upload(
         stream: &Arc<CudaStream>,
         cfg: &Dsv41Config,
@@ -105,16 +109,26 @@ impl Dsv41CudaStreamDenseLayer {
 
         let upload_maybe_nvfp4 = |lin: &Dsv41LinearWeight| -> Result<GpuLinearWeight> {
             if dense_nvfp4 {
-                let sim = crate::dsv41_eval::simulate_linear_nvfp4(lin);
-                GpuLinearWeight::upload(stream, &sim)
+                if lin.in_dim().is_multiple_of(16) {
+                    let packed = crate::dsv41_eval::quantize_linear_to_nvfp4(lin)?;
+                    GpuLinearWeight::upload(stream, &packed)
+                } else {
+                    let sim = crate::dsv41_eval::simulate_linear_nvfp4(lin);
+                    GpuLinearWeight::upload(stream, &sim)
+                }
             } else {
                 GpuLinearWeight::upload(stream, lin)
             }
         };
 
         let wo_a_groups = if dense_nvfp4 {
-            let sim_wo_a = crate::dsv41_eval::simulate_linear_nvfp4(&lw.attn.wo_a);
-            upload_wo_a_groups(stream, &sim_wo_a, cfg.o_groups, cfg.o_lora_rank)?
+            if lw.attn.wo_a.in_dim().is_multiple_of(16) {
+                let packed_wo_a = crate::dsv41_eval::quantize_linear_to_nvfp4(&lw.attn.wo_a)?;
+                upload_wo_a_groups(stream, &packed_wo_a, cfg.o_groups, cfg.o_lora_rank)?
+            } else {
+                let sim_wo_a = crate::dsv41_eval::simulate_linear_nvfp4(&lw.attn.wo_a);
+                upload_wo_a_groups(stream, &sim_wo_a, cfg.o_groups, cfg.o_lora_rank)?
+            }
         } else {
             upload_wo_a_groups(stream, &lw.attn.wo_a, cfg.o_groups, cfg.o_lora_rank)?
         };
@@ -623,23 +637,17 @@ impl Dsv41CudaStreamEval {
             cfg.hc_eps,
             cfg.rms_norm_eps,
         )?;
-        kernels.launch_mhc_pre(
+        let _ = kernels.launch_mhc_pre_rmsnorm(
             stream,
             self.scratch.scratch_h_alt.device_ptr(stream).0,
             self.scratch.scratch_pre.device_ptr(stream).0,
+            dense.ffn_norm.device_ptr(stream).0,
             self.scratch.pre_collapsed_gpu.device_ptr(stream).0,
+            self.scratch.x_in_gpu.device_ptr(stream).0,
             seq_len,
             hc,
             d,
-        )?;
-        kernels.launch_rmsnorm(
-            stream,
-            self.scratch.pre_collapsed_gpu.device_ptr(stream).0,
-            dense.ffn_norm.device_ptr(stream).0,
-            self.scratch.x_in_gpu.device_ptr(stream).0,
             cfg.rms_norm_eps,
-            d,
-            seq_len,
         )?;
 
         // 5. GPU router active-expert mask (`~3 KiB` DtoH) so on-the-fly quantization skips
@@ -706,6 +714,23 @@ impl Dsv41CudaStreamEval {
         std::mem::swap(&mut self.scratch.scratch_ffn_comb, &mut recipe.ffn_comb_gpu);
 
         Ok(active_mask)
+    }
+
+    /// Downloads `recipe.x_in_gpu[0..n_tok, 0..d]` (`BF16 -> f32`) for GPU-accelerated Hybrid LDLQ
+    /// calibration (~0.2 ms DtoH instead of a slow CPU forward).
+    pub(crate) fn download_recipe_x_in_f32(
+        &self,
+        recipe: &Dsv41CudaStreamRecipeState,
+        max_tokens: usize,
+    ) -> Result<(Vec<f32>, usize)> {
+        let n_tok = self.seq_len.min(max_tokens.max(1));
+        let d = self.engine.config.hidden_size;
+        let bf16_bits = self
+            .engine
+            .gpu
+            .stream()
+            .clone_dtoh(&recipe.x_in_gpu.slice(0..n_tok * d))?;
+        Ok((super::bf16_bits_slice_to_f32(&bf16_bits), n_tok))
     }
 
     /// Runs MoE + FFN residual `mhc_post` on GPU for `recipe` using shared dense + expert slabs.

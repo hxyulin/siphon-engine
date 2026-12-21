@@ -31,7 +31,8 @@ use crate::{
 // Generic Dense Linear & MoE Expert Weight Enums
 // ---------------------------------------------------------------------------
 
-/// Dense weight matrix supporting BF16, FP32, and block-32×32 FP8-E4M3 + UE8M0 scales.
+/// Dense weight matrix supporting BF16, FP32, block-32×32 FP8-E4M3 + UE8M0 scales, and
+/// ModelOpt block-16 NVFP4 (`E2M1` packed nibbles + `FP8-E4M3` scales + scalar `f32` `gs2`).
 #[derive(Debug, Clone)]
 pub enum Dsv41LinearWeight {
     Bf16 {
@@ -50,6 +51,13 @@ pub enum Dsv41LinearWeight {
         out_dim: usize,
         in_dim: usize,
     },
+    Nvfp4 {
+        weight: Vec<u8>,
+        scale: Vec<u8>,
+        gs2: f32,
+        out_dim: usize,
+        in_dim: usize,
+    },
 }
 
 impl Dsv41LinearWeight {
@@ -58,7 +66,8 @@ impl Dsv41LinearWeight {
         match self {
             Self::Bf16 { out_dim, .. }
             | Self::Fp32 { out_dim, .. }
-            | Self::Fp8B32Ue8m0 { out_dim, .. } => *out_dim,
+            | Self::Fp8B32Ue8m0 { out_dim, .. }
+            | Self::Nvfp4 { out_dim, .. } => *out_dim,
         }
     }
 
@@ -67,7 +76,8 @@ impl Dsv41LinearWeight {
         match self {
             Self::Bf16 { in_dim, .. }
             | Self::Fp32 { in_dim, .. }
-            | Self::Fp8B32Ue8m0 { in_dim, .. } => *in_dim,
+            | Self::Fp8B32Ue8m0 { in_dim, .. }
+            | Self::Nvfp4 { in_dim, .. } => *in_dim,
         }
     }
 
@@ -124,6 +134,30 @@ impl Dsv41LinearWeight {
                             blk = fp8_e4m3_to_f32(w_row[c]).mul_add(x[c], blk);
                         }
                         acc = blk.mul_add(sc, acc);
+                    }
+                    *dst = acc;
+                }
+            }
+            Self::Nvfp4 {
+                weight,
+                scale,
+                gs2,
+                out_dim,
+                in_dim,
+            } => {
+                let w_stride = in_dim / 2;
+                let s_stride = in_dim / 16;
+                let mut row_f32 = vec![0.0_f32; *in_dim];
+                for (r, dst) in out.iter_mut().enumerate().take(*out_dim) {
+                    dequant_nvfp4_row(
+                        &weight[r * w_stride..(r + 1) * w_stride],
+                        &scale[r * s_stride..(r + 1) * s_stride],
+                        *gs2,
+                        &mut row_f32,
+                    );
+                    let mut acc = 0.0_f32;
+                    for (&wv, &xv) in row_f32.iter().zip(x) {
+                        acc = wv.mul_add(xv, acc);
                     }
                     *dst = acc;
                 }
@@ -198,6 +232,30 @@ impl Dsv41LinearWeight {
                     }
                 }
             }
+            Self::Nvfp4 {
+                weight, scale, gs2, ..
+            } => {
+                let w_stride = group_in / 2;
+                let s_stride = group_in / 16;
+                let mut row_f32 = vec![0.0_f32; group_in];
+                for g in 0..n_groups {
+                    let og = &o[g * group_in..(g + 1) * group_in];
+                    for lr in 0..o_lora_rank {
+                        let r = g * o_lora_rank + lr;
+                        dequant_nvfp4_row(
+                            &weight[r * w_stride..(r + 1) * w_stride],
+                            &scale[r * s_stride..(r + 1) * s_stride],
+                            *gs2,
+                            &mut row_f32,
+                        );
+                        let mut acc = 0.0_f32;
+                        for (&wv, &ov) in row_f32.iter().zip(og) {
+                            acc = wv.mul_add(ov, acc);
+                        }
+                        out[r] = acc;
+                    }
+                }
+            }
         }
     }
 
@@ -227,6 +285,18 @@ impl Dsv41LinearWeight {
                     let sc = ue8m0_to_f32(scale[s_row + c / 32]);
                     *dst = fp8_e4m3_to_f32(w_row[c]) * sc;
                 }
+            }
+            Self::Nvfp4 {
+                weight, scale, gs2, ..
+            } => {
+                let w_stride = in_dim / 2;
+                let s_stride = in_dim / 16;
+                dequant_nvfp4_row(
+                    &weight[idx * w_stride..(idx + 1) * w_stride],
+                    &scale[idx * s_stride..(idx + 1) * s_stride],
+                    *gs2,
+                    out,
+                );
             }
         }
         Ok(())
@@ -1201,6 +1271,8 @@ impl SafetensorsShardIndex {
     pub(crate) fn load_linear(&mut self, prefix: &str) -> Result<Dsv41LinearWeight> {
         let w_name = format!("{prefix}.weight");
         let s_name = format!("{prefix}.scale");
+        let nv_scale_name = format!("{prefix}.weight_scale");
+        let nv_gs2_name = format!("{prefix}.weight_scale_2");
         let (w_loc, w_bytes) = self.read_bytes(&w_name)?;
         ensure!(
             w_loc.shape.len() == 2,
@@ -1210,6 +1282,23 @@ impl SafetensorsShardIndex {
         let out_dim = w_loc.shape[0];
         let in_dim = w_loc.shape[1];
         match w_loc.dtype.as_str() {
+            "U8" if self.contains(&nv_scale_name) && self.contains(&nv_gs2_name) => {
+                let (_, s_bytes) = self.read_bytes(&nv_scale_name)?;
+                let (_, gs2_bytes) = self.read_bytes(&nv_gs2_name)?;
+                ensure!(
+                    gs2_bytes.len() == 4,
+                    "expected 4-byte f32 `{nv_gs2_name}`, got {} bytes",
+                    gs2_bytes.len()
+                );
+                let gs2 = f32::from_le_bytes(gs2_bytes[..4].try_into().expect("4 bytes"));
+                Ok(Dsv41LinearWeight::Nvfp4 {
+                    weight: w_bytes,
+                    scale: s_bytes,
+                    gs2,
+                    out_dim,
+                    in_dim: in_dim * 2,
+                })
+            }
             "F8_E4M3" | "U8" if self.contains(&s_name) => {
                 let (_, s_bytes) = self.read_bytes(&s_name)?;
                 Ok(Dsv41LinearWeight::Fp8B32Ue8m0 {

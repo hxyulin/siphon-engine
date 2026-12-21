@@ -492,18 +492,12 @@ pub(super) fn eval_dsv41_multi_recipe_streaming_inner(
                 for _ in 0..effective_recipes.len() {
                     states.push(eval.new_recipe_state(&init_h)?);
                 }
-                let cal_runner = if any_ldlq {
-                    let cal_len = tokens.len().min(eval_cfg.ldlq.cal_tokens.max(1));
-                    Some(StreamingDsv41Runner::new(
-                        &cfg,
-                        &embed,
-                        &tokens[..cal_len],
-                        engram_token_map.as_ref(),
-                    )?)
+                let cal_state = if any_ldlq && !effective_recipes.iter().any(Option::is_none) {
+                    Some(eval.new_recipe_state(&init_h)?)
                 } else {
                     None
                 };
-                Some((eval, states, cal_runner))
+                Some((eval, states, cal_state))
             }
             Err(err) => {
                 if require_gpu {
@@ -577,7 +571,7 @@ pub(super) fn eval_dsv41_multi_recipe_streaming_inner(
 
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         let (quant_secs, fwd_secs) =
-            if let Some((ref mut cuda_eval, ref mut states, ref mut cal_runner)) = gpu_ctx {
+            if let Some((ref mut cuda_eval, ref mut states, ref mut cal_state)) = gpu_ctx {
                 run_multi_recipe_layer_gpu(
                     &cfg,
                     &lw,
@@ -586,7 +580,7 @@ pub(super) fn eval_dsv41_multi_recipe_streaming_inner(
                     states,
                     &auto_quant,
                     &eval_cfg.ldlq,
-                    cal_runner.as_mut(),
+                    cal_state.as_mut(),
                 )?
             } else {
                 let runners = cpu_runners.as_mut().expect("cpu runners initialized");
@@ -794,14 +788,8 @@ pub fn eval_dsv41_multi_recipe_weights_with_ldlq(
         for _ in 0..effective_recipes.len() {
             states.push(cuda_eval.new_recipe_state(&init_h)?);
         }
-        let mut cal_runner = if any_ldlq {
-            let cal_len = tokens.len().min(ldlq_cfg.cal_tokens.max(1));
-            Some(StreamingDsv41Runner::new(
-                cfg,
-                embed,
-                &tokens[..cal_len],
-                model.engram_token_map.as_ref(),
-            )?)
+        let mut cal_state = if any_ldlq && !effective_recipes.iter().any(Option::is_none) {
+            Some(cuda_eval.new_recipe_state(&init_h)?)
         } else {
             None
         };
@@ -814,7 +802,7 @@ pub fn eval_dsv41_multi_recipe_weights_with_ldlq(
                 &mut states,
                 &auto_quant,
                 ldlq_cfg,
-                cal_runner.as_mut(),
+                cal_state.as_mut(),
             )?;
         }
         cuda_eval.finish_logits(norm_w, head_w, &mut states)?

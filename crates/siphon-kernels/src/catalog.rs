@@ -486,6 +486,7 @@ pub fn canonical_bundle_spec_for_dsv41(
         weight_precisions: vec![
             CanonicalWeightPrecision::Bf16,
             CanonicalWeightPrecision::Fp8B32Ue8m0,
+            CanonicalWeightPrecision::Nvfp4W4A16,
         ],
         kv_precision: CanonicalKvPrecision::Bf16,
         attention_modes: vec![CanonicalAttentionKind::GqaSingleSlot],

@@ -67,7 +67,119 @@ pub(super) fn dequant_linear_to_f32(lin: &Dsv41LinearWeight) -> Vec<f32> {
             }
             out
         }
+        Dsv41LinearWeight::Nvfp4 {
+            weight, scale, gs2, ..
+        } => {
+            let w_stride = in_dim / 2;
+            let s_stride = in_dim / 16;
+            let mut out = vec![0.0_f32; out_dim * in_dim];
+            for r in 0..out_dim {
+                crate::absvq::dequant_nvfp4_row(
+                    &weight[r * w_stride..(r + 1) * w_stride],
+                    &scale[r * s_stride..(r + 1) * s_stride],
+                    *gs2,
+                    &mut out[r * in_dim..(r + 1) * in_dim],
+                );
+            }
+            out
+        }
     }
+}
+
+/// Quantizes any [`Dsv41LinearWeight`] with `in_dim % 16 == 0` into a packed ModelOpt
+/// [`Dsv41LinearWeight::Nvfp4`] (`weight: [out_dim, in_dim/2]` U8 nibbles,
+/// `scale: [out_dim, in_dim/16]` FP8-E4M3, scalar `gs2: f32`).
+pub fn quantize_linear_to_nvfp4(lin: &Dsv41LinearWeight) -> Result<Dsv41LinearWeight> {
+    let out_dim = lin.out_dim();
+    let in_dim = lin.in_dim();
+    anyhow::ensure!(
+        in_dim.is_multiple_of(16),
+        "NVFP4 dense linear requires in_dim ({in_dim}) to be a multiple of 16"
+    );
+    let vals = dequant_linear_to_f32(lin);
+    let mut tensor_amax = 0.0_f32;
+    for &v in &vals {
+        let a = v.abs();
+        if a.is_finite() && a > tensor_amax {
+            tensor_amax = a;
+        }
+    }
+    let w_stride = in_dim / 2;
+    let s_stride = in_dim / 16;
+    let mut weight = vec![0u8; out_dim * w_stride];
+    let mut scale = vec![0u8; out_dim * s_stride];
+    if tensor_amax <= 0.0 {
+        return Ok(Dsv41LinearWeight::Nvfp4 {
+            weight,
+            scale,
+            gs2: 1.0_f32,
+            out_dim,
+            in_dim,
+        });
+    }
+    let gs2 = (tensor_amax / (6.0_f32 * 448.0_f32)).max(1e-12_f32);
+    let inv_gs2 = 1.0_f32 / gs2;
+
+    let n_threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(out_dim.max(1));
+    let chunk_rows = out_dim.div_ceil(n_threads);
+
+    std::thread::scope(|scope| {
+        let mut w_rem = weight.as_mut_slice();
+        let mut s_rem = scale.as_mut_slice();
+        let mut r0 = 0usize;
+        while r0 < out_dim {
+            let take = chunk_rows.min(out_dim - r0);
+            let src_slice = &vals[r0 * in_dim..(r0 + take) * in_dim];
+            let (w_chunk, w_next) = w_rem.split_at_mut(take * w_stride);
+            let (s_chunk, s_next) = s_rem.split_at_mut(take * s_stride);
+            w_rem = w_next;
+            s_rem = s_next;
+            r0 += take;
+            scope.spawn(move || {
+                for r in 0..take {
+                    let row = &src_slice[r * in_dim..(r + 1) * in_dim];
+                    let w_row = &mut w_chunk[r * w_stride..(r + 1) * w_stride];
+                    let s_row = &mut s_chunk[r * s_stride..(r + 1) * s_stride];
+                    for (blk, s_dst) in s_row.iter_mut().enumerate().take(s_stride) {
+                        let c0 = blk * 16;
+                        let block = &row[c0..c0 + 16];
+                        let mut amax = 0.0_f32;
+                        for &v in block {
+                            amax = amax.max(v.abs());
+                        }
+                        if amax <= 0.0 {
+                            *s_dst = 0;
+                            continue;
+                        }
+                        let raw_s = (amax / 6.0_f32) * inv_gs2;
+                        let s_byte = f32_to_fp8_e4m3(raw_s);
+                        *s_dst = s_byte;
+                        let sc = fp8_e4m3_to_f32(s_byte) * gs2;
+                        if sc <= 0.0 {
+                            continue;
+                        }
+                        let inv_sc = 1.0_f32 / sc;
+                        let byte_base = blk * 8;
+                        for p in 0..8 {
+                            let lo = nearest_e2m1_code(block[p * 2] * inv_sc);
+                            let hi = nearest_e2m1_code(block[p * 2 + 1] * inv_sc);
+                            w_row[byte_base + p] = (lo & 0x0f) | ((hi & 0x0f) << 4);
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    Ok(Dsv41LinearWeight::Nvfp4 {
+        weight,
+        scale,
+        gs2,
+        out_dim,
+        in_dim,
+    })
 }
 
 /// Simulates exact ModelOpt **NVFP4 (`E2M1` + block-16 `FP8-E4M3` + per-tensor `f32` `gs2`)**

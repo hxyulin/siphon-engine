@@ -13,7 +13,6 @@ use super::{
         merge_active_mask, proj_from_idx, recipe_slab_triple,
     },
     quant_sim::quantize_expert_slab_on_the_fly,
-    runner::StreamingDsv41Runner,
 };
 use crate::{
     dsv41::{
@@ -93,14 +92,15 @@ pub(super) fn run_multi_recipe_layer_gpu(
     recipe_states: &mut [crate::dsv41::cuda::Dsv41CudaStreamRecipeState],
     auto_quant: &AutoAbsVqQuantizer,
     ldlq_cfg: &Dsv41LdlqConfig,
-    cal_runner: Option<&mut StreamingDsv41Runner>,
+    mut cal_state: Option<&mut crate::dsv41::cuda::Dsv41CudaStreamRecipeState>,
 ) -> Result<(f64, f64)> {
     let r_count = recipes.len();
     let dense_flags: Vec<bool> = recipes
         .iter()
         .map(|r| r.as_ref().is_some_and(Dsv41EvalQuantOverride::dense_nvfp4))
         .collect();
-    let need_dense_raw = dense_flags.iter().any(|&f| !f);
+    let raw_recipe_idx = recipes.iter().position(Option::is_none);
+    let need_dense_raw = dense_flags.iter().any(|&f| !f) || cal_state.is_some();
     let need_dense_nvfp4 = dense_flags.iter().any(|&f| f);
 
     let q_t0 = Instant::now();
@@ -126,6 +126,9 @@ pub(super) fn run_multi_recipe_layer_gpu(
             dense_raw.as_ref().expect("dense_raw uploaded")
         };
         active_masks.push(cuda_eval.run_layer_pre_moe(dense, &mut recipe_states[r])?);
+    }
+    if let Some(cs) = cal_state.as_mut() {
+        let _ = cuda_eval.run_layer_pre_moe(dense_raw.as_ref().expect("dense_raw uploaded"), cs)?;
     }
     let mut fwd_secs = fwd_t0.elapsed().as_secs_f64();
 
@@ -167,30 +170,53 @@ pub(super) fn run_multi_recipe_layer_gpu(
         }
     }
 
-    // Collect Hybrid LDLQ factors once per layer when any recipe in the sweep uses LDLQ.
-    let ldlq_factors = if let Some(cal) = cal_runner {
+    // Collect Hybrid LDLQ factors once per layer directly from GPU `x_in_gpu` (~0.2 ms DtoH,
+    // zero slow CPU forward pass!).
+    let ldlq_factors = if any_ldlq {
         let qt = Instant::now();
-        let cal_pre = cal.run_layer_pre_moe(cfg, lw, None)?;
-        let factors = if any_ldlq {
-            let w2_mask = (!w2_ldlq_active.is_empty()).then_some(w2_ldlq_active.as_slice());
-            Some(collect_layer_ldlq_factors(
-                cfg,
-                lw,
-                &cal_pre.x_in,
-                cal.seq_len,
-                ldlq_cfg.damp,
-                ldlq_cfg.min_expert_tokens,
-                w2_mask,
-            ))
+        let cal_src = if let Some(raw_idx) = raw_recipe_idx {
+            &recipe_states[raw_idx]
+        } else if let Some(cs) = cal_state.as_deref() {
+            cs
         } else {
-            None
+            &recipe_states[0]
         };
-        cal.run_layer_moe(cfg, &lw.ffn, lw.layer_id, cal_pre);
+        let (x_ffn, cal_seq_len) =
+            cuda_eval.download_recipe_x_in_f32(cal_src, ldlq_cfg.cal_tokens)?;
+        let w2_mask = (!w2_ldlq_active.is_empty()).then_some(w2_ldlq_active.as_slice());
+        let factors = collect_layer_ldlq_factors(
+            cfg,
+            lw,
+            &x_ffn,
+            cal_seq_len,
+            ldlq_cfg.damp,
+            ldlq_cfg.min_expert_tokens,
+            w2_mask,
+        );
         quant_secs += qt.elapsed().as_secs_f64();
-        factors
+        Some(factors)
     } else {
         None
     };
+
+    // Advance dedicated GPU calibration state (only used when no `raw` recipe is in the sweep).
+    if let Some(cs) = cal_state {
+        let qt = Instant::now();
+        let raw_w1 = cuda_eval.upload_expert_slab(&lw.ffn.experts_w1)?;
+        let raw_w3 = cuda_eval.upload_expert_slab(&lw.ffn.experts_w3)?;
+        let raw_w2 = cuda_eval.upload_expert_slab(&lw.ffn.experts_w2)?;
+        quant_secs += qt.elapsed().as_secs_f64();
+        let ft = Instant::now();
+        cuda_eval.run_layer_moe(
+            dense_raw.as_ref().expect("dense_raw uploaded"),
+            &raw_w1,
+            &raw_w2,
+            &raw_w3,
+            cs,
+        )?;
+        cuda_eval.synchronize()?;
+        fwd_secs += ft.elapsed().as_secs_f64();
+    }
 
     // 3. Execute each group, quantizing & uploading each unique slab ONCE and dropping as soon as
     //    its last consumer group completes.
