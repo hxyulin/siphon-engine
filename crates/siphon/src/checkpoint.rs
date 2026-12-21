@@ -7,16 +7,23 @@ use std::{
 };
 
 use anyhow::{Context as _, bail};
+#[cfg(not(target_arch = "wasm32"))]
 use memmap2::Mmap;
 use safetensors::{Dtype, SafeTensors};
 
-/// Every tensor in a directory of `.safetensors` files, memory-mapped.
+#[cfg(not(target_arch = "wasm32"))]
+type BackingStore = Mmap;
+#[cfg(target_arch = "wasm32")]
+type BackingStore = Vec<u8>;
+
+/// Every tensor in a directory of `.safetensors` files, memory-mapped on native targets
+/// (or backed by in-memory byte buffers on `wasm32`).
 ///
 /// All files in the directory are read, including ones the index omits,
 /// such as the draft model's `mtp.safetensors`.
 #[derive(Debug)]
 pub struct Checkpoint {
-    files: Vec<(PathBuf, Arc<Mmap>)>,
+    files: Vec<(PathBuf, Arc<BackingStore>)>,
     tensors: BTreeMap<String, TensorEntry>,
 }
 
@@ -26,7 +33,7 @@ pub struct Checkpoint {
 /// retains hot pages automatically and evicts cold pages back to storage under memory pressure.
 #[derive(Debug, Clone)]
 pub struct MmapSlice {
-    mmap: Arc<Mmap>,
+    mmap: Arc<BackingStore>,
     range: Range<usize>,
 }
 
@@ -110,11 +117,20 @@ impl Checkpoint {
         let mut files = Vec::with_capacity(paths.len());
         let mut tensors = BTreeMap::new();
         for (file_index, path) in paths.into_iter().enumerate() {
-            let file = File::open(&path).with_context(|| format!("opening {}", path.display()))?;
-            // SAFETY: checkpoint files are treated as read-only for the life of the process.
-            // Another process truncating one while it is mapped would be a bug outside our control.
-            let map = unsafe { Mmap::map(&file) }
-                .with_context(|| format!("mapping {}", path.display()))?;
+            #[cfg(not(target_arch = "wasm32"))]
+            let map: BackingStore = {
+                let file =
+                    File::open(&path).with_context(|| format!("opening {}", path.display()))?;
+                // SAFETY: checkpoint files are treated as read-only for the life of the process.
+                // Another process truncating one while it is mapped would be a bug outside our control.
+                unsafe { Mmap::map(&file) }
+                    .with_context(|| format!("mapping {}", path.display()))?
+            };
+            #[cfg(target_arch = "wasm32")]
+            let map: BackingStore = {
+                let _ = File::open(&path);
+                std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?
+            };
             let (header_len, metadata) = SafeTensors::read_metadata(&map)
                 .with_context(|| format!("reading header of {}", path.display()))?;
             let data_start = 8 + header_len;

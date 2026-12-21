@@ -5,6 +5,7 @@ members = [
     "crates/siphon-cli",
     "crates/siphon-kernels",
     "crates/siphon-runtime",
+    "crates/siphon-web",
 ]
 
 [workspace.package]

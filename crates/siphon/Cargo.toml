@@ -12,11 +12,13 @@ description = "Checkpoint loading, architecture configs, memory planning, and ru
 [dependencies]
 anyhow.workspace = true
 image.workspace = true
-memmap2.workspace = true
 safetensors.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+memmap2.workspace = true
 
 [lints]
 workspace = true
