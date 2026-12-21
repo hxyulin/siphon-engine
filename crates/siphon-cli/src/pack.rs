@@ -14,8 +14,9 @@ use siphon_runtime::{
         DEFAULT_OOD_EVAL_CORPUS, DSparkQuantEvalVariant, Dfly2QuantEvalVariant,
         Dsv41EvalQuantOverride, Dsv41MultiRecipeEvalConfig, Dsv41SensitivityProfile,
         Dsv41StreamingEvalConfig, eval_dfly2_quant_dirs, eval_dspark_quant_from_dir,
-        eval_dsv41_multi_recipe_streaming, eval_dsv41_streaming, format_multi_recipe_table,
-        profile_dsv41_expert_freq_gpu, profile_dsv41_layer_sensitivity, solve_dsv41_layer_knapsack,
+        eval_dsv41_multi_recipe_streaming, eval_dsv41_streaming,
+        expert_freq::{ExpertFreqOptions, profile_dsv41_expert_freq_gpu_with_options},
+        format_multi_recipe_table, profile_dsv41_layer_sensitivity, solve_dsv41_layer_knapsack,
     },
     dsv41_ldlq::{
         DEFAULT_LDLQ_CALIBRATION_CORPUS, DEFAULT_LDLQ_COMP_ALPHA, DEFAULT_LDLQ_COMP_DAMP,
@@ -306,7 +307,13 @@ pub(crate) fn eval_dsv41_command() -> Command {
                 .value_name("OUT_JSON")
                 .value_hint(ValueHint::FilePath)
                 .value_parser(value_parser!(PathBuf))
-                .help("Run 1-pass 40-layer raw GPU expert frequency & LRU cache-hit profiler and write JSON report to OUT_JSON"),
+                .help("Run 1-pass 40-layer raw GPU expert frequency & LRU cache-hit profiler (multi-chunk <=4096) and write JSON report to OUT_JSON"),
+        )
+        .arg(
+            Arg::new("prefetch_probe")
+                .long("prefetch-probe")
+                .action(ArgAction::SetTrue)
+                .help("Enable 3-rung lookahead prefetch probe (Rung 0 Direct, Rung 1 Dual Ridge, Rung 2 MLP) during --profile-expert-freq"),
         )
         .arg(
             Arg::new("profile_sensitivity")
@@ -600,6 +607,7 @@ pub(crate) fn run_eval_dsv41(mut matches: clap::ArgMatches) -> Result<()> {
         .unwrap_or(DEFAULT_LDLQ_COMP_DAMP);
     let cal_corpus_file = matches.remove_one::<PathBuf>("cal_corpus_file");
     let profile_expert_freq_out = matches.remove_one::<PathBuf>("profile_expert_freq");
+    let prefetch_probe_flag = matches.get_flag("prefetch_probe");
     let profile_sensitivity_out = matches.remove_one::<PathBuf>("profile_sensitivity");
     let solve_knapsack_in = matches.remove_one::<PathBuf>("solve_knapsack");
     let knapsack_budgets: Option<Vec<f64>> = matches
@@ -659,7 +667,12 @@ pub(crate) fn run_eval_dsv41(mut matches: clap::ArgMatches) -> Result<()> {
     }
 
     if let Some(out_json) = profile_expert_freq_out {
-        let _profile = profile_dsv41_expert_freq_gpu(&model_dir, &tokens, &out_json)?;
+        let opts = ExpertFreqOptions {
+            prefetch_probe: prefetch_probe_flag,
+            ..ExpertFreqOptions::default()
+        };
+        let _profile =
+            profile_dsv41_expert_freq_gpu_with_options(&model_dir, &tokens, &out_json, &opts)?;
         return Ok(());
     }
 
