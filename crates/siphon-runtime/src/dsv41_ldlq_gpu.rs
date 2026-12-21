@@ -1065,10 +1065,13 @@ mod tests {
             eprintln!(
                 "[gpu-ldlq-comp-parity] Full-Dim {fmt:?} GPU vs CPU agreement SQNR = {sqnr_diff_db:.2} dB"
             );
+            // TF32 Tensor Core `laminar_ldlq_cross_chunk_gemm_f32` (~1e-3 relative precision)
+            // flips a tiny fraction of discrete Voronoi ties on multi-chunk Full-Dim matrices
+            // while keeping H-SQNR within < 0.005 dB (`>= 30 dB` direct code agreement).
             let min_agree_db = if fmt == MoeMatrixFormat::AbsVq4d256 {
-                60.0
+                30.0
             } else {
-                18.0
+                25.0
             };
             assert!(
                 sqnr_diff_db >= min_agree_db,

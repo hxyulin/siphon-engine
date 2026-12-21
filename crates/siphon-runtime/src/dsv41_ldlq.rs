@@ -269,7 +269,6 @@ struct AbsVq4dSoa {
     c1: [f32; 256],
     c2: [f32; 256],
     c3: [f32; 256],
-    hn2: [f32; 256],
 }
 
 impl AbsVq4dSoa {
@@ -280,50 +279,91 @@ impl AbsVq4dSoa {
             let mut c1 = [0.0f32; 256];
             let mut c2 = [0.0f32; 256];
             let mut c3 = [0.0f32; 256];
-            let mut hn2 = [0.0f32; 256];
             for k in 0..256 {
-                let v0 = f32::from(ABSVQ_4D256_CB[k * 4]) * (1.0 / 64.0);
-                let v1 = f32::from(ABSVQ_4D256_CB[k * 4 + 1]) * (1.0 / 64.0);
-                let v2 = f32::from(ABSVQ_4D256_CB[k * 4 + 2]) * (1.0 / 64.0);
-                let v3 = f32::from(ABSVQ_4D256_CB[k * 4 + 3]) * (1.0 / 64.0);
-                c0[k] = v0;
-                c1[k] = v1;
-                c2[k] = v2;
-                c3[k] = v3;
-                hn2[k] = 0.5 * (v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3);
+                c0[k] = f32::from(ABSVQ_4D256_CB[k * 4]) * (1.0 / 64.0);
+                c1[k] = f32::from(ABSVQ_4D256_CB[k * 4 + 1]) * (1.0 / 64.0);
+                c2[k] = f32::from(ABSVQ_4D256_CB[k * 4 + 2]) * (1.0 / 64.0);
+                c3[k] = f32::from(ABSVQ_4D256_CB[k * 4 + 3]) * (1.0 / 64.0);
             }
-            Self {
-                c0,
-                c1,
-                c2,
-                c3,
-                hn2,
-            }
+            Self { c0, c1, c2, c3 }
         })
     }
 
+    /// Exact right-to-left `L_{j,j}`-metric Block-4 prototype & sign search minimizing
+    /// `||(c * s - w_tgt) L_{j,j}||_2^2` over all 256 prototypes (matches Laminar CUDA).
     #[inline]
-    fn nearest(&self, u: &[f32; 4]) -> usize {
-        let (u0, u1, u2, u3) = (u[0], u[1], u[2], u[3]);
-        let mut scores = [0.0f32; 256];
-        for k in 0..256 {
-            scores[k] = u0.mul_add(
-                self.c0[k],
-                u1.mul_add(
-                    self.c1[k],
-                    u2.mul_add(self.c2[k], u3.mul_add(self.c3[k], -self.hn2[k])),
-                ),
-            );
-        }
-        let mut best_score = f32::NEG_INFINITY;
+    fn nearest_l_metric(&self, w_tgt: &[f32; 4], l_256: &[f32], c0: usize, s: f32) -> (usize, u8) {
+        let (w0, w1, w2, w3) = (w_tgt[0], w_tgt[1], w_tgt[2], w_tgt[3]);
+        let l00 = l_256[c0 * 256 + c0];
+        let l10 = l_256[(c0 + 1) * 256 + c0];
+        let l11 = l_256[(c0 + 1) * 256 + (c0 + 1)];
+        let l20 = l_256[(c0 + 2) * 256 + c0];
+        let l21 = l_256[(c0 + 2) * 256 + (c0 + 1)];
+        let l22 = l_256[(c0 + 2) * 256 + (c0 + 2)];
+        let l30 = l_256[(c0 + 3) * 256 + c0];
+        let l31 = l_256[(c0 + 3) * 256 + (c0 + 1)];
+        let l32 = l_256[(c0 + 3) * 256 + (c0 + 2)];
+        let l33 = l_256[(c0 + 3) * 256 + (c0 + 3)];
+
+        let mut best_d = f32::INFINITY;
         let mut best_idx = 0usize;
-        for (k, &sc) in scores.iter().enumerate() {
-            if sc > best_score {
-                best_score = sc;
-                best_idx = k;
+        let mut best_sgn = 0u8;
+        for ci in 0..256 {
+            let mut sgn = 0u8;
+            let p3 = self.c3[ci] * s;
+            let (e3p, e3m) = (p3 - w3, -p3 - w3);
+            let (d3p, d3m) = (e3p * l33, e3m * l33);
+            let (e3, mut d_tot) = if d3p * d3p <= d3m * d3m {
+                (e3p, d3p * d3p)
+            } else {
+                sgn |= 8;
+                (e3m, d3m * d3m)
+            };
+
+            let p2 = self.c2[ci] * s;
+            let rem2 = e3 * l32;
+            let (e2p, e2m) = (p2 - w2, -p2 - w2);
+            let (d2p, d2m) = (e2p.mul_add(l22, rem2), e2m.mul_add(l22, rem2));
+            let e2 = if d2p * d2p <= d2m * d2m {
+                d_tot = d2p.mul_add(d2p, d_tot);
+                e2p
+            } else {
+                sgn |= 4;
+                d_tot = d2m.mul_add(d2m, d_tot);
+                e2m
+            };
+
+            let p1 = self.c1[ci] * s;
+            let rem1 = e3.mul_add(l31, e2 * l21);
+            let (e1p, e1m) = (p1 - w1, -p1 - w1);
+            let (d1p, d1m) = (e1p.mul_add(l11, rem1), e1m.mul_add(l11, rem1));
+            let e1 = if d1p * d1p <= d1m * d1m {
+                d_tot = d1p.mul_add(d1p, d_tot);
+                e1p
+            } else {
+                sgn |= 2;
+                d_tot = d1m.mul_add(d1m, d_tot);
+                e1m
+            };
+
+            let p0 = self.c0[ci] * s;
+            let rem0 = e3.mul_add(l30, e2.mul_add(l20, e1 * l10));
+            let (e0p, e0m) = (p0 - w0, -p0 - w0);
+            let (d0p, d0m) = (e0p.mul_add(l00, rem0), e0m.mul_add(l00, rem0));
+            if d0p * d0p <= d0m * d0m {
+                d_tot = d0p.mul_add(d0p, d_tot);
+            } else {
+                sgn |= 1;
+                d_tot = d0m.mul_add(d0m, d_tot);
+            }
+
+            if d_tot < best_d {
+                best_d = d_tot;
+                best_idx = ci;
+                best_sgn = sgn;
             }
         }
-        best_idx
+        (best_idx, best_sgn)
     }
 }
 
@@ -366,53 +406,123 @@ impl AbsVq8dSoa {
         CB.get_or_init(|| Self::from_u8_bytes(ABSVQ_4096_CB))
     }
 
+    /// Evaluates one 8D candidate `cand_i` under exact right-to-left `L_{j,j}` sign + Cholesky
+    /// metric `||(c * s - w_tgt) L_{j,j}||_2^2`.
     #[inline]
-    fn nearest(&self, u: &[f32; 8]) -> usize {
-        let (u0, u1, u2, u3, u4, u5, u6, u7) = (u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7]);
-        let c0 = self.c[0].as_slice();
-        let c1 = self.c[1].as_slice();
-        let c2 = self.c[2].as_slice();
-        let c3 = self.c[3].as_slice();
-        let c4 = self.c[4].as_slice();
-        let c5 = self.c[5].as_slice();
-        let c6 = self.c[6].as_slice();
-        let c7 = self.c[7].as_slice();
+    fn score_l_metric_8d(
+        &self,
+        cand_i: usize,
+        w_tgt: &[f32; 8],
+        l_256: &[f32],
+        c0: usize,
+        s: f32,
+    ) -> (f32, u8) {
+        let mut ev = [0.0f32; 8];
+        let mut d_tot = 0.0f32;
+        let mut sgn = 0u8;
+        for col in (0..8).rev() {
+            let mut rem = 0.0f32;
+            for rr in (col + 1)..8 {
+                rem = ev[rr].mul_add(l_256[(c0 + rr) * 256 + (c0 + col)], rem);
+            }
+            let diag = l_256[(c0 + col) * 256 + (c0 + col)];
+            let ps = self.c[col][cand_i] * s;
+            let wt_c = w_tgt[col];
+            let ep = ps - wt_c;
+            let em = -ps - wt_c;
+            let dp = ep.mul_add(diag, rem);
+            let dm = em.mul_add(diag, rem);
+            if dp * dp <= dm * dm {
+                ev[col] = ep;
+                d_tot = dp.mul_add(dp, d_tot);
+            } else {
+                sgn |= 1u8 << col;
+                ev[col] = em;
+                d_tot = dm.mul_add(dm, d_tot);
+            }
+        }
+        (d_tot, sgn)
+    }
+
+    /// Exact `L_{j,j}`-metric Block-8 search:
+    /// - For `K <= 256` (`AbsVq8d16`, `AbsVq8d256`): exhaustive over all prototypes.
+    /// - For `K == 4096` (`AbsVq4096`): mirrors the GPU TC kernel's 16 strided 256-entry
+    ///   Euclidean buckets (`bucket = (((idx & 63) >> 4) << 2) | ((idx & 7) >> 1)`) and
+    ///   re-ranks those 16 candidates with the exact 8-step `L_{j,j}` sign/metric scorer.
+    #[inline]
+    fn nearest_l_metric(
+        &self,
+        w_tgt: &[f32; 8],
+        l_256: &[f32],
+        c0: usize,
+        s: f32,
+        inv_s: f32,
+    ) -> (usize, u8) {
+        let mut best_d = f32::INFINITY;
+        let mut best_idx = 0usize;
+        let mut best_sgn = 0u8;
+        if self.k <= 256 {
+            for cand_i in 0..self.k {
+                let (d_tot, sgn) = self.score_l_metric_8d(cand_i, w_tgt, l_256, c0, s);
+                if d_tot < best_d {
+                    best_d = d_tot;
+                    best_idx = cand_i;
+                    best_sgn = sgn;
+                }
+            }
+            return (best_idx, best_sgn);
+        }
+
+        // 4096-entry codebook: 16-bucket Euclidean shortlist (exact match to GPU TC shortlist)
+        let u0 = w_tgt[0].abs() * inv_s;
+        let u1 = w_tgt[1].abs() * inv_s;
+        let u2 = w_tgt[2].abs() * inv_s;
+        let u3 = w_tgt[3].abs() * inv_s;
+        let u4 = w_tgt[4].abs() * inv_s;
+        let u5 = w_tgt[5].abs() * inv_s;
+        let u6 = w_tgt[6].abs() * inv_s;
+        let u7 = w_tgt[7].abs() * inv_s;
+        let c0s = self.c[0].as_slice();
+        let c1s = self.c[1].as_slice();
+        let c2s = self.c[2].as_slice();
+        let c3s = self.c[3].as_slice();
+        let c4s = self.c[4].as_slice();
+        let c5s = self.c[5].as_slice();
+        let c6s = self.c[6].as_slice();
+        let c7s = self.c[7].as_slice();
         let hn2 = self.hn2.as_slice();
 
-        let mut best_score = f32::NEG_INFINITY;
-        let mut best_idx = 0usize;
-        // Process in 64-wide tiles so the inner FMA loop auto-vectorizes cleanly with zero heap alloc.
-        let mut base = 0usize;
+        let mut bucket_best = [f32::NEG_INFINITY; 16];
+        let mut bucket_idx = [0usize; 16];
         let mut tile = [0.0f32; 64];
+        let mut base = 0usize;
         while base + 64 <= self.k {
             for (t, slot) in tile.iter_mut().enumerate() {
                 let idx = base + t;
-                let d0 = u0.mul_add(c0[idx], u1 * c1[idx]);
-                let d1 = u2.mul_add(c2[idx], u3 * c3[idx]);
-                let d2 = u4.mul_add(c4[idx], u5 * c5[idx]);
-                let d3 = u6.mul_add(c6[idx], u7 * c7[idx]);
+                let d0 = u0.mul_add(c0s[idx], u1 * c1s[idx]);
+                let d1 = u2.mul_add(c2s[idx], u3 * c3s[idx]);
+                let d2 = u4.mul_add(c4s[idx], u5 * c5s[idx]);
+                let d3 = u6.mul_add(c6s[idx], u7 * c7s[idx]);
                 *slot = (d0 + d1) + (d2 + d3) - hn2[idx];
             }
             for (t, &sc) in tile.iter().enumerate() {
-                if sc > best_score {
-                    best_score = sc;
-                    best_idx = base + t;
+                let b = ((t >> 4) << 2) | ((t & 7) >> 1);
+                if sc > bucket_best[b] {
+                    bucket_best[b] = sc;
+                    bucket_idx[b] = base + t;
                 }
             }
             base += 64;
         }
-        for idx in base..self.k {
-            let d0 = u0.mul_add(c0[idx], u1 * c1[idx]);
-            let d1 = u2.mul_add(c2[idx], u3 * c3[idx]);
-            let d2 = u4.mul_add(c4[idx], u5 * c5[idx]);
-            let d3 = u6.mul_add(c6[idx], u7 * c7[idx]);
-            let sc = (d0 + d1) + (d2 + d3) - hn2[idx];
-            if sc > best_score {
-                best_score = sc;
-                best_idx = idx;
+        for &cand_i in &bucket_idx {
+            let (d_tot, sgn) = self.score_l_metric_8d(cand_i, w_tgt, l_256, c0, s);
+            if d_tot < best_d || (d_tot.to_bits() == best_d.to_bits() && cand_i < best_idx) {
+                best_d = d_tot;
+                best_idx = cand_i;
+                best_sgn = sgn;
             }
         }
-        best_idx
+        (best_idx, best_sgn)
     }
 
     #[inline]
@@ -2183,10 +2293,6 @@ const ABSVQ_LDLQ_SCALE_GRID5: [f32; 5] = [0.84, 0.92, 1.00, 1.08, 1.18];
 /// Encodes one rotated 256-dim target chunk `w_tilde` into `AbsVq4d256` (`96 B` + `f16` scale)
 /// using Block-4 right-to-left LDLQ with `l_256` and `inv_diag_4`. Also writes reconstructed
 /// rotated weights `q_rot = best_c_signed * best_sc` when `q_rot_out` is `Some`.
-#[expect(
-    clippy::too_many_lines,
-    reason = "tight Block-4 LDLQ loop with 5-point grid and exact H-optimal f16 scale"
-)]
 fn encode_chunk_ldlq_4d256(
     w_tilde: &[f32; 256],
     l_256: &[f32],
@@ -2214,7 +2320,6 @@ fn encode_chunk_ldlq_4d256(
 
     for &mult in &ABSVQ_LDLQ_SCALE_GRID5 {
         let s = f16::from_f32(rms * mult).to_f32();
-        let inv_s = if s > 1e-12 { s.recip() } else { 0.0 };
         r_acc.fill(0.0);
         cur_sgns.fill(0);
 
@@ -2234,15 +2339,7 @@ fn encode_chunk_ldlq_4d256(
                 w_tgt.copy_from_slice(&w_tilde[c0..c0 + 4]);
             }
 
-            let mut u = [0.0f32; 4];
-            let mut sgn4 = 0u8;
-            for k in 0..4 {
-                if w_tgt[k] < 0.0 {
-                    sgn4 |= 1u8 << k;
-                }
-                u[k] = w_tgt[k].abs() * inv_s;
-            }
-            let idx = cb.nearest(&u);
+            let (idx, sgn4) = cb.nearest_l_metric(&w_tgt, l_256, c0, s);
             #[expect(clippy::cast_possible_truncation, reason = "codebook size is 256")]
             {
                 cur_idxs[j] = idx as u8;
@@ -2361,15 +2458,7 @@ fn encode_chunk_ldlq_8d(
                 w_tgt.copy_from_slice(&w_tilde[c0..c0 + 8]);
             }
 
-            let mut u = [0.0f32; 8];
-            let mut sgn = 0u8;
-            for k in 0..8 {
-                if w_tgt[k] < 0.0 {
-                    sgn |= 1u8 << k;
-                }
-                u[k] = w_tgt[k].abs() * inv_s;
-            }
-            let idx = cb.nearest(&u);
+            let (idx, sgn) = cb.nearest_l_metric(&w_tgt, l_256, c0, s, inv_s);
             #[expect(clippy::cast_possible_truncation, reason = "codebook size <= 4096")]
             {
                 cur_idxs[j] = idx as u16;
