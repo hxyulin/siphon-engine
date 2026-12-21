@@ -1801,3 +1801,157 @@ fn dense_t16k8_sim_beats_nvfp4_sqnr_and_evaluates_cleanly() {
     eprintln!("[dense-t16k8-eval] kl_nvfp4={kl_nvfp4:.6e}, kl_t16k8={kl_t16k8:.6e}");
     assert!(kl_t16k8.is_finite() && kl_t16k8 < kl_nvfp4);
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies parsing, per-layer formats, monotonic bpw, and manifest T16/output_gain metadata across all 3 knapsack recipes"
+)]
+fn t16_knapsack_recipes_parse_layer_schedules_and_manifest_metadata() {
+    use crate::dsv41_eval::{Dsv41EvalQuantOverride, estimate_dsv41_size};
+    use crate::dsv41_ldlq::{Dsv41LdlqConfig, OutputGainMode};
+    use crate::dsv41_pack::{
+        Dsv41PackOptions, Dsv41PackRecipe, Dsv41QuantManifest, pack_dsv41_checkpoint,
+    };
+
+    assert_eq!(
+        Dsv41PackRecipe::parse("t16-124g-knapsack").unwrap(),
+        Dsv41PackRecipe::T16Knapsack124G
+    );
+    assert_eq!(
+        Dsv41PackRecipe::parse("t16-124g").unwrap(),
+        Dsv41PackRecipe::T16Knapsack124G
+    );
+    assert_eq!(
+        Dsv41PackRecipe::parse("t16-137g-knapsack").unwrap(),
+        Dsv41PackRecipe::T16Knapsack137G
+    );
+    assert_eq!(
+        Dsv41PackRecipe::parse("t16-137g").unwrap(),
+        Dsv41PackRecipe::T16Knapsack137G
+    );
+    assert_eq!(
+        Dsv41PackRecipe::parse("t16-167g-knapsack").unwrap(),
+        Dsv41PackRecipe::T16Knapsack167G
+    );
+    assert_eq!(
+        Dsv41PackRecipe::parse("t16-167g").unwrap(),
+        Dsv41PackRecipe::T16Knapsack167G
+    );
+
+    // Spot-check critical high-sensitivity layers (L6, L17, L36, L39) across all 3 schedules.
+    assert_eq!(
+        Dsv41PackRecipe::T16Knapsack124G.layer_formats_for_layer(6, 40),
+        (
+            MoeMatrixFormat::T16K4,
+            MoeMatrixFormat::T16K4,
+            MoeMatrixFormat::T16K4
+        )
+    );
+    assert_eq!(
+        Dsv41PackRecipe::T16Knapsack124G.layer_formats_for_layer(17, 40),
+        (
+            MoeMatrixFormat::T16K4,
+            MoeMatrixFormat::T16K4,
+            MoeMatrixFormat::T16K5
+        )
+    );
+    assert_eq!(
+        Dsv41PackRecipe::T16Knapsack124G.layer_formats_for_layer(36, 40),
+        (
+            MoeMatrixFormat::T16K5,
+            MoeMatrixFormat::T16K5,
+            MoeMatrixFormat::T16K5
+        )
+    );
+    assert_eq!(
+        Dsv41PackRecipe::T16Knapsack137G.layer_formats_for_layer(17, 40),
+        (
+            MoeMatrixFormat::T16K5,
+            MoeMatrixFormat::T16K5,
+            MoeMatrixFormat::T16K5
+        )
+    );
+    assert_eq!(
+        Dsv41PackRecipe::T16Knapsack137G.layer_formats_for_layer(39, 40),
+        (
+            MoeMatrixFormat::T16K4,
+            MoeMatrixFormat::T16K4,
+            MoeMatrixFormat::T16K5
+        )
+    );
+    assert_eq!(
+        Dsv41PackRecipe::T16Knapsack167G.layer_formats_for_layer(17, 40),
+        (
+            MoeMatrixFormat::T16K6,
+            MoeMatrixFormat::T16K6,
+            MoeMatrixFormat::T16K6
+        )
+    );
+    assert_eq!(
+        Dsv41PackRecipe::T16Knapsack167G.layer_formats_for_layer(39, 40),
+        (
+            MoeMatrixFormat::T16K4,
+            MoeMatrixFormat::T16K4,
+            MoeMatrixFormat::T16K6
+        )
+    );
+
+    // Monotonic size ordering across the 3 knapsack budgets on 40-layer config.
+    let mut cfg40 = synthetic_4layer_256_config();
+    cfg40.num_hidden_layers = 40;
+    cfg40.compress_ratios = vec![0; 40];
+    let sz_124 = estimate_dsv41_size(
+        &cfg40,
+        Some(
+            &Dsv41EvalQuantOverride::parse("t16-124g-knapsack")
+                .unwrap()
+                .unwrap(),
+        ),
+        None,
+    );
+    let sz_137 = estimate_dsv41_size(
+        &cfg40,
+        Some(
+            &Dsv41EvalQuantOverride::parse("t16-137g-knapsack")
+                .unwrap()
+                .unwrap(),
+        ),
+        None,
+    );
+    let sz_167 = estimate_dsv41_size(
+        &cfg40,
+        Some(
+            &Dsv41EvalQuantOverride::parse("t16-167g-knapsack")
+                .unwrap()
+                .unwrap(),
+        ),
+        None,
+    );
+    assert!(
+        sz_124.avg_moe_bpw < sz_137.avg_moe_bpw && sz_137.avg_moe_bpw < sz_167.avg_moe_bpw,
+        "expected bpw 124g ({:.3}) < 137g ({:.3}) < 167g ({:.3})",
+        sz_124.avg_moe_bpw,
+        sz_137.avg_moe_bpw,
+        sz_167.avg_moe_bpw
+    );
+
+    // End-to-end pack with `output_gain = DataFreeVar` writes `t16_state_bits`, `t16_mul`, and `output_gain_correction`.
+    let mut cfg = synthetic_4layer_256_config();
+    cfg.engram_layer_ids.clear();
+    let model = Dsv41ModelWeights::new_synthetic(&cfg, 914);
+    let src_dir = tempfile::tempdir().unwrap();
+    write_synthetic_4layer_nvfp4_dir(&model, src_dir.path());
+    let dst_dir = tempfile::tempdir().unwrap();
+    let opts = Dsv41PackOptions::full(Dsv41PackRecipe::T16Knapsack124G)
+        .with_ldlq(Dsv41LdlqConfig::disabled().with_output_gain(OutputGainMode::DataFreeVar));
+    let sum = pack_dsv41_checkpoint(src_dir.path(), dst_dir.path(), &opts).unwrap();
+    assert_eq!(sum.recipe, Dsv41PackRecipe::T16Knapsack124G);
+    let manifest = Dsv41QuantManifest::load(dst_dir.path()).unwrap();
+    assert_eq!(manifest.t16_state_bits, Some(10));
+    assert_eq!(manifest.t16_mul.as_deref(), Some("0x9597"));
+    assert_eq!(
+        manifest.output_gain_correction.as_deref(),
+        Some("data-free-var")
+    );
+}

@@ -737,10 +737,172 @@ pub enum Dsv41PackRecipe {
     /// `w2 = T16K7` (`3.5625 bpw`).
     #[serde(rename = "t16-225gib-asym")]
     T16225GibAsym,
+    /// Globally optimal 40-layer `T16` knapsack schedule targeting `124.1 GiB` total (`1.706 bpw`
+    /// avg MoE + untouched FP8 dense; fits comfortably on a single 128 GiB DGX Spark / M5 Max).
+    #[serde(rename = "t16-124g-knapsack")]
+    T16Knapsack124G,
+    /// Globally optimal 40-layer `T16` knapsack schedule targeting `137.0 GiB` total (`1.911 bpw`
+    /// avg MoE + untouched FP8 dense).
+    #[serde(rename = "t16-137g-knapsack")]
+    T16Knapsack137G,
+    /// Globally optimal 40-layer pure-`T16` knapsack schedule targeting `166.8 GiB` total
+    /// (`2.382 bpw` avg MoE + untouched FP8 dense).
+    #[serde(rename = "t16-167g-knapsack")]
+    T16Knapsack167G,
     /// Lossless contiguous-slab repack keeping ModelOpt NVFP4 intact.
     #[serde(rename = "nvfp4")]
     Nvfp4,
 }
+
+const T16_KNAPSACK_124G_SCHEDULE: [(MoeMatrixFormat, MoeMatrixFormat); 40] = {
+    use MoeMatrixFormat::{T16K3 as K3, T16K4 as K4, T16K5 as K5};
+    [
+        // L00..L09
+        (K3, K3),
+        (K3, K3),
+        (K3, K3),
+        (K3, K3),
+        (K3, K3),
+        (K3, K4),
+        (K4, K4),
+        (K3, K4),
+        (K3, K4),
+        (K3, K4),
+        // L10..L19
+        (K3, K4),
+        (K3, K4),
+        (K3, K4),
+        (K3, K3),
+        (K3, K4),
+        (K3, K3),
+        (K4, K4),
+        (K4, K5),
+        (K4, K4),
+        (K3, K3),
+        // L20..L29
+        (K3, K3),
+        (K3, K3),
+        (K3, K4),
+        (K3, K3),
+        (K3, K4),
+        (K3, K4),
+        (K3, K3),
+        (K3, K4),
+        (K3, K3),
+        (K3, K3),
+        // L30..L39
+        (K3, K3),
+        (K3, K3),
+        (K3, K3),
+        (K3, K3),
+        (K3, K3),
+        (K3, K4),
+        (K5, K5),
+        (K3, K3),
+        (K3, K4),
+        (K3, K4),
+    ]
+};
+
+const T16_KNAPSACK_137G_SCHEDULE: [(MoeMatrixFormat, MoeMatrixFormat); 40] = {
+    use MoeMatrixFormat::{T16K3 as K3, T16K4 as K4, T16K5 as K5};
+    [
+        // L00..L09
+        (K3, K3),
+        (K3, K3),
+        (K3, K3),
+        (K3, K4),
+        (K3, K4),
+        (K4, K5),
+        (K4, K5),
+        (K4, K5),
+        (K4, K4),
+        (K4, K4),
+        // L10..L19
+        (K4, K4),
+        (K4, K5),
+        (K4, K4),
+        (K3, K4),
+        (K4, K5),
+        (K3, K3),
+        (K4, K5),
+        (K5, K5),
+        (K4, K5),
+        (K3, K3),
+        // L20..L29
+        (K3, K4),
+        (K3, K4),
+        (K3, K4),
+        (K3, K4),
+        (K4, K5),
+        (K4, K5),
+        (K3, K4),
+        (K4, K4),
+        (K3, K4),
+        (K3, K4),
+        // L30..L39
+        (K3, K4),
+        (K3, K3),
+        (K3, K3),
+        (K3, K4),
+        (K3, K3),
+        (K4, K4),
+        (K5, K5),
+        (K3, K3),
+        (K3, K4),
+        (K4, K5),
+    ]
+};
+
+const T16_KNAPSACK_167G_SCHEDULE: [(MoeMatrixFormat, MoeMatrixFormat); 40] = {
+    use MoeMatrixFormat::{T16K3 as K3, T16K4 as K4, T16K5 as K5, T16K6 as K6};
+    [
+        // L00..L09
+        (K3, K3),
+        (K3, K3),
+        (K3, K4),
+        (K4, K5),
+        (K4, K5),
+        (K5, K6),
+        (K5, K6),
+        (K5, K6),
+        (K5, K6),
+        (K5, K6),
+        // L10..L19
+        (K5, K5),
+        (K5, K6),
+        (K5, K5),
+        (K4, K5),
+        (K5, K6),
+        (K3, K4),
+        (K5, K6),
+        (K6, K6),
+        (K5, K6),
+        (K4, K4),
+        // L20..L29
+        (K4, K5),
+        (K4, K5),
+        (K5, K5),
+        (K4, K5),
+        (K5, K6),
+        (K5, K6),
+        (K5, K5),
+        (K5, K5),
+        (K4, K5),
+        (K4, K5),
+        // L30..L39
+        (K4, K5),
+        (K4, K4),
+        (K4, K5),
+        (K4, K5),
+        (K4, K5),
+        (K4, K6),
+        (K6, K6),
+        (K3, K4),
+        (K4, K5),
+        (K4, K6),
+    ]
+};
 
 impl Dsv41PackRecipe {
     /// Parses a CLI `--recipe` string into a [`Dsv41PackRecipe`].
@@ -772,6 +934,9 @@ impl Dsv41PackRecipe {
             "t16-3.56bpw" | "t16-k7" | "t16_k7" | "t16k7" => Ok(Self::T16356Bpw),
             "t16-4.06bpw" | "t16-k8" | "t16_k8" | "t16k8" => Ok(Self::T16406Bpw),
             "t16-225gib-asym" => Ok(Self::T16225GibAsym),
+            "t16-124g-knapsack" | "t16-124g" => Ok(Self::T16Knapsack124G),
+            "t16-137g-knapsack" | "t16-137g" => Ok(Self::T16Knapsack137G),
+            "t16-167g-knapsack" | "t16-167g" => Ok(Self::T16Knapsack167G),
             "nvfp4" => Ok(Self::Nvfp4),
             other => bail!(
                 "unknown DeepSeek-V4.1 pack recipe `{other}`; expected one of: \
@@ -780,7 +945,8 @@ impl Dsv41PackRecipe {
                  spark-2x-2.4bpw-asym, spark-1x-2bpw, spark-1x-extreme, \
                  qtip-3.56bpw, qtip-3.06bpw, qtip-2.56bpw, qtip-2.06bpw, qtip-1.56bpw, \
                  qtip-225gib-asym, qtip-168gib-asym, qtip-138gib-asym, qtip-120gib-asym, \
-                 t16-k2, t16-k3, t16-k4, t16-k5, t16-k6, t16-k7, t16-k8, t16-225gib-asym, nvfp4"
+                 t16-k2, t16-k3, t16-k4, t16-k5, t16-k6, t16-k7, t16-k8, \
+                 t16-225gib-asym, t16-124g-knapsack, t16-137g-knapsack, t16-167g-knapsack, nvfp4"
             ),
         }
     }
@@ -815,6 +981,9 @@ impl Dsv41PackRecipe {
             Self::T16356Bpw => "t16-3.56bpw",
             Self::T16406Bpw => "t16-4.06bpw",
             Self::T16225GibAsym => "t16-225gib-asym",
+            Self::T16Knapsack124G => "t16-124g-knapsack",
+            Self::T16Knapsack137G => "t16-137g-knapsack",
+            Self::T16Knapsack167G => "t16-167g-knapsack",
             Self::Nvfp4 => "nvfp4",
         }
     }
@@ -861,7 +1030,10 @@ impl Dsv41PackRecipe {
             | Self::T16306Bpw
             | Self::T16356Bpw
             | Self::T16406Bpw
-            | Self::T16225GibAsym => 8,
+            | Self::T16225GibAsym
+            | Self::T16Knapsack124G
+            | Self::T16Knapsack137G
+            | Self::T16Knapsack167G => 8,
             Self::Nvfp4 => 4,
         }
     }
@@ -1023,6 +1195,21 @@ impl Dsv41PackRecipe {
                 MoeMatrixFormat::T16K6,
                 MoeMatrixFormat::T16K7,
             ),
+            Self::T16Knapsack124G => {
+                let idx = if layer_id < 40 { layer_id } else { 39 };
+                let (w13, w2) = T16_KNAPSACK_124G_SCHEDULE[idx];
+                (w13, w13, w2)
+            }
+            Self::T16Knapsack137G => {
+                let idx = if layer_id < 40 { layer_id } else { 39 };
+                let (w13, w2) = T16_KNAPSACK_137G_SCHEDULE[idx];
+                (w13, w13, w2)
+            }
+            Self::T16Knapsack167G => {
+                let idx = if layer_id < 40 { layer_id } else { 39 };
+                let (w13, w2) = T16_KNAPSACK_167G_SCHEDULE[idx];
+                (w13, w13, w2)
+            }
             Self::Nvfp4 => (
                 MoeMatrixFormat::Nvfp4,
                 MoeMatrixFormat::Nvfp4,
@@ -1163,6 +1350,15 @@ pub struct Dsv41QuantManifest {
     /// Engram shard filenames (or paths) keyed by Engram decoder layer index (`1`, `14`).
     #[serde(default)]
     pub engram_shards: BTreeMap<usize, String>,
+    /// `T16` lookup-free INT8 trellis state bit-width (`10` when any layer uses `T16`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub t16_state_bits: Option<u32>,
+    /// `T16` lookup-free LCG multiplier (`"0x9597"` when any layer uses `T16`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub t16_mul: Option<String>,
+    /// MSE-shrinkage output-gain correction mode applied during packing (e.g. `"data-free-var"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_gain_correction: Option<String>,
 }
 
 impl Dsv41QuantManifest {
@@ -1572,6 +1768,11 @@ fn copy_metadata_assets(src_dir: &Path, dst_dir: &Path) -> Result<()> {
         "tokenizer_config.json",
         "special_tokens_map.json",
         "generation_config.json",
+        "chat_template.jinja",
+        "preprocessor_config.json",
+        "processor_config.json",
+        "vocab.json",
+        "merges.txt",
         "engram_token_map.bin",
     ];
     for fname in FILES {
@@ -2118,6 +2319,11 @@ pub fn pack_dsv41_checkpoint(
     let (num_shards, num_tensors, total_written_bytes) = writer.finish()?;
 
     // 5. Write `dsv41_quant.json` manifest and copy `config.json` / `tokenizer*`.
+    let has_t16 = manifest_layers
+        .values()
+        .any(|s| s.w1.is_t16() || s.w3.is_t16() || s.w2.is_t16());
+    let output_gain_correction = (opts.ldlq.output_gain != OutputGainMode::Off)
+        .then(|| opts.ldlq.output_gain.as_str().to_owned());
     let manifest = Dsv41QuantManifest {
         format: DSV41_MANIFEST_FORMAT.to_owned(),
         recipe: opts.recipe,
@@ -2127,6 +2333,9 @@ pub fn pack_dsv41_checkpoint(
         stage: opts.stage,
         layers: manifest_layers,
         engram_shards,
+        t16_state_bits: has_t16.then_some(10),
+        t16_mul: has_t16.then(|| "0x9597".to_owned()),
+        output_gain_correction,
     };
     let manifest_json = serde_json::to_string_pretty(&manifest)?;
     fs::write(dst_dir.join(DSV41_MANIFEST_FILENAME), manifest_json)?;
@@ -2424,6 +2633,14 @@ fn pack_dsv41_delta(
         serde_json::to_string_pretty(&index)?,
     )?;
 
+    let has_t16 = manifest_layers
+        .values()
+        .any(|s| s.w1.is_t16() || s.w3.is_t16() || s.w2.is_t16());
+    let output_gain_correction = if opts.ldlq.output_gain == OutputGainMode::Off {
+        base_manifest.output_gain_correction.clone()
+    } else {
+        Some(opts.ldlq.output_gain.as_str().to_owned())
+    };
     let manifest = Dsv41QuantManifest {
         format: DSV41_MANIFEST_FORMAT.to_owned(),
         recipe: opts.recipe,
@@ -2433,6 +2650,9 @@ fn pack_dsv41_delta(
         stage: effective_stage,
         layers: manifest_layers,
         engram_shards: base_manifest.engram_shards.clone(),
+        t16_state_bits: has_t16.then_some(10),
+        t16_mul: has_t16.then(|| "0x9597".to_owned()),
+        output_gain_correction,
     };
     fs::write(
         dst_dir.join(DSV41_MANIFEST_FILENAME),

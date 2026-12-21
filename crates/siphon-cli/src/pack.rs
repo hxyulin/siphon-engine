@@ -68,6 +68,12 @@ const DSV41_PACK_RECIPES: &[&str] = &[
     "t16-k7",
     "t16-k8",
     "t16-225gib-asym",
+    "t16-124g-knapsack",
+    "t16-124g",
+    "t16-137g-knapsack",
+    "t16-137g",
+    "t16-167g-knapsack",
+    "t16-167g",
     "nvfp4",
 ];
 
@@ -143,8 +149,14 @@ pub(crate) fn pack_command() -> Command {
                     "t16-k7",
                     "t16-k8",
                     "t16-225gib-asym",
+                    "t16-124g-knapsack",
+                    "t16-124g",
+                    "t16-137g-knapsack",
+                    "t16-137g",
+                    "t16-167g-knapsack",
+                    "t16-167g",
                 ])
-                .help("Quantization recipe (DeepSeek-V4.1: spark-2x-*, spark-1x-*, qtip-k3..k7, qtip-225gib-asym, t16-k2..k8, t16-225gib-asym, nvfp4; Mistral 5: 5090-maxq, 5090-1m, 24g, nvfp4)"),
+                .help("Quantization recipe (DeepSeek-V4.1: spark-2x-*, spark-1x-*, qtip-k3..k7, qtip-225gib-asym, t16-k2..k8, t16-225gib-asym, t16-{124g,137g,167g}-knapsack, nvfp4; Mistral 5: 5090-maxq, 5090-1m, 24g, nvfp4)"),
         )
         .arg(
             Arg::new("stage")
@@ -293,6 +305,20 @@ pub(crate) fn eval_dsv41_command() -> Command {
                     "spark-2x-2.4bpw-asym",
                     "spark-1x-2bpw",
                     "spark-1x-extreme",
+                    "t16-k2",
+                    "t16-k3",
+                    "t16-k4",
+                    "t16-k5",
+                    "t16-k6",
+                    "t16-k7",
+                    "t16-k8",
+                    "t16-225gib-asym",
+                    "t16-124g-knapsack",
+                    "t16-124g",
+                    "t16-137g-knapsack",
+                    "t16-137g",
+                    "t16-167g-knapsack",
+                    "t16-167g",
                 ])
                 .conflicts_with("recipes")
                 .help("Single on-the-fly quantization recipe to simulate (omit or `raw`/`ref` for untouched reference)"),
