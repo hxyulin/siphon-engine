@@ -10,6 +10,7 @@
 
 mod cpu_eval;
 mod drafter_eval;
+pub mod expert_freq;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod gpu_eval;
 mod quant_sim;
@@ -45,6 +46,10 @@ pub use drafter_eval::{
     DSparkEvalProbe, DSparkQuantEvalVariant, Dfly2EvalProbe, Dfly2QuantEvalVariant,
     DrafterQuantEvalReport, eval_dfly2_quant_dirs, eval_dfly2_quant_in_memory,
     eval_dspark_quant_from_dir, eval_dspark_quant_in_memory, quantize_dfly2_weights_in_memory,
+};
+pub use expert_freq::{
+    DEFAULT_LRU_RESIDENT_FRACS, ExpertFreqProfile, LayerExpertFreq, LruBudgetSim,
+    profile_dsv41_expert_freq_gpu, simulate_lru_cache_hits, summarize_layer_expert_freq,
 };
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub use gpu_eval::{eval_dsv41_streaming_gpu, eval_dsv41_streaming_weights_gpu};

@@ -463,15 +463,27 @@ impl Dsv41CudaStreamEval {
 
     /// Runs Engram + Pre-Attn + Attention Core + Post-Attn + FFN Pre-Norm + GPU Router for one
     /// recipe at `dense.layer_id`, returning the exact `active_experts: Vec<bool>` mask.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "executes exact 1-layer GPU pre-MoE pipeline (Engram, mHC, SWA/Compressor/Indexer/SparseAttn, grouped Wo, FFN pre-norm, router active mask)"
-    )]
     pub(crate) fn run_layer_pre_moe(
         &mut self,
         dense: &Dsv41CudaStreamDenseLayer,
         recipe: &mut Dsv41CudaStreamRecipeState,
     ) -> Result<Vec<bool>> {
+        let (active_mask, _) = self.run_layer_pre_moe_with_topk(dense, recipe)?;
+        Ok(active_mask)
+    }
+
+    /// Runs Engram + Pre-Attn + Attention Core + Post-Attn + FFN Pre-Norm + GPU Router for one
+    /// recipe at `dense.layer_id`, returning `(active_experts, topk_ids)` where `topk_ids` has
+    /// length `seq_len * top_n` in row-major `[token, slot]` order.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "executes exact 1-layer GPU pre-MoE pipeline (Engram, mHC, SWA/Compressor/Indexer/SparseAttn, grouped Wo, FFN pre-norm, router active mask)"
+    )]
+    pub(crate) fn run_layer_pre_moe_with_topk(
+        &mut self,
+        dense: &Dsv41CudaStreamDenseLayer,
+        recipe: &mut Dsv41CudaStreamRecipeState,
+    ) -> Result<(Vec<bool>, Vec<u32>)> {
         let cfg = &self.engine.config;
         let stream = self.engine.gpu.stream();
         let kernels = self.engine.kernels();
@@ -768,7 +780,7 @@ impl Dsv41CudaStreamEval {
         std::mem::swap(&mut self.scratch.scratch_ffn_post, &mut recipe.ffn_post_gpu);
         std::mem::swap(&mut self.scratch.scratch_ffn_comb, &mut recipe.ffn_comb_gpu);
 
-        Ok(active_mask)
+        Ok((active_mask, topk_host))
     }
 
     /// Downloads `recipe.x_in_gpu[0..n_tok, 0..d]` (`BF16 -> f32`) for GPU-accelerated Hybrid LDLQ

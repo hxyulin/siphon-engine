@@ -57,6 +57,12 @@ pub const DEFAULT_LDLQ_CAL_TOKENS: usize = 512;
 /// instead of cleanly falling back to the layer's pooled `H_w2` (`8`).
 pub const DEFAULT_MIN_EXPERT_TOKENS: usize = 8;
 
+/// Default blending strength `alpha` for Cross-Layer Ridge Drift Compensation (`0.75`).
+pub const DEFAULT_LDLQ_COMP_ALPHA: f32 = 0.75;
+
+/// Default relative diagonal ridge damping on `H_qq` for shrinkage-safe drift compensation (`1.0`).
+pub const DEFAULT_LDLQ_COMP_DAMP: f32 = 1.0;
+
 /// Diverse multi-domain calibration corpus (~1,150+ tokens across BPE tokenizers) spanning
 /// systems engineering prose, Rust & Python code, JSON tool schemas, mathematics/physics,
 /// and general out-of-domain narrative/science text so Hybrid LDLQ Hessians generalize cleanly
@@ -186,20 +192,37 @@ pub struct Dsv41LdlqConfig {
     /// Minimum routed calibration tokens for an expert to use its own `H_w2` rather than falling
     /// back to the layer's pooled `H_w2` (default `8`).
     pub min_expert_tokens: usize,
+    /// Whether Cross-Layer & Intra-Layer Ridge Drift Compensation (`W* = W (I + alpha * M_delta^T)`)
+    /// is enabled (default `false` for backward compatibility).
+    pub compensated: bool,
+    /// Blending strength `alpha` in `[0.0, 1.0]` for drift compensation (default `0.75`).
+    pub comp_alpha: f32,
+    /// Relative diagonal ridge damping on `H_qq` for shrinkage-safe drift compensation
+    /// (`M_delta -> 0` as `comp_damp -> inf`, never shrinking `W -> 0`; default `1.0`).
+    pub comp_damp: f32,
 }
 
 impl Default for Dsv41LdlqConfig {
     fn default() -> Self {
+        Self::disabled()
+    }
+}
+
+impl Dsv41LdlqConfig {
+    /// Creates a disabled Hybrid LDLQ config with default hyperparameters (`const`-friendly).
+    #[must_use]
+    pub const fn disabled() -> Self {
         Self {
             enabled: false,
             damp: DEFAULT_LDLQ_DAMP,
             cal_tokens: DEFAULT_LDLQ_CAL_TOKENS,
             min_expert_tokens: DEFAULT_MIN_EXPERT_TOKENS,
+            compensated: false,
+            comp_alpha: DEFAULT_LDLQ_COMP_ALPHA,
+            comp_damp: DEFAULT_LDLQ_COMP_DAMP,
         }
     }
-}
 
-impl Dsv41LdlqConfig {
     /// Creates an enabled Hybrid LDLQ config with the given damping and calibration token count.
     #[must_use]
     pub const fn enabled(damp: f32, cal_tokens: usize) -> Self {
@@ -208,7 +231,20 @@ impl Dsv41LdlqConfig {
             damp,
             cal_tokens,
             min_expert_tokens: DEFAULT_MIN_EXPERT_TOKENS,
+            compensated: false,
+            comp_alpha: DEFAULT_LDLQ_COMP_ALPHA,
+            comp_damp: DEFAULT_LDLQ_COMP_DAMP,
         }
+    }
+
+    /// Enables Cross-Layer & Intra-Layer Ridge Drift Compensation with the given blending strength
+    /// `comp_alpha` (`[0.0, 1.0]`) and relative ridge damping `comp_damp`.
+    #[must_use]
+    pub const fn with_compensated(mut self, comp_alpha: f32, comp_damp: f32) -> Self {
+        self.compensated = true;
+        self.comp_alpha = comp_alpha;
+        self.comp_damp = comp_damp;
+        self
     }
 }
 
@@ -513,6 +549,403 @@ pub fn collect_h_ffn_f64(x_ffn: &[f32], seq_len: usize, dim: usize) -> Vec<f64> 
     h
 }
 
+/// Computes the (non-symmetric) empirical cross-covariance `C = (A^T B) / seq_len` (`[dim, dim]`
+/// row-major `f64`) using cache-tiled parallel outer products (`TILE = 64`).
+fn collect_cross_cov_f64(a: &[f32], b: &[f32], seq_len: usize, dim: usize) -> Vec<f64> {
+    const TILE: usize = 64;
+    assert_eq!(a.len(), seq_len * dim);
+    assert_eq!(b.len(), seq_len * dim);
+    let mut c_mat = vec![0.0f64; dim * dim];
+    if seq_len == 0 || dim == 0 {
+        return c_mat;
+    }
+
+    let n_tiles = dim.div_ceil(TILE);
+    let n_threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(n_tiles.max(1));
+    let tiles_per_t = n_tiles.div_ceil(n_threads);
+    #[expect(clippy::cast_precision_loss, reason = "seq_len fits cleanly in f64")]
+    let inv_n = 1.0 / (seq_len as f64);
+
+    std::thread::scope(|scope| {
+        let mut rem = c_mat.as_mut_slice();
+        let mut ti0 = 0usize;
+        while ti0 < n_tiles {
+            let take_tiles = tiles_per_t.min(n_tiles - ti0);
+            let i_start = ti0 * TILE;
+            let i_end = ((ti0 + take_tiles) * TILE).min(dim);
+            let band_rows = i_end - i_start;
+            let (band, next) = rem.split_at_mut(band_rows * dim);
+            rem = next;
+            let start_ti = ti0;
+            ti0 += take_tiles;
+            scope.spawn(move || {
+                let mut acc = vec![0.0f64; TILE * TILE];
+                for lti in 0..take_tiles {
+                    let gti = start_ti + lti;
+                    let i0 = gti * TILE;
+                    let i1 = (i0 + TILE).min(dim);
+                    let rows = i1 - i0;
+                    let local_i0 = i0 - i_start;
+                    for tj in 0..n_tiles {
+                        let j0 = tj * TILE;
+                        let j1 = (j0 + TILE).min(dim);
+                        let cols = j1 - j0;
+                        acc[..rows * cols].fill(0.0);
+                        for t in 0..seq_len {
+                            let base = t * dim;
+                            let ai = &a[base + i0..base + i1];
+                            let bj = &b[base + j0..base + j1];
+                            for li in 0..rows {
+                                let vi = f64::from(ai[li]);
+                                let acc_row = &mut acc[li * cols..(li + 1) * cols];
+                                for lj in 0..cols {
+                                    acc_row[lj] += vi * f64::from(bj[lj]);
+                                }
+                            }
+                        }
+                        for li in 0..rows {
+                            let dst_row =
+                                &mut band[(local_i0 + li) * dim + j0..(local_i0 + li) * dim + j1];
+                            let src_row = &acc[li * cols..(li + 1) * cols];
+                            for (dst, &v) in dst_row.iter_mut().zip(src_row) {
+                                *dst = v * inv_n;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    c_mat
+}
+
+/// Parallel right-looking in-place lower-triangular Cholesky factorization (`A = L L^T`) on
+/// `[dim, dim]` row-major `l_mat` whose lower triangle contains the symmetric positive-definite
+/// matrix `A`.
+fn cholesky_lower_f64_inplace(l_mat: &mut [f64], dim: usize) {
+    assert_eq!(l_mat.len(), dim * dim);
+    let n_threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(dim.max(1));
+    let mut col_k = vec![0.0f64; dim];
+    for k in 0..dim {
+        let diag = l_mat[k * dim + k].max(1e-18).sqrt();
+        l_mat[k * dim + k] = diag;
+        let inv_diag = 1.0 / diag;
+        let rem_rows = dim - (k + 1);
+        if rem_rows == 0 {
+            break;
+        }
+        for i_off in 0..rem_rows {
+            let v = l_mat[(k + 1 + i_off) * dim + k] * inv_diag;
+            l_mat[(k + 1 + i_off) * dim + k] = v;
+            col_k[i_off] = v;
+        }
+        if rem_rows >= 256 && n_threads > 1 {
+            let chunk = rem_rows.div_ceil(n_threads);
+            let l_rest = &mut l_mat[(k + 1) * dim..];
+            let col_slice = &col_k[..rem_rows];
+            std::thread::scope(|scope| {
+                let mut slice = l_rest;
+                let mut r0 = 0usize;
+                while r0 < rem_rows {
+                    let take = chunk.min(rem_rows - r0);
+                    let (part, next) = slice.split_at_mut(take * dim);
+                    slice = next;
+                    let start = r0;
+                    r0 += take;
+                    scope.spawn(move || {
+                        for lr in 0..take {
+                            let i_off = start + lr;
+                            let li = col_slice[i_off];
+                            let row_slice =
+                                &mut part[lr * dim + (k + 1)..=lr * dim + k + 1 + i_off];
+                            for (dst, &lj) in row_slice.iter_mut().zip(&col_slice[..=i_off]) {
+                                *dst -= li * lj;
+                            }
+                        }
+                    });
+                }
+            });
+        } else {
+            let col_slice = &col_k[..rem_rows];
+            for i_off in 0..rem_rows {
+                let li = col_slice[i_off];
+                let row_start = (k + 1 + i_off) * dim + (k + 1);
+                let row_slice = &mut l_mat[row_start..=row_start + i_off];
+                for (dst, &lj) in row_slice.iter_mut().zip(&col_slice[..=i_off]) {
+                    *dst -= li * lj;
+                }
+            }
+        }
+    }
+}
+
+/// Internal helper computing `T_rot = H_256 (I + alpha * M_delta^T) H_256` (`[dim, dim]`,
+/// row-major `f32`) given a precomputed `h_qq = (1/N) X_q^T X_q` so callers building both
+/// `FullDimLdlqFactors` and `T_rot` avoid computing `X_q^T X_q` twice.
+#[expect(
+    clippy::too_many_lines,
+    reason = "computes cross-covariance, parallel damped Cholesky, parallel L L^T solve for M_delta, and two-sided block-256 FWHT into T_rot"
+)]
+fn compute_full_dim_comp_rot_from_hqq_f32(
+    h_qq: &[f64],
+    x_q: &[f32],
+    x_ref: &[f32],
+    seq_len: usize,
+    dim: usize,
+    alpha: f32,
+    comp_damp: f32,
+) -> Option<Vec<f32>> {
+    assert_eq!(h_qq.len(), dim * dim);
+    assert_eq!(x_q.len(), seq_len * dim);
+    assert_eq!(x_ref.len(), seq_len * dim);
+    assert!(dim.is_multiple_of(256));
+    if seq_len == 0 || dim == 0 || alpha <= 0.0 {
+        return None;
+    }
+
+    let mut dx = vec![0.0f32; seq_len * dim];
+    let mut dx_norm2 = 0.0f64;
+    let mut xref_norm2 = 0.0f64;
+    for ((dst, &xq), &xr) in dx.iter_mut().zip(x_q).zip(x_ref) {
+        let d = xq - xr;
+        *dst = d;
+        dx_norm2 += f64::from(d) * f64::from(d);
+        xref_norm2 += f64::from(xr) * f64::from(xr);
+    }
+    if xref_norm2 <= 0.0 || dx_norm2 <= 1e-12 * xref_norm2 {
+        return None;
+    }
+
+    let c_qd = collect_cross_cov_f64(x_q, &dx, seq_len, dim);
+    drop(dx);
+
+    // Build damped lower-triangular Cholesky `H_qq + comp_damp * mean(diag(H_qq)) * I = L L^T`.
+    let mut trace = 0.0f64;
+    for r in 0..dim {
+        trace += h_qq[r * dim + r];
+    }
+    #[expect(clippy::cast_precision_loss, reason = "dim fits cleanly in f64")]
+    let diag_add = f64::from(comp_damp.max(1e-6)) * (trace / (dim as f64)).max(1e-8);
+    let mut l_mat = vec![0.0f64; dim * dim];
+    for i in 0..dim {
+        for j in 0..=i {
+            let mut v = f64::midpoint(h_qq[i * dim + j], h_qq[j * dim + i]);
+            if i == j {
+                v += diag_add;
+            }
+            l_mat[i * dim + j] = v;
+        }
+    }
+    cholesky_lower_f64_inplace(&mut l_mat, dim);
+
+    let n_chunks = dim / 256;
+    let n_threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(dim.max(1));
+    let alpha_f64 = f64::from(alpha);
+
+    // Solve `L L^T m_j = -C_qd[:, j]` in parallel across columns `j in 0..dim`.
+    // Notice `m_j[i] = M_delta[i, j] = M_delta^T[j, i]`, so row `j` of `T = I + alpha * M_delta^T`
+    // is formed directly in-place and immediately transformed by row-wise block-256 FWHT (`T H_256`).
+    let mut tmp = vec![0.0f64; dim * dim];
+    {
+        let cols_per_t = dim.div_ceil(n_threads);
+        let l_ref = &l_mat;
+        let c_ref = &c_qd;
+        std::thread::scope(|scope| {
+            let mut rem = tmp.as_mut_slice();
+            let mut j0 = 0usize;
+            while j0 < dim {
+                let take = cols_per_t.min(dim - j0);
+                let (part, next) = rem.split_at_mut(take * dim);
+                rem = next;
+                let start_j = j0;
+                j0 += take;
+                scope.spawn(move || {
+                    let mut y = vec![0.0f64; dim];
+                    let mut blk = [0.0f64; 256];
+                    for lj in 0..take {
+                        let gj = start_j + lj;
+                        // Forward substitution: `L y = -C_qd[:, gj]` (contiguous row reads of `L`).
+                        for i in 0..dim {
+                            let l_row = &l_ref[i * dim..i * dim + i];
+                            let mut sum = -c_ref[i * dim + gj];
+                            for (lv, &yk) in l_row.iter().zip(&y[..i]) {
+                                sum -= lv * yk;
+                            }
+                            let diag = l_ref[i * dim + i];
+                            y[i] = if diag > 1e-18 { sum / diag } else { 0.0 };
+                        }
+                        // Column-oriented back-substitution: `L^T m = y` (contiguous row reads of `L`).
+                        for i in (0..dim).rev() {
+                            let diag = l_ref[i * dim + i];
+                            let mi = if diag > 1e-18 { y[i] / diag } else { 0.0 };
+                            y[i] = mi;
+                            let l_row = &l_ref[i * dim..i * dim + i];
+                            for (yk, &lv) in y[..i].iter_mut().zip(l_row) {
+                                *yk -= mi * lv;
+                            }
+                        }
+                        // Form row `gj` of `T = I + alpha * M_delta^T` and apply row-wise block-256 FWHT.
+                        for v in &mut y {
+                            *v *= alpha_f64;
+                        }
+                        y[gj] += 1.0;
+                        let dst_row = &mut part[lj * dim..(lj + 1) * dim];
+                        for ch in 0..n_chunks {
+                            let off = ch * 256;
+                            blk.copy_from_slice(&y[off..off + 256]);
+                            fwht_256_inplace_f64(&mut blk);
+                            dst_row[off..off + 256].copy_from_slice(&blk);
+                        }
+                    }
+                });
+            }
+        });
+    }
+    drop(l_mat);
+    drop(c_qd);
+
+    // Column-wise block-256 FWHT: `T_rot = H_256 (T H_256)` cast to `f32`, parallel across chunk-rows.
+    let mut t_rot = vec![0.0f32; dim * dim];
+    {
+        let ch_per_t = n_chunks.div_ceil(n_threads);
+        let tmp_ref = &tmp;
+        std::thread::scope(|scope| {
+            let mut rem = t_rot.as_mut_slice();
+            let mut ch0 = 0usize;
+            while ch0 < n_chunks {
+                let take_ch = ch_per_t.min(n_chunks - ch0);
+                let (part, next) = rem.split_at_mut(take_ch * 256 * dim);
+                rem = next;
+                let start_ch = ch0;
+                ch0 += take_ch;
+                scope.spawn(move || {
+                    let mut col = [0.0f64; 256];
+                    for lch in 0..take_ch {
+                        let gch = start_ch + lch;
+                        let r_base = gch * 256;
+                        for c in 0..dim {
+                            for r in 0..256 {
+                                col[r] = tmp_ref[(r_base + r) * dim + c];
+                            }
+                            fwht_256_inplace_f64(&mut col);
+                            for r in 0..256 {
+                                #[expect(
+                                    clippy::cast_possible_truncation,
+                                    reason = "rotated compensation matrix fits f32"
+                                )]
+                                {
+                                    part[(lch * 256 + r) * dim + c] = col[r] as f32;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    Some(t_rot)
+}
+
+/// Computes the shrinkage-safe Cross-Layer Ridge Drift Compensation matrix in block-256 FWHT
+/// space:
+/// `T_rot = H_256 (I + alpha * M_delta^T) H_256` (`[dim, dim]` row-major `f32`),
+/// where `M_delta` solves `(H_qq + comp_damp * mean(diag(H_qq)) * I) M_delta = -C_qd` with
+/// `H_qq = (1/N) X_q^T X_q`, `Delta_X = X_q - X_ref`, and `C_qd = (1/N) X_q^T Delta_X`.
+///
+/// Applying `W_rot* = W_rot @ T_rot` shifts `W* = W (I + alpha * M_delta^T)` so `X_q (W*)^T`
+/// tracks `X_ref W^T` while `comp_damp -> inf` shrinks `Delta W -> 0` (never shrinking `W -> 0`).
+///
+/// Returns `None` when `seq_len == 0`, `alpha <= 0.0`, or
+/// `||X_q - X_ref||_F^2 <= 1e-12 * ||X_ref||_F^2` (zero overhead at layer 0!).
+#[must_use]
+pub fn compute_full_dim_comp_rot_f32(
+    x_q: &[f32],
+    x_ref: &[f32],
+    seq_len: usize,
+    dim: usize,
+    alpha: f32,
+    comp_damp: f32,
+) -> Option<Vec<f32>> {
+    assert_eq!(x_q.len(), seq_len * dim);
+    assert_eq!(x_ref.len(), seq_len * dim);
+    assert!(dim.is_multiple_of(256));
+    if seq_len == 0 || dim == 0 || alpha <= 0.0 {
+        return None;
+    }
+
+    // Fast layer-0 / zero-drift early exit before allocating or computing `H_qq`.
+    let mut dx_norm2 = 0.0f64;
+    let mut xref_norm2 = 0.0f64;
+    for (&xq, &xr) in x_q.iter().zip(x_ref) {
+        let d = f64::from(xq) - f64::from(xr);
+        dx_norm2 += d * d;
+        xref_norm2 += f64::from(xr) * f64::from(xr);
+    }
+    if xref_norm2 <= 0.0 || dx_norm2 <= 1e-12 * xref_norm2 {
+        return None;
+    }
+
+    let h_qq = collect_h_ffn_f64(x_q, seq_len, dim);
+    compute_full_dim_comp_rot_from_hqq_f32(&h_qq, x_q, x_ref, seq_len, dim, alpha, comp_damp)
+}
+
+/// Applies rotated-space compensation `w_rot <- w_rot @ t_rot` in-place to a contiguous batch of
+/// rotated weight rows (`w_rot.len() == n_rows * dim`, `t_rot.len() == dim * dim`, row-major `f32`).
+pub fn apply_comp_rot_cpu(w_rot: &mut [f32], t_rot: &[f32], dim: usize) {
+    assert!(dim > 0 && w_rot.len().is_multiple_of(dim));
+    assert_eq!(t_rot.len(), dim * dim);
+    let n_rows = w_rot.len() / dim;
+    if n_rows == 0 {
+        return;
+    }
+
+    let mut out = vec![0.0f32; n_rows * dim];
+    let mut r = 0usize;
+    while r + 4 <= n_rows {
+        let s0 = &w_rot[r * dim..(r + 1) * dim];
+        let s1 = &w_rot[(r + 1) * dim..(r + 2) * dim];
+        let s2 = &w_rot[(r + 2) * dim..(r + 3) * dim];
+        let s3 = &w_rot[(r + 3) * dim..(r + 4) * dim];
+        let (d0, rest) = out[r * dim..].split_at_mut(dim);
+        let (d1, rest) = rest.split_at_mut(dim);
+        let (d2, rest) = rest.split_at_mut(dim);
+        let d3 = &mut rest[..dim];
+        for k in 0..dim {
+            let (v0, v1, v2, v3) = (s0[k], s1[k], s2[k], s3[k]);
+            let mat_row = &t_rot[k * dim..(k + 1) * dim];
+            for c in 0..dim {
+                let tv = mat_row[c];
+                d0[c] = v0.mul_add(tv, d0[c]);
+                d1[c] = v1.mul_add(tv, d1[c]);
+                d2[c] = v2.mul_add(tv, d2[c]);
+                d3[c] = v3.mul_add(tv, d3[c]);
+            }
+        }
+        r += 4;
+    }
+    while r < n_rows {
+        let sr = &w_rot[r * dim..(r + 1) * dim];
+        let dr = &mut out[r * dim..(r + 1) * dim];
+        for k in 0..dim {
+            let vk = sr[k];
+            let mat_row = &t_rot[k * dim..(k + 1) * dim];
+            for c in 0..dim {
+                dr[c] = vk.mul_add(mat_row[c], dr[c]);
+            }
+        }
+        r += 1;
+    }
+    w_rot.copy_from_slice(&out);
+}
+
 /// Inverts a lower-triangular `n x n` matrix stored row-major inside `l_src` (stride `l_stride`,
 /// starting at `(row0, col0)`), returning the lower-triangular inverse as `f32` (`n * n`).
 fn invert_lower_tri_block_f64_to_f32(
@@ -575,9 +1008,37 @@ pub struct FullDimLdlqFactors {
     inv_diag_8: Vec<Vec<f32>>,
     /// Per-chunk off-diagonal block `L[ch*256..(ch+1)*256, 0..ch*256]` (`[256, ch*256]` row-major).
     l_off: Vec<Vec<f32>>,
+    /// Optional rotated-space Cross-Layer Ridge Drift Compensation matrix
+    /// `T_rot = H_256 (I + alpha * M_delta^T) H_256` (`[dim, dim]`, row-major `f32`).
+    /// When `Some`, both CPU and GPU Full-Dim LDLQ apply `W_rot* = W_rot @ T_rot` prior to
+    /// right-to-left quantization.
+    pub comp_rot: Option<Vec<f32>>,
 }
 
 impl FullDimLdlqFactors {
+    /// Attaches an optional rotated-space drift compensation matrix `T_rot` (`[dim, dim]`,
+    /// row-major `f32`) to this Full-Dim factor set.
+    #[must_use]
+    pub fn with_comp_rot(mut self, comp_rot: Option<Vec<f32>>) -> Self {
+        if let Some(ref t) = comp_rot {
+            assert_eq!(
+                t.len(),
+                self.dim * self.dim,
+                "comp_rot length ({}) must equal dim * dim ({})",
+                t.len(),
+                self.dim * self.dim
+            );
+        }
+        self.comp_rot = comp_rot;
+        self
+    }
+
+    /// Returns the optional rotated-space drift compensation matrix `T_rot` (`[dim, dim]`).
+    #[inline]
+    #[must_use]
+    pub fn comp_rot(&self) -> Option<&[f32]> {
+        self.comp_rot.as_deref()
+    }
     /// Per-chunk `256 x 256` lower-triangular diagonal blocks `L_{ch, ch}`.
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     #[inline]
@@ -721,58 +1182,7 @@ impl FullDimLdlqFactors {
         }
         drop(h_rot);
 
-        let mut col_k = vec![0.0f64; dim];
-        for k in 0..dim {
-            let diag = l_mat[k * dim + k].max(1e-18).sqrt();
-            l_mat[k * dim + k] = diag;
-            let inv_diag = 1.0 / diag;
-            let rem_rows = dim - (k + 1);
-            if rem_rows == 0 {
-                break;
-            }
-            for i_off in 0..rem_rows {
-                let v = l_mat[(k + 1 + i_off) * dim + k] * inv_diag;
-                l_mat[(k + 1 + i_off) * dim + k] = v;
-                col_k[i_off] = v;
-            }
-            if rem_rows >= 256 && n_threads > 1 {
-                let chunk = rem_rows.div_ceil(n_threads);
-                let l_rest = &mut l_mat[(k + 1) * dim..];
-                let col_slice = &col_k[..rem_rows];
-                std::thread::scope(|scope| {
-                    let mut slice = l_rest;
-                    let mut r0 = 0usize;
-                    while r0 < rem_rows {
-                        let take = chunk.min(rem_rows - r0);
-                        let (part, next) = slice.split_at_mut(take * dim);
-                        slice = next;
-                        let start = r0;
-                        r0 += take;
-                        scope.spawn(move || {
-                            for lr in 0..take {
-                                let i_off = start + lr;
-                                let li = col_slice[i_off];
-                                let row_slice =
-                                    &mut part[lr * dim + (k + 1)..=lr * dim + k + 1 + i_off];
-                                for (dst, &lj) in row_slice.iter_mut().zip(&col_slice[..=i_off]) {
-                                    *dst -= li * lj;
-                                }
-                            }
-                        });
-                    }
-                });
-            } else {
-                let col_slice = &col_k[..rem_rows];
-                for i_off in 0..rem_rows {
-                    let li = col_slice[i_off];
-                    let row_start = (k + 1 + i_off) * dim + (k + 1);
-                    let row_slice = &mut l_mat[row_start..=row_start + i_off];
-                    for (dst, &lj) in row_slice.iter_mut().zip(&col_slice[..=i_off]) {
-                        *dst -= li * lj;
-                    }
-                }
-            }
-        }
+        cholesky_lower_f64_inplace(&mut l_mat, dim);
 
         // 4. Extract compact per-chunk diagonal blocks, their 256x256 inverses, 4x4/8x8 sub-inverses,
         //    and off-diagonal L blocks.
@@ -832,6 +1242,7 @@ impl FullDimLdlqFactors {
             inv_diag_4,
             inv_diag_8,
             l_off,
+            comp_rot: None,
         }
     }
 
@@ -1022,6 +1433,13 @@ impl LayerLdlqFactors {
             .get(e)
             .and_then(Option::as_ref)
             .unwrap_or(&self.w2_pooled)
+    }
+
+    /// Returns the optional `W1`/`W3` rotated-space drift compensation matrix `T_rot`.
+    #[inline]
+    #[must_use]
+    pub fn w13_comp_rot(&self) -> Option<&[f32]> {
+        self.w13.comp_rot()
     }
 }
 
@@ -1434,23 +1852,54 @@ pub struct GpuMoeSwigluCapture {
     pub expert_hidden: Vec<f32>,
 }
 
-/// Collects `H_ffn` + per-expert block-256 `H_w2` Cholesky factors directly from GPU-captured
-/// routed SwiGLU activations (`GpuMoeSwigluCapture`), eliminating CPU `W1`/`W3` replay.
+/// Builds compensated Full-Dim `W1`/`W3` LDLQ factors from drifted activations `x_q` and
+/// reference activations `x_ref`:
+/// - Uses `H_qq = (1/N) X_q^T X_q` for the Full-Dim Cholesky factor, and
+/// - Reuses `H_qq` to build `comp_rot = H_256 (I + alpha * M_delta^T) H_256` (returning `None`
+///   with zero extra work when `||X_q - X_ref||_F^2 <= 1e-12 * ||X_ref||_F^2`).
+#[must_use]
+pub fn collect_w13_ldlq_factors_compensated(
+    x_q: &[f32],
+    x_ref: &[f32],
+    seq_len: usize,
+    dim: usize,
+    damp: f32,
+    comp_alpha: f32,
+    comp_damp: f32,
+) -> FullDimLdlqFactors {
+    assert_eq!(x_q.len(), seq_len * dim);
+    assert_eq!(x_ref.len(), seq_len * dim);
+    assert!(dim.is_multiple_of(256));
+    let h_qq = collect_h_ffn_f64(x_q, seq_len, dim);
+    let comp_rot = compute_full_dim_comp_rot_from_hqq_f32(
+        &h_qq, x_q, x_ref, seq_len, dim, comp_alpha, comp_damp,
+    );
+    FullDimLdlqFactors::from_hessian_f64(&h_qq, dim, damp).with_comp_rot(comp_rot)
+}
+
+/// Collects per-expert Block-256 `W2` LDLQ factors (plus pooled fallback) directly from a
+/// GPU-captured routed SwiGLU activation buffer (`GpuMoeSwigluCapture`).
+///
+/// Returns `(w2_pooled, w2_experts, num_dedicated_w2_experts, num_pooled_w2_experts)`.
 #[must_use]
 #[expect(
     clippy::too_many_lines,
-    reason = "computes shared H_ffn and parallel per-expert block-256 H_w2 outer products directly from GPU SwiGLU captures"
+    reason = "computes parallel per-expert block-256 H_w2 outer products and pooled fallback directly from GPU SwiGLU captures"
 )]
-pub fn collect_layer_ldlq_factors_from_gpu_swiglu(
+pub fn collect_w2_ldlq_factors_from_gpu_swiglu(
     cfg: &Dsv41Config,
     capture: &GpuMoeSwigluCapture,
     damp: f32,
     min_expert_tokens: usize,
     active_experts: Option<&[bool]>,
-) -> LayerLdlqFactors {
+) -> (
+    Block256LdlqFactors,
+    Vec<Option<Block256LdlqFactors>>,
+    usize,
+    usize,
+) {
     type ExpertW2Accum = (usize, Vec<Vec<f64>>, Option<Block256LdlqFactors>);
 
-    let d = cfg.hidden_size;
     let inter = capture.inter_dim;
     let n_exp = capture.num_experts;
     let seq_len = capture.seq_len;
@@ -1458,19 +1907,12 @@ pub fn collect_layer_ldlq_factors_from_gpu_swiglu(
     let (_, topk) = cfg.moe_counts_for_layer(capture.layer_id);
     let top_n = topk.min(n_exp);
     let n_slots = seq_len * top_n;
-    assert_eq!(capture.x_ffn.len(), seq_len * d);
     assert_eq!(capture.topk_ids.len(), n_slots);
     assert_eq!(capture.topk_weights.len(), n_slots);
     assert_eq!(capture.expert_hidden.len(), n_slots * inter);
-    assert_eq!(d % 256, 0);
-    assert_eq!(inter % 256, 0);
+    assert!(inter.is_multiple_of(256));
 
-    // 1. Shared Full-Dim H_ffn + ONE Cholesky for W1/W3.
-    let h_ffn = collect_h_ffn_f64(&capture.x_ffn, seq_len, d);
-    let w13 = FullDimLdlqFactors::from_hessian_f64(&h_ffn, d, damp);
-    drop(h_ffn);
-
-    // 2. Group GPU-routed `(slot, route_w)` assignments by expert.
+    // Group GPU-routed `(slot, route_w)` assignments by expert.
     let mut routed_by_exp: Vec<Vec<(usize, f32)>> = vec![Vec::new(); n_exp];
     for (slot, (&eid, &rw)) in capture
         .topk_ids
@@ -1484,7 +1926,7 @@ pub fn collect_layer_ldlq_factors_from_gpu_swiglu(
         }
     }
 
-    // 3. Parallel per-expert Block-256 H_w2 accumulation directly from GPU SwiGLU activations.
+    // Parallel per-expert Block-256 H_w2 accumulation directly from GPU SwiGLU activations.
     let non_empty_experts: Vec<usize> = (0..n_exp)
         .filter(|&e| !routed_by_exp[e].is_empty())
         .collect();
@@ -1583,6 +2025,93 @@ pub fn collect_layer_ldlq_factors_from_gpu_swiglu(
 
     let num_dedicated_w2_experts = w2_experts.iter().filter(|x| x.is_some()).count();
     let num_pooled_w2_experts = n_exp - num_dedicated_w2_experts;
+    (
+        w2_pooled,
+        w2_experts,
+        num_dedicated_w2_experts,
+        num_pooled_w2_experts,
+    )
+}
+
+/// Collects `H_ffn` + per-expert block-256 `H_w2` Cholesky factors directly from GPU-captured
+/// routed SwiGLU activations (`GpuMoeSwigluCapture`), eliminating CPU `W1`/`W3` replay.
+#[must_use]
+pub fn collect_layer_ldlq_factors_from_gpu_swiglu(
+    cfg: &Dsv41Config,
+    capture: &GpuMoeSwigluCapture,
+    damp: f32,
+    min_expert_tokens: usize,
+    active_experts: Option<&[bool]>,
+) -> LayerLdlqFactors {
+    let d = cfg.hidden_size;
+    assert_eq!(capture.x_ffn.len(), capture.seq_len * d);
+    assert!(d.is_multiple_of(256));
+
+    let h_ffn = collect_h_ffn_f64(&capture.x_ffn, capture.seq_len, d);
+    let w13 = FullDimLdlqFactors::from_hessian_f64(&h_ffn, d, damp);
+    drop(h_ffn);
+
+    let (w2_pooled, w2_experts, num_dedicated_w2_experts, num_pooled_w2_experts) =
+        collect_w2_ldlq_factors_from_gpu_swiglu(
+            cfg,
+            capture,
+            damp,
+            min_expert_tokens,
+            active_experts,
+        );
+
+    LayerLdlqFactors {
+        w13,
+        w2_pooled,
+        w2_experts,
+        num_dedicated_w2_experts,
+        num_pooled_w2_experts,
+    }
+}
+
+/// Collects Cross-Layer & Intra-Layer Ridge Drift Compensated Hybrid LDLQ factors directly from
+/// GPU-captured drifted routed SwiGLU activations (`capture_q`, evaluated on `X_q`) and reference
+/// (unquantized) layer FFN inputs `x_ref`:
+/// - `w13` uses `H_qq = (1/N) X_q^T X_q` for its Full-Dim Cholesky AND attaches
+///   `T_rot = H_256 (I + comp_alpha * M_delta^T) H_256` computed from `(X_q, X_ref)`,
+/// - `w2_pooled` / `w2_experts` use the drifted routed SwiGLU activations from `capture_q`.
+#[must_use]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "accepts drifted GPU capture, reference inputs, and LDLQ + ridge compensation hyperparameters"
+)]
+pub fn collect_layer_ldlq_factors_compensated_from_gpu_swiglu(
+    cfg: &Dsv41Config,
+    capture_q: &GpuMoeSwigluCapture,
+    x_ref: &[f32],
+    damp: f32,
+    min_expert_tokens: usize,
+    comp_alpha: f32,
+    comp_damp: f32,
+    active_experts: Option<&[bool]>,
+) -> LayerLdlqFactors {
+    let d = cfg.hidden_size;
+    let seq_len = capture_q.seq_len;
+    assert_eq!(capture_q.x_ffn.len(), seq_len * d);
+    assert_eq!(x_ref.len(), seq_len * d);
+
+    let w13 = collect_w13_ldlq_factors_compensated(
+        &capture_q.x_ffn,
+        x_ref,
+        seq_len,
+        d,
+        damp,
+        comp_alpha,
+        comp_damp,
+    );
+    let (w2_pooled, w2_experts, num_dedicated_w2_experts, num_pooled_w2_experts) =
+        collect_w2_ldlq_factors_from_gpu_swiglu(
+            cfg,
+            capture_q,
+            damp,
+            min_expert_tokens,
+            active_experts,
+        );
 
     LayerLdlqFactors {
         w13,
@@ -2152,6 +2681,9 @@ pub fn quantize_f32_rows_full_ldlq(
                             dst_rot[ch * 256..(ch + 1) * 256].copy_from_slice(&blk);
                         }
                     }
+                    if let Some(t_rot) = factors.comp_rot() {
+                        apply_comp_rot_cpu(&mut w_rot_tile[..b_rows * in_dim], t_rot, in_dim);
+                    }
                     r_cross_tile[..b_rows * in_dim].fill(0.0);
 
                     for ch in (0..n_chunks).rev() {
@@ -2421,6 +2953,9 @@ pub fn quantize_nvfp4_slab_full_ldlq(
                             fwht_256_inplace(&mut blk);
                             dst_rot[ch * 256..(ch + 1) * 256].copy_from_slice(&blk);
                         }
+                    }
+                    if let Some(t_rot) = factors.comp_rot() {
+                        apply_comp_rot_cpu(&mut w_rot_tile[..b_rows * in_dim], t_rot, in_dim);
                     }
                     r_cross_tile[..b_rows * in_dim].fill(0.0);
 
@@ -3167,6 +3702,259 @@ mod tests {
         for chunk in scales.as_chunks::<2>().0 {
             let v = f16::from_le_bytes(*chunk).to_f32();
             assert!(v.is_finite(), "non-finite f16 scale produced by fallback");
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies layer-0 None fast path, exact algebraic recovery of non-symmetric drift, shrinkage safety, and held-out drifted MSE reduction across AbsVQ formats"
+    )]
+    fn cross_layer_ridge_drift_compensation_reduces_drifted_output_mse() {
+        let mut rng = 0x51a0_0005_u64;
+        let n_rows = 32usize;
+        let in_dim = 512usize;
+        let n_cal = 512usize;
+        let n_eval = 128usize;
+
+        // Build non-symmetric linear drift `X_q = X_ref A` (per-channel scale + asymmetric
+        // cross-chunk low-rank shear) so both transpose order and cross-chunk FWHT are stressed.
+        let mut col_gain = vec![1.0f32; in_dim];
+        for (c, g) in col_gain.iter_mut().enumerate() {
+            *g = if (c & 1) == 0 { 1.25 } else { 0.78 };
+        }
+        let drift_rank = 16usize;
+        let mut u_dir = vec![0.0f32; drift_rank * in_dim];
+        let mut v_dir = vec![0.0f32; drift_rank * in_dim];
+        let scale_uv = 0.35 / (in_dim as f32).sqrt();
+        for x in &mut u_dir {
+            *x = rand_normal(&mut rng) * scale_uv;
+        }
+        for x in &mut v_dir {
+            *x = rand_normal(&mut rng) * scale_uv;
+        }
+        let apply_drift = |xr: &[f32], xq: &mut [f32], noise_std: f32, rng: &mut u64| {
+            let mut proj = [0.0f32; 16];
+            for (r, p) in proj.iter_mut().enumerate() {
+                let mut dot = 0.0f32;
+                for c in 0..in_dim {
+                    dot += xr[c] * u_dir[r * in_dim + c];
+                }
+                *p = dot;
+            }
+            for c in 0..in_dim {
+                let mut shear = 0.0f32;
+                for (r, &p) in proj.iter().enumerate() {
+                    shear += p * v_dir[r * in_dim + c];
+                }
+                let noise = if noise_std > 0.0 {
+                    noise_std * rand_normal(rng)
+                } else {
+                    0.0
+                };
+                xq[c] = xr[c] * col_gain[c] + shear + noise;
+            }
+        };
+
+        let weights: Vec<f32> = (0..n_rows * in_dim)
+            .map(|_| rand_normal(&mut rng) * 0.05)
+            .collect();
+
+        // 1. Exact algebraic check (over-determined `N = 1024 > d = 512`, noiseless non-symmetric
+        //    drift, `alpha = 1.0`, tiny `comp_damp = 1e-6`): verifies sign, transpose, Cholesky
+        //    solve, and two-sided FWHT-256 `T_rot` recover `X_q (W*)^T == X_ref W^T` to < 1e-6!
+        let n_exact = 1024usize;
+        let mut x_ref_ex = vec![0.0f32; n_exact * in_dim];
+        let mut x_q_ex = vec![0.0f32; n_exact * in_dim];
+        for t in 0..n_exact {
+            let xr = &mut x_ref_ex[t * in_dim..(t + 1) * in_dim];
+            for v in xr.iter_mut() {
+                *v = rand_normal(&mut rng);
+            }
+            apply_drift(xr, &mut x_q_ex[t * in_dim..(t + 1) * in_dim], 0.0, &mut rng);
+        }
+        let t_rot_exact =
+            compute_full_dim_comp_rot_f32(&x_q_ex, &x_ref_ex, n_exact, in_dim, 1.0, 1e-6)
+                .expect("expected Some(T_rot) for exact linear drift");
+        // Rotate W -> W_rot, apply `apply_comp_rot_cpu`, de-rotate back -> W*.
+        let mut w_rot_ex = weights.clone();
+        for r in 0..n_rows {
+            for ch in 0..(in_dim / 256) {
+                let mut blk = [0.0f32; 256];
+                let off = r * in_dim + ch * 256;
+                blk.copy_from_slice(&w_rot_ex[off..off + 256]);
+                fwht_256_inplace(&mut blk);
+                w_rot_ex[off..off + 256].copy_from_slice(&blk);
+            }
+        }
+        apply_comp_rot_cpu(&mut w_rot_ex, &t_rot_exact, in_dim);
+        for r in 0..n_rows {
+            for ch in 0..(in_dim / 256) {
+                let mut blk = [0.0f32; 256];
+                let off = r * in_dim + ch * 256;
+                blk.copy_from_slice(&w_rot_ex[off..off + 256]);
+                fwht_256_inplace(&mut blk);
+                w_rot_ex[off..off + 256].copy_from_slice(&blk);
+            }
+        }
+        let mut exact_err2 = 0.0f64;
+        let mut exact_ref2 = 0.0f64;
+        for t in 0..64 {
+            let xr = &x_ref_ex[t * in_dim..(t + 1) * in_dim];
+            let xq = &x_q_ex[t * in_dim..(t + 1) * in_dim];
+            for r in 0..n_rows {
+                let wr = &weights[r * in_dim..(r + 1) * in_dim];
+                let ws = &w_rot_ex[r * in_dim..(r + 1) * in_dim];
+                let mut y_ref = 0.0f64;
+                let mut y_star = 0.0f64;
+                for c in 0..in_dim {
+                    y_ref += f64::from(wr[c]) * f64::from(xr[c]);
+                    y_star += f64::from(ws[c]) * f64::from(xq[c]);
+                }
+                exact_ref2 += y_ref * y_ref;
+                exact_err2 += (y_star - y_ref) * (y_star - y_ref);
+            }
+        }
+        let rel_exact_err = exact_err2 / exact_ref2.max(1e-30);
+        eprintln!(
+            "[ldlq compensated] exact noiseless non-symmetric drift rel MSE = {rel_exact_err:.3e}"
+        );
+        assert!(
+            rel_exact_err < 1e-6,
+            "exact algebraic drift recovery failed: rel MSE = {rel_exact_err:.3e}"
+        );
+
+        // 2. Realistic low-rank + outlier LLM activations (`rank = 32`, `n_cal = 512`, `n_eval = 128`)
+        //    with noisy cross-layer drift, tested with default `comp_alpha` & `comp_damp`.
+        let act_rank = 32usize;
+        let mut basis = vec![0.0f32; act_rank * in_dim];
+        for v in &mut basis {
+            *v = rand_normal(&mut rng) / (act_rank as f32).sqrt();
+        }
+        let make_pair = |n_tok: usize, rng: &mut u64| -> (Vec<f32>, Vec<f32>) {
+            let mut x_ref = vec![0.0f32; n_tok * in_dim];
+            let mut x_q = vec![0.0f32; n_tok * in_dim];
+            for t in 0..n_tok {
+                let mut z = [0.0f32; 32];
+                for zv in &mut z {
+                    *zv = rand_normal(rng);
+                }
+                let xr = &mut x_ref[t * in_dim..(t + 1) * in_dim];
+                for c in 0..in_dim {
+                    let mut val = 0.0f32;
+                    for (k, &zv) in z.iter().enumerate() {
+                        val += zv * basis[k * in_dim + c];
+                    }
+                    xr[c] = val + 0.10 * rand_normal(rng);
+                }
+                apply_drift(xr, &mut x_q[t * in_dim..(t + 1) * in_dim], 0.02, rng);
+            }
+            (x_ref, x_q)
+        };
+
+        let (x_ref_cal, x_q_cal) = make_pair(n_cal, &mut rng);
+        let (x_ref_eval, x_q_eval) = make_pair(n_eval, &mut rng);
+
+        // 3. Zero-drift early exit (`X_q == X_ref` -> `None`, zero work at layer 0!).
+        assert!(
+            compute_full_dim_comp_rot_f32(
+                &x_ref_cal,
+                &x_ref_cal,
+                n_cal,
+                in_dim,
+                DEFAULT_LDLQ_COMP_ALPHA,
+                DEFAULT_LDLQ_COMP_DAMP,
+            )
+            .is_none(),
+            "expected None when X_q == X_ref"
+        );
+        assert!(
+            compute_full_dim_comp_rot_f32(
+                &x_q_cal,
+                &x_ref_cal,
+                n_cal,
+                in_dim,
+                0.0,
+                DEFAULT_LDLQ_COMP_DAMP,
+            )
+            .is_none(),
+            "expected None when alpha == 0.0"
+        );
+
+        // 4. Shrinkage safety (`comp_damp -> huge` shrinks `Delta W -> 0`, i.e. `T_rot -> I`,
+        //    never shrinking `W -> 0`).
+        let t_rot_high_damp =
+            compute_full_dim_comp_rot_f32(&x_q_cal, &x_ref_cal, n_cal, in_dim, 1.0, 1e6)
+                .expect("expected Some(T_rot) for drifted activations");
+        let mut max_id_err = 0.0f32;
+        for r in 0..in_dim {
+            for c in 0..in_dim {
+                let target = if r == c { 1.0f32 } else { 0.0f32 };
+                max_id_err = max_id_err.max((t_rot_high_damp[r * in_dim + c] - target).abs());
+            }
+        }
+        assert!(
+            max_id_err < 1e-4,
+            "shrinkage-safety violated: huge comp_damp should shrink Delta W -> 0 (T_rot -> I), got max |T_rot - I| = {max_id_err}"
+        );
+
+        // 5. Quantized held-out drifted output MSE: compensated LDLQ vs uncompensated LDLQ.
+        let h_qq = collect_h_ffn_f64(&x_q_cal, n_cal, in_dim);
+        let uncomp_factors = FullDimLdlqFactors::from_hessian_f64(&h_qq, in_dim, DEFAULT_LDLQ_DAMP);
+        let comp_factors = collect_w13_ldlq_factors_compensated(
+            &x_q_cal,
+            &x_ref_cal,
+            n_cal,
+            in_dim,
+            DEFAULT_LDLQ_DAMP,
+            DEFAULT_LDLQ_COMP_ALPHA,
+            DEFAULT_LDLQ_COMP_DAMP,
+        );
+        assert!(comp_factors.comp_rot().is_some());
+
+        let eval_drifted_mse = |w_q: &[f32]| -> f64 {
+            let mut mse = 0.0f64;
+            for t in 0..n_eval {
+                let xr = &x_ref_eval[t * in_dim..(t + 1) * in_dim];
+                let xq = &x_q_eval[t * in_dim..(t + 1) * in_dim];
+                for r in 0..n_rows {
+                    let wr = &weights[r * in_dim..(r + 1) * in_dim];
+                    let wqr = &w_q[r * in_dim..(r + 1) * in_dim];
+                    let mut y_ref = 0.0f64;
+                    let mut y_q = 0.0f64;
+                    for c in 0..in_dim {
+                        y_ref += f64::from(wr[c]) * f64::from(xr[c]);
+                        y_q += f64::from(wqr[c]) * f64::from(xq[c]);
+                    }
+                    let d = y_q - y_ref;
+                    mse += d * d;
+                }
+            }
+            mse / ((n_eval * n_rows) as f64)
+        };
+
+        for fmt in [MoeMatrixFormat::AbsVq4d256, MoeMatrixFormat::AbsVq8d256] {
+            let (uc_c, uc_s) =
+                quantize_f32_rows_full_ldlq(fmt, &weights, n_rows, in_dim, 8, &uncomp_factors)
+                    .unwrap();
+            let (co_c, co_s) =
+                quantize_f32_rows_full_ldlq(fmt, &weights, n_rows, in_dim, 8, &comp_factors)
+                    .unwrap();
+            assert_eq!(uc_c.len(), co_c.len());
+            assert_eq!(uc_s.len(), co_s.len());
+
+            let w_uncomp = dequant_absvq_slab_f32(fmt, &uc_c, &uc_s, n_rows, in_dim);
+            let w_comp = dequant_absvq_slab_f32(fmt, &co_c, &co_s, n_rows, in_dim);
+            let mse_uncomp = eval_drifted_mse(&w_uncomp);
+            let mse_comp = eval_drifted_mse(&w_comp);
+            let reduction_pct = 100.0 * (1.0 - mse_comp / mse_uncomp.max(1e-30));
+            eprintln!(
+                "[ldlq compensated] {fmt:?}: held-out drifted MSE {mse_uncomp:.6} -> {mse_comp:.6} (-{reduction_pct:.1}%)"
+            );
+            assert!(
+                mse_comp < mse_uncomp * 0.55,
+                "{fmt:?}: expected compensated LDLQ to cut held-out drifted MSE by >45%, got {mse_uncomp:.6} -> {mse_comp:.6} (-{reduction_pct:.1}%)"
+            );
         }
     }
 }

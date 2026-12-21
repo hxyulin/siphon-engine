@@ -12,12 +12,15 @@ use clap::{Arg, ArgAction, Command, ValueHint, value_parser};
 use siphon_runtime::{
     dsv41_eval::{
         DEFAULT_OOD_EVAL_CORPUS, DSparkQuantEvalVariant, Dfly2QuantEvalVariant,
-        Dsv41EvalQuantOverride, Dsv41MultiRecipeEvalConfig, Dsv41StreamingEvalConfig,
-        eval_dfly2_quant_dirs, eval_dspark_quant_from_dir, eval_dsv41_multi_recipe_streaming,
-        eval_dsv41_streaming, format_multi_recipe_table, profile_dsv41_layer_sensitivity,
-        solve_dsv41_layer_knapsack,
+        Dsv41EvalQuantOverride, Dsv41MultiRecipeEvalConfig, Dsv41SensitivityProfile,
+        Dsv41StreamingEvalConfig, eval_dfly2_quant_dirs, eval_dspark_quant_from_dir,
+        eval_dsv41_multi_recipe_streaming, eval_dsv41_streaming, format_multi_recipe_table,
+        profile_dsv41_expert_freq_gpu, profile_dsv41_layer_sensitivity, solve_dsv41_layer_knapsack,
     },
-    dsv41_ldlq::{DEFAULT_LDLQ_CALIBRATION_CORPUS, Dsv41LdlqConfig},
+    dsv41_ldlq::{
+        DEFAULT_LDLQ_CALIBRATION_CORPUS, DEFAULT_LDLQ_COMP_ALPHA, DEFAULT_LDLQ_COMP_DAMP,
+        Dsv41LdlqConfig,
+    },
     dsv41_pack::{Dsv41PackOptions, Dsv41PackRecipe, pack_dfly2_dir, pack_dsv41_checkpoint},
 };
 
@@ -268,6 +271,28 @@ pub(crate) fn eval_dsv41_command() -> Command {
                 .help("Maximum disjoint calibration tokens used per layer to build Hybrid LDLQ Hessians (default 512)"),
         )
         .arg(
+            Arg::new("ldlq_compensated")
+                .long("ldlq-compensated")
+                .action(ArgAction::SetTrue)
+                .help("Enable cross-layer & intra-layer shrinkage-safe ridge drift compensation during Hybrid LDLQ (0.00 bpw extra)"),
+        )
+        .arg(
+            Arg::new("ldlq_comp_alpha")
+                .long("ldlq-comp-alpha")
+                .value_name("ALPHA")
+                .default_value("0.75")
+                .value_parser(value_parser!(f32))
+                .help("Blending strength alpha in [0, 1] for --ldlq-compensated (default 0.75)"),
+        )
+        .arg(
+            Arg::new("ldlq_comp_damp")
+                .long("ldlq-comp-damp")
+                .value_name("LAMBDA")
+                .default_value("1.0")
+                .value_parser(value_parser!(f32))
+                .help("Relative ridge damping on Delta W for --ldlq-compensated (default 1.0)"),
+        )
+        .arg(
             Arg::new("cal_corpus_file")
                 .long("cal-corpus-file")
                 .value_name("PATH")
@@ -276,12 +301,28 @@ pub(crate) fn eval_dsv41_command() -> Command {
                 .help("Optional separate calibration corpus for Hybrid LDLQ (defaults to built-in multi-domain calibration corpus disjoint from OOD eval)"),
         )
         .arg(
+            Arg::new("profile_expert_freq")
+                .long("profile-expert-freq")
+                .value_name("OUT_JSON")
+                .value_hint(ValueHint::FilePath)
+                .value_parser(value_parser!(PathBuf))
+                .help("Run 1-pass 40-layer raw GPU expert frequency & LRU cache-hit profiler and write JSON report to OUT_JSON"),
+        )
+        .arg(
             Arg::new("profile_sensitivity")
                 .long("profile-sensitivity")
                 .value_name("OUT_JSON")
                 .value_hint(ValueHint::FilePath)
                 .value_parser(value_parser!(PathBuf))
                 .help("Run 1-pass 40-layer OOD sensitivity profiler (disjoint cal/eval) and write JSON profile to OUT_JSON"),
+        )
+        .arg(
+            Arg::new("solve_knapsack")
+                .long("solve-knapsack")
+                .value_name("PROFILE_JSON")
+                .value_hint(ValueHint::FilePath)
+                .value_parser(value_parser!(PathBuf))
+                .help("Solve optimal per-layer schedules from an existing --profile-sensitivity JSON without re-profiling"),
         )
         .arg(
             Arg::new("knapsack_budgets")
@@ -550,8 +591,17 @@ pub(crate) fn run_eval_dsv41(mut matches: clap::ArgMatches) -> Result<()> {
     let ldlq_cal_tokens = matches
         .remove_one::<usize>("ldlq_cal_tokens")
         .unwrap_or(512);
+    let ldlq_compensated = matches.get_flag("ldlq_compensated");
+    let ldlq_comp_alpha = matches
+        .remove_one::<f32>("ldlq_comp_alpha")
+        .unwrap_or(DEFAULT_LDLQ_COMP_ALPHA);
+    let ldlq_comp_damp = matches
+        .remove_one::<f32>("ldlq_comp_damp")
+        .unwrap_or(DEFAULT_LDLQ_COMP_DAMP);
     let cal_corpus_file = matches.remove_one::<PathBuf>("cal_corpus_file");
+    let profile_expert_freq_out = matches.remove_one::<PathBuf>("profile_expert_freq");
     let profile_sensitivity_out = matches.remove_one::<PathBuf>("profile_sensitivity");
+    let solve_knapsack_in = matches.remove_one::<PathBuf>("solve_knapsack");
     let knapsack_budgets: Option<Vec<f64>> = matches
         .remove_many::<f64>("knapsack_budgets")
         .map(Iterator::collect);
@@ -559,6 +609,9 @@ pub(crate) fn run_eval_dsv41(mut matches: clap::ArgMatches) -> Result<()> {
         enabled: ldlq_flag,
         damp: ldlq_damp,
         cal_tokens: ldlq_cal_tokens,
+        compensated: ldlq_compensated,
+        comp_alpha: ldlq_comp_alpha,
+        comp_damp: ldlq_comp_damp,
         ..Dsv41LdlqConfig::default()
     };
     let drafter_opt = matches.remove_one::<String>("drafter");
@@ -580,6 +633,35 @@ pub(crate) fn run_eval_dsv41(mut matches: clap::ArgMatches) -> Result<()> {
         ldlq_cal_tokens,
         DEFAULT_LDLQ_CALIBRATION_CORPUS,
     )?;
+
+    if let Some(profile_path) = solve_knapsack_in {
+        let profile = Dsv41SensitivityProfile::load_json(&profile_path)?;
+        let budgets = knapsack_budgets.ok_or_else(|| {
+            anyhow::anyhow!("--knapsack-budgets <GIB_LIST> is required with --solve-knapsack")
+        })?;
+        let parent = profile_path.parent().unwrap_or_else(|| Path::new("."));
+        for target_gib in budgets {
+            let use_dense_nvfp4 = dense_nvfp4_flag;
+            #[expect(clippy::cast_sign_loss, reason = "target_gib is clamped non-negative")]
+            let gib_tag = target_gib.max(0.0).round() as u64;
+            let suffix = if use_dense_nvfp4 { "_dnvfp4" } else { "" };
+            let name = format!("knapsack-{gib_tag}gib{suffix}");
+            let (sched, actual_gib, est_err) =
+                solve_dsv41_layer_knapsack(&profile, target_gib, use_dense_nvfp4, &name)?;
+            let out_sched = parent.join(format!("schedule_{gib_tag}gib{suffix}.json"));
+            sched.save_json(&out_sched)?;
+            eprintln!(
+                "[knapsack] {name}: target={target_gib:.1} GiB -> actual={actual_gib:.1} GiB (dense_nvfp4={use_dense_nvfp4}, sum_rel_mse={est_err:.4e}) -> {}",
+                out_sched.display()
+            );
+        }
+        return Ok(());
+    }
+
+    if let Some(out_json) = profile_expert_freq_out {
+        let _profile = profile_dsv41_expert_freq_gpu(&model_dir, &tokens, &out_json)?;
+        return Ok(());
+    }
 
     if let Some(out_json) = profile_sensitivity_out {
         eprintln!(
@@ -603,13 +685,14 @@ pub(crate) fn run_eval_dsv41(mut matches: clap::ArgMatches) -> Result<()> {
         if let Some(budgets) = knapsack_budgets {
             let parent = out_json.parent().unwrap_or_else(|| Path::new("."));
             for target_gib in budgets {
-                let use_dense_nvfp4 = dense_nvfp4_flag || target_gib < 150.0;
+                let use_dense_nvfp4 = dense_nvfp4_flag;
                 #[expect(clippy::cast_sign_loss, reason = "target_gib is clamped non-negative")]
                 let gib_tag = target_gib.max(0.0).round() as u64;
-                let name = format!("knapsack-{gib_tag}gib");
+                let suffix = if use_dense_nvfp4 { "_dnvfp4" } else { "" };
+                let name = format!("knapsack-{gib_tag}gib{suffix}");
                 let (sched, actual_gib, est_err) =
                     solve_dsv41_layer_knapsack(&profile, target_gib, use_dense_nvfp4, &name)?;
-                let out_sched = parent.join(format!("schedule_{gib_tag}gib.json"));
+                let out_sched = parent.join(format!("schedule_{gib_tag}gib{suffix}.json"));
                 sched.save_json(&out_sched)?;
                 eprintln!(
                     "[knapsack] {name}: target={target_gib:.1} GiB -> actual={actual_gib:.1} GiB (dense_nvfp4={use_dense_nvfp4}, sum_rel_mse={est_err:.4e}) -> {}",

@@ -1132,6 +1132,7 @@ fn multi_recipe_streaming_with_ldlq_reduces_kl_on_synthetic_4layer() {
         damp: 0.20,
         cal_tokens: 64,
         min_expert_tokens: 4,
+        ..Dsv41LdlqConfig::default()
     };
     let reps = eval_dsv41_multi_recipe_streaming(&mcfg, &tokens).unwrap();
     let table = format_multi_recipe_table(&reps);
@@ -1174,6 +1175,7 @@ fn multi_recipe_streaming_with_ldlq_reduces_kl_on_synthetic_4layer() {
         damp: 0.20,
         cal_tokens: 64,
         min_expert_tokens: 4,
+        ..Dsv41LdlqConfig::default()
     };
     let global_reps = eval_dsv41_multi_recipe_streaming(&global_cfg, &tokens).unwrap();
     assert_eq!(global_reps[1].label, "spark-2x-2.4bpw-asym+ldlq");

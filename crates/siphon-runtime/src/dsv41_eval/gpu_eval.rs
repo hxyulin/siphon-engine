@@ -21,7 +21,9 @@ use crate::{
         weights::{Dsv41LayerWeights, Dsv41LinearWeight, Dsv41ModelWeights},
     },
     dsv41_ldlq::{
-        Dsv41LdlqConfig, collect_layer_ldlq_factors, collect_layer_ldlq_factors_from_gpu_swiglu,
+        Block256LdlqFactors, Dsv41LdlqConfig, LayerLdlqFactors, collect_layer_ldlq_factors,
+        collect_layer_ldlq_factors_from_gpu_swiglu, collect_w2_ldlq_factors_from_gpu_swiglu,
+        collect_w13_ldlq_factors_compensated,
     },
     dsv41_pack::AutoAbsVqQuantizer,
 };
@@ -82,10 +84,16 @@ pub(super) fn build_init_h_bf16(
 /// Runs ONE decoder layer `lw` across all `R` recipes on CUDA GPU, uploading each dense variant
 /// and each unique `(proj, format, group_shift, ldlq)` routed-expert slab ONCE and evicting GPU
 /// slabs immediately after their last group finishes (`< 15 GiB` peak GPU RAM for compact slabs).
+///
+/// When `ldlq_cfg.compensated` is enabled and `cal_state` + `cal_states_q` are provided, each
+/// `+ldlq` recipe maintains its own drifted calibration trajectory `cal_states_q[r]` (initialized
+/// with the exact same disjoint `cal_tokens` as `cal_state`, zero eval leakage) and applies
+/// Cross-Layer Ridge Drift Compensation on `W1`/`W3` plus Intra-Layer quantized-SwiGLU `H_w2`
+/// calibration on `W2`.
 #[expect(
     clippy::too_many_lines,
     clippy::too_many_arguments,
-    reason = "coordinates GPU dense upload, per-recipe pre-MoE + router active masks, optional Hybrid LDLQ calibration, VRAM-ordered slab sharing, and immediate GPU slab eviction"
+    reason = "coordinates GPU dense upload, per-recipe pre-MoE + router active masks, optional Hybrid LDLQ + drift-compensated calibration, VRAM-ordered slab sharing, and immediate GPU slab eviction"
 )]
 pub(super) fn run_multi_recipe_layer_gpu(
     cfg: &Dsv41Config,
@@ -96,6 +104,8 @@ pub(super) fn run_multi_recipe_layer_gpu(
     auto_quant: &AutoAbsVqQuantizer,
     ldlq_cfg: &Dsv41LdlqConfig,
     mut cal_state: Option<&mut crate::dsv41::cuda::Dsv41CudaStreamRecipeState>,
+    cal_states_q: &mut [Option<crate::dsv41::cuda::Dsv41CudaStreamRecipeState>],
+    cal_seq_len: usize,
 ) -> Result<(f64, f64)> {
     let r_count = recipes.len();
     let dense_flags: Vec<bool> = recipes
@@ -103,6 +113,13 @@ pub(super) fn run_multi_recipe_layer_gpu(
         .map(|r| r.as_ref().is_some_and(Dsv41EvalQuantOverride::dense_nvfp4))
         .collect();
     let raw_recipe_idx = recipes.iter().position(Option::is_none);
+    let use_compensated =
+        ldlq_cfg.compensated && cal_state.is_some() && cal_states_q.len() == r_count;
+    let is_comp_recipe: Vec<bool> = (0..r_count)
+        .map(|r| use_compensated && cal_states_q[r].is_some())
+        .collect();
+    let any_comp_recipe = is_comp_recipe.iter().any(|&b| b);
+
     let need_dense_raw = dense_flags.iter().any(|&f| !f) || cal_state.is_some();
     let need_dense_nvfp4 = dense_flags.iter().any(|&f| f);
 
@@ -119,7 +136,8 @@ pub(super) fn run_multi_recipe_layer_gpu(
     };
     let mut quant_secs = q_t0.elapsed().as_secs_f64();
 
-    // 1. Run GPU pre-MoE for every recipe, collecting exact active-expert masks from GPU router.
+    // 1. Run GPU pre-MoE for every recipe (and drifted calibration states when compensated),
+    //    collecting exact active-expert masks from the GPU router.
     let fwd_t0 = Instant::now();
     let mut active_masks = Vec::with_capacity(r_count);
     for r in 0..r_count {
@@ -133,12 +151,28 @@ pub(super) fn run_multi_recipe_layer_gpu(
     if let Some(cs) = cal_state.as_mut() {
         let _ = cuda_eval.run_layer_pre_moe(dense_raw.as_ref().expect("dense_raw uploaded"), cs)?;
     }
+    let mut cal_q_masks: Vec<Option<Vec<bool>>> = vec![None; r_count];
+    if any_comp_recipe {
+        for r in 0..r_count {
+            if let Some(cs_q) = cal_states_q[r].as_mut() {
+                let dense = if dense_flags[r] {
+                    dense_nvfp4.as_ref().expect("dense_nvfp4 uploaded")
+                } else {
+                    dense_raw.as_ref().expect("dense_raw uploaded")
+                };
+                cal_q_masks[r] = Some(cuda_eval.run_layer_pre_moe(dense, cs_q)?);
+            }
+        }
+    }
     let mut fwd_secs = fwd_t0.elapsed().as_secs_f64();
 
-    // 2. Group recipes by `(w1_key, w3_key, w2_key)`, ordered Raw -> Compact Quant.
+    // 2. Group non-compensated recipes by `(w1_key, w3_key, w2_key)`, ordered Raw -> Compact Quant.
     let mut group_map: BTreeMap<(u8, MoeSlabKey, MoeSlabKey, MoeSlabKey), Vec<usize>> =
         BTreeMap::new();
     for (r, ov) in recipes.iter().enumerate() {
+        if is_comp_recipe[r] {
+            continue;
+        }
         let t = recipe_slab_triple(lw, ov.as_ref(), cfg.num_hidden_layers);
         let prio = slab_triple_priority(t);
         group_map.entry((prio, t.0, t.1, t.2)).or_default().push(r);
@@ -174,14 +208,16 @@ pub(super) fn run_multi_recipe_layer_gpu(
     }
 
     // Advance `cal_state` FIRST on GPU with raw NVFP4 weights so we capture GPU-computed routed
-    // SwiGLU activations (`~0.15s` GPU vs `~8-10s` CPU `W1`/`W3` replay) for Hybrid LDLQ!
-    // When group 0 is `(Raw, Raw, Raw)`, keep the uploaded raw slabs in `gpu_slabs` so group 0
-    // reuses them directly without uploading twice.
+    // SwiGLU activations (`~0.15s` GPU vs `~8-10s` CPU `W1`/`W3` replay) for Hybrid LDLQ, and
+    // download reference `x_ref` for Cross-Layer Ridge Drift Compensation when enabled.
     let mut gpu_slabs: BTreeMap<(u8, MoeSlabKey), Dsv41CudaStreamExpertSlab> = BTreeMap::new();
     let cal_reuses_raw_group = cal_state.is_some()
         && groups.first().is_some_and(|&(t, _)| {
             matches!(t, (MoeSlabKey::Raw, MoeSlabKey::Raw, MoeSlabKey::Raw))
         });
+
+    let mut x_ref_cal: Option<(Vec<f32>, usize)> = None;
+    let mut probe_raw_w2: Option<Dsv41CudaStreamExpertSlab> = None;
 
     let ldlq_factors = if let Some(cs) = cal_state.as_mut() {
         let qt = Instant::now();
@@ -199,6 +235,11 @@ pub(super) fn run_multi_recipe_layer_gpu(
         )?;
         cuda_eval.synchronize()?;
         fwd_secs += ft.elapsed().as_secs_f64();
+        if any_comp_recipe {
+            let qt = Instant::now();
+            x_ref_cal = Some(cuda_eval.download_recipe_x_in_f32(cs, ldlq_cfg.cal_tokens)?);
+            quant_secs += qt.elapsed().as_secs_f64();
+        }
         let factors = if any_ldlq {
             let qt = Instant::now();
             let capture = cuda_eval.capture_last_moe_swiglu(
@@ -224,6 +265,8 @@ pub(super) fn run_multi_recipe_layer_gpu(
             gpu_slabs.insert((0, MoeSlabKey::Raw), raw_w1);
             gpu_slabs.insert((1, MoeSlabKey::Raw), raw_w3);
             gpu_slabs.insert((2, MoeSlabKey::Raw), raw_w2);
+        } else if any_comp_recipe {
+            probe_raw_w2 = Some(raw_w2);
         }
         factors
     } else if any_ldlq {
@@ -233,14 +276,14 @@ pub(super) fn run_multi_recipe_layer_gpu(
         } else {
             &recipe_states[0]
         };
-        let (x_ffn, cal_seq_len) =
+        let (x_ffn, cal_seq_n) =
             cuda_eval.download_recipe_x_in_f32(cal_src, ldlq_cfg.cal_tokens)?;
         let w2_mask = (!w2_ldlq_active.is_empty()).then_some(w2_ldlq_active.as_slice());
         let factors = collect_layer_ldlq_factors(
             cfg,
             lw,
             &x_ffn,
-            cal_seq_len,
+            cal_seq_n,
             ldlq_cfg.damp,
             ldlq_cfg.min_expert_tokens,
             w2_mask,
@@ -251,8 +294,8 @@ pub(super) fn run_multi_recipe_layer_gpu(
         None
     };
 
-    // 3. Execute each group, quantizing & uploading each unique slab ONCE and dropping as soon as
-    //    its last consumer group completes.
+    // 3. Execute each non-compensated group, quantizing & uploading each unique slab ONCE and
+    //    dropping as soon as its last consumer group completes.
     for (gi, &((k1, k3, k2), ref rs)) in groups.iter().enumerate() {
         for (p_idx, key) in [(0u8, k1), (1u8, k3), (2u8, k2)] {
             if let std::collections::btree_map::Entry::Vacant(entry) = gpu_slabs.entry((p_idx, key))
@@ -305,19 +348,201 @@ pub(super) fn run_multi_recipe_layer_gpu(
         cuda_eval.synchronize()?;
         fwd_secs += ft.elapsed().as_secs_f64();
 
-        // Immediately evict slabs whose last consumer group was `gi`.
+        // Immediately evict slabs whose last consumer group was `gi` (retaining `(2, Raw)` if
+        // compensated recipes still need `raw_w2` for intra-layer SwiGLU probing).
         let evict_keys: Vec<(u8, MoeSlabKey)> = gpu_slabs
             .keys()
             .copied()
-            .filter(|k| last_group.get(k).copied() == Some(gi))
+            .filter(|k| {
+                last_group.get(k).copied() == Some(gi)
+                    && !(any_comp_recipe && *k == (2, MoeSlabKey::Raw))
+            })
             .collect();
         for ek in evict_keys {
             gpu_slabs.remove(&ek);
         }
     }
 
-    cuda_eval.synchronize()?;
+    if any_comp_recipe && probe_raw_w2.is_none() {
+        probe_raw_w2 = gpu_slabs.remove(&(2, MoeSlabKey::Raw));
+    }
     drop(gpu_slabs);
+
+    // 4. Execute each drift-compensated `+ldlq` recipe `r` with its own drifted calibration
+    //    trajectory `cal_states_q[r]`:
+    //    - Stage A: build `w13` (`H_qq` Cholesky + shrinkage-safe `comp_rot` from `(x_q, x_ref)`)
+    //      and quantize/upload `q_w1` & `q_w3`.
+    //    - Stage B: probe `(q_w1, raw_w2, q_w3)` on `cal_states_q[r]` (non-mutating) to capture
+    //      exact intra-layer quantized SwiGLU activations for per-expert Block-256 `H_w2`, then
+    //      quantize/upload `q_w2`.
+    //    - Stage C: advance both `recipe_states[r]` (eval) and `cal_states_q[r]` (drifted cal)
+    //      through `run_layer_moe` using `(q_w1, q_w2, q_w3)` and immediately evict the slabs.
+    if any_comp_recipe {
+        let (x_ref_full, ref_seq_len) = x_ref_cal
+            .as_ref()
+            .expect("x_ref_cal downloaded for compensated LDLQ");
+        let raw_w2_for_probe = if let Some(slab) = probe_raw_w2 {
+            slab
+        } else {
+            cuda_eval.upload_expert_slab(&lw.ffn.experts_w2)?
+        };
+        let dummy_ref_h = vec![0.0f32; cal_seq_len * cfg.hc_mult * cfg.hidden_size];
+        let n_exp = lw.ffn.experts_w1.num_experts();
+        let inter_dim = lw.ffn.experts_w1.out_dim();
+
+        for r in 0..r_count {
+            if !is_comp_recipe[r] {
+                continue;
+            }
+            let cs_q = cal_states_q[r]
+                .as_mut()
+                .expect("compensated recipe has cal_state_q");
+            let dense_r = if dense_flags[r] {
+                dense_nvfp4.as_ref().expect("dense_nvfp4 uploaded")
+            } else {
+                dense_raw.as_ref().expect("dense_raw uploaded")
+            };
+            let (k1, k3, k2) = recipe_slab_triple(lw, recipes[r].as_ref(), cfg.num_hidden_layers);
+
+            // Merge BOTH eval active mask and drifted-cal active mask so zero experts routed by
+            // `cs_q` are dropped when advancing `cs_q` through `run_layer_moe`.
+            let mut merged_mask = active_masks[r].clone();
+            if let Some(ref cm) = cal_q_masks[r] {
+                merge_active_mask(&mut merged_mask, cm);
+            }
+
+            let qt = Instant::now();
+            let (x_q_full, q_seq_len) =
+                cuda_eval.download_recipe_x_in_f32(cs_q, ldlq_cfg.cal_tokens)?;
+            let comp_seq = q_seq_len.min(*ref_seq_len);
+            let comp_elems = comp_seq * cfg.hidden_size;
+            let w13 = collect_w13_ldlq_factors_compensated(
+                &x_q_full[..comp_elems],
+                &x_ref_full[..comp_elems],
+                comp_seq,
+                cfg.hidden_size,
+                ldlq_cfg.damp,
+                ldlq_cfg.comp_alpha,
+                ldlq_cfg.comp_damp,
+            );
+            let mut comp_factors = LayerLdlqFactors {
+                w13,
+                w2_pooled: Block256LdlqFactors::identity(inter_dim, ldlq_cfg.damp),
+                w2_experts: Vec::new(),
+                num_dedicated_w2_experts: 0,
+                num_pooled_w2_experts: n_exp,
+            };
+
+            let slab_w1 = match k1 {
+                MoeSlabKey::Raw => cuda_eval.upload_expert_slab(&lw.ffn.experts_w1)?,
+                MoeSlabKey::Quant {
+                    fmt,
+                    group_shift: gs,
+                    ldlq,
+                } => {
+                    let ldlq_ctx = ldlq.then_some((proj_from_idx(0), &comp_factors));
+                    let q_host = quantize_expert_slab_on_the_fly(
+                        &lw.ffn.experts_w1,
+                        fmt,
+                        gs,
+                        auto_quant,
+                        Some(&merged_mask),
+                        ldlq_ctx,
+                    )?;
+                    cuda_eval.upload_expert_slab(&q_host)?
+                }
+            };
+            let slab_w3 = match k3 {
+                MoeSlabKey::Raw => cuda_eval.upload_expert_slab(&lw.ffn.experts_w3)?,
+                MoeSlabKey::Quant {
+                    fmt,
+                    group_shift: gs,
+                    ldlq,
+                } => {
+                    let ldlq_ctx = ldlq.then_some((proj_from_idx(1), &comp_factors));
+                    let q_host = quantize_expert_slab_on_the_fly(
+                        &lw.ffn.experts_w3,
+                        fmt,
+                        gs,
+                        auto_quant,
+                        Some(&merged_mask),
+                        ldlq_ctx,
+                    )?;
+                    cuda_eval.upload_expert_slab(&q_host)?
+                }
+            };
+            quant_secs += qt.elapsed().as_secs_f64();
+
+            let slab_w2 = match k2 {
+                MoeSlabKey::Raw => None,
+                MoeSlabKey::Quant {
+                    fmt,
+                    group_shift: gs,
+                    ldlq,
+                } => {
+                    let qt_w2 = Instant::now();
+                    if ldlq {
+                        // Non-mutating GPU probe with `(slab_w1, raw_w2, slab_w3)` on `cs_q` captures
+                        // exact intra-layer quantized SwiGLU activations `silu(Q_W1 x_q)*(Q_W3 x_q)`.
+                        let _ = cuda_eval.eval_layer_moe_probe_rel_err(
+                            dense_r,
+                            &slab_w1,
+                            &raw_w2_for_probe,
+                            &slab_w3,
+                            cs_q,
+                            &dummy_ref_h,
+                        )?;
+                        cuda_eval.synchronize()?;
+                        let capture_q = cuda_eval.capture_last_moe_swiglu(
+                            cs_q,
+                            lw.layer_id,
+                            n_exp,
+                            ldlq_cfg.cal_tokens,
+                        )?;
+                        let (w2_pooled, w2_experts, n_ded, n_pool) =
+                            collect_w2_ldlq_factors_from_gpu_swiglu(
+                                cfg,
+                                &capture_q,
+                                ldlq_cfg.damp,
+                                ldlq_cfg.min_expert_tokens,
+                                Some(&merged_mask),
+                            );
+                        comp_factors.w2_pooled = w2_pooled;
+                        comp_factors.w2_experts = w2_experts;
+                        comp_factors.num_dedicated_w2_experts = n_ded;
+                        comp_factors.num_pooled_w2_experts = n_pool;
+                    }
+                    let ldlq_ctx = ldlq.then_some((proj_from_idx(2), &comp_factors));
+                    let q_host = quantize_expert_slab_on_the_fly(
+                        &lw.ffn.experts_w2,
+                        fmt,
+                        gs,
+                        auto_quant,
+                        Some(&merged_mask),
+                        ldlq_ctx,
+                    )?;
+                    let slab = cuda_eval.upload_expert_slab(&q_host)?;
+                    quant_secs += qt_w2.elapsed().as_secs_f64();
+                    Some(slab)
+                }
+            };
+
+            let ft = Instant::now();
+            let w2_ref = slab_w2.as_ref().unwrap_or(&raw_w2_for_probe);
+            cuda_eval.run_layer_moe(dense_r, &slab_w1, w2_ref, &slab_w3, &mut recipe_states[r])?;
+            cuda_eval.run_layer_moe(dense_r, &slab_w1, w2_ref, &slab_w3, cs_q)?;
+            cuda_eval.synchronize()?;
+            fwd_secs += ft.elapsed().as_secs_f64();
+            drop(slab_w2);
+            drop(slab_w3);
+            drop(slab_w1);
+        }
+        drop(raw_w2_for_probe);
+    } else {
+        drop(probe_raw_w2);
+    }
+
+    cuda_eval.synchronize()?;
     drop(dense_raw);
     drop(dense_nvfp4);
     Ok((quant_secs, fwd_secs))

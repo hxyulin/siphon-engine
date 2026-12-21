@@ -715,12 +715,7 @@ impl Dsv41PackOptions {
             include_vision: true,
             delta_from: None,
             only_matrix: None,
-            ldlq: Dsv41LdlqConfig {
-                enabled: false,
-                damp: crate::dsv41_ldlq::DEFAULT_LDLQ_DAMP,
-                cal_tokens: crate::dsv41_ldlq::DEFAULT_LDLQ_CAL_TOKENS,
-                min_expert_tokens: crate::dsv41_ldlq::DEFAULT_MIN_EXPERT_TOKENS,
-            },
+            ldlq: Dsv41LdlqConfig::disabled(),
             ldlq_tokens: None,
         }
     }
@@ -734,12 +729,7 @@ impl Dsv41PackOptions {
             include_vision: start_layer == 0,
             delta_from: None,
             only_matrix: None,
-            ldlq: Dsv41LdlqConfig {
-                enabled: false,
-                damp: crate::dsv41_ldlq::DEFAULT_LDLQ_DAMP,
-                cal_tokens: crate::dsv41_ldlq::DEFAULT_LDLQ_CAL_TOKENS,
-                min_expert_tokens: crate::dsv41_ldlq::DEFAULT_MIN_EXPERT_TOKENS,
-            },
+            ldlq: Dsv41LdlqConfig::disabled(),
             ldlq_tokens: None,
         }
     }

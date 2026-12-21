@@ -524,19 +524,51 @@ pub(super) fn eval_dsv41_multi_recipe_streaming_inner(
                 for _ in 0..effective_recipes.len() {
                     states.push(eval.new_recipe_state(&init_h)?);
                 }
-                let cal_state = if any_ldlq {
+                let (cal_state, cal_states_q, cal_seq_len) = if any_ldlq {
                     if let Some(ct) = cal_tokens_slice {
                         let init_cal_h = build_init_h_bf16(&cfg, &embed, ct)?;
-                        Some(eval.new_recipe_state_for_tokens(ct, &init_cal_h)?)
-                    } else if !effective_recipes.iter().any(Option::is_none) {
-                        Some(eval.new_recipe_state(&init_h)?)
+                        let ref_st = eval.new_recipe_state_for_tokens(ct, &init_cal_h)?;
+                        let q_sts = if eval_cfg.ldlq.compensated {
+                            let mut v = Vec::with_capacity(effective_recipes.len());
+                            for ov in &effective_recipes {
+                                if ov.as_ref().is_some_and(Dsv41EvalQuantOverride::uses_ldlq) {
+                                    v.push(Some(
+                                        eval.new_recipe_state_for_tokens(ct, &init_cal_h)?,
+                                    ));
+                                } else {
+                                    v.push(None);
+                                }
+                            }
+                            v
+                        } else {
+                            Vec::new()
+                        };
+                        (Some(ref_st), q_sts, ct.len())
+                    } else if eval_cfg.ldlq.compensated
+                        || !effective_recipes.iter().any(Option::is_none)
+                    {
+                        let ref_st = eval.new_recipe_state(&init_h)?;
+                        let q_sts = if eval_cfg.ldlq.compensated {
+                            let mut v = Vec::with_capacity(effective_recipes.len());
+                            for ov in &effective_recipes {
+                                if ov.as_ref().is_some_and(Dsv41EvalQuantOverride::uses_ldlq) {
+                                    v.push(Some(eval.new_recipe_state(&init_h)?));
+                                } else {
+                                    v.push(None);
+                                }
+                            }
+                            v
+                        } else {
+                            Vec::new()
+                        };
+                        (Some(ref_st), q_sts, tokens.len())
                     } else {
-                        None
+                        (None, Vec::new(), 0)
                     }
                 } else {
-                    None
+                    (None, Vec::new(), 0)
                 };
-                Some((eval, states, cal_state))
+                Some((eval, states, cal_state, cal_states_q, cal_seq_len))
             }
             Err(err) => {
                 if require_gpu {
@@ -625,30 +657,38 @@ pub(super) fn eval_dsv41_multi_recipe_streaming_inner(
         let io_secs = lt0.elapsed().as_secs_f64();
 
         #[cfg(any(target_os = "linux", target_os = "windows"))]
-        let (quant_secs, fwd_secs) =
-            if let Some((ref mut cuda_eval, ref mut states, ref mut cal_state)) = gpu_ctx {
-                run_multi_recipe_layer_gpu(
-                    &cfg,
-                    &lw,
-                    &effective_recipes,
-                    cuda_eval,
-                    states,
-                    &auto_quant,
-                    &eval_cfg.ldlq,
-                    cal_state.as_mut(),
-                )?
-            } else {
-                let runners = cpu_runners.as_mut().expect("cpu runners initialized");
-                run_multi_recipe_layer_cpu(
-                    &cfg,
-                    &mut lw,
-                    &effective_recipes,
-                    runners,
-                    &auto_quant,
-                    &eval_cfg.ldlq,
-                    cpu_cal_runner.as_mut(),
-                )?
-            };
+        let (quant_secs, fwd_secs) = if let Some((
+            ref mut cuda_eval,
+            ref mut states,
+            ref mut cal_state,
+            ref mut cal_states_q,
+            cal_seq_len,
+        )) = gpu_ctx
+        {
+            run_multi_recipe_layer_gpu(
+                &cfg,
+                &lw,
+                &effective_recipes,
+                cuda_eval,
+                states,
+                &auto_quant,
+                &eval_cfg.ldlq,
+                cal_state.as_mut(),
+                cal_states_q,
+                cal_seq_len,
+            )?
+        } else {
+            let runners = cpu_runners.as_mut().expect("cpu runners initialized");
+            run_multi_recipe_layer_cpu(
+                &cfg,
+                &mut lw,
+                &effective_recipes,
+                runners,
+                &auto_quant,
+                &eval_cfg.ldlq,
+                cpu_cal_runner.as_mut(),
+            )?
+        };
         #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         let (quant_secs, fwd_secs) = {
             let runners = cpu_runners.as_mut().expect("cpu runners initialized");
@@ -692,15 +732,16 @@ pub(super) fn eval_dsv41_multi_recipe_streaming_inner(
     let head_w = reader.load_linear("head")?;
 
     #[cfg(any(target_os = "linux", target_os = "windows"))]
-    let all_logits: Vec<Vec<f32>> = if let Some((ref mut cuda_eval, ref mut states, _)) = gpu_ctx {
-        cuda_eval.finish_logits(&norm_w, &head_w, states)?
-    } else {
-        let runners = cpu_runners.as_ref().expect("cpu runners initialized");
-        runners
-            .iter()
-            .map(|r| r.finish_logits(&cfg, &norm_w, &head_w))
-            .collect()
-    };
+    let all_logits: Vec<Vec<f32>> =
+        if let Some((ref mut cuda_eval, ref mut states, _, _, _)) = gpu_ctx {
+            cuda_eval.finish_logits(&norm_w, &head_w, states)?
+        } else {
+            let runners = cpu_runners.as_ref().expect("cpu runners initialized");
+            runners
+                .iter()
+                .map(|r| r.finish_logits(&cfg, &norm_w, &head_w))
+                .collect()
+        };
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     let all_logits: Vec<Vec<f32>> = {
         let runners = cpu_runners.as_ref().expect("cpu runners initialized");
@@ -845,10 +886,26 @@ pub fn eval_dsv41_multi_recipe_weights_with_ldlq(
         for _ in 0..effective_recipes.len() {
             states.push(cuda_eval.new_recipe_state(&init_h)?);
         }
-        let mut cal_state = if any_ldlq && !effective_recipes.iter().any(Option::is_none) {
-            Some(cuda_eval.new_recipe_state(&init_h)?)
+        let (mut cal_state, mut cal_states_q, cal_seq_len) = if any_ldlq
+            && (ldlq_cfg.compensated || !effective_recipes.iter().any(Option::is_none))
+        {
+            let ref_st = cuda_eval.new_recipe_state(&init_h)?;
+            let q_sts = if ldlq_cfg.compensated {
+                let mut v = Vec::with_capacity(effective_recipes.len());
+                for ov in &effective_recipes {
+                    if ov.as_ref().is_some_and(Dsv41EvalQuantOverride::uses_ldlq) {
+                        v.push(Some(cuda_eval.new_recipe_state(&init_h)?));
+                    } else {
+                        v.push(None);
+                    }
+                }
+                v
+            } else {
+                Vec::new()
+            };
+            (Some(ref_st), q_sts, tokens.len())
         } else {
-            None
+            (None, Vec::new(), 0)
         };
         for layer in model.layers.iter().take(cfg.num_hidden_layers) {
             run_multi_recipe_layer_gpu(
@@ -860,6 +917,8 @@ pub fn eval_dsv41_multi_recipe_weights_with_ldlq(
                 &auto_quant,
                 ldlq_cfg,
                 cal_state.as_mut(),
+                &mut cal_states_q,
+                cal_seq_len,
             )?;
         }
         cuda_eval.finish_logits(norm_w, head_w, &mut states)?
