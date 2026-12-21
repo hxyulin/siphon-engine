@@ -100,6 +100,17 @@ struct Args {
     /// Upload `embed.weight` into GPU VRAM instead of host-mmap row lookup (DeepSeek-V4.1).
     #[arg(long, overrides_with = "host_embed")]
     gpu_embed: bool,
+    /// Total GPU VRAM budget in GiB for per-layer hybrid `T16` MoE expert LRU caches
+    /// (DeepSeek-V4.1 CUDA; omitted = auto-detect, `0` = force full-VRAM).
+    #[arg(long, value_name = "GIB")]
+    hybrid_vram_gb: Option<f64>,
+    /// Explicit per-layer GPU expert cache slot cap for hybrid `T16` MoE mode
+    /// (DeepSeek-V4.1 CUDA; overrides `--hybrid-vram-gb`).
+    #[arg(long, value_name = "SLOTS")]
+    hybrid_slots: Option<usize>,
+    /// Disable Rung-0 `+1`-lead asynchronous lookahead expert prefetch in hybrid `T16` MoE mode.
+    #[arg(long)]
+    no_hybrid_prefetch: bool,
     /// Persistent Unix domain control socket for DeepSeek-V4.1 (accepts `ping`, `mem`, `reload`, `bench`, `quit` while keeping weights resident).
     #[arg(long, value_name = "PATH", value_hint = ValueHint::FilePath)]
     control_sock: Option<PathBuf>,
@@ -536,6 +547,11 @@ mod tests {
                 "--dfly2",
                 "/tmp/dfly2",
                 "--gpu-embed",
+                "--hybrid-vram-gb",
+                "17.5",
+                "--hybrid-slots",
+                "60",
+                "--no-hybrid-prefetch",
                 "--control-sock",
                 "/tmp/dsv41_bench.sock",
             ])
@@ -550,6 +566,9 @@ mod tests {
         assert_eq!(a_auto.dfly2, Some(PathBuf::from("/tmp/dfly2")));
         assert!(a_auto.gpu_embed);
         assert!(!a_auto.host_embed);
+        assert_eq!(a_auto.hybrid_vram_gb, Some(17.5));
+        assert_eq!(a_auto.hybrid_slots, Some(60));
+        assert!(a_auto.no_hybrid_prefetch);
         assert_eq!(
             a_auto.control_sock,
             Some(PathBuf::from("/tmp/dsv41_bench.sock"))

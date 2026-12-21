@@ -1,6 +1,7 @@
 //! Persistent GPU scratch arena, per-layer KV/SWA ring state, and rollback snapshots.
 
 use super::graphs::{Dsv41CudaGraphCache, Dsv41CudaGraphStats};
+use super::hybrid_moe::HybridHostScratch;
 use super::kernels::GpuMoeCsrScratch;
 use crate::dsv41::Dsv41Config;
 use crate::engram::NgramHashState;
@@ -71,12 +72,15 @@ pub(super) struct GpuScratchArena {
     pub(super) scratch_router_logits: CudaSlice<f32>,
     pub(super) topk_ids: CudaSlice<u32>,
     pub(super) topk_weights: CudaSlice<f32>,
+    pub(super) prefetch_topk_ids: CudaSlice<u32>,
+    pub(super) prefetch_topk_weights: CudaSlice<f32>,
     pub(super) csr: GpuMoeCsrScratch,
     pub(super) scratch_moe_hidden: CudaSlice<u16>,
     pub(super) sh_gate: CudaSlice<u16>,
     pub(super) sh_up: CudaSlice<u16>,
     pub(super) sh_act: CudaSlice<u16>,
     pub(super) sh_out: CudaSlice<u16>,
+    pub(super) cpu_out_gpu: CudaSlice<u16>,
     pub(super) logits_bf16: CudaSlice<u16>,
     pub(super) logits_f32: CudaSlice<f32>,
     pub(super) argmax_ids: CudaSlice<u32>,
@@ -177,12 +181,15 @@ impl GpuScratchArena {
             scratch_router_logits: stream.alloc_zeros::<f32>(cap_seq * max_exp)?,
             topk_ids: stream.alloc_zeros::<u32>(cap_seq * max_topk)?,
             topk_weights: stream.alloc_zeros::<f32>(cap_seq * max_topk)?,
+            prefetch_topk_ids: stream.alloc_zeros::<u32>(max_topk)?,
+            prefetch_topk_weights: stream.alloc_zeros::<f32>(max_topk)?,
             csr: GpuMoeCsrScratch::new(stream, cap_seq, max_topk, d, inter)?,
             scratch_moe_hidden: stream.alloc_zeros::<u16>(cap_seq * max_topk * inter)?,
             sh_gate: stream.alloc_zeros::<u16>(cap_seq * inter)?,
             sh_up: stream.alloc_zeros::<u16>(cap_seq * inter)?,
             sh_act: stream.alloc_zeros::<u16>(cap_seq * inter)?,
             sh_out: stream.alloc_zeros::<u16>(cap_seq * d)?,
+            cpu_out_gpu: stream.alloc_zeros::<u16>(cap_seq * d)?,
             logits_bf16: stream.alloc_zeros::<u16>(cap_seq * cfg.vocab_size)?,
             logits_f32: stream.alloc_zeros::<f32>(cap_seq * cfg.vocab_size)?,
             argmax_ids: stream.alloc_zeros::<u32>(cap_seq)?,
@@ -361,6 +368,7 @@ impl GpuScratchArena {
             + self.sh_up.len()
             + self.sh_act.len()
             + self.sh_out.len()
+            + self.cpu_out_gpu.len()
             + self.logits_bf16.len()
             + self.dspark_taps_gpu.len()
             + self.final_norm_history_gpu.len())
@@ -385,6 +393,8 @@ impl GpuScratchArena {
             + self.scratch_router_logits.len()
             + self.topk_ids.len()
             + self.topk_weights.len()
+            + self.prefetch_topk_ids.len()
+            + self.prefetch_topk_weights.len()
             + self.logits_f32.len()
             + self.argmax_ids.len())
             * size_of::<u32>();
@@ -609,6 +619,7 @@ pub struct Dsv41CudaState {
     pub(super) hidden_size: usize,
     pub(super) layers: Vec<GpuLayerKvState>,
     pub(super) scratch: Box<GpuScratchArena>,
+    pub(super) hybrid_host: Option<HybridHostScratch>,
     /// Persistent per-layer GPU rollback undo buffers (`[undo_cap * head_dim]`).
     pub(super) win_undo_gpu: Vec<CudaSlice<u16>>,
     pub(super) win_undo_gen: u64,

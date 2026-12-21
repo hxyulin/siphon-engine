@@ -2,6 +2,7 @@
 
 use super::dspark::GpuDsparkLayerWeights;
 use super::f32_slice_to_bf16_bits;
+use super::hybrid_moe::{GpuT16ExpertCache, HostT16LayerStore, HostT16MmapPool};
 use super::weights::{
     GpuAttentionWeights, GpuCompressorWeights, GpuEngramWeights, GpuExpertWeight, GpuHcWeights,
     GpuHeadWeight, GpuIndexerWeights, GpuLayerWeights, GpuLinearWeight, GpuMoeWeights,
@@ -1172,7 +1173,8 @@ fn upload_raw_mxfp4_experts_from_reader(
 
 #[expect(
     clippy::too_many_lines,
-    reason = "dispatches packed AbsVQ/NVFP4/MXFP4/BF16 MoE slabs from disk reader"
+    clippy::too_many_arguments,
+    reason = "dispatches packed AbsVQ/QTIP/T16/NVFP4/MXFP4/BF16 MoE slabs from disk reader with optional hybrid T16 LRU cache"
 )]
 fn upload_moe_from_reader(
     stream: &Arc<CudaStream>,
@@ -1182,123 +1184,143 @@ fn upload_moe_from_reader(
     num_experts: usize,
     packed_spec: Option<&crate::dsv41_pack::Dsv41LayerQuantSpec>,
     use_mxfp4_raw: bool,
+    hybrid_ctx: Option<(&mut HostT16MmapPool, usize, usize, usize)>,
 ) -> Result<GpuMoeWeights> {
     let gate_weight =
         upload_linear_from_reader(stream, uploader, reader, &format!("{prefix}.gate"))?;
     let gate_bias_h = reader.load_f32_vec(&format!("{prefix}.gate.bias"))?;
     let gate_bias = stream.clone_htod(&gate_bias_h)?;
-    let (experts_w1, experts_w2, experts_w3) = if let Some(spec) = packed_spec {
-        (
-            upload_packed_expert_from_reader(
-                stream,
-                uploader,
+    let (experts_w1, experts_w2, experts_w3, hybrid_cache) =
+        if let (Some(spec), Some((mmap_pool, cap_slots, d, inter))) = (packed_spec, hybrid_ctx)
+            && let Some(host_store) = HostT16LayerStore::from_reader(
                 reader,
+                mmap_pool,
                 prefix,
-                "w1",
-                spec.w1,
-                spec.group_shift,
-            )?,
-            upload_packed_expert_from_reader(
-                stream,
-                uploader,
-                reader,
-                prefix,
-                "w2",
-                spec.w2,
-                spec.group_shift,
-            )?,
-            upload_packed_expert_from_reader(
-                stream,
-                uploader,
-                reader,
-                prefix,
-                "w3",
-                spec.w3,
-                spec.group_shift,
-            )?,
-        )
-    } else if use_mxfp4_raw {
-        (
-            upload_raw_mxfp4_experts_from_reader(
-                stream,
-                uploader,
-                reader,
-                prefix,
-                "w1",
+                spec,
                 num_experts,
-            )?,
-            upload_raw_mxfp4_experts_from_reader(
-                stream,
-                uploader,
-                reader,
-                prefix,
-                "w2",
-                num_experts,
-            )?,
-            upload_raw_mxfp4_experts_from_reader(
-                stream,
-                uploader,
-                reader,
-                prefix,
-                "w3",
-                num_experts,
-            )?,
-        )
-    } else if reader.contains(&format!("{prefix}.experts.0.w1.weight_scale")) {
-        (
-            upload_raw_nvfp4_experts_from_reader(
-                stream,
-                uploader,
-                reader,
-                prefix,
-                "w1",
-                num_experts,
-            )?,
-            upload_raw_nvfp4_experts_from_reader(
-                stream,
-                uploader,
-                reader,
-                prefix,
-                "w2",
-                num_experts,
-            )?,
-            upload_raw_nvfp4_experts_from_reader(
-                stream,
-                uploader,
-                reader,
-                prefix,
-                "w3",
-                num_experts,
-            )?,
-        )
-    } else {
-        (
-            upload_raw_mxfp4_experts_from_reader(
-                stream,
-                uploader,
-                reader,
-                prefix,
-                "w1",
-                num_experts,
-            )?,
-            upload_raw_mxfp4_experts_from_reader(
-                stream,
-                uploader,
-                reader,
-                prefix,
-                "w2",
-                num_experts,
-            )?,
-            upload_raw_mxfp4_experts_from_reader(
-                stream,
-                uploader,
-                reader,
-                prefix,
-                "w3",
-                num_experts,
-            )?,
-        )
-    };
+                d,
+                inter,
+            )?
+        {
+            let (cache, w1, w2, w3) =
+                GpuT16ExpertCache::new_with_gpu_buffers(stream, host_store, cap_slots)?;
+            (w1, w2, w3, Some(Arc::new(cache)))
+        } else if let Some(spec) = packed_spec {
+            (
+                upload_packed_expert_from_reader(
+                    stream,
+                    uploader,
+                    reader,
+                    prefix,
+                    "w1",
+                    spec.w1,
+                    spec.group_shift,
+                )?,
+                upload_packed_expert_from_reader(
+                    stream,
+                    uploader,
+                    reader,
+                    prefix,
+                    "w2",
+                    spec.w2,
+                    spec.group_shift,
+                )?,
+                upload_packed_expert_from_reader(
+                    stream,
+                    uploader,
+                    reader,
+                    prefix,
+                    "w3",
+                    spec.w3,
+                    spec.group_shift,
+                )?,
+                None,
+            )
+        } else if use_mxfp4_raw {
+            (
+                upload_raw_mxfp4_experts_from_reader(
+                    stream,
+                    uploader,
+                    reader,
+                    prefix,
+                    "w1",
+                    num_experts,
+                )?,
+                upload_raw_mxfp4_experts_from_reader(
+                    stream,
+                    uploader,
+                    reader,
+                    prefix,
+                    "w2",
+                    num_experts,
+                )?,
+                upload_raw_mxfp4_experts_from_reader(
+                    stream,
+                    uploader,
+                    reader,
+                    prefix,
+                    "w3",
+                    num_experts,
+                )?,
+                None,
+            )
+        } else if reader.contains(&format!("{prefix}.experts.0.w1.weight_scale")) {
+            (
+                upload_raw_nvfp4_experts_from_reader(
+                    stream,
+                    uploader,
+                    reader,
+                    prefix,
+                    "w1",
+                    num_experts,
+                )?,
+                upload_raw_nvfp4_experts_from_reader(
+                    stream,
+                    uploader,
+                    reader,
+                    prefix,
+                    "w2",
+                    num_experts,
+                )?,
+                upload_raw_nvfp4_experts_from_reader(
+                    stream,
+                    uploader,
+                    reader,
+                    prefix,
+                    "w3",
+                    num_experts,
+                )?,
+                None,
+            )
+        } else {
+            (
+                upload_raw_mxfp4_experts_from_reader(
+                    stream,
+                    uploader,
+                    reader,
+                    prefix,
+                    "w1",
+                    num_experts,
+                )?,
+                upload_raw_mxfp4_experts_from_reader(
+                    stream,
+                    uploader,
+                    reader,
+                    prefix,
+                    "w2",
+                    num_experts,
+                )?,
+                upload_raw_mxfp4_experts_from_reader(
+                    stream,
+                    uploader,
+                    reader,
+                    prefix,
+                    "w3",
+                    num_experts,
+                )?,
+                None,
+            )
+        };
     let shared_w1 = upload_linear_from_reader(
         stream,
         uploader,
@@ -1323,6 +1345,7 @@ fn upload_moe_from_reader(
         experts_w1,
         experts_w2,
         experts_w3,
+        hybrid_cache,
         shared_w1,
         shared_w2,
         shared_w3,
@@ -1343,6 +1366,8 @@ pub(super) fn upload_layer_from_reader(
     manifest: Option<&Dsv41QuantManifest>,
     engram_store: Option<&Arc<EngramDiskStore>>,
     stage_engram_layers: &[usize],
+    hybrid_mmap_pool: &mut HostT16MmapPool,
+    hybrid_slots: Option<usize>,
 ) -> Result<GpuLayerWeights> {
     let p = format!("layers.{l}");
     let hc = cfg.hc_mult;
@@ -1480,6 +1505,14 @@ pub(super) fn upload_layer_from_reader(
         n_exp,
         packed_spec,
         false,
+        hybrid_slots.map(|cap| {
+            (
+                hybrid_mmap_pool,
+                cap,
+                cfg.hidden_size,
+                cfg.moe_intermediate_size,
+            )
+        }),
     )?;
 
     Ok(GpuLayerWeights {
@@ -1548,6 +1581,7 @@ pub(super) fn upload_draft_layer_from_reader(
             num_experts,
             None,
             true,
+            None,
         )?,
         hc_attn: upload_hc_from_reader(stream, reader, &format!("{prefix}.hc_attn"), hc, d)?,
         hc_ffn: upload_hc_from_reader(stream, reader, &format!("{prefix}.hc_ffn"), hc, d)?,

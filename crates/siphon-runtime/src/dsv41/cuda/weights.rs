@@ -1,6 +1,7 @@
 //! GPU weight representations, embedding residency store, and VRAM accounting.
 
 use super::f32_slice_to_bf16_bits;
+use super::hybrid_moe::{GpuT16ExpertCache, HostT16LayerStore};
 use super::kernels::Dsv41CudaKernels;
 use super::loader::{PinnedStreamUploader, upload_bf16_table_from_reader};
 use crate::absvq::{
@@ -1169,6 +1170,7 @@ pub(super) struct GpuMoeWeights {
     pub(super) experts_w1: GpuExpertWeight,
     pub(super) experts_w2: GpuExpertWeight,
     pub(super) experts_w3: GpuExpertWeight,
+    pub(super) hybrid_cache: Option<Arc<GpuT16ExpertCache>>,
     pub(super) shared_w1: GpuLinearWeight,
     pub(super) shared_w2: GpuLinearWeight,
     pub(super) shared_w3: GpuLinearWeight,
@@ -1201,12 +1203,43 @@ impl GpuMoeWeights {
     }
 
     pub(super) fn upload(stream: &Arc<CudaStream>, ffn: &Dsv41MoeWeights) -> Result<Self> {
+        Self::upload_with_hybrid_slots(stream, ffn, 0, 0, None)
+    }
+
+    pub(super) fn upload_with_hybrid_slots(
+        stream: &Arc<CudaStream>,
+        ffn: &Dsv41MoeWeights,
+        d: usize,
+        inter: usize,
+        hybrid_slots: Option<usize>,
+    ) -> Result<Self> {
+        let (experts_w1, experts_w2, experts_w3, hybrid_cache) = if let Some(cap_slots) =
+            hybrid_slots
+            && let Some(host) = HostT16LayerStore::from_in_memory(
+                &ffn.experts_w1,
+                &ffn.experts_w2,
+                &ffn.experts_w3,
+                d,
+                inter,
+            )? {
+            let (cache, w1, w2, w3) =
+                GpuT16ExpertCache::new_with_gpu_buffers(stream, host, cap_slots)?;
+            (w1, w2, w3, Some(Arc::new(cache)))
+        } else {
+            (
+                GpuExpertWeight::upload(stream, &ffn.experts_w1)?,
+                GpuExpertWeight::upload(stream, &ffn.experts_w2)?,
+                GpuExpertWeight::upload(stream, &ffn.experts_w3)?,
+                None,
+            )
+        };
         Ok(Self {
             gate_weight: GpuLinearWeight::upload(stream, &ffn.gate_weight)?,
             gate_bias: stream.clone_htod(&ffn.gate_bias)?,
-            experts_w1: GpuExpertWeight::upload(stream, &ffn.experts_w1)?,
-            experts_w2: GpuExpertWeight::upload(stream, &ffn.experts_w2)?,
-            experts_w3: GpuExpertWeight::upload(stream, &ffn.experts_w3)?,
+            experts_w1,
+            experts_w2,
+            experts_w3,
+            hybrid_cache,
             shared_w1: GpuLinearWeight::upload(stream, &ffn.shared_w1)?,
             shared_w2: GpuLinearWeight::upload(stream, &ffn.shared_w2)?,
             shared_w3: GpuLinearWeight::upload(stream, &ffn.shared_w3)?,
@@ -1237,10 +1270,11 @@ pub(super) struct GpuLayerWeights {
 }
 
 impl GpuLayerWeights {
-    pub(super) fn upload(
+    pub(super) fn upload_with_hybrid_slots(
         stream: &Arc<CudaStream>,
         cfg: &Dsv41Config,
         lw: &Dsv41LayerWeights,
+        hybrid_slots: Option<usize>,
     ) -> Result<Self> {
         let hc = cfg.hc_mult;
         let d = cfg.hidden_size;
@@ -1315,7 +1349,13 @@ impl GpuLayerWeights {
             indexer,
         };
 
-        let ffn = GpuMoeWeights::upload(stream, &lw.ffn)?;
+        let ffn = GpuMoeWeights::upload_with_hybrid_slots(
+            stream,
+            &lw.ffn,
+            cfg.hidden_size,
+            cfg.moe_intermediate_size,
+            hybrid_slots,
+        )?;
         Ok(Self {
             layer_id: lw.layer_id,
             engram,

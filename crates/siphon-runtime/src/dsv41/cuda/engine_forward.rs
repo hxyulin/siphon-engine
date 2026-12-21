@@ -5,6 +5,7 @@ use super::engine_attn::AltTreeRec;
 use super::graphs::{
     FinalHeadGraphKey, MAX_DSV41_GRAPH_SEQ_LEN, PostAttnGraphKey, PreAttnGraphKey, SuperSegGraphKey,
 };
+use super::hybrid_moe::{HybridHostScratch, run_hybrid_moe_gpu};
 use super::kernels::Dsv41CudaKernels;
 use super::state::{
     Dsv41CudaState, GpuAltBranchSnapshot, GpuCacheSnapshot, GpuLayerKvState, GpuScratchArena,
@@ -218,7 +219,9 @@ impl Dsv41CudaEngine {
             )
         };
 
-        let use_cuda_graph = state.cuda_graph_enabled && seq_len <= MAX_DSV41_GRAPH_SEQ_LEN;
+        let use_cuda_graph = !self.has_hybrid_moe()
+            && state.cuda_graph_enabled
+            && seq_len <= MAX_DSV41_GRAPH_SEQ_LEN;
         let kgen = self.kernel_generation.load(Ordering::Acquire);
         if state.graph_cache.kernel_generation != kgen {
             let bgen = state.buffers_generation(swa_rope_gen, comp_rope_gen);
@@ -853,6 +856,20 @@ impl Dsv41CudaEngine {
                 state.graph_cache.post_attn.launch(&qkey)?;
                 let n_nodes = state.graph_cache.post_attn_nodes[&qkey];
                 state.graph_cache.record_launch(n_nodes);
+            } else if lw.ffn.hybrid_cache.is_some() {
+                let hybrid_host = state
+                    .hybrid_host
+                    .as_mut()
+                    .ok_or_else(|| anyhow::anyhow!("missing HybridHostScratch for hybrid layer"))?;
+                self.run_layer_post_attn_hybrid_moe_gpu(
+                    &kernels,
+                    li,
+                    cos_ptr,
+                    sin_ptr,
+                    seq_len,
+                    &state.scratch,
+                    hybrid_host,
+                )?;
             } else {
                 self.enqueue_layer_post_attn_moe_gpu(
                     &kernels,
@@ -1584,16 +1601,13 @@ impl Dsv41CudaEngine {
         Ok(nodes)
     }
 
-    /// Graph-capturable Post-Attention + FFN/MoE + mHC sub-segment: Inverse RoPE -> grouped
-    /// `wo_a`/`wo_b` -> attn `mhc_post` (`h_gpu -> h_alt`) -> FFN mHC mixes -> FFN `mhc_pre` ->
-    /// `ffn_norm` -> zero-sync MoE -> FFN `mhc_post` (`h_alt -> h_gpu`).
-    /// Leaves updated hidden state back in `h_gpu` and next `pre_mix` in `next_pre_mix`.
+    /// Shared first half of Post-Attention + FFN/MoE: Inverse RoPE -> grouped `wo_a`/`wo_b` ->
+    /// attn `mhc_post` (`h_gpu -> h_alt`) -> FFN mHC mixes -> FFN `mhc_pre` + `ffn_norm` -> `x_in_gpu`.
     #[expect(
         clippy::too_many_arguments,
-        clippy::too_many_lines,
-        reason = "graph-capturable post-attention + MoE sub-segment"
+        reason = "shared post-attention pre-MoE sub-segment reused by full-VRAM and hybrid layers"
     )]
-    fn enqueue_layer_post_attn_moe_gpu(
+    fn enqueue_layer_post_attn_pre_moe_gpu(
         &self,
         kernels: &Dsv41CudaKernels,
         lw: &GpuLayerWeights,
@@ -1612,7 +1626,6 @@ impl Dsv41CudaEngine {
         let nh = cfg.num_attention_heads;
         let hd = cfg.head_dim;
         let rope_dim = cfg.qk_rope_head_dim;
-        let inter = cfg.moe_intermediate_size;
         let mut nodes = 0usize;
 
         kernels.launch_rope_partial(
@@ -1662,7 +1675,7 @@ impl Dsv41CudaEngine {
         )?;
         nodes += 1;
 
-        // FFN/MoE sub-block: reads `h_alt`, writes updated hidden back into `h_gpu`!
+        // FFN/MoE pre-block: reads `h_alt`, computes FFN mixes + `ffn_norm` -> `x_in_gpu`.
         kernels.run_hc_mixes_gpu(
             stream,
             &self.ones_hc_dim,
@@ -1694,6 +1707,45 @@ impl Dsv41CudaEngine {
             cfg.rms_norm_eps,
         )?;
         nodes += 4 + pre_norm_nodes;
+        Ok(nodes)
+    }
+
+    /// Graph-capturable Post-Attention + FFN/MoE + mHC sub-segment: Inverse RoPE -> grouped
+    /// `wo_a`/`wo_b` -> attn `mhc_post` (`h_gpu -> h_alt`) -> FFN mHC mixes -> FFN `mhc_pre` ->
+    /// `ffn_norm` -> zero-sync MoE -> FFN `mhc_post` (`h_alt -> h_gpu`).
+    /// Leaves updated hidden state back in `h_gpu` and next `pre_mix` in `next_pre_mix`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "graph-capturable post-attention + MoE sub-segment"
+    )]
+    fn enqueue_layer_post_attn_moe_gpu(
+        &self,
+        kernels: &Dsv41CudaKernels,
+        lw: &GpuLayerWeights,
+        cos_ptr: u64,
+        sin_ptr: u64,
+        seq_len: usize,
+        h_gpu: &CudaSlice<u16>,
+        h_alt: &CudaSlice<u16>,
+        next_pre_mix: &CudaSlice<f32>,
+        scratch: &GpuScratchArena,
+    ) -> Result<usize> {
+        let cfg = &self.config;
+        let stream = self.gpu.stream();
+        let d = cfg.hidden_size;
+        let hc = cfg.hc_mult;
+        let inter = cfg.moe_intermediate_size;
+        let mut nodes = self.enqueue_layer_post_attn_pre_moe_gpu(
+            kernels,
+            lw,
+            cos_ptr,
+            sin_ptr,
+            seq_len,
+            h_gpu,
+            h_alt,
+            next_pre_mix,
+            scratch,
+        )?;
 
         let (_, topk_exp) = cfg.moe_counts_for_layer(lw.layer_id);
         kernels.run_moe_gpu(
@@ -1737,6 +1789,99 @@ impl Dsv41CudaEngine {
         )?;
         nodes += 1;
         Ok(nodes)
+    }
+
+    /// Hybrid GPU+CPU `T16` Post-Attention + overlapped MoE + FFN `mhc_post` sub-segment.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "coordinates post-attention, 3-way overlapped hybrid GPU/DMA/CPU MoE, and FFN mhc_post"
+    )]
+    fn run_layer_post_attn_hybrid_moe_gpu(
+        &self,
+        kernels: &Dsv41CudaKernels,
+        li: usize,
+        cos_ptr: u64,
+        sin_ptr: u64,
+        seq_len: usize,
+        scratch: &GpuScratchArena,
+        hybrid_host: &mut HybridHostScratch,
+    ) -> Result<()> {
+        let cfg = &self.config;
+        let stream = self.gpu.stream();
+        let lw = &self.layers[li];
+        let next_lw = self.layers.get(li + 1);
+        let cache = lw
+            .ffn
+            .hybrid_cache
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("layer {} missing hybrid_cache", lw.layer_id))?;
+        let d = cfg.hidden_size;
+        let hc = cfg.hc_mult;
+        let inter = cfg.moe_intermediate_size;
+        let (_, topk_exp) = cfg.moe_counts_for_layer(lw.layer_id);
+        let next_topk_exp = next_lw.map_or(topk_exp, |nl| cfg.moe_counts_for_layer(nl.layer_id).1);
+
+        let _ = self.enqueue_layer_post_attn_pre_moe_gpu(
+            kernels,
+            lw,
+            cos_ptr,
+            sin_ptr,
+            seq_len,
+            &scratch.h_gpu,
+            &scratch.scratch_h_alt,
+            &scratch.scratch_ffn_pre,
+            scratch,
+        )?;
+
+        run_hybrid_moe_gpu(
+            kernels,
+            stream,
+            &lw.ffn,
+            cache,
+            next_lw,
+            self.hybrid_prefetch.as_ref(),
+            self.options.hybrid_prefetch,
+            &self.absvq_cbs,
+            &scratch.x_in_gpu,
+            &scratch.router_logits_bf16,
+            &scratch.scratch_router_logits,
+            &scratch.topk_ids,
+            &scratch.topk_weights,
+            &scratch.prefetch_topk_ids,
+            &scratch.prefetch_topk_weights,
+            &scratch.csr,
+            &scratch.scratch_moe_hidden,
+            &scratch.sh_gate,
+            &scratch.sh_up,
+            &scratch.sh_act,
+            &scratch.sh_out,
+            &scratch.cpu_out_gpu,
+            &scratch.scratch_ffn_out,
+            hybrid_host,
+            seq_len,
+            d,
+            inter,
+            topk_exp,
+            next_topk_exp,
+            cfg.scoring_func,
+            cfg.gate_temp,
+            cfg.norm_topk_prob,
+            cfg.routed_scaling_factor,
+            cfg.swiglu_limit,
+        )?;
+
+        kernels.launch_mhc_post(
+            stream,
+            scratch.scratch_h_alt.device_ptr(stream).0,
+            scratch.scratch_ffn_out.device_ptr(stream).0,
+            scratch.scratch_ffn_post.device_ptr(stream).0,
+            scratch.scratch_ffn_comb.device_ptr(stream).0,
+            scratch.h_gpu.device_ptr(stream).0,
+            seq_len,
+            hc,
+            d,
+        )?;
+        Ok(())
     }
 
     /// Graph-capturable final stage head: collapse -> `final_norm` -> DFly-2 hidden copies ->

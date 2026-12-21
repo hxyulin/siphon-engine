@@ -29,6 +29,8 @@ mod engine_attn;
 mod engine_forward;
 mod glue;
 mod graphs;
+mod hybrid_moe;
+mod hybrid_store;
 mod kernels;
 mod kernels_ops;
 mod loader;
@@ -47,6 +49,7 @@ pub use dfly2::Dsv41CudaDfly2;
 pub use dspark::Dsv41CudaDSpark;
 pub use engine::Dsv41CudaEngine;
 pub use graphs::{Dsv41CudaGraphStats, ENV_DSV41_CUDA_GRAPH};
+pub use hybrid_moe::Dsv41HybridMoeStats;
 pub use kernels::Dsv41CudaKernels;
 #[cfg(test)]
 pub(crate) use loader::{PinnedStreamUploader, UploadSegment};
@@ -74,6 +77,10 @@ pub(super) fn launch_memcpy_dtod_bytes(
 }
 
 /// Runtime precision and residency options for [`Dsv41CudaEngine`].
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent orthogonal CUDA residency and precision flags (KV NVFP4, INT8 lm_head, host embed, hybrid prefetch)"
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Dsv41CudaOptions {
     /// Store `compress_ratio > 0` compressed KV caches in model-native block-16 NVFP4
@@ -92,17 +99,41 @@ pub struct Dsv41CudaOptions {
     ///
     /// Defaults to `true` (`~2.64 GiB` saved across 2× DGX Sparks with `< 5 µs` CPU lookup!).
     pub host_embed: bool,
+    /// Optional total GPU VRAM budget (in bytes) for per-layer routed `T16` expert LRU caches
+    /// in hybrid GPU+CPU MoE mode.
+    ///
+    /// - `None` (default): auto-detect during streaming load. If all routed `T16` experts do not
+    ///   fit in `88%` of free VRAM (after dense weights + `3.0 GiB` KV/scratch reserve),
+    ///   automatically enables hybrid mode and splits remaining VRAM across `T16` layers.
+    /// - `Some(0)`: force full-VRAM (never hybrid).
+    /// - `Some(bytes)`: force hybrid mode with explicit total expert VRAM budget.
+    pub hybrid_moe_vram_bytes: Option<u64>,
+    /// Optional explicit per-layer GPU expert cache slot cap (`< n_routed_experts`) for
+    /// deterministic tests and manual overrides. Overrides `hybrid_moe_vram_bytes` when set.
+    pub hybrid_expert_slots: Option<usize>,
+    /// Enable Rung-0 `+1`-lead asynchronous lookahead expert prefetch on a dedicated CUDA stream
+    /// in hybrid GPU+CPU `T16` MoE mode (default `true`).
+    pub hybrid_prefetch: bool,
+    /// Reserve VRAM for the built-in `DSpark` (`mtp.*`, ~`7.4 GiB`) drafter when auto-sizing
+    /// hybrid `T16` GPU expert caches on the last stage (default `true`; set `false` for
+    /// `--spec none` / `--spec lookup` to give `+7.4 GiB` more VRAM to the GPU expert cache).
+    pub reserve_dspark_vram: bool,
 }
 
 impl Dsv41CudaOptions {
     /// Default options for `cfg` (`kv_nvfp4 = cfg.head_dim >= 512`, `int8_lm_head = false`,
-    /// `host_embed = true`).
+    /// `host_embed = true`, auto hybrid `T16` offload when needed, `hybrid_prefetch = true`,
+    /// `reserve_dspark_vram = true`).
     #[must_use]
     pub const fn for_config(cfg: &Dsv41Config) -> Self {
         Self {
             kv_nvfp4: cfg.head_dim >= 512,
             int8_lm_head: false,
             host_embed: true,
+            hybrid_moe_vram_bytes: None,
+            hybrid_expert_slots: None,
+            hybrid_prefetch: true,
+            reserve_dspark_vram: true,
         }
     }
 }

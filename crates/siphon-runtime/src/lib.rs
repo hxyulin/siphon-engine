@@ -62,6 +62,7 @@ pub mod nvme_sparse_kv;
 pub mod prompt_lookup;
 pub mod qtip;
 pub mod t16;
+pub mod t16_simd;
 pub mod weight_loader;
 
 #[cfg(target_os = "macos")]

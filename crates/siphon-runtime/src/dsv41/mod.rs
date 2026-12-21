@@ -32,6 +32,7 @@ pub use cpu::{
 pub use cuda::{
     Dsv41CudaDSpark, Dsv41CudaDfly2, Dsv41CudaEngine, Dsv41CudaGraphStats, Dsv41CudaKernels,
     Dsv41CudaMemStats, Dsv41CudaOptions, Dsv41CudaSpecSession, Dsv41CudaState, Dsv41EmbedStore,
+    Dsv41HybridMoeStats,
 };
 pub use dfly2::{
     Dfly2AttentiveCorrectionConfig, Dfly2Config, Dfly2DraftOutput, Dfly2Drafter, Dfly2RopeConfig,

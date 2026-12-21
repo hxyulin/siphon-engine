@@ -2294,11 +2294,13 @@ impl Dsv41CudaKernels {
                     | GpuExpertWeight::QtipV2K5 { .. }
                     | GpuExpertWeight::QtipV2K6 { .. }
                     | GpuExpertWeight::QtipV2K7 { .. }
+                    | GpuExpertWeight::T16K2 { .. }
                     | GpuExpertWeight::T16K3 { .. }
                     | GpuExpertWeight::T16K4 { .. }
                     | GpuExpertWeight::T16K5 { .. }
                     | GpuExpertWeight::T16K6 { .. }
                     | GpuExpertWeight::T16K7 { .. }
+                    | GpuExpertWeight::T16K8 { .. }
             )
         {
             nodes += 1;
@@ -2316,15 +2318,150 @@ impl Dsv41CudaKernels {
                     | GpuExpertWeight::QtipV2K5 { .. }
                     | GpuExpertWeight::QtipV2K6 { .. }
                     | GpuExpertWeight::QtipV2K7 { .. }
+                    | GpuExpertWeight::T16K2 { .. }
                     | GpuExpertWeight::T16K3 { .. }
                     | GpuExpertWeight::T16K4 { .. }
                     | GpuExpertWeight::T16K5 { .. }
                     | GpuExpertWeight::T16K6 { .. }
                     | GpuExpertWeight::T16K7 { .. }
+                    | GpuExpertWeight::T16K8 { .. }
             )
         {
             nodes += 1;
         }
         nodes
+    }
+
+    /// Launches canonical Laminar `T16` CSR Gate+Up+SwiGLU and W2+Combine kernels directly from
+    /// raw device base pointers (used by [`super::hybrid_moe::run_hybrid_moe_gpu`] so compute and
+    /// async prefetch streams synchronize exclusively via explicit CUDA events).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "canonical Laminar T16 CSR Gate+Up+SwiGLU + W2+Combine launcher over remapped GPU cache slots"
+    )]
+    pub(super) fn launch_moe_t16_csr_raw_ptrs(
+        &self,
+        stream: &Arc<CudaStream>,
+        absvq_cbs: &GpuAbsVqCodebooks,
+        x_in_gpu: &CudaSlice<u16>,
+        topk_weights_gpu: &CudaSlice<f32>,
+        csr: &GpuMoeCsrScratch,
+        expert_hidden_gpu: &CudaSlice<u16>,
+        out_gpu: &CudaSlice<u16>,
+        w1_codes_ptr: u64,
+        w1_scales_ptr: u64,
+        w3_codes_ptr: u64,
+        w3_scales_ptr: u64,
+        w2_codes_ptr: u64,
+        w2_scales_ptr: u64,
+        w1_k: u32,
+        w2_k: u32,
+        group_shift: u32,
+        seq_len: usize,
+        top_n: usize,
+        n_unique_gpu: usize,
+        d: usize,
+        inter: usize,
+        swiglu_limit: f32,
+    ) -> Result<()> {
+        if n_unique_gpu == 0 || seq_len == 0 {
+            return Ok(());
+        }
+        let func_w13 = match w1_k {
+            2 => self.moe_t16_k2_gate_up_swiglu_csr.as_ref(),
+            3 => self.moe_t16_k3_gate_up_swiglu_csr.as_ref(),
+            4 => self.moe_t16_k4_gate_up_swiglu_csr.as_ref(),
+            5 => self.moe_t16_k5_gate_up_swiglu_csr.as_ref(),
+            6 => self.moe_t16_k6_gate_up_swiglu_csr.as_ref(),
+            7 => self.moe_t16_k7_gate_up_swiglu_csr.as_ref(),
+            8 => self.moe_t16_k8_gate_up_swiglu_csr.as_ref(),
+            other => bail!("unsupported hybrid T16 W1/W3 K={other}"),
+        }
+        .with_context(|| format!("missing laminar_moe_t16_k{w1_k}_gate_up_swiglu_csr"))?;
+        let func_w2 = match w2_k {
+            2 => self.moe_t16_k2_w2_combine_csr.as_ref(),
+            3 => self.moe_t16_k3_w2_combine_csr.as_ref(),
+            4 => self.moe_t16_k4_w2_combine_csr.as_ref(),
+            5 => self.moe_t16_k5_w2_combine_csr.as_ref(),
+            6 => self.moe_t16_k6_w2_combine_csr.as_ref(),
+            7 => self.moe_t16_k7_w2_combine_csr.as_ref(),
+            8 => self.moe_t16_k8_w2_combine_csr.as_ref(),
+            other => bail!("unsupported hybrid T16 W2 K={other}"),
+        }
+        .with_context(|| format!("missing laminar_moe_t16_k{w2_k}_w2_combine_csr"))?;
+
+        let csr_ue_ptr = csr.unique_expert_ids.device_ptr(stream).0;
+        let csr_off_ptr = csr.csr_offsets.device_ptr(stream).0;
+        let csr_sts_ptr = csr.sorted_tok_slot.device_ptr(stream).0;
+        let csr_nu_ptr = csr.num_unique_out.device_ptr(stream).0;
+        let cb_ptr = absvq_cbs.cb_8d16.device_ptr(stream).0;
+
+        let (x_ptr, x_pre_rot) = if self.fwht256_bf16.is_some() {
+            self.launch_fwht256_bf16(
+                stream,
+                x_in_gpu.device_ptr(stream).0,
+                csr.x_rot_bf16.device_ptr(stream).0,
+                seq_len,
+                d,
+            )?;
+            (csr.x_rot_bf16.device_ptr(stream).0, 1u32)
+        } else {
+            (x_in_gpu.device_ptr(stream).0, 0u32)
+        };
+        let gate_up_csr_grid = ((inter as u32).div_ceil(4), n_unique_gpu as u32, 1);
+        let mut a1 = KernelArgs::default();
+        a1.arg(x_ptr)
+            .arg(csr_ue_ptr)
+            .arg(csr_off_ptr)
+            .arg(csr_sts_ptr)
+            .arg(csr_nu_ptr)
+            .arg(w1_codes_ptr)
+            .arg(w1_scales_ptr)
+            .arg(w3_codes_ptr)
+            .arg(w3_scales_ptr)
+            .arg(cb_ptr)
+            .arg(expert_hidden_gpu.device_ptr(stream).0)
+            .arg(seq_len as u32)
+            .arg(top_n as u32)
+            .arg(d as u32)
+            .arg(inter as u32)
+            .arg(group_shift)
+            .arg(swiglu_limit)
+            .arg(x_pre_rot);
+        // SAFETY: exact ABI match for canonical `laminar_moe_t16_k*_gate_up_swiglu_csr`.
+        unsafe { a1.launch(stream, func_w13, lcfg(gate_up_csr_grid, (128, 1, 1))) }?;
+
+        let (eh_ptr, eh_pre_rot) = if self.fwht256_bf16.is_some() {
+            self.launch_fwht256_bf16(
+                stream,
+                expert_hidden_gpu.device_ptr(stream).0,
+                csr.eh_rot_bf16.device_ptr(stream).0,
+                seq_len * top_n,
+                inter,
+            )?;
+            (csr.eh_rot_bf16.device_ptr(stream).0, 1u32)
+        } else {
+            (expert_hidden_gpu.device_ptr(stream).0, 0u32)
+        };
+        let down_csr_grid = ((d as u32).div_ceil(4), (seq_len as u32).div_ceil(8), 1);
+        let mut a2 = KernelArgs::default();
+        a2.arg(eh_ptr)
+            .arg(topk_weights_gpu.device_ptr(stream).0)
+            .arg(csr_ue_ptr)
+            .arg(csr_off_ptr)
+            .arg(csr_sts_ptr)
+            .arg(csr_nu_ptr)
+            .arg(w2_codes_ptr)
+            .arg(w2_scales_ptr)
+            .arg(cb_ptr)
+            .arg(out_gpu.device_ptr(stream).0)
+            .arg(seq_len as u32)
+            .arg(top_n as u32)
+            .arg(d as u32)
+            .arg(inter as u32)
+            .arg(group_shift)
+            .arg(eh_pre_rot);
+        // SAFETY: exact ABI match for canonical `laminar_moe_t16_k*_w2_combine_csr`.
+        unsafe { a2.launch(stream, func_w2, lcfg(down_csr_grid, (128, 1, 1))) }
     }
 }

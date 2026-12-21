@@ -4,6 +4,7 @@ use super::dfly2::Dsv41CudaDfly2;
 use super::dspark::Dsv41CudaDSpark;
 use super::engine::{Dsv41CudaEngine, FastStageResult, GpuForwardMode};
 use super::graphs::Dsv41CudaGraphStats;
+use super::hybrid_moe::Dsv41HybridMoeStats;
 use super::state::Dsv41CudaState;
 use super::weights::Dsv41CudaMemStats;
 use crate::dflash2_generic::{
@@ -451,6 +452,17 @@ impl Dsv41CudaSpecSession {
         let dfly2 = self.dfly2_gpu.as_ref().and_then(|r| r.as_ref().ok());
         self.engine
             .mem_stats(Some(&self.state), self.dspark_gpu.as_ref(), dfly2)
+    }
+
+    /// Returns Hybrid GPU+CPU `T16` MoE residency and hit-rate stats, or `None` if full-VRAM.
+    #[must_use]
+    pub fn hybrid_moe_stats(&self) -> Option<Dsv41HybridMoeStats> {
+        self.engine.hybrid_moe_stats()
+    }
+
+    /// Resets per-layer Hybrid GPU+CPU `T16` MoE hit/miss/prefetch counters.
+    pub fn reset_hybrid_moe_stats(&self) {
+        self.engine.reset_hybrid_moe_stats();
     }
 
     /// Resets GPU caches (including remote Stage 0 if attached), drafter state, lookup index, and

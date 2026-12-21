@@ -2005,6 +2005,7 @@ fn dsv41_cuda_matches_cpu_parity() {
                     kv_nvfp4: true,
                     int8_lm_head: false,
                     host_embed: true,
+                    ..crate::dsv41::Dsv41CudaOptions::for_config(&cfg)
                 },
             )
             .unwrap(),
@@ -2068,6 +2069,7 @@ fn dsv41_cuda_matches_cpu_parity() {
                     kv_nvfp4: false,
                     int8_lm_head: true,
                     host_embed: true,
+                    ..crate::dsv41::Dsv41CudaOptions::for_config(&cfg)
                 },
             )
             .unwrap(),
@@ -2623,6 +2625,7 @@ fn dsv41_cuda_streaming_loader_matches_load_dir() {
         kv_nvfp4: true,
         int8_lm_head: true,
         host_embed: true,
+        ..Dsv41CudaOptions::for_config(&cfg)
     };
     let loaded_w = Arc::new(Dsv41ModelWeights::load_dir(model_dir.path(), None, 0).unwrap());
     let eng_eager =
@@ -2875,6 +2878,7 @@ fn dsv41_cuda_latency_microbench() {
                 kv_nvfp4: true,
                 int8_lm_head: true,
                 host_embed: true,
+                ..crate::dsv41::Dsv41CudaOptions::for_config(&cfg)
             },
         )
         .expect("absvq+nvfp4kv+int8head cuda engine"),
@@ -3606,11 +3610,13 @@ fn host_mmap_embed_matches_gpu_embed_bit_exact() {
             kv_nvfp4: false,
             int8_lm_head: false,
             host_embed: true,
+            ..Dsv41CudaOptions::for_config(&cfg)
         };
         let opts_gpu = Dsv41CudaOptions {
             kv_nvfp4: false,
             int8_lm_head: false,
             host_embed: false,
+            ..Dsv41CudaOptions::for_config(&cfg)
         };
         let eng_host = Arc::new(
             Dsv41CudaEngine::load_dir_streaming_with_options(
@@ -5824,4 +5830,216 @@ fn dsv41_cuda_remote_pp_pipespec_parity_and_hits() {
         .shutdown()
         .unwrap();
     srv2.join().unwrap();
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end 4-layer synthetic T16 GPU+CPU hybrid vs full-VRAM prefill and decode parity test"
+)]
+fn dsv41_cuda_hybrid_t16_matches_full_vram_decode_and_prefill() {
+    use crate::dsv41::{Dsv41CudaEngine, Dsv41CudaOptions};
+    use crate::nvfp4_host::bf16_bits_to_f32;
+    use crate::t16::{encode_row_t16, t16_chunk_bytes};
+    use half::f16;
+
+    let mut cfg = Dsv41Config::synthetic_small();
+    cfg.num_hidden_layers = 4;
+    cfg.num_nextn_predict_layers = 0;
+    cfg.hidden_size = 256;
+    cfg.moe_intermediate_size = 256;
+    cfg.head_dim = 64;
+    cfg.qk_rope_head_dim = 16;
+    cfg.q_lora_rank = 32;
+    cfg.o_lora_rank = 32;
+    cfg.o_groups = 2;
+    cfg.num_attention_heads = 4;
+    cfg.compress_ratios = vec![0, 0, 2, 1];
+    cfg.kv_source_layer_ids = vec![2, 3];
+    cfg.index_source_layer_ids = vec![2, 3];
+    cfg.candidate_source_layer_id = None;
+    cfg.engram_layer_ids = Vec::new();
+    cfg.n_routed_experts = 8;
+    cfg.num_experts_per_tok = 2;
+    cfg.dspark_block_size = 0;
+    cfg.dspark_target_layer_ids = Vec::new();
+    cfg.validate().unwrap();
+
+    let mut weights = Dsv41ModelWeights::new_synthetic(&cfg, 0x7160_0001);
+    let encode_expert_bf16_to_t16 = |w: &Dsv41ExpertWeight, k_bits: u32| -> Dsv41ExpertWeight {
+        let Dsv41ExpertWeight::Bf16 {
+            data,
+            num_experts,
+            out_dim,
+            in_dim,
+        } = w
+        else {
+            panic!("expected synthetic Bf16 expert weight");
+        };
+        let n_rows = num_experts * out_dim;
+        let n_chunks = in_dim / 256;
+        let row_c = n_chunks * t16_chunk_bytes(k_bits);
+        let mut codes = vec![0u8; n_rows * row_c];
+        let mut scales_f16 = vec![f16::ZERO; n_rows * n_chunks];
+        let mut row_f32 = vec![0.0f32; *in_dim];
+        for r in 0..n_rows {
+            for (dst, &b) in row_f32
+                .iter_mut()
+                .zip(&data[r * *in_dim..(r + 1) * *in_dim])
+            {
+                *dst = bf16_bits_to_f32(b);
+            }
+            encode_row_t16(
+                k_bits,
+                &row_f32,
+                8,
+                &mut codes[r * row_c..(r + 1) * row_c],
+                &mut scales_f16[r * n_chunks..(r + 1) * n_chunks],
+            );
+        }
+        let scales: Vec<u16> = scales_f16.into_iter().map(f16::to_bits).collect();
+        match k_bits {
+            3 => Dsv41ExpertWeight::T16K3 {
+                codes,
+                scales,
+                num_experts: *num_experts,
+                out_dim: *out_dim,
+                in_dim: *in_dim,
+                group_shift: 8,
+            },
+            4 => Dsv41ExpertWeight::T16K4 {
+                codes,
+                scales,
+                num_experts: *num_experts,
+                out_dim: *out_dim,
+                in_dim: *in_dim,
+                group_shift: 8,
+            },
+            other => panic!("unexpected k_bits {other}"),
+        }
+    };
+
+    // Exercise both symmetric (K3,K3), (K4,K4) and asymmetric (K3,K4) layer schedules.
+    let layer_ks = [(3u32, 3u32), (3u32, 4u32), (4u32, 4u32), (3u32, 4u32)];
+    for (lw, &(k13, k2)) in weights.layers.iter_mut().zip(&layer_ks) {
+        lw.ffn.experts_w1 = encode_expert_bf16_to_t16(&lw.ffn.experts_w1, k13);
+        lw.ffn.experts_w3 = encode_expert_bf16_to_t16(&lw.ffn.experts_w3, k13);
+        lw.ffn.experts_w2 = encode_expert_bf16_to_t16(&lw.ffn.experts_w2, k2);
+    }
+
+    let weights = Arc::new(weights);
+    let full_opts = Dsv41CudaOptions {
+        kv_nvfp4: false,
+        int8_lm_head: false,
+        host_embed: true,
+        hybrid_moe_vram_bytes: Some(0),
+        hybrid_expert_slots: None,
+        hybrid_prefetch: false,
+        reserve_dspark_vram: false,
+    };
+    let hybrid_opts = Dsv41CudaOptions {
+        kv_nvfp4: false,
+        int8_lm_head: false,
+        host_embed: true,
+        hybrid_moe_vram_bytes: None,
+        hybrid_expert_slots: Some(3),
+        hybrid_prefetch: true,
+        reserve_dspark_vram: false,
+    };
+
+    let full_eng =
+        Dsv41CudaEngine::new_with_options(Arc::clone(&weights), 0, full_opts).expect("full cuda");
+    let hybrid_eng = Dsv41CudaEngine::new_with_options(Arc::clone(&weights), 0, hybrid_opts)
+        .expect("hybrid cuda");
+
+    assert!(!full_eng.has_hybrid_moe());
+    assert!(hybrid_eng.has_hybrid_moe());
+    let init_stats = hybrid_eng.hybrid_moe_stats().expect("hybrid stats present");
+    assert_eq!(init_stats.num_hybrid_layers, 4);
+    assert_eq!(init_stats.slots_per_layer_min, 3);
+    assert_eq!(init_stats.slots_per_layer_max, 3);
+
+    let mut st_full = full_eng.new_state().unwrap();
+    let mut st_hyb = hybrid_eng.new_state().unwrap();
+    assert!(
+        !st_hyb.cuda_graph_enabled(),
+        "CUDA graphs must be disabled for hybrid MoE engines"
+    );
+
+    let cap = Dsv41CaptureOpts::default();
+    let prompt = [2u32, 7, 13, 5];
+    let full_pre = full_eng
+        .forward_tokens_cuda(&mut st_full, &prompt, 0, &cap)
+        .unwrap()
+        .logits
+        .unwrap();
+    let hyb_pre = hybrid_eng
+        .forward_tokens_cuda(&mut st_hyb, &prompt, 0, &cap)
+        .unwrap()
+        .logits
+        .unwrap();
+    let pre_diff = full_pre
+        .iter()
+        .zip(&hyb_pre)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    let pre_cos = cosine_sim(&full_pre, &hyb_pre);
+    let mut cur_tok = argmax_f32(&full_pre);
+    assert_eq!(
+        argmax_f32(&hyb_pre),
+        cur_tok,
+        "hybrid T16 prefill argmax mismatch (max_diff={pre_diff:.5}, cos={pre_cos:.6})"
+    );
+    assert!(
+        pre_diff < 5e-2,
+        "hybrid T16 prefill max_abs_diff {pre_diff:.5} >= 5e-2 (cos={pre_cos:.6})"
+    );
+
+    let mut worst_diff = pre_diff;
+    for step in 0..6usize {
+        let pos = prompt.len() + step;
+        let fl = full_eng
+            .forward_tokens_cuda(&mut st_full, &[cur_tok], pos, &cap)
+            .unwrap()
+            .logits
+            .unwrap();
+        let hl = hybrid_eng
+            .forward_tokens_cuda(&mut st_hyb, &[cur_tok], pos, &cap)
+            .unwrap()
+            .logits
+            .unwrap();
+        let diff = fl
+            .iter()
+            .zip(&hl)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let cos = cosine_sim(&fl, &hl);
+        worst_diff = worst_diff.max(diff);
+        let ft = argmax_f32(&fl);
+        let ht = argmax_f32(&hl);
+        assert_eq!(
+            ht, ft,
+            "hybrid T16 decode step {step} argmax mismatch (max_diff={diff:.5}, cos={cos:.6})"
+        );
+        assert!(
+            diff < 5e-2,
+            "hybrid T16 decode step {step} max_abs_diff {diff:.5} >= 5e-2 (cos={cos:.6})"
+        );
+        cur_tok = ft;
+    }
+
+    let st = hybrid_eng.hybrid_moe_stats().expect("hybrid stats");
+    eprintln!(
+        "[dsv41_cuda_hybrid_t16_matches_full_vram_decode_and_prefill] worst_diff={worst_diff:.5} | {}",
+        st.format_summary()
+    );
+    assert_eq!(st.total_expert_calls, 4 * (4 + 6) * 2);
+    assert_eq!(st.gpu_hits + st.cpu_misses, st.total_expert_calls);
+    assert!(st.gpu_hits > 0, "expected gpu_hits > 0, got {st:?}");
+    assert!(st.cpu_misses > 0, "expected cpu_misses > 0, got {st:?}");
+    assert!(
+        st.prefetch_launched > 0,
+        "expected prefetch_launched > 0, got {st:?}"
+    );
 }

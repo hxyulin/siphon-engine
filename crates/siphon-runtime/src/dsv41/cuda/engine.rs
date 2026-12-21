@@ -3,6 +3,10 @@
 use super::dfly2::Dsv41CudaDfly2;
 use super::dspark::Dsv41CudaDSpark;
 use super::graphs::{Dsv41CudaGraphCache, dsv41_cuda_graph_env_enabled};
+use super::hybrid_moe::{
+    Dsv41HybridMoeStats, GpuT16ExpertCache, HostT16MmapPool, HybridHostScratch,
+    HybridPrefetchResources, plan_hybrid_slots_from_reader, plan_hybrid_slots_in_memory,
+};
 use super::kernels::Dsv41CudaKernels;
 use super::loader::{
     PinnedStreamUploader, RopeTableGpu, upload_head_from_reader, upload_layer_from_reader,
@@ -80,6 +84,9 @@ pub struct Dsv41CudaEngine {
     pub(super) engram_token_map: Option<(Vec<i32>, usize)>,
     pub(super) dspark_source: Option<Dsv41DsparkSource>,
     pub(super) embed: Option<Dsv41EmbedStore>,
+    /// Declared BEFORE `layers` so the background prefetch worker exits and synchronizes
+    /// `prefetch_stream` before GPU expert slabs drop.
+    pub(super) hybrid_prefetch: Option<HybridPrefetchResources>,
     pub(super) layers: Vec<GpuLayerWeights>,
     pub(super) final_norm: Option<CudaSlice<u16>>,
     pub(super) head: Option<GpuHeadWeight>,
@@ -203,9 +210,15 @@ impl Dsv41CudaEngine {
             .map(|e| Dsv41EmbedStore::from_linear(stream, e, options.host_embed))
             .transpose()?;
 
+        let hybrid_plan = plan_hybrid_slots_in_memory(&cfg, &weights.layers, options);
         let mut gpu_layers = Vec::with_capacity(weights.layers.len());
         for lw in &weights.layers {
-            gpu_layers.push(GpuLayerWeights::upload(stream, &cfg, lw)?);
+            gpu_layers.push(GpuLayerWeights::upload_with_hybrid_slots(
+                stream,
+                &cfg,
+                lw,
+                hybrid_plan.slots_for(lw.layer_id),
+            )?);
         }
 
         let final_norm = weights
@@ -366,9 +379,23 @@ impl Dsv41CudaEngine {
             engram_cache_bytes
         };
 
+        // Plan hybrid GPU+CPU `T16` expert slot budgets before streaming layers (auto-enables on
+        // 32 GB GPUs when routed `T16` experts do not fit in 88% of free VRAM).
+        let hybrid_plan = plan_hybrid_slots_from_reader(
+            stream,
+            &reader,
+            stage_start,
+            stage_end,
+            &cfg,
+            manifest.as_ref(),
+            options,
+        );
+        let mut hybrid_mmap_pool = HostT16MmapPool::default();
+
         // Stream 1 decoder layer at a time via multi-threaded `pread` into double-buffered 32 MiB
         // pinned host buffers overlapped with `cuMemcpyHtoDAsync_v2`, evicting each finished chunk
-        // and finished shard (`POSIX_FADV_DONTNEED`) so OS page cache stays near `0 GiB`.
+        // and finished shard (`POSIX_FADV_DONTNEED`) — while preserving shards mmapped by
+        // `HostT16MmapPool` so routed `T16` experts stay warm in DDR5 page cache.
         let mut gpu_layers = Vec::with_capacity(stage_end - stage_start);
         for l in stage_start..stage_end {
             let gpu_layer = upload_layer_from_reader(
@@ -380,11 +407,17 @@ impl Dsv41CudaEngine {
                 manifest.as_ref(),
                 engram_store.as_ref(),
                 &stage_engram_layers,
+                &mut hybrid_mmap_pool,
+                hybrid_plan.slots_for(l),
             )?;
             gpu_layers.push(gpu_layer);
+            if !hybrid_mmap_pool.pinned_paths().is_empty() {
+                reader.mark_shards_retained(hybrid_mmap_pool.pinned_paths());
+            }
             uploader.flush()?;
             stream.synchronize()?;
-            let keep = reader.shard_paths_needed_after(l + 1, stage_end, is_last);
+            let mut keep = reader.shard_paths_needed_after(l + 1, stage_end, is_last);
+            keep.extend(hybrid_mmap_pool.pinned_paths().iter().cloned());
             reader.evict_shard_files_not_in(&keep);
         }
 
@@ -409,6 +442,14 @@ impl Dsv41CudaEngine {
         drop(uploader);
         stream.synchronize()?;
         reader.evict_all_shard_files();
+        let total_hybrid_host_bytes: u64 = gpu_layers
+            .iter()
+            .filter_map(|l| l.ffn.hybrid_cache.as_deref())
+            .map(GpuT16ExpertCache::host_store_bytes)
+            .sum();
+        if total_hybrid_host_bytes > 0 {
+            hybrid_mmap_pool.spawn_willneed_warmup(total_hybrid_host_bytes);
+        }
 
         let has_mtp = is_last
             && cfg.dspark_block_size > 0
@@ -477,6 +518,17 @@ impl Dsv41CudaEngine {
         let init_rope = config.max_position_embeddings.clamp(256, 4096);
         let swa_rope = RopeTableGpu::new(stream, swa_inv, init_rope)?;
         let compress_rope = RopeTableGpu::new(stream, comp_inv, init_rope)?;
+        let max_hybrid_exp_bytes = layers
+            .iter()
+            .filter_map(|l| l.ffn.hybrid_cache.as_deref())
+            .map(GpuT16ExpertCache::max_expert_bytes)
+            .max()
+            .unwrap_or(0);
+        let hybrid_prefetch = if max_hybrid_exp_bytes > 0 {
+            Some(HybridPrefetchResources::new(stream, max_hybrid_exp_bytes)?)
+        } else {
+            None
+        };
 
         Ok(Self {
             gpu,
@@ -491,6 +543,7 @@ impl Dsv41CudaEngine {
             engram_token_map,
             dspark_source,
             embed,
+            hybrid_prefetch,
             layers,
             final_norm,
             head,
@@ -529,6 +582,43 @@ impl Dsv41CudaEngine {
     #[must_use]
     pub const fn has_dspark(&self) -> bool {
         self.dspark_source.is_some()
+    }
+
+    /// Returns `true` if any layer in this stage runs Hybrid GPU+CPU `T16` MoE execution.
+    #[must_use]
+    pub fn has_hybrid_moe(&self) -> bool {
+        self.layers.iter().any(|l| l.ffn.hybrid_cache.is_some())
+    }
+
+    /// Returns aggregated Hybrid GPU+CPU `T16` MoE residency and hit-rate stats, or `None` when
+    /// running 100% full-VRAM.
+    #[must_use]
+    pub fn hybrid_moe_stats(&self) -> Option<Dsv41HybridMoeStats> {
+        if !self.has_hybrid_moe() {
+            return None;
+        }
+        let mut stats = Dsv41HybridMoeStats {
+            slots_per_layer_min: usize::MAX,
+            ..Dsv41HybridMoeStats::default()
+        };
+        for l in &self.layers {
+            if let Some(ref cache) = l.ffn.hybrid_cache {
+                cache.accumulate_stats(&mut stats);
+            }
+        }
+        if stats.num_hybrid_layers == 0 {
+            return None;
+        }
+        Some(stats)
+    }
+
+    /// Resets per-layer Hybrid GPU+CPU `T16` MoE hit/miss/prefetch counters.
+    pub fn reset_hybrid_moe_stats(&self) {
+        for l in &self.layers {
+            if let Some(ref cache) = l.ffn.hybrid_cache {
+                cache.reset_stats();
+            }
+        }
     }
 
     #[must_use]
@@ -679,6 +769,21 @@ impl Dsv41CudaEngine {
         let d = cfg.hidden_size;
         let n_dspark_targets = cfg.dspark_target_layer_ids.len();
         let kgen = self.kernel_generation.load(Ordering::Acquire);
+        let is_hybrid = self.has_hybrid_moe();
+        let max_topk = cfg
+            .num_experts_per_tok
+            .max(cfg.dspark_num_experts_per_tok)
+            .max(1);
+        let hybrid_host = if is_hybrid {
+            Some(HybridHostScratch::new(
+                stream,
+                scratch.cap_seq,
+                max_topk,
+                d,
+            )?)
+        } else {
+            None
+        };
         Ok(Dsv41CudaState {
             stream: Arc::clone(stream),
             seq_len: 0,
@@ -687,10 +792,11 @@ impl Dsv41CudaEngine {
             hidden_size: d,
             layers,
             scratch,
+            hybrid_host,
             win_undo_gpu,
             win_undo_gen: 0,
             prev_win_undo_gpu: Vec::new(),
-            cuda_graph_enabled: dsv41_cuda_graph_env_enabled(),
+            cuda_graph_enabled: !is_hybrid && dsv41_cuda_graph_env_enabled(),
             graph_cache: Dsv41CudaGraphCache::new(kgen),
             engram_hash,
             dfly2_last_topk_idxs: BTreeMap::new(),

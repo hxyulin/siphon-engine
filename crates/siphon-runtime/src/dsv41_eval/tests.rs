@@ -540,6 +540,7 @@ fn gpu_1layer_streaming_matches_cpu_and_multi_recipe_matches_single() {
         kv_nvfp4: false,
         int8_lm_head: false,
         host_embed: true,
+        ..Dsv41CudaOptions::for_config(&cfg)
     };
     let full_cuda = Dsv41CudaEngine::new_with_options(Arc::clone(&weights), 0, opts).unwrap();
     let mut cuda_state = full_cuda.new_state().unwrap();

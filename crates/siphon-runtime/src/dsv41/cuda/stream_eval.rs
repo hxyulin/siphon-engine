@@ -285,6 +285,7 @@ impl Dsv41CudaStreamEval {
             kv_nvfp4: false,
             int8_lm_head: false,
             host_embed: true,
+            ..Dsv41CudaOptions::for_config(cfg)
         };
         let engine = Dsv41CudaEngine::finish_init(
             gpu,

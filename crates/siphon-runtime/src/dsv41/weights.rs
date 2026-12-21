@@ -1275,6 +1275,8 @@ pub(crate) struct StandaloneMmapBf162d {
 pub(crate) struct SafetensorsShardIndex {
     pub tensors: BTreeMap<String, TensorLoc>,
     files: HashMap<PathBuf, Arc<File>>,
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    retained_shards: BTreeSet<PathBuf>,
 }
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -1377,6 +1379,8 @@ impl SafetensorsShardIndex {
         Ok(Self {
             tensors,
             files: HashMap::new(),
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            retained_shards: BTreeSet::new(),
         })
     }
 
@@ -1400,6 +1404,14 @@ impl SafetensorsShardIndex {
         Ok(f)
     }
 
+    /// Marks shard files backing long-lived host `mmap` stores (such as Hybrid `T16` routed
+    /// experts) so page-cache eviction (`POSIX_FADV_DONTNEED`) skips them on streaming load and
+    /// drop, keeping routed expert slabs warm in DDR5 page cache.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    pub(crate) fn mark_shards_retained(&mut self, paths: &BTreeSet<PathBuf>) {
+        self.retained_shards.extend(paths.iter().cloned());
+    }
+
     /// Drops and evicts every open shard file whose path is NOT in `keep_paths` from OS page cache
     /// (`POSIX_FADV_DONTNEED`) so streaming uploads keep unified RAM page cache near 0 GiB.
     #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -1413,7 +1425,9 @@ impl SafetensorsShardIndex {
         for path in to_evict {
             if let Some(file) = self.files.remove(&path) {
                 #[cfg(target_os = "linux")]
-                fadvise_shard(&file, POSIX_FADV_DONTNEED);
+                if !self.retained_shards.contains(&path) {
+                    fadvise_shard(&file, POSIX_FADV_DONTNEED);
+                }
                 drop(file);
             }
         }

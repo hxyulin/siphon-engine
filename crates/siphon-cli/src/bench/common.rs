@@ -1304,7 +1304,12 @@ pub(super) fn run_dsv41_bench(
         }
     };
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-    let _ = kv_explicit;
+    let _ = (
+        kv_explicit,
+        args.hybrid_vram_gb,
+        args.hybrid_slots,
+        args.no_hybrid_prefetch,
+    );
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     let cuda_opts = {
         use siphon_runtime::dsv41::Dsv41CudaOptions;
@@ -1314,6 +1319,27 @@ pub(super) fn run_dsv41_bench(
         }
         opts.int8_lm_head = args.lm_head.as_deref() == Some("int8");
         opts.host_embed = !args.gpu_embed;
+        if let Some(gb) = args.hybrid_vram_gb {
+            ensure!(
+                gb.is_finite() && gb >= 0.0,
+                "--hybrid-vram-gb must be a non-negative finite number (got {gb})"
+            );
+            #[expect(
+                clippy::cast_sign_loss,
+                reason = "gb is validated finite and non-negative above"
+            )]
+            let bytes = (gb * (1024.0 * 1024.0 * 1024.0)) as u64;
+            opts.hybrid_moe_vram_bytes = Some(bytes);
+        }
+        opts.hybrid_expert_slots = args.hybrid_slots;
+        opts.hybrid_prefetch = !args.no_hybrid_prefetch;
+        // Without `--control-sock`, `--spec none` and `--spec lookup` never load DSpark (`mtp.*`),
+        // freeing ~7.4 GiB of VRAM for the hybrid T16 GPU expert LRU cache!
+        if args.control_sock.is_none()
+            && matches!(args.spec.split(':').next(), Some("none" | "lookup"))
+        {
+            opts.reserve_dspark_vram = false;
+        }
         opts
     };
     let prompt_ids: Vec<u32> = if let Some(path) = &args.tokens_file {
@@ -1443,6 +1469,9 @@ pub(super) fn run_dsv41_bench(
                 cfg.num_hidden_layers,
             );
             eprintln!("{}", session.mem_stats().format_summary());
+            if let Some(hs) = session.hybrid_moe_stats() {
+                eprintln!("{}", hs.format_summary());
+            }
             if let Some(ref sock_path) = args.control_sock {
                 return serve_dsv41_control_sock(
                     sock_path,
@@ -1483,6 +1512,9 @@ pub(super) fn run_dsv41_bench(
                 st.avg_accept_len(),
                 st.format_timing(),
             );
+            if let Some(hs) = session.hybrid_moe_stats() {
+                println!("{}", hs.format_summary());
+            }
             return Ok(());
         }
 
@@ -1787,6 +1819,9 @@ pub(super) fn run_dsv41_bench(
             session = session.with_cuda_dfly2_dir(dfly_dir)?;
         }
         eprintln!("{}", session.mem_stats().format_summary());
+        if let Some(hs) = session.hybrid_moe_stats() {
+            eprintln!("{}", hs.format_summary());
+        }
         if let Some(ref sock_path) = args.control_sock {
             return serve_dsv41_control_sock(
                 sock_path,
@@ -1827,6 +1862,15 @@ pub(super) fn run_dsv41_bench(
             st.avg_accept_len(),
             st.format_timing(),
         );
+        if let Some(hs) = session.hybrid_moe_stats() {
+            println!("{}", hs.format_summary());
+        }
+        if args.prompt.is_some()
+            && let Some(ref tok) = tokenizer
+            && let Ok(text) = tok.decode(&generated, false)
+        {
+            println!("Output: {text}");
+        }
         return Ok(());
     }
 
@@ -1916,7 +1960,14 @@ impl Dsv41ControlBackend {
     fn mem_summary(&self) -> String {
         let base = match self {
             #[cfg(any(target_os = "linux", target_os = "windows"))]
-            Self::Cuda(s) => s.mem_stats().format_summary(),
+            Self::Cuda(s) => {
+                let mut m = s.mem_stats().format_summary();
+                if let Some(hs) = s.hybrid_moe_stats() {
+                    m.push_str(" | ");
+                    m.push_str(&hs.format_summary());
+                }
+                m
+            }
             Self::Cpu(_) => "[dsv41-mem] backend=cpu".to_owned(),
         };
         let proc_info = read_proc_meminfo_summary();
