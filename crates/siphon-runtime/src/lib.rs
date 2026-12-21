@@ -1,12 +1,12 @@
 //! Cross-platform GPU inference runtime for Siphon (NVIDIA CUDA on Linux/Windows and
 //! Apple Silicon Metal on macOS), backed by Laminar JIT kernels from `siphon-kernels`.
 //!
-//! - On **Linux / Windows (CUDA)**: exports [`Gpu`], [`weights::Weights`], [`model::Model`],
-//!   [`qwen4::Qwen4Model`], [`spec::Speculator`], [`vision::VisionTower`], and typed CUDA ops.
+//! - On **Linux / Windows (CUDA)**: exports `Gpu`, `weights::Weights`, `model::Model`,
+//!   `qwen4::Qwen4Model`, `spec::Speculator`, `vision::VisionTower`, and typed CUDA ops.
 //!   By default, zero GPU binaries are embedded — kernels are JIT-compiled and cached per model
 //!   on first run (or loaded from a separate `--kernels` bundle). Pass `--features aot-embed`
 //!   to embed compiled cubins at build time.
-//! - On **macOS (Apple Silicon Metal)**: exports [`metal::MetalRuntime`], compiling and caching
+//! - On **macOS (Apple Silicon Metal)**: exports `metal::MetalRuntime`, compiling and caching
 //!   Laminar's pure-declarative Metal suites (`qwen4_metal.lam`, `metal_decode.lam`, and
 //!   model-synthesized dense suites) via macOS's system Metal framework.
 //!

@@ -1,10 +1,10 @@
 //! Times the DSpark draft round and measures its acceptance.
 //!
-//! usage: dspark time <model-dir> <taps.safetensors> [--positions 2790,32768]
-//!        [--steps 3,7] [--repeats N] [--variant SPEC] [--shortlist FILE]
-//!        dspark accept <model-dir> <taps-dir> [--texts regex-readme,anyhow,half]
-//!        [--variants SPEC,SPEC] [--shortlist FILE] [--positions 2790,32768]
-//!        [--steps 3,5,7] [--repeats N]
+//! usage: `dspark time <model-dir> <taps.safetensors> [--positions 2790,32768]`
+//!        `[--steps 3,7] [--repeats N] [--variant SPEC] [--shortlist FILE]`
+//!        `dspark accept <model-dir> <taps-dir> [--texts regex-readme,anyhow,half]`
+//!        `[--variants SPEC,SPEC] [--shortlist FILE] [--positions 2790,32768]`
+//!        `[--steps 3,5,7] [--repeats N]`
 //!
 //! `time` commits a text's taps (from `reference/capture.py --taps`), repeated to fill the
 //! context, up to each position. It then times a commit of one position through

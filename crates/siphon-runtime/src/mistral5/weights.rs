@@ -1,4 +1,4 @@
-//! Mistral 5 (`NemoChonk`) CUDA weight loading backed by [`crate::mistral5_loader`].
+//! Mistral 5 (`NemoChonk`) CUDA weight loading backed by `crate::mistral5_loader`.
 
 use std::{path::Path, sync::Arc, time::Instant};
 

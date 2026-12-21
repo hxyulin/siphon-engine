@@ -93,7 +93,6 @@ struct ProcessorFile {
 }
 
 #[derive(Deserialize)]
-#[allow(clippy::struct_excessive_bools)]
 struct ImageProcessorFile {
     do_convert_rgb: bool,
     do_normalize: bool,
@@ -146,7 +145,10 @@ impl VisionConfig {
     ///
     /// Returns an error for invalid JSON or a missing required field or added token.
     /// Also rejects processor settings incompatible with RGB patch normalization.
-    #[allow(clippy::cast_sign_loss)]
+    #[expect(
+        clippy::cast_sign_loss,
+        reason = "Validated non-negative token ID parsed from tokenizer config."
+    )]
     pub fn from_json(config: &str, processor: &str, tokenizer: &str) -> anyhow::Result<Self> {
         let v = serde_json::from_str::<ConfigFile>(config)
             .context("parsing vision_config in config.json")?
@@ -761,7 +763,10 @@ fn composite(rgba: &RgbaImage) -> RgbImage {
 
 /// The size an image of `w` x `h` shrinks to under `max_pixels`, or `None` if it fits.
 /// Keeps the aspect ratio and rounds both sides down.
-#[allow(clippy::cast_sign_loss)]
+#[expect(
+    clippy::cast_sign_loss,
+    reason = "Image dimensions and scale factor are strictly positive."
+)]
 fn limited_size(w: usize, h: usize, max_pixels: usize) -> Option<(usize, usize)> {
     if w * h <= max_pixels {
         return None;
@@ -780,7 +785,10 @@ fn limited_size(w: usize, h: usize, max_pixels: usize) -> Option<(usize, usize)>
 }
 
 /// Pads to whole tokens, normalizes and emits the patch rows in encoder order.
-#[allow(clippy::many_single_char_names)]
+#[expect(
+    clippy::many_single_char_names,
+    reason = "Standard 2D image/patch coordinate indices (w, h, p, m, x, y, c)."
+)]
 fn patchify(cfg: &VisionConfig, rgb: &RgbImage) -> ([usize; 3], Vec<f32>) {
     let (w, h) = (rgb.width() as usize, rgb.height() as usize);
     let (p, m) = (cfg.patch_size, cfg.merge_size);
@@ -863,7 +871,10 @@ fn resize_bicubic(src: &RgbImage, out_w: usize, out_h: usize) -> RgbImage {
 /// Pillow's fixed-point fraction bits for 8-bit images: `32 - 8 - 2`.
 const PRECISION_BITS: u32 = 22;
 
-#[allow(clippy::cast_sign_loss)]
+#[expect(
+    clippy::cast_sign_loss,
+    reason = "Value is clamped to [0, 255] before casting to u8."
+)]
 fn clip8(ss: i64) -> u8 {
     (ss >> PRECISION_BITS).clamp(0, 255) as u8
 }
@@ -891,7 +902,11 @@ struct Coeffs {
 }
 
 impl Coeffs {
-    #[allow(clippy::cast_sign_loss, clippy::cast_possible_wrap)]
+    #[expect(
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap,
+        reason = "Port of Pillow Resample.c fixed-point filter coefficient bounds."
+    )]
     fn new(in_size: usize, out_size: usize) -> Self {
         let scale = in_size as f64 / out_size as f64;
         let filterscale = scale.max(1.0);

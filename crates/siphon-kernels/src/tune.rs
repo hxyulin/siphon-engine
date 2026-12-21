@@ -127,7 +127,7 @@ impl Default for TuneOptions {
 pub struct KernelTuneOutcome {
     /// Kernel name (e.g. `"tile_qwen4_rms_norm_1p"`).
     pub kernel: String,
-    /// High-level op kind (`"tile_program"`, `"contract"`, `"quant_gemv"`, etc.).
+    /// High-level op kind (`"scalar_kernel"`, `"contract"`, `"quant_gemv"`, etc.).
     pub op_kind: String,
     /// Number of tactic candidates evaluated.
     pub candidates_evaluated: usize,

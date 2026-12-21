@@ -1914,7 +1914,7 @@ impl Misc {
     }
 
     /// BF16-state counterpart of [`Self::message_gate_out_rows`] for non-invariant prefill,
-    /// tiled in L2-resident [`GATE_STRIP_ROWS`] strips when `norm` is `Some`.
+    /// tiled in L2-resident `GATE_STRIP_ROWS` strips when `norm` is `Some`.
     #[expect(clippy::too_many_arguments, reason = "mirrors the kernel signature")]
     pub fn message_gate_out_rows_bf16(
         &self,
@@ -1957,7 +1957,7 @@ impl Misc {
     }
 
     /// BF16-state counterpart of [`Self::message_gate_out_rows_quant`] for non-invariant prefill,
-    /// tiled in L2-resident [`GATE_STRIP_ROWS`] strips reusing `[0..strip * 2304]` of `out`.
+    /// tiled in L2-resident `GATE_STRIP_ROWS` strips reusing `[0..strip * 2304]` of `out`.
     #[expect(clippy::too_many_arguments, reason = "mirrors the kernel signature")]
     pub fn message_gate_out_rows_quant_bf16(
         &self,
@@ -1996,7 +1996,7 @@ impl Misc {
     }
 
     /// BF16-state counterpart of [`Self::message_gate_out_rows_3`] for non-invariant prefill,
-    /// tiled in L2-resident [`GATE_STRIP_ROWS`] strips so the 3-slot `gate.out` working set
+    /// tiled in L2-resident `GATE_STRIP_ROWS` strips so the 3-slot `gate.out` working set
     /// stays at 8.85 MB in L2 (reused across strips on sliding layers) instead of 35.4 MB.
     #[expect(
         clippy::too_many_arguments,

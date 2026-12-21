@@ -159,7 +159,7 @@ pub fn describe(value: &Value) -> String {
     }
 }
 
-/// `s` in JSON quotes, cut after [`QUOTE_CHARS`] characters.
+/// `s` in JSON quotes, cut after `QUOTE_CHARS` characters.
 #[must_use]
 pub fn quote(s: &str) -> String {
     match s.char_indices().nth(QUOTE_CHARS) {

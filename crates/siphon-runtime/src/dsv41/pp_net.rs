@@ -3,7 +3,7 @@
 //!
 //! Architecture:
 //! - **Stage 0 Worker (Host A, layers `0..cut`, NVMe Engram)**: runs [`Dsv41Stage0Server`] backed
-//!   by [`Dsv41CudaEngine`] (Linux/Windows) or [`Dsv41CpuEngine`] (CPU/macOS).
+//!   by `Dsv41CudaEngine` (Linux/Windows) or [`Dsv41CpuEngine`] (CPU/macOS).
 //! - **Coordinator / Stage 1 (Host B, layers `cut..N`, `lm_head`, `embed`, `DSpark`, `DFly-2`,
 //!   `DFlash-2`, `PromptLookup`)**: connects via [`Dsv41Stage0Client`] and runs every speculative
 //!   mode 100% locally on Host B.

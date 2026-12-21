@@ -6,7 +6,7 @@ use crate::prompt_lookup::DEFAULT_TILE8_MAX_DRAFT;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// Opt-out environment variable controlling CUDA Graph capture & replay in [`Dsv41CudaEngine`].
+/// Opt-out environment variable controlling CUDA Graph capture & replay in [`super::Dsv41CudaEngine`].
 ///
 /// Enabled by default (`1`); set `SIPHON_DSV41_CUDA_GRAPH=0` for eager A/B benchmarking.
 pub const ENV_DSV41_CUDA_GRAPH: &str = "SIPHON_DSV41_CUDA_GRAPH";
@@ -25,7 +25,7 @@ pub(super) fn dsv41_cuda_graph_env_enabled() -> bool {
     }
 }
 
-/// Cumulative CUDA Graph capture & replay statistics for a [`Dsv41CudaState`].
+/// Cumulative CUDA Graph capture & replay statistics for a [`super::Dsv41CudaState`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Dsv41CudaGraphStats {
     /// Number of distinct CUDA graphs currently cached on this state.

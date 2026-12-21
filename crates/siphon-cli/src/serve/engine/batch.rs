@@ -58,7 +58,7 @@ const fn effective_think_reserve(max_tokens: usize, reserve: usize) -> usize {
 }
 
 /// Spawns a dedicated worker thread that loads a [`BatchModel`] and serves
-/// requests through [`run_continuous_batch`].
+/// requests through `run_continuous_batch`.
 pub fn start_continuous_batch<B, F>(
     thread_name: &str,
     queue_len: usize,

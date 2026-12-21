@@ -1,7 +1,7 @@
 //! Times the vision tower on synthetic images and reports its device memory.
 //!
-//! usage: vision <model-dir> [--iters N] [--sizes WxH,WxH,...]
-//!        vision <model-dir> --dump <capture-dir> <out-dir>
+//! usage: `vision <model-dir> [--iters N] [--sizes WxH,WxH,...]`
+//!        `vision <model-dir> --dump <capture-dir> <out-dir>`
 //!
 //! `--dump` instead encodes the six images of `reference/fixtures/vision/` from the
 //! patches in `<capture-dir>/<name>.safetensors` (`reference/vision_capture.py capture`)

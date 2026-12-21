@@ -492,7 +492,7 @@ impl Speculator {
         })
     }
 
-    /// Controls whether [`Self::prefill`] retains the prompt's last [`TAIL`] tap rows in
+    /// Controls whether [`Self::prefill`] retains the prompt's last `TAIL` tap rows in
     /// host memory for [`Self::restart`]. Disabling drops any retained host buffer and avoids
     /// the D2H copy during prefill.
     pub fn set_keep_tail(&mut self, keep: bool) {

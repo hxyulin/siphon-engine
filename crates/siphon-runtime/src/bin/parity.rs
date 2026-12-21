@@ -1,8 +1,8 @@
 //! Runs the engine token by token over an MLX-LM capture and reports how far each layer
 //! visit and the logits are from MLX.
 //!
-//! usage: parity <model-dir> <capture.safetensors> [--passes N] [--detail STEP]
-//!        [--kv bf16|fp8] [--weights bf16|fp8]
+//! usage: `parity <model-dir> <capture.safetensors> [--passes N] [--detail STEP]`
+//!        `[--kv bf16|fp8] [--weights bf16|fp8]`
 //!
 //! `--detail` prints every visit of one step, with the number of BF16 values that differ.
 //!

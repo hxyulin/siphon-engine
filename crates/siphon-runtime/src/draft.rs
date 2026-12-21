@@ -1180,7 +1180,7 @@ impl Draft {
     }
 
     /// Loads Inco AI's DFlash 2 drafter directly from `dir`, streaming BF16 projections
-    /// through an ephemeral [`ScratchPool`] when `options` quantizes the backbone so zero
+    /// through an ephemeral `ScratchPool` when `options` quantizes the backbone so zero
     /// temporary BF16 slabs touch the default CUDA memory pool.
     ///
     /// # Errors

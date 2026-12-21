@@ -1,10 +1,10 @@
 //! Live NVIDIA CUDA GPU backend for DeepSeek-V4.1-Flash using canonical Laminar
-//! `laminar_*` kernels compiled on demand via [`KernelJitCache`] (zero handwritten `.cu` files)
+//! `laminar_*` kernels compiled on demand via `KernelJitCache` (zero handwritten `.cu` files)
 //! plus minimal NVRTC elementwise/gather glue for 100% GPU-resident zero-sync execution.
 //!
 //! Features:
 //! - Full backbone OR arbitrary pipeline-parallel stage ranges (`stage_start..stage_end`),
-//!   passing `(h, pre_mix)` via [`Dsv41StageBoundary`] (compatible with CPU stages and TCP/RDMA
+//!   passing `(h, pre_mix)` via [`super::Dsv41StageBoundary`] (compatible with CPU stages and TCP/RDMA
 //!   stage transports).
 //! - Pre-allocated persistent GPU scratch arena ([`Dsv41CudaState`]) — zero per-step/per-layer
 //!   VRAM allocations in steady-state decode and speculative verify.

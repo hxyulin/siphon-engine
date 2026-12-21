@@ -539,14 +539,14 @@ impl Dsv41CudaEngine {
     ///
     /// - `jit_dir = Some(dir)`: loads updated `.cubin`/`.ptx` (or compiles `.cu` via NVRTC/`nvcc`)
     ///   from `dir`, atomically swaps `self.kernels`, and drops the previous `CudaModule`.
-    /// - `jit_dir = None`: re-reads fresh from [`KernelJitCache::default_root()`] (picking up any
+    /// - `jit_dir = None`: re-reads fresh from `KernelJitCache::default_root()` (picking up any
     ///   updated `.cubin` written into the cache directory!).
     pub fn reload_kernels(&mut self, jit_dir: Option<&Path>) -> Result<()> {
         self.reload_kernels_shared(jit_dir)
     }
 
     /// Shared-reference variant of [`Self::reload_kernels`] usable when the engine is held behind
-    /// `Arc<Dsv41CudaEngine>` (e.g. inside [`Dsv41CudaSpecSession`] or [`Dsv41Stage0Server`]).
+    /// `Arc<Dsv41CudaEngine>` (e.g. inside `Dsv41CudaSpecSession` or `Dsv41Stage0Server`).
     pub fn reload_kernels_shared(&self, jit_dir: Option<&Path>) -> Result<()> {
         // Ensure no in-flight kernels on our stream still reference the outgoing `CudaModule`.
         self.gpu.stream().synchronize()?;

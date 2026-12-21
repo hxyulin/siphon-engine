@@ -215,7 +215,7 @@ pub fn greedy_by_verify(model: &mut Model, first: u32, n: usize) -> anyhow::Resu
 /// after `first`: a plain step ([`Model::step`]) for each token whose index `stepped`
 /// holds (ascending), a verify pass of one row for the others. Plain steps sum in other
 /// orders than the verify pass, so the output of a speculator that fell back to plain
-/// steps must equal this for its [`SpecStats::stepped`].
+/// steps must equal this for its [`super::SpecStats::stepped`].
 pub fn greedy_by_path(
     model: &mut Model,
     first: u32,

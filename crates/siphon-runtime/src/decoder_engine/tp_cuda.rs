@@ -964,7 +964,7 @@ impl GenericTpCudaDecoderModel {
 
 impl TpCudaDecoderBackend {
     /// Loads a dense Hugging Face checkpoint across `devices` (`2..=8` distinct CUDA GPUs),
-    /// probing and enabling a full pairwise P2P mesh, initializing [`TpCudaComm`], and spawning
+    /// probing and enabling a full pairwise P2P mesh, initializing `TpCudaComm`, and spawning
     /// parallel per-rank loader/executor threads.
     #[expect(
         clippy::too_many_lines,

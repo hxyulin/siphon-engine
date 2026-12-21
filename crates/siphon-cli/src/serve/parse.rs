@@ -936,7 +936,7 @@ fn read_head(text: &str) -> Result<Head, Head> {
 /// Turns ids into text a few at a time, special tokens included, holding back ids that end
 /// inside a UTF-8 character.
 ///
-/// For byte-level tokenizers, uses [`Vocab::byte_token`] for O(1) table lookup and
+/// For byte-level tokenizers, uses `Vocab::byte_token` for O(1) table lookup and
 /// incremental UTF-8 streaming with zero per-token tokenizer calls. For other decoders,
 /// keeps a bounded one-step context window as text-generation-inference does.
 #[derive(Clone, Default)]

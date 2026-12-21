@@ -1,11 +1,11 @@
 //! Quality gate: runs the engine teacher-forced over a long text and checks that it
 //! still computes the same model as MLX-LM, within a multiple of MLX's own noise.
 //!
-//! usage: eval <model-dir> <capture.safetensors> [--passes N] [--kv bf16|fp8]
-//!        [--weights bf16|fp8] [--output-projection bf16|fp8] [--prefill CHUNK] [--verify WIDTH]
-//!        [--accept-margin M] [--expert-activations bf16|quantized|fp8]
-//!        [--prefill-attention auto|bf16|fp8] [--prefill-dense bf16|fp8]
-//!        [--moe-top-k 1..=8] [--moe-prune 0.0..1.0] [--moe-min-k 1..=8]
+//! usage: `eval <model-dir> <capture.safetensors> [--passes N] [--kv bf16|fp8]`
+//!        `[--weights bf16|fp8] [--output-projection bf16|fp8] [--prefill CHUNK] [--verify WIDTH]`
+//!        `[--accept-margin M] [--expert-activations bf16|quantized|fp8]`
+//!        `[--prefill-attention auto|bf16|fp8] [--prefill-dense bf16|fp8]`
+//!        `[--moe-top-k 1..=8] [--moe-prune 0.0..1.0] [--moe-min-k 1..=8]`
 //!
 //! The capture comes from `reference/capture_eval.py capture`. Every step feeds the
 //! text's next token, so a wrong prediction does not change later inputs. With

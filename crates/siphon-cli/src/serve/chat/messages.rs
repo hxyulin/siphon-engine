@@ -131,7 +131,7 @@ pub fn request_thinking_with_default(
 pub(super) const MAX_EFFORT: f64 = 0.99;
 
 /// The thinking effort of a request's field `param`: a name from `chat_template.jinja` or
-/// a number from 0 to [`MAX_EFFORT`], or [`DEFAULT_EFFORT`].
+/// a number from 0 to `MAX_EFFORT`, or [`DEFAULT_EFFORT`].
 pub fn effort(param: &str, value: Option<&Value>) -> Result<f64, InvalidRequest> {
     let names: Vec<&str> = EFFORTS.iter().map(|&(name, _)| name).collect();
     let accepted = format!(

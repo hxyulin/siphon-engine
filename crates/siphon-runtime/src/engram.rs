@@ -1723,7 +1723,7 @@ impl EngramDiskStore {
     }
 
     /// Dispatches zero-blocking background `pread` prefetching of `rows` for internal `layer_idx`
-    /// across all [`PREFETCH_WORKERS`] (`8`) threads.
+    /// across all `PREFETCH_WORKERS` (`8`) threads.
     ///
     /// For any batch with `rows.len() >= 2`, deduplicates unique row indices and sorts them by
     /// ascending file offset for NVMe elevator coalescing; per-stripe in-flight tracking ensures
@@ -1809,7 +1809,7 @@ impl EngramDiskStore {
     /// For any batch with `rows.len() >= 2`, deduplicates unique rows, sorts by ascending file
     /// offset for NVMe elevator coalescing, serves RAM LRU hits immediately with zero disk I/O
     /// or thread wakeups, and parallelizes any `>= 2` cache misses across the persistent
-    /// [`PREFETCH_WORKERS`] (`8`) thread pool + caller thread before scattering back in original
+    /// `PREFETCH_WORKERS` (`8`) thread pool + caller thread before scattering back in original
     /// order.
     pub fn fetch_rows_bf16(&self, layer_idx: usize, rows: &[u64], out: &mut [bf16]) -> Result<()> {
         ensure!(

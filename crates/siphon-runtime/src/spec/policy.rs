@@ -273,7 +273,7 @@ impl WidthPolicy {
     }
 }
 
-/// Counts and times of the rounds since the last [`Speculator::generate`] started.
+/// Counts and times of the rounds since the last [`super::Speculator::generate`] started.
 #[derive(Clone, Debug, Default)]
 pub struct SpecStats {
     /// Verify rounds.
@@ -355,7 +355,7 @@ impl SpecStats {
     }
 }
 
-/// One anchor of [`Speculator::sweep`]: the draft's 7 proposals after it and their
+/// One anchor of [`super::Speculator::sweep`]: the draft's 7 proposals after it and their
 /// confidences.
 #[derive(Clone, Debug)]
 pub struct SweepRow {

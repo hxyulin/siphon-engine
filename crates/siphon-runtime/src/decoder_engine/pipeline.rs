@@ -2,7 +2,7 @@
 //! and engine ([`PipelineDecoderEngine`]).
 //!
 //! Chains `N >= 1` contiguous [`StageRange`] workers behind any [`StageTransport`] implementation
-//! (in-process [`LocalChannelTransport`] for same-node multi-GPU or [`TcpStageTransport`] for
+//! (in-process [`LocalChannelTransport`] for same-node multi-GPU or `TcpStageTransport` for
 //! multi-machine LAN clusters) while presenting the exact same [`DecoderBackend`] and
 //! [`siphon::BatchModel`] API as single-device backends.
 

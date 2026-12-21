@@ -257,7 +257,7 @@ fn linear_to_bf16_vec(w: &Dsv41LinearWeight) -> Vec<u16> {
     }
 }
 
-/// Token embedding storage for [`Dsv41CudaEngine`], [`Dsv41CudaDSpark`], and [`Dsv41CudaDfly2`].
+/// Token embedding storage for [`super::Dsv41CudaEngine`], [`super::Dsv41CudaDSpark`], and [`super::Dsv41CudaDfly2`].
 ///
 /// Keeping `embed.weight` (`[129280, 5120]` BF16 = `1.32 GiB` per host) host-resident via
 /// [`Self::HostMmap`] frees `~2.64 GiB` across a 2× DGX Spark cluster while gathering only the
