@@ -178,10 +178,25 @@ pub struct Dsv41LayerSchedule {
     pub name: String,
     pub group_shift: u32,
     pub dense_nvfp4: bool,
+    /// When `true`, simulates `T16K8` (`4.0625 bpw`) on quantizable dense FP8-B32 matrices
+    /// (`wq_b`, `wo_a`, `wo_b`, `shared_experts`).
+    #[serde(default)]
+    pub dense_t16k8: bool,
     pub layers: Vec<Dsv41LayerFormats>,
 }
 
 impl Dsv41LayerSchedule {
+    /// Active dense quantization mode declared by this schedule.
+    #[must_use]
+    pub const fn dense_mode(&self) -> super::recipes::DenseQuantMode {
+        if self.dense_t16k8 {
+            super::recipes::DenseQuantMode::T16K8
+        } else if self.dense_nvfp4 {
+            super::recipes::DenseQuantMode::Nvfp4
+        } else {
+            super::recipes::DenseQuantMode::Fp8
+        }
+    }
     /// Loads a [`Dsv41LayerSchedule`] from a JSON file on disk.
     pub fn load_json(path: &Path) -> Result<Self> {
         let text = fs::read_to_string(path)
@@ -502,6 +517,7 @@ pub fn solve_dsv41_layer_knapsack(
             name: name.into(),
             group_shift: 8,
             dense_nvfp4,
+            dense_t16k8: false,
             layers,
         },
         actual_total_gib,
@@ -605,7 +621,7 @@ pub fn profile_dsv41_layer_sensitivity(
             engram_store.as_ref(),
             &engram_layers,
         )?;
-        let dense_raw = cuda_eval.upload_dense_layer(&lw, false)?;
+        let dense_raw = cuda_eval.upload_dense_layer(&lw, super::DenseQuantMode::Fp8)?;
 
         // 1. Disjoint calibration + eval pre-MoE
         let _ = cuda_eval.run_layer_pre_moe(&dense_raw, &mut cal_state)?;

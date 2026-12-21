@@ -1158,6 +1158,7 @@ impl GpuLdlqKernels {
 struct GpuChol256Ctx {
     gpu: Gpu,
     batched_chol256_f32: CudaFunction,
+    chunk_t16_k8: CudaFunction,
     _module: Arc<CudaModule>,
 }
 
@@ -1193,9 +1194,13 @@ fn get_gpu_chol256_ctx() -> Result<&'static Mutex<GpuChol256Ctx>> {
         let batched_chol256_f32 = module
             .load_function("laminar_ldlq_batched_chol256_f32")
             .map_err(|e| format!("load laminar_ldlq_batched_chol256_f32: {e:#}"))?;
+        let chunk_t16_k8 = module
+            .load_function("laminar_ldlq_chunk_t16_k8")
+            .map_err(|e| format!("load laminar_ldlq_chunk_t16_k8: {e:#}"))?;
         Ok(Mutex::new(GpuChol256Ctx {
             gpu,
             batched_chol256_f32,
+            chunk_t16_k8,
             _module: module,
         }))
     });
@@ -1251,6 +1256,80 @@ pub(crate) fn gpu_batched_chol256_f32(
     }
     stream.synchronize()?;
     Ok(())
+}
+
+/// Fast GPU unweighted `T16K8` (`4.0625 bpw`, `128B+2B / 256w`) encoder for pre-rotated
+/// `H_256` FP32 dense weight matrices (`w_rot: [rows, in_dim]`, `in_dim % 256 == 0`), using
+/// Laminar's canonical `laminar_ldlq_chunk_t16_k8` with `l_256 = nullptr` (`~15 ms` per dense matrix).
+pub(crate) fn gpu_encode_f32_rot_rows_t16k8(
+    w_rot: &[f32],
+    rows: usize,
+    in_dim: usize,
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    ensure!(
+        in_dim.is_multiple_of(256) && w_rot.len() == rows * in_dim,
+        "gpu_encode_f32_rot_rows_t16k8: invalid shape ({rows}x{in_dim}, len={})",
+        w_rot.len()
+    );
+    let n_chunks = in_dim / 256;
+    let row_code_bytes = n_chunks * 128;
+    let row_scale_bytes = n_chunks * 2;
+    let mut codes_all = vec![0u8; rows * row_code_bytes];
+    let mut scales_all = vec![0u8; rows * row_scale_bytes];
+    if rows == 0 || in_dim == 0 {
+        return Ok((codes_all, scales_all));
+    }
+    let ctx_mutex = get_gpu_chol256_ctx()?;
+    let ctx = ctx_mutex
+        .lock()
+        .map_err(|_| anyhow::anyhow!("GpuChol256Ctx mutex poisoned"))?;
+    let stream = ctx.gpu.stream();
+
+    let bytes_per_row = in_dim * 4 + row_code_bytes + row_scale_bytes;
+    let rows_per_batch = (512usize * 1024 * 1024 / bytes_per_row.max(1)).clamp(1, rows);
+
+    for r0 in (0..rows).step_by(rows_per_batch) {
+        let r1 = (r0 + rows_per_batch).min(rows);
+        let cr = r1 - r0;
+        let d_w_rot = stream.clone_htod(&w_rot[r0 * in_dim..r1 * in_dim])?;
+        let d_codes = stream.alloc_zeros::<u8>(cr * row_code_bytes)?;
+        let d_scales = stream.alloc_zeros::<u8>(cr * row_scale_bytes)?;
+        let chunk_cfg = LaunchConfig {
+            grid_dim: (cr as u32, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        for ch in 0..n_chunks {
+            let mut ch_args = KernelArgs::default();
+            ch_args
+                .arg(d_w_rot.device_ptr(stream).0)
+                .arg(0u64) // no r_cross
+                .arg(0u64) // l_256_all = nullptr -> unweighted Euclidean T16 path
+                .arg(0u64) // no l_inv
+                .arg(0u64) // no factor_idx
+                .arg(d_codes.device_ptr(stream).0)
+                .arg(d_scales.device_ptr(stream).0)
+                .arg(0u64) // no e_orig_out
+                .arg(cr as u32)
+                .arg(in_dim as u32)
+                .arg(ch as u32);
+            // SAFETY: exact 11-arg ABI match for `laminar_ldlq_chunk_t16_k8`.
+            unsafe { ch_args.launch(stream, &ctx.chunk_t16_k8, chunk_cfg) }?;
+        }
+        stream.memcpy_dtoh(
+            &d_codes,
+            &mut codes_all[r0 * row_code_bytes..r1 * row_code_bytes],
+        )?;
+        stream.memcpy_dtoh(
+            &d_scales,
+            &mut scales_all[r0 * row_scale_bytes..r1 * row_scale_bytes],
+        )?;
+        drop(d_scales);
+        drop(d_codes);
+        drop(d_w_rot);
+    }
+    stream.synchronize()?;
+    Ok((codes_all, scales_all))
 }
 
 #[cfg(test)]

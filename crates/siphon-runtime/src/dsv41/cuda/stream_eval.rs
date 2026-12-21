@@ -82,7 +82,7 @@ impl Dsv41CudaStreamDenseLayer {
         stream: &Arc<CudaStream>,
         cfg: &Dsv41Config,
         lw: &Dsv41LayerWeights,
-        dense_nvfp4: bool,
+        dense_mode: crate::dsv41_eval::DenseQuantMode,
     ) -> Result<Self> {
         let hc = cfg.hc_mult;
         let d = cfg.hidden_size;
@@ -108,29 +108,41 @@ impl Dsv41CudaStreamDenseLayer {
         };
 
         let upload_maybe_nvfp4 = |lin: &Dsv41LinearWeight| -> Result<GpuLinearWeight> {
-            if dense_nvfp4 {
-                if lin.in_dim().is_multiple_of(16) {
-                    let packed = crate::dsv41_eval::quantize_linear_to_nvfp4(lin)?;
-                    GpuLinearWeight::upload(stream, &packed)
-                } else {
-                    let sim = crate::dsv41_eval::simulate_linear_nvfp4(lin);
+            match dense_mode {
+                crate::dsv41_eval::DenseQuantMode::Fp8 => GpuLinearWeight::upload(stream, lin),
+                crate::dsv41_eval::DenseQuantMode::Nvfp4 => {
+                    if lin.in_dim().is_multiple_of(16) {
+                        let packed = crate::dsv41_eval::quantize_linear_to_nvfp4(lin)?;
+                        GpuLinearWeight::upload(stream, &packed)
+                    } else {
+                        let sim = crate::dsv41_eval::simulate_linear_nvfp4(lin);
+                        GpuLinearWeight::upload(stream, &sim)
+                    }
+                }
+                crate::dsv41_eval::DenseQuantMode::T16K8 => {
+                    let sim = crate::dsv41_eval::simulate_linear_t16k8(lin);
                     GpuLinearWeight::upload(stream, &sim)
                 }
-            } else {
-                GpuLinearWeight::upload(stream, lin)
             }
         };
 
-        let wo_a_groups = if dense_nvfp4 {
-            if lw.attn.wo_a.in_dim().is_multiple_of(16) {
-                let packed_wo_a = crate::dsv41_eval::quantize_linear_to_nvfp4(&lw.attn.wo_a)?;
-                upload_wo_a_groups(stream, &packed_wo_a, cfg.o_groups, cfg.o_lora_rank)?
-            } else {
-                let sim_wo_a = crate::dsv41_eval::simulate_linear_nvfp4(&lw.attn.wo_a);
+        let wo_a_groups = match dense_mode {
+            crate::dsv41_eval::DenseQuantMode::Fp8 => {
+                upload_wo_a_groups(stream, &lw.attn.wo_a, cfg.o_groups, cfg.o_lora_rank)?
+            }
+            crate::dsv41_eval::DenseQuantMode::Nvfp4 => {
+                if lw.attn.wo_a.in_dim().is_multiple_of(16) {
+                    let packed_wo_a = crate::dsv41_eval::quantize_linear_to_nvfp4(&lw.attn.wo_a)?;
+                    upload_wo_a_groups(stream, &packed_wo_a, cfg.o_groups, cfg.o_lora_rank)?
+                } else {
+                    let sim_wo_a = crate::dsv41_eval::simulate_linear_nvfp4(&lw.attn.wo_a);
+                    upload_wo_a_groups(stream, &sim_wo_a, cfg.o_groups, cfg.o_lora_rank)?
+                }
+            }
+            crate::dsv41_eval::DenseQuantMode::T16K8 => {
+                let sim_wo_a = crate::dsv41_eval::simulate_linear_t16k8(&lw.attn.wo_a);
                 upload_wo_a_groups(stream, &sim_wo_a, cfg.o_groups, cfg.o_lora_rank)?
             }
-        } else {
-            upload_wo_a_groups(stream, &lw.attn.wo_a, cfg.o_groups, cfg.o_lora_rank)?
         };
 
         let compressor = if let Some(ref comp) = lw.attn.compressor {
@@ -435,13 +447,13 @@ impl Dsv41CudaStreamEval {
     pub(crate) fn upload_dense_layer(
         &self,
         lw: &Dsv41LayerWeights,
-        dense_nvfp4: bool,
+        dense_mode: crate::dsv41_eval::DenseQuantMode,
     ) -> Result<Dsv41CudaStreamDenseLayer> {
         Dsv41CudaStreamDenseLayer::upload(
             self.engine.gpu.stream(),
             &self.engine.config,
             lw,
-            dense_nvfp4,
+            dense_mode,
         )
     }
 

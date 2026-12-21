@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     dsv41::{Dsv41Config, Dsv41ExpertWeight, Dsv41LinearWeight, Dsv41MoeWeights, Dsv41ScoringFunc},
     dsv41_ldlq::dequant_expert_weight_row,
-    dsv41_ldlq_linalg::{matmul_f32_auto, matmul_nt_f32_auto},
+    dsv41_ldlq_linalg::{matmul_nt_f32_auto, with_resident_f32_matrix},
 };
 
 /// Minimum routed calibration tokens for an expert to be scale-distilled (avoids fitting tiny counts).
@@ -388,14 +388,43 @@ pub fn fold_row_multipliers_into_scale_bytes(
     }
 }
 
-/// Dequantizes expert `expert_idx` from `w` into a dense row-major `[out_dim, in_dim]` `f32` matrix.
+/// Dequantizes expert `expert_idx` from `w` into a dense row-major `[out_dim, in_dim]` `f32`
+/// matrix, parallelizing across `out_dim` rows so 5120x2304 slabs dequant in `~1-2 ms`.
 fn dequant_expert_matrix_f32(w: &Dsv41ExpertWeight, expert_idx: usize) -> Vec<f32> {
     let out_dim = w.out_dim();
     let in_dim = w.in_dim();
     let mut mat = vec![0.0_f32; out_dim * in_dim];
-    for r in 0..out_dim {
-        dequant_expert_weight_row(w, expert_idx, r, &mut mat[r * in_dim..(r + 1) * in_dim]);
+    let n_threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(out_dim);
+    if n_threads <= 1 || out_dim < 64 {
+        for r in 0..out_dim {
+            dequant_expert_weight_row(w, expert_idx, r, &mut mat[r * in_dim..(r + 1) * in_dim]);
+        }
+        return mat;
     }
+    let rows_per_t = out_dim.div_ceil(n_threads);
+    std::thread::scope(|scope| {
+        let mut rem = mat.as_mut_slice();
+        let mut r0 = 0usize;
+        while r0 < out_dim {
+            let take = rows_per_t.min(out_dim - r0);
+            let (part, next) = rem.split_at_mut(take * in_dim);
+            rem = next;
+            let start = r0;
+            r0 += take;
+            scope.spawn(move || {
+                for lr in 0..take {
+                    dequant_expert_weight_row(
+                        w,
+                        expert_idx,
+                        start + lr,
+                        &mut part[lr * in_dim..(lr + 1) * in_dim],
+                    );
+                }
+            });
+        }
+    });
     mat
 }
 
@@ -580,74 +609,28 @@ fn solve_block_adam_expert(
 
     let inv_sig = 1.0 / sig_tot;
     let mut z_buf = vec![0.0_f32; nt * inter];
+    let mut y0 = vec![0.0_f32; nt * d];
     let mut dy0 = vec![0.0_f32; nt * d];
+    let mut dz = vec![0.0_f32; nt * inter];
 
-    // --- Stage 1: 3-scalar global `(g1, g3, g2)` Adam through exact clamped SwiGLU ---
-    let mut gs = [1.0_f32; 3]; // [g1, g3, g2]
-    let mut ms = [0.0_f32; 3];
-    let mut vs = [0.0_f32; 3];
-    let mut best_gs = gs;
-    let mut best_scalar_err = f64::INFINITY;
-    let mut err_before = 0.0_f64;
+    // Upload `w2_q[d, inter]` ONCE to GPU VRAM for the entire 2-stage Adam loop (~46 GEMMs),
+    // eliminating ~2.1 GB/expert (~830 GB/layer) of redundant PCIe H2D uploads!
+    with_resident_f32_matrix(w2_q, d, inter, nt, |w2_dev| {
+        // --- Stage 1: 3-scalar global `(g1, g3, g2)` Adam through exact clamped SwiGLU ---
+        let mut gs = [1.0_f32; 3]; // [g1, g3, g2]
+        let mut ms = [0.0_f32; 3];
+        let mut vs = [0.0_f32; 3];
+        let mut best_gs = gs;
+        let mut best_scalar_err = f64::INFINITY;
+        let mut err_before = 0.0_f64;
 
-    for step in 0..=SCALAR_STEPS {
-        let (g1, g3, g2) = (gs[0], gs[1], gs[2]);
-        for t in 0..nt {
-            let off = t * inter;
-            for j in 0..inter {
-                let g = g1 * g0[off + j];
-                let u = g3 * u0[off + j];
-                let gv = if swiglu_limit > 0.0 {
-                    g.min(swiglu_limit)
-                } else {
-                    g
-                };
-                let uv = if swiglu_limit > 0.0 {
-                    u.clamp(-swiglu_limit, swiglu_limit)
-                } else {
-                    u
-                };
-                z_buf[off + j] = silu_f32(gv) * uv;
-            }
-        }
-        let y0 = matmul_nt_f32_auto(&z_buf, w2_q, nt, inter, d);
-        let mut data_err = 0.0_f64;
-        let mut grad_g2 = 0.0_f64;
-        for (t, &rw_t) in route_w.iter().enumerate().take(nt) {
-            let w2 = rw_t * rw_t;
-            let off = t * d;
-            for r in 0..d {
-                let y0_tr = y0[off + r];
-                let diff = g2 * y0_tr - y_ref[off + r];
-                data_err += f64::from(w2) * f64::from(diff) * f64::from(diff);
-                let e_scaled = (2.0 * f64::from(w2) * f64::from(diff) * inv_sig) as f32;
-                grad_g2 += f64::from(e_scaled) * f64::from(y0_tr);
-                dy0[off + r] = e_scaled * g2;
-            }
-        }
-        if step == 0 {
-            err_before = data_err;
-        }
-        if data_err < best_scalar_err {
-            best_scalar_err = data_err;
-            best_gs = gs;
-        }
-        if step == SCALAR_STEPS {
-            break;
-        }
-
-        let mut grad_g1 = 0.0_f64;
-        let mut grad_g3 = 0.0_f64;
-        if fold_w1 || fold_w3 {
-            let dz = matmul_f32_auto(&dy0, w2_q, nt, d, inter);
+        for step in 0..=SCALAR_STEPS {
+            let (g1, g3, g2) = (gs[0], gs[1], gs[2]);
             for t in 0..nt {
                 let off = t * inter;
                 for j in 0..inter {
-                    let dz_tj = dz[off + j];
-                    let g0_tj = g0[off + j];
-                    let u0_tj = u0[off + j];
-                    let g = g1 * g0_tj;
-                    let u = g3 * u0_tj;
+                    let g = g1 * g0[off + j];
+                    let u = g3 * u0[off + j];
                     let gv = if swiglu_limit > 0.0 {
                         g.min(swiglu_limit)
                     } else {
@@ -658,151 +641,136 @@ fn solve_block_adam_expert(
                     } else {
                         u
                     };
-                    let sig = sigmoid_f32(gv);
-                    let silu = gv * sig;
-                    if fold_w1 && !(swiglu_limit > 0.0 && g > swiglu_limit) {
-                        let dsilu = sig * (1.0 + gv * (1.0 - sig));
-                        grad_g1 += f64::from(dz_tj * uv * dsilu * g0_tj);
-                    }
-                    if fold_w3 && !(swiglu_limit > 0.0 && u.abs() > swiglu_limit) {
-                        grad_g3 += f64::from(dz_tj * silu * u0_tj);
-                    }
+                    z_buf[off + j] = silu_f32(gv) * uv;
                 }
             }
-        }
-        let grads = [
-            if fold_w1 { grad_g1 as f32 } else { 0.0 },
-            if fold_w3 { grad_g3 as f32 } else { 0.0 },
-            if fold_w2 { grad_g2 as f32 } else { 0.0 },
-        ];
-        let t_f = i32::try_from(step + 1).unwrap_or(i32::MAX);
-        let bc1 = 1.0 - BETA1.powi(t_f);
-        let bc2 = 1.0 - BETA2.powi(t_f);
-        for i in 0..3 {
-            if grads[i] == 0.0 {
-                continue;
-            }
-            ms[i] = BETA1.mul_add(ms[i], (1.0 - BETA1) * grads[i]);
-            vs[i] = BETA2.mul_add(vs[i], (1.0 - BETA2) * grads[i] * grads[i]);
-            let next = gs[i] - SCALAR_LR * (ms[i] / bc1) / ((vs[i] / bc2).sqrt() + EPS);
-            if next.is_finite() {
-                gs[i] = next.clamp(MIN_GAIN, MAX_GAIN);
-            }
-        }
-    }
-
-    // --- Stage 2: Internal 80/20 val-gated per-row refinement starting from `best_gs` ---
-    let mut a1 = vec![best_gs[0]; inter];
-    let mut a3 = vec![best_gs[1]; inter];
-    let mut a2 = vec![best_gs[2]; d];
-    if nt < 10 {
-        return (a1, a3, a2, sig_tot, err_before, best_scalar_err);
-    }
-
-    let n_val = (nt / 5).max(2);
-    let n_tr = nt - n_val;
-    let mut sig_tr = 0.0_f64;
-    for (t, &rw_t) in route_w.iter().enumerate().take(n_tr) {
-        let w2 = f64::from(rw_t) * f64::from(rw_t);
-        for &rv in &y_ref[t * d..(t + 1) * d] {
-            let f = f64::from(rv);
-            sig_tr += w2 * f * f;
-        }
-    }
-    let inv_sig_tr = 1.0 / sig_tr.max(1e-18);
-    // Noise-scaled L2 prior pulling per-row deviations smoothly toward Stage 1's `best_gs`.
-    let noise_ratio = (best_scalar_err / sig_tot).clamp(0.01, 1.0);
-    let reg_w2 = (DISTILL_PRIOR_TOKS * noise_ratio / (n_tr as f64)) as f32;
-    let reg_w13 = (DISTILL_PRIOR_TOKS * noise_ratio / (n_tr as f64)) as f32;
-
-    let mut m1 = vec![0.0_f32; inter];
-    let mut v1 = vec![0.0_f32; inter];
-    let mut m3 = vec![0.0_f32; inter];
-    let mut v3 = vec![0.0_f32; inter];
-    let mut m2 = vec![0.0_f32; d];
-    let mut v2 = vec![0.0_f32; d];
-    let mut grad_a1 = vec![0.0_f32; inter];
-    let mut grad_a3 = vec![0.0_f32; inter];
-    let mut grad_a2 = vec![0.0_f32; d];
-
-    let mut best_val_err = f64::INFINITY;
-    let mut best_all_err = best_scalar_err;
-    let mut best_a1 = a1.clone();
-    let mut best_a3 = a3.clone();
-    let mut best_a2 = a2.clone();
-
-    for step in 0..=ADAM_STEPS {
-        for t in 0..nt {
-            let off = t * inter;
-            for j in 0..inter {
-                let g = a1[j] * g0[off + j];
-                let u = a3[j] * u0[off + j];
-                let gv = if swiglu_limit > 0.0 {
-                    g.min(swiglu_limit)
-                } else {
-                    g
-                };
-                let uv = if swiglu_limit > 0.0 {
-                    u.clamp(-swiglu_limit, swiglu_limit)
-                } else {
-                    u
-                };
-                z_buf[off + j] = silu_f32(gv) * uv;
-            }
-        }
-        let y0 = matmul_nt_f32_auto(&z_buf, w2_q, nt, inter, d);
-
-        let mut tr_err = 0.0_f64;
-        let mut val_err = 0.0_f64;
-        grad_a2.fill(0.0);
-        for (t, &rw_t) in route_w.iter().enumerate().take(nt) {
-            let w2 = rw_t * rw_t;
-            let off = t * d;
-            if t < n_tr {
+            w2_dev.matmul_nt_into(&z_buf, nt, &mut y0);
+            let mut data_err = 0.0_f64;
+            let mut grad_g2 = 0.0_f64;
+            for (t, &rw_t) in route_w.iter().enumerate().take(nt) {
+                let w2 = rw_t * rw_t;
+                let off = t * d;
                 for r in 0..d {
                     let y0_tr = y0[off + r];
-                    let diff = a2[r] * y0_tr - y_ref[off + r];
-                    tr_err += f64::from(w2) * f64::from(diff) * f64::from(diff);
-                    let e_scaled = (2.0 * f64::from(w2) * f64::from(diff) * inv_sig_tr) as f32;
-                    grad_a2[r] = e_scaled.mul_add(y0_tr, grad_a2[r]);
-                    dy0[off + r] = e_scaled * a2[r];
-                }
-            } else {
-                for r in 0..d {
-                    let diff = a2[r] * y0[off + r] - y_ref[off + r];
-                    val_err += f64::from(w2) * f64::from(diff) * f64::from(diff);
+                    let diff = g2 * y0_tr - y_ref[off + r];
+                    data_err += f64::from(w2) * f64::from(diff) * f64::from(diff);
+                    let e_scaled = (2.0 * f64::from(w2) * f64::from(diff) * inv_sig) as f32;
+                    grad_g2 += f64::from(e_scaled) * f64::from(y0_tr);
+                    dy0[off + r] = e_scaled * g2;
                 }
             }
-        }
-        // Only accept per-row iterates that strictly beat Stage 1 on the held-out internal val split!
-        if val_err < best_val_err {
-            best_val_err = val_err;
-            best_all_err = tr_err + val_err;
-            best_a1.copy_from_slice(&a1);
-            best_a3.copy_from_slice(&a3);
-            best_a2.copy_from_slice(&a2);
-        }
-        if step == ADAM_STEPS {
-            break;
+            if step == 0 {
+                err_before = data_err;
+            }
+            if data_err < best_scalar_err {
+                best_scalar_err = data_err;
+                best_gs = gs;
+            }
+            if step == SCALAR_STEPS {
+                break;
+            }
+
+            let mut grad_g1 = 0.0_f64;
+            let mut grad_g3 = 0.0_f64;
+            if fold_w1 || fold_w3 {
+                w2_dev.matmul_nn_into(&dy0, nt, &mut dz);
+                for t in 0..nt {
+                    let off = t * inter;
+                    for j in 0..inter {
+                        let dz_tj = dz[off + j];
+                        let g0_tj = g0[off + j];
+                        let u0_tj = u0[off + j];
+                        let g = g1 * g0_tj;
+                        let u = g3 * u0_tj;
+                        let gv = if swiglu_limit > 0.0 {
+                            g.min(swiglu_limit)
+                        } else {
+                            g
+                        };
+                        let uv = if swiglu_limit > 0.0 {
+                            u.clamp(-swiglu_limit, swiglu_limit)
+                        } else {
+                            u
+                        };
+                        let sig = sigmoid_f32(gv);
+                        let silu = gv * sig;
+                        if fold_w1 && !(swiglu_limit > 0.0 && g > swiglu_limit) {
+                            let dsilu = sig * (1.0 + gv * (1.0 - sig));
+                            grad_g1 += f64::from(dz_tj * uv * dsilu * g0_tj);
+                        }
+                        if fold_w3 && !(swiglu_limit > 0.0 && u.abs() > swiglu_limit) {
+                            grad_g3 += f64::from(dz_tj * silu * u0_tj);
+                        }
+                    }
+                }
+            }
+            let grads = [
+                if fold_w1 { grad_g1 as f32 } else { 0.0 },
+                if fold_w3 { grad_g3 as f32 } else { 0.0 },
+                if fold_w2 { grad_g2 as f32 } else { 0.0 },
+            ];
+            let t_f = i32::try_from(step + 1).unwrap_or(i32::MAX);
+            let bc1 = 1.0 - BETA1.powi(t_f);
+            let bc2 = 1.0 - BETA2.powi(t_f);
+            for i in 0..3 {
+                if grads[i] == 0.0 {
+                    continue;
+                }
+                ms[i] = BETA1.mul_add(ms[i], (1.0 - BETA1) * grads[i]);
+                vs[i] = BETA2.mul_add(vs[i], (1.0 - BETA2) * grads[i] * grads[i]);
+                let next = gs[i] - SCALAR_LR * (ms[i] / bc1) / ((vs[i] / bc2).sqrt() + EPS);
+                if next.is_finite() {
+                    gs[i] = next.clamp(MIN_GAIN, MAX_GAIN);
+                }
+            }
         }
 
-        if fold_w2 {
-            for r in 0..d {
-                grad_a2[r] += 2.0 * reg_w2 * (a2[r] - best_gs[2]);
+        // --- Stage 2: Internal 80/20 val-gated per-row refinement starting from `best_gs` ---
+        let mut a1 = vec![best_gs[0]; inter];
+        let mut a3 = vec![best_gs[1]; inter];
+        let mut a2 = vec![best_gs[2]; d];
+        if nt < 10 {
+            return (a1, a3, a2, sig_tot, err_before, best_scalar_err);
+        }
+
+        let n_val = (nt / 5).max(2);
+        let n_tr = nt - n_val;
+        let mut sig_tr = 0.0_f64;
+        for (t, &rw_t) in route_w.iter().enumerate().take(n_tr) {
+            let w2 = f64::from(rw_t) * f64::from(rw_t);
+            for &rv in &y_ref[t * d..(t + 1) * d] {
+                let f = f64::from(rv);
+                sig_tr += w2 * f * f;
             }
         }
-        if fold_w1 || fold_w3 {
-            let dz = matmul_f32_auto(&dy0[..n_tr * d], w2_q, n_tr, d, inter);
-            grad_a1.fill(0.0);
-            grad_a3.fill(0.0);
-            for t in 0..n_tr {
+        let inv_sig_tr = 1.0 / sig_tr.max(1e-18);
+        // Noise-scaled L2 prior pulling per-row deviations smoothly toward Stage 1's `best_gs`.
+        let noise_ratio = (best_scalar_err / sig_tot).clamp(0.01, 1.0);
+        let reg_w2 = (DISTILL_PRIOR_TOKS * noise_ratio / (n_tr as f64)) as f32;
+        let reg_w13 = (DISTILL_PRIOR_TOKS * noise_ratio / (n_tr as f64)) as f32;
+
+        let mut m1 = vec![0.0_f32; inter];
+        let mut v1 = vec![0.0_f32; inter];
+        let mut m3 = vec![0.0_f32; inter];
+        let mut v3 = vec![0.0_f32; inter];
+        let mut m2 = vec![0.0_f32; d];
+        let mut v2 = vec![0.0_f32; d];
+        let mut grad_a1 = vec![0.0_f32; inter];
+        let mut grad_a3 = vec![0.0_f32; inter];
+        let mut grad_a2 = vec![0.0_f32; d];
+
+        let mut best_val_err = f64::INFINITY;
+        let mut best_all_err = best_scalar_err;
+        let mut best_a1 = a1.clone();
+        let mut best_a3 = a3.clone();
+        let mut best_a2 = a2.clone();
+
+        for step in 0..=ADAM_STEPS {
+            for t in 0..nt {
                 let off = t * inter;
                 for j in 0..inter {
-                    let dz_tj = dz[off + j];
-                    let g0_tj = g0[off + j];
-                    let u0_tj = u0[off + j];
-                    let g = a1[j] * g0_tj;
-                    let u = a3[j] * u0_tj;
+                    let g = a1[j] * g0[off + j];
+                    let u = a3[j] * u0[off + j];
                     let gv = if swiglu_limit > 0.0 {
                         g.min(swiglu_limit)
                     } else {
@@ -813,55 +781,122 @@ fn solve_block_adam_expert(
                     } else {
                         u
                     };
-                    let sig = sigmoid_f32(gv);
-                    let silu = gv * sig;
-                    if fold_w1 && !(swiglu_limit > 0.0 && g > swiglu_limit) {
-                        let dsilu = sig * (1.0 + gv * (1.0 - sig));
-                        grad_a1[j] = (dz_tj * uv * dsilu).mul_add(g0_tj, grad_a1[j]);
+                    z_buf[off + j] = silu_f32(gv) * uv;
+                }
+            }
+            w2_dev.matmul_nt_into(&z_buf, nt, &mut y0);
+
+            let mut tr_err = 0.0_f64;
+            let mut val_err = 0.0_f64;
+            grad_a2.fill(0.0);
+            for (t, &rw_t) in route_w.iter().enumerate().take(nt) {
+                let w2 = rw_t * rw_t;
+                let off = t * d;
+                if t < n_tr {
+                    for r in 0..d {
+                        let y0_tr = y0[off + r];
+                        let diff = a2[r] * y0_tr - y_ref[off + r];
+                        tr_err += f64::from(w2) * f64::from(diff) * f64::from(diff);
+                        let e_scaled = (2.0 * f64::from(w2) * f64::from(diff) * inv_sig_tr) as f32;
+                        grad_a2[r] = e_scaled.mul_add(y0_tr, grad_a2[r]);
+                        dy0[off + r] = e_scaled * a2[r];
                     }
-                    if fold_w3 && !(swiglu_limit > 0.0 && u.abs() > swiglu_limit) {
-                        grad_a3[j] = (dz_tj * silu).mul_add(u0_tj, grad_a3[j]);
+                } else {
+                    for r in 0..d {
+                        let diff = a2[r] * y0[off + r] - y_ref[off + r];
+                        val_err += f64::from(w2) * f64::from(diff) * f64::from(diff);
                     }
                 }
+            }
+            // Only accept per-row iterates that strictly beat Stage 1 on the held-out internal val split!
+            if val_err < best_val_err {
+                best_val_err = val_err;
+                best_all_err = tr_err + val_err;
+                best_a1.copy_from_slice(&a1);
+                best_a3.copy_from_slice(&a3);
+                best_a2.copy_from_slice(&a2);
+            }
+            if step == ADAM_STEPS {
+                break;
+            }
+
+            if fold_w2 {
+                for r in 0..d {
+                    grad_a2[r] += 2.0 * reg_w2 * (a2[r] - best_gs[2]);
+                }
+            }
+            if fold_w1 || fold_w3 {
+                w2_dev.matmul_nn_into(&dy0[..n_tr * d], n_tr, &mut dz[..n_tr * inter]);
+                grad_a1.fill(0.0);
+                grad_a3.fill(0.0);
+                for t in 0..n_tr {
+                    let off = t * inter;
+                    for j in 0..inter {
+                        let dz_tj = dz[off + j];
+                        let g0_tj = g0[off + j];
+                        let u0_tj = u0[off + j];
+                        let g = a1[j] * g0_tj;
+                        let u = a3[j] * u0_tj;
+                        let gv = if swiglu_limit > 0.0 {
+                            g.min(swiglu_limit)
+                        } else {
+                            g
+                        };
+                        let uv = if swiglu_limit > 0.0 {
+                            u.clamp(-swiglu_limit, swiglu_limit)
+                        } else {
+                            u
+                        };
+                        let sig = sigmoid_f32(gv);
+                        let silu = gv * sig;
+                        if fold_w1 && !(swiglu_limit > 0.0 && g > swiglu_limit) {
+                            let dsilu = sig * (1.0 + gv * (1.0 - sig));
+                            grad_a1[j] = (dz_tj * uv * dsilu).mul_add(g0_tj, grad_a1[j]);
+                        }
+                        if fold_w3 && !(swiglu_limit > 0.0 && u.abs() > swiglu_limit) {
+                            grad_a3[j] = (dz_tj * silu).mul_add(u0_tj, grad_a3[j]);
+                        }
+                    }
+                }
+                if fold_w1 {
+                    for j in 0..inter {
+                        grad_a1[j] += 2.0 * reg_w13 * (a1[j] - best_gs[0]);
+                    }
+                }
+                if fold_w3 {
+                    for j in 0..inter {
+                        grad_a3[j] += 2.0 * reg_w13 * (a3[j] - best_gs[1]);
+                    }
+                }
+            }
+
+            let t_f = i32::try_from(step + 1).unwrap_or(i32::MAX);
+            let bc1 = 1.0 - BETA1.powi(t_f);
+            let bc2 = 1.0 - BETA2.powi(t_f);
+            let adam_step = |param: &mut [f32], m: &mut [f32], v: &mut [f32], grad: &[f32]| {
+                for i in 0..param.len() {
+                    let gi = grad[i];
+                    m[i] = BETA1.mul_add(m[i], (1.0 - BETA1) * gi);
+                    v[i] = BETA2.mul_add(v[i], (1.0 - BETA2) * gi * gi);
+                    let next = param[i] - ADAM_LR * (m[i] / bc1) / ((v[i] / bc2).sqrt() + EPS);
+                    if next.is_finite() {
+                        param[i] = next.clamp(MIN_GAIN, MAX_GAIN);
+                    }
+                }
+            };
+            if fold_w2 {
+                adam_step(&mut a2, &mut m2, &mut v2, &grad_a2);
             }
             if fold_w1 {
-                for j in 0..inter {
-                    grad_a1[j] += 2.0 * reg_w13 * (a1[j] - best_gs[0]);
-                }
+                adam_step(&mut a1, &mut m1, &mut v1, &grad_a1);
             }
             if fold_w3 {
-                for j in 0..inter {
-                    grad_a3[j] += 2.0 * reg_w13 * (a3[j] - best_gs[1]);
-                }
+                adam_step(&mut a3, &mut m3, &mut v3, &grad_a3);
             }
         }
 
-        let t_f = i32::try_from(step + 1).unwrap_or(i32::MAX);
-        let bc1 = 1.0 - BETA1.powi(t_f);
-        let bc2 = 1.0 - BETA2.powi(t_f);
-        let adam_step = |param: &mut [f32], m: &mut [f32], v: &mut [f32], grad: &[f32]| {
-            for i in 0..param.len() {
-                let gi = grad[i];
-                m[i] = BETA1.mul_add(m[i], (1.0 - BETA1) * gi);
-                v[i] = BETA2.mul_add(v[i], (1.0 - BETA2) * gi * gi);
-                let next = param[i] - ADAM_LR * (m[i] / bc1) / ((v[i] / bc2).sqrt() + EPS);
-                if next.is_finite() {
-                    param[i] = next.clamp(MIN_GAIN, MAX_GAIN);
-                }
-            }
-        };
-        if fold_w2 {
-            adam_step(&mut a2, &mut m2, &mut v2, &grad_a2);
-        }
-        if fold_w1 {
-            adam_step(&mut a1, &mut m1, &mut v1, &grad_a1);
-        }
-        if fold_w3 {
-            adam_step(&mut a3, &mut m3, &mut v3, &grad_a3);
-        }
-    }
-
-    (best_a1, best_a3, best_a2, sig_tot, err_before, best_all_err)
+        (best_a1, best_a3, best_a2, sig_tot, err_before, best_all_err)
+    })
 }
 
 /// Applies `0.00 bpw` block-wise post-SwiGLU scale distillation in-place to `(q_w1, q_w3, q_w2)`
@@ -1414,5 +1449,54 @@ mod tests {
                 "{fmt:?} block-adam must strictly improve held-out OOD post-SwiGLU SQNR ({ood_base:.3} -> {ood_adam:.3})"
             );
         }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn scale_distill_block_adam_resident_gpu_speed_check() {
+        if !crate::dsv41_ldlq_linalg::cublas_linalg_available() {
+            eprintln!("skipping block-adam GPU speed test (no CUDA cuBLAS)");
+            return;
+        }
+        // Real DeepSeek-V4.1 expert shape: d=5120, inter=2304, nt=32 (~2048 cal tok * 6 / 384).
+        let d = 5120usize;
+        let inter = 2304usize;
+        let nt = 32usize;
+        let n_sample_experts = 8usize;
+        let mut rng = 0x51a0_beef_u64;
+        let g0: Vec<f32> = (0..nt * inter)
+            .map(|_| rand_normal(&mut rng) * 0.5)
+            .collect();
+        let u0: Vec<f32> = (0..nt * inter)
+            .map(|_| rand_normal(&mut rng) * 0.5)
+            .collect();
+        let w2_q: Vec<f32> = (0..d * inter)
+            .map(|_| rand_normal(&mut rng) * 0.02)
+            .collect();
+        let rw = vec![0.25_f32; nt];
+        let z0 = clamped_swiglu_vec(&g0, &u0, 7.0);
+        let y_ref = matmul_nt_f32_auto(&z0, &w2_q, nt, inter, d);
+
+        // Warmup 1 expert
+        let _ = solve_block_adam_expert(
+            &g0, &u0, &w2_q, &y_ref, &rw, nt, inter, d, 7.0, true, true, true,
+        );
+
+        let t0 = std::time::Instant::now();
+        for _ in 0..n_sample_experts {
+            let _ = solve_block_adam_expert(
+                &g0, &u0, &w2_q, &y_ref, &rw, nt, inter, d, 7.0, true, true, true,
+            );
+        }
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
+        let ms_per_exp = elapsed_ms / (n_sample_experts as f64);
+        let proj_384_s = ms_per_exp * 384.0 / 1e3;
+        eprintln!(
+            "[block-adam-gpu-speed] d={d} inter={inter} nt={nt}: {ms_per_exp:.2} ms/expert -> projected 384-expert Adam loop = {proj_384_s:.2}s/layer"
+        );
+        assert!(
+            proj_384_s < 12.0,
+            "GPU-resident block-adam too slow: {ms_per_exp:.2} ms/expert ({proj_384_s:.2}s / 384 experts)"
+        );
     }
 }

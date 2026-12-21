@@ -465,7 +465,25 @@ mod tests {
         let (sub_e, em) = m_eval.subcommand().expect("eval-dsv41");
         assert_eq!(sub_e, "eval-dsv41");
         assert!(em.get_flag("dense_nvfp4"));
+        assert!(!em.get_flag("dense_t16k8"));
         assert_eq!(em.get_one::<usize>("max_tokens"), Some(&512));
+
+        let m_t16k8 = command()
+            .try_get_matches_from([
+                "siphon",
+                "eval-dsv41",
+                "/tmp/raw_ds41",
+                "--recipe",
+                "dense-t16k8-only",
+                "--dense-t16k8",
+            ])
+            .expect("eval-dsv41 --dense-t16k8 should parse");
+        let (_, tm) = m_t16k8.subcommand().expect("eval-dsv41");
+        assert!(tm.get_flag("dense_t16k8"));
+        assert_eq!(
+            tm.get_one::<String>("recipe").map(String::as_str),
+            Some("dense-t16k8-only")
+        );
 
         let m_multi = command()
             .try_get_matches_from([

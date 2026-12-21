@@ -1384,6 +1384,43 @@ mod cuda_impl {
             Ok(out)
         }
 
+        /// Executes `f` with row-major `mat[rows, cols]` (`f32`) resident in VRAM ONCE, reusing
+        /// pre-allocated scratch buffers for arbitrarily many `matmul_nt` (`lhs[m, cols] @ mat^T`)
+        /// and `matmul_nn` (`lhs[m, rows] @ mat`) calls with zero repeated PCIe uploads or
+        /// per-step `cudaMalloc`/`cudaFree`, and synchronizes cleanly before releasing VRAM.
+        pub(super) fn with_resident_f32_matrix<R>(
+            &self,
+            mat: &[f32],
+            rows: usize,
+            cols: usize,
+            max_m: usize,
+            f: impl FnOnce(&mut GpuResidentMatrixF32<'_>) -> R,
+        ) -> Result<R> {
+            self.bind()?;
+            ensure!(mat.len() == rows * cols);
+            let d_mat = self.stream.clone_htod(mat)?;
+            let cap_m = max_m.max(1);
+            let d_lhs_trans = self.stream.alloc_zeros::<f32>(cap_m * cols)?;
+            let d_out_trans = self.stream.alloc_zeros::<f32>(cap_m * rows)?;
+            let d_lhs_plain = self.stream.alloc_zeros::<f32>(cap_m * rows)?;
+            let d_out_plain = self.stream.alloc_zeros::<f32>(cap_m * cols)?;
+            let mut handle = GpuResidentMatrixF32 {
+                ctx: self,
+                rows,
+                cols,
+                cap_m,
+                d_mat,
+                d_lhs_trans,
+                d_out_trans,
+                d_lhs_plain,
+                d_out_plain,
+            };
+            let res = f(&mut handle);
+            drop(handle);
+            self.stream.synchronize()?;
+            Ok(res)
+        }
+
         /// GPU batched outer-product accumulation for per-expert Block-256 `H_w2` Hessians via
         /// `cublasDgemmStridedBatched`: for each expert `e` in `non_empty_experts`, computes all
         /// `n_chunks = inter / 256` symmetric `[256, 256]` blocks
@@ -1530,6 +1567,136 @@ mod cuda_impl {
                 }
             }
             Ok(results)
+        }
+    }
+
+    pub(super) struct GpuResidentMatrixF32<'a> {
+        ctx: &'a CublasLinalg,
+        rows: usize,
+        cols: usize,
+        cap_m: usize,
+        d_mat: CudaSlice<f32>,
+        d_lhs_trans: CudaSlice<f32>,
+        d_out_trans: CudaSlice<f32>,
+        d_lhs_plain: CudaSlice<f32>,
+        d_out_plain: CudaSlice<f32>,
+    }
+
+    impl GpuResidentMatrixF32<'_> {
+        /// Computes `out[m, rows] = lhs[m, cols] @ d_mat[rows, cols]^T` using the resident VRAM
+        /// matrix (zero weight upload, zero per-step allocation).
+        pub(super) fn matmul_nt_into(
+            &mut self,
+            lhs: &[f32],
+            m: usize,
+            out: &mut [f32],
+        ) -> Result<()> {
+            ensure!(
+                lhs.len() == m * self.cols && out.len() == m * self.rows && m <= self.cap_m,
+                "GpuResidentMatrixF32::matmul_nt_into shape mismatch"
+            );
+            if m == 0 || self.rows == 0 || self.cols == 0 {
+                out.fill(0.0);
+                return Ok(());
+            }
+            let stream = &self.ctx.stream;
+            let a_len = m * self.cols;
+            let c_len = m * self.rows;
+            stream.memcpy_htod(lhs, &mut self.d_lhs_trans.slice_mut(0..a_len))?;
+            let m_i = i32::try_from(m)?;
+            let k_i = i32::try_from(self.cols)?;
+            let n_i = i32::try_from(self.rows)?;
+            let one = 1.0_f32;
+            let zero = 0.0_f32;
+            {
+                let (a_ptr, _ga) = self.d_lhs_trans.device_ptr(stream);
+                let (b_ptr, _gb) = self.d_mat.device_ptr(stream);
+                let (c_ptr, _gc) = self.d_out_trans.device_ptr_mut(stream);
+                // Row-major C[m, rows] = A[m, cols] @ B[rows, cols]^T
+                // <=> Col-major C_cm[rows, m] = B_cm^T[rows, cols] @ A_cm[cols, m].
+                // SAFETY: valid device pointers and dimensions within resident buffers.
+                check_cublas(
+                    unsafe {
+                        (self.ctx.api.sgemm)(
+                            self.ctx.handle,
+                            CUBLAS_OP_T,
+                            CUBLAS_OP_N,
+                            n_i,
+                            m_i,
+                            k_i,
+                            &raw const one,
+                            b_ptr as *const f32,
+                            k_i,
+                            a_ptr as *const f32,
+                            k_i,
+                            &raw const zero,
+                            c_ptr as *mut f32,
+                            n_i,
+                        )
+                    },
+                    "cublasSgemm_v2(resident_matmul_nt)",
+                )?;
+            }
+            stream.memcpy_dtoh(&self.d_out_trans.slice(0..c_len), out)?;
+            Ok(())
+        }
+
+        /// Computes `out[m, cols] = lhs[m, rows] @ d_mat[rows, cols]` using the resident VRAM
+        /// matrix (zero weight upload, zero per-step allocation).
+        pub(super) fn matmul_nn_into(
+            &mut self,
+            lhs: &[f32],
+            m: usize,
+            out: &mut [f32],
+        ) -> Result<()> {
+            ensure!(
+                lhs.len() == m * self.rows && out.len() == m * self.cols && m <= self.cap_m,
+                "GpuResidentMatrixF32::matmul_nn_into shape mismatch"
+            );
+            if m == 0 || self.rows == 0 || self.cols == 0 {
+                out.fill(0.0);
+                return Ok(());
+            }
+            let stream = &self.ctx.stream;
+            let a_len = m * self.rows;
+            let c_len = m * self.cols;
+            stream.memcpy_htod(lhs, &mut self.d_lhs_plain.slice_mut(0..a_len))?;
+            let m_i = i32::try_from(m)?;
+            let k_i = i32::try_from(self.rows)?;
+            let n_i = i32::try_from(self.cols)?;
+            let one = 1.0_f32;
+            let zero = 0.0_f32;
+            {
+                let (a_ptr, _ga) = self.d_lhs_plain.device_ptr(stream);
+                let (b_ptr, _gb) = self.d_mat.device_ptr(stream);
+                let (c_ptr, _gc) = self.d_out_plain.device_ptr_mut(stream);
+                // Row-major C[m, cols] = A[m, rows] @ B[rows, cols]
+                // <=> Col-major C_cm[cols, m] = B_cm[cols, rows] @ A_cm[rows, m].
+                // SAFETY: valid device pointers and dimensions within resident buffers.
+                check_cublas(
+                    unsafe {
+                        (self.ctx.api.sgemm)(
+                            self.ctx.handle,
+                            CUBLAS_OP_N,
+                            CUBLAS_OP_N,
+                            n_i,
+                            m_i,
+                            k_i,
+                            &raw const one,
+                            b_ptr as *const f32,
+                            n_i,
+                            a_ptr as *const f32,
+                            k_i,
+                            &raw const zero,
+                            c_ptr as *mut f32,
+                            n_i,
+                        )
+                    },
+                    "cublasSgemm_v2(resident_matmul_nn)",
+                )?;
+            }
+            stream.memcpy_dtoh(&self.d_out_plain.slice(0..c_len), out)?;
+            Ok(())
         }
     }
 
@@ -1963,6 +2130,118 @@ pub fn matmul_nt_f32_auto(
         }
     }
     out
+}
+
+enum ResidentMatrixInner<'a, 'g> {
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    Gpu {
+        inner: &'a mut cuda_impl::GpuResidentMatrixF32<'g>,
+        fallback: &'a [f32],
+        rows: usize,
+        cols: usize,
+    },
+    Cpu {
+        mat: &'a [f32],
+        rows: usize,
+        cols: usize,
+        _marker: std::marker::PhantomData<&'g ()>,
+    },
+}
+
+/// Cross-platform handle to a frozen `[rows, cols]` row-major `f32` matrix uploaded ONCE to GPU
+/// VRAM (when cuBLAS is available on Linux/Windows) or borrowed on CPU (macOS / fallback),
+/// eliminating repeated PCIe uploads across multi-step iterative loops (e.g. `block-adam`).
+pub struct ResidentMatrixF32<'a, 'g>(ResidentMatrixInner<'a, 'g>);
+
+impl ResidentMatrixF32<'_, '_> {
+    /// Computes `out[m, rows] = lhs[m, cols] @ mat[rows, cols]^T` (`f32`) into `out`.
+    pub fn matmul_nt_into(&mut self, lhs: &[f32], m: usize, out: &mut [f32]) {
+        match &mut self.0 {
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            ResidentMatrixInner::Gpu {
+                inner,
+                fallback,
+                rows,
+                cols,
+            } => {
+                if inner.matmul_nt_into(lhs, m, out).is_err() {
+                    let tmp = matmul_nt_f32_auto(lhs, fallback, m, *cols, *rows);
+                    out.copy_from_slice(&tmp);
+                }
+            }
+            ResidentMatrixInner::Cpu {
+                mat, rows, cols, ..
+            } => {
+                let tmp = matmul_nt_f32_auto(lhs, mat, m, *cols, *rows);
+                out.copy_from_slice(&tmp);
+            }
+        }
+    }
+
+    /// Computes `out[m, cols] = lhs[m, rows] @ mat[rows, cols]` (`f32`) into `out`.
+    pub fn matmul_nn_into(&mut self, lhs: &[f32], m: usize, out: &mut [f32]) {
+        match &mut self.0 {
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            ResidentMatrixInner::Gpu {
+                inner,
+                fallback,
+                rows,
+                cols,
+            } => {
+                if inner.matmul_nn_into(lhs, m, out).is_err() {
+                    let tmp = matmul_f32_auto(lhs, fallback, m, *rows, *cols);
+                    out.copy_from_slice(&tmp);
+                }
+            }
+            ResidentMatrixInner::Cpu {
+                mat, rows, cols, ..
+            } => {
+                let tmp = matmul_f32_auto(lhs, mat, m, *rows, *cols);
+                out.copy_from_slice(&tmp);
+            }
+        }
+    }
+}
+
+/// Executes `f` with row-major `mat[rows, cols]` (`f32`) resident ONCE in GPU VRAM (when cuBLAS
+/// is available on CUDA and `rows * cols >= 65_536`), or borrowed on CPU otherwise.
+pub fn with_resident_f32_matrix<R>(
+    mat: &[f32],
+    rows: usize,
+    cols: usize,
+    max_m: usize,
+    f: impl FnOnce(&mut ResidentMatrixF32<'_, '_>) -> R,
+) -> R {
+    assert_eq!(mat.len(), rows * cols);
+    let mut f_opt = Some(f);
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    if rows.saturating_mul(cols) >= 65_536
+        && let Some(mtx) = cuda_impl::get_cublas()
+    {
+        let guard = mtx.lock().expect("cuBLAS linalg mutex poisoned");
+        if let Ok(res) = guard.with_resident_f32_matrix(mat, rows, cols, max_m, |inner| {
+            let mut handle = ResidentMatrixF32(ResidentMatrixInner::Gpu {
+                inner,
+                fallback: mat,
+                rows,
+                cols,
+            });
+            let func = f_opt.take().expect("closure invoked once");
+            func(&mut handle)
+        }) {
+            return res;
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    let _ = max_m;
+    let mut handle = ResidentMatrixF32(ResidentMatrixInner::Cpu {
+        mat,
+        rows,
+        cols,
+        _marker: std::marker::PhantomData,
+    });
+    let func = f_opt.take().expect("closure invoked once");
+    func(&mut handle)
 }
 
 /// Per-expert Block-256 `H_w2` unnormalized outer-product sum `(expert_id, token_count, h_blocks)`.
@@ -2494,5 +2773,47 @@ mod tests {
             }
         }
         assert!(diag_err < 1e-11, "H_w2 diag_err={diag_err:e}");
+    }
+
+    #[test]
+    fn resident_f32_matrix_matmul_nt_and_nn_match_reference_exact() {
+        let mut rng = 0x51a0_f321_u64;
+        let rows = 512usize;
+        let cols = 256usize;
+        let m = 24usize;
+        let mat: Vec<f32> = (0..rows * cols).map(|_| next_f32(&mut rng) * 0.2).collect();
+        let lhs_trans: Vec<f32> = (0..m * cols).map(|_| next_f32(&mut rng) * 0.5).collect();
+        let lhs_plain: Vec<f32> = (0..m * rows).map(|_| next_f32(&mut rng) * 0.5).collect();
+
+        let expected_trans = matmul_nt_f32_auto(&lhs_trans, &mat, m, cols, rows);
+        let expected_plain = matmul_f32_auto(&lhs_plain, &mat, m, rows, cols);
+
+        let mut out_trans = vec![0.0_f32; m * rows];
+        let mut out_plain = vec![0.0_f32; m * cols];
+        let mut out_plain_sub = vec![0.0_f32; (m - 4) * cols];
+        with_resident_f32_matrix(&mat, rows, cols, m, |res| {
+            res.matmul_nt_into(&lhs_trans, m, &mut out_trans);
+            res.matmul_nn_into(&lhs_plain, m, &mut out_plain);
+            res.matmul_nn_into(&lhs_plain[..(m - 4) * rows], m - 4, &mut out_plain_sub);
+        });
+        let expected_plain_sub =
+            matmul_f32_auto(&lhs_plain[..(m - 4) * rows], &mat, m - 4, rows, cols);
+
+        let err_trans = expected_trans
+            .iter()
+            .zip(&out_trans)
+            .fold(0.0_f32, |acc, (&a, &b)| acc.max((a - b).abs()));
+        let err_plain = expected_plain
+            .iter()
+            .zip(&out_plain)
+            .fold(0.0_f32, |acc, (&a, &b)| acc.max((a - b).abs()));
+        let err_plain_sub = expected_plain_sub
+            .iter()
+            .zip(&out_plain_sub)
+            .fold(0.0_f32, |acc, (&a, &b)| acc.max((a - b).abs()));
+        assert!(
+            err_trans < 1e-4 && err_plain < 1e-4 && err_plain_sub < 1e-4,
+            "resident matrix parity failed: err_trans={err_trans:e}, err_plain={err_plain:e}, err_plain_sub={err_plain_sub:e}"
+        );
     }
 }

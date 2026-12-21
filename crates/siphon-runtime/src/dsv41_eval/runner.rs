@@ -3,9 +3,10 @@
 use anyhow::{Result, ensure};
 
 use super::{
-    Dsv41EvalQuantOverride,
+    DenseQuantMode, Dsv41EvalQuantOverride,
     quant_sim::{
         detect_active_experts, quantize_expert_slab_on_the_fly_with_cfg, simulate_linear_nvfp4,
+        simulate_linear_t16k8,
     },
 };
 use crate::{
@@ -27,8 +28,8 @@ use crate::{
 // 1-Layer-at-a-Time Streaming Forward Engine
 // ---------------------------------------------------------------------------
 
-/// Pre-computed dense NVFP4 simulated weights shared across all recipes with `dense_nvfp4 == true`
-/// at one layer on CPU (zero cloning of routed expert slabs).
+/// Pre-computed dense simulated weights (`NVFP4` or `T16K8`) shared across all recipes using
+/// that dense mode at one layer on CPU (zero cloning of routed expert slabs).
 pub(super) struct CpuDenseNvfp4Overrides {
     wq_b: Dsv41LinearWeight,
     wo_a: Dsv41LinearWeight,
@@ -39,14 +40,19 @@ pub(super) struct CpuDenseNvfp4Overrides {
 }
 
 impl CpuDenseNvfp4Overrides {
-    pub(super) fn from_layer(lw: &Dsv41LayerWeights) -> Self {
+    pub(super) fn from_layer(lw: &Dsv41LayerWeights, mode: DenseQuantMode) -> Self {
+        let sim = |lin: &Dsv41LinearWeight| match mode {
+            DenseQuantMode::Nvfp4 => simulate_linear_nvfp4(lin),
+            DenseQuantMode::T16K8 => simulate_linear_t16k8(lin),
+            DenseQuantMode::Fp8 => lin.clone(),
+        };
         Self {
-            wq_b: simulate_linear_nvfp4(&lw.attn.wq_b),
-            wo_a: simulate_linear_nvfp4(&lw.attn.wo_a),
-            wo_b: simulate_linear_nvfp4(&lw.attn.wo_b),
-            shared_w1: simulate_linear_nvfp4(&lw.ffn.shared_w1),
-            shared_w2: simulate_linear_nvfp4(&lw.ffn.shared_w2),
-            shared_w3: simulate_linear_nvfp4(&lw.ffn.shared_w3),
+            wq_b: sim(&lw.attn.wq_b),
+            wo_a: sim(&lw.attn.wo_a),
+            wo_b: sim(&lw.attn.wo_b),
+            shared_w1: sim(&lw.ffn.shared_w1),
+            shared_w2: sim(&lw.ffn.shared_w2),
+            shared_w3: sim(&lw.ffn.shared_w3),
         }
     }
 }
@@ -155,13 +161,24 @@ impl StreamingDsv41Runner {
         ldlq_cfg: &Dsv41LdlqConfig,
     ) -> Result<()> {
         let layer_id = lw.layer_id;
-        if quant_override.is_some_and(Dsv41EvalQuantOverride::dense_nvfp4) {
-            lw.attn.wq_b = simulate_linear_nvfp4(&lw.attn.wq_b);
-            lw.attn.wo_a = simulate_linear_nvfp4(&lw.attn.wo_a);
-            lw.attn.wo_b = simulate_linear_nvfp4(&lw.attn.wo_b);
-            lw.ffn.shared_w1 = simulate_linear_nvfp4(&lw.ffn.shared_w1);
-            lw.ffn.shared_w2 = simulate_linear_nvfp4(&lw.ffn.shared_w2);
-            lw.ffn.shared_w3 = simulate_linear_nvfp4(&lw.ffn.shared_w3);
+        match quant_override.map_or(DenseQuantMode::Fp8, Dsv41EvalQuantOverride::dense_mode) {
+            DenseQuantMode::Fp8 => {}
+            DenseQuantMode::Nvfp4 => {
+                lw.attn.wq_b = simulate_linear_nvfp4(&lw.attn.wq_b);
+                lw.attn.wo_a = simulate_linear_nvfp4(&lw.attn.wo_a);
+                lw.attn.wo_b = simulate_linear_nvfp4(&lw.attn.wo_b);
+                lw.ffn.shared_w1 = simulate_linear_nvfp4(&lw.ffn.shared_w1);
+                lw.ffn.shared_w2 = simulate_linear_nvfp4(&lw.ffn.shared_w2);
+                lw.ffn.shared_w3 = simulate_linear_nvfp4(&lw.ffn.shared_w3);
+            }
+            DenseQuantMode::T16K8 => {
+                lw.attn.wq_b = simulate_linear_t16k8(&lw.attn.wq_b);
+                lw.attn.wo_a = simulate_linear_t16k8(&lw.attn.wo_a);
+                lw.attn.wo_b = simulate_linear_t16k8(&lw.attn.wo_b);
+                lw.ffn.shared_w1 = simulate_linear_t16k8(&lw.ffn.shared_w1);
+                lw.ffn.shared_w2 = simulate_linear_t16k8(&lw.ffn.shared_w2);
+                lw.ffn.shared_w3 = simulate_linear_t16k8(&lw.ffn.shared_w3);
+            }
         }
         let pre = self.run_layer_pre_moe(cfg, lw, None)?;
         if let Some(ov) = quant_override

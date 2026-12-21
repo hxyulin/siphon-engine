@@ -6,8 +6,8 @@ use anyhow::Result;
 use half::bf16;
 
 use super::{
-    Dsv41EvalQuantOverride, Dsv41MultiRecipeEvalConfig, Dsv41RefLogits, Dsv41StreamingEvalConfig,
-    Dsv41StreamingEvalReport,
+    DenseQuantMode, Dsv41EvalQuantOverride, Dsv41MultiRecipeEvalConfig, Dsv41RefLogits,
+    Dsv41StreamingEvalConfig, Dsv41StreamingEvalReport,
     cpu_eval::{
         MoeSlabKey, eval_dsv41_multi_recipe_streaming_inner, eval_dsv41_multi_recipe_weights,
         merge_active_mask, proj_from_idx, recipe_slab_triple,
@@ -109,9 +109,12 @@ pub(super) fn run_multi_recipe_layer_gpu(
     cal_seq_len: usize,
 ) -> Result<(f64, f64)> {
     let r_count = recipes.len();
-    let dense_flags: Vec<bool> = recipes
+    let dense_modes: Vec<DenseQuantMode> = recipes
         .iter()
-        .map(|r| r.as_ref().is_some_and(Dsv41EvalQuantOverride::dense_nvfp4))
+        .map(|r| {
+            r.as_ref()
+                .map_or(DenseQuantMode::Fp8, Dsv41EvalQuantOverride::dense_mode)
+        })
         .collect();
     let raw_recipe_idx = recipes.iter().position(Option::is_none);
     let use_compensated =
@@ -121,19 +124,30 @@ pub(super) fn run_multi_recipe_layer_gpu(
         .collect();
     let any_comp_recipe = is_comp_recipe.iter().any(|&b| b);
 
-    let need_dense_raw = dense_flags.iter().any(|&f| !f) || cal_state.is_some();
-    let need_dense_nvfp4 = dense_flags.iter().any(|&f| f);
+    let need_dense_raw = dense_modes.contains(&DenseQuantMode::Fp8) || cal_state.is_some();
+    let need_dense_nvfp4 = dense_modes.contains(&DenseQuantMode::Nvfp4);
+    let need_dense_t16k8 = dense_modes.contains(&DenseQuantMode::T16K8);
 
     let q_t0 = Instant::now();
     let dense_raw = if need_dense_raw {
-        Some(cuda_eval.upload_dense_layer(lw, false)?)
+        Some(cuda_eval.upload_dense_layer(lw, DenseQuantMode::Fp8)?)
     } else {
         None
     };
     let dense_nvfp4 = if need_dense_nvfp4 {
-        Some(cuda_eval.upload_dense_layer(lw, true)?)
+        Some(cuda_eval.upload_dense_layer(lw, DenseQuantMode::Nvfp4)?)
     } else {
         None
+    };
+    let dense_t16k8 = if need_dense_t16k8 {
+        Some(cuda_eval.upload_dense_layer(lw, DenseQuantMode::T16K8)?)
+    } else {
+        None
+    };
+    let select_dense = |mode: DenseQuantMode| match mode {
+        DenseQuantMode::Fp8 => dense_raw.as_ref().expect("dense_raw uploaded"),
+        DenseQuantMode::Nvfp4 => dense_nvfp4.as_ref().expect("dense_nvfp4 uploaded"),
+        DenseQuantMode::T16K8 => dense_t16k8.as_ref().expect("dense_t16k8 uploaded"),
     };
     let mut quant_secs = q_t0.elapsed().as_secs_f64();
 
@@ -142,11 +156,7 @@ pub(super) fn run_multi_recipe_layer_gpu(
     let fwd_t0 = Instant::now();
     let mut active_masks = Vec::with_capacity(r_count);
     for r in 0..r_count {
-        let dense = if dense_flags[r] {
-            dense_nvfp4.as_ref().expect("dense_nvfp4 uploaded")
-        } else {
-            dense_raw.as_ref().expect("dense_raw uploaded")
-        };
+        let dense = select_dense(dense_modes[r]);
         active_masks.push(cuda_eval.run_layer_pre_moe(dense, &mut recipe_states[r])?);
     }
     if let Some(cs) = cal_state.as_mut() {
@@ -156,11 +166,7 @@ pub(super) fn run_multi_recipe_layer_gpu(
     if any_comp_recipe {
         for r in 0..r_count {
             if let Some(cs_q) = cal_states_q[r].as_mut() {
-                let dense = if dense_flags[r] {
-                    dense_nvfp4.as_ref().expect("dense_nvfp4 uploaded")
-                } else {
-                    dense_raw.as_ref().expect("dense_raw uploaded")
-                };
+                let dense = select_dense(dense_modes[r]);
                 cal_q_masks[r] = Some(cuda_eval.run_layer_pre_moe(dense, cs_q)?);
             }
         }
@@ -359,11 +365,7 @@ pub(super) fn run_multi_recipe_layer_gpu(
 
             let ft = Instant::now();
             for &r in rs {
-                let dense = if dense_flags[r] {
-                    dense_nvfp4.as_ref().expect("dense_nvfp4 uploaded")
-                } else {
-                    dense_raw.as_ref().expect("dense_raw uploaded")
-                };
+                let dense = select_dense(dense_modes[r]);
                 cuda_eval.run_layer_moe(dense, &w1_gpu, &w2_gpu, &w3_gpu, &mut recipe_states[r])?;
             }
             cuda_eval.synchronize()?;
@@ -411,11 +413,7 @@ pub(super) fn run_multi_recipe_layer_gpu(
         let w3_gpu = &gpu_slabs[&(1, k3)];
         let w2_gpu = &gpu_slabs[&(2, k2)];
         for &r in rs {
-            let dense = if dense_flags[r] {
-                dense_nvfp4.as_ref().expect("dense_nvfp4 uploaded")
-            } else {
-                dense_raw.as_ref().expect("dense_raw uploaded")
-            };
+            let dense = select_dense(dense_modes[r]);
             cuda_eval.run_layer_moe(dense, w1_gpu, w2_gpu, w3_gpu, &mut recipe_states[r])?;
         }
         cuda_eval.synchronize()?;
@@ -470,11 +468,7 @@ pub(super) fn run_multi_recipe_layer_gpu(
             let cs_q = cal_states_q[r]
                 .as_mut()
                 .expect("compensated recipe has cal_state_q");
-            let dense_r = if dense_flags[r] {
-                dense_nvfp4.as_ref().expect("dense_nvfp4 uploaded")
-            } else {
-                dense_raw.as_ref().expect("dense_raw uploaded")
-            };
+            let dense_r = select_dense(dense_modes[r]);
             let (k1, k3, k2) = recipe_slab_triple(lw, recipes[r].as_ref(), cfg.num_hidden_layers);
 
             // Merge BOTH eval active mask and drifted-cal active mask so zero experts routed by
@@ -655,6 +649,7 @@ pub(super) fn run_multi_recipe_layer_gpu(
     cuda_eval.synchronize()?;
     drop(dense_raw);
     drop(dense_nvfp4);
+    drop(dense_t16k8);
     Ok((quant_secs, fwd_secs))
 }
 

@@ -1815,7 +1815,7 @@ fn stream_layer_expert_traces_gpu(
     for l in 0..num_layers {
         let lt0 = Instant::now();
         let lw = reader.load_single_layer(l, cfg, manifest, engram_store, engram_layers)?;
-        let dense_raw = cuda_eval.upload_dense_layer(&lw, false)?;
+        let dense_raw = cuda_eval.upload_dense_layer(&lw, super::DenseQuantMode::Fp8)?;
         let n_exp = lw.ffn.experts_w1.num_experts();
 
         let mut layer_topk = Vec::with_capacity(total_seq_len * topk);

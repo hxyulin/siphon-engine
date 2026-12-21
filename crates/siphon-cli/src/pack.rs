@@ -281,6 +281,7 @@ pub(crate) fn eval_dsv41_command() -> Command {
                     "ref",
                     "none",
                     "dense-nvfp4-only",
+                    "dense-t16k8-only",
                     "nvfp4",
                     "spark-2x-3bpw",
                     "spark-2x-2.9bpw",
@@ -307,8 +308,16 @@ pub(crate) fn eval_dsv41_command() -> Command {
         .arg(
             Arg::new("dense_nvfp4")
                 .long("dense-nvfp4")
+                .conflicts_with("dense_t16k8")
                 .action(ArgAction::SetTrue)
                 .help("Also simulate ModelOpt NVFP4 (4.5 bpw) on dense FP8-B32 matrices (wq_b, wo_a, wo_b, shared_experts)"),
+        )
+        .arg(
+            Arg::new("dense_t16k8")
+                .long("dense-t16k8")
+                .conflicts_with("dense_nvfp4")
+                .action(ArgAction::SetTrue)
+                .help("Also simulate T16K8 (4.0625 bpw, ~22.5 dB) on dense FP8-B32 matrices (wq_b, wo_a, wo_b, shared_experts)"),
         )
         .arg(
             Arg::new("ref_logits")
@@ -759,6 +768,7 @@ pub(crate) fn run_eval_dsv41(mut matches: clap::ArgMatches) -> Result<()> {
         .remove_many::<String>("recipes")
         .map(Iterator::collect);
     let dense_nvfp4_flag = matches.get_flag("dense_nvfp4");
+    let dense_t16k8_flag = matches.get_flag("dense_t16k8");
     let ref_logits_path = matches.remove_one::<PathBuf>("ref_logits");
     let corpus_file = matches.remove_one::<PathBuf>("corpus_file");
     let max_tokens = matches.remove_one::<usize>("max_tokens").unwrap_or(256);
@@ -950,7 +960,9 @@ pub(crate) fn run_eval_dsv41(mut matches: clap::ArgMatches) -> Result<()> {
         let mut parsed = Vec::with_capacity(raw_recipes.len());
         for r in &raw_recipes {
             let ov = Dsv41EvalQuantOverride::parse(r)?.map(|ov| {
-                if dense_nvfp4_flag {
+                if dense_t16k8_flag {
+                    ov.with_dense_t16k8(true)
+                } else if dense_nvfp4_flag {
                     ov.with_dense_nvfp4(true)
                 } else {
                     ov
@@ -983,11 +995,22 @@ pub(crate) fn run_eval_dsv41(mut matches: clap::ArgMatches) -> Result<()> {
         return Ok(());
     }
 
+    let dense_only_override = || {
+        if dense_t16k8_flag {
+            Some(Dsv41EvalQuantOverride::DenseT16K8Only)
+        } else if dense_nvfp4_flag {
+            Some(Dsv41EvalQuantOverride::DenseNvfp4Only)
+        } else {
+            None
+        }
+    };
     let quant_override = match single_recipe_opt.as_deref() {
-        None => dense_nvfp4_flag.then_some(Dsv41EvalQuantOverride::DenseNvfp4Only),
+        None => dense_only_override(),
         Some(r) => match Dsv41EvalQuantOverride::parse(r)? {
-            None => dense_nvfp4_flag.then_some(Dsv41EvalQuantOverride::DenseNvfp4Only),
-            Some(ov) => Some(if dense_nvfp4_flag {
+            None => dense_only_override(),
+            Some(ov) => Some(if dense_t16k8_flag {
+                ov.with_dense_t16k8(true)
+            } else if dense_nvfp4_flag {
                 ov.with_dense_nvfp4(true)
             } else {
                 ov

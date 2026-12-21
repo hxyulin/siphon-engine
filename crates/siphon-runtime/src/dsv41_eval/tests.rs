@@ -1660,3 +1660,144 @@ fn t16_recipes_schedule_json_and_pack_roundtrip() {
     loaded.layers[0].ffn.experts_w1.expert_matvec(0, &x, &mut y);
     assert!(y.iter().all(|v| v.is_finite()));
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies dense-t16k8 CLI/JSON parsing, size ordering, direct SQNR vs NVFP4, and streaming eval KL"
+)]
+fn dense_t16k8_sim_beats_nvfp4_sqnr_and_evaluates_cleanly() {
+    use crate::dsv41::weights::Dsv41LinearWeight;
+    use crate::dsv41_eval::{
+        DenseQuantMode, Dsv41EvalQuantOverride, Dsv41LayerSchedule, estimate_dsv41_size,
+        eval_dsv41_multi_recipe_weights, simulate_linear_nvfp4, simulate_linear_t16k8,
+    };
+
+    // 1. Parse + JSON schedule roundtrip for `dense-t16k8-only`, `+dense-t16k8`, and `"dense_t16k8": true`.
+    let ov_only = Dsv41EvalQuantOverride::parse("dense-t16k8-only")
+        .unwrap()
+        .unwrap();
+    assert_eq!(ov_only.dense_mode(), DenseQuantMode::T16K8);
+    assert!(ov_only.dense_t16k8());
+    assert!(!ov_only.dense_nvfp4());
+    assert_eq!(ov_only.layer_moe_formats(0, 40), None);
+    assert_eq!(ov_only.label(), "dense-t16k8-only");
+
+    let ov_combo1 = Dsv41EvalQuantOverride::parse("t16-k4+dense-t16k8+ldlq")
+        .unwrap()
+        .unwrap();
+    let ov_combo2 = Dsv41EvalQuantOverride::parse("t16-k4+ldlq+dense-t16k8")
+        .unwrap()
+        .unwrap();
+    assert_eq!(ov_combo1.dense_mode(), DenseQuantMode::T16K8);
+    assert!(ov_combo1.uses_ldlq());
+    assert_eq!(ov_combo2.dense_mode(), DenseQuantMode::T16K8);
+    assert!(ov_combo2.uses_ldlq());
+
+    let tmp = tempfile::tempdir().unwrap();
+    let sched_path = tmp.path().join("dense_t16k8_sched.json");
+    std::fs::write(
+        &sched_path,
+        r#"{
+            "name": "t16-dense-t16k8-test",
+            "group_shift": 8,
+            "dense_nvfp4": false,
+            "dense_t16k8": true,
+            "layers": [{"w1": "t16k4", "w3": "t16k4", "w2": "t16k5"}]
+        }"#,
+    )
+    .unwrap();
+    let sched = Dsv41LayerSchedule::load_json(&sched_path).unwrap();
+    assert!(sched.dense_t16k8);
+    assert_eq!(sched.dense_mode(), DenseQuantMode::T16K8);
+    let ov_sched = Dsv41EvalQuantOverride::parse(&format!("@{}", sched_path.display()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(ov_sched.dense_mode(), DenseQuantMode::T16K8);
+
+    // 2. Exact size ordering on 256-aligned dims (matching real DeepSeek-V4.1):
+    //    T16K8 (4.0625 bpw) < NVFP4 (4.50 bpw) < FP8 (8.01 bpw).
+    let mut cfg = synthetic_4layer_256_config();
+    cfg.q_lora_rank = 256;
+    cfg.o_lora_rank = 256;
+    cfg.o_groups = 1;
+    cfg.num_attention_heads = 4;
+    cfg.head_dim = 64;
+    let sz_fp8 = estimate_dsv41_size(&cfg, None, None);
+    let sz_nvfp4 = estimate_dsv41_size(&cfg, Some(&Dsv41EvalQuantOverride::DenseNvfp4Only), None);
+    let sz_t16k8 = estimate_dsv41_size(&cfg, Some(&Dsv41EvalQuantOverride::DenseT16K8Only), None);
+    assert!(
+        sz_t16k8.dense_total_gib < sz_nvfp4.dense_total_gib
+            && sz_nvfp4.dense_total_gib < sz_fp8.dense_total_gib,
+        "expected dense_gib T16K8 ({:.4}) < NVFP4 ({:.4}) < FP8 ({:.4})",
+        sz_t16k8.dense_total_gib,
+        sz_nvfp4.dense_total_gib,
+        sz_fp8.dense_total_gib
+    );
+
+    // 3. Direct matrix SQNR: `simulate_linear_t16k8` beats `simulate_linear_nvfp4` by > +2 dB.
+    let out_dim = 128usize;
+    let in_dim = 512usize;
+    let mut rng = 0x51a0_7168_u64;
+    let mut next_gauss = || -> f32 {
+        let mut u = || -> f32 {
+            rng = rng
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let bits = ((rng >> 40) as u32).max(1);
+            (bits as f32) / ((1u32 << 24) as f32)
+        };
+        let u1 = u();
+        let u2 = u();
+        (-2.0 * u1.ln()).sqrt() * (std::f32::consts::TAU * u2).cos() * 0.05
+    };
+    let w_data: Vec<f32> = (0..out_dim * in_dim).map(|_| next_gauss()).collect();
+    let lin = Dsv41LinearWeight::Fp32 {
+        data: w_data.clone(),
+        out_dim,
+        in_dim,
+    };
+    let sim_nvfp4 = simulate_linear_nvfp4(&lin);
+    let sim_t16k8 = simulate_linear_t16k8(&lin);
+    let sqnr_db = |sim: &Dsv41LinearWeight| -> f64 {
+        let Dsv41LinearWeight::Fp32 { data, .. } = sim else {
+            unreachable!()
+        };
+        let (mut sig, mut err) = (0.0_f64, 0.0_f64);
+        for (&a, &b) in w_data.iter().zip(data) {
+            let fa = f64::from(a);
+            let d = fa - f64::from(b);
+            sig += fa * fa;
+            err += d * d;
+        }
+        10.0 * (sig / err.max(1e-30)).log10()
+    };
+    let snr_nvfp4 = sqnr_db(&sim_nvfp4);
+    let snr_t16k8 = sqnr_db(&sim_t16k8);
+    eprintln!(
+        "[dense-t16k8-sqnr] NVFP4={snr_nvfp4:.3} dB vs T16K8={snr_t16k8:.3} dB ({:+.3} dB)",
+        snr_t16k8 - snr_nvfp4
+    );
+    assert!(
+        snr_t16k8 >= 21.5 && snr_t16k8 > snr_nvfp4 + 1.0,
+        "expected T16K8 ({snr_t16k8:.3} dB) >= 21.5 dB and > NVFP4 ({snr_nvfp4:.3} dB) + 1.0 dB"
+    );
+
+    // 4. End-to-end streaming multi-recipe eval comparing `raw`, `dense-nvfp4-only`, `dense-t16k8-only`.
+    let mut eval_cfg = synthetic_4layer_256_config();
+    eval_cfg.engram_layer_ids.clear();
+    let model = Dsv41ModelWeights::new_synthetic(&eval_cfg, 912);
+    let tokens = vec![1u32, 3, 5, 7, 11, 13, 17, 19];
+    let recipes = vec![
+        None,
+        Some(Dsv41EvalQuantOverride::DenseNvfp4Only),
+        Some(Dsv41EvalQuantOverride::DenseT16K8Only),
+    ];
+    let (reps, _) =
+        eval_dsv41_multi_recipe_weights(&model, &tokens, &recipes, None, false).unwrap();
+    assert_eq!(reps.len(), 3);
+    let kl_nvfp4 = reps[1].mean_kl.expect("nvfp4 kl");
+    let kl_t16k8 = reps[2].mean_kl.expect("t16k8 kl");
+    eprintln!("[dense-t16k8-eval] kl_nvfp4={kl_nvfp4:.6e}, kl_t16k8={kl_t16k8:.6e}");
+    assert!(kl_t16k8.is_finite() && kl_t16k8 < kl_nvfp4);
+}

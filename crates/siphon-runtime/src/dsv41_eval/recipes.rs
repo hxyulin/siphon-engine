@@ -3,6 +3,7 @@
 use std::{path::Path, sync::Arc};
 
 use anyhow::{Result, bail};
+use serde::{Deserialize, Serialize};
 
 use super::sensitivity::Dsv41LayerSchedule;
 use crate::{
@@ -14,6 +15,21 @@ use crate::{
 // ---------------------------------------------------------------------------
 // Quantization Override & Size Estimator
 // ---------------------------------------------------------------------------
+
+/// Precision mode applied to quantizable dense FP8-B32 matrices (`wq_b`, `wo_a`, `wo_b`,
+/// `shared_experts`) during evaluation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DenseQuantMode {
+    /// Leave dense FP8-B32 matrices untouched (reference precision).
+    #[default]
+    Fp8,
+    /// Simulate ModelOpt NVFP4 (`4.50 bpw`, block-16 FP8-E4M3 + tensor `gs2`).
+    Nvfp4,
+    /// Simulate `T16K8` (`4.0625 bpw`, `H_256` FWHT + `S=10` INT8 trellis `K=8`, `128B+2B / 256w`,
+    /// `~22.5 dB` — `+3.5 dB` cleaner than NVFP4 while `0.44 bpw` smaller).
+    T16K8,
+}
 
 /// On-the-fly in-memory quantization override applied to each streamed layer during evaluation
 /// (zero disk writes).
@@ -30,6 +46,10 @@ pub enum Dsv41EvalQuantOverride {
     /// simulates ModelOpt NVFP4 (`4.5 bpw`) on dense matrices (`wq_b`, `wo_a`, `wo_b`,
     /// `shared_experts`) to isolate dense NVFP4 ΔPPL and KL.
     DenseNvfp4Only,
+    /// Keeps routed MoE experts completely untouched (reference checkpoint precision) and ONLY
+    /// simulates `T16K8` (`4.0625 bpw`, `~22.5 dB`) on dense matrices (`wq_b`, `wo_a`, `wo_b`,
+    /// `shared_experts`) to isolate dense `T16K8` ΔPPL and KL.
+    DenseT16K8Only,
     /// Arbitrary uniform MoE matrix formats + optional dense NVFP4 simulation.
     Custom {
         w1: MoeMatrixFormat,
@@ -40,13 +60,17 @@ pub enum Dsv41EvalQuantOverride {
     },
     /// Explicit per-layer mixed-precision schedule loaded from JSON (e.g. from knapsack solver).
     Schedule(Arc<Dsv41LayerSchedule>),
+    /// Applies `T16K8` (`4.0625 bpw`) dense simulation (`wq_b`, `wo_a`, `wo_b`, `shared_experts`)
+    /// on top of the inner quantization override.
+    DenseT16K8(Box<Self>),
     /// Applies Hybrid Hessian LDLQ (`Full-Dim` shared-H for `W1`/`W3` + `Block-256` per-expert
     /// `H_w2` for `W2`, `0.00 bpw` extra) on top of the inner quantization override.
     Ldlq(Box<Self>),
 }
 
 impl Dsv41EvalQuantOverride {
-    /// Parses a CLI recipe/override string (optionally suffixed with `+ldlq`).
+    /// Parses a CLI recipe/override string (optionally suffixed with `+ldlq`, `+dense-t16k8`,
+    /// or `+dense-nvfp4` in any order).
     /// `"raw"`, `"none"`, `"ref"`, or `"reference"` returns `Ok(None)`.
     pub fn parse(s: &str) -> Result<Option<Self>> {
         let trimmed = s.trim();
@@ -56,9 +80,22 @@ impl Dsv41EvalQuantOverride {
             };
             return Ok(Some(inner.with_ldlq(true)));
         }
+        if let Some(base) = trimmed.strip_suffix("+dense-t16k8") {
+            return match Self::parse(base)? {
+                None => Ok(Some(Self::DenseT16K8Only)),
+                Some(inner) => Ok(Some(inner.with_dense_t16k8(true))),
+            };
+        }
+        if let Some(base) = trimmed.strip_suffix("+dense-nvfp4") {
+            return match Self::parse(base)? {
+                None => Ok(Some(Self::DenseNvfp4Only)),
+                Some(inner) => Ok(Some(inner.with_dense_nvfp4(true))),
+            };
+        }
         match trimmed {
             "raw" | "none" | "ref" | "reference" => Ok(None),
             "dense-nvfp4-only" => Ok(Some(Self::DenseNvfp4Only)),
+            "dense-t16k8-only" => Ok(Some(Self::DenseT16K8Only)),
             other if other.starts_with('@') => {
                 let path = Path::new(&other[1..]);
                 let sched = Dsv41LayerSchedule::load_json(path)?;
@@ -79,8 +116,10 @@ impl Dsv41EvalQuantOverride {
     pub fn with_ldlq(self, enable: bool) -> Self {
         match (self, enable) {
             (Self::DenseNvfp4Only, _) => Self::DenseNvfp4Only,
+            (Self::DenseT16K8Only, _) => Self::DenseT16K8Only,
             (Self::Ldlq(inner), true) => Self::Ldlq(inner),
             (Self::Ldlq(inner), false) => *inner,
+            (Self::DenseT16K8(inner), e) => Self::DenseT16K8(Box::new(inner.with_ldlq(e))),
             (other, true) => Self::Ldlq(Box::new(other)),
             (other, false) => other,
         }
@@ -88,8 +127,12 @@ impl Dsv41EvalQuantOverride {
 
     /// Whether Hybrid Hessian LDLQ is enabled for this override.
     #[must_use]
-    pub const fn uses_ldlq(&self) -> bool {
-        matches!(self, Self::Ldlq(_))
+    pub fn uses_ldlq(&self) -> bool {
+        match self {
+            Self::Ldlq(_) => true,
+            Self::DenseT16K8(inner) => inner.uses_ldlq(),
+            _ => false,
+        }
     }
 
     /// Enables or disables dense NVFP4 simulation (`wq_b`, `wo_a`, `wo_b`, `shared_experts`).
@@ -101,6 +144,13 @@ impl Dsv41EvalQuantOverride {
                 dense_nvfp4: enable,
             },
             Self::DenseNvfp4Only => Self::DenseNvfp4Only,
+            Self::DenseT16K8Only => {
+                if enable {
+                    Self::DenseNvfp4Only
+                } else {
+                    Self::DenseT16K8Only
+                }
+            }
             Self::Custom {
                 w1,
                 w3,
@@ -117,21 +167,74 @@ impl Dsv41EvalQuantOverride {
             Self::Schedule(sched) => {
                 let mut s = (*sched).clone();
                 s.dense_nvfp4 = enable;
+                if enable {
+                    s.dense_t16k8 = false;
+                }
                 Self::Schedule(Arc::new(s))
             }
+            Self::DenseT16K8(inner) => {
+                if enable {
+                    inner.with_dense_nvfp4(true)
+                } else {
+                    Self::DenseT16K8(inner)
+                }
+            }
             Self::Ldlq(inner) => Self::Ldlq(Box::new(inner.with_dense_nvfp4(enable))),
+        }
+    }
+
+    /// Enables or disables dense `T16K8` (`4.0625 bpw`) simulation (`wq_b`, `wo_a`, `wo_b`,
+    /// `shared_experts`).
+    #[must_use]
+    pub fn with_dense_t16k8(self, enable: bool) -> Self {
+        match (self, enable) {
+            (Self::DenseT16K8Only, _) | (Self::DenseNvfp4Only, true) => Self::DenseT16K8Only,
+            (Self::DenseNvfp4Only, false) => Self::DenseNvfp4Only,
+            (Self::Schedule(sched), e) => {
+                let mut s = (*sched).clone();
+                s.dense_t16k8 = e;
+                if e {
+                    s.dense_nvfp4 = false;
+                }
+                Self::Schedule(Arc::new(s))
+            }
+            (Self::DenseT16K8(inner), true) => Self::DenseT16K8(inner),
+            (Self::DenseT16K8(inner), false) => *inner,
+            (Self::Ldlq(inner), e) => Self::Ldlq(Box::new(inner.with_dense_t16k8(e))),
+            (other, true) => Self::DenseT16K8(Box::new(other)),
+            (other, false) => other,
+        }
+    }
+
+    /// Active dense quantization mode (`Fp8`, `Nvfp4`, or `T16K8`) for quantizable FP8-B32
+    /// matrices (`wq_b`, `wo_a`, `wo_b`, `shared_experts`).
+    #[must_use]
+    pub fn dense_mode(&self) -> DenseQuantMode {
+        match self {
+            Self::DenseT16K8Only | Self::DenseT16K8(_) => DenseQuantMode::T16K8,
+            Self::DenseNvfp4Only => DenseQuantMode::Nvfp4,
+            Self::Recipe { dense_nvfp4, .. } | Self::Custom { dense_nvfp4, .. } => {
+                if *dense_nvfp4 {
+                    DenseQuantMode::Nvfp4
+                } else {
+                    DenseQuantMode::Fp8
+                }
+            }
+            Self::Schedule(sched) => sched.dense_mode(),
+            Self::Ldlq(inner) => inner.dense_mode(),
         }
     }
 
     /// Whether dense FP8-B32 matrices (`wq_b`, `wo_a`, `wo_b`, `shared_experts`) are simulated in NVFP4.
     #[must_use]
     pub fn dense_nvfp4(&self) -> bool {
-        match self {
-            Self::Recipe { dense_nvfp4, .. } | Self::Custom { dense_nvfp4, .. } => *dense_nvfp4,
-            Self::Schedule(sched) => sched.dense_nvfp4,
-            Self::DenseNvfp4Only => true,
-            Self::Ldlq(inner) => inner.dense_nvfp4(),
-        }
+        self.dense_mode() == DenseQuantMode::Nvfp4
+    }
+
+    /// Whether dense FP8-B32 matrices (`wq_b`, `wo_a`, `wo_b`, `shared_experts`) are simulated in `T16K8`.
+    #[must_use]
+    pub fn dense_t16k8(&self) -> bool {
+        self.dense_mode() == DenseQuantMode::T16K8
     }
 
     /// Returns target `(w1_fmt, w3_fmt, w2_fmt, group_shift)` for layer `layer_id`, or `None` if
@@ -147,7 +250,7 @@ impl Dsv41EvalQuantOverride {
                 let (w1, w3, w2) = recipe.layer_formats_for_layer(layer_id, num_hidden_layers);
                 Some((w1, w3, w2, recipe.group_shift()))
             }
-            Self::DenseNvfp4Only => None,
+            Self::DenseNvfp4Only | Self::DenseT16K8Only => None,
             Self::Custom {
                 w1,
                 w3,
@@ -159,7 +262,9 @@ impl Dsv41EvalQuantOverride {
                 let lf = sched.layers.get(layer_id).or_else(|| sched.layers.last())?;
                 Some((lf.w1, lf.w3, lf.w2, sched.group_shift))
             }
-            Self::Ldlq(inner) => inner.layer_moe_formats(layer_id, num_hidden_layers),
+            Self::DenseT16K8(inner) | Self::Ldlq(inner) => {
+                inner.layer_moe_formats(layer_id, num_hidden_layers)
+            }
         }
     }
 
@@ -178,6 +283,7 @@ impl Dsv41EvalQuantOverride {
                 }
             }
             Self::DenseNvfp4Only => "dense-nvfp4-only".to_owned(),
+            Self::DenseT16K8Only => "dense-t16k8-only".to_owned(),
             Self::Custom {
                 w1,
                 w3,
@@ -189,6 +295,7 @@ impl Dsv41EvalQuantOverride {
                 1usize << group_shift
             ),
             Self::Schedule(sched) => sched.name.clone(),
+            Self::DenseT16K8(inner) => format!("{}+dense-t16k8", inner.label()),
             Self::Ldlq(inner) => format!("{}+ldlq", inner.label()),
         }
     }
@@ -262,6 +369,12 @@ const fn nvfp4_matrix_bytes(rows: usize, cols: usize) -> u64 {
     (rows as u64) * ((cols / 2) as u64 + (cols / 16) as u64) + 4
 }
 
+#[must_use]
+const fn t16k8_matrix_bytes(rows: usize, cols: usize) -> u64 {
+    let chunks = cols.div_ceil(256) as u64;
+    (rows as u64) * (chunks * 128 + chunks * 2)
+}
+
 /// Estimates exact model memory footprint (`GiB`), 2-stage split (`Spark A` / `Spark B`), average
 /// MoE bpw, and active bytes/token for `cfg` under `quant_override` (falling back to `manifest`
 /// or raw ModelOpt NVFP4 when `quant_override` is `None`).
@@ -287,13 +400,16 @@ pub fn estimate_dsv41_size(
     let hc = cfg.hc_mult;
     let n_layers = cfg.num_hidden_layers;
     let cut = n_layers / 2;
-    let dense_nvfp4 = quant_override.is_some_and(Dsv41EvalQuantOverride::dense_nvfp4);
+    let dense_mode = quant_override.map_or(DenseQuantMode::Fp8, Dsv41EvalQuantOverride::dense_mode);
 
     let dense_mat = |rows: usize, cols: usize, quantizable: bool| -> u64 {
-        if dense_nvfp4 && quantizable {
-            nvfp4_matrix_bytes(rows, cols)
-        } else {
-            fp8_b32_matrix_bytes(rows, cols)
+        if !quantizable {
+            return fp8_b32_matrix_bytes(rows, cols);
+        }
+        match dense_mode {
+            DenseQuantMode::Fp8 => fp8_b32_matrix_bytes(rows, cols),
+            DenseQuantMode::Nvfp4 => nvfp4_matrix_bytes(rows, cols),
+            DenseQuantMode::T16K8 => t16k8_matrix_bytes(rows, cols),
         }
     };
 

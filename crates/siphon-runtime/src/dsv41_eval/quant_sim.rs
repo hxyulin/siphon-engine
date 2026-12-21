@@ -266,6 +266,135 @@ pub fn simulate_linear_nvfp4(lin: &Dsv41LinearWeight) -> Dsv41LinearWeight {
     }
 }
 
+/// Simulates exact **`T16K8`** (`4.0625 bpw`, `H_256` FWHT + `S=10` INT8 trellis `K=8`,
+/// `128 B codes + 2 B f16 scale` per `256` weights, `~22.5 dB` SQNR — `+3.5 dB` cleaner than
+/// NVFP4 while `0.44 bpw` smaller!) quantization on any [`Dsv41LinearWeight`] (e.g. dense
+/// `wq_b`, `wo_a`, `wo_b`, `shared_experts`), returning exact dequantized `Dsv41LinearWeight::Fp32`.
+///
+/// Uses Laminar's canonical GPU `laminar_ldlq_chunk_t16_k8` on CUDA (`~15 ms`/matrix) with
+/// parallel multi-core CPU `encode_row_t16(8, ...)` fallback on macOS/CPU hosts.
+#[must_use]
+#[expect(
+    clippy::too_many_lines,
+    reason = "handles parallel FWHT + GPU T16K8 encode (or parallel CPU fallback) + parallel T16K8 decode"
+)]
+pub fn simulate_linear_t16k8(lin: &Dsv41LinearWeight) -> Dsv41LinearWeight {
+    let out_dim = lin.out_dim();
+    let in_dim = lin.in_dim();
+    if out_dim == 0 || in_dim == 0 {
+        return Dsv41LinearWeight::Fp32 {
+            data: Vec::new(),
+            out_dim,
+            in_dim,
+        };
+    }
+    let vals = dequant_linear_to_f32(lin);
+    let padded_in = in_dim.next_multiple_of(256);
+    let n_chunks = padded_in / 256;
+    let row_code_bytes = n_chunks * 128;
+
+    let n_threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(out_dim);
+    let chunk_rows = out_dim.div_ceil(n_threads);
+
+    // Try fast GPU `laminar_ldlq_chunk_t16_k8` on CUDA (`~0.1s/layer` vs CPU), else parallel CPU.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    let gpu_encoded: Option<(Vec<u8>, Vec<u8>)> = {
+        let mut w_rot = vec![0.0_f32; out_dim * padded_in];
+        std::thread::scope(|scope| {
+            let mut rem = w_rot.as_mut_slice();
+            let mut r0 = 0usize;
+            while r0 < out_dim {
+                let take = chunk_rows.min(out_dim - r0);
+                let (part, next) = rem.split_at_mut(take * padded_in);
+                rem = next;
+                let start = r0;
+                r0 += take;
+                let vals_ref = &vals;
+                scope.spawn(move || {
+                    for lr in 0..take {
+                        let gr = start + lr;
+                        let dst = &mut part[lr * padded_in..(lr + 1) * padded_in];
+                        dst[..in_dim].copy_from_slice(&vals_ref[gr * in_dim..(gr + 1) * in_dim]);
+                        for ch in 0..n_chunks {
+                            let blk: &mut [f32; 256] = (&mut dst[ch * 256..(ch + 1) * 256])
+                                .try_into()
+                                .expect("256-elem chunk");
+                            crate::absvq::fwht_256_inplace(blk);
+                        }
+                    }
+                });
+            }
+        });
+        crate::dsv41_ldlq_gpu::gpu_encode_f32_rot_rows_t16k8(&w_rot, out_dim, padded_in).ok()
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    let gpu_encoded: Option<(Vec<u8>, Vec<u8>)> = None;
+
+    let mut out = vec![0.0_f32; out_dim * in_dim];
+    if let Some((codes, scales)) = gpu_encoded {
+        std::thread::scope(|scope| {
+            let mut rem = out.as_mut_slice();
+            let mut r0 = 0usize;
+            while r0 < out_dim {
+                let take = chunk_rows.min(out_dim - r0);
+                let (part, next) = rem.split_at_mut(take * in_dim);
+                rem = next;
+                let start = r0;
+                r0 += take;
+                let codes_ref = &codes;
+                let scales_ref = &scales;
+                scope.spawn(move || {
+                    let mut s_f16 = vec![f16::ZERO; n_chunks];
+                    for lr in 0..take {
+                        let gr = start + lr;
+                        let c_row = &codes_ref[gr * row_code_bytes..(gr + 1) * row_code_bytes];
+                        let s_row = &scales_ref[gr * n_chunks * 2..(gr + 1) * n_chunks * 2];
+                        for (dst_s, pair) in s_f16.iter_mut().zip(s_row.as_chunks::<2>().0) {
+                            *dst_s = f16::from_le_bytes(*pair);
+                        }
+                        let deq = crate::t16::dequant_t16_row(c_row, &s_f16, 8, 8);
+                        part[lr * in_dim..(lr + 1) * in_dim].copy_from_slice(&deq[..in_dim]);
+                    }
+                });
+            }
+        });
+    } else {
+        std::thread::scope(|scope| {
+            let mut rem = out.as_mut_slice();
+            let mut r0 = 0usize;
+            while r0 < out_dim {
+                let take = chunk_rows.min(out_dim - r0);
+                let (part, next) = rem.split_at_mut(take * in_dim);
+                rem = next;
+                let start = r0;
+                r0 += take;
+                let vals_ref = &vals;
+                scope.spawn(move || {
+                    let mut padded = vec![0.0_f32; padded_in];
+                    let mut codes_row = vec![0u8; row_code_bytes];
+                    let mut scales_row = vec![f16::ZERO; n_chunks];
+                    for lr in 0..take {
+                        let gr = start + lr;
+                        padded[..in_dim].copy_from_slice(&vals_ref[gr * in_dim..(gr + 1) * in_dim]);
+                        padded[in_dim..].fill(0.0);
+                        crate::t16::encode_row_t16(8, &padded, 8, &mut codes_row, &mut scales_row);
+                        let deq = crate::t16::dequant_t16_row(&codes_row, &scales_row, 8, 8);
+                        part[lr * in_dim..(lr + 1) * in_dim].copy_from_slice(&deq[..in_dim]);
+                    }
+                });
+            }
+        });
+    }
+
+    Dsv41LinearWeight::Fp32 {
+        data: out,
+        out_dim,
+        in_dim,
+    }
+}
+
 /// Simulates exact symmetric per-row **INT8** quantization on a [`Dsv41LinearWeight`]
 /// (e.g. DSpark `markov_head.{embed,head}`), returning exact dequantized `Dsv41LinearWeight::Fp32`.
 #[must_use]

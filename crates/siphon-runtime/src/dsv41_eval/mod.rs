@@ -55,8 +55,9 @@ pub use expert_freq::{
 pub use gpu_eval::{eval_dsv41_streaming_gpu, eval_dsv41_streaming_weights_gpu};
 pub use quant_sim::{
     quantize_linear_to_nvfp4, simulate_linear_int8_per_row, simulate_linear_nvfp4,
+    simulate_linear_t16k8,
 };
-pub use recipes::{Dsv41EvalQuantOverride, Dsv41SizeEstimate, estimate_dsv41_size};
+pub use recipes::{DenseQuantMode, Dsv41EvalQuantOverride, Dsv41SizeEstimate, estimate_dsv41_size};
 pub use ref_logits::{
     Dsv41LogitMetrics, Dsv41RefLogits, Dsv41RefPosition, compare_logits_against_ref,
 };

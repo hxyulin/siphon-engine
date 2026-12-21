@@ -206,24 +206,33 @@ fn run_multi_recipe_layer_cpu(
 ) -> Result<(f64, f64)> {
     let layer_id = lw.layer_id;
     let r_count = recipes.len();
-    let dense_flags: Vec<bool> = recipes
+    let dense_modes: Vec<super::DenseQuantMode> = recipes
         .iter()
-        .map(|r| r.as_ref().is_some_and(Dsv41EvalQuantOverride::dense_nvfp4))
+        .map(|r| {
+            r.as_ref().map_or(
+                super::DenseQuantMode::Fp8,
+                Dsv41EvalQuantOverride::dense_mode,
+            )
+        })
         .collect();
-    let any_dense_nvfp4 = dense_flags.iter().any(|&f| f);
+    let any_dense_nvfp4 = dense_modes.contains(&super::DenseQuantMode::Nvfp4);
+    let any_dense_t16k8 = dense_modes.contains(&super::DenseQuantMode::T16K8);
 
     let q_t0 = Instant::now();
-    let mut dense_ov = any_dense_nvfp4.then(|| CpuDenseNvfp4Overrides::from_layer(lw));
+    let mut dense_nvfp4_ov = any_dense_nvfp4
+        .then(|| CpuDenseNvfp4Overrides::from_layer(lw, super::DenseQuantMode::Nvfp4));
+    let mut dense_t16k8_ov = any_dense_t16k8
+        .then(|| CpuDenseNvfp4Overrides::from_layer(lw, super::DenseQuantMode::T16K8));
     let mut quant_secs = q_t0.elapsed().as_secs_f64();
 
     // 1. Pre-MoE (Engram + Attention + Post-Attn + FFN pre-norm + active-expert detection).
     let fwd_t0 = Instant::now();
     let mut pre_states = Vec::with_capacity(r_count);
     for r in 0..r_count {
-        let ov_ref = if dense_flags[r] {
-            dense_ov.as_ref()
-        } else {
-            None
+        let ov_ref = match dense_modes[r] {
+            super::DenseQuantMode::Fp8 => None,
+            super::DenseQuantMode::Nvfp4 => dense_nvfp4_ov.as_ref(),
+            super::DenseQuantMode::T16K8 => dense_t16k8_ov.as_ref(),
         };
         pre_states.push(runners[r].run_layer_pre_moe(cfg, lw, ov_ref)?);
     }
@@ -392,8 +401,13 @@ fn run_multi_recipe_layer_cpu(
     // 3. Run MoE for every recipe via O(1) slab swap into `lw.ffn` (zero cloning!).
     let fwd_t1 = Instant::now();
     for (r, (pre, &(k1, k3, k2))) in pre_states.into_iter().zip(&triples).enumerate() {
-        let swapped_dense = dense_flags[r];
-        if swapped_dense && let Some(ref mut dov) = dense_ov {
+        let swapped_dense_mode = dense_modes[r];
+        let dov_opt = match swapped_dense_mode {
+            super::DenseQuantMode::Fp8 => None,
+            super::DenseQuantMode::Nvfp4 => dense_nvfp4_ov.as_mut(),
+            super::DenseQuantMode::T16K8 => dense_t16k8_ov.as_mut(),
+        };
+        if let Some(dov) = dov_opt {
             std::mem::swap(&mut lw.ffn.shared_w1, &mut dov.shared_w1);
             std::mem::swap(&mut lw.ffn.shared_w2, &mut dov.shared_w2);
             std::mem::swap(&mut lw.ffn.shared_w3, &mut dov.shared_w3);
@@ -429,7 +443,12 @@ fn run_multi_recipe_layer_cpu(
                 std::mem::swap(&mut lw.ffn.experts_w1, q1);
             }
         }
-        if swapped_dense && let Some(ref mut dov) = dense_ov {
+        let dov_restore = match swapped_dense_mode {
+            super::DenseQuantMode::Fp8 => None,
+            super::DenseQuantMode::Nvfp4 => dense_nvfp4_ov.as_mut(),
+            super::DenseQuantMode::T16K8 => dense_t16k8_ov.as_mut(),
+        };
+        if let Some(dov) = dov_restore {
             std::mem::swap(&mut lw.ffn.shared_w1, &mut dov.shared_w1);
             std::mem::swap(&mut lw.ffn.shared_w2, &mut dov.shared_w2);
             std::mem::swap(&mut lw.ffn.shared_w3, &mut dov.shared_w3);
