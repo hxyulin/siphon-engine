@@ -1,0 +1,784 @@
+//! Synthetic CPU == Metal parity, T16 + NVFP4 KV + INT8 lm_head, speculative session,
+//! and zero-copy `mmap` Metal buffer unit tests (macOS Apple Silicon).
+
+use std::fs::File;
+use std::io::Write as _;
+use std::sync::Arc;
+
+use half::f16;
+use memmap2::Mmap;
+
+use super::{Dsv41MetalEngine, Dsv41MetalOptions, Dsv41MetalSpecSession};
+use crate::dsv41::{
+    Dsv41CaptureOpts, Dsv41Config, Dsv41CpuEngine, Dsv41ExpertWeight, Dsv41ModelWeights,
+    Dsv41SpecMode,
+};
+use crate::metal::device::MetalDevice;
+use crate::nvfp4_host::bf16_bits_to_f32;
+use crate::t16::{encode_row_t16, t16_chunk_bytes};
+
+fn argmax(logits: &[f32]) -> u32 {
+    logits
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1).then_with(|| b.0.cmp(&a.0)))
+        .map_or(0, |(i, _)| i as u32)
+}
+
+fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len());
+    a.iter()
+        .zip(b)
+        .map(|(&x, &y)| (x - y).abs())
+        .fold(0.0f32, f32::max)
+}
+
+fn cosine_sim(a: &[f32], b: &[f32]) -> f32 {
+    let mut dot = 0.0f64;
+    let mut na = 0.0f64;
+    let mut nb = 0.0f64;
+    for (&x, &y) in a.iter().zip(b) {
+        let xf = f64::from(x);
+        let yf = f64::from(y);
+        dot += xf * yf;
+        na += xf * xf;
+        nb += yf * yf;
+    }
+    let denom = (na * nb).sqrt();
+    if denom == 0.0 {
+        1.0
+    } else {
+        (dot / denom) as f32
+    }
+}
+
+fn make_separated_synthetic_small(seed: u64) -> (Dsv41Config, Arc<Dsv41ModelWeights>) {
+    // Same pattern as `dsv41_cuda_matches_cpu_parity`: clear per-expert router bias separation
+    // and vocab_size=32 so synthetic Gaussian ties don't sit below BF16 ULP (~0.002).
+    let mut cfg = Dsv41Config::synthetic_small();
+    cfg.vocab_size = 32;
+    cfg.image_token_id = 31;
+    cfg.dspark_noise_token_id = 30;
+    cfg.engram_compressed_vocab_size = 32;
+    let mut raw = Dsv41ModelWeights::new_synthetic(&cfg, seed);
+    for (li, lw) in raw.layers.iter_mut().enumerate() {
+        let ne = lw.ffn.gate_bias.len();
+        for (ei, b) in lw.ffn.gate_bias.iter_mut().enumerate() {
+            *b += 0.15 * (((li * 3 + ei) % ne) as f32);
+        }
+    }
+    (cfg, Arc::new(raw))
+}
+
+#[test]
+fn dsv41_metal_matches_cpu_bf16_decode_and_prefill() {
+    let (cfg, weights) = make_separated_synthetic_small(7001);
+
+    let cpu_eng = Dsv41CpuEngine::new(Arc::clone(&weights)).expect("cpu engine");
+    let mut cpu_st = cpu_eng.new_state().expect("cpu state");
+
+    let mut opts = Dsv41MetalOptions::for_config(&cfg);
+    opts.kv_nvfp4 = false;
+    opts.int8_lm_head = false;
+    opts.host_embed = false;
+    let metal_eng =
+        Dsv41MetalEngine::from_weights(Arc::clone(&weights), opts).expect("metal engine");
+    let mut metal_st = metal_eng.new_state().expect("metal state");
+
+    let prompt = [4u32, 9, 15, 22, 4, 9, 15, 22, 4, 9];
+    let capture = Dsv41CaptureOpts {
+        full_logits: true,
+        ..Dsv41CaptureOpts::default()
+    };
+
+    let cpu_pre = cpu_eng
+        .forward_tokens(&mut cpu_st, &prompt, 0, &capture)
+        .expect("cpu prefill");
+    let metal_pre = metal_eng
+        .forward_tokens_metal(&mut metal_st, &prompt, 0, &capture)
+        .expect("metal prefill");
+
+    let cpu_pre_logits = cpu_pre.logits.as_ref().expect("cpu logits");
+    let metal_pre_logits = metal_pre.logits.as_ref().expect("metal logits");
+    let pre_diff = max_abs_diff(cpu_pre_logits, metal_pre_logits);
+    let pre_cos = cosine_sim(cpu_pre_logits, metal_pre_logits);
+    eprintln!("[bf16-metal] prefill: max_abs_diff={pre_diff:.5} cos={pre_cos:.6}");
+    assert!(
+        pre_diff < 1e-2,
+        "prefill max_abs_diff too large: {pre_diff}"
+    );
+    assert!(pre_cos > 0.9995, "prefill cosine sim too low: {pre_cos}");
+    let vocab = cfg.vocab_size;
+    for t in 0..prompt.len() {
+        let ct = argmax(&cpu_pre_logits[t * vocab..(t + 1) * vocab]);
+        let mt = argmax(&metal_pre_logits[t * vocab..(t + 1) * vocab]);
+        assert_eq!(ct, mt, "prefill greedy token mismatch at t={t}");
+    }
+
+    let mut cur = argmax(&cpu_pre_logits[(prompt.len() - 1) * vocab..]);
+    for (pos, step) in (prompt.len()..).zip(0..8) {
+        let c_out = cpu_eng
+            .forward_tokens(&mut cpu_st, &[cur], pos, &Dsv41CaptureOpts::default())
+            .expect("cpu decode");
+        let m_out = metal_eng
+            .forward_tokens_metal(&mut metal_st, &[cur], pos, &Dsv41CaptureOpts::default())
+            .expect("metal decode");
+        let cl = c_out.logits.as_ref().expect("cpu logits");
+        let ml = m_out.logits.as_ref().expect("metal logits");
+        let diff = max_abs_diff(cl, ml);
+        let cos = cosine_sim(cl, ml);
+        eprintln!("[bf16-metal] decode step {step}: max_abs_diff={diff:.5} cos={cos:.6}");
+        assert!(diff < 1e-2, "decode step {step} max_abs_diff={diff}");
+        assert!(cos > 0.9995, "decode step {step} cos={cos}");
+        let ct = argmax(cl);
+        let mt = argmax(ml);
+        assert_eq!(ct, mt, "decode greedy mismatch at step {step}");
+        cur = ct;
+    }
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end T16 K3/K4 + NVFP4 KV + INT8 lm_head + host_embed parity test"
+)]
+fn dsv41_metal_matches_cpu_t16_k3_and_k4_with_nvfp4_kv_and_int8_lm_head() {
+    // FWHT-256 requires hidden_size and moe_intermediate_size divisible by 256; NVFP4 KV requires
+    // head_dim divisible by 16.
+    let mut cfg = Dsv41Config::synthetic_small();
+    cfg.hidden_size = 256;
+    cfg.moe_intermediate_size = 256;
+    cfg.num_hidden_layers = 4;
+    cfg.num_nextn_predict_layers = 0;
+    cfg.head_dim = 64;
+    cfg.qk_rope_head_dim = 16;
+    cfg.q_lora_rank = 32;
+    cfg.o_lora_rank = 32;
+    cfg.compress_ratios = vec![0, 2, 1, 1];
+    cfg.kv_source_layer_ids = vec![1, 2];
+    cfg.index_source_layer_ids = vec![1, 2, 3];
+    cfg.candidate_source_layer_id = Some(2);
+    cfg.engram_layer_ids = Vec::new();
+    cfg.dspark_block_size = 0;
+    cfg.dspark_target_layer_ids = Vec::new();
+
+    let mut weights = Dsv41ModelWeights::new_synthetic(&cfg, 0x7160_0003);
+
+    let encode_expert_bf16_to_t16 = |w: &Dsv41ExpertWeight, k_bits: u32| -> Dsv41ExpertWeight {
+        let Dsv41ExpertWeight::Bf16 {
+            data,
+            num_experts,
+            out_dim,
+            in_dim,
+        } = w
+        else {
+            panic!("expected synthetic Bf16 expert weight");
+        };
+        let n_rows = num_experts * out_dim;
+        let n_chunks = in_dim / 256;
+        let row_c = n_chunks * t16_chunk_bytes(k_bits);
+        let mut codes = vec![0u8; n_rows * row_c];
+        let mut scales_f16 = vec![f16::ZERO; n_rows * n_chunks];
+        let mut row_f32 = vec![0.0f32; *in_dim];
+        for r in 0..n_rows {
+            for (dst, &b) in row_f32
+                .iter_mut()
+                .zip(&data[r * *in_dim..(r + 1) * *in_dim])
+            {
+                *dst = bf16_bits_to_f32(b);
+            }
+            encode_row_t16(
+                k_bits,
+                &row_f32,
+                8,
+                &mut codes[r * row_c..(r + 1) * row_c],
+                &mut scales_f16[r * n_chunks..(r + 1) * n_chunks],
+            );
+        }
+        let scales: Vec<u16> = scales_f16.into_iter().map(f16::to_bits).collect();
+        match k_bits {
+            3 => Dsv41ExpertWeight::T16K3 {
+                codes,
+                scales,
+                num_experts: *num_experts,
+                out_dim: *out_dim,
+                in_dim: *in_dim,
+                group_shift: 8,
+            },
+            4 => Dsv41ExpertWeight::T16K4 {
+                codes,
+                scales,
+                num_experts: *num_experts,
+                out_dim: *out_dim,
+                in_dim: *in_dim,
+                group_shift: 8,
+            },
+            other => panic!("unexpected k_bits {other}"),
+        }
+    };
+
+    // Exercise symmetric and asymmetric (K3,K3), (K3,K4), (K4,K4), (K4,K3) T16 layers!
+    let layer_ks = [(3u32, 3u32), (3u32, 4u32), (4u32, 4u32), (4u32, 3u32)];
+    for (lw, &(k13, k2)) in weights.layers.iter_mut().zip(&layer_ks) {
+        lw.ffn.experts_w1 = encode_expert_bf16_to_t16(&lw.ffn.experts_w1, k13);
+        lw.ffn.experts_w3 = encode_expert_bf16_to_t16(&lw.ffn.experts_w3, k13);
+        lw.ffn.experts_w2 = encode_expert_bf16_to_t16(&lw.ffn.experts_w2, k2);
+    }
+
+    let weights = Arc::new(weights);
+    let cpu_eng = Dsv41CpuEngine::new(Arc::clone(&weights)).expect("cpu engine");
+
+    // 1. Exact T16 parity (BF16 KV + BF16 lm_head + host_embed=true) on both T=4 verify & T=1 decode.
+    let opts_exact = Dsv41MetalOptions {
+        kv_nvfp4: false,
+        int8_lm_head: false,
+        host_embed: true,
+        nocopy_mmap: true,
+        load_dspark: false,
+    };
+    let metal_exact =
+        Dsv41MetalEngine::from_weights(Arc::clone(&weights), opts_exact).expect("metal t16 exact");
+    let mut cpu_st = cpu_eng.new_state().expect("cpu state");
+    let mut metal_st = metal_exact.new_state().expect("metal state");
+
+    let prompt = [1u32, 5, 9, 13, 17, 21, 25, 29];
+    let c_pre = cpu_eng
+        .forward_tokens(&mut cpu_st, &prompt, 0, &Dsv41CaptureOpts::default())
+        .expect("cpu prefill");
+    let m_pre = metal_exact
+        .forward_tokens_metal(&mut metal_st, &prompt, 0, &Dsv41CaptureOpts::default())
+        .expect("metal prefill");
+    let diff_pre = max_abs_diff(
+        c_pre.logits.as_ref().unwrap(),
+        m_pre.logits.as_ref().unwrap(),
+    );
+    assert!(diff_pre < 5e-2, "T16 prefill diff={diff_pre}");
+    assert_eq!(
+        argmax(c_pre.logits.as_ref().unwrap()),
+        argmax(m_pre.logits.as_ref().unwrap())
+    );
+
+    // Multi-token verify chunk (T=4) crossing SWA ring wrap + single-token decode (T=1).
+    let verify_chunk = [2u32, 14, 33, 61];
+    let c_ver = cpu_eng
+        .forward_tokens(
+            &mut cpu_st,
+            &verify_chunk,
+            prompt.len(),
+            &Dsv41CaptureOpts {
+                full_logits: true,
+                ..Dsv41CaptureOpts::default()
+            },
+        )
+        .expect("cpu verify T=4");
+    let m_ver = metal_exact
+        .forward_tokens_metal(
+            &mut metal_st,
+            &verify_chunk,
+            prompt.len(),
+            &Dsv41CaptureOpts {
+                full_logits: true,
+                ..Dsv41CaptureOpts::default()
+            },
+        )
+        .expect("metal verify T=4");
+    let diff_ver = max_abs_diff(
+        c_ver.logits.as_ref().unwrap(),
+        m_ver.logits.as_ref().unwrap(),
+    );
+    assert!(diff_ver < 5e-2, "T16 T=4 verify diff={diff_ver}");
+
+    let c_dec = cpu_eng
+        .forward_tokens(
+            &mut cpu_st,
+            &[44u32],
+            prompt.len() + verify_chunk.len(),
+            &Dsv41CaptureOpts::default(),
+        )
+        .expect("cpu decode T=1");
+    let m_dec = metal_exact
+        .forward_tokens_metal(
+            &mut metal_st,
+            &[44u32],
+            prompt.len() + verify_chunk.len(),
+            &Dsv41CaptureOpts::default(),
+        )
+        .expect("metal decode T=1");
+    let diff_dec = max_abs_diff(
+        c_dec.logits.as_ref().unwrap(),
+        m_dec.logits.as_ref().unwrap(),
+    );
+    assert!(diff_dec < 5e-2, "T16 T=1 decode diff={diff_dec}");
+    assert_eq!(
+        argmax(c_dec.logits.as_ref().unwrap()),
+        argmax(m_dec.logits.as_ref().unwrap())
+    );
+
+    // 2. Compressed mode: T16 + kv_nvfp4=true + int8_lm_head=true + host_embed=true on T=4 & T=1.
+    let opts_quant = Dsv41MetalOptions {
+        kv_nvfp4: true,
+        int8_lm_head: true,
+        host_embed: true,
+        nocopy_mmap: true,
+        load_dspark: false,
+    };
+    let metal_quant =
+        Dsv41MetalEngine::from_weights(Arc::clone(&weights), opts_quant).expect("metal t16 quant");
+    let mut mq_st = metal_quant.new_state().expect("metal quant state");
+    let quant_pre = metal_quant
+        .forward_tokens_metal(&mut mq_st, &prompt, 0, &Dsv41CaptureOpts::default())
+        .expect("metal quant prefill");
+    let quant_ver = metal_quant
+        .forward_tokens_metal(
+            &mut mq_st,
+            &verify_chunk,
+            prompt.len(),
+            &Dsv41CaptureOpts {
+                full_logits: true,
+                ..Dsv41CaptureOpts::default()
+            },
+        )
+        .expect("metal quant verify T=4");
+    let quant_dec = metal_quant
+        .forward_tokens_metal(
+            &mut mq_st,
+            &[44u32],
+            prompt.len() + verify_chunk.len(),
+            &Dsv41CaptureOpts::default(),
+        )
+        .expect("metal quant decode T=1");
+
+    // NVFP4 KV + INT8 lm_head introduces small bounded quantization noise vs FP32 CPU.
+    let q_pre_diff = max_abs_diff(
+        c_pre.logits.as_ref().unwrap(),
+        quant_pre.logits.as_ref().unwrap(),
+    );
+    let q_ver_diff = max_abs_diff(
+        c_ver.logits.as_ref().unwrap(),
+        quant_ver.logits.as_ref().unwrap(),
+    );
+    let q_dec_diff = max_abs_diff(
+        c_dec.logits.as_ref().unwrap(),
+        quant_dec.logits.as_ref().unwrap(),
+    );
+    assert!(
+        q_pre_diff < 0.25 && q_ver_diff < 0.25 && q_dec_diff < 0.25,
+        "T16+NVFP4-KV+INT8-head diffs too large: pre={q_pre_diff} ver={q_ver_diff} dec={q_dec_diff}"
+    );
+    assert!(
+        quant_dec
+            .logits
+            .as_ref()
+            .unwrap()
+            .iter()
+            .all(|v| v.is_finite())
+    );
+}
+
+#[test]
+fn dsv41_metal_spec_session_dspark_and_lookup_match_plain_greedy() {
+    let (_cfg, weights) = make_separated_synthetic_small(7001);
+
+    // Reference CPU greedy trajectory.
+    let cpu_eng = Dsv41CpuEngine::new(Arc::clone(&weights)).expect("cpu engine");
+    let mut cpu_st = cpu_eng.new_state().expect("cpu state");
+    // Prompt with repeated span so PromptLookup actively triggers & rolls back!
+    let prompt = [4u32, 9, 15, 22, 4, 9, 15, 22, 4, 9];
+    let n_gen = 16usize;
+
+    let pre = cpu_eng
+        .forward_tokens(&mut cpu_st, &prompt, 0, &Dsv41CaptureOpts::default())
+        .expect("cpu prefill");
+    let mut cpu_toks = vec![argmax(pre.logits.as_ref().unwrap())];
+    let mut pos = prompt.len();
+    while cpu_toks.len() < n_gen {
+        let last = *cpu_toks.last().unwrap();
+        let out = cpu_eng
+            .forward_tokens(&mut cpu_st, &[last], pos, &Dsv41CaptureOpts::default())
+            .expect("cpu decode");
+        cpu_toks.push(argmax(out.logits.as_ref().unwrap()));
+        pos += 1;
+    }
+
+    let opts = Dsv41MetalOptions {
+        kv_nvfp4: false,
+        int8_lm_head: false,
+        host_embed: true,
+        nocopy_mmap: true,
+        load_dspark: true,
+    };
+    let metal_eng =
+        Arc::new(Dsv41MetalEngine::from_weights(Arc::clone(&weights), opts).expect("metal engine"));
+
+    let mut plain_toks: Option<Vec<u32>> = None;
+    for mode in [
+        Dsv41SpecMode::None,
+        Dsv41SpecMode::PromptLookup,
+        Dsv41SpecMode::DSpark,
+        Dsv41SpecMode::DSparkWithLookup,
+        Dsv41SpecMode::DSparkTree,
+    ] {
+        let mut session =
+            Dsv41MetalSpecSession::new(Arc::clone(&metal_eng), mode).expect("metal spec session");
+        let got = session.generate(&prompt, n_gen).expect("metal generate");
+        if let Some(ref plain) = plain_toks {
+            assert_eq!(
+                &got, plain,
+                "Metal spec session mode {mode:?} diverged from Metal Plain!"
+            );
+        } else {
+            plain_toks = Some(got.clone());
+        }
+        assert_eq!(
+            got, cpu_toks,
+            "Metal spec session mode {mode:?} diverged from CPU greedy reference!"
+        );
+        let st = session.stats();
+        assert_eq!(st.total_tokens, n_gen - 1);
+    }
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end ratio=4 multi-wrap rollback vs direct Metal and CPU parity test"
+)]
+fn dsv41_metal_r4_compressor_multi_wrap_rollback_matches_cpu() {
+    // Exercise `dsv41_comp_pool_rmsnorm` + GPU undo buffers when `seq_len (6) > ratio (4)`
+    // wraps the compressor ring buffer and rolls back to every intermediate `delta in 0..=6`.
+    let (mut cfg, _) = make_separated_synthetic_small(7001);
+    cfg.compress_ratios = vec![0, 0, 4, 4, 1, 1, 0, 0];
+    let mut raw = Dsv41ModelWeights::new_synthetic(&cfg, 7001);
+    for (li, lw) in raw.layers.iter_mut().enumerate() {
+        let ne = lw.ffn.gate_bias.len();
+        for (ei, b) in lw.ffn.gate_bias.iter_mut().enumerate() {
+            *b += 0.35 * (((li * 3 + ei) % ne) as f32);
+        }
+    }
+    let weights = Arc::new(raw);
+    let cpu_eng = Dsv41CpuEngine::new(Arc::clone(&weights)).expect("cpu engine");
+    let opts = Dsv41MetalOptions {
+        kv_nvfp4: false,
+        int8_lm_head: false,
+        host_embed: false,
+        nocopy_mmap: true,
+        load_dspark: false,
+    };
+    let metal_eng =
+        Dsv41MetalEngine::from_weights(Arc::clone(&weights), opts).expect("metal engine");
+
+    let prefix = [3u32, 7, 11, 19, 25, 2]; // start_pos = 6 (slot 2 of ratio 4)
+    let draft = [5u32, 9, 13, 17, 21, 27]; // seq_len = 6 > ratio = 4 (wraps slots 2,3,0,1,2,3)
+    let followup = [14u32, 28];
+    let cap0 = Dsv41CaptureOpts::default();
+    let snap_cap = Dsv41CaptureOpts {
+        record_rollback_snapshot: true,
+        ..cap0.clone()
+    };
+    let full_cap = Dsv41CaptureOpts {
+        full_logits: true,
+        ..cap0.clone()
+    };
+
+    for delta in 0..=draft.len() {
+        let mut cpu_st = cpu_eng.new_state().expect("cpu state");
+        let mut metal_roll_st = metal_eng.new_state().expect("metal rollback state");
+        let mut metal_dir_st = metal_eng.new_state().expect("metal direct state");
+
+        let _ = cpu_eng
+            .forward_tokens(&mut cpu_st, &prefix, 0, &cap0)
+            .expect("cpu prefix");
+        let _ = metal_eng
+            .forward_tokens_metal(&mut metal_roll_st, &prefix, 0, &cap0)
+            .expect("metal roll prefix");
+        let _ = metal_eng
+            .forward_tokens_metal(&mut metal_dir_st, &prefix, 0, &cap0)
+            .expect("metal dir prefix");
+
+        // Metal rollback path: run full 6-token draft with snapshot, then rollback to `prefix + delta`.
+        let _ = metal_eng
+            .forward_tokens_metal(&mut metal_roll_st, &draft, prefix.len(), &snap_cap)
+            .expect("metal draft");
+        metal_roll_st
+            .rollback_to(prefix.len() + delta)
+            .expect("metal rollback");
+
+        // Direct CPU & Metal paths advance by `delta` tokens without rollback.
+        if delta > 0 {
+            let _ = cpu_eng
+                .forward_tokens(&mut cpu_st, &draft[..delta], prefix.len(), &cap0)
+                .expect("cpu accepted");
+            let _ = metal_eng
+                .forward_tokens_metal(&mut metal_dir_st, &draft[..delta], prefix.len(), &cap0)
+                .expect("metal direct accepted");
+        }
+        let c_out = cpu_eng
+            .forward_tokens(&mut cpu_st, &followup, prefix.len() + delta, &full_cap)
+            .expect("cpu followup");
+        let m_roll = metal_eng
+            .forward_tokens_metal(
+                &mut metal_roll_st,
+                &followup,
+                prefix.len() + delta,
+                &full_cap,
+            )
+            .expect("metal roll followup");
+        let m_dir = metal_eng
+            .forward_tokens_metal(
+                &mut metal_dir_st,
+                &followup,
+                prefix.len() + delta,
+                &full_cap,
+            )
+            .expect("metal dir followup");
+
+        let cl = c_out.logits.as_ref().unwrap();
+        let mrl = m_roll.logits.as_ref().unwrap();
+        let mdl = m_dir.logits.as_ref().unwrap();
+        let roll_vs_dir = max_abs_diff(mrl, mdl);
+        assert!(
+            roll_vs_dir == 0.0,
+            "r=4 multi-wrap rollback delta={delta} Metal rollback vs direct not bit-exact: max_abs_diff={roll_vs_dir}"
+        );
+        let diff = max_abs_diff(cl, mrl);
+        let cos = cosine_sim(cl, mrl);
+        assert!(
+            diff < 5e-2 && cos > 0.995,
+            "r=4 multi-wrap rollback delta={delta} vs CPU diverged: max_abs_diff={diff} cos={cos}"
+        );
+        let vocab = cfg.vocab_size;
+        for t in 0..followup.len() {
+            assert_eq!(
+                argmax(&cl[t * vocab..(t + 1) * vocab]),
+                argmax(&mrl[t * vocab..(t + 1) * vocab]),
+                "r=4 multi-wrap rollback delta={delta} greedy mismatch at followup t={t}"
+            );
+        }
+    }
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "direct MSL kernel vs CPU reference parity test for dsv41_comp_pool_rmsnorm"
+)]
+fn dsv41_metal_comp_pool_rmsnorm_exact_parity_vs_cpu() {
+    use super::glue::Dsv41MetalGlueKernels;
+    use super::{f32_slice_as_bytes, f32_slice_to_bf16_bits, u16_slice_as_bytes};
+    use crate::dsv41::cpu::rms_norm_f32;
+    use half::bf16;
+
+    let dev = MetalDevice::system_default().expect("metal device");
+    let glue = Dsv41MetalGlueKernels::compile(&dev).expect("compile glue");
+
+    let hd = 512usize;
+    let ratio = 4usize;
+    let start_pos = 6usize;
+    let seq_len = 6usize; // wraps slots 2, 3, 0, 1, 2, 3 and emits 2 latents at cpos = [4, 8]
+    let eps = 1e-6_f32;
+    let n_new = (start_pos + seq_len) / ratio - start_pos / ratio;
+    assert_eq!(n_new, 2);
+
+    let init_kv: Vec<f32> = (0..ratio * hd)
+        .map(|i| ((i as f32) * 0.013).sin() * 0.7)
+        .collect();
+    let init_sc: Vec<f32> = (0..ratio * hd)
+        .map(|i| ((i as f32) * 0.029).cos() * 1.5)
+        .collect();
+    let norm_w: Vec<f32> = (0..hd)
+        .map(|i| 0.8 + 0.4 * ((i as f32) * 0.017).sin())
+        .collect();
+    let raw_f32: Vec<f32> = (0..seq_len * hd)
+        .map(|i| ((i as f32) * 0.019 + 0.3).sin() * 1.2)
+        .collect();
+    let sc_f32: Vec<f32> = (0..seq_len * hd)
+        .map(|i| ((i as f32) * 0.031 - 0.5).cos() * 2.0)
+        .collect();
+    let raw_bf16 = f32_slice_to_bf16_bits(&raw_f32);
+    let sc_bf16 = f32_slice_to_bf16_bits(&sc_f32);
+
+    // CPU reference
+    let mut ref_kv = init_kv.clone();
+    let mut ref_sc = init_sc.clone();
+    let mut ref_undo_kv = vec![0.0f32; seq_len * hd];
+    let mut ref_undo_sc = vec![0.0f32; seq_len * hd];
+    let mut ref_out_f32 = Vec::with_capacity(n_new * hd);
+    let mut ref_cpos = Vec::with_capacity(n_new);
+    let mut pooled = vec![0.0f32; hd];
+    let mut normed = vec![0.0f32; hd];
+    for t in 0..seq_len {
+        let pos = start_pos + t;
+        let slot = pos % ratio;
+        ref_undo_kv[t * hd..(t + 1) * hd].copy_from_slice(&ref_kv[slot * hd..(slot + 1) * hd]);
+        ref_undo_sc[t * hd..(t + 1) * hd].copy_from_slice(&ref_sc[slot * hd..(slot + 1) * hd]);
+        for j in 0..hd {
+            ref_kv[slot * hd + j] = bf16_bits_to_f32(raw_bf16[t * hd + j]);
+            ref_sc[slot * hd + j] = bf16_bits_to_f32(sc_bf16[t * hd + j]);
+        }
+        if (pos + 1).is_multiple_of(ratio) {
+            for j in 0..hd {
+                let mut m = f32::NEG_INFINITY;
+                for s in 0..ratio {
+                    m = m.max(ref_sc[s * hd + j]);
+                }
+                let mut sum = 0.0f32;
+                let mut val = 0.0f32;
+                for s in 0..ratio {
+                    let e = (ref_sc[s * hd + j] - m).exp();
+                    sum += e;
+                    val += e * ref_kv[s * hd + j];
+                }
+                pooled[j] = val / sum;
+            }
+            rms_norm_f32(&pooled, &norm_w, eps, &mut normed);
+            ref_out_f32.extend(
+                normed
+                    .iter()
+                    .map(|&v| bf16_bits_to_f32(bf16::from_f32(v).to_bits())),
+            );
+            ref_cpos.push((pos + 1 - ratio) as u32);
+        }
+    }
+
+    // Metal GPU kernel
+    let comp_raw_buf = dev
+        .buffer_from_bytes(u16_slice_as_bytes(&raw_bf16))
+        .expect("raw");
+    let comp_sc_buf = dev
+        .buffer_from_bytes(u16_slice_as_bytes(&sc_bf16))
+        .expect("sc");
+    let kv_state_buf = dev
+        .buffer_from_bytes(f32_slice_as_bytes(&init_kv))
+        .expect("kv_state");
+    let sc_state_buf = dev
+        .buffer_from_bytes(f32_slice_as_bytes(&init_sc))
+        .expect("sc_state");
+    let norm_w_buf = dev
+        .buffer_from_bytes(f32_slice_as_bytes(&norm_w))
+        .expect("norm_w");
+    let out_buf = dev
+        .alloc_buffer(n_new * hd * size_of::<u16>())
+        .expect("out");
+    let cpos_buf = dev.alloc_buffer(n_new * size_of::<u32>()).expect("cpos");
+    let undo_kv_buf = dev
+        .alloc_buffer(seq_len * hd * size_of::<f32>())
+        .expect("undo_kv");
+    let undo_sc_buf = dev
+        .alloc_buffer(seq_len * hd * size_of::<f32>())
+        .expect("undo_sc");
+
+    let mut cmd = dev.begin_cmd().expect("cmd");
+    glue.comp_pool_rmsnorm(
+        &mut cmd,
+        (&comp_raw_buf, 0),
+        (&comp_sc_buf, 0),
+        (&kv_state_buf, 0),
+        (&sc_state_buf, 0),
+        (&norm_w_buf, 0),
+        (&out_buf, 0),
+        (&cpos_buf, 0),
+        (&undo_kv_buf, 0),
+        (&undo_sc_buf, 0),
+        seq_len,
+        hd,
+        start_pos,
+        ratio,
+        eps,
+        true,
+    );
+    cmd.commit_and_wait().expect("commit");
+
+    assert_eq!(&cpos_buf.as_u32()[..n_new], &ref_cpos);
+    assert_eq!(&kv_state_buf.as_f32()[..ratio * hd], &ref_kv);
+    assert_eq!(&sc_state_buf.as_f32()[..ratio * hd], &ref_sc);
+    assert_eq!(&undo_kv_buf.as_f32()[..seq_len * hd], &ref_undo_kv);
+    assert_eq!(&undo_sc_buf.as_f32()[..seq_len * hd], &ref_undo_sc);
+    let gpu_out_f32: Vec<f32> = out_buf.as_u16()[..n_new * hd]
+        .iter()
+        .map(|&b| bf16_bits_to_f32(b))
+        .collect();
+    let diff = max_abs_diff(&ref_out_f32, &gpu_out_f32);
+    assert!(
+        diff <= 1e-2,
+        "dsv41_comp_pool_rmsnorm output diff vs CPU too large: {diff}"
+    );
+}
+
+#[test]
+fn metal_buffer_from_mmap_nocopy_roundtrip() {
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct ScaleParams {
+        n: u32,
+        gain: f32,
+    }
+
+    let dev = MetalDevice::system_default().expect("metal device");
+    let mut tmp = tempfile::NamedTempFile::new().expect("temp file");
+    // Deliberately non-page-multiple size (> 16 KiB) to verify `aligned_len` rounding on Apple Silicon!
+    let n_floats = 5003usize;
+    let expected: Vec<f32> = (0..n_floats).map(|i| (i as f32) * 0.25 - 10.0).collect();
+    let bytes: Vec<u8> = expected.iter().flat_map(|v| v.to_le_bytes()).collect();
+    tmp.write_all(&bytes).expect("write temp file");
+    tmp.flush().expect("flush temp file");
+
+    let file = File::open(tmp.path()).expect("reopen temp file");
+    // SAFETY: temp file is immutable for the duration of this test.
+    let mmap = Arc::new(unsafe { Mmap::map(&file) }.expect("mmap temp file"));
+    let src_buf = dev
+        .buffer_from_mmap_nocopy(Arc::clone(&mmap))
+        .expect("zero-copy mmap MetalBuffer");
+    assert!(src_buf.is_mmap_nocopy());
+    assert_eq!(src_buf.len(), bytes.len());
+    assert!(src_buf.capacity() >= bytes.len());
+
+    // Execute a live GPU compute shader reading directly from the zero-copy mmap buffer!
+    let lib = dev
+        .compile_source(
+            r"
+            #include <metal_stdlib>
+            using namespace metal;
+            struct ScaleParams { uint n; float gain; };
+            kernel void test_nocopy_read(
+                device const float* src [[buffer(0)]],
+                device float* dst [[buffer(1)]],
+                constant ScaleParams& p [[buffer(2)]],
+                uint gid [[thread_position_in_grid]]
+            ) {
+                if (gid < p.n) {
+                    dst[gid] = src[gid] * p.gain + 1.5f;
+                }
+            }
+            ",
+        )
+        .expect("compile test shader");
+    let pso = dev
+        .create_pipeline(&lib, "test_nocopy_read")
+        .expect("pipeline");
+    let dst_buf = dev.alloc_buffer(bytes.len()).expect("alloc output buffer");
+
+    let mut cmd = dev.begin_cmd().expect("begin cmd");
+    cmd.dispatch(
+        &pso,
+        ((n_floats as u32).div_ceil(256), 1, 1),
+        (256, 1, 1),
+        &[(&src_buf, 0), (&dst_buf, 0)],
+        Some(&ScaleParams {
+            n: n_floats as u32,
+            gain: 2.0,
+        }),
+    );
+    cmd.commit_and_wait().expect("gpu commit");
+
+    let got = dst_buf.as_f32();
+    for (i, (&g, &e)) in got.iter().zip(&expected).enumerate() {
+        let want = e * 2.0 + 1.5;
+        assert!(
+            (g - want).abs() < 1e-5,
+            "mismatch at index {i}: got {g}, want {want}"
+        );
+    }
+    // Verify clean drop order: `src_buf` drops MTLBuffer BEFORE `mmap` drops.
+    drop(src_buf);
+    drop(mmap);
+}

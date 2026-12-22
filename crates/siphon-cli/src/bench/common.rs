@@ -1305,11 +1305,28 @@ pub(super) fn run_dsv41_bench(
     };
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     let _ = (
-        kv_explicit,
         args.hybrid_vram_gb,
         args.hybrid_slots,
         args.no_hybrid_prefetch,
     );
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    let _ = kv_explicit;
+    #[cfg(target_os = "macos")]
+    let metal_opts = {
+        use siphon_runtime::dsv41::Dsv41MetalOptions;
+        let mut opts = Dsv41MetalOptions::for_config(&cfg);
+        if kv_explicit {
+            opts.kv_nvfp4 = args.kv.eq_ignore_ascii_case("nvfp4");
+        }
+        opts.int8_lm_head = args.lm_head.as_deref() == Some("int8");
+        opts.host_embed = !args.gpu_embed;
+        if args.control_sock.is_none()
+            && matches!(args.spec.split(':').next(), Some("none" | "lookup"))
+        {
+            opts.load_dspark = false;
+        }
+        opts
+    };
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     let cuda_opts = {
         use siphon_runtime::dsv41::Dsv41CudaOptions;
@@ -1804,7 +1821,73 @@ pub(super) fn run_dsv41_bench(
         return Ok(());
     }
 
-    // Single-node DeepSeek-V4.1 benchmark (CUDA streaming or CPU) with full speculator support.
+    // Single-node DeepSeek-V4.1 benchmark (CUDA, Apple Silicon Metal, or CPU) with full speculator support.
+    #[cfg(target_os = "macos")]
+    if backend == siphon::BackendKind::Metal {
+        use siphon_runtime::dsv41::{Dsv41MetalEngine, Dsv41MetalSpecSession};
+        let engine = Arc::new(Dsv41MetalEngine::load_dir_streaming_with_options(
+            &args.model_dir,
+            0,
+            cfg.num_hidden_layers,
+            engram_cache_bytes,
+            metal_opts,
+        )?);
+        let (spec_mode, spec_policy, _pipespec_override) =
+            resolve_dsv41_spec_options(&args.spec, false, engine.has_dspark())?;
+        let has_dspark = engine.has_dspark();
+        let mut session = Dsv41MetalSpecSession::new(engine, spec_mode)?
+            .with_sampling(sampling, args.seed)
+            .with_verify_policy(spec_policy);
+        eprintln!("{}", session.mem_stats().format_summary());
+        if let Some(ref sock_path) = args.control_sock {
+            return serve_dsv41_control_sock(
+                sock_path,
+                Dsv41ControlBackend::Metal(Box::new(session)),
+                tokenizer.as_ref(),
+                &prompt_ids,
+                false,
+                has_dspark,
+                cfg.bos_token_id,
+            );
+        }
+        let t_pre = Instant::now();
+        let first = session.prefill(&prompt_ids)?;
+        let pre_dt = t_pre.elapsed().as_secs_f64();
+        let mut generated = vec![first];
+        let t_dec = Instant::now();
+        while generated.len() < args.steps {
+            let chunk = session.step_round(args.steps - generated.len())?;
+            generated.extend_from_slice(&chunk);
+        }
+        generated.truncate(args.steps);
+        let dec_dt = t_dec.elapsed().as_secs_f64();
+        let dec_toks = generated.len().saturating_sub(1);
+        let st = session.stats();
+        println!(
+            "DeepSeek-V4.1 Metal ({spec_mode:?}, kv_nvfp4={}, int8_lm_head={}) | Prefill: {} tok in {:.3}s ({:.1} tok/s) | Decode: {} tok in {:.3}s ({:.2} tok/s) | rounds={} accept={}/{} ({:.2} tok/round) | timing: {}",
+            metal_opts.kv_nvfp4,
+            metal_opts.int8_lm_head,
+            prompt_ids.len(),
+            pre_dt,
+            prompt_ids.len() as f64 / pre_dt.max(1e-9),
+            dec_toks,
+            dec_dt,
+            dec_toks as f64 / dec_dt.max(1e-9),
+            st.rounds,
+            st.accepted,
+            st.drafted,
+            st.avg_accept_len(),
+            st.format_timing(),
+        );
+        if args.prompt.is_some()
+            && let Some(ref tok) = tokenizer
+            && let Ok(text) = tok.decode(&generated, false)
+        {
+            println!("Output: {text}");
+        }
+        return Ok(());
+    }
+
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     if backend == siphon::BackendKind::Cuda {
         use siphon_runtime::dsv41::{Dsv41CudaEngine, Dsv41CudaSpecSession};
@@ -1973,6 +2056,8 @@ pub(super) fn run_dsv41_bench(
 enum Dsv41ControlBackend {
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     Cuda(Box<siphon_runtime::dsv41::Dsv41CudaSpecSession>),
+    #[cfg(target_os = "macos")]
+    Metal(Box<siphon_runtime::dsv41::Dsv41MetalSpecSession>),
     Cpu(Box<siphon_runtime::dsv41::Dsv41SpecSession>),
 }
 
@@ -1988,6 +2073,8 @@ impl Dsv41ControlBackend {
                 }
                 m
             }
+            #[cfg(target_os = "macos")]
+            Self::Metal(s) => s.mem_stats().format_summary(),
             Self::Cpu(_) => "[dsv41-mem] backend=cpu".to_owned(),
         };
         let proc_info = read_proc_meminfo_summary();
@@ -2006,6 +2093,11 @@ impl Dsv41ControlBackend {
         match self {
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             Self::Cuda(s) => s.reload_all_kernels(local_jit_dir, remote_jit_dir),
+            #[cfg(target_os = "macos")]
+            Self::Metal(_) => {
+                let _ = (local_jit_dir, remote_jit_dir);
+                Ok((0.0, None))
+            }
             Self::Cpu(s) => {
                 let _ = local_jit_dir;
                 let remote_ms = if let Some(client) = s.stage0_client_mut() {
@@ -2022,6 +2114,8 @@ impl Dsv41ControlBackend {
         match self {
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             Self::Cuda(s) => s.pipespec_enabled(),
+            #[cfg(target_os = "macos")]
+            Self::Metal(_) => false,
             Self::Cpu(s) => s.pipespec_enabled(),
         }
     }
@@ -2030,6 +2124,10 @@ impl Dsv41ControlBackend {
         match self {
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             Self::Cuda(s) => s.set_pipespec_enabled(enabled),
+            #[cfg(target_os = "macos")]
+            Self::Metal(_) => {
+                let _ = enabled;
+            }
             Self::Cpu(s) => s.set_pipespec_enabled(enabled),
         }
     }
@@ -2052,6 +2150,31 @@ impl Dsv41ControlBackend {
         let res = match self {
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             Self::Cuda(s) => (|| -> Result<_> {
+                s.set_mode(mode)?;
+                s.set_verify_policy(policy);
+                let t_pre = Instant::now();
+                let first = s.prefill(prompt_ids)?;
+                let pre_dt = t_pre.elapsed().as_secs_f64();
+                let mut generated = vec![first];
+                let t_dec = Instant::now();
+                if stop_eos != Some(first) {
+                    while generated.len() < steps {
+                        let chunk = s.step_round(steps - generated.len())?;
+                        if let Some(eos) = stop_eos
+                            && let Some(pos) = chunk.iter().position(|&t| t == eos)
+                        {
+                            generated.extend_from_slice(&chunk[..=pos]);
+                            break;
+                        }
+                        generated.extend_from_slice(&chunk);
+                    }
+                }
+                generated.truncate(steps);
+                let dec_dt = t_dec.elapsed().as_secs_f64();
+                Ok((pre_dt, dec_dt, generated, s.stats()))
+            })(),
+            #[cfg(target_os = "macos")]
+            Self::Metal(s) => (|| -> Result<_> {
                 s.set_mode(mode)?;
                 s.set_verify_policy(policy);
                 let t_pre = Instant::now();

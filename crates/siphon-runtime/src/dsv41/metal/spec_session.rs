@@ -1,0 +1,568 @@
+//! Unified Apple Silicon Metal speculative decoding session for DeepSeek-V4.1-Flash supporting
+//! Plain, Built-in DSpark, Prompt Lookup, and Hybrid modes with lossless cache rollback.
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use anyhow::{Result, bail, ensure};
+use siphon::SamplingParams;
+
+use super::dspark::Dsv41MetalDSpark;
+use super::engine::{Dsv41MetalEngine, FastMetalStageResult, MetalForwardMode};
+use super::state::Dsv41MetalState;
+use super::weights::Dsv41MetalMemStats;
+use crate::dflash2_generic::verify_dflash2_greedy;
+use crate::dsv41::spec::{
+    DSPARK_ADAPTIVE_EXTEND_PROB, DSPARK_ADAPTIVE_MAX_K, DSPARK_ADAPTIVE_STOP_PROB,
+    Dsv41VerifyPolicy, apply_dspark_adaptive_tile8, resolve_hybrid_lookup_and_neural_with_burst,
+    select_dspark_tree_branch, should_use_lookup_direct, verify_full_vocab_coupled,
+    verify_relaxed_acceptance,
+};
+use crate::dsv41::{Dsv41CaptureOpts, Dsv41SpecMode, Dsv41SpecStats};
+use crate::host_sampling::sample_logits_host;
+use crate::prompt_lookup::{
+    DEFAULT_TILE8_MAX_DRAFT, PROMPT_LOOKUP_BURST_CAP_LIMIT, PROMPT_LOOKUP_BURST_MAX_DRAFT,
+    PromptLookup, PromptLookupDraft,
+};
+
+/// Unified Apple Silicon Metal speculative decoding session for DeepSeek-V4.1-Flash.
+pub struct Dsv41MetalSpecSession {
+    engine: Arc<Dsv41MetalEngine>,
+    state: Dsv41MetalState,
+    history: Vec<u32>,
+    mode: Dsv41SpecMode,
+    dspark: Option<Dsv41MetalDSpark>,
+    lookup: PromptLookup,
+    lookup_burst_max_draft: usize,
+    sampling: SamplingParams,
+    verify_policy: Dsv41VerifyPolicy,
+    rng: u64,
+    adaptive_conf_threshold: Option<f32>,
+    dspark_next_k: usize,
+    anchor_tok: Option<u32>,
+    stats: Dsv41SpecStats,
+}
+
+impl Dsv41MetalSpecSession {
+    /// Creates a new Metal speculative decoding session in `mode` with default greedy sampling.
+    pub fn new(engine: Arc<Dsv41MetalEngine>, mode: Dsv41SpecMode) -> Result<Self> {
+        ensure!(
+            !matches!(
+                mode,
+                Dsv41SpecMode::DFly2 | Dsv41SpecMode::DFly2WithLookup | Dsv41SpecMode::DFlash2
+            ),
+            "Metal DeepSeek-V4.1 session currently supports Plain, DSpark, PromptLookup, and Hybrid modes (got {mode:?})"
+        );
+        let state = engine.new_state()?;
+        let lookup_enabled = mode.uses_lookup();
+        let dspark = if mode.uses_dspark() {
+            Some(Dsv41MetalDSpark::new(&engine)?)
+        } else {
+            None
+        };
+        let dspark_next_k = engine
+            .config()
+            .dspark_block_size
+            .clamp(1, DEFAULT_TILE8_MAX_DRAFT);
+        Ok(Self {
+            engine,
+            state,
+            history: Vec::new(),
+            mode,
+            dspark,
+            lookup: PromptLookup::with_initial_cap(lookup_enabled, DEFAULT_TILE8_MAX_DRAFT),
+            lookup_burst_max_draft: PROMPT_LOOKUP_BURST_MAX_DRAFT,
+            sampling: SamplingParams::default(),
+            verify_policy: Dsv41VerifyPolicy::Exact,
+            rng: 0x1234_5678_9abc_def0,
+            adaptive_conf_threshold: None,
+            dspark_next_k,
+            anchor_tok: None,
+            stats: Dsv41SpecStats::default(),
+        })
+    }
+
+    #[must_use]
+    pub const fn with_sampling(mut self, sampling: SamplingParams, seed: u64) -> Self {
+        self.sampling = sampling;
+        self.rng = seed;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_verify_policy(mut self, policy: Dsv41VerifyPolicy) -> Self {
+        self.verify_policy = policy;
+        self
+    }
+
+    pub const fn set_verify_policy(&mut self, policy: Dsv41VerifyPolicy) {
+        self.verify_policy = policy;
+    }
+
+    #[must_use]
+    pub const fn verify_policy(&self) -> Dsv41VerifyPolicy {
+        self.verify_policy
+    }
+
+    pub fn set_lookup_burst_max_draft(&mut self, max_draft: usize) {
+        self.lookup_burst_max_draft =
+            max_draft.clamp(DEFAULT_TILE8_MAX_DRAFT, PROMPT_LOOKUP_BURST_CAP_LIMIT);
+    }
+
+    #[must_use]
+    pub const fn stats(&self) -> Dsv41SpecStats {
+        self.stats
+    }
+
+    #[must_use]
+    pub const fn mode(&self) -> Dsv41SpecMode {
+        self.mode
+    }
+
+    #[must_use]
+    pub fn mem_stats(&self) -> Dsv41MetalMemStats {
+        self.engine
+            .mem_stats(Some(&self.state), self.dspark.as_ref())
+    }
+
+    /// Switches speculative decoding mode and resets sequence state.
+    pub fn set_mode(&mut self, mode: Dsv41SpecMode) -> Result<()> {
+        if matches!(
+            mode,
+            Dsv41SpecMode::DFly2 | Dsv41SpecMode::DFly2WithLookup | Dsv41SpecMode::DFlash2
+        ) {
+            bail!("Metal DeepSeek-V4.1 session does not yet support mode {mode:?}");
+        }
+        if mode.uses_dspark() && self.dspark.is_none() {
+            self.dspark = Some(Dsv41MetalDSpark::new(&self.engine)?);
+        }
+        self.mode = mode;
+        self.lookup = PromptLookup::with_initial_cap(mode.uses_lookup(), DEFAULT_TILE8_MAX_DRAFT);
+        self.reset();
+        Ok(())
+    }
+
+    /// Resets Metal KV caches, DSpark SWA rings, lookup index, and stats for a fresh sequence.
+    pub fn reset(&mut self) {
+        self.state.reset();
+        self.history.clear();
+        if let Some(ref mut ds) = self.dspark {
+            ds.reset();
+        }
+        self.lookup.reset();
+        self.dspark_next_k = self
+            .engine
+            .config()
+            .dspark_block_size
+            .clamp(1, DEFAULT_TILE8_MAX_DRAFT);
+        self.anchor_tok = None;
+        self.stats = Dsv41SpecStats::default();
+    }
+
+    fn capture_opts(&self, full_logits: bool, record_rollback: bool) -> Dsv41CaptureOpts {
+        Dsv41CaptureOpts {
+            full_logits,
+            capture_dspark_hidden: self.mode.uses_dspark(),
+            dflash_tap_layers: Vec::new(),
+            capture_dfly2_target_layers: Vec::new(),
+            record_rollback_snapshot: record_rollback,
+        }
+    }
+
+    fn forward_target(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+        opts: &Dsv41CaptureOpts,
+        fwd_mode: MetalForwardMode,
+        count_time: bool,
+    ) -> Result<FastMetalStageResult> {
+        let t0 = Instant::now();
+        let res = self.engine.forward_stage_metal_internal(
+            &mut self.state,
+            Some(tokens),
+            None,
+            start_pos,
+            opts,
+            fwd_mode,
+        )?;
+        if count_time {
+            self.stats.verify_ms += t0.elapsed().as_secs_f64() * 1e3;
+        }
+        Ok(res)
+    }
+
+    /// Prefills `prompt` on Metal, seeds DSpark/lookup, and returns the first generated token.
+    pub fn prefill(&mut self, prompt: &[u32]) -> Result<u32> {
+        ensure!(!prompt.is_empty(), "prompt must be non-empty");
+        self.reset();
+        let is_greedy = self.sampling.temperature <= 0.0;
+        let opts = self.capture_opts(false, false);
+        let fwd_mode = if is_greedy {
+            MetalForwardMode::GpuArgmaxLast
+        } else {
+            MetalForwardMode::GpuLogitsLast
+        };
+        let res = self.forward_target(prompt, 0, &opts, fwd_mode, false)?;
+        let first_tok = if is_greedy {
+            res.argmax_tokens[0]
+        } else {
+            let logits = res
+                .output
+                .logits
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("prefill missing logits"))?;
+            sample_logits_host(logits, &self.sampling, &mut self.rng)
+        };
+
+        if self.mode.uses_dspark()
+            && let Some(ref mut dspark) = self.dspark
+        {
+            let row_bytes = self.engine.config().dspark_target_layer_ids.len()
+                * self.engine.config().hidden_size
+                * size_of::<u16>();
+            dspark.seed_prefill_metal(
+                &self.engine,
+                &self.state.scratch.dspark_taps,
+                prompt.len(),
+            )?;
+            let last_off = (prompt.len() - 1) * row_bytes;
+            self.state.last_dspark_tap.as_bytes_mut()[..row_bytes].copy_from_slice(
+                &self.state.scratch.dspark_taps.as_bytes()[last_off..last_off + row_bytes],
+            );
+        }
+
+        self.lookup.observe_slice(prompt);
+        self.lookup.observe_one(first_tok);
+        self.history.extend_from_slice(prompt);
+        self.history.push(first_tok);
+        self.anchor_tok = Some(first_tok);
+        Ok(first_tok)
+    }
+
+    /// Runs one Metal decode/verify round and returns `>= 1` newly emitted tokens.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "dispatches Plain, DSpark, PromptLookup, and Hybrid speculative rounds with exact Metal rollback"
+    )]
+    pub fn step_round(&mut self, max_remaining: usize) -> Result<Vec<u32>> {
+        let anchor_tok = self
+            .anchor_tok
+            .ok_or_else(|| anyhow::anyhow!("step_round called before prefill"))?;
+        if max_remaining == 0 {
+            return Ok(Vec::new());
+        }
+        let start_pos = self.state.seq_len;
+        let vocab = self.engine.config().vocab_size;
+        let is_greedy = self.sampling.temperature <= 0.0;
+
+        if self.mode == Dsv41SpecMode::None || max_remaining == 1 {
+            let opts = self.capture_opts(false, false);
+            let fwd_mode = if is_greedy {
+                MetalForwardMode::GpuArgmaxLast
+            } else {
+                MetalForwardMode::GpuLogitsLast
+            };
+            let res = self.forward_target(&[anchor_tok], start_pos, &opts, fwd_mode, true)?;
+            let next_tok = if is_greedy {
+                res.argmax_tokens[0]
+            } else {
+                let logits = res.output.logits.as_ref().expect("logits");
+                sample_logits_host(logits, &self.sampling, &mut self.rng)
+            };
+            if self.mode.uses_dspark()
+                && let Some(ref mut dspark) = self.dspark
+            {
+                let row_bytes = self.engine.config().dspark_target_layer_ids.len()
+                    * self.engine.config().hidden_size
+                    * size_of::<u16>();
+                dspark.commit_accepted_metal(
+                    &self.engine,
+                    &self.state.scratch.dspark_taps,
+                    1,
+                    start_pos,
+                )?;
+                self.state.last_dspark_tap.as_bytes_mut()[..row_bytes]
+                    .copy_from_slice(&self.state.scratch.dspark_taps.as_bytes()[..row_bytes]);
+            }
+            self.lookup.observe_one(next_tok);
+            self.history.push(next_tok);
+            self.anchor_tok = Some(next_tok);
+            self.stats.rounds += 1;
+            self.stats.total_tokens += 1;
+            return Ok(vec![next_tok]);
+        }
+
+        let t_draft = Instant::now();
+        let tile8_cap = (max_remaining - 1).min(DEFAULT_TILE8_MAX_DRAFT);
+        let burst_cap = (max_remaining - 1).min(self.lookup_burst_max_draft);
+        let mut draft_tokens: Vec<u32> = Vec::new();
+        let mut draft_logits: Option<Vec<Vec<f32>>> = None;
+        let mut tree_branch = None;
+        let mut used_lookup = false;
+
+        match self.mode {
+            Dsv41SpecMode::None => unreachable!(),
+            Dsv41SpecMode::PromptLookup => {
+                let lk = self
+                    .lookup
+                    .draft_burst_with_meta(None, tile8_cap, burst_cap);
+                if !lk.is_empty() {
+                    draft_tokens = lk.tokens;
+                    used_lookup = true;
+                }
+            }
+            Dsv41SpecMode::DSpark
+            | Dsv41SpecMode::DSparkWithLookup
+            | Dsv41SpecMode::DSparkTree
+            | Dsv41SpecMode::DSparkTreeWithLookup => {
+                let with_lookup = self.mode.uses_lookup();
+                let initial_lk = if with_lookup {
+                    self.lookup
+                        .draft_burst_with_meta(None, tile8_cap, burst_cap)
+                } else {
+                    PromptLookupDraft::empty()
+                };
+                if with_lookup && should_use_lookup_direct(&initial_lk, tile8_cap) {
+                    draft_tokens = initial_lk.tokens;
+                    used_lookup = true;
+                } else {
+                    let base_bsz = self.engine.config().dspark_block_size;
+                    let tree_max_primary = if self.mode.uses_dspark_tree() {
+                        tile8_cap.min(DSPARK_ADAPTIVE_MAX_K)
+                    } else {
+                        tile8_cap
+                    };
+                    let req_k = self.dspark_next_k.min(tree_max_primary).max(1);
+                    let dspark = self
+                        .dspark
+                        .as_mut()
+                        .ok_or_else(|| anyhow::anyhow!("Metal DSpark drafter not initialized"))?;
+                    let mut d_out = dspark.draft_block_metal_with_len(
+                        &self.engine,
+                        anchor_tok,
+                        &self.state.last_dspark_tap,
+                        start_pos - 1,
+                        req_k,
+                        self.sampling.temperature,
+                        self.adaptive_conf_threshold,
+                        &mut self.rng,
+                    )?;
+                    self.dspark_next_k = apply_dspark_adaptive_tile8(
+                        &mut d_out,
+                        base_bsz,
+                        tree_max_primary,
+                        DSPARK_ADAPTIVE_STOP_PROB,
+                        DSPARK_ADAPTIVE_EXTEND_PROB,
+                    );
+                    let neural_logits_opt =
+                        (!d_out.logits.is_empty()).then_some(d_out.logits.as_slice());
+                    if with_lookup {
+                        let (toks, logits, lk_used) = resolve_hybrid_lookup_and_neural_with_burst(
+                            &self.lookup,
+                            &initial_lk,
+                            &d_out.tokens,
+                            neural_logits_opt,
+                            tile8_cap,
+                            burst_cap,
+                            is_greedy,
+                        );
+                        draft_tokens = toks;
+                        draft_logits = logits;
+                        used_lookup = lk_used;
+                    } else {
+                        let take = d_out.tokens.len().min(tree_max_primary);
+                        draft_tokens = d_out.tokens[..take].to_vec();
+                        if !d_out.logits.is_empty() {
+                            draft_logits = Some(d_out.logits[..take].to_vec());
+                        }
+                    }
+                    if self.mode.uses_dspark_tree()
+                        && !used_lookup
+                        && is_greedy
+                        && self.verify_policy == Dsv41VerifyPolicy::Exact
+                    {
+                        tree_branch = select_dspark_tree_branch(&d_out, draft_tokens.len());
+                    }
+                }
+            }
+            other => bail!("unsupported Metal speculative mode {other:?}"),
+        }
+        self.stats.draft_ms += t_draft.elapsed().as_secs_f64() * 1e3;
+
+        if draft_tokens.is_empty() {
+            let opts = self.capture_opts(false, false);
+            let fwd_mode = if is_greedy {
+                MetalForwardMode::GpuArgmaxLast
+            } else {
+                MetalForwardMode::GpuLogitsLast
+            };
+            let res = self.forward_target(&[anchor_tok], start_pos, &opts, fwd_mode, true)?;
+            let next_tok = if is_greedy {
+                res.argmax_tokens[0]
+            } else {
+                let logits = res.output.logits.as_ref().expect("logits");
+                sample_logits_host(logits, &self.sampling, &mut self.rng)
+            };
+            self.lookup.record_outcome(0, 0);
+            self.lookup.observe_one(next_tok);
+            self.history.push(next_tok);
+            self.anchor_tok = Some(next_tok);
+            self.stats.rounds += 1;
+            self.stats.total_tokens += 1;
+            return Ok(vec![next_tok]);
+        }
+
+        let mut verify_ids = Vec::with_capacity(draft_tokens.len() + 1);
+        verify_ids.push(anchor_tok);
+        verify_ids.extend_from_slice(&draft_tokens);
+        let opts = self.capture_opts(true, true);
+        let verify_mode = match self.verify_policy {
+            Dsv41VerifyPolicy::Relaxed { .. } => MetalForwardMode::GpuLogitsAll,
+            Dsv41VerifyPolicy::Exact => {
+                if is_greedy {
+                    MetalForwardMode::GpuArgmaxAll
+                } else {
+                    MetalForwardMode::GpuLogitsAll
+                }
+            }
+        };
+        let res = self.forward_target(&verify_ids, start_pos, &opts, verify_mode, true)?;
+
+        let mut outcome = match self.verify_policy {
+            Dsv41VerifyPolicy::Relaxed { alpha, min_prob } => {
+                let verify_logits = res.output.logits.as_ref().expect("full verify logits");
+                verify_relaxed_acceptance(
+                    verify_logits,
+                    vocab,
+                    &draft_tokens,
+                    alpha,
+                    min_prob,
+                    &self.sampling,
+                    &mut self.rng,
+                )
+            }
+            Dsv41VerifyPolicy::Exact => {
+                if is_greedy {
+                    verify_dflash2_greedy(&draft_tokens, &res.argmax_tokens)
+                } else {
+                    let verify_logits = res.output.logits.as_ref().expect("full verify logits");
+                    verify_full_vocab_coupled(
+                        verify_logits,
+                        vocab,
+                        &draft_tokens,
+                        draft_logits.as_deref(),
+                        &self.sampling,
+                        &mut self.rng,
+                    )
+                }
+            }
+        };
+
+        let committed_primary = outcome.committed_tokens;
+        let row_bytes = self.engine.config().dspark_target_layer_ids.len()
+            * self.engine.config().hidden_size
+            * size_of::<u16>();
+
+        self.state.rollback_to(start_pos + committed_primary)?;
+
+        let mut committed_alt = false;
+        if let Some(branch) = tree_branch {
+            self.stats.tree_branches += 1;
+            let hit = outcome.accepted_drafts == branch.slot
+                && outcome.emitted.get(branch.slot) == Some(&branch.alt_token)
+                && outcome.emitted.len() < max_remaining;
+            if hit {
+                if self.mode.uses_dspark()
+                    && let Some(ref mut dspark) = self.dspark
+                {
+                    dspark.commit_accepted_metal(
+                        &self.engine,
+                        &self.state.scratch.dspark_taps,
+                        committed_primary,
+                        start_pos,
+                    )?;
+                }
+                let alt_opts = self.capture_opts(false, false);
+                let alt_res = self.forward_target(
+                    &[branch.alt_token],
+                    start_pos + committed_primary,
+                    &alt_opts,
+                    MetalForwardMode::GpuArgmaxLast,
+                    true,
+                )?;
+                let bonus_alt = alt_res.argmax_tokens[0];
+                outcome.emitted.push(bonus_alt);
+                outcome.accepted_drafts += 1;
+                outcome.committed_tokens += 1;
+                committed_alt = true;
+                self.stats.tree_hits += 1;
+            }
+        }
+
+        if self.mode.uses_dspark()
+            && let Some(ref mut dspark) = self.dspark
+        {
+            if committed_alt {
+                self.state.last_dspark_tap.as_bytes_mut()[..row_bytes]
+                    .copy_from_slice(&self.state.scratch.dspark_taps.as_bytes()[..row_bytes]);
+                dspark.commit_accepted_metal(
+                    &self.engine,
+                    &self.state.last_dspark_tap,
+                    1,
+                    start_pos + committed_primary,
+                )?;
+            } else {
+                dspark.commit_accepted_metal(
+                    &self.engine,
+                    &self.state.scratch.dspark_taps,
+                    committed_primary,
+                    start_pos,
+                )?;
+                let last_off = (committed_primary - 1) * row_bytes;
+                self.state.last_dspark_tap.as_bytes_mut()[..row_bytes].copy_from_slice(
+                    &self.state.scratch.dspark_taps.as_bytes()[last_off..last_off + row_bytes],
+                );
+            }
+        }
+
+        if used_lookup {
+            self.lookup
+                .record_outcome(outcome.proposed_drafts, outcome.accepted_drafts);
+            self.stats.lookup_rounds += 1;
+            self.stats.lookup_drafted += outcome.proposed_drafts;
+            self.stats.lookup_accepted += outcome.accepted_drafts;
+            if outcome.proposed_drafts > tile8_cap {
+                self.stats.lookup_bursts += 1;
+            }
+        } else {
+            self.lookup.record_outcome(0, 0);
+        }
+        self.lookup.observe_slice(&outcome.emitted);
+        self.history.extend_from_slice(&outcome.emitted);
+
+        self.anchor_tok = outcome.emitted.last().copied();
+        self.stats.rounds += 1;
+        self.stats.drafted += outcome.proposed_drafts;
+        self.stats.accepted += outcome.accepted_drafts;
+        self.stats.total_tokens += outcome.emitted.len();
+        Ok(outcome.emitted)
+    }
+
+    /// Generates `max_new_tokens` tokens on Apple Silicon Metal following `prompt`.
+    pub fn generate(&mut self, prompt: &[u32], max_new_tokens: usize) -> Result<Vec<u32>> {
+        if max_new_tokens == 0 {
+            return Ok(Vec::new());
+        }
+        let first = self.prefill(prompt)?;
+        let mut out = Vec::with_capacity(max_new_tokens);
+        out.push(first);
+        while out.len() < max_new_tokens {
+            let rem = max_new_tokens - out.len();
+            let chunk = self.step_round(rem)?;
+            out.extend_from_slice(&chunk);
+        }
+        out.truncate(max_new_tokens);
+        Ok(out)
+    }
+}

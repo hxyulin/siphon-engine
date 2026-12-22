@@ -21,9 +21,25 @@ use half::f16;
 use crate::absvq::fwht_256_inplace;
 use crate::t16::{T16_INV_RMS_F32, T16_STATE_BITS, t16_chunk_bytes, t16_decode_i8};
 
-/// Spin window before background workers park on the condvar (~200 us keeps steady-state
-/// multi-layer decode at `< 2 us` wakeup latency while idling at 0% CPU).
-const WORKER_SPIN_DURATION: Duration = Duration::from_micros(200);
+/// Default spin window before background workers park on the condvar (3 ms keeps workers hot
+/// across 260-534 us GPU attention/router gaps between layers while idling at 0% CPU between
+/// requests). Overridable via `SIPHON_T16_SPIN_US`.
+const DEFAULT_WORKER_SPIN_US: u64 = 3_000;
+
+/// Maximum total 256-element chunks for `PhaseJob::QuantizeChunks` to run inline on the calling
+/// thread instead of paying a full-pool cross-CCD barrier wakeup + scale-line false sharing.
+const INLINE_QUANTIZE_MAX_CHUNKS: usize = 32;
+
+fn default_worker_spin_duration() -> Duration {
+    static SPIN: OnceLock<Duration> = OnceLock::new();
+    *SPIN.get_or_init(|| {
+        let us = std::env::var("SIPHON_T16_SPIN_US")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(DEFAULT_WORKER_SPIN_US);
+        Duration::from_micros(us)
+    })
+}
 
 /// Per-256-chunk FWHT-rotated and symmetrically `i8`-quantized input vector for `T16` CPU SIMD.
 #[derive(Debug, Clone, Default)]
@@ -758,7 +774,11 @@ unsafe fn dot_t16_row_avx512_k<const K: usize>(
 
         for (ch, &x_sc) in qx.x_scales.iter().enumerate().take(n_chunks) {
             if ch + 2 < n_chunks {
-                _mm_prefetch::<_MM_HINT_T0>(c_base.add((ch + 2) * ch_b).cast());
+                let pf = (ch + 2) * ch_b;
+                _mm_prefetch::<_MM_HINT_T0>(c_base.add(pf).cast());
+                if K >= 5 {
+                    _mm_prefetch::<_MM_HINT_T0>(c_base.add(pf + 64).cast());
+                }
             }
             let (v0, v1) = load_chunk_avx512::<K>(c_base.add(ch * ch_b), ch + 1 == n_chunks);
             let mut acc = _mm512_setzero_si512();
@@ -851,6 +871,12 @@ unsafe fn dot_t16_4rows_avx512_k<const K: usize>(
                 _mm_prefetch::<_MM_HINT_T0>(r1.add(pf).cast());
                 _mm_prefetch::<_MM_HINT_T0>(r2.add(pf).cast());
                 _mm_prefetch::<_MM_HINT_T0>(r3.add(pf).cast());
+                if K >= 5 {
+                    _mm_prefetch::<_MM_HINT_T0>(r0.add(pf + 64).cast());
+                    _mm_prefetch::<_MM_HINT_T0>(r1.add(pf + 64).cast());
+                    _mm_prefetch::<_MM_HINT_T0>(r2.add(pf + 64).cast());
+                    _mm_prefetch::<_MM_HINT_T0>(r3.add(pf + 64).cast());
+                }
             }
             let (c0a, c0b) = load_chunk_avx512::<K>(r0.add(off), is_last);
             let (c1a, c1b) = load_chunk_avx512::<K>(r1.add(off), is_last);
@@ -1011,7 +1037,11 @@ unsafe fn dot_t16_row_multi_avx512_km<const K: usize, const M: usize>(
 
         for ch in 0..n_chunks {
             if ch + 2 < n_chunks {
-                _mm_prefetch::<_MM_HINT_T0>(c_base.add((ch + 2) * ch_b).cast());
+                let pf = (ch + 2) * ch_b;
+                _mm_prefetch::<_MM_HINT_T0>(c_base.add(pf).cast());
+                if K >= 5 {
+                    _mm_prefetch::<_MM_HINT_T0>(c_base.add(pf + 64).cast());
+                }
             }
             let (v0, v1) = load_chunk_avx512::<K>(c_base.add(ch * ch_b), ch + 1 == n_chunks);
             let mut accs = [_mm512_setzero_si512(); M];
@@ -2166,6 +2196,7 @@ unsafe impl Sync for PhaseJob {}
 /// Shared coordination state between coordinator (worker 0) and background workers (`1..N`).
 struct PoolShared {
     num_threads: usize,
+    spin_duration: Duration,
     job_gen: AtomicU64,
     done_count: AtomicUsize,
     shutdown: AtomicBool,
@@ -2187,11 +2218,43 @@ struct PoolScratch {
     qxs: Vec<T16QuantInput>,
     hiddens: Vec<f32>,
     qhs: Vec<T16QuantInput>,
+    single_views: Vec<(T16HostExpertView<'static>, f32)>,
     grouped_experts: Vec<GroupedExpert>,
     group_entries: Vec<GroupTokenEntry>,
     staging_entries: Vec<(usize, GroupTokenEntry)>,
     group_cursors: Vec<usize>,
     active_tok_indices: Vec<usize>,
+}
+
+/// Software L1 prefetch for the leading cache lines of an upcoming `T16` code row (`x86_64`).
+#[inline]
+fn prefetch_t16_row_head(codes: &[u8], row_off: usize, row_c: usize) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+        if row_off < codes.len() {
+            // SAFETY: `_mm_prefetch` is a non-faulting hint; `row_off < codes.len()`.
+            unsafe {
+                let p = codes.as_ptr().add(row_off);
+                _mm_prefetch::<_MM_HINT_T0>(p.cast());
+                if row_c > 64 && row_off + 64 < codes.len() {
+                    _mm_prefetch::<_MM_HINT_T0>(p.add(64).cast());
+                }
+            }
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (codes, row_off, row_c);
+    }
+}
+
+/// Software L1 prefetch for the leading cache lines of 4 contiguous `T16` code rows (`x86_64`).
+#[inline]
+fn prefetch_t16_4rows_head(codes: &[u8], r_start: usize, row_c: usize) {
+    for i in 0..4 {
+        prefetch_t16_row_head(codes, (r_start + i) * row_c, row_c);
+    }
 }
 
 /// Ensures `done_count` is still incremented if a worker unwinds unexpectedly.
@@ -2229,6 +2292,7 @@ fn run_phase1_block16(
 ) {
     for sub in (0..16).step_by(4) {
         let r = r0 + sub;
+        prefetch_t16_4rows_head(exp.w3_codes, r, w3_row_c);
         let g = dot_t16_4rows_i8(
             &exp.w1_codes[r * w1_row_c..(r + 4) * w1_row_c],
             &exp.w1_scales_le[r * w1_row_s..(r + 4) * w1_row_s],
@@ -2238,6 +2302,9 @@ fn run_phase1_block16(
             exp.group_shift,
             qx,
         );
+        if sub + 4 < 16 {
+            prefetch_t16_4rows_head(exp.w1_codes, r + 4, w1_row_c);
+        }
         let u = dot_t16_4rows_i8(
             &exp.w3_codes[r * w3_row_c..(r + 4) * w3_row_c],
             &exp.w3_scales_le[r * w3_row_s..(r + 4) * w3_row_s],
@@ -2268,6 +2335,9 @@ fn run_phase2_range(
     let w2_row_s = (inter >> exp.group_shift) * 2;
     let mut r = r_start;
     while r < r_end {
+        if r + 4 < r_end {
+            prefetch_t16_4rows_head(exp.w2_codes, r + 4, w2_row_c);
+        }
         let y = dot_t16_4rows_i8(
             &exp.w2_codes[r * w2_row_c..(r + 4) * w2_row_c],
             &exp.w2_scales_le[r * w2_row_s..(r + 4) * w2_row_s],
@@ -2415,19 +2485,14 @@ fn execute_phase_job(job: PhaseJob, tid: usize, num_threads: usize) {
             swiglu_limit,
         } => {
             let blocks_per_exp = inter / 16;
-            let (b0, b1) = shard_range(n_groups * blocks_per_exp, tid, num_threads);
-            if b0 == b1 {
-                return;
-            }
             // SAFETY: coordinator keeps `grouped_experts`, `group_entries`, `qxs`, and `hiddens`
             // live until all workers join.
             let groups = unsafe { std::slice::from_raw_parts(groups_ptr, n_groups) };
-            let mut blk = b0;
-            while blk < b1 {
-                let g_idx = blk / blocks_per_exp;
-                let blk_in_exp = blk % blocks_per_exp;
-                let end_in_exp = (b1 - g_idx * blocks_per_exp).min(blocks_per_exp);
-                let grp = groups[g_idx];
+
+            let run_group_blocks = |grp: GroupedExpert, blk_in_exp: usize, end_in_exp: usize| {
+                if blk_in_exp >= end_in_exp {
+                    return;
+                }
                 let exp = &grp.view;
                 let w1_row_c = (d / 256) * t16_chunk_bytes(exp.w1_k);
                 let w1_row_s = (d >> exp.group_shift) * 2;
@@ -2474,6 +2539,10 @@ fn execute_phase_job(job: PhaseJob, tid: usize, num_threads: usize) {
                     let mut g_vals = [0.0_f32; 5];
                     let mut u_vals = [0.0_f32; 5];
                     for r in r_start..r_end {
+                        if r + 1 < r_end {
+                            prefetch_t16_row_head(exp.w1_codes, (r + 1) * w1_row_c, w1_row_c);
+                            prefetch_t16_row_head(exp.w3_codes, (r + 1) * w3_row_c, w3_row_c);
+                        }
                         let w1_codes_row = &exp.w1_codes[r * w1_row_c..(r + 1) * w1_row_c];
                         let w1_scales_row = &exp.w1_scales_le[r * w1_row_s..(r + 1) * w1_row_s];
                         let w3_codes_row = &exp.w3_codes[r * w3_row_c..(r + 1) * w3_row_c];
@@ -2515,7 +2584,26 @@ fn execute_phase_job(job: PhaseJob, tid: usize, num_threads: usize) {
                         }
                     }
                 }
-                blk += end_in_exp - blk_in_exp;
+            };
+
+            if blocks_per_exp >= num_threads {
+                // Shard EVERY expert group across all threads with rotating remainder offset so
+                // heavy multi-token (`m > 1`) experts never pile onto a subset of workers.
+                for (g_idx, &grp) in groups.iter().enumerate() {
+                    let eff_tid = (tid + g_idx) % num_threads;
+                    let (b0, b1) = shard_range(blocks_per_exp, eff_tid, num_threads);
+                    run_group_blocks(grp, b0, b1);
+                }
+            } else {
+                let (b0, b1) = shard_range(n_groups * blocks_per_exp, tid, num_threads);
+                let mut blk = b0;
+                while blk < b1 {
+                    let g_idx = blk / blocks_per_exp;
+                    let blk_in_exp = blk % blocks_per_exp;
+                    let end_in_exp = (b1 - g_idx * blocks_per_exp).min(blocks_per_exp);
+                    run_group_blocks(groups[g_idx], blk_in_exp, end_in_exp);
+                    blk += end_in_exp - blk_in_exp;
+                }
             }
         }
         PhaseJob::Phase2Grouped {
@@ -2569,6 +2657,9 @@ fn execute_phase_job(job: PhaseJob, tid: usize, num_threads: usize) {
                     let entries =
                         unsafe { std::slice::from_raw_parts(entries_ptr.add(grp.entry_start), m) };
                     for r in r_start..r_end {
+                        if r + 1 < r_end {
+                            prefetch_t16_row_head(exp.w2_codes, (r + 1) * w2_row_c, w2_row_c);
+                        }
                         let w2_codes_row = &exp.w2_codes[r * w2_row_c..(r + 1) * w2_row_c];
                         let w2_scales_row = &exp.w2_scales_le[r * w2_row_s..(r + 1) * w2_row_s];
                         let mut sub = 0usize;
@@ -2618,15 +2709,19 @@ fn worker_loop(shared: &PoolShared, tid: usize) {
             let spin_start = Instant::now();
             let mut spins = 0_u32;
             loop {
-                for _ in 0..32 {
-                    std::hint::spin_loop();
+                if !shared.spin_duration.is_zero() {
+                    for _ in 0..32 {
+                        std::hint::spin_loop();
+                    }
+                    cur_gen = shared.job_gen.load(Ordering::Acquire);
+                    if cur_gen != seen_gen || shared.shutdown.load(Ordering::Acquire) {
+                        break;
+                    }
+                    spins = spins.wrapping_add(1);
                 }
-                cur_gen = shared.job_gen.load(Ordering::Acquire);
-                if cur_gen != seen_gen || shared.shutdown.load(Ordering::Acquire) {
-                    break;
-                }
-                spins = spins.wrapping_add(1);
-                if spins.is_multiple_of(64) && spin_start.elapsed() >= WORKER_SPIN_DURATION {
+                if shared.spin_duration.is_zero()
+                    || (spins.is_multiple_of(64) && spin_start.elapsed() >= shared.spin_duration)
+                {
                     let mut guard = shared
                         .park_mu
                         .lock()
@@ -2686,6 +2781,60 @@ fn validate_expert_view(exp: &T16HostExpertView<'_>, d: usize, inter: usize) {
     );
 }
 
+/// Inserts one validated `(exp, active_tok, tok, weight)` into `scratch`'s deduplicated expert
+/// groups (`grouped_experts` + `staging_entries`).
+///
+/// # Safety
+/// Caller MUST clear `scratch.grouped_experts` before the lifetime `'a` of `exp` ends and after
+/// all worker threads have joined.
+unsafe fn push_grouped_expert(
+    scratch: &mut PoolScratch,
+    exp: T16HostExpertView<'_>,
+    active_tok: usize,
+    tok: usize,
+    weight: f32,
+    d: usize,
+    inter: usize,
+) {
+    validate_expert_view(&exp, d, inter);
+    let w1_key = exp.w1_codes.as_ptr() as usize;
+    let w2_key = exp.w2_codes.as_ptr() as usize;
+    let w3_key = exp.w3_codes.as_ptr() as usize;
+    let group_id = if let Some(pos) = scratch.grouped_experts.iter().position(|g| {
+        g.w1_ptr_key == w1_key
+            && g.w2_ptr_key == w2_key
+            && g.w3_ptr_key == w3_key
+            && g.view.w1_k == exp.w1_k
+            && g.view.w3_k == exp.w3_k
+            && g.view.w2_k == exp.w2_k
+            && g.view.group_shift == exp.group_shift
+    }) {
+        scratch.grouped_experts[pos].entry_len += 1;
+        pos
+    } else {
+        let id = scratch.grouped_experts.len();
+        // SAFETY: caller guarantees `grouped_experts` is cleared before `'a` ends.
+        let view_static: T16HostExpertView<'static> = unsafe { std::mem::transmute(exp) };
+        scratch.grouped_experts.push(GroupedExpert {
+            w1_ptr_key: w1_key,
+            w2_ptr_key: w2_key,
+            w3_ptr_key: w3_key,
+            view: view_static,
+            entry_start: 0,
+            entry_len: 1,
+        });
+        id
+    };
+    scratch.staging_entries.push((
+        group_id,
+        GroupTokenEntry {
+            active_tok,
+            tok_idx: tok,
+            weight,
+        },
+    ));
+}
+
 /// Pre-sizes a `T16QuantInput` buffer for `n_chunks` chunks (zero allocation once capacity suffices).
 #[inline]
 fn prepare_quant_buf(q: &mut T16QuantInput, n_chunks: usize) {
@@ -2733,6 +2882,12 @@ impl T16CpuPool {
     /// `num_threads - 1` persistent spin-then-park background workers).
     #[must_use]
     pub fn new(num_threads: usize) -> Self {
+        Self::with_spin_duration(num_threads, default_worker_spin_duration())
+    }
+
+    /// Creates a pool with `num_threads` workers and an explicit spin-before-park window.
+    #[must_use]
+    pub fn with_spin_duration(num_threads: usize, spin_duration: Duration) -> Self {
         let num_threads = num_threads.max(1);
         if num_threads == 1 {
             return Self {
@@ -2744,6 +2899,7 @@ impl T16CpuPool {
         }
         let shared = Arc::new(PoolShared {
             num_threads,
+            spin_duration,
             job_gen: AtomicU64::new(0),
             done_count: AtomicUsize::new(0),
             shutdown: AtomicBool::new(false),
@@ -2778,6 +2934,14 @@ impl T16CpuPool {
     /// Runs `job` synchronously across all `self.num_threads` workers (calling thread = worker 0).
     /// Must only be called while holding `self.scratch`.
     fn dispatch_phase(&self, job: PhaseJob) {
+        if let PhaseJob::QuantizeChunks {
+            n_vecs, n_chunks, ..
+        } = job
+            && n_vecs * n_chunks <= INLINE_QUANTIZE_MAX_CHUNKS.max(self.num_threads)
+        {
+            execute_phase_job(job, 0, 1);
+            return;
+        }
         let Some(shared) = &self.shared else {
             execute_phase_job(job, 0, 1);
             return;
@@ -2800,6 +2964,173 @@ impl T16CpuPool {
         while shared.done_count.load(Ordering::Acquire) < expected {
             std::hint::spin_loop();
         }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal single-token executor sharing PoolScratch across slice and indexed APIs"
+    )]
+    fn run_single_locked(
+        &self,
+        scratch: &mut PoolScratch,
+        x: &[f32],
+        experts_ptr: *const (T16HostExpertView<'static>, f32),
+        num_experts: usize,
+        d: usize,
+        inter: usize,
+        swiglu_limit: f32,
+        out_accum: &mut [f32],
+    ) {
+        let inter_chunks = inter / 256;
+
+        if scratch.qxs.is_empty() {
+            scratch.qxs.push(T16QuantInput::default());
+        }
+        quantize_t16_input_into(&x[..d], &mut scratch.qxs[0]);
+
+        scratch.hiddens.resize(num_experts * inter, 0.0);
+        if scratch.qhs.len() < num_experts {
+            scratch.qhs.resize_with(num_experts, T16QuantInput::default);
+        }
+        for qh in &mut scratch.qhs[..num_experts] {
+            prepare_quant_buf(qh, inter_chunks);
+        }
+
+        let qx_ptr: *const T16QuantInput = &raw const scratch.qxs[0];
+
+        // Phase 1: parallel W1 + W3 + clipped SwiGLU across all `(expert, 16-row block)`.
+        self.dispatch_phase(PhaseJob::Phase1Single {
+            experts_ptr,
+            num_experts,
+            qx_ptr,
+            hiddens_ptr: scratch.hiddens.as_mut_ptr(),
+            d,
+            inter,
+            swiglu_limit,
+        });
+
+        // Phase 1.5: quantize `hidden` vectors into `qhs` (`dispatch_phase` runs small chunk
+        // counts inline on the calling thread without waking workers).
+        self.dispatch_phase(PhaseJob::QuantizeChunks {
+            src_ptr: scratch.hiddens.as_ptr(),
+            src_stride: inter,
+            src_indices_ptr: std::ptr::null(),
+            dst_ptr: scratch.qhs.as_mut_ptr(),
+            n_vecs: num_experts,
+            n_chunks: inter_chunks,
+        });
+
+        // Phase 2: parallel W2 + weighted accumulate across disjoint `d` 16-row blocks.
+        self.dispatch_phase(PhaseJob::Phase2Single {
+            experts_ptr,
+            num_experts,
+            qhs_ptr: scratch.qhs.as_ptr(),
+            out_accum_ptr: out_accum.as_mut_ptr(),
+            d,
+            inter,
+        });
+    }
+
+    fn run_grouped_locked(
+        &self,
+        scratch: &mut PoolScratch,
+        xs: &[f32],
+        d: usize,
+        inter: usize,
+        swiglu_limit: f32,
+        outs_accum: &mut [f32],
+    ) {
+        // Prefix-sum each group's contiguous slot range and scatter entries (O(N), zero allocs).
+        let n_groups = scratch.grouped_experts.len();
+        let n_entries = scratch.staging_entries.len();
+        let mut cursor = 0usize;
+        scratch.group_entries.resize(
+            n_entries,
+            GroupTokenEntry {
+                active_tok: 0,
+                tok_idx: 0,
+                weight: 0.0,
+            },
+        );
+        let PoolScratch {
+            grouped_experts,
+            staging_entries,
+            group_cursors,
+            group_entries,
+            ..
+        } = &mut *scratch;
+        group_cursors.reserve(n_groups);
+        for grp in grouped_experts.iter_mut() {
+            grp.entry_start = cursor;
+            group_cursors.push(cursor);
+            cursor += grp.entry_len;
+        }
+        for &(gid, entry) in staging_entries.iter() {
+            let dst = group_cursors[gid];
+            group_entries[dst] = entry;
+            group_cursors[gid] = dst + 1;
+        }
+
+        let n_active = scratch.active_tok_indices.len();
+        let d_chunks = d / 256;
+        let inter_chunks = inter / 256;
+
+        if scratch.qxs.len() < n_active {
+            scratch.qxs.resize_with(n_active, T16QuantInput::default);
+        }
+        for qx in &mut scratch.qxs[..n_active] {
+            prepare_quant_buf(qx, d_chunks);
+        }
+        scratch.hiddens.resize(n_entries * inter, 0.0);
+        if scratch.qhs.len() < n_entries {
+            scratch.qhs.resize_with(n_entries, T16QuantInput::default);
+        }
+        for qh in &mut scratch.qhs[..n_entries] {
+            prepare_quant_buf(qh, inter_chunks);
+        }
+
+        // Phase 0: quantize all active tokens' inputs ONCE (inline when total chunks <= 32).
+        self.dispatch_phase(PhaseJob::QuantizeChunks {
+            src_ptr: xs.as_ptr(),
+            src_stride: d,
+            src_indices_ptr: scratch.active_tok_indices.as_ptr(),
+            dst_ptr: scratch.qxs.as_mut_ptr(),
+            n_vecs: n_active,
+            n_chunks: d_chunks,
+        });
+
+        // Phase 1: deduplicated W1/W3 + clipped SwiGLU across all unique experts in 1 barrier.
+        self.dispatch_phase(PhaseJob::Phase1Grouped {
+            groups_ptr: scratch.grouped_experts.as_ptr(),
+            n_groups,
+            entries_ptr: scratch.group_entries.as_ptr(),
+            qxs_ptr: scratch.qxs.as_ptr(),
+            hiddens_ptr: scratch.hiddens.as_mut_ptr(),
+            d,
+            inter,
+            swiglu_limit,
+        });
+
+        // Phase 1.5: quantize all `hiddens` (inline when total chunks <= 32).
+        self.dispatch_phase(PhaseJob::QuantizeChunks {
+            src_ptr: scratch.hiddens.as_ptr(),
+            src_stride: inter,
+            src_indices_ptr: std::ptr::null(),
+            dst_ptr: scratch.qhs.as_mut_ptr(),
+            n_vecs: n_entries,
+            n_chunks: inter_chunks,
+        });
+
+        // Phase 2: deduplicated W2 + weighted accumulate across disjoint `d` blocks in 1 barrier.
+        self.dispatch_phase(PhaseJob::Phase2Grouped {
+            groups_ptr: scratch.grouped_experts.as_ptr(),
+            n_groups,
+            entries_ptr: scratch.group_entries.as_ptr(),
+            qhs_ptr: scratch.qhs.as_ptr(),
+            outs_accum_ptr: outs_accum.as_mut_ptr(),
+            d,
+            inter,
+        });
     }
 
     /// Executes `W1/W3 -> clipped SwiGLU -> W2` for each `(expert, route_weight)` in `experts` on
@@ -2838,71 +3169,22 @@ impl T16CpuPool {
             .scratch
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let num_experts = experts.len();
-        let inter_chunks = inter / 256;
-
-        if scratch.qxs.is_empty() {
-            scratch.qxs.push(T16QuantInput::default());
-        }
-        quantize_t16_input_into(&x[..d], &mut scratch.qxs[0]);
-
-        scratch.hiddens.resize(num_experts * inter, 0.0);
-        if scratch.qhs.len() < num_experts {
-            scratch.qhs.resize_with(num_experts, T16QuantInput::default);
-        }
-        for qh in &mut scratch.qhs[..num_experts] {
-            prepare_quant_buf(qh, inter_chunks);
-        }
-
         let experts_ptr: *const (T16HostExpertView<'static>, f32) = experts.as_ptr().cast();
-        let qx_ptr: *const T16QuantInput = &raw const scratch.qxs[0];
-
-        // Phase 1: parallel W1 + W3 + clipped SwiGLU across all `(expert, 16-row block)`.
-        self.dispatch_phase(PhaseJob::Phase1Single {
+        self.run_single_locked(
+            &mut scratch,
+            x,
             experts_ptr,
-            num_experts,
-            qx_ptr,
-            hiddens_ptr: scratch.hiddens.as_mut_ptr(),
+            experts.len(),
             d,
             inter,
             swiglu_limit,
-        });
-
-        // Phase 1.5: quantize `hidden` vectors into `qhs`.
-        if num_experts == 1 || self.num_threads == 1 {
-            let PoolScratch { hiddens, qhs, .. } = &mut *scratch;
-            for (e, qh) in qhs[..num_experts].iter_mut().enumerate() {
-                quantize_t16_input_into(&hiddens[e * inter..(e + 1) * inter], qh);
-            }
-        } else {
-            self.dispatch_phase(PhaseJob::QuantizeChunks {
-                src_ptr: scratch.hiddens.as_ptr(),
-                src_stride: inter,
-                src_indices_ptr: std::ptr::null(),
-                dst_ptr: scratch.qhs.as_mut_ptr(),
-                n_vecs: num_experts,
-                n_chunks: inter_chunks,
-            });
-        }
-
-        // Phase 2: parallel W2 + weighted accumulate across disjoint `d` 16-row blocks.
-        self.dispatch_phase(PhaseJob::Phase2Single {
-            experts_ptr,
-            num_experts,
-            qhs_ptr: scratch.qhs.as_ptr(),
-            out_accum_ptr: out_accum.as_mut_ptr(),
-            d,
-            inter,
-        });
+            out_accum,
+        );
     }
 
     /// Batched multi-token (`seq_len >= 1`) variant: `xs` is `[seq_len, d]`, `token_experts[tok]`
     /// lists `(expert, weight)` pairs to run on CPU for token `tok`, accumulated into
     /// `outs_accum[tok * d..(tok + 1) * d]`.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "batched multi-token coordinator dispatching 4 parallel phases with upfront validation"
-    )]
     pub fn run_experts_batch_swiglu_accumulate(
         &self,
         xs: &[f32],
@@ -2975,142 +3257,123 @@ impl T16CpuPool {
             let active_tok = scratch.active_tok_indices.len();
             scratch.active_tok_indices.push(tok);
             for &(exp, weight) in exps {
-                validate_expert_view(&exp, d, inter);
-                let w1_key = exp.w1_codes.as_ptr() as usize;
-                let w2_key = exp.w2_codes.as_ptr() as usize;
-                let w3_key = exp.w3_codes.as_ptr() as usize;
-                let group_id = if let Some(pos) = scratch.grouped_experts.iter().position(|g| {
-                    g.w1_ptr_key == w1_key
-                        && g.w2_ptr_key == w2_key
-                        && g.w3_ptr_key == w3_key
-                        && g.view.w1_k == exp.w1_k
-                        && g.view.w3_k == exp.w3_k
-                        && g.view.w2_k == exp.w2_k
-                        && g.view.group_shift == exp.group_shift
-                }) {
-                    scratch.grouped_experts[pos].entry_len += 1;
-                    pos
-                } else {
-                    let id = scratch.grouped_experts.len();
-                    // SAFETY: `'a -> 'static` lifetime erasure is strictly scoped to this call;
-                    // `grouped_experts` is cleared before returning and all workers join before
-                    // return.
-                    let view_static: T16HostExpertView<'static> =
-                        unsafe { std::mem::transmute(exp) };
-                    scratch.grouped_experts.push(GroupedExpert {
-                        w1_ptr_key: w1_key,
-                        w2_ptr_key: w2_key,
-                        w3_ptr_key: w3_key,
-                        view: view_static,
-                        entry_start: 0,
-                        entry_len: 1,
-                    });
-                    id
-                };
-                scratch.staging_entries.push((
-                    group_id,
-                    GroupTokenEntry {
-                        active_tok,
-                        tok_idx: tok,
-                        weight,
-                    },
-                ));
+                // SAFETY: `grouped_experts` is cleared before returning and all workers join first.
+                unsafe {
+                    push_grouped_expert(&mut scratch, exp, active_tok, tok, weight, d, inter);
+                }
             }
         }
 
-        // Prefix-sum each group's contiguous slot range and scatter entries (O(N), zero allocs).
-        let n_groups = scratch.grouped_experts.len();
-        let n_entries = scratch.staging_entries.len();
-        let mut cursor = 0usize;
-        scratch.group_entries.resize(
-            n_entries,
-            GroupTokenEntry {
-                active_tok: 0,
-                tok_idx: 0,
-                weight: 0.0,
-            },
-        );
-        let PoolScratch {
-            grouped_experts,
-            staging_entries,
-            group_cursors,
-            group_entries,
-            ..
-        } = &mut *scratch;
-        group_cursors.reserve(n_groups);
-        for grp in grouped_experts.iter_mut() {
-            grp.entry_start = cursor;
-            group_cursors.push(cursor);
-            cursor += grp.entry_len;
-        }
-        for &(gid, entry) in staging_entries.iter() {
-            let dst = group_cursors[gid];
-            group_entries[dst] = entry;
-            group_cursors[gid] = dst + 1;
-        }
-
-        let n_active = scratch.active_tok_indices.len();
-        let d_chunks = d / 256;
-        let inter_chunks = inter / 256;
-
-        if scratch.qxs.len() < n_active {
-            scratch.qxs.resize_with(n_active, T16QuantInput::default);
-        }
-        for qx in &mut scratch.qxs[..n_active] {
-            prepare_quant_buf(qx, d_chunks);
-        }
-        scratch.hiddens.resize(n_entries * inter, 0.0);
-        if scratch.qhs.len() < n_entries {
-            scratch.qhs.resize_with(n_entries, T16QuantInput::default);
-        }
-        for qh in &mut scratch.qhs[..n_entries] {
-            prepare_quant_buf(qh, inter_chunks);
-        }
-
-        // Phase 0: quantize all active tokens' inputs ONCE in parallel.
-        self.dispatch_phase(PhaseJob::QuantizeChunks {
-            src_ptr: xs.as_ptr(),
-            src_stride: d,
-            src_indices_ptr: scratch.active_tok_indices.as_ptr(),
-            dst_ptr: scratch.qxs.as_mut_ptr(),
-            n_vecs: n_active,
-            n_chunks: d_chunks,
-        });
-
-        // Phase 1: deduplicated W1/W3 + clipped SwiGLU across all unique experts in 1 barrier.
-        self.dispatch_phase(PhaseJob::Phase1Grouped {
-            groups_ptr: scratch.grouped_experts.as_ptr(),
-            n_groups,
-            entries_ptr: scratch.group_entries.as_ptr(),
-            qxs_ptr: scratch.qxs.as_ptr(),
-            hiddens_ptr: scratch.hiddens.as_mut_ptr(),
-            d,
-            inter,
-            swiglu_limit,
-        });
-
-        // Phase 1.5: quantize all `hiddens` in parallel.
-        self.dispatch_phase(PhaseJob::QuantizeChunks {
-            src_ptr: scratch.hiddens.as_ptr(),
-            src_stride: inter,
-            src_indices_ptr: std::ptr::null(),
-            dst_ptr: scratch.qhs.as_mut_ptr(),
-            n_vecs: n_entries,
-            n_chunks: inter_chunks,
-        });
-
-        // Phase 2: deduplicated W2 + weighted accumulate across disjoint `d` blocks in 1 barrier.
-        self.dispatch_phase(PhaseJob::Phase2Grouped {
-            groups_ptr: scratch.grouped_experts.as_ptr(),
-            n_groups,
-            entries_ptr: scratch.group_entries.as_ptr(),
-            qhs_ptr: scratch.qhs.as_ptr(),
-            outs_accum_ptr: outs_accum.as_mut_ptr(),
-            d,
-            inter,
-        });
-
+        self.run_grouped_locked(&mut scratch, xs, d, inter, swiglu_limit, outs_accum);
         // Clear lifetime-erased views before returning.
+        scratch.grouped_experts.clear();
+    }
+
+    /// Zero-allocation batched multi-token variant where `token_expert_ids[tok]` lists
+    /// `(expert_id, weight)` pairs resolved through `view_fn` directly into reusable
+    /// `PoolScratch` buffers (eliminating per-layer `Vec<Vec<...>>` heap allocations).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "zero-alloc indexed batch MoE entry point matching run_experts_batch_swiglu_accumulate"
+    )]
+    pub fn run_experts_indexed_batch_swiglu_accumulate<'a, F>(
+        &self,
+        xs: &[f32],
+        token_expert_ids: &[Vec<(usize, f32)>],
+        view_fn: F,
+        d: usize,
+        inter: usize,
+        swiglu_limit: f32,
+        outs_accum: &mut [f32],
+    ) where
+        F: Fn(usize) -> T16HostExpertView<'a>,
+    {
+        let mut active_count = 0usize;
+        let mut single_tok = 0usize;
+        for (tok, exps) in token_expert_ids.iter().enumerate() {
+            if !exps.is_empty() {
+                active_count += 1;
+                single_tok = tok;
+            }
+        }
+        if active_count == 0 {
+            return;
+        }
+
+        assert!(
+            d > 0 && d.is_multiple_of(256),
+            "d ({d}) must be a positive multiple of 256"
+        );
+        assert!(
+            inter > 0 && inter.is_multiple_of(256),
+            "inter ({inter}) must be a positive multiple of 256"
+        );
+        assert!(
+            xs.len() >= token_expert_ids.len() * d,
+            "xs length ({}) < seq_len * d ({})",
+            xs.len(),
+            token_expert_ids.len() * d
+        );
+        assert!(
+            outs_accum.len() >= token_expert_ids.len() * d,
+            "outs_accum length ({}) < seq_len * d ({})",
+            outs_accum.len(),
+            token_expert_ids.len() * d
+        );
+
+        let mut scratch = self
+            .scratch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        if active_count == 1 {
+            scratch.single_views.clear();
+            for &(exp_id, weight) in &token_expert_ids[single_tok] {
+                let exp = view_fn(exp_id);
+                validate_expert_view(&exp, d, inter);
+                // SAFETY: `'a -> 'static` lifetime erasure is strictly scoped to this call;
+                // `single_views` is cleared before returning and all workers join before return.
+                let view_static: T16HostExpertView<'static> = unsafe { std::mem::transmute(exp) };
+                scratch.single_views.push((view_static, weight));
+            }
+            let experts_ptr = scratch.single_views.as_ptr();
+            let num_experts = scratch.single_views.len();
+            self.run_single_locked(
+                &mut scratch,
+                &xs[single_tok * d..(single_tok + 1) * d],
+                experts_ptr,
+                num_experts,
+                d,
+                inter,
+                swiglu_limit,
+                &mut outs_accum[single_tok * d..(single_tok + 1) * d],
+            );
+            scratch.single_views.clear();
+            return;
+        }
+
+        scratch.grouped_experts.clear();
+        scratch.group_entries.clear();
+        scratch.staging_entries.clear();
+        scratch.group_cursors.clear();
+        scratch.active_tok_indices.clear();
+
+        for (tok, exps) in token_expert_ids.iter().enumerate() {
+            if exps.is_empty() {
+                continue;
+            }
+            let active_tok = scratch.active_tok_indices.len();
+            scratch.active_tok_indices.push(tok);
+            for &(exp_id, weight) in exps {
+                let exp = view_fn(exp_id);
+                // SAFETY: `grouped_experts` is cleared before returning and all workers join first.
+                unsafe {
+                    push_grouped_expert(&mut scratch, exp, active_tok, tok, weight, d, inter);
+                }
+            }
+        }
+
+        self.run_grouped_locked(&mut scratch, xs, d, inter, swiglu_limit, outs_accum);
         scratch.grouped_experts.clear();
     }
 }
@@ -3139,8 +3402,9 @@ fn default_t16_cpu_threads() -> usize {
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
-        // On SMT x86 CPUs (e.g. 16C/32T Ryzen 9 9950X3D), physical cores (~half logical threads,
-        // capped at 16) saturate DDR5 bandwidth with lower barrier overhead than 32 hyperthreads.
+        // On SMT x86 CPUs (e.g. 16C/32T Zen 5 Ryzen 9 9950X3D), physical cores (~half logical
+        // threads, capped at 16) saturate DDR5 bandwidth (73.7 GB/s peak) with zero SMT AVX-512
+        // pipe contention (1.50x faster DSpark-5 than 24T). Override via SIPHON_T16_CPU_THREADS.
         if avail >= 16 {
             (avail / 2).clamp(8, 16)
         } else {
@@ -3733,16 +3997,94 @@ mod tests {
         let inter = 256usize;
         let exp = OwnedExpert::random(&mut rng, d, inter, 3, 3, 4);
         let x: Vec<f32> = (0..d).map(|_| rng.next_f32()).collect();
-        let pool = T16CpuPool::new(4);
+        let pool = T16CpuPool::with_spin_duration(4, Duration::from_micros(200));
 
         let mut out1 = vec![0.0_f32; d];
         pool.run_experts_swiglu_accumulate(&x, &[(exp.view(), 1.0)], d, inter, 7.0, &mut out1);
 
-        // Sleep longer than WORKER_SPIN_DURATION so workers park on Condvar, then wake cleanly.
+        // Sleep longer than the 200 us spin window so workers park on Condvar, then wake cleanly.
         thread::sleep(Duration::from_millis(5));
         let mut out2 = vec![0.0_f32; d];
         pool.run_experts_swiglu_accumulate(&x, &[(exp.view(), 1.0)], d, inter, 7.0, &mut out2);
         assert_eq!(out1, out2, "park-and-wake output must be bit-identical");
+    }
+
+    #[test]
+    fn t16_cpu_pool_indexed_batch_and_per_group_sharding_parity() {
+        let mut rng = XorShift64(0xCAFE_BABE_1234_5678);
+        // `inter = 512` => `blocks_per_exp = 32 >= num_threads` exercises per-group sharding.
+        let d = 512usize;
+        let inter = 512usize;
+        let experts: Vec<OwnedExpert> = (0u32..5)
+            .map(|i| OwnedExpert::random(&mut rng, d, inter, 3 + (i % 2), 3, 4))
+            .collect();
+        let seq_len = 5usize;
+        let xs: Vec<f32> = (0..seq_len * d).map(|_| rng.next_f32()).collect();
+        // Skewed routing: expert 0 shared by all 5 tokens, experts 1..4 single-token only.
+        let token_ids: Vec<Vec<(usize, f32)>> = vec![
+            vec![(0, 0.4), (1, 0.6)],
+            vec![(0, 0.5), (2, 0.5)],
+            vec![(0, 0.3), (3, 0.7)],
+            vec![(0, 0.2), (4, 0.8)],
+            vec![(0, 0.9)],
+        ];
+        let token_views: Vec<Vec<(T16HostExpertView<'_>, f32)>> = token_ids
+            .iter()
+            .map(|row| row.iter().map(|&(id, w)| (experts[id].view(), w)).collect())
+            .collect();
+
+        for n_threads in [1usize, 4, 7] {
+            let pool = T16CpuPool::with_spin_duration(n_threads, Duration::from_micros(200));
+            let mut out_batch = vec![0.0_f32; seq_len * d];
+            let mut out_indexed = vec![0.0_f32; seq_len * d];
+            pool.run_experts_batch_swiglu_accumulate(
+                &xs,
+                &token_views,
+                d,
+                inter,
+                7.0,
+                &mut out_batch,
+            );
+            pool.run_experts_indexed_batch_swiglu_accumulate(
+                &xs,
+                &token_ids,
+                |id| experts[id].view(),
+                d,
+                inter,
+                7.0,
+                &mut out_indexed,
+            );
+            assert_eq!(
+                out_batch, out_indexed,
+                "indexed batch must be bit-identical to slice batch (T={n_threads})"
+            );
+
+            // Also verify single-active-token indexed path (`active_count == 1`).
+            let single_ids = vec![vec![], vec![(0, 0.5), (2, 0.5)], vec![]];
+            let mut out_single_ref = vec![0.0_f32; 3 * d];
+            let mut out_single_idx = vec![0.0_f32; 3 * d];
+            pool.run_experts_swiglu_accumulate(
+                &xs[d..2 * d],
+                &[(experts[0].view(), 0.5), (experts[2].view(), 0.5)],
+                d,
+                inter,
+                7.0,
+                &mut out_single_ref[d..2 * d],
+            );
+            pool.run_experts_indexed_batch_swiglu_accumulate(
+                &xs[..3 * d],
+                &single_ids,
+                |id| experts[id].view(),
+                d,
+                inter,
+                7.0,
+                &mut out_single_idx,
+            );
+            assert_eq!(
+                out_single_ref, out_single_idx,
+                "single-active indexed path must be bit-identical (T={n_threads})"
+            );
+        }
     }
 
     #[test]

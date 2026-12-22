@@ -4,12 +4,14 @@
 //! compute encoding so an entire 40-block forward pass submits in one GPU command buffer.
 
 use std::{
-    ffi::{CStr, CString, c_char, c_void},
+    ffi::{CStr, CString, c_char, c_int, c_void},
     ptr::NonNull,
     slice,
+    sync::Arc,
 };
 
-use anyhow::{Result, bail};
+use anyhow::{Result, bail, ensure};
+use memmap2::Mmap;
 
 #[repr(C)]
 struct SiphonMetalDevice {
@@ -65,9 +67,18 @@ unsafe extern "C" {
     ) -> *mut SiphonMetalPipeline;
     fn siphon_metal_pipeline_destroy(pso: *mut SiphonMetalPipeline);
 
+    fn getpagesize() -> c_int;
+
     fn siphon_metal_buffer_alloc(
         dev: *const SiphonMetalDevice,
         bytes: usize,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> *mut SiphonMetalBuffer;
+    fn siphon_metal_buffer_wrap_nocopy(
+        dev: *const SiphonMetalDevice,
+        ptr: *mut c_void,
+        aligned_len: usize,
         err_buf: *mut c_char,
         err_cap: usize,
     ) -> *mut SiphonMetalBuffer;
@@ -234,7 +245,62 @@ impl MetalDevice {
         let Some(raw) = NonNull::new(ptr) else {
             bail!("Metal buffer allocation failed: {}", decode_err(&err));
         };
-        Ok(MetalBuffer { raw, len: bytes })
+        Ok(MetalBuffer {
+            raw,
+            len: bytes,
+            backing_mmap: None,
+        })
+    }
+
+    /// Wraps a read-only page-aligned [`Mmap`] directly as a zero-copy `MTLBuffer`
+    /// (`newBufferWithBytesNoCopy:length:options:MTLResourceStorageModeShared:deallocator:nil`).
+    ///
+    /// Keeps `mmap` alive for the lifetime of the returned [`MetalBuffer`] and destroys the
+    /// `MTLBuffer` before dropping the `Arc<Mmap>`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the mapping is empty, not page-aligned, or Metal rejects the pointer.
+    pub fn buffer_from_mmap_nocopy(&self, mmap: Arc<Mmap>) -> Result<MetalBuffer> {
+        ensure!(
+            !mmap.is_empty(),
+            "cannot wrap empty Mmap as zero-copy MetalBuffer"
+        );
+        // SAFETY: POSIX `getpagesize()` is thread-safe and has no preconditions.
+        let page_size = usize::try_from(unsafe { getpagesize() })
+            .unwrap_or(16_384)
+            .max(4096);
+        let ptr = mmap.as_ptr();
+        ensure!(
+            (ptr as usize).is_multiple_of(page_size),
+            "Mmap base pointer {ptr:p} is not page-aligned (page_size={page_size})"
+        );
+        let aligned_len = mmap.len().next_multiple_of(page_size).max(page_size);
+        let mut err = [0 as c_char; 512];
+        // SAFETY: `mmap` covers `mmap.len()` bytes mapped in page-sized chunks up to `aligned_len`,
+        // remains pinned at `ptr` for the entire lifetime of `Arc<Mmap>`, and `Drop for MetalBuffer`
+        // destroys the `MTLBuffer` before `backing_mmap` is dropped.
+        let raw_ptr = unsafe {
+            siphon_metal_buffer_wrap_nocopy(
+                self.raw.as_ptr(),
+                ptr.cast_mut().cast::<c_void>(),
+                aligned_len,
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        let Some(raw) = NonNull::new(raw_ptr) else {
+            bail!(
+                "Metal zero-copy mmap buffer creation failed: {}",
+                decode_err(&err)
+            );
+        };
+        let len = mmap.len();
+        Ok(MetalBuffer {
+            raw,
+            len,
+            backing_mmap: Some(mmap),
+        })
     }
 
     /// Allocates a shared unified-memory `MTLBuffer` and copies `data` into it.
@@ -325,6 +391,9 @@ impl Drop for MetalPipeline {
 pub struct MetalBuffer {
     raw: NonNull<SiphonMetalBuffer>,
     len: usize,
+    // Dropped AFTER `Drop::drop` runs `siphon_metal_buffer_destroy`, guaranteeing the `MTLBuffer`
+    // never outlives its backing `Mmap`.
+    backing_mmap: Option<Arc<Mmap>>,
 }
 
 // SAFETY: ownership follows Rust borrowing rules; GPU execution synchronizes via `commit_and_wait`.
@@ -334,12 +403,18 @@ unsafe impl Sync for MetalBuffer {}
 
 impl Drop for MetalBuffer {
     fn drop(&mut self) {
-        // SAFETY: `self.raw` was created by `siphon_metal_buffer_alloc`.
+        // SAFETY: `self.raw` was created by `siphon_metal_buffer_alloc` or
+        // `siphon_metal_buffer_wrap_nocopy`. Runs BEFORE `backing_mmap` drops.
         unsafe { siphon_metal_buffer_destroy(self.raw.as_ptr()) };
     }
 }
 
 impl MetalBuffer {
+    /// Returns `true` when this buffer wraps a zero-copy read-only `Mmap` directly.
+    #[must_use]
+    pub const fn is_mmap_nocopy(&self) -> bool {
+        self.backing_mmap.is_some()
+    }
     /// Logical byte length requested when creating the buffer.
     #[must_use]
     pub const fn len(&self) -> usize {
@@ -372,8 +447,16 @@ impl MetalBuffer {
     }
 
     /// Direct CPU write view into unified memory (valid when no GPU command buffer is in flight).
+    ///
+    /// # Panics
+    ///
+    /// Panics if this buffer wraps a read-only zero-copy `Mmap`.
     #[must_use]
     pub fn as_bytes_mut(&mut self) -> &mut [u8] {
+        assert!(
+            self.backing_mmap.is_none(),
+            "cannot mutably borrow read-only mmap-backed MetalBuffer"
+        );
         if self.len == 0 {
             return &mut [];
         }
@@ -408,9 +491,13 @@ impl MetalBuffer {
     ///
     /// # Panics
     ///
-    /// Panics if `self.len()` is not a multiple of 4.
+    /// Panics if `self.len()` is not a multiple of 4 or if this buffer wraps a read-only `Mmap`.
     #[must_use]
     pub fn as_f32_mut(&mut self) -> &mut [f32] {
+        assert!(
+            self.backing_mmap.is_none(),
+            "cannot mutably borrow read-only mmap-backed MetalBuffer"
+        );
         assert!(
             self.len.is_multiple_of(4),
             "MetalBuffer length {} not multiple of 4",
@@ -500,7 +587,7 @@ impl MetalCmdEncoder {
     ///
     /// # Panics
     ///
-    /// Panics if more than 16 buffers are bound or if the command buffer was already committed.
+    /// Panics if more than 24 buffers are bound or if the command buffer was already committed.
     pub fn dispatch<P: Copy>(
         &mut self,
         pso: &MetalPipeline,
@@ -509,10 +596,10 @@ impl MetalCmdEncoder {
         buffers: &[(&MetalBuffer, u64)],
         params: Option<&P>,
     ) {
-        assert!(buffers.len() <= 16, "too many Metal buffer bindings");
+        assert!(buffers.len() <= 24, "too many Metal buffer bindings");
         let raw = self.raw.expect("command buffer already committed");
-        let mut ptrs = [std::ptr::null::<SiphonMetalBuffer>(); 16];
-        let mut offs = [0u64; 16];
+        let mut ptrs = [std::ptr::null::<SiphonMetalBuffer>(); 24];
+        let mut offs = [0u64; 24];
         for (i, &(buf, off)) in buffers.iter().enumerate() {
             ptrs[i] = buf.as_raw();
             offs[i] = off;
@@ -524,7 +611,7 @@ impl MetalCmdEncoder {
             ),
             None => (std::ptr::null(), 0),
         };
-        #[expect(clippy::cast_possible_truncation, reason = "buffers.len() <= 16")]
+        #[expect(clippy::cast_possible_truncation, reason = "buffers.len() <= 24")]
         let num_bufs = buffers.len() as u32;
         // SAFETY: all pointers remain valid for the duration of `setBuffer`/`setBytes` encoding.
         unsafe {

@@ -28,6 +28,7 @@ anyhow.workspace = true
 half.workspace = true
 laminar-runtime.workspace = true
 libloading.workspace = true
+memmap2.workspace = true
 safetensors.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -39,7 +40,6 @@ unicode_categories = "0.1.1"
 
 [target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
 cudarc.workspace = true
-memmap2.workspace = true
 
 [build-dependencies]
 jobserver = "0.1"

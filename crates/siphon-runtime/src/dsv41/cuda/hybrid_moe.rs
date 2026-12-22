@@ -7,11 +7,11 @@ use super::weights::{GpuAbsVqCodebooks, GpuExpertWeight, GpuLayerWeights, GpuMoe
 use crate::dsv41::Dsv41ScoringFunc;
 use crate::gpu::PinnedBuf;
 use crate::nvfp4_host::bf16_bits_to_f32;
-use crate::t16_simd::{T16CpuPool, T16HostExpertView};
+use crate::t16_simd::T16CpuPool;
 use anyhow::{Context as _, Result, bail, ensure};
 use cudarc::driver::{CudaContext, CudaEvent, CudaSlice, CudaStream, DevicePtr as _, sys};
 use half::bf16;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -48,6 +48,64 @@ fn hybrid_profile_enabled() -> bool {
         std::env::var("SIPHON_HYBRID_PROFILE")
             .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "yes" | "on"))
     })
+}
+
+/// Copies `src` into `dst` using non-temporal streaming stores (`vmovntdq`) on x86_64 AVX-512
+/// when `len >= 4096`, avoiding Read-For-Ownership (RFO) DDR5 read traffic (-33% promotion BW)
+/// and keeping CPU L1/L2/L3 (including 3D V-Cache) free of one-shot PCIe staging pollution.
+#[inline]
+fn copy_bytes_streaming_nt(dst: &mut [u8], src: &[u8]) {
+    debug_assert_eq!(dst.len(), src.len());
+    #[cfg(target_arch = "x86_64")]
+    {
+        if dst.len() >= 4096 && std::arch::is_x86_feature_detected!("avx512f") {
+            // SAFETY: runtime AVX-512F check passed and `dst.len() == src.len()`.
+            unsafe { copy_bytes_streaming_nt_avx512(dst.as_mut_ptr(), src.as_ptr(), dst.len()) };
+            return;
+        }
+    }
+    dst.copy_from_slice(src);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn copy_bytes_streaming_nt_avx512(dst: *mut u8, src: *const u8, len: usize) {
+    use std::arch::x86_64::{_mm_sfence, _mm512_loadu_si512, _mm512_stream_si512};
+    let mut off = 0usize;
+    let align_rem = (dst as usize) & 63;
+    if align_rem != 0 {
+        let head = (64 - align_rem).min(len);
+        // SAFETY: `head <= len`, non-overlapping slices.
+        unsafe { std::ptr::copy_nonoverlapping(src, dst, head) };
+        off = head;
+    }
+    while off + 256 <= len {
+        // SAFETY: `dst.add(off)` is 64-byte aligned and `off + 256 <= len`.
+        unsafe {
+            let v0 = _mm512_loadu_si512(src.add(off).cast());
+            let v1 = _mm512_loadu_si512(src.add(off + 64).cast());
+            let v2 = _mm512_loadu_si512(src.add(off + 128).cast());
+            let v3 = _mm512_loadu_si512(src.add(off + 192).cast());
+            _mm512_stream_si512(dst.add(off).cast(), v0);
+            _mm512_stream_si512(dst.add(off + 64).cast(), v1);
+            _mm512_stream_si512(dst.add(off + 128).cast(), v2);
+            _mm512_stream_si512(dst.add(off + 192).cast(), v3);
+        }
+        off += 256;
+    }
+    while off + 64 <= len {
+        // SAFETY: `dst.add(off)` is 64-byte aligned and `off + 64 <= len`.
+        unsafe {
+            let v = _mm512_loadu_si512(src.add(off).cast());
+            _mm512_stream_si512(dst.add(off).cast(), v);
+        }
+        off += 64;
+    }
+    if off < len {
+        // SAFETY: remaining tail within bounds.
+        unsafe { std::ptr::copy_nonoverlapping(src.add(off), dst.add(off), len - off) };
+    }
+    _mm_sfence();
 }
 
 struct HybridPhaseTimers {
@@ -187,6 +245,7 @@ pub(super) struct HybridPartitionOut {
     pub(super) unique_slot_ids: Vec<u32>,
     pub(super) csr_offsets: Vec<u32>,
     pub(super) sorted_tok_slot: Vec<u32>,
+    slot_hits: Vec<(u32, u32)>,
     pub(super) cpu_misses_per_tok: Vec<Vec<(usize, f32)>>,
     pub(super) has_cpu_misses: bool,
     pub(super) promote_candidates: Vec<usize>,
@@ -401,6 +460,10 @@ impl GpuT16ExpertCache {
     /// Waits for any queued background prefetch job targeting this layer to finish enqueueing its
     /// DMA, looks up all `seq_len * top_n` routed `(tok, slot)` pairs, waits GPU-side ONLY on
     /// hitting slots' pending prefetch events, and partitions into GPU CSR hits vs CPU misses.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "hot zero-allocation GPU/CPU router hit partitioner and CSR builder under one cache lock"
+    )]
     pub(super) fn lookup_and_partition(
         &self,
         compute_stream: &CudaStream,
@@ -417,6 +480,7 @@ impl GpuT16ExpertCache {
         out.unique_slot_ids.clear();
         out.csr_offsets.clear();
         out.sorted_tok_slot.clear();
+        out.slot_hits.clear();
         out.promote_candidates.clear();
         out.has_cpu_misses = false;
         if out.cpu_misses_per_tok.len() < seq_len {
@@ -426,7 +490,6 @@ impl GpuT16ExpertCache {
             v.clear();
         }
 
-        let mut slot_groups: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
         let (mut hits, mut misses, mut pref_hits) = (0u64, 0u64, 0u64);
         {
             let mut meta = self.meta.lock().expect("hybrid cache meta lock");
@@ -469,7 +532,7 @@ impl GpuT16ExpertCache {
                                 pref_hits += 1;
                                 meta.slot_prefetched_unused[s] = false;
                             }
-                            slot_groups.entry(s as u32).or_default().push(ts as u32);
+                            out.slot_hits.push((s as u32, ts as u32));
                             hits += 1;
                         } else {
                             out.cpu_misses_per_tok[tok].push((exp_id, weight));
@@ -495,10 +558,16 @@ impl GpuT16ExpertCache {
             }
         }
 
+        out.slot_hits.sort_unstable();
         out.csr_offsets.push(0);
-        for (slot_id, ts_list) in slot_groups {
+        let mut idx = 0usize;
+        while idx < out.slot_hits.len() {
+            let slot_id = out.slot_hits[idx].0;
             out.unique_slot_ids.push(slot_id);
-            out.sorted_tok_slot.extend_from_slice(&ts_list);
+            while idx < out.slot_hits.len() && out.slot_hits[idx].0 == slot_id {
+                out.sorted_tok_slot.push(out.slot_hits[idx].1);
+                idx += 1;
+            }
             out.csr_offsets.push(out.sorted_tok_slot.len() as u32);
         }
 
@@ -637,7 +706,7 @@ impl PrefetchWorkerState {
                 let dst = &mut stage.buf.as_mut_slice()[..h.bytes_per_expert()];
                 for (i, &(src, _, len)) in slices.iter().enumerate() {
                     offsets[i] = off;
-                    dst[off..off + len].copy_from_slice(src);
+                    copy_bytes_streaming_nt(&mut dst[off..off + len], src);
                     off += len;
                 }
             }
@@ -1355,43 +1424,33 @@ pub(super) fn run_hybrid_moe_gpu(
         )?;
     }
 
-    // 4. Submit Rung-0 `+1` lookahead prefetch + 2-hit recurring-miss promotion to the background
-    //    worker thread (`< 2 us` on main thread — `mmap -> PinnedBuf` copies overlap with CPU!).
-    if let Some(pref) = prefetch_res {
-        if let Some((_, next_cache)) = next_hybrid_cache
-            && next_top_n_eff > 0
-        {
-            let ids: Vec<usize> = host_scratch.prefetch_ids_pin.as_slice()[..next_top_n_eff]
-                .iter()
-                .map(|&id| id as usize)
-                .collect();
-            let max_lookahead = if seq_len == 1 {
-                MAX_LOOKAHEAD_PREFETCH_DECODE
-            } else {
-                MAX_LOOKAHEAD_PREFETCH_VERIFY
-            };
-            pref.submit(
-                Arc::clone(next_cache),
-                ids.clone(),
-                ids,
-                max_lookahead,
-                true,
-                None,
-            );
-        }
-        if !host_scratch.partition.promote_candidates.is_empty() {
-            pref.submit(
-                Arc::clone(cache),
-                host_scratch.partition.promote_candidates.clone(),
-                Vec::new(),
-                MAX_PROMOTE_PER_LAYER,
-                false,
-                Some(host_scratch.partition.cur_tick),
-            );
-        }
+    // 4a. Submit Rung-0 `+1` lookahead prefetch for the NEXT layer BEFORE `T16CpuPool` so the
+    //     background worker + PCIe DMA have the full `cpu_pool + next_layer_dense` lead time.
+    if let Some(pref) = prefetch_res
+        && let Some((_, next_cache)) = next_hybrid_cache
+        && next_top_n_eff > 0
+    {
+        let ids: Vec<usize> = host_scratch.prefetch_ids_pin.as_slice()[..next_top_n_eff]
+            .iter()
+            .map(|&id| id as usize)
+            .collect();
+        let max_lookahead = if seq_len == 1 {
+            MAX_LOOKAHEAD_PREFETCH_DECODE
+        } else {
+            MAX_LOOKAHEAD_PREFETCH_VERIFY
+        };
+        pref.submit(
+            Arc::clone(next_cache),
+            ids.clone(),
+            ids,
+            max_lookahead,
+            true,
+            None,
+        );
     }
 
-    // 5. Execute CPU-miss experts in parallel on host DDR5 via `T16CpuPool::global()`.
+    // 4b. Execute CPU-miss experts in parallel on host DDR5 via `T16CpuPool::global()` before
+    //     submitting current-layer promotions so `T16CpuPool` gets uncontended DDR5 bandwidth.
     let t2 = prof.then(std::time::Instant::now);
     let mut t3_opt = t2;
     if host_scratch.partition.has_cpu_misses {
@@ -1401,21 +1460,10 @@ pub(super) fn run_hybrid_moe_gpu(
         }
         host_scratch.cpu_out_f32[..n_x_elems].fill(0.0);
 
-        let token_views: Vec<Vec<(T16HostExpertView<'_>, f32)>> = host_scratch
-            .partition
-            .cpu_misses_per_tok
-            .iter()
-            .take(seq_len)
-            .map(|tok_misses| {
-                tok_misses
-                    .iter()
-                    .map(|&(exp_id, weight)| (cache.host.expert_view(exp_id), weight))
-                    .collect()
-            })
-            .collect();
-        T16CpuPool::global().run_experts_batch_swiglu_accumulate(
+        T16CpuPool::global().run_experts_indexed_batch_swiglu_accumulate(
             &host_scratch.x_f32[..n_x_elems],
-            &token_views,
+            &host_scratch.partition.cpu_misses_per_tok[..seq_len],
+            |exp_id| cache.host.expert_view(exp_id),
             d,
             inter,
             swiglu_limit,
@@ -1455,6 +1503,22 @@ pub(super) fn run_hybrid_moe_gpu(
             cpu_out_gpu.device_ptr(stream).0,
             n_x_elems,
         )?;
+    }
+
+    // 5. Submit current-layer 2-hit recurring-miss promotions AFTER `T16CpuPool` finishes so
+    //    non-temporal `mmap -> PinnedBuf` copies + PCIe DMA hide inside the next layer's
+    //    `256–437 us` GPU dense/attention/router window when DDR5 is otherwise idle.
+    if let Some(pref) = prefetch_res
+        && !host_scratch.partition.promote_candidates.is_empty()
+    {
+        pref.submit(
+            Arc::clone(cache),
+            host_scratch.partition.promote_candidates.clone(),
+            Vec::new(),
+            MAX_PROMOTE_PER_LAYER,
+            false,
+            Some(host_scratch.partition.cur_tick),
+        );
     }
     if let (Some(ts0), Some(ts1), Some(ts2), Some(ts3)) = (t0, t1, t2, t3_opt) {
         let ts4 = std::time::Instant::now();

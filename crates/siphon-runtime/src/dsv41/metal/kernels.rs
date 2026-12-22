@@ -1,0 +1,2267 @@
+//! Canonical Laminar Metal compute pipelines, precomputed `T16` LUT buffers (`"T16Q"`/`"T16P"`),
+//! typed `#[repr(C)]` parameter structs, and composite GPU sub-block dispatchers (mHC, grouped
+//! Wo, MoE across BF16 / NVFP4-PE / MXFP4 / T16 K=2..=8 / AbsVQ / QTIP-V2).
+
+use std::collections::BTreeSet;
+
+use anyhow::{Context as _, Result, bail, ensure};
+use half::f16;
+use siphon_kernels::{CanonicalBundleSpec, emit_canonical_decoder_metal_source};
+
+use super::glue::Dsv41MetalGlueKernels;
+use super::weights::{
+    MetalAbsVqCodebooks, MetalExpertWeight, MetalHcWeights, MetalHeadWeight, MetalLinearWeight,
+    MetalMoeWeights,
+};
+use crate::dsv41::Dsv41ScoringFunc;
+use crate::metal::device::{
+    MetalBuffer, MetalCmdEncoder, MetalDevice, MetalLibrary, MetalPipeline,
+};
+
+/// Pre-allocated Metal scratch buffers for unique-expert CSR grouping + hoisted FWHT.
+pub(super) struct MetalMoeCsrScratch {
+    pub(super) unique_expert_ids: MetalBuffer,
+    pub(super) csr_offsets: MetalBuffer,
+    pub(super) sorted_tok_slot: MetalBuffer,
+    pub(super) num_unique_out: MetalBuffer,
+    pub(super) x_rot_bf16: MetalBuffer,
+    pub(super) eh_rot_bf16: MetalBuffer,
+}
+
+impl MetalMoeCsrScratch {
+    pub(super) fn new(
+        dev: &MetalDevice,
+        cap_seq: usize,
+        max_topk: usize,
+        d: usize,
+        inter: usize,
+    ) -> Result<Self> {
+        let cap_slots = (cap_seq * max_topk).max(1);
+        Ok(Self {
+            unique_expert_ids: dev.alloc_buffer(cap_slots * size_of::<u32>())?,
+            csr_offsets: dev.alloc_buffer((cap_slots + 1) * size_of::<u32>())?,
+            sorted_tok_slot: dev.alloc_buffer(cap_slots * size_of::<u32>())?,
+            num_unique_out: dev.alloc_buffer(size_of::<u32>())?,
+            x_rot_bf16: dev.alloc_buffer((cap_seq * d).max(1) * size_of::<u16>())?,
+            eh_rot_bf16: dev.alloc_buffer((cap_slots * inter).max(1) * size_of::<u16>())?,
+        })
+    }
+
+    pub(super) fn gpu_bytes(&self) -> u64 {
+        (self.unique_expert_ids.len()
+            + self.csr_offsets.len()
+            + self.sorted_tok_slot.len()
+            + self.num_unique_out.len()
+            + self.x_rot_bf16.len()
+            + self.eh_rot_bf16.len()) as u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exact `#[repr(C)]` Parameter Structs Matching Laminar Metal Codegen
+// ---------------------------------------------------------------------------
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RmsNormParams {
+    eps: f32,
+    dim: u32,
+    rows: u32,
+    plus_one: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GemmBf16Params {
+    m: u32,
+    n: u32,
+    k: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GemmFp8B32Params {
+    m: u32,
+    n: u32,
+    k: u32,
+    s_stride: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GemvNvfp4Params {
+    gs2: f32,
+    n: u32,
+    k: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GemmNvfp4Params {
+    gs2: f32,
+    m: u32,
+    n: u32,
+    k: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GemvInt8RowwiseParams {
+    m: u32,
+    n: u32,
+    k: u32,
+    out_mul: f32,
+    softcap: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ElemParams {
+    n_elems: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ClippedSwiGluParams {
+    n_elems: u32,
+    alpha: f32,
+    limit: f32,
+    up_offset: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ArgmaxParams {
+    rows: u32,
+    vocab: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct TopkF32I32Params {
+    n_rows: u32,
+    len: u32,
+    score_stride: u32,
+    top_k: u32,
+    index_offset: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct QuantPackNvfp4Params {
+    n_rows: u32,
+    dim: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MhcSinkhornParams {
+    n_tokens: u32,
+    num_streams: u32,
+    sinkhorn_iters: u32,
+    eps: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MhcPreParams {
+    n_tokens: u32,
+    num_streams: u32,
+    dim: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MhcPreRmsnormParams {
+    rows: u32,
+    hc: u32,
+    dim: u32,
+    eps: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MhcPostParams {
+    n_tokens: u32,
+    num_streams: u32,
+    dim: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GatedStreamInjectParams {
+    n_tokens: u32,
+    num_streams: u32,
+    dim: u32,
+    eps: f32,
+    clamp_min: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RopePartialParams {
+    n_tokens: u32,
+    n_heads: u32,
+    head_dim: u32,
+    rope_offset: u32,
+    rope_dim: u32,
+    inverse: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SparseKvAttnSinkParams {
+    n_tokens: u32,
+    n_heads: u32,
+    head_dim: u32,
+    kv_len: u32,
+    max_k: u32,
+    softmax_scale: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct IndexerScoreParams {
+    n_tokens: u32,
+    n_heads: u32,
+    head_dim: u32,
+    kv_len: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MoeRouterGroupTopkParams {
+    n_tokens: u32,
+    num_experts: u32,
+    top_k: u32,
+    n_group: u32,
+    topk_group: u32,
+    scoring_mode: u32,
+    has_bias: u32,
+    renorm: u32,
+    routed_scaling_factor: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MoeCsrGroupParams {
+    total_slots: u32,
+    num_experts: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Fwht256Params {
+    rows: u32,
+    k: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MoeBf16GateUpParams {
+    num_tokens: u32,
+    topk: u32,
+    hidden_dim: u32,
+    inter_dim: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MoeBf16DownParams {
+    num_tokens: u32,
+    topk: u32,
+    latent_dim: u32,
+    hidden_dim: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MoeQuantGateUpParams {
+    num_tokens: u32,
+    topk: u32,
+    hidden_dim: u32,
+    inter_dim: u32,
+    swiglu_limit: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MoeAbsvqGateUpDirectParams {
+    num_tokens: u32,
+    topk: u32,
+    hidden_dim: u32,
+    inter_dim: u32,
+    group_shift: u32,
+    swiglu_limit: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MoeAbsvqGateUpCsrParams {
+    num_tokens: u32,
+    topk: u32,
+    hidden_dim: u32,
+    inter_dim: u32,
+    group_shift: u32,
+    swiglu_limit: f32,
+    pre_rotated: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MoeAbsvqDownDirectParams {
+    num_tokens: u32,
+    topk: u32,
+    latent_dim: u32,
+    hidden_dim: u32,
+    group_shift: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MoeAbsvqDownCsrParams {
+    num_tokens: u32,
+    topk: u32,
+    latent_dim: u32,
+    hidden_dim: u32,
+    group_shift: u32,
+    pre_rotated: u32,
+}
+
+/// Decodes one 10-bit `T16` trellis state (`S=10`, `MUL=0x9597`) into its signed integer code
+/// (`-128..=127`) as `f16` bits for precomputed Metal LUT tables (`"T16Q"` / `"T16P"`).
+#[inline]
+fn t16_state_to_f16_bits(st: u32) -> u16 {
+    let p = st.wrapping_mul(0x9597) & 0xffff;
+    let u8_v = ((p & 0xff) + (p >> 8) + 1) >> 1;
+    let i8_v = (u8_v as u8 ^ 0x80).cast_signed();
+    f16::from_f32(f32::from(i8_v)).to_bits()
+}
+
+/// Builds the precomputed `T16` Metal LUT buffer for `k_bits in 2..=8`:
+/// - `K=2, 3`: 16-byte header `[0x5431_3651, k_bits, 0, 0]` (`"T16Q"`) + `1 << (10 + k_bits + 1)`
+///   entries of `[f16; 4]` (8 bytes each).
+/// - `K=4..=8`: 16-byte header `[0x5431_3650, k_bits, 0, 0]` (`"T16P"`) + `1 << (10 + k_bits/2)`
+///   entries of `[f16; 2]` (4 bytes each).
+fn build_t16_metal_lut(dev: &MetalDevice, k_bits: u32) -> Result<MetalBuffer> {
+    if k_bits <= 3 {
+        let n_entries = 1usize << (10 + k_bits + 1);
+        let mut bytes = Vec::with_capacity(16 + n_entries * 8);
+        for word in [0x5431_3651u32, k_bits, 0, 0] {
+            bytes.extend_from_slice(&word.to_le_bytes());
+        }
+        for i in 0..n_entries as u32 {
+            let st0 = i & 0x3ff;
+            let st1 = (i >> 1) & 0x3ff;
+            let st2 = (i >> k_bits) & 0x3ff;
+            let st3 = (i >> (k_bits + 1)) & 0x3ff;
+            for st in [st0, st1, st2, st3] {
+                bytes.extend_from_slice(&t16_state_to_f16_bits(st).to_le_bytes());
+            }
+        }
+        dev.buffer_from_bytes(&bytes)
+    } else {
+        let half_k = k_bits / 2;
+        let n_entries = 1usize << (10 + half_k);
+        let mut bytes = Vec::with_capacity(16 + n_entries * 4);
+        for word in [0x5431_3650u32, k_bits, 0, 0] {
+            bytes.extend_from_slice(&word.to_le_bytes());
+        }
+        for i in 0..n_entries as u32 {
+            let st0 = i & 0x3ff;
+            let st1 = (i >> half_k) & 0x3ff;
+            for st in [st0, st1] {
+                bytes.extend_from_slice(&t16_state_to_f16_bits(st).to_le_bytes());
+            }
+        }
+        dev.buffer_from_bytes(&bytes)
+    }
+}
+
+/// Compiled canonical Laminar `laminar_*` Metal pipelines + glue shaders + `T16` LUT buffers.
+pub struct Dsv41MetalKernels {
+    _lib: MetalLibrary,
+    pub is_metal4: bool,
+    pub rmsnorm_bf16: MetalPipeline,
+    pub gemm_bf16: MetalPipeline,
+    pub gemm_bf16_small_n: MetalPipeline,
+    pub gemm_fp8_b32_ue8m0_bf16: MetalPipeline,
+    pub gemv_nvfp4_bf16: Option<MetalPipeline>,
+    pub gemm_nvfp4_bf16: Option<MetalPipeline>,
+    pub gemm_nvfp4_prefill_bf16: Option<MetalPipeline>,
+    pub gemv_int8_rowwise_f32: MetalPipeline,
+    pub add_inplace_bf16: MetalPipeline,
+    pub swiglu_bf16: MetalPipeline,
+    pub clipped_swiglu_bf16: MetalPipeline,
+    pub argmax_f32: MetalPipeline,
+    pub topk_f32_i32: MetalPipeline,
+    pub quant_pack_nvfp4_b16_bf16: MetalPipeline,
+    pub mhc_sinkhorn_f32: MetalPipeline,
+    pub mhc_pre_bf16: MetalPipeline,
+    pub mhc_pre_rmsnorm_bf16: Option<MetalPipeline>,
+    pub mhc_post_bf16: MetalPipeline,
+    pub gated_stream_inject_bf16: MetalPipeline,
+    pub rope_interleaved_partial_bf16: MetalPipeline,
+    pub sparse_kv_attn_sink_bf16: MetalPipeline,
+    pub sparse_kv_attn_sink_nvfp4: MetalPipeline,
+    pub indexer_score_bf16: MetalPipeline,
+    pub moe_router_group_topk: MetalPipeline,
+    pub moe_csr_group_u32: Option<MetalPipeline>,
+    pub fwht256_bf16: Option<MetalPipeline>,
+    pub moe_bf16_gate_up_swiglu: Option<MetalPipeline>,
+    pub moe_bf16_down_combine: Option<MetalPipeline>,
+    pub moe_nvfp4_pe_gate_up_swiglu: Option<MetalPipeline>,
+    pub moe_nvfp4_pe_w2_combine: Option<MetalPipeline>,
+    pub moe_nvfp4_pe_gate_up_swiglu_csr: Option<MetalPipeline>,
+    pub moe_nvfp4_pe_w2_combine_csr: Option<MetalPipeline>,
+    pub moe_mxfp4_gate_up_swiglu: Option<MetalPipeline>,
+    pub moe_mxfp4_w2_combine: Option<MetalPipeline>,
+    pub moe_mxfp4_gate_up_swiglu_csr: Option<MetalPipeline>,
+    pub moe_mxfp4_w2_combine_csr: Option<MetalPipeline>,
+    pub moe_absvq4d256_gate_up_swiglu: Option<MetalPipeline>,
+    pub moe_absvq4d256_w2_combine: Option<MetalPipeline>,
+    pub moe_absvq4d256_gate_up_swiglu_csr: Option<MetalPipeline>,
+    pub moe_absvq4d256_w2_combine_csr: Option<MetalPipeline>,
+    pub moe_absvq4096_gate_up_swiglu: Option<MetalPipeline>,
+    pub moe_absvq4096_w2_combine: Option<MetalPipeline>,
+    pub moe_absvq4096_gate_up_swiglu_csr: Option<MetalPipeline>,
+    pub moe_absvq4096_w2_combine_csr: Option<MetalPipeline>,
+    pub moe_absvq8d256_gate_up_swiglu: Option<MetalPipeline>,
+    pub moe_absvq8d256_w2_combine: Option<MetalPipeline>,
+    pub moe_absvq8d256_gate_up_swiglu_csr: Option<MetalPipeline>,
+    pub moe_absvq8d256_w2_combine_csr: Option<MetalPipeline>,
+    pub moe_absvq8d16_gate_up_swiglu: Option<MetalPipeline>,
+    pub moe_absvq8d16_w2_combine: Option<MetalPipeline>,
+    pub moe_absvq8d16_gate_up_swiglu_csr: Option<MetalPipeline>,
+    pub moe_absvq8d16_w2_combine_csr: Option<MetalPipeline>,
+    pub moe_qtip_v2_gate_up_csr: [Option<MetalPipeline>; 5], // K=3..=7
+    pub moe_qtip_v2_w2_csr: [Option<MetalPipeline>; 5],      // K=3..=7
+    pub moe_t16_gate_up_csr: [Option<MetalPipeline>; 7],     // K=2..=8
+    pub moe_t16_w2_csr: [Option<MetalPipeline>; 7],          // K=2..=8
+    pub t16_luts: [MetalBuffer; 7],                          // K=2..=8
+    pub(super) glue: Dsv41MetalGlueKernels,
+}
+
+impl Dsv41MetalKernels {
+    /// Emits canonical MSL from `laminar-core` for `bundle_spec`, compiles all required pipelines,
+    /// compiles the minimal glue library, and precomputes `T16` LUT buffers (`K=2..=8`).
+    #[expect(
+        clippy::too_many_lines,
+        reason = "binds all canonical DeepSeek-V4.1 Metal pipelines and precomputes T16 K=2..=8 LUTs"
+    )]
+    pub fn compile(dev: &MetalDevice, bundle_spec: &CanonicalBundleSpec) -> Result<Self> {
+        let src = emit_canonical_decoder_metal_source(bundle_spec)
+            .context("emitting canonical DeepSeek-V4.1 Metal shaders from laminar-core")?;
+        let lib = dev
+            .compile_source(&src)
+            .context("compiling canonical DeepSeek-V4.1 Metal library")?;
+        let is_metal4 = lib.is_metal4();
+        let selected: BTreeSet<&str> = bundle_spec.selected_kernel_names().into_iter().collect();
+        let req = |name: &str| -> Result<MetalPipeline> {
+            dev.create_pipeline(&lib, name)
+                .with_context(|| format!("creating canonical Metal pipeline `{name}`"))
+        };
+        let opt = |name: &str| -> Result<Option<MetalPipeline>> {
+            if selected.contains(name) {
+                Ok(Some(req(name)?))
+            } else {
+                Ok(None)
+            }
+        };
+
+        let moe_qtip_v2_gate_up_csr = [
+            opt("laminar_moe_qtip_v2_k3_gate_up_swiglu_csr")?,
+            opt("laminar_moe_qtip_v2_k4_gate_up_swiglu_csr")?,
+            opt("laminar_moe_qtip_v2_k5_gate_up_swiglu_csr")?,
+            opt("laminar_moe_qtip_v2_k6_gate_up_swiglu_csr")?,
+            opt("laminar_moe_qtip_v2_k7_gate_up_swiglu_csr")?,
+        ];
+        let moe_qtip_v2_w2_csr = [
+            opt("laminar_moe_qtip_v2_k3_w2_combine_csr")?,
+            opt("laminar_moe_qtip_v2_k4_w2_combine_csr")?,
+            opt("laminar_moe_qtip_v2_k5_w2_combine_csr")?,
+            opt("laminar_moe_qtip_v2_k6_w2_combine_csr")?,
+            opt("laminar_moe_qtip_v2_k7_w2_combine_csr")?,
+        ];
+        let moe_t16_gate_up_csr = [
+            opt("laminar_moe_t16_k2_gate_up_swiglu_csr")?,
+            opt("laminar_moe_t16_k3_gate_up_swiglu_csr")?,
+            opt("laminar_moe_t16_k4_gate_up_swiglu_csr")?,
+            opt("laminar_moe_t16_k5_gate_up_swiglu_csr")?,
+            opt("laminar_moe_t16_k6_gate_up_swiglu_csr")?,
+            opt("laminar_moe_t16_k7_gate_up_swiglu_csr")?,
+            opt("laminar_moe_t16_k8_gate_up_swiglu_csr")?,
+        ];
+        let moe_t16_w2_csr = [
+            opt("laminar_moe_t16_k2_w2_combine_csr")?,
+            opt("laminar_moe_t16_k3_w2_combine_csr")?,
+            opt("laminar_moe_t16_k4_w2_combine_csr")?,
+            opt("laminar_moe_t16_k5_w2_combine_csr")?,
+            opt("laminar_moe_t16_k6_w2_combine_csr")?,
+            opt("laminar_moe_t16_k7_w2_combine_csr")?,
+            opt("laminar_moe_t16_k8_w2_combine_csr")?,
+        ];
+        let t16_luts = [
+            build_t16_metal_lut(dev, 2)?,
+            build_t16_metal_lut(dev, 3)?,
+            build_t16_metal_lut(dev, 4)?,
+            build_t16_metal_lut(dev, 5)?,
+            build_t16_metal_lut(dev, 6)?,
+            build_t16_metal_lut(dev, 7)?,
+            build_t16_metal_lut(dev, 8)?,
+        ];
+        let glue = Dsv41MetalGlueKernels::compile(dev)?;
+
+        Ok(Self {
+            is_metal4,
+            rmsnorm_bf16: req("laminar_rmsnorm_bf16")?,
+            gemm_bf16: req("laminar_gemm_bf16")?,
+            gemm_bf16_small_n: req("laminar_gemm_bf16_small_n")?,
+            gemm_fp8_b32_ue8m0_bf16: req("laminar_gemm_fp8_b32_ue8m0_bf16")?,
+            gemv_nvfp4_bf16: opt("laminar_gemv_nvfp4_bf16")?,
+            gemm_nvfp4_bf16: opt("laminar_gemm_nvfp4_bf16")?,
+            gemm_nvfp4_prefill_bf16: opt("laminar_gemm_nvfp4_prefill_bf16")?,
+            gemv_int8_rowwise_f32: req("laminar_gemv_int8_rowwise_f32")?,
+            add_inplace_bf16: req("laminar_add_inplace_bf16")?,
+            swiglu_bf16: req("laminar_swiglu_bf16")?,
+            clipped_swiglu_bf16: req("laminar_clipped_swiglu_bf16")?,
+            argmax_f32: req("laminar_argmax_f32")?,
+            topk_f32_i32: req("laminar_topk_f32_i32")?,
+            quant_pack_nvfp4_b16_bf16: req("laminar_quant_pack_nvfp4_b16_bf16")?,
+            mhc_sinkhorn_f32: req("laminar_mhc_sinkhorn_f32")?,
+            mhc_pre_bf16: req("laminar_mhc_pre_bf16")?,
+            mhc_pre_rmsnorm_bf16: opt("laminar_mhc_pre_rmsnorm_bf16")?,
+            mhc_post_bf16: req("laminar_mhc_post_bf16")?,
+            gated_stream_inject_bf16: req("laminar_gated_stream_inject_bf16")?,
+            rope_interleaved_partial_bf16: req("laminar_rope_interleaved_partial_bf16")?,
+            sparse_kv_attn_sink_bf16: req("laminar_sparse_kv_attn_sink_bf16")?,
+            sparse_kv_attn_sink_nvfp4: req("laminar_sparse_kv_attn_sink_nvfp4")?,
+            indexer_score_bf16: req("laminar_indexer_score_bf16")?,
+            moe_router_group_topk: req("laminar_moe_router_group_topk")?,
+            moe_csr_group_u32: opt("laminar_moe_csr_group_u32")?,
+            fwht256_bf16: opt("laminar_fwht256_bf16")?,
+            moe_bf16_gate_up_swiglu: opt("laminar_moe_bf16_gate_up_swiglu")?,
+            moe_bf16_down_combine: opt("laminar_moe_bf16_down_combine")?,
+            moe_nvfp4_pe_gate_up_swiglu: opt("laminar_moe_nvfp4_pe_gate_up_swiglu")?,
+            moe_nvfp4_pe_w2_combine: opt("laminar_moe_nvfp4_pe_w2_combine")?,
+            moe_nvfp4_pe_gate_up_swiglu_csr: opt("laminar_moe_nvfp4_pe_gate_up_swiglu_csr")?,
+            moe_nvfp4_pe_w2_combine_csr: opt("laminar_moe_nvfp4_pe_w2_combine_csr")?,
+            moe_mxfp4_gate_up_swiglu: opt("laminar_moe_mxfp4_gate_up_swiglu")?,
+            moe_mxfp4_w2_combine: opt("laminar_moe_mxfp4_w2_combine")?,
+            moe_mxfp4_gate_up_swiglu_csr: opt("laminar_moe_mxfp4_gate_up_swiglu_csr")?,
+            moe_mxfp4_w2_combine_csr: opt("laminar_moe_mxfp4_w2_combine_csr")?,
+            moe_absvq4d256_gate_up_swiglu: opt("laminar_moe_absvq4d256_gate_up_swiglu")?,
+            moe_absvq4d256_w2_combine: opt("laminar_moe_absvq4d256_w2_combine")?,
+            moe_absvq4d256_gate_up_swiglu_csr: opt("laminar_moe_absvq4d256_gate_up_swiglu_csr")?,
+            moe_absvq4d256_w2_combine_csr: opt("laminar_moe_absvq4d256_w2_combine_csr")?,
+            moe_absvq4096_gate_up_swiglu: opt("laminar_moe_absvq4096_gate_up_swiglu")?,
+            moe_absvq4096_w2_combine: opt("laminar_moe_absvq4096_w2_combine")?,
+            moe_absvq4096_gate_up_swiglu_csr: opt("laminar_moe_absvq4096_gate_up_swiglu_csr")?,
+            moe_absvq4096_w2_combine_csr: opt("laminar_moe_absvq4096_w2_combine_csr")?,
+            moe_absvq8d256_gate_up_swiglu: opt("laminar_moe_absvq8d256_gate_up_swiglu")?,
+            moe_absvq8d256_w2_combine: opt("laminar_moe_absvq8d256_w2_combine")?,
+            moe_absvq8d256_gate_up_swiglu_csr: opt("laminar_moe_absvq8d256_gate_up_swiglu_csr")?,
+            moe_absvq8d256_w2_combine_csr: opt("laminar_moe_absvq8d256_w2_combine_csr")?,
+            moe_absvq8d16_gate_up_swiglu: opt("laminar_moe_absvq8d16_gate_up_swiglu")?,
+            moe_absvq8d16_w2_combine: opt("laminar_moe_absvq8d16_w2_combine")?,
+            moe_absvq8d16_gate_up_swiglu_csr: opt("laminar_moe_absvq8d16_gate_up_swiglu_csr")?,
+            moe_absvq8d16_w2_combine_csr: opt("laminar_moe_absvq8d16_w2_combine_csr")?,
+            moe_qtip_v2_gate_up_csr,
+            moe_qtip_v2_w2_csr,
+            moe_t16_gate_up_csr,
+            moe_t16_w2_csr,
+            t16_luts,
+            glue,
+            _lib: lib,
+        })
+    }
+
+    // -----------------------------------------------------------------------
+    // Canonical Kernel Dispatchers
+    // -----------------------------------------------------------------------
+
+    #[expect(clippy::too_many_arguments, reason = "kernel ABI parameters")]
+    pub(super) fn dispatch_rmsnorm(
+        &self,
+        cmd: &mut MetalCmdEncoder,
+        x: (&MetalBuffer, u64),
+        w: (&MetalBuffer, u64),
+        y: (&MetalBuffer, u64),
+        eps: f32,
+        dim: usize,
+        rows: usize,
+    ) {
+        if rows == 0 {
+            return;
+        }
+        cmd.dispatch(
+            &self.rmsnorm_bf16,
+            (rows as u32, 1, 1),
+            (256, 1, 1),
+            &[x, w, y],
+            Some(&RmsNormParams {
+                eps,
+                dim: dim as u32,
+                rows: rows as u32,
+                plus_one: 0,
+            }),
+        );
+    }
+
+    #[expect(
+        clippy::many_single_char_names,
+        clippy::too_many_lines,
+        reason = "standard GEMM (w, x, y, m, n, k) dispatch across BF16, FP8-B32, and NVFP4"
+    )]
+    pub(super) fn dispatch_linear(
+        &self,
+        cmd: &mut MetalCmdEncoder,
+        w: &MetalLinearWeight,
+        x: (&MetalBuffer, u64),
+        y: (&MetalBuffer, u64),
+        m: usize,
+    ) -> Result<()> {
+        if m == 0 {
+            return Ok(());
+        }
+        match w {
+            MetalLinearWeight::Bf16 {
+                data,
+                out_dim,
+                in_dim,
+            } => {
+                let n = *out_dim;
+                let k = *in_dim;
+                if m > 1 && m <= 16 && n <= 2048 && k >= 1024 {
+                    cmd.dispatch(
+                        &self.gemm_bf16_small_n,
+                        ((n as u32).div_ceil(4), (m as u32).div_ceil(2), 1),
+                        (256, 1, 1),
+                        &[x, data.as_binding(), y],
+                        Some(&GemmBf16Params {
+                            m: m as u32,
+                            n: n as u32,
+                            k: k as u32,
+                        }),
+                    );
+                } else {
+                    let (gx, gy) = if m == 1 {
+                        ((n as u32).div_ceil(4), 1)
+                    } else if m <= 16 && n <= 512 && k >= 1024 {
+                        (n as u32, m as u32)
+                    } else {
+                        ((n as u32).div_ceil(32), (m as u32).div_ceil(16))
+                    };
+                    cmd.dispatch(
+                        &self.gemm_bf16,
+                        (gx, gy, 1),
+                        (128, 1, 1),
+                        &[x, data.as_binding(), y],
+                        Some(&GemmBf16Params {
+                            m: m as u32,
+                            n: n as u32,
+                            k: k as u32,
+                        }),
+                    );
+                }
+            }
+            MetalLinearWeight::Fp8B32Ue8m0 {
+                weight,
+                scale,
+                out_dim,
+                in_dim,
+                s_stride,
+            } => {
+                cmd.dispatch(
+                    &self.gemm_fp8_b32_ue8m0_bf16,
+                    ((*out_dim as u32).div_ceil(4), (m as u32).div_ceil(8), 1),
+                    (128, 1, 1),
+                    &[x, weight.as_binding(), scale.as_binding(), y],
+                    Some(&GemmFp8B32Params {
+                        m: m as u32,
+                        n: *out_dim as u32,
+                        k: *in_dim as u32,
+                        s_stride: *s_stride as u32,
+                    }),
+                );
+            }
+            MetalLinearWeight::Nvfp4 {
+                weight,
+                scale,
+                gs2,
+                out_dim,
+                in_dim,
+            } => {
+                if m == 1 {
+                    let pso = self
+                        .gemv_nvfp4_bf16
+                        .as_ref()
+                        .context("missing laminar_gemv_nvfp4_bf16")?;
+                    cmd.dispatch(
+                        pso,
+                        ((*out_dim as u32).div_ceil(8), 1, 1),
+                        (128, 1, 1),
+                        &[x, weight.as_binding(), scale.as_binding(), y],
+                        Some(&GemvNvfp4Params {
+                            gs2: *gs2,
+                            n: *out_dim as u32,
+                            k: *in_dim as u32,
+                        }),
+                    );
+                } else if self.is_metal4
+                    && m >= 64
+                    && let Some(pso) = self.gemm_nvfp4_prefill_bf16.as_ref()
+                {
+                    cmd.dispatch(
+                        pso,
+                        ((*out_dim as u32).div_ceil(64), (m as u32).div_ceil(128), 1),
+                        (128, 1, 1),
+                        &[x, weight.as_binding(), scale.as_binding(), y],
+                        Some(&GemmNvfp4Params {
+                            gs2: *gs2,
+                            m: m as u32,
+                            n: *out_dim as u32,
+                            k: *in_dim as u32,
+                        }),
+                    );
+                } else {
+                    let pso = self
+                        .gemm_nvfp4_bf16
+                        .as_ref()
+                        .context("missing laminar_gemm_nvfp4_bf16")?;
+                    let tg_x = if self.is_metal4 { 256 } else { 64 };
+                    cmd.dispatch(
+                        pso,
+                        ((*out_dim as u32).div_ceil(16), (m as u32).div_ceil(16), 1),
+                        (tg_x, 1, 1),
+                        &[x, weight.as_binding(), scale.as_binding(), y],
+                        Some(&GemmNvfp4Params {
+                            gs2: *gs2,
+                            m: m as u32,
+                            n: *out_dim as u32,
+                            k: *in_dim as u32,
+                        }),
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "kernel ABI parameters")]
+    pub(super) fn dispatch_gemv_int8_rowwise_f32(
+        &self,
+        cmd: &mut MetalCmdEncoder,
+        x: (&MetalBuffer, u64),
+        w_q: (&MetalBuffer, u64),
+        w_scale: (&MetalBuffer, u64),
+        y_f32: (&MetalBuffer, u64),
+        m: usize,
+        n: usize,
+        k: usize,
+    ) {
+        if m == 0 {
+            return;
+        }
+        cmd.dispatch(
+            &self.gemv_int8_rowwise_f32,
+            ((n as u32).div_ceil(4), (m as u32).div_ceil(4), 1),
+            (128, 1, 1),
+            &[x, w_q, w_scale, y_f32],
+            Some(&GemvInt8RowwiseParams {
+                m: m as u32,
+                n: n as u32,
+                k: k as u32,
+                out_mul: 1.0,
+                softcap: 0.0,
+            }),
+        );
+    }
+
+    pub(super) fn dispatch_head_to_f32(
+        &self,
+        cmd: &mut MetalCmdEncoder,
+        head: &MetalHeadWeight,
+        x: (&MetalBuffer, u64),
+        scratch_bf16: (&MetalBuffer, u64),
+        logits_f32: (&MetalBuffer, u64),
+        m: usize,
+    ) -> Result<()> {
+        match head {
+            MetalHeadWeight::Int8Rowwise {
+                weight,
+                scale,
+                out_dim,
+                in_dim,
+            } => {
+                self.dispatch_gemv_int8_rowwise_f32(
+                    cmd,
+                    x,
+                    weight.as_binding(),
+                    scale.as_binding(),
+                    logits_f32,
+                    m,
+                    *out_dim,
+                    *in_dim,
+                );
+                Ok(())
+            }
+            MetalHeadWeight::Linear(lin) => {
+                self.dispatch_linear(cmd, lin, x, scratch_bf16, m)?;
+                self.glue
+                    .bf16_to_f32_scale(cmd, scratch_bf16, logits_f32, m * lin.out_dim(), 1.0);
+                Ok(())
+            }
+        }
+    }
+
+    pub(super) fn dispatch_add_inplace(
+        &self,
+        cmd: &mut MetalCmdEncoder,
+        a: (&MetalBuffer, u64),
+        b: (&MetalBuffer, u64),
+        n_elems: usize,
+    ) {
+        if n_elems == 0 {
+            return;
+        }
+        cmd.dispatch(
+            &self.add_inplace_bf16,
+            ((n_elems as u32).div_ceil(256), 1, 1),
+            (256, 1, 1),
+            &[a, b],
+            Some(&ElemParams {
+                n_elems: n_elems as u32,
+            }),
+        );
+    }
+
+    pub(super) fn dispatch_clipped_swiglu(
+        &self,
+        cmd: &mut MetalCmdEncoder,
+        gate: (&MetalBuffer, u64),
+        up: (&MetalBuffer, u64),
+        out: (&MetalBuffer, u64),
+        n_elems: usize,
+        limit: f32,
+    ) {
+        if n_elems == 0 {
+            return;
+        }
+        let eff_limit = if limit > 0.0 { limit } else { 1.0e30 };
+        cmd.dispatch(
+            &self.clipped_swiglu_bf16,
+            ((n_elems as u32).div_ceil(256), 1, 1),
+            (256, 1, 1),
+            &[gate, up, out],
+            Some(&ClippedSwiGluParams {
+                n_elems: n_elems as u32,
+                alpha: 1.0,
+                limit: eff_limit,
+                up_offset: 0.0,
+            }),
+        );
+    }
+
+    pub(super) fn dispatch_argmax_f32(
+        &self,
+        cmd: &mut MetalCmdEncoder,
+        logits_f32: (&MetalBuffer, u64),
+        out_ids: (&MetalBuffer, u64),
+        rows: usize,
+        vocab: usize,
+    ) {
+        if rows == 0 {
+            return;
+        }
+        cmd.dispatch(
+            &self.argmax_f32,
+            (rows as u32, 1, 1),
+            (256, 1, 1),
+            &[logits_f32, out_ids],
+            Some(&ArgmaxParams {
+                rows: rows as u32,
+                vocab: vocab as u32,
+            }),
+        );
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "kernel ABI parameters")]
+    pub(super) fn dispatch_topk_f32_i32(
+        &self,
+        cmd: &mut MetalCmdEncoder,
+        scores: (&MetalBuffer, u64),
+        topk_out: (&MetalBuffer, u64),
+        n_rows: usize,
+        len: usize,
+        score_stride: usize,
+        top_k: usize,
+        index_offset: i32,
+    ) {
+        if n_rows == 0 || top_k == 0 {
+            return;
+        }
+        cmd.dispatch(
+            &self.topk_f32_i32,
+            (n_rows as u32, 1, 1),
+            (256, 1, 1),
+            &[scores, topk_out],
+            Some(&TopkF32I32Params {
+                n_rows: n_rows as u32,
+                len: len as u32,
+                score_stride: score_stride as u32,
+                top_k: top_k as u32,
+                index_offset,
+            }),
+        );
+    }
+
+    pub(super) fn dispatch_quant_pack_nvfp4_b16_bf16(
+        &self,
+        cmd: &mut MetalCmdEncoder,
+        src_bf16: (&MetalBuffer, u64),
+        dst_nibbles: (&MetalBuffer, u64),
+        dst_scales: (&MetalBuffer, u64),
+        n_rows: usize,
+        dim: usize,
+    ) {
+        if n_rows == 0 {
+            return;
+        }
+        cmd.dispatch(
+            &self.quant_pack_nvfp4_b16_bf16,
+            (n_rows as u32, 1, 1),
+            (64, 1, 1),
+            &[src_bf16, dst_nibbles, dst_scales],
+            Some(&QuantPackNvfp4Params {
+                n_rows: n_rows as u32,
+                dim: dim as u32,
+            }),
+        );
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "kernel ABI parameters")]
+    pub(super) fn dispatch_mhc_sinkhorn(
+        &self,
+        cmd: &mut MetalCmdEncoder,
+        mixes_f32: (&MetalBuffer, u64),
+        scale_f32: (&MetalBuffer, u64),
+        base_f32: (&MetalBuffer, u64),
+        pre_f32: (&MetalBuffer, u64),
+        post_f32: (&MetalBuffer, u64),
+        comb_f32: (&MetalBuffer, u64),
+        n_tokens: usize,
+        num_streams: usize,
+        sinkhorn_iters: usize,
+        eps: f32,
+    ) {
+        cmd.dispatch(
+            &self.mhc_sinkhorn_f32,
+            (n_tokens as u32, 1, 1),
+            (64, 1, 1),
+            &[mixes_f32, scale_f32, base_f32, pre_f32, post_f32, comb_f32],
+            Some(&MhcSinkhornParams {
+                n_tokens: n_tokens as u32,
+                num_streams: num_streams as u32,
+                sinkhorn_iters: sinkhorn_iters as u32,
+                eps,
+            }),
+        );
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "kernel ABI parameters")]
+    pub(super) fn dispatch_mhc_pre(
+        &self,
+        cmd: &mut MetalCmdEncoder,
+        x: (&MetalBuffer, u64),
+        pre: (&MetalBuffer, u64),
+        y: (&MetalBuffer, u64),
+        n_tokens: usize,
+        num_streams: usize,
+        dim: usize,
+    ) {
+        cmd.dispatch(
+            &self.mhc_pre_bf16,
+            ((dim as u32).div_ceil(256), n_tokens as u32, 1),
+            (256, 1, 1),
+            &[x, pre, y],
+            Some(&MhcPreParams {
+                n_tokens: n_tokens as u32,
+                num_streams: num_streams as u32,
+                dim: dim as u32,
+            }),
+        );
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "kernel ABI parameters")]
+    pub(super) fn dispatch_mhc_pre_rmsnorm(
+        &self,
+        cmd: &mut MetalCmdEncoder,
+        x: (&MetalBuffer, u64),
+        pre: (&MetalBuffer, u64),
+        norm_w: (&MetalBuffer, u64),
+        scratch_collapsed: (&MetalBuffer, u64),
+        y: (&MetalBuffer, u64),
+        n_tokens: usize,
+        num_streams: usize,
+        dim: usize,
+        eps: f32,
+    ) {
+        if let Some(pso) = self.mhc_pre_rmsnorm_bf16.as_ref() {
+            cmd.dispatch(
+                pso,
+                (n_tokens as u32, 1, 1),
+                (256, 1, 1),
+                &[x, pre, norm_w, y],
+                Some(&MhcPreRmsnormParams {
+                    rows: n_tokens as u32,
+                    hc: num_streams as u32,
+                    dim: dim as u32,
+                    eps,
+                }),
+            );
+        } else {
+            self.dispatch_mhc_pre(cmd, x, pre, scratch_collapsed, n_tokens, num_streams, dim);
+            self.dispatch_rmsnorm(cmd, scratch_collapsed, norm_w, y, eps, dim, n_tokens);
+        }
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "kernel ABI parameters")]
+    pub(super) fn dispatch_mhc_post(
+        &self,
+        cmd: &mut MetalCmdEncoder,
+        residual: (&MetalBuffer, u64),
+        branch: (&MetalBuffer, u64),
+        post: (&MetalBuffer, u64),
+        comb: (&MetalBuffer, u64),
+        out: (&MetalBuffer, u64),
+        n_tokens: usize,
+        num_streams: usize,
+        dim: usize,
+    ) {
+        cmd.dispatch(
+            &self.mhc_post_bf16,
+            (
+                (dim as u32).div_ceil(256),
+                num_streams as u32,
+                n_tokens as u32,
+            ),
+            (256, 1, 1),
+            &[residual, branch, post, comb, out],
+            Some(&MhcPostParams {
+                n_tokens: n_tokens as u32,
+                num_streams: num_streams as u32,
+                dim: dim as u32,
+            }),
+        );
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "kernel ABI parameters")]
+    pub(super) fn dispatch_gated_stream_inject(
+        &self,
+        cmd: &mut MetalCmdEncoder,
+        h: (&MetalBuffer, u64),
+        key: (&MetalBuffer, u64),
+        value: (&MetalBuffer, u64),
+        qk_weight: (&MetalBuffer, u64),
+        out: (&MetalBuffer, u64),
+        n_tokens: usize,
+        num_streams: usize,
+        dim: usize,
+        eps: f32,
+        clamp_min: f32,
+    ) {
+        cmd.dispatch(
+            &self.gated_stream_inject_bf16,
+            (n_tokens as u32, num_streams as u32, 1),
+            (256, 1, 1),
+            &[h, key, value, qk_weight, out],
+            Some(&GatedStreamInjectParams {
+                n_tokens: n_tokens as u32,
+                num_streams: num_streams as u32,
+                dim: dim as u32,
+                eps,
+                clamp_min,
+            }),
+        );
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "kernel ABI parameters")]
+    pub(super) fn dispatch_rope_partial(
+        &self,
+        cmd: &mut MetalCmdEncoder,
+        x: (&MetalBuffer, u64),
+        cos: (&MetalBuffer, u64),
+        sin: (&MetalBuffer, u64),
+        pos_ids: (&MetalBuffer, u64),
+        n_tokens: usize,
+        n_heads: usize,
+        head_dim: usize,
+        rope_dim: usize,
+        inverse: bool,
+    ) {
+        if n_tokens == 0 {
+            return;
+        }
+        let rope_offset = head_dim - rope_dim;
+        cmd.dispatch(
+            &self.rope_interleaved_partial_bf16,
+            (n_heads as u32, n_tokens as u32, 1),
+            (64, 1, 1),
+            &[x, cos, sin, pos_ids],
+            Some(&RopePartialParams {
+                n_tokens: n_tokens as u32,
+                n_heads: n_heads as u32,
+                head_dim: head_dim as u32,
+                rope_offset: rope_offset as u32,
+                rope_dim: rope_dim as u32,
+                inverse: u32::from(inverse),
+            }),
+        );
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "kernel ABI parameters")]
+    pub(super) fn dispatch_indexer_score(
+        &self,
+        cmd: &mut MetalCmdEncoder,
+        q: (&MetalBuffer, u64),
+        k: (&MetalBuffer, u64),
+        weights: (&MetalBuffer, u64),
+        scores_out: (&MetalBuffer, u64),
+        n_tokens: usize,
+        n_heads: usize,
+        head_dim: usize,
+        kv_len: usize,
+    ) {
+        if n_tokens == 0 || kv_len == 0 {
+            return;
+        }
+        cmd.dispatch(
+            &self.indexer_score_bf16,
+            (kv_len as u32, n_tokens as u32, 1),
+            (128, 1, 1),
+            &[q, k, weights, scores_out],
+            Some(&IndexerScoreParams {
+                n_tokens: n_tokens as u32,
+                n_heads: n_heads as u32,
+                head_dim: head_dim as u32,
+                kv_len: kv_len as u32,
+            }),
+        );
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "kernel ABI parameters")]
+    pub(super) fn dispatch_sparse_kv_attn_sink(
+        &self,
+        cmd: &mut MetalCmdEncoder,
+        q: (&MetalBuffer, u64),
+        kv: (&MetalBuffer, u64),
+        topk_idxs: (&MetalBuffer, u64),
+        attn_sink: (&MetalBuffer, u64),
+        out: (&MetalBuffer, u64),
+        n_tokens: usize,
+        n_heads: usize,
+        head_dim: usize,
+        kv_len: usize,
+        max_k: usize,
+        softmax_scale: f32,
+    ) {
+        cmd.dispatch(
+            &self.sparse_kv_attn_sink_bf16,
+            (n_heads as u32, n_tokens as u32, 1),
+            (128, 1, 1),
+            &[q, kv, topk_idxs, attn_sink, out],
+            Some(&SparseKvAttnSinkParams {
+                n_tokens: n_tokens as u32,
+                n_heads: n_heads as u32,
+                head_dim: head_dim as u32,
+                kv_len: kv_len as u32,
+                max_k: max_k as u32,
+                softmax_scale,
+            }),
+        );
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "kernel ABI parameters")]
+    pub(super) fn dispatch_sparse_kv_attn_sink_nvfp4(
+        &self,
+        cmd: &mut MetalCmdEncoder,
+        q: (&MetalBuffer, u64),
+        kv_nibbles: (&MetalBuffer, u64),
+        kv_scales: (&MetalBuffer, u64),
+        topk_idxs: (&MetalBuffer, u64),
+        attn_sink: (&MetalBuffer, u64),
+        out: (&MetalBuffer, u64),
+        n_tokens: usize,
+        n_heads: usize,
+        head_dim: usize,
+        kv_len: usize,
+        max_k: usize,
+        softmax_scale: f32,
+    ) {
+        cmd.dispatch(
+            &self.sparse_kv_attn_sink_nvfp4,
+            (n_heads as u32, n_tokens as u32, 1),
+            (128, 1, 1),
+            &[q, kv_nibbles, kv_scales, topk_idxs, attn_sink, out],
+            Some(&SparseKvAttnSinkParams {
+                n_tokens: n_tokens as u32,
+                n_heads: n_heads as u32,
+                head_dim: head_dim as u32,
+                kv_len: kv_len as u32,
+                max_k: max_k as u32,
+                softmax_scale,
+            }),
+        );
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "kernel ABI parameters")]
+    pub(super) fn dispatch_moe_router_group_topk(
+        &self,
+        cmd: &mut MetalCmdEncoder,
+        logits: (&MetalBuffer, u64),
+        bias: (&MetalBuffer, u64),
+        topk_ids: (&MetalBuffer, u64),
+        topk_weights: (&MetalBuffer, u64),
+        n_tokens: usize,
+        num_experts: usize,
+        top_k: usize,
+        scoring: Dsv41ScoringFunc,
+        renorm: bool,
+        routed_scaling_factor: f32,
+    ) {
+        let scoring_mode: u32 = match scoring {
+            Dsv41ScoringFunc::Softmax => 0,
+            Dsv41ScoringFunc::Sigmoid => 1,
+            Dsv41ScoringFunc::SqrtSoftplus => 2,
+        };
+        cmd.dispatch(
+            &self.moe_router_group_topk,
+            (n_tokens as u32, 1, 1),
+            (256, 1, 1),
+            &[logits, bias, topk_ids, topk_weights],
+            Some(&MoeRouterGroupTopkParams {
+                n_tokens: n_tokens as u32,
+                num_experts: num_experts as u32,
+                top_k: top_k as u32,
+                n_group: 1,
+                topk_group: 1,
+                scoring_mode,
+                has_bias: 1,
+                renorm: u32::from(renorm),
+                routed_scaling_factor,
+            }),
+        );
+    }
+
+    pub(super) fn dispatch_moe_csr_group_u32(
+        &self,
+        cmd: &mut MetalCmdEncoder,
+        topk_ids: (&MetalBuffer, u64),
+        csr: &MetalMoeCsrScratch,
+        total_slots: usize,
+        num_experts: usize,
+    ) -> Result<()> {
+        let pso = self
+            .moe_csr_group_u32
+            .as_ref()
+            .context("missing laminar_moe_csr_group_u32")?;
+        cmd.dispatch(
+            pso,
+            (1, 1, 1),
+            (256, 1, 1),
+            &[
+                topk_ids,
+                (&csr.unique_expert_ids, 0),
+                (&csr.csr_offsets, 0),
+                (&csr.sorted_tok_slot, 0),
+                (&csr.num_unique_out, 0),
+            ],
+            Some(&MoeCsrGroupParams {
+                total_slots: total_slots as u32,
+                num_experts: num_experts as u32,
+            }),
+        );
+        Ok(())
+    }
+
+    pub(super) fn dispatch_fwht256_bf16(
+        &self,
+        cmd: &mut MetalCmdEncoder,
+        src: (&MetalBuffer, u64),
+        dst: (&MetalBuffer, u64),
+        rows: usize,
+        k: usize,
+    ) -> Result<()> {
+        let pso = self
+            .fwht256_bf16
+            .as_ref()
+            .context("missing laminar_fwht256_bf16")?;
+        cmd.dispatch(
+            pso,
+            ((k / 256) as u32, rows as u32, 1),
+            (32, 1, 1),
+            &[src, dst],
+            Some(&Fwht256Params {
+                rows: rows as u32,
+                k: k as u32,
+            }),
+        );
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Shared Composite Sub-Blocks (mHC, Grouped Wo, MoE)
+    // -----------------------------------------------------------------------
+
+    #[expect(clippy::too_many_arguments, reason = "shared mHC sub-block")]
+    pub(super) fn run_hc_mixes(
+        &self,
+        cmd: &mut MetalCmdEncoder,
+        ones_hc_dim: &MetalBuffer,
+        h: &MetalBuffer,
+        hc_w: &MetalHcWeights,
+        h_normed: &MetalBuffer,
+        mixes_bf16: &MetalBuffer,
+        mixes_f32: &MetalBuffer,
+        pre_out: &MetalBuffer,
+        post_out: &MetalBuffer,
+        comb_out: &MetalBuffer,
+        seq_len: usize,
+        hc: usize,
+        d: usize,
+        sinkhorn_iters: usize,
+        hc_eps: f32,
+        rms_norm_eps: f32,
+    ) -> Result<()> {
+        let hc_dim = hc * d;
+        let mix_hc = (2 + hc) * hc;
+        self.dispatch_rmsnorm(
+            cmd,
+            (h, 0),
+            (ones_hc_dim, 0),
+            (h_normed, 0),
+            rms_norm_eps,
+            hc_dim,
+            seq_len,
+        );
+        self.dispatch_linear(
+            cmd,
+            &hc_w.fn_w_bf16,
+            (h_normed, 0),
+            (mixes_bf16, 0),
+            seq_len,
+        )?;
+        self.glue
+            .bf16_to_f32_scale(cmd, (mixes_bf16, 0), (mixes_f32, 0), seq_len * mix_hc, 1.0);
+        self.dispatch_mhc_sinkhorn(
+            cmd,
+            (mixes_f32, 0),
+            hc_w.scale.as_binding(),
+            hc_w.base.as_binding(),
+            (pre_out, 0),
+            (post_out, 0),
+            (comb_out, 0),
+            seq_len,
+            hc,
+            sinkhorn_iters,
+            hc_eps,
+        );
+        Ok(())
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "shared grouped Wo sub-block")]
+    pub(super) fn run_grouped_wo(
+        &self,
+        cmd: &mut MetalCmdEncoder,
+        wo_a_groups: &[MetalLinearWeight],
+        wo_b: &MetalLinearWeight,
+        attn_o: &MetalBuffer,
+        wo_proj: &MetalBuffer,
+        wo_g_in: &MetalBuffer,
+        wo_g_out: &MetalBuffer,
+        sub_out: &MetalBuffer,
+        seq_len: usize,
+        nh: usize,
+        hd: usize,
+        o_groups: usize,
+        o_rank: usize,
+    ) -> Result<()> {
+        let group_in = (nh / o_groups) * hd;
+        if seq_len == 1 {
+            for (g, wg) in wo_a_groups.iter().enumerate() {
+                self.dispatch_linear(
+                    cmd,
+                    wg,
+                    (attn_o, (g * group_in * size_of::<u16>()) as u64),
+                    (wo_proj, (g * o_rank * size_of::<u16>()) as u64),
+                    1,
+                )?;
+            }
+        } else {
+            let total_in = nh * hd;
+            let total_proj = o_groups * o_rank;
+            for (g, wg) in wo_a_groups.iter().enumerate() {
+                self.glue.pack_grouped_bf16(
+                    cmd,
+                    (attn_o, 0),
+                    (wo_g_in, 0),
+                    seq_len,
+                    total_in,
+                    g * group_in,
+                    group_in,
+                );
+                self.dispatch_linear(cmd, wg, (wo_g_in, 0), (wo_g_out, 0), seq_len)?;
+                self.glue.unpack_grouped_bf16(
+                    cmd,
+                    (wo_g_out, 0),
+                    (wo_proj, 0),
+                    seq_len,
+                    total_proj,
+                    g * o_rank,
+                    o_rank,
+                );
+            }
+        }
+        self.dispatch_linear(cmd, wo_b, (wo_proj, 0), (sub_out, 0), seq_len)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "dispatches router + all routed MoE expert formats (BF16, NVFP4-PE, MXFP4, AbsVQ, QTIP-V2, T16 K=2..=8) + shared expert"
+    )]
+    pub(super) fn run_moe(
+        &self,
+        cmd: &mut MetalCmdEncoder,
+        moe: &MetalMoeWeights,
+        absvq_cbs: &MetalAbsVqCodebooks,
+        x_in: &MetalBuffer,
+        router_logits_bf16: &MetalBuffer,
+        router_logits_f32: &MetalBuffer,
+        topk_ids: &MetalBuffer,
+        topk_weights: &MetalBuffer,
+        csr: &MetalMoeCsrScratch,
+        expert_hidden: &MetalBuffer,
+        sh_gate: &MetalBuffer,
+        sh_up: &MetalBuffer,
+        sh_act: &MetalBuffer,
+        sh_out: &MetalBuffer,
+        out: &MetalBuffer,
+        seq_len: usize,
+        d: usize,
+        inter: usize,
+        topk_exp: usize,
+        scoring_func: Dsv41ScoringFunc,
+        gate_temp: f32,
+        norm_topk_prob: bool,
+        routed_scaling_factor: f32,
+        swiglu_limit: f32,
+    ) -> Result<()> {
+        let n_exp = moe.gate_weight.out_dim();
+        let top_n = topk_exp.min(n_exp);
+
+        // 1. Router GEMM + temperature scaling + group top-K.
+        self.dispatch_linear(
+            cmd,
+            &moe.gate_weight,
+            (x_in, 0),
+            (router_logits_bf16, 0),
+            seq_len,
+        )?;
+        let inv_t = if (gate_temp - 1.0).abs() < 1e-7 {
+            1.0
+        } else {
+            1.0 / gate_temp.max(1.0e-6)
+        };
+        self.glue.bf16_to_f32_scale(
+            cmd,
+            (router_logits_bf16, 0),
+            (router_logits_f32, 0),
+            seq_len * n_exp,
+            inv_t,
+        );
+        self.dispatch_moe_router_group_topk(
+            cmd,
+            (router_logits_f32, 0),
+            moe.gate_bias.as_binding(),
+            (topk_ids, 0),
+            (topk_weights, 0),
+            seq_len,
+            n_exp,
+            top_n,
+            scoring_func,
+            norm_topk_prob && top_n > 1,
+            routed_scaling_factor,
+        );
+
+        let is_trellis = |w: &MetalExpertWeight| {
+            matches!(
+                w,
+                MetalExpertWeight::QtipV2 { .. } | MetalExpertWeight::T16 { .. }
+            )
+        };
+        let use_csr_w13 = (seq_len > 1 || is_trellis(&moe.experts_w1))
+            && n_exp <= 512
+            && self.moe_csr_group_u32.is_some()
+            && !matches!(moe.experts_w1, MetalExpertWeight::Bf16 { .. });
+        let use_csr_w2 = (seq_len > 1 || is_trellis(&moe.experts_w2))
+            && n_exp <= 512
+            && self.moe_csr_group_u32.is_some()
+            && !matches!(moe.experts_w2, MetalExpertWeight::Bf16 { .. });
+        if use_csr_w13 || use_csr_w2 {
+            self.dispatch_moe_csr_group_u32(cmd, (topk_ids, 0), csr, seq_len * top_n, n_exp)?;
+        }
+        let max_unique = (seq_len * top_n).min(n_exp) as u32;
+        let gate_up_grid = ((inter as u32).div_ceil(4), top_n as u32, seq_len as u32);
+        let gate_up_csr_grid = ((inter as u32).div_ceil(4), max_unique, 1);
+
+        // 2. Routed experts Gate + Up + Clamped SwiGLU.
+        match (&moe.experts_w1, &moe.experts_w3) {
+            (MetalExpertWeight::Bf16 { data: wg }, MetalExpertWeight::Bf16 { data: wu }) => {
+                let pso = self
+                    .moe_bf16_gate_up_swiglu
+                    .as_ref()
+                    .context("missing laminar_moe_bf16_gate_up_swiglu")?;
+                cmd.dispatch(
+                    pso,
+                    gate_up_grid,
+                    (128, 1, 1),
+                    &[
+                        (x_in, 0),
+                        (topk_ids, 0),
+                        wg.as_binding(),
+                        wu.as_binding(),
+                        (expert_hidden, 0),
+                    ],
+                    Some(&MoeBf16GateUpParams {
+                        num_tokens: seq_len as u32,
+                        topk: top_n as u32,
+                        hidden_dim: d as u32,
+                        inter_dim: inter as u32,
+                    }),
+                );
+            }
+            (
+                MetalExpertWeight::Nvfp4Pe {
+                    weight: wq1,
+                    scale: ws1,
+                    gs2: gs1,
+                },
+                MetalExpertWeight::Nvfp4Pe {
+                    weight: wq3,
+                    scale: ws3,
+                    gs2: gs3,
+                },
+            ) => {
+                if use_csr_w13 && let Some(pso) = self.moe_nvfp4_pe_gate_up_swiglu_csr.as_ref() {
+                    cmd.dispatch(
+                        pso,
+                        gate_up_csr_grid,
+                        (128, 1, 1),
+                        &[
+                            (x_in, 0),
+                            (&csr.unique_expert_ids, 0),
+                            (&csr.csr_offsets, 0),
+                            (&csr.sorted_tok_slot, 0),
+                            (&csr.num_unique_out, 0),
+                            wq1.as_binding(),
+                            ws1.as_binding(),
+                            gs1.as_binding(),
+                            wq3.as_binding(),
+                            ws3.as_binding(),
+                            gs3.as_binding(),
+                            (expert_hidden, 0),
+                        ],
+                        Some(&MoeQuantGateUpParams {
+                            num_tokens: seq_len as u32,
+                            topk: top_n as u32,
+                            hidden_dim: d as u32,
+                            inter_dim: inter as u32,
+                            swiglu_limit,
+                        }),
+                    );
+                } else {
+                    let pso = self
+                        .moe_nvfp4_pe_gate_up_swiglu
+                        .as_ref()
+                        .context("missing laminar_moe_nvfp4_pe_gate_up_swiglu")?;
+                    cmd.dispatch(
+                        pso,
+                        gate_up_grid,
+                        (128, 1, 1),
+                        &[
+                            (x_in, 0),
+                            (topk_ids, 0),
+                            wq1.as_binding(),
+                            ws1.as_binding(),
+                            gs1.as_binding(),
+                            wq3.as_binding(),
+                            ws3.as_binding(),
+                            gs3.as_binding(),
+                            (expert_hidden, 0),
+                        ],
+                        Some(&MoeQuantGateUpParams {
+                            num_tokens: seq_len as u32,
+                            topk: top_n as u32,
+                            hidden_dim: d as u32,
+                            inter_dim: inter as u32,
+                            swiglu_limit,
+                        }),
+                    );
+                }
+            }
+            (
+                MetalExpertWeight::Mxfp4 {
+                    weight: wq1,
+                    scale: ws1,
+                },
+                MetalExpertWeight::Mxfp4 {
+                    weight: wq3,
+                    scale: ws3,
+                },
+            ) => {
+                if use_csr_w13 && let Some(pso) = self.moe_mxfp4_gate_up_swiglu_csr.as_ref() {
+                    cmd.dispatch(
+                        pso,
+                        gate_up_csr_grid,
+                        (128, 1, 1),
+                        &[
+                            (x_in, 0),
+                            (&csr.unique_expert_ids, 0),
+                            (&csr.csr_offsets, 0),
+                            (&csr.sorted_tok_slot, 0),
+                            (&csr.num_unique_out, 0),
+                            wq1.as_binding(),
+                            ws1.as_binding(),
+                            wq3.as_binding(),
+                            ws3.as_binding(),
+                            (expert_hidden, 0),
+                        ],
+                        Some(&MoeQuantGateUpParams {
+                            num_tokens: seq_len as u32,
+                            topk: top_n as u32,
+                            hidden_dim: d as u32,
+                            inter_dim: inter as u32,
+                            swiglu_limit,
+                        }),
+                    );
+                } else {
+                    let pso = self
+                        .moe_mxfp4_gate_up_swiglu
+                        .as_ref()
+                        .context("missing laminar_moe_mxfp4_gate_up_swiglu")?;
+                    cmd.dispatch(
+                        pso,
+                        gate_up_grid,
+                        (128, 1, 1),
+                        &[
+                            (x_in, 0),
+                            (topk_ids, 0),
+                            wq1.as_binding(),
+                            ws1.as_binding(),
+                            wq3.as_binding(),
+                            ws3.as_binding(),
+                            (expert_hidden, 0),
+                        ],
+                        Some(&MoeQuantGateUpParams {
+                            num_tokens: seq_len as u32,
+                            topk: top_n as u32,
+                            hidden_dim: d as u32,
+                            inter_dim: inter as u32,
+                            swiglu_limit,
+                        }),
+                    );
+                }
+            }
+            (
+                MetalExpertWeight::T16 {
+                    k_bits: k1,
+                    codes: c1,
+                    scales: s1,
+                    group_shift: gs1,
+                },
+                MetalExpertWeight::T16 {
+                    k_bits: k3,
+                    codes: c3,
+                    scales: s3,
+                    group_shift: gs3,
+                },
+            ) => {
+                ensure!(k1 == k3, "T16 w1/w3 k_bits mismatch ({k1} != {k3})");
+                ensure!(
+                    gs1 == gs3,
+                    "T16 w1/w3 group_shift mismatch ({gs1} != {gs3})"
+                );
+                let idx = (*k1 as usize).checked_sub(2).context("T16 k_bits < 2")?;
+                let pso = self.moe_t16_gate_up_csr[idx]
+                    .as_ref()
+                    .with_context(|| format!("missing laminar_moe_t16_k{k1}_gate_up_swiglu_csr"))?;
+                let (x_bind, pre_rot) = if self.fwht256_bf16.is_some() {
+                    self.dispatch_fwht256_bf16(cmd, (x_in, 0), (&csr.x_rot_bf16, 0), seq_len, d)?;
+                    ((&csr.x_rot_bf16, 0), 1u32)
+                } else {
+                    ((x_in, 0), 0u32)
+                };
+                cmd.dispatch(
+                    pso,
+                    gate_up_csr_grid,
+                    (128, 1, 1),
+                    &[
+                        x_bind,
+                        (&csr.unique_expert_ids, 0),
+                        (&csr.csr_offsets, 0),
+                        (&csr.sorted_tok_slot, 0),
+                        (&csr.num_unique_out, 0),
+                        c1.as_binding(),
+                        s1.as_binding(),
+                        c3.as_binding(),
+                        s3.as_binding(),
+                        (&self.t16_luts[idx], 0),
+                        (expert_hidden, 0),
+                    ],
+                    Some(&MoeAbsvqGateUpCsrParams {
+                        num_tokens: seq_len as u32,
+                        topk: top_n as u32,
+                        hidden_dim: d as u32,
+                        inter_dim: inter as u32,
+                        group_shift: *gs1,
+                        swiglu_limit,
+                        pre_rotated: pre_rot,
+                    }),
+                );
+            }
+            (
+                MetalExpertWeight::QtipV2 {
+                    k_bits: k1,
+                    codes: c1,
+                    scales: s1,
+                    group_shift: gs1,
+                },
+                MetalExpertWeight::QtipV2 {
+                    k_bits: k3,
+                    codes: c3,
+                    scales: s3,
+                    group_shift: gs3,
+                },
+            ) => {
+                ensure!(k1 == k3 && gs1 == gs3, "QTIP-V2 w1/w3 mismatch");
+                let idx = (*k1 as usize).checked_sub(3).context("QTIP k_bits < 3")?;
+                let pso = self.moe_qtip_v2_gate_up_csr[idx]
+                    .as_ref()
+                    .with_context(|| {
+                        format!("missing laminar_moe_qtip_v2_k{k1}_gate_up_swiglu_csr")
+                    })?;
+                let (x_bind, pre_rot) = if self.fwht256_bf16.is_some() {
+                    self.dispatch_fwht256_bf16(cmd, (x_in, 0), (&csr.x_rot_bf16, 0), seq_len, d)?;
+                    ((&csr.x_rot_bf16, 0), 1u32)
+                } else {
+                    ((x_in, 0), 0u32)
+                };
+                cmd.dispatch(
+                    pso,
+                    gate_up_csr_grid,
+                    (128, 1, 1),
+                    &[
+                        x_bind,
+                        (&csr.unique_expert_ids, 0),
+                        (&csr.csr_offsets, 0),
+                        (&csr.sorted_tok_slot, 0),
+                        (&csr.num_unique_out, 0),
+                        c1.as_binding(),
+                        s1.as_binding(),
+                        c3.as_binding(),
+                        s3.as_binding(),
+                        (&absvq_cbs.cb_8d16, 0),
+                        (expert_hidden, 0),
+                    ],
+                    Some(&MoeAbsvqGateUpCsrParams {
+                        num_tokens: seq_len as u32,
+                        topk: top_n as u32,
+                        hidden_dim: d as u32,
+                        inter_dim: inter as u32,
+                        group_shift: *gs1,
+                        swiglu_limit,
+                        pre_rotated: pre_rot,
+                    }),
+                );
+            }
+            (
+                MetalExpertWeight::AbsVq {
+                    kind: k1,
+                    codes: c1,
+                    scales: s1,
+                    group_shift: gs1,
+                },
+                MetalExpertWeight::AbsVq {
+                    kind: k3,
+                    codes: c3,
+                    scales: s3,
+                    group_shift: gs3,
+                },
+            ) => {
+                ensure!(k1 == k3 && gs1 == gs3, "AbsVQ w1/w3 mismatch");
+                let (cb, pso_csr, pso_direct) = self.absvq_gate_up_pipes(*k1, absvq_cbs);
+                if use_csr_w13 && let Some(pso) = pso_csr {
+                    let (x_bind, pre_rot) = if self.fwht256_bf16.is_some() {
+                        self.dispatch_fwht256_bf16(
+                            cmd,
+                            (x_in, 0),
+                            (&csr.x_rot_bf16, 0),
+                            seq_len,
+                            d,
+                        )?;
+                        ((&csr.x_rot_bf16, 0), 1u32)
+                    } else {
+                        ((x_in, 0), 0u32)
+                    };
+                    cmd.dispatch(
+                        pso,
+                        gate_up_csr_grid,
+                        (128, 1, 1),
+                        &[
+                            x_bind,
+                            (&csr.unique_expert_ids, 0),
+                            (&csr.csr_offsets, 0),
+                            (&csr.sorted_tok_slot, 0),
+                            (&csr.num_unique_out, 0),
+                            c1.as_binding(),
+                            s1.as_binding(),
+                            c3.as_binding(),
+                            s3.as_binding(),
+                            (cb, 0),
+                            (expert_hidden, 0),
+                        ],
+                        Some(&MoeAbsvqGateUpCsrParams {
+                            num_tokens: seq_len as u32,
+                            topk: top_n as u32,
+                            hidden_dim: d as u32,
+                            inter_dim: inter as u32,
+                            group_shift: *gs1,
+                            swiglu_limit,
+                            pre_rotated: pre_rot,
+                        }),
+                    );
+                } else {
+                    let pso = pso_direct.context("missing AbsVQ gate_up Metal pipeline")?;
+                    cmd.dispatch(
+                        pso,
+                        gate_up_grid,
+                        (128, 1, 1),
+                        &[
+                            (x_in, 0),
+                            (topk_ids, 0),
+                            c1.as_binding(),
+                            s1.as_binding(),
+                            c3.as_binding(),
+                            s3.as_binding(),
+                            (cb, 0),
+                            (expert_hidden, 0),
+                        ],
+                        Some(&MoeAbsvqGateUpDirectParams {
+                            num_tokens: seq_len as u32,
+                            topk: top_n as u32,
+                            hidden_dim: d as u32,
+                            inter_dim: inter as u32,
+                            group_shift: *gs1,
+                            swiglu_limit,
+                        }),
+                    );
+                }
+            }
+            _ => bail!("mismatched Metal expert w1/w3 pair format"),
+        }
+
+        // 3. Routed experts W2 + weighted combine.
+        let down_grid = ((d as u32).div_ceil(4), seq_len as u32, 1);
+        let down_csr_grid = ((d as u32).div_ceil(4), (seq_len as u32).div_ceil(8), 1);
+        match &moe.experts_w2 {
+            MetalExpertWeight::Bf16 { data: w2 } => {
+                let pso = self
+                    .moe_bf16_down_combine
+                    .as_ref()
+                    .context("missing laminar_moe_bf16_down_combine")?;
+                cmd.dispatch(
+                    pso,
+                    down_grid,
+                    (128, 1, 1),
+                    &[
+                        (expert_hidden, 0),
+                        (topk_ids, 0),
+                        (topk_weights, 0),
+                        w2.as_binding(),
+                        (out, 0),
+                    ],
+                    Some(&MoeBf16DownParams {
+                        num_tokens: seq_len as u32,
+                        topk: top_n as u32,
+                        latent_dim: d as u32,
+                        hidden_dim: inter as u32,
+                    }),
+                );
+            }
+            MetalExpertWeight::Nvfp4Pe {
+                weight: w2q,
+                scale: w2s,
+                gs2: w2g,
+            } => {
+                if use_csr_w2 && let Some(pso) = self.moe_nvfp4_pe_w2_combine_csr.as_ref() {
+                    cmd.dispatch(
+                        pso,
+                        down_csr_grid,
+                        (128, 1, 1),
+                        &[
+                            (expert_hidden, 0),
+                            (topk_weights, 0),
+                            (&csr.unique_expert_ids, 0),
+                            (&csr.csr_offsets, 0),
+                            (&csr.sorted_tok_slot, 0),
+                            (&csr.num_unique_out, 0),
+                            w2q.as_binding(),
+                            w2s.as_binding(),
+                            w2g.as_binding(),
+                            (out, 0),
+                        ],
+                        Some(&MoeBf16DownParams {
+                            num_tokens: seq_len as u32,
+                            topk: top_n as u32,
+                            latent_dim: d as u32,
+                            hidden_dim: inter as u32,
+                        }),
+                    );
+                } else {
+                    let pso = self
+                        .moe_nvfp4_pe_w2_combine
+                        .as_ref()
+                        .context("missing laminar_moe_nvfp4_pe_w2_combine")?;
+                    cmd.dispatch(
+                        pso,
+                        down_grid,
+                        (128, 1, 1),
+                        &[
+                            (expert_hidden, 0),
+                            (topk_ids, 0),
+                            (topk_weights, 0),
+                            w2q.as_binding(),
+                            w2s.as_binding(),
+                            w2g.as_binding(),
+                            (out, 0),
+                        ],
+                        Some(&MoeBf16DownParams {
+                            num_tokens: seq_len as u32,
+                            topk: top_n as u32,
+                            latent_dim: d as u32,
+                            hidden_dim: inter as u32,
+                        }),
+                    );
+                }
+            }
+            MetalExpertWeight::Mxfp4 {
+                weight: w2q,
+                scale: w2s,
+            } => {
+                if use_csr_w2 && let Some(pso) = self.moe_mxfp4_w2_combine_csr.as_ref() {
+                    cmd.dispatch(
+                        pso,
+                        down_csr_grid,
+                        (128, 1, 1),
+                        &[
+                            (expert_hidden, 0),
+                            (topk_weights, 0),
+                            (&csr.unique_expert_ids, 0),
+                            (&csr.csr_offsets, 0),
+                            (&csr.sorted_tok_slot, 0),
+                            (&csr.num_unique_out, 0),
+                            w2q.as_binding(),
+                            w2s.as_binding(),
+                            (out, 0),
+                        ],
+                        Some(&MoeBf16DownParams {
+                            num_tokens: seq_len as u32,
+                            topk: top_n as u32,
+                            latent_dim: d as u32,
+                            hidden_dim: inter as u32,
+                        }),
+                    );
+                } else {
+                    let pso = self
+                        .moe_mxfp4_w2_combine
+                        .as_ref()
+                        .context("missing laminar_moe_mxfp4_w2_combine")?;
+                    cmd.dispatch(
+                        pso,
+                        down_grid,
+                        (128, 1, 1),
+                        &[
+                            (expert_hidden, 0),
+                            (topk_ids, 0),
+                            (topk_weights, 0),
+                            w2q.as_binding(),
+                            w2s.as_binding(),
+                            (out, 0),
+                        ],
+                        Some(&MoeBf16DownParams {
+                            num_tokens: seq_len as u32,
+                            topk: top_n as u32,
+                            latent_dim: d as u32,
+                            hidden_dim: inter as u32,
+                        }),
+                    );
+                }
+            }
+            MetalExpertWeight::T16 {
+                k_bits,
+                codes: c2,
+                scales: s2,
+                group_shift,
+            } => {
+                let idx = (*k_bits as usize)
+                    .checked_sub(2)
+                    .context("T16 k_bits < 2")?;
+                let pso = self.moe_t16_w2_csr[idx]
+                    .as_ref()
+                    .with_context(|| format!("missing laminar_moe_t16_k{k_bits}_w2_combine_csr"))?;
+                let (eh_bind, pre_rot) = if self.fwht256_bf16.is_some() {
+                    self.dispatch_fwht256_bf16(
+                        cmd,
+                        (expert_hidden, 0),
+                        (&csr.eh_rot_bf16, 0),
+                        seq_len * top_n,
+                        inter,
+                    )?;
+                    ((&csr.eh_rot_bf16, 0), 1u32)
+                } else {
+                    ((expert_hidden, 0), 0u32)
+                };
+                cmd.dispatch(
+                    pso,
+                    down_csr_grid,
+                    (128, 1, 1),
+                    &[
+                        eh_bind,
+                        (topk_weights, 0),
+                        (&csr.unique_expert_ids, 0),
+                        (&csr.csr_offsets, 0),
+                        (&csr.sorted_tok_slot, 0),
+                        (&csr.num_unique_out, 0),
+                        c2.as_binding(),
+                        s2.as_binding(),
+                        (&self.t16_luts[idx], 0),
+                        (out, 0),
+                    ],
+                    Some(&MoeAbsvqDownCsrParams {
+                        num_tokens: seq_len as u32,
+                        topk: top_n as u32,
+                        latent_dim: d as u32,
+                        hidden_dim: inter as u32,
+                        group_shift: *group_shift,
+                        pre_rotated: pre_rot,
+                    }),
+                );
+            }
+            MetalExpertWeight::QtipV2 {
+                k_bits,
+                codes: c2,
+                scales: s2,
+                group_shift,
+            } => {
+                let idx = (*k_bits as usize)
+                    .checked_sub(3)
+                    .context("QTIP k_bits < 3")?;
+                let pso = self.moe_qtip_v2_w2_csr[idx].as_ref().with_context(|| {
+                    format!("missing laminar_moe_qtip_v2_k{k_bits}_w2_combine_csr")
+                })?;
+                let (eh_bind, pre_rot) = if self.fwht256_bf16.is_some() {
+                    self.dispatch_fwht256_bf16(
+                        cmd,
+                        (expert_hidden, 0),
+                        (&csr.eh_rot_bf16, 0),
+                        seq_len * top_n,
+                        inter,
+                    )?;
+                    ((&csr.eh_rot_bf16, 0), 1u32)
+                } else {
+                    ((expert_hidden, 0), 0u32)
+                };
+                cmd.dispatch(
+                    pso,
+                    down_csr_grid,
+                    (128, 1, 1),
+                    &[
+                        eh_bind,
+                        (topk_weights, 0),
+                        (&csr.unique_expert_ids, 0),
+                        (&csr.csr_offsets, 0),
+                        (&csr.sorted_tok_slot, 0),
+                        (&csr.num_unique_out, 0),
+                        c2.as_binding(),
+                        s2.as_binding(),
+                        (&absvq_cbs.cb_8d16, 0),
+                        (out, 0),
+                    ],
+                    Some(&MoeAbsvqDownCsrParams {
+                        num_tokens: seq_len as u32,
+                        topk: top_n as u32,
+                        latent_dim: d as u32,
+                        hidden_dim: inter as u32,
+                        group_shift: *group_shift,
+                        pre_rotated: pre_rot,
+                    }),
+                );
+            }
+            MetalExpertWeight::AbsVq {
+                kind,
+                codes: c2,
+                scales: s2,
+                group_shift,
+            } => {
+                let (cb, pso_csr, pso_direct) = self.absvq_down_pipes(*kind, absvq_cbs);
+                if use_csr_w2 && let Some(pso) = pso_csr {
+                    let (eh_bind, pre_rot) = if self.fwht256_bf16.is_some() {
+                        self.dispatch_fwht256_bf16(
+                            cmd,
+                            (expert_hidden, 0),
+                            (&csr.eh_rot_bf16, 0),
+                            seq_len * top_n,
+                            inter,
+                        )?;
+                        ((&csr.eh_rot_bf16, 0), 1u32)
+                    } else {
+                        ((expert_hidden, 0), 0u32)
+                    };
+                    cmd.dispatch(
+                        pso,
+                        down_csr_grid,
+                        (128, 1, 1),
+                        &[
+                            eh_bind,
+                            (topk_weights, 0),
+                            (&csr.unique_expert_ids, 0),
+                            (&csr.csr_offsets, 0),
+                            (&csr.sorted_tok_slot, 0),
+                            (&csr.num_unique_out, 0),
+                            c2.as_binding(),
+                            s2.as_binding(),
+                            (cb, 0),
+                            (out, 0),
+                        ],
+                        Some(&MoeAbsvqDownCsrParams {
+                            num_tokens: seq_len as u32,
+                            topk: top_n as u32,
+                            latent_dim: d as u32,
+                            hidden_dim: inter as u32,
+                            group_shift: *group_shift,
+                            pre_rotated: pre_rot,
+                        }),
+                    );
+                } else {
+                    let pso = pso_direct.context("missing AbsVQ w2_combine Metal pipeline")?;
+                    cmd.dispatch(
+                        pso,
+                        down_grid,
+                        (128, 1, 1),
+                        &[
+                            (expert_hidden, 0),
+                            (topk_ids, 0),
+                            (topk_weights, 0),
+                            c2.as_binding(),
+                            s2.as_binding(),
+                            (cb, 0),
+                            (out, 0),
+                        ],
+                        Some(&MoeAbsvqDownDirectParams {
+                            num_tokens: seq_len as u32,
+                            topk: top_n as u32,
+                            latent_dim: d as u32,
+                            hidden_dim: inter as u32,
+                            group_shift: *group_shift,
+                        }),
+                    );
+                }
+            }
+        }
+
+        // 4. Shared expert + residual add into `out`.
+        self.dispatch_linear(cmd, &moe.shared_w1, (x_in, 0), (sh_gate, 0), seq_len)?;
+        self.dispatch_linear(cmd, &moe.shared_w3, (x_in, 0), (sh_up, 0), seq_len)?;
+        self.dispatch_clipped_swiglu(
+            cmd,
+            (sh_gate, 0),
+            (sh_up, 0),
+            (sh_act, 0),
+            seq_len * inter,
+            swiglu_limit,
+        );
+        self.dispatch_linear(cmd, &moe.shared_w2, (sh_act, 0), (sh_out, 0), seq_len)?;
+        self.dispatch_add_inplace(cmd, (out, 0), (sh_out, 0), seq_len * d);
+        Ok(())
+    }
+
+    fn absvq_gate_up_pipes<'a>(
+        &'a self,
+        kind: super::weights::AbsVqKind,
+        cbs: &'a MetalAbsVqCodebooks,
+    ) -> (
+        &'a MetalBuffer,
+        Option<&'a MetalPipeline>,
+        Option<&'a MetalPipeline>,
+    ) {
+        use super::weights::AbsVqKind;
+        match kind {
+            AbsVqKind::D4_256 => (
+                &cbs.cb_4d256,
+                self.moe_absvq4d256_gate_up_swiglu_csr.as_ref(),
+                self.moe_absvq4d256_gate_up_swiglu.as_ref(),
+            ),
+            AbsVqKind::D8_4096 => (
+                &cbs.cb_4096,
+                self.moe_absvq4096_gate_up_swiglu_csr.as_ref(),
+                self.moe_absvq4096_gate_up_swiglu.as_ref(),
+            ),
+            AbsVqKind::D8_256 => (
+                &cbs.cb_8d256,
+                self.moe_absvq8d256_gate_up_swiglu_csr.as_ref(),
+                self.moe_absvq8d256_gate_up_swiglu.as_ref(),
+            ),
+            AbsVqKind::D8_16 => (
+                &cbs.cb_8d16,
+                self.moe_absvq8d16_gate_up_swiglu_csr.as_ref(),
+                self.moe_absvq8d16_gate_up_swiglu.as_ref(),
+            ),
+        }
+    }
+
+    fn absvq_down_pipes<'a>(
+        &'a self,
+        kind: super::weights::AbsVqKind,
+        cbs: &'a MetalAbsVqCodebooks,
+    ) -> (
+        &'a MetalBuffer,
+        Option<&'a MetalPipeline>,
+        Option<&'a MetalPipeline>,
+    ) {
+        use super::weights::AbsVqKind;
+        match kind {
+            AbsVqKind::D4_256 => (
+                &cbs.cb_4d256,
+                self.moe_absvq4d256_w2_combine_csr.as_ref(),
+                self.moe_absvq4d256_w2_combine.as_ref(),
+            ),
+            AbsVqKind::D8_4096 => (
+                &cbs.cb_4096,
+                self.moe_absvq4096_w2_combine_csr.as_ref(),
+                self.moe_absvq4096_w2_combine.as_ref(),
+            ),
+            AbsVqKind::D8_256 => (
+                &cbs.cb_8d256,
+                self.moe_absvq8d256_w2_combine_csr.as_ref(),
+                self.moe_absvq8d256_w2_combine.as_ref(),
+            ),
+            AbsVqKind::D8_16 => (
+                &cbs.cb_8d16,
+                self.moe_absvq8d16_w2_combine_csr.as_ref(),
+                self.moe_absvq8d16_w2_combine.as_ref(),
+            ),
+        }
+    }
+}

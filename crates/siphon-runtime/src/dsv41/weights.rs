@@ -11,7 +11,6 @@ use std::{
 
 use anyhow::{Context as _, Result, bail, ensure};
 use half::{bf16, f16};
-#[cfg(any(target_os = "linux", target_os = "windows"))]
 use memmap2::Mmap;
 use serde_json::Value;
 
@@ -1250,12 +1249,11 @@ pub(crate) fn read_exact_at_file(file: &File, offset: u64, buf: &mut [u8]) -> st
 
 /// Hints random-access I/O (`POSIX_FADV_RANDOM`) on Linux so small row-wise mmap lookups (such as
 /// `embed.weight`) do not trigger speculative page-cache readahead.
-#[cfg(any(target_os = "linux", target_os = "windows"))]
 #[cfg_attr(
     not(target_os = "linux"),
     expect(
         unused_variables,
-        reason = "posix_fadvise is a Linux-only kernel hint; no-op on Windows"
+        reason = "posix_fadvise is a Linux-only kernel hint; no-op on macOS/Windows"
     )
 )]
 pub(crate) fn fadvise_shard_random(file: &File) {
@@ -1263,7 +1261,6 @@ pub(crate) fn fadvise_shard_random(file: &File) {
     fadvise_shard(file, POSIX_FADV_RANDOM);
 }
 
-#[cfg(any(target_os = "linux", target_os = "windows"))]
 pub(crate) struct StandaloneMmapBf162d {
     pub file: File,
     pub mmap: Mmap,
@@ -1385,7 +1382,6 @@ impl SafetensorsShardIndex {
     }
 
     /// Returns metadata for `name` without reading any weight bytes.
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
     pub(crate) fn tensor_loc(&self, name: &str) -> Result<TensorLoc> {
         self.tensors
             .get(name)
@@ -1445,7 +1441,6 @@ impl SafetensorsShardIndex {
     ///
     /// Returns `Ok(None)` if the tensor exists but is not `BF16` (caller falls back to
     /// `load_linear` -> `HostVec`).
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
     pub(crate) fn open_standalone_mmap_bf16_2d(
         &self,
         name: &str,
@@ -2190,7 +2185,6 @@ impl SafetensorsShardIndex {
     /// and any bundled `mtp.*` layers from safetensors headers + manifest alone (0 bytes read).
     ///
     /// Returns `(has_bf16, has_absvq, has_mxfp4, has_nvfp4_pe)`.
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
     #[must_use]
     pub(crate) fn detect_dsv41_moe_families(
         &self,

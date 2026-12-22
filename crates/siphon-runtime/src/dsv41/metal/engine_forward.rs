@@ -1,0 +1,1418 @@
+//! DeepSeek-V4.1 Apple Silicon Metal forward pass — single batched `MetalCmdEncoder` across
+//! all layers (zero mid-step flushes whenever `dflash_tap_layers` is empty and `cand_topk <= 512`).
+
+use std::collections::BTreeMap;
+
+use anyhow::{Result, ensure};
+use half::bf16;
+
+use super::engine::{Dsv41MetalEngine, FastMetalStageResult, MetalForwardMode};
+use super::state::{Dsv41MetalState, MetalCacheSnapshot};
+use super::{
+    bf16_bits_slice_to_f32, f32_slice_as_bytes, f32_slice_to_bf16_bits, i32_slice_as_bytes,
+    u16_slice_as_bytes,
+};
+use crate::dsv41::{Dsv41CaptureOpts, Dsv41EngramTable, Dsv41StageBoundary, Dsv41StageOutput};
+use crate::nvfp4_host::bf16_bits_to_f32;
+
+impl Dsv41MetalEngine {
+    /// Runs this stage on Apple Silicon Metal over `seq_len` tokens starting at `start_pos`.
+    pub fn forward_stage_metal(
+        &self,
+        state: &mut Dsv41MetalState,
+        input_ids: Option<&[u32]>,
+        boundary_in: Option<&Dsv41StageBoundary>,
+        start_pos: usize,
+        capture: &Dsv41CaptureOpts,
+    ) -> Result<Dsv41StageOutput> {
+        Ok(self
+            .forward_stage_metal_internal(
+                state,
+                input_ids,
+                boundary_in,
+                start_pos,
+                capture,
+                MetalForwardMode::HostFull,
+            )?
+            .output)
+    }
+
+    /// Unified Metal stage forward supporting both full host logits and zero-overhead GPU argmax.
+    #[expect(
+        clippy::too_many_lines,
+        clippy::similar_names,
+        reason = "orchestrates single-command-buffer Metal forward across Engram, mHC, SWA/Compressor/Indexer/SparseAttn, MoE, and LM head"
+    )]
+    pub(super) fn forward_stage_metal_internal(
+        &self,
+        state: &mut Dsv41MetalState,
+        input_ids: Option<&[u32]>,
+        boundary_in: Option<&Dsv41StageBoundary>,
+        start_pos: usize,
+        capture: &Dsv41CaptureOpts,
+        fwd_mode: MetalForwardMode,
+    ) -> Result<FastMetalStageResult> {
+        let cfg = &self.config;
+        let dev = &self.dev;
+        let kernels = &self.kernels;
+        let d = cfg.hidden_size;
+        let hc = cfg.hc_mult;
+        let nh = cfg.num_attention_heads;
+        let hd = cfg.head_dim;
+        let qr_dim = cfg.q_lora_rank;
+        let rope_dim = cfg.qk_rope_head_dim;
+        let win = cfg.sliding_window;
+        let inter = cfg.moe_intermediate_size;
+        let scale = 1.0 / (hd as f32).sqrt();
+        let kv_nvfp4 = self.options.kv_nvfp4;
+        let is_first = self.stage_start == 0;
+        let is_last = self.stage_end == cfg.num_hidden_layers;
+
+        ensure!(
+            start_pos == state.seq_len,
+            "start_pos ({start_pos}) != state.seq_len ({})",
+            state.seq_len
+        );
+
+        let seq_len = if is_first {
+            let toks = input_ids.ok_or_else(|| anyhow::anyhow!("stage 0 requires input_ids"))?;
+            ensure!(!toks.is_empty(), "seq_len must be positive");
+            toks.len()
+        } else {
+            let b = boundary_in
+                .ok_or_else(|| anyhow::anyhow!("downstream stage requires boundary_in"))?;
+            ensure!(
+                b.hc_mult == hc && b.dim == d && b.seq_len > 0,
+                "invalid stage boundary"
+            );
+            b.seq_len
+        };
+
+        let want_all_rows = matches!(
+            fwd_mode,
+            MetalForwardMode::GpuArgmaxAll | MetalForwardMode::GpuLogitsAll
+        ) || (fwd_mode == MetalForwardMode::HostFull && capture.full_logits);
+        let run_argmax = matches!(
+            fwd_mode,
+            MetalForwardMode::GpuArgmaxLast | MetalForwardMode::GpuArgmaxAll
+        );
+        let n_logit_rows = if want_all_rows { seq_len } else { 1 };
+
+        // -------------------------------------------------------------------
+        // Pre-grow ALL Metal buffers BEFORE opening `MetalCmdEncoder` so no
+        // `MetalBuffer` is ever reallocated while an unretained command buffer
+        // is encoding!
+        // -------------------------------------------------------------------
+        state.scratch.ensure_seq_len(dev, cfg, seq_len)?;
+        if capture.record_rollback_snapshot {
+            state.ensure_win_undo_cap(dev, seq_len)?;
+        }
+        let mut max_comp_after = 0usize;
+        for ls in &mut state.layers {
+            if ls.is_kv_source && ls.compress_ratio > 0 {
+                let max_new = seq_len;
+                ls.ensure_compress_cap(dev, ls.compress_len + max_new)?;
+                ls.ensure_index_k_cap(dev, ls.index_k_len + max_new)?;
+                max_comp_after = max_comp_after
+                    .max(ls.compress_len + max_new)
+                    .max(ls.index_k_len + max_new);
+            }
+        }
+        state
+            .scratch
+            .ensure_scores(dev, seq_len * max_comp_after.max(1))?;
+        let max_n_blocks = if cfg.candidate_block_size > 0 {
+            max_comp_after.div_ceil(cfg.candidate_block_size)
+        } else {
+            0
+        };
+        state.scratch.ensure_cand_buffers(
+            dev,
+            seq_len * max_n_blocks.max(1),
+            seq_len * cfg.candidate_topk_blocks.max(1),
+        )?;
+        let max_kv_rows = (win + seq_len * cfg.index_topk.max(1)).max(1);
+        state
+            .scratch
+            .ensure_topk_idxs(dev, seq_len * (win + cfg.index_topk).max(1))?;
+        if kv_nvfp4 {
+            state.scratch.ensure_kv_cat_nvfp4(dev, max_kv_rows, hd)?;
+        } else {
+            state.scratch.ensure_kv_cat(dev, max_kv_rows * hd)?;
+        }
+        if is_last {
+            state
+                .scratch
+                .ensure_logits(dev, n_logit_rows * cfg.vocab_size)?;
+        }
+        let max_needed_pos = start_pos + seq_len + 1;
+        {
+            self.swa_rope
+                .lock()
+                .expect("swa_rope lock")
+                .ensure_len(dev, max_needed_pos)?;
+            self.compress_rope
+                .lock()
+                .expect("compress_rope lock")
+                .ensure_len(dev, max_needed_pos)?;
+        }
+        let swa_rope_guard = self.swa_rope.lock().expect("swa_rope lock");
+        let comp_rope_guard = self.compress_rope.lock().expect("compress_rope lock");
+
+        // Prepare host inputs in unified memory BEFORE opening `cmd`.
+        if is_first {
+            let toks = input_ids.expect("validated");
+            let embed = self
+                .embed
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("stage 0 missing embed"))?;
+            embed.prepare_host_inputs(
+                toks,
+                &mut state.scratch.tok_ids,
+                &mut state.scratch.x_in,
+                d,
+            )?;
+        } else {
+            let b = boundary_in.expect("validated");
+            let h_bits = f32_slice_to_bf16_bits(&b.h);
+            let hb = u16_slice_as_bytes(&h_bits);
+            state.scratch.h.as_bytes_mut()[..hb.len()].copy_from_slice(hb);
+            let pb = f32_slice_as_bytes(&b.pre_mix);
+            state.scratch.pre_mix.as_bytes_mut()[..pb.len()].copy_from_slice(pb);
+        }
+
+        // Pre-fetch ALL Engram layer inputs into `scratch.eng_in` slots BEFORE opening `cmd`!
+        let mut eng_slot_offsets: Vec<Option<u64>> = vec![None; self.layers.len()];
+        if let Some(ref mut eh) = state.engram_hash {
+            let toks =
+                input_ids.ok_or_else(|| anyhow::anyhow!("stage with Engram requires input_ids"))?;
+            ensure!(toks.len() == seq_len);
+            let hashes = eh.hash_tokens(toks, start_pos, None)?;
+            for lw in &self.layers {
+                if let Some(ref eng) = lw.engram
+                    && let Dsv41EngramTable::Disk {
+                        store,
+                        store_layer_idx,
+                        ..
+                    } = &eng.table
+                {
+                    store.prefetch_hashes(*store_layer_idx, &hashes[eng.layer_hash_index]);
+                }
+            }
+            let e_hd = cfg.engram_head_dim;
+            let mut cursor_u16 = 0usize;
+            for (li, lw) in self.layers.iter().enumerate() {
+                if let Some(ref eng) = lw.engram {
+                    let h_slice = hashes[eng.layer_hash_index].as_slice();
+                    let total_elems = h_slice.len() * e_hd;
+                    let mut rows_u16 = vec![0u16; total_elems];
+                    match &eng.table {
+                        Dsv41EngramTable::Disk {
+                            store,
+                            store_layer_idx,
+                            ..
+                        } => {
+                            let mut tmp = vec![bf16::ZERO; total_elems];
+                            store.fetch_rows_bf16(*store_layer_idx, h_slice, &mut tmp)?;
+                            for (dst, &src) in rows_u16.iter_mut().zip(&tmp) {
+                                *dst = src.to_bits();
+                            }
+                        }
+                        Dsv41EngramTable::InMemory {
+                            data,
+                            num_rows,
+                            head_dim,
+                        } => {
+                            for (i, &r) in h_slice.iter().enumerate() {
+                                let row = usize::try_from(r)?;
+                                ensure!(
+                                    row < *num_rows,
+                                    "synthetic engram row {row} >= {num_rows}"
+                                );
+                                rows_u16[i * *head_dim..(i + 1) * *head_dim]
+                                    .copy_from_slice(&data[row * *head_dim..(row + 1) * *head_dim]);
+                            }
+                        }
+                    }
+                    let byte_off = cursor_u16 * size_of::<u16>();
+                    let src_b = u16_slice_as_bytes(&rows_u16);
+                    state.scratch.eng_in.as_bytes_mut()[byte_off..byte_off + src_b.len()]
+                        .copy_from_slice(src_b);
+                    eng_slot_offsets[li] = Some(byte_off as u64);
+                    cursor_u16 += total_elems;
+                }
+            }
+        }
+
+        let n_local = self.layers.len();
+        let mut win_undo_slots: Vec<Vec<usize>> = if capture.record_rollback_snapshot {
+            vec![Vec::with_capacity(seq_len); n_local]
+        } else {
+            Vec::new()
+        };
+
+        let n_dspark_targets = cfg.dspark_target_layer_ids.len();
+        let mut dspark_taps_captured = false;
+        let mut dflash_taps: Vec<Vec<f32>> = vec![Vec::new(); capture.dflash_tap_layers.len()];
+
+        // -------------------------------------------------------------------
+        // Begin SINGLE batched MetalCmdEncoder for the forward pass!
+        // -------------------------------------------------------------------
+        let mut cmd = dev.begin_cmd()?;
+
+        if is_first {
+            let embed = self.embed.as_ref().expect("validated");
+            embed.encode_gather_expand(
+                kernels,
+                &mut cmd,
+                seq_len,
+                &state.scratch.tok_ids,
+                &state.scratch.x_in,
+                &state.scratch.h,
+                hc,
+                d,
+            );
+            kernels
+                .glue
+                .init_pre_mix_f32(&mut cmd, (&state.scratch.pre_mix, 0), seq_len, hc);
+        }
+        kernels
+            .glue
+            .fill_pos_ids_u32(&mut cmd, (&state.scratch.pos_ids, 0), start_pos, seq_len);
+
+        let mut active_kv_source_local: Option<usize> = None;
+        let mut cand_all_valid = true;
+        let mut cand_num_blocks = 0usize;
+
+        let ring_wrapped_in_batch = seq_len > 1 && (start_pos + seq_len) > win;
+
+        for li in 0..n_local {
+            let lw = &self.layers[li];
+            let layer_id = lw.layer_id;
+            let ratio = cfg.compress_ratio(layer_id);
+            let is_kv_src = cfg.is_kv_source(layer_id);
+            let is_idx_src = cfg.is_index_source(layer_id);
+            if is_kv_src {
+                active_kv_source_local = Some(li);
+            }
+            let (cos_buf, sin_buf) = if ratio > 0 {
+                (&comp_rope_guard.cos, &comp_rope_guard.sin)
+            } else {
+                (&swa_rope_guard.cos, &swa_rope_guard.sin)
+            };
+
+            // 1. Engram injection (using pre-fetched rows in `scratch.eng_in`).
+            if let Some(ref eng) = lw.engram {
+                let eng_off = eng_slot_offsets[li].expect("engram slot populated");
+                kernels.dispatch_linear(
+                    &mut cmd,
+                    &eng.wk,
+                    (&state.scratch.eng_in, eng_off),
+                    (&state.scratch.eng_key, 0),
+                    seq_len,
+                )?;
+                kernels.dispatch_linear(
+                    &mut cmd,
+                    &eng.wv,
+                    (&state.scratch.eng_in, eng_off),
+                    (&state.scratch.eng_val, 0),
+                    seq_len,
+                )?;
+                kernels.dispatch_gated_stream_inject(
+                    &mut cmd,
+                    (&state.scratch.h, 0),
+                    (&state.scratch.eng_key, 0),
+                    (&state.scratch.eng_val, 0),
+                    eng.qk_weight.as_binding(),
+                    (&state.scratch.h_alt, 0),
+                    seq_len,
+                    hc,
+                    d,
+                    cfg.rms_norm_eps,
+                    1.0e-6,
+                );
+                cmd.copy_buffer(
+                    &state.scratch.h_alt,
+                    0,
+                    &state.scratch.h,
+                    0,
+                    (seq_len * hc * d * size_of::<u16>()) as u64,
+                );
+            }
+
+            // Optional host DFlash-2 tap capture.
+            if let Some(slot) = capture
+                .dflash_tap_layers
+                .iter()
+                .position(|&id| id == layer_id)
+            {
+                cmd.commit_and_wait()?;
+                let h_u16 = &state.scratch.h.as_u16()[..seq_len * hc * d];
+                let mut mean_h = vec![0.0f32; seq_len * d];
+                let inv_hc = 1.0 / (hc as f32);
+                for t in 0..seq_len {
+                    for c in 0..hc {
+                        let src = &h_u16[(t * hc + c) * d..(t * hc + c + 1) * d];
+                        let dst = &mut mean_h[t * d..(t + 1) * d];
+                        for (dv, &sv) in dst.iter_mut().zip(src) {
+                            *dv += bf16_bits_to_f32(sv) * inv_hc;
+                        }
+                    }
+                }
+                dflash_taps[slot] = mean_h;
+                cmd = dev.begin_cmd()?;
+            }
+
+            // Optional DSpark target hidden tap scatter on GPU.
+            if capture.capture_dspark_hidden
+                && let Some(target_idx) = cfg
+                    .dspark_target_layer_ids
+                    .iter()
+                    .position(|&id| id == layer_id)
+            {
+                dspark_taps_captured = true;
+                kernels.glue.stream_mean_scatter_bf16(
+                    &mut cmd,
+                    (&state.scratch.h, 0),
+                    (&state.scratch.dspark_taps, 0),
+                    seq_len,
+                    hc,
+                    d,
+                    n_dspark_targets,
+                    target_idx,
+                );
+            }
+
+            // 2. Pre-Attention: mHC mixes -> mhc_pre + attn_norm -> Q/RoPE + SWA-KV/RoPE.
+            kernels.run_hc_mixes(
+                &mut cmd,
+                &self.ones_hc_dim,
+                &state.scratch.h,
+                &lw.hc_attn,
+                &state.scratch.h_normed,
+                &state.scratch.mixes_bf16,
+                &state.scratch.mixes_f32,
+                &state.scratch.attn_pre,
+                &state.scratch.attn_post,
+                &state.scratch.attn_comb,
+                seq_len,
+                hc,
+                d,
+                cfg.hc_sinkhorn_iters,
+                cfg.hc_eps,
+                cfg.rms_norm_eps,
+            )?;
+            kernels.dispatch_mhc_pre_rmsnorm(
+                &mut cmd,
+                (&state.scratch.h, 0),
+                (&state.scratch.pre_mix, 0),
+                lw.attn_norm.as_binding(),
+                (&state.scratch.pre_collapsed, 0),
+                (&state.scratch.x_in, 0),
+                seq_len,
+                hc,
+                d,
+                cfg.rms_norm_eps,
+            );
+
+            // Q: wq_a -> q_norm -> wq_b -> RoPE.
+            kernels.dispatch_linear(
+                &mut cmd,
+                &lw.attn.wq_a,
+                (&state.scratch.x_in, 0),
+                (&state.scratch.qr_raw, 0),
+                seq_len,
+            )?;
+            kernels.dispatch_rmsnorm(
+                &mut cmd,
+                (&state.scratch.qr_raw, 0),
+                lw.attn.q_norm.as_binding(),
+                (&state.scratch.qr, 0),
+                cfg.rms_norm_eps,
+                qr_dim,
+                seq_len,
+            );
+            kernels.dispatch_linear(
+                &mut cmd,
+                &lw.attn.wq_b,
+                (&state.scratch.qr, 0),
+                (&state.scratch.q, 0),
+                seq_len,
+            )?;
+            kernels.dispatch_rope_partial(
+                &mut cmd,
+                (&state.scratch.q, 0),
+                (cos_buf, 0),
+                (sin_buf, 0),
+                (&state.scratch.pos_ids, 0),
+                seq_len,
+                nh,
+                hd,
+                rope_dim,
+                false,
+            );
+
+            // SWA KV: wkv -> kv_norm -> RoPE.
+            kernels.dispatch_linear(
+                &mut cmd,
+                &lw.attn.wkv,
+                (&state.scratch.x_in, 0),
+                (&state.scratch.wkv_raw, 0),
+                seq_len,
+            )?;
+            kernels.dispatch_rmsnorm(
+                &mut cmd,
+                (&state.scratch.wkv_raw, 0),
+                lw.attn.kv_norm.as_binding(),
+                (&state.scratch.wkv_normed, 0),
+                cfg.rms_norm_eps,
+                hd,
+                seq_len,
+            );
+            kernels.dispatch_rope_partial(
+                &mut cmd,
+                (&state.scratch.wkv_normed, 0),
+                (cos_buf, 0),
+                (sin_buf, 0),
+                (&state.scratch.pos_ids, 0),
+                seq_len,
+                1,
+                hd,
+                rope_dim,
+                false,
+            );
+
+            // 3. SWA ring write + GPU rollback undo snapshot.
+            let row_bytes = (hd * size_of::<u16>()) as u64;
+            if ring_wrapped_in_batch {
+                cmd.copy_buffer(
+                    &state.layers[li].window_kv,
+                    0,
+                    &state.scratch.win_step,
+                    0,
+                    win as u64 * row_bytes,
+                );
+            }
+            for t in 0..seq_len {
+                let pos = start_pos + t;
+                let slot = pos % win;
+                if capture.record_rollback_snapshot {
+                    cmd.copy_buffer(
+                        &state.layers[li].window_kv,
+                        slot as u64 * row_bytes,
+                        &state.win_undo[li],
+                        t as u64 * row_bytes,
+                        row_bytes,
+                    );
+                    win_undo_slots[li].push(slot);
+                }
+                cmd.copy_buffer(
+                    &state.scratch.wkv_normed,
+                    t as u64 * row_bytes,
+                    &state.layers[li].window_kv,
+                    slot as u64 * row_bytes,
+                    row_bytes,
+                );
+            }
+
+            // 4. Compressor + Indexer (when `compress_ratio > 0`).
+            if ratio > 0 {
+                let mut n_new_latents = 0usize;
+                let mut use_pos_ids_for_cpos = false;
+
+                if is_kv_src {
+                    let comp = lw.attn.compressor.as_ref().ok_or_else(|| {
+                        anyhow::anyhow!("kv source layer {layer_id} missing compressor")
+                    })?;
+                    if ratio == 1 {
+                        kernels.dispatch_linear(
+                            &mut cmd,
+                            &comp.wkv,
+                            (&state.scratch.x_in, 0),
+                            (&state.scratch.comp_raw, 0),
+                            seq_len,
+                        )?;
+                        kernels.dispatch_rmsnorm(
+                            &mut cmd,
+                            (&state.scratch.comp_raw, 0),
+                            comp.norm_bf16.as_binding(),
+                            (&state.scratch.comp_normed, 0),
+                            cfg.rms_norm_eps,
+                            hd,
+                            seq_len,
+                        );
+                        n_new_latents = seq_len;
+                        use_pos_ids_for_cpos = true;
+                    } else {
+                        let wgate = comp
+                            .wgate
+                            .as_ref()
+                            .ok_or_else(|| anyhow::anyhow!("r>1 compressor missing wgate"))?;
+                        kernels.dispatch_linear(
+                            &mut cmd,
+                            &comp.wkv,
+                            (&state.scratch.x_in, 0),
+                            (&state.scratch.comp_raw, 0),
+                            seq_len,
+                        )?;
+                        kernels.dispatch_linear(
+                            &mut cmd,
+                            wgate,
+                            (&state.scratch.x_in, 0),
+                            (&state.scratch.comp_sc_all, 0),
+                            seq_len,
+                        )?;
+                        ensure!(
+                            hd <= 1024,
+                            "Metal dsv41_comp_pool_rmsnorm requires head_dim <= 1024 (got {hd})"
+                        );
+                        let comp_kv_state =
+                            state.layers[li].comp_kv_state_gpu.as_ref().ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "r>1 kv source layer {layer_id} missing comp_kv_state_gpu"
+                                )
+                            })?;
+                        let comp_score_state = state.layers[li]
+                            .comp_score_state_gpu
+                            .as_ref()
+                            .ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "r>1 kv source layer {layer_id} missing comp_score_state_gpu"
+                                )
+                            })?;
+                        let undo_kv = state.comp_kv_undo[li].as_ref().ok_or_else(|| {
+                            anyhow::anyhow!("r>1 kv source layer {layer_id} missing comp_kv_undo")
+                        })?;
+                        let undo_sc = state.comp_score_undo[li].as_ref().ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "r>1 kv source layer {layer_id} missing comp_score_undo"
+                            )
+                        })?;
+                        kernels.glue.comp_pool_rmsnorm(
+                            &mut cmd,
+                            (&state.scratch.comp_raw, 0),
+                            (&state.scratch.comp_sc_all, 0),
+                            (comp_kv_state, 0),
+                            (comp_score_state, 0),
+                            comp.norm_f32_gpu.as_binding(),
+                            (&state.scratch.comp_normed, 0),
+                            (&state.scratch.cpos, 0),
+                            (undo_kv, 0),
+                            (undo_sc, 0),
+                            seq_len,
+                            hd,
+                            start_pos,
+                            ratio,
+                            cfg.rms_norm_eps,
+                            capture.record_rollback_snapshot,
+                        );
+                        n_new_latents = (start_pos + seq_len) / ratio - start_pos / ratio;
+                    }
+                }
+
+                let kv_src_local = active_kv_source_local.ok_or_else(|| {
+                    anyhow::anyhow!("layer {layer_id} has compress_ratio={ratio} without KV source")
+                })?;
+
+                // Indexer runs BEFORE RoPE mutates `scratch.comp_normed`.
+                if is_idx_src {
+                    let indexer = lw.attn.indexer.as_ref().ok_or_else(|| {
+                        anyhow::anyhow!("index source layer {layer_id} missing indexer")
+                    })?;
+                    let idx_hd = cfg.index_head_dim;
+                    let idx_nh = cfg.index_n_heads;
+                    let is_cand_src = cfg.candidate_source_layer_id == Some(layer_id);
+                    let uses_cands = cfg
+                        .candidate_source_layer_id
+                        .is_some_and(|src| src < layer_id);
+
+                    if indexer.owns_k && n_new_latents > 0 {
+                        let wk = indexer.wk.as_ref().expect("indexer owns wk");
+                        let kn = indexer.k_norm_bf16.as_ref().expect("indexer owns k_norm");
+                        let cpos_buf = if use_pos_ids_for_cpos {
+                            &state.scratch.pos_ids
+                        } else {
+                            &state.scratch.cpos
+                        };
+                        kernels.dispatch_linear(
+                            &mut cmd,
+                            wk,
+                            (&state.scratch.comp_normed, 0),
+                            (&state.scratch.idx_k_raw, 0),
+                            n_new_latents,
+                        )?;
+                        kernels.dispatch_rmsnorm(
+                            &mut cmd,
+                            (&state.scratch.idx_k_raw, 0),
+                            kn.as_binding(),
+                            (&state.scratch.idx_k_normed, 0),
+                            cfg.rms_norm_eps,
+                            idx_hd,
+                            n_new_latents,
+                        );
+                        kernels.dispatch_rope_partial(
+                            &mut cmd,
+                            (&state.scratch.idx_k_normed, 0),
+                            (cos_buf, 0),
+                            (sin_buf, 0),
+                            (cpos_buf, 0),
+                            n_new_latents,
+                            1,
+                            idx_hd,
+                            rope_dim,
+                            false,
+                        );
+                        let old_len = state.layers[kv_src_local].index_k_len;
+                        let ik_row_bytes = (idx_hd * size_of::<u16>()) as u64;
+                        cmd.copy_buffer(
+                            &state.scratch.idx_k_normed,
+                            0,
+                            &state.layers[kv_src_local].index_k,
+                            old_len as u64 * ik_row_bytes,
+                            n_new_latents as u64 * ik_row_bytes,
+                        );
+                        state.layers[kv_src_local].index_k_len = old_len + n_new_latents;
+                    }
+
+                    let comp_len_max = state.layers[kv_src_local].index_k_len;
+                    if comp_len_max == 0 {
+                        kernels.glue.fill_i32(
+                            &mut cmd,
+                            (&state.scratch.active_topk, 0),
+                            seq_len * cfg.index_topk,
+                            -1,
+                        );
+                        if is_cand_src {
+                            cand_all_valid = true;
+                            cand_num_blocks = 0;
+                        }
+                    } else {
+                        ensure!(
+                            cfg.index_topk <= 512,
+                            "Metal laminar_topk_f32_i32 requires index_topk <= 512 (got {})",
+                            cfg.index_topk
+                        );
+                        kernels.dispatch_linear(
+                            &mut cmd,
+                            &indexer.wq_b,
+                            (&state.scratch.qr, 0),
+                            (&state.scratch.idx_q, 0),
+                            seq_len,
+                        )?;
+                        kernels.dispatch_rope_partial(
+                            &mut cmd,
+                            (&state.scratch.idx_q, 0),
+                            (cos_buf, 0),
+                            (sin_buf, 0),
+                            (&state.scratch.pos_ids, 0),
+                            seq_len,
+                            idx_nh,
+                            idx_hd,
+                            rope_dim,
+                            false,
+                        );
+                        kernels.dispatch_linear(
+                            &mut cmd,
+                            &indexer.weights_proj,
+                            (&state.scratch.x_in, 0),
+                            (&state.scratch.idx_w_bf16, 0),
+                            seq_len,
+                        )?;
+                        let iw_scale = 1.0 / ((idx_hd as f32).sqrt() * (idx_nh as f32).sqrt());
+                        kernels.glue.bf16_to_f32_scale(
+                            &mut cmd,
+                            (&state.scratch.idx_w_bf16, 0),
+                            (&state.scratch.idx_w_f32, 0),
+                            seq_len * idx_nh,
+                            iw_scale,
+                        );
+                        kernels.dispatch_indexer_score(
+                            &mut cmd,
+                            (&state.scratch.idx_q, 0),
+                            (&state.layers[kv_src_local].index_k, 0),
+                            (&state.scratch.idx_w_f32, 0),
+                            (&state.scratch.scores, 0),
+                            seq_len,
+                            idx_nh,
+                            idx_hd,
+                            comp_len_max,
+                        );
+                        if seq_len > 1 {
+                            kernels.glue.indexer_causal_mask_f32(
+                                &mut cmd,
+                                (&state.scratch.scores, 0),
+                                seq_len,
+                                comp_len_max,
+                                start_pos,
+                                ratio,
+                            );
+                        }
+
+                        // Candidate block selection / filtering.
+                        let cand_bs = cfg.candidate_block_size;
+                        let cand_topk = cfg.candidate_topk_blocks;
+                        if is_cand_src {
+                            if cand_bs == 0 || cand_topk == 0 {
+                                cand_all_valid = false;
+                                cand_num_blocks = 0;
+                            } else {
+                                let n_blocks = comp_len_max.div_ceil(cand_bs);
+                                if n_blocks <= cand_topk {
+                                    cand_all_valid = true;
+                                    cand_num_blocks = n_blocks;
+                                } else {
+                                    kernels.glue.block_max_scores_f32(
+                                        &mut cmd,
+                                        (&state.scratch.scores, 0),
+                                        (&state.scratch.cand_block_scores, 0),
+                                        seq_len,
+                                        comp_len_max,
+                                        n_blocks,
+                                        cand_bs,
+                                        start_pos,
+                                        ratio,
+                                    );
+                                    if cand_topk <= 512 {
+                                        kernels.dispatch_topk_f32_i32(
+                                            &mut cmd,
+                                            (&state.scratch.cand_block_scores, 0),
+                                            (&state.scratch.cand_topk_blocks, 0),
+                                            seq_len,
+                                            n_blocks,
+                                            n_blocks,
+                                            cand_topk,
+                                            0,
+                                        );
+                                    } else {
+                                        cmd.commit_and_wait()?;
+                                        let bscores = &state.scratch.cand_block_scores.as_f32()
+                                            [..seq_len * n_blocks];
+                                        let mut picked = vec![-1i32; seq_len * cand_topk];
+                                        for t in 0..seq_len {
+                                            let mut ranked: Vec<(usize, f32)> = bscores
+                                                [t * n_blocks..(t + 1) * n_blocks]
+                                                .iter()
+                                                .copied()
+                                                .enumerate()
+                                                .filter(|&(_, s)| s > f32::NEG_INFINITY)
+                                                .collect();
+                                            ranked.sort_by(|a, b| {
+                                                b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+                                            });
+                                            for (k, &(b, _)) in
+                                                ranked.iter().take(cand_topk).enumerate()
+                                            {
+                                                picked[t * cand_topk + k] =
+                                                    i32::try_from(b).expect("block index fits i32");
+                                            }
+                                        }
+                                        let pb = i32_slice_as_bytes(&picked);
+                                        state.scratch.cand_topk_blocks.as_bytes_mut()[..pb.len()]
+                                            .copy_from_slice(pb);
+                                        cmd = dev.begin_cmd()?;
+                                    }
+                                    kernels.glue.zero_u8(
+                                        &mut cmd,
+                                        (&state.scratch.cand_mask, 0),
+                                        seq_len * n_blocks,
+                                    );
+                                    kernels.glue.mark_selected_blocks_u8(
+                                        &mut cmd,
+                                        (&state.scratch.cand_topk_blocks, 0),
+                                        (&state.scratch.cand_mask, 0),
+                                        seq_len,
+                                        cand_topk,
+                                        n_blocks,
+                                    );
+                                    cand_all_valid = false;
+                                    cand_num_blocks = n_blocks;
+                                }
+                            }
+                        } else if uses_cands && !cand_all_valid {
+                            if cand_num_blocks == 0 || cand_bs == 0 {
+                                kernels.glue.fill_i32(
+                                    &mut cmd,
+                                    (&state.scratch.active_topk, 0),
+                                    seq_len * cfg.index_topk,
+                                    -1,
+                                );
+                            } else {
+                                kernels.glue.apply_block_mask_f32(
+                                    &mut cmd,
+                                    (&state.scratch.scores, 0),
+                                    (&state.scratch.cand_mask, 0),
+                                    seq_len,
+                                    comp_len_max,
+                                    cand_bs,
+                                    cand_num_blocks,
+                                );
+                            }
+                        }
+
+                        if !(uses_cands
+                            && !cand_all_valid
+                            && (cand_num_blocks == 0 || cand_bs == 0))
+                        {
+                            kernels.dispatch_topk_f32_i32(
+                                &mut cmd,
+                                (&state.scratch.scores, 0),
+                                (&state.scratch.active_topk, 0),
+                                seq_len,
+                                comp_len_max,
+                                comp_len_max,
+                                cfg.index_topk,
+                                0,
+                            );
+                        }
+                    }
+                }
+
+                // RoPE + append new compressed latents into BF16 or block-16 NVFP4 KV cache.
+                if n_new_latents > 0 {
+                    let cpos_buf = if use_pos_ids_for_cpos {
+                        &state.scratch.pos_ids
+                    } else {
+                        &state.scratch.cpos
+                    };
+                    kernels.dispatch_rope_partial(
+                        &mut cmd,
+                        (&state.scratch.comp_normed, 0),
+                        (cos_buf, 0),
+                        (sin_buf, 0),
+                        (cpos_buf, 0),
+                        n_new_latents,
+                        1,
+                        hd,
+                        rope_dim,
+                        false,
+                    );
+                    let old_len = state.layers[kv_src_local].compress_len;
+                    if kv_nvfp4 {
+                        let half_d = (hd / 2) as u64;
+                        let n_blk = (hd / 16) as u64;
+                        kernels.dispatch_quant_pack_nvfp4_b16_bf16(
+                            &mut cmd,
+                            (&state.scratch.comp_normed, 0),
+                            (
+                                &state.layers[kv_src_local].compress_kv_q,
+                                old_len as u64 * half_d,
+                            ),
+                            (
+                                &state.layers[kv_src_local].compress_kv_s,
+                                old_len as u64 * n_blk,
+                            ),
+                            n_new_latents,
+                            hd,
+                        );
+                    } else {
+                        cmd.copy_buffer(
+                            &state.scratch.comp_normed,
+                            0,
+                            &state.layers[kv_src_local].compress_kv,
+                            old_len as u64 * row_bytes,
+                            n_new_latents as u64 * row_bytes,
+                        );
+                    }
+                    state.layers[kv_src_local].compress_len = old_len + n_new_latents;
+                }
+            }
+
+            // 5. Sparse Shared-KV Attention (`BF16` or `NVFP4`).
+            if ring_wrapped_in_batch {
+                for t in 0..seq_len {
+                    let pos = start_pos + t;
+                    let slot = pos % win;
+                    cmd.copy_buffer(
+                        &state.scratch.wkv_normed,
+                        t as u64 * row_bytes,
+                        &state.scratch.win_step,
+                        slot as u64 * row_bytes,
+                        row_bytes,
+                    );
+                    let valid = (pos + 1).min(win);
+                    let q_t_off = (t * nh * hd * size_of::<u16>()) as u64;
+                    let o_t_off = (t * nh * hd * size_of::<u16>()) as u64;
+
+                    if ratio == 0 {
+                        kernels.glue.fill_dense_kv_idxs(
+                            &mut cmd,
+                            (&state.scratch.topk_idxs, 0),
+                            1,
+                            valid.max(1),
+                            valid,
+                            false,
+                        );
+                        kernels.dispatch_sparse_kv_attn_sink(
+                            &mut cmd,
+                            (&state.scratch.q, q_t_off),
+                            (&state.scratch.win_step, 0),
+                            (&state.scratch.topk_idxs, 0),
+                            lw.attn.attn_sink.as_binding(),
+                            (&state.scratch.attn_o, o_t_off),
+                            1,
+                            nh,
+                            hd,
+                            valid,
+                            valid.max(1),
+                            scale,
+                        );
+                    } else {
+                        let kv_src_local = active_kv_source_local.expect("kv source active");
+                        let comp_len = state.layers[kv_src_local].compress_len;
+                        let n_comp_slots = if comp_len > 0 { cfg.index_topk } else { 0 };
+                        let kv_len_t = valid + n_comp_slots;
+                        let topk_t_off = (t * cfg.index_topk * size_of::<i32>()) as u64;
+                        kernels.glue.build_swa_plus_topk_idxs_i32(
+                            &mut cmd,
+                            (&state.scratch.active_topk, topk_t_off),
+                            (&state.scratch.topk_idxs, 0),
+                            1,
+                            valid.saturating_sub(1),
+                            valid.max(1),
+                            valid,
+                            n_comp_slots,
+                            comp_len,
+                        );
+                        if kv_nvfp4 {
+                            kernels.dispatch_quant_pack_nvfp4_b16_bf16(
+                                &mut cmd,
+                                (&state.scratch.win_step, 0),
+                                (&state.scratch.kv_cat_q, 0),
+                                (&state.scratch.kv_cat_s, 0),
+                                valid,
+                                hd,
+                            );
+                            if n_comp_slots > 0 {
+                                kernels.glue.gather_rows_i32_nvfp4(
+                                    &mut cmd,
+                                    (&state.layers[kv_src_local].compress_kv_q, 0),
+                                    (&state.layers[kv_src_local].compress_kv_s, 0),
+                                    (&state.scratch.active_topk, topk_t_off),
+                                    (&state.scratch.kv_cat_q, 0),
+                                    (&state.scratch.kv_cat_s, 0),
+                                    n_comp_slots,
+                                    hd,
+                                    valid,
+                                    comp_len,
+                                );
+                            }
+                            kernels.dispatch_sparse_kv_attn_sink_nvfp4(
+                                &mut cmd,
+                                (&state.scratch.q, q_t_off),
+                                (&state.scratch.kv_cat_q, 0),
+                                (&state.scratch.kv_cat_s, 0),
+                                (&state.scratch.topk_idxs, 0),
+                                lw.attn.attn_sink.as_binding(),
+                                (&state.scratch.attn_o, o_t_off),
+                                1,
+                                nh,
+                                hd,
+                                kv_len_t,
+                                kv_len_t.max(1),
+                                scale,
+                            );
+                        } else {
+                            cmd.copy_buffer(
+                                &state.scratch.win_step,
+                                0,
+                                &state.scratch.kv_cat,
+                                0,
+                                valid as u64 * row_bytes,
+                            );
+                            if n_comp_slots > 0 {
+                                kernels.glue.gather_rows_i32_bf16(
+                                    &mut cmd,
+                                    (&state.layers[kv_src_local].compress_kv, 0),
+                                    (&state.scratch.active_topk, topk_t_off),
+                                    (&state.scratch.kv_cat, 0),
+                                    n_comp_slots,
+                                    hd,
+                                    valid,
+                                    comp_len,
+                                );
+                            }
+                            kernels.dispatch_sparse_kv_attn_sink(
+                                &mut cmd,
+                                (&state.scratch.q, q_t_off),
+                                (&state.scratch.kv_cat, 0),
+                                (&state.scratch.topk_idxs, 0),
+                                lw.attn.attn_sink.as_binding(),
+                                (&state.scratch.attn_o, o_t_off),
+                                1,
+                                nh,
+                                hd,
+                                kv_len_t,
+                                kv_len_t.max(1),
+                                scale,
+                            );
+                        }
+                    }
+                }
+            } else {
+                let win_valid_max = (start_pos + seq_len).min(win);
+                if ratio == 0 {
+                    let max_k = win_valid_max.max(1);
+                    let base_valid = (start_pos + 1).min(win);
+                    kernels.glue.fill_dense_kv_idxs(
+                        &mut cmd,
+                        (&state.scratch.topk_idxs, 0),
+                        seq_len,
+                        max_k,
+                        base_valid,
+                        seq_len > 1,
+                    );
+                    kernels.dispatch_sparse_kv_attn_sink(
+                        &mut cmd,
+                        (&state.scratch.q, 0),
+                        (&state.layers[li].window_kv, 0),
+                        (&state.scratch.topk_idxs, 0),
+                        lw.attn.attn_sink.as_binding(),
+                        (&state.scratch.attn_o, 0),
+                        seq_len,
+                        nh,
+                        hd,
+                        win_valid_max,
+                        max_k,
+                        scale,
+                    );
+                } else {
+                    let kv_src_local = active_kv_source_local.expect("kv source active");
+                    let comp_len = state.layers[kv_src_local].compress_len;
+                    let n_comp_slots = if comp_len > 0 { cfg.index_topk } else { 0 };
+                    let total_comp_gather = seq_len * n_comp_slots;
+                    let kv_len_s = win_valid_max + total_comp_gather;
+                    let max_k = (win_valid_max + n_comp_slots).max(1);
+
+                    kernels.glue.build_swa_plus_topk_idxs_i32(
+                        &mut cmd,
+                        (&state.scratch.active_topk, 0),
+                        (&state.scratch.topk_idxs, 0),
+                        seq_len,
+                        start_pos,
+                        win,
+                        win_valid_max,
+                        n_comp_slots,
+                        comp_len,
+                    );
+
+                    if kv_nvfp4 {
+                        if win_valid_max > 0 {
+                            kernels.dispatch_quant_pack_nvfp4_b16_bf16(
+                                &mut cmd,
+                                (&state.layers[li].window_kv, 0),
+                                (&state.scratch.kv_cat_q, 0),
+                                (&state.scratch.kv_cat_s, 0),
+                                win_valid_max,
+                                hd,
+                            );
+                        }
+                        if total_comp_gather > 0 {
+                            kernels.glue.gather_rows_i32_nvfp4(
+                                &mut cmd,
+                                (&state.layers[kv_src_local].compress_kv_q, 0),
+                                (&state.layers[kv_src_local].compress_kv_s, 0),
+                                (&state.scratch.active_topk, 0),
+                                (&state.scratch.kv_cat_q, 0),
+                                (&state.scratch.kv_cat_s, 0),
+                                total_comp_gather,
+                                hd,
+                                win_valid_max,
+                                comp_len,
+                            );
+                        }
+                        kernels.dispatch_sparse_kv_attn_sink_nvfp4(
+                            &mut cmd,
+                            (&state.scratch.q, 0),
+                            (&state.scratch.kv_cat_q, 0),
+                            (&state.scratch.kv_cat_s, 0),
+                            (&state.scratch.topk_idxs, 0),
+                            lw.attn.attn_sink.as_binding(),
+                            (&state.scratch.attn_o, 0),
+                            seq_len,
+                            nh,
+                            hd,
+                            kv_len_s,
+                            max_k,
+                            scale,
+                        );
+                    } else {
+                        if win_valid_max > 0 {
+                            cmd.copy_buffer(
+                                &state.layers[li].window_kv,
+                                0,
+                                &state.scratch.kv_cat,
+                                0,
+                                win_valid_max as u64 * row_bytes,
+                            );
+                        }
+                        if total_comp_gather > 0 {
+                            kernels.glue.gather_rows_i32_bf16(
+                                &mut cmd,
+                                (&state.layers[kv_src_local].compress_kv, 0),
+                                (&state.scratch.active_topk, 0),
+                                (&state.scratch.kv_cat, 0),
+                                total_comp_gather,
+                                hd,
+                                win_valid_max,
+                                comp_len,
+                            );
+                        }
+                        kernels.dispatch_sparse_kv_attn_sink(
+                            &mut cmd,
+                            (&state.scratch.q, 0),
+                            (&state.scratch.kv_cat, 0),
+                            (&state.scratch.topk_idxs, 0),
+                            lw.attn.attn_sink.as_binding(),
+                            (&state.scratch.attn_o, 0),
+                            seq_len,
+                            nh,
+                            hd,
+                            kv_len_s,
+                            max_k,
+                            scale,
+                        );
+                    }
+                }
+            }
+
+            // 6. Post-Attention: inverse RoPE -> grouped wo_a/wo_b -> attn mhc_post.
+            kernels.dispatch_rope_partial(
+                &mut cmd,
+                (&state.scratch.attn_o, 0),
+                (cos_buf, 0),
+                (sin_buf, 0),
+                (&state.scratch.pos_ids, 0),
+                seq_len,
+                nh,
+                hd,
+                rope_dim,
+                true,
+            );
+            kernels.run_grouped_wo(
+                &mut cmd,
+                &lw.attn.wo_a_groups,
+                &lw.attn.wo_b,
+                &state.scratch.attn_o,
+                &state.scratch.wo_proj,
+                &state.scratch.wo_g_in,
+                &state.scratch.wo_g_out,
+                &state.scratch.sub_out,
+                seq_len,
+                nh,
+                hd,
+                cfg.o_groups,
+                cfg.o_lora_rank,
+            )?;
+            kernels.dispatch_mhc_post(
+                &mut cmd,
+                (&state.scratch.h, 0),
+                (&state.scratch.sub_out, 0),
+                (&state.scratch.attn_post, 0),
+                (&state.scratch.attn_comb, 0),
+                (&state.scratch.h_alt, 0),
+                seq_len,
+                hc,
+                d,
+            );
+
+            // 7. FFN/MoE: mHC mixes -> mhc_pre + ffn_norm -> MoE + shared -> mhc_post -> `h`.
+            kernels.run_hc_mixes(
+                &mut cmd,
+                &self.ones_hc_dim,
+                &state.scratch.h_alt,
+                &lw.hc_ffn,
+                &state.scratch.h_normed,
+                &state.scratch.mixes_bf16,
+                &state.scratch.mixes_f32,
+                &state.scratch.ffn_pre,
+                &state.scratch.ffn_post,
+                &state.scratch.ffn_comb,
+                seq_len,
+                hc,
+                d,
+                cfg.hc_sinkhorn_iters,
+                cfg.hc_eps,
+                cfg.rms_norm_eps,
+            )?;
+            kernels.dispatch_mhc_pre_rmsnorm(
+                &mut cmd,
+                (&state.scratch.h_alt, 0),
+                (&state.scratch.attn_pre, 0),
+                lw.ffn_norm.as_binding(),
+                (&state.scratch.pre_collapsed, 0),
+                (&state.scratch.x_in, 0),
+                seq_len,
+                hc,
+                d,
+                cfg.rms_norm_eps,
+            );
+            let (_, topk_exp) = cfg.moe_counts_for_layer(layer_id);
+            kernels.run_moe(
+                &mut cmd,
+                &lw.ffn,
+                &self.absvq_cbs,
+                &state.scratch.x_in,
+                &state.scratch.router_logits_bf16,
+                &state.scratch.router_logits_f32,
+                &state.scratch.topk_ids,
+                &state.scratch.topk_weights,
+                &state.scratch.csr,
+                &state.scratch.moe_hidden,
+                &state.scratch.sh_gate,
+                &state.scratch.sh_up,
+                &state.scratch.sh_act,
+                &state.scratch.sh_out,
+                &state.scratch.sub_out,
+                seq_len,
+                d,
+                inter,
+                topk_exp,
+                cfg.scoring_func,
+                cfg.gate_temp,
+                cfg.norm_topk_prob,
+                cfg.routed_scaling_factor,
+                cfg.swiglu_limit,
+            )?;
+            kernels.dispatch_mhc_post(
+                &mut cmd,
+                (&state.scratch.h_alt, 0),
+                (&state.scratch.sub_out, 0),
+                (&state.scratch.ffn_post, 0),
+                (&state.scratch.ffn_comb, 0),
+                (&state.scratch.h, 0),
+                seq_len,
+                hc,
+                d,
+            );
+            cmd.copy_buffer(
+                &state.scratch.ffn_pre,
+                0,
+                &state.scratch.pre_mix,
+                0,
+                (seq_len * hc * size_of::<f32>()) as u64,
+            );
+        }
+
+        // 8. Final collapse + final RMSNorm + LM head (+ GPU argmax for greedy).
+        if is_last {
+            let norm_w = self
+                .final_norm
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("last stage missing final_norm"))?;
+            let head_w = self
+                .head
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("last stage missing head"))?;
+            kernels.dispatch_mhc_pre_rmsnorm(
+                &mut cmd,
+                (&state.scratch.h, 0),
+                (&state.scratch.pre_mix, 0),
+                norm_w.as_binding(),
+                (&state.scratch.pre_collapsed, 0),
+                (&state.scratch.x_in, 0),
+                seq_len,
+                hc,
+                d,
+                cfg.rms_norm_eps,
+            );
+            let x_head_off = if want_all_rows {
+                0
+            } else {
+                ((seq_len - 1) * d * size_of::<u16>()) as u64
+            };
+            kernels.dispatch_head_to_f32(
+                &mut cmd,
+                head_w,
+                (&state.scratch.x_in, x_head_off),
+                (&state.scratch.logits_bf16, 0),
+                (&state.scratch.logits_f32, 0),
+                n_logit_rows,
+            )?;
+            if run_argmax {
+                kernels.dispatch_argmax_f32(
+                    &mut cmd,
+                    (&state.scratch.logits_f32, 0),
+                    (&state.scratch.argmax_ids, 0),
+                    n_logit_rows,
+                    cfg.vocab_size,
+                );
+            }
+        }
+
+        // Commit the entire forward pass ONCE!
+        cmd.commit_and_wait()?;
+        drop(swa_rope_guard);
+        drop(comp_rope_guard);
+
+        // Read back minimal requested outputs directly from unified memory.
+        let mut argmax_tokens = Vec::new();
+        let (logits, final_norm_hidden) = if is_last {
+            let fn_opt = if fwd_mode == MetalForwardMode::HostFull {
+                Some(bf16_bits_slice_to_f32(
+                    &state.scratch.x_in.as_u16()[..seq_len * d],
+                ))
+            } else {
+                None
+            };
+            let logits_opt = if run_argmax {
+                argmax_tokens = state.scratch.argmax_ids.as_u32()[..n_logit_rows].to_vec();
+                None
+            } else {
+                Some(state.scratch.logits_f32.as_f32()[..n_logit_rows * cfg.vocab_size].to_vec())
+            };
+            (logits_opt, fn_opt)
+        } else {
+            (None, None)
+        };
+
+        let dspark_main_hidden = if dspark_taps_captured && fwd_mode == MetalForwardMode::HostFull {
+            let total = seq_len * n_dspark_targets * d;
+            Some(bf16_bits_slice_to_f32(
+                &state.scratch.dspark_taps.as_u16()[..total],
+            ))
+        } else {
+            None
+        };
+
+        let boundary = if is_last {
+            Dsv41StageBoundary {
+                h: Vec::new(),
+                pre_mix: Vec::new(),
+                seq_len,
+                hc_mult: hc,
+                dim: d,
+            }
+        } else {
+            Dsv41StageBoundary {
+                h: bf16_bits_slice_to_f32(&state.scratch.h.as_u16()[..seq_len * hc * d]),
+                pre_mix: state.scratch.pre_mix.as_f32()[..seq_len * hc].to_vec(),
+                seq_len,
+                hc_mult: hc,
+                dim: d,
+            }
+        };
+
+        state.seq_len = start_pos + seq_len;
+        state.last_snapshot = if capture.record_rollback_snapshot {
+            Some(MetalCacheSnapshot {
+                start_pos,
+                end_pos: state.seq_len,
+                win_undo_slots,
+            })
+        } else {
+            None
+        };
+
+        Ok(FastMetalStageResult {
+            output: Dsv41StageOutput {
+                boundary,
+                logits,
+                final_norm_hidden,
+                dspark_main_hidden,
+                dflash_taps,
+                dfly2_topk_idxs_per_layer: BTreeMap::new(),
+            },
+            argmax_tokens,
+        })
+    }
+}

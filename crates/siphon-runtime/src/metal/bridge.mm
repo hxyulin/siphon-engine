@@ -229,6 +229,36 @@ SiphonMetalBuffer* siphon_metal_buffer_alloc(
     }
 }
 
+SiphonMetalBuffer* siphon_metal_buffer_wrap_nocopy(
+    const SiphonMetalDevice* dev,
+    void* ptr,
+    size_t aligned_len,
+    char* err_buf,
+    size_t err_cap
+) {
+    @autoreleasepool {
+        if (!dev || !ptr || aligned_len == 0) {
+            write_err(err_buf, err_cap, @"null device/ptr or zero aligned_len for buffer_wrap_nocopy");
+            return nullptr;
+        }
+        id<MTLBuffer> buf = [dev->device newBufferWithBytesNoCopy:ptr
+                                                           length:aligned_len
+                                                          options:MTLResourceStorageModeShared
+                                                      deallocator:nil];
+        if (!buf) {
+            write_err(
+                err_buf,
+                err_cap,
+                [NSString stringWithFormat:@"newBufferWithBytesNoCopy failed for ptr=%p len=%zu", ptr, aligned_len]
+            );
+            return nullptr;
+        }
+        auto* handle = new SiphonMetalBuffer();
+        handle->buffer = buf;
+        return handle;
+    }
+}
+
 void siphon_metal_buffer_destroy(SiphonMetalBuffer* buf) {
     @autoreleasepool {
         delete buf;
