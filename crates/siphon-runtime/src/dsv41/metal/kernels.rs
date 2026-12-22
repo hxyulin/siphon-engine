@@ -14,6 +14,7 @@ use super::fused_ops::Dsv41MetalFusedOps;
 use super::glue::Dsv41MetalGlueKernels;
 use super::macro_fused::Dsv41MetalMacroFused;
 use super::t16_prefill::Dsv41MetalT16Prefill;
+use super::t16_verify::Dsv41MetalT16Verify;
 use super::weights::{
     MetalAbsVqCodebooks, MetalExpertWeight, MetalHcWeights, MetalHeadWeight, MetalLinearWeight,
     MetalMoeWeights, MetalWoAWeight,
@@ -44,7 +45,7 @@ impl MetalMoeCsrScratch {
         inter: usize,
     ) -> Result<Self> {
         let cap_slots = (cap_seq * max_topk).max(1);
-        let prefill_slot_bytes = if cap_seq >= 8 {
+        let prefill_slot_bytes = if cap_seq >= 2 {
             (cap_slots * d).max(1) * size_of::<u16>()
         } else {
             16
@@ -461,6 +462,7 @@ pub struct Dsv41MetalKernels {
     pub(super) fp8_fast: Dsv41MetalFp8Fast,
     pub(super) macro_fused: Dsv41MetalMacroFused,
     pub(super) t16_prefill: Dsv41MetalT16Prefill,
+    pub(super) t16_verify: Dsv41MetalT16Verify,
 }
 
 impl Dsv41MetalKernels {
@@ -537,6 +539,7 @@ impl Dsv41MetalKernels {
         let fp8_fast = Dsv41MetalFp8Fast::compile(dev)?;
         let macro_fused = Dsv41MetalMacroFused::compile(dev)?;
         let t16_prefill = Dsv41MetalT16Prefill::compile(dev)?;
+        let t16_verify = Dsv41MetalT16Verify::compile(dev)?;
 
         Ok(Self {
             is_metal4,
@@ -603,6 +606,7 @@ impl Dsv41MetalKernels {
             fp8_fast,
             macro_fused,
             t16_prefill,
+            t16_verify,
             _lib: lib,
         })
     }
@@ -2241,6 +2245,29 @@ impl Dsv41MetalKernels {
                         swiglu_limit,
                         max_unique,
                     );
+                } else if pre_rot != 0 && matches!(*k1, 2 | 3) && d.is_multiple_of(256) {
+                    self.t16_verify.gate_up_swiglu(
+                        cmd,
+                        *k1,
+                        x_bind,
+                        (&csr.unique_expert_ids, 0),
+                        (&csr.csr_offsets, 0),
+                        (&csr.sorted_tok_slot, 0),
+                        (&csr.num_unique_out, 0),
+                        c1.as_binding(),
+                        s1.as_binding(),
+                        c3.as_binding(),
+                        s3.as_binding(),
+                        (&self.t16_luts[idx], 0),
+                        (expert_hidden, 0),
+                        seq_len,
+                        top_n,
+                        d,
+                        inter,
+                        *gs1,
+                        swiglu_limit,
+                        max_unique,
+                    );
                 } else {
                     cmd.dispatch(
                         pso,
@@ -2589,6 +2616,35 @@ impl Dsv41MetalKernels {
                 if use_t16_prefill_sorted {
                     self.t16_prefill.w2_combine(
                         cmd,
+                        *k_bits,
+                        eh_bind,
+                        (topk_weights, 0),
+                        (&csr.unique_expert_ids, 0),
+                        (&csr.csr_offsets, 0),
+                        (&csr.sorted_tok_slot, 0),
+                        (&csr.num_unique_out, 0),
+                        c2.as_binding(),
+                        s2.as_binding(),
+                        (&self.t16_luts[idx], 0),
+                        (&csr.w2_slot_out, 0),
+                        (out, 0),
+                        seq_len,
+                        top_n,
+                        d,
+                        inter,
+                        *group_shift,
+                        max_unique,
+                    );
+                } else if seq_len >= 5
+                    && pre_rot != 0
+                    && matches!(*k_bits, 2 | 3)
+                    && d.is_multiple_of(256)
+                    && inter.is_multiple_of(256)
+                    && csr.w2_slot_out.len() >= slot_bytes_needed
+                {
+                    self.t16_verify.w2_combine(
+                        cmd,
+                        &self.t16_prefill,
                         *k_bits,
                         eh_bind,
                         (topk_weights, 0),

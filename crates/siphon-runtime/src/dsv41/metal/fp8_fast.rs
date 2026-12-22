@@ -66,6 +66,24 @@ static inline float fp8_ue8m0_f32(uchar bits) {
     return as_type<float>((b == 0u) ? 0x00400000u : (b << 23u));
 }
 
+// Exact FP8 E4M3 / 16.0h -> normal half in [-28.0h, 28.0h] (min nonzero = 2^-13 > half normal 2^-14).
+// Eliminates half4 dot overflow up to |x| < 585 while keeping full FP16 ALU throughput!
+static inline float fp8_ue8m0_mul16_f32(uchar bits) {
+    uint b = uint(bits);
+    return (b <= 250u)
+        ? as_type<float>((b == 0u) ? (4u << 23u) : ((b + 4u) << 23u))
+        : (fp8_ue8m0_f32(bits) * 16.0f);
+}
+
+static inline half4 fp8_decode4_h_div16(uchar4 w) {
+    return half4(
+        FP8_E4M3_H256[w.x],
+        FP8_E4M3_H256[w.y],
+        FP8_E4M3_H256[w.z],
+        FP8_E4M3_H256[w.w]
+    ) * 0.0625h;
+}
+
 static inline float4 fp8_decode4_sc(uchar4 w, float sc) {
     return float4(
         float(FP8_E4M3_H256[w.x]),
@@ -80,8 +98,8 @@ static inline float fp8_sigmoid_f32(float x) {
 }
 
 // ---------------------------------------------------------------------------
-// 1. 2-Row-Per-SG Block-32x32 FP8 GEMM (K % 128 == 0, optional add_inplace)
-//    Exact compile-time N_TOK in 1..=8 (zero inner-loop branches, zero spills).
+// 1. 4-Row-Per-SG Half4-Dot Block-32x32 FP8 GEMM (K % 128 == 0, optional add_inplace)
+//    Exact compile-time N_TOK in 1..=8 (zero inner-loop branches, 2x fewer x loads, 2x FP16 ALU).
 // ---------------------------------------------------------------------------
 struct Fp8Gemm2rParams {
     uint n;
@@ -102,57 +120,72 @@ kernel void dsv41_fp8_b32_gemm_2r_bf16_impl(
     uint lane [[thread_index_in_simdgroup]]
 ) {
     uint t_base = tgid.y * N_TOK;
-    uint n0 = tgid.x * 8u + sg * 2u;
-    uint n1 = n0 + 1u;
-    bool ok0 = (n0 < p.n);
-    bool ok1 = (n1 < p.n);
-    if (!ok0) return;
+    uint n0 = tgid.x * 16u + sg * 4u;
+    if (n0 >= p.n) return;
+    bool ok1 = (n0 + 1u) < p.n;
+    bool ok2 = (n0 + 2u) < p.n;
+    bool ok3 = (n0 + 3u) < p.n;
 
     ulong k_u64 = ulong(p.k);
     ulong n_u64 = ulong(p.n);
     ulong x_base0 = ulong(t_base) * k_u64;
     ulong y_off0 = ulong(t_base) * n_u64 + ulong(n0);
-    ulong y_off1 = y_off0 + 1ul;
     ulong w_base0 = ulong(n0) * k_u64;
     ulong w_base1 = ok1 ? (w_base0 + k_u64) : w_base0;
+    ulong w_base2 = ok2 ? (w_base0 + 2ul * k_u64) : w_base0;
+    ulong w_base3 = ok3 ? (w_base0 + 3ul * k_u64) : w_base0;
     ulong s_row_base = ulong(n0 >> 5u) * ulong(p.s_stride);
 
     uint n_blk_k = p.k >> 5u;
     uint blk_off = lane >> 3u;
     uint elem_off = lane << 2u;
 
-    float a[N_TOK];
-    float b[N_TOK];
+    float a0[N_TOK], a1[N_TOK], a2[N_TOK], a3[N_TOK];
     #pragma unroll
     for (uint i = 0u; i < N_TOK; ++i) {
-        a[i] = 0.0f;
-        b[i] = 0.0f;
+        a0[i] = 0.0f; a1[i] = 0.0f; a2[i] = 0.0f; a3[i] = 0.0f;
     }
 
     for (uint bk4 = 0u; bk4 < n_blk_k; bk4 += 4u) {
-        float sc = fp8_ue8m0_f32(scale[s_row_base + ulong(bk4 + blk_off)]);
+        float sc = fp8_ue8m0_mul16_f32(scale[s_row_base + ulong(bk4 + blk_off)]);
         ulong col64 = ulong((bk4 << 5u) + elem_off);
-        float4 fwa = fp8_decode4_sc(*(device const uchar4*)(&w[w_base0 + col64]), sc);
-        float4 fwb = fp8_decode4_sc(*(device const uchar4*)(&w[w_base1 + col64]), sc);
         ulong xo = x_base0 + col64;
+        half4 xv[N_TOK];
         #pragma unroll
         for (uint i = 0u; i < N_TOK; ++i) {
-            float4 xv = float4(*(device const bfloat4*)(&x[xo + k_u64 * ulong(i)]));
-            a[i] += dot(xv, fwa);
-            b[i] += dot(xv, fwb);
+            xv[i] = half4(*(device const bfloat4*)(&x[xo + k_u64 * ulong(i)]));
+        }
+        half4 w0 = fp8_decode4_h_div16(*(device const uchar4*)(&w[w_base0 + col64]));
+        half4 w1 = fp8_decode4_h_div16(*(device const uchar4*)(&w[w_base1 + col64]));
+        half4 w2 = fp8_decode4_h_div16(*(device const uchar4*)(&w[w_base2 + col64]));
+        half4 w3 = fp8_decode4_h_div16(*(device const uchar4*)(&w[w_base3 + col64]));
+        #pragma unroll
+        for (uint i = 0u; i < N_TOK; ++i) {
+            a0[i] = fma(float(dot(xv[i], w0)), sc, a0[i]);
+            a1[i] = fma(float(dot(xv[i], w1)), sc, a1[i]);
+            a2[i] = fma(float(dot(xv[i], w2)), sc, a2[i]);
+            a3[i] = fma(float(dot(xv[i], w3)), sc, a3[i]);
         }
     }
 
     #pragma unroll
     for (uint i = 0u; i < N_TOK; ++i) {
-        float sa = simd_sum(a[i]);
-        float sb = simd_sum(b[i]);
+        float s0 = simd_sum(a0[i]);
+        float s1 = simd_sum(a1[i]);
+        float s2 = simd_sum(a2[i]);
+        float s3 = simd_sum(a3[i]);
         if (lane == 0u) {
             ulong di0 = y_off0 + n_u64 * ulong(i);
-            y[di0] = (p.add_inplace != 0u) ? bfloat(float(y[di0]) + sa) : bfloat(sa);
-            if (ok1) {
-                ulong di1 = y_off1 + n_u64 * ulong(i);
-                y[di1] = (p.add_inplace != 0u) ? bfloat(float(y[di1]) + sb) : bfloat(sb);
+            if (p.add_inplace != 0u) {
+                y[di0] = bfloat(float(y[di0]) + s0);
+                if (ok1) y[di0 + 1ul] = bfloat(float(y[di0 + 1ul]) + s1);
+                if (ok2) y[di0 + 2ul] = bfloat(float(y[di0 + 2ul]) + s2);
+                if (ok3) y[di0 + 3ul] = bfloat(float(y[di0 + 3ul]) + s3);
+            } else {
+                y[di0] = bfloat(s0);
+                if (ok1) y[di0 + 1ul] = bfloat(s1);
+                if (ok2) y[di0 + 2ul] = bfloat(s2);
+                if (ok3) y[di0 + 3ul] = bfloat(s3);
             }
         }
     }
@@ -173,7 +206,7 @@ INST_FP8_2R(6)
 INST_FP8_2R(7)
 INST_FP8_2R(8)
 
-// 1b. Fused 2-Row-Per-SG FP8 GEMM + Interleaved Partial Forward RoPE (for `wq_b`, zero extra barrier!)
+// 1b. Fused 4-Row-Per-SG Half4-Dot FP8 GEMM + Interleaved Partial Forward RoPE (for `wq_b`)
 struct Fp8Gemm2rRopeParams {
     uint n;
     uint k;
@@ -197,10 +230,11 @@ kernel void dsv41_fp8_b32_gemm_2r_rope_bf16_impl(
     uint lane [[thread_index_in_simdgroup]]
 ) {
     uint t_base = tgid.y * N_TOK;
-    uint n0 = tgid.x * 8u + sg * 2u;
-    uint n1 = n0 + 1u;
+    uint n0 = tgid.x * 16u + sg * 4u;
     if (n0 >= p.n) return;
-    bool ok1 = (n1 < p.n);
+    bool ok1 = (n0 + 1u) < p.n;
+    bool ok2 = (n0 + 2u) < p.n;
+    bool ok3 = (n0 + 3u) < p.n;
 
     ulong k_u64 = ulong(p.k);
     ulong n_u64 = ulong(p.n);
@@ -208,54 +242,75 @@ kernel void dsv41_fp8_b32_gemm_2r_rope_bf16_impl(
     ulong y_off0 = ulong(t_base) * n_u64 + ulong(n0);
     ulong w_base0 = ulong(n0) * k_u64;
     ulong w_base1 = ok1 ? (w_base0 + k_u64) : w_base0;
+    ulong w_base2 = ok2 ? (w_base0 + 2ul * k_u64) : w_base0;
+    ulong w_base3 = ok3 ? (w_base0 + 3ul * k_u64) : w_base0;
     ulong s_row_base = ulong(n0 >> 5u) * ulong(p.s_stride);
 
     uint n_blk_k = p.k >> 5u;
     uint blk_off = lane >> 3u;
     uint elem_off = lane << 2u;
 
-    float a[N_TOK];
-    float b[N_TOK];
+    float a0[N_TOK], a1[N_TOK], a2[N_TOK], a3[N_TOK];
     #pragma unroll
-    for (uint i = 0u; i < N_TOK; ++i) { a[i] = 0.0f; b[i] = 0.0f; }
+    for (uint i = 0u; i < N_TOK; ++i) { a0[i] = 0.0f; a1[i] = 0.0f; a2[i] = 0.0f; a3[i] = 0.0f; }
 
     for (uint bk4 = 0u; bk4 < n_blk_k; bk4 += 4u) {
-        float sc = fp8_ue8m0_f32(scale[s_row_base + ulong(bk4 + blk_off)]);
+        float sc = fp8_ue8m0_mul16_f32(scale[s_row_base + ulong(bk4 + blk_off)]);
         ulong col64 = ulong((bk4 << 5u) + elem_off);
-        float4 fwa = fp8_decode4_sc(*(device const uchar4*)(&w[w_base0 + col64]), sc);
-        float4 fwb = fp8_decode4_sc(*(device const uchar4*)(&w[w_base1 + col64]), sc);
         ulong xo = x_base0 + col64;
+        half4 xv[N_TOK];
         #pragma unroll
         for (uint i = 0u; i < N_TOK; ++i) {
-            float4 xv = float4(*(device const bfloat4*)(&x[xo + k_u64 * ulong(i)]));
-            a[i] += dot(xv, fwa);
-            b[i] += dot(xv, fwb);
+            xv[i] = half4(*(device const bfloat4*)(&x[xo + k_u64 * ulong(i)]));
+        }
+        half4 w0 = fp8_decode4_h_div16(*(device const uchar4*)(&w[w_base0 + col64]));
+        half4 w1 = fp8_decode4_h_div16(*(device const uchar4*)(&w[w_base1 + col64]));
+        half4 w2 = fp8_decode4_h_div16(*(device const uchar4*)(&w[w_base2 + col64]));
+        half4 w3 = fp8_decode4_h_div16(*(device const uchar4*)(&w[w_base3 + col64]));
+        #pragma unroll
+        for (uint i = 0u; i < N_TOK; ++i) {
+            a0[i] = fma(float(dot(xv[i], w0)), sc, a0[i]);
+            a1[i] = fma(float(dot(xv[i], w1)), sc, a1[i]);
+            a2[i] = fma(float(dot(xv[i], w2)), sc, a2[i]);
+            a3[i] = fma(float(dot(xv[i], w3)), sc, a3[i]);
         }
     }
 
-    uint ch = n0 % p.head_dim;
+    uint ch0 = n0 % p.head_dim;
+    uint ch2 = ch0 + 2u;
     uint rope_start = p.head_dim - p.rope_dim;
-    bool do_rope = ok1 && (ch >= rope_start);
+    bool do_rope0 = ok1 && (ch0 >= rope_start);
+    bool do_rope2 = ok3 && (ch2 >= rope_start);
     uint half_rope = p.rope_dim >> 1u;
-    uint pair = (ch >= rope_start) ? ((ch - rope_start) >> 1u) : 0u;
+    uint pair0 = (ch0 >= rope_start) ? ((ch0 - rope_start) >> 1u) : 0u;
+    uint pair2 = (ch2 >= rope_start) ? ((ch2 - rope_start) >> 1u) : 0u;
 
     #pragma unroll
     for (uint i = 0u; i < N_TOK; ++i) {
-        float sa = simd_sum(a[i]);
-        float sb = simd_sum(b[i]);
+        float s0 = simd_sum(a0[i]);
+        float s1 = simd_sum(a1[i]);
+        float s2 = simd_sum(a2[i]);
+        float s3 = simd_sum(a3[i]);
         if (lane == 0u) {
             ulong di0 = y_off0 + n_u64 * ulong(i);
-            if (do_rope) {
-                ulong cs_idx = ulong(pos_ids[t_base + i]) * ulong(half_rope) + ulong(pair);
-                float c = cos_tbl[cs_idx];
-                float s = sin_tbl[cs_idx];
-                float ra = fma(sa, c, -sb * s);
-                float rb = fma(sa, s,  sb * c);
-                y[di0]       = bfloat(ra);
-                y[di0 + 1ul] = bfloat(rb);
+            ulong pos_base = ulong(pos_ids[t_base + i]) * ulong(half_rope);
+            if (do_rope0) {
+                ulong cs0 = pos_base + ulong(pair0);
+                float c0 = cos_tbl[cs0], sn0 = sin_tbl[cs0];
+                y[di0]       = bfloat(fma(s0, c0, -s1 * sn0));
+                y[di0 + 1ul] = bfloat(fma(s0, sn0, s1 * c0));
             } else {
-                y[di0] = bfloat(sa);
-                if (ok1) y[di0 + 1ul] = bfloat(sb);
+                y[di0] = bfloat(s0);
+                if (ok1) y[di0 + 1ul] = bfloat(s1);
+            }
+            if (do_rope2) {
+                ulong cs2 = pos_base + ulong(pair2);
+                float c2 = cos_tbl[cs2], sn2 = sin_tbl[cs2];
+                y[di0 + 2ul] = bfloat(fma(s2, c2, -s3 * sn2));
+                y[di0 + 3ul] = bfloat(fma(s2, sn2, s3 * c2));
+            } else {
+                if (ok2) y[di0 + 2ul] = bfloat(s2);
+                if (ok3) y[di0 + 3ul] = bfloat(s3);
             }
         }
     }
@@ -278,7 +333,7 @@ INST_FP8_2R_ROPE(7)
 INST_FP8_2R_ROPE(8)
 
 // ---------------------------------------------------------------------------
-// 2. 2-Row-Per-SG Grouped FP8 GEMM (`wo_a`, group_in % 128 == 0, o_rank % 2 == 0)
+// 2. 4-Row-Per-SG Half4-Dot Grouped FP8 GEMM (`wo_a`, group_in % 128 == 0, o_rank % 4 == 0)
 // ---------------------------------------------------------------------------
 struct GroupedFp82rParams {
     uint o_groups;
@@ -301,10 +356,11 @@ kernel void dsv41_grouped_fp8_2r_bf16_impl(
     uint g = tgid.z;
     if (g >= p.o_groups) return;
     uint t_base = tgid.y * N_TOK;
-    uint local_n0 = tgid.x * 8u + sg * 2u;
+    uint local_n0 = tgid.x * 16u + sg * 4u;
     if (local_n0 >= p.o_rank) return;
-    uint local_n1 = local_n0 + 1u;
-    bool ok1 = (local_n1 < p.o_rank);
+    bool ok1 = (local_n0 + 1u) < p.o_rank;
+    bool ok2 = (local_n0 + 2u) < p.o_rank;
+    bool ok3 = (local_n0 + 3u) < p.o_rank;
     uint out_n0 = g * p.o_rank + local_n0;
 
     ulong k_u64 = ulong(p.group_in);
@@ -312,46 +368,56 @@ kernel void dsv41_grouped_fp8_2r_bf16_impl(
     ulong y_stride = ulong(p.o_groups) * ulong(p.o_rank);
     ulong x_base0 = ulong(t_base) * x_stride + ulong(g) * k_u64;
     ulong y_off0 = ulong(t_base) * y_stride + ulong(out_n0);
-    ulong y_off1 = y_off0 + 1ul;
     ulong w_base0 = ulong(out_n0) * k_u64;
     ulong w_base1 = ok1 ? (w_base0 + k_u64) : w_base0;
+    ulong w_base2 = ok2 ? (w_base0 + 2ul * k_u64) : w_base0;
+    ulong w_base3 = ok3 ? (w_base0 + 3ul * k_u64) : w_base0;
     ulong s_row_base = ulong(out_n0 >> 5u) * ulong(p.s_stride);
 
     uint n_blk_k = p.group_in >> 5u;
     uint blk_off = lane >> 3u;
     uint elem_off = lane << 2u;
 
-    float a[N_TOK];
-    float b[N_TOK];
+    float a0[N_TOK], a1[N_TOK], a2[N_TOK], a3[N_TOK];
     #pragma unroll
     for (uint i = 0u; i < N_TOK; ++i) {
-        a[i] = 0.0f;
-        b[i] = 0.0f;
+        a0[i] = 0.0f; a1[i] = 0.0f; a2[i] = 0.0f; a3[i] = 0.0f;
     }
 
     for (uint bk4 = 0u; bk4 < n_blk_k; bk4 += 4u) {
-        float sc = fp8_ue8m0_f32(scale[s_row_base + ulong(bk4 + blk_off)]);
+        float sc = fp8_ue8m0_mul16_f32(scale[s_row_base + ulong(bk4 + blk_off)]);
         ulong col64 = ulong((bk4 << 5u) + elem_off);
-        float4 fwa = fp8_decode4_sc(*(device const uchar4*)(&w[w_base0 + col64]), sc);
-        float4 fwb = fp8_decode4_sc(*(device const uchar4*)(&w[w_base1 + col64]), sc);
         ulong xo = x_base0 + col64;
+        half4 xv[N_TOK];
         #pragma unroll
         for (uint i = 0u; i < N_TOK; ++i) {
-            float4 xv = float4(*(device const bfloat4*)(&x[xo + x_stride * ulong(i)]));
-            a[i] += dot(xv, fwa);
-            b[i] += dot(xv, fwb);
+            xv[i] = half4(*(device const bfloat4*)(&x[xo + x_stride * ulong(i)]));
+        }
+        half4 w0 = fp8_decode4_h_div16(*(device const uchar4*)(&w[w_base0 + col64]));
+        half4 w1 = fp8_decode4_h_div16(*(device const uchar4*)(&w[w_base1 + col64]));
+        half4 w2 = fp8_decode4_h_div16(*(device const uchar4*)(&w[w_base2 + col64]));
+        half4 w3 = fp8_decode4_h_div16(*(device const uchar4*)(&w[w_base3 + col64]));
+        #pragma unroll
+        for (uint i = 0u; i < N_TOK; ++i) {
+            a0[i] = fma(float(dot(xv[i], w0)), sc, a0[i]);
+            a1[i] = fma(float(dot(xv[i], w1)), sc, a1[i]);
+            a2[i] = fma(float(dot(xv[i], w2)), sc, a2[i]);
+            a3[i] = fma(float(dot(xv[i], w3)), sc, a3[i]);
         }
     }
 
     #pragma unroll
     for (uint i = 0u; i < N_TOK; ++i) {
-        float sa = simd_sum(a[i]);
-        float sb = simd_sum(b[i]);
+        float s0 = simd_sum(a0[i]);
+        float s1 = simd_sum(a1[i]);
+        float s2 = simd_sum(a2[i]);
+        float s3 = simd_sum(a3[i]);
         if (lane == 0u) {
-            y[y_off0 + y_stride * ulong(i)] = bfloat(sa);
-            if (ok1) {
-                y[y_off1 + y_stride * ulong(i)] = bfloat(sb);
-            }
+            ulong di0 = y_off0 + y_stride * ulong(i);
+            y[di0] = bfloat(s0);
+            if (ok1) y[di0 + 1ul] = bfloat(s1);
+            if (ok2) y[di0 + 2ul] = bfloat(s2);
+            if (ok3) y[di0 + 3ul] = bfloat(s3);
         }
     }
 }
@@ -372,7 +438,7 @@ INST_GROUPED_FP8_2R(7)
 INST_GROUPED_FP8_2R(8)
 
 // ---------------------------------------------------------------------------
-// 3. LUT-Accelerated Shared Expert FP8 Gate+Up+ClippedSwiGLU (K % 128 == 0)
+// 3. 2-Row-Per-SG Half4-Dot Shared Expert FP8 Gate+Up+ClippedSwiGLU (K % 128 == 0)
 // ---------------------------------------------------------------------------
 struct Fp8GateUpLutParams {
     uint n;
@@ -395,50 +461,64 @@ kernel void dsv41_fp8_gate_up_swiglu_lut_bf16_impl(
     uint lane [[thread_index_in_simdgroup]]
 ) {
     uint t_base = tgid.y * N_TOK;
-    uint out_n = tgid.x * 4u + sg;
-    if (out_n >= p.n) return;
+    uint out_n0 = tgid.x * 8u + sg * 2u;
+    if (out_n0 >= p.n) return;
+    bool ok1 = (out_n0 + 1u) < p.n;
 
     ulong k_u64 = ulong(p.k);
     ulong n_u64 = ulong(p.n);
     ulong x_base0 = ulong(t_base) * k_u64;
-    ulong y_off = ulong(t_base) * n_u64 + ulong(out_n);
-    ulong w_base = ulong(out_n) * k_u64;
-    ulong s_row_base = ulong(out_n >> 5u) * ulong(p.s_stride);
+    ulong y_off0 = ulong(t_base) * n_u64 + ulong(out_n0);
+    ulong w_base0 = ulong(out_n0) * k_u64;
+    ulong w_base1 = ok1 ? (w_base0 + k_u64) : w_base0;
+    ulong s_row_base = ulong(out_n0 >> 5u) * ulong(p.s_stride);
     uint n_blk_k = p.k >> 5u;
     uint blk_off = lane >> 3u;
     uint elem_off = lane << 2u;
 
-    float g[N_TOK];
-    float u[N_TOK];
+    float g0[N_TOK], g1[N_TOK], u0[N_TOK], u1[N_TOK];
     #pragma unroll
     for (uint i = 0u; i < N_TOK; ++i) {
-        g[i] = 0.0f;
-        u[i] = 0.0f;
+        g0[i] = 0.0f; g1[i] = 0.0f; u0[i] = 0.0f; u1[i] = 0.0f;
     }
 
     for (uint bk4 = 0u; bk4 < n_blk_k; bk4 += 4u) {
-        float sc1 = fp8_ue8m0_f32(s1[s_row_base + ulong(bk4 + blk_off)]);
-        float sc3 = fp8_ue8m0_f32(s3[s_row_base + ulong(bk4 + blk_off)]);
+        float sc1 = fp8_ue8m0_mul16_f32(s1[s_row_base + ulong(bk4 + blk_off)]);
+        float sc3 = fp8_ue8m0_mul16_f32(s3[s_row_base + ulong(bk4 + blk_off)]);
         ulong col64 = ulong((bk4 << 5u) + elem_off);
-        float4 fg = fp8_decode4_sc(*(device const uchar4*)(&w1[w_base + col64]), sc1);
-        float4 fu = fp8_decode4_sc(*(device const uchar4*)(&w3[w_base + col64]), sc3);
         ulong xo = x_base0 + col64;
+        half4 xv[N_TOK];
         #pragma unroll
         for (uint i = 0u; i < N_TOK; ++i) {
-            float4 xv = float4(*(device const bfloat4*)(&x[xo + k_u64 * ulong(i)]));
-            g[i] += dot(xv, fg);
-            u[i] += dot(xv, fu);
+            xv[i] = half4(*(device const bfloat4*)(&x[xo + k_u64 * ulong(i)]));
+        }
+        half4 fg0 = fp8_decode4_h_div16(*(device const uchar4*)(&w1[w_base0 + col64]));
+        half4 fg1 = fp8_decode4_h_div16(*(device const uchar4*)(&w1[w_base1 + col64]));
+        half4 fu0 = fp8_decode4_h_div16(*(device const uchar4*)(&w3[w_base0 + col64]));
+        half4 fu1 = fp8_decode4_h_div16(*(device const uchar4*)(&w3[w_base1 + col64]));
+        #pragma unroll
+        for (uint i = 0u; i < N_TOK; ++i) {
+            g0[i] = fma(float(dot(xv[i], fg0)), sc1, g0[i]);
+            g1[i] = fma(float(dot(xv[i], fg1)), sc1, g1[i]);
+            u0[i] = fma(float(dot(xv[i], fu0)), sc3, u0[i]);
+            u1[i] = fma(float(dot(xv[i], fu1)), sc3, u1[i]);
         }
     }
 
     #pragma unroll
     for (uint i = 0u; i < N_TOK; ++i) {
-        float gs = simd_sum(g[i]);
-        float us = simd_sum(u[i]);
+        float gs0 = simd_sum(g0[i]), us0 = simd_sum(u0[i]);
+        float gs1 = simd_sum(g1[i]), us1 = simd_sum(u1[i]);
         if (lane == 0u) {
-            float gc = clamp(gs, -p.limit, p.limit);
-            float uc = clamp(us, -p.limit, p.limit);
-            y[y_off + n_u64 * ulong(i)] = bfloat((gc * fp8_sigmoid_f32(gc)) * uc);
+            ulong di0 = y_off0 + n_u64 * ulong(i);
+            float gc0 = clamp(gs0, -p.limit, p.limit);
+            float uc0 = clamp(us0, -p.limit, p.limit);
+            y[di0] = bfloat((gc0 * fp8_sigmoid_f32(gc0)) * uc0);
+            if (ok1) {
+                float gc1 = clamp(gs1, -p.limit, p.limit);
+                float uc1 = clamp(us1, -p.limit, p.limit);
+                y[di0 + 1ul] = bfloat((gc1 * fp8_sigmoid_f32(gc1)) * uc1);
+            }
         }
     }
 }
@@ -561,37 +641,38 @@ kernel void dsv41_gemv_int8_rowwise_add_base_f32(
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
-    uint n0 = tgid.x * 8u + sg * 2u;
-    uint n1 = n0 + 1u;
-    bool ok0 = (n0 < p.n);
-    bool ok1 = (n1 < p.n);
-    if (!ok0) return;
+    uint n0 = tgid.x * 16u + sg * 4u;
+    if (n0 >= p.n) return;
+    bool ok1 = (n0 + 1u) < p.n;
+    bool ok2 = (n0 + 2u) < p.n;
+    bool ok3 = (n0 + 3u) < p.n;
 
     ulong k_u64 = ulong(p.k);
     ulong w_base0 = ulong(n0) * k_u64;
     ulong w_base1 = ok1 ? (w_base0 + k_u64) : w_base0;
-    float sc0 = w_scale[n0];
-    float sc1 = ok1 ? w_scale[n1] : 0.0f;
+    ulong w_base2 = ok2 ? (w_base0 + 2ul * k_u64) : w_base0;
+    ulong w_base3 = ok3 ? (w_base0 + 3ul * k_u64) : w_base0;
     uint elem_off = lane << 2u;
 
-    float a0 = 0.0f;
-    float b0 = 0.0f;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
     for (uint c = 0u; c < p.k; c += 128u) {
         ulong col = ulong(c + elem_off);
-        float4 wa = float4(*(device const char4*)(w_q + w_base0 + col));
-        float4 wb = float4(*(device const char4*)(w_q + w_base1 + col));
-        float4 xv = float4(*(device const bfloat4*)(x + col));
-        a0 += dot(xv, wa);
-        b0 += dot(xv, wb);
+        half4 xv = half4(*(device const bfloat4*)(x + col));
+        a0 += float(dot(xv, half4(*(device const char4*)(w_q + w_base0 + col))));
+        a1 += float(dot(xv, half4(*(device const char4*)(w_q + w_base1 + col))));
+        a2 += float(dot(xv, half4(*(device const char4*)(w_q + w_base2 + col))));
+        a3 += float(dot(xv, half4(*(device const char4*)(w_q + w_base3 + col))));
     }
 
-    float sa = simd_sum(a0) * sc0;
-    float sb = simd_sum(b0) * sc1;
+    float s0 = simd_sum(a0) * w_scale[n0];
+    float s1 = simd_sum(a1) * (ok1 ? w_scale[n0 + 1u] : 0.0f);
+    float s2 = simd_sum(a2) * (ok2 ? w_scale[n0 + 2u] : 0.0f);
+    float s3 = simd_sum(a3) * (ok3 ? w_scale[n0 + 3u] : 0.0f);
     if (lane == 0u) {
-        y_f32[n0] = base_f32[n0] + sa;
-        if (ok1) {
-            y_f32[n1] = base_f32[n1] + sb;
-        }
+        y_f32[n0] = base_f32[n0] + s0;
+        if (ok1) y_f32[n0 + 1u] = base_f32[n0 + 1u] + s1;
+        if (ok2) y_f32[n0 + 2u] = base_f32[n0 + 2u] + s2;
+        if (ok3) y_f32[n0 + 3u] = base_f32[n0 + 3u] + s3;
     }
 }
 
@@ -1642,7 +1723,7 @@ impl Dsv41MetalFp8Fast {
             let p_off = pos_ids.1 + (t * size_of::<u32>()) as u64;
             cmd.dispatch(
                 &self.gemm_2r_rope_bf16[chunk - 1],
-                ((n as u32).div_ceil(8), n_tiles as u32, 1),
+                ((n as u32).div_ceil(16), n_tiles as u32, 1),
                 (128, 1, 1),
                 &[
                     (x.0, x_off),
@@ -1716,7 +1797,7 @@ impl Dsv41MetalFp8Fast {
             s_stride: s_stride as u32,
             add_inplace: u32::from(add_inplace),
         };
-        let gx = (n as u32).div_ceil(8);
+        let gx = (n as u32).div_ceil(16);
         let full_tiles = m / 8;
         let rem = m % 8;
         if full_tiles > 0 {
@@ -1792,7 +1873,7 @@ impl Dsv41MetalFp8Fast {
             group_in: group_in as u32,
             s_stride: s_stride as u32,
         };
-        let gx = (o_rank as u32).div_ceil(8);
+        let gx = (o_rank as u32).div_ceil(16);
         let gz = o_groups as u32;
         let full_tiles = m / 8;
         let rem = m % 8;
@@ -1878,7 +1959,7 @@ impl Dsv41MetalFp8Fast {
             s_stride: s_stride as u32,
             limit: eff_limit,
         };
-        let gx = (n as u32).div_ceil(4);
+        let gx = (n as u32).div_ceil(8);
         let full_tiles = m / 8;
         let rem = m % 8;
         if full_tiles > 0 {
@@ -1986,7 +2067,7 @@ impl Dsv41MetalFp8Fast {
         }
         cmd.dispatch(
             &self.gemv_int8_rowwise_add_base_f32,
-            ((n as u32).div_ceil(8), 1, 1),
+            ((n as u32).div_ceil(16), 1, 1),
             (128, 1, 1),
             &[x, w_q, w_scale, base_f32, y_f32],
             Some(&Int8RowwiseT8Params {

@@ -29,6 +29,7 @@ mod profile;
 mod spec_session;
 mod state;
 mod t16_prefill;
+mod t16_verify;
 #[cfg(test)]
 mod tests;
 mod weights;

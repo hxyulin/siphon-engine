@@ -595,9 +595,9 @@ pub(crate) fn apply_dspark_metal_adaptive(
     base_bsz: usize,
     max_draft: usize,
 ) -> usize {
-    const METAL_DRAFT_OVERHEAD_COST: f32 = 0.24;
-    const METAL_TOKEN_MARGINAL_COST: f32 = 0.10;
-    const METAL_EXTEND_JOINT_PROB: f32 = 0.35;
+    const METAL_DRAFT_OVERHEAD_COST: f32 = 0.14;
+    const METAL_TOKEN_MARGINAL_COST: f32 = 0.11;
+    const METAL_EXTEND_JOINT_PROB: f32 = 0.30;
 
     let n = d_out.tokens.len().min(d_out.top1_probs.len());
     if n == 0 {
@@ -639,15 +639,14 @@ pub(crate) fn apply_dspark_metal_adaptive(
         d_out.top2_probs.truncate(best_k);
     }
 
-    let min_probe = 2usize.min(base_bsz.max(1)).min(max_draft.max(1));
-    let cap = base_bsz
-        .max(DSPARK_ADAPTIVE_MAX_K)
-        .min(max_draft.max(1))
-        .min(DEFAULT_TILE8_MAX_DRAFT);
-    if best_k == 0 {
-        min_probe
-    } else if best_k < n {
-        (best_k + 1).min(base_bsz.max(1)).max(min_probe).min(cap)
+    // Never shrink next draft width below `base_bsz` on Metal: drafting 5 slots vs 2 in DSpark
+    // costs <0.2 ms (weight-bandwidth bound), while shrinking below `base_bsz` wastes multiple
+    // rounds ramping back up when confidence recovers on the next token. Extend up to `tile8`
+    // (`K = 7`, `T = 8` verify) when the full drafted block stays confident.
+    let min_probe = base_bsz.max(1).min(max_draft.max(1));
+    let cap = max_draft.clamp(1, DEFAULT_TILE8_MAX_DRAFT);
+    if best_k < n {
+        min_probe.min(cap)
     } else if full_cum_prob >= METAL_EXTEND_JOINT_PROB {
         (n + 1).min(cap).max(min_probe)
     } else {

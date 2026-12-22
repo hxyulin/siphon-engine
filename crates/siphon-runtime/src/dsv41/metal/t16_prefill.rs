@@ -1090,7 +1090,6 @@ impl Dsv41MetalT16Prefill {
 
     #[expect(
         clippy::too_many_arguments,
-        clippy::too_many_lines,
         reason = "T16 prefill 4-bucket 1x-read W2 ABI"
     )]
     pub(super) fn w2_combine(
@@ -1218,7 +1217,19 @@ impl Dsv41MetalT16Prefill {
             );
         }
         cmd.memory_barrier();
-        // Vectorized bfloat4 reduction of topk slots -> out[t, d].
+        self.slot_combine(cmd, slot_out, out, num_tokens, topk, latent_dim);
+    }
+
+    /// Vectorized `bfloat4` reduction of `topk` per-slot `W2` outputs `[T * topk, D]` -> `[T, D]`.
+    pub(super) fn slot_combine(
+        &self,
+        cmd: &mut MetalCmdEncoder,
+        slot_out: (&MetalBuffer, u64),
+        out: (&MetalBuffer, u64),
+        num_tokens: usize,
+        topk: usize,
+        latent_dim: usize,
+    ) {
         let n_vec4 = (latent_dim as u32).div_ceil(4);
         cmd.dispatch(
             &self.slot_combine_bf16,
