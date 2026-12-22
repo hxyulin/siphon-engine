@@ -422,6 +422,58 @@ fn u16_slice_to_le_bytes(src: &[u16]) -> Vec<u8> {
     out
 }
 
+fn map_hybrid_t16_tensor(
+    reader: &SafetensorsShardIndex,
+    mmap_pool: &mut HostT16MmapPool,
+    name: &str,
+    expected: usize,
+    allow_ue4m4: bool,
+) -> Result<HostT16ByteSlice> {
+    let loc = reader.tensor_loc(name)?;
+    if allow_ue4m4 && loc.dtype == "U8" {
+        let expected_u8 = expected / 2;
+        ensure!(
+            loc.byte_len == expected_u8,
+            "hybrid T16 UE4M4 scale `{name}` byte_len ({}) != expected ({expected_u8})",
+            loc.byte_len
+        );
+        let (_file, mmap) = mmap_pool.open_or_get(&loc.shard_path)?;
+        let offset = usize::try_from(loc.abs_offset)?;
+        ensure!(
+            offset + expected_u8 <= mmap.len(),
+            "hybrid T16 UE4M4 scale `{name}` range {}..{} exceeds mmap len {}",
+            offset,
+            offset + expected_u8,
+            mmap.len()
+        );
+        let mut f16_le = Vec::with_capacity(expected);
+        for &b in &mmap[offset..offset + expected_u8] {
+            f16_le.extend_from_slice(&siphon_kernels::t16_ue4m4_to_f16_bits(b).to_le_bytes());
+        }
+        return Ok(HostT16ByteSlice::Owned(f16_le));
+    }
+    ensure!(
+        loc.byte_len == expected,
+        "hybrid T16 tensor `{name}` byte_len ({}) != expected ({expected})",
+        loc.byte_len
+    );
+    let (file, mmap) = mmap_pool.open_or_get(&loc.shard_path)?;
+    let offset = usize::try_from(loc.abs_offset)?;
+    ensure!(
+        offset + expected <= mmap.len(),
+        "hybrid T16 tensor `{name}` range {}..{} exceeds mmap len {}",
+        offset,
+        offset + expected,
+        mmap.len()
+    );
+    Ok(HostT16ByteSlice::Mmap {
+        _file: file,
+        mmap,
+        offset,
+        len: expected,
+    })
+}
+
 impl HostT16LayerStore {
     /// Opens zero-copy `mmap` slices for all 6 packed `T16` tensors of layer `prefix`.
     pub(super) fn from_reader(
@@ -445,29 +497,6 @@ impl HostT16LayerStore {
         else {
             return Ok(None);
         };
-        let mut map_tensor = |name: &str, expected: usize| -> Result<HostT16ByteSlice> {
-            let loc = reader.tensor_loc(name)?;
-            ensure!(
-                loc.byte_len == expected,
-                "hybrid T16 tensor `{name}` byte_len ({}) != expected ({expected})",
-                loc.byte_len
-            );
-            let (file, mmap) = mmap_pool.open_or_get(&loc.shard_path)?;
-            let offset = usize::try_from(loc.abs_offset)?;
-            ensure!(
-                offset + expected <= mmap.len(),
-                "hybrid T16 tensor `{name}` range {}..{} exceeds mmap len {}",
-                offset,
-                offset + expected,
-                mmap.len()
-            );
-            Ok(HostT16ByteSlice::Mmap {
-                _file: file,
-                mmap,
-                offset,
-                len: expected,
-            })
-        };
         Ok(Some(Self {
             num_experts,
             w1_k,
@@ -480,12 +509,48 @@ impl HostT16LayerStore {
             w3_exp_scale_bytes: w3s,
             w2_exp_code_bytes: w2c,
             w2_exp_scale_bytes: w2s,
-            w1_codes: map_tensor(&format!("{prefix}.experts.w1.weight"), num_experts * w1c)?,
-            w1_scales_le: map_tensor(&format!("{prefix}.experts.w1.scale"), num_experts * w1s)?,
-            w3_codes: map_tensor(&format!("{prefix}.experts.w3.weight"), num_experts * w3c)?,
-            w3_scales_le: map_tensor(&format!("{prefix}.experts.w3.scale"), num_experts * w3s)?,
-            w2_codes: map_tensor(&format!("{prefix}.experts.w2.weight"), num_experts * w2c)?,
-            w2_scales_le: map_tensor(&format!("{prefix}.experts.w2.scale"), num_experts * w2s)?,
+            w1_codes: map_hybrid_t16_tensor(
+                reader,
+                mmap_pool,
+                &format!("{prefix}.experts.w1.weight"),
+                num_experts * w1c,
+                false,
+            )?,
+            w1_scales_le: map_hybrid_t16_tensor(
+                reader,
+                mmap_pool,
+                &format!("{prefix}.experts.w1.scale"),
+                num_experts * w1s,
+                true,
+            )?,
+            w3_codes: map_hybrid_t16_tensor(
+                reader,
+                mmap_pool,
+                &format!("{prefix}.experts.w3.weight"),
+                num_experts * w3c,
+                false,
+            )?,
+            w3_scales_le: map_hybrid_t16_tensor(
+                reader,
+                mmap_pool,
+                &format!("{prefix}.experts.w3.scale"),
+                num_experts * w3s,
+                true,
+            )?,
+            w2_codes: map_hybrid_t16_tensor(
+                reader,
+                mmap_pool,
+                &format!("{prefix}.experts.w2.weight"),
+                num_experts * w2c,
+                false,
+            )?,
+            w2_scales_le: map_hybrid_t16_tensor(
+                reader,
+                mmap_pool,
+                &format!("{prefix}.experts.w2.scale"),
+                num_experts * w2s,
+                true,
+            )?,
         }))
     }
 

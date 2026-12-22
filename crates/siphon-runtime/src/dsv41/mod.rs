@@ -11,13 +11,13 @@ pub mod dspark;
 #[cfg(target_os = "macos")]
 pub mod metal;
 pub mod pp_net;
+pub mod remote_shards;
 pub mod spec;
 pub mod weights;
 
 #[cfg(test)]
 mod tests;
 
-use std::fs;
 use std::path::Path;
 
 use anyhow::{Context as _, Result, ensure};
@@ -352,11 +352,11 @@ impl Dsv41Config {
         Ok(cfg)
     }
 
-    /// Loads `config.json` from `model_dir`.
+    /// Loads `config.json` from `model_dir` (local directory or remote `http://...` URL).
     pub fn from_dir(model_dir: &Path) -> Result<Self> {
-        let path = model_dir.join("config.json");
-        let text =
-            fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+        let bytes = remote_shards::read_file_or_http(model_dir, "config.json")?
+            .ok_or_else(|| anyhow::anyhow!("missing config.json in {}", model_dir.display()))?;
+        let text = String::from_utf8(bytes).context("config.json is not valid UTF-8")?;
         Self::from_hf_config_str(&text)
     }
 

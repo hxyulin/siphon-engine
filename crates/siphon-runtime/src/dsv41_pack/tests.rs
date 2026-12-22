@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+use crate::absvq::{ABSVQ_4D256_CB, ABSVQ_8D16_CB, ABSVQ_8D256_CB, ABSVQ_4096_CB};
 use crate::engram::EngramDiskStore;
 
 fn write_test_shard(path: &Path, tensors: &[(&str, &str, Vec<usize>, Vec<u8>)]) {

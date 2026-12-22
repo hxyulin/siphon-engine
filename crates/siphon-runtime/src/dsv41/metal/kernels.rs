@@ -451,6 +451,17 @@ impl Dsv41MetalKernels {
             }
         };
 
+        let opt_opts = |name: &str, max_tg: u32, imm_mask: u32| -> Result<Option<MetalPipeline>> {
+            if selected.contains(name) {
+                Ok(Some(
+                    dev.create_pipeline_with_opts(&lib, name, true, max_tg, imm_mask, &[])
+                        .with_context(|| format!("creating canonical Metal pipeline `{name}`"))?,
+                ))
+            } else {
+                Ok(None)
+            }
+        };
+
         let moe_qtip_v2_gate_up_csr = [
             opt("laminar_moe_qtip_v2_k3_gate_up_swiglu_csr")?,
             opt("laminar_moe_qtip_v2_k4_gate_up_swiglu_csr")?,
@@ -465,23 +476,27 @@ impl Dsv41MetalKernels {
             opt("laminar_moe_qtip_v2_k6_w2_combine_csr")?,
             opt("laminar_moe_qtip_v2_k7_w2_combine_csr")?,
         ];
+        // T16 CSR Gate+Up: bufs 0..=9 + 11 immutable (buf 10 expert_hidden mutable), 128 threads.
+        let t16_gu_imm: u32 = 0x0BFF;
+        // T16 CSR W2 Combine: bufs 0..=8 + 10 immutable (buf 9 out mutable), 128 threads.
+        let t16_w2_imm: u32 = 0x05FF;
         let moe_t16_gate_up_csr = [
-            opt("laminar_moe_t16_k2_gate_up_swiglu_csr")?,
-            opt("laminar_moe_t16_k3_gate_up_swiglu_csr")?,
-            opt("laminar_moe_t16_k4_gate_up_swiglu_csr")?,
-            opt("laminar_moe_t16_k5_gate_up_swiglu_csr")?,
-            opt("laminar_moe_t16_k6_gate_up_swiglu_csr")?,
-            opt("laminar_moe_t16_k7_gate_up_swiglu_csr")?,
-            opt("laminar_moe_t16_k8_gate_up_swiglu_csr")?,
+            opt_opts("laminar_moe_t16_k2_gate_up_swiglu_csr", 128, t16_gu_imm)?,
+            opt_opts("laminar_moe_t16_k3_gate_up_swiglu_csr", 128, t16_gu_imm)?,
+            opt_opts("laminar_moe_t16_k4_gate_up_swiglu_csr", 128, t16_gu_imm)?,
+            opt_opts("laminar_moe_t16_k5_gate_up_swiglu_csr", 128, t16_gu_imm)?,
+            opt_opts("laminar_moe_t16_k6_gate_up_swiglu_csr", 128, t16_gu_imm)?,
+            opt_opts("laminar_moe_t16_k7_gate_up_swiglu_csr", 128, t16_gu_imm)?,
+            opt_opts("laminar_moe_t16_k8_gate_up_swiglu_csr", 128, t16_gu_imm)?,
         ];
         let moe_t16_w2_csr = [
-            opt("laminar_moe_t16_k2_w2_combine_csr")?,
-            opt("laminar_moe_t16_k3_w2_combine_csr")?,
-            opt("laminar_moe_t16_k4_w2_combine_csr")?,
-            opt("laminar_moe_t16_k5_w2_combine_csr")?,
-            opt("laminar_moe_t16_k6_w2_combine_csr")?,
-            opt("laminar_moe_t16_k7_w2_combine_csr")?,
-            opt("laminar_moe_t16_k8_w2_combine_csr")?,
+            opt_opts("laminar_moe_t16_k2_w2_combine_csr", 128, t16_w2_imm)?,
+            opt_opts("laminar_moe_t16_k3_w2_combine_csr", 128, t16_w2_imm)?,
+            opt_opts("laminar_moe_t16_k4_w2_combine_csr", 128, t16_w2_imm)?,
+            opt_opts("laminar_moe_t16_k5_w2_combine_csr", 128, t16_w2_imm)?,
+            opt_opts("laminar_moe_t16_k6_w2_combine_csr", 128, t16_w2_imm)?,
+            opt_opts("laminar_moe_t16_k7_w2_combine_csr", 128, t16_w2_imm)?,
+            opt_opts("laminar_moe_t16_k8_w2_combine_csr", 128, t16_w2_imm)?,
         ];
         let t16_luts = [
             build_t16_metal_lut(dev, 2)?,

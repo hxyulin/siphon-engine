@@ -1317,14 +1317,11 @@ pub(super) fn run_dsv41_bench(
 
     let engram_cache_bytes = resolve_engram_cache_bytes()?;
     let cfg = Dsv41Config::from_dir(&args.model_dir)?;
-    let tokenizer: Option<tokenizers::Tokenizer> = {
-        let tok_path = args.model_dir.join("tokenizer.json");
-        if tok_path.is_file() {
-            tokenizers::Tokenizer::from_file(&tok_path).ok()
-        } else {
-            None
-        }
-    };
+    let tokenizer: Option<tokenizers::Tokenizer> =
+        siphon_runtime::dsv41::remote_shards::read_file_or_http(&args.model_dir, "tokenizer.json")
+            .ok()
+            .flatten()
+            .and_then(|bytes| tokenizers::Tokenizer::from_bytes(&bytes).ok());
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     let _ = (
         args.hybrid_vram_gb,

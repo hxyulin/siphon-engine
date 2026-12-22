@@ -3,7 +3,6 @@
 
 use std::{
     collections::BTreeMap,
-    fs,
     path::{Path, PathBuf},
 };
 
@@ -149,6 +148,13 @@ pub enum Dsv41PackRecipe {
     /// dense = `~101.9 GiB` wired GPU RAM, `~5.6 GiB` under macOS default `107.52 GiB` limit).
     #[serde(rename = "t16-102g-mac-v2")]
     T16Knapsack102GMacV2,
+    /// Mac-128G v3 zero-paging `T16` + `UE4M4` 1-byte scales + `INT8` embed schedule (**40/40
+    /// layers at full `K3/K3/K3` — ZERO `K2` layers!**; `top6` dense in ModelOpt `NVFP4` on
+    /// `L2..38`, `L0, L1, L39` dense in FP8, native `NVFP4` `lm_head` + `DSpark` dense, `UE4M4`
+    /// 1-byte `T16` scales saving `1.98 GiB`, and `INT8` `embed.weight` saving `0.61 GiB` =
+    /// `~103.7 GiB` wired GPU RAM, `~3.8 GiB` under macOS default `107.52 GiB` limit).
+    #[serde(rename = "t16-102g-mac-v3")]
+    T16Knapsack102GMacV3,
     /// Single-96GB-GPU (`RTX PRO 6000 Blackwell`) pure-VRAM `T16` knapsack schedule (`81.8 GiB`
     /// routed + `6.82 GiB` FP8 dense + `3.11 GiB` `T16-K3` `DSpark` = `91.9 GiB` VRAM total,
     /// leaving `~4.1 GiB` free VRAM for NVFP4 KV cache and CUDA graphs with zero CPU misses).
@@ -453,6 +459,7 @@ impl Dsv41PackRecipe {
             "t16-225gib-asym" => Ok(Self::T16225GibAsym),
             "t16-102g-mac" | "t16-102g" => Ok(Self::T16Knapsack102GMac),
             "t16-102g-mac-v2" | "t16-102g-v2" => Ok(Self::T16Knapsack102GMacV2),
+            "t16-102g-mac-v3" | "t16-102g-v3" => Ok(Self::T16Knapsack102GMacV3),
             "t16-92g-pro" | "t16-92g" => Ok(Self::T16Knapsack92GPro),
             "t16-124g-knapsack" | "t16-124g" => Ok(Self::T16Knapsack124G),
             "t16-137g-knapsack" | "t16-137g" => Ok(Self::T16Knapsack137G),
@@ -503,6 +510,7 @@ impl Dsv41PackRecipe {
             Self::T16225GibAsym => "t16-225gib-asym",
             Self::T16Knapsack102GMac => "t16-102g-mac",
             Self::T16Knapsack102GMacV2 => "t16-102g-mac-v2",
+            Self::T16Knapsack102GMacV3 => "t16-102g-mac-v3",
             Self::T16Knapsack92GPro => "t16-92g-pro",
             Self::T16Knapsack124G => "t16-124g-knapsack",
             Self::T16Knapsack137G => "t16-137g-knapsack",
@@ -522,6 +530,7 @@ impl Dsv41PackRecipe {
                 | Self::Spark1xExtreme
                 | Self::Qtip120GibAsym
                 | Self::T16Knapsack102GMacV2
+                | Self::T16Knapsack102GMacV3
         )
     }
 
@@ -557,6 +566,7 @@ impl Dsv41PackRecipe {
             | Self::T16225GibAsym
             | Self::T16Knapsack102GMac
             | Self::T16Knapsack102GMacV2
+            | Self::T16Knapsack102GMacV3
             | Self::T16Knapsack92GPro
             | Self::T16Knapsack124G
             | Self::T16Knapsack137G
@@ -687,7 +697,7 @@ impl Dsv41PackRecipe {
                 MoeMatrixFormat::T16K2,
                 MoeMatrixFormat::T16K2,
             ),
-            Self::T16156Bpw => (
+            Self::T16156Bpw | Self::T16Knapsack102GMacV3 => (
                 MoeMatrixFormat::T16K3,
                 MoeMatrixFormat::T16K3,
                 MoeMatrixFormat::T16K3,
@@ -937,28 +947,32 @@ pub struct Dsv41QuantManifest {
 }
 
 impl Dsv41QuantManifest {
-    /// Loads `dsv41_quant.json` from `model_dir`, returning `Ok(None)` if absent.
+    /// Loads `dsv41_quant.json` from `model_dir` (local or `http://...`), returning `Ok(None)` if absent.
     pub fn load_optional(model_dir: &Path) -> Result<Option<Self>> {
-        let path = model_dir.join(DSV41_MANIFEST_FILENAME);
-        if !path.is_file() {
+        let Some(bytes) =
+            crate::dsv41::remote_shards::read_file_or_http(model_dir, DSV41_MANIFEST_FILENAME)?
+        else {
             return Ok(None);
-        }
-        Self::load(model_dir).map(Some)
-    }
-
-    /// Loads and parses `dsv41_quant.json` from `model_dir`.
-    pub fn load(model_dir: &Path) -> Result<Self> {
-        let path = model_dir.join(DSV41_MANIFEST_FILENAME);
-        let text =
-            fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-        let parsed: Self =
-            serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+        };
+        let text = String::from_utf8(bytes).context("dsv41_quant.json is not valid UTF-8")?;
+        let parsed: Self = serde_json::from_str(&text).context("parsing dsv41_quant.json")?;
         ensure!(
             parsed.format == DSV41_MANIFEST_FORMAT,
             "unsupported dsv41 manifest format `{}` (expected `{DSV41_MANIFEST_FORMAT}`)",
             parsed.format
         );
-        Ok(parsed)
+        Ok(Some(parsed))
+    }
+
+    /// Loads and parses `dsv41_quant.json` from `model_dir`.
+    pub fn load(model_dir: &Path) -> Result<Self> {
+        Self::load_optional(model_dir)?.ok_or_else(|| {
+            anyhow::anyhow!(
+                "missing {} in {}",
+                DSV41_MANIFEST_FILENAME,
+                model_dir.display()
+            )
+        })
     }
 }
 

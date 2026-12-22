@@ -17,15 +17,52 @@ pub(super) struct Dsv41MetalT16Verify {
 
 impl Dsv41MetalT16Verify {
     pub(super) fn from_library(dev: &MetalDevice, lib: &MetalLibrary) -> Result<Self> {
+        const T16_GU_IMM: u32 = 0x0BFF;
+        const T16_W2_IMM: u32 = 0x05FF;
         Ok(Self {
-            fwht256_f16: dev.create_pipeline(lib, "laminar_fwht256_bf16_to_f16")?,
+            fwht256_f16: dev.create_pipeline_with_opts(
+                lib,
+                "laminar_fwht256_bf16_to_f16",
+                true,
+                32,
+                0x0005,
+                &[],
+            )?,
             gu_r2: [
-                dev.create_pipeline(lib, "laminar_t16_k2_gu_verify_quad_r2_f16")?,
-                dev.create_pipeline(lib, "laminar_t16_k3_gu_verify_quad_r2_f16")?,
+                dev.create_pipeline_with_opts(
+                    lib,
+                    "laminar_t16_k2_gu_verify_quad_r2_f16",
+                    true,
+                    128,
+                    T16_GU_IMM,
+                    &[],
+                )?,
+                dev.create_pipeline_with_opts(
+                    lib,
+                    "laminar_t16_k3_gu_verify_quad_r2_f16",
+                    true,
+                    128,
+                    T16_GU_IMM,
+                    &[],
+                )?,
             ],
             w2_ep: [
-                dev.create_pipeline(lib, "laminar_t16_k2_w2_ep_verify_quad_r4_f16")?,
-                dev.create_pipeline(lib, "laminar_t16_k3_w2_ep_verify_quad_r4_f16")?,
+                dev.create_pipeline_with_opts(
+                    lib,
+                    "laminar_t16_k2_w2_ep_verify_quad_r4_f16",
+                    true,
+                    128,
+                    T16_W2_IMM,
+                    &[],
+                )?,
+                dev.create_pipeline_with_opts(
+                    lib,
+                    "laminar_t16_k3_w2_ep_verify_quad_r4_f16",
+                    true,
+                    128,
+                    T16_W2_IMM,
+                    &[],
+                )?,
             ],
         })
     }

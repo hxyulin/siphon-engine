@@ -566,11 +566,12 @@ pub(crate) fn eval_dsv41_command() -> Command {
 }
 
 pub(crate) fn is_dsv41_checkpoint_dir(dir: &Path) -> bool {
-    let cfg_path = dir.join("config.json");
-    let Ok(text) = fs::read_to_string(cfg_path) else {
+    let Ok(Some(bytes)) =
+        siphon_runtime::dsv41::remote_shards::read_file_or_http(dir, "config.json")
+    else {
         return false;
     };
-    let Ok(root) = serde_json::from_str::<serde_json::Value>(&text) else {
+    let Ok(root) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
         return false;
     };
     let top = root.get("model_type").and_then(serde_json::Value::as_str);

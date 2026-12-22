@@ -366,6 +366,15 @@ pub enum Dsv41EmbedStore {
         vocab_size: usize,
         hidden_size: usize,
     },
+    /// Zero-copy read-only `Mmap` over `embed.weight` `I8` + per-row `F32` `embed.scale` on host.
+    HostMmapInt8 {
+        _file: File,
+        mmap: Mmap,
+        data_offset: usize,
+        scales: Vec<f32>,
+        vocab_size: usize,
+        hidden_size: usize,
+    },
     /// In-memory host BF16 table (used for synthetic tests or non-BF16 embed checkpoints when
     /// `host_embed = true`).
     HostVec {
@@ -406,12 +415,23 @@ impl Dsv41EmbedStore {
         host_embed: bool,
     ) -> Result<Self> {
         let w_name = format!("{prefix}.weight");
+        let s_name = format!("{prefix}.scale");
         if host_embed {
             if let Some(m) = reader.open_standalone_mmap_bf16_2d(&w_name)? {
                 return Ok(Self::HostMmap {
                     _file: m.file,
                     mmap: m.mmap,
                     data_offset: m.data_offset,
+                    vocab_size: m.rows,
+                    hidden_size: m.cols,
+                });
+            }
+            if let Some(m) = reader.open_standalone_mmap_i8_2d(&w_name, &s_name)? {
+                return Ok(Self::HostMmapInt8 {
+                    _file: m.file,
+                    mmap: m.mmap,
+                    data_offset: m.data_offset,
+                    scales: m.scales,
                     vocab_size: m.rows,
                     hidden_size: m.cols,
                 });
@@ -447,11 +467,11 @@ impl Dsv41EmbedStore {
     pub fn gpu_bytes(&self) -> u64 {
         match self {
             Self::Gpu { table, .. } => (table.len() * size_of::<u16>()) as u64,
-            Self::HostMmap { .. } | Self::HostVec { .. } => 0,
+            Self::HostMmap { .. } | Self::HostMmapInt8 { .. } | Self::HostVec { .. } => 0,
         }
     }
 
-    /// Logical BF16 table bytes kept on host/mmap (`0` for `Gpu`).
+    /// Logical BF16/INT8 table bytes kept on host/mmap (`0` for `Gpu`).
     #[must_use]
     pub const fn host_bytes(&self) -> u64 {
         match self {
@@ -466,6 +486,11 @@ impl Dsv41EmbedStore {
                 hidden_size,
                 ..
             } => (*vocab_size * *hidden_size * size_of::<u16>()) as u64,
+            Self::HostMmapInt8 {
+                vocab_size,
+                hidden_size,
+                ..
+            } => (*vocab_size * (*hidden_size + size_of::<f32>())) as u64,
         }
     }
 
@@ -475,6 +500,7 @@ impl Dsv41EmbedStore {
         match self {
             Self::Gpu { .. } => "gpu",
             Self::HostMmap { .. } => "host-mmap",
+            Self::HostMmapInt8 { .. } => "host-mmap-i8",
             Self::HostVec { .. } => "host-vec",
         }
     }
@@ -513,6 +539,31 @@ impl Dsv41EmbedStore {
                     }
                     for ch in slice.as_chunks::<2>().0 {
                         out.push(u16::from_le_bytes(*ch));
+                    }
+                }
+            }
+            Self::HostMmapInt8 {
+                mmap,
+                data_offset,
+                scales,
+                vocab_size,
+                hidden_size: d,
+                ..
+            } => {
+                ensure!(
+                    *d == hidden_size,
+                    "embed hidden_size ({d}) != expected ({hidden_size})"
+                );
+                for &tok in tokens {
+                    let row = tok as usize;
+                    ensure!(
+                        row < *vocab_size,
+                        "embed token id {row} out of bounds (vocab_size={vocab_size})"
+                    );
+                    let sc = scales[row];
+                    let off = *data_offset + row * hidden_size;
+                    for &b in &mmap[off..off + hidden_size] {
+                        out.push(bf16::from_f32(f32::from(b.cast_signed()) * sc).to_bits());
                     }
                 }
             }
@@ -572,7 +623,7 @@ impl Dsv41EmbedStore {
                     dim,
                 )
             }
-            Self::HostMmap { .. } | Self::HostVec { .. } => {
+            Self::HostMmap { .. } | Self::HostMmapInt8 { .. } | Self::HostVec { .. } => {
                 let rows = self.gather_host_rows_bf16(tokens, dim)?;
                 if hc_mult == 1 {
                     stream.memcpy_htod(&rows, &mut dst_gpu.slice_mut(0..n_toks * dim))?;
@@ -620,7 +671,7 @@ impl Dsv41EmbedStore {
                 1,
                 dim,
             ),
-            Self::HostMmap { .. } | Self::HostVec { .. } => {
+            Self::HostMmap { .. } | Self::HostMmapInt8 { .. } | Self::HostVec { .. } => {
                 let tok = match known_host_tok {
                     Some(t) => t,
                     None => stream.clone_dtoh(device_tok_slice)?[0],

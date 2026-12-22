@@ -47,12 +47,12 @@ pub use laminar_core::dsl::{
     LaminarT16SlotCombineParams, LaminarT16VerifyGuParams, LaminarT16VerifyW2Params,
     LaminarWkvNormRopeSwaNvfp4Params, LoweredBackend, Metal4FastPathFlags,
     QTIP_GAUSS_LUT_256_F16_BITS, ScalarParam, T16_INV_RMS_F32, T16_INV_RMS_F64,
-    T16_METAL_PAIR_LUT_MAGIC, T16_METAL_QUAD_LUT_MAGIC, T16_MUL, T16_STATE_BITS, TargetArch,
-    build_t16_metal_lut_bytes, build_t16_metal_pair_lut_8k_raw_bytes,
+    T16_METAL_PAIR_LUT_MAGIC, T16_METAL_QUAD_LUT_MAGIC, T16_MUL, T16_SCALE_UE4M4_FLAG,
+    T16_STATE_BITS, TargetArch, build_t16_metal_lut_bytes, build_t16_metal_pair_lut_8k_raw_bytes,
     build_t16_metal_pair_lut_bytes, canonical_core_programs, emit_canonical_decoder_cuda_source,
     emit_canonical_decoder_metal_source, emit_canonical_decoder_vulkan_shaders,
     emit_canonical_rust_param_structs, select_canonical_decoder_programs, t16_decode_i8,
-    verify_lowered_source,
+    t16_f32_to_ue4m4, t16_ue4m4_to_f16_bits, t16_ue4m4_to_f32, verify_lowered_source,
 };
 pub use nvrtc::{CudaJitCompiler, ENV_JIT_COMPILER, ENV_NVRTC_PATH, nvrtc_version};
 pub use profile::{

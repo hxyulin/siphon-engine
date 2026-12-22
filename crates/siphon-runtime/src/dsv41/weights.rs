@@ -1269,9 +1269,19 @@ pub(crate) struct StandaloneMmapBf162d {
     pub cols: usize,
 }
 
+pub(crate) struct StandaloneMmapInt82d {
+    pub file: File,
+    pub mmap: Mmap,
+    pub data_offset: usize,
+    pub scales: Vec<f32>,
+    pub rows: usize,
+    pub cols: usize,
+}
+
 pub(crate) struct SafetensorsShardIndex {
     pub tensors: BTreeMap<String, TensorLoc>,
     files: HashMap<PathBuf, Arc<File>>,
+    remote: Option<super::remote_shards::RemoteHttpClient>,
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     retained_shards: BTreeSet<PathBuf>,
 }
@@ -1285,6 +1295,9 @@ impl Drop for SafetensorsShardIndex {
 
 impl SafetensorsShardIndex {
     pub(crate) fn open(dir: &Path) -> Result<Self> {
+        if let Some(client) = super::remote_shards::RemoteHttpClient::from_path(dir) {
+            return Self::open_remote(client);
+        }
         let mut shard_paths: BTreeSet<PathBuf> = BTreeSet::new();
         let index_path = dir.join("model.safetensors.index.json");
         if index_path.is_file() {
@@ -1376,6 +1389,90 @@ impl SafetensorsShardIndex {
         Ok(Self {
             tensors,
             files: HashMap::new(),
+            remote: None,
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            retained_shards: BTreeSet::new(),
+        })
+    }
+
+    fn open_remote(client: super::remote_shards::RemoteHttpClient) -> Result<Self> {
+        let idx_bytes = client
+            .get_optional("model.safetensors.index.json")?
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "remote model server missing model.safetensors.index.json at {}",
+                    client.url_for("model.safetensors.index.json")
+                )
+            })?;
+        let root: Value = serde_json::from_slice(&idx_bytes)
+            .context("parsing remote model.safetensors.index.json")?;
+        let mut shard_names: BTreeSet<String> = BTreeSet::new();
+        if let Some(wm) = root.get("weight_map").and_then(Value::as_object) {
+            for (tensor_name, val) in wm {
+                if tensor_name.starts_with("vision.") {
+                    continue;
+                }
+                if let Some(fname) = val.as_str() {
+                    shard_names.insert(fname.to_owned());
+                }
+            }
+        }
+        ensure!(
+            !shard_names.is_empty(),
+            "remote model.safetensors.index.json had no non-vision shards"
+        );
+        let mut tensors = BTreeMap::new();
+        for fname in shard_names {
+            let Some((header, data_base)) = client.read_safetensors_header(&fname)? else {
+                continue;
+            };
+            let path = PathBuf::from(&fname);
+            for (name, val) in header {
+                if name == "__metadata__" || name.starts_with("vision.") {
+                    continue;
+                }
+                let Some(obj) = val.as_object() else {
+                    continue;
+                };
+                let dtype = obj
+                    .get("dtype")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| anyhow::anyhow!("missing dtype for `{name}`"))?
+                    .to_owned();
+                let shape: Vec<usize> = obj
+                    .get("shape")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| anyhow::anyhow!("missing shape for `{name}`"))?
+                    .iter()
+                    .map(|v| {
+                        v.as_u64()
+                            .and_then(|u| usize::try_from(u).ok())
+                            .ok_or_else(|| anyhow::anyhow!("invalid dim for `{name}`"))
+                    })
+                    .collect::<Result<_>>()?;
+                let offs = obj
+                    .get("data_offsets")
+                    .and_then(Value::as_array)
+                    .filter(|a| a.len() == 2)
+                    .ok_or_else(|| anyhow::anyhow!("missing data_offsets for `{name}`"))?;
+                let start = offs[0].as_u64().ok_or_else(|| anyhow::anyhow!("start"))?;
+                let end = offs[1].as_u64().ok_or_else(|| anyhow::anyhow!("end"))?;
+                tensors.insert(
+                    name,
+                    TensorLoc {
+                        shard_path: path.clone(),
+                        dtype,
+                        shape,
+                        abs_offset: data_base + start,
+                        byte_len: usize::try_from(end - start)?,
+                    },
+                );
+            }
+        }
+        Ok(Self {
+            tensors,
+            files: HashMap::new(),
+            remote: Some(client),
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             retained_shards: BTreeSet::new(),
         })
@@ -1445,6 +1542,9 @@ impl SafetensorsShardIndex {
         &self,
         name: &str,
     ) -> Result<Option<StandaloneMmapBf162d>> {
+        if self.remote.is_some() {
+            return Ok(None);
+        }
         let loc = self
             .tensors
             .get(name)
@@ -1494,6 +1594,70 @@ impl SafetensorsShardIndex {
         }))
     }
 
+    /// Opens a zero-copy read-only `Mmap` over a 2D `I8` rowwise-scaled embedding table
+    /// (`{prefix}.weight` `I8` + `{prefix}.scale` `F32`/`F16`/`BF16`).
+    pub(crate) fn open_standalone_mmap_i8_2d(
+        &mut self,
+        w_name: &str,
+        s_name: &str,
+    ) -> Result<Option<StandaloneMmapInt82d>> {
+        if self.remote.is_some() {
+            return Ok(None);
+        }
+        let Some(loc) = self.tensors.get(w_name).cloned() else {
+            return Err(anyhow::anyhow!("missing tensor `{w_name}`"));
+        };
+        ensure!(
+            loc.shape.len() == 2,
+            "expected 2D tensor `{w_name}`, got {:?}",
+            loc.shape
+        );
+        if loc.dtype != "I8" || !self.contains(s_name) {
+            return Ok(None);
+        }
+        let rows = loc.shape[0];
+        let cols = loc.shape[1];
+        let expected_bytes = rows
+            .checked_mul(cols)
+            .ok_or_else(|| anyhow::anyhow!("I8 table size overflow for `{w_name}`"))?;
+        ensure!(
+            loc.byte_len == expected_bytes,
+            "tensor `{w_name}` byte_len ({}) != shape {:?} ({expected_bytes})",
+            loc.byte_len,
+            loc.shape
+        );
+        let scales = self.load_f32_vec(s_name)?;
+        ensure!(
+            scales.len() == rows,
+            "tensor `{s_name}` len ({}) != rows ({rows})",
+            scales.len()
+        );
+        let file = File::open(&loc.shard_path)
+            .with_context(|| format!("opening {}", loc.shard_path.display()))?;
+        fadvise_shard_random(&file);
+        // SAFETY: checkpoint `.safetensors` files are immutable while loaded.
+        let mmap = unsafe { Mmap::map(&file) }
+            .with_context(|| format!("mmap {}", loc.shard_path.display()))?;
+        #[cfg(unix)]
+        let _ = mmap.advise(memmap2::Advice::Random);
+        let data_offset = usize::try_from(loc.abs_offset)?;
+        ensure!(
+            data_offset + expected_bytes <= mmap.len(),
+            "tensor `{w_name}` mmap range {}..{} exceeds file len {}",
+            data_offset,
+            data_offset + expected_bytes,
+            mmap.len()
+        );
+        Ok(Some(StandaloneMmapInt82d {
+            file,
+            mmap,
+            data_offset,
+            scales,
+            rows,
+            cols,
+        }))
+    }
+
     /// Returns the set of shard paths containing any tensor whose name starts with `layers.{l}.`
     /// for `l in rem_layers` OR any of `extra_prefixes` (e.g. `norm.`, `head.`).
     #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -1537,6 +1701,13 @@ impl SafetensorsShardIndex {
 
     pub(crate) fn read_into(&mut self, loc: &TensorLoc, dst: &mut [u8]) -> Result<()> {
         ensure!(dst.len() == loc.byte_len);
+        if let Some(ref client) = self.remote {
+            let rel = loc
+                .shard_path
+                .to_str()
+                .ok_or_else(|| anyhow::anyhow!("non-UTF8 remote shard name"))?;
+            return client.get_range_into(rel, loc.abs_offset, dst);
+        }
         let file = self.shard_file(&loc.shard_path)?;
         read_exact_at_file(&file, loc.abs_offset, dst)?;
         Ok(())
@@ -1603,6 +1774,27 @@ impl SafetensorsShardIndex {
                 Ok(Dsv41LinearWeight::Fp8B32Ue8m0 {
                     weight: w_bytes,
                     scale: s_bytes,
+                    out_dim,
+                    in_dim,
+                })
+            }
+            "I8" if self.contains(&s_name) => {
+                let scales = self.load_f32_vec(&s_name)?;
+                ensure!(
+                    scales.len() == out_dim,
+                    "expected {out_dim} row scales in `{s_name}`, got {}",
+                    scales.len()
+                );
+                let mut data = Vec::with_capacity(out_dim * in_dim);
+                for (row, &sc) in scales.iter().enumerate() {
+                    let base = row * in_dim;
+                    for &b in &w_bytes[base..base + in_dim] {
+                        let q = b.cast_signed();
+                        data.push(bf16::from_f32(f32::from(q) * sc).to_bits());
+                    }
+                }
+                Ok(Dsv41LinearWeight::Bf16 {
+                    data,
                     out_dim,
                     in_dim,
                 })
@@ -1876,13 +2068,20 @@ impl SafetensorsShardIndex {
         match fmt {
             MoeMatrixFormat::AbsVq4d256 => {
                 let (_, codes) = self.read_bytes(&format!("{base}.weight"))?;
-                let (_, s_bytes) = self.read_bytes(&format!("{base}.scale"))?;
-                let scales: Vec<u16> = s_bytes
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|c| u16::from_le_bytes(*c))
-                    .collect();
+                let (s_loc, s_bytes) = self.read_bytes(&format!("{base}.scale"))?;
+                let scales: Vec<u16> = if s_loc.dtype == "U8" {
+                    s_bytes
+                        .iter()
+                        .map(|&b| siphon_kernels::t16_ue4m4_to_f16_bits(b))
+                        .collect()
+                } else {
+                    s_bytes
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|c| u16::from_le_bytes(*c))
+                        .collect()
+                };
                 Ok(Dsv41ExpertWeight::AbsVq4d256 {
                     codes,
                     scales,
@@ -1894,13 +2093,20 @@ impl SafetensorsShardIndex {
             }
             MoeMatrixFormat::AbsVq4096 => {
                 let (_, codes) = self.read_bytes(&format!("{base}.weight"))?;
-                let (_, s_bytes) = self.read_bytes(&format!("{base}.scale"))?;
-                let scales: Vec<u16> = s_bytes
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|c| u16::from_le_bytes(*c))
-                    .collect();
+                let (s_loc, s_bytes) = self.read_bytes(&format!("{base}.scale"))?;
+                let scales: Vec<u16> = if s_loc.dtype == "U8" {
+                    s_bytes
+                        .iter()
+                        .map(|&b| siphon_kernels::t16_ue4m4_to_f16_bits(b))
+                        .collect()
+                } else {
+                    s_bytes
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|c| u16::from_le_bytes(*c))
+                        .collect()
+                };
                 Ok(Dsv41ExpertWeight::AbsVq4096 {
                     codes,
                     scales,
@@ -1912,13 +2118,20 @@ impl SafetensorsShardIndex {
             }
             MoeMatrixFormat::AbsVq8d256 => {
                 let (_, codes) = self.read_bytes(&format!("{base}.weight"))?;
-                let (_, s_bytes) = self.read_bytes(&format!("{base}.scale"))?;
-                let scales: Vec<u16> = s_bytes
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|c| u16::from_le_bytes(*c))
-                    .collect();
+                let (s_loc, s_bytes) = self.read_bytes(&format!("{base}.scale"))?;
+                let scales: Vec<u16> = if s_loc.dtype == "U8" {
+                    s_bytes
+                        .iter()
+                        .map(|&b| siphon_kernels::t16_ue4m4_to_f16_bits(b))
+                        .collect()
+                } else {
+                    s_bytes
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|c| u16::from_le_bytes(*c))
+                        .collect()
+                };
                 Ok(Dsv41ExpertWeight::AbsVq8d256 {
                     codes,
                     scales,
@@ -1930,13 +2143,20 @@ impl SafetensorsShardIndex {
             }
             MoeMatrixFormat::AbsVq8d16 => {
                 let (_, codes) = self.read_bytes(&format!("{base}.weight"))?;
-                let (_, s_bytes) = self.read_bytes(&format!("{base}.scale"))?;
-                let scales: Vec<u16> = s_bytes
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|c| u16::from_le_bytes(*c))
-                    .collect();
+                let (s_loc, s_bytes) = self.read_bytes(&format!("{base}.scale"))?;
+                let scales: Vec<u16> = if s_loc.dtype == "U8" {
+                    s_bytes
+                        .iter()
+                        .map(|&b| siphon_kernels::t16_ue4m4_to_f16_bits(b))
+                        .collect()
+                } else {
+                    s_bytes
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|c| u16::from_le_bytes(*c))
+                        .collect()
+                };
                 Ok(Dsv41ExpertWeight::AbsVq8d16 {
                     codes,
                     scales,
@@ -1959,13 +2179,20 @@ impl SafetensorsShardIndex {
             | MoeMatrixFormat::T16K7
             | MoeMatrixFormat::T16K8 => {
                 let (_, codes) = self.read_bytes(&format!("{base}.weight"))?;
-                let (_, s_bytes) = self.read_bytes(&format!("{base}.scale"))?;
-                let scales: Vec<u16> = s_bytes
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|c| u16::from_le_bytes(*c))
-                    .collect();
+                let (s_loc, s_bytes) = self.read_bytes(&format!("{base}.scale"))?;
+                let scales: Vec<u16> = if s_loc.dtype == "U8" {
+                    s_bytes
+                        .iter()
+                        .map(|&b| siphon_kernels::t16_ue4m4_to_f16_bits(b))
+                        .collect()
+                } else {
+                    s_bytes
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|c| u16::from_le_bytes(*c))
+                        .collect()
+                };
                 match fmt {
                     MoeMatrixFormat::QtipV2K3 => Ok(Dsv41ExpertWeight::QtipV2K3 {
                         codes,

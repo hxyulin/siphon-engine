@@ -88,27 +88,59 @@ impl MetalSlice {
     }
 }
 
-/// Caches one zero-copy `Mmap`-backed [`MetalBuffer`] per `.safetensors` shard file so every
-/// aligned tensor in the shard binds directly to Apple Silicon Metal with zero byte copies.
+/// Caches one zero-copy `Mmap`-backed (or zero-disk HTTP-streamed) [`MetalBuffer`] per
+/// `.safetensors` shard file so every aligned tensor in the shard binds directly to Apple Silicon
+/// Metal with zero byte copies.
 pub(super) struct MetalShardPool {
     nocopy_enabled: bool,
+    remote: Option<crate::dsv41::remote_shards::RemoteHttpClient>,
     shards: HashMap<PathBuf, Option<Arc<MetalBuffer>>>,
+    streamed_shards: usize,
+    streamed_bytes: u64,
 }
 
 impl MetalShardPool {
-    pub(super) fn new(nocopy_enabled: bool) -> Self {
+    pub(super) fn new_for_dir(nocopy_enabled: bool, dir: &Path) -> Self {
         Self {
             nocopy_enabled,
+            remote: crate::dsv41::remote_shards::RemoteHttpClient::from_path(dir),
             shards: HashMap::new(),
+            streamed_shards: 0,
+            streamed_bytes: 0,
         }
     }
 
     fn shard_metal_buf(&mut self, dev: &MetalDevice, path: &Path) -> Option<Arc<MetalBuffer>> {
-        if !self.nocopy_enabled {
-            return None;
-        }
         if let Some(entry) = self.shards.get(path) {
             return entry.clone();
+        }
+        if let Some(ref client) = self.remote {
+            let created = (|| -> Result<Arc<MetalBuffer>> {
+                let rel = path
+                    .to_str()
+                    .ok_or_else(|| anyhow::anyhow!("non-UTF8 remote shard name"))?;
+                let len = usize::try_from(client.head_content_length(rel)?)?;
+                let mut mbuf = dev.alloc_buffer(len)?;
+                let dt = client.stream_full_into(rel, mbuf.as_bytes_mut())?;
+                self.streamed_shards += 1;
+                self.streamed_bytes += len as u64;
+                let gbps = (len as f64 / 1e9) / dt.max(1e-6);
+                eprintln!(
+                    "[dsv41-http] shard {:2} {rel}: {:.2} GiB in {:.2}s ({gbps:.2} GB/s, total {:.2} GiB wired, 0 B disk)",
+                    self.streamed_shards,
+                    len as f64 / (1024.0 * 1024.0 * 1024.0),
+                    dt,
+                    self.streamed_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                );
+                Ok(Arc::new(mbuf))
+            })()
+            .map_err(|e| eprintln!("[dsv41-http] shard stream error for {}: {e:#}", path.display()))
+            .ok();
+            self.shards.insert(path.to_path_buf(), created.clone());
+            return created;
+        }
+        if !self.nocopy_enabled {
+            return None;
         }
         let created = (|| -> Result<Arc<MetalBuffer>> {
             let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
@@ -839,6 +871,23 @@ pub enum Dsv41MetalEmbedStore {
         vocab_size: usize,
         hidden_size: usize,
     },
+    /// Zero-copy read-only `Mmap` over `embed.weight` `I8` + per-row `F32` `embed.scale` on host
+    /// (`-0.61 GiB` disk/page-cache vs BF16, `39.99 dB` lossless).
+    HostMmapInt8 {
+        _file: File,
+        mmap: Mmap,
+        data_offset: usize,
+        scales: Vec<f32>,
+        vocab_size: usize,
+        hidden_size: usize,
+    },
+    /// In-memory host `I8` + per-row `F32` scale table (for zero-disk remote streaming).
+    HostVecInt8 {
+        data: Vec<i8>,
+        scales: Vec<f32>,
+        vocab_size: usize,
+        hidden_size: usize,
+    },
     /// In-memory host BF16 table (for synthetic tests or non-BF16 embed checkpoints).
     HostVec {
         data: Vec<u16>,
@@ -879,6 +928,7 @@ impl Dsv41MetalEmbedStore {
         host_embed: bool,
     ) -> Result<Self> {
         let w_name = format!("{prefix}.weight");
+        let s_name = format!("{prefix}.scale");
         if host_embed {
             if let Some(m) = reader.open_standalone_mmap_bf16_2d(&w_name)? {
                 return Ok(Self::HostMmap {
@@ -887,6 +937,30 @@ impl Dsv41MetalEmbedStore {
                     data_offset: m.data_offset,
                     vocab_size: m.rows,
                     hidden_size: m.cols,
+                });
+            }
+            if let Some(m) = reader.open_standalone_mmap_i8_2d(&w_name, &s_name)? {
+                return Ok(Self::HostMmapInt8 {
+                    _file: m.file,
+                    mmap: m.mmap,
+                    data_offset: m.data_offset,
+                    scales: m.scales,
+                    vocab_size: m.rows,
+                    hidden_size: m.cols,
+                });
+            }
+            if let Ok(w_loc) = reader.tensor_loc(&w_name)
+                && w_loc.dtype == "I8"
+                && reader.contains(&s_name)
+            {
+                let (_, raw) = reader.read_bytes(&w_name)?;
+                let scales = reader.load_f32_vec(&s_name)?;
+                let data: Vec<i8> = raw.into_iter().map(u8::cast_signed).collect();
+                return Ok(Self::HostVecInt8 {
+                    data,
+                    scales,
+                    vocab_size: w_loc.shape[0],
+                    hidden_size: w_loc.shape[1],
                 });
             }
             let host = reader.load_linear(prefix)?;
@@ -942,6 +1016,16 @@ impl Dsv41MetalEmbedStore {
                 hidden_size,
                 ..
             } => (*vocab_size * *hidden_size * size_of::<u16>()) as u64,
+            Self::HostMmapInt8 {
+                vocab_size,
+                hidden_size,
+                ..
+            }
+            | Self::HostVecInt8 {
+                vocab_size,
+                hidden_size,
+                ..
+            } => (*vocab_size * (*hidden_size + size_of::<f32>())) as u64,
         }
     }
 
@@ -950,6 +1034,8 @@ impl Dsv41MetalEmbedStore {
         match self {
             Self::Gpu { .. } => "metal",
             Self::HostMmap { .. } => "host-mmap",
+            Self::HostMmapInt8 { .. } => "host-mmap-i8",
+            Self::HostVecInt8 { .. } => "host-vec-i8",
             Self::HostVec { .. } => "host-vec",
         }
     }
@@ -982,6 +1068,59 @@ impl Dsv41MetalEmbedStore {
                     let off = *data_offset + row * row_bytes;
                     dst[i * row_bytes..(i + 1) * row_bytes]
                         .copy_from_slice(&mmap[off..off + row_bytes]);
+                }
+            }
+            Self::HostMmapInt8 {
+                mmap,
+                data_offset,
+                scales,
+                vocab_size,
+                hidden_size: d,
+                ..
+            } => {
+                ensure!(
+                    *d == hidden_size,
+                    "embed hidden_size ({d}) != expected ({hidden_size})"
+                );
+                for (i, &tok) in tokens.iter().enumerate() {
+                    let row = tok as usize;
+                    ensure!(
+                        row < *vocab_size,
+                        "embed token id {row} out of bounds (vocab_size={vocab_size})"
+                    );
+                    let sc = scales[row];
+                    let off = *data_offset + row * hidden_size;
+                    let src_row = &mmap[off..off + hidden_size];
+                    let dst_row = &mut dst[i * row_bytes..(i + 1) * row_bytes];
+                    for (j, &b) in src_row.iter().enumerate() {
+                        let bits = bf16::from_f32(f32::from(b.cast_signed()) * sc).to_bits();
+                        dst_row[j * 2..j * 2 + 2].copy_from_slice(&bits.to_le_bytes());
+                    }
+                }
+            }
+            Self::HostVecInt8 {
+                data,
+                scales,
+                vocab_size,
+                hidden_size: d,
+            } => {
+                ensure!(
+                    *d == hidden_size,
+                    "embed hidden_size ({d}) != expected ({hidden_size})"
+                );
+                for (i, &tok) in tokens.iter().enumerate() {
+                    let row = tok as usize;
+                    ensure!(
+                        row < *vocab_size,
+                        "embed token id {row} out of bounds (vocab_size={vocab_size})"
+                    );
+                    let sc = scales[row];
+                    let src_row = &data[row * hidden_size..(row + 1) * hidden_size];
+                    let dst_row = &mut dst[i * row_bytes..(i + 1) * row_bytes];
+                    for (j, &q) in src_row.iter().enumerate() {
+                        let bits = bf16::from_f32(f32::from(q) * sc).to_bits();
+                        dst_row[j * 2..j * 2 + 2].copy_from_slice(&bits.to_le_bytes());
+                    }
                 }
             }
             Self::HostVec {
@@ -1024,7 +1163,10 @@ impl Dsv41MetalEmbedStore {
                 tok_ids_buf.as_bytes_mut()[..bytes.len()].copy_from_slice(bytes);
                 Ok(())
             }
-            Self::HostMmap { .. } | Self::HostVec { .. } => {
+            Self::HostMmap { .. }
+            | Self::HostMmapInt8 { .. }
+            | Self::HostVecInt8 { .. }
+            | Self::HostVec { .. } => {
                 let nbytes = tokens.len() * dim * size_of::<u16>();
                 self.gather_host_rows_into(
                     tokens,
@@ -1060,7 +1202,10 @@ impl Dsv41MetalEmbedStore {
                     dim,
                 );
             }
-            Self::HostMmap { .. } | Self::HostVec { .. } => {
+            Self::HostMmap { .. }
+            | Self::HostMmapInt8 { .. }
+            | Self::HostVecInt8 { .. }
+            | Self::HostVec { .. } => {
                 if hc_mult == 1 {
                     cmd.copy_buffer(
                         row_scratch_buf,
@@ -1380,13 +1525,20 @@ impl MetalExpertWeight {
                 };
                 let w_loc = reader.tensor_loc(&format!("{base}.weight"))?;
                 let s_loc = reader.tensor_loc(&format!("{base}.scale"))?;
+                let is_ue4m4 = s_loc.dtype == "U8";
                 let codes = pool.slice_or_copy(dev, reader, &w_loc, 4)?;
-                let scales = pool.slice_or_copy(dev, reader, &s_loc, 2)?;
+                let scales =
+                    pool.slice_or_copy(dev, reader, &s_loc, if is_ue4m4 { 1 } else { 2 })?;
+                let group_shift_flags = if is_ue4m4 {
+                    group_shift | siphon_kernels::T16_SCALE_UE4M4_FLAG
+                } else {
+                    group_shift
+                };
                 Ok(Self::T16 {
                     k_bits,
                     codes,
                     scales,
-                    group_shift,
+                    group_shift: group_shift_flags,
                 })
             }
             MoeMatrixFormat::QtipV2K3

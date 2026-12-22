@@ -779,9 +779,18 @@ pub(super) struct Dsv41MetalFastOps {
 
 impl Dsv41MetalFastOps {
     pub(super) fn compile(dev: &MetalDevice, canonical_lib: &MetalLibrary) -> Result<Self> {
+        // Sparse KV attn: bufs 0..=8 + 10..=13 immutable (buf 9 `out` mutable).
+        const SPARSE_KV_IMM: u32 = 0x3DFF;
         let lib = dev.compile_source(FAST_OPS_MSL)?;
         let sparse_kv_attn_32q_m4_nvfp4_hd512 = if canonical_lib.is_metal4() {
-            Some(dev.create_pipeline(canonical_lib, "laminar_sparse_kv_attn_32q_m4_nvfp4_hd512")?)
+            Some(dev.create_pipeline_with_opts(
+                canonical_lib,
+                "laminar_sparse_kv_attn_32q_m4_nvfp4_hd512",
+                true,
+                256,
+                SPARSE_KV_IMM,
+                &[],
+            )?)
         } else {
             None
         };
@@ -792,10 +801,22 @@ impl Dsv41MetalFastOps {
             indexer_score_hd128_bf16: dev
                 .create_pipeline(&lib, "dsv41_indexer_score_hd128_bf16")?,
             topk_f32_i32_fast: dev.create_pipeline(&lib, "dsv41_topk_f32_i32_fast")?,
-            sparse_kv_attn_2q_lut_nvfp4_hd512: dev
-                .create_pipeline(canonical_lib, "laminar_sparse_kv_attn_2q_lut_nvfp4_hd512")?,
-            sparse_kv_attn_1q_lut_nvfp4_hd512: dev
-                .create_pipeline(canonical_lib, "laminar_sparse_kv_attn_1q_lut_nvfp4_hd512")?,
+            sparse_kv_attn_2q_lut_nvfp4_hd512: dev.create_pipeline_with_opts(
+                canonical_lib,
+                "laminar_sparse_kv_attn_2q_lut_nvfp4_hd512",
+                true,
+                128,
+                SPARSE_KV_IMM,
+                &[],
+            )?,
+            sparse_kv_attn_1q_lut_nvfp4_hd512: dev.create_pipeline_with_opts(
+                canonical_lib,
+                "laminar_sparse_kv_attn_1q_lut_nvfp4_hd512",
+                true,
+                256,
+                SPARSE_KV_IMM,
+                &[],
+            )?,
             sparse_kv_attn_32q_m4_nvfp4_hd512,
             _lib: lib,
         })

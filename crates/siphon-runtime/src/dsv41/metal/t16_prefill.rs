@@ -32,42 +32,55 @@ pub(super) struct Dsv41MetalT16Prefill {
 
 impl Dsv41MetalT16Prefill {
     pub(super) fn from_library(dev: &MetalDevice, lib: &MetalLibrary) -> Result<Self> {
+        const T16_GU_IMM: u32 = 0x0BFF;
+        const T16_W2_IMM: u32 = 0x05FF;
+        let p_gu =
+            |name: &str| dev.create_pipeline_with_opts(lib, name, true, 128, T16_GU_IMM, &[]);
+        let p_w2 =
+            |name: &str| dev.create_pipeline_with_opts(lib, name, true, 128, T16_W2_IMM, &[]);
         let is_m4 = lib.is_metal4();
         let pair_lut_8k = dev.buffer_from_bytes(&build_t16_metal_pair_lut_8k_raw_bytes())?;
-        let gather_x_sorted_bf16 = dev.create_pipeline(lib, "laminar_t16_gather_x_sorted_bf16")?;
+        let gather_x_sorted_bf16 = dev.create_pipeline_with_opts(
+            lib,
+            "laminar_t16_gather_x_sorted_bf16",
+            true,
+            128,
+            0x000B,
+            &[],
+        )?;
         let gu_sc_r2 = [
-            dev.create_pipeline(lib, "laminar_t16_k2_gu_prefill_sc_r2")?,
-            dev.create_pipeline(lib, "laminar_t16_k3_gu_prefill_sc_r2")?,
+            p_gu("laminar_t16_k2_gu_prefill_sc_r2")?,
+            p_gu("laminar_t16_k3_gu_prefill_sc_r2")?,
         ];
         let w2_ep_r4 = [
-            dev.create_pipeline(lib, "laminar_t16_k2_w2_prefill_ep_r4")?,
-            dev.create_pipeline(lib, "laminar_t16_k3_w2_prefill_ep_r4")?,
+            p_w2("laminar_t16_k2_w2_prefill_ep_r4")?,
+            p_w2("laminar_t16_k3_w2_prefill_ep_r4")?,
         ];
         let (gu_m4, gu_m4_32, gu_m4_64, w2_m4, w2_m4_32, w2_m4_64) = if is_m4 {
             (
                 [
-                    Some(dev.create_pipeline(lib, "laminar_t16_k2_gu_prefill_m4_16")?),
-                    Some(dev.create_pipeline(lib, "laminar_t16_k3_gu_prefill_m4_16")?),
+                    Some(p_gu("laminar_t16_k2_gu_prefill_m4_16")?),
+                    Some(p_gu("laminar_t16_k3_gu_prefill_m4_16")?),
                 ],
                 [
-                    Some(dev.create_pipeline(lib, "laminar_t16_k2_gu_prefill_m4_32")?),
-                    Some(dev.create_pipeline(lib, "laminar_t16_k3_gu_prefill_m4_32")?),
+                    Some(p_gu("laminar_t16_k2_gu_prefill_m4_32")?),
+                    Some(p_gu("laminar_t16_k3_gu_prefill_m4_32")?),
                 ],
                 [
-                    Some(dev.create_pipeline(lib, "laminar_t16_k2_gu_prefill_m4_64")?),
-                    Some(dev.create_pipeline(lib, "laminar_t16_k3_gu_prefill_m4_64")?),
+                    Some(p_gu("laminar_t16_k2_gu_prefill_m4_64")?),
+                    Some(p_gu("laminar_t16_k3_gu_prefill_m4_64")?),
                 ],
                 [
-                    Some(dev.create_pipeline(lib, "laminar_t16_k2_w2_prefill_m4_16")?),
-                    Some(dev.create_pipeline(lib, "laminar_t16_k3_w2_prefill_m4_16")?),
+                    Some(p_w2("laminar_t16_k2_w2_prefill_m4_16")?),
+                    Some(p_w2("laminar_t16_k3_w2_prefill_m4_16")?),
                 ],
                 [
-                    Some(dev.create_pipeline(lib, "laminar_t16_k2_w2_prefill_m4_32")?),
-                    Some(dev.create_pipeline(lib, "laminar_t16_k3_w2_prefill_m4_32")?),
+                    Some(p_w2("laminar_t16_k2_w2_prefill_m4_32")?),
+                    Some(p_w2("laminar_t16_k3_w2_prefill_m4_32")?),
                 ],
                 [
-                    Some(dev.create_pipeline(lib, "laminar_t16_k2_w2_prefill_m4_64")?),
-                    Some(dev.create_pipeline(lib, "laminar_t16_k3_w2_prefill_m4_64")?),
+                    Some(p_w2("laminar_t16_k2_w2_prefill_m4_64")?),
+                    Some(p_w2("laminar_t16_k3_w2_prefill_m4_64")?),
                 ],
             )
         } else {

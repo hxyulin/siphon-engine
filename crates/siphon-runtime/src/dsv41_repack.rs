@@ -14,14 +14,20 @@ use std::path::Path;
 use std::time::Instant;
 
 use anyhow::{Context as _, Result, ensure};
+use half::{bf16, f16};
 use serde_json::{Map, Value, json};
+use siphon_kernels::t16_f32_to_ue4m4;
 
 use crate::dsv41::Dsv41LinearWeight;
 use crate::dsv41::weights::SafetensorsShardIndex;
 use crate::dsv41_eval::quantize_linear_to_nvfp4;
 use crate::dsv41_pack::{DSV41_MANIFEST_FILENAME, Dsv41PackRecipe, Dsv41QuantManifest};
 
-/// Specification for repacking a packed `T16` DeepSeek-V4.1 checkpoint into `t16-102g-mac-v2`.
+/// Specification for repacking a packed `T16` DeepSeek-V4.1 checkpoint into `t16-102g-mac-v2` / `v3`.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "repack spec flags represent 4 orthogonal quantization transforms"
+)]
 pub struct Dsv41MacV2RepackSpec<'a> {
     pub base_dir: &'a Path,
     pub donor_dir: &'a Path,
@@ -35,6 +41,85 @@ pub struct Dsv41MacV2RepackSpec<'a> {
     /// Quantize `mtp.{0,1,2}` dense projections (`wq_b`, `wo_a`, `wo_b`, `shared_*`, `main_proj`)
     /// to native ModelOpt `NVFP4`.
     pub nvfp4_dspark_dense: bool,
+    /// Convert `T16` routed expert `F16` chunk scales (`*.experts.{w1,w2,w3}.scale`) to 1-byte
+    /// `U8` `UE4M4` scales (`-1.98 GiB`, `-0.003 dB` at `K=3`).
+    pub ue4m4_t16_scales: bool,
+    /// Quantize `embed.weight` from `BF16` to per-row symmetric `I8` + `F32` `embed.scale`
+    /// (`-0.61 GiB` disk/download/page-cache, `39.99 dB` lossless).
+    pub int8_embed: bool,
+    /// Manifest recipe identifier to record (`T16Knapsack102GMacV2` or `T16Knapsack102GMacV3`).
+    pub target_recipe: Dsv41PackRecipe,
+}
+
+fn convert_f16_scales_to_ue4m4(raw_f16: &[u8]) -> Vec<u8> {
+    raw_f16
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| t16_f32_to_ue4m4(f16::from_bits(u16::from_le_bytes(*c)).to_f32()))
+        .collect()
+}
+
+fn quantize_bf16_embed_to_int8(
+    raw_bf16: &[u8],
+    rows: usize,
+    cols: usize,
+) -> Result<Vec<OwnedTensor>> {
+    ensure!(
+        raw_bf16.len() == rows * cols * 2,
+        "embed.weight byte len {} != {}*{}*2",
+        raw_bf16.len(),
+        rows,
+        cols
+    );
+    let mut q_bytes = vec![0u8; rows * cols];
+    let mut scales = vec![0.0f32; rows];
+    for (r, sc_slot) in scales.iter_mut().enumerate().take(rows) {
+        let base = r * cols * 2;
+        let mut amax = 0.0f32;
+        for c in 0..cols {
+            let bits = u16::from_le_bytes([raw_bf16[base + c * 2], raw_bf16[base + c * 2 + 1]]);
+            let v = bf16::from_bits(bits).to_f32().abs();
+            if v > amax {
+                amax = v;
+            }
+        }
+        let sc = if amax > 0.0 { amax / 127.0 } else { 1.0 };
+        let inv = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+        *sc_slot = sc;
+        let q_base = r * cols;
+        for c in 0..cols {
+            let bits = u16::from_le_bytes([raw_bf16[base + c * 2], raw_bf16[base + c * 2 + 1]]);
+            let v = bf16::from_bits(bits).to_f32();
+            let q = (v * inv).round().clamp(-127.0, 127.0) as i8;
+            q_bytes[q_base + c] = q.cast_unsigned();
+        }
+    }
+    let mut sc_bytes = Vec::with_capacity(rows * 4);
+    for s in scales {
+        sc_bytes.extend_from_slice(&s.to_le_bytes());
+    }
+    Ok(vec![
+        OwnedTensor {
+            name: "embed.weight".to_owned(),
+            dtype: "I8".to_owned(),
+            shape: vec![rows, cols],
+            bytes: q_bytes,
+        },
+        OwnedTensor {
+            name: "embed.scale".to_owned(),
+            dtype: "F32".to_owned(),
+            shape: vec![rows],
+            bytes: sc_bytes,
+        },
+    ])
+}
+
+fn is_t16_expert_scale_key(k: &str) -> bool {
+    (k.starts_with("layers.") || k.starts_with("mtp."))
+        && (k.ends_with(".experts.w1.scale")
+            || k.ends_with(".experts.w2.scale")
+            || k.ends_with(".experts.w3.scale"))
 }
 
 struct OwnedTensor {
@@ -258,6 +343,11 @@ pub fn repack_dsv41_mac_v2(spec: &Dsv41MacV2RepackSpec<'_>) -> Result<()> {
         };
 
         let mut quant_prefixes: BTreeSet<String> = BTreeSet::new();
+        let src_reader_ref: &SafetensorsShardIndex = if upgraded_lid.is_some() {
+            &donor_reader
+        } else {
+            &base_reader
+        };
         for k in &src_keys {
             if let Some(pref) = k.strip_suffix(".weight")
                 && should_quantize_prefix(
@@ -267,13 +357,29 @@ pub fn repack_dsv41_mac_v2(spec: &Dsv41MacV2RepackSpec<'_>) -> Result<()> {
                     spec.nvfp4_dspark_dense,
                 )
             {
-                quant_prefixes.insert(pref.to_owned());
+                // Preserve already-NVFP4 matrices verbatim (avoids double-quantization when
+                // repacking v3 from a v2 base checkpoint).
+                let already_nvfp4 = src_reader_ref
+                    .tensor_loc(k)
+                    .is_ok_and(|loc| loc.dtype == "U8")
+                    && src_reader_ref.contains(&format!("{pref}.weight_scale_2"));
+                if !already_nvfp4 {
+                    quant_prefixes.insert(pref.to_owned());
+                }
             }
         }
 
+        let has_ue4m4_scales =
+            spec.ue4m4_t16_scales && src_keys.iter().any(|k| is_t16_expert_scale_key(k));
+        let has_int8_embed = spec.int8_embed && src_keys.iter().any(|k| k == "embed.weight");
+
         let dst_path = spec.dst_dir.join(shard_name);
-        if upgraded_lid.is_none() && quant_prefixes.is_empty() {
-            // Untouched shard (e.g. embed, vision, L0, L1, L39) -> direct byte-exact file copy.
+        if upgraded_lid.is_none()
+            && quant_prefixes.is_empty()
+            && !has_ue4m4_scales
+            && !has_int8_embed
+        {
+            // Untouched shard (e.g. vision) -> direct byte-exact file copy.
             fs::copy(spec.base_dir.join(shard_name), &dst_path)
                 .with_context(|| format!("copying untouched shard {shard_name}"))?;
             for k in &src_keys {
@@ -282,7 +388,7 @@ pub fn repack_dsv41_mac_v2(spec: &Dsv41MacV2RepackSpec<'_>) -> Result<()> {
             let sz = fs::metadata(&dst_path)?.len();
             total_bytes += sz;
             eprintln!(
-                "[repack-v2] ({:2}/{}) {shard_name}: copied untouched ({:.2} GiB)",
+                "[repack] ({:2}/{}) {shard_name}: copied untouched ({:.2} GiB)",
                 shard_idx + 1,
                 shard_keys.len(),
                 sz as f64 / (1024.0 * 1024.0 * 1024.0)
@@ -308,20 +414,64 @@ pub fn repack_dsv41_mac_v2(spec: &Dsv41MacV2RepackSpec<'_>) -> Result<()> {
                 skip_keys.insert(format!("{pref}{suf}"));
             }
         }
+        if has_int8_embed {
+            skip_keys.insert("embed.weight".to_owned());
+            skip_keys.insert("embed.scale".to_owned());
+        }
 
         let mut out_tensors: Vec<OwnedTensor> = Vec::with_capacity(src_keys.len() + 16);
+        let mut ue4m4_converted = 0usize;
         for k in &src_keys {
             if skip_keys.contains(k) {
                 continue;
             }
             let loc = reader.tensor_loc(k)?;
             let (_, raw) = reader.read_bytes(k)?;
-            out_tensors.push(OwnedTensor {
-                name: k.clone(),
-                dtype: loc.dtype,
-                shape: loc.shape,
-                bytes: raw,
-            });
+            if spec.ue4m4_t16_scales && is_t16_expert_scale_key(k) && loc.dtype == "F16" {
+                out_tensors.push(OwnedTensor {
+                    name: k.clone(),
+                    dtype: "U8".to_owned(),
+                    shape: loc.shape,
+                    bytes: convert_f16_scales_to_ue4m4(&raw),
+                });
+                ue4m4_converted += 1;
+            } else {
+                out_tensors.push(OwnedTensor {
+                    name: k.clone(),
+                    dtype: loc.dtype,
+                    shape: loc.shape,
+                    bytes: raw,
+                });
+            }
+        }
+        if has_int8_embed {
+            let loc = reader.tensor_loc("embed.weight")?;
+            let (_, raw) = reader.read_bytes("embed.weight")?;
+            if loc.dtype == "BF16" {
+                ensure!(loc.shape.len() == 2, "expected 2D embed.weight");
+                out_tensors.extend(quantize_bf16_embed_to_int8(
+                    &raw,
+                    loc.shape[0],
+                    loc.shape[1],
+                )?);
+            } else {
+                out_tensors.push(OwnedTensor {
+                    name: "embed.weight".to_owned(),
+                    dtype: loc.dtype,
+                    shape: loc.shape,
+                    bytes: raw,
+                });
+                if reader.contains("embed.scale") {
+                    let sloc = reader.tensor_loc("embed.scale")?;
+                    let (_, sraw) = reader.read_bytes("embed.scale")?;
+                    out_tensors.push(OwnedTensor {
+                        name: "embed.scale".to_owned(),
+                        dtype: sloc.dtype,
+                        shape: sloc.shape,
+                        bytes: sraw,
+                    });
+                }
+            }
         }
         for pref in &quant_prefixes {
             out_tensors.extend(nvfp4_tensors_for_prefix(reader, pref)?);
@@ -334,7 +484,7 @@ pub fn repack_dsv41_mac_v2(spec: &Dsv41MacV2RepackSpec<'_>) -> Result<()> {
         let sz = fs::metadata(&dst_path)?.len();
         total_bytes += sz;
         eprintln!(
-            "[repack-v2] ({:2}/{}) {shard_name}: {} quant={} -> {:.2} GiB",
+            "[repack] ({:2}/{}) {shard_name}: {} nvfp4={} ue4m4={} i8_emb={} -> {:.2} GiB",
             shard_idx + 1,
             shard_keys.len(),
             if let Some(l) = upgraded_lid {
@@ -343,12 +493,14 @@ pub fn repack_dsv41_mac_v2(spec: &Dsv41MacV2RepackSpec<'_>) -> Result<()> {
                 "repacked".to_owned()
             },
             quant_prefixes.len(),
+            ue4m4_converted,
+            usize::from(has_int8_embed),
             sz as f64 / (1024.0 * 1024.0 * 1024.0)
         );
     }
 
-    // Update manifest (`recipe = t16-102g-mac-v2` + upgraded layers' specs from donor).
-    manifest.recipe = Dsv41PackRecipe::T16Knapsack102GMacV2;
+    // Update manifest (`recipe` + upgraded layers' specs from donor).
+    manifest.recipe = spec.target_recipe;
     for &lid in &upgrade_set {
         if let Some(d_spec) = donor_manifest.layers.get(&lid) {
             manifest.layers.insert(lid, d_spec.clone());
@@ -398,7 +550,34 @@ mod tests {
             keep_fp8_dense_layers: &[0, 1, 39],
             nvfp4_lm_head: true,
             nvfp4_dspark_dense: true,
+            ue4m4_t16_scales: false,
+            int8_embed: false,
+            target_recipe: Dsv41PackRecipe::T16Knapsack102GMacV2,
         })
         .expect("repack t16-102g-mac-v2");
+    }
+
+    #[test]
+    #[ignore = "packs local ~/models/deepseek-v41-flash-t16-102g-mac-v3 (40/40 K3 + UE4M4 + INT8 embed) on Axiom"]
+    fn pack_local_t16_102g_mac_v3() {
+        let home = std::env::var("HOME").expect("HOME env");
+        // Base on v2 (already has NVFP4 dense on L2..38, NVFP4 lm_head, NVFP4 DSpark dense)
+        // and upgrade all 8 remaining K2 layers (L28..34, L37) from t16-124g -> 40/40 full K3!
+        let base_dir = Path::new(&home).join("models/deepseek-v41-flash-t16-102g-mac-v2");
+        let donor_dir = Path::new(&home).join("models/deepseek-v41-flash-t16-124g");
+        let dst_dir = Path::new(&home).join("models/deepseek-v41-flash-t16-102g-mac-v3");
+        repack_dsv41_mac_v2(&Dsv41MacV2RepackSpec {
+            base_dir: &base_dir,
+            donor_dir: &donor_dir,
+            dst_dir: &dst_dir,
+            upgrade_layers: &[28, 29, 30, 31, 32, 33, 34, 37],
+            keep_fp8_dense_layers: &[0, 1, 39],
+            nvfp4_lm_head: true,
+            nvfp4_dspark_dense: true,
+            ue4m4_t16_scales: true,
+            int8_embed: true,
+            target_recipe: Dsv41PackRecipe::T16Knapsack102GMacV3,
+        })
+        .expect("repack t16-102g-mac-v3");
     }
 }

@@ -322,7 +322,7 @@ impl Dsv41MetalEngine {
         let bundle_spec = build_bundle_spec(has_bf16, has_absvq, has_mxfp4, has_nvfp4_pe);
         let kernels = Arc::new(Dsv41MetalKernels::compile(&dev, &bundle_spec)?);
 
-        let mut pool = MetalShardPool::new(options.nocopy_mmap);
+        let mut pool = MetalShardPool::new_for_dir(options.nocopy_mmap, dir);
         let is_first = stage_start == 0;
         let is_last = stage_end == cfg.num_hidden_layers;
         let has_dspark_weights = options.load_dspark

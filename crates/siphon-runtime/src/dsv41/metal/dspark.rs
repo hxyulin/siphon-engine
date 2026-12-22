@@ -192,7 +192,7 @@ impl Dsv41MetalDSpark {
             MetalDsparkSource::StreamingDir(dir) => {
                 let mut reader = SafetensorsShardIndex::open(dir)?;
                 let manifest = Dsv41QuantManifest::load_optional(dir)?;
-                let mut pool = MetalShardPool::new(engine.options.nocopy_mmap);
+                let mut pool = MetalShardPool::new_for_dir(engine.options.nocopy_mmap, dir);
                 let n_mtp = cfg.num_nextn_predict_layers;
                 for m in 0..n_mtp {
                     let p = format!("mtp.{m}");
