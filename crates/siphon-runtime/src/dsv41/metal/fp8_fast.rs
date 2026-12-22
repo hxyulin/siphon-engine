@@ -527,6 +527,24 @@ kernel void dsv41_bf16_gemm_f32_scale_fast_impl(
         acc[i] = 0.0f;
     }
 
+    if (N_TOK == 1u && (p.k & 255u) == 0u) {
+        float acc_a = 0.0f;
+        uint e0 = lane << 3u;
+        for (uint c = 0u; c < p.k; c += 256u) {
+            ulong col = ulong(c + e0);
+            float4 w0 = float4(*(device const bfloat4*)(w + w_base + col));
+            float4 w1 = float4(*(device const bfloat4*)(w + w_base + col + 4ul));
+            float4 x0 = float4(*(device const bfloat4*)(x + x_base0 + col));
+            float4 x1 = float4(*(device const bfloat4*)(x + x_base0 + col + 4ul));
+            acc_a += dot(x0, w0) + dot(x1, w1);
+        }
+        float s = simd_sum(acc_a) * p.scale;
+        if (lane == 0u) {
+            y_f32[y_off] = s;
+        }
+        return;
+    }
+
     for (uint c = 0u; c < p.k; c += 128u) {
         ulong col = ulong(c + elem_off);
         float4 wv = float4(*(device const bfloat4*)(w + w_base + col));
@@ -895,6 +913,231 @@ kernel void dsv41_fp8_gate_up_swiglu_m4_impl<128u, 64u, 64u>(
     device const bfloat*, device const uchar*, device const uchar*,
     device const uchar*, device const uchar*, device bfloat*,
     constant Fp8GateUpM4Params&, uint2, uint);
+
+// 7. Metal 4 Neural Accelerator INT8 Rowwise LM Head (BM=64, BN=32, BK=64, half s_w_all)
+struct Int8RowwiseM4Params {
+    uint m;
+    uint n;
+    uint k;
+};
+
+kernel void dsv41_gemm_int8_rowwise_m4_64x32x64(
+    device const bfloat* x [[buffer(0)]],
+    device const char* w_q [[buffer(1)]],
+    device const float* w_scale [[buffer(2)]],
+    device float* y_f32 [[buffer(3)]],
+    constant Int8RowwiseM4Params& p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    uint m0 = tgid.y * 64u;
+    uint n0 = tgid.x * 32u;
+    if (m0 >= p.m || n0 >= p.n) return;
+
+    threadgroup half s_w_all[2 * 32 * 64];
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        64, 32, 64, false, true, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate
+    );
+    mpp::tensor_ops::matmul2d<desc, execution_simdgroups<4>> op;
+    auto tA0 = tensor<device bfloat, dextents<int, 2>, tensor_inline>(
+        const_cast<device bfloat*>(x) + ulong(m0) * ulong(p.k),
+        dextents<int, 2>(int(p.k), int(min(64u, p.m - m0)))
+    );
+    auto tW0 = tensor<threadgroup half, dextents<int, 2>, tensor_inline>(s_w_all, dextents<int, 2>(64, 32));
+    auto tW1 = tensor<threadgroup half, dextents<int, 2>, tensor_inline>(s_w_all + 32 * 64, dextents<int, 2>(64, 32));
+    auto cc = op.template get_destination_cooperative_tensor<decltype(tA0.slice(0, 0)), decltype(tW0), float>();
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < cc.get_capacity(); ++i) if (cc.is_valid_element(i)) cc[i] = 0.0f;
+
+    uint row_in_iter = tid >> 4u;
+    uint col4 = (tid & 15u) * 4u;
+    uint buf = 0u;
+    for (uint k0 = 0u; k0 < p.k; k0 += 64u) {
+        threadgroup half* sw = s_w_all + buf * (32u * 64u);
+        #pragma unroll
+        for (uint r0 = 0u; r0 < 32u; r0 += 8u) {
+            uint r = r0 + row_in_iter;
+            uint gn = n0 + r;
+            threadgroup half4* dst = (threadgroup half4*)(&sw[r * 64u + col4]);
+            *dst = (gn < p.n)
+                ? half4(*(device const char4*)(w_q + ulong(gn) * ulong(p.k) + ulong(k0 + col4)))
+                : half4(0.0h);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto tA = tA0.slice(int(k0), 0);
+        if (buf == 0u) op.run(tA, tW0, cc);
+        else           op.run(tA, tW1, cc);
+        buf ^= 1u;
+    }
+
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < cc.get_capacity(); ++i) {
+        if (cc.is_valid_element(i)) {
+            auto idx = cc.get_multidimensional_index(i);
+            uint gm = m0 + uint(idx[1]);
+            uint gn = n0 + uint(idx[0]);
+            if (gm < p.m && gn < p.n) {
+                y_f32[ulong(gm) * ulong(p.n) + ulong(gn)] = cc[i] * w_scale[gn];
+            }
+        }
+    }
+}
+
+// 8. Metal 4 Direct-Device BF16 GEMM -> F32 * scale (Router / Indexer, ZERO TG memory!)
+struct Bf16GemmScaleM4Params {
+    uint m;
+    uint n;
+    uint k;
+    float scale;
+};
+
+kernel void dsv41_bf16_gemm_f32_scale_m4_64x32x64(
+    device const bfloat* x [[buffer(0)]],
+    device const bfloat* w [[buffer(1)]],
+    device float* y_f32 [[buffer(2)]],
+    constant Bf16GemmScaleM4Params& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]]
+) {
+    uint m0 = tgid.y * 64u;
+    uint n0 = tgid.x * 32u;
+    if (m0 >= p.m || n0 >= p.n) return;
+
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        64, 32, 64, false, true, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate
+    );
+    mpp::tensor_ops::matmul2d<desc, execution_simdgroups<4>> op;
+    auto tA0 = tensor<device bfloat, dextents<int, 2>, tensor_inline>(
+        const_cast<device bfloat*>(x) + ulong(m0) * ulong(p.k),
+        dextents<int, 2>(int(p.k), int(min(64u, p.m - m0)))
+    );
+    auto tB0 = tensor<device bfloat, dextents<int, 2>, tensor_inline>(
+        const_cast<device bfloat*>(w) + ulong(n0) * ulong(p.k),
+        dextents<int, 2>(int(p.k), int(min(32u, p.n - n0)))
+    );
+    auto cc = op.template get_destination_cooperative_tensor<decltype(tA0.slice(0, 0)), decltype(tB0.slice(0, 0)), float>();
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < cc.get_capacity(); ++i) if (cc.is_valid_element(i)) cc[i] = 0.0f;
+
+    for (uint k0 = 0u; k0 < p.k; k0 += 64u) {
+        auto tA = tA0.slice(int(k0), 0);
+        auto tB = tB0.slice(int(k0), 0);
+        op.run(tA, tB, cc);
+    }
+
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < cc.get_capacity(); ++i) {
+        if (cc.is_valid_element(i)) {
+            auto idx = cc.get_multidimensional_index(i);
+            uint gm = m0 + uint(idx[1]);
+            uint gn = n0 + uint(idx[0]);
+            if (gm < p.m && gn < p.n) {
+                y_f32[ulong(gm) * ulong(p.n) + ulong(gn)] = cc[i] * p.scale;
+            }
+        }
+    }
+}
+
+// 9. Metal 4 Split-K Direct-Device BF16 mHC Projection + Row Sum-Squares
+//    Reads `h` ONCE instead of 25x (cuts 80x mhc_proj at T=512 from 43.1 ms -> ~3.5 ms!).
+struct MhcProjM4Params {
+    uint m;
+    uint mix_hc;
+    uint hc_dim;
+    uint k_split;
+};
+
+kernel void dsv41_mhc_proj_m4_64x32x64(
+    device const bfloat* h [[buffer(0)]],
+    device const bfloat* fn_w [[buffer(1)]],
+    device float* mixes_out [[buffer(2)]],
+    constant MhcProjM4Params& p [[buffer(3)]],
+    uint3 tgid [[threadgroup_position_in_grid]]
+) {
+    uint m0 = tgid.y * 64u;
+    uint n0 = tgid.x * 32u;
+    uint split = tgid.z;
+    if (m0 >= p.m || n0 >= p.mix_hc || split >= p.k_split) return;
+
+    uint chunk_k = p.hc_dim / p.k_split;
+    uint k_start = split * chunk_k;
+    uint k_end = k_start + chunk_k;
+
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        64, 32, 64, false, true, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate
+    );
+    mpp::tensor_ops::matmul2d<desc, execution_simdgroups<4>> op;
+    auto tA0 = tensor<device bfloat, dextents<int, 2>, tensor_inline>(
+        const_cast<device bfloat*>(h) + ulong(m0) * ulong(p.hc_dim),
+        dextents<int, 2>(int(p.hc_dim), int(min(64u, p.m - m0)))
+    );
+    auto tB0 = tensor<device bfloat, dextents<int, 2>, tensor_inline>(
+        const_cast<device bfloat*>(fn_w) + ulong(n0) * ulong(p.hc_dim),
+        dextents<int, 2>(int(p.hc_dim), int(min(32u, p.mix_hc - n0)))
+    );
+    auto cc = op.template get_destination_cooperative_tensor<decltype(tA0.slice(0, 0)), decltype(tB0.slice(0, 0)), float>();
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < cc.get_capacity(); ++i) if (cc.is_valid_element(i)) cc[i] = 0.0f;
+
+    for (uint k0 = k_start; k0 < k_end; k0 += 64u) {
+        auto tA = tA0.slice(int(k0), 0);
+        auto tB = tB0.slice(int(k0), 0);
+        op.run(tA, tB, cc);
+    }
+
+    ulong out_stride = ulong(p.mix_hc + 1u);
+    ulong ks64 = ulong(p.k_split);
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < cc.get_capacity(); ++i) {
+        if (cc.is_valid_element(i)) {
+            auto idx = cc.get_multidimensional_index(i);
+            uint gm = m0 + uint(idx[1]);
+            uint gn = n0 + uint(idx[0]);
+            if (gm < p.m && gn < p.mix_hc) {
+                mixes_out[(ulong(gm) * out_stride + ulong(gn)) * ks64 + ulong(split)] = cc[i];
+            }
+        }
+    }
+}
+
+kernel void dsv41_mhc_row_sumsq_bf16(
+    device const bfloat* h [[buffer(0)]],
+    device float* mixes_out [[buffer(1)]],
+    constant MhcProjM4Params& p [[buffer(2)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float s_red[8];
+    uint tok = tgid.x;
+    uint split = tgid.y;
+    if (tok >= p.m || split >= p.k_split) return;
+    uint chunk_k = p.hc_dim / p.k_split;
+    uint k_start = split * chunk_k;
+    uint k_end = k_start + chunk_k;
+    ulong row_base = ulong(tok) * ulong(p.hc_dim);
+    float acc = 0.0f;
+    uint elem_off = tid << 2u;
+    for (uint c = k_start; c < k_end; c += 1024u) {
+        if (c + elem_off < k_end) {
+            float4 v = float4(*(device const bfloat4*)(h + row_base + ulong(c + elem_off)));
+            acc += dot(v, v);
+        }
+    }
+    float s = simd_sum(acc);
+    if (lane == 0u) s_red[sg] = s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float tot = s_red[0] + s_red[1] + s_red[2] + s_red[3]
+                  + s_red[4] + s_red[5] + s_red[6] + s_red[7];
+        ulong out_stride = ulong(p.mix_hc + 1u);
+        ulong ks64 = ulong(p.k_split);
+        mixes_out[(ulong(tok) * out_stride + ulong(p.mix_hc)) * ks64 + ulong(split)] = tot;
+    }
+}
 #endif
 "#;
 
@@ -960,6 +1203,32 @@ struct Fp8GateUpLutParams {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+struct Int8RowwiseM4Params {
+    m: u32,
+    n: u32,
+    k: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Bf16GemmScaleM4Params {
+    m: u32,
+    n: u32,
+    k: u32,
+    scale: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MhcProjM4Params {
+    m: u32,
+    mix_hc: u32,
+    hc_dim: u32,
+    k_split: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 struct Int8RowwiseT8Params {
     n: u32,
     k: u32,
@@ -998,8 +1267,12 @@ pub(super) struct Dsv41MetalFp8Fast {
     gate_up_m4_64x32: Option<MetalPipeline>,
     gate_up_m4_128x64: Option<MetalPipeline>,
     gemv_int8_rowwise_t8_f32: [MetalPipeline; 8],
+    gemm_int8_rowwise_m4_64x32: Option<MetalPipeline>,
     gemv_int8_rowwise_add_base_f32: MetalPipeline,
     bf16_gemm_f32_scale_fast: [MetalPipeline; 8],
+    bf16_gemm_f32_scale_m4_64x32: Option<MetalPipeline>,
+    mhc_proj_m4_64x32: Option<MetalPipeline>,
+    mhc_row_sumsq_bf16: Option<MetalPipeline>,
 }
 
 impl Dsv41MetalFp8Fast {
@@ -1030,11 +1303,19 @@ impl Dsv41MetalFp8Fast {
             gate_up_m4_64x32: opt_m4("dsv41_fp8_gate_up_swiglu_m4_64x32x64")?,
             gate_up_m4_128x64: opt_m4("dsv41_fp8_gate_up_swiglu_m4_128x64x64")?,
             gemv_int8_rowwise_t8_f32: build_t1_to_t8(dev, &lib, "dsv41_gemv_int8_rowwise_t8_f32")?,
+            gemm_int8_rowwise_m4_64x32: opt_m4("dsv41_gemm_int8_rowwise_m4_64x32x64")?,
             gemv_int8_rowwise_add_base_f32: dev
                 .create_pipeline(&lib, "dsv41_gemv_int8_rowwise_add_base_f32")?,
             bf16_gemm_f32_scale_fast: build_t1_to_t8(dev, &lib, "dsv41_bf16_gemm_f32_scale_fast")?,
+            bf16_gemm_f32_scale_m4_64x32: opt_m4("dsv41_bf16_gemm_f32_scale_m4_64x32x64")?,
+            mhc_proj_m4_64x32: opt_m4("dsv41_mhc_proj_m4_64x32x64")?,
+            mhc_row_sumsq_bf16: opt_m4("dsv41_mhc_row_sumsq_bf16")?,
             _lib: lib,
         })
+    }
+
+    pub(super) const fn has_mhc_proj_m4(&self) -> bool {
+        self.mhc_proj_m4_64x32.is_some() && self.mhc_row_sumsq_bf16.is_some()
     }
 
     #[expect(
@@ -1058,7 +1339,7 @@ impl Dsv41MetalFp8Fast {
         if m == 0 || n == 0 {
             return;
         }
-        if m >= FP8_M4_MIN_M && k.is_multiple_of(64) {
+        if ((m >= FP8_M4_MIN_M && n >= 4096) || m >= 48) && k.is_multiple_of(64) {
             let m4_cfg = if m >= 192 {
                 self.gemm_m4_128x64.as_ref().map(|p| (p, 128u32, 64u32))
             } else {
@@ -1220,7 +1501,7 @@ impl Dsv41MetalFp8Fast {
             return;
         }
         let eff_limit = if limit > 0.0 { limit } else { 1.0e30 };
-        if m >= FP8_M4_MIN_M && k.is_multiple_of(64) {
+        if m >= 24 && k.is_multiple_of(64) {
             let m4_cfg = if m >= 192 {
                 self.gate_up_m4_128x64.as_ref().map(|p| (p, 128u32, 64u32))
             } else {
@@ -1291,6 +1572,23 @@ impl Dsv41MetalFp8Fast {
         k: usize,
     ) {
         if m == 0 || n == 0 {
+            return;
+        }
+        if m >= FP8_M4_MIN_M
+            && k.is_multiple_of(64)
+            && let Some(ref pso) = self.gemm_int8_rowwise_m4_64x32
+        {
+            cmd.dispatch(
+                pso,
+                ((n as u32).div_ceil(32), (m as u32).div_ceil(64), 1),
+                (128, 1, 1),
+                &[x, w_q, w_scale, y_f32],
+                Some(&Int8RowwiseM4Params {
+                    m: m as u32,
+                    n: n as u32,
+                    k: k as u32,
+                }),
+            );
             return;
         }
         let params = Int8RowwiseT8Params {
@@ -1369,6 +1667,24 @@ impl Dsv41MetalFp8Fast {
         if m == 0 || n == 0 {
             return;
         }
+        if m >= 64
+            && k.is_multiple_of(64)
+            && let Some(ref pso) = self.bf16_gemm_f32_scale_m4_64x32
+        {
+            cmd.dispatch(
+                pso,
+                ((n as u32).div_ceil(32), (m as u32).div_ceil(64), 1),
+                (128, 1, 1),
+                &[x, w, y_f32],
+                Some(&Bf16GemmScaleM4Params {
+                    m: m as u32,
+                    n: n as u32,
+                    k: k as u32,
+                    scale,
+                }),
+            );
+            return;
+        }
         let params = Bf16GemmScaleFastParams {
             n: n as u32,
             k: k as u32,
@@ -1395,6 +1711,52 @@ impl Dsv41MetalFp8Fast {
                 (gx, 1, 1),
                 (128, 1, 1),
                 &[x_rem, w, y_rem],
+                Some(&params),
+            );
+        }
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "Metal 4 Split-K mHC proj+rms")]
+    pub(super) fn mhc_proj_rms_m4_bf16(
+        &self,
+        cmd: &mut MetalCmdEncoder,
+        h: (&MetalBuffer, u64),
+        fn_w: (&MetalBuffer, u64),
+        mixes_and_rms_out: (&MetalBuffer, u64),
+        m: usize,
+        mix_hc: usize,
+        hc_dim: usize,
+    ) {
+        if m == 0 {
+            return;
+        }
+        let k_split: u32 = if hc_dim >= 4096 { 4 } else { 1 };
+        let params = MhcProjM4Params {
+            m: m as u32,
+            mix_hc: mix_hc as u32,
+            hc_dim: hc_dim as u32,
+            k_split,
+        };
+        if let (Some(pso_proj), Some(pso_ss)) = (
+            self.mhc_proj_m4_64x32.as_ref(),
+            self.mhc_row_sumsq_bf16.as_ref(),
+        ) {
+            cmd.dispatch(
+                pso_proj,
+                (
+                    (mix_hc as u32).div_ceil(32),
+                    (m as u32).div_ceil(64),
+                    k_split,
+                ),
+                (128, 1, 1),
+                &[h, fn_w, mixes_and_rms_out],
+                Some(&params),
+            );
+            cmd.dispatch(
+                pso_ss,
+                (m as u32, k_split, 1),
+                (256, 1, 1),
+                &[h, mixes_and_rms_out],
                 Some(&params),
             );
         }

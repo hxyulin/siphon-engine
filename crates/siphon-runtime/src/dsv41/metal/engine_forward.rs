@@ -1367,6 +1367,7 @@ impl Dsv41MetalEngine {
                             comp_len,
                             true,
                             scale,
+                            seq_len,
                         );
                         prof.mark(dev, &mut cmd, "3c_sparse_attn")?;
                         cmd.memory_barrier();
@@ -1591,6 +1592,7 @@ impl Dsv41MetalEngine {
                             comp_len,
                             false,
                             scale,
+                            seq_len,
                         );
                         prof.mark(dev, &mut cmd, "3c_sparse_attn")?;
                         cmd.memory_barrier();

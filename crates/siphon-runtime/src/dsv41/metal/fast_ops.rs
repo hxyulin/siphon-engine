@@ -1261,10 +1261,36 @@ kernel void dsv41_sparse_kv_attn_1q_lut_nvfp4_hd512(
     uint comp_limit = min(p.n_comp_slots, p.comp_len);
     if (comp_limit > 0u) {
         ulong tk_base = ulong(t) * ulong(p.n_comp_slots);
-        for (uint k = sg; k < comp_limit; k += n_sg) {
+        uint k = sg;
+        bool stopped = false;
+        for (; k + n_sg < comp_limit; k += stride2) {
+            int i0 = active_topk[tk_base + ulong(k)];
+            if (i0 < 0) { stopped = true; break; }
+            int i1 = active_topk[tk_base + ulong(k + n_sg)];
+            if (i1 >= 0 && uint(i0) < p.comp_len && uint(i1) < p.comp_len) {
+                fast_attn_nvfp4_step2_hd512(
+                    comp_q, comp_s, ulong(uint(i0)), comp_q, comp_s, ulong(uint(i1)), lane,
+                    q0, q1, q2, q3, a0, a1, a2, a3, max_score, sum_exp
+                );
+            } else {
+                if (uint(i0) < p.comp_len) {
+                    fast_attn_nvfp4_step_hd512(
+                        comp_q, comp_s, ulong(uint(i0)), lane,
+                        q0, q1, q2, q3, a0, a1, a2, a3, max_score, sum_exp
+                    );
+                }
+                if (i1 < 0) { stopped = true; break; }
+                if (uint(i1) < p.comp_len) {
+                    fast_attn_nvfp4_step_hd512(
+                        comp_q, comp_s, ulong(uint(i1)), lane,
+                        q0, q1, q2, q3, a0, a1, a2, a3, max_score, sum_exp
+                    );
+                }
+            }
+        }
+        if (!stopped && k < comp_limit) {
             int idx = active_topk[tk_base + ulong(k)];
-            if (idx < 0) break;
-            if (uint(idx) < p.comp_len) {
+            if (idx >= 0 && uint(idx) < p.comp_len) {
                 fast_attn_nvfp4_step_hd512(comp_q, comp_s, ulong(uint(idx)), lane, q0, q1, q2, q3,
                                            a0, a1, a2, a3, max_score, sum_exp);
             }
@@ -1904,6 +1930,7 @@ impl Dsv41MetalFastOps {
         comp_len: usize,
         wrapped: bool,
         softmax_scale: f32,
+        batch_hint: usize,
     ) {
         if n_tokens == 0 || n_heads == 0 {
             return;
@@ -1931,8 +1958,9 @@ impl Dsv41MetalFastOps {
             out,
         ];
         // Metal 4 Neural Accelerator 32Q shared-KV FlashAttention (16x KV reuse) for prefill/batch
-        // (`n_tokens >= 16`); 2-Q-head scalar (`n_tokens >= 2`); 1-Q-head scalar (`T == 1`).
-        if n_tokens >= 16
+        // (`eff_tokens >= 16`); 2-Q-head scalar (`eff_tokens >= 2`); 1-Q-head scalar (`T == 1`).
+        let eff_tokens = n_tokens.max(batch_hint);
+        if (n_tokens >= 16 || batch_hint >= 32)
             && n_heads >= 32
             && n_heads.is_multiple_of(32)
             && let Some(ref pso) = self.sparse_kv_attn_32q_m4_nvfp4_hd512
@@ -1944,7 +1972,7 @@ impl Dsv41MetalFastOps {
                 &bufs,
                 Some(&params),
             );
-        } else if n_tokens >= 2 && n_heads.is_multiple_of(2) {
+        } else if eff_tokens >= 2 && n_heads.is_multiple_of(2) {
             cmd.dispatch(
                 &self.sparse_kv_attn_2q_lut_nvfp4_hd512,
                 ((n_heads as u32) / 2, n_tokens as u32, 1),

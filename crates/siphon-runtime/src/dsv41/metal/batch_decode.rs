@@ -1284,6 +1284,7 @@ impl Dsv41MetalBatchSession {
                         comp_len_b,
                         false,
                         scale,
+                        bsz,
                     );
                 }
             } else {

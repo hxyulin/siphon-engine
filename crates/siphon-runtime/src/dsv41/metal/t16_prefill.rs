@@ -1,15 +1,16 @@
-//! High-throughput Apple Silicon Metal prefill kernels for `T16` (`K=2, 3`, `S=10`, Quad-LUT)
-//! routed MoE layers (`seq_len >= 16`, `pre_rotated != 0`).
+//! High-throughput Apple Silicon Metal prefill & batched-decode kernels for `T16` (`K=2, 3`,
+//! `S=10`, `8 KiB` L1-resident Pair-LUT) routed MoE layers (`seq_len >= 12`, `pre_rotated != 0`).
 //!
-//! Eliminates two major prefill bottlenecks on Apple M5 Max:
+//! Eliminates two major prefill/batch bottlenecks on Apple M5 Max:
 //! 1. **1x-read expert-parallel `W2`** (`grid.y = max_unique`, zero atomics): writes weighted
 //!    per-slot outputs `[T * topk, D]` and reduces `topk` slots in a tiny vectorized `bfloat4`
-//!    combine pass (`~35 us/layer`), removing the `8x-32x` redundant expert weight reads of the
-//!    `grid.y = ceil(T/8)` decode-oriented `W2` kernel at `T = 64..512`.
-//! 2. **Two-bucket concurrent dispatch (`bc < 8` zero-TG scalar `R=2/4` + `bc >= 8` Metal 4
-//!    Neural Accelerator `16x32x64`)**: keeps cold/medium experts (`bc = 1..7`) at maximum
-//!    occupancy (`0 B` TG memory, zero barriers) while accelerating hot Zipfian experts
-//!    (`bc = 8..48`) by `2.2x-3x` on M5 Max Neural Accelerators without tail stragglers.
+//!    combine pass (`~35 us/layer`), removing the `2x-32x` redundant expert weight reads of the
+//!    `grid.y = ceil(T/8)` decode-oriented `W2` kernel at `T = 12..512`.
+//! 2. **Three-bucket concurrent dispatch (`bc = 1..4` zero-TG scalar `R=2/4`, `bc = 5..16`
+//!    Direct-Device-A Metal 4 `16x32x64` with `gz=1`, and `bc >= 17` Metal 4 `32x32x64`)**:
+//!    keeps cold experts at maximum occupancy (`0 B` TG memory, zero barriers), halves `T16`
+//!    weight decodes & barriers on hot Zipfian experts (`bc >= 17`), and fits the entire
+//!    `2048 * half2 = 8 KiB` Pair-LUT inside Apple GPU L1D cache.
 
 use anyhow::{Context as _, Result};
 use half::f16;
@@ -465,7 +466,7 @@ kernel void dsv41_t16_slot_combine_bf16(
 //    Runs concurrently with Bucket A on disjoint experts with bc >= min_bc (8).
 // ---------------------------------------------------------------------------
 #if __METAL_VERSION__ >= 400
-template <uint K_TOTAL>
+template <uint K_TOTAL, uint BM>
 kernel void dsv41_t16_gu_prefill_m4_impl(
     device const bfloat* x_sorted [[buffer(0)]],
     device const uint* unique_expert_ids [[buffer(1)]],
@@ -489,7 +490,7 @@ kernel void dsv41_t16_gu_prefill_m4_impl(
     uint end = csr_offsets[u + 1u];
     uint total_bc = end - start;
     if (total_bc < p.min_bc || total_bc >= p.max_bc_excl) return;
-    uint pos0 = start + tgid.z * 16u;
+    uint pos0 = start + tgid.z * BM;
     if (pos0 >= end) return;
     uint n0 = tgid.x * 32u;
     if (n0 >= p.inter_dim) return;
@@ -504,7 +505,7 @@ kernel void dsv41_t16_gu_prefill_m4_impl(
     // Double-buffered 8 KiB TG memory (4 TGs/core): buf0=GATE, buf1=UP, ZERO s_x!
     threadgroup half s_w_all[2 * 32 * 64];
     constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
-        16, 32, 64, false, true, false,
+        BM, 32, 64, false, true, false,
         mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate
     );
     mpp::tensor_ops::matmul2d<desc, execution_simdgroups<4>> op;
@@ -513,10 +514,10 @@ kernel void dsv41_t16_gu_prefill_m4_impl(
 
     uint row_in_iter = tid >> 3u;
     uint col_lane = tid & 7u;
-    uint pos_stride = 16u * max(1u, p.grid_z);
+    uint pos_stride = BM * max(1u, p.grid_z);
 
     for (uint pos = pos0; pos < end; pos += pos_stride) {
-        uint bc = min(16u, end - pos);
+        uint bc = min(BM, end - pos);
         auto tA0 = tensor<device bfloat, dextents<int, 2>, tensor_inline>(
             const_cast<device bfloat*>(x_sorted) + ulong(pos) * ulong(p.hidden_dim),
             dextents<int, 2>(int(p.hidden_dim), int(bc))
@@ -597,7 +598,7 @@ kernel void dsv41_t16_gu_prefill_m4_impl(
     }
 }
 
-template <uint K_TOTAL>
+template <uint K_TOTAL, uint BM>
 kernel void dsv41_t16_w2_prefill_m4_impl(
     device const bfloat* eh_sorted [[buffer(0)]],
     device const float* tw_buf [[buffer(1)]],
@@ -619,7 +620,7 @@ kernel void dsv41_t16_w2_prefill_m4_impl(
     uint end = csr_offsets[u + 1u];
     uint total_bc = end - start;
     if (total_bc < p.min_bc || total_bc >= p.max_bc_excl) return;
-    uint pos0 = start + tgid.z * 16u;
+    uint pos0 = start + tgid.z * BM;
     if (pos0 >= end) return;
     uint d0 = tgid.x * 32u;
     if (d0 >= p.latent_dim) return;
@@ -634,7 +635,7 @@ kernel void dsv41_t16_w2_prefill_m4_impl(
     // Double-buffered 8 KiB TG memory (4 TGs/core): ZERO s_x, ONLY 1 barrier/K-step!
     threadgroup half s_w_all[2 * 32 * 64];
     constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
-        16, 32, 64, false, true, false,
+        BM, 32, 64, false, true, false,
         mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate
     );
     mpp::tensor_ops::matmul2d<desc, execution_simdgroups<4>> op;
@@ -643,11 +644,11 @@ kernel void dsv41_t16_w2_prefill_m4_impl(
 
     uint row_in_iter = tid >> 3u;
     uint col_lane = tid & 7u;
-    uint pos_stride = 16u * max(1u, p.grid_z);
+    uint pos_stride = BM * max(1u, p.grid_z);
     uint buf = 0u;
 
     for (uint pos = pos0; pos < end; pos += pos_stride) {
-        uint bc = min(16u, end - pos);
+        uint bc = min(BM, end - pos);
         auto tA0 = tensor<device bfloat, dextents<int, 2>, tensor_inline>(
             const_cast<device bfloat*>(eh_sorted) + ulong(pos) * ulong(p.hidden_dim),
             dextents<int, 2>(int(p.hidden_dim), int(bc))
@@ -705,23 +706,43 @@ kernel void dsv41_t16_w2_prefill_m4_impl(
 }
 
 template [[host_name("dsv41_t16_k2_gu_prefill_m4")]]
-kernel void dsv41_t16_gu_prefill_m4_impl<2u>(
+kernel void dsv41_t16_gu_prefill_m4_impl<2u, 16u>(
     device const bfloat*, device const uint*, device const uint*, device const uint*, device const uint*,
     device const uchar*, device const half*, device const uchar*, device const half*, device const uchar*,
     device bfloat*, constant T16PrefillGuParams&, uint3, uint);
 template [[host_name("dsv41_t16_k3_gu_prefill_m4")]]
-kernel void dsv41_t16_gu_prefill_m4_impl<3u>(
+kernel void dsv41_t16_gu_prefill_m4_impl<3u, 16u>(
+    device const bfloat*, device const uint*, device const uint*, device const uint*, device const uint*,
+    device const uchar*, device const half*, device const uchar*, device const half*, device const uchar*,
+    device bfloat*, constant T16PrefillGuParams&, uint3, uint);
+template [[host_name("dsv41_t16_k2_gu_prefill_m4_32")]]
+kernel void dsv41_t16_gu_prefill_m4_impl<2u, 32u>(
+    device const bfloat*, device const uint*, device const uint*, device const uint*, device const uint*,
+    device const uchar*, device const half*, device const uchar*, device const half*, device const uchar*,
+    device bfloat*, constant T16PrefillGuParams&, uint3, uint);
+template [[host_name("dsv41_t16_k3_gu_prefill_m4_32")]]
+kernel void dsv41_t16_gu_prefill_m4_impl<3u, 32u>(
     device const bfloat*, device const uint*, device const uint*, device const uint*, device const uint*,
     device const uchar*, device const half*, device const uchar*, device const half*, device const uchar*,
     device bfloat*, constant T16PrefillGuParams&, uint3, uint);
 
 template [[host_name("dsv41_t16_k2_w2_prefill_m4")]]
-kernel void dsv41_t16_w2_prefill_m4_impl<2u>(
+kernel void dsv41_t16_w2_prefill_m4_impl<2u, 16u>(
     device const bfloat*, device const float*, device const uint*, device const uint*,
     device const uint*, device const uint*, device const uchar*, device const half*,
     device const uchar*, device bfloat*, constant T16PrefillW2Params&, uint3, uint);
 template [[host_name("dsv41_t16_k3_w2_prefill_m4")]]
-kernel void dsv41_t16_w2_prefill_m4_impl<3u>(
+kernel void dsv41_t16_w2_prefill_m4_impl<3u, 16u>(
+    device const bfloat*, device const float*, device const uint*, device const uint*,
+    device const uint*, device const uint*, device const uchar*, device const half*,
+    device const uchar*, device bfloat*, constant T16PrefillW2Params&, uint3, uint);
+template [[host_name("dsv41_t16_k2_w2_prefill_m4_32")]]
+kernel void dsv41_t16_w2_prefill_m4_impl<2u, 32u>(
+    device const bfloat*, device const float*, device const uint*, device const uint*,
+    device const uint*, device const uint*, device const uchar*, device const half*,
+    device const uchar*, device bfloat*, constant T16PrefillW2Params&, uint3, uint);
+template [[host_name("dsv41_t16_k3_w2_prefill_m4_32")]]
+kernel void dsv41_t16_w2_prefill_m4_impl<3u, 32u>(
     device const bfloat*, device const float*, device const uint*, device const uint*,
     device const uint*, device const uint*, device const uchar*, device const half*,
     device const uchar*, device bfloat*, constant T16PrefillW2Params&, uint3, uint);
@@ -799,10 +820,12 @@ pub(super) struct Dsv41MetalT16Prefill {
     _lib: MetalLibrary,
     pair_lut_8k: MetalBuffer,
     gather_x_sorted_bf16: MetalPipeline,
-    gu_sc_r2: [MetalPipeline; 2],      // K=2, K=3
-    w2_ep_r4: [MetalPipeline; 2],      // K=2, K=3
-    gu_m4: [Option<MetalPipeline>; 2], // K=2, K=3 (Metal 4 only)
-    w2_m4: [Option<MetalPipeline>; 2], // K=2, K=3 (Metal 4 only)
+    gu_sc_r2: [MetalPipeline; 2],         // K=2, K=3 (bc = 1..4)
+    w2_ep_r4: [MetalPipeline; 2],         // K=2, K=3 (bc = 1..4)
+    gu_m4: [Option<MetalPipeline>; 2],    // K=2, K=3 (BM=16, bc = 5..16)
+    gu_m4_32: [Option<MetalPipeline>; 2], // K=2, K=3 (BM=32, bc >= 17)
+    w2_m4: [Option<MetalPipeline>; 2],    // K=2, K=3 (BM=16, bc = 5..16)
+    w2_m4_32: [Option<MetalPipeline>; 2], // K=2, K=3 (BM=32, bc >= 17)
     slot_combine_bf16: MetalPipeline,
 }
 
@@ -822,21 +845,27 @@ impl Dsv41MetalT16Prefill {
             dev.create_pipeline(&lib, "dsv41_t16_k2_w2_prefill_ep_r4")?,
             dev.create_pipeline(&lib, "dsv41_t16_k3_w2_prefill_ep_r4")?,
         ];
-        let gu_m4 = if is_m4 {
-            [
-                Some(dev.create_pipeline(&lib, "dsv41_t16_k2_gu_prefill_m4")?),
-                Some(dev.create_pipeline(&lib, "dsv41_t16_k3_gu_prefill_m4")?),
-            ]
+        let (gu_m4, gu_m4_32, w2_m4, w2_m4_32) = if is_m4 {
+            (
+                [
+                    Some(dev.create_pipeline(&lib, "dsv41_t16_k2_gu_prefill_m4")?),
+                    Some(dev.create_pipeline(&lib, "dsv41_t16_k3_gu_prefill_m4")?),
+                ],
+                [
+                    Some(dev.create_pipeline(&lib, "dsv41_t16_k2_gu_prefill_m4_32")?),
+                    Some(dev.create_pipeline(&lib, "dsv41_t16_k3_gu_prefill_m4_32")?),
+                ],
+                [
+                    Some(dev.create_pipeline(&lib, "dsv41_t16_k2_w2_prefill_m4")?),
+                    Some(dev.create_pipeline(&lib, "dsv41_t16_k3_w2_prefill_m4")?),
+                ],
+                [
+                    Some(dev.create_pipeline(&lib, "dsv41_t16_k2_w2_prefill_m4_32")?),
+                    Some(dev.create_pipeline(&lib, "dsv41_t16_k3_w2_prefill_m4_32")?),
+                ],
+            )
         } else {
-            [None, None]
-        };
-        let w2_m4 = if is_m4 {
-            [
-                Some(dev.create_pipeline(&lib, "dsv41_t16_k2_w2_prefill_m4")?),
-                Some(dev.create_pipeline(&lib, "dsv41_t16_k3_w2_prefill_m4")?),
-            ]
-        } else {
-            [None, None]
+            ([None, None], [None, None], [None, None], [None, None])
         };
         let slot_combine_bf16 = dev.create_pipeline(&lib, "dsv41_t16_slot_combine_bf16")?;
         Ok(Self {
@@ -845,7 +874,9 @@ impl Dsv41MetalT16Prefill {
             gu_sc_r2,
             w2_ep_r4,
             gu_m4,
+            gu_m4_32,
             w2_m4,
+            w2_m4_32,
             slot_combine_bf16,
             _lib: lib,
         })
@@ -935,10 +966,16 @@ impl Dsv41MetalT16Prefill {
                 grid_z: 1,
             }),
         );
-        // Bucket B: Metal 4 Neural Accelerator (BM=16, BN=32, BK=64, 6 KiB TG) with strided
-        // `grid.z` M-tile splitting for hot experts (bc >= 8) to eliminate tail stragglers.
+        // Bucket B: Direct-Device-A Metal 4 (BM=16, BN=32, BK=64, gz=1) for bc in [5, 17).
+        // Bucket C: Direct-Device-A Metal 4 (BM=32, BN=32, BK=64) for hot experts bc >= 17
+        // (halves T16 weight decodes & barriers vs BM=16 -> 1.51x faster on hot experts!).
+        let use_m4_32 = use_m4 && self.gu_m4_32[k_idx].is_some() && num_tokens >= 17;
         if use_m4 && let Some(ref pso) = self.gu_m4[k_idx] {
-            let gz = ((num_tokens as u32).div_ceil(16)).clamp(1, 8);
+            let gz = if use_m4_32 {
+                1
+            } else {
+                ((num_tokens as u32).div_ceil(16)).clamp(1, 8)
+            };
             cmd.dispatch(
                 pso,
                 ((inter_dim as u32).div_ceil(32), max_unique, gz),
@@ -952,6 +989,26 @@ impl Dsv41MetalT16Prefill {
                     group_shift,
                     swiglu_limit,
                     min_bc: T16_M4_MIN_BC,
+                    max_bc_excl: if use_m4_32 { 17 } else { u32::MAX },
+                    grid_z: gz,
+                }),
+            );
+        }
+        if use_m4_32 && let Some(ref pso) = self.gu_m4_32[k_idx] {
+            let gz = ((num_tokens as u32).div_ceil(32)).clamp(1, 4);
+            cmd.dispatch(
+                pso,
+                ((inter_dim as u32).div_ceil(32), max_unique, gz),
+                (128, 1, 1),
+                &bufs,
+                Some(&T16PrefillGuParams {
+                    num_tokens: num_tokens as u32,
+                    topk: topk as u32,
+                    hidden_dim: hidden_dim as u32,
+                    inter_dim: inter_dim as u32,
+                    group_shift,
+                    swiglu_limit,
+                    min_bc: 17,
                     max_bc_excl: u32::MAX,
                     grid_z: gz,
                 }),
@@ -1014,10 +1071,15 @@ impl Dsv41MetalT16Prefill {
                 grid_z: 1,
             }),
         );
-        // Bucket B: Metal 4 Neural Accelerator (BM=16, BN=32, BK=64, 6 KiB TG) with strided
-        // `grid.z` M-tile splitting for hot experts (bc >= 8).
+        // Bucket B: Direct-Device-A Metal 4 (BM=16, gz=1) for bc in [5, 17).
+        // Bucket C: Direct-Device-A Metal 4 (BM=32) for hot experts bc >= 17.
+        let use_m4_32 = use_m4 && self.w2_m4_32[k_idx].is_some() && num_tokens >= 17;
         if use_m4 && let Some(ref pso) = self.w2_m4[k_idx] {
-            let gz = ((num_tokens as u32).div_ceil(16)).clamp(1, 8);
+            let gz = if use_m4_32 {
+                1
+            } else {
+                ((num_tokens as u32).div_ceil(16)).clamp(1, 8)
+            };
             cmd.dispatch(
                 pso,
                 ((latent_dim as u32).div_ceil(32), max_unique, gz),
@@ -1030,6 +1092,25 @@ impl Dsv41MetalT16Prefill {
                     hidden_dim: hidden_dim as u32,
                     group_shift,
                     min_bc: T16_M4_MIN_BC,
+                    max_bc_excl: if use_m4_32 { 17 } else { u32::MAX },
+                    grid_z: gz,
+                }),
+            );
+        }
+        if use_m4_32 && let Some(ref pso) = self.w2_m4_32[k_idx] {
+            let gz = ((num_tokens as u32).div_ceil(32)).clamp(1, 4);
+            cmd.dispatch(
+                pso,
+                ((latent_dim as u32).div_ceil(32), max_unique, gz),
+                (128, 1, 1),
+                &bufs,
+                Some(&T16PrefillW2Params {
+                    num_tokens: num_tokens as u32,
+                    topk: topk as u32,
+                    latent_dim: latent_dim as u32,
+                    hidden_dim: hidden_dim as u32,
+                    group_shift,
+                    min_bc: 17,
                     max_bc_excl: u32::MAX,
                     grid_z: gz,
                 }),

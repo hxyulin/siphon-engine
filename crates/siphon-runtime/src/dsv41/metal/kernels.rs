@@ -1411,16 +1411,32 @@ impl Dsv41MetalKernels {
         let hc_dim = hc * d;
         let mix_hc = (2 + hc) * hc;
         if let MetalLinearWeight::Bf16 { data, .. } = &hc_w.fn_w_bf16 {
-            self.fused.mhc_proj_rms_bf16(
-                cmd,
-                (h, 0),
-                data.as_binding(),
-                (mixes_f32, 0),
-                seq_len,
-                mix_hc,
-                hc_dim,
-                rms_norm_eps,
-            );
+            let k_split = if hc_dim >= 4096 { 4 } else { 1 };
+            if seq_len >= 64
+                && hc_dim.is_multiple_of(64 * k_split)
+                && self.fp8_fast.has_mhc_proj_m4()
+            {
+                self.fp8_fast.mhc_proj_rms_m4_bf16(
+                    cmd,
+                    (h, 0),
+                    data.as_binding(),
+                    (mixes_f32, 0),
+                    seq_len,
+                    mix_hc,
+                    hc_dim,
+                );
+            } else {
+                self.fused.mhc_proj_rms_bf16(
+                    cmd,
+                    (h, 0),
+                    data.as_binding(),
+                    (mixes_f32, 0),
+                    seq_len,
+                    mix_hc,
+                    hc_dim,
+                    rms_norm_eps,
+                );
+            }
             return Ok(());
         }
         self.dispatch_rmsnorm(
@@ -2094,7 +2110,7 @@ impl Dsv41MetalKernels {
                     ((x_in, 0), 0u32)
                 };
                 let slot_bytes_needed = seq_len * top_n * d * size_of::<u16>();
-                let use_t16_prefill_sorted = seq_len >= 8
+                let use_t16_prefill_sorted = seq_len >= 12
                     && pre_rot != 0
                     && matches!(*k1, 2 | 3)
                     && matches!(moe.experts_w2, MetalExpertWeight::T16 { k_bits: 2 | 3, .. })
@@ -2472,7 +2488,7 @@ impl Dsv41MetalKernels {
                     ((expert_hidden, 0), 0u32)
                 };
                 let slot_bytes_needed = seq_len * top_n * d * size_of::<u16>();
-                let use_t16_prefill_sorted = seq_len >= 8
+                let use_t16_prefill_sorted = seq_len >= 12
                     && pre_rot != 0
                     && matches!(*k_bits, 2 | 3)
                     && matches!(moe.experts_w1, MetalExpertWeight::T16 { k_bits: 2 | 3, .. })
