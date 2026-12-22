@@ -501,7 +501,7 @@ impl Dsv41MetalKernels {
         let t16_prefill = Dsv41MetalT16Prefill::from_library(dev, &lib)?;
         let t16_verify = Dsv41MetalT16Verify::from_library(dev, &lib)?;
 
-        Ok(Self {
+        let kernels = Self {
             is_metal4,
             rmsnorm_bf16: req("laminar_rmsnorm_bf16")?,
             gemm_bf16: req("laminar_gemm_bf16")?,
@@ -568,8 +568,12 @@ impl Dsv41MetalKernels {
             macro_fused,
             t16_prefill,
             t16_verify,
-            _lib: lib,
-        })
+            _lib: {
+                lib.flush_archive();
+                lib
+            },
+        };
+        Ok(kernels)
     }
 
     // -----------------------------------------------------------------------

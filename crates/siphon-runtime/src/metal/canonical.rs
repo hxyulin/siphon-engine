@@ -3,12 +3,17 @@
 //! `decoder_engine::dflash_metal`.
 
 use anyhow::Result;
+use siphon_kernels::{
+    LaminarNvfp4GateUp2rParams, LaminarNvfp4GateUpM4Params, LaminarNvfp4Gemm4rParams,
+    LaminarNvfp4GemmM4Params,
+};
 
 use super::device::{MetalBuffer, MetalCmdEncoder, MetalDevice, MetalLibrary, MetalPipeline};
 use crate::linear_weights::Nvfp4Linear;
 
 /// Canonical `W4A16_NVFP4` linear, fused QKVG, fused gate+up+SwiGLU, and LM-head Metal
-/// compute pipelines.
+/// compute pipelines (including fast `4r_h4` / `2r_h4` decode+verify and Apple10 Metal 4
+/// double-buffered `matmul2d` prefill tiers).
 pub(crate) struct Nvfp4LinearPipelines {
     pub(crate) gemv_nvfp4: MetalPipeline,
     pub(crate) gemm_nvfp4: MetalPipeline,
@@ -20,27 +25,130 @@ pub(crate) struct Nvfp4LinearPipelines {
     pub(crate) gemm_nvfp4_gate_up_swiglu: MetalPipeline,
     pub(crate) gemm_nvfp4_prefill_gate_up_swiglu: MetalPipeline,
     pub(crate) lm_head_nvfp4: MetalPipeline,
+    pub(crate) gemm_4r_bf16: [MetalPipeline; 8],
+    pub(crate) gate_up_2r_bf16: [MetalPipeline; 8],
+    pub(crate) gemm_m4_64x32: Option<MetalPipeline>,
+    pub(crate) gemm_m4_128x64: Option<MetalPipeline>,
+    pub(crate) gate_up_m4_64x32: Option<MetalPipeline>,
+    pub(crate) gate_up_m4_128x64: Option<MetalPipeline>,
 }
 
 impl Nvfp4LinearPipelines {
-    /// Compiles all 10 canonical `W4A16_NVFP4` linear + fused QKVG + fused gate-up + LM-head
-    /// pipelines from `lib`.
+    /// Compiles all canonical `W4A16_NVFP4` linear + fused QKVG + fused gate-up + LM-head
+    /// pipelines (plus `4r_h4`/`2r_h4` and Metal 4 `matmul2d` fast tiers) from `lib`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Compiles canonical, 4r_h4/2r_h4, and Metal 4 matmul2d NVFP4 pipelines with PSO hints."
+    )]
     pub(crate) fn compile(dev: &MetalDevice, lib: &MetalLibrary) -> Result<Self> {
+        const LINEAR_IMM_MASK: u32 = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 4);
+        const GATE_UP_IMM_MASK: u32 =
+            (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 6);
+
+        let compile_arr = |prefix: &str, imm_mask: u32| -> Result<[MetalPipeline; 8]> {
+            let mut v = Vec::with_capacity(8);
+            for t in 1..=8 {
+                v.push(dev.create_pipeline_with_opts(
+                    lib,
+                    &format!("{prefix}{t}"),
+                    true,
+                    128,
+                    imm_mask,
+                    &[],
+                )?);
+            }
+            v.try_into()
+                .map_err(|_| anyhow::anyhow!("failed to pack 8 pipelines for {prefix}"))
+        };
+        let is_m4 = lib.is_metal4();
+        let opt_m4 = |name: &str, imm_mask: u32| -> Result<Option<MetalPipeline>> {
+            if is_m4 {
+                Ok(Some(dev.create_pipeline_with_opts(
+                    lib,
+                    name,
+                    true,
+                    128,
+                    imm_mask,
+                    &[],
+                )?))
+            } else {
+                Ok(None)
+            }
+        };
+
         Ok(Self {
-            gemv_nvfp4: dev.create_pipeline(lib, "laminar_gemv_nvfp4_bf16")?,
-            gemm_nvfp4: dev.create_pipeline(lib, "laminar_gemm_nvfp4_bf16")?,
-            gemm_nvfp4_prefill: dev.create_pipeline(lib, "laminar_gemm_nvfp4_prefill_bf16")?,
+            gemv_nvfp4: dev.create_pipeline_with_opts(
+                lib,
+                "laminar_gemv_nvfp4_bf16",
+                true,
+                128,
+                LINEAR_IMM_MASK,
+                &[],
+            )?,
+            gemm_nvfp4: dev.create_pipeline_with_opts(
+                lib,
+                "laminar_gemm_nvfp4_bf16",
+                true,
+                0,
+                LINEAR_IMM_MASK,
+                &[],
+            )?,
+            gemm_nvfp4_prefill: dev.create_pipeline_with_opts(
+                lib,
+                "laminar_gemm_nvfp4_prefill_bf16",
+                true,
+                128,
+                LINEAR_IMM_MASK,
+                &[],
+            )?,
             gemv_nvfp4_qkvg: dev.create_pipeline(lib, "laminar_gemv_nvfp4_qkvg_bf16")?,
             gemm_nvfp4_qkvg: dev.create_pipeline(lib, "laminar_gemm_nvfp4_qkvg_bf16")?,
             gemm_nvfp4_prefill_qkvg: dev
                 .create_pipeline(lib, "laminar_gemm_nvfp4_prefill_qkvg_bf16")?,
-            gemv_nvfp4_gate_up_swiglu: dev
-                .create_pipeline(lib, "laminar_gemv_nvfp4_gate_up_swiglu_bf16")?,
-            gemm_nvfp4_gate_up_swiglu: dev
-                .create_pipeline(lib, "laminar_gemm_nvfp4_gate_up_swiglu_bf16")?,
-            gemm_nvfp4_prefill_gate_up_swiglu: dev
-                .create_pipeline(lib, "laminar_gemm_nvfp4_prefill_gate_up_swiglu_bf16")?,
-            lm_head_nvfp4: dev.create_pipeline(lib, "laminar_lm_head_nvfp4_f32")?,
+            gemv_nvfp4_gate_up_swiglu: dev.create_pipeline_with_opts(
+                lib,
+                "laminar_gemv_nvfp4_gate_up_swiglu_bf16",
+                true,
+                128,
+                GATE_UP_IMM_MASK,
+                &[],
+            )?,
+            gemm_nvfp4_gate_up_swiglu: dev.create_pipeline_with_opts(
+                lib,
+                "laminar_gemm_nvfp4_gate_up_swiglu_bf16",
+                true,
+                0,
+                GATE_UP_IMM_MASK,
+                &[],
+            )?,
+            gemm_nvfp4_prefill_gate_up_swiglu: dev.create_pipeline_with_opts(
+                lib,
+                "laminar_gemm_nvfp4_prefill_gate_up_swiglu_bf16",
+                true,
+                256,
+                GATE_UP_IMM_MASK,
+                &[],
+            )?,
+            lm_head_nvfp4: dev.create_pipeline_with_opts(
+                lib,
+                "laminar_lm_head_nvfp4_f32",
+                true,
+                0,
+                LINEAR_IMM_MASK,
+                &[],
+            )?,
+            gemm_4r_bf16: compile_arr("laminar_nvfp4_gemm_4r_h4_bf16_t", LINEAR_IMM_MASK)?,
+            gate_up_2r_bf16: compile_arr(
+                "laminar_nvfp4_gate_up_swiglu_2r_h4_bf16_t",
+                GATE_UP_IMM_MASK,
+            )?,
+            gemm_m4_64x32: opt_m4("laminar_nvfp4_gemm_m4_64x32x64", LINEAR_IMM_MASK)?,
+            gemm_m4_128x64: opt_m4("laminar_nvfp4_gemm_m4_128x64x64", LINEAR_IMM_MASK)?,
+            gate_up_m4_64x32: opt_m4("laminar_nvfp4_gate_up_swiglu_m4_64x32x64", GATE_UP_IMM_MASK)?,
+            gate_up_m4_128x64: opt_m4(
+                "laminar_nvfp4_gate_up_swiglu_m4_128x64x64",
+                GATE_UP_IMM_MASK,
+            )?,
         })
     }
 }
@@ -121,7 +229,12 @@ pub(crate) fn metal_dispatch<P: Copy>(
     );
 }
 
-/// Dispatches canonical `W4A16_NVFP4` GEMV (`m == 1`), decode/verify GEMM, or Metal 4 prefill GEMM.
+/// Dispatches canonical `W4A16_NVFP4` GEMV (`m == 1`), decode/verify `4r_h4` GEMM, or
+/// Apple10 Metal 4 double-buffered `matmul2d` prefill GEMM.
+#[expect(
+    clippy::many_single_char_names,
+    reason = "Standard BLAS GEMM dimensions (x, w, y, m, n, k)."
+)]
 pub(crate) fn dispatch_nvfp4_linear(
     cmd: &mut MetalCmdEncoder,
     pipes: &Nvfp4LinearPipelines,
@@ -131,31 +244,83 @@ pub(crate) fn dispatch_nvfp4_linear(
     y: &MetalBuffer,
     m: usize,
 ) {
+    let n = w.out_dim;
+    let k = w.in_dim;
+    if m == 0 || n == 0 {
+        return;
+    }
+    if is_metal4 && m >= 48 && k.is_multiple_of(64) {
+        let m4_cfg = if m >= 512 {
+            pipes.gemm_m4_128x64.as_ref().map(|p| (p, 128u32, 64u32))
+        } else {
+            pipes.gemm_m4_64x32.as_ref().map(|p| (p, 64u32, 32u32))
+        };
+        if let Some((pso, bm, bn)) = m4_cfg {
+            metal_dispatch(
+                cmd,
+                pso,
+                [(n as u32).div_ceil(bn), (m as u32).div_ceil(bm), 1],
+                [128, 1, 1],
+                &[(x, 0), (&w.w_u8, 0), (&w.sc_u8, 0), (y, 0)],
+                &LaminarNvfp4GemmM4Params {
+                    m: m as u32,
+                    n: n as u32,
+                    k: k as u32,
+                    gs2: w.gs2,
+                    add_inplace: 0,
+                },
+            );
+            return;
+        }
+    }
+    // Autotuned M5 Max crossover:
+    // - M=1 (DRAM-cold 14.6 GiB model): gemv_8r (2 rows/sg = 2x more TGs) hides DRAM latency
+    //   better than 4r_h4_t1 (26.6 vs 25.7 tok/s), even though 4r_h4_t1 wins when L2-resident.
+    // - M=2..=4: 4r_h4_t{M} reuses weights in registers without matmul2d staging (+17.3% on B=4!).
+    // - M=5..=47 (incl. DFlash-2 M=16): legacy 16x16 Metal 4 (tg_x=256) wins (57.8us @ M=16).
+    // - M>=48: Metal 4 double-buffered 64x32x64 (+25-29% prefill; 128x64x64 for M>=512).
+    if (2..=4).contains(&m) && k.is_multiple_of(256) {
+        let params = LaminarNvfp4Gemm4rParams {
+            n: n as u32,
+            k: k as u32,
+            gs2: w.gs2,
+            add_inplace: 0,
+        };
+        metal_dispatch(
+            cmd,
+            &pipes.gemm_4r_bf16[m - 1],
+            [(n as u32).div_ceil(16), 1, 1],
+            [128, 1, 1],
+            &[(x, 0), (&w.w_u8, 0), (&w.sc_u8, 0), (y, 0)],
+            &params,
+        );
+        return;
+    }
     if m == 1 {
         metal_dispatch(
             cmd,
             &pipes.gemv_nvfp4,
-            [(w.out_dim as u32).div_ceil(8), 1, 1],
+            [(n as u32).div_ceil(8), 1, 1],
             [128, 1, 1],
             &[(x, 0), (&w.w_u8, 0), (&w.sc_u8, 0), (y, 0)],
             &GemvNvfp4Params {
                 gs2: w.gs2,
-                n: w.out_dim as u32,
-                k: w.in_dim as u32,
+                n: n as u32,
+                k: k as u32,
             },
         );
     } else if is_metal4 && m >= 64 {
         metal_dispatch(
             cmd,
             &pipes.gemm_nvfp4_prefill,
-            [(w.out_dim as u32).div_ceil(64), (m as u32).div_ceil(128), 1],
+            [(n as u32).div_ceil(64), (m as u32).div_ceil(128), 1],
             [128, 1, 1],
             &[(x, 0), (&w.w_u8, 0), (&w.sc_u8, 0), (y, 0)],
             &GemmNvfp4Params {
                 gs2: w.gs2,
                 m: m as u32,
-                n: w.out_dim as u32,
-                k: w.in_dim as u32,
+                n: n as u32,
+                k: k as u32,
             },
         );
     } else {
@@ -163,14 +328,14 @@ pub(crate) fn dispatch_nvfp4_linear(
         metal_dispatch(
             cmd,
             &pipes.gemm_nvfp4,
-            [(w.out_dim as u32).div_ceil(16), (m as u32).div_ceil(16), 1],
+            [(n as u32).div_ceil(16), (m as u32).div_ceil(16), 1],
             [tg_x, 1, 1],
             &[(x, 0), (&w.w_u8, 0), (&w.sc_u8, 0), (y, 0)],
             &GemmNvfp4Params {
                 gs2: w.gs2,
                 m: m as u32,
-                n: w.out_dim as u32,
-                k: w.in_dim as u32,
+                n: n as u32,
+                k: k as u32,
             },
         );
     }
@@ -285,11 +450,13 @@ pub(crate) fn dispatch_nvfp4_qkvg(
     }
 }
 
-/// Dispatches fused canonical `W4A16_NVFP4` gate + up + SwiGLU (`m == 1`, decode/verify, or
-/// Metal 4 prefill using `execution_simdgroups<8>` = 256 threads).
+/// Dispatches fused canonical `W4A16_NVFP4` gate + up + SwiGLU (`2r_h4` decode/verify or
+/// Apple10 Metal 4 double-buffered `matmul2d` prefill).
 #[expect(
     clippy::too_many_arguments,
-    reason = "standard fused gate/up GEMM (x, w_gate, w_up, y, m) parameters"
+    clippy::too_many_lines,
+    clippy::many_single_char_names,
+    reason = "Standard fused gate/up GEMM (x, w_gate, w_up, y, m, n, k) across M5 Max autotuned tiers."
 )]
 pub(crate) fn dispatch_nvfp4_gate_up_swiglu(
     cmd: &mut MetalCmdEncoder,
@@ -301,11 +468,74 @@ pub(crate) fn dispatch_nvfp4_gate_up_swiglu(
     y: &MetalBuffer,
     m: usize,
 ) {
+    let n = w_gate.out_dim;
+    let k = w_gate.in_dim;
+    if m == 0 || n == 0 {
+        return;
+    }
+    if is_metal4 && m >= 48 && k.is_multiple_of(64) {
+        let m4_cfg = if m >= 512 {
+            pipes.gate_up_m4_128x64.as_ref().map(|p| (p, 128u32, 64u32))
+        } else {
+            pipes.gate_up_m4_64x32.as_ref().map(|p| (p, 64u32, 32u32))
+        };
+        if let Some((pso, bm, bn)) = m4_cfg {
+            metal_dispatch(
+                cmd,
+                pso,
+                [(n as u32).div_ceil(bn), (m as u32).div_ceil(bm), 1],
+                [128, 1, 1],
+                &[
+                    (x, 0),
+                    (&w_gate.w_u8, 0),
+                    (&w_gate.sc_u8, 0),
+                    (&w_up.w_u8, 0),
+                    (&w_up.sc_u8, 0),
+                    (y, 0),
+                ],
+                &LaminarNvfp4GateUpM4Params {
+                    m: m as u32,
+                    n: n as u32,
+                    k: k as u32,
+                    gs1: w_gate.gs2,
+                    gs3: w_up.gs2,
+                    limit: 0.0,
+                },
+            );
+            return;
+        }
+    }
+    if (2..=4).contains(&m) && k.is_multiple_of(256) {
+        let params = LaminarNvfp4GateUp2rParams {
+            n: n as u32,
+            k: k as u32,
+            gs1: w_gate.gs2,
+            gs3: w_up.gs2,
+            limit: 0.0,
+        };
+        let gx = (n as u32).div_ceil(8);
+        metal_dispatch(
+            cmd,
+            &pipes.gate_up_2r_bf16[m - 1],
+            [gx, 1, 1],
+            [128, 1, 1],
+            &[
+                (x, 0),
+                (&w_gate.w_u8, 0),
+                (&w_gate.sc_u8, 0),
+                (&w_up.w_u8, 0),
+                (&w_up.sc_u8, 0),
+                (y, 0),
+            ],
+            &params,
+        );
+        return;
+    }
     if m == 1 {
         metal_dispatch(
             cmd,
             &pipes.gemv_nvfp4_gate_up_swiglu,
-            [(w_gate.out_dim as u32).div_ceil(4), 1, 1],
+            [(n as u32).div_ceil(4), 1, 1],
             [128, 1, 1],
             &[
                 (x, 0),
@@ -318,8 +548,8 @@ pub(crate) fn dispatch_nvfp4_gate_up_swiglu(
             &GemvGateUpParams {
                 gs2_gate: w_gate.gs2,
                 gs2_up: w_up.gs2,
-                n: w_gate.out_dim as u32,
-                k: w_gate.in_dim as u32,
+                n: n as u32,
+                k: k as u32,
             },
         );
     } else if is_metal4 && m >= 64 {
@@ -327,11 +557,7 @@ pub(crate) fn dispatch_nvfp4_gate_up_swiglu(
         metal_dispatch(
             cmd,
             &pipes.gemm_nvfp4_prefill_gate_up_swiglu,
-            [
-                (w_gate.out_dim as u32).div_ceil(64),
-                (m as u32).div_ceil(128),
-                1,
-            ],
+            [(n as u32).div_ceil(64), (m as u32).div_ceil(128), 1],
             [256, 1, 1],
             &[
                 (x, 0),
@@ -345,8 +571,8 @@ pub(crate) fn dispatch_nvfp4_gate_up_swiglu(
                 gs2_gate: w_gate.gs2,
                 gs2_up: w_up.gs2,
                 m: m as u32,
-                n: w_gate.out_dim as u32,
-                k: w_gate.in_dim as u32,
+                n: n as u32,
+                k: k as u32,
             },
         );
     } else {
@@ -354,11 +580,7 @@ pub(crate) fn dispatch_nvfp4_gate_up_swiglu(
         metal_dispatch(
             cmd,
             &pipes.gemm_nvfp4_gate_up_swiglu,
-            [
-                (w_gate.out_dim as u32).div_ceil(bn),
-                (m as u32).div_ceil(16),
-                1,
-            ],
+            [(n as u32).div_ceil(bn), (m as u32).div_ceil(16), 1],
             [tg_x, 1, 1],
             &[
                 (x, 0),
@@ -372,8 +594,8 @@ pub(crate) fn dispatch_nvfp4_gate_up_swiglu(
                 gs2_gate: w_gate.gs2,
                 gs2_up: w_up.gs2,
                 m: m as u32,
-                n: w_gate.out_dim as u32,
-                k: w_gate.in_dim as u32,
+                n: n as u32,
+                k: k as u32,
             },
         );
     }

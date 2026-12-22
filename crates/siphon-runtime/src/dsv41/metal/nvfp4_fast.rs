@@ -31,36 +31,55 @@ pub(super) struct Dsv41MetalNvfp4Fast {
 
 impl Dsv41MetalNvfp4Fast {
     pub(super) fn from_library(dev: &MetalDevice, lib: &MetalLibrary) -> Result<Self> {
-        let compile_arr = |prefix: &str| -> Result<[MetalPipeline; 8]> {
+        const LINEAR_IMM: u32 = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 4);
+        const ROPE_IMM: u32 =
+            (1 << 0) | (1 << 1) | (1 << 2) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7);
+        const GATE_UP_IMM: u32 = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 6);
+
+        let compile_arr = |prefix: &str, imm: u32| -> Result<[MetalPipeline; 8]> {
             let mut v = Vec::with_capacity(8);
             for t in 1..=8 {
-                v.push(dev.create_pipeline(lib, &format!("{prefix}{t}"))?);
+                v.push(dev.create_pipeline_with_opts(
+                    lib,
+                    &format!("{prefix}{t}"),
+                    true,
+                    128,
+                    imm,
+                    &[],
+                )?);
             }
             v.try_into()
                 .map_err(|_| anyhow::anyhow!("failed to pack 8 pipelines for {prefix}"))
         };
         let is_m4 = lib.is_metal4();
-        let opt_m4 = |name: &str| -> Result<Option<MetalPipeline>> {
+        let opt_m4 = |name: &str, imm: u32| -> Result<Option<MetalPipeline>> {
             if is_m4 {
-                Ok(Some(dev.create_pipeline(lib, name)?))
+                Ok(Some(dev.create_pipeline_with_opts(
+                    lib,
+                    name,
+                    true,
+                    128,
+                    imm,
+                    &[],
+                )?))
             } else {
                 Ok(None)
             }
         };
         Ok(Self {
-            gemm_4r_bf16: compile_arr("laminar_nvfp4_gemm_4r_h4_bf16_t")?,
-            gemm_4r_f32: compile_arr("laminar_nvfp4_gemm_4r_h4_f32_t")?,
-            gemm_4r_rope_bf16: compile_arr("laminar_nvfp4_gemm_4r_h4_rope_bf16_t")?,
-            grouped_4r_bf16: compile_arr("laminar_grouped_nvfp4_4r_h4_bf16_t")?,
-            gate_up_2r_bf16: compile_arr("laminar_nvfp4_gate_up_swiglu_2r_h4_bf16_t")?,
-            gemm_m4_64x32: opt_m4("laminar_nvfp4_gemm_m4_64x32x64")?,
-            gemm_m4_128x64: opt_m4("laminar_nvfp4_gemm_m4_128x64x64")?,
-            gemm_m4_64x32_f32: opt_m4("laminar_nvfp4_gemm_m4_64x32x64_f32")?,
-            gemm_m4_64x32_rope: opt_m4("laminar_nvfp4_gemm_m4_64x32x64_rope")?,
-            grouped_m4_64x32: opt_m4("laminar_grouped_nvfp4_m4_64x32x64")?,
-            grouped_m4_128x64: opt_m4("laminar_grouped_nvfp4_m4_128x64x64")?,
-            gate_up_m4_64x32: opt_m4("laminar_nvfp4_gate_up_swiglu_m4_64x32x64")?,
-            gate_up_m4_128x64: opt_m4("laminar_nvfp4_gate_up_swiglu_m4_128x64x64")?,
+            gemm_4r_bf16: compile_arr("laminar_nvfp4_gemm_4r_h4_bf16_t", LINEAR_IMM)?,
+            gemm_4r_f32: compile_arr("laminar_nvfp4_gemm_4r_h4_f32_t", LINEAR_IMM)?,
+            gemm_4r_rope_bf16: compile_arr("laminar_nvfp4_gemm_4r_h4_rope_bf16_t", ROPE_IMM)?,
+            grouped_4r_bf16: compile_arr("laminar_grouped_nvfp4_4r_h4_bf16_t", LINEAR_IMM)?,
+            gate_up_2r_bf16: compile_arr("laminar_nvfp4_gate_up_swiglu_2r_h4_bf16_t", GATE_UP_IMM)?,
+            gemm_m4_64x32: opt_m4("laminar_nvfp4_gemm_m4_64x32x64", LINEAR_IMM)?,
+            gemm_m4_128x64: opt_m4("laminar_nvfp4_gemm_m4_128x64x64", LINEAR_IMM)?,
+            gemm_m4_64x32_f32: opt_m4("laminar_nvfp4_gemm_m4_64x32x64_f32", LINEAR_IMM)?,
+            gemm_m4_64x32_rope: opt_m4("laminar_nvfp4_gemm_m4_64x32x64_rope", ROPE_IMM)?,
+            grouped_m4_64x32: opt_m4("laminar_grouped_nvfp4_m4_64x32x64", LINEAR_IMM)?,
+            grouped_m4_128x64: opt_m4("laminar_grouped_nvfp4_m4_128x64x64", LINEAR_IMM)?,
+            gate_up_m4_64x32: opt_m4("laminar_nvfp4_gate_up_swiglu_m4_64x32x64", GATE_UP_IMM)?,
+            gate_up_m4_128x64: opt_m4("laminar_nvfp4_gate_up_swiglu_m4_128x64x64", GATE_UP_IMM)?,
         })
     }
 
@@ -86,7 +105,7 @@ impl Dsv41MetalNvfp4Fast {
             return;
         }
         if m >= 24 && k.is_multiple_of(64) {
-            let m4_cfg = if m >= 192 {
+            let m4_cfg = if m >= 512 {
                 self.gemm_m4_128x64.as_ref().map(|p| (p, 128u32, 64u32))
             } else {
                 self.gemm_m4_64x32.as_ref().map(|p| (p, 64u32, 32u32))
@@ -323,7 +342,7 @@ impl Dsv41MetalNvfp4Fast {
             return;
         }
         if m >= 24 && group_in.is_multiple_of(64) {
-            let m4_cfg = if m >= 192 {
+            let m4_cfg = if m >= 512 {
                 self.grouped_m4_128x64.as_ref().map(|p| (p, 128u32, 64u32))
             } else {
                 self.grouped_m4_64x32.as_ref().map(|p| (p, 64u32, 32u32))
@@ -410,7 +429,7 @@ impl Dsv41MetalNvfp4Fast {
         }
         let eff_limit = if limit > 0.0 { limit } else { 1.0e30 };
         if m >= 24 && k.is_multiple_of(64) {
-            let m4_cfg = if m >= 192 {
+            let m4_cfg = if m >= 512 {
                 self.gate_up_m4_128x64.as_ref().map(|p| (p, 128u32, 64u32))
             } else {
                 self.gate_up_m4_64x32.as_ref().map(|p| (p, 64u32, 32u32))

@@ -102,7 +102,7 @@ kernel void siphon_router_gemm_bf16_f32(
 ";
 
 struct GenericMetalPipelines {
-    _lib: MetalLibrary,
+    lib: MetalLibrary,
     is_metal4: bool,
     rmsnorm_bf16: MetalPipeline,
     post_norm_add_rmsnorm: MetalPipeline,
@@ -158,7 +158,11 @@ impl GenericMetalPipelines {
         let has_nvfp4 = bundle_spec
             .weight_precisions
             .contains(&CanonicalWeightPrecision::Nvfp4W4A16);
-        Ok(Self {
+        let dflash = bundle_spec
+            .include_dflash
+            .then(|| DflashMetalPipelines::compile(dev, &lib))
+            .transpose()?;
+        let pipes = Self {
             is_metal4,
             rmsnorm_bf16: dev.create_pipeline(&lib, "laminar_rmsnorm_bf16")?,
             post_norm_add_rmsnorm: dev
@@ -195,12 +199,11 @@ impl GenericMetalPipelines {
             mamba2_conv1d_silu: opt("laminar_mamba2_conv1d_silu")?,
             mamba2_ssd_scan: opt("laminar_mamba2_ssd_scan")?,
             mamba_rmsnorm_gated: opt("laminar_mamba_rmsnorm_gated_bf16")?,
-            dflash: bundle_spec
-                .include_dflash
-                .then(|| DflashMetalPipelines::compile(dev, &lib))
-                .transpose()?,
-            _lib: lib,
-        })
+            dflash,
+            lib,
+        };
+        pipes.lib.flush_archive();
+        Ok(pipes)
     }
 }
 

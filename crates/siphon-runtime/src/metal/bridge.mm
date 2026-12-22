@@ -3,10 +3,12 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <unistd.h>
 
 // Push-constant bump arena for MTL4ArgumentTable (64K+ dispatches per command buffer).
 static constexpr size_t kMtl4PushBufBytes = 8u * 1024u * 1024u;
@@ -36,7 +38,39 @@ struct SiphonMetalDevice {
 struct SiphonMetalLibrary {
     id<MTLLibrary> library;
     bool is_metal4;
+    id archive = nil; // id<MTLBinaryArchive> on macOS 11+
+    NSString* archive_path = nil;
+    bool archive_loaded = false;
+    bool archive_dirty = false;
 };
+
+static uint64_t fnv1a64(const void* data, size_t len, uint64_t seed = 14695981039346656037ull) {
+    const auto* p = static_cast<const uint8_t*>(data);
+    uint64_t h = seed;
+    for (size_t i = 0; i < len; ++i) {
+        h ^= static_cast<uint64_t>(p[i]);
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+static void flush_metal_archive(SiphonMetalLibrary* lib) {
+    if (!lib || !lib->archive || !lib->archive_path || !lib->archive_dirty) {
+        return;
+    }
+    if (@available(macOS 11.0, *)) {
+        id<MTLBinaryArchive> arch = lib->archive;
+        NSString* tmp_path = [NSString stringWithFormat:@"%@.tmp.%d", lib->archive_path, getpid()];
+        NSURL* tmp_url = [NSURL fileURLWithPath:tmp_path];
+        NSError* serr = nil;
+        if ([arch serializeToURL:tmp_url error:&serr]) {
+            std::rename([tmp_path UTF8String], [lib->archive_path UTF8String]);
+            lib->archive_dirty = false;
+        } else {
+            [[NSFileManager defaultManager] removeItemAtPath:tmp_path error:nil];
+        }
+    }
+}
 
 struct SiphonMetalPipeline {
     id<MTLComputePipelineState> pipeline;
@@ -228,6 +262,46 @@ SiphonMetalLibrary* siphon_metal_compile_source(
         auto* handle = new SiphonMetalLibrary();
         handle->library = lib;
         handle->is_metal4 = used_m4;
+        const char* cache_env = std::getenv("SIPHON_METAL_CACHE");
+        const bool use_archive = (cache_env == nullptr || std::strcmp(cache_env, "0") != 0);
+        if (use_archive) {
+            if (@available(macOS 11.0, *)) {
+                const char* home = std::getenv("HOME");
+                if (home && home[0] != '\0') {
+                    NSString* dir = [NSString stringWithFormat:@"%s/.cache/siphon/metal_archives", home];
+                    [[NSFileManager defaultManager] createDirectoryAtPath:dir
+                                              withIntermediateDirectories:YES
+                                                               attributes:nil
+                                                                    error:nil];
+                    NSString* dev_name = [dev->device name] ?: @"metal";
+                    NSString* os_ver = [[NSProcessInfo processInfo] operatingSystemVersionString] ?: @"";
+                    uint64_t h = fnv1a64(src, src_len);
+                    h = fnv1a64([dev_name UTF8String], std::strlen([dev_name UTF8String]), h);
+                    h = fnv1a64([os_ver UTF8String], std::strlen([os_ver UTF8String]), h);
+                    uint8_t m4b = used_m4 ? 1 : 0;
+                    h = fnv1a64(&m4b, 1, h);
+                    NSString* arch_path = [NSString stringWithFormat:@"%@/pso_%016llx.metallib", dir, static_cast<unsigned long long>(h)];
+                    MTLBinaryArchiveDescriptor* bdesc = [[MTLBinaryArchiveDescriptor alloc] init];
+                    BOOL exists = [[NSFileManager defaultManager] fileExistsAtPath:arch_path];
+                    if (exists) {
+                        bdesc.url = [NSURL fileURLWithPath:arch_path];
+                    }
+                    NSError* berr = nil;
+                    id<MTLBinaryArchive> arch = [dev->device newBinaryArchiveWithDescriptor:bdesc error:&berr];
+                    if (!arch && exists) {
+                        bdesc.url = nil;
+                        berr = nil;
+                        arch = [dev->device newBinaryArchiveWithDescriptor:bdesc error:&berr];
+                        exists = NO;
+                    }
+                    if (arch) {
+                        handle->archive = arch;
+                        handle->archive_path = arch_path;
+                        handle->archive_loaded = (exists == YES);
+                    }
+                }
+            }
+        }
         return handle;
     }
 }
@@ -236,9 +310,129 @@ bool siphon_metal_library_is_metal4(const SiphonMetalLibrary* lib) {
     return lib ? lib->is_metal4 : false;
 }
 
+void siphon_metal_library_flush_archive(SiphonMetalLibrary* lib) {
+    @autoreleasepool {
+        flush_metal_archive(lib);
+    }
+}
+
 void siphon_metal_library_destroy(SiphonMetalLibrary* lib) {
     @autoreleasepool {
+        flush_metal_archive(lib);
         delete lib;
+    }
+}
+
+struct SiphonMetalFnConst {
+    uint32_t index;
+    uint32_t kind; // 0 = bool, 1 = u32, 2 = i32, 3 = f32
+    uint32_t bits;
+};
+
+SiphonMetalPipeline* siphon_metal_pipeline_create_opts(
+    const SiphonMetalDevice* dev,
+    const SiphonMetalLibrary* lib_const,
+    const char* fn_name,
+    uint32_t tg_mult_simd,
+    uint32_t max_tg,
+    uint32_t immutable_buf_mask,
+    const SiphonMetalFnConst* consts,
+    uint32_t num_consts,
+    char* err_buf,
+    size_t err_cap
+) {
+    @autoreleasepool {
+        if (!dev || !lib_const || !fn_name) {
+            write_err(err_buf, err_cap, @"null argument to pipeline_create");
+            return nullptr;
+        }
+        auto* lib = const_cast<SiphonMetalLibrary*>(lib_const);
+        NSString* name = [NSString stringWithUTF8String:fn_name];
+        NSError* err = nil;
+        id<MTLFunction> fn = nil;
+        if (consts != nullptr && num_consts > 0) {
+            MTLFunctionConstantValues* fcv = [[MTLFunctionConstantValues alloc] init];
+            for (uint32_t i = 0; i < num_consts; ++i) {
+                const auto& c = consts[i];
+                if (c.kind == 0) {
+                    bool bv = (c.bits != 0);
+                    [fcv setConstantValue:&bv type:MTLDataTypeBool atIndex:c.index];
+                } else if (c.kind == 1) {
+                    uint32_t uv = c.bits;
+                    [fcv setConstantValue:&uv type:MTLDataTypeUInt atIndex:c.index];
+                } else if (c.kind == 2) {
+                    int32_t iv = static_cast<int32_t>(c.bits);
+                    [fcv setConstantValue:&iv type:MTLDataTypeInt atIndex:c.index];
+                } else if (c.kind == 3) {
+                    float fv = 0.0f;
+                    std::memcpy(&fv, &c.bits, sizeof(float));
+                    [fcv setConstantValue:&fv type:MTLDataTypeFloat atIndex:c.index];
+                }
+            }
+            fn = [lib->library newFunctionWithName:name constantValues:fcv error:&err];
+        } else {
+            fn = [lib->library newFunctionWithName:name];
+        }
+        if (!fn) {
+            write_err(err_buf, err_cap, err ? [err localizedDescription] : [NSString stringWithFormat:@"Metal function '%@' not found", name]);
+            return nullptr;
+        }
+        MTLComputePipelineDescriptor* desc = [[MTLComputePipelineDescriptor alloc] init];
+        desc.computeFunction = fn;
+        if (tg_mult_simd != 0) {
+            desc.threadGroupSizeIsMultipleOfThreadExecutionWidth = YES;
+        }
+        if (max_tg > 0) {
+            desc.maxTotalThreadsPerThreadgroup = static_cast<NSUInteger>(max_tg);
+        }
+        if (immutable_buf_mask != 0) {
+            for (uint32_t i = 0; i < 31; ++i) {
+                if ((immutable_buf_mask >> i) & 1u) {
+                    desc.buffers[i].mutability = MTLMutabilityImmutable;
+                }
+            }
+        }
+        id<MTLComputePipelineState> pso = nil;
+        if (lib->archive) {
+            if (@available(macOS 11.0, *)) {
+                id<MTLBinaryArchive> arch = lib->archive;
+                desc.binaryArchives = @[arch];
+                if (lib->archive_loaded) {
+                    NSError* miss_err = nil;
+                    pso = [dev->device newComputePipelineStateWithDescriptor:desc
+                                                                     options:MTLPipelineOptionFailOnBinaryArchiveMiss
+                                                                  reflection:nil
+                                                                       error:&miss_err];
+                }
+                if (!pso) {
+                    err = nil;
+                    pso = [dev->device newComputePipelineStateWithDescriptor:desc
+                                                                     options:MTLPipelineOptionNone
+                                                                  reflection:nil
+                                                                       error:&err];
+                    if (pso) {
+                        NSError* aerr = nil;
+                        if ([arch addComputePipelineFunctionsWithDescriptor:desc error:&aerr]) {
+                            lib->archive_dirty = true;
+                        }
+                    }
+                }
+            }
+        }
+        if (!pso) {
+            err = nil;
+            pso = [dev->device newComputePipelineStateWithDescriptor:desc
+                                                             options:MTLPipelineOptionNone
+                                                          reflection:nil
+                                                               error:&err];
+        }
+        if (!pso) {
+            write_err(err_buf, err_cap, err ? [err localizedDescription] : @"newComputePipelineStateWithDescriptor failed");
+            return nullptr;
+        }
+        auto* handle = new SiphonMetalPipeline();
+        handle->pipeline = pso;
+        return handle;
     }
 }
 
@@ -249,27 +443,8 @@ SiphonMetalPipeline* siphon_metal_pipeline_create(
     char* err_buf,
     size_t err_cap
 ) {
-    @autoreleasepool {
-        if (!dev || !lib || !fn_name) {
-            write_err(err_buf, err_cap, @"null argument to pipeline_create");
-            return nullptr;
-        }
-        NSString* name = [NSString stringWithUTF8String:fn_name];
-        id<MTLFunction> fn = [lib->library newFunctionWithName:name];
-        if (!fn) {
-            write_err(err_buf, err_cap, [NSString stringWithFormat:@"Metal function '%@' not found", name]);
-            return nullptr;
-        }
-        NSError* err = nil;
-        id<MTLComputePipelineState> pso = [dev->device newComputePipelineStateWithFunction:fn error:&err];
-        if (!pso) {
-            write_err(err_buf, err_cap, err ? [err localizedDescription] : @"newComputePipelineStateWithFunction failed");
-            return nullptr;
-        }
-        auto* handle = new SiphonMetalPipeline();
-        handle->pipeline = pso;
-        return handle;
-    }
+    // All Siphon compute dispatches use multiple-of-32 threadgroup sizes.
+    return siphon_metal_pipeline_create_opts(dev, lib, fn_name, 1, 0, 0, nullptr, 0, err_buf, err_cap);
 }
 
 void siphon_metal_pipeline_destroy(SiphonMetalPipeline* pso) {
@@ -342,7 +517,8 @@ SiphonMetalBuffer* siphon_metal_buffer_wrap_nocopy(
         }
         id<MTLBuffer> buf = [dev->device newBufferWithBytesNoCopy:ptr
                                                            length:aligned_len
-                                                          options:MTLResourceStorageModeShared
+                                                          options:(MTLResourceStorageModeShared |
+                                                                   MTLResourceHazardTrackingModeUntracked)
                                                       deallocator:nil];
         if (!buf) {
             write_err(

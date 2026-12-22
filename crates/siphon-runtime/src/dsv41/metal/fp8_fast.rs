@@ -17,16 +17,21 @@ use crate::metal::device::{
 /// Minimum token batch size at which Metal 4 Neural Accelerator FP8 GEMMs replace scalar `t8`.
 const FP8_M4_MIN_M: usize = 12;
 
-fn build_t1_to_t8(dev: &MetalDevice, lib: &MetalLibrary, base: &str) -> Result<[MetalPipeline; 8]> {
+fn build_t1_to_t8(
+    dev: &MetalDevice,
+    lib: &MetalLibrary,
+    base: &str,
+    imm_mask: u32,
+) -> Result<[MetalPipeline; 8]> {
     Ok([
-        dev.create_pipeline(lib, &format!("{base}_t1"))?,
-        dev.create_pipeline(lib, &format!("{base}_t2"))?,
-        dev.create_pipeline(lib, &format!("{base}_t3"))?,
-        dev.create_pipeline(lib, &format!("{base}_t4"))?,
-        dev.create_pipeline(lib, &format!("{base}_t5"))?,
-        dev.create_pipeline(lib, &format!("{base}_t6"))?,
-        dev.create_pipeline(lib, &format!("{base}_t7"))?,
-        dev.create_pipeline(lib, &format!("{base}_t8"))?,
+        dev.create_pipeline_with_opts(lib, &format!("{base}_t1"), true, 128, imm_mask, &[])?,
+        dev.create_pipeline_with_opts(lib, &format!("{base}_t2"), true, 128, imm_mask, &[])?,
+        dev.create_pipeline_with_opts(lib, &format!("{base}_t3"), true, 128, imm_mask, &[])?,
+        dev.create_pipeline_with_opts(lib, &format!("{base}_t4"), true, 128, imm_mask, &[])?,
+        dev.create_pipeline_with_opts(lib, &format!("{base}_t5"), true, 128, imm_mask, &[])?,
+        dev.create_pipeline_with_opts(lib, &format!("{base}_t6"), true, 128, imm_mask, &[])?,
+        dev.create_pipeline_with_opts(lib, &format!("{base}_t7"), true, 128, imm_mask, &[])?,
+        dev.create_pipeline_with_opts(lib, &format!("{base}_t8"), true, 128, imm_mask, &[])?,
     ])
 }
 
@@ -53,38 +58,95 @@ pub(super) struct Dsv41MetalFp8Fast {
 
 impl Dsv41MetalFp8Fast {
     pub(super) fn from_library(dev: &MetalDevice, lib: &MetalLibrary) -> Result<Self> {
+        const LINEAR_IMM: u32 = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 4);
+        const ROPE_IMM: u32 =
+            (1 << 0) | (1 << 1) | (1 << 2) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7);
+        const GATE_UP_IMM: u32 = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 6);
+        const INT8_ADD_IMM: u32 = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 5);
+        const BF16_SCALE_IMM: u32 = (1 << 0) | (1 << 1) | (1 << 3);
+
         let is_m4 = lib.is_metal4();
-        let opt_m4 = |name: &str| -> Result<Option<MetalPipeline>> {
+        let opt_m4 = |name: &str, max_tg: u32, imm: u32| -> Result<Option<MetalPipeline>> {
             if is_m4 {
-                Ok(Some(dev.create_pipeline(lib, name)?))
+                Ok(Some(dev.create_pipeline_with_opts(
+                    lib,
+                    name,
+                    true,
+                    max_tg,
+                    imm,
+                    &[],
+                )?))
             } else {
                 Ok(None)
             }
         };
         Ok(Self {
-            gemm_2r_bf16: build_t1_to_t8(dev, lib, "laminar_fp8_b32_gemm_4r_h4_bf16")?,
-            gemm_2r_rope_bf16: build_t1_to_t8(dev, lib, "laminar_fp8_b32_gemm_4r_h4_rope_bf16")?,
-            grouped_2r_bf16: build_t1_to_t8(dev, lib, "laminar_grouped_fp8_4r_h4_bf16")?,
+            gemm_2r_bf16: build_t1_to_t8(dev, lib, "laminar_fp8_b32_gemm_4r_h4_bf16", LINEAR_IMM)?,
+            gemm_2r_rope_bf16: build_t1_to_t8(
+                dev,
+                lib,
+                "laminar_fp8_b32_gemm_4r_h4_rope_bf16",
+                ROPE_IMM,
+            )?,
+            grouped_2r_bf16: build_t1_to_t8(
+                dev,
+                lib,
+                "laminar_grouped_fp8_4r_h4_bf16",
+                LINEAR_IMM,
+            )?,
             gate_up_swiglu_lut_bf16: build_t1_to_t8(
                 dev,
                 lib,
                 "laminar_fp8_gate_up_swiglu_2r_h4_bf16",
+                GATE_UP_IMM,
             )?,
-            gemm_m4_64x32: opt_m4("laminar_fp8_b32_gemm_m4_64x32x64")?,
-            gemm_m4_64x32_rope: opt_m4("laminar_fp8_b32_gemm_m4_64x32x64_rope")?,
-            gemm_m4_128x64: opt_m4("laminar_fp8_b32_gemm_m4_128x64x64")?,
-            grouped_m4_64x32: opt_m4("laminar_grouped_fp8_b32_m4_64x32x64")?,
-            grouped_m4_128x64: opt_m4("laminar_grouped_fp8_b32_m4_128x64x64")?,
-            gate_up_m4_64x32: opt_m4("laminar_fp8_b32_gate_up_swiglu_m4_64x32x64")?,
-            gate_up_m4_128x64: opt_m4("laminar_fp8_b32_gate_up_swiglu_m4_128x64x64")?,
-            gemv_int8_rowwise_t8_f32: build_t1_to_t8(dev, lib, "laminar_gemv_int8_rowwise_t8_f32")?,
-            gemm_int8_rowwise_m4_64x32: opt_m4("laminar_gemm_int8_rowwise_m4_64x32x64")?,
-            gemv_int8_rowwise_add_base_f32: dev
-                .create_pipeline(lib, "laminar_gemv_int8_rowwise_add_base_f32")?,
-            bf16_gemm_f32_scale_fast: build_t1_to_t8(dev, lib, "laminar_bf16_gemm_f32_scale_fast")?,
-            bf16_gemm_f32_scale_m4_64x32: opt_m4("laminar_bf16_gemm_f32_scale_m4_64x32x64")?,
-            mhc_proj_m4_64x32: opt_m4("laminar_mhc_proj_m4_64x32x64")?,
-            mhc_row_sumsq_bf16: opt_m4("laminar_mhc_row_sumsq_bf16")?,
+            gemm_m4_64x32: opt_m4("laminar_fp8_b32_gemm_m4_64x32x64", 128, LINEAR_IMM)?,
+            gemm_m4_64x32_rope: opt_m4("laminar_fp8_b32_gemm_m4_64x32x64_rope", 128, ROPE_IMM)?,
+            gemm_m4_128x64: opt_m4("laminar_fp8_b32_gemm_m4_128x64x64", 128, LINEAR_IMM)?,
+            grouped_m4_64x32: opt_m4("laminar_grouped_fp8_b32_m4_64x32x64", 128, LINEAR_IMM)?,
+            grouped_m4_128x64: opt_m4("laminar_grouped_fp8_b32_m4_128x64x64", 128, LINEAR_IMM)?,
+            gate_up_m4_64x32: opt_m4(
+                "laminar_fp8_b32_gate_up_swiglu_m4_64x32x64",
+                128,
+                GATE_UP_IMM,
+            )?,
+            gate_up_m4_128x64: opt_m4(
+                "laminar_fp8_b32_gate_up_swiglu_m4_128x64x64",
+                128,
+                GATE_UP_IMM,
+            )?,
+            gemv_int8_rowwise_t8_f32: build_t1_to_t8(
+                dev,
+                lib,
+                "laminar_gemv_int8_rowwise_t8_f32",
+                LINEAR_IMM,
+            )?,
+            gemm_int8_rowwise_m4_64x32: opt_m4(
+                "laminar_gemm_int8_rowwise_m4_64x32x64",
+                128,
+                LINEAR_IMM,
+            )?,
+            gemv_int8_rowwise_add_base_f32: dev.create_pipeline_with_opts(
+                lib,
+                "laminar_gemv_int8_rowwise_add_base_f32",
+                true,
+                128,
+                INT8_ADD_IMM,
+                &[],
+            )?,
+            bf16_gemm_f32_scale_fast: build_t1_to_t8(
+                dev,
+                lib,
+                "laminar_bf16_gemm_f32_scale_fast",
+                BF16_SCALE_IMM,
+            )?,
+            bf16_gemm_f32_scale_m4_64x32: opt_m4(
+                "laminar_bf16_gemm_f32_scale_m4_64x32x64",
+                128,
+                BF16_SCALE_IMM,
+            )?,
+            mhc_proj_m4_64x32: opt_m4("laminar_mhc_proj_m4_64x32x64", 0, 0)?,
+            mhc_row_sumsq_bf16: opt_m4("laminar_mhc_row_sumsq_bf16", 0, 0)?,
         })
     }
 
@@ -204,7 +266,7 @@ impl Dsv41MetalFp8Fast {
             return;
         }
         if ((m >= FP8_M4_MIN_M && n >= 4096) || m >= 48) && k.is_multiple_of(64) {
-            let m4_cfg = if m >= 192 {
+            let m4_cfg = if m >= 512 {
                 self.gemm_m4_128x64.as_ref().map(|p| (p, 128u32, 64u32))
             } else {
                 self.gemm_m4_64x32.as_ref().map(|p| (p, 64u32, 32u32))
@@ -279,7 +341,7 @@ impl Dsv41MetalFp8Fast {
             return;
         }
         if m >= FP8_M4_MIN_M && group_in.is_multiple_of(64) {
-            let m4_cfg = if m >= 192 {
+            let m4_cfg = if m >= 512 {
                 self.grouped_m4_128x64.as_ref().map(|p| (p, 128u32, 64u32))
             } else {
                 self.grouped_m4_64x32.as_ref().map(|p| (p, 64u32, 32u32))
@@ -369,7 +431,7 @@ impl Dsv41MetalFp8Fast {
         }
         let eff_limit = if limit > 0.0 { limit } else { 1.0e30 };
         if m >= 24 && k.is_multiple_of(64) {
-            let m4_cfg = if m >= 192 {
+            let m4_cfg = if m >= 512 {
                 self.gate_up_m4_128x64.as_ref().map(|p| (p, 128u32, 64u32))
             } else {
                 self.gate_up_m4_64x32.as_ref().map(|p| (p, 64u32, 32u32))

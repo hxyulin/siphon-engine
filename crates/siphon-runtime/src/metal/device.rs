@@ -38,6 +38,54 @@ struct SiphonMetalCmd {
     _private: [u8; 0],
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RawMetalFnConst {
+    index: u32,
+    kind: u32,
+    bits: u32,
+}
+
+/// Compile-time Metal `[[function_constant(index)]]` specialization value.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MetalFnConstant {
+    /// `constant bool ... [[function_constant(index)]]`
+    Bool(u32, bool),
+    /// `constant uint ... [[function_constant(index)]]`
+    U32(u32, u32),
+    /// `constant int ... [[function_constant(index)]]`
+    I32(u32, i32),
+    /// `constant float ... [[function_constant(index)]]`
+    F32(u32, f32),
+}
+
+impl MetalFnConstant {
+    const fn to_raw(self) -> RawMetalFnConst {
+        match self {
+            Self::Bool(index, v) => RawMetalFnConst {
+                index,
+                kind: 0,
+                bits: v as u32,
+            },
+            Self::U32(index, v) => RawMetalFnConst {
+                index,
+                kind: 1,
+                bits: v,
+            },
+            Self::I32(index, v) => RawMetalFnConst {
+                index,
+                kind: 2,
+                bits: v.cast_unsigned(),
+            },
+            Self::F32(index, v) => RawMetalFnConst {
+                index,
+                kind: 3,
+                bits: v.to_bits(),
+            },
+        }
+    }
+}
+
 unsafe extern "C" {
     fn siphon_metal_device_create(err_buf: *mut c_char, err_cap: usize) -> *mut SiphonMetalDevice;
     fn siphon_metal_device_destroy(dev: *mut SiphonMetalDevice);
@@ -56,12 +104,25 @@ unsafe extern "C" {
         err_cap: usize,
     ) -> *mut SiphonMetalLibrary;
     fn siphon_metal_library_is_metal4(lib: *const SiphonMetalLibrary) -> bool;
+    fn siphon_metal_library_flush_archive(lib: *mut SiphonMetalLibrary);
     fn siphon_metal_library_destroy(lib: *mut SiphonMetalLibrary);
 
     fn siphon_metal_pipeline_create(
         dev: *const SiphonMetalDevice,
         lib: *const SiphonMetalLibrary,
         fn_name: *const c_char,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> *mut SiphonMetalPipeline;
+    fn siphon_metal_pipeline_create_opts(
+        dev: *const SiphonMetalDevice,
+        lib: *const SiphonMetalLibrary,
+        fn_name: *const c_char,
+        tg_mult_simd: u32,
+        max_tg: u32,
+        immutable_buf_mask: u32,
+        consts: *const RawMetalFnConst,
+        num_consts: u32,
         err_buf: *mut c_char,
         err_cap: usize,
     ) -> *mut SiphonMetalPipeline;
@@ -243,6 +304,58 @@ impl MetalDevice {
         Ok(MetalPipeline { raw })
     }
 
+    /// Builds a compute pipeline state with explicit `MTLComputePipelineDescriptor` hints
+    /// (`threadGroupSizeIsMultipleOfThreadExecutionWidth`, `maxTotalThreadsPerThreadgroup`,
+    /// `MTLBufferMutabilityImmutable` bitmask, and optional `[[function_constant]]` values).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the function does not exist or pipeline creation fails.
+    pub fn create_pipeline_with_opts(
+        &self,
+        lib: &MetalLibrary,
+        name: &str,
+        tg_mult_simd: bool,
+        max_tg: u32,
+        immutable_buf_mask: u32,
+        consts: &[MetalFnConstant],
+    ) -> Result<MetalPipeline> {
+        let cname = CString::new(name)?;
+        let mut err = [0 as c_char; 1024];
+        let raw_consts: Vec<RawMetalFnConst> = consts
+            .iter()
+            .copied()
+            .map(MetalFnConstant::to_raw)
+            .collect();
+        let const_ptr = if raw_consts.is_empty() {
+            std::ptr::null()
+        } else {
+            raw_consts.as_ptr()
+        };
+        // SAFETY: valid device, library, null-terminated function name, const slice, and error buffer.
+        let ptr = unsafe {
+            siphon_metal_pipeline_create_opts(
+                self.raw.as_ptr(),
+                lib.raw.as_ptr(),
+                cname.as_ptr(),
+                u32::from(tg_mult_simd),
+                max_tg,
+                immutable_buf_mask,
+                const_ptr,
+                u32::try_from(raw_consts.len()).unwrap_or(0),
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        let Some(raw) = NonNull::new(ptr) else {
+            bail!(
+                "Metal specialized pipeline creation failed for `{name}`: {}",
+                decode_err(&err)
+            );
+        };
+        Ok(MetalPipeline { raw })
+    }
+
     /// Allocates a shared unified-memory `MTLBuffer` of `bytes` bytes (zero-initialized).
     ///
     /// # Errors
@@ -389,6 +502,12 @@ pub struct MetalLibrary {
 }
 
 impl MetalLibrary {
+    /// Flushes any newly compiled PSOs in this library's `MTLBinaryArchive` cache to disk.
+    pub fn flush_archive(&self) {
+        // SAFETY: `self.raw` is a live `SiphonMetalLibrary` owned by `self`.
+        unsafe { siphon_metal_library_flush_archive(self.raw.as_ptr()) };
+    }
+
     /// Returns `true` when this library was compiled with Metal 4.0 (`__METAL_VERSION__ >= 400`)
     /// on an Apple10+ GPU with hardware Neural Accelerators.
     #[must_use]
