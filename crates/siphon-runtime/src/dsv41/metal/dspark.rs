@@ -288,7 +288,7 @@ impl Dsv41MetalDSpark {
             h_normed: dev.alloc_buffer(bsz * hc * d * size_of::<u16>())?,
             pre_mix: dev.alloc_buffer(bsz * hc * size_of::<f32>())?,
             mixes_bf16: dev.alloc_buffer(bsz * mix_hc * size_of::<u16>())?,
-            mixes_f32: dev.alloc_buffer(bsz * (mix_hc + 1) * size_of::<f32>())?,
+            mixes_f32: dev.alloc_buffer(bsz * (mix_hc + 1) * 4 * size_of::<f32>())?,
             attn_pre: dev.alloc_buffer(bsz * hc * size_of::<f32>())?,
             attn_post: dev.alloc_buffer(bsz * hc * size_of::<f32>())?,
             attn_comb: dev.alloc_buffer(bsz * hc * hc * size_of::<f32>())?,
@@ -508,6 +508,7 @@ impl Dsv41MetalDSpark {
                     (&self.markov_bias_bf16, 0),
                     1,
                 )?;
+                cmd.memory_barrier();
                 kernels.glue.add_f32_bf16_to_f32(
                     cmd,
                     (&self.base_logits_f32, base_slot_off),
@@ -532,6 +533,7 @@ impl Dsv41MetalDSpark {
                     *out_dim,
                     *in_dim,
                 );
+                cmd.memory_barrier();
                 kernels.glue.add_f32_f32_to_f32(
                     cmd,
                     (&self.base_logits_f32, base_slot_off),
@@ -631,8 +633,14 @@ impl Dsv41MetalDSpark {
         let draft_pos_off = size_of::<u32>() as u64;
         let row_bytes = (hd * size_of::<u16>()) as u64;
 
-        let mut cmd = self.dev.begin_cmd()?;
+        let use_serial = std::env::var_os("SIPHON_METAL_SERIAL").is_some();
+        let mut cmd = if use_serial {
+            self.dev.begin_cmd()?
+        } else {
+            self.dev.begin_cmd_concurrent()?
+        };
 
+        // Init wave: embed gather || main_proj || init_pre_mix || fill_dense_kv_idxs.
         embed.encode_gather_expand(
             kernels,
             &mut cmd,
@@ -650,6 +658,13 @@ impl Dsv41MetalDSpark {
             (&self.commit_proj_raw, 0),
             1,
         )?;
+        kernels
+            .glue
+            .init_pre_mix_f32(&mut cmd, (&self.pre_mix, 0), bsz, hc);
+        kernels
+            .glue
+            .fill_dense_kv_idxs(&mut cmd, (&self.idxs, 0), bsz, total_kv, total_kv, false);
+        cmd.memory_barrier();
         kernels.dispatch_rmsnorm(
             &mut cmd,
             (&self.commit_proj_raw, 0),
@@ -659,12 +674,7 @@ impl Dsv41MetalDSpark {
             d,
             1,
         );
-        kernels
-            .glue
-            .init_pre_mix_f32(&mut cmd, (&self.pre_mix, 0), bsz, hc);
-        kernels
-            .glue
-            .fill_dense_kv_idxs(&mut cmd, (&self.idxs, 0), bsz, total_kv, total_kv, false);
+        cmd.memory_barrier();
 
         let anchor_slot = last_pos % win;
         for (m, layer) in self.layers.iter().enumerate() {
@@ -674,7 +684,7 @@ impl Dsv41MetalDSpark {
                 (&self.ffn_pre, &self.pre_mix)
             };
 
-            // Update anchor KV slot in MTP SWA ring.
+            // Wave A: anchor wkv || hc_attn proj || mhc_pre_rmsnorm(attn).
             kernels.dispatch_linear(
                 &mut cmd,
                 &layer.wkv,
@@ -682,36 +692,7 @@ impl Dsv41MetalDSpark {
                 (&self.commit_mkv_raw, 0),
                 1,
             )?;
-            kernels.dispatch_rmsnorm(
-                &mut cmd,
-                (&self.commit_mkv_raw, 0),
-                layer.kv_norm.as_binding(),
-                (&self.commit_mkv_normed, 0),
-                cfg.rms_norm_eps,
-                hd,
-                1,
-            );
-            kernels.dispatch_rope_partial(
-                &mut cmd,
-                (&self.commit_mkv_normed, 0),
-                (&rope.cos, 0),
-                (&rope.sin, 0),
-                (&self.pos_ids, 0),
-                1,
-                1,
-                hd,
-                rope_dim,
-                false,
-            );
-            kernels.fused.copy_bytes_u32(
-                &mut cmd,
-                (&self.commit_mkv_normed, 0),
-                (&self.window_kv[m], anchor_slot as u64 * row_bytes),
-                row_bytes as usize,
-            );
-
-            // Attention sub-block.
-            kernels.run_hc_mixes(
+            kernels.encode_hc_proj(
                 &mut cmd,
                 &engine.ones_hc_dim,
                 &self.h,
@@ -719,14 +700,9 @@ impl Dsv41MetalDSpark {
                 &self.h_normed,
                 &self.mixes_bf16,
                 &self.mixes_f32,
-                &self.attn_pre,
-                &self.attn_post,
-                &self.attn_comb,
                 bsz,
                 hc,
                 d,
-                cfg.hc_sinkhorn_iters,
-                cfg.hc_eps,
                 cfg.rms_norm_eps,
             )?;
             kernels.dispatch_mhc_pre_rmsnorm(
@@ -741,6 +717,32 @@ impl Dsv41MetalDSpark {
                 d,
                 cfg.rms_norm_eps,
             );
+            cmd.memory_barrier();
+
+            // Wave B: anchor kv_norm || hc_attn sinkhorn || wq_a || draft wkv.
+            kernels.dispatch_rmsnorm(
+                &mut cmd,
+                (&self.commit_mkv_raw, 0),
+                layer.kv_norm.as_binding(),
+                (&self.commit_mkv_normed, 0),
+                cfg.rms_norm_eps,
+                hd,
+                1,
+            );
+            kernels.encode_hc_sinkhorn(
+                &mut cmd,
+                &layer.hc_attn,
+                &self.mixes_f32,
+                &self.attn_pre,
+                &self.attn_post,
+                &self.attn_comb,
+                bsz,
+                hc,
+                d,
+                cfg.hc_sinkhorn_iters,
+                cfg.hc_eps,
+                cfg.rms_norm_eps,
+            );
             kernels.dispatch_linear(
                 &mut cmd,
                 &layer.wq_a,
@@ -748,6 +750,28 @@ impl Dsv41MetalDSpark {
                 (&self.qr_raw, 0),
                 bsz,
             )?;
+            kernels.dispatch_linear(
+                &mut cmd,
+                &layer.wkv,
+                (&self.x_in, 0),
+                (&self.draft_kv_raw, 0),
+                bsz,
+            )?;
+            cmd.memory_barrier();
+
+            // Wave C: anchor rope || q_norm || draft kv_norm.
+            kernels.dispatch_rope_partial(
+                &mut cmd,
+                (&self.commit_mkv_normed, 0),
+                (&rope.cos, 0),
+                (&rope.sin, 0),
+                (&self.pos_ids, 0),
+                1,
+                1,
+                hd,
+                rope_dim,
+                false,
+            );
             kernels.dispatch_rmsnorm(
                 &mut cmd,
                 (&self.qr_raw, 0),
@@ -757,26 +781,6 @@ impl Dsv41MetalDSpark {
                 qr_dim,
                 bsz,
             );
-            kernels.dispatch_linear(&mut cmd, &layer.wq_b, (&self.qr, 0), (&self.q, 0), bsz)?;
-            kernels.dispatch_rope_partial(
-                &mut cmd,
-                (&self.q, 0),
-                (&rope.cos, 0),
-                (&rope.sin, 0),
-                (&self.pos_ids, draft_pos_off),
-                bsz,
-                nh,
-                hd,
-                rope_dim,
-                false,
-            );
-            kernels.dispatch_linear(
-                &mut cmd,
-                &layer.wkv,
-                (&self.x_in, 0),
-                (&self.draft_kv_raw, 0),
-                bsz,
-            )?;
             kernels.dispatch_rmsnorm(
                 &mut cmd,
                 (&self.draft_kv_raw, 0),
@@ -786,6 +790,16 @@ impl Dsv41MetalDSpark {
                 hd,
                 bsz,
             );
+            cmd.memory_barrier();
+
+            // Wave D: anchor copy -> window_kv[m] || wq_b || draft rope.
+            kernels.fused.copy_bytes_u32(
+                &mut cmd,
+                (&self.commit_mkv_normed, 0),
+                (&self.window_kv[m], anchor_slot as u64 * row_bytes),
+                row_bytes as usize,
+            );
+            kernels.dispatch_linear(&mut cmd, &layer.wq_b, (&self.qr, 0), (&self.q, 0), bsz)?;
             kernels.dispatch_rope_partial(
                 &mut cmd,
                 (&self.draft_kv, 0),
@@ -794,6 +808,21 @@ impl Dsv41MetalDSpark {
                 (&self.pos_ids, draft_pos_off),
                 bsz,
                 1,
+                hd,
+                rope_dim,
+                false,
+            );
+            cmd.memory_barrier();
+
+            // Wave E: rope(q) || stage window_kv[m] + draft_kv -> kv_cat.
+            kernels.dispatch_rope_partial(
+                &mut cmd,
+                (&self.q, 0),
+                (&rope.cos, 0),
+                (&rope.sin, 0),
+                (&self.pos_ids, draft_pos_off),
+                bsz,
+                nh,
                 hd,
                 rope_dim,
                 false,
@@ -810,6 +839,8 @@ impl Dsv41MetalDSpark {
                 (&self.kv_cat, valid_ring as u64 * row_bytes),
                 bsz * row_bytes as usize,
             );
+            cmd.memory_barrier();
+
             kernels.dispatch_sparse_kv_attn_sink(
                 &mut cmd,
                 (&self.q, 0),
@@ -824,6 +855,7 @@ impl Dsv41MetalDSpark {
                 total_kv,
                 scale,
             );
+            cmd.memory_barrier();
             kernels.dispatch_rope_partial(
                 &mut cmd,
                 (&self.attn_o, 0),
@@ -836,6 +868,7 @@ impl Dsv41MetalDSpark {
                 rope_dim,
                 true,
             );
+            cmd.memory_barrier();
             kernels.run_grouped_wo(
                 &mut cmd,
                 &layer.wo_a,
@@ -850,7 +883,9 @@ impl Dsv41MetalDSpark {
                 hd,
                 cfg.o_groups,
                 cfg.o_lora_rank,
+                None,
             )?;
+            cmd.memory_barrier();
             kernels.dispatch_mhc_post(
                 &mut cmd,
                 (&self.h, 0),
@@ -862,9 +897,11 @@ impl Dsv41MetalDSpark {
                 hc,
                 d,
             );
+            cmd.memory_barrier();
 
-            // FFN/MoE sub-block (`h_alt -> h`).
-            kernels.run_hc_mixes(
+            // FFN/MoE sub-block (`h_alt -> h`): overlap hc_ffn proj || mhc_pre_rmsnorm(ffn),
+            // then hc_ffn sinkhorn || MoE Wave 1!
+            kernels.encode_hc_proj(
                 &mut cmd,
                 &engine.ones_hc_dim,
                 &self.h_alt,
@@ -872,14 +909,9 @@ impl Dsv41MetalDSpark {
                 &self.h_normed,
                 &self.mixes_bf16,
                 &self.mixes_f32,
-                next_pm,
-                &self.ffn_post,
-                &self.ffn_comb,
                 bsz,
                 hc,
                 d,
-                cfg.hc_sinkhorn_iters,
-                cfg.hc_eps,
                 cfg.rms_norm_eps,
             )?;
             kernels.dispatch_mhc_pre_rmsnorm(
@@ -892,6 +924,21 @@ impl Dsv41MetalDSpark {
                 bsz,
                 hc,
                 d,
+                cfg.rms_norm_eps,
+            );
+            cmd.memory_barrier();
+            kernels.encode_hc_sinkhorn(
+                &mut cmd,
+                &layer.hc_ffn,
+                &self.mixes_f32,
+                next_pm,
+                &self.ffn_post,
+                &self.ffn_comb,
+                bsz,
+                hc,
+                d,
+                cfg.hc_sinkhorn_iters,
+                cfg.hc_eps,
                 cfg.rms_norm_eps,
             );
             let (_, topk_exp) = cfg.moe_counts_for_layer(cfg.num_hidden_layers + m);
@@ -920,7 +967,9 @@ impl Dsv41MetalDSpark {
                 cfg.norm_topk_prob,
                 cfg.routed_scaling_factor,
                 cfg.swiglu_limit,
+                None,
             )?;
+            cmd.memory_barrier();
             kernels.dispatch_mhc_post(
                 &mut cmd,
                 (&self.h_alt, 0),
@@ -932,6 +981,7 @@ impl Dsv41MetalDSpark {
                 hc,
                 d,
             );
+            cmd.memory_barrier();
         }
 
         // Final collapse -> `x_slots` (unnormed, needed by confidence head!) + `x_normed` -> base LM head.
@@ -949,6 +999,7 @@ impl Dsv41MetalDSpark {
             hc,
             d,
         );
+        cmd.memory_barrier();
         kernels.dispatch_rmsnorm(
             &mut cmd,
             (&self.x_slots, 0),
@@ -958,6 +1009,7 @@ impl Dsv41MetalDSpark {
             d,
             bsz,
         );
+        cmd.memory_barrier();
         kernels.dispatch_head_to_f32(
             &mut cmd,
             head,
@@ -966,6 +1018,7 @@ impl Dsv41MetalDSpark {
             (&self.base_logits_f32, 0),
             bsz,
         )?;
+        cmd.memory_barrier();
 
         if is_greedy {
             for s in 0..bsz {
@@ -983,7 +1036,19 @@ impl Dsv41MetalDSpark {
                     1,
                     mrank,
                 );
+                cmd.memory_barrier();
+                kernels.glue.dspark_confidence_dot(
+                    &mut cmd,
+                    (&self.x_slots, x_slot_off),
+                    (&self.markov_emb, 0),
+                    self.conf_proj.as_binding(),
+                    (&self.conf, 0),
+                    d,
+                    mrank,
+                    s,
+                );
                 self.encode_markov_bias_add(kernels, &mut cmd, base_slot_off, vocab)?;
+                cmd.memory_barrier();
                 kernels.dispatch_argmax_f32(
                     &mut cmd,
                     (&self.slot_logits_f32, 0),
@@ -1000,16 +1065,7 @@ impl Dsv41MetalDSpark {
                     vocab,
                     s,
                 );
-                kernels.glue.dspark_confidence_dot(
-                    &mut cmd,
-                    (&self.x_slots, x_slot_off),
-                    (&self.markov_emb, 0),
-                    self.conf_proj.as_binding(),
-                    (&self.conf, 0),
-                    d,
-                    mrank,
-                    s,
-                );
+                cmd.memory_barrier();
             }
             cmd.commit_and_wait()?;
             drop(rope);

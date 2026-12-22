@@ -737,6 +737,17 @@ pub enum Dsv41PackRecipe {
     /// `w2 = T16K7` (`3.5625 bpw`).
     #[serde(rename = "t16-225gib-asym")]
     T16225GibAsym,
+    /// Mac-128G zero-paging `T16` knapsack schedule (`91.49 GiB` routed + `6.82 GiB` FP8 dense +
+    /// `3.11 GiB` `T16-K3` `DSpark` = `101.6 GiB` GPU total, staying `~6 GiB` below macOS's
+    /// default `107.52 GiB` Metal working-set limit with zero `sysctl`; all 40 layers keep
+    /// `w2 = T16K3`, early layers `0..3` and `39` stay `(K3, K3)`).
+    #[serde(rename = "t16-102g-mac")]
+    T16Knapsack102GMac,
+    /// Single-96GB-GPU (`RTX PRO 6000 Blackwell`) pure-VRAM `T16` knapsack schedule (`81.8 GiB`
+    /// routed + `6.82 GiB` FP8 dense + `3.11 GiB` `T16-K3` `DSpark` = `91.9 GiB` VRAM total,
+    /// leaving `~4.1 GiB` free VRAM for NVFP4 KV cache and CUDA graphs with zero CPU misses).
+    #[serde(rename = "t16-92g-pro")]
+    T16Knapsack92GPro,
     /// Globally optimal 40-layer `T16` knapsack schedule targeting `124.1 GiB` total (`1.706 bpw`
     /// avg MoE + untouched FP8 dense; fits comfortably on a single 128 GiB DGX Spark / M5 Max).
     #[serde(rename = "t16-124g-knapsack")]
@@ -753,6 +764,106 @@ pub enum Dsv41PackRecipe {
     #[serde(rename = "nvfp4")]
     Nvfp4,
 }
+
+const T16_KNAPSACK_102G_MAC_SCHEDULE: [(MoeMatrixFormat, MoeMatrixFormat); 40] = {
+    use MoeMatrixFormat::{T16K2 as K2, T16K3 as K3};
+    [
+        // L00..L09
+        (K3, K3),
+        (K3, K3),
+        (K3, K3),
+        (K3, K3),
+        (K2, K3),
+        (K3, K3),
+        (K3, K3),
+        (K3, K3),
+        (K3, K3),
+        (K3, K3),
+        // L10..L19
+        (K3, K3),
+        (K3, K3),
+        (K3, K3),
+        (K3, K3),
+        (K3, K3),
+        (K2, K3),
+        (K3, K3),
+        (K3, K3),
+        (K3, K3),
+        (K2, K3),
+        // L20..L29
+        (K2, K3),
+        (K2, K3),
+        (K3, K3),
+        (K2, K3),
+        (K3, K3),
+        (K3, K3),
+        (K3, K3),
+        (K3, K3),
+        (K2, K3),
+        (K2, K3),
+        // L30..L39
+        (K2, K3),
+        (K2, K3),
+        (K2, K3),
+        (K2, K3),
+        (K2, K3),
+        (K3, K3),
+        (K3, K3),
+        (K2, K3),
+        (K3, K3),
+        (K3, K3),
+    ]
+};
+
+const T16_KNAPSACK_92G_PRO_SCHEDULE: [(MoeMatrixFormat, MoeMatrixFormat); 40] = {
+    use MoeMatrixFormat::{T16K2 as K2, T16K3 as K3};
+    [
+        // L00..L09
+        (K2, K2),
+        (K2, K2),
+        (K2, K2),
+        (K2, K3),
+        (K2, K3),
+        (K3, K3),
+        (K3, K3),
+        (K3, K3),
+        (K3, K3),
+        (K3, K3),
+        // L10..L19
+        (K2, K3),
+        (K3, K3),
+        (K2, K3),
+        (K2, K3),
+        (K3, K3),
+        (K2, K2),
+        (K3, K3),
+        (K3, K3),
+        (K3, K3),
+        (K2, K2),
+        // L20..L29
+        (K2, K2),
+        (K2, K3),
+        (K2, K3),
+        (K2, K3),
+        (K3, K3),
+        (K3, K3),
+        (K2, K3),
+        (K2, K3),
+        (K2, K3),
+        (K2, K2),
+        // L30..L39
+        (K2, K2),
+        (K2, K2),
+        (K2, K2),
+        (K2, K3),
+        (K2, K2),
+        (K2, K3),
+        (K3, K3),
+        (K2, K2),
+        (K2, K3),
+        (K3, K3),
+    ]
+};
 
 const T16_KNAPSACK_124G_SCHEDULE: [(MoeMatrixFormat, MoeMatrixFormat); 40] = {
     use MoeMatrixFormat::{T16K3 as K3, T16K4 as K4, T16K5 as K5};
@@ -934,6 +1045,8 @@ impl Dsv41PackRecipe {
             "t16-3.56bpw" | "t16-k7" | "t16_k7" | "t16k7" => Ok(Self::T16356Bpw),
             "t16-4.06bpw" | "t16-k8" | "t16_k8" | "t16k8" => Ok(Self::T16406Bpw),
             "t16-225gib-asym" => Ok(Self::T16225GibAsym),
+            "t16-102g-mac" | "t16-102g" => Ok(Self::T16Knapsack102GMac),
+            "t16-92g-pro" | "t16-92g" => Ok(Self::T16Knapsack92GPro),
             "t16-124g-knapsack" | "t16-124g" => Ok(Self::T16Knapsack124G),
             "t16-137g-knapsack" | "t16-137g" => Ok(Self::T16Knapsack137G),
             "t16-167g-knapsack" | "t16-167g" => Ok(Self::T16Knapsack167G),
@@ -946,7 +1059,7 @@ impl Dsv41PackRecipe {
                  qtip-3.56bpw, qtip-3.06bpw, qtip-2.56bpw, qtip-2.06bpw, qtip-1.56bpw, \
                  qtip-225gib-asym, qtip-168gib-asym, qtip-138gib-asym, qtip-120gib-asym, \
                  t16-k2, t16-k3, t16-k4, t16-k5, t16-k6, t16-k7, t16-k8, \
-                 t16-225gib-asym, t16-124g-knapsack, t16-137g-knapsack, t16-167g-knapsack, nvfp4"
+                 t16-225gib-asym, t16-92g-pro, t16-102g-mac, t16-124g-knapsack, t16-137g-knapsack, t16-167g-knapsack, nvfp4"
             ),
         }
     }
@@ -981,6 +1094,8 @@ impl Dsv41PackRecipe {
             Self::T16356Bpw => "t16-3.56bpw",
             Self::T16406Bpw => "t16-4.06bpw",
             Self::T16225GibAsym => "t16-225gib-asym",
+            Self::T16Knapsack102GMac => "t16-102g-mac",
+            Self::T16Knapsack92GPro => "t16-92g-pro",
             Self::T16Knapsack124G => "t16-124g-knapsack",
             Self::T16Knapsack137G => "t16-137g-knapsack",
             Self::T16Knapsack167G => "t16-167g-knapsack",
@@ -1031,6 +1146,8 @@ impl Dsv41PackRecipe {
             | Self::T16356Bpw
             | Self::T16406Bpw
             | Self::T16225GibAsym
+            | Self::T16Knapsack102GMac
+            | Self::T16Knapsack92GPro
             | Self::T16Knapsack124G
             | Self::T16Knapsack137G
             | Self::T16Knapsack167G => 8,
@@ -1195,6 +1312,16 @@ impl Dsv41PackRecipe {
                 MoeMatrixFormat::T16K6,
                 MoeMatrixFormat::T16K7,
             ),
+            Self::T16Knapsack102GMac => {
+                let idx = if layer_id < 40 { layer_id } else { 39 };
+                let (w13, w2) = T16_KNAPSACK_102G_MAC_SCHEDULE[idx];
+                (w13, w13, w2)
+            }
+            Self::T16Knapsack92GPro => {
+                let idx = if layer_id < 40 { layer_id } else { 39 };
+                let (w13, w2) = T16_KNAPSACK_92G_PRO_SCHEDULE[idx];
+                (w13, w13, w2)
+            }
             Self::T16Knapsack124G => {
                 let idx = if layer_id < 40 { layer_id } else { 39 };
                 let (w13, w2) = T16_KNAPSACK_124G_SCHEDULE[idx];

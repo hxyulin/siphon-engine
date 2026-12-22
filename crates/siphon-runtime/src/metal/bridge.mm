@@ -404,8 +404,9 @@ void siphon_metal_cmd_copy_buffer(
     }
 }
 
-int32_t siphon_metal_cmd_commit_and_wait(
+int32_t siphon_metal_cmd_commit_and_wait_timed(
     SiphonMetalCmd* cmd,
+    double* out_gpu_secs,
     char* err_buf,
     size_t err_cap
 ) {
@@ -422,10 +423,22 @@ int32_t siphon_metal_cmd_commit_and_wait(
             NSError* err = [cmd->cmd_buf error];
             write_err(err_buf, err_cap, err ? [err localizedDescription] : @"MTLCommandBuffer execution failed");
             rc = -1;
+        } else if (out_gpu_secs) {
+            double start = [cmd->cmd_buf GPUStartTime];
+            double end = [cmd->cmd_buf GPUEndTime];
+            *out_gpu_secs = (end > start) ? (end - start) : 0.0;
         }
         delete cmd;
         return rc;
     }
+}
+
+int32_t siphon_metal_cmd_commit_and_wait(
+    SiphonMetalCmd* cmd,
+    char* err_buf,
+    size_t err_cap
+) {
+    return siphon_metal_cmd_commit_and_wait_timed(cmd, nullptr, err_buf, err_cap);
 }
 
 }  // extern "C"

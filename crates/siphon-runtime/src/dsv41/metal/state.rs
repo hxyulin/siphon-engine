@@ -323,7 +323,7 @@ impl MetalScratchArena {
             h_normed: dev.alloc_buffer(cap_seq * hc * d * size_of::<u16>())?,
             pre_mix: dev.alloc_buffer(cap_seq * hc * size_of::<f32>())?,
             mixes_bf16: dev.alloc_buffer(cap_seq * mix_hc * size_of::<u16>())?,
-            mixes_f32: dev.alloc_buffer(cap_seq * (mix_hc + 1) * size_of::<f32>())?,
+            mixes_f32: dev.alloc_buffer(cap_seq * (mix_hc + 1) * 4 * size_of::<f32>())?,
             attn_pre: dev.alloc_buffer(cap_seq * hc * size_of::<f32>())?,
             attn_post: dev.alloc_buffer(cap_seq * hc * size_of::<f32>())?,
             attn_comb: dev.alloc_buffer(cap_seq * hc * hc * size_of::<f32>())?,

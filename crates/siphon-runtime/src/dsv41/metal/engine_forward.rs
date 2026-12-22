@@ -7,6 +7,7 @@ use anyhow::{Result, ensure};
 use half::bf16;
 
 use super::engine::{Dsv41MetalEngine, FastMetalStageResult, MetalForwardMode};
+use super::profile::{MetalPhaseProfiler, MetalProfileMode};
 use super::state::{Dsv41MetalState, MetalCacheSnapshot};
 use super::weights::MetalLinearWeight;
 use super::{
@@ -262,6 +263,8 @@ impl Dsv41MetalEngine {
         // RAW hazards (set `SIPHON_METAL_SERIAL=1` to force serial encoding).
         // -------------------------------------------------------------------
         let use_serial = std::env::var_os("SIPHON_METAL_SERIAL").is_some();
+        let prof_mode = MetalProfileMode::from_env();
+        let mut prof = MetalPhaseProfiler::new(prof_mode, use_serial);
         let begin_encoder = || -> Result<crate::metal::device::MetalCmdEncoder> {
             if use_serial {
                 dev.begin_cmd()
@@ -290,6 +293,7 @@ impl Dsv41MetalEngine {
         kernels
             .glue
             .fill_pos_ids_u32(&mut cmd, (&state.scratch.pos_ids, 0), start_pos, seq_len);
+        prof.mark(dev, &mut cmd, "0_embed_init")?;
         cmd.memory_barrier();
 
         let mut active_kv_source_local: Option<usize> = None;
@@ -352,6 +356,7 @@ impl Dsv41MetalEngine {
                     (&state.scratch.h, 0),
                     seq_len * hc * d * size_of::<u16>(),
                 );
+                prof.mark(dev, &mut cmd, "0b_engram")?;
                 cmd.memory_barrier();
             }
 
@@ -413,6 +418,7 @@ impl Dsv41MetalEngine {
                 d,
                 cfg.rms_norm_eps,
             )?;
+            prof.mark(dev, &mut cmd, "1a1_mhc_attn_proj_rms")?;
             let cur_pre_mix = if li == 0 {
                 &state.scratch.pre_mix
             } else {
@@ -430,6 +436,7 @@ impl Dsv41MetalEngine {
                 d,
                 cfg.rms_norm_eps,
             );
+            prof.mark(dev, &mut cmd, "1a2_mhc_pre_rmsnorm")?;
             cmd.memory_barrier();
 
             // Wave 2B: mhc_attn sinkhorn || wq_a || wkv || compressor wkv/wgate!
@@ -442,8 +449,10 @@ impl Dsv41MetalEngine {
                 &state.scratch.attn_comb,
                 seq_len,
                 hc,
+                d,
                 cfg.hc_sinkhorn_iters,
                 cfg.hc_eps,
+                cfg.rms_norm_eps,
             );
             kernels.dispatch_linear(
                 &mut cmd,
@@ -452,6 +461,7 @@ impl Dsv41MetalEngine {
                 (&state.scratch.qr_raw, 0),
                 seq_len,
             )?;
+            prof.mark(dev, &mut cmd, "1b_sinkhorn_and_wq_a")?;
             kernels.dispatch_linear(
                 &mut cmd,
                 &lw.attn.wkv,
@@ -486,6 +496,7 @@ impl Dsv41MetalEngine {
                     )?;
                 }
             }
+            prof.mark(dev, &mut cmd, "1c_wkv_and_comp_proj")?;
             cmd.memory_barrier();
 
             // Wave 2C: q_norm || kv_norm || compressor norm/pool (all tiny 1-5 TG ops in parallel!).
@@ -567,6 +578,7 @@ impl Dsv41MetalEngine {
                     n_new_latents = (start_pos + seq_len) / ratio - start_pos / ratio;
                 }
             }
+            prof.mark(dev, &mut cmd, "1d_qkv_comp_norm")?;
             cmd.memory_barrier();
 
             // Wave 2D: wq_b || RoPE(wkv_normed) (hides wkv RoPE behind wq_b!).
@@ -577,6 +589,7 @@ impl Dsv41MetalEngine {
                 (&state.scratch.q, 0),
                 seq_len,
             )?;
+            prof.mark(dev, &mut cmd, "2a_wq_b")?;
             kernels.dispatch_rope_partial(
                 &mut cmd,
                 (&state.scratch.wkv_normed, 0),
@@ -589,6 +602,7 @@ impl Dsv41MetalEngine {
                 rope_dim,
                 false,
             );
+            prof.mark(dev, &mut cmd, "2b_rope_wkv")?;
             cmd.memory_barrier();
 
             // Wave 2E: RoPE(q) (runs concurrently with SWA quant/ring write below when safe!).
@@ -604,6 +618,7 @@ impl Dsv41MetalEngine {
                 rope_dim,
                 false,
             );
+            prof.mark(dev, &mut cmd, "2c_rope_q")?;
 
             let row_bytes = (hd * size_of::<u16>()) as u64;
             let use_swa_nvfp4 = kv_nvfp4 && ratio > 0;
@@ -683,6 +698,7 @@ impl Dsv41MetalEngine {
                         );
                         cmd.memory_barrier();
                         state.layers[kv_src_local].index_k_len = old_len + n_new_latents;
+                        prof.mark(dev, &mut cmd, "3a1_idx_wk_norm_rope")?;
                     }
 
                     let comp_len_max = state.layers[kv_src_local].index_k_len;
@@ -761,6 +777,7 @@ impl Dsv41MetalEngine {
                             );
                         }
                         cmd.memory_barrier();
+                        prof.mark(dev, &mut cmd, "3a2_idx_wqb_wproj_rope")?;
                         kernels.dispatch_indexer_score(
                             &mut cmd,
                             (&state.scratch.idx_q, 0),
@@ -772,6 +789,7 @@ impl Dsv41MetalEngine {
                             idx_hd,
                             comp_len_max,
                         );
+                        prof.mark(dev, &mut cmd, "3a3_idx_score")?;
                         cmd.memory_barrier();
                         if seq_len > 1 {
                             kernels.glue.indexer_causal_mask_f32(
@@ -904,6 +922,7 @@ impl Dsv41MetalEngine {
                                 cfg.index_topk,
                                 0,
                             );
+                            prof.mark(dev, &mut cmd, "3a4_idx_topk")?;
                         }
                     }
                 }
@@ -958,6 +977,7 @@ impl Dsv41MetalEngine {
                         );
                     }
                     state.layers[kv_src_local].compress_len = old_len + n_new_latents;
+                    prof.mark(dev, &mut cmd, "3a5_comp_kv_rope_quant")?;
                 }
             }
 
@@ -1273,8 +1293,9 @@ impl Dsv41MetalEngine {
                             seq_len,
                             hd,
                         );
+                        prof.mark(dev, &mut cmd, "3b_swa_update")?;
                         cmd.memory_barrier();
-                        kernels.fused.sparse_kv_attn_direct_nvfp4_hd512(
+                        kernels.fast.sparse_kv_attn_direct_nvfp4_hd512(
                             &mut cmd,
                             (&state.scratch.q, 0),
                             (&state.layers[li].window_kv_q, 0),
@@ -1295,6 +1316,7 @@ impl Dsv41MetalEngine {
                             true,
                             scale,
                         );
+                        prof.mark(dev, &mut cmd, "3c_sparse_attn")?;
                         cmd.memory_barrier();
                         deferred_wrapped_swa_commit = true;
                     } else if kv_nvfp4 {
@@ -1468,6 +1490,7 @@ impl Dsv41MetalEngine {
                         base_valid,
                         seq_len > 1,
                     );
+                    prof.mark(dev, &mut cmd, "3b_swa_update")?;
                     cmd.memory_barrier();
                     kernels.dispatch_sparse_kv_attn_sink(
                         &mut cmd,
@@ -1483,6 +1506,7 @@ impl Dsv41MetalEngine {
                         max_k,
                         scale,
                     );
+                    prof.mark(dev, &mut cmd, "3c_sparse_attn")?;
                     cmd.memory_barrier();
                 } else {
                     let kv_src_local = active_kv_source_local.expect("kv source active");
@@ -1493,8 +1517,9 @@ impl Dsv41MetalEngine {
                     let max_k = (win_valid_max + n_comp_slots).max(1);
 
                     if kv_nvfp4 && hd == 512 {
+                        prof.mark(dev, &mut cmd, "3b_swa_update")?;
                         cmd.memory_barrier();
-                        kernels.fused.sparse_kv_attn_direct_nvfp4_hd512(
+                        kernels.fast.sparse_kv_attn_direct_nvfp4_hd512(
                             &mut cmd,
                             (&state.scratch.q, 0),
                             (&state.layers[li].window_kv_q, 0),
@@ -1515,6 +1540,7 @@ impl Dsv41MetalEngine {
                             false,
                             scale,
                         );
+                        prof.mark(dev, &mut cmd, "3c_sparse_attn")?;
                         cmd.memory_barrier();
                     } else {
                         cmd.memory_barrier();
@@ -1660,6 +1686,7 @@ impl Dsv41MetalEngine {
                     capture.record_rollback_snapshot,
                 );
             }
+            prof.mark(dev, &mut cmd, "4a_inv_rope_and_swa_commit")?;
             cmd.memory_barrier();
             kernels.run_grouped_wo(
                 &mut cmd,
@@ -1675,6 +1702,7 @@ impl Dsv41MetalEngine {
                 hd,
                 cfg.o_groups,
                 cfg.o_lora_rank,
+                prof.is_per_phase().then_some((dev.as_ref(), &mut prof)),
             )?;
             cmd.memory_barrier();
             kernels.dispatch_mhc_post(
@@ -1688,6 +1716,7 @@ impl Dsv41MetalEngine {
                 hc,
                 d,
             );
+            prof.mark(dev, &mut cmd, "4d_mhc_post_attn")?;
             cmd.memory_barrier();
 
             // 7. FFN/MoE: overlap hc_ffn proj || mhc_pre_rmsnorm(ffn), then overlap hc_ffn sinkhorn || MoE Wave 1!
@@ -1716,6 +1745,7 @@ impl Dsv41MetalEngine {
                 d,
                 cfg.rms_norm_eps,
             );
+            prof.mark(dev, &mut cmd, "5a_mhc_ffn_proj_pre")?;
             cmd.memory_barrier();
             kernels.encode_hc_sinkhorn(
                 &mut cmd,
@@ -1726,8 +1756,10 @@ impl Dsv41MetalEngine {
                 &state.scratch.ffn_comb,
                 seq_len,
                 hc,
+                d,
                 cfg.hc_sinkhorn_iters,
                 cfg.hc_eps,
+                cfg.rms_norm_eps,
             );
             let (_, topk_exp) = cfg.moe_counts_for_layer(layer_id);
             kernels.run_moe(
@@ -1755,6 +1787,7 @@ impl Dsv41MetalEngine {
                 cfg.norm_topk_prob,
                 cfg.routed_scaling_factor,
                 cfg.swiglu_limit,
+                prof.is_per_phase().then_some((dev.as_ref(), &mut prof)),
             )?;
             cmd.memory_barrier();
             kernels.dispatch_mhc_post(
@@ -1768,6 +1801,7 @@ impl Dsv41MetalEngine {
                 hc,
                 d,
             );
+            prof.mark(dev, &mut cmd, "8_mhc_post_ffn")?;
             cmd.memory_barrier();
         }
 
@@ -1822,10 +1856,20 @@ impl Dsv41MetalEngine {
                     cfg.vocab_size,
                 );
             }
+            prof.mark(dev, &mut cmd, "9_final_norm_and_lm_head")?;
         }
 
         // Commit the entire forward pass ONCE!
-        cmd.commit_and_wait()?;
+        if prof.is_gpu_total() {
+            let gpu_ms = cmd.commit_and_wait_gpu_secs()? * 1.0e3;
+            eprintln!(
+                "  [SIPHON_METAL_PROFILE=gpu] pos={start_pos} T={seq_len} layers={n_local} gpu={gpu_ms:.3} ms ({:.4} ms/L)",
+                gpu_ms / (n_local.max(1) as f64)
+            );
+        } else {
+            cmd.commit_and_wait()?;
+        }
+        prof.report(start_pos, seq_len, n_local);
         drop(swa_rope_guard);
         drop(comp_rope_guard);
 

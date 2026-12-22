@@ -800,41 +800,17 @@ kernel void dsv41_grouped_bf16(
 }
 
 // ---------------------------------------------------------------------------
-// 7. Fused mHC RMSNorm+Projection & Scaled Sinkhorn (100% scalar regs!)
+// 7. Fused 4-Way K-Split mHC RMSNorm+Projection & Scaled Sinkhorn (100% scalar regs!)
+//    Launches (mix_hc + 1) * k_split TGs (100 TGs on 40 cores!) with a single barrier
+//    across all tokens in the tile, writing deterministic partial sums reduced in Sinkhorn.
 // ---------------------------------------------------------------------------
 struct MhcProjRmsParams {
     uint m;
     uint mix_hc;
     uint hc_dim;
+    uint k_split;
     float rms_norm_eps;
 };
-
-#define SS_REDUCE_WRITE(acc_v, t_off) \
-    { \
-        float _ws = simd_sum(acc_v); \
-        if (lane == 0u) s_red[sg] = _ws; \
-        threadgroup_barrier(mem_flags::mem_threadgroup); \
-        if (tid == 0u) { \
-            float _tot = s_red[0] + s_red[1] + s_red[2] + s_red[3] + \
-                         s_red[4] + s_red[5] + s_red[6] + s_red[7]; \
-            mixes_out[ulong(t_base + (t_off)) * out_stride + ulong(p.mix_hc)] = \
-                rsqrt(_tot / float(p.hc_dim) + p.rms_norm_eps); \
-        } \
-        threadgroup_barrier(mem_flags::mem_threadgroup); \
-    }
-
-#define DOT_REDUCE_WRITE(acc_v, t_off) \
-    { \
-        float _ws = simd_sum(acc_v); \
-        if (lane == 0u) s_red[sg] = _ws; \
-        threadgroup_barrier(mem_flags::mem_threadgroup); \
-        if (tid == 0u) { \
-            float _tot = s_red[0] + s_red[1] + s_red[2] + s_red[3] + \
-                         s_red[4] + s_red[5] + s_red[6] + s_red[7]; \
-            mixes_out[ulong(t_base + (t_off)) * out_stride + ulong(row)] = _tot; \
-        } \
-        threadgroup_barrier(mem_flags::mem_threadgroup); \
-    }
 
 #define SS4(acc, xv) \
     { \
@@ -848,28 +824,35 @@ kernel void dsv41_mhc_proj_rms_bf16(
     device const bfloat* fn_w [[buffer(1)]],
     device float* mixes_out [[buffer(2)]],
     constant MhcProjRmsParams& p [[buffer(3)]],
-    uint2 tgid [[threadgroup_position_in_grid]],
+    uint3 tgid [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
-    threadgroup float s_red[8];
+    threadgroup float s_red[8][8];
     uint row = tgid.x;
     uint t_base = tgid.y * 8u;
-    if (t_base >= p.m || row > p.mix_hc) return;
+    uint split = tgid.z;
+    if (t_base >= p.m || row > p.mix_hc || split >= p.k_split) return;
     uint n_tok = min(p.m - t_base, 8u);
     ulong k_u64 = ulong(p.hc_dim);
     ulong out_stride = ulong(p.mix_hc + 1u);
+    ulong ks64 = ulong(p.k_split);
     ulong x_base0 = ulong(t_base) * k_u64;
+
+    uint chunk_k = (((p.hc_dim + p.k_split - 1u) / p.k_split) + 3u) & ~3u;
+    uint c_start = min(split * chunk_k, p.hc_dim);
+    uint c_end = min(c_start + chunk_k, p.hc_dim);
+    uint c_len = c_end - c_start;
 
     float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
     float acc4 = 0.0f, acc5 = 0.0f, acc6 = 0.0f, acc7 = 0.0f;
 
     if (row == p.mix_hc) {
-        if ((p.hc_dim & 3u) == 0u) {
-            uint k4_end = p.hc_dim & ~1023u;
+        if ((c_start & 3u) == 0u && (c_len & 3u) == 0u) {
+            uint k4_end = c_start + (c_len & ~1023u);
             uint elem_off = tid << 2u;
-            for (uint c = 0u; c < k4_end; c += 1024u) {
+            for (uint c = c_start; c < k4_end; c += 1024u) {
                 ulong xo = x_base0 + ulong(c + elem_off);
                 bfloat4 x0 = *(device const bfloat4*)(&h[xo]); SS4(acc0, x0);
                 if (n_tok >= 2u) { bfloat4 xv = *(device const bfloat4*)(&h[xo + k_u64]); SS4(acc1, xv); }
@@ -880,7 +863,7 @@ kernel void dsv41_mhc_proj_rms_bf16(
                 if (n_tok >= 7u) { bfloat4 xv = *(device const bfloat4*)(&h[xo + k_u64 * 6ul]); SS4(acc6, xv); }
                 if (n_tok >= 8u) { bfloat4 xv = *(device const bfloat4*)(&h[xo + k_u64 * 7ul]); SS4(acc7, xv); }
             }
-            for (uint c = k4_end + tid; c < p.hc_dim; c += 256u) {
+            for (uint c = k4_end + tid; c < c_end; c += 256u) {
                 ulong xo = x_base0 + ulong(c);
                 float v0 = float(h[xo]); acc0 = fma(v0, v0, acc0);
                 if (n_tok >= 2u) { float v = float(h[xo + k_u64]); acc1 = fma(v, v, acc1); }
@@ -892,7 +875,7 @@ kernel void dsv41_mhc_proj_rms_bf16(
                 if (n_tok >= 8u) { float v = float(h[xo + k_u64 * 7ul]); acc7 = fma(v, v, acc7); }
             }
         } else {
-            for (uint c = tid; c < p.hc_dim; c += 256u) {
+            for (uint c = c_start + tid; c < c_end; c += 256u) {
                 ulong xo = x_base0 + ulong(c);
                 float v0 = float(h[xo]); acc0 = fma(v0, v0, acc0);
                 if (n_tok >= 2u) { float v = float(h[xo + k_u64]); acc1 = fma(v, v, acc1); }
@@ -904,34 +887,23 @@ kernel void dsv41_mhc_proj_rms_bf16(
                 if (n_tok >= 8u) { float v = float(h[xo + k_u64 * 7ul]); acc7 = fma(v, v, acc7); }
             }
         }
-        SS_REDUCE_WRITE(acc0, 0u);
-        if (n_tok >= 2u) SS_REDUCE_WRITE(acc1, 1u);
-        if (n_tok >= 3u) SS_REDUCE_WRITE(acc2, 2u);
-        if (n_tok >= 4u) SS_REDUCE_WRITE(acc3, 3u);
-        if (n_tok >= 5u) SS_REDUCE_WRITE(acc4, 4u);
-        if (n_tok >= 6u) SS_REDUCE_WRITE(acc5, 5u);
-        if (n_tok >= 7u) SS_REDUCE_WRITE(acc6, 6u);
-        if (n_tok >= 8u) SS_REDUCE_WRITE(acc7, 7u);
     } else {
         ulong w_base = ulong(row) * k_u64;
-        if ((p.hc_dim & 3u) == 0u) {
-            uint k4_end = p.hc_dim & ~1023u;
+        if ((c_start & 3u) == 0u && (c_len & 3u) == 0u) {
+            uint k4_end = c_start + (c_len & ~1023u);
             uint elem_off = tid << 2u;
             if (n_tok == 1u) {
-                for (uint c = 0u; c < k4_end; c += 1024u) {
+                for (uint c = c_start; c < k4_end; c += 1024u) {
                     ulong col = ulong(c + elem_off);
                     bfloat4 w4 = *(device const bfloat4*)(&fn_w[w_base + col]);
                     bfloat4 x0 = *(device const bfloat4*)(&h[x_base0 + col]);
                     FMA4(acc0, x0, float(w4.x), float(w4.y), float(w4.z), float(w4.w));
                 }
-                for (uint c = k4_end + tid; c < p.hc_dim; c += 256u) {
+                for (uint c = k4_end + tid; c < c_end; c += 256u) {
                     acc0 = fma(float(h[x_base0 + ulong(c)]), float(fn_w[w_base + ulong(c)]), acc0);
                 }
-                DOT_REDUCE_WRITE(acc0, 0u);
-                return;
-            }
-            if (n_tok == 5u) {
-                for (uint c = 0u; c < k4_end; c += 1024u) {
+            } else if (n_tok == 5u) {
+                for (uint c = c_start; c < k4_end; c += 1024u) {
                     ulong col = ulong(c + elem_off);
                     bfloat4 w4 = *(device const bfloat4*)(&fn_w[w_base + col]);
                     float w0 = float(w4.x), w1 = float(w4.y), w2 = float(w4.z), w3 = float(w4.w);
@@ -942,7 +914,7 @@ kernel void dsv41_mhc_proj_rms_bf16(
                     bfloat4 x3 = *(device const bfloat4*)(&h[xo + k_u64 * 3ul]); FMA4(acc3, x3, w0, w1, w2, w3);
                     bfloat4 x4 = *(device const bfloat4*)(&h[xo + k_u64 * 4ul]); FMA4(acc4, x4, w0, w1, w2, w3);
                 }
-                for (uint c = k4_end + tid; c < p.hc_dim; c += 256u) {
+                for (uint c = k4_end + tid; c < c_end; c += 256u) {
                     float wv = float(fn_w[w_base + ulong(c)]);
                     ulong xo = x_base0 + ulong(c);
                     acc0 = fma(float(h[xo]), wv, acc0);
@@ -951,41 +923,36 @@ kernel void dsv41_mhc_proj_rms_bf16(
                     acc3 = fma(float(h[xo + k_u64 * 3ul]), wv, acc3);
                     acc4 = fma(float(h[xo + k_u64 * 4ul]), wv, acc4);
                 }
-                DOT_REDUCE_WRITE(acc0, 0u);
-                DOT_REDUCE_WRITE(acc1, 1u);
-                DOT_REDUCE_WRITE(acc2, 2u);
-                DOT_REDUCE_WRITE(acc3, 3u);
-                DOT_REDUCE_WRITE(acc4, 4u);
-                return;
-            }
-            for (uint c = 0u; c < k4_end; c += 1024u) {
-                ulong col = ulong(c + elem_off);
-                bfloat4 w4 = *(device const bfloat4*)(&fn_w[w_base + col]);
-                float w0 = float(w4.x), w1 = float(w4.y), w2 = float(w4.z), w3 = float(w4.w);
-                ulong xo = x_base0 + col;
-                bfloat4 x0 = *(device const bfloat4*)(&h[xo]); FMA4(acc0, x0, w0, w1, w2, w3);
-                if (n_tok >= 2u) { bfloat4 xv = *(device const bfloat4*)(&h[xo + k_u64]); FMA4(acc1, xv, w0, w1, w2, w3); }
-                if (n_tok >= 3u) { bfloat4 xv = *(device const bfloat4*)(&h[xo + k_u64 * 2ul]); FMA4(acc2, xv, w0, w1, w2, w3); }
-                if (n_tok >= 4u) { bfloat4 xv = *(device const bfloat4*)(&h[xo + k_u64 * 3ul]); FMA4(acc3, xv, w0, w1, w2, w3); }
-                if (n_tok >= 5u) { bfloat4 xv = *(device const bfloat4*)(&h[xo + k_u64 * 4ul]); FMA4(acc4, xv, w0, w1, w2, w3); }
-                if (n_tok >= 6u) { bfloat4 xv = *(device const bfloat4*)(&h[xo + k_u64 * 5ul]); FMA4(acc5, xv, w0, w1, w2, w3); }
-                if (n_tok >= 7u) { bfloat4 xv = *(device const bfloat4*)(&h[xo + k_u64 * 6ul]); FMA4(acc6, xv, w0, w1, w2, w3); }
-                if (n_tok >= 8u) { bfloat4 xv = *(device const bfloat4*)(&h[xo + k_u64 * 7ul]); FMA4(acc7, xv, w0, w1, w2, w3); }
-            }
-            for (uint c = k4_end + tid; c < p.hc_dim; c += 256u) {
-                float wv = float(fn_w[w_base + ulong(c)]);
-                ulong xo = x_base0 + ulong(c);
-                acc0 = fma(float(h[xo]), wv, acc0);
-                if (n_tok >= 2u) acc1 = fma(float(h[xo + k_u64]), wv, acc1);
-                if (n_tok >= 3u) acc2 = fma(float(h[xo + k_u64 * 2ul]), wv, acc2);
-                if (n_tok >= 4u) acc3 = fma(float(h[xo + k_u64 * 3ul]), wv, acc3);
-                if (n_tok >= 5u) acc4 = fma(float(h[xo + k_u64 * 4ul]), wv, acc4);
-                if (n_tok >= 6u) acc5 = fma(float(h[xo + k_u64 * 5ul]), wv, acc5);
-                if (n_tok >= 7u) acc6 = fma(float(h[xo + k_u64 * 6ul]), wv, acc6);
-                if (n_tok >= 8u) acc7 = fma(float(h[xo + k_u64 * 7ul]), wv, acc7);
+            } else {
+                for (uint c = c_start; c < k4_end; c += 1024u) {
+                    ulong col = ulong(c + elem_off);
+                    bfloat4 w4 = *(device const bfloat4*)(&fn_w[w_base + col]);
+                    float w0 = float(w4.x), w1 = float(w4.y), w2 = float(w4.z), w3 = float(w4.w);
+                    ulong xo = x_base0 + col;
+                    bfloat4 x0 = *(device const bfloat4*)(&h[xo]); FMA4(acc0, x0, w0, w1, w2, w3);
+                    if (n_tok >= 2u) { bfloat4 xv = *(device const bfloat4*)(&h[xo + k_u64]); FMA4(acc1, xv, w0, w1, w2, w3); }
+                    if (n_tok >= 3u) { bfloat4 xv = *(device const bfloat4*)(&h[xo + k_u64 * 2ul]); FMA4(acc2, xv, w0, w1, w2, w3); }
+                    if (n_tok >= 4u) { bfloat4 xv = *(device const bfloat4*)(&h[xo + k_u64 * 3ul]); FMA4(acc3, xv, w0, w1, w2, w3); }
+                    if (n_tok >= 5u) { bfloat4 xv = *(device const bfloat4*)(&h[xo + k_u64 * 4ul]); FMA4(acc4, xv, w0, w1, w2, w3); }
+                    if (n_tok >= 6u) { bfloat4 xv = *(device const bfloat4*)(&h[xo + k_u64 * 5ul]); FMA4(acc5, xv, w0, w1, w2, w3); }
+                    if (n_tok >= 7u) { bfloat4 xv = *(device const bfloat4*)(&h[xo + k_u64 * 6ul]); FMA4(acc6, xv, w0, w1, w2, w3); }
+                    if (n_tok >= 8u) { bfloat4 xv = *(device const bfloat4*)(&h[xo + k_u64 * 7ul]); FMA4(acc7, xv, w0, w1, w2, w3); }
+                }
+                for (uint c = k4_end + tid; c < c_end; c += 256u) {
+                    float wv = float(fn_w[w_base + ulong(c)]);
+                    ulong xo = x_base0 + ulong(c);
+                    acc0 = fma(float(h[xo]), wv, acc0);
+                    if (n_tok >= 2u) acc1 = fma(float(h[xo + k_u64]), wv, acc1);
+                    if (n_tok >= 3u) acc2 = fma(float(h[xo + k_u64 * 2ul]), wv, acc2);
+                    if (n_tok >= 4u) acc3 = fma(float(h[xo + k_u64 * 3ul]), wv, acc3);
+                    if (n_tok >= 5u) acc4 = fma(float(h[xo + k_u64 * 4ul]), wv, acc4);
+                    if (n_tok >= 6u) acc5 = fma(float(h[xo + k_u64 * 5ul]), wv, acc5);
+                    if (n_tok >= 7u) acc6 = fma(float(h[xo + k_u64 * 6ul]), wv, acc6);
+                    if (n_tok >= 8u) acc7 = fma(float(h[xo + k_u64 * 7ul]), wv, acc7);
+                }
             }
         } else {
-            for (uint c = tid; c < p.hc_dim; c += 256u) {
+            for (uint c = c_start + tid; c < c_end; c += 256u) {
                 float wv = float(fn_w[w_base + ulong(c)]);
                 ulong xo = x_base0 + ulong(c);
                 acc0 = fma(float(h[xo]), wv, acc0);
@@ -998,22 +965,34 @@ kernel void dsv41_mhc_proj_rms_bf16(
                 if (n_tok >= 8u) acc7 = fma(float(h[xo + k_u64 * 7ul]), wv, acc7);
             }
         }
-        DOT_REDUCE_WRITE(acc0, 0u);
-        if (n_tok >= 2u) DOT_REDUCE_WRITE(acc1, 1u);
-        if (n_tok >= 3u) DOT_REDUCE_WRITE(acc2, 2u);
-        if (n_tok >= 4u) DOT_REDUCE_WRITE(acc3, 3u);
-        if (n_tok >= 5u) DOT_REDUCE_WRITE(acc4, 4u);
-        if (n_tok >= 6u) DOT_REDUCE_WRITE(acc5, 5u);
-        if (n_tok >= 7u) DOT_REDUCE_WRITE(acc6, 6u);
-        if (n_tok >= 8u) DOT_REDUCE_WRITE(acc7, 7u);
+    }
+
+    float s0 = simd_sum(acc0);
+    if (lane == 0u) s_red[0][sg] = s0;
+    if (n_tok >= 2u) { float s = simd_sum(acc1); if (lane == 0u) s_red[1][sg] = s; }
+    if (n_tok >= 3u) { float s = simd_sum(acc2); if (lane == 0u) s_red[2][sg] = s; }
+    if (n_tok >= 4u) { float s = simd_sum(acc3); if (lane == 0u) s_red[3][sg] = s; }
+    if (n_tok >= 5u) { float s = simd_sum(acc4); if (lane == 0u) s_red[4][sg] = s; }
+    if (n_tok >= 6u) { float s = simd_sum(acc5); if (lane == 0u) s_red[5][sg] = s; }
+    if (n_tok >= 7u) { float s = simd_sum(acc6); if (lane == 0u) s_red[6][sg] = s; }
+    if (n_tok >= 8u) { float s = simd_sum(acc7); if (lane == 0u) s_red[7][sg] = s; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid < n_tok) {
+        float tot = s_red[tid][0] + s_red[tid][1] + s_red[tid][2] + s_red[tid][3] +
+                    s_red[tid][4] + s_red[tid][5] + s_red[tid][6] + s_red[tid][7];
+        mixes_out[(ulong(t_base + tid) * out_stride + ulong(row)) * ks64 + ulong(split)] = tot;
     }
 }
 
 struct MhcSinkhornScaledParams {
     uint n_tokens;
     uint num_streams;
+    uint hc_dim;
+    uint k_split;
     uint sinkhorn_iters;
     float eps;
+    float rms_norm_eps;
 };
 
 kernel void dsv41_mhc_sinkhorn_scaled_f32(
@@ -1033,23 +1012,40 @@ kernel void dsv41_mhc_sinkhorn_scaled_f32(
     uint ss = p.num_streams * p.num_streams;
     uint two_s = p.num_streams << 1u;
     uint mix_hc = two_s + ss;
-    ulong mix_base = ulong(tok) * ulong(mix_hc + 1u);
-    float inv_rms = mixes_and_rms[mix_base + ulong(mix_hc)];
+    ulong ks64 = ulong(p.k_split);
+    ulong mix_base = ulong(tok) * ulong(mix_hc + 1u) * ks64;
+
+    float ss_tot = 0.0f;
+    ulong rms_off = mix_base + ulong(mix_hc) * ks64;
+    for (uint s = 0u; s < p.k_split; ++s) {
+        ss_tot += mixes_and_rms[rms_off + ulong(s)];
+    }
+    float inv_rms = rsqrt(ss_tot / float(p.hc_dim) + p.rms_norm_eps);
     float sc0 = scale[0ul] * inv_rms;
     float sc1 = scale[1ul] * inv_rms;
     float sc2 = scale[2ul] * inv_rms;
 
     if (tid < p.num_streams) {
         ulong p_idx = ulong(tok) * ulong(p.num_streams) + ulong(tid);
-        float pre_in = fma(mixes_and_rms[mix_base + ulong(tid)], sc0, base[ulong(tid)]);
+        float m0 = 0.0f;
+        ulong o0 = mix_base + ulong(tid) * ks64;
+        for (uint s = 0u; s < p.k_split; ++s) m0 += mixes_and_rms[o0 + ulong(s)];
+        float pre_in = fma(m0, sc0, base[ulong(tid)]);
         pre[p_idx] = fused_sigmoid_f32(pre_in) + p.eps;
+
         ulong s_tid = ulong(p.num_streams + tid);
-        float post_in = fma(mixes_and_rms[mix_base + s_tid], sc1, base[s_tid]);
+        float m1 = 0.0f;
+        ulong o1 = mix_base + s_tid * ks64;
+        for (uint s = 0u; s < p.k_split; ++s) m1 += mixes_and_rms[o1 + ulong(s)];
+        float post_in = fma(m1, sc1, base[s_tid]);
         post[p_idx] = 2.0f * fused_sigmoid_f32(post_in);
     }
     if (tid < ss) {
         ulong c_off = ulong(two_s + tid);
-        s_mat[tid] = fma(mixes_and_rms[mix_base + c_off], sc2, base[c_off]);
+        float mc = 0.0f;
+        ulong oc = mix_base + c_off * ks64;
+        for (uint s = 0u; s < p.k_split; ++s) mc += mixes_and_rms[oc + ulong(s)];
+        s_mat[tid] = fma(mc, sc2, base[c_off]);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -1660,19 +1656,6 @@ struct SwaWriteUndoParams {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct DirectAttnNvfp4Params {
-    n_tokens: u32,
-    n_heads: u32,
-    start_pos: u32,
-    win: u32,
-    n_comp_slots: u32,
-    comp_len: u32,
-    wrapped: u32,
-    softmax_scale: f32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
 struct StageAndGatherParams {
     n_swa: u32,
     n_comp: u32,
@@ -1717,6 +1700,7 @@ struct MhcProjRmsParams {
     m: u32,
     mix_hc: u32,
     hc_dim: u32,
+    k_split: u32,
     rms_norm_eps: f32,
 }
 
@@ -1725,8 +1709,11 @@ struct MhcProjRmsParams {
 struct MhcSinkhornScaledParams {
     n_tokens: u32,
     num_streams: u32,
+    hc_dim: u32,
+    k_split: u32,
     sinkhorn_iters: u32,
     eps: f32,
+    rms_norm_eps: f32,
 }
 
 #[repr(C)]
@@ -1763,7 +1750,6 @@ pub(super) struct Dsv41MetalFusedOps {
     swa_ring_write_undo_bf16: MetalPipeline,
     swa_quant_write_undo_nvfp4: MetalPipeline,
     swa_copy_write_undo_nvfp4: MetalPipeline,
-    sparse_kv_attn_direct_nvfp4_hd512: MetalPipeline,
     stage_swa_and_gather_nvfp4: MetalPipeline,
     stage_swa_and_gather_bf16: MetalPipeline,
     build_swa_wrapped_plus_topk_idxs_i32: MetalPipeline,
@@ -1787,7 +1773,6 @@ impl Dsv41MetalFusedOps {
             swa_ring_write_undo_bf16: p("dsv41_swa_ring_write_undo_bf16")?,
             swa_quant_write_undo_nvfp4: p("dsv41_swa_quant_write_undo_nvfp4")?,
             swa_copy_write_undo_nvfp4: p("dsv41_swa_copy_write_undo_nvfp4")?,
-            sparse_kv_attn_direct_nvfp4_hd512: p("dsv41_sparse_kv_attn_direct_nvfp4_hd512")?,
             stage_swa_and_gather_nvfp4: p("dsv41_stage_swa_and_gather_nvfp4")?,
             stage_swa_and_gather_bf16: p("dsv41_stage_swa_and_gather_bf16")?,
             build_swa_wrapped_plus_topk_idxs_i32: p("dsv41_build_swa_wrapped_plus_topk_idxs_i32")?,
@@ -1973,64 +1958,6 @@ impl Dsv41MetalFusedOps {
                 record_undo: u32::from(record_undo),
                 stage_row_offset: 0,
                 do_stage: 0,
-            }),
-        );
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "direct zero-barrier NVFP4 hd=512 attention"
-    )]
-    pub(super) fn sparse_kv_attn_direct_nvfp4_hd512(
-        &self,
-        cmd: &mut MetalCmdEncoder,
-        q: (&MetalBuffer, u64),
-        swa_q: (&MetalBuffer, u64),
-        swa_s: (&MetalBuffer, u64),
-        new_q: (&MetalBuffer, u64),
-        new_s: (&MetalBuffer, u64),
-        comp_q: (&MetalBuffer, u64),
-        comp_s: (&MetalBuffer, u64),
-        active_topk: (&MetalBuffer, u64),
-        attn_sink: (&MetalBuffer, u64),
-        out: (&MetalBuffer, u64),
-        n_tokens: usize,
-        n_heads: usize,
-        start_pos: usize,
-        win: usize,
-        n_comp_slots: usize,
-        comp_len: usize,
-        wrapped: bool,
-        softmax_scale: f32,
-    ) {
-        if n_tokens == 0 || n_heads == 0 {
-            return;
-        }
-        cmd.dispatch(
-            &self.sparse_kv_attn_direct_nvfp4_hd512,
-            (n_heads as u32, n_tokens as u32, 1),
-            (128, 1, 1),
-            &[
-                q,
-                swa_q,
-                swa_s,
-                new_q,
-                new_s,
-                comp_q,
-                comp_s,
-                active_topk,
-                attn_sink,
-                out,
-            ],
-            Some(&DirectAttnNvfp4Params {
-                n_tokens: n_tokens as u32,
-                n_heads: n_heads as u32,
-                start_pos: start_pos as u32,
-                win: win as u32,
-                n_comp_slots: n_comp_slots as u32,
-                comp_len: comp_len as u32,
-                wrapped: u32::from(wrapped),
-                softmax_scale,
             }),
         );
     }
@@ -2237,15 +2164,17 @@ impl Dsv41MetalFusedOps {
         if m == 0 {
             return;
         }
+        let k_split: u32 = if hc_dim >= 4096 { 4 } else { 1 };
         cmd.dispatch(
             &self.mhc_proj_rms_bf16,
-            ((mix_hc + 1) as u32, (m as u32).div_ceil(8), 1),
+            ((mix_hc + 1) as u32, (m as u32).div_ceil(8), k_split),
             (256, 1, 1),
             &[h, fn_w, mixes_and_rms_out],
             Some(&MhcProjRmsParams {
                 m: m as u32,
                 mix_hc: mix_hc as u32,
                 hc_dim: hc_dim as u32,
+                k_split,
                 rms_norm_eps,
             }),
         );
@@ -2266,12 +2195,15 @@ impl Dsv41MetalFusedOps {
         comb: (&MetalBuffer, u64),
         n_tokens: usize,
         num_streams: usize,
+        hc_dim: usize,
         sinkhorn_iters: usize,
         eps: f32,
+        rms_norm_eps: f32,
     ) {
         if n_tokens == 0 {
             return;
         }
+        let k_split: u32 = if hc_dim >= 4096 { 4 } else { 1 };
         cmd.dispatch(
             &self.mhc_sinkhorn_scaled_f32,
             (n_tokens as u32, 1, 1),
@@ -2280,8 +2212,11 @@ impl Dsv41MetalFusedOps {
             Some(&MhcSinkhornScaledParams {
                 n_tokens: n_tokens as u32,
                 num_streams: num_streams as u32,
+                hc_dim: hc_dim as u32,
+                k_split,
                 sinkhorn_iters: sinkhorn_iters as u32,
                 eps,
+                rms_norm_eps,
             }),
         );
     }

@@ -18,9 +18,12 @@
 mod dspark;
 mod engine;
 mod engine_forward;
+mod fast_ops;
+mod fp8_fast;
 mod fused_ops;
 mod glue;
 mod kernels;
+mod profile;
 mod spec_session;
 mod state;
 #[cfg(test)]

@@ -126,6 +126,12 @@ unsafe extern "C" {
         err_buf: *mut c_char,
         err_cap: usize,
     ) -> i32;
+    fn siphon_metal_cmd_commit_and_wait_timed(
+        cmd: *mut SiphonMetalCmd,
+        out_gpu_secs: *mut f64,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> i32;
 }
 
 fn decode_err(buf: &[c_char]) -> String {
@@ -743,5 +749,30 @@ impl MetalCmdEncoder {
             bail!("Metal GPU command buffer failed: {}", decode_err(&err));
         }
         Ok(())
+    }
+
+    /// Ends encoding, submits the command buffer, waits for completion, and returns hardware
+    /// Metal GPU execution time (`GPUEndTime - GPUStartTime`) in seconds.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if GPU execution fails.
+    pub fn commit_and_wait_gpu_secs(mut self) -> Result<f64> {
+        let raw = self.raw.take().expect("command buffer already committed");
+        let mut err = [0 as c_char; 512];
+        let mut gpu_secs = 0.0f64;
+        // SAFETY: consumes `raw` exactly once and writes to valid `gpu_secs` pointer.
+        let rc = unsafe {
+            siphon_metal_cmd_commit_and_wait_timed(
+                raw.as_ptr(),
+                &raw mut gpu_secs,
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        if rc != 0 {
+            bail!("Metal GPU command buffer failed: {}", decode_err(&err));
+        }
+        Ok(gpu_secs)
     }
 }
