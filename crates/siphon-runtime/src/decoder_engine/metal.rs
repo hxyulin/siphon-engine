@@ -41,8 +41,8 @@ use crate::{
             Nvfp4LinearPipelines, PostNormAddRmsNormParams, QkNormKvNvfp4BatchedParams,
             QkNormKvNvfp4Params, QkNormRopeKvBf16BatchedParams, QkNormRopeKvBf16Params,
             dispatch_add_inplace, dispatch_bf16_gemm, dispatch_nvfp4_gate_up_swiglu,
-            dispatch_nvfp4_linear, dispatch_nvfp4_lm_head, dispatch_nvfp4_qkvg, dispatch_rmsnorm,
-            metal_dispatch, write_u32s,
+            dispatch_nvfp4_linear_ex, dispatch_nvfp4_lm_head, dispatch_nvfp4_qkvg,
+            dispatch_rmsnorm, metal_dispatch, write_u32s,
         },
         device::{MetalBuffer, MetalCmdEncoder, MetalDevice, MetalLibrary, MetalPipeline},
     },
@@ -476,22 +476,32 @@ impl MetalDecoderBackend {
         })
     }
 
-    fn dispatch_linear(
+    fn dispatch_linear_ex(
         cmd: &mut MetalCmdEncoder,
         pipes: &GenericMetalPipelines,
         input: &MetalBuffer,
         weight: &LinearWeight<MetalBuffer>,
         output: &MetalBuffer,
         rows: usize,
-    ) -> Result<()> {
+        add_inplace: bool,
+    ) -> Result<bool> {
         match weight {
             LinearWeight::Nvfp4(linear) => {
                 let nvfp4 = pipes
                     .nvfp4
                     .as_ref()
                     .context("NVFP4 canonical pipelines compiled for NVFP4 weights")?;
-                dispatch_nvfp4_linear(cmd, nvfp4, pipes.is_metal4, input, linear, output, rows);
-                Ok(())
+                dispatch_nvfp4_linear_ex(
+                    cmd,
+                    nvfp4,
+                    pipes.is_metal4,
+                    input,
+                    linear,
+                    output,
+                    rows,
+                    add_inplace,
+                );
+                Ok(add_inplace)
             }
             LinearWeight::Bf16 {
                 w: buf,
@@ -503,13 +513,25 @@ impl MetalDecoderBackend {
                     .as_ref()
                     .context("BF16 canonical GEMM pipeline compiled for BF16 weights")?;
                 dispatch_bf16_gemm(cmd, gemm, None, input, buf, output, rows, *out_dim, *in_dim);
-                Ok(())
+                Ok(false)
             }
             other => bail!(
                 "MetalDecoderBackend currently executes NVFP4 and BF16 linear weights, got {:?}",
                 other.format()
             ),
         }
+    }
+
+    fn dispatch_linear(
+        cmd: &mut MetalCmdEncoder,
+        pipes: &GenericMetalPipelines,
+        input: &MetalBuffer,
+        weight: &LinearWeight<MetalBuffer>,
+        output: &MetalBuffer,
+        rows: usize,
+    ) -> Result<()> {
+        let _ = Self::dispatch_linear_ex(cmd, pipes, input, weight, output, rows, false)?;
+        Ok(())
     }
 
     fn dispatch_splitk_reduce(
@@ -1550,77 +1572,92 @@ impl MetalDecoderBackend {
                         Some(c) => c,
                         None => active_cmd.insert(self.dev.begin_cmd()?),
                     };
-                    Self::dispatch_linear(
-                        cmd,
-                        &self.pipes,
-                        &self.attn_out,
-                        &aw.o_proj,
-                        &self.sub_out,
-                        n_toks,
-                    )?;
-                    let pre_ffn_spec = lspec.pre_ffn_norm.unwrap_or(self.spec.final_norm);
-                    if let (Some(_), Some(post_attn), Some(post_attn_w), Some(pre_ffn_w_buf)) = (
-                        lspec.ffn.as_ref(),
-                        lspec.post_mixer_norm,
-                        lw.post_attn_norm.as_ref(),
-                        lw.pre_ffn_norm.as_ref(),
-                    ) && is_plus_one_norm(post_attn.kind)
-                        && is_plus_one_norm(pre_ffn_spec.kind)
-                    {
-                        metal_dispatch(
+                    let fuse_o_add = lspec.post_mixer_norm.is_none()
+                        && matches!(aw.o_proj, LinearWeight::Nvfp4(_));
+                    if fuse_o_add {
+                        let _ = Self::dispatch_linear_ex(
                             cmd,
-                            &self.pipes.post_norm_add_rmsnorm,
-                            [n_toks as u32, 1, 1],
-                            [256, 1, 1],
-                            &[
-                                (&self.residual, 0),
-                                (&self.sub_out, 0),
-                                (post_attn_w, 0),
-                                (pre_ffn_w_buf, 0),
-                                (&self.normed, 0),
-                            ],
-                            &PostNormAddRmsNormParams {
-                                post_eps: post_attn.eps,
-                                next_eps: pre_ffn_spec.eps,
-                                dim: h as u32,
-                                rows: n_toks as u32,
-                                do_next: 1,
-                            },
-                        );
-                        pre_normed_ready = true;
-                    } else {
-                        if let (Some(post_attn), Some(post_attn_w)) =
-                            (lspec.post_mixer_norm, lw.post_attn_norm.as_ref())
-                        {
-                            dispatch_rmsnorm(
-                                cmd,
-                                &self.pipes.rmsnorm_bf16,
-                                &self.sub_out,
-                                0,
-                                post_attn_w,
-                                &self.normed,
-                                post_attn.eps,
-                                h,
-                                n_toks,
-                                norm_plus_one_flag(post_attn.kind),
-                            );
-                            dispatch_add_inplace(
-                                cmd,
-                                &self.pipes.add_inplace_bf16,
-                                &self.residual,
-                                &self.normed,
-                                n_elems_h,
-                            );
-                        } else {
-                            dispatch_add_inplace(
-                                cmd,
-                                &self.pipes.add_inplace_bf16,
-                                &self.residual,
-                                &self.sub_out,
-                                n_elems_h,
-                            );
-                        }
+                            &self.pipes,
+                            &self.attn_out,
+                            &aw.o_proj,
+                            &self.residual,
+                            n_toks,
+                            true,
+                        )?;
                         pre_normed_ready = false;
+                    } else {
+                        Self::dispatch_linear(
+                            cmd,
+                            &self.pipes,
+                            &self.attn_out,
+                            &aw.o_proj,
+                            &self.sub_out,
+                            n_toks,
+                        )?;
+                        let pre_ffn_spec = lspec.pre_ffn_norm.unwrap_or(self.spec.final_norm);
+                        if let (Some(_), Some(post_attn), Some(post_attn_w), Some(pre_ffn_w_buf)) = (
+                            lspec.ffn.as_ref(),
+                            lspec.post_mixer_norm,
+                            lw.post_attn_norm.as_ref(),
+                            lw.pre_ffn_norm.as_ref(),
+                        ) && is_plus_one_norm(post_attn.kind)
+                            && is_plus_one_norm(pre_ffn_spec.kind)
+                        {
+                            metal_dispatch(
+                                cmd,
+                                &self.pipes.post_norm_add_rmsnorm,
+                                [n_toks as u32, 1, 1],
+                                [256, 1, 1],
+                                &[
+                                    (&self.residual, 0),
+                                    (&self.sub_out, 0),
+                                    (post_attn_w, 0),
+                                    (pre_ffn_w_buf, 0),
+                                    (&self.normed, 0),
+                                ],
+                                &PostNormAddRmsNormParams {
+                                    post_eps: post_attn.eps,
+                                    next_eps: pre_ffn_spec.eps,
+                                    dim: h as u32,
+                                    rows: n_toks as u32,
+                                    do_next: 1,
+                                },
+                            );
+                            pre_normed_ready = true;
+                        } else {
+                            if let (Some(post_attn), Some(post_attn_w)) =
+                                (lspec.post_mixer_norm, lw.post_attn_norm.as_ref())
+                            {
+                                dispatch_rmsnorm(
+                                    cmd,
+                                    &self.pipes.rmsnorm_bf16,
+                                    &self.sub_out,
+                                    0,
+                                    post_attn_w,
+                                    &self.normed,
+                                    post_attn.eps,
+                                    h,
+                                    n_toks,
+                                    norm_plus_one_flag(post_attn.kind),
+                                );
+                                dispatch_add_inplace(
+                                    cmd,
+                                    &self.pipes.add_inplace_bf16,
+                                    &self.residual,
+                                    &self.normed,
+                                    n_elems_h,
+                                );
+                            } else {
+                                dispatch_add_inplace(
+                                    cmd,
+                                    &self.pipes.add_inplace_bf16,
+                                    &self.residual,
+                                    &self.sub_out,
+                                    n_elems_h,
+                                );
+                            }
+                            pre_normed_ready = false;
+                        }
                     }
                 }
                 (
@@ -1775,44 +1812,58 @@ impl MetalDecoderBackend {
                         );
                     }
 
-                    Self::dispatch_linear(
-                        cmd,
-                        &self.pipes,
-                        &self.mamba_norm_out,
-                        &mw.out_proj,
-                        &self.sub_out,
-                        n_toks,
-                    )?;
-                    if let (Some(post_m), Some(post_m_w)) =
-                        (lspec.post_mixer_norm, lw.post_attn_norm.as_ref())
-                    {
-                        dispatch_rmsnorm(
+                    let fuse_mamba_add = lspec.post_mixer_norm.is_none()
+                        && matches!(mw.out_proj, LinearWeight::Nvfp4(_));
+                    if fuse_mamba_add {
+                        let _ = Self::dispatch_linear_ex(
                             cmd,
-                            &self.pipes.rmsnorm_bf16,
-                            &self.sub_out,
-                            0,
-                            post_m_w,
-                            &self.normed,
-                            post_m.eps,
-                            h,
+                            &self.pipes,
+                            &self.mamba_norm_out,
+                            &mw.out_proj,
+                            &self.residual,
                             n_toks,
-                            norm_plus_one_flag(post_m.kind),
-                        );
-                        dispatch_add_inplace(
-                            cmd,
-                            &self.pipes.add_inplace_bf16,
-                            &self.residual,
-                            &self.normed,
-                            n_elems_h,
-                        );
+                            true,
+                        )?;
                     } else {
-                        dispatch_add_inplace(
+                        Self::dispatch_linear(
                             cmd,
-                            &self.pipes.add_inplace_bf16,
-                            &self.residual,
+                            &self.pipes,
+                            &self.mamba_norm_out,
+                            &mw.out_proj,
                             &self.sub_out,
-                            n_elems_h,
-                        );
+                            n_toks,
+                        )?;
+                        if let (Some(post_m), Some(post_m_w)) =
+                            (lspec.post_mixer_norm, lw.post_attn_norm.as_ref())
+                        {
+                            dispatch_rmsnorm(
+                                cmd,
+                                &self.pipes.rmsnorm_bf16,
+                                &self.sub_out,
+                                0,
+                                post_m_w,
+                                &self.normed,
+                                post_m.eps,
+                                h,
+                                n_toks,
+                                norm_plus_one_flag(post_m.kind),
+                            );
+                            dispatch_add_inplace(
+                                cmd,
+                                &self.pipes.add_inplace_bf16,
+                                &self.residual,
+                                &self.normed,
+                                n_elems_h,
+                            );
+                        } else {
+                            dispatch_add_inplace(
+                                cmd,
+                                &self.pipes.add_inplace_bf16,
+                                &self.residual,
+                                &self.sub_out,
+                                n_elems_h,
+                            );
+                        }
                     }
                     pre_normed_ready = false;
                 }
@@ -1848,6 +1899,7 @@ impl MetalDecoderBackend {
                     }
                 }
 
+                let mut ffn_added_inplace = false;
                 match (ffn_spec, ffn_w) {
                     (FfnSpec::DenseSwiGlu { intermediate_size }, GenericFfnWeights::Dense(dw)) => {
                         let cmd = match active_cmd.as_mut() {
@@ -1906,13 +1958,21 @@ impl MetalDecoderBackend {
                                 &ElemParams { n_elems: n_inter },
                             );
                         }
-                        Self::dispatch_linear(
+                        let fuse_down_add = lspec.post_ffn_norm.is_none()
+                            && matches!(dw.down, LinearWeight::Nvfp4(_));
+                        let down_dst = if fuse_down_add {
+                            &self.residual
+                        } else {
+                            &self.sub_out
+                        };
+                        ffn_added_inplace = Self::dispatch_linear_ex(
                             cmd,
                             &self.pipes,
                             &self.mlp_act,
                             &dw.down,
-                            &self.sub_out,
+                            down_dst,
                             n_toks,
+                            fuse_down_add,
                         )?;
                     }
                     (
@@ -1947,13 +2007,21 @@ impl MetalDecoderBackend {
                             &[(&self.mlp_up_buf, 0), (&self.mlp_act, 0)],
                             &ElemParams { n_elems: n_inter },
                         );
-                        Self::dispatch_linear(
+                        let fuse_down_add = lspec.post_ffn_norm.is_none()
+                            && matches!(dw.down, LinearWeight::Nvfp4(_));
+                        let down_dst = if fuse_down_add {
+                            &self.residual
+                        } else {
+                            &self.sub_out
+                        };
+                        ffn_added_inplace = Self::dispatch_linear_ex(
                             cmd,
                             &self.pipes,
                             &self.mlp_act,
                             &dw.down,
-                            &self.sub_out,
+                            down_dst,
                             n_toks,
+                            fuse_down_add,
                         )?;
                     }
                     (
@@ -2306,7 +2374,7 @@ impl MetalDecoderBackend {
                         );
                         pre_normed_ready = false;
                     }
-                } else {
+                } else if !ffn_added_inplace {
                     dispatch_add_inplace(
                         cmd,
                         &self.pipes.add_inplace_bf16,
@@ -2314,6 +2382,8 @@ impl MetalDecoderBackend {
                         &self.sub_out,
                         n_elems_h,
                     );
+                    pre_normed_ready = false;
+                } else {
                     pre_normed_ready = false;
                 }
             }
