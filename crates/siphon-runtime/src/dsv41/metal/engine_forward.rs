@@ -328,6 +328,9 @@ impl Dsv41MetalEngine {
         let batched_wrapped_ok = seq_len <= win || direct_nvfp4_ok;
         let ring_wrapped_small = seq_len > 1 && batched_wrapped_ok && (start_pos + seq_len) > win;
         let ring_wrapped_large = seq_len > win && !direct_nvfp4_ok;
+        let can_fuse_mhc_hc4 = hc == 4 && d.is_multiple_of(4);
+        let mut prev_fused_attn_pre = false;
+        let mut final_norm_fused = false;
 
         for li in 0..n_local {
             let lw = &self.layers[li];
@@ -429,57 +432,78 @@ impl Dsv41MetalEngine {
                 );
             }
 
-            // 2. Pre-Attention: overlap mHC mixes with mhc_pre + attn_norm, and Q || SWA-KV || Compressor!
-            // Wave 2A: mhc_attn proj || mhc_pre_rmsnorm(attn) (both read `h` only).
-            kernels.encode_hc_proj(
-                &mut cmd,
-                &self.ones_hc_dim,
-                &state.scratch.h,
-                &lw.hc_attn,
-                &state.scratch.h_normed,
-                &state.scratch.mixes_bf16,
-                &state.scratch.mixes_f32,
-                seq_len,
-                hc,
-                d,
-                cfg.rms_norm_eps,
-            )?;
-            prof.mark(dev, &mut cmd, "1a1_mhc_attn_proj_rms")?;
-            let cur_pre_mix = if li == 0 {
-                &state.scratch.pre_mix
+            // 2. Pre-Attention: when the previous layer fused `mhc_post_ffn + mhc_pre_rmsnorm(attn)`,
+            //    `x_in` is ALREADY ready! Overlap `hc_attn` proj directly with `wq_a || wkv || comp`,
+            //    removing Wave 2A's entire barrier and hiding `hc_attn` Sinkhorn in Wave 2C.
+            let mut deferred_attn_sinkhorn = false;
+            if prev_fused_attn_pre {
+                kernels.encode_hc_proj(
+                    &mut cmd,
+                    &self.ones_hc_dim,
+                    &state.scratch.h,
+                    &lw.hc_attn,
+                    &state.scratch.h_normed,
+                    &state.scratch.mixes_bf16,
+                    &state.scratch.mixes_f32,
+                    seq_len,
+                    hc,
+                    d,
+                    cfg.rms_norm_eps,
+                )?;
+                prof.mark(dev, &mut cmd, "1a1_mhc_attn_proj_rms")?;
+                deferred_attn_sinkhorn = true;
             } else {
-                &state.scratch.ffn_pre
-            };
-            kernels.dispatch_mhc_pre_rmsnorm(
-                &mut cmd,
-                (&state.scratch.h, 0),
-                (cur_pre_mix, 0),
-                lw.attn_norm.as_binding(),
-                (&state.scratch.pre_collapsed, 0),
-                (&state.scratch.x_in, 0),
-                seq_len,
-                hc,
-                d,
-                cfg.rms_norm_eps,
-            );
-            prof.mark(dev, &mut cmd, "1a2_mhc_pre_rmsnorm")?;
-            cmd.memory_barrier();
+                // Wave 2A: mhc_attn proj || mhc_pre_rmsnorm(attn) (both read `h` only).
+                kernels.encode_hc_proj(
+                    &mut cmd,
+                    &self.ones_hc_dim,
+                    &state.scratch.h,
+                    &lw.hc_attn,
+                    &state.scratch.h_normed,
+                    &state.scratch.mixes_bf16,
+                    &state.scratch.mixes_f32,
+                    seq_len,
+                    hc,
+                    d,
+                    cfg.rms_norm_eps,
+                )?;
+                prof.mark(dev, &mut cmd, "1a1_mhc_attn_proj_rms")?;
+                let cur_pre_mix = if li == 0 {
+                    &state.scratch.pre_mix
+                } else {
+                    &state.scratch.ffn_pre
+                };
+                kernels.dispatch_mhc_pre_rmsnorm(
+                    &mut cmd,
+                    (&state.scratch.h, 0),
+                    (cur_pre_mix, 0),
+                    lw.attn_norm.as_binding(),
+                    (&state.scratch.pre_collapsed, 0),
+                    (&state.scratch.x_in, 0),
+                    seq_len,
+                    hc,
+                    d,
+                    cfg.rms_norm_eps,
+                );
+                prof.mark(dev, &mut cmd, "1a2_mhc_pre_rmsnorm")?;
+                cmd.memory_barrier();
 
-            // Wave 2B: mhc_attn sinkhorn || wq_a || wkv || compressor wkv/wgate!
-            kernels.encode_hc_sinkhorn(
-                &mut cmd,
-                &lw.hc_attn,
-                &state.scratch.mixes_f32,
-                &state.scratch.attn_pre,
-                &state.scratch.attn_post,
-                &state.scratch.attn_comb,
-                seq_len,
-                hc,
-                d,
-                cfg.hc_sinkhorn_iters,
-                cfg.hc_eps,
-                cfg.rms_norm_eps,
-            );
+                // Wave 2B: mhc_attn sinkhorn || wq_a || wkv || compressor wkv/wgate!
+                kernels.encode_hc_sinkhorn(
+                    &mut cmd,
+                    &lw.hc_attn,
+                    &state.scratch.mixes_f32,
+                    &state.scratch.attn_pre,
+                    &state.scratch.attn_post,
+                    &state.scratch.attn_comb,
+                    seq_len,
+                    hc,
+                    d,
+                    cfg.hc_sinkhorn_iters,
+                    cfg.hc_eps,
+                    cfg.rms_norm_eps,
+                );
+            }
             kernels.dispatch_linear(
                 &mut cmd,
                 &lw.attn.wq_a,
@@ -525,7 +549,26 @@ impl Dsv41MetalEngine {
             prof.mark(dev, &mut cmd, "1c_wkv_and_comp_proj")?;
             cmd.memory_barrier();
 
-            // Wave 2C: q_norm || kv_norm || compressor norm/pool (all tiny 1-5 TG ops in parallel!).
+            // Wave 2C: q_norm || fused (kv_norm + RoPE(wkv) + SWA NVFP4 quant/write) || compressor
+            //          norm/pool || deferred `hc_attn` Sinkhorn!
+            let use_swa_nvfp4 = kv_nvfp4 && ratio > 0;
+            let fused_wkv_swa = use_swa_nvfp4 && hd == 512 && !ring_wrapped_large;
+            if deferred_attn_sinkhorn {
+                kernels.encode_hc_sinkhorn(
+                    &mut cmd,
+                    &lw.hc_attn,
+                    &state.scratch.mixes_f32,
+                    &state.scratch.attn_pre,
+                    &state.scratch.attn_post,
+                    &state.scratch.attn_comb,
+                    seq_len,
+                    hc,
+                    d,
+                    cfg.hc_sinkhorn_iters,
+                    cfg.hc_eps,
+                    cfg.rms_norm_eps,
+                );
+            }
             kernels.dispatch_rmsnorm(
                 &mut cmd,
                 (&state.scratch.qr_raw, 0),
@@ -535,15 +578,42 @@ impl Dsv41MetalEngine {
                 qr_dim,
                 seq_len,
             );
-            kernels.dispatch_rmsnorm(
-                &mut cmd,
-                (&state.scratch.wkv_raw, 0),
-                lw.attn.kv_norm.as_binding(),
-                (&state.scratch.wkv_normed, 0),
-                cfg.rms_norm_eps,
-                hd,
-                seq_len,
-            );
+            if fused_wkv_swa {
+                kernels.macro_fused.wkv_norm_rope_swa_nvfp4_hd512(
+                    &mut cmd,
+                    (&state.scratch.wkv_raw, 0),
+                    lw.attn.kv_norm.as_binding(),
+                    (cos_buf, 0),
+                    (sin_buf, 0),
+                    (&state.scratch.pos_ids, 0),
+                    (&state.layers[li].window_kv_q, 0),
+                    (&state.layers[li].window_kv_s, 0),
+                    (&state.win_undo_q[li], 0),
+                    (&state.win_undo_s[li], 0),
+                    (&state.scratch.kv_cat_q, 0),
+                    (&state.scratch.kv_cat_s, 0),
+                    seq_len,
+                    hd,
+                    rope_dim,
+                    start_pos,
+                    win,
+                    !ring_wrapped_small,
+                    !ring_wrapped_small && capture.record_rollback_snapshot,
+                    ring_wrapped_small,
+                    0,
+                    cfg.rms_norm_eps,
+                );
+            } else {
+                kernels.dispatch_rmsnorm(
+                    &mut cmd,
+                    (&state.scratch.wkv_raw, 0),
+                    lw.attn.kv_norm.as_binding(),
+                    (&state.scratch.wkv_normed, 0),
+                    cfg.rms_norm_eps,
+                    hd,
+                    seq_len,
+                );
+            }
             if ratio > 0 && is_kv_src {
                 let comp = lw.attn.compressor.as_ref().expect("checked");
                 if ratio == 1 {
@@ -607,47 +677,81 @@ impl Dsv41MetalEngine {
             prof.mark(dev, &mut cmd, "1d_qkv_comp_norm")?;
             cmd.memory_barrier();
 
-            // Wave 2D: wq_b || RoPE(wkv_normed) (hides wkv RoPE behind wq_b!).
-            kernels.dispatch_linear(
-                &mut cmd,
-                &lw.attn.wq_b,
-                (&state.scratch.qr, 0),
-                (&state.scratch.q, 0),
-                seq_len,
-            )?;
+            // Wave 2D: wq_b (with fused RoPE(q) epilogue for m < 192!) || optional RoPE(wkv_normed).
+            let fused_wq_b_rope = if let super::weights::MetalLinearWeight::Fp8B32Ue8m0 {
+                weight,
+                scale: w_sc,
+                out_dim,
+                in_dim,
+                s_stride,
+            } = &lw.attn.wq_b
+            {
+                kernels.fp8_fast.try_gemm_2r_bf16_rope(
+                    &mut cmd,
+                    (&state.scratch.qr, 0),
+                    weight.as_binding(),
+                    w_sc.as_binding(),
+                    (&state.scratch.q, 0),
+                    (cos_buf, 0),
+                    (sin_buf, 0),
+                    (&state.scratch.pos_ids, 0),
+                    seq_len,
+                    *out_dim,
+                    *in_dim,
+                    *s_stride,
+                    hd,
+                    rope_dim,
+                )
+            } else {
+                false
+            };
+            if !fused_wq_b_rope {
+                kernels.dispatch_linear(
+                    &mut cmd,
+                    &lw.attn.wq_b,
+                    (&state.scratch.qr, 0),
+                    (&state.scratch.q, 0),
+                    seq_len,
+                )?;
+            }
             prof.mark(dev, &mut cmd, "2a_wq_b")?;
-            kernels.dispatch_rope_partial(
-                &mut cmd,
-                (&state.scratch.wkv_normed, 0),
-                (cos_buf, 0),
-                (sin_buf, 0),
-                (&state.scratch.pos_ids, 0),
-                seq_len,
-                1,
-                hd,
-                rope_dim,
-                false,
-            );
-            prof.mark(dev, &mut cmd, "2b_rope_wkv")?;
-            cmd.memory_barrier();
+            if !fused_wkv_swa {
+                kernels.dispatch_rope_partial(
+                    &mut cmd,
+                    (&state.scratch.wkv_normed, 0),
+                    (cos_buf, 0),
+                    (sin_buf, 0),
+                    (&state.scratch.pos_ids, 0),
+                    seq_len,
+                    1,
+                    hd,
+                    rope_dim,
+                    false,
+                );
+                prof.mark(dev, &mut cmd, "2b_rope_wkv")?;
+            }
+            if !fused_wq_b_rope || !fused_wkv_swa {
+                cmd.memory_barrier();
+            }
 
-            // Wave 2E: RoPE(q) (runs concurrently with SWA quant/ring write below when safe!).
-            kernels.dispatch_rope_partial(
-                &mut cmd,
-                (&state.scratch.q, 0),
-                (cos_buf, 0),
-                (sin_buf, 0),
-                (&state.scratch.pos_ids, 0),
-                seq_len,
-                nh,
-                hd,
-                rope_dim,
-                false,
-            );
-            prof.mark(dev, &mut cmd, "2c_rope_q")?;
+            // Wave 2E: standalone RoPE(q) only when `wq_b` did not fuse RoPE (prefill m >= 192 or non-FP8).
+            if !fused_wq_b_rope {
+                kernels.dispatch_rope_partial(
+                    &mut cmd,
+                    (&state.scratch.q, 0),
+                    (cos_buf, 0),
+                    (sin_buf, 0),
+                    (&state.scratch.pos_ids, 0),
+                    seq_len,
+                    nh,
+                    hd,
+                    rope_dim,
+                    false,
+                );
+                prof.mark(dev, &mut cmd, "2c_rope_q")?;
+            }
 
             let row_bytes = (hd * size_of::<u16>()) as u64;
-            let use_swa_nvfp4 = kv_nvfp4 && ratio > 0;
             if capture.record_rollback_snapshot {
                 for t in 0..seq_len {
                     win_undo_slots[li].push((start_pos + t) % win);
@@ -1008,9 +1112,10 @@ impl Dsv41MetalEngine {
             }
 
             // 5. Fused SWA Ring Update + Sparse Shared-KV Attention (`BF16` or cached `NVFP4`).
-            // Note: `RoPE(q)` (Wave 2E) is still in flight; it overlaps with SWA quant/ring prep
-            // and is synchronized by the barrier right before attention!
+            // Note: `wq_b+RoPE(q)` or standalone `RoPE(q)` is in flight and synchronized by the
+            // barrier right before attention!
             let mut deferred_wrapped_swa_commit = false;
+            let mut attn_fused_inv_rope = false;
             if ring_wrapped_large {
                 cmd.memory_barrier();
                 if use_swa_nvfp4 {
@@ -1336,18 +1441,21 @@ impl Dsv41MetalEngine {
                     let max_k = win + n_comp_slots;
 
                     if kv_nvfp4 && hd == 512 {
-                        // Overlaps with `RoPE(q)` and indexer/comp_kv append!
-                        kernels.dispatch_quant_pack_nvfp4_b16_bf16(
-                            &mut cmd,
-                            (&state.scratch.wkv_normed, 0),
-                            (&state.scratch.kv_cat_q, 0),
-                            (&state.scratch.kv_cat_s, 0),
-                            seq_len,
-                            hd,
-                        );
-                        prof.mark(dev, &mut cmd, "3b_swa_update")?;
+                        if !fused_wkv_swa {
+                            // Overlaps with `RoPE(q)` and indexer/comp_kv append!
+                            kernels.dispatch_quant_pack_nvfp4_b16_bf16(
+                                &mut cmd,
+                                (&state.scratch.wkv_normed, 0),
+                                (&state.scratch.kv_cat_q, 0),
+                                (&state.scratch.kv_cat_s, 0),
+                                seq_len,
+                                hd,
+                            );
+                            prof.mark(dev, &mut cmd, "3b_swa_update")?;
+                        }
                         cmd.memory_barrier();
-                        kernels.fast.sparse_kv_attn_direct_nvfp4_hd512(
+                        let inv_rd = if rope_dim <= 64 { rope_dim } else { 0 };
+                        kernels.fast.sparse_kv_attn_direct_nvfp4_hd512_rope(
                             &mut cmd,
                             (&state.scratch.q, 0),
                             (&state.layers[li].window_kv_q, 0),
@@ -1359,6 +1467,9 @@ impl Dsv41MetalEngine {
                             (&state.scratch.active_topk, 0),
                             lw.attn.attn_sink.as_binding(),
                             (&state.scratch.attn_o, 0),
+                            (cos_buf, 0),
+                            (sin_buf, 0),
+                            (&state.scratch.pos_ids, 0),
                             seq_len,
                             nh,
                             start_pos,
@@ -1367,8 +1478,10 @@ impl Dsv41MetalEngine {
                             comp_len,
                             true,
                             scale,
+                            inv_rd,
                             seq_len,
                         );
+                        attn_fused_inv_rope = inv_rd > 0;
                         prof.mark(dev, &mut cmd, "3c_sparse_attn")?;
                         cmd.memory_barrier();
                         deferred_wrapped_swa_commit = true;
@@ -1496,39 +1609,41 @@ impl Dsv41MetalEngine {
             } else {
                 // Non-wrapped (`seq_len == 1` or `start_pos + seq_len <= win`).
                 // Overlaps with `RoPE(q)` (Wave 2E) and indexer/comp_kv append!
-                if use_swa_nvfp4 {
-                    kernels.fused.swa_quant_write_undo_nvfp4(
-                        &mut cmd,
-                        (&state.scratch.wkv_normed, 0),
-                        (&state.layers[li].window_kv_q, 0),
-                        (&state.layers[li].window_kv_s, 0),
-                        (&state.win_undo_q[li], 0),
-                        (&state.win_undo_s[li], 0),
-                        (&state.scratch.kv_cat_q, 0),
-                        (&state.scratch.kv_cat_s, 0),
-                        start_pos,
-                        seq_len,
-                        win,
-                        hd,
-                        capture.record_rollback_snapshot,
-                        0,
-                        false,
-                    );
-                } else {
-                    kernels.fused.swa_ring_write_undo_bf16(
-                        &mut cmd,
-                        (&state.scratch.wkv_normed, 0),
-                        (&state.layers[li].window_kv, 0),
-                        (&state.win_undo[li], 0),
-                        (&state.scratch.kv_cat, 0),
-                        start_pos,
-                        seq_len,
-                        win,
-                        hd,
-                        capture.record_rollback_snapshot,
-                        0,
-                        false,
-                    );
+                if !fused_wkv_swa {
+                    if use_swa_nvfp4 {
+                        kernels.fused.swa_quant_write_undo_nvfp4(
+                            &mut cmd,
+                            (&state.scratch.wkv_normed, 0),
+                            (&state.layers[li].window_kv_q, 0),
+                            (&state.layers[li].window_kv_s, 0),
+                            (&state.win_undo_q[li], 0),
+                            (&state.win_undo_s[li], 0),
+                            (&state.scratch.kv_cat_q, 0),
+                            (&state.scratch.kv_cat_s, 0),
+                            start_pos,
+                            seq_len,
+                            win,
+                            hd,
+                            capture.record_rollback_snapshot,
+                            0,
+                            false,
+                        );
+                    } else {
+                        kernels.fused.swa_ring_write_undo_bf16(
+                            &mut cmd,
+                            (&state.scratch.wkv_normed, 0),
+                            (&state.layers[li].window_kv, 0),
+                            (&state.win_undo[li], 0),
+                            (&state.scratch.kv_cat, 0),
+                            start_pos,
+                            seq_len,
+                            win,
+                            hd,
+                            capture.record_rollback_snapshot,
+                            0,
+                            false,
+                        );
+                    }
                 }
 
                 let win_valid_max = (start_pos + seq_len).min(win);
@@ -1570,9 +1685,12 @@ impl Dsv41MetalEngine {
                     let max_k = (win_valid_max + n_comp_slots).max(1);
 
                     if kv_nvfp4 && hd == 512 {
-                        prof.mark(dev, &mut cmd, "3b_swa_update")?;
+                        if !fused_wkv_swa {
+                            prof.mark(dev, &mut cmd, "3b_swa_update")?;
+                        }
                         cmd.memory_barrier();
-                        kernels.fast.sparse_kv_attn_direct_nvfp4_hd512(
+                        let inv_rd = if rope_dim <= 64 { rope_dim } else { 0 };
+                        kernels.fast.sparse_kv_attn_direct_nvfp4_hd512_rope(
                             &mut cmd,
                             (&state.scratch.q, 0),
                             (&state.layers[li].window_kv_q, 0),
@@ -1584,6 +1702,9 @@ impl Dsv41MetalEngine {
                             (&state.scratch.active_topk, 0),
                             lw.attn.attn_sink.as_binding(),
                             (&state.scratch.attn_o, 0),
+                            (cos_buf, 0),
+                            (sin_buf, 0),
+                            (&state.scratch.pos_ids, 0),
                             seq_len,
                             nh,
                             start_pos,
@@ -1592,8 +1713,10 @@ impl Dsv41MetalEngine {
                             comp_len,
                             false,
                             scale,
+                            inv_rd,
                             seq_len,
                         );
+                        attn_fused_inv_rope = inv_rd > 0;
                         prof.mark(dev, &mut cmd, "3c_sparse_attn")?;
                         cmd.memory_barrier();
                     } else {
@@ -1711,20 +1834,43 @@ impl Dsv41MetalEngine {
                 }
             }
 
-            // 6. Post-Attention: inverse RoPE (|| deferred SWA ring commit!) -> grouped wo_a/wo_b -> attn mhc_post.
-            kernels.dispatch_rope_partial(
-                &mut cmd,
-                (&state.scratch.attn_o, 0),
-                (cos_buf, 0),
-                (sin_buf, 0),
-                (&state.scratch.pos_ids, 0),
-                seq_len,
-                nh,
-                hd,
-                rope_dim,
-                true,
-            );
-            if deferred_wrapped_swa_commit {
+            // 6. Post-Attention: inverse RoPE (eliminated when fused into attention!) -> grouped
+            //    wo_a/wo_b (overlapped with deferred SWA ring commit!) -> fused attn mhc_post + ffn mhc_pre_rmsnorm!
+            if !attn_fused_inv_rope {
+                kernels.dispatch_rope_partial(
+                    &mut cmd,
+                    (&state.scratch.attn_o, 0),
+                    (cos_buf, 0),
+                    (sin_buf, 0),
+                    (&state.scratch.pos_ids, 0),
+                    seq_len,
+                    nh,
+                    hd,
+                    rope_dim,
+                    true,
+                );
+                if deferred_wrapped_swa_commit {
+                    let commit_off = seq_len.saturating_sub(win);
+                    let commit_n = seq_len - commit_off;
+                    kernels.fused.swa_copy_write_undo_nvfp4(
+                        &mut cmd,
+                        (&state.scratch.kv_cat_q, (commit_off * (hd / 2)) as u64),
+                        (&state.scratch.kv_cat_s, (commit_off * (hd / 16)) as u64),
+                        (&state.layers[li].window_kv_q, 0),
+                        (&state.layers[li].window_kv_s, 0),
+                        (&state.win_undo_q[li], 0),
+                        (&state.win_undo_s[li], 0),
+                        start_pos + commit_off,
+                        commit_n,
+                        win,
+                        hd,
+                        capture.record_rollback_snapshot,
+                    );
+                }
+                prof.mark(dev, &mut cmd, "4a_inv_rope_and_swa_commit")?;
+                cmd.memory_barrier();
+            } else if deferred_wrapped_swa_commit {
+                // Runs concurrently with `4b_wo_a_grouped` (disjoint buffers, zero extra barrier!).
                 let commit_off = seq_len.saturating_sub(win);
                 let commit_n = seq_len - commit_off;
                 kernels.fused.swa_copy_write_undo_nvfp4(
@@ -1742,8 +1888,6 @@ impl Dsv41MetalEngine {
                     capture.record_rollback_snapshot,
                 );
             }
-            prof.mark(dev, &mut cmd, "4a_inv_rope_and_swa_commit")?;
-            cmd.memory_barrier();
             kernels.run_grouped_wo(
                 &mut cmd,
                 &lw.attn.wo_a,
@@ -1761,116 +1905,234 @@ impl Dsv41MetalEngine {
                 prof.is_per_phase().then_some((dev.as_ref(), &mut prof)),
             )?;
             cmd.memory_barrier();
-            kernels.dispatch_mhc_post(
-                &mut cmd,
-                (&state.scratch.h, 0),
-                (&state.scratch.sub_out, 0),
-                (&state.scratch.attn_post, 0),
-                (&state.scratch.attn_comb, 0),
-                (&state.scratch.h_alt, 0),
-                seq_len,
-                hc,
-                d,
-            );
-            prof.mark(dev, &mut cmd, "4d_mhc_post_attn")?;
-            cmd.memory_barrier();
 
-            // 7. FFN/MoE: overlap hc_ffn proj || mhc_pre_rmsnorm(ffn), then overlap hc_ffn sinkhorn || MoE Wave 1!
-            kernels.encode_hc_proj(
-                &mut cmd,
-                &self.ones_hc_dim,
-                &state.scratch.h_alt,
-                &lw.hc_ffn,
-                &state.scratch.h_normed,
-                &state.scratch.mixes_bf16,
-                &state.scratch.mixes_f32,
-                seq_len,
-                hc,
-                d,
-                cfg.rms_norm_eps,
-            )?;
-            kernels.dispatch_mhc_pre_rmsnorm(
-                &mut cmd,
-                (&state.scratch.h_alt, 0),
-                (&state.scratch.attn_pre, 0),
-                lw.ffn_norm.as_binding(),
-                (&state.scratch.pre_collapsed, 0),
-                (&state.scratch.x_in, 0),
-                seq_len,
-                hc,
-                d,
-                cfg.rms_norm_eps,
-            );
-            prof.mark(dev, &mut cmd, "5a_mhc_ffn_proj_pre")?;
-            cmd.memory_barrier();
-            kernels.encode_hc_sinkhorn(
-                &mut cmd,
-                &lw.hc_ffn,
-                &state.scratch.mixes_f32,
-                &state.scratch.ffn_pre,
-                &state.scratch.ffn_post,
-                &state.scratch.ffn_comb,
-                seq_len,
-                hc,
-                d,
-                cfg.hc_sinkhorn_iters,
-                cfg.hc_eps,
-                cfg.rms_norm_eps,
-            );
+            // 7. FFN/MoE: fuse `mhc_post_attn + mhc_pre_rmsnorm(ffn)` into 1 kernel, overlap
+            //    `hc_ffn` proj with `router_gemm + fwht_x`, and overlap `hc_ffn` Sinkhorn with
+            //    `router_topk` (eliminates 1 full barrier + 1 kernel + 40 KB h_alt read/layer!).
             let (_, topk_exp) = cfg.moe_counts_for_layer(layer_id);
-            let shared_in_sh_out = kernels.run_moe(
-                &mut cmd,
-                &lw.ffn,
-                &self.absvq_cbs,
-                &state.scratch.x_in,
-                &state.scratch.router_logits_bf16,
-                &state.scratch.router_logits_f32,
-                &state.scratch.topk_ids,
-                &state.scratch.topk_weights,
-                &state.scratch.csr,
-                &state.scratch.moe_hidden,
-                &state.scratch.sh_gate,
-                &state.scratch.sh_up,
-                &state.scratch.sh_act,
-                &state.scratch.sh_out,
-                &state.scratch.sub_out,
-                seq_len,
-                d,
-                inter,
-                topk_exp,
-                cfg.scoring_func,
-                cfg.gate_temp,
-                cfg.norm_topk_prob,
-                cfg.routed_scaling_factor,
-                cfg.swiglu_limit,
-                prof.is_per_phase().then_some((dev.as_ref(), &mut prof)),
-            )?;
+            let shared_in_sh_out = if can_fuse_mhc_hc4 {
+                kernels.macro_fused.mhc_post_and_pre_rmsnorm_hc4_bf16(
+                    &mut cmd,
+                    (&state.scratch.h, 0),
+                    (&state.scratch.sub_out, 0),
+                    (&state.scratch.sub_out, 0),
+                    (&state.scratch.attn_post, 0),
+                    (&state.scratch.attn_comb, 0),
+                    (&state.scratch.attn_pre, 0),
+                    lw.ffn_norm.as_binding(),
+                    (&state.scratch.h_alt, 0),
+                    (&state.scratch.x_in, 0),
+                    seq_len,
+                    d,
+                    false,
+                    cfg.rms_norm_eps,
+                );
+                prof.mark(dev, &mut cmd, "4d_mhc_post_attn_and_ffn_pre")?;
+                cmd.memory_barrier();
+                kernels.encode_hc_proj(
+                    &mut cmd,
+                    &self.ones_hc_dim,
+                    &state.scratch.h_alt,
+                    &lw.hc_ffn,
+                    &state.scratch.h_normed,
+                    &state.scratch.mixes_bf16,
+                    &state.scratch.mixes_f32,
+                    seq_len,
+                    hc,
+                    d,
+                    cfg.rms_norm_eps,
+                )?;
+                kernels.run_moe_inner(
+                    &mut cmd,
+                    &lw.ffn,
+                    &self.absvq_cbs,
+                    &state.scratch.x_in,
+                    &state.scratch.router_logits_bf16,
+                    &state.scratch.router_logits_f32,
+                    &state.scratch.topk_ids,
+                    &state.scratch.topk_weights,
+                    &state.scratch.csr,
+                    &state.scratch.moe_hidden,
+                    &state.scratch.sh_gate,
+                    &state.scratch.sh_up,
+                    &state.scratch.sh_act,
+                    &state.scratch.sh_out,
+                    &state.scratch.sub_out,
+                    seq_len,
+                    d,
+                    inter,
+                    topk_exp,
+                    cfg.scoring_func,
+                    cfg.gate_temp,
+                    cfg.norm_topk_prob,
+                    cfg.routed_scaling_factor,
+                    cfg.swiglu_limit,
+                    Some((
+                        &lw.hc_ffn,
+                        &state.scratch.mixes_f32,
+                        &state.scratch.ffn_pre,
+                        &state.scratch.ffn_post,
+                        &state.scratch.ffn_comb,
+                        hc,
+                        cfg.hc_sinkhorn_iters,
+                        cfg.hc_eps,
+                        cfg.rms_norm_eps,
+                    )),
+                    prof.is_per_phase().then_some((dev.as_ref(), &mut prof)),
+                )?
+            } else {
+                kernels.dispatch_mhc_post(
+                    &mut cmd,
+                    (&state.scratch.h, 0),
+                    (&state.scratch.sub_out, 0),
+                    (&state.scratch.attn_post, 0),
+                    (&state.scratch.attn_comb, 0),
+                    (&state.scratch.h_alt, 0),
+                    seq_len,
+                    hc,
+                    d,
+                );
+                prof.mark(dev, &mut cmd, "4d_mhc_post_attn")?;
+                cmd.memory_barrier();
+                kernels.encode_hc_proj(
+                    &mut cmd,
+                    &self.ones_hc_dim,
+                    &state.scratch.h_alt,
+                    &lw.hc_ffn,
+                    &state.scratch.h_normed,
+                    &state.scratch.mixes_bf16,
+                    &state.scratch.mixes_f32,
+                    seq_len,
+                    hc,
+                    d,
+                    cfg.rms_norm_eps,
+                )?;
+                kernels.dispatch_mhc_pre_rmsnorm(
+                    &mut cmd,
+                    (&state.scratch.h_alt, 0),
+                    (&state.scratch.attn_pre, 0),
+                    lw.ffn_norm.as_binding(),
+                    (&state.scratch.pre_collapsed, 0),
+                    (&state.scratch.x_in, 0),
+                    seq_len,
+                    hc,
+                    d,
+                    cfg.rms_norm_eps,
+                );
+                prof.mark(dev, &mut cmd, "5a_mhc_ffn_proj_pre")?;
+                cmd.memory_barrier();
+                kernels.encode_hc_sinkhorn(
+                    &mut cmd,
+                    &lw.hc_ffn,
+                    &state.scratch.mixes_f32,
+                    &state.scratch.ffn_pre,
+                    &state.scratch.ffn_post,
+                    &state.scratch.ffn_comb,
+                    seq_len,
+                    hc,
+                    d,
+                    cfg.hc_sinkhorn_iters,
+                    cfg.hc_eps,
+                    cfg.rms_norm_eps,
+                );
+                kernels.run_moe(
+                    &mut cmd,
+                    &lw.ffn,
+                    &self.absvq_cbs,
+                    &state.scratch.x_in,
+                    &state.scratch.router_logits_bf16,
+                    &state.scratch.router_logits_f32,
+                    &state.scratch.topk_ids,
+                    &state.scratch.topk_weights,
+                    &state.scratch.csr,
+                    &state.scratch.moe_hidden,
+                    &state.scratch.sh_gate,
+                    &state.scratch.sh_up,
+                    &state.scratch.sh_act,
+                    &state.scratch.sh_out,
+                    &state.scratch.sub_out,
+                    seq_len,
+                    d,
+                    inter,
+                    topk_exp,
+                    cfg.scoring_func,
+                    cfg.gate_temp,
+                    cfg.norm_topk_prob,
+                    cfg.routed_scaling_factor,
+                    cfg.swiglu_limit,
+                    prof.is_per_phase().then_some((dev.as_ref(), &mut prof)),
+                )?
+            };
             cmd.memory_barrier();
-            if shared_in_sh_out {
-                kernels.glue.mhc_post_add2_bf16(
+            if can_fuse_mhc_hc4 && li + 1 < n_local && self.layers[li + 1].engram.is_none() {
+                kernels.macro_fused.mhc_post_and_pre_rmsnorm_hc4_bf16(
                     &mut cmd,
                     (&state.scratch.h_alt, 0),
                     (&state.scratch.sub_out, 0),
                     (&state.scratch.sh_out, 0),
                     (&state.scratch.ffn_post, 0),
                     (&state.scratch.ffn_comb, 0),
+                    (&state.scratch.ffn_pre, 0),
+                    self.layers[li + 1].attn_norm.as_binding(),
                     (&state.scratch.h, 0),
+                    (&state.scratch.x_in, 0),
                     seq_len,
-                    hc,
                     d,
+                    shared_in_sh_out,
+                    cfg.rms_norm_eps,
                 );
-            } else {
-                kernels.dispatch_mhc_post(
+                prev_fused_attn_pre = true;
+            } else if can_fuse_mhc_hc4
+                && li + 1 == n_local
+                && emit_logits
+                && let Some(ref norm_w) = self.final_norm
+            {
+                kernels.macro_fused.mhc_post_and_pre_rmsnorm_hc4_bf16(
                     &mut cmd,
                     (&state.scratch.h_alt, 0),
                     (&state.scratch.sub_out, 0),
+                    (&state.scratch.sh_out, 0),
                     (&state.scratch.ffn_post, 0),
                     (&state.scratch.ffn_comb, 0),
+                    (&state.scratch.ffn_pre, 0),
+                    norm_w.as_binding(),
                     (&state.scratch.h, 0),
+                    (&state.scratch.x_in, 0),
                     seq_len,
-                    hc,
                     d,
+                    shared_in_sh_out,
+                    cfg.rms_norm_eps,
                 );
+                prev_fused_attn_pre = false;
+                final_norm_fused = true;
+            } else {
+                if shared_in_sh_out {
+                    kernels.glue.mhc_post_add2_bf16(
+                        &mut cmd,
+                        (&state.scratch.h_alt, 0),
+                        (&state.scratch.sub_out, 0),
+                        (&state.scratch.sh_out, 0),
+                        (&state.scratch.ffn_post, 0),
+                        (&state.scratch.ffn_comb, 0),
+                        (&state.scratch.h, 0),
+                        seq_len,
+                        hc,
+                        d,
+                    );
+                } else {
+                    kernels.dispatch_mhc_post(
+                        &mut cmd,
+                        (&state.scratch.h_alt, 0),
+                        (&state.scratch.sub_out, 0),
+                        (&state.scratch.ffn_post, 0),
+                        (&state.scratch.ffn_comb, 0),
+                        (&state.scratch.h, 0),
+                        seq_len,
+                        hc,
+                        d,
+                    );
+                }
+                prev_fused_attn_pre = false;
             }
             prof.mark(dev, &mut cmd, "8_mhc_post_ffn")?;
             cmd.memory_barrier();
@@ -1891,19 +2153,21 @@ impl Dsv41MetalEngine {
                 .head
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("last stage missing head"))?;
-            kernels.dispatch_mhc_pre_rmsnorm(
-                &mut cmd,
-                (&state.scratch.h, 0),
-                (final_pre_mix, 0),
-                norm_w.as_binding(),
-                (&state.scratch.pre_collapsed, 0),
-                (&state.scratch.x_in, 0),
-                seq_len,
-                hc,
-                d,
-                cfg.rms_norm_eps,
-            );
-            cmd.memory_barrier();
+            if !final_norm_fused {
+                kernels.dispatch_mhc_pre_rmsnorm(
+                    &mut cmd,
+                    (&state.scratch.h, 0),
+                    (final_pre_mix, 0),
+                    norm_w.as_binding(),
+                    (&state.scratch.pre_collapsed, 0),
+                    (&state.scratch.x_in, 0),
+                    seq_len,
+                    hc,
+                    d,
+                    cfg.rms_norm_eps,
+                );
+                cmd.memory_barrier();
+            }
             let x_head_off = if want_all_rows {
                 0
             } else {

@@ -818,7 +818,33 @@ struct FastDirectAttnNvfp4Params {
     uint comp_len;
     uint wrapped;
     float softmax_scale;
+    uint inv_rope_dim;
 };
+
+static inline float4 fast_inv_rope_f4(
+    float4 v,
+    uint d0,
+    uint rope_start,
+    device const float* cos_row,
+    device const float* sin_row
+) {
+    if (d0 + 4u <= rope_start) return v;
+    float x0 = v.x, y0 = v.y;
+    if (d0 >= rope_start) {
+        uint p0 = (d0 - rope_start) >> 1u;
+        float c0 = cos_row[p0], s0 = sin_row[p0];
+        x0 = fma(v.x, c0, v.y * s0);
+        y0 = fma(-v.x, s0, v.y * c0);
+    }
+    float x1 = v.z, y1 = v.w;
+    if (d0 + 2u >= rope_start) {
+        uint p1 = (d0 + 2u - rope_start) >> 1u;
+        float c1 = cos_row[p1], s1 = sin_row[p1];
+        x1 = fma(v.z, c1, v.w * s1);
+        y1 = fma(-v.z, s1, v.w * c1);
+    }
+    return float4(x0, y0, x1, y1);
+}
 
 static inline void fast_attn_nvfp4_step_2q_hd512(
     device const uchar* kv_q,
@@ -940,7 +966,10 @@ kernel void dsv41_sparse_kv_attn_2q_lut_nvfp4_hd512(
     device const int* active_topk [[buffer(7)]],
     device const float* attn_sink [[buffer(8)]],
     device bfloat* out [[buffer(9)]],
-    constant FastDirectAttnNvfp4Params& p [[buffer(10)]],
+    device const float* cos_tbl [[buffer(10)]],
+    device const float* sin_tbl [[buffer(11)]],
+    device const uint* pos_ids [[buffer(12)]],
+    constant FastDirectAttnNvfp4Params& p [[buffer(13)]],
     uint2 tgid [[threadgroup_position_in_grid]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
@@ -1106,6 +1135,20 @@ kernel void dsv41_sparse_kv_attn_2q_lut_nvfp4_hd512(
                      s_o[sg][2][o_base + 2u] * w2 + s_o[sg][3][o_base + 2u] * w3) * inv_denom;
         float4 r3 = (s_o[sg][0][o_base + 3u] * w0 + s_o[sg][1][o_base + 3u] * w1 +
                      s_o[sg][2][o_base + 3u] * w2 + s_o[sg][3][o_base + 3u] * w3) * inv_denom;
+        if (p.inv_rope_dim > 0u) {
+            uint rope_start = 512u - p.inv_rope_dim;
+            uint d0 = lane * 16u;
+            if (d0 + 16u > rope_start) {
+                uint half_rope = p.inv_rope_dim >> 1u;
+                ulong cs_off = ulong(pos_ids[t]) * ulong(half_rope);
+                device const float* cr = cos_tbl + cs_off;
+                device const float* sr = sin_tbl + cs_off;
+                r0 = fast_inv_rope_f4(r0, d0 + 0u,  rope_start, cr, sr);
+                r1 = fast_inv_rope_f4(r1, d0 + 4u,  rope_start, cr, sr);
+                r2 = fast_inv_rope_f4(r2, d0 + 8u,  rope_start, cr, sr);
+                r3 = fast_inv_rope_f4(r3, d0 + 12u, rope_start, cr, sr);
+            }
+        }
         *(device bfloat4*)(out + o_off + 0ul)  = bfloat4(r0);
         *(device bfloat4*)(out + o_off + 4ul)  = bfloat4(r1);
         *(device bfloat4*)(out + o_off + 8ul)  = bfloat4(r2);
@@ -1192,7 +1235,10 @@ kernel void dsv41_sparse_kv_attn_1q_lut_nvfp4_hd512(
     device const int* active_topk [[buffer(7)]],
     device const float* attn_sink [[buffer(8)]],
     device bfloat* out [[buffer(9)]],
-    constant FastDirectAttnNvfp4Params& p [[buffer(10)]],
+    device const float* cos_tbl [[buffer(10)]],
+    device const float* sin_tbl [[buffer(11)]],
+    device const uint* pos_ids [[buffer(12)]],
+    constant FastDirectAttnNvfp4Params& p [[buffer(13)]],
     uint2 tgid [[threadgroup_position_in_grid]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint n_sg [[simdgroups_per_threadgroup]],
@@ -1329,17 +1375,35 @@ kernel void dsv41_sparse_kv_attn_1q_lut_nvfp4_hd512(
         }
         float denom = l_tot + exp2(sink_log2 - m_final);
         float inv_denom = (l_tot > 0.0f) ? (1.0f / denom) : 0.0f;
-        *(device bfloat4*)(out + q_off + 0ul)  = bfloat4(r0 * inv_denom);
-        *(device bfloat4*)(out + q_off + 4ul)  = bfloat4(r1 * inv_denom);
-        *(device bfloat4*)(out + q_off + 8ul)  = bfloat4(r2 * inv_denom);
-        *(device bfloat4*)(out + q_off + 12ul) = bfloat4(r3 * inv_denom);
+        r0 *= inv_denom;
+        r1 *= inv_denom;
+        r2 *= inv_denom;
+        r3 *= inv_denom;
+        if (p.inv_rope_dim > 0u) {
+            uint rope_start = 512u - p.inv_rope_dim;
+            uint d0 = lane * 16u;
+            if (d0 + 16u > rope_start) {
+                uint half_rope = p.inv_rope_dim >> 1u;
+                ulong cs_off = ulong(pos_ids[t]) * ulong(half_rope);
+                device const float* cr = cos_tbl + cs_off;
+                device const float* sr = sin_tbl + cs_off;
+                r0 = fast_inv_rope_f4(r0, d0 + 0u,  rope_start, cr, sr);
+                r1 = fast_inv_rope_f4(r1, d0 + 4u,  rope_start, cr, sr);
+                r2 = fast_inv_rope_f4(r2, d0 + 8u,  rope_start, cr, sr);
+                r3 = fast_inv_rope_f4(r3, d0 + 12u, rope_start, cr, sr);
+            }
+        }
+        *(device bfloat4*)(out + q_off + 0ul)  = bfloat4(r0);
+        *(device bfloat4*)(out + q_off + 4ul)  = bfloat4(r1);
+        *(device bfloat4*)(out + q_off + 8ul)  = bfloat4(r2);
+        *(device bfloat4*)(out + q_off + 12ul) = bfloat4(r3);
     }
 }
 
 #if __METAL_VERSION__ >= 400
 // Metal 4 Neural Accelerator 32Q MQA Shared-KV NVFP4 FlashAttention (hd == 512, T >= 16).
 // Dequants each BKV=16 KV block ONCE into 16 KiB `s_kv` and shares it across 32 Q heads
-// for BOTH Q@K^T and P@V via 8-SG (256-thread) MPP matmul2d (16x fewer KV reads than 2Q!).
+// for BOTH Q@K^T (BK=128) and P@V via 8-SG (256-thread) MPP matmul2d (16x fewer KV reads!).
 kernel void dsv41_sparse_kv_attn_32q_m4_nvfp4_hd512(
     device const bfloat* q [[buffer(0)]],
     device const uchar* swa_q [[buffer(1)]],
@@ -1351,7 +1415,10 @@ kernel void dsv41_sparse_kv_attn_32q_m4_nvfp4_hd512(
     device const int* active_topk [[buffer(7)]],
     device const float* attn_sink [[buffer(8)]],
     device bfloat* out [[buffer(9)]],
-    constant FastDirectAttnNvfp4Params& p [[buffer(10)]],
+    device const float* cos_tbl [[buffer(10)]],
+    device const float* sin_tbl [[buffer(11)]],
+    device const uint* pos_ids [[buffer(12)]],
+    constant FastDirectAttnNvfp4Params& p [[buffer(13)]],
     uint2 tgid [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]
 ) {
@@ -1376,7 +1443,7 @@ kernel void dsv41_sparse_kv_attn_32q_m4_nvfp4_hd512(
     }
 
     constexpr auto desc_qk = mpp::tensor_ops::matmul2d_descriptor(
-        BQ, BKV, 64, false, true, false,
+        BQ, BKV, 128, false, true, false,
         mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate
     );
     constexpr auto desc_pv = mpp::tensor_ops::matmul2d_descriptor(
@@ -1451,18 +1518,13 @@ kernel void dsv41_sparse_kv_attn_32q_m4_nvfp4_hd512(
         #pragma clang loop unroll(full)
         for (int i = 0; i < cs.get_capacity(); ++i) if (cs.is_valid_element(i)) cs[i] = 0.0f;
         #pragma unroll
-        for (int d0 = 0; d0 < 512; d0 += 64) {
+        for (int d0 = 0; d0 < 512; d0 += 128) {
             auto tQ = tQ0.slice(d0, 0);
             auto tK = tK_full.slice(d0, 0);
             op_qk.run(tQ, tK, cs);
         }
-        #pragma clang loop unroll(full)
-        for (int i = 0; i < cs.get_capacity(); ++i) {
-            if (cs.is_valid_element(i)) {
-                auto idx = cs.get_multidimensional_index(i);
-                s_s[uint(idx[1]) * BKV + uint(idx[0])] = cs[i];
-            }
-        }
+        auto tS = tensor<threadgroup float, dextents<int, 2>, tensor_inline>(s_s, dextents<int, 2>(int(BKV), int(BQ)));
+        cs.store(tS);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         if (tid < BQ) {
@@ -1510,19 +1572,13 @@ kernel void dsv41_sparse_kv_attn_32q_m4_nvfp4_hd512(
     if (comp_limit > 0u) {
         ulong tk_base = ulong(t) * ulong(p.n_comp_slots);
         for (uint k0 = 0u; k0 < comp_limit; k0 += BKV) {
-            if (tid == 0u) {
-                uint any = 0u;
-                for (uint r = 0u; r < BKV; ++r) {
-                    uint ki = k0 + r;
-                    int idx = (ki < comp_limit) ? active_topk[tk_base + ulong(ki)] : -1;
-                    if (idx >= 0 && uint(idx) < p.comp_len) {
-                        s_row[r] = idx;
-                        any = 1u;
-                    } else {
-                        s_row[r] = -1;
-                    }
-                }
-                s_any_valid = any;
+            if (tid < 32u) {
+                uint ki = k0 + tid;
+                int idx = (tid < BKV && ki < comp_limit) ? active_topk[tk_base + ulong(ki)] : -1;
+                int v_row = (idx >= 0 && uint(idx) < p.comp_len) ? idx : -1;
+                if (tid < BKV) s_row[tid] = v_row;
+                uint any = simd_or(v_row >= 0 ? 1u : 0u);
+                if (tid == 0u) s_any_valid = any;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (s_any_valid == 0u) break;
@@ -1551,18 +1607,13 @@ kernel void dsv41_sparse_kv_attn_32q_m4_nvfp4_hd512(
             #pragma clang loop unroll(full)
             for (int i = 0; i < cs.get_capacity(); ++i) if (cs.is_valid_element(i)) cs[i] = 0.0f;
             #pragma unroll
-            for (int d0 = 0; d0 < 512; d0 += 64) {
+            for (int d0 = 0; d0 < 512; d0 += 128) {
                 auto tQ = tQ0.slice(d0, 0);
                 auto tK = tK_full.slice(d0, 0);
                 op_qk.run(tQ, tK, cs);
             }
-            #pragma clang loop unroll(full)
-            for (int i = 0; i < cs.get_capacity(); ++i) {
-                if (cs.is_valid_element(i)) {
-                    auto idx = cs.get_multidimensional_index(i);
-                    s_s[uint(idx[1]) * BKV + uint(idx[0])] = cs[i];
-                }
-            }
+            auto tS = tensor<threadgroup float, dextents<int, 2>, tensor_inline>(s_s, dextents<int, 2>(int(BKV), int(BQ)));
+            cs.store(tS);
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
             if (tid < BQ) {
@@ -1633,10 +1684,45 @@ kernel void dsv41_sparse_kv_attn_32q_m4_nvfp4_hd512(
                 } \
             } \
         } while (0)
-    FAST_M4_STORE_TILE(o0, 0u);   FAST_M4_STORE_TILE(o1, 64u);
+    FAST_M4_STORE_TILE(o0, 0u);
+    FAST_M4_STORE_TILE(o1, 64u);
     FAST_M4_STORE_TILE(o2, 128u); FAST_M4_STORE_TILE(o3, 192u);
     FAST_M4_STORE_TILE(o4, 256u); FAST_M4_STORE_TILE(o5, 320u);
-    FAST_M4_STORE_TILE(o6, 384u); FAST_M4_STORE_TILE(o7, 448u);
+    FAST_M4_STORE_TILE(o6, 384u);
+    if (p.inv_rope_dim > 0u && p.inv_rope_dim <= 64u) {
+        threadgroup float* s_o7 = (threadgroup float*)s_kv;
+        auto tO7 = tensor<threadgroup float, dextents<int, 2>, tensor_inline>(s_o7, dextents<int, 2>(64, int(BQ)));
+        o7.store(tO7);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint rope_start = 512u - p.inv_rope_dim;
+        uint half_rope = p.inv_rope_dim >> 1u;
+        ulong cs_off = ulong(pos_ids[t]) * ulong(half_rope);
+        device const float* cr = cos_tbl + cs_off;
+        device const float* sr = sin_tbl + cs_off;
+        // Tail tile d = 448..512 (32 heads x 32 pairs = 1024 pairs across 256 threads).
+        for (uint pidx = tid; pidx < BQ * 32u; pidx += 256u) {
+            uint lh = pidx >> 5u;
+            uint pair = pidx & 31u;
+            if (h0 + lh < p.n_heads) {
+                float al = s_alpha[lh];
+                float a = s_o7[lh * 64u + pair * 2u] * al;
+                float b = s_o7[lh * 64u + pair * 2u + 1u] * al;
+                uint d_abs = 448u + pair * 2u;
+                if (d_abs >= rope_start) {
+                    uint rp = (d_abs - rope_start) >> 1u;
+                    float c = cr[rp], s = sr[rp];
+                    float ra = fma(a, c, b * s);
+                    float rb = fma(-a, s, b * c);
+                    a = ra; b = rb;
+                }
+                ulong dst_off = out_base + ulong(lh) * 512ul + ulong(d_abs);
+                out[dst_off]      = bfloat(a);
+                out[dst_off + 1u] = bfloat(b);
+            }
+        }
+    } else {
+        FAST_M4_STORE_TILE(o7, 448u);
+    }
     #undef FAST_M4_STORE_TILE
 }
 #endif
@@ -1701,6 +1787,7 @@ struct FastDirectAttnNvfp4Params {
     comp_len: u32,
     wrapped: u32,
     softmax_scale: f32,
+    inv_rope_dim: u32,
 }
 
 pub(super) struct Dsv41MetalFastOps {
@@ -1932,6 +2019,62 @@ impl Dsv41MetalFastOps {
         softmax_scale: f32,
         batch_hint: usize,
     ) {
+        self.sparse_kv_attn_direct_nvfp4_hd512_rope(
+            cmd,
+            q,
+            swa_q,
+            swa_s,
+            new_q,
+            new_s,
+            comp_q,
+            comp_s,
+            active_topk,
+            attn_sink,
+            out,
+            q,
+            q,
+            q,
+            n_tokens,
+            n_heads,
+            start_pos,
+            win,
+            n_comp_slots,
+            comp_len,
+            wrapped,
+            softmax_scale,
+            0,
+            batch_hint,
+        );
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "kernel ABI parameters")]
+    pub(super) fn sparse_kv_attn_direct_nvfp4_hd512_rope(
+        &self,
+        cmd: &mut MetalCmdEncoder,
+        q: (&MetalBuffer, u64),
+        swa_q: (&MetalBuffer, u64),
+        swa_s: (&MetalBuffer, u64),
+        new_q: (&MetalBuffer, u64),
+        new_s: (&MetalBuffer, u64),
+        comp_q: (&MetalBuffer, u64),
+        comp_s: (&MetalBuffer, u64),
+        active_topk: (&MetalBuffer, u64),
+        attn_sink: (&MetalBuffer, u64),
+        out: (&MetalBuffer, u64),
+        cos_tbl: (&MetalBuffer, u64),
+        sin_tbl: (&MetalBuffer, u64),
+        pos_ids: (&MetalBuffer, u64),
+        n_tokens: usize,
+        n_heads: usize,
+        start_pos: usize,
+        win: usize,
+        n_comp_slots: usize,
+        comp_len: usize,
+        wrapped: bool,
+        softmax_scale: f32,
+        inv_rope_dim: usize,
+        batch_hint: usize,
+    ) {
         if n_tokens == 0 || n_heads == 0 {
             return;
         }
@@ -1944,6 +2087,7 @@ impl Dsv41MetalFastOps {
             comp_len: comp_len as u32,
             wrapped: u32::from(wrapped),
             softmax_scale,
+            inv_rope_dim: inv_rope_dim as u32,
         };
         let bufs = [
             q,
@@ -1956,6 +2100,9 @@ impl Dsv41MetalFastOps {
             active_topk,
             attn_sink,
             out,
+            cos_tbl,
+            sin_tbl,
+            pos_ids,
         ];
         // Metal 4 Neural Accelerator 32Q shared-KV FlashAttention (16x KV reuse) for prefill/batch
         // (`eff_tokens >= 16`); 2-Q-head scalar (`eff_tokens >= 2`); 1-Q-head scalar (`T == 1`).

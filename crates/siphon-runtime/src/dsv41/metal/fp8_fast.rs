@@ -173,6 +173,110 @@ INST_FP8_2R(6)
 INST_FP8_2R(7)
 INST_FP8_2R(8)
 
+// 1b. Fused 2-Row-Per-SG FP8 GEMM + Interleaved Partial Forward RoPE (for `wq_b`, zero extra barrier!)
+struct Fp8Gemm2rRopeParams {
+    uint n;
+    uint k;
+    uint s_stride;
+    uint head_dim;
+    uint rope_dim;
+};
+
+template <uint N_TOK>
+kernel void dsv41_fp8_b32_gemm_2r_rope_bf16_impl(
+    device const bfloat* x [[buffer(0)]],
+    device const uchar* w [[buffer(1)]],
+    device const uchar* scale [[buffer(2)]],
+    device bfloat* y [[buffer(3)]],
+    device const float* cos_tbl [[buffer(4)]],
+    device const float* sin_tbl [[buffer(5)]],
+    device const uint* pos_ids [[buffer(6)]],
+    constant Fp8Gemm2rRopeParams& p [[buffer(7)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    uint t_base = tgid.y * N_TOK;
+    uint n0 = tgid.x * 8u + sg * 2u;
+    uint n1 = n0 + 1u;
+    if (n0 >= p.n) return;
+    bool ok1 = (n1 < p.n);
+
+    ulong k_u64 = ulong(p.k);
+    ulong n_u64 = ulong(p.n);
+    ulong x_base0 = ulong(t_base) * k_u64;
+    ulong y_off0 = ulong(t_base) * n_u64 + ulong(n0);
+    ulong w_base0 = ulong(n0) * k_u64;
+    ulong w_base1 = ok1 ? (w_base0 + k_u64) : w_base0;
+    ulong s_row_base = ulong(n0 >> 5u) * ulong(p.s_stride);
+
+    uint n_blk_k = p.k >> 5u;
+    uint blk_off = lane >> 3u;
+    uint elem_off = lane << 2u;
+
+    float a[N_TOK];
+    float b[N_TOK];
+    #pragma unroll
+    for (uint i = 0u; i < N_TOK; ++i) { a[i] = 0.0f; b[i] = 0.0f; }
+
+    for (uint bk4 = 0u; bk4 < n_blk_k; bk4 += 4u) {
+        float sc = fp8_ue8m0_f32(scale[s_row_base + ulong(bk4 + blk_off)]);
+        ulong col64 = ulong((bk4 << 5u) + elem_off);
+        float4 fwa = fp8_decode4_sc(*(device const uchar4*)(&w[w_base0 + col64]), sc);
+        float4 fwb = fp8_decode4_sc(*(device const uchar4*)(&w[w_base1 + col64]), sc);
+        ulong xo = x_base0 + col64;
+        #pragma unroll
+        for (uint i = 0u; i < N_TOK; ++i) {
+            float4 xv = float4(*(device const bfloat4*)(&x[xo + k_u64 * ulong(i)]));
+            a[i] += dot(xv, fwa);
+            b[i] += dot(xv, fwb);
+        }
+    }
+
+    uint ch = n0 % p.head_dim;
+    uint rope_start = p.head_dim - p.rope_dim;
+    bool do_rope = ok1 && (ch >= rope_start);
+    uint half_rope = p.rope_dim >> 1u;
+    uint pair = (ch >= rope_start) ? ((ch - rope_start) >> 1u) : 0u;
+
+    #pragma unroll
+    for (uint i = 0u; i < N_TOK; ++i) {
+        float sa = simd_sum(a[i]);
+        float sb = simd_sum(b[i]);
+        if (lane == 0u) {
+            ulong di0 = y_off0 + n_u64 * ulong(i);
+            if (do_rope) {
+                ulong cs_idx = ulong(pos_ids[t_base + i]) * ulong(half_rope) + ulong(pair);
+                float c = cos_tbl[cs_idx];
+                float s = sin_tbl[cs_idx];
+                float ra = fma(sa, c, -sb * s);
+                float rb = fma(sa, s,  sb * c);
+                y[di0]       = bfloat(ra);
+                y[di0 + 1ul] = bfloat(rb);
+            } else {
+                y[di0] = bfloat(sa);
+                if (ok1) y[di0 + 1ul] = bfloat(sb);
+            }
+        }
+    }
+}
+
+#define INST_FP8_2R_ROPE(NT) \
+    template [[host_name("dsv41_fp8_b32_gemm_2r_rope_bf16_t" #NT)]] \
+    kernel void dsv41_fp8_b32_gemm_2r_rope_bf16_impl<NT>( \
+        device const bfloat*, device const uchar*, device const uchar*, device bfloat*, \
+        device const float*, device const float*, device const uint*, \
+        constant Fp8Gemm2rRopeParams&, uint2, uint, uint);
+
+INST_FP8_2R_ROPE(1)
+INST_FP8_2R_ROPE(2)
+INST_FP8_2R_ROPE(3)
+INST_FP8_2R_ROPE(4)
+INST_FP8_2R_ROPE(5)
+INST_FP8_2R_ROPE(6)
+INST_FP8_2R_ROPE(7)
+INST_FP8_2R_ROPE(8)
+
 // ---------------------------------------------------------------------------
 // 2. 2-Row-Per-SG Grouped FP8 GEMM (`wo_a`, group_in % 128 == 0, o_rank % 2 == 0)
 // ---------------------------------------------------------------------------
@@ -688,6 +792,135 @@ kernel void dsv41_fp8_b32_gemm_m4_impl<128u, 64u, 64u>(
     device const bfloat*, device const uchar*, device const uchar*, device bfloat*,
     constant Fp8GemmM4Params&, uint2, uint);
 
+struct Fp8GemmM4RopeParams {
+    uint m;
+    uint n;
+    uint k;
+    uint s_stride;
+    uint head_dim;
+    uint rope_dim;
+};
+
+kernel void dsv41_fp8_b32_gemm_m4_64x32x64_rope(
+    device const bfloat* x [[buffer(0)]],
+    device const uchar* w [[buffer(1)]],
+    device const uchar* sc [[buffer(2)]],
+    device bfloat* y [[buffer(3)]],
+    device const float* cos_tbl [[buffer(4)]],
+    device const float* sin_tbl [[buffer(5)]],
+    device const uint* pos_ids [[buffer(6)]],
+    constant Fp8GemmM4RopeParams& p [[buffer(7)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    constexpr uint BM = 64u;
+    constexpr uint BN = 32u;
+    constexpr uint BK = 64u;
+    uint m0 = tgid.y * BM;
+    uint n0 = tgid.x * BN;
+    if (m0 >= p.m || n0 >= p.n) return;
+
+    threadgroup bfloat s_w_all[2 * BN * BK];
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        BM, BN, BK, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate
+    );
+    mpp::tensor_ops::matmul2d<desc, execution_simdgroups<4>> op;
+    auto tA0 = tensor<device bfloat, dextents<int, 2>, tensor_inline>(
+        const_cast<device bfloat*>(x) + ulong(m0) * ulong(p.k),
+        dextents<int, 2>(int(p.k), int(p.m - m0))
+    );
+    auto tB0 = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(s_w_all, dextents<int, 2>(BK, BN));
+    auto tB1 = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(s_w_all + BN * BK, dextents<int, 2>(BK, BN));
+    auto c_coop = op.template get_destination_cooperative_tensor<decltype(tA0.slice(0, 0)), decltype(tB0), float>();
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < c_coop.get_capacity(); ++i) {
+        if (c_coop.is_valid_element(i)) c_coop[i] = 0.0f;
+    }
+
+    uint w_row_l = tid >> 2u;
+    uint w_col_l = (tid & 3u) * 16u;
+    uint w_row_g = n0 + w_row_l;
+    ulong ku = ulong(p.k);
+    ulong s_row = ulong(w_row_g >> 5u) * ulong(p.s_stride);
+    uint buf = 0u;
+
+    for (uint k0 = 0u; k0 < p.k; k0 += BK) {
+        threadgroup bfloat* s_w = s_w_all + buf * (BN * BK);
+        uint k_col = k0 + w_col_l;
+        threadgroup bfloat4* sw4 = (threadgroup bfloat4*)(&s_w[w_row_l * BK + w_col_l]);
+        if (w_row_g < p.n && k_col < p.k) {
+            float sf = fp8_ue8m0_f32(sc[s_row + ulong(k_col >> 5u)]);
+            device const uchar4* wp4 = (device const uchar4*)(w + ulong(w_row_g) * ku + ulong(k_col));
+            #pragma unroll
+            for (uint j = 0u; j < 4u; ++j) {
+                uchar4 wv = wp4[j];
+                sw4[j] = bfloat4(float4(
+                    float(FP8_E4M3_H256[wv.x]),
+                    float(FP8_E4M3_H256[wv.y]),
+                    float(FP8_E4M3_H256[wv.z]),
+                    float(FP8_E4M3_H256[wv.w])
+                ) * sf);
+            }
+        } else {
+            #pragma unroll
+            for (uint j = 0u; j < 4u; ++j) sw4[j] = bfloat4(0.0bf);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto tA = tA0.slice(int(k0), 0);
+        if (buf == 0u) op.run(tA, tB0, c_coop);
+        else           op.run(tA, tB1, c_coop);
+        buf ^= 1u;
+    }
+
+    ulong nu = ulong(p.n);
+    uint ch0 = n0 % p.head_dim;
+    uint rope_start = p.head_dim - p.rope_dim;
+    if (p.rope_dim > 0u && ch0 + BN > rope_start) {
+        // Reuse 8 KiB `s_w_all` (== 64 * 32 floats) to rotate adjacent tail (2j, 2j+1) pairs cleanly.
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup float* s_c = (threadgroup float*)s_w_all;
+        auto tC = tensor<threadgroup float, dextents<int, 2>, tensor_inline>(s_c, dextents<int, 2>(int(BN), int(BM)));
+        c_coop.store(tC);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint half_rope = p.rope_dim >> 1u;
+        uint pairs_per_row = BN >> 1u; // 16
+        uint m_lim = min(BM, p.m - m0);
+        for (uint pidx = tid; pidx < m_lim * pairs_per_row; pidx += 128u) {
+            uint lm = pidx >> 4u;
+            uint lp = pidx & 15u;
+            uint gn = n0 + lp * 2u;
+            if (gn < p.n) {
+                float a = s_c[lm * BN + lp * 2u];
+                float b = s_c[lm * BN + lp * 2u + 1u];
+                uint ch = ch0 + lp * 2u;
+                if (ch >= rope_start && gn + 1u < p.n) {
+                    ulong cs_idx = ulong(pos_ids[m0 + lm]) * ulong(half_rope) + ulong((ch - rope_start) >> 1u);
+                    float c = cos_tbl[cs_idx];
+                    float s = sin_tbl[cs_idx];
+                    float ra = fma(a, c, -b * s);
+                    float rb = fma(a, s,  b * c);
+                    a = ra; b = rb;
+                }
+                ulong di = ulong(m0 + lm) * nu + ulong(gn);
+                y[di] = bfloat(a);
+                if (gn + 1u < p.n) y[di + 1ul] = bfloat(b);
+            }
+        }
+    } else {
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < c_coop.get_capacity(); ++i) {
+            if (c_coop.is_valid_element(i)) {
+                auto idx = c_coop.get_multidimensional_index(i);
+                uint gm = m0 + uint(idx[1]);
+                uint gn = n0 + uint(idx[0]);
+                if (gm < p.m && gn < p.n) {
+                    y[ulong(gm) * nu + ulong(gn)] = bfloat(c_coop[i]);
+                }
+            }
+        }
+    }
+}
+
 struct GroupedFp8M4Params {
     uint m;
     uint o_groups;
@@ -1185,6 +1418,27 @@ struct Fp8Gemm2rParams {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+struct Fp8Gemm2rRopeParams {
+    n: u32,
+    k: u32,
+    s_stride: u32,
+    head_dim: u32,
+    rope_dim: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Fp8GemmM4RopeParams {
+    m: u32,
+    n: u32,
+    k: u32,
+    s_stride: u32,
+    head_dim: u32,
+    rope_dim: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 struct GroupedFp82rParams {
     o_groups: u32,
     o_rank: u32,
@@ -1258,9 +1512,11 @@ fn build_t1_to_t8(dev: &MetalDevice, lib: &MetalLibrary, base: &str) -> Result<[
 pub(super) struct Dsv41MetalFp8Fast {
     _lib: MetalLibrary,
     gemm_2r_bf16: [MetalPipeline; 8],
+    gemm_2r_rope_bf16: [MetalPipeline; 8],
     grouped_2r_bf16: [MetalPipeline; 8],
     gate_up_swiglu_lut_bf16: [MetalPipeline; 8],
     gemm_m4_64x32: Option<MetalPipeline>,
+    gemm_m4_64x32_rope: Option<MetalPipeline>,
     gemm_m4_128x64: Option<MetalPipeline>,
     grouped_m4_64x32: Option<MetalPipeline>,
     grouped_m4_128x64: Option<MetalPipeline>,
@@ -1290,6 +1546,7 @@ impl Dsv41MetalFp8Fast {
         };
         Ok(Self {
             gemm_2r_bf16: build_t1_to_t8(dev, &lib, "dsv41_fp8_b32_gemm_2r_bf16")?,
+            gemm_2r_rope_bf16: build_t1_to_t8(dev, &lib, "dsv41_fp8_b32_gemm_2r_rope_bf16")?,
             grouped_2r_bf16: build_t1_to_t8(dev, &lib, "dsv41_grouped_fp8_2r_bf16")?,
             gate_up_swiglu_lut_bf16: build_t1_to_t8(
                 dev,
@@ -1297,6 +1554,7 @@ impl Dsv41MetalFp8Fast {
                 "dsv41_fp8_gate_up_swiglu_lut_bf16",
             )?,
             gemm_m4_64x32: opt_m4("dsv41_fp8_b32_gemm_m4_64x32x64")?,
+            gemm_m4_64x32_rope: opt_m4("dsv41_fp8_b32_gemm_m4_64x32x64_rope")?,
             gemm_m4_128x64: opt_m4("dsv41_fp8_b32_gemm_m4_128x64x64")?,
             grouped_m4_64x32: opt_m4("dsv41_grouped_fp8_m4_64x32x64")?,
             grouped_m4_128x64: opt_m4("dsv41_grouped_fp8_m4_128x64x64")?,
@@ -1316,6 +1574,96 @@ impl Dsv41MetalFp8Fast {
 
     pub(super) const fn has_mhc_proj_m4(&self) -> bool {
         self.mhc_proj_m4_64x32.is_some() && self.mhc_row_sumsq_bf16.is_some()
+    }
+
+    /// Fused `wq_b` FP8 GEMM + interleaved partial forward `RoPE` (`m < 192` uses fused `t1..t8`
+    /// or Metal 4 `64x32x64_rope`, returning `true`; `m >= 192` returns `false` so caller uses
+    /// `128x64` M4 + standalone `rope_q`).
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::many_single_char_names,
+        reason = "fused FP8 GEMM + partial RoPE ABI"
+    )]
+    pub(super) fn try_gemm_2r_bf16_rope(
+        &self,
+        cmd: &mut MetalCmdEncoder,
+        x: (&MetalBuffer, u64),
+        w: (&MetalBuffer, u64),
+        scale: (&MetalBuffer, u64),
+        y: (&MetalBuffer, u64),
+        cos_tbl: (&MetalBuffer, u64),
+        sin_tbl: (&MetalBuffer, u64),
+        pos_ids: (&MetalBuffer, u64),
+        m: usize,
+        n: usize,
+        k: usize,
+        s_stride: usize,
+        head_dim: usize,
+        rope_dim: usize,
+    ) -> bool {
+        if m == 0
+            || n == 0
+            || m >= 192
+            || !head_dim.is_multiple_of(32)
+            || !rope_dim.is_multiple_of(2)
+        {
+            return false;
+        }
+        if ((m >= FP8_M4_MIN_M && n >= 4096) || m >= 48)
+            && k.is_multiple_of(64)
+            && let Some(ref pso) = self.gemm_m4_64x32_rope
+        {
+            cmd.dispatch(
+                pso,
+                ((n as u32).div_ceil(32), (m as u32).div_ceil(64), 1),
+                (128, 1, 1),
+                &[x, w, scale, y, cos_tbl, sin_tbl, pos_ids],
+                Some(&Fp8GemmM4RopeParams {
+                    m: m as u32,
+                    n: n as u32,
+                    k: k as u32,
+                    s_stride: s_stride as u32,
+                    head_dim: head_dim as u32,
+                    rope_dim: rope_dim as u32,
+                }),
+            );
+            return true;
+        }
+        if !k.is_multiple_of(128) {
+            return false;
+        }
+        let mut t = 0usize;
+        while t < m {
+            let chunk = (m - t).min(8);
+            let n_tiles = if chunk == 8 { (m - t) / 8 } else { 1 };
+            let rows = n_tiles * chunk;
+            let x_off = x.1 + (t * k * size_of::<u16>()) as u64;
+            let y_off = y.1 + (t * n * size_of::<u16>()) as u64;
+            let p_off = pos_ids.1 + (t * size_of::<u32>()) as u64;
+            cmd.dispatch(
+                &self.gemm_2r_rope_bf16[chunk - 1],
+                ((n as u32).div_ceil(8), n_tiles as u32, 1),
+                (128, 1, 1),
+                &[
+                    (x.0, x_off),
+                    w,
+                    scale,
+                    (y.0, y_off),
+                    cos_tbl,
+                    sin_tbl,
+                    (pos_ids.0, p_off),
+                ],
+                Some(&Fp8Gemm2rRopeParams {
+                    n: n as u32,
+                    k: k as u32,
+                    s_stride: s_stride as u32,
+                    head_dim: head_dim as u32,
+                    rope_dim: rope_dim as u32,
+                }),
+            );
+            t += rows;
+        }
+        true
     }
 
     #[expect(

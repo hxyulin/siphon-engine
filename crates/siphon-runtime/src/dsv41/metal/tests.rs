@@ -1951,3 +1951,171 @@ fn dsv41_metal_batched_decode_matches_single_stream() {
         cur_toks = batch_ids;
     }
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end hc=4 hd=512 FP8 wq_b macro-fusion CPU parity test"
+)]
+fn dsv41_metal_macro_fused_hc4_fp8_wqb_hd512_matches_cpu() {
+    use crate::dsv41::weights::Dsv41LinearWeight;
+    use crate::nvfp4_host::{bf16_bits_to_f32, fp8_e4m3_to_f32};
+
+    let f32_to_fp8_e4m3_bits = |v: f32| -> u8 {
+        let sign = if v.is_sign_negative() { 0x80u8 } else { 0u8 };
+        let a = v.abs().min(448.0);
+        let mut best_b = 0u8;
+        let mut best_err = f32::INFINITY;
+        for b in 0u8..127u8 {
+            let err = (fp8_e4m3_to_f32(b) - a).abs();
+            if err < best_err {
+                best_err = err;
+                best_b = b;
+            }
+        }
+        sign | best_b
+    };
+
+    let encode_fp8_b32 = |w: &Dsv41LinearWeight| -> Dsv41LinearWeight {
+        let Dsv41LinearWeight::Bf16 {
+            data,
+            out_dim,
+            in_dim,
+        } = w
+        else {
+            panic!("expected Bf16 linear weight");
+        };
+        let n_rb = out_dim.div_ceil(32);
+        let s_stride = in_dim.div_ceil(32);
+        let mut weight = vec![0u8; out_dim * in_dim];
+        let mut scale = vec![127u8; n_rb * s_stride];
+        for rb in 0..n_rb {
+            let r0 = rb * 32;
+            let r1 = (r0 + 32).min(*out_dim);
+            for cb in 0..s_stride {
+                let c0 = cb * 32;
+                let c1 = (c0 + 32).min(*in_dim);
+                let mut amax = 0.0f32;
+                for r in r0..r1 {
+                    for c in c0..c1 {
+                        amax = amax.max(bf16_bits_to_f32(data[r * *in_dim + c]).abs());
+                    }
+                }
+                let ratio = (amax / 448.0).max(1.0e-30);
+                let exp_i = u8::try_from((ratio.log2().ceil() as i32 + 127).clamp(1, 254))
+                    .expect("clamped 1..=254");
+                scale[rb * s_stride + cb] = exp_i;
+                let inv_sc = 1.0 / f32::from_bits(u32::from(exp_i) << 23);
+                for r in r0..r1 {
+                    for c in c0..c1 {
+                        let v = bf16_bits_to_f32(data[r * *in_dim + c]) * inv_sc;
+                        weight[r * *in_dim + c] = f32_to_fp8_e4m3_bits(v);
+                    }
+                }
+            }
+        }
+        Dsv41LinearWeight::Fp8B32Ue8m0 {
+            weight,
+            scale,
+            out_dim: *out_dim,
+            in_dim: *in_dim,
+        }
+    };
+
+    let mut cfg = Dsv41Config::synthetic_small();
+    cfg.vocab_size = 32;
+    cfg.image_token_id = 31;
+    cfg.dspark_noise_token_id = 30;
+    cfg.engram_compressed_vocab_size = 32;
+    cfg.hc_mult = 4;
+    cfg.hidden_size = 512;
+    cfg.moe_intermediate_size = 128;
+    cfg.num_hidden_layers = 4;
+    cfg.num_nextn_predict_layers = 0;
+    cfg.num_attention_heads = 8; // n = 8 * 512 = 4096 -> triggers M4 64x32x64_rope at m >= 12!
+    cfg.head_dim = 512;
+    cfg.qk_rope_head_dim = 64;
+    cfg.index_head_dim = 128;
+    cfg.q_lora_rank = 128; // k % 128 == 0 -> triggers fused 2r_rope & M4_rope!
+    cfg.o_groups = 2;
+    cfg.o_lora_rank = 128;
+    cfg.sliding_window = 16;
+    cfg.compress_ratios = vec![0, 1, 2, 2];
+    cfg.kv_source_layer_ids = vec![1, 2];
+    cfg.index_source_layer_ids = vec![1, 2, 3];
+    cfg.candidate_source_layer_id = Some(2);
+    cfg.engram_layer_ids = vec![1]; // tests Engram transition (prev_fused_attn_pre=false) AND non-Engram transitions!
+    cfg.dspark_block_size = 0;
+    cfg.dspark_target_layer_ids = Vec::new();
+
+    let mut raw = Dsv41ModelWeights::new_synthetic(&cfg, 0x4444_5120);
+    for lw in &mut raw.layers {
+        lw.attn.wq_a = encode_fp8_b32(&lw.attn.wq_a);
+        lw.attn.wq_b = encode_fp8_b32(&lw.attn.wq_b);
+        lw.attn.wkv = encode_fp8_b32(&lw.attn.wkv);
+        lw.attn.wo_a = encode_fp8_b32(&lw.attn.wo_a);
+        lw.attn.wo_b = encode_fp8_b32(&lw.attn.wo_b);
+        lw.ffn.shared_w1 = encode_fp8_b32(&lw.ffn.shared_w1);
+        lw.ffn.shared_w2 = encode_fp8_b32(&lw.ffn.shared_w2);
+        lw.ffn.shared_w3 = encode_fp8_b32(&lw.ffn.shared_w3);
+    }
+    let weights = Arc::new(raw);
+    let cpu_eng = Dsv41CpuEngine::new(Arc::clone(&weights)).expect("cpu engine");
+    let mut cpu_st = cpu_eng.new_state().expect("cpu state");
+    let metal_eng = Dsv41MetalEngine::from_weights(
+        Arc::clone(&weights),
+        Dsv41MetalOptions {
+            kv_nvfp4: true,
+            int8_lm_head: false,
+            host_embed: true,
+            nocopy_mmap: true,
+            load_dspark: false,
+        },
+    )
+    .expect("metal engine");
+    let mut metal_st = metal_eng.new_state().expect("metal state");
+
+    // 1. m=18 prefill (exercises m4_64x32x64_rope + 32Q M4 attn + hc=4 macro-fusions + Engram).
+    let prompt: Vec<u32> = (0u32..18u32).map(|i| (i * 5 + 3) % 30).collect();
+    let cap_all = Dsv41CaptureOpts {
+        full_logits: true,
+        ..Dsv41CaptureOpts::default()
+    };
+    let c_pf = cpu_eng
+        .forward_tokens(&mut cpu_st, &prompt, 0, &cap_all)
+        .expect("cpu prefill");
+    let m_pf = metal_eng
+        .forward_tokens_metal(&mut metal_st, &prompt, 0, &cap_all)
+        .expect("metal prefill");
+    let c_pf_l = c_pf.logits.as_ref().expect("cpu logits");
+    let m_pf_l = m_pf.logits.as_ref().expect("metal logits");
+    let cos_pf = cosine_sim(c_pf_l, m_pf_l);
+    let diff_pf = max_abs_diff(c_pf_l, m_pf_l);
+    eprintln!("[macro-fused hc4 fp8 wqb] m=18 prefill: cos={cos_pf:.6} max_diff={diff_pf:.5}");
+    assert!(cos_pf > 0.995, "m=18 prefill cos too low: {cos_pf}");
+
+    // 2. m=5 verify (exercises 2r_rope_t5 + 2Q attn + wkv_norm_rope_swa + hc4 macro-fusions).
+    let draft5 = [4u32, 9, 14, 19, 24];
+    let c5 = cpu_eng
+        .forward_tokens(&mut cpu_st, &draft5, 18, &cap_all)
+        .expect("cpu T=5");
+    let m5 = metal_eng
+        .forward_tokens_metal(&mut metal_st, &draft5, 18, &cap_all)
+        .expect("metal T=5");
+    let cos5 = cosine_sim(c5.logits.as_ref().unwrap(), m5.logits.as_ref().unwrap());
+    let diff5 = max_abs_diff(c5.logits.as_ref().unwrap(), m5.logits.as_ref().unwrap());
+    eprintln!("[macro-fused hc4 fp8 wqb] m=5 verify: cos={cos5:.6} max_diff={diff5:.5}");
+    assert!(cos5 > 0.995, "m=5 verify cos too low: {cos5}");
+
+    // 3. m=1 decode (exercises 2r_rope_t1 + 1Q attn + wkv_norm_rope_swa + hc4 macro-fusions).
+    let c1 = cpu_eng
+        .forward_tokens(&mut cpu_st, &[7], 23, &cap_all)
+        .expect("cpu T=1");
+    let m1 = metal_eng
+        .forward_tokens_metal(&mut metal_st, &[7], 23, &cap_all)
+        .expect("metal T=1");
+    let cos1 = cosine_sim(c1.logits.as_ref().unwrap(), m1.logits.as_ref().unwrap());
+    let diff1 = max_abs_diff(c1.logits.as_ref().unwrap(), m1.logits.as_ref().unwrap());
+    eprintln!("[macro-fused hc4 fp8 wqb] m=1 decode: cos={cos1:.6} max_diff={diff1:.5}");
+    assert!(cos1 > 0.995, "m=1 decode cos too low: {cos1}");
+}

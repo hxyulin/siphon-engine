@@ -233,7 +233,7 @@ impl Dsv41MetalSpecSession {
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|&v| v > 0)
-            .unwrap_or(512);
+            .unwrap_or(1024);
         ensure!(!prompt.is_empty(), "prompt must be non-empty");
         self.reset();
         let is_greedy = self.sampling.temperature <= 0.0;

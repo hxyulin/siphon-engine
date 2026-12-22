@@ -746,6 +746,29 @@ kernel void dsv41_t16_w2_prefill_m4_impl<3u, 32u>(
     device const bfloat*, device const float*, device const uint*, device const uint*,
     device const uint*, device const uint*, device const uchar*, device const half*,
     device const uchar*, device bfloat*, constant T16PrefillW2Params&, uint3, uint);
+
+template [[host_name("dsv41_t16_k2_gu_prefill_m4_64")]]
+kernel void dsv41_t16_gu_prefill_m4_impl<2u, 64u>(
+    device const bfloat*, device const uint*, device const uint*, device const uint*,
+    device const uint*, device const uchar*, device const half*, device const uchar*,
+    device const half*, device const uchar*, device bfloat*, constant T16PrefillGuParams&,
+    uint3, uint);
+template [[host_name("dsv41_t16_k3_gu_prefill_m4_64")]]
+kernel void dsv41_t16_gu_prefill_m4_impl<3u, 64u>(
+    device const bfloat*, device const uint*, device const uint*, device const uint*,
+    device const uint*, device const uchar*, device const half*, device const uchar*,
+    device const half*, device const uchar*, device bfloat*, constant T16PrefillGuParams&,
+    uint3, uint);
+template [[host_name("dsv41_t16_k2_w2_prefill_m4_64")]]
+kernel void dsv41_t16_w2_prefill_m4_impl<2u, 64u>(
+    device const bfloat*, device const float*, device const uint*, device const uint*,
+    device const uint*, device const uint*, device const uchar*, device const half*,
+    device const uchar*, device bfloat*, constant T16PrefillW2Params&, uint3, uint);
+template [[host_name("dsv41_t16_k3_w2_prefill_m4_64")]]
+kernel void dsv41_t16_w2_prefill_m4_impl<3u, 64u>(
+    device const bfloat*, device const float*, device const uint*, device const uint*,
+    device const uint*, device const uint*, device const uchar*, device const half*,
+    device const uchar*, device bfloat*, constant T16PrefillW2Params&, uint3, uint);
 #endif
 "#;
 
@@ -823,9 +846,11 @@ pub(super) struct Dsv41MetalT16Prefill {
     gu_sc_r2: [MetalPipeline; 2],         // K=2, K=3 (bc = 1..4)
     w2_ep_r4: [MetalPipeline; 2],         // K=2, K=3 (bc = 1..4)
     gu_m4: [Option<MetalPipeline>; 2],    // K=2, K=3 (BM=16, bc = 5..16)
-    gu_m4_32: [Option<MetalPipeline>; 2], // K=2, K=3 (BM=32, bc >= 17)
+    gu_m4_32: [Option<MetalPipeline>; 2], // K=2, K=3 (BM=32, bc = 17..32)
+    gu_m4_64: [Option<MetalPipeline>; 2], // K=2, K=3 (BM=64, bc >= 33)
     w2_m4: [Option<MetalPipeline>; 2],    // K=2, K=3 (BM=16, bc = 5..16)
-    w2_m4_32: [Option<MetalPipeline>; 2], // K=2, K=3 (BM=32, bc >= 17)
+    w2_m4_32: [Option<MetalPipeline>; 2], // K=2, K=3 (BM=32, bc = 17..32)
+    w2_m4_64: [Option<MetalPipeline>; 2], // K=2, K=3 (BM=64, bc >= 33)
     slot_combine_bf16: MetalPipeline,
 }
 
@@ -845,7 +870,7 @@ impl Dsv41MetalT16Prefill {
             dev.create_pipeline(&lib, "dsv41_t16_k2_w2_prefill_ep_r4")?,
             dev.create_pipeline(&lib, "dsv41_t16_k3_w2_prefill_ep_r4")?,
         ];
-        let (gu_m4, gu_m4_32, w2_m4, w2_m4_32) = if is_m4 {
+        let (gu_m4, gu_m4_32, gu_m4_64, w2_m4, w2_m4_32, w2_m4_64) = if is_m4 {
             (
                 [
                     Some(dev.create_pipeline(&lib, "dsv41_t16_k2_gu_prefill_m4")?),
@@ -856,6 +881,10 @@ impl Dsv41MetalT16Prefill {
                     Some(dev.create_pipeline(&lib, "dsv41_t16_k3_gu_prefill_m4_32")?),
                 ],
                 [
+                    Some(dev.create_pipeline(&lib, "dsv41_t16_k2_gu_prefill_m4_64")?),
+                    Some(dev.create_pipeline(&lib, "dsv41_t16_k3_gu_prefill_m4_64")?),
+                ],
+                [
                     Some(dev.create_pipeline(&lib, "dsv41_t16_k2_w2_prefill_m4")?),
                     Some(dev.create_pipeline(&lib, "dsv41_t16_k3_w2_prefill_m4")?),
                 ],
@@ -863,9 +892,20 @@ impl Dsv41MetalT16Prefill {
                     Some(dev.create_pipeline(&lib, "dsv41_t16_k2_w2_prefill_m4_32")?),
                     Some(dev.create_pipeline(&lib, "dsv41_t16_k3_w2_prefill_m4_32")?),
                 ],
+                [
+                    Some(dev.create_pipeline(&lib, "dsv41_t16_k2_w2_prefill_m4_64")?),
+                    Some(dev.create_pipeline(&lib, "dsv41_t16_k3_w2_prefill_m4_64")?),
+                ],
             )
         } else {
-            ([None, None], [None, None], [None, None], [None, None])
+            (
+                [None, None],
+                [None, None],
+                [None, None],
+                [None, None],
+                [None, None],
+                [None, None],
+            )
         };
         let slot_combine_bf16 = dev.create_pipeline(&lib, "dsv41_t16_slot_combine_bf16")?;
         Ok(Self {
@@ -875,8 +915,10 @@ impl Dsv41MetalT16Prefill {
             w2_ep_r4,
             gu_m4,
             gu_m4_32,
+            gu_m4_64,
             w2_m4,
             w2_m4_32,
+            w2_m4_64,
             slot_combine_bf16,
             _lib: lib,
         })
@@ -908,7 +950,11 @@ impl Dsv41MetalT16Prefill {
         );
     }
 
-    #[expect(clippy::too_many_arguments, reason = "T16 prefill Gate+Up ABI")]
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "T16 prefill 4-bucket Gate+Up ABI"
+    )]
     pub(super) fn gate_up_swiglu(
         &self,
         cmd: &mut MetalCmdEncoder,
@@ -967,9 +1013,11 @@ impl Dsv41MetalT16Prefill {
             }),
         );
         // Bucket B: Direct-Device-A Metal 4 (BM=16, BN=32, BK=64, gz=1) for bc in [5, 17).
-        // Bucket C: Direct-Device-A Metal 4 (BM=32, BN=32, BK=64) for hot experts bc >= 17
-        // (halves T16 weight decodes & barriers vs BM=16 -> 1.51x faster on hot experts!).
+        // Bucket C: Direct-Device-A Metal 4 (BM=32, BN=32, BK=64, gz=1) for bc in [17, 33).
+        // Bucket D: Direct-Device-A Metal 4 (BM=64, BN=32, BK=64) for super-hot experts bc >= 33
+        // (1.55x faster than BM=32 on M=64 by halving T16 LUT weight decodes again!).
         let use_m4_32 = use_m4 && self.gu_m4_32[k_idx].is_some() && num_tokens >= 17;
+        let use_m4_64 = use_m4_32 && self.gu_m4_64[k_idx].is_some() && num_tokens >= 33;
         if use_m4 && let Some(ref pso) = self.gu_m4[k_idx] {
             let gz = if use_m4_32 {
                 1
@@ -995,7 +1043,11 @@ impl Dsv41MetalT16Prefill {
             );
         }
         if use_m4_32 && let Some(ref pso) = self.gu_m4_32[k_idx] {
-            let gz = ((num_tokens as u32).div_ceil(32)).clamp(1, 4);
+            let gz = if use_m4_64 {
+                1
+            } else {
+                ((num_tokens as u32).div_ceil(32)).clamp(1, 4)
+            };
             cmd.dispatch(
                 pso,
                 ((inter_dim as u32).div_ceil(32), max_unique, gz),
@@ -1009,6 +1061,26 @@ impl Dsv41MetalT16Prefill {
                     group_shift,
                     swiglu_limit,
                     min_bc: 17,
+                    max_bc_excl: if use_m4_64 { 33 } else { u32::MAX },
+                    grid_z: gz,
+                }),
+            );
+        }
+        if use_m4_64 && let Some(ref pso) = self.gu_m4_64[k_idx] {
+            let gz = ((num_tokens as u32).div_ceil(64)).clamp(1, 4);
+            cmd.dispatch(
+                pso,
+                ((inter_dim as u32).div_ceil(32), max_unique, gz),
+                (128, 1, 1),
+                &bufs,
+                Some(&T16PrefillGuParams {
+                    num_tokens: num_tokens as u32,
+                    topk: topk as u32,
+                    hidden_dim: hidden_dim as u32,
+                    inter_dim: inter_dim as u32,
+                    group_shift,
+                    swiglu_limit,
+                    min_bc: 33,
                     max_bc_excl: u32::MAX,
                     grid_z: gz,
                 }),
@@ -1016,7 +1088,11 @@ impl Dsv41MetalT16Prefill {
         }
     }
 
-    #[expect(clippy::too_many_arguments, reason = "T16 prefill 1x-read W2 ABI")]
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "T16 prefill 4-bucket 1x-read W2 ABI"
+    )]
     pub(super) fn w2_combine(
         &self,
         cmd: &mut MetalCmdEncoder,
@@ -1072,8 +1148,10 @@ impl Dsv41MetalT16Prefill {
             }),
         );
         // Bucket B: Direct-Device-A Metal 4 (BM=16, gz=1) for bc in [5, 17).
-        // Bucket C: Direct-Device-A Metal 4 (BM=32) for hot experts bc >= 17.
+        // Bucket C: Direct-Device-A Metal 4 (BM=32, gz=1) for bc in [17, 33).
+        // Bucket D: Direct-Device-A Metal 4 (BM=64) for super-hot experts bc >= 33.
         let use_m4_32 = use_m4 && self.w2_m4_32[k_idx].is_some() && num_tokens >= 17;
+        let use_m4_64 = use_m4_32 && self.w2_m4_64[k_idx].is_some() && num_tokens >= 33;
         if use_m4 && let Some(ref pso) = self.w2_m4[k_idx] {
             let gz = if use_m4_32 {
                 1
@@ -1098,7 +1176,11 @@ impl Dsv41MetalT16Prefill {
             );
         }
         if use_m4_32 && let Some(ref pso) = self.w2_m4_32[k_idx] {
-            let gz = ((num_tokens as u32).div_ceil(32)).clamp(1, 4);
+            let gz = if use_m4_64 {
+                1
+            } else {
+                ((num_tokens as u32).div_ceil(32)).clamp(1, 4)
+            };
             cmd.dispatch(
                 pso,
                 ((latent_dim as u32).div_ceil(32), max_unique, gz),
@@ -1111,6 +1193,25 @@ impl Dsv41MetalT16Prefill {
                     hidden_dim: hidden_dim as u32,
                     group_shift,
                     min_bc: 17,
+                    max_bc_excl: if use_m4_64 { 33 } else { u32::MAX },
+                    grid_z: gz,
+                }),
+            );
+        }
+        if use_m4_64 && let Some(ref pso) = self.w2_m4_64[k_idx] {
+            let gz = ((num_tokens as u32).div_ceil(64)).clamp(1, 4);
+            cmd.dispatch(
+                pso,
+                ((latent_dim as u32).div_ceil(32), max_unique, gz),
+                (128, 1, 1),
+                &bufs,
+                Some(&T16PrefillW2Params {
+                    num_tokens: num_tokens as u32,
+                    topk: topk as u32,
+                    latent_dim: latent_dim as u32,
+                    hidden_dim: hidden_dim as u32,
+                    group_shift,
+                    min_bc: 33,
                     max_bc_excl: u32::MAX,
                     grid_z: gz,
                 }),

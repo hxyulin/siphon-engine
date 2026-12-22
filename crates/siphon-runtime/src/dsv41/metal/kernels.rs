@@ -12,6 +12,7 @@ use super::fast_ops::Dsv41MetalFastOps;
 use super::fp8_fast::Dsv41MetalFp8Fast;
 use super::fused_ops::Dsv41MetalFusedOps;
 use super::glue::Dsv41MetalGlueKernels;
+use super::macro_fused::Dsv41MetalMacroFused;
 use super::t16_prefill::Dsv41MetalT16Prefill;
 use super::weights::{
     MetalAbsVqCodebooks, MetalExpertWeight, MetalHcWeights, MetalHeadWeight, MetalLinearWeight,
@@ -458,6 +459,7 @@ pub struct Dsv41MetalKernels {
     pub(super) fused: Dsv41MetalFusedOps,
     pub(super) fast: Dsv41MetalFastOps,
     pub(super) fp8_fast: Dsv41MetalFp8Fast,
+    pub(super) macro_fused: Dsv41MetalMacroFused,
     pub(super) t16_prefill: Dsv41MetalT16Prefill,
 }
 
@@ -533,6 +535,7 @@ impl Dsv41MetalKernels {
         let fused = Dsv41MetalFusedOps::compile(dev)?;
         let fast = Dsv41MetalFastOps::compile(dev)?;
         let fp8_fast = Dsv41MetalFp8Fast::compile(dev)?;
+        let macro_fused = Dsv41MetalMacroFused::compile(dev)?;
         let t16_prefill = Dsv41MetalT16Prefill::compile(dev)?;
 
         Ok(Self {
@@ -598,6 +601,7 @@ impl Dsv41MetalKernels {
             fused,
             fast,
             fp8_fast,
+            macro_fused,
             t16_prefill,
             _lib: lib,
         })
@@ -1634,8 +1638,7 @@ impl Dsv41MetalKernels {
 
     #[expect(
         clippy::too_many_arguments,
-        clippy::too_many_lines,
-        reason = "dispatches router + all routed MoE expert formats (BF16, NVFP4-PE, MXFP4, AbsVQ, QTIP-V2, T16 K=2..=8) + shared expert"
+        reason = "forwards to run_moe_inner without deferred hc_ffn Sinkhorn"
     )]
     pub(super) fn run_moe(
         &self,
@@ -1663,6 +1666,84 @@ impl Dsv41MetalKernels {
         norm_topk_prob: bool,
         routed_scaling_factor: f32,
         swiglu_limit: f32,
+        prof: Option<(
+            &crate::metal::device::MetalDevice,
+            &mut super::profile::MetalPhaseProfiler,
+        )>,
+    ) -> Result<bool> {
+        self.run_moe_inner(
+            cmd,
+            moe,
+            absvq_cbs,
+            x_in,
+            router_logits_bf16,
+            router_logits_f32,
+            topk_ids,
+            topk_weights,
+            csr,
+            expert_hidden,
+            sh_gate,
+            sh_up,
+            sh_act,
+            sh_out,
+            out,
+            seq_len,
+            d,
+            inter,
+            topk_exp,
+            scoring_func,
+            gate_temp,
+            norm_topk_prob,
+            routed_scaling_factor,
+            swiglu_limit,
+            None,
+            prof,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        clippy::type_complexity,
+        reason = "dispatches router + all routed MoE expert formats (BF16, NVFP4-PE, MXFP4, AbsVQ, QTIP-V2, T16 K=2..=8) + shared expert + optional deferred hc_ffn Sinkhorn"
+    )]
+    pub(super) fn run_moe_inner(
+        &self,
+        cmd: &mut MetalCmdEncoder,
+        moe: &MetalMoeWeights,
+        absvq_cbs: &MetalAbsVqCodebooks,
+        x_in: &MetalBuffer,
+        router_logits_bf16: &MetalBuffer,
+        router_logits_f32: &MetalBuffer,
+        topk_ids: &MetalBuffer,
+        topk_weights: &MetalBuffer,
+        csr: &MetalMoeCsrScratch,
+        expert_hidden: &MetalBuffer,
+        sh_gate: &MetalBuffer,
+        sh_up: &MetalBuffer,
+        sh_act: &MetalBuffer,
+        sh_out: &MetalBuffer,
+        out: &MetalBuffer,
+        seq_len: usize,
+        d: usize,
+        inter: usize,
+        topk_exp: usize,
+        scoring_func: Dsv41ScoringFunc,
+        gate_temp: f32,
+        norm_topk_prob: bool,
+        routed_scaling_factor: f32,
+        swiglu_limit: f32,
+        deferred_hc_sinkhorn: Option<(
+            &MetalHcWeights,
+            &MetalBuffer,
+            &MetalBuffer,
+            &MetalBuffer,
+            &MetalBuffer,
+            usize,
+            usize,
+            f32,
+            f32,
+        )>,
         mut prof: Option<(
             &crate::metal::device::MetalDevice,
             &mut super::profile::MetalPhaseProfiler,
@@ -1818,6 +1899,15 @@ impl Dsv41MetalKernels {
             p.mark(dev, cmd, "5d_shared_w13_swiglu")?;
         }
         cmd.memory_barrier();
+
+        if let Some((hc_w, mixes_f32, pre_out, post_out, comb_out, hc, iters, hc_eps, rms_eps)) =
+            deferred_hc_sinkhorn
+        {
+            self.encode_hc_sinkhorn(
+                cmd, hc_w, mixes_f32, pre_out, post_out, comb_out, seq_len, hc, d, iters, hc_eps,
+                rms_eps,
+            );
+        }
 
         let scoring_mode: u32 = match scoring_func {
             Dsv41ScoringFunc::Softmax => 0,
