@@ -192,8 +192,18 @@ impl Dsv41MetalBatchSession {
                 }
             }
             if idx_len > 0 {
-                let ib = idx_len * s_ref.index_head_dim * size_of::<u16>();
-                d_ref.index_k.as_bytes_mut()[..ib].copy_from_slice(&s_ref.index_k.as_bytes()[..ib]);
+                if s_ref.index_k_i8 {
+                    let ib = idx_len * s_ref.index_head_dim;
+                    let sb = idx_len * size_of::<u16>();
+                    d_ref.index_k.as_bytes_mut()[..ib]
+                        .copy_from_slice(&s_ref.index_k.as_bytes()[..ib]);
+                    d_ref.index_k_s.as_bytes_mut()[..sb]
+                        .copy_from_slice(&s_ref.index_k_s.as_bytes()[..sb]);
+                } else {
+                    let ib = idx_len * s_ref.index_head_dim * size_of::<u16>();
+                    d_ref.index_k.as_bytes_mut()[..ib]
+                        .copy_from_slice(&s_ref.index_k.as_bytes()[..ib]);
+                }
             }
             if let (Some(sk), Some(dk)) = (&s_ref.comp_kv_state_gpu, &mut d_ref.comp_kv_state_gpu) {
                 dk.as_bytes_mut().copy_from_slice(sk.as_bytes());
@@ -933,15 +943,27 @@ impl Dsv41MetalBatchSession {
                                 continue;
                             }
                             let old_len = self.states[b].layers[kv_src_local].index_k_len;
-                            kernels.fused.copy_bytes_u32(
-                                &mut cmd,
-                                (&scratch.idx_k_normed, b as u64 * idx_k_row_bytes),
-                                (
-                                    &self.states[b].layers[kv_src_local].index_k,
-                                    old_len as u64 * idx_k_row_bytes,
-                                ),
-                                idx_k_row_bytes as usize,
-                            );
+                            if self.states[b].layers[kv_src_local].index_k_i8 {
+                                kernels.fast.quant_index_k_bf16_to_i8(
+                                    &mut cmd,
+                                    (&scratch.idx_k_normed, 0),
+                                    (&self.states[b].layers[kv_src_local].index_k, 0),
+                                    (&self.states[b].layers[kv_src_local].index_k_s, 0),
+                                    1,
+                                    b,
+                                    old_len,
+                                );
+                            } else {
+                                kernels.fused.copy_bytes_u32(
+                                    &mut cmd,
+                                    (&scratch.idx_k_normed, b as u64 * idx_k_row_bytes),
+                                    (
+                                        &self.states[b].layers[kv_src_local].index_k,
+                                        old_len as u64 * idx_k_row_bytes,
+                                    ),
+                                    idx_k_row_bytes as usize,
+                                );
+                            }
                             self.states[b].layers[kv_src_local].index_k_len = old_len + 1;
                         }
                         cmd.memory_barrier();
@@ -1033,17 +1055,31 @@ impl Dsv41MetalBatchSession {
                                 }
                             } else {
                                 let sc_off = (b * scores_stride * size_of::<f32>()) as u64;
-                                kernels.dispatch_indexer_score(
-                                    &mut cmd,
-                                    (&scratch.idx_q, b as u64 * idx_q_tok_bytes),
-                                    (&self.states[b].layers[kv_src_local].index_k, 0),
-                                    (&scratch.idx_w_f32, b as u64 * idx_w_tok_bytes),
-                                    (&scratch.scores, sc_off),
-                                    1,
-                                    idx_nh,
-                                    idx_hd,
-                                    comp_len_b,
-                                );
+                                if self.states[b].layers[kv_src_local].index_k_i8 {
+                                    kernels.fast.indexer_score_hd128_i8(
+                                        &mut cmd,
+                                        (&scratch.idx_q, b as u64 * idx_q_tok_bytes),
+                                        (&self.states[b].layers[kv_src_local].index_k, 0),
+                                        (&self.states[b].layers[kv_src_local].index_k_s, 0),
+                                        (&scratch.idx_w_f32, b as u64 * idx_w_tok_bytes),
+                                        (&scratch.scores, sc_off),
+                                        1,
+                                        idx_nh,
+                                        comp_len_b,
+                                    );
+                                } else {
+                                    kernels.dispatch_indexer_score(
+                                        &mut cmd,
+                                        (&scratch.idx_q, b as u64 * idx_q_tok_bytes),
+                                        (&self.states[b].layers[kv_src_local].index_k, 0),
+                                        (&scratch.idx_w_f32, b as u64 * idx_w_tok_bytes),
+                                        (&scratch.scores, sc_off),
+                                        1,
+                                        idx_nh,
+                                        idx_hd,
+                                        comp_len_b,
+                                    );
+                                }
                             }
                         }
                         cmd.memory_barrier();
@@ -1583,14 +1619,20 @@ impl Dsv41MetalBatchSession {
                     d,
                     cfg.rms_norm_eps,
                 )?;
+                let next_lru = engine
+                    .layers
+                    .get(li + 1)
+                    .and_then(|nl| nl.ffn.expert_lru.as_ref());
                 kernels.run_moe_inner(
+                    dev,
                     &mut cmd,
                     &lw.ffn,
+                    next_lru,
                     &engine.absvq_cbs,
                     &scratch.x_in,
                     &scratch.router_logits_bf16,
                     &scratch.router_logits_f32,
-                    &scratch.topk_ids,
+                    &mut scratch.topk_ids,
                     &scratch.topk_weights,
                     &scratch.csr,
                     &scratch.moe_hidden,
@@ -1676,14 +1718,20 @@ impl Dsv41MetalBatchSession {
                     cfg.hc_eps,
                     cfg.rms_norm_eps,
                 );
+                let next_lru = engine
+                    .layers
+                    .get(li + 1)
+                    .and_then(|nl| nl.ffn.expert_lru.as_ref());
                 kernels.run_moe(
+                    dev,
                     &mut cmd,
                     &lw.ffn,
+                    next_lru,
                     &engine.absvq_cbs,
                     &scratch.x_in,
                     &scratch.router_logits_bf16,
                     &scratch.router_logits_f32,
-                    &scratch.topk_ids,
+                    &mut scratch.topk_ids,
                     &scratch.topk_weights,
                     &scratch.csr,
                     &scratch.moe_hidden,

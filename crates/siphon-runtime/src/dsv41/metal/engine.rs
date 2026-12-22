@@ -9,8 +9,12 @@ use half::bf16;
 use siphon_kernels::{CanonicalBundleSpec, CanonicalMoeKind, canonical_bundle_spec_for_dsv41};
 
 use super::dspark::Dsv41MetalDSpark;
+use super::expert_lru::{
+    DEFAULT_METAL_LRU_IO_WORKERS, MetalExpertLruPool, MetalExpertLruStats, MetalLayerExpertLru,
+    host_expert_weight_bytes, plan_layer_slots,
+};
 use super::kernels::Dsv41MetalKernels;
-use super::state::{Dsv41MetalState, MetalLayerKvState, MetalScratchArena};
+use super::state::{Dsv41MetalState, MetalLayerKvState, MetalScratchArena, grow_cap_chunked};
 use super::weights::{
     Dsv41MetalEmbedStore, Dsv41MetalMemStats, MemAccum, MetalAbsVqCodebooks, MetalHeadWeight,
     MetalLayerWeights, MetalShardPool, MetalSlice,
@@ -91,7 +95,7 @@ impl MetalRopeTable {
         if needed <= self.len {
             return Ok(());
         }
-        let next = needed.next_power_of_two().max(self.len * 2).max(256);
+        let next = grow_cap_chunked(self.len, needed);
         let mut cos_h = vec![0.0f32; next * self.half_dim];
         let mut sin_h = vec![0.0f32; next * self.half_dim];
         for pos in 0..next {
@@ -124,6 +128,8 @@ pub struct Dsv41MetalEngine {
     pub(super) engram_token_map: Option<(Vec<i32>, usize)>,
     pub(super) dspark_source: Option<MetalDsparkSource>,
     pub(super) embed: Option<Dsv41MetalEmbedStore>,
+    /// Declared BEFORE `layers` so worker threads shut down before any layer MetalBuffer drops.
+    pub(super) _expert_lru_pool: Option<Arc<MetalExpertLruPool>>,
     pub(super) layers: Vec<MetalLayerWeights>,
     pub(super) final_norm: Option<MetalSlice>,
     pub(super) head: Option<MetalHeadWeight>,
@@ -229,9 +235,41 @@ impl Dsv41MetalEngine {
             .as_ref()
             .map(|w| Dsv41MetalEmbedStore::from_linear(&dev, w, options.host_embed))
             .transpose()?;
+        let use_lru = options.expert_cache_bytes.is_some() || options.expert_cache_slots.is_some();
+        let (expert_lru_pool, layer_slots): (Option<Arc<MetalExpertLruPool>>, Vec<usize>) =
+            if use_lru {
+                let pool = Arc::new(MetalExpertLruPool::new(DEFAULT_METAL_LRU_IO_WORKERS));
+                let mut exp_bytes = Vec::with_capacity(weights.layers.len());
+                let mut n_exps = Vec::with_capacity(weights.layers.len());
+                let mut max_topk = 1usize;
+                for lw in &weights.layers {
+                    let (ne, tk) = cfg.moe_counts_for_layer(lw.layer_id);
+                    max_topk = max_topk.max(tk);
+                    n_exps.push(ne);
+                    let per_exp = (host_expert_weight_bytes(&lw.ffn.experts_w1)
+                        + host_expert_weight_bytes(&lw.ffn.experts_w2)
+                        + host_expert_weight_bytes(&lw.ffn.experts_w3))
+                        / ne.max(1);
+                    exp_bytes.push(per_exp);
+                }
+                let slots = plan_layer_slots(
+                    &exp_bytes,
+                    &n_exps,
+                    max_topk,
+                    options.expert_cache_bytes,
+                    options.expert_cache_slots,
+                );
+                (Some(pool), slots)
+            } else {
+                (None, Vec::new())
+            };
+
         let mut layers = Vec::with_capacity(weights.layers.len());
-        for lw in &weights.layers {
-            layers.push(MetalLayerWeights::from_host(&dev, lw, &cfg)?);
+        for (i, lw) in weights.layers.iter().enumerate() {
+            let lru_cfg = expert_lru_pool
+                .as_ref()
+                .map(|p| (Arc::clone(p), layer_slots[i], options.expert_cache_prefetch));
+            layers.push(MetalLayerWeights::from_host(&dev, lw, &cfg, lru_cfg)?);
         }
         let final_norm = weights
             .norm
@@ -280,6 +318,7 @@ impl Dsv41MetalEngine {
             engram_token_map: weights.engram_token_map.clone(),
             dspark_source,
             embed,
+            _expert_lru_pool: expert_lru_pool,
             layers,
             final_norm,
             head,
@@ -322,7 +361,13 @@ impl Dsv41MetalEngine {
         let bundle_spec = build_bundle_spec(has_bf16, has_absvq, has_mxfp4, has_nvfp4_pe);
         let kernels = Arc::new(Dsv41MetalKernels::compile(&dev, &bundle_spec)?);
 
-        let mut pool = MetalShardPool::new_for_dir(options.nocopy_mmap, dir);
+        let use_lru = (options.expert_cache_bytes.is_some()
+            || options.expert_cache_slots.is_some())
+            && manifest.is_some();
+        // When Expert SLRU is active, do NOT mmap entire multi-GiB safetensors shards into
+        // Metal's residency set just to slice the ~7.5 GiB of dense/attention weights — otherwise
+        // the full 120–225 GiB shards get wired into MTLResidencySet on top of the SLRU slabs!
+        let mut pool = MetalShardPool::new_for_dir(options.nocopy_mmap && !use_lru, dir);
         let is_first = stage_start == 0;
         let is_last = stage_end == cfg.num_hidden_layers;
         let has_dspark_weights = options.load_dspark
@@ -372,8 +417,48 @@ impl Dsv41MetalEngine {
             None
         };
 
+        let (expert_lru_pool, layer_slots): (Option<Arc<MetalExpertLruPool>>, Vec<usize>) =
+            if use_lru {
+                let lru_pool = Arc::new(MetalExpertLruPool::new(DEFAULT_METAL_LRU_IO_WORKERS));
+                let mut exp_bytes = Vec::with_capacity(stage_end - stage_start);
+                let mut n_exps = Vec::with_capacity(stage_end - stage_start);
+                let mut max_topk = 1usize;
+                for l in stage_start..stage_end {
+                    let (ne, tk) = cfg.moe_counts_for_layer(l);
+                    max_topk = max_topk.max(tk);
+                    n_exps.push(ne);
+                    let eb = manifest
+                        .as_ref()
+                        .and_then(|m| m.layers.get(&l))
+                        .map(|spec| {
+                            MetalLayerExpertLru::packed_expert_bytes(
+                                &reader,
+                                &format!("layers.{l}.ffn"),
+                                ne,
+                                spec,
+                            )
+                        })
+                        .transpose()?
+                        .unwrap_or(0);
+                    exp_bytes.push(eb);
+                }
+                let slots = plan_layer_slots(
+                    &exp_bytes,
+                    &n_exps,
+                    max_topk,
+                    options.expert_cache_bytes,
+                    options.expert_cache_slots,
+                );
+                (Some(lru_pool), slots)
+            } else {
+                (None, Vec::new())
+            };
+
         let mut layers = Vec::with_capacity(stage_end - stage_start);
-        for l in stage_start..stage_end {
+        for (i, l) in (stage_start..stage_end).enumerate() {
+            let lru_cfg = expert_lru_pool
+                .as_ref()
+                .map(|p| (Arc::clone(p), layer_slots[i], options.expert_cache_prefetch));
             layers.push(MetalLayerWeights::from_reader(
                 &dev,
                 &mut pool,
@@ -383,6 +468,7 @@ impl Dsv41MetalEngine {
                 manifest.as_ref(),
                 engram_disk.as_ref(),
                 &stage_engram_layers,
+                lru_cfg,
             )?);
         }
 
@@ -434,6 +520,7 @@ impl Dsv41MetalEngine {
             engram_token_map,
             dspark_source,
             embed,
+            _expert_lru_pool: expert_lru_pool,
             layers,
             final_norm,
             head,
@@ -482,6 +569,46 @@ impl Dsv41MetalEngine {
     #[must_use]
     pub fn is_metal4(&self) -> bool {
         self.kernels.is_metal4
+    }
+
+    /// Aggregate Metal GPU Expert SLRU Cache telemetry across all cached layers (`None` when
+    /// running 100% resident).
+    #[must_use]
+    pub fn expert_lru_stats(&self) -> Option<MetalExpertLruStats> {
+        let mut agg = MetalExpertLruStats::default();
+        let mut any = false;
+        for lw in &self.layers {
+            if let Some(ref lru) = lw.ffn.expert_lru {
+                any = true;
+                let s = lru.stats();
+                agg.hits += s.hits;
+                agg.misses += s.misses;
+                agg.prefetch_hits += s.prefetch_hits;
+                agg.prefetch_issued += s.prefetch_issued;
+                agg.evictions += s.evictions;
+                agg.bytes_read += s.bytes_read;
+                agg.io_wait_ns += s.io_wait_ns;
+                agg.total_slots += s.total_slots;
+                agg.total_experts += s.total_experts;
+                agg.wired_bytes += s.wired_bytes;
+            }
+        }
+        any.then_some(agg)
+    }
+
+    /// Maximum safe token count per forward chunk when Metal GPU Expert SLRU Cache is active so
+    /// `seq_len * top_k <= min_n_slots` guarantees zero slot exhaustion.
+    #[must_use]
+    pub(super) fn max_lru_chunk_tokens(&self) -> Option<usize> {
+        let mut cap: Option<usize> = None;
+        for lw in &self.layers {
+            if let Some(ref lru) = lw.ffn.expert_lru {
+                let (_, topk) = self.config.moe_counts_for_layer(lw.layer_id);
+                let c = (lru.n_slots() / topk.max(1)).max(1);
+                cap = Some(cap.map_or(c, |prev| prev.min(c)));
+            }
+        }
+        cap
     }
 
     /// Returns exact unified-memory residency breakdown across backbone, drafter, KV, and scratch.
@@ -573,6 +700,7 @@ impl Dsv41MetalEngine {
                 cfg,
                 lw.layer_id,
                 self.options.kv_nvfp4,
+                self.options.index_k_i8,
             )?);
             if use_swa_nvfp4 {
                 win_undo.push(self.dev.alloc_buffer(16)?);

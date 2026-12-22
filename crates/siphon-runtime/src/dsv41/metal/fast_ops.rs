@@ -440,6 +440,70 @@ kernel void dsv41_indexer_score_hd128_bf16(
     }
 }
 
+struct FastQuantIndexKParams {
+    uint n_rows;
+    uint src_row_offset;
+    uint dst_row_offset;
+};
+
+kernel void dsv41_quant_index_k_bf16_to_i8(
+    device const bfloat* src [[buffer(0)]],
+    device char* dst_q [[buffer(1)]],
+    device half* dst_s [[buffer(2)]],
+    constant FastQuantIndexKParams& p [[buffer(3)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    uint r = tgid * 4u + sg;
+    if (r >= p.n_rows) return;
+    ulong s_row = ulong(p.src_row_offset + r);
+    ulong d_row = ulong(p.dst_row_offset + r);
+    float4 v = float4(*(device const bfloat4*)(src + s_row * 128ul + ulong(lane) * 4ul));
+    float amax = simd_max(max(max(abs(v.x), abs(v.y)), max(abs(v.z), abs(v.w))));
+    half sc_h = (amax > 1e-7f) ? half(amax / 127.0f) : half(0.0f);
+    float sc_f = float(sc_h);
+    float inv_sc = (sc_f > 0.0f) ? (1.0f / sc_f) : 0.0f;
+    char4 q = char4(clamp(rint(v * inv_sc), -127.0f, 127.0f));
+    *(device char4*)(dst_q + d_row * 128ul + ulong(lane) * 4ul) = q;
+    if (lane == 0u) {
+        dst_s[d_row] = sc_h;
+    }
+}
+
+kernel void dsv41_indexer_score_hd128_i8(
+    device const bfloat* q [[buffer(0)]],
+    device const char* k_i8 [[buffer(1)]],
+    device const half* k_s [[buffer(2)]],
+    device const float* weights [[buffer(3)]],
+    device float* scores_out [[buffer(4)]],
+    constant FastIndexerScoreParams& p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    uint s = tgid.x * 4u + sg;
+    uint t = tgid.y;
+    if (s >= p.kv_len || t >= p.n_tokens) return;
+
+    float4 kv = float4(*(device const char4*)(k_i8 + ulong(s) * 128ul + ulong(lane) * 4ul));
+    float ks = float(k_s[s]);
+    ulong w_base = ulong(t) * ulong(p.n_heads);
+    ulong q_tok = w_base * 128ul + ulong(lane) * 4ul;
+
+    float total = 0.0f;
+    for (uint h = 0u; h < p.n_heads; ++h) {
+        float4 qv = float4(*(device const bfloat4*)(q + q_tok + ulong(h) * 128ul));
+        float d = simd_sum(dot(qv, kv));
+        if (lane == 0u) {
+            total = fma(max(d, 0.0f), weights[w_base + ulong(h)], total);
+        }
+    }
+    if (lane == 0u) {
+        scores_out[ulong(t) * ulong(p.kv_len) + ulong(s)] = total * ks;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 5. Fast Top-K (f32 -> sorted ascending i32, top_k <= 512)
 //    - Fast path when len <= top_k: 0 radix passes, 0 bitonic sort!
@@ -748,6 +812,14 @@ struct FastMhcPreRmsParams {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+struct FastQuantIndexKParams {
+    n_rows: u32,
+    src_row_offset: u32,
+    dst_row_offset: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 struct FastIndexerScoreParams {
     n_tokens: u32,
     n_heads: u32,
@@ -771,6 +843,8 @@ pub(super) struct Dsv41MetalFastOps {
     moe_csr_group_u32: MetalPipeline,
     mhc_pre_rmsnorm_bf16: MetalPipeline,
     indexer_score_hd128_bf16: MetalPipeline,
+    quant_index_k_bf16_to_i8: MetalPipeline,
+    indexer_score_hd128_i8: MetalPipeline,
     topk_f32_i32_fast: MetalPipeline,
     sparse_kv_attn_2q_lut_nvfp4_hd512: MetalPipeline,
     sparse_kv_attn_1q_lut_nvfp4_hd512: MetalPipeline,
@@ -800,6 +874,9 @@ impl Dsv41MetalFastOps {
             mhc_pre_rmsnorm_bf16: dev.create_pipeline(&lib, "dsv41_mhc_pre_rmsnorm_bf16")?,
             indexer_score_hd128_bf16: dev
                 .create_pipeline(&lib, "dsv41_indexer_score_hd128_bf16")?,
+            quant_index_k_bf16_to_i8: dev
+                .create_pipeline(&lib, "dsv41_quant_index_k_bf16_to_i8")?,
+            indexer_score_hd128_i8: dev.create_pipeline(&lib, "dsv41_indexer_score_hd128_i8")?,
             topk_f32_i32_fast: dev.create_pipeline(&lib, "dsv41_topk_f32_i32_fast")?,
             sparse_kv_attn_2q_lut_nvfp4_hd512: dev.create_pipeline_with_opts(
                 canonical_lib,
@@ -952,6 +1029,63 @@ impl Dsv41MetalFastOps {
             ((kv_len as u32).div_ceil(4), n_tokens as u32, 1),
             (128, 1, 1),
             &[q, k, weights, scores_out],
+            Some(&FastIndexerScoreParams {
+                n_tokens: n_tokens as u32,
+                n_heads: n_heads as u32,
+                head_dim: 128,
+                kv_len: kv_len as u32,
+            }),
+        );
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "kernel ABI parameters")]
+    pub(super) fn quant_index_k_bf16_to_i8(
+        &self,
+        cmd: &mut MetalCmdEncoder,
+        src: (&MetalBuffer, u64),
+        dst_q: (&MetalBuffer, u64),
+        dst_s: (&MetalBuffer, u64),
+        n_rows: usize,
+        src_row_offset: usize,
+        dst_row_offset: usize,
+    ) {
+        if n_rows == 0 {
+            return;
+        }
+        cmd.dispatch(
+            &self.quant_index_k_bf16_to_i8,
+            ((n_rows as u32).div_ceil(4), 1, 1),
+            (128, 1, 1),
+            &[src, dst_q, dst_s],
+            Some(&FastQuantIndexKParams {
+                n_rows: n_rows as u32,
+                src_row_offset: src_row_offset as u32,
+                dst_row_offset: dst_row_offset as u32,
+            }),
+        );
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "kernel ABI parameters")]
+    pub(super) fn indexer_score_hd128_i8(
+        &self,
+        cmd: &mut MetalCmdEncoder,
+        q: (&MetalBuffer, u64),
+        k_i8: (&MetalBuffer, u64),
+        k_s: (&MetalBuffer, u64),
+        weights: (&MetalBuffer, u64),
+        scores_out: (&MetalBuffer, u64),
+        n_tokens: usize,
+        n_heads: usize,
+        kv_len: usize,
+    ) {
+        if n_tokens == 0 || kv_len == 0 {
+            return;
+        }
+        cmd.dispatch(
+            &self.indexer_score_hd128_i8,
+            ((kv_len as u32).div_ceil(4), n_tokens as u32, 1),
+            (128, 1, 1),
+            &[q, k_i8, k_s, weights, scores_out],
             Some(&FastIndexerScoreParams {
                 n_tokens: n_tokens as u32,
                 n_heads: n_heads as u32,

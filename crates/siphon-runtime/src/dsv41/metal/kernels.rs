@@ -1723,13 +1723,15 @@ impl Dsv41MetalKernels {
     )]
     pub(super) fn run_moe(
         &self,
+        dev: &MetalDevice,
         cmd: &mut MetalCmdEncoder,
         moe: &MetalMoeWeights,
+        next_lru: Option<&std::sync::Arc<super::expert_lru::MetalLayerExpertLru>>,
         absvq_cbs: &MetalAbsVqCodebooks,
         x_in: &MetalBuffer,
         router_logits_bf16: &MetalBuffer,
         router_logits_f32: &MetalBuffer,
-        topk_ids: &MetalBuffer,
+        topk_ids: &mut MetalBuffer,
         topk_weights: &MetalBuffer,
         csr: &MetalMoeCsrScratch,
         expert_hidden: &MetalBuffer,
@@ -1753,8 +1755,10 @@ impl Dsv41MetalKernels {
         )>,
     ) -> Result<bool> {
         self.run_moe_inner(
+            dev,
             cmd,
             moe,
+            next_lru,
             absvq_cbs,
             x_in,
             router_logits_bf16,
@@ -1790,13 +1794,15 @@ impl Dsv41MetalKernels {
     )]
     pub(super) fn run_moe_inner(
         &self,
+        dev: &MetalDevice,
         cmd: &mut MetalCmdEncoder,
         moe: &MetalMoeWeights,
+        next_lru: Option<&std::sync::Arc<super::expert_lru::MetalLayerExpertLru>>,
         absvq_cbs: &MetalAbsVqCodebooks,
         x_in: &MetalBuffer,
         router_logits_bf16: &MetalBuffer,
         router_logits_f32: &MetalBuffer,
-        topk_ids: &MetalBuffer,
+        topk_ids: &mut MetalBuffer,
         topk_weights: &MetalBuffer,
         csr: &MetalMoeCsrScratch,
         expert_hidden: &MetalBuffer,
@@ -2027,7 +2033,8 @@ impl Dsv41MetalKernels {
             Dsv41ScoringFunc::SqrtSoftplus => 2,
         };
         let need_csr = use_csr_w13 || use_csr_w2;
-        let fused_t1_csr = seq_len == 1 && need_csr && n_exp <= 512 && top_n <= 32;
+        let lru_active = moe.expert_lru.is_some();
+        let fused_t1_csr = seq_len == 1 && need_csr && n_exp <= 512 && top_n <= 32 && !lru_active;
         if n_exp <= 512 && top_n <= 32 {
             self.fast.moe_router_topk_csr_f32(
                 cmd,
@@ -2065,10 +2072,33 @@ impl Dsv41MetalKernels {
         if let Some((dev, p)) = prof.as_mut() {
             p.mark(dev, cmd, "5e_router_topk")?;
         }
-        cmd.memory_barrier();
+
+        let csr_n_exp = if let Some(ref lru) = moe.expert_lru {
+            cmd.commit_in_place()?;
+            let total_slots = seq_len * top_n;
+            let raw = topk_ids.as_bytes_mut();
+            ensure!(
+                raw.len() >= total_slots * size_of::<u32>(),
+                "topk_ids buffer too small for Metal Expert LRU remap"
+            );
+            // SAFETY: MetalBuffer is page-aligned (4096 B >= 4 B) and sized for >= total_slots u32s.
+            #[expect(
+                clippy::cast_ptr_alignment,
+                reason = "MetalBuffer allocations are page-aligned (>= 4096 B)"
+            )]
+            let ids_slice = unsafe {
+                std::slice::from_raw_parts_mut(raw.as_mut_ptr().cast::<u32>(), total_slots)
+            };
+            lru.resolve_and_remap_topk_ids(ids_slice, next_lru)?;
+            cmd.reopen_concurrent(dev)?;
+            lru.n_slots()
+        } else {
+            cmd.memory_barrier();
+            n_exp
+        };
 
         if need_csr && !fused_t1_csr {
-            if n_exp <= 512 {
+            if csr_n_exp <= 512 {
                 self.fast.moe_csr_group_u32(
                     cmd,
                     (topk_ids, 0),
@@ -2077,17 +2107,23 @@ impl Dsv41MetalKernels {
                     (&csr.sorted_tok_slot, 0),
                     (&csr.num_unique_out, 0),
                     seq_len * top_n,
-                    n_exp,
+                    csr_n_exp,
                 );
             } else {
-                self.dispatch_moe_csr_group_u32(cmd, (topk_ids, 0), csr, seq_len * top_n, n_exp)?;
+                self.dispatch_moe_csr_group_u32(
+                    cmd,
+                    (topk_ids, 0),
+                    csr,
+                    seq_len * top_n,
+                    csr_n_exp,
+                )?;
             }
             if let Some((dev, p)) = prof.as_mut() {
                 p.mark(dev, cmd, "5f_csr_group")?;
             }
             cmd.memory_barrier();
         }
-        let max_unique = (seq_len * top_n).min(n_exp) as u32;
+        let max_unique = (seq_len * top_n).min(csr_n_exp) as u32;
         let gate_up_grid = ((inter as u32).div_ceil(4), top_n as u32, seq_len as u32);
         let gate_up_csr_grid = ((inter as u32).div_ceil(4), max_unique, 1);
 

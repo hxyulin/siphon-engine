@@ -7,12 +7,28 @@ use crate::dsv41::Dsv41Config;
 use crate::engram::NgramHashState;
 use crate::metal::device::{MetalBuffer, MetalDevice};
 
+/// Grows a long-context Metal cache capacity exponentially up to `65_536` entries and then in
+/// linear `65_536`-entry chunks so crossing `512K -> 512K+1` never doubles into a `1M` cliff.
+#[inline]
+pub(super) fn grow_cap_chunked(cur_cap: usize, needed: usize) -> usize {
+    const LINEAR_CHUNK: usize = 65_536;
+    if needed <= cur_cap {
+        return cur_cap;
+    }
+    if needed <= LINEAR_CHUNK {
+        needed.next_power_of_two().max(cur_cap * 2).max(256)
+    } else {
+        needed.div_ceil(LINEAR_CHUNK) * LINEAR_CHUNK
+    }
+}
+
 /// Per-layer Metal KV, SWA ring, Compressor, and Indexer cache state.
 pub(super) struct MetalLayerKvState {
     pub(super) head_dim: usize,
     pub(super) compress_ratio: usize,
     pub(super) is_kv_source: bool,
     pub(super) kv_nvfp4: bool,
+    pub(super) index_k_i8: bool,
     pub(super) window_kv: MetalBuffer,
     pub(super) window_kv_q: MetalBuffer,
     pub(super) window_kv_s: MetalBuffer,
@@ -22,6 +38,7 @@ pub(super) struct MetalLayerKvState {
     pub(super) compress_cap: usize,
     pub(super) compress_len: usize,
     pub(super) index_k: MetalBuffer,
+    pub(super) index_k_s: MetalBuffer,
     pub(super) index_head_dim: usize,
     pub(super) index_k_cap: usize,
     pub(super) index_k_len: usize,
@@ -35,6 +52,7 @@ impl MetalLayerKvState {
         cfg: &Dsv41Config,
         layer_id: usize,
         kv_nvfp4: bool,
+        index_k_i8: bool,
     ) -> Result<Self> {
         let win = cfg.sliding_window.max(1);
         let hd = cfg.head_dim;
@@ -42,6 +60,7 @@ impl MetalLayerKvState {
         let is_kv_source = cfg.is_kv_source(layer_id);
         let is_idx_source = cfg.is_index_source(layer_id);
         let idx_hd = cfg.index_head_dim.max(1);
+        let index_k_i8 = index_k_i8 && idx_hd == 128;
         let init_comp = if is_kv_source && ratio > 0 { 256 } else { 0 };
         let init_idx = if is_kv_source || is_idx_source {
             256
@@ -65,7 +84,17 @@ impl MetalLayerKvState {
             dev.alloc_buffer(16)?
         };
         let index_k = if init_idx > 0 {
-            dev.alloc_buffer(init_idx * idx_hd * size_of::<u16>())?
+            let row_b = if index_k_i8 {
+                idx_hd
+            } else {
+                idx_hd * size_of::<u16>()
+            };
+            dev.alloc_buffer(init_idx * row_b)?
+        } else {
+            dev.alloc_buffer(16)?
+        };
+        let index_k_s = if init_idx > 0 && index_k_i8 {
+            dev.alloc_buffer(init_idx * size_of::<u16>())?
         } else {
             dev.alloc_buffer(16)?
         };
@@ -103,6 +132,7 @@ impl MetalLayerKvState {
             compress_ratio: ratio,
             is_kv_source,
             kv_nvfp4,
+            index_k_i8,
             window_kv,
             window_kv_q,
             window_kv_s,
@@ -112,6 +142,7 @@ impl MetalLayerKvState {
             compress_cap: init_comp,
             compress_len: 0,
             index_k,
+            index_k_s,
             index_head_dim: idx_hd,
             index_k_cap: init_idx,
             index_k_len: 0,
@@ -124,10 +155,7 @@ impl MetalLayerKvState {
         if needed <= self.compress_cap {
             return Ok(());
         }
-        let next = needed
-            .next_power_of_two()
-            .max(self.compress_cap * 2)
-            .max(256);
+        let next = grow_cap_chunked(self.compress_cap, needed);
         let hd = self.head_dim;
         if self.kv_nvfp4 {
             let half_d = hd / 2;
@@ -158,17 +186,28 @@ impl MetalLayerKvState {
         if needed <= self.index_k_cap {
             return Ok(());
         }
-        let next = needed
-            .next_power_of_two()
-            .max(self.index_k_cap * 2)
-            .max(256);
-        let row_bytes = self.index_head_dim * size_of::<u16>();
-        let mut new_ik = dev.alloc_buffer(next * row_bytes)?;
-        if self.index_k_len > 0 {
-            let nb = self.index_k_len * row_bytes;
-            new_ik.as_bytes_mut()[..nb].copy_from_slice(&self.index_k.as_bytes()[..nb]);
+        let next = grow_cap_chunked(self.index_k_cap, needed);
+        if self.index_k_i8 {
+            let row_bytes = self.index_head_dim;
+            let mut new_ik = dev.alloc_buffer(next * row_bytes)?;
+            let mut new_scales = dev.alloc_buffer(next * size_of::<u16>())?;
+            if self.index_k_len > 0 {
+                let nb = self.index_k_len * row_bytes;
+                let sb = self.index_k_len * size_of::<u16>();
+                new_ik.as_bytes_mut()[..nb].copy_from_slice(&self.index_k.as_bytes()[..nb]);
+                new_scales.as_bytes_mut()[..sb].copy_from_slice(&self.index_k_s.as_bytes()[..sb]);
+            }
+            self.index_k = new_ik;
+            self.index_k_s = new_scales;
+        } else {
+            let row_bytes = self.index_head_dim * size_of::<u16>();
+            let mut new_ik = dev.alloc_buffer(next * row_bytes)?;
+            if self.index_k_len > 0 {
+                let nb = self.index_k_len * row_bytes;
+                new_ik.as_bytes_mut()[..nb].copy_from_slice(&self.index_k.as_bytes()[..nb]);
+            }
+            self.index_k = new_ik;
         }
-        self.index_k = new_ik;
         self.index_k_cap = next;
         Ok(())
     }
@@ -197,6 +236,8 @@ impl MetalLayerKvState {
         };
         let idx = if self.index_k_cap == 0 {
             0
+        } else if self.index_k_i8 {
+            self.index_k.len() + self.index_k_s.len()
         } else {
             self.index_k.len()
         };

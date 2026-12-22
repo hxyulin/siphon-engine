@@ -93,6 +93,71 @@ impl Dsv41MetalEngine {
             b.seq_len
         };
 
+        // When Metal GPU Expert SLRU Cache is active, auto-chunk long prefills so
+        // `chunk_len * top_k <= min_n_slots` guarantees zero slot exhaustion!
+        if let Some(max_c) = self.max_lru_chunk_tokens()
+            && seq_len > max_c
+            && is_first
+            && is_last
+            && let Some(toks) = input_ids
+            && !capture.record_rollback_snapshot
+            && capture.dflash_tap_layers.is_empty()
+        {
+            let mut pos = start_pos;
+            let mut all_logits: Vec<f32> = if capture.full_logits {
+                Vec::with_capacity(seq_len * cfg.vocab_size)
+            } else {
+                Vec::new()
+            };
+            let mut all_argmax: Vec<u32> = Vec::new();
+            let mut last_res: Option<FastMetalStageResult> = None;
+            let n_chunks = toks.len().div_ceil(max_c);
+            for (ci, chunk) in toks.chunks(max_c).enumerate() {
+                let is_last_chunk = ci + 1 == n_chunks;
+                let chunk_mode = if capture.full_logits || is_last_chunk {
+                    fwd_mode
+                } else {
+                    MetalForwardMode::NoLogits
+                };
+                let chunk_cap = if capture.full_logits || is_last_chunk {
+                    capture.clone()
+                } else {
+                    Dsv41CaptureOpts::default()
+                };
+                let res = self.forward_stage_metal_internal(
+                    state,
+                    Some(chunk),
+                    None,
+                    pos,
+                    &chunk_cap,
+                    chunk_mode,
+                    if is_last_chunk {
+                        next_engram_prefetch
+                    } else {
+                        None
+                    },
+                )?;
+                if capture.full_logits
+                    && let Some(ref lg) = res.output.logits
+                {
+                    all_logits.extend_from_slice(lg);
+                }
+                if matches!(fwd_mode, MetalForwardMode::GpuArgmaxAll) {
+                    all_argmax.extend_from_slice(&res.argmax_tokens);
+                }
+                pos += chunk.len();
+                last_res = Some(res);
+            }
+            let mut final_res = last_res.expect("non-empty chunks");
+            if capture.full_logits {
+                final_res.output.logits = Some(all_logits);
+            }
+            if matches!(fwd_mode, MetalForwardMode::GpuArgmaxAll) {
+                final_res.argmax_tokens = all_argmax;
+            }
+            return Ok(final_res);
+        }
+
         let want_all_rows = matches!(
             fwd_mode,
             MetalForwardMode::GpuArgmaxAll | MetalForwardMode::GpuLogitsAll
@@ -836,16 +901,28 @@ impl Dsv41MetalEngine {
                         );
                         cmd.memory_barrier();
                         let old_len = state.layers[kv_src_local].index_k_len;
-                        let ik_row_bytes = (idx_hd * size_of::<u16>()) as u64;
-                        kernels.fused.copy_bytes_u32(
-                            &mut cmd,
-                            (&state.scratch.idx_k_normed, 0),
-                            (
-                                &state.layers[kv_src_local].index_k,
-                                old_len as u64 * ik_row_bytes,
-                            ),
-                            n_new_latents * ik_row_bytes as usize,
-                        );
+                        if state.layers[kv_src_local].index_k_i8 {
+                            kernels.fast.quant_index_k_bf16_to_i8(
+                                &mut cmd,
+                                (&state.scratch.idx_k_normed, 0),
+                                (&state.layers[kv_src_local].index_k, 0),
+                                (&state.layers[kv_src_local].index_k_s, 0),
+                                n_new_latents,
+                                0,
+                                old_len,
+                            );
+                        } else {
+                            let ik_row_bytes = (idx_hd * size_of::<u16>()) as u64;
+                            kernels.fused.copy_bytes_u32(
+                                &mut cmd,
+                                (&state.scratch.idx_k_normed, 0),
+                                (
+                                    &state.layers[kv_src_local].index_k,
+                                    old_len as u64 * ik_row_bytes,
+                                ),
+                                n_new_latents * ik_row_bytes as usize,
+                            );
+                        }
                         cmd.memory_barrier();
                         state.layers[kv_src_local].index_k_len = old_len + n_new_latents;
                         prof.mark(dev, &mut cmd, "3a1_idx_wk_norm_rope")?;
@@ -928,17 +1005,31 @@ impl Dsv41MetalEngine {
                         }
                         cmd.memory_barrier();
                         prof.mark(dev, &mut cmd, "3a2_idx_wqb_wproj_rope")?;
-                        kernels.dispatch_indexer_score(
-                            &mut cmd,
-                            (&state.scratch.idx_q, 0),
-                            (&state.layers[kv_src_local].index_k, 0),
-                            (&state.scratch.idx_w_f32, 0),
-                            (&state.scratch.scores, 0),
-                            seq_len,
-                            idx_nh,
-                            idx_hd,
-                            comp_len_max,
-                        );
+                        if state.layers[kv_src_local].index_k_i8 {
+                            kernels.fast.indexer_score_hd128_i8(
+                                &mut cmd,
+                                (&state.scratch.idx_q, 0),
+                                (&state.layers[kv_src_local].index_k, 0),
+                                (&state.layers[kv_src_local].index_k_s, 0),
+                                (&state.scratch.idx_w_f32, 0),
+                                (&state.scratch.scores, 0),
+                                seq_len,
+                                idx_nh,
+                                comp_len_max,
+                            );
+                        } else {
+                            kernels.dispatch_indexer_score(
+                                &mut cmd,
+                                (&state.scratch.idx_q, 0),
+                                (&state.layers[kv_src_local].index_k, 0),
+                                (&state.scratch.idx_w_f32, 0),
+                                (&state.scratch.scores, 0),
+                                seq_len,
+                                idx_nh,
+                                idx_hd,
+                                comp_len_max,
+                            );
+                        }
                         prof.mark(dev, &mut cmd, "3a3_idx_score")?;
                         cmd.memory_barrier();
                         if seq_len > 1 {
@@ -1930,6 +2021,10 @@ impl Dsv41MetalEngine {
             //    `hc_ffn` proj with `router_gemm + fwht_x`, and overlap `hc_ffn` Sinkhorn with
             //    `router_topk` (eliminates 1 full barrier + 1 kernel + 40 KB h_alt read/layer!).
             let (_, topk_exp) = cfg.moe_counts_for_layer(layer_id);
+            let next_lru = self
+                .layers
+                .get(li + 1)
+                .and_then(|nl| nl.ffn.expert_lru.as_ref());
             let shared_in_sh_out = if can_fuse_mhc_hc4 {
                 kernels.macro_fused.mhc_post_and_pre_rmsnorm_hc4_bf16(
                     &mut cmd,
@@ -1963,13 +2058,15 @@ impl Dsv41MetalEngine {
                     cfg.rms_norm_eps,
                 )?;
                 kernels.run_moe_inner(
+                    dev,
                     &mut cmd,
                     &lw.ffn,
+                    next_lru,
                     &self.absvq_cbs,
                     &state.scratch.x_in,
                     &state.scratch.router_logits_bf16,
                     &state.scratch.router_logits_f32,
-                    &state.scratch.topk_ids,
+                    &mut state.scratch.topk_ids,
                     &state.scratch.topk_weights,
                     &state.scratch.csr,
                     &state.scratch.moe_hidden,
@@ -2056,13 +2153,15 @@ impl Dsv41MetalEngine {
                     cfg.rms_norm_eps,
                 );
                 kernels.run_moe(
+                    dev,
                     &mut cmd,
                     &lw.ffn,
+                    next_lru,
                     &self.absvq_cbs,
                     &state.scratch.x_in,
                     &state.scratch.router_logits_bf16,
                     &state.scratch.router_logits_f32,
-                    &state.scratch.topk_ids,
+                    &mut state.scratch.topk_ids,
                     &state.scratch.topk_weights,
                     &state.scratch.csr,
                     &state.scratch.moe_hidden,

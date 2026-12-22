@@ -10,6 +10,7 @@ use anyhow::{Context as _, Result, bail, ensure};
 use half::bf16;
 use memmap2::Mmap;
 
+use super::expert_lru::{MetalExpertLruPool, MetalLayerExpertLru};
 use super::kernels::Dsv41MetalKernels;
 use super::{f32_slice_as_bytes, f32_slice_to_bf16_bits, u16_slice_as_bytes, u32_slice_as_bytes};
 use crate::absvq::{
@@ -1681,22 +1682,56 @@ pub(super) struct MetalMoeWeights {
     pub(super) shared_w1: MetalLinearWeight,
     pub(super) shared_w2: MetalLinearWeight,
     pub(super) shared_w3: MetalLinearWeight,
+    pub(super) expert_lru: Option<Arc<MetalLayerExpertLru>>,
 }
 
 impl MetalMoeWeights {
-    pub(super) fn from_host(dev: &MetalDevice, moe: &Dsv41MoeWeights) -> Result<Self> {
+    pub(super) fn from_host(
+        dev: &MetalDevice,
+        moe: &Dsv41MoeWeights,
+        lru_cfg: Option<(usize, usize, Arc<MetalExpertLruPool>, usize, bool)>,
+    ) -> Result<Self> {
+        let (expert_lru, experts_w1, experts_w2, experts_w3) =
+            if let Some((layer_id, n_experts, pool, n_slots, prefetch)) = lru_cfg
+                && n_slots < n_experts
+            {
+                let (lru, w1, w2, w3) = MetalLayerExpertLru::from_host_weights(
+                    dev,
+                    pool,
+                    layer_id,
+                    n_experts,
+                    n_slots,
+                    &moe.experts_w1,
+                    &moe.experts_w2,
+                    &moe.experts_w3,
+                    prefetch,
+                )?;
+                (Some(lru), w1, w2, w3)
+            } else {
+                (
+                    None,
+                    MetalExpertWeight::from_host(dev, &moe.experts_w1)?,
+                    MetalExpertWeight::from_host(dev, &moe.experts_w2)?,
+                    MetalExpertWeight::from_host(dev, &moe.experts_w3)?,
+                )
+            };
         Ok(Self {
             gate_weight: MetalLinearWeight::from_host(dev, &moe.gate_weight)?,
             gate_bias: MetalSlice::from_f32(dev, &moe.gate_bias)?,
-            experts_w1: MetalExpertWeight::from_host(dev, &moe.experts_w1)?,
-            experts_w2: MetalExpertWeight::from_host(dev, &moe.experts_w2)?,
-            experts_w3: MetalExpertWeight::from_host(dev, &moe.experts_w3)?,
+            experts_w1,
+            experts_w2,
+            experts_w3,
             shared_w1: MetalLinearWeight::from_host(dev, &moe.shared_w1)?,
             shared_w2: MetalLinearWeight::from_host(dev, &moe.shared_w2)?,
             shared_w3: MetalLinearWeight::from_host(dev, &moe.shared_w3)?,
+            expert_lru,
         })
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "streaming MoE loader with optional GPU SLRU cache"
+    )]
     pub(super) fn from_reader(
         dev: &MetalDevice,
         pool: &mut MetalShardPool,
@@ -1705,6 +1740,7 @@ impl MetalMoeWeights {
         num_experts: usize,
         cfg: &Dsv41Config,
         packed_spec: Option<&Dsv41LayerQuantSpec>,
+        lru_cfg: Option<(usize, Arc<MetalExpertLruPool>, usize, bool)>,
     ) -> Result<Self> {
         let gate_weight =
             MetalLinearWeight::from_reader(dev, pool, reader, &format!("{prefix}.gate"))?;
@@ -1728,36 +1764,54 @@ impl MetalMoeWeights {
             &format!("{prefix}.shared_experts.w3"),
         )?;
 
-        let (experts_w1, experts_w2, experts_w3) = if let Some(spec) = packed_spec {
-            (
-                MetalExpertWeight::load_packed_slab_from_reader(
+        let (expert_lru, experts_w1, experts_w2, experts_w3) = if let Some(spec) = packed_spec {
+            if let Some((layer_id, lru_pool, n_slots, prefetch)) = lru_cfg
+                && n_slots < num_experts
+            {
+                let (lru, w1, w2, w3) = MetalLayerExpertLru::from_packed_reader(
                     dev,
-                    pool,
+                    lru_pool,
                     reader,
                     prefix,
-                    "w1",
-                    spec.w1,
-                    spec.effective_group_shift(spec.w1),
-                )?,
-                MetalExpertWeight::load_packed_slab_from_reader(
-                    dev,
-                    pool,
-                    reader,
-                    prefix,
-                    "w2",
-                    spec.w2,
-                    spec.effective_group_shift(spec.w2),
-                )?,
-                MetalExpertWeight::load_packed_slab_from_reader(
-                    dev,
-                    pool,
-                    reader,
-                    prefix,
-                    "w3",
-                    spec.w3,
-                    spec.effective_group_shift(spec.w3),
-                )?,
-            )
+                    layer_id,
+                    num_experts,
+                    n_slots,
+                    spec,
+                    prefetch,
+                )?;
+                (Some(lru), w1, w2, w3)
+            } else {
+                (
+                    None,
+                    MetalExpertWeight::load_packed_slab_from_reader(
+                        dev,
+                        pool,
+                        reader,
+                        prefix,
+                        "w1",
+                        spec.w1,
+                        spec.effective_group_shift(spec.w1),
+                    )?,
+                    MetalExpertWeight::load_packed_slab_from_reader(
+                        dev,
+                        pool,
+                        reader,
+                        prefix,
+                        "w2",
+                        spec.w2,
+                        spec.effective_group_shift(spec.w2),
+                    )?,
+                    MetalExpertWeight::load_packed_slab_from_reader(
+                        dev,
+                        pool,
+                        reader,
+                        prefix,
+                        "w3",
+                        spec.w3,
+                        spec.effective_group_shift(spec.w3),
+                    )?,
+                )
+            }
         } else {
             // Unstacked per-expert safetensors (`experts.0..E`): load one projection at a time and
             // convert immediately to owned Metal buffers so host RAM is freed right away.
@@ -1770,6 +1824,7 @@ impl MetalMoeWeights {
                 false,
             )?;
             (
+                None,
                 MetalExpertWeight::from_host(dev, &host_moe.experts_w1)?,
                 MetalExpertWeight::from_host(dev, &host_moe.experts_w2)?,
                 MetalExpertWeight::from_host(dev, &host_moe.experts_w3)?,
@@ -1785,6 +1840,7 @@ impl MetalMoeWeights {
             shared_w1,
             shared_w2,
             shared_w3,
+            expert_lru,
         })
     }
 
@@ -2050,6 +2106,7 @@ impl MetalLayerWeights {
         dev: &MetalDevice,
         lw: &Dsv41LayerWeights,
         cfg: &Dsv41Config,
+        lru_cfg: Option<(Arc<MetalExpertLruPool>, usize, bool)>,
     ) -> Result<Self> {
         let engram = match lw.engram.as_ref() {
             Some(e) => {
@@ -2078,7 +2135,14 @@ impl MetalLayerWeights {
             attn_norm: MetalSlice::from_u16(dev, &f32_slice_to_bf16_bits(&lw.attn_norm))?,
             attn: MetalAttentionWeights::from_host(dev, &lw.attn, cfg)?,
             ffn_norm: MetalSlice::from_u16(dev, &f32_slice_to_bf16_bits(&lw.ffn_norm))?,
-            ffn: MetalMoeWeights::from_host(dev, &lw.ffn)?,
+            ffn: {
+                let (n_exp, _) = cfg.moe_counts_for_layer(lw.layer_id);
+                MetalMoeWeights::from_host(
+                    dev,
+                    &lw.ffn,
+                    lru_cfg.map(|(p, slots, pf)| (lw.layer_id, n_exp, p, slots, pf)),
+                )?
+            },
             hc_attn: MetalHcWeights::from_host(dev, &lw.hc_attn, cfg.hc_mult, cfg.hidden_size)?,
             hc_ffn: MetalHcWeights::from_host(dev, &lw.hc_ffn, cfg.hc_mult, cfg.hidden_size)?,
             engram,
@@ -2087,7 +2151,8 @@ impl MetalLayerWeights {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "streaming layer loader covering attention, MoE, mHC, and Engram"
+        clippy::too_many_lines,
+        reason = "streaming layer loader covering attention, MoE/SLRU, mHC, and Engram"
     )]
     pub(super) fn from_reader(
         dev: &MetalDevice,
@@ -2098,6 +2163,7 @@ impl MetalLayerWeights {
         manifest: Option<&Dsv41QuantManifest>,
         engram_disk: Option<&Arc<EngramDiskStore>>,
         stage_engram_layers: &[usize],
+        lru_cfg: Option<(Arc<MetalExpertLruPool>, usize, bool)>,
     ) -> Result<Self> {
         let p = format!("layers.{layer_id}");
         let attn_norm = pool.load_bf16_vec(dev, reader, &format!("{p}.attn_norm.weight"))?;
@@ -2112,6 +2178,7 @@ impl MetalLayerWeights {
             n_exp,
             cfg,
             manifest.and_then(|m| m.layers.get(&layer_id)),
+            lru_cfg.map(|(lp, slots, pf)| (layer_id, lp, slots, pf)),
         )?;
         let hc_attn = MetalHcWeights::from_reader(
             dev,
@@ -2251,7 +2318,7 @@ impl MetalDsparkLayerWeights {
             wo_a: MetalWoAWeight::from_host(dev, &mtp.attn.wo_a, cfg.o_groups, cfg.o_lora_rank)?,
             wo_b: MetalLinearWeight::from_host(dev, &mtp.attn.wo_b)?,
             ffn_norm: MetalSlice::from_u16(dev, &f32_slice_to_bf16_bits(&mtp.ffn_norm))?,
-            ffn: MetalMoeWeights::from_host(dev, &mtp.ffn)?,
+            ffn: MetalMoeWeights::from_host(dev, &mtp.ffn, None)?,
             hc_attn: MetalHcWeights::from_host(dev, &mtp.hc_attn, cfg.hc_mult, cfg.hidden_size)?,
             hc_ffn: MetalHcWeights::from_host(dev, &mtp.hc_ffn, cfg.hc_mult, cfg.hidden_size)?,
         })
@@ -2293,6 +2360,7 @@ impl MetalDsparkLayerWeights {
                 num_experts,
                 cfg,
                 packed_spec,
+                None,
             )?,
             hc_attn: MetalHcWeights::from_reader(
                 dev,

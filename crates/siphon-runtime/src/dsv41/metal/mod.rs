@@ -19,6 +19,7 @@ mod batch_decode;
 mod dspark;
 mod engine;
 mod engine_forward;
+mod expert_lru;
 mod fast_ops;
 mod fp8_fast;
 mod fused_ops;
@@ -42,6 +43,7 @@ use half::bf16;
 pub use batch_decode::Dsv41MetalBatchSession;
 pub use dspark::Dsv41MetalDSpark;
 pub use engine::Dsv41MetalEngine;
+pub use expert_lru::MetalExpertLruStats;
 pub use kernels::Dsv41MetalKernels;
 pub use spec_session::Dsv41MetalSpecSession;
 pub use state::Dsv41MetalState;
@@ -73,11 +75,28 @@ pub struct Dsv41MetalOptions {
     /// Load / expose built-in `DSpark` (`mtp.0..N`) weights when present in the checkpoint.
     /// Defaults to `true`.
     pub load_dspark: bool,
+    /// Store `index_head_dim == 128` indexer keys as per-row symmetric `int8` (`128 B`) +
+    /// `f16` scale (`2 B`) = `130 B/latent` (`1.97x` smaller than `256 B` BF16 and `2x` lower
+    /// indexer scan bandwidth at 512K–2M context).
+    ///
+    /// Defaults to `true` for real 512-dim models with `index_head_dim == 128` and `false` for
+    /// smaller synthetic test configs unless explicitly enabled.
+    pub index_k_i8: bool,
+    /// Optional wired GPU memory budget (in bytes) for routed MoE experts via Metal Expert SLRU
+    /// Cache (`F_NOCACHE` NVMe `pread` directly into unified-memory slot buffers). When `None`
+    /// (default), all routed experts stay 100% resident via zero-copy `mmap`.
+    pub expert_cache_bytes: Option<u64>,
+    /// Optional explicit per-layer slot count override for the Metal Expert SLRU Cache.
+    pub expert_cache_slots: Option<usize>,
+    /// Enable layer-ahead async NVMe prefetching when the Metal Expert SLRU Cache is active.
+    /// Defaults to `true`.
+    pub expert_cache_prefetch: bool,
 }
 
 impl Dsv41MetalOptions {
     /// Default options for `cfg` (`kv_nvfp4 = cfg.head_dim >= 512`, `int8_lm_head = false`,
-    /// `host_embed = true`, `nocopy_mmap = true`, `load_dspark = true`).
+    /// `host_embed = true`, `nocopy_mmap = true`, `load_dspark = true`,
+    /// `index_k_i8 = cfg.head_dim >= 512 && cfg.index_head_dim == 128`).
     #[must_use]
     pub const fn for_config(cfg: &Dsv41Config) -> Self {
         Self {
@@ -86,6 +105,10 @@ impl Dsv41MetalOptions {
             host_embed: true,
             nocopy_mmap: true,
             load_dspark: true,
+            index_k_i8: cfg.head_dim >= 512 && cfg.index_head_dim == 128,
+            expert_cache_bytes: None,
+            expert_cache_slots: None,
+            expert_cache_prefetch: true,
         }
     }
 }

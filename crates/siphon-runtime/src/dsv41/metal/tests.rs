@@ -235,6 +235,10 @@ fn dsv41_metal_matches_cpu_t16_k3_and_k4_with_nvfp4_kv_and_int8_lm_head() {
         host_embed: true,
         nocopy_mmap: true,
         load_dspark: false,
+        index_k_i8: false,
+        expert_cache_bytes: None,
+        expert_cache_slots: None,
+        expert_cache_prefetch: true,
     };
     let metal_exact =
         Dsv41MetalEngine::from_weights(Arc::clone(&weights), opts_exact).expect("metal t16 exact");
@@ -321,6 +325,10 @@ fn dsv41_metal_matches_cpu_t16_k3_and_k4_with_nvfp4_kv_and_int8_lm_head() {
         host_embed: true,
         nocopy_mmap: true,
         load_dspark: false,
+        index_k_i8: false,
+        expert_cache_bytes: None,
+        expert_cache_slots: None,
+        expert_cache_prefetch: true,
     };
     let metal_quant =
         Dsv41MetalEngine::from_weights(Arc::clone(&weights), opts_quant).expect("metal t16 quant");
@@ -406,6 +414,10 @@ fn dsv41_metal_spec_session_dspark_and_lookup_match_plain_greedy() {
         host_embed: true,
         nocopy_mmap: true,
         load_dspark: true,
+        index_k_i8: false,
+        expert_cache_bytes: None,
+        expert_cache_slots: None,
+        expert_cache_prefetch: true,
     };
     let metal_eng =
         Arc::new(Dsv41MetalEngine::from_weights(Arc::clone(&weights), opts).expect("metal engine"));
@@ -463,6 +475,10 @@ fn dsv41_metal_r4_compressor_multi_wrap_rollback_matches_cpu() {
         host_embed: false,
         nocopy_mmap: true,
         load_dspark: false,
+        index_k_i8: false,
+        expert_cache_bytes: None,
+        expert_cache_slots: None,
+        expert_cache_prefetch: true,
     };
     let metal_eng =
         Dsv41MetalEngine::from_weights(Arc::clone(&weights), opts).expect("metal engine");
@@ -1249,6 +1265,10 @@ fn dsv41_metal_dspark_t16_mtp_full_and_repack_matches_cpu() {
         host_embed: true,
         nocopy_mmap: true,
         load_dspark: true,
+        index_k_i8: false,
+        expert_cache_bytes: None,
+        expert_cache_slots: None,
+        expert_cache_prefetch: true,
     };
 
     for (label, packed_dir) in [
@@ -1444,6 +1464,10 @@ fn dsv41_metal_fp8_hd512_nvfp4_wrapped_ring_and_rollback_matches_cpu() {
         host_embed: true,
         nocopy_mmap: true,
         load_dspark: false,
+        index_k_i8: false,
+        expert_cache_bytes: None,
+        expert_cache_slots: None,
+        expert_cache_prefetch: true,
     };
     let metal_eng =
         Dsv41MetalEngine::from_weights(Arc::clone(&weights), opts).expect("metal engine");
@@ -1714,6 +1738,10 @@ fn dsv41_metal_m4_fp8_and_t16_prefill_matches_cpu() {
             host_embed: false,
             nocopy_mmap: false,
             load_dspark: false,
+            index_k_i8: false,
+            expert_cache_bytes: None,
+            expert_cache_slots: None,
+            expert_cache_prefetch: true,
         },
     )
     .expect("metal engine");
@@ -1795,6 +1823,10 @@ fn dsv41_metal_m4_32q_attn_nvfp4_hd512_matches_cpu() {
             host_embed: true,
             nocopy_mmap: false,
             load_dspark: false,
+            index_k_i8: false,
+            expert_cache_bytes: None,
+            expert_cache_slots: None,
+            expert_cache_prefetch: true,
         },
     )
     .expect("metal engine");
@@ -1879,6 +1911,10 @@ fn dsv41_metal_batched_decode_matches_single_stream() {
                 host_embed: true,
                 nocopy_mmap: false,
                 load_dspark: false,
+                index_k_i8: false,
+                expert_cache_bytes: None,
+                expert_cache_slots: None,
+                expert_cache_prefetch: true,
             },
         )
         .expect("metal engine"),
@@ -2070,6 +2106,10 @@ fn dsv41_metal_macro_fused_hc4_fp8_wqb_hd512_matches_cpu() {
             host_embed: true,
             nocopy_mmap: true,
             load_dspark: false,
+            index_k_i8: false,
+            expert_cache_bytes: None,
+            expert_cache_slots: None,
+            expert_cache_prefetch: true,
         },
     )
     .expect("metal engine");
@@ -2174,6 +2214,10 @@ fn dsv41_metal_nvfp4_fast_dense_and_lm_head_matches_cpu() {
             host_embed: true,
             nocopy_mmap: true,
             load_dspark: false,
+            index_k_i8: false,
+            expert_cache_bytes: None,
+            expert_cache_slots: None,
+            expert_cache_prefetch: true,
         },
     )
     .expect("metal engine");
@@ -2364,4 +2408,300 @@ fn dsv41_metal_matches_cpu_t16_gauss_s12_decode_verify_prefill() {
         .expect("metal T=1");
     let cos1 = cosine_sim(c1.logits.as_ref().unwrap(), m1.logits.as_ref().unwrap());
     assert!(cos1 > 0.995, "T16 S=12 decode cos too low: {cos1}");
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end Metal INT8 index_k prefill, decode, batch decode parity, and 64K growth test"
+)]
+fn dsv41_metal_index_k_i8_parity_and_64k_chunked_growth() {
+    use super::state::grow_cap_chunked;
+
+    // 1. Verify 64K-chunked growth avoids 512K -> 1M doubling cliff.
+    assert_eq!(grow_cap_chunked(256, 257), 512);
+    assert_eq!(grow_cap_chunked(32_768, 40_000), 65_536);
+    assert_eq!(grow_cap_chunked(65_536, 65_537), 131_072);
+    assert_eq!(grow_cap_chunked(524_288, 524_289), 589_824);
+    assert_eq!(grow_cap_chunked(589_824, 1_048_576), 1_048_576);
+
+    // 2. Live Metal parity: index_k_i8 (130 B/latent) vs BF16 (256 B/latent) with hd128 indexer.
+    let mut cfg = Dsv41Config::synthetic_small();
+    cfg.vocab_size = 32;
+    cfg.image_token_id = 31;
+    cfg.dspark_noise_token_id = 30;
+    cfg.engram_compressed_vocab_size = 32;
+    cfg.hidden_size = 256;
+    cfg.moe_intermediate_size = 128;
+    cfg.num_hidden_layers = 4;
+    cfg.num_nextn_predict_layers = 0;
+    cfg.num_attention_heads = 4;
+    cfg.head_dim = 128;
+    cfg.qk_rope_head_dim = 32;
+    cfg.q_lora_rank = 64;
+    cfg.o_groups = 2;
+    cfg.o_lora_rank = 32;
+    cfg.index_n_heads = 4;
+    cfg.index_head_dim = 128;
+    cfg.index_topk = 4;
+    cfg.sliding_window = 8;
+    cfg.compress_ratios = vec![0, 1, 2, 2];
+    cfg.kv_source_layer_ids = vec![1, 2];
+    cfg.index_source_layer_ids = vec![1, 2];
+    cfg.candidate_source_layer_id = None;
+    cfg.n_routed_experts = 4;
+    cfg.num_experts_per_tok = 2;
+    cfg.engram_layer_ids = Vec::new();
+    cfg.dspark_block_size = 0;
+    cfg.dspark_target_layer_ids = Vec::new();
+
+    let weights = Arc::new(Dsv41ModelWeights::new_synthetic(&cfg, 0x1812_8a5e));
+    let opts_bf16 = Dsv41MetalOptions {
+        kv_nvfp4: true,
+        int8_lm_head: false,
+        host_embed: true,
+        nocopy_mmap: false,
+        load_dspark: false,
+        index_k_i8: false,
+        expert_cache_bytes: None,
+        expert_cache_slots: None,
+        expert_cache_prefetch: true,
+    };
+    let opts_i8 = Dsv41MetalOptions {
+        index_k_i8: true,
+        ..opts_bf16
+    };
+    let eng_bf16 = Dsv41MetalEngine::from_weights(Arc::clone(&weights), opts_bf16).expect("bf16");
+    let eng_i8 = Dsv41MetalEngine::from_weights(Arc::clone(&weights), opts_i8).expect("i8");
+    let mut st_bf16 = eng_bf16.new_state().expect("st bf16");
+    let mut st_i8 = eng_i8.new_state().expect("st i8");
+    assert!(
+        st_i8.kv_bytes() < st_bf16.kv_bytes(),
+        "INT8 index_k must reduce initial KV footprint ({} vs {})",
+        st_i8.kv_bytes(),
+        st_bf16.kv_bytes()
+    );
+
+    let cap = Dsv41CaptureOpts {
+        full_logits: true,
+        ..Dsv41CaptureOpts::default()
+    };
+    let prompt: Vec<u32> = (0..24).map(|i| (i * 7 + 3) % 30).collect();
+    let o_bf16 = eng_bf16
+        .forward_tokens_metal(&mut st_bf16, &prompt, 0, &cap)
+        .expect("pf bf16");
+    let o_i8 = eng_i8
+        .forward_tokens_metal(&mut st_i8, &prompt, 0, &cap)
+        .expect("pf i8");
+    let cos_pf = cosine_sim(
+        o_bf16.logits.as_ref().unwrap(),
+        o_i8.logits.as_ref().unwrap(),
+    );
+    assert!(cos_pf > 0.999, "index_k_i8 prefill cos too low: {cos_pf}");
+
+    // Decode 4 single tokens (including odd/even index_k_len appends past sliding_window).
+    for step in 0..4u32 {
+        let tok = [(step * 5 + 2) % 30];
+        let pos = 24 + step as usize;
+        let d_bf16 = eng_bf16
+            .forward_tokens_metal(&mut st_bf16, &tok, pos, &cap)
+            .expect("dec bf16");
+        let d_i8 = eng_i8
+            .forward_tokens_metal(&mut st_i8, &tok, pos, &cap)
+            .expect("dec i8");
+        let cos_d = cosine_sim(
+            d_bf16.logits.as_ref().unwrap(),
+            d_i8.logits.as_ref().unwrap(),
+        );
+        // Hard top-K selection on near-tied random synthetic weights can occasionally swap the
+        // K-th boundary slot under 1/127 INT8 rounding while preserving >0.99 logit cosine.
+        assert!(cos_d > 0.99, "index_k_i8 decode step {step} cos={cos_d}");
+    }
+
+    // Batched decode (B=2) parity with index_k_i8 enabled.
+    let mut b_bf16 = Dsv41MetalBatchSession::new(Arc::new(eng_bf16), 2).expect("batch bf16");
+    let mut b_i8 = Dsv41MetalBatchSession::new(Arc::new(eng_i8), 2).expect("batch i8");
+    b_bf16.prefill_stream(0, &prompt[..18]).expect("b0 bf16");
+    b_bf16.prefill_stream(1, &prompt[4..22]).expect("b1 bf16");
+    b_i8.prefill_stream(0, &prompt[..18]).expect("b0 i8");
+    b_i8.prefill_stream(1, &prompt[4..22]).expect("b1 i8");
+    let t_bf16 = b_bf16.step_batch_greedy(&[5, 11]).expect("step bf16");
+    let t_i8 = b_i8.step_batch_greedy(&[5, 11]).expect("step i8");
+    assert_eq!(
+        t_bf16, t_i8,
+        "index_k_i8 batched decode tokens must match BF16"
+    );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end Metal Expert SLRU Cache prefill auto-chunk, verify, decode parity, and stats test"
+)]
+fn dsv41_metal_expert_slru_cache_exact_parity_and_prefetch() {
+    use siphon_kernels::T16_GAUSS_S12_FLAG;
+
+    let make_s12_t16 = |w: &Dsv41ExpertWeight, k_bits: u32, seed: u64| -> Dsv41ExpertWeight {
+        let Dsv41ExpertWeight::Bf16 {
+            num_experts,
+            out_dim,
+            in_dim,
+            ..
+        } = *w
+        else {
+            panic!("expected Bf16 synthetic expert weight");
+        };
+        let n_chunks = in_dim / 256;
+        let ch_bytes = 16 * (k_bits as usize);
+        let mut codes = vec![0u8; num_experts * out_dim * n_chunks * ch_bytes];
+        let mut scales = vec![0u16; num_experts * out_dim * n_chunks];
+        let mut s = seed ^ 0x9e37_79b9_7f4a_7c15;
+        let mut next = || {
+            s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            s
+        };
+        for b in &mut codes {
+            *b = (next() >> 56) as u8;
+        }
+        for sc in &mut scales {
+            let v = 0.04 + ((next() >> 48) as f32 / 65535.0) * 0.12;
+            *sc = half::f16::from_f32(v).to_bits();
+        }
+        let gshift = 8u32 | T16_GAUSS_S12_FLAG;
+        match k_bits {
+            2 => Dsv41ExpertWeight::T16K2 {
+                num_experts,
+                out_dim,
+                in_dim,
+                group_shift: gshift,
+                codes,
+                scales,
+            },
+            3 => Dsv41ExpertWeight::T16K3 {
+                num_experts,
+                out_dim,
+                in_dim,
+                group_shift: gshift,
+                codes,
+                scales,
+            },
+            _ => unreachable!(),
+        }
+    };
+
+    let mut cfg = Dsv41Config::synthetic_small();
+    cfg.vocab_size = 32;
+    cfg.image_token_id = 31;
+    cfg.dspark_noise_token_id = 30;
+    cfg.engram_compressed_vocab_size = 32;
+    cfg.hidden_size = 512;
+    cfg.moe_intermediate_size = 256;
+    cfg.num_hidden_layers = 3;
+    cfg.num_nextn_predict_layers = 0;
+    cfg.num_attention_heads = 4;
+    cfg.head_dim = 64;
+    cfg.qk_rope_head_dim = 16;
+    cfg.q_lora_rank = 128;
+    cfg.o_groups = 2;
+    cfg.o_lora_rank = 64;
+    cfg.n_routed_experts = 8;
+    cfg.num_experts_per_tok = 2;
+    cfg.sliding_window = 256;
+    cfg.compress_ratios = vec![0, 0, 0];
+    cfg.kv_source_layer_ids = Vec::new();
+    cfg.index_source_layer_ids = Vec::new();
+    cfg.candidate_source_layer_id = None;
+    cfg.engram_layer_ids = Vec::new();
+    cfg.dspark_block_size = 0;
+    cfg.dspark_target_layer_ids = Vec::new();
+
+    let mut raw = Dsv41ModelWeights::new_synthetic(&cfg, 0x51a0_ca5e);
+    for (li, lw) in raw.layers.iter_mut().enumerate() {
+        lw.ffn.experts_w1 = make_s12_t16(&lw.ffn.experts_w1, 3, 0x100 + li as u64);
+        lw.ffn.experts_w3 = make_s12_t16(&lw.ffn.experts_w3, 3, 0x200 + li as u64);
+        lw.ffn.experts_w2 = make_s12_t16(&lw.ffn.experts_w2, 3, 0x300 + li as u64);
+    }
+    let weights = Arc::new(raw);
+
+    let opts_full = Dsv41MetalOptions::for_config(&cfg);
+    let opts_lru = Dsv41MetalOptions {
+        expert_cache_slots: Some(4), // 4 of 8 experts/layer => 2x smaller wired footprint + evictions!
+        expert_cache_prefetch: true,
+        ..opts_full
+    };
+    let eng_full =
+        Dsv41MetalEngine::from_weights(Arc::clone(&weights), opts_full).expect("full metal");
+    let eng_lru =
+        Dsv41MetalEngine::from_weights(Arc::clone(&weights), opts_lru).expect("lru metal");
+    let lru_init = eng_lru.expert_lru_stats().expect("lru stats active");
+    assert_eq!(lru_init.total_slots, 12);
+    assert_eq!(lru_init.total_experts, 24);
+    assert!(
+        eng_lru.mem_stats(None, None).total_metal_bytes()
+            < eng_full.mem_stats(None, None).total_metal_bytes(),
+        "Metal Expert SLRU cache must reduce wired backbone bytes"
+    );
+
+    let mut st_full = eng_full.new_state().expect("st full");
+    let mut st_lru = eng_lru.new_state().expect("st lru");
+    let cap = Dsv41CaptureOpts {
+        full_logits: true,
+        ..Dsv41CaptureOpts::default()
+    };
+
+    // 1. Prefill T=12 (automatically chunked into 2-token chunks under n_slots=4, top_k=2!)
+    let prompt: Vec<u32> = (0..12).map(|i| (i * 5 + 1) % 30).collect();
+    let o_full = eng_full
+        .forward_tokens_metal(&mut st_full, &prompt, 0, &cap)
+        .expect("pf full");
+    let o_lru = eng_lru
+        .forward_tokens_metal(&mut st_lru, &prompt, 0, &cap)
+        .expect("pf lru");
+    let cos_pf = cosine_sim(
+        o_full.logits.as_ref().unwrap(),
+        o_lru.logits.as_ref().unwrap(),
+    );
+    assert!(cos_pf > 0.9999, "SLRU prefill cos too low: {cos_pf}");
+
+    // 2. Verify T=2 + 6 decode steps across repeated/varied tokens (exercises hits, misses, evictions, prefetch).
+    let v_full = eng_full
+        .forward_tokens_metal(&mut st_full, &[3, 7], 12, &cap)
+        .expect("v full");
+    let v_lru = eng_lru
+        .forward_tokens_metal(&mut st_lru, &[3, 7], 12, &cap)
+        .expect("v lru");
+    let cos_v = cosine_sim(
+        v_full.logits.as_ref().unwrap(),
+        v_lru.logits.as_ref().unwrap(),
+    );
+    assert!(cos_v > 0.9999, "SLRU verify T=2 cos too low: {cos_v}");
+
+    for step in 0..6u32 {
+        let tok = [(step * 3 + 2) % 30];
+        let pos = 14 + step as usize;
+        let d_full = eng_full
+            .forward_tokens_metal(&mut st_full, &tok, pos, &cap)
+            .expect("d full");
+        let d_lru = eng_lru
+            .forward_tokens_metal(&mut st_lru, &tok, pos, &cap)
+            .expect("d lru");
+        let cos_d = cosine_sim(
+            d_full.logits.as_ref().unwrap(),
+            d_lru.logits.as_ref().unwrap(),
+        );
+        assert!(
+            cos_d > 0.9999,
+            "SLRU decode step {step} cos too low: {cos_d}"
+        );
+    }
+
+    let stats = eng_lru.expert_lru_stats().expect("lru stats");
+    assert!(
+        stats.hits > 0 && stats.misses > 0,
+        "expected both hits and misses: {stats:?}"
+    );
+    assert!(
+        stats.bytes_read > 0,
+        "expected non-zero backing reads: {stats:?}"
+    );
 }

@@ -1182,13 +1182,15 @@ impl Dsv41MetalDSpark {
                     cfg.rms_norm_eps,
                 )?;
                 kernels.run_moe_inner(
+                    &engine.dev,
                     &mut cmd,
                     &layer.ffn,
+                    None,
                     &engine.absvq_cbs,
                     &self.x_in,
                     &self.router_logits_bf16,
                     &self.router_logits_f32,
-                    &self.topk_ids,
+                    &mut self.topk_ids,
                     &self.topk_weights,
                     &self.csr,
                     &self.expert_hidden,
@@ -1273,13 +1275,15 @@ impl Dsv41MetalDSpark {
                     cfg.rms_norm_eps,
                 );
                 kernels.run_moe(
+                    &engine.dev,
                     &mut cmd,
                     &layer.ffn,
+                    None,
                     &engine.absvq_cbs,
                     &self.x_in,
                     &self.router_logits_bf16,
                     &self.router_logits_f32,
-                    &self.topk_ids,
+                    &mut self.topk_ids,
                     &self.topk_weights,
                     &self.csr,
                     &self.expert_hidden,

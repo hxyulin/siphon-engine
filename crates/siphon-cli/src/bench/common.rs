@@ -1322,7 +1322,7 @@ pub(super) fn run_dsv41_bench(
             .ok()
             .flatten()
             .and_then(|bytes| tokenizers::Tokenizer::from_bytes(&bytes).ok());
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
     let _ = (
         args.hybrid_vram_gb,
         args.hybrid_slots,
@@ -1339,6 +1339,20 @@ pub(super) fn run_dsv41_bench(
         }
         opts.int8_lm_head = args.lm_head.as_deref() == Some("int8");
         opts.host_embed = !args.gpu_embed;
+        if let Some(gb) = args.hybrid_vram_gb {
+            ensure!(
+                gb.is_finite() && gb >= 0.0,
+                "--hybrid-vram-gb must be a non-negative finite number (got {gb})"
+            );
+            #[expect(
+                clippy::cast_sign_loss,
+                reason = "gb is validated finite and non-negative above"
+            )]
+            let bytes = (gb * (1024.0 * 1024.0 * 1024.0)) as u64;
+            opts.expert_cache_bytes = Some(bytes);
+        }
+        opts.expert_cache_slots = args.hybrid_slots;
+        opts.expert_cache_prefetch = !args.no_hybrid_prefetch;
         if args.control_sock.is_none()
             && matches!(args.spec.split(':').next(), Some("none" | "lookup"))
         {
@@ -2066,7 +2080,7 @@ pub(super) fn run_dsv41_bench(
         let (spec_mode, spec_policy, _pipespec_override) =
             resolve_dsv41_spec_options(&args.spec, false, engine.has_dspark())?;
         let has_dspark = engine.has_dspark();
-        let mut session = Dsv41MetalSpecSession::new(engine, spec_mode)?
+        let mut session = Dsv41MetalSpecSession::new(Arc::clone(&engine), spec_mode)?
             .with_sampling(sampling, args.seed)
             .with_verify_policy(spec_policy);
         eprintln!("{}", session.mem_stats().format_summary());
@@ -2110,6 +2124,9 @@ pub(super) fn run_dsv41_bench(
             st.avg_accept_len(),
             st.format_timing(),
         );
+        if let Some(lru) = engine.expert_lru_stats() {
+            println!("{}", lru.summary_line());
+        }
         if args.prompt.is_some()
             && let Some(ref tok) = tokenizer
             && let Ok(text) = tok.decode(&generated, false)
@@ -2197,6 +2214,9 @@ pub(super) fn run_dsv41_bench(
             st.avg_accept_len(),
             st.format_timing(),
         );
+        if let Some(lru) = engine.expert_lru_stats() {
+            println!("{}", lru.summary_line());
+        }
         if let Some(hs) = session.hybrid_moe_stats() {
             println!("{}", hs.format_summary());
         }

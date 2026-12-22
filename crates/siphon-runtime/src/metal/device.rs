@@ -1064,6 +1064,28 @@ impl MetalCmdEncoder {
         Ok(())
     }
 
+    /// Ends encoding, submits the current command buffer, and blocks until completion without
+    /// consuming `self` (must be followed by [`Self::reopen_concurrent`] before encoding again).
+    pub fn commit_in_place(&mut self) -> Result<()> {
+        if let Some(raw) = self.raw.take() {
+            let mut err = [0 as c_char; 512];
+            // SAFETY: consumes `raw` exactly once.
+            let rc = unsafe {
+                siphon_metal_cmd_commit_and_wait(raw.as_ptr(), err.as_mut_ptr(), err.len())
+            };
+            if rc != 0 {
+                bail!("Metal GPU command buffer failed: {}", decode_err(&err));
+            }
+        }
+        Ok(())
+    }
+
+    /// Reopens a fresh concurrent command buffer in place after [`Self::commit_in_place`].
+    pub fn reopen_concurrent(&mut self, dev: &MetalDevice) -> Result<()> {
+        *self = dev.begin_cmd_concurrent()?;
+        Ok(())
+    }
+
     /// Ends encoding, submits the command buffer, waits for completion, and returns hardware
     /// Metal GPU execution time (`GPUEndTime - GPUStartTime`) in seconds.
     ///
