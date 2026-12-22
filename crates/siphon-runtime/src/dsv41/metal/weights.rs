@@ -134,7 +134,12 @@ impl MetalShardPool {
         loc: &TensorLoc,
         align: u64,
     ) -> Result<MetalSlice> {
-        if align > 0
+        // Avoid mmapping an entire multi-GB safetensors shard into Metal address space just to
+        // slice a tiny `< 64 KiB` vector (e.g. `norm.weight` co-located with BF16 `head.weight`
+        // when `int8_lm_head` is enabled).
+        let tiny_unmapped = loc.byte_len < 64 * 1024 && !self.shards.contains_key(&loc.shard_path);
+        if !tiny_unmapped
+            && align > 0
             && loc.abs_offset.is_multiple_of(align)
             && let Some(buf) = self.shard_metal_buf(dev, &loc.shard_path)
             && (loc.abs_offset as usize)
@@ -368,7 +373,8 @@ impl MetalLinearWeight {
         let out_dim = loc.shape[0];
         let in_dim = loc.shape[1];
         let nvfp4_sc_name = format!("{prefix}.weight_scale");
-        let fp8_sc_name = format!("{prefix}.weight_scale_inv");
+        let fp8_sc_name = format!("{prefix}.scale");
+        let fp8_sc_inv_name = format!("{prefix}.weight_scale_inv");
 
         if reader.contains(&nvfp4_sc_name) {
             let weight = pool.slice_or_copy(dev, reader, &loc, 4)?;
@@ -387,9 +393,17 @@ impl MetalLinearWeight {
                 in_dim: in_dim * 2,
             });
         }
-        if reader.contains(&fp8_sc_name) {
+        let fp8_scale_key =
+            if matches!(loc.dtype.as_str(), "F8_E4M3" | "U8") && reader.contains(&fp8_sc_name) {
+                Some(fp8_sc_name.as_str())
+            } else if reader.contains(&fp8_sc_inv_name) {
+                Some(fp8_sc_inv_name.as_str())
+            } else {
+                None
+            };
+        if let Some(sc_name) = fp8_scale_key {
             let weight = pool.slice_or_copy(dev, reader, &loc, 4)?;
-            let sc_loc = reader.tensor_loc(&fp8_sc_name)?;
+            let sc_loc = reader.tensor_loc(sc_name)?;
             let scale = pool.slice_or_copy(dev, reader, &sc_loc, 4)?;
             return Ok(Self::Fp8B32Ue8m0 {
                 weight,

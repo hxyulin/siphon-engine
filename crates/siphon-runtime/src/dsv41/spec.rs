@@ -579,6 +579,82 @@ pub(crate) fn apply_dspark_adaptive_tile8(
     }
 }
 
+/// Cost-benefit draft truncation for Apple Silicon unified-memory Metal MoE verify, where dense
+/// FP8/LM-head projections amortize cleanly across `T = 1..=8` while each extra verified token
+/// adds `~3–4` unique routed `T16` experts (`~0.14×` of a plain `T=1` step) on top of the
+/// `~0.24×` 3-layer `DSpark` draft+commit overhead.
+///
+/// Maximizes expected throughput `E[tokens](k) / (1 + overhead + marginal_cost * k)` over
+/// `k in 0..=n` using DSpark's per-slot softmax `top1_probs` (`cum_prob = prod(p_0..p_{k-1})`).
+/// Because draft cost is already sunk when truncating, keeps `k >= 1` whenever slot 0 clears
+/// the marginal verify break-even (`rate(1) > rate(0)`), and extends `next_k` up to `max_draft`
+/// whenever the final slot's joint acceptance probability stays high.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn apply_dspark_metal_adaptive(
+    d_out: &mut DSparkDraftOutput,
+    base_bsz: usize,
+    max_draft: usize,
+) -> usize {
+    const METAL_DRAFT_OVERHEAD_COST: f32 = 0.24;
+    const METAL_TOKEN_MARGINAL_COST: f32 = 0.10;
+    const METAL_EXTEND_JOINT_PROB: f32 = 0.35;
+
+    let n = d_out.tokens.len().min(d_out.top1_probs.len());
+    if n == 0 {
+        return base_bsz.clamp(1, max_draft.max(1));
+    }
+
+    let mut best_k = 1usize;
+    let mut best_rate = 0.0f32;
+    let mut cum_prob = 1.0f32;
+    let mut expected_toks = 1.0f32;
+    let mut full_cum_prob = 1.0f32;
+
+    for (i, &raw_p) in d_out.top1_probs.iter().enumerate().take(n) {
+        let p = raw_p.clamp(0.0, 1.0);
+        cum_prob *= p;
+        expected_toks += cum_prob;
+        let cost = 1.0 + METAL_DRAFT_OVERHEAD_COST + METAL_TOKEN_MARGINAL_COST * ((i + 1) as f32);
+        let rate = expected_toks / cost;
+        if i == 0 || rate > best_rate {
+            best_rate = rate;
+            best_k = i + 1;
+        }
+        if i + 1 == n {
+            full_cum_prob = cum_prob;
+        }
+    }
+
+    d_out.tokens.truncate(best_k);
+    if !d_out.logits.is_empty() {
+        d_out.logits.truncate(best_k);
+    }
+    if d_out.top1_probs.len() > best_k {
+        d_out.top1_probs.truncate(best_k);
+    }
+    if d_out.top2_tokens.len() > best_k {
+        d_out.top2_tokens.truncate(best_k);
+    }
+    if d_out.top2_probs.len() > best_k {
+        d_out.top2_probs.truncate(best_k);
+    }
+
+    let min_probe = 2usize.min(base_bsz.max(1)).min(max_draft.max(1));
+    let cap = base_bsz
+        .max(DSPARK_ADAPTIVE_MAX_K)
+        .min(max_draft.max(1))
+        .min(DEFAULT_TILE8_MAX_DRAFT);
+    if best_k == 0 {
+        min_probe
+    } else if best_k < n {
+        (best_k + 1).min(base_bsz.max(1)).max(min_probe).min(cap)
+    } else if full_cum_prob >= METAL_EXTEND_JOINT_PROB {
+        (n + 1).min(cap).max(min_probe)
+    } else {
+        n.max(min_probe).min(cap)
+    }
+}
+
 /// Cost-benefit draft truncation for Hybrid GPU+CPU DDR5 MoE mode where each extra verified token
 /// streams additional unique missed experts from DDR5 (`~0.62×` of a plain `T=1` step).
 ///

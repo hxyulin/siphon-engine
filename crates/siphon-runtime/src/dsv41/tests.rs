@@ -4227,6 +4227,37 @@ fn dsv41_tile8_hybrid_lookup_stitching_and_adaptive_dspark() {
     assert_eq!(high_conf.tokens.len(), 5);
     assert_eq!(next_k_high, DSPARK_ADAPTIVE_MAX_K);
 
+    // 3b. Metal cost-benefit adaptive controller trims low-confidence prose tail while keeping
+    //     >= 1 draft token, and extends high-confidence runs toward DEFAULT_TILE8_MAX_DRAFT.
+    let mut metal_low = crate::dsv41::DSparkDraftOutput {
+        tokens: vec![1, 2, 3, 4],
+        logits: Vec::new(),
+        confidence: vec![0.5; 4],
+        top1_probs: vec![0.65, 0.45, 0.20, 0.15],
+        top2_tokens: vec![11, 12, 13, 14],
+        top2_probs: vec![0.10; 4],
+    };
+    let m_low_next =
+        crate::dsv41::spec::apply_dspark_metal_adaptive(&mut metal_low, 4, DEFAULT_TILE8_MAX_DRAFT);
+    assert!((1..=2).contains(&metal_low.tokens.len()));
+    assert!((2..=4).contains(&m_low_next));
+
+    let mut metal_high = crate::dsv41::DSparkDraftOutput {
+        tokens: vec![1, 2, 3, 4, 5],
+        logits: Vec::new(),
+        confidence: vec![2.0; 5],
+        top1_probs: vec![0.95, 0.93, 0.91, 0.90, 0.89],
+        top2_tokens: vec![21, 22, 23, 24, 25],
+        top2_probs: vec![0.02; 5],
+    };
+    let m_high_next = crate::dsv41::spec::apply_dspark_metal_adaptive(
+        &mut metal_high,
+        5,
+        DEFAULT_TILE8_MAX_DRAFT,
+    );
+    assert_eq!(metal_high.tokens.len(), 5);
+    assert_eq!(m_high_next, 6);
+
     // 4. End-to-end CPU exact greedy parity across all T_TILE=8 modes including K=1..7 PromptLookup.
     let cfg = Dsv41Config::synthetic_small();
     let weights = Arc::new(Dsv41ModelWeights::new_synthetic(&cfg, 9191));

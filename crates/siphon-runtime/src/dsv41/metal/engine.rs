@@ -30,6 +30,7 @@ use crate::prompt_lookup::PROMPT_LOOKUP_BURST_MAX_DRAFT;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum MetalForwardMode {
     HostFull,
+    NoLogits,
     GpuArgmaxLast,
     GpuArgmaxAll,
     GpuLogitsLast,

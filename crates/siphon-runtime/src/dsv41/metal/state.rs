@@ -387,8 +387,8 @@ impl MetalScratchArena {
             sh_up: dev.alloc_buffer(cap_seq * inter * size_of::<u16>())?,
             sh_act: dev.alloc_buffer(cap_seq * inter * size_of::<u16>())?,
             sh_out: dev.alloc_buffer(cap_seq * d * size_of::<u16>())?,
-            logits_bf16: dev.alloc_buffer(cap_seq * cfg.vocab_size * size_of::<u16>())?,
-            logits_f32: dev.alloc_buffer(cap_seq * cfg.vocab_size * size_of::<f32>())?,
+            logits_bf16: dev.alloc_buffer(cap_seq.min(16) * cfg.vocab_size * size_of::<u16>())?,
+            logits_f32: dev.alloc_buffer(cap_seq.min(16) * cfg.vocab_size * size_of::<f32>())?,
             argmax_ids: dev.alloc_buffer(cap_seq * size_of::<u32>())?,
             dspark_taps: dev
                 .alloc_buffer((cap_seq * n_dspark_targets * d).max(1) * size_of::<u16>())?,

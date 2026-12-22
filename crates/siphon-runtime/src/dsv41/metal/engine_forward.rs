@@ -142,7 +142,8 @@ impl Dsv41MetalEngine {
         } else {
             state.scratch.ensure_kv_cat(dev, max_kv_rows * hd)?;
         }
-        if is_last {
+        let emit_logits = is_last && fwd_mode != MetalForwardMode::NoLogits;
+        if emit_logits {
             state
                 .scratch
                 .ensure_logits(dev, n_logit_rows * cfg.vocab_size)?;
@@ -1811,7 +1812,7 @@ impl Dsv41MetalEngine {
         } else {
             &state.scratch.pre_mix
         };
-        if is_last {
+        if emit_logits {
             let norm_w = self
                 .final_norm
                 .as_ref()
@@ -1875,7 +1876,7 @@ impl Dsv41MetalEngine {
 
         // Read back minimal requested outputs directly from unified memory.
         let mut argmax_tokens = Vec::new();
-        let (logits, final_norm_hidden) = if is_last {
+        let (logits, final_norm_hidden) = if emit_logits {
             let fn_opt = if fwd_mode == MetalForwardMode::HostFull {
                 Some(bf16_bits_slice_to_f32(
                     &state.scratch.x_in.as_u16()[..seq_len * d],

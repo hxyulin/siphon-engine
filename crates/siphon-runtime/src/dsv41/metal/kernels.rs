@@ -684,13 +684,10 @@ impl Dsv41MetalKernels {
                 in_dim,
                 s_stride,
             } => {
-                // For T > 1 where `k % 128 == 0` and `(k / 32) % 16 != 0` (e.g. `wq_b` K=1280)
-                // or wide `out_dim >= 4096` (`wo_b` 5120x8192, `wq_b` 32768x1280): use 2-row-per-SG
-                // LUT FP8 GEMM (zero K-split imbalance, zero barrier, 2x x reuse!).
-                if m > 1
-                    && in_dim.is_multiple_of(128)
-                    && (*out_dim >= 4096 || !(in_dim / 32).is_multiple_of(16))
-                {
+                // Use specialized 2-row-per-SG LUT FP8 GEMM (`N_TOK in 1..=8`, zero K-split
+                // imbalance, zero barriers) for all `K % 128 == 0` matrices with `out_dim >= 512`
+                // (`wq_a`, `wkv`, `wq_b`, `wo_b`, `compressor.wkv`, `indexer.wq_b`, `main_proj`).
+                if in_dim.is_multiple_of(128) && *out_dim >= 512 {
                     self.fp8_fast.gemm_2r_bf16(
                         cmd,
                         x,
@@ -796,7 +793,7 @@ impl Dsv41MetalKernels {
         if m == 0 {
             return;
         }
-        if m >= 2 && k.is_multiple_of(128) {
+        if k.is_multiple_of(128) {
             self.fp8_fast
                 .gemv_int8_rowwise_t8_f32(cmd, x, w_q, w_scale, y_f32, m, n, k);
             return;
@@ -1512,7 +1509,7 @@ impl Dsv41MetalKernels {
                 s_stride,
                 ..
             } => {
-                if seq_len > 1 && group_in.is_multiple_of(128) && o_rank.is_multiple_of(2) {
+                if group_in.is_multiple_of(128) && o_rank.is_multiple_of(2) {
                     self.fp8_fast.grouped_2r_bf16(
                         cmd,
                         (attn_o, 0),
@@ -2545,7 +2542,7 @@ impl Dsv41MetalKernels {
             s_stride: ss2,
         } = &moe.shared_w2
         {
-            if seq_len > 1 && k2.is_multiple_of(128) {
+            if k2.is_multiple_of(128) {
                 self.fp8_fast.gemm_2r_bf16(
                     cmd,
                     (sh_act, 0),

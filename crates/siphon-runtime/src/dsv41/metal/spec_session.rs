@@ -13,10 +13,9 @@ use super::state::Dsv41MetalState;
 use super::weights::Dsv41MetalMemStats;
 use crate::dflash2_generic::verify_dflash2_greedy;
 use crate::dsv41::spec::{
-    DSPARK_ADAPTIVE_EXTEND_PROB, DSPARK_ADAPTIVE_MAX_K, DSPARK_ADAPTIVE_STOP_PROB,
-    Dsv41VerifyPolicy, apply_dspark_adaptive_tile8, resolve_hybrid_lookup_and_neural_with_burst,
-    select_dspark_tree_branch, should_use_lookup_direct, verify_full_vocab_coupled,
-    verify_relaxed_acceptance,
+    DSPARK_ADAPTIVE_MAX_K, Dsv41VerifyPolicy, apply_dspark_metal_adaptive,
+    resolve_hybrid_lookup_and_neural_with_burst, select_dspark_tree_branch,
+    should_use_lookup_direct, verify_full_vocab_coupled, verify_relaxed_acceptance,
 };
 use crate::dsv41::{Dsv41CaptureOpts, Dsv41SpecMode, Dsv41SpecStats};
 use crate::host_sampling::sample_logits_host;
@@ -192,44 +191,66 @@ impl Dsv41MetalSpecSession {
         Ok(res)
     }
 
-    /// Prefills `prompt` on Metal, seeds DSpark/lookup, and returns the first generated token.
+    /// Prefills `prompt` on Metal in bounded 64-token chunks, seeds DSpark/lookup, and returns
+    /// the first generated token.
     pub fn prefill(&mut self, prompt: &[u32]) -> Result<u32> {
+        const PREFILL_CHUNK: usize = 64;
         ensure!(!prompt.is_empty(), "prompt must be non-empty");
         self.reset();
         let is_greedy = self.sampling.temperature <= 0.0;
         let opts = self.capture_opts(false, false);
-        let fwd_mode = if is_greedy {
+        let final_mode = if is_greedy {
             MetalForwardMode::GpuArgmaxLast
         } else {
             MetalForwardMode::GpuLogitsLast
         };
-        let res = self.forward_target(prompt, 0, &opts, fwd_mode, false)?;
-        let first_tok = if is_greedy {
-            res.argmax_tokens[0]
-        } else {
-            let logits = res
-                .output
-                .logits
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("prefill missing logits"))?;
-            sample_logits_host(logits, &self.sampling, &mut self.rng)
-        };
+        let row_bytes = self.engine.config().dspark_target_layer_ids.len()
+            * self.engine.config().hidden_size
+            * size_of::<u16>();
 
-        if self.mode.uses_dspark()
-            && let Some(ref mut dspark) = self.dspark
-        {
-            let row_bytes = self.engine.config().dspark_target_layer_ids.len()
-                * self.engine.config().hidden_size
-                * size_of::<u16>();
-            dspark.seed_prefill_metal(
-                &self.engine,
-                &self.state.scratch.dspark_taps,
-                prompt.len(),
-            )?;
-            let last_off = (prompt.len() - 1) * row_bytes;
-            self.state.last_dspark_tap.as_bytes_mut()[..row_bytes].copy_from_slice(
-                &self.state.scratch.dspark_taps.as_bytes()[last_off..last_off + row_bytes],
-            );
+        let mut first_tok = 0u32;
+        let mut pos = 0usize;
+        while pos < prompt.len() {
+            let end = (pos + PREFILL_CHUNK).min(prompt.len());
+            let is_final = end == prompt.len();
+            let chunk = &prompt[pos..end];
+            let fwd_mode = if is_final {
+                final_mode
+            } else {
+                MetalForwardMode::NoLogits
+            };
+            let res = self.forward_target(chunk, pos, &opts, fwd_mode, false)?;
+
+            if self.mode.uses_dspark()
+                && let Some(ref mut dspark) = self.dspark
+            {
+                dspark.commit_accepted_metal(
+                    &self.engine,
+                    &self.state.scratch.dspark_taps,
+                    chunk.len(),
+                    pos,
+                )?;
+                if is_final {
+                    let last_off = (chunk.len() - 1) * row_bytes;
+                    self.state.last_dspark_tap.as_bytes_mut()[..row_bytes].copy_from_slice(
+                        &self.state.scratch.dspark_taps.as_bytes()[last_off..last_off + row_bytes],
+                    );
+                }
+            }
+
+            if is_final {
+                first_tok = if is_greedy {
+                    res.argmax_tokens[0]
+                } else {
+                    let logits = res
+                        .output
+                        .logits
+                        .as_ref()
+                        .ok_or_else(|| anyhow::anyhow!("prefill missing logits"))?;
+                    sample_logits_host(logits, &self.sampling, &mut self.rng)
+                };
+            }
+            pos = end;
         }
 
         self.lookup.observe_slice(prompt);
@@ -348,13 +369,8 @@ impl Dsv41MetalSpecSession {
                         self.adaptive_conf_threshold,
                         &mut self.rng,
                     )?;
-                    self.dspark_next_k = apply_dspark_adaptive_tile8(
-                        &mut d_out,
-                        base_bsz,
-                        tree_max_primary,
-                        DSPARK_ADAPTIVE_STOP_PROB,
-                        DSPARK_ADAPTIVE_EXTEND_PROB,
-                    );
+                    self.dspark_next_k =
+                        apply_dspark_metal_adaptive(&mut d_out, base_bsz, tree_max_primary);
                     let neural_logits_opt =
                         (!d_out.logits.is_empty()).then_some(d_out.logits.as_slice());
                     if with_lookup {
@@ -404,6 +420,21 @@ impl Dsv41MetalSpecSession {
                 let logits = res.output.logits.as_ref().expect("logits");
                 sample_logits_host(logits, &self.sampling, &mut self.rng)
             };
+            if self.mode.uses_dspark()
+                && let Some(ref mut dspark) = self.dspark
+            {
+                let row_bytes = self.engine.config().dspark_target_layer_ids.len()
+                    * self.engine.config().hidden_size
+                    * size_of::<u16>();
+                dspark.commit_accepted_metal(
+                    &self.engine,
+                    &self.state.scratch.dspark_taps,
+                    1,
+                    start_pos,
+                )?;
+                self.state.last_dspark_tap.as_bytes_mut()[..row_bytes]
+                    .copy_from_slice(&self.state.scratch.dspark_taps.as_bytes()[..row_bytes]);
+            }
             self.lookup.record_outcome(0, 0);
             self.lookup.observe_one(next_tok);
             self.history.push(next_tok);
