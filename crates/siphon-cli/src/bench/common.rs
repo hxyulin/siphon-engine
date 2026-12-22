@@ -1486,7 +1486,8 @@ pub(super) fn run_dsv41_bench(
             let mut session = Dsv41CudaSpecSession::new(engine, spec_mode)?
                 .with_stage0_client(stage0_client)?
                 .with_sampling(sampling, args.seed)
-                .with_verify_policy(spec_policy);
+                .with_verify_policy(spec_policy)
+                .with_hybrid_adaptive_draft(!args.mtp_fixed);
             if let Some(en) = pipespec_override {
                 session.set_pipespec_enabled(en);
             }
@@ -1914,7 +1915,8 @@ pub(super) fn run_dsv41_bench(
         let has_dspark = engine.has_dspark();
         let mut session = Dsv41CudaSpecSession::new(engine, spec_mode)?
             .with_sampling(sampling, args.seed)
-            .with_verify_policy(spec_policy);
+            .with_verify_policy(spec_policy)
+            .with_hybrid_adaptive_draft(!args.mtp_fixed);
         if let Some(en) = pipespec_override {
             session.set_pipespec_enabled(en);
         }

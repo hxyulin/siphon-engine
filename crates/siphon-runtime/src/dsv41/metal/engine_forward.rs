@@ -8,6 +8,7 @@ use half::bf16;
 
 use super::engine::{Dsv41MetalEngine, FastMetalStageResult, MetalForwardMode};
 use super::state::{Dsv41MetalState, MetalCacheSnapshot};
+use super::weights::MetalLinearWeight;
 use super::{
     bf16_bits_slice_to_f32, f32_slice_as_bytes, f32_slice_to_bf16_bits, i32_slice_as_bytes,
     u16_slice_as_bytes,
@@ -131,7 +132,7 @@ impl Dsv41MetalEngine {
             seq_len * max_n_blocks.max(1),
             seq_len * cfg.candidate_topk_blocks.max(1),
         )?;
-        let max_kv_rows = (win + seq_len * cfg.index_topk.max(1)).max(1);
+        let max_kv_rows = (win + seq_len + seq_len * cfg.index_topk.max(1)).max(1);
         state
             .scratch
             .ensure_topk_idxs(dev, seq_len * (win + cfg.index_topk).max(1))?;
@@ -257,8 +258,18 @@ impl Dsv41MetalEngine {
 
         // -------------------------------------------------------------------
         // Begin SINGLE batched MetalCmdEncoder for the forward pass!
+        // Uses `MTLDispatchTypeConcurrent` with explicit `memory_barrier()` on
+        // RAW hazards (set `SIPHON_METAL_SERIAL=1` to force serial encoding).
         // -------------------------------------------------------------------
-        let mut cmd = dev.begin_cmd()?;
+        let use_serial = std::env::var_os("SIPHON_METAL_SERIAL").is_some();
+        let begin_encoder = || -> Result<crate::metal::device::MetalCmdEncoder> {
+            if use_serial {
+                dev.begin_cmd()
+            } else {
+                dev.begin_cmd_concurrent()
+            }
+        };
+        let mut cmd = begin_encoder()?;
 
         if is_first {
             let embed = self.embed.as_ref().expect("validated");
@@ -279,12 +290,14 @@ impl Dsv41MetalEngine {
         kernels
             .glue
             .fill_pos_ids_u32(&mut cmd, (&state.scratch.pos_ids, 0), start_pos, seq_len);
+        cmd.memory_barrier();
 
         let mut active_kv_source_local: Option<usize> = None;
         let mut cand_all_valid = true;
         let mut cand_num_blocks = 0usize;
 
-        let ring_wrapped_in_batch = seq_len > 1 && (start_pos + seq_len) > win;
+        let ring_wrapped_small = seq_len > 1 && seq_len <= win && (start_pos + seq_len) > win;
+        let ring_wrapped_large = seq_len > win;
 
         for li in 0..n_local {
             let lw = &self.layers[li];
@@ -318,6 +331,7 @@ impl Dsv41MetalEngine {
                     (&state.scratch.eng_val, 0),
                     seq_len,
                 )?;
+                cmd.memory_barrier();
                 kernels.dispatch_gated_stream_inject(
                     &mut cmd,
                     (&state.scratch.h, 0),
@@ -331,13 +345,14 @@ impl Dsv41MetalEngine {
                     cfg.rms_norm_eps,
                     1.0e-6,
                 );
-                cmd.copy_buffer(
-                    &state.scratch.h_alt,
-                    0,
-                    &state.scratch.h,
-                    0,
-                    (seq_len * hc * d * size_of::<u16>()) as u64,
+                cmd.memory_barrier();
+                kernels.fused.copy_bytes_u32(
+                    &mut cmd,
+                    (&state.scratch.h_alt, 0),
+                    (&state.scratch.h, 0),
+                    seq_len * hc * d * size_of::<u16>(),
                 );
+                cmd.memory_barrier();
             }
 
             // Optional host DFlash-2 tap capture.
@@ -360,10 +375,10 @@ impl Dsv41MetalEngine {
                     }
                 }
                 dflash_taps[slot] = mean_h;
-                cmd = dev.begin_cmd()?;
+                cmd = begin_encoder()?;
             }
 
-            // Optional DSpark target hidden tap scatter on GPU.
+            // Optional DSpark target hidden tap scatter on GPU (runs concurrently with Wave 2A).
             if capture.capture_dspark_hidden
                 && let Some(target_idx) = cfg
                     .dspark_target_layer_ids
@@ -383,8 +398,9 @@ impl Dsv41MetalEngine {
                 );
             }
 
-            // 2. Pre-Attention: mHC mixes -> mhc_pre + attn_norm -> Q/RoPE + SWA-KV/RoPE.
-            kernels.run_hc_mixes(
+            // 2. Pre-Attention: overlap mHC mixes with mhc_pre + attn_norm, and Q || SWA-KV || Compressor!
+            // Wave 2A: mhc_attn proj || mhc_pre_rmsnorm(attn) (both read `h` only).
+            kernels.encode_hc_proj(
                 &mut cmd,
                 &self.ones_hc_dim,
                 &state.scratch.h,
@@ -392,20 +408,20 @@ impl Dsv41MetalEngine {
                 &state.scratch.h_normed,
                 &state.scratch.mixes_bf16,
                 &state.scratch.mixes_f32,
-                &state.scratch.attn_pre,
-                &state.scratch.attn_post,
-                &state.scratch.attn_comb,
                 seq_len,
                 hc,
                 d,
-                cfg.hc_sinkhorn_iters,
-                cfg.hc_eps,
                 cfg.rms_norm_eps,
             )?;
+            let cur_pre_mix = if li == 0 {
+                &state.scratch.pre_mix
+            } else {
+                &state.scratch.ffn_pre
+            };
             kernels.dispatch_mhc_pre_rmsnorm(
                 &mut cmd,
                 (&state.scratch.h, 0),
-                (&state.scratch.pre_mix, 0),
+                (cur_pre_mix, 0),
                 lw.attn_norm.as_binding(),
                 (&state.scratch.pre_collapsed, 0),
                 (&state.scratch.x_in, 0),
@@ -414,8 +430,21 @@ impl Dsv41MetalEngine {
                 d,
                 cfg.rms_norm_eps,
             );
+            cmd.memory_barrier();
 
-            // Q: wq_a -> q_norm -> wq_b -> RoPE.
+            // Wave 2B: mhc_attn sinkhorn || wq_a || wkv || compressor wkv/wgate!
+            kernels.encode_hc_sinkhorn(
+                &mut cmd,
+                &lw.hc_attn,
+                &state.scratch.mixes_f32,
+                &state.scratch.attn_pre,
+                &state.scratch.attn_post,
+                &state.scratch.attn_comb,
+                seq_len,
+                hc,
+                cfg.hc_sinkhorn_iters,
+                cfg.hc_eps,
+            );
             kernels.dispatch_linear(
                 &mut cmd,
                 &lw.attn.wq_a,
@@ -423,6 +452,43 @@ impl Dsv41MetalEngine {
                 (&state.scratch.qr_raw, 0),
                 seq_len,
             )?;
+            kernels.dispatch_linear(
+                &mut cmd,
+                &lw.attn.wkv,
+                (&state.scratch.x_in, 0),
+                (&state.scratch.wkv_raw, 0),
+                seq_len,
+            )?;
+            let mut n_new_latents = 0usize;
+            let mut use_pos_ids_for_cpos = false;
+            if ratio > 0 && is_kv_src {
+                let comp = lw.attn.compressor.as_ref().ok_or_else(|| {
+                    anyhow::anyhow!("kv source layer {layer_id} missing compressor")
+                })?;
+                kernels.dispatch_linear(
+                    &mut cmd,
+                    &comp.wkv,
+                    (&state.scratch.x_in, 0),
+                    (&state.scratch.comp_raw, 0),
+                    seq_len,
+                )?;
+                if ratio > 1 {
+                    let wgate = comp
+                        .wgate
+                        .as_ref()
+                        .ok_or_else(|| anyhow::anyhow!("r>1 compressor missing wgate"))?;
+                    kernels.dispatch_linear(
+                        &mut cmd,
+                        wgate,
+                        (&state.scratch.x_in, 0),
+                        (&state.scratch.comp_sc_all, 0),
+                        seq_len,
+                    )?;
+                }
+            }
+            cmd.memory_barrier();
+
+            // Wave 2C: q_norm || kv_norm || compressor norm/pool (all tiny 1-5 TG ops in parallel!).
             kernels.dispatch_rmsnorm(
                 &mut cmd,
                 (&state.scratch.qr_raw, 0),
@@ -432,6 +498,78 @@ impl Dsv41MetalEngine {
                 qr_dim,
                 seq_len,
             );
+            kernels.dispatch_rmsnorm(
+                &mut cmd,
+                (&state.scratch.wkv_raw, 0),
+                lw.attn.kv_norm.as_binding(),
+                (&state.scratch.wkv_normed, 0),
+                cfg.rms_norm_eps,
+                hd,
+                seq_len,
+            );
+            if ratio > 0 && is_kv_src {
+                let comp = lw.attn.compressor.as_ref().expect("checked");
+                if ratio == 1 {
+                    kernels.dispatch_rmsnorm(
+                        &mut cmd,
+                        (&state.scratch.comp_raw, 0),
+                        comp.norm_bf16.as_binding(),
+                        (&state.scratch.comp_normed, 0),
+                        cfg.rms_norm_eps,
+                        hd,
+                        seq_len,
+                    );
+                    n_new_latents = seq_len;
+                    use_pos_ids_for_cpos = true;
+                } else {
+                    ensure!(
+                        hd <= 1024,
+                        "Metal dsv41_comp_pool_rmsnorm requires head_dim <= 1024 (got {hd})"
+                    );
+                    let comp_kv_state =
+                        state.layers[li].comp_kv_state_gpu.as_ref().ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "r>1 kv source layer {layer_id} missing comp_kv_state_gpu"
+                            )
+                        })?;
+                    let comp_score_state = state.layers[li]
+                        .comp_score_state_gpu
+                        .as_ref()
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "r>1 kv source layer {layer_id} missing comp_score_state_gpu"
+                            )
+                        })?;
+                    let undo_kv = state.comp_kv_undo[li].as_ref().ok_or_else(|| {
+                        anyhow::anyhow!("r>1 kv source layer {layer_id} missing comp_kv_undo")
+                    })?;
+                    let undo_sc = state.comp_score_undo[li].as_ref().ok_or_else(|| {
+                        anyhow::anyhow!("r>1 kv source layer {layer_id} missing comp_score_undo")
+                    })?;
+                    kernels.glue.comp_pool_rmsnorm(
+                        &mut cmd,
+                        (&state.scratch.comp_raw, 0),
+                        (&state.scratch.comp_sc_all, 0),
+                        (comp_kv_state, 0),
+                        (comp_score_state, 0),
+                        comp.norm_f32_gpu.as_binding(),
+                        (&state.scratch.comp_normed, 0),
+                        (&state.scratch.cpos, 0),
+                        (undo_kv, 0),
+                        (undo_sc, 0),
+                        seq_len,
+                        hd,
+                        start_pos,
+                        ratio,
+                        cfg.rms_norm_eps,
+                        capture.record_rollback_snapshot,
+                    );
+                    n_new_latents = (start_pos + seq_len) / ratio - start_pos / ratio;
+                }
+            }
+            cmd.memory_barrier();
+
+            // Wave 2D: wq_b || RoPE(wkv_normed) (hides wkv RoPE behind wq_b!).
             kernels.dispatch_linear(
                 &mut cmd,
                 &lw.attn.wq_b,
@@ -439,6 +577,21 @@ impl Dsv41MetalEngine {
                 (&state.scratch.q, 0),
                 seq_len,
             )?;
+            kernels.dispatch_rope_partial(
+                &mut cmd,
+                (&state.scratch.wkv_normed, 0),
+                (cos_buf, 0),
+                (sin_buf, 0),
+                (&state.scratch.pos_ids, 0),
+                seq_len,
+                1,
+                hd,
+                rope_dim,
+                false,
+            );
+            cmd.memory_barrier();
+
+            // Wave 2E: RoPE(q) (runs concurrently with SWA quant/ring write below when safe!).
             kernels.dispatch_rope_partial(
                 &mut cmd,
                 (&state.scratch.q, 0),
@@ -452,164 +605,16 @@ impl Dsv41MetalEngine {
                 false,
             );
 
-            // SWA KV: wkv -> kv_norm -> RoPE.
-            kernels.dispatch_linear(
-                &mut cmd,
-                &lw.attn.wkv,
-                (&state.scratch.x_in, 0),
-                (&state.scratch.wkv_raw, 0),
-                seq_len,
-            )?;
-            kernels.dispatch_rmsnorm(
-                &mut cmd,
-                (&state.scratch.wkv_raw, 0),
-                lw.attn.kv_norm.as_binding(),
-                (&state.scratch.wkv_normed, 0),
-                cfg.rms_norm_eps,
-                hd,
-                seq_len,
-            );
-            kernels.dispatch_rope_partial(
-                &mut cmd,
-                (&state.scratch.wkv_normed, 0),
-                (cos_buf, 0),
-                (sin_buf, 0),
-                (&state.scratch.pos_ids, 0),
-                seq_len,
-                1,
-                hd,
-                rope_dim,
-                false,
-            );
-
-            // 3. SWA ring write + GPU rollback undo snapshot.
             let row_bytes = (hd * size_of::<u16>()) as u64;
-            if ring_wrapped_in_batch {
-                cmd.copy_buffer(
-                    &state.layers[li].window_kv,
-                    0,
-                    &state.scratch.win_step,
-                    0,
-                    win as u64 * row_bytes,
-                );
-            }
-            for t in 0..seq_len {
-                let pos = start_pos + t;
-                let slot = pos % win;
-                if capture.record_rollback_snapshot {
-                    cmd.copy_buffer(
-                        &state.layers[li].window_kv,
-                        slot as u64 * row_bytes,
-                        &state.win_undo[li],
-                        t as u64 * row_bytes,
-                        row_bytes,
-                    );
-                    win_undo_slots[li].push(slot);
+            let use_swa_nvfp4 = kv_nvfp4 && ratio > 0;
+            if capture.record_rollback_snapshot {
+                for t in 0..seq_len {
+                    win_undo_slots[li].push((start_pos + t) % win);
                 }
-                cmd.copy_buffer(
-                    &state.scratch.wkv_normed,
-                    t as u64 * row_bytes,
-                    &state.layers[li].window_kv,
-                    slot as u64 * row_bytes,
-                    row_bytes,
-                );
             }
 
-            // 4. Compressor + Indexer (when `compress_ratio > 0`).
+            // 4. Indexer + Compressed KV append (when `compress_ratio > 0`).
             if ratio > 0 {
-                let mut n_new_latents = 0usize;
-                let mut use_pos_ids_for_cpos = false;
-
-                if is_kv_src {
-                    let comp = lw.attn.compressor.as_ref().ok_or_else(|| {
-                        anyhow::anyhow!("kv source layer {layer_id} missing compressor")
-                    })?;
-                    if ratio == 1 {
-                        kernels.dispatch_linear(
-                            &mut cmd,
-                            &comp.wkv,
-                            (&state.scratch.x_in, 0),
-                            (&state.scratch.comp_raw, 0),
-                            seq_len,
-                        )?;
-                        kernels.dispatch_rmsnorm(
-                            &mut cmd,
-                            (&state.scratch.comp_raw, 0),
-                            comp.norm_bf16.as_binding(),
-                            (&state.scratch.comp_normed, 0),
-                            cfg.rms_norm_eps,
-                            hd,
-                            seq_len,
-                        );
-                        n_new_latents = seq_len;
-                        use_pos_ids_for_cpos = true;
-                    } else {
-                        let wgate = comp
-                            .wgate
-                            .as_ref()
-                            .ok_or_else(|| anyhow::anyhow!("r>1 compressor missing wgate"))?;
-                        kernels.dispatch_linear(
-                            &mut cmd,
-                            &comp.wkv,
-                            (&state.scratch.x_in, 0),
-                            (&state.scratch.comp_raw, 0),
-                            seq_len,
-                        )?;
-                        kernels.dispatch_linear(
-                            &mut cmd,
-                            wgate,
-                            (&state.scratch.x_in, 0),
-                            (&state.scratch.comp_sc_all, 0),
-                            seq_len,
-                        )?;
-                        ensure!(
-                            hd <= 1024,
-                            "Metal dsv41_comp_pool_rmsnorm requires head_dim <= 1024 (got {hd})"
-                        );
-                        let comp_kv_state =
-                            state.layers[li].comp_kv_state_gpu.as_ref().ok_or_else(|| {
-                                anyhow::anyhow!(
-                                    "r>1 kv source layer {layer_id} missing comp_kv_state_gpu"
-                                )
-                            })?;
-                        let comp_score_state = state.layers[li]
-                            .comp_score_state_gpu
-                            .as_ref()
-                            .ok_or_else(|| {
-                                anyhow::anyhow!(
-                                    "r>1 kv source layer {layer_id} missing comp_score_state_gpu"
-                                )
-                            })?;
-                        let undo_kv = state.comp_kv_undo[li].as_ref().ok_or_else(|| {
-                            anyhow::anyhow!("r>1 kv source layer {layer_id} missing comp_kv_undo")
-                        })?;
-                        let undo_sc = state.comp_score_undo[li].as_ref().ok_or_else(|| {
-                            anyhow::anyhow!(
-                                "r>1 kv source layer {layer_id} missing comp_score_undo"
-                            )
-                        })?;
-                        kernels.glue.comp_pool_rmsnorm(
-                            &mut cmd,
-                            (&state.scratch.comp_raw, 0),
-                            (&state.scratch.comp_sc_all, 0),
-                            (comp_kv_state, 0),
-                            (comp_score_state, 0),
-                            comp.norm_f32_gpu.as_binding(),
-                            (&state.scratch.comp_normed, 0),
-                            (&state.scratch.cpos, 0),
-                            (undo_kv, 0),
-                            (undo_sc, 0),
-                            seq_len,
-                            hd,
-                            start_pos,
-                            ratio,
-                            cfg.rms_norm_eps,
-                            capture.record_rollback_snapshot,
-                        );
-                        n_new_latents = (start_pos + seq_len) / ratio - start_pos / ratio;
-                    }
-                }
-
                 let kv_src_local = active_kv_source_local.ok_or_else(|| {
                     anyhow::anyhow!("layer {layer_id} has compress_ratio={ratio} without KV source")
                 })?;
@@ -641,6 +646,7 @@ impl Dsv41MetalEngine {
                             (&state.scratch.idx_k_raw, 0),
                             n_new_latents,
                         )?;
+                        cmd.memory_barrier();
                         kernels.dispatch_rmsnorm(
                             &mut cmd,
                             (&state.scratch.idx_k_raw, 0),
@@ -650,6 +656,7 @@ impl Dsv41MetalEngine {
                             idx_hd,
                             n_new_latents,
                         );
+                        cmd.memory_barrier();
                         kernels.dispatch_rope_partial(
                             &mut cmd,
                             (&state.scratch.idx_k_normed, 0),
@@ -662,15 +669,19 @@ impl Dsv41MetalEngine {
                             rope_dim,
                             false,
                         );
+                        cmd.memory_barrier();
                         let old_len = state.layers[kv_src_local].index_k_len;
                         let ik_row_bytes = (idx_hd * size_of::<u16>()) as u64;
-                        cmd.copy_buffer(
-                            &state.scratch.idx_k_normed,
-                            0,
-                            &state.layers[kv_src_local].index_k,
-                            old_len as u64 * ik_row_bytes,
-                            n_new_latents as u64 * ik_row_bytes,
+                        kernels.fused.copy_bytes_u32(
+                            &mut cmd,
+                            (&state.scratch.idx_k_normed, 0),
+                            (
+                                &state.layers[kv_src_local].index_k,
+                                old_len as u64 * ik_row_bytes,
+                            ),
+                            n_new_latents * ik_row_bytes as usize,
                         );
+                        cmd.memory_barrier();
                         state.layers[kv_src_local].index_k_len = old_len + n_new_latents;
                     }
 
@@ -699,6 +710,35 @@ impl Dsv41MetalEngine {
                             (&state.scratch.idx_q, 0),
                             seq_len,
                         )?;
+                        let iw_scale = 1.0 / ((idx_hd as f32).sqrt() * (idx_nh as f32).sqrt());
+                        let mut weights_proj_bf16_need_scale = false;
+                        if let MetalLinearWeight::Bf16 {
+                            data,
+                            out_dim,
+                            in_dim,
+                        } = &indexer.weights_proj
+                        {
+                            kernels.fused.bf16_gemm_f32_scale(
+                                &mut cmd,
+                                (&state.scratch.x_in, 0),
+                                data.as_binding(),
+                                (&state.scratch.idx_w_f32, 0),
+                                seq_len,
+                                *out_dim,
+                                *in_dim,
+                                iw_scale,
+                            );
+                        } else {
+                            kernels.dispatch_linear(
+                                &mut cmd,
+                                &indexer.weights_proj,
+                                (&state.scratch.x_in, 0),
+                                (&state.scratch.idx_w_bf16, 0),
+                                seq_len,
+                            )?;
+                            weights_proj_bf16_need_scale = true;
+                        }
+                        cmd.memory_barrier();
                         kernels.dispatch_rope_partial(
                             &mut cmd,
                             (&state.scratch.idx_q, 0),
@@ -711,21 +751,16 @@ impl Dsv41MetalEngine {
                             rope_dim,
                             false,
                         );
-                        kernels.dispatch_linear(
-                            &mut cmd,
-                            &indexer.weights_proj,
-                            (&state.scratch.x_in, 0),
-                            (&state.scratch.idx_w_bf16, 0),
-                            seq_len,
-                        )?;
-                        let iw_scale = 1.0 / ((idx_hd as f32).sqrt() * (idx_nh as f32).sqrt());
-                        kernels.glue.bf16_to_f32_scale(
-                            &mut cmd,
-                            (&state.scratch.idx_w_bf16, 0),
-                            (&state.scratch.idx_w_f32, 0),
-                            seq_len * idx_nh,
-                            iw_scale,
-                        );
+                        if weights_proj_bf16_need_scale {
+                            kernels.glue.bf16_to_f32_scale(
+                                &mut cmd,
+                                (&state.scratch.idx_w_bf16, 0),
+                                (&state.scratch.idx_w_f32, 0),
+                                seq_len * idx_nh,
+                                iw_scale,
+                            );
+                        }
+                        cmd.memory_barrier();
                         kernels.dispatch_indexer_score(
                             &mut cmd,
                             (&state.scratch.idx_q, 0),
@@ -737,6 +772,7 @@ impl Dsv41MetalEngine {
                             idx_hd,
                             comp_len_max,
                         );
+                        cmd.memory_barrier();
                         if seq_len > 1 {
                             kernels.glue.indexer_causal_mask_f32(
                                 &mut cmd,
@@ -746,6 +782,7 @@ impl Dsv41MetalEngine {
                                 start_pos,
                                 ratio,
                             );
+                            cmd.memory_barrier();
                         }
 
                         // Candidate block selection / filtering.
@@ -772,6 +809,7 @@ impl Dsv41MetalEngine {
                                         start_pos,
                                         ratio,
                                     );
+                                    cmd.memory_barrier();
                                     if cand_topk <= 512 {
                                         kernels.dispatch_topk_f32_i32(
                                             &mut cmd,
@@ -809,13 +847,14 @@ impl Dsv41MetalEngine {
                                         let pb = i32_slice_as_bytes(&picked);
                                         state.scratch.cand_topk_blocks.as_bytes_mut()[..pb.len()]
                                             .copy_from_slice(pb);
-                                        cmd = dev.begin_cmd()?;
+                                        cmd = begin_encoder()?;
                                     }
                                     kernels.glue.zero_u8(
                                         &mut cmd,
                                         (&state.scratch.cand_mask, 0),
                                         seq_len * n_blocks,
                                     );
+                                    cmd.memory_barrier();
                                     kernels.glue.mark_selected_blocks_u8(
                                         &mut cmd,
                                         (&state.scratch.cand_topk_blocks, 0),
@@ -824,6 +863,7 @@ impl Dsv41MetalEngine {
                                         cand_topk,
                                         n_blocks,
                                     );
+                                    cmd.memory_barrier();
                                     cand_all_valid = false;
                                     cand_num_blocks = n_blocks;
                                 }
@@ -846,6 +886,7 @@ impl Dsv41MetalEngine {
                                     cand_bs,
                                     cand_num_blocks,
                                 );
+                                cmd.memory_barrier();
                             }
                         }
 
@@ -886,6 +927,7 @@ impl Dsv41MetalEngine {
                         rope_dim,
                         false,
                     );
+                    cmd.memory_barrier();
                     let old_len = state.layers[kv_src_local].compress_len;
                     if kv_nvfp4 {
                         let half_d = (hd / 2) as u64;
@@ -905,35 +947,95 @@ impl Dsv41MetalEngine {
                             hd,
                         );
                     } else {
-                        cmd.copy_buffer(
-                            &state.scratch.comp_normed,
-                            0,
-                            &state.layers[kv_src_local].compress_kv,
-                            old_len as u64 * row_bytes,
-                            n_new_latents as u64 * row_bytes,
+                        kernels.fused.copy_bytes_u32(
+                            &mut cmd,
+                            (&state.scratch.comp_normed, 0),
+                            (
+                                &state.layers[kv_src_local].compress_kv,
+                                old_len as u64 * row_bytes,
+                            ),
+                            n_new_latents * row_bytes as usize,
                         );
                     }
                     state.layers[kv_src_local].compress_len = old_len + n_new_latents;
                 }
             }
 
-            // 5. Sparse Shared-KV Attention (`BF16` or `NVFP4`).
-            if ring_wrapped_in_batch {
+            // 5. Fused SWA Ring Update + Sparse Shared-KV Attention (`BF16` or cached `NVFP4`).
+            // Note: `RoPE(q)` (Wave 2E) is still in flight; it overlaps with SWA quant/ring prep
+            // and is synchronized by the barrier right before attention!
+            let mut deferred_wrapped_swa_commit = false;
+            if ring_wrapped_large {
+                cmd.memory_barrier();
+                if use_swa_nvfp4 {
+                    kernels.fused.copy_bytes_u32(
+                        &mut cmd,
+                        (&state.layers[li].window_kv_q, 0),
+                        (&state.scratch.win_step_q, 0),
+                        win * (hd / 2),
+                    );
+                    kernels.fused.copy_bytes_u32(
+                        &mut cmd,
+                        (&state.layers[li].window_kv_s, 0),
+                        (&state.scratch.win_step_s, 0),
+                        win * (hd / 16),
+                    );
+                    cmd.memory_barrier();
+                    kernels.fused.swa_quant_write_undo_nvfp4(
+                        &mut cmd,
+                        (&state.scratch.wkv_normed, 0),
+                        (&state.layers[li].window_kv_q, 0),
+                        (&state.layers[li].window_kv_s, 0),
+                        (&state.win_undo_q[li], 0),
+                        (&state.win_undo_s[li], 0),
+                        (&state.scratch.kv_cat_q, 0),
+                        (&state.scratch.kv_cat_s, 0),
+                        start_pos,
+                        seq_len,
+                        win,
+                        hd,
+                        capture.record_rollback_snapshot,
+                        0,
+                        false,
+                    );
+                } else {
+                    kernels.fused.copy_bytes_u32(
+                        &mut cmd,
+                        (&state.layers[li].window_kv, 0),
+                        (&state.scratch.win_step, 0),
+                        win * row_bytes as usize,
+                    );
+                    cmd.memory_barrier();
+                    kernels.fused.swa_ring_write_undo_bf16(
+                        &mut cmd,
+                        (&state.scratch.wkv_normed, 0),
+                        (&state.layers[li].window_kv, 0),
+                        (&state.win_undo[li], 0),
+                        (&state.scratch.kv_cat, 0),
+                        start_pos,
+                        seq_len,
+                        win,
+                        hd,
+                        capture.record_rollback_snapshot,
+                        0,
+                        false,
+                    );
+                }
+                cmd.memory_barrier();
                 for t in 0..seq_len {
                     let pos = start_pos + t;
                     let slot = pos % win;
-                    cmd.copy_buffer(
-                        &state.scratch.wkv_normed,
-                        t as u64 * row_bytes,
-                        &state.scratch.win_step,
-                        slot as u64 * row_bytes,
-                        row_bytes,
-                    );
                     let valid = (pos + 1).min(win);
                     let q_t_off = (t * nh * hd * size_of::<u16>()) as u64;
                     let o_t_off = (t * nh * hd * size_of::<u16>()) as u64;
 
                     if ratio == 0 {
+                        kernels.fused.copy_bytes_u32(
+                            &mut cmd,
+                            (&state.scratch.wkv_normed, t as u64 * row_bytes),
+                            (&state.scratch.win_step, slot as u64 * row_bytes),
+                            row_bytes as usize,
+                        );
                         kernels.glue.fill_dense_kv_idxs(
                             &mut cmd,
                             (&state.scratch.topk_idxs, 0),
@@ -942,6 +1044,7 @@ impl Dsv41MetalEngine {
                             valid,
                             false,
                         );
+                        cmd.memory_barrier();
                         kernels.dispatch_sparse_kv_attn_sink(
                             &mut cmd,
                             (&state.scratch.q, q_t_off),
@@ -956,6 +1059,7 @@ impl Dsv41MetalEngine {
                             valid.max(1),
                             scale,
                         );
+                        cmd.memory_barrier();
                     } else {
                         let kv_src_local = active_kv_source_local.expect("kv source active");
                         let comp_len = state.layers[kv_src_local].compress_len;
@@ -974,152 +1078,272 @@ impl Dsv41MetalEngine {
                             comp_len,
                         );
                         if kv_nvfp4 {
-                            kernels.dispatch_quant_pack_nvfp4_b16_bf16(
+                            kernels.fused.swa_quant_write_undo_nvfp4(
                                 &mut cmd,
-                                (&state.scratch.win_step, 0),
+                                (&state.scratch.wkv_normed, t as u64 * row_bytes),
+                                (&state.scratch.win_step_q, 0),
+                                (&state.scratch.win_step_s, 0),
+                                (&state.win_undo_q[li], 0),
+                                (&state.win_undo_s[li], 0),
                                 (&state.scratch.kv_cat_q, 0),
                                 (&state.scratch.kv_cat_s, 0),
-                                valid,
+                                pos,
+                                1,
+                                win,
                                 hd,
+                                false,
+                                0,
+                                false,
                             );
-                            if n_comp_slots > 0 {
-                                kernels.glue.gather_rows_i32_nvfp4(
+                            cmd.memory_barrier();
+                            if n_comp_slots == 0 {
+                                kernels.dispatch_sparse_kv_attn_sink_nvfp4(
                                     &mut cmd,
+                                    (&state.scratch.q, q_t_off),
+                                    (&state.scratch.win_step_q, 0),
+                                    (&state.scratch.win_step_s, 0),
+                                    (&state.scratch.topk_idxs, 0),
+                                    lw.attn.attn_sink.as_binding(),
+                                    (&state.scratch.attn_o, o_t_off),
+                                    1,
+                                    nh,
+                                    hd,
+                                    valid,
+                                    valid.max(1),
+                                    scale,
+                                );
+                            } else {
+                                kernels.fused.stage_swa_and_gather_nvfp4(
+                                    &mut cmd,
+                                    (&state.scratch.win_step_q, 0),
+                                    (&state.scratch.win_step_s, 0),
                                     (&state.layers[kv_src_local].compress_kv_q, 0),
                                     (&state.layers[kv_src_local].compress_kv_s, 0),
                                     (&state.scratch.active_topk, topk_t_off),
                                     (&state.scratch.kv_cat_q, 0),
                                     (&state.scratch.kv_cat_s, 0),
-                                    n_comp_slots,
-                                    hd,
                                     valid,
+                                    n_comp_slots,
+                                    valid,
+                                    hd,
                                     comp_len,
                                 );
-                            }
-                            kernels.dispatch_sparse_kv_attn_sink_nvfp4(
-                                &mut cmd,
-                                (&state.scratch.q, q_t_off),
-                                (&state.scratch.kv_cat_q, 0),
-                                (&state.scratch.kv_cat_s, 0),
-                                (&state.scratch.topk_idxs, 0),
-                                lw.attn.attn_sink.as_binding(),
-                                (&state.scratch.attn_o, o_t_off),
-                                1,
-                                nh,
-                                hd,
-                                kv_len_t,
-                                kv_len_t.max(1),
-                                scale,
-                            );
-                        } else {
-                            cmd.copy_buffer(
-                                &state.scratch.win_step,
-                                0,
-                                &state.scratch.kv_cat,
-                                0,
-                                valid as u64 * row_bytes,
-                            );
-                            if n_comp_slots > 0 {
-                                kernels.glue.gather_rows_i32_bf16(
+                                cmd.memory_barrier();
+                                kernels.dispatch_sparse_kv_attn_sink_nvfp4(
                                     &mut cmd,
+                                    (&state.scratch.q, q_t_off),
+                                    (&state.scratch.kv_cat_q, 0),
+                                    (&state.scratch.kv_cat_s, 0),
+                                    (&state.scratch.topk_idxs, 0),
+                                    lw.attn.attn_sink.as_binding(),
+                                    (&state.scratch.attn_o, o_t_off),
+                                    1,
+                                    nh,
+                                    hd,
+                                    kv_len_t,
+                                    kv_len_t.max(1),
+                                    scale,
+                                );
+                            }
+                            cmd.memory_barrier();
+                        } else {
+                            kernels.fused.copy_bytes_u32(
+                                &mut cmd,
+                                (&state.scratch.wkv_normed, t as u64 * row_bytes),
+                                (&state.scratch.win_step, slot as u64 * row_bytes),
+                                row_bytes as usize,
+                            );
+                            cmd.memory_barrier();
+                            if n_comp_slots == 0 {
+                                kernels.dispatch_sparse_kv_attn_sink(
+                                    &mut cmd,
+                                    (&state.scratch.q, q_t_off),
+                                    (&state.scratch.win_step, 0),
+                                    (&state.scratch.topk_idxs, 0),
+                                    lw.attn.attn_sink.as_binding(),
+                                    (&state.scratch.attn_o, o_t_off),
+                                    1,
+                                    nh,
+                                    hd,
+                                    valid,
+                                    valid.max(1),
+                                    scale,
+                                );
+                            } else {
+                                kernels.fused.stage_swa_and_gather_bf16(
+                                    &mut cmd,
+                                    (&state.scratch.win_step, 0),
                                     (&state.layers[kv_src_local].compress_kv, 0),
                                     (&state.scratch.active_topk, topk_t_off),
                                     (&state.scratch.kv_cat, 0),
-                                    n_comp_slots,
-                                    hd,
                                     valid,
+                                    n_comp_slots,
+                                    valid,
+                                    hd,
                                     comp_len,
                                 );
+                                cmd.memory_barrier();
+                                kernels.dispatch_sparse_kv_attn_sink(
+                                    &mut cmd,
+                                    (&state.scratch.q, q_t_off),
+                                    (&state.scratch.kv_cat, 0),
+                                    (&state.scratch.topk_idxs, 0),
+                                    lw.attn.attn_sink.as_binding(),
+                                    (&state.scratch.attn_o, o_t_off),
+                                    1,
+                                    nh,
+                                    hd,
+                                    kv_len_t,
+                                    kv_len_t.max(1),
+                                    scale,
+                                );
                             }
-                            kernels.dispatch_sparse_kv_attn_sink(
-                                &mut cmd,
-                                (&state.scratch.q, q_t_off),
-                                (&state.scratch.kv_cat, 0),
-                                (&state.scratch.topk_idxs, 0),
-                                lw.attn.attn_sink.as_binding(),
-                                (&state.scratch.attn_o, o_t_off),
-                                1,
-                                nh,
-                                hd,
-                                kv_len_t,
-                                kv_len_t.max(1),
-                                scale,
-                            );
+                            cmd.memory_barrier();
                         }
                     }
                 }
-            } else {
-                let win_valid_max = (start_pos + seq_len).min(win);
+            } else if ring_wrapped_small {
+                let old_valid = start_pos.min(win);
                 if ratio == 0 {
-                    let max_k = win_valid_max.max(1);
-                    let base_valid = (start_pos + 1).min(win);
-                    kernels.glue.fill_dense_kv_idxs(
+                    if old_valid > 0 {
+                        kernels.fused.copy_bytes_u32(
+                            &mut cmd,
+                            (&state.layers[li].window_kv, 0),
+                            (&state.scratch.kv_cat, 0),
+                            old_valid * row_bytes as usize,
+                        );
+                        cmd.memory_barrier();
+                    }
+                    kernels.fused.swa_ring_write_undo_bf16(
                         &mut cmd,
-                        (&state.scratch.topk_idxs, 0),
-                        seq_len,
-                        max_k,
-                        base_valid,
-                        seq_len > 1,
-                    );
-                    kernels.dispatch_sparse_kv_attn_sink(
-                        &mut cmd,
-                        (&state.scratch.q, 0),
+                        (&state.scratch.wkv_normed, 0),
                         (&state.layers[li].window_kv, 0),
-                        (&state.scratch.topk_idxs, 0),
-                        lw.attn.attn_sink.as_binding(),
-                        (&state.scratch.attn_o, 0),
+                        (&state.win_undo[li], 0),
+                        (&state.scratch.kv_cat, 0),
+                        start_pos,
                         seq_len,
-                        nh,
+                        win,
                         hd,
-                        win_valid_max,
-                        max_k,
-                        scale,
+                        capture.record_rollback_snapshot,
+                        old_valid,
+                        true,
                     );
-                } else {
-                    let kv_src_local = active_kv_source_local.expect("kv source active");
-                    let comp_len = state.layers[kv_src_local].compress_len;
-                    let n_comp_slots = if comp_len > 0 { cfg.index_topk } else { 0 };
-                    let total_comp_gather = seq_len * n_comp_slots;
-                    let kv_len_s = win_valid_max + total_comp_gather;
-                    let max_k = (win_valid_max + n_comp_slots).max(1);
-
-                    kernels.glue.build_swa_plus_topk_idxs_i32(
+                    kernels.fused.build_swa_wrapped_plus_topk_idxs_i32(
                         &mut cmd,
                         (&state.scratch.active_topk, 0),
                         (&state.scratch.topk_idxs, 0),
                         seq_len,
                         start_pos,
                         win,
-                        win_valid_max,
-                        n_comp_slots,
-                        comp_len,
+                        old_valid,
+                        0,
+                        0,
                     );
+                    cmd.memory_barrier();
+                    kernels.dispatch_sparse_kv_attn_sink(
+                        &mut cmd,
+                        (&state.scratch.q, 0),
+                        (&state.scratch.kv_cat, 0),
+                        (&state.scratch.topk_idxs, 0),
+                        lw.attn.attn_sink.as_binding(),
+                        (&state.scratch.attn_o, 0),
+                        seq_len,
+                        nh,
+                        hd,
+                        old_valid + seq_len,
+                        win,
+                        scale,
+                    );
+                    cmd.memory_barrier();
+                } else {
+                    let kv_src_local = active_kv_source_local.expect("kv source active");
+                    let comp_len = state.layers[kv_src_local].compress_len;
+                    let n_comp_slots = if comp_len > 0 { cfg.index_topk } else { 0 };
+                    let total_comp_gather = seq_len * n_comp_slots;
+                    let kv_len_s = old_valid + seq_len + total_comp_gather;
+                    let max_k = win + n_comp_slots;
 
-                    if kv_nvfp4 {
-                        if win_valid_max > 0 {
-                            kernels.dispatch_quant_pack_nvfp4_b16_bf16(
-                                &mut cmd,
-                                (&state.layers[li].window_kv, 0),
-                                (&state.scratch.kv_cat_q, 0),
-                                (&state.scratch.kv_cat_s, 0),
-                                win_valid_max,
-                                hd,
-                            );
-                        }
-                        if total_comp_gather > 0 {
-                            kernels.glue.gather_rows_i32_nvfp4(
-                                &mut cmd,
-                                (&state.layers[kv_src_local].compress_kv_q, 0),
-                                (&state.layers[kv_src_local].compress_kv_s, 0),
-                                (&state.scratch.active_topk, 0),
-                                (&state.scratch.kv_cat_q, 0),
-                                (&state.scratch.kv_cat_s, 0),
-                                total_comp_gather,
-                                hd,
-                                win_valid_max,
-                                comp_len,
-                            );
-                        }
+                    if kv_nvfp4 && hd == 512 {
+                        // Overlaps with `RoPE(q)` and indexer/comp_kv append!
+                        kernels.dispatch_quant_pack_nvfp4_b16_bf16(
+                            &mut cmd,
+                            (&state.scratch.wkv_normed, 0),
+                            (&state.scratch.kv_cat_q, 0),
+                            (&state.scratch.kv_cat_s, 0),
+                            seq_len,
+                            hd,
+                        );
+                        cmd.memory_barrier();
+                        kernels.fused.sparse_kv_attn_direct_nvfp4_hd512(
+                            &mut cmd,
+                            (&state.scratch.q, 0),
+                            (&state.layers[li].window_kv_q, 0),
+                            (&state.layers[li].window_kv_s, 0),
+                            (&state.scratch.kv_cat_q, 0),
+                            (&state.scratch.kv_cat_s, 0),
+                            (&state.layers[kv_src_local].compress_kv_q, 0),
+                            (&state.layers[kv_src_local].compress_kv_s, 0),
+                            (&state.scratch.active_topk, 0),
+                            lw.attn.attn_sink.as_binding(),
+                            (&state.scratch.attn_o, 0),
+                            seq_len,
+                            nh,
+                            start_pos,
+                            win,
+                            n_comp_slots,
+                            comp_len,
+                            true,
+                            scale,
+                        );
+                        cmd.memory_barrier();
+                        deferred_wrapped_swa_commit = true;
+                    } else if kv_nvfp4 {
+                        cmd.memory_barrier();
+                        kernels.fused.stage_swa_and_gather_nvfp4(
+                            &mut cmd,
+                            (&state.layers[li].window_kv_q, 0),
+                            (&state.layers[li].window_kv_s, 0),
+                            (&state.layers[kv_src_local].compress_kv_q, 0),
+                            (&state.layers[kv_src_local].compress_kv_s, 0),
+                            (&state.scratch.active_topk, 0),
+                            (&state.scratch.kv_cat_q, 0),
+                            (&state.scratch.kv_cat_s, 0),
+                            old_valid,
+                            total_comp_gather,
+                            old_valid + seq_len,
+                            hd,
+                            comp_len,
+                        );
+                        kernels.fused.build_swa_wrapped_plus_topk_idxs_i32(
+                            &mut cmd,
+                            (&state.scratch.active_topk, 0),
+                            (&state.scratch.topk_idxs, 0),
+                            seq_len,
+                            start_pos,
+                            win,
+                            old_valid,
+                            n_comp_slots,
+                            comp_len,
+                        );
+                        cmd.memory_barrier();
+                        kernels.fused.swa_quant_write_undo_nvfp4(
+                            &mut cmd,
+                            (&state.scratch.wkv_normed, 0),
+                            (&state.layers[li].window_kv_q, 0),
+                            (&state.layers[li].window_kv_s, 0),
+                            (&state.win_undo_q[li], 0),
+                            (&state.win_undo_s[li], 0),
+                            (&state.scratch.kv_cat_q, 0),
+                            (&state.scratch.kv_cat_s, 0),
+                            start_pos,
+                            seq_len,
+                            win,
+                            hd,
+                            capture.record_rollback_snapshot,
+                            old_valid,
+                            true,
+                        );
+                        cmd.memory_barrier();
                         kernels.dispatch_sparse_kv_attn_sink_nvfp4(
                             &mut cmd,
                             (&state.scratch.q, 0),
@@ -1135,28 +1359,48 @@ impl Dsv41MetalEngine {
                             max_k,
                             scale,
                         );
+                        cmd.memory_barrier();
                     } else {
-                        if win_valid_max > 0 {
-                            cmd.copy_buffer(
-                                &state.layers[li].window_kv,
-                                0,
-                                &state.scratch.kv_cat,
-                                0,
-                                win_valid_max as u64 * row_bytes,
-                            );
-                        }
-                        if total_comp_gather > 0 {
-                            kernels.glue.gather_rows_i32_bf16(
-                                &mut cmd,
-                                (&state.layers[kv_src_local].compress_kv, 0),
-                                (&state.scratch.active_topk, 0),
-                                (&state.scratch.kv_cat, 0),
-                                total_comp_gather,
-                                hd,
-                                win_valid_max,
-                                comp_len,
-                            );
-                        }
+                        cmd.memory_barrier();
+                        kernels.fused.stage_swa_and_gather_bf16(
+                            &mut cmd,
+                            (&state.layers[li].window_kv, 0),
+                            (&state.layers[kv_src_local].compress_kv, 0),
+                            (&state.scratch.active_topk, 0),
+                            (&state.scratch.kv_cat, 0),
+                            old_valid,
+                            total_comp_gather,
+                            old_valid + seq_len,
+                            hd,
+                            comp_len,
+                        );
+                        kernels.fused.build_swa_wrapped_plus_topk_idxs_i32(
+                            &mut cmd,
+                            (&state.scratch.active_topk, 0),
+                            (&state.scratch.topk_idxs, 0),
+                            seq_len,
+                            start_pos,
+                            win,
+                            old_valid,
+                            n_comp_slots,
+                            comp_len,
+                        );
+                        cmd.memory_barrier();
+                        kernels.fused.swa_ring_write_undo_bf16(
+                            &mut cmd,
+                            (&state.scratch.wkv_normed, 0),
+                            (&state.layers[li].window_kv, 0),
+                            (&state.win_undo[li], 0),
+                            (&state.scratch.kv_cat, 0),
+                            start_pos,
+                            seq_len,
+                            win,
+                            hd,
+                            capture.record_rollback_snapshot,
+                            old_valid,
+                            true,
+                        );
+                        cmd.memory_barrier();
                         kernels.dispatch_sparse_kv_attn_sink(
                             &mut cmd,
                             (&state.scratch.q, 0),
@@ -1171,11 +1415,223 @@ impl Dsv41MetalEngine {
                             max_k,
                             scale,
                         );
+                        cmd.memory_barrier();
+                    }
+                }
+            } else {
+                // Non-wrapped (`seq_len == 1` or `start_pos + seq_len <= win`).
+                // Overlaps with `RoPE(q)` (Wave 2E) and indexer/comp_kv append!
+                if use_swa_nvfp4 {
+                    kernels.fused.swa_quant_write_undo_nvfp4(
+                        &mut cmd,
+                        (&state.scratch.wkv_normed, 0),
+                        (&state.layers[li].window_kv_q, 0),
+                        (&state.layers[li].window_kv_s, 0),
+                        (&state.win_undo_q[li], 0),
+                        (&state.win_undo_s[li], 0),
+                        (&state.scratch.kv_cat_q, 0),
+                        (&state.scratch.kv_cat_s, 0),
+                        start_pos,
+                        seq_len,
+                        win,
+                        hd,
+                        capture.record_rollback_snapshot,
+                        0,
+                        false,
+                    );
+                } else {
+                    kernels.fused.swa_ring_write_undo_bf16(
+                        &mut cmd,
+                        (&state.scratch.wkv_normed, 0),
+                        (&state.layers[li].window_kv, 0),
+                        (&state.win_undo[li], 0),
+                        (&state.scratch.kv_cat, 0),
+                        start_pos,
+                        seq_len,
+                        win,
+                        hd,
+                        capture.record_rollback_snapshot,
+                        0,
+                        false,
+                    );
+                }
+
+                let win_valid_max = (start_pos + seq_len).min(win);
+                if ratio == 0 {
+                    let max_k = win_valid_max.max(1);
+                    let base_valid = (start_pos + 1).min(win);
+                    kernels.glue.fill_dense_kv_idxs(
+                        &mut cmd,
+                        (&state.scratch.topk_idxs, 0),
+                        seq_len,
+                        max_k,
+                        base_valid,
+                        seq_len > 1,
+                    );
+                    cmd.memory_barrier();
+                    kernels.dispatch_sparse_kv_attn_sink(
+                        &mut cmd,
+                        (&state.scratch.q, 0),
+                        (&state.layers[li].window_kv, 0),
+                        (&state.scratch.topk_idxs, 0),
+                        lw.attn.attn_sink.as_binding(),
+                        (&state.scratch.attn_o, 0),
+                        seq_len,
+                        nh,
+                        hd,
+                        win_valid_max,
+                        max_k,
+                        scale,
+                    );
+                    cmd.memory_barrier();
+                } else {
+                    let kv_src_local = active_kv_source_local.expect("kv source active");
+                    let comp_len = state.layers[kv_src_local].compress_len;
+                    let n_comp_slots = if comp_len > 0 { cfg.index_topk } else { 0 };
+                    let total_comp_gather = seq_len * n_comp_slots;
+                    let kv_len_s = win_valid_max + total_comp_gather;
+                    let max_k = (win_valid_max + n_comp_slots).max(1);
+
+                    if kv_nvfp4 && hd == 512 {
+                        cmd.memory_barrier();
+                        kernels.fused.sparse_kv_attn_direct_nvfp4_hd512(
+                            &mut cmd,
+                            (&state.scratch.q, 0),
+                            (&state.layers[li].window_kv_q, 0),
+                            (&state.layers[li].window_kv_s, 0),
+                            (&state.layers[li].window_kv_q, 0),
+                            (&state.layers[li].window_kv_s, 0),
+                            (&state.layers[kv_src_local].compress_kv_q, 0),
+                            (&state.layers[kv_src_local].compress_kv_s, 0),
+                            (&state.scratch.active_topk, 0),
+                            lw.attn.attn_sink.as_binding(),
+                            (&state.scratch.attn_o, 0),
+                            seq_len,
+                            nh,
+                            start_pos,
+                            win,
+                            n_comp_slots,
+                            comp_len,
+                            false,
+                            scale,
+                        );
+                        cmd.memory_barrier();
+                    } else {
+                        cmd.memory_barrier();
+                        kernels.glue.build_swa_plus_topk_idxs_i32(
+                            &mut cmd,
+                            (&state.scratch.active_topk, 0),
+                            (&state.scratch.topk_idxs, 0),
+                            seq_len,
+                            start_pos,
+                            win,
+                            win_valid_max,
+                            n_comp_slots,
+                            comp_len,
+                        );
+
+                        if kv_nvfp4 {
+                            if total_comp_gather == 0 {
+                                cmd.memory_barrier();
+                                kernels.dispatch_sparse_kv_attn_sink_nvfp4(
+                                    &mut cmd,
+                                    (&state.scratch.q, 0),
+                                    (&state.layers[li].window_kv_q, 0),
+                                    (&state.layers[li].window_kv_s, 0),
+                                    (&state.scratch.topk_idxs, 0),
+                                    lw.attn.attn_sink.as_binding(),
+                                    (&state.scratch.attn_o, 0),
+                                    seq_len,
+                                    nh,
+                                    hd,
+                                    win_valid_max,
+                                    max_k,
+                                    scale,
+                                );
+                            } else {
+                                kernels.fused.stage_swa_and_gather_nvfp4(
+                                    &mut cmd,
+                                    (&state.layers[li].window_kv_q, 0),
+                                    (&state.layers[li].window_kv_s, 0),
+                                    (&state.layers[kv_src_local].compress_kv_q, 0),
+                                    (&state.layers[kv_src_local].compress_kv_s, 0),
+                                    (&state.scratch.active_topk, 0),
+                                    (&state.scratch.kv_cat_q, 0),
+                                    (&state.scratch.kv_cat_s, 0),
+                                    win_valid_max,
+                                    total_comp_gather,
+                                    win_valid_max,
+                                    hd,
+                                    comp_len,
+                                );
+                                cmd.memory_barrier();
+                                kernels.dispatch_sparse_kv_attn_sink_nvfp4(
+                                    &mut cmd,
+                                    (&state.scratch.q, 0),
+                                    (&state.scratch.kv_cat_q, 0),
+                                    (&state.scratch.kv_cat_s, 0),
+                                    (&state.scratch.topk_idxs, 0),
+                                    lw.attn.attn_sink.as_binding(),
+                                    (&state.scratch.attn_o, 0),
+                                    seq_len,
+                                    nh,
+                                    hd,
+                                    kv_len_s,
+                                    max_k,
+                                    scale,
+                                );
+                            }
+                        } else if total_comp_gather == 0 {
+                            cmd.memory_barrier();
+                            kernels.dispatch_sparse_kv_attn_sink(
+                                &mut cmd,
+                                (&state.scratch.q, 0),
+                                (&state.layers[li].window_kv, 0),
+                                (&state.scratch.topk_idxs, 0),
+                                lw.attn.attn_sink.as_binding(),
+                                (&state.scratch.attn_o, 0),
+                                seq_len,
+                                nh,
+                                hd,
+                                win_valid_max,
+                                max_k,
+                                scale,
+                            );
+                        } else {
+                            kernels.fused.stage_swa_and_gather_bf16(
+                                &mut cmd,
+                                (&state.layers[li].window_kv, 0),
+                                (&state.layers[kv_src_local].compress_kv, 0),
+                                (&state.scratch.active_topk, 0),
+                                (&state.scratch.kv_cat, 0),
+                                win_valid_max,
+                                total_comp_gather,
+                                win_valid_max,
+                                hd,
+                                comp_len,
+                            );
+                            cmd.memory_barrier();
+                            kernels.dispatch_sparse_kv_attn_sink(
+                                &mut cmd,
+                                (&state.scratch.q, 0),
+                                (&state.scratch.kv_cat, 0),
+                                (&state.scratch.topk_idxs, 0),
+                                lw.attn.attn_sink.as_binding(),
+                                (&state.scratch.attn_o, 0),
+                                seq_len,
+                                nh,
+                                hd,
+                                kv_len_s,
+                                max_k,
+                                scale,
+                            );
+                        }
+                        cmd.memory_barrier();
                     }
                 }
             }
 
-            // 6. Post-Attention: inverse RoPE -> grouped wo_a/wo_b -> attn mhc_post.
+            // 6. Post-Attention: inverse RoPE (|| deferred SWA ring commit!) -> grouped wo_a/wo_b -> attn mhc_post.
             kernels.dispatch_rope_partial(
                 &mut cmd,
                 (&state.scratch.attn_o, 0),
@@ -1188,9 +1644,26 @@ impl Dsv41MetalEngine {
                 rope_dim,
                 true,
             );
+            if deferred_wrapped_swa_commit {
+                kernels.fused.swa_copy_write_undo_nvfp4(
+                    &mut cmd,
+                    (&state.scratch.kv_cat_q, 0),
+                    (&state.scratch.kv_cat_s, 0),
+                    (&state.layers[li].window_kv_q, 0),
+                    (&state.layers[li].window_kv_s, 0),
+                    (&state.win_undo_q[li], 0),
+                    (&state.win_undo_s[li], 0),
+                    start_pos,
+                    seq_len,
+                    win,
+                    hd,
+                    capture.record_rollback_snapshot,
+                );
+            }
+            cmd.memory_barrier();
             kernels.run_grouped_wo(
                 &mut cmd,
-                &lw.attn.wo_a_groups,
+                &lw.attn.wo_a,
                 &lw.attn.wo_b,
                 &state.scratch.attn_o,
                 &state.scratch.wo_proj,
@@ -1203,6 +1676,7 @@ impl Dsv41MetalEngine {
                 cfg.o_groups,
                 cfg.o_lora_rank,
             )?;
+            cmd.memory_barrier();
             kernels.dispatch_mhc_post(
                 &mut cmd,
                 (&state.scratch.h, 0),
@@ -1214,9 +1688,10 @@ impl Dsv41MetalEngine {
                 hc,
                 d,
             );
+            cmd.memory_barrier();
 
-            // 7. FFN/MoE: mHC mixes -> mhc_pre + ffn_norm -> MoE + shared -> mhc_post -> `h`.
-            kernels.run_hc_mixes(
+            // 7. FFN/MoE: overlap hc_ffn proj || mhc_pre_rmsnorm(ffn), then overlap hc_ffn sinkhorn || MoE Wave 1!
+            kernels.encode_hc_proj(
                 &mut cmd,
                 &self.ones_hc_dim,
                 &state.scratch.h_alt,
@@ -1224,14 +1699,9 @@ impl Dsv41MetalEngine {
                 &state.scratch.h_normed,
                 &state.scratch.mixes_bf16,
                 &state.scratch.mixes_f32,
-                &state.scratch.ffn_pre,
-                &state.scratch.ffn_post,
-                &state.scratch.ffn_comb,
                 seq_len,
                 hc,
                 d,
-                cfg.hc_sinkhorn_iters,
-                cfg.hc_eps,
                 cfg.rms_norm_eps,
             )?;
             kernels.dispatch_mhc_pre_rmsnorm(
@@ -1245,6 +1715,19 @@ impl Dsv41MetalEngine {
                 hc,
                 d,
                 cfg.rms_norm_eps,
+            );
+            cmd.memory_barrier();
+            kernels.encode_hc_sinkhorn(
+                &mut cmd,
+                &lw.hc_ffn,
+                &state.scratch.mixes_f32,
+                &state.scratch.ffn_pre,
+                &state.scratch.ffn_post,
+                &state.scratch.ffn_comb,
+                seq_len,
+                hc,
+                cfg.hc_sinkhorn_iters,
+                cfg.hc_eps,
             );
             let (_, topk_exp) = cfg.moe_counts_for_layer(layer_id);
             kernels.run_moe(
@@ -1273,6 +1756,7 @@ impl Dsv41MetalEngine {
                 cfg.routed_scaling_factor,
                 cfg.swiglu_limit,
             )?;
+            cmd.memory_barrier();
             kernels.dispatch_mhc_post(
                 &mut cmd,
                 (&state.scratch.h_alt, 0),
@@ -1284,16 +1768,15 @@ impl Dsv41MetalEngine {
                 hc,
                 d,
             );
-            cmd.copy_buffer(
-                &state.scratch.ffn_pre,
-                0,
-                &state.scratch.pre_mix,
-                0,
-                (seq_len * hc * size_of::<f32>()) as u64,
-            );
+            cmd.memory_barrier();
         }
 
         // 8. Final collapse + final RMSNorm + LM head (+ GPU argmax for greedy).
+        let final_pre_mix = if n_local > 0 {
+            &state.scratch.ffn_pre
+        } else {
+            &state.scratch.pre_mix
+        };
         if is_last {
             let norm_w = self
                 .final_norm
@@ -1306,7 +1789,7 @@ impl Dsv41MetalEngine {
             kernels.dispatch_mhc_pre_rmsnorm(
                 &mut cmd,
                 (&state.scratch.h, 0),
-                (&state.scratch.pre_mix, 0),
+                (final_pre_mix, 0),
                 norm_w.as_binding(),
                 (&state.scratch.pre_collapsed, 0),
                 (&state.scratch.x_in, 0),
@@ -1315,6 +1798,7 @@ impl Dsv41MetalEngine {
                 d,
                 cfg.rms_norm_eps,
             );
+            cmd.memory_barrier();
             let x_head_off = if want_all_rows {
                 0
             } else {
@@ -1329,6 +1813,7 @@ impl Dsv41MetalEngine {
                 n_logit_rows,
             )?;
             if run_argmax {
+                cmd.memory_barrier();
                 kernels.dispatch_argmax_f32(
                     &mut cmd,
                     (&state.scratch.logits_f32, 0),
@@ -1385,7 +1870,7 @@ impl Dsv41MetalEngine {
         } else {
             Dsv41StageBoundary {
                 h: bf16_bits_slice_to_f32(&state.scratch.h.as_u16()[..seq_len * hc * d]),
-                pre_mix: state.scratch.pre_mix.as_f32()[..seq_len * hc].to_vec(),
+                pre_mix: final_pre_mix.as_f32()[..seq_len * hc].to_vec(),
                 seq_len,
                 hc_mult: hc,
                 dim: d,

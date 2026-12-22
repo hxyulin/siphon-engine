@@ -15,6 +15,8 @@ pub(super) struct MetalLayerKvState {
     pub(super) is_kv_source: bool,
     pub(super) kv_nvfp4: bool,
     pub(super) window_kv: MetalBuffer,
+    pub(super) window_kv_q: MetalBuffer,
+    pub(super) window_kv_s: MetalBuffer,
     pub(super) compress_kv: MetalBuffer,
     pub(super) compress_kv_q: MetalBuffer,
     pub(super) compress_kv_s: MetalBuffer,
@@ -80,12 +82,31 @@ impl MetalLayerKvState {
             (None, None)
         };
 
+        let use_swa_nvfp4 = kv_nvfp4 && ratio > 0;
+        let window_kv = if use_swa_nvfp4 {
+            dev.alloc_buffer(16)?
+        } else {
+            dev.alloc_buffer(win * hd * size_of::<u16>())?
+        };
+        let window_kv_q = if use_swa_nvfp4 {
+            dev.alloc_buffer(win * (hd / 2))?
+        } else {
+            dev.alloc_buffer(16)?
+        };
+        let window_kv_s = if use_swa_nvfp4 {
+            dev.alloc_buffer(win * (hd / 16))?
+        } else {
+            dev.alloc_buffer(16)?
+        };
+
         Ok(Self {
             head_dim: hd,
             compress_ratio: ratio,
             is_kv_source,
             kv_nvfp4,
-            window_kv: dev.alloc_buffer(win * hd * size_of::<u16>())?,
+            window_kv,
+            window_kv_q,
+            window_kv_s,
             compress_kv,
             compress_kv_q,
             compress_kv_s,
@@ -155,6 +176,8 @@ impl MetalLayerKvState {
 
     pub(super) fn reset(&mut self) {
         self.window_kv.zero();
+        self.window_kv_q.zero();
+        self.window_kv_s.zero();
         self.compress_len = 0;
         self.index_k_len = 0;
         if let Some(ref mut b) = self.comp_kv_state_gpu {
@@ -183,7 +206,12 @@ impl MetalLayerKvState {
                 .comp_score_state_gpu
                 .as_ref()
                 .map_or(0, MetalBuffer::len);
-        (self.window_kv.len() + comp + idx + comp_ring) as u64
+        let swa = if self.kv_nvfp4 && self.compress_ratio > 0 {
+            self.window_kv_q.len() + self.window_kv_s.len()
+        } else {
+            self.window_kv.len()
+        };
+        (swa + comp + idx + comp_ring) as u64
     }
 }
 
@@ -235,6 +263,8 @@ pub(super) struct MetalScratchArena {
     pub(super) kv_cat_s: MetalBuffer,
     pub(super) topk_idxs: MetalBuffer,
     pub(super) win_step: MetalBuffer,
+    pub(super) win_step_q: MetalBuffer,
+    pub(super) win_step_s: MetalBuffer,
     pub(super) eng_in: MetalBuffer,
     pub(super) eng_key: MetalBuffer,
     pub(super) eng_val: MetalBuffer,
@@ -293,7 +323,7 @@ impl MetalScratchArena {
             h_normed: dev.alloc_buffer(cap_seq * hc * d * size_of::<u16>())?,
             pre_mix: dev.alloc_buffer(cap_seq * hc * size_of::<f32>())?,
             mixes_bf16: dev.alloc_buffer(cap_seq * mix_hc * size_of::<u16>())?,
-            mixes_f32: dev.alloc_buffer(cap_seq * mix_hc * size_of::<f32>())?,
+            mixes_f32: dev.alloc_buffer(cap_seq * (mix_hc + 1) * size_of::<f32>())?,
             attn_pre: dev.alloc_buffer(cap_seq * hc * size_of::<f32>())?,
             attn_post: dev.alloc_buffer(cap_seq * hc * size_of::<f32>())?,
             attn_comb: dev.alloc_buffer(cap_seq * hc * hc * size_of::<f32>())?,
@@ -332,6 +362,8 @@ impl MetalScratchArena {
             topk_idxs: dev
                 .alloc_buffer(cap_seq * (win + cfg.index_topk).max(1) * size_of::<i32>())?,
             win_step: dev.alloc_buffer(win * hd * size_of::<u16>())?,
+            win_step_q: dev.alloc_buffer((win * (hd / 2)).max(16))?,
+            win_step_s: dev.alloc_buffer((win * (hd / 16)).max(16))?,
             eng_in: dev.alloc_buffer(
                 (n_engram_layers.max(1) * cap_seq * max_engram_in).max(1) * size_of::<u16>(),
             )?,
@@ -498,6 +530,8 @@ impl MetalScratchArena {
             + self.kv_cat_s.len()
             + self.topk_idxs.len()
             + self.win_step.len()
+            + self.win_step_q.len()
+            + self.win_step_s.len()
             + self.eng_in.len()
             + self.eng_key.len()
             + self.eng_val.len()
@@ -532,6 +566,8 @@ pub struct Dsv41MetalState {
     pub(super) layers: Vec<MetalLayerKvState>,
     pub(super) scratch: Box<MetalScratchArena>,
     pub(super) win_undo: Vec<MetalBuffer>,
+    pub(super) win_undo_q: Vec<MetalBuffer>,
+    pub(super) win_undo_s: Vec<MetalBuffer>,
     pub(super) comp_kv_undo: Vec<Option<MetalBuffer>>,
     pub(super) comp_score_undo: Vec<Option<MetalBuffer>>,
     pub engram_hash: Option<NgramHashState>,
@@ -543,9 +579,20 @@ pub struct Dsv41MetalState {
 impl Dsv41MetalState {
     pub(super) fn ensure_win_undo_cap(&mut self, dev: &MetalDevice, steps: usize) -> Result<()> {
         for (li, layer) in self.layers.iter().enumerate() {
-            let needed = steps * layer.head_dim * size_of::<u16>();
-            if needed > self.win_undo[li].len() {
-                self.win_undo[li] = dev.alloc_buffer(needed.next_power_of_two())?;
+            if layer.kv_nvfp4 && layer.compress_ratio > 0 {
+                let q_need = steps * (layer.head_dim / 2);
+                let s_need = steps * (layer.head_dim / 16);
+                if q_need > self.win_undo_q[li].len() {
+                    self.win_undo_q[li] = dev.alloc_buffer(q_need.next_power_of_two())?;
+                }
+                if s_need > self.win_undo_s[li].len() {
+                    self.win_undo_s[li] = dev.alloc_buffer(s_need.next_power_of_two())?;
+                }
+            } else {
+                let needed = steps * layer.head_dim * size_of::<u16>();
+                if needed > self.win_undo[li].len() {
+                    self.win_undo[li] = dev.alloc_buffer(needed.next_power_of_two())?;
+                }
             }
             if layer.is_kv_source && layer.compress_ratio > 1 {
                 let comp_needed = steps * layer.head_dim * size_of::<f32>();
@@ -602,13 +649,29 @@ impl Dsv41MetalState {
         let steps = snap.end_pos - snap.start_pos;
 
         for (li, layer) in self.layers.iter_mut().enumerate() {
-            let row_bytes = layer.head_dim * size_of::<u16>();
-            let undo_bytes = self.win_undo[li].as_bytes();
-            let ring_bytes = layer.window_kv.as_bytes_mut();
-            for t in (delta..steps).rev() {
-                let slot = snap.win_undo_slots[li][t];
-                ring_bytes[slot * row_bytes..(slot + 1) * row_bytes]
-                    .copy_from_slice(&undo_bytes[t * row_bytes..(t + 1) * row_bytes]);
+            if layer.kv_nvfp4 && layer.compress_ratio > 0 {
+                let q_row = layer.head_dim / 2;
+                let s_row = layer.head_dim / 16;
+                let uq = self.win_undo_q[li].as_bytes();
+                let us = self.win_undo_s[li].as_bytes();
+                let rq = layer.window_kv_q.as_bytes_mut();
+                let rs = layer.window_kv_s.as_bytes_mut();
+                for t in (delta..steps).rev() {
+                    let slot = snap.win_undo_slots[li][t];
+                    rq[slot * q_row..(slot + 1) * q_row]
+                        .copy_from_slice(&uq[t * q_row..(t + 1) * q_row]);
+                    rs[slot * s_row..(slot + 1) * s_row]
+                        .copy_from_slice(&us[t * s_row..(t + 1) * s_row]);
+                }
+            } else {
+                let row_bytes = layer.head_dim * size_of::<u16>();
+                let undo_bytes = self.win_undo[li].as_bytes();
+                let ring_bytes = layer.window_kv.as_bytes_mut();
+                for t in (delta..steps).rev() {
+                    let slot = snap.win_undo_slots[li][t];
+                    ring_bytes[slot * row_bytes..(slot + 1) * row_bytes]
+                        .copy_from_slice(&undo_bytes[t * row_bytes..(t + 1) * row_bytes]);
+                }
             }
             if let Some(target_comp) = new_len.checked_div(layer.compress_ratio) {
                 if layer.compress_len > target_comp {
@@ -667,7 +730,13 @@ impl Dsv41MetalState {
     #[must_use]
     pub fn kv_bytes(&self) -> u64 {
         let layer_kv: u64 = self.layers.iter().map(MetalLayerKvState::gpu_bytes).sum();
-        let undo: u64 = self.win_undo.iter().map(|b| b.len() as u64).sum();
+        let undo: u64 = self
+            .win_undo
+            .iter()
+            .chain(self.win_undo_q.iter())
+            .chain(self.win_undo_s.iter())
+            .map(|b| b.len() as u64)
+            .sum();
         let comp_undo: u64 = self
             .comp_kv_undo
             .iter()

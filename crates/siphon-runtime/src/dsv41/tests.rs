@@ -6146,3 +6146,233 @@ fn dsv41_cuda_hybrid_t16_matches_full_vram_decode_and_prefill() {
     assert!(st_hyb_graph.cuda_graph_stats().graph_launches > 0);
     assert!(st_hyb_graph.cuda_graph_stats().super_segment_graphs > 0);
 }
+
+#[test]
+fn dsv41_hybrid_adaptive_dspark_truncation() {
+    use crate::dsv41::dspark::DSparkDraftOutput;
+    use crate::dsv41::spec::apply_dspark_hybrid_adaptive;
+
+    let make_out = |probs: &[f32]| DSparkDraftOutput {
+        tokens: (10..10 + probs.len() as u32).collect(),
+        logits: Vec::new(),
+        confidence: vec![0.0; probs.len()],
+        top1_probs: probs.to_vec(),
+        top2_tokens: vec![0; probs.len()],
+        top2_probs: vec![0.0; probs.len()],
+    };
+
+    // Uncertain prose: slot 0 below DDR5 break-even -> truncates to K=0 (plain T=1 decode).
+    let mut prose = make_out(&[0.55, 0.40, 0.30, 0.25]);
+    let next_k = apply_dspark_hybrid_adaptive(&mut prose, 4, 6);
+    assert!(prose.tokens.is_empty(), "expected K=0 on uncertain prose");
+    assert_eq!(next_k, 2);
+
+    // 1 confident token followed by branching -> keeps K=1 only.
+    let mut one_tok = make_out(&[0.88, 0.45, 0.35, 0.30]);
+    let next_k = apply_dspark_hybrid_adaptive(&mut one_tok, 4, 6);
+    assert_eq!(one_tok.tokens.len(), 1);
+    assert_eq!(next_k, 2);
+
+    // 2 confident tokens followed by branching -> keeps K=2.
+    let mut two_tok = make_out(&[0.95, 0.85, 0.40, 0.30]);
+    let next_k = apply_dspark_hybrid_adaptive(&mut two_tok, 4, 6);
+    assert_eq!(two_tok.tokens.len(), 2);
+    assert_eq!(next_k, 3);
+
+    // High-confidence code block -> keeps all 4 and extends next_k to 5.
+    let mut code = make_out(&[0.98, 0.96, 0.94, 0.92]);
+    let next_k = apply_dspark_hybrid_adaptive(&mut code, 4, 6);
+    assert_eq!(code.tokens.len(), 4);
+    assert_eq!(next_k, 5);
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "self-contained synthetic 1-layer safetensors checkpoint test for missing optional Engram shards"
+)]
+fn dsv41_optional_missing_engram_shards_loads_cleanly() {
+    use std::fs;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    // Tiny 1-layer checkpoint whose config.json declares `engram_layer_ids: [0]` while
+    // intentionally omitting `engram-layer-0.safetensors` (matching lighter HF checkpoints).
+    let d = 32usize;
+    let inter = 32usize;
+    let hc = 2usize;
+    let vocab = 16usize;
+    let nh = 4usize;
+    let hd = 32usize;
+    let q_rank = 16usize;
+    let o_rank = 16usize;
+    let o_groups = 2usize;
+    let n_exp = 4usize;
+    let cfg_json = format!(
+        r#"{{
+            "vocab_size": {vocab},
+            "hidden_size": {d},
+            "moe_intermediate_size": {inter},
+            "num_hidden_layers": 1,
+            "num_attention_heads": {nh},
+            "head_dim": {hd},
+            "qk_rope_head_dim": 8,
+            "q_lora_rank": {q_rank},
+            "o_lora_rank": {o_rank},
+            "o_groups": {o_groups},
+            "hc_mult": {hc},
+            "n_routed_experts": {n_exp},
+            "n_shared_experts": 1,
+            "num_experts_per_tok": 2,
+            "compress_ratios": [0],
+            "engram_layer_ids": [0],
+            "engram_max_ngram_size": 3,
+            "engram_vocab_size": 16,
+            "engram_n_heads": 2,
+            "engram_head_dim": 16,
+            "engram_compressed_vocab_size": 16
+        }}"#
+    );
+    fs::write(tmp.path().join("config.json"), cfg_json).unwrap();
+
+    let mut entries: Vec<(String, &'static str, Vec<usize>, Vec<u8>)> = Vec::new();
+    let add_bf16 = |entries: &mut Vec<(String, &'static str, Vec<usize>, Vec<u8>)>,
+                    name: &str,
+                    rows: usize,
+                    cols: usize| {
+        entries.push((
+            name.to_owned(),
+            "BF16",
+            vec![rows, cols],
+            vec![0u8; rows * cols * 2],
+        ));
+    };
+    let add_f32 = |entries: &mut Vec<(String, &'static str, Vec<usize>, Vec<u8>)>,
+                   name: &str,
+                   shape: Vec<usize>| {
+        let elems: usize = shape.iter().product();
+        entries.push((name.to_owned(), "F32", shape, vec![0u8; elems * 4]));
+    };
+
+    add_bf16(&mut entries, "embed.weight", vocab, d);
+    add_f32(&mut entries, "norm.weight", vec![d]);
+    add_bf16(&mut entries, "head.weight", vocab, d);
+
+    let p = "layers.0";
+    add_f32(&mut entries, &format!("{p}.attn_norm.weight"), vec![d]);
+    add_f32(&mut entries, &format!("{p}.ffn_norm.weight"), vec![d]);
+    add_f32(&mut entries, &format!("{p}.attn.attn_sink"), vec![nh]);
+    add_bf16(&mut entries, &format!("{p}.attn.wq_a.weight"), q_rank, d);
+    add_f32(
+        &mut entries,
+        &format!("{p}.attn.q_norm.weight"),
+        vec![q_rank],
+    );
+    add_bf16(
+        &mut entries,
+        &format!("{p}.attn.wq_b.weight"),
+        nh * hd,
+        q_rank,
+    );
+    add_bf16(&mut entries, &format!("{p}.attn.wkv.weight"), hd, d);
+    add_f32(&mut entries, &format!("{p}.attn.kv_norm.weight"), vec![hd]);
+    add_bf16(
+        &mut entries,
+        &format!("{p}.attn.wo_a.weight"),
+        o_groups * o_rank,
+        nh * hd,
+    );
+    add_bf16(
+        &mut entries,
+        &format!("{p}.attn.wo_b.weight"),
+        d,
+        o_groups * o_rank,
+    );
+    add_bf16(&mut entries, &format!("{p}.ffn.gate.weight"), n_exp, d);
+    add_f32(&mut entries, &format!("{p}.ffn.gate.bias"), vec![n_exp]);
+    for e in 0..n_exp {
+        for (proj, rows, cols) in [("w1", inter, d), ("w2", d, inter), ("w3", inter, d)] {
+            entries.push((
+                format!("{p}.ffn.experts.{e}.{proj}.weight"),
+                "U8",
+                vec![rows, cols / 2],
+                vec![0u8; rows * (cols / 2)],
+            ));
+            entries.push((
+                format!("{p}.ffn.experts.{e}.{proj}.scale"),
+                "U8",
+                vec![rows, cols / 32],
+                vec![127u8; rows * (cols / 32)],
+            ));
+        }
+    }
+    add_bf16(
+        &mut entries,
+        &format!("{p}.ffn.shared_experts.w1.weight"),
+        inter,
+        d,
+    );
+    add_bf16(
+        &mut entries,
+        &format!("{p}.ffn.shared_experts.w2.weight"),
+        d,
+        inter,
+    );
+    add_bf16(
+        &mut entries,
+        &format!("{p}.ffn.shared_experts.w3.weight"),
+        inter,
+        d,
+    );
+    let hc_rows = (2 + hc) * hc;
+    for kind in ["hc_attn", "hc_ffn"] {
+        add_f32(
+            &mut entries,
+            &format!("{p}.{kind}_fn"),
+            vec![hc_rows, hc * d],
+        );
+        add_f32(&mut entries, &format!("{p}.{kind}_base"), vec![hc_rows]);
+        add_f32(&mut entries, &format!("{p}.{kind}_scale"), vec![3]);
+    }
+
+    let mut hdr_map = serde_json::Map::new();
+    let mut payload = Vec::new();
+    for (name, dtype, shape, bytes) in &entries {
+        let start = payload.len();
+        payload.extend_from_slice(bytes);
+        let end = payload.len();
+        hdr_map.insert(
+            name.clone(),
+            serde_json::json!({
+                "dtype": dtype,
+                "shape": shape,
+                "data_offsets": [start, end],
+            }),
+        );
+    }
+    let hdr_str = serde_json::Value::Object(hdr_map).to_string();
+    let mut file_bytes = Vec::with_capacity(8 + hdr_str.len() + payload.len());
+    file_bytes.extend_from_slice(&(hdr_str.len() as u64).to_le_bytes());
+    file_bytes.extend_from_slice(hdr_str.as_bytes());
+    file_bytes.extend_from_slice(&payload);
+    fs::write(tmp.path().join("model.safetensors"), &file_bytes).unwrap();
+
+    let loaded = Dsv41ModelWeights::load_dir(tmp.path(), None, 0)
+        .expect("missing optional Engram shards should fall back cleanly");
+    assert!(loaded.layers.iter().all(|l| l.engram.is_none()));
+    assert!(loaded.engram_token_map.is_none());
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    {
+        use crate::dsv41::{Dsv41CudaEngine, Dsv41CudaOptions};
+        let cfg = Dsv41Config::from_dir(tmp.path()).unwrap();
+        let eng = Dsv41CudaEngine::load_dir_streaming_with_options(
+            tmp.path(),
+            None,
+            0,
+            0,
+            Dsv41CudaOptions::for_config(&cfg),
+        )
+        .expect("CUDA streaming load should tolerate missing optional Engram shards");
+        assert!(!eng.has_engram());
+    }
+}

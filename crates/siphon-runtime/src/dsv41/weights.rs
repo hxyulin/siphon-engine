@@ -2266,8 +2266,12 @@ impl SafetensorsShardIndex {
         stage_engram_layers: &[usize],
     ) -> Result<Dsv41LayerWeights> {
         let p = format!("layers.{l}");
-        let engram = if let Some(hash_idx) = config.engram_layer_ids.iter().position(|&x| x == l) {
-            let store = Arc::clone(engram_store.expect("engram store open"));
+        let engram = if let (Some(hash_idx), Some(store)) = (
+            config.engram_layer_ids.iter().position(|&x| x == l),
+            engram_store,
+        ) && self.contains(&format!("{p}.engram.wkv.weight"))
+        {
+            let store = Arc::clone(store);
             let store_layer_idx = stage_engram_layers
                 .iter()
                 .position(|&x| x == l)
@@ -2458,7 +2462,8 @@ impl Dsv41ModelWeights {
             None
         };
 
-        // Open EngramDiskStore only for Engram layers owned by this stage.
+        // Open EngramDiskStore only for Engram layers owned by this stage. Optional NVMe Engram
+        // shards (`engram-layer-*.safetensors`) may be absent in lighter checkpoints.
         let stage_engram_layers: Vec<usize> = config
             .engram_layer_ids
             .iter()
@@ -2467,14 +2472,15 @@ impl Dsv41ModelWeights {
             .collect();
         let engram_store = if stage_engram_layers.is_empty() {
             None
+        } else if let Ok(store) =
+            EngramDiskStore::open_from_dir(dir, &stage_engram_layers, engram_cache_bytes)
+        {
+            Some(Arc::new(store))
         } else {
-            Some(Arc::new(EngramDiskStore::open_from_dir(
-                dir,
-                &stage_engram_layers,
-                engram_cache_bytes,
-            )?))
+            eprintln!("[dsv41] optional Engram shards absent; running without Engram lookup");
+            None
         };
-        let engram_token_map = if stage_engram_layers.is_empty() {
+        let engram_token_map = if engram_store.is_none() {
             None
         } else {
             let (map, csize) = load_or_build_compressed_token_map(dir)?;

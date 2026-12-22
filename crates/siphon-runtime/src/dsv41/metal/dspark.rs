@@ -288,7 +288,7 @@ impl Dsv41MetalDSpark {
             h_normed: dev.alloc_buffer(bsz * hc * d * size_of::<u16>())?,
             pre_mix: dev.alloc_buffer(bsz * hc * size_of::<f32>())?,
             mixes_bf16: dev.alloc_buffer(bsz * mix_hc * size_of::<u16>())?,
-            mixes_f32: dev.alloc_buffer(bsz * mix_hc * size_of::<f32>())?,
+            mixes_f32: dev.alloc_buffer(bsz * (mix_hc + 1) * size_of::<f32>())?,
             attn_pre: dev.alloc_buffer(bsz * hc * size_of::<f32>())?,
             attn_post: dev.alloc_buffer(bsz * hc * size_of::<f32>())?,
             attn_comb: dev.alloc_buffer(bsz * hc * hc * size_of::<f32>())?,
@@ -703,12 +703,11 @@ impl Dsv41MetalDSpark {
                 rope_dim,
                 false,
             );
-            cmd.copy_buffer(
-                &self.commit_mkv_normed,
-                0,
-                &self.window_kv[m],
-                anchor_slot as u64 * row_bytes,
-                row_bytes,
+            kernels.fused.copy_bytes_u32(
+                &mut cmd,
+                (&self.commit_mkv_normed, 0),
+                (&self.window_kv[m], anchor_slot as u64 * row_bytes),
+                row_bytes as usize,
             );
 
             // Attention sub-block.
@@ -799,19 +798,17 @@ impl Dsv41MetalDSpark {
                 rope_dim,
                 false,
             );
-            cmd.copy_buffer(
-                &self.window_kv[m],
-                0,
-                &self.kv_cat,
-                0,
-                valid_ring as u64 * row_bytes,
+            kernels.fused.copy_bytes_u32(
+                &mut cmd,
+                (&self.window_kv[m], 0),
+                (&self.kv_cat, 0),
+                valid_ring * row_bytes as usize,
             );
-            cmd.copy_buffer(
-                &self.draft_kv,
-                0,
-                &self.kv_cat,
-                valid_ring as u64 * row_bytes,
-                bsz as u64 * row_bytes,
+            kernels.fused.copy_bytes_u32(
+                &mut cmd,
+                (&self.draft_kv, 0),
+                (&self.kv_cat, valid_ring as u64 * row_bytes),
+                bsz * row_bytes as usize,
             );
             kernels.dispatch_sparse_kv_attn_sink(
                 &mut cmd,
@@ -841,7 +838,7 @@ impl Dsv41MetalDSpark {
             );
             kernels.run_grouped_wo(
                 &mut cmd,
-                &layer.wo_a_groups,
+                &layer.wo_a,
                 &layer.wo_b,
                 &self.attn_o,
                 &self.wo_proj,

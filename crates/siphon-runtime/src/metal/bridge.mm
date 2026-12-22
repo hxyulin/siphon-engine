@@ -26,6 +26,7 @@ struct SiphonMetalBuffer {
 struct SiphonMetalCmd {
     id<MTLCommandBuffer> cmd_buf;
     id<MTLComputeCommandEncoder> encoder;
+    bool is_concurrent;
 };
 
 static void write_err(char* err_buf, size_t err_cap, NSString* msg) {
@@ -302,8 +303,45 @@ SiphonMetalCmd* siphon_metal_cmd_begin(
         auto* handle = new SiphonMetalCmd();
         handle->cmd_buf = cmd_buf;
         handle->encoder = enc;
+        handle->is_concurrent = false;
         return handle;
     }
+}
+
+SiphonMetalCmd* siphon_metal_cmd_begin_concurrent(
+    const SiphonMetalDevice* dev,
+    char* err_buf,
+    size_t err_cap
+) {
+    @autoreleasepool {
+        if (!dev) {
+            write_err(err_buf, err_cap, @"null device");
+            return nullptr;
+        }
+        id<MTLCommandBuffer> cmd_buf = [dev->queue commandBufferWithUnretainedReferences];
+        if (!cmd_buf) {
+            write_err(err_buf, err_cap, @"commandBufferWithUnretainedReferences returned nil");
+            return nullptr;
+        }
+        id<MTLComputeCommandEncoder> enc =
+            [cmd_buf computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        if (!enc) {
+            write_err(err_buf, err_cap, @"computeCommandEncoderWithDispatchType:Concurrent returned nil");
+            return nullptr;
+        }
+        auto* handle = new SiphonMetalCmd();
+        handle->cmd_buf = cmd_buf;
+        handle->encoder = enc;
+        handle->is_concurrent = true;
+        return handle;
+    }
+}
+
+void siphon_metal_cmd_memory_barrier(SiphonMetalCmd* cmd) {
+    if (!cmd || !cmd->encoder || !cmd->is_concurrent) {
+        return;
+    }
+    [cmd->encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
 }
 
 void siphon_metal_cmd_dispatch(
@@ -360,7 +398,9 @@ void siphon_metal_cmd_copy_buffer(
            destinationOffset:static_cast<NSUInteger>(dst_offset)
                         size:static_cast<NSUInteger>(size)];
         [blit endEncoding];
-        cmd->encoder = [cmd->cmd_buf computeCommandEncoder];
+        cmd->encoder = cmd->is_concurrent
+            ? [cmd->cmd_buf computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]
+            : [cmd->cmd_buf computeCommandEncoder];
     }
 }
 

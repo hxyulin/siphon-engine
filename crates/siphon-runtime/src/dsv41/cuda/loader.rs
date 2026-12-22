@@ -1378,8 +1378,12 @@ pub(super) fn upload_layer_from_reader(
     let hc = cfg.hc_mult;
     let d = cfg.hidden_size;
 
-    let engram = if let Some(hash_idx) = cfg.engram_layer_ids.iter().position(|&x| x == l) {
-        let store = Arc::clone(engram_store.expect("engram store open"));
+    let engram = if let (Some(hash_idx), Some(store)) = (
+        cfg.engram_layer_ids.iter().position(|&x| x == l),
+        engram_store,
+    ) && reader.contains(&format!("{p}.engram.wkv.weight"))
+    {
+        let store = Arc::clone(store);
         let store_layer_idx = stage_engram_layers
             .iter()
             .position(|&x| x == l)

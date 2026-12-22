@@ -588,48 +588,85 @@ impl MetalLinearWeight {
     }
 }
 
-pub(super) fn load_wo_a_groups_from_host(
-    dev: &MetalDevice,
-    wo_a: &Dsv41LinearWeight,
-    o_groups: usize,
-    o_rank: usize,
-) -> Result<Vec<MetalLinearWeight>> {
-    let mut out = Vec::with_capacity(o_groups);
-    for g in 0..o_groups {
-        out.push(MetalLinearWeight::from_host_row_slice(
-            dev,
-            wo_a,
-            g * o_rank,
-            o_rank,
-        )?);
-    }
-    Ok(out)
+pub(super) struct MetalWoAWeight {
+    pub(super) full: MetalLinearWeight,
+    /// Only populated for `Nvfp4` fallback (FP8/BF16 use single-dispatch `full`).
+    pub(super) nvfp4_groups: Vec<MetalLinearWeight>,
 }
 
-pub(super) fn load_wo_a_groups_from_reader(
-    dev: &MetalDevice,
-    pool: &mut MetalShardPool,
-    reader: &mut SafetensorsShardIndex,
-    prefix: &str,
-    o_groups: usize,
-    o_rank: usize,
-) -> Result<Vec<MetalLinearWeight>> {
-    let full = MetalLinearWeight::from_reader(dev, pool, reader, prefix)?;
-    let mut sliced = Vec::with_capacity(o_groups);
-    let mut all_ok = true;
-    for g in 0..o_groups {
-        if let Some(sub) = full.slice_rows(g * o_rank, o_rank) {
-            sliced.push(sub);
+impl MetalWoAWeight {
+    pub(super) fn from_host(
+        dev: &MetalDevice,
+        wo_a: &Dsv41LinearWeight,
+        o_groups: usize,
+        o_rank: usize,
+    ) -> Result<Self> {
+        let full = MetalLinearWeight::from_host(dev, wo_a)?;
+        let nvfp4_groups = if matches!(full, MetalLinearWeight::Nvfp4 { .. }) {
+            let mut out = Vec::with_capacity(o_groups);
+            for g in 0..o_groups {
+                if let Some(sub) = full.slice_rows(g * o_rank, o_rank) {
+                    out.push(sub);
+                } else {
+                    out.push(MetalLinearWeight::from_host_row_slice(
+                        dev,
+                        wo_a,
+                        g * o_rank,
+                        o_rank,
+                    )?);
+                }
+            }
+            out
         } else {
-            all_ok = false;
-            break;
-        }
+            Vec::new()
+        };
+        Ok(Self { full, nvfp4_groups })
     }
-    if all_ok {
-        return Ok(sliced);
+
+    pub(super) fn from_reader(
+        dev: &MetalDevice,
+        pool: &mut MetalShardPool,
+        reader: &mut SafetensorsShardIndex,
+        prefix: &str,
+        o_groups: usize,
+        o_rank: usize,
+    ) -> Result<Self> {
+        let full = MetalLinearWeight::from_reader(dev, pool, reader, prefix)?;
+        let nvfp4_groups = if matches!(full, MetalLinearWeight::Nvfp4 { .. }) {
+            let mut sliced = Vec::with_capacity(o_groups);
+            let mut all_ok = true;
+            for g in 0..o_groups {
+                if let Some(sub) = full.slice_rows(g * o_rank, o_rank) {
+                    sliced.push(sub);
+                } else {
+                    all_ok = false;
+                    break;
+                }
+            }
+            if all_ok {
+                sliced
+            } else {
+                let host = reader.load_linear(prefix)?;
+                let mut out = Vec::with_capacity(o_groups);
+                for g in 0..o_groups {
+                    out.push(MetalLinearWeight::from_host_row_slice(
+                        dev,
+                        &host,
+                        g * o_rank,
+                        o_rank,
+                    )?);
+                }
+                out
+            }
+        } else {
+            Vec::new()
+        };
+        Ok(Self { full, nvfp4_groups })
     }
-    let host = reader.load_linear(prefix)?;
-    load_wo_a_groups_from_host(dev, &host, o_groups, o_rank)
+
+    pub(super) fn mem_accum(&self) -> MemAccum {
+        self.full.mem_accum()
+    }
 }
 
 fn linear_to_bf16_bytes(w: &Dsv41LinearWeight) -> Vec<u8> {
@@ -1601,7 +1638,7 @@ pub(super) struct MetalAttentionWeights {
     pub(super) wq_b: MetalLinearWeight,
     pub(super) wkv: MetalLinearWeight,
     pub(super) kv_norm: MetalSlice,
-    pub(super) wo_a_groups: Vec<MetalLinearWeight>,
+    pub(super) wo_a: MetalWoAWeight,
     pub(super) wo_b: MetalLinearWeight,
     pub(super) attn_sink: MetalSlice,
     pub(super) compressor: Option<MetalCompressorWeights>,
@@ -1651,7 +1688,7 @@ impl MetalAttentionWeights {
             wq_b: MetalLinearWeight::from_host(dev, &a.wq_b)?,
             wkv: MetalLinearWeight::from_host(dev, &a.wkv)?,
             kv_norm: MetalSlice::from_u16(dev, &f32_slice_to_bf16_bits(&a.kv_norm))?,
-            wo_a_groups: load_wo_a_groups_from_host(dev, &a.wo_a, cfg.o_groups, cfg.o_lora_rank)?,
+            wo_a: MetalWoAWeight::from_host(dev, &a.wo_a, cfg.o_groups, cfg.o_lora_rank)?,
             wo_b: MetalLinearWeight::from_host(dev, &a.wo_b)?,
             attn_sink: MetalSlice::from_f32(dev, &a.attn_sink)?,
             compressor,
@@ -1677,7 +1714,7 @@ impl MetalAttentionWeights {
         let wq_b = MetalLinearWeight::from_reader(dev, pool, reader, &format!("{p}.wq_b"))?;
         let wkv = MetalLinearWeight::from_reader(dev, pool, reader, &format!("{p}.wkv"))?;
         let kv_norm = pool.load_bf16_vec(dev, reader, &format!("{p}.kv_norm.weight"))?;
-        let wo_a_groups = load_wo_a_groups_from_reader(
+        let wo_a = MetalWoAWeight::from_reader(
             dev,
             pool,
             reader,
@@ -1757,7 +1794,7 @@ impl MetalAttentionWeights {
             wq_b,
             wkv,
             kv_norm,
-            wo_a_groups,
+            wo_a,
             wo_b,
             attn_sink,
             compressor,
@@ -1771,9 +1808,7 @@ impl MetalAttentionWeights {
         m.add(self.wq_b.mem_accum());
         m.add(self.wkv.mem_accum());
         m.add_slice(&self.kv_norm);
-        for g in &self.wo_a_groups {
-            m.add(g.mem_accum());
-        }
+        m.add(self.wo_a.mem_accum());
         m.add(self.wo_b.mem_accum());
         m.add_slice(&self.attn_sink);
         if let Some(ref c) = self.compressor {
@@ -2007,7 +2042,7 @@ pub(super) struct MetalDsparkLayerWeights {
     pub(super) wq_b: MetalLinearWeight,
     pub(super) wkv: MetalLinearWeight,
     pub(super) kv_norm: MetalSlice,
-    pub(super) wo_a_groups: Vec<MetalLinearWeight>,
+    pub(super) wo_a: MetalWoAWeight,
     pub(super) wo_b: MetalLinearWeight,
     pub(super) ffn_norm: MetalSlice,
     pub(super) ffn: MetalMoeWeights,
@@ -2029,12 +2064,7 @@ impl MetalDsparkLayerWeights {
             wq_b: MetalLinearWeight::from_host(dev, &mtp.attn.wq_b)?,
             wkv: MetalLinearWeight::from_host(dev, &mtp.attn.wkv)?,
             kv_norm: MetalSlice::from_u16(dev, &f32_slice_to_bf16_bits(&mtp.attn.kv_norm))?,
-            wo_a_groups: load_wo_a_groups_from_host(
-                dev,
-                &mtp.attn.wo_a,
-                cfg.o_groups,
-                cfg.o_lora_rank,
-            )?,
+            wo_a: MetalWoAWeight::from_host(dev, &mtp.attn.wo_a, cfg.o_groups, cfg.o_lora_rank)?,
             wo_b: MetalLinearWeight::from_host(dev, &mtp.attn.wo_b)?,
             ffn_norm: MetalSlice::from_u16(dev, &f32_slice_to_bf16_bits(&mtp.ffn_norm))?,
             ffn: MetalMoeWeights::from_host(dev, &mtp.ffn)?,
@@ -2061,7 +2091,7 @@ impl MetalDsparkLayerWeights {
             wq_b: MetalLinearWeight::from_reader(dev, pool, reader, &format!("{ap}.wq_b"))?,
             wkv: MetalLinearWeight::from_reader(dev, pool, reader, &format!("{ap}.wkv"))?,
             kv_norm: pool.load_bf16_vec(dev, reader, &format!("{ap}.kv_norm.weight"))?,
-            wo_a_groups: load_wo_a_groups_from_reader(
+            wo_a: MetalWoAWeight::from_reader(
                 dev,
                 pool,
                 reader,
@@ -2106,9 +2136,7 @@ impl MetalDsparkLayerWeights {
         m.add(self.wq_b.mem_accum());
         m.add(self.wkv.mem_accum());
         m.add_slice(&self.kv_norm);
-        for g in &self.wo_a_groups {
-            m.add(g.mem_accum());
-        }
+        m.add(self.wo_a.mem_accum());
         m.add(self.wo_b.mem_accum());
         m.add_slice(&self.ffn_norm);
         m.add(self.ffn.mem_accum());

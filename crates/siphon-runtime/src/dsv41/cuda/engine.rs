@@ -344,7 +344,9 @@ impl Dsv41CudaEngine {
             None
         };
 
-        // Open EngramDiskStore only for Engram layers owned by this stage.
+        // Open EngramDiskStore only for Engram layers owned by this stage. Optional NVMe Engram
+        // shards (`engram-layer-*.safetensors`) may be excluded from lighter checkpoints; when
+        // absent, fall back cleanly to running without Engram lookup.
         let stage_engram_layers: Vec<usize> = cfg
             .engram_layer_ids
             .iter()
@@ -353,14 +355,15 @@ impl Dsv41CudaEngine {
             .collect();
         let engram_store = if stage_engram_layers.is_empty() {
             None
+        } else if let Ok(store) =
+            EngramDiskStore::open_from_dir(dir, &stage_engram_layers, engram_cache_bytes)
+        {
+            Some(Arc::new(store))
         } else {
-            Some(Arc::new(EngramDiskStore::open_from_dir(
-                dir,
-                &stage_engram_layers,
-                engram_cache_bytes,
-            )?))
+            eprintln!("[dsv41] optional Engram shards absent; running without Engram lookup");
+            None
         };
-        let engram_token_map = if stage_engram_layers.is_empty() {
+        let engram_token_map = if engram_store.is_none() {
             None
         } else {
             let (map, csize) = load_or_build_compressed_token_map(dir)?;
@@ -373,7 +376,7 @@ impl Dsv41CudaEngine {
             }
             Some((map, csize))
         };
-        let active_engram_cache = if stage_engram_layers.is_empty() {
+        let active_engram_cache = if engram_store.is_none() {
             0
         } else {
             engram_cache_bytes
@@ -740,9 +743,24 @@ impl Dsv41CudaEngine {
         let init_undo_steps = PROMPT_LOOKUP_BURST_MAX_DRAFT + 1;
         let mut layers = Vec::with_capacity(self.layers.len());
         let mut win_undo_gpu = Vec::with_capacity(self.layers.len());
+        let mut win_undo_nibbles = Vec::with_capacity(self.layers.len());
+        let mut win_undo_scales = Vec::with_capacity(self.layers.len());
+        let half_hd = cfg.head_dim / 2;
+        let n_blk_hd = cfg.head_dim / 16;
         for l in self.stage_start..self.stage_end {
             layers.push(GpuLayerKvState::new(stream, cfg, l, self.options.kv_nvfp4)?);
             win_undo_gpu.push(stream.alloc_zeros::<u16>(init_undo_steps * cfg.head_dim)?);
+            let has_win_nvfp4 = self.options.kv_nvfp4 && cfg.compress_ratio(l) > 0;
+            win_undo_nibbles.push(stream.alloc_zeros::<u8>(if has_win_nvfp4 {
+                (init_undo_steps * half_hd).max(1)
+            } else {
+                1
+            })?);
+            win_undo_scales.push(stream.alloc_zeros::<u8>(if has_win_nvfp4 {
+                (init_undo_steps * n_blk_hd).max(1)
+            } else {
+                1
+            })?);
         }
         let max_engram_in = self
             .layers
@@ -797,8 +815,12 @@ impl Dsv41CudaEngine {
             scratch,
             hybrid_host,
             win_undo_gpu,
+            win_undo_q_gpu: win_undo_nibbles,
+            win_undo_s_gpu: win_undo_scales,
             win_undo_gen: 0,
             prev_win_undo_gpu: Vec::new(),
+            prev_win_undo_q_gpu: Vec::new(),
+            prev_win_undo_s_gpu: Vec::new(),
             cuda_graph_enabled: dsv41_cuda_graph_env_enabled(),
             graph_cache: Dsv41CudaGraphCache::new(kgen),
             engram_hash,

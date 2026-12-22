@@ -628,6 +628,39 @@ extern "C" __global__ void dsv41_write_swa_ring_one_pos_bf16(
     ring[(unsigned long long)slot * head_dim + j] = src_row[j];
 }
 
+extern "C" __global__ void dsv41_write_swa_ring_pos_nvfp4(
+    const unsigned char* __restrict__ src_q,
+    const unsigned char* __restrict__ src_s,
+    unsigned char* __restrict__ ring_q,
+    unsigned char* __restrict__ ring_s,
+    unsigned char* __restrict__ undo_q,
+    unsigned char* __restrict__ undo_s,
+    const unsigned int* __restrict__ pos_ids,
+    unsigned int seq_len,
+    unsigned int win_size,
+    unsigned int head_dim
+) {
+    unsigned int half_d = head_dim >> 1u;
+    unsigned int n_blk = head_dim >> 4u;
+    unsigned int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= half_d) return;
+    for (unsigned int t = 0u; t < seq_len; ++t) {
+        unsigned int slot = pos_ids[t] % win_size;
+        unsigned long long rq_idx = (unsigned long long)slot * half_d + j;
+        if (undo_q != 0) {
+            undo_q[(unsigned long long)t * half_d + j] = ring_q[rq_idx];
+        }
+        ring_q[rq_idx] = src_q[(unsigned long long)t * half_d + j];
+        if (j < n_blk) {
+            unsigned long long rs_idx = (unsigned long long)slot * n_blk + j;
+            if (undo_s != 0) {
+                undo_s[(unsigned long long)t * n_blk + j] = ring_s[rs_idx];
+            }
+            ring_s[rs_idx] = src_s[(unsigned long long)t * n_blk + j];
+        }
+    }
+}
+
 extern "C" __global__ void dsv41_build_swa_plus_topk_idxs_i32_devlen(
     const int* __restrict__ topk_i32,
     int* __restrict__ out_idxs,
@@ -649,6 +682,44 @@ extern "C" __global__ void dsv41_build_swa_plus_topk_idxs_i32_devlen(
         int idx = topk_i32[(unsigned long long)t * n_comp_slots + k];
         if (idx >= 0 && (unsigned int)idx < comp_len) {
             val = (int)(win_valid_max + t * n_comp_slots + k);
+        }
+    }
+    out_idxs[(unsigned long long)t * max_k + j] = val;
+}
+
+extern "C" __global__ void dsv41_build_swa_wrapped_plus_topk_idxs_i32_devlen(
+    const int* __restrict__ topk_i32,
+    const unsigned int* __restrict__ pos_ids,
+    int* __restrict__ out_idxs,
+    unsigned int seq_len,
+    unsigned int win,
+    unsigned int n_comp_slots,
+    const unsigned int* __restrict__ comp_len_ptr,
+    unsigned int comp_len_scalar
+) {
+    unsigned int max_k = win + n_comp_slots;
+    unsigned int j = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned int t = blockIdx.y;
+    if (j >= max_k || t >= seq_len) return;
+    int val = -1;
+    if (j < win) {
+        unsigned int pos0 = pos_ids[0];
+        unsigned int pos_t = pos_ids[t];
+        unsigned int valid_t = pos_t + 1u;
+        if (valid_t > win) valid_t = win;
+        unsigned int slot0 = pos0 % win;
+        unsigned int u = (j + win - slot0) % win;
+        if (u <= t) {
+            val = (int)(win + u);
+        } else if (j < valid_t) {
+            val = (int)j;
+        }
+    } else if (n_comp_slots > 0u) {
+        unsigned int comp_len = (comp_len_ptr != 0) ? *comp_len_ptr : comp_len_scalar;
+        unsigned int k = j - win;
+        int idx = topk_i32[(unsigned long long)t * n_comp_slots + k];
+        if (idx >= 0 && (unsigned int)idx < comp_len) {
+            val = (int)(win + seq_len + t * n_comp_slots + k);
         }
     }
     out_idxs[(unsigned long long)t * max_k + j] = val;
@@ -889,6 +960,7 @@ pub(super) struct Dsv41CudaGlueKernels {
     pub(super) write_swa_ring_bf16: CudaFunction,
     pub(super) write_swa_ring_pos_bf16: CudaFunction,
     pub(super) write_swa_ring_one_pos_bf16: CudaFunction,
+    pub(super) write_swa_ring_pos_nvfp4: CudaFunction,
     pub(super) copy_swa_ring_ordered_bf16: CudaFunction,
     pub(super) fill_dense_kv_idxs: CudaFunction,
     pub(super) dspark_confidence_dot: CudaFunction,
@@ -896,6 +968,7 @@ pub(super) struct Dsv41CudaGlueKernels {
     pub(super) dfly2_mtp_fusion_bf16: CudaFunction,
     pub(super) dfly2_gated_block_attn_bf16: CudaFunction,
     pub(super) build_swa_plus_topk_idxs_i32_devlen: CudaFunction,
+    pub(super) build_swa_wrapped_plus_topk_idxs_i32_devlen: CudaFunction,
     pub(super) gather_rows_i32_bf16_devlen: CudaFunction,
     pub(super) gather_rows_i32_nvfp4_devlen: CudaFunction,
     pub(super) fill_pos_ids_u32: CudaFunction,
@@ -942,6 +1015,7 @@ impl Dsv41CudaGlueKernels {
             write_swa_ring_bf16: req("dsv41_write_swa_ring_bf16")?,
             write_swa_ring_pos_bf16: req("dsv41_write_swa_ring_pos_bf16")?,
             write_swa_ring_one_pos_bf16: req("dsv41_write_swa_ring_one_pos_bf16")?,
+            write_swa_ring_pos_nvfp4: req("dsv41_write_swa_ring_pos_nvfp4")?,
             copy_swa_ring_ordered_bf16: req("dsv41_copy_swa_ring_ordered_bf16")?,
             fill_dense_kv_idxs: req("dsv41_fill_dense_kv_idxs")?,
             dspark_confidence_dot: req("dsv41_dspark_confidence_dot")?,
@@ -949,6 +1023,9 @@ impl Dsv41CudaGlueKernels {
             dfly2_mtp_fusion_bf16: req("dsv41_dfly2_mtp_fusion_bf16")?,
             dfly2_gated_block_attn_bf16: req("dsv41_dfly2_gated_block_attn_bf16")?,
             build_swa_plus_topk_idxs_i32_devlen: req("dsv41_build_swa_plus_topk_idxs_i32_devlen")?,
+            build_swa_wrapped_plus_topk_idxs_i32_devlen: req(
+                "dsv41_build_swa_wrapped_plus_topk_idxs_i32_devlen",
+            )?,
             gather_rows_i32_bf16_devlen: req("dsv41_gather_rows_i32_bf16_devlen")?,
             gather_rows_i32_nvfp4_devlen: req("dsv41_gather_rows_i32_nvfp4_devlen")?,
             fill_pos_ids_u32: req("dsv41_fill_pos_ids_u32")?,

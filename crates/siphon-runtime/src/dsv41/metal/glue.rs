@@ -836,6 +836,7 @@ struct ApplyBlockMaskParams {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+#[expect(dead_code, reason = "kept for legacy gather_rows_i32_* parity kernels")]
 struct GatherRowsParams {
     n_idx: u32,
     row_dim: u32,
@@ -958,7 +959,9 @@ pub(super) struct Dsv41MetalGlueKernels {
     block_max_scores_f32: MetalPipeline,
     mark_selected_blocks_u8: MetalPipeline,
     apply_block_mask_f32: MetalPipeline,
+    #[expect(dead_code, reason = "replaced by fused stage_swa_and_gather_bf16")]
     gather_rows_i32_bf16: MetalPipeline,
+    #[expect(dead_code, reason = "replaced by fused stage_swa_and_gather_nvfp4")]
     gather_rows_i32_nvfp4: MetalPipeline,
     #[expect(dead_code, reason = "compiled for NVFP4 KV dequant gather parity")]
     gather_dequant_nvfp4_i32_bf16: MetalPipeline,
@@ -1222,6 +1225,7 @@ impl Dsv41MetalGlueKernels {
         );
     }
 
+    #[expect(dead_code, reason = "replaced by fused stage_swa_and_gather_bf16")]
     #[expect(clippy::too_many_arguments, reason = "glue kernel ABI")]
     pub(super) fn gather_rows_i32_bf16(
         &self,
@@ -1251,6 +1255,7 @@ impl Dsv41MetalGlueKernels {
         );
     }
 
+    #[expect(dead_code, reason = "replaced by fused stage_swa_and_gather_nvfp4")]
     #[expect(clippy::too_many_arguments, reason = "glue kernel ABI")]
     pub(super) fn gather_rows_i32_nvfp4(
         &self,

@@ -91,6 +91,12 @@ unsafe extern "C" {
         err_buf: *mut c_char,
         err_cap: usize,
     ) -> *mut SiphonMetalCmd;
+    fn siphon_metal_cmd_begin_concurrent(
+        dev: *const SiphonMetalDevice,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> *mut SiphonMetalCmd;
+    fn siphon_metal_cmd_memory_barrier(cmd: *mut SiphonMetalCmd);
     fn siphon_metal_cmd_dispatch(
         cmd: *mut SiphonMetalCmd,
         pso: *const SiphonMetalPipeline,
@@ -339,7 +345,35 @@ impl MetalDevice {
         let Some(raw) = NonNull::new(ptr) else {
             bail!("Metal command encoder begin failed: {}", decode_err(&err));
         };
-        Ok(MetalCmdEncoder { raw: Some(raw) })
+        Ok(MetalCmdEncoder {
+            raw: Some(raw),
+            is_concurrent: false,
+        })
+    }
+
+    /// Begins a batched command buffer with a concurrent compute encoder
+    /// (`MTLDispatchTypeConcurrent`). Callers must insert [`MetalCmdEncoder::memory_barrier`]
+    /// between dependent dispatches.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if Metal fails to allocate a command buffer or encoder.
+    pub fn begin_cmd_concurrent(&self) -> Result<MetalCmdEncoder> {
+        let mut err = [0 as c_char; 512];
+        // SAFETY: valid device and error buffer.
+        let ptr = unsafe {
+            siphon_metal_cmd_begin_concurrent(self.raw.as_ptr(), err.as_mut_ptr(), err.len())
+        };
+        let Some(raw) = NonNull::new(ptr) else {
+            bail!(
+                "Metal concurrent command encoder begin failed: {}",
+                decode_err(&err)
+            );
+        };
+        Ok(MetalCmdEncoder {
+            raw: Some(raw),
+            is_concurrent: true,
+        })
     }
 }
 
@@ -564,9 +598,10 @@ impl MetalBuffer {
     }
 }
 
-/// Active Metal command buffer with a single serial compute encoder.
+/// Active Metal command buffer with a single compute encoder (serial or concurrent).
 pub struct MetalCmdEncoder {
     raw: Option<NonNull<SiphonMetalCmd>>,
+    is_concurrent: bool,
 }
 
 impl Drop for MetalCmdEncoder {
@@ -632,6 +667,21 @@ impl MetalCmdEncoder {
                 num_bufs,
             );
         }
+    }
+
+    /// Inserts a `MTLBarrierScopeBuffers` memory barrier in a concurrent compute encoder.
+    /// No-op on serial encoders.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the command buffer was already committed.
+    pub fn memory_barrier(&mut self) {
+        if !self.is_concurrent {
+            return;
+        }
+        let raw = self.raw.expect("command buffer already committed");
+        // SAFETY: `raw` is a live `SiphonMetalCmd` handle.
+        unsafe { siphon_metal_cmd_memory_barrier(raw.as_ptr()) };
     }
 
     /// Encodes a GPU buffer-to-buffer blit copy (`size` bytes) inside the active command buffer.

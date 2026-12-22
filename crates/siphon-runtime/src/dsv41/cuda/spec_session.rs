@@ -13,10 +13,11 @@ use crate::dflash2_generic::{
 use crate::dsv41::pp_net::Dsv41Stage0Client;
 use crate::dsv41::spec::{
     DSPARK_ADAPTIVE_EXTEND_PROB, DSPARK_ADAPTIVE_MAX_K, DSPARK_ADAPTIVE_STOP_PROB,
-    DSparkTreeBranch, Dsv41VerifyPolicy, apply_dspark_adaptive_tile8, dsv41_pipespec_env_enabled,
-    extract_high_conf_dspark_pred_b, predict_pipespec_next_tokens,
-    resolve_hybrid_lookup_and_neural_with_burst, select_dspark_tree_branch,
-    should_use_lookup_direct, verify_full_vocab_coupled, verify_relaxed_acceptance,
+    DSparkTreeBranch, Dsv41VerifyPolicy, HYBRID_LOOKUP_MIN_LEN, apply_dspark_adaptive_tile8,
+    apply_dspark_hybrid_adaptive, dsv41_pipespec_env_enabled, extract_high_conf_dspark_pred_b,
+    predict_pipespec_next_tokens, resolve_hybrid_lookup_and_neural_with_burst,
+    select_dspark_tree_branch, should_use_lookup_direct, verify_full_vocab_coupled,
+    verify_relaxed_acceptance,
 };
 use crate::dsv41::{
     Dfly2Config, Dfly2Drafter, Dfly2Weights, Dsv41CaptureOpts, Dsv41Dflash2Bridge, Dsv41SpecMode,
@@ -73,6 +74,10 @@ pub struct Dsv41CudaSpecSession {
     pub(super) rng: u64,
     pub(super) adaptive_conf_threshold: Option<f32>,
     dspark_next_k: usize,
+    hybrid_adaptive_draft: bool,
+    hybrid_acc_ema: f32,
+    hybrid_low_streak: usize,
+    hybrid_skip_countdown: usize,
     pub(super) anchor_tok: Option<u32>,
     pub(super) stats: Dsv41SpecStats,
 }
@@ -113,6 +118,10 @@ impl Dsv41CudaSpecSession {
             rng: 0x1234_5678_9abc_def0,
             adaptive_conf_threshold: None,
             dspark_next_k,
+            hybrid_adaptive_draft: true,
+            hybrid_acc_ema: 2.5,
+            hybrid_low_streak: 0,
+            hybrid_skip_countdown: 0,
             anchor_tok: None,
             stats: Dsv41SpecStats::default(),
         })
@@ -353,6 +362,25 @@ impl Dsv41CudaSpecSession {
         self.lookup_burst_max_draft
     }
 
+    /// Builder enabling or disabling Hybrid GPU+CPU DDR5 adaptive draft width control
+    /// (default `true`; has no effect when running 100% full-VRAM).
+    #[must_use]
+    pub const fn with_hybrid_adaptive_draft(mut self, enabled: bool) -> Self {
+        self.hybrid_adaptive_draft = enabled;
+        self
+    }
+
+    /// Enables or disables Hybrid GPU+CPU DDR5 adaptive draft width control.
+    pub const fn set_hybrid_adaptive_draft(&mut self, enabled: bool) {
+        self.hybrid_adaptive_draft = enabled;
+    }
+
+    /// Returns whether Hybrid GPU+CPU DDR5 adaptive draft width control is enabled.
+    #[must_use]
+    pub const fn hybrid_adaptive_draft(&self) -> bool {
+        self.hybrid_adaptive_draft
+    }
+
     #[must_use]
     pub const fn stats(&self) -> Dsv41SpecStats {
         self.stats
@@ -487,6 +515,9 @@ impl Dsv41CudaSpecSession {
             .config()
             .dspark_block_size
             .clamp(1, DEFAULT_TILE8_MAX_DRAFT);
+        self.hybrid_acc_ema = 2.5;
+        self.hybrid_low_streak = 0;
+        self.hybrid_skip_countdown = 0;
         self.anchor_tok = None;
         self.stats = Dsv41SpecStats::default();
         Ok(())
@@ -649,40 +680,64 @@ impl Dsv41CudaSpecSession {
         } else {
             GpuForwardMode::GpuLogitsLast
         };
-        let res = self.forward_target_fast(prompt, 0, &opts, fwd_mode, false)?;
-        let first_tok = if is_greedy {
-            res.argmax_tokens[0]
+        let chunk_size = if self.stage0_client.is_none() {
+            self.engine.config().sliding_window.max(1)
         } else {
-            let logits = res
-                .output
-                .logits
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("prefill missing logits"))?;
-            sample_logits_host(logits, &self.sampling, &mut self.rng)
+            prompt.len()
         };
-
-        if self.mode.uses_dspark()
-            && let Some(ref mut dspark) = self.dspark_gpu
-        {
-            let row_dim = self.engine.config().dspark_target_layer_ids.len()
-                * self.engine.config().hidden_size;
-            dspark.seed_prefill_gpu(
-                &self.engine,
-                &self.state.scratch.dspark_taps_gpu,
-                prompt.len(),
-            )?;
-            let last_off = (prompt.len() - 1) * row_dim;
-            self.engine.gpu().stream().memcpy_dtod(
-                &self
-                    .state
-                    .scratch
-                    .dspark_taps_gpu
-                    .slice(last_off..last_off + row_dim),
-                &mut self.state.last_dspark_tap_gpu.slice_mut(0..row_dim),
-            )?;
-        }
-        if let Some(ref mut bridge) = self.dflash2 {
-            bridge.observe_accepted_taps(&res.output.dflash_taps, prompt.len(), 0)?;
+        let row_dim =
+            self.engine.config().dspark_target_layer_ids.len() * self.engine.config().hidden_size;
+        let mut first_tok = 0u32;
+        let mut chunk_start = 0usize;
+        while chunk_start < prompt.len() {
+            let chunk_end = (chunk_start + chunk_size).min(prompt.len());
+            let chunk = &prompt[chunk_start..chunk_end];
+            let res = self.forward_target_fast(chunk, chunk_start, &opts, fwd_mode, false)?;
+            if self.mode.uses_dspark()
+                && let Some(ref mut dspark) = self.dspark_gpu
+            {
+                if chunk_start == 0 {
+                    dspark.seed_prefill_gpu(
+                        &self.engine,
+                        &self.state.scratch.dspark_taps_gpu,
+                        chunk.len(),
+                    )?;
+                } else {
+                    dspark.commit_accepted_gpu(
+                        &self.engine,
+                        &self.state.scratch.dspark_taps_gpu,
+                        chunk.len(),
+                        chunk_start,
+                    )?;
+                }
+                if chunk_end == prompt.len() {
+                    let last_off = (chunk.len() - 1) * row_dim;
+                    self.engine.gpu().stream().memcpy_dtod(
+                        &self
+                            .state
+                            .scratch
+                            .dspark_taps_gpu
+                            .slice(last_off..last_off + row_dim),
+                        &mut self.state.last_dspark_tap_gpu.slice_mut(0..row_dim),
+                    )?;
+                }
+            }
+            if let Some(ref mut bridge) = self.dflash2 {
+                bridge.observe_accepted_taps(&res.output.dflash_taps, chunk.len(), chunk_start)?;
+            }
+            if chunk_end == prompt.len() {
+                first_tok = if is_greedy {
+                    res.argmax_tokens[0]
+                } else {
+                    let logits = res
+                        .output
+                        .logits
+                        .as_ref()
+                        .ok_or_else(|| anyhow::anyhow!("prefill missing logits"))?;
+                    sample_logits_host(logits, &self.sampling, &mut self.rng)
+                };
+            }
+            chunk_start = chunk_end;
         }
 
         self.lookup.observe_slice(prompt);
@@ -751,6 +806,7 @@ impl Dsv41CudaSpecSession {
         }
 
         let t_draft = Instant::now();
+        let use_hybrid_adaptive = self.hybrid_adaptive_draft && self.engine.has_hybrid_moe();
         let tile8_cap = (max_remaining - 1).min(DEFAULT_TILE8_MAX_DRAFT);
         let burst_cap = (max_remaining - 1).min(self.lookup_burst_max_draft);
         let mut draft_tokens: Vec<u32> = Vec::new();
@@ -759,6 +815,7 @@ impl Dsv41CudaSpecSession {
         let mut tree_branch: Option<DSparkTreeBranch> = None;
         let mut dspark_pred_b: Option<u32> = None;
         let mut used_lookup = false;
+        let mut hybrid_skipped_draft = false;
 
         match self.mode {
             Dsv41SpecMode::None => unreachable!(),
@@ -766,7 +823,10 @@ impl Dsv41CudaSpecSession {
                 let lk = self
                     .lookup
                     .draft_burst_with_meta(None, tile8_cap, burst_cap);
-                if !lk.is_empty() {
+                let ok_hybrid = !use_hybrid_adaptive
+                    || (lk.len() >= HYBRID_LOOKUP_MIN_LEN.min(tile8_cap)
+                        && (lk.is_exact_span || lk.matched_ngram >= 3));
+                if !lk.is_empty() && ok_hybrid {
                     draft_tokens = lk.tokens;
                     used_lookup = true;
                 }
@@ -785,6 +845,19 @@ impl Dsv41CudaSpecSession {
                 if with_lookup && should_use_lookup_direct(&initial_lk, tile8_cap) {
                     draft_tokens = initial_lk.tokens;
                     used_lookup = true;
+                } else if use_hybrid_adaptive && self.hybrid_skip_countdown > 0 {
+                    // Sustained low-acceptance prose cooldown in hybrid DDR5 mode: skip DSpark
+                    // drafting for a few steps to stay at full `T=1` speed, while still honoring
+                    // strong `>= 3`-token PromptLookup matches!
+                    self.hybrid_skip_countdown -= 1;
+                    hybrid_skipped_draft = true;
+                    if with_lookup
+                        && initial_lk.len() >= HYBRID_LOOKUP_MIN_LEN.min(tile8_cap)
+                        && (initial_lk.is_exact_span || initial_lk.matched_ngram >= 3)
+                    {
+                        draft_tokens = initial_lk.tokens;
+                        used_lookup = true;
+                    }
                 } else {
                     let base_bsz = self.engine.config().dspark_block_size;
                     let tree_max_primary = if self.mode.uses_dspark_tree() {
@@ -820,31 +893,58 @@ impl Dsv41CudaSpecSession {
                     if want_pipespec_bonus {
                         dspark_pred_b = extract_high_conf_dspark_pred_b(&mut d_out, req_k);
                     }
-                    self.dspark_next_k = apply_dspark_adaptive_tile8(
-                        &mut d_out,
-                        base_bsz,
-                        tree_max_primary,
-                        DSPARK_ADAPTIVE_STOP_PROB,
-                        DSPARK_ADAPTIVE_EXTEND_PROB,
-                    );
+                    let raw_t1 = d_out.tokens.first().copied();
+                    self.dspark_next_k = if use_hybrid_adaptive {
+                        apply_dspark_hybrid_adaptive(&mut d_out, base_bsz, tree_max_primary)
+                    } else {
+                        apply_dspark_adaptive_tile8(
+                            &mut d_out,
+                            base_bsz,
+                            tree_max_primary,
+                            DSPARK_ADAPTIVE_STOP_PROB,
+                            DSPARK_ADAPTIVE_EXTEND_PROB,
+                        )
+                    };
                     if d_out.tokens.len() < req_k {
                         dspark_pred_b = None;
                     }
                     let neural_logits_opt =
                         (!d_out.logits.is_empty()).then_some(d_out.logits.as_slice());
                     if with_lookup {
-                        let (toks, logits, lk_used) = resolve_hybrid_lookup_and_neural_with_burst(
-                            &self.lookup,
-                            &initial_lk,
-                            &d_out.tokens,
-                            neural_logits_opt,
-                            tile8_cap,
-                            burst_cap,
-                            is_greedy,
-                        );
-                        draft_tokens = toks;
-                        draft_logits = logits;
-                        used_lookup = lk_used;
+                        let hint_used = if use_hybrid_adaptive
+                            && d_out.tokens.is_empty()
+                            && let Some(t1) = raw_t1
+                        {
+                            let hint_lk =
+                                self.lookup
+                                    .draft_burst_with_meta(Some(t1), tile8_cap, burst_cap);
+                            if hint_lk.is_exact_span
+                                && hint_lk.len() >= HYBRID_LOOKUP_MIN_LEN.min(tile8_cap)
+                            {
+                                draft_tokens = hint_lk.tokens;
+                                used_lookup = true;
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if !hint_used {
+                            let (toks, logits, lk_used) =
+                                resolve_hybrid_lookup_and_neural_with_burst(
+                                    &self.lookup,
+                                    &initial_lk,
+                                    &d_out.tokens,
+                                    neural_logits_opt,
+                                    tile8_cap,
+                                    burst_cap,
+                                    is_greedy,
+                                );
+                            draft_tokens = toks;
+                            draft_logits = logits;
+                            used_lookup = lk_used;
+                        }
                     } else {
                         let take = d_out.tokens.len().min(tree_max_primary);
                         draft_tokens = d_out.tokens[..take].to_vec();
@@ -854,6 +954,7 @@ impl Dsv41CudaSpecSession {
                     }
                     if self.mode.uses_dspark_tree()
                         && !used_lookup
+                        && !draft_tokens.is_empty()
                         && is_greedy
                         && self.verify_policy == Dsv41VerifyPolicy::Exact
                     {
@@ -943,6 +1044,32 @@ impl Dsv41CudaSpecSession {
                 let logits = res.output.logits.as_ref().expect("logits");
                 sample_logits_host(logits, &self.sampling, &mut self.rng)
             };
+            if self.mode.uses_dspark()
+                && let Some(ref mut dspark) = self.dspark_gpu
+            {
+                let row_dim = self.engine.config().dspark_target_layer_ids.len()
+                    * self.engine.config().hidden_size;
+                dspark.commit_accepted_gpu(
+                    &self.engine,
+                    &self.state.scratch.dspark_taps_gpu,
+                    1,
+                    start_pos,
+                )?;
+                self.engine.gpu().stream().memcpy_dtod(
+                    &self.state.scratch.dspark_taps_gpu.slice(0..row_dim),
+                    &mut self.state.last_dspark_tap_gpu.slice_mut(0..row_dim),
+                )?;
+            }
+            if let Some(ref mut bridge) = self.dflash2 {
+                bridge.observe_accepted_taps(&res.output.dflash_taps, 1, start_pos)?;
+            }
+            if use_hybrid_adaptive && self.mode.uses_dspark() && !hybrid_skipped_draft {
+                self.hybrid_acc_ema *= 0.75;
+                self.hybrid_low_streak += 1;
+                if self.hybrid_low_streak >= 3 && self.hybrid_acc_ema < 0.85 {
+                    self.hybrid_skip_countdown = 4;
+                }
+            }
             self.lookup.record_outcome(0, 0);
             self.lookup.observe_one(next_tok);
             self.history.push(next_tok);
@@ -1178,6 +1305,20 @@ impl Dsv41CudaSpecSession {
                 .collect();
             bridge.observe_accepted_taps(&trimmed, committed_primary, start_pos)?;
             self.stats.dflash2_stats.record(&outcome);
+        }
+
+        if use_hybrid_adaptive && self.mode.uses_dspark() && !used_lookup {
+            self.hybrid_acc_ema =
+                0.75 * self.hybrid_acc_ema + 0.25 * (outcome.accepted_drafts as f32);
+            if outcome.accepted_drafts == 0 {
+                self.hybrid_low_streak += 1;
+                if self.hybrid_low_streak >= 3 && self.hybrid_acc_ema < 0.85 {
+                    self.hybrid_skip_countdown = 4;
+                }
+            } else {
+                self.hybrid_low_streak = 0;
+                self.hybrid_skip_countdown = 0;
+            }
         }
 
         if used_lookup {

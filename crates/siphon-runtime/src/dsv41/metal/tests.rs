@@ -1325,3 +1325,209 @@ fn dsv41_metal_dspark_t16_mtp_full_and_repack_matches_cpu() {
         assert_eq!(st.total_tokens, n_gen - 1);
     }
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end FP8 grouped wo_a + FP8 shared experts + hd=512 direct NVFP4 wrapped-ring + rollback parity test"
+)]
+fn dsv41_metal_fp8_hd512_nvfp4_wrapped_ring_and_rollback_matches_cpu() {
+    use crate::dsv41::Dsv41LinearWeight;
+    use crate::nvfp4_host::fp8_e4m3_to_f32;
+
+    let f32_to_fp8_e4m3_bits = |v: f32| -> u8 {
+        let sign: u8 = if v.is_sign_negative() { 0x80 } else { 0 };
+        let a = v.abs().min(448.0);
+        let mut best_b = 0u8;
+        let mut best_err = f32::INFINITY;
+        for b in 0u8..127u8 {
+            let err = (fp8_e4m3_to_f32(b) - a).abs();
+            if err < best_err {
+                best_err = err;
+                best_b = b;
+            }
+        }
+        sign | best_b
+    };
+
+    let mut cfg = Dsv41Config::synthetic_small();
+    cfg.vocab_size = 32;
+    cfg.image_token_id = 31;
+    cfg.dspark_noise_token_id = 30;
+    cfg.engram_compressed_vocab_size = 32;
+    cfg.hidden_size = 128;
+    cfg.moe_intermediate_size = 64;
+    cfg.num_hidden_layers = 4;
+    cfg.num_nextn_predict_layers = 0;
+    cfg.num_attention_heads = 4;
+    cfg.head_dim = 512;
+    cfg.qk_rope_head_dim = 64;
+    cfg.index_head_dim = 128;
+    cfg.q_lora_rank = 64;
+    cfg.o_groups = 2;
+    cfg.o_lora_rank = 64;
+    cfg.sliding_window = 8;
+    cfg.compress_ratios = vec![0, 2, 1, 1];
+    cfg.kv_source_layer_ids = vec![1, 2];
+    cfg.index_source_layer_ids = vec![1, 2, 3];
+    cfg.candidate_source_layer_id = Some(2);
+    cfg.engram_layer_ids = Vec::new();
+    cfg.dspark_block_size = 0;
+    cfg.dspark_target_layer_ids = Vec::new();
+
+    let encode_fp8_b32 = |w: &Dsv41LinearWeight| -> Dsv41LinearWeight {
+        let Dsv41LinearWeight::Bf16 {
+            data,
+            out_dim,
+            in_dim,
+        } = w
+        else {
+            panic!("expected Bf16 linear weight");
+        };
+        let n_rb = out_dim.div_ceil(32);
+        let s_stride = in_dim.div_ceil(32);
+        let mut weight = vec![0u8; out_dim * in_dim];
+        let mut scale = vec![127u8; n_rb * s_stride];
+        for rb in 0..n_rb {
+            let r0 = rb * 32;
+            let r1 = (r0 + 32).min(*out_dim);
+            for cb in 0..s_stride {
+                let c0 = cb * 32;
+                let c1 = (c0 + 32).min(*in_dim);
+                let mut amax = 0.0f32;
+                for r in r0..r1 {
+                    for c in c0..c1 {
+                        amax = amax.max(bf16_bits_to_f32(data[r * *in_dim + c]).abs());
+                    }
+                }
+                let ratio = (amax / 448.0).max(1.0e-30);
+                let exp_i = u8::try_from((ratio.log2().ceil() as i32 + 127).clamp(1, 254))
+                    .expect("clamped 1..=254");
+                scale[rb * s_stride + cb] = exp_i;
+                let sc = f32::from_bits(u32::from(exp_i) << 23);
+                let inv_sc = 1.0 / sc;
+                for r in r0..r1 {
+                    for c in c0..c1 {
+                        let v = bf16_bits_to_f32(data[r * *in_dim + c]) * inv_sc;
+                        weight[r * *in_dim + c] = f32_to_fp8_e4m3_bits(v);
+                    }
+                }
+            }
+        }
+        Dsv41LinearWeight::Fp8B32Ue8m0 {
+            weight,
+            scale,
+            out_dim: *out_dim,
+            in_dim: *in_dim,
+        }
+    };
+
+    let mut raw = Dsv41ModelWeights::new_synthetic(&cfg, 0x5120_F804);
+    for (li, lw) in raw.layers.iter_mut().enumerate() {
+        lw.attn.wo_a = encode_fp8_b32(&lw.attn.wo_a);
+        lw.attn.wo_b = encode_fp8_b32(&lw.attn.wo_b);
+        lw.ffn.shared_w1 = encode_fp8_b32(&lw.ffn.shared_w1);
+        lw.ffn.shared_w2 = encode_fp8_b32(&lw.ffn.shared_w2);
+        lw.ffn.shared_w3 = encode_fp8_b32(&lw.ffn.shared_w3);
+        let ne = lw.ffn.gate_bias.len();
+        for (ei, b) in lw.ffn.gate_bias.iter_mut().enumerate() {
+            *b += 0.2 * (((li * 3 + ei) % ne) as f32);
+        }
+    }
+    let weights = Arc::new(raw);
+    let cpu_eng = Dsv41CpuEngine::new(Arc::clone(&weights)).expect("cpu engine");
+    let mut cpu_st = cpu_eng.new_state().expect("cpu state");
+
+    let opts = Dsv41MetalOptions {
+        kv_nvfp4: true,
+        int8_lm_head: false,
+        host_embed: true,
+        nocopy_mmap: true,
+        load_dspark: false,
+    };
+    let metal_eng =
+        Dsv41MetalEngine::from_weights(Arc::clone(&weights), opts).expect("metal engine");
+    let mut metal_st = metal_eng.new_state().expect("metal state");
+
+    // 1. Prefill 10 tokens (wraps win=8 via ring_wrapped_large).
+    let prompt = [2u32, 5, 8, 11, 14, 17, 20, 23, 26, 29];
+    let _ = cpu_eng
+        .forward_tokens(&mut cpu_st, &prompt, 0, &Dsv41CaptureOpts::default())
+        .expect("cpu prefill");
+    let _ = metal_eng
+        .forward_tokens_metal(&mut metal_st, &prompt, 0, &Dsv41CaptureOpts::default())
+        .expect("metal prefill");
+
+    // 2. Speculative T=5 wrapped-ring batch (1 < seq_len=5 <= win=8 && pos+5=15 > 8) with undo!
+    let cap_full_undo = Dsv41CaptureOpts {
+        full_logits: true,
+        record_rollback_snapshot: true,
+        ..Dsv41CaptureOpts::default()
+    };
+    let draft5 = [3u32, 7, 12, 18, 25];
+    let c5 = cpu_eng
+        .forward_tokens(&mut cpu_st, &draft5, 10, &cap_full_undo)
+        .expect("cpu T=5");
+    let m5 = metal_eng
+        .forward_tokens_metal(&mut metal_st, &draft5, 10, &cap_full_undo)
+        .expect("metal T=5");
+    let c5_l = c5.logits.as_ref().expect("cpu T=5 logits");
+    let m5_l = m5.logits.as_ref().expect("metal T=5 logits");
+    let cos5 = cosine_sim(c5_l, m5_l);
+    eprintln!(
+        "[fp8-hd512-nvfp4] T=5 wrapped: cos={cos5:.6} max_diff={:.5}",
+        max_abs_diff(c5_l, m5_l)
+    );
+    assert!(cos5 > 0.995, "T=5 wrapped hd512 NVFP4 cos too low: {cos5}");
+
+    // 3. Roll back to pos=12 (accept 2 of 5), then run T=1 decode and verify exact match vs fresh CPU!
+    cpu_st.rollback_to(12).expect("cpu rollback");
+    metal_st.rollback_to(12).expect("metal rollback");
+    let c_after = cpu_eng
+        .forward_tokens(&mut cpu_st, &[19u32], 12, &Dsv41CaptureOpts::default())
+        .expect("cpu post-rollback T=1");
+    let m_after = metal_eng
+        .forward_tokens_metal(&mut metal_st, &[19u32], 12, &Dsv41CaptureOpts::default())
+        .expect("metal post-rollback T=1");
+    let cos1 = cosine_sim(
+        c_after.logits.as_ref().unwrap(),
+        m_after.logits.as_ref().unwrap(),
+    );
+    eprintln!(
+        "[fp8-hd512-nvfp4] post-rollback T=1: cos={cos1:.6} max_diff={:.5}",
+        max_abs_diff(
+            c_after.logits.as_ref().unwrap(),
+            m_after.logits.as_ref().unwrap()
+        )
+    );
+    assert!(
+        cos1 > 0.995,
+        "post-rollback T=1 hd512 NVFP4 cos too low: {cos1}"
+    );
+
+    // 4. Verify rollback restored NVFP4 SWA ring cleanly by comparing against an un-speculated Metal state!
+    let mut clean_st = metal_eng.new_state().expect("clean metal state");
+    let _ = metal_eng
+        .forward_tokens_metal(&mut clean_st, &prompt, 0, &Dsv41CaptureOpts::default())
+        .expect("clean prefill");
+    let _ = metal_eng
+        .forward_tokens_metal(
+            &mut clean_st,
+            &draft5[..2],
+            10,
+            &Dsv41CaptureOpts::default(),
+        )
+        .expect("clean 2-tok");
+    let clean_after = metal_eng
+        .forward_tokens_metal(&mut clean_st, &[19u32], 12, &Dsv41CaptureOpts::default())
+        .expect("clean T=1");
+    let rb_diff = max_abs_diff(
+        m_after.logits.as_ref().unwrap(),
+        clean_after.logits.as_ref().unwrap(),
+    );
+    eprintln!("[fp8-hd512-nvfp4] rollback vs clean Metal diff={rb_diff:.6}");
+    assert!(
+        rb_diff < 1e-4,
+        "NVFP4 SWA ring rollback diverged from clean Metal state: {rb_diff}"
+    );
+}

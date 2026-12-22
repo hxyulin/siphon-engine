@@ -65,6 +65,10 @@ pub(super) struct GpuScratchArena {
     pub(super) scratch_kv_cat_s: CudaSlice<u8>,
     pub(super) scratch_topk_idxs: CudaSlice<i32>,
     pub(super) scratch_win_step: CudaSlice<u16>,
+    pub(super) scratch_wkv_q: CudaSlice<u8>,
+    pub(super) scratch_wkv_s: CudaSlice<u8>,
+    pub(super) scratch_win_step_q: CudaSlice<u8>,
+    pub(super) scratch_win_step_s: CudaSlice<u8>,
     pub(super) eng_in_gpu: CudaSlice<u16>,
     pub(super) eng_key_gpu: CudaSlice<u16>,
     pub(super) eng_val_gpu: CudaSlice<u16>,
@@ -93,6 +97,10 @@ pub(super) struct GpuScratchArena {
 }
 
 impl GpuScratchArena {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "allocates all persistent GPU scratch buffers for DeepSeek-V4.1 in one arena constructor"
+    )]
     pub(super) fn new(
         stream: &Arc<CudaStream>,
         cfg: &Dsv41Config,
@@ -166,6 +174,10 @@ impl GpuScratchArena {
             scratch_topk_idxs: stream
                 .alloc_zeros::<i32>(cap_seq * (win + cfg.index_topk).max(1))?,
             scratch_win_step: stream.alloc_zeros::<u16>(win * hd)?,
+            scratch_wkv_q: stream.alloc_zeros::<u8>((cap_seq * (hd / 2)).max(1))?,
+            scratch_wkv_s: stream.alloc_zeros::<u8>((cap_seq * (hd / 16)).max(1))?,
+            scratch_win_step_q: stream.alloc_zeros::<u8>((win * (hd / 2)).max(1))?,
+            scratch_win_step_s: stream.alloc_zeros::<u8>((win * (hd / 16)).max(1))?,
             eng_in_gpu: stream.alloc_zeros::<u16>((cap_seq * max_engram_in).max(1))?,
             eng_key_gpu: stream.alloc_zeros::<u16>(if max_engram_in > 0 {
                 cap_seq * hc * d
@@ -332,8 +344,13 @@ impl GpuScratchArena {
     }
 
     pub(super) fn gpu_bytes(&self) -> u64 {
-        let u8_b =
-            self.cand_mask_gpu.len() + self.scratch_kv_cat_q.len() + self.scratch_kv_cat_s.len();
+        let u8_b = self.cand_mask_gpu.len()
+            + self.scratch_kv_cat_q.len()
+            + self.scratch_kv_cat_s.len()
+            + self.scratch_wkv_q.len()
+            + self.scratch_wkv_s.len()
+            + self.scratch_win_step_q.len()
+            + self.scratch_win_step_s.len();
         let u16_b = (self.h_gpu.len()
             + self.scratch_h_alt.len()
             + self.h_normed_gpu.len()
@@ -410,6 +427,8 @@ pub(super) struct GpuLayerKvState {
     pub(super) is_kv_source: bool,
     pub(super) kv_nvfp4: bool,
     pub(super) window_kv_gpu: CudaSlice<u16>,
+    pub(super) window_kv_q_gpu: CudaSlice<u8>,
+    pub(super) window_kv_s_gpu: CudaSlice<u8>,
     pub(super) compress_kv_gpu: CudaSlice<u16>,
     pub(super) compress_kv_q_gpu: CudaSlice<u8>,
     pub(super) compress_kv_s_gpu: CudaSlice<u8>,
@@ -457,6 +476,14 @@ impl GpuLayerKvState {
                 stream.alloc_zeros::<u8>(1)?,
             )
         };
+        let (window_kv_nibbles, window_kv_scales) = if kv_nvfp4 && ratio > 0 {
+            (
+                stream.alloc_zeros::<u8>((win * (hd / 2)).max(1))?,
+                stream.alloc_zeros::<u8>((win * (hd / 16)).max(1))?,
+            )
+        } else {
+            (stream.alloc_zeros::<u8>(1)?, stream.alloc_zeros::<u8>(1)?)
+        };
         Ok(Self {
             compress_ratio: ratio,
             window_size: win,
@@ -465,6 +492,8 @@ impl GpuLayerKvState {
             is_kv_source: is_kv_src,
             kv_nvfp4,
             window_kv_gpu: stream.alloc_zeros::<u16>(win * hd)?,
+            window_kv_q_gpu: window_kv_nibbles,
+            window_kv_s_gpu: window_kv_scales,
             compress_kv_gpu,
             compress_kv_q_gpu: compress_kv_nibbles,
             compress_kv_s_gpu: compress_kv_scales,
@@ -481,6 +510,10 @@ impl GpuLayerKvState {
 
     pub(super) fn reset(&mut self, stream: &Arc<CudaStream>) -> Result<()> {
         stream.memset_zeros(&mut self.window_kv_gpu)?;
+        if self.kv_nvfp4 && self.compress_ratio > 0 {
+            stream.memset_zeros(&mut self.window_kv_q_gpu)?;
+            stream.memset_zeros(&mut self.window_kv_s_gpu)?;
+        }
         self.compress_len = 0;
         self.index_k_len = 0;
         self.comp_kv_state.fill(0.0);
@@ -491,6 +524,8 @@ impl GpuLayerKvState {
     pub(super) fn gpu_bytes(&self) -> u64 {
         ((self.window_kv_gpu.len() + self.compress_kv_gpu.len() + self.index_k_gpu.len())
             * size_of::<u16>()
+            + self.window_kv_q_gpu.len()
+            + self.window_kv_s_gpu.len()
             + self.compress_kv_q_gpu.len()
             + self.compress_kv_s_gpu.len()) as u64
     }
@@ -572,6 +607,8 @@ impl GpuLayerKvState {
 )]
 pub(super) struct GpuAltBranchLayerState {
     pub(super) alt_wkv_gpu: CudaSlice<u16>,
+    pub(super) alt_wkv_q_gpu: Option<CudaSlice<u8>>,
+    pub(super) alt_wkv_s_gpu: Option<CudaSlice<u8>>,
     pub(super) alt_emits_comp: bool,
     pub(super) alt_comp_idx: usize,
     pub(super) alt_comp_kv_bf16: Option<CudaSlice<u16>>,
@@ -620,12 +657,17 @@ pub struct Dsv41CudaState {
     pub(super) layers: Vec<GpuLayerKvState>,
     pub(super) scratch: Box<GpuScratchArena>,
     pub(super) hybrid_host: Option<HybridHostScratch>,
-    /// Persistent per-layer GPU rollback undo buffers (`[undo_cap * head_dim]`).
+    /// Persistent per-layer GPU rollback undo buffers (`[undo_cap * head_dim]` BF16, plus
+    /// NVFP4 nibble/scale mirrors when `kv_nvfp4 && ratio > 0`).
     pub(super) win_undo_gpu: Vec<CudaSlice<u16>>,
+    pub(super) win_undo_q_gpu: Vec<CudaSlice<u8>>,
+    pub(super) win_undo_s_gpu: Vec<CudaSlice<u8>>,
     pub(super) win_undo_gen: u64,
     /// Secondary per-layer GPU rollback undo buffers preserving the immediately preceding
     /// speculative verify snapshot across a chained `PipeSpec` Stage-0 prefetch.
     pub(super) prev_win_undo_gpu: Vec<CudaSlice<u16>>,
+    pub(super) prev_win_undo_q_gpu: Vec<CudaSlice<u8>>,
+    pub(super) prev_win_undo_s_gpu: Vec<CudaSlice<u8>>,
     pub(super) cuda_graph_enabled: bool,
     pub(super) graph_cache: Dsv41CudaGraphCache,
     pub engram_hash: Option<NgramHashState>,
@@ -699,6 +741,24 @@ impl Dsv41CudaState {
                 self.win_undo_gpu[li] = self.stream.alloc_zeros::<u16>(next)?;
                 changed = true;
             }
+            if layer.kv_nvfp4 && layer.compress_ratio > 0 {
+                let need_q = steps * (layer.head_dim / 2);
+                let need_s = steps * (layer.head_dim / 16);
+                if need_q > self.win_undo_q_gpu[li].len() {
+                    let next = need_q
+                        .next_power_of_two()
+                        .max(self.win_undo_q_gpu[li].len() * 2);
+                    self.win_undo_q_gpu[li] = self.stream.alloc_zeros::<u8>(next)?;
+                    changed = true;
+                }
+                if need_s > self.win_undo_s_gpu[li].len() {
+                    let next = need_s
+                        .next_power_of_two()
+                        .max(self.win_undo_s_gpu[li].len() * 2);
+                    self.win_undo_s_gpu[li] = self.stream.alloc_zeros::<u8>(next)?;
+                    changed = true;
+                }
+            }
         }
         if changed {
             self.win_undo_gen = self.win_undo_gen.wrapping_add(1);
@@ -729,6 +789,30 @@ impl Dsv41CudaState {
                         .alloc_zeros::<u16>(prev_steps.max(1) * l.head_dim)
                 })
                 .collect::<std::result::Result<Vec<_>, _>>()?;
+            self.prev_win_undo_q_gpu = self
+                .layers
+                .iter()
+                .map(|l| {
+                    let cap = if l.kv_nvfp4 && l.compress_ratio > 0 {
+                        (prev_steps.max(1) * (l.head_dim / 2)).max(1)
+                    } else {
+                        1
+                    };
+                    self.stream.alloc_zeros::<u8>(cap)
+                })
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            self.prev_win_undo_s_gpu = self
+                .layers
+                .iter()
+                .map(|l| {
+                    let cap = if l.kv_nvfp4 && l.compress_ratio > 0 {
+                        (prev_steps.max(1) * (l.head_dim / 16)).max(1)
+                    } else {
+                        1
+                    };
+                    self.stream.alloc_zeros::<u8>(cap)
+                })
+                .collect::<std::result::Result<Vec<_>, _>>()?;
         }
         for (li, layer) in self.layers.iter().enumerate() {
             let needed = prev_steps * layer.head_dim;
@@ -743,6 +827,32 @@ impl Dsv41CudaState {
                     &self.win_undo_gpu[li].slice(0..needed),
                     &mut self.prev_win_undo_gpu[li].slice_mut(0..needed),
                 )?;
+            }
+            if layer.kv_nvfp4 && layer.compress_ratio > 0 {
+                let need_q = prev_steps * (layer.head_dim / 2);
+                let need_s = prev_steps * (layer.head_dim / 16);
+                if need_q > self.prev_win_undo_q_gpu[li].len() {
+                    let next = need_q
+                        .next_power_of_two()
+                        .max(self.prev_win_undo_q_gpu[li].len() * 2);
+                    self.prev_win_undo_q_gpu[li] = self.stream.alloc_zeros::<u8>(next)?;
+                }
+                if need_s > self.prev_win_undo_s_gpu[li].len() {
+                    let next = need_s
+                        .next_power_of_two()
+                        .max(self.prev_win_undo_s_gpu[li].len() * 2);
+                    self.prev_win_undo_s_gpu[li] = self.stream.alloc_zeros::<u8>(next)?;
+                }
+                if need_q > 0 {
+                    self.stream.memcpy_dtod(
+                        &self.win_undo_q_gpu[li].slice(0..need_q),
+                        &mut self.prev_win_undo_q_gpu[li].slice_mut(0..need_q),
+                    )?;
+                    self.stream.memcpy_dtod(
+                        &self.win_undo_s_gpu[li].slice(0..need_s),
+                        &mut self.prev_win_undo_s_gpu[li].slice_mut(0..need_s),
+                    )?;
+                }
             }
         }
         prev.use_prev_undo = true;
@@ -851,20 +961,45 @@ impl Dsv41CudaState {
         );
         let delta = new_len - snap.start_pos;
         let steps = snap.end_pos - snap.start_pos;
-        let undo_bufs = if snap.use_prev_undo {
-            &self.prev_win_undo_gpu
+        let (undo_bufs, undo_nibbles, undo_scales) = if snap.use_prev_undo {
+            (
+                &self.prev_win_undo_gpu,
+                &self.prev_win_undo_q_gpu,
+                &self.prev_win_undo_s_gpu,
+            )
         } else {
-            &self.win_undo_gpu
+            (
+                &self.win_undo_gpu,
+                &self.win_undo_q_gpu,
+                &self.win_undo_s_gpu,
+            )
         };
 
         for (li, layer) in self.layers.iter_mut().enumerate() {
             let hd = layer.head_dim;
+            let has_win_nvfp4 = layer.kv_nvfp4 && layer.compress_ratio > 0;
+            let half_d = hd / 2;
+            let n_blk = hd / 16;
             for t in (delta..steps).rev() {
                 let slot = snap.win_undo_slots[li][t];
                 self.stream.memcpy_dtod(
                     &undo_bufs[li].slice(t * hd..(t + 1) * hd),
                     &mut layer.window_kv_gpu.slice_mut(slot * hd..(slot + 1) * hd),
                 )?;
+                if has_win_nvfp4 {
+                    self.stream.memcpy_dtod(
+                        &undo_nibbles[li].slice(t * half_d..(t + 1) * half_d),
+                        &mut layer
+                            .window_kv_q_gpu
+                            .slice_mut(slot * half_d..(slot + 1) * half_d),
+                    )?;
+                    self.stream.memcpy_dtod(
+                        &undo_scales[li].slice(t * n_blk..(t + 1) * n_blk),
+                        &mut layer
+                            .window_kv_s_gpu
+                            .slice_mut(slot * n_blk..(slot + 1) * n_blk),
+                    )?;
+                }
             }
             if let Some(target_comp) = new_len.checked_div(layer.compress_ratio) {
                 if layer.compress_len > target_comp {
@@ -971,6 +1106,10 @@ impl Dsv41CudaState {
     /// patches `alt`'s exact 1-row SWA / Compressor / Indexer / Engram / `last_final_norm_gpu`
     /// state at `branch_pos`, and advances `seq_len` to `branch_pos + 1` with ZERO extra target
     /// forward passes!
+    #[expect(
+        clippy::too_many_lines,
+        reason = "patches SWA BF16+NVFP4 rings, compressed KV, indexer K, Engram, and final_norm for committed alt tree branch"
+    )]
     pub fn commit_alt_branch(&mut self) -> Result<()> {
         let alt = self
             .last_snapshot
@@ -994,6 +1133,25 @@ impl Dsv41CudaState {
                 &al.alt_wkv_gpu.slice(0..hd),
                 &mut layer.window_kv_gpu.slice_mut(slot * hd..(slot + 1) * hd),
             )?;
+            if layer.kv_nvfp4
+                && layer.compress_ratio > 0
+                && let (Some(aq), Some(as_)) = (&al.alt_wkv_q_gpu, &al.alt_wkv_s_gpu)
+            {
+                let half_d = hd / 2;
+                let n_blk = hd / 16;
+                self.stream.memcpy_dtod(
+                    &aq.slice(0..half_d),
+                    &mut layer
+                        .window_kv_q_gpu
+                        .slice_mut(slot * half_d..(slot + 1) * half_d),
+                )?;
+                self.stream.memcpy_dtod(
+                    &as_.slice(0..n_blk),
+                    &mut layer
+                        .window_kv_s_gpu
+                        .slice_mut(slot * n_blk..(slot + 1) * n_blk),
+                )?;
+            }
 
             if layer.is_kv_source && layer.compress_ratio > 0 {
                 if let Some((ref kvs, ref scs)) = al.alt_comp_state {
@@ -1074,7 +1232,13 @@ impl Dsv41CudaState {
             .win_undo_gpu
             .iter()
             .map(|b| (b.len() * size_of::<u16>()) as u64)
-            .sum();
+            .sum::<u64>()
+            + self
+                .win_undo_q_gpu
+                .iter()
+                .chain(&self.win_undo_s_gpu)
+                .map(|b| b.len() as u64)
+                .sum::<u64>();
         layer_kv + undo
     }
 

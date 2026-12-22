@@ -24,12 +24,44 @@ pub(super) use super::hybrid_store::{
 
 const PREFETCH_STAGING_SLOTS: usize = 6;
 const MAX_LOOKAHEAD_PREFETCH_DECODE: usize = 1;
-const MAX_LOOKAHEAD_PREFETCH_VERIFY: usize = 3;
+const MAX_LOOKAHEAD_PREFETCH_VERIFY: usize = 1;
 const MAX_LOOKAHEAD_SEQ_LEN: usize = 16;
 const MAX_PROMOTE_PER_LAYER: usize = 1;
 const LARGE_EXPERT_NONBLOCKING_THRESHOLD_BYTES: usize = 512 * 1024;
 const MAX_QUEUED_PREFETCH_JOBS: usize = 3;
 const DEFAULT_LARGE_PROMOTE_HITS: u16 = 2;
+
+fn lookahead_prefetch_limit(seq_len: usize) -> usize {
+    if seq_len == 1 {
+        static VAL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *VAL.get_or_init(|| {
+            std::env::var("SIPHON_HYBRID_DECODE_LOOKAHEAD")
+                .ok()
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .unwrap_or(MAX_LOOKAHEAD_PREFETCH_DECODE)
+        })
+    } else {
+        static VAL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *VAL.get_or_init(|| {
+            std::env::var("SIPHON_HYBRID_VERIFY_LOOKAHEAD")
+                .ok()
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .unwrap_or(MAX_LOOKAHEAD_PREFETCH_VERIFY)
+        })
+    }
+}
+
+/// Controls whether Rung-0 lookahead prefetch is submitted AFTER `T16CpuPool` instead of before
+/// (`0` = always before CPU, `1` = after CPU for `seq_len > 1` [default], `2` = always after CPU).
+fn lookahead_after_cpu_mode() -> u8 {
+    static VAL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *VAL.get_or_init(|| {
+        std::env::var("SIPHON_HYBRID_LOOKAHEAD_AFTER_CPU")
+            .ok()
+            .and_then(|s| s.trim().parse::<u8>().ok())
+            .unwrap_or(1)
+    })
+}
 
 fn large_promote_hits_threshold() -> u16 {
     static VAL: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
@@ -1515,30 +1547,36 @@ pub(super) fn run_hybrid_moe_gpu(
         )?;
     }
 
-    // 4a. Submit Rung-0 `+1` lookahead prefetch for the NEXT layer BEFORE `T16CpuPool` so the
-    //     background worker + PCIe DMA have the full `cpu_pool + next_layer_dense` lead time.
-    if let Some(pref) = prefetch_res
-        && let Some((_, next_cache)) = next_hybrid_cache
+    // 4a. Optionally submit Rung-0 `+1` lookahead prefetch for the NEXT layer BEFORE `T16CpuPool`
+    //     when configured (`after_cpu_mode == 0`, or `after_cpu_mode == 1 && seq_len == 1`).
+    //     During `seq_len > 1` speculative verify, deferring lookahead until AFTER `T16CpuPool`
+    //     (or setting `SIPHON_HYBRID_VERIFY_LOOKAHEAD=0`) prevents `PrefetchWorker` from competing
+    //     head-on with `T16CpuPool` for DDR5 bandwidth.
+    let max_lookahead = lookahead_prefetch_limit(seq_len);
+    let after_mode = lookahead_after_cpu_mode();
+    let defer_lookahead_after_cpu = after_mode >= 2 || (after_mode == 1 && seq_len > 1);
+    let lookahead_job = if let Some((_, next_cache)) = next_hybrid_cache
         && next_top_n_eff > 0
+        && max_lookahead > 0
     {
         let ids: Vec<usize> = host_scratch.prefetch_ids_pin.as_slice()[..next_top_n_eff]
             .iter()
             .map(|&id| id as usize)
             .collect();
-        let max_lookahead = if seq_len == 1 {
-            MAX_LOOKAHEAD_PREFETCH_DECODE
-        } else {
-            MAX_LOOKAHEAD_PREFETCH_VERIFY
-        };
-        pref.submit(
-            Arc::clone(next_cache),
-            ids.clone(),
-            ids,
-            max_lookahead,
-            true,
-            None,
-        );
-    }
+        Some((Arc::clone(next_cache), ids))
+    } else {
+        None
+    };
+    let mut deferred_lookahead = if defer_lookahead_after_cpu {
+        lookahead_job
+    } else {
+        if let Some(pref) = prefetch_res
+            && let Some((next_cache, ids)) = lookahead_job
+        {
+            pref.submit(next_cache, ids.clone(), ids, max_lookahead, true, None);
+        }
+        None
+    };
 
     // 4b. Execute CPU-miss experts in parallel on host DDR5 via `T16CpuPool::global()` before
     //     submitting current-layer promotions so `T16CpuPool` gets uncontended DDR5 bandwidth.
@@ -1596,20 +1634,23 @@ pub(super) fn run_hybrid_moe_gpu(
         )?;
     }
 
-    // 5. Submit current-layer 2-hit recurring-miss promotions AFTER `T16CpuPool` finishes so
-    //    non-temporal `mmap -> PinnedBuf` copies + PCIe DMA hide inside the next layer's
-    //    `256–437 us` GPU dense/attention/router window when DDR5 is otherwise idle.
-    if let Some(pref) = prefetch_res
-        && !host_scratch.partition.promote_candidates.is_empty()
-    {
-        pref.submit(
-            Arc::clone(cache),
-            host_scratch.partition.promote_candidates.clone(),
-            Vec::new(),
-            MAX_PROMOTE_PER_LAYER,
-            false,
-            Some(host_scratch.partition.cur_tick),
-        );
+    // 5. Submit deferred lookahead (if any) and current-layer 2-hit recurring-miss promotions
+    //    AFTER `T16CpuPool` finishes so non-temporal `mmap -> PinnedBuf` copies + PCIe DMA hide
+    //    inside the next layer's GPU dense/attention/router window when DDR5 is otherwise idle.
+    if let Some(pref) = prefetch_res {
+        if let Some((next_cache, ids)) = deferred_lookahead.take() {
+            pref.submit(next_cache, ids.clone(), ids, max_lookahead, true, None);
+        }
+        if !host_scratch.partition.promote_candidates.is_empty() {
+            pref.submit(
+                Arc::clone(cache),
+                host_scratch.partition.promote_candidates.clone(),
+                Vec::new(),
+                MAX_PROMOTE_PER_LAYER,
+                false,
+                Some(host_scratch.partition.cur_tick),
+            );
+        }
     }
     if let (Some(ts0), Some(ts1), Some(ts2), Some(ts3)) = (t0, t1, t2, t3_opt) {
         let ts4 = std::time::Instant::now();

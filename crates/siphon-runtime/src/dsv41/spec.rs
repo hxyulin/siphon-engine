@@ -39,6 +39,18 @@ pub const DSPARK_ADAPTIVE_EXTEND_PROB: f32 = 0.85;
 pub const DSPARK_ADAPTIVE_MAX_K: usize = 6;
 /// Minimum exact-span (`>= 4`-gram) lookup length to bypass neural drafting directly (`0.01 ms`).
 pub const HYBRID_EXACT_SPAN_DIRECT_MIN_LEN: usize = 5;
+/// Estimated marginal cost of verifying one extra speculative draft token in Hybrid GPU+CPU DDR5
+/// MoE mode, expressed as a fraction of a plain `T=1` decode step (each extra token touches extra
+/// unique DDR5-missed routed experts across 40 layers).
+pub const HYBRID_TOKEN_MARGINAL_COST: f32 = 0.62;
+/// Small DSpark draft + calibration margin relative to a plain `T=1` hybrid decode step.
+pub const HYBRID_DRAFT_OVERHEAD_COST: f32 = 0.08;
+/// Minimum cumulative joint probability across an entire DSpark block before extending `next_k`
+/// in Hybrid GPU+CPU DDR5 MoE mode.
+pub const HYBRID_EXTEND_JOINT_PROB: f32 = 0.78;
+/// Minimum `PromptLookup` match length in Hybrid GPU+CPU DDR5 MoE mode so uncertain 1–2 token
+/// matches do not pay `~2×` DDR5 expert-streaming cost.
+pub const HYBRID_LOOKUP_MIN_LEN: usize = 3;
 /// Maximum top-1 probability for a DSpark slot to qualify for confidence-pruned 2-branch tree
 /// speculation (`top1_prob < 0.70`).
 pub const DSPARK_TREE_MAX_TOP1_PROB: f32 = 0.70;
@@ -564,6 +576,77 @@ pub(crate) fn apply_dspark_adaptive_tile8(
         base_bsz.max(1)
     } else {
         n.max(base_bsz.max(1))
+    }
+}
+
+/// Cost-benefit draft truncation for Hybrid GPU+CPU DDR5 MoE mode where each extra verified token
+/// streams additional unique missed experts from DDR5 (`~0.62×` of a plain `T=1` step).
+///
+/// Evaluates expected throughput `E[tokens](k) / (1 + overhead + marginal_cost * k)` for every
+/// prefix `k in 0..=n` using DSpark's per-slot softmax `top1_probs` (`cum_prob = prod(p_0..p_{k-1})`)
+/// and truncates `d_out` to the optimal `best_k` (including `0`, falling back to plain `T=1` when
+/// even slot 0's confidence cannot clear the DDR5 break-even threshold).
+///
+/// Returns the recommended next-round draft block width `next_k` (`2..=max_draft`).
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn apply_dspark_hybrid_adaptive(
+    d_out: &mut DSparkDraftOutput,
+    base_bsz: usize,
+    max_draft: usize,
+) -> usize {
+    let n = d_out.tokens.len().min(d_out.top1_probs.len());
+    if n == 0 {
+        return base_bsz.clamp(1, max_draft.max(1));
+    }
+
+    let mut best_k = 0usize;
+    let mut best_rate = 1.0f32;
+    let mut cum_prob = 1.0f32;
+    let mut expected_toks = 1.0f32;
+    let mut full_cum_prob = 1.0f32;
+
+    for (i, &raw_p) in d_out.top1_probs.iter().enumerate().take(n) {
+        let p = raw_p.clamp(0.0, 1.0);
+        cum_prob *= p;
+        expected_toks += cum_prob;
+        let cost = 1.0 + HYBRID_DRAFT_OVERHEAD_COST + HYBRID_TOKEN_MARGINAL_COST * ((i + 1) as f32);
+        let rate = expected_toks / cost;
+        if rate > best_rate {
+            best_rate = rate;
+            best_k = i + 1;
+        }
+        if i + 1 == n {
+            full_cum_prob = cum_prob;
+        }
+    }
+
+    d_out.tokens.truncate(best_k);
+    if !d_out.logits.is_empty() {
+        d_out.logits.truncate(best_k);
+    }
+    if d_out.top1_probs.len() > best_k {
+        d_out.top1_probs.truncate(best_k);
+    }
+    if d_out.top2_tokens.len() > best_k {
+        d_out.top2_tokens.truncate(best_k);
+    }
+    if d_out.top2_probs.len() > best_k {
+        d_out.top2_probs.truncate(best_k);
+    }
+
+    let min_probe = 2usize.min(base_bsz.max(1)).min(max_draft.max(1));
+    let cap = base_bsz
+        .max(DSPARK_ADAPTIVE_MAX_K)
+        .min(max_draft.max(1))
+        .min(DEFAULT_TILE8_MAX_DRAFT);
+    if best_k == 0 {
+        min_probe
+    } else if best_k < n {
+        (best_k + 1).min(base_bsz.max(1)).max(min_probe).min(cap)
+    } else if full_cum_prob >= HYBRID_EXTEND_JOINT_PROB {
+        (n + 1).min(cap).max(min_probe)
+    } else {
+        n.max(min_probe).min(cap)
     }
 }
 

@@ -8,10 +8,11 @@ use anyhow::{Context as _, Result, bail, ensure};
 use half::f16;
 use siphon_kernels::{CanonicalBundleSpec, emit_canonical_decoder_metal_source};
 
+use super::fused_ops::Dsv41MetalFusedOps;
 use super::glue::Dsv41MetalGlueKernels;
 use super::weights::{
     MetalAbsVqCodebooks, MetalExpertWeight, MetalHcWeights, MetalHeadWeight, MetalLinearWeight,
-    MetalMoeWeights,
+    MetalMoeWeights, MetalWoAWeight,
 };
 use crate::dsv41::Dsv41ScoringFunc;
 use crate::metal::device::{
@@ -440,6 +441,7 @@ pub struct Dsv41MetalKernels {
     pub moe_t16_w2_csr: [Option<MetalPipeline>; 7],          // K=2..=8
     pub t16_luts: [MetalBuffer; 7],                          // K=2..=8
     pub(super) glue: Dsv41MetalGlueKernels,
+    pub(super) fused: Dsv41MetalFusedOps,
 }
 
 impl Dsv41MetalKernels {
@@ -511,6 +513,7 @@ impl Dsv41MetalKernels {
             build_t16_metal_lut(dev, 8)?,
         ];
         let glue = Dsv41MetalGlueKernels::compile(dev)?;
+        let fused = Dsv41MetalFusedOps::compile(dev)?;
 
         Ok(Self {
             is_metal4,
@@ -572,6 +575,7 @@ impl Dsv41MetalKernels {
             moe_t16_w2_csr,
             t16_luts,
             glue,
+            fused,
             _lib: lib,
         })
     }
@@ -808,6 +812,7 @@ impl Dsv41MetalKernels {
             }
             MetalHeadWeight::Linear(lin) => {
                 self.dispatch_linear(cmd, lin, x, scratch_bf16, m)?;
+                cmd.memory_barrier();
                 self.glue
                     .bf16_to_f32_scale(cmd, scratch_bf16, logits_f32, m * lin.out_dim(), 1.0);
                 Ok(())
@@ -1022,6 +1027,7 @@ impl Dsv41MetalKernels {
             );
         } else {
             self.dispatch_mhc_pre(cmd, x, pre, scratch_collapsed, n_tokens, num_streams, dim);
+            cmd.memory_barrier();
             self.dispatch_rmsnorm(cmd, scratch_collapsed, norm_w, y, eps, dim, n_tokens);
         }
     }
@@ -1314,6 +1320,107 @@ impl Dsv41MetalKernels {
     // Shared Composite Sub-Blocks (mHC, Grouped Wo, MoE)
     // -----------------------------------------------------------------------
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mHC pre-sinkhorn projection stage"
+    )]
+    pub(super) fn encode_hc_proj(
+        &self,
+        cmd: &mut MetalCmdEncoder,
+        ones_hc_dim: &MetalBuffer,
+        h: &MetalBuffer,
+        hc_w: &MetalHcWeights,
+        h_normed: &MetalBuffer,
+        mixes_bf16: &MetalBuffer,
+        mixes_f32: &MetalBuffer,
+        seq_len: usize,
+        hc: usize,
+        d: usize,
+        rms_norm_eps: f32,
+    ) -> Result<()> {
+        let hc_dim = hc * d;
+        let mix_hc = (2 + hc) * hc;
+        if let MetalLinearWeight::Bf16 { data, .. } = &hc_w.fn_w_bf16 {
+            self.fused.mhc_proj_rms_bf16(
+                cmd,
+                (h, 0),
+                data.as_binding(),
+                (mixes_f32, 0),
+                seq_len,
+                mix_hc,
+                hc_dim,
+                rms_norm_eps,
+            );
+            return Ok(());
+        }
+        self.dispatch_rmsnorm(
+            cmd,
+            (h, 0),
+            (ones_hc_dim, 0),
+            (h_normed, 0),
+            rms_norm_eps,
+            hc_dim,
+            seq_len,
+        );
+        cmd.memory_barrier();
+        self.dispatch_linear(
+            cmd,
+            &hc_w.fn_w_bf16,
+            (h_normed, 0),
+            (mixes_bf16, 0),
+            seq_len,
+        )?;
+        cmd.memory_barrier();
+        self.glue
+            .bf16_to_f32_scale(cmd, (mixes_bf16, 0), (mixes_f32, 0), seq_len * mix_hc, 1.0);
+        Ok(())
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "mHC sinkhorn stage")]
+    pub(super) fn encode_hc_sinkhorn(
+        &self,
+        cmd: &mut MetalCmdEncoder,
+        hc_w: &MetalHcWeights,
+        mixes_f32: &MetalBuffer,
+        pre_out: &MetalBuffer,
+        post_out: &MetalBuffer,
+        comb_out: &MetalBuffer,
+        seq_len: usize,
+        hc: usize,
+        sinkhorn_iters: usize,
+        hc_eps: f32,
+    ) {
+        if matches!(hc_w.fn_w_bf16, MetalLinearWeight::Bf16 { .. }) {
+            self.fused.mhc_sinkhorn_scaled_f32(
+                cmd,
+                (mixes_f32, 0),
+                hc_w.scale.as_binding(),
+                hc_w.base.as_binding(),
+                (pre_out, 0),
+                (post_out, 0),
+                (comb_out, 0),
+                seq_len,
+                hc,
+                sinkhorn_iters,
+                hc_eps,
+            );
+        } else {
+            self.dispatch_mhc_sinkhorn(
+                cmd,
+                (mixes_f32, 0),
+                hc_w.scale.as_binding(),
+                hc_w.base.as_binding(),
+                (pre_out, 0),
+                (post_out, 0),
+                (comb_out, 0),
+                seq_len,
+                hc,
+                sinkhorn_iters,
+                hc_eps,
+            );
+        }
+    }
+
     #[expect(clippy::too_many_arguments, reason = "shared mHC sub-block")]
     pub(super) fn run_hc_mixes(
         &self,
@@ -1334,34 +1441,27 @@ impl Dsv41MetalKernels {
         hc_eps: f32,
         rms_norm_eps: f32,
     ) -> Result<()> {
-        let hc_dim = hc * d;
-        let mix_hc = (2 + hc) * hc;
-        self.dispatch_rmsnorm(
+        self.encode_hc_proj(
             cmd,
-            (h, 0),
-            (ones_hc_dim, 0),
-            (h_normed, 0),
+            ones_hc_dim,
+            h,
+            hc_w,
+            h_normed,
+            mixes_bf16,
+            mixes_f32,
+            seq_len,
+            hc,
+            d,
             rms_norm_eps,
-            hc_dim,
-            seq_len,
-        );
-        self.dispatch_linear(
-            cmd,
-            &hc_w.fn_w_bf16,
-            (h_normed, 0),
-            (mixes_bf16, 0),
-            seq_len,
         )?;
-        self.glue
-            .bf16_to_f32_scale(cmd, (mixes_bf16, 0), (mixes_f32, 0), seq_len * mix_hc, 1.0);
-        self.dispatch_mhc_sinkhorn(
+        cmd.memory_barrier();
+        self.encode_hc_sinkhorn(
             cmd,
-            (mixes_f32, 0),
-            hc_w.scale.as_binding(),
-            hc_w.base.as_binding(),
-            (pre_out, 0),
-            (post_out, 0),
-            (comb_out, 0),
+            hc_w,
+            mixes_f32,
+            pre_out,
+            post_out,
+            comb_out,
             seq_len,
             hc,
             sinkhorn_iters,
@@ -1374,7 +1474,7 @@ impl Dsv41MetalKernels {
     pub(super) fn run_grouped_wo(
         &self,
         cmd: &mut MetalCmdEncoder,
-        wo_a_groups: &[MetalLinearWeight],
+        wo_a: &MetalWoAWeight,
         wo_b: &MetalLinearWeight,
         attn_o: &MetalBuffer,
         wo_proj: &MetalBuffer,
@@ -1388,41 +1488,80 @@ impl Dsv41MetalKernels {
         o_rank: usize,
     ) -> Result<()> {
         let group_in = (nh / o_groups) * hd;
-        if seq_len == 1 {
-            for (g, wg) in wo_a_groups.iter().enumerate() {
-                self.dispatch_linear(
-                    cmd,
-                    wg,
-                    (attn_o, (g * group_in * size_of::<u16>()) as u64),
-                    (wo_proj, (g * o_rank * size_of::<u16>()) as u64),
-                    1,
-                )?;
-            }
-        } else {
-            let total_in = nh * hd;
-            let total_proj = o_groups * o_rank;
-            for (g, wg) in wo_a_groups.iter().enumerate() {
-                self.glue.pack_grouped_bf16(
+        match &wo_a.full {
+            MetalLinearWeight::Fp8B32Ue8m0 {
+                weight,
+                scale,
+                s_stride,
+                ..
+            } => {
+                self.fused.grouped_fp8_b32_ue8m0_bf16(
                     cmd,
                     (attn_o, 0),
-                    (wo_g_in, 0),
-                    seq_len,
-                    total_in,
-                    g * group_in,
-                    group_in,
-                );
-                self.dispatch_linear(cmd, wg, (wo_g_in, 0), (wo_g_out, 0), seq_len)?;
-                self.glue.unpack_grouped_bf16(
-                    cmd,
-                    (wo_g_out, 0),
+                    weight.as_binding(),
+                    scale.as_binding(),
                     (wo_proj, 0),
                     seq_len,
-                    total_proj,
-                    g * o_rank,
+                    o_groups,
                     o_rank,
+                    group_in,
+                    *s_stride,
                 );
             }
+            MetalLinearWeight::Bf16 { data, .. } => {
+                self.fused.grouped_bf16(
+                    cmd,
+                    (attn_o, 0),
+                    data.as_binding(),
+                    (wo_proj, 0),
+                    seq_len,
+                    o_groups,
+                    o_rank,
+                    group_in,
+                );
+            }
+            MetalLinearWeight::Nvfp4 { .. } => {
+                if seq_len == 1 {
+                    for (g, wg) in wo_a.nvfp4_groups.iter().enumerate() {
+                        self.dispatch_linear(
+                            cmd,
+                            wg,
+                            (attn_o, (g * group_in * size_of::<u16>()) as u64),
+                            (wo_proj, (g * o_rank * size_of::<u16>()) as u64),
+                            1,
+                        )?;
+                    }
+                } else {
+                    let total_in = nh * hd;
+                    let total_proj = o_groups * o_rank;
+                    for (g, wg) in wo_a.nvfp4_groups.iter().enumerate() {
+                        self.glue.pack_grouped_bf16(
+                            cmd,
+                            (attn_o, 0),
+                            (wo_g_in, 0),
+                            seq_len,
+                            total_in,
+                            g * group_in,
+                            group_in,
+                        );
+                        cmd.memory_barrier();
+                        self.dispatch_linear(cmd, wg, (wo_g_in, 0), (wo_g_out, 0), seq_len)?;
+                        cmd.memory_barrier();
+                        self.glue.unpack_grouped_bf16(
+                            cmd,
+                            (wo_g_out, 0),
+                            (wo_proj, 0),
+                            seq_len,
+                            total_proj,
+                            g * o_rank,
+                            o_rank,
+                        );
+                        cmd.memory_barrier();
+                    }
+                }
+            }
         }
+        cmd.memory_barrier();
         self.dispatch_linear(cmd, wo_b, (wo_proj, 0), (sub_out, 0), seq_len)
     }
 
@@ -1461,40 +1600,6 @@ impl Dsv41MetalKernels {
         let n_exp = moe.gate_weight.out_dim();
         let top_n = topk_exp.min(n_exp);
 
-        // 1. Router GEMM + temperature scaling + group top-K.
-        self.dispatch_linear(
-            cmd,
-            &moe.gate_weight,
-            (x_in, 0),
-            (router_logits_bf16, 0),
-            seq_len,
-        )?;
-        let inv_t = if (gate_temp - 1.0).abs() < 1e-7 {
-            1.0
-        } else {
-            1.0 / gate_temp.max(1.0e-6)
-        };
-        self.glue.bf16_to_f32_scale(
-            cmd,
-            (router_logits_bf16, 0),
-            (router_logits_f32, 0),
-            seq_len * n_exp,
-            inv_t,
-        );
-        self.dispatch_moe_router_group_topk(
-            cmd,
-            (router_logits_f32, 0),
-            moe.gate_bias.as_binding(),
-            (topk_ids, 0),
-            (topk_weights, 0),
-            seq_len,
-            n_exp,
-            top_n,
-            scoring_func,
-            norm_topk_prob && top_n > 1,
-            routed_scaling_factor,
-        );
-
         let is_trellis = |w: &MetalExpertWeight| {
             matches!(
                 w,
@@ -1509,8 +1614,113 @@ impl Dsv41MetalKernels {
             && n_exp <= 512
             && self.moe_csr_group_u32.is_some()
             && !matches!(moe.experts_w2, MetalExpertWeight::Bf16 { .. });
+        let needs_x_fwht = self.fwht256_bf16.is_some()
+            && use_csr_w13
+            && matches!(
+                moe.experts_w1,
+                MetalExpertWeight::T16 { .. }
+                    | MetalExpertWeight::QtipV2 { .. }
+                    | MetalExpertWeight::AbsVq { .. }
+            );
+
+        // 1. Wave 1 (parallel with caller's `hc_ffn` Sinkhorn!):
+        //    Router GEMM + optional hoisted FWHT(x_in) + FP8 shared gate/up/SwiGLU!
+        let inv_t = if (gate_temp - 1.0).abs() < 1e-7 {
+            1.0
+        } else {
+            1.0 / gate_temp.max(1.0e-6)
+        };
+        if let MetalLinearWeight::Bf16 {
+            data,
+            out_dim,
+            in_dim,
+        } = &moe.gate_weight
+        {
+            self.fused.bf16_gemm_f32_scale(
+                cmd,
+                (x_in, 0),
+                data.as_binding(),
+                (router_logits_f32, 0),
+                seq_len,
+                *out_dim,
+                *in_dim,
+                inv_t,
+            );
+        } else {
+            self.dispatch_linear(
+                cmd,
+                &moe.gate_weight,
+                (x_in, 0),
+                (router_logits_bf16, 0),
+                seq_len,
+            )?;
+            cmd.memory_barrier();
+            self.glue.bf16_to_f32_scale(
+                cmd,
+                (router_logits_bf16, 0),
+                (router_logits_f32, 0),
+                seq_len * n_exp,
+                inv_t,
+            );
+        }
+        if needs_x_fwht {
+            self.dispatch_fwht256_bf16(cmd, (x_in, 0), (&csr.x_rot_bf16, 0), seq_len, d)?;
+        }
+        let shared_fp8_launched = match (&moe.shared_w1, &moe.shared_w3) {
+            (
+                MetalLinearWeight::Fp8B32Ue8m0 {
+                    weight: w1,
+                    scale: s1,
+                    out_dim: n1,
+                    in_dim: k1,
+                    s_stride: ss1,
+                },
+                MetalLinearWeight::Fp8B32Ue8m0 {
+                    weight: w3,
+                    scale: s3,
+                    out_dim: n3,
+                    in_dim: k3,
+                    s_stride: ss3,
+                },
+            ) if n1 == n3 && k1 == k3 && ss1 == ss3 => {
+                self.fused.fp8_b32_gate_up_swiglu_bf16(
+                    cmd,
+                    (x_in, 0),
+                    w1.as_binding(),
+                    s1.as_binding(),
+                    w3.as_binding(),
+                    s3.as_binding(),
+                    (sh_act, 0),
+                    seq_len,
+                    *n1,
+                    *k1,
+                    *ss1,
+                    swiglu_limit,
+                );
+                true
+            }
+            _ => false,
+        };
+        cmd.memory_barrier();
+
+        self.dispatch_moe_router_group_topk(
+            cmd,
+            (router_logits_f32, 0),
+            moe.gate_bias.as_binding(),
+            (topk_ids, 0),
+            (topk_weights, 0),
+            seq_len,
+            n_exp,
+            top_n,
+            scoring_func,
+            norm_topk_prob && top_n > 1,
+            routed_scaling_factor,
+        );
+        cmd.memory_barrier();
+
         if use_csr_w13 || use_csr_w2 {
             self.dispatch_moe_csr_group_u32(cmd, (topk_ids, 0), csr, seq_len * top_n, n_exp)?;
+            cmd.memory_barrier();
         }
         let max_unique = (seq_len * top_n).min(n_exp) as u32;
         let gate_up_grid = ((inter as u32).div_ceil(4), top_n as u32, seq_len as u32);
@@ -1697,8 +1907,7 @@ impl Dsv41MetalKernels {
                 let pso = self.moe_t16_gate_up_csr[idx]
                     .as_ref()
                     .with_context(|| format!("missing laminar_moe_t16_k{k1}_gate_up_swiglu_csr"))?;
-                let (x_bind, pre_rot) = if self.fwht256_bf16.is_some() {
-                    self.dispatch_fwht256_bf16(cmd, (x_in, 0), (&csr.x_rot_bf16, 0), seq_len, d)?;
+                let (x_bind, pre_rot) = if needs_x_fwht {
                     ((&csr.x_rot_bf16, 0), 1u32)
                 } else {
                     ((x_in, 0), 0u32)
@@ -1752,8 +1961,7 @@ impl Dsv41MetalKernels {
                     .with_context(|| {
                         format!("missing laminar_moe_qtip_v2_k{k1}_gate_up_swiglu_csr")
                     })?;
-                let (x_bind, pre_rot) = if self.fwht256_bf16.is_some() {
-                    self.dispatch_fwht256_bf16(cmd, (x_in, 0), (&csr.x_rot_bf16, 0), seq_len, d)?;
+                let (x_bind, pre_rot) = if needs_x_fwht {
                     ((&csr.x_rot_bf16, 0), 1u32)
                 } else {
                     ((x_in, 0), 0u32)
@@ -1803,14 +2011,7 @@ impl Dsv41MetalKernels {
                 ensure!(k1 == k3 && gs1 == gs3, "AbsVQ w1/w3 mismatch");
                 let (cb, pso_csr, pso_direct) = self.absvq_gate_up_pipes(*k1, absvq_cbs);
                 if use_csr_w13 && let Some(pso) = pso_csr {
-                    let (x_bind, pre_rot) = if self.fwht256_bf16.is_some() {
-                        self.dispatch_fwht256_bf16(
-                            cmd,
-                            (x_in, 0),
-                            (&csr.x_rot_bf16, 0),
-                            seq_len,
-                            d,
-                        )?;
+                    let (x_bind, pre_rot) = if needs_x_fwht {
                         ((&csr.x_rot_bf16, 0), 1u32)
                     } else {
                         ((x_in, 0), 0u32)
@@ -1873,6 +2074,7 @@ impl Dsv41MetalKernels {
         }
 
         // 3. Routed experts W2 + weighted combine.
+        cmd.memory_barrier();
         let down_grid = ((d as u32).div_ceil(4), seq_len as u32, 1);
         let down_csr_grid = ((d as u32).div_ceil(4), (seq_len as u32).div_ceil(8), 1);
         match &moe.experts_w2 {
@@ -2029,6 +2231,7 @@ impl Dsv41MetalKernels {
                         seq_len * top_n,
                         inter,
                     )?;
+                    cmd.memory_barrier();
                     ((&csr.eh_rot_bf16, 0), 1u32)
                 } else {
                     ((expert_hidden, 0), 0u32)
@@ -2079,6 +2282,7 @@ impl Dsv41MetalKernels {
                         seq_len * top_n,
                         inter,
                     )?;
+                    cmd.memory_barrier();
                     ((&csr.eh_rot_bf16, 0), 1u32)
                 } else {
                     ((expert_hidden, 0), 0u32)
@@ -2182,18 +2386,45 @@ impl Dsv41MetalKernels {
         }
 
         // 4. Shared expert + residual add into `out`.
-        self.dispatch_linear(cmd, &moe.shared_w1, (x_in, 0), (sh_gate, 0), seq_len)?;
-        self.dispatch_linear(cmd, &moe.shared_w3, (x_in, 0), (sh_up, 0), seq_len)?;
-        self.dispatch_clipped_swiglu(
-            cmd,
-            (sh_gate, 0),
-            (sh_up, 0),
-            (sh_act, 0),
-            seq_len * inter,
-            swiglu_limit,
-        );
-        self.dispatch_linear(cmd, &moe.shared_w2, (sh_act, 0), (sh_out, 0), seq_len)?;
-        self.dispatch_add_inplace(cmd, (out, 0), (sh_out, 0), seq_len * d);
+        cmd.memory_barrier();
+        if !shared_fp8_launched {
+            self.dispatch_linear(cmd, &moe.shared_w1, (x_in, 0), (sh_gate, 0), seq_len)?;
+            self.dispatch_linear(cmd, &moe.shared_w3, (x_in, 0), (sh_up, 0), seq_len)?;
+            cmd.memory_barrier();
+            self.dispatch_clipped_swiglu(
+                cmd,
+                (sh_gate, 0),
+                (sh_up, 0),
+                (sh_act, 0),
+                seq_len * inter,
+                swiglu_limit,
+            );
+            cmd.memory_barrier();
+        }
+        if let MetalLinearWeight::Fp8B32Ue8m0 {
+            weight: w2,
+            scale: s2,
+            out_dim: n2,
+            in_dim: k2,
+            s_stride: ss2,
+        } = &moe.shared_w2
+        {
+            self.fused.fp8_b32_gemm_add_bf16(
+                cmd,
+                (sh_act, 0),
+                w2.as_binding(),
+                s2.as_binding(),
+                (out, 0),
+                seq_len,
+                *n2,
+                *k2,
+                *ss2,
+            );
+        } else {
+            self.dispatch_linear(cmd, &moe.shared_w2, (sh_act, 0), (sh_out, 0), seq_len)?;
+            cmd.memory_barrier();
+            self.dispatch_add_inplace(cmd, (out, 0), (sh_out, 0), seq_len * d);
+        }
         Ok(())
     }
 

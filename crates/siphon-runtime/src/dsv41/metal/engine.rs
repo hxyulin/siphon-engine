@@ -540,19 +540,34 @@ impl Dsv41MetalEngine {
         let cfg = &self.config;
         let mut layers = Vec::with_capacity(self.layers.len());
         let mut win_undo = Vec::with_capacity(self.layers.len());
+        let mut win_undo_q = Vec::with_capacity(self.layers.len());
+        let mut win_undo_s = Vec::with_capacity(self.layers.len());
         let mut comp_kv_undo = Vec::with_capacity(self.layers.len());
         let mut comp_score_undo = Vec::with_capacity(self.layers.len());
-        let init_undo = (PROMPT_LOOKUP_BURST_MAX_DRAFT + 1) * cfg.head_dim * size_of::<u16>();
-        let init_comp_undo = (PROMPT_LOOKUP_BURST_MAX_DRAFT + 1) * cfg.head_dim * size_of::<f32>();
+        let init_steps = PROMPT_LOOKUP_BURST_MAX_DRAFT + 1;
+        let init_undo = init_steps * cfg.head_dim * size_of::<u16>();
+        let init_undo_q = init_steps * (cfg.head_dim / 2);
+        let init_undo_s = init_steps * (cfg.head_dim / 16);
+        let init_comp_undo = init_steps * cfg.head_dim * size_of::<f32>();
         for lw in &self.layers {
+            let ratio = cfg.compress_ratio(lw.layer_id);
+            let use_swa_nvfp4 = self.options.kv_nvfp4 && ratio > 0;
             layers.push(MetalLayerKvState::new(
                 &self.dev,
                 cfg,
                 lw.layer_id,
                 self.options.kv_nvfp4,
             )?);
-            win_undo.push(self.dev.alloc_buffer(init_undo)?);
-            if cfg.is_kv_source(lw.layer_id) && cfg.compress_ratio(lw.layer_id) > 1 {
+            if use_swa_nvfp4 {
+                win_undo.push(self.dev.alloc_buffer(16)?);
+                win_undo_q.push(self.dev.alloc_buffer(init_undo_q)?);
+                win_undo_s.push(self.dev.alloc_buffer(init_undo_s)?);
+            } else {
+                win_undo.push(self.dev.alloc_buffer(init_undo)?);
+                win_undo_q.push(self.dev.alloc_buffer(16)?);
+                win_undo_s.push(self.dev.alloc_buffer(16)?);
+            }
+            if cfg.is_kv_source(lw.layer_id) && ratio > 1 {
                 comp_kv_undo.push(Some(self.dev.alloc_buffer(init_comp_undo)?));
                 comp_score_undo.push(Some(self.dev.alloc_buffer(init_comp_undo)?));
             } else {
@@ -601,6 +616,8 @@ impl Dsv41MetalEngine {
             layers,
             scratch,
             win_undo,
+            win_undo_q,
+            win_undo_s,
             comp_kv_undo,
             comp_score_undo,
             engram_hash,

@@ -851,6 +851,89 @@ impl Dsv41CudaKernels {
         }
     }
 
+    #[expect(
+        clippy::similar_names,
+        clippy::too_many_arguments,
+        reason = "glue kernel ABI with NVFP4 nibble/scale pointer pairs"
+    )]
+    pub(super) fn launch_write_swa_ring_pos_nvfp4(
+        &self,
+        stream: &CudaStream,
+        src_q_ptr: u64,
+        src_s_ptr: u64,
+        ring_q_ptr: u64,
+        ring_s_ptr: u64,
+        undo_q_ptr: u64,
+        undo_s_ptr: u64,
+        pos_ids_ptr: u64,
+        seq_len: usize,
+        win_size: usize,
+        head_dim: usize,
+    ) -> Result<()> {
+        if seq_len == 0 {
+            return Ok(());
+        }
+        let half_d = (head_dim / 2) as u32;
+        let mut a = KernelArgs::default();
+        a.arg(src_q_ptr)
+            .arg(src_s_ptr)
+            .arg(ring_q_ptr)
+            .arg(ring_s_ptr)
+            .arg(undo_q_ptr)
+            .arg(undo_s_ptr)
+            .arg(pos_ids_ptr)
+            .arg(seq_len as u32)
+            .arg(win_size as u32)
+            .arg(head_dim as u32);
+        // SAFETY: matches `dsv41_write_swa_ring_pos_nvfp4`.
+        unsafe {
+            a.launch(
+                stream,
+                &self.glue.write_swa_ring_pos_nvfp4,
+                lcfg((half_d.div_ceil(256), 1, 1), (256, 1, 1)),
+            )
+        }
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "glue kernel ABI")]
+    pub(super) fn launch_build_swa_wrapped_plus_topk_idxs_i32_devlen(
+        &self,
+        stream: &CudaStream,
+        topk_i32_ptr: u64,
+        pos_ids_ptr: u64,
+        out_idxs_ptr: u64,
+        seq_len: usize,
+        win: usize,
+        n_comp_slots: usize,
+        comp_len_ptr: u64,
+        comp_len_scalar: usize,
+    ) -> Result<()> {
+        let max_k = win + n_comp_slots;
+        if seq_len == 0 || max_k == 0 {
+            return Ok(());
+        }
+        let mut a = KernelArgs::default();
+        a.arg(topk_i32_ptr)
+            .arg(pos_ids_ptr)
+            .arg(out_idxs_ptr)
+            .arg(seq_len as u32)
+            .arg(win as u32)
+            .arg(n_comp_slots as u32)
+            .arg(comp_len_ptr)
+            .arg(comp_len_scalar as u32);
+        // SAFETY: matches `dsv41_build_swa_wrapped_plus_topk_idxs_i32_devlen`.
+        unsafe {
+            a.launch(
+                stream,
+                &self.glue.build_swa_wrapped_plus_topk_idxs_i32_devlen,
+                lcfg(
+                    ((max_k as u32).div_ceil(256), seq_len as u32, 1),
+                    (256, 1, 1),
+                ),
+            )
+        }
+    }
+
     #[expect(clippy::too_many_arguments, reason = "glue kernel ABI")]
     pub(super) fn launch_build_swa_plus_topk_idxs_i32_devlen(
         &self,

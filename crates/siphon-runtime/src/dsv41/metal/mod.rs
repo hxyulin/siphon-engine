@@ -18,6 +18,7 @@
 mod dspark;
 mod engine;
 mod engine_forward;
+mod fused_ops;
 mod glue;
 mod kernels;
 mod spec_session;
