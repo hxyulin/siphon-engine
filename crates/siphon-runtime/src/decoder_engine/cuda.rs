@@ -23,7 +23,7 @@ use siphon::{
     arch_spec::TpShard, vision::PreparedImage,
 };
 use siphon_kernels::{
-    CanonicalBundleSpec, CanonicalMoeKind, CanonicalWeightPrecision, KernelJitCache,
+    CanonicalBundleSpec, CanonicalWeightPrecision, KernelJitCache,
     canonical_bundle_spec_for_generic_decoder_with_options,
 };
 
@@ -123,40 +123,8 @@ pub(super) struct W4a8CudaKernels {
     pub(super) gemm_nvfp4_w4a8_prefill_gate_up_swiglu: CudaFunction,
 }
 
-const SIPHON_ROUTER_GEMM_BF16_F32_CUDA: &str = r#"
-extern "C" __global__ void siphon_router_gemm_bf16_f32(
-    const unsigned short* __restrict__ x,
-    const unsigned short* __restrict__ w,
-    float* __restrict__ y,
-    unsigned int m,
-    unsigned int n,
-    unsigned int k
-) {
-    unsigned int lane = threadIdx.x & 31u;
-    unsigned int warp = threadIdx.x >> 5u;
-    unsigned int col = blockIdx.x * 4u + warp;
-    unsigned int row = blockIdx.y;
-    if (row >= m || col >= n) return;
-    const unsigned short* xr = x + (unsigned long long)row * k;
-    const unsigned short* wr = w + (unsigned long long)col * k;
-    float acc = 0.0f;
-    for (unsigned int i = lane; i < k; i += 32u) {
-        float xv = __uint_as_float(((unsigned int)xr[i]) << 16u);
-        float wv = __uint_as_float(((unsigned int)wr[i]) << 16u);
-        acc = fmaf(xv, wv, acc);
-    }
-    for (int off = 16; off > 0; off >>= 1) {
-        acc += __shfl_xor_sync(0xffffffffu, acc, off);
-    }
-    if (lane == 0u) {
-        y[(unsigned long long)row * n + col] = acc;
-    }
-}
-"#;
-
 pub(super) struct GenericCudaKernels {
     _module: Arc<CudaModule>,
-    _router_module: Option<Arc<CudaModule>>,
     pub(super) rmsnorm_bf16: CudaFunction,
     pub(super) post_norm_add_rmsnorm: CudaFunction,
     pub(super) embed_nvfp4: Option<CudaFunction>,
@@ -196,7 +164,7 @@ impl GenericCudaKernels {
         reason = "loads all selected canonical CUDA kernels for the model bundle"
     )]
     fn load(
-        ctx: &Arc<cudarc::driver::CudaContext>,
+        _ctx: &Arc<cudarc::driver::CudaContext>,
         module: Arc<CudaModule>,
         bundle_spec: &CanonicalBundleSpec,
     ) -> Result<Self> {
@@ -222,20 +190,7 @@ impl GenericCudaKernels {
         let has_w4a8 = bundle_spec
             .weight_precisions
             .contains(&CanonicalWeightPrecision::Nvfp4W4A8);
-        let has_moe = bundle_spec.moe != CanonicalMoeKind::None;
-        let (router_module, router_gemm_bf16_f32) = if has_moe {
-            let ptx = cudarc::nvrtc::compile_ptx(SIPHON_ROUTER_GEMM_BF16_F32_CUDA)
-                .context("compiling siphon_router_gemm_bf16_f32 PTX via NVRTC")?;
-            let rmod = ctx
-                .load_module(ptx)
-                .context("loading siphon_router_gemm_bf16_f32 CUDA module")?;
-            let rfn = rmod
-                .load_function("siphon_router_gemm_bf16_f32")
-                .context("loading siphon_router_gemm_bf16_f32 CUDA kernel")?;
-            (Some(rmod), Some(rfn))
-        } else {
-            (None, None)
-        };
+        let router_gemm_bf16_f32 = opt("laminar_moe_router_gemm_bf16_f32")?;
         let nvfp4 = if has_nvfp4 {
             Some(Nvfp4CudaKernels {
                 gemv_nvfp4: f("laminar_gemv_nvfp4_bf16")?,
@@ -320,7 +275,6 @@ impl GenericCudaKernels {
             mamba_rmsnorm_gated: opt("laminar_mamba_rmsnorm_gated_bf16")?,
             dflash,
             _module: module,
-            _router_module: router_module,
         })
     }
 }
@@ -2609,7 +2563,7 @@ impl CudaDecoderBackend {
             .kernels
             .router_gemm_bf16_f32
             .as_ref()
-            .context("siphon_router_gemm_bf16_f32 required for MoE")?;
+            .context("laminar_moe_router_gemm_bf16_f32 required for MoE")?;
         {
             let Some(GenericFfnWeights::Moe(ref moe)) = self.layers[local_l].ffn else {
                 unreachable!("validated MoE weights");
@@ -2624,15 +2578,12 @@ impl CudaDecoderBackend {
                 .arg(n_toks as u32)
                 .arg(num_experts as u32)
                 .arg(h as u32);
-            // SAFETY: matches `siphon_router_gemm_bf16_f32`.
+            // SAFETY: matches `laminar_moe_router_gemm_bf16_f32`.
             unsafe {
                 rg.launch(
                     stream,
                     router_gemm,
-                    lcfg(
-                        ((num_experts as u32).div_ceil(4), n_toks as u32, 1),
-                        (128, 1, 1),
-                    ),
+                    lcfg((num_experts as u32, n_toks as u32, 1), (32, 1, 1)),
                 )?;
             }
         }

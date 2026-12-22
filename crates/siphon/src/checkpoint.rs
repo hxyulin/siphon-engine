@@ -174,6 +174,11 @@ impl Checkpoint {
         }
     }
 
+    /// Iterates over the underlying memory-mapped `.safetensors` shard mappings.
+    pub fn shard_mmaps(&self) -> impl Iterator<Item = &Arc<Mmap>> {
+        self.files.iter().map(|(_, mmap)| mmap)
+    }
+
     /// Returns the path that backs an entry obtained from this checkpoint.
     ///
     /// # Panics

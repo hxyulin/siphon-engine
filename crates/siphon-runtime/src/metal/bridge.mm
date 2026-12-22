@@ -38,6 +38,7 @@ struct SiphonMetalDevice {
 struct SiphonMetalLibrary {
     id<MTLLibrary> library;
     bool is_metal4;
+    std::mutex archive_mtx;
     id archive = nil; // id<MTLBinaryArchive> on macOS 11+
     NSString* archive_path = nil;
     bool archive_loaded = false;
@@ -55,7 +56,11 @@ static uint64_t fnv1a64(const void* data, size_t len, uint64_t seed = 1469598103
 }
 
 static void flush_metal_archive(SiphonMetalLibrary* lib) {
-    if (!lib || !lib->archive || !lib->archive_path || !lib->archive_dirty) {
+    if (!lib || !lib->archive || !lib->archive_path) {
+        return;
+    }
+    std::lock_guard<std::mutex> lk(lib->archive_mtx);
+    if (!lib->archive_dirty) {
         return;
     }
     if (@available(macOS 11.0, *)) {
@@ -310,6 +315,10 @@ bool siphon_metal_library_is_metal4(const SiphonMetalLibrary* lib) {
     return lib ? lib->is_metal4 : false;
 }
 
+bool siphon_metal_library_archive_loaded(const SiphonMetalLibrary* lib) {
+    return lib ? lib->archive_loaded : false;
+}
+
 void siphon_metal_library_flush_archive(SiphonMetalLibrary* lib) {
     @autoreleasepool {
         flush_metal_archive(lib);
@@ -396,8 +405,8 @@ SiphonMetalPipeline* siphon_metal_pipeline_create_opts(
         if (lib->archive) {
             if (@available(macOS 11.0, *)) {
                 id<MTLBinaryArchive> arch = lib->archive;
-                desc.binaryArchives = @[arch];
                 if (lib->archive_loaded) {
+                    desc.binaryArchives = @[arch];
                     NSError* miss_err = nil;
                     pso = [dev->device newComputePipelineStateWithDescriptor:desc
                                                                      options:MTLPipelineOptionFailOnBinaryArchiveMiss
@@ -405,12 +414,14 @@ SiphonMetalPipeline* siphon_metal_pipeline_create_opts(
                                                                        error:&miss_err];
                 }
                 if (!pso) {
+                    desc.binaryArchives = nil;
                     err = nil;
                     pso = [dev->device newComputePipelineStateWithDescriptor:desc
                                                                      options:MTLPipelineOptionNone
                                                                   reflection:nil
                                                                        error:&err];
                     if (pso) {
+                        std::lock_guard<std::mutex> lk(lib->archive_mtx);
                         NSError* aerr = nil;
                         if ([arch addComputePipelineFunctionsWithDescriptor:desc error:&aerr]) {
                             lib->archive_dirty = true;
@@ -493,6 +504,33 @@ SiphonMetalBuffer* siphon_metal_buffer_alloc(
                                                      options:MTLResourceStorageModeShared];
         if (!buf) {
             write_err(err_buf, err_cap, [NSString stringWithFormat:@"failed to allocate %zu-byte MTLBuffer", alloc_bytes]);
+            return nullptr;
+        }
+        residency_add(dev->residency, buf);
+        auto* handle = new SiphonMetalBuffer();
+        handle->buffer = buf;
+        handle->residency = dev->residency;
+        return handle;
+    }
+}
+
+SiphonMetalBuffer* siphon_metal_buffer_alloc_readonly(
+    const SiphonMetalDevice* dev,
+    size_t bytes,
+    char* err_buf,
+    size_t err_cap
+) {
+    @autoreleasepool {
+        if (!dev) {
+            write_err(err_buf, err_cap, @"null device");
+            return nullptr;
+        }
+        size_t alloc_bytes = bytes == 0 ? 16 : bytes;
+        id<MTLBuffer> buf = [dev->device newBufferWithLength:alloc_bytes
+                                                     options:(MTLResourceStorageModeShared |
+                                                              MTLResourceHazardTrackingModeUntracked)];
+        if (!buf) {
+            write_err(err_buf, err_cap, [NSString stringWithFormat:@"failed to allocate %zu-byte readonly MTLBuffer", alloc_bytes]);
             return nullptr;
         }
         residency_add(dev->residency, buf);

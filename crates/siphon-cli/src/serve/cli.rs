@@ -703,6 +703,13 @@ impl Cli {
         let default_max_tokens = server.default_max_tokens.filter(|&n| n > 0);
         let auto_weights = formats.weights == "auto";
 
+        let drafter = spec.drafter.or_else(|| {
+            if matches!(gpu.spec.as_str(), "auto" | "dflash2") {
+                crate::discover_sibling_dflash_dir(&model_dir)
+            } else {
+                None
+            }
+        });
         Ok(Args {
             backend,
             engine: engine::Options {
@@ -725,7 +732,7 @@ impl Cli {
                 widths: spec.widths.0,
                 queue: server.queue,
                 streams: gpu.streams,
-                drafter: spec.drafter,
+                drafter,
                 mtp: spec.mtp,
                 draft: spec.draft,
                 draft_weights: spec.draft_weights,

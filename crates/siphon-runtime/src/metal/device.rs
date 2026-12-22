@@ -104,6 +104,7 @@ unsafe extern "C" {
         err_cap: usize,
     ) -> *mut SiphonMetalLibrary;
     fn siphon_metal_library_is_metal4(lib: *const SiphonMetalLibrary) -> bool;
+    fn siphon_metal_library_archive_loaded(lib: *const SiphonMetalLibrary) -> bool;
     fn siphon_metal_library_flush_archive(lib: *mut SiphonMetalLibrary);
     fn siphon_metal_library_destroy(lib: *mut SiphonMetalLibrary);
 
@@ -131,6 +132,12 @@ unsafe extern "C" {
     fn getpagesize() -> c_int;
 
     fn siphon_metal_buffer_alloc(
+        dev: *const SiphonMetalDevice,
+        bytes: usize,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> *mut SiphonMetalBuffer;
+    fn siphon_metal_buffer_alloc_readonly(
         dev: *const SiphonMetalDevice,
         bytes: usize,
         err_buf: *mut c_char,
@@ -371,9 +378,12 @@ impl MetalDevice {
             bail!("Metal buffer allocation failed: {}", decode_err(&err));
         };
         Ok(MetalBuffer {
-            raw,
+            backing: Arc::new(MetalBufferBacking {
+                raw,
+                backing_mmap: None,
+            }),
+            base_offset: 0,
             len: bytes,
-            backing_mmap: None,
         })
     }
 
@@ -422,19 +432,58 @@ impl MetalDevice {
         };
         let len = mmap.len();
         Ok(MetalBuffer {
-            raw,
+            backing: Arc::new(MetalBufferBacking {
+                raw,
+                backing_mmap: Some(mmap),
+            }),
+            base_offset: 0,
             len,
-            backing_mmap: Some(mmap),
         })
     }
 
-    /// Allocates a shared unified-memory `MTLBuffer` and copies `data` into it.
+    /// Allocates a shared unified-memory `MTLBuffer` populated from `data`.
     ///
     /// # Errors
     ///
     /// Returns an error if Metal allocation fails.
     pub fn buffer_from_bytes(&self, data: &[u8]) -> Result<MetalBuffer> {
         let mut buf = self.alloc_buffer(data.len())?;
+        buf.as_bytes_mut().copy_from_slice(data);
+        Ok(buf)
+    }
+
+    /// Allocates an untracked read-only shared `MTLBuffer`
+    /// (`MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked`) populated from
+    /// `data` — ideal for immutable model weights that cannot be zero-copy mmap-sliced.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if Metal allocation fails.
+    pub fn buffer_from_bytes_readonly(&self, data: &[u8]) -> Result<MetalBuffer> {
+        let mut err = [0 as c_char; 512];
+        // SAFETY: valid device and error buffer.
+        let ptr = unsafe {
+            siphon_metal_buffer_alloc_readonly(
+                self.raw.as_ptr(),
+                data.len(),
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        let Some(raw) = NonNull::new(ptr) else {
+            bail!(
+                "Metal readonly buffer allocation failed: {}",
+                decode_err(&err)
+            );
+        };
+        let mut buf = MetalBuffer {
+            backing: Arc::new(MetalBufferBacking {
+                raw,
+                backing_mmap: None,
+            }),
+            base_offset: 0,
+            len: data.len(),
+        };
         buf.as_bytes_mut().copy_from_slice(data);
         Ok(buf)
     }
@@ -515,6 +564,13 @@ impl MetalLibrary {
         // SAFETY: `self.raw` is a live `SiphonMetalLibrary` owned by `self`.
         unsafe { siphon_metal_library_is_metal4(self.raw.as_ptr()) }
     }
+
+    /// Returns `true` when an existing on-disk `MTLBinaryArchive` cache was loaded for this library.
+    #[must_use]
+    pub fn archive_loaded(&self) -> bool {
+        // SAFETY: `self.raw` is a live `SiphonMetalLibrary` owned by `self`.
+        unsafe { siphon_metal_library_archive_loaded(self.raw.as_ptr()) }
+    }
 }
 
 // SAFETY: `MTLLibrary` is immutable and thread-safe.
@@ -546,21 +602,19 @@ impl Drop for MetalPipeline {
     }
 }
 
-/// Shared unified-memory `MTLBuffer` readable and writable directly by both CPU and GPU.
-pub struct MetalBuffer {
+struct MetalBufferBacking {
     raw: NonNull<SiphonMetalBuffer>,
-    len: usize,
     // Dropped AFTER `Drop::drop` runs `siphon_metal_buffer_destroy`, guaranteeing the `MTLBuffer`
     // never outlives its backing `Mmap`.
     backing_mmap: Option<Arc<Mmap>>,
 }
 
 // SAFETY: ownership follows Rust borrowing rules; GPU execution synchronizes via `commit_and_wait`.
-unsafe impl Send for MetalBuffer {}
+unsafe impl Send for MetalBufferBacking {}
 // SAFETY: shared read access is safe when no GPU write is in flight.
-unsafe impl Sync for MetalBuffer {}
+unsafe impl Sync for MetalBufferBacking {}
 
-impl Drop for MetalBuffer {
+impl Drop for MetalBufferBacking {
     fn drop(&mut self) {
         // SAFETY: `self.raw` was created by `siphon_metal_buffer_alloc` or
         // `siphon_metal_buffer_wrap_nocopy`. Runs BEFORE `backing_mmap` drops.
@@ -568,12 +622,49 @@ impl Drop for MetalBuffer {
     }
 }
 
+/// Shared unified-memory `MTLBuffer` (or zero-copy read-only sub-slice view) readable and
+/// writable directly by both CPU and GPU.
+pub struct MetalBuffer {
+    backing: Arc<MetalBufferBacking>,
+    base_offset: u64,
+    len: usize,
+}
+
 impl MetalBuffer {
     /// Returns `true` when this buffer wraps a zero-copy read-only `Mmap` directly.
     #[must_use]
-    pub const fn is_mmap_nocopy(&self) -> bool {
-        self.backing_mmap.is_some()
+    pub fn is_mmap_nocopy(&self) -> bool {
+        self.backing.backing_mmap.is_some()
     }
+
+    /// Byte offset of this view inside the underlying `MTLBuffer`.
+    #[must_use]
+    pub const fn base_offset(&self) -> u64 {
+        self.base_offset
+    }
+
+    /// Creates a zero-copy read-only sub-view covering `byte_offset..byte_offset + len` inside
+    /// `self`, sharing the underlying `MTLBuffer` (and any `Arc<Mmap>`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the range exceeds `self.len()`.
+    pub fn slice_readonly(&self, byte_offset: u64, len: usize) -> Result<Self> {
+        let end = byte_offset
+            .checked_add(len as u64)
+            .ok_or_else(|| anyhow::anyhow!("MetalBuffer slice range overflow"))?;
+        ensure!(
+            end <= self.len as u64,
+            "MetalBuffer slice {byte_offset}..+{len} exceeds length {}",
+            self.len
+        );
+        Ok(Self {
+            backing: Arc::clone(&self.backing),
+            base_offset: self.base_offset + byte_offset,
+            len,
+        })
+    }
+
     /// Logical byte length requested when creating the buffer.
     #[must_use]
     pub const fn len(&self) -> usize {
@@ -589,8 +680,8 @@ impl MetalBuffer {
     /// Backing `MTLBuffer` allocated byte length.
     #[must_use]
     pub fn capacity(&self) -> usize {
-        // SAFETY: `self.raw` is valid.
-        unsafe { siphon_metal_buffer_length(self.raw.as_ptr()) }
+        // SAFETY: `self.backing.raw` is valid.
+        unsafe { siphon_metal_buffer_length(self.backing.raw.as_ptr()) }
     }
 
     /// Direct CPU read view into unified memory (valid when no GPU write is in flight).
@@ -599,28 +690,34 @@ impl MetalBuffer {
         if self.len == 0 {
             return &[];
         }
-        // SAFETY: `MTLResourceStorageModeShared` buffer contents are valid for `self.len` bytes.
-        let ptr = unsafe { siphon_metal_buffer_contents(self.raw.as_ptr()) };
-        // SAFETY: `ptr` is non-null for non-empty Metal shared buffers.
-        unsafe { slice::from_raw_parts(ptr.cast::<u8>(), self.len) }
+        // SAFETY: `MTLResourceStorageModeShared` buffer contents are valid for `self.base_offset + self.len` bytes.
+        let ptr = unsafe {
+            siphon_metal_buffer_contents(self.backing.raw.as_ptr())
+                .cast::<u8>()
+                .add(self.base_offset as usize)
+        };
+        // SAFETY: `ptr` is non-null and bounded by `self.len`.
+        unsafe { slice::from_raw_parts(ptr, self.len) }
     }
 
     /// Direct CPU write view into unified memory (valid when no GPU command buffer is in flight).
     ///
     /// # Panics
     ///
-    /// Panics if this buffer wraps a read-only zero-copy `Mmap`.
+    /// Panics if this buffer wraps a read-only zero-copy `Mmap` or shared sub-slice.
     #[must_use]
     pub fn as_bytes_mut(&mut self) -> &mut [u8] {
         assert!(
-            self.backing_mmap.is_none(),
-            "cannot mutably borrow read-only mmap-backed MetalBuffer"
+            self.backing.backing_mmap.is_none()
+                && self.base_offset == 0
+                && Arc::strong_count(&self.backing) == 1,
+            "cannot mutably borrow read-only or shared MetalBuffer"
         );
         if self.len == 0 {
             return &mut [];
         }
-        // SAFETY: exclusive `&mut self` guarantees no aliasing.
-        let ptr = unsafe { siphon_metal_buffer_contents(self.raw.as_ptr()) };
+        // SAFETY: exclusive `&mut self` with strong_count == 1 guarantees no aliasing.
+        let ptr = unsafe { siphon_metal_buffer_contents(self.backing.raw.as_ptr()) };
         // SAFETY: `ptr` is non-null for non-empty Metal shared buffers.
         unsafe { slice::from_raw_parts_mut(ptr.cast::<u8>(), self.len) }
     }
@@ -629,21 +726,26 @@ impl MetalBuffer {
     ///
     /// # Panics
     ///
-    /// Panics if `self.len()` is not a multiple of 4.
+    /// Panics if `self.len()` or `self.base_offset()` is not a multiple of 4.
     #[must_use]
     pub fn as_f32(&self) -> &[f32] {
         assert!(
-            self.len.is_multiple_of(4),
-            "MetalBuffer length {} not multiple of 4",
-            self.len
+            self.len.is_multiple_of(4) && self.base_offset.is_multiple_of(4),
+            "MetalBuffer length {} / offset {} not multiple of 4",
+            self.len,
+            self.base_offset
         );
         if self.len == 0 {
             return &[];
         }
-        // SAFETY: Metal shared buffers are page-aligned (>= 16 KiB) and `f32` has no invalid bit patterns.
-        let ptr = unsafe { siphon_metal_buffer_contents(self.raw.as_ptr()) };
+        // SAFETY: Metal shared buffers are page-aligned and `base_offset` is 4-byte aligned.
+        let ptr = unsafe {
+            siphon_metal_buffer_contents(self.backing.raw.as_ptr())
+                .cast::<f32>()
+                .add(self.base_offset as usize / 4)
+        };
         // SAFETY: aligned and bounded by `self.len / 4`.
-        unsafe { slice::from_raw_parts(ptr.cast::<f32>(), self.len / 4) }
+        unsafe { slice::from_raw_parts(ptr, self.len / 4) }
     }
 
     /// Direct CPU write view as `&mut [f32]`.
@@ -654,8 +756,10 @@ impl MetalBuffer {
     #[must_use]
     pub fn as_f32_mut(&mut self) -> &mut [f32] {
         assert!(
-            self.backing_mmap.is_none(),
-            "cannot mutably borrow read-only mmap-backed MetalBuffer"
+            self.backing.backing_mmap.is_none()
+                && self.base_offset == 0
+                && Arc::strong_count(&self.backing) == 1,
+            "cannot mutably borrow read-only or shared MetalBuffer"
         );
         assert!(
             self.len.is_multiple_of(4),
@@ -666,7 +770,7 @@ impl MetalBuffer {
             return &mut [];
         }
         // SAFETY: Metal shared buffers are page-aligned and `&mut self` ensures exclusivity.
-        let ptr = unsafe { siphon_metal_buffer_contents(self.raw.as_ptr()) };
+        let ptr = unsafe { siphon_metal_buffer_contents(self.backing.raw.as_ptr()) };
         // SAFETY: aligned and bounded by `self.len / 4`.
         unsafe { slice::from_raw_parts_mut(ptr.cast::<f32>(), self.len / 4) }
     }
@@ -675,42 +779,52 @@ impl MetalBuffer {
     ///
     /// # Panics
     ///
-    /// Panics if `self.len()` is not a multiple of 4.
+    /// Panics if `self.len()` or `self.base_offset()` is not a multiple of 4.
     #[must_use]
     pub fn as_u32(&self) -> &[u32] {
         assert!(
-            self.len.is_multiple_of(4),
-            "MetalBuffer length {} not multiple of 4",
-            self.len
+            self.len.is_multiple_of(4) && self.base_offset.is_multiple_of(4),
+            "MetalBuffer length {} / offset {} not multiple of 4",
+            self.len,
+            self.base_offset
         );
         if self.len == 0 {
             return &[];
         }
-        // SAFETY: Metal shared buffers are page-aligned.
-        let ptr = unsafe { siphon_metal_buffer_contents(self.raw.as_ptr()) };
+        // SAFETY: Metal shared buffers are page-aligned and `base_offset` is 4-byte aligned.
+        let ptr = unsafe {
+            siphon_metal_buffer_contents(self.backing.raw.as_ptr())
+                .cast::<u32>()
+                .add(self.base_offset as usize / 4)
+        };
         // SAFETY: aligned and bounded by `self.len / 4`.
-        unsafe { slice::from_raw_parts(ptr.cast::<u32>(), self.len / 4) }
+        unsafe { slice::from_raw_parts(ptr, self.len / 4) }
     }
 
     /// Direct CPU read view as `&[u16]` (e.g. raw BF16 bits).
     ///
     /// # Panics
     ///
-    /// Panics if `self.len()` is not a multiple of 2.
+    /// Panics if `self.len()` or `self.base_offset()` is not a multiple of 2.
     #[must_use]
     pub fn as_u16(&self) -> &[u16] {
         assert!(
-            self.len.is_multiple_of(2),
-            "MetalBuffer length {} not multiple of 2",
-            self.len
+            self.len.is_multiple_of(2) && self.base_offset.is_multiple_of(2),
+            "MetalBuffer length {} / offset {} not multiple of 2",
+            self.len,
+            self.base_offset
         );
         if self.len == 0 {
             return &[];
         }
-        // SAFETY: Metal shared buffers are page-aligned.
-        let ptr = unsafe { siphon_metal_buffer_contents(self.raw.as_ptr()) };
+        // SAFETY: Metal shared buffers are page-aligned and `base_offset` is 2-byte aligned.
+        let ptr = unsafe {
+            siphon_metal_buffer_contents(self.backing.raw.as_ptr())
+                .cast::<u16>()
+                .add(self.base_offset as usize / 2)
+        };
         // SAFETY: aligned and bounded by `self.len / 2`.
-        unsafe { slice::from_raw_parts(ptr.cast::<u16>(), self.len / 2) }
+        unsafe { slice::from_raw_parts(ptr, self.len / 2) }
     }
 
     /// Zeroes the entire logical byte range of this buffer.
@@ -719,7 +833,87 @@ impl MetalBuffer {
     }
 
     fn as_raw(&self) -> *const SiphonMetalBuffer {
-        self.raw.as_ptr()
+        self.backing.raw.as_ptr()
+    }
+}
+
+struct MappedMetalShard {
+    start: usize,
+    end: usize,
+    buf: MetalBuffer,
+}
+
+/// Zero-copy safetensors shard allocator for Apple Silicon Metal.
+///
+/// Wraps each page-aligned `.safetensors` `Mmap` shard once via `newBufferWithBytesNoCopy`
+/// (`MTLResourceHazardTrackingModeUntracked`). Any uploaded weight slice pointing to a
+/// 16-byte-aligned offset inside a mapped shard returns a lightweight sub-view with zero
+/// `memcpy` and zero extra RAM; unaligned or transformed slices fall back to an untracked
+/// read-only `MTLBuffer`.
+pub struct MetalShardAllocator<'a> {
+    dev: &'a MetalDevice,
+    shards: Vec<MappedMetalShard>,
+    nocopy_bytes: std::cell::Cell<usize>,
+    copied_bytes: std::cell::Cell<usize>,
+}
+
+impl<'a> MetalShardAllocator<'a> {
+    /// Wraps every safetensors shard in `index` for zero-copy Metal weight loading.
+    #[must_use]
+    pub fn new(dev: &'a MetalDevice, index: &crate::weight_loader::ShardIndex) -> Self {
+        let mut shards = Vec::new();
+        for mmap in index.checkpoint().shard_mmaps() {
+            if let Ok(buf) = dev.buffer_from_mmap_nocopy(Arc::clone(mmap)) {
+                let start = mmap.as_ptr() as usize;
+                let end = start.saturating_add(mmap.len());
+                shards.push(MappedMetalShard { start, end, buf });
+            }
+        }
+        Self {
+            dev,
+            shards,
+            nocopy_bytes: std::cell::Cell::new(0),
+            copied_bytes: std::cell::Cell::new(0),
+        }
+    }
+
+    /// Total weight bytes satisfied via zero-copy `mmap` sub-views.
+    #[must_use]
+    pub fn nocopy_bytes(&self) -> usize {
+        self.nocopy_bytes.get()
+    }
+
+    /// Total weight bytes copied into untracked read-only `MTLBuffer`s.
+    #[must_use]
+    pub fn copied_bytes(&self) -> usize {
+        self.copied_bytes.get()
+    }
+}
+
+impl crate::weight_loader::DeviceAllocator for MetalShardAllocator<'_> {
+    type Buf = MetalBuffer;
+
+    fn upload_bytes(&self, bytes: &[u8]) -> Result<Self::Buf> {
+        let ptr = bytes.as_ptr() as usize;
+        let len = bytes.len();
+        if len > 0 {
+            for shard in &self.shards {
+                if ptr >= shard.start && ptr.checked_add(len).is_some_and(|e| e <= shard.end) {
+                    let offset = (ptr - shard.start) as u64;
+                    if offset.is_multiple_of(16) {
+                        self.nocopy_bytes.set(self.nocopy_bytes.get() + len);
+                        return shard.buf.slice_readonly(offset, len);
+                    }
+                    break;
+                }
+            }
+        }
+        self.copied_bytes.set(self.copied_bytes.get() + len);
+        self.dev.buffer_from_bytes_readonly(bytes)
+    }
+
+    fn alloc_zeros(&self, bytes: usize) -> Result<Self::Buf> {
+        self.dev.alloc_buffer(bytes)
     }
 }
 
@@ -762,7 +956,7 @@ impl MetalCmdEncoder {
         let mut offs = [0u64; 24];
         for (i, &(buf, off)) in buffers.iter().enumerate() {
             ptrs[i] = buf.as_raw();
-            offs[i] = off;
+            offs[i] = buf.base_offset + off;
         }
         let (push_ptr, push_len) = match params {
             Some(p) => (
@@ -845,9 +1039,9 @@ impl MetalCmdEncoder {
             siphon_metal_cmd_copy_buffer(
                 raw.as_ptr(),
                 src.as_raw(),
-                src_offset,
+                src.base_offset + src_offset,
                 dst.as_raw(),
-                dst_offset,
+                dst.base_offset + dst_offset,
                 size,
             );
         }

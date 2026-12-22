@@ -1189,6 +1189,28 @@ fn run_decoder_bench_core<B: DecoderBackend>(
             dec_toks as f64 / dec_dt.max(1e-9),
         );
     }
+    if args.profile {
+        let w_gb = model.total_weight_bytes() as f64 / 1e9;
+        let pre_ms_tok = (pre_dt * 1e3) / prompt_ids.len().max(1) as f64;
+        let dec_ms_tok = (dec_dt * 1e3) / dec_toks.max(1) as f64;
+        let steps_or_rounds = if model.has_dflash() {
+            rounds.max(1)
+        } else {
+            dec_toks.max(1)
+        };
+        let eff_bw_gbs = (w_gb * steps_or_rounds as f64) / dec_dt.max(1e-9);
+        if model.has_dflash() {
+            let ms_round = (dec_dt * 1e3) / rounds.max(1) as f64;
+            let acc_pct = 100.0 * total_acc as f64 / total_prop.max(1) as f64;
+            println!(
+                "Profile: prefill={pre_ms_tok:.2} ms/tok | decode={dec_ms_tok:.2} ms/tok ({ms_round:.2} ms/round) | accept={acc_pct:.1}% | eff_bw={eff_bw_gbs:.1} GB/s ({w_gb:.2} GB/round)"
+            );
+        } else {
+            println!(
+                "Profile: prefill={pre_ms_tok:.2} ms/tok | decode={dec_ms_tok:.2} ms/tok | eff_bw={eff_bw_gbs:.1} GB/s ({w_gb:.2} GB/step)"
+            );
+        }
+    }
     if let Some(v) = vocab {
         println!("--- Output ---\n{}\n--------------", v.decode(&generated));
     }

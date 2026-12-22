@@ -21,7 +21,10 @@ use crate::{
             dispatch_nvfp4_gate_up_swiglu, dispatch_nvfp4_linear, dispatch_nvfp4_lm_head,
             dispatch_rmsnorm, metal_dispatch, write_u32s,
         },
-        device::{MetalBuffer, MetalCmdEncoder, MetalDevice, MetalLibrary, MetalPipeline},
+        device::{
+            MetalBuffer, MetalCmdEncoder, MetalDevice, MetalLibrary, MetalPipeline,
+            MetalShardAllocator,
+        },
     },
     weight_loader::{ShardIndex, load_bf16_tensor, load_dflash2_base_weights},
 };
@@ -44,18 +47,99 @@ pub(super) struct DflashMetalPipelines {
 
 impl DflashMetalPipelines {
     pub(super) fn compile(dev: &MetalDevice, lib: &MetalLibrary) -> Result<Self> {
+        let specs: [(&str, u32, u32); 10] = [
+            // (x, w, y, params)
+            ("laminar_gemm_bf16", 128, (1 << 0) | (1 << 1) | (1 << 3)),
+            (
+                "laminar_gemm_bf16_small_n",
+                256,
+                (1 << 0) | (1 << 1) | (1 << 3),
+            ),
+            // (gate, up, out, params)
+            ("laminar_swiglu_bf16", 256, (1 << 0) | (1 << 1) | (1 << 3)),
+            // (dst, addend, params)
+            ("laminar_add_inplace_bf16", 256, (1 << 1) | (1 << 2)),
+            // (q, k, v, q_norm, k_norm, kv_k, kv_v, params) — inherits MSL [[max_total_threads_per_threadgroup]]
+            (
+                "laminar_dflash_qk_norm_rope_kv_append",
+                0,
+                (1 << 2) | (1 << 3) | (1 << 4) | (1 << 7),
+            ),
+            // (src, base_kernel, delta, dst, params)
+            (
+                "laminar_dflash_conv_apply",
+                0,
+                (1 << 0) | (1 << 1) | (1 << 2) | (1 << 4),
+            ),
+            // (q, kv_k, kv_v, out, params)
+            (
+                "laminar_dflash_attn_bf16",
+                0,
+                (1 << 0) | (1 << 1) | (1 << 2) | (1 << 4),
+            ),
+            // (logits, top_ids, top_vals, params)
+            ("laminar_dflash_topk_vocab", 0, (1 << 0) | (1 << 3)),
+            // (top_ids, top_vals, h_proj, pred_cb, succ_cb, sel_scores, params)
+            ("laminar_dflash_selector_score", 0, 0x1F | (1 << 6)),
+            // (t0..t4, packed, params)
+            ("laminar_dflash_pack_taps", 0, 0x1F | (1 << 6)),
+        ];
+        let mut iter = if lib.archive_loaded() {
+            specs
+                .iter()
+                .map(|&(name, max_tg, imm_mask)| {
+                    dev.create_pipeline_with_opts(lib, name, true, max_tg, imm_mask, &[])
+                })
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            let n_workers = std::thread::available_parallelism()
+                .map_or(4, std::num::NonZeroUsize::get)
+                .clamp(1, 8)
+                .min(specs.len());
+            let chunk = specs.len().div_ceil(n_workers);
+            std::thread::scope(|s| {
+                let handles: Vec<_> = specs
+                    .chunks(chunk)
+                    .map(|part| {
+                        s.spawn(move || -> Result<Vec<MetalPipeline>> {
+                            part.iter()
+                                .map(|&(name, max_tg, imm_mask)| {
+                                    dev.create_pipeline_with_opts(
+                                        lib,
+                                        name,
+                                        true,
+                                        max_tg,
+                                        imm_mask,
+                                        &[],
+                                    )
+                                })
+                                .collect()
+                        })
+                    })
+                    .collect();
+                let mut out = Vec::with_capacity(specs.len());
+                for h in handles {
+                    out.extend(
+                        h.join()
+                            .map_err(|_| anyhow::anyhow!("Metal DFlash PSO worker panicked"))??,
+                    );
+                }
+                Ok::<Vec<MetalPipeline>, anyhow::Error>(out)
+            })?
+        }
+        .into_iter();
+        let mut next = || iter.next().expect("compiled DFlash pipeline");
         Ok(Self {
-            gemm_bf16: dev.create_pipeline(lib, "laminar_gemm_bf16")?,
-            gemm_bf16_small_n: dev.create_pipeline(lib, "laminar_gemm_bf16_small_n")?,
-            swiglu_bf16: dev.create_pipeline(lib, "laminar_swiglu_bf16")?,
-            add_inplace_bf16: dev.create_pipeline(lib, "laminar_add_inplace_bf16")?,
-            dflash_qk_norm_rope_kv: dev
-                .create_pipeline(lib, "laminar_dflash_qk_norm_rope_kv_append")?,
-            dflash_conv_apply: dev.create_pipeline(lib, "laminar_dflash_conv_apply")?,
-            dflash_attn_bf16: dev.create_pipeline(lib, "laminar_dflash_attn_bf16")?,
-            dflash_topk_vocab: dev.create_pipeline(lib, "laminar_dflash_topk_vocab")?,
-            dflash_selector_score: dev.create_pipeline(lib, "laminar_dflash_selector_score")?,
-            dflash_pack_taps: dev.create_pipeline(lib, "laminar_dflash_pack_taps")?,
+            gemm_bf16: next(),
+            gemm_bf16_small_n: next(),
+            swiglu_bf16: next(),
+            add_inplace_bf16: next(),
+            dflash_qk_norm_rope_kv: next(),
+            dflash_conv_apply: next(),
+            dflash_attn_bf16: next(),
+            dflash_topk_vocab: next(),
+            dflash_selector_score: next(),
+            dflash_pack_taps: next(),
         })
     }
 }
@@ -108,6 +192,8 @@ pub(super) struct Dflash2MetalState {
     h_proj: MetalBuffer,
     sel_scores: MetalBuffer,
     ctx_len: usize,
+    /// Deferred `(pos0, n_toks)` context tap commit fused into the next `draft_block` command buffer.
+    pending_ctx: Option<(usize, usize)>,
     total_bytes: usize,
 }
 
@@ -127,16 +213,17 @@ impl Dflash2MetalState {
         let kv_w = cfg.num_key_value_heads * cfg.head_dim;
         let conv_coeffs = 2 * cfg.conv_kernel_size * (h / cfg.conv_group_size);
 
-        let weights = load_dflash2_base_weights(&index, dev, &cfg)?;
+        let shard_alloc = MetalShardAllocator::new(dev, &index);
+        let weights = load_dflash2_base_weights(&index, &shard_alloc, &cfg)?;
         let sel_pred_cb = load_bf16_tensor(
             &index,
-            dev,
+            &shard_alloc,
             "candidate_selector.predecessor_codebook",
             &[cfg.vocab_size, cfg.selector_rank],
         )?;
         let sel_succ_cb = load_bf16_tensor(
             &index,
-            dev,
+            &shard_alloc,
             "candidate_selector.successor_codebook",
             &[cfg.vocab_size, cfg.selector_rank],
         )?;
@@ -156,11 +243,12 @@ impl Dflash2MetalState {
         let n_slots = cfg.num_draft_tokens();
 
         eprintln!(
-            "[generic-metal] loaded DFlash-2 drafter ({} layers, {}, block={}, {:.2} GiB) in {:.2}s",
+            "[generic-metal] loaded DFlash-2 drafter ({} layers, {}, block={}, {:.2} GiB [{:.2} GiB zero-copy mmap]) in {:.2}s",
             cfg.num_hidden_layers,
             if cfg.is_nvfp4 { "W4A16_NVFP4" } else { "BF16" },
             cfg.block_size,
             total_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            shard_alloc.nocopy_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
             t0.elapsed().as_secs_f64(),
         );
 
@@ -197,6 +285,7 @@ impl Dflash2MetalState {
             h_proj: dev.alloc_buffer(n_slots * 256 * 2)?,
             sel_scores: dev.alloc_buffer(n_slots * 16 * 16 * 4)?,
             ctx_len: 0,
+            pending_ctx: None,
             total_bytes,
         })
     }
@@ -214,6 +303,7 @@ impl Dflash2MetalState {
     #[inline]
     pub(super) const fn set_ctx_len(&mut self, ctx_len: usize) {
         self.ctx_len = ctx_len;
+        self.pending_ctx = None;
     }
 
     #[inline]
@@ -241,6 +331,7 @@ impl Dflash2MetalState {
     }
 
     pub(super) fn restore_snapshot_from_host(&mut self, snap: &SwaPrefixSnapshot) {
+        self.pending_ctx = None;
         for (i, (k, v)) in self.kv_k.iter_mut().zip(self.kv_v.iter_mut()).enumerate() {
             k.as_bytes_mut().copy_from_slice(&snap.dflash_k[i]);
             v.as_bytes_mut().copy_from_slice(&snap.dflash_v[i]);
@@ -316,20 +407,18 @@ impl Dflash2MetalState {
         );
     }
 
-    /// Commits `n_toks` verified target hidden taps (`pos0 .. pos0 + n_toks`) into DFlash-2's
-    /// SWA-2048 context KV rings in a single Metal command buffer.
-    pub(super) fn commit_context(
-        &mut self,
+    fn encode_commit_context(
+        &self,
+        cmd: &mut MetalCmdEncoder,
         ctx: &DflashMetalCtx<'_>,
         normed_scratch: &MetalBuffer,
         pos0: usize,
         n_toks: usize,
     ) -> Result<()> {
         let h = self.cfg.hidden_size;
-        let mut cmd = ctx.dev.begin_cmd()?;
 
         metal_dispatch(
-            &mut cmd,
+            cmd,
             &ctx.df_pipes.dflash_pack_taps,
             [(h as u32).div_ceil(256), n_toks as u32, 1],
             [256, 1, 1],
@@ -348,7 +437,7 @@ impl Dflash2MetalState {
         );
 
         dispatch_dflash_linear(
-            &mut cmd,
+            cmd,
             ctx,
             &self.packed_taps,
             &self.weights.fc,
@@ -356,7 +445,7 @@ impl Dflash2MetalState {
             n_toks,
         )?;
         dispatch_rmsnorm(
-            &mut cmd,
+            cmd,
             ctx.rmsnorm_bf16,
             normed_scratch,
             0,
@@ -370,7 +459,7 @@ impl Dflash2MetalState {
 
         for (l, lw) in self.weights.layers.iter().enumerate() {
             dispatch_dflash_linear(
-                &mut cmd,
+                cmd,
                 ctx,
                 &self.ctx_hidden,
                 &lw.k_proj,
@@ -378,7 +467,7 @@ impl Dflash2MetalState {
                 n_toks,
             )?;
             dispatch_dflash_linear(
-                &mut cmd,
+                cmd,
                 ctx,
                 &self.ctx_hidden,
                 &lw.v_proj,
@@ -386,7 +475,7 @@ impl Dflash2MetalState {
                 n_toks,
             )?;
             metal_dispatch(
-                &mut cmd,
+                cmd,
                 &ctx.df_pipes.dflash_qk_norm_rope_kv,
                 [self.cfg.num_key_value_heads as u32, n_toks as u32, 1],
                 [64, 1, 1],
@@ -413,14 +502,44 @@ impl Dflash2MetalState {
                 },
             );
         }
+        Ok(())
+    }
 
-        cmd.commit_and_wait()?;
+    /// Flushes any deferred context tap commit immediately into DFlash-2's SWA-2048 KV rings.
+    pub(super) fn flush_pending_context(
+        &mut self,
+        ctx: &DflashMetalCtx<'_>,
+        normed_scratch: &MetalBuffer,
+    ) -> Result<()> {
+        if let Some((pos0, n_toks)) = self.pending_ctx.take() {
+            let mut cmd = ctx.dev.begin_cmd()?;
+            self.encode_commit_context(&mut cmd, ctx, normed_scratch, pos0, n_toks)?;
+            cmd.commit_and_wait()?;
+        }
+        Ok(())
+    }
+
+    /// Queues `n_toks` verified target hidden taps (`pos0 .. pos0 + n_toks`) to be committed into
+    /// DFlash-2's SWA-2048 context KV rings, fusing into the next [`Self::draft_block`] command
+    /// buffer to avoid an extra CPU-GPU pipeline flush per speculative round.
+    pub(super) fn commit_context(
+        &mut self,
+        ctx: &DflashMetalCtx<'_>,
+        normed_scratch: &MetalBuffer,
+        pos0: usize,
+        n_toks: usize,
+    ) -> Result<()> {
+        if self.pending_ctx.is_some() {
+            self.flush_pending_context(ctx, normed_scratch)?;
+        }
+        self.pending_ctx = Some((pos0, n_toks));
         self.ctx_len = pos0 + n_toks;
         Ok(())
     }
 
     /// Runs the 5-layer `DFlash-2` parallel block draft pass + target LM head + candidate
-    /// selector lattice walk anchored at `anchor_tok`.
+    /// selector lattice walk anchored at `anchor_tok` (fusing any pending context tap commit
+    /// into the same Metal command buffer).
     #[expect(
         clippy::too_many_lines,
         reason = "encodes complete 5-layer DFlash-2 draft + lm_head + selector lattice in one Metal command buffer"
@@ -428,6 +547,7 @@ impl Dflash2MetalState {
     pub(super) fn draft_block(
         &mut self,
         ctx: &DflashMetalCtx<'_>,
+        normed_scratch: &MetalBuffer,
         anchor_tok: u32,
         temperature: f32,
         rng: &mut u64,
@@ -456,6 +576,10 @@ impl Dflash2MetalState {
         }
 
         let mut cmd = ctx.dev.begin_cmd()?;
+
+        if let Some((pos0, n_toks)) = self.pending_ctx.take() {
+            self.encode_commit_context(&mut cmd, ctx, normed_scratch, pos0, n_toks)?;
+        }
 
         if let MetalEmbedTable::GpuNvfp4(emb) = ctx.target_embed {
             let pipe = ctx

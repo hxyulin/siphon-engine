@@ -50,156 +50,143 @@ impl Nvfp4LinearPipelines {
         // QKVG buffers: 0..=8 read-only (x + 4*(w, sc)), 9..=12 mutable outputs, 13 constant params.
         const QKVG_IMM_MASK: u32 = 0x01FF | (1 << 13);
 
-        let compile_arr = |prefix: &str, imm_mask: u32| -> Result<[MetalPipeline; 8]> {
-            let mut v = Vec::with_capacity(8);
-            for t in 1..=8 {
-                v.push(dev.create_pipeline_with_opts(
-                    lib,
-                    &format!("{prefix}{t}"),
-                    true,
-                    128,
-                    imm_mask,
-                    &[],
-                )?);
+        let compile_specs = |specs: &[(&str, u32, u32)]| -> Result<Vec<MetalPipeline>> {
+            if lib.archive_loaded() || specs.len() <= 2 {
+                return specs
+                    .iter()
+                    .map(|&(name, max_tg, imm_mask)| {
+                        dev.create_pipeline_with_opts(lib, name, true, max_tg, imm_mask, &[])
+                    })
+                    .collect();
             }
-            v.try_into()
-                .map_err(|_| anyhow::anyhow!("failed to pack 8 pipelines for {prefix}"))
+            let n_workers = std::thread::available_parallelism()
+                .map_or(4, std::num::NonZeroUsize::get)
+                .clamp(1, 8)
+                .min(specs.len());
+            let chunk = specs.len().div_ceil(n_workers);
+            std::thread::scope(|s| {
+                let handles: Vec<_> = specs
+                    .chunks(chunk)
+                    .map(|part| {
+                        s.spawn(move || -> Result<Vec<MetalPipeline>> {
+                            part.iter()
+                                .map(|&(name, max_tg, imm_mask)| {
+                                    dev.create_pipeline_with_opts(
+                                        lib,
+                                        name,
+                                        true,
+                                        max_tg,
+                                        imm_mask,
+                                        &[],
+                                    )
+                                })
+                                .collect()
+                        })
+                    })
+                    .collect();
+                let mut out = Vec::with_capacity(specs.len());
+                for h in handles {
+                    let part = h
+                        .join()
+                        .map_err(|_| anyhow::anyhow!("Metal PSO worker thread panicked"))??;
+                    out.extend(part);
+                }
+                Ok(out)
+            })
         };
+
         let is_m4 = lib.is_metal4();
         let small_m_tg_single = if is_m4 { 256 } else { 64 };
         let small_m_tg_other = if is_m4 { 256 } else { 128 };
-        let opt_m4 = |name: &str, imm_mask: u32| -> Result<Option<MetalPipeline>> {
-            if is_m4 {
-                Ok(Some(dev.create_pipeline_with_opts(
-                    lib,
-                    name,
-                    true,
-                    128,
-                    imm_mask,
-                    &[],
-                )?))
-            } else {
-                Ok(None)
-            }
-        };
-
-        Ok(Self {
-            gemv_nvfp4: dev.create_pipeline_with_opts(
-                lib,
-                "laminar_gemv_nvfp4_bf16",
-                true,
-                128,
-                LINEAR_IMM_MASK,
-                &[],
-            )?,
-            gemv_nvfp4_add: dev.create_pipeline_with_opts(
-                lib,
-                "laminar_gemv_nvfp4_bf16_add",
-                true,
-                128,
-                LINEAR_IMM_MASK,
-                &[],
-            )?,
-            gemm_nvfp4: dev.create_pipeline_with_opts(
-                lib,
+        let names_4r: [String; 8] =
+            std::array::from_fn(|i| format!("laminar_nvfp4_gemm_4r_h4_bf16_t{}", i + 1));
+        let names_2r: [String; 8] =
+            std::array::from_fn(|i| format!("laminar_nvfp4_gate_up_swiglu_2r_h4_bf16_t{}", i + 1));
+        let mut specs: Vec<(&str, u32, u32)> = vec![
+            ("laminar_gemv_nvfp4_bf16", 128, LINEAR_IMM_MASK),
+            ("laminar_gemv_nvfp4_bf16_add", 128, LINEAR_IMM_MASK),
+            (
                 "laminar_gemm_nvfp4_bf16",
-                true,
                 small_m_tg_single,
                 LINEAR_IMM_MASK,
-                &[],
-            )?,
-            gemm_nvfp4_add: dev.create_pipeline_with_opts(
-                lib,
+            ),
+            (
                 "laminar_gemm_nvfp4_bf16_add",
-                true,
                 small_m_tg_single,
                 LINEAR_IMM_MASK,
-                &[],
-            )?,
-            gemm_nvfp4_prefill: dev.create_pipeline_with_opts(
-                lib,
-                "laminar_gemm_nvfp4_prefill_bf16",
-                true,
-                128,
-                LINEAR_IMM_MASK,
-                &[],
-            )?,
-            gemv_nvfp4_qkvg: dev.create_pipeline_with_opts(
-                lib,
-                "laminar_gemv_nvfp4_qkvg_bf16",
-                true,
-                128,
-                QKVG_IMM_MASK,
-                &[],
-            )?,
-            gemm_nvfp4_qkvg: dev.create_pipeline_with_opts(
-                lib,
+            ),
+            ("laminar_gemm_nvfp4_prefill_bf16", 128, LINEAR_IMM_MASK),
+            ("laminar_gemv_nvfp4_qkvg_bf16", 128, QKVG_IMM_MASK),
+            (
                 "laminar_gemm_nvfp4_qkvg_bf16",
-                true,
                 small_m_tg_other,
                 QKVG_IMM_MASK,
-                &[],
-            )?,
-            gemm_nvfp4_prefill_qkvg: dev.create_pipeline_with_opts(
-                lib,
-                "laminar_gemm_nvfp4_prefill_qkvg_bf16",
-                true,
-                128,
-                QKVG_IMM_MASK,
-                &[],
-            )?,
-            gemv_nvfp4_gate_up_swiglu: dev.create_pipeline_with_opts(
-                lib,
+            ),
+            ("laminar_gemm_nvfp4_prefill_qkvg_bf16", 128, QKVG_IMM_MASK),
+            (
                 "laminar_gemv_nvfp4_gate_up_swiglu_bf16",
-                true,
                 128,
                 GATE_UP_IMM_MASK,
-                &[],
-            )?,
-            gemm_nvfp4_gate_up_swiglu: dev.create_pipeline_with_opts(
-                lib,
+            ),
+            (
                 "laminar_gemm_nvfp4_gate_up_swiglu_bf16",
-                true,
                 small_m_tg_other,
                 GATE_UP_IMM_MASK,
-                &[],
-            )?,
-            gemm_nvfp4_prefill_gate_up_swiglu: dev.create_pipeline_with_opts(
-                lib,
+            ),
+            (
                 "laminar_gemm_nvfp4_prefill_gate_up_swiglu_bf16",
-                true,
                 256,
                 GATE_UP_IMM_MASK,
-                &[],
-            )?,
-            lm_head_nvfp4: dev.create_pipeline_with_opts(
-                lib,
+            ),
+            (
                 "laminar_lm_head_nvfp4_f32",
-                true,
                 small_m_tg_other,
                 LINEAR_IMM_MASK,
-                &[],
-            )?,
-            lm_head_nvfp4_m1: dev.create_pipeline_with_opts(
-                lib,
-                "laminar_lm_head_nvfp4_f32_m1",
-                true,
+            ),
+            ("laminar_lm_head_nvfp4_f32_m1", 128, LINEAR_IMM_MASK),
+        ];
+        for n in &names_4r {
+            specs.push((n.as_str(), 128, LINEAR_IMM_MASK));
+        }
+        for n in &names_2r {
+            specs.push((n.as_str(), 128, GATE_UP_IMM_MASK));
+        }
+        if is_m4 {
+            specs.push(("laminar_nvfp4_gemm_m4_64x32x64", 128, LINEAR_IMM_MASK));
+            specs.push(("laminar_nvfp4_gemm_m4_128x64x64", 128, LINEAR_IMM_MASK));
+            specs.push((
+                "laminar_nvfp4_gate_up_swiglu_m4_64x32x64",
                 128,
-                LINEAR_IMM_MASK,
-                &[],
-            )?,
-            gemm_4r_bf16: compile_arr("laminar_nvfp4_gemm_4r_h4_bf16_t", LINEAR_IMM_MASK)?,
-            gate_up_2r_bf16: compile_arr(
-                "laminar_nvfp4_gate_up_swiglu_2r_h4_bf16_t",
                 GATE_UP_IMM_MASK,
-            )?,
-            gemm_m4_64x32: opt_m4("laminar_nvfp4_gemm_m4_64x32x64", LINEAR_IMM_MASK)?,
-            gemm_m4_128x64: opt_m4("laminar_nvfp4_gemm_m4_128x64x64", LINEAR_IMM_MASK)?,
-            gate_up_m4_64x32: opt_m4("laminar_nvfp4_gate_up_swiglu_m4_64x32x64", GATE_UP_IMM_MASK)?,
-            gate_up_m4_128x64: opt_m4(
+            ));
+            specs.push((
                 "laminar_nvfp4_gate_up_swiglu_m4_128x64x64",
+                128,
                 GATE_UP_IMM_MASK,
-            )?,
+            ));
+        }
+        let mut iter = compile_specs(&specs)?.into_iter();
+        let mut next = || iter.next().expect("compiled pipeline slot");
+        Ok(Self {
+            gemv_nvfp4: next(),
+            gemv_nvfp4_add: next(),
+            gemm_nvfp4: next(),
+            gemm_nvfp4_add: next(),
+            gemm_nvfp4_prefill: next(),
+            gemv_nvfp4_qkvg: next(),
+            gemm_nvfp4_qkvg: next(),
+            gemm_nvfp4_prefill_qkvg: next(),
+            gemv_nvfp4_gate_up_swiglu: next(),
+            gemm_nvfp4_gate_up_swiglu: next(),
+            gemm_nvfp4_prefill_gate_up_swiglu: next(),
+            lm_head_nvfp4: next(),
+            lm_head_nvfp4_m1: next(),
+            gemm_4r_bf16: std::array::from_fn(|_| next()),
+            gate_up_2r_bf16: std::array::from_fn(|_| next()),
+            gemm_m4_64x32: is_m4.then(&mut next),
+            gemm_m4_128x64: is_m4.then(&mut next),
+            gate_up_m4_64x32: is_m4.then(&mut next),
+            gate_up_m4_128x64: is_m4.then(next),
         })
     }
 }

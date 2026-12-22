@@ -28,18 +28,25 @@ struct Args {
         visible_alias = "device",
         value_name = "BACKEND",
         default_value = "auto",
-        value_parser = ["auto", "cuda", "metal", "vulkan", "cpu"]
+        value_parser = ["auto", "cuda", "metal", "vulkan", "cpu"],
+        help_heading = "Execution and backend"
     )]
     backend: String,
     /// Comma-separated device ordinals for multi-GPU pipeline or tensor parallelism (e.g. `0,1`).
-    #[arg(long, value_name = "LIST", value_delimiter = ',')]
+    #[arg(
+        long,
+        value_name = "LIST",
+        value_delimiter = ',',
+        help_heading = "Multi-GPU and offloading"
+    )]
     devices: Vec<usize>,
     /// Multi-device parallelism strategy (`auto`, `pp`, or `tp`).
     #[arg(
         long,
         value_name = "MODE",
         default_value = "auto",
-        value_parser = ["auto", "pp", "tp"]
+        value_parser = ["auto", "pp", "tp"],
+        help_heading = "Multi-GPU and offloading"
     )]
     parallel: String,
     /// Comma-separated remote `siphon worker` TCP addresses (`host:port`) for pipeline parallelism.
@@ -47,7 +54,8 @@ struct Args {
         long,
         visible_alias = "stage0-peer",
         value_name = "ADDRS",
-        value_delimiter = ','
+        value_delimiter = ',',
+        help_heading = "Multi-GPU and offloading"
     )]
     pp_peers: Vec<String>,
     /// Inter-stage activation compression for pipeline parallelism (`none` or `fp8`).
@@ -55,7 +63,8 @@ struct Args {
         long,
         value_name = "FORMAT",
         default_value = "none",
-        value_parser = ["none", "fp8"]
+        value_parser = ["none", "fp8"],
+        help_heading = "Multi-GPU and offloading"
     )]
     pp_compress: String,
     /// Inter-stage transport protocol for remote `--pp-peers` (`auto`, `tcp`, or `rdma`).
@@ -64,226 +73,318 @@ struct Args {
         value_name = "TRANSPORT",
         default_value = "auto",
         env = "SIPHON_PP_TRANSPORT",
-        value_parser = ["auto", "tcp", "rdma"]
+        value_parser = ["auto", "tcp", "rdma"],
+        help_heading = "Multi-GPU and offloading"
     )]
     pp_transport: String,
     /// Optional comma-separated per-stage layer counts for pipeline parallelism, or `auto`
     /// to derive the optimal split via Laminar's cluster planner (e.g. `auto` or `20,32`).
-    #[arg(long, value_name = "AUTO|COUNTS")]
+    #[arg(
+        long,
+        value_name = "AUTO|COUNTS",
+        help_heading = "Multi-GPU and offloading"
+    )]
     layer_split: Option<String>,
     /// Opt-in Tier-2 host CPU RAM budget for hybrid GPU+CPU placement (`0` = off [default], `64G`, `64GiB`, or `auto`).
-    #[arg(long, value_name = "SIZE", default_value = "0")]
+    #[arg(
+        long,
+        value_name = "SIZE",
+        default_value = "0",
+        help_heading = "Multi-GPU and offloading"
+    )]
     cpu_ram: String,
     /// Optional heterogeneous remote peer hardware specs for auto-split cluster planning.
-    #[arg(long = "peer-specs", value_name = "SPEC")]
+    #[arg(
+        long = "peer-specs",
+        value_name = "SPEC",
+        help_heading = "Multi-GPU and offloading"
+    )]
     peer_specs: Vec<String>,
     /// Speculative decoding mode (`auto`, `none`, `dspark`, `dfly2`, `dflash2`, `lookup`, `dspark+lookup`, `dfly2+lookup`).
     #[arg(
         long,
         value_name = "MODE",
         default_value = "auto",
-        value_parser = ["auto", "none", "dspark", "dfly2", "dflash2", "lookup", "dspark+lookup", "dfly2+lookup"]
+        value_parser = ["auto", "none", "dspark", "dfly2", "dflash2", "lookup", "dspark+lookup", "dfly2+lookup"],
+        help_heading = "Speculative decoding"
     )]
     spec: String,
     /// External DFly-2 drafter directory (DeepSeek-V4.1 zero-KV-cache drafter).
-    #[arg(long, value_name = "DIR", value_hint = ValueHint::DirPath)]
+    #[arg(long, value_name = "DIR", value_hint = ValueHint::DirPath, help_heading = "Speculative decoding")]
     dfly2: Option<PathBuf>,
     /// Optional local stage 0 half-open layer range (`0..K`) when pairing with `--pp-peers`.
-    #[arg(long, value_name = "START..END")]
+    #[arg(
+        long,
+        value_name = "START..END",
+        help_heading = "Multi-GPU and offloading"
+    )]
     layers: Option<String>,
     /// Optional prebuilt Laminar kernel bundle directory (manifest.json + cubins) to load instead of auto-JIT.
-    #[arg(long, value_name = "DIR", value_hint = ValueHint::DirPath)]
+    #[arg(long, value_name = "DIR", value_hint = ValueHint::DirPath, help_heading = "Execution and backend")]
     kernels: Option<PathBuf>,
     /// Keep `embed.weight` host-mmapped (`0 B` GPU VRAM; default for DeepSeek-V4.1).
-    #[arg(long, overrides_with = "gpu_embed")]
+    #[arg(
+        long,
+        overrides_with = "gpu_embed",
+        help_heading = "Multi-GPU and offloading"
+    )]
     host_embed: bool,
     /// Upload `embed.weight` into GPU VRAM instead of host-mmap row lookup (DeepSeek-V4.1).
-    #[arg(long, overrides_with = "host_embed")]
+    #[arg(
+        long,
+        overrides_with = "host_embed",
+        help_heading = "Multi-GPU and offloading"
+    )]
     gpu_embed: bool,
     /// Total GPU VRAM budget in GiB for per-layer hybrid `T16` MoE expert LRU caches
     /// (DeepSeek-V4.1 CUDA; omitted = auto-detect, `0` = force full-VRAM).
-    #[arg(long, value_name = "GIB")]
+    #[arg(long, value_name = "GIB", help_heading = "Multi-GPU and offloading")]
     hybrid_vram_gb: Option<f64>,
     /// Explicit per-layer GPU expert cache slot cap for hybrid `T16` MoE mode
     /// (DeepSeek-V4.1 CUDA; overrides `--hybrid-vram-gb`).
-    #[arg(long, value_name = "SLOTS")]
+    #[arg(long, value_name = "SLOTS", help_heading = "Multi-GPU and offloading")]
     hybrid_slots: Option<usize>,
     /// Disable Rung-0 `+1`-lead asynchronous lookahead expert prefetch in hybrid `T16` MoE mode.
-    #[arg(long)]
+    #[arg(long, help_heading = "Multi-GPU and offloading")]
     no_hybrid_prefetch: bool,
     /// Persistent Unix domain control socket for DeepSeek-V4.1 (accepts `ping`, `mem`, `reload`, `bench`, `quit` while keeping weights resident).
-    #[arg(long, value_name = "PATH", value_hint = ValueHint::FilePath)]
+    #[arg(long, value_name = "PATH", value_hint = ValueHint::FilePath, help_heading = "Execution and backend")]
     control_sock: Option<PathBuf>,
     /// Comma-separated prompt token IDs.
-    #[arg(long, value_name = "IDS")]
+    #[arg(long, value_name = "IDS", help_heading = "Prompt and generation")]
     tokens: Option<String>,
     /// File containing prompt token IDs (JSON array or whitespace/comma-separated integers).
-    #[arg(long, value_name = "PATH", value_hint = ValueHint::FilePath)]
+    #[arg(long, value_name = "PATH", value_hint = ValueHint::FilePath, help_heading = "Prompt and generation")]
     tokens_file: Option<PathBuf>,
-    /// Text prompt to encode using the checkpoint's tokenizer (Mistral 5 Tekken v15 chat format on macOS Metal).
-    #[arg(long, value_name = "TEXT")]
+    /// Text prompt to encode using the checkpoint's tokenizer.
+    #[arg(long, value_name = "TEXT", help_heading = "Prompt and generation")]
     prompt: Option<String>,
-    /// Optional system prompt used with `--prompt` (Mistral 5 Tekken v15).
-    #[arg(long, value_name = "TEXT")]
+    /// Optional system prompt used with `--prompt`.
+    #[arg(long, value_name = "TEXT", help_heading = "Prompt and generation")]
     system: Option<String>,
     /// Reasoning effort level (`low`, `medium`, `high`, `xhigh`, `max`, or `none`).
     #[arg(long, value_name = "LEVEL", default_value = "high",
-          value_parser = ["low", "medium", "high", "xhigh", "max", "none"])]
+          value_parser = ["low", "medium", "high", "xhigh", "max", "none"],
+          help_heading = "Prompt and generation")]
     reasoning_effort: String,
     /// Batch evaluation JSONL file (`{"id": ..., "prompt": ..., "system": ..., "reasoning_effort": ...}`)
     /// evaluated in a single model load with state reset between prompts (macOS Metal).
-    #[arg(long, value_name = "PATH", value_hint = ValueHint::FilePath)]
+    #[arg(long, value_name = "PATH", value_hint = ValueHint::FilePath, help_heading = "Prompt and generation")]
     prompts_jsonl: Option<PathBuf>,
     /// Number of tokens to generate (or decode steps per stream in `--batch` mode).
-    #[arg(long, value_name = "COUNT", default_value_t = 32)]
+    #[arg(
+        long,
+        value_name = "COUNT",
+        default_value_t = 32,
+        help_heading = "Prompt and generation"
+    )]
     steps: usize,
     /// KV cache capacity in token positions per stream (defaults to max(4096, prompt_len)).
-    #[arg(long, value_name = "POSITIONS")]
+    #[arg(long, value_name = "POSITIONS", help_heading = "Execution and backend")]
     capacity: Option<usize>,
     /// KV cache format (bf16, fp8, nvfp4, fp8-host, or nvfp4-host).
     #[arg(long, value_name = "FORMAT", default_value = "bf16",
-          value_parser = ["bf16", "fp8", "nvfp4", "fp8-host", "nvfp4-host"])]
+          value_parser = ["bf16", "fp8", "nvfp4", "fp8-host", "nvfp4-host"],
+          help_heading = "Weights and precision")]
     kv: String,
     /// Mistral 5 routed MoE expert format (`mxfp4`, `nvfp4`, `absvq4d256`, `absvq256`, `absvq8d16`, `absvq4096`, `5090-maxq`, `5090-1m`, or `24g`).
     #[arg(long, value_name = "FORMAT", default_value = "mxfp4",
-          value_parser = ["mxfp4", "nvfp4", "absvq4d256", "absvq256", "absvq8d16", "absvq4096", "5090-maxq", "5090-1m", "24g"])]
+          value_parser = ["mxfp4", "nvfp4", "absvq4d256", "absvq256", "absvq8d16", "absvq4096", "5090-maxq", "5090-1m", "24g"],
+          help_heading = "Weights and precision")]
     experts: String,
     /// PLE n-gram table residency (auto, pinned, or mmap; auto uses zero-pinning SSD mmap below 48 GiB free RAM).
     #[arg(long, value_name = "MODE", default_value = "auto",
-          value_parser = ["auto", "pinned", "mmap"])]
+          value_parser = ["auto", "pinned", "mmap"],
+          help_heading = "Weights and precision")]
     ple: String,
     /// Offload this many tail decoder layers' routed MoE experts to pinned host RAM (0 = all GPU).
-    #[arg(long, value_name = "LAYERS", default_value_t = 0)]
+    #[arg(
+        long,
+        value_name = "LAYERS",
+        default_value_t = 0,
+        help_heading = "Multi-GPU and offloading"
+    )]
     offload_experts: usize,
     /// Execution strategy for offloaded routed MoE experts (`gpu-uva`, `cpu-simd`, `cpu-avx512` alias, or `hybrid` simultaneous dual-bus CPU-SIMD + GPU-UVA).
     #[arg(long, value_name = "MODE", default_value = "gpu-uva",
-          value_parser = ["gpu-uva", "cpu-simd", "cpu-avx512", "hybrid"])]
+          value_parser = ["gpu-uva", "cpu-simd", "cpu-avx512", "hybrid"],
+          help_heading = "Multi-GPU and offloading")]
     offload_experts_mode: String,
     /// Optional cap on how many offloaded layers use CPU-SIMD / dual-bus execution in `hybrid` mode
     /// (remaining offloaded tail layers use GPU UVA; omitted = all offloaded layers use dual-bus).
-    #[arg(long, value_name = "LAYERS")]
+    #[arg(long, value_name = "LAYERS", help_heading = "Multi-GPU and offloading")]
     offload_cpu_layers: Option<usize>,
     /// Number of top-K routed experts per hybrid layer dispatched to host CPU SIMD concurrently
     /// with `top_k - slots` experts on GPU UVA (omitted = auto-tuned split, e.g. 6 CPU + 2 GPU).
-    #[arg(long, value_name = "SLOTS")]
+    #[arg(long, value_name = "SLOTS", help_heading = "Multi-GPU and offloading")]
     offload_cpu_slots: Option<usize>,
     /// Shorthand for `--offload-experts-mode cpu-simd` (AVX-512 BF16 or AVX2+FMA).
-    #[arg(long)]
+    #[arg(long, help_heading = "Multi-GPU and offloading")]
     cpu_offload_experts: bool,
     /// Back QSA KV and compressed indexer caches with shared CUDA VMM GPU/host page pools.
-    #[arg(long)]
+    #[arg(long, help_heading = "Multi-GPU and offloading")]
     pooled: bool,
     /// GDN recurrent state format (fp16, bf16, fp8, or f32).
     #[arg(long, value_name = "FORMAT", default_value = "fp16",
-          value_parser = ["f32", "fp16", "bf16", "fp8"])]
+          value_parser = ["f32", "fp16", "bf16", "fp8"],
+          help_heading = "Weights and precision")]
     gdn_state: String,
     /// QSA compressed indexer key cache format (bf16 or fp8; fp8 cuts GPU indexer VRAM ~1.94x).
     #[arg(long, value_name = "FORMAT", default_value = "bf16",
-          value_parser = ["bf16", "fp8"])]
+          value_parser = ["bf16", "fp8"],
+          help_heading = "Weights and precision")]
     indexer: String,
     /// Dense weight format (bf16, fp8, int8, nvfp4, or nvfp4-all).
-    #[arg(long, value_name = "FORMAT", value_parser = ["bf16", "fp8", "int8", "nvfp4", "nvfp4-all"])]
+    #[arg(long, value_name = "FORMAT", value_parser = ["bf16", "fp8", "int8", "nvfp4", "nvfp4-all"], help_heading = "Weights and precision")]
     weights: Option<String>,
     /// Shorthand for `--weights fp8`.
-    #[arg(long)]
+    #[arg(long, help_heading = "Weights and precision")]
     fp8_dense: bool,
     /// Shorthand for `--weights nvfp4`.
-    #[arg(long)]
+    #[arg(long, help_heading = "Weights and precision")]
     nvfp4_dense: bool,
     /// Shorthand for `--weights nvfp4-all`.
-    #[arg(long)]
+    #[arg(long, help_heading = "Weights and precision")]
     nvfp4_dense_all: bool,
     /// Quantize dense projections to FP8 while keeping sensitive HC/QSA weights in BF16.
-    #[arg(long)]
+    #[arg(long, help_heading = "Weights and precision")]
     keep_sensitive_bf16: bool,
     /// LM head precision override (bf16, fp8, int8, or nvfp4).
-    #[arg(long, value_name = "FORMAT", value_parser = ["bf16", "fp8", "int8", "nvfp4"])]
+    #[arg(long, value_name = "FORMAT", value_parser = ["bf16", "fp8", "int8", "nvfp4"], help_heading = "Weights and precision")]
     lm_head: Option<String>,
     /// Enable bundled MTP speculative decoding.
-    #[arg(long, overrides_with = "no_mtp")]
+    #[arg(long, overrides_with = "no_mtp", help_heading = "Speculative decoding")]
     mtp: bool,
     /// Disable bundled MTP speculative decoding.
-    #[arg(long, overrides_with = "mtp")]
+    #[arg(long, overrides_with = "mtp", help_heading = "Speculative decoding")]
     no_mtp: bool,
     /// Maximum MTP draft steps per speculative round (implies `--mtp`).
-    #[arg(long, value_name = "STEPS")]
+    #[arg(long, value_name = "STEPS", help_heading = "Speculative decoding")]
     mtp_steps: Option<usize>,
     /// Use adaptive MTP speculative draft width + prompt lookup (default when `--mtp` is set).
-    #[arg(long, overrides_with = "mtp_fixed")]
+    #[arg(
+        long,
+        overrides_with = "mtp_fixed",
+        help_heading = "Speculative decoding"
+    )]
     mtp_adaptive: bool,
     /// Use fixed MTP speculative draft width without adaptive width control.
     #[arg(
         long,
         visible_alias = "no-mtp-adaptive",
-        overrides_with = "mtp_adaptive"
+        overrides_with = "mtp_adaptive",
+        help_heading = "Speculative decoding"
     )]
     mtp_fixed: bool,
-    /// External DFlash 2 drafter directory.
+    /// External DFlash 2 drafter directory (auto-discovered from sibling `*-assistant` when `--spec auto`).
     #[arg(
         long,
         visible_alias = "drafter",
         value_name = "DIR",
-        value_hint = ValueHint::DirPath
+        value_hint = ValueHint::DirPath,
+        help_heading = "Speculative decoding"
     )]
     dflash: Option<PathBuf>,
     /// Number of DFlash 2 draft tokens per round.
-    #[arg(long, value_name = "STEPS")]
+    #[arg(long, value_name = "STEPS", help_heading = "Speculative decoding")]
     dflash_steps: Option<usize>,
     /// Force causal attention for DFlash 2.
-    #[arg(long, overrides_with = "dflash_bidir")]
+    #[arg(
+        long,
+        overrides_with = "dflash_bidir",
+        help_heading = "Speculative decoding"
+    )]
     dflash_causal: bool,
     /// Force bidirectional attention for DFlash 2.
-    #[arg(long, overrides_with = "dflash_causal")]
+    #[arg(
+        long,
+        overrides_with = "dflash_causal",
+        help_heading = "Speculative decoding"
+    )]
     dflash_bidir: bool,
     /// Sampling temperature (0.0 = greedy).
     #[arg(
         long,
         visible_alias = "temperature",
         value_name = "FLOAT",
-        default_value_t = 0.0
+        default_value_t = 0.0,
+        help_heading = "Sampling and ablation"
     )]
     temp: f32,
     /// Nucleus sampling top-p.
-    #[arg(long, value_name = "FLOAT", default_value_t = 0.95)]
+    #[arg(
+        long,
+        value_name = "FLOAT",
+        default_value_t = 0.95,
+        help_heading = "Sampling and ablation"
+    )]
     top_p: f32,
     /// Minimum probability threshold relative to the top token (`min_p`, 0.0 disables).
-    #[arg(long, value_name = "FLOAT", default_value_t = 0.0)]
+    #[arg(
+        long,
+        value_name = "FLOAT",
+        default_value_t = 0.0,
+        help_heading = "Sampling and ablation"
+    )]
     min_p: f32,
     /// Top-k sampling cutoff.
-    #[arg(long, value_name = "COUNT", default_value_t = 20)]
+    #[arg(
+        long,
+        value_name = "COUNT",
+        default_value_t = 20,
+        help_heading = "Sampling and ablation"
+    )]
     top_k: u32,
     /// RNG seed for stochastic sampling.
-    #[arg(long, value_name = "SEED", default_value_t = 42)]
+    #[arg(
+        long,
+        value_name = "SEED",
+        default_value_t = 42,
+        help_heading = "Sampling and ablation"
+    )]
     seed: u64,
     /// Runtime output-space directional ablation file (`edit.safetensors`).
-    #[arg(long, value_name = "FILE", value_hint = ValueHint::FilePath)]
+    #[arg(long, value_name = "FILE", value_hint = ValueHint::FilePath, help_heading = "Sampling and ablation")]
     abliterate: Option<PathBuf>,
     /// Multiplier applied to `--abliterate` per-tensor strengths.
-    #[arg(long, value_name = "SCALE", default_value_t = 1.0)]
+    #[arg(
+        long,
+        value_name = "SCALE",
+        default_value_t = 1.0,
+        help_heading = "Sampling and ablation"
+    )]
     abliterate_scale: f32,
     /// Concurrent decode streams (`1` = single stream, `2..=256` = batched decode).
-    #[arg(long, value_name = "COUNT", default_value_t = 1)]
+    #[arg(
+        long,
+        value_name = "COUNT",
+        default_value_t = 1,
+        help_heading = "Execution and backend"
+    )]
     batch: usize,
     /// Verify 100% bit-exact parity between batched decode and single-stream decode.
-    #[arg(long)]
+    #[arg(long, help_heading = "Parity, perplexity and profiling")]
     check_batch_parity: bool,
     /// Verify 100% bit-exact greedy and coupled-sampling parity between speculative and plain decode.
-    #[arg(long)]
+    #[arg(long, help_heading = "Parity, perplexity and profiling")]
     check_parity: bool,
+    /// Print detailed latency, effective bandwidth (GB/s), and speculative efficiency breakdown.
+    #[arg(long, help_heading = "Parity, perplexity and profiling")]
+    profile: bool,
     /// Dump prefill F32 logits to this binary file.
-    #[arg(long, value_name = "PATH", value_hint = ValueHint::FilePath)]
+    #[arg(long, value_name = "PATH", value_hint = ValueHint::FilePath, help_heading = "Parity, perplexity and profiling")]
     dump_logits: Option<PathBuf>,
     /// Run teacher-forcing perplexity, entropy, and optional KL evaluation.
-    #[arg(long)]
+    #[arg(long, help_heading = "Parity, perplexity and profiling")]
     eval_ppl: bool,
     /// Stream exact F32 full-vocabulary log-probs to this file (implies `--eval-ppl`).
-    #[arg(long, value_name = "PATH", value_hint = ValueHint::FilePath)]
+    #[arg(long, value_name = "PATH", value_hint = ValueHint::FilePath, help_heading = "Parity, perplexity and profiling")]
     save_ref_logprobs: Option<PathBuf>,
     /// Compare against a saved F32 full-vocabulary log-probs reference file (implies `--eval-ppl`).
-    #[arg(long, value_name = "PATH", value_hint = ValueHint::FilePath)]
+    #[arg(long, value_name = "PATH", value_hint = ValueHint::FilePath, help_heading = "Parity, perplexity and profiling")]
     compare_ref_logprobs: Option<PathBuf>,
     /// Write JSON evaluation summary to this file.
-    #[arg(long, value_name = "PATH", value_hint = ValueHint::FilePath)]
+    #[arg(long, value_name = "PATH", value_hint = ValueHint::FilePath, help_heading = "Parity, perplexity and profiling")]
     json_out: Option<PathBuf>,
 }
 
@@ -417,7 +518,22 @@ fn run_vulkan(_args: &Args) -> anyhow::Result<()> {
 /// Returns an error if arguments are invalid, CUDA is unavailable, or execution fails.
 pub fn run(mut matches: ArgMatches) -> anyhow::Result<()> {
     let kv_explicit = matches.value_source("kv") == Some(clap::parser::ValueSource::CommandLine);
-    let args = Args::from_arg_matches_mut(&mut matches)?;
+    let mut args = Args::from_arg_matches_mut(&mut matches)?;
+    let is_eval_ppl =
+        args.eval_ppl || args.save_ref_logprobs.is_some() || args.compare_ref_logprobs.is_some();
+    if args.dflash.is_none()
+        && args.batch == 1
+        && !args.check_batch_parity
+        && !is_eval_ppl
+        && matches!(args.spec.as_str(), "auto" | "dflash2")
+        && let Some(dir) = crate::discover_sibling_dflash_dir(&args.model_dir)
+    {
+        eprintln!(
+            "[siphon] auto-detected sibling DFlash-2 drafter: {} (pass --spec none to disable)",
+            dir.display()
+        );
+        args.dflash = Some(dir);
+    }
     siphon_runtime::jit::set_kernel_bundle_dir(args.kernels.clone());
     if crate::is_dsv41_checkpoint_dir(&args.model_dir) {
         let backend = resolve_bench_backend(&args.backend)?;

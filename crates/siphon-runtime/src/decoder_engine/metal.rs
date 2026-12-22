@@ -44,7 +44,10 @@ use crate::{
             dispatch_nvfp4_linear_ex, dispatch_nvfp4_lm_head, dispatch_nvfp4_qkvg,
             dispatch_rmsnorm, metal_dispatch, write_u32s,
         },
-        device::{MetalBuffer, MetalCmdEncoder, MetalDevice, MetalLibrary, MetalPipeline},
+        device::{
+            MetalBuffer, MetalCmdEncoder, MetalDevice, MetalLibrary, MetalPipeline,
+            MetalShardAllocator,
+        },
     },
     weight_loader::{HostEmbedTable, load_nvfp4_linear},
 };
@@ -70,40 +73,11 @@ pub(super) enum MetalEmbedTable {
     Host(HostEmbedTable),
 }
 
-const SIPHON_ROUTER_GEMM_BF16_F32_MSL: &str = r"
-struct SiphonRouterGemmParams {
-    uint m;
-    uint n;
-    uint k;
-};
-kernel void siphon_router_gemm_bf16_f32(
-    device const bfloat* x [[buffer(0)]],
-    device const bfloat* w [[buffer(1)]],
-    device float* y [[buffer(2)]],
-    constant SiphonRouterGemmParams& p [[buffer(3)]],
-    uint2 gid [[threadgroup_position_in_grid]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]]
-) {
-    uint row = gid.y;
-    uint col = gid.x * 4u + sg;
-    if (row >= p.m || col >= p.n) return;
-    device const bfloat* xr = x + ulong(row) * ulong(p.k);
-    device const bfloat* wr = w + ulong(col) * ulong(p.k);
-    float acc = 0.0f;
-    for (uint i = lane; i < p.k; i += 32u) {
-        acc = fma(float(xr[i]), float(wr[i]), acc);
-    }
-    acc = simd_sum(acc);
-    if (lane == 0u) {
-        y[ulong(row) * ulong(p.n) + ulong(col)] = acc;
-    }
-}
-";
-
 struct GenericMetalPipelines {
     lib: MetalLibrary,
     is_metal4: bool,
+    archive_hit: bool,
+    compile_secs: f64,
     rmsnorm_bf16: MetalPipeline,
     post_norm_add_rmsnorm: MetalPipeline,
     embed_nvfp4: Option<MetalPipeline>,
@@ -138,67 +112,267 @@ struct GenericMetalPipelines {
 }
 
 impl GenericMetalPipelines {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Compiles all selected canonical Metal pipelines with PSO hints in parallel."
+    )]
     fn compile(dev: &MetalDevice, bundle_spec: &CanonicalBundleSpec) -> Result<Self> {
-        let mut src = emit_canonical_decoder_metal_source(bundle_spec)
+        let t_compile = Instant::now();
+        let src = emit_canonical_decoder_metal_source(bundle_spec)
             .context("emitting canonical decoder MSL source from laminar-core")?;
-        let has_moe = bundle_spec.moe != siphon_kernels::CanonicalMoeKind::None;
-        if has_moe {
-            src.push_str(SIPHON_ROUTER_GEMM_BF16_F32_MSL);
-        }
         let lib = dev.compile_source(&src)?;
         let is_metal4 = lib.is_metal4();
+        let archive_hit = lib.archive_loaded();
         let selected: BTreeSet<&str> = bundle_spec.selected_kernel_names().into_iter().collect();
-        let opt = |name: &str| -> Result<Option<MetalPipeline>> {
-            if selected.contains(name) {
-                Ok(Some(dev.create_pipeline(&lib, name)?))
-            } else {
-                Ok(None)
-            }
-        };
         let has_nvfp4 = bundle_spec
             .weight_precisions
             .contains(&CanonicalWeightPrecision::Nvfp4W4A16);
-        let dflash = bundle_spec
-            .include_dflash
-            .then(|| DflashMetalPipelines::compile(dev, &lib))
-            .transpose()?;
+
+        // Compile required + selected non-NVFP4 pipelines with immutable read-only buffer masks
+        // (max_tg = 0 inherits the exact MSL `[[max_total_threads_per_threadgroup(N)]]` emitted by
+        // Laminar BlockIr; parallelized across threads on cold binary-archive miss).
+        let base_specs: [(&str, u32, u32, bool); 27] = [
+            // Always compiled:
+            (
+                "laminar_rmsnorm_bf16",
+                0,
+                (1 << 0) | (1 << 1) | (1 << 3),
+                true,
+            ),
+            (
+                "laminar_post_norm_add_rmsnorm_bf16",
+                0,
+                (1 << 1) | (1 << 2) | (1 << 3) | (1 << 5),
+                true,
+            ),
+            (
+                "laminar_swiglu_bf16",
+                0,
+                (1 << 0) | (1 << 1) | (1 << 3),
+                true,
+            ),
+            ("laminar_relu2_bf16", 0, (1 << 0) | (1 << 2), true),
+            ("laminar_add_inplace_bf16", 0, (1 << 1) | (1 << 2), true),
+            ("laminar_argmax_f32", 0, (1 << 0) | (1 << 2), true),
+            // Optional canonical kernels:
+            (
+                "laminar_embed_nvfp4_bf16",
+                0,
+                (1 << 0) | (1 << 1) | (1 << 2) | (1 << 4),
+                false,
+            ),
+            (
+                "laminar_gemm_bf16",
+                128,
+                (1 << 0) | (1 << 1) | (1 << 3),
+                false,
+            ),
+            (
+                "laminar_qk_norm_rope_kv_append_bf16",
+                0,
+                (1 << 2) | (1 << 5),
+                false,
+            ),
+            (
+                "laminar_qk_norm_kv_append_nvfp4",
+                0,
+                (1 << 2) | (1 << 7),
+                false,
+            ),
+            (
+                "laminar_dflash_qk_norm_rope_kv_append",
+                0,
+                (1 << 2) | (1 << 3) | (1 << 4) | (1 << 7),
+                false,
+            ),
+            (
+                "laminar_gqa_attn_bf16",
+                0,
+                (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 5),
+                false,
+            ),
+            (
+                "laminar_gqa_attn_bf16_splitk",
+                0,
+                (1 << 0) | (1 << 1) | (1 << 2) | (1 << 5),
+                false,
+            ),
+            ("laminar_gqa_attn_nvfp4_splitk", 0, 0x1F | (1 << 7), false),
+            (
+                "laminar_gqa_attn_splitk_reduce",
+                0,
+                (1 << 0) | (1 << 1) | (1 << 2) | (1 << 4),
+                false,
+            ),
+            (
+                "laminar_qk_norm_rope_kv_append_bf16_batched",
+                0,
+                (1 << 2) | (1 << 5) | (1 << 6) | (1 << 7),
+                false,
+            ),
+            (
+                "laminar_qk_norm_kv_append_nvfp4_batched",
+                0,
+                (1 << 2) | (1 << 7) | (1 << 8) | (1 << 9),
+                false,
+            ),
+            (
+                "laminar_gqa_attn_bf16_batched",
+                0,
+                0x0F | (1 << 5) | (1 << 6) | (1 << 7),
+                false,
+            ),
+            (
+                "laminar_gqa_attn_bf16_batched_splitk",
+                0,
+                0x07 | (1 << 5) | (1 << 6) | (1 << 7),
+                false,
+            ),
+            (
+                "laminar_gqa_attn_nvfp4_splitk_batched",
+                0,
+                0x1F | (1 << 7) | (1 << 8) | (1 << 9),
+                false,
+            ),
+            (
+                "laminar_moe_router_gemm_bf16_f32",
+                0,
+                (1 << 0) | (1 << 1) | (1 << 3),
+                false,
+            ),
+            (
+                "laminar_moe_router_sigmoid_bias_topk",
+                0,
+                (1 << 0) | (1 << 1) | (1 << 4),
+                false,
+            ),
+            ("laminar_moe_bf16_w1_relu2", 0, 0, false),
+            ("laminar_moe_nvfp4_w1_relu2", 0, 0, false),
+            ("laminar_moe_bf16_down_combine", 0, 0, false),
+            ("laminar_moe_nvfp4_w2_combine", 0, 0, false),
+            ("laminar_mamba2_conv1d_silu", 0, 0, false),
+        ];
+        let tail_specs: [(&str, u32, u32, bool); 2] = [
+            ("laminar_mamba2_ssd_scan", 0, 0, false),
+            ("laminar_mamba_rmsnorm_gated_bf16", 0, 0, false),
+        ];
+        let active: Vec<(usize, &str, u32, u32)> = base_specs
+            .iter()
+            .chain(tail_specs.iter())
+            .enumerate()
+            .filter_map(|(idx, &(name, max_tg, imm, required))| {
+                (required || selected.contains(name)).then_some((idx, name, max_tg, imm))
+            })
+            .collect();
+
+        let (compiled_base, nvfp4, dflash) = std::thread::scope(|s| -> Result<_> {
+            let h_nvfp4 = has_nvfp4.then(|| s.spawn(|| Nvfp4LinearPipelines::compile(dev, &lib)));
+            let h_dflash = bundle_spec
+                .include_dflash
+                .then(|| s.spawn(|| DflashMetalPipelines::compile(dev, &lib)));
+            let base_res: Vec<(usize, MetalPipeline)> = if archive_hit || active.len() <= 2 {
+                active
+                    .iter()
+                    .map(|&(idx, name, max_tg, imm)| {
+                        Ok((
+                            idx,
+                            dev.create_pipeline_with_opts(&lib, name, true, max_tg, imm, &[])?,
+                        ))
+                    })
+                    .collect::<Result<Vec<_>>>()?
+            } else {
+                let n_workers = std::thread::available_parallelism()
+                    .map_or(4, std::num::NonZeroUsize::get)
+                    .clamp(1, 8)
+                    .min(active.len());
+                let chunk = active.len().div_ceil(n_workers);
+                let workers: Vec<_> = active
+                    .chunks(chunk)
+                    .map(|part| {
+                        s.spawn(|| -> Result<Vec<(usize, MetalPipeline)>> {
+                            part.iter()
+                                .map(|&(idx, name, max_tg, imm)| {
+                                    Ok((
+                                        idx,
+                                        dev.create_pipeline_with_opts(
+                                            &lib,
+                                            name,
+                                            true,
+                                            max_tg,
+                                            imm,
+                                            &[],
+                                        )?,
+                                    ))
+                                })
+                                .collect()
+                        })
+                    })
+                    .collect();
+                let mut out = Vec::with_capacity(active.len());
+                for w in workers {
+                    out.extend(
+                        w.join()
+                            .map_err(|_| anyhow::anyhow!("Metal PSO worker thread panicked"))??,
+                    );
+                }
+                out
+            };
+            let nvfp4 = h_nvfp4
+                .map(|h| {
+                    h.join()
+                        .map_err(|_| anyhow::anyhow!("NVFP4 Metal PSO thread panicked"))?
+                })
+                .transpose()?;
+            let dflash = h_dflash
+                .map(|h| {
+                    h.join()
+                        .map_err(|_| anyhow::anyhow!("DFlash Metal PSO thread panicked"))?
+                })
+                .transpose()?;
+            Ok((base_res, nvfp4, dflash))
+        })?;
+
+        let mut slots: [Option<MetalPipeline>; 29] = std::array::from_fn(|_| None);
+        for (idx, pipe) in compiled_base {
+            slots[idx] = Some(pipe);
+        }
+        let mut iter = slots.into_iter();
+        let mut next = || iter.next().flatten();
+        let compile_secs = t_compile.elapsed().as_secs_f64();
         let pipes = Self {
             is_metal4,
-            rmsnorm_bf16: dev.create_pipeline(&lib, "laminar_rmsnorm_bf16")?,
-            post_norm_add_rmsnorm: dev
-                .create_pipeline(&lib, "laminar_post_norm_add_rmsnorm_bf16")?,
-            embed_nvfp4: opt("laminar_embed_nvfp4_bf16")?,
-            nvfp4: has_nvfp4
-                .then(|| Nvfp4LinearPipelines::compile(dev, &lib))
-                .transpose()?,
-            gemm_bf16: opt("laminar_gemm_bf16")?,
-            qk_norm_rope_kv_bf16: opt("laminar_qk_norm_rope_kv_append_bf16")?,
-            qk_norm_kv_nvfp4: opt("laminar_qk_norm_kv_append_nvfp4")?,
-            dflash_qk_norm_rope_kv: opt("laminar_dflash_qk_norm_rope_kv_append")?,
-            gqa_attn_bf16: opt("laminar_gqa_attn_bf16")?,
-            gqa_attn_bf16_splitk: opt("laminar_gqa_attn_bf16_splitk")?,
-            gqa_attn_nvfp4_splitk: opt("laminar_gqa_attn_nvfp4_splitk")?,
-            gqa_attn_splitk_reduce: opt("laminar_gqa_attn_splitk_reduce")?,
-            qk_norm_rope_kv_bf16_batched: opt("laminar_qk_norm_rope_kv_append_bf16_batched")?,
-            qk_norm_kv_nvfp4_batched: opt("laminar_qk_norm_kv_append_nvfp4_batched")?,
-            gqa_attn_bf16_batched: opt("laminar_gqa_attn_bf16_batched")?,
-            gqa_attn_bf16_batched_splitk: opt("laminar_gqa_attn_bf16_batched_splitk")?,
-            gqa_attn_nvfp4_splitk_batched: opt("laminar_gqa_attn_nvfp4_splitk_batched")?,
-            swiglu_bf16: dev.create_pipeline(&lib, "laminar_swiglu_bf16")?,
-            relu2_bf16: dev.create_pipeline(&lib, "laminar_relu2_bf16")?,
-            add_inplace_bf16: dev.create_pipeline(&lib, "laminar_add_inplace_bf16")?,
-            argmax_f32: dev.create_pipeline(&lib, "laminar_argmax_f32")?,
-            router_gemm_bf16_f32: has_moe
-                .then(|| dev.create_pipeline(&lib, "siphon_router_gemm_bf16_f32"))
-                .transpose()?,
-            moe_router_sigmoid_bias: opt("laminar_moe_router_sigmoid_bias_topk")?,
-            moe_bf16_w1_relu2: opt("laminar_moe_bf16_w1_relu2")?,
-            moe_nvfp4_w1_relu2: opt("laminar_moe_nvfp4_w1_relu2")?,
-            moe_bf16_down_combine: opt("laminar_moe_bf16_down_combine")?,
-            moe_nvfp4_w2_combine: opt("laminar_moe_nvfp4_w2_combine")?,
-            mamba2_conv1d_silu: opt("laminar_mamba2_conv1d_silu")?,
-            mamba2_ssd_scan: opt("laminar_mamba2_ssd_scan")?,
-            mamba_rmsnorm_gated: opt("laminar_mamba_rmsnorm_gated_bf16")?,
+            archive_hit,
+            compile_secs,
+            rmsnorm_bf16: next().expect("rmsnorm_bf16"),
+            post_norm_add_rmsnorm: next().expect("post_norm_add_rmsnorm"),
+            swiglu_bf16: next().expect("swiglu_bf16"),
+            relu2_bf16: next().expect("relu2_bf16"),
+            add_inplace_bf16: next().expect("add_inplace_bf16"),
+            argmax_f32: next().expect("argmax_f32"),
+            embed_nvfp4: next(),
+            nvfp4,
+            gemm_bf16: next(),
+            qk_norm_rope_kv_bf16: next(),
+            qk_norm_kv_nvfp4: next(),
+            dflash_qk_norm_rope_kv: next(),
+            gqa_attn_bf16: next(),
+            gqa_attn_bf16_splitk: next(),
+            gqa_attn_nvfp4_splitk: next(),
+            gqa_attn_splitk_reduce: next(),
+            qk_norm_rope_kv_bf16_batched: next(),
+            qk_norm_kv_nvfp4_batched: next(),
+            gqa_attn_bf16_batched: next(),
+            gqa_attn_bf16_batched_splitk: next(),
+            gqa_attn_nvfp4_splitk_batched: next(),
+            router_gemm_bf16_f32: next(),
+            moe_router_sigmoid_bias: next(),
+            moe_bf16_w1_relu2: next(),
+            moe_nvfp4_w1_relu2: next(),
+            moe_bf16_down_combine: next(),
+            moe_nvfp4_w2_combine: next(),
+            mamba2_conv1d_silu: next(),
+            mamba2_ssd_scan: next(),
+            mamba_rmsnorm_gated: next(),
             dflash,
             lib,
         };
@@ -307,13 +481,15 @@ impl MetalDecoderBackend {
 
         let dev = MetalDevice::system_default()?;
         let (index, scheme) = open_decoder_checkpoint(model_dir, &spec)?;
+        let t_weights = Instant::now();
+        let shard_alloc = MetalShardAllocator::new(&dev, &index);
         let h = spec.hidden;
         let embed_name = scheme.embed_name();
         let embed_tokens = if stage.has_embed {
             if can_use_gpu_nvfp4_embed(&index, &spec, &embed_name) {
                 Some(MetalEmbedTable::GpuNvfp4(load_nvfp4_linear(
                     &index,
-                    &dev,
+                    &shard_alloc,
                     &embed_name,
                     spec.vocab,
                     h,
@@ -335,7 +511,9 @@ impl MetalDecoderBackend {
             layers,
             final_norm,
             lm_head,
-        } = load_decoder_core_weights(&index, &dev, &spec, &scheme, stage)?;
+        } = load_decoder_core_weights(&index, &shard_alloc, &spec, &scheme, stage)?;
+        let weight_load_secs = t_weights.elapsed().as_secs_f64();
+        let nocopy_gib = shard_alloc.nocopy_bytes() as f64 / (1024.0 * 1024.0 * 1024.0);
 
         let (layers_nvfp4, has_bf16) = detect_loaded_weight_precisions(&layers, lm_head.as_ref());
         let include_nvfp4_embed = matches!(embed_tokens, Some(MetalEmbedTable::GpuNvfp4(_)));
@@ -411,7 +589,7 @@ impl MetalDecoderBackend {
             None => "no embed (stage>0)".to_owned(),
         };
         eprintln!(
-            "[generic-metal] loaded {} (layers {}..{}/{}, {} canonical laminar_* shaders, kv={:?}, {:.2} GiB weights, {:.2} GiB KV, {}) in {:.2}s",
+            "[generic-metal] loaded {} (layers {}..{}/{}, {} canonical laminar_* shaders, kv={:?}, {:.2} GiB weights [{:.2} GiB zero-copy mmap], {:.2} GiB KV, {}) in {:.2}s (weights: {:.2}s | metal PSOs: {:.2}s [{}])",
             spec.arch_name,
             stage.start_layer,
             stage.end_layer,
@@ -419,9 +597,17 @@ impl MetalDecoderBackend {
             kernel_count,
             effective_kv_mode,
             total_weight_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            nocopy_gib,
             kv_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
             embed_desc,
             t0.elapsed().as_secs_f64(),
+            weight_load_secs,
+            pipes.compile_secs,
+            if pipes.archive_hit {
+                "archive hit"
+            } else {
+                "cold compile"
+            },
         );
 
         Ok(Self {
@@ -1165,6 +1351,15 @@ impl MetalDecoderBackend {
                 &mut self.batch_slot_offsets,
                 &slot_offs[..global_bases.len()],
             );
+        }
+
+        if self.dflash.is_some() {
+            let mut df = self.dflash.take().expect("dflash present");
+            let flush_res = self
+                .dflash_ctx()
+                .and_then(|ctx| df.flush_pending_context(&ctx, &self.normed));
+            self.dflash = Some(df);
+            flush_res?;
         }
 
         let mut active_cmd: Option<MetalCmdEncoder> = None;
@@ -2056,15 +2251,14 @@ impl MetalDecoderBackend {
                             };
                             match &mw.router_w {
                                 LinearWeight::Bf16 { w, .. } => {
-                                    let rg =
-                                        self.pipes.router_gemm_bf16_f32.as_ref().context(
-                                            "siphon_router_gemm_bf16_f32 pipeline compiled",
-                                        )?;
+                                    let rg = self.pipes.router_gemm_bf16_f32.as_ref().context(
+                                        "laminar_moe_router_gemm_bf16_f32 pipeline compiled",
+                                    )?;
                                     metal_dispatch(
                                         cmd,
                                         rg,
-                                        [(ne as u32).div_ceil(4), n_toks as u32, 1],
-                                        [128, 1, 1],
+                                        [ne as u32, n_toks as u32, 1],
+                                        [32, 1, 1],
                                         &[(&self.normed, 0), (w, 0), (&self.moe_router_logits, 0)],
                                         &GemmBf16Params {
                                             m: n_toks as u32,
@@ -2614,7 +2808,7 @@ impl DecoderBackend for MetalDecoderBackend {
             .context("draft_dflash_block called without an attached DFlash-2 drafter")?;
         let res = self
             .dflash_ctx()
-            .and_then(|ctx| df.draft_block(&ctx, anchor_tok, temperature, rng));
+            .and_then(|ctx| df.draft_block(&ctx, &self.normed, anchor_tok, temperature, rng));
         self.dflash = Some(df);
         res
     }
@@ -2741,10 +2935,14 @@ impl DecoderBackend for MetalDecoderBackend {
                 Ok::<(), anyhow::Error>(())
             },
         )?;
-        if slot == 0
-            && let Some(df) = self.dflash.as_ref()
-        {
+        if slot == 0 && self.dflash.is_some() {
+            let mut df = self.dflash.take().expect("dflash present");
+            let flush_res = self
+                .dflash_ctx()
+                .and_then(|ctx| df.flush_pending_context(&ctx, &self.normed));
             df.copy_snapshot_to_host(snap);
+            self.dflash = Some(df);
+            flush_res?;
         }
         Ok(())
     }

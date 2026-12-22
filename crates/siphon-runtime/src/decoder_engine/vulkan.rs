@@ -63,29 +63,6 @@ const fn bucketed_vulkan_attn_splits(pos0: usize) -> u32 {
     }
 }
 
-const SIPHON_ROUTER_GEMM_BF16_F32_GLSL: &str = r"#version 460
-#extension GL_EXT_shader_16bit_storage : require
-#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
-layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
-layout(std430, set = 0, binding = 0) readonly buffer BufX { uint16_t x[]; };
-layout(std430, set = 0, binding = 1) readonly buffer BufW { uint16_t w[]; };
-layout(std430, set = 0, binding = 2) writeonly buffer BufY { float y[]; };
-layout(push_constant) uniform PC { uint m; uint n; uint k; } pc;
-float bf16_to_f32(uint16_t b) { return uintBitsToFloat(uint(b) << 16u); }
-void main() {
-    uint col = gl_GlobalInvocationID.x;
-    uint row = gl_WorkGroupID.y;
-    if (row >= pc.m || col >= pc.n) return;
-    uint xb = row * pc.k;
-    uint wb = col * pc.k;
-    float acc = 0.0;
-    for (uint i = 0u; i < pc.k; ++i) {
-        acc = fma(bf16_to_f32(x[xb + i]), bf16_to_f32(w[wb + i]), acc);
-    }
-    y[row * pc.n + col] = acc;
-}
-";
-
 /// Returns `true` when `byte_offset` satisfies Vulkan's `minStorageBufferOffsetAlignment` limit.
 #[inline]
 const fn is_storage_offset_aligned(byte_offset: usize, min_align: u64) -> bool {
@@ -697,10 +674,13 @@ impl GenericVulkanPipelines {
             None
         };
         let router_gemm_bf16_f32 = if has_moe {
-            Some(
-                rt.compile_glsl_pipeline(SIPHON_ROUTER_GEMM_BF16_F32_GLSL, 3, 12)
-                    .context("compiling siphon_router_gemm_bf16_f32 Vulkan pipeline")?,
-            )
+            Some(compile_named(
+                rt,
+                &shaders,
+                "laminar_moe_router_gemm_bf16_f32",
+                3,
+                12,
+            )?)
         } else {
             None
         };
@@ -2039,10 +2019,9 @@ impl VulkanDecoderBackend {
                     };
                     match &mw.router_w {
                         LinearWeight::Bf16 { w, .. } => {
-                            let rg =
-                                self.pipes.router_gemm_bf16_f32.as_ref().context(
-                                    "siphon_router_gemm_bf16_f32 Vulkan pipeline compiled",
-                                )?;
+                            let rg = self.pipes.router_gemm_bf16_f32.as_ref().context(
+                                "laminar_moe_router_gemm_bf16_f32 Vulkan pipeline compiled",
+                            )?;
                             let pc = GemmBf16Pc {
                                 m: n_toks as u32,
                                 n: ne as u32,
@@ -2053,7 +2032,7 @@ impl VulkanDecoderBackend {
                                 rg,
                                 &[&self.normed, w, &self.moe_router_logits],
                                 &pc,
-                                [(ne as u32).div_ceil(128), n_toks as u32, 1],
+                                [ne as u32, n_toks as u32, 1],
                                 true,
                             )?;
                         }

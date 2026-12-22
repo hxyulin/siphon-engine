@@ -11,9 +11,39 @@ mod kernels;
 mod pack;
 pub(crate) use pack::is_dsv41_checkpoint_dir;
 mod plan;
+mod run;
 pub mod sdk;
 mod serve;
 mod worker;
+
+/// Auto-discovers a sibling or bundled `DFlash-2` speculative drafter directory for `model_dir`
+/// (checks `<name>-assistant`, `<name>-dflash`, `<name>-dflash2`, and `<model_dir>/drafter`).
+///
+/// Only returns a candidate whose `config.json` explicitly declares DFlash-2 metadata
+/// (`"dflash"`, `"candidate_selector"`, or `"block_size"`), preventing false positives.
+#[must_use]
+pub(crate) fn discover_sibling_dflash_dir(model_dir: &Path) -> Option<PathBuf> {
+    let trimmed = model_dir.components().as_path();
+    let mut candidates = Vec::with_capacity(4);
+    if let (Some(parent), Some(stem)) = (trimmed.parent(), trimmed.file_name()) {
+        let stem = stem.to_string_lossy();
+        for suffix in ["-assistant", "-dflash", "-dflash2"] {
+            candidates.push(parent.join(format!("{stem}{suffix}")));
+        }
+    }
+    candidates.push(trimmed.join("drafter"));
+    for dir in candidates {
+        let cfg_path = dir.join("config.json");
+        if let Ok(raw) = std::fs::read_to_string(&cfg_path)
+            && (raw.contains("\"dflash")
+                || raw.contains("\"candidate_selector\"")
+                || raw.contains("\"block_size\""))
+        {
+            return Some(dir);
+        }
+    }
+    None
+}
 
 use std::{
     collections::BTreeMap,
@@ -120,6 +150,7 @@ fn command() -> Command {
                         .help("Emit the optimized siphon-graph IR as JSON (with --graph)"),
                 ),
             plan::command(),
+            run::command(),
             serve::command(),
             bench::command(),
             worker::command(),
@@ -175,6 +206,7 @@ pub fn run_cli() -> ExitCode {
             }
         }
         "plan" => plan::run(matches),
+        "run" => run::run(matches),
         "bench" => bench::run(matches),
         "worker" => worker::run(matches),
         "kernels" => kernels::run(matches),
@@ -575,5 +607,30 @@ mod tests {
             Some("block-adam")
         );
         assert_eq!(plm.get_one::<usize>("ldlq_cal_tokens"), Some(&2048));
+    }
+
+    #[test]
+    fn sibling_dflash_drafter_auto_discovery_validates_config() {
+        let tmp =
+            std::env::temp_dir().join(format!("siphon_dflash_discover_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let model = tmp.join("Muse-Test-30B");
+        let assistant = tmp.join("Muse-Test-30B-assistant");
+        std::fs::create_dir_all(&model).expect("mkdir model");
+        std::fs::create_dir_all(&assistant).expect("mkdir assistant");
+
+        // Unrelated sibling without DFlash config must not match.
+        std::fs::write(assistant.join("config.json"), r#"{"model_type":"llama"}"#).expect("write");
+        assert!(discover_sibling_dflash_dir(&model).is_none());
+
+        // Valid DFlash-2 sibling config matches.
+        std::fs::write(
+            assistant.join("config.json"),
+            r#"{"model_type":"dflash","block_size":16}"#,
+        )
+        .expect("write");
+        assert_eq!(discover_sibling_dflash_dir(&model), Some(assistant));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
