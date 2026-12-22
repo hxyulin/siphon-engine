@@ -2214,9 +2214,6 @@ pub(super) fn run_dsv41_bench(
             st.avg_accept_len(),
             st.format_timing(),
         );
-        if let Some(lru) = engine.expert_lru_stats() {
-            println!("{}", lru.summary_line());
-        }
         if let Some(hs) = session.hybrid_moe_stats() {
             println!("{}", hs.format_summary());
         }
