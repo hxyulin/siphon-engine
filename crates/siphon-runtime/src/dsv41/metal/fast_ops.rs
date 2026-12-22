@@ -22,6 +22,10 @@ use crate::metal::device::{
 const FAST_OPS_MSL: &str = r"
 #include <metal_stdlib>
 #include <metal_simdgroup>
+#if __METAL_VERSION__ >= 400
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+#endif
 using namespace metal;
 
 static inline float fast_sigmoid_f32(float x) {
@@ -1305,6 +1309,311 @@ kernel void dsv41_sparse_kv_attn_1q_lut_nvfp4_hd512(
         *(device bfloat4*)(out + q_off + 12ul) = bfloat4(r3 * inv_denom);
     }
 }
+
+#if __METAL_VERSION__ >= 400
+// Metal 4 Neural Accelerator 32Q MQA Shared-KV NVFP4 FlashAttention (hd == 512, T >= 16).
+// Dequants each BKV=16 KV block ONCE into 16 KiB `s_kv` and shares it across 32 Q heads
+// for BOTH Q@K^T and P@V via 8-SG (256-thread) MPP matmul2d (16x fewer KV reads than 2Q!).
+kernel void dsv41_sparse_kv_attn_32q_m4_nvfp4_hd512(
+    device const bfloat* q [[buffer(0)]],
+    device const uchar* swa_q [[buffer(1)]],
+    device const uchar* swa_s [[buffer(2)]],
+    device const uchar* new_q [[buffer(3)]],
+    device const uchar* new_s [[buffer(4)]],
+    device const uchar* comp_q [[buffer(5)]],
+    device const uchar* comp_s [[buffer(6)]],
+    device const int* active_topk [[buffer(7)]],
+    device const float* attn_sink [[buffer(8)]],
+    device bfloat* out [[buffer(9)]],
+    constant FastDirectAttnNvfp4Params& p [[buffer(10)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    constexpr uint BQ = 32u;
+    constexpr uint BKV = 16u;
+    uint h0 = tgid.x * BQ;
+    uint t = tgid.y;
+    if (h0 >= p.n_heads || t >= p.n_tokens) return;
+
+    threadgroup half s_kv[BKV * 512];
+    threadgroup float s_s[BQ * BKV];
+    threadgroup half s_p[BQ * BKV];
+    threadgroup float s_m[BQ];
+    threadgroup float s_l[BQ];
+    threadgroup float s_alpha[BQ];
+    threadgroup int s_row[BKV];
+    threadgroup uint s_any_valid;
+
+    if (tid < BQ) {
+        s_m[tid] = -1.0000000150474662e30f;
+        s_l[tid] = 0.0f;
+    }
+
+    constexpr auto desc_qk = mpp::tensor_ops::matmul2d_descriptor(
+        BQ, BKV, 64, false, true, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate
+    );
+    constexpr auto desc_pv = mpp::tensor_ops::matmul2d_descriptor(
+        BQ, 64, BKV, false, false, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate
+    );
+    mpp::tensor_ops::matmul2d<desc_qk, execution_simdgroups<8>> op_qk;
+    mpp::tensor_ops::matmul2d<desc_pv, execution_simdgroups<8>> op_pv;
+
+    auto tQ0 = tensor<device bfloat, dextents<int, 2>, tensor_inline>(
+        const_cast<device bfloat*>(q) + (ulong(t) * ulong(p.n_heads) + ulong(h0)) * 512ul,
+        dextents<int, 2>(512, int(min(BQ, p.n_heads - h0)))
+    );
+    auto tK_full = tensor<threadgroup half, dextents<int, 2>, tensor_inline>(
+        s_kv, dextents<int, 2>(512, int(BKV))
+    );
+    auto tP = tensor<threadgroup half, dextents<int, 2>, tensor_inline>(
+        s_p, dextents<int, 2>(int(BKV), int(BQ))
+    );
+
+    auto o0 = op_pv.template get_destination_cooperative_tensor<decltype(tP), decltype(tK_full.slice(0, 0)), float>();
+    auto o1 = o0; auto o2 = o0; auto o3 = o0;
+    auto o4 = o0; auto o5 = o0; auto o6 = o0; auto o7 = o0;
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < o0.get_capacity(); ++i) {
+        if (o0.is_valid_element(i)) {
+            o0[i] = 0.0f; o1[i] = 0.0f; o2[i] = 0.0f; o3[i] = 0.0f;
+            o4[i] = 0.0f; o5[i] = 0.0f; o6[i] = 0.0f; o7[i] = 0.0f;
+        }
+    }
+
+    constexpr float LOG2E = 1.4426950408889634f;
+    float scale_log2 = p.softmax_scale * LOG2E;
+
+    // Phase 1: SWA window [0..valid_t)
+    uint valid_t = min(p.start_pos + t + 1u, p.win);
+    uint pos = p.start_pos + t;
+    uint win_lo = (pos + 1u > p.win) ? (pos + 1u - p.win) : 0u;
+    for (uint k0 = 0u; k0 < valid_t; k0 += BKV) {
+        uint kb = min(BKV, valid_t - k0);
+        for (uint blk = tid; blk < BKV * 32u; blk += 256u) {
+            uint r = blk >> 5u;
+            uint b = blk & 31u;
+            threadgroup half4* dst = (threadgroup half4*)(&s_kv[r * 512u + b * 16u]);
+            if (r < kb) {
+                device const uchar* kq_ptr = swa_q;
+                device const uchar* ks_ptr = swa_s;
+                ulong kv_row;
+                if (p.wrapped == 0u) {
+                    kv_row = ulong(k0 + r);
+                } else {
+                    uint pr = win_lo + k0 + r;
+                    bool is_n = (pr >= p.start_pos);
+                    kq_ptr = is_n ? new_q : swa_q;
+                    ks_ptr = is_n ? new_s : swa_s;
+                    kv_row = ulong(is_n ? (pr - p.start_pos) : (pr % p.win));
+                }
+                half sc = half(FAST_E4M3_POS_F[ks_ptr[kv_row * 32ul + ulong(b)] & 0x7Fu]);
+                uint2 wq = *(device const uint2*)(kq_ptr + kv_row * 256ul + ulong(b) * 8ul);
+                dst[0] = half4(FAST_E2M1_PAIR_H2[wq.x & 255u], FAST_E2M1_PAIR_H2[(wq.x >> 8u) & 255u]) * sc;
+                dst[1] = half4(FAST_E2M1_PAIR_H2[(wq.x >> 16u) & 255u], FAST_E2M1_PAIR_H2[wq.x >> 24u]) * sc;
+                dst[2] = half4(FAST_E2M1_PAIR_H2[wq.y & 255u], FAST_E2M1_PAIR_H2[(wq.y >> 8u) & 255u]) * sc;
+                dst[3] = half4(FAST_E2M1_PAIR_H2[(wq.y >> 16u) & 255u], FAST_E2M1_PAIR_H2[wq.y >> 24u]) * sc;
+            } else {
+                dst[0] = half4(0.0h); dst[1] = half4(0.0h);
+                dst[2] = half4(0.0h); dst[3] = half4(0.0h);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        auto cs = op_qk.template get_destination_cooperative_tensor<decltype(tQ0.slice(0, 0)), decltype(tK_full.slice(0, 0)), float>();
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < cs.get_capacity(); ++i) if (cs.is_valid_element(i)) cs[i] = 0.0f;
+        #pragma unroll
+        for (int d0 = 0; d0 < 512; d0 += 64) {
+            auto tQ = tQ0.slice(d0, 0);
+            auto tK = tK_full.slice(d0, 0);
+            op_qk.run(tQ, tK, cs);
+        }
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < cs.get_capacity(); ++i) {
+            if (cs.is_valid_element(i)) {
+                auto idx = cs.get_multidimensional_index(i);
+                s_s[uint(idx[1]) * BKV + uint(idx[0])] = cs[i];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (tid < BQ) {
+            float m_old = s_m[tid];
+            float l_old = s_l[tid];
+            float m_blk = m_old;
+            for (uint j = 0u; j < kb; ++j) {
+                m_blk = max(m_blk, s_s[tid * BKV + j] * scale_log2);
+            }
+            float alpha = (l_old > 0.0f) ? exp2(m_old - m_blk) : 0.0f;
+            float l_new = l_old * alpha;
+            for (uint j = 0u; j < BKV; ++j) {
+                float w = (j < kb) ? exp2(s_s[tid * BKV + j] * scale_log2 - m_blk) : 0.0f;
+                s_p[tid * BKV + j] = half(w);
+                l_new += w;
+            }
+            s_m[tid] = m_blk;
+            s_l[tid] = l_new;
+            s_alpha[tid] = alpha;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < o0.get_capacity(); ++i) {
+            if (o0.is_valid_element(i)) {
+                auto idx = o0.get_multidimensional_index(i);
+                float a = s_alpha[uint(idx[1])];
+                o0[i] *= a; o1[i] *= a; o2[i] *= a; o3[i] *= a;
+                o4[i] *= a; o5[i] *= a; o6[i] *= a; o7[i] *= a;
+            }
+        }
+        { auto tV = tK_full.slice(0,   0); op_pv.run(tP, tV, o0); }
+        { auto tV = tK_full.slice(64,  0); op_pv.run(tP, tV, o1); }
+        { auto tV = tK_full.slice(128, 0); op_pv.run(tP, tV, o2); }
+        { auto tV = tK_full.slice(192, 0); op_pv.run(tP, tV, o3); }
+        { auto tV = tK_full.slice(256, 0); op_pv.run(tP, tV, o4); }
+        { auto tV = tK_full.slice(320, 0); op_pv.run(tP, tV, o5); }
+        { auto tV = tK_full.slice(384, 0); op_pv.run(tP, tV, o6); }
+        { auto tV = tK_full.slice(448, 0); op_pv.run(tP, tV, o7); }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // Phase 2: Compressed KV `active_topk` [0..comp_limit)
+    uint comp_limit = min(p.n_comp_slots, p.comp_len);
+    if (comp_limit > 0u) {
+        ulong tk_base = ulong(t) * ulong(p.n_comp_slots);
+        for (uint k0 = 0u; k0 < comp_limit; k0 += BKV) {
+            if (tid == 0u) {
+                uint any = 0u;
+                for (uint r = 0u; r < BKV; ++r) {
+                    uint ki = k0 + r;
+                    int idx = (ki < comp_limit) ? active_topk[tk_base + ulong(ki)] : -1;
+                    if (idx >= 0 && uint(idx) < p.comp_len) {
+                        s_row[r] = idx;
+                        any = 1u;
+                    } else {
+                        s_row[r] = -1;
+                    }
+                }
+                s_any_valid = any;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (s_any_valid == 0u) break;
+
+            for (uint blk = tid; blk < BKV * 32u; blk += 256u) {
+                uint r = blk >> 5u;
+                uint b = blk & 31u;
+                threadgroup half4* dst = (threadgroup half4*)(&s_kv[r * 512u + b * 16u]);
+                int row_i = s_row[r];
+                if (row_i >= 0) {
+                    ulong kv_row = ulong(uint(row_i));
+                    half sc = half(FAST_E4M3_POS_F[comp_s[kv_row * 32ul + ulong(b)] & 0x7Fu]);
+                    uint2 wq = *(device const uint2*)(comp_q + kv_row * 256ul + ulong(b) * 8ul);
+                    dst[0] = half4(FAST_E2M1_PAIR_H2[wq.x & 255u], FAST_E2M1_PAIR_H2[(wq.x >> 8u) & 255u]) * sc;
+                    dst[1] = half4(FAST_E2M1_PAIR_H2[(wq.x >> 16u) & 255u], FAST_E2M1_PAIR_H2[wq.x >> 24u]) * sc;
+                    dst[2] = half4(FAST_E2M1_PAIR_H2[wq.y & 255u], FAST_E2M1_PAIR_H2[(wq.y >> 8u) & 255u]) * sc;
+                    dst[3] = half4(FAST_E2M1_PAIR_H2[(wq.y >> 16u) & 255u], FAST_E2M1_PAIR_H2[wq.y >> 24u]) * sc;
+                } else {
+                    dst[0] = half4(0.0h); dst[1] = half4(0.0h);
+                    dst[2] = half4(0.0h); dst[3] = half4(0.0h);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            auto cs = op_qk.template get_destination_cooperative_tensor<decltype(tQ0.slice(0, 0)), decltype(tK_full.slice(0, 0)), float>();
+            #pragma clang loop unroll(full)
+            for (int i = 0; i < cs.get_capacity(); ++i) if (cs.is_valid_element(i)) cs[i] = 0.0f;
+            #pragma unroll
+            for (int d0 = 0; d0 < 512; d0 += 64) {
+                auto tQ = tQ0.slice(d0, 0);
+                auto tK = tK_full.slice(d0, 0);
+                op_qk.run(tQ, tK, cs);
+            }
+            #pragma clang loop unroll(full)
+            for (int i = 0; i < cs.get_capacity(); ++i) {
+                if (cs.is_valid_element(i)) {
+                    auto idx = cs.get_multidimensional_index(i);
+                    s_s[uint(idx[1]) * BKV + uint(idx[0])] = cs[i];
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (tid < BQ) {
+                float m_old = s_m[tid];
+                float l_old = s_l[tid];
+                float m_blk = m_old;
+                for (uint j = 0u; j < BKV; ++j) {
+                    if (s_row[j] >= 0) {
+                        m_blk = max(m_blk, s_s[tid * BKV + j] * scale_log2);
+                    }
+                }
+                float alpha = (l_old > 0.0f) ? exp2(m_old - m_blk) : 0.0f;
+                float l_new = l_old * alpha;
+                for (uint j = 0u; j < BKV; ++j) {
+                    float w = (s_row[j] >= 0) ? exp2(s_s[tid * BKV + j] * scale_log2 - m_blk) : 0.0f;
+                    s_p[tid * BKV + j] = half(w);
+                    l_new += w;
+                }
+                s_m[tid] = m_blk;
+                s_l[tid] = l_new;
+                s_alpha[tid] = alpha;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            #pragma clang loop unroll(full)
+            for (int i = 0; i < o0.get_capacity(); ++i) {
+                if (o0.is_valid_element(i)) {
+                    auto idx = o0.get_multidimensional_index(i);
+                    float a = s_alpha[uint(idx[1])];
+                    o0[i] *= a; o1[i] *= a; o2[i] *= a; o3[i] *= a;
+                    o4[i] *= a; o5[i] *= a; o6[i] *= a; o7[i] *= a;
+                }
+            }
+            { auto tV = tK_full.slice(0,   0); op_pv.run(tP, tV, o0); }
+            { auto tV = tK_full.slice(64,  0); op_pv.run(tP, tV, o1); }
+            { auto tV = tK_full.slice(128, 0); op_pv.run(tP, tV, o2); }
+            { auto tV = tK_full.slice(192, 0); op_pv.run(tP, tV, o3); }
+            { auto tV = tK_full.slice(256, 0); op_pv.run(tP, tV, o4); }
+            { auto tV = tK_full.slice(320, 0); op_pv.run(tP, tV, o5); }
+            { auto tV = tK_full.slice(384, 0); op_pv.run(tP, tV, o6); }
+            { auto tV = tK_full.slice(448, 0); op_pv.run(tP, tV, o7); }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    if (tid < BQ && (h0 + tid) < p.n_heads) {
+        float sk = attn_sink[ulong(h0 + tid)] * LOG2E;
+        float m = s_m[tid];
+        float l = s_l[tid];
+        float m_fin = max(m, sk);
+        float wm = (l > 0.0f) ? exp2(m - m_fin) : 0.0f;
+        float denom = l * wm + exp2(sk - m_fin);
+        s_alpha[tid] = (l > 0.0f) ? (wm / denom) : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    ulong out_base = (ulong(t) * ulong(p.n_heads) + ulong(h0)) * 512ul;
+    #define FAST_M4_STORE_TILE(ot, d_off) \
+        do { \
+            for (int i = 0; i < (ot).get_capacity(); ++i) { \
+                if ((ot).is_valid_element(i)) { \
+                    auto idx = (ot).get_multidimensional_index(i); \
+                    uint lh = uint(idx[1]); \
+                    uint ld = (d_off) + uint(idx[0]); \
+                    if (h0 + lh < p.n_heads) { \
+                        out[out_base + ulong(lh) * 512ul + ulong(ld)] = bfloat((ot)[i] * s_alpha[lh]); \
+                    } \
+                } \
+            } \
+        } while (0)
+    FAST_M4_STORE_TILE(o0, 0u);   FAST_M4_STORE_TILE(o1, 64u);
+    FAST_M4_STORE_TILE(o2, 128u); FAST_M4_STORE_TILE(o3, 192u);
+    FAST_M4_STORE_TILE(o4, 256u); FAST_M4_STORE_TILE(o5, 320u);
+    FAST_M4_STORE_TILE(o6, 384u); FAST_M4_STORE_TILE(o7, 448u);
+    #undef FAST_M4_STORE_TILE
+}
+#endif
 ";
 
 #[repr(C)]
@@ -1377,11 +1686,17 @@ pub(super) struct Dsv41MetalFastOps {
     topk_f32_i32_fast: MetalPipeline,
     sparse_kv_attn_2q_lut_nvfp4_hd512: MetalPipeline,
     sparse_kv_attn_1q_lut_nvfp4_hd512: MetalPipeline,
+    sparse_kv_attn_32q_m4_nvfp4_hd512: Option<MetalPipeline>,
 }
 
 impl Dsv41MetalFastOps {
     pub(super) fn compile(dev: &MetalDevice) -> Result<Self> {
         let lib = dev.compile_source(FAST_OPS_MSL)?;
+        let sparse_kv_attn_32q_m4_nvfp4_hd512 = if lib.is_metal4() {
+            Some(dev.create_pipeline(&lib, "dsv41_sparse_kv_attn_32q_m4_nvfp4_hd512")?)
+        } else {
+            None
+        };
         Ok(Self {
             moe_router_topk_csr_f32: dev.create_pipeline(&lib, "dsv41_moe_router_topk_csr_f32")?,
             moe_csr_group_u32: dev.create_pipeline(&lib, "dsv41_moe_csr_group_u32")?,
@@ -1393,6 +1708,7 @@ impl Dsv41MetalFastOps {
                 .create_pipeline(&lib, "dsv41_sparse_kv_attn_2q_lut_nvfp4_hd512")?,
             sparse_kv_attn_1q_lut_nvfp4_hd512: dev
                 .create_pipeline(&lib, "dsv41_sparse_kv_attn_1q_lut_nvfp4_hd512")?,
+            sparse_kv_attn_32q_m4_nvfp4_hd512,
             _lib: lib,
         })
     }
@@ -1614,9 +1930,21 @@ impl Dsv41MetalFastOps {
             attn_sink,
             out,
         ];
-        // Zero-barrier 2-Q-head-per-SG (2x KV reuse, 32*T TGs) for n_tokens >= 2;
-        // 1-Q-head-per-SG (64 TGs) for T == 1. Both use identical 4-SG Split-K math!
-        if n_tokens >= 2 && n_heads.is_multiple_of(2) {
+        // Metal 4 Neural Accelerator 32Q shared-KV FlashAttention (16x KV reuse) for prefill/batch
+        // (`n_tokens >= 16`); 2-Q-head scalar (`n_tokens >= 2`); 1-Q-head scalar (`T == 1`).
+        if n_tokens >= 16
+            && n_heads >= 32
+            && n_heads.is_multiple_of(32)
+            && let Some(ref pso) = self.sparse_kv_attn_32q_m4_nvfp4_hd512
+        {
+            cmd.dispatch(
+                pso,
+                ((n_heads as u32) / 32, n_tokens as u32, 1),
+                (256, 1, 1),
+                &bufs,
+                Some(&params),
+            );
+        } else if n_tokens >= 2 && n_heads.is_multiple_of(2) {
             cmd.dispatch(
                 &self.sparse_kv_attn_2q_lut_nvfp4_hd512,
                 ((n_heads as u32) / 2, n_tokens as u32, 1),

@@ -189,13 +189,14 @@ impl Dsv41MetalSpecSession {
         Ok(())
     }
 
-    fn forward_target(
+    fn forward_target_with_prefetch(
         &mut self,
         tokens: &[u32],
         start_pos: usize,
         opts: &Dsv41CaptureOpts,
         fwd_mode: MetalForwardMode,
         count_time: bool,
+        next_engram_prefetch: Option<&[u32]>,
     ) -> Result<FastMetalStageResult> {
         self.flush_pending_dspark_commit()?;
         let t0 = Instant::now();
@@ -206,6 +207,7 @@ impl Dsv41MetalSpecSession {
             start_pos,
             opts,
             fwd_mode,
+            next_engram_prefetch,
         )?;
         if count_time {
             self.stats.verify_ms += t0.elapsed().as_secs_f64() * 1e3;
@@ -213,14 +215,25 @@ impl Dsv41MetalSpecSession {
         Ok(res)
     }
 
-    /// Prefills `prompt` on Metal in bounded chunks (default `256` tokens, overridable via
+    fn forward_target(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+        opts: &Dsv41CaptureOpts,
+        fwd_mode: MetalForwardMode,
+        count_time: bool,
+    ) -> Result<FastMetalStageResult> {
+        self.forward_target_with_prefetch(tokens, start_pos, opts, fwd_mode, count_time, None)
+    }
+
+    /// Prefills `prompt` on Metal in bounded chunks (default `512` tokens, overridable via
     /// `SIPHON_METAL_PREFILL_CHUNK`), seeds DSpark/lookup, and returns the first generated token.
     pub fn prefill(&mut self, prompt: &[u32]) -> Result<u32> {
         let prefill_chunk: usize = std::env::var("SIPHON_METAL_PREFILL_CHUNK")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|&v| v > 0)
-            .unwrap_or(256);
+            .unwrap_or(512);
         ensure!(!prompt.is_empty(), "prompt must be non-empty");
         self.reset();
         let is_greedy = self.sampling.temperature <= 0.0;
@@ -245,7 +258,20 @@ impl Dsv41MetalSpecSession {
             } else {
                 MetalForwardMode::NoLogits
             };
-            let res = self.forward_target(chunk, pos, &opts, fwd_mode, false)?;
+            let next_prefetch = if is_final {
+                None
+            } else {
+                let next_end = (end + prefill_chunk).min(prompt.len());
+                Some(&prompt[end..next_end])
+            };
+            let res = self.forward_target_with_prefetch(
+                chunk,
+                pos,
+                &opts,
+                fwd_mode,
+                false,
+                next_prefetch,
+            )?;
 
             if self.mode.uses_dspark()
                 && let Some(ref mut dspark) = self.dspark

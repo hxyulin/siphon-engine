@@ -8,7 +8,7 @@ use std::sync::Arc;
 use half::f16;
 use memmap2::Mmap;
 
-use super::{Dsv41MetalEngine, Dsv41MetalOptions, Dsv41MetalSpecSession};
+use super::{Dsv41MetalBatchSession, Dsv41MetalEngine, Dsv41MetalOptions, Dsv41MetalSpecSession};
 use crate::dsv41::{
     Dsv41CaptureOpts, Dsv41Config, Dsv41CpuEngine, Dsv41ExpertWeight, Dsv41ModelWeights,
     Dsv41SpecMode,
@@ -1751,5 +1751,203 @@ fn dsv41_metal_m4_fp8_and_t16_prefill_matches_cpu() {
             argmax(ml),
             "M={seq_len} M4 FP8+T16 prefill greedy token mismatch"
         );
+    }
+}
+
+#[test]
+fn dsv41_metal_m4_32q_attn_nvfp4_hd512_matches_cpu() {
+    let mut cfg = Dsv41Config::synthetic_small();
+    cfg.vocab_size = 32;
+    cfg.image_token_id = 31;
+    cfg.dspark_noise_token_id = 30;
+    cfg.engram_compressed_vocab_size = 32;
+    cfg.hidden_size = 256;
+    cfg.moe_intermediate_size = 256;
+    cfg.num_hidden_layers = 2;
+    cfg.num_nextn_predict_layers = 0;
+    cfg.num_attention_heads = 64;
+    cfg.head_dim = 512;
+    cfg.qk_rope_head_dim = 64;
+    cfg.q_lora_rank = 64;
+    cfg.o_groups = 4;
+    cfg.o_lora_rank = 32;
+    cfg.n_routed_experts = 4;
+    cfg.num_experts_per_tok = 2;
+    cfg.sliding_window = 8;
+    cfg.compress_ratios = vec![2, 2];
+    cfg.kv_source_layer_ids = vec![0];
+    cfg.index_source_layer_ids = vec![0];
+    cfg.candidate_source_layer_id = None;
+    cfg.index_n_heads = 4;
+    cfg.index_head_dim = 128;
+    cfg.index_topk = 20;
+    cfg.engram_layer_ids = Vec::new();
+    cfg.dspark_block_size = 0;
+    cfg.dspark_target_layer_ids = Vec::new();
+
+    let weights = Arc::new(Dsv41ModelWeights::new_synthetic(&cfg, 0x3200_4451));
+    let cpu_eng = Dsv41CpuEngine::new(Arc::clone(&weights)).expect("cpu engine");
+    let metal_eng = Dsv41MetalEngine::from_weights(
+        Arc::clone(&weights),
+        Dsv41MetalOptions {
+            kv_nvfp4: true,
+            int8_lm_head: false,
+            host_embed: true,
+            nocopy_mmap: false,
+            load_dspark: false,
+        },
+    )
+    .expect("metal engine");
+
+    let mut cpu_st = cpu_eng.new_state().expect("cpu state");
+    let mut metal_st = metal_eng.new_state().expect("metal state");
+
+    // Chunk 1 (24 tokens > win=8): exercises 32Q Metal 4 MQA NVFP4 FlashAttention (wrapped SWA +
+    // active_topk compressed KV with partial-16 tail + attn_sink).
+    let p1: Vec<u32> = (0u32..24).map(|i| (i * 5 + 1) % 28).collect();
+    let cap = Dsv41CaptureOpts {
+        full_logits: true,
+        ..Dsv41CaptureOpts::default()
+    };
+    let c1 = cpu_eng
+        .forward_tokens(&mut cpu_st, &p1, 0, &cap)
+        .expect("cpu p1");
+    let m1 = metal_eng
+        .forward_tokens_metal(&mut metal_st, &p1, 0, &cap)
+        .expect("metal p1");
+    let cos1 = cosine_sim(c1.logits.as_ref().unwrap(), m1.logits.as_ref().unwrap());
+    eprintln!("[m4-32q-attn-nvfp4] chunk1 (T=24, pos=0): cos={cos1:.6}");
+    assert!(cos1 > 0.995, "32Q M4 attn chunk1 cos too low: {cos1}");
+
+    // Chunk 2 (20 tokens at pos=24): exercises 32Q M4 attn with >16 compressed KV entries (multi-BKV loop)!
+    let p2: Vec<u32> = (0u32..20).map(|i| (i * 3 + 7) % 28).collect();
+    let c2 = cpu_eng
+        .forward_tokens(&mut cpu_st, &p2, 24, &cap)
+        .expect("cpu p2");
+    let m2 = metal_eng
+        .forward_tokens_metal(&mut metal_st, &p2, 24, &cap)
+        .expect("metal p2");
+    let cos2 = cosine_sim(c2.logits.as_ref().unwrap(), m2.logits.as_ref().unwrap());
+    eprintln!("[m4-32q-attn-nvfp4] chunk2 (T=20, pos=24): cos={cos2:.6}");
+    assert!(cos2 > 0.995, "32Q M4 attn chunk2 cos too low: {cos2}");
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies heterogeneous 4-stream Metal batched decode across SWA wrap, compressor, candidate blocks, Engram, and INT8 LM head"
+)]
+fn dsv41_metal_batched_decode_matches_single_stream() {
+    let mut cfg = Dsv41Config::synthetic_small();
+    cfg.vocab_size = 48;
+    cfg.image_token_id = 47;
+    cfg.dspark_noise_token_id = 46;
+    cfg.engram_compressed_vocab_size = 48;
+    cfg.hidden_size = 256;
+    cfg.moe_intermediate_size = 256;
+    cfg.num_hidden_layers = 3;
+    cfg.num_nextn_predict_layers = 0;
+    cfg.num_attention_heads = 4;
+    cfg.head_dim = 512;
+    cfg.qk_rope_head_dim = 64;
+    cfg.q_lora_rank = 64;
+    cfg.o_groups = 2;
+    cfg.o_lora_rank = 32;
+    cfg.n_routed_experts = 6;
+    cfg.num_experts_per_tok = 2;
+    cfg.sliding_window = 8;
+    cfg.compress_ratios = vec![0, 2, 2];
+    cfg.kv_source_layer_ids = vec![1];
+    cfg.index_source_layer_ids = vec![1];
+    cfg.candidate_source_layer_id = Some(1);
+    cfg.candidate_block_size = 2;
+    cfg.candidate_topk_blocks = 2;
+    cfg.index_n_heads = 4;
+    cfg.index_head_dim = 128;
+    cfg.index_topk = 6;
+    cfg.engram_layer_ids = vec![1];
+    cfg.dspark_block_size = 0;
+    cfg.dspark_target_layer_ids = Vec::new();
+
+    let weights = Arc::new(Dsv41ModelWeights::new_synthetic(&cfg, 0xBA7C_4004));
+    let metal_eng = Arc::new(
+        Dsv41MetalEngine::from_weights(
+            Arc::clone(&weights),
+            Dsv41MetalOptions {
+                kv_nvfp4: true,
+                int8_lm_head: true,
+                host_embed: true,
+                nocopy_mmap: false,
+                load_dspark: false,
+            },
+        )
+        .expect("metal engine"),
+    );
+
+    // 4 heterogeneous prompts with different lengths crossing win=8 and ratio=2 boundaries!
+    let prompts: [Vec<u32>; 4] = [
+        vec![2, 5, 8, 11, 14],
+        vec![3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43],
+        vec![4, 9, 14, 19, 24, 29, 34, 39, 4, 9, 14, 19, 24, 29],
+        vec![
+            1, 6, 11, 16, 21, 26, 31, 36, 41, 2, 7, 12, 17, 22, 27, 32, 37, 42, 3,
+        ],
+    ];
+    let bsz = prompts.len();
+    let mut batch = Dsv41MetalBatchSession::new(Arc::clone(&metal_eng), bsz).expect("batch");
+    let mut single_states: Vec<_> = (0..bsz)
+        .map(|_| metal_eng.new_state().expect("single state"))
+        .collect();
+
+    let mut cur_toks = Vec::with_capacity(bsz);
+    for b in 0..bsz {
+        let bt = batch.prefill_stream(b, &prompts[b]).expect("batch prefill");
+        let st_out = metal_eng
+            .forward_tokens_metal(
+                &mut single_states[b],
+                &prompts[b],
+                0,
+                &Dsv41CaptureOpts::default(),
+            )
+            .expect("single prefill");
+        let st_tok = argmax(st_out.logits.as_ref().unwrap()) as u32;
+        assert_eq!(bt, st_tok, "prefill first token mismatch on stream {b}");
+        assert_eq!(batch.stream_seq_len(b), single_states[b].seq_len);
+        cur_toks.push(bt);
+    }
+
+    // Step 6 decode rounds in lockstep and verify exact greedy token + high-cosine logits parity!
+    let vocab = cfg.vocab_size;
+    for step in 0..6 {
+        let (batch_ids, batch_logits) = batch.step_batch_logits(&cur_toks).expect("batch step");
+        for b in 0..bsz {
+            let pos = single_states[b].seq_len;
+            let s_out = metal_eng
+                .forward_tokens_metal(
+                    &mut single_states[b],
+                    &[cur_toks[b]],
+                    pos,
+                    &Dsv41CaptureOpts::default(),
+                )
+                .expect("single step");
+            let s_logits = s_out.logits.as_ref().unwrap();
+            let b_logits = &batch_logits[b * vocab..(b + 1) * vocab];
+            let cos = cosine_sim(s_logits, b_logits);
+            let diff = max_abs_diff(s_logits, b_logits);
+            assert!(
+                cos > 0.9999,
+                "step={step} stream={b} cos too low: {cos} (max_diff={diff})"
+            );
+            assert!(
+                diff < 5e-3,
+                "step={step} stream={b} max_diff too large: {diff}"
+            );
+            assert_eq!(
+                batch_ids[b],
+                argmax(s_logits) as u32,
+                "step={step} stream={b} greedy token mismatch"
+            );
+        }
+        cur_toks = batch_ids;
     }
 }

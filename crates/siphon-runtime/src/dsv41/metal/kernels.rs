@@ -29,6 +29,7 @@ pub(super) struct MetalMoeCsrScratch {
     pub(super) sorted_tok_slot: MetalBuffer,
     pub(super) num_unique_out: MetalBuffer,
     pub(super) x_rot_bf16: MetalBuffer,
+    pub(super) x_sorted_bf16: MetalBuffer,
     pub(super) eh_rot_bf16: MetalBuffer,
     pub(super) w2_slot_out: MetalBuffer,
 }
@@ -42,7 +43,7 @@ impl MetalMoeCsrScratch {
         inter: usize,
     ) -> Result<Self> {
         let cap_slots = (cap_seq * max_topk).max(1);
-        let w2_slot_bytes = if cap_seq >= 16 {
+        let prefill_slot_bytes = if cap_seq >= 8 {
             (cap_slots * d).max(1) * size_of::<u16>()
         } else {
             16
@@ -53,8 +54,9 @@ impl MetalMoeCsrScratch {
             sorted_tok_slot: dev.alloc_buffer(cap_slots * size_of::<u32>())?,
             num_unique_out: dev.alloc_buffer(size_of::<u32>())?,
             x_rot_bf16: dev.alloc_buffer((cap_seq * d).max(1) * size_of::<u16>())?,
+            x_sorted_bf16: dev.alloc_buffer(prefill_slot_bytes)?,
             eh_rot_bf16: dev.alloc_buffer((cap_slots * inter).max(1) * size_of::<u16>())?,
-            w2_slot_out: dev.alloc_buffer(w2_slot_bytes)?,
+            w2_slot_out: dev.alloc_buffer(prefill_slot_bytes)?,
         })
     }
 
@@ -64,6 +66,7 @@ impl MetalMoeCsrScratch {
             + self.sorted_tok_slot.len()
             + self.num_unique_out.len()
             + self.x_rot_bf16.len()
+            + self.x_sorted_bf16.len()
             + self.eh_rot_bf16.len()
             + self.w2_slot_out.len()) as u64
     }
@@ -2090,11 +2093,30 @@ impl Dsv41MetalKernels {
                 } else {
                     ((x_in, 0), 0u32)
                 };
-                if seq_len >= 16 && pre_rot != 0 && matches!(*k1, 2 | 3) && d.is_multiple_of(256) {
+                let slot_bytes_needed = seq_len * top_n * d * size_of::<u16>();
+                let use_t16_prefill_sorted = seq_len >= 8
+                    && pre_rot != 0
+                    && matches!(*k1, 2 | 3)
+                    && matches!(moe.experts_w2, MetalExpertWeight::T16 { k_bits: 2 | 3, .. })
+                    && d.is_multiple_of(256)
+                    && inter.is_multiple_of(256)
+                    && csr.x_sorted_bf16.len() >= slot_bytes_needed
+                    && csr.w2_slot_out.len() >= slot_bytes_needed;
+                if use_t16_prefill_sorted {
+                    self.t16_prefill.gather_x_sorted(
+                        cmd,
+                        x_bind,
+                        (&csr.sorted_tok_slot, 0),
+                        (&csr.x_sorted_bf16, 0),
+                        seq_len,
+                        top_n,
+                        d,
+                    );
+                    cmd.memory_barrier();
                     self.t16_prefill.gate_up_swiglu(
                         cmd,
                         *k1,
-                        x_bind,
+                        (&csr.x_sorted_bf16, 0),
                         (&csr.unique_expert_ids, 0),
                         (&csr.csr_offsets, 0),
                         (&csr.sorted_tok_slot, 0),
@@ -2450,12 +2472,15 @@ impl Dsv41MetalKernels {
                     ((expert_hidden, 0), 0u32)
                 };
                 let slot_bytes_needed = seq_len * top_n * d * size_of::<u16>();
-                if seq_len >= 16
+                let use_t16_prefill_sorted = seq_len >= 8
                     && pre_rot != 0
                     && matches!(*k_bits, 2 | 3)
+                    && matches!(moe.experts_w1, MetalExpertWeight::T16 { k_bits: 2 | 3, .. })
+                    && d.is_multiple_of(256)
                     && inter.is_multiple_of(256)
-                    && csr.w2_slot_out.len() >= slot_bytes_needed
-                {
+                    && csr.x_sorted_bf16.len() >= slot_bytes_needed
+                    && csr.w2_slot_out.len() >= slot_bytes_needed;
+                if use_t16_prefill_sorted {
                     self.t16_prefill.w2_combine(
                         cmd,
                         *k_bits,

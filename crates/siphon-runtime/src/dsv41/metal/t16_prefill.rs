@@ -12,6 +12,7 @@
 //!    (`bc = 8..48`) by `2.2x-3x` on M5 Max Neural Accelerators without tail stragglers.
 
 use anyhow::{Context as _, Result};
+use half::f16;
 
 use crate::metal::device::{
     MetalBuffer, MetalCmdEncoder, MetalDevice, MetalLibrary, MetalPipeline,
@@ -58,23 +59,49 @@ static inline void t16p_extract_pair(
     win1 = w >> (2u * K_TOTAL);
 }
 
+// L1-resident 8 KiB Pair-LUT (`2048 * half2 = 8 KiB`, 8x-16x smaller than the 64/128 KiB
+// Quad-LUT): bit-exact for BOTH K=2 and K=3 because adjacent states `(st0, st1)` depend only
+// on the low 11 bits `(win & 0x7FFu)`, eliminating Apple GPU L1D cache thrashing on random weights!
 template <uint K_TOTAL>
 static inline void t16p_decode8_qlut(
     uint win0,
     uint win1,
-    device const uchar* cb_u8,
+    device const uchar* plut_u8,
     thread half4& v0,
     thread half4& v1
 ) {
-    constexpr uint kLo = K_TOTAL / 2u;
-    constexpr uint kMask = (1u << (10u + K_TOTAL + kLo)) - 1u;
-    device const half4* qlut = (device const half4*)(cb_u8 + 16ul);
-    v0 = qlut[win0 & kMask];
-    v1 = qlut[win1 & kMask];
+    device const half2* plut = (device const half2*)plut_u8;
+    v0 = half4(plut[win0 & 0x7FFu], plut[(win0 >> K_TOTAL) & 0x7FFu]);
+    v1 = half4(plut[win1 & 0x7FFu], plut[(win1 >> K_TOTAL) & 0x7FFu]);
+}
+
+// ---------------------------------------------------------------------------
+// 0. Vectorized Gather into CSR-Sorted Contiguous Activation Order
+// ---------------------------------------------------------------------------
+struct T16GatherSortedParams {
+    uint total_slots;
+    uint topk;
+    uint hidden_dim;
+};
+
+kernel void dsv41_t16_gather_x_sorted_bf16(
+    device const bfloat* x [[buffer(0)]],
+    device const uint* sorted_tok_slot [[buffer(1)]],
+    device bfloat* x_sorted [[buffer(2)]],
+    constant T16GatherSortedParams& p [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint d4 = gid.x * 4u;
+    uint s = gid.y;
+    if (d4 >= p.hidden_dim || s >= p.total_slots) return;
+    uint tok = sorted_tok_slot[s] / p.topk;
+    *(device bfloat4*)(x_sorted + ulong(s) * ulong(p.hidden_dim) + ulong(d4)) =
+        *(device const bfloat4*)(x + ulong(tok) * ulong(p.hidden_dim) + ulong(d4));
 }
 
 // ---------------------------------------------------------------------------
 // 1. Gate + Up + Clamped SwiGLU Prefill (Zero-TG Scalar R=2, bc in [min, max))
+//    Reads contiguous `x_sorted[pos + t]` and writes contiguous `eh_sorted[pos + t]`.
 // ---------------------------------------------------------------------------
 struct T16PrefillGuParams {
     uint num_tokens;
@@ -90,16 +117,14 @@ struct T16PrefillGuParams {
 
 template <uint K_TOTAL, uint R, uint BC>
 static inline void t16p_gu_run_bc(
-    device const bfloat* x,
-    device const uint* sorted_tok_slot,
+    device const bfloat* x_sorted,
     device const uchar* gq0,
     device const half* gs0,
     device const uchar* uq0,
     device const half* us0,
     device const uchar* cb_u8,
-    device bfloat* expert_hidden,
+    device bfloat* eh_sorted,
     uint pos,
-    uint topk,
     uint hidden_dim,
     uint inter_dim,
     uint out_n0,
@@ -111,14 +136,12 @@ static inline void t16p_gu_run_bc(
     uint lane
 ) {
     constexpr ulong kChBytes = 16ul * ulong(K_TOTAL);
-    uint tsv[BC];
     device const bfloat* xp[BC];
     float ag[R][BC];
     float au[R][BC];
     #pragma unroll
     for (uint t = 0u; t < BC; ++t) {
-        tsv[t] = sorted_tok_slot[pos + t];
-        xp[t] = x + ulong(tsv[t] / topk) * ulong(hidden_dim) + lane * 8u;
+        xp[t] = x_sorted + ulong(pos + t) * ulong(hidden_dim) + lane * 8u;
         #pragma unroll
         for (uint r = 0u; r < R; ++r) {
             ag[r][t] = 0.0f;
@@ -160,7 +183,7 @@ static inline void t16p_gu_run_bc(
             float gv = simd_sum(ag[r][t]) * kT16PrefillInvRms;
             float uv = simd_sum(au[r][t]) * kT16PrefillInvRms;
             if (lane == 0u && (out_n0 + r) < inter_dim) {
-                expert_hidden[ulong(tsv[t]) * ulong(inter_dim) + ulong(out_n0 + r)] =
+                eh_sorted[ulong(pos + t) * ulong(inter_dim) + ulong(out_n0 + r)] =
                     t16p_swiglu_bf16(gv, uv, swiglu_limit);
             }
         }
@@ -169,7 +192,7 @@ static inline void t16p_gu_run_bc(
 
 template <uint K_TOTAL>
 kernel void dsv41_t16_gu_prefill_sc_r2_impl(
-    device const bfloat* x [[buffer(0)]],
+    device const bfloat* x_sorted [[buffer(0)]],
     device const uint* unique_expert_ids [[buffer(1)]],
     device const uint* csr_offsets [[buffer(2)]],
     device const uint* sorted_tok_slot [[buffer(3)]],
@@ -179,12 +202,13 @@ kernel void dsv41_t16_gu_prefill_sc_r2_impl(
     device const uchar* w_up_q [[buffer(7)]],
     device const half* w_up_s [[buffer(8)]],
     device const uchar* cb_u8 [[buffer(9)]],
-    device bfloat* expert_hidden [[buffer(10)]],
+    device bfloat* eh_sorted [[buffer(10)]],
     constant T16PrefillGuParams& p [[buffer(11)]],
     uint2 tgid [[threadgroup_position_in_grid]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
+    (void)sorted_tok_slot;
     uint u = tgid.y;
     if (u >= num_unique_out[0] || p.num_tokens == 0u || p.topk == 0u) return;
     uint start = csr_offsets[u];
@@ -208,26 +232,26 @@ kernel void dsv41_t16_gu_prefill_sc_r2_impl(
     uint pos = start;
     while (pos + 4u <= end) {
         t16p_gu_run_bc<K_TOTAL, 2u, 4u>(
-            x, sorted_tok_slot, gq0, gs0, uq0, us0, cb_u8, expert_hidden,
-            pos, p.topk, p.hidden_dim, p.inter_dim, out_n0, rb, rs, n_chunks, p.group_shift, p.swiglu_limit, lane
+            x_sorted, gq0, gs0, uq0, us0, cb_u8, eh_sorted,
+            pos, p.hidden_dim, p.inter_dim, out_n0, rb, rs, n_chunks, p.group_shift, p.swiglu_limit, lane
         );
         pos += 4u;
     }
     uint rem = end - pos;
     if (rem == 3u) {
         t16p_gu_run_bc<K_TOTAL, 2u, 3u>(
-            x, sorted_tok_slot, gq0, gs0, uq0, us0, cb_u8, expert_hidden,
-            pos, p.topk, p.hidden_dim, p.inter_dim, out_n0, rb, rs, n_chunks, p.group_shift, p.swiglu_limit, lane
+            x_sorted, gq0, gs0, uq0, us0, cb_u8, eh_sorted,
+            pos, p.hidden_dim, p.inter_dim, out_n0, rb, rs, n_chunks, p.group_shift, p.swiglu_limit, lane
         );
     } else if (rem == 2u) {
         t16p_gu_run_bc<K_TOTAL, 2u, 2u>(
-            x, sorted_tok_slot, gq0, gs0, uq0, us0, cb_u8, expert_hidden,
-            pos, p.topk, p.hidden_dim, p.inter_dim, out_n0, rb, rs, n_chunks, p.group_shift, p.swiglu_limit, lane
+            x_sorted, gq0, gs0, uq0, us0, cb_u8, eh_sorted,
+            pos, p.hidden_dim, p.inter_dim, out_n0, rb, rs, n_chunks, p.group_shift, p.swiglu_limit, lane
         );
     } else if (rem == 1u) {
         t16p_gu_run_bc<K_TOTAL, 2u, 1u>(
-            x, sorted_tok_slot, gq0, gs0, uq0, us0, cb_u8, expert_hidden,
-            pos, p.topk, p.hidden_dim, p.inter_dim, out_n0, rb, rs, n_chunks, p.group_shift, p.swiglu_limit, lane
+            x_sorted, gq0, gs0, uq0, us0, cb_u8, eh_sorted,
+            pos, p.hidden_dim, p.inter_dim, out_n0, rb, rs, n_chunks, p.group_shift, p.swiglu_limit, lane
         );
     }
 }
@@ -283,7 +307,7 @@ static inline void t16p_w2_run_bc(
     #pragma unroll
     for (uint t = 0u; t < BC; ++t) {
         tsv[t] = sorted_tok_slot[pos + t];
-        hp[t] = eh + ulong(tsv[t]) * ulong(hidden_dim) + lane * 8u;
+        hp[t] = eh + ulong(pos + t) * ulong(hidden_dim) + lane * 8u;
         #pragma unroll
         for (uint r = 0u; r < R; ++r) acc[r][t] = 0.0f;
     }
@@ -435,13 +459,15 @@ kernel void dsv41_t16_slot_combine_bf16(
 }
 
 // ---------------------------------------------------------------------------
-// 4. Metal 4 Neural Accelerator Hot-Expert T16 Kernels (BM=16, BN=32, BK=64)
+// 4. Direct-Device-A Metal 4 Neural Accelerator Hot-Expert T16 Kernels
+//    (BM=16, BN=32, BK=64, ZERO s_x TG memory, double-buffered s_w_all[2*32*64],
+//    only 2 barriers/K-step for W13 and 1 barrier/K-step for W2!).
 //    Runs concurrently with Bucket A on disjoint experts with bc >= min_bc (8).
 // ---------------------------------------------------------------------------
 #if __METAL_VERSION__ >= 400
 template <uint K_TOTAL>
 kernel void dsv41_t16_gu_prefill_m4_impl(
-    device const bfloat* x [[buffer(0)]],
+    device const bfloat* x_sorted [[buffer(0)]],
     device const uint* unique_expert_ids [[buffer(1)]],
     device const uint* csr_offsets [[buffer(2)]],
     device const uint* sorted_tok_slot [[buffer(3)]],
@@ -451,11 +477,12 @@ kernel void dsv41_t16_gu_prefill_m4_impl(
     device const uchar* w_up_q [[buffer(7)]],
     device const half* w_up_s [[buffer(8)]],
     device const uchar* cb_u8 [[buffer(9)]],
-    device bfloat* expert_hidden [[buffer(10)]],
+    device bfloat* eh_sorted [[buffer(10)]],
     constant T16PrefillGuParams& p [[buffer(11)]],
     uint3 tgid [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]
 ) {
+    (void)sorted_tok_slot;
     uint u = tgid.y;
     if (u >= num_unique_out[0] || p.num_tokens == 0u || p.topk == 0u) return;
     uint start = csr_offsets[u];
@@ -474,18 +501,15 @@ kernel void dsv41_t16_gu_prefill_m4_impl(
     ulong rs = ulong(p.hidden_dim >> p.group_shift);
     ulong erow_base = ulong(expert_id) * ulong(p.inter_dim);
 
-    // 6 KiB TG memory (5 TGs/core): s_x[16*64] + reused s_w[32*64]
-    threadgroup half s_x[16 * 64];
-    threadgroup half s_w[32 * 64];
-    threadgroup uint s_ts[16];
-    threadgroup uint s_tok[16];
-
+    // Double-buffered 8 KiB TG memory (4 TGs/core): buf0=GATE, buf1=UP, ZERO s_x!
+    threadgroup half s_w_all[2 * 32 * 64];
     constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
-        16, 32, 64, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate
+        16, 32, 64, false, true, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate
     );
     mpp::tensor_ops::matmul2d<desc, execution_simdgroups<4>> op;
-    auto tX = tensor<threadgroup half, dextents<int, 2>, tensor_inline>(s_x, dextents<int, 2>(64, 16));
-    auto tW = tensor<threadgroup half, dextents<int, 2>, tensor_inline>(s_w, dextents<int, 2>(64, 32));
+    auto tW0 = tensor<threadgroup half, dextents<int, 2>, tensor_inline>(s_w_all, dextents<int, 2>(64, 32));
+    auto tW1 = tensor<threadgroup half, dextents<int, 2>, tensor_inline>(s_w_all + 32 * 64, dextents<int, 2>(64, 32));
 
     uint row_in_iter = tid >> 3u;
     uint col_lane = tid & 7u;
@@ -493,42 +517,30 @@ kernel void dsv41_t16_gu_prefill_m4_impl(
 
     for (uint pos = pos0; pos < end; pos += pos_stride) {
         uint bc = min(16u, end - pos);
-        if (tid < bc) {
-            uint ts = sorted_tok_slot[pos + tid];
-            s_ts[tid] = ts;
-            s_tok[tid] = ts / p.topk;
-        }
-        auto cg = op.template get_destination_cooperative_tensor<decltype(tX), decltype(tW), float>();
-        auto cu = op.template get_destination_cooperative_tensor<decltype(tX), decltype(tW), float>();
+        auto tA0 = tensor<device bfloat, dextents<int, 2>, tensor_inline>(
+            const_cast<device bfloat*>(x_sorted) + ulong(pos) * ulong(p.hidden_dim),
+            dextents<int, 2>(int(p.hidden_dim), int(bc))
+        );
+        auto cg = op.template get_destination_cooperative_tensor<decltype(tA0.slice(0, 0)), decltype(tW0), float>();
+        auto cu = op.template get_destination_cooperative_tensor<decltype(tA0.slice(0, 0)), decltype(tW1), float>();
         #pragma clang loop unroll(full)
         for (int i = 0; i < cg.get_capacity(); ++i) {
             if (cg.is_valid_element(i)) { cg[i] = 0.0f; cu[i] = 0.0f; }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
 
         for (uint k0 = 0u; k0 < p.hidden_dim; k0 += 64u) {
             uint ch = k0 >> 8u;
             uint t16_lane = ((k0 & 255u) >> 3u) + col_lane;
             uint s_idx = (k0 + col_lane * 8u) >> p.group_shift;
             ulong ch_off = ulong(ch) * kChBytes;
+            auto tA = tA0.slice(int(k0), 0);
 
-            #pragma unroll
-            for (uint pass = 0u; pass < 2u; ++pass) {
-                uint v = pass * 128u + tid;
-                uint m = v >> 4u;
-                uint c4 = (v & 15u) * 4u;
-                threadgroup half4* dx = (threadgroup half4*)(&s_x[m * 64u + c4]);
-                *dx = (m < bc)
-                    ? half4(*(device const bfloat4*)(x + ulong(s_tok[m]) * ulong(p.hidden_dim) + ulong(k0 + c4)))
-                    : half4(0.0h);
-            }
-
-            // Decode GATE -> s_w
+            // Decode GATE -> buf0
             #pragma unroll
             for (uint r0 = 0u; r0 < 32u; r0 += 16u) {
                 uint r = r0 + row_in_iter;
                 uint gn = n0 + r;
-                threadgroup half4* dw = (threadgroup half4*)(&s_w[r * 64u + col_lane * 8u]);
+                threadgroup half4* dw = (threadgroup half4*)(&s_w_all[r * 64u + col_lane * 8u]);
                 if (gn < p.inter_dim) {
                     ulong erow = erow_base + ulong(gn);
                     uint w0, w1;
@@ -543,15 +555,14 @@ kernel void dsv41_t16_gu_prefill_m4_impl(
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            op.run(tX, tW, cg);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+            op.run(tA, tW0, cg);
 
-            // Decode UP -> reuse s_w
+            // Decode UP -> buf1 (no barrier needed before writing buf1)
             #pragma unroll
             for (uint r0 = 0u; r0 < 32u; r0 += 16u) {
                 uint r = r0 + row_in_iter;
                 uint gn = n0 + r;
-                threadgroup half4* dw = (threadgroup half4*)(&s_w[r * 64u + col_lane * 8u]);
+                threadgroup half4* dw = (threadgroup half4*)(&s_w_all[32u * 64u + r * 64u + col_lane * 8u]);
                 if (gn < p.inter_dim) {
                     ulong erow = erow_base + ulong(gn);
                     uint w0, w1;
@@ -566,8 +577,7 @@ kernel void dsv41_t16_gu_prefill_m4_impl(
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            op.run(tX, tW, cu);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+            op.run(tA, tW1, cu);
         }
 
         #pragma clang loop unroll(full)
@@ -579,18 +589,17 @@ kernel void dsv41_t16_gu_prefill_m4_impl(
                 if (lm < bc && gn < p.inter_dim) {
                     float gv = cg[i] * kT16PrefillInvRms;
                     float uv = cu[i] * kT16PrefillInvRms;
-                    expert_hidden[ulong(s_ts[lm]) * ulong(p.inter_dim) + ulong(gn)] =
+                    eh_sorted[ulong(pos + lm) * ulong(p.inter_dim) + ulong(gn)] =
                         t16p_swiglu_bf16(gv, uv, p.swiglu_limit);
                 }
             }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 
 template <uint K_TOTAL>
 kernel void dsv41_t16_w2_prefill_m4_impl(
-    device const bfloat* eh [[buffer(0)]],
+    device const bfloat* eh_sorted [[buffer(0)]],
     device const float* tw_buf [[buffer(1)]],
     device const uint* unique_expert_ids [[buffer(2)]],
     device const uint* csr_offsets [[buffer(3)]],
@@ -622,56 +631,43 @@ kernel void dsv41_t16_w2_prefill_m4_impl(
     ulong rs = ulong(p.hidden_dim >> p.group_shift);
     ulong base_row = ulong(expert_id) * ulong(p.latent_dim);
 
-    // 6 KiB TG memory (5 TGs/core): s_x[16*64] + s_w[32*64]
-    threadgroup half s_x[16 * 64];
-    threadgroup half s_w[32 * 64];
-    threadgroup uint s_ts[16];
-    threadgroup float s_tw[16];
-
+    // Double-buffered 8 KiB TG memory (4 TGs/core): ZERO s_x, ONLY 1 barrier/K-step!
+    threadgroup half s_w_all[2 * 32 * 64];
     constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
-        16, 32, 64, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate
+        16, 32, 64, false, true, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate
     );
     mpp::tensor_ops::matmul2d<desc, execution_simdgroups<4>> op;
-    auto tX = tensor<threadgroup half, dextents<int, 2>, tensor_inline>(s_x, dextents<int, 2>(64, 16));
-    auto tW = tensor<threadgroup half, dextents<int, 2>, tensor_inline>(s_w, dextents<int, 2>(64, 32));
+    auto tW0 = tensor<threadgroup half, dextents<int, 2>, tensor_inline>(s_w_all, dextents<int, 2>(64, 32));
+    auto tW1 = tensor<threadgroup half, dextents<int, 2>, tensor_inline>(s_w_all + 32 * 64, dextents<int, 2>(64, 32));
 
     uint row_in_iter = tid >> 3u;
     uint col_lane = tid & 7u;
     uint pos_stride = 16u * max(1u, p.grid_z);
+    uint buf = 0u;
 
     for (uint pos = pos0; pos < end; pos += pos_stride) {
         uint bc = min(16u, end - pos);
-        if (tid < bc) {
-            uint ts = sorted_tok_slot[pos + tid];
-            s_ts[tid] = ts;
-            s_tw[tid] = tw_buf[ts] * kT16PrefillInvRms;
-        }
-        auto cc = op.template get_destination_cooperative_tensor<decltype(tX), decltype(tW), float>();
+        auto tA0 = tensor<device bfloat, dextents<int, 2>, tensor_inline>(
+            const_cast<device bfloat*>(eh_sorted) + ulong(pos) * ulong(p.hidden_dim),
+            dextents<int, 2>(int(p.hidden_dim), int(bc))
+        );
+        auto cc = op.template get_destination_cooperative_tensor<decltype(tA0.slice(0, 0)), decltype(tW0), float>();
         #pragma clang loop unroll(full)
         for (int i = 0; i < cc.get_capacity(); ++i) if (cc.is_valid_element(i)) cc[i] = 0.0f;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
 
         for (uint k0 = 0u; k0 < p.hidden_dim; k0 += 64u) {
+            threadgroup half* sw = s_w_all + buf * (32u * 64u);
             uint ch = k0 >> 8u;
             uint t16_lane = ((k0 & 255u) >> 3u) + col_lane;
             uint s_idx = (k0 + col_lane * 8u) >> p.group_shift;
             ulong ch_off = ulong(ch) * kChBytes;
 
             #pragma unroll
-            for (uint pass = 0u; pass < 2u; ++pass) {
-                uint v = pass * 128u + tid;
-                uint m = v >> 4u;
-                uint c4 = (v & 15u) * 4u;
-                threadgroup half4* dx = (threadgroup half4*)(&s_x[m * 64u + c4]);
-                *dx = (m < bc)
-                    ? half4(*(device const bfloat4*)(eh + ulong(s_ts[m]) * ulong(p.hidden_dim) + ulong(k0 + c4)))
-                    : half4(0.0h);
-            }
-            #pragma unroll
             for (uint r0 = 0u; r0 < 32u; r0 += 16u) {
                 uint r = r0 + row_in_iter;
                 uint gd = d0 + r;
-                threadgroup half4* dw = (threadgroup half4*)(&s_w[r * 64u + col_lane * 8u]);
+                threadgroup half4* dw = (threadgroup half4*)(&sw[r * 64u + col_lane * 8u]);
                 if (gd < p.latent_dim) {
                     ulong row = base_row + ulong(gd);
                     uint w0, w1;
@@ -686,8 +682,10 @@ kernel void dsv41_t16_w2_prefill_m4_impl(
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            op.run(tX, tW, cc);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+            auto tA = tA0.slice(int(k0), 0);
+            if (buf == 0u) op.run(tA, tW0, cc);
+            else           op.run(tA, tW1, cc);
+            buf ^= 1u;
         }
 
         #pragma clang loop unroll(full)
@@ -697,11 +695,12 @@ kernel void dsv41_t16_w2_prefill_m4_impl(
                 uint lm = uint(idx[1]);
                 uint gd = d0 + uint(idx[0]);
                 if (lm < bc && gd < p.latent_dim) {
-                    slot_out[ulong(s_ts[lm]) * ulong(p.latent_dim) + ulong(gd)] = bfloat(cc[i] * s_tw[lm]);
+                    uint ts = sorted_tok_slot[pos + lm];
+                    float tw = tw_buf[ts] * kT16PrefillInvRms;
+                    slot_out[ulong(ts) * ulong(p.latent_dim) + ulong(gd)] = bfloat(cc[i] * tw);
                 }
             }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 
@@ -729,9 +728,37 @@ kernel void dsv41_t16_w2_prefill_m4_impl<3u>(
 #endif
 "#;
 
-/// Hot-expert token-count threshold at which Metal 4 Neural Accelerators beat scalar `T16`
-/// (measured breakeven on Apple M5 Max: `bc = 8` -> `2.67 ms` vs `3.07 ms`, `bc = 16` -> `2.18x`).
-const T16_M4_MIN_BC: u32 = 8;
+/// Hot-expert token-count threshold at which Direct-Device-A Metal 4 (`8 KiB` Pair-LUT) beats
+/// scalar `T16` (`bc = 1..4` stays single-pass `1.0x`-read zero-TG scalar; `bc >= 5` uses M4).
+const T16_M4_MIN_BC: u32 = 5;
+
+#[inline]
+fn t16_state_to_f16_bits(st: u32) -> u16 {
+    let p = st.wrapping_mul(0x9597) & 0xffff;
+    let u8_v = ((p & 0xff) + (p >> 8) + 1) >> 1;
+    let i8_v = (u8_v as u8 ^ 0x80).cast_signed();
+    f16::from_f32(f32::from(i8_v)).to_bits()
+}
+
+/// Builds the L1-resident `8 KiB` Pair-LUT (`2048 * [f16; 2]`) shared by both `K=2` and `K=3`.
+fn build_t16_pair_lut_8k(dev: &MetalDevice) -> Result<MetalBuffer> {
+    let mut bytes = Vec::with_capacity(2048 * 4);
+    for i in 0..2048u32 {
+        let st0 = i & 0x3ff;
+        let st1 = (i >> 1) & 0x3ff;
+        bytes.extend_from_slice(&t16_state_to_f16_bits(st0).to_le_bytes());
+        bytes.extend_from_slice(&t16_state_to_f16_bits(st1).to_le_bytes());
+    }
+    dev.buffer_from_bytes(&bytes)
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct T16GatherSortedParams {
+    total_slots: u32,
+    topk: u32,
+    hidden_dim: u32,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -770,6 +797,8 @@ struct T16SlotCombineParams {
 
 pub(super) struct Dsv41MetalT16Prefill {
     _lib: MetalLibrary,
+    pair_lut_8k: MetalBuffer,
+    gather_x_sorted_bf16: MetalPipeline,
     gu_sc_r2: [MetalPipeline; 2],      // K=2, K=3
     w2_ep_r4: [MetalPipeline; 2],      // K=2, K=3
     gu_m4: [Option<MetalPipeline>; 2], // K=2, K=3 (Metal 4 only)
@@ -783,6 +812,8 @@ impl Dsv41MetalT16Prefill {
             .compile_source(T16_PREFILL_MSL)
             .context("compiling DeepSeek-V4.1 T16 prefill Metal kernels")?;
         let is_m4 = lib.is_metal4();
+        let pair_lut_8k = build_t16_pair_lut_8k(dev)?;
+        let gather_x_sorted_bf16 = dev.create_pipeline(&lib, "dsv41_t16_gather_x_sorted_bf16")?;
         let gu_sc_r2 = [
             dev.create_pipeline(&lib, "dsv41_t16_k2_gu_prefill_sc_r2")?,
             dev.create_pipeline(&lib, "dsv41_t16_k3_gu_prefill_sc_r2")?,
@@ -809,6 +840,8 @@ impl Dsv41MetalT16Prefill {
         };
         let slot_combine_bf16 = dev.create_pipeline(&lib, "dsv41_t16_slot_combine_bf16")?;
         Ok(Self {
+            pair_lut_8k,
+            gather_x_sorted_bf16,
             gu_sc_r2,
             w2_ep_r4,
             gu_m4,
@@ -816,6 +849,32 @@ impl Dsv41MetalT16Prefill {
             slot_combine_bf16,
             _lib: lib,
         })
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "T16 gather_x_sorted ABI")]
+    pub(super) fn gather_x_sorted(
+        &self,
+        cmd: &mut MetalCmdEncoder,
+        x_rot: (&MetalBuffer, u64),
+        sorted_tok_slot: (&MetalBuffer, u64),
+        x_sorted: (&MetalBuffer, u64),
+        num_tokens: usize,
+        topk: usize,
+        hidden_dim: usize,
+    ) {
+        let total_slots = (num_tokens * topk) as u32;
+        let n_vec4 = (hidden_dim as u32).div_ceil(4);
+        cmd.dispatch(
+            &self.gather_x_sorted_bf16,
+            (n_vec4.div_ceil(128), total_slots, 1),
+            (128, 1, 1),
+            &[x_rot, sorted_tok_slot, x_sorted],
+            Some(&T16GatherSortedParams {
+                total_slots,
+                topk: topk as u32,
+                hidden_dim: hidden_dim as u32,
+            }),
+        );
     }
 
     #[expect(clippy::too_many_arguments, reason = "T16 prefill Gate+Up ABI")]
@@ -844,6 +903,7 @@ impl Dsv41MetalT16Prefill {
     ) {
         let k_idx = (k_bits - 2) as usize;
         let use_m4 = self.gu_m4[k_idx].is_some() && num_tokens >= T16_M4_MIN_BC as usize;
+        let _ = lut;
         let bufs = [
             x_rot,
             unique_expert_ids,
@@ -854,7 +914,7 @@ impl Dsv41MetalT16Prefill {
             w_gate_s,
             w_up_q,
             w_up_s,
-            lut,
+            (&self.pair_lut_8k, 0),
             expert_hidden,
         ];
         // Bucket A: zero-TG scalar R=2 (8 rows/TG) for cold/medium experts (bc < 8, or all if !M4).
@@ -924,6 +984,7 @@ impl Dsv41MetalT16Prefill {
     ) {
         let k_idx = (k_bits - 2) as usize;
         let use_m4 = self.w2_m4[k_idx].is_some() && num_tokens >= T16_M4_MIN_BC as usize;
+        let _ = lut;
         let bufs = [
             eh_rot,
             topk_weights,
@@ -933,7 +994,7 @@ impl Dsv41MetalT16Prefill {
             num_unique_out,
             w2_q,
             w2_s,
-            lut,
+            (&self.pair_lut_8k, 0),
             slot_out,
         ];
         // Bucket A: 1x-read expert-parallel zero-TG scalar R=4 (16 rows/TG) for bc < 8.

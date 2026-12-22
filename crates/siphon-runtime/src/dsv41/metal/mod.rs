@@ -15,6 +15,7 @@
 //! - Built-in GPU-resident DSpark drafter ([`Dsv41MetalDSpark`]) and unified speculative decoding
 //!   session ([`Dsv41MetalSpecSession`]) supporting Plain, DSpark, Prompt Lookup, and Hybrid modes.
 
+mod batch_decode;
 mod dspark;
 mod engine;
 mod engine_forward;
@@ -35,6 +36,7 @@ use crate::dsv41::Dsv41Config;
 use crate::nvfp4_host::bf16_bits_to_f32;
 use half::bf16;
 
+pub use batch_decode::Dsv41MetalBatchSession;
 pub use dspark::Dsv41MetalDSpark;
 pub use engine::Dsv41MetalEngine;
 pub use kernels::Dsv41MetalKernels;

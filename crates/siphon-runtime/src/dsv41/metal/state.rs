@@ -6,7 +6,6 @@ use super::kernels::MetalMoeCsrScratch;
 use crate::dsv41::Dsv41Config;
 use crate::engram::NgramHashState;
 use crate::metal::device::{MetalBuffer, MetalDevice};
-use crate::prompt_lookup::PROMPT_LOOKUP_BURST_MAX_DRAFT;
 
 /// Per-layer Metal KV, SWA ring, Compressor, and Indexer cache state.
 pub(super) struct MetalLayerKvState {
@@ -294,7 +293,7 @@ impl MetalScratchArena {
         n_engram_layers: usize,
         initial_seq: usize,
     ) -> Result<Self> {
-        let cap_seq = initial_seq.max(PROMPT_LOOKUP_BURST_MAX_DRAFT + 1);
+        let cap_seq = initial_seq.max(1);
         let d = cfg.hidden_size;
         let hc = cfg.hc_mult;
         let hd = cfg.head_dim;

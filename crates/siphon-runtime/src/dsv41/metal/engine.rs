@@ -538,6 +538,21 @@ impl Dsv41MetalEngine {
 
     /// Allocates a fresh per-sequence [`Dsv41MetalState`] with persistent scratch arena.
     pub fn new_state(&self) -> Result<Dsv41MetalState> {
+        self.new_state_with_scratch_cap(PROMPT_LOOKUP_BURST_MAX_DRAFT + 1)
+    }
+
+    pub(super) fn new_scratch_arena(&self, init_seq: usize) -> Result<MetalScratchArena> {
+        let cfg = &self.config;
+        let n_eng = self.layers.iter().filter(|l| l.engram.is_some()).count();
+        let max_engram_in = if n_eng > 0 {
+            cfg.engram_max_ngram_size.saturating_sub(1) * cfg.engram_n_heads * cfg.engram_head_dim
+        } else {
+            0
+        };
+        MetalScratchArena::new(&self.dev, cfg, max_engram_in, n_eng, init_seq)
+    }
+
+    pub(super) fn new_state_with_scratch_cap(&self, init_seq: usize) -> Result<Dsv41MetalState> {
         let cfg = &self.config;
         let mut layers = Vec::with_capacity(self.layers.len());
         let mut win_undo = Vec::with_capacity(self.layers.len());
@@ -545,7 +560,7 @@ impl Dsv41MetalEngine {
         let mut win_undo_s = Vec::with_capacity(self.layers.len());
         let mut comp_kv_undo = Vec::with_capacity(self.layers.len());
         let mut comp_score_undo = Vec::with_capacity(self.layers.len());
-        let init_steps = PROMPT_LOOKUP_BURST_MAX_DRAFT + 1;
+        let init_steps = init_seq.max(1);
         let init_undo = init_steps * cfg.head_dim * size_of::<u16>();
         let init_undo_q = init_steps * (cfg.head_dim / 2);
         let init_undo_s = init_steps * (cfg.head_dim / 16);
@@ -578,18 +593,7 @@ impl Dsv41MetalEngine {
         }
 
         let n_eng = self.layers.iter().filter(|l| l.engram.is_some()).count();
-        let max_engram_in = if n_eng > 0 {
-            cfg.engram_max_ngram_size.saturating_sub(1) * cfg.engram_n_heads * cfg.engram_head_dim
-        } else {
-            0
-        };
-        let scratch = Box::new(MetalScratchArena::new(
-            &self.dev,
-            cfg,
-            max_engram_in,
-            n_eng,
-            PROMPT_LOOKUP_BURST_MAX_DRAFT + 1,
-        )?);
+        let scratch = Box::new(self.new_scratch_arena(init_seq)?);
         let engram_hash = if n_eng > 0 {
             if let Some(layout) = cfg.engram_layout()? {
                 let (tmap, csize) = self.engram_token_map.as_ref().ok_or_else(|| {

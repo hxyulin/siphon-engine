@@ -35,6 +35,7 @@ impl Dsv41MetalEngine {
                 start_pos,
                 capture,
                 MetalForwardMode::HostFull,
+                None,
             )?
             .output)
     }
@@ -42,6 +43,7 @@ impl Dsv41MetalEngine {
     /// Unified Metal stage forward supporting both full host logits and zero-overhead GPU argmax.
     #[expect(
         clippy::too_many_lines,
+        clippy::too_many_arguments,
         clippy::similar_names,
         reason = "orchestrates single-command-buffer Metal forward across Engram, mHC, SWA/Compressor/Indexer/SparseAttn, MoE, and LM head"
     )]
@@ -53,6 +55,7 @@ impl Dsv41MetalEngine {
         start_pos: usize,
         capture: &Dsv41CaptureOpts,
         fwd_mode: MetalForwardMode,
+        next_engram_prefetch: Option<&[u32]>,
     ) -> Result<FastMetalStageResult> {
         let cfg = &self.config;
         let dev = &self.dev;
@@ -250,6 +253,20 @@ impl Dsv41MetalEngine {
                         .copy_from_slice(src_b);
                     eng_slot_offsets[li] = Some(byte_off as u64);
                     cursor_u16 += total_elems;
+                }
+            }
+            // Overlap the NEXT prefill chunk's disk Engram reads with THIS chunk's GPU execution!
+            if let Some(next_toks) = next_engram_prefetch
+                && !next_toks.is_empty()
+            {
+                let next_start = start_pos + seq_len;
+                for lw in &self.layers {
+                    if let Some(ref eng) = lw.engram
+                        && let Dsv41EngramTable::Disk { store, .. } = &eng.table
+                    {
+                        let _ =
+                            store.prefetch_for_tokens(lw.layer_id, eh, next_toks, next_start, None);
+                    }
                 }
             }
         }

@@ -929,7 +929,7 @@ struct Fp8GateUpM4Params {
 }
 
 /// Minimum token batch size at which Metal 4 Neural Accelerator FP8 GEMMs replace scalar `t8`.
-const FP8_M4_MIN_M: usize = 24;
+const FP8_M4_MIN_M: usize = 12;
 
 #[repr(C)]
 #[derive(Clone, Copy)]

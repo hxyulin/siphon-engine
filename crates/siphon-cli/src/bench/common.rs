@@ -1825,7 +1825,9 @@ pub(super) fn run_dsv41_bench(
     // Single-node DeepSeek-V4.1 benchmark (CUDA, Apple Silicon Metal, or CPU) with full speculator support.
     #[cfg(target_os = "macos")]
     if backend == siphon::BackendKind::Metal {
-        use siphon_runtime::dsv41::{Dsv41MetalEngine, Dsv41MetalSpecSession};
+        use siphon_runtime::dsv41::{
+            Dsv41MetalBatchSession, Dsv41MetalEngine, Dsv41MetalSpecSession,
+        };
         let engine = Arc::new(Dsv41MetalEngine::load_dir_streaming_with_options(
             &args.model_dir,
             0,
@@ -1833,6 +1835,70 @@ pub(super) fn run_dsv41_bench(
             engram_cache_bytes,
             metal_opts,
         )?);
+        if args.batch > 1 {
+            let bsz = args.batch;
+            let mut batch = Dsv41MetalBatchSession::new(Arc::clone(&engine), bsz)?;
+            let t_pre = Instant::now();
+            let first0 = batch.prefill_stream(0, &prompt_ids)?;
+            let pre_dt = t_pre.elapsed().as_secs_f64();
+            for b in 1..bsz {
+                batch.clone_stream_state(0, b)?;
+            }
+            let (kv_b, sc_b) = batch.kv_and_scratch_bytes();
+            eprintln!(
+                "{} | batch B={bsz} kv={:.2} GiB scratch={:.2} GiB",
+                engine.mem_stats(None, None).format_summary(),
+                kv_b as f64 / (1024.0 * 1024.0 * 1024.0),
+                sc_b as f64 / (1024.0 * 1024.0 * 1024.0),
+            );
+            let mut cur_toks = vec![first0; bsz];
+            let mut history0 = vec![first0];
+            let decode_steps = args.steps.saturating_sub(1);
+            let t_dec = Instant::now();
+            for _ in 0..decode_steps {
+                cur_toks = batch.step_batch_greedy(&cur_toks)?;
+                history0.push(cur_toks[0]);
+            }
+            let dec_dt = t_dec.elapsed().as_secs_f64();
+            let total_toks = decode_steps * bsz;
+            let agg_tps = total_toks as f64 / dec_dt.max(1e-9);
+            let per_stream_tps = decode_steps as f64 / dec_dt.max(1e-9);
+            let ms_per_step = dec_dt * 1e3 / decode_steps.max(1) as f64;
+            println!(
+                "DeepSeek-V4.1 Metal Batched (B={bsz}, kv_nvfp4={}, int8_lm_head={}) | Prefill(1x): {} tok in {:.3}s ({:.1} tok/s) | Decode: {} steps x B={} = {} tok in {:.3}s | {:.2} tok/s agg ({:.2} tok/s/stream, {:.2} ms/step)",
+                metal_opts.kv_nvfp4,
+                metal_opts.int8_lm_head,
+                prompt_ids.len(),
+                pre_dt,
+                prompt_ids.len() as f64 / pre_dt.max(1e-9),
+                decode_steps,
+                bsz,
+                total_toks,
+                dec_dt,
+                agg_tps,
+                per_stream_tps,
+                ms_per_step,
+            );
+            if args.check_batch_parity {
+                let mut ref_sess = Dsv41MetalSpecSession::new(engine, Dsv41SpecMode::None)?;
+                let ref_first = ref_sess.prefill(&prompt_ids)?;
+                let mut ref_hist = vec![ref_first];
+                while ref_hist.len() < args.steps {
+                    let c = ref_sess.step_round(args.steps - ref_hist.len())?;
+                    ref_hist.extend_from_slice(&c);
+                }
+                ref_hist.truncate(args.steps);
+                anyhow::ensure!(
+                    history0 == ref_hist,
+                    "batch parity mismatch: batch[0]={history0:?} != single={ref_hist:?}"
+                );
+                println!(
+                    "Batch parity check PASSED (exact match across {args_steps} tokens)!",
+                    args_steps = ref_hist.len()
+                );
+            }
+            return Ok(());
+        }
         let (spec_mode, spec_policy, _pipespec_override) =
             resolve_dsv41_spec_options(&args.spec, false, engine.has_dspark())?;
         let has_dspark = engine.has_dspark();

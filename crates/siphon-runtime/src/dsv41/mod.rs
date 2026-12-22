@@ -43,8 +43,9 @@ pub use dfly2::{
 pub use dspark::{DSparkDraftOutput, DSparkDrafter, DSparkState};
 #[cfg(target_os = "macos")]
 pub use metal::{
-    Dsv41MetalDSpark, Dsv41MetalEmbedStore, Dsv41MetalEngine, Dsv41MetalKernels,
-    Dsv41MetalMemStats, Dsv41MetalOptions, Dsv41MetalSpecSession, Dsv41MetalState,
+    Dsv41MetalBatchSession, Dsv41MetalDSpark, Dsv41MetalEmbedStore, Dsv41MetalEngine,
+    Dsv41MetalKernels, Dsv41MetalMemStats, Dsv41MetalOptions, Dsv41MetalSpecSession,
+    Dsv41MetalState,
 };
 pub use pp_net::{
     Dsv41Stage0Client, Dsv41Stage0Info, Dsv41Stage0Server, Dsv41WireFormat,
