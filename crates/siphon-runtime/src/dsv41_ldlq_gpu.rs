@@ -268,6 +268,9 @@ pub(crate) struct GpuLdlqKernels {
     chunk_t16_k6: CudaFunction,
     chunk_t16_k7: CudaFunction,
     chunk_t16_k8: CudaFunction,
+    chunk_t16_s12_k2: CudaFunction,
+    chunk_t16_s12_k3: CudaFunction,
+    chunk_t16_s12_k4: CudaFunction,
     t16_gain_stats: CudaFunction,
     cross_chunk_gemm: CudaFunction,
 }
@@ -326,6 +329,15 @@ impl GpuLdlqKernels {
             chunk_t16_k8: module
                 .load_function("laminar_ldlq_chunk_t16_k8")
                 .context("loading laminar_ldlq_chunk_t16_k8")?,
+            chunk_t16_s12_k2: module
+                .load_function("laminar_ldlq_chunk_t16_s12_k2")
+                .context("loading laminar_ldlq_chunk_t16_s12_k2")?,
+            chunk_t16_s12_k3: module
+                .load_function("laminar_ldlq_chunk_t16_s12_k3")
+                .context("loading laminar_ldlq_chunk_t16_s12_k3")?,
+            chunk_t16_s12_k4: module
+                .load_function("laminar_ldlq_chunk_t16_s12_k4")
+                .context("loading laminar_ldlq_chunk_t16_s12_k4")?,
             t16_gain_stats: module
                 .load_function("laminar_ldlq_t16_gain_stats")
                 .context("loading laminar_ldlq_t16_gain_stats")?,
@@ -1015,6 +1027,7 @@ impl GpuLdlqKernels {
         in_dim: usize,
         group_shift: u32,
         output_gain: OutputGainMode,
+        t16_codebook: crate::dsv41_pack::T16Codebook,
     ) -> Result<(Vec<u8>, Vec<u8>, bool)> {
         ensure!(
             group_shift == 8,
@@ -1035,6 +1048,24 @@ impl GpuLdlqKernels {
             cb_gpu_opt.is_none(),
             "quantize_nvfp4_slab_unweighted is for trellis formats (T16/QTIP)"
         );
+
+        let s12_fn = if t16_codebook == crate::dsv41_pack::T16Codebook::GaussS12 {
+            match fmt {
+                MoeMatrixFormat::T16K2 => Some(&self.chunk_t16_s12_k2),
+                MoeMatrixFormat::T16K3 => Some(&self.chunk_t16_s12_k3),
+                MoeMatrixFormat::T16K4 => Some(&self.chunk_t16_s12_k4),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let eff_cb_flag = if s12_fn.is_some() {
+            siphon_kernels::T16_GAUSS_S12_FLAG
+        } else if t16_codebook != crate::dsv41_pack::T16Codebook::BatesS10 && fmt.is_t16() {
+            siphon_kernels::T16_GAUSS_S10_FLAG
+        } else {
+            0u32
+        };
 
         let n_chunks = in_dim / 256;
         let row_code_bytes = n_chunks * chunk_bytes;
@@ -1077,6 +1108,13 @@ impl GpuLdlqKernels {
             Some(stream.clone_htod(&eye256)?)
         };
         let l_ptr = d_eye_opt.as_ref().map_or(0u64, |d| d.device_ptr(stream).0);
+        // Persistent backpointer scratch for S=12 Gaussian Viterbi (340 CTAs * 64 KiB = 21.25 MiB).
+        let s12_max_ctas = 340u32;
+        let d_bp_opt = if s12_fn.is_some() {
+            Some(stream.alloc_zeros::<u8>((s12_max_ctas as usize) * 65_536)?)
+        } else {
+            None
+        };
 
         for b0 in (0..n_experts).step_by(experts_per_batch) {
             let b1 = (b0 + experts_per_batch).min(n_experts);
@@ -1108,27 +1146,59 @@ impl GpuLdlqKernels {
             // SAFETY: exact ABI match for `laminar_ldlq_dequant_fwht256_nvfp4`.
             unsafe { dq_args.launch(stream, &self.dequant_fwht256, dq_cfg) }?;
 
-            let chunk_cfg = LaunchConfig {
-                grid_dim: ((rows as u32).div_ceil(rows_per_cta), 1, 1),
-                block_dim: (threads_per_cta, 1, 1),
-                shared_mem_bytes: 0,
-            };
-            for ch in 0..n_chunks {
-                let mut ch_args = KernelArgs::default();
-                ch_args
-                    .arg(d_w_rot.device_ptr(stream).0)
-                    .arg(0u64)
-                    .arg(l_ptr)
-                    .arg(0u64)
-                    .arg(0u64) // factor_idx = nullptr -> fid = 0
-                    .arg(d_codes.device_ptr(stream).0)
-                    .arg(d_scales.device_ptr(stream).0)
-                    .arg(0u64)
-                    .arg(rows as u32)
-                    .arg(in_dim as u32)
-                    .arg(ch as u32);
-                // SAFETY: exact 11-arg ABI match for `laminar_ldlq_chunk_{t16,qtip_v2}_k*`.
-                unsafe { ch_args.launch(stream, chunk_fn, chunk_cfg) }?;
+            if let (Some(f_s12), Some(d_bp)) = (s12_fn, d_bp_opt.as_ref()) {
+                let n_ctas = (rows as u32).min(s12_max_ctas).max(1);
+                let s12_cfg = LaunchConfig {
+                    grid_dim: (n_ctas, 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                for ch in 0..n_chunks {
+                    let mut ch_args = KernelArgs::default();
+                    ch_args
+                        .arg(d_w_rot.device_ptr(stream).0)
+                        .arg(0u64)
+                        .arg(0u64)
+                        .arg(0u64)
+                        .arg(0u64)
+                        .arg(d_bp.device_ptr(stream).0)
+                        .arg(d_codes.device_ptr(stream).0)
+                        .arg(d_scales.device_ptr(stream).0)
+                        .arg(0u64)
+                        .arg(rows as u32)
+                        .arg(in_dim as u32)
+                        .arg(ch as u32);
+                    // SAFETY: exact 12-arg ABI match for `laminar_ldlq_chunk_t16_s12_k{2,3,4}`.
+                    unsafe { ch_args.launch(stream, f_s12, s12_cfg) }?;
+                }
+            } else {
+                let chunk_cfg = LaunchConfig {
+                    grid_dim: ((rows as u32).div_ceil(rows_per_cta), 1, 1),
+                    block_dim: (threads_per_cta, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                let ch_flag = if eff_cb_flag == siphon_kernels::T16_GAUSS_S10_FLAG {
+                    siphon_kernels::T16_GAUSS_S10_FLAG
+                } else {
+                    0u32
+                };
+                for ch in 0..n_chunks {
+                    let mut ch_args = KernelArgs::default();
+                    ch_args
+                        .arg(d_w_rot.device_ptr(stream).0)
+                        .arg(0u64)
+                        .arg(l_ptr)
+                        .arg(0u64)
+                        .arg(0u64) // factor_idx = nullptr -> fid = 0
+                        .arg(d_codes.device_ptr(stream).0)
+                        .arg(d_scales.device_ptr(stream).0)
+                        .arg(0u64)
+                        .arg(rows as u32)
+                        .arg(in_dim as u32)
+                        .arg((ch as u32) | ch_flag);
+                    // SAFETY: exact 11-arg ABI match for `laminar_ldlq_chunk_{t16,qtip_v2}_k*`.
+                    unsafe { ch_args.launch(stream, chunk_fn, chunk_cfg) }?;
+                }
             }
 
             let h_codes = stream.clone_dtoh(&d_codes)?;
@@ -1145,7 +1215,7 @@ impl GpuLdlqKernels {
                     cb,
                     out_dim,
                     in_dim,
-                    k_bits,
+                    k_bits | eff_cb_flag,
                     output_gain,
                 )?;
             }

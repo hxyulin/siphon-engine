@@ -64,7 +64,7 @@ use gpu_quantizer::GpuAbsVqPacker;
 use recipes::MAX_MISC_SHARD_BYTES;
 pub use recipes::{
     DSV41_MANIFEST_FILENAME, DSV41_MANIFEST_FORMAT, Dsv41LayerQuantSpec, Dsv41PackOptions,
-    Dsv41PackRecipe, Dsv41PackSummary, Dsv41QuantManifest,
+    Dsv41PackRecipe, Dsv41PackSummary, Dsv41QuantManifest, T16Codebook,
 };
 use streaming_io::{
     HeaderEntry, IndexFile, IndexMetadata, PendingTensor, ShardReaderPool, StreamingShardWriter,
@@ -415,15 +415,139 @@ pub fn pack_dsv41_checkpoint(
 
     let mut writer = StreamingShardWriter::new(dst_dir)?;
 
-    // Helper to copy a group of untouched tensors and flush.
-    let copy_group = |keys: &[String], writer: &mut StreamingShardWriter| -> Result<()> {
+    // Helper to copy a group of untouched tensors (optionally quantizing `embed.weight` -> INT8
+    // or `head.weight` -> NVFP4 when requested) and flush.
+    let copy_group_with_opts = |keys: &[String],
+                                writer: &mut StreamingShardWriter,
+                                quant_embed_int8: bool,
+                                quant_head_nvfp4: bool|
+     -> Result<()> {
         if keys.is_empty() {
             return Ok(());
         }
         let mut pool = ShardReaderPool::new();
+        let mut skip_keys: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         for name in keys {
+            if skip_keys.contains(name) {
+                continue;
+            }
             let loc = &src_index.tensors[name];
             let data = pool.read_tensor_bytes(loc)?;
+            if quant_embed_int8
+                && name == "embed.weight"
+                && loc.dtype == "BF16"
+                && loc.shape.len() == 2
+            {
+                let rows = loc.shape[0];
+                let cols = loc.shape[1];
+                let mut q_bytes = vec![0u8; rows * cols];
+                let mut sc_bytes = Vec::with_capacity(rows * 4);
+                for r in 0..rows {
+                    let base = r * cols * 2;
+                    let mut max_abs = 0.0f32;
+                    for c in 0..cols {
+                        let bits = u16::from_le_bytes([data[base + c * 2], data[base + c * 2 + 1]]);
+                        max_abs = max_abs.max(half::bf16::from_bits(bits).to_f32().abs());
+                    }
+                    let sc = if max_abs > 1e-12 {
+                        max_abs / 127.0
+                    } else {
+                        1.0
+                    };
+                    let inv = if max_abs > 1e-12 {
+                        127.0 / max_abs
+                    } else {
+                        0.0
+                    };
+                    sc_bytes.extend_from_slice(&sc.to_le_bytes());
+                    let q_base = r * cols;
+                    for c in 0..cols {
+                        let bits = u16::from_le_bytes([data[base + c * 2], data[base + c * 2 + 1]]);
+                        let v = half::bf16::from_bits(bits).to_f32();
+                        q_bytes[q_base + c] =
+                            ((v * inv).round().clamp(-127.0, 127.0) as i8).cast_unsigned();
+                    }
+                }
+                writer.push_with_limit(
+                    "embed.weight".to_owned(),
+                    "I8".to_owned(),
+                    vec![rows, cols],
+                    q_bytes,
+                    MAX_MISC_SHARD_BYTES,
+                )?;
+                writer.push_with_limit(
+                    "embed.scale".to_owned(),
+                    "F32".to_owned(),
+                    vec![rows],
+                    sc_bytes,
+                    MAX_MISC_SHARD_BYTES,
+                )?;
+                continue;
+            }
+            if quant_head_nvfp4
+                && name == "head.weight"
+                && loc.shape.len() == 2
+                && loc.shape[1].is_multiple_of(16)
+            {
+                let out_dim = loc.shape[0];
+                let in_dim = loc.shape[1];
+                let lin_opt = match loc.dtype.as_str() {
+                    "F8_E4M3" | "U8" if src_index.tensors.contains_key("head.scale") => {
+                        let s_bytes = pool.read_tensor_bytes(&src_index.tensors["head.scale"])?;
+                        skip_keys.insert("head.scale".to_owned());
+                        Some(crate::dsv41::Dsv41LinearWeight::Fp8B32Ue8m0 {
+                            weight: data,
+                            scale: s_bytes,
+                            out_dim,
+                            in_dim,
+                        })
+                    }
+                    "BF16" => Some(crate::dsv41::Dsv41LinearWeight::Bf16 {
+                        data: data
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .map(|c| u16::from_le_bytes(*c))
+                            .collect(),
+                        out_dim,
+                        in_dim,
+                    }),
+                    _ => None,
+                };
+                if let Some(lin) = lin_opt
+                    && let crate::dsv41::Dsv41LinearWeight::Nvfp4 {
+                        weight,
+                        scale,
+                        gs2,
+                        out_dim,
+                        in_dim,
+                    } = crate::dsv41_eval::quantize_linear_to_nvfp4(&lin)?
+                {
+                    writer.push_with_limit(
+                        "head.weight".to_owned(),
+                        "U8".to_owned(),
+                        vec![out_dim, in_dim / 2],
+                        weight,
+                        MAX_MISC_SHARD_BYTES,
+                    )?;
+                    writer.push_with_limit(
+                        "head.weight_scale".to_owned(),
+                        "F8_E4M3".to_owned(),
+                        vec![out_dim, in_dim / 16],
+                        scale,
+                        MAX_MISC_SHARD_BYTES,
+                    )?;
+                    writer.push_with_limit(
+                        "head.weight_scale_2".to_owned(),
+                        "F32".to_owned(),
+                        vec![1],
+                        gs2.to_le_bytes().to_vec(),
+                        MAX_MISC_SHARD_BYTES,
+                    )?;
+                    continue;
+                }
+                continue;
+            }
             writer.push_with_limit(
                 name.clone(),
                 loc.dtype.clone(),
@@ -435,10 +559,17 @@ pub fn pack_dsv41_checkpoint(
         writer.flush_shard()?;
         Ok(())
     };
+    let copy_group = |keys: &[String], writer: &mut StreamingShardWriter| -> Result<()> {
+        copy_group_with_opts(keys, writer, false, false)
+    };
+    let is_mac_v23 = matches!(
+        opts.recipe,
+        Dsv41PackRecipe::T16Knapsack102GMacV2 | Dsv41PackRecipe::T16Knapsack102GMacV3
+    );
 
     // 1. Embed (included on first stage AND last stage so Stage 1 DSpark/DFly-2 has local embed!)
     if is_first_stage {
-        copy_group(&embed_keys, &mut writer)?;
+        copy_group_with_opts(&embed_keys, &mut writer, opts.int8_embed, false)?;
         if opts.include_vision {
             copy_group(&vision_keys, &mut writer)?;
         }
@@ -448,7 +579,7 @@ pub fn pack_dsv41_checkpoint(
             .filter(|k| k.as_str() == "embed.weight")
             .cloned()
             .collect();
-        copy_group(&embed_only, &mut writer)?;
+        copy_group_with_opts(&embed_only, &mut writer, opts.int8_embed, false)?;
     }
 
     // 2. Stream each selected backbone layer one shard at a time.
@@ -519,7 +650,8 @@ pub fn pack_dsv41_checkpoint(
         //     pack eligible dense projections (`wq_b`, `wo_a`, `wo_b`, `shared_experts.{w1,w2,w3}`)
         //     to native ModelOpt NVFP4 (`4.50 bpw`) when `opts.recipe.quantizes_dense_nvfp4()`.
         if let Some(non_exp) = layer_non_expert.get(&l) {
-            let quant_dense_nvfp4 = opts.recipe.quantizes_dense_nvfp4();
+            let quant_dense_nvfp4 = opts.recipe.quantizes_dense_nvfp4()
+                && !(is_mac_v23 && (l == 0 || l == 1 || l + 1 == num_hidden_layers));
             let mut skipped_scales: std::collections::BTreeSet<String> =
                 std::collections::BTreeSet::new();
             let is_dense_nvfp4_target = |weight_key: &str| -> bool {
@@ -640,6 +772,7 @@ pub fn pack_dsv41_checkpoint(
                     gpu_packer.as_ref(),
                     ldlq_factors.as_ref(),
                     &opts.ldlq,
+                    opts.t16_codebook,
                 )?;
                 let mut q3 = pack_layer_expert_proj_to_weight(
                     l,
@@ -653,6 +786,7 @@ pub fn pack_dsv41_checkpoint(
                     gpu_packer.as_ref(),
                     ldlq_factors.as_ref(),
                     &opts.ldlq,
+                    opts.t16_codebook,
                 )?;
                 let mut q2 = pack_layer_expert_proj_to_weight(
                     l,
@@ -666,6 +800,7 @@ pub fn pack_dsv41_checkpoint(
                     gpu_packer.as_ref(),
                     ldlq_factors.as_ref(),
                     &opts.ldlq,
+                    opts.t16_codebook,
                 )?;
                 let _ = crate::dsv41_scale_distill::distill_layer_moe_scales(
                     &dctx.cfg,
@@ -684,6 +819,7 @@ pub fn pack_dsv41_checkpoint(
                         &format!("layers.{l}.ffn"),
                         proj,
                         ew,
+                        opts.t16_ue4m4_scales,
                         &mut writer,
                     )?;
                 }
@@ -702,6 +838,8 @@ pub fn pack_dsv41_checkpoint(
                         gpu_packer.as_ref(),
                         ldlq_factors.as_ref(),
                         &opts.ldlq,
+                        opts.t16_codebook,
+                        opts.t16_ue4m4_scales,
                     )?;
                 }
             }
@@ -713,6 +851,9 @@ pub fn pack_dsv41_checkpoint(
                     w3: w3_fmt,
                     w2: w2_fmt,
                     group_shift,
+                    t16_codebook: (w1_fmt.is_t16() || w3_fmt.is_t16() || w2_fmt.is_t16())
+                        .then_some(opts.t16_codebook)
+                        .filter(|&cb| cb != T16Codebook::BatesS10),
                 },
             );
         }
@@ -734,7 +875,7 @@ pub fn pack_dsv41_checkpoint(
     //    `mtp.{m}.ffn.experts.*` to T16 K=2..=8 while preserving all non-expert MTP weights).
     let mut manifest_mtp_layers = BTreeMap::new();
     if is_last_stage {
-        copy_group(&head_keys, &mut writer)?;
+        copy_group_with_opts(&head_keys, &mut writer, false, is_mac_v23)?;
         if let Some(mtp_fmt) = mtp_t16_fmt
             && !mtp_keys.is_empty()
         {
@@ -761,6 +902,9 @@ pub fn pack_dsv41_checkpoint(
                     &mut writer,
                     gpu_packer.as_ref(),
                     &mtp_ldlq_cfg,
+                    opts.t16_codebook,
+                    opts.t16_ue4m4_scales,
+                    is_mac_v23,
                 )?;
                 if packed {
                     manifest_mtp_layers.insert(
@@ -770,6 +914,8 @@ pub fn pack_dsv41_checkpoint(
                             w3: mtp_fmt,
                             w2: mtp_fmt,
                             group_shift: 8,
+                            t16_codebook: (opts.t16_codebook != T16Codebook::BatesS10)
+                                .then_some(opts.t16_codebook),
                         },
                     );
                 }
@@ -824,8 +970,11 @@ pub fn pack_dsv41_checkpoint(
         layers: manifest_layers,
         mtp_layers: manifest_mtp_layers,
         engram_shards,
-        t16_state_bits: has_t16.then_some(10),
+        t16_state_bits: has_t16.then_some(opts.t16_codebook.state_bits()),
         t16_mul: has_t16.then(|| "0x9597".to_owned()),
+        t16_codebook: has_t16
+            .then_some(opts.t16_codebook)
+            .filter(|&cb| cb != T16Codebook::BatesS10),
         output_gain_correction,
     };
     let manifest_json = serde_json::to_string_pretty(&manifest)?;
@@ -861,6 +1010,8 @@ fn pack_layer_expert_proj(
     gpu_packer: Option<&GpuAbsVqPacker>,
     ldlq_factors: Option<&LayerLdlqFactors>,
     ldlq_cfg: &Dsv41LdlqConfig,
+    t16_codebook: T16Codebook,
+    t16_ue4m4_scales: bool,
 ) -> Result<()> {
     let ew = pack_layer_expert_proj_to_weight(
         layer_id,
@@ -874,8 +1025,15 @@ fn pack_layer_expert_proj(
         gpu_packer,
         ldlq_factors,
         ldlq_cfg,
+        t16_codebook,
     )?;
-    push_expert_weight_to_writer(&format!("layers.{layer_id}.ffn"), proj, ew, writer)
+    push_expert_weight_to_writer(
+        &format!("layers.{layer_id}.ffn"),
+        proj,
+        ew,
+        t16_ue4m4_scales,
+        writer,
+    )
 }
 
 #[expect(
@@ -895,6 +1053,7 @@ fn pack_layer_expert_proj_to_weight(
     gpu_packer: Option<&GpuAbsVqPacker>,
     ldlq_factors: Option<&LayerLdlqFactors>,
     ldlq_cfg: &Dsv41LdlqConfig,
+    t16_codebook: T16Codebook,
 ) -> Result<crate::dsv41::Dsv41ExpertWeight> {
     use crate::dsv41::Dsv41ExpertWeight as Ew;
     let first_weight_key = exp_map
@@ -1006,7 +1165,7 @@ fn pack_layer_expert_proj_to_weight(
 
     let n_rows = n_experts * out_dim;
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-    let _ = gpu_packer;
+    let _ = (gpu_packer, t16_codebook);
     match target_fmt {
         MoeMatrixFormat::AbsVq4d256
         | MoeMatrixFormat::AbsVq4096
@@ -1145,6 +1304,7 @@ fn pack_layer_expert_proj_to_weight(
                             in_dim,
                             group_shift,
                             gpu_gain,
+                            t16_codebook,
                         )?
                     } else if let Some(k_bits) = target_fmt.qtip_v2_k_bits() {
                         let (c, s) = crate::qtip::quantize_nvfp4_slab_to_qtip_v2(
@@ -1494,6 +1654,7 @@ fn push_expert_weight_to_writer(
     ffn_prefix: &str,
     proj: &str,
     ew: crate::dsv41::Dsv41ExpertWeight,
+    t16_ue4m4_scales: bool,
     writer: &mut StreamingShardWriter,
 ) -> Result<()> {
     use crate::dsv41::Dsv41ExpertWeight as Ew;
@@ -1658,19 +1819,33 @@ fn push_expert_weight_to_writer(
             group_shift,
         } => {
             let row_code_bytes = codes.len() / (num_experts * out_dim).max(1);
-            let s_bytes: Vec<u8> = scales.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let gshift = group_shift & 0x1FFF_FFFF;
             writer.push(
                 format!("{ffn_prefix}.experts.{proj}.weight"),
                 "U8".to_owned(),
                 vec![num_experts, out_dim, row_code_bytes],
                 codes,
             );
-            writer.push(
-                format!("{ffn_prefix}.experts.{proj}.scale"),
-                "F16".to_owned(),
-                vec![num_experts, out_dim, in_dim >> group_shift],
-                s_bytes,
-            );
+            if t16_ue4m4_scales {
+                let s_bytes: Vec<u8> = scales
+                    .iter()
+                    .map(|&v| siphon_kernels::t16_f32_to_ue4m4(half::f16::from_bits(v).to_f32()))
+                    .collect();
+                writer.push(
+                    format!("{ffn_prefix}.experts.{proj}.scale"),
+                    "U8".to_owned(),
+                    vec![num_experts, out_dim, in_dim >> gshift],
+                    s_bytes,
+                );
+            } else {
+                let s_bytes: Vec<u8> = scales.iter().flat_map(|v| v.to_le_bytes()).collect();
+                writer.push(
+                    format!("{ffn_prefix}.experts.{proj}.scale"),
+                    "F16".to_owned(),
+                    vec![num_experts, out_dim, in_dim >> gshift],
+                    s_bytes,
+                );
+            }
         }
         Ew::Bf16 { .. } | Ew::Mxfp4 { .. } => {
             bail!("unsupported expert weight variant in DeepSeek-V4.1 packer")

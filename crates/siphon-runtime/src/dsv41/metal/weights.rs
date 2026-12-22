@@ -1729,16 +1729,33 @@ impl MetalMoeWeights {
         )?;
 
         let (experts_w1, experts_w2, experts_w3) = if let Some(spec) = packed_spec {
-            let gs = spec.group_shift;
             (
                 MetalExpertWeight::load_packed_slab_from_reader(
-                    dev, pool, reader, prefix, "w1", spec.w1, gs,
+                    dev,
+                    pool,
+                    reader,
+                    prefix,
+                    "w1",
+                    spec.w1,
+                    spec.effective_group_shift(spec.w1),
                 )?,
                 MetalExpertWeight::load_packed_slab_from_reader(
-                    dev, pool, reader, prefix, "w2", spec.w2, gs,
+                    dev,
+                    pool,
+                    reader,
+                    prefix,
+                    "w2",
+                    spec.w2,
+                    spec.effective_group_shift(spec.w2),
                 )?,
                 MetalExpertWeight::load_packed_slab_from_reader(
-                    dev, pool, reader, prefix, "w3", spec.w3, gs,
+                    dev,
+                    pool,
+                    reader,
+                    prefix,
+                    "w3",
+                    spec.w3,
+                    spec.effective_group_shift(spec.w3),
                 )?,
             )
         } else {

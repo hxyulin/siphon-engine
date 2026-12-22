@@ -22,7 +22,9 @@ use siphon_runtime::{
         DEFAULT_LDLQ_CALIBRATION_CORPUS, DEFAULT_LDLQ_COMP_ALPHA, DEFAULT_LDLQ_COMP_DAMP,
         DEFAULT_LDLQ_HW2_SHRINKAGE, Dsv41LdlqConfig, OutputGainMode,
     },
-    dsv41_pack::{Dsv41PackOptions, Dsv41PackRecipe, pack_dfly2_dir, pack_dsv41_checkpoint},
+    dsv41_pack::{
+        Dsv41PackOptions, Dsv41PackRecipe, T16Codebook, pack_dfly2_dir, pack_dsv41_checkpoint,
+    },
     dsv41_scale_distill::ScaleDistillMode,
 };
 
@@ -71,6 +73,8 @@ const DSV41_PACK_RECIPES: &[&str] = &[
     "t16-92g-pro",
     "t16-92g",
     "t16-102g-mac",
+    "t16-102g-mac-v2",
+    "t16-102g-mac-v3",
     "t16-102g",
     "t16-124g-knapsack",
     "t16-124g",
@@ -156,6 +160,8 @@ pub(crate) fn pack_command() -> Command {
                     "t16-92g-pro",
                     "t16-92g",
                     "t16-102g-mac",
+                    "t16-102g-mac-v2",
+                    "t16-102g-mac-v3",
                     "t16-102g",
                     "t16-124g-knapsack",
                     "t16-124g",
@@ -199,6 +205,25 @@ pub(crate) fn pack_command() -> Command {
                 .long("repack-mtp-only")
                 .action(ArgAction::SetTrue)
                 .help("Fast ~15-20s repack of an already-packed DeepSeek-V4.1 checkpoint: hardlink unchanged backbone shards and rewrite ONLY mtp.* shards with --mtp-t16"),
+        )
+        .arg(
+            Arg::new("t16_codebook")
+                .long("t16-codebook")
+                .value_name("CB")
+                .value_parser(["bates-s10", "gauss-s10", "gauss-s12"])
+                .help("T16 trellis codebook variant: bates-s10 (default), gauss-s10 (+0.20 dB), or gauss-s12 (+0.32 dB, 4096-state)"),
+        )
+        .arg(
+            Arg::new("t16_ue4m4_scales")
+                .long("t16-ue4m4-scales")
+                .action(ArgAction::SetTrue)
+                .help("Store T16 chunk scales as 1-byte UE4M4 (U8) instead of F16 (-1.98 GiB, -0.003 dB; enabled by default for t16-102g-mac-v3)"),
+        )
+        .arg(
+            Arg::new("int8_embed")
+                .long("int8-embed")
+                .action(ArgAction::SetTrue)
+                .help("Quantize BF16 embed.weight to rowwise symmetric INT8 (-0.61 GiB; enabled by default for t16-102g-mac-v3)"),
         )
         .arg(
             Arg::new("dfly2")
@@ -337,6 +362,8 @@ pub(crate) fn eval_dsv41_command() -> Command {
                     "t16-92g-pro",
                     "t16-92g",
                     "t16-102g-mac",
+                    "t16-102g-mac-v2",
+                    "t16-102g-mac-v3",
                     "t16-102g",
                     "t16-124g-knapsack",
                     "t16-124g",
@@ -615,6 +642,12 @@ pub(crate) fn run_pack(mut matches: clap::ArgMatches) -> Result<()> {
     let only_matrix = matches.remove_one::<String>("only_matrix");
     let mtp_t16 = matches.remove_one::<u32>("mtp_t16");
     let repack_mtp_only = matches.get_flag("repack_mtp_only");
+    let t16_codebook_opt = matches
+        .remove_one::<String>("t16_codebook")
+        .map(|s| T16Codebook::parse(&s))
+        .transpose()?;
+    let t16_ue4m4_scales_flag = matches.get_flag("t16_ue4m4_scales");
+    let int8_embed_flag = matches.get_flag("int8_embed");
     let dfly2_flag = matches.get_flag("dfly2");
     let absvq_experts = matches.get_flag("absvq_experts");
     let ldlq_flag = matches.get_flag("ldlq");
@@ -693,6 +726,15 @@ pub(crate) fn run_pack(mut matches: clap::ArgMatches) -> Result<()> {
         }
         if repack_mtp_only {
             opts = opts.with_repack_mtp_only(true);
+        }
+        if let Some(cb) = t16_codebook_opt {
+            opts = opts.with_t16_codebook(cb);
+        }
+        if t16_ue4m4_scales_flag {
+            opts = opts.with_t16_ue4m4_scales(true);
+        }
+        if int8_embed_flag {
+            opts = opts.with_int8_embed(true);
         }
         if ldlq_flag {
             opts = opts.with_ldlq(

@@ -959,7 +959,7 @@ impl Dsv41ExpertWeight {
                     x_rot[ch * 256..(ch + 1) * 256].copy_from_slice(&blk);
                 }
                 let q_row_len = n_chunks * crate::t16::t16_chunk_bytes(k_bits);
-                let s_row_len = *in_dim >> *group_shift;
+                let s_row_len = *in_dim >> (*group_shift & 0x1FFF_FFFF);
                 let row_base = expert_idx * *out_dim;
                 for (r, dst) in out.iter_mut().enumerate().take(*out_dim) {
                     let gr = row_base + r;
@@ -2334,7 +2334,7 @@ impl SafetensorsShardIndex {
                     prefix,
                     "w1",
                     spec.w1,
-                    spec.group_shift,
+                    spec.effective_group_shift(spec.w1),
                     moe_inter,
                     hidden_size,
                     num_experts,
@@ -2343,7 +2343,7 @@ impl SafetensorsShardIndex {
                     prefix,
                     "w2",
                     spec.w2,
-                    spec.group_shift,
+                    spec.effective_group_shift(spec.w2),
                     hidden_size,
                     moe_inter,
                     num_experts,
@@ -2352,7 +2352,7 @@ impl SafetensorsShardIndex {
                     prefix,
                     "w3",
                     spec.w3,
-                    spec.group_shift,
+                    spec.effective_group_shift(spec.w3),
                     moe_inter,
                     hidden_size,
                     num_experts,

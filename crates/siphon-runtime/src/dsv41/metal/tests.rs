@@ -2225,3 +2225,143 @@ fn dsv41_metal_nvfp4_fast_dense_and_lm_head_matches_cpu() {
     eprintln!("[nvfp4_fast] m=1 decode: cos={cos1:.6} max_diff={diff1:.5}");
     assert!(cos1 > 0.995, "nvfp4_fast m=1 decode cos too low: {cos1}");
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end synthetic CPU == Metal parity for T16 S=12 Gaussian across prefill, verify, and decode"
+)]
+fn dsv41_metal_matches_cpu_t16_gauss_s12_decode_verify_prefill() {
+    use crate::t16::{T16_GAUSS_S12_FLAG, t16_chunk_bytes};
+
+    let make_s12_t16 = |src: &Dsv41ExpertWeight, k_bits: u32, seed: u64| -> Dsv41ExpertWeight {
+        let Dsv41ExpertWeight::Bf16 {
+            num_experts,
+            out_dim,
+            in_dim,
+            ..
+        } = src
+        else {
+            unreachable!()
+        };
+        let n_rows = *num_experts * *out_dim;
+        let n_chunks = *in_dim / 256;
+        let row_c = n_chunks * t16_chunk_bytes(k_bits);
+        let mut st = seed;
+        let mut next_u64 = || {
+            st = st
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            st
+        };
+        let codes: Vec<u8> = (0..n_rows * row_c)
+            .map(|_| (next_u64() >> 56) as u8)
+            .collect();
+        let scales: Vec<u16> = (0..n_rows * n_chunks)
+            .map(|_| {
+                let f = 0.015 + (((next_u64() >> 40) as f32) / ((1u32 << 24) as f32)) * 0.04;
+                siphon_kernels::t16_ue4m4_to_f16_bits(siphon_kernels::t16_f32_to_ue4m4(f))
+            })
+            .collect();
+        let gs = 8u32 | T16_GAUSS_S12_FLAG;
+        match k_bits {
+            2 => Dsv41ExpertWeight::T16K2 {
+                codes,
+                scales,
+                num_experts: *num_experts,
+                out_dim: *out_dim,
+                in_dim: *in_dim,
+                group_shift: gs,
+            },
+            3 => Dsv41ExpertWeight::T16K3 {
+                codes,
+                scales,
+                num_experts: *num_experts,
+                out_dim: *out_dim,
+                in_dim: *in_dim,
+                group_shift: gs,
+            },
+            _ => unreachable!(),
+        }
+    };
+
+    let mut cfg = Dsv41Config::synthetic_small();
+    cfg.vocab_size = 32;
+    cfg.image_token_id = 31;
+    cfg.dspark_noise_token_id = 30;
+    cfg.engram_compressed_vocab_size = 32;
+    cfg.hidden_size = 512;
+    cfg.moe_intermediate_size = 256;
+    cfg.num_hidden_layers = 2;
+    cfg.num_nextn_predict_layers = 0;
+    cfg.num_attention_heads = 4;
+    cfg.head_dim = 64;
+    cfg.qk_rope_head_dim = 16;
+    cfg.q_lora_rank = 128;
+    cfg.o_groups = 2;
+    cfg.o_lora_rank = 64;
+    cfg.n_routed_experts = 8;
+    cfg.num_experts_per_tok = 2;
+    cfg.sliding_window = 256;
+    cfg.compress_ratios = vec![0, 0];
+    cfg.kv_source_layer_ids = Vec::new();
+    cfg.index_source_layer_ids = Vec::new();
+    cfg.candidate_source_layer_id = None;
+    cfg.engram_layer_ids = Vec::new();
+    cfg.dspark_block_size = 0;
+    cfg.dspark_target_layer_ids = Vec::new();
+
+    let mut raw = Dsv41ModelWeights::new_synthetic(&cfg, 0x5120_6a05);
+    for (li, lw) in raw.layers.iter_mut().enumerate() {
+        let k_bits = if li == 0 { 2 } else { 3 };
+        lw.ffn.experts_w1 = make_s12_t16(&lw.ffn.experts_w1, k_bits, 0x100 + li as u64);
+        lw.ffn.experts_w3 = make_s12_t16(&lw.ffn.experts_w3, k_bits, 0x200 + li as u64);
+        lw.ffn.experts_w2 = make_s12_t16(&lw.ffn.experts_w2, k_bits, 0x300 + li as u64);
+        lw.ffn.gate_bias[0] += 0.6;
+        lw.ffn.gate_bias[1] += 0.4;
+    }
+    let weights = Arc::new(raw);
+    let cpu_eng = Dsv41CpuEngine::new(Arc::clone(&weights)).expect("cpu engine");
+    let metal_eng =
+        Dsv41MetalEngine::from_weights(Arc::clone(&weights), Dsv41MetalOptions::for_config(&cfg))
+            .expect("metal engine");
+
+    let mut cpu_st = cpu_eng.new_state().expect("cpu state");
+    let mut metal_st = metal_eng.new_state().expect("metal state");
+    let cap_all = Dsv41CaptureOpts {
+        full_logits: true,
+        ..Dsv41CaptureOpts::default()
+    };
+
+    // 1. Prefill T=20 (exercises Metal 4 S=12 32 KiB Pair-LUT prefill + scalar sc_r2)
+    let prompt: Vec<u32> = (0..20).map(|i| (i * 5 + 1) % 30).collect();
+    let c_pf = cpu_eng
+        .forward_tokens(&mut cpu_st, &prompt, 0, &cap_all)
+        .expect("cpu prefill");
+    let m_pf = metal_eng
+        .forward_tokens_metal(&mut metal_st, &prompt, 0, &cap_all)
+        .expect("metal prefill");
+    let cos_pf = cosine_sim(c_pf.logits.as_ref().unwrap(), m_pf.logits.as_ref().unwrap());
+    assert!(cos_pf > 0.995, "T16 S=12 prefill cos too low: {cos_pf}");
+
+    // 2. Verify T=6 (exercises Metal Verify IS_S12=true 32 KiB Pair-LUT fast path)
+    let draft6 = [3u32, 7, 11, 15, 19, 23];
+    let c6 = cpu_eng
+        .forward_tokens(&mut cpu_st, &draft6, 20, &cap_all)
+        .expect("cpu T=6");
+    let m6 = metal_eng
+        .forward_tokens_metal(&mut metal_st, &draft6, 20, &cap_all)
+        .expect("metal T=6");
+    let cos6 = cosine_sim(c6.logits.as_ref().unwrap(), m6.logits.as_ref().unwrap());
+    assert!(cos6 > 0.995, "T16 S=12 verify cos too low: {cos6}");
+
+    // 3. Decode T=1 (exercises Metal CSR LUT_MODE=3 T12P fast path)
+    let c1 = cpu_eng
+        .forward_tokens(&mut cpu_st, &[9], 26, &cap_all)
+        .expect("cpu T=1");
+    let m1 = metal_eng
+        .forward_tokens_metal(&mut metal_st, &[9], 26, &cap_all)
+        .expect("metal T=1");
+    let cos1 = cosine_sim(c1.logits.as_ref().unwrap(), m1.logits.as_ref().unwrap());
+    assert!(cos1 > 0.995, "T16 S=12 decode cos too low: {cos1}");
+}

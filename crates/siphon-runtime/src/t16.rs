@@ -17,13 +17,18 @@ use std::sync::OnceLock;
 
 use half::f16;
 pub use siphon_kernels::{
-    T16_INV_RMS_F32, T16_INV_RMS_F64, T16_MUL, T16_STATE_BITS, t16_decode_i8,
+    T16_GAUSS_INV_RMS_F32, T16_GAUSS_INV_RMS_F64, T16_GAUSS_LUT_256_I8, T16_GAUSS_S10_FLAG,
+    T16_GAUSS_S12_FLAG, T16_INV_RMS_F32, T16_INV_RMS_F64, T16_MUL, T16_S12_STATE_BITS,
+    T16_STATE_BITS, t16_decode_i8, t16_gauss_decode_i8,
 };
 
 use crate::absvq::{dequant_nvfp4_row, fwht_256_inplace};
 
-/// Number of `T16` trellis states (`1,024`).
+/// Number of `T16` (`S=10`) trellis states (`1,024`).
 pub const T16_N_STATES: usize = 1 << T16_STATE_BITS;
+
+/// Number of `T16` (`S=12`) trellis states (`4,096`).
+pub const T16_S12_N_STATES: usize = 1 << T16_S12_STATE_BITS;
 
 /// Returns packed payload byte count per 256-weight chunk (`32`, `48`, `64`, `80`, `96`, `112`, or `128` bytes).
 #[must_use]
@@ -40,7 +45,7 @@ pub const fn t16_chunk_bytes(k_bits: u32) -> usize {
     }
 }
 
-/// Cached unit-RMS `f32` decode table for all `1,024` `T16` states (exact match to CUDA `t16_unit_f32`).
+/// Cached unit-RMS `f32` decode table for all `1,024` `T16` Bates-2 states (exact match to CUDA `t16_unit_f32`).
 #[must_use]
 pub fn t16_unit_table_f32() -> &'static [f32; T16_N_STATES] {
     static TABLE: OnceLock<[f32; T16_N_STATES]> = OnceLock::new();
@@ -49,7 +54,30 @@ pub fn t16_unit_table_f32() -> &'static [f32; T16_N_STATES] {
     })
 }
 
+/// Cached unit-RMS `f32` decode table for all `1,024` `S=10` Gaussian `T16` states.
+#[must_use]
+pub fn t16_gauss_s10_unit_table_f32() -> &'static [f32; T16_N_STATES] {
+    static TABLE: OnceLock<[f32; T16_N_STATES]> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        std::array::from_fn(|s| {
+            f32::from(t16_gauss_decode_i8(s as u32, T16_STATE_BITS)) * T16_GAUSS_INV_RMS_F32
+        })
+    })
+}
+
+/// Cached unit-RMS `f32` decode table for all `4,096` `S=12` Gaussian `T16` states.
+#[must_use]
+pub fn t16_gauss_s12_unit_table_f32() -> &'static [f32; T16_S12_N_STATES] {
+    static TABLE: OnceLock<[f32; T16_S12_N_STATES]> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        std::array::from_fn(|s| {
+            f32::from(t16_gauss_decode_i8(s as u32, T16_S12_STATE_BITS)) * T16_GAUSS_INV_RMS_F32
+        })
+    })
+}
+
 /// O(1)-parallel LSB-first circular decode of one 256-weight `T16` chunk in rotated (`H_256`) space.
+/// Honors `T16_GAUSS_S10_FLAG` (bit 30) and `T16_GAUSS_S12_FLAG` (bit 29) in `group_shift`.
 pub fn dequant_t16_chunk_rot(
     chunk_bytes: &[u8],
     scales: &[f16],
@@ -59,12 +87,25 @@ pub fn dequant_t16_chunk_rot(
 ) {
     let ch_b = t16_chunk_bytes(k_bits);
     assert_eq!(chunk_bytes.len(), ch_b);
+    let is_gauss_s12 = (group_shift & T16_GAUSS_S12_FLAG) != 0;
+    let is_gauss_s10 = (group_shift & T16_GAUSS_S10_FLAG) != 0;
+    let gshift = group_shift & 0x1FFF_FFFF;
     let k = k_bits as usize;
     let k_lo = k / 2;
     let k_hi = k - k_lo;
-    let s_bits = T16_STATE_BITS as usize;
+    let s_bits = if is_gauss_s12 {
+        T16_S12_STATE_BITS as usize
+    } else {
+        T16_STATE_BITS as usize
+    };
     let total_bits = 128 * k;
-    let unit = t16_unit_table_f32();
+    let unit: &[f32] = if is_gauss_s12 {
+        t16_gauss_s12_unit_table_f32()
+    } else if is_gauss_s10 {
+        t16_gauss_s10_unit_table_f32()
+    } else {
+        t16_unit_table_f32()
+    };
     let mut pos = 0usize;
     for (t, dst) in out.iter_mut().enumerate() {
         let k_t = if (t & 1) == 0 { k_lo } else { k_hi };
@@ -74,7 +115,7 @@ pub fn dequant_t16_chunk_rot(
             let bit = usize::from((chunk_bytes[p >> 3] >> (p & 7)) & 1);
             st |= bit << b;
         }
-        let sc = scales[t >> group_shift].to_f32();
+        let sc = scales[t >> gshift].to_f32();
         *dst = unit[st] * sc;
         pos += k_t;
     }
@@ -86,7 +127,8 @@ pub fn dequant_t16_row(codes: &[u8], scales: &[f16], k_bits: u32, group_shift: u
     let ch_b = t16_chunk_bytes(k_bits);
     assert_eq!(codes.len() % ch_b, 0);
     let n_chunks = codes.len() / ch_b;
-    let scales_per_chunk = 256usize >> group_shift;
+    let gshift = group_shift & 0x1FFF_FFFF;
+    let scales_per_chunk = 256usize >> gshift;
     assert_eq!(scales.len(), n_chunks * scales_per_chunk);
     let mut out = vec![0.0_f32; n_chunks * 256];
     for ch in 0..n_chunks {
@@ -114,15 +156,28 @@ pub fn dot_t16_rot_row(
     k_bits: u32,
     group_shift: u32,
 ) -> f32 {
+    let is_gauss_s12 = (group_shift & T16_GAUSS_S12_FLAG) != 0;
+    let is_gauss_s10 = (group_shift & T16_GAUSS_S10_FLAG) != 0;
+    let gshift = group_shift & 0x1FFF_FFFF;
     let k = k_bits as usize;
     let k_lo = k / 2;
     let k_hi = k - k_lo;
-    let s_bits = T16_STATE_BITS as usize;
+    let s_bits = if is_gauss_s12 {
+        T16_S12_STATE_BITS as usize
+    } else {
+        T16_STATE_BITS as usize
+    };
     let ch_b = t16_chunk_bytes(k_bits);
     let total_bits = 128 * k;
     let n_chunks = x_rot.len() / 256;
     assert_eq!(codes.len(), n_chunks * ch_b);
-    let unit = t16_unit_table_f32();
+    let unit: &[f32] = if is_gauss_s12 {
+        t16_gauss_s12_unit_table_f32()
+    } else if is_gauss_s10 {
+        t16_gauss_s10_unit_table_f32()
+    } else {
+        t16_unit_table_f32()
+    };
     let mut acc = 0.0_f32;
     for ch in 0..n_chunks {
         let bytes = &codes[ch * ch_b..(ch + 1) * ch_b];
@@ -137,7 +192,7 @@ pub fn dot_t16_rot_row(
                 st |= bit << b;
             }
             let col = c0 + t;
-            let sc = f16::from_bits(scales_u16[col >> group_shift]).to_f32();
+            let sc = f16::from_bits(scales_u16[col >> gshift]).to_f32();
             acc = (unit[st] * sc).mul_add(x_rot[col], acc);
             pos += k_t;
         }
@@ -180,7 +235,9 @@ fn encode_chunk_t16_core(
     let rms = (sum_sq / 256.0).sqrt().max(1e-8);
     let init_mult: f32 = match k_bits {
         2 => 0.90,
-        3..=5 => 1.10,
+        3 => 1.00,
+        4 => 1.03,
+        5 => 1.06,
         6..=7 => 1.14,
         _ => 1.20,
     };
@@ -189,6 +246,32 @@ fn encode_chunk_t16_core(
     let mut dp = [0.0_f32; T16_N_STATES];
     let mut dp_next = [0.0_f32; T16_N_STATES];
     let mut bp = vec![0u8; 256 * max_n_lo];
+
+    // 32-step circular warmup (t = 31..0) converges tail-biting prior at wrap boundary.
+    for t in (0..32).rev() {
+        let k_t = if (t & 1) == 0 { k_lo } else { k_hi };
+        let n_pred = 1usize << k_t;
+        let s_rem = s_bits - k_t;
+        let n_lo = 1usize << s_rem;
+        let wt = w_tilde[t];
+        let ldt = l_diag_sq[t];
+        for lo in 0..n_lo {
+            let mut best_c = f32::INFINITY;
+            for hi in 0..n_pred {
+                let c = dp[(hi << s_rem) | lo];
+                if c < best_c {
+                    best_c = c;
+                }
+            }
+            let st_base = lo << k_t;
+            for u in 0..n_pred {
+                let st = st_base | u;
+                let d = unit[st].mul_add(s_cand, -wt);
+                dp_next[st] = (d * d).mul_add(ldt, best_c);
+            }
+        }
+        std::mem::swap(&mut dp, &mut dp_next);
+    }
 
     for t in (0..256).rev() {
         let k_t = if (t & 1) == 0 { k_lo } else { k_hi };
@@ -238,13 +321,13 @@ fn encode_chunk_t16_core(
     }
 
     if cur != start_s {
-        let s16 = states[16];
-        let s240 = states[240];
+        let s24 = states[24];
+        let s232 = states[232];
         dp.fill(f32::INFINITY);
-        dp[s16] = 0.0;
-        let mut bp_seam = vec![0u8; 32 * max_n_lo];
-        for step in 0..32 {
-            let t = (15 + 256 - step) & 255;
+        dp[s24] = 0.0;
+        let mut bp_seam = vec![0u8; 48 * max_n_lo];
+        for step in 0..48 {
+            let t = (23 + 256 - step) & 255;
             let k_t = if (t & 1) == 0 { k_lo } else { k_hi };
             let n_pred = 1usize << k_t;
             let s_rem = s_bits - k_t;
@@ -272,16 +355,16 @@ fn encode_chunk_t16_core(
             }
             std::mem::swap(&mut dp, &mut dp_next);
         }
-        let mut st = s240;
-        for step in (0..32).rev() {
-            let t = (15 + 256 - step) & 255;
+        let mut st = s232;
+        for step in (0..48).rev() {
+            let t = (23 + 256 - step) & 255;
             states[t] = st;
             let k_t = if (t & 1) == 0 { k_lo } else { k_hi };
             let s_rem = s_bits - k_t;
             let lo = st >> k_t;
             st = (usize::from(bp_seam[step * max_n_lo + lo]) << s_rem) | lo;
         }
-        debug_assert_eq!(st, s16, "T16 32-step Seam-Stitch must close exact cycle");
+        debug_assert_eq!(st, s24, "T16 48-step Seam-Stitch must close exact cycle");
     }
 
     let q_unit: [f32; 256] = std::array::from_fn(|i| unit[states[i]]);

@@ -782,8 +782,82 @@ impl Dsv41PackRecipe {
     }
 }
 
+/// Codebook / state-width variant for `T16` trellis layers recorded in `dsv41_quant.json`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum T16Codebook {
+    /// Lookup-free `S=10` (1,024-state) Bates-2 byte-average codebook (`0 B` LUT, legacy default).
+    #[default]
+    #[serde(rename = "bates-s10")]
+    BatesS10,
+    /// `S=10` (1,024-state) 256-entry `INT8` Gaussian inverse-CDF codebook (`+0.20 dB` at K=3).
+    #[serde(rename = "gauss-s10")]
+    GaussS10,
+    /// `S=12` (4,096-state) 256-entry `INT8` Gaussian inverse-CDF codebook (`+0.32 dB` at K=3).
+    #[serde(rename = "gauss-s12")]
+    GaussS12,
+}
+
+impl T16Codebook {
+    /// Parses a CLI / JSON codebook name (`"bates-s10"`, `"gauss-s10"`, `"gauss-s12"`).
+    pub fn parse(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "bates-s10" | "bates" | "s10" => Ok(Self::BatesS10),
+            "gauss-s10" | "gaussian-s10" => Ok(Self::GaussS10),
+            "gauss-s12" | "gaussian-s12" | "s12" => Ok(Self::GaussS12),
+            other => bail!(
+                "unknown T16 codebook `{other}` (expected `bates-s10`, `gauss-s10`, or `gauss-s12`)"
+            ),
+        }
+    }
+
+    /// Canonical string identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::BatesS10 => "bates-s10",
+            Self::GaussS10 => "gauss-s10",
+            Self::GaussS12 => "gauss-s12",
+        }
+    }
+
+    /// Trellis state width in bits (`10` or `12`).
+    #[must_use]
+    pub const fn state_bits(self) -> u32 {
+        match self {
+            Self::BatesS10 | Self::GaussS10 => 10,
+            Self::GaussS12 => 12,
+        }
+    }
+
+    /// Bit-flag OR-ed into `group_shift` / `k_bits` for Laminar CUDA/Metal/CPU dispatch.
+    #[must_use]
+    pub const fn group_shift_flag(self) -> u32 {
+        match self {
+            Self::BatesS10 => 0,
+            Self::GaussS10 => siphon_kernels::T16_GAUSS_S10_FLAG,
+            Self::GaussS12 => siphon_kernels::T16_GAUSS_S12_FLAG,
+        }
+    }
+
+    /// Resolves codebook from manifest metadata (100% backward-compatible with legacy manifests).
+    #[must_use]
+    pub const fn from_manifest(t16_codebook: Option<Self>, t16_state_bits: Option<u32>) -> Self {
+        if let Some(cb) = t16_codebook {
+            cb
+        } else if matches!(t16_state_bits, Some(12)) {
+            Self::GaussS12
+        } else {
+            Self::BatesS10
+        }
+    }
+}
+
 /// Options controlling [`pack_dsv41_checkpoint`].
 #[derive(Debug, Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent CLI packer feature toggles"
+)]
 pub struct Dsv41PackOptions {
     /// Target expert quantization recipe.
     pub recipe: Dsv41PackRecipe,
@@ -817,12 +891,19 @@ pub struct Dsv41PackOptions {
     /// Fast MTP-only repack mode for an already-packed checkpoint: hardlinks/reuses all unchanged
     /// backbone shards from `src_dir` and rewrites ONLY `mtp.*` shards using `mtp_t16_k`.
     pub repack_mtp_only: bool,
+    /// `T16` trellis codebook variant (`BatesS10`, `GaussS10`, or `GaussS12`).
+    pub t16_codebook: T16Codebook,
+    /// Emit 1-byte `UE4M4` (`U8`) `T16` chunk scales instead of `F16` (`-1.98 GiB`, `-0.003 dB`).
+    pub t16_ue4m4_scales: bool,
+    /// Quantize `embed.weight` from `BF16` to rowwise symmetric `INT8` (`-0.61 GiB`).
+    pub int8_embed: bool,
 }
 
 impl Dsv41PackOptions {
     /// Creates options for a full (non-split) pack with the given recipe.
     #[must_use]
     pub const fn full(recipe: Dsv41PackRecipe) -> Self {
+        let is_v3 = matches!(recipe, Dsv41PackRecipe::T16Knapsack102GMacV3);
         Self {
             recipe,
             stage: None,
@@ -833,12 +914,16 @@ impl Dsv41PackOptions {
             ldlq_tokens: None,
             mtp_t16_k: None,
             repack_mtp_only: false,
+            t16_codebook: T16Codebook::BatesS10,
+            t16_ue4m4_scales: is_v3,
+            int8_embed: is_v3,
         }
     }
 
     /// Creates options for a pipeline stage `[start_layer, end_layer)`.
     #[must_use]
     pub const fn for_stage(recipe: Dsv41PackRecipe, start_layer: usize, end_layer: usize) -> Self {
+        let is_v3 = matches!(recipe, Dsv41PackRecipe::T16Knapsack102GMacV3);
         Self {
             recipe,
             stage: Some((start_layer, end_layer)),
@@ -849,7 +934,31 @@ impl Dsv41PackOptions {
             ldlq_tokens: None,
             mtp_t16_k: None,
             repack_mtp_only: false,
+            t16_codebook: T16Codebook::BatesS10,
+            t16_ue4m4_scales: is_v3,
+            int8_embed: is_v3,
         }
+    }
+
+    /// Selects the `T16` trellis codebook variant (`BatesS10`, `GaussS10`, or `GaussS12`).
+    #[must_use]
+    pub const fn with_t16_codebook(mut self, cb: T16Codebook) -> Self {
+        self.t16_codebook = cb;
+        self
+    }
+
+    /// Enables or disables 1-byte `UE4M4` (`U8`) `T16` chunk scales.
+    #[must_use]
+    pub const fn with_t16_ue4m4_scales(mut self, enabled: bool) -> Self {
+        self.t16_ue4m4_scales = enabled;
+        self
+    }
+
+    /// Enables or disables rowwise `INT8` quantization for `embed.weight`.
+    #[must_use]
+    pub const fn with_int8_embed(mut self, enabled: bool) -> Self {
+        self.int8_embed = enabled;
+        self
     }
 
     /// Enables delta-only upgrade relative to an existing packed directory `base_dir`.
@@ -907,6 +1016,27 @@ pub struct Dsv41LayerQuantSpec {
     pub w2: MoeMatrixFormat,
     /// Log2 scale group size (`8` = g256, `4` = block-16 NVFP4).
     pub group_shift: u32,
+    /// Optional per-layer `T16` codebook override (populated from manifest `t16_codebook` on load).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub t16_codebook: Option<T16Codebook>,
+}
+
+impl Dsv41LayerQuantSpec {
+    /// Returns `group_shift` OR-ed with the `T16` codebook bit-flag (`T16_GAUSS_S10_FLAG` /
+    /// `T16_GAUSS_S12_FLAG`) when `fmt` is a `T16` format.
+    #[must_use]
+    pub const fn effective_group_shift(&self, fmt: MoeMatrixFormat) -> u32 {
+        let base = self.group_shift & 0x1FFF_FFFF;
+        if fmt.is_t16() {
+            let cb = match self.t16_codebook {
+                Some(cb) => cb,
+                None => T16Codebook::BatesS10,
+            };
+            base | cb.group_shift_flag()
+        } else {
+            base
+        }
+    }
 }
 
 /// Manifest written to `dsv41_quant.json` describing a packed DeepSeek-V4.1 checkpoint (or stage).
@@ -935,18 +1065,27 @@ pub struct Dsv41QuantManifest {
     /// Engram shard filenames (or paths) keyed by Engram decoder layer index (`1`, `14`).
     #[serde(default)]
     pub engram_shards: BTreeMap<usize, String>,
-    /// `T16` lookup-free INT8 trellis state bit-width (`10` when any layer uses `T16`).
+    /// `T16` trellis state bit-width (`10` or `12` when any layer uses `T16`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub t16_state_bits: Option<u32>,
     /// `T16` lookup-free LCG multiplier (`"0x9597"` when any layer uses `T16`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub t16_mul: Option<String>,
+    /// `T16` codebook variant (`"bates-s10"`, `"gauss-s10"`, `"gauss-s12"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub t16_codebook: Option<T16Codebook>,
     /// MSE-shrinkage output-gain correction mode applied during packing (e.g. `"data-free-var"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_gain_correction: Option<String>,
 }
 
 impl Dsv41QuantManifest {
+    /// Resolved default `T16` codebook for this manifest.
+    #[must_use]
+    pub const fn resolved_t16_codebook(&self) -> T16Codebook {
+        T16Codebook::from_manifest(self.t16_codebook, self.t16_state_bits)
+    }
+
     /// Loads `dsv41_quant.json` from `model_dir` (local or `http://...`), returning `Ok(None)` if absent.
     pub fn load_optional(model_dir: &Path) -> Result<Option<Self>> {
         let Some(bytes) =
@@ -955,12 +1094,24 @@ impl Dsv41QuantManifest {
             return Ok(None);
         };
         let text = String::from_utf8(bytes).context("dsv41_quant.json is not valid UTF-8")?;
-        let parsed: Self = serde_json::from_str(&text).context("parsing dsv41_quant.json")?;
+        let mut parsed: Self = serde_json::from_str(&text).context("parsing dsv41_quant.json")?;
         ensure!(
             parsed.format == DSV41_MANIFEST_FORMAT,
             "unsupported dsv41 manifest format `{}` (expected `{DSV41_MANIFEST_FORMAT}`)",
             parsed.format
         );
+        let default_cb = parsed.resolved_t16_codebook();
+        if default_cb != T16Codebook::BatesS10 {
+            for spec in parsed
+                .layers
+                .values_mut()
+                .chain(parsed.mtp_layers.values_mut())
+            {
+                if spec.t16_codebook.is_none() {
+                    spec.t16_codebook = Some(default_cb);
+                }
+            }
+        }
         Ok(Some(parsed))
     }
 

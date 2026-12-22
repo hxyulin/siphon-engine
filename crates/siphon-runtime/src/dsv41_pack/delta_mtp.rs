@@ -209,6 +209,8 @@ pub(super) fn pack_dsv41_delta(
             gpu_packer.as_ref(),
             cached_ldlq.as_ref().map(|(_, lf)| lf),
             &opts.ldlq,
+            opts.t16_codebook,
+            opts.t16_ue4m4_scales,
         )?;
 
         // Prefix `siphon-delta-...` sorts lexicographically AFTER `model-...` so
@@ -235,6 +237,7 @@ pub(super) fn pack_dsv41_delta(
             w3: target_fmt,
             w2: target_fmt,
             group_shift: target_gs,
+            t16_codebook: None,
         });
         match proj {
             "w1" => entry.w1 = target_fmt,
@@ -324,8 +327,9 @@ pub(super) fn pack_dsv41_delta(
         layers: manifest_layers,
         mtp_layers: base_manifest.mtp_layers.clone(),
         engram_shards: base_manifest.engram_shards.clone(),
-        t16_state_bits: has_t16.then_some(10),
+        t16_state_bits: has_t16.then_some(opts.t16_codebook.state_bits()),
         t16_mul: has_t16.then(|| "0x9597".to_owned()),
+        t16_codebook: has_t16.then_some(opts.t16_codebook),
         output_gain_correction,
     };
     fs::write(
@@ -479,6 +483,9 @@ pub(super) fn pack_dsv41_repack_mtp_only(
             &mut tmp_writer,
             gpu_packer.as_ref(),
             &mtp_ldlq_cfg,
+            opts.t16_codebook,
+            opts.t16_ue4m4_scales,
+            false,
         )?;
         let shard_fname = format!("siphon-mtp-{m:02}.safetensors");
         let shard_path = dst_dir.join(&shard_fname);
@@ -500,6 +507,7 @@ pub(super) fn pack_dsv41_repack_mtp_only(
                     w3: mtp_fmt,
                     w2: mtp_fmt,
                     group_shift: 8,
+                    t16_codebook: Some(opts.t16_codebook),
                 },
             );
         }
@@ -610,8 +618,9 @@ pub(super) fn pack_dsv41_repack_mtp_only(
         layers,
         mtp_layers: manifest_mtp_layers,
         engram_shards,
-        t16_state_bits: Some(10),
+        t16_state_bits: Some(opts.t16_codebook.state_bits()),
         t16_mul: Some("0x9597".to_owned()),
+        t16_codebook: Some(opts.t16_codebook),
         output_gain_correction: gain_str,
     };
     fs::write(
@@ -636,7 +645,8 @@ pub(super) fn pack_dsv41_repack_mtp_only(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "copies non-expert mtp.{m}.* verbatim and quantizes mtp.{m}.ffn.experts.* to T16 slabs into StreamingShardWriter"
+    clippy::too_many_lines,
+    reason = "copies/quantizes non-expert mtp.{m}.* and quantizes mtp.{m}.ffn.experts.* to T16 slabs into StreamingShardWriter"
 )]
 pub(super) fn pack_mtp_layer_into_writer(
     mtp_idx: usize,
@@ -647,9 +657,92 @@ pub(super) fn pack_mtp_layer_into_writer(
     writer: &mut StreamingShardWriter,
     gpu_packer: Option<&GpuAbsVqPacker>,
     mtp_ldlq_cfg: &Dsv41LdlqConfig,
+    t16_codebook: super::T16Codebook,
+    t16_ue4m4_scales: bool,
+    quant_dense_nvfp4: bool,
 ) -> Result<bool> {
     let mut pool = ShardReaderPool::new();
+    let mut skipped_scales: BTreeSet<String> = BTreeSet::new();
+    let is_mtp_nvfp4_target = |weight_key: &str| -> bool {
+        weight_key.ends_with(".attn.wq_b.weight")
+            || weight_key.ends_with(".attn.wo_a.weight")
+            || weight_key.ends_with(".attn.wo_b.weight")
+            || weight_key.ends_with(".ffn.shared_experts.w1.weight")
+            || weight_key.ends_with(".ffn.shared_experts.w2.weight")
+            || weight_key.ends_with(".ffn.shared_experts.w3.weight")
+            || weight_key.ends_with(".main_proj.weight")
+    };
+    if quant_dense_nvfp4 {
+        for name in non_expert_keys {
+            if !is_mtp_nvfp4_target(name) {
+                continue;
+            }
+            let prefix = name.trim_end_matches(".weight");
+            let scale_key = format!("{prefix}.scale");
+            let w_loc = &src_index.tensors[name];
+            if w_loc.shape.len() != 2 || !w_loc.shape[1].is_multiple_of(16) {
+                continue;
+            }
+            let out_dim = w_loc.shape[0];
+            let in_dim = w_loc.shape[1];
+            let w_bytes = pool.read_tensor_bytes(w_loc)?;
+            let lin = match w_loc.dtype.as_str() {
+                "F8_E4M3" | "U8" if src_index.tensors.contains_key(&scale_key) => {
+                    let s_bytes = pool.read_tensor_bytes(&src_index.tensors[&scale_key])?;
+                    skipped_scales.insert(scale_key);
+                    crate::dsv41::Dsv41LinearWeight::Fp8B32Ue8m0 {
+                        weight: w_bytes,
+                        scale: s_bytes,
+                        out_dim,
+                        in_dim,
+                    }
+                }
+                "BF16" => crate::dsv41::Dsv41LinearWeight::Bf16 {
+                    data: w_bytes
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|c| u16::from_le_bytes(*c))
+                        .collect(),
+                    out_dim,
+                    in_dim,
+                },
+                _ => continue,
+            };
+            if let crate::dsv41::Dsv41LinearWeight::Nvfp4 {
+                weight,
+                scale,
+                gs2,
+                out_dim,
+                in_dim,
+            } = crate::dsv41_eval::quantize_linear_to_nvfp4(&lin)?
+            {
+                skipped_scales.insert(name.clone());
+                writer.push(
+                    format!("{prefix}.weight"),
+                    "U8".to_owned(),
+                    vec![out_dim, in_dim / 2],
+                    weight,
+                );
+                writer.push(
+                    format!("{prefix}.weight_scale"),
+                    "F8_E4M3".to_owned(),
+                    vec![out_dim, in_dim / 16],
+                    scale,
+                );
+                writer.push(
+                    format!("{prefix}.weight_scale_2"),
+                    "F32".to_owned(),
+                    vec![1],
+                    gs2.to_le_bytes().to_vec(),
+                );
+            }
+        }
+    }
     for name in non_expert_keys {
+        if skipped_scales.contains(name) {
+            continue;
+        }
         let loc = &src_index.tensors[name];
         let data = pool.read_tensor_bytes(loc)?;
         writer.push(name.clone(), loc.dtype.clone(), loc.shape.clone(), data);
@@ -677,8 +770,9 @@ pub(super) fn pack_mtp_layer_into_writer(
             gpu_packer,
             None,
             mtp_ldlq_cfg,
+            t16_codebook,
         )?;
-        push_expert_weight_to_writer(&ffn_prefix, proj, ew, writer)?;
+        push_expert_weight_to_writer(&ffn_prefix, proj, ew, t16_ue4m4_scales, writer)?;
     }
     Ok(true)
 }

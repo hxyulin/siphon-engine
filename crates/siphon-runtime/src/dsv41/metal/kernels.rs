@@ -6,7 +6,9 @@ use std::collections::BTreeSet;
 
 use anyhow::{Context as _, Result, bail, ensure};
 use siphon_kernels::{
-    CanonicalBundleSpec, build_t16_metal_lut_bytes, emit_canonical_decoder_metal_source,
+    CanonicalBundleSpec, T16_GAUSS_S10_FLAG, T16_GAUSS_S12_FLAG, build_t12_metal_pair_lut_bytes,
+    build_t16_metal_lut_bytes, build_t16_metal_lut_bytes_gauss,
+    emit_canonical_decoder_metal_source,
 };
 
 use super::fast_ops::Dsv41MetalFastOps;
@@ -353,6 +355,14 @@ fn build_t16_metal_lut(dev: &MetalDevice, k_bits: u32) -> Result<MetalBuffer> {
     dev.buffer_from_bytes(&build_t16_metal_lut_bytes(k_bits))
 }
 
+fn build_t16_metal_lut_gauss_s10(dev: &MetalDevice, k_bits: u32) -> Result<MetalBuffer> {
+    dev.buffer_from_bytes(&build_t16_metal_lut_bytes_gauss(k_bits))
+}
+
+fn build_t16_metal_lut_gauss_s12(dev: &MetalDevice, k_bits: u32) -> Result<MetalBuffer> {
+    dev.buffer_from_bytes(&build_t12_metal_pair_lut_bytes(k_bits))
+}
+
 /// Compiled canonical Laminar `laminar_*` Metal pipelines + glue shaders + `T16` LUT buffers.
 pub struct Dsv41MetalKernels {
     _lib: MetalLibrary,
@@ -413,7 +423,9 @@ pub struct Dsv41MetalKernels {
     pub moe_qtip_v2_w2_csr: [Option<MetalPipeline>; 5],      // K=3..=7
     pub moe_t16_gate_up_csr: [Option<MetalPipeline>; 7],     // K=2..=8
     pub moe_t16_w2_csr: [Option<MetalPipeline>; 7],          // K=2..=8
-    pub t16_luts: [MetalBuffer; 7],                          // K=2..=8
+    pub t16_luts: [MetalBuffer; 7],                          // K=2..=8 (S=10 Bates-2)
+    pub t16_luts_gauss_s10: [MetalBuffer; 7],                // K=2..=8 (S=10 Gaussian)
+    pub t16_luts_gauss_s12: [MetalBuffer; 7],                // K=2..=8 (S=12 Gaussian T12P)
     pub(super) glue: Dsv41MetalGlueKernels,
     pub(super) fused: Dsv41MetalFusedOps,
     pub(super) fast: Dsv41MetalFastOps,
@@ -425,6 +437,17 @@ pub struct Dsv41MetalKernels {
 }
 
 impl Dsv41MetalKernels {
+    pub(super) fn t16_lut_for(&self, k_bits: u32, group_shift: u32) -> &MetalBuffer {
+        let idx = (k_bits.saturating_sub(2) as usize).min(6);
+        if (group_shift & T16_GAUSS_S12_FLAG) != 0 {
+            &self.t16_luts_gauss_s12[idx]
+        } else if (group_shift & T16_GAUSS_S10_FLAG) != 0 {
+            &self.t16_luts_gauss_s10[idx]
+        } else {
+            &self.t16_luts[idx]
+        }
+    }
+
     /// Emits canonical MSL from `laminar-core` for `bundle_spec`, compiles all required pipelines,
     /// compiles the minimal glue library, and precomputes `T16` LUT buffers (`K=2..=8`).
     #[expect(
@@ -507,6 +530,24 @@ impl Dsv41MetalKernels {
             build_t16_metal_lut(dev, 7)?,
             build_t16_metal_lut(dev, 8)?,
         ];
+        let t16_luts_gauss_s10 = [
+            build_t16_metal_lut_gauss_s10(dev, 2)?,
+            build_t16_metal_lut_gauss_s10(dev, 3)?,
+            build_t16_metal_lut_gauss_s10(dev, 4)?,
+            build_t16_metal_lut_gauss_s10(dev, 5)?,
+            build_t16_metal_lut_gauss_s10(dev, 6)?,
+            build_t16_metal_lut_gauss_s10(dev, 7)?,
+            build_t16_metal_lut_gauss_s10(dev, 8)?,
+        ];
+        let t16_luts_gauss_s12 = [
+            build_t16_metal_lut_gauss_s12(dev, 2)?,
+            build_t16_metal_lut_gauss_s12(dev, 3)?,
+            build_t16_metal_lut_gauss_s12(dev, 4)?,
+            build_t16_metal_lut_gauss_s12(dev, 5)?,
+            build_t16_metal_lut_gauss_s12(dev, 6)?,
+            build_t16_metal_lut_gauss_s12(dev, 7)?,
+            build_t16_metal_lut_gauss_s12(dev, 8)?,
+        ];
         let glue = Dsv41MetalGlueKernels::compile(dev)?;
         let fused = Dsv41MetalFusedOps::compile(dev)?;
         let fast = Dsv41MetalFastOps::compile(dev, &lib)?;
@@ -575,6 +616,8 @@ impl Dsv41MetalKernels {
             moe_t16_gate_up_csr,
             moe_t16_w2_csr,
             t16_luts,
+            t16_luts_gauss_s10,
+            t16_luts_gauss_s12,
             glue,
             fused,
             fast,
@@ -2336,7 +2379,7 @@ impl Dsv41MetalKernels {
                         s1.as_binding(),
                         c3.as_binding(),
                         s3.as_binding(),
-                        (&self.t16_luts[idx], 0),
+                        (self.t16_lut_for(*k1, *gs1), 0),
                         (expert_hidden, 0),
                         seq_len,
                         top_n,
@@ -2359,7 +2402,7 @@ impl Dsv41MetalKernels {
                         s1.as_binding(),
                         c3.as_binding(),
                         s3.as_binding(),
-                        (&self.t16_luts[idx], 0),
+                        (self.t16_lut_for(*k1, *gs1), 0),
                         (expert_hidden, 0),
                         seq_len,
                         top_n,
@@ -2384,7 +2427,7 @@ impl Dsv41MetalKernels {
                             s1.as_binding(),
                             c3.as_binding(),
                             s3.as_binding(),
-                            (&self.t16_luts[idx], 0),
+                            (self.t16_lut_for(*k1, *gs1), 0),
                             (expert_hidden, 0),
                         ],
                         Some(&MoeAbsvqGateUpCsrParams {
@@ -2743,7 +2786,7 @@ impl Dsv41MetalKernels {
                         (&csr.num_unique_out, 0),
                         c2.as_binding(),
                         s2.as_binding(),
-                        (&self.t16_luts[idx], 0),
+                        (self.t16_lut_for(*k_bits, *group_shift), 0),
                         (&csr.w2_slot_out, 0),
                         (out, 0),
                         seq_len,
@@ -2766,7 +2809,7 @@ impl Dsv41MetalKernels {
                         (&csr.num_unique_out, 0),
                         c2.as_binding(),
                         s2.as_binding(),
-                        (&self.t16_luts[idx], 0),
+                        (self.t16_lut_for(*k_bits, *group_shift), 0),
                         (&csr.w2_slot_out, 0),
                         (out, 0),
                         seq_len,
@@ -2790,7 +2833,7 @@ impl Dsv41MetalKernels {
                             (&csr.num_unique_out, 0),
                             c2.as_binding(),
                             s2.as_binding(),
-                            (&self.t16_luts[idx], 0),
+                            (self.t16_lut_for(*k_bits, *group_shift), 0),
                             (out, 0),
                         ],
                         Some(&MoeAbsvqDownCsrParams {

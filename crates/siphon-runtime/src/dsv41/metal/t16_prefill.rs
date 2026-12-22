@@ -5,7 +5,9 @@
 use anyhow::Result;
 use siphon_kernels::{
     LaminarT16GatherSortedParams, LaminarT16PrefillGuParams, LaminarT16PrefillW2Params,
-    LaminarT16SlotCombineParams, build_t16_metal_pair_lut_8k_raw_bytes,
+    LaminarT16SlotCombineParams, T16_GAUSS_S10_FLAG, T16_GAUSS_S12_FLAG,
+    build_t12_metal_pair_lut_32k_raw_bytes, build_t16_metal_pair_lut_8k_raw_bytes,
+    build_t16_metal_pair_lut_8k_raw_bytes_gauss,
 };
 
 use crate::metal::device::{
@@ -18,6 +20,8 @@ const T16_M4_MIN_BC: u32 = 5;
 
 pub(super) struct Dsv41MetalT16Prefill {
     pair_lut_8k: MetalBuffer,
+    pair_lut_8k_gauss: MetalBuffer,
+    pair_lut_32k_s12: MetalBuffer,
     gather_x_sorted_bf16: MetalPipeline,
     gu_sc_r2: [MetalPipeline; 2],         // K=2, K=3 (bc = 1..4)
     w2_ep_r4: [MetalPipeline; 2],         // K=2, K=3 (bc = 1..4)
@@ -40,6 +44,9 @@ impl Dsv41MetalT16Prefill {
             |name: &str| dev.create_pipeline_with_opts(lib, name, true, 128, T16_W2_IMM, &[]);
         let is_m4 = lib.is_metal4();
         let pair_lut_8k = dev.buffer_from_bytes(&build_t16_metal_pair_lut_8k_raw_bytes())?;
+        let pair_lut_8k_gauss =
+            dev.buffer_from_bytes(&build_t16_metal_pair_lut_8k_raw_bytes_gauss())?;
+        let pair_lut_32k_s12 = dev.buffer_from_bytes(&build_t12_metal_pair_lut_32k_raw_bytes())?;
         let gather_x_sorted_bf16 = dev.create_pipeline_with_opts(
             lib,
             "laminar_t16_gather_x_sorted_bf16",
@@ -96,6 +103,8 @@ impl Dsv41MetalT16Prefill {
         let slot_combine_bf16 = dev.create_pipeline(lib, "laminar_t16_slot_combine_bf16")?;
         Ok(Self {
             pair_lut_8k,
+            pair_lut_8k_gauss,
+            pair_lut_32k_s12,
             gather_x_sorted_bf16,
             gu_sc_r2,
             w2_ep_r4,
@@ -107,6 +116,16 @@ impl Dsv41MetalT16Prefill {
             w2_m4_64,
             slot_combine_bf16,
         })
+    }
+
+    fn pair_lut_for(&self, group_shift: u32) -> &MetalBuffer {
+        if (group_shift & T16_GAUSS_S12_FLAG) != 0 {
+            &self.pair_lut_32k_s12
+        } else if (group_shift & T16_GAUSS_S10_FLAG) != 0 {
+            &self.pair_lut_8k_gauss
+        } else {
+            &self.pair_lut_8k
+        }
     }
 
     #[expect(clippy::too_many_arguments, reason = "T16 gather_x_sorted ABI")]
@@ -166,6 +185,7 @@ impl Dsv41MetalT16Prefill {
         let k_idx = (k_bits - 2) as usize;
         let use_m4 = self.gu_m4[k_idx].is_some() && num_tokens >= T16_M4_MIN_BC as usize;
         let _ = lut;
+        let pair_lut = self.pair_lut_for(group_shift);
         let bufs = [
             x_rot,
             unique_expert_ids,
@@ -176,7 +196,7 @@ impl Dsv41MetalT16Prefill {
             w_gate_s,
             w_up_q,
             w_up_s,
-            (&self.pair_lut_8k, 0),
+            (pair_lut, 0),
             expert_hidden,
         ];
         cmd.dispatch(
@@ -270,6 +290,7 @@ impl Dsv41MetalT16Prefill {
 
     #[expect(
         clippy::too_many_arguments,
+        clippy::too_many_lines,
         reason = "T16 prefill 4-bucket 1x-read W2 ABI"
     )]
     pub(super) fn w2_combine(
@@ -297,6 +318,7 @@ impl Dsv41MetalT16Prefill {
         let k_idx = (k_bits - 2) as usize;
         let use_m4 = self.w2_m4[k_idx].is_some() && num_tokens >= T16_M4_MIN_BC as usize;
         let _ = lut;
+        let pair_lut = self.pair_lut_for(group_shift);
         let bufs = [
             eh_rot,
             topk_weights,
@@ -306,7 +328,7 @@ impl Dsv41MetalT16Prefill {
             num_unique_out,
             w2_q,
             w2_s,
-            (&self.pair_lut_8k, 0),
+            (pair_lut, 0),
             slot_out,
         ];
         cmd.dispatch(

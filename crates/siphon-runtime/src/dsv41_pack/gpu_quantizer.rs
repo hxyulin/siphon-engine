@@ -261,6 +261,7 @@ impl GpuAbsVqPacker {
         in_dim: usize,
         group_shift: u32,
         output_gain: OutputGainMode,
+        t16_codebook: super::T16Codebook,
     ) -> Result<(Vec<u8>, Vec<u8>, bool)> {
         let codebooks = crate::dsv41_ldlq_gpu::GpuAbsVqCodebooks {
             four_d_256: &self.cb_4d256,
@@ -280,6 +281,7 @@ impl GpuAbsVqPacker {
             in_dim,
             group_shift,
             output_gain,
+            t16_codebook,
         )
     }
 }
@@ -404,6 +406,7 @@ impl AutoAbsVqQuantizer {
                     in_dim,
                     group_shift,
                     output_gain,
+                    super::T16Codebook::BatesS10,
                 );
             }
         }

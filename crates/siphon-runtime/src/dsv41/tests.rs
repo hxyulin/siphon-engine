@@ -2509,6 +2509,7 @@ fn dsv41_cuda_streaming_loader_matches_load_dir() {
                 w3: f3,
                 w2: f2,
                 group_shift: 8,
+                t16_codebook: None,
             },
         );
     }
@@ -2613,6 +2614,7 @@ fn dsv41_cuda_streaming_loader_matches_load_dir() {
         engram_shards: BTreeMap::new(),
         t16_state_bits: None,
         t16_mul: None,
+        t16_codebook: None,
         output_gain_correction: None,
     };
     fs::write(
