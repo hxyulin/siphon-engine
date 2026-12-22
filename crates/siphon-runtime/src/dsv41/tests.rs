@@ -6194,8 +6194,8 @@ fn dsv41_hybrid_adaptive_dspark_truncation() {
         top2_probs: vec![0.0; probs.len()],
     };
 
-    // Uncertain prose: slot 0 below DDR5 break-even -> truncates to K=0 (plain T=1 decode).
-    let mut prose = make_out(&[0.55, 0.40, 0.30, 0.25]);
+    // Uncertain prose: slot 0 below DDR5 break-even (0.08 + 0.38 = 0.46) -> truncates to K=0.
+    let mut prose = make_out(&[0.40, 0.35, 0.30, 0.25]);
     let next_k = apply_dspark_hybrid_adaptive(&mut prose, 4, 6);
     assert!(prose.tokens.is_empty(), "expected K=0 on uncertain prose");
     assert_eq!(next_k, 2);
@@ -6407,5 +6407,203 @@ fn dsv41_optional_missing_engram_shards_loads_cleanly() {
         )
         .expect("CUDA streaming load should tolerate missing optional Engram shards");
         assert!(!eng.has_engram());
+    }
+}
+
+/// Verifies exact CUDA parity when prefilling chunks larger than `sliding_window` (`seq_len = 36 > win`)
+/// AND when executing block-32x32 FP8 weights via the `m >= 32` dequant+Tensor-Core GEMM path,
+/// including subsequent multi-step decode after the wrapped SWA ring tail write.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end CUDA test covering seq_len > sliding_window prefill, block-32x32 FP8 TC GEMM, and post-wrap decode"
+)]
+fn dsv41_cuda_large_prefill_chunk_over_win_and_fp8_tc_parity() {
+    use crate::dsv41::{Dsv41CudaEngine, Dsv41LinearWeight};
+    use half::bf16;
+
+    let mut cfg = Dsv41Config::synthetic_small();
+    cfg.vocab_size = 32;
+    cfg.image_token_id = 31;
+    cfg.dspark_noise_token_id = 30;
+    cfg.engram_compressed_vocab_size = 32;
+    let mut raw = Dsv41ModelWeights::new_synthetic(&cfg, 9123);
+    for (li, lw) in raw.layers.iter_mut().enumerate() {
+        let ne = lw.ffn.gate_bias.len();
+        for (ei, b) in lw.ffn.gate_bias.iter_mut().enumerate() {
+            *b += 0.15 * (((li * 3 + ei) % ne) as f32);
+        }
+        // Convert shared_w1/w3/w2 to block-32x32 FP8 UE8M0 so `m >= 32` exercises
+        // `dsv41_dequant_fp8_b32_ue8m0_to_bf16` + Tensor Core GEMM!
+        let to_fp8 = |w: &Dsv41LinearWeight| -> Dsv41LinearWeight {
+            let Dsv41LinearWeight::Bf16 {
+                data,
+                out_dim,
+                in_dim,
+            } = w
+            else {
+                return w.clone();
+            };
+            let s_rows = out_dim.div_ceil(32);
+            let s_cols = in_dim.div_ceil(32);
+            let mut weight = vec![0u8; out_dim * in_dim];
+            let mut scale = vec![127u8; s_rows * s_cols];
+            for br in 0..s_rows {
+                for bc in 0..s_cols {
+                    let r_end = ((br + 1) * 32).min(*out_dim);
+                    let c_end = ((bc + 1) * 32).min(*in_dim);
+                    let mut amax = 0.0f32;
+                    for r in br * 32..r_end {
+                        for c in bc * 32..c_end {
+                            amax = amax.max(bf16::from_bits(data[r * in_dim + c]).to_f32().abs());
+                        }
+                    }
+                    let exp_u = if amax == 0.0 {
+                        127u8
+                    } else {
+                        u8::try_from(((amax / 448.0).log2().ceil() as i32 + 127).clamp(1, 254))
+                            .expect("clamped UE8M0 fits u8")
+                    };
+                    scale[br * s_cols + bc] = exp_u;
+                    let inv_sc = 1.0f32 / f32::from_bits(u32::from(exp_u) << 23);
+                    for r in br * 32..r_end {
+                        for c in bc * 32..c_end {
+                            let v = bf16::from_bits(data[r * in_dim + c]).to_f32() * inv_sc;
+                            let sign = if v.is_sign_negative() { 0x80u8 } else { 0u8 };
+                            let a = v.abs().min(448.0);
+                            let mut best_b = 0u8;
+                            let mut best_err = f32::INFINITY;
+                            for code in 0u8..127 {
+                                let e = (code >> 3) & 0xF;
+                                let m = code & 0x7;
+                                let val = if e == 0 {
+                                    f32::from(m) * 0.001_953_125
+                                } else {
+                                    f32::from_bits(
+                                        (u32::from(e) + 120) << 23 | (u32::from(m) << 20),
+                                    )
+                                };
+                                let err = (val - a).abs();
+                                if err < best_err {
+                                    best_err = err;
+                                    best_b = code;
+                                }
+                            }
+                            weight[r * in_dim + c] = sign | best_b;
+                        }
+                    }
+                }
+            }
+            Dsv41LinearWeight::Fp8B32Ue8m0 {
+                weight,
+                scale,
+                out_dim: *out_dim,
+                in_dim: *in_dim,
+            }
+        };
+        lw.ffn.shared_w1 = to_fp8(&lw.ffn.shared_w1);
+        lw.ffn.shared_w3 = to_fp8(&lw.ffn.shared_w3);
+        lw.ffn.shared_w2 = to_fp8(&lw.ffn.shared_w2);
+    }
+
+    let weights = Arc::new(raw);
+    let cpu = Dsv41CpuEngine::new(Arc::clone(&weights)).expect("cpu engine");
+    let cuda = Dsv41CudaEngine::new(weights, 0).expect("cuda engine");
+
+    // Prompt length = 36 (`>= 32` for FP8 TC prefill GEMM AND `> 4 * sliding_window`).
+    let prompt: Vec<u32> = (0u32..36).map(|i| (i * 7 + 3) % 28).collect();
+    assert!(prompt.len() > cfg.sliding_window && prompt.len() >= 32);
+
+    let mut cpu_st = cpu.new_state().expect("cpu state");
+    let mut cuda_st = cuda.new_state().expect("cuda state");
+    let mut cuda_chunk_st = cuda.new_state().expect("cuda chunked state");
+    let opts = Dsv41CaptureOpts::default();
+
+    let cpu_pre = cpu
+        .forward_tokens(&mut cpu_st, &prompt, 0, &opts)
+        .expect("cpu prefill")
+        .logits
+        .expect("cpu logits");
+    let cuda_pre = cuda
+        .forward_tokens_cuda(&mut cuda_st, &prompt, 0, &opts)
+        .expect("cuda large-chunk prefill")
+        .logits
+        .expect("cuda logits");
+    let mut cuda_chunk_pre = Vec::new();
+    for (ci, ch) in prompt.chunks(cfg.sliding_window).enumerate() {
+        let out = cuda
+            .forward_tokens_cuda(&mut cuda_chunk_st, ch, ci * cfg.sliding_window, &opts)
+            .expect("cuda chunked prefill");
+        if let Some(l) = out.logits {
+            cuda_chunk_pre = l;
+        }
+    }
+
+    let pre_gpu_max = cuda_chunk_pre
+        .iter()
+        .zip(&cuda_pre)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    let pre_gpu_cos = cosine_sim(&cuda_chunk_pre, &cuda_pre);
+    assert!(
+        pre_gpu_max < 2e-2 && pre_gpu_cos > 0.999,
+        "large-chunk vs chunked CUDA prefill parity failed: max_abs={pre_gpu_max} cos={pre_gpu_cos}"
+    );
+    let pre_max = cpu_pre
+        .iter()
+        .zip(&cuda_pre)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    let pre_cos = cosine_sim(&cpu_pre, &cuda_pre);
+    assert!(
+        pre_max < 5e-2 && pre_cos > 0.995,
+        "large-chunk FP8 TC prefill vs CPU parity failed: max_abs={pre_max} cos={pre_cos}"
+    );
+    assert_eq!(argmax_f32(&cuda_pre), argmax_f32(&cpu_pre));
+    assert_eq!(argmax_f32(&cuda_pre), argmax_f32(&cuda_chunk_pre));
+
+    // Follow with 4 decode steps to verify post-wrap SWA ring state is exact!
+    let mut tok = argmax_f32(&cpu_pre);
+    for step in 0..4usize {
+        let pos = prompt.len() + step;
+        let cpu_l = cpu
+            .forward_tokens(&mut cpu_st, &[tok], pos, &opts)
+            .expect("cpu step")
+            .logits
+            .expect("cpu step logits");
+        let cuda_l = cuda
+            .forward_tokens_cuda(&mut cuda_st, &[tok], pos, &opts)
+            .expect("cuda step")
+            .logits
+            .expect("cuda step logits");
+        let chunked_logits = cuda
+            .forward_tokens_cuda(&mut cuda_chunk_st, &[tok], pos, &opts)
+            .expect("cuda chunk step")
+            .logits
+            .expect("cuda chunk step logits");
+        let gpu_md = chunked_logits
+            .iter()
+            .zip(&cuda_l)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let gpu_cs = cosine_sim(&chunked_logits, &cuda_l);
+        assert!(
+            gpu_md < 2e-2 && gpu_cs > 0.999,
+            "post-large-prefill CUDA-vs-CUDA decode step {step} failed: max_abs={gpu_md} cos={gpu_cs}"
+        );
+        let md = cpu_l
+            .iter()
+            .zip(&cuda_l)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let cs = cosine_sim(&cpu_l, &cuda_l);
+        assert!(
+            md < 5e-2 && cs > 0.995,
+            "post-large-prefill decode step {step} failed: max_abs={md} cos={cs}"
+        );
+        assert_eq!(argmax_f32(&cuda_l), argmax_f32(&cpu_l));
+        assert_eq!(argmax_f32(&cuda_l), argmax_f32(&chunked_logits));
+        tok = argmax_f32(&cpu_l);
     }
 }

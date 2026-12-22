@@ -202,8 +202,11 @@ impl GpuScratchArena {
             sh_act: stream.alloc_zeros::<u16>(cap_seq * inter)?,
             sh_out: stream.alloc_zeros::<u16>(cap_seq * d)?,
             cpu_out_gpu: stream.alloc_zeros::<u16>(cap_seq * d)?,
-            logits_bf16: stream.alloc_zeros::<u16>(cap_seq * cfg.vocab_size)?,
-            logits_f32: stream.alloc_zeros::<f32>(cap_seq * cfg.vocab_size)?,
+            // Prefill only computes logits for the last row (`ensure_logits` grows on demand for
+            // full-logits / multi-row verify); capping initial allocation at 16 rows saves ~385 MiB
+            // of VRAM when `cap_seq = 512`.
+            logits_bf16: stream.alloc_zeros::<u16>(cap_seq.min(16) * cfg.vocab_size)?,
+            logits_f32: stream.alloc_zeros::<f32>(cap_seq.min(16) * cfg.vocab_size)?,
             argmax_ids: stream.alloc_zeros::<u32>(cap_seq)?,
             dspark_taps_gpu: stream.alloc_zeros::<u16>((cap_seq * n_dspark_targets * d).max(1))?,
             final_norm_history_gpu: stream.alloc_zeros::<u16>(cap_seq * d)?,

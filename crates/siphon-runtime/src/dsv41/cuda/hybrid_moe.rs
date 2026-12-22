@@ -24,21 +24,25 @@ pub(super) use super::hybrid_store::{
 
 const PREFETCH_STAGING_SLOTS: usize = 6;
 const MAX_LOOKAHEAD_PREFETCH_DECODE: usize = 1;
-const MAX_LOOKAHEAD_PREFETCH_VERIFY: usize = 1;
+const MAX_LOOKAHEAD_PREFETCH_VERIFY: usize = 2;
 const MAX_LOOKAHEAD_SEQ_LEN: usize = 16;
 const MAX_PROMOTE_PER_LAYER: usize = 1;
 const LARGE_EXPERT_NONBLOCKING_THRESHOLD_BYTES: usize = 512 * 1024;
 const MAX_QUEUED_PREFETCH_JOBS: usize = 3;
 const DEFAULT_LARGE_PROMOTE_HITS: u16 = 2;
 
-fn lookahead_prefetch_limit(seq_len: usize) -> usize {
+fn lookahead_prefetch_limit(seq_len: usize, nonblocking_large: bool) -> usize {
     if seq_len == 1 {
-        static VAL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-        *VAL.get_or_init(|| {
+        static VAL: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+        let env = *VAL.get_or_init(|| {
             std::env::var("SIPHON_HYBRID_DECODE_LOOKAHEAD")
                 .ok()
                 .and_then(|s| s.trim().parse::<usize>().ok())
-                .unwrap_or(MAX_LOOKAHEAD_PREFETCH_DECODE)
+        });
+        env.unwrap_or(if nonblocking_large {
+            0
+        } else {
+            MAX_LOOKAHEAD_PREFETCH_DECODE
         })
     } else {
         static VAL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -74,12 +78,112 @@ fn large_promote_hits_threshold() -> u16 {
     })
 }
 
+fn prefill_promote_limit() -> usize {
+    static VAL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *VAL.get_or_init(|| {
+        std::env::var("SIPHON_HYBRID_PREFILL_PROMOTE")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(2)
+    })
+}
+
 fn hybrid_profile_enabled() -> bool {
     static EN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *EN.get_or_init(|| {
         std::env::var("SIPHON_HYBRID_PROFILE")
             .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "yes" | "on"))
     })
+}
+
+/// Converts BF16 bits to F32 using AVX-512 when available (16 elements per 2 instructions).
+#[inline]
+fn bf16_slice_to_f32_fast(src: &[u16], dst: &mut [f32]) {
+    debug_assert_eq!(src.len(), dst.len());
+    #[cfg(target_arch = "x86_64")]
+    {
+        if src.len() >= 16 && std::arch::is_x86_feature_detected!("avx512f") {
+            // SAFETY: runtime AVX-512F check passed and `src.len() == dst.len()`.
+            unsafe { bf16_slice_to_f32_avx512(src, dst) };
+            return;
+        }
+    }
+    for (d, &bits) in dst.iter_mut().zip(src) {
+        *d = bf16_bits_to_f32(bits);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn bf16_slice_to_f32_avx512(src: &[u16], dst: &mut [f32]) {
+    use std::arch::x86_64::{
+        _mm256_loadu_si256, _mm512_castsi512_ps, _mm512_cvtepu16_epi32, _mm512_slli_epi32,
+        _mm512_storeu_ps,
+    };
+    let n = src.len();
+    let s_ptr = src.as_ptr();
+    let d_ptr = dst.as_mut_ptr();
+    let mut i = 0usize;
+    while i + 16 <= n {
+        // SAFETY: `i + 16 <= n`.
+        unsafe {
+            let v16 = _mm256_loadu_si256(s_ptr.add(i).cast());
+            let v32 = _mm512_slli_epi32::<16>(_mm512_cvtepu16_epi32(v16));
+            _mm512_storeu_ps(d_ptr.add(i), _mm512_castsi512_ps(v32));
+        }
+        i += 16;
+    }
+    while i < n {
+        dst[i] = bf16_bits_to_f32(src[i]);
+        i += 1;
+    }
+}
+
+/// Converts F32 to round-to-nearest-even BF16 bits using AVX-512F when available.
+#[inline]
+fn f32_slice_to_bf16_fast(src: &[f32], dst: &mut [u16]) {
+    debug_assert_eq!(src.len(), dst.len());
+    #[cfg(target_arch = "x86_64")]
+    {
+        if src.len() >= 16 && std::arch::is_x86_feature_detected!("avx512f") {
+            // SAFETY: runtime AVX-512F check passed and `src.len() == dst.len()`.
+            unsafe { f32_slice_to_bf16_avx512(src, dst) };
+            return;
+        }
+    }
+    for (d, &val) in dst.iter_mut().zip(src) {
+        *d = bf16::from_f32(val).to_bits();
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn f32_slice_to_bf16_avx512(src: &[f32], dst: &mut [u16]) {
+    use std::arch::x86_64::{
+        _mm256_storeu_si256, _mm512_add_epi32, _mm512_and_epi32, _mm512_castps_si512,
+        _mm512_cvtepi32_epi16, _mm512_loadu_ps, _mm512_set1_epi32, _mm512_srli_epi32,
+    };
+    let n = src.len();
+    let s_ptr = src.as_ptr();
+    let d_ptr = dst.as_mut_ptr();
+    let v_bias = _mm512_set1_epi32(0x7FFF);
+    let v_one = _mm512_set1_epi32(1);
+    let mut i = 0usize;
+    while i + 16 <= n {
+        // SAFETY: `i + 16 <= n`.
+        unsafe {
+            let bits = _mm512_castps_si512(_mm512_loadu_ps(s_ptr.add(i)));
+            let lsb = _mm512_and_epi32(_mm512_srli_epi32::<16>(bits), v_one);
+            let rounded = _mm512_add_epi32(bits, _mm512_add_epi32(v_bias, lsb));
+            let packed = _mm512_cvtepi32_epi16(_mm512_srli_epi32::<16>(rounded));
+            _mm256_storeu_si256(d_ptr.add(i).cast(), packed);
+        }
+        i += 16;
+    }
+    while i < n {
+        dst[i] = bf16::from_f32(src[i]).to_bits();
+        i += 1;
+    }
 }
 
 /// Copies `src` into `dst` using non-temporal streaming stores (`vmovntdq`) on x86_64 AVX-512
@@ -523,6 +627,12 @@ impl GpuT16ExpertCache {
         }
 
         let (mut hits, mut misses, mut pref_hits) = (0u64, 0u64, 0u64);
+        let rank_by_chunk_freq = seq_len > MAX_LOOKAHEAD_SEQ_LEN;
+        let mut chunk_miss_counts = if rank_by_chunk_freq {
+            vec![0u32; self.num_experts]
+        } else {
+            Vec::new()
+        };
         {
             let mut meta = self.meta.lock().expect("hybrid cache meta lock");
             meta.tick = meta.tick.wrapping_add(1);
@@ -572,15 +682,19 @@ impl GpuT16ExpertCache {
                             misses += 1;
                         }
                     } else {
-                        let mh = meta.miss_hits[exp_id].saturating_add(1);
-                        meta.miss_hits[exp_id] = mh;
-                        let promote_min = if nonblocking_large {
-                            large_promote_hits_threshold()
+                        if rank_by_chunk_freq {
+                            chunk_miss_counts[exp_id] = chunk_miss_counts[exp_id].saturating_add(1);
                         } else {
-                            2
-                        };
-                        if mh >= promote_min && !out.promote_candidates.contains(&exp_id) {
-                            out.promote_candidates.push(exp_id);
+                            let mh = meta.miss_hits[exp_id].saturating_add(1);
+                            meta.miss_hits[exp_id] = mh;
+                            let promote_min = if nonblocking_large {
+                                large_promote_hits_threshold()
+                            } else {
+                                2
+                            };
+                            if mh >= promote_min && !out.promote_candidates.contains(&exp_id) {
+                                out.promote_candidates.push(exp_id);
+                            }
                         }
                         out.cpu_misses_per_tok[tok].push((exp_id, weight));
                         out.has_cpu_misses = true;
@@ -588,6 +702,19 @@ impl GpuT16ExpertCache {
                     }
                 }
             }
+        }
+        if rank_by_chunk_freq {
+            // During chunked prefill, promote the highest-frequency missed experts in this chunk
+            // so repeated prompt themes immediately land in GPU VRAM for subsequent chunks.
+            let mut ranked: Vec<(u32, usize)> = chunk_miss_counts
+                .into_iter()
+                .enumerate()
+                .filter_map(|(eid, cnt)| (cnt >= 2).then_some((cnt, eid)))
+                .collect();
+            ranked.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            let take = prefill_promote_limit().min(ranked.len());
+            out.promote_candidates
+                .extend(ranked.into_iter().take(take).map(|(_, eid)| eid));
         }
 
         out.slot_hits.sort_unstable();
@@ -1157,11 +1284,8 @@ pub(super) fn hybrid_lookahead_next_layer<'a>(
     seq_len: usize,
 ) -> Option<(&'a GpuLayerWeights, &'a Arc<GpuT16ExpertCache>)> {
     let nonblocking_large = cache.max_expert_bytes() >= LARGE_EXPERT_NONBLOCKING_THRESHOLD_BYTES;
-    let allow_lookahead = if nonblocking_large {
-        seq_len > 1 && seq_len <= MAX_LOOKAHEAD_SEQ_LEN
-    } else {
-        seq_len <= MAX_LOOKAHEAD_SEQ_LEN
-    };
+    let allow_lookahead = seq_len <= MAX_LOOKAHEAD_SEQ_LEN
+        && lookahead_prefetch_limit(seq_len, nonblocking_large) > 0;
     if allow_lookahead && enable_prefetch && prefetch_res.is_some() {
         next_layer.and_then(|nl| nl.ffn.hybrid_cache.as_ref().map(|c| (nl, c)))
     } else {
@@ -1552,7 +1676,8 @@ pub(super) fn run_hybrid_moe_gpu(
     //     During `seq_len > 1` speculative verify, deferring lookahead until AFTER `T16CpuPool`
     //     (or setting `SIPHON_HYBRID_VERIFY_LOOKAHEAD=0`) prevents `PrefetchWorker` from competing
     //     head-on with `T16CpuPool` for DDR5 bandwidth.
-    let max_lookahead = lookahead_prefetch_limit(seq_len);
+    let nonblocking_large = cache.max_expert_bytes() >= LARGE_EXPERT_NONBLOCKING_THRESHOLD_BYTES;
+    let max_lookahead = lookahead_prefetch_limit(seq_len, nonblocking_large);
     let after_mode = lookahead_after_cpu_mode();
     let defer_lookahead_after_cpu = after_mode >= 2 || (after_mode == 1 && seq_len > 1);
     let lookahead_job = if let Some((_, next_cache)) = next_hybrid_cache
@@ -1584,9 +1709,7 @@ pub(super) fn run_hybrid_moe_gpu(
     let mut t3_opt = t2;
     if host_scratch.partition.has_cpu_misses {
         let x_bf16 = &host_scratch.x_in_pin.as_slice()[..n_x_elems];
-        for (dst, &bits) in host_scratch.x_f32[..n_x_elems].iter_mut().zip(x_bf16) {
-            *dst = bf16_bits_to_f32(bits);
-        }
+        bf16_slice_to_f32_fast(x_bf16, &mut host_scratch.x_f32[..n_x_elems]);
         host_scratch.cpu_out_f32[..n_x_elems].fill(0.0);
 
         T16CpuPool::global().run_experts_indexed_batch_swiglu_accumulate(
@@ -1602,12 +1725,7 @@ pub(super) fn run_hybrid_moe_gpu(
 
         host_scratch.wait_cpu_out_free()?;
         let out_pin = &mut host_scratch.cpu_out_pin.as_mut_slice()[..n_x_elems];
-        for (dst, &val) in out_pin
-            .iter_mut()
-            .zip(&host_scratch.cpu_out_f32[..n_x_elems])
-        {
-            *dst = bf16::from_f32(val).to_bits();
-        }
+        f32_slice_to_bf16_fast(&host_scratch.cpu_out_f32[..n_x_elems], out_pin);
         // SAFETY: `cpu_out_pin` holds `n_x_elems` initialized BF16 values guarded by `cpu_out_copy_done`.
         unsafe {
             sys::cuMemcpyHtoDAsync_v2(
@@ -1641,12 +1759,17 @@ pub(super) fn run_hybrid_moe_gpu(
         if let Some((next_cache, ids)) = deferred_lookahead.take() {
             pref.submit(next_cache, ids.clone(), ids, max_lookahead, true, None);
         }
-        if !host_scratch.partition.promote_candidates.is_empty() {
+        let max_prom = if seq_len > MAX_LOOKAHEAD_SEQ_LEN {
+            prefill_promote_limit()
+        } else {
+            MAX_PROMOTE_PER_LAYER
+        };
+        if !host_scratch.partition.promote_candidates.is_empty() && max_prom > 0 {
             pref.submit(
                 Arc::clone(cache),
                 host_scratch.partition.promote_candidates.clone(),
                 Vec::new(),
-                MAX_PROMOTE_PER_LAYER,
+                max_prom,
                 false,
                 Some(host_scratch.partition.cur_tick),
             );
@@ -1655,27 +1778,39 @@ pub(super) fn run_hybrid_moe_gpu(
     if let (Some(ts0), Some(ts1), Some(ts2), Some(ts3)) = (t0, t1, t2, t3_opt) {
         let ts4 = std::time::Instant::now();
         let to_u64 = |d: std::time::Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
-        HYBRID_TIMERS.router_sync_ns.fetch_add(
-            to_u64(ts1.saturating_duration_since(ts0)),
-            Ordering::Relaxed,
-        );
-        HYBRID_TIMERS.gpu_launch_ns.fetch_add(
-            to_u64(ts2.saturating_duration_since(ts1)),
-            Ordering::Relaxed,
-        );
-        HYBRID_TIMERS.cpu_pool_ns.fetch_add(
-            to_u64(ts3.saturating_duration_since(ts2)),
-            Ordering::Relaxed,
-        );
-        HYBRID_TIMERS.cpu_htod_ns.fetch_add(
-            to_u64(ts4.saturating_duration_since(ts3)),
-            Ordering::Relaxed,
-        );
-        HYBRID_TIMERS.total_ns.fetch_add(
-            to_u64(ts4.saturating_duration_since(ts0)),
-            Ordering::Relaxed,
-        );
+        let rs_ns = to_u64(ts1.saturating_duration_since(ts0));
+        let gl_ns = to_u64(ts2.saturating_duration_since(ts1));
+        let cpu_ns = to_u64(ts3.saturating_duration_since(ts2));
+        let htod_ns = to_u64(ts4.saturating_duration_since(ts3));
+        let tot_ns = to_u64(ts4.saturating_duration_since(ts0));
+        HYBRID_TIMERS
+            .router_sync_ns
+            .fetch_add(rs_ns, Ordering::Relaxed);
+        HYBRID_TIMERS
+            .gpu_launch_ns
+            .fetch_add(gl_ns, Ordering::Relaxed);
+        HYBRID_TIMERS
+            .cpu_pool_ns
+            .fetch_add(cpu_ns, Ordering::Relaxed);
+        HYBRID_TIMERS
+            .cpu_htod_ns
+            .fetch_add(htod_ns, Ordering::Relaxed);
+        HYBRID_TIMERS.total_ns.fetch_add(tot_ns, Ordering::Relaxed);
         let n = HYBRID_TIMERS.calls.fetch_add(1, Ordering::Relaxed) + 1;
+        if seq_len >= 64 && n.is_multiple_of(40) {
+            let n_cpu_entries: usize = host_scratch.partition.cpu_misses_per_tok[..seq_len]
+                .iter()
+                .map(Vec::len)
+                .sum();
+            eprintln!(
+                "[dsv41-hybrid-prefill-prof] seq_len={seq_len} gpu_uniq={n_unique_gpu} gpu_hits={n_hits} cpu_entries={n_cpu_entries} | rs={:.0}us gl={:.0}us cpu={:.0}us htod={:.0}us tot={:.0}us",
+                rs_ns as f64 / 1e3,
+                gl_ns as f64 / 1e3,
+                cpu_ns as f64 / 1e3,
+                htod_ns as f64 / 1e3,
+                tot_ns as f64 / 1e3,
+            );
+        }
         if n.is_multiple_of(1600) {
             let nf = n as f64;
             let rs = HYBRID_TIMERS.router_sync_ns.load(Ordering::Relaxed) as f64 / (nf * 1e3);

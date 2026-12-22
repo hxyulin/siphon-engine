@@ -431,6 +431,34 @@ impl CublasLt {
         let (weight_ptr, _) = weight_view.device_ptr(stream);
         let (input_ptr, _) = input_view.device_ptr(stream);
         let (out_ptr, _) = out_view.device_ptr_mut(stream);
+        // SAFETY: slice bounds validated above.
+        unsafe { self.gemm_bf16_raw_ptrs(stream, weight_ptr, input_ptr, out_ptr, m, n, k) }
+    }
+
+    /// Raw device-pointer variant of [`Self::gemm_bf16`]: computes row-major
+    /// `out[m, n] = input[m, k] @ weight[n, k]^T` with BF16 operands and F32 accumulation.
+    ///
+    /// # Safety
+    ///
+    /// `weight_ptr` (`n * k` BF16), `input_ptr` (`m * k` BF16), and `out_ptr` (`m * n` BF16) must
+    /// be valid device pointers accessible on `stream`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors raw GEMM device pointers and dimensions"
+    )]
+    pub unsafe fn gemm_bf16_raw_ptrs(
+        &self,
+        stream: &CudaStream,
+        weight_ptr: u64,
+        input_ptr: u64,
+        out_ptr: u64,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> anyhow::Result<()> {
+        if m == 0 || n == 0 || k == 0 {
+            return Ok(());
+        }
 
         // Col-major transpose identity: out^T[n, m] = weight[k, n]^T @ input[k, m].
         let desc = MatmulDesc::new_tn()?;

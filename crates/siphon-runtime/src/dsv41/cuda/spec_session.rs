@@ -681,7 +681,19 @@ impl Dsv41CudaSpecSession {
             GpuForwardMode::GpuLogitsLast
         };
         let chunk_size = if self.stage0_client.is_none() {
-            self.engine.config().sliding_window.max(1)
+            let win = self.engine.config().sliding_window.max(1);
+            if self.engine.has_hybrid_moe() {
+                // Larger prefill chunks amortize DDR5 expert weight streaming across 2x more tokens
+                // per read in hybrid GPU+CPU mode while keeping scratch VRAM low (default 256,
+                // overridable via `SIPHON_HYBRID_PREFILL_CHUNK`).
+                std::env::var("SIPHON_HYBRID_PREFILL_CHUNK")
+                    .ok()
+                    .and_then(|s| s.trim().parse::<usize>().ok())
+                    .filter(|&v| v > 0)
+                    .unwrap_or_else(|| 256.max(win))
+            } else {
+                win
+            }
         } else {
             prompt.len()
         };

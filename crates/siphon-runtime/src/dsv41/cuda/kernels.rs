@@ -6,6 +6,7 @@ use super::weights::{GpuHeadWeight, GpuLinearWeight};
 use crate::dsv41::{Dsv41ExpertWeight, Dsv41ScoringFunc};
 use crate::gpu::{Gpu, GpuArchCaps, KernelArgs, load_module};
 use crate::jit::{ENV_JIT_DIR, JitRegistry, kernel_bundle_dir};
+use crate::ops::cublaslt::CublasLt;
 use anyhow::{Context as _, Result, bail, ensure};
 use cudarc::driver::{
     CudaContext, CudaFunction, CudaModule, CudaSlice, CudaStream, DevicePtr as _,
@@ -15,7 +16,7 @@ use siphon_kernels::jit::compile_cuda_source_to_cubin;
 use siphon_kernels::{CanonicalBundleSpec, KernelJitCache};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 // ---------------------------------------------------------------------------
 // 2. Canonical Laminar CUDA Kernel Bindings
@@ -57,6 +58,66 @@ impl GpuMoeCsrScratch {
             + self.num_unique_out.len())
             * size_of::<u32>()
             + (self.x_rot_bf16.len() + self.eh_rot_bf16.len()) * size_of::<u16>()) as u64
+    }
+}
+
+/// Lazily initialized Tensor Core prefill GEMM scratch (`CublasLt` + BF16 dequant buffer for
+/// block-32x32 FP8 weights when `m >= 32`). Zero VRAM is allocated during decode-only runs.
+struct PrefillGemmScratch {
+    cublaslt_tried: bool,
+    cublaslt: Option<CublasLt>,
+    dequant_bf16: Option<CudaSlice<u16>>,
+}
+
+// SAFETY: `PrefillGemmScratch` is accessed exclusively through `Dsv41CudaKernels::prefill_gemm`
+// (`Mutex`), guaranteeing single-threaded access to `CublasLt`'s handle and internal caches.
+unsafe impl Send for PrefillGemmScratch {}
+
+impl PrefillGemmScratch {
+    const fn new() -> Self {
+        Self {
+            cublaslt_tried: false,
+            cublaslt: None,
+            dequant_bf16: None,
+        }
+    }
+
+    fn ensure_cublaslt(&mut self, ctx: &Arc<CudaContext>) -> Option<&CublasLt> {
+        if !self.cublaslt_tried {
+            self.cublaslt_tried = true;
+            let default_stream = ctx.default_stream();
+            self.cublaslt = CublasLt::new(&default_stream).ok();
+        }
+        self.cublaslt.as_ref()
+    }
+
+    fn ensure_dequant_bf16(
+        &mut self,
+        ctx: &Arc<CudaContext>,
+        stream: &CudaStream,
+        elems: usize,
+    ) -> Result<u64> {
+        let need_alloc = self
+            .dequant_bf16
+            .as_ref()
+            .is_none_or(|buf| buf.len() < elems);
+        if need_alloc {
+            let cap = elems.max(1);
+            let alloc_stream = ctx.default_stream();
+            let buf = alloc_stream
+                .alloc_zeros::<u16>(cap)
+                .context("allocating FP8->BF16 prefill dequant scratch")?;
+            alloc_stream
+                .synchronize()
+                .context("syncing FP8->BF16 prefill dequant scratch allocation")?;
+            self.dequant_bf16 = Some(buf);
+        }
+        Ok(self
+            .dequant_bf16
+            .as_ref()
+            .expect("dequant_bf16 allocated")
+            .device_ptr(stream)
+            .0)
     }
 }
 
@@ -140,6 +201,8 @@ pub struct Dsv41CudaKernels {
     pub moe_bf16_gate_up_swiglu: Option<CudaFunction>,
     pub moe_bf16_down_combine: Option<CudaFunction>,
     pub(super) glue: Arc<Dsv41CudaGlueKernels>,
+    ctx: Arc<CudaContext>,
+    prefill_gemm: Mutex<PrefillGemmScratch>,
     pub(super) _module: Arc<CudaModule>,
     _override_modules: Vec<Arc<CudaModule>>,
 }
@@ -374,6 +437,8 @@ impl Dsv41CudaKernels {
             moe_bf16_gate_up_swiglu: opt("laminar_moe_bf16_gate_up_swiglu")?,
             moe_bf16_down_combine: opt("laminar_moe_bf16_down_combine")?,
             glue,
+            ctx: Arc::clone(ctx),
+            prefill_gemm: Mutex::new(PrefillGemmScratch::new()),
             _module: module,
             _override_modules: registry.map_or_else(Vec::new, JitRegistry::cached_override_modules),
         };
@@ -578,6 +643,28 @@ impl Dsv41CudaKernels {
                             ),
                         )
                     }
+                } else if m >= 32 && *out_dim >= 64 && *in_dim >= 64 {
+                    let mut pg = self.prefill_gemm.lock().expect("prefill_gemm lock");
+                    if let Some(lt) = pg.ensure_cublaslt(&self.ctx) {
+                        // SAFETY: caller guarantees valid BF16 device buffers for `(m, out_dim, in_dim)`.
+                        unsafe {
+                            return lt.gemm_bf16_raw_ptrs(
+                                stream, w_ptr, x_ptr, y_ptr, m, *out_dim, *in_dim,
+                            );
+                        }
+                    }
+                    drop(pg);
+                    let gx = (*out_dim as u32).div_ceil(16);
+                    let gy = (m as u32).div_ceil(16);
+                    let mut a = KernelArgs::default();
+                    a.arg(x_ptr)
+                        .arg(w_ptr)
+                        .arg(y_ptr)
+                        .arg(m as u32)
+                        .arg(*out_dim as u32)
+                        .arg(*in_dim as u32);
+                    // SAFETY: exact ABI match for `laminar_gemm_bf16`.
+                    unsafe { a.launch(stream, &self.gemm_bf16, lcfg((gx, gy, 1), (128, 1, 1))) }
                 } else {
                     let (gx, gy) = if m == 1 {
                         ((*out_dim as u32).div_ceil(4), 1)
@@ -602,6 +689,54 @@ impl Dsv41CudaKernels {
                 in_dim,
                 s_stride,
             } => {
+                // During prefill (`m >= 32`), `laminar_gemm_fp8_b32_ue8m0_bf16`'s 4x8 decode tile
+                // re-reads weights `m / 8` times on scalar ALU. Dequantizing block-32x32 FP8 once
+                // into reusable BF16 scratch + Tensor Core GEMM is 15-50x faster.
+                if m >= 32 && in_dim.is_multiple_of(4) {
+                    let mut pg = self.prefill_gemm.lock().expect("prefill_gemm lock");
+                    let deq_ptr =
+                        pg.ensure_dequant_bf16(&self.ctx, stream, (*out_dim) * (*in_dim))?;
+                    let total_vecs = ((*out_dim) * (*in_dim / 4)) as u64;
+                    let blocks = u32::try_from(total_vecs.div_ceil(256))
+                        .context("FP8 dequant grid overflow")?;
+                    let mut da = KernelArgs::default();
+                    da.arg(weight.device_ptr(stream).0)
+                        .arg(scale.device_ptr(stream).0)
+                        .arg(deq_ptr)
+                        .arg(*out_dim as u32)
+                        .arg(*in_dim as u32)
+                        .arg(*s_stride as u32);
+                    // SAFETY: exact ABI match for `dsv41_dequant_fp8_b32_ue8m0_to_bf16`.
+                    unsafe {
+                        da.launch(
+                            stream,
+                            &self.glue.dequant_fp8_b32_ue8m0_to_bf16,
+                            lcfg((blocks, 1, 1), (256, 1, 1)),
+                        )?;
+                    }
+                    if let Some(lt) = pg.ensure_cublaslt(&self.ctx) {
+                        // SAFETY: `deq_ptr` holds `out_dim * in_dim` BF16 values on `stream`.
+                        unsafe {
+                            return lt.gemm_bf16_raw_ptrs(
+                                stream, deq_ptr, x_ptr, y_ptr, m, *out_dim, *in_dim,
+                            );
+                        }
+                    }
+                    drop(pg);
+                    let gx = (*out_dim as u32).div_ceil(16);
+                    let gy = (m as u32).div_ceil(16);
+                    let mut ga = KernelArgs::default();
+                    ga.arg(x_ptr)
+                        .arg(deq_ptr)
+                        .arg(y_ptr)
+                        .arg(m as u32)
+                        .arg(*out_dim as u32)
+                        .arg(*in_dim as u32);
+                    // SAFETY: exact ABI match for `laminar_gemm_bf16`.
+                    return unsafe {
+                        ga.launch(stream, &self.gemm_bf16, lcfg((gx, gy, 1), (128, 1, 1)))
+                    };
+                }
                 let mut a = KernelArgs::default();
                 a.arg(x_ptr)
                     .arg(weight.device_ptr(stream).0)

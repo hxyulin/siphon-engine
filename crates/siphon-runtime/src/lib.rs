@@ -64,6 +64,7 @@ pub mod prompt_lookup;
 pub mod qtip;
 pub mod t16;
 pub mod t16_simd;
+mod t16_simd_affinity;
 pub mod weight_loader;
 
 #[cfg(target_os = "macos")]

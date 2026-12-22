@@ -703,16 +703,22 @@ extern "C" __global__ void dsv41_build_swa_wrapped_plus_topk_idxs_i32_devlen(
     if (j >= max_k || t >= seq_len) return;
     int val = -1;
     if (j < win) {
-        unsigned int pos0 = pos_ids[0];
-        unsigned int pos_t = pos_ids[t];
-        unsigned int valid_t = pos_t + 1u;
-        if (valid_t > win) valid_t = win;
-        unsigned int slot0 = pos0 % win;
-        unsigned int u = (j + win - slot0) % win;
-        if (u <= t) {
-            val = (int)(win + u);
-        } else if (j < valid_t) {
-            val = (int)j;
+        if (t >= win) {
+            // All `win` SWA tokens for `t` lie inside the current batch `[t + 1 - win ..= t]`,
+            // stored in `kv_cat` at indices `[win + (t + 1 - win) ..= win + t] = [t + 1 ..= win + t]`.
+            val = (int)(t + 1u + j);
+        } else {
+            unsigned int pos0 = pos_ids[0];
+            unsigned int pos_t = pos_ids[t];
+            unsigned int valid_t = pos_t + 1u;
+            if (valid_t > win) valid_t = win;
+            unsigned int slot0 = pos0 % win;
+            unsigned int u = (j + win - slot0) % win;
+            if (u <= t) {
+                val = (int)(win + u);
+            } else if (j < valid_t) {
+                val = (int)j;
+            }
         }
     } else if (n_comp_slots > 0u) {
         unsigned int comp_len = (comp_len_ptr != 0) ? *comp_len_ptr : comp_len_scalar;
@@ -771,6 +777,54 @@ extern "C" __global__ void dsv41_gather_rows_i32_nvfp4_devlen(
             dst_s[d_off * n_blk + j] = src_s[s_off * n_blk + j];
         }
     }
+}
+
+static __device__ __forceinline__ float dsv41_e4m3_to_f32(unsigned int b) {
+    unsigned int sign = (b & 0x80u) << 24;
+    unsigned int exp = (b >> 3) & 0xFu;
+    unsigned int man = b & 0x7u;
+    if (exp == 0u) {
+        float v = (float)man * 0.001953125f;
+        return sign ? -v : v;
+    }
+    if (exp == 15u && man == 7u) return 0.0f;
+    return __uint_as_float(sign | ((exp + 120u) << 23) | (man << 20));
+}
+
+static __device__ __forceinline__ unsigned short dsv41_f32_to_bf16_rn(float f) {
+    unsigned int u = __float_as_uint(f);
+    unsigned int lsb = (u >> 16) & 1u;
+    return (unsigned short)((u + 0x7FFFu + lsb) >> 16);
+}
+
+// Vectorized 4-elem/thread dequantization of block-32x32 FP8 E4M3 + UE8M0 weights to BF16
+// for high-throughput Tensor Core prefill GEMMs (`m >= 32`).
+extern "C" __global__ void dsv41_dequant_fp8_b32_ue8m0_to_bf16(
+    const unsigned char* __restrict__ w_fp8,
+    const unsigned char* __restrict__ scales,
+    unsigned short* __restrict__ out_bf16,
+    unsigned int out_dim,
+    unsigned int in_dim,
+    unsigned int s_stride
+) {
+    unsigned int vec_cols = in_dim >> 2;
+    unsigned long long total_vecs = (unsigned long long)out_dim * (unsigned long long)vec_cols;
+    unsigned long long idx = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total_vecs) return;
+    unsigned int row = (unsigned int)(idx / vec_cols);
+    unsigned int vc = (unsigned int)(idx - (unsigned long long)row * vec_cols);
+    unsigned int col = vc << 2;
+    unsigned char sc_bits = scales[(unsigned long long)(row >> 5) * s_stride + (col >> 5)];
+    float sc = __uint_as_float(sc_bits == 0u ? 0x00400000u : ((unsigned int)sc_bits << 23));
+    unsigned int packed = ((const unsigned int*)w_fp8)[idx];
+    unsigned short b0 = dsv41_f32_to_bf16_rn(dsv41_e4m3_to_f32(packed & 0xFFu) * sc);
+    unsigned short b1 = dsv41_f32_to_bf16_rn(dsv41_e4m3_to_f32((packed >> 8) & 0xFFu) * sc);
+    unsigned short b2 = dsv41_f32_to_bf16_rn(dsv41_e4m3_to_f32((packed >> 16) & 0xFFu) * sc);
+    unsigned short b3 = dsv41_f32_to_bf16_rn(dsv41_e4m3_to_f32((packed >> 24) & 0xFFu) * sc);
+    uint2 out_v;
+    out_v.x = (unsigned int)b0 | ((unsigned int)b1 << 16);
+    out_v.y = (unsigned int)b2 | ((unsigned int)b3 << 16);
+    ((uint2*)out_bf16)[idx] = out_v;
 }
 
 extern "C" __global__ void dsv41_fill_pos_ids_u32(
@@ -969,6 +1023,7 @@ pub(super) struct Dsv41CudaGlueKernels {
     pub(super) dfly2_gated_block_attn_bf16: CudaFunction,
     pub(super) build_swa_plus_topk_idxs_i32_devlen: CudaFunction,
     pub(super) build_swa_wrapped_plus_topk_idxs_i32_devlen: CudaFunction,
+    pub(super) dequant_fp8_b32_ue8m0_to_bf16: CudaFunction,
     pub(super) gather_rows_i32_bf16_devlen: CudaFunction,
     pub(super) gather_rows_i32_nvfp4_devlen: CudaFunction,
     pub(super) fill_pos_ids_u32: CudaFunction,
@@ -1026,6 +1081,7 @@ impl Dsv41CudaGlueKernels {
             build_swa_wrapped_plus_topk_idxs_i32_devlen: req(
                 "dsv41_build_swa_wrapped_plus_topk_idxs_i32_devlen",
             )?,
+            dequant_fp8_b32_ue8m0_to_bf16: req("dsv41_dequant_fp8_b32_ue8m0_to_bf16")?,
             gather_rows_i32_bf16_devlen: req("dsv41_gather_rows_i32_bf16_devlen")?,
             gather_rows_i32_nvfp4_devlen: req("dsv41_gather_rows_i32_nvfp4_devlen")?,
             fill_pos_ids_u32: req("dsv41_fill_pos_ids_u32")?,

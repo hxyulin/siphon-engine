@@ -100,37 +100,75 @@ impl Dsv41CudaEngine {
             for t in 0..seq_len {
                 undo.slots.push((start_pos + t) % win);
             }
-        }
-        let undo_bf16_ptr = win_undo
-            .as_ref()
-            .map_or(0u64, |u| u.bf16.device_ptr(stream).0);
-        kernels.launch_write_swa_ring_pos_bf16(
-            stream,
-            scratch.wkv_normed_gpu.device_ptr(stream).0,
-            layer_states[li].window_kv_gpu.device_ptr(stream).0,
-            undo_bf16_ptr,
-            scratch.pos_ids_gpu.device_ptr(stream).0,
-            seq_len,
-            win,
-            hd,
-        )?;
-        if win_nvfp4 {
-            let (undo_q_ptr, undo_s_ptr) = win_undo.as_ref().map_or((0u64, 0u64), |u| {
-                (u.q.device_ptr(stream).0, u.s.device_ptr(stream).0)
-            });
-            kernels.launch_write_swa_ring_pos_nvfp4(
+            // Write in `<= win` sub-batches so parallel threads never race on the same ring slot
+            // while still recording sequential undo entries for every token (lossless reverse
+            // rollback even when a speculative burst exceeds a small `sliding_window`).
+            let mut offset = 0usize;
+            while offset < seq_len {
+                let chunk = (seq_len - offset).min(win);
+                let chunk_pos_ptr =
+                    scratch.pos_ids_gpu.device_ptr(stream).0 + (offset * size_of::<u32>()) as u64;
+                kernels.launch_write_swa_ring_pos_bf16(
+                    stream,
+                    scratch.wkv_normed_gpu.device_ptr(stream).0
+                        + (offset * hd * size_of::<u16>()) as u64,
+                    layer_states[li].window_kv_gpu.device_ptr(stream).0,
+                    undo.bf16.device_ptr(stream).0 + (offset * hd * size_of::<u16>()) as u64,
+                    chunk_pos_ptr,
+                    chunk,
+                    win,
+                    hd,
+                )?;
+                if win_nvfp4 {
+                    kernels.launch_write_swa_ring_pos_nvfp4(
+                        stream,
+                        scratch.scratch_wkv_q.device_ptr(stream).0 + (offset * half_d) as u64,
+                        scratch.scratch_wkv_s.device_ptr(stream).0 + (offset * n_blk) as u64,
+                        layer_states[li].window_kv_q_gpu.device_ptr(stream).0,
+                        layer_states[li].window_kv_s_gpu.device_ptr(stream).0,
+                        undo.q.device_ptr(stream).0 + (offset * half_d) as u64,
+                        undo.s.device_ptr(stream).0 + (offset * n_blk) as u64,
+                        chunk_pos_ptr,
+                        chunk,
+                        win,
+                        hd,
+                    )?;
+                }
+                offset += chunk;
+            }
+        } else {
+            // Without rollback undo (prefill), only the final `win` tokens survive in the SWA
+            // ring; writing only that tail in one launch prevents parallel slot-overwrite races.
+            let ring_tail = seq_len.saturating_sub(win);
+            let ring_write_len = seq_len - ring_tail;
+            let ring_pos_ptr =
+                scratch.pos_ids_gpu.device_ptr(stream).0 + (ring_tail * size_of::<u32>()) as u64;
+            kernels.launch_write_swa_ring_pos_bf16(
                 stream,
-                scratch.scratch_wkv_q.device_ptr(stream).0,
-                scratch.scratch_wkv_s.device_ptr(stream).0,
-                layer_states[li].window_kv_q_gpu.device_ptr(stream).0,
-                layer_states[li].window_kv_s_gpu.device_ptr(stream).0,
-                undo_q_ptr,
-                undo_s_ptr,
-                scratch.pos_ids_gpu.device_ptr(stream).0,
-                seq_len,
+                scratch.wkv_normed_gpu.device_ptr(stream).0
+                    + (ring_tail * hd * size_of::<u16>()) as u64,
+                layer_states[li].window_kv_gpu.device_ptr(stream).0,
+                0,
+                ring_pos_ptr,
+                ring_write_len,
                 win,
                 hd,
             )?;
+            if win_nvfp4 {
+                kernels.launch_write_swa_ring_pos_nvfp4(
+                    stream,
+                    scratch.scratch_wkv_q.device_ptr(stream).0 + (ring_tail * half_d) as u64,
+                    scratch.scratch_wkv_s.device_ptr(stream).0 + (ring_tail * n_blk) as u64,
+                    layer_states[li].window_kv_q_gpu.device_ptr(stream).0,
+                    layer_states[li].window_kv_s_gpu.device_ptr(stream).0,
+                    0,
+                    0,
+                    ring_pos_ptr,
+                    ring_write_len,
+                    win,
+                    hd,
+                )?;
+            }
         }
 
         // 3. Compressor + Indexer (when compress_ratio > 0).
@@ -565,10 +603,11 @@ impl Dsv41CudaEngine {
         }
 
         // 4. Zero-host-sync Sparse Shared-KV Attention (`laminar_sparse_kv_attn_sink_{bf16,nvfp4}`).
-        if ring_wrapped_in_batch && seq_len <= win {
-            // Single-launch batched causal wrapped SWA (`1 < seq_len <= win`):
-            // `scratch_win_step{,_q,_s}` holds the pre-batch SWA ring (`0..win`), followed by the
-            // `seq_len` new rows (`win..win+seq_len`) and gathered compressed rows (`win+seq_len..`).
+        if ring_wrapped_in_batch {
+            // Single-launch batched causal wrapped SWA (handles any `seq_len > 1`, including
+            // large hybrid prefill chunks `seq_len > win`): `scratch_win_step{,_q,_s}` holds the
+            // pre-batch SWA ring (`0..win`), followed by the `seq_len` new rows (`win..win+seq_len`)
+            // and gathered compressed rows (`win+seq_len..`).
             let (comp_len, n_comp_slots, kv_src_opt) = if ratio > 0 {
                 let ks = active_kv_source_local.expect("kv source active");
                 let cl = layer_states[ks].compress_len;
@@ -691,166 +730,6 @@ impl Dsv41CudaEngine {
                     max_k,
                     scale,
                 )?;
-            }
-        } else if ring_wrapped_in_batch {
-            // `scratch.scratch_win_step` (or `scratch_win_step_{q,s}` when `win_nvfp4`) already
-            // holds the exact pre-batch SWA ring on GPU!
-            for t in 0..seq_len {
-                let pos = start_pos + t;
-                let slot = pos % win;
-                if win_nvfp4 {
-                    stream.memcpy_dtod(
-                        &scratch.scratch_wkv_q.slice(t * half_d..(t + 1) * half_d),
-                        &mut scratch
-                            .scratch_win_step_q
-                            .slice_mut(slot * half_d..(slot + 1) * half_d),
-                    )?;
-                    stream.memcpy_dtod(
-                        &scratch.scratch_wkv_s.slice(t * n_blk..(t + 1) * n_blk),
-                        &mut scratch
-                            .scratch_win_step_s
-                            .slice_mut(slot * n_blk..(slot + 1) * n_blk),
-                    )?;
-                } else {
-                    stream.memcpy_dtod(
-                        &scratch.wkv_normed_gpu.slice(t * hd..(t + 1) * hd),
-                        &mut scratch
-                            .scratch_win_step
-                            .slice_mut(slot * hd..(slot + 1) * hd),
-                    )?;
-                }
-
-                let valid = (pos + 1).min(win);
-                let q_t_ptr = scratch.scratch_q.device_ptr(stream).0
-                    + (t * nh * hd * size_of::<u16>()) as u64;
-                let o_t_ptr = scratch.scratch_o.device_ptr(stream).0
-                    + (t * nh * hd * size_of::<u16>()) as u64;
-
-                if ratio == 0 {
-                    scratch.ensure_topk_idxs(stream, valid.max(1))?;
-                    kernels.launch_fill_dense_kv_idxs(
-                        stream,
-                        scratch.scratch_topk_idxs.device_ptr(stream).0,
-                        1,
-                        valid.max(1),
-                        valid,
-                        false,
-                    )?;
-                    kernels.launch_sparse_kv_attn_sink(
-                        stream,
-                        q_t_ptr,
-                        scratch.scratch_win_step.device_ptr(stream).0,
-                        scratch.scratch_topk_idxs.device_ptr(stream).0,
-                        attn.attn_sink.device_ptr(stream).0,
-                        o_t_ptr,
-                        1,
-                        nh,
-                        hd,
-                        valid,
-                        valid.max(1),
-                        scale,
-                    )?;
-                } else {
-                    let kv_src_local = active_kv_source_local.expect("kv source active");
-                    let comp_len = layer_states[kv_src_local].compress_len;
-                    let n_comp_slots = if comp_len > 0 { cfg.index_topk } else { 0 };
-                    let kv_len_t = valid + n_comp_slots;
-                    let topk_t_ptr = scratch.active_topk_gpu.device_ptr(stream).0
-                        + (t * cfg.index_topk * size_of::<i32>()) as u64;
-                    scratch.ensure_topk_idxs(stream, kv_len_t.max(1))?;
-                    kernels.launch_build_swa_plus_topk_idxs_i32(
-                        stream,
-                        topk_t_ptr,
-                        scratch.scratch_topk_idxs.device_ptr(stream).0,
-                        1,
-                        valid.saturating_sub(1),
-                        valid.max(1),
-                        valid,
-                        n_comp_slots,
-                        comp_len,
-                    )?;
-                    if kv_nvfp4 {
-                        scratch.ensure_kv_cat_nvfp4(stream, kv_len_t.max(1), hd)?;
-                        stream.memcpy_dtod(
-                            &scratch.scratch_win_step_q.slice(0..valid * half_d),
-                            &mut scratch.scratch_kv_cat_q.slice_mut(0..valid * half_d),
-                        )?;
-                        stream.memcpy_dtod(
-                            &scratch.scratch_win_step_s.slice(0..valid * n_blk),
-                            &mut scratch.scratch_kv_cat_s.slice_mut(0..valid * n_blk),
-                        )?;
-                        if n_comp_slots > 0 {
-                            kernels.launch_gather_rows_i32_nvfp4(
-                                stream,
-                                layer_states[kv_src_local]
-                                    .compress_kv_q_gpu
-                                    .device_ptr(stream)
-                                    .0,
-                                layer_states[kv_src_local]
-                                    .compress_kv_s_gpu
-                                    .device_ptr(stream)
-                                    .0,
-                                topk_t_ptr,
-                                scratch.scratch_kv_cat_q.device_ptr(stream).0,
-                                scratch.scratch_kv_cat_s.device_ptr(stream).0,
-                                n_comp_slots,
-                                hd,
-                                valid,
-                                comp_len,
-                            )?;
-                        }
-                        kernels.launch_sparse_kv_attn_sink_nvfp4(
-                            stream,
-                            q_t_ptr,
-                            scratch.scratch_kv_cat_q.device_ptr(stream).0,
-                            scratch.scratch_kv_cat_s.device_ptr(stream).0,
-                            scratch.scratch_topk_idxs.device_ptr(stream).0,
-                            attn.attn_sink.device_ptr(stream).0,
-                            o_t_ptr,
-                            1,
-                            nh,
-                            hd,
-                            kv_len_t,
-                            kv_len_t.max(1),
-                            scale,
-                        )?;
-                    } else {
-                        scratch.ensure_kv_cat(stream, kv_len_t.max(1) * hd)?;
-                        stream.memcpy_dtod(
-                            &scratch.scratch_win_step.slice(0..valid * hd),
-                            &mut scratch.scratch_kv_cat.slice_mut(0..valid * hd),
-                        )?;
-                        if n_comp_slots > 0 {
-                            kernels.launch_gather_rows_i32_bf16(
-                                stream,
-                                layer_states[kv_src_local]
-                                    .compress_kv_gpu
-                                    .device_ptr(stream)
-                                    .0,
-                                topk_t_ptr,
-                                scratch.scratch_kv_cat.device_ptr(stream).0,
-                                n_comp_slots,
-                                hd,
-                                valid,
-                                comp_len,
-                            )?;
-                        }
-                        kernels.launch_sparse_kv_attn_sink(
-                            stream,
-                            q_t_ptr,
-                            scratch.scratch_kv_cat.device_ptr(stream).0,
-                            scratch.scratch_topk_idxs.device_ptr(stream).0,
-                            attn.attn_sink.device_ptr(stream).0,
-                            o_t_ptr,
-                            1,
-                            nh,
-                            hd,
-                            kv_len_t,
-                            kv_len_t.max(1),
-                            scale,
-                        )?;
-                    }
-                }
             }
         } else {
             let win_valid_max = (start_pos + seq_len).min(win);

@@ -628,8 +628,18 @@ impl Dsv41CudaDSpark {
         let rope_dim = cfg.qk_rope_head_dim;
         let kernels = engine.kernels();
 
-        self.ensure_commit_cap(cfg, n_accepted)?;
+        // DSpark only retains a `win`-row SWA ring; when `n_accepted > win` (large hybrid prefill
+        // chunks), projecting and committing only the final `win` rows avoids ring overwrite races
+        // and redundant projection compute while producing the exact same final SWA state.
+        let tail = n_accepted.saturating_sub(win);
+        let eff_n = n_accepted - tail;
+        let eff_start_pos = start_pos + tail;
+        let row_dim = cfg.dspark_target_layer_ids.len() * d;
+
+        self.ensure_commit_cap(cfg, eff_n)?;
         let stream = &self.stream;
+        let hiddens_ptr = accepted_main_hiddens_gpu.device_ptr(stream).0
+            + (tail * row_dim * size_of::<u16>()) as u64;
         engine
             .swa_rope
             .lock()
@@ -643,15 +653,15 @@ impl Dsv41CudaDSpark {
             )
         };
 
-        let pos_ids: Vec<u32> = (0..n_accepted).map(|t| (start_pos + t) as u32).collect();
-        stream.memcpy_htod(&pos_ids, &mut self.commit_pos_ids.slice_mut(0..n_accepted))?;
+        let pos_ids: Vec<u32> = (0..eff_n).map(|t| (eff_start_pos + t) as u32).collect();
+        stream.memcpy_htod(&pos_ids, &mut self.commit_pos_ids.slice_mut(0..eff_n))?;
 
         kernels.launch_linear(
             stream,
             &self.main_proj,
-            accepted_main_hiddens_gpu.device_ptr(stream).0,
+            hiddens_ptr,
             self.commit_proj_raw.device_ptr(stream).0,
-            n_accepted,
+            eff_n,
         )?;
         kernels.launch_rmsnorm(
             stream,
@@ -660,7 +670,7 @@ impl Dsv41CudaDSpark {
             self.commit_main_x.device_ptr(stream).0,
             cfg.rms_norm_eps,
             d,
-            n_accepted,
+            eff_n,
         )?;
 
         for (m, layer) in self.layers.iter().enumerate() {
@@ -669,7 +679,7 @@ impl Dsv41CudaDSpark {
                 &layer.wkv,
                 self.commit_main_x.device_ptr(stream).0,
                 self.commit_mkv_raw.device_ptr(stream).0,
-                n_accepted,
+                eff_n,
             )?;
             kernels.launch_rmsnorm(
                 stream,
@@ -678,7 +688,7 @@ impl Dsv41CudaDSpark {
                 self.commit_mkv_normed.device_ptr(stream).0,
                 cfg.rms_norm_eps,
                 hd,
-                n_accepted,
+                eff_n,
             )?;
             kernels.launch_rope_partial(
                 stream,
@@ -686,7 +696,7 @@ impl Dsv41CudaDSpark {
                 cos_ptr,
                 sin_ptr,
                 self.commit_pos_ids.device_ptr(stream).0,
-                n_accepted,
+                eff_n,
                 1,
                 hd,
                 rope_dim,
@@ -696,8 +706,8 @@ impl Dsv41CudaDSpark {
                 stream,
                 self.commit_mkv_normed.device_ptr(stream).0,
                 self.window_kv_gpu[m].device_ptr(stream).0,
-                start_pos,
-                n_accepted,
+                eff_start_pos,
+                eff_n,
                 win,
                 hd,
             )?;

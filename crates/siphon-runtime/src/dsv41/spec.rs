@@ -40,9 +40,9 @@ pub const DSPARK_ADAPTIVE_MAX_K: usize = 6;
 /// Minimum exact-span (`>= 4`-gram) lookup length to bypass neural drafting directly (`0.01 ms`).
 pub const HYBRID_EXACT_SPAN_DIRECT_MIN_LEN: usize = 5;
 /// Estimated marginal cost of verifying one extra speculative draft token in Hybrid GPU+CPU DDR5
-/// MoE mode, expressed as a fraction of a plain `T=1` decode step (each extra token touches extra
-/// unique DDR5-missed routed experts across 40 layers).
-pub const HYBRID_TOKEN_MARGINAL_COST: f32 = 0.62;
+/// MoE mode, expressed as a fraction of a plain `T=1` decode step (calibrated for 2-row multi-token
+/// AVX-512 VNNI+VBMI2 batched expert reads + CCD-block thread pinning).
+pub const HYBRID_TOKEN_MARGINAL_COST: f32 = 0.38;
 /// Small DSpark draft + calibration margin relative to a plain `T=1` hybrid decode step.
 pub const HYBRID_DRAFT_OVERHEAD_COST: f32 = 0.08;
 /// Minimum cumulative joint probability across an entire DSpark block before extending `next_k`
@@ -664,6 +664,18 @@ pub(crate) fn apply_dspark_metal_adaptive(
 ///
 /// Returns the recommended next-round draft block width `next_k` (`2..=max_draft`).
 #[cfg(any(target_os = "linux", test))]
+fn hybrid_token_marginal_cost() -> f32 {
+    static VAL: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *VAL.get_or_init(|| {
+        std::env::var("SIPHON_HYBRID_MARGINAL_COST")
+            .ok()
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(HYBRID_TOKEN_MARGINAL_COST)
+    })
+}
+
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn apply_dspark_hybrid_adaptive(
     d_out: &mut DSparkDraftOutput,
     base_bsz: usize,
@@ -674,6 +686,7 @@ pub(crate) fn apply_dspark_hybrid_adaptive(
         return base_bsz.clamp(1, max_draft.max(1));
     }
 
+    let marginal_cost = hybrid_token_marginal_cost();
     let mut best_k = 0usize;
     let mut best_rate = 1.0f32;
     let mut cum_prob = 1.0f32;
@@ -684,7 +697,7 @@ pub(crate) fn apply_dspark_hybrid_adaptive(
         let p = raw_p.clamp(0.0, 1.0);
         cum_prob *= p;
         expected_toks += cum_prob;
-        let cost = 1.0 + HYBRID_DRAFT_OVERHEAD_COST + HYBRID_TOKEN_MARGINAL_COST * ((i + 1) as f32);
+        let cost = 1.0 + HYBRID_DRAFT_OVERHEAD_COST + marginal_cost * ((i + 1) as f32);
         let rate = expected_toks / cost;
         if rate > best_rate {
             best_rate = rate;
