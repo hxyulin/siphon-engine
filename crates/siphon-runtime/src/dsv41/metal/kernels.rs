@@ -1854,8 +1854,22 @@ impl Dsv41MetalKernels {
         if let Some((dev, p)) = prof.as_mut() {
             p.mark(dev, cmd, "5b_router_gemm_and_hc_sinkhorn")?;
         }
+        let use_t16_verify_f16_x = needs_x_fwht
+            && seq_len < 12
+            && matches!(moe.experts_w1, MetalExpertWeight::T16 { k_bits: 2 | 3, .. })
+            && d.is_multiple_of(256);
         if needs_x_fwht {
-            self.dispatch_fwht256_bf16(cmd, (x_in, 0), (&csr.x_rot_bf16, 0), seq_len, d)?;
+            if use_t16_verify_f16_x {
+                self.t16_verify.fwht256_bf16_to_f16(
+                    cmd,
+                    (x_in, 0),
+                    (&csr.x_rot_bf16, 0),
+                    seq_len,
+                    d,
+                );
+            } else {
+                self.dispatch_fwht256_bf16(cmd, (x_in, 0), (&csr.x_rot_bf16, 0), seq_len, d)?;
+            }
             if let Some((dev, p)) = prof.as_mut() {
                 p.mark(dev, cmd, "5c_fwht_x")?;
             }
@@ -2245,7 +2259,7 @@ impl Dsv41MetalKernels {
                         swiglu_limit,
                         max_unique,
                     );
-                } else if pre_rot != 0 && matches!(*k1, 2 | 3) && d.is_multiple_of(256) {
+                } else if use_t16_verify_f16_x {
                     self.t16_verify.gate_up_swiglu(
                         cmd,
                         *k1,
@@ -2588,14 +2602,40 @@ impl Dsv41MetalKernels {
                 let pso = self.moe_t16_w2_csr[idx]
                     .as_ref()
                     .with_context(|| format!("missing laminar_moe_t16_k{k_bits}_w2_combine_csr"))?;
+                let slot_bytes_needed = seq_len * top_n * d * size_of::<u16>();
+                let use_t16_prefill_sorted = seq_len >= 12
+                    && self.fwht256_bf16.is_some()
+                    && matches!(*k_bits, 2 | 3)
+                    && matches!(moe.experts_w1, MetalExpertWeight::T16 { k_bits: 2 | 3, .. })
+                    && d.is_multiple_of(256)
+                    && inter.is_multiple_of(256)
+                    && csr.x_sorted_bf16.len() >= slot_bytes_needed
+                    && csr.w2_slot_out.len() >= slot_bytes_needed;
+                let use_t16_verify_w2 = !use_t16_prefill_sorted
+                    && seq_len >= 5
+                    && self.fwht256_bf16.is_some()
+                    && matches!(*k_bits, 2 | 3)
+                    && d.is_multiple_of(256)
+                    && inter.is_multiple_of(256)
+                    && csr.w2_slot_out.len() >= slot_bytes_needed;
                 let (eh_bind, pre_rot) = if self.fwht256_bf16.is_some() {
-                    self.dispatch_fwht256_bf16(
-                        cmd,
-                        (expert_hidden, 0),
-                        (&csr.eh_rot_bf16, 0),
-                        seq_len * top_n,
-                        inter,
-                    )?;
+                    if use_t16_verify_w2 {
+                        self.t16_verify.fwht256_bf16_to_f16(
+                            cmd,
+                            (expert_hidden, 0),
+                            (&csr.eh_rot_bf16, 0),
+                            seq_len * top_n,
+                            inter,
+                        );
+                    } else {
+                        self.dispatch_fwht256_bf16(
+                            cmd,
+                            (expert_hidden, 0),
+                            (&csr.eh_rot_bf16, 0),
+                            seq_len * top_n,
+                            inter,
+                        )?;
+                    }
                     if let Some((dev, p)) = prof.as_mut() {
                         p.mark(dev, cmd, "6b_fwht_eh")?;
                     }
@@ -2604,15 +2644,6 @@ impl Dsv41MetalKernels {
                 } else {
                     ((expert_hidden, 0), 0u32)
                 };
-                let slot_bytes_needed = seq_len * top_n * d * size_of::<u16>();
-                let use_t16_prefill_sorted = seq_len >= 12
-                    && pre_rot != 0
-                    && matches!(*k_bits, 2 | 3)
-                    && matches!(moe.experts_w1, MetalExpertWeight::T16 { k_bits: 2 | 3, .. })
-                    && d.is_multiple_of(256)
-                    && inter.is_multiple_of(256)
-                    && csr.x_sorted_bf16.len() >= slot_bytes_needed
-                    && csr.w2_slot_out.len() >= slot_bytes_needed;
                 if use_t16_prefill_sorted {
                     self.t16_prefill.w2_combine(
                         cmd,
@@ -2635,13 +2666,7 @@ impl Dsv41MetalKernels {
                         *group_shift,
                         max_unique,
                     );
-                } else if seq_len >= 5
-                    && pre_rot != 0
-                    && matches!(*k_bits, 2 | 3)
-                    && d.is_multiple_of(256)
-                    && inter.is_multiple_of(256)
-                    && csr.w2_slot_out.len() >= slot_bytes_needed
-                {
+                } else if use_t16_verify_w2 {
                     self.t16_verify.w2_combine(
                         cmd,
                         &self.t16_prefill,

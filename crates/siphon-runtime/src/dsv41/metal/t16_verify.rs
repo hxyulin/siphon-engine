@@ -78,7 +78,70 @@ static inline void t16v_decode8_qlut(
 }
 
 // ---------------------------------------------------------------------------
-// 1. Direct-Read R=2 Quad-LUT Gate+Up+SwiGLU (T = 1..11, zero gather barrier)
+// 0. Fast BF16 -> FP16 H_256 FWHT (eliminates bfloat4 -> half4 converts inside T16!)
+// ---------------------------------------------------------------------------
+struct Fwht256F16Params {
+    uint n_rows;
+    uint dim;
+};
+
+kernel void dsv41_fwht256_bf16_to_f16(
+    device const bfloat* x_in [[buffer(0)]],
+    device half* x_out [[buffer(1)]],
+    constant Fwht256F16Params& p [[buffer(2)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    uint row = tgid.y;
+    uint blk = tgid.x;
+    uint n_blks = p.dim >> 8u;
+    if (row >= p.n_rows || blk >= n_blks) return;
+    ulong base = ulong(row) * ulong(p.dim) + ulong(blk << 8u) + ulong(lane * 8u);
+    bfloat4 a0 = *(device const bfloat4*)(x_in + base);
+    bfloat4 a1 = *(device const bfloat4*)(x_in + base + 4u);
+    float v[8] = {
+        float(a0.x), float(a0.y), float(a0.z), float(a0.w),
+        float(a1.x), float(a1.y), float(a1.z), float(a1.w)
+    };
+    // Local 8-point FWHT (3 stages)
+    #pragma unroll
+    for (uint i = 0u; i < 8u; i += 2u) { float a = v[i], b = v[i + 1u]; v[i] = a + b; v[i + 1u] = a - b; }
+    #pragma unroll
+    for (uint i = 0u; i < 8u; i += 4u) {
+        float a0v = v[i], b0v = v[i + 2u]; v[i] = a0v + b0v; v[i + 2u] = a0v - b0v;
+        float a1v = v[i + 1u], b1v = v[i + 3u]; v[i + 1u] = a1v + b1v; v[i + 3u] = a1v - b1v;
+    }
+    #pragma unroll
+    for (uint i = 0u; i < 4u; ++i) { float a = v[i], b = v[i + 4u]; v[i] = a + b; v[i + 4u] = a - b; }
+    // Cross-lane 32-point FWHT (5 stages)
+    #pragma unroll
+    for (uint stride = 1u; stride < 32u; stride <<= 1u) {
+        bool upper = (lane & stride) != 0u;
+        #pragma unroll
+        for (uint i = 0u; i < 8u; ++i) {
+            float o = simd_shuffle_xor(v[i], ushort(stride));
+            v[i] = upper ? (o - v[i]) : (v[i] + o);
+        }
+    }
+    constexpr float kInv16 = 0.0625f;
+    half4 h0 = half4(
+        clamp(v[0] * kInv16, -65504.0f, 65504.0f),
+        clamp(v[1] * kInv16, -65504.0f, 65504.0f),
+        clamp(v[2] * kInv16, -65504.0f, 65504.0f),
+        clamp(v[3] * kInv16, -65504.0f, 65504.0f)
+    );
+    half4 h1 = half4(
+        clamp(v[4] * kInv16, -65504.0f, 65504.0f),
+        clamp(v[5] * kInv16, -65504.0f, 65504.0f),
+        clamp(v[6] * kInv16, -65504.0f, 65504.0f),
+        clamp(v[7] * kInv16, -65504.0f, 65504.0f)
+    );
+    *(device half4*)(x_out + base) = h0;
+    *(device half4*)(x_out + base + 4u) = h1;
+}
+
+// ---------------------------------------------------------------------------
+// 1. Direct-Read R=2 Quad-LUT Gate+Up+SwiGLU (T = 1..11, FP16 pre-rotated x)
 // ---------------------------------------------------------------------------
 struct T16VerifyGuParams {
     uint num_tokens;
@@ -91,7 +154,7 @@ struct T16VerifyGuParams {
 
 template <uint K_TOTAL, uint BC>
 static inline void t16v_gu_run_bc(
-    device const bfloat* x,
+    device const half* x,
     device const uint* sorted_tok_slot,
     device const uchar* gq0,
     device const half* gs0,
@@ -115,7 +178,7 @@ static inline void t16v_gu_run_bc(
 ) {
     constexpr ulong kChBytes = 16ul * ulong(K_TOTAL);
     uint ts[BC];
-    device const bfloat* xp[BC];
+    device const half* xp[BC];
     float ag0[BC], ag1[BC], au0[BC], au1[BC];
     #pragma unroll
     for (uint t = 0u; t < BC; ++t) {
@@ -133,8 +196,8 @@ static inline void t16v_gu_run_bc(
         half4 x0[BC], x1[BC];
         #pragma unroll
         for (uint t = 0u; t < BC; ++t) {
-            x0[t] = half4(*(device const bfloat4*)(xp[t] + c0));
-            x1[t] = half4(*(device const bfloat4*)(xp[t] + c0 + 4u));
+            x0[t] = *(device const half4*)(xp[t] + c0);
+            x1[t] = *(device const half4*)(xp[t] + c0 + 4u);
         }
         uint w0, w1;
         half4 wg0, wg1, wu0, wu1;
@@ -186,7 +249,7 @@ static inline void t16v_gu_run_bc(
 // instead of looping twice over `BC=4` + remainder!
 template <uint K_TOTAL, uint BC>
 static inline void t16v_gu_run_bc_1r(
-    device const bfloat* x,
+    device const half* x,
     device const uint* sorted_tok_slot,
     device const uchar* gq_row,
     device const half* gs_row,
@@ -207,7 +270,7 @@ static inline void t16v_gu_run_bc_1r(
 ) {
     constexpr ulong kChBytes = 16ul * ulong(K_TOTAL);
     uint ts[BC];
-    device const bfloat* xp[BC];
+    device const half* xp[BC];
     float ag[BC], au[BC];
     #pragma unroll
     for (uint t = 0u; t < BC; ++t) {
@@ -230,8 +293,8 @@ static inline void t16v_gu_run_bc_1r(
         float su = float(us_row[s_idx]);
         #pragma unroll
         for (uint t = 0u; t < BC; ++t) {
-            half4 x0 = half4(*(device const bfloat4*)(xp[t] + c0));
-            half4 x1 = half4(*(device const bfloat4*)(xp[t] + c0 + 4u));
+            half4 x0 = *(device const half4*)(xp[t] + c0);
+            half4 x1 = *(device const half4*)(xp[t] + c0 + 4u);
             ag[t] = fma(float(dot(wg0, x0) + dot(wg1, x1)), sg, ag[t]);
             au[t] = fma(float(dot(wu0, x0) + dot(wu1, x1)), su, au[t]);
         }
@@ -249,7 +312,7 @@ static inline void t16v_gu_run_bc_1r(
 
 template <uint K_TOTAL, uint BC>
 static inline void t16v_gu_run_bc_hot(
-    device const bfloat* x,
+    device const half* x,
     device const uint* sorted_tok_slot,
     device const uchar* gq0,
     device const half* gs0,
@@ -285,7 +348,7 @@ static inline void t16v_gu_run_bc_hot(
 
 template <uint K_TOTAL>
 kernel void dsv41_t16_gu_verify_quad_r2_impl(
-    device const bfloat* x [[buffer(0)]],
+    device const half* x [[buffer(0)]],
     device const uint* unique_expert_ids [[buffer(1)]],
     device const uint* csr_offsets [[buffer(2)]],
     device const uint* sorted_tok_slot [[buffer(3)]],
@@ -379,13 +442,13 @@ kernel void dsv41_t16_gu_verify_quad_r2_impl(
 
 template [[host_name("dsv41_t16_k2_gu_verify_quad_r2")]]
 kernel void dsv41_t16_gu_verify_quad_r2_impl<2u>(
-    device const bfloat*, device const uint*, device const uint*, device const uint*,
+    device const half*, device const uint*, device const uint*, device const uint*,
     device const uint*, device const uchar*, device const half*, device const uchar*,
     device const half*, device const uchar*, device bfloat*, constant T16VerifyGuParams&,
     uint2, uint, uint);
 template [[host_name("dsv41_t16_k3_gu_verify_quad_r2")]]
 kernel void dsv41_t16_gu_verify_quad_r2_impl<3u>(
-    device const bfloat*, device const uint*, device const uint*, device const uint*,
+    device const half*, device const uint*, device const uint*, device const uint*,
     device const uint*, device const uchar*, device const half*, device const uchar*,
     device const half*, device const uchar*, device bfloat*, constant T16VerifyGuParams&,
     uint2, uint, uint);
@@ -403,7 +466,7 @@ struct T16VerifyW2Params {
 
 template <uint K_TOTAL, uint BC>
 static inline void t16v_w2_run_bc(
-    device const bfloat* eh_rot,
+    device const half* eh_rot,
     device const float* topk_weights,
     device const uint* sorted_tok_slot,
     device const uchar* q0,
@@ -423,7 +486,7 @@ static inline void t16v_w2_run_bc(
     constexpr ulong kChBytes = 16ul * ulong(K_TOTAL);
     uint ts[BC];
     float tw[BC];
-    device const bfloat* hp[BC];
+    device const half* hp[BC];
     float a0[BC], a1[BC], a2[BC], a3[BC];
     #pragma unroll
     for (uint t = 0u; t < BC; ++t) {
@@ -439,8 +502,8 @@ static inline void t16v_w2_run_bc(
         half4 x0[BC], x1[BC];
         #pragma unroll
         for (uint t = 0u; t < BC; ++t) {
-            x0[t] = half4(*(device const bfloat4*)(hp[t] + c0));
-            x1[t] = half4(*(device const bfloat4*)(hp[t] + c0 + 4u));
+            x0[t] = *(device const half4*)(hp[t] + c0);
+            x1[t] = *(device const half4*)(hp[t] + c0 + 4u);
         }
         uint w0, w1;
         half4 d0, d1;
@@ -486,7 +549,7 @@ static inline void t16v_w2_run_bc(
 // per pass (zero spills) while reading each W2 row ONCE instead of twice!
 template <uint K_TOTAL, uint BC>
 static inline void t16v_w2_run_bc_2r(
-    device const bfloat* eh_rot,
+    device const half* eh_rot,
     device const float* topk_weights,
     device const uint* sorted_tok_slot,
     device const uchar* q0,
@@ -506,7 +569,7 @@ static inline void t16v_w2_run_bc_2r(
     constexpr ulong kChBytes = 16ul * ulong(K_TOTAL);
     uint ts[BC];
     float tw[BC];
-    device const bfloat* hp[BC];
+    device const half* hp[BC];
     float a0[BC], a1[BC];
     #pragma unroll
     for (uint t = 0u; t < BC; ++t) {
@@ -529,8 +592,8 @@ static inline void t16v_w2_run_bc_2r(
         float sc1 = float(s0[rs + s_idx]);
         #pragma unroll
         for (uint t = 0u; t < BC; ++t) {
-            half4 x0 = half4(*(device const bfloat4*)(hp[t] + c0));
-            half4 x1 = half4(*(device const bfloat4*)(hp[t] + c0 + 4u));
+            half4 x0 = *(device const half4*)(hp[t] + c0);
+            half4 x1 = *(device const half4*)(hp[t] + c0 + 4u);
             a0[t] = fma(float(dot(d0, x0) + dot(d1, x1)), sc0, a0[t]);
             a1[t] = fma(float(dot(d2, x0) + dot(d3, x1)), sc1, a1[t]);
         }
@@ -548,7 +611,7 @@ static inline void t16v_w2_run_bc_2r(
 
 template <uint K_TOTAL, uint BC>
 static inline void t16v_w2_run_bc_hot(
-    device const bfloat* eh_rot,
+    device const half* eh_rot,
     device const float* topk_weights,
     device const uint* sorted_tok_slot,
     device const uchar* q0,
@@ -577,7 +640,7 @@ static inline void t16v_w2_run_bc_hot(
 
 template <uint K_TOTAL>
 kernel void dsv41_t16_w2_ep_verify_quad_r4_impl(
-    device const bfloat* eh_rot [[buffer(0)]],
+    device const half* eh_rot [[buffer(0)]],
     device const float* topk_weights [[buffer(1)]],
     device const uint* unique_expert_ids [[buffer(2)]],
     device const uint* csr_offsets [[buffer(3)]],
@@ -658,15 +721,22 @@ kernel void dsv41_t16_w2_ep_verify_quad_r4_impl(
 
 template [[host_name("dsv41_t16_k2_w2_ep_verify_quad_r4")]]
 kernel void dsv41_t16_w2_ep_verify_quad_r4_impl<2u>(
-    device const bfloat*, device const float*, device const uint*, device const uint*,
+    device const half*, device const float*, device const uint*, device const uint*,
     device const uint*, device const uint*, device const uchar*, device const half*,
     device const uchar*, device bfloat*, constant T16VerifyW2Params&, uint2, uint, uint);
 template [[host_name("dsv41_t16_k3_w2_ep_verify_quad_r4")]]
 kernel void dsv41_t16_w2_ep_verify_quad_r4_impl<3u>(
-    device const bfloat*, device const float*, device const uint*, device const uint*,
+    device const half*, device const float*, device const uint*, device const uint*,
     device const uint*, device const uint*, device const uchar*, device const half*,
     device const uchar*, device bfloat*, constant T16VerifyW2Params&, uint2, uint, uint);
 "#;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Fwht256F16Params {
+    n_rows: u32,
+    dim: u32,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -691,6 +761,7 @@ struct T16VerifyW2Params {
 
 pub(super) struct Dsv41MetalT16Verify {
     _lib: MetalLibrary,
+    fwht256_f16: MetalPipeline,
     gu_r2: [MetalPipeline; 2], // K=2, K=3
     w2_ep: [MetalPipeline; 2], // K=2, K=3
 }
@@ -701,6 +772,7 @@ impl Dsv41MetalT16Verify {
             .compile_source(T16_VERIFY_MSL)
             .context("compiling DeepSeek-V4.1 T16 verify Metal kernels")?;
         Ok(Self {
+            fwht256_f16: dev.create_pipeline(&lib, "dsv41_fwht256_bf16_to_f16")?,
             gu_r2: [
                 dev.create_pipeline(&lib, "dsv41_t16_k2_gu_verify_quad_r2")?,
                 dev.create_pipeline(&lib, "dsv41_t16_k3_gu_verify_quad_r2")?,
@@ -711,6 +783,29 @@ impl Dsv41MetalT16Verify {
             ],
             _lib: lib,
         })
+    }
+
+    pub(super) fn fwht256_bf16_to_f16(
+        &self,
+        cmd: &mut MetalCmdEncoder,
+        x_in: (&MetalBuffer, u64),
+        x_out_f16: (&MetalBuffer, u64),
+        n_rows: usize,
+        dim: usize,
+    ) {
+        if n_rows == 0 || dim == 0 {
+            return;
+        }
+        cmd.dispatch(
+            &self.fwht256_f16,
+            ((dim / 256) as u32, n_rows as u32, 1),
+            (32, 1, 1),
+            &[x_in, x_out_f16],
+            Some(&Fwht256F16Params {
+                n_rows: n_rows as u32,
+                dim: dim as u32,
+            }),
+        );
     }
 
     #[expect(clippy::too_many_arguments, reason = "T16 verify R=2 Gate+Up ABI")]

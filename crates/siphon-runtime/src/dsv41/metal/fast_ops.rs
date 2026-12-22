@@ -1996,58 +1996,6 @@ impl Dsv41MetalFastOps {
     }
 
     #[expect(clippy::too_many_arguments, reason = "kernel ABI parameters")]
-    pub(super) fn sparse_kv_attn_direct_nvfp4_hd512(
-        &self,
-        cmd: &mut MetalCmdEncoder,
-        q: (&MetalBuffer, u64),
-        swa_q: (&MetalBuffer, u64),
-        swa_s: (&MetalBuffer, u64),
-        new_q: (&MetalBuffer, u64),
-        new_s: (&MetalBuffer, u64),
-        comp_q: (&MetalBuffer, u64),
-        comp_s: (&MetalBuffer, u64),
-        active_topk: (&MetalBuffer, u64),
-        attn_sink: (&MetalBuffer, u64),
-        out: (&MetalBuffer, u64),
-        n_tokens: usize,
-        n_heads: usize,
-        start_pos: usize,
-        win: usize,
-        n_comp_slots: usize,
-        comp_len: usize,
-        wrapped: bool,
-        softmax_scale: f32,
-        batch_hint: usize,
-    ) {
-        self.sparse_kv_attn_direct_nvfp4_hd512_rope(
-            cmd,
-            q,
-            swa_q,
-            swa_s,
-            new_q,
-            new_s,
-            comp_q,
-            comp_s,
-            active_topk,
-            attn_sink,
-            out,
-            q,
-            q,
-            q,
-            n_tokens,
-            n_heads,
-            start_pos,
-            win,
-            n_comp_slots,
-            comp_len,
-            wrapped,
-            softmax_scale,
-            0,
-            batch_hint,
-        );
-    }
-
-    #[expect(clippy::too_many_arguments, reason = "kernel ABI parameters")]
     pub(super) fn sparse_kv_attn_direct_nvfp4_hd512_rope(
         &self,
         cmd: &mut MetalCmdEncoder,
