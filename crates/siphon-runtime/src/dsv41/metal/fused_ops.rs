@@ -508,11 +508,14 @@ kernel void dsv41_build_swa_wrapped_plus_topk_idxs_i32(
     if (j >= max_k || t >= p.seq_len) return;
     int val = -1;
     if (j < p.win) {
-        uint valid_t = min(p.start_pos + t + 1u, p.win);
+        uint pos = p.start_pos + t;
+        uint win_lo = (pos + 1u > p.win) ? (pos + 1u - p.win) : 0u;
+        uint valid_t = pos + 1u - win_lo;
         if (j < valid_t) {
-            uint start_mod = p.start_pos % p.win;
-            uint d_slot = (j + p.win - start_mod) % p.win;
-            val = (d_slot <= t) ? int(p.old_valid + d_slot) : int(j);
+            uint kv_pos = win_lo + j;
+            val = (kv_pos >= p.start_pos)
+                ? int(p.old_valid + (kv_pos - p.start_pos))
+                : int(kv_pos % p.win);
         }
     } else {
         uint k = j - p.win;

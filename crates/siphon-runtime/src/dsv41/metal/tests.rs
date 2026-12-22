@@ -1531,3 +1531,225 @@ fn dsv41_metal_fp8_hd512_nvfp4_wrapped_ring_and_rollback_matches_cpu() {
         "NVFP4 SWA ring rollback diverged from clean Metal state: {rb_diff}"
     );
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies Metal 4 FP8 (64x32x64 + 128x64x64, grouped wo_a, shared_w13) and two-bucket T16 (K=2/K=3, bc<8 + bc>=8) prefill parity vs CPU"
+)]
+fn dsv41_metal_m4_fp8_and_t16_prefill_matches_cpu() {
+    use crate::dsv41::Dsv41LinearWeight;
+    use crate::nvfp4_host::fp8_e4m3_to_f32;
+
+    let f32_to_fp8_e4m3_bits = |val: f32| -> u8 {
+        if val == 0.0 {
+            return 0;
+        }
+        let sign = if val < 0.0 { 0x80u8 } else { 0u8 };
+        let a = val.abs();
+        let mut best_b = 0u8;
+        let mut best_err = f32::INFINITY;
+        for b in 0u8..127u8 {
+            let err = (fp8_e4m3_to_f32(b) - a).abs();
+            if err < best_err {
+                best_err = err;
+                best_b = b;
+            }
+        }
+        sign | best_b
+    };
+
+    let encode_fp8_b32 = |w: &Dsv41LinearWeight| -> Dsv41LinearWeight {
+        let Dsv41LinearWeight::Bf16 {
+            data,
+            out_dim,
+            in_dim,
+        } = w
+        else {
+            panic!("expected Bf16 linear weight");
+        };
+        let n_rb = out_dim.div_ceil(32);
+        let s_stride = in_dim.div_ceil(32);
+        let mut weight = vec![0u8; out_dim * in_dim];
+        let mut scale = vec![127u8; n_rb * s_stride];
+        for rb in 0..n_rb {
+            let r0 = rb * 32;
+            let r1 = (r0 + 32).min(*out_dim);
+            for cb in 0..s_stride {
+                let c0 = cb * 32;
+                let c1 = (c0 + 32).min(*in_dim);
+                let mut amax = 0.0f32;
+                for r in r0..r1 {
+                    for c in c0..c1 {
+                        amax = amax.max(bf16_bits_to_f32(data[r * *in_dim + c]).abs());
+                    }
+                }
+                let ratio = (amax / 448.0).max(1.0e-30);
+                let exp_i = u8::try_from((ratio.log2().ceil() as i32 + 127).clamp(1, 254))
+                    .expect("clamped 1..=254");
+                scale[rb * s_stride + cb] = exp_i;
+                let sc = f32::from_bits(u32::from(exp_i) << 23);
+                let inv_sc = 1.0 / sc;
+                for r in r0..r1 {
+                    for c in c0..c1 {
+                        let v = bf16_bits_to_f32(data[r * *in_dim + c]) * inv_sc;
+                        weight[r * *in_dim + c] = f32_to_fp8_e4m3_bits(v);
+                    }
+                }
+            }
+        }
+        Dsv41LinearWeight::Fp8B32Ue8m0 {
+            weight,
+            scale,
+            out_dim: *out_dim,
+            in_dim: *in_dim,
+        }
+    };
+
+    let encode_t16 = |w: &Dsv41ExpertWeight, k_bits: u32| -> Dsv41ExpertWeight {
+        let Dsv41ExpertWeight::Bf16 {
+            data,
+            num_experts,
+            out_dim,
+            in_dim,
+        } = w
+        else {
+            panic!("expected Bf16 expert weight");
+        };
+        let n_rows = num_experts * out_dim;
+        let n_chunks = in_dim / 256;
+        let n_scales = n_chunks;
+        let row_c = n_chunks * t16_chunk_bytes(k_bits);
+        let mut codes = vec![0u8; n_rows * row_c];
+        let mut scales_f16 = vec![f16::ZERO; n_rows * n_scales];
+        let mut row_f32 = vec![0.0f32; *in_dim];
+        for r in 0..n_rows {
+            for c in 0..*in_dim {
+                row_f32[c] = bf16_bits_to_f32(data[r * *in_dim + c]);
+            }
+            encode_row_t16(
+                k_bits,
+                &row_f32,
+                8,
+                &mut codes[r * row_c..(r + 1) * row_c],
+                &mut scales_f16[r * n_scales..(r + 1) * n_scales],
+            );
+        }
+        let scales: Vec<u16> = scales_f16.into_iter().map(f16::to_bits).collect();
+        match k_bits {
+            2 => Dsv41ExpertWeight::T16K2 {
+                codes,
+                scales,
+                num_experts: *num_experts,
+                out_dim: *out_dim,
+                in_dim: *in_dim,
+                group_shift: 8,
+            },
+            3 => Dsv41ExpertWeight::T16K3 {
+                codes,
+                scales,
+                num_experts: *num_experts,
+                out_dim: *out_dim,
+                in_dim: *in_dim,
+                group_shift: 8,
+            },
+            _ => unreachable!(),
+        }
+    };
+
+    let mut cfg = Dsv41Config::synthetic_small();
+    cfg.vocab_size = 32;
+    cfg.image_token_id = 31;
+    cfg.dspark_noise_token_id = 30;
+    cfg.engram_compressed_vocab_size = 32;
+    cfg.hidden_size = 512;
+    cfg.moe_intermediate_size = 256;
+    cfg.num_hidden_layers = 2;
+    cfg.num_nextn_predict_layers = 0;
+    cfg.num_attention_heads = 4;
+    cfg.head_dim = 64;
+    cfg.qk_rope_head_dim = 16;
+    cfg.q_lora_rank = 128;
+    cfg.o_groups = 2;
+    cfg.o_lora_rank = 64;
+    cfg.n_routed_experts = 8;
+    cfg.num_experts_per_tok = 2;
+    cfg.sliding_window = 256;
+    cfg.compress_ratios = vec![0, 0];
+    cfg.kv_source_layer_ids = Vec::new();
+    cfg.index_source_layer_ids = Vec::new();
+    cfg.candidate_source_layer_id = None;
+    cfg.engram_layer_ids = Vec::new();
+    cfg.dspark_block_size = 0;
+    cfg.dspark_target_layer_ids = Vec::new();
+
+    let mut raw = Dsv41ModelWeights::new_synthetic(&cfg, 0xA4F8_7160);
+    for (li, lw) in raw.layers.iter_mut().enumerate() {
+        let k_bits = if li == 0 { 2 } else { 3 };
+        lw.attn.wq_a = encode_fp8_b32(&lw.attn.wq_a);
+        lw.attn.wkv = encode_fp8_b32(&lw.attn.wkv);
+        lw.attn.wq_b = encode_fp8_b32(&lw.attn.wq_b);
+        lw.attn.wo_a = encode_fp8_b32(&lw.attn.wo_a);
+        lw.attn.wo_b = encode_fp8_b32(&lw.attn.wo_b);
+        lw.ffn.shared_w1 = encode_fp8_b32(&lw.ffn.shared_w1);
+        lw.ffn.shared_w2 = encode_fp8_b32(&lw.ffn.shared_w2);
+        lw.ffn.shared_w3 = encode_fp8_b32(&lw.ffn.shared_w3);
+        lw.ffn.experts_w1 = encode_t16(&lw.ffn.experts_w1, k_bits);
+        lw.ffn.experts_w3 = encode_t16(&lw.ffn.experts_w3, k_bits);
+        lw.ffn.experts_w2 = encode_t16(&lw.ffn.experts_w2, k_bits);
+        // Skew router bias so some experts get bc >= 8 (Metal 4 path) and others get bc < 8 (scalar path).
+        lw.ffn.gate_bias[0] += 0.6;
+        lw.ffn.gate_bias[1] += 0.4;
+        for (ei, b) in lw.ffn.gate_bias.iter_mut().enumerate().skip(2) {
+            *b += 0.05 * (ei as f32);
+        }
+    }
+    let weights = Arc::new(raw);
+    let cpu_eng = Dsv41CpuEngine::new(Arc::clone(&weights)).expect("cpu engine");
+    let metal_eng = Dsv41MetalEngine::from_weights(
+        Arc::clone(&weights),
+        Dsv41MetalOptions {
+            kv_nvfp4: false,
+            int8_lm_head: false,
+            host_embed: false,
+            nocopy_mmap: false,
+            load_dspark: false,
+        },
+    )
+    .expect("metal engine");
+
+    // 1. M = 32: exercises FP8 M4 64x32x64 (wq_a/wkv/wq_b/wo_a/wo_b/sh13/sh2) + T16 K2/K3 two-bucket prefill!
+    for &seq_len in &[32usize, 200usize] {
+        let mut cpu_st = cpu_eng.new_state().expect("cpu state");
+        let mut metal_st = metal_eng.new_state().expect("metal state");
+        let prompt: Vec<u32> = (0..seq_len).map(|i| ((i * 7 + 3) % 28) as u32).collect();
+        let cap = Dsv41CaptureOpts {
+            full_logits: false,
+            ..Dsv41CaptureOpts::default()
+        };
+        let c_out = cpu_eng
+            .forward_tokens(&mut cpu_st, &prompt, 0, &cap)
+            .expect("cpu prefill");
+        let m_out = metal_eng
+            .forward_tokens_metal(&mut metal_st, &prompt, 0, &cap)
+            .expect("metal prefill");
+        let cl = c_out.logits.as_ref().expect("cpu logits");
+        let ml = m_out.logits.as_ref().expect("metal logits");
+        let diff = max_abs_diff(cl, ml);
+        let cos = cosine_sim(cl, ml);
+        eprintln!("[m4-fp8+t16-prefill] M={seq_len}: max_diff={diff:.5} cos={cos:.6}");
+        assert!(
+            cos > 0.999,
+            "M={seq_len} M4 FP8+T16 prefill cosine too low: {cos} (diff={diff})"
+        );
+        assert!(
+            diff < 2.5e-2,
+            "M={seq_len} M4 FP8+T16 prefill max_diff too large: {diff}"
+        );
+        assert_eq!(
+            argmax(cl),
+            argmax(ml),
+            "M={seq_len} M4 FP8+T16 prefill greedy token mismatch"
+        );
+    }
+}

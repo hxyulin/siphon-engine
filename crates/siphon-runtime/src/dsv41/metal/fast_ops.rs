@@ -990,25 +990,29 @@ kernel void dsv41_sparse_kv_attn_2q_lut_nvfp4_hd512(
             );
         }
     } else {
-        uint start_mod = p.start_pos % p.win;
+        uint pos = p.start_pos + t;
+        uint win_lo = (pos + 1u > p.win) ? (pos + 1u - p.win) : 0u;
         uint j = sg;
         for (; j + 4u < valid_t; j += 8u) {
-            uint d0 = (j + p.win - start_mod) % p.win;
-            uint d1 = (j + 4u + p.win - start_mod) % p.win;
-            bool n0 = (d0 <= t), n1 = (d1 <= t);
+            uint p0 = win_lo + j;
+            uint p1 = p0 + 4u;
+            bool n0 = (p0 >= p.start_pos), n1 = (p1 >= p.start_pos);
+            ulong r0 = ulong(n0 ? (p0 - p.start_pos) : (p0 % p.win));
+            ulong r1 = ulong(n1 ? (p1 - p.start_pos) : (p1 % p.win));
             fast_attn_nvfp4_step2_2q_hd512(
-                n0 ? new_q : swa_q, n0 ? new_s : swa_s, ulong(n0 ? d0 : j),
-                n1 ? new_q : swa_q, n1 ? new_s : swa_s, ulong(n1 ? d1 : (j + 4u)), lane,
+                n0 ? new_q : swa_q, n0 ? new_s : swa_s, r0,
+                n1 ? new_q : swa_q, n1 ? new_s : swa_s, r1, lane,
                 qa0, qa1, qa2, qa3, qb0, qb1, qb2, qb3,
                 aa0, aa1, aa2, aa3, max_a, sum_a,
                 ab0, ab1, ab2, ab3, max_b, sum_b
             );
         }
         if (j < valid_t) {
-            uint d_slot = (j + p.win - start_mod) % p.win;
-            bool is_n = (d_slot <= t);
+            uint p0 = win_lo + j;
+            bool is_n = (p0 >= p.start_pos);
+            ulong r0 = ulong(is_n ? (p0 - p.start_pos) : (p0 % p.win));
             fast_attn_nvfp4_step_2q_hd512(
-                is_n ? new_q : swa_q, is_n ? new_s : swa_s, ulong(is_n ? d_slot : j), lane,
+                is_n ? new_q : swa_q, is_n ? new_s : swa_s, r0, lane,
                 qa0, qa1, qa2, qa3, qb0, qb1, qb2, qb3,
                 aa0, aa1, aa2, aa3, max_a, sum_a,
                 ab0, ab1, ab2, ab3, max_b, sum_b
@@ -1224,23 +1228,27 @@ kernel void dsv41_sparse_kv_attn_1q_lut_nvfp4_hd512(
                                        a0, a1, a2, a3, max_score, sum_exp);
         }
     } else {
-        uint start_mod = p.start_pos % p.win;
+        uint pos = p.start_pos + t;
+        uint win_lo = (pos + 1u > p.win) ? (pos + 1u - p.win) : 0u;
         uint j = sg;
         for (; j + n_sg < valid_t; j += stride2) {
-            uint d0 = (j + p.win - start_mod) % p.win;
-            uint d1 = (j + n_sg + p.win - start_mod) % p.win;
-            bool n0 = (d0 <= t), n1 = (d1 <= t);
+            uint p0 = win_lo + j;
+            uint p1 = p0 + n_sg;
+            bool n0 = (p0 >= p.start_pos), n1 = (p1 >= p.start_pos);
+            ulong r0 = ulong(n0 ? (p0 - p.start_pos) : (p0 % p.win));
+            ulong r1 = ulong(n1 ? (p1 - p.start_pos) : (p1 % p.win));
             fast_attn_nvfp4_step2_hd512(
-                n0 ? new_q : swa_q, n0 ? new_s : swa_s, ulong(n0 ? d0 : j),
-                n1 ? new_q : swa_q, n1 ? new_s : swa_s, ulong(n1 ? d1 : (j + n_sg)), lane,
+                n0 ? new_q : swa_q, n0 ? new_s : swa_s, r0,
+                n1 ? new_q : swa_q, n1 ? new_s : swa_s, r1, lane,
                 q0, q1, q2, q3, a0, a1, a2, a3, max_score, sum_exp
             );
         }
         if (j < valid_t) {
-            uint d_slot = (j + p.win - start_mod) % p.win;
-            bool is_n = (d_slot <= t);
+            uint p0 = win_lo + j;
+            bool is_n = (p0 >= p.start_pos);
+            ulong r0 = ulong(is_n ? (p0 - p.start_pos) : (p0 % p.win));
             fast_attn_nvfp4_step_hd512(
-                is_n ? new_q : swa_q, is_n ? new_s : swa_s, ulong(is_n ? d_slot : j), lane,
+                is_n ? new_q : swa_q, is_n ? new_s : swa_s, r0, lane,
                 q0, q1, q2, q3, a0, a1, a2, a3, max_score, sum_exp
             );
         }

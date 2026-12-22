@@ -133,12 +133,19 @@ impl Dsv41MetalEngine {
             seq_len * max_n_blocks.max(1),
             seq_len * cfg.candidate_topk_blocks.max(1),
         )?;
-        let max_kv_rows = (win + seq_len + seq_len * cfg.index_topk.max(1)).max(1);
+        let direct_nvfp4_ok = kv_nvfp4 && hd == 512 && !capture.record_rollback_snapshot;
+        let max_kv_rows = if direct_nvfp4_ok {
+            (win + seq_len).max(1)
+        } else {
+            (win + seq_len + seq_len * cfg.index_topk.max(1)).max(1)
+        };
         state
             .scratch
             .ensure_topk_idxs(dev, seq_len * (win + cfg.index_topk).max(1))?;
         if kv_nvfp4 {
             state.scratch.ensure_kv_cat_nvfp4(dev, max_kv_rows, hd)?;
+            // `ratio == 0` layers always use BF16 SWA (`kv_cat`), so ensure `win + seq_len` BF16 rows.
+            state.scratch.ensure_kv_cat(dev, (win + seq_len) * hd)?;
         } else {
             state.scratch.ensure_kv_cat(dev, max_kv_rows * hd)?;
         }
@@ -301,8 +308,9 @@ impl Dsv41MetalEngine {
         let mut cand_all_valid = true;
         let mut cand_num_blocks = 0usize;
 
-        let ring_wrapped_small = seq_len > 1 && seq_len <= win && (start_pos + seq_len) > win;
-        let ring_wrapped_large = seq_len > win;
+        let batched_wrapped_ok = seq_len <= win || direct_nvfp4_ok;
+        let ring_wrapped_small = seq_len > 1 && batched_wrapped_ok && (start_pos + seq_len) > win;
+        let ring_wrapped_large = seq_len > win && !direct_nvfp4_ok;
 
         for li in 0..n_local {
             let lw = &self.layers[li];
@@ -1235,20 +1243,46 @@ impl Dsv41MetalEngine {
                         );
                         cmd.memory_barrier();
                     }
-                    kernels.fused.swa_ring_write_undo_bf16(
-                        &mut cmd,
-                        (&state.scratch.wkv_normed, 0),
-                        (&state.layers[li].window_kv, 0),
-                        (&state.win_undo[li], 0),
-                        (&state.scratch.kv_cat, 0),
-                        start_pos,
-                        seq_len,
-                        win,
-                        hd,
-                        capture.record_rollback_snapshot,
-                        old_valid,
-                        true,
-                    );
+                    if seq_len > win {
+                        // Copy all `seq_len` new rows into `kv_cat[old_valid..]` and commit ONLY
+                        // the last `win` rows into `window_kv` so no two threads race on a slot.
+                        kernels.fused.copy_bytes_u32(
+                            &mut cmd,
+                            (&state.scratch.wkv_normed, 0),
+                            (&state.scratch.kv_cat, old_valid as u64 * row_bytes),
+                            seq_len * row_bytes as usize,
+                        );
+                        let commit_off = seq_len - win;
+                        kernels.fused.swa_ring_write_undo_bf16(
+                            &mut cmd,
+                            (&state.scratch.wkv_normed, commit_off as u64 * row_bytes),
+                            (&state.layers[li].window_kv, 0),
+                            (&state.win_undo[li], 0),
+                            (&state.scratch.kv_cat, 0),
+                            start_pos + commit_off,
+                            win,
+                            win,
+                            hd,
+                            false,
+                            0,
+                            false,
+                        );
+                    } else {
+                        kernels.fused.swa_ring_write_undo_bf16(
+                            &mut cmd,
+                            (&state.scratch.wkv_normed, 0),
+                            (&state.layers[li].window_kv, 0),
+                            (&state.win_undo[li], 0),
+                            (&state.scratch.kv_cat, 0),
+                            start_pos,
+                            seq_len,
+                            win,
+                            hd,
+                            capture.record_rollback_snapshot,
+                            old_valid,
+                            true,
+                        );
+                    }
                     kernels.fused.build_swa_wrapped_plus_topk_idxs_i32(
                         &mut cmd,
                         (&state.scratch.active_topk, 0),
@@ -1672,16 +1706,18 @@ impl Dsv41MetalEngine {
                 true,
             );
             if deferred_wrapped_swa_commit {
+                let commit_off = seq_len.saturating_sub(win);
+                let commit_n = seq_len - commit_off;
                 kernels.fused.swa_copy_write_undo_nvfp4(
                     &mut cmd,
-                    (&state.scratch.kv_cat_q, 0),
-                    (&state.scratch.kv_cat_s, 0),
+                    (&state.scratch.kv_cat_q, (commit_off * (hd / 2)) as u64),
+                    (&state.scratch.kv_cat_s, (commit_off * (hd / 16)) as u64),
                     (&state.layers[li].window_kv_q, 0),
                     (&state.layers[li].window_kv_s, 0),
                     (&state.win_undo_q[li], 0),
                     (&state.win_undo_s[li], 0),
-                    start_pos,
-                    seq_len,
+                    start_pos + commit_off,
+                    commit_n,
                     win,
                     hd,
                     capture.record_rollback_snapshot,

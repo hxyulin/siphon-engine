@@ -12,6 +12,7 @@ use super::fast_ops::Dsv41MetalFastOps;
 use super::fp8_fast::Dsv41MetalFp8Fast;
 use super::fused_ops::Dsv41MetalFusedOps;
 use super::glue::Dsv41MetalGlueKernels;
+use super::t16_prefill::Dsv41MetalT16Prefill;
 use super::weights::{
     MetalAbsVqCodebooks, MetalExpertWeight, MetalHcWeights, MetalHeadWeight, MetalLinearWeight,
     MetalMoeWeights, MetalWoAWeight,
@@ -29,6 +30,7 @@ pub(super) struct MetalMoeCsrScratch {
     pub(super) num_unique_out: MetalBuffer,
     pub(super) x_rot_bf16: MetalBuffer,
     pub(super) eh_rot_bf16: MetalBuffer,
+    pub(super) w2_slot_out: MetalBuffer,
 }
 
 impl MetalMoeCsrScratch {
@@ -40,6 +42,11 @@ impl MetalMoeCsrScratch {
         inter: usize,
     ) -> Result<Self> {
         let cap_slots = (cap_seq * max_topk).max(1);
+        let w2_slot_bytes = if cap_seq >= 16 {
+            (cap_slots * d).max(1) * size_of::<u16>()
+        } else {
+            16
+        };
         Ok(Self {
             unique_expert_ids: dev.alloc_buffer(cap_slots * size_of::<u32>())?,
             csr_offsets: dev.alloc_buffer((cap_slots + 1) * size_of::<u32>())?,
@@ -47,6 +54,7 @@ impl MetalMoeCsrScratch {
             num_unique_out: dev.alloc_buffer(size_of::<u32>())?,
             x_rot_bf16: dev.alloc_buffer((cap_seq * d).max(1) * size_of::<u16>())?,
             eh_rot_bf16: dev.alloc_buffer((cap_slots * inter).max(1) * size_of::<u16>())?,
+            w2_slot_out: dev.alloc_buffer(w2_slot_bytes)?,
         })
     }
 
@@ -56,7 +64,8 @@ impl MetalMoeCsrScratch {
             + self.sorted_tok_slot.len()
             + self.num_unique_out.len()
             + self.x_rot_bf16.len()
-            + self.eh_rot_bf16.len()) as u64
+            + self.eh_rot_bf16.len()
+            + self.w2_slot_out.len()) as u64
     }
 }
 
@@ -446,6 +455,7 @@ pub struct Dsv41MetalKernels {
     pub(super) fused: Dsv41MetalFusedOps,
     pub(super) fast: Dsv41MetalFastOps,
     pub(super) fp8_fast: Dsv41MetalFp8Fast,
+    pub(super) t16_prefill: Dsv41MetalT16Prefill,
 }
 
 impl Dsv41MetalKernels {
@@ -520,6 +530,7 @@ impl Dsv41MetalKernels {
         let fused = Dsv41MetalFusedOps::compile(dev)?;
         let fast = Dsv41MetalFastOps::compile(dev)?;
         let fp8_fast = Dsv41MetalFp8Fast::compile(dev)?;
+        let t16_prefill = Dsv41MetalT16Prefill::compile(dev)?;
 
         Ok(Self {
             is_metal4,
@@ -584,6 +595,7 @@ impl Dsv41MetalKernels {
             fused,
             fast,
             fp8_fast,
+            t16_prefill,
             _lib: lib,
         })
     }
@@ -2078,11 +2090,10 @@ impl Dsv41MetalKernels {
                 } else {
                     ((x_in, 0), 0u32)
                 };
-                cmd.dispatch(
-                    pso,
-                    gate_up_csr_grid,
-                    (128, 1, 1),
-                    &[
+                if seq_len >= 16 && pre_rot != 0 && matches!(*k1, 2 | 3) && d.is_multiple_of(256) {
+                    self.t16_prefill.gate_up_swiglu(
+                        cmd,
+                        *k1,
                         x_bind,
                         (&csr.unique_expert_ids, 0),
                         (&csr.csr_offsets, 0),
@@ -2094,17 +2105,43 @@ impl Dsv41MetalKernels {
                         s3.as_binding(),
                         (&self.t16_luts[idx], 0),
                         (expert_hidden, 0),
-                    ],
-                    Some(&MoeAbsvqGateUpCsrParams {
-                        num_tokens: seq_len as u32,
-                        topk: top_n as u32,
-                        hidden_dim: d as u32,
-                        inter_dim: inter as u32,
-                        group_shift: *gs1,
+                        seq_len,
+                        top_n,
+                        d,
+                        inter,
+                        *gs1,
                         swiglu_limit,
-                        pre_rotated: pre_rot,
-                    }),
-                );
+                        max_unique,
+                    );
+                } else {
+                    cmd.dispatch(
+                        pso,
+                        gate_up_csr_grid,
+                        (128, 1, 1),
+                        &[
+                            x_bind,
+                            (&csr.unique_expert_ids, 0),
+                            (&csr.csr_offsets, 0),
+                            (&csr.sorted_tok_slot, 0),
+                            (&csr.num_unique_out, 0),
+                            c1.as_binding(),
+                            s1.as_binding(),
+                            c3.as_binding(),
+                            s3.as_binding(),
+                            (&self.t16_luts[idx], 0),
+                            (expert_hidden, 0),
+                        ],
+                        Some(&MoeAbsvqGateUpCsrParams {
+                            num_tokens: seq_len as u32,
+                            topk: top_n as u32,
+                            hidden_dim: d as u32,
+                            inter_dim: inter as u32,
+                            group_shift: *gs1,
+                            swiglu_limit,
+                            pre_rotated: pre_rot,
+                        }),
+                    );
+                }
             }
             (
                 MetalExpertWeight::QtipV2 {
@@ -2412,11 +2449,16 @@ impl Dsv41MetalKernels {
                 } else {
                     ((expert_hidden, 0), 0u32)
                 };
-                cmd.dispatch(
-                    pso,
-                    down_csr_grid,
-                    (128, 1, 1),
-                    &[
+                let slot_bytes_needed = seq_len * top_n * d * size_of::<u16>();
+                if seq_len >= 16
+                    && pre_rot != 0
+                    && matches!(*k_bits, 2 | 3)
+                    && inter.is_multiple_of(256)
+                    && csr.w2_slot_out.len() >= slot_bytes_needed
+                {
+                    self.t16_prefill.w2_combine(
+                        cmd,
+                        *k_bits,
                         eh_bind,
                         (topk_weights, 0),
                         (&csr.unique_expert_ids, 0),
@@ -2426,17 +2468,42 @@ impl Dsv41MetalKernels {
                         c2.as_binding(),
                         s2.as_binding(),
                         (&self.t16_luts[idx], 0),
+                        (&csr.w2_slot_out, 0),
                         (out, 0),
-                    ],
-                    Some(&MoeAbsvqDownCsrParams {
-                        num_tokens: seq_len as u32,
-                        topk: top_n as u32,
-                        latent_dim: d as u32,
-                        hidden_dim: inter as u32,
-                        group_shift: *group_shift,
-                        pre_rotated: pre_rot,
-                    }),
-                );
+                        seq_len,
+                        top_n,
+                        d,
+                        inter,
+                        *group_shift,
+                        max_unique,
+                    );
+                } else {
+                    cmd.dispatch(
+                        pso,
+                        down_csr_grid,
+                        (128, 1, 1),
+                        &[
+                            eh_bind,
+                            (topk_weights, 0),
+                            (&csr.unique_expert_ids, 0),
+                            (&csr.csr_offsets, 0),
+                            (&csr.sorted_tok_slot, 0),
+                            (&csr.num_unique_out, 0),
+                            c2.as_binding(),
+                            s2.as_binding(),
+                            (&self.t16_luts[idx], 0),
+                            (out, 0),
+                        ],
+                        Some(&MoeAbsvqDownCsrParams {
+                            num_tokens: seq_len as u32,
+                            topk: top_n as u32,
+                            latent_dim: d as u32,
+                            hidden_dim: inter as u32,
+                            group_shift: *group_shift,
+                            pre_rotated: pre_rot,
+                        }),
+                    );
+                }
             }
             MetalExpertWeight::QtipV2 {
                 k_bits,

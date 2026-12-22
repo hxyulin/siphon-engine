@@ -311,7 +311,10 @@ impl MetalScratchArena {
         let idx_nh = cfg.index_n_heads.max(1);
         let win = cfg.sliding_window.max(1);
         let n_dspark_targets = cfg.dspark_target_layer_ids.len();
-        let init_kv_rows = win + cap_seq * cfg.index_topk.max(1);
+        // Keep initial `kv_cat*` small (`win + cap_seq` rows) and let `ensure_kv_cat` /
+        // `ensure_kv_cat_nvfp4` lazily grow ONLY the active precision path to the actual
+        // compressed KV length (saves ~1 GiB of unused BF16 `kv_cat` scratch at `T = 256..512`).
+        let init_kv_rows = (win + cap_seq).max(1);
 
         Ok(Self {
             cap_seq,

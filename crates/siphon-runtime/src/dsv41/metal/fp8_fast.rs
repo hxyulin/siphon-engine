@@ -20,6 +20,10 @@ use crate::metal::device::{
 const FP8_FAST_MSL: &str = r#"
 #include <metal_stdlib>
 #include <metal_simdgroup>
+#if __METAL_VERSION__ >= 400
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+#endif
 using namespace metal;
 
 constant half FP8_E4M3_H256[256] = {
@@ -557,7 +561,375 @@ INST_BF16_SCALE(5)
 INST_BF16_SCALE(6)
 INST_BF16_SCALE(7)
 INST_BF16_SCALE(8)
+
+// ---------------------------------------------------------------------------
+// 6. Metal 4 Neural Accelerator FP8-B32-UE8M0 Prefill GEMMs (M >= 24, K % 64 == 0)
+//    Double-buffered bfloat s_w preserves full UE8M0 exponent range (1e-38..3e38)
+//    and saturates M5 Max Neural Accelerators (~35-47 TFLOPS, 5x-7x vs scalar t8).
+// ---------------------------------------------------------------------------
+#if __METAL_VERSION__ >= 400
+struct Fp8GemmM4Params {
+    uint m;
+    uint n;
+    uint k;
+    uint s_stride;
+    uint add_inplace;
+};
+
+template <uint BM, uint BN, uint BK>
+kernel void dsv41_fp8_b32_gemm_m4_impl(
+    device const bfloat* x [[buffer(0)]],
+    device const uchar* w [[buffer(1)]],
+    device const uchar* sc [[buffer(2)]],
+    device bfloat* y [[buffer(3)]],
+    constant Fp8GemmM4Params& p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    uint m0 = tgid.y * BM;
+    uint n0 = tgid.x * BN;
+    if (m0 >= p.m || n0 >= p.n) return;
+
+    threadgroup bfloat s_w_all[2 * BN * BK];
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        BM, BN, BK, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate
+    );
+    mpp::tensor_ops::matmul2d<desc, execution_simdgroups<4>> op;
+
+    auto tA0 = tensor<device bfloat, dextents<int, 2>, tensor_inline>(
+        const_cast<device bfloat*>(x) + ulong(m0) * ulong(p.k),
+        dextents<int, 2>(int(p.k), int(p.m - m0))
+    );
+    auto tB0 = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(s_w_all, dextents<int, 2>(BK, BN));
+    auto tB1 = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(s_w_all + BN * BK, dextents<int, 2>(BK, BN));
+    auto c_coop = op.template get_destination_cooperative_tensor<decltype(tA0.slice(0, 0)), decltype(tB0), float>();
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < c_coop.get_capacity(); ++i) {
+        if (c_coop.is_valid_element(i)) c_coop[i] = 0.0f;
+    }
+
+    constexpr uint kThreadsPerRow = 128u / BN;
+    constexpr uint kColsPerThread = BK / kThreadsPerRow;
+    uint w_row_l = tid / kThreadsPerRow;
+    uint w_col_l = (tid % kThreadsPerRow) * kColsPerThread;
+    uint w_row_g = n0 + w_row_l;
+    ulong ku = ulong(p.k);
+    ulong s_row = ulong(w_row_g >> 5u) * ulong(p.s_stride);
+    uint buf = 0u;
+
+    for (uint k0 = 0u; k0 < p.k; k0 += BK) {
+        threadgroup bfloat* s_w = s_w_all + buf * (BN * BK);
+        uint k_col = k0 + w_col_l;
+        threadgroup bfloat4* sw4 = (threadgroup bfloat4*)(&s_w[w_row_l * BK + w_col_l]);
+        if (w_row_g < p.n && k_col < p.k) {
+            float sf = fp8_ue8m0_f32(sc[s_row + ulong(k_col >> 5u)]);
+            device const uchar4* wp4 = (device const uchar4*)(w + ulong(w_row_g) * ku + ulong(k_col));
+            #pragma unroll
+            for (uint j = 0u; j < kColsPerThread / 4u; ++j) {
+                uchar4 wv = wp4[j];
+                sw4[j] = bfloat4(float4(
+                    float(FP8_E4M3_H256[wv.x]),
+                    float(FP8_E4M3_H256[wv.y]),
+                    float(FP8_E4M3_H256[wv.z]),
+                    float(FP8_E4M3_H256[wv.w])
+                ) * sf);
+            }
+        } else {
+            #pragma unroll
+            for (uint j = 0u; j < kColsPerThread / 4u; ++j) sw4[j] = bfloat4(0.0bf);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto tA = tA0.slice(int(k0), 0);
+        if (buf == 0u) op.run(tA, tB0, c_coop);
+        else           op.run(tA, tB1, c_coop);
+        buf ^= 1u;
+    }
+
+    ulong nu = ulong(p.n);
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < c_coop.get_capacity(); ++i) {
+        if (c_coop.is_valid_element(i)) {
+            auto idx = c_coop.get_multidimensional_index(i);
+            uint gm = m0 + uint(idx[1]);
+            uint gn = n0 + uint(idx[0]);
+            if (gm < p.m && gn < p.n) {
+                ulong di = ulong(gm) * nu + ulong(gn);
+                float v = c_coop[i];
+                y[di] = (p.add_inplace != 0u) ? bfloat(float(y[di]) + v) : bfloat(v);
+            }
+        }
+    }
+}
+
+template [[host_name("dsv41_fp8_b32_gemm_m4_64x32x64")]]
+kernel void dsv41_fp8_b32_gemm_m4_impl<64u, 32u, 64u>(
+    device const bfloat*, device const uchar*, device const uchar*, device bfloat*,
+    constant Fp8GemmM4Params&, uint2, uint);
+template [[host_name("dsv41_fp8_b32_gemm_m4_128x64x64")]]
+kernel void dsv41_fp8_b32_gemm_m4_impl<128u, 64u, 64u>(
+    device const bfloat*, device const uchar*, device const uchar*, device bfloat*,
+    constant Fp8GemmM4Params&, uint2, uint);
+
+struct GroupedFp8M4Params {
+    uint m;
+    uint o_groups;
+    uint o_rank;
+    uint group_in;
+    uint s_stride;
+};
+
+template <uint BM, uint BN, uint BK>
+kernel void dsv41_grouped_fp8_m4_impl(
+    device const bfloat* x [[buffer(0)]],
+    device const uchar* w [[buffer(1)]],
+    device const uchar* sc [[buffer(2)]],
+    device bfloat* y [[buffer(3)]],
+    constant GroupedFp8M4Params& p [[buffer(4)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    uint g = tgid.z;
+    uint m0 = tgid.y * BM;
+    uint local_n0 = tgid.x * BN;
+    if (g >= p.o_groups || m0 >= p.m || local_n0 >= p.o_rank) return;
+
+    threadgroup bfloat s_w_all[2 * BN * BK];
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        BM, BN, BK, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate
+    );
+    mpp::tensor_ops::matmul2d<desc, execution_simdgroups<4>> op;
+
+    uint x_stride = p.o_groups * p.group_in;
+    auto tA0 = tensor<device bfloat, dextents<int, 2>, tensor_inline>(
+        const_cast<device bfloat*>(x) + ulong(m0) * ulong(x_stride),
+        dextents<int, 2>(int(x_stride), int(p.m - m0))
+    );
+    auto tB0 = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(s_w_all, dextents<int, 2>(BK, BN));
+    auto tB1 = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(s_w_all + BN * BK, dextents<int, 2>(BK, BN));
+    auto c_coop = op.template get_destination_cooperative_tensor<decltype(tA0.slice(0, 0)), decltype(tB0), float>();
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < c_coop.get_capacity(); ++i) {
+        if (c_coop.is_valid_element(i)) c_coop[i] = 0.0f;
+    }
+
+    constexpr uint kThreadsPerRow = 128u / BN;
+    constexpr uint kColsPerThread = BK / kThreadsPerRow;
+    uint w_row_l = tid / kThreadsPerRow;
+    uint w_col_l = (tid % kThreadsPerRow) * kColsPerThread;
+    uint local_row = local_n0 + w_row_l;
+    uint out_row = g * p.o_rank + local_row;
+    ulong ku = ulong(p.group_in);
+    ulong s_row = ulong(out_row >> 5u) * ulong(p.s_stride);
+    uint g_x_off = g * p.group_in;
+    uint buf = 0u;
+
+    for (uint k0 = 0u; k0 < p.group_in; k0 += BK) {
+        threadgroup bfloat* s_w = s_w_all + buf * (BN * BK);
+        uint k_col = k0 + w_col_l;
+        threadgroup bfloat4* sw4 = (threadgroup bfloat4*)(&s_w[w_row_l * BK + w_col_l]);
+        if (local_row < p.o_rank && k_col < p.group_in) {
+            float sf = fp8_ue8m0_f32(sc[s_row + ulong(k_col >> 5u)]);
+            device const uchar4* wp4 = (device const uchar4*)(w + ulong(out_row) * ku + ulong(k_col));
+            #pragma unroll
+            for (uint j = 0u; j < kColsPerThread / 4u; ++j) {
+                uchar4 wv = wp4[j];
+                sw4[j] = bfloat4(float4(
+                    float(FP8_E4M3_H256[wv.x]),
+                    float(FP8_E4M3_H256[wv.y]),
+                    float(FP8_E4M3_H256[wv.z]),
+                    float(FP8_E4M3_H256[wv.w])
+                ) * sf);
+            }
+        } else {
+            #pragma unroll
+            for (uint j = 0u; j < kColsPerThread / 4u; ++j) sw4[j] = bfloat4(0.0bf);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto tA = tA0.slice(int(g_x_off + k0), 0);
+        if (buf == 0u) op.run(tA, tB0, c_coop);
+        else           op.run(tA, tB1, c_coop);
+        buf ^= 1u;
+    }
+
+    ulong y_stride = ulong(p.o_groups) * ulong(p.o_rank);
+    uint g_y_off = g * p.o_rank;
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < c_coop.get_capacity(); ++i) {
+        if (c_coop.is_valid_element(i)) {
+            auto idx = c_coop.get_multidimensional_index(i);
+            uint gm = m0 + uint(idx[1]);
+            uint ln = local_n0 + uint(idx[0]);
+            if (gm < p.m && ln < p.o_rank) {
+                y[ulong(gm) * y_stride + ulong(g_y_off + ln)] = bfloat(c_coop[i]);
+            }
+        }
+    }
+}
+
+template [[host_name("dsv41_grouped_fp8_m4_64x32x64")]]
+kernel void dsv41_grouped_fp8_m4_impl<64u, 32u, 64u>(
+    device const bfloat*, device const uchar*, device const uchar*, device bfloat*,
+    constant GroupedFp8M4Params&, uint3, uint);
+template [[host_name("dsv41_grouped_fp8_m4_128x64x64")]]
+kernel void dsv41_grouped_fp8_m4_impl<128u, 64u, 64u>(
+    device const bfloat*, device const uchar*, device const uchar*, device bfloat*,
+    constant GroupedFp8M4Params&, uint3, uint);
+
+struct Fp8GateUpM4Params {
+    uint m;
+    uint n;
+    uint k;
+    uint s_stride;
+    float limit;
+};
+
+template <uint BM, uint BN, uint BK>
+kernel void dsv41_fp8_gate_up_swiglu_m4_impl(
+    device const bfloat* x [[buffer(0)]],
+    device const uchar* w1 [[buffer(1)]],
+    device const uchar* s1 [[buffer(2)]],
+    device const uchar* w3 [[buffer(3)]],
+    device const uchar* s3 [[buffer(4)]],
+    device bfloat* y [[buffer(5)]],
+    constant Fp8GateUpM4Params& p [[buffer(6)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    uint m0 = tgid.y * BM;
+    uint n0 = tgid.x * BN;
+    if (m0 >= p.m || n0 >= p.n) return;
+
+    threadgroup bfloat s_wg[BN * BK];
+    threadgroup bfloat s_wu[BN * BK];
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        BM, BN, BK, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate
+    );
+    mpp::tensor_ops::matmul2d<desc, execution_simdgroups<4>> op;
+
+    auto tA0 = tensor<device bfloat, dextents<int, 2>, tensor_inline>(
+        const_cast<device bfloat*>(x) + ulong(m0) * ulong(p.k),
+        dextents<int, 2>(int(p.k), int(p.m - m0))
+    );
+    auto tBg = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(s_wg, dextents<int, 2>(BK, BN));
+    auto tBu = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(s_wu, dextents<int, 2>(BK, BN));
+    auto cg = op.template get_destination_cooperative_tensor<decltype(tA0.slice(0, 0)), decltype(tBg), float>();
+    auto cu = op.template get_destination_cooperative_tensor<decltype(tA0.slice(0, 0)), decltype(tBu), float>();
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < cg.get_capacity(); ++i) {
+        if (cg.is_valid_element(i)) { cg[i] = 0.0f; cu[i] = 0.0f; }
+    }
+
+    constexpr uint kThreadsPerRow = 128u / BN;
+    constexpr uint kColsPerThread = BK / kThreadsPerRow;
+    uint w_row_l = tid / kThreadsPerRow;
+    uint w_col_l = (tid % kThreadsPerRow) * kColsPerThread;
+    uint w_row_g = n0 + w_row_l;
+    ulong ku = ulong(p.k);
+    ulong s_row = ulong(w_row_g >> 5u) * ulong(p.s_stride);
+
+    for (uint k0 = 0u; k0 < p.k; k0 += BK) {
+        uint k_col = k0 + w_col_l;
+        threadgroup bfloat4* dg4 = (threadgroup bfloat4*)(&s_wg[w_row_l * BK + w_col_l]);
+        threadgroup bfloat4* du4 = (threadgroup bfloat4*)(&s_wu[w_row_l * BK + w_col_l]);
+        if (w_row_g < p.n && k_col < p.k) {
+            ulong s_idx = s_row + ulong(k_col >> 5u);
+            float sf1 = fp8_ue8m0_f32(s1[s_idx]);
+            float sf3 = fp8_ue8m0_f32(s3[s_idx]);
+            ulong w_off = ulong(w_row_g) * ku + ulong(k_col);
+            device const uchar4* g4 = (device const uchar4*)(w1 + w_off);
+            device const uchar4* u4 = (device const uchar4*)(w3 + w_off);
+            #pragma unroll
+            for (uint j = 0u; j < kColsPerThread / 4u; ++j) {
+                uchar4 gv = g4[j];
+                uchar4 uv = u4[j];
+                dg4[j] = bfloat4(float4(
+                    float(FP8_E4M3_H256[gv.x]),
+                    float(FP8_E4M3_H256[gv.y]),
+                    float(FP8_E4M3_H256[gv.z]),
+                    float(FP8_E4M3_H256[gv.w])
+                ) * sf1);
+                du4[j] = bfloat4(float4(
+                    float(FP8_E4M3_H256[uv.x]),
+                    float(FP8_E4M3_H256[uv.y]),
+                    float(FP8_E4M3_H256[uv.z]),
+                    float(FP8_E4M3_H256[uv.w])
+                ) * sf3);
+            }
+        } else {
+            #pragma unroll
+            for (uint j = 0u; j < kColsPerThread / 4u; ++j) {
+                dg4[j] = bfloat4(0.0bf);
+                du4[j] = bfloat4(0.0bf);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto tA = tA0.slice(int(k0), 0);
+        op.run(tA, tBg, cg);
+        op.run(tA, tBu, cu);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    ulong nu = ulong(p.n);
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < cg.get_capacity(); ++i) {
+        if (cg.is_valid_element(i)) {
+            auto idx = cg.get_multidimensional_index(i);
+            uint gm = m0 + uint(idx[1]);
+            uint gn = n0 + uint(idx[0]);
+            if (gm < p.m && gn < p.n) {
+                float gc = clamp(cg[i], -p.limit, p.limit);
+                float uc = clamp(cu[i], -p.limit, p.limit);
+                y[ulong(gm) * nu + ulong(gn)] = bfloat((gc * fp8_sigmoid_f32(gc)) * uc);
+            }
+        }
+    }
+}
+
+template [[host_name("dsv41_fp8_gate_up_swiglu_m4_64x32x64")]]
+kernel void dsv41_fp8_gate_up_swiglu_m4_impl<64u, 32u, 64u>(
+    device const bfloat*, device const uchar*, device const uchar*,
+    device const uchar*, device const uchar*, device bfloat*,
+    constant Fp8GateUpM4Params&, uint2, uint);
+template [[host_name("dsv41_fp8_gate_up_swiglu_m4_128x64x64")]]
+kernel void dsv41_fp8_gate_up_swiglu_m4_impl<128u, 64u, 64u>(
+    device const bfloat*, device const uchar*, device const uchar*,
+    device const uchar*, device const uchar*, device bfloat*,
+    constant Fp8GateUpM4Params&, uint2, uint);
+#endif
 "#;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Fp8GemmM4Params {
+    m: u32,
+    n: u32,
+    k: u32,
+    s_stride: u32,
+    add_inplace: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GroupedFp8M4Params {
+    m: u32,
+    o_groups: u32,
+    o_rank: u32,
+    group_in: u32,
+    s_stride: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Fp8GateUpM4Params {
+    m: u32,
+    n: u32,
+    k: u32,
+    s_stride: u32,
+    limit: f32,
+}
+
+/// Minimum token batch size at which Metal 4 Neural Accelerator FP8 GEMMs replace scalar `t8`.
+const FP8_M4_MIN_M: usize = 24;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -619,6 +991,12 @@ pub(super) struct Dsv41MetalFp8Fast {
     gemm_2r_bf16: [MetalPipeline; 8],
     grouped_2r_bf16: [MetalPipeline; 8],
     gate_up_swiglu_lut_bf16: [MetalPipeline; 8],
+    gemm_m4_64x32: Option<MetalPipeline>,
+    gemm_m4_128x64: Option<MetalPipeline>,
+    grouped_m4_64x32: Option<MetalPipeline>,
+    grouped_m4_128x64: Option<MetalPipeline>,
+    gate_up_m4_64x32: Option<MetalPipeline>,
+    gate_up_m4_128x64: Option<MetalPipeline>,
     gemv_int8_rowwise_t8_f32: [MetalPipeline; 8],
     gemv_int8_rowwise_add_base_f32: MetalPipeline,
     bf16_gemm_f32_scale_fast: [MetalPipeline; 8],
@@ -629,6 +1007,14 @@ impl Dsv41MetalFp8Fast {
         let lib = dev
             .compile_source(FP8_FAST_MSL)
             .context("compiling DeepSeek-V4.1 fast FP8 Metal kernels")?;
+        let is_m4 = lib.is_metal4();
+        let opt_m4 = |name: &str| -> Result<Option<MetalPipeline>> {
+            if is_m4 {
+                Ok(Some(dev.create_pipeline(&lib, name)?))
+            } else {
+                Ok(None)
+            }
+        };
         Ok(Self {
             gemm_2r_bf16: build_t1_to_t8(dev, &lib, "dsv41_fp8_b32_gemm_2r_bf16")?,
             grouped_2r_bf16: build_t1_to_t8(dev, &lib, "dsv41_grouped_fp8_2r_bf16")?,
@@ -637,6 +1023,12 @@ impl Dsv41MetalFp8Fast {
                 &lib,
                 "dsv41_fp8_gate_up_swiglu_lut_bf16",
             )?,
+            gemm_m4_64x32: opt_m4("dsv41_fp8_b32_gemm_m4_64x32x64")?,
+            gemm_m4_128x64: opt_m4("dsv41_fp8_b32_gemm_m4_128x64x64")?,
+            grouped_m4_64x32: opt_m4("dsv41_grouped_fp8_m4_64x32x64")?,
+            grouped_m4_128x64: opt_m4("dsv41_grouped_fp8_m4_128x64x64")?,
+            gate_up_m4_64x32: opt_m4("dsv41_fp8_gate_up_swiglu_m4_64x32x64")?,
+            gate_up_m4_128x64: opt_m4("dsv41_fp8_gate_up_swiglu_m4_128x64x64")?,
             gemv_int8_rowwise_t8_f32: build_t1_to_t8(dev, &lib, "dsv41_gemv_int8_rowwise_t8_f32")?,
             gemv_int8_rowwise_add_base_f32: dev
                 .create_pipeline(&lib, "dsv41_gemv_int8_rowwise_add_base_f32")?,
@@ -665,6 +1057,29 @@ impl Dsv41MetalFp8Fast {
     ) {
         if m == 0 || n == 0 {
             return;
+        }
+        if m >= FP8_M4_MIN_M && k.is_multiple_of(64) {
+            let m4_cfg = if m >= 192 {
+                self.gemm_m4_128x64.as_ref().map(|p| (p, 128u32, 64u32))
+            } else {
+                self.gemm_m4_64x32.as_ref().map(|p| (p, 64u32, 32u32))
+            };
+            if let Some((pso, bm, bn)) = m4_cfg {
+                cmd.dispatch(
+                    pso,
+                    ((n as u32).div_ceil(bn), (m as u32).div_ceil(bm), 1),
+                    (128, 1, 1),
+                    &[x, w, scale, y],
+                    Some(&Fp8GemmM4Params {
+                        m: m as u32,
+                        n: n as u32,
+                        k: k as u32,
+                        s_stride: s_stride as u32,
+                        add_inplace: u32::from(add_inplace),
+                    }),
+                );
+                return;
+            }
         }
         let params = Fp8Gemm2rParams {
             n: n as u32,
@@ -714,6 +1129,33 @@ impl Dsv41MetalFp8Fast {
     ) {
         if m == 0 || o_groups == 0 || o_rank == 0 {
             return;
+        }
+        if m >= FP8_M4_MIN_M && group_in.is_multiple_of(64) {
+            let m4_cfg = if m >= 192 {
+                self.grouped_m4_128x64.as_ref().map(|p| (p, 128u32, 64u32))
+            } else {
+                self.grouped_m4_64x32.as_ref().map(|p| (p, 64u32, 32u32))
+            };
+            if let Some((pso, bm, bn)) = m4_cfg {
+                cmd.dispatch(
+                    pso,
+                    (
+                        (o_rank as u32).div_ceil(bn),
+                        (m as u32).div_ceil(bm),
+                        o_groups as u32,
+                    ),
+                    (128, 1, 1),
+                    &[x, w, scale, y],
+                    Some(&GroupedFp8M4Params {
+                        m: m as u32,
+                        o_groups: o_groups as u32,
+                        o_rank: o_rank as u32,
+                        group_in: group_in as u32,
+                        s_stride: s_stride as u32,
+                    }),
+                );
+                return;
+            }
         }
         let params = GroupedFp82rParams {
             o_groups: o_groups as u32,
@@ -778,6 +1220,29 @@ impl Dsv41MetalFp8Fast {
             return;
         }
         let eff_limit = if limit > 0.0 { limit } else { 1.0e30 };
+        if m >= FP8_M4_MIN_M && k.is_multiple_of(64) {
+            let m4_cfg = if m >= 192 {
+                self.gate_up_m4_128x64.as_ref().map(|p| (p, 128u32, 64u32))
+            } else {
+                self.gate_up_m4_64x32.as_ref().map(|p| (p, 64u32, 32u32))
+            };
+            if let Some((pso, bm, bn)) = m4_cfg {
+                cmd.dispatch(
+                    pso,
+                    ((n as u32).div_ceil(bn), (m as u32).div_ceil(bm), 1),
+                    (128, 1, 1),
+                    &[x, w1, s1, w3, s3, y],
+                    Some(&Fp8GateUpM4Params {
+                        m: m as u32,
+                        n: n as u32,
+                        k: k as u32,
+                        s_stride: s_stride as u32,
+                        limit: eff_limit,
+                    }),
+                );
+                return;
+            }
+        }
         let params = Fp8GateUpLutParams {
             n: n as u32,
             k: k as u32,

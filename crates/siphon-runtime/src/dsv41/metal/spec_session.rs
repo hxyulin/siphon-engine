@@ -213,10 +213,14 @@ impl Dsv41MetalSpecSession {
         Ok(res)
     }
 
-    /// Prefills `prompt` on Metal in bounded 64-token chunks, seeds DSpark/lookup, and returns
-    /// the first generated token.
+    /// Prefills `prompt` on Metal in bounded chunks (default `256` tokens, overridable via
+    /// `SIPHON_METAL_PREFILL_CHUNK`), seeds DSpark/lookup, and returns the first generated token.
     pub fn prefill(&mut self, prompt: &[u32]) -> Result<u32> {
-        const PREFILL_CHUNK: usize = 64;
+        let prefill_chunk: usize = std::env::var("SIPHON_METAL_PREFILL_CHUNK")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(256);
         ensure!(!prompt.is_empty(), "prompt must be non-empty");
         self.reset();
         let is_greedy = self.sampling.temperature <= 0.0;
@@ -233,7 +237,7 @@ impl Dsv41MetalSpecSession {
         let mut first_tok = 0u32;
         let mut pos = 0usize;
         while pos < prompt.len() {
-            let end = (pos + PREFILL_CHUNK).min(prompt.len());
+            let end = (pos + prefill_chunk).min(prompt.len());
             let is_final = end == prompt.len();
             let chunk = &prompt[pos..end];
             let fwd_mode = if is_final {
