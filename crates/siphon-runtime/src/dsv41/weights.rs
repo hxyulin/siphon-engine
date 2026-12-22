@@ -2236,12 +2236,19 @@ impl SafetensorsShardIndex {
 
         let is_last = stage_end == config.num_hidden_layers;
         if is_last && config.dspark_block_size > 0 && self.contains("mtp.0.attn_norm.weight") {
-            if self.contains("mtp.0.ffn.experts.0.w1.weight_scale") {
-                has_nvfp4_pe = true;
-            } else if self.contains("mtp.0.ffn.experts.0.w1.scale") {
-                has_mxfp4 = true;
-            } else {
-                has_bf16 = true;
+            let n_mtp = config.num_nextn_predict_layers.max(1);
+            for m in 0..n_mtp {
+                if let Some(spec) = manifest.and_then(|mf| mf.mtp_layers.get(&m)) {
+                    inspect_fmt(spec.w1, &mut has_absvq, &mut has_mxfp4, &mut has_nvfp4_pe);
+                    inspect_fmt(spec.w2, &mut has_absvq, &mut has_mxfp4, &mut has_nvfp4_pe);
+                    inspect_fmt(spec.w3, &mut has_absvq, &mut has_mxfp4, &mut has_nvfp4_pe);
+                } else if self.contains(&format!("mtp.{m}.ffn.experts.0.w1.weight_scale")) {
+                    has_nvfp4_pe = true;
+                } else if self.contains(&format!("mtp.{m}.ffn.experts.0.w1.scale")) {
+                    has_mxfp4 = true;
+                } else {
+                    has_bf16 = true;
+                }
             }
         }
 
@@ -2339,15 +2346,28 @@ impl SafetensorsShardIndex {
         })
     }
 
-    /// Loads one built-in DSpark `mtp.{m}` layer from disk for streaming upload.
+    /// Loads one built-in DSpark `mtp.{m}` layer from disk for streaming upload (raw MXFP4/NVFP4).
     pub(crate) fn load_single_mtp_layer(
         &mut self,
         m: usize,
         n_mtp: usize,
         config: &Dsv41Config,
     ) -> Result<Dsv41MtpLayerWeights> {
+        self.load_single_mtp_layer_with_manifest(m, n_mtp, config, None)
+    }
+
+    /// Loads one built-in DSpark `mtp.{m}` layer from disk, honoring packed slab specs in
+    /// `manifest.mtp_layers` (`T16`, `AbsVq`, `QTIP`, `Nvfp4`) when present.
+    pub(crate) fn load_single_mtp_layer_with_manifest(
+        &mut self,
+        m: usize,
+        n_mtp: usize,
+        config: &Dsv41Config,
+        manifest: Option<&Dsv41QuantManifest>,
+    ) -> Result<Dsv41MtpLayerWeights> {
         let p = format!("mtp.{m}");
         let (n_exp, _) = config.moe_counts_for_layer(config.num_hidden_layers + m);
+        let packed_spec = manifest.and_then(|mf| mf.mtp_layers.get(&m));
         let main_proj = if m == 0 {
             Some(self.load_linear(&format!("{p}.main_proj"))?)
         } else {
@@ -2390,8 +2410,8 @@ impl SafetensorsShardIndex {
                 n_exp,
                 config.hidden_size,
                 config.moe_intermediate_size,
-                None,
-                true,
+                packed_spec,
+                false,
             )?,
             hc_attn: self.load_hc(&format!("{p}.hc_attn"))?,
             hc_ffn: self.load_hc(&format!("{p}.hc_ffn"))?,
@@ -2494,7 +2514,12 @@ impl Dsv41ModelWeights {
         if is_last && config.dspark_block_size > 0 && reader.contains("mtp.0.attn_norm.weight") {
             let n_mtp = config.num_nextn_predict_layers;
             for m in 0..n_mtp {
-                mtp.push(reader.load_single_mtp_layer(m, n_mtp, &config)?);
+                mtp.push(reader.load_single_mtp_layer_with_manifest(
+                    m,
+                    n_mtp,
+                    &config,
+                    manifest.as_ref(),
+                )?);
             }
         }
 

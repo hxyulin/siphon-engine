@@ -15,6 +15,7 @@ use super::{f32_slice_to_bf16_bits, u32_slice_as_bytes};
 use crate::dsv41::cpu::sigmoid_f32;
 use crate::dsv41::weights::SafetensorsShardIndex;
 use crate::dsv41::{DSparkDraftOutput, Dsv41Config};
+use crate::dsv41_pack::Dsv41QuantManifest;
 use crate::host_sampling::sample_logits_host;
 use crate::metal::device::{MetalBuffer, MetalCmdEncoder, MetalDevice};
 use crate::prompt_lookup::DEFAULT_TILE8_MAX_DRAFT;
@@ -190,11 +191,13 @@ impl Dsv41MetalDSpark {
             }
             MetalDsparkSource::StreamingDir(dir) => {
                 let mut reader = SafetensorsShardIndex::open(dir)?;
+                let manifest = Dsv41QuantManifest::load_optional(dir)?;
                 let mut pool = MetalShardPool::new(engine.options.nocopy_mmap);
                 let n_mtp = cfg.num_nextn_predict_layers;
                 for m in 0..n_mtp {
                     let p = format!("mtp.{m}");
                     let (n_exp_m, _) = cfg.moe_counts_for_layer(cfg.num_hidden_layers + m);
+                    let mtp_spec = manifest.as_ref().and_then(|mf| mf.mtp_layers.get(&m));
                     if m == 0 {
                         main_proj_opt = Some(MetalLinearWeight::from_reader(
                             &dev,
@@ -215,6 +218,7 @@ impl Dsv41MetalDSpark {
                         &p,
                         n_exp_m,
                         cfg,
+                        mtp_spec,
                     )?);
                     window_kv.push(dev.alloc_buffer(win * hd * size_of::<u16>())?);
                     if m + 1 == n_mtp {

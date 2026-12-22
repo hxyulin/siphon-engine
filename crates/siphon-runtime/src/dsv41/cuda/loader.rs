@@ -1551,6 +1551,36 @@ pub(super) fn upload_draft_layer_from_reader(
     hc: usize,
     d: usize,
 ) -> Result<GpuDsparkLayerWeights> {
+    upload_draft_layer_from_reader_with_spec(
+        stream,
+        uploader,
+        reader,
+        prefix,
+        num_experts,
+        o_groups,
+        o_lora_rank,
+        hc,
+        d,
+        None,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared pinned streaming CUDA upload for DSpark mtp.* (raw or packed T16/AbsVQ) and DFly-2 model.layers.*"
+)]
+pub(super) fn upload_draft_layer_from_reader_with_spec(
+    stream: &Arc<CudaStream>,
+    uploader: &mut PinnedStreamUploader,
+    reader: &mut SafetensorsShardIndex,
+    prefix: &str,
+    num_experts: usize,
+    o_groups: usize,
+    o_lora_rank: usize,
+    hc: usize,
+    d: usize,
+    packed_spec: Option<&crate::dsv41_pack::Dsv41LayerQuantSpec>,
+) -> Result<GpuDsparkLayerWeights> {
     let ap = format!("{prefix}.attn");
     Ok(GpuDsparkLayerWeights {
         attn_norm: stream.clone_htod(&f32_slice_to_bf16_bits(
@@ -1584,8 +1614,8 @@ pub(super) fn upload_draft_layer_from_reader(
             reader,
             &format!("{prefix}.ffn"),
             num_experts,
-            None,
-            true,
+            packed_spec,
+            false,
             None,
         )?,
         hc_attn: upload_hc_from_reader(stream, reader, &format!("{prefix}.hc_attn"), hc, d)?,

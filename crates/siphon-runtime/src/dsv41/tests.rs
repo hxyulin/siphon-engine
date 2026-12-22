@@ -2609,6 +2609,7 @@ fn dsv41_cuda_streaming_loader_matches_load_dir() {
         num_hidden_layers: 2,
         stage: None,
         layers: manifest_layers,
+        mtp_layers: BTreeMap::new(),
         engram_shards: BTreeMap::new(),
         t16_state_bits: None,
         t16_mul: None,
@@ -5964,9 +5965,10 @@ fn dsv41_cuda_hybrid_t16_matches_full_vram_decode_and_prefill() {
 
     let mut st_full = full_eng.new_state().unwrap();
     let mut st_hyb = hybrid_eng.new_state().unwrap();
-    assert!(
-        !st_hyb.cuda_graph_enabled(),
-        "CUDA graphs must be disabled for hybrid MoE engines"
+    assert_eq!(
+        st_hyb.cuda_graph_enabled(),
+        st_full.cuda_graph_enabled(),
+        "hybrid MoE state must inherit default CUDA graph setting like full-VRAM state"
     );
 
     let cap = Dsv41CaptureOpts::default();
@@ -6032,10 +6034,30 @@ fn dsv41_cuda_hybrid_t16_matches_full_vram_decode_and_prefill() {
     }
 
     let st = hybrid_eng.hybrid_moe_stats().expect("hybrid stats");
+    let gstats = st_hyb.cuda_graph_stats();
     eprintln!(
-        "[dsv41_cuda_hybrid_t16_matches_full_vram_decode_and_prefill] worst_diff={worst_diff:.5} | {}",
+        "[dsv41_cuda_hybrid_t16_matches_full_vram_decode_and_prefill] worst_diff={worst_diff:.5} | graphs={} super={} launches={} nodes_replayed={} | {}",
+        gstats.num_graphs,
+        gstats.super_segment_graphs,
+        gstats.graph_launches,
+        gstats.nodes_replayed,
         st.format_summary()
     );
+    if st_hyb.cuda_graph_enabled() {
+        assert!(
+            gstats.graph_launches > 0 && gstats.nodes_replayed > 0,
+            "expected hybrid CUDA graph launches & replayed nodes > 0, got {gstats:?}"
+        );
+        assert!(
+            gstats.super_segment_graphs > 0,
+            "expected steady-state hybrid follower super-segment graphs > 0, got {gstats:?}"
+        );
+    } else {
+        assert_eq!(
+            gstats.graph_launches, 0,
+            "expected zero CUDA graph launches when SIPHON_DSV41_CUDA_GRAPH=0"
+        );
+    }
     assert_eq!(st.total_expert_calls, 4 * (4 + 6) * 2);
     assert_eq!(st.gpu_hits + st.cpu_misses, st.total_expert_calls);
     assert!(st.gpu_hits > 0, "expected gpu_hits > 0, got {st:?}");
@@ -6044,4 +6066,83 @@ fn dsv41_cuda_hybrid_t16_matches_full_vram_decode_and_prefill() {
         st.prefetch_launched > 0,
         "expected prefetch_launched > 0, got {st:?}"
     );
+
+    // Also verify CUDA Graph ON vs OFF (`set_cuda_graph_enabled(false)`) exact parity across
+    // prefill, steady-state M=1 decode (`pos >= win`), and M=2 verify on the same hybrid engine.
+    let mut st_hyb_eager = hybrid_eng.new_state().unwrap();
+    st_hyb_eager.set_cuda_graph_enabled(false);
+    let mut st_hyb_graph = hybrid_eng.new_state().unwrap();
+    st_hyb_graph.set_cuda_graph_enabled(true);
+    let pre_e = hybrid_eng
+        .forward_tokens_cuda(&mut st_hyb_eager, &prompt, 0, &cap)
+        .unwrap()
+        .logits
+        .unwrap();
+    let pre_g = hybrid_eng
+        .forward_tokens_cuda(&mut st_hyb_graph, &prompt, 0, &cap)
+        .unwrap()
+        .logits
+        .unwrap();
+    let mut ab_tok = argmax_f32(&pre_e);
+    assert_eq!(
+        argmax_f32(&pre_g),
+        ab_tok,
+        "hybrid graph vs eager prefill argmax mismatch"
+    );
+    for step in 0..6usize {
+        let pos = prompt.len() + step;
+        let le = hybrid_eng
+            .forward_tokens_cuda(&mut st_hyb_eager, &[ab_tok], pos, &cap)
+            .unwrap()
+            .logits
+            .unwrap();
+        let lg = hybrid_eng
+            .forward_tokens_cuda(&mut st_hyb_graph, &[ab_tok], pos, &cap)
+            .unwrap()
+            .logits
+            .unwrap();
+        let diff = le
+            .iter()
+            .zip(&lg)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert_eq!(
+            argmax_f32(&lg),
+            argmax_f32(&le),
+            "hybrid graph vs eager decode step {step} argmax mismatch (diff={diff:.5})"
+        );
+        assert!(
+            diff < 5e-2,
+            "hybrid graph vs eager decode step {step} max_abs_diff {diff:.5} >= 5e-2"
+        );
+        ab_tok = argmax_f32(&le);
+    }
+    let verify_pair = [ab_tok, (ab_tok + 1) % cfg.vocab_size as u32];
+    let ve = hybrid_eng
+        .forward_tokens_cuda(&mut st_hyb_eager, &verify_pair, prompt.len() + 6, &cap)
+        .unwrap()
+        .logits
+        .unwrap();
+    let vg = hybrid_eng
+        .forward_tokens_cuda(&mut st_hyb_graph, &verify_pair, prompt.len() + 6, &cap)
+        .unwrap()
+        .logits
+        .unwrap();
+    let vdiff = ve
+        .iter()
+        .zip(&vg)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert_eq!(
+        argmax_f32(&vg),
+        argmax_f32(&ve),
+        "hybrid graph vs eager M=2 verify argmax mismatch (diff={vdiff:.5})"
+    );
+    assert!(
+        vdiff < 5e-2,
+        "hybrid graph vs eager M=2 verify max_abs_diff {vdiff:.5} >= 5e-2"
+    );
+    assert_eq!(st_hyb_eager.cuda_graph_stats().graph_launches, 0);
+    assert!(st_hyb_graph.cuda_graph_stats().graph_launches > 0);
+    assert!(st_hyb_graph.cuda_graph_stats().super_segment_graphs > 0);
 }

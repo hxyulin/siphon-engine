@@ -983,6 +983,11 @@ impl HybridHostScratch {
         })
     }
 
+    #[must_use]
+    pub(super) const fn max_topk(&self) -> usize {
+        self.max_topk
+    }
+
     pub(super) fn ensure_seq_len(
         &mut self,
         stream: &Arc<CudaStream>,
@@ -1111,8 +1116,115 @@ fn launch_shared_expert_gpu(
     )
 }
 
+#[must_use]
+pub(super) fn hybrid_lookahead_next_layer<'a>(
+    cache: &GpuT16ExpertCache,
+    next_layer: Option<&'a GpuLayerWeights>,
+    prefetch_res: Option<&HybridPrefetchResources>,
+    enable_prefetch: bool,
+    seq_len: usize,
+) -> Option<(&'a GpuLayerWeights, &'a Arc<GpuT16ExpertCache>)> {
+    let nonblocking_large = cache.max_expert_bytes() >= LARGE_EXPERT_NONBLOCKING_THRESHOLD_BYTES;
+    let allow_lookahead = if nonblocking_large {
+        seq_len > 1 && seq_len <= MAX_LOOKAHEAD_SEQ_LEN
+    } else {
+        seq_len <= MAX_LOOKAHEAD_SEQ_LEN
+    };
+    if allow_lookahead && enable_prefetch && prefetch_res.is_some() {
+        next_layer.and_then(|nl| nl.ffn.hybrid_cache.as_ref().map(|c| (nl, c)))
+    } else {
+        None
+    }
+}
+
+/// Graph-capturable GPU router launch for a hybrid `T16` MoE layer (current layer router plus
+/// optional Rung-0 `+1`-lead lookahead router on `next_layer` using the frontier token).
+/// Contains zero host syncs or DtoH transfers; returns the exact number of enqueued kernel nodes.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "graph-capturable hybrid MoE router + lookahead router launcher"
+)]
+pub(super) fn enqueue_hybrid_routers_gpu(
+    kernels: &Dsv41CudaKernels,
+    stream: &CudaStream,
+    moe: &GpuMoeWeights,
+    cache: &GpuT16ExpertCache,
+    next_layer: Option<&GpuLayerWeights>,
+    prefetch_res: Option<&HybridPrefetchResources>,
+    enable_prefetch: bool,
+    x_in_gpu: &CudaSlice<u16>,
+    router_logits_bf16_gpu: &CudaSlice<u16>,
+    router_logits_f32_gpu: &CudaSlice<f32>,
+    topk_ids_gpu: &CudaSlice<u32>,
+    topk_weights_gpu: &CudaSlice<f32>,
+    prefetch_topk_ids_gpu: &CudaSlice<u32>,
+    prefetch_topk_weights_gpu: &CudaSlice<f32>,
+    seq_len: usize,
+    d: usize,
+    topk_exp: usize,
+    next_topk_exp: usize,
+    max_topk: usize,
+    scoring_func: Dsv41ScoringFunc,
+    gate_temp: f32,
+    norm_topk_prob: bool,
+    routed_scaling_factor: f32,
+) -> Result<usize> {
+    let top_n = topk_exp.min(moe.gate_weight.out_dim());
+    let inv_t = if (gate_temp - 1.0).abs() < 1e-7 {
+        1.0
+    } else {
+        1.0 / gate_temp.max(1.0e-6)
+    };
+    let x_in_ptr = x_in_gpu.device_ptr(stream).0;
+    launch_router_gpu_ptr(
+        kernels,
+        stream,
+        moe,
+        x_in_ptr,
+        router_logits_bf16_gpu,
+        router_logits_f32_gpu,
+        topk_ids_gpu,
+        topk_weights_gpu,
+        seq_len,
+        top_n,
+        inv_t,
+        scoring_func,
+        norm_topk_prob,
+        routed_scaling_factor,
+    )?;
+    let mut nodes = 3usize;
+
+    if let Some((nl, _)) =
+        hybrid_lookahead_next_layer(cache, next_layer, prefetch_res, enable_prefetch, seq_len)
+    {
+        let next_top_n_eff = next_topk_exp
+            .min(nl.ffn.gate_weight.out_dim())
+            .min(max_topk);
+        let x_last_ptr = x_in_ptr + ((seq_len - 1) * d * size_of::<u16>()) as u64;
+        launch_router_gpu_ptr(
+            kernels,
+            stream,
+            &nl.ffn,
+            x_last_ptr,
+            router_logits_bf16_gpu,
+            router_logits_f32_gpu,
+            prefetch_topk_ids_gpu,
+            prefetch_topk_weights_gpu,
+            1,
+            next_top_n_eff,
+            inv_t,
+            scoring_func,
+            norm_topk_prob,
+            routed_scaling_factor,
+        )?;
+        nodes += 3;
+    }
+    Ok(nodes)
+}
+
 /// Runs one hybrid `T16` MoE layer with 3-way hardware overlap:
-/// 1. GPU router (plus Rung-0 `+1` lookahead router on `next_layer` using the frontier token),
+/// 1. GPU router (plus Rung-0 `+1` lookahead router on `next_layer` using the frontier token,
+///    unless `routers_already_launched` because a preceding CUDA Graph already enqueued them),
 /// 2. Pinned async CSR upload + GPU shared expert + cached `T16` hits via canonical Laminar CSR,
 /// 3. Non-blocking `< 2 us` background worker submission for `+1` lookahead & 2-hit promotions,
 /// 4. Concurrent host CPU SIMD `T16CpuPool` execution of cache misses, followed by async HtoD add.
@@ -1156,36 +1268,51 @@ pub(super) fn run_hybrid_moe_gpu(
     norm_topk_prob: bool,
     routed_scaling_factor: f32,
     swiglu_limit: f32,
+    routers_already_launched: bool,
 ) -> Result<()> {
     let prof = hybrid_profile_enabled();
     let t0 = prof.then(std::time::Instant::now);
     host_scratch.ensure_seq_len(stream, seq_len)?;
     let top_n = topk_exp.min(moe.gate_weight.out_dim());
-    let inv_t = if (gate_temp - 1.0).abs() < 1e-7 {
-        1.0
-    } else {
-        1.0 / gate_temp.max(1.0e-6)
-    };
     let cu_stream = stream.cu_stream();
     let x_in_ptr = x_in_gpu.device_ptr(stream).0;
+    let next_hybrid_cache =
+        hybrid_lookahead_next_layer(cache, next_layer, prefetch_res, enable_prefetch, seq_len);
+    let next_top_n_eff = next_hybrid_cache.map_or(0, |(nl, _)| {
+        next_topk_exp
+            .min(nl.ffn.gate_weight.out_dim())
+            .min(host_scratch.max_topk)
+    });
 
-    // 1. Run current layer's GPU router and queue tiny async DtoH transfers.
-    launch_router_gpu_ptr(
-        kernels,
-        stream,
-        moe,
-        x_in_ptr,
-        router_logits_bf16_gpu,
-        router_logits_f32_gpu,
-        topk_ids_gpu,
-        topk_weights_gpu,
-        seq_len,
-        top_n,
-        inv_t,
-        scoring_func,
-        norm_topk_prob,
-        routed_scaling_factor,
-    )?;
+    // 1. Launch GPU router (+ optional lookahead router) when not already captured into a graph,
+    //    then queue tiny async DtoH transfers and synchronize.
+    if !routers_already_launched {
+        let _ = enqueue_hybrid_routers_gpu(
+            kernels,
+            stream,
+            moe,
+            cache,
+            next_layer,
+            prefetch_res,
+            enable_prefetch,
+            x_in_gpu,
+            router_logits_bf16_gpu,
+            router_logits_f32_gpu,
+            topk_ids_gpu,
+            topk_weights_gpu,
+            prefetch_topk_ids_gpu,
+            prefetch_topk_weights_gpu,
+            seq_len,
+            d,
+            topk_exp,
+            next_topk_exp,
+            host_scratch.max_topk,
+            scoring_func,
+            gate_temp,
+            norm_topk_prob,
+            routed_scaling_factor,
+        )?;
+    }
 
     let n_slots_total = seq_len * top_n;
     let n_x_elems = seq_len * d;
@@ -1229,43 +1356,7 @@ pub(super) fn run_hybrid_moe_gpu(
         .context("DtoH x_in in hybrid MoE")?;
     }
 
-    // 1b. Optional Rung-0 `+1`-lead lookahead router on `next_layer` using the frontier token:
-    //     on real multi-MB models, skip 1-use lookahead for `seq_len == 1` (single-use copies cost
-    //     3x DDR5 bandwidth vs 1x CPU miss, whereas 2-hit dynamic LRU gets 30.6 tok/s raw) while
-    //     enabling frontier lookahead for `seq_len in 2..=16` (DSpark / DFly-2 verify rounds).
-    let nonblocking_large = cache.max_expert_bytes() >= LARGE_EXPERT_NONBLOCKING_THRESHOLD_BYTES;
-    let allow_lookahead = if nonblocking_large {
-        seq_len > 1 && seq_len <= MAX_LOOKAHEAD_SEQ_LEN
-    } else {
-        seq_len <= MAX_LOOKAHEAD_SEQ_LEN
-    };
-    let next_hybrid_cache = if allow_lookahead && enable_prefetch && prefetch_res.is_some() {
-        next_layer.and_then(|nl| nl.ffn.hybrid_cache.as_ref().map(|c| (nl, c)))
-    } else {
-        None
-    };
-    let mut next_top_n_eff = 0usize;
-    if let Some((nl, _)) = next_hybrid_cache {
-        next_top_n_eff = next_topk_exp
-            .min(nl.ffn.gate_weight.out_dim())
-            .min(host_scratch.max_topk);
-        let x_last_ptr = x_in_ptr + ((seq_len - 1) * d * size_of::<u16>()) as u64;
-        launch_router_gpu_ptr(
-            kernels,
-            stream,
-            &nl.ffn,
-            x_last_ptr,
-            router_logits_bf16_gpu,
-            router_logits_f32_gpu,
-            prefetch_topk_ids_gpu,
-            prefetch_topk_weights_gpu,
-            1,
-            next_top_n_eff,
-            inv_t,
-            scoring_func,
-            norm_topk_prob,
-            routed_scaling_factor,
-        )?;
+    if next_hybrid_cache.is_some() && next_top_n_eff > 0 {
         // SAFETY: `prefetch_ids_pin` has capacity >= `next_top_n_eff`; synchronized right below.
         unsafe {
             sys::cuMemcpyDtoHAsync_v2(

@@ -799,7 +799,7 @@ impl Dsv41CudaEngine {
             win_undo_gpu,
             win_undo_gen: 0,
             prev_win_undo_gpu: Vec::new(),
-            cuda_graph_enabled: !is_hybrid && dsv41_cuda_graph_env_enabled(),
+            cuda_graph_enabled: dsv41_cuda_graph_env_enabled(),
             graph_cache: Dsv41CudaGraphCache::new(kgen),
             engram_hash,
             dfly2_last_topk_idxs: BTreeMap::new(),

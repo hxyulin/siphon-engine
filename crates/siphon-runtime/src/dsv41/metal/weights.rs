@@ -23,7 +23,7 @@ use crate::dsv41::{
     Dsv41AttentionWeights, Dsv41Config, Dsv41EngramTable, Dsv41ExpertWeight, Dsv41LayerWeights,
     Dsv41LinearWeight, Dsv41MtpLayerWeights,
 };
-use crate::dsv41_pack::Dsv41QuantManifest;
+use crate::dsv41_pack::{Dsv41LayerQuantSpec, Dsv41QuantManifest};
 use crate::engram::EngramDiskStore;
 use crate::metal::device::{MetalBuffer, MetalCmdEncoder, MetalDevice};
 
@@ -1493,16 +1493,14 @@ impl MetalMoeWeights {
         })
     }
 
-    #[expect(clippy::too_many_arguments, reason = "streaming MoE loader")]
     pub(super) fn from_reader(
         dev: &MetalDevice,
         pool: &mut MetalShardPool,
         reader: &mut SafetensorsShardIndex,
         prefix: &str,
-        layer_id: Option<usize>,
         num_experts: usize,
         cfg: &Dsv41Config,
-        manifest: Option<&Dsv41QuantManifest>,
+        packed_spec: Option<&Dsv41LayerQuantSpec>,
     ) -> Result<Self> {
         let gate_weight =
             MetalLinearWeight::from_reader(dev, pool, reader, &format!("{prefix}.gate"))?;
@@ -1526,9 +1524,7 @@ impl MetalMoeWeights {
             &format!("{prefix}.shared_experts.w3"),
         )?;
 
-        let (experts_w1, experts_w2, experts_w3) = if let Some(lid) = layer_id
-            && let Some(spec) = manifest.and_then(|m| m.layers.get(&lid))
-        {
+        let (experts_w1, experts_w2, experts_w3) = if let Some(spec) = packed_spec {
             let gs = spec.group_shift;
             (
                 MetalExpertWeight::load_packed_slab_from_reader(
@@ -1550,7 +1546,7 @@ impl MetalMoeWeights {
                 cfg.hidden_size,
                 cfg.moe_intermediate_size,
                 None,
-                true,
+                false,
             )?;
             (
                 MetalExpertWeight::from_host(dev, &host_moe.experts_w1)?,
@@ -1872,7 +1868,6 @@ impl MetalLayerWeights {
 
     #[expect(
         clippy::too_many_arguments,
-        clippy::too_many_lines,
         reason = "streaming layer loader covering attention, MoE, mHC, and Engram"
     )]
     pub(super) fn from_reader(
@@ -1895,10 +1890,9 @@ impl MetalLayerWeights {
             pool,
             reader,
             &format!("{p}.ffn"),
-            Some(layer_id),
             n_exp,
             cfg,
-            manifest,
+            manifest.and_then(|m| m.layers.get(&layer_id)),
         )?;
         let hc_attn = MetalHcWeights::from_reader(
             dev,
@@ -2056,6 +2050,7 @@ impl MetalDsparkLayerWeights {
         prefix: &str,
         num_experts: usize,
         cfg: &Dsv41Config,
+        packed_spec: Option<&Dsv41LayerQuantSpec>,
     ) -> Result<Self> {
         let ap = format!("{prefix}.attn");
         Ok(Self {
@@ -2081,10 +2076,9 @@ impl MetalDsparkLayerWeights {
                 pool,
                 reader,
                 &format!("{prefix}.ffn"),
-                None,
                 num_experts,
                 cfg,
-                None,
+                packed_spec,
             )?,
             hc_attn: MetalHcWeights::from_reader(
                 dev,

@@ -6,7 +6,7 @@ use super::graphs::{
 };
 use super::kernels::{Dsv41CudaKernels, GpuMoeCsrScratch};
 use super::loader::{
-    PinnedStreamUploader, upload_bf16_table_from_reader, upload_draft_layer_from_reader,
+    PinnedStreamUploader, upload_bf16_table_from_reader, upload_draft_layer_from_reader_with_spec,
     upload_head_from_reader, upload_linear_from_reader,
 };
 use super::weights::{
@@ -17,6 +17,7 @@ use super::{f32_slice_to_bf16_bits, launch_memcpy_dtod_bytes};
 use crate::dsv41::cpu::sigmoid_f32;
 use crate::dsv41::weights::SafetensorsShardIndex;
 use crate::dsv41::{DSparkDraftOutput, Dsv41Config, Dsv41MtpLayerWeights};
+use crate::dsv41_pack::Dsv41QuantManifest;
 use crate::gpu::{GpuArchCaps, capture_graph};
 use crate::host_sampling::sample_logits_host;
 use crate::prompt_lookup::DEFAULT_TILE8_MAX_DRAFT;
@@ -276,11 +277,13 @@ impl Dsv41CudaDSpark {
             }
             Dsv41DsparkSource::StreamingDir(dir) => {
                 let mut reader = SafetensorsShardIndex::open(dir)?;
+                let manifest = Dsv41QuantManifest::load_optional(dir)?;
                 let mut uploader = PinnedStreamUploader::new(&stream)?;
                 let n_mtp = cfg.num_nextn_predict_layers;
                 for m in 0..n_mtp {
                     let p = format!("mtp.{m}");
                     let (n_exp_m, _) = cfg.moe_counts_for_layer(cfg.num_hidden_layers + m);
+                    let mtp_spec = manifest.as_ref().and_then(|mf| mf.mtp_layers.get(&m));
                     if m == 0 {
                         main_proj_opt = Some(upload_linear_from_reader(
                             &stream,
@@ -292,7 +295,7 @@ impl Dsv41CudaDSpark {
                             &reader.load_f32_vec(&format!("{p}.main_norm.weight"))?,
                         ))?);
                     }
-                    layers.push(upload_draft_layer_from_reader(
+                    layers.push(upload_draft_layer_from_reader_with_spec(
                         &stream,
                         &mut uploader,
                         &mut reader,
@@ -302,6 +305,7 @@ impl Dsv41CudaDSpark {
                         cfg.o_lora_rank,
                         hc,
                         d,
+                        mtp_spec,
                     )?);
                     window_kv_gpu.push(stream.alloc_zeros::<u16>(win * hd)?);
                     if m + 1 == n_mtp {

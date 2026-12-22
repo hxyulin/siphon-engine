@@ -82,6 +82,39 @@ pub(super) struct FinalHeadGraphKey {
     pub(super) pre_mix_ptr: u64,
 }
 
+/// Fused steady-state hybrid `T16` follower pre-MoE graph (`start_pos >= win`, `!is_kv_src &&
+/// !is_idx_src`, no Engram/host taps): captures `PreAttn + FollowerAttnCore + PostAttnPreMoe +
+/// HybridRouters` into ONE `cuGraphLaunch` right up to the router DtoH + sync boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct HybridFollowerPreMoeGraphKey {
+    pub(super) li: usize,
+    pub(super) seq_len: usize,
+    pub(super) kv_src_local: usize,
+    pub(super) record_rollback: bool,
+    pub(super) dspark_target_idx: Option<usize>,
+    pub(super) h_ptr: u64,
+    pub(super) pre_mix_ptr: u64,
+}
+
+/// Non-follower hybrid `T16` Part A graph: captures `PostAttnPreMoe + HybridRouters` right up
+/// to the router DtoH + sync boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct HybridPostAttnPreMoeGraphKey {
+    pub(super) li: usize,
+    pub(super) seq_len: usize,
+    pub(super) h_ptr: u64,
+    pub(super) pre_mix_ptr: u64,
+}
+
+/// Hybrid `T16` Part C graph (shared across all hybrid layers): captures FFN `mhc_post` writing
+/// updated hidden streams back into `h_gpu`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct HybridPostMoeGraphKey {
+    pub(super) seq_len: usize,
+    pub(super) h_ptr: u64,
+    pub(super) h_alt_ptr: u64,
+}
+
 /// Per-state CUDA Graph executable cache invalidated automatically on kernel hot-reload
 /// (`kernel_generation`) or any GPU scratch/KV/RoPE buffer reallocation (`buffers_gen`).
 pub(super) struct Dsv41CudaGraphCache {
@@ -94,10 +127,16 @@ pub(super) struct Dsv41CudaGraphCache {
     pub(super) post_attn: GraphCache<PostAttnGraphKey>,
     pub(super) super_seg: GraphCache<SuperSegGraphKey>,
     pub(super) final_head: GraphCache<FinalHeadGraphKey>,
+    pub(super) hybrid_follower_pre_moe: GraphCache<HybridFollowerPreMoeGraphKey>,
+    pub(super) hybrid_post_attn_pre_moe: GraphCache<HybridPostAttnPreMoeGraphKey>,
+    pub(super) hybrid_post_moe: GraphCache<HybridPostMoeGraphKey>,
     pub(super) pre_attn_nodes: HashMap<PreAttnGraphKey, usize>,
     pub(super) post_attn_nodes: HashMap<PostAttnGraphKey, usize>,
     pub(super) super_seg_nodes: HashMap<SuperSegGraphKey, usize>,
     pub(super) final_head_nodes: HashMap<FinalHeadGraphKey, usize>,
+    pub(super) hybrid_follower_pre_moe_nodes: HashMap<HybridFollowerPreMoeGraphKey, usize>,
+    pub(super) hybrid_post_attn_pre_moe_nodes: HashMap<HybridPostAttnPreMoeGraphKey, usize>,
+    pub(super) hybrid_post_moe_nodes: HashMap<HybridPostMoeGraphKey, usize>,
     pub(super) stats: Dsv41CudaGraphStats,
 }
 
@@ -111,10 +150,16 @@ impl Dsv41CudaGraphCache {
             post_attn: GraphCache::default(),
             super_seg: GraphCache::default(),
             final_head: GraphCache::default(),
+            hybrid_follower_pre_moe: GraphCache::default(),
+            hybrid_post_attn_pre_moe: GraphCache::default(),
+            hybrid_post_moe: GraphCache::default(),
             pre_attn_nodes: HashMap::new(),
             post_attn_nodes: HashMap::new(),
             super_seg_nodes: HashMap::new(),
             final_head_nodes: HashMap::new(),
+            hybrid_follower_pre_moe_nodes: HashMap::new(),
+            hybrid_post_attn_pre_moe_nodes: HashMap::new(),
+            hybrid_post_moe_nodes: HashMap::new(),
             stats: Dsv41CudaGraphStats::default(),
         }
     }
@@ -125,10 +170,16 @@ impl Dsv41CudaGraphCache {
         self.post_attn.clear();
         self.super_seg.clear();
         self.final_head.clear();
+        self.hybrid_follower_pre_moe.clear();
+        self.hybrid_post_attn_pre_moe.clear();
+        self.hybrid_post_moe.clear();
         self.pre_attn_nodes.clear();
         self.post_attn_nodes.clear();
         self.super_seg_nodes.clear();
         self.final_head_nodes.clear();
+        self.hybrid_follower_pre_moe_nodes.clear();
+        self.hybrid_post_attn_pre_moe_nodes.clear();
+        self.hybrid_post_moe_nodes.clear();
         self.stats.num_graphs = 0;
         self.stats.total_captured_nodes = 0;
         self.stats.super_segment_graphs = 0;

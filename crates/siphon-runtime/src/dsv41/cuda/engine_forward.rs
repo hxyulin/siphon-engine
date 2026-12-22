@@ -3,9 +3,11 @@
 use super::engine::{Dsv41CudaEngine, FastStageResult, GpuForwardMode};
 use super::engine_attn::AltTreeRec;
 use super::graphs::{
-    FinalHeadGraphKey, MAX_DSV41_GRAPH_SEQ_LEN, PostAttnGraphKey, PreAttnGraphKey, SuperSegGraphKey,
+    FinalHeadGraphKey, HybridFollowerPreMoeGraphKey, HybridPostAttnPreMoeGraphKey,
+    HybridPostMoeGraphKey, MAX_DSV41_GRAPH_SEQ_LEN, PostAttnGraphKey, PreAttnGraphKey,
+    SuperSegGraphKey,
 };
-use super::hybrid_moe::{HybridHostScratch, run_hybrid_moe_gpu};
+use super::hybrid_moe::{HybridHostScratch, enqueue_hybrid_routers_gpu, run_hybrid_moe_gpu};
 use super::kernels::Dsv41CudaKernels;
 use super::state::{
     Dsv41CudaState, GpuAltBranchSnapshot, GpuCacheSnapshot, GpuLayerKvState, GpuScratchArena,
@@ -219,9 +221,8 @@ impl Dsv41CudaEngine {
             )
         };
 
-        let use_cuda_graph = !self.has_hybrid_moe()
-            && state.cuda_graph_enabled
-            && seq_len <= MAX_DSV41_GRAPH_SEQ_LEN;
+        let use_cuda_graph = state.cuda_graph_enabled && seq_len <= MAX_DSV41_GRAPH_SEQ_LEN;
+        let use_super_seg_graph = use_cuda_graph && !self.has_hybrid_moe();
         let kgen = self.kernel_generation.load(Ordering::Acquire);
         if state.graph_cache.kernel_generation != kgen {
             let bgen = state.buffers_generation(swa_rope_gen, comp_rope_gen);
@@ -348,7 +349,7 @@ impl Dsv41CudaEngine {
         while li < n_local {
             // Fast path: fuse contiguous steady-state follower layers (`start_pos >= win`, no
             // Engram / KV-source / Index-source / host taps / tree branch) into ONE multi-layer CUDA Graph!
-            if use_cuda_graph && start_pos >= win && tree_branch.is_none() {
+            if use_super_seg_graph && start_pos >= win && tree_branch.is_none() {
                 let can_fuse = |j: usize, kv_src_opt: Option<usize>| -> bool {
                     let lw_j = &self.layers[j];
                     let lid_j = lw_j.layer_id;
@@ -526,6 +527,170 @@ impl Dsv41CudaEngine {
             } else {
                 (swa_cos_ptr, swa_sin_ptr)
             };
+
+            // Fast path for steady-state hybrid `T16` follower layers (`start_pos >= win`, no
+            // Engram / KV-source / Index-source / host taps / tree branch): fuse ALL GPU work
+            // before the router DtoH sync (`PreAttn + FollowerAttnCore + PostAttnPreMoe + Routers`,
+            // ~30–37 kernels) into ONE `cuGraphLaunch`, then run hybrid MoE + captured `mhc_post`.
+            let can_fuse_hybrid_follower = use_cuda_graph
+                && lw.ffn.hybrid_cache.is_some()
+                && start_pos >= win
+                && tree_branch.is_none()
+                && lw.engram.is_none()
+                && !is_kv_src
+                && !is_idx_src
+                && !capture.dflash_tap_layers.contains(&layer_id)
+                && !capture.capture_dfly2_target_layers.contains(&layer_id)
+                && (ratio == 0
+                    || active_kv_source_local.is_some_and(|ks| state.layers[ks].compress_len > 0));
+            if can_fuse_hybrid_follower {
+                let has_comp = ratio > 0;
+                let kv_src_local = if has_comp {
+                    active_kv_source_local.expect("validated by can_fuse_hybrid_follower")
+                } else {
+                    0
+                };
+                let n_comp_slots = if has_comp { cfg.index_topk } else { 0 };
+                let max_k = (win + n_comp_slots).max(1);
+                state.scratch.ensure_topk_idxs(stream, max_k)?;
+                if has_comp {
+                    let kv_rows = (win + n_comp_slots).max(1);
+                    if self.options.kv_nvfp4 {
+                        state
+                            .scratch
+                            .ensure_kv_cat_nvfp4(stream, kv_rows, cfg.head_dim)?;
+                    } else {
+                        state
+                            .scratch
+                            .ensure_kv_cat(stream, kv_rows * cfg.head_dim)?;
+                    }
+                    let comp_len_u32 = state.layers[kv_src_local].compress_len as u32;
+                    if last_ctrl_comp_len != Some(comp_len_u32) {
+                        kernels.launch_set_u32(
+                            stream,
+                            state.scratch.graph_ctrl_comp_len_gpu.device_ptr(stream).0,
+                            comp_len_u32,
+                        )?;
+                        last_ctrl_comp_len = Some(comp_len_u32);
+                    }
+                }
+                if capture.record_rollback_snapshot {
+                    for t in 0..seq_len {
+                        win_undo_slots[li].push((start_pos + t) % win);
+                    }
+                }
+                let dspark_target_idx = if capture.capture_dspark_hidden {
+                    cfg.dspark_target_layer_ids
+                        .iter()
+                        .position(|&id| id == layer_id)
+                } else {
+                    None
+                };
+                if dspark_target_idx.is_some() {
+                    dspark_taps_captured = true;
+                }
+
+                let max_topk = state
+                    .hybrid_host
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("missing HybridHostScratch for hybrid layer"))?
+                    .max_topk();
+                let bgen = state.buffers_generation(swa_rope_gen, comp_rope_gen);
+                state.graph_cache.sync_generations(kgen, bgen, &kernels);
+                let hfkey = HybridFollowerPreMoeGraphKey {
+                    li,
+                    seq_len,
+                    kv_src_local,
+                    record_rollback: capture.record_rollback_snapshot,
+                    dspark_target_idx,
+                    h_ptr: state.scratch.h_gpu.device_ptr(stream).0,
+                    pre_mix_ptr: state.scratch.pre_mix_gpu.device_ptr(stream).0,
+                };
+                if !state
+                    .graph_cache
+                    .hybrid_follower_pre_moe
+                    .contains_key(&hfkey)
+                {
+                    let label = format!("dsv41_hyb_follower_l{li}_m{seq_len}");
+                    let mut n_nodes = 0usize;
+                    let graph = capture_graph(stream, &label, || {
+                        n_nodes += self.enqueue_layer_pre_attn_gpu(
+                            &kernels,
+                            lw,
+                            cos_ptr,
+                            sin_ptr,
+                            seq_len,
+                            dspark_target_idx,
+                            &state.scratch.h_gpu,
+                            &state.scratch.pre_mix_gpu,
+                            &state.scratch,
+                        )?;
+                        n_nodes += self.enqueue_follower_attn_core_gpu(
+                            &kernels,
+                            &lw.attn,
+                            li,
+                            ratio,
+                            kv_src_local,
+                            seq_len,
+                            &state.layers,
+                            &state.win_undo_gpu,
+                            &state.scratch,
+                            capture.record_rollback_snapshot,
+                        )?;
+                        n_nodes += self.enqueue_layer_post_attn_pre_moe_gpu(
+                            &kernels,
+                            lw,
+                            cos_ptr,
+                            sin_ptr,
+                            seq_len,
+                            &state.scratch.h_gpu,
+                            &state.scratch.scratch_h_alt,
+                            &state.scratch.scratch_ffn_pre,
+                            &state.scratch,
+                        )?;
+                        n_nodes += self.enqueue_hybrid_layer_routers_gpu(
+                            &kernels,
+                            li,
+                            seq_len,
+                            &state.scratch,
+                            max_topk,
+                        )?;
+                        Ok(())
+                    })?;
+                    state
+                        .graph_cache
+                        .hybrid_follower_pre_moe
+                        .insert(hfkey, graph);
+                    state
+                        .graph_cache
+                        .hybrid_follower_pre_moe_nodes
+                        .insert(hfkey, n_nodes);
+                    state.graph_cache.record_capture(n_nodes, true);
+                }
+                state.graph_cache.hybrid_follower_pre_moe.launch(&hfkey)?;
+                let n_nodes = state.graph_cache.hybrid_follower_pre_moe_nodes[&hfkey];
+                state.graph_cache.record_launch(n_nodes);
+
+                let hybrid_host = state
+                    .hybrid_host
+                    .as_mut()
+                    .ok_or_else(|| anyhow::anyhow!("missing HybridHostScratch for hybrid layer"))?;
+                self.run_hybrid_moe_step_gpu(
+                    &kernels,
+                    li,
+                    seq_len,
+                    &state.scratch,
+                    hybrid_host,
+                    true,
+                )?;
+                self.launch_hybrid_post_moe_gpu(&kernels, state, seq_len, kgen, bgen, true)?;
+                std::mem::swap(
+                    &mut state.scratch.pre_mix_gpu,
+                    &mut state.scratch.scratch_ffn_pre,
+                );
+                li += 1;
+                continue;
+            }
 
             // 1. Engram injection (NVMe/LRU fetch -> GPU FP8/BF16 GEMM -> gated stream inject).
             if let Some(ref eng) = lw.engram {
@@ -822,8 +987,93 @@ impl Dsv41CudaEngine {
             }
 
             // 4. Post-Attention + FFN/MoE + mHC sub-segment (30–48 kernels/layer, 0 host `pos`/
-            //    `kv_len` args -> captured into ONE per-layer CUDA Graph!).
-            if use_cuda_graph {
+            //    `kv_len` args -> captured into CUDA Graph(s) for both full-VRAM and hybrid layers!).
+            if lw.ffn.hybrid_cache.is_some() {
+                if use_cuda_graph {
+                    let max_topk = state
+                        .hybrid_host
+                        .as_ref()
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("missing HybridHostScratch for hybrid layer")
+                        })?
+                        .max_topk();
+                    let bgen = state.buffers_generation(swa_rope_gen, comp_rope_gen);
+                    state.graph_cache.sync_generations(kgen, bgen, &kernels);
+                    let hkey = HybridPostAttnPreMoeGraphKey {
+                        li,
+                        seq_len,
+                        h_ptr: state.scratch.h_gpu.device_ptr(stream).0,
+                        pre_mix_ptr: state.scratch.pre_mix_gpu.device_ptr(stream).0,
+                    };
+                    if !state
+                        .graph_cache
+                        .hybrid_post_attn_pre_moe
+                        .contains_key(&hkey)
+                    {
+                        let label = format!("dsv41_hyb_pre_moe_l{li}_m{seq_len}");
+                        let mut n_nodes = 0usize;
+                        let graph = capture_graph(stream, &label, || {
+                            n_nodes += self.enqueue_layer_post_attn_pre_moe_gpu(
+                                &kernels,
+                                lw,
+                                cos_ptr,
+                                sin_ptr,
+                                seq_len,
+                                &state.scratch.h_gpu,
+                                &state.scratch.scratch_h_alt,
+                                &state.scratch.scratch_ffn_pre,
+                                &state.scratch,
+                            )?;
+                            n_nodes += self.enqueue_hybrid_layer_routers_gpu(
+                                &kernels,
+                                li,
+                                seq_len,
+                                &state.scratch,
+                                max_topk,
+                            )?;
+                            Ok(())
+                        })?;
+                        state
+                            .graph_cache
+                            .hybrid_post_attn_pre_moe
+                            .insert(hkey, graph);
+                        state
+                            .graph_cache
+                            .hybrid_post_attn_pre_moe_nodes
+                            .insert(hkey, n_nodes);
+                        state.graph_cache.record_capture(n_nodes, false);
+                    }
+                    state.graph_cache.hybrid_post_attn_pre_moe.launch(&hkey)?;
+                    let n_nodes = state.graph_cache.hybrid_post_attn_pre_moe_nodes[&hkey];
+                    state.graph_cache.record_launch(n_nodes);
+
+                    let hybrid_host = state.hybrid_host.as_mut().ok_or_else(|| {
+                        anyhow::anyhow!("missing HybridHostScratch for hybrid layer")
+                    })?;
+                    self.run_hybrid_moe_step_gpu(
+                        &kernels,
+                        li,
+                        seq_len,
+                        &state.scratch,
+                        hybrid_host,
+                        true,
+                    )?;
+                    self.launch_hybrid_post_moe_gpu(&kernels, state, seq_len, kgen, bgen, true)?;
+                } else {
+                    let hybrid_host = state.hybrid_host.as_mut().ok_or_else(|| {
+                        anyhow::anyhow!("missing HybridHostScratch for hybrid layer")
+                    })?;
+                    self.run_layer_post_attn_hybrid_moe_gpu(
+                        &kernels,
+                        li,
+                        cos_ptr,
+                        sin_ptr,
+                        seq_len,
+                        &state.scratch,
+                        hybrid_host,
+                    )?;
+                }
+            } else if use_cuda_graph {
                 let bgen = state.buffers_generation(swa_rope_gen, comp_rope_gen);
                 state.graph_cache.sync_generations(kgen, bgen, &kernels);
                 let qkey = PostAttnGraphKey {
@@ -856,20 +1106,6 @@ impl Dsv41CudaEngine {
                 state.graph_cache.post_attn.launch(&qkey)?;
                 let n_nodes = state.graph_cache.post_attn_nodes[&qkey];
                 state.graph_cache.record_launch(n_nodes);
-            } else if lw.ffn.hybrid_cache.is_some() {
-                let hybrid_host = state
-                    .hybrid_host
-                    .as_mut()
-                    .ok_or_else(|| anyhow::anyhow!("missing HybridHostScratch for hybrid layer"))?;
-                self.run_layer_post_attn_hybrid_moe_gpu(
-                    &kernels,
-                    li,
-                    cos_ptr,
-                    sin_ptr,
-                    seq_len,
-                    &state.scratch,
-                    hybrid_host,
-                )?;
             } else {
                 self.enqueue_layer_post_attn_moe_gpu(
                     &kernels,
@@ -1791,20 +2027,63 @@ impl Dsv41CudaEngine {
         Ok(nodes)
     }
 
-    /// Hybrid GPU+CPU `T16` Post-Attention + overlapped MoE + FFN `mhc_post` sub-segment.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "coordinates post-attention, 3-way overlapped hybrid GPU/DMA/CPU MoE, and FFN mhc_post"
-    )]
-    fn run_layer_post_attn_hybrid_moe_gpu(
+    /// Graph-capturable GPU router (+ optional lookahead router) launch for hybrid layer `li`.
+    fn enqueue_hybrid_layer_routers_gpu(
         &self,
         kernels: &Dsv41CudaKernels,
         li: usize,
-        cos_ptr: u64,
-        sin_ptr: u64,
+        seq_len: usize,
+        scratch: &GpuScratchArena,
+        max_topk: usize,
+    ) -> Result<usize> {
+        let cfg = &self.config;
+        let stream = self.gpu.stream();
+        let lw = &self.layers[li];
+        let next_lw = self.layers.get(li + 1);
+        let cache = lw
+            .ffn
+            .hybrid_cache
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("layer {} missing hybrid_cache", lw.layer_id))?;
+        let (_, topk_exp) = cfg.moe_counts_for_layer(lw.layer_id);
+        let next_topk_exp = next_lw.map_or(topk_exp, |nl| cfg.moe_counts_for_layer(nl.layer_id).1);
+        enqueue_hybrid_routers_gpu(
+            kernels,
+            stream,
+            &lw.ffn,
+            cache,
+            next_lw,
+            self.hybrid_prefetch.as_ref(),
+            self.options.hybrid_prefetch,
+            &scratch.x_in_gpu,
+            &scratch.router_logits_bf16,
+            &scratch.scratch_router_logits,
+            &scratch.topk_ids,
+            &scratch.topk_weights,
+            &scratch.prefetch_topk_ids,
+            &scratch.prefetch_topk_weights,
+            seq_len,
+            cfg.hidden_size,
+            topk_exp,
+            next_topk_exp,
+            max_topk,
+            cfg.scoring_func,
+            cfg.gate_temp,
+            cfg.norm_topk_prob,
+            cfg.routed_scaling_factor,
+        )
+    }
+
+    /// Executes Part B of a hybrid `T16` MoE layer (`run_hybrid_moe_gpu` — host-synced router
+    /// partition + 3-way overlapped GPU CSR / PCIe prefetch / CPU SIMD miss execution).
+    fn run_hybrid_moe_step_gpu(
+        &self,
+        kernels: &Dsv41CudaKernels,
+        li: usize,
         seq_len: usize,
         scratch: &GpuScratchArena,
         hybrid_host: &mut HybridHostScratch,
+        routers_already_launched: bool,
     ) -> Result<()> {
         let cfg = &self.config;
         let stream = self.gpu.stream();
@@ -1815,23 +2094,8 @@ impl Dsv41CudaEngine {
             .hybrid_cache
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("layer {} missing hybrid_cache", lw.layer_id))?;
-        let d = cfg.hidden_size;
-        let hc = cfg.hc_mult;
-        let inter = cfg.moe_intermediate_size;
         let (_, topk_exp) = cfg.moe_counts_for_layer(lw.layer_id);
         let next_topk_exp = next_lw.map_or(topk_exp, |nl| cfg.moe_counts_for_layer(nl.layer_id).1);
-
-        let _ = self.enqueue_layer_post_attn_pre_moe_gpu(
-            kernels,
-            lw,
-            cos_ptr,
-            sin_ptr,
-            seq_len,
-            &scratch.h_gpu,
-            &scratch.scratch_h_alt,
-            &scratch.scratch_ffn_pre,
-            scratch,
-        )?;
 
         run_hybrid_moe_gpu(
             kernels,
@@ -1859,8 +2123,8 @@ impl Dsv41CudaEngine {
             &scratch.scratch_ffn_out,
             hybrid_host,
             seq_len,
-            d,
-            inter,
+            cfg.hidden_size,
+            cfg.moe_intermediate_size,
             topk_exp,
             next_topk_exp,
             cfg.scoring_func,
@@ -1868,7 +2132,104 @@ impl Dsv41CudaEngine {
             cfg.norm_topk_prob,
             cfg.routed_scaling_factor,
             cfg.swiglu_limit,
+            routers_already_launched,
+        )
+    }
+
+    /// Executes Part C of a hybrid `T16` MoE layer (FFN `mhc_post` writing into `h_gpu`), either
+    /// via the shared `HybridPostMoeGraphKey` CUDA Graph or eagerly.
+    fn launch_hybrid_post_moe_gpu(
+        &self,
+        kernels: &std::sync::Arc<Dsv41CudaKernels>,
+        state: &mut Dsv41CudaState,
+        seq_len: usize,
+        kgen: u64,
+        bgen: u64,
+        use_cuda_graph: bool,
+    ) -> Result<()> {
+        let cfg = &self.config;
+        let stream = self.gpu.stream();
+        let d = cfg.hidden_size;
+        let hc = cfg.hc_mult;
+        if use_cuda_graph {
+            state.graph_cache.sync_generations(kgen, bgen, kernels);
+            let h_ptr = state.scratch.h_gpu.device_ptr(stream).0;
+            let h_alt_ptr = state.scratch.scratch_h_alt.device_ptr(stream).0;
+            let pkey = HybridPostMoeGraphKey {
+                seq_len,
+                h_ptr,
+                h_alt_ptr,
+            };
+            if !state.graph_cache.hybrid_post_moe.contains_key(&pkey) {
+                let label = format!("dsv41_hyb_post_moe_m{seq_len}");
+                let graph = capture_graph(stream, &label, || {
+                    kernels.launch_mhc_post(
+                        stream,
+                        state.scratch.scratch_h_alt.device_ptr(stream).0,
+                        state.scratch.scratch_ffn_out.device_ptr(stream).0,
+                        state.scratch.scratch_ffn_post.device_ptr(stream).0,
+                        state.scratch.scratch_ffn_comb.device_ptr(stream).0,
+                        state.scratch.h_gpu.device_ptr(stream).0,
+                        seq_len,
+                        hc,
+                        d,
+                    )
+                })?;
+                state.graph_cache.hybrid_post_moe.insert(pkey, graph);
+                state.graph_cache.hybrid_post_moe_nodes.insert(pkey, 1);
+                state.graph_cache.record_capture(1, false);
+            }
+            state.graph_cache.hybrid_post_moe.launch(&pkey)?;
+            let n_nodes = state.graph_cache.hybrid_post_moe_nodes[&pkey];
+            state.graph_cache.record_launch(n_nodes);
+            Ok(())
+        } else {
+            kernels.launch_mhc_post(
+                stream,
+                state.scratch.scratch_h_alt.device_ptr(stream).0,
+                state.scratch.scratch_ffn_out.device_ptr(stream).0,
+                state.scratch.scratch_ffn_post.device_ptr(stream).0,
+                state.scratch.scratch_ffn_comb.device_ptr(stream).0,
+                state.scratch.h_gpu.device_ptr(stream).0,
+                seq_len,
+                hc,
+                d,
+            )
+        }
+    }
+
+    /// Eager Hybrid GPU+CPU `T16` Post-Attention + overlapped MoE + FFN `mhc_post` sub-segment.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "coordinates eager post-attention, 3-way overlapped hybrid GPU/DMA/CPU MoE, and FFN mhc_post"
+    )]
+    fn run_layer_post_attn_hybrid_moe_gpu(
+        &self,
+        kernels: &Dsv41CudaKernels,
+        li: usize,
+        cos_ptr: u64,
+        sin_ptr: u64,
+        seq_len: usize,
+        scratch: &GpuScratchArena,
+        hybrid_host: &mut HybridHostScratch,
+    ) -> Result<()> {
+        let cfg = &self.config;
+        let stream = self.gpu.stream();
+        let lw = &self.layers[li];
+
+        let _ = self.enqueue_layer_post_attn_pre_moe_gpu(
+            kernels,
+            lw,
+            cos_ptr,
+            sin_ptr,
+            seq_len,
+            &scratch.h_gpu,
+            &scratch.scratch_h_alt,
+            &scratch.scratch_ffn_pre,
+            scratch,
         )?;
+
+        self.run_hybrid_moe_step_gpu(kernels, li, seq_len, scratch, hybrid_host, false)?;
 
         kernels.launch_mhc_post(
             stream,
@@ -1878,8 +2239,8 @@ impl Dsv41CudaEngine {
             scratch.scratch_ffn_comb.device_ptr(stream).0,
             scratch.h_gpu.device_ptr(stream).0,
             seq_len,
-            hc,
-            d,
+            cfg.hc_mult,
+            cfg.hidden_size,
         )?;
         Ok(())
     }

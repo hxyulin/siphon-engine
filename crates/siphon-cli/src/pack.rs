@@ -180,6 +180,19 @@ pub(crate) fn pack_command() -> Command {
                 .help("With --delta-from, restrict delta re-packing to a single routed-expert projection (w1, w2, or w3)"),
         )
         .arg(
+            Arg::new("mtp_t16")
+                .long("mtp-t16")
+                .value_name("K")
+                .value_parser(value_parser!(u32).range(2..=8))
+                .help("Quantize built-in DSpark MTP routed experts (mtp.{m}.ffn.experts.*) to T16 K=2..=8 (g256 + data-free-var gain)"),
+        )
+        .arg(
+            Arg::new("repack_mtp_only")
+                .long("repack-mtp-only")
+                .action(ArgAction::SetTrue)
+                .help("Fast ~15-20s repack of an already-packed DeepSeek-V4.1 checkpoint: hardlink unchanged backbone shards and rewrite ONLY mtp.* shards with --mtp-t16"),
+        )
+        .arg(
             Arg::new("dfly2")
                 .long("dfly2")
                 .action(ArgAction::SetTrue)
@@ -587,6 +600,8 @@ pub(crate) fn run_pack(mut matches: clap::ArgMatches) -> Result<()> {
     let stage_opt = matches.remove_one::<String>("stage");
     let delta_from = matches.remove_one::<PathBuf>("delta_from");
     let only_matrix = matches.remove_one::<String>("only_matrix");
+    let mtp_t16 = matches.remove_one::<u32>("mtp_t16");
+    let repack_mtp_only = matches.get_flag("repack_mtp_only");
     let dfly2_flag = matches.get_flag("dfly2");
     let absvq_experts = matches.get_flag("absvq_experts");
     let ldlq_flag = matches.get_flag("ldlq");
@@ -634,11 +649,16 @@ pub(crate) fn run_pack(mut matches: clap::ArgMatches) -> Result<()> {
     }
 
     let is_dsv41 = delta_from.is_some()
+        || repack_mtp_only
+        || mtp_t16.is_some()
         || is_dsv41_checkpoint_dir(&src)
         || recipe_opt
             .as_deref()
             .is_some_and(|r| DSV41_PACK_RECIPES.contains(&r) && r != "nvfp4");
     if is_dsv41 {
+        if repack_mtp_only && mtp_t16.is_none() {
+            bail!("--repack-mtp-only requires --mtp-t16 <K> (K in 2..=8)");
+        }
         let recipe_str = recipe_opt.as_deref().unwrap_or("spark-2x-3bpw");
         let recipe = Dsv41PackRecipe::parse(recipe_str)?;
         let stage = stage_opt
@@ -654,6 +674,12 @@ pub(crate) fn run_pack(mut matches: clap::ArgMatches) -> Result<()> {
         }
         if let Some(mat) = only_matrix {
             opts = opts.with_only_matrix(mat);
+        }
+        if let Some(k) = mtp_t16 {
+            opts = opts.with_mtp_t16_k(k);
+        }
+        if repack_mtp_only {
+            opts = opts.with_repack_mtp_only(true);
         }
         if ldlq_flag {
             opts = opts.with_ldlq(
@@ -691,7 +717,19 @@ pub(crate) fn run_pack(mut matches: clap::ArgMatches) -> Result<()> {
             }
         }
         let summary = pack_dsv41_checkpoint(&src, &dst, &opts)?;
-        if summary.num_reused_shards > 0 {
+        if repack_mtp_only {
+            eprintln!(
+                "repacked DeepSeek-V4.1 MTP (T16 K={}) -> {} ({} MTP shards written, {} base shards reused, {} engram shards, {} tensors, {:.2} GiB MTP written in {:.1}s)",
+                mtp_t16.unwrap_or(0),
+                dst.display(),
+                summary.num_shards,
+                summary.num_reused_shards,
+                summary.num_engram_shards,
+                summary.num_tensors,
+                summary.total_written_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                summary.elapsed_secs
+            );
+        } else if summary.num_reused_shards > 0 {
             eprintln!(
                 "delta-packed DeepSeek-V4.1 ({}) -> {} ({} delta shards written, {} base shards reused, {} engram shards, {} tensors, {:.2} GiB delta written in {:.1}s)",
                 summary.recipe.as_str(),

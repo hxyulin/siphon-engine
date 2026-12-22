@@ -1255,6 +1255,12 @@ pub struct Dsv41PackOptions {
     /// Optional explicit calibration token IDs used when `ldlq.enabled == true`. When `None`,
     /// deterministic fallback token IDs in `0..vocab_size` are generated.
     pub ldlq_tokens: Option<Vec<u32>>,
+    /// Optional `T16` bit-width (`K in 2..=8`, `g256`) for quantizing built-in DSpark MTP routed
+    /// experts (`mtp.{m}.ffn.experts.{e}.{w1,w2,w3}.*`) into contiguous packed `T16` slabs.
+    pub mtp_t16_k: Option<u32>,
+    /// Fast MTP-only repack mode for an already-packed checkpoint: hardlinks/reuses all unchanged
+    /// backbone shards from `src_dir` and rewrites ONLY `mtp.*` shards using `mtp_t16_k`.
+    pub repack_mtp_only: bool,
 }
 
 impl Dsv41PackOptions {
@@ -1269,6 +1275,8 @@ impl Dsv41PackOptions {
             only_matrix: None,
             ldlq: Dsv41LdlqConfig::disabled(),
             ldlq_tokens: None,
+            mtp_t16_k: None,
+            repack_mtp_only: false,
         }
     }
 
@@ -1283,6 +1291,8 @@ impl Dsv41PackOptions {
             only_matrix: None,
             ldlq: Dsv41LdlqConfig::disabled(),
             ldlq_tokens: None,
+            mtp_t16_k: None,
+            repack_mtp_only: false,
         }
     }
 
@@ -1311,6 +1321,21 @@ impl Dsv41PackOptions {
     #[must_use]
     pub fn with_ldlq_tokens(mut self, tokens: Vec<u32>) -> Self {
         self.ldlq_tokens = Some(tokens);
+        self
+    }
+
+    /// Enables `T16` (`K in 2..=8`, `g256`) quantization of built-in DSpark `mtp.*` routed experts.
+    #[must_use]
+    pub const fn with_mtp_t16_k(mut self, k_bits: u32) -> Self {
+        self.mtp_t16_k = Some(k_bits);
+        self
+    }
+
+    /// Enables fast MTP-only repack mode: reuses/hardlinks all unchanged non-MTP shards from
+    /// `src_dir` and rewrites ONLY the `mtp.*` shards using `mtp_t16_k`.
+    #[must_use]
+    pub const fn with_repack_mtp_only(mut self, enabled: bool) -> Self {
+        self.repack_mtp_only = enabled;
         self
     }
 }
@@ -1347,6 +1372,10 @@ pub struct Dsv41QuantManifest {
     pub stage: Option<(usize, usize)>,
     /// Per-layer MoE quantization specs keyed by decoder layer index.
     pub layers: BTreeMap<usize, Dsv41LayerQuantSpec>,
+    /// Per-MTP-layer MoE quantization specs keyed by MTP index (`0`, `1`, `2`, ...) when
+    /// built-in DSpark routed experts (`mtp.{m}.ffn.experts.*`) are packed as contiguous slabs.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub mtp_layers: BTreeMap<usize, Dsv41LayerQuantSpec>,
     /// Engram shard filenames (or paths) keyed by Engram decoder layer index (`1`, `14`).
     #[serde(default)]
     pub engram_shards: BTreeMap<usize, String>,
@@ -1723,6 +1752,68 @@ fn parse_layer_index(name: &str) -> Option<(usize, &str)> {
     Some((idx, &rest[dot + 1..]))
 }
 
+fn parse_mtp_index(name: &str) -> Option<(usize, &str)> {
+    let rest = name.strip_prefix("mtp.")?;
+    let dot = rest.find('.')?;
+    let idx: usize = rest[..dot].parse().ok()?;
+    Some((idx, &rest[dot + 1..]))
+}
+
+fn t16_format_from_k(k_bits: u32) -> Result<MoeMatrixFormat> {
+    match k_bits {
+        2 => Ok(MoeMatrixFormat::T16K2),
+        3 => Ok(MoeMatrixFormat::T16K3),
+        4 => Ok(MoeMatrixFormat::T16K4),
+        5 => Ok(MoeMatrixFormat::T16K5),
+        6 => Ok(MoeMatrixFormat::T16K6),
+        7 => Ok(MoeMatrixFormat::T16K7),
+        8 => Ok(MoeMatrixFormat::T16K8),
+        other => bail!("invalid --mtp-t16 K={other} (expected 2..=8)"),
+    }
+}
+
+fn resolve_mtp_t16_ldlq_cfg(base: &Dsv41LdlqConfig) -> Dsv41LdlqConfig {
+    let gain = match base.output_gain {
+        OutputGainMode::Off | OutputGainMode::HessianVar => OutputGainMode::DataFreeVar,
+        OutputGainMode::Hessian => OutputGainMode::DataFree,
+        other => other,
+    };
+    Dsv41LdlqConfig::disabled().with_output_gain(gain)
+}
+
+type ExpertKeyMap = BTreeMap<(usize, String, String), String>;
+
+struct PartitionedMtpKeys {
+    non_expert: BTreeMap<usize, Vec<String>>,
+    experts: BTreeMap<usize, ExpertKeyMap>,
+    other: Vec<String>,
+}
+
+fn partition_mtp_keys(mtp_keys: &[String]) -> PartitionedMtpKeys {
+    let mut non_expert: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    let mut experts: BTreeMap<usize, ExpertKeyMap> = BTreeMap::new();
+    let mut other: Vec<String> = Vec::new();
+    for name in mtp_keys {
+        if let Some((m, sub)) = parse_mtp_index(name) {
+            if let Some((e, proj, suf)) = parse_expert_subpath(sub) {
+                experts
+                    .entry(m)
+                    .or_default()
+                    .insert((e, proj.to_owned(), suf.to_owned()), name.clone());
+            } else {
+                non_expert.entry(m).or_default().push(name.clone());
+            }
+        } else {
+            other.push(name.clone());
+        }
+    }
+    PartitionedMtpKeys {
+        non_expert,
+        experts,
+        other,
+    }
+}
+
 /// Parses `ffn.experts.<E>.w{1,2,3}.<suffix>` returning `(expert_idx, proj, suffix)`.
 fn parse_expert_subpath(subpath: &str) -> Option<(usize, &str, &str)> {
     let rest = subpath.strip_prefix("ffn.experts.")?;
@@ -1914,9 +2005,17 @@ pub fn pack_dsv41_checkpoint(
     dst_dir: &Path,
     opts: &Dsv41PackOptions,
 ) -> Result<Dsv41PackSummary> {
+    if opts.repack_mtp_only {
+        ensure!(
+            opts.delta_from.is_none(),
+            "--repack-mtp-only cannot be combined with --delta-from"
+        );
+        return pack_dsv41_repack_mtp_only(src_dir, dst_dir, opts);
+    }
     if let Some(ref base_dir) = opts.delta_from {
         return pack_dsv41_delta(src_dir, base_dir, dst_dir, opts);
     }
+    let mtp_t16_fmt = opts.mtp_t16_k.map(t16_format_from_k).transpose()?;
     let t0 = Instant::now();
     let src_index = StreamingSourceIndex::open(src_dir)?;
 
@@ -2040,7 +2139,9 @@ pub fn pack_dsv41_checkpoint(
     } else {
         None
     };
-    let gpu_packer: Option<GpuAbsVqPacker> = if opts.recipe == Dsv41PackRecipe::Nvfp4 {
+    let gpu_packer: Option<GpuAbsVqPacker> = if opts.recipe == Dsv41PackRecipe::Nvfp4
+        && mtp_t16_fmt.is_none()
+    {
         None
     } else {
         #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -2244,7 +2345,12 @@ pub fn pack_dsv41_checkpoint(
                     None,
                 )?;
                 for (proj, ew) in [("w1", q1), ("w3", q3), ("w2", q2)] {
-                    push_expert_weight_to_writer(l, proj, ew, &mut writer)?;
+                    push_expert_weight_to_writer(
+                        &format!("layers.{l}.ffn"),
+                        proj,
+                        ew,
+                        &mut writer,
+                    )?;
                 }
             } else {
                 for (proj, target_fmt) in [("w1", w1_fmt), ("w3", w3_fmt), ("w2", w2_fmt)] {
@@ -2289,10 +2395,58 @@ pub fn pack_dsv41_checkpoint(
         );
     }
 
-    // 3. Head + final norm + MTP/DSpark (included on last stage / full pack, 100% untouched).
+    // 3. Head + final norm + MTP/DSpark (included on last stage / full pack; optionally quantizes
+    //    `mtp.{m}.ffn.experts.*` to T16 K=2..=8 while preserving all non-expert MTP weights).
+    let mut manifest_mtp_layers = BTreeMap::new();
     if is_last_stage {
         copy_group(&head_keys, &mut writer)?;
-        copy_group(&mtp_keys, &mut writer)?;
+        if let Some(mtp_fmt) = mtp_t16_fmt
+            && !mtp_keys.is_empty()
+        {
+            let PartitionedMtpKeys {
+                non_expert: mtp_non_expert,
+                experts: mtp_experts,
+                other: mtp_other,
+            } = partition_mtp_keys(&mtp_keys);
+            copy_group(&mtp_other, &mut writer)?;
+            let mtp_ldlq_cfg = resolve_mtp_t16_ldlq_cfg(&opts.ldlq);
+            let mtp_indices: BTreeSet<usize> = mtp_non_expert
+                .keys()
+                .chain(mtp_experts.keys())
+                .copied()
+                .collect();
+            for m in mtp_indices {
+                let m_t0 = Instant::now();
+                let packed = pack_mtp_layer_into_writer(
+                    m,
+                    mtp_fmt,
+                    mtp_non_expert.get(&m).map_or(&[], Vec::as_slice),
+                    mtp_experts.get(&m),
+                    &src_index,
+                    &mut writer,
+                    gpu_packer.as_ref(),
+                    &mtp_ldlq_cfg,
+                )?;
+                if packed {
+                    manifest_mtp_layers.insert(
+                        m,
+                        Dsv41LayerQuantSpec {
+                            w1: mtp_fmt,
+                            w3: mtp_fmt,
+                            w2: mtp_fmt,
+                            group_shift: 8,
+                        },
+                    );
+                }
+                writer.flush_shard()?;
+                eprintln!(
+                    "[pack] mtp.{m} -> {mtp_fmt:?} done in {:.1}s",
+                    m_t0.elapsed().as_secs_f64()
+                );
+            }
+        } else {
+            copy_group(&mtp_keys, &mut writer)?;
+        }
     }
 
     // 4. Engram shards (0-byte symlink/reference for every Engram layer within stage_start..stage_end).
@@ -2321,6 +2475,7 @@ pub fn pack_dsv41_checkpoint(
     // 5. Write `dsv41_quant.json` manifest and copy `config.json` / `tokenizer*`.
     let has_t16 = manifest_layers
         .values()
+        .chain(manifest_mtp_layers.values())
         .any(|s| s.w1.is_t16() || s.w3.is_t16() || s.w2.is_t16());
     let output_gain_correction = (opts.ldlq.output_gain != OutputGainMode::Off)
         .then(|| opts.ldlq.output_gain.as_str().to_owned());
@@ -2332,6 +2487,7 @@ pub fn pack_dsv41_checkpoint(
         num_hidden_layers,
         stage: opts.stage,
         layers: manifest_layers,
+        mtp_layers: manifest_mtp_layers,
         engram_shards,
         t16_state_bits: has_t16.then_some(10),
         t16_mul: has_t16.then(|| "0x9597".to_owned()),
@@ -2635,6 +2791,7 @@ fn pack_dsv41_delta(
 
     let has_t16 = manifest_layers
         .values()
+        .chain(base_manifest.mtp_layers.values())
         .any(|s| s.w1.is_t16() || s.w3.is_t16() || s.w2.is_t16());
     let output_gain_correction = if opts.ldlq.output_gain == OutputGainMode::Off {
         base_manifest.output_gain_correction.clone()
@@ -2649,6 +2806,7 @@ fn pack_dsv41_delta(
         num_hidden_layers,
         stage: effective_stage,
         layers: manifest_layers,
+        mtp_layers: base_manifest.mtp_layers.clone(),
         engram_shards: base_manifest.engram_shards.clone(),
         t16_state_bits: has_t16.then_some(10),
         t16_mul: has_t16.then(|| "0x9597".to_owned()),
@@ -2672,6 +2830,341 @@ fn pack_dsv41_delta(
         total_written_bytes: total_delta_written_bytes,
         elapsed_secs: t0.elapsed().as_secs_f64(),
     })
+}
+
+/// Fast MTP-only repack for an already-packed DeepSeek-V4.1 checkpoint: hardlinks/reuses all
+/// unchanged backbone/embed/head/engram shards from `src_dir` and rewrites ONLY `mtp.*` into
+/// dedicated `siphon-mtp-{m:02}.safetensors` shards with `T16` (`K=2..=8`, `g256`,
+/// `data-free-var`) routed experts.
+#[expect(
+    clippy::too_many_lines,
+    reason = "repacks only mtp.* shards from an existing checkpoint, omits obsolete raw MTP shards, hardlinks unchanged shards, and updates index + manifest"
+)]
+fn pack_dsv41_repack_mtp_only(
+    src_dir: &Path,
+    dst_dir: &Path,
+    opts: &Dsv41PackOptions,
+) -> Result<Dsv41PackSummary> {
+    let t0 = Instant::now();
+    let mtp_k = opts
+        .mtp_t16_k
+        .ok_or_else(|| anyhow::anyhow!("--repack-mtp-only requires --mtp-t16 <K> (K in 2..=8)"))?;
+    let mtp_fmt = t16_format_from_k(mtp_k)?;
+
+    let base_manifest = Dsv41QuantManifest::load_optional(src_dir)?;
+    let src_index = StreamingSourceIndex::open(src_dir)?;
+
+    let mut merged_weight_map: BTreeMap<String, String> = {
+        let index_path = src_dir.join("model.safetensors.index.json");
+        if index_path.is_file() {
+            let text = fs::read_to_string(&index_path)
+                .with_context(|| format!("reading {}", index_path.display()))?;
+            let root: Value = serde_json::from_str(&text)
+                .with_context(|| format!("parsing {}", index_path.display()))?;
+            root.get("weight_map")
+                .and_then(Value::as_object)
+                .ok_or_else(|| anyhow::anyhow!("missing weight_map in {}", index_path.display()))?
+                .iter()
+                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_owned())))
+                .collect()
+        } else {
+            src_index
+                .tensors
+                .iter()
+                .map(|(k, loc)| {
+                    let fname = loc
+                        .shard_path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .map_or_else(
+                            || loc.shard_path.to_string_lossy().into_owned(),
+                            ToOwned::to_owned,
+                        );
+                    (k.clone(), fname)
+                })
+                .collect()
+        }
+    };
+
+    let mut mtp_keys: Vec<String> = Vec::new();
+    let mut max_layer: Option<usize> = None;
+    for name in src_index.tensors.keys() {
+        if name.starts_with("mtp.") {
+            mtp_keys.push(name.clone());
+        } else if let Some((l, _)) = parse_layer_index(name) {
+            max_layer = Some(max_layer.map_or(l, |m| m.max(l)));
+        }
+    }
+    let PartitionedMtpKeys {
+        non_expert: mtp_non_expert,
+        experts: mtp_experts,
+        other: mtp_other,
+    } = partition_mtp_keys(&mtp_keys);
+    ensure!(
+        !mtp_experts.is_empty(),
+        "repack_mtp_only: no raw per-expert mtp.{{m}}.ffn.experts.{{e}}.* tensors found in {}",
+        src_dir.display()
+    );
+
+    let num_hidden_layers = match &base_manifest {
+        Some(m) => m.num_hidden_layers,
+        None => read_config_layer_count(src_dir, max_layer)?,
+    };
+
+    fs::create_dir_all(dst_dir)
+        .with_context(|| format!("creating MTP repack output directory {}", dst_dir.display()))?;
+
+    let gpu_packer: Option<GpuAbsVqPacker> = {
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        {
+            match GpuAbsVqPacker::new(0) {
+                Ok(p) => {
+                    eprintln!(
+                        "[pack-mtp] using CUDA GPU canonical T16 quantizer for mtp.* experts"
+                    );
+                    Some(p)
+                }
+                Err(err) => {
+                    eprintln!(
+                        "[pack-mtp] CUDA GPU quantizer unavailable ({err:#}); falling back to CPU"
+                    );
+                    None
+                }
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        {
+            None
+        }
+    };
+
+    // Remove all old `mtp.*` entries so obsolete raw-MTP-only shards are not carried over.
+    merged_weight_map.retain(|k, _| !k.starts_with("mtp."));
+
+    let mtp_ldlq_cfg = resolve_mtp_t16_ldlq_cfg(&opts.ldlq);
+    let mut tmp_writer = StreamingShardWriter::new(dst_dir)?;
+    let mut new_mtp_shards: BTreeSet<String> = BTreeSet::new();
+    let mut manifest_mtp_layers = BTreeMap::new();
+    let mut total_mtp_written_bytes = 0u64;
+
+    let mtp_indices: BTreeSet<usize> = mtp_non_expert
+        .keys()
+        .chain(mtp_experts.keys())
+        .copied()
+        .collect();
+    for m in mtp_indices {
+        let m_t0 = Instant::now();
+        let packed = pack_mtp_layer_into_writer(
+            m,
+            mtp_fmt,
+            mtp_non_expert.get(&m).map_or(&[], Vec::as_slice),
+            mtp_experts.get(&m),
+            &src_index,
+            &mut tmp_writer,
+            gpu_packer.as_ref(),
+            &mtp_ldlq_cfg,
+        )?;
+        let shard_fname = format!("siphon-mtp-{m:02}.safetensors");
+        let shard_path = dst_dir.join(&shard_fname);
+        let (written_names, shard_bytes) =
+            write_pending_to_shard_path(&shard_path, &tmp_writer.pending)?;
+        tmp_writer.pending.clear();
+        tmp_writer.pending_bytes = 0;
+
+        for name in written_names {
+            merged_weight_map.insert(name, shard_fname.clone());
+        }
+        new_mtp_shards.insert(shard_fname);
+        total_mtp_written_bytes += shard_bytes;
+        if packed {
+            manifest_mtp_layers.insert(
+                m,
+                Dsv41LayerQuantSpec {
+                    w1: mtp_fmt,
+                    w3: mtp_fmt,
+                    w2: mtp_fmt,
+                    group_shift: 8,
+                },
+            );
+        }
+        eprintln!(
+            "[pack-mtp] mtp.{m} -> {mtp_fmt:?} ({:.2} GiB in {:.1}s)",
+            shard_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            m_t0.elapsed().as_secs_f64()
+        );
+    }
+
+    if !mtp_other.is_empty() {
+        let mut pool = ShardReaderPool::new();
+        for name in &mtp_other {
+            let loc = &src_index.tensors[name];
+            let data = pool.read_tensor_bytes(loc)?;
+            tmp_writer.push(name.clone(), loc.dtype.clone(), loc.shape.clone(), data);
+        }
+        let shard_fname = "siphon-mtp-misc.safetensors".to_owned();
+        let (written_names, shard_bytes) =
+            write_pending_to_shard_path(&dst_dir.join(&shard_fname), &tmp_writer.pending)?;
+        tmp_writer.pending.clear();
+        tmp_writer.pending_bytes = 0;
+        for name in written_names {
+            merged_weight_map.insert(name, shard_fname.clone());
+        }
+        new_mtp_shards.insert(shard_fname);
+        total_mtp_written_bytes += shard_bytes;
+    }
+
+    // Hardlink (or re-symlink) ONLY the unchanged non-MTP shards still referenced by weight_map.
+    let same_dir = fs::canonicalize(src_dir).ok() == fs::canonicalize(dst_dir).ok();
+    let mut reused_shards: BTreeSet<String> = BTreeSet::new();
+    for fname in merged_weight_map.values() {
+        if new_mtp_shards.contains(fname) {
+            continue;
+        }
+        reused_shards.insert(fname.clone());
+    }
+    if !same_dir {
+        for fname in &reused_shards {
+            let p = Path::new(fname);
+            if p.is_absolute() {
+                continue;
+            }
+            let src_shard = src_dir.join(fname);
+            let dst_shard = dst_dir.join(fname);
+            if src_shard.exists() || src_shard.symlink_metadata().is_ok() {
+                hardlink_or_symlink_shard(&src_shard, &dst_shard)?;
+            }
+        }
+    }
+
+    let mut total_index_size = 0u64;
+    let unique_shards: BTreeSet<&String> = merged_weight_map.values().collect();
+    for fname in unique_shards {
+        let p = Path::new(fname);
+        let full = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            dst_dir.join(fname)
+        };
+        if let Ok(meta) = fs::metadata(&full) {
+            total_index_size += meta.len();
+        }
+    }
+
+    let index = IndexFile {
+        metadata: IndexMetadata {
+            total_size: total_index_size,
+        },
+        weight_map: merged_weight_map,
+    };
+    let num_tensors = index.weight_map.len();
+    fs::write(
+        dst_dir.join("model.safetensors.index.json"),
+        serde_json::to_string_pretty(&index)?,
+    )?;
+
+    let (recipe, moe_group_shift, contiguous_moe_slabs, stage, layers, engram_shards, gain_str) =
+        match base_manifest {
+            Some(bm) => (
+                bm.recipe,
+                bm.moe_group_shift,
+                bm.contiguous_moe_slabs,
+                bm.stage,
+                bm.layers,
+                bm.engram_shards,
+                bm.output_gain_correction
+                    .or_else(|| Some(mtp_ldlq_cfg.output_gain.as_str().to_owned())),
+            ),
+            None => (
+                opts.recipe,
+                8,
+                true,
+                opts.stage,
+                BTreeMap::new(),
+                BTreeMap::new(),
+                Some(mtp_ldlq_cfg.output_gain.as_str().to_owned()),
+            ),
+        };
+    let manifest = Dsv41QuantManifest {
+        format: DSV41_MANIFEST_FORMAT.to_owned(),
+        recipe,
+        moe_group_shift,
+        contiguous_moe_slabs,
+        num_hidden_layers,
+        stage,
+        layers,
+        mtp_layers: manifest_mtp_layers,
+        engram_shards,
+        t16_state_bits: Some(10),
+        t16_mul: Some("0x9597".to_owned()),
+        output_gain_correction: gain_str,
+    };
+    fs::write(
+        dst_dir.join(DSV41_MANIFEST_FILENAME),
+        serde_json::to_string_pretty(&manifest)?,
+    )?;
+    if !same_dir {
+        copy_metadata_assets(src_dir, dst_dir)?;
+    }
+
+    Ok(Dsv41PackSummary {
+        recipe,
+        stage,
+        num_shards: new_mtp_shards.len(),
+        num_reused_shards: reused_shards.len(),
+        num_engram_shards: manifest.engram_shards.len(),
+        num_tensors,
+        total_written_bytes: total_mtp_written_bytes,
+        elapsed_secs: t0.elapsed().as_secs_f64(),
+    })
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "copies non-expert mtp.{m}.* verbatim and quantizes mtp.{m}.ffn.experts.* to T16 slabs into StreamingShardWriter"
+)]
+fn pack_mtp_layer_into_writer(
+    mtp_idx: usize,
+    mtp_fmt: MoeMatrixFormat,
+    non_expert_keys: &[String],
+    experts_map: Option<&ExpertKeyMap>,
+    src_index: &StreamingSourceIndex,
+    writer: &mut StreamingShardWriter,
+    gpu_packer: Option<&GpuAbsVqPacker>,
+    mtp_ldlq_cfg: &Dsv41LdlqConfig,
+) -> Result<bool> {
+    let mut pool = ShardReaderPool::new();
+    for name in non_expert_keys {
+        let loc = &src_index.tensors[name];
+        let data = pool.read_tensor_bytes(loc)?;
+        writer.push(name.clone(), loc.dtype.clone(), loc.shape.clone(), data);
+    }
+    let Some(exp_map) = experts_map else {
+        return Ok(false);
+    };
+    let n_experts = exp_map
+        .keys()
+        .map(|(e, _, _)| *e)
+        .max()
+        .map_or(0, |m| m + 1);
+    ensure!(n_experts > 0, "mtp.{mtp_idx}: no routed experts found");
+    let ffn_prefix = format!("mtp.{mtp_idx}.ffn");
+    for proj in ["w1", "w3", "w2"] {
+        let ew = pack_layer_expert_proj_to_weight(
+            mtp_idx,
+            proj,
+            n_experts,
+            mtp_fmt,
+            8,
+            exp_map,
+            src_index,
+            &mut pool,
+            gpu_packer,
+            None,
+            mtp_ldlq_cfg,
+        )?;
+        push_expert_weight_to_writer(&ffn_prefix, proj, ew, writer)?;
+    }
+    Ok(true)
 }
 
 #[expect(
@@ -2705,7 +3198,7 @@ fn pack_layer_expert_proj(
         ldlq_factors,
         ldlq_cfg,
     )?;
-    push_expert_weight_to_writer(layer_id, proj, ew, writer)
+    push_expert_weight_to_writer(&format!("layers.{layer_id}.ffn"), proj, ew, writer)
 }
 
 #[expect(
@@ -2745,48 +3238,93 @@ fn pack_layer_expert_proj_to_weight(
     let mut nvfp4_s = vec![0u8; n_experts * out_dim * s_cols];
     let mut gs2 = vec![1.0f32; n_experts];
 
-    for e in 0..n_experts {
-        let wk = exp_map
-            .get(&(e, proj.to_owned(), "weight".to_owned()))
-            .ok_or_else(|| {
-                anyhow::anyhow!("layer {layer_id}: missing expert {e} `{proj}.weight`")
-            })?;
-        let sk = exp_map
-            .get(&(e, proj.to_owned(), "weight_scale".to_owned()))
-            .ok_or_else(|| {
-                anyhow::anyhow!("layer {layer_id}: missing expert {e} `{proj}.weight_scale`")
-            })?;
-        let g2k = exp_map
-            .get(&(e, proj.to_owned(), "weight_scale_2".to_owned()))
-            .ok_or_else(|| {
-                anyhow::anyhow!("layer {layer_id}: missing expert {e} `{proj}.weight_scale_2`")
-            })?;
+    let is_nvfp4_src = exp_map.contains_key(&(0, proj.to_owned(), "weight_scale".to_owned()));
+    let q_stride = out_dim * packed_k;
+    let s_stride = out_dim * s_cols;
+    if is_nvfp4_src {
+        for e in 0..n_experts {
+            let wk = exp_map
+                .get(&(e, proj.to_owned(), "weight".to_owned()))
+                .ok_or_else(|| {
+                    anyhow::anyhow!("layer {layer_id}: missing expert {e} `{proj}.weight`")
+                })?;
+            let sk = exp_map
+                .get(&(e, proj.to_owned(), "weight_scale".to_owned()))
+                .ok_or_else(|| {
+                    anyhow::anyhow!("layer {layer_id}: missing expert {e} `{proj}.weight_scale`")
+                })?;
+            let g2k = exp_map
+                .get(&(e, proj.to_owned(), "weight_scale_2".to_owned()))
+                .ok_or_else(|| {
+                    anyhow::anyhow!("layer {layer_id}: missing expert {e} `{proj}.weight_scale_2`")
+                })?;
 
-        let w_loc = &src_index.tensors[wk];
-        let s_loc = &src_index.tensors[sk];
-        let g2_loc = &src_index.tensors[g2k];
-        ensure!(
-            w_loc.shape == [out_dim, packed_k],
-            "layer {layer_id} expert {e} `{proj}.weight` shape {:?} != [{out_dim}, {packed_k}]",
-            w_loc.shape
-        );
-        ensure!(
-            s_loc.shape == [out_dim, s_cols],
-            "layer {layer_id} expert {e} `{proj}.weight_scale` shape {:?} != [{out_dim}, {s_cols}]",
-            s_loc.shape
-        );
-        ensure!(
-            g2_loc.byte_len == 4,
-            "layer {layer_id} expert {e} `{proj}.weight_scale_2` must be 4-byte F32"
-        );
+            let w_loc = &src_index.tensors[wk];
+            let s_loc = &src_index.tensors[sk];
+            let g2_loc = &src_index.tensors[g2k];
+            ensure!(
+                w_loc.shape == [out_dim, packed_k],
+                "layer {layer_id} expert {e} `{proj}.weight` shape {:?} != [{out_dim}, {packed_k}]",
+                w_loc.shape
+            );
+            ensure!(
+                s_loc.shape == [out_dim, s_cols],
+                "layer {layer_id} expert {e} `{proj}.weight_scale` shape {:?} != [{out_dim}, {s_cols}]",
+                s_loc.shape
+            );
+            ensure!(
+                g2_loc.byte_len == 4,
+                "layer {layer_id} expert {e} `{proj}.weight_scale_2` must be 4-byte F32"
+            );
 
-        let q_stride = out_dim * packed_k;
-        let s_stride = out_dim * s_cols;
-        pool.read_tensor_into(w_loc, &mut nvfp4_q[e * q_stride..(e + 1) * q_stride])?;
-        pool.read_tensor_into(s_loc, &mut nvfp4_s[e * s_stride..(e + 1) * s_stride])?;
-        let mut g2_buf = [0u8; 4];
-        pool.read_tensor_into(g2_loc, &mut g2_buf)?;
-        gs2[e] = f32::from_le_bytes(g2_buf);
+            pool.read_tensor_into(w_loc, &mut nvfp4_q[e * q_stride..(e + 1) * q_stride])?;
+            pool.read_tensor_into(s_loc, &mut nvfp4_s[e * s_stride..(e + 1) * s_stride])?;
+            let mut g2_buf = [0u8; 4];
+            pool.read_tensor_into(g2_loc, &mut g2_buf)?;
+            gs2[e] = f32::from_le_bytes(g2_buf);
+        }
+    } else {
+        // Source is per-expert MXFP4 (`weight` + `scale` block-32 UE8M0, e.g. built-in DSpark
+        // `mtp.0..2` experts). Losslessly repack each expert into NVFP4 (`repack_mxfp4_to_nvfp4`,
+        // 132.8 dB SQNR) so BOTH GPU and CPU T16/AbsVQ quantizers run identically.
+        ensure!(
+            in_dim.is_multiple_of(32),
+            "layer {layer_id} `{proj}` MXFP4 in_dim ({in_dim}) must be a multiple of 32"
+        );
+        let mx_s_cols = in_dim / 32;
+        let mut exp_q = vec![0u8; q_stride];
+        let mut exp_s = vec![0u8; out_dim * mx_s_cols];
+        for e in 0..n_experts {
+            let wk = exp_map
+                .get(&(e, proj.to_owned(), "weight".to_owned()))
+                .ok_or_else(|| {
+                    anyhow::anyhow!("layer {layer_id}: missing expert {e} `{proj}.weight`")
+                })?;
+            let sk = exp_map
+                .get(&(e, proj.to_owned(), "scale".to_owned()))
+                .ok_or_else(|| {
+                    anyhow::anyhow!("layer {layer_id}: missing expert {e} `{proj}.scale`")
+                })?;
+            let w_loc = &src_index.tensors[wk];
+            let s_loc = &src_index.tensors[sk];
+            ensure!(
+                w_loc.shape == [out_dim, packed_k],
+                "layer {layer_id} expert {e} `{proj}.weight` shape {:?} != [{out_dim}, {packed_k}]",
+                w_loc.shape
+            );
+            ensure!(
+                s_loc.shape == [out_dim, mx_s_cols],
+                "layer {layer_id} expert {e} `{proj}.scale` shape {:?} != [{out_dim}, {mx_s_cols}]",
+                s_loc.shape
+            );
+            pool.read_tensor_into(w_loc, &mut exp_q)?;
+            pool.read_tensor_into(s_loc, &mut exp_s)?;
+            let (q_e, s_e, g_e) =
+                crate::absvq::repack_mxfp4_to_nvfp4(&exp_q, &exp_s, out_dim, in_dim);
+            nvfp4_q[e * q_stride..(e + 1) * q_stride].copy_from_slice(&q_e);
+            nvfp4_s[e * s_stride..(e + 1) * s_stride].copy_from_slice(&s_e);
+            gs2[e] = g_e;
+        }
     }
 
     let n_rows = n_experts * out_dim;
@@ -3276,7 +3814,7 @@ fn pack_layer_expert_proj_to_weight(
     reason = "serializes all Dsv41ExpertWeight variants into StreamingShardWriter tensors"
 )]
 fn push_expert_weight_to_writer(
-    layer_id: usize,
+    ffn_prefix: &str,
     proj: &str,
     ew: crate::dsv41::Dsv41ExpertWeight,
     writer: &mut StreamingShardWriter,
@@ -3296,19 +3834,19 @@ fn push_expert_weight_to_writer(
                 .flat_map(|v| v.to_le_bytes())
                 .collect();
             writer.push(
-                format!("layers.{layer_id}.ffn.experts.{proj}.weight"),
+                format!("{ffn_prefix}.experts.{proj}.weight"),
                 "U8".to_owned(),
                 vec![num_experts, out_dim, in_dim / 2],
                 weight,
             );
             writer.push(
-                format!("layers.{layer_id}.ffn.experts.{proj}.weight_scale"),
+                format!("{ffn_prefix}.experts.{proj}.weight_scale"),
                 "F8_E4M3".to_owned(),
                 vec![num_experts, out_dim, in_dim / 16],
                 weight_scale,
             );
             writer.push(
-                format!("layers.{layer_id}.ffn.experts.{proj}.weight_scale_2"),
+                format!("{ffn_prefix}.experts.{proj}.weight_scale_2"),
                 "F32".to_owned(),
                 vec![num_experts],
                 gs2_bytes,
@@ -3445,13 +3983,13 @@ fn push_expert_weight_to_writer(
             let row_code_bytes = codes.len() / (num_experts * out_dim).max(1);
             let s_bytes: Vec<u8> = scales.iter().flat_map(|v| v.to_le_bytes()).collect();
             writer.push(
-                format!("layers.{layer_id}.ffn.experts.{proj}.weight"),
+                format!("{ffn_prefix}.experts.{proj}.weight"),
                 "U8".to_owned(),
                 vec![num_experts, out_dim, row_code_bytes],
                 codes,
             );
             writer.push(
-                format!("layers.{layer_id}.ffn.experts.{proj}.scale"),
+                format!("{ffn_prefix}.experts.{proj}.scale"),
                 "F16".to_owned(),
                 vec![num_experts, out_dim, in_dim >> group_shift],
                 s_bytes,
@@ -5418,6 +5956,226 @@ mod tests {
                 assert!((weight_scale_2[1] - 0.75).abs() < 1e-6);
             }
             other => panic!("expected Nvfp4 for delta-upgraded L2.w2, got {other:?}"),
+        }
+    }
+
+    /// Extends `create_synthetic_dsv41_checkpoint` with routed experts on `mtp.0` (in either
+    /// ModelOpt NVFP4 or MXFP4 format) so both full `--mtp-t16` packing and fast
+    /// `--repack-mtp-only` repacking can be verified end-to-end.
+    fn create_synthetic_dsv41_checkpoint_with_mtp_experts(dir: &Path, mtp_use_mxfp4: bool) {
+        create_synthetic_dsv41_checkpoint(dir);
+        let hidden = 256usize;
+        let moe_inter = 256usize;
+        let n_experts = 2usize;
+
+        let index_path = dir.join("model.safetensors.index.json");
+        let mut idx_val: Value =
+            serde_json::from_str(&fs::read_to_string(&index_path).unwrap()).unwrap();
+        let wm = idx_val["weight_map"].as_object_mut().unwrap();
+
+        let mut mtp_ts: Vec<(String, &'static str, Vec<usize>, Vec<u8>)> = vec![
+            (
+                "mtp.0.attn_norm.weight".to_owned(),
+                "BF16",
+                vec![hidden],
+                vec![0x80u8; hidden * 2],
+            ),
+            (
+                "mtp.0.main_proj.weight".to_owned(),
+                "F8_E4M3",
+                vec![hidden, hidden],
+                vec![0x38u8; hidden * hidden],
+            ),
+        ];
+        for e in 0..n_experts {
+            for (proj, rows, cols) in [
+                ("w1", moe_inter, hidden),
+                ("w3", moe_inter, hidden),
+                ("w2", hidden, moe_inter),
+            ] {
+                let q_val = ((e * 11 + 5) & 0x77) as u8;
+                mtp_ts.push((
+                    format!("mtp.0.ffn.experts.{e}.{proj}.weight"),
+                    "U8",
+                    vec![rows, cols / 2],
+                    vec![q_val; rows * (cols / 2)],
+                ));
+                if mtp_use_mxfp4 {
+                    mtp_ts.push((
+                        format!("mtp.0.ffn.experts.{e}.{proj}.scale"),
+                        "F8_E8M0",
+                        vec![rows, cols / 32],
+                        vec![127u8; rows * (cols / 32)],
+                    ));
+                } else {
+                    mtp_ts.push((
+                        format!("mtp.0.ffn.experts.{e}.{proj}.weight_scale"),
+                        "F8_E4M3",
+                        vec![rows, cols / 16],
+                        vec![0x38u8; rows * (cols / 16)],
+                    ));
+                    let gs2 = 0.5f32 + 0.25 * (e as f32);
+                    mtp_ts.push((
+                        format!("mtp.0.ffn.experts.{e}.{proj}.weight_scale_2"),
+                        "F32",
+                        vec![],
+                        gs2.to_le_bytes().to_vec(),
+                    ));
+                }
+            }
+        }
+        let mtp_fname = "model-00008-of-00009.safetensors";
+        let refs: Vec<(&str, &str, Vec<usize>, Vec<u8>)> = mtp_ts
+            .iter()
+            .map(|(n, d, s, b)| (n.as_str(), *d, s.clone(), b.clone()))
+            .collect();
+        write_test_shard(&dir.join(mtp_fname), &refs);
+        for (name, _, _, _) in &mtp_ts {
+            wm.insert(name.clone(), Value::String(mtp_fname.to_owned()));
+        }
+        fs::write(&index_path, serde_json::to_string_pretty(&idx_val).unwrap()).unwrap();
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies full --mtp-t16 pack and fast --repack-mtp-only for both NVFP4 and MXFP4 MTP sources plus MoE family detection"
+    )]
+    fn pack_dsv41_mtp_t16_full_and_repack_only_nvfp4_and_mxfp4() {
+        use crate::dsv41::Dsv41ExpertWeight;
+        use crate::dsv41::weights::SafetensorsShardIndex;
+
+        for mtp_use_mxfp4 in [false, true] {
+            let src_tmp = tempfile::tempdir().unwrap();
+            create_synthetic_dsv41_checkpoint_with_mtp_experts(src_tmp.path(), mtp_use_mxfp4);
+
+            // 1. Full pack with backbone NVFP4 + MTP T16 K=4 (verifies detect_dsv41_moe_families
+            //    detects T16 solely from `mtp_layers` even when backbone has no T16!).
+            let full_tmp = tempfile::tempdir().unwrap();
+            let full_opts = Dsv41PackOptions::full(Dsv41PackRecipe::Nvfp4).with_mtp_t16_k(4);
+            let full_sum = pack_dsv41_checkpoint(src_tmp.path(), full_tmp.path(), &full_opts)
+                .expect("full pack with mtp-t16");
+            assert_eq!(full_sum.num_reused_shards, 0);
+
+            let full_m = Dsv41QuantManifest::load(full_tmp.path()).unwrap();
+            assert_eq!(full_m.t16_state_bits, Some(10));
+            assert_eq!(full_m.t16_mul.as_deref(), Some("0x9597"));
+            assert_eq!(full_m.mtp_layers.len(), 1);
+            assert_eq!(full_m.mtp_layers[&0].w1, MoeMatrixFormat::T16K4);
+            assert_eq!(full_m.mtp_layers[&0].w3, MoeMatrixFormat::T16K4);
+            assert_eq!(full_m.mtp_layers[&0].w2, MoeMatrixFormat::T16K4);
+            assert_eq!(full_m.mtp_layers[&0].group_shift, 8);
+
+            let mut full_reader = SafetensorsShardIndex::open(full_tmp.path()).unwrap();
+            assert!(full_reader.contains("mtp.0.attn_norm.weight"));
+            assert!(full_reader.contains("mtp.0.main_proj.weight"));
+            assert!(full_reader.contains("mtp.0.ffn.experts.w1.weight"));
+            assert!(full_reader.contains("mtp.0.ffn.experts.w1.scale"));
+            assert!(!full_reader.contains("mtp.0.ffn.experts.0.w1.weight"));
+            assert_eq!(
+                full_reader
+                    .tensor_loc("mtp.0.ffn.experts.w1.weight")
+                    .unwrap()
+                    .shape,
+                vec![2, 256, 64]
+            );
+            assert_eq!(
+                full_reader
+                    .tensor_loc("mtp.0.ffn.experts.w1.scale")
+                    .unwrap()
+                    .shape,
+                vec![2, 256, 1]
+            );
+
+            let mut det_cfg = Dsv41Config::synthetic_small();
+            det_cfg.num_hidden_layers = 4;
+            det_cfg.num_nextn_predict_layers = 1;
+            det_cfg.dspark_block_size = 4;
+            let (has_bf16, has_absvq, has_mxfp4, has_nvfp4_pe) =
+                full_reader.detect_dsv41_moe_families(0, 4, &det_cfg, Some(&full_m));
+            assert!(!has_bf16);
+            assert!(
+                has_absvq,
+                "detect_dsv41_moe_families must detect T16 in mtp_layers"
+            );
+            assert!(!has_mxfp4);
+            assert!(has_nvfp4_pe);
+
+            let mtp_w1 = full_reader
+                .load_packed_slab_experts("mtp.0.ffn", "w1", MoeMatrixFormat::T16K4, 8, 256, 256, 2)
+                .unwrap();
+            assert!(matches!(mtp_w1, Dsv41ExpertWeight::T16K4 { .. }));
+
+            // 2. Two-step fast repack: first pack backbone to T16 K=4 WITHOUT --mtp-t16, then
+            //    run fast `--repack-mtp-only --mtp-t16 3` into a new directory.
+            let base_tmp = tempfile::tempdir().unwrap();
+            let _ = pack_dsv41_checkpoint(
+                src_tmp.path(),
+                base_tmp.path(),
+                &Dsv41PackOptions::full(Dsv41PackRecipe::T16206Bpw),
+            )
+            .expect("base pack without mtp-t16");
+            let base_idx: Value = serde_json::from_str(
+                &fs::read_to_string(base_tmp.path().join("model.safetensors.index.json")).unwrap(),
+            )
+            .unwrap();
+            let base_total_size = base_idx["metadata"]["total_size"].as_u64().unwrap();
+            let old_mtp_shard = base_idx["weight_map"]["mtp.0.main_proj.weight"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+
+            let repack_tmp = tempfile::tempdir().unwrap();
+            let repack_opts = Dsv41PackOptions::full(Dsv41PackRecipe::T16206Bpw)
+                .with_mtp_t16_k(3)
+                .with_repack_mtp_only(true);
+            let repack_sum =
+                pack_dsv41_checkpoint(base_tmp.path(), repack_tmp.path(), &repack_opts)
+                    .expect("fast repack-mtp-only");
+            assert_eq!(repack_sum.num_shards, 1);
+            assert!(repack_sum.num_reused_shards >= 6);
+            assert!(
+                repack_tmp
+                    .path()
+                    .join("siphon-mtp-00.safetensors")
+                    .is_file()
+            );
+            assert!(
+                !repack_tmp.path().join(&old_mtp_shard).exists(),
+                "old raw MTP shard `{old_mtp_shard}` must NOT be hardlinked into repack dst"
+            );
+
+            let repack_m = Dsv41QuantManifest::load(repack_tmp.path()).unwrap();
+            assert_eq!(repack_m.layers.len(), 4);
+            assert_eq!(repack_m.mtp_layers.len(), 1);
+            assert_eq!(repack_m.mtp_layers[&0].w1, MoeMatrixFormat::T16K3);
+            assert_eq!(repack_m.mtp_layers[&0].w3, MoeMatrixFormat::T16K3);
+            assert_eq!(repack_m.mtp_layers[&0].w2, MoeMatrixFormat::T16K3);
+            assert_eq!(repack_m.mtp_layers[&0].group_shift, 8);
+
+            let repack_idx: Value = serde_json::from_str(
+                &fs::read_to_string(repack_tmp.path().join("model.safetensors.index.json"))
+                    .unwrap(),
+            )
+            .unwrap();
+            let repack_total_size = repack_idx["metadata"]["total_size"].as_u64().unwrap();
+            assert!(
+                repack_total_size < base_total_size,
+                "repacked T16-K3 MTP checkpoint ({repack_total_size}) must be smaller than raw MTP ({base_total_size})"
+            );
+            let mut repack_reader = SafetensorsShardIndex::open(repack_tmp.path()).unwrap();
+            assert_eq!(
+                repack_reader
+                    .tensor_loc("mtp.0.ffn.experts.w2.weight")
+                    .unwrap()
+                    .shape,
+                vec![2, 256, 48]
+            );
+            assert!(repack_reader.contains("mtp.0.main_proj.weight"));
+            let mtp_w2 = repack_reader
+                .load_packed_slab_experts("mtp.0.ffn", "w2", MoeMatrixFormat::T16K3, 8, 256, 256, 2)
+                .unwrap();
+            assert!(matches!(mtp_w2, Dsv41ExpertWeight::T16K3 { .. }));
         }
     }
 }
