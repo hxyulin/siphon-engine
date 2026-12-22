@@ -26,30 +26,6 @@ inline ushort dsv41_f32_to_bf16(float v) {
     return ushort((u + rounding_bias) >> 16u);
 }
 
-inline float dsv41_fp8_e4m3_to_f32(uchar b) {
-    uint sign = (uint(b) >> 7u) & 1u;
-    uint exp = (uint(b) >> 3u) & 0xfu;
-    uint mant = uint(b) & 7u;
-    float val;
-    if (exp == 0u) {
-        val = ldexp(float(mant), -9);
-    } else if (exp == 15u && mant == 7u) {
-        val = 0.0f;
-    } else {
-        val = ldexp(1.0f + float(mant) * 0.125f, int(exp) - 7);
-    }
-    return sign ? -val : val;
-}
-
-constant float kDsv41E2m1Lut[16] = {
-    0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
-    -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
-};
-
-inline float dsv41_e2m1_to_f32(uint nib) {
-    return kDsv41E2m1Lut[nib & 0xfu];
-}
-
 struct Bf16ToF32ScaleParams {
     uint n;
     float scale;
@@ -222,80 +198,6 @@ kernel void dsv41_apply_block_mask_f32(
     }
 }
 
-struct GatherRowsParams {
-    uint n_idx;
-    uint row_dim;
-    uint dst_row_offset;
-    uint max_src_rows;
-};
-
-kernel void dsv41_gather_rows_i32_bf16(
-    device const ushort* src [[buffer(0)]],
-    device const int* indices [[buffer(1)]],
-    device ushort* dst [[buffer(2)]],
-    constant GatherRowsParams& p [[buffer(3)]],
-    uint2 tgid [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]]
-) {
-    uint j = tgid.y * 256u + tid;
-    uint t = tgid.x;
-    if (j >= p.row_dim || t >= p.n_idx) return;
-    int src_row = indices[t];
-    if (src_row >= 0 && uint(src_row) < p.max_src_rows) {
-        dst[ulong(p.dst_row_offset + t) * ulong(p.row_dim) + ulong(j)] =
-            src[ulong(uint(src_row)) * ulong(p.row_dim) + ulong(j)];
-    }
-}
-
-kernel void dsv41_gather_rows_i32_nvfp4(
-    device const uchar* src_q [[buffer(0)]],
-    device const uchar* src_s [[buffer(1)]],
-    device const int* indices [[buffer(2)]],
-    device uchar* dst_q [[buffer(3)]],
-    device uchar* dst_s [[buffer(4)]],
-    constant GatherRowsParams& p [[buffer(5)]],
-    uint2 tgid [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]]
-) {
-    uint j = tgid.y * 256u + tid;
-    uint t = tgid.x;
-    uint half_d = p.row_dim >> 1u;
-    uint n_blk = p.row_dim >> 4u;
-    if (j >= half_d || t >= p.n_idx) return;
-    int src_row = indices[t];
-    if (src_row >= 0 && uint(src_row) < p.max_src_rows) {
-        ulong s_off = ulong(uint(src_row));
-        ulong d_off = ulong(p.dst_row_offset + t);
-        dst_q[d_off * ulong(half_d) + ulong(j)] = src_q[s_off * ulong(half_d) + ulong(j)];
-        if (j < n_blk) {
-            dst_s[d_off * ulong(n_blk) + ulong(j)] = src_s[s_off * ulong(n_blk) + ulong(j)];
-        }
-    }
-}
-
-kernel void dsv41_gather_dequant_nvfp4_i32_bf16(
-    device const uchar* src_q [[buffer(0)]],
-    device const uchar* src_s [[buffer(1)]],
-    device const int* indices [[buffer(2)]],
-    device ushort* dst_bf16 [[buffer(3)]],
-    constant GatherRowsParams& p [[buffer(4)]],
-    uint2 gid [[thread_position_in_grid]]
-) {
-    uint j = gid.x;
-    uint t = gid.y;
-    if (j >= p.row_dim || t >= p.n_idx) return;
-    int src_row = indices[t];
-    if (src_row < 0 || uint(src_row) >= p.max_src_rows) return;
-    ulong s_off = ulong(uint(src_row));
-    uint half_d = p.row_dim >> 1u;
-    uint n_blk = p.row_dim >> 4u;
-    uchar qb = src_q[s_off * ulong(half_d) + ulong(j >> 1u)];
-    uint nib = (j & 1u) ? ((uint(qb) >> 4u) & 0xfu) : (uint(qb) & 0xfu);
-    float sc = dsv41_fp8_e4m3_to_f32(src_s[s_off * ulong(n_blk) + ulong(j >> 4u)]);
-    dst_bf16[ulong(p.dst_row_offset + t) * ulong(p.row_dim) + ulong(j)] =
-        dsv41_f32_to_bf16(dsv41_e2m1_to_f32(nib) * sc);
-}
-
 struct BuildSwaPlusTopkParams {
     uint seq_len;
     uint start_pos;
@@ -462,27 +364,6 @@ kernel void dsv41_write_swa_ring_bf16(
         src[ulong(t) * ulong(p.head_dim) + ulong(j)];
 }
 
-struct CopySwaRingOrderedParams {
-    uint seq_len;
-    uint win_size;
-    uint head_dim;
-};
-
-kernel void dsv41_copy_swa_ring_ordered_bf16(
-    device const ushort* ring [[buffer(0)]],
-    device ushort* dst [[buffer(1)]],
-    constant CopySwaRingOrderedParams& p [[buffer(2)]],
-    uint2 gid [[thread_position_in_grid]]
-) {
-    uint j = gid.x;
-    uint t = gid.y;
-    uint win_len = min(p.seq_len, p.win_size);
-    if (j >= p.head_dim || t >= win_len) return;
-    uint slot = (p.seq_len <= p.win_size) ? t : (((p.seq_len % p.win_size) + t) % p.win_size);
-    dst[ulong(t) * ulong(p.head_dim) + ulong(j)] =
-        ring[ulong(slot) * ulong(p.head_dim) + ulong(j)];
-}
-
 struct FillDenseKvIdxsParams {
     uint rows;
     uint max_k;
@@ -556,44 +437,6 @@ struct TopSoftmaxProbParams {
     uint vocab;
     uint out_idx;
 };
-
-kernel void dsv41_top1_softmax_prob_f32(
-    device const float* logits [[buffer(0)]],
-    device float* out_prob [[buffer(1)]],
-    constant TopSoftmaxProbParams& p [[buffer(2)]],
-    uint tid [[thread_index_in_threadgroup]]
-) {
-    threadgroup float s_red[256];
-    float mx = -3.402823466e38f;
-    for (uint i = tid; i < p.vocab; i += 256u) {
-        mx = max(mx, logits[i]);
-    }
-    s_red[tid] = mx;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint off = 128u; off > 0u; off >>= 1u) {
-        if (tid < off) {
-            s_red[tid] = max(s_red[tid], s_red[tid + off]);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    float row_max = s_red[0];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float sum_e = 0.0f;
-    for (uint i = tid; i < p.vocab; i += 256u) {
-        sum_e += exp(logits[i] - row_max);
-    }
-    s_red[tid] = sum_e;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint off = 128u; off > 0u; off >>= 1u) {
-        if (tid < off) {
-            s_red[tid] += s_red[tid + off];
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    if (tid == 0u) {
-        out_prob[p.out_idx] = (s_red[0] > 0.0f) ? (1.0f / s_red[0]) : 0.0f;
-    }
-}
 
 kernel void dsv41_top2_softmax_probs_f32(
     device const float* logits [[buffer(0)]],
@@ -922,16 +765,6 @@ struct ApplyBlockMaskParams {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-#[expect(dead_code, reason = "kept for legacy gather_rows_i32_* parity kernels")]
-struct GatherRowsParams {
-    n_idx: u32,
-    row_dim: u32,
-    dst_row_offset: u32,
-    max_src_rows: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
 struct BuildSwaPlusTopkParams {
     seq_len: u32,
     start_pos: u32,
@@ -980,14 +813,6 @@ struct PackGroupedParams {
 struct WriteSwaRingParams {
     start_pos: u32,
     n_rows: u32,
-    win_size: u32,
-    head_dim: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct CopySwaRingOrderedParams {
-    seq_len: u32,
     win_size: u32,
     head_dim: u32,
 }
@@ -1053,12 +878,6 @@ pub(super) struct Dsv41MetalGlueKernels {
     block_max_scores_f32: MetalPipeline,
     mark_selected_blocks_u8: MetalPipeline,
     apply_block_mask_f32: MetalPipeline,
-    #[expect(dead_code, reason = "replaced by fused stage_swa_and_gather_bf16")]
-    gather_rows_i32_bf16: MetalPipeline,
-    #[expect(dead_code, reason = "replaced by fused stage_swa_and_gather_nvfp4")]
-    gather_rows_i32_nvfp4: MetalPipeline,
-    #[expect(dead_code, reason = "compiled for NVFP4 KV dequant gather parity")]
-    gather_dequant_nvfp4_i32_bf16: MetalPipeline,
     build_swa_plus_topk_idxs_i32: MetalPipeline,
     init_pre_mix_f32: MetalPipeline,
     embed_gather_expand_bf16: MetalPipeline,
@@ -1067,13 +886,9 @@ pub(super) struct Dsv41MetalGlueKernels {
     pack_grouped_bf16: MetalPipeline,
     unpack_grouped_bf16: MetalPipeline,
     write_swa_ring_bf16: MetalPipeline,
-    #[expect(dead_code, reason = "compiled for ordered SWA ring copy parity")]
-    copy_swa_ring_ordered_bf16: MetalPipeline,
     fill_dense_kv_idxs: MetalPipeline,
     dspark_confidence_dot: MetalPipeline,
     fill_pos_ids_u32: MetalPipeline,
-    #[expect(dead_code, reason = "compiled for top-1 softmax probability parity")]
-    top1_softmax_prob_f32: MetalPipeline,
     top2_softmax_probs_f32: MetalPipeline,
     mhc_post_add2_bf16: MetalPipeline,
     comp_pool_rmsnorm: MetalPipeline,
@@ -1095,9 +910,6 @@ impl Dsv41MetalGlueKernels {
             block_max_scores_f32: p("dsv41_block_max_scores_f32")?,
             mark_selected_blocks_u8: p("dsv41_mark_selected_blocks_u8")?,
             apply_block_mask_f32: p("dsv41_apply_block_mask_f32")?,
-            gather_rows_i32_bf16: p("dsv41_gather_rows_i32_bf16")?,
-            gather_rows_i32_nvfp4: p("dsv41_gather_rows_i32_nvfp4")?,
-            gather_dequant_nvfp4_i32_bf16: p("dsv41_gather_dequant_nvfp4_i32_bf16")?,
             build_swa_plus_topk_idxs_i32: p("dsv41_build_swa_plus_topk_idxs_i32")?,
             init_pre_mix_f32: p("dsv41_init_pre_mix_f32")?,
             embed_gather_expand_bf16: p("dsv41_embed_gather_expand_bf16")?,
@@ -1106,11 +918,9 @@ impl Dsv41MetalGlueKernels {
             pack_grouped_bf16: p("dsv41_pack_grouped_bf16")?,
             unpack_grouped_bf16: p("dsv41_unpack_grouped_bf16")?,
             write_swa_ring_bf16: p("dsv41_write_swa_ring_bf16")?,
-            copy_swa_ring_ordered_bf16: p("dsv41_copy_swa_ring_ordered_bf16")?,
             fill_dense_kv_idxs: p("dsv41_fill_dense_kv_idxs")?,
             dspark_confidence_dot: p("dsv41_dspark_confidence_dot")?,
             fill_pos_ids_u32: p("dsv41_fill_pos_ids_u32")?,
-            top1_softmax_prob_f32: p("dsv41_top1_softmax_prob_f32")?,
             top2_softmax_probs_f32: p("dsv41_top2_softmax_probs_f32")?,
             mhc_post_add2_bf16: p("dsv41_mhc_post_add2_bf16")?,
             comp_pool_rmsnorm: p("dsv41_comp_pool_rmsnorm")?,
@@ -1317,69 +1127,6 @@ impl Dsv41MetalGlueKernels {
                 comp_len_max: comp_len_max as u32,
                 block_size: block_size as u32,
                 num_blocks: num_blocks as u32,
-            }),
-        );
-    }
-
-    #[expect(dead_code, reason = "replaced by fused stage_swa_and_gather_bf16")]
-    #[expect(clippy::too_many_arguments, reason = "glue kernel ABI")]
-    pub(super) fn gather_rows_i32_bf16(
-        &self,
-        cmd: &mut MetalCmdEncoder,
-        src: (&MetalBuffer, u64),
-        indices: (&MetalBuffer, u64),
-        dst: (&MetalBuffer, u64),
-        n_idx: usize,
-        row_dim: usize,
-        dst_row_offset: usize,
-        max_src_rows: usize,
-    ) {
-        if n_idx == 0 {
-            return;
-        }
-        cmd.dispatch(
-            &self.gather_rows_i32_bf16,
-            (n_idx as u32, (row_dim as u32).div_ceil(256), 1),
-            (256, 1, 1),
-            &[src, indices, dst],
-            Some(&GatherRowsParams {
-                n_idx: n_idx as u32,
-                row_dim: row_dim as u32,
-                dst_row_offset: dst_row_offset as u32,
-                max_src_rows: max_src_rows as u32,
-            }),
-        );
-    }
-
-    #[expect(dead_code, reason = "replaced by fused stage_swa_and_gather_nvfp4")]
-    #[expect(clippy::too_many_arguments, reason = "glue kernel ABI")]
-    pub(super) fn gather_rows_i32_nvfp4(
-        &self,
-        cmd: &mut MetalCmdEncoder,
-        src_q: (&MetalBuffer, u64),
-        src_s: (&MetalBuffer, u64),
-        indices: (&MetalBuffer, u64),
-        dst_q: (&MetalBuffer, u64),
-        dst_s: (&MetalBuffer, u64),
-        n_idx: usize,
-        head_dim: usize,
-        dst_row_offset: usize,
-        max_src_rows: usize,
-    ) {
-        if n_idx == 0 {
-            return;
-        }
-        let half_d = head_dim / 2;
-        cmd.dispatch(
-            &self.gather_rows_i32_nvfp4,
-            (n_idx as u32, (half_d as u32).div_ceil(256), 1),
-            (256, 1, 1),
-            &[src_q, src_s, indices, dst_q, dst_s],
-            Some(&GatherRowsParams {
-                n_idx: n_idx as u32,
-                row_dim: head_dim as u32,
-                dst_row_offset: dst_row_offset as u32,
-                max_src_rows: max_src_rows as u32,
             }),
         );
     }
@@ -1604,33 +1351,6 @@ impl Dsv41MetalGlueKernels {
             Some(&WriteSwaRingParams {
                 start_pos: eff_pos as u32,
                 n_rows: eff_rows as u32,
-                win_size: win_size as u32,
-                head_dim: head_dim as u32,
-            }),
-        );
-    }
-
-    #[expect(dead_code, reason = "kept for ordered SWA ring extraction")]
-    pub(super) fn copy_swa_ring_ordered_bf16(
-        &self,
-        cmd: &mut MetalCmdEncoder,
-        ring: (&MetalBuffer, u64),
-        dst: (&MetalBuffer, u64),
-        seq_len: usize,
-        win_size: usize,
-        head_dim: usize,
-    ) {
-        let win_len = seq_len.min(win_size);
-        if win_len == 0 {
-            return;
-        }
-        cmd.dispatch(
-            &self.copy_swa_ring_ordered_bf16,
-            ((head_dim as u32).div_ceil(256), win_len as u32, 1),
-            (256, 1, 1),
-            &[ring, dst],
-            Some(&CopySwaRingOrderedParams {
-                seq_len: seq_len as u32,
                 win_size: win_size as u32,
                 head_dim: head_dim as u32,
             }),

@@ -5,8 +5,9 @@
 use std::collections::BTreeSet;
 
 use anyhow::{Context as _, Result, bail, ensure};
-use half::f16;
-use siphon_kernels::{CanonicalBundleSpec, emit_canonical_decoder_metal_source};
+use siphon_kernels::{
+    CanonicalBundleSpec, build_t16_metal_lut_bytes, emit_canonical_decoder_metal_source,
+};
 
 use super::fast_ops::Dsv41MetalFastOps;
 use super::fp8_fast::Dsv41MetalFp8Fast;
@@ -346,54 +347,10 @@ struct MoeAbsvqDownCsrParams {
     pre_rotated: u32,
 }
 
-/// Decodes one 10-bit `T16` trellis state (`S=10`, `MUL=0x9597`) into its signed integer code
-/// (`-128..=127`) as `f16` bits for precomputed Metal LUT tables (`"T16Q"` / `"T16P"`).
-#[inline]
-fn t16_state_to_f16_bits(st: u32) -> u16 {
-    let p = st.wrapping_mul(0x9597) & 0xffff;
-    let u8_v = ((p & 0xff) + (p >> 8) + 1) >> 1;
-    let i8_v = (u8_v as u8 ^ 0x80).cast_signed();
-    f16::from_f32(f32::from(i8_v)).to_bits()
-}
-
-/// Builds the precomputed `T16` Metal LUT buffer for `k_bits in 2..=8`:
-/// - `K=2, 3`: 16-byte header `[0x5431_3651, k_bits, 0, 0]` (`"T16Q"`) + `1 << (10 + k_bits + 1)`
-///   entries of `[f16; 4]` (8 bytes each).
-/// - `K=4..=8`: 16-byte header `[0x5431_3650, k_bits, 0, 0]` (`"T16P"`) + `1 << (10 + k_bits/2)`
-///   entries of `[f16; 2]` (4 bytes each).
+/// Builds the precomputed `T16` Metal LUT buffer for `k_bits in 2..=8` using Laminar's canonical
+/// host LUT builder (`"T16Q"` for `K=2, 3`; `"T16P"` for `K=4..=8`).
 fn build_t16_metal_lut(dev: &MetalDevice, k_bits: u32) -> Result<MetalBuffer> {
-    if k_bits <= 3 {
-        let n_entries = 1usize << (10 + k_bits + 1);
-        let mut bytes = Vec::with_capacity(16 + n_entries * 8);
-        for word in [0x5431_3651u32, k_bits, 0, 0] {
-            bytes.extend_from_slice(&word.to_le_bytes());
-        }
-        for i in 0..n_entries as u32 {
-            let st0 = i & 0x3ff;
-            let st1 = (i >> 1) & 0x3ff;
-            let st2 = (i >> k_bits) & 0x3ff;
-            let st3 = (i >> (k_bits + 1)) & 0x3ff;
-            for st in [st0, st1, st2, st3] {
-                bytes.extend_from_slice(&t16_state_to_f16_bits(st).to_le_bytes());
-            }
-        }
-        dev.buffer_from_bytes(&bytes)
-    } else {
-        let half_k = k_bits / 2;
-        let n_entries = 1usize << (10 + half_k);
-        let mut bytes = Vec::with_capacity(16 + n_entries * 4);
-        for word in [0x5431_3650u32, k_bits, 0, 0] {
-            bytes.extend_from_slice(&word.to_le_bytes());
-        }
-        for i in 0..n_entries as u32 {
-            let st0 = i & 0x3ff;
-            let st1 = (i >> half_k) & 0x3ff;
-            for st in [st0, st1] {
-                bytes.extend_from_slice(&t16_state_to_f16_bits(st).to_le_bytes());
-            }
-        }
-        dev.buffer_from_bytes(&bytes)
-    }
+    dev.buffer_from_bytes(&build_t16_metal_lut_bytes(k_bits))
 }
 
 /// Compiled canonical Laminar `laminar_*` Metal pipelines + glue shaders + `T16` LUT buffers.
@@ -537,12 +494,12 @@ impl Dsv41MetalKernels {
         ];
         let glue = Dsv41MetalGlueKernels::compile(dev)?;
         let fused = Dsv41MetalFusedOps::compile(dev)?;
-        let fast = Dsv41MetalFastOps::compile(dev)?;
-        let fp8_fast = Dsv41MetalFp8Fast::compile(dev)?;
-        let nvfp4_fast = Dsv41MetalNvfp4Fast::compile(dev)?;
-        let macro_fused = Dsv41MetalMacroFused::compile(dev)?;
-        let t16_prefill = Dsv41MetalT16Prefill::compile(dev)?;
-        let t16_verify = Dsv41MetalT16Verify::compile(dev)?;
+        let fast = Dsv41MetalFastOps::compile(dev, &lib)?;
+        let fp8_fast = Dsv41MetalFp8Fast::from_library(dev, &lib)?;
+        let nvfp4_fast = Dsv41MetalNvfp4Fast::from_library(dev, &lib)?;
+        let macro_fused = Dsv41MetalMacroFused::from_library(dev, &lib)?;
+        let t16_prefill = Dsv41MetalT16Prefill::from_library(dev, &lib)?;
+        let t16_verify = Dsv41MetalT16Verify::from_library(dev, &lib)?;
 
         Ok(Self {
             is_metal4,

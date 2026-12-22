@@ -32,12 +32,27 @@ pub use emit::{
 };
 pub use jit::{CachedKernelArtifact, ENV_KERNEL_CACHE, JitBuildReport, KernelJitCache};
 pub use laminar_core::dsl::{
-    CANONICAL_CORE_KERNEL_NAMES, CanonicalAttentionKind, CanonicalBundleSpec, CanonicalKvPrecision,
-    CanonicalMoeKind, CanonicalWeightPrecision, KernelAbi, KernelAbiParam, KernelLaunchMeta,
-    LoweredBackend, QTIP_GAUSS_LUT_256_F16_BITS, ScalarParam, TargetArch, canonical_core_programs,
-    emit_canonical_decoder_cuda_source, emit_canonical_decoder_metal_source,
-    emit_canonical_decoder_vulkan_shaders, emit_canonical_rust_param_structs,
-    select_canonical_decoder_programs, verify_lowered_source,
+    CANONICAL_CORE_KERNEL_NAMES, CANONICAL_METAL4_AUX_KERNEL_NAMES, CANONICAL_METAL4_KERNEL_NAMES,
+    CanonicalAttentionKind, CanonicalBundleSpec, CanonicalKvPrecision, CanonicalMoeKind,
+    CanonicalWeightPrecision, KernelAbi, KernelAbiParam, KernelLaunchMeta,
+    LaminarBf16GemmScaleFastParams, LaminarBf16GemmScaleM4Params, LaminarFp8GateUp2rH4Params,
+    LaminarFp8GateUpM4Params, LaminarFp8Gemm4rH4Params, LaminarFp8Gemm4rH4RopeParams,
+    LaminarFp8GemmM4Params, LaminarFp8GemmM4RopeParams, LaminarFwht256Params,
+    LaminarGroupedFp8M4Params, LaminarGroupedFp84rH4Params, LaminarGroupedNvfp4M4Params,
+    LaminarGroupedNvfp44rParams, LaminarInt8RowwiseAddBaseParams, LaminarInt8RowwiseM4Params,
+    LaminarMhcPostPreRmsParams, LaminarMhcProjM4Params, LaminarNvfp4GateUp2rParams,
+    LaminarNvfp4GateUpM4Params, LaminarNvfp4Gemm4rParams, LaminarNvfp4Gemm4rRopeParams,
+    LaminarNvfp4GemmM4Params, LaminarNvfp4GemmM4RopeParams, LaminarSparseKvAttnNvfp4M4Params,
+    LaminarT16GatherSortedParams, LaminarT16PrefillGuParams, LaminarT16PrefillW2Params,
+    LaminarT16SlotCombineParams, LaminarT16VerifyGuParams, LaminarT16VerifyW2Params,
+    LaminarWkvNormRopeSwaNvfp4Params, LoweredBackend, Metal4FastPathFlags,
+    QTIP_GAUSS_LUT_256_F16_BITS, ScalarParam, T16_INV_RMS_F32, T16_INV_RMS_F64,
+    T16_METAL_PAIR_LUT_MAGIC, T16_METAL_QUAD_LUT_MAGIC, T16_MUL, T16_STATE_BITS, TargetArch,
+    build_t16_metal_lut_bytes, build_t16_metal_pair_lut_8k_raw_bytes,
+    build_t16_metal_pair_lut_bytes, canonical_core_programs, emit_canonical_decoder_cuda_source,
+    emit_canonical_decoder_metal_source, emit_canonical_decoder_vulkan_shaders,
+    emit_canonical_rust_param_structs, select_canonical_decoder_programs, t16_decode_i8,
+    verify_lowered_source,
 };
 pub use nvrtc::{CudaJitCompiler, ENV_JIT_COMPILER, ENV_NVRTC_PATH, nvrtc_version};
 pub use profile::{

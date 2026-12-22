@@ -16,19 +16,14 @@
 use std::sync::OnceLock;
 
 use half::f16;
+pub use siphon_kernels::{
+    T16_INV_RMS_F32, T16_INV_RMS_F64, T16_MUL, T16_STATE_BITS, t16_decode_i8,
+};
 
 use crate::absvq::{dequant_nvfp4_row, fwht_256_inplace};
 
-/// Canonical `T16` trellis state width in bits (`2^10 = 1,024` states).
-pub const T16_STATE_BITS: u32 = 10;
 /// Number of `T16` trellis states (`1,024`).
 pub const T16_N_STATES: usize = 1 << T16_STATE_BITS;
-/// Canonical `T16` 16-bit odd multiplier (`0x9597`).
-pub const T16_MUL: u32 = 0x9597;
-/// Exact inverse RMS of `t16_decode_i8(s)` across all `1,024` states.
-pub const T16_INV_RMS_F64: f64 = 0.019_227_505_778_162_33;
-/// Single-precision inverse RMS matching CUDA `kT16InvRms` (`0.0192275058f`).
-pub const T16_INV_RMS_F32: f32 = 0.019_227_506;
 
 /// Returns packed payload byte count per 256-weight chunk (`32`, `48`, `64`, `80`, `96`, `112`, or `128` bytes).
 #[must_use]
@@ -43,16 +38,6 @@ pub const fn t16_chunk_bytes(k_bits: u32) -> usize {
         8 => 128,
         _ => panic!("T16 only supports k_bits in 2..=8"),
     }
-}
-
-/// Exact hardware-native signed `int8` decode for a 10-bit `T16` trellis state (`0..1024`).
-/// Matches CUDA `__vavgu4 ^ 0x80808080u`, x86 `vpavgb`, ARM `vrhaddq_u8`, and Metal `char(u8 ^ 0x80u)`.
-#[must_use]
-#[inline]
-pub const fn t16_decode_i8(state: u32) -> i8 {
-    let p = (state & ((1u32 << T16_STATE_BITS) - 1)).wrapping_mul(T16_MUL) & 0xFFFF;
-    let u8v = ((p & 0xFF) + (p >> 8) + 1) >> 1;
-    (u8v as u8 ^ 0x80).cast_signed()
 }
 
 /// Cached unit-RMS `f32` decode table for all `1,024` `T16` states (exact match to CUDA `t16_unit_f32`).
