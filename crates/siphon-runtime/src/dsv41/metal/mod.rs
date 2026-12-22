@@ -25,6 +25,7 @@ mod fused_ops;
 mod glue;
 mod kernels;
 mod macro_fused;
+mod nvfp4_fast;
 mod profile;
 mod spec_session;
 mod state;

@@ -2119,3 +2119,109 @@ fn dsv41_metal_macro_fused_hc4_fp8_wqb_hd512_matches_cpu() {
     eprintln!("[macro-fused hc4 fp8 wqb] m=1 decode: cos={cos1:.6} max_diff={diff1:.5}");
     assert!(cos1 > 0.995, "m=1 decode cos too low: {cos1}");
 }
+
+#[test]
+fn dsv41_metal_nvfp4_fast_dense_and_lm_head_matches_cpu() {
+    use crate::dsv41_eval::quantize_linear_to_nvfp4;
+
+    let mut cfg = Dsv41Config::synthetic_small();
+    cfg.vocab_size = 32;
+    cfg.image_token_id = 31;
+    cfg.dspark_noise_token_id = 30;
+    cfg.engram_compressed_vocab_size = 32;
+    cfg.hc_mult = 4;
+    cfg.hidden_size = 512;
+    cfg.moe_intermediate_size = 256;
+    cfg.num_hidden_layers = 4;
+    cfg.num_nextn_predict_layers = 0;
+    cfg.num_attention_heads = 8;
+    cfg.head_dim = 512;
+    cfg.qk_rope_head_dim = 64;
+    cfg.index_head_dim = 128;
+    cfg.q_lora_rank = 256;
+    cfg.o_groups = 2;
+    cfg.o_lora_rank = 128;
+    cfg.sliding_window = 16;
+    cfg.compress_ratios = vec![0, 1, 2, 2];
+    cfg.kv_source_layer_ids = vec![1, 2];
+    cfg.index_source_layer_ids = vec![1, 2, 3];
+    cfg.candidate_source_layer_id = Some(2);
+    cfg.engram_layer_ids = vec![1];
+    cfg.dspark_block_size = 0;
+    cfg.dspark_target_layer_ids = Vec::new();
+
+    let mut raw = Dsv41ModelWeights::new_synthetic(&cfg, 0x5555_4444);
+    for lw in &mut raw.layers {
+        lw.attn.wq_b = quantize_linear_to_nvfp4(&lw.attn.wq_b).expect("nvfp4 wq_b");
+        lw.attn.wo_a = quantize_linear_to_nvfp4(&lw.attn.wo_a).expect("nvfp4 wo_a");
+        lw.attn.wo_b = quantize_linear_to_nvfp4(&lw.attn.wo_b).expect("nvfp4 wo_b");
+        lw.ffn.shared_w1 = quantize_linear_to_nvfp4(&lw.ffn.shared_w1).expect("nvfp4 sh_w1");
+        lw.ffn.shared_w2 = quantize_linear_to_nvfp4(&lw.ffn.shared_w2).expect("nvfp4 sh_w2");
+        lw.ffn.shared_w3 = quantize_linear_to_nvfp4(&lw.ffn.shared_w3).expect("nvfp4 sh_w3");
+    }
+    if let Some(ref mut h) = raw.head {
+        *h = quantize_linear_to_nvfp4(h).expect("nvfp4 head");
+    }
+
+    let weights = Arc::new(raw);
+    let cpu_eng = Dsv41CpuEngine::new(Arc::clone(&weights)).expect("cpu engine");
+    let mut cpu_st = cpu_eng.new_state().expect("cpu state");
+    let metal_eng = Dsv41MetalEngine::from_weights(
+        Arc::clone(&weights),
+        Dsv41MetalOptions {
+            kv_nvfp4: true,
+            int8_lm_head: false,
+            host_embed: true,
+            nocopy_mmap: true,
+            load_dspark: false,
+        },
+    )
+    .expect("metal engine");
+    let mut metal_st = metal_eng.new_state().expect("metal state");
+
+    let cap_all = Dsv41CaptureOpts {
+        full_logits: true,
+        ..Dsv41CaptureOpts::default()
+    };
+
+    // 1. m=28 prefill (exercises ALL Metal 4 NVFP4 prefill kernels: gemm_m4, gemm_m4_rope, grouped_m4, gate_up_m4, gemm_m4_f32!).
+    let prompt: Vec<u32> = (0u32..28u32).map(|i| (i * 7 + 1) % 30).collect();
+    let c_pf = cpu_eng
+        .forward_tokens(&mut cpu_st, &prompt, 0, &cap_all)
+        .expect("cpu prefill");
+    let m_pf = metal_eng
+        .forward_tokens_metal(&mut metal_st, &prompt, 0, &cap_all)
+        .expect("metal prefill");
+    let cos_pf = cosine_sim(c_pf.logits.as_ref().unwrap(), m_pf.logits.as_ref().unwrap());
+    let diff_pf = max_abs_diff(c_pf.logits.as_ref().unwrap(), m_pf.logits.as_ref().unwrap());
+    eprintln!("[nvfp4_fast] m=28 prefill: cos={cos_pf:.6} max_diff={diff_pf:.5}");
+    assert!(
+        cos_pf > 0.995,
+        "nvfp4_fast m=28 prefill cos too low: {cos_pf}"
+    );
+
+    // 2. m=6 verify (exercises ALL 4r_h4/2r_h4 verify NVFP4 kernels + direct-F32 NVFP4 lm_head!).
+    let draft6 = [2u32, 8, 13, 19, 25, 3];
+    let c6 = cpu_eng
+        .forward_tokens(&mut cpu_st, &draft6, 28, &cap_all)
+        .expect("cpu T=6");
+    let m6 = metal_eng
+        .forward_tokens_metal(&mut metal_st, &draft6, 28, &cap_all)
+        .expect("metal T=6");
+    let cos6 = cosine_sim(c6.logits.as_ref().unwrap(), m6.logits.as_ref().unwrap());
+    let diff6 = max_abs_diff(c6.logits.as_ref().unwrap(), m6.logits.as_ref().unwrap());
+    eprintln!("[nvfp4_fast] m=6 verify: cos={cos6:.6} max_diff={diff6:.5}");
+    assert!(cos6 > 0.995, "nvfp4_fast m=6 verify cos too low: {cos6}");
+
+    // 3. m=1 decode (exercises ALL t1 decode NVFP4 kernels + direct-F32 NVFP4 lm_head!).
+    let c1 = cpu_eng
+        .forward_tokens(&mut cpu_st, &[11], 34, &cap_all)
+        .expect("cpu T=1");
+    let m1 = metal_eng
+        .forward_tokens_metal(&mut metal_st, &[11], 34, &cap_all)
+        .expect("metal T=1");
+    let cos1 = cosine_sim(c1.logits.as_ref().unwrap(), m1.logits.as_ref().unwrap());
+    let diff1 = max_abs_diff(c1.logits.as_ref().unwrap(), m1.logits.as_ref().unwrap());
+    eprintln!("[nvfp4_fast] m=1 decode: cos={cos1:.6} max_diff={diff1:.5}");
+    assert!(cos1 > 0.995, "nvfp4_fast m=1 decode cos too low: {cos1}");
+}

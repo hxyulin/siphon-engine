@@ -784,7 +784,8 @@ impl MetalHeadWeight {
         prefix: &str,
         int8_lm_head: bool,
     ) -> Result<Self> {
-        if !int8_lm_head {
+        let is_native_nvfp4 = reader.contains(&format!("{prefix}.weight_scale"));
+        if !int8_lm_head || is_native_nvfp4 {
             return Ok(Self::Linear(MetalLinearWeight::from_reader(
                 dev, pool, reader, prefix,
             )?));

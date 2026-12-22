@@ -743,6 +743,12 @@ pub enum Dsv41PackRecipe {
     /// `w2 = T16K3`, early layers `0..3` and `39` stay `(K3, K3)`).
     #[serde(rename = "t16-102g-mac")]
     T16Knapsack102GMac,
+    /// Mac-128G v2 zero-paging `T16` + `NVFP4`-dense schedule (`32/40` layers at full `K3/K3/K3`,
+    /// only `8` late layers `L28..34, L37` at `K2/K2/K3`; `top6` dense in ModelOpt `NVFP4` on
+    /// `L2..38` while keeping `L0, L1, L39` dense in FP8; native `NVFP4` `lm_head` + `DSpark`
+    /// dense = `~101.9 GiB` wired GPU RAM, `~5.6 GiB` under macOS default `107.52 GiB` limit).
+    #[serde(rename = "t16-102g-mac-v2")]
+    T16Knapsack102GMacV2,
     /// Single-96GB-GPU (`RTX PRO 6000 Blackwell`) pure-VRAM `T16` knapsack schedule (`81.8 GiB`
     /// routed + `6.82 GiB` FP8 dense + `3.11 GiB` `T16-K3` `DSpark` = `91.9 GiB` VRAM total,
     /// leaving `~4.1 GiB` free VRAM for NVFP4 KV cache and CUDA graphs with zero CPU misses).
@@ -1046,6 +1052,7 @@ impl Dsv41PackRecipe {
             "t16-4.06bpw" | "t16-k8" | "t16_k8" | "t16k8" => Ok(Self::T16406Bpw),
             "t16-225gib-asym" => Ok(Self::T16225GibAsym),
             "t16-102g-mac" | "t16-102g" => Ok(Self::T16Knapsack102GMac),
+            "t16-102g-mac-v2" | "t16-102g-v2" => Ok(Self::T16Knapsack102GMacV2),
             "t16-92g-pro" | "t16-92g" => Ok(Self::T16Knapsack92GPro),
             "t16-124g-knapsack" | "t16-124g" => Ok(Self::T16Knapsack124G),
             "t16-137g-knapsack" | "t16-137g" => Ok(Self::T16Knapsack137G),
@@ -1095,6 +1102,7 @@ impl Dsv41PackRecipe {
             Self::T16406Bpw => "t16-4.06bpw",
             Self::T16225GibAsym => "t16-225gib-asym",
             Self::T16Knapsack102GMac => "t16-102g-mac",
+            Self::T16Knapsack102GMacV2 => "t16-102g-mac-v2",
             Self::T16Knapsack92GPro => "t16-92g-pro",
             Self::T16Knapsack124G => "t16-124g-knapsack",
             Self::T16Knapsack137G => "t16-137g-knapsack",
@@ -1113,6 +1121,7 @@ impl Dsv41PackRecipe {
                 | Self::Spark1x2Bpw
                 | Self::Spark1xExtreme
                 | Self::Qtip120GibAsym
+                | Self::T16Knapsack102GMacV2
         )
     }
 
@@ -1147,6 +1156,7 @@ impl Dsv41PackRecipe {
             | Self::T16406Bpw
             | Self::T16225GibAsym
             | Self::T16Knapsack102GMac
+            | Self::T16Knapsack102GMacV2
             | Self::T16Knapsack92GPro
             | Self::T16Knapsack124G
             | Self::T16Knapsack137G
@@ -1316,6 +1326,15 @@ impl Dsv41PackRecipe {
                 let idx = if layer_id < 40 { layer_id } else { 39 };
                 let (w13, w2) = T16_KNAPSACK_102G_MAC_SCHEDULE[idx];
                 (w13, w13, w2)
+            }
+            Self::T16Knapsack102GMacV2 => {
+                let is_k2 = matches!(layer_id, 28..=34 | 37);
+                let w13 = if is_k2 {
+                    MoeMatrixFormat::T16K2
+                } else {
+                    MoeMatrixFormat::T16K3
+                };
+                (w13, w13, MoeMatrixFormat::T16K3)
             }
             Self::T16Knapsack92GPro => {
                 let idx = if layer_id < 40 { layer_id } else { 39 };

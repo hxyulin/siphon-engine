@@ -51,7 +51,7 @@ fn nearest_e2m1_code(v: f32) -> u8 {
     sign | mag
 }
 
-pub(super) fn dequant_linear_to_f32(lin: &Dsv41LinearWeight) -> Vec<f32> {
+pub(crate) fn dequant_linear_to_f32(lin: &Dsv41LinearWeight) -> Vec<f32> {
     let out_dim = lin.out_dim();
     let in_dim = lin.in_dim();
     match lin {
@@ -88,6 +88,36 @@ pub(super) fn dequant_linear_to_f32(lin: &Dsv41LinearWeight) -> Vec<f32> {
             out
         }
     }
+}
+
+/// Quantizes any [`Dsv41LinearWeight`] with `in_dim % 16 == 0` into a packed ModelOpt
+/// [`Dsv41LinearWeight::Nvfp4`] (`weight: [out_dim, in_dim/2]` U8 nibbles,
+/// `scale: [out_dim, in_dim/16]` FP8-E4M3, scalar `gs2: f32`), optionally folding analytical
+/// variance-preserving output-gain correction (`g = sqrt(||W||_F^2 / <Q, W>)`) into `gs2`
+/// (`0.00 bpw` overhead).
+pub fn quantize_linear_to_nvfp4_with_gain(
+    lin: &Dsv41LinearWeight,
+    variance_preserve: bool,
+) -> Result<Dsv41LinearWeight> {
+    let mut packed = quantize_linear_to_nvfp4(lin)?;
+    if variance_preserve {
+        let w = dequant_linear_to_f32(lin);
+        let q = dequant_linear_to_f32(&packed);
+        let (mut energy_w, mut dot_qw) = (0.0_f64, 0.0_f64);
+        for (&wv, &qv) in w.iter().zip(&q) {
+            let wf = f64::from(wv);
+            energy_w += wf * wf;
+            dot_qw += f64::from(qv) * wf;
+        }
+        if dot_qw > 1e-12
+            && energy_w > 1e-12
+            && let Dsv41LinearWeight::Nvfp4 { ref mut gs2, .. } = packed
+        {
+            let g = (energy_w / dot_qw).sqrt().clamp(0.90, 1.15) as f32;
+            *gs2 *= g;
+        }
+    }
+    Ok(packed)
 }
 
 /// Quantizes any [`Dsv41LinearWeight`] with `in_dim % 16 == 0` into a packed ModelOpt
@@ -184,6 +214,67 @@ pub fn quantize_linear_to_nvfp4(lin: &Dsv41LinearWeight) -> Result<Dsv41LinearWe
         out_dim,
         in_dim,
     })
+}
+
+/// Simulates exact ModelOpt **NVFP4 (`E2M1` + block-16 `FP8-E4M3` + per-tensor `f32` `gs2`)**
+/// in **`H_256` Hadamard-rotated space** (`fwht256(W)` -> NVFP4 -> `fwht256`), returning the exact
+/// unrotated dequantized [`Dsv41LinearWeight::Fp32`].
+#[must_use]
+pub fn simulate_linear_rht_nvfp4(lin: &Dsv41LinearWeight) -> Dsv41LinearWeight {
+    let out_dim = lin.out_dim();
+    let in_dim = lin.in_dim();
+    if out_dim == 0 || in_dim == 0 || !in_dim.is_multiple_of(256) {
+        return simulate_linear_nvfp4(lin);
+    }
+    let mut vals = dequant_linear_to_f32(lin);
+    let n_threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(out_dim);
+    let chunk_rows = out_dim.div_ceil(n_threads);
+    // 1. Forward H_256 FWHT on every row
+    std::thread::scope(|scope| {
+        let mut rem = vals.as_mut_slice();
+        while !rem.is_empty() {
+            let take = chunk_rows.min(rem.len() / in_dim);
+            let (chunk, next) = rem.split_at_mut(take * in_dim);
+            rem = next;
+            scope.spawn(move || {
+                for r in 0..take {
+                    let row = &mut chunk[r * in_dim..(r + 1) * in_dim];
+                    for blk in row.as_chunks_mut::<256>().0 {
+                        crate::absvq::fwht_256_inplace(blk);
+                    }
+                }
+            });
+        }
+    });
+    // 2. Exact NVFP4 quant/dequant in rotated space
+    let rot_lin = Dsv41LinearWeight::Fp32 {
+        data: vals,
+        out_dim,
+        in_dim,
+    };
+    let mut sim = simulate_linear_nvfp4(&rot_lin);
+    // 3. Inverse H_256 FWHT (orthogonal symmetric: H_256^-1 = H_256)
+    if let Dsv41LinearWeight::Fp32 { ref mut data, .. } = sim {
+        std::thread::scope(|scope| {
+            let mut rem = data.as_mut_slice();
+            while !rem.is_empty() {
+                let take = chunk_rows.min(rem.len() / in_dim);
+                let (chunk, next) = rem.split_at_mut(take * in_dim);
+                rem = next;
+                scope.spawn(move || {
+                    for r in 0..take {
+                        let row = &mut chunk[r * in_dim..(r + 1) * in_dim];
+                        for blk in row.as_chunks_mut::<256>().0 {
+                            crate::absvq::fwht_256_inplace(blk);
+                        }
+                    }
+                });
+            }
+        });
+    }
+    sim
 }
 
 /// Simulates exact ModelOpt **NVFP4 (`E2M1` + block-16 `FP8-E4M3` + per-tensor `f32` `gs2`)**
@@ -393,6 +484,32 @@ pub fn simulate_linear_t16k8(lin: &Dsv41LinearWeight) -> Dsv41LinearWeight {
         out_dim,
         in_dim,
     }
+}
+
+/// Simulates exact `T16K8` (`4.0625 bpw`) with optional analytical variance-preserving output-gain
+/// correction (`g = sqrt(||W||_F^2 / <Q, W>)`).
+#[must_use]
+pub fn simulate_linear_t16k8_with_gain(
+    lin: &Dsv41LinearWeight,
+    variance_preserve: bool,
+) -> Dsv41LinearWeight {
+    let mut sim = simulate_linear_t16k8(lin);
+    if variance_preserve && let Dsv41LinearWeight::Fp32 { ref mut data, .. } = sim {
+        let w = dequant_linear_to_f32(lin);
+        let (mut energy_w, mut dot_qw) = (0.0_f64, 0.0_f64);
+        for (&wv, &qv) in w.iter().zip(data.iter()) {
+            let wf = f64::from(wv);
+            energy_w += wf * wf;
+            dot_qw += f64::from(qv) * wf;
+        }
+        if dot_qw > 1e-12 && energy_w > 1e-12 {
+            let g = (energy_w / dot_qw).sqrt().clamp(0.90, 1.15) as f32;
+            for v in data.iter_mut() {
+                *v *= g;
+            }
+        }
+    }
+    sim
 }
 
 /// Simulates exact symmetric per-row **INT8** quantization on a [`Dsv41LinearWeight`]

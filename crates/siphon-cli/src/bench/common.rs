@@ -1826,8 +1826,15 @@ pub(super) fn run_dsv41_bench(
     #[cfg(target_os = "macos")]
     if backend == siphon::BackendKind::Metal {
         use siphon_runtime::dsv41::{
-            Dsv41MetalBatchSession, Dsv41MetalEngine, Dsv41MetalSpecSession,
+            Dsv41CaptureOpts, Dsv41MetalBatchSession, Dsv41MetalEngine, Dsv41MetalSpecSession,
         };
+        let is_eval_ppl = args.eval_ppl
+            || args.save_ref_logprobs.is_some()
+            || args.compare_ref_logprobs.is_some();
+        let mut metal_opts = metal_opts;
+        if is_eval_ppl {
+            metal_opts.load_dspark = false;
+        }
         let engine = Arc::new(Dsv41MetalEngine::load_dir_streaming_with_options(
             &args.model_dir,
             0,
@@ -1835,6 +1842,144 @@ pub(super) fn run_dsv41_bench(
             engram_cache_bytes,
             metal_opts,
         )?);
+        if is_eval_ppl {
+            anyhow::ensure!(
+                prompt_ids.len() >= 2,
+                "--eval-ppl requires at least 2 prompt tokens"
+            );
+            eprintln!("{}", engine.mem_stats(None, None).format_summary());
+            let mut state = engine.new_state()?;
+            let mut writer = match args.save_ref_logprobs.as_deref() {
+                Some(p) => Some(BufWriter::new(
+                    File::create(p).with_context(|| format!("creating {}", p.display()))?,
+                )),
+                None => None,
+            };
+            let mut reader = match args.compare_ref_logprobs.as_deref() {
+                Some(p) => Some(BufReader::new(
+                    File::open(p).with_context(|| format!("opening {}", p.display()))?,
+                )),
+                None => None,
+            };
+            let n_pos = prompt_ids.len() - 1;
+            let t0 = Instant::now();
+            let mut nll_sum = 0.0_f64;
+            let mut ent_sum = 0.0_f64;
+            let mut ref_nll_sum = 0.0_f64;
+            let mut kl_sum = 0.0_f64;
+            let mut kl_max = 0.0_f64;
+            let mut top1_ok = 0usize;
+            let mut top5_ok = 0usize;
+            let mut lp_buf: Vec<f32> = Vec::new();
+            let mut ref_raw: Vec<u8> = Vec::new();
+            let chunk_size = 256usize;
+            let mut pos = 0usize;
+            while pos < n_pos {
+                let end = (pos + chunk_size).min(n_pos);
+                let out = engine.forward_tokens_metal(
+                    &mut state,
+                    &prompt_ids[pos..end],
+                    pos,
+                    &Dsv41CaptureOpts {
+                        full_logits: true,
+                        ..Dsv41CaptureOpts::default()
+                    },
+                )?;
+                let all_logits = out
+                    .logits
+                    .as_deref()
+                    .context("missing full logits from Dsv41MetalEngine")?;
+                let v_len = cfg.vocab_size;
+                if lp_buf.len() != v_len {
+                    lp_buf.resize(v_len, 0.0);
+                    ref_raw.resize(v_len * 4, 0);
+                }
+                for local in 0..(end - pos) {
+                    let row = &all_logits[local * v_len..(local + 1) * v_len];
+                    let max_l = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                    let mut sum_exp = 0.0_f64;
+                    for &l in row {
+                        sum_exp += f64::from(l - max_l).exp();
+                    }
+                    let lse = f64::from(max_l) + sum_exp.ln();
+                    let mut ent = 0.0_f64;
+                    let mut best_q_idx = 0usize;
+                    let mut best_q_val = f32::NEG_INFINITY;
+                    for (v, &l) in row.iter().enumerate() {
+                        let lp = f64::from(l) - lse;
+                        let lp32 = lp as f32;
+                        lp_buf[v] = lp32;
+                        ent -= lp.exp() * lp;
+                        if lp32 > best_q_val {
+                            best_q_val = lp32;
+                            best_q_idx = v;
+                        }
+                    }
+                    let target = prompt_ids[pos + local + 1] as usize;
+                    nll_sum += -f64::from(lp_buf[target]);
+                    ent_sum += ent;
+                    if let Some(w) = writer.as_mut() {
+                        for &lp32 in &lp_buf {
+                            w.write_all(&lp32.to_le_bytes())?;
+                        }
+                    }
+                    if let Some(r) = reader.as_mut() {
+                        r.read_exact(&mut ref_raw)?;
+                        let mut kl = 0.0_f64;
+                        let mut top5: [(f32, usize); 5] = [(f32::NEG_INFINITY, 0); 5];
+                        for (v, &chunk) in ref_raw.as_chunks::<4>().0.iter().enumerate() {
+                            let r_lp = f32::from_le_bytes(chunk);
+                            let r_lp64 = f64::from(r_lp);
+                            let q_lp64 = f64::from(lp_buf[v]);
+                            kl += r_lp64.exp() * (r_lp64 - q_lp64);
+                            if r_lp > top5[4].0 {
+                                top5[4] = (r_lp, v);
+                                let mut k = 4;
+                                while k > 0 && top5[k].0 > top5[k - 1].0 {
+                                    top5.swap(k, k - 1);
+                                    k -= 1;
+                                }
+                            }
+                            if v == target {
+                                ref_nll_sum += -r_lp64;
+                            }
+                        }
+                        let kl = kl.max(0.0);
+                        kl_sum += kl;
+                        kl_max = kl_max.max(kl);
+                        if best_q_idx == top5[0].1 {
+                            top1_ok += 1;
+                        }
+                        if top5.iter().any(|&(_, idx)| idx == best_q_idx) {
+                            top5_ok += 1;
+                        }
+                    }
+                }
+                pos = end;
+            }
+            if let Some(mut w) = writer {
+                w.flush()?;
+            }
+            let dt = t0.elapsed().as_secs_f64();
+            let mean_nll = nll_sum / n_pos as f64;
+            let ppl = mean_nll.exp();
+            let mean_ent = ent_sum / n_pos as f64;
+            println!(
+                "EvalPPL (DeepSeek-V4.1 Metal): {n_pos} positions in {dt:.2}s ({:.1} tok/s) | NLL={mean_nll:.5} | PPL={ppl:.4} | H={mean_ent:.4}",
+                n_pos as f64 / dt.max(1e-9),
+            );
+            if reader.is_some() {
+                let ref_ppl = (ref_nll_sum / n_pos as f64).exp();
+                let mean_kl = kl_sum / n_pos as f64;
+                println!(
+                    "  vs ref: PPL_ref={ref_ppl:.4} PPL_test={ppl:.4} delta_PPL={:+.4} | mean_KL={mean_kl:.6} max_KL={kl_max:.4} | top1={:.2}% top5={:.2}%",
+                    ppl - ref_ppl,
+                    100.0 * top1_ok as f64 / n_pos as f64,
+                    100.0 * top5_ok as f64 / n_pos as f64,
+                );
+            }
+            return Ok(());
+        }
         if args.batch > 1 {
             let bsz = args.batch;
             let mut batch = Dsv41MetalBatchSession::new(Arc::clone(&engine), bsz)?;

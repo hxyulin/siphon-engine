@@ -678,15 +678,14 @@ impl Dsv41MetalEngine {
             cmd.memory_barrier();
 
             // Wave 2D: wq_b (with fused RoPE(q) epilogue for m < 192!) || optional RoPE(wkv_normed).
-            let fused_wq_b_rope = if let super::weights::MetalLinearWeight::Fp8B32Ue8m0 {
-                weight,
-                scale: w_sc,
-                out_dim,
-                in_dim,
-                s_stride,
-            } = &lw.attn.wq_b
-            {
-                kernels.fp8_fast.try_gemm_2r_bf16_rope(
+            let fused_wq_b_rope = match &lw.attn.wq_b {
+                super::weights::MetalLinearWeight::Fp8B32Ue8m0 {
+                    weight,
+                    scale: w_sc,
+                    out_dim,
+                    in_dim,
+                    s_stride,
+                } => kernels.fp8_fast.try_gemm_2r_bf16_rope(
                     &mut cmd,
                     (&state.scratch.qr, 0),
                     weight.as_binding(),
@@ -701,9 +700,30 @@ impl Dsv41MetalEngine {
                     *s_stride,
                     hd,
                     rope_dim,
-                )
-            } else {
-                false
+                ),
+                super::weights::MetalLinearWeight::Nvfp4 {
+                    weight,
+                    scale: w_sc,
+                    gs2,
+                    out_dim,
+                    in_dim,
+                } => kernels.nvfp4_fast.try_gemm_4r_bf16_rope(
+                    &mut cmd,
+                    (&state.scratch.qr, 0),
+                    weight.as_binding(),
+                    w_sc.as_binding(),
+                    (&state.scratch.q, 0),
+                    (cos_buf, 0),
+                    (sin_buf, 0),
+                    (&state.scratch.pos_ids, 0),
+                    seq_len,
+                    *out_dim,
+                    *in_dim,
+                    *gs2,
+                    hd,
+                    rope_dim,
+                ),
+                super::weights::MetalLinearWeight::Bf16 { .. } => false,
             };
             if !fused_wq_b_rope {
                 kernels.dispatch_linear(

@@ -736,15 +736,14 @@ impl Dsv41MetalBatchSession {
             cmd.memory_barrier();
 
             // Wave 2D: fused `wq_b+RoPE(q)` (m < 192) || batched `RoPE(wkv_normed)`.
-            let fused_wq_b_rope = if let MetalLinearWeight::Fp8B32Ue8m0 {
-                weight,
-                scale: w_sc,
-                out_dim,
-                in_dim,
-                s_stride,
-            } = &lw.attn.wq_b
-            {
-                kernels.fp8_fast.try_gemm_2r_bf16_rope(
+            let fused_wq_b_rope = match &lw.attn.wq_b {
+                MetalLinearWeight::Fp8B32Ue8m0 {
+                    weight,
+                    scale: w_sc,
+                    out_dim,
+                    in_dim,
+                    s_stride,
+                } => kernels.fp8_fast.try_gemm_2r_bf16_rope(
                     &mut cmd,
                     (&scratch.qr, 0),
                     weight.as_binding(),
@@ -759,9 +758,30 @@ impl Dsv41MetalBatchSession {
                     *s_stride,
                     hd,
                     rope_dim,
-                )
-            } else {
-                false
+                ),
+                MetalLinearWeight::Nvfp4 {
+                    weight,
+                    scale: w_sc,
+                    gs2,
+                    out_dim,
+                    in_dim,
+                } => kernels.nvfp4_fast.try_gemm_4r_bf16_rope(
+                    &mut cmd,
+                    (&scratch.qr, 0),
+                    weight.as_binding(),
+                    w_sc.as_binding(),
+                    (&scratch.q, 0),
+                    (cos_buf, 0),
+                    (sin_buf, 0),
+                    (&scratch.pos_ids, 0),
+                    bsz,
+                    *out_dim,
+                    *in_dim,
+                    *gs2,
+                    hd,
+                    rope_dim,
+                ),
+                MetalLinearWeight::Bf16 { .. } => false,
             };
             if !fused_wq_b_rope {
                 kernels.dispatch_linear(

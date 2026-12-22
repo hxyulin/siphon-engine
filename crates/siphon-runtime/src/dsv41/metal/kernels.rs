@@ -13,6 +13,7 @@ use super::fp8_fast::Dsv41MetalFp8Fast;
 use super::fused_ops::Dsv41MetalFusedOps;
 use super::glue::Dsv41MetalGlueKernels;
 use super::macro_fused::Dsv41MetalMacroFused;
+use super::nvfp4_fast::Dsv41MetalNvfp4Fast;
 use super::t16_prefill::Dsv41MetalT16Prefill;
 use super::t16_verify::Dsv41MetalT16Verify;
 use super::weights::{
@@ -460,6 +461,7 @@ pub struct Dsv41MetalKernels {
     pub(super) fused: Dsv41MetalFusedOps,
     pub(super) fast: Dsv41MetalFastOps,
     pub(super) fp8_fast: Dsv41MetalFp8Fast,
+    pub(super) nvfp4_fast: Dsv41MetalNvfp4Fast,
     pub(super) macro_fused: Dsv41MetalMacroFused,
     pub(super) t16_prefill: Dsv41MetalT16Prefill,
     pub(super) t16_verify: Dsv41MetalT16Verify,
@@ -537,6 +539,7 @@ impl Dsv41MetalKernels {
         let fused = Dsv41MetalFusedOps::compile(dev)?;
         let fast = Dsv41MetalFastOps::compile(dev)?;
         let fp8_fast = Dsv41MetalFp8Fast::compile(dev)?;
+        let nvfp4_fast = Dsv41MetalNvfp4Fast::compile(dev)?;
         let macro_fused = Dsv41MetalMacroFused::compile(dev)?;
         let t16_prefill = Dsv41MetalT16Prefill::compile(dev)?;
         let t16_verify = Dsv41MetalT16Verify::compile(dev)?;
@@ -604,6 +607,7 @@ impl Dsv41MetalKernels {
             fused,
             fast,
             fp8_fast,
+            nvfp4_fast,
             macro_fused,
             t16_prefill,
             t16_verify,
@@ -745,7 +749,20 @@ impl Dsv41MetalKernels {
                 out_dim,
                 in_dim,
             } => {
-                if m == 1 {
+                if in_dim.is_multiple_of(256) || (m >= 24 && in_dim.is_multiple_of(64)) {
+                    self.nvfp4_fast.gemm_4r_bf16(
+                        cmd,
+                        x,
+                        weight.as_binding(),
+                        scale.as_binding(),
+                        y,
+                        m,
+                        *out_dim,
+                        *in_dim,
+                        *gs2,
+                        false,
+                    );
+                } else if m == 1 {
                     let pso = self
                         .gemv_nvfp4_bf16
                         .as_ref()
@@ -865,6 +882,28 @@ impl Dsv41MetalKernels {
                 Ok(())
             }
             MetalHeadWeight::Linear(lin) => {
+                if let MetalLinearWeight::Nvfp4 {
+                    weight,
+                    scale,
+                    gs2,
+                    out_dim,
+                    in_dim,
+                } = lin
+                    && (in_dim.is_multiple_of(256) || (m >= 24 && in_dim.is_multiple_of(64)))
+                {
+                    self.nvfp4_fast.gemm_4r_f32(
+                        cmd,
+                        x,
+                        weight.as_binding(),
+                        scale.as_binding(),
+                        logits_f32,
+                        m,
+                        *out_dim,
+                        *in_dim,
+                        *gs2,
+                    );
+                    return Ok(());
+                }
                 self.dispatch_linear(cmd, lin, x, scratch_bf16, m)?;
                 cmd.memory_barrier();
                 self.glue
@@ -1519,7 +1558,11 @@ impl Dsv41MetalKernels {
         }
     }
 
-    #[expect(clippy::too_many_arguments, reason = "shared grouped Wo sub-block")]
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "shared grouped Wo sub-block across FP8, NVFP4, and fallback paths"
+    )]
     pub(super) fn run_grouped_wo(
         &self,
         cmd: &mut MetalCmdEncoder,
@@ -1588,8 +1631,23 @@ impl Dsv41MetalKernels {
                     group_in,
                 );
             }
-            MetalLinearWeight::Nvfp4 { .. } => {
-                if seq_len == 1 {
+            MetalLinearWeight::Nvfp4 {
+                weight, scale, gs2, ..
+            } => {
+                if group_in.is_multiple_of(256) || (seq_len >= 24 && group_in.is_multiple_of(64)) {
+                    self.nvfp4_fast.grouped_4r_bf16(
+                        cmd,
+                        (attn_o, 0),
+                        weight.as_binding(),
+                        scale.as_binding(),
+                        (wo_proj, 0),
+                        seq_len,
+                        o_groups,
+                        o_rank,
+                        group_in,
+                        *gs2,
+                    );
+                } else if seq_len == 1 {
                     for (g, wg) in wo_a.nvfp4_groups.iter().enumerate() {
                         self.dispatch_linear(
                             cmd,
@@ -1800,6 +1858,23 @@ impl Dsv41MetalKernels {
                 MetalLinearWeight::Fp8B32Ue8m0 { in_dim: k2, .. },
             ) if n1 == n3 && k1 == k3 && ss1 == ss3 && k1.is_multiple_of(128) && k2.is_multiple_of(128)
         );
+        let can_overlap_shared_nvfp4 = matches!(
+            (&moe.shared_w1, &moe.shared_w3, &moe.shared_w2),
+            (
+                MetalLinearWeight::Nvfp4 {
+                    out_dim: n1,
+                    in_dim: k1,
+                    ..
+                },
+                MetalLinearWeight::Nvfp4 {
+                    out_dim: n3,
+                    in_dim: k3,
+                    ..
+                },
+                MetalLinearWeight::Nvfp4 { in_dim: k2, .. },
+            ) if n1 == n3 && k1 == k3 && k1.is_multiple_of(256) && k2.is_multiple_of(256)
+        );
+        let can_overlap_shared = can_overlap_shared_fp8 || can_overlap_shared_nvfp4;
         let inv_t = if (gate_temp - 1.0).abs() < 1e-7 {
             1.0
         } else {
@@ -1874,7 +1949,7 @@ impl Dsv41MetalKernels {
                 p.mark(dev, cmd, "5c_fwht_x")?;
             }
         }
-        let shared_fp8_launched = if can_overlap_shared_fp8 {
+        let shared_fp8_launched = if can_overlap_shared {
             false
         } else {
             match (&moe.shared_w1, &moe.shared_w3) {
@@ -2026,6 +2101,42 @@ impl Dsv41MetalKernels {
                 *n1,
                 *k1,
                 *ss1,
+                swiglu_limit,
+            );
+            if let Some((dev, p)) = prof.as_mut() {
+                p.mark(dev, cmd, "5d_shared_w13_swiglu")?;
+            }
+        }
+        if can_overlap_shared_nvfp4
+            && let (
+                MetalLinearWeight::Nvfp4 {
+                    weight: w1,
+                    scale: s1,
+                    gs2: gs1,
+                    out_dim: n1,
+                    in_dim: k1,
+                },
+                MetalLinearWeight::Nvfp4 {
+                    weight: w3,
+                    scale: s3,
+                    gs2: gs3,
+                    ..
+                },
+            ) = (&moe.shared_w1, &moe.shared_w3)
+        {
+            self.nvfp4_fast.gate_up_swiglu_2r_bf16(
+                cmd,
+                (x_in, 0),
+                w1.as_binding(),
+                s1.as_binding(),
+                *gs1,
+                w3.as_binding(),
+                s3.as_binding(),
+                *gs3,
+                (sh_act, 0),
+                seq_len,
+                *n1,
+                *k1,
                 swiglu_limit,
             );
             if let Some((dev, p)) = prof.as_mut() {
@@ -2872,6 +2983,32 @@ impl Dsv41MetalKernels {
                 *n2,
                 *k2,
                 *ss2,
+                false,
+            );
+            if let Some((dev, p)) = prof {
+                p.mark(dev, cmd, "7_shared_w2_add")?;
+            }
+            return Ok(true);
+        }
+        if can_overlap_shared_nvfp4
+            && let MetalLinearWeight::Nvfp4 {
+                weight: w2,
+                scale: s2,
+                gs2,
+                out_dim: n2,
+                in_dim: k2,
+            } = &moe.shared_w2
+        {
+            self.nvfp4_fast.gemm_4r_bf16(
+                cmd,
+                (sh_act, 0),
+                w2.as_binding(),
+                s2.as_binding(),
+                (sh_out, 0),
+                seq_len,
+                *n2,
+                *k2,
+                *gs2,
                 false,
             );
             if let Some((dev, p)) = prof {

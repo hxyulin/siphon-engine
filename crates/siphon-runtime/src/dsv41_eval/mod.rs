@@ -53,9 +53,12 @@ pub use expert_freq::{
 };
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub use gpu_eval::{eval_dsv41_streaming_gpu, eval_dsv41_streaming_weights_gpu};
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub(crate) use quant_sim::dequant_linear_to_f32;
 pub use quant_sim::{
-    quantize_linear_to_nvfp4, simulate_linear_int8_per_row, simulate_linear_nvfp4,
-    simulate_linear_t16k8,
+    quantize_linear_to_nvfp4, quantize_linear_to_nvfp4_with_gain, simulate_linear_int8_per_row,
+    simulate_linear_nvfp4, simulate_linear_rht_nvfp4, simulate_linear_t16k8,
+    simulate_linear_t16k8_with_gain,
 };
 pub use recipes::{DenseQuantMode, Dsv41EvalQuantOverride, Dsv41SizeEstimate, estimate_dsv41_size};
 pub use ref_logits::{

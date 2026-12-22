@@ -1006,15 +1006,14 @@ impl Dsv41MetalDSpark {
                     valid_ring * row_bytes as usize,
                 );
             }
-            let fused_wq_b_rope = if let MetalLinearWeight::Fp8B32Ue8m0 {
-                weight,
-                scale: w_sc,
-                out_dim,
-                in_dim,
-                s_stride,
-            } = &layer.wq_b
-            {
-                kernels.fp8_fast.try_gemm_2r_bf16_rope(
+            let fused_wq_b_rope = match &layer.wq_b {
+                MetalLinearWeight::Fp8B32Ue8m0 {
+                    weight,
+                    scale: w_sc,
+                    out_dim,
+                    in_dim,
+                    s_stride,
+                } => kernels.fp8_fast.try_gemm_2r_bf16_rope(
                     &mut cmd,
                     (&self.qr, 0),
                     weight.as_binding(),
@@ -1029,9 +1028,30 @@ impl Dsv41MetalDSpark {
                     *s_stride,
                     hd,
                     rope_dim,
-                )
-            } else {
-                false
+                ),
+                MetalLinearWeight::Nvfp4 {
+                    weight,
+                    scale: w_sc,
+                    gs2,
+                    out_dim,
+                    in_dim,
+                } => kernels.nvfp4_fast.try_gemm_4r_bf16_rope(
+                    &mut cmd,
+                    (&self.qr, 0),
+                    weight.as_binding(),
+                    w_sc.as_binding(),
+                    (&self.q, 0),
+                    (&rope.cos, 0),
+                    (&rope.sin, 0),
+                    (&self.pos_ids, draft_pos_off),
+                    bsz,
+                    *out_dim,
+                    *in_dim,
+                    *gs2,
+                    hd,
+                    rope_dim,
+                ),
+                MetalLinearWeight::Bf16 { .. } => false,
             };
             if !fused_wq_b_rope {
                 kernels.dispatch_linear(&mut cmd, &layer.wq_b, (&self.qr, 0), (&self.q, 0), bsz)?;
