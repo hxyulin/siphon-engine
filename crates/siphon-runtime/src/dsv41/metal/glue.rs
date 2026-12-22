@@ -597,91 +597,177 @@ kernel void dsv41_top1_softmax_prob_f32(
 
 kernel void dsv41_top2_softmax_probs_f32(
     device const float* logits [[buffer(0)]],
-    device float* out_top1_prob [[buffer(1)]],
-    device uint* out_top2_tok [[buffer(2)]],
-    device float* out_top2_prob [[buffer(3)]],
-    constant TopSoftmaxProbParams& p [[buffer(4)]],
-    uint tid [[thread_index_in_threadgroup]]
+    device uint* out_top1_tok [[buffer(1)]],
+    device float* out_top1_prob [[buffer(2)]],
+    device uint* out_top2_tok [[buffer(3)]],
+    device float* out_top2_prob [[buffer(4)]],
+    constant TopSoftmaxProbParams& p [[buffer(5)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
 ) {
-    threadgroup float s_v1[256];
-    threadgroup uint s_i1[256];
-    threadgroup float s_v2[256];
-    threadgroup uint s_i2[256];
-    threadgroup float s_sum[256];
+    threadgroup float s_v1[32];
+    threadgroup uint s_i1[32];
+    threadgroup float s_v2[32];
+    threadgroup uint s_i2[32];
+    threadgroup float s_sum[32];
 
     float v1 = -3.402823466e38f;
     uint i1 = 0u;
     float v2 = -3.402823466e38f;
     uint i2 = 0u;
-    for (uint i = tid; i < p.vocab; i += 256u) {
+    uint vocab4 = p.vocab & ~3u;
+    for (uint i = tid * 4u; i < vocab4; i += 4096u) {
+        float4 vv = *(device const float4*)(logits + i);
+        float vals[4] = { vv.x, vv.y, vv.z, vv.w };
+        for (uint k = 0u; k < 4u; ++k) {
+            float v = vals[k];
+            uint idx = i + k;
+            if (v > v1 || (v == v1 && idx < i1)) {
+                v2 = v1; i2 = i1;
+                v1 = v; i1 = idx;
+            } else if (v > v2 || (v == v2 && idx < i2)) {
+                v2 = v; i2 = idx;
+            }
+        }
+    }
+    for (uint i = vocab4 + tid; i < p.vocab; i += 1024u) {
         float v = logits[i];
         if (v > v1 || (v == v1 && i < i1)) {
-            v2 = v1;
-            i2 = i1;
-            v1 = v;
-            i1 = i;
+            v2 = v1; i2 = i1;
+            v1 = v; i1 = i;
         } else if (v > v2 || (v == v2 && i < i2)) {
-            v2 = v;
-            i2 = i;
+            v2 = v; i2 = i;
         }
     }
-    s_v1[tid] = v1;
-    s_i1[tid] = i1;
-    s_v2[tid] = v2;
-    s_i2[tid] = i2;
+
+    // Simdgroup top-2 reduction (32 -> 1 per warp).
+    for (ushort off = 16u; off > 0u; off >>= 1u) {
+        float b1 = simd_shuffle_down(v1, off);
+        uint bi1 = simd_shuffle_down(i1, off);
+        float b2 = simd_shuffle_down(v2, off);
+        uint bi2 = simd_shuffle_down(i2, off);
+        if (b1 > v1 || (b1 == v1 && bi1 < i1)) {
+            float prev1 = v1; uint previ1 = i1;
+            v1 = b1; i1 = bi1;
+            if (prev1 > b2 || (prev1 == b2 && previ1 < bi2)) {
+                v2 = prev1; i2 = previ1;
+            } else {
+                v2 = b2; i2 = bi2;
+            }
+        } else if (b1 > v2 || (b1 == v2 && bi1 < i2)) {
+            v2 = b1; i2 = bi1;
+        }
+    }
+    if (lane == 0u) {
+        s_v1[sg] = v1; s_i1[sg] = i1;
+        s_v2[sg] = v2; s_i2[sg] = i2;
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    for (uint off = 128u; off > 0u; off >>= 1u) {
-        if (tid < off) {
-            float a1 = s_v1[tid], a2 = s_v2[tid];
-            uint ai1 = s_i1[tid], ai2 = s_i2[tid];
-            float b1 = s_v1[tid + off], b2 = s_v2[tid + off];
-            uint bi1 = s_i1[tid + off], bi2 = s_i2[tid + off];
-            float r1, r2;
-            uint ri1, ri2;
-            if (b1 > a1 || (b1 == a1 && bi1 < ai1)) {
-                r1 = b1; ri1 = bi1;
-                if (a1 > b2 || (a1 == b2 && ai1 < bi2)) {
-                    r2 = a1; ri2 = ai1;
+    if (sg == 0u) {
+        float wv1 = s_v1[lane], wv2 = s_v2[lane];
+        uint wi1 = s_i1[lane], wi2 = s_i2[lane];
+        for (ushort off = 16u; off > 0u; off >>= 1u) {
+            float b1 = simd_shuffle_down(wv1, off);
+            uint bi1 = simd_shuffle_down(wi1, off);
+            float b2 = simd_shuffle_down(wv2, off);
+            uint bi2 = simd_shuffle_down(wi2, off);
+            if (b1 > wv1 || (b1 == wv1 && bi1 < wi1)) {
+                float prev1 = wv1; uint previ1 = wi1;
+                wv1 = b1; wi1 = bi1;
+                if (prev1 > b2 || (prev1 == b2 && previ1 < bi2)) {
+                    wv2 = prev1; wi2 = previ1;
                 } else {
-                    r2 = b2; ri2 = bi2;
+                    wv2 = b2; wi2 = bi2;
                 }
-            } else {
-                r1 = a1; ri1 = ai1;
-                if (b1 > a2 || (b1 == a2 && bi1 < ai2)) {
-                    r2 = b1; ri2 = bi1;
-                } else {
-                    r2 = a2; ri2 = ai2;
-                }
+            } else if (b1 > wv2 || (b1 == wv2 && bi1 < wi2)) {
+                wv2 = b1; wi2 = bi1;
             }
-            s_v1[tid] = r1; s_i1[tid] = ri1;
-            s_v2[tid] = r2; s_i2[tid] = ri2;
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (lane == 0u) {
+            s_v1[0] = wv1; s_i1[0] = wi1;
+            s_v2[0] = wv2; s_i2[0] = wi2;
+        }
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     float max1 = s_v1[0];
+    uint best1 = s_i1[0];
     float max2 = s_v2[0];
     uint best2 = s_i2[0];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     float sum_e = 0.0f;
-    for (uint i = tid; i < p.vocab; i += 256u) {
+    for (uint i = tid * 4u; i < vocab4; i += 4096u) {
+        float4 vv = *(device const float4*)(logits + i);
+        sum_e += exp(vv.x - max1) + exp(vv.y - max1) + exp(vv.z - max1) + exp(vv.w - max1);
+    }
+    for (uint i = vocab4 + tid; i < p.vocab; i += 1024u) {
         sum_e += exp(logits[i] - max1);
     }
-    s_sum[tid] = sum_e;
+    float wsum = simd_sum(sum_e);
+    if (lane == 0u) s_sum[sg] = wsum;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint off = 128u; off > 0u; off >>= 1u) {
-        if (tid < off) {
-            s_sum[tid] += s_sum[tid + off];
+    if (sg == 0u) {
+        float tot = simd_sum(s_sum[lane]);
+        if (lane == 0u) {
+            float inv = (tot > 0.0f) ? (1.0f / tot) : 0.0f;
+            out_top1_tok[0] = best1;
+            out_top1_prob[p.out_idx] = inv;
+            out_top2_tok[p.out_idx] = best2;
+            out_top2_prob[p.out_idx] = (p.vocab > 1u) ? (exp(max2 - max1) * inv) : 0.0f;
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    if (tid == 0u) {
-        float inv = (s_sum[0] > 0.0f) ? (1.0f / s_sum[0]) : 0.0f;
-        out_top1_prob[p.out_idx] = inv;
-        out_top2_tok[p.out_idx] = best2;
-        out_top2_prob[p.out_idx] = (p.vocab > 1u) ? (exp(max2 - max1) * inv) : 0.0f;
+}
+
+struct MhcPostAdd2Params {
+    uint n_tokens;
+    uint num_streams;
+    uint dim;
+};
+
+kernel void dsv41_mhc_post_add2_bf16(
+    device const bfloat* residual [[buffer(0)]],
+    device const bfloat* branch_a [[buffer(1)]],
+    device const bfloat* branch_b [[buffer(2)]],
+    device const float* post [[buffer(3)]],
+    device const float* comb [[buffer(4)]],
+    device bfloat* out [[buffer(5)]],
+    constant MhcPostAdd2Params& p [[buffer(6)]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    uint t = gid.z;
+    uint k = gid.y;
+    if (t >= p.n_tokens || k >= p.num_streams) return;
+    ulong dim_u64 = ulong(p.dim);
+    ulong hc_u64 = ulong(p.num_streams);
+    float pk = post[ulong(t) * hc_u64 + ulong(k)];
+    ulong comb_base = ulong(t) * hc_u64 * hc_u64 + ulong(k);
+    ulong res_t_base = ulong(t) * hc_u64 * dim_u64;
+    ulong br_t_base = ulong(t) * dim_u64;
+    ulong out_base = res_t_base + ulong(k) * dim_u64;
+
+    if ((p.dim & 3u) == 0u) {
+        uint d4 = gid.x * 4u;
+        if (d4 >= p.dim) return;
+        float4 ba = float4(*(device const bfloat4*)(branch_a + br_t_base + ulong(d4)));
+        float4 bb = float4(*(device const bfloat4*)(branch_b + br_t_base + ulong(d4)));
+        float4 acc = (ba + bb) * pk;
+        for (uint j = 0u; j < p.num_streams; ++j) {
+            float cjk = comb[comb_base + ulong(j) * hc_u64];
+            float4 rj = float4(*(device const bfloat4*)(residual + res_t_base + ulong(j) * dim_u64 + ulong(d4)));
+            acc = fma(rj, float4(cjk), acc);
+        }
+        *(device bfloat4*)(out + out_base + ulong(d4)) = bfloat4(acc);
+    } else {
+        uint d = gid.x;
+        if (d >= p.dim) return;
+        float acc = (float(branch_a[br_t_base + ulong(d)]) + float(branch_b[br_t_base + ulong(d)])) * pk;
+        for (uint j = 0u; j < p.num_streams; ++j) {
+            float cjk = comb[comb_base + ulong(j) * hc_u64];
+            acc = fma(float(residual[res_t_base + ulong(j) * dim_u64 + ulong(d)]), cjk, acc);
+        }
+        out[out_base + ulong(d)] = bfloat(acc);
     }
 }
 
@@ -939,6 +1025,14 @@ struct TopSoftmaxProbParams {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+struct MhcPostAdd2Params {
+    n_tokens: u32,
+    num_streams: u32,
+    dim: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 struct CompPoolRmsNormParams {
     seq_len: u32,
     hd: u32,
@@ -981,6 +1075,7 @@ pub(super) struct Dsv41MetalGlueKernels {
     #[expect(dead_code, reason = "compiled for top-1 softmax probability parity")]
     top1_softmax_prob_f32: MetalPipeline,
     top2_softmax_probs_f32: MetalPipeline,
+    mhc_post_add2_bf16: MetalPipeline,
     comp_pool_rmsnorm: MetalPipeline,
 }
 
@@ -1017,6 +1112,7 @@ impl Dsv41MetalGlueKernels {
             fill_pos_ids_u32: p("dsv41_fill_pos_ids_u32")?,
             top1_softmax_prob_f32: p("dsv41_top1_softmax_prob_f32")?,
             top2_softmax_probs_f32: p("dsv41_top2_softmax_probs_f32")?,
+            mhc_post_add2_bf16: p("dsv41_mhc_post_add2_bf16")?,
             comp_pool_rmsnorm: p("dsv41_comp_pool_rmsnorm")?,
             _lib: lib,
         })
@@ -1619,6 +1715,7 @@ impl Dsv41MetalGlueKernels {
         &self,
         cmd: &mut MetalCmdEncoder,
         logits: (&MetalBuffer, u64),
+        out_top1_tok: (&MetalBuffer, u64),
         out_top1_prob: (&MetalBuffer, u64),
         out_top2_tok: (&MetalBuffer, u64),
         out_top2_prob: (&MetalBuffer, u64),
@@ -1628,11 +1725,52 @@ impl Dsv41MetalGlueKernels {
         cmd.dispatch(
             &self.top2_softmax_probs_f32,
             (1, 1, 1),
-            (256, 1, 1),
-            &[logits, out_top1_prob, out_top2_tok, out_top2_prob],
+            (1024, 1, 1),
+            &[
+                logits,
+                out_top1_tok,
+                out_top1_prob,
+                out_top2_tok,
+                out_top2_prob,
+            ],
             Some(&TopSoftmaxProbParams {
                 vocab: vocab as u32,
                 out_idx: out_idx as u32,
+            }),
+        );
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "fused mhc_post_add2 ABI")]
+    pub(super) fn mhc_post_add2_bf16(
+        &self,
+        cmd: &mut MetalCmdEncoder,
+        residual: (&MetalBuffer, u64),
+        branch_a: (&MetalBuffer, u64),
+        branch_b: (&MetalBuffer, u64),
+        post: (&MetalBuffer, u64),
+        comb: (&MetalBuffer, u64),
+        out: (&MetalBuffer, u64),
+        n_tokens: usize,
+        num_streams: usize,
+        dim: usize,
+    ) {
+        if n_tokens == 0 || num_streams == 0 || dim == 0 {
+            return;
+        }
+        let work_x = if dim.is_multiple_of(4) { dim / 4 } else { dim };
+        cmd.dispatch(
+            &self.mhc_post_add2_bf16,
+            (
+                (work_x as u32).div_ceil(256),
+                num_streams as u32,
+                n_tokens as u32,
+            ),
+            (256, 1, 1),
+            &[residual, branch_a, branch_b, post, comb, out],
+            Some(&MhcPostAdd2Params {
+                n_tokens: n_tokens as u32,
+                num_streams: num_streams as u32,
+                dim: dim as u32,
             }),
         );
     }

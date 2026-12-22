@@ -437,6 +437,126 @@ INST_INT8_T8(5)
 INST_INT8_T8(6)
 INST_INT8_T8(7)
 INST_INT8_T8(8)
+
+// ---------------------------------------------------------------------------
+// 5. Fused T=1 Rowwise INT8 GEMV + F32 Base Logits Add (DSpark Markov Head, K % 128 == 0)
+//    Eliminates intermediate `markov_bias_f32` buffer write/read + 1 barrier per slot!
+// ---------------------------------------------------------------------------
+kernel void dsv41_gemv_int8_rowwise_add_base_f32(
+    device const bfloat* x [[buffer(0)]],
+    device const char* w_q [[buffer(1)]],
+    device const float* w_scale [[buffer(2)]],
+    device const float* base_f32 [[buffer(3)]],
+    device float* y_f32 [[buffer(4)]],
+    constant Int8RowwiseT8Params& p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    uint n0 = tgid.x * 8u + sg * 2u;
+    uint n1 = n0 + 1u;
+    bool ok0 = (n0 < p.n);
+    bool ok1 = (n1 < p.n);
+    if (!ok0) return;
+
+    ulong k_u64 = ulong(p.k);
+    ulong w_base0 = ulong(n0) * k_u64;
+    ulong w_base1 = ok1 ? (w_base0 + k_u64) : w_base0;
+    float sc0 = w_scale[n0];
+    float sc1 = ok1 ? w_scale[n1] : 0.0f;
+    uint elem_off = lane << 2u;
+
+    float a0 = 0.0f;
+    float b0 = 0.0f;
+    for (uint c = 0u; c < p.k; c += 128u) {
+        ulong col = ulong(c + elem_off);
+        float4 wa = float4(*(device const char4*)(w_q + w_base0 + col));
+        float4 wb = float4(*(device const char4*)(w_q + w_base1 + col));
+        float4 xv = float4(*(device const bfloat4*)(x + col));
+        a0 += dot(xv, wa);
+        b0 += dot(xv, wb);
+    }
+
+    float sa = simd_sum(a0) * sc0;
+    float sb = simd_sum(b0) * sc1;
+    if (lane == 0u) {
+        y_f32[n0] = base_f32[n0] + sa;
+        if (ok1) {
+            y_f32[n1] = base_f32[n1] + sb;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Specialized BF16 GEMM -> F32 * scale (MoE Router GEMM, K % 128 == 0, N_TOK in 1..=8)
+// ---------------------------------------------------------------------------
+struct Bf16GemmScaleFastParams {
+    uint n;
+    uint k;
+    float scale;
+};
+
+template <uint N_TOK>
+kernel void dsv41_bf16_gemm_f32_scale_fast_impl(
+    device const bfloat* x [[buffer(0)]],
+    device const bfloat* w [[buffer(1)]],
+    device float* y_f32 [[buffer(2)]],
+    constant Bf16GemmScaleFastParams& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    uint t_base = tgid.y * N_TOK;
+    uint out_n = tgid.x * 4u + sg;
+    if (out_n >= p.n) return;
+
+    ulong k_u64 = ulong(p.k);
+    ulong n_u64 = ulong(p.n);
+    ulong x_base0 = ulong(t_base) * k_u64;
+    ulong y_off = ulong(t_base) * n_u64 + ulong(out_n);
+    ulong w_base = ulong(out_n) * k_u64;
+    uint elem_off = lane << 2u;
+
+    float acc[N_TOK];
+    #pragma unroll
+    for (uint i = 0u; i < N_TOK; ++i) {
+        acc[i] = 0.0f;
+    }
+
+    for (uint c = 0u; c < p.k; c += 128u) {
+        ulong col = ulong(c + elem_off);
+        float4 wv = float4(*(device const bfloat4*)(w + w_base + col));
+        ulong xo = x_base0 + col;
+        #pragma unroll
+        for (uint i = 0u; i < N_TOK; ++i) {
+            float4 xv = float4(*(device const bfloat4*)(x + xo + k_u64 * ulong(i)));
+            acc[i] += dot(xv, wv);
+        }
+    }
+
+    #pragma unroll
+    for (uint i = 0u; i < N_TOK; ++i) {
+        float s = simd_sum(acc[i]) * p.scale;
+        if (lane == 0u) {
+            y_f32[y_off + n_u64 * ulong(i)] = s;
+        }
+    }
+}
+
+#define INST_BF16_SCALE(NT) \
+    template [[host_name("dsv41_bf16_gemm_f32_scale_fast_t" #NT)]] \
+    kernel void dsv41_bf16_gemm_f32_scale_fast_impl<NT>( \
+        device const bfloat*, device const bfloat*, device float*, \
+        constant Bf16GemmScaleFastParams&, uint2, uint, uint);
+
+INST_BF16_SCALE(1)
+INST_BF16_SCALE(2)
+INST_BF16_SCALE(3)
+INST_BF16_SCALE(4)
+INST_BF16_SCALE(5)
+INST_BF16_SCALE(6)
+INST_BF16_SCALE(7)
+INST_BF16_SCALE(8)
 "#;
 
 #[repr(C)]
@@ -473,6 +593,14 @@ struct Int8RowwiseT8Params {
     k: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Bf16GemmScaleFastParams {
+    n: u32,
+    k: u32,
+    scale: f32,
+}
+
 fn build_t1_to_t8(dev: &MetalDevice, lib: &MetalLibrary, base: &str) -> Result<[MetalPipeline; 8]> {
     Ok([
         dev.create_pipeline(lib, &format!("{base}_t1"))?,
@@ -492,6 +620,8 @@ pub(super) struct Dsv41MetalFp8Fast {
     grouped_2r_bf16: [MetalPipeline; 8],
     gate_up_swiglu_lut_bf16: [MetalPipeline; 8],
     gemv_int8_rowwise_t8_f32: [MetalPipeline; 8],
+    gemv_int8_rowwise_add_base_f32: MetalPipeline,
+    bf16_gemm_f32_scale_fast: [MetalPipeline; 8],
 }
 
 impl Dsv41MetalFp8Fast {
@@ -508,6 +638,9 @@ impl Dsv41MetalFp8Fast {
                 "dsv41_fp8_gate_up_swiglu_lut_bf16",
             )?,
             gemv_int8_rowwise_t8_f32: build_t1_to_t8(dev, &lib, "dsv41_gemv_int8_rowwise_t8_f32")?,
+            gemv_int8_rowwise_add_base_f32: dev
+                .create_pipeline(&lib, "dsv41_gemv_int8_rowwise_add_base_f32")?,
+            bf16_gemm_f32_scale_fast: build_t1_to_t8(dev, &lib, "dsv41_bf16_gemm_f32_scale_fast")?,
             _lib: lib,
         })
     }
@@ -720,6 +853,83 @@ impl Dsv41MetalFp8Fast {
                 (gx, 1, 1),
                 (128, 1, 1),
                 &[x_rem, w_q, w_scale, y_rem],
+                Some(&params),
+            );
+        }
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "fused markov GEMV+add params")]
+    pub(super) fn gemv_int8_rowwise_add_base_f32(
+        &self,
+        cmd: &mut MetalCmdEncoder,
+        x: (&MetalBuffer, u64),
+        w_q: (&MetalBuffer, u64),
+        w_scale: (&MetalBuffer, u64),
+        base_f32: (&MetalBuffer, u64),
+        y_f32: (&MetalBuffer, u64),
+        n: usize,
+        k: usize,
+    ) {
+        if n == 0 {
+            return;
+        }
+        cmd.dispatch(
+            &self.gemv_int8_rowwise_add_base_f32,
+            ((n as u32).div_ceil(8), 1, 1),
+            (128, 1, 1),
+            &[x, w_q, w_scale, base_f32, y_f32],
+            Some(&Int8RowwiseT8Params {
+                n: n as u32,
+                k: k as u32,
+            }),
+        );
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::many_single_char_names,
+        reason = "specialized BF16 router GEMM params"
+    )]
+    pub(super) fn bf16_gemm_f32_scale_fast(
+        &self,
+        cmd: &mut MetalCmdEncoder,
+        x: (&MetalBuffer, u64),
+        w: (&MetalBuffer, u64),
+        y_f32: (&MetalBuffer, u64),
+        m: usize,
+        n: usize,
+        k: usize,
+        scale: f32,
+    ) {
+        if m == 0 || n == 0 {
+            return;
+        }
+        let params = Bf16GemmScaleFastParams {
+            n: n as u32,
+            k: k as u32,
+            scale,
+        };
+        let gx = (n as u32).div_ceil(4);
+        let full_tiles = m / 8;
+        let rem = m % 8;
+        if full_tiles > 0 {
+            cmd.dispatch(
+                &self.bf16_gemm_f32_scale_fast[7],
+                (gx, full_tiles as u32, 1),
+                (128, 1, 1),
+                &[x, w, y_f32],
+                Some(&params),
+            );
+        }
+        if rem > 0 {
+            let row_off = full_tiles * 8;
+            let x_rem = (x.0, x.1 + (row_off * k * size_of::<u16>()) as u64);
+            let y_rem = (y_f32.0, y_f32.1 + (row_off * n * size_of::<f32>()) as u64);
+            cmd.dispatch(
+                &self.bf16_gemm_f32_scale_fast[rem - 1],
+                (gx, 1, 1),
+                (128, 1, 1),
+                &[x_rem, w, y_rem],
                 Some(&params),
             );
         }

@@ -523,24 +523,37 @@ impl Dsv41MetalDSpark {
                 out_dim,
                 in_dim,
             } => {
-                kernels.dispatch_gemv_int8_rowwise_f32(
-                    cmd,
-                    (&self.markov_emb, 0),
-                    weight.as_binding(),
-                    scale.as_binding(),
-                    (&self.markov_bias_f32, 0),
-                    1,
-                    *out_dim,
-                    *in_dim,
-                );
-                cmd.memory_barrier();
-                kernels.glue.add_f32_f32_to_f32(
-                    cmd,
-                    (&self.base_logits_f32, base_slot_off),
-                    (&self.markov_bias_f32, 0),
-                    (&self.slot_logits_f32, 0),
-                    vocab,
-                );
+                if in_dim.is_multiple_of(128) {
+                    kernels.fp8_fast.gemv_int8_rowwise_add_base_f32(
+                        cmd,
+                        (&self.markov_emb, 0),
+                        weight.as_binding(),
+                        scale.as_binding(),
+                        (&self.base_logits_f32, base_slot_off),
+                        (&self.slot_logits_f32, 0),
+                        *out_dim,
+                        *in_dim,
+                    );
+                } else {
+                    kernels.dispatch_gemv_int8_rowwise_f32(
+                        cmd,
+                        (&self.markov_emb, 0),
+                        weight.as_binding(),
+                        scale.as_binding(),
+                        (&self.markov_bias_f32, 0),
+                        1,
+                        *out_dim,
+                        *in_dim,
+                    );
+                    cmd.memory_barrier();
+                    kernels.glue.add_f32_f32_to_f32(
+                        cmd,
+                        (&self.base_logits_f32, base_slot_off),
+                        (&self.markov_bias_f32, 0),
+                        (&self.slot_logits_f32, 0),
+                        vocab,
+                    );
+                }
             }
         }
         Ok(())
@@ -569,11 +582,7 @@ impl Dsv41MetalDSpark {
         )
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        clippy::too_many_lines,
-        reason = "single-command-buffer Metal DSpark draft block across MTP layers, base LM head, Markov loop, and confidence head"
-    )]
+    #[expect(clippy::too_many_arguments, reason = "DSpark draft block signature")]
     pub fn draft_block_metal_with_len(
         &mut self,
         engine: &Dsv41MetalEngine,
@@ -584,6 +593,36 @@ impl Dsv41MetalDSpark {
         temperature: f32,
         adaptive_conf_threshold: Option<f32>,
         rng: &mut u64,
+    ) -> Result<DSparkDraftOutput> {
+        self.draft_block_metal_with_pending(
+            engine,
+            anchor_tok,
+            anchor_main_hidden,
+            last_pos,
+            draft_len,
+            temperature,
+            adaptive_conf_threshold,
+            rng,
+            None,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "single-command-buffer Metal DSpark commit+draft block across MTP layers, base LM head, fused Markov loop, and optional confidence head"
+    )]
+    pub(super) fn draft_block_metal_with_pending(
+        &mut self,
+        engine: &Dsv41MetalEngine,
+        anchor_tok: u32,
+        anchor_main_hidden: &MetalBuffer,
+        last_pos: usize,
+        draft_len: usize,
+        temperature: f32,
+        adaptive_conf_threshold: Option<f32>,
+        rng: &mut u64,
+        pending_commit: Option<(&MetalBuffer, usize, usize)>,
     ) -> Result<DSparkDraftOutput> {
         let cfg = engine.config();
         let kernels = &engine.kernels;
@@ -610,12 +649,22 @@ impl Dsv41MetalDSpark {
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("Dsv41MetalDSpark requires head"))?;
 
+        let mut max_rope_len = last_pos + bsz + 2;
+        if let Some((_, n_acc, c_start)) = pending_commit
+            && n_acc > 0
+        {
+            self.ensure_commit_cap(cfg, n_acc)?;
+            max_rope_len = max_rope_len.max(c_start + n_acc + 1);
+            let c_pos_ids: Vec<u32> = (0..n_acc).map(|t| (c_start + t) as u32).collect();
+            let cpb = u32_slice_as_bytes(&c_pos_ids);
+            self.commit_pos_ids.as_bytes_mut()[..cpb.len()].copy_from_slice(cpb);
+        }
         {
             engine
                 .swa_rope
                 .lock()
                 .expect("swa_rope lock")
-                .ensure_len(&self.dev, last_pos + bsz + 2)?;
+                .ensure_len(&self.dev, max_rope_len)?;
         }
         let rope = engine.swa_rope.lock().expect("swa_rope lock");
 
@@ -640,7 +689,7 @@ impl Dsv41MetalDSpark {
             self.dev.begin_cmd_concurrent()?
         };
 
-        // Init wave: embed gather || main_proj || init_pre_mix || fill_dense_kv_idxs.
+        // Init wave: embed gather || init_pre_mix || fill_dense_kv_idxs || (optional folded commit or anchor main_proj).
         embed.encode_gather_expand(
             kernels,
             &mut cmd,
@@ -651,30 +700,105 @@ impl Dsv41MetalDSpark {
             hc,
             d,
         );
-        kernels.dispatch_linear(
-            &mut cmd,
-            &self.main_proj,
-            (anchor_main_hidden, 0),
-            (&self.commit_proj_raw, 0),
-            1,
-        )?;
         kernels
             .glue
             .init_pre_mix_f32(&mut cmd, (&self.pre_mix, 0), bsz, hc);
         kernels
             .glue
             .fill_dense_kv_idxs(&mut cmd, (&self.idxs, 0), bsz, total_kv, total_kv, false);
-        cmd.memory_barrier();
-        kernels.dispatch_rmsnorm(
-            &mut cmd,
-            (&self.commit_proj_raw, 0),
-            self.main_norm.as_binding(),
-            (&self.commit_main_x, 0),
-            cfg.rms_norm_eps,
-            d,
-            1,
-        );
-        cmd.memory_barrier();
+
+        if let Some((taps_buf, n_acc, c_start)) = pending_commit
+            && n_acc > 0
+        {
+            kernels.dispatch_linear(
+                &mut cmd,
+                &self.main_proj,
+                (taps_buf, 0),
+                (&self.commit_proj_raw, 0),
+                n_acc,
+            )?;
+            cmd.memory_barrier();
+            kernels.dispatch_rmsnorm(
+                &mut cmd,
+                (&self.commit_proj_raw, 0),
+                self.main_norm.as_binding(),
+                (&self.commit_main_x, 0),
+                cfg.rms_norm_eps,
+                d,
+                n_acc,
+            );
+            cmd.memory_barrier();
+            for (m, layer) in self.layers.iter().enumerate() {
+                kernels.dispatch_linear(
+                    &mut cmd,
+                    &layer.wkv,
+                    (&self.commit_main_x, 0),
+                    (&self.commit_mkv_raw, 0),
+                    n_acc,
+                )?;
+                cmd.memory_barrier();
+                kernels.dispatch_rmsnorm(
+                    &mut cmd,
+                    (&self.commit_mkv_raw, 0),
+                    layer.kv_norm.as_binding(),
+                    (&self.commit_mkv_normed, 0),
+                    cfg.rms_norm_eps,
+                    hd,
+                    n_acc,
+                );
+                cmd.memory_barrier();
+                kernels.dispatch_rope_partial(
+                    &mut cmd,
+                    (&self.commit_mkv_normed, 0),
+                    (&rope.cos, 0),
+                    (&rope.sin, 0),
+                    (&self.commit_pos_ids, 0),
+                    n_acc,
+                    1,
+                    hd,
+                    rope_dim,
+                    false,
+                );
+                cmd.memory_barrier();
+                kernels.glue.write_swa_ring_bf16(
+                    &mut cmd,
+                    (&self.commit_mkv_normed, 0),
+                    (&self.window_kv[m], 0),
+                    c_start,
+                    n_acc,
+                    win,
+                    hd,
+                );
+                cmd.memory_barrier();
+            }
+            self.kv_len = self.kv_len.max(c_start + n_acc);
+        }
+
+        // Skip redundant 131 MB `main_proj` + 3x anchor `wkv` when `last_pos` is already resident
+        // in `window_kv[m]` from `prefill` or `commit_accepted_metal`!
+        let need_anchor_kv = self.kv_len <= last_pos;
+        if need_anchor_kv {
+            kernels.dispatch_linear(
+                &mut cmd,
+                &self.main_proj,
+                (anchor_main_hidden, 0),
+                (&self.commit_proj_raw, 0),
+                1,
+            )?;
+            cmd.memory_barrier();
+            kernels.dispatch_rmsnorm(
+                &mut cmd,
+                (&self.commit_proj_raw, 0),
+                self.main_norm.as_binding(),
+                (&self.commit_main_x, 0),
+                cfg.rms_norm_eps,
+                d,
+                1,
+            );
+            cmd.memory_barrier();
+        } else if pending_commit.is_none() {
+            cmd.memory_barrier();
+        }
 
         let anchor_slot = last_pos % win;
         for (m, layer) in self.layers.iter().enumerate() {
@@ -684,14 +808,16 @@ impl Dsv41MetalDSpark {
                 (&self.ffn_pre, &self.pre_mix)
             };
 
-            // Wave A: anchor wkv || hc_attn proj || mhc_pre_rmsnorm(attn).
-            kernels.dispatch_linear(
-                &mut cmd,
-                &layer.wkv,
-                (&self.commit_main_x, 0),
-                (&self.commit_mkv_raw, 0),
-                1,
-            )?;
+            // Wave A: (optional anchor wkv) || hc_attn proj || mhc_pre_rmsnorm(attn).
+            if need_anchor_kv {
+                kernels.dispatch_linear(
+                    &mut cmd,
+                    &layer.wkv,
+                    (&self.commit_main_x, 0),
+                    (&self.commit_mkv_raw, 0),
+                    1,
+                )?;
+            }
             kernels.encode_hc_proj(
                 &mut cmd,
                 &engine.ones_hc_dim,
@@ -719,16 +845,18 @@ impl Dsv41MetalDSpark {
             );
             cmd.memory_barrier();
 
-            // Wave B: anchor kv_norm || hc_attn sinkhorn || wq_a || draft wkv.
-            kernels.dispatch_rmsnorm(
-                &mut cmd,
-                (&self.commit_mkv_raw, 0),
-                layer.kv_norm.as_binding(),
-                (&self.commit_mkv_normed, 0),
-                cfg.rms_norm_eps,
-                hd,
-                1,
-            );
+            // Wave B: (optional anchor kv_norm) || hc_attn sinkhorn || wq_a || draft wkv.
+            if need_anchor_kv {
+                kernels.dispatch_rmsnorm(
+                    &mut cmd,
+                    (&self.commit_mkv_raw, 0),
+                    layer.kv_norm.as_binding(),
+                    (&self.commit_mkv_normed, 0),
+                    cfg.rms_norm_eps,
+                    hd,
+                    1,
+                );
+            }
             kernels.encode_hc_sinkhorn(
                 &mut cmd,
                 &layer.hc_attn,
@@ -759,19 +887,21 @@ impl Dsv41MetalDSpark {
             )?;
             cmd.memory_barrier();
 
-            // Wave C: anchor rope || q_norm || draft kv_norm.
-            kernels.dispatch_rope_partial(
-                &mut cmd,
-                (&self.commit_mkv_normed, 0),
-                (&rope.cos, 0),
-                (&rope.sin, 0),
-                (&self.pos_ids, 0),
-                1,
-                1,
-                hd,
-                rope_dim,
-                false,
-            );
+            // Wave C: (optional anchor rope) || q_norm || draft kv_norm.
+            if need_anchor_kv {
+                kernels.dispatch_rope_partial(
+                    &mut cmd,
+                    (&self.commit_mkv_normed, 0),
+                    (&rope.cos, 0),
+                    (&rope.sin, 0),
+                    (&self.pos_ids, 0),
+                    1,
+                    1,
+                    hd,
+                    rope_dim,
+                    false,
+                );
+            }
             kernels.dispatch_rmsnorm(
                 &mut cmd,
                 (&self.qr_raw, 0),
@@ -792,13 +922,15 @@ impl Dsv41MetalDSpark {
             );
             cmd.memory_barrier();
 
-            // Wave D: anchor copy -> window_kv[m] || wq_b || draft rope.
-            kernels.fused.copy_bytes_u32(
-                &mut cmd,
-                (&self.commit_mkv_normed, 0),
-                (&self.window_kv[m], anchor_slot as u64 * row_bytes),
-                row_bytes as usize,
-            );
+            // Wave D: (optional anchor copy -> window_kv[m]) || wq_b || draft rope.
+            if need_anchor_kv {
+                kernels.fused.copy_bytes_u32(
+                    &mut cmd,
+                    (&self.commit_mkv_normed, 0),
+                    (&self.window_kv[m], anchor_slot as u64 * row_bytes),
+                    row_bytes as usize,
+                );
+            }
             kernels.dispatch_linear(&mut cmd, &layer.wq_b, (&self.qr, 0), (&self.q, 0), bsz)?;
             kernels.dispatch_rope_partial(
                 &mut cmd,
@@ -942,7 +1074,7 @@ impl Dsv41MetalDSpark {
                 cfg.rms_norm_eps,
             );
             let (_, topk_exp) = cfg.moe_counts_for_layer(cfg.num_hidden_layers + m);
-            kernels.run_moe(
+            let shared_in_sh_out = kernels.run_moe(
                 &mut cmd,
                 &layer.ffn,
                 &engine.absvq_cbs,
@@ -970,17 +1102,32 @@ impl Dsv41MetalDSpark {
                 None,
             )?;
             cmd.memory_barrier();
-            kernels.dispatch_mhc_post(
-                &mut cmd,
-                (&self.h_alt, 0),
-                (&self.sub_out, 0),
-                (&self.ffn_post, 0),
-                (&self.ffn_comb, 0),
-                (&self.h, 0),
-                bsz,
-                hc,
-                d,
-            );
+            if shared_in_sh_out {
+                kernels.glue.mhc_post_add2_bf16(
+                    &mut cmd,
+                    (&self.h_alt, 0),
+                    (&self.sub_out, 0),
+                    (&self.sh_out, 0),
+                    (&self.ffn_post, 0),
+                    (&self.ffn_comb, 0),
+                    (&self.h, 0),
+                    bsz,
+                    hc,
+                    d,
+                );
+            } else {
+                kernels.dispatch_mhc_post(
+                    &mut cmd,
+                    (&self.h_alt, 0),
+                    (&self.sub_out, 0),
+                    (&self.ffn_post, 0),
+                    (&self.ffn_comb, 0),
+                    (&self.h, 0),
+                    bsz,
+                    hc,
+                    d,
+                );
+            }
             cmd.memory_barrier();
         }
 
@@ -1021,6 +1168,7 @@ impl Dsv41MetalDSpark {
         cmd.memory_barrier();
 
         if is_greedy {
+            let need_conf = adaptive_conf_threshold.is_some();
             for s in 0..bsz {
                 let prev_off = (s * size_of::<u32>()) as u64;
                 let next_off = ((s + 1) * size_of::<u32>()) as u64;
@@ -1037,43 +1185,47 @@ impl Dsv41MetalDSpark {
                     mrank,
                 );
                 cmd.memory_barrier();
-                kernels.glue.dspark_confidence_dot(
-                    &mut cmd,
-                    (&self.x_slots, x_slot_off),
-                    (&self.markov_emb, 0),
-                    self.conf_proj.as_binding(),
-                    (&self.conf, 0),
-                    d,
-                    mrank,
-                    s,
-                );
+                if need_conf {
+                    kernels.glue.dspark_confidence_dot(
+                        &mut cmd,
+                        (&self.x_slots, x_slot_off),
+                        (&self.markov_emb, 0),
+                        self.conf_proj.as_binding(),
+                        (&self.conf, 0),
+                        d,
+                        mrank,
+                        s,
+                    );
+                }
                 self.encode_markov_bias_add(kernels, &mut cmd, base_slot_off, vocab)?;
                 cmd.memory_barrier();
-                kernels.dispatch_argmax_f32(
-                    &mut cmd,
-                    (&self.slot_logits_f32, 0),
-                    (&self.draft_toks, next_off),
-                    1,
-                    vocab,
-                );
                 kernels.glue.top2_softmax_probs_f32(
                     &mut cmd,
                     (&self.slot_logits_f32, 0),
+                    (&self.draft_toks, next_off),
                     (&self.top1_probs, 0),
                     (&self.top2_toks, 0),
                     (&self.top2_probs, 0),
                     vocab,
                     s,
                 );
-                cmd.memory_barrier();
+                if s + 1 < bsz {
+                    cmd.memory_barrier();
+                }
             }
             cmd.commit_and_wait()?;
             drop(rope);
             self.kv_len = self.kv_len.max(last_pos + 1);
 
             let mut tokens = self.draft_toks.as_u32()[1..=bsz].to_vec();
-            let conf_raw = &self.conf.as_f32()[..bsz];
-            let mut confidence: Vec<f32> = conf_raw.iter().map(|&c| sigmoid_f32(c)).collect();
+            let mut confidence: Vec<f32> = if need_conf {
+                self.conf.as_f32()[..bsz]
+                    .iter()
+                    .map(|&c| sigmoid_f32(c))
+                    .collect()
+            } else {
+                vec![1.0; bsz]
+            };
             let mut top1_probs = self.top1_probs.as_f32()[..bsz].to_vec();
             let mut top2_tokens = self.top2_toks.as_u32()[..bsz].to_vec();
             let mut top2_probs = self.top2_probs.as_f32()[..bsz].to_vec();

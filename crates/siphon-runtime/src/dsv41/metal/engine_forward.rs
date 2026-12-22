@@ -1763,7 +1763,7 @@ impl Dsv41MetalEngine {
                 cfg.rms_norm_eps,
             );
             let (_, topk_exp) = cfg.moe_counts_for_layer(layer_id);
-            kernels.run_moe(
+            let shared_in_sh_out = kernels.run_moe(
                 &mut cmd,
                 &lw.ffn,
                 &self.absvq_cbs,
@@ -1791,17 +1791,32 @@ impl Dsv41MetalEngine {
                 prof.is_per_phase().then_some((dev.as_ref(), &mut prof)),
             )?;
             cmd.memory_barrier();
-            kernels.dispatch_mhc_post(
-                &mut cmd,
-                (&state.scratch.h_alt, 0),
-                (&state.scratch.sub_out, 0),
-                (&state.scratch.ffn_post, 0),
-                (&state.scratch.ffn_comb, 0),
-                (&state.scratch.h, 0),
-                seq_len,
-                hc,
-                d,
-            );
+            if shared_in_sh_out {
+                kernels.glue.mhc_post_add2_bf16(
+                    &mut cmd,
+                    (&state.scratch.h_alt, 0),
+                    (&state.scratch.sub_out, 0),
+                    (&state.scratch.sh_out, 0),
+                    (&state.scratch.ffn_post, 0),
+                    (&state.scratch.ffn_comb, 0),
+                    (&state.scratch.h, 0),
+                    seq_len,
+                    hc,
+                    d,
+                );
+            } else {
+                kernels.dispatch_mhc_post(
+                    &mut cmd,
+                    (&state.scratch.h_alt, 0),
+                    (&state.scratch.sub_out, 0),
+                    (&state.scratch.ffn_post, 0),
+                    (&state.scratch.ffn_comb, 0),
+                    (&state.scratch.h, 0),
+                    seq_len,
+                    hc,
+                    d,
+                );
+            }
             prof.mark(dev, &mut cmd, "8_mhc_post_ffn")?;
             cmd.memory_barrier();
         }

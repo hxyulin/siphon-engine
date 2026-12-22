@@ -1636,7 +1636,7 @@ impl Dsv41MetalKernels {
             &crate::metal::device::MetalDevice,
             &mut super::profile::MetalPhaseProfiler,
         )>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let n_exp = moe.gate_weight.out_dim();
         let top_n = topk_exp.min(n_exp);
 
@@ -1664,7 +1664,26 @@ impl Dsv41MetalKernels {
             );
 
         // 1. Wave 1 (parallel with caller's `hc_ffn` Sinkhorn!):
-        //    Router GEMM + optional hoisted FWHT(x_in) + FP8 shared gate/up/SwiGLU!
+        //    Router GEMM + optional hoisted FWHT(x_in) ONLY — shared FP8 experts overlap
+        //    later with L1-LSU-bound T16 routed experts (`6a` & `6c`)!
+        let can_overlap_shared_fp8 = matches!(
+            (&moe.shared_w1, &moe.shared_w3, &moe.shared_w2),
+            (
+                MetalLinearWeight::Fp8B32Ue8m0 {
+                    out_dim: n1,
+                    in_dim: k1,
+                    s_stride: ss1,
+                    ..
+                },
+                MetalLinearWeight::Fp8B32Ue8m0 {
+                    out_dim: n3,
+                    in_dim: k3,
+                    s_stride: ss3,
+                    ..
+                },
+                MetalLinearWeight::Fp8B32Ue8m0 { in_dim: k2, .. },
+            ) if n1 == n3 && k1 == k3 && ss1 == ss3 && k1.is_multiple_of(128) && k2.is_multiple_of(128)
+        );
         let inv_t = if (gate_temp - 1.0).abs() < 1e-7 {
             1.0
         } else {
@@ -1676,16 +1695,29 @@ impl Dsv41MetalKernels {
             in_dim,
         } = &moe.gate_weight
         {
-            self.fused.bf16_gemm_f32_scale(
-                cmd,
-                (x_in, 0),
-                data.as_binding(),
-                (router_logits_f32, 0),
-                seq_len,
-                *out_dim,
-                *in_dim,
-                inv_t,
-            );
+            if in_dim.is_multiple_of(128) {
+                self.fp8_fast.bf16_gemm_f32_scale_fast(
+                    cmd,
+                    (x_in, 0),
+                    data.as_binding(),
+                    (router_logits_f32, 0),
+                    seq_len,
+                    *out_dim,
+                    *in_dim,
+                    inv_t,
+                );
+            } else {
+                self.fused.bf16_gemm_f32_scale(
+                    cmd,
+                    (x_in, 0),
+                    data.as_binding(),
+                    (router_logits_f32, 0),
+                    seq_len,
+                    *out_dim,
+                    *in_dim,
+                    inv_t,
+                );
+            }
         } else {
             self.dispatch_linear(
                 cmd,
@@ -1712,39 +1744,26 @@ impl Dsv41MetalKernels {
                 p.mark(dev, cmd, "5c_fwht_x")?;
             }
         }
-        let shared_fp8_launched = match (&moe.shared_w1, &moe.shared_w3) {
-            (
-                MetalLinearWeight::Fp8B32Ue8m0 {
-                    weight: w1,
-                    scale: s1,
-                    out_dim: n1,
-                    in_dim: k1,
-                    s_stride: ss1,
-                },
-                MetalLinearWeight::Fp8B32Ue8m0 {
-                    weight: w3,
-                    scale: s3,
-                    out_dim: n3,
-                    in_dim: k3,
-                    s_stride: ss3,
-                },
-            ) if n1 == n3 && k1 == k3 && ss1 == ss3 => {
-                if k1.is_multiple_of(128) {
-                    self.fp8_fast.gate_up_swiglu_lut_bf16(
-                        cmd,
-                        (x_in, 0),
-                        w1.as_binding(),
-                        s1.as_binding(),
-                        w3.as_binding(),
-                        s3.as_binding(),
-                        (sh_act, 0),
-                        seq_len,
-                        *n1,
-                        *k1,
-                        *ss1,
-                        swiglu_limit,
-                    );
-                } else {
+        let shared_fp8_launched = if can_overlap_shared_fp8 {
+            false
+        } else {
+            match (&moe.shared_w1, &moe.shared_w3) {
+                (
+                    MetalLinearWeight::Fp8B32Ue8m0 {
+                        weight: w1,
+                        scale: s1,
+                        out_dim: n1,
+                        in_dim: k1,
+                        s_stride: ss1,
+                    },
+                    MetalLinearWeight::Fp8B32Ue8m0 {
+                        weight: w3,
+                        scale: s3,
+                        out_dim: n3,
+                        in_dim: k3,
+                        s_stride: ss3,
+                    },
+                ) if n1 == n3 && k1 == k3 && ss1 == ss3 => {
                     self.fused.fp8_b32_gate_up_swiglu_bf16(
                         cmd,
                         (x_in, 0),
@@ -1759,10 +1778,10 @@ impl Dsv41MetalKernels {
                         *ss1,
                         swiglu_limit,
                     );
+                    true
                 }
-                true
+                _ => false,
             }
-            _ => false,
         };
         if shared_fp8_launched && let Some((dev, p)) = prof.as_mut() {
             p.mark(dev, cmd, "5d_shared_w13_swiglu")?;
@@ -1839,7 +1858,41 @@ impl Dsv41MetalKernels {
         let gate_up_grid = ((inter as u32).div_ceil(4), top_n as u32, seq_len as u32);
         let gate_up_csr_grid = ((inter as u32).div_ceil(4), max_unique, 1);
 
-        // 2. Routed experts Gate + Up + Clamped SwiGLU.
+        // 2. Routed experts Gate + Up + Clamped SwiGLU (overlapped with shared_w13 FP8!).
+        if can_overlap_shared_fp8
+            && let (
+                MetalLinearWeight::Fp8B32Ue8m0 {
+                    weight: w1,
+                    scale: s1,
+                    out_dim: n1,
+                    in_dim: k1,
+                    s_stride: ss1,
+                },
+                MetalLinearWeight::Fp8B32Ue8m0 {
+                    weight: w3,
+                    scale: s3,
+                    ..
+                },
+            ) = (&moe.shared_w1, &moe.shared_w3)
+        {
+            self.fp8_fast.gate_up_swiglu_lut_bf16(
+                cmd,
+                (x_in, 0),
+                w1.as_binding(),
+                s1.as_binding(),
+                w3.as_binding(),
+                s3.as_binding(),
+                (sh_act, 0),
+                seq_len,
+                *n1,
+                *k1,
+                *ss1,
+                swiglu_limit,
+            );
+            if let Some((dev, p)) = prof.as_mut() {
+                p.mark(dev, cmd, "5d_shared_w13_swiglu")?;
+            }
+        }
         match (&moe.experts_w1, &moe.experts_w3) {
             (MetalExpertWeight::Bf16 { data: wg }, MetalExpertWeight::Bf16 { data: wu }) => {
                 let pso = self
@@ -2511,13 +2564,41 @@ impl Dsv41MetalKernels {
             }
         }
 
-        // 4. Shared expert + residual add into `out`.
+        // 4. Shared expert + residual add into `out` (or overlapped into `sh_out` for fused mhc_post_add2!).
         if let Some((dev, p)) = prof.as_mut() {
             let lbl = match &moe.experts_w2 {
                 MetalExpertWeight::T16 { k_bits, .. } => format!("6c_t16_k{k_bits}_w2_combine"),
                 _ => "6c_moe_w2_combine".to_owned(),
             };
             p.mark(dev, cmd, &lbl)?;
+        }
+        if can_overlap_shared_fp8
+            && let MetalLinearWeight::Fp8B32Ue8m0 {
+                weight: w2,
+                scale: s2,
+                out_dim: n2,
+                in_dim: k2,
+                s_stride: ss2,
+            } = &moe.shared_w2
+        {
+            // Runs CONCURRENTLY with `6c_t16_w2_combine` (disjoint outputs `out` vs `sh_out`,
+            // ZERO barrier between them!) — caller's barrier + `mhc_post_add2_bf16` sums both!
+            self.fp8_fast.gemm_2r_bf16(
+                cmd,
+                (sh_act, 0),
+                w2.as_binding(),
+                s2.as_binding(),
+                (sh_out, 0),
+                seq_len,
+                *n2,
+                *k2,
+                *ss2,
+                false,
+            );
+            if let Some((dev, p)) = prof {
+                p.mark(dev, cmd, "7_shared_w2_add")?;
+            }
+            return Ok(true);
         }
         cmd.memory_barrier();
         if !shared_fp8_launched {
@@ -2576,7 +2657,7 @@ impl Dsv41MetalKernels {
         if let Some((dev, p)) = prof {
             p.mark(dev, cmd, "7_shared_w2_add")?;
         }
-        Ok(())
+        Ok(false)
     }
 
     fn absvq_gate_up_pipes<'a>(

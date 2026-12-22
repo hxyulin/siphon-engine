@@ -38,6 +38,10 @@ pub struct Dsv41MetalSpecSession {
     rng: u64,
     adaptive_conf_threshold: Option<f32>,
     dspark_next_k: usize,
+    /// Deferred `(start_pos, n_accepted, from_last_tap)` DSpark SWA commit folded into the
+    /// start of the next `draft_block_metal_with_pending` command buffer to eliminate a separate
+    /// post-verify GPU submit+wait roundtrip.
+    pending_dspark_commit: Option<(usize, usize, bool)>,
     anchor_tok: Option<u32>,
     stats: Dsv41SpecStats,
 }
@@ -76,6 +80,7 @@ impl Dsv41MetalSpecSession {
             rng: 0x1234_5678_9abc_def0,
             adaptive_conf_threshold: None,
             dspark_next_k,
+            pending_dspark_commit: None,
             anchor_tok: None,
             stats: Dsv41SpecStats::default(),
         })
@@ -154,6 +159,7 @@ impl Dsv41MetalSpecSession {
             .config()
             .dspark_block_size
             .clamp(1, DEFAULT_TILE8_MAX_DRAFT);
+        self.pending_dspark_commit = None;
         self.anchor_tok = None;
         self.stats = Dsv41SpecStats::default();
     }
@@ -168,6 +174,21 @@ impl Dsv41MetalSpecSession {
         }
     }
 
+    fn flush_pending_dspark_commit(&mut self) -> Result<()> {
+        if let Some((start_pos, n_acc, from_last_tap)) = self.pending_dspark_commit.take()
+            && self.mode.uses_dspark()
+            && let Some(ref mut dspark) = self.dspark
+        {
+            let taps = if from_last_tap {
+                &self.state.last_dspark_tap
+            } else {
+                &self.state.scratch.dspark_taps
+            };
+            dspark.commit_accepted_metal(&self.engine, taps, n_acc, start_pos)?;
+        }
+        Ok(())
+    }
+
     fn forward_target(
         &mut self,
         tokens: &[u32],
@@ -176,6 +197,7 @@ impl Dsv41MetalSpecSession {
         fwd_mode: MetalForwardMode,
         count_time: bool,
     ) -> Result<FastMetalStageResult> {
+        self.flush_pending_dspark_commit()?;
         let t0 = Instant::now();
         let res = self.engine.forward_stage_metal_internal(
             &mut self.state,
@@ -355,11 +377,19 @@ impl Dsv41MetalSpecSession {
                         tile8_cap
                     };
                     let req_k = self.dspark_next_k.min(tree_max_primary).max(1);
+                    let pending = self.pending_dspark_commit.take().map(|(sp, n, use_last)| {
+                        let buf = if use_last {
+                            &self.state.last_dspark_tap
+                        } else {
+                            &self.state.scratch.dspark_taps
+                        };
+                        (buf, n, sp)
+                    });
                     let dspark = self
                         .dspark
                         .as_mut()
                         .ok_or_else(|| anyhow::anyhow!("Metal DSpark drafter not initialized"))?;
-                    let mut d_out = dspark.draft_block_metal_with_len(
+                    let mut d_out = dspark.draft_block_metal_with_pending(
                         &self.engine,
                         anchor_tok,
                         &self.state.last_dspark_tap,
@@ -368,6 +398,7 @@ impl Dsv41MetalSpecSession {
                         self.sampling.temperature,
                         self.adaptive_conf_threshold,
                         &mut self.rng,
+                        pending,
                     )?;
                     self.dspark_next_k =
                         apply_dspark_metal_adaptive(&mut d_out, base_bsz, tree_max_primary);
@@ -537,23 +568,14 @@ impl Dsv41MetalSpecSession {
             if committed_alt {
                 self.state.last_dspark_tap.as_bytes_mut()[..row_bytes]
                     .copy_from_slice(&self.state.scratch.dspark_taps.as_bytes()[..row_bytes]);
-                dspark.commit_accepted_metal(
-                    &self.engine,
-                    &self.state.last_dspark_tap,
-                    1,
-                    start_pos + committed_primary,
-                )?;
+                self.pending_dspark_commit = Some((start_pos + committed_primary, 1, true));
             } else {
-                dspark.commit_accepted_metal(
-                    &self.engine,
-                    &self.state.scratch.dspark_taps,
-                    committed_primary,
-                    start_pos,
-                )?;
                 let last_off = (committed_primary - 1) * row_bytes;
                 self.state.last_dspark_tap.as_bytes_mut()[..row_bytes].copy_from_slice(
                     &self.state.scratch.dspark_taps.as_bytes()[last_off..last_off + row_bytes],
                 );
+                let _ = dspark;
+                self.pending_dspark_commit = Some((start_pos, committed_primary, false));
             }
         }
 
