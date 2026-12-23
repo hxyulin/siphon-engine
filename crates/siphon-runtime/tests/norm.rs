@@ -122,14 +122,20 @@ fn unweighted_rms_norm_bf16_matches_cpu() -> anyhow::Result<()> {
         .collect();
     let want_bf16: Vec<bf16> = want_f32.iter().map(|&v| bf16::from_f32(v)).collect();
 
+    // Ones after the output rows must survive the call.
     let x = stream.clone_htod(&x_host)?;
-    let mut got_f32 = stream.alloc_zeros::<f32>(3 * HIDDEN)?;
-    norm.unweighted_rms_norm_bf16(stream, &x, &mut got_f32, EPS)?;
-    assert_f32_within_ulps("f32 rows", &stream.clone_dtoh(&got_f32)?, &want_f32, 16);
+    let end = 3 * HIDDEN;
+    let mut out = stream.clone_htod(&vec![1f32; 2 * end])?;
+    norm.unweighted_rms_norm_bf16(stream, &x, &mut out.slice_mut(..end), EPS)?;
+    let got = stream.clone_dtoh(&out)?;
+    assert_f32_within_ulps("f32 rows", &got[..end], &want_f32, 16);
+    assert_f32_exact("after the f32 rows", &got[end..], &vec![1.0; end]);
 
-    let mut got_bf16 = stream.alloc_zeros::<bf16>(3 * HIDDEN)?;
-    norm.unweighted_rms_norm_bf16_to_bf16(stream, &x, &mut got_bf16, EPS)?;
-    assert_bf16_close("bf16 rows", &stream.clone_dtoh(&got_bf16)?, &want_bf16, 1);
+    let mut out = stream.clone_htod(&vec![bf16::ONE; 2 * end])?;
+    norm.unweighted_rms_norm_bf16_to_bf16(stream, &x, &mut out.slice_mut(..end), EPS)?;
+    let got = stream.clone_dtoh(&out)?;
+    assert_bf16_close("bf16 rows", &got[..end], &want_bf16, 1);
+    assert_bf16_close("after the bf16 rows", &got[end..], &vec![bf16::ONE; end], 0);
     Ok(())
 }
 
