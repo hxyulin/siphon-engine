@@ -50,16 +50,18 @@ pub use laminar_core::dsl::{
     T16_GAUSS_INV_RMS_F64, T16_GAUSS_LUT_256_I8, T16_GAUSS_S10_FLAG, T16_GAUSS_S12_FLAG,
     T16_INV_RMS_F32, T16_INV_RMS_F64, T16_METAL_PAIR_LUT_MAGIC, T16_METAL_PAIR12_I8_LUT_MAGIC,
     T16_METAL_PAIR12_LUT_MAGIC, T16_METAL_QUAD_LUT_MAGIC, T16_MUL, T16_S12_STATE_BITS,
-    T16_SCALE_UE4M4_FLAG, T16_STATE_BITS, TargetArch, build_t12_metal_pair_lut_16k_i8_raw_bytes,
-    build_t12_metal_pair_lut_32k_raw_bytes, build_t12_metal_pair_lut_bytes,
-    build_t12_metal_pair_lut_i8_bytes, build_t16_metal_lut_bytes, build_t16_metal_lut_bytes_gauss,
-    build_t16_metal_pair_lut_8k_raw_bytes, build_t16_metal_pair_lut_8k_raw_bytes_gauss,
-    build_t16_metal_pair_lut_bytes, build_t16_metal_pair_lut_bytes_gauss, canonical_core_programs,
+    T16_SCALE_UE4M4_FLAG, T16_STATE_BITS, TURBOQUANT_KERNEL_NAMES, TargetArch,
+    build_t12_metal_pair_lut_16k_i8_raw_bytes, build_t12_metal_pair_lut_32k_raw_bytes,
+    build_t12_metal_pair_lut_bytes, build_t12_metal_pair_lut_i8_bytes, build_t16_metal_lut_bytes,
+    build_t16_metal_lut_bytes_gauss, build_t16_metal_pair_lut_8k_raw_bytes,
+    build_t16_metal_pair_lut_8k_raw_bytes_gauss, build_t16_metal_pair_lut_bytes,
+    build_t16_metal_pair_lut_bytes_gauss, canonical_core_programs,
     emit_canonical_decoder_cuda_source, emit_canonical_decoder_metal_source,
     emit_canonical_decoder_vulkan_shaders, emit_canonical_rust_param_structs,
-    emit_dosa_indexer_cuda_source, emit_dosa_indexer_metal_source,
-    select_canonical_decoder_programs, t16_decode_i8, t16_f32_to_ue4m4, t16_gauss_decode_i8,
-    t16_ue4m4_to_f16_bits, t16_ue4m4_to_f32, verify_lowered_source,
+    emit_dosa_indexer_cuda_source, emit_dosa_indexer_metal_source, emit_turboquant_cuda_source,
+    emit_turboquant_metal_source, select_canonical_decoder_programs, t16_decode_i8,
+    t16_f32_to_ue4m4, t16_gauss_decode_i8, t16_ue4m4_to_f16_bits, t16_ue4m4_to_f32,
+    verify_lowered_source,
 };
 pub use nvrtc::{CudaJitCompiler, ENV_JIT_COMPILER, ENV_NVRTC_PATH, nvrtc_version};
 pub use profile::{
@@ -631,5 +633,22 @@ mod tests {
         let mg = canonical_bundle_spec_for_muse_glimmer();
         assert!(!mg.include_frontier_ops);
         assert_eq!(mg.moe, CanonicalMoeKind::None);
+    }
+
+    #[test]
+    fn emits_turboquant_cuda_and_metal_sources() {
+        let cuda_src =
+            emit_turboquant_cuda_source(TargetArch::CudaSm120a).expect("emit TurboQuant CUDA");
+        let metal_src = emit_turboquant_metal_source().expect("emit TurboQuant Metal");
+        for name in TURBOQUANT_KERNEL_NAMES {
+            assert!(
+                cuda_src.contains(name),
+                "missing `{name}` in emitted TurboQuant CUDA source"
+            );
+            assert!(
+                metal_src.contains(name),
+                "missing `{name}` in emitted TurboQuant Metal source"
+            );
+        }
     }
 }

@@ -68,6 +68,7 @@ pub mod sam_lookup;
 pub mod t16;
 pub mod t16_simd;
 mod t16_simd_affinity;
+pub mod turboquant;
 pub mod weight_loader;
 
 #[cfg(target_os = "macos")]
@@ -91,6 +92,8 @@ pub mod ops;
 pub mod qwen4;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub mod spec;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub mod turboquant_cuda;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub mod vision;
 #[cfg(any(target_os = "linux", target_os = "windows"))]

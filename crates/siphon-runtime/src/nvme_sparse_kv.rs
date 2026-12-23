@@ -24,6 +24,7 @@ use anyhow::{Context as _, Result, ensure};
 use half::bf16;
 
 use crate::nvfp4_host::{E2M1_LUT, fp8_e4m3_to_f32};
+use crate::turboquant::{TurboQuantFormat, decode_turboquant_f32, encode_turboquant_f32};
 
 /// NVMe 4 KiB disk sector/page alignment in bytes.
 pub const NVME_BLOCK_ALIGN: usize = 4096;
@@ -57,6 +58,15 @@ pub enum NvmeKvBlockFormat {
     Nvfp4B16 { head_dim: usize },
     /// FP8 E4M3FN (`head_dim` bytes/token; e.g., `512 B/tok`, `8` tokens/block = `4096 B`).
     Fp8E4m3 { head_dim: usize },
+    /// `TurboQuant` 3-bit RHT + Gaussian Lloyd-Max (`196 B/tok` at `d=512`, `3.0625 bpp`,
+    /// `20` tokens per 4 KiB NVMe page — `+43%` denser than NVFP4).
+    TurboQuant3 { head_dim: usize },
+    /// `TurboQuant` 2-bit RHT + Gaussian Lloyd-Max + 1-bit QJL unbiased residual (`200 B/tok`
+    /// at `d=512`, `3.125 bpp`, `20` tokens per 4 KiB NVMe page).
+    TurboQuant2Qjl { head_dim: usize },
+    /// `TurboQuant` 3-bit RHT + Gaussian Lloyd-Max + 1-bit QJL unbiased residual (`264 B/tok`
+    /// at `d=512`, `4.125 bpp`, `15` tokens per 4 KiB NVMe page).
+    TurboQuant3Qjl { head_dim: usize },
 }
 
 impl NvmeKvBlockFormat {
@@ -67,7 +77,10 @@ impl NvmeKvBlockFormat {
             Self::Fp32 { head_dim }
             | Self::Bf16 { head_dim }
             | Self::Nvfp4B16 { head_dim }
-            | Self::Fp8E4m3 { head_dim } => head_dim,
+            | Self::Fp8E4m3 { head_dim }
+            | Self::TurboQuant3 { head_dim }
+            | Self::TurboQuant2Qjl { head_dim }
+            | Self::TurboQuant3Qjl { head_dim } => head_dim,
         }
     }
 
@@ -79,10 +92,14 @@ impl NvmeKvBlockFormat {
             Self::Bf16 { head_dim } => head_dim * 2,
             Self::Nvfp4B16 { head_dim } => (head_dim / 2) + (head_dim / 16),
             Self::Fp8E4m3 { head_dim } => head_dim,
+            Self::TurboQuant3 { head_dim } => TurboQuantFormat::Tq3.token_bytes(head_dim),
+            Self::TurboQuant2Qjl { head_dim } => TurboQuantFormat::Tq2Qjl.token_bytes(head_dim),
+            Self::TurboQuant3Qjl { head_dim } => TurboQuantFormat::Tq3Qjl.token_bytes(head_dim),
         }
     }
 
-    /// Validates format invariants (`head_dim > 0`, and multiple of 16 for `Nvfp4B16`).
+    /// Validates format invariants (`head_dim > 0`, multiple of 16 for `Nvfp4B16`, multiple of 64
+    /// for `TurboQuant*`).
     pub fn validate(&self) -> Result<()> {
         let hd = self.head_dim();
         ensure!(hd > 0, "NvmeKvBlockFormat head_dim must be positive");
@@ -91,6 +108,12 @@ impl NvmeKvBlockFormat {
                 hd.is_multiple_of(16),
                 "NvmeKvBlockFormat::Nvfp4B16 head_dim ({hd}) must be a multiple of 16"
             );
+        }
+        if matches!(
+            self,
+            Self::TurboQuant3 { .. } | Self::TurboQuant2Qjl { .. } | Self::TurboQuant3Qjl { .. }
+        ) {
+            TurboQuantFormat::validate_head_dim(hd)?;
         }
         Ok(())
     }
@@ -138,6 +161,13 @@ impl NvmeKvBlockFormat {
                     }
                 }
             }
+            Self::TurboQuant3 { .. } => encode_turboquant_f32(TurboQuantFormat::Tq3, src, dst),
+            Self::TurboQuant2Qjl { .. } => {
+                encode_turboquant_f32(TurboQuantFormat::Tq2Qjl, src, dst);
+            }
+            Self::TurboQuant3Qjl { .. } => {
+                encode_turboquant_f32(TurboQuantFormat::Tq3Qjl, src, dst);
+            }
         }
     }
 
@@ -177,6 +207,13 @@ impl NvmeKvBlockFormat {
                         out_grp[2 * j + 1] = E2M1_LUT[usize::from(byte >> 4)] * sc;
                     }
                 }
+            }
+            Self::TurboQuant3 { .. } => decode_turboquant_f32(TurboQuantFormat::Tq3, src, dst),
+            Self::TurboQuant2Qjl { .. } => {
+                decode_turboquant_f32(TurboQuantFormat::Tq2Qjl, src, dst);
+            }
+            Self::TurboQuant3Qjl { .. } => {
+                decode_turboquant_f32(TurboQuantFormat::Tq3Qjl, src, dst);
             }
         }
     }
@@ -2112,5 +2149,105 @@ mod tests {
         assert!(stats.nvme_reads > 0);
         assert!(stats.prefetched_blocks > 0);
         assert!(stats.prefetch_hits > 0);
+    }
+
+    #[test]
+    fn turboquant_nvme_4k_page_density_evict_gather_and_quality() {
+        // Verify 4 KiB page packing densities at head_dim = 512:
+        // - Tq3:    196 B/tok -> 20 tokens/page (3920 B <= 4096 B, +42.9% vs NVFP4's 14 tok/page)
+        // - Tq2Qjl: 200 B/tok -> 20 tokens/page (4000 B <= 4096 B)
+        // - Tq3Qjl: 264 B/tok -> 15 tokens/page (3960 B <= 4096 B)
+        let cases = [
+            (
+                NvmeKvBlockFormat::TurboQuant3 { head_dim: 512 },
+                196usize,
+                20usize,
+                0.96f64,
+            ),
+            (
+                NvmeKvBlockFormat::TurboQuant2Qjl { head_dim: 512 },
+                200usize,
+                20usize,
+                0.90f64,
+            ),
+            (
+                NvmeKvBlockFormat::TurboQuant3Qjl { head_dim: 512 },
+                264usize,
+                15usize,
+                0.96f64,
+            ),
+        ];
+
+        for (format, expected_tok_b, block_tokens, min_cos) in cases {
+            assert_eq!(format.token_bytes(), expected_tok_b);
+            assert!(block_tokens * expected_tok_b <= 4096);
+            assert!((block_tokens + 1) * expected_tok_b > 4096);
+
+            let dir = tempfile::tempdir().unwrap();
+            let cfg = NvmeSparseKvConfig {
+                backing_dir: dir.path().to_path_buf(),
+                block_tokens,
+                ram_lru_budget_bytes: 2 * block_tokens * expected_tok_b, // force NVMe spills
+                io_workers: 2,
+                format,
+            };
+            assert_eq!(cfg.aligned_block_bytes(), 4096);
+            let pool = NvmeSparseKvPool::open(cfg).unwrap();
+
+            let n_toks = block_tokens * 5 + 7;
+            let mut orig = vec![0.0f32; n_toks * 512];
+            let mut state = 0x5451_4E56_4D45_0001u64;
+            for t in 0..n_toks {
+                for d in 0..512 {
+                    state = state
+                        .wrapping_mul(6_364_136_223_846_793_005)
+                        .wrapping_add(1_442_695_040_888_963_407);
+                    let mut v = (((state >> 40) as f32) / 16_777_216.0 - 0.5) * 2.0;
+                    if d % 64 == 5 {
+                        v *= 25.0; // heavy outlier channel
+                    }
+                    orig[t * 512 + d] = v;
+                }
+            }
+            let mut packed = vec![0u8; n_toks * expected_tok_b];
+            for t in 0..n_toks {
+                format.encode_f32_token(
+                    &orig[t * 512..(t + 1) * 512],
+                    &mut packed[t * expected_tok_b..(t + 1) * expected_tok_b],
+                );
+            }
+            pool.append_tokens(2, 0, &packed).unwrap();
+            assert_eq!(pool.layer_len(2), n_toks);
+
+            // Cold gather from evicted early blocks + warm tail block.
+            let query: Vec<u32> = vec![0, 3, (block_tokens as u32) + 2, (n_toks - 1) as u32];
+            let mut gathered = vec![0u8; query.len() * expected_tok_b];
+            pool.gather_tokens(2, &query, &mut gathered).unwrap();
+            let mut decoded = vec![0.0f32; 512];
+            for (qi, &pos) in query.iter().enumerate() {
+                let src = &orig[pos as usize * 512..(pos as usize + 1) * 512];
+                format.decode_f32_token(
+                    &gathered[qi * expected_tok_b..(qi + 1) * expected_tok_b],
+                    &mut decoded,
+                );
+                let (mut dot, mut ns, mut nd) = (0.0f64, 0.0f64, 0.0f64);
+                for (&a, &b) in src.iter().zip(&decoded) {
+                    dot += f64::from(a) * f64::from(b);
+                    ns += f64::from(a) * f64::from(a);
+                    nd += f64::from(b) * f64::from(b);
+                }
+                let cos = dot / (ns.sqrt() * nd.sqrt());
+                assert!(
+                    cos >= min_cos,
+                    "{format:?} pos={pos} decoded cosine {cos:.5} < {min_cos}"
+                );
+            }
+
+            // Truncate across a block boundary and verify exact rollback length.
+            let trunc = block_tokens * 2 + 3;
+            pool.truncate(2, trunc).unwrap();
+            assert_eq!(pool.layer_len(2), trunc);
+            assert!(pool.stats().nvme_reads > 0);
+        }
     }
 }
