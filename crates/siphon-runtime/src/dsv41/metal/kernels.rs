@@ -2097,8 +2097,29 @@ impl Dsv41MetalKernels {
             n_exp
         };
 
+        let moe_spec_cfg = crate::moe_spec::MoeSpecConfig::from_env();
+        let moe_spec_applied = need_csr
+            && !fused_t1_csr
+            && csr_n_exp <= 512
+            && seq_len * top_n <= 512
+            && moe_spec_cfg.should_apply(seq_len, top_n);
         if need_csr && !fused_t1_csr {
-            if csr_n_exp <= 512 {
+            if moe_spec_applied {
+                self.fast.moe_csr_group_budget_u32(
+                    cmd,
+                    (topk_ids, 0),
+                    (topk_weights, 0),
+                    (&csr.unique_expert_ids, 0),
+                    (&csr.csr_offsets, 0),
+                    (&csr.sorted_tok_slot, 0),
+                    (&csr.num_unique_out, 0),
+                    seq_len,
+                    top_n,
+                    csr_n_exp,
+                    moe_spec_cfg.effective_budget(top_n),
+                    moe_spec_cfg.renorm,
+                );
+            } else if csr_n_exp <= 512 {
                 self.fast.moe_csr_group_u32(
                     cmd,
                     (topk_ids, 0),
@@ -2123,7 +2144,13 @@ impl Dsv41MetalKernels {
             }
             cmd.memory_barrier();
         }
-        let max_unique = (seq_len * top_n).min(csr_n_exp) as u32;
+        let max_unique = if moe_spec_applied {
+            (seq_len * top_n)
+                .min(csr_n_exp)
+                .min(moe_spec_cfg.effective_budget(top_n)) as u32
+        } else {
+            (seq_len * top_n).min(csr_n_exp) as u32
+        };
         let gate_up_grid = ((inter as u32).div_ceil(4), top_n as u32, seq_len as u32);
         let gate_up_csr_grid = ((inter as u32).div_ceil(4), max_unique, 1);
 
@@ -2785,6 +2812,17 @@ impl Dsv41MetalKernels {
                     && inter.is_multiple_of(256)
                     && csr.w2_slot_out.len() >= slot_bytes_needed;
                 let (eh_bind, pre_rot) = if self.fwht256_bf16.is_some() {
+                    if moe_spec_applied && (use_t16_prefill_sorted || use_t16_verify_w2) {
+                        // Pruned draft slots are absent from the CSR, so `w2_ep` skips writing
+                        // their rows in `w2_slot_out`. Zero `w2_slot_out` concurrently with
+                        // `6b_fwht_eh` before the barrier so `slot_combine_bf16` sums clean 0.0s.
+                        self.glue.fill_i32(
+                            cmd,
+                            (&csr.w2_slot_out, 0),
+                            slot_bytes_needed / size_of::<i32>(),
+                            0,
+                        );
+                    }
                     if use_t16_verify_w2 {
                         self.t16_verify.fwht256_bf16_to_f16(
                             cmd,

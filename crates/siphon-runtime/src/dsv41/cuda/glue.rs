@@ -989,6 +989,114 @@ extern "C" __global__ void dsv41_top2_softmax_probs_f32(
         out_top2_prob[out_idx] = (vocab > 1u) ? (expf(row_second - row_max) * inv) : 0.0f;
     }
 }
+
+__device__ __forceinline__ unsigned int dsv41_hash_u32(
+    unsigned int seed_lo,
+    unsigned int seed_hi,
+    unsigned int slot_idx,
+    unsigned int idx
+) {
+    unsigned int h = seed_lo ^ (idx * 0x9e3779b1u) ^ (slot_idx * 0x85ebca77u);
+    h ^= h >> 16u;
+    h *= 0x7feb352du;
+    h ^= seed_hi ^ (slot_idx * 0xc2b2ae35u);
+    h ^= h >> 15u;
+    h *= 0x846ca68bu;
+    h ^= h >> 16u;
+    return h;
+}
+
+__device__ __forceinline__ float dsv41_gumbel_noise(
+    unsigned int seed_lo,
+    unsigned int seed_hi,
+    unsigned int slot_idx,
+    unsigned int idx
+) {
+    unsigned int h = dsv41_hash_u32(seed_lo, seed_hi, slot_idx, idx);
+    float u = (float)(h >> 8u) * (1.0f / 16777216.0f);
+    if (u < 1e-7f) u = 1e-7f;
+    if (u > 1.0f - 1e-7f) u = 1.0f - 1e-7f;
+    return -logf(-logf(u));
+}
+
+extern "C" __global__ void dsv41_gumbel_sample_softmax_prob_f32(
+    const float* __restrict__ logits,
+    unsigned int* __restrict__ out_tok,
+    float* __restrict__ out_prob,
+    unsigned int vocab,
+    unsigned int slot_idx,
+    float inv_temp,
+    unsigned int seed_lo,
+    unsigned int seed_hi
+) {
+    __shared__ float s_max[256];
+    __shared__ float s_score[256];
+    __shared__ unsigned int s_id[256];
+    __shared__ float s_sum[256];
+
+    unsigned int tid = threadIdx.x;
+    float neg_inf = __int_as_float(0xff800000);
+    float max_l = neg_inf;
+    float best_score = neg_inf;
+    unsigned int best_id = 0u;
+
+    for (unsigned int i = tid; i < vocab; i += 256u) {
+        float v = logits[i];
+        if (v > max_l) {
+            max_l = v;
+        }
+        float score = fmaf(v, inv_temp, dsv41_gumbel_noise(seed_lo, seed_hi, slot_idx, i));
+        if (score > best_score || (score == best_score && i < best_id)) {
+            best_score = score;
+            best_id = i;
+        }
+    }
+    s_max[tid] = max_l;
+    s_score[tid] = best_score;
+    s_id[tid] = best_id;
+    __syncthreads();
+
+    for (unsigned int off = 128u; off > 0u; off >>= 1u) {
+        if (tid < off) {
+            if (s_max[tid + off] > s_max[tid]) {
+                s_max[tid] = s_max[tid + off];
+            }
+            float bs = s_score[tid + off];
+            unsigned int bi = s_id[tid + off];
+            if (bs > s_score[tid] || (bs == s_score[tid] && bi < s_id[tid])) {
+                s_score[tid] = bs;
+                s_id[tid] = bi;
+            }
+        }
+        __syncthreads();
+    }
+
+    float row_max = s_max[0];
+    unsigned int win_id = s_id[0];
+    __syncthreads();
+
+    float sum_e = 0.0f;
+    for (unsigned int i = tid; i < vocab; i += 256u) {
+        float dd = logits[i] - row_max;
+        if (dd > -18.0f) {
+            sum_e += expf(dd);
+        }
+    }
+    s_sum[tid] = sum_e;
+    __syncthreads();
+
+    for (unsigned int off = 128u; off > 0u; off >>= 1u) {
+        if (tid < off) {
+            s_sum[tid] += s_sum[tid + off];
+        }
+        __syncthreads();
+    }
+    if (tid == 0u) {
+        out_tok[0] = win_id;
+        float tok_d = (win_id < vocab) ? (logits[win_id] - row_max) : -1e30f;
+        out_prob[slot_idx] = (s_sum[0] > 0.0f) ? (expf(tok_d) / s_sum[0]) : 0.0f;
+    }
+}
 "#;
 
 pub(super) struct Dsv41CudaGlueKernels {
@@ -1019,6 +1127,7 @@ pub(super) struct Dsv41CudaGlueKernels {
     pub(super) fill_dense_kv_idxs: CudaFunction,
     pub(super) dspark_confidence_dot: CudaFunction,
     pub(super) top2_softmax_probs_f32: CudaFunction,
+    pub(super) gumbel_sample_softmax_prob_f32: CudaFunction,
     pub(super) dfly2_mtp_fusion_bf16: CudaFunction,
     pub(super) dfly2_gated_block_attn_bf16: CudaFunction,
     pub(super) build_swa_plus_topk_idxs_i32_devlen: CudaFunction,
@@ -1075,6 +1184,7 @@ impl Dsv41CudaGlueKernels {
             fill_dense_kv_idxs: req("dsv41_fill_dense_kv_idxs")?,
             dspark_confidence_dot: req("dsv41_dspark_confidence_dot")?,
             top2_softmax_probs_f32: req("dsv41_top2_softmax_probs_f32")?,
+            gumbel_sample_softmax_prob_f32: req("dsv41_gumbel_sample_softmax_prob_f32")?,
             dfly2_mtp_fusion_bf16: req("dsv41_dfly2_mtp_fusion_bf16")?,
             dfly2_gated_block_attn_bf16: req("dsv41_dfly2_gated_block_attn_bf16")?,
             build_swa_plus_topk_idxs_i32_devlen: req("dsv41_build_swa_plus_topk_idxs_i32_devlen")?,

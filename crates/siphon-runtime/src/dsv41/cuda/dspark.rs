@@ -19,11 +19,10 @@ use crate::dsv41::weights::SafetensorsShardIndex;
 use crate::dsv41::{DSparkDraftOutput, Dsv41Config, Dsv41MtpLayerWeights};
 use crate::dsv41_pack::Dsv41QuantManifest;
 use crate::gpu::{GpuArchCaps, capture_graph};
-use crate::host_sampling::sample_logits_host;
+use crate::host_sampling::splitmix64;
 use crate::prompt_lookup::DEFAULT_TILE8_MAX_DRAFT;
 use anyhow::{Result, ensure};
 use cudarc::driver::{CudaSlice, CudaStream, DevicePtr as _};
-use siphon::SamplingParams;
 use siphon_kernels::CanonicalBundleSpec;
 use std::path::Path;
 use std::sync::atomic::Ordering;
@@ -152,6 +151,7 @@ pub struct Dsv41CudaDSpark {
     top1_probs_gpu: CudaSlice<f32>,
     top2_toks_gpu: CudaSlice<u32>,
     top2_probs_gpu: CudaSlice<f32>,
+    return_stochastic_logits: bool,
 }
 
 impl Dsv41CudaDSpark {
@@ -428,6 +428,7 @@ impl Dsv41CudaDSpark {
             top1_probs_gpu: stream.alloc_zeros::<f32>(bsz)?,
             top2_toks_gpu: stream.alloc_zeros::<u32>(bsz)?,
             top2_probs_gpu: stream.alloc_zeros::<f32>(bsz)?,
+            return_stochastic_logits: true,
             arch_caps: engine.gpu().arch_caps(),
             bundle_spec: engine.bundle_spec.clone(),
             shared_kernels: Arc::clone(&engine.kernels),
@@ -456,6 +457,21 @@ impl Dsv41CudaDSpark {
     /// Enables or disables CUDA Graph capture & replay on this DSpark drafter.
     pub fn set_cuda_graph_enabled(&mut self, enabled: bool) {
         self.cuda_graph_enabled = enabled;
+    }
+
+    /// Controls whether stochastic (`temperature > 0`) drafting copies per-slot FP32 logits back
+    /// to host memory in [`DSparkDraftOutput::logits`].
+    ///
+    /// Enabled (`true`) by default for exact coupled verification; disabling it (`false`) skips
+    /// both the per-slot DtoD copy and the `bsz * vocab * 4 B` DtoH readback.
+    pub fn set_return_stochastic_logits(&mut self, enabled: bool) {
+        self.return_stochastic_logits = enabled;
+    }
+
+    /// Returns whether stochastic drafting copies per-slot FP32 logits back to host memory.
+    #[must_use]
+    pub const fn return_stochastic_logits(&self) -> bool {
+        self.return_stochastic_logits
     }
 
     /// Clears all cached CUDA graphs on this DSpark drafter.
@@ -1371,15 +1387,18 @@ impl Dsv41CudaDSpark {
             let draft_toks_base = self.draft_toks_gpu.device_ptr(stream).0;
             let base_logits_f32_base = self.base_logits_f32_gpu.device_ptr(stream).0;
             let x_slots_base = self.x_slots_gpu.device_ptr(stream).0;
-            let sampling = SamplingParams {
-                temperature,
-                ..SamplingParams::default()
-            };
-            let mut toks = Vec::with_capacity(bsz);
-            let mut logits_rows = Vec::with_capacity(bsz);
+            let slot_bytes = vocab * size_of::<f32>();
+            let inv_temp = 1.0_f32 / temperature.max(1e-6);
+            let seed = splitmix64(rng);
+            let seed_lo = seed as u32;
+            let seed_hi = (seed >> 32) as u32;
+            let need_logits = self.return_stochastic_logits;
+
+            // Zero-sync GPU Gumbel-Max stochastic Markov walk across all `bsz` slots.
             for s in 0..bsz {
                 let prev_tok_ptr = draft_toks_base + (s * size_of::<u32>()) as u64;
-                let base_slot_ptr = base_logits_f32_base + (s * vocab * size_of::<f32>()) as u64;
+                let next_tok_ptr = draft_toks_base + ((s + 1) * size_of::<u32>()) as u64;
+                let base_slot_ptr = base_logits_f32_base + (s * slot_bytes) as u64;
                 let x_slot_ptr = x_slots_base + (s * d * size_of::<u16>()) as u64;
 
                 kernels.launch_embed_gather_expand_bf16(
@@ -1392,14 +1411,16 @@ impl Dsv41CudaDSpark {
                     mrank,
                 )?;
                 let _ = self.enqueue_markov_bias_add_gpu(&kernels, base_slot_ptr, vocab)?;
-                kernels.launch_top2_softmax_probs_f32(
+                kernels.launch_gumbel_sample_softmax_prob_f32(
                     stream,
                     self.slot_logits_f32_gpu.device_ptr(stream).0,
+                    next_tok_ptr,
                     self.top1_probs_gpu.device_ptr(stream).0,
-                    self.top2_toks_gpu.device_ptr(stream).0,
-                    self.top2_probs_gpu.device_ptr(stream).0,
                     vocab,
                     s,
+                    inv_temp,
+                    seed_lo,
+                    seed_hi,
                 )?;
                 kernels.launch_dspark_confidence_dot(
                     stream,
@@ -1411,17 +1432,29 @@ impl Dsv41CudaDSpark {
                     mrank,
                     s,
                 )?;
-                let slot_logits = stream.clone_dtoh(&self.slot_logits_f32_gpu.slice(0..vocab))?;
-                let tok = sample_logits_host(&slot_logits, &sampling, rng);
-                stream.memcpy_htod(&[tok], &mut self.draft_toks_gpu.slice_mut(s + 1..s + 2))?;
-                toks.push(tok);
-                logits_rows.push(slot_logits);
+                if need_logits {
+                    // Reuse the already-consumed `base_logits_f32_gpu[s]` row so all `bsz`
+                    // final slot logits are read back in a single contiguous DtoH copy.
+                    launch_memcpy_dtod_bytes(
+                        stream,
+                        base_slot_ptr,
+                        self.slot_logits_f32_gpu.device_ptr(stream).0,
+                        slot_bytes,
+                    )?;
+                }
             }
+            let toks = stream.clone_dtoh(&self.draft_toks_gpu.slice(1..=bsz))?;
             let conf = stream.clone_dtoh(&self.conf_gpu.slice(0..bsz))?;
             let p1 = stream.clone_dtoh(&self.top1_probs_gpu.slice(0..bsz))?;
-            let t2 = stream.clone_dtoh(&self.top2_toks_gpu.slice(0..bsz))?;
-            let p2 = stream.clone_dtoh(&self.top2_probs_gpu.slice(0..bsz))?;
-            (toks, logits_rows, conf, p1, t2, p2)
+            let logits_rows = if need_logits {
+                let all = stream.clone_dtoh(&self.base_logits_f32_gpu.slice(0..bsz * vocab))?;
+                (0..bsz)
+                    .map(|s| all[s * vocab..(s + 1) * vocab].to_vec())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            (toks, logits_rows, conf, p1, Vec::new(), Vec::new())
         };
 
         if let Some(thresh) = adaptive_conf_threshold {

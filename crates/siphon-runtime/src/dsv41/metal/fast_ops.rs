@@ -3,7 +3,9 @@
 //! 1. `dsv41_moe_router_topk_csr_f32`: 256-thread parallel SIMD router scoring + top-K selection
 //!    with fused `T == 1` bit-exact CSR emission (eliminates serial `tid==0` 384x6 scan and
 //!    skips the separate CSR dispatch + barrier at `T == 1`).
-//! 2. `dsv41_moe_csr_group_u32`: 256-thread parallel prefix-sum CSR grouping (`T > 1`, `E <= 512`).
+//! 2. `dsv41_moe_csr_group_u32`: 256-thread parallel prefix-sum CSR grouping (`T > 1`, `E <= 512`),
+//!    plus `dsv41_moe_csr_group_budget_u32` for `MoE-Spec` verification-time expert budgeting
+//!    and compact CSR grouping (`2 <= T <= 12`, `E <= 512`, zero CPU sync).
 //! 3. `dsv41_mhc_pre_rmsnorm_bf16`: 1024-thread single-pass register-cached vectorized `bfloat4`
 //!    mHC pre-collapse + RMSNorm (`hc == 4`, `dim <= 8192`).
 //! 4. `dsv41_indexer_score_hd128_bf16`: zero-barrier 4-SG vectorized `bfloat4` indexer scorer
@@ -296,6 +298,317 @@ kernel void dsv41_moe_csr_group_u32(
             uint pos = atomic_fetch_add_explicit(&s_offsets[e], 1u, memory_order_relaxed);
             sorted_tok_slot[pos] = i;
         }
+    }
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+
+    uint nu = s_num_u;
+    for (uint u = tid; u < nu; u += 256u) {
+        uint lo = csr_offsets[u];
+        uint hi = csr_offsets[u + 1u];
+        for (uint a = lo + 1u; a < hi; ++a) {
+            uint key = sorted_tok_slot[a];
+            uint b = a;
+            while (b > lo && sorted_tok_slot[b - 1u] > key) {
+                sorted_tok_slot[b] = sorted_tok_slot[b - 1u];
+                b -= 1u;
+            }
+            sorted_tok_slot[b] = key;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2b. MoE-Spec Verification-Time Expert Budgeting + Compact CSR Grouping
+//     (2 <= seq_len <= 12, num_experts <= 512, seq_len * top_k <= 512; ZERO CPU sync)
+// ---------------------------------------------------------------------------
+struct FastCsrGroupBudgetParams {
+    uint seq_len;
+    uint top_k;
+    uint num_experts;
+    uint budget;
+    uint renorm;
+};
+
+kernel void dsv41_moe_csr_group_budget_u32(
+    device const uint* topk_ids [[buffer(0)]],
+    device float* topk_weights [[buffer(1)]],
+    device uint* unique_expert_ids [[buffer(2)]],
+    device uint* csr_offsets [[buffer(3)]],
+    device uint* sorted_tok_slot [[buffer(4)]],
+    device uint* num_unique_out [[buffer(5)]],
+    constant FastCsrGroupBudgetParams& p [[buffer(6)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup atomic_uint s_counts[512];
+    threadgroup atomic_uint s_offsets[512];
+    threadgroup uint s_ids[512];
+    threadgroup float s_wts[512];
+    threadgroup uchar s_pinned[512];
+    threadgroup uchar s_keep[512];
+    threadgroup uint s_sg_u[8];
+    threadgroup uint s_sg_o[8];
+    threadgroup float s_sg_max_w[8];
+    threadgroup uint s_sg_max_e[8];
+    threadgroup uint s_num_u;
+    threadgroup uint s_n_pinned;
+    threadgroup uint s_need_prune;
+    threadgroup uint s_winner;
+    threadgroup uint s_tot_o;
+
+    uint n_exp = min(p.num_experts, 512u);
+    uint total_slots = min(p.seq_len * p.top_k, 512u);
+    uint eff_budget = max(p.budget, p.top_k);
+
+    atomic_store_explicit(&s_counts[tid], 0u, memory_order_relaxed);
+    atomic_store_explicit(&s_counts[tid + 256u], 0u, memory_order_relaxed);
+    s_pinned[tid] = 0u;
+    s_pinned[tid + 256u] = 0u;
+    s_keep[tid] = 0u;
+    s_keep[tid + 256u] = 0u;
+    for (uint i = tid; i < total_slots; i += 256u) {
+        s_ids[i] = topk_ids[i];
+        s_wts[i] = topk_weights[i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 1. Count slots per expert and unconditionally pin 100% of anchor token 0's experts.
+    for (uint i = tid; i < total_slots; i += 256u) {
+        uint e = s_ids[i];
+        if (e < n_exp) {
+            atomic_fetch_add_explicit(&s_counts[e], 1u, memory_order_relaxed);
+        }
+    }
+    if (tid == 0u) {
+        uint lim = min(p.top_k, total_slots);
+        for (uint s = 0u; s < lim; ++s) {
+            uint e = s_ids[s];
+            if (e < n_exp) {
+                s_pinned[e] = 1u;
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 2. Count total unique experts and pinned experts.
+    uint e0 = tid * 2u;
+    uint e1 = e0 + 1u;
+    uint c0 = (e0 < n_exp) ? atomic_load_explicit(&s_counts[e0], memory_order_relaxed) : 0u;
+    uint c1 = (e1 < n_exp) ? atomic_load_explicit(&s_counts[e1], memory_order_relaxed) : 0u;
+    uint p0 = (e0 < n_exp) ? uint(s_pinned[e0]) : 0u;
+    uint p1 = (e1 < n_exp) ? uint(s_pinned[e1]) : 0u;
+    uint u_local = ((c0 > 0u) ? 1u : 0u) + ((c1 > 0u) ? 1u : 0u);
+    uint p_local = p0 + p1;
+
+    uint sg_u = simd_sum(u_local);
+    uint sg_p = simd_sum(p_local);
+    if (lane == 0u) {
+        s_sg_u[sg] = sg_u;
+        s_sg_o[sg] = sg_p;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg == 0u) {
+        uint vu = (lane < 8u) ? s_sg_u[lane] : 0u;
+        uint vp = (lane < 8u) ? s_sg_o[lane] : 0u;
+        uint tot_u = simd_sum(vu);
+        uint tot_p = simd_sum(vp);
+        if (lane == 0u) {
+            s_num_u = tot_u;
+            s_n_pinned = tot_p;
+            s_need_prune = (tot_u > eff_budget) ? 1u : 0u;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 3. When over budget, aggregate routing weights per non-pinned expert and greedily pick the
+    //    top `(eff_budget - n_pinned)` experts (deterministic tie-break: smaller expert ID).
+    uint need_prune = s_need_prune;
+    if (need_prune != 0u) {
+        if (e0 < n_exp && p0 != 0u) {
+            s_keep[e0] = 1u;
+        }
+        if (e1 < n_exp && p1 != 0u) {
+            s_keep[e1] = 1u;
+        }
+        bool cand0 = (c0 > 0u && p0 == 0u);
+        bool cand1 = (c1 > 0u && p1 == 0u);
+        float agg0 = 0.0f;
+        float agg1 = 0.0f;
+        if (cand0) {
+            for (uint i = 0u; i < total_slots; ++i) {
+                if (s_ids[i] == e0) {
+                    agg0 += s_wts[i];
+                }
+            }
+        }
+        if (cand1) {
+            for (uint i = 0u; i < total_slots; ++i) {
+                if (s_ids[i] == e1) {
+                    agg1 += s_wts[i];
+                }
+            }
+        }
+
+        uint extra_keep = (eff_budget > s_n_pinned) ? (eff_budget - s_n_pinned) : 0u;
+        for (uint k = 0u; k < extra_keep; ++k) {
+            float best_w = 0.0f;
+            uint best_e = 0xFFFFFFFFu;
+            if (cand0) {
+                best_w = agg0;
+                best_e = e0;
+            }
+            if (cand1) {
+                if (best_e == 0xFFFFFFFFu || agg1 > best_w || (agg1 == best_w && e1 < best_e)) {
+                    best_w = agg1;
+                    best_e = e1;
+                }
+            }
+            for (ushort delta = 16u; delta > 0u; delta >>= 1u) {
+                float ow = simd_shuffle_down(best_w, delta);
+                uint oe = simd_shuffle_down(best_e, delta);
+                if (oe != 0xFFFFFFFFu && (best_e == 0xFFFFFFFFu || ow > best_w || (ow == best_w && oe < best_e))) {
+                    best_w = ow;
+                    best_e = oe;
+                }
+            }
+            if (lane == 0u) {
+                s_sg_max_w[sg] = best_w;
+                s_sg_max_e[sg] = best_e;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (sg == 0u) {
+                float gw = (lane < 8u) ? s_sg_max_w[lane] : 0.0f;
+                uint ge = (lane < 8u) ? s_sg_max_e[lane] : 0xFFFFFFFFu;
+                for (ushort delta = 4u; delta > 0u; delta >>= 1u) {
+                    float ow = simd_shuffle_down(gw, delta);
+                    uint oe = simd_shuffle_down(ge, delta);
+                    if (oe != 0xFFFFFFFFu && (ge == 0xFFFFFFFFu || ow > gw || (ow == gw && oe < ge))) {
+                        gw = ow;
+                        ge = oe;
+                    }
+                }
+                if (lane == 0u) {
+                    s_winner = ge;
+                    if (ge < n_exp) {
+                        s_keep[ge] = 1u;
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            uint winner = s_winner;
+            if (winner == 0xFFFFFFFFu) {
+                break;
+            }
+            if (winner == e0) {
+                cand0 = false;
+            }
+            if (winner == e1) {
+                cand1 = false;
+            }
+        }
+        // Ensure all pinned/selected `s_keep` writes are visible even when `extra_keep == 0`.
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 4. Zero pruned draft slots in `topk_weights` and optionally renormalize surviving weights
+        //    per draft token (`tok in 1..seq_len`). Anchor token 0 (`tok == 0`) is NEVER modified.
+        if (tid >= 1u && tid < p.seq_len) {
+            uint base = tid * p.top_k;
+            float orig_sum = 0.0f;
+            float kept_sum = 0.0f;
+            bool tok_pruned = false;
+            for (uint s = 0u; s < p.top_k; ++s) {
+                uint ts = base + s;
+                float w = s_wts[ts];
+                orig_sum += w;
+                uint e = s_ids[ts];
+                if (e < n_exp && s_keep[e] != 0u) {
+                    kept_sum += w;
+                } else {
+                    topk_weights[ts] = 0.0f;
+                    tok_pruned = true;
+                }
+            }
+            if (tok_pruned && p.renorm != 0u && kept_sum > 0.0f && kept_sum < orig_sum) {
+                float scale = orig_sum / kept_sum;
+                for (uint s = 0u; s < p.top_k; ++s) {
+                    uint ts = base + s;
+                    uint e = s_ids[ts];
+                    if (e < n_exp && s_keep[e] != 0u) {
+                        topk_weights[ts] = s_wts[ts] * scale;
+                    }
+                }
+            }
+        }
+        if (e0 < n_exp && s_keep[e0] == 0u) {
+            c0 = 0u;
+        }
+        if (e1 < n_exp && s_keep[e1] == 0u) {
+            c1 = 0u;
+        }
+    }
+
+    // 5. Parallel exclusive prefix sum over kept experts 0..512 (2 consecutive experts per thread).
+    uint u0 = (c0 > 0u) ? 1u : 0u;
+    uint u1 = (c1 > 0u) ? 1u : 0u;
+    uint u_sum = u0 + u1;
+    uint o_sum = c0 + c1;
+
+    uint u_pref = simd_prefix_exclusive_sum(u_sum);
+    uint o_pref = simd_prefix_exclusive_sum(o_sum);
+    if (lane == 31u) {
+        s_sg_u[sg] = u_pref + u_sum;
+        s_sg_o[sg] = o_pref + o_sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg == 0u) {
+        uint su = (lane < 8u) ? s_sg_u[lane] : 0u;
+        uint so = (lane < 8u) ? s_sg_o[lane] : 0u;
+        uint su_p = simd_prefix_exclusive_sum(su);
+        uint so_p = simd_prefix_exclusive_sum(so);
+        if (lane < 8u) {
+            s_sg_u[lane] = su_p;
+            s_sg_o[lane] = so_p;
+        }
+        if (lane == 7u) {
+            uint tot_u = su_p + su;
+            uint tot_o = so_p + so;
+            csr_offsets[tot_u] = tot_o;
+            num_unique_out[0] = tot_u;
+            s_num_u = tot_u;
+            s_tot_o = tot_o;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint u_base = s_sg_u[sg] + u_pref;
+    uint o_base = s_sg_o[sg] + o_pref;
+    if (c0 > 0u) {
+        unique_expert_ids[u_base] = e0;
+        csr_offsets[u_base] = o_base;
+        atomic_store_explicit(&s_offsets[e0], o_base, memory_order_relaxed);
+    }
+    if (c1 > 0u) {
+        unique_expert_ids[u_base + u0] = e1;
+        csr_offsets[u_base + u0] = o_base + c0;
+        atomic_store_explicit(&s_offsets[e1], o_base + c0, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 6. Parallel scatter of surviving slots + tail zero-init + deterministic per-expert sort.
+    for (uint i = tid; i < total_slots; i += 256u) {
+        uint e = s_ids[i];
+        if (e < n_exp && (need_prune == 0u || s_keep[e] != 0u)) {
+            uint pos = atomic_fetch_add_explicit(&s_offsets[e], 1u, memory_order_relaxed);
+            sorted_tok_slot[pos] = i;
+        }
+    }
+    for (uint i = s_tot_o + tid; i < total_slots; i += 256u) {
+        sorted_tok_slot[i] = 0u;
     }
     threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
 
@@ -803,6 +1116,16 @@ struct FastCsrGroupParams {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+struct FastCsrGroupBudgetParams {
+    seq_len: u32,
+    top_k: u32,
+    num_experts: u32,
+    budget: u32,
+    renorm: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 struct FastMhcPreRmsParams {
     rows: u32,
     hc: u32,
@@ -841,6 +1164,7 @@ pub(super) struct Dsv41MetalFastOps {
     _lib: MetalLibrary,
     moe_router_topk_csr_f32: MetalPipeline,
     moe_csr_group_u32: MetalPipeline,
+    moe_csr_group_budget_u32: MetalPipeline,
     mhc_pre_rmsnorm_bf16: MetalPipeline,
     indexer_score_hd128_bf16: MetalPipeline,
     quant_index_k_bf16_to_i8: MetalPipeline,
@@ -871,6 +1195,8 @@ impl Dsv41MetalFastOps {
         Ok(Self {
             moe_router_topk_csr_f32: dev.create_pipeline(&lib, "dsv41_moe_router_topk_csr_f32")?,
             moe_csr_group_u32: dev.create_pipeline(&lib, "dsv41_moe_csr_group_u32")?,
+            moe_csr_group_budget_u32: dev
+                .create_pipeline(&lib, "dsv41_moe_csr_group_budget_u32")?,
             mhc_pre_rmsnorm_bf16: dev.create_pipeline(&lib, "dsv41_mhc_pre_rmsnorm_bf16")?,
             indexer_score_hd128_bf16: dev
                 .create_pipeline(&lib, "dsv41_indexer_score_hd128_bf16")?,
@@ -975,6 +1301,44 @@ impl Dsv41MetalFastOps {
             Some(&FastCsrGroupParams {
                 total_slots: total_slots as u32,
                 num_experts: num_experts as u32,
+            }),
+        );
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "kernel ABI parameters")]
+    pub(super) fn moe_csr_group_budget_u32(
+        &self,
+        cmd: &mut MetalCmdEncoder,
+        topk_ids: (&MetalBuffer, u64),
+        topk_weights: (&MetalBuffer, u64),
+        unique_expert_ids: (&MetalBuffer, u64),
+        csr_offsets: (&MetalBuffer, u64),
+        sorted_tok_slot: (&MetalBuffer, u64),
+        num_unique_out: (&MetalBuffer, u64),
+        seq_len: usize,
+        top_k: usize,
+        num_experts: usize,
+        budget: usize,
+        renorm: bool,
+    ) {
+        cmd.dispatch(
+            &self.moe_csr_group_budget_u32,
+            (1, 1, 1),
+            (256, 1, 1),
+            &[
+                topk_ids,
+                topk_weights,
+                unique_expert_ids,
+                csr_offsets,
+                sorted_tok_slot,
+                num_unique_out,
+            ],
+            Some(&FastCsrGroupBudgetParams {
+                seq_len: seq_len as u32,
+                top_k: top_k as u32,
+                num_experts: num_experts as u32,
+                budget: budget as u32,
+                renorm: u32::from(renorm),
             }),
         );
     }

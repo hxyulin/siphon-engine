@@ -59,6 +59,7 @@ pub mod mistral5_engine;
 pub(crate) mod mistral5_loader;
 pub mod mistral5_pack;
 pub mod mistral5_types;
+pub mod moe_spec;
 pub mod nvfp4_host;
 pub mod nvme_sparse_kv;
 pub mod prompt_lookup;

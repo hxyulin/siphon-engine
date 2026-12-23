@@ -3,7 +3,6 @@
 use std::sync::Arc;
 
 use anyhow::{Result, ensure};
-use siphon::SamplingParams;
 
 use super::engine::{Dsv41MetalEngine, MetalDsparkSource};
 use super::kernels::{Dsv41MetalKernels, MetalMoeCsrScratch};
@@ -16,7 +15,7 @@ use crate::dsv41::cpu::sigmoid_f32;
 use crate::dsv41::weights::SafetensorsShardIndex;
 use crate::dsv41::{DSparkDraftOutput, Dsv41Config};
 use crate::dsv41_pack::Dsv41QuantManifest;
-use crate::host_sampling::sample_logits_host;
+use crate::host_sampling::splitmix64;
 use crate::metal::device::{MetalBuffer, MetalCmdEncoder, MetalDevice};
 use crate::prompt_lookup::DEFAULT_TILE8_MAX_DRAFT;
 
@@ -92,6 +91,7 @@ pub struct Dsv41MetalDSpark {
     top1_probs: MetalBuffer,
     top2_toks: MetalBuffer,
     top2_probs: MetalBuffer,
+    return_stochastic_logits: bool,
 }
 
 impl Dsv41MetalDSpark {
@@ -334,8 +334,24 @@ impl Dsv41MetalDSpark {
             top1_probs: dev.alloc_buffer(bsz * size_of::<f32>())?,
             top2_toks: dev.alloc_buffer(bsz * size_of::<u32>())?,
             top2_probs: dev.alloc_buffer(bsz * size_of::<f32>())?,
+            return_stochastic_logits: true,
             dev,
         })
+    }
+
+    /// Controls whether stochastic (`temperature > 0`) drafting copies per-slot FP32 logits back
+    /// to host memory in [`DSparkDraftOutput::logits`].
+    ///
+    /// Enabled (`true`) by default for exact coupled verification; disabling it (`false`) skips
+    /// both the per-slot device copy and the `bsz * vocab * 4 B` host allocation.
+    pub fn set_return_stochastic_logits(&mut self, enabled: bool) {
+        self.return_stochastic_logits = enabled;
+    }
+
+    /// Returns whether stochastic drafting copies per-slot FP32 logits back to host memory.
+    #[must_use]
+    pub const fn return_stochastic_logits(&self) -> bool {
+        self.return_stochastic_logits
     }
 
     #[must_use]
@@ -843,7 +859,7 @@ impl Dsv41MetalDSpark {
 
         let anchor_slot = last_pos % win;
         let can_fuse_mhc_hc4 = hc == 4 && d.is_multiple_of(4);
-        let skip_x_slots = is_greedy && adaptive_conf_threshold.is_none();
+        let skip_x_slots = adaptive_conf_threshold.is_none();
         let mut prev_fused_attn_pre = false;
         let mut final_norm_fused = false;
         let n_mtp_layers = self.layers.len();
@@ -1495,27 +1511,23 @@ impl Dsv41MetalDSpark {
             });
         }
 
-        // Stochastic Markov sampling path.
-        cmd.commit_and_wait()?;
-        drop(rope);
-        self.kv_len = self.kv_len.max(last_pos + 1);
+        // Single-submit GPU Gumbel-Max stochastic Markov sampling path.
+        let need_conf = adaptive_conf_threshold.is_some();
+        let need_logits = self.return_stochastic_logits;
+        let inv_temp = 1.0_f32 / temperature.max(1e-6);
+        let seed = splitmix64(rng);
+        let seed_lo = seed as u32;
+        let seed_hi = (seed >> 32) as u32;
+        let slot_bytes = vocab * size_of::<f32>();
 
-        let sp = SamplingParams {
-            temperature,
-            ..SamplingParams::default()
-        };
-        let mut tokens = Vec::with_capacity(bsz);
-        let mut logits_out = Vec::with_capacity(bsz);
-        let mut confidence = Vec::with_capacity(bsz);
-        let mut top1_probs = Vec::with_capacity(bsz);
         for s in 0..bsz {
             let prev_off = (s * size_of::<u32>()) as u64;
-            let base_slot_off = (s * vocab * size_of::<f32>()) as u64;
+            let next_off = ((s + 1) * size_of::<u32>()) as u64;
+            let base_slot_off = (s * slot_bytes) as u64;
             let x_slot_off = (s * d * size_of::<u16>()) as u64;
 
-            let mut mcmd = self.dev.begin_cmd()?;
             kernels.glue.embed_gather_expand_bf16(
-                &mut mcmd,
+                &mut cmd,
                 self.markov_embed.as_binding(),
                 (&self.draft_toks, prev_off),
                 (&self.markov_emb, 0),
@@ -1523,59 +1535,85 @@ impl Dsv41MetalDSpark {
                 1,
                 mrank,
             );
-            self.encode_markov_bias_add(kernels, &mut mcmd, base_slot_off, vocab)?;
-            kernels.glue.dspark_confidence_dot(
-                &mut mcmd,
-                (&self.x_slots, x_slot_off),
-                (&self.markov_emb, 0),
-                self.conf_proj.as_binding(),
-                (&self.conf, 0),
-                d,
-                mrank,
+            cmd.memory_barrier();
+            if need_conf {
+                kernels.glue.dspark_confidence_dot(
+                    &mut cmd,
+                    (&self.x_slots, x_slot_off),
+                    (&self.markov_emb, 0),
+                    self.conf_proj.as_binding(),
+                    (&self.conf, 0),
+                    d,
+                    mrank,
+                    s,
+                );
+            }
+            self.encode_markov_bias_add(kernels, &mut cmd, base_slot_off, vocab)?;
+            cmd.memory_barrier();
+            kernels.glue.gumbel_sample_softmax_prob_f32(
+                &mut cmd,
+                (&self.slot_logits_f32, 0),
+                (&self.draft_toks, next_off),
+                (&self.top1_probs, 0),
+                vocab,
                 s,
+                inv_temp,
+                seed_lo,
+                seed_hi,
             );
-            mcmd.commit_and_wait()?;
-
-            let slot_slice = &self.slot_logits_f32.as_f32()[..vocab];
-            let tok = sample_logits_host(slot_slice, &sp, rng);
-            // Compute sampled token's softmax probability (cutoff-pruned) so adaptive truncation
-            // stays active for stochastic (`temperature > 0`) drafting as well as greedy.
-            let mut max_l = f32::NEG_INFINITY;
-            for &v in slot_slice {
-                if v > max_l {
-                    max_l = v;
-                }
+            if need_logits {
+                // Reuse the already-consumed `base_logits_f32[s]` row to hold slot `s` final
+                // post-Markov logits (parallel with `gumbel_sample_softmax_prob_f32`: both only
+                // read `slot_logits_f32` and write disjoint buffers).
+                kernels.fused.copy_bytes_u32(
+                    &mut cmd,
+                    (&self.slot_logits_f32, 0),
+                    (&self.base_logits_f32, base_slot_off),
+                    slot_bytes,
+                );
             }
-            let cutoff = max_l - 18.0_f32;
-            let mut sum_e = 0.0_f64;
-            for &v in slot_slice {
-                if v > cutoff {
-                    sum_e += f64::from(v - max_l).exp();
-                }
-            }
-            let tok_d = slot_slice[tok as usize] - max_l;
-            let p_tok = if sum_e > 0.0 && tok_d > -18.0_f32 {
-                (f64::from(tok_d).exp() / sum_e) as f32
-            } else {
-                0.0
-            };
-            let next_byte_off = (s + 1) * size_of::<u32>();
-            self.draft_toks.as_bytes_mut()[next_byte_off..next_byte_off + 4]
-                .copy_from_slice(&tok.to_le_bytes());
-            let c_val = sigmoid_f32(self.conf.as_f32()[s]);
-            tokens.push(tok);
-            logits_out.push(slot_slice.to_vec());
-            confidence.push(c_val);
-            top1_probs.push(p_tok);
-            if let Some(thr) = adaptive_conf_threshold
-                && c_val < thr
-            {
-                break;
+            if s + 1 < bsz {
+                cmd.memory_barrier();
             }
         }
+        cmd.commit_and_wait()?;
+        drop(rope);
+        self.kv_len = self.kv_len.max(last_pos + 1);
+
+        let mut tokens = self.draft_toks.as_u32()[1..=bsz].to_vec();
+        let mut confidence: Vec<f32> = if need_conf {
+            self.conf.as_f32()[..bsz]
+                .iter()
+                .map(|&c| sigmoid_f32(c))
+                .collect()
+        } else {
+            vec![1.0; bsz]
+        };
+        let mut top1_probs = self.top1_probs.as_f32()[..bsz].to_vec();
+
+        let keep = if let Some(thr) = adaptive_conf_threshold
+            && let Some(cut) = confidence.iter().position(|&c| c < thr)
+        {
+            cut.max(1)
+        } else {
+            bsz
+        };
+        tokens.truncate(keep);
+        confidence.truncate(keep);
+        top1_probs.truncate(keep);
+
+        let logits = if need_logits {
+            let all = self.base_logits_f32.as_f32();
+            (0..keep)
+                .map(|s| all[s * vocab..(s + 1) * vocab].to_vec())
+                .collect()
+        } else {
+            Vec::new()
+        };
+
         Ok(DSparkDraftOutput {
             tokens,
-            logits: logits_out,
+            logits,
             confidence,
             top1_probs,
             top2_tokens: Vec::new(),

@@ -6,6 +6,7 @@ use super::kernels::{Dsv41CudaKernels, GpuMoeCsrScratch};
 use super::weights::{GpuAbsVqCodebooks, GpuExpertWeight, GpuLayerWeights, GpuMoeWeights};
 use crate::dsv41::Dsv41ScoringFunc;
 use crate::gpu::PinnedBuf;
+use crate::moe_spec::{MOE_SPEC_PRUNED_ID, MoeSpecConfig, apply_moe_spec_budget_host};
 use crate::nvfp4_host::bf16_bits_to_f32;
 use crate::t16_simd::T16CpuPool;
 use anyhow::{Context as _, Result, bail, ensure};
@@ -641,7 +642,11 @@ impl GpuT16ExpertCache {
             for tok in 0..seq_len {
                 for slot_in_tok in 0..top_n {
                     let ts = tok * top_n + slot_in_tok;
-                    let exp_id = topk_ids[ts] as usize;
+                    let raw_id = topk_ids[ts];
+                    if raw_id == MOE_SPEC_PRUNED_ID {
+                        continue;
+                    }
+                    let exp_id = raw_id as usize;
                     let weight = topk_weights[ts];
                     ensure!(
                         exp_id < self.num_experts,
@@ -1533,6 +1538,24 @@ pub(super) fn run_hybrid_moe_gpu(
     stream.synchronize()?;
     let t1 = prof.then(std::time::Instant::now);
 
+    // 1b. Optional `MoE-Spec` verification-time expert budgeting (anchor token 0 is always pinned
+    //     100% intact; zero overhead when `SIPHON_MOE_SPEC_BUDGET=0`).
+    let moe_spec_cfg = MoeSpecConfig::from_env();
+    let moe_spec_weights_dirty = if moe_spec_cfg.should_apply(seq_len, top_n) {
+        let stats = apply_moe_spec_budget_host(
+            &mut host_scratch.topk_ids_pin.as_mut_slice()[..n_slots_total],
+            &mut host_scratch.topk_weights_pin.as_mut_slice()[..n_slots_total],
+            seq_len,
+            top_n,
+            cache.num_experts,
+            moe_spec_cfg.effective_budget(top_n),
+            moe_spec_cfg.renorm,
+        );
+        stats.pruned_slots > 0
+    } else {
+        false
+    };
+
     // 2. Cache lookup + non-blocking DMA check -> partition into GPU CSR hits vs CPU misses.
     cache.lookup_and_partition(
         stream,
@@ -1607,6 +1630,20 @@ pub(super) fn run_hybrid_moe_gpu(
             )
             .result()
             .context("HtoD csr.num_unique_out in hybrid MoE")?;
+            if moe_spec_weights_dirty {
+                sys::cuMemcpyHtoDAsync_v2(
+                    topk_weights_gpu.device_ptr(stream).0,
+                    host_scratch
+                        .topk_weights_pin
+                        .as_slice()
+                        .as_ptr()
+                        .cast::<c_void>(),
+                    n_slots_total * size_of::<f32>(),
+                    cu_stream,
+                )
+                .result()
+                .context("HtoD moe_spec topk_weights in hybrid MoE")?;
+            }
         }
         host_scratch.csr_htod_done.record(stream)?;
         host_scratch.csr_htod_in_flight = true;

@@ -590,26 +590,163 @@ pub(crate) fn apply_dspark_adaptive_tile8(
 /// Because draft cost is already sunk when truncating, keeps `k >= 1` whenever slot 0 clears
 /// the marginal verify break-even (`rate(1) > rate(0)`), and extends `next_k` up to `max_draft`
 /// whenever the final slot's joint acceptance probability stays high.
+/// Online speculation utility controller (*Cascade*, 2025/2026): continuously tracks EMA
+/// estimates of `T=1` verify latency, draft overhead, and per-token marginal verify slope
+/// `(verify_ms(T) - t1_ms) / (T - 1)` from live decode rounds so adaptive `K` self-calibrates
+/// across `S=10`/`S=11`/`S=12`, Engram on/off, `MoE-Spec` budgeting, thermal state, and hybrid
+/// DDR5 cache hit-rate shifts.
+///
+/// Controlled by `SIPHON_CASCADE_SPEC=1|0` (default `1` / enabled; set `0` for static A/B).
+#[derive(Debug, Clone)]
+pub(crate) struct CascadeSpecController {
+    enabled: bool,
+    seed_draft_overhead: f32,
+    seed_marginal_cost: f32,
+    t1_ms_ema: Option<f64>,
+    draft_ms_ema: Option<f64>,
+    marginal_ms_ema: Option<f64>,
+    verify_samples: u64,
+}
+
+impl CascadeSpecController {
+    const EMA_ALPHA: f64 = 0.20;
+    const SPIKE_MULT: f64 = 3.0;
+
+    #[must_use]
+    pub(crate) fn new(seed_draft_overhead: f32, seed_marginal_cost: f32) -> Self {
+        let enabled = !matches!(
+            std::env::var("SIPHON_CASCADE_SPEC")
+                .ok()
+                .as_deref()
+                .map(str::trim),
+            Some("0" | "false" | "off" | "FALSE" | "OFF")
+        );
+        Self {
+            enabled,
+            seed_draft_overhead,
+            seed_marginal_cost,
+            t1_ms_ema: None,
+            draft_ms_ema: None,
+            marginal_ms_ema: None,
+            verify_samples: 0,
+        }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn new_with_enabled(
+        enabled: bool,
+        seed_draft_overhead: f32,
+        seed_marginal_cost: f32,
+    ) -> Self {
+        Self {
+            enabled,
+            seed_draft_overhead,
+            seed_marginal_cost,
+            t1_ms_ema: None,
+            draft_ms_ema: None,
+            marginal_ms_ema: None,
+            verify_samples: 0,
+        }
+    }
+
+    pub(crate) fn observe_draft(&mut self, draft_ms: f64) {
+        if !self.enabled || !draft_ms.is_finite() || draft_ms <= 0.0 {
+            return;
+        }
+        self.draft_ms_ema = Some(match self.draft_ms_ema {
+            None => draft_ms,
+            Some(prev) if draft_ms > prev * Self::SPIKE_MULT => prev,
+            Some(prev) => prev * (1.0 - Self::EMA_ALPHA) + draft_ms * Self::EMA_ALPHA,
+        });
+    }
+
+    pub(crate) fn observe_verify(&mut self, verify_ms: f64, verify_len: usize) {
+        if !self.enabled || !verify_ms.is_finite() || verify_ms <= 0.0 || verify_len == 0 {
+            return;
+        }
+        if verify_len == 1 {
+            self.t1_ms_ema = Some(match self.t1_ms_ema {
+                None => verify_ms,
+                Some(prev) if verify_ms > prev * Self::SPIKE_MULT => prev,
+                Some(prev) => prev * (1.0 - Self::EMA_ALPHA) + verify_ms * Self::EMA_ALPHA,
+            });
+            self.verify_samples += 1;
+            return;
+        }
+        let k = (verify_len - 1) as f64;
+        let t1 = if let Some(v) = self.t1_ms_ema {
+            v
+        } else {
+            // Bootstrap T=1 baseline from the first multi-token round using seed slope.
+            let est = verify_ms / (1.0 + f64::from(self.seed_marginal_cost) * k);
+            self.t1_ms_ema = Some(est);
+            est
+        };
+        if verify_ms > t1 * (1.0 + f64::from(self.seed_marginal_cost) * k) * Self::SPIKE_MULT {
+            return;
+        }
+        let slope_ms = ((verify_ms - t1) / k).clamp(0.04 * t1, 1.25 * t1);
+        self.marginal_ms_ema = Some(match self.marginal_ms_ema {
+            None => slope_ms,
+            Some(prev) => prev * (1.0 - Self::EMA_ALPHA) + slope_ms * Self::EMA_ALPHA,
+        });
+        self.verify_samples += 1;
+    }
+
+    /// Returns `(draft_overhead_ratio, marginal_cost_ratio)` relative to `T=1` verify latency.
+    #[must_use]
+    pub(crate) fn effective_costs(&self) -> (f32, f32) {
+        if !self.enabled || self.verify_samples < 2 {
+            return (self.seed_draft_overhead, self.seed_marginal_cost);
+        }
+        let Some(t1) = self.t1_ms_ema.filter(|&v| v > 1e-6) else {
+            return (self.seed_draft_overhead, self.seed_marginal_cost);
+        };
+        let draft_ratio = self.draft_ms_ema.map_or(self.seed_draft_overhead, |d| {
+            ((d / t1) as f32).clamp(0.04, 0.65)
+        });
+        let marginal_ratio = self.marginal_ms_ema.map_or(self.seed_marginal_cost, |m| {
+            ((m / t1) as f32).clamp(0.06, 0.90)
+        });
+        // Smooth blend toward online estimate over the first 6 rounds to avoid early noise.
+        let w = ((self.verify_samples.min(6) as f32) / 6.0).clamp(0.0, 1.0);
+        let eff_draft = self.seed_draft_overhead * (1.0 - w) + draft_ratio * w;
+        let eff_marg = self.seed_marginal_cost * (1.0 - w) + marginal_ratio * w;
+        (eff_draft, eff_marg)
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn apply_dspark_metal_adaptive(
     d_out: &mut DSparkDraftOutput,
     base_bsz: usize,
     max_draft: usize,
 ) -> usize {
-    apply_dspark_metal_adaptive_with_cost(d_out, base_bsz, max_draft, 0.11)
+    apply_dspark_metal_adaptive_with_costs(d_out, base_bsz, max_draft, 0.14, 0.11)
 }
 
-/// Cost-calibrated Metal adaptive DSpark draft truncation allowing callers to pass the
-/// hardware-measured per-token verify slope (`~0.11` for `S=10` quad-LUT, `~0.25` for `S=12`
-/// pair-LUT, overridable via `SIPHON_METAL_MARGINAL_COST`).
-#[cfg(any(target_os = "macos", test))]
+#[cfg(test)]
 pub(crate) fn apply_dspark_metal_adaptive_with_cost(
     d_out: &mut DSparkDraftOutput,
     base_bsz: usize,
     max_draft: usize,
     default_marginal_cost: f32,
 ) -> usize {
-    const METAL_DRAFT_OVERHEAD_COST: f32 = 0.14;
+    apply_dspark_metal_adaptive_with_costs(d_out, base_bsz, max_draft, 0.14, default_marginal_cost)
+}
+
+/// Cost-calibrated Metal adaptive DSpark draft truncation allowing callers (such as
+/// [`CascadeSpecController`]) to pass live measured `(draft_overhead, marginal_cost)` ratios
+/// (`marginal_cost` still overridable via `SIPHON_METAL_MARGINAL_COST`).
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn apply_dspark_metal_adaptive_with_costs(
+    d_out: &mut DSparkDraftOutput,
+    base_bsz: usize,
+    max_draft: usize,
+    draft_overhead_cost: f32,
+    default_marginal_cost: f32,
+) -> usize {
     const METAL_EXTEND_JOINT_PROB: f32 = 0.30;
 
     let marginal_cost = std::env::var("SIPHON_METAL_MARGINAL_COST")
@@ -628,7 +765,7 @@ pub(crate) fn apply_dspark_metal_adaptive_with_cost(
     let allow_zero = marginal_cost >= 0.20;
     let mut best_k = usize::from(!allow_zero);
     let mut best_rate = if allow_zero {
-        1.0f32 / (1.0 + METAL_DRAFT_OVERHEAD_COST)
+        1.0f32 / (1.0 + draft_overhead_cost)
     } else {
         0.0f32
     };
@@ -640,7 +777,7 @@ pub(crate) fn apply_dspark_metal_adaptive_with_cost(
         let p = raw_p.clamp(0.0, 1.0);
         cum_prob *= p;
         expected_toks += cum_prob;
-        let cost = 1.0 + METAL_DRAFT_OVERHEAD_COST + marginal_cost * ((i + 1) as f32);
+        let cost = 1.0 + draft_overhead_cost + marginal_cost * ((i + 1) as f32);
         let rate = expected_toks / cost;
         if (!allow_zero && i == 0) || rate > best_rate {
             best_rate = rate;
@@ -690,29 +827,45 @@ pub(crate) fn apply_dspark_metal_adaptive_with_cost(
 ///
 /// Returns the recommended next-round draft block width `next_k` (`2..=max_draft`).
 #[cfg(any(target_os = "linux", test))]
-fn hybrid_token_marginal_cost() -> f32 {
-    static VAL: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+fn hybrid_token_marginal_cost_override() -> Option<f32> {
+    static VAL: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
     *VAL.get_or_init(|| {
         std::env::var("SIPHON_HYBRID_MARGINAL_COST")
             .ok()
             .and_then(|s| s.trim().parse::<f32>().ok())
             .filter(|v| v.is_finite() && *v > 0.0)
-            .unwrap_or(HYBRID_TOKEN_MARGINAL_COST)
     })
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(test)]
 pub(crate) fn apply_dspark_hybrid_adaptive(
     d_out: &mut DSparkDraftOutput,
     base_bsz: usize,
     max_draft: usize,
+) -> usize {
+    apply_dspark_hybrid_adaptive_with_costs(
+        d_out,
+        base_bsz,
+        max_draft,
+        HYBRID_DRAFT_OVERHEAD_COST,
+        HYBRID_TOKEN_MARGINAL_COST,
+    )
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn apply_dspark_hybrid_adaptive_with_costs(
+    d_out: &mut DSparkDraftOutput,
+    base_bsz: usize,
+    max_draft: usize,
+    draft_overhead_cost: f32,
+    default_marginal_cost: f32,
 ) -> usize {
     let n = d_out.tokens.len().min(d_out.top1_probs.len());
     if n == 0 {
         return base_bsz.clamp(1, max_draft.max(1));
     }
 
-    let marginal_cost = hybrid_token_marginal_cost();
+    let marginal_cost = hybrid_token_marginal_cost_override().unwrap_or(default_marginal_cost);
     let mut best_k = 0usize;
     let mut best_rate = 1.0f32;
     let mut cum_prob = 1.0f32;
@@ -723,7 +876,7 @@ pub(crate) fn apply_dspark_hybrid_adaptive(
         let p = raw_p.clamp(0.0, 1.0);
         cum_prob *= p;
         expected_toks += cum_prob;
-        let cost = 1.0 + HYBRID_DRAFT_OVERHEAD_COST + marginal_cost * ((i + 1) as f32);
+        let cost = 1.0 + draft_overhead_cost + marginal_cost * ((i + 1) as f32);
         let rate = expected_toks / cost;
         if rate > best_rate {
             best_rate = rate;

@@ -794,6 +794,41 @@ impl Dsv41CudaKernels {
     }
 
     #[expect(clippy::too_many_arguments, reason = "glue kernel ABI")]
+    pub(super) fn launch_gumbel_sample_softmax_prob_f32(
+        &self,
+        stream: &CudaStream,
+        logits_ptr: u64,
+        out_tok_ptr: u64,
+        out_prob_ptr: u64,
+        vocab: usize,
+        slot_idx: usize,
+        inv_temp: f32,
+        seed_lo: u32,
+        seed_hi: u32,
+    ) -> Result<()> {
+        if vocab == 0 {
+            return Ok(());
+        }
+        let mut a = KernelArgs::default();
+        a.arg(logits_ptr)
+            .arg(out_tok_ptr)
+            .arg(out_prob_ptr)
+            .arg(vocab as u32)
+            .arg(slot_idx as u32)
+            .arg(inv_temp)
+            .arg(seed_lo)
+            .arg(seed_hi);
+        // SAFETY: matches `dsv41_gumbel_sample_softmax_prob_f32`.
+        unsafe {
+            a.launch(
+                stream,
+                &self.glue.gumbel_sample_softmax_prob_f32,
+                lcfg((1, 1, 1), (256, 1, 1)),
+            )
+        }
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "glue kernel ABI")]
     pub(super) fn launch_write_swa_ring_pos_bf16(
         &self,
         stream: &CudaStream,

@@ -13,9 +13,10 @@ use super::state::Dsv41MetalState;
 use super::weights::Dsv41MetalMemStats;
 use crate::dflash2_generic::verify_dflash2_greedy;
 use crate::dsv41::spec::{
-    DSPARK_ADAPTIVE_MAX_K, Dsv41VerifyPolicy, apply_dspark_metal_adaptive_with_cost,
-    resolve_hybrid_lookup_and_neural_with_burst, select_dspark_tree_branch,
-    should_use_lookup_direct, verify_full_vocab_coupled, verify_relaxed_acceptance,
+    CascadeSpecController, DSPARK_ADAPTIVE_MAX_K, Dsv41VerifyPolicy,
+    apply_dspark_metal_adaptive_with_costs, resolve_hybrid_lookup_and_neural_with_burst,
+    select_dspark_tree_branch, should_use_lookup_direct, verify_full_vocab_coupled,
+    verify_relaxed_acceptance,
 };
 use crate::dsv41::{Dsv41CaptureOpts, Dsv41SpecMode, Dsv41SpecStats};
 use crate::host_sampling::sample_logits_host;
@@ -38,6 +39,7 @@ pub struct Dsv41MetalSpecSession {
     rng: u64,
     adaptive_conf_threshold: Option<f32>,
     dspark_next_k: usize,
+    cascade: CascadeSpecController,
     /// Deferred `(start_pos, n_accepted, from_last_tap)` DSpark SWA commit folded into the
     /// start of the next `draft_block_metal_with_pending` command buffer to eliminate a separate
     /// post-verify GPU submit+wait roundtrip.
@@ -74,6 +76,11 @@ impl Dsv41MetalSpecSession {
         } else {
             PROMPT_LOOKUP_BURST_MAX_DRAFT
         };
+        let seed_marginal = if engine.has_t16_gauss_s12() {
+            0.25
+        } else {
+            0.11
+        };
         Ok(Self {
             engine,
             state,
@@ -87,6 +94,7 @@ impl Dsv41MetalSpecSession {
             rng: 0x1234_5678_9abc_def0,
             adaptive_conf_threshold: None,
             dspark_next_k,
+            cascade: CascadeSpecController::new(0.14, seed_marginal),
             pending_dspark_commit: None,
             anchor_tok: None,
             stats: Dsv41SpecStats::default(),
@@ -217,7 +225,9 @@ impl Dsv41MetalSpecSession {
             next_engram_prefetch,
         )?;
         if count_time {
-            self.stats.verify_ms += t0.elapsed().as_secs_f64() * 1e3;
+            let dt_ms = t0.elapsed().as_secs_f64() * 1e3;
+            self.stats.verify_ms += dt_ms;
+            self.cascade.observe_verify(dt_ms, tokens.len());
         }
         Ok(res)
     }
@@ -428,6 +438,9 @@ impl Dsv41MetalSpecSession {
                         .dspark
                         .as_mut()
                         .ok_or_else(|| anyhow::anyhow!("Metal DSpark drafter not initialized"))?;
+                    dspark.set_return_stochastic_logits(
+                        self.verify_policy == Dsv41VerifyPolicy::Exact,
+                    );
                     let mut d_out = dspark.draft_block_metal_with_pending(
                         &self.engine,
                         anchor_tok,
@@ -439,15 +452,12 @@ impl Dsv41MetalSpecSession {
                         &mut self.rng,
                         pending,
                     )?;
-                    let metal_marginal_cost = if self.engine.has_t16_gauss_s12() {
-                        0.25
-                    } else {
-                        0.11
-                    };
-                    self.dspark_next_k = apply_dspark_metal_adaptive_with_cost(
+                    let (draft_overhead, metal_marginal_cost) = self.cascade.effective_costs();
+                    self.dspark_next_k = apply_dspark_metal_adaptive_with_costs(
                         &mut d_out,
                         base_bsz,
                         tree_max_primary,
+                        draft_overhead,
                         metal_marginal_cost,
                     );
                     let neural_logits_opt =
@@ -483,7 +493,11 @@ impl Dsv41MetalSpecSession {
             }
             other => bail!("unsupported Metal speculative mode {other:?}"),
         }
-        self.stats.draft_ms += t_draft.elapsed().as_secs_f64() * 1e3;
+        let draft_dt_ms = t_draft.elapsed().as_secs_f64() * 1e3;
+        self.stats.draft_ms += draft_dt_ms;
+        if !used_lookup && self.mode.uses_dspark() {
+            self.cascade.observe_draft(draft_dt_ms);
+        }
 
         if draft_tokens.is_empty() {
             let opts = self.capture_opts(false, false);

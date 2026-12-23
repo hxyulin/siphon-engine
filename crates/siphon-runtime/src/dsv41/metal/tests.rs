@@ -2705,3 +2705,275 @@ fn dsv41_metal_expert_slru_cache_exact_parity_and_prefetch() {
         "expected non-zero backing reads: {stats:?}"
     );
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies Metal dsv41_gumbel_sample_softmax_prob_f32 softmax accuracy, temperature diversity, and single-submit Dsv41MetalDSpark stochastic drafting"
+)]
+fn dsv41_metal_gumbel_sample_softmax_prob_f32_accuracy_and_diversity() {
+    use std::collections::HashSet;
+
+    use super::Dsv41MetalDSpark;
+    use super::glue::Dsv41MetalGlueKernels;
+
+    let dev = MetalDevice::system_default().expect("metal device");
+    let glue = Dsv41MetalGlueKernels::compile(&dev).expect("compile glue");
+
+    // 1. Direct kernel test on a non-multiple-of-4 vocab (4099) to cover float4 + scalar tail.
+    let vocab = 4099usize;
+    let n_slots = 64usize;
+    let mut logits_host = vec![0.0_f32; vocab];
+    for (i, slot) in logits_host.iter_mut().enumerate() {
+        *slot = -2.0 + 0.5 * ((i as f32) * 0.13).sin();
+    }
+    logits_host[77] = 6.0;
+    logits_host[123] = 5.4;
+    logits_host[4098] = 5.2; // right in the scalar tail
+
+    let max_l = logits_host
+        .iter()
+        .copied()
+        .fold(f32::NEG_INFINITY, f32::max);
+    let sum_e: f64 = logits_host
+        .iter()
+        .map(|&v| f64::from(v - max_l).exp())
+        .sum();
+    let cpu_probs: Vec<f32> = logits_host
+        .iter()
+        .map(|&v| (f64::from(v - max_l).exp() / sum_e) as f32)
+        .collect();
+
+    let mut logits_buf = dev
+        .alloc_buffer(vocab * size_of::<f32>())
+        .expect("logits buf");
+    logits_buf.as_f32_mut()[..vocab].copy_from_slice(&logits_host);
+    let out_toks = dev
+        .alloc_buffer(n_slots * size_of::<u32>())
+        .expect("out_toks");
+    let out_probs = dev
+        .alloc_buffer(n_slots * size_of::<f32>())
+        .expect("out_probs");
+
+    // 1a. Very low temperature (0.01): should concentrate tightly on argmax=77 with exact prob.
+    {
+        let mut cmd = dev.begin_cmd().expect("cmd");
+        for s in 0..n_slots {
+            let tok_off = (s * size_of::<u32>()) as u64;
+            glue.gumbel_sample_softmax_prob_f32(
+                &mut cmd,
+                (&logits_buf, 0),
+                (&out_toks, tok_off),
+                (&out_probs, 0),
+                vocab,
+                s,
+                100.0,
+                0x1234_5678,
+                0x9abc_def0,
+            );
+        }
+        cmd.commit_and_wait().expect("commit low temp");
+        let toks = &out_toks.as_u32()[..n_slots];
+        let probs = &out_probs.as_f32()[..n_slots];
+        let mut argmax_hits = 0usize;
+        for (&tok, &prob) in toks.iter().zip(probs) {
+            assert!(
+                (tok as usize) < vocab,
+                "sampled token {tok} out of range (vocab={vocab})"
+            );
+            if tok == 77 {
+                argmax_hits += 1;
+            }
+            let expected = cpu_probs[tok as usize];
+            assert!(
+                (prob - expected).abs() < 1e-4,
+                "low-temp softmax prob mismatch for tok={tok}: got {prob}, expected {expected}"
+            );
+        }
+        assert!(
+            argmax_hits >= 60,
+            "expected >= 60/64 argmax hits at temp=0.01, got {argmax_hits}"
+        );
+    }
+
+    // 1b. Unit temperature (1.0): diverse draws across slots + different seeds, exact probs.
+    let run_temp1 = |seed_lo: u32, seed_hi: u32| -> (Vec<u32>, Vec<f32>) {
+        let mut cmd = dev.begin_cmd().expect("cmd");
+        for s in 0..n_slots {
+            let tok_off = (s * size_of::<u32>()) as u64;
+            glue.gumbel_sample_softmax_prob_f32(
+                &mut cmd,
+                (&logits_buf, 0),
+                (&out_toks, tok_off),
+                (&out_probs, 0),
+                vocab,
+                s,
+                1.0,
+                seed_lo,
+                seed_hi,
+            );
+        }
+        cmd.commit_and_wait().expect("commit temp=1");
+        (
+            out_toks.as_u32()[..n_slots].to_vec(),
+            out_probs.as_f32()[..n_slots].to_vec(),
+        )
+    };
+    let (toks_a, probs_a) = run_temp1(0x1111_2222, 0x3333_4444);
+    let (toks_b, probs_b) = run_temp1(0x5555_6666, 0x7777_8888);
+    assert_ne!(
+        toks_a, toks_b,
+        "different seeds must produce distinct stochastic draws"
+    );
+    let uniq_a: HashSet<u32> = toks_a.iter().copied().collect();
+    assert!(
+        uniq_a.len() >= 3,
+        "expected >= 3 unique tokens at temp=1.0 across {n_slots} slots, got {}",
+        uniq_a.len()
+    );
+    for (&tok, &prob) in toks_a
+        .iter()
+        .zip(&probs_a)
+        .chain(toks_b.iter().zip(&probs_b))
+    {
+        assert!((tok as usize) < vocab, "sampled token {tok} out of range");
+        let expected = cpu_probs[tok as usize];
+        assert!(
+            (prob - expected).abs() < 1e-4,
+            "temp=1 softmax prob mismatch for tok={tok}: got {prob}, expected {expected}"
+        );
+    }
+
+    // 1c. Empirical frequency ordering on a 3-token skewed distribution at temp=1.0.
+    let small_logits = [2.0_f32, 1.0_f32, 0.0_f32];
+    let s_max = 2.0_f32;
+    let s_sum: f64 = small_logits
+        .iter()
+        .map(|&v| f64::from(v - s_max).exp())
+        .sum();
+    let s_probs: Vec<f32> = small_logits
+        .iter()
+        .map(|&v| (f64::from(v - s_max).exp() / s_sum) as f32)
+        .collect();
+    let n_draws = 256usize;
+    let mut small_buf = dev
+        .alloc_buffer(small_logits.len() * size_of::<f32>())
+        .expect("small logits");
+    small_buf.as_f32_mut()[..3].copy_from_slice(&small_logits);
+    let small_toks = dev
+        .alloc_buffer(n_draws * size_of::<u32>())
+        .expect("small toks");
+    let small_out_p = dev
+        .alloc_buffer(n_draws * size_of::<f32>())
+        .expect("small probs");
+    let mut cmd = dev.begin_cmd().expect("cmd small");
+    for s in 0..n_draws {
+        let tok_off = (s * size_of::<u32>()) as u64;
+        glue.gumbel_sample_softmax_prob_f32(
+            &mut cmd,
+            (&small_buf, 0),
+            (&small_toks, tok_off),
+            (&small_out_p, 0),
+            3,
+            s,
+            1.0,
+            0xdead_beef,
+            0xcafe_babe,
+        );
+    }
+    cmd.commit_and_wait().expect("commit small");
+    let mut counts = [0usize; 3];
+    for (&tok, &prob) in small_toks.as_u32()[..n_draws]
+        .iter()
+        .zip(&small_out_p.as_f32()[..n_draws])
+    {
+        assert!(tok < 3, "small vocab token {tok} out of range");
+        counts[tok as usize] += 1;
+        let expected = s_probs[tok as usize];
+        assert!(
+            (prob - expected).abs() < 1e-5,
+            "small vocab prob mismatch for tok={tok}: got {prob}, expected {expected}"
+        );
+    }
+    assert!(
+        counts[0] > counts[1] && counts[1] > counts[2] && counts[2] > 0,
+        "expected counts[0] > counts[1] > counts[2] > 0, got {counts:?}"
+    );
+
+    // 2. End-to-end single-submit Dsv41MetalDSpark stochastic drafting with and without logits.
+    let (cfg, weights) = make_separated_synthetic_small(7077);
+    let mut opts = Dsv41MetalOptions::for_config(&cfg);
+    opts.kv_nvfp4 = false;
+    opts.int8_lm_head = false;
+    opts.host_embed = false;
+    let engine = Dsv41MetalEngine::from_weights(weights, opts).expect("metal engine");
+    let mut st = engine.new_state().expect("metal state");
+    let prompt = [4u32, 9, 15, 22, 4, 9];
+    let cap = Dsv41CaptureOpts {
+        capture_dspark_hidden: true,
+        ..Dsv41CaptureOpts::default()
+    };
+    let _ = engine
+        .forward_tokens_metal(&mut st, &prompt, 0, &cap)
+        .expect("prefill");
+    let row_bytes = cfg.dspark_target_layer_ids.len() * cfg.hidden_size * size_of::<u16>();
+    let last_off = (prompt.len() - 1) * row_bytes;
+    st.last_dspark_tap.as_bytes_mut()[..row_bytes]
+        .copy_from_slice(&st.scratch.dspark_taps.as_bytes()[last_off..last_off + row_bytes]);
+
+    let mut dspark = Dsv41MetalDSpark::new(&engine).expect("metal dspark");
+    assert!(dspark.return_stochastic_logits());
+    dspark
+        .seed_prefill_metal(&engine, &st.scratch.dspark_taps, prompt.len())
+        .expect("seed dspark");
+
+    let mut rng_with = 0xfeed_face_1234_5678u64;
+    let out_with = dspark
+        .draft_block_metal(
+            &engine,
+            prompt[prompt.len() - 1],
+            &st.last_dspark_tap,
+            prompt.len() - 1,
+            0.8,
+            None,
+            &mut rng_with,
+        )
+        .expect("stochastic draft with logits");
+    assert_eq!(out_with.tokens.len(), cfg.dspark_block_size);
+    assert_eq!(out_with.logits.len(), out_with.tokens.len());
+    assert_eq!(out_with.top1_probs.len(), out_with.tokens.len());
+    for (s, (&tok, &prob)) in out_with.tokens.iter().zip(&out_with.top1_probs).enumerate() {
+        assert!((tok as usize) < cfg.vocab_size);
+        let row = &out_with.logits[s];
+        assert_eq!(row.len(), cfg.vocab_size);
+        let rmax = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let rsum: f64 = row.iter().map(|&v| f64::from(v - rmax).exp()).sum();
+        let expected = (f64::from(row[tok as usize] - rmax).exp() / rsum) as f32;
+        assert!(
+            (prob - expected).abs() < 1e-4,
+            "slot {s} top1_prob mismatch: got {prob}, expected {expected}"
+        );
+    }
+
+    // Disabling stochastic logits must skip host logits while returning identical tokens & probs.
+    dspark.set_return_stochastic_logits(false);
+    assert!(!dspark.return_stochastic_logits());
+    dspark
+        .seed_prefill_metal(&engine, &st.scratch.dspark_taps, prompt.len())
+        .expect("re-seed dspark");
+    let mut rng_without = 0xfeed_face_1234_5678u64;
+    let out_without = dspark
+        .draft_block_metal(
+            &engine,
+            prompt[prompt.len() - 1],
+            &st.last_dspark_tap,
+            prompt.len() - 1,
+            0.8,
+            None,
+            &mut rng_without,
+        )
+        .expect("stochastic draft without logits");
+    assert_eq!(out_without.logits, Vec::<Vec<f32>>::new());
+    assert_eq!(out_without.tokens, out_with.tokens);
+    assert_eq!(out_without.top1_probs, out_with.top1_probs);
+}

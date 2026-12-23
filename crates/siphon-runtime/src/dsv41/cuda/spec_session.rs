@@ -12,12 +12,13 @@ use crate::dflash2_generic::{
 };
 use crate::dsv41::pp_net::Dsv41Stage0Client;
 use crate::dsv41::spec::{
-    DSPARK_ADAPTIVE_EXTEND_PROB, DSPARK_ADAPTIVE_MAX_K, DSPARK_ADAPTIVE_STOP_PROB,
-    DSparkTreeBranch, Dsv41VerifyPolicy, HYBRID_LOOKUP_MIN_LEN, apply_dspark_adaptive_tile8,
-    apply_dspark_hybrid_adaptive, dsv41_pipespec_env_enabled, extract_high_conf_dspark_pred_b,
-    predict_pipespec_next_tokens, resolve_hybrid_lookup_and_neural_with_burst,
-    select_dspark_tree_branch, should_use_lookup_direct, verify_full_vocab_coupled,
-    verify_relaxed_acceptance,
+    CascadeSpecController, DSPARK_ADAPTIVE_EXTEND_PROB, DSPARK_ADAPTIVE_MAX_K,
+    DSPARK_ADAPTIVE_STOP_PROB, DSparkTreeBranch, Dsv41VerifyPolicy, HYBRID_DRAFT_OVERHEAD_COST,
+    HYBRID_LOOKUP_MIN_LEN, HYBRID_TOKEN_MARGINAL_COST, apply_dspark_adaptive_tile8,
+    apply_dspark_hybrid_adaptive_with_costs, dsv41_pipespec_env_enabled,
+    extract_high_conf_dspark_pred_b, predict_pipespec_next_tokens,
+    resolve_hybrid_lookup_and_neural_with_burst, select_dspark_tree_branch,
+    should_use_lookup_direct, verify_full_vocab_coupled, verify_relaxed_acceptance,
 };
 use crate::dsv41::{
     Dfly2Config, Dfly2Drafter, Dfly2Weights, Dsv41CaptureOpts, Dsv41Dflash2Bridge, Dsv41SpecMode,
@@ -78,6 +79,7 @@ pub struct Dsv41CudaSpecSession {
     hybrid_acc_ema: f32,
     hybrid_low_streak: usize,
     hybrid_skip_countdown: usize,
+    cascade: CascadeSpecController,
     pub(super) anchor_tok: Option<u32>,
     pub(super) stats: Dsv41SpecStats,
 }
@@ -122,6 +124,10 @@ impl Dsv41CudaSpecSession {
             hybrid_acc_ema: 2.5,
             hybrid_low_streak: 0,
             hybrid_skip_countdown: 0,
+            cascade: CascadeSpecController::new(
+                HYBRID_DRAFT_OVERHEAD_COST,
+                HYBRID_TOKEN_MARGINAL_COST,
+            ),
             anchor_tok: None,
             stats: Dsv41SpecStats::default(),
         })
@@ -616,7 +622,9 @@ impl Dsv41CudaSpecSession {
                 tree_branch,
             )?;
             if record_decode_timing {
-                self.stats.verify_ms += t_v.elapsed().as_secs_f64() * 1e3;
+                let dt_ms = t_v.elapsed().as_secs_f64() * 1e3;
+                self.stats.verify_ms += dt_ms;
+                self.cascade.observe_verify(dt_ms, tokens.len());
             }
             Ok(res)
         }
@@ -892,6 +900,9 @@ impl Dsv41CudaSpecSession {
                         .dspark_gpu
                         .as_mut()
                         .ok_or_else(|| anyhow::anyhow!("GPU DSpark drafter not initialized"))?;
+                    dspark.set_return_stochastic_logits(
+                        self.verify_policy == Dsv41VerifyPolicy::Exact,
+                    );
                     let mut d_out = dspark.draft_block_gpu_with_len(
                         &self.engine,
                         anchor_tok,
@@ -907,7 +918,14 @@ impl Dsv41CudaSpecSession {
                     }
                     let raw_t1 = d_out.tokens.first().copied();
                     self.dspark_next_k = if use_hybrid_adaptive {
-                        apply_dspark_hybrid_adaptive(&mut d_out, base_bsz, tree_max_primary)
+                        let (draft_overhead, marg_cost) = self.cascade.effective_costs();
+                        apply_dspark_hybrid_adaptive_with_costs(
+                            &mut d_out,
+                            base_bsz,
+                            tree_max_primary,
+                            draft_overhead,
+                            marg_cost,
+                        )
                     } else {
                         apply_dspark_adaptive_tile8(
                             &mut d_out,
@@ -1040,7 +1058,11 @@ impl Dsv41CudaSpecSession {
                 dflash_step = Some(step);
             }
         }
-        self.stats.draft_ms += t_draft.elapsed().as_secs_f64() * 1e3;
+        let draft_dt_ms = t_draft.elapsed().as_secs_f64() * 1e3;
+        self.stats.draft_ms += draft_dt_ms;
+        if !used_lookup && self.mode.uses_dspark() {
+            self.cascade.observe_draft(draft_dt_ms);
+        }
 
         if draft_tokens.is_empty() {
             let opts = self.capture_opts(false, false);

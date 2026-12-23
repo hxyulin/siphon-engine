@@ -563,6 +563,150 @@ kernel void dsv41_top2_softmax_probs_f32(
     }
 }
 
+struct GumbelSampleSoftmaxParams {
+    uint vocab;
+    uint slot_idx;
+    float inv_temp;
+    uint seed_lo;
+    uint seed_hi;
+};
+
+inline uint dsv41_hash_u32(uint seed_lo, uint seed_hi, uint slot_idx, uint idx) {
+    uint h = seed_lo ^ (idx * 0x9e3779b1u) ^ (slot_idx * 0x85ebca77u);
+    h ^= h >> 16u;
+    h *= 0x7feb352du;
+    h ^= seed_hi ^ (slot_idx * 0xc2b2ae35u);
+    h ^= h >> 15u;
+    h *= 0x846ca68bu;
+    h ^= h >> 16u;
+    return h;
+}
+
+inline float dsv41_gumbel_noise(uint seed_lo, uint seed_hi, uint slot_idx, uint idx) {
+    uint h = dsv41_hash_u32(seed_lo, seed_hi, slot_idx, idx);
+    float u = clamp(float(h >> 8u) * (1.0f / 16777216.0f), 1e-7f, 1.0f - 1e-7f);
+    return -log(-log(u));
+}
+
+kernel void dsv41_gumbel_sample_softmax_prob_f32(
+    device const float* logits [[buffer(0)]],
+    device uint* out_tok [[buffer(1)]],
+    device float* out_prob [[buffer(2)]],
+    constant GumbelSampleSoftmaxParams& p [[buffer(3)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float s_max[32];
+    threadgroup float s_score[32];
+    threadgroup uint s_id[32];
+    threadgroup float s_sum[32];
+
+    float max_l = as_type<float>(0xff800000u);
+    float best_score = as_type<float>(0xff800000u);
+    uint best_id = 0u;
+
+    uint vocab4 = p.vocab & ~3u;
+    for (uint i = tid * 4u; i < vocab4; i += 4096u) {
+        float4 vv = *(device const float4*)(logits + i);
+        float vals[4] = { vv.x, vv.y, vv.z, vv.w };
+        for (uint k = 0u; k < 4u; ++k) {
+            float v = vals[k];
+            uint idx = i + k;
+            if (v > max_l) {
+                max_l = v;
+            }
+            float score = fma(v, p.inv_temp, dsv41_gumbel_noise(p.seed_lo, p.seed_hi, p.slot_idx, idx));
+            if (score > best_score || (score == best_score && idx < best_id)) {
+                best_score = score;
+                best_id = idx;
+            }
+        }
+    }
+    for (uint i = vocab4 + tid; i < p.vocab; i += 1024u) {
+        float v = logits[i];
+        if (v > max_l) {
+            max_l = v;
+        }
+        float score = fma(v, p.inv_temp, dsv41_gumbel_noise(p.seed_lo, p.seed_hi, p.slot_idx, i));
+        if (score > best_score || (score == best_score && i < best_id)) {
+            best_score = score;
+            best_id = i;
+        }
+    }
+
+    // Simdgroup reduction: max_l + (best_score, best_id).
+    float wmax = simd_max(max_l);
+    for (ushort off = 16u; off > 0u; off >>= 1u) {
+        float bs = simd_shuffle_down(best_score, off);
+        uint bi = simd_shuffle_down(best_id, off);
+        if (bs > best_score || (bs == best_score && bi < best_id)) {
+            best_score = bs;
+            best_id = bi;
+        }
+    }
+    if (lane == 0u) {
+        s_max[sg] = wmax;
+        s_score[sg] = best_score;
+        s_id[sg] = best_id;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg == 0u) {
+        float gm = simd_max(s_max[lane]);
+        float ws = s_score[lane];
+        uint wi = s_id[lane];
+        for (ushort off = 16u; off > 0u; off >>= 1u) {
+            float bs = simd_shuffle_down(ws, off);
+            uint bi = simd_shuffle_down(wi, off);
+            if (bs > ws || (bs == ws && bi < wi)) {
+                ws = bs;
+                wi = bi;
+            }
+        }
+        if (lane == 0u) {
+            s_max[0] = gm;
+            s_id[0] = wi;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float row_max = s_max[0];
+    uint win_id = s_id[0];
+
+    // Pass 2: exact softmax denominator (skipping d < -18.0f where exp(d) < 1.5e-8).
+    float sum_e = 0.0f;
+    for (uint i = tid * 4u; i < vocab4; i += 4096u) {
+        float4 vv = *(device const float4*)(logits + i);
+        float4 dd = vv - row_max;
+        if (dd.x > -18.0f) sum_e += exp(dd.x);
+        if (dd.y > -18.0f) sum_e += exp(dd.y);
+        if (dd.z > -18.0f) sum_e += exp(dd.z);
+        if (dd.w > -18.0f) sum_e += exp(dd.w);
+    }
+    for (uint i = vocab4 + tid; i < p.vocab; i += 1024u) {
+        float dd = logits[i] - row_max;
+        if (dd > -18.0f) {
+            sum_e += exp(dd);
+        }
+    }
+
+    float wsum = simd_sum(sum_e);
+    if (lane == 0u) {
+        s_sum[sg] = wsum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg == 0u) {
+        float tot = simd_sum(s_sum[lane]);
+        if (lane == 0u) {
+            out_tok[0] = win_id;
+            float tok_d = (win_id < p.vocab) ? (logits[win_id] - row_max) : -1e30f;
+            out_prob[p.slot_idx] = (tot > 0.0f) ? (exp(tok_d) / tot) : 0.0f;
+        }
+    }
+}
+
 struct MhcPostAdd2Params {
     uint n_tokens;
     uint num_streams;
@@ -850,6 +994,16 @@ struct TopSoftmaxProbParams {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+struct GumbelSampleSoftmaxParams {
+    vocab: u32,
+    slot_idx: u32,
+    inv_temp: f32,
+    seed_lo: u32,
+    seed_hi: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 struct MhcPostAdd2Params {
     n_tokens: u32,
     num_streams: u32,
@@ -890,6 +1044,7 @@ pub(super) struct Dsv41MetalGlueKernels {
     dspark_confidence_dot: MetalPipeline,
     fill_pos_ids_u32: MetalPipeline,
     top2_softmax_probs_f32: MetalPipeline,
+    gumbel_sample_softmax_prob_f32: MetalPipeline,
     mhc_post_add2_bf16: MetalPipeline,
     comp_pool_rmsnorm: MetalPipeline,
 }
@@ -922,6 +1077,7 @@ impl Dsv41MetalGlueKernels {
             dspark_confidence_dot: p("dsv41_dspark_confidence_dot")?,
             fill_pos_ids_u32: p("dsv41_fill_pos_ids_u32")?,
             top2_softmax_probs_f32: p("dsv41_top2_softmax_probs_f32")?,
+            gumbel_sample_softmax_prob_f32: p("dsv41_gumbel_sample_softmax_prob_f32")?,
             mhc_post_add2_bf16: p("dsv41_mhc_post_add2_bf16")?,
             comp_pool_rmsnorm: p("dsv41_comp_pool_rmsnorm")?,
             _lib: lib,
@@ -1456,6 +1612,37 @@ impl Dsv41MetalGlueKernels {
             Some(&TopSoftmaxProbParams {
                 vocab: vocab as u32,
                 out_idx: out_idx as u32,
+            }),
+        );
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "glue kernel ABI")]
+    pub(super) fn gumbel_sample_softmax_prob_f32(
+        &self,
+        cmd: &mut MetalCmdEncoder,
+        logits: (&MetalBuffer, u64),
+        out_tok: (&MetalBuffer, u64),
+        out_prob: (&MetalBuffer, u64),
+        vocab: usize,
+        slot_idx: usize,
+        inv_temp: f32,
+        seed_lo: u32,
+        seed_hi: u32,
+    ) {
+        if vocab == 0 {
+            return;
+        }
+        cmd.dispatch(
+            &self.gumbel_sample_softmax_prob_f32,
+            (1, 1, 1),
+            (1024, 1, 1),
+            &[logits, out_tok, out_prob],
+            Some(&GumbelSampleSoftmaxParams {
+                vocab: vocab as u32,
+                slot_idx: slot_idx as u32,
+                inv_temp,
+                seed_lo,
+                seed_hi,
             }),
         );
     }

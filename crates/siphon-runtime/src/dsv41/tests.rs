@@ -4278,6 +4278,24 @@ fn dsv41_tile8_hybrid_lookup_stitching_and_adaptive_dspark() {
     );
     assert_eq!(metal_s12_skip.tokens.len(), 0);
 
+    // 3d. Cascade online utility controller converges to live verify slope & rejects spikes.
+    let mut cascade = crate::dsv41::spec::CascadeSpecController::new_with_enabled(true, 0.14, 0.11);
+    cascade.observe_verify(23.0, 1);
+    for _ in 0..8 {
+        cascade.observe_draft(4.6);
+        cascade.observe_verify(53.0, 6); // true slope = (53-23)/5 = 6.0 ms/tok -> 0.261x
+    }
+    cascade.observe_verify(500.0, 6); // cold page-in outlier spike must be ignored
+    let (eff_draft, eff_marg) = cascade.effective_costs();
+    assert!(
+        (0.17..=0.23).contains(&eff_draft),
+        "expected draft ratio ~0.20, got {eff_draft}"
+    );
+    assert!(
+        (0.23..=0.30).contains(&eff_marg),
+        "expected marginal cost ~0.26, got {eff_marg}"
+    );
+
     // 4. End-to-end CPU exact greedy parity across all T_TILE=8 modes including K=1..7 PromptLookup.
     let cfg = Dsv41Config::synthetic_small();
     let weights = Arc::new(Dsv41ModelWeights::new_synthetic(&cfg, 9191));
