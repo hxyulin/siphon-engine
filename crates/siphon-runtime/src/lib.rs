@@ -64,6 +64,7 @@ pub mod nvfp4_host;
 pub mod nvme_sparse_kv;
 pub mod prompt_lookup;
 pub mod qtip;
+pub mod sam_lookup;
 pub mod t16;
 pub mod t16_simd;
 mod t16_simd_affinity;

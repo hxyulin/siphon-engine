@@ -8,6 +8,10 @@
 //!
 //! Environment configuration:
 //! - `SIPHON_MOE_SPEC_BUDGET`: `usize`, default `0` (`0` = disabled / 100% exact).
+//! - `SIPHON_MOE_SPEC_MISS_BUDGET`: optional `usize`, default unset (disabled). On hybrid
+//!   GPU+CPU offload engines, pins 100% of anchor token 0, keeps 100% of VRAM-resident draft
+//!   experts for free, and caps *only* extra DDR5 CPU-miss experts across draft slots `1..K`
+//!   to `M` (`0` = zero extra CPU misses beyond anchor token 0).
 //! - `SIPHON_MOE_SPEC_RENORM`: `bool`, default `true` (`1` = renormalize surviving weights on
 //!   pruned draft tokens to preserve each token's original weight sum; `0` = raw zeroing without
 //!   renormalization).
@@ -32,45 +36,91 @@ const STACK_MAX_EXPERTS: usize = 512;
 pub struct MoeSpecConfig {
     /// Maximum unique experts allowed per MoE layer during speculative verification (`0` = off).
     pub budget: usize,
+    /// Optional cache-aware cap on *extra* DDR5 CPU-miss experts across draft slots `1..K`
+    /// (`None` = disabled; `Some(0)` = zero extra CPU misses beyond anchor token 0 while keeping
+    /// 100% of VRAM-resident draft experts for free).
+    pub miss_budget: Option<usize>,
     /// Whether to renormalize surviving weights on pruned draft tokens (`tok >= 1`).
     pub renorm: bool,
 }
 
 impl MoeSpecConfig {
-    /// Loads and caches `MoE-Spec` configuration from `SIPHON_MOE_SPEC_BUDGET` and
-    /// `SIPHON_MOE_SPEC_RENORM`.
+    /// Loads and caches `MoE-Spec` configuration from `SIPHON_MOE_SPEC_BUDGET`,
+    /// `SIPHON_MOE_SPEC_MISS_BUDGET`, and `SIPHON_MOE_SPEC_RENORM`.
     #[must_use]
     pub fn from_env() -> Self {
         static CFG: OnceLock<MoeSpecConfig> = OnceLock::new();
         *CFG.get_or_init(|| {
             let budget_raw = std::env::var("SIPHON_MOE_SPEC_BUDGET").ok();
+            let miss_raw = std::env::var("SIPHON_MOE_SPEC_MISS_BUDGET").ok();
             let renorm_raw = std::env::var("SIPHON_MOE_SPEC_RENORM").ok();
-            Self::parse_env(budget_raw.as_deref(), renorm_raw.as_deref())
+            Self::parse_env_with_miss(
+                budget_raw.as_deref(),
+                miss_raw.as_deref(),
+                renorm_raw.as_deref(),
+            )
         })
     }
 
     /// Parses raw environment variable strings into a [`MoeSpecConfig`].
     #[must_use]
     pub fn parse_env(budget_raw: Option<&str>, renorm_raw: Option<&str>) -> Self {
+        Self::parse_env_with_miss(budget_raw, None, renorm_raw)
+    }
+
+    /// Parses raw environment variable strings including `SIPHON_MOE_SPEC_MISS_BUDGET`.
+    #[must_use]
+    pub fn parse_env_with_miss(
+        budget_raw: Option<&str>,
+        miss_raw: Option<&str>,
+        renorm_raw: Option<&str>,
+    ) -> Self {
         let budget = budget_raw
             .and_then(|s| s.trim().parse::<usize>().ok())
             .unwrap_or(0);
+        let miss_budget = miss_raw.and_then(|s| {
+            let t = s.trim();
+            if t.is_empty()
+                || matches!(
+                    t.to_ascii_lowercase().as_str(),
+                    "off" | "none" | "false" | "disabled"
+                )
+            {
+                None
+            } else {
+                t.parse::<usize>().ok()
+            }
+        });
         let renorm = renorm_raw.is_none_or(|s| {
             !matches!(
                 s.trim().to_ascii_lowercase().as_str(),
                 "0" | "false" | "no" | "off"
             )
         });
-        Self { budget, renorm }
+        Self {
+            budget,
+            miss_budget,
+            renorm,
+        }
     }
 
-    /// Returns `true` iff `MoE-Spec` budgeting should run for this `(seq_len, topk)` step.
+    /// Returns `true` iff cache-oblivious `MoE-Spec` budgeting should run for this `(seq_len, topk)`.
     ///
     /// Active ONLY when `budget > 0`, `topk > 0`, and `seq_len` is in `2..=12` (speculative
     /// verification; never single-token decode or prefill).
     #[must_use]
     pub const fn should_apply(self, seq_len: usize, topk: usize) -> bool {
         self.budget > 0
+            && topk > 0
+            && seq_len >= MOE_SPEC_MIN_SEQ_LEN
+            && seq_len <= MOE_SPEC_MAX_SEQ_LEN
+    }
+
+    /// Returns `true` iff cache-aware DDR5 miss budgeting (`SIPHON_MOE_SPEC_MISS_BUDGET`) should
+    /// run for this `(seq_len, topk)` verification step.
+    #[must_use]
+    pub const fn should_apply_cache_aware(self, seq_len: usize, topk: usize) -> bool {
+        self.miss_budget.is_some()
             && topk > 0
             && seq_len >= MOE_SPEC_MIN_SEQ_LEN
             && seq_len <= MOE_SPEC_MAX_SEQ_LEN
@@ -251,6 +301,192 @@ fn apply_with_scratch(
 
     // 4. Prune draft tokens (`tok in 1..seq_len`) and optionally renormalize surviving weights.
     //    Anchor token 0 (`tok == 0`) is NEVER touched.
+    let (pruned_slots, renormed_tokens) =
+        prune_and_renorm_draft_tokens(topk_ids, topk_weights, seq_len, topk, sc.kept, renorm);
+
+    MoeSpecStats {
+        unique_before: n_unique,
+        unique_after: n_pinned + taken,
+        pruned_slots,
+        renormed_tokens,
+    }
+}
+
+/// Applies **Cache-Aware `MoE-Spec`** verification-time miss budgeting in-place on host routing
+/// buffers for hybrid GPU+CPU MoE offload engines.
+///
+/// # Invariants
+/// 1. **Anchor bit-exactness**: 100% of anchor token `0`'s `topk` experts (`topk_ids[0..topk]`)
+///    and weights are unconditionally pinned (whether VRAM-resident or DDR5 CPU miss).
+/// 2. **VRAM-free preservation**: Every expert `e` with `is_resident[e] == true` is unconditionally
+///    kept at zero budget cost (already resident in GPU VRAM).
+/// 3. **DDR5 miss cap**: Among non-pinned, non-resident experts activated by draft slots
+///    `1..seq_len`, only the top `miss_budget` experts by aggregated routing weight (tie-broken
+///    deterministically by smaller expert ID) are kept; all other draft misses are pruned.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "hot-path zero-alloc budgeting entrypoint mirrors apply_moe_spec_budget_host"
+)]
+pub fn apply_cache_aware_moe_spec_budget_host(
+    topk_ids: &mut [u32],
+    topk_weights: &mut [f32],
+    is_resident: &[bool],
+    seq_len: usize,
+    topk: usize,
+    n_exp: usize,
+    miss_budget: usize,
+    renorm: bool,
+) -> MoeSpecStats {
+    let total_slots = seq_len.saturating_mul(topk);
+    assert!(
+        topk_ids.len() >= total_slots && topk_weights.len() >= total_slots,
+        "topk buffers ({}, {}) smaller than seq_len * topk ({total_slots})",
+        topk_ids.len(),
+        topk_weights.len()
+    );
+
+    if topk == 0 || n_exp == 0 || !(MOE_SPEC_MIN_SEQ_LEN..=MOE_SPEC_MAX_SEQ_LEN).contains(&seq_len)
+    {
+        return MoeSpecStats::default();
+    }
+
+    if n_exp <= STACK_MAX_EXPERTS {
+        let mut seen = [false; STACK_MAX_EXPERTS];
+        let mut pinned = [false; STACK_MAX_EXPERTS];
+        let mut kept = [false; STACK_MAX_EXPERTS];
+        let mut agg = [0.0f32; STACK_MAX_EXPERTS];
+        let mut scratch = ExpertScratch {
+            seen: &mut seen[..n_exp],
+            pinned: &mut pinned[..n_exp],
+            kept: &mut kept[..n_exp],
+            agg: &mut agg[..n_exp],
+        };
+        apply_cache_aware_with_scratch(
+            topk_ids,
+            topk_weights,
+            is_resident,
+            seq_len,
+            topk,
+            miss_budget,
+            renorm,
+            &mut scratch,
+        )
+    } else {
+        let mut seen = vec![false; n_exp];
+        let mut pinned = vec![false; n_exp];
+        let mut kept = vec![false; n_exp];
+        let mut agg = vec![0.0f32; n_exp];
+        let mut scratch = ExpertScratch {
+            seen: &mut seen,
+            pinned: &mut pinned,
+            kept: &mut kept,
+            agg: &mut agg,
+        };
+        apply_cache_aware_with_scratch(
+            topk_ids,
+            topk_weights,
+            is_resident,
+            seq_len,
+            topk,
+            miss_budget,
+            renorm,
+            &mut scratch,
+        )
+    }
+}
+
+#[expect(clippy::too_many_arguments, reason = "internal stack/heap helper")]
+fn apply_cache_aware_with_scratch(
+    topk_ids: &mut [u32],
+    topk_weights: &mut [f32],
+    is_resident: &[bool],
+    seq_len: usize,
+    topk: usize,
+    miss_budget: usize,
+    renorm: bool,
+    sc: &mut ExpertScratch<'_>,
+) -> MoeSpecStats {
+    let n_exp = sc.seen.len();
+    let total_slots = seq_len * topk;
+
+    // 1. Pin 100% of anchor token 0's routed experts.
+    let mut n_kept = 0usize;
+    for &raw_id in &topk_ids[..topk] {
+        let eid = raw_id as usize;
+        if eid < n_exp && !sc.pinned[eid] {
+            sc.pinned[eid] = true;
+            sc.kept[eid] = true;
+            n_kept += 1;
+        }
+    }
+
+    // 2. Scan all slots: keep every VRAM-resident expert for FREE, aggregate weights for misses.
+    let mut n_unique = 0usize;
+    let mut n_draft_misses = 0usize;
+    for ts in 0..total_slots {
+        let eid = topk_ids[ts] as usize;
+        if eid < n_exp {
+            if !sc.seen[eid] {
+                sc.seen[eid] = true;
+                n_unique += 1;
+                if !sc.pinned[eid] {
+                    if is_resident.get(eid).copied().unwrap_or(false) {
+                        sc.kept[eid] = true;
+                        n_kept += 1;
+                    } else {
+                        n_draft_misses += 1;
+                    }
+                }
+            }
+            sc.agg[eid] += topk_weights[ts];
+        }
+    }
+
+    if n_draft_misses <= miss_budget {
+        return MoeSpecStats {
+            unique_before: n_unique,
+            unique_after: n_unique,
+            pruned_slots: 0,
+            renormed_tokens: 0,
+        };
+    }
+
+    // 3. Keep only the top `miss_budget` highest-weight non-resident draft experts.
+    let mut taken = 0usize;
+    if miss_budget > 0 {
+        let mut miss_cands: Vec<(usize, f32)> = Vec::with_capacity(n_draft_misses);
+        for eid in 0..n_exp {
+            if sc.seen[eid] && !sc.kept[eid] {
+                miss_cands.push((eid, sc.agg[eid]));
+            }
+        }
+        miss_cands.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        taken = miss_budget.min(miss_cands.len());
+        for &(eid, _) in &miss_cands[..taken] {
+            sc.kept[eid] = true;
+        }
+    }
+
+    let (pruned_slots, renormed_tokens) =
+        prune_and_renorm_draft_tokens(topk_ids, topk_weights, seq_len, topk, sc.kept, renorm);
+
+    MoeSpecStats {
+        unique_before: n_unique,
+        unique_after: n_kept + taken,
+        pruned_slots,
+        renormed_tokens,
+    }
+}
+
+fn prune_and_renorm_draft_tokens(
+    topk_ids: &mut [u32],
+    topk_weights: &mut [f32],
+    seq_len: usize,
+    topk: usize,
+    kept: &[bool],
+    renorm: bool,
+) -> (usize, usize) {
+    let n_exp = kept.len();
     let mut pruned_slots = 0usize;
     let mut renormed_tokens = 0usize;
     for tok in 1..seq_len {
@@ -263,7 +499,7 @@ fn apply_with_scratch(
             let w = topk_weights[ts];
             orig_sum += w;
             let eid = topk_ids[ts] as usize;
-            if eid < n_exp && sc.kept[eid] {
+            if eid < n_exp && kept[eid] {
                 kept_sum += w;
             } else {
                 topk_ids[ts] = MOE_SPEC_PRUNED_ID;
@@ -283,13 +519,7 @@ fn apply_with_scratch(
             renormed_tokens += 1;
         }
     }
-
-    MoeSpecStats {
-        unique_before: n_unique,
-        unique_after: n_pinned + taken,
-        pruned_slots,
-        renormed_tokens,
-    }
+    (pruned_slots, renormed_tokens)
 }
 
 #[cfg(test)]
@@ -312,6 +542,7 @@ mod tests {
             MoeSpecConfig::parse_env(None, None),
             MoeSpecConfig {
                 budget: 0,
+                miss_budget: None,
                 renorm: true,
             }
         );
@@ -319,6 +550,7 @@ mod tests {
             MoeSpecConfig::parse_env(Some("24"), Some("0")),
             MoeSpecConfig {
                 budget: 24,
+                miss_budget: None,
                 renorm: false,
             }
         );
@@ -326,18 +558,33 @@ mod tests {
             MoeSpecConfig::parse_env(Some(" 16 "), Some("FALSE")),
             MoeSpecConfig {
                 budget: 16,
+                miss_budget: None,
                 renorm: false,
             }
         );
         assert_eq!(
-            MoeSpecConfig::parse_env(Some("12"), Some("1")),
+            MoeSpecConfig::parse_env_with_miss(Some("12"), Some("2"), Some("1")),
             MoeSpecConfig {
                 budget: 12,
+                miss_budget: Some(2),
                 renorm: true,
             }
         );
+        assert_eq!(
+            MoeSpecConfig::parse_env_with_miss(None, Some("0"), None),
+            MoeSpecConfig {
+                budget: 0,
+                miss_budget: Some(0),
+                renorm: true,
+            }
+        );
+        assert_eq!(
+            MoeSpecConfig::parse_env_with_miss(None, Some("off"), None).miss_budget,
+            None
+        );
         let cfg = MoeSpecConfig {
             budget: 4,
+            miss_budget: Some(0),
             renorm: true,
         };
         assert!(!cfg.should_apply(1, 8));
@@ -345,6 +592,10 @@ mod tests {
         assert!(cfg.should_apply(12, 8));
         assert!(!cfg.should_apply(13, 8));
         assert!(!cfg.should_apply(32, 8));
+        assert!(!cfg.should_apply_cache_aware(1, 8));
+        assert!(cfg.should_apply_cache_aware(2, 8));
+        assert!(cfg.should_apply_cache_aware(12, 8));
+        assert!(!cfg.should_apply_cache_aware(13, 8));
         assert_eq!(cfg.effective_budget(8), 8);
     }
 
@@ -522,5 +773,95 @@ mod tests {
         assert_eq!(ids[1], 520);
         assert_eq!(ids[4], 550);
         assert!((w[4] - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn cache_aware_keeps_all_vram_resident_for_free_and_caps_only_draft_misses() {
+        let topk = 2;
+        let seq_len = 4;
+        // Anchor tok 0 uses {0 (miss!), 1 (resident)} -> BOTH pinned bit-exact.
+        // Resident VRAM experts: {1, 2, 3, 4} (all kept for FREE regardless of miss_budget!).
+        // Draft non-resident misses:
+        // - 10: weight 0.70 (tok 1) -> rank #1 miss
+        // - 11: weight 0.50 (tok 2) -> tied with 12 (0.50), smaller ID 11 wins -> rank #2 miss
+        // - 12: weight 0.50 (tok 3) -> pruned at miss_budget=2
+        let mut is_resident = vec![false; 32];
+        for e in [1usize, 2, 3, 4] {
+            is_resident[e] = true;
+        }
+        let mut ids = vec![
+            0, 1, // tok 0 (anchor: 0 is miss, 1 is resident -> both pinned!)
+            2, 10, // tok 1 (2 resident, 10 miss)
+            3, 11, // tok 2 (3 resident, 11 miss)
+            4, 12, // tok 3 (4 resident, 12 miss -> 12 pruned when miss_budget=2)
+        ];
+        let mut w: Vec<f32> = vec![
+            0.40, 0.60, // tok 0
+            0.30, 0.70, // tok 1
+            0.50, 0.50, // tok 2
+            0.50, 0.50, // tok 3
+        ];
+        let anchor_w_orig: Vec<u32> = w[..topk].iter().map(|v| v.to_bits()).collect();
+
+        let st = apply_cache_aware_moe_spec_budget_host(
+            &mut ids,
+            &mut w,
+            &is_resident,
+            seq_len,
+            topk,
+            32,
+            2,
+            true,
+        );
+        assert_eq!(st.unique_before, 8);
+        assert_eq!(st.unique_after, 7); // {0,1} anchor + {2,3,4} resident + {10,11} misses
+        assert_eq!(st.pruned_slots, 1);
+        assert_eq!(st.renormed_tokens, 1);
+        // Anchor token 0 untouched bit-exact (including its CPU miss expert 0).
+        assert_eq!(&ids[..2], &[0, 1]);
+        assert_eq!(
+            w[..2].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            anchor_w_orig
+        );
+        // All resident experts {2, 3, 4} kept; misses {10, 11} kept; miss 12 pruned and tok 3 renormed.
+        assert_eq!(&ids[2..6], &[2, 10, 3, 11]);
+        assert_eq!(ids[6], 4);
+        assert_eq!(ids[7], MOE_SPEC_PRUNED_ID);
+        assert!((w[6] - 1.0).abs() < 1e-6);
+        assert_eq!(w[7].to_bits(), 0.0f32.to_bits());
+    }
+
+    #[test]
+    fn cache_aware_zero_miss_budget_eliminates_all_extra_cpu_misses() {
+        let mut is_resident = vec![false; 16];
+        is_resident[2] = true;
+        is_resident[3] = true;
+        let mut ids = vec![
+            0, 1, // anchor (both misses -> still pinned!)
+            2, 9, // tok 1 (2 resident kept, 9 miss pruned)
+            3, 10, // tok 2 (3 resident kept, 10 miss pruned)
+            11, 12, // tok 3 (both misses pruned)
+        ];
+        let mut w: Vec<f32> = vec![0.5, 0.5, 0.25, 0.75, 0.4, 0.6, 0.5, 0.5];
+        let st = apply_cache_aware_moe_spec_budget_host(
+            &mut ids,
+            &mut w,
+            &is_resident,
+            4,
+            2,
+            16,
+            0,
+            true,
+        );
+        assert_eq!(st.unique_after, 4); // {0, 1} anchor + {2, 3} resident
+        assert_eq!(st.pruned_slots, 4);
+        assert_eq!(&ids[..2], &[0, 1]);
+        assert_eq!(ids[2], 2);
+        assert_eq!(ids[3], MOE_SPEC_PRUNED_ID);
+        assert!((w[2] - 1.0).abs() < 1e-6);
+        assert_eq!(ids[4], 3);
+        assert_eq!(ids[5], MOE_SPEC_PRUNED_ID);
+        assert!((w[4] - 1.0).abs() < 1e-6);
+        assert_eq!(&ids[6..8], &[MOE_SPEC_PRUNED_ID, MOE_SPEC_PRUNED_ID]);
     }
 }

@@ -29,6 +29,7 @@ use crate::prompt_lookup::{
     DEFAULT_TILE8_MAX_DRAFT, MAX_LOOKUP_DRAFT, PROMPT_LOOKUP_BURST_CAP_LIMIT,
     PROMPT_LOOKUP_BURST_MAX_DRAFT, PromptLookup, PromptLookupDraft,
 };
+use crate::sam_lookup::TokenRecyclingTable;
 use anyhow::{Result, bail, ensure};
 use siphon::SamplingParams;
 use std::path::{Path, PathBuf};
@@ -70,6 +71,7 @@ pub struct Dsv41CudaSpecSession {
     dflash2: Option<Box<dyn Dsv41Dflash2Bridge>>,
     lookup: PromptLookup,
     lookup_burst_max_draft: usize,
+    recycle: TokenRecyclingTable,
     pub(super) sampling: SamplingParams,
     verify_policy: Dsv41VerifyPolicy,
     pub(super) rng: u64,
@@ -115,6 +117,7 @@ impl Dsv41CudaSpecSession {
             dflash2: None,
             lookup: PromptLookup::with_initial_cap(lookup_enabled, DEFAULT_TILE8_MAX_DRAFT),
             lookup_burst_max_draft: PROMPT_LOOKUP_BURST_MAX_DRAFT,
+            recycle: TokenRecyclingTable::from_env(mode.uses_dspark_tree()),
             sampling: SamplingParams::default(),
             verify_policy: Dsv41VerifyPolicy::Exact,
             rng: 0x1234_5678_9abc_def0,
@@ -439,6 +442,9 @@ impl Dsv41CudaSpecSession {
         let lookup_enabled = mode.uses_lookup();
         self.mode = mode;
         self.lookup = PromptLookup::with_initial_cap(lookup_enabled, DEFAULT_TILE8_MAX_DRAFT);
+        if mode.uses_dspark_tree() && !self.recycle.is_enabled() {
+            self.recycle = TokenRecyclingTable::from_env(true);
+        }
         self.reset()
     }
 
@@ -516,6 +522,7 @@ impl Dsv41CudaSpecSession {
             df.reset();
         }
         self.lookup.reset();
+        self.recycle.reset();
         self.dspark_next_k = self
             .engine
             .config()
@@ -762,6 +769,14 @@ impl Dsv41CudaSpecSession {
 
         self.lookup.observe_slice(prompt);
         self.lookup.observe_one(first_tok);
+        if self.recycle.is_enabled() {
+            for win in prompt.windows(2) {
+                self.recycle.observe_transition(win[0], win[1]);
+            }
+            if let Some(&last_p) = prompt.last() {
+                self.recycle.observe_transition(last_p, first_tok);
+            }
+        }
         self.history.extend_from_slice(prompt);
         self.history.push(first_tok);
         self.anchor_tok = Some(first_tok);
@@ -988,7 +1003,12 @@ impl Dsv41CudaSpecSession {
                         && is_greedy
                         && self.verify_policy == Dsv41VerifyPolicy::Exact
                     {
-                        tree_branch = select_dspark_tree_branch(&d_out, draft_tokens.len());
+                        tree_branch = select_dspark_tree_branch(&d_out, draft_tokens.len())
+                            .or_else(|| {
+                                self.recycle
+                                    .propose_alt_token(anchor_tok, draft_tokens[0])
+                                    .map(|alt_token| DSparkTreeBranch { slot: 0, alt_token })
+                            });
                     }
                 }
             }
@@ -1368,6 +1388,13 @@ impl Dsv41CudaSpecSession {
             self.lookup.record_outcome(0, 0);
         }
         self.lookup.observe_slice(&outcome.emitted);
+        if self.recycle.is_enabled() {
+            let mut prev = anchor_tok;
+            for &tok in &outcome.emitted {
+                self.recycle.observe_transition(prev, tok);
+                prev = tok;
+            }
+        }
         self.history.extend_from_slice(&outcome.emitted);
 
         self.anchor_tok = outcome.emitted.last().copied();

@@ -21,6 +21,8 @@
 //!   `T_TILE=8` verification tile), and returns [`PromptLookupDraft`] metadata so hybrid drafters
 //!   can stitch neural continuation tokens after short lookup hits (`tokens.len() < max_draft`).
 
+use crate::sam_lookup::{SuffixAutomatonDrafter, sam_lookup_enabled};
+
 /// Default tier-0 lookup draft cap (`7`, matching Qwen 4 `MAX_QWEN4_DRAFT` and `T_TILE=8`).
 pub const DEFAULT_INITIAL_LOOKUP_DRAFT: usize = 7;
 /// Default draft cap for `T_TILE=8` verification tiles (`1 bonus + 7 draft = 8`).
@@ -200,6 +202,9 @@ pub struct PromptLookup {
     table4: Vec<[u32; TABLE4_WAYS]>,
     table3: Vec<[u32; TABLE3_WAYS]>,
     table2: Vec<[u32; TABLE2_WAYS]>,
+    /// Optional `O(1)` online Suffix Automaton (`SAM-Decoding`) for collision-free arbitrary-length
+    /// longest-suffix matching (`SIPHON_SAM_LOOKUP=1|0`, default `1`).
+    sam: Option<SuffixAutomatonDrafter>,
     /// 3-tier copy-streak ramp: `0` -> `initial_cap`, `1` -> `15`, `2` -> `31`.
     streak_level: u8,
     cooldown: u8,
@@ -246,6 +251,7 @@ impl PromptLookup {
         } else {
             (Vec::new(), Vec::new(), Vec::new(), Vec::new())
         };
+        let sam = (enabled && sam_lookup_enabled()).then(SuffixAutomatonDrafter::default);
         Self {
             enabled,
             initial_cap: initial_cap.clamp(2, MAX_LOOKUP_DRAFT),
@@ -255,6 +261,7 @@ impl PromptLookup {
             table4,
             table3,
             table2,
+            sam,
             streak_level: 0,
             cooldown: 0,
             stats: PromptLookupStats::default(),
@@ -309,6 +316,9 @@ impl PromptLookup {
         if !self.table2.is_empty() {
             self.table2.fill([EMPTY; TABLE2_WAYS]);
         }
+        if let Some(ref mut sam) = self.sam {
+            sam.reset();
+        }
         self.streak_level = 0;
         self.cooldown = 0;
         self.stats = PromptLookupStats::default();
@@ -323,6 +333,9 @@ impl PromptLookup {
         }
         if self.history.len() >= prefix.len() && self.history[..prefix.len()] == *prefix {
             self.history.truncate(prefix.len());
+            if let Some(ref mut sam) = self.sam {
+                sam.rebuild_from(&self.history);
+            }
             self.streak_level = 0;
             self.cooldown = 0;
             self.stats = PromptLookupStats::default();
@@ -352,6 +365,9 @@ impl PromptLookup {
         }
         let pos = self.history.len();
         self.history.push(tok);
+        if let Some(ref mut sam) = self.sam {
+            sam.push_token(tok);
+        }
         let Ok(pos_u32) = u32::try_from(pos) else {
             return;
         };
@@ -408,6 +424,9 @@ impl PromptLookup {
             }
         } else if self.prefix_matches_fast(history, history.len()) {
             self.history.truncate(history.len());
+            if let Some(ref mut sam) = self.sam {
+                sam.rebuild_from(&self.history);
+            }
             return;
         }
         self.reset();
@@ -811,9 +830,15 @@ impl PromptLookup {
         } else {
             MAX_CTX_SCAN.max(self.max_ngram)
         };
-        let mut best: Option<(usize, usize)> = None;
+        // 0. Query online Suffix Automaton (`SAM-Decoding`) for collision-free longest suffix
+        //    match (capped at `max_scan` so recency wins once two matches both agree on a full
+        //    `max_scan`-token suffix, e.g. repeated multi-turn headers).
+        let mut best: Option<(usize, usize)> = self.sam.as_ref().and_then(|sam| {
+            sam.longest_match_capped(&self.history, self.min_ngram, max_scan, hint_tok)
+        });
 
-        // 1. Probe 4-gram table first (captures all >= 4-gram exact spans without trigram eviction).
+        // 1. Probe 4-gram table (may find an even more recent match tied at `max_scan`, or cover
+        //    histories beyond SAM's 64K token cap).
         if self.max_ngram >= 4 && tip >= 3 {
             let bucket = &self.table4[hash_fourgram(
                 self.history[tip - 3],

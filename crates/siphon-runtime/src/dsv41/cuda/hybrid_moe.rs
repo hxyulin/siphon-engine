@@ -6,7 +6,10 @@ use super::kernels::{Dsv41CudaKernels, GpuMoeCsrScratch};
 use super::weights::{GpuAbsVqCodebooks, GpuExpertWeight, GpuLayerWeights, GpuMoeWeights};
 use crate::dsv41::Dsv41ScoringFunc;
 use crate::gpu::PinnedBuf;
-use crate::moe_spec::{MOE_SPEC_PRUNED_ID, MoeSpecConfig, apply_moe_spec_budget_host};
+use crate::moe_spec::{
+    MOE_SPEC_PRUNED_ID, MoeSpecConfig, apply_cache_aware_moe_spec_budget_host,
+    apply_moe_spec_budget_host,
+};
 use crate::nvfp4_host::bf16_bits_to_f32;
 use crate::t16_simd::T16CpuPool;
 use anyhow::{Context as _, Result, bail, ensure};
@@ -96,6 +99,51 @@ fn hybrid_profile_enabled() -> bool {
             .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "yes" | "on"))
     })
 }
+
+/// VRAM expert cache admission and replacement policy for hybrid GPU+CPU MoE offload.
+///
+/// Controlled via `SIPHON_HYBRID_CACHE_POLICY=lru|anchor_lru|anchor_lfu` (default: `anchor_lru`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HybridCachePolicy {
+    /// Legacy plain LRU: all tokens (including speculative drafts) update recency and promotions.
+    Lru,
+    /// Anchor-only speculative admission: during `2 <= seq_len <= 16`, draft slots `tok >= 1`
+    /// read VRAM hits freely but never pollute `last_used` or trigger PCIe DMA promotions.
+    AnchorLru,
+    /// Anchor-only speculative admission + aged frequency-protected eviction (TinyLFU-style
+    /// `(prefetched_unused, freq_bucket, last_used)` victim key with periodic `>> 1` aging).
+    AnchorLfu,
+}
+
+impl HybridCachePolicy {
+    fn from_env() -> Self {
+        static VAL: std::sync::OnceLock<HybridCachePolicy> = std::sync::OnceLock::new();
+        *VAL.get_or_init(|| {
+            match std::env::var("SIPHON_HYBRID_CACHE_POLICY")
+                .ok()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("lru") => Self::Lru,
+                Some("anchor_lfu" | "anchor-lfu") => Self::AnchorLfu,
+                _ => Self::AnchorLru,
+            }
+        })
+    }
+
+    #[inline]
+    const fn anchor_only_verify_admission(self) -> bool {
+        matches!(self, Self::AnchorLru | Self::AnchorLfu)
+    }
+
+    #[inline]
+    const fn frequency_protected_eviction(self) -> bool {
+        matches!(self, Self::AnchorLfu)
+    }
+}
+
+/// Decay interval (in layer calls / ticks) for TinyLFU frequency counters (`freq >>= 1`).
+const FREQ_DECAY_TICK_MASK: u64 = 511;
 
 /// Converts BF16 bits to F32 using AVX-512 when available (16 elements per 2 instructions).
 #[inline]
@@ -273,6 +321,8 @@ struct CacheMeta {
     last_used: Vec<u64>,
     tick: u64,
     miss_hits: Vec<u16>,
+    /// Aged access frequency per expert (`>> 1` every 512 ticks) for TinyLFU victim protection.
+    freq: Vec<u16>,
     slot_ready_events: Vec<CudaEvent>,
     slot_pending: Vec<bool>,
     slot_loading: Vec<bool>,
@@ -529,6 +579,7 @@ impl GpuT16ExpertCache {
                 last_used: vec![0u64; cap_slots],
                 tick: 0,
                 miss_hits: vec![0u16; num_experts],
+                freq: vec![0u16; num_experts],
                 slot_ready_events,
                 slot_pending: vec![false; cap_slots],
                 slot_loading: vec![false; cap_slots],
@@ -594,6 +645,25 @@ impl GpuT16ExpertCache {
         dst.promotions += self.stats.promotions.load(Ordering::Relaxed);
     }
 
+    /// Fills `out[0..num_experts]` with `true` for experts currently resident and ready in GPU
+    /// VRAM (`O(num_experts)` under a single brief metadata lock, zero heap allocation).
+    pub(super) fn fill_residency_mask(&self, out: &mut Vec<bool>) {
+        if out.len() < self.num_experts {
+            out.resize(self.num_experts, false);
+        }
+        let nonblocking_large = self.max_expert_bytes() >= LARGE_EXPERT_NONBLOCKING_THRESHOLD_BYTES;
+        let meta = self.meta.lock().expect("hybrid cache meta lock");
+        for (eid, dst) in out[..self.num_experts].iter_mut().enumerate() {
+            *dst = if let Ok(s) = usize::try_from(meta.expert_to_slot[eid]) {
+                !meta.slot_pending[s]
+                    || !nonblocking_large
+                    || meta.slot_ready_events[s].is_complete()
+            } else {
+                false
+            };
+        }
+    }
+
     /// Waits for any queued background prefetch job targeting this layer to finish enqueueing its
     /// DMA, looks up all `seq_len * top_n` routed `(tok, slot)` pairs, waits GPU-side ONLY on
     /// hitting slots' pending prefetch events, and partitions into GPU CSR hits vs CPU misses.
@@ -629,6 +699,8 @@ impl GpuT16ExpertCache {
 
         let (mut hits, mut misses, mut pref_hits) = (0u64, 0u64, 0u64);
         let rank_by_chunk_freq = seq_len > MAX_LOOKAHEAD_SEQ_LEN;
+        let policy = HybridCachePolicy::from_env();
+        let is_spec_verify = (2..=MAX_LOOKAHEAD_SEQ_LEN).contains(&seq_len);
         let mut chunk_miss_counts = if rank_by_chunk_freq {
             vec![0u32; self.num_experts]
         } else {
@@ -638,8 +710,18 @@ impl GpuT16ExpertCache {
             let mut meta = self.meta.lock().expect("hybrid cache meta lock");
             meta.tick = meta.tick.wrapping_add(1);
             let cur_tick = meta.tick;
+            if policy.frequency_protected_eviction() && (cur_tick & FREQ_DECAY_TICK_MASK) == 0 {
+                for f in &mut meta.freq {
+                    *f >>= 1;
+                }
+            }
             out.cur_tick = cur_tick;
             for tok in 0..seq_len {
+                // In anchor-only verify mode, draft tokens (`tok >= 1`) still get free VRAM hits,
+                // but only anchor token 0 updates recency/frequency/promotions so rejected drafts
+                // never thrash hot Zipf experts or waste PCIe DMA.
+                let admit_tok =
+                    !is_spec_verify || !policy.anchor_only_verify_admission() || tok == 0;
                 for slot_in_tok in 0..top_n {
                     let ts = tok * top_n + slot_in_tok;
                     let raw_id = topk_ids[ts];
@@ -653,6 +735,9 @@ impl GpuT16ExpertCache {
                         "router expert_id {exp_id} >= num_experts {}",
                         self.num_experts
                     );
+                    if admit_tok && policy.frequency_protected_eviction() {
+                        meta.freq[exp_id] = meta.freq[exp_id].saturating_add(1);
+                    }
                     if let Ok(s) = usize::try_from(meta.expert_to_slot[exp_id]) {
                         let dma_ready = if meta.slot_pending[s] {
                             if nonblocking_large {
@@ -672,8 +757,10 @@ impl GpuT16ExpertCache {
                         } else {
                             true
                         };
-                        meta.last_used[s] = cur_tick;
-                        meta.miss_hits[exp_id] = 0;
+                        if admit_tok {
+                            meta.last_used[s] = cur_tick;
+                            meta.miss_hits[exp_id] = 0;
+                        }
                         if dma_ready {
                             if meta.slot_prefetched_unused[s] {
                                 pref_hits += 1;
@@ -689,7 +776,7 @@ impl GpuT16ExpertCache {
                     } else {
                         if rank_by_chunk_freq {
                             chunk_miss_counts[exp_id] = chunk_miss_counts[exp_id].saturating_add(1);
-                        } else {
+                        } else if admit_tok {
                             let mh = meta.miss_hits[exp_id].saturating_add(1);
                             meta.miss_hits[exp_id] = mh;
                             let promote_min = if nonblocking_large {
@@ -806,12 +893,13 @@ impl PrefetchWorkerState {
             }
             // Phase A (< 1 us under meta lock): reserve victim slot and unmap evicted expert so
             // `lookup_and_partition` never blocks on the multi-MB `mmap -> PinnedBuf` copy below.
+            let policy = HybridCachePolicy::from_env();
             let victim_slot = {
                 let mut meta = cache.meta.lock().expect("hybrid cache meta lock");
                 if exp_id >= cache.num_experts || meta.expert_to_slot[exp_id] >= 0 {
                     continue;
                 }
-                let mut best_slot: Option<(bool, u64, usize)> = None;
+                let mut best_slot: Option<(bool, u16, u64, usize)> = None;
                 for s in 0..cache.cap_slots {
                     if meta.slot_loading[s] {
                         continue;
@@ -825,12 +913,25 @@ impl PrefetchWorkerState {
                     {
                         continue;
                     }
-                    let key = (meta.slot_prefetched_unused[s], meta.last_used[s], s);
+                    // Under `AnchorLfu`, bucket aged frequency (`0..=8`) so frequently hit Zipf
+                    // experts are protected from eviction by transient one-hit experts while
+                    // preserving LRU ordering within the same frequency tier.
+                    let freq_tier = if policy.frequency_protected_eviction() {
+                        (meta.freq[resident] >> 1).min(8)
+                    } else {
+                        0
+                    };
+                    let key = (
+                        meta.slot_prefetched_unused[s],
+                        freq_tier,
+                        meta.last_used[s],
+                        s,
+                    );
                     if best_slot.is_none_or(|cur| key < cur) {
                         best_slot = Some(key);
                     }
                 }
-                let Some((_, _, victim_slot)) = best_slot else {
+                let Some((_, _, _, victim_slot)) = best_slot else {
                     break;
                 };
                 if !waited_compute && meta.has_compute_done {
@@ -1094,6 +1195,7 @@ pub(super) struct HybridHostScratch {
     csr_htod_in_flight: bool,
     x_f32: Vec<f32>,
     cpu_out_f32: Vec<f32>,
+    resident_mask: Vec<bool>,
     partition: HybridPartitionOut,
 }
 
@@ -1143,6 +1245,7 @@ impl HybridHostScratch {
             csr_htod_in_flight: false,
             x_f32: vec![0.0f32; cap_seq * d],
             cpu_out_f32: vec![0.0f32; cap_seq * d],
+            resident_mask: Vec::new(),
             partition: HybridPartitionOut::default(),
         })
     }
@@ -1539,9 +1642,27 @@ pub(super) fn run_hybrid_moe_gpu(
     let t1 = prof.then(std::time::Instant::now);
 
     // 1b. Optional `MoE-Spec` verification-time expert budgeting (anchor token 0 is always pinned
-    //     100% intact; zero overhead when `SIPHON_MOE_SPEC_BUDGET=0`).
+    //     100% intact; zero overhead when both `SIPHON_MOE_SPEC_MISS_BUDGET` and
+    //     `SIPHON_MOE_SPEC_BUDGET` are unset/0). Cache-aware miss budgeting takes precedence on
+    //     hybrid GPU+CPU offload so VRAM-resident experts stay 100% free while capping DDR5 misses.
     let moe_spec_cfg = MoeSpecConfig::from_env();
-    let moe_spec_weights_dirty = if moe_spec_cfg.should_apply(seq_len, top_n) {
+    let moe_spec_weights_dirty = if let Some(miss_budget) = moe_spec_cfg
+        .miss_budget
+        .filter(|_| moe_spec_cfg.should_apply_cache_aware(seq_len, top_n))
+    {
+        cache.fill_residency_mask(&mut host_scratch.resident_mask);
+        let stats = apply_cache_aware_moe_spec_budget_host(
+            &mut host_scratch.topk_ids_pin.as_mut_slice()[..n_slots_total],
+            &mut host_scratch.topk_weights_pin.as_mut_slice()[..n_slots_total],
+            &host_scratch.resident_mask[..cache.num_experts],
+            seq_len,
+            top_n,
+            cache.num_experts,
+            miss_budget,
+            moe_spec_cfg.renorm,
+        );
+        stats.pruned_slots > 0
+    } else if moe_spec_cfg.should_apply(seq_len, top_n) {
         let stats = apply_moe_spec_budget_host(
             &mut host_scratch.topk_ids_pin.as_mut_slice()[..n_slots_total],
             &mut host_scratch.topk_weights_pin.as_mut_slice()[..n_slots_total],

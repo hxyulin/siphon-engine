@@ -13,7 +13,7 @@ use super::state::Dsv41MetalState;
 use super::weights::Dsv41MetalMemStats;
 use crate::dflash2_generic::verify_dflash2_greedy;
 use crate::dsv41::spec::{
-    CascadeSpecController, DSPARK_ADAPTIVE_MAX_K, Dsv41VerifyPolicy,
+    CascadeSpecController, DSPARK_ADAPTIVE_MAX_K, DSparkTreeBranch, Dsv41VerifyPolicy,
     apply_dspark_metal_adaptive_with_costs, resolve_hybrid_lookup_and_neural_with_burst,
     select_dspark_tree_branch, should_use_lookup_direct, verify_full_vocab_coupled,
     verify_relaxed_acceptance,
@@ -24,6 +24,7 @@ use crate::prompt_lookup::{
     DEFAULT_TILE8_MAX_DRAFT, PROMPT_LOOKUP_BURST_CAP_LIMIT, PROMPT_LOOKUP_BURST_MAX_DRAFT,
     PromptLookup, PromptLookupDraft,
 };
+use crate::sam_lookup::TokenRecyclingTable;
 
 /// Unified Apple Silicon Metal speculative decoding session for DeepSeek-V4.1-Flash.
 pub struct Dsv41MetalSpecSession {
@@ -34,6 +35,7 @@ pub struct Dsv41MetalSpecSession {
     dspark: Option<Dsv41MetalDSpark>,
     lookup: PromptLookup,
     lookup_burst_max_draft: usize,
+    recycle: TokenRecyclingTable,
     sampling: SamplingParams,
     verify_policy: Dsv41VerifyPolicy,
     rng: u64,
@@ -89,6 +91,7 @@ impl Dsv41MetalSpecSession {
             dspark,
             lookup: PromptLookup::with_initial_cap(lookup_enabled, DEFAULT_TILE8_MAX_DRAFT),
             lookup_burst_max_draft: default_burst_cap,
+            recycle: TokenRecyclingTable::from_env(mode.uses_dspark_tree()),
             sampling: SamplingParams::default(),
             verify_policy: Dsv41VerifyPolicy::Exact,
             rng: 0x1234_5678_9abc_def0,
@@ -157,6 +160,9 @@ impl Dsv41MetalSpecSession {
         }
         self.mode = mode;
         self.lookup = PromptLookup::with_initial_cap(mode.uses_lookup(), DEFAULT_TILE8_MAX_DRAFT);
+        if mode.uses_dspark_tree() && !self.recycle.is_enabled() {
+            self.recycle = TokenRecyclingTable::from_env(true);
+        }
         self.reset();
         Ok(())
     }
@@ -169,6 +175,7 @@ impl Dsv41MetalSpecSession {
             ds.reset();
         }
         self.lookup.reset();
+        self.recycle.reset();
         self.dspark_next_k = self
             .engine
             .config()
@@ -324,6 +331,14 @@ impl Dsv41MetalSpecSession {
 
         self.lookup.observe_slice(prompt);
         self.lookup.observe_one(first_tok);
+        if self.recycle.is_enabled() {
+            for win in prompt.windows(2) {
+                self.recycle.observe_transition(win[0], win[1]);
+            }
+            if let Some(&last_p) = prompt.last() {
+                self.recycle.observe_transition(last_p, first_tok);
+            }
+        }
         self.history.extend_from_slice(prompt);
         self.history.push(first_tok);
         self.anchor_tok = Some(first_tok);
@@ -484,10 +499,16 @@ impl Dsv41MetalSpecSession {
                     }
                     if self.mode.uses_dspark_tree()
                         && !used_lookup
+                        && !draft_tokens.is_empty()
                         && is_greedy
                         && self.verify_policy == Dsv41VerifyPolicy::Exact
                     {
-                        tree_branch = select_dspark_tree_branch(&d_out, draft_tokens.len());
+                        tree_branch = select_dspark_tree_branch(&d_out, draft_tokens.len())
+                            .or_else(|| {
+                                self.recycle
+                                    .propose_alt_token(anchor_tok, draft_tokens[0])
+                                    .map(|alt_token| DSparkTreeBranch { slot: 0, alt_token })
+                            });
                     }
                 }
             }
@@ -654,6 +675,13 @@ impl Dsv41MetalSpecSession {
             self.lookup.record_outcome(0, 0);
         }
         self.lookup.observe_slice(&outcome.emitted);
+        if self.recycle.is_enabled() {
+            let mut prev = anchor_tok;
+            for &tok in &outcome.emitted {
+                self.recycle.observe_transition(prev, tok);
+                prev = tok;
+            }
+        }
         self.history.extend_from_slice(&outcome.emitted);
 
         self.anchor_tok = outcome.emitted.last().copied();
