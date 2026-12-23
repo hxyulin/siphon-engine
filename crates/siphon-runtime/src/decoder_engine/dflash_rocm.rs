@@ -32,6 +32,7 @@ use super::{
         GenericRocmKernels, HipArgs, RocmAllocator, RocmBuffer, launch_add_inplace_fn,
         launch_bf16_gemm_fn, launch_bf16_gemm_small_n_fn, launch_nvfp4_gate_up_swiglu_fn,
         launch_nvfp4_linear_fn, launch_nvfp4_qkv_fn, launch_rmsnorm_fn,
+        load_rocm_kernel_with_jit_override,
     },
 };
 
@@ -53,9 +54,13 @@ unsafe impl Send for DflashRocmKernels {}
 unsafe impl Sync for DflashRocmKernels {}
 
 impl DflashRocmKernels {
-    pub(super) fn load(rt: &RocmRuntime, module: HipModule) -> Result<Self> {
-        let f = |name: &str| {
-            rt.get_function(module, name)
+    pub(super) fn load(
+        rt: &mut RocmRuntime,
+        module: HipModule,
+        jit_dir: Option<&Path>,
+    ) -> Result<Self> {
+        let mut f = |name: &str| {
+            load_rocm_kernel_with_jit_override(rt, module, jit_dir, name)
                 .with_context(|| format!("loading canonical ROCm DFlash-2 kernel `{name}`"))
         };
         Ok(Self {

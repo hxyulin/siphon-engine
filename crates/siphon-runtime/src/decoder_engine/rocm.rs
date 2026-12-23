@@ -10,10 +10,16 @@
 //! - Hybrid BF16 SWA / unit-scale NVFP4 global KV cache (Split-K FlashDecoding)
 //! - Persistent `.hsaco` disk caching via `KernelCache`
 
-use std::{collections::HashMap, ffi::c_void, path::Path, sync::Arc, time::Instant};
+use std::{
+    collections::HashMap,
+    ffi::c_void,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Instant,
+};
 
 use anyhow::{Context as _, Result, bail, ensure};
-use laminar_runtime::rocm::{CapturedHipGraph, HipDevicePtr, HipFunction, RocmRuntime};
+use laminar_runtime::rocm::{CapturedHipGraph, HipDevicePtr, HipFunction, HipModule, RocmRuntime};
 use siphon::{
     DecoderArchSpec, DecoderKvMode, FfnSpec, MixerSpec, MoeActivation, NormKind, PosEncSpec,
     QkNormSpec, RouterKind, SamplingParams,
@@ -351,12 +357,85 @@ pub(super) struct GenericRocmKernels {
 unsafe impl Send for GenericRocmKernels {}
 unsafe impl Sync for GenericRocmKernels {}
 
+/// Environment variable pointing to a directory of per-kernel `.hsaco` or `.hip` overrides
+/// produced by `laminar jit --arch rocm-gfx1201 --out-dir <dir>` for instant hot-swapping.
+pub const ENV_ROCM_JIT_DIR: &str = "SIPHON_ROCM_JIT_DIR";
+
+/// Resolves an optional hot-swap override path inside `jit_dir` for kernel `symbol`,
+/// preferring precompiled `<symbol>.hsaco` over `<symbol>.hip` source.
+fn resolve_rocm_jit_override(jit_dir: &Path, symbol: &str) -> Option<(PathBuf, bool)> {
+    let hsaco = jit_dir.join(format!("{symbol}.hsaco"));
+    if hsaco.is_file() {
+        return Some((hsaco, true));
+    }
+    let hip = jit_dir.join(format!("{symbol}.hip"));
+    if hip.is_file() {
+        return Some((hip, false));
+    }
+    None
+}
+
+/// Loads `symbol` from an optional `SIPHON_ROCM_JIT_DIR` override (`.hsaco` or `.hip`),
+/// falling back to `default_module` when no override file exists.
+pub(super) fn load_rocm_kernel_with_jit_override(
+    rt: &mut RocmRuntime,
+    default_module: HipModule,
+    jit_dir: Option<&Path>,
+    symbol: &str,
+) -> Result<HipFunction> {
+    if let Some(dir) = jit_dir
+        && let Some((path, is_hsaco)) = resolve_rocm_jit_override(dir, symbol)
+    {
+        let mod_key = format!("jit_override_{symbol}");
+        let ov_mod = if is_hsaco {
+            let bytes = std::fs::read(&path)
+                .with_context(|| format!("reading ROCm JIT override `{}`", path.display()))?;
+            let m = rt
+                .load_hsaco(&mod_key, &bytes)
+                .with_context(|| format!("loading ROCm JIT .hsaco `{}`", path.display()))?;
+            eprintln!(
+                "[generic-rocm] JIT hot-swap: loaded `{symbol}` from {}",
+                path.display()
+            );
+            m
+        } else {
+            let src = std::fs::read_to_string(&path)
+                .with_context(|| format!("reading ROCm JIT HIP source `{}`", path.display()))?;
+            let (m, _kind) = rt
+                .compile_and_load_source(&mod_key, &src, TargetArch::RocmGfx1201, &[])
+                .with_context(|| format!("compiling ROCm JIT .hip `{}`", path.display()))?;
+            eprintln!(
+                "[generic-rocm] JIT hot-swap: compiled `{symbol}` from {}",
+                path.display()
+            );
+            m
+        };
+        return rt.get_function(ov_mod, symbol).with_context(|| {
+            format!(
+                "resolving hot-swapped ROCm symbol `{symbol}` in {}",
+                path.display()
+            )
+        });
+    }
+    rt.get_function(default_module, symbol)
+}
+
 impl GenericRocmKernels {
     #[expect(
         clippy::too_many_lines,
         reason = "loads all selected canonical ROCm/HIP kernels for the model bundle"
     )]
     fn compile(rt: &mut RocmRuntime, bundle_spec: &CanonicalBundleSpec) -> Result<Self> {
+        let jit_dir = std::env::var_os(ENV_ROCM_JIT_DIR)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        if let Some(ref dir) = jit_dir {
+            ensure!(
+                dir.is_dir(),
+                "{ENV_ROCM_JIT_DIR} points to `{}` which is not an existing directory",
+                dir.display()
+            );
+        }
         let src = emit_canonical_decoder_rocm_source(bundle_spec, TargetArch::RocmGfx1201)
             .context("emitting canonical ROCm/HIP decoder bundle from laminar-core")?;
         let (module, _kind) = rt
@@ -365,10 +444,18 @@ impl GenericRocmKernels {
 
         let selected: std::collections::BTreeSet<&'static str> =
             bundle_spec.selected_kernel_names().into_iter().collect();
-        let req = |name: &str| rt.get_function(module, name);
-        let opt = |name: &str| -> Result<Option<HipFunction>> {
+        let jit_dir_ref = jit_dir.as_deref();
+        let req = |rt: &mut RocmRuntime, name: &str| {
+            load_rocm_kernel_with_jit_override(rt, module, jit_dir_ref, name)
+        };
+        let opt = |rt: &mut RocmRuntime, name: &str| -> Result<Option<HipFunction>> {
             if selected.contains(name) {
-                Ok(Some(rt.get_function(module, name)?))
+                Ok(Some(load_rocm_kernel_with_jit_override(
+                    rt,
+                    module,
+                    jit_dir_ref,
+                    name,
+                )?))
             } else {
                 Ok(None)
             }
@@ -387,28 +474,30 @@ impl GenericRocmKernels {
 
         let nvfp4 = if has_nvfp4 {
             Some(Nvfp4RocmKernels {
-                gemv_nvfp4: req("laminar_gemv_nvfp4_bf16")?,
-                gemv_nvfp4_qkvg: req("laminar_gemv_nvfp4_qkvg_bf16")?,
-                gemv_nvfp4_gate_up_swiglu: req("laminar_gemv_nvfp4_gate_up_swiglu_bf16")?,
-                gemm_nvfp4: req("laminar_gemm_nvfp4_bf16")?,
-                gemm_nvfp4_qkvg: req("laminar_gemm_nvfp4_qkvg_bf16")?,
-                gemm_nvfp4_gate_up_swiglu: req("laminar_gemm_nvfp4_gate_up_swiglu_bf16")?,
-                gemm_nvfp4_prefill: req("laminar_gemm_nvfp4_prefill_bf16")?,
-                gemm_nvfp4_prefill_qkvg: req("laminar_gemm_nvfp4_prefill_qkvg_bf16")?,
+                gemv_nvfp4: req(rt, "laminar_gemv_nvfp4_bf16")?,
+                gemv_nvfp4_qkvg: req(rt, "laminar_gemv_nvfp4_qkvg_bf16")?,
+                gemv_nvfp4_gate_up_swiglu: req(rt, "laminar_gemv_nvfp4_gate_up_swiglu_bf16")?,
+                gemm_nvfp4: req(rt, "laminar_gemm_nvfp4_bf16")?,
+                gemm_nvfp4_qkvg: req(rt, "laminar_gemm_nvfp4_qkvg_bf16")?,
+                gemm_nvfp4_gate_up_swiglu: req(rt, "laminar_gemm_nvfp4_gate_up_swiglu_bf16")?,
+                gemm_nvfp4_prefill: req(rt, "laminar_gemm_nvfp4_prefill_bf16")?,
+                gemm_nvfp4_prefill_qkvg: req(rt, "laminar_gemm_nvfp4_prefill_qkvg_bf16")?,
                 gemm_nvfp4_prefill_gate_up_swiglu: req(
+                    rt,
                     "laminar_gemm_nvfp4_prefill_gate_up_swiglu_bf16",
                 )?,
-                lm_head_nvfp4: req("laminar_lm_head_nvfp4_f32")?,
+                lm_head_nvfp4: req(rt, "laminar_lm_head_nvfp4_f32")?,
             })
         } else {
             None
         };
         let w4a8 = if has_w4a8 {
             Some(W4a8RocmKernels {
-                quant_act_fp8_e4m3: req("laminar_quant_act_fp8_e4m3")?,
-                gemm_nvfp4_w4a8_prefill: req("laminar_gemm_nvfp4_w4a8_prefill_bf16")?,
-                gemm_nvfp4_w4a8_prefill_qkvg: req("laminar_gemm_nvfp4_w4a8_prefill_qkvg_bf16")?,
+                quant_act_fp8_e4m3: req(rt, "laminar_quant_act_fp8_e4m3")?,
+                gemm_nvfp4_w4a8_prefill: req(rt, "laminar_gemm_nvfp4_w4a8_prefill_bf16")?,
+                gemm_nvfp4_w4a8_prefill_qkvg: req(rt, "laminar_gemm_nvfp4_w4a8_prefill_qkvg_bf16")?,
                 gemm_nvfp4_w4a8_prefill_gate_up_swiglu: req(
+                    rt,
                     "laminar_gemm_nvfp4_w4a8_prefill_gate_up_swiglu_bf16",
                 )?,
             })
@@ -417,47 +506,47 @@ impl GenericRocmKernels {
         };
 
         Ok(Self {
-            rmsnorm_bf16: req("laminar_rmsnorm_bf16")?,
-            post_norm_add_rmsnorm: req("laminar_post_norm_add_rmsnorm_bf16")?,
-            swiglu_bf16: req("laminar_swiglu_bf16")?,
-            relu2_bf16: req("laminar_relu2_bf16")?,
-            add_inplace_bf16: req("laminar_add_inplace_bf16")?,
-            argmax_f32: req("laminar_argmax_f32")?,
+            rmsnorm_bf16: req(rt, "laminar_rmsnorm_bf16")?,
+            post_norm_add_rmsnorm: req(rt, "laminar_post_norm_add_rmsnorm_bf16")?,
+            swiglu_bf16: req(rt, "laminar_swiglu_bf16")?,
+            relu2_bf16: req(rt, "laminar_relu2_bf16")?,
+            add_inplace_bf16: req(rt, "laminar_add_inplace_bf16")?,
+            argmax_f32: req(rt, "laminar_argmax_f32")?,
             gemm_bf16: if has_bf16 {
-                Some(req("laminar_gemm_bf16")?)
+                Some(req(rt, "laminar_gemm_bf16")?)
             } else {
                 None
             },
             nvfp4,
             w4a8,
-            qk_norm_rope_kv_bf16: opt("laminar_qk_norm_rope_kv_append_bf16")?,
-            qk_norm_kv_nvfp4: opt("laminar_qk_norm_kv_append_nvfp4")?,
-            qk_norm_rope_kv_bf16_batched: opt("laminar_qk_norm_rope_kv_append_bf16_batched")?,
-            qk_norm_kv_nvfp4_batched: opt("laminar_qk_norm_kv_append_nvfp4_batched")?,
-            dflash_qk_norm_rope_kv: opt("laminar_dflash_qk_norm_rope_kv_append")?,
-            gqa_attn_bf16: opt("laminar_gqa_attn_bf16")?,
-            gqa_attn_bf16_splitk: opt("laminar_gqa_attn_bf16_splitk")?,
-            gqa_attn_bf16_batched: opt("laminar_gqa_attn_bf16_batched")?,
-            gqa_attn_bf16_batched_splitk: opt("laminar_gqa_attn_bf16_batched_splitk")?,
-            gqa_attn_nvfp4_splitk: opt("laminar_gqa_attn_nvfp4_splitk")?,
-            gqa_attn_nvfp4_splitk_batched: opt("laminar_gqa_attn_nvfp4_splitk_batched")?,
-            gqa_attn_splitk_reduce: opt("laminar_gqa_attn_splitk_reduce")?,
+            qk_norm_rope_kv_bf16: opt(rt, "laminar_qk_norm_rope_kv_append_bf16")?,
+            qk_norm_kv_nvfp4: opt(rt, "laminar_qk_norm_kv_append_nvfp4")?,
+            qk_norm_rope_kv_bf16_batched: opt(rt, "laminar_qk_norm_rope_kv_append_bf16_batched")?,
+            qk_norm_kv_nvfp4_batched: opt(rt, "laminar_qk_norm_kv_append_nvfp4_batched")?,
+            dflash_qk_norm_rope_kv: opt(rt, "laminar_dflash_qk_norm_rope_kv_append")?,
+            gqa_attn_bf16: opt(rt, "laminar_gqa_attn_bf16")?,
+            gqa_attn_bf16_splitk: opt(rt, "laminar_gqa_attn_bf16_splitk")?,
+            gqa_attn_bf16_batched: opt(rt, "laminar_gqa_attn_bf16_batched")?,
+            gqa_attn_bf16_batched_splitk: opt(rt, "laminar_gqa_attn_bf16_batched_splitk")?,
+            gqa_attn_nvfp4_splitk: opt(rt, "laminar_gqa_attn_nvfp4_splitk")?,
+            gqa_attn_nvfp4_splitk_batched: opt(rt, "laminar_gqa_attn_nvfp4_splitk_batched")?,
+            gqa_attn_splitk_reduce: opt(rt, "laminar_gqa_attn_splitk_reduce")?,
             router_gemm_bf16_f32: if has_moe {
-                Some(req("laminar_moe_router_gemm_bf16_f32")?)
+                Some(req(rt, "laminar_moe_router_gemm_bf16_f32")?)
             } else {
                 None
             },
-            moe_router_sigmoid_bias: opt("laminar_moe_router_sigmoid_bias_topk")?,
-            moe_router_softmax: opt("laminar_moe_router_softmax_topk")?,
-            moe_bf16_w1_relu2: opt("laminar_moe_bf16_w1_relu2")?,
-            moe_nvfp4_w1_relu2: opt("laminar_moe_nvfp4_w1_relu2")?,
-            moe_bf16_down_combine: opt("laminar_moe_bf16_down_combine")?,
-            moe_nvfp4_w2_combine: opt("laminar_moe_nvfp4_w2_combine")?,
-            mamba2_conv1d_silu: opt("laminar_mamba2_conv1d_silu")?,
-            mamba2_ssd_scan: opt("laminar_mamba2_ssd_scan")?,
-            mamba_rmsnorm_gated: opt("laminar_mamba_rmsnorm_gated_bf16")?,
+            moe_router_sigmoid_bias: opt(rt, "laminar_moe_router_sigmoid_bias_topk")?,
+            moe_router_softmax: opt(rt, "laminar_moe_router_softmax_topk")?,
+            moe_bf16_w1_relu2: opt(rt, "laminar_moe_bf16_w1_relu2")?,
+            moe_nvfp4_w1_relu2: opt(rt, "laminar_moe_nvfp4_w1_relu2")?,
+            moe_bf16_down_combine: opt(rt, "laminar_moe_bf16_down_combine")?,
+            moe_nvfp4_w2_combine: opt(rt, "laminar_moe_nvfp4_w2_combine")?,
+            mamba2_conv1d_silu: opt(rt, "laminar_mamba2_conv1d_silu")?,
+            mamba2_ssd_scan: opt(rt, "laminar_mamba2_ssd_scan")?,
+            mamba_rmsnorm_gated: opt(rt, "laminar_mamba_rmsnorm_gated_bf16")?,
             dflash: if bundle_spec.include_dflash {
-                Some(DflashRocmKernels::load(rt, module)?)
+                Some(DflashRocmKernels::load(rt, module, jit_dir_ref)?)
             } else {
                 None
             },
@@ -4412,6 +4501,27 @@ mod tests {
             &nemo_prompt,
             &ref_logits,
             &ref_tokens,
+        );
+    }
+
+    #[test]
+    fn resolve_rocm_jit_override_prefers_hsaco_over_hip() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sym = "laminar_gemv_nvfp4_bf16";
+        assert!(resolve_rocm_jit_override(dir.path(), sym).is_none());
+
+        let hip_path = dir.path().join(format!("{sym}.hip"));
+        std::fs::write(&hip_path, "// hip override").expect("write hip");
+        assert_eq!(
+            resolve_rocm_jit_override(dir.path(), sym),
+            Some((hip_path, false))
+        );
+
+        let hsaco_path = dir.path().join(format!("{sym}.hsaco"));
+        std::fs::write(&hsaco_path, b"\x7fELF").expect("write hsaco");
+        assert_eq!(
+            resolve_rocm_jit_override(dir.path(), sym),
+            Some((hsaco_path, true))
         );
     }
 }
