@@ -518,10 +518,10 @@ pub(super) fn run_continuous_batch<B: BatchModel>(
             continue;
         }
 
-        // Solo request in slot 0 with synchronized drafter & no waiting queue -> speculate!
+        // Solo request in slot 0 with synchronized drafter -> speculate! Jobs still in `pending`
+        // found no free slot or pool room above, so a plain step would not start them sooner.
         if active_slots.len() == 1
             && active_slots[0] == 0
-            && pending.is_empty()
             && active[0].as_ref().is_some_and(|a| a.spec_synced)
         {
             let a = active[0].as_mut().expect("checked");
@@ -987,6 +987,49 @@ mod tests {
         assert_eq!(rounds, 2);
         assert_eq!(finish, Finish::Stop);
         assert_eq!(engine.stop(), "mock engine stopped");
+    }
+
+    #[test]
+    fn waiting_requests_do_not_stop_solo_speculation() {
+        // One slot, and four slots whose shared pool only holds the first request.
+        for (streams, pool) in [(1, None), (4, Some(1_000))] {
+            let engine = start_continuous_batch("mock-spec-queue", 4, vec![999], move || {
+                let mut model = MockBackend::new(streams, 4_096, true, 999);
+                if let Some(budget) = pool {
+                    model = model.with_pool_budget(budget);
+                }
+                Ok((model, 4_096, streams))
+            })
+            .expect("start mock engine");
+
+            let (tx1, mut rx1) = unbounded_channel();
+            let (tx2, mut rx2) = unbounded_channel();
+            let j1 = Job::new(
+                vec![10; 800],
+                9,
+                false,
+                greedy_sampling(),
+                tx1,
+                Arc::from("j1"),
+            );
+            let j2 = Job::new(
+                vec![20; 800],
+                9,
+                false,
+                greedy_sampling(),
+                tx2,
+                Arc::from("j2"),
+            );
+            assert!(engine.submit(vec![j1, j2]).is_ok());
+
+            // One token from the prefill, then two per speculation round.
+            let (t1, r1, _) = collect_tokens(&mut rx1);
+            let (t2, r2, _) = collect_tokens(&mut rx2);
+            assert_eq!(t1, (11..20).collect::<Vec<u32>>());
+            assert_eq!(t2, (21..30).collect::<Vec<u32>>());
+            assert_eq!((r1, r2), (4, 4), "streams={streams}");
+            assert_eq!(engine.stop(), "mock engine stopped");
+        }
     }
 
     #[test]
