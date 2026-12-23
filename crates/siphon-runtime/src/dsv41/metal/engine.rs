@@ -561,6 +561,19 @@ impl Dsv41MetalEngine {
         self.layers.iter().any(|l| l.engram.is_some())
     }
 
+    /// Returns `true` when any layer uses `S=12` Gaussian `T16` routed experts (`4`-load pair LUT
+    /// on Apple Silicon, steeper per-token verify slope than `S=10` quad-LUT).
+    #[must_use]
+    pub fn has_t16_gauss_s12(&self) -> bool {
+        self.layers.iter().any(|l| {
+            matches!(
+                l.ffn.experts_w1,
+                super::weights::MetalExpertWeight::T16 { group_shift, .. }
+                    if (group_shift & siphon_kernels::T16_GAUSS_S12_FLAG) != 0
+            )
+        })
+    }
+
     #[must_use]
     pub fn device_name(&self) -> String {
         self.dev.name()

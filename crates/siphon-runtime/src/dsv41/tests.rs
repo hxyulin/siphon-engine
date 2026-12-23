@@ -4260,6 +4260,24 @@ fn dsv41_tile8_hybrid_lookup_stitching_and_adaptive_dspark() {
     assert_eq!(metal_high.tokens.len(), 5);
     assert_eq!(m_high_next, 6);
 
+    // 3c. Steep S=12 pair-LUT marginal cost (`0.25`) drops to k=0 when slot 0 cannot clear
+    //     break-even over sunk draft cost.
+    let mut metal_s12_skip = crate::dsv41::DSparkDraftOutput {
+        tokens: vec![1, 2, 3, 4],
+        logits: Vec::new(),
+        confidence: vec![0.1; 4],
+        top1_probs: vec![0.12, 0.10, 0.08, 0.05],
+        top2_tokens: vec![11, 12, 13, 14],
+        top2_probs: vec![0.08; 4],
+    };
+    let _ = crate::dsv41::spec::apply_dspark_metal_adaptive_with_cost(
+        &mut metal_s12_skip,
+        4,
+        DEFAULT_TILE8_MAX_DRAFT,
+        0.25,
+    );
+    assert_eq!(metal_s12_skip.tokens.len(), 0);
+
     // 4. End-to-end CPU exact greedy parity across all T_TILE=8 modes including K=1..7 PromptLookup.
     let cfg = Dsv41Config::synthetic_small();
     let weights = Arc::new(Dsv41ModelWeights::new_synthetic(&cfg, 9191));

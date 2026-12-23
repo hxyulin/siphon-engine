@@ -2297,6 +2297,10 @@ impl DecoderArchSpec {
 
     /// Single-source-of-truth runtime capabilities derived from this composable specification.
     #[must_use]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "flat capability table across flagship and generic decoder architectures"
+    )]
     pub fn capabilities(&self) -> ModelCapabilities {
         match self.arch_name.as_str() {
             "inkling2" => ModelCapabilities {
@@ -2358,6 +2362,21 @@ impl DecoderArchSpec {
                 bundled_draft: false,
                 dflash2: true,
                 max_batch: 16,
+            },
+            "deepseek_v41" => ModelCapabilities {
+                serve_cuda: true,
+                serve_metal: true,
+                serve_vulkan: false,
+                serve_cpu: false,
+                serve_mlx: false,
+                plan: false,
+                vision: false,
+                prefix_cache: false,
+                host_cache: false,
+                abliterate: false,
+                bundled_draft: true,
+                dflash2: true,
+                max_batch: 1,
             },
             _ if self.is_generic_decoder_supported() => ModelCapabilities {
                 serve_cuda: true,

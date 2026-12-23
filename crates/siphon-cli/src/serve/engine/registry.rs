@@ -1,10 +1,10 @@
 //! Architecture auto-dispatch registry (`ModelRegistry` / `ArchDispatch`) backed by
 //! [`siphon::DecoderArchSpec::from_hf_config_json`].
 //!
-//! Routes flagship non-dense-GQA Siphon models (`inkling2`, `qwen4_moe`, `mistral5`) to their
-//! bespoke high-performance paths while automatically dispatching all dense GQA decoder
-//! checkpoints (`llama`, `qwen2`, `qwen3`, `gemma2`, `gemma3`, `mistral`, `muse_glimmer`)
-//! through [`siphon_runtime::decoder_engine::GenericDecoderEngine`].
+//! Routes flagship non-dense-GQA Siphon models (`inkling2`, `qwen4_moe`, `mistral5`,
+//! `deepseek_v41`) to their bespoke high-performance paths while automatically dispatching all
+//! dense GQA decoder checkpoints (`llama`, `qwen2`, `qwen3`, `gemma2`, `gemma3`, `mistral`,
+//! `muse_glimmer`) through [`siphon_runtime::decoder_engine::GenericDecoderEngine`].
 
 use std::path::Path;
 
@@ -23,6 +23,8 @@ pub enum ArchDispatch {
     Qwen4Moe,
     /// Flagship Mistral 5 (`NemoChonk`) runtime.
     Mistral5,
+    /// Flagship DeepSeek-V4.1 (`deepseek_v41`) runtime.
+    DeepSeek,
     /// Generic static-dispatch dense GQA decoder (`llama`, `qwen2`, `qwen3`, `gemma2`, `gemma3`,
     /// `mistral`, `muse_glimmer`).
     GenericDecoder(Box<DecoderArchSpec>),
@@ -44,6 +46,7 @@ impl ArchDispatch {
             Self::Inkling2 => "inkling2",
             Self::Qwen4Moe => "qwen4_moe",
             Self::Mistral5 => "mistral5",
+            Self::DeepSeek => "deepseek_v41",
             Self::GenericDecoder(spec) => spec.arch_name.as_str(),
             Self::Unsupported { arch, .. } => arch.as_str(),
         }
@@ -88,6 +91,7 @@ impl ModelRegistry {
             "inkling2" => ArchDispatch::Inkling2,
             "qwen4_moe" => ArchDispatch::Qwen4Moe,
             "mistral5" => ArchDispatch::Mistral5,
+            "deepseek_v41" => ArchDispatch::DeepSeek,
             _ if spec.is_generic_decoder_supported() => {
                 ArchDispatch::GenericDecoder(Box::new(spec))
             }
@@ -941,5 +945,61 @@ mod tests {
         )
         .unwrap();
         assert_eq!(m5, ArchDispatch::Mistral5);
+
+        // DeepSeek-V4.1 -> Flagship DeepSeek
+        let dsv41 = ModelRegistry::resolve_config_str(
+            r#"{
+                "model_type": "deepseek_v41",
+                "architectures": ["DeepseekV41ForCausalLM"],
+                "text_config": {
+                    "model_type": "deepseek_v41_text",
+                    "hidden_size": 5120,
+                    "num_hidden_layers": 4,
+                    "vocab_size": 129280,
+                    "num_attention_heads": 64,
+                    "num_key_value_heads": 1,
+                    "head_dim": 512,
+                    "qk_rope_head_dim": 64,
+                    "q_lora_rank": 1280,
+                    "o_lora_rank": 1024,
+                    "o_groups": 8,
+                    "sliding_window": 128,
+                    "compress_ratios": [0, 0, 2, 2],
+                    "kv_source_layer_ids": [2],
+                    "index_source_layer_ids": [2],
+                    "index_n_heads": 32,
+                    "index_head_dim": 128,
+                    "index_topk": 512,
+                    "hc_mult": 4,
+                    "n_routed_experts": 384,
+                    "num_experts_per_tok": 6,
+                    "moe_intermediate_size": 2304,
+                    "n_shared_experts": 1,
+                    "max_position_embeddings": 1048576
+                }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(dsv41, ArchDispatch::DeepSeek);
+        assert_eq!(dsv41.label(), "deepseek_v41");
+
+        // DeepSeek V3 -> Unsupported (distinct from DeepSeek-V4.1)
+        let dsv3 = ModelRegistry::resolve_config_str(
+            r#"{
+                "model_type": "deepseek_v3",
+                "hidden_size": 7168,
+                "num_hidden_layers": 4,
+                "num_attention_heads": 128,
+                "num_key_value_heads": 128,
+                "n_routed_experts": 256,
+                "num_experts_per_tok": 8,
+                "moe_intermediate_size": 2048,
+                "vocab_size": 129280
+            }"#,
+        )
+        .unwrap();
+        assert!(
+            matches!(dsv3, ArchDispatch::Unsupported { ref arch, .. } if arch == "deepseek_v3")
+        );
     }
 }

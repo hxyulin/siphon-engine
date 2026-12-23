@@ -399,6 +399,9 @@ pub struct Options {
     pub lm_head: Option<String>,
     /// The global KV cache format, as `KvFormat` parses it.
     pub kv: String,
+    /// Whether `--kv` was explicitly passed on the CLI / env (lets architectures such as
+    /// DeepSeek-V4.1 default to `nvfp4` while still honoring explicit `--kv fp8` / `--kv bf16`).
+    pub kv_explicit: bool,
     /// Mistral 5 routed MoE expert format (`mxfp4`, `absvq256`, or `absvq4096`).
     pub experts: String,
     /// Verify widths the adaptive policy chooses among.
@@ -502,10 +505,14 @@ pub struct Options {
     pub cpu_ram_bytes: u64,
     /// Optional heterogeneous remote peer hardware specs for auto-split cluster planning.
     pub peer_specs: Vec<String>,
-    /// Unified speculative decoding mode (`auto`, `none`, `dspark`, `dfly2`, `dflash2`, `lookup`, `dspark+lookup`, `dfly2+lookup`).
+    /// Unified speculative decoding mode (`auto`, `none`, `dspark`, `dspark-tree`, `dspark+lookup`,
+    /// `dfly2`, `dflash2`, `lookup`, `dfly2+lookup`, plus optional `:relaxed`).
     pub spec_mode: String,
     /// Optional external DFly-2 drafter directory (`--dfly2`).
     pub dfly2: Option<PathBuf>,
+    /// Optional GPU VRAM budget in GiB for DeepSeek-V4.1 hybrid MoE expert LRU caches
+    /// (`--hybrid-vram-gb`; `None` = auto-detect on CUDA, `Some(0.0)` = force full-VRAM).
+    pub hybrid_vram_gb: Option<f64>,
     /// Auto-select weight precision from checkpoint metadata (`--weights auto` or `--preset`).
     pub auto_weights: bool,
     /// Optional runtime output-space directional ablation file (`--abliterate`, Qwen 4 only).
@@ -547,6 +554,7 @@ impl Options {
             output_projection: siphon::OutputProjection::default(),
             lm_head: None,
             kv: "fp8".to_owned(),
+            kv_explicit: false,
             experts: "mxfp4".to_owned(),
             widths: vec![2, 4, 8],
             queue: 8,
@@ -597,6 +605,7 @@ impl Options {
             peer_specs: Vec::new(),
             spec_mode: "auto".to_owned(),
             dfly2: None,
+            hybrid_vram_gb: None,
             auto_weights: false,
             abliterate: None,
             abliterate_scale: 1.0,
@@ -830,6 +839,7 @@ mod batch;
 pub use batch::start_continuous_batch as start_batch_model;
 mod common;
 mod dp;
+mod dsv41;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod inkling2;
 mod mistral5;
@@ -1020,6 +1030,7 @@ fn start_single(
         match ModelRegistry::resolve_dir(&options.model_dir)? {
             ArchDispatch::Qwen4Moe => qwen4::start(options, stop),
             ArchDispatch::Mistral5 => mistral5::start(options, stop),
+            ArchDispatch::DeepSeek => dsv41::start_cuda(options, stop),
             ArchDispatch::Inkling2 => inkling2::start(options, stop, warmup, calibrate),
             ArchDispatch::GenericDecoder(spec) => {
                 registry::start_generic_cuda(options, stop, &spec)
@@ -1051,6 +1062,7 @@ fn start_single(
                     |_, _| {},
                 )
             }
+            ArchDispatch::DeepSeek => dsv41::start_metal(options, stop),
             ArchDispatch::GenericDecoder(spec) => {
                 registry::start_generic_metal(options, stop, &spec)
             }
@@ -1059,7 +1071,7 @@ fn start_single(
             }
             other => {
                 anyhow::bail!(
-                    "macOS Metal `siphon serve` supports Mistral 5, Muse Glimmer 1.5, and standard dense HF models ({}); got '{}'",
+                    "macOS Metal `siphon serve` supports DeepSeek-V4.1, Mistral 5, Muse Glimmer 1.5, and standard dense HF models ({}); got '{}'",
                     ModelRegistry::supported_dense_arches().join(", "),
                     other.label()
                 )

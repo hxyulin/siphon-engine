@@ -346,14 +346,19 @@ struct GpuOptions {
     /// Optional heterogeneous remote peer hardware specs for auto-split cluster planning.
     #[arg(long = "peer-specs", value_name = "SPEC")]
     peer_specs: Vec<String>,
-    /// Unified speculative decoding mode (`auto`, `none`, `dspark`, `dfly2`, `dflash2`, `lookup`, `dspark+lookup`, `dfly2+lookup`).
+    /// Unified speculative decoding mode (`auto`, `none`, `dspark`, `dspark-tree`, `dspark+lookup`,
+    /// `dspark-tree+lookup`, `dfly2`, `dfly2+lookup`, `dflash2`, `lookup`, with optional `:relaxed` / `:relaxed=ALPHA`).
     #[arg(
         long,
         value_name = "MODE",
         default_value = "auto",
-        value_parser = ["auto", "none", "dspark", "dfly2", "dflash2", "lookup", "dspark+lookup", "dfly2+lookup"]
+        value_parser = spec_mode_arg
     )]
     spec: String,
+    /// Total GPU VRAM budget in GiB for per-layer hybrid `T16` MoE expert LRU caches
+    /// (DeepSeek-V4.1 CUDA / Metal SLRU; omitted = auto-detect on CUDA, `0` = force full-VRAM).
+    #[arg(long, value_name = "GIB", value_parser = hybrid_vram_gb_arg, allow_negative_numbers = true)]
+    hybrid_vram_gb: Option<f64>,
     /// External DFly-2 speculative drafter directory (DeepSeek-V4.1 zero-KV-cache drafter).
     #[arg(long, value_name = "DIR", value_hint = ValueHint::DirPath)]
     dfly2: Option<PathBuf>,
@@ -551,10 +556,14 @@ impl Args {
                 format!("the {} backend requires {platform}", backend.name()),
             ));
         }
+        let kv_explicit = matches!(
+            matches.value_source("kv"),
+            Some(ValueSource::CommandLine | ValueSource::EnvVariable)
+        );
         if let Some(preset) = cli.preset {
             cli.apply_preset(preset, matches);
         }
-        cli.into_args(backend)
+        cli.into_args(backend, kv_explicit)
             .map_err(|err| command.error(clap::error::ErrorKind::InvalidValue, format!("{err:#}")))
     }
 }
@@ -651,7 +660,7 @@ impl Cli {
         clippy::too_many_lines,
         reason = "maps every validated CLI option into engine and server arguments"
     )]
-    fn into_args(self, backend: Backend) -> anyhow::Result<Args> {
+    fn into_args(self, backend: Backend, kv_explicit: bool) -> anyhow::Result<Args> {
         let Self {
             model_dir,
             server,
@@ -728,6 +737,7 @@ impl Cli {
                 output_projection: formats.output_projection,
                 lm_head: formats.lm_head,
                 kv: formats.kv,
+                kv_explicit,
                 experts: formats.experts,
                 widths: spec.widths.0,
                 queue: server.queue,
@@ -786,6 +796,7 @@ impl Cli {
                 peer_specs: gpu.peer_specs,
                 spec_mode: gpu.spec,
                 dfly2: gpu.dfly2,
+                hybrid_vram_gb: gpu.hybrid_vram_gb,
                 auto_weights,
                 abliterate: self.abliterate,
                 abliterate_scale: self.abliterate_scale,
@@ -886,6 +897,66 @@ fn moe_prune(value: &str) -> anyhow::Result<f32> {
         "expected a fraction between 0 and 1"
     );
     Ok(fraction)
+}
+
+fn hybrid_vram_gb_arg(value: &str) -> anyhow::Result<f64> {
+    let gb: f64 = value.parse()?;
+    ensure!(
+        gb.is_finite() && gb >= 0.0,
+        "expected a finite non-negative GiB budget"
+    );
+    Ok(gb)
+}
+
+fn spec_mode_arg(value: &str) -> anyhow::Result<String> {
+    let lower = value.trim().to_ascii_lowercase();
+    let mut parts = lower.split(':');
+    let base = parts.next().unwrap_or("");
+    ensure!(
+        matches!(
+            base,
+            "auto"
+                | "none"
+                | "dspark"
+                | "dspark-tree"
+                | "dspark+lookup"
+                | "dspark-tree+lookup"
+                | "dfly2"
+                | "dfly2+lookup"
+                | "dflash2"
+                | "lookup"
+        ),
+        "unsupported --spec mode `{base}` (expected auto, none, dspark, dspark-tree, dspark+lookup, dspark-tree+lookup, dfly2, dfly2+lookup, dflash2, or lookup)"
+    );
+    for suffix in parts {
+        if suffix == "relaxed"
+            || matches!(
+                suffix,
+                "pipespec"
+                    | "pipespec=1"
+                    | "pipespec=on"
+                    | "pipespec=true"
+                    | "nopipespec"
+                    | "pipespec=0"
+                    | "pipespec=off"
+                    | "pipespec=false"
+            )
+        {
+            continue;
+        }
+        if let Some(alpha_raw) = suffix.strip_prefix("relaxed=") {
+            let alpha: f32 = alpha_raw
+                .parse()
+                .with_context(|| format!("invalid relaxed alpha `{alpha_raw}` in `{value}`"))?;
+            ensure!(
+                (0.0..=1.0).contains(&alpha),
+                "relaxed alpha must be in [0.0, 1.0], got {alpha}"
+            );
+            continue;
+        }
+        anyhow::bail!("unsupported --spec suffix `:{suffix}` in `{value}`");
+    }
+    Ok(lower)
 }
 
 #[cfg(test)]
@@ -1267,5 +1338,40 @@ mod tests {
         assert_eq!(auto_split.engine.cpu_ram_bytes, 64 * 1024 * 1024 * 1024);
         assert_eq!(auto_split.engine.spec_mode, "dfly2+lookup");
         assert_eq!(auto_split.engine.dfly2, Some(PathBuf::from("/tmp/dfly2")));
+    }
+
+    #[test]
+    fn dsv41_serve_flags_parse_cleanly() {
+        let defaults = try_parse_from(["model"]).expect("default dsv41 flags");
+        assert!(!defaults.engine.kv_explicit);
+        assert_eq!(defaults.engine.spec_mode, "auto");
+        assert_eq!(defaults.engine.hybrid_vram_gb, None);
+
+        let full = try_parse_from([
+            "model",
+            "--kv",
+            "nvfp4",
+            "--spec",
+            "dspark-tree:relaxed=0.6",
+            "--lm-head",
+            "int8",
+            "--context",
+            "65536",
+            "--hybrid-vram-gb",
+            "17.5",
+            "--default-reasoning-effort",
+            "off",
+        ])
+        .expect("full dsv41 flags");
+        assert!(full.engine.kv_explicit);
+        assert_eq!(full.engine.kv, "nvfp4");
+        assert_eq!(full.engine.spec_mode, "dspark-tree:relaxed=0.6");
+        assert_eq!(full.engine.lm_head.as_deref(), Some("int8"));
+        assert_eq!(full.engine.capacity, Some(65_536));
+        assert_eq!(full.engine.hybrid_vram_gb, Some(17.5));
+        assert_eq!(full.default_thinking, crate::serve::chat::Thinking::Off);
+
+        assert!(try_parse_from(["model", "--spec", "dspark:relaxed=2.0"]).is_err());
+        assert!(try_parse_from(["model", "--hybrid-vram-gb", "-1"]).is_err());
     }
 }

@@ -16,7 +16,8 @@
 use serde_json::Value;
 
 use crate::serve::chat::{
-    ChatMlSpecial, ChatProtocol, Ending, Mistral5Special, MuseGlimmerSpecial, Special, Vocab,
+    ChatMlSpecial, ChatProtocol, DeepSeekSpecial, Ending, Mistral5Special, MuseGlimmerSpecial,
+    Special, Vocab,
 };
 
 /// One tool call the model made.
@@ -123,6 +124,11 @@ pub struct Parser {
     reasoning_tokens: usize,
     /// True while skipping optional `[CALL_ID]...` tokens between `[TOOL_CALLS]name` and `[ARGS]`.
     mistral_in_call_id: bool,
+    /// Held `<` token in DeepSeek `State::Text` so `<` + `｜DSML｜` enters `State::Tool` cleanly
+    /// without leaking `<` into visible content.
+    deepseek_pending_lt: Option<u32>,
+    /// Decoded text accumulated for the open DeepSeek DSML tool block to detect closing tags.
+    deepseek_tool_buf: String,
 }
 
 impl Parser {
@@ -211,6 +217,8 @@ impl Parser {
             reasoning: Detokenizer::default(),
             reasoning_tokens: 0,
             mistral_in_call_id: false,
+            deepseek_pending_lt: None,
+            deepseek_tool_buf: String::new(),
         }
     }
 
@@ -239,7 +247,7 @@ impl Parser {
                 self.push_simple(g.end_of_turn, g.eos, None, None, vocab, ids, delta);
             }
             ChatProtocol::DeepSeek(d) => {
-                self.push_simple(d.eos, None, d.think_start, d.think_end, vocab, ids, delta);
+                self.push_deepseek(d, vocab, ids, delta);
             }
             ChatProtocol::Mistral5(m) => {
                 self.push_mistral5(m, vocab, ids, delta);
@@ -462,7 +470,92 @@ impl Parser {
         }
     }
 
-    /// Parses simple turn/EOS-delimited token streams (Llama 3, Gemma, DeepSeek, Generic)
+    /// Parses DeepSeek V2/V3/R1/V4.1 token streams (`<think>`/`</think>`, `<｜end▁of▁sentence｜>`,
+    /// classic `<｜tool▁calls▁begin｜>` blocks, and V3.2/V4.1 `<｜DSML｜function_calls>` /
+    /// `<dsml:function_calls>` tool-call blocks).
+    fn push_deepseek(&mut self, d: DeepSeekSpecial, vocab: &Vocab, ids: &[u32], delta: &mut Delta) {
+        let has_dsml = d.dsml_marker.is_some() || d.dsml_open.is_some();
+        for &id in ids {
+            // If we held a `<` token in `State::Text`, check whether the next token is `｜DSML｜`.
+            if let Some(lt_id) = self.deepseek_pending_lt.take() {
+                if d.dsml_marker == Some(id) {
+                    self.state = State::Tool;
+                    self.tool.clear();
+                    self.deepseek_tool_buf.clear();
+                    self.tool.push(lt_id);
+                    self.tool.push(id);
+                    self.deepseek_tool_buf.push_str(&vocab.decode(&[lt_id, id]));
+                    continue;
+                }
+                self.content.push_into(vocab, lt_id, &mut delta.content);
+            }
+
+            if d.think_start == Some(id) {
+                self.end_tool(vocab, delta);
+                self.state = State::Thinking;
+            } else if d.think_end == Some(id) || id == d.eos {
+                self.end_tool(vocab, delta);
+                self.state = State::Text;
+            } else if (d.tool_calls_begin == Some(id) || d.tool_call_begin == Some(id))
+                && self.state != State::Thinking
+            {
+                self.end_tool(vocab, delta);
+                self.state = State::Tool;
+                self.tool.clear();
+                self.deepseek_tool_buf.clear();
+            } else if (d.tool_call_end == Some(id) || d.tool_calls_end == Some(id))
+                && self.state != State::Thinking
+            {
+                self.end_tool(vocab, delta);
+                self.state = State::Text;
+            } else if id == d.user
+                || id == d.assistant
+                || d.bos == Some(id)
+                || d.tool_outputs_begin == Some(id)
+                || d.tool_outputs_end == Some(id)
+                || d.tool_output_begin == Some(id)
+                || d.tool_output_end == Some(id)
+                || vocab.is_special(id)
+            {
+                // Control markers carry no visible text.
+            } else {
+                match self.state {
+                    State::Header | State::Text => {
+                        if d.dsml_open == Some(id) || d.dsml_marker == Some(id) {
+                            self.state = State::Tool;
+                            self.tool.clear();
+                            self.deepseek_tool_buf.clear();
+                            self.tool.push(id);
+                            self.deepseek_tool_buf.push_str(&vocab.decode(&[id]));
+                        } else if d.dsml_marker.is_some() && vocab.decode(&[id]) == "<" {
+                            self.deepseek_pending_lt = Some(id);
+                        } else {
+                            self.content.push_into(vocab, id, &mut delta.content);
+                        }
+                    }
+                    State::Thinking => {
+                        self.reasoning_tokens += 1;
+                        self.reasoning.push_into(vocab, id, &mut delta.reasoning);
+                    }
+                    State::Tool => {
+                        self.tool.push(id);
+                        if has_dsml {
+                            self.deepseek_tool_buf.push_str(&vocab.decode(&[id]));
+                            if self
+                                .deepseek_tool_buf
+                                .ends_with("</｜DSML｜function_calls>")
+                                || self.deepseek_tool_buf.ends_with("</dsml:function_calls>")
+                            {
+                                self.end_tool(vocab, delta);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Parses simple turn/EOS-delimited token streams (Llama 3, Gemma, Generic)
     /// with optional `<think>` / `</think>` markers.
     #[expect(
         clippy::too_many_arguments,
@@ -513,6 +606,9 @@ impl Parser {
 
     /// Ends the generation, appending held-back bytes and an unclosed tool call to `delta`.
     pub fn finish_into(&mut self, vocab: &Vocab, delta: &mut Delta) {
+        if let Some(lt_id) = self.deepseek_pending_lt.take() {
+            self.content.push_into(vocab, lt_id, &mut delta.content);
+        }
         self.end_tool(vocab, delta);
         self.content.flush_into(vocab, &mut delta.content);
         self.reasoning.flush_into(vocab, &mut delta.reasoning);
@@ -599,6 +695,10 @@ impl Parser {
     /// Closes a tool block, if one is open. A call that streamed ends with the arguments it
     /// streamed. Otherwise the payload is parsed whole: a call when it is a JSON object with
     /// an `args` object, else its text as content.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "dispatches Inkling, DeepSeek DSML/classic, Muse Glimmer ATEM, Qwen4 XML, and JSON tool parsing"
+    )]
     fn end_tool(&mut self, vocab: &Vocab, delta: &mut Delta) {
         if self.state != State::Tool {
             return;
@@ -612,6 +712,7 @@ impl Parser {
         let scan = std::mem::replace(&mut self.scan, Scan::Head);
         self.tool_text = Detokenizer::default();
         self.tool_head.clear();
+        self.deepseek_tool_buf.clear();
         if matches!(scan, Scan::Args { .. } | Scan::Tail) {
             delta.tool_part(ToolPart::End);
             delta.tool_calls.push(ToolCall {
@@ -630,6 +731,27 @@ impl Parser {
                 ..
             })
         );
+
+        // DeepSeek-V4.1 DSML and V3/R1 classic tool calls.
+        let deepseek_protocol = matches!(self.protocol, ChatProtocol::DeepSeek(_));
+        if deepseek_protocol
+            || raw.contains("｜DSML｜invoke")
+            || raw.contains("<dsml:invoke")
+            || raw.contains("<｜tool▁sep｜>")
+        {
+            let fallback_name = forced
+                .as_deref()
+                .or_else(|| (!header.trim().is_empty()).then_some(header.trim()));
+            let dsml_calls = parse_dsml_tool_calls(&raw, fallback_name);
+            if !dsml_calls.is_empty() {
+                emit_tool_calls(dsml_calls, delta);
+                return;
+            }
+            if let Some(classic) = parse_deepseek_classic_tool_call(&raw, fallback_name) {
+                emit_tool_calls(vec![classic], delta);
+                return;
+            }
+        }
 
         // Meta Muse Glimmer 1.5 ATEM tool calls (`<atem:function_calls><atem:invoke name="...">...`).
         let atem_protocol = matches!(self.protocol, ChatProtocol::MuseGlimmer(_));
@@ -713,6 +835,136 @@ fn extract_json_arguments(payload: &mut serde_json::Map<String, Value>) -> Strin
         Some(Value::String(s)) => s,
         _ => "{}".to_owned(),
     }
+}
+
+/// Parses DeepSeek-V3.2 / V4.1 DSML tool calls:
+/// `<｜DSML｜function_calls><｜DSML｜invoke name="fn"><｜DSML｜parameter name="k" string="true">v</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜function_calls>`
+/// (and `<dsml:invoke ...><dsml:parameter ...>...</dsml:parameter></dsml:invoke>`).
+fn parse_dsml_tool_calls(raw: &str, fallback_name: Option<&str>) -> Vec<ToolCall> {
+    let normalized = raw
+        .replace("<｜DSML｜", "<dsml:")
+        .replace("</｜DSML｜", "</dsml:")
+        .replace("｜DSML｜invoke", "<dsml:invoke")
+        .replace("｜DSML｜parameter", "<dsml:parameter");
+    let unescape_attr = |s: &str| {
+        s.replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&amp;", "&")
+    };
+    let parse_params = |body: &str| -> String {
+        let mut args = serde_json::Map::new();
+        let mut cursor = body;
+        while let Some(ps) = cursor.find("<dsml:parameter") {
+            let after_tag = &cursor[ps + "<dsml:parameter".len()..];
+            let Some(gt) = after_tag.find('>') else {
+                break;
+            };
+            let attr_part = &after_tag[..gt];
+            let pname = attr_part
+                .split("name=\"")
+                .nth(1)
+                .and_then(|s| s.split('"').next())
+                .map(unescape_attr)
+                .unwrap_or_default();
+            let force_string = attr_part
+                .split("string=\"")
+                .nth(1)
+                .and_then(|s| s.split('"').next())
+                .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+            let val_rest = &after_tag[gt + 1..];
+            let (raw_val, next) = match val_rest.find("</dsml:parameter>") {
+                Some(end) => (
+                    &val_rest[..end],
+                    &val_rest[end + "</dsml:parameter>".len()..],
+                ),
+                None => (val_rest, ""),
+            };
+            if !pname.is_empty() {
+                let val = if force_string {
+                    Value::String(raw_val.to_owned())
+                } else {
+                    let trimmed = raw_val.trim();
+                    serde_json::from_str::<Value>(trimmed)
+                        .unwrap_or_else(|_| Value::String(raw_val.to_owned()))
+                };
+                args.insert(pname, val);
+            }
+            cursor = next;
+        }
+        Value::Object(args).to_string()
+    };
+
+    let mut calls = Vec::new();
+    let mut rest = normalized.as_str();
+    while let Some(inv) = rest.find("<dsml:invoke") {
+        let after_tag = &rest[inv + "<dsml:invoke".len()..];
+        let Some(gt) = after_tag.find('>') else {
+            break;
+        };
+        let attr_part = &after_tag[..gt];
+        let name = attr_part
+            .split("name=\"")
+            .nth(1)
+            .and_then(|s| s.split('"').next())
+            .map(unescape_attr)
+            .filter(|s| !s.is_empty())
+            .or_else(|| fallback_name.map(str::to_owned))
+            .unwrap_or_default();
+        let body_rest = &after_tag[gt + 1..];
+        let (body, next) = match body_rest.find("</dsml:invoke>") {
+            Some(end) => (
+                &body_rest[..end],
+                &body_rest[end + "</dsml:invoke>".len()..],
+            ),
+            None => (body_rest, ""),
+        };
+        if !name.is_empty() {
+            calls.push(ToolCall {
+                name,
+                arguments: parse_params(body),
+            });
+        }
+        rest = next;
+    }
+    if calls.is_empty()
+        && (normalized.contains("<dsml:parameter") || normalized.contains("</dsml:invoke>"))
+        && let Some(name) = fallback_name
+    {
+        calls.push(ToolCall {
+            name: name.to_owned(),
+            arguments: parse_params(&normalized),
+        });
+    }
+    calls
+}
+
+/// Parses a DeepSeek V3/R1 classic tool call body (`function<｜tool▁sep｜>NAME\n```json\n{...}\n````).
+fn parse_deepseek_classic_tool_call(raw: &str, fallback_name: Option<&str>) -> Option<ToolCall> {
+    let (_, after_sep) = raw.split_once("<｜tool▁sep｜>")?;
+    let trimmed = after_sep.trim();
+    let (name_line, rest) = match trimmed.split_once('\n') {
+        Some((n, r)) => (n.trim(), r.trim()),
+        None => (trimmed, "{}"),
+    };
+    let name = if name_line.is_empty() {
+        fallback_name?.to_owned()
+    } else {
+        name_line.to_owned()
+    };
+    let json_text = rest
+        .strip_prefix("```json")
+        .or_else(|| rest.strip_prefix("```"))
+        .map(str::trim)
+        .and_then(|s| s.strip_suffix("```"))
+        .map_or(rest, str::trim);
+    let arguments = match serde_json::from_str::<Value>(json_text) {
+        Ok(Value::Object(map)) => Value::Object(map).to_string(),
+        _ if json_text.is_empty() => "{}".to_owned(),
+        _ => return None,
+    };
+    Some(ToolCall { name, arguments })
 }
 
 /// Parses Meta Muse Glimmer 1.5 ATEM tool calls:
@@ -1744,5 +1996,117 @@ mod tests {
         assert_eq!(zero_arg.len(), 1);
         assert_eq!(zero_arg[0].name, "ping");
         assert_eq!(zero_arg[0].arguments, "{}");
+    }
+
+    #[test]
+    fn deepseek_v41_streaming_think_and_dsml_and_classic_tool_parsing() {
+        use tokenizers::{
+            AddedToken, Tokenizer,
+            models::bpe::{BPE, Vocab as BpeVocab},
+            pre_tokenizers::byte_level::ByteLevel,
+        };
+
+        let mut byte_vocab = BpeVocab::default();
+        for b in 0u8..=255 {
+            let s = match b {
+                b'\n' => "\u{010A}".to_owned(),
+                b' ' => "\u{0120}".to_owned(),
+                33..=126 => (b as char).to_string(),
+                _ => format!("__b{b}__"),
+            };
+            byte_vocab.insert(s, u32::from(b));
+        }
+        let bpe = BPE::builder()
+            .vocab_and_merges(byte_vocab, vec![])
+            .build()
+            .unwrap();
+        let mut tok = Tokenizer::new(bpe);
+        let bl = ByteLevel::default().add_prefix_space(false);
+        tok.with_pre_tokenizer(Some(bl));
+        tok.with_decoder(Some(bl));
+        let _ = tok.add_special_tokens([
+            AddedToken::from("<｜begin▁of▁sentence｜>", true),
+            AddedToken::from("<｜end▁of▁sentence｜>", true),
+        ]);
+        let _ = tok.add_tokens([
+            AddedToken::from("<｜User｜>", false),
+            AddedToken::from("<｜Assistant｜>", false),
+            AddedToken::from("<｜tool▁calls▁begin｜>", false),
+            AddedToken::from("<｜tool▁calls▁end｜>", false),
+            AddedToken::from("<｜tool▁call▁begin｜>", false),
+            AddedToken::from("<｜tool▁call▁end｜>", false),
+            AddedToken::from("<｜tool▁sep｜>", false),
+            AddedToken::from("<think>", false),
+            AddedToken::from("</think>", false),
+            AddedToken::from("｜DSML｜", false),
+        ]);
+
+        let vocab = Vocab::from_tokenizer(tok).expect("load DeepSeek-V4.1 vocab");
+        let ChatProtocol::DeepSeek(d) = vocab.protocol else {
+            panic!("expected DeepSeek protocol");
+        };
+
+        // 1. Streamed `<think>...</think>` + plain `<` comparison (`a < b`) + DSML tool call.
+        let mut seq = vocab.encode("Check directory first.");
+        seq.push(d.think_end.unwrap());
+        seq.extend(vocab.encode("Note: 1 < 2.\n"));
+        seq.extend(vocab.encode("<"));
+        seq.push(d.dsml_marker.unwrap());
+        seq.extend(vocab.encode("function_calls>\n<"));
+        seq.push(d.dsml_marker.unwrap());
+        seq.extend(vocab.encode("invoke name=\"bash\">\n<"));
+        seq.push(d.dsml_marker.unwrap());
+        seq.extend(vocab.encode("parameter name=\"cmd\" string=\"true\">123</"));
+        seq.push(d.dsml_marker.unwrap());
+        seq.extend(vocab.encode("parameter>\n<"));
+        seq.push(d.dsml_marker.unwrap());
+        seq.extend(vocab.encode("parameter name=\"timeout\" string=\"false\">30</"));
+        seq.push(d.dsml_marker.unwrap());
+        seq.extend(vocab.encode("parameter>\n</"));
+        seq.push(d.dsml_marker.unwrap());
+        seq.extend(vocab.encode("invoke>\n</"));
+        seq.push(d.dsml_marker.unwrap());
+        seq.extend(vocab.encode("function_calls>"));
+        seq.push(d.eos);
+
+        let mut parser = Parser::new(&vocab, &Ending::Generate);
+        let mut delta = Delta::default();
+        for &id in &seq {
+            parser.push_into(&vocab, &[id], &mut delta);
+        }
+        parser.finish_into(&vocab, &mut delta);
+
+        assert_eq!(delta.reasoning, "Check directory first.");
+        assert_eq!(delta.content, "Note: 1 < 2.\n");
+        assert_eq!(delta.tool_calls.len(), 1);
+        assert_eq!(delta.tool_calls[0].name, "bash");
+        let parsed: Value = serde_json::from_str(&delta.tool_calls[0].arguments).unwrap();
+        // `string="true"` preserves `"123"` as string; `string="false"` parses `30` as number.
+        assert_eq!(parsed["cmd"], "123");
+        assert_eq!(parsed["timeout"], 30);
+
+        // 2. Classic DeepSeek `<｜tool▁calls▁begin｜>` tool-call parsing.
+        let mut classic = vec![
+            d.think_end.unwrap(),
+            d.tool_calls_begin.unwrap(),
+            d.tool_call_begin.unwrap(),
+        ];
+        classic.extend(vocab.encode("function"));
+        classic.push(d.tool_sep.unwrap());
+        classic.extend(vocab.encode("read_file\n```json\n{\"path\":\"Cargo.toml\"}\n```"));
+        classic.push(d.tool_call_end.unwrap());
+        classic.push(d.tool_calls_end.unwrap());
+        classic.push(d.eos);
+
+        let mut p2 = Parser::new(&vocab, &Ending::Generate);
+        let mut d2 = Delta::default();
+        for &id in &classic {
+            p2.push_into(&vocab, &[id], &mut d2);
+        }
+        p2.finish_into(&vocab, &mut d2);
+        assert_eq!(d2.content, "");
+        assert_eq!(d2.tool_calls.len(), 1);
+        assert_eq!(d2.tool_calls[0].name, "read_file");
+        assert_eq!(d2.tool_calls[0].arguments, r#"{"path":"Cargo.toml"}"#);
     }
 }

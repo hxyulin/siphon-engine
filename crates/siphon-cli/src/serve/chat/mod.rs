@@ -75,7 +75,7 @@ pub struct GemmaSpecial {
     pub end_of_turn: u32,
 }
 
-/// Special tokens for DeepSeek V2 / V3 / R1 chat models.
+/// Special tokens for DeepSeek V2 / V3 / R1 / V4.1 chat models.
 #[derive(Clone, Copy, Debug)]
 pub struct DeepSeekSpecial {
     pub bos: Option<u32>,
@@ -84,6 +84,18 @@ pub struct DeepSeekSpecial {
     pub assistant: u32,
     pub think_start: Option<u32>,
     pub think_end: Option<u32>,
+    pub tool_calls_begin: Option<u32>,
+    pub tool_calls_end: Option<u32>,
+    pub tool_call_begin: Option<u32>,
+    pub tool_call_end: Option<u32>,
+    pub tool_outputs_begin: Option<u32>,
+    pub tool_outputs_end: Option<u32>,
+    pub tool_output_begin: Option<u32>,
+    pub tool_output_end: Option<u32>,
+    pub tool_sep: Option<u32>,
+    pub dsml_marker: Option<u32>,
+    pub dsml_open: Option<u32>,
+    pub dsml_close: Option<u32>,
 }
 
 /// Special tokens for Mistral 5 (`NemoChonk`) Tekken v15 checkpoints.
@@ -613,6 +625,18 @@ impl Vocab {
                 assistant: id(&["<｜Assistant｜>"])?,
                 think_start: opt_id(&["<think>"]),
                 think_end: opt_id(&["</think>"]),
+                tool_calls_begin: opt_id(&["<｜tool▁calls▁begin｜>"]),
+                tool_calls_end: opt_id(&["<｜tool▁calls▁end｜>"]),
+                tool_call_begin: opt_id(&["<｜tool▁call▁begin｜>"]),
+                tool_call_end: opt_id(&["<｜tool▁call▁end｜>"]),
+                tool_outputs_begin: opt_id(&["<｜tool▁outputs▁begin｜>"]),
+                tool_outputs_end: opt_id(&["<｜tool▁outputs▁end｜>"]),
+                tool_output_begin: opt_id(&["<｜tool▁output▁begin｜>"]),
+                tool_output_end: opt_id(&["<｜tool▁output▁end｜>"]),
+                tool_sep: opt_id(&["<｜tool▁sep｜>"]),
+                dsml_marker: opt_id(&["｜DSML｜"]),
+                dsml_open: opt_id(&["<dsml:"]),
+                dsml_close: opt_id(&["</dsml:"]),
             })
         } else if let Some(eos) = opt_id(&[
             "</s>",

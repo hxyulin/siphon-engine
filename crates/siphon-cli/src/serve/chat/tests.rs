@@ -894,3 +894,132 @@ fn chatml_renders_qwen4_reasoning_effort_and_nemotron_h_cleanly_with_stop_ids() 
     assert!(loaded_out.ends_with("<|im_start|>assistant\n<think>\n"));
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies DeepSeek-V4.1 BOS/system/user/assistant/think and DSML multi-turn tool rendering"
+)]
+fn deepseek_v41_chat_template_think_and_dsml_tool_rendering() {
+    use tokenizers::AddedToken;
+
+    // Build a byte-level tokenizer mirroring DeepSeek-V4.1's exact special-token table,
+    // including `"special": false` on `<｜User｜>`, `<｜Assistant｜>`, `<think>`, `</think>`,
+    // and `｜DSML｜` (matching `deepseek-v41-flash-t16-102g-mac-s12/tokenizer.json`).
+    let mut tok =
+        synthetic_tokenizer_with_specials(&["<｜begin▁of▁sentence｜>", "<｜end▁of▁sentence｜>"]);
+    let _ = tok.add_tokens([
+        AddedToken::from("<｜System｜>", false),
+        AddedToken::from("<｜User｜>", false),
+        AddedToken::from("<｜Assistant｜>", false),
+        AddedToken::from("<｜tool▁calls▁begin｜>", false),
+        AddedToken::from("<｜tool▁calls▁end｜>", false),
+        AddedToken::from("<｜tool▁call▁begin｜>", false),
+        AddedToken::from("<｜tool▁call▁end｜>", false),
+        AddedToken::from("<｜tool▁outputs▁begin｜>", false),
+        AddedToken::from("<｜tool▁outputs▁end｜>", false),
+        AddedToken::from("<｜tool▁output▁begin｜>", false),
+        AddedToken::from("<｜tool▁output▁end｜>", false),
+        AddedToken::from("<｜tool▁sep｜>", false),
+        AddedToken::from("<think>", false),
+        AddedToken::from("</think>", false),
+        AddedToken::from("｜DSML｜", false),
+        AddedToken::from("<dsml:", false),
+        AddedToken::from("</dsml:", false),
+    ]);
+
+    let vocab = Vocab::from_tokenizer(tok).expect("load DeepSeek-V4.1 vocab");
+    let ChatProtocol::DeepSeek(d) = vocab.protocol else {
+        panic!("expected DeepSeek protocol");
+    };
+    assert!(d.bos.is_some());
+    assert!(d.think_start.is_some());
+    assert!(d.think_end.is_some());
+    assert!(d.dsml_marker.is_some());
+    assert_eq!(vocab.think_ids(), d.think_start.zip(d.think_end));
+    assert_eq!(vocab.stop_ids(), vec![d.eos]);
+
+    // 1. Basic system + user turn: system sits directly after BOS (no `<｜System｜>` noise token),
+    //    `Ending::Generate` ends with `<｜Assistant｜><think>`, and `Thinking::Off` maps to
+    //    `Ending::Answer` (`<｜Assistant｜><think></think>`).
+    let msgs = vec![
+        json!({"role": "system", "content": "Be concise."}),
+        json!({"role": "user", "content": "2+2?"}),
+    ];
+    let gen_ids = vocab
+        .render_to(&msgs, &[], DEFAULT_EFFORT, &Ending::Generate)
+        .unwrap();
+    let gen_str = vocab.decode(&gen_ids);
+    assert_eq!(gen_ids[0], d.bos.unwrap());
+    assert!(
+        !gen_str.contains("<｜System｜>"),
+        "must not emit noise token <｜System｜>: {gen_str}"
+    );
+    assert_eq!(
+        gen_str,
+        "<｜begin▁of▁sentence｜>Be concise.\n<｜User｜>2+2?<｜Assistant｜><think>"
+    );
+
+    let off_ending = Thinking::Off.ending_for(vocab.protocol, Ending::Generate, &[]);
+    assert!(matches!(off_ending, Ending::Answer));
+    let off_ids = vocab.render_to(&msgs, &[], 0.0, &off_ending).unwrap();
+    let off_str = vocab.decode(&off_ids);
+    assert_eq!(
+        off_str,
+        "<｜begin▁of▁sentence｜>Be concise.\n<｜User｜>2+2?<｜Assistant｜><think></think>"
+    );
+
+    // 2. Multi-turn tool call + tool output history renders DSML declarations, invokes, and results.
+    let tools = vec![json!({
+        "type": "function",
+        "function": {
+            "name": "bash",
+            "description": "Run shell command",
+            "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}}
+        }
+    })];
+    let agent_msgs = vec![
+        json!({"role": "system", "content": "You are a coding agent."}),
+        json!({"role": "user", "content": "List files."}),
+        json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "bash", "arguments": "{\"cmd\":\"ls -la\",\"timeout\":30}"}
+            }]
+        }),
+        json!({"role": "tool", "tool_call_id": "call_1", "content": "Cargo.toml\nsrc/\n"}),
+    ];
+    let tool_ids = vocab
+        .render_to(&agent_msgs, &tools, DEFAULT_EFFORT, &Ending::Generate)
+        .unwrap();
+    let tool_str = vocab.decode(&tool_ids);
+    assert!(
+        tool_str.contains("<｜DSML｜function_declarations>"),
+        "{tool_str}"
+    );
+    assert!(
+        tool_str.contains("<｜DSML｜invoke name=\"bash\">"),
+        "{tool_str}"
+    );
+    assert!(
+        tool_str
+            .contains("<｜DSML｜parameter name=\"cmd\" string=\"true\">ls -la</｜DSML｜parameter>"),
+        "{tool_str}"
+    );
+    assert!(
+        tool_str.contains(
+            "<｜DSML｜parameter name=\"timeout\" string=\"false\">30</｜DSML｜parameter>"
+        ),
+        "{tool_str}"
+    );
+    assert!(
+        tool_str.contains(
+            "<function_results>\n<result>Cargo.toml\nsrc/\n</result>\n</function_results>"
+        ),
+        "{tool_str}"
+    );
+    assert!(tool_str.ends_with("<｜Assistant｜><think>"), "{tool_str}");
+}

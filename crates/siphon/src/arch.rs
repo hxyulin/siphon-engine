@@ -102,6 +102,10 @@ impl ModelArch {
     /// Prefer [`ModelConfig::capabilities`] or [`DecoderArchSpec::capabilities`] when a full
     /// checkpoint config is available (e.g. to distinguish dense Mistral from Mixtral MoE).
     #[must_use]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "flat static capability table across all supported model architectures"
+    )]
     pub const fn capabilities(self) -> ModelCapabilities {
         match self {
             Self::Inkling2 => ModelCapabilities {
@@ -179,7 +183,22 @@ impl ModelArch {
                 dflash2: false,
                 max_batch: 16,
             },
-            Self::Qwen3Moe | Self::DeepSeek | Self::NemotronH | Self::Other => ModelCapabilities {
+            Self::DeepSeek => ModelCapabilities {
+                serve_cuda: true,
+                serve_metal: true,
+                serve_vulkan: false,
+                serve_cpu: false,
+                serve_mlx: false,
+                plan: false,
+                vision: false,
+                prefix_cache: false,
+                host_cache: false,
+                abliterate: false,
+                bundled_draft: true,
+                dflash2: true,
+                max_batch: 1,
+            },
+            Self::Qwen3Moe | Self::NemotronH | Self::Other => ModelCapabilities {
                 serve_cuda: false,
                 serve_metal: false,
                 serve_vulkan: false,

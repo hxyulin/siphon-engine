@@ -589,23 +589,48 @@ pub(crate) fn apply_dspark_adaptive_tile8(
 /// Because draft cost is already sunk when truncating, keeps `k >= 1` whenever slot 0 clears
 /// the marginal verify break-even (`rate(1) > rate(0)`), and extends `next_k` up to `max_draft`
 /// whenever the final slot's joint acceptance probability stays high.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(test)]
 pub(crate) fn apply_dspark_metal_adaptive(
     d_out: &mut DSparkDraftOutput,
     base_bsz: usize,
     max_draft: usize,
 ) -> usize {
+    apply_dspark_metal_adaptive_with_cost(d_out, base_bsz, max_draft, 0.11)
+}
+
+/// Cost-calibrated Metal adaptive DSpark draft truncation allowing callers to pass the
+/// hardware-measured per-token verify slope (`~0.11` for `S=10` quad-LUT, `~0.25` for `S=12`
+/// pair-LUT, overridable via `SIPHON_METAL_MARGINAL_COST`).
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn apply_dspark_metal_adaptive_with_cost(
+    d_out: &mut DSparkDraftOutput,
+    base_bsz: usize,
+    max_draft: usize,
+    default_marginal_cost: f32,
+) -> usize {
     const METAL_DRAFT_OVERHEAD_COST: f32 = 0.14;
-    const METAL_TOKEN_MARGINAL_COST: f32 = 0.11;
     const METAL_EXTEND_JOINT_PROB: f32 = 0.30;
+
+    let marginal_cost = std::env::var("SIPHON_METAL_MARGINAL_COST")
+        .ok()
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(default_marginal_cost);
 
     let n = d_out.tokens.len().min(d_out.top1_probs.len());
     if n == 0 {
         return base_bsz.clamp(1, max_draft.max(1));
     }
 
-    let mut best_k = 1usize;
-    let mut best_rate = 0.0f32;
+    // When per-token verify cost is steep (`>= 0.20`, e.g. S=12 pair-LUT MoE), allow `best_k = 0`
+    // (skipping speculative verify when slot 0 cannot clear break-even over sunk draft cost).
+    let allow_zero = marginal_cost >= 0.20;
+    let mut best_k = usize::from(!allow_zero);
+    let mut best_rate = if allow_zero {
+        1.0f32 / (1.0 + METAL_DRAFT_OVERHEAD_COST)
+    } else {
+        0.0f32
+    };
     let mut cum_prob = 1.0f32;
     let mut expected_toks = 1.0f32;
     let mut full_cum_prob = 1.0f32;
@@ -614,9 +639,9 @@ pub(crate) fn apply_dspark_metal_adaptive(
         let p = raw_p.clamp(0.0, 1.0);
         cum_prob *= p;
         expected_toks += cum_prob;
-        let cost = 1.0 + METAL_DRAFT_OVERHEAD_COST + METAL_TOKEN_MARGINAL_COST * ((i + 1) as f32);
+        let cost = 1.0 + METAL_DRAFT_OVERHEAD_COST + marginal_cost * ((i + 1) as f32);
         let rate = expected_toks / cost;
-        if i == 0 || rate > best_rate {
+        if (!allow_zero && i == 0) || rate > best_rate {
             best_rate = rate;
             best_k = i + 1;
         }

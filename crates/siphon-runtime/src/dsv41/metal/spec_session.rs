@@ -13,7 +13,7 @@ use super::state::Dsv41MetalState;
 use super::weights::Dsv41MetalMemStats;
 use crate::dflash2_generic::verify_dflash2_greedy;
 use crate::dsv41::spec::{
-    DSPARK_ADAPTIVE_MAX_K, Dsv41VerifyPolicy, apply_dspark_metal_adaptive,
+    DSPARK_ADAPTIVE_MAX_K, Dsv41VerifyPolicy, apply_dspark_metal_adaptive_with_cost,
     resolve_hybrid_lookup_and_neural_with_burst, select_dspark_tree_branch,
     should_use_lookup_direct, verify_full_vocab_coupled, verify_relaxed_acceptance,
 };
@@ -67,6 +67,13 @@ impl Dsv41MetalSpecSession {
             .config()
             .dspark_block_size
             .clamp(1, DEFAULT_TILE8_MAX_DRAFT);
+        // Cap lookup burst width on S=12 pair-LUT MoE where T>8 activates ~50-70 unique
+        // experts/layer and degrades verify throughput past the break-even knee.
+        let default_burst_cap = if engine.has_t16_gauss_s12() {
+            DEFAULT_TILE8_MAX_DRAFT
+        } else {
+            PROMPT_LOOKUP_BURST_MAX_DRAFT
+        };
         Ok(Self {
             engine,
             state,
@@ -74,7 +81,7 @@ impl Dsv41MetalSpecSession {
             mode,
             dspark,
             lookup: PromptLookup::with_initial_cap(lookup_enabled, DEFAULT_TILE8_MAX_DRAFT),
-            lookup_burst_max_draft: PROMPT_LOOKUP_BURST_MAX_DRAFT,
+            lookup_burst_max_draft: default_burst_cap,
             sampling: SamplingParams::default(),
             verify_policy: Dsv41VerifyPolicy::Exact,
             rng: 0x1234_5678_9abc_def0,
@@ -432,8 +439,17 @@ impl Dsv41MetalSpecSession {
                         &mut self.rng,
                         pending,
                     )?;
-                    self.dspark_next_k =
-                        apply_dspark_metal_adaptive(&mut d_out, base_bsz, tree_max_primary);
+                    let metal_marginal_cost = if self.engine.has_t16_gauss_s12() {
+                        0.25
+                    } else {
+                        0.11
+                    };
+                    self.dspark_next_k = apply_dspark_metal_adaptive_with_cost(
+                        &mut d_out,
+                        base_bsz,
+                        tree_max_primary,
+                        metal_marginal_cost,
+                    );
                     let neural_logits_opt =
                         (!d_out.logits.is_empty()).then_some(d_out.logits.as_slice());
                     if with_lookup {
