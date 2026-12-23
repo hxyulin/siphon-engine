@@ -3,6 +3,7 @@
 use super::graphs::{Dsv41CudaGraphCache, Dsv41CudaGraphStats};
 use super::hybrid_moe::HybridHostScratch;
 use super::kernels::GpuMoeCsrScratch;
+use crate::dosa_indexer::cuda::CudaDosaScratch;
 use crate::dsv41::Dsv41Config;
 use crate::engram::NgramHashState;
 use crate::prompt_lookup::PROMPT_LOOKUP_BURST_MAX_DRAFT;
@@ -92,6 +93,7 @@ pub(super) struct GpuScratchArena {
     pub(super) final_norm_history_gpu: CudaSlice<u16>,
     /// 1-element device `u32` control buffer updated before graph replay with current `comp_len`.
     pub(super) graph_ctrl_comp_len_gpu: CudaSlice<u32>,
+    pub(super) dosa: CudaDosaScratch,
     pub(super) max_engram_in: usize,
     pub(super) generation: u64,
 }
@@ -211,6 +213,7 @@ impl GpuScratchArena {
             dspark_taps_gpu: stream.alloc_zeros::<u16>((cap_seq * n_dspark_targets * d).max(1))?,
             final_norm_history_gpu: stream.alloc_zeros::<u16>(cap_seq * d)?,
             graph_ctrl_comp_len_gpu: stream.alloc_zeros::<u32>(1)?,
+            dosa: CudaDosaScratch::empty(stream)?,
             max_engram_in,
             generation: 0,
         })

@@ -117,23 +117,26 @@ pub fn softmax_with_sampling(logits: &[f32], sampling: &SamplingParams) -> Vec<f
             max_v = v;
         }
     }
+    // Any scaled logit > 20.0 below `max_v` has exp(-20) < 2.1e-9 (< 1e-9 after normalization).
+    let cutoff = max_v - 20.0_f32;
     let mut sum = 0.0_f32;
-    for (p, &l) in probs.iter_mut().zip(logits) {
-        let w = (l * inv_t - max_v).exp();
-        *p = w;
-        sum += w;
+    let mut active: Vec<(u32, f32)> = Vec::with_capacity(128);
+    for (i, &l) in logits.iter().enumerate() {
+        let v = l * inv_t;
+        if v > cutoff {
+            let w = (v - max_v).exp();
+            probs[i] = w;
+            sum += w;
+            if use_top_p || use_min_p {
+                active.push((i as u32, w));
+            }
+        }
     }
     let inv_sum = 1.0_f32 / sum.max(1e-30);
-    for p in &mut probs {
-        *p *= inv_sum;
-    }
     if use_top_p || use_min_p {
-        let mut active: Vec<(u32, f32)> = probs
-            .iter()
-            .enumerate()
-            .filter(|&(_, &p)| p > 1e-9)
-            .map(|(i, &p)| (i as u32, p))
-            .collect();
+        for &mut (_, ref mut w) in &mut active {
+            *w *= inv_sum;
+        }
         active.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
         if !active.is_empty() {
             let min_p_thresh = if use_min_p {
@@ -141,7 +144,9 @@ pub fn softmax_with_sampling(logits: &[f32], sampling: &SamplingParams) -> Vec<f
             } else {
                 0.0
             };
-            probs.fill(0.0);
+            for &(id, _) in &active {
+                probs[id as usize] = 0.0;
+            }
             let mut kept_sum = 0.0_f32;
             let mut cum = 0.0_f32;
             for (rank, &(id, p)) in active.iter().enumerate() {
@@ -163,27 +168,102 @@ pub fn softmax_with_sampling(logits: &[f32], sampling: &SamplingParams) -> Vec<f
                 }
             }
         }
+    } else {
+        for p in &mut probs {
+            if *p > 0.0 {
+                *p *= inv_sum;
+            }
+        }
     }
     probs
 }
 
 /// Samples a token from host FP32 logits (greedy when `temperature <= 0.0`, otherwise
-/// `top_k` / `min_p` / `top_p` filtered softmax).
+/// `top_k` / `min_p` / `top_p` filtered softmax using a zero-dense-allocation cutoff scan).
 #[must_use]
 pub fn sample_logits_host(logits: &[f32], sampling: &SamplingParams, rng: &mut u64) -> u32 {
     if sampling.temperature <= 0.0 {
         return argmax_f32(logits);
     }
-    let probs = softmax_with_sampling(logits, sampling);
-    let u = splitmix64_f32(rng);
-    let mut cdf = 0.0_f32;
-    for (i, &p) in probs.iter().enumerate() {
-        cdf += p;
-        if u < cdf {
-            return i as u32;
+    let n = logits.len();
+    if n == 0 {
+        return 0;
+    }
+    let inv_t = 1.0_f32 / sampling.temperature.max(1e-6);
+    let mut max_l = f32::NEG_INFINITY;
+    for &l in logits {
+        if l > max_l {
+            max_l = l;
         }
     }
-    (probs.len() - 1) as u32
+    // Collect only logits within 20.0/inv_t of max_l (exp(-20) < 2.1e-9); avoids 129K exp() & 512KB alloc.
+    let cutoff_l = max_l - 20.0_f32 * sampling.temperature.max(1e-6);
+    let mut cand: Vec<(u32, f32)> = Vec::with_capacity(128);
+    for (i, &l) in logits.iter().enumerate() {
+        if l > cutoff_l {
+            cand.push((i as u32, l));
+        }
+    }
+    if cand.is_empty() {
+        return argmax_f32(logits);
+    }
+    let top_k = if sampling.top_k > 0 && (sampling.top_k as usize) < n {
+        sampling.top_k as usize
+    } else {
+        0
+    };
+    let use_top_p = sampling.top_p > 0.0 && sampling.top_p < 1.0;
+    let use_min_p = sampling.min_p > 0.0 && sampling.min_p < 1.0;
+    if top_k > 0 && cand.len() > top_k {
+        cand.select_nth_unstable_by(top_k - 1, |a, b| b.1.total_cmp(&a.1));
+        cand.truncate(top_k);
+    }
+    if use_top_p || use_min_p || top_k > 0 {
+        cand.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+    }
+    let max_v = max_l * inv_t;
+    let mut sum = 0.0_f32;
+    for &mut (_, ref mut l) in &mut cand {
+        let w = (*l * inv_t - max_v).exp();
+        *l = w;
+        sum += w;
+    }
+    let inv_sum = 1.0_f32 / sum.max(1e-30);
+    let mut kept = cand.len();
+    let mut kept_sum = sum;
+    if use_top_p || use_min_p {
+        let p_max = cand[0].1 * inv_sum;
+        let min_p_thresh = if use_min_p {
+            p_max * sampling.min_p
+        } else {
+            0.0
+        };
+        kept = 0;
+        kept_sum = 0.0;
+        let mut cum = 0.0_f32;
+        for (rank, &(_, w)) in cand.iter().enumerate() {
+            let p = w * inv_sum;
+            if rank > 0 && p < min_p_thresh {
+                break;
+            }
+            kept += 1;
+            kept_sum += w;
+            cum += p;
+            if use_top_p && cum >= sampling.top_p {
+                break;
+            }
+        }
+        kept = kept.max(1);
+    }
+    let target = splitmix64_f32(rng) * kept_sum;
+    let mut cdf = 0.0_f32;
+    for &(id, w) in &cand[..kept] {
+        cdf += w;
+        if target < cdf {
+            return id;
+        }
+    }
+    cand[kept - 1].0
 }
 
 /// Selects one candidate index from a DFlash-2 selector score row (`len == top_k <= 16`)

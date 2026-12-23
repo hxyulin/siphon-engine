@@ -18,6 +18,8 @@ use crate::absvq::{
     LatentCovCollector, Mistral5KvPrecision, Mistral5MoePrecision, MoeMatrixFormat,
     SiphonQuantManifest,
 };
+use crate::dosa_indexer::DosaIndexerConfig;
+use crate::dosa_indexer::metal::{MetalDosaIndexerKernels, MetalDosaScratch};
 #[cfg(test)]
 use crate::mistral5_loader::quantize_bf16_slices_to_mxfp8;
 use crate::mistral5_loader::{
@@ -572,6 +574,8 @@ pub struct MetalMistral5Backend {
     max_verify: usize,
     kv_precision: Mistral5KvPrecision,
     lat_calib: Option<LatentCovCollector>,
+    dosa_cfg: DosaIndexerConfig,
+    dosa: Option<(MetalDosaIndexerKernels, MetalDosaScratch)>,
 }
 
 /// Stateful Apple Silicon Metal inference engine for Mistral 5 (`NemoChonk`).
@@ -705,6 +709,20 @@ impl Mistral5MetalModel {
             dims.moe_latent,
         );
 
+        let dosa_cfg = DosaIndexerConfig::from_env();
+        let dosa = if dosa_cfg.is_enabled() {
+            let dk = MetalDosaIndexerKernels::compile(&dev)?;
+            let mut ds = MetalDosaScratch::empty(&dev)?;
+            let max_topk = dims
+                .topk_dsa
+                .max(weights.inner.mtp.as_ref().map_or(0, |m| m.dsa_cfg.topk))
+                .max(1);
+            ds.ensure(&dev, max_chunk, dims.idx_dim, capacity, max_topk, &dosa_cfg)?;
+            Some((dk, ds))
+        } else {
+            None
+        };
+
         let device_name = dev.name();
         let backend = MetalMistral5Backend {
             dev,
@@ -721,6 +739,8 @@ impl Mistral5MetalModel {
             max_verify,
             kv_precision,
             lat_calib,
+            dosa_cfg,
+            dosa,
         };
         Ok(Mistral5Engine::from_backend(
             backend, config, capacity, max_chunk, max_verify,
@@ -1105,43 +1125,67 @@ impl MetalMistral5Backend {
                 let max_k_len = start_pos + m;
                 #[expect(clippy::cast_precision_loss, reason = "small dims")]
                 let weights_scale = ((idx_dim as f32) * (idx_heads as f32)).sqrt().recip();
-                let sc_p = DsaIndexerScoreParams {
-                    num_tokens: m,
-                    start_pos,
-                    idx_heads,
-                    idx_dim,
-                    kw_stride,
-                    score_stride: self.capacity as u32,
-                    weights_scale,
-                };
-                cmd.dispatch(
-                    &self.pipelines.dsa_indexer_scores,
-                    (max_k_len.div_ceil(4), m, 1),
-                    (128, 1, 1),
-                    &[
+                if let Some((dosa_k, dosa_s)) = self.dosa.as_ref()
+                    && self
+                        .dosa_cfg
+                        .should_use(m as usize, max_k_len as usize, dsa_cfg.topk)
+                {
+                    dosa_k.dispatch_mistral5_bf16(
+                        cmd,
+                        dosa_s,
                         (&self.scratch.idx_q, 0),
                         (&self.scratch.idx_kw, 0),
                         (idx_k_cache, 0),
-                        (&self.scratch.idx_scores, 0),
-                    ],
-                    Some(&sc_p),
-                );
-                let tk_p = DsaTopkParams {
-                    num_tokens: m,
-                    start_pos,
-                    topk,
-                    score_stride: self.capacity as u32,
-                };
-                cmd.dispatch(
-                    &self.pipelines.dsa_indexer_topk,
-                    (m, 1, 1),
-                    (256, 1, 1),
-                    &[
-                        (&self.scratch.idx_scores, 0),
                         (&self.scratch.topk_indices, 0),
-                    ],
-                    Some(&tk_p),
-                );
+                        m as usize,
+                        idx_heads as usize,
+                        idx_dim as usize,
+                        max_k_len as usize,
+                        start_pos as usize,
+                        kw_stride as usize,
+                        dsa_cfg.topk,
+                        weights_scale,
+                        &self.dosa_cfg,
+                    );
+                } else {
+                    let sc_p = DsaIndexerScoreParams {
+                        num_tokens: m,
+                        start_pos,
+                        idx_heads,
+                        idx_dim,
+                        kw_stride,
+                        score_stride: self.capacity as u32,
+                        weights_scale,
+                    };
+                    cmd.dispatch(
+                        &self.pipelines.dsa_indexer_scores,
+                        (max_k_len.div_ceil(4), m, 1),
+                        (128, 1, 1),
+                        &[
+                            (&self.scratch.idx_q, 0),
+                            (&self.scratch.idx_kw, 0),
+                            (idx_k_cache, 0),
+                            (&self.scratch.idx_scores, 0),
+                        ],
+                        Some(&sc_p),
+                    );
+                    let tk_p = DsaTopkParams {
+                        num_tokens: m,
+                        start_pos,
+                        topk,
+                        score_stride: self.capacity as u32,
+                    };
+                    cmd.dispatch(
+                        &self.pipelines.dsa_indexer_topk,
+                        (m, 1, 1),
+                        (256, 1, 1),
+                        &[
+                            (&self.scratch.idx_scores, 0),
+                            (&self.scratch.topk_indices, 0),
+                        ],
+                        Some(&tk_p),
+                    );
+                }
             }
         }
 

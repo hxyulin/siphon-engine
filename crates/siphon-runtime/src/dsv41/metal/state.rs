@@ -3,6 +3,7 @@
 use anyhow::{Result, ensure};
 
 use super::kernels::MetalMoeCsrScratch;
+use crate::dosa_indexer::metal::MetalDosaScratch;
 use crate::dsv41::Dsv41Config;
 use crate::engram::NgramHashState;
 use crate::metal::device::{MetalBuffer, MetalDevice};
@@ -322,11 +323,16 @@ pub(super) struct MetalScratchArena {
     pub(super) logits_f32: MetalBuffer,
     pub(super) argmax_ids: MetalBuffer,
     pub(super) dspark_taps: MetalBuffer,
+    pub(super) dosa: MetalDosaScratch,
     pub(super) max_engram_in: usize,
     pub(super) n_engram_layers: usize,
 }
 
 impl MetalScratchArena {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "allocates all persistent Metal scratch buffers for DeepSeek-V4.1 in one constructor"
+    )]
     pub(super) fn new(
         dev: &MetalDevice,
         cfg: &Dsv41Config,
@@ -435,6 +441,7 @@ impl MetalScratchArena {
             argmax_ids: dev.alloc_buffer(cap_seq * size_of::<u32>())?,
             dspark_taps: dev
                 .alloc_buffer((cap_seq * n_dspark_targets * d).max(1) * size_of::<u16>())?,
+            dosa: MetalDosaScratch::empty(dev)?,
             max_engram_in,
             n_engram_layers,
         })

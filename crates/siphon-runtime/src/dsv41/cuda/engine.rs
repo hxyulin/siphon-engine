@@ -17,6 +17,8 @@ use super::weights::{
 };
 use super::{Dsv41CudaOptions, bf16_bits_slice_to_f32, f32_slice_to_bf16_bits};
 use crate::absvq::dequant_nvfp4_row;
+use crate::dosa_indexer::DosaIndexerConfig;
+use crate::dosa_indexer::cuda::CudaDosaIndexerKernels;
 use crate::dsv41::cpu::precompute_rope_inv_freq;
 use crate::dsv41::weights::SafetensorsShardIndex;
 use crate::dsv41::{
@@ -94,6 +96,8 @@ pub struct Dsv41CudaEngine {
     pub(super) absvq_cbs: GpuAbsVqCodebooks,
     pub(super) swa_rope: Mutex<RopeTableGpu>,
     pub(super) compress_rope: Mutex<RopeTableGpu>,
+    pub(super) dosa_cfg: DosaIndexerConfig,
+    pub(super) dosa_kernels: Mutex<Option<Arc<CudaDosaIndexerKernels>>>,
 }
 
 impl Dsv41CudaEngine {
@@ -557,7 +561,33 @@ impl Dsv41CudaEngine {
             absvq_cbs,
             swa_rope: Mutex::new(swa_rope),
             compress_rope: Mutex::new(compress_rope),
+            dosa_cfg: DosaIndexerConfig::from_env(),
+            dosa_kernels: Mutex::new(None),
         })
+    }
+
+    /// Returns the active DoSA++ sparse-indexer A/B configuration (`SIPHON_INDEXER_DOSA`).
+    #[must_use]
+    pub const fn dosa_indexer_config(&self) -> DosaIndexerConfig {
+        self.dosa_cfg
+    }
+
+    /// Overrides the DoSA++ sparse-indexer configuration on this engine (useful for A/B tests).
+    pub const fn set_dosa_indexer_config(&mut self, cfg: DosaIndexerConfig) {
+        self.dosa_cfg = cfg;
+    }
+
+    pub(super) fn get_or_compile_dosa_kernels(&self) -> Result<Arc<CudaDosaIndexerKernels>> {
+        let mut guard = self.dosa_kernels.lock().expect("dosa_kernels mutex");
+        if let Some(ref k) = *guard {
+            return Ok(Arc::clone(k));
+        }
+        let compiled = Arc::new(CudaDosaIndexerKernels::compile_and_load(
+            self.gpu.context(),
+            &self.gpu.arch_caps(),
+        )?);
+        *guard = Some(Arc::clone(&compiled));
+        Ok(compiled)
     }
 
     #[must_use]

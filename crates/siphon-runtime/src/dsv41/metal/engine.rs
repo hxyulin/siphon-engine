@@ -20,6 +20,8 @@ use super::weights::{
     MetalLayerWeights, MetalShardPool, MetalSlice,
 };
 use super::{Dsv41MetalOptions, f32_slice_to_bf16_bits};
+use crate::dosa_indexer::DosaIndexerConfig;
+use crate::dosa_indexer::metal::MetalDosaIndexerKernels;
 use crate::dsv41::cpu::precompute_rope_inv_freq;
 use crate::dsv41::weights::SafetensorsShardIndex;
 use crate::dsv41::{
@@ -137,6 +139,8 @@ pub struct Dsv41MetalEngine {
     pub(super) absvq_cbs: MetalAbsVqCodebooks,
     pub(super) swa_rope: Mutex<MetalRopeTable>,
     pub(super) compress_rope: Mutex<MetalRopeTable>,
+    pub(super) dosa_cfg: DosaIndexerConfig,
+    pub(super) dosa_kernels: Mutex<Option<Arc<MetalDosaIndexerKernels>>>,
 }
 
 #[expect(
@@ -326,6 +330,8 @@ impl Dsv41MetalEngine {
             absvq_cbs,
             swa_rope,
             compress_rope,
+            dosa_cfg: DosaIndexerConfig::from_env(),
+            dosa_kernels: Mutex::new(None),
         })
     }
 
@@ -528,7 +534,30 @@ impl Dsv41MetalEngine {
             absvq_cbs,
             swa_rope,
             compress_rope,
+            dosa_cfg: DosaIndexerConfig::from_env(),
+            dosa_kernels: Mutex::new(None),
         })
+    }
+
+    /// Returns the active DoSA++ sparse-indexer A/B configuration (`SIPHON_INDEXER_DOSA`).
+    #[must_use]
+    pub const fn dosa_indexer_config(&self) -> DosaIndexerConfig {
+        self.dosa_cfg
+    }
+
+    /// Overrides the DoSA++ sparse-indexer configuration on this engine (useful for A/B tests).
+    pub const fn set_dosa_indexer_config(&mut self, cfg: DosaIndexerConfig) {
+        self.dosa_cfg = cfg;
+    }
+
+    pub(super) fn get_or_compile_dosa_kernels(&self) -> Result<Arc<MetalDosaIndexerKernels>> {
+        let mut guard = self.dosa_kernels.lock().expect("dosa_kernels mutex");
+        if let Some(ref k) = *guard {
+            return Ok(Arc::clone(k));
+        }
+        let compiled = Arc::new(MetalDosaIndexerKernels::compile(&self.dev)?);
+        *guard = Some(Arc::clone(&compiled));
+        Ok(compiled)
     }
 
     #[must_use]

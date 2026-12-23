@@ -400,152 +400,200 @@ impl Dsv41CudaEngine {
                         iw_scale,
                     )?;
 
-                    scratch.ensure_scores(stream, seq_len * comp_len_max)?;
-                    kernels.launch_indexer_score(
-                        stream,
-                        scratch.idx_q.device_ptr(stream).0,
-                        layer_states[kv_src_local].index_k_gpu.device_ptr(stream).0,
-                        scratch.idx_w_f32.device_ptr(stream).0,
-                        scratch.scratch_scores.device_ptr(stream).0,
-                        seq_len,
-                        idx_nh,
-                        idx_hd,
-                        comp_len_max,
-                    )?;
-                    if seq_len > 1 {
-                        kernels.launch_indexer_causal_mask_f32(
-                            stream,
-                            scratch.scratch_scores.device_ptr(stream).0,
-                            seq_len,
-                            comp_len_max,
-                            start_pos,
-                            ratio,
-                        )?;
-                    }
-
                     // Candidate block selection / filtering on GPU (zero host sync for
                     // num_blocks <= candidate_topk_blocks OR candidate_topk_blocks <= 512!).
                     let cand_bs = cfg.candidate_block_size;
                     let cand_topk = cfg.candidate_topk_blocks;
-                    if is_cand_src {
-                        if cand_bs == 0 || cand_topk == 0 {
-                            *cand_all_valid = false;
-                            *cand_num_blocks = 0;
-                        } else {
-                            let n_blocks = comp_len_max.div_ceil(cand_bs);
-                            if n_blocks <= cand_topk {
-                                *cand_all_valid = true;
-                                *cand_num_blocks = n_blocks;
-                            } else {
-                                scratch.ensure_cand_buffers(
-                                    stream,
-                                    seq_len * n_blocks,
-                                    seq_len * cand_topk,
-                                )?;
-                                kernels.launch_block_max_scores_f32(
-                                    stream,
-                                    scratch.scratch_scores.device_ptr(stream).0,
-                                    scratch.cand_block_scores_gpu.device_ptr(stream).0,
-                                    seq_len,
-                                    comp_len_max,
-                                    n_blocks,
-                                    cand_bs,
-                                    start_pos,
-                                    ratio,
-                                )?;
-                                if cand_topk <= 512 {
-                                    kernels.launch_topk_f32_i32(
-                                        stream,
-                                        scratch.cand_block_scores_gpu.device_ptr(stream).0,
-                                        scratch.cand_topk_blocks_gpu.device_ptr(stream).0,
-                                        seq_len,
-                                        n_blocks,
-                                        n_blocks,
-                                        cand_topk,
-                                        0,
-                                    )?;
-                                } else {
-                                    // > 512 candidate blocks (>16K context on real DSV4.1):
-                                    // rank compact block max scores once on host.
-                                    let bscores = stream.clone_dtoh(
-                                        &scratch.cand_block_scores_gpu.slice(0..seq_len * n_blocks),
-                                    )?;
-                                    let mut picked = vec![-1i32; seq_len * cand_topk];
-                                    for t in 0..seq_len {
-                                        let mut ranked: Vec<(usize, f32)> = bscores
-                                            [t * n_blocks..(t + 1) * n_blocks]
-                                            .iter()
-                                            .copied()
-                                            .enumerate()
-                                            .filter(|&(_, s)| s > f32::NEG_INFINITY)
-                                            .collect();
-                                        ranked.sort_by(|a, b| {
-                                            b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
-                                        });
-                                        for (k, &(b, _)) in
-                                            ranked.iter().take(cand_topk).enumerate()
-                                        {
-                                            picked[t * cand_topk + k] =
-                                                i32::try_from(b).expect("block index fits i32");
-                                        }
-                                    }
-                                    stream.memcpy_htod(
-                                        &picked,
-                                        &mut scratch
-                                            .cand_topk_blocks_gpu
-                                            .slice_mut(0..seq_len * cand_topk),
-                                    )?;
-                                }
-                                stream.memset_zeros(
-                                    &mut scratch.cand_mask_gpu.slice_mut(0..seq_len * n_blocks),
-                                )?;
-                                kernels.launch_mark_selected_blocks_u8(
-                                    stream,
-                                    scratch.cand_topk_blocks_gpu.device_ptr(stream).0,
-                                    scratch.cand_mask_gpu.device_ptr(stream).0,
-                                    seq_len,
-                                    cand_topk,
-                                    n_blocks,
-                                )?;
+                    let need_cand_src_blocks = is_cand_src
+                        && cand_bs > 0
+                        && cand_topk > 0
+                        && comp_len_max.div_ceil(cand_bs) > cand_topk;
+                    let need_cand_mask_filter = uses_cands && !*cand_all_valid;
+                    let use_dosa = !need_cand_src_blocks
+                        && !need_cand_mask_filter
+                        && self
+                            .dosa_cfg
+                            .should_use(seq_len, comp_len_max, cfg.index_topk);
+
+                    if use_dosa {
+                        if is_cand_src {
+                            if cand_bs == 0 || cand_topk == 0 {
                                 *cand_all_valid = false;
-                                *cand_num_blocks = n_blocks;
+                                *cand_num_blocks = 0;
+                            } else {
+                                *cand_all_valid = true;
+                                *cand_num_blocks = comp_len_max.div_ceil(cand_bs);
                             }
                         }
-                    } else if uses_cands && !*cand_all_valid {
-                        if *cand_num_blocks == 0 || cand_bs == 0 {
-                            kernels.launch_fill_i32(
-                                stream,
-                                scratch.active_topk_gpu.device_ptr(stream).0,
-                                seq_len * cfg.index_topk,
-                                -1,
-                            )?;
-                        } else {
-                            kernels.launch_apply_block_mask_f32(
+                        let dosa_k = self.get_or_compile_dosa_kernels()?;
+                        let q_ptr = scratch.idx_q.device_ptr(stream).0;
+                        let k_ptr = layer_states[kv_src_local].index_k_gpu.device_ptr(stream).0;
+                        let w_ptr = scratch.idx_w_f32.device_ptr(stream).0;
+                        let out_ptr = scratch.active_topk_gpu.device_ptr(stream).0;
+                        dosa_k.launch_dsv41_bf16(
+                            stream,
+                            &mut scratch.dosa,
+                            q_ptr,
+                            k_ptr,
+                            w_ptr,
+                            out_ptr,
+                            seq_len,
+                            idx_nh,
+                            idx_hd,
+                            comp_len_max,
+                            start_pos,
+                            ratio,
+                            cfg.index_topk,
+                            &self.dosa_cfg,
+                        )?;
+                    } else {
+                        scratch.ensure_scores(stream, seq_len * comp_len_max)?;
+                        kernels.launch_indexer_score(
+                            stream,
+                            scratch.idx_q.device_ptr(stream).0,
+                            layer_states[kv_src_local].index_k_gpu.device_ptr(stream).0,
+                            scratch.idx_w_f32.device_ptr(stream).0,
+                            scratch.scratch_scores.device_ptr(stream).0,
+                            seq_len,
+                            idx_nh,
+                            idx_hd,
+                            comp_len_max,
+                        )?;
+                        if seq_len > 1 {
+                            kernels.launch_indexer_causal_mask_f32(
                                 stream,
                                 scratch.scratch_scores.device_ptr(stream).0,
-                                scratch.cand_mask_gpu.device_ptr(stream).0,
                                 seq_len,
                                 comp_len_max,
-                                cand_bs,
-                                *cand_num_blocks,
+                                start_pos,
+                                ratio,
                             )?;
                         }
-                    }
 
-                    // Zero-host-sync GPU radix top-K (`laminar_topk_f32_i32`): selects exact
-                    // top-`index_topk` indices sorted ascending with `-1` sentinel padding!
-                    if !(uses_cands && !*cand_all_valid && (*cand_num_blocks == 0 || cand_bs == 0))
-                    {
-                        kernels.launch_topk_f32_i32(
-                            stream,
-                            scratch.scratch_scores.device_ptr(stream).0,
-                            scratch.active_topk_gpu.device_ptr(stream).0,
-                            seq_len,
-                            comp_len_max,
-                            comp_len_max,
-                            cfg.index_topk,
-                            0,
-                        )?;
+                        if is_cand_src {
+                            if cand_bs == 0 || cand_topk == 0 {
+                                *cand_all_valid = false;
+                                *cand_num_blocks = 0;
+                            } else {
+                                let n_blocks = comp_len_max.div_ceil(cand_bs);
+                                if n_blocks <= cand_topk {
+                                    *cand_all_valid = true;
+                                    *cand_num_blocks = n_blocks;
+                                } else {
+                                    scratch.ensure_cand_buffers(
+                                        stream,
+                                        seq_len * n_blocks,
+                                        seq_len * cand_topk,
+                                    )?;
+                                    kernels.launch_block_max_scores_f32(
+                                        stream,
+                                        scratch.scratch_scores.device_ptr(stream).0,
+                                        scratch.cand_block_scores_gpu.device_ptr(stream).0,
+                                        seq_len,
+                                        comp_len_max,
+                                        n_blocks,
+                                        cand_bs,
+                                        start_pos,
+                                        ratio,
+                                    )?;
+                                    if cand_topk <= 512 {
+                                        kernels.launch_topk_f32_i32(
+                                            stream,
+                                            scratch.cand_block_scores_gpu.device_ptr(stream).0,
+                                            scratch.cand_topk_blocks_gpu.device_ptr(stream).0,
+                                            seq_len,
+                                            n_blocks,
+                                            n_blocks,
+                                            cand_topk,
+                                            0,
+                                        )?;
+                                    } else {
+                                        // > 512 candidate blocks (>16K context on real DSV4.1):
+                                        // rank compact block max scores once on host.
+                                        let bscores = stream.clone_dtoh(
+                                            &scratch
+                                                .cand_block_scores_gpu
+                                                .slice(0..seq_len * n_blocks),
+                                        )?;
+                                        let mut picked = vec![-1i32; seq_len * cand_topk];
+                                        for t in 0..seq_len {
+                                            let mut ranked: Vec<(usize, f32)> = bscores
+                                                [t * n_blocks..(t + 1) * n_blocks]
+                                                .iter()
+                                                .copied()
+                                                .enumerate()
+                                                .filter(|&(_, s)| s > f32::NEG_INFINITY)
+                                                .collect();
+                                            ranked.sort_by(|a, b| {
+                                                b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+                                            });
+                                            for (k, &(b, _)) in
+                                                ranked.iter().take(cand_topk).enumerate()
+                                            {
+                                                picked[t * cand_topk + k] =
+                                                    i32::try_from(b).expect("block index fits i32");
+                                            }
+                                        }
+                                        stream.memcpy_htod(
+                                            &picked,
+                                            &mut scratch
+                                                .cand_topk_blocks_gpu
+                                                .slice_mut(0..seq_len * cand_topk),
+                                        )?;
+                                    }
+                                    stream.memset_zeros(
+                                        &mut scratch.cand_mask_gpu.slice_mut(0..seq_len * n_blocks),
+                                    )?;
+                                    kernels.launch_mark_selected_blocks_u8(
+                                        stream,
+                                        scratch.cand_topk_blocks_gpu.device_ptr(stream).0,
+                                        scratch.cand_mask_gpu.device_ptr(stream).0,
+                                        seq_len,
+                                        cand_topk,
+                                        n_blocks,
+                                    )?;
+                                    *cand_all_valid = false;
+                                    *cand_num_blocks = n_blocks;
+                                }
+                            }
+                        } else if uses_cands && !*cand_all_valid {
+                            if *cand_num_blocks == 0 || cand_bs == 0 {
+                                kernels.launch_fill_i32(
+                                    stream,
+                                    scratch.active_topk_gpu.device_ptr(stream).0,
+                                    seq_len * cfg.index_topk,
+                                    -1,
+                                )?;
+                            } else {
+                                kernels.launch_apply_block_mask_f32(
+                                    stream,
+                                    scratch.scratch_scores.device_ptr(stream).0,
+                                    scratch.cand_mask_gpu.device_ptr(stream).0,
+                                    seq_len,
+                                    comp_len_max,
+                                    cand_bs,
+                                    *cand_num_blocks,
+                                )?;
+                            }
+                        }
+
+                        // Zero-host-sync GPU radix top-K (`laminar_topk_f32_i32`): selects exact
+                        // top-`index_topk` indices sorted ascending with `-1` sentinel padding!
+                        if !(uses_cands
+                            && !*cand_all_valid
+                            && (*cand_num_blocks == 0 || cand_bs == 0))
+                        {
+                            kernels.launch_topk_f32_i32(
+                                stream,
+                                scratch.scratch_scores.device_ptr(stream).0,
+                                scratch.active_topk_gpu.device_ptr(stream).0,
+                                seq_len,
+                                comp_len_max,
+                                comp_len_max,
+                                cfg.index_topk,
+                                0,
+                            )?;
+                        }
                     }
                 }
             }

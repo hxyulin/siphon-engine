@@ -1507,6 +1507,7 @@ impl Dsv41MetalDSpark {
         let mut tokens = Vec::with_capacity(bsz);
         let mut logits_out = Vec::with_capacity(bsz);
         let mut confidence = Vec::with_capacity(bsz);
+        let mut top1_probs = Vec::with_capacity(bsz);
         for s in 0..bsz {
             let prev_off = (s * size_of::<u32>()) as u64;
             let base_slot_off = (s * vocab * size_of::<f32>()) as u64;
@@ -1535,15 +1536,37 @@ impl Dsv41MetalDSpark {
             );
             mcmd.commit_and_wait()?;
 
-            let slot_logits = self.slot_logits_f32.as_f32()[..vocab].to_vec();
-            let tok = sample_logits_host(&slot_logits, &sp, rng);
+            let slot_slice = &self.slot_logits_f32.as_f32()[..vocab];
+            let tok = sample_logits_host(slot_slice, &sp, rng);
+            // Compute sampled token's softmax probability (cutoff-pruned) so adaptive truncation
+            // stays active for stochastic (`temperature > 0`) drafting as well as greedy.
+            let mut max_l = f32::NEG_INFINITY;
+            for &v in slot_slice {
+                if v > max_l {
+                    max_l = v;
+                }
+            }
+            let cutoff = max_l - 18.0_f32;
+            let mut sum_e = 0.0_f64;
+            for &v in slot_slice {
+                if v > cutoff {
+                    sum_e += f64::from(v - max_l).exp();
+                }
+            }
+            let tok_d = slot_slice[tok as usize] - max_l;
+            let p_tok = if sum_e > 0.0 && tok_d > -18.0_f32 {
+                (f64::from(tok_d).exp() / sum_e) as f32
+            } else {
+                0.0
+            };
             let next_byte_off = (s + 1) * size_of::<u32>();
             self.draft_toks.as_bytes_mut()[next_byte_off..next_byte_off + 4]
                 .copy_from_slice(&tok.to_le_bytes());
             let c_val = sigmoid_f32(self.conf.as_f32()[s]);
             tokens.push(tok);
-            logits_out.push(slot_logits);
+            logits_out.push(slot_slice.to_vec());
             confidence.push(c_val);
+            top1_probs.push(p_tok);
             if let Some(thr) = adaptive_conf_threshold
                 && c_val < thr
             {
@@ -1554,7 +1577,7 @@ impl Dsv41MetalDSpark {
             tokens,
             logits: logits_out,
             confidence,
-            top1_probs: Vec::new(),
+            top1_probs,
             top2_tokens: Vec::new(),
             top2_probs: Vec::new(),
         })

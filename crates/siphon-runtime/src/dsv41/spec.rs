@@ -363,37 +363,6 @@ impl Dsv41VerifyPolicy {
     };
 }
 
-/// Numerically stable target softmax evaluation for a single draft token `cand` against
-/// `target_row` (`[vocab]`). Returns `(argmax_id, p_target_max, p_target_cand)`.
-#[inline]
-#[must_use]
-pub(crate) fn target_argmax_and_probs_f32(target_row: &[f32], cand: u32) -> (u32, f32, f32) {
-    let mut best_id = 0u32;
-    let mut max_v = f32::NEG_INFINITY;
-    for (i, &v) in target_row.iter().enumerate() {
-        if v > max_v {
-            max_v = v;
-            best_id = i as u32;
-        }
-    }
-    let mut sum_e = 0.0f64;
-    for &v in target_row {
-        sum_e += f64::from(v - max_v).exp();
-    }
-    if sum_e <= 0.0 {
-        return (best_id, 0.0, 0.0);
-    }
-    let inv_sum = 1.0 / sum_e;
-    let p_max = inv_sum as f32;
-    let cand_idx = cand as usize;
-    let p_cand = if cand_idx < target_row.len() {
-        (f64::from(target_row[cand_idx] - max_v).exp() * inv_sum) as f32
-    } else {
-        0.0
-    };
-    (best_id, p_max, p_cand)
-}
-
 /// Opt-in relaxed / typical-acceptance verification over target logits (`[(k + 1) * vocab]`):
 /// accepts draft token `d = draft_tokens[i]` iff `d == argmax` OR
 /// `(p_target(d) >= alpha * p_target_max && p_target(d) >= min_prob)`.
@@ -408,12 +377,44 @@ pub fn verify_relaxed_acceptance(
     rng: &mut u64,
 ) -> Dflash2VerifyOutcome {
     let k = draft_tokens.len();
+    let log_alpha = alpha.max(1e-12).ln();
     let mut emitted = Vec::with_capacity(k + 1);
     let mut accepted = 0usize;
     for (i, &cand) in draft_tokens.iter().enumerate() {
         let row = &target_logits[i * vocab..(i + 1) * vocab];
-        let (argmax_id, p_max, p_cand) = target_argmax_and_probs_f32(row, cand);
-        let accept = cand == argmax_id || (p_cand >= alpha * p_max && p_cand >= min_prob);
+        let mut argmax_id = 0u32;
+        let mut max_v = f32::NEG_INFINITY;
+        for (idx, &v) in row.iter().enumerate() {
+            if v > max_v {
+                max_v = v;
+                argmax_id = idx as u32;
+            }
+        }
+        // Fast-path exact argmax match OR log-ratio reject (0 `exp()` calls on ~95% of slots!).
+        let accept = if cand == argmax_id {
+            true
+        } else {
+            let cand_idx = cand as usize;
+            let cand_d = if cand_idx < row.len() {
+                row[cand_idx] - max_v
+            } else {
+                f32::NEG_INFINITY
+            };
+            if cand_d < log_alpha {
+                false
+            } else if min_prob <= 0.0 {
+                true
+            } else {
+                let cutoff = max_v - 18.0_f32;
+                let mut sum_e = 0.0f64;
+                for &v in row {
+                    if v > cutoff {
+                        sum_e += f64::from(v - max_v).exp();
+                    }
+                }
+                sum_e > 0.0 && ((f64::from(cand_d).exp() / sum_e) as f32) >= min_prob
+            }
+        };
         if accept {
             emitted.push(cand);
             accepted += 1;

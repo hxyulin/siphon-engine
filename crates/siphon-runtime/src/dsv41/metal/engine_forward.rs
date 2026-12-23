@@ -178,19 +178,48 @@ impl Dsv41MetalEngine {
             state.ensure_win_undo_cap(dev, seq_len)?;
         }
         let mut max_comp_after = 0usize;
-        for ls in &mut state.layers {
+        let mut max_dense_comp_after = 0usize;
+        let dosa_cfg = self.dosa_cfg;
+        for (li, ls) in state.layers.iter_mut().enumerate() {
             if ls.is_kv_source && ls.compress_ratio > 0 {
                 let max_new = seq_len;
                 ls.ensure_compress_cap(dev, ls.compress_len + max_new)?;
                 ls.ensure_index_k_cap(dev, ls.index_k_len + max_new)?;
-                max_comp_after = max_comp_after
-                    .max(ls.compress_len + max_new)
-                    .max(ls.index_k_len + max_new);
+                let comp_after = (ls.compress_len + max_new).max(ls.index_k_len + max_new);
+                max_comp_after = max_comp_after.max(comp_after);
+                let layer_id = self.stage_start + li;
+                let is_cand_src = cfg.candidate_source_layer_id == Some(layer_id);
+                let uses_cands = cfg
+                    .candidate_source_layer_id
+                    .is_some_and(|src| src < layer_id);
+                let cand_bs = cfg.candidate_block_size;
+                let cand_topk = cfg.candidate_topk_blocks;
+                let need_cand = (is_cand_src
+                    && cand_bs > 0
+                    && cand_topk > 0
+                    && comp_after.div_ceil(cand_bs) > cand_topk)
+                    || (uses_cands && cand_bs > 0 && cand_topk > 0);
+                if need_cand || !dosa_cfg.should_use(seq_len, comp_after, cfg.index_topk) {
+                    max_dense_comp_after = max_dense_comp_after.max(comp_after);
+                }
             }
         }
+        let dosa_kernels = if dosa_cfg.should_use(seq_len, max_comp_after, cfg.index_topk) {
+            state.scratch.dosa.ensure(
+                dev,
+                seq_len,
+                cfg.index_head_dim.max(1),
+                max_comp_after,
+                cfg.index_topk,
+                &dosa_cfg,
+            )?;
+            Some(self.get_or_compile_dosa_kernels()?)
+        } else {
+            None
+        };
         state
             .scratch
-            .ensure_scores(dev, seq_len * max_comp_after.max(1))?;
+            .ensure_scores(dev, seq_len * max_dense_comp_after.max(1))?;
         let max_n_blocks = if cfg.candidate_block_size > 0 {
             max_comp_after.div_ceil(cfg.candidate_block_size)
         } else {
@@ -1005,165 +1034,226 @@ impl Dsv41MetalEngine {
                         }
                         cmd.memory_barrier();
                         prof.mark(dev, &mut cmd, "3a2_idx_wqb_wproj_rope")?;
-                        if state.layers[kv_src_local].index_k_i8 {
-                            kernels.fast.indexer_score_hd128_i8(
-                                &mut cmd,
-                                (&state.scratch.idx_q, 0),
-                                (&state.layers[kv_src_local].index_k, 0),
-                                (&state.layers[kv_src_local].index_k_s, 0),
-                                (&state.scratch.idx_w_f32, 0),
-                                (&state.scratch.scores, 0),
-                                seq_len,
-                                idx_nh,
-                                comp_len_max,
-                            );
-                        } else {
-                            kernels.dispatch_indexer_score(
-                                &mut cmd,
-                                (&state.scratch.idx_q, 0),
-                                (&state.layers[kv_src_local].index_k, 0),
-                                (&state.scratch.idx_w_f32, 0),
-                                (&state.scratch.scores, 0),
-                                seq_len,
-                                idx_nh,
-                                idx_hd,
-                                comp_len_max,
-                            );
-                        }
-                        prof.mark(dev, &mut cmd, "3a3_idx_score")?;
-                        cmd.memory_barrier();
-                        if seq_len > 1 {
-                            kernels.glue.indexer_causal_mask_f32(
-                                &mut cmd,
-                                (&state.scratch.scores, 0),
-                                seq_len,
-                                comp_len_max,
-                                start_pos,
-                                ratio,
-                            );
-                            cmd.memory_barrier();
-                        }
 
                         // Candidate block selection / filtering.
                         let cand_bs = cfg.candidate_block_size;
                         let cand_topk = cfg.candidate_topk_blocks;
-                        if is_cand_src {
-                            if cand_bs == 0 || cand_topk == 0 {
-                                cand_all_valid = false;
-                                cand_num_blocks = 0;
-                            } else {
-                                let n_blocks = comp_len_max.div_ceil(cand_bs);
-                                if n_blocks <= cand_topk {
-                                    cand_all_valid = true;
-                                    cand_num_blocks = n_blocks;
-                                } else {
-                                    kernels.glue.block_max_scores_f32(
-                                        &mut cmd,
-                                        (&state.scratch.scores, 0),
-                                        (&state.scratch.cand_block_scores, 0),
-                                        seq_len,
-                                        comp_len_max,
-                                        n_blocks,
-                                        cand_bs,
-                                        start_pos,
-                                        ratio,
-                                    );
-                                    cmd.memory_barrier();
-                                    if cand_topk <= 512 {
-                                        kernels.dispatch_topk_f32_i32(
-                                            &mut cmd,
-                                            (&state.scratch.cand_block_scores, 0),
-                                            (&state.scratch.cand_topk_blocks, 0),
-                                            seq_len,
-                                            n_blocks,
-                                            n_blocks,
-                                            cand_topk,
-                                            0,
-                                        );
-                                    } else {
-                                        cmd.commit_and_wait()?;
-                                        let bscores = &state.scratch.cand_block_scores.as_f32()
-                                            [..seq_len * n_blocks];
-                                        let mut picked = vec![-1i32; seq_len * cand_topk];
-                                        for t in 0..seq_len {
-                                            let mut ranked: Vec<(usize, f32)> = bscores
-                                                [t * n_blocks..(t + 1) * n_blocks]
-                                                .iter()
-                                                .copied()
-                                                .enumerate()
-                                                .filter(|&(_, s)| s > f32::NEG_INFINITY)
-                                                .collect();
-                                            ranked.sort_by(|a, b| {
-                                                b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
-                                            });
-                                            for (k, &(b, _)) in
-                                                ranked.iter().take(cand_topk).enumerate()
-                                            {
-                                                picked[t * cand_topk + k] =
-                                                    i32::try_from(b).expect("block index fits i32");
-                                            }
-                                        }
-                                        let pb = i32_slice_as_bytes(&picked);
-                                        state.scratch.cand_topk_blocks.as_bytes_mut()[..pb.len()]
-                                            .copy_from_slice(pb);
-                                        cmd = begin_encoder()?;
-                                    }
-                                    kernels.glue.zero_u8(
-                                        &mut cmd,
-                                        (&state.scratch.cand_mask, 0),
-                                        seq_len * n_blocks,
-                                    );
-                                    cmd.memory_barrier();
-                                    kernels.glue.mark_selected_blocks_u8(
-                                        &mut cmd,
-                                        (&state.scratch.cand_topk_blocks, 0),
-                                        (&state.scratch.cand_mask, 0),
-                                        seq_len,
-                                        cand_topk,
-                                        n_blocks,
-                                    );
-                                    cmd.memory_barrier();
+                        let need_cand_src_blocks = is_cand_src
+                            && cand_bs > 0
+                            && cand_topk > 0
+                            && comp_len_max.div_ceil(cand_bs) > cand_topk;
+                        let need_cand_mask_filter = uses_cands && !cand_all_valid;
+                        let use_dosa = !need_cand_src_blocks
+                            && !need_cand_mask_filter
+                            && dosa_kernels.is_some()
+                            && dosa_cfg.should_use(seq_len, comp_len_max, cfg.index_topk);
+
+                        if use_dosa {
+                            if is_cand_src {
+                                if cand_bs == 0 || cand_topk == 0 {
                                     cand_all_valid = false;
-                                    cand_num_blocks = n_blocks;
+                                    cand_num_blocks = 0;
+                                } else {
+                                    cand_all_valid = true;
+                                    cand_num_blocks = comp_len_max.div_ceil(cand_bs);
                                 }
                             }
-                        } else if uses_cands && !cand_all_valid {
-                            if cand_num_blocks == 0 || cand_bs == 0 {
-                                kernels.glue.fill_i32(
+                            let dk = dosa_kernels.as_ref().expect("checked is_some");
+                            if state.layers[kv_src_local].index_k_i8 {
+                                dk.dispatch_dsv41_i8(
                                     &mut cmd,
+                                    &state.scratch.dosa,
+                                    (&state.scratch.idx_q, 0),
+                                    (&state.layers[kv_src_local].index_k, 0),
+                                    (&state.layers[kv_src_local].index_k_s, 0),
+                                    (&state.scratch.idx_w_f32, 0),
                                     (&state.scratch.active_topk, 0),
-                                    seq_len * cfg.index_topk,
-                                    -1,
+                                    seq_len,
+                                    idx_nh,
+                                    comp_len_max,
+                                    start_pos,
+                                    ratio,
+                                    cfg.index_topk,
+                                    &dosa_cfg,
                                 );
                             } else {
-                                kernels.glue.apply_block_mask_f32(
+                                dk.dispatch_dsv41_bf16(
+                                    &mut cmd,
+                                    &state.scratch.dosa,
+                                    (&state.scratch.idx_q, 0),
+                                    (&state.layers[kv_src_local].index_k, 0),
+                                    (&state.scratch.idx_w_f32, 0),
+                                    (&state.scratch.active_topk, 0),
+                                    seq_len,
+                                    idx_nh,
+                                    idx_hd,
+                                    comp_len_max,
+                                    start_pos,
+                                    ratio,
+                                    cfg.index_topk,
+                                    &dosa_cfg,
+                                );
+                            }
+                            prof.mark(dev, &mut cmd, "3a3_idx_dosa_topk")?;
+                        } else {
+                            if state.layers[kv_src_local].index_k_i8 {
+                                kernels.fast.indexer_score_hd128_i8(
+                                    &mut cmd,
+                                    (&state.scratch.idx_q, 0),
+                                    (&state.layers[kv_src_local].index_k, 0),
+                                    (&state.layers[kv_src_local].index_k_s, 0),
+                                    (&state.scratch.idx_w_f32, 0),
+                                    (&state.scratch.scores, 0),
+                                    seq_len,
+                                    idx_nh,
+                                    comp_len_max,
+                                );
+                            } else {
+                                kernels.dispatch_indexer_score(
+                                    &mut cmd,
+                                    (&state.scratch.idx_q, 0),
+                                    (&state.layers[kv_src_local].index_k, 0),
+                                    (&state.scratch.idx_w_f32, 0),
+                                    (&state.scratch.scores, 0),
+                                    seq_len,
+                                    idx_nh,
+                                    idx_hd,
+                                    comp_len_max,
+                                );
+                            }
+                            prof.mark(dev, &mut cmd, "3a3_idx_score")?;
+                            cmd.memory_barrier();
+                            if seq_len > 1 {
+                                kernels.glue.indexer_causal_mask_f32(
                                     &mut cmd,
                                     (&state.scratch.scores, 0),
-                                    (&state.scratch.cand_mask, 0),
                                     seq_len,
                                     comp_len_max,
-                                    cand_bs,
-                                    cand_num_blocks,
+                                    start_pos,
+                                    ratio,
                                 );
                                 cmd.memory_barrier();
                             }
-                        }
 
-                        if !(uses_cands
-                            && !cand_all_valid
-                            && (cand_num_blocks == 0 || cand_bs == 0))
-                        {
-                            kernels.dispatch_topk_f32_i32(
-                                &mut cmd,
-                                (&state.scratch.scores, 0),
-                                (&state.scratch.active_topk, 0),
-                                seq_len,
-                                comp_len_max,
-                                comp_len_max,
-                                cfg.index_topk,
-                                0,
-                            );
-                            prof.mark(dev, &mut cmd, "3a4_idx_topk")?;
+                            if is_cand_src {
+                                if cand_bs == 0 || cand_topk == 0 {
+                                    cand_all_valid = false;
+                                    cand_num_blocks = 0;
+                                } else {
+                                    let n_blocks = comp_len_max.div_ceil(cand_bs);
+                                    if n_blocks <= cand_topk {
+                                        cand_all_valid = true;
+                                        cand_num_blocks = n_blocks;
+                                    } else {
+                                        kernels.glue.block_max_scores_f32(
+                                            &mut cmd,
+                                            (&state.scratch.scores, 0),
+                                            (&state.scratch.cand_block_scores, 0),
+                                            seq_len,
+                                            comp_len_max,
+                                            n_blocks,
+                                            cand_bs,
+                                            start_pos,
+                                            ratio,
+                                        );
+                                        cmd.memory_barrier();
+                                        if cand_topk <= 512 {
+                                            kernels.dispatch_topk_f32_i32(
+                                                &mut cmd,
+                                                (&state.scratch.cand_block_scores, 0),
+                                                (&state.scratch.cand_topk_blocks, 0),
+                                                seq_len,
+                                                n_blocks,
+                                                n_blocks,
+                                                cand_topk,
+                                                0,
+                                            );
+                                        } else {
+                                            cmd.commit_and_wait()?;
+                                            let bscores = &state.scratch.cand_block_scores.as_f32()
+                                                [..seq_len * n_blocks];
+                                            let mut picked = vec![-1i32; seq_len * cand_topk];
+                                            for t in 0..seq_len {
+                                                let mut ranked: Vec<(usize, f32)> = bscores
+                                                    [t * n_blocks..(t + 1) * n_blocks]
+                                                    .iter()
+                                                    .copied()
+                                                    .enumerate()
+                                                    .filter(|&(_, s)| s > f32::NEG_INFINITY)
+                                                    .collect();
+                                                ranked.sort_by(|a, b| {
+                                                    b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+                                                });
+                                                for (k, &(b, _)) in
+                                                    ranked.iter().take(cand_topk).enumerate()
+                                                {
+                                                    picked[t * cand_topk + k] = i32::try_from(b)
+                                                        .expect("block index fits i32");
+                                                }
+                                            }
+                                            let pb = i32_slice_as_bytes(&picked);
+                                            state.scratch.cand_topk_blocks.as_bytes_mut()
+                                                [..pb.len()]
+                                                .copy_from_slice(pb);
+                                            cmd = begin_encoder()?;
+                                        }
+                                        kernels.glue.zero_u8(
+                                            &mut cmd,
+                                            (&state.scratch.cand_mask, 0),
+                                            seq_len * n_blocks,
+                                        );
+                                        cmd.memory_barrier();
+                                        kernels.glue.mark_selected_blocks_u8(
+                                            &mut cmd,
+                                            (&state.scratch.cand_topk_blocks, 0),
+                                            (&state.scratch.cand_mask, 0),
+                                            seq_len,
+                                            cand_topk,
+                                            n_blocks,
+                                        );
+                                        cmd.memory_barrier();
+                                        cand_all_valid = false;
+                                        cand_num_blocks = n_blocks;
+                                    }
+                                }
+                            } else if uses_cands && !cand_all_valid {
+                                if cand_num_blocks == 0 || cand_bs == 0 {
+                                    kernels.glue.fill_i32(
+                                        &mut cmd,
+                                        (&state.scratch.active_topk, 0),
+                                        seq_len * cfg.index_topk,
+                                        -1,
+                                    );
+                                } else {
+                                    kernels.glue.apply_block_mask_f32(
+                                        &mut cmd,
+                                        (&state.scratch.scores, 0),
+                                        (&state.scratch.cand_mask, 0),
+                                        seq_len,
+                                        comp_len_max,
+                                        cand_bs,
+                                        cand_num_blocks,
+                                    );
+                                    cmd.memory_barrier();
+                                }
+                            }
+
+                            if !(uses_cands
+                                && !cand_all_valid
+                                && (cand_num_blocks == 0 || cand_bs == 0))
+                            {
+                                kernels.dispatch_topk_f32_i32(
+                                    &mut cmd,
+                                    (&state.scratch.scores, 0),
+                                    (&state.scratch.active_topk, 0),
+                                    seq_len,
+                                    comp_len_max,
+                                    comp_len_max,
+                                    cfg.index_topk,
+                                    0,
+                                );
+                                prof.mark(dev, &mut cmd, "3a4_idx_topk")?;
+                            }
                         }
                     }
                 }

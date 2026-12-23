@@ -13,6 +13,10 @@ use siphon::{Mistral5Config, Mistral5DsaConfig};
 use siphon_kernels::{Mistral5Profile, ModelKernelProfile};
 
 use crate::{
+    dosa_indexer::{
+        DosaIndexerConfig,
+        cuda::{CudaDosaIndexerKernels, CudaDosaScratch, Mistral5CudaKeyPtrs},
+    },
     gpu::{Cubins, Gpu, HostMapped, KernelArgs},
     mistral5_engine::{CapturedPrefixState, Mistral5Backend, Mistral5Engine},
     mistral5_loader::EmbedLoaded,
@@ -397,6 +401,8 @@ pub struct CudaMistral5Backend {
     capacity: usize,
     max_chunk: usize,
     kv_precision: Mistral5KvPrecision,
+    dosa_cfg: DosaIndexerConfig,
+    dosa: Option<(CudaDosaIndexerKernels, std::sync::Mutex<CudaDosaScratch>)>,
 }
 
 /// Complete native NVIDIA CUDA inference runner for Mistral 5 (`NemoChonk`).
@@ -645,6 +651,14 @@ impl Mistral5CudaModel {
         let draft_logits_host = vec![0.0f32; mtp_draft_slots * config.vocab_size];
         let w2_calib = W2ActCollector::from_env(&weights, &config);
         let lat_calib = CudaLatentCovCollector::from_env(&weights, &config);
+        let dosa_cfg = DosaIndexerConfig::from_env();
+        let dosa = if dosa_cfg.is_enabled() {
+            let dk = CudaDosaIndexerKernels::compile_and_load(stream.context(), &gpu.arch_caps())?;
+            let ds = CudaDosaScratch::empty(stream)?;
+            Some((dk, std::sync::Mutex::new(ds)))
+        } else {
+            None
+        };
 
         let backend = CudaMistral5Backend {
             gpu,
@@ -665,6 +679,8 @@ impl Mistral5CudaModel {
             capacity,
             max_chunk,
             kv_precision,
+            dosa_cfg,
+            dosa,
         };
         Ok(Mistral5Engine::from_backend(
             backend, config, capacity, max_chunk, max_verify,
@@ -1052,22 +1068,67 @@ impl CudaMistral5Backend {
                     0,
                     0,
                 )?;
-                launch_dsa_indexer_scores_and_topk(
-                    stream,
-                    k,
-                    &self.scratch.idx_q,
-                    &self.scratch.idx_kw,
-                    idx_k_cache,
-                    &self.scratch.idx_scores,
-                    &self.scratch.topk_indices,
-                    m,
-                    start_pos,
-                    idx_heads,
-                    idx_dim,
-                    kw_stride,
-                    topk,
-                    self.capacity as u32,
-                )?;
+                let max_k_len = start_pos + m;
+                if let Some((dosa_k, dosa_s)) = self.dosa.as_ref()
+                    && self
+                        .dosa_cfg
+                        .should_use(m as usize, max_k_len as usize, topk as usize)
+                {
+                    #[expect(clippy::cast_precision_loss, reason = "small dims")]
+                    let weights_scale = ((idx_dim as f32) * (idx_heads as f32)).sqrt().recip();
+                    let k_ptrs = match idx_k_cache {
+                        IdxKCache::Bf16(cache) => Mistral5CudaKeyPtrs::Bf16 {
+                            k_ptr: ptr_at(cache, stream, 0),
+                        },
+                        IdxKCache::Fp8 { q, s } => Mistral5CudaKeyPtrs::Fp8 {
+                            k_q_ptr: ptr_at(q, stream, 0),
+                            k_s_ptr: ptr_at(s, stream, 0),
+                        },
+                        IdxKCache::Int4 { q, s } => Mistral5CudaKeyPtrs::Int4 {
+                            k_q_ptr: ptr_at(q, stream, 0),
+                            k_s_ptr: ptr_at(s, stream, 0),
+                        },
+                        IdxKCache::Fp8Host { q, s } => Mistral5CudaKeyPtrs::Fp8 {
+                            k_q_ptr: ptr_at(q.slice(), stream, 0),
+                            k_s_ptr: ptr_at(s.slice(), stream, 0),
+                        },
+                    };
+                    let mut ds = dosa_s.lock().expect("dosa_scratch mutex");
+                    dosa_k.launch_mistral5(
+                        self.gpu.stream(),
+                        &mut ds,
+                        ptr_at(&self.scratch.idx_q, stream, 0),
+                        ptr_at(&self.scratch.idx_kw, stream, 0),
+                        k_ptrs,
+                        ptr_at(&self.scratch.topk_indices, stream, 0),
+                        m as usize,
+                        idx_heads as usize,
+                        idx_dim as usize,
+                        max_k_len as usize,
+                        start_pos as usize,
+                        kw_stride as usize,
+                        topk as usize,
+                        weights_scale,
+                        &self.dosa_cfg,
+                    )?;
+                } else {
+                    launch_dsa_indexer_scores_and_topk(
+                        stream,
+                        k,
+                        &self.scratch.idx_q,
+                        &self.scratch.idx_kw,
+                        idx_k_cache,
+                        &self.scratch.idx_scores,
+                        &self.scratch.topk_indices,
+                        m,
+                        start_pos,
+                        idx_heads,
+                        idx_dim,
+                        kw_stride,
+                        topk,
+                        self.capacity as u32,
+                    )?;
+                }
             }
         }
 
