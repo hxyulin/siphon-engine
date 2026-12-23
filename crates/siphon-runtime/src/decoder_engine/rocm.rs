@@ -3069,7 +3069,6 @@ impl RocmDecoderBackend {
         }
 
         // 3. Routed Expert W1/GateUp + W2 Combine
-        let tk_total = (n_toks * top_k) as u32;
         match (&mw.expert_up_slab, &mw.expert_down_slab, activation) {
             (
                 StackedExpertWeights::Bf16 { w: w1, .. },
@@ -3098,7 +3097,7 @@ impl RocmDecoderBackend {
                     a1.launch(
                         &self.rt,
                         f1,
-                        [(moe_inter as u32).div_ceil(4), tk_total, 1],
+                        [(moe_inter as u32).div_ceil(4), top_k as u32, n_toks as u32],
                         [128, 1, 1],
                     )?;
                 }
@@ -3161,7 +3160,7 @@ impl RocmDecoderBackend {
                     a1.launch(
                         &self.rt,
                         f1,
-                        [(moe_inter as u32).div_ceil(4), tk_total, 1],
+                        [(moe_inter as u32).div_ceil(4), top_k as u32, n_toks as u32],
                         [128, 1, 1],
                     )?;
                 }

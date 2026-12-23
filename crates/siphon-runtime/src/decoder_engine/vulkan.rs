@@ -2146,7 +2146,7 @@ impl VulkanDecoderBackend {
                             p,
                             &[&self.normed, &self.moe_topk_ids, w, &self.moe_expert_hidden],
                             &pc,
-                            [(e_inter as u32).div_ceil(128), tk as u32, n_toks as u32],
+                            [(e_inter as u32).div_ceil(4), tk as u32, n_toks as u32],
                             true,
                         )?;
                     }
@@ -2176,7 +2176,7 @@ impl VulkanDecoderBackend {
                                 &self.moe_expert_hidden,
                             ],
                             &pc,
-                            [(e_inter as u32).div_ceil(128), tk as u32, n_toks as u32],
+                            [(e_inter as u32).div_ceil(4), tk as u32, n_toks as u32],
                             true,
                         )?;
                     }
@@ -2205,7 +2205,7 @@ impl VulkanDecoderBackend {
                                 &self.sub_out,
                             ],
                             &pc,
-                            [(h as u32).div_ceil(128), n_toks as u32, 1],
+                            [(h as u32).div_ceil(4), n_toks as u32, 1],
                             true,
                         )?;
                     }
@@ -2236,7 +2236,7 @@ impl VulkanDecoderBackend {
                                 &self.sub_out,
                             ],
                             &pc,
-                            [(h as u32).div_ceil(128), n_toks as u32, 1],
+                            [(h as u32).div_ceil(4), n_toks as u32, 1],
                             true,
                         )?;
                     }
