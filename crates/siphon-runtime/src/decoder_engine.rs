@@ -696,6 +696,11 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
         self.slots.can_admit_slot(slot, need_tokens)
     }
 
+    /// How many live tokens a slot may hold and still be rewound in place.
+    const fn rewind_window(&self) -> usize {
+        if self.has_mamba2 { 0 } else { self.swa_window }
+    }
+
     fn capture_swa_snapshot_for_slot(&mut self, slot: usize) -> Result<()> {
         let (swa_layers, swa_slot_bytes) = self.backend.swa_snapshot_layout(slot);
         let mamba_bytes = self.backend.mamba_snapshot_layout(slot);
@@ -1014,10 +1019,6 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
         }
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "orchestrates global KV span reservation, prefix reuse/SWA snapshot restore, vision encoding, and chunked prefill"
-    )]
     fn prefill_slot_cached_internal(
         &mut self,
         slot: usize,
@@ -1044,39 +1045,27 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
             self.capacity
         );
 
-        let has_warm_prefix = !self.slots[slot].live_tokens.is_empty()
-            && self.slots[slot]
-                .live_tokens
-                .first()
-                .zip(cache_key.first())
-                .is_some_and(|(a, b)| a == b);
+        let plan = self
+            .slots
+            .plan_prefix_reuse(slot, cache_key, self.rewind_window());
         let preserved = self
             .slots
-            .reserve_slot_global_span(slot, tokens.len(), has_warm_prefix)?;
-        if !preserved {
-            self.backend.set_dflash_ctx_len(slot, 0);
-            self.backend.on_slot_reset(slot);
-        }
-
-        let rewind_window = if self.has_mamba2 { 0 } else { self.swa_window };
-        let cached_tokens = if preserved {
-            match self.slots.plan_prefix_reuse(slot, cache_key, rewind_window) {
-                PrefixReusePlan::Live(live_usable) => {
-                    self.slots[slot].pos = live_usable;
-                    self.slots[slot].live_tokens.truncate(live_usable);
-                    self.backend.set_dflash_ctx_len(slot, live_usable);
-                    live_usable
-                }
-                PrefixReusePlan::RestoreSnapshot { idx, .. } => {
-                    self.restore_swa_snapshot_for_slot(slot, idx)?
-                }
-                PrefixReusePlan::Reset => {
-                    self.reset_slot(slot);
-                    0
-                }
+            .reserve_slot_global_span(slot, tokens.len(), plan.len())?;
+        let cached_tokens = match plan {
+            PrefixReusePlan::Live(live_usable) if preserved => {
+                self.slots[slot].pos = live_usable;
+                self.slots[slot].live_tokens.truncate(live_usable);
+                self.backend.set_dflash_ctx_len(slot, live_usable);
+                live_usable
             }
-        } else {
-            0
+            PrefixReusePlan::RestoreSnapshot { idx, .. } if preserved => {
+                self.restore_swa_snapshot_for_slot(slot, idx)?
+            }
+            _ => {
+                self.backend.set_dflash_ctx_len(slot, 0);
+                self.backend.on_slot_reset(slot);
+                0
+            }
         };
 
         let encoded_vision = self.backend.encode_vision_images(images, cached_tokens)?;
@@ -1299,10 +1288,12 @@ impl<B: DecoderBackend> BatchModel for GenericDecoderEngine<B> {
         self.can_admit_slot(slot, prompt_tokens)
     }
 
+    fn pick_slot(&self, free: &[usize], key: &[u32]) -> usize {
+        self.slots.pick_slot(free, key, self.rewind_window())
+    }
+
     fn release_slot(&mut self, slot: usize) {
-        if let Some(s) = self.slots.get_mut(slot) {
-            s.active = false;
-        }
+        self.slots.release(slot);
     }
 }
 

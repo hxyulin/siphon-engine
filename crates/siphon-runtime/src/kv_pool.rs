@@ -5,6 +5,7 @@
 //! with zero device-memory overhead for prefix snapshots.
 
 use std::{
+    cmp::Reverse,
     ops::{Index, IndexMut},
     time::{Duration, Instant},
 };
@@ -365,6 +366,12 @@ pub struct SlotKvState {
     pub swa_snaps: PrefixSnapshotLru<SwaPrefixSnapshot>,
     /// Per-slot PRNG state used by `BatchModel` sampling.
     pub rng_state: u64,
+    /// Length of the last prompt prefilled into this slot.
+    prompt_len: usize,
+    /// How much this idle conversation is worth keeping: its token count plus the pool's `age` when
+    /// it was released. The lowest score is evicted first, so a large conversation outlives small
+    /// side requests, but not forever.
+    keep_score: u64,
 }
 
 impl SlotKvState {
@@ -384,6 +391,8 @@ impl SlotKvState {
                 StateRecoverability::SnapshotOnly,
             ),
             rng_state: 0,
+            prompt_len: 0,
+            keep_score: 0,
         }
     }
 
@@ -460,6 +469,23 @@ pub enum PrefixReusePlan {
     RestoreSnapshot { idx: usize, len: usize },
 }
 
+impl PrefixReusePlan {
+    /// Number of prompt tokens that need no prefill.
+    #[must_use]
+    pub const fn len(self) -> usize {
+        match self {
+            Self::Reset => 0,
+            Self::Live(len) | Self::RestoreSnapshot { len, .. } => len,
+        }
+    }
+
+    /// Whether the whole prompt needs a prefill.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.len() == 0
+    }
+}
+
 /// Dynamic contiguous global-KV interval allocator managing `max_batch` slots over `[0, capacity)`.
 #[derive(Debug)]
 pub struct SharedKvSpanPool {
@@ -467,6 +493,8 @@ pub struct SharedKvSpanPool {
     pub slots: Vec<SlotKvState>,
     /// Total token capacity of the shared global KV slab.
     capacity: usize,
+    /// Highest `keep_score` evicted so far (the ageing term of GreedyDual caching).
+    age: u64,
 }
 
 impl SharedKvSpanPool {
@@ -481,7 +509,11 @@ impl SharedKvSpanPool {
         for _ in 1..max_batch {
             slots.push(SlotKvState::new(0, 0));
         }
-        Self { slots, capacity }
+        Self {
+            slots,
+            capacity,
+            age: 0,
+        }
     }
 
     /// Total aggregate token capacity of the shared global KV pool.
@@ -587,17 +619,31 @@ impl SharedKvSpanPool {
 
     /// Invalidates any idle slot whose warm global KV range overlaps `[lo, hi)`.
     pub fn invalidate_overlapped_idle_slots(&mut self, keep_slot: usize, lo: usize, hi: usize) {
-        for (i, s) in self.slots.iter_mut().enumerate() {
-            if i == keep_slot || s.active {
-                continue;
-            }
-            let s_hi = s.global_base + s.live_tokens.len();
-            if s_hi > s.global_base && !(hi <= s.global_base || lo >= s_hi) {
-                s.invalidate();
-                s.global_base = 0;
-                s.global_end = 0;
-            }
+        let overlapped: Vec<usize> = self.overlapped_idle_slots(keep_slot, lo, hi).collect();
+        for slot in overlapped {
+            self.evict(slot);
         }
+    }
+
+    /// Idle slots other than `keep_slot` whose warm global KV range overlaps `[lo, hi)`.
+    fn overlapped_idle_slots(
+        &self,
+        keep_slot: usize,
+        lo: usize,
+        hi: usize,
+    ) -> impl Iterator<Item = usize> + '_ {
+        self.slots
+            .iter()
+            .enumerate()
+            .filter(move |&(i, s)| {
+                let s_hi = s.global_base + s.live_tokens.len();
+                i != keep_slot
+                    && !s.active
+                    && s_hi > s.global_base
+                    && hi > s.global_base
+                    && lo < s_hi
+            })
+            .map(|(i, _)| i)
     }
 
     /// Ensures `slot` has room in the shared global KV pool to append `extra` tokens beyond its
@@ -647,9 +693,10 @@ impl SharedKvSpanPool {
         free.iter().any(|&(lo, hi)| hi - lo >= need_tokens)
     }
 
-    /// Reserves a contiguous global KV span for `slot` covering at least `need_tokens`,
-    /// preserving `slot`'s existing `global_base` in place whenever possible for O(1) prefix
-    /// cache reuse. Returns `true` if the existing `global_base` was preserved.
+    /// Reserves a contiguous global KV span for `slot` covering at least `need_tokens`. Returns
+    /// `true` if the slot stays in place, so the `reuse` tokens it shares with the prompt can be
+    /// reused. Otherwise the slot starts empty in a new span, chosen so that idle conversations
+    /// stay warm if there is room for them.
     ///
     /// # Errors
     ///
@@ -658,7 +705,7 @@ impl SharedKvSpanPool {
         &mut self,
         slot: usize,
         need_tokens: usize,
-        has_warm_prefix: bool,
+        reuse: usize,
     ) -> Result<bool> {
         ensure!(
             need_tokens <= self.capacity,
@@ -667,59 +714,160 @@ impl SharedKvSpanPool {
         );
         let fair_headroom =
             (self.capacity / (self.slots.len() * 2).max(2)).clamp(32, SHARED_KV_ACTIVE_HEADROOM);
-        let headrooms = [fair_headroom, fair_headroom.min(256), 32];
-        let mut chosen_occupied = Vec::new();
-        let mut preserved_ok = false;
-        let mut best_gap: Option<(usize, usize)> = None;
-        for headroom in headrooms {
+        for headroom in [fair_headroom, fair_headroom.min(256), 32] {
             self.trim_other_active_reservations(slot, headroom);
-            let occupied = self.other_active_intervals(slot, None);
-            if has_warm_prefix {
-                let base = self.slots[slot].global_base;
-                if self.span_is_free(base, base + need_tokens, &occupied) {
-                    chosen_occupied = occupied;
-                    preserved_ok = true;
-                    break;
+            let active = self.other_active_intervals(slot, None);
+            let gap = self.find_gap(slot, need_tokens, fair_headroom, &active);
+
+            let base = self.slots[slot].global_base;
+            let end = base + need_tokens;
+            if reuse > 0 && self.span_is_free(base, end, &active) {
+                // Staying in place may overwrite idle neighbours. Move away from them only if they
+                // hold more than the prefix is worth and no conversation has to go either way.
+                let lost: usize = self
+                    .overlapped_idle_slots(slot, base, end)
+                    .map(|i| self.slots[i].live_tokens.len())
+                    .sum();
+                if lost <= reuse || !matches!(gap, Some((_, 0))) {
+                    self.claim_span(slot, base, need_tokens);
+                    return Ok(true);
                 }
             }
-            let free = self.free_intervals(&occupied);
-            if let Some(&(lo, hi)) = free
-                .iter()
-                .filter(|&&(lo, hi)| hi - lo >= need_tokens)
-                .max_by_key(|&&(lo, hi)| hi - lo)
-            {
-                best_gap = Some((lo, hi));
-                break;
+            if let Some(((lo, hi), _)) = gap {
+                // Leave the conversation before the gap room for its next turns. Beside running
+                // requests keep that room small, so another long prompt still fits.
+                let slack = (hi - lo - need_tokens) / 2;
+                let room = if lo == 0 {
+                    0
+                } else if active.is_empty() {
+                    slack
+                } else {
+                    slack.min(self.capacity / (self.slots.len() * 2))
+                };
+                self.evict(slot);
+                self.claim_span(slot, lo + room, need_tokens);
+                return Ok(false);
             }
         }
+        bail!(
+            "no contiguous free global KV span of {need_tokens} tokens available for slot {slot} (capacity={})",
+            self.capacity
+        );
+    }
 
-        if preserved_ok {
-            let base = self.slots[slot].global_base;
-            let req_end = base + need_tokens;
-            let max_end = chosen_occupied
-                .iter()
-                .find(|&&(lo, _)| lo >= base)
-                .map_or(self.capacity, |&(lo, _)| lo);
-            self.slots[slot].global_end = max_end;
-            self.slots[slot].active = true;
-            self.invalidate_overlapped_idle_slots(slot, base, req_end);
-            return Ok(true);
+    /// Gives `[base, base + need_tokens)` to `slot`, evicts the idle conversations there, and
+    /// extends the reservation up to the next span another slot holds.
+    fn claim_span(&mut self, slot: usize, base: usize, need_tokens: usize) {
+        let end = base + need_tokens;
+        self.invalidate_overlapped_idle_slots(slot, base, end);
+        let limit = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|&(i, s)| i != slot && (s.active || !s.live_tokens.is_empty()))
+            .map(|(_, s)| s.global_base)
+            .filter(|&lo| lo >= end)
+            .min()
+            .unwrap_or(self.capacity);
+        let st = &mut self.slots[slot];
+        st.global_base = base;
+        st.global_end = limit;
+        st.prompt_len = need_tokens;
+        st.active = true;
+    }
+
+    /// Finds the largest gap for `need_tokens` beside the `active` spans, and how many idle
+    /// conversations had to be ignored to get it, cheapest first. Prefers a gap with `spare` extra
+    /// tokens for the reply.
+    fn find_gap(
+        &self,
+        slot: usize,
+        need_tokens: usize,
+        spare: usize,
+        active: &[(usize, usize)],
+    ) -> Option<((usize, usize), usize)> {
+        let mut idle: Vec<&SlotKvState> = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|&(i, s)| i != slot && !s.active && !s.live_tokens.is_empty())
+            .map(|(_, s)| s)
+            .collect();
+        idle.sort_by_key(|s| s.keep_score);
+        for want in [need_tokens + spare, need_tokens] {
+            for evicted in 0..=idle.len() {
+                let mut occupied = active.to_vec();
+                occupied.extend(
+                    idle[evicted..]
+                        .iter()
+                        .map(|s| (s.global_base, s.global_base + s.live_tokens.len())),
+                );
+                occupied.sort_unstable();
+                let gap = self
+                    .free_intervals(&occupied)
+                    .into_iter()
+                    .filter(|&(lo, hi)| hi - lo >= want)
+                    .max_by_key(|&(lo, hi)| (hi - lo, Reverse(lo)));
+                if let Some(gap) = gap {
+                    return Some((gap, evicted));
+                }
+            }
         }
+        None
+    }
 
-        let Some((gap_lo, gap_hi)) = best_gap else {
-            bail!(
-                "no contiguous free global KV span of {need_tokens} tokens available for slot {slot} (capacity={})",
-                self.capacity
-            );
+    /// Marks `slot` idle. Its conversation stays warm until another request needs the space.
+    pub fn release(&mut self, slot: usize) {
+        if let Some(s) = self.slots.get_mut(slot) {
+            s.active = false;
+            s.keep_score = self.age + s.live_tokens.len() as u64;
+        }
+    }
+
+    /// Drops what `slot` holds and ages the conversations that stay.
+    fn evict(&mut self, slot: usize) {
+        let s = &mut self.slots[slot];
+        if !s.live_tokens.is_empty() {
+            self.age = self.age.max(s.keep_score);
+        }
+        s.invalidate();
+        s.global_base = 0;
+        s.global_end = 0;
+    }
+
+    /// Picks the slot of `free` (not empty) for a prompt with key `cache_key`: the one that holds
+    /// its conversation, else an empty one, else the one whose conversation is cheapest to lose.
+    #[must_use]
+    pub fn pick_slot(&self, free: &[usize], cache_key: &[u32], swa_window: usize) -> usize {
+        let reusable = |slot: usize| {
+            let base = self.slots[slot].global_base;
+            let active = self.other_active_intervals(slot, Some(32));
+            if self.span_is_free(base, base + cache_key.len(), &active) {
+                self.plan_prefix_reuse(slot, cache_key, swa_window).len()
+            } else {
+                0
+            }
         };
-
-        let base = gap_lo;
-        self.slots[slot].invalidate();
-        self.slots[slot].global_base = base;
-        self.slots[slot].global_end = gap_hi;
-        self.slots[slot].active = true;
-        self.invalidate_overlapped_idle_slots(slot, base, base + need_tokens);
-        Ok(false)
+        let warm = free
+            .iter()
+            .map(|&slot| (reusable(slot), slot))
+            .max_by_key(|&(reuse, slot)| (reuse, Reverse(slot)));
+        // Conversations often share only a system prompt. Overwriting one is worth it if the shared
+        // part is at least half of its last prompt. The reply after that prompt does not count: the
+        // next turn may leave its reasoning out.
+        if let Some((reuse, slot)) = warm
+            && reuse > 0
+            && reuse * 2 >= self.slots[slot].prompt_len
+        {
+            return slot;
+        }
+        free.iter()
+            .copied()
+            .min_by_key(|&slot| {
+                let s = &self.slots[slot];
+                (!s.live_tokens.is_empty(), s.keep_score, slot)
+            })
+            .unwrap_or(0)
     }
 
     /// Computes the longest exact prefix reuse plan for `slot` given `cache_key` and
@@ -826,20 +974,228 @@ mod tests {
     fn dynamic_reservation_and_growth_reclaim_headroom() {
         let mut pool = SharedKvSpanPool::new(2, 4096);
         assert!(pool.can_admit_slot(0, 3000));
-        let preserved = pool.reserve_slot_global_span(0, 1000, false).unwrap();
+        let preserved = pool.reserve_slot_global_span(0, 1000, 0).unwrap();
         assert!(!preserved);
         pool.slots[0].pos = 1000;
         pool.slots[0].live_tokens = (0..1000).collect();
 
         // Slot 1 can be admitted into the remaining ~3000 tokens after trimming slot 0's headroom.
         assert!(pool.can_admit_slot(1, 2000));
-        pool.reserve_slot_global_span(1, 2000, false).unwrap();
+        pool.reserve_slot_global_span(1, 2000, 0).unwrap();
         pool.slots[1].pos = 2000;
         assert_ne!(pool.slots[0].global_base, pool.slots[1].global_base);
 
         // Slot 0 grows dynamically into free space between slot 0 and slot 1.
         pool.ensure_slot_growth(0, 200).unwrap();
         assert!(pool.slots[0].global_end >= pool.slots[0].global_base + 1200);
+    }
+
+    /// The pool beside the token each KV cell really holds, so a reuse of overwritten cells shows.
+    struct PoolSim {
+        pool: SharedKvSpanPool,
+        cells: Vec<u32>,
+    }
+
+    impl PoolSim {
+        fn new(max_batch: usize, capacity: usize) -> Self {
+            Self {
+                pool: SharedKvSpanPool::new(max_batch, capacity),
+                cells: vec![0; capacity],
+            }
+        }
+
+        fn write(&mut self, slot: usize, tok: u32) {
+            let st = &mut self.pool.slots[slot];
+            self.cells[st.global_base + st.pos] = tok;
+            st.pos += 1;
+            st.live_tokens.push(tok);
+        }
+
+        /// Prefills `prompt` as the engine does and returns the reused tokens.
+        fn prefill(&mut self, slot: usize, prompt: &[u32]) -> usize {
+            let plan = self.pool.plan_prefix_reuse(slot, prompt, usize::MAX);
+            let preserved = self
+                .pool
+                .reserve_slot_global_span(slot, prompt.len(), plan.len())
+                .unwrap();
+            let reused = if preserved { plan.len() } else { 0 };
+            let st = &mut self.pool.slots[slot];
+            st.pos = reused;
+            st.live_tokens.truncate(reused);
+            let base = st.global_base;
+            assert_eq!(
+                self.cells[base..base + reused],
+                prompt[..reused],
+                "slot {slot} reuses overwritten cells"
+            );
+            for &tok in &prompt[reused..] {
+                self.write(slot, tok);
+            }
+            reused
+        }
+
+        fn decode(&mut self, slot: usize, tok: u32) -> bool {
+            let ok = self.pool.ensure_slot_growth(slot, 1).is_ok();
+            if ok {
+                self.write(slot, tok);
+            }
+            ok
+        }
+    }
+
+    #[test]
+    fn a_reply_that_grows_over_an_idle_conversation_invalidates_it() {
+        let mut sim = PoolSim::new(2, 4096);
+        let a: Vec<u32> = (0..500).collect();
+        let mut b: Vec<u32> = (10_000..10_500).collect();
+        sim.prefill(0, &a);
+        sim.prefill(1, &b);
+        sim.pool.release(0);
+        sim.pool.release(1);
+        // The next turn of A replies until it reaches past B's span.
+        sim.prefill(0, &(0..501).collect::<Vec<u32>>());
+        for tok in 0..2500 {
+            assert!(sim.decode(0, 50_000 + tok));
+        }
+        sim.pool.release(0);
+        b.push(7);
+        assert_eq!(sim.prefill(1, &b), 0);
+    }
+
+    /// Tokens `0..len` of conversation `id`.
+    fn chat(id: u32, len: u32) -> Vec<u32> {
+        (0..len).map(|i| id * 100_000 + i).collect()
+    }
+
+    impl PoolSim {
+        /// Runs a whole request on an idle pool and returns `(slot, reused tokens)`.
+        fn request(&mut self, prompt: &[u32], reply: u32) -> (usize, usize) {
+            let free: Vec<usize> = (0..self.pool.max_batch()).collect();
+            let slot = self.pool.pick_slot(&free, prompt, usize::MAX);
+            let reused = self.prefill(slot, prompt);
+            for i in 0..reply {
+                assert!(self.decode(slot, 90_000_000 + i));
+            }
+            self.pool.release(slot);
+            (slot, reused)
+        }
+    }
+
+    #[test]
+    fn conversations_taking_turns_keep_their_prefix_through_side_requests() {
+        let mut sim = PoolSim::new(4, 32_768);
+        assert_eq!(sim.request(&chat(1, 3500), 500), (0, 0));
+        assert_eq!(sim.request(&chat(2, 3500), 500), (1, 0));
+        for turn in 1..6 {
+            for side in 0..4 {
+                sim.request(&chat(100 * turn + side, 200), 16);
+            }
+            // The replies are left out of the next prompt, like reasoning.
+            let (prev, next) = (3500 + (turn - 1) * 600, 3500 + turn * 600);
+            for (id, slot) in [(1, 0), (2, 1)] {
+                assert_eq!(
+                    sim.request(&chat(id, next), 500),
+                    (slot, prev as usize),
+                    "conversation {id}, turn {turn}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_new_conversation_takes_over_a_slot_only_for_a_large_shared_prefix() {
+        let with_system = |system: u32, id: u32, len: u32| {
+            let mut prompt = chat(9, system);
+            prompt.extend(chat(id, len - system));
+            prompt
+        };
+        let mut sim = PoolSim::new(4, 65_536);
+        assert_eq!(sim.request(&with_system(135, 1, 3500), 100), (0, 0));
+        assert_eq!(sim.request(&with_system(135, 2, 3500), 100), (1, 0));
+
+        let mut sim = PoolSim::new(4, 65_536);
+        assert_eq!(sim.request(&with_system(10_000, 1, 12_000), 100), (0, 0));
+        assert_eq!(
+            sim.request(&with_system(10_000, 2, 12_000), 100),
+            (0, 10_000)
+        );
+    }
+
+    #[test]
+    fn an_abandoned_large_conversation_ages_out() {
+        let mut sim = PoolSim::new(2, 16_384);
+        sim.request(&chat(1, 4000), 0);
+        // Each new small conversation evicts the previous one until their scores pass 4000.
+        let taken = (2..20).find(|&id| sim.request(&chat(id, 1000), 0).0 == 0);
+        assert_eq!(taken, Some(6));
+    }
+
+    #[test]
+    fn a_full_pool_still_admits_a_prompt_of_its_whole_size() {
+        let mut sim = PoolSim::new(4, 4096);
+        for id in 1..5 {
+            sim.request(&chat(id, 700), 50);
+        }
+        assert_eq!(sim.request(&chat(7, 4096), 0).1, 0);
+        assert!((1..4).all(|slot| sim.pool.slots[slot].live_tokens.is_empty()));
+    }
+
+    /// Random overlapping conversations. `PoolSim::prefill` checks every reuse, and each reply must
+    /// find its own tokens untouched when it ends.
+    #[test]
+    fn random_overlaps_never_reuse_or_overwrite_foreign_cells() {
+        let mut state = 1u64;
+        let mut rand = |n: usize| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (state >> 33) as usize % n
+        };
+        let (mut warm, mut exhausted) = (0, 0);
+        for (streams, capacity) in [(1, 512), (2, 1024), (4, 2048), (8, 8192)] {
+            let mut sim = PoolSim::new(streams, capacity);
+            let mut chats: Vec<Vec<u32>> = (0..6).map(|id| chat(id, 40)).collect();
+            let mut next_tok = 50_000_000;
+            for _ in 0..20_000 {
+                let active: Vec<usize> =
+                    (0..streams).filter(|&s| sim.pool.slots[s].active).collect();
+                let free: Vec<usize> = (0..streams)
+                    .filter(|&s| !sim.pool.slots[s].active)
+                    .collect();
+                if !free.is_empty() && rand(20) == 0 {
+                    let id = rand(chats.len());
+                    if chats[id].len() > capacity / 2 {
+                        let keep = rand(60) + 1;
+                        chats[id].truncate(keep);
+                    }
+                    for _ in 0..=rand(80) {
+                        next_tok += 1;
+                        chats[id].push(next_tok);
+                    }
+                    let slot = sim.pool.pick_slot(&free, &chats[id], usize::MAX);
+                    if sim.pool.can_admit_slot(slot, chats[id].len()) {
+                        warm += usize::from(sim.prefill(slot, &chats[id]) > 0);
+                    }
+                } else if !active.is_empty() {
+                    let slot = active[rand(active.len())];
+                    next_tok += 1;
+                    let grew = sim.decode(slot, next_tok);
+                    exhausted += usize::from(!grew);
+                    if !grew || rand(60) == 0 {
+                        let st = &sim.pool.slots[slot];
+                        assert_eq!(
+                            sim.cells[st.global_base..st.global_base + st.pos],
+                            st.live_tokens[..]
+                        );
+                        sim.pool.release(slot);
+                    }
+                }
+            }
+        }
+        assert!(
+            warm > 200,
+            "only {warm} warm prefills, {exhausted} exhausted"
+        );
     }
 
     #[test]

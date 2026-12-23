@@ -2405,7 +2405,7 @@ mod tests {
         prefill_logits: Vec<f32>,
         decode_logits: Vec<Vec<f32>>,
         gen_tokens: Vec<u32>,
-        batch_prefill_tokens: [u32; 2],
+        batch_prefill_tokens: Vec<[u32; 2]>,
         batch_decode_tokens: Vec<Vec<u32>>,
     }
 
@@ -2428,24 +2428,36 @@ mod tests {
             decode_logits.push(logits);
         }
 
-        engine.reset_slot(0);
-        engine.reset_slot(1);
-        let t0 = engine.prefill_slot(0, slot0_prompt, greedy()).unwrap();
-        let t1 = engine.prefill_slot(1, slot1_prompt, greedy()).unwrap();
-        let mut b_toks = vec![t0, t1];
-        let mut batch_decode_tokens = Vec::with_capacity(3);
-        for _ in 0..3 {
-            b_toks = engine
-                .step_batch_tokens(&[0, 1], &b_toks, &[greedy(), greedy()])
-                .unwrap();
-            batch_decode_tokens.push(b_toks.clone());
+        // Pairs that start at slot 0, start later, and leave a gap. The prompts swap places so that
+        // reading another slot's cache changes the tokens.
+        let mut batch_prefill_tokens = Vec::new();
+        let mut batch_decode_tokens = Vec::new();
+        for (slots, prompts) in [
+            ([0, 1], [slot0_prompt, slot1_prompt]),
+            ([1, 2], [slot1_prompt, slot0_prompt]),
+            ([0, 2], [slot1_prompt, slot0_prompt]),
+        ] {
+            for slot in 0..3 {
+                engine.reset_slot(slot);
+                engine.release_slot(slot);
+            }
+            let first =
+                [0, 1].map(|i| engine.prefill_slot(slots[i], prompts[i], greedy()).unwrap());
+            batch_prefill_tokens.push(first);
+            let mut b_toks = first.to_vec();
+            for _ in 0..3 {
+                b_toks = engine
+                    .step_batch_tokens(&slots, &b_toks, &[greedy(), greedy()])
+                    .unwrap();
+                batch_decode_tokens.push(b_toks.clone());
+            }
         }
 
         BackendTrace {
             prefill_logits,
             decode_logits,
             gen_tokens,
-            batch_prefill_tokens: [t0, t1],
+            batch_prefill_tokens,
             batch_decode_tokens,
         }
     }
@@ -2511,7 +2523,7 @@ mod tests {
         );
 
         eprintln!(
-            "[parity-oracle] {label}: PASS | prefill={prompt_len} decode={} batch=2x3 | max_abs_logit_diff={worst_diff:.6} | tokens={:?}",
+            "[parity-oracle] {label}: PASS | prefill={prompt_len} decode={} batch=3x2x3 | max_abs_logit_diff={worst_diff:.6} | tokens={:?}",
             a.decode_logits.len(),
             a.gen_tokens,
         );
@@ -2561,14 +2573,14 @@ mod tests {
         slot0_prompt: &[u32],
         slot1_prompt: &[u32],
     ) {
-        let mut cpu = GenericCpuDecoderModel::load(dir, 128, 2).unwrap();
+        let mut cpu = GenericCpuDecoderModel::load(dir, 128, 3).unwrap();
         let cpu_trace =
             run_backend_trace(&mut cpu, prompt, decode_steps, slot0_prompt, slot1_prompt);
 
         #[cfg(target_os = "macos")]
         let native_pair = {
             let mut metal =
-                crate::decoder_engine::GenericMetalDecoderModel::load(dir, 128, 2).unwrap();
+                crate::decoder_engine::GenericMetalDecoderModel::load(dir, 128, 3).unwrap();
             let metal_trace =
                 run_backend_trace(&mut metal, prompt, decode_steps, slot0_prompt, slot1_prompt);
             let diff = assert_traces_parity(
@@ -2585,7 +2597,7 @@ mod tests {
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         let native_pair = {
             let mut cuda =
-                crate::decoder_engine::GenericCudaDecoderModel::load(dir, 128, 2).unwrap();
+                crate::decoder_engine::GenericCudaDecoderModel::load(dir, 128, 3).unwrap();
             let cuda_trace =
                 run_backend_trace(&mut cuda, prompt, decode_steps, slot0_prompt, slot1_prompt);
             let diff = assert_traces_parity(
@@ -2606,7 +2618,7 @@ mod tests {
         };
 
         #[cfg(feature = "vulkan")]
-        if let Some(mut vulkan) = try_load_vulkan_model(dir, 128, 2) {
+        if let Some(mut vulkan) = try_load_vulkan_model(dir, 128, 3) {
             let vk_trace = run_backend_trace(
                 &mut vulkan,
                 prompt,

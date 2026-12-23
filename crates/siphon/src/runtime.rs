@@ -246,6 +246,13 @@ pub trait BatchModel {
         true
     }
 
+    /// Picks the slot of `free` (never empty) that should take a prompt with prefix cache key `key`.
+    /// Backends that keep a finished request's cache in its slot return the slot whose cache the
+    /// prompt continues, or the one whose cache is cheapest to lose.
+    fn pick_slot(&self, free: &[usize], _key: &[u32]) -> usize {
+        free[0]
+    }
+
     /// Releases any dynamically pooled KV/indexer pages held by `slot` after its request ends.
     fn release_slot(&mut self, _slot: usize) {}
 }

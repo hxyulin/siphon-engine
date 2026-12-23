@@ -55,9 +55,9 @@ use crate::{
 use super::common::{
     AttnGeom, DecoderDimSummary, DecoderScratchSizes, LoadedDecoderWeights,
     allocate_layer_kv_caches, can_use_gpu_nvfp4_embed, copy_layer_kv_snapshot_to_host,
-    decoder_weight_bytes, load_and_validate_dense_gqa_spec, load_decoder_core_weights,
-    mamba_snapshot_layout, need_sep_mlp, open_decoder_checkpoint, resolve_prefill_chunk,
-    resolve_stage, restore_layer_kv_snapshot_from_host, swa_snapshot_layout,
+    decoder_weight_bytes, first_of_slot_run, load_and_validate_dense_gqa_spec,
+    load_decoder_core_weights, mamba_snapshot_layout, need_sep_mlp, open_decoder_checkpoint,
+    resolve_prefill_chunk, resolve_stage, restore_layer_kv_snapshot_from_host, swa_snapshot_layout,
 };
 use super::dflash_metal::{Dflash2MetalState, DflashMetalCtx, DflashMetalPipelines};
 
@@ -1113,7 +1113,7 @@ impl MetalDecoderBackend {
     ) {
         let batch = slots.len();
         let kv_w = g.n_kv * g.head_dim;
-        let contiguous = slots.iter().enumerate().all(|(i, &s)| i == s);
+        let first_slot = first_of_slot_run(slots);
         let weightless_eps = match g.qk_norm {
             QkNormSpec::Weightless { eps, .. } => Some(eps),
             _ => None,
@@ -1121,13 +1121,14 @@ impl MetalDecoderBackend {
 
         match (&self.kv_caches[layer], weightless_eps) {
             (LayerKvCache::SwaBf16 { k: kv_k, v: kv_v }, Some(eps))
-                if contiguous
+                if let Some(first_slot) = first_slot
                     && let (Some(qk_pipe), Some(attn_pipe)) = (
                         self.pipes.qk_norm_rope_kv_bf16_batched.as_ref(),
                         self.pipes.gqa_attn_bf16_batched.as_ref(),
                     ) =>
             {
                 let slot_kv_stride = (self.swa_ring_cap * kv_w) as u32;
+                let kv_offset = (first_slot * self.swa_ring_cap * kv_w * 2) as u64;
                 metal_dispatch(
                     cmd,
                     qk_pipe,
@@ -1137,8 +1138,8 @@ impl MetalDecoderBackend {
                         (&self.q_buf, 0),
                         (&self.k_buf, 0),
                         (&self.v_buf, 0),
-                        (kv_k, 0),
-                        (kv_v, 0),
+                        (kv_k, kv_offset),
+                        (kv_v, kv_offset),
                         (&self.batch_pos_ids, 0),
                     ],
                     &QkNormRopeKvBf16BatchedParams {
@@ -1180,8 +1181,8 @@ impl MetalDecoderBackend {
                         [128, 1, 1],
                         &[
                             (&self.q_buf, 0),
-                            (kv_k, 0),
-                            (kv_v, 0),
+                            (kv_k, kv_offset),
+                            (kv_v, kv_offset),
                             (&self.part_o, 0),
                             (&self.part_ml, 0),
                             (&self.batch_pos_ids, 0),
@@ -1208,8 +1209,8 @@ impl MetalDecoderBackend {
                         [256, 1, 1],
                         &[
                             (&self.q_buf, 0),
-                            (kv_k, 0),
-                            (kv_v, 0),
+                            (kv_k, kv_offset),
+                            (kv_v, kv_offset),
                             (&self.gate_buf, 0),
                             (&self.attn_out, 0),
                             (&self.batch_pos_ids, 0),

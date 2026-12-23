@@ -48,9 +48,10 @@ use crate::{
 use super::common::{
     AttnGeom, DecoderDimSummary, DecoderScratchSizes, LoadedDecoderWeights,
     allocate_layer_kv_caches, can_use_gpu_nvfp4_embed, copy_layer_kv_snapshot_to_host,
-    decoder_weight_bytes, load_and_validate_dense_gqa_spec, load_decoder_core_weights_sharded,
-    mamba_snapshot_layout, need_sep_mlp, open_decoder_checkpoint, resolve_stage,
-    restore_layer_kv_snapshot_from_host, swa_snapshot_layout,
+    decoder_weight_bytes, first_of_slot_run, load_and_validate_dense_gqa_spec,
+    load_decoder_core_weights_sharded, mamba_snapshot_layout, need_sep_mlp,
+    open_decoder_checkpoint, resolve_stage, restore_layer_kv_snapshot_from_host,
+    swa_snapshot_layout,
 };
 use super::dflash_cuda::{Dflash2CudaState, DflashCudaCtx, DflashCudaKernels, DflashVerifyScratch};
 use super::tp_cuda::TpCudaComm;
@@ -81,9 +82,11 @@ pub(super) enum CudaEmbedTable {
 struct DecodeGraphKey {
     /// Number of tokens processed in this step (`1..=MAX_DECODER_LOGIT_ROWS`).
     batch: usize,
-    /// `true` when all tokens address slot 0 (`slot_kv_stride = 0`, covering `B = 1` plain
-    /// decode and `M = 16` DFlash-2 verify); `false` for contiguous multi-slot decode (`0..batch`).
+    /// `true` when all tokens address one slot (`slot_kv_stride = 0`, covering `B = 1` plain
+    /// decode and `M = 16` DFlash-2 verify); `false` for a run of `batch` consecutive slots.
     single_slot_kv: bool,
+    /// Slot of the first row.
+    first_slot: usize,
     /// Split-K partition count for global NVFP4 attention (`0` for `GlobalBf16`).
     n_splits_global: u32,
     /// Whether to pack the 5 `DFlash-2` target hidden taps via `cuMemcpy2DAsync_v2`.
@@ -1181,6 +1184,7 @@ impl CudaDecoderBackend {
                     DecodeGraphKey {
                         batch: n_toks,
                         single_slot_kv: true,
+                        first_slot: 0,
                         n_splits_global,
                         capture_taps: self.dflash.is_some(),
                         run_argmax,
@@ -1195,8 +1199,8 @@ impl CudaDecoderBackend {
                 global_bases,
                 ..
             } => {
-                let contiguous_prefix = slots.iter().enumerate().all(|(i, &s)| i == s);
-                if !contiguous_prefix || slots.len() != n_toks {
+                let first_slot = first_of_slot_run(slots)?;
+                if slots.len() != n_toks {
                     return None;
                 }
                 if self.kv_mode == DecoderKvMode::Bf16 && (n_toks != 1 || global_bases[0] != 0) {
@@ -1216,6 +1220,7 @@ impl CudaDecoderBackend {
                     DecodeGraphKey {
                         batch: n_toks,
                         single_slot_kv: n_toks == 1,
+                        first_slot,
                         n_splits_global,
                         capture_taps: self.dflash.is_some(),
                         run_argmax,
@@ -1622,8 +1627,11 @@ impl CudaDecoderBackend {
         kv_cap: u32,
         is_ring: u32,
         slot_kv_stride: u32,
+        kv_offset: usize,
     ) -> Result<()> {
         let stream = self.gpu.stream();
+        let keys_ptr = kv_k.device_ptr(stream).0 + kv_offset as u64;
+        let values_ptr = kv_v.device_ptr(stream).0 + kv_offset as u64;
         let qk_fn = self
             .kernels
             .qk_norm_rope_kv_bf16_batched
@@ -1642,8 +1650,8 @@ impl CudaDecoderBackend {
         a.arg(q_ptr)
             .arg(self.k_buf.device_ptr(stream).0)
             .arg(self.v_buf.device_ptr(stream).0)
-            .arg(kv_k.device_ptr(stream).0)
-            .arg(kv_v.device_ptr(stream).0)
+            .arg(keys_ptr)
+            .arg(values_ptr)
             .arg(pos_ptr)
             .arg(batch)
             .arg(g.n_q as u32)
@@ -1665,8 +1673,8 @@ impl CudaDecoderBackend {
         }
         let mut b = KernelArgs::default();
         b.arg(q_ptr)
-            .arg(kv_k.device_ptr(stream).0)
-            .arg(kv_v.device_ptr(stream).0)
+            .arg(keys_ptr)
+            .arg(values_ptr)
             .arg(self.gate_buf.device_ptr(stream).0)
             .arg(self.attn_out.device_ptr(stream).0)
             .arg(pos_ptr)
@@ -1802,11 +1810,8 @@ impl CudaDecoderBackend {
         let batch = key.batch as u32;
         match &self.kv_caches[layer] {
             LayerKvCache::SwaBf16 { k, v } => {
-                let stride = if key.single_slot_kv {
-                    0u32
-                } else {
-                    (self.swa_ring_cap * kv_w) as u32
-                };
+                let slot_len = self.swa_ring_cap * kv_w;
+                let stride = if key.single_slot_kv { 0 } else { slot_len };
                 self.launch_batched_bf16_attn(
                     k,
                     v,
@@ -1815,12 +1820,13 @@ impl CudaDecoderBackend {
                     g.window as u32,
                     self.swa_ring_cap as u32,
                     1,
-                    stride,
+                    stride as u32,
+                    key.first_slot * slot_len * 2,
                 )
             }
             LayerKvCache::GlobalBf16 { k, v } => {
                 // Only reached when `single_slot_kv && global_base == 0`; `is_ring = 0` ignores `kv_cap`.
-                self.launch_batched_bf16_attn(k, v, g, batch, 0, 1, 0, 0)
+                self.launch_batched_bf16_attn(k, v, g, batch, 0, 1, 0, 0, 0)
             }
             LayerKvCache::GlobalNvfp4 {
                 k_u8,
@@ -2945,12 +2951,13 @@ impl CudaDecoderBackend {
             }
             if !self.decode_graphs.contains_key(&key) {
                 let label = format!(
-                    "decoder_{}_s{}_{}_b{}_ss{}_sp{}_tap{}_am{}",
+                    "decoder_{}_s{}_{}_b{}_ss{}_f{}_sp{}_tap{}_am{}",
                     self.spec.arch_name,
                     self.stage.start_layer,
                     self.stage.end_layer,
                     key.batch,
                     usize::from(key.single_slot_kv),
+                    key.first_slot,
                     key.n_splits_global,
                     usize::from(key.capture_taps),
                     usize::from(key.run_argmax),
@@ -3818,16 +3825,17 @@ impl CudaDecoderBackend {
         kv_w: usize,
     ) -> Result<()> {
         let batch = slots.len();
-        let contiguous_prefix = slots.iter().enumerate().all(|(i, &s)| i == s);
+        let first_slot = first_of_slot_run(slots);
         let weightless = matches!(g.qk_norm, QkNormSpec::Weightless { .. });
 
         match &self.kv_caches[layer] {
             LayerKvCache::SwaBf16 { k, v }
                 if weightless
-                    && contiguous_prefix
+                    && let Some(first_slot) = first_slot
                     && self.kernels.qk_norm_rope_kv_bf16_batched.is_some()
                     && self.kernels.gqa_attn_bf16_batched.is_some() =>
             {
+                let slot_len = self.swa_ring_cap * kv_w;
                 self.launch_batched_bf16_attn(
                     k,
                     v,
@@ -3836,7 +3844,8 @@ impl CudaDecoderBackend {
                     g.window as u32,
                     self.swa_ring_cap as u32,
                     1,
-                    (self.swa_ring_cap * kv_w) as u32,
+                    slot_len as u32,
+                    first_slot * slot_len * 2,
                 )
             }
             LayerKvCache::GlobalNvfp4 {

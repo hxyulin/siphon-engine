@@ -335,10 +335,7 @@ pub(super) fn run_continuous_batch<B: BatchModel>(
 
         // Admit queued jobs into any free slots (`0..max_batch`).
         let mut active_count = live_count;
-        for (slot, entry) in active.iter_mut().enumerate() {
-            if entry.is_some() {
-                continue;
-            }
+        for _ in live_count..max_batch {
             let Some(mut job) = pending.pop_front() else {
                 break;
             };
@@ -349,6 +346,8 @@ pub(super) fn run_continuous_batch<B: BatchModel>(
                 let _ = job.events.send(Event::Failed(CANCELLED.to_owned()));
                 continue;
             }
+            let free: Vec<usize> = (0..max_batch).filter(|&s| active[s].is_none()).collect();
+            let slot = model.pick_slot(&free, job.key());
             let cap = model.capacity();
             let need_tokens = if active_count > 0 {
                 job.prompt
@@ -473,7 +472,7 @@ pub(super) fn run_continuous_batch<B: BatchModel>(
             }
             let effective_reserve =
                 think_reserve.map_or(0, |tr| effective_think_reserve(job.max_tokens, tr.reserve));
-            *entry = Some(ActiveSlotJob {
+            active[slot] = Some(ActiveSlotJob {
                 job,
                 sampling,
                 next_tok: first_tok,

@@ -672,6 +672,17 @@ pub(super) fn mamba_snapshot_layout<B>(kv_caches: &[LayerKvCache<B>]) -> Vec<(us
         .collect()
 }
 
+/// First slot of `slots` when they are consecutive. Batched kernels step from one row's ring to
+/// the next by a fixed stride, so only such a run can go in one launch.
+pub(super) fn first_of_slot_run(slots: &[usize]) -> Option<usize> {
+    let &first = slots.first()?;
+    slots
+        .iter()
+        .enumerate()
+        .all(|(i, &s)| s == first + i)
+        .then_some(first)
+}
+
 /// Copies `slot`'s SWA and Mamba-2 KV/recurrent state slices from `kv_caches` into `snap`.
 pub(super) fn copy_layer_kv_snapshot_to_host<B, E, F>(
     kv_caches: &[LayerKvCache<B>],
