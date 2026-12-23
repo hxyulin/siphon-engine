@@ -1103,6 +1103,10 @@ pub struct Dsv41LayerQuantSpec {
 impl Dsv41LayerQuantSpec {
     /// Returns `group_shift` OR-ed with the `T16` codebook bit-flag (`T16_GAUSS_S10_FLAG` /
     /// `T16_GAUSS_S12_FLAG`) when `fmt` is a `T16` format.
+    ///
+    /// Note: 4,096-state `S=12` Gaussian Viterbi (`T16Codebook::GaussS12`) is emitted for
+    /// `K=2, 3, 4`; higher bit-widths (`K >= 5`) are packed with `S=10` Gaussian
+    /// (`T16Codebook::GaussS10`) and therefore resolve to `T16_GAUSS_S10_FLAG` at decode time.
     #[must_use]
     pub const fn effective_group_shift(&self, fmt: MoeMatrixFormat) -> u32 {
         let base = self.group_shift & 0x1FFF_FFFF;
@@ -1111,7 +1115,15 @@ impl Dsv41LayerQuantSpec {
                 Some(cb) => cb,
                 None => T16Codebook::BatesS10,
             };
-            base | cb.group_shift_flag()
+            let eff_cb = match (cb, fmt) {
+                (
+                    T16Codebook::GaussS12,
+                    MoeMatrixFormat::T16K2 | MoeMatrixFormat::T16K3 | MoeMatrixFormat::T16K4,
+                ) => T16Codebook::GaussS12,
+                (T16Codebook::GaussS12, _) => T16Codebook::GaussS10,
+                (other, _) => other,
+            };
+            base | eff_cb.group_shift_flag()
         } else {
             base
         }
