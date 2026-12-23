@@ -38,7 +38,7 @@ use crate::metal::device::{MetalBuffer, MetalDevice};
 /// Default number of concurrent NVMe `pread` worker threads shared across all layers.
 pub const DEFAULT_METAL_LRU_IO_WORKERS: usize = 6;
 /// Maximum queued speculative prefetch jobs so prefetches never starve demand misses.
-const MAX_PENDING_PREFETCH_JOBS: usize = 24;
+const MAX_PENDING_PREFETCH_JOBS: usize = 36;
 /// macOS `<sys/fcntl.h>` `F_NOCACHE` constant (disables OS unified buffer cache for cold shards).
 const F_NOCACHE: c_int = 48;
 
@@ -908,7 +908,7 @@ impl MetalLayerExpertLru {
         }
     }
 
-    fn prefetch_recent(self: &Arc<Self>) {
+    pub(super) fn prefetch_recent(self: &Arc<Self>) {
         let recent = {
             let st = self.state.lock().unwrap();
             st.last_active.clone()

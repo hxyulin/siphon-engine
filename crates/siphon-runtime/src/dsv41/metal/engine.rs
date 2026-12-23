@@ -571,6 +571,16 @@ impl Dsv41MetalEngine {
         self.kernels.is_metal4
     }
 
+    /// Non-blocking lookahead warm-prefetch of recent active experts across front layers
+    /// `0..max_layers` (overlapped with DSpark drafting on Metal SLRU runs; no-op when resident).
+    pub(super) fn prefetch_front_expert_lrus(&self, max_layers: usize) {
+        for lw in self.layers.iter().take(max_layers) {
+            if let Some(ref lru) = lw.ffn.expert_lru {
+                lru.prefetch_recent();
+            }
+        }
+    }
+
     /// Aggregate Metal GPU Expert SLRU Cache telemetry across all cached layers (`None` when
     /// running 100% resident).
     #[must_use]

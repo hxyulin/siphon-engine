@@ -155,6 +155,19 @@ pub enum Dsv41PackRecipe {
     /// `~103.7 GiB` wired GPU RAM, `~3.8 GiB` under macOS default `107.52 GiB` limit).
     #[serde(rename = "t16-102g-mac-v3")]
     T16Knapsack102GMacV3,
+    /// Mac-128G S=12 v2 zero-paging flagship (`40/40` `K=3` + top-6 highest-sensitivity `W2`
+    /// layers `L6, L11, L16, L17, L18, L36` upgraded to `K=4`, 4,096-state `S=12` Gaussian iCDF
+    /// trellis, `UE4M4` 1-byte scales, `INT8` embed, `L2..38` NVFP4 dense, native NVFP4
+    /// `lm_head` + `DSpark` dense = `~105.7 GiB` wired GPU RAM, leaving `~1.8 GiB` under stock
+    /// macOS `107.52 GiB` cap for full 1M+ context with `index_k_i8`).
+    #[serde(rename = "t16-102g-mac-s12-v2")]
+    T16Knapsack102GMacS12V2,
+    /// RTX 5090 + 128 GiB DDR5 hybrid `S=12` Gaussian flagship (`t16-124g-knapsack` upgraded with
+    /// 4,096-state `S=12` Gaussian iCDF trellis, `UE4M4` 1-byte scales reclaiming `~1.98 GiB`,
+    /// and 7 additional `W2` layers `L4, L13, L15, L19, L20, L21, L23` upgraded `K3 -> K4`
+    /// = `~120.7 GiB` total including `T16-K3` `S=12` `DSpark`).
+    #[serde(rename = "t16-120g-s12")]
+    T16Knapsack120GS12,
     /// Single-96GB-GPU (`RTX PRO 6000 Blackwell`) pure-VRAM `T16` knapsack schedule (`81.8 GiB`
     /// routed + `6.82 GiB` FP8 dense + `3.11 GiB` `T16-K3` `DSpark` = `91.9 GiB` VRAM total,
     /// leaving `~4.1 GiB` free VRAM for NVFP4 KV cache and CUDA graphs with zero CPU misses).
@@ -460,6 +473,8 @@ impl Dsv41PackRecipe {
             "t16-102g-mac" | "t16-102g" => Ok(Self::T16Knapsack102GMac),
             "t16-102g-mac-v2" | "t16-102g-v2" => Ok(Self::T16Knapsack102GMacV2),
             "t16-102g-mac-v3" | "t16-102g-v3" => Ok(Self::T16Knapsack102GMacV3),
+            "t16-102g-mac-s12-v2" | "t16-102g-v4" => Ok(Self::T16Knapsack102GMacS12V2),
+            "t16-120g-s12" => Ok(Self::T16Knapsack120GS12),
             "t16-92g-pro" | "t16-92g" => Ok(Self::T16Knapsack92GPro),
             "t16-124g-knapsack" | "t16-124g" => Ok(Self::T16Knapsack124G),
             "t16-137g-knapsack" | "t16-137g" => Ok(Self::T16Knapsack137G),
@@ -511,6 +526,8 @@ impl Dsv41PackRecipe {
             Self::T16Knapsack102GMac => "t16-102g-mac",
             Self::T16Knapsack102GMacV2 => "t16-102g-mac-v2",
             Self::T16Knapsack102GMacV3 => "t16-102g-mac-v3",
+            Self::T16Knapsack102GMacS12V2 => "t16-102g-mac-s12-v2",
+            Self::T16Knapsack120GS12 => "t16-120g-s12",
             Self::T16Knapsack92GPro => "t16-92g-pro",
             Self::T16Knapsack124G => "t16-124g-knapsack",
             Self::T16Knapsack137G => "t16-137g-knapsack",
@@ -531,6 +548,7 @@ impl Dsv41PackRecipe {
                 | Self::Qtip120GibAsym
                 | Self::T16Knapsack102GMacV2
                 | Self::T16Knapsack102GMacV3
+                | Self::T16Knapsack102GMacS12V2
         )
     }
 
@@ -567,6 +585,8 @@ impl Dsv41PackRecipe {
             | Self::T16Knapsack102GMac
             | Self::T16Knapsack102GMacV2
             | Self::T16Knapsack102GMacV3
+            | Self::T16Knapsack102GMacS12V2
+            | Self::T16Knapsack120GS12
             | Self::T16Knapsack92GPro
             | Self::T16Knapsack124G
             | Self::T16Knapsack137G
@@ -702,6 +722,22 @@ impl Dsv41PackRecipe {
                 MoeMatrixFormat::T16K3,
                 MoeMatrixFormat::T16K3,
             ),
+            Self::T16Knapsack102GMacS12V2 => {
+                let w2 = if matches!(layer_id, 6 | 11 | 16 | 17 | 18 | 36) {
+                    MoeMatrixFormat::T16K4
+                } else {
+                    MoeMatrixFormat::T16K3
+                };
+                (MoeMatrixFormat::T16K3, MoeMatrixFormat::T16K3, w2)
+            }
+            Self::T16Knapsack120GS12 => {
+                let idx = if layer_id < 40 { layer_id } else { 39 };
+                let (w13, mut w2) = T16_KNAPSACK_124G_SCHEDULE[idx];
+                if matches!(layer_id, 4 | 13 | 15 | 19 | 20 | 21 | 23) {
+                    w2 = MoeMatrixFormat::T16K4;
+                }
+                (w13, w13, w2)
+            }
             Self::T16206Bpw => (
                 MoeMatrixFormat::T16K4,
                 MoeMatrixFormat::T16K4,
@@ -903,7 +939,14 @@ impl Dsv41PackOptions {
     /// Creates options for a full (non-split) pack with the given recipe.
     #[must_use]
     pub const fn full(recipe: Dsv41PackRecipe) -> Self {
-        let is_v3 = matches!(recipe, Dsv41PackRecipe::T16Knapsack102GMacV3);
+        let is_mac_v3_plus = matches!(
+            recipe,
+            Dsv41PackRecipe::T16Knapsack102GMacV3 | Dsv41PackRecipe::T16Knapsack102GMacS12V2
+        );
+        let is_s12_default = matches!(
+            recipe,
+            Dsv41PackRecipe::T16Knapsack102GMacS12V2 | Dsv41PackRecipe::T16Knapsack120GS12
+        );
         Self {
             recipe,
             stage: None,
@@ -914,16 +957,27 @@ impl Dsv41PackOptions {
             ldlq_tokens: None,
             mtp_t16_k: None,
             repack_mtp_only: false,
-            t16_codebook: T16Codebook::BatesS10,
-            t16_ue4m4_scales: is_v3,
-            int8_embed: is_v3,
+            t16_codebook: if is_s12_default {
+                T16Codebook::GaussS12
+            } else {
+                T16Codebook::BatesS10
+            },
+            t16_ue4m4_scales: is_mac_v3_plus || is_s12_default,
+            int8_embed: is_mac_v3_plus,
         }
     }
 
     /// Creates options for a pipeline stage `[start_layer, end_layer)`.
     #[must_use]
     pub const fn for_stage(recipe: Dsv41PackRecipe, start_layer: usize, end_layer: usize) -> Self {
-        let is_v3 = matches!(recipe, Dsv41PackRecipe::T16Knapsack102GMacV3);
+        let is_mac_v3_plus = matches!(
+            recipe,
+            Dsv41PackRecipe::T16Knapsack102GMacV3 | Dsv41PackRecipe::T16Knapsack102GMacS12V2
+        );
+        let is_s12_default = matches!(
+            recipe,
+            Dsv41PackRecipe::T16Knapsack102GMacS12V2 | Dsv41PackRecipe::T16Knapsack120GS12
+        );
         Self {
             recipe,
             stage: Some((start_layer, end_layer)),
@@ -934,9 +988,13 @@ impl Dsv41PackOptions {
             ldlq_tokens: None,
             mtp_t16_k: None,
             repack_mtp_only: false,
-            t16_codebook: T16Codebook::BatesS10,
-            t16_ue4m4_scales: is_v3,
-            int8_embed: is_v3,
+            t16_codebook: if is_s12_default {
+                T16Codebook::GaussS12
+            } else {
+                T16Codebook::BatesS10
+            },
+            t16_ue4m4_scales: is_mac_v3_plus || is_s12_default,
+            int8_embed: is_mac_v3_plus,
         }
     }
 

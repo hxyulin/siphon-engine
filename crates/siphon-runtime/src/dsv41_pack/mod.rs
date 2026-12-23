@@ -564,7 +564,9 @@ pub fn pack_dsv41_checkpoint(
     };
     let is_mac_v23 = matches!(
         opts.recipe,
-        Dsv41PackRecipe::T16Knapsack102GMacV2 | Dsv41PackRecipe::T16Knapsack102GMacV3
+        Dsv41PackRecipe::T16Knapsack102GMacV2
+            | Dsv41PackRecipe::T16Knapsack102GMacV3
+            | Dsv41PackRecipe::T16Knapsack102GMacS12V2
     );
 
     // 1. Embed (included on first stage AND last stage so Stage 1 DSpark/DFly-2 has local embed!)

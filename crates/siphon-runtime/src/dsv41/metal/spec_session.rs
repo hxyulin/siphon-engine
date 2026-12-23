@@ -415,6 +415,8 @@ impl Dsv41MetalSpecSession {
                         };
                         (buf, n, sp)
                     });
+                    // Overlap front-layer Metal SLRU NVMe warm-prefetch with DSpark GPU drafting!
+                    self.engine.prefetch_front_expert_lrus(4);
                     let dspark = self
                         .dspark
                         .as_mut()

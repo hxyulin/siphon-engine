@@ -18,6 +18,8 @@ use std::time::{Duration, Instant};
 
 use half::f16;
 
+#[cfg(target_arch = "x86_64")]
+use siphon_kernels::T16_GAUSS_LUT_256_I8;
 use siphon_kernels::{
     T16_GAUSS_INV_RMS_F32, T16_GAUSS_S10_FLAG, T16_GAUSS_S12_FLAG, T16_S12_STATE_BITS,
     t16_gauss_decode_i8,
@@ -339,6 +341,18 @@ pub fn quantize_t16_input_f32(x: &[f32]) -> T16QuantInput {
 // Scalar Reference & Dispatch
 // ===========================================================================
 
+#[cfg(target_arch = "x86_64")]
+#[inline]
+const fn t16_gauss_mode_from_group_shift(group_shift: u32) -> u8 {
+    if (group_shift & T16_GAUSS_S12_FLAG) != 0 {
+        2
+    } else if (group_shift & T16_GAUSS_S10_FLAG) != 0 {
+        1
+    } else {
+        0
+    }
+}
+
 /// Exact `T16` (`K in 2..=8`) dot product of one packed row against `qx`.
 #[must_use]
 pub fn dot_t16_row_i8(
@@ -348,14 +362,18 @@ pub fn dot_t16_row_i8(
     group_shift: u32,
     qx: &T16QuantInput,
 ) -> f32 {
-    if group_shift == 8 && (2..=8).contains(&k_bits) {
+    let base_gs = group_shift & 0x1FFF_FFFF;
+    if base_gs == 8 && (2..=8).contains(&k_bits) {
         #[cfg(target_arch = "x86_64")]
         if has_avx512_t16() {
+            let gauss_mode = t16_gauss_mode_from_group_shift(group_shift);
             // SAFETY: runtime feature detection verified AVX-512F/BW/VBMI/VNNI.
-            return unsafe { dot_t16_row_avx512_dispatch(row_codes, row_scales_le, k_bits, qx) };
+            return unsafe {
+                dot_t16_row_avx512_dispatch(row_codes, row_scales_le, k_bits, gauss_mode, qx)
+            };
         }
         #[cfg(target_arch = "aarch64")]
-        {
+        if group_shift == 8 {
             return dot_t16_row_neon_dispatch(row_codes, row_scales_le, k_bits, qx);
         }
     }
@@ -388,17 +406,26 @@ unsafe fn dot_t16_row_multi_i8(
         });
         return;
     }
-    if group_shift == 8 && (2..=8).contains(&k_bits) {
+    let base_gs = group_shift & 0x1FFF_FFFF;
+    if base_gs == 8 && (2..=8).contains(&k_bits) {
         #[cfg(target_arch = "x86_64")]
         if has_avx512_t16() {
+            let gauss_mode = t16_gauss_mode_from_group_shift(group_shift);
             // SAFETY: runtime feature check verified AVX-512F/BW/VBMI/VNNI; `qxs` pointers valid.
             unsafe {
-                dot_t16_row_multi_avx512_dispatch(row_codes, row_scales_le, k_bits, qxs, out);
+                dot_t16_row_multi_avx512_dispatch(
+                    row_codes,
+                    row_scales_le,
+                    k_bits,
+                    gauss_mode,
+                    qxs,
+                    out,
+                );
             }
             return;
         }
         #[cfg(target_arch = "aarch64")]
-        {
+        if group_shift == 8 {
             // SAFETY: `qxs` pointers valid; NEON is baseline on aarch64.
             unsafe {
                 dot_t16_row_multi_neon_dispatch(row_codes, row_scales_le, k_bits, qxs, out);
@@ -441,13 +468,15 @@ unsafe fn dot_t16_2rows_multi_i8(
     if qxs.is_empty() {
         return;
     }
-    if group_shift == 8 && (2..=8).contains(&k_bits) {
+    let base_gs = group_shift & 0x1FFF_FFFF;
+    if base_gs == 8 && (2..=8).contains(&k_bits) {
         #[cfg(target_arch = "x86_64")]
         if has_avx512_t16() {
+            let gauss_mode = t16_gauss_mode_from_group_shift(group_shift);
             // SAFETY: runtime feature check verified AVX-512F/BW/VBMI/VBMI2/VNNI/F16C; pointers valid.
             unsafe {
                 dot_t16_2rows_multi_avx512_dispatch(
-                    codes_2, scales_2, row_c, row_s, k_bits, qxs, out0, out1,
+                    codes_2, scales_2, row_c, row_s, k_bits, gauss_mode, qxs, out0, out1,
                 );
             }
             return;
@@ -485,16 +514,20 @@ fn dot_t16_4rows_i8(
     group_shift: u32,
     qx: &T16QuantInput,
 ) -> [f32; 4] {
-    if group_shift == 8 && (2..=8).contains(&k_bits) {
+    let base_gs = group_shift & 0x1FFF_FFFF;
+    if base_gs == 8 && (2..=8).contains(&k_bits) {
         #[cfg(target_arch = "x86_64")]
         if has_avx512_t16() {
+            let gauss_mode = t16_gauss_mode_from_group_shift(group_shift);
             // SAFETY: runtime feature detection verified AVX-512F/BW/VBMI/VNNI.
             return unsafe {
-                dot_t16_4rows_avx512_dispatch(codes_4, scales_4, row_c, row_s, k_bits, qx)
+                dot_t16_4rows_avx512_dispatch(
+                    codes_4, scales_4, row_c, row_s, k_bits, gauss_mode, qx,
+                )
             };
         }
         #[cfg(target_arch = "aarch64")]
-        {
+        if group_shift == 8 {
             return dot_t16_4rows_neon_dispatch(codes_4, scales_4, row_c, row_s, k_bits, qx);
         }
     }
@@ -741,6 +774,23 @@ const AVX512_PERM_ODD_BYTES: Align64Bytes = {
     Align64Bytes(a)
 };
 
+/// 256-entry Gaussian iCDF `u8` (`i8 + 128`) lookup table split across four 64-byte ZMM chunks
+/// for 3-instruction AVX-512 VBMI `vpermi2b + vpmovb2m + vpblendmb` `S=10`/`S=12` Gaussian decode.
+#[cfg(target_arch = "x86_64")]
+#[repr(C, align(64))]
+struct Align64GaussLut([[u8; 64]; 4]);
+
+#[cfg(target_arch = "x86_64")]
+const AVX512_GAUSS_LUT_U8: Align64GaussLut = {
+    let mut lut = [[0u8; 64]; 4];
+    let mut i = 0usize;
+    while i < 256 {
+        lut[i / 64][i % 64] = T16_GAUSS_LUT_256_I8[i].cast_unsigned() ^ 0x80;
+        i += 1;
+    }
+    Align64GaussLut(lut)
+};
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vnni")]
 #[inline]
@@ -813,6 +863,10 @@ unsafe fn load_chunk_avx512<const K: usize>(
 
 /// Decodes 64 `T16` weights (`u8`, offset by +128) from chunk vectors `(v0, v1)` for quarter
 /// `q in 0..4` (`g0 = 2*q`, `g1 = 2*q + 1`) using AVX-512 VBMI2 `VPSHRDVW`.
+///
+/// - `GAUSS == 0`: `S=10` Bates-2 (`0x03FF`, `vpavgb(b_lo, b_hi)`).
+/// - `GAUSS == 1`: `S=10` Gaussian (`0x03FF`, 3-instruction AVX-512 VBMI 256-entry LUT on `b_hi`).
+/// - `GAUSS == 2`: `S=12` Gaussian (`0x0FFF`, 3-instruction AVX-512 VBMI 256-entry LUT on `b_hi`).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vbmi2,avx512vnni,f16c")]
 #[inline]
@@ -820,7 +874,7 @@ unsafe fn load_chunk_avx512<const K: usize>(
     clippy::too_many_arguments,
     reason = "hot inline AVX-512 micro-kernel keeping all constants in ZMM registers"
 )]
-fn decode_64_avx512<const K: usize>(
+fn decode_64_avx512<const K: usize, const GAUSS: u8>(
     v0: std::arch::x86_64::__m512i,
     v1: std::arch::x86_64::__m512i,
     pl0: std::arch::x86_64::__m512i,
@@ -832,10 +886,15 @@ fn decode_64_avx512<const K: usize>(
     v_mul: std::arch::x86_64::__m512i,
     v_even: std::arch::x86_64::__m512i,
     v_odd: std::arch::x86_64::__m512i,
+    lut0: std::arch::x86_64::__m512i,
+    lut1: std::arch::x86_64::__m512i,
+    lut2: std::arch::x86_64::__m512i,
+    lut3: std::arch::x86_64::__m512i,
 ) -> std::arch::x86_64::__m512i {
     use std::arch::x86_64::{
-        _mm512_and_si512, _mm512_avg_epu8, _mm512_mullo_epi16, _mm512_permutex2var_epi8,
-        _mm512_permutex2var_epi16, _mm512_permutexvar_epi16, _mm512_shrdv_epi16,
+        _mm512_and_si512, _mm512_avg_epu8, _mm512_mask_blend_epi8, _mm512_movepi8_mask,
+        _mm512_mullo_epi16, _mm512_permutex2var_epi8, _mm512_permutex2var_epi16,
+        _mm512_permutexvar_epi16, _mm512_shrdv_epi16,
     };
 
     let (lo0, hi0, lo1, hi1) = if K <= 4 {
@@ -857,9 +916,16 @@ fn decode_64_avx512<const K: usize>(
     let s1 = _mm512_and_si512(_mm512_shrdv_epi16(lo1, hi1, v_shift), v_mask);
     let h0 = _mm512_mullo_epi16(s0, v_mul);
     let h1 = _mm512_mullo_epi16(s1, v_mul);
-    let b_lo = _mm512_permutex2var_epi8(h0, v_even, h1);
     let b_hi = _mm512_permutex2var_epi8(h0, v_odd, h1);
-    _mm512_avg_epu8(b_lo, b_hi)
+    if GAUSS == 0 {
+        let b_lo = _mm512_permutex2var_epi8(h0, v_even, h1);
+        _mm512_avg_epu8(b_lo, b_hi)
+    } else {
+        let lo128 = _mm512_permutex2var_epi8(lut0, b_hi, lut1);
+        let hi128 = _mm512_permutex2var_epi8(lut2, b_hi, lut3);
+        let hi_mask = _mm512_movepi8_mask(b_hi);
+        _mm512_mask_blend_epi8(hi_mask, lo128, hi128)
+    }
 }
 
 /// Decodes 64 `T16` weights (`u8`, offset by +128) and accumulates `dpbusd(acc, w_u8, x_i8)`.
@@ -870,7 +936,7 @@ fn decode_64_avx512<const K: usize>(
     clippy::too_many_arguments,
     reason = "hot inline AVX-512 micro-kernel keeping all constants in ZMM registers"
 )]
-fn decode_64_and_dpbusd_avx512<const K: usize>(
+fn decode_64_and_dpbusd_avx512<const K: usize, const GAUSS: u8>(
     acc: std::arch::x86_64::__m512i,
     v0: std::arch::x86_64::__m512i,
     v1: std::arch::x86_64::__m512i,
@@ -883,10 +949,14 @@ fn decode_64_and_dpbusd_avx512<const K: usize>(
     v_mul: std::arch::x86_64::__m512i,
     v_even: std::arch::x86_64::__m512i,
     v_odd: std::arch::x86_64::__m512i,
+    lut0: std::arch::x86_64::__m512i,
+    lut1: std::arch::x86_64::__m512i,
+    lut2: std::arch::x86_64::__m512i,
+    lut3: std::arch::x86_64::__m512i,
     x_vec: std::arch::x86_64::__m512i,
 ) -> std::arch::x86_64::__m512i {
-    let w_u8 = decode_64_avx512::<K>(
-        v0, v1, pl0, ph0, pl1, ph1, v_shift, v_mask, v_mul, v_even, v_odd,
+    let w_u8 = decode_64_avx512::<K, GAUSS>(
+        v0, v1, pl0, ph0, pl1, ph1, v_shift, v_mask, v_mul, v_even, v_odd, lut0, lut1, lut2, lut3,
     );
     std::arch::x86_64::_mm512_dpbusd_epi32(acc, w_u8, x_vec)
 }
@@ -902,7 +972,7 @@ impl<const K: usize> Avx512Const<K> {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vbmi2,avx512vnni,f16c")]
-unsafe fn dot_t16_row_avx512_k<const K: usize>(
+unsafe fn dot_t16_row_avx512_k<const K: usize, const GAUSS: u8>(
     row_codes: &[u8],
     row_scales_le: &[u8],
     qx: &T16QuantInput,
@@ -920,13 +990,22 @@ unsafe fn dot_t16_row_avx512_k<const K: usize>(
     assert!(row_scales_le.len() >= n_chunks * 2);
     assert!(qx.x_i8.len() >= n_chunks * 256);
 
-    // SAFETY: bounds verified above; `table` and `AVX512_PERM_*` are 64-byte aligned.
+    // SAFETY: bounds verified above; `table`, `AVX512_PERM_*`, and `AVX512_GAUSS_LUT_U8` are 64-byte aligned.
     unsafe {
         let v_shift = _mm512_load_si512(table.shift.as_ptr().cast());
-        let v_mask = _mm512_set1_epi16(0x03FF);
+        let v_mask = _mm512_set1_epi16(if GAUSS == 2 { 0x0FFF } else { 0x03FF });
         let v_mul = _mm512_set1_epi16(0x9597_u16.cast_signed());
         let v_even = _mm512_load_si512(AVX512_PERM_EVEN_BYTES.0.as_ptr().cast());
         let v_odd = _mm512_load_si512(AVX512_PERM_ODD_BYTES.0.as_ptr().cast());
+        let lut0 = _mm512_load_si512(AVX512_GAUSS_LUT_U8.0[0].as_ptr().cast());
+        let lut1 = _mm512_load_si512(AVX512_GAUSS_LUT_U8.0[1].as_ptr().cast());
+        let lut2 = _mm512_load_si512(AVX512_GAUSS_LUT_U8.0[2].as_ptr().cast());
+        let lut3 = _mm512_load_si512(AVX512_GAUSS_LUT_U8.0[3].as_ptr().cast());
+        let inv_rms = if GAUSS == 0 {
+            T16_INV_RMS_F32
+        } else {
+            T16_GAUSS_INV_RMS_F32
+        };
 
         let c_base = row_codes.as_ptr();
         let s_base = row_scales_le.as_ptr();
@@ -951,14 +1030,15 @@ unsafe fn dot_t16_row_avx512_k<const K: usize>(
                 let pl1 = _mm512_load_si512(table.perm_lo[2 * q + 1].as_ptr().cast());
                 let ph1 = _mm512_load_si512(table.perm_hi[2 * q + 1].as_ptr().cast());
                 let x_vec = _mm512_loadu_si512(x_ptr.add(q * 64).cast());
-                acc = decode_64_and_dpbusd_avx512::<K>(
-                    acc, v0, v1, pl0, ph0, pl1, ph1, v_shift, v_mask, v_mul, v_even, v_odd, x_vec,
+                acc = decode_64_and_dpbusd_avx512::<K, GAUSS>(
+                    acc, v0, v1, pl0, ph0, pl1, ph1, v_shift, v_mask, v_mul, v_even, v_odd, lut0,
+                    lut1, lut2, lut3, x_vec,
                 );
             }
 
             let dot = _mm512_reduce_add_epi32(acc) - 128 * qx.x_sums[ch];
             let w_sc = f16_le_to_f32_f16c(s_base.add(ch * 2));
-            acc_f32 += (dot as f32) * (w_sc * x_sc * T16_INV_RMS_F32);
+            acc_f32 += (dot as f32) * (w_sc * x_sc * inv_rms);
         }
         acc_f32
     }
@@ -966,7 +1046,7 @@ unsafe fn dot_t16_row_avx512_k<const K: usize>(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,avx512f,avx512bw,avx512vbmi,avx512vbmi2,avx512vnni,f16c")]
-unsafe fn dot_t16_4rows_avx512_k<const K: usize>(
+unsafe fn dot_t16_4rows_avx512_k<const K: usize, const GAUSS: u8>(
     codes_4: &[u8],
     scales_4: &[u8],
     row_c: usize,
@@ -988,13 +1068,22 @@ unsafe fn dot_t16_4rows_avx512_k<const K: usize>(
     assert!(scales_4.len() >= 4 * row_s);
     assert!(qx.x_i8.len() >= n_chunks * 256);
 
-    // SAFETY: bounds verified above; `table` and `AVX512_PERM_*` are 64-byte aligned.
+    // SAFETY: bounds verified above; `table`, `AVX512_PERM_*`, and `AVX512_GAUSS_LUT_U8` are 64-byte aligned.
     unsafe {
         let v_shift = _mm512_load_si512(table.shift.as_ptr().cast());
-        let v_mask = _mm512_set1_epi16(0x03FF);
+        let v_mask = _mm512_set1_epi16(if GAUSS == 2 { 0x0FFF } else { 0x03FF });
         let v_mul = _mm512_set1_epi16(0x9597_u16.cast_signed());
         let v_even = _mm512_load_si512(AVX512_PERM_EVEN_BYTES.0.as_ptr().cast());
         let v_odd = _mm512_load_si512(AVX512_PERM_ODD_BYTES.0.as_ptr().cast());
+        let lut0 = _mm512_load_si512(AVX512_GAUSS_LUT_U8.0[0].as_ptr().cast());
+        let lut1 = _mm512_load_si512(AVX512_GAUSS_LUT_U8.0[1].as_ptr().cast());
+        let lut2 = _mm512_load_si512(AVX512_GAUSS_LUT_U8.0[2].as_ptr().cast());
+        let lut3 = _mm512_load_si512(AVX512_GAUSS_LUT_U8.0[3].as_ptr().cast());
+        let inv_rms = if GAUSS == 0 {
+            T16_INV_RMS_F32
+        } else {
+            T16_GAUSS_INV_RMS_F32
+        };
 
         let r0 = codes_4.as_ptr();
         let r1 = r0.add(row_c);
@@ -1038,22 +1127,26 @@ unsafe fn dot_t16_4rows_avx512_k<const K: usize>(
                 let ph1 = _mm512_load_si512(table.perm_hi[2 * q + 1].as_ptr().cast());
                 let x_vec = _mm512_loadu_si512(x_ptr.add(q * 64).cast());
 
-                a0 = decode_64_and_dpbusd_avx512::<K>(
-                    a0, c0a, c0b, pl0, ph0, pl1, ph1, v_shift, v_mask, v_mul, v_even, v_odd, x_vec,
+                a0 = decode_64_and_dpbusd_avx512::<K, GAUSS>(
+                    a0, c0a, c0b, pl0, ph0, pl1, ph1, v_shift, v_mask, v_mul, v_even, v_odd, lut0,
+                    lut1, lut2, lut3, x_vec,
                 );
-                a1 = decode_64_and_dpbusd_avx512::<K>(
-                    a1, c1a, c1b, pl0, ph0, pl1, ph1, v_shift, v_mask, v_mul, v_even, v_odd, x_vec,
+                a1 = decode_64_and_dpbusd_avx512::<K, GAUSS>(
+                    a1, c1a, c1b, pl0, ph0, pl1, ph1, v_shift, v_mask, v_mul, v_even, v_odd, lut0,
+                    lut1, lut2, lut3, x_vec,
                 );
-                a2 = decode_64_and_dpbusd_avx512::<K>(
-                    a2, c2a, c2b, pl0, ph0, pl1, ph1, v_shift, v_mask, v_mul, v_even, v_odd, x_vec,
+                a2 = decode_64_and_dpbusd_avx512::<K, GAUSS>(
+                    a2, c2a, c2b, pl0, ph0, pl1, ph1, v_shift, v_mask, v_mul, v_even, v_odd, lut0,
+                    lut1, lut2, lut3, x_vec,
                 );
-                a3 = decode_64_and_dpbusd_avx512::<K>(
-                    a3, c3a, c3b, pl0, ph0, pl1, ph1, v_shift, v_mask, v_mul, v_even, v_odd, x_vec,
+                a3 = decode_64_and_dpbusd_avx512::<K, GAUSS>(
+                    a3, c3a, c3b, pl0, ph0, pl1, ph1, v_shift, v_mask, v_mul, v_even, v_odd, lut0,
+                    lut1, lut2, lut3, x_vec,
                 );
             }
 
             let bias = 128 * qx.x_sums[ch];
-            let x_sc_rms = x_sc * T16_INV_RMS_F32;
+            let x_sc_rms = x_sc * inv_rms;
             let sc_off = ch * 2;
             let sums = reduce4_i32_avx512(a0, a1, a2, a3);
             for (i, sum_i) in sums.into_iter().enumerate() {
@@ -1068,7 +1161,7 @@ unsafe fn dot_t16_4rows_avx512_k<const K: usize>(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vbmi2,avx512vnni,f16c")]
-unsafe fn dot_t16_row_avx512_dispatch(
+unsafe fn dot_t16_row_avx512_dispatch_g<const GAUSS: u8>(
     row_codes: &[u8],
     row_scales_le: &[u8],
     k_bits: u32,
@@ -1077,14 +1170,33 @@ unsafe fn dot_t16_row_avx512_dispatch(
     // SAFETY: caller verified AVX-512F/BW/VBMI/VBMI2/VNNI/F16C.
     unsafe {
         match k_bits {
-            2 => dot_t16_row_avx512_k::<2>(row_codes, row_scales_le, qx),
-            3 => dot_t16_row_avx512_k::<3>(row_codes, row_scales_le, qx),
-            4 => dot_t16_row_avx512_k::<4>(row_codes, row_scales_le, qx),
-            5 => dot_t16_row_avx512_k::<5>(row_codes, row_scales_le, qx),
-            6 => dot_t16_row_avx512_k::<6>(row_codes, row_scales_le, qx),
-            7 => dot_t16_row_avx512_k::<7>(row_codes, row_scales_le, qx),
-            8 => dot_t16_row_avx512_k::<8>(row_codes, row_scales_le, qx),
-            _ => dot_t16_row_i8_scalar(row_codes, row_scales_le, k_bits, 8, qx),
+            2 => dot_t16_row_avx512_k::<2, GAUSS>(row_codes, row_scales_le, qx),
+            3 => dot_t16_row_avx512_k::<3, GAUSS>(row_codes, row_scales_le, qx),
+            4 => dot_t16_row_avx512_k::<4, GAUSS>(row_codes, row_scales_le, qx),
+            5 => dot_t16_row_avx512_k::<5, GAUSS>(row_codes, row_scales_le, qx),
+            6 => dot_t16_row_avx512_k::<6, GAUSS>(row_codes, row_scales_le, qx),
+            7 => dot_t16_row_avx512_k::<7, GAUSS>(row_codes, row_scales_le, qx),
+            8 => dot_t16_row_avx512_k::<8, GAUSS>(row_codes, row_scales_le, qx),
+            _ => unreachable!("T16 K must be in 2..=8"),
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vbmi2,avx512vnni,f16c")]
+unsafe fn dot_t16_row_avx512_dispatch(
+    row_codes: &[u8],
+    row_scales_le: &[u8],
+    k_bits: u32,
+    gauss_mode: u8,
+    qx: &T16QuantInput,
+) -> f32 {
+    // SAFETY: caller verified AVX-512F/BW/VBMI/VBMI2/VNNI/F16C.
+    unsafe {
+        match gauss_mode {
+            1 => dot_t16_row_avx512_dispatch_g::<1>(row_codes, row_scales_le, k_bits, qx),
+            2 => dot_t16_row_avx512_dispatch_g::<2>(row_codes, row_scales_le, k_bits, qx),
+            _ => dot_t16_row_avx512_dispatch_g::<0>(row_codes, row_scales_le, k_bits, qx),
         }
     }
 }
@@ -1093,7 +1205,7 @@ unsafe fn dot_t16_row_avx512_dispatch(
 /// simultaneously via AVX-512 VNNI+VBMI2 (`M` `dpbusd`s per decoded `w_u8` vector).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vbmi2,avx512vnni,f16c")]
-unsafe fn dot_t16_row_multi_avx512_km<const K: usize, const M: usize>(
+unsafe fn dot_t16_row_multi_avx512_km<const K: usize, const M: usize, const GAUSS: u8>(
     row_codes: &[u8],
     row_scales_le: &[u8],
     qxs: &[*const T16QuantInput],
@@ -1112,13 +1224,22 @@ unsafe fn dot_t16_row_multi_avx512_km<const K: usize, const M: usize>(
     assert!(row_codes.len() >= n_chunks * ch_b);
     assert!(row_scales_le.len() >= n_chunks * 2);
 
-    // SAFETY: bounds verified above; `table` and `AVX512_PERM_*` are 64-byte aligned.
+    // SAFETY: bounds verified above; `table`, `AVX512_PERM_*`, and `AVX512_GAUSS_LUT_U8` are 64-byte aligned.
     unsafe {
         let v_shift = _mm512_load_si512(table.shift.as_ptr().cast());
-        let v_mask = _mm512_set1_epi16(0x03FF);
+        let v_mask = _mm512_set1_epi16(if GAUSS == 2 { 0x0FFF } else { 0x03FF });
         let v_mul = _mm512_set1_epi16(0x9597_u16.cast_signed());
         let v_even = _mm512_load_si512(AVX512_PERM_EVEN_BYTES.0.as_ptr().cast());
         let v_odd = _mm512_load_si512(AVX512_PERM_ODD_BYTES.0.as_ptr().cast());
+        let lut0 = _mm512_load_si512(AVX512_GAUSS_LUT_U8.0[0].as_ptr().cast());
+        let lut1 = _mm512_load_si512(AVX512_GAUSS_LUT_U8.0[1].as_ptr().cast());
+        let lut2 = _mm512_load_si512(AVX512_GAUSS_LUT_U8.0[2].as_ptr().cast());
+        let lut3 = _mm512_load_si512(AVX512_GAUSS_LUT_U8.0[3].as_ptr().cast());
+        let inv_rms = if GAUSS == 0 {
+            T16_INV_RMS_F32
+        } else {
+            T16_GAUSS_INV_RMS_F32
+        };
 
         let c_base = row_codes.as_ptr();
         let s_base = row_scales_le.as_ptr();
@@ -1142,8 +1263,9 @@ unsafe fn dot_t16_row_multi_avx512_km<const K: usize, const M: usize>(
                 let ph0 = _mm512_load_si512(table.perm_hi[2 * q].as_ptr().cast());
                 let pl1 = _mm512_load_si512(table.perm_lo[2 * q + 1].as_ptr().cast());
                 let ph1 = _mm512_load_si512(table.perm_hi[2 * q + 1].as_ptr().cast());
-                let w_u8 = decode_64_avx512::<K>(
-                    v0, v1, pl0, ph0, pl1, ph1, v_shift, v_mask, v_mul, v_even, v_odd,
+                let w_u8 = decode_64_avx512::<K, GAUSS>(
+                    v0, v1, pl0, ph0, pl1, ph1, v_shift, v_mask, v_mul, v_even, v_odd, lut0, lut1,
+                    lut2, lut3,
                 );
                 let q_off = x_off + q * 64;
                 for j in 0..M {
@@ -1152,7 +1274,7 @@ unsafe fn dot_t16_row_multi_avx512_km<const K: usize, const M: usize>(
                 }
             }
 
-            let w_sc_rms = f16_le_to_f32_f16c(s_base.add(ch * 2)) * T16_INV_RMS_F32;
+            let w_sc_rms = f16_le_to_f32_f16c(s_base.add(ch * 2)) * inv_rms;
             for j in 0..M {
                 let qx = &*qxs[j];
                 let dot = _mm512_reduce_add_epi32(accs[j]) - 128 * qx.x_sums[ch];
@@ -1171,7 +1293,7 @@ unsafe fn dot_t16_row_multi_avx512_km<const K: usize, const M: usize>(
     clippy::too_many_lines,
     reason = "single-row arbitrary-M AVX-512 single-decode-per-chunk GEMM micro-kernel"
 )]
-unsafe fn dot_t16_row_multi_avx512_large_k<const K: usize>(
+unsafe fn dot_t16_row_multi_avx512_large_k<const K: usize, const GAUSS: u8>(
     row_codes: &[u8],
     row_scales_le: &[u8],
     qxs: &[*const T16QuantInput],
@@ -1191,13 +1313,22 @@ unsafe fn dot_t16_row_multi_avx512_large_k<const K: usize>(
     assert!(row_scales_le.len() >= n_chunks * 2);
     out[..m].fill(0.0);
 
-    // SAFETY: bounds verified above; `table` and `AVX512_PERM_*` are 64-byte aligned.
+    // SAFETY: bounds verified above; `table`, `AVX512_PERM_*`, and `AVX512_GAUSS_LUT_U8` are 64-byte aligned.
     unsafe {
         let v_shift = _mm512_load_si512(table.shift.as_ptr().cast());
-        let v_mask = _mm512_set1_epi16(0x03FF);
+        let v_mask = _mm512_set1_epi16(if GAUSS == 2 { 0x0FFF } else { 0x03FF });
         let v_mul = _mm512_set1_epi16(0x9597_u16.cast_signed());
         let v_even = _mm512_load_si512(AVX512_PERM_EVEN_BYTES.0.as_ptr().cast());
         let v_odd = _mm512_load_si512(AVX512_PERM_ODD_BYTES.0.as_ptr().cast());
+        let lut0 = _mm512_load_si512(AVX512_GAUSS_LUT_U8.0[0].as_ptr().cast());
+        let lut1 = _mm512_load_si512(AVX512_GAUSS_LUT_U8.0[1].as_ptr().cast());
+        let lut2 = _mm512_load_si512(AVX512_GAUSS_LUT_U8.0[2].as_ptr().cast());
+        let lut3 = _mm512_load_si512(AVX512_GAUSS_LUT_U8.0[3].as_ptr().cast());
+        let inv_rms = if GAUSS == 0 {
+            T16_INV_RMS_F32
+        } else {
+            T16_GAUSS_INV_RMS_F32
+        };
 
         let c_base = row_codes.as_ptr();
         let s_base = row_scales_le.as_ptr();
@@ -1211,7 +1342,7 @@ unsafe fn dot_t16_row_multi_avx512_large_k<const K: usize>(
                 }
             }
             let (v0, v1) = load_chunk_avx512::<K>(c_base.add(ch * ch_b), ch + 1 == n_chunks);
-            let w0 = decode_64_avx512::<K>(
+            let w0 = decode_64_avx512::<K, GAUSS>(
                 v0,
                 v1,
                 _mm512_load_si512(table.perm_lo[0].as_ptr().cast()),
@@ -1223,8 +1354,12 @@ unsafe fn dot_t16_row_multi_avx512_large_k<const K: usize>(
                 v_mul,
                 v_even,
                 v_odd,
+                lut0,
+                lut1,
+                lut2,
+                lut3,
             );
-            let w1 = decode_64_avx512::<K>(
+            let w1 = decode_64_avx512::<K, GAUSS>(
                 v0,
                 v1,
                 _mm512_load_si512(table.perm_lo[2].as_ptr().cast()),
@@ -1236,8 +1371,12 @@ unsafe fn dot_t16_row_multi_avx512_large_k<const K: usize>(
                 v_mul,
                 v_even,
                 v_odd,
+                lut0,
+                lut1,
+                lut2,
+                lut3,
             );
-            let w2 = decode_64_avx512::<K>(
+            let w2 = decode_64_avx512::<K, GAUSS>(
                 v0,
                 v1,
                 _mm512_load_si512(table.perm_lo[4].as_ptr().cast()),
@@ -1249,8 +1388,12 @@ unsafe fn dot_t16_row_multi_avx512_large_k<const K: usize>(
                 v_mul,
                 v_even,
                 v_odd,
+                lut0,
+                lut1,
+                lut2,
+                lut3,
             );
-            let w3 = decode_64_avx512::<K>(
+            let w3 = decode_64_avx512::<K, GAUSS>(
                 v0,
                 v1,
                 _mm512_load_si512(table.perm_lo[6].as_ptr().cast()),
@@ -1262,8 +1405,12 @@ unsafe fn dot_t16_row_multi_avx512_large_k<const K: usize>(
                 v_mul,
                 v_even,
                 v_odd,
+                lut0,
+                lut1,
+                lut2,
+                lut3,
             );
-            let w_sc_rms = f16_le_to_f32_f16c(s_base.add(ch * 2)) * T16_INV_RMS_F32;
+            let w_sc_rms = f16_le_to_f32_f16c(s_base.add(ch * 2)) * inv_rms;
             let x_off = ch * 256;
 
             let mut j = 0usize;
@@ -1333,7 +1480,11 @@ unsafe fn dot_t16_row_multi_avx512_large_k<const K: usize>(
 /// DDR5 memory-level parallelism during DSpark verify batches.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,avx512f,avx512bw,avx512vbmi,avx512vbmi2,avx512vnni,f16c")]
-unsafe fn dot_t16_2rows_multi_avx512_km<const K: usize, const M: usize>(
+#[expect(
+    clippy::too_many_lines,
+    reason = "2-row M-token AVX-512 micro-kernel keeping all decode constants and Gaussian LUTs in ZMM registers"
+)]
+unsafe fn dot_t16_2rows_multi_avx512_km<const K: usize, const M: usize, const GAUSS: u8>(
     codes_2: &[u8],
     scales_2: &[u8],
     row_c: usize,
@@ -1357,13 +1508,22 @@ unsafe fn dot_t16_2rows_multi_avx512_km<const K: usize, const M: usize>(
     assert!(codes_2.len() >= 2 * row_c);
     assert!(scales_2.len() >= 2 * row_s);
 
-    // SAFETY: bounds verified above; `table` and `AVX512_PERM_*` are 64-byte aligned.
+    // SAFETY: bounds verified above; `table`, `AVX512_PERM_*`, and `AVX512_GAUSS_LUT_U8` are 64-byte aligned.
     unsafe {
         let v_shift = _mm512_load_si512(table.shift.as_ptr().cast());
-        let v_mask = _mm512_set1_epi16(0x03FF);
+        let v_mask = _mm512_set1_epi16(if GAUSS == 2 { 0x0FFF } else { 0x03FF });
         let v_mul = _mm512_set1_epi16(0x9597_u16.cast_signed());
         let v_even = _mm512_load_si512(AVX512_PERM_EVEN_BYTES.0.as_ptr().cast());
         let v_odd = _mm512_load_si512(AVX512_PERM_ODD_BYTES.0.as_ptr().cast());
+        let lut0 = _mm512_load_si512(AVX512_GAUSS_LUT_U8.0[0].as_ptr().cast());
+        let lut1 = _mm512_load_si512(AVX512_GAUSS_LUT_U8.0[1].as_ptr().cast());
+        let lut2 = _mm512_load_si512(AVX512_GAUSS_LUT_U8.0[2].as_ptr().cast());
+        let lut3 = _mm512_load_si512(AVX512_GAUSS_LUT_U8.0[3].as_ptr().cast());
+        let inv_rms = if GAUSS == 0 {
+            T16_INV_RMS_F32
+        } else {
+            T16_GAUSS_INV_RMS_F32
+        };
 
         let r0 = codes_2.as_ptr();
         let r1 = r0.add(row_c);
@@ -1396,11 +1556,13 @@ unsafe fn dot_t16_2rows_multi_avx512_km<const K: usize, const M: usize>(
                 let ph0 = _mm512_load_si512(table.perm_hi[2 * q].as_ptr().cast());
                 let pl1 = _mm512_load_si512(table.perm_lo[2 * q + 1].as_ptr().cast());
                 let ph1 = _mm512_load_si512(table.perm_hi[2 * q + 1].as_ptr().cast());
-                let w0 = decode_64_avx512::<K>(
-                    c0a, c0b, pl0, ph0, pl1, ph1, v_shift, v_mask, v_mul, v_even, v_odd,
+                let w0 = decode_64_avx512::<K, GAUSS>(
+                    c0a, c0b, pl0, ph0, pl1, ph1, v_shift, v_mask, v_mul, v_even, v_odd, lut0,
+                    lut1, lut2, lut3,
                 );
-                let w1 = decode_64_avx512::<K>(
-                    c1a, c1b, pl0, ph0, pl1, ph1, v_shift, v_mask, v_mul, v_even, v_odd,
+                let w1 = decode_64_avx512::<K, GAUSS>(
+                    c1a, c1b, pl0, ph0, pl1, ph1, v_shift, v_mask, v_mul, v_even, v_odd, lut0,
+                    lut1, lut2, lut3,
                 );
                 let q_off = x_off + q * 64;
                 for j in 0..M {
@@ -1411,8 +1573,8 @@ unsafe fn dot_t16_2rows_multi_avx512_km<const K: usize, const M: usize>(
             }
 
             let sc_off = ch * 2;
-            let w0_sc_rms = f16_le_to_f32_f16c(s0.add(sc_off)) * T16_INV_RMS_F32;
-            let w1_sc_rms = f16_le_to_f32_f16c(s1.add(sc_off)) * T16_INV_RMS_F32;
+            let w0_sc_rms = f16_le_to_f32_f16c(s0.add(sc_off)) * inv_rms;
+            let w1_sc_rms = f16_le_to_f32_f16c(s1.add(sc_off)) * inv_rms;
             let mut j = 0usize;
             while j + 2 <= M {
                 let sums = reduce4_i32_avx512(a0[j], a1[j], a0[j + 1], a1[j + 1]);
@@ -1451,7 +1613,7 @@ unsafe fn dot_t16_2rows_multi_avx512_km<const K: usize, const M: usize>(
     clippy::too_many_lines,
     reason = "2-row arbitrary-M AVX-512 single-decode-per-chunk GEMM micro-kernel"
 )]
-unsafe fn dot_t16_2rows_multi_avx512_large_k<const K: usize>(
+unsafe fn dot_t16_2rows_multi_avx512_large_k<const K: usize, const GAUSS: u8>(
     codes_2: &[u8],
     scales_2: &[u8],
     row_c: usize,
@@ -1477,13 +1639,22 @@ unsafe fn dot_t16_2rows_multi_avx512_large_k<const K: usize>(
     out0[..m].fill(0.0);
     out1[..m].fill(0.0);
 
-    // SAFETY: bounds verified above; `table` and `AVX512_PERM_*` are 64-byte aligned.
+    // SAFETY: bounds verified above; `table`, `AVX512_PERM_*`, and `AVX512_GAUSS_LUT_U8` are 64-byte aligned.
     unsafe {
         let v_shift = _mm512_load_si512(table.shift.as_ptr().cast());
-        let v_mask = _mm512_set1_epi16(0x03FF);
+        let v_mask = _mm512_set1_epi16(if GAUSS == 2 { 0x0FFF } else { 0x03FF });
         let v_mul = _mm512_set1_epi16(0x9597_u16.cast_signed());
         let v_even = _mm512_load_si512(AVX512_PERM_EVEN_BYTES.0.as_ptr().cast());
         let v_odd = _mm512_load_si512(AVX512_PERM_ODD_BYTES.0.as_ptr().cast());
+        let lut0 = _mm512_load_si512(AVX512_GAUSS_LUT_U8.0[0].as_ptr().cast());
+        let lut1 = _mm512_load_si512(AVX512_GAUSS_LUT_U8.0[1].as_ptr().cast());
+        let lut2 = _mm512_load_si512(AVX512_GAUSS_LUT_U8.0[2].as_ptr().cast());
+        let lut3 = _mm512_load_si512(AVX512_GAUSS_LUT_U8.0[3].as_ptr().cast());
+        let inv_rms = if GAUSS == 0 {
+            T16_INV_RMS_F32
+        } else {
+            T16_GAUSS_INV_RMS_F32
+        };
 
         let r0 = codes_2.as_ptr();
         let r1 = r0.add(row_c);
@@ -1512,17 +1683,19 @@ unsafe fn dot_t16_2rows_multi_avx512_large_k<const K: usize>(
                 let ph0 = _mm512_load_si512(table.perm_hi[2 * q].as_ptr().cast());
                 let pl1 = _mm512_load_si512(table.perm_lo[2 * q + 1].as_ptr().cast());
                 let ph1 = _mm512_load_si512(table.perm_hi[2 * q + 1].as_ptr().cast());
-                w0[q] = decode_64_avx512::<K>(
-                    c0a, c0b, pl0, ph0, pl1, ph1, v_shift, v_mask, v_mul, v_even, v_odd,
+                w0[q] = decode_64_avx512::<K, GAUSS>(
+                    c0a, c0b, pl0, ph0, pl1, ph1, v_shift, v_mask, v_mul, v_even, v_odd, lut0,
+                    lut1, lut2, lut3,
                 );
-                w1[q] = decode_64_avx512::<K>(
-                    c1a, c1b, pl0, ph0, pl1, ph1, v_shift, v_mask, v_mul, v_even, v_odd,
+                w1[q] = decode_64_avx512::<K, GAUSS>(
+                    c1a, c1b, pl0, ph0, pl1, ph1, v_shift, v_mask, v_mul, v_even, v_odd, lut0,
+                    lut1, lut2, lut3,
                 );
             }
 
             let sc_off = ch * 2;
-            let w0_sc_rms = f16_le_to_f32_f16c(s0.add(sc_off)) * T16_INV_RMS_F32;
-            let w1_sc_rms = f16_le_to_f32_f16c(s1.add(sc_off)) * T16_INV_RMS_F32;
+            let w0_sc_rms = f16_le_to_f32_f16c(s0.add(sc_off)) * inv_rms;
+            let w1_sc_rms = f16_le_to_f32_f16c(s1.add(sc_off)) * inv_rms;
             let x_off = ch * 256;
 
             let mut j = 0usize;
@@ -1580,7 +1753,7 @@ unsafe fn dot_t16_2rows_multi_avx512_large_k<const K: usize>(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vbmi2,avx512vnni,f16c")]
-unsafe fn dot_t16_row_multi_avx512_k<const K: usize>(
+unsafe fn dot_t16_row_multi_avx512_k<const K: usize, const GAUSS: u8>(
     row_codes: &[u8],
     row_scales_le: &[u8],
     qxs: &[*const T16QuantInput],
@@ -1590,20 +1763,20 @@ unsafe fn dot_t16_row_multi_avx512_k<const K: usize>(
     unsafe {
         match qxs.len() {
             0 => {}
-            1 => out[0] = dot_t16_row_avx512_k::<K>(row_codes, row_scales_le, &*qxs[0]),
-            2 => dot_t16_row_multi_avx512_km::<K, 2>(row_codes, row_scales_le, qxs, out),
-            3 => dot_t16_row_multi_avx512_km::<K, 3>(row_codes, row_scales_le, qxs, out),
-            4 => dot_t16_row_multi_avx512_km::<K, 4>(row_codes, row_scales_le, qxs, out),
-            5 => dot_t16_row_multi_avx512_km::<K, 5>(row_codes, row_scales_le, qxs, out),
-            6 => dot_t16_row_multi_avx512_km::<K, 6>(row_codes, row_scales_le, qxs, out),
-            _ => dot_t16_row_multi_avx512_large_k::<K>(row_codes, row_scales_le, qxs, out),
+            1 => out[0] = dot_t16_row_avx512_k::<K, GAUSS>(row_codes, row_scales_le, &*qxs[0]),
+            2 => dot_t16_row_multi_avx512_km::<K, 2, GAUSS>(row_codes, row_scales_le, qxs, out),
+            3 => dot_t16_row_multi_avx512_km::<K, 3, GAUSS>(row_codes, row_scales_le, qxs, out),
+            4 => dot_t16_row_multi_avx512_km::<K, 4, GAUSS>(row_codes, row_scales_le, qxs, out),
+            5 => dot_t16_row_multi_avx512_km::<K, 5, GAUSS>(row_codes, row_scales_le, qxs, out),
+            6 => dot_t16_row_multi_avx512_km::<K, 6, GAUSS>(row_codes, row_scales_le, qxs, out),
+            _ => dot_t16_row_multi_avx512_large_k::<K, GAUSS>(row_codes, row_scales_le, qxs, out),
         }
     }
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,avx512f,avx512bw,avx512vbmi,avx512vbmi2,avx512vnni,f16c")]
-unsafe fn dot_t16_2rows_multi_avx512_k<const K: usize>(
+unsafe fn dot_t16_2rows_multi_avx512_k<const K: usize, const GAUSS: u8>(
     codes_2: &[u8],
     scales_2: &[u8],
     row_c: usize,
@@ -1617,32 +1790,59 @@ unsafe fn dot_t16_2rows_multi_avx512_k<const K: usize>(
         match qxs.len() {
             0 => {}
             1 => {
-                out0[0] =
-                    dot_t16_row_avx512_k::<K>(&codes_2[..row_c], &scales_2[..row_s], &*qxs[0]);
-                out1[0] = dot_t16_row_avx512_k::<K>(
+                out0[0] = dot_t16_row_avx512_k::<K, GAUSS>(
+                    &codes_2[..row_c],
+                    &scales_2[..row_s],
+                    &*qxs[0],
+                );
+                out1[0] = dot_t16_row_avx512_k::<K, GAUSS>(
                     &codes_2[row_c..2 * row_c],
                     &scales_2[row_s..2 * row_s],
                     &*qxs[0],
                 );
             }
-            2 => dot_t16_2rows_multi_avx512_km::<K, 2>(
+            2 => dot_t16_2rows_multi_avx512_km::<K, 2, GAUSS>(
                 codes_2, scales_2, row_c, row_s, qxs, out0, out1,
             ),
-            3 => dot_t16_2rows_multi_avx512_km::<K, 3>(
+            3 => dot_t16_2rows_multi_avx512_km::<K, 3, GAUSS>(
                 codes_2, scales_2, row_c, row_s, qxs, out0, out1,
             ),
-            4 => dot_t16_2rows_multi_avx512_km::<K, 4>(
+            4 => dot_t16_2rows_multi_avx512_km::<K, 4, GAUSS>(
                 codes_2, scales_2, row_c, row_s, qxs, out0, out1,
             ),
-            5 => dot_t16_2rows_multi_avx512_km::<K, 5>(
+            5 => dot_t16_2rows_multi_avx512_km::<K, 5, GAUSS>(
                 codes_2, scales_2, row_c, row_s, qxs, out0, out1,
             ),
-            6 => dot_t16_2rows_multi_avx512_km::<K, 6>(
+            6 => dot_t16_2rows_multi_avx512_km::<K, 6, GAUSS>(
                 codes_2, scales_2, row_c, row_s, qxs, out0, out1,
             ),
-            _ => dot_t16_2rows_multi_avx512_large_k::<K>(
+            _ => dot_t16_2rows_multi_avx512_large_k::<K, GAUSS>(
                 codes_2, scales_2, row_c, row_s, qxs, out0, out1,
             ),
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vbmi2,avx512vnni,f16c")]
+unsafe fn dot_t16_row_multi_avx512_dispatch_g<const GAUSS: u8>(
+    row_codes: &[u8],
+    row_scales_le: &[u8],
+    k_bits: u32,
+    qxs: &[*const T16QuantInput],
+    out: &mut [f32],
+) {
+    // SAFETY: caller verified AVX-512F/BW/VBMI/VBMI2/VNNI/F16C and valid `qxs` pointers.
+    unsafe {
+        match k_bits {
+            2 => dot_t16_row_multi_avx512_k::<2, GAUSS>(row_codes, row_scales_le, qxs, out),
+            3 => dot_t16_row_multi_avx512_k::<3, GAUSS>(row_codes, row_scales_le, qxs, out),
+            4 => dot_t16_row_multi_avx512_k::<4, GAUSS>(row_codes, row_scales_le, qxs, out),
+            5 => dot_t16_row_multi_avx512_k::<5, GAUSS>(row_codes, row_scales_le, qxs, out),
+            6 => dot_t16_row_multi_avx512_k::<6, GAUSS>(row_codes, row_scales_le, qxs, out),
+            7 => dot_t16_row_multi_avx512_k::<7, GAUSS>(row_codes, row_scales_le, qxs, out),
+            8 => dot_t16_row_multi_avx512_k::<8, GAUSS>(row_codes, row_scales_le, qxs, out),
+            _ => unreachable!("T16 K must be in 2..=8"),
         }
     }
 }
@@ -1653,20 +1853,40 @@ unsafe fn dot_t16_row_multi_avx512_dispatch(
     row_codes: &[u8],
     row_scales_le: &[u8],
     k_bits: u32,
+    gauss_mode: u8,
     qxs: &[*const T16QuantInput],
     out: &mut [f32],
 ) {
     // SAFETY: caller verified AVX-512F/BW/VBMI/VBMI2/VNNI/F16C and valid `qxs` pointers.
     unsafe {
-        match k_bits {
-            2 => dot_t16_row_multi_avx512_k::<2>(row_codes, row_scales_le, qxs, out),
-            3 => dot_t16_row_multi_avx512_k::<3>(row_codes, row_scales_le, qxs, out),
-            4 => dot_t16_row_multi_avx512_k::<4>(row_codes, row_scales_le, qxs, out),
-            5 => dot_t16_row_multi_avx512_k::<5>(row_codes, row_scales_le, qxs, out),
-            6 => dot_t16_row_multi_avx512_k::<6>(row_codes, row_scales_le, qxs, out),
-            7 => dot_t16_row_multi_avx512_k::<7>(row_codes, row_scales_le, qxs, out),
-            8 => dot_t16_row_multi_avx512_k::<8>(row_codes, row_scales_le, qxs, out),
-            _ => unreachable!("T16 K must be in 2..=8"),
+        match gauss_mode {
+            1 => {
+                dot_t16_row_multi_avx512_dispatch_g::<1>(
+                    row_codes,
+                    row_scales_le,
+                    k_bits,
+                    qxs,
+                    out,
+                );
+            }
+            2 => {
+                dot_t16_row_multi_avx512_dispatch_g::<2>(
+                    row_codes,
+                    row_scales_le,
+                    k_bits,
+                    qxs,
+                    out,
+                );
+            }
+            _ => {
+                dot_t16_row_multi_avx512_dispatch_g::<0>(
+                    row_codes,
+                    row_scales_le,
+                    k_bits,
+                    qxs,
+                    out,
+                );
+            }
         }
     }
 }
@@ -1677,7 +1897,7 @@ unsafe fn dot_t16_row_multi_avx512_dispatch(
     clippy::too_many_arguments,
     reason = "2-row multi-token AVX-512 K-bit dispatcher"
 )]
-unsafe fn dot_t16_2rows_multi_avx512_dispatch(
+unsafe fn dot_t16_2rows_multi_avx512_dispatch_g<const GAUSS: u8>(
     codes_2: &[u8],
     scales_2: &[u8],
     row_c: usize,
@@ -1690,27 +1910,85 @@ unsafe fn dot_t16_2rows_multi_avx512_dispatch(
     // SAFETY: caller verified AVX-512F/BW/VBMI/VBMI2/VNNI/F16C and valid `qxs` pointers.
     unsafe {
         match k_bits {
-            2 => {
-                dot_t16_2rows_multi_avx512_k::<2>(codes_2, scales_2, row_c, row_s, qxs, out0, out1);
-            }
-            3 => {
-                dot_t16_2rows_multi_avx512_k::<3>(codes_2, scales_2, row_c, row_s, qxs, out0, out1);
-            }
-            4 => {
-                dot_t16_2rows_multi_avx512_k::<4>(codes_2, scales_2, row_c, row_s, qxs, out0, out1);
-            }
-            5 => {
-                dot_t16_2rows_multi_avx512_k::<5>(codes_2, scales_2, row_c, row_s, qxs, out0, out1);
-            }
-            6 => {
-                dot_t16_2rows_multi_avx512_k::<6>(codes_2, scales_2, row_c, row_s, qxs, out0, out1);
-            }
-            7 => {
-                dot_t16_2rows_multi_avx512_k::<7>(codes_2, scales_2, row_c, row_s, qxs, out0, out1);
-            }
-            8 => {
-                dot_t16_2rows_multi_avx512_k::<8>(codes_2, scales_2, row_c, row_s, qxs, out0, out1);
-            }
+            2 => dot_t16_2rows_multi_avx512_k::<2, GAUSS>(
+                codes_2, scales_2, row_c, row_s, qxs, out0, out1,
+            ),
+            3 => dot_t16_2rows_multi_avx512_k::<3, GAUSS>(
+                codes_2, scales_2, row_c, row_s, qxs, out0, out1,
+            ),
+            4 => dot_t16_2rows_multi_avx512_k::<4, GAUSS>(
+                codes_2, scales_2, row_c, row_s, qxs, out0, out1,
+            ),
+            5 => dot_t16_2rows_multi_avx512_k::<5, GAUSS>(
+                codes_2, scales_2, row_c, row_s, qxs, out0, out1,
+            ),
+            6 => dot_t16_2rows_multi_avx512_k::<6, GAUSS>(
+                codes_2, scales_2, row_c, row_s, qxs, out0, out1,
+            ),
+            7 => dot_t16_2rows_multi_avx512_k::<7, GAUSS>(
+                codes_2, scales_2, row_c, row_s, qxs, out0, out1,
+            ),
+            8 => dot_t16_2rows_multi_avx512_k::<8, GAUSS>(
+                codes_2, scales_2, row_c, row_s, qxs, out0, out1,
+            ),
+            _ => unreachable!("T16 K must be in 2..=8"),
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,avx512f,avx512bw,avx512vbmi,avx512vbmi2,avx512vnni,f16c")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "2-row multi-token AVX-512 K-bit + Gaussian dispatcher"
+)]
+unsafe fn dot_t16_2rows_multi_avx512_dispatch(
+    codes_2: &[u8],
+    scales_2: &[u8],
+    row_c: usize,
+    row_s: usize,
+    k_bits: u32,
+    gauss_mode: u8,
+    qxs: &[*const T16QuantInput],
+    out0: &mut [f32],
+    out1: &mut [f32],
+) {
+    // SAFETY: caller verified AVX-512F/BW/VBMI/VBMI2/VNNI/F16C and valid `qxs` pointers.
+    unsafe {
+        match gauss_mode {
+            1 => dot_t16_2rows_multi_avx512_dispatch_g::<1>(
+                codes_2, scales_2, row_c, row_s, k_bits, qxs, out0, out1,
+            ),
+            2 => dot_t16_2rows_multi_avx512_dispatch_g::<2>(
+                codes_2, scales_2, row_c, row_s, k_bits, qxs, out0, out1,
+            ),
+            _ => dot_t16_2rows_multi_avx512_dispatch_g::<0>(
+                codes_2, scales_2, row_c, row_s, k_bits, qxs, out0, out1,
+            ),
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,avx512f,avx512bw,avx512vbmi,avx512vbmi2,avx512vnni,f16c")]
+unsafe fn dot_t16_4rows_avx512_dispatch_g<const GAUSS: u8>(
+    codes_4: &[u8],
+    scales_4: &[u8],
+    row_c: usize,
+    row_s: usize,
+    k_bits: u32,
+    qx: &T16QuantInput,
+) -> [f32; 4] {
+    // SAFETY: caller verified AVX-512F/BW/VBMI/VNNI.
+    unsafe {
+        match k_bits {
+            2 => dot_t16_4rows_avx512_k::<2, GAUSS>(codes_4, scales_4, row_c, row_s, qx),
+            3 => dot_t16_4rows_avx512_k::<3, GAUSS>(codes_4, scales_4, row_c, row_s, qx),
+            4 => dot_t16_4rows_avx512_k::<4, GAUSS>(codes_4, scales_4, row_c, row_s, qx),
+            5 => dot_t16_4rows_avx512_k::<5, GAUSS>(codes_4, scales_4, row_c, row_s, qx),
+            6 => dot_t16_4rows_avx512_k::<6, GAUSS>(codes_4, scales_4, row_c, row_s, qx),
+            7 => dot_t16_4rows_avx512_k::<7, GAUSS>(codes_4, scales_4, row_c, row_s, qx),
+            8 => dot_t16_4rows_avx512_k::<8, GAUSS>(codes_4, scales_4, row_c, row_s, qx),
             _ => unreachable!("T16 K must be in 2..=8"),
         }
     }
@@ -1724,19 +2002,15 @@ unsafe fn dot_t16_4rows_avx512_dispatch(
     row_c: usize,
     row_s: usize,
     k_bits: u32,
+    gauss_mode: u8,
     qx: &T16QuantInput,
 ) -> [f32; 4] {
     // SAFETY: caller verified AVX-512F/BW/VBMI/VNNI.
     unsafe {
-        match k_bits {
-            2 => dot_t16_4rows_avx512_k::<2>(codes_4, scales_4, row_c, row_s, qx),
-            3 => dot_t16_4rows_avx512_k::<3>(codes_4, scales_4, row_c, row_s, qx),
-            4 => dot_t16_4rows_avx512_k::<4>(codes_4, scales_4, row_c, row_s, qx),
-            5 => dot_t16_4rows_avx512_k::<5>(codes_4, scales_4, row_c, row_s, qx),
-            6 => dot_t16_4rows_avx512_k::<6>(codes_4, scales_4, row_c, row_s, qx),
-            7 => dot_t16_4rows_avx512_k::<7>(codes_4, scales_4, row_c, row_s, qx),
-            8 => dot_t16_4rows_avx512_k::<8>(codes_4, scales_4, row_c, row_s, qx),
-            _ => unreachable!("T16 K must be in 2..=8"),
+        match gauss_mode {
+            1 => dot_t16_4rows_avx512_dispatch_g::<1>(codes_4, scales_4, row_c, row_s, k_bits, qx),
+            2 => dot_t16_4rows_avx512_dispatch_g::<2>(codes_4, scales_4, row_c, row_s, k_bits, qx),
+            _ => dot_t16_4rows_avx512_dispatch_g::<0>(codes_4, scales_4, row_c, row_s, k_bits, qx),
         }
     }
 }
@@ -4870,6 +5144,126 @@ mod tests {
                 ((bytes_per_exp as f64) * (unique_exps as f64)) / (verify_s * 1e9),
                 ((bytes_per_exp as f64) * (logical_exps as f64)) / (verify_s * 1e9),
             );
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies 1-row, 4-row, and multi-token 1r/2r parity across BatesS10/GaussS10/GaussS12 and K=2..=8"
+    )]
+    fn gauss_s10_and_s12_simd_matches_scalar_all_k_and_batches() {
+        struct LocalRng(u64);
+        impl LocalRng {
+            fn next_u64(&mut self) -> u64 {
+                self.0 = self
+                    .0
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1);
+                self.0 ^ (self.0 >> 32)
+            }
+            fn next_f32(&mut self) -> f32 {
+                ((self.next_u64() >> 40) as f32) / ((1u32 << 24) as f32) * 2.0 - 1.0
+            }
+        }
+        let mut rng = LocalRng(0x5120_9a05_cafe_1234);
+        let d = 512usize;
+        let n_chunks = d / 256;
+        let qxs: Vec<T16QuantInput> = (0..9)
+            .map(|_| {
+                let x: Vec<f32> = (0..d).map(|_| rng.next_f32() * 1.4).collect();
+                quantize_t16_input_f32(&x)
+            })
+            .collect();
+        let qx_ptrs: Vec<*const T16QuantInput> = qxs.iter().map(std::ptr::from_ref).collect();
+
+        for &gs in &[8u32, 8u32 | T16_GAUSS_S10_FLAG, 8u32 | T16_GAUSS_S12_FLAG] {
+            for k_bits in 2u32..=8u32 {
+                let row_c = n_chunks * t16_chunk_bytes(k_bits);
+                let row_s = n_chunks * 2;
+                let codes4: Vec<u8> = (0..4 * row_c)
+                    .map(|_| (rng.next_u64() & 0xFF) as u8)
+                    .collect();
+                let mut scales4 = Vec::with_capacity(4 * row_s);
+                for _ in 0..4 * n_chunks {
+                    let s = f16::from_f32(0.02 + rng.next_f32().abs() * 0.15);
+                    scales4.extend_from_slice(&s.to_le_bytes());
+                }
+
+                // 1-row and 4-row parity
+                let got4 = dot_t16_4rows_i8(&codes4, &scales4, row_c, row_s, k_bits, gs, &qxs[0]);
+                for r in 0..4 {
+                    let rc = &codes4[r * row_c..(r + 1) * row_c];
+                    let rs = &scales4[r * row_s..(r + 1) * row_s];
+                    let want = dot_t16_row_i8_scalar(rc, rs, k_bits, gs, &qxs[0]);
+                    let got1 = dot_t16_row_i8(rc, rs, k_bits, gs, &qxs[0]);
+                    assert!(
+                        (got1 - want).abs() <= 1e-4,
+                        "1-row mismatch gs={gs:#x} K={k_bits} r={r}: got={got1} want={want}"
+                    );
+                    assert!(
+                        (got4[r] - want).abs() <= 1e-4,
+                        "4-row mismatch gs={gs:#x} K={k_bits} r={r}: got={} want={want}",
+                        got4[r]
+                    );
+                }
+
+                // Multi-token 1-row and 2-row parity (`M = 2..=9`)
+                for m in [2usize, 3, 5, 6, 7, 9] {
+                    let mut out1 = vec![0.0_f32; m];
+                    let mut out2_0 = vec![0.0_f32; m];
+                    let mut out2_1 = vec![0.0_f32; m];
+                    // SAFETY: `qx_ptrs[..m]` are valid pointers to `qxs`.
+                    unsafe {
+                        dot_t16_row_multi_i8(
+                            &codes4[..row_c],
+                            &scales4[..row_s],
+                            k_bits,
+                            gs,
+                            &qx_ptrs[..m],
+                            &mut out1,
+                        );
+                        dot_t16_2rows_multi_i8(
+                            &codes4[..2 * row_c],
+                            &scales4[..2 * row_s],
+                            row_c,
+                            row_s,
+                            k_bits,
+                            gs,
+                            &qx_ptrs[..m],
+                            &mut out2_0,
+                            &mut out2_1,
+                        );
+                    }
+                    for j in 0..m {
+                        let w0 = dot_t16_row_i8_scalar(
+                            &codes4[..row_c],
+                            &scales4[..row_s],
+                            k_bits,
+                            gs,
+                            &qxs[j],
+                        );
+                        let w1 = dot_t16_row_i8_scalar(
+                            &codes4[row_c..2 * row_c],
+                            &scales4[row_s..2 * row_s],
+                            k_bits,
+                            gs,
+                            &qxs[j],
+                        );
+                        assert!(
+                            (out1[j] - w0).abs() <= 1e-4,
+                            "multi-1r mismatch gs={gs:#x} K={k_bits} m={m} j={j}: got={} want={w0}",
+                            out1[j]
+                        );
+                        assert!(
+                            (out2_0[j] - w0).abs() <= 1e-4 && (out2_1[j] - w1).abs() <= 1e-4,
+                            "multi-2r mismatch gs={gs:#x} K={k_bits} m={m} j={j}: got=({},{}) want=({w0},{w1})",
+                            out2_0[j],
+                            out2_1[j]
+                        );
+                    }
+                }
+            }
         }
     }
 }

@@ -2778,7 +2778,7 @@ impl Dsv41MetalKernels {
                     && csr.x_sorted_bf16.len() >= slot_bytes_needed
                     && csr.w2_slot_out.len() >= slot_bytes_needed;
                 let use_t16_verify_w2 = !use_t16_prefill_sorted
-                    && seq_len >= 5
+                    && seq_len >= 2
                     && self.fwht256_bf16.is_some()
                     && matches!(*k_bits, 2 | 3)
                     && d.is_multiple_of(256)

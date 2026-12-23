@@ -2025,6 +2025,13 @@ impl Dsv41MetalEngine {
                 .layers
                 .get(li + 1)
                 .and_then(|nl| nl.ffn.expert_lru.as_ref());
+            if let Some(lru2) = self
+                .layers
+                .get(li + 2)
+                .and_then(|nl| nl.ffn.expert_lru.as_ref())
+            {
+                lru2.prefetch_recent();
+            }
             let shared_in_sh_out = if can_fuse_mhc_hc4 {
                 kernels.macro_fused.mhc_post_and_pre_rmsnorm_hc4_bf16(
                     &mut cmd,
