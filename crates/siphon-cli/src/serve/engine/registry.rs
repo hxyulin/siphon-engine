@@ -11,7 +11,10 @@ use std::path::Path;
 use anyhow::Result;
 use siphon::DecoderArchSpec;
 
-use super::{Engine, Options, batch::start_continuous_batch_with_hook};
+use super::{
+    Engine, Options,
+    batch::{LoopOptions, start_continuous_batch_with_hook},
+};
 use crate::serve::log::log;
 
 /// Resolved serving/benchmark execution route for a checkpoint directory or `config.json`.
@@ -134,15 +137,18 @@ where
         + 'static,
 {
     let queue_len = options.queue.max(1);
-    let greedy = options.greedy;
+    let loop_options = LoopOptions {
+        greedy: options.greedy,
+        think_reserve: None,
+        decode_floor: options.decode_floor,
+    };
     let opts = options.clone();
 
     start_continuous_batch_with_hook(
         thread_name,
         queue_len,
-        greedy,
+        loop_options,
         stop,
-        None,
         move || {
             let (model, extra) = load(&opts)?;
             let gib = model.total_weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0);

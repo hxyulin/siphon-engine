@@ -49,7 +49,7 @@ The table shows CUDA defaults and behavior. See [MLX startup](#mlx) for supporte
 | `--offload-experts N` | `0`, off | Offloads `N` layer-equivalents of MoE experts to device-mapped host RAM (~0.50 GiB VRAM saved per layer), splitting hot/cold experts per non-looped layer with automatic startup calibration (enables 16 GB and 12 GB GPUs). |
 | `--streams N` | `1` | Requests that run at once at most, 1 to 32, as many as the pool holds. |
 | `--queue N` | `8` | Requests that wait beyond the running ones. |
-| `--decode-floor R` | `20` | Tokens per second each decoding request gets at least while another prefills. 0 runs one batched step per prefill chunk. |
+| `--decode-floor R` | `20` | Tokens per second each decoding request gets at least while another prefills. 0 runs one batched step per prefill chunk with Inkling and pauses the replies of other models. See [Decode floor](batching.md#decode-floor). |
 | `--piggyback-budget N` | off | Prefill tokens piggybacked onto each batched decode/verify step (0 disables). |
 | `--widths` | `1,2,...,8` | Verify widths speculation picks from. |
 | `--drafter DIR` | bundled DSpark | Runs Inco AI's DFlash 2 drafter or a 2DSD DFlash export instead. |

@@ -186,6 +186,36 @@ pub trait BatchModel {
         })
     }
 
+    /// Starts the prefill that [`Self::prefill_slot_cached`] runs, so that the caller can run decode
+    /// steps for other slots before it is done. `None` means that [`Self::resume_prefill`] has to
+    /// finish it. [`Self::release_slot`] drops an unfinished one.
+    ///
+    /// The default implementation runs the whole prefill.
+    fn start_prefill(
+        &mut self,
+        slot: usize,
+        prompt: &[u32],
+        key: &[u32],
+        media: &[BatchMedia<'_>],
+        save_points: &[usize],
+        sampling: Self::Sampling,
+    ) -> anyhow::Result<Option<BatchPrefillResult>> {
+        self.prefill_slot_cached(slot, prompt, key, media, save_points, sampling)
+            .map(Some)
+    }
+
+    /// Runs the next chunk of the prefill that [`Self::start_prefill`] left unfinished in `slot`, and
+    /// returns its result after the last one.
+    fn resume_prefill(&mut self, slot: usize) -> anyhow::Result<Option<BatchPrefillResult>> {
+        anyhow::bail!("slot {slot} has no unfinished prefill")
+    }
+
+    /// Waits until the device has finished everything submitted so far. Backends whose prefill
+    /// chunks return earlier must implement it, or their chunks pile up in front of decode steps.
+    fn wait_idle(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+
     /// Current sequence length (in tokens) stored in `slot`.
     fn slot_position(&self, slot: usize) -> usize;
 

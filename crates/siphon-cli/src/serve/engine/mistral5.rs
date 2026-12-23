@@ -53,7 +53,10 @@ mod cuda_impl {
     use siphon_runtime::mistral5::{DEFAULT_PREFILL_CHUNK, Mistral5CudaModel};
 
     use super::*;
-    use crate::serve::engine::{Engine, batch::start_continuous_batch_with_hook};
+    use crate::serve::engine::{
+        Engine,
+        batch::{LoopOptions, start_continuous_batch_with_hook},
+    };
 
     /// Loads a Mistral 5 checkpoint on NVIDIA CUDA and spawns the serving worker thread.
     pub(in crate::serve::engine) fn start(options: &Options, stop: Vec<u32>) -> Result<Engine> {
@@ -68,9 +71,11 @@ mod cuda_impl {
         start_continuous_batch_with_hook(
             "siphon-mistral5-cuda",
             queue_len,
-            greedy,
+            LoopOptions {
+                greedy,
+                ..LoopOptions::default()
+            },
             stop,
-            None,
             move || load(&options),
             |_, _| {},
         )

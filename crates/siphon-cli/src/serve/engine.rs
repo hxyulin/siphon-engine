@@ -465,7 +465,8 @@ pub struct Options {
     /// Whether every request decodes greedily, whatever it asks.
     pub greedy: bool,
     /// Tokens per second that each decoding request gets at least while another prefills,
-    /// with `streams` above 1, or 0 for one batched step per prefill chunk.
+    /// with `streams` above 1. With 0, Inkling runs one batched step per prefill chunk and other
+    /// models pause the replies until the prompt is done.
     pub decode_floor: f64,
     /// Max prefill tokens piggybacked onto one active decode/verify forward pass, or `None`
     /// when piggybacking is disabled.
@@ -1055,9 +1056,11 @@ fn start_single(
                 batch::start_continuous_batch_with_hook(
                     "siphon-mistral5-metal",
                     queue_len,
-                    greedy,
+                    batch::LoopOptions {
+                        greedy,
+                        ..batch::LoopOptions::default()
+                    },
                     stop,
-                    None,
                     move || mistral5::load_metal(&opts),
                     |_, _| {},
                 )

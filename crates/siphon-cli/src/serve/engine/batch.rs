@@ -16,7 +16,7 @@ use std::{
 };
 
 use anyhow::Context as _;
-use siphon::BatchModel;
+use siphon::{BatchModel, BatchPrefillResult};
 
 use super::{
     CANCELLED, Control, Engine, Event, Finish, Job,
@@ -34,6 +34,101 @@ pub(super) struct ThinkReserve {
     pub think_start: u32,
     pub think_end: u32,
     pub reserve: usize,
+}
+
+/// How [`run_continuous_batch`] treats every request.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct LoopOptions {
+    /// Decode greedily, whatever the request asks.
+    pub greedy: bool,
+    pub think_reserve: Option<ThinkReserve>,
+    /// Tokens per second that each running reply gets at least while a prompt prefills, or 0 to
+    /// pause the replies until the prompt is done.
+    pub decode_floor: f64,
+}
+
+/// Decides when a running reply gets its next step while a prompt prefills chunk by chunk.
+struct Pace {
+    floor: f64,
+    since: Instant,
+    /// Tokens each running reply got since `since`.
+    tokens: f64,
+    /// How long the last chunk took, and all decode steps after it.
+    chunk: Duration,
+    stepped: Duration,
+}
+
+impl Pace {
+    fn new(floor: f64) -> Self {
+        Self {
+            floor,
+            since: Instant::now(),
+            tokens: 0.0,
+            chunk: Duration::ZERO,
+            stepped: Duration::ZERO,
+        }
+    }
+
+    /// Whether the replies are behind the floor. Decode steps take about half as long as the chunk
+    /// before them at most, so the prompt takes at most about 1.5 times as long, even where steps
+    /// are too slow for the floor.
+    fn decode_next(&self) -> bool {
+        self.tokens < self.floor * self.since.elapsed().as_secs_f64()
+            && self.stepped < self.chunk / 2
+    }
+
+    const fn chunk(&mut self, took: Duration) {
+        self.chunk = took;
+        self.stepped = Duration::ZERO;
+    }
+
+    /// Records a decode step that gave `rows` replies `tokens` tokens together.
+    fn step(&mut self, rows: usize, tokens: usize, took: Duration) {
+        #[expect(clippy::cast_precision_loss, reason = "a few tokens per step")]
+        let each = tokens as f64 / rows.max(1) as f64;
+        self.tokens += each;
+        self.stepped += took;
+    }
+}
+
+/// A started job whose prompt is not fully in the KV cache yet.
+struct PrefillingJob<S> {
+    slot: usize,
+    job: Job,
+    sampling: S,
+    stream: ActiveStream,
+    start: Instant,
+}
+
+/// Shares prefill time between prompts. The shortest rest goes first, so a short prompt does not wait
+/// for a long one. The oldest prompt still gets half of the time, so short ones cannot hold it up.
+#[derive(Default)]
+struct PrefillOrder {
+    /// How long the oldest prompt's last chunk took.
+    oldest_chunk: Duration,
+    /// Time the younger prompts got since then.
+    younger: Duration,
+}
+
+impl PrefillOrder {
+    /// Index of the next prompt, given how many tokens each still needs, oldest first.
+    fn next(&self, rest: impl Iterator<Item = usize>) -> usize {
+        if self.younger > self.oldest_chunk {
+            return 0;
+        }
+        rest.enumerate()
+            .min_by_key(|&(_, tokens)| tokens)
+            .map_or(0, |(i, _)| i)
+    }
+
+    fn ran(&mut self, index: usize, took: Duration) {
+        if index == 0 {
+            self.oldest_chunk = took;
+            self.younger = Duration::ZERO;
+        } else {
+            self.younger += took;
+        }
+    }
 }
 
 fn prompt_in_thinking(prompt: &[u32], tr: ThinkReserve) -> bool {
@@ -69,7 +164,11 @@ where
     B: BatchModel,
     F: FnOnce() -> anyhow::Result<(B, usize, usize)> + Send + 'static,
 {
-    start_continuous_batch_with_hook(thread_name, queue_len, false, stop, None, load, |_, _| {})
+    let options = LoopOptions {
+        decode_floor: 20.0,
+        ..LoopOptions::default()
+    };
+    start_continuous_batch_with_hook(thread_name, queue_len, options, stop, load, |_, _| {})
 }
 
 /// Like [`start_continuous_batch`], invoking `on_loaded` once the model finishes loading so the
@@ -78,9 +177,8 @@ where
 pub(super) fn start_continuous_batch_with_hook<B, F, H>(
     thread_name: &str,
     queue_len: usize,
-    greedy: bool,
+    options: LoopOptions,
     stop: Vec<u32>,
-    think_reserve: Option<ThinkReserve>,
     load: F,
     on_loaded: H,
 ) -> anyhow::Result<Engine>
@@ -101,7 +199,7 @@ where
                 let chan_cap = queue_len.saturating_add(streams.max(1)).max(1);
                 let (jobs, queue) = sync_channel(chan_cap);
                 let _ = ready.send(Ok((capacity, streams, jobs)));
-                run_continuous_batch(model, &queue, &stop, greedy, think_reserve, &engine_control);
+                run_continuous_batch(model, &queue, &stop, options, &engine_control);
             }
             Err(e) => {
                 let _ = ready.send(Err(e));
@@ -189,6 +287,104 @@ fn retire_slot<B: BatchModel>(
         model.release_slot(slot);
         let _ = fin.job.events.send(event);
     }
+}
+
+/// Sends the first token of a job whose prefill is done. Returns `None` if the job ends with it.
+fn activate<B: BatchModel>(
+    prefilled: PrefillingJob<B::Sampling>,
+    prefill_res: &BatchPrefillResult,
+    model: &mut B,
+    stop: &[u32],
+    think_reserve: Option<ThinkReserve>,
+    control: &Control,
+) -> Option<ActiveSlotJob<B::Sampling>> {
+    let PrefillingJob {
+        slot,
+        job,
+        sampling,
+        mut stream,
+        start,
+    } = prefilled;
+    let batch_spec = model.max_batch_spec_draft() > 0;
+    let first_tok = prefill_res.first_token;
+    let prefill_s = start.elapsed().as_secs_f64();
+    if prefill_res.cached_tokens > 0 {
+        let _ = job.events.send(Event::Cached(prefill_res.cached_tokens));
+    }
+    if !job.images.is_empty() {
+        let _ = job.events.send(Event::Images(ImageStats {
+            encoded: job.images.len().saturating_sub(prefill_res.vision_cached),
+            ms: prefill_res.vision_seconds * 1000.0,
+            cached: prefill_res.vision_cached,
+        }));
+    }
+    control
+        .metrics
+        .prefill(job.prompt.len().saturating_sub(prefill_res.cached_tokens));
+    stream.set(Some(StreamPhase::Decode));
+    if job.events.is_closed() {
+        model.release_slot(slot);
+        let _ = job.events.send(Event::Done(Finish::Stop));
+        return None;
+    }
+    if job.cancelled() {
+        model.release_slot(slot);
+        let _ = job.events.send(Event::Failed(CANCELLED.to_owned()));
+        return None;
+    }
+    if !job.ignore_eos && stop.contains(&first_tok) {
+        if let Some(log) = job.log.upgrade() {
+            log.engine(
+                None,
+                format!("prefill={} ({prefill_s:.3}s) decode=0", job.prompt.len()),
+            );
+        }
+        model.release_slot(slot);
+        let _ = job.events.send(Event::Done(Finish::Stop));
+        return None;
+    }
+    if job.events.send(Event::from_tokens(&[first_tok])).is_err() {
+        model.release_slot(slot);
+        let _ = job.events.send(Event::Done(Finish::Stop));
+        return None;
+    }
+    if 1 >= job.max_tokens || model.slot_position(slot) >= model.capacity() {
+        if let Some(log) = job.log.upgrade() {
+            log.engine(
+                None,
+                format!("prefill={} ({prefill_s:.3}s) decode=1", job.prompt.len()),
+            );
+        }
+        model.release_slot(slot);
+        let _ = job.events.send(Event::Done(Finish::Length));
+        return None;
+    }
+    let mut in_thinking = think_reserve.is_some_and(|tr| prompt_in_thinking(&job.prompt, tr));
+    if let Some(tr) = think_reserve {
+        if first_tok == tr.think_start {
+            in_thinking = true;
+        } else if first_tok == tr.think_end {
+            in_thinking = false;
+        }
+    }
+    let effective_reserve =
+        think_reserve.map_or(0, |tr| effective_think_reserve(job.max_tokens, tr.reserve));
+    Some(ActiveSlotJob {
+        job,
+        sampling,
+        next_tok: first_tok,
+        produced: 1,
+        spec_synced: batch_spec || (model.has_spec() && (slot == 0 || model.solo_spec_any_slot())),
+        batch_spec_synced: batch_spec,
+        _stream: stream,
+        cached_tokens: prefill_res.cached_tokens,
+        prefill_s,
+        decode_start: Instant::now(),
+        spec_rounds: 0,
+        spec_accepted: 0,
+        in_thinking,
+        effective_reserve,
+    })
 }
 
 /// Processes a batch of newly generated tokens (`1` for plain decode, `1..=K+1` for
@@ -303,10 +499,14 @@ pub(super) fn run_continuous_batch<B: BatchModel>(
     mut model: B,
     queue: &Receiver<Vec<Job>>,
     stop: &[u32],
-    greedy: bool,
-    think_reserve: Option<ThinkReserve>,
+    options: LoopOptions,
     control: &Control,
 ) {
+    let LoopOptions {
+        greedy,
+        think_reserve,
+        decode_floor,
+    } = options;
     let max_batch = model.max_batch().max(1);
     let has_spec = model.has_spec();
     let spec_any_slot = has_spec && model.solo_spec_any_slot();
@@ -315,12 +515,15 @@ pub(super) fn run_continuous_batch<B: BatchModel>(
     let mut pending: VecDeque<Job> = VecDeque::new();
     let mut active: Vec<Option<ActiveSlotJob<B::Sampling>>> =
         (0..max_batch).map(|_| None).collect();
+    let mut prefilling: Vec<PrefillingJob<B::Sampling>> = Vec::new();
+    let mut order = PrefillOrder::default();
+    let mut pace = Pace::new(decode_floor);
 
     loop {
         while let Ok(batch) = queue.try_recv() {
             pending.extend(batch);
         }
-        let live_count = active.iter().filter(|s| s.is_some()).count();
+        let live_count = active.iter().flatten().count() + prefilling.len();
         if live_count == 0 && pending.is_empty() {
             if let Some(tx) = take_stopped(control) {
                 let _ = tx.send(format!("{} engine stopped", model.name()));
@@ -346,7 +549,9 @@ pub(super) fn run_continuous_batch<B: BatchModel>(
                 let _ = job.events.send(Event::Failed(CANCELLED.to_owned()));
                 continue;
             }
-            let free: Vec<usize> = (0..max_batch).filter(|&s| active[s].is_none()).collect();
+            let free: Vec<usize> = (0..max_batch)
+                .filter(|&s| active[s].is_none() && prefilling.iter().all(|p| p.slot != s))
+                .collect();
             let slot = model.pick_slot(&free, job.key());
             let cap = model.capacity();
             let need_tokens = if active_count > 0 {
@@ -382,8 +587,8 @@ pub(super) fn run_continuous_batch<B: BatchModel>(
                 let _ = job.events.send(Event::Done(Finish::Length));
                 continue;
             }
-            let mut stream = control.metrics.start();
-            let prefill_t0 = Instant::now();
+            let stream = control.metrics.start();
+            let start = Instant::now();
             let media: Vec<siphon::BatchMedia<'_>> = job
                 .images
                 .iter()
@@ -393,7 +598,7 @@ pub(super) fn run_continuous_batch<B: BatchModel>(
                 })
                 .collect();
             let save_points = compute_prefix_save_points(&job.prompt, stop);
-            let prefill_res = match model.prefill_slot_cached(
+            let started = match model.start_prefill(
                 slot,
                 &job.prompt,
                 job.key(),
@@ -408,87 +613,20 @@ pub(super) fn run_continuous_batch<B: BatchModel>(
                     continue;
                 }
             };
-            let first_tok = prefill_res.first_token;
-            let prefill_s = prefill_t0.elapsed().as_secs_f64();
-            if prefill_res.cached_tokens > 0 {
-                let _ = job.events.send(Event::Cached(prefill_res.cached_tokens));
-            }
-            if !job.images.is_empty() {
-                let _ = job.events.send(Event::Images(ImageStats {
-                    encoded: job.images.len().saturating_sub(prefill_res.vision_cached),
-                    ms: prefill_res.vision_seconds * 1000.0,
-                    cached: prefill_res.vision_cached,
-                }));
-            }
-            control
-                .metrics
-                .prefill(job.prompt.len().saturating_sub(prefill_res.cached_tokens));
-            stream.set(Some(StreamPhase::Decode));
-            if job.events.is_closed() {
-                model.release_slot(slot);
-                let _ = job.events.send(Event::Done(Finish::Stop));
-                continue;
-            }
-            if job.cancelled() {
-                model.release_slot(slot);
-                let _ = job.events.send(Event::Failed(CANCELLED.to_owned()));
-                continue;
-            }
-            if !job.ignore_eos && stop.contains(&first_tok) {
-                if let Some(log) = job.log.upgrade() {
-                    log.engine(
-                        None,
-                        format!("prefill={} ({prefill_s:.3}s) decode=0", job.prompt.len()),
-                    );
-                }
-                model.release_slot(slot);
-                let _ = job.events.send(Event::Done(Finish::Stop));
-                continue;
-            }
-            if job.events.send(Event::from_tokens(&[first_tok])).is_err() {
-                model.release_slot(slot);
-                let _ = job.events.send(Event::Done(Finish::Stop));
-                continue;
-            }
-            if 1 >= job.max_tokens || model.slot_position(slot) >= model.capacity() {
-                if let Some(log) = job.log.upgrade() {
-                    log.engine(
-                        None,
-                        format!("prefill={} ({prefill_s:.3}s) decode=1", job.prompt.len()),
-                    );
-                }
-                model.release_slot(slot);
-                let _ = job.events.send(Event::Done(Finish::Length));
-                continue;
-            }
-            let mut in_thinking =
-                think_reserve.is_some_and(|tr| prompt_in_thinking(&job.prompt, tr));
-            if let Some(tr) = think_reserve {
-                if first_tok == tr.think_start {
-                    in_thinking = true;
-                } else if first_tok == tr.think_end {
-                    in_thinking = false;
-                }
-            }
-            let effective_reserve =
-                think_reserve.map_or(0, |tr| effective_think_reserve(job.max_tokens, tr.reserve));
-            active[slot] = Some(ActiveSlotJob {
+            let prefill = PrefillingJob {
+                slot,
                 job,
                 sampling,
-                next_tok: first_tok,
-                produced: 1,
-                spec_synced: batch_spec_k > 0 || (has_spec && (slot == 0 || spec_any_slot)),
-                batch_spec_synced: batch_spec_k > 0,
-                _stream: stream,
-                cached_tokens: prefill_res.cached_tokens,
-                prefill_s,
-                decode_start: Instant::now(),
-                spec_rounds: 0,
-                spec_accepted: 0,
-                in_thinking,
-                effective_reserve,
-            });
-            active_count += 1;
+                stream,
+                start,
+            };
+            if let Some(res) = started {
+                active[slot] = activate(prefill, &res, &mut model, stop, think_reserve, control);
+                active_count += usize::from(active[slot].is_some());
+            } else {
+                prefilling.push(prefill);
+                active_count += 1;
+            }
         }
 
         // Retire any active jobs whose client closed or was cancelled before stepping.
@@ -507,6 +645,54 @@ pub(super) fn run_continuous_batch<B: BatchModel>(
                         .send(Event::Failed(CANCELLED.to_owned()));
                 }
             }
+        }
+
+        prefilling.retain(|p| {
+            let event = if p.job.events.is_closed() {
+                Event::Done(Finish::Stop)
+            } else if p.job.cancelled() {
+                Event::Failed(CANCELLED.to_owned())
+            } else {
+                return true;
+            };
+            model.release_slot(p.slot);
+            let _ = p.job.events.send(event);
+            false
+        });
+
+        let decoding = active.iter().any(Option::is_some);
+        if prefilling.is_empty() || !decoding {
+            pace = Pace::new(decode_floor);
+        }
+        let decode_first = decoding && pace.decode_next();
+        if !prefilling.is_empty() && !decode_first {
+            let i = order.next(
+                prefilling
+                    .iter()
+                    .map(|p| p.job.prompt.len() - model.slot_position(p.slot)),
+            );
+            let slot = prefilling[i].slot;
+            let t0 = Instant::now();
+            let mut chunk = model.resume_prefill(slot);
+            if decoding && matches!(chunk, Ok(None)) {
+                chunk = model.wait_idle().map(|()| None);
+            }
+            let took = t0.elapsed();
+            pace.chunk(took);
+            order.ran(i, took);
+            match chunk {
+                Ok(None) => {}
+                Ok(Some(res)) => {
+                    let done = prefilling.remove(i);
+                    active[slot] = activate(done, &res, &mut model, stop, think_reserve, control);
+                }
+                Err(e) => {
+                    let failed = prefilling.remove(i);
+                    model.release_slot(slot);
+                    let _ = failed.job.events.send(Event::Failed(format!("{e:#}")));
+                }
+            }
+            continue;
         }
 
         let active_slots: Vec<usize> = active
@@ -543,6 +729,7 @@ pub(super) fn run_continuous_batch<B: BatchModel>(
                     let step_elapsed = step_t0.elapsed();
                     let accepted = res.tokens.len().saturating_sub(1).min(res.drafted);
                     control.metrics.decode(1, res.tokens.len(), step_elapsed);
+                    pace.step(1, res.tokens.len(), step_elapsed);
                     if res.drafted > 0 {
                         control.metrics.speculation(res.drafted, accepted, 0);
                     }
@@ -618,6 +805,7 @@ pub(super) fn run_continuous_batch<B: BatchModel>(
                             control
                                 .metrics
                                 .decode(synced_slots.len(), total_emitted, step_elapsed);
+                            pace.step(synced_slots.len(), total_emitted, step_elapsed);
                             if total_drafted > 0 {
                                 control
                                     .metrics
@@ -700,9 +888,11 @@ pub(super) fn run_continuous_batch<B: BatchModel>(
         let cap = model.capacity();
         match model.step_batch(&step_slots, &tokens, &samplings) {
             Ok(next_ids) => {
+                let step_elapsed = step_t0.elapsed();
                 control
                     .metrics
-                    .decode(step_slots.len(), next_ids.len(), step_t0.elapsed());
+                    .decode(step_slots.len(), next_ids.len(), step_elapsed);
+                pace.step(step_slots.len(), next_ids.len(), step_elapsed);
                 control.metrics.speculation(0, 0, step_slots.len());
                 for (&slot, tok) in step_slots.iter().zip(next_ids) {
                     emit_slot_tokens(
@@ -734,7 +924,7 @@ pub(super) fn run_continuous_batch<B: BatchModel>(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     use siphon::{SamplingParams, SpecStepOutput};
     use tokio::sync::mpsc::unbounded_channel;
@@ -754,6 +944,11 @@ mod tests {
         released_slots: usize,
         batch_spec_k: usize,
         cached_prefixes: Vec<Vec<u32>>,
+        /// Tokens per prefill chunk, or 0 to prefill in one call.
+        chunk: usize,
+        unfinished: Vec<Vec<u32>>,
+        /// The slot of every chunk (`'c'`) and every decoded row (`'d'`), in order.
+        trace: Arc<Mutex<Vec<(char, usize)>>>,
     }
 
     impl MockBackend {
@@ -771,6 +966,9 @@ mod tests {
                 released_slots: 0,
                 batch_spec_k: 0,
                 cached_prefixes: Vec::new(),
+                chunk: 0,
+                unfinished: vec![Vec::new(); max_batch],
+                trace: Arc::default(),
             }
         }
 
@@ -781,6 +979,12 @@ mod tests {
 
         fn with_spec_any_slot(mut self) -> Self {
             self.spec_any_slot = true;
+            self
+        }
+
+        fn with_chunks(mut self, tokens: usize, trace: &Arc<Mutex<Vec<(char, usize)>>>) -> Self {
+            self.chunk = tokens;
+            self.trace = Arc::clone(trace);
             self
         }
 
@@ -857,6 +1061,40 @@ mod tests {
             })
         }
 
+        fn start_prefill(
+            &mut self,
+            slot: usize,
+            prompt: &[u32],
+            key: &[u32],
+            media: &[siphon::BatchMedia<'_>],
+            save_points: &[usize],
+            sampling: Self::Sampling,
+        ) -> anyhow::Result<Option<BatchPrefillResult>> {
+            if self.chunk == 0 {
+                return self
+                    .prefill_slot_cached(slot, prompt, key, media, save_points, sampling)
+                    .map(Some);
+            }
+            self.positions[slot] = 0;
+            self.unfinished[slot] = prompt.to_vec();
+            Ok(None)
+        }
+
+        fn resume_prefill(&mut self, slot: usize) -> anyhow::Result<Option<BatchPrefillResult>> {
+            thread::sleep(Duration::from_millis(4));
+            self.trace.lock().unwrap().push(('c', slot));
+            let prompt = &self.unfinished[slot];
+            self.positions[slot] = (self.positions[slot] + self.chunk).min(prompt.len());
+            Ok(
+                (self.positions[slot] == prompt.len()).then(|| BatchPrefillResult {
+                    first_token: prompt[prompt.len() - 1] + 1,
+                    cached_tokens: 0,
+                    vision_seconds: 0.0,
+                    vision_cached: 0,
+                }),
+            )
+        }
+
         fn slot_position(&self, slot: usize) -> usize {
             self.positions[slot]
         }
@@ -930,6 +1168,7 @@ mod tests {
             self.batch_steps += 1;
             let mut out = Vec::with_capacity(slots.len());
             for (&slot, &tok) in slots.iter().zip(tokens) {
+                self.trace.lock().unwrap().push(('d', slot));
                 self.positions[slot] += 1;
                 out.push(tok + 1);
             }
@@ -975,6 +1214,127 @@ mod tests {
                 Event::Failed(e) => panic!("unexpected failure: {e}"),
             }
         }
+    }
+
+    /// Runs a 200-token reply in slot 0, then `prompts` beside it. Returns what the model did.
+    fn trace_beside_a_reply(decode_floor: f64, prompts: &[usize]) -> Vec<(char, usize)> {
+        let trace = Arc::default();
+        let model = MockBackend::new(4, 4_096, false, 9_999).with_chunks(10, &trace);
+        let options = LoopOptions {
+            decode_floor,
+            ..LoopOptions::default()
+        };
+        let engine = start_continuous_batch_with_hook(
+            "mock-chunks",
+            4,
+            options,
+            vec![9_999],
+            move || Ok((model, 4_096, 4)),
+            |_, _| {},
+        )
+        .expect("start mock engine");
+        let mut replies = Vec::new();
+        let jobs = std::iter::once((5, 200))
+            .chain(prompts.iter().map(|&len| (len, 2)))
+            .map(|(len, max_tokens)| {
+                let (tx, rx) = unbounded_channel();
+                replies.push((rx, max_tokens));
+                let prompt = vec![100; len];
+                Job::new(
+                    prompt,
+                    max_tokens,
+                    false,
+                    greedy_sampling(),
+                    tx,
+                    Arc::from("job"),
+                )
+            })
+            .collect();
+        assert!(engine.submit(jobs).is_ok());
+        for (mut rx, max_tokens) in replies {
+            let want: Vec<u32> = (101..).take(max_tokens).collect();
+            assert_eq!(collect_tokens(&mut rx).0, want);
+        }
+        assert_eq!(engine.stop(), "mock engine stopped");
+        trace.lock().unwrap().clone()
+    }
+
+    #[test]
+    fn a_reply_keeps_decoding_while_a_prompt_prefills() {
+        for (floor, moves) in [(1_000.0, true), (0.0, false)] {
+            let trace = trace_beside_a_reply(floor, &[100]);
+            let first = trace.iter().position(|&t| t == ('c', 1)).unwrap();
+            let last = trace.iter().rposition(|&t| t == ('c', 1)).unwrap();
+            let between = trace[first..last].iter().filter(|&&t| t == ('d', 0));
+            assert_eq!(between.count() > 0, moves, "floor={floor}: {trace:?}");
+        }
+    }
+
+    #[test]
+    fn a_short_prompt_overtakes_a_long_one() {
+        let trace = trace_beside_a_reply(20.0, &[300, 20]);
+        let done = |slot| trace.iter().rposition(|&t| t == ('c', slot)).unwrap();
+        assert!(done(2) < done(1), "{trace:?}");
+    }
+
+    #[test]
+    fn a_cancelled_prefill_frees_its_slot() {
+        let trace = Arc::default();
+        let model = MockBackend::new(1, 4_096, false, 9_999).with_chunks(1, &trace);
+        let engine =
+            start_continuous_batch("mock-cancel", 4, vec![9_999], move || Ok((model, 4_096, 1)))
+                .expect("start mock engine");
+        let job = |len, tx| {
+            Job::new(
+                vec![100; len],
+                2,
+                false,
+                greedy_sampling(),
+                tx,
+                Arc::from("job"),
+            )
+        };
+        let (tx, mut rx) = unbounded_channel();
+        assert!(engine.submit(vec![job(4_000, tx)]).is_ok());
+        assert!(matches!(rx.blocking_recv(), Some(Event::Started)));
+        drop(rx);
+        let (tx, mut rx) = unbounded_channel();
+        assert!(engine.submit(vec![job(3, tx)]).is_ok());
+        assert_eq!(collect_tokens(&mut rx).0, vec![101, 102]);
+        assert!(trace.lock().unwrap().len() < 1_000);
+        assert_eq!(engine.stop(), "mock engine stopped");
+    }
+
+    #[test]
+    fn the_oldest_prompt_gets_half_of_the_prefill_time() {
+        let ms = Duration::from_millis;
+        let mut order = PrefillOrder::default();
+        let mut time = [0; 2];
+        for _ in 0..100 {
+            // The younger prompt always has less left, as with an endless run of short ones.
+            let i = order.next([5_000, 10].into_iter());
+            let took = [40, 7][i];
+            order.ran(i, ms(took));
+            time[i] += took;
+        }
+        assert!(time[0] * 10 >= time[1] * 8, "{time:?}");
+        assert!(time[1] * 10 >= time[0] * 8, "{time:?}");
+    }
+
+    #[test]
+    fn decode_steps_stop_at_the_floor_or_at_half_a_chunk() {
+        let ms = Duration::from_millis;
+        let mut pace = Pace::new(20.0);
+        assert!(!pace.decode_next(), "the first chunk comes first");
+        pace.since = Instant::now().checked_sub(Duration::from_secs(1)).unwrap();
+        pace.chunk(ms(100));
+        assert!(pace.decode_next());
+        pace.step(2, 2, ms(60));
+        assert!(!pace.decode_next(), "took more than half of the chunk");
+        pace.chunk(ms(100));
+        assert!(pace.decode_next());
+        pace.step(2, 60, ms(10));
+        assert!(!pace.decode_next(), "31 tokens each are ahead of the floor");
     }
 
     #[test]
@@ -1298,9 +1658,12 @@ mod tests {
         let engine = start_continuous_batch_with_hook(
             "test-think-reserve",
             4,
-            true,
+            LoopOptions {
+                greedy: true,
+                think_reserve: Some(reserve),
+                ..LoopOptions::default()
+            },
             vec![999],
-            Some(reserve),
             || Ok((MockBackend::new(1, 256, true, 999), 256, 1)),
             |_, _| {},
         )

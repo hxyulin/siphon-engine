@@ -22,7 +22,7 @@ use siphon_runtime::{
 
 use super::{
     Engine, Options,
-    batch::{ThinkReserve, start_continuous_batch_with_hook},
+    batch::{LoopOptions, ThinkReserve, start_continuous_batch_with_hook},
 };
 use crate::serve::log::log;
 
@@ -37,13 +37,17 @@ pub(super) fn start(options: &Options, stop: Vec<u32>) -> anyhow::Result<Engine>
             think_end,
             reserve: options.thinking_answer_reserve,
         });
+    let decode_floor = options.decode_floor;
     let options = options.clone();
     start_continuous_batch_with_hook(
         "qwen4-engine",
         queue_len,
-        greedy,
+        LoopOptions {
+            greedy,
+            think_reserve,
+            decode_floor,
+        },
         stop,
-        think_reserve,
         move || load(&options),
         |model, control| {
             if let Some(pools) = model.kv_pools() {

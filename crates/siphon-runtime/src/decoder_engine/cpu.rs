@@ -2656,6 +2656,81 @@ mod tests {
         let _ = native_pair;
     }
 
+    /// A prefill that decode steps interrupt after every chunk must leave the same state as one that
+    /// runs in one go, and must not disturb the other slot.
+    fn check_interleaved_prefill<B: DecoderBackend>(mut engine: GenericDecoderEngine<B>) {
+        let reply: Vec<u32> = (0u32..37).map(|i| (i * 5 + 1) % 64).collect();
+        let prompt: Vec<u32> = (0u32..60).map(|i| (i * 7 + 3) % 64).collect();
+        let cuts = [20, 41];
+        let mut runs = Vec::new();
+        for interleave in [false, true] {
+            for slot in 0..3 {
+                engine.reset_slot(slot);
+                engine.release_slot(slot);
+            }
+            let mut tok = engine.prefill_slot(0, &reply, greedy()).unwrap();
+            let mut text = vec![tok];
+            let mut step = |engine: &mut GenericDecoderEngine<B>| {
+                tok = engine.step_batch(&[0], &[tok], &[greedy()]).unwrap()[0];
+                text.push(tok);
+            };
+            assert!(
+                engine
+                    .start_prefill(1, &prompt, &prompt, &[], &cuts, greedy())
+                    .unwrap()
+                    .is_none()
+            );
+            let mut chunks = 0;
+            let first = loop {
+                chunks += 1;
+                if let Some(done) = engine.resume_prefill(1).unwrap() {
+                    break done.first_token;
+                }
+                if interleave {
+                    step(&mut engine);
+                }
+            };
+            assert!(chunks >= 2, "nothing to interleave");
+            assert!(engine.resume_prefill(1).is_err());
+            for _ in if interleave { chunks..30 } else { 1..30 } {
+                step(&mut engine);
+            }
+            let mut toks = vec![first];
+            for _ in 0..4 {
+                let last = toks[toks.len() - 1];
+                toks.extend(engine.step_batch(&[1], &[last], &[greedy()]).unwrap());
+            }
+            runs.push((text, toks));
+        }
+        assert_eq!(runs[0], runs[1]);
+    }
+
+    #[test]
+    fn interleaved_prefill_matches_a_prefill_in_one_go() {
+        let writers: [fn(&Path); 2] = [
+            write_synthetic_qwen3_bf16_ckpt,
+            write_synthetic_muse_glimmer_nvfp4_ckpt,
+        ];
+        for write in writers {
+            let dir = tempfile::tempdir().unwrap();
+            write(dir.path());
+            // Chunks of 16 tokens, so that a model without snapshots has several too.
+            let mut cpu = GenericCpuDecoderModel::load(dir.path(), 256, 3).unwrap();
+            cpu.max_chunk = cpu.max_chunk.min(16);
+            check_interleaved_prefill(cpu);
+            #[cfg(target_os = "macos")]
+            let gpu = crate::decoder_engine::GenericMetalDecoderModel::load(dir.path(), 256, 3);
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            let gpu = crate::decoder_engine::GenericCudaDecoderModel::load(dir.path(), 256, 3);
+            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+            {
+                let mut gpu = gpu.unwrap();
+                gpu.max_chunk = gpu.max_chunk.min(16);
+                check_interleaved_prefill(gpu);
+            }
+        }
+    }
+
     #[test]
     fn cpu_vs_gpu_end_to_end_parity_qwen3_bf16() {
         let dir = tempfile::tempdir().unwrap();

@@ -380,7 +380,8 @@ struct GpuOptions {
     #[arg(long, value_name = "COUNT", default_value_t = 1, env = "SIPHON_STREAMS",
           value_parser = RangedU64ValueParser::<usize>::new().range(1..=siphon::models::qwen4::MAX_QWEN4_STREAMS as u64))]
     streams: usize,
-    /// Target this decode rate per request during prefill. Zero runs one step per chunk.
+    /// Target this decode rate per request during prefill. Zero runs one step per chunk with Inkling
+    /// and pauses the replies of other models until the prompt is done.
     #[arg(long, value_name = "TOKENS_PER_SEC", default_value_t = DECODE_FLOOR,
           value_parser = decode_floor, allow_negative_numbers = true)]
     decode_floor: f64,

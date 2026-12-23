@@ -403,6 +403,11 @@ impl SlotKvState {
         self.global_end.saturating_sub(self.global_base)
     }
 
+    /// End of the KV this slot needs now: what it holds, or the whole prompt during a prefill.
+    fn needed_end(&self) -> usize {
+        self.global_base + self.pos.max(self.prompt_len)
+    }
+
     /// Clears live token tracking and host-RAM snapshots for this slot.
     pub fn invalidate(&mut self) {
         self.pos = 0;
@@ -560,7 +565,7 @@ impl SharedKvSpanPool {
 
     /// Returns sorted, non-overlapping `[start, end)` intervals currently held by active slots
     /// other than `exclude_slot`. When `headroom` is `Some(h)`, excess unused reservation beyond
-    /// `pos + h` is excluded.
+    /// `h` tokens is excluded.
     #[must_use]
     pub fn other_active_intervals(
         &self,
@@ -574,7 +579,7 @@ impl SharedKvSpanPool {
             .filter(|&(i, s)| i != exclude_slot && s.active && s.global_end > s.global_base)
             .map(|(_, s)| {
                 let end = match headroom {
-                    Some(h) => (s.global_base + s.pos + h).min(s.global_end),
+                    Some(h) => (s.needed_end() + h).min(s.global_end),
                     None => s.global_end,
                 };
                 (s.global_base, end)
@@ -602,11 +607,11 @@ impl SharedKvSpanPool {
     }
 
     /// Trims excess unused global KV reservations on active slots other than `exclude_slot`
-    /// down to `pos + headroom`.
+    /// down to what they need now plus `headroom`.
     pub fn trim_other_active_reservations(&mut self, exclude_slot: usize, headroom: usize) {
         for (i, s) in self.slots.iter_mut().enumerate() {
             if i != exclude_slot && s.active && s.global_end > s.global_base {
-                s.global_end = (s.global_base + s.pos + headroom).min(s.global_end);
+                s.global_end = (s.needed_end() + headroom).min(s.global_end);
             }
         }
     }
@@ -988,6 +993,19 @@ mod tests {
         // Slot 0 grows dynamically into free space between slot 0 and slot 1.
         pool.ensure_slot_growth(0, 200).unwrap();
         assert!(pool.slots[0].global_end >= pool.slots[0].global_base + 1200);
+    }
+
+    #[test]
+    fn an_unfinished_prompt_keeps_its_whole_span() {
+        let mut pool = SharedKvSpanPool::new(4, 4096);
+        pool.reserve_slot_global_span(0, 3000, 0).unwrap();
+        pool.slots[0].pos = 256;
+        assert!(!pool.can_admit_slot(1, 2000));
+        assert!(pool.reserve_slot_global_span(1, 2000, 0).is_err());
+        pool.reserve_slot_global_span(1, 500, 0).unwrap();
+        let (first, second) = (&pool.slots[0], &pool.slots[1]);
+        assert!(first.global_limit() >= 3000);
+        assert!(second.global_base >= first.global_base + 3000);
     }
 
     /// The pool beside the token each KV cell really holds, so a reuse of overwritten cells shows.

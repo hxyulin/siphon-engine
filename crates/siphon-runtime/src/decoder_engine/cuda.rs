@@ -4075,6 +4075,10 @@ impl DecoderBackend for CudaDecoderBackend {
         })
     }
 
+    fn wait_idle(&mut self) -> Result<()> {
+        Ok(self.gpu.stream().synchronize()?)
+    }
+
     fn after_vision_prefill(&mut self) {
         let _ = self.gpu.trim_mem_pool();
     }
