@@ -893,8 +893,9 @@ impl Dsv41CudaState {
         Ok(())
     }
 
-    #[cfg(test)]
-    pub(crate) const fn dspark_taps_gpu(&self) -> &CudaSlice<u16> {
+    /// Returns the GPU buffer holding BF16 DSpark tap rows captured during the last forward pass.
+    #[must_use]
+    pub const fn dspark_taps_gpu(&self) -> &CudaSlice<u16> {
         &self.scratch.dspark_taps_gpu
     }
 

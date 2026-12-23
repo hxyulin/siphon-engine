@@ -305,6 +305,23 @@ pub fn select_dspark_tree_branch(
     d_out: &DSparkDraftOutput,
     max_slots: usize,
 ) -> Option<DSparkTreeBranch> {
+    select_dspark_tree_branch_with_thresholds(
+        d_out,
+        max_slots,
+        DSPARK_TREE_MAX_TOP1_PROB,
+        DSPARK_TREE_MIN_TOP2_PROB,
+    )
+}
+
+/// Picks the single lowest-margin uncertain DSpark slot using configurable `(max_top1, min_top2)`
+/// thresholds.
+#[must_use]
+pub fn select_dspark_tree_branch_with_thresholds(
+    d_out: &DSparkDraftOutput,
+    max_slots: usize,
+    max_top1_prob: f32,
+    min_top2_prob: f32,
+) -> Option<DSparkTreeBranch> {
     let n = d_out
         .tokens
         .len()
@@ -320,7 +337,7 @@ pub fn select_dspark_tree_branch(
         if alt == d_out.tokens[s] {
             continue;
         }
-        if p1 < DSPARK_TREE_MAX_TOP1_PROB && p2 >= DSPARK_TREE_MIN_TOP2_PROB {
+        if p1 < max_top1_prob && p2 >= min_top2_prob {
             let margin = p1 - p2;
             let better = match best {
                 None => true,
@@ -332,6 +349,40 @@ pub fn select_dspark_tree_branch(
         }
     }
     best.map(|(slot, _, alt_token)| DSparkTreeBranch { slot, alt_token })
+}
+
+/// Adaptive DSpark tree branch selector: widens branching thresholds (`0.78 / 0.10`) when
+/// cache-aware `MoE-Spec` makes extra verify slots cheap, and honors optional `SIPHON_TREE_MAX_TOP1`
+/// / `SIPHON_TREE_MIN_TOP2` env overrides.
+#[must_use]
+pub fn select_dspark_tree_branch_adaptive(
+    d_out: &DSparkDraftOutput,
+    max_slots: usize,
+    cheap_extra_slot: bool,
+) -> Option<DSparkTreeBranch> {
+    static ENV_THRESH: std::sync::OnceLock<(Option<f32>, Option<f32>)> = std::sync::OnceLock::new();
+    let &(env_max_p1, env_min_p2) = ENV_THRESH.get_or_init(|| {
+        let p1 = std::env::var("SIPHON_TREE_MAX_TOP1")
+            .ok()
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0 && *v <= 1.0);
+        let p2 = std::env::var("SIPHON_TREE_MIN_TOP2")
+            .ok()
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0 && *v < 1.0);
+        (p1, p2)
+    });
+    let max_p1 = env_max_p1.unwrap_or(if cheap_extra_slot {
+        0.78
+    } else {
+        DSPARK_TREE_MAX_TOP1_PROB
+    });
+    let min_p2 = env_min_p2.unwrap_or(if cheap_extra_slot {
+        0.10
+    } else {
+        DSPARK_TREE_MIN_TOP2_PROB
+    });
+    select_dspark_tree_branch_with_thresholds(d_out, max_slots, max_p1, min_p2)
 }
 
 /// Verification acceptance policy for DeepSeek-V4.1 speculative decoding.

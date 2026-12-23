@@ -15,7 +15,7 @@ use crate::dflash2_generic::verify_dflash2_greedy;
 use crate::dsv41::spec::{
     CascadeSpecController, DSPARK_ADAPTIVE_MAX_K, DSparkTreeBranch, Dsv41VerifyPolicy,
     apply_dspark_metal_adaptive_with_costs, resolve_hybrid_lookup_and_neural_with_burst,
-    select_dspark_tree_branch, should_use_lookup_direct, verify_full_vocab_coupled,
+    select_dspark_tree_branch_adaptive, should_use_lookup_direct, verify_full_vocab_coupled,
     verify_relaxed_acceptance,
 };
 use crate::dsv41::{Dsv41CaptureOpts, Dsv41SpecMode, Dsv41SpecStats};
@@ -497,18 +497,33 @@ impl Dsv41MetalSpecSession {
                             draft_logits = Some(d_out.logits[..take].to_vec());
                         }
                     }
-                    if self.mode.uses_dspark_tree()
-                        && !used_lookup
-                        && !draft_tokens.is_empty()
-                        && is_greedy
-                        && self.verify_policy == Dsv41VerifyPolicy::Exact
-                    {
-                        tree_branch = select_dspark_tree_branch(&d_out, draft_tokens.len())
-                            .or_else(|| {
-                                self.recycle
-                                    .propose_alt_token(anchor_tok, draft_tokens[0])
-                                    .map(|alt_token| DSparkTreeBranch { slot: 0, alt_token })
-                            });
+                    if self.mode.uses_dspark_tree() && !used_lookup && !draft_tokens.is_empty() {
+                        tree_branch =
+                            select_dspark_tree_branch_adaptive(&d_out, draft_tokens.len(), false)
+                                .or_else(|| {
+                                    let mut best_rec: Option<(usize, f32, u32)> = None;
+                                    for s in 0..draft_tokens.len() {
+                                        let prev = if s == 0 {
+                                            anchor_tok
+                                        } else {
+                                            draft_tokens[s - 1]
+                                        };
+                                        let p1 = d_out.top1_probs.get(s).copied().unwrap_or(0.5);
+                                        if p1 >= 0.85 {
+                                            continue;
+                                        }
+                                        if let Some(alt_token) =
+                                            self.recycle.propose_alt_token(prev, draft_tokens[s])
+                                            && best_rec.is_none_or(|(_, bp, _)| p1 < bp)
+                                        {
+                                            best_rec = Some((s, p1, alt_token));
+                                        }
+                                    }
+                                    best_rec.map(|(slot, _, alt_token)| DSparkTreeBranch {
+                                        slot,
+                                        alt_token,
+                                    })
+                                });
                     }
                 }
             }
@@ -629,14 +644,24 @@ impl Dsv41MetalSpecSession {
                     )?;
                 }
                 let alt_opts = self.capture_opts(false, false);
+                let alt_fwd_mode = if is_greedy {
+                    MetalForwardMode::GpuArgmaxLast
+                } else {
+                    MetalForwardMode::GpuLogitsLast
+                };
                 let alt_res = self.forward_target(
                     &[branch.alt_token],
                     start_pos + committed_primary,
                     &alt_opts,
-                    MetalForwardMode::GpuArgmaxLast,
+                    alt_fwd_mode,
                     true,
                 )?;
-                let bonus_alt = alt_res.argmax_tokens[0];
+                let bonus_alt = if is_greedy {
+                    alt_res.argmax_tokens[0]
+                } else {
+                    let alt_logits = alt_res.output.logits.as_ref().expect("alt logits");
+                    sample_logits_host(alt_logits, &self.sampling, &mut self.rng)
+                };
                 outcome.emitted.push(bonus_alt);
                 outcome.accepted_drafts += 1;
                 outcome.committed_tokens += 1;

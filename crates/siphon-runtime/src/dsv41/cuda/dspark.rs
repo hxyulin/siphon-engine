@@ -1164,23 +1164,31 @@ impl Dsv41CudaDSpark {
             nodes += 16;
         }
 
-        // 3. Final collapse + norm + batched base LM head (`[bsz, vocab]`).
+        // 3. Final collapse (`x_slots_gpu`, unnormed — required by `confidence_head`!) + norm +
+        //    batched base LM head (`[bsz, vocab]`). Must NOT use fused `launch_mhc_pre_rmsnorm`
+        //    here because the fused kernel skips materializing `x_slots_gpu`.
         let final_pm = if self.layers.len().is_multiple_of(2) {
             &self.pre_mix_gpu
         } else {
             &self.ffn_pre_gpu
         };
-        let _ = kernels.launch_mhc_pre_rmsnorm(
+        kernels.launch_mhc_pre(
             stream,
             self.h_gpu.device_ptr(stream).0,
             final_pm.device_ptr(stream).0,
-            self.final_norm.device_ptr(stream).0,
             self.x_slots_gpu.device_ptr(stream).0,
-            self.x_normed_gpu.device_ptr(stream).0,
             bsz,
             hc,
             d,
+        )?;
+        kernels.launch_rmsnorm(
+            stream,
+            self.x_slots_gpu.device_ptr(stream).0,
+            self.final_norm.device_ptr(stream).0,
+            self.x_normed_gpu.device_ptr(stream).0,
             cfg.rms_norm_eps,
+            d,
+            bsz,
         )?;
         kernels.launch_head_to_f32(
             stream,
@@ -1479,5 +1487,22 @@ impl Dsv41CudaDSpark {
             top2_tokens,
             top2_probs,
         })
+    }
+
+    /// Copies the pre-`mtp.2.norm` BF16 slot hidden states (`[n_slots * hidden_size]`) produced by
+    /// the most recent [`Self::draft_block_gpu_with_len`] call to host memory.
+    ///
+    /// Used exclusively by offline quant-aligned DSpark distillation capture (zero overhead during
+    /// normal inference).
+    pub fn copy_last_x_slots_bf16(&self, n_slots: usize, hidden_size: usize) -> Result<Vec<u16>> {
+        let n_elems = n_slots.saturating_mul(hidden_size);
+        ensure!(
+            n_elems <= self.x_slots_gpu.len(),
+            "requested x_slots_bf16 ({n_elems}) exceeds buffer ({})",
+            self.x_slots_gpu.len()
+        );
+        Ok(self
+            .stream
+            .clone_dtoh(&self.x_slots_gpu.slice(0..n_elems))?)
     }
 }

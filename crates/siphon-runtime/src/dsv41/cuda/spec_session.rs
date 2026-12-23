@@ -17,7 +17,7 @@ use crate::dsv41::spec::{
     HYBRID_LOOKUP_MIN_LEN, HYBRID_TOKEN_MARGINAL_COST, apply_dspark_adaptive_tile8,
     apply_dspark_hybrid_adaptive_with_costs, dsv41_pipespec_env_enabled,
     extract_high_conf_dspark_pred_b, predict_pipespec_next_tokens,
-    resolve_hybrid_lookup_and_neural_with_burst, select_dspark_tree_branch,
+    resolve_hybrid_lookup_and_neural_with_burst, select_dspark_tree_branch_adaptive,
     should_use_lookup_direct, verify_full_vocab_coupled, verify_relaxed_acceptance,
 };
 use crate::dsv41::{
@@ -25,6 +25,7 @@ use crate::dsv41::{
     Dsv41SpecStats,
 };
 use crate::host_sampling::sample_logits_host;
+use crate::moe_spec::MoeSpecConfig;
 use crate::prompt_lookup::{
     DEFAULT_TILE8_MAX_DRAFT, MAX_LOOKUP_DRAFT, PROMPT_LOOKUP_BURST_CAP_LIMIT,
     PROMPT_LOOKUP_BURST_MAX_DRAFT, PromptLookup, PromptLookupDraft,
@@ -129,7 +130,12 @@ impl Dsv41CudaSpecSession {
             hybrid_skip_countdown: 0,
             cascade: CascadeSpecController::new(
                 HYBRID_DRAFT_OVERHEAD_COST,
-                HYBRID_TOKEN_MARGINAL_COST,
+                match MoeSpecConfig::from_env().miss_budget {
+                    Some(0) => 0.14,
+                    Some(1..=2) => 0.24,
+                    Some(3..=4) => 0.32,
+                    _ => HYBRID_TOKEN_MARGINAL_COST,
+                },
             ),
             anchor_tok: None,
             stats: Dsv41SpecStats::default(),
@@ -1000,15 +1006,38 @@ impl Dsv41CudaSpecSession {
                     if self.mode.uses_dspark_tree()
                         && !used_lookup
                         && !draft_tokens.is_empty()
-                        && is_greedy
-                        && self.verify_policy == Dsv41VerifyPolicy::Exact
+                        && (is_greedy || self.stage0_client.is_none())
                     {
-                        tree_branch = select_dspark_tree_branch(&d_out, draft_tokens.len())
-                            .or_else(|| {
-                                self.recycle
-                                    .propose_alt_token(anchor_tok, draft_tokens[0])
-                                    .map(|alt_token| DSparkTreeBranch { slot: 0, alt_token })
-                            });
+                        let cheap_extra = MoeSpecConfig::from_env().miss_budget.is_some();
+                        tree_branch = select_dspark_tree_branch_adaptive(
+                            &d_out,
+                            draft_tokens.len(),
+                            cheap_extra,
+                        )
+                        .or_else(|| {
+                            // Multi-slot Token Recycling fallback: pick the lowest-confidence slot
+                            // where the zero-FLOP recycling table offers a distinct continuation.
+                            let mut best_rec: Option<(usize, f32, u32)> = None;
+                            for s in 0..draft_tokens.len() {
+                                let prev = if s == 0 {
+                                    anchor_tok
+                                } else {
+                                    draft_tokens[s - 1]
+                                };
+                                let p1 = d_out.top1_probs.get(s).copied().unwrap_or(0.5);
+                                if p1 >= 0.85 {
+                                    continue;
+                                }
+                                if let Some(alt_token) =
+                                    self.recycle.propose_alt_token(prev, draft_tokens[s])
+                                    && best_rec.is_none_or(|(_, bp, _)| p1 < bp)
+                                {
+                                    best_rec = Some((s, p1, alt_token));
+                                }
+                            }
+                            best_rec
+                                .map(|(slot, _, alt_token)| DSparkTreeBranch { slot, alt_token })
+                        });
                     }
                 }
             }
@@ -1255,7 +1284,13 @@ impl Dsv41CudaSpecSession {
                 if single_pass_tree.is_some() {
                     // Single-pass GPU tree hit! Zero extra target forward passes!
                     self.state.commit_alt_branch()?;
-                    let bonus_alt = res.argmax_tokens[primary_k + 1];
+                    let bonus_alt = if let Some(verify_logits) = res.output.logits.as_ref() {
+                        let alt_row =
+                            &verify_logits[(primary_k + 1) * vocab..(primary_k + 2) * vocab];
+                        sample_logits_host(alt_row, &self.sampling, &mut self.rng)
+                    } else {
+                        res.argmax_tokens[primary_k + 1]
+                    };
                     outcome.emitted.push(bonus_alt);
                     outcome.accepted_drafts += 1;
                     outcome.committed_tokens += 1;
