@@ -1,4 +1,4 @@
-"""quickbench: fetch | run | suite | compare. See quickbench/README.md."""
+"""quickbench: fetch | run | suite | replay | compare. See quickbench/README.md."""
 
 import argparse
 import datetime
@@ -9,7 +9,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import client, fetch, fidelity, quality, report, serve, speed, suite
+from . import client, fetch, fidelity, quality, replay, report, serve, speed, suite
 
 HERE = Path(__file__).resolve().parent.parent
 CACHE = Path.home() / ".cache" / "quickbench"
@@ -161,6 +161,23 @@ def run(args) -> None:
     print(f"wrote {out}/report.md and results.json")
 
 
+def run_replay(args) -> None:
+    out = Path(args.out or CACHE / "replay" / datetime.datetime.now().strftime("%Y%m%d-%H%M%S"))
+    out.mkdir(parents=True, exist_ok=True)
+    runs = {}
+    for n, spec in enumerate(args.serve):
+        name, _, binary = spec.rpartition("=")
+        name = name or f"build{n + 1}"
+        log = out / f"serve-{name}.log"
+        with serve.Siphon(Path(binary), Path(args.model), shlex.split(args.serve_args), log) as s:
+            model = client.get(f"{s.base}/models")["data"][0]["id"]
+            runs[name] = replay.run(s.base, model, args.scenario or replay.SCENARIOS,
+                                    args.context_tokens, args.reply_tokens)
+    (out / "replay.json").write_text(json.dumps(runs, indent=1))
+    print(replay.render(runs))
+    print(f"wrote {out}/replay.json")
+
+
 def load(path: str) -> dict:
     p = Path(path)
     run = json.loads((p / "results.json" if p.is_dir() else p).read_text())
@@ -228,6 +245,16 @@ def main() -> None:
     quality_options(s, HERE / "suite.json", 1, 0, "number the attempts from here")
     s.add_argument("--dry-run", action="store_true",
                    help="print the items and the estimated tokens and wall time, then stop")
+    p = sub.add_parser("replay", help="overlapping requests, for scheduler and cache changes")
+    p.add_argument("--serve", action="append", required=True, metavar="[NAME=]BINARY",
+                   help="a siphon binary to run with serve, repeatable to compare builds")
+    p.add_argument("--model", required=True)
+    p.add_argument("--serve-args", default="")
+    p.add_argument("--scenario", action="append", choices=replay.SCENARIOS)
+    p.add_argument("--context-tokens", type=int, default=4000,
+                   help="size of the long prompts")
+    p.add_argument("--reply-tokens", type=int, default=256)
+    p.add_argument("--out")
     c = sub.add_parser("compare", help="pair two runs item by item")
     c.add_argument("a")
     c.add_argument("b")
@@ -235,6 +262,8 @@ def main() -> None:
     args = parser.parse_args()
     if args.command == "fetch":
         fetch.fetch(Path(args.cache))
+    elif args.command == "replay":
+        run_replay(args)
     elif args.command in ("run", "suite"):
         args.mode = "check" if args.command == "run" else "suite"
         if args.mode == "suite":

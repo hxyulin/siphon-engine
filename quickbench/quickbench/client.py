@@ -20,20 +20,23 @@ def headers() -> dict:
     return h
 
 
-def chat(base: str, body: dict, timeout: float = 1800) -> dict:
+def chat(base: str, body: dict, timeout: float = 1800, on_first=None) -> dict:
     """Sends one streamed chat request and returns the reply with its timings.
 
     `ttft` runs to the first streamed text (thinking or content) or tool call,
-    `decode_s` from there to the end. Errors come back in `error`, never raised.
+    `decode_s` from there to the end, and `max_gap` is the longest wait between two streamed
+    pieces. `on_first` is called at the first piece, or at the end if none came. Errors come
+    back in `error`, never raised.
     """
     body = {**body, "stream": True, "stream_options": {"include_usage": True}}
     request = urllib.request.Request(
         f"{base}/chat/completions", data=json.dumps(body).encode(), headers=headers()
     )
     out = {"content": "", "reasoning": "", "tool_calls": {}, "finish_reason": None,
-           "completion_tokens": None, "prompt_tokens": None, "error": None}
+           "completion_tokens": None, "prompt_tokens": None, "cached_tokens": None,
+           "max_gap": 0.0, "error": None}
     started = time.perf_counter()
-    first = None
+    first = last = None
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             for raw in response:
@@ -47,6 +50,8 @@ def chat(base: str, body: dict, timeout: float = 1800) -> dict:
                 if usage := chunk.get("usage"):
                     out["completion_tokens"] = usage.get("completion_tokens")
                     out["prompt_tokens"] = usage.get("prompt_tokens")
+                    details = usage.get("prompt_tokens_details") or {}
+                    out["cached_tokens"] = details.get("cached_tokens")
                 for choice in chunk.get("choices") or []:
                     delta = choice.get("delta") or {}
                     text = delta.get("reasoning_content") or delta.get("reasoning") or ""
@@ -58,8 +63,15 @@ def chat(base: str, body: dict, timeout: float = 1800) -> dict:
                         fn = call.get("function") or {}
                         slot["name"] += fn.get("name") or ""
                         slot["arguments"] += fn.get("arguments") or ""
-                    if first is None and (text or delta.get("content") or delta.get("tool_calls")):
-                        first = time.perf_counter()
+                    if text or delta.get("content") or delta.get("tool_calls"):
+                        now = time.perf_counter()
+                        if first is None:
+                            first = now
+                            if on_first:
+                                on_first()
+                        else:
+                            out["max_gap"] = max(out["max_gap"], now - last)
+                        last = now
                     if choice.get("finish_reason"):
                         out["finish_reason"] = choice["finish_reason"]
     except urllib.error.HTTPError as e:
@@ -67,6 +79,8 @@ def chat(base: str, body: dict, timeout: float = 1800) -> dict:
     except Exception as e:  # noqa: BLE001 - a failed request is a result, not a crash
         out["error"] = f"{type(e).__name__}: {e}"
     end = time.perf_counter()
+    if first is None and on_first:
+        on_first()
     out["tool_calls"] = [out["tool_calls"][k] for k in sorted(out["tool_calls"])]
     out["ttft"] = (first or end) - started
     out["decode_s"] = end - (first or end)

@@ -58,6 +58,19 @@ The compare counts the replies whose reasoning, content and tool calls are byte-
 
 The build check's pass rates carry no verdict. The 23 items were picked because sampled replies passed them 20% to 90% of the time, and for short replies. That biases any comparison between decoding settings, and it leaves out the long problems where greedy decoding loops. At 1 attempt each they resolve only tens of points. Use the suite to choose how to run the model.
 
+## Replay
+
+`quickbench replay` sends greedy requests that overlap the way an agent and its side requests do, and compares builds side by side. Use it for scheduler and prefix cache changes.
+
+```sh
+uv run python -m quickbench replay --model <model-dir> \
+    --serve base=<main-binary> --serve new=../target/release/siphon --serve-args '--streams 1'
+```
+
+Each scenario isolates one behaviour: a reply on an idle server (`alone`), with a second request waiting or running beside it (`queued`), with a 16-token request arriving after its first token (`side`), with a long prompt arriving after its first token (`arrival`), and two conversations taking turns (`turns`). The table gives decode tok/s, time to first token, the longest gap between streamed pieces and cached prompt tokens, and says whether the builds' replies are identical. `--scenario` picks some of them, and `--context-tokens` sets the size of the long prompts.
+
+The builds run one after the other. On a laptop the second one runs hotter: on an M5 Max the same reply fell from 59 to 40 tok/s within a minute. Compare each scenario with `alone` from the same build.
+
 ## Quality suite
 
 ```sh
