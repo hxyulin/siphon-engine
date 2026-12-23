@@ -964,7 +964,8 @@ impl MetalMistral5Backend {
         cmd.dispatch(
             &self.pipelines.wide_residual_op,
             (num_tokens, 1, 1),
-            (256, 1, 1),
+            // The generated kernel strides columns by a fixed 768 threads.
+            (768, 1, 1),
             &[
                 (&self.scratch.streams, streams_offset),
                 (update1, 0),
@@ -2911,7 +2912,8 @@ mod tests {
         let pipes = Mistral5Pipelines::compile(&dev).expect("compile Mistral 5 MSL");
 
         let m = 2usize;
-        let dim = 256usize;
+        // The model width: a 256-wide row would hide a threadgroup size mismatch.
+        let dim = 3072usize;
         let streams_init = det_vec(m * 3 * dim, 1, 1.0);
         let upd1: Vec<f32> = det_vec(m * dim, 2, 0.5)
             .into_iter()
@@ -2994,7 +2996,7 @@ mod tests {
         cmd.dispatch(
             &pipes.wide_residual_op,
             (m as u32, 1, 1),
-            (256, 1, 1),
+            (768, 1, 1),
             &[
                 (&b_streams, 0),
                 (&b_u1, 0),
