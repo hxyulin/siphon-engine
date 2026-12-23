@@ -2866,7 +2866,6 @@ impl Qwen4Ops {
         let mut dst = dst.view_mut();
         let count_i = i32::try_from(count)?;
         let elems_i = i32::try_from(row_elems)?;
-        let grid_y = u32::try_from((row_elems / 8).div_ceil(128))?;
         // SAFETY: caller validates row indices and buffer sizes.
         unsafe {
             stream
@@ -2877,8 +2876,8 @@ impl Qwen4Ops {
                 .arg(&count_i)
                 .arg(&elems_i)
                 .launch(LaunchConfig {
-                    grid_dim: (u32::try_from(count)?, grid_y, 1),
-                    block_dim: (BLOCK_128, 1, 1),
+                    grid_dim: (u32::try_from(count)?, 1, 1),
+                    block_dim: (BLOCK_256, 1, 1),
                     shared_mem_bytes: 0,
                 })?;
         }

@@ -2590,15 +2590,16 @@ fn experts_grouped_fp8_b128_and_nvfp4_match_unrolled() -> anyhow::Result<()> {
 
     // Verify native Blackwell `mxf4nvf4` TC path (`rows >= 64`):
     // 1. Accuracy vs BF16-act ungrouped at realistic output magnitude (cosine similarity + rel err).
-    // 2. Bit-exact row invariance across `rows = 64` vs `rows = 136` (multi-tile + all fragment counts).
-    let tc_max_rows = 136usize;
+    // 2. Bit-exact row invariance across `rows = 64` vs `rows = 2048` (multi-tile + all fragment
+    //    counts, and the 512-column down and combine slices that start at 16,384 pairs).
+    let tc_max_rows = 2048usize;
     let tc_x_h = bf16_vec(tc_max_rows * hidden, &mut rng, 1.0);
     let mut tc_ids_h = Vec::with_capacity(tc_max_rows * top_k);
     let mut tc_w_h = Vec::with_capacity(tc_max_rows * top_k);
     for r in 0..tc_max_rows {
         let mut row_ids = [0i32; 8];
-        row_ids[0] = 0; // 136 pairs -> 3 tiles (64, 64, 8)
-        row_ids[1] = 200; // 136 pairs -> 3 tiles
+        row_ids[0] = 0; // 2048 pairs -> 32 tiles
+        row_ids[1] = 200; // 2048 pairs -> 32 tiles
         for (slot, dst) in row_ids.iter_mut().enumerate().skip(2) {
             let mut eid = ((r * 17 + slot * 31) % num_experts) as i32;
             if eid == 0 || eid == 200 {
@@ -2620,7 +2621,7 @@ fn experts_grouped_fp8_b128_and_nvfp4_match_unrolled() -> anyhow::Result<()> {
     let mut tc_mid_grp_d = s.alloc_zeros::<bf16>(tc_max_rows * top_k * inter)?;
     let mut tc_out_ref_d = s.alloc_zeros::<bf16>(tc_max_rows * hidden)?;
     let mut tc_out64_d = s.alloc_zeros::<bf16>(64 * hidden)?;
-    let mut tc_out136_d = s.alloc_zeros::<bf16>(tc_max_rows * hidden)?;
+    let mut tc_out_all_d = s.alloc_zeros::<bf16>(tc_max_rows * hidden)?;
     let mut tc_scratch = Qwen4ExpertGroupScratch::new(s, tc_max_rows, top_k, num_experts, hidden)?;
 
     ops.experts_nvfp4(
@@ -2689,7 +2690,7 @@ fn experts_grouped_fp8_b128_and_nvfp4_match_unrolled() -> anyhow::Result<()> {
         &mut tc_scratch,
         &tc_sh_out_d,
         &tc_sh_gate_d,
-        &mut tc_out136_d,
+        &mut tc_out_all_d,
         tc_max_rows,
         top_k,
         num_experts,
@@ -2698,14 +2699,14 @@ fn experts_grouped_fp8_b128_and_nvfp4_match_unrolled() -> anyhow::Result<()> {
     )?;
     let tc_ref_h = s.clone_dtoh(&tc_out_ref_d)?;
     let tc_64_h = s.clone_dtoh(&tc_out64_d)?;
-    let tc_136_h = s.clone_dtoh(&tc_out136_d)?;
+    let tc_all_h = s.clone_dtoh(&tc_out_all_d)?;
     assert_eq!(
         tc_64_h,
-        tc_136_h[..64 * hidden],
-        "NVFP4 TC grouped rows 0..64 must be bit-identical across rows=64 vs rows=136"
+        tc_all_h[..64 * hidden],
+        "NVFP4 TC grouped rows 0..64 must be bit-identical across rows=64 vs rows=2048"
     );
     let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
-    for (a, b) in tc_ref_h.iter().zip(tc_136_h.iter()) {
+    for (a, b) in tc_ref_h.iter().zip(tc_all_h.iter()) {
         let (fa, fb) = (f64::from(a.to_f32()), f64::from(b.to_f32()));
         dot += fa * fb;
         na += fa * fa;
@@ -6215,7 +6216,7 @@ fn gdn_fp8_state_and_batch_spec_helpers_match_ref() -> anyhow::Result<()> {
     // 6. Vectorized batch-spec copy helpers (`batch_gather_rows_bf16`, `batch_ptr_copy_bf16`,
     //    `batch_ptr_pair_copy_bf16`).
     {
-        let row_elems = 64usize;
+        let row_elems = 2048usize; // the served hidden size
         let src_h = bf16_vec(5 * row_elems, &mut rng, 1.0);
         let src_d = s.clone_htod(&src_h)?;
         let rows_d = s.clone_htod(&[3i32, 1i32, 4i32])?;

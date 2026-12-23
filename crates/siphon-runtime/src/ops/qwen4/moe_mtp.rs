@@ -507,8 +507,8 @@ impl Qwen4Ops {
         let hidden_i = i32::try_from(hidden)?;
 
         let red_cfg = LaunchConfig {
-            grid_dim: (u32::try_from(rows)?, u32::try_from(hidden / 256)?, 1),
-            block_dim: (32, 1, 1),
+            grid_dim: (u32::try_from(rows)?, 1, 1),
+            block_dim: (BLOCK_256, 1, 1),
             shared_mem_bytes: 0,
         };
         let mut red_args = KernelArgs::default();

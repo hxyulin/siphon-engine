@@ -2227,7 +2227,7 @@ impl Qwen4Ops {
                             &self.experts_combine_shared_slice,
                             LaunchConfig {
                                 grid_dim: (u32::try_from(rows)?, 1, 1),
-                                block_dim: (u32::try_from(width / 8)?.min(BLOCK_256), 1, 1),
+                                block_dim: (BLOCK_256, 1, 1),
                                 shared_mem_bytes: 0,
                             },
                         )?;
