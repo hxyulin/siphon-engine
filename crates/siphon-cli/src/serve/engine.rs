@@ -1025,6 +1025,23 @@ fn start_single(
     if options.backend == siphon::BackendKind::Vulkan {
         return start_vulkan_dispatch(options, stop);
     }
+    if options.backend == siphon::BackendKind::Rocm {
+        #[cfg(target_os = "linux")]
+        {
+            return match ModelRegistry::resolve_dir(&options.model_dir)? {
+                ArchDispatch::GenericDecoder(spec) => {
+                    registry::start_generic_rocm(options, stop, &spec)
+                }
+                other => anyhow::bail!(
+                    "ROCm serving currently supports generic decoder checkpoints (got {other:?})"
+                ),
+            };
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            anyhow::bail!("--backend rocm requires Linux with an AMD ROCm GPU");
+        }
+    }
 
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     {

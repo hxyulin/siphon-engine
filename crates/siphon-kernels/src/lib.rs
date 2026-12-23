@@ -57,11 +57,11 @@ pub use laminar_core::dsl::{
     build_t16_metal_pair_lut_8k_raw_bytes_gauss, build_t16_metal_pair_lut_bytes,
     build_t16_metal_pair_lut_bytes_gauss, canonical_core_programs,
     emit_canonical_decoder_cuda_source, emit_canonical_decoder_metal_source,
-    emit_canonical_decoder_vulkan_shaders, emit_canonical_rust_param_structs,
-    emit_dosa_indexer_cuda_source, emit_dosa_indexer_metal_source, emit_turboquant_cuda_source,
-    emit_turboquant_metal_source, select_canonical_decoder_programs, t16_decode_i8,
-    t16_f32_to_ue4m4, t16_gauss_decode_i8, t16_ue4m4_to_f16_bits, t16_ue4m4_to_f32,
-    verify_lowered_source,
+    emit_canonical_decoder_rocm_source, emit_canonical_decoder_vulkan_shaders,
+    emit_canonical_rust_param_structs, emit_dosa_indexer_cuda_source,
+    emit_dosa_indexer_metal_source, emit_turboquant_cuda_source, emit_turboquant_metal_source,
+    select_canonical_decoder_programs, t16_decode_i8, t16_f32_to_ue4m4, t16_gauss_decode_i8,
+    t16_ue4m4_to_f16_bits, t16_ue4m4_to_f32, verify_lowered_source,
 };
 pub use nvrtc::{CudaJitCompiler, ENV_JIT_COMPILER, ENV_NVRTC_PATH, nvrtc_version};
 pub use profile::{

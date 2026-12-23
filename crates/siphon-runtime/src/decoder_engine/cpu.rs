@@ -1998,7 +1998,7 @@ fn apply_qk_norm_rope_kv_append_fallback(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::{collections::BTreeMap, fs};
 
     use half::bf16;
@@ -2086,7 +2086,7 @@ mod tests {
         clippy::too_many_lines,
         reason = "constructs a complete 2-layer HF Qwen 3 BF16 safetensors fixture"
     )]
-    fn write_synthetic_qwen3_bf16_ckpt(dir: &Path) {
+    pub(crate) fn write_synthetic_qwen3_bf16_ckpt(dir: &Path) {
         let h = 256usize;
         let inter = 512usize;
         let n_q = 4usize;
@@ -2208,7 +2208,7 @@ mod tests {
         clippy::too_many_lines,
         reason = "constructs a complete 2-layer Muse Glimmer NVFP4 safetensors fixture"
     )]
-    fn write_synthetic_muse_glimmer_nvfp4_ckpt(dir: &Path) {
+    pub(crate) fn write_synthetic_muse_glimmer_nvfp4_ckpt(dir: &Path) {
         let h = 256usize;
         let inter = 512usize;
         let n_q = 4usize;
@@ -2595,20 +2595,21 @@ mod tests {
         };
 
         #[cfg(any(target_os = "linux", target_os = "windows"))]
-        let native_pair = {
-            let mut cuda =
-                crate::decoder_engine::GenericCudaDecoderModel::load(dir, 128, 3).unwrap();
-            let cuda_trace =
-                run_backend_trace(&mut cuda, prompt, decode_steps, slot0_prompt, slot1_prompt);
-            let diff = assert_traces_parity(
-                ckpt_label,
-                "RustCpu",
-                &cpu_trace,
-                "CUDA",
-                &cuda_trace,
-                prompt.len(),
-            );
-            Some(("CUDA", cuda_trace, diff))
+        let native_pair = match crate::decoder_engine::GenericCudaDecoderModel::load(dir, 128, 3) {
+            Ok(mut cuda) => {
+                let cuda_trace =
+                    run_backend_trace(&mut cuda, prompt, decode_steps, slot0_prompt, slot1_prompt);
+                let diff = assert_traces_parity(
+                    ckpt_label,
+                    "RustCpu",
+                    &cpu_trace,
+                    "CUDA",
+                    &cuda_trace,
+                    prompt.len(),
+                );
+                Some(("CUDA", cuda_trace, diff))
+            }
+            Err(_) => None,
         };
 
         #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]

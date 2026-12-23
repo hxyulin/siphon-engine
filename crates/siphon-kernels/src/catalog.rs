@@ -763,6 +763,7 @@ pub fn plan_units(
     let arch = target.to_laminar_arch();
     match target.backend() {
         EngineBackend::Cuda => plan_cuda_units(profile, arch),
+        EngineBackend::Rocm => plan_portable_units(profile, arch, "rocm"),
         EngineBackend::Metal => plan_metal_units(profile, arch),
         EngineBackend::Vulkan => plan_portable_units(profile, arch, "vulkan"),
         EngineBackend::Cpu => plan_portable_units(profile, arch, "cpu"),

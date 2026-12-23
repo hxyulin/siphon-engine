@@ -21,6 +21,8 @@ const DECODE_FLOOR: f64 = 20.0;
 pub(super) enum Backend {
     /// CUDA on NVIDIA GPUs under Linux and Windows.
     Cuda,
+    /// Native AMD ROCm / HIP under Linux.
+    Rocm,
     /// Native Apple Silicon Metal under macOS.
     Metal,
     /// Cross-platform Vulkan 1.3 compute (requires `--features vulkan`).
@@ -43,6 +45,7 @@ impl Backend {
     fn is_supported_on(self, native: Option<Self>) -> bool {
         match self {
             Self::Cpu => true,
+            Self::Rocm => cfg!(target_os = "linux"),
             Self::Vulkan => cfg!(feature = "vulkan"),
             Self::Cuda | Self::Metal => native == Some(self),
         }
@@ -51,6 +54,7 @@ impl Backend {
     const fn to_kind(self) -> siphon::BackendKind {
         match self {
             Self::Cuda => siphon::BackendKind::Cuda,
+            Self::Rocm => siphon::BackendKind::Rocm,
             Self::Metal => siphon::BackendKind::Metal,
             Self::Vulkan => siphon::BackendKind::Vulkan,
             Self::Cpu => siphon::BackendKind::Cpu,
@@ -60,6 +64,7 @@ impl Backend {
     pub(super) fn name(self) -> &'static str {
         match self {
             Self::Cuda => "CUDA",
+            Self::Rocm => "ROCm",
             Self::Metal => "Metal",
             Self::Vulkan => "Vulkan",
             Self::Cpu => "CPU",
@@ -548,6 +553,7 @@ impl Args {
         if !backend.is_supported_on(native) {
             let platform = match backend {
                 Backend::Cuda => "Linux or Windows with an NVIDIA GPU",
+                Backend::Rocm => "Linux with an AMD ROCm GPU",
                 Backend::Metal => "macOS with Apple Silicon",
                 Backend::Vulkan => "building siphon with `--features vulkan`",
                 Backend::Cpu => unreachable!("CPU backend is supported on all platforms"),

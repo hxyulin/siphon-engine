@@ -39,7 +39,7 @@ struct Args {
         visible_alias = "device",
         value_name = "BACKEND",
         default_value = "auto",
-        value_parser = ["auto", "cuda", "metal", "vulkan", "cpu"]
+        value_parser = ["auto", "cuda", "rocm", "hip", "metal", "vulkan", "cpu"]
     )]
     backend: String,
     /// Speculative decoding mode (`auto`, `none`, `dflash2`, `dspark`, `dfly2`, `lookup`).
@@ -107,6 +107,7 @@ fn resolve_backend(raw: &str) -> Result<BackendKind> {
             }
         }
         "cuda" => Ok(BackendKind::Cuda),
+        "rocm" | "hip" => Ok(BackendKind::Rocm),
         "metal" => Ok(BackendKind::Metal),
         "vulkan" => Ok(BackendKind::Vulkan),
         "cpu" => Ok(BackendKind::Cpu),

@@ -337,6 +337,16 @@ impl Gpu {
     /// Returns an error if the CUDA device or stream cannot be opened, or (under
     /// `--features aot-embed`) if the device's compute capability differs from the embedded cubins.
     pub fn new(ordinal: usize) -> anyhow::Result<Self> {
+        // Guard against `cudarc::driver::CudaContext::new` panicking on non-NVIDIA Linux hosts
+        // where `libcuda.so.1` is absent (e.g. AMD ROCm or Intel Vulkan-only machines).
+        #[cfg(target_os = "linux")]
+        // SAFETY: Probing whether the NVIDIA driver shared library is present before invoking cudarc.
+        if unsafe { libloading::Library::new("libcuda.so.1") }
+            .or_else(|_| unsafe { libloading::Library::new("libcuda.so") })
+            .is_err()
+        {
+            anyhow::bail!("NVIDIA CUDA driver (libcuda.so.1) not available on this host");
+        }
         let ctx =
             CudaContext::new(ordinal).with_context(|| format!("opening CUDA device {ordinal}"))?;
         let caps = GpuArchCaps::detect_from_context(&ctx, ordinal)?;

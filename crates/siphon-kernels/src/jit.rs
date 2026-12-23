@@ -573,6 +573,19 @@ fn compile_or_fetch_unit(
                     *fast_math,
                 )?;
             }
+            EngineTarget::Rocm { .. } => {
+                let src = fs::read_to_string(&unit.source_path).with_context(|| {
+                    format!("reading HIP source {}", unit.source_path.display())
+                })?;
+                let bytes = laminar_runtime::rocm::compile_hsaco_hiprtc(
+                    &src,
+                    target.to_laminar_arch(),
+                    &[],
+                )?;
+                fs::write(&artifact_path, &bytes).with_context(|| {
+                    format!("writing compiled hsaco {}", artifact_path.display())
+                })?;
+            }
             EngineTarget::Metal => {
                 compile_metal_library(&unit.source_path, &artifact_path)?;
             }
@@ -620,6 +633,16 @@ fn detect_compiler_signature(target: &EngineTarget) -> String {
                 .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
                 .unwrap_or_default();
             sha256_hex(format!("nvcc|{ver}|{arch}|{cluster16}|{fast_math}").as_bytes())
+        }
+        EngineTarget::Rocm { arch } => {
+            let ver = Command::new("hipcc")
+                .arg("--version")
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                .unwrap_or_default();
+            sha256_hex(format!("rocm|{ver}|{arch}").as_bytes())
         }
         EngineTarget::Metal => {
             let mut cmd = Command::new("xcrun");
@@ -817,6 +840,7 @@ fn write_jit_manifest(
                     "cu"
                 }
             }
+            EngineBackend::Rocm => "hsaco",
             EngineBackend::Metal => "metallib",
             EngineBackend::Vulkan => "spv",
             EngineBackend::Cpu => "cpp",

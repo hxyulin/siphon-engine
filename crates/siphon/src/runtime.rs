@@ -9,6 +9,8 @@
 pub enum BackendKind {
     /// NVIDIA CUDA on Linux/Windows (`siphon-runtime`).
     Cuda,
+    /// AMD ROCm / HIP on Linux (`siphon-runtime::decoder_engine::RocmDecoderBackend`).
+    Rocm,
     /// Apple Silicon Metal on macOS (`siphon-runtime::metal`).
     Metal,
     /// Cross-platform Vulkan 1.3 compute (`siphon-runtime::decoder_engine::VulkanDecoderBackend`).
@@ -23,6 +25,7 @@ impl BackendKind {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Cuda => "CUDA",
+            Self::Rocm => "ROCm",
             Self::Metal => "Metal",
             Self::Vulkan => "Vulkan",
             Self::Cpu => "CPU",

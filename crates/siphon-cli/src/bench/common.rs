@@ -450,7 +450,7 @@ pub(super) fn run_generic_pipeline_bench(args: &Args, backend: siphon::BackendKi
     let spec = DecoderArchSpec::from_hf_config_json(&args.model_dir)
         .with_context(|| format!("loading model config from {}", args.model_dir.display()))?;
     let max_batch_limit = match backend {
-        siphon::BackendKind::Cuda | siphon::BackendKind::Cpu => 16,
+        siphon::BackendKind::Cuda | siphon::BackendKind::Rocm | siphon::BackendKind::Cpu => 16,
         siphon::BackendKind::Metal | siphon::BackendKind::Vulkan => 8,
     };
     let load_opts = resolve_generic_load_opts(args, &spec, max_batch_limit);

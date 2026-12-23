@@ -248,6 +248,27 @@ pub(super) fn start_generic_cpu(
     })
 }
 
+/// Loads any standard dense or MoE HF checkpoint on native AMD ROCm / HIP via
+/// `GenericRocmDecoderModel` and spawns Siphon's continuous-batching serving worker thread.
+#[cfg(target_os = "linux")]
+pub(super) fn start_generic_rocm(
+    options: &Options,
+    stop: Vec<u32>,
+    spec: &DecoderArchSpec,
+) -> Result<Engine> {
+    use anyhow::Context as _;
+    use siphon_runtime::decoder_engine::GenericRocmDecoderModel;
+
+    let arch_name = spec.arch_name.clone();
+    start_generic_engine("siphon-generic-rocm", "ROCm", options, stop, move |opts| {
+        let capacity = opts.capacity.unwrap_or(16_384).max(2048);
+        let streams = opts.streams.clamp(1, 16);
+        let model = GenericRocmDecoderModel::load(&opts.model_dir, capacity, streams)
+            .with_context(|| format!("loading generic ROCm model `{arch_name}`"))?;
+        Ok((model, String::new()))
+    })
+}
+
 /// Loads any standard dense HF checkpoint on cross-platform Vulkan 1.3 via
 /// `GenericVulkanDecoderModel` and spawns Siphon's continuous-batching serving worker thread.
 #[cfg(feature = "vulkan")]
@@ -427,6 +448,10 @@ pub(crate) struct PipelineLoadConfig<'a> {
     pub peer_specs: &'a [laminar_core::graph::placement::HostHardwareSpec],
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "dispatches local pipeline stage creation across CUDA, ROCm, Metal, Vulkan, and CPU backends"
+)]
 fn spawn_one_local_stage(
     cfg: &PipelineLoadConfig<'_>,
     idx: usize,
@@ -498,6 +523,29 @@ fn spawn_one_local_stage(
             {
                 let _ = (dir, name, capacity, max_batch, kv_mode, wire_fmt);
                 anyhow::bail!("CUDA pipeline stage requires Linux or Windows with an NVIDIA GPU");
+            }
+        }
+        siphon::BackendKind::Rocm => {
+            #[cfg(target_os = "linux")]
+            {
+                LocalChannelTransport::spawn_async(
+                    name,
+                    move || {
+                        let opts = DecoderLoadOptions::bf16(capacity, max_batch)
+                            .with_kv_mode(kv_mode)
+                            .with_device(dev_ord)
+                            .with_stage(stage);
+                        siphon_runtime::decoder_engine::RocmDecoderBackend::load_with_options(
+                            &dir, opts,
+                        )
+                    },
+                    wire_fmt,
+                )
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = (dir, name, capacity, max_batch, kv_mode, wire_fmt);
+                anyhow::bail!("ROCm pipeline stage requires Linux with an AMD ROCm GPU");
             }
         }
         siphon::BackendKind::Vulkan => {
@@ -746,6 +794,7 @@ pub(super) fn start_generic_pipeline(options: &Options, stop: Vec<u32>) -> Resul
             let is_mg = spec.arch_name == "muse_glimmer";
             let (default_cap, max_streams) = match opts.backend {
                 siphon::BackendKind::Cuda => (if is_mg { 65_536 } else { 32_768 }, 16),
+                siphon::BackendKind::Rocm => (if is_mg { 32_768 } else { 16_384 }, 16),
                 siphon::BackendKind::Metal => (if is_mg { 32_768 } else { 16_384 }, 8),
                 siphon::BackendKind::Vulkan => (16_384, 8),
                 siphon::BackendKind::Cpu => (8_192, 16),

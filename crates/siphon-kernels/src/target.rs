@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 pub enum EngineBackend {
     /// NVIDIA CUDA (`.cu` -> `.cubin`).
     Cuda,
+    /// AMD ROCm / HIP (`.hip` -> `.hsaco`).
+    Rocm,
     /// Apple Silicon Metal / Metal 4.1 MPP (`.metal` -> `.metallib`).
     Metal,
     /// Cross-vendor Vulkan 1.3 compute (`.comp` GLSL 4.60 -> `.spv` SPIR-V).
@@ -25,11 +27,14 @@ impl EngineBackend {
     pub fn parse(raw: &str) -> anyhow::Result<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "cuda" => Ok(Self::Cuda),
+            "rocm" | "hip" => Ok(Self::Rocm),
             "metal" => Ok(Self::Metal),
             "vulkan" | "vk" => Ok(Self::Vulkan),
             "cpu" => Ok(Self::Cpu),
             other => {
-                bail!("unknown kernel backend `{other}`; expected cuda, metal, vulkan, or cpu")
+                bail!(
+                    "unknown kernel backend `{other}`; expected cuda, rocm, metal, vulkan, or cpu"
+                )
             }
         }
     }
@@ -39,6 +44,7 @@ impl EngineBackend {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Cuda => "cuda",
+            Self::Rocm => "rocm",
             Self::Metal => "metal",
             Self::Vulkan => "vulkan",
             Self::Cpu => "cpu",
@@ -101,6 +107,11 @@ pub enum EngineTarget {
         cluster16: bool,
         /// Whether `--use_fast_math` is enabled.
         fast_math: bool,
+    },
+    /// AMD ROCm / HIP GPU architecture (e.g. `"gfx1201"` for RX 9070 XT).
+    Rocm {
+        /// HIP `--offload-arch` value (e.g. `"gfx1201"`).
+        arch: String,
     },
     /// Apple Silicon Metal GPU (Metal 3.x / Metal 4.1 MPP).
     Metal,
@@ -202,6 +213,9 @@ impl EngineTarget {
                 };
                 Ok(Self::cuda(arch, cluster16, false))
             }
+            EngineBackend::Rocm => Ok(Self::Rocm {
+                arch: arch_override.unwrap_or("gfx1201").to_owned(),
+            }),
             EngineBackend::Metal => Ok(Self::Metal),
             EngineBackend::Vulkan => Ok(Self::Vulkan),
             EngineBackend::Cpu => {
@@ -224,6 +238,7 @@ impl EngineTarget {
     pub const fn backend(&self) -> EngineBackend {
         match self {
             Self::Cuda { .. } => EngineBackend::Cuda,
+            Self::Rocm { .. } => EngineBackend::Rocm,
             Self::Metal => EngineBackend::Metal,
             Self::Vulkan => EngineBackend::Vulkan,
             Self::Cpu { .. } => EngineBackend::Cpu,
@@ -235,6 +250,7 @@ impl EngineTarget {
     pub fn to_laminar_arch(&self) -> TargetArch {
         match self {
             Self::Cuda { arch, .. } => cuda_arch_to_laminar(arch),
+            Self::Rocm { .. } => TargetArch::RocmGfx1201,
             Self::Metal => TargetArch::Metal,
             Self::Vulkan => TargetArch::VulkanCoopMat,
             Self::Cpu { simd } => match simd {
@@ -271,6 +287,7 @@ impl EngineTarget {
                 u8::from(*cluster16),
                 u8::from(*fast_math)
             ),
+            Self::Rocm { arch } => format!("rocm-{arch}"),
             Self::Metal => "metal".to_owned(),
             Self::Vulkan => "vulkan".to_owned(),
             Self::Cpu { simd } => format!("cpu-{}", simd.as_str()),
@@ -282,6 +299,7 @@ impl EngineTarget {
     pub const fn source_extension(&self) -> &'static str {
         match self {
             Self::Cuda { .. } => "cu",
+            Self::Rocm { .. } => "hip",
             Self::Metal => "metal",
             Self::Vulkan => "comp",
             Self::Cpu { .. } => "cpp",
@@ -293,6 +311,7 @@ impl EngineTarget {
     pub const fn artifact_extension(&self) -> &'static str {
         match self {
             Self::Cuda { .. } => "cubin",
+            Self::Rocm { .. } => "hsaco",
             Self::Metal => "metallib",
             Self::Vulkan => "spv",
             Self::Cpu { .. } => "cpp",

@@ -22,13 +22,13 @@ struct Args {
     /// Directory containing the model configuration and weights.
     #[arg(value_name = "MODEL_DIR", value_hint = ValueHint::DirPath)]
     model_dir: PathBuf,
-    /// Execution backend (`auto`, `cuda`, `metal`, `vulkan`, or `cpu`).
+    /// Execution backend (`auto`, `cuda`, `rocm`, `metal`, `vulkan`, or `cpu`).
     #[arg(
         long,
         visible_alias = "device",
         value_name = "BACKEND",
         default_value = "auto",
-        value_parser = ["auto", "cuda", "metal", "vulkan", "cpu"],
+        value_parser = ["auto", "cuda", "rocm", "hip", "metal", "vulkan", "cpu"],
         help_heading = "Execution and backend"
     )]
     backend: String,
@@ -450,6 +450,16 @@ fn resolve_bench_backend(requested: &str) -> anyhow::Result<siphon::BackendKind>
                 )
             }
         }
+        "rocm" | "hip" => {
+            #[cfg(target_os = "linux")]
+            {
+                Ok(siphon::BackendKind::Rocm)
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                anyhow::bail!("--backend rocm requires Linux with an AMD ROCm GPU")
+            }
+        }
         "cuda" => {
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             {
@@ -489,6 +499,23 @@ fn run_cpu(args: &Args) -> anyhow::Result<()> {
         batch,
     )?;
     common::run_generic_decoder_bench(args, &mut model)
+}
+
+#[cfg(target_os = "linux")]
+fn run_rocm(args: &Args) -> anyhow::Result<()> {
+    let batch = args.batch.clamp(1, 16);
+    let capacity = args.capacity.unwrap_or(4096);
+    let mut model = siphon_runtime::decoder_engine::GenericRocmDecoderModel::load(
+        &args.model_dir,
+        capacity,
+        batch,
+    )?;
+    common::run_generic_decoder_bench(args, &mut model)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn run_rocm(_args: &Args) -> anyhow::Result<()> {
+    anyhow::bail!("--backend rocm requires Linux with an AMD ROCm GPU")
 }
 
 #[cfg(feature = "vulkan")]
@@ -564,6 +591,9 @@ pub fn run(mut matches: ArgMatches) -> anyhow::Result<()> {
     }
     if args.backend == "vulkan" {
         return run_vulkan(&args);
+    }
+    if args.backend == "rocm" || args.backend == "hip" {
+        return run_rocm(&args);
     }
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     {

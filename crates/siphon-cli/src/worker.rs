@@ -40,7 +40,7 @@ struct Args {
         visible_alias = "device",
         value_name = "BACKEND",
         default_value = "auto",
-        value_parser = ["auto", "cuda", "metal", "vulkan", "cpu"]
+        value_parser = ["auto", "cuda", "rocm", "hip", "metal", "vulkan", "cpu"]
     )]
     backend: String,
     /// Device ordinal on multi-GPU hosts (e.g. CUDA GPU index).
@@ -305,6 +305,10 @@ fn run_dsv41_stage0_worker(
 }
 
 /// Runs `siphon worker` for arguments parsed by [`command`].
+#[expect(
+    clippy::too_many_lines,
+    reason = "parses CLI args and runs remote pipeline worker stage across CUDA, ROCm, Metal, Vulkan, and CPU"
+)]
 pub fn run(mut matches: ArgMatches) -> Result<()> {
     let kv_explicit = matches.value_source("kv") == Some(clap::parser::ValueSource::CommandLine);
     let args = Args::from_arg_matches_mut(&mut matches)?;
@@ -375,6 +379,21 @@ pub fn run(mut matches: ArgMatches) -> Result<()> {
             {
                 let _ = (load_opts, transport);
                 bail!("--backend cuda requires Linux or Windows with an NVIDIA GPU");
+            }
+        }
+        "rocm" | "hip" => {
+            #[cfg(target_os = "linux")]
+            {
+                let backend =
+                    siphon_runtime::decoder_engine::RocmDecoderBackend::load_with_options(
+                        &model_dir, load_opts,
+                    )?;
+                serve_backend(&args, transport, backend)
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = (load_opts, transport);
+                bail!("--backend rocm requires Linux with an AMD ROCm GPU");
             }
         }
         "vulkan" => {

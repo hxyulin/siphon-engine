@@ -118,6 +118,10 @@ pub fn render_unit_source(
                     format!("laminar emit_canonical_decoder_cuda_source({stem}, {arch})")
                 })
             }
+            EngineBackend::Rocm => laminar_core::dsl::emit_canonical_decoder_rocm_source(
+                spec, arch,
+            )
+            .with_context(|| format!("laminar emit_canonical_decoder_rocm_source({stem}, {arch})")),
             EngineBackend::Metal => emit_canonical_decoder_metal_source(spec)
                 .with_context(|| format!("laminar emit_canonical_decoder_metal_source({stem})")),
             EngineBackend::Vulkan => bail!(
@@ -146,6 +150,8 @@ pub fn render_unit_source(
         KernelUnit::Programs { stem, programs } => match backend {
             EngineBackend::Cuda => emit_cuda_bundle(programs, arch)
                 .with_context(|| format!("laminar emit_cuda_bundle({stem}, {arch})")),
+            EngineBackend::Rocm => laminar_core::dsl::emit_rocm_bundle(programs, arch)
+                .with_context(|| format!("laminar emit_rocm_bundle({stem}, {arch})")),
             EngineBackend::Metal => emit_metal_bundle(programs)
                 .with_context(|| format!("laminar emit_metal_bundle({stem})")),
             EngineBackend::Vulkan => {

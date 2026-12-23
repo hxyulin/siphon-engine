@@ -116,6 +116,8 @@ pub use decoder_engine::{
     serve_rdma_stage_worker, serve_rdma_stage_worker_forever, serve_tcp_stage_worker,
     serve_tcp_stage_worker_forever,
 };
+#[cfg(target_os = "linux")]
+pub use decoder_engine::{GenericRocmDecoderModel, RocmDecoderBackend};
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub use decoder_engine::{GenericTpCudaDecoderModel, TpCudaDecoderBackend};
 #[cfg(feature = "vulkan")]

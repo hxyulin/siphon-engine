@@ -26,6 +26,8 @@ mod dflash_slots;
 mod metal;
 pub mod pipeline;
 pub mod rdma;
+#[cfg(target_os = "linux")]
+mod rocm;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod tp_cuda;
 pub mod transport;
@@ -63,6 +65,8 @@ pub use self::rdma::{
     RdmaStageTransport, RdmaTransport, probe_rdma_devices, serve_rdma_stage_worker,
     serve_rdma_stage_worker_forever,
 };
+#[cfg(target_os = "linux")]
+pub use self::rocm::{GenericRocmDecoderModel, RocmDecoderBackend};
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub use self::tp_cuda::{GenericTpCudaDecoderModel, TpCudaDecoderBackend};
 pub use self::transport::{
