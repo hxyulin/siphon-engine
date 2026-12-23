@@ -123,6 +123,13 @@ pub trait BatchModel {
     /// Whether slot 0 has an attached speculative drafter (MTP, DFlash 2, etc.).
     fn has_spec(&self) -> bool;
 
+    /// Returns `true` when the drafter state of every slot stays complete through
+    /// [`Self::step_batch`], so [`Self::spec_step_solo`] works on any slot that runs alone.
+    /// Otherwise only slot 0 can speculate, and only until its first [`Self::step_batch`].
+    fn solo_spec_any_slot(&self) -> bool {
+        false
+    }
+
     /// Validates and converts request-level [`SamplingParams`] into backend parameters.
     fn make_sampling(&self, sampling: SamplingParams) -> anyhow::Result<Self::Sampling>;
 
@@ -193,15 +200,17 @@ pub trait BatchModel {
         0
     }
 
-    /// Runs one speculative decode step on slot 0 when running solo with a synced drafter.
-    fn spec_step_slot0(
+    /// Runs one speculative decode step on `slot` when running solo with a synced drafter.
+    /// `slot` is always 0 unless [`Self::solo_spec_any_slot`] returns `true`.
+    fn spec_step_solo(
         &mut self,
+        slot: usize,
         token: u32,
         max_remaining: usize,
         sampling: Self::Sampling,
     ) -> anyhow::Result<SpecStepOutput>;
 
-    /// Returns `true` when [`Self::spec_step_slot0`] uses a separate solo drafter (e.g. DFlash 2)
+    /// Returns `true` when [`Self::spec_step_solo`] uses a separate solo drafter (e.g. DFlash 2)
     /// that does not advance the multi-stream [`Self::step_batch_spec`] drafter (e.g. MTP).
     fn solo_spec_desyncs_batch_spec(&self) -> bool {
         false

@@ -896,8 +896,9 @@ impl<B: Mistral5Backend> BatchModel for Mistral5Engine<B> {
         if slot == 0 { self.pos } else { 0 }
     }
 
-    fn spec_step_slot0(
+    fn spec_step_solo(
         &mut self,
+        _slot: usize,
         token: u32,
         max_remaining: usize,
         sampling: Self::Sampling,
@@ -1407,7 +1408,7 @@ mod tests {
             .prefill_slot_cached(0, &p1, &p1, &[], &[], greedy)
             .unwrap();
         assert_eq!(r1.cached_tokens, 0);
-        let _ = eng.spec_step_slot0(r1.first_token, 4, greedy).unwrap();
+        let _ = eng.spec_step_solo(0, r1.first_token, 4, greedy).unwrap();
         let turn1_len = eng.slot_position(0);
         assert!(turn1_len > p1.len());
         let turn1_tokens = eng.live_tokens.clone();

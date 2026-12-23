@@ -690,7 +690,7 @@ impl CudaDecoderBackend {
         let logit_rows = scratch.logit_rows;
         let dflash = opts
             .dflash_dir
-            .map(|dir| Dflash2CudaState::load(stream, dir, &spec, max_chunk))
+            .map(|dir| Dflash2CudaState::load(stream, dir, &spec, max_chunk, max_batch))
             .transpose()?;
         if let Some(df) = dflash.as_ref() {
             ensure!(
@@ -941,6 +941,51 @@ impl CudaDecoderBackend {
         })
     }
 
+    /// Commits `slot`'s tap backlog, if it has one, into its drafter KV rings.
+    fn flush_dflash_backlog(&mut self, slot: usize) -> Result<()> {
+        match self.dflash.as_mut().and_then(|df| df.take_backlog(slot)) {
+            Some((pos0, n_toks)) => self.commit_dflash_taps(true, slot, pos0, n_toks),
+            None => Ok(()),
+        }
+    }
+
+    fn commit_dflash_taps(
+        &mut self,
+        from_backlog: bool,
+        slot: usize,
+        pos0: usize,
+        n_toks: usize,
+    ) -> Result<()> {
+        let Some(df) = self.dflash.as_mut() else {
+            return Ok(());
+        };
+        let df_kernels = self
+            .kernels
+            .dflash
+            .as_ref()
+            .context("DFlash-2 CUDA kernels not loaded")?;
+        let stream = self.gpu.stream();
+        // Target scratch buffers (`residual`, `normed`, `q_buf`, `gate_buf`) are dead here and
+        // reused for `ctx_hidden`, `fc` output, `ctx_k_tmp`, and `ctx_v_tmp`.
+        df.commit_context(
+            stream,
+            &self.kernels,
+            df_kernels,
+            self.residual.device_ptr(stream).0,
+            self.normed.device_ptr(stream).0,
+            self.q_buf.device_ptr(stream).0,
+            self.gate_buf.device_ptr(stream).0,
+            self.use_w4a4,
+            &self.act_q_u8,
+            &self.act_q_sc,
+            &self.act_q_outer,
+            from_backlog,
+            slot,
+            pos0,
+            n_toks,
+        )
+    }
+
     fn actual_allocated_vram_bytes(&self) -> usize {
         self.total_weight_bytes
             + self
@@ -1172,7 +1217,7 @@ impl CudaDecoderBackend {
                         batch: n_toks,
                         single_slot_kv: n_toks == 1,
                         n_splits_global,
-                        capture_taps: false,
+                        capture_taps: self.dflash.is_some(),
                         run_argmax,
                     },
                     pos_host,
@@ -2977,8 +3022,7 @@ impl CudaDecoderBackend {
             }
         }
 
-        let capture_taps = self.dflash.is_some()
-            && matches!(kv_mode, DecoderKvAddressing::SingleSlot { slot: 0, .. });
+        let capture_taps = self.dflash.is_some();
         let mut pre_normed_ready = false;
 
         for local_l in 0..self.layers.len() {
@@ -3873,47 +3917,41 @@ impl DecoderBackend for CudaDecoderBackend {
         self.dflash.as_ref().map(Dflash2CudaState::spec)
     }
 
-    fn set_dflash_ctx_len(&mut self, ctx_len: usize) {
+    fn set_dflash_ctx_len(&mut self, slot: usize, ctx_len: usize) {
         if let Some(df) = self.dflash.as_mut() {
-            df.set_ctx_len(ctx_len);
+            df.set_ctx_len(slot, ctx_len);
         }
     }
 
-    fn commit_dflash_context(&mut self, pos0: usize, n_toks: usize) -> Result<()> {
-        let Some(df) = self.dflash.as_mut() else {
-            return Ok(());
-        };
-        let df_kernels = self
-            .kernels
-            .dflash
-            .as_ref()
-            .context("DFlash-2 CUDA kernels not loaded")?;
-        let stream = self.gpu.stream();
-        // Target scratch buffers (`residual`, `normed`, `q_buf`, `gate_buf`) are dead here and
-        // reused for `ctx_hidden`, `fc` output, `ctx_k_tmp`, and `ctx_v_tmp`.
-        df.commit_context(
-            stream,
-            &self.kernels,
-            df_kernels,
-            self.residual.device_ptr(stream).0,
-            self.normed.device_ptr(stream).0,
-            self.q_buf.device_ptr(stream).0,
-            self.gate_buf.device_ptr(stream).0,
-            self.use_w4a4,
-            &self.act_q_u8,
-            &self.act_q_sc,
-            &self.act_q_outer,
-            pos0,
-            n_toks,
-        )
+    fn stash_dflash_taps(&mut self, slots: &[usize], positions: &[usize]) -> Result<()> {
+        for (row, (&slot, &pos)) in slots.iter().zip(positions).enumerate() {
+            let Some(df) = self.dflash.as_ref() else {
+                return Ok(());
+            };
+            if df.must_flush_before(slot, pos) {
+                self.flush_dflash_backlog(slot)?;
+            }
+            let stream = self.gpu.stream();
+            if let Some(df) = self.dflash.as_mut() {
+                df.stash_tap_row(stream, row, slot, pos)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn commit_dflash_context(&mut self, slot: usize, pos0: usize, n_toks: usize) -> Result<()> {
+        self.flush_dflash_backlog(slot)?;
+        self.commit_dflash_taps(false, slot, pos0, n_toks)
     }
 
     fn draft_dflash_block(
         &mut self,
+        slot: usize,
         anchor: u32,
         temp: f32,
         rng: &mut u64,
     ) -> Result<Dflash2DraftStep> {
+        self.flush_dflash_backlog(slot)?;
         let df = self
             .dflash
             .as_mut()
@@ -3947,6 +3985,7 @@ impl DecoderBackend for CudaDecoderBackend {
             &ctx,
             &mut self.embed_staging,
             self.tok_buf.as_mut(),
+            slot,
             anchor,
             temp,
             rng,
@@ -4148,14 +4187,10 @@ impl DecoderBackend for CudaDecoderBackend {
         mamba_snapshot_layout(&self.kv_caches)
     }
 
-    fn dflash_snapshot_layer_bytes(&self, slot: usize) -> Vec<usize> {
-        if slot == 0 {
-            self.dflash
-                .as_ref()
-                .map_or_else(Vec::new, Dflash2CudaState::snapshot_layer_bytes)
-        } else {
-            Vec::new()
-        }
+    fn dflash_snapshot_layer_bytes(&self) -> Vec<usize> {
+        self.dflash
+            .as_ref()
+            .map_or_else(Vec::new, Dflash2CudaState::snapshot_layer_bytes)
     }
 
     fn copy_swa_snapshot_to_host(
@@ -4171,10 +4206,9 @@ impl DecoderBackend for CudaDecoderBackend {
             snap,
             |buf, start, end, dst| stream.memcpy_dtoh(&buf.slice(start..end), dst),
         )?;
-        if slot == 0
-            && let Some(df) = self.dflash.as_ref()
-        {
-            df.copy_snapshot_to_host(stream, snap)?;
+        self.flush_dflash_backlog(slot)?;
+        if let Some(df) = self.dflash.as_ref() {
+            df.copy_snapshot_to_host(self.gpu.stream(), slot, snap)?;
         }
         Ok(())
     }
@@ -4192,10 +4226,8 @@ impl DecoderBackend for CudaDecoderBackend {
             snap,
             |src, buf, start, end| stream.memcpy_htod(src, &mut buf.slice_mut(start..end)),
         )?;
-        if slot == 0
-            && let Some(df) = self.dflash.as_mut()
-        {
-            df.restore_snapshot_from_host(stream, snap)?;
+        if let Some(df) = self.dflash.as_mut() {
+            df.restore_snapshot_from_host(stream, slot, snap)?;
         }
         Ok(())
     }

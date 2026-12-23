@@ -25,11 +25,14 @@ use crate::{
     weight_loader::{ShardIndex, load_dflash2_base_weights},
 };
 
-use super::cuda::{
-    CudaEmbedTable, GenericCudaKernels, launch_add_inplace, launch_bf16_gemm,
-    launch_bf16_gemm_small_n, launch_embed_nvfp4, launch_nvfp4_gate_up_swiglu, launch_nvfp4_linear,
-    launch_nvfp4_qkv, launch_nvfp4_w4a4_gate_up_swiglu, launch_nvfp4_w4a4_linear,
-    launch_quant_act_nvfp4, launch_rmsnorm, lcfg,
+use super::{
+    cuda::{
+        CudaEmbedTable, GenericCudaKernels, launch_add_inplace, launch_bf16_gemm,
+        launch_bf16_gemm_small_n, launch_embed_nvfp4, launch_nvfp4_gate_up_swiglu,
+        launch_nvfp4_linear, launch_nvfp4_qkv, launch_nvfp4_w4a4_gate_up_swiglu,
+        launch_nvfp4_w4a4_linear, launch_quant_act_nvfp4, launch_rmsnorm, lcfg,
+    },
+    dflash_slots::{DFLASH_BACKLOG_ROWS, DflashSlotCtx},
 };
 
 /// Canonical `laminar_*` CUDA functions required by an attached `DFlash-2` drafter.
@@ -120,7 +123,16 @@ pub(super) struct DflashCudaCtx<'a> {
     pub(super) act_q_outer: &'a CudaSlice<f32>,
 }
 
-/// Device-resident weights, SWA-2048 context KV rings, tap buffer, and draft scratch for an
+/// One request slot's `DFlash-2` context: per-layer KV rings and the tap backlog of batched steps.
+struct DflashCudaSlot {
+    kv_k: Vec<CudaSlice<u8>>,
+    kv_v: Vec<CudaSlice<u8>>,
+    /// `[DFLASH_BACKLOG_ROWS, 5, hidden]` BF16 taps, in the same layout as `packed_taps`.
+    backlog: CudaSlice<u8>,
+    ctx: DflashSlotCtx,
+}
+
+/// Device-resident weights, per-slot context KV rings, tap buffer, and draft scratch for an
 /// attached `DFlash-2` speculative drafter on NVIDIA CUDA.
 pub(super) struct Dflash2CudaState {
     pub(super) cfg: MuseGlimmerDflashConfig,
@@ -129,8 +141,7 @@ pub(super) struct Dflash2CudaState {
     sel_pred_cb: Vec<u16>,
     /// Host-resident candidate selector successor codebook (`[vocab, 256]` BF16, `0 B` VRAM).
     sel_succ_cb: Vec<u16>,
-    kv_k: Vec<CudaSlice<u8>>,
-    kv_v: Vec<CudaSlice<u8>>,
+    slots: Vec<DflashCudaSlot>,
     packed_taps: CudaSlice<u8>,
     blk_h: CudaSlice<u8>,
     blk_norm: CudaSlice<u8>,
@@ -149,7 +160,6 @@ pub(super) struct Dflash2CudaState {
     top_ids: CudaSlice<u32>,
     top_vals: CudaSlice<f32>,
     h_proj: CudaSlice<u8>,
-    ctx_len: usize,
     total_bytes: usize,
 }
 
@@ -159,6 +169,7 @@ impl Dflash2CudaState {
         dir: &Path,
         target_spec: &DecoderArchSpec,
         max_chunk: usize,
+        max_batch: usize,
     ) -> Result<Self> {
         let t0 = Instant::now();
         let cfg = MuseGlimmerDflashConfig::load_for_spec(dir, target_spec)?;
@@ -185,12 +196,21 @@ impl Dflash2CudaState {
         let host_cb_bytes = (sel_pred_cb.len() + sel_succ_cb.len()) * 2;
 
         let ring_bytes = cfg.sliding_window * kv_w * 2;
-        let mut kv_k = Vec::with_capacity(cfg.num_hidden_layers);
-        let mut kv_v = Vec::with_capacity(cfg.num_hidden_layers);
-        for _ in 0..cfg.num_hidden_layers {
-            kv_k.push(stream.alloc_zeros::<u8>(ring_bytes)?);
-            kv_v.push(stream.alloc_zeros::<u8>(ring_bytes)?);
-        }
+        let alloc_rings = || {
+            (0..cfg.num_hidden_layers)
+                .map(|_| Ok(stream.alloc_zeros::<u8>(ring_bytes)?))
+                .collect::<Result<Vec<_>>>()
+        };
+        let slots = (0..max_batch)
+            .map(|_| {
+                Ok(DflashCudaSlot {
+                    kv_k: alloc_rings()?,
+                    kv_v: alloc_rings()?,
+                    backlog: stream.alloc_zeros::<u8>(DFLASH_BACKLOG_ROWS * 5 * h * 2)?,
+                    ctx: DflashSlotCtx::default(),
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
         let b = cfg.block_size;
         let n_slots = cfg.num_draft_tokens();
         let mlp_gate_up_len = if cfg.is_nvfp4 { 1 } else { b * inter * 2 };
@@ -211,8 +231,7 @@ impl Dflash2CudaState {
             weights,
             sel_pred_cb,
             sel_succ_cb,
-            kv_k,
-            kv_v,
+            slots,
             packed_taps: stream.alloc_zeros::<u8>(max_chunk * 5 * h * 2)?,
             blk_h: stream.alloc_zeros::<u8>(b * h * 2)?,
             blk_norm: stream.alloc_zeros::<u8>(b * h * 2)?,
@@ -231,7 +250,6 @@ impl Dflash2CudaState {
             top_ids: stream.alloc_zeros::<u32>(n_slots * 16)?,
             top_vals: stream.alloc_zeros::<f32>(n_slots * 16)?,
             h_proj: stream.alloc_zeros::<u8>(n_slots * 256 * 2)?,
-            ctx_len: 0,
             total_bytes,
         })
     }
@@ -246,14 +264,54 @@ impl Dflash2CudaState {
         dflash2_spec_from_config(&self.cfg)
     }
 
+    /// Records a reset, a rewind, or a restored snapshot of `slot`.
     #[inline]
-    pub(super) const fn set_ctx_len(&mut self, ctx_len: usize) {
-        self.ctx_len = ctx_len;
+    pub(super) fn set_ctx_len(&mut self, slot: usize, ctx_len: usize) {
+        self.slots[slot].ctx.set_len(ctx_len);
     }
 
+    /// Whether `slot`'s backlog must be committed before the row for `pos` can be stashed.
+    #[inline]
+    pub(super) fn must_flush_before(&self, slot: usize, pos: usize) -> bool {
+        self.slots[slot].ctx.must_flush_before(pos)
+    }
+
+    /// Appends row `row` of the last forward pass's packed taps (token `pos`) to `slot`'s backlog.
+    pub(super) fn stash_tap_row(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        row: usize,
+        slot: usize,
+        pos: usize,
+    ) -> Result<()> {
+        let row_bytes = 5 * self.cfg.hidden_size * 2;
+        let state = &mut self.slots[slot];
+        let dst = state.ctx.push(pos) * row_bytes;
+        stream.memcpy_dtod(
+            &self
+                .packed_taps
+                .slice(row * row_bytes..(row + 1) * row_bytes),
+            &mut state.backlog.slice_mut(dst..dst + row_bytes),
+        )?;
+        Ok(())
+    }
+
+    /// Empties `slot`'s backlog bookkeeping and returns the `(first position, rows)` to commit.
+    #[inline]
+    pub(super) fn take_backlog(&mut self, slot: usize) -> Option<(usize, usize)> {
+        self.slots[slot].ctx.take_backlog()
+    }
+
+    /// Per-slot context bytes: KV rings and tap backlogs.
     pub(super) fn kv_vram_bytes(&self) -> usize {
-        self.kv_k.iter().map(CudaSlice::len).sum::<usize>()
-            + self.kv_v.iter().map(CudaSlice::len).sum::<usize>()
+        self.slots
+            .iter()
+            .map(|s| {
+                s.kv_k.iter().map(CudaSlice::len).sum::<usize>()
+                    + s.kv_v.iter().map(CudaSlice::len).sum::<usize>()
+                    + s.backlog.len()
+            })
+            .sum()
     }
 
     pub(super) fn scratch_vram_bytes(&self) -> usize {
@@ -278,15 +336,17 @@ impl Dflash2CudaState {
     }
 
     pub(super) fn snapshot_layer_bytes(&self) -> Vec<usize> {
-        self.kv_k.iter().map(CudaSlice::len).collect()
+        self.slots[0].kv_k.iter().map(CudaSlice::len).collect()
     }
 
     pub(super) fn copy_snapshot_to_host(
         &self,
         stream: &Arc<CudaStream>,
+        slot: usize,
         snap: &mut SwaPrefixSnapshot,
     ) -> Result<()> {
-        for (i, (k, v)) in self.kv_k.iter().zip(self.kv_v.iter()).enumerate() {
+        let state = &self.slots[slot];
+        for (i, (k, v)) in state.kv_k.iter().zip(state.kv_v.iter()).enumerate() {
             stream.memcpy_dtoh(k, &mut snap.dflash_k[i])?;
             stream.memcpy_dtoh(v, &mut snap.dflash_v[i])?;
         }
@@ -296,12 +356,17 @@ impl Dflash2CudaState {
     pub(super) fn restore_snapshot_from_host(
         &mut self,
         stream: &Arc<CudaStream>,
+        slot: usize,
         snap: &SwaPrefixSnapshot,
     ) -> Result<()> {
-        for (i, (k, v)) in self.kv_k.iter_mut().zip(self.kv_v.iter_mut()).enumerate() {
+        let state = &mut self.slots[slot];
+        for (i, (k, v)) in state.kv_k.iter_mut().zip(state.kv_v.iter_mut()).enumerate() {
             stream.memcpy_htod(&snap.dflash_k[i], k)?;
             stream.memcpy_htod(&snap.dflash_v[i], v)?;
         }
+        // The rings now hold every tap up to the snapshot's length.
+        state.ctx = DflashSlotCtx::default();
+        state.ctx.set_len(snap.tokens.len());
         Ok(())
     }
 
@@ -351,7 +416,8 @@ impl Dflash2CudaState {
     }
 
     /// Commits `n_toks` verified target hidden taps (`pos0 .. pos0 + n_toks`) through `fc`,
-    /// `hidden_norm`, and all 5 `DFlash-2` context KV rings, reusing dead target scratch buffers.
+    /// `hidden_norm`, and all 5 of `slot`'s context KV rings, reusing dead target scratch buffers.
+    /// The taps come from `slot`'s backlog if `from_backlog`, else from the last forward pass.
     #[expect(
         clippy::too_many_arguments,
         clippy::too_many_lines,
@@ -370,10 +436,19 @@ impl Dflash2CudaState {
         act_q_u8: &CudaSlice<u8>,
         act_q_sc: &CudaSlice<u8>,
         act_q_outer: &CudaSlice<f32>,
+        from_backlog: bool,
+        slot: usize,
         pos0: usize,
         n_toks: usize,
     ) -> Result<()> {
         let h = self.cfg.hidden_size;
+        let state = &self.slots[slot];
+        let taps = if from_backlog {
+            &state.backlog
+        } else {
+            &self.packed_taps
+        };
+        let taps_ptr = taps.device_ptr(stream).0;
         let w4a4_ctx = use_w4a4 && n_toks > 1 && self.cfg.is_nvfp4 && kernels.w4a4.is_some();
         let aq_u8 = act_q_u8.device_ptr(stream).0;
         let aq_sc = act_q_sc.device_ptr(stream).0;
@@ -386,7 +461,7 @@ impl Dflash2CudaState {
             launch_quant_act_nvfp4(
                 stream,
                 &w4a4.quant_act_nvfp4,
-                self.packed_taps.device_ptr(stream).0,
+                taps_ptr,
                 aq_u8,
                 aq_sc,
                 aq_out,
@@ -399,7 +474,7 @@ impl Dflash2CudaState {
                 stream,
                 kernels,
                 df_kernels,
-                self.packed_taps.device_ptr(stream).0,
+                taps_ptr,
                 &self.weights.fc,
                 normed_ptr,
                 n_toks,
@@ -481,8 +556,8 @@ impl Dflash2CudaState {
                 .arg(val_tmp_ptr)
                 .arg(lw.q_norm.device_ptr(stream).0)
                 .arg(lw.k_norm.device_ptr(stream).0)
-                .arg(self.kv_k[l].device_ptr(stream).0)
-                .arg(self.kv_v[l].device_ptr(stream).0)
+                .arg(state.kv_k[l].device_ptr(stream).0)
+                .arg(state.kv_v[l].device_ptr(stream).0)
                 .arg(pos0 as u32)
                 .arg(n_toks as u32)
                 .arg(self.cfg.num_attention_heads as u32)
@@ -506,13 +581,16 @@ impl Dflash2CudaState {
             }
         }
 
-        self.ctx_len = pos0 + n_toks;
+        if !from_backlog {
+            self.slots[slot].ctx.committed(pos0 + n_toks);
+        }
         Ok(())
     }
 
     /// Runs the 5-layer `DFlash-2` draft pass on GPU and walks the host-resident candidate
     /// selector lattice to emit `n_slots` draft tokens and their realized proposal distributions.
     #[expect(
+        clippy::too_many_arguments,
         clippy::too_many_lines,
         reason = "launches complete 5-layer DFlash-2 draft + lm_head + selector lattice on CUDA stream"
     )]
@@ -521,6 +599,7 @@ impl Dflash2CudaState {
         ctx: &DflashCudaCtx<'_>,
         embed_staging: &mut [u8],
         tok_buf: Option<&mut CudaSlice<u32>>,
+        slot: usize,
         anchor_tok: u32,
         temperature: f32,
         rng: &mut u64,
@@ -572,6 +651,8 @@ impl Dflash2CudaState {
             }
         }
 
+        let state = &self.slots[slot];
+        let ctx_len = state.ctx.len() as u32;
         let dflash_scale = 1.0_f32 / (self.cfg.head_dim as f32).sqrt();
         let n_blk_h = (b * h) as u32;
         let n_blk_inter = (b * inter) as u32;
@@ -725,9 +806,9 @@ impl Dflash2CudaState {
                 .arg(self.blk_v.device_ptr(stream).0)
                 .arg(lw.q_norm.device_ptr(stream).0)
                 .arg(lw.k_norm.device_ptr(stream).0)
-                .arg(self.kv_k[l].device_ptr(stream).0)
-                .arg(self.kv_v[l].device_ptr(stream).0)
-                .arg(self.ctx_len as u32)
+                .arg(state.kv_k[l].device_ptr(stream).0)
+                .arg(state.kv_v[l].device_ptr(stream).0)
+                .arg(ctx_len)
                 .arg(b as u32)
                 .arg(self.cfg.num_attention_heads as u32)
                 .arg(self.cfg.num_key_value_heads as u32)
@@ -756,10 +837,10 @@ impl Dflash2CudaState {
             at.arg(self.blk_q.device_ptr(stream).0)
                 .arg(self.blk_k.device_ptr(stream).0)
                 .arg(self.blk_v.device_ptr(stream).0)
-                .arg(self.kv_k[l].device_ptr(stream).0)
-                .arg(self.kv_v[l].device_ptr(stream).0)
+                .arg(state.kv_k[l].device_ptr(stream).0)
+                .arg(state.kv_v[l].device_ptr(stream).0)
                 .arg(self.blk_attn_out.device_ptr(stream).0)
-                .arg(self.ctx_len as u32)
+                .arg(ctx_len)
                 .arg(b as u32)
                 .arg(self.cfg.num_attention_heads as u32)
                 .arg(self.cfg.num_key_value_heads as u32)

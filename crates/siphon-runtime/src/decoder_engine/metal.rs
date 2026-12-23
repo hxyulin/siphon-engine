@@ -548,7 +548,7 @@ impl MetalDecoderBackend {
 
         let dflash = opts
             .dflash_dir
-            .map(|dir| Dflash2MetalState::load(&dev, dir, &spec, max_chunk))
+            .map(|dir| Dflash2MetalState::load(&dev, dir, &spec, max_chunk, max_batch))
             .transpose()?;
 
         let embed_gpu_bytes = match embed_tokens.as_ref() {
@@ -1331,8 +1331,7 @@ impl MetalDecoderBackend {
         );
         let h = self.spec.hidden;
         let vocab = self.spec.vocab;
-        let capture_taps = self.dflash.is_some()
-            && matches!(kv_mode, DecoderKvAddressing::SingleSlot { slot: 0, .. });
+        let capture_taps = self.dflash.is_some();
 
         if let DecoderKvAddressing::BatchedSlots {
             positions,
@@ -2779,25 +2778,37 @@ impl DecoderBackend for MetalDecoderBackend {
         self.dflash.as_ref().map(Dflash2MetalState::spec)
     }
 
-    fn set_dflash_ctx_len(&mut self, ctx_len: usize) {
+    fn set_dflash_ctx_len(&mut self, slot: usize, ctx_len: usize) {
         if let Some(df) = self.dflash.as_mut() {
-            df.set_ctx_len(ctx_len);
+            df.set_ctx_len(slot, ctx_len);
         }
     }
 
-    fn commit_dflash_context(&mut self, pos0: usize, n_toks: usize) -> Result<()> {
+    fn stash_dflash_taps(&mut self, slots: &[usize], positions: &[usize]) -> Result<()> {
         let Some(mut df) = self.dflash.take() else {
             return Ok(());
         };
         let res = self
             .dflash_ctx()
-            .and_then(|ctx| df.commit_context(&ctx, &self.normed, pos0, n_toks));
+            .and_then(|ctx| df.stash_taps(&ctx, &self.normed, slots, positions));
+        self.dflash = Some(df);
+        res
+    }
+
+    fn commit_dflash_context(&mut self, slot: usize, pos0: usize, n_toks: usize) -> Result<()> {
+        let Some(mut df) = self.dflash.take() else {
+            return Ok(());
+        };
+        let res = self
+            .dflash_ctx()
+            .and_then(|ctx| df.commit_context(&ctx, &self.normed, slot, pos0, n_toks));
         self.dflash = Some(df);
         res
     }
 
     fn draft_dflash_block(
         &mut self,
+        slot: usize,
         anchor_tok: u32,
         temperature: f32,
         rng: &mut u64,
@@ -2808,7 +2819,7 @@ impl DecoderBackend for MetalDecoderBackend {
             .context("draft_dflash_block called without an attached DFlash-2 drafter")?;
         let res = self
             .dflash_ctx()
-            .and_then(|ctx| df.draft_block(&ctx, &self.normed, anchor_tok, temperature, rng));
+            .and_then(|ctx| df.draft_block(&ctx, &self.normed, slot, anchor_tok, temperature, rng));
         self.dflash = Some(df);
         res
     }
@@ -2910,14 +2921,10 @@ impl DecoderBackend for MetalDecoderBackend {
         mamba_snapshot_layout(&self.kv_caches)
     }
 
-    fn dflash_snapshot_layer_bytes(&self, slot: usize) -> Vec<usize> {
-        if slot == 0 {
-            self.dflash
-                .as_ref()
-                .map_or_else(Vec::new, Dflash2MetalState::snapshot_layer_bytes)
-        } else {
-            Vec::new()
-        }
+    fn dflash_snapshot_layer_bytes(&self) -> Vec<usize> {
+        self.dflash
+            .as_ref()
+            .map_or_else(Vec::new, Dflash2MetalState::snapshot_layer_bytes)
     }
 
     fn copy_swa_snapshot_to_host(
@@ -2935,12 +2942,11 @@ impl DecoderBackend for MetalDecoderBackend {
                 Ok::<(), anyhow::Error>(())
             },
         )?;
-        if slot == 0 && self.dflash.is_some() {
-            let mut df = self.dflash.take().expect("dflash present");
+        if let Some(mut df) = self.dflash.take() {
             let flush_res = self
                 .dflash_ctx()
-                .and_then(|ctx| df.flush_pending_context(&ctx, &self.normed));
-            df.copy_snapshot_to_host(snap);
+                .and_then(|ctx| df.flush_slot(&ctx, &self.normed, slot));
+            df.copy_snapshot_to_host(slot, snap);
             self.dflash = Some(df);
             flush_res?;
         }
@@ -2962,10 +2968,8 @@ impl DecoderBackend for MetalDecoderBackend {
                 Ok::<(), anyhow::Error>(())
             },
         )?;
-        if slot == 0
-            && let Some(df) = self.dflash.as_mut()
-        {
-            df.restore_snapshot_from_host(snap);
+        if let Some(df) = self.dflash.as_mut() {
+            df.restore_snapshot_from_host(slot, snap);
         }
         Ok(())
     }

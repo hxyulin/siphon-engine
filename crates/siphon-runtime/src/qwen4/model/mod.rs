@@ -2626,8 +2626,9 @@ impl siphon::BatchModel for Qwen4Model {
         Self::max_batch_spec_verify_rows(self)
     }
 
-    fn spec_step_slot0(
+    fn spec_step_solo(
         &mut self,
+        _slot: usize,
         token: u32,
         max_remaining: usize,
         sampling: Self::Sampling,

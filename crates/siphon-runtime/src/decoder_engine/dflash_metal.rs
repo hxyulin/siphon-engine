@@ -29,7 +29,10 @@ use crate::{
     weight_loader::{ShardIndex, load_bf16_tensor, load_dflash2_base_weights},
 };
 
-use super::metal::MetalEmbedTable;
+use super::{
+    dflash_slots::{DFLASH_BACKLOG_ROWS, DflashSlotCtx},
+    metal::MetalEmbedTable,
+};
 
 /// Canonical `laminar_*` Metal compute pipelines required by an attached `DFlash-2` drafter.
 pub(super) struct DflashMetalPipelines {
@@ -157,15 +160,23 @@ pub(super) struct DflashMetalCtx<'a> {
     pub(super) target_spec: &'a DecoderArchSpec,
 }
 
-/// Device-resident weights, SWA-2048 context KV rings, tap capture buffers, and draft scratch
+/// One request slot's `DFlash-2` context: per-layer KV rings and the tap backlog of batched steps.
+struct DflashMetalSlot {
+    kv_k: Vec<MetalBuffer>,
+    kv_v: Vec<MetalBuffer>,
+    /// `[DFLASH_BACKLOG_ROWS, 5, hidden]` BF16 taps, in the same layout as `packed_taps`.
+    backlog: MetalBuffer,
+    ctx: DflashSlotCtx,
+}
+
+/// Device-resident weights, per-slot context KV rings, tap capture buffers, and draft scratch
 /// for an attached `DFlash-2` speculative drafter on Apple Silicon Metal.
 pub(super) struct Dflash2MetalState {
     cfg: MuseGlimmerDflashConfig,
     weights: Dflash2BaseWeights<MetalBuffer>,
     sel_pred_cb: MetalBuffer,
     sel_succ_cb: MetalBuffer,
-    kv_k: Vec<MetalBuffer>,
-    kv_v: Vec<MetalBuffer>,
+    slots: Vec<DflashMetalSlot>,
     tap_bufs: Vec<MetalBuffer>,
     packed_taps: MetalBuffer,
     ctx_hidden: MetalBuffer,
@@ -191,9 +202,9 @@ pub(super) struct Dflash2MetalState {
     top_vals: MetalBuffer,
     h_proj: MetalBuffer,
     sel_scores: MetalBuffer,
-    ctx_len: usize,
-    /// Deferred `(pos0, n_toks)` context tap commit fused into the next `draft_block` command buffer.
-    pending_ctx: Option<(usize, usize)>,
+    /// Deferred `(slot, pos0, n_toks)` context tap commit fused into the next `draft_block`
+    /// command buffer.
+    pending_ctx: Option<(usize, usize, usize)>,
     total_bytes: usize,
 }
 
@@ -203,6 +214,7 @@ impl Dflash2MetalState {
         dir: &Path,
         target_spec: &DecoderArchSpec,
         max_chunk: usize,
+        max_batch: usize,
     ) -> Result<Self> {
         let t0 = Instant::now();
         let cfg = MuseGlimmerDflashConfig::load_for_spec(dir, target_spec)?;
@@ -230,11 +242,20 @@ impl Dflash2MetalState {
         let total_bytes = weights.total_bytes + sel_pred_cb.len() + sel_succ_cb.len();
 
         let ring_bytes = cfg.sliding_window * kv_w * 2;
-        let kv_k = (0..cfg.num_hidden_layers)
-            .map(|_| dev.alloc_buffer(ring_bytes))
-            .collect::<Result<Vec<_>>>()?;
-        let kv_v = (0..cfg.num_hidden_layers)
-            .map(|_| dev.alloc_buffer(ring_bytes))
+        let alloc_rings = || {
+            (0..cfg.num_hidden_layers)
+                .map(|_| dev.alloc_buffer(ring_bytes))
+                .collect::<Result<Vec<_>>>()
+        };
+        let slots = (0..max_batch)
+            .map(|_| {
+                Ok(DflashMetalSlot {
+                    kv_k: alloc_rings()?,
+                    kv_v: alloc_rings()?,
+                    backlog: dev.alloc_buffer(DFLASH_BACKLOG_ROWS * 5 * h * 2)?,
+                    ctx: DflashSlotCtx::default(),
+                })
+            })
             .collect::<Result<Vec<_>>>()?;
         let tap_bufs = (0..5)
             .map(|_| dev.alloc_buffer(max_chunk * h * 2))
@@ -257,8 +278,7 @@ impl Dflash2MetalState {
             weights,
             sel_pred_cb,
             sel_succ_cb,
-            kv_k,
-            kv_v,
+            slots,
             tap_bufs,
             packed_taps: dev.alloc_buffer(max_chunk * 5 * h * 2)?,
             ctx_hidden: dev.alloc_buffer(max_chunk * h * 2)?,
@@ -284,7 +304,6 @@ impl Dflash2MetalState {
             top_vals: dev.alloc_buffer(n_slots * 16 * 4)?,
             h_proj: dev.alloc_buffer(n_slots * 256 * 2)?,
             sel_scores: dev.alloc_buffer(n_slots * 16 * 16 * 4)?,
-            ctx_len: 0,
             pending_ctx: None,
             total_bytes,
         })
@@ -300,10 +319,41 @@ impl Dflash2MetalState {
         dflash2_spec_from_config(&self.cfg)
     }
 
-    #[inline]
-    pub(super) const fn set_ctx_len(&mut self, ctx_len: usize) {
-        self.ctx_len = ctx_len;
-        self.pending_ctx = None;
+    /// Records a reset, a rewind, or a restored snapshot of `slot`.
+    pub(super) fn set_ctx_len(&mut self, slot: usize, ctx_len: usize) {
+        self.slots[slot].ctx.set_len(ctx_len);
+        // A rewind only invalidates the deferred taps past `ctx_len`.
+        self.pending_ctx = self.pending_ctx.and_then(|(s, pos0, n_toks)| {
+            if s != slot {
+                return Some((s, pos0, n_toks));
+            }
+            let kept = n_toks.min(ctx_len.saturating_sub(pos0));
+            (kept > 0).then_some((s, pos0, kept))
+        });
+    }
+
+    /// Appends the taps of a finished batched step (row `i` belongs to `slots[i]` at
+    /// `positions[i]`) to each slot's backlog.
+    pub(super) fn stash_taps(
+        &mut self,
+        ctx: &DflashMetalCtx<'_>,
+        normed_scratch: &MetalBuffer,
+        slots: &[usize],
+        positions: &[usize],
+    ) -> Result<()> {
+        let row_bytes = self.cfg.hidden_size * 2;
+        for (row, (&slot, &pos)) in slots.iter().zip(positions).enumerate() {
+            if self.slots[slot].ctx.must_flush_before(pos) {
+                self.flush_slot(ctx, normed_scratch, slot)?;
+            }
+            let state = &mut self.slots[slot];
+            let dst0 = state.ctx.push(pos) * 5 * row_bytes;
+            let dst = &mut state.backlog.as_bytes_mut()[dst0..dst0 + 5 * row_bytes];
+            for (tap, out) in self.tap_bufs.iter().zip(dst.chunks_exact_mut(row_bytes)) {
+                out.copy_from_slice(&tap.as_bytes()[row * row_bytes..(row + 1) * row_bytes]);
+            }
+        }
+        Ok(())
     }
 
     #[inline]
@@ -320,22 +370,26 @@ impl Dflash2MetalState {
     }
 
     pub(super) fn snapshot_layer_bytes(&self) -> Vec<usize> {
-        self.kv_k.iter().map(MetalBuffer::len).collect()
+        self.slots[0].kv_k.iter().map(MetalBuffer::len).collect()
     }
 
-    pub(super) fn copy_snapshot_to_host(&self, snap: &mut SwaPrefixSnapshot) {
-        for (i, (k, v)) in self.kv_k.iter().zip(self.kv_v.iter()).enumerate() {
+    pub(super) fn copy_snapshot_to_host(&self, slot: usize, snap: &mut SwaPrefixSnapshot) {
+        let state = &self.slots[slot];
+        for (i, (k, v)) in state.kv_k.iter().zip(state.kv_v.iter()).enumerate() {
             snap.dflash_k[i].copy_from_slice(k.as_bytes());
             snap.dflash_v[i].copy_from_slice(v.as_bytes());
         }
     }
 
-    pub(super) fn restore_snapshot_from_host(&mut self, snap: &SwaPrefixSnapshot) {
-        self.pending_ctx = None;
-        for (i, (k, v)) in self.kv_k.iter_mut().zip(self.kv_v.iter_mut()).enumerate() {
+    pub(super) fn restore_snapshot_from_host(&mut self, slot: usize, snap: &SwaPrefixSnapshot) {
+        // The snapshot holds every tap up to its length, so nothing deferred may land on top of it.
+        self.set_ctx_len(slot, 0);
+        let state = &mut self.slots[slot];
+        for (i, (k, v)) in state.kv_k.iter_mut().zip(state.kv_v.iter_mut()).enumerate() {
             k.as_bytes_mut().copy_from_slice(&snap.dflash_k[i]);
             v.as_bytes_mut().copy_from_slice(&snap.dflash_v[i]);
         }
+        state.ctx.set_len(snap.tokens.len());
     }
 
     pub(super) fn read_cand_ids(&self) -> Vec<u32> {
@@ -407,16 +461,17 @@ impl Dflash2MetalState {
         );
     }
 
+    /// Encodes the commit of the taps in `tap_bufs` (positions `pos0 .. pos0 + n_toks`).
     fn encode_commit_context(
         &self,
         cmd: &mut MetalCmdEncoder,
         ctx: &DflashMetalCtx<'_>,
         normed_scratch: &MetalBuffer,
+        slot: usize,
         pos0: usize,
         n_toks: usize,
     ) -> Result<()> {
         let h = self.cfg.hidden_size;
-
         metal_dispatch(
             cmd,
             &ctx.df_pipes.dflash_pack_taps,
@@ -435,15 +490,36 @@ impl Dflash2MetalState {
                 hidden: h as u32,
             },
         );
-
-        dispatch_dflash_linear(
+        self.encode_commit_packed(
             cmd,
             ctx,
-            &self.packed_taps,
-            &self.weights.fc,
             normed_scratch,
+            &self.packed_taps,
+            slot,
+            pos0,
             n_toks,
-        )?;
+        )
+    }
+
+    /// Encodes the commit of `packed` taps (`[n_toks, 5, hidden]`) into `slot`'s KV rings.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one commit pass over a tap source, a target slot, and a position range"
+    )]
+    fn encode_commit_packed(
+        &self,
+        cmd: &mut MetalCmdEncoder,
+        ctx: &DflashMetalCtx<'_>,
+        normed_scratch: &MetalBuffer,
+        packed: &MetalBuffer,
+        slot: usize,
+        pos0: usize,
+        n_toks: usize,
+    ) -> Result<()> {
+        let h = self.cfg.hidden_size;
+        let state = &self.slots[slot];
+
+        dispatch_dflash_linear(cmd, ctx, packed, &self.weights.fc, normed_scratch, n_toks)?;
         dispatch_rmsnorm(
             cmd,
             ctx.rmsnorm_bf16,
@@ -485,8 +561,8 @@ impl Dflash2MetalState {
                     (&self.ctx_v_tmp, 0),
                     (&lw.q_norm, 0),
                     (&lw.k_norm, 0),
-                    (&self.kv_k[l], 0),
-                    (&self.kv_v[l], 0),
+                    (&state.kv_k[l], 0),
+                    (&state.kv_v[l], 0),
                 ],
                 &DflashQkNormRopeKvParams {
                     pos0: pos0 as u32,
@@ -511,9 +587,29 @@ impl Dflash2MetalState {
         ctx: &DflashMetalCtx<'_>,
         normed_scratch: &MetalBuffer,
     ) -> Result<()> {
-        if let Some((pos0, n_toks)) = self.pending_ctx.take() {
+        if let Some((slot, pos0, n_toks)) = self.pending_ctx.take() {
             let mut cmd = ctx.dev.begin_cmd()?;
-            self.encode_commit_context(&mut cmd, ctx, normed_scratch, pos0, n_toks)?;
+            self.encode_commit_context(&mut cmd, ctx, normed_scratch, slot, pos0, n_toks)?;
+            cmd.commit_and_wait()?;
+        }
+        Ok(())
+    }
+
+    /// Writes everything `slot` still has deferred into its KV rings: first the taps of the last
+    /// solo step, then the backlog of the batched steps after it.
+    pub(super) fn flush_slot(
+        &mut self,
+        ctx: &DflashMetalCtx<'_>,
+        normed_scratch: &MetalBuffer,
+        slot: usize,
+    ) -> Result<()> {
+        if self.pending_ctx.is_some_and(|(s, ..)| s == slot) {
+            self.flush_pending_context(ctx, normed_scratch)?;
+        }
+        if let Some((pos0, n_toks)) = self.slots[slot].ctx.take_backlog() {
+            let mut cmd = ctx.dev.begin_cmd()?;
+            let packed = &self.slots[slot].backlog;
+            self.encode_commit_packed(&mut cmd, ctx, normed_scratch, packed, slot, pos0, n_toks)?;
             cmd.commit_and_wait()?;
         }
         Ok(())
@@ -526,14 +622,14 @@ impl Dflash2MetalState {
         &mut self,
         ctx: &DflashMetalCtx<'_>,
         normed_scratch: &MetalBuffer,
+        slot: usize,
         pos0: usize,
         n_toks: usize,
     ) -> Result<()> {
-        if self.pending_ctx.is_some() {
-            self.flush_pending_context(ctx, normed_scratch)?;
-        }
-        self.pending_ctx = Some((pos0, n_toks));
-        self.ctx_len = pos0 + n_toks;
+        self.flush_pending_context(ctx, normed_scratch)?;
+        self.flush_slot(ctx, normed_scratch, slot)?;
+        self.pending_ctx = Some((slot, pos0, n_toks));
+        self.slots[slot].ctx.committed(pos0 + n_toks);
         Ok(())
     }
 
@@ -548,6 +644,7 @@ impl Dflash2MetalState {
         &mut self,
         ctx: &DflashMetalCtx<'_>,
         normed_scratch: &MetalBuffer,
+        slot: usize,
         anchor_tok: u32,
         temperature: f32,
         rng: &mut u64,
@@ -577,9 +674,17 @@ impl Dflash2MetalState {
 
         let mut cmd = ctx.dev.begin_cmd()?;
 
-        if let Some((pos0, n_toks)) = self.pending_ctx.take() {
-            self.encode_commit_context(&mut cmd, ctx, normed_scratch, pos0, n_toks)?;
+        // At most one of the two is set for `slot`: a commit takes the backlog, and a batched step
+        // flushes the deferred commit.
+        if let Some((s, pos0, n_toks)) = self.pending_ctx.take() {
+            self.encode_commit_context(&mut cmd, ctx, normed_scratch, s, pos0, n_toks)?;
         }
+        if let Some((pos0, n_toks)) = self.slots[slot].ctx.take_backlog() {
+            let packed = &self.slots[slot].backlog;
+            self.encode_commit_packed(&mut cmd, ctx, normed_scratch, packed, slot, pos0, n_toks)?;
+        }
+        let state = &self.slots[slot];
+        let ctx_len = state.ctx.len() as u32;
 
         if let MetalEmbedTable::GpuNvfp4(emb) = ctx.target_embed {
             let pipe = ctx
@@ -719,11 +824,11 @@ impl Dflash2MetalState {
                     (&self.blk_v, 0),
                     (&lw.q_norm, 0),
                     (&lw.k_norm, 0),
-                    (&self.kv_k[l], 0),
-                    (&self.kv_v[l], 0),
+                    (&state.kv_k[l], 0),
+                    (&state.kv_v[l], 0),
                 ],
                 &DflashQkNormRopeKvParams {
-                    pos0: self.ctx_len as u32,
+                    pos0: ctx_len,
                     n_toks: b as u32,
                     n_q: self.cfg.num_attention_heads as u32,
                     n_kv: self.cfg.num_key_value_heads as u32,
@@ -745,12 +850,12 @@ impl Dflash2MetalState {
                     (&self.blk_q, 0),
                     (&self.blk_k, 0),
                     (&self.blk_v, 0),
-                    (&self.kv_k[l], 0),
-                    (&self.kv_v[l], 0),
+                    (&state.kv_k[l], 0),
+                    (&state.kv_v[l], 0),
                     (&self.blk_attn_out, 0),
                 ],
                 &DflashAttnParams {
-                    ctx_len: self.ctx_len as u32,
+                    ctx_len,
                     blk_len: b as u32,
                     n_q: self.cfg.num_attention_heads as u32,
                     n_kv: self.cfg.num_key_value_heads as u32,

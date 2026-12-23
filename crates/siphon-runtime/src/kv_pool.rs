@@ -320,9 +320,9 @@ pub struct SwaPrefixSnapshot {
     pub mamba_conv: Vec<Vec<u8>>,
     /// Per-Mamba-2-layer SSM F32 state bytes for this slot.
     pub mamba_ssm: Vec<Vec<u8>>,
-    /// Optional per-drafter-layer K ring bytes (slot 0 only).
+    /// Optional per-drafter-layer K ring bytes.
     pub dflash_k: Vec<Vec<u8>>,
-    /// Optional per-drafter-layer V ring bytes (slot 0 only).
+    /// Optional per-drafter-layer V ring bytes.
     pub dflash_v: Vec<Vec<u8>>,
     /// Monotonic handle identifying a remote snapshot stored across pipeline stage workers
     /// (`0` when this snapshot is host-local only).
@@ -361,7 +361,7 @@ pub struct SlotKvState {
     pub global_end: usize,
     /// Cache keys currently stored in this slot's KV (`len == pos`).
     pub live_tokens: Vec<u32>,
-    /// Host-RAM LRU of SWA (+ optional drafter for slot 0) prefix snapshots.
+    /// Host-RAM LRU of SWA (+ optional drafter) prefix snapshots.
     pub swa_snaps: PrefixSnapshotLru<SwaPrefixSnapshot>,
     /// Per-slot PRNG state used by `BatchModel` sampling.
     pub rng_state: u64,

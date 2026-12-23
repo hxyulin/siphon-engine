@@ -125,7 +125,7 @@ struct ActiveSlotJob<S> {
     sampling: S,
     next_tok: u32,
     produced: usize,
-    /// Whether slot 0's drafter state is still synchronized with this job.
+    /// Whether this slot's solo drafter state is still synchronized with this job.
     spec_synced: bool,
     /// Whether this slot's batched MTP drafter state is still synchronized with this job.
     batch_spec_synced: bool,
@@ -309,6 +309,7 @@ pub(super) fn run_continuous_batch<B: BatchModel>(
 ) {
     let max_batch = model.max_batch().max(1);
     let has_spec = model.has_spec();
+    let spec_any_slot = has_spec && model.solo_spec_any_slot();
     let batch_spec_k = model.max_batch_spec_draft();
     let batch_spec_max_rows = model.max_batch_spec_verify_rows();
     let mut pending: VecDeque<Job> = VecDeque::new();
@@ -477,7 +478,7 @@ pub(super) fn run_continuous_batch<B: BatchModel>(
                 sampling,
                 next_tok: first_tok,
                 produced: 1,
-                spec_synced: batch_spec_k > 0 || (slot == 0 && has_spec),
+                spec_synced: batch_spec_k > 0 || (has_spec && (slot == 0 || spec_any_slot)),
                 batch_spec_synced: batch_spec_k > 0,
                 _stream: stream,
                 cached_tokens: prefill_res.cached_tokens,
@@ -518,13 +519,13 @@ pub(super) fn run_continuous_batch<B: BatchModel>(
             continue;
         }
 
-        // Solo request in slot 0 with synchronized drafter -> speculate! Jobs still in `pending`
+        // Solo request with a synchronized drafter -> speculate! Jobs still in `pending`
         // found no free slot or pool room above, so a plain step would not start them sooner.
-        if active_slots.len() == 1
-            && active_slots[0] == 0
-            && active[0].as_ref().is_some_and(|a| a.spec_synced)
+        if let [slot] = active_slots[..]
+            && (slot == 0 || spec_any_slot)
+            && active[slot].as_ref().is_some_and(|a| a.spec_synced)
         {
-            let a = active[0].as_mut().expect("checked");
+            let a = active[slot].as_mut().expect("checked");
             let remain = a.job.max_tokens.saturating_sub(a.produced);
             let step_budget = if a.in_thinking && a.effective_reserve > 0 {
                 let think_cap = a.job.max_tokens.saturating_sub(a.effective_reserve);
@@ -535,7 +536,7 @@ pub(super) fn run_continuous_batch<B: BatchModel>(
             let step_t0 = Instant::now();
             let desyncs_batch = model.solo_spec_desyncs_batch_spec();
             let cap = model.capacity();
-            match model.spec_step_slot0(a.next_tok, step_budget, a.sampling) {
+            match model.spec_step_solo(slot, a.next_tok, step_budget, a.sampling) {
                 Ok(res) => {
                     if desyncs_batch {
                         a.batch_spec_synced = false;
@@ -547,9 +548,9 @@ pub(super) fn run_continuous_batch<B: BatchModel>(
                         control.metrics.speculation(res.drafted, accepted, 0);
                     }
                     emit_slot_tokens(
-                        &mut active[0],
+                        &mut active[slot],
                         &mut model,
-                        0,
+                        slot,
                         &res.tokens,
                         res.drafted,
                         stop,
@@ -559,9 +560,9 @@ pub(super) fn run_continuous_batch<B: BatchModel>(
                 }
                 Err(e) => {
                     retire_slot(
-                        &mut active[0],
+                        &mut active[slot],
                         &mut model,
-                        0,
+                        slot,
                         Event::Failed(format!("{e:#}")),
                     );
                 }
@@ -688,10 +689,11 @@ pub(super) fn run_continuous_batch<B: BatchModel>(
             .iter()
             .map(|&s| active[s].as_ref().expect("active").sampling)
             .collect();
-        // Stepping a slot via plain `step_batch` bypasses drafter sync, so disable further spec on it.
+        // Plain `step_batch` bypasses drafter sync unless the model keeps every slot's drafter state
+        // through it, so disable further spec on the stepped slots.
         for &s in &step_slots {
             if let Some(a) = active[s].as_mut() {
-                a.spec_synced = false;
+                a.spec_synced &= spec_any_slot;
                 a.batch_spec_synced = false;
             }
         }
@@ -744,6 +746,7 @@ mod tests {
         max_batch: usize,
         capacity: usize,
         has_spec: bool,
+        spec_any_slot: bool,
         positions: Vec<usize>,
         eos: u32,
         spec_rounds: usize,
@@ -760,6 +763,7 @@ mod tests {
                 max_batch,
                 capacity,
                 has_spec,
+                spec_any_slot: false,
                 positions: vec![0; max_batch],
                 eos,
                 spec_rounds: 0,
@@ -773,6 +777,11 @@ mod tests {
 
         fn with_pool_budget(mut self, total_tokens: usize) -> Self {
             self.pool_budget = Some(total_tokens);
+            self
+        }
+
+        fn with_spec_any_slot(mut self) -> Self {
+            self.spec_any_slot = true;
             self
         }
 
@@ -799,6 +808,10 @@ mod tests {
 
         fn has_spec(&self) -> bool {
             self.has_spec
+        }
+
+        fn solo_spec_any_slot(&self) -> bool {
+            self.spec_any_slot
         }
 
         fn make_sampling(&self, sampling: SamplingParams) -> anyhow::Result<Self::Sampling> {
@@ -861,8 +874,9 @@ mod tests {
             }
         }
 
-        fn spec_step_slot0(
+        fn spec_step_solo(
             &mut self,
+            slot: usize,
             token: u32,
             max_remaining: usize,
             _sampling: Self::Sampling,
@@ -871,7 +885,7 @@ mod tests {
             let n = max_remaining.clamp(1, 2);
             let mut tokens = Vec::with_capacity(n);
             for i in 1..=n {
-                self.positions[0] += 1;
+                self.positions[slot] += 1;
                 let next = token + u32::try_from(i).expect("small");
                 tokens.push(next);
                 if next == self.eos {
@@ -1028,6 +1042,35 @@ mod tests {
             assert_eq!(t1, (11..20).collect::<Vec<u32>>());
             assert_eq!(t2, (21..30).collect::<Vec<u32>>());
             assert_eq!((r1, r2), (4, 4), "streams={streams}");
+            assert_eq!(engine.stop(), "mock engine stopped");
+        }
+    }
+
+    #[test]
+    fn speculation_resumes_after_an_overlap_only_if_every_slot_stays_synced() {
+        for any_slot in [false, true] {
+            let engine = start_continuous_batch("mock-spec-overlap", 4, vec![999], move || {
+                let mut model = MockBackend::new(2, 4_096, true, 999);
+                if any_slot {
+                    model = model.with_spec_any_slot();
+                }
+                Ok((model, 4_096, 2))
+            })
+            .expect("start mock engine");
+
+            // The short request takes slot 0, so the long one is left alone in slot 1.
+            let (tx1, mut rx1) = unbounded_channel();
+            let (tx2, mut rx2) = unbounded_channel();
+            let short = Job::new(vec![10], 3, false, greedy_sampling(), tx1, Arc::from("a"));
+            let long = Job::new(vec![20], 9, false, greedy_sampling(), tx2, Arc::from("b"));
+            assert!(engine.submit(vec![short, long]).is_ok());
+
+            let (t1, r1, _) = collect_tokens(&mut rx1);
+            let (t2, r2, _) = collect_tokens(&mut rx2);
+            assert_eq!(t1, vec![11, 12, 13]);
+            assert_eq!(t2, (21..30).collect::<Vec<u32>>());
+            // Two shared steps, then six tokens alone: three rounds of two.
+            assert_eq!((r1, r2), (0, if any_slot { 3 } else { 0 }));
             assert_eq!(engine.stop(), "mock engine stopped");
         }
     }

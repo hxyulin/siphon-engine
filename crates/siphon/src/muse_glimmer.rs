@@ -22,6 +22,11 @@ pub const MG_MAX_ATTN_PART_SLOTS: usize = crate::arch_spec::MAX_ATTN_PART_SLOTS;
 /// (up to 16 draft tokens) never overwrite live historical SWA KV entries on rejection.
 pub const MG_SWA_RING_EXTRA: usize = crate::arch_spec::SWA_RING_EXTRA;
 
+/// Rows of target hidden taps each slot collects during batched decode before they are committed
+/// to its DFlash-2 context. Must not exceed the smallest prefill chunk (64), whose scratch buffers
+/// the commit reuses.
+pub const MG_DFLASH_BACKLOG_ROWS: usize = 64;
+
 /// Maximum ViT patch chunk size processed simultaneously through the wide MLP / projection scratch.
 pub const MG_VIT_MLP_CHUNK_PATCHES: usize = 2048;
 
@@ -496,7 +501,7 @@ pub struct MuseGlimmerVramBudget {
     pub dflash_weights_vram: usize,
     /// Vision encoder GPU weights + reusable BF16 weight dequantization scratch.
     pub vision_weights_vram: usize,
-    /// KV cache GPU bytes (`39 * streams` SWA BF16 rings + `13` Global layers × `aggregate_capacity` + `5` DFlash SWA rings).
+    /// KV cache GPU bytes (`39 * streams` SWA BF16 rings + `13` Global layers × `aggregate_capacity` + `5 * streams` DFlash SWA rings and tap backlogs).
     pub kv_cache_vram: usize,
     /// Target decoder persistent activation & sampling scratch buffers.
     pub target_scratch_vram: usize,
@@ -591,14 +596,16 @@ impl MuseGlimmerVramBudget {
         let vision_weights_vram = vision.map_or(0, muse_glimmer_vision_weight_vram_bytes);
 
         // 4. KV cache GPU VRAM: 39*streams SWA rings (window + MG_SWA_RING_EXTRA) +
-        //    13 Global layers * aggregate_capacity + 5 DFlash SWA rings.
+        //    13 Global layers * aggregate_capacity + streams * (5 DFlash SWA rings + tap backlog).
         let swa_ring_cap = target.sliding_window + MG_SWA_RING_EXTRA;
         let target_swa_bytes = target.num_sliding_layers() * streams * 2 * swa_ring_cap * kv_w * 2;
         let global_kv_bytes =
             Self::global_kv_bytes_per_token(target, kv_mode).saturating_mul(aggregate_capacity);
         let dflash_kv_bytes = dflash.map_or(0, |df| {
             let dkv_w = df.num_key_value_heads * df.head_dim;
-            df.num_hidden_layers * 2 * df.sliding_window * dkv_w * 2
+            streams
+                * (df.num_hidden_layers * 2 * df.sliding_window * dkv_w * 2
+                    + MG_DFLASH_BACKLOG_ROWS * 5 * df.hidden_size * 2)
         });
         let kv_cache_vram = target_swa_bytes + global_kv_bytes + dflash_kv_bytes;
 

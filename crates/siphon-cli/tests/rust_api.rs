@@ -109,8 +109,9 @@ impl BatchModel for ScriptedModel {
         self.pos
     }
 
-    fn spec_step_slot0(
+    fn spec_step_solo(
         &mut self,
+        _slot: usize,
         _token: u32,
         _max_remaining: usize,
         _sampling: Self::Sampling,
