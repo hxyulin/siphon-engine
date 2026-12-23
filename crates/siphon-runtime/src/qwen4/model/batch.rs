@@ -1815,6 +1815,20 @@ impl Qwen4Model {
                             &mut self.fp8_scratch,
                         )?;
                     }
+                    if let Some(lora) = self.lora.as_mut()
+                        && let Some(pair) = lora.layers[l].linear_attn_out_proj.as_ref()
+                    {
+                        Self::apply_lora_pair(
+                            &self.stream,
+                            &self.linear,
+                            &self.ops,
+                            &mut lora.scratch,
+                            pair,
+                            &self.scratch.normed_or_attn,
+                            &mut self.scratch.block_out,
+                            rows,
+                        )?;
+                    }
                 }
                 (Qwen4AttnWeights::Full(qsa), LayerBatchPtrs::Full(qsa_ptrs)) => {
                     {
@@ -1835,6 +1849,45 @@ impl Qwen4Model {
                             rows,
                             &mut self.fp8_scratch,
                         )?;
+                    }
+                    if let Some(lora) = self.lora.as_mut() {
+                        let ll = &lora.layers[l];
+                        if let Some(pair) = ll.q_proj.as_ref() {
+                            Self::apply_lora_pair(
+                                &self.stream,
+                                &self.linear,
+                                &self.ops,
+                                &mut lora.scratch,
+                                pair,
+                                &self.scratch.mixed,
+                                &mut self.scratch.qkv,
+                                rows,
+                            )?;
+                        }
+                        if let Some(pair) = ll.k_proj.as_ref() {
+                            Self::apply_lora_pair(
+                                &self.stream,
+                                &self.linear,
+                                &self.ops,
+                                &mut lora.scratch,
+                                pair,
+                                &self.scratch.mixed,
+                                &mut self.scratch.k_proj,
+                                rows,
+                            )?;
+                        }
+                        if let Some(pair) = ll.v_proj.as_ref() {
+                            Self::apply_lora_pair(
+                                &self.stream,
+                                &self.linear,
+                                &self.ops,
+                                &mut lora.scratch,
+                                pair,
+                                &self.scratch.mixed,
+                                &mut self.scratch.v_proj,
+                                rows,
+                            )?;
+                        }
                     }
 
                     if enable_prefetch {
@@ -2094,6 +2147,20 @@ impl Qwen4Model {
                             &mut self.fp8_scratch,
                         )?;
                     }
+                    if let Some(lora) = self.lora.as_mut()
+                        && let Some(pair) = lora.layers[l].o_proj.as_ref()
+                    {
+                        Self::apply_lora_pair(
+                            &self.stream,
+                            &self.linear,
+                            &self.ops,
+                            &mut lora.scratch,
+                            pair,
+                            &self.scratch.normed_or_attn,
+                            &mut self.scratch.block_out,
+                            rows,
+                        )?;
+                    }
                     if !run_select {
                         self.stream.wait(&self.join_event)?;
                     }
@@ -2226,6 +2293,10 @@ impl Qwen4Model {
             let mut fused_shared_swiglu = false;
             let mut shared_forked = false;
             let mut did_router = false;
+            let has_shared_gu_lora = self
+                .lora
+                .as_ref()
+                .is_some_and(|la| la.layers[l].has_shared_gate_or_up());
             {
                 let x = self.scratch.mixed.slice(..rows * h);
                 let mut router_out = self
@@ -2248,15 +2319,17 @@ impl Qwen4Model {
                         ],
                         rows,
                     )?;
-                } else if let (
-                    Qwen4DenseMatrix::Fp8(sg_f),
-                    Qwen4DenseMatrix::Fp8(su_f),
-                    Qwen4DenseMatrix::Fp8(sd_f),
-                ) = (
-                    &moe.shared_gate_proj,
-                    &moe.shared_up_proj,
-                    &moe.shared_down_proj,
-                ) && h == 2048
+                } else if !has_shared_gu_lora
+                    && let (
+                        Qwen4DenseMatrix::Fp8(sg_f),
+                        Qwen4DenseMatrix::Fp8(su_f),
+                        Qwen4DenseMatrix::Fp8(sd_f),
+                    ) = (
+                        &moe.shared_gate_proj,
+                        &moe.shared_up_proj,
+                        &moe.shared_down_proj,
+                    )
+                    && h == 2048
                     && s_inter == 512
                     && rows <= 128
                 {
@@ -2335,15 +2408,17 @@ impl Qwen4Model {
                     self.join_event.record(&self.aux_stream)?;
                     shared_forked = true;
                     fused_shared_swiglu = true;
-                } else if let (
-                    Qwen4DenseMatrix::Nvfp4(sg_n),
-                    Qwen4DenseMatrix::Nvfp4(su_n),
-                    Qwen4DenseMatrix::Nvfp4(sd_n),
-                ) = (
-                    &moe.shared_gate_proj,
-                    &moe.shared_up_proj,
-                    &moe.shared_down_proj,
-                ) && h == 2048
+                } else if !has_shared_gu_lora
+                    && let (
+                        Qwen4DenseMatrix::Nvfp4(sg_n),
+                        Qwen4DenseMatrix::Nvfp4(su_n),
+                        Qwen4DenseMatrix::Nvfp4(sd_n),
+                    ) = (
+                        &moe.shared_gate_proj,
+                        &moe.shared_up_proj,
+                        &moe.shared_down_proj,
+                    )
+                    && h == 2048
                     && s_inter == 512
                     && rows <= 128
                 {
@@ -2484,6 +2559,33 @@ impl Qwen4Model {
                 }
             }
             if !fused_shared_swiglu {
+                if let Some(lora) = self.lora.as_mut() {
+                    let ll = &lora.layers[l];
+                    if let Some(pair) = ll.shared_gate_proj.as_ref() {
+                        Self::apply_lora_pair(
+                            &self.stream,
+                            &self.linear,
+                            &self.ops,
+                            &mut lora.scratch,
+                            pair,
+                            &self.scratch.mixed,
+                            &mut self.scratch.shared_gate_proj,
+                            rows,
+                        )?;
+                    }
+                    if let Some(pair) = ll.shared_up_proj.as_ref() {
+                        Self::apply_lora_pair(
+                            &self.stream,
+                            &self.linear,
+                            &self.ops,
+                            &mut lora.scratch,
+                            pair,
+                            &self.scratch.mixed,
+                            &mut self.scratch.shared_up_proj,
+                            rows,
+                        )?;
+                    }
+                }
                 self.ops.swiglu(
                     &self.stream,
                     &self.scratch.shared_gate_proj.slice(..rows * s_inter),
@@ -2504,6 +2606,23 @@ impl Qwen4Model {
                 )?;
             }
             let mut shared_ready = shared_forked.then_some(&self.join_event);
+            if let Some(lora) = self.lora.as_mut()
+                && let Some(pair) = lora.layers[l].shared_down_proj.as_ref()
+            {
+                if let Some(ev) = shared_ready.take() {
+                    self.stream.wait(ev)?;
+                }
+                Self::apply_lora_pair(
+                    &self.stream,
+                    &self.linear,
+                    &self.ops,
+                    &mut lora.scratch,
+                    pair,
+                    &self.scratch.shared_act,
+                    &mut self.scratch.shared_out,
+                    rows,
+                )?;
+            }
             if let Some(edit) = self
                 .abliteration
                 .as_ref()

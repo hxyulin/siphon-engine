@@ -64,6 +64,8 @@ fn drafts_after_batched_steps_are_as_good_as_after_a_prefill() -> Result<()> {
             dflash_dir: Some(&dflash_dir),
             device_ordinal: 0,
             stage: None,
+            lora_dir: None,
+            lora_scale: 1.0,
         },
     )?;
     let greedy = SamplingParams::GREEDY;

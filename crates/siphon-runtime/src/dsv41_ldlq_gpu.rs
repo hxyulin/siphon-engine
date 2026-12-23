@@ -479,13 +479,13 @@ impl GpuLdlqKernels {
     }
 
     /// Quantizes a contiguous NVFP4 `W1`/`W3` expert slab on GPU using Full-Dim shared Cholesky
-    /// LDLQ factors, optionally compacting to `active_list`.
+    /// LDLQ factors and an explicit [`crate::dsv41_pack::T16Codebook`].
     #[expect(
         clippy::too_many_arguments,
         clippy::too_many_lines,
         reason = "VRAM-bounded batched GPU Full-Dim Hybrid LDLQ pipeline matching quantize_nvfp4_slab_full_ldlq"
     )]
-    pub(crate) fn quantize_nvfp4_slab_full_ldlq(
+    pub(crate) fn quantize_nvfp4_slab_full_ldlq_with_codebook(
         &self,
         gpu: &Gpu,
         fmt: MoeMatrixFormat,
@@ -500,6 +500,7 @@ impl GpuLdlqKernels {
         factors: &FullDimLdlqFactors,
         active_list: Option<&[usize]>,
         output_gain: OutputGainMode,
+        t16_codebook: crate::dsv41_pack::T16Codebook,
     ) -> Result<(Vec<u8>, Vec<u8>, bool)> {
         ensure!(
             group_shift == 8,
@@ -516,6 +517,23 @@ impl GpuLdlqKernels {
             rows_per_cta,
             threads_per_cta,
         } = self.select_chunk_kernel(fmt, codebooks)?;
+        let s12_fn = if t16_codebook == crate::dsv41_pack::T16Codebook::GaussS12 {
+            match fmt {
+                MoeMatrixFormat::T16K2 => Some(&self.chunk_t16_s12_k2),
+                MoeMatrixFormat::T16K3 => Some(&self.chunk_t16_s12_k3),
+                MoeMatrixFormat::T16K4 => Some(&self.chunk_t16_s12_k4),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let eff_cb_flag = if s12_fn.is_some() {
+            siphon_kernels::T16_GAUSS_S12_FLAG
+        } else if t16_codebook != crate::dsv41_pack::T16Codebook::BatesS10 && fmt.is_t16() {
+            siphon_kernels::T16_GAUSS_S10_FLAG
+        } else {
+            0u32
+        };
 
         let ce = active_list.map_or(n_experts, <[usize]>::len);
         let n_chunks = in_dim / 256;
@@ -601,6 +619,12 @@ impl GpuLdlqKernels {
         let mut batch_q = Vec::with_capacity(experts_per_batch * q_exp_bytes);
         let mut batch_s = Vec::with_capacity(experts_per_batch * s_exp_bytes);
         let mut batch_gs2 = Vec::with_capacity(experts_per_batch);
+        let s12_max_ctas = 340u32;
+        let d_bp_opt = if s12_fn.is_some() {
+            Some(stream.alloc_zeros::<u8>((s12_max_ctas as usize) * 65_536)?)
+        } else {
+            None
+        };
 
         for b0 in (0..ce).step_by(experts_per_batch) {
             let b1 = (b0 + experts_per_batch).min(ce);
@@ -705,7 +729,33 @@ impl GpuLdlqKernels {
                         .arg(ch as u32);
                     // SAFETY: exact 13-arg ABI match for `laminar_ldlq_chunk_absvq*`.
                     unsafe { ch_args.launch(stream, chunk_fn, chunk_cfg) }?;
+                } else if let (Some(f_s12), Some(d_bp)) = (s12_fn, d_bp_opt.as_ref()) {
+                    let s12_cfg = LaunchConfig {
+                        grid_dim: ((rows as u32).min(s12_max_ctas).max(1), 1, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    ch_args
+                        .arg(d_w_rot.device_ptr(stream).0)
+                        .arg(r_cross_ptr)
+                        .arg(d_l_diag[ch].device_ptr(stream).0)
+                        .arg(l_inv_ptr)
+                        .arg(0u64) // shared factor across all rows (fid = 0)
+                        .arg(d_bp.device_ptr(stream).0)
+                        .arg(d_codes.device_ptr(stream).0)
+                        .arg(d_scales.device_ptr(stream).0)
+                        .arg(d_e_orig.device_ptr(stream).0)
+                        .arg(rows as u32)
+                        .arg(in_dim as u32)
+                        .arg(ch as u32);
+                    // SAFETY: exact 12-arg ABI match for `laminar_ldlq_chunk_t16_s12_k{2,3,4}`.
+                    unsafe { ch_args.launch(stream, f_s12, s12_cfg) }?;
                 } else {
+                    let ch_flag = if eff_cb_flag == siphon_kernels::T16_GAUSS_S10_FLAG {
+                        siphon_kernels::T16_GAUSS_S10_FLAG
+                    } else {
+                        0u32
+                    };
                     ch_args
                         .arg(d_w_rot.device_ptr(stream).0)
                         .arg(r_cross_ptr)
@@ -717,7 +767,7 @@ impl GpuLdlqKernels {
                         .arg(d_e_orig.device_ptr(stream).0)
                         .arg(rows as u32)
                         .arg(in_dim as u32)
-                        .arg(ch as u32);
+                        .arg((ch as u32) | ch_flag);
                     // SAFETY: exact 11-arg ABI match for `laminar_ldlq_chunk_qtip_v2_k{3,4,5}`.
                     unsafe { ch_args.launch(stream, chunk_fn, chunk_cfg) }?;
                 }
@@ -763,7 +813,7 @@ impl GpuLdlqKernels {
                     cb,
                     out_dim,
                     in_dim,
-                    k_bits,
+                    k_bits | eff_cb_flag,
                     output_gain,
                 )?;
             }
@@ -773,13 +823,13 @@ impl GpuLdlqKernels {
     }
 
     /// Quantizes a contiguous NVFP4 `W2` expert slab on GPU using per-expert Block-256 Cholesky
-    /// LDLQ factors (with deduplicated pooled fallback), optionally compacting to `active_list`.
+    /// LDLQ factors and an explicit [`crate::dsv41_pack::T16Codebook`].
     #[expect(
         clippy::too_many_arguments,
         clippy::too_many_lines,
         reason = "VRAM-bounded batched GPU per-expert Block-256 Hybrid LDLQ pipeline matching quantize_nvfp4_slab_block256_ldlq"
     )]
-    pub(crate) fn quantize_nvfp4_slab_block256_ldlq(
+    pub(crate) fn quantize_nvfp4_slab_block256_ldlq_with_codebook(
         &self,
         gpu: &Gpu,
         fmt: MoeMatrixFormat,
@@ -794,6 +844,7 @@ impl GpuLdlqKernels {
         layer_factors: &LayerLdlqFactors,
         active_list: Option<&[usize]>,
         output_gain: OutputGainMode,
+        t16_codebook: crate::dsv41_pack::T16Codebook,
     ) -> Result<(Vec<u8>, Vec<u8>, bool)> {
         ensure!(
             group_shift == 8,
@@ -810,6 +861,23 @@ impl GpuLdlqKernels {
             rows_per_cta,
             threads_per_cta,
         } = self.select_chunk_kernel(fmt, codebooks)?;
+        let s12_fn = if t16_codebook == crate::dsv41_pack::T16Codebook::GaussS12 {
+            match fmt {
+                MoeMatrixFormat::T16K2 => Some(&self.chunk_t16_s12_k2),
+                MoeMatrixFormat::T16K3 => Some(&self.chunk_t16_s12_k3),
+                MoeMatrixFormat::T16K4 => Some(&self.chunk_t16_s12_k4),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let eff_cb_flag = if s12_fn.is_some() {
+            siphon_kernels::T16_GAUSS_S12_FLAG
+        } else if t16_codebook != crate::dsv41_pack::T16Codebook::BatesS10 && fmt.is_t16() {
+            siphon_kernels::T16_GAUSS_S10_FLAG
+        } else {
+            0u32
+        };
 
         let ce = active_list.map_or(n_experts, <[usize]>::len);
         let n_chunks = in_dim / 256;
@@ -845,6 +913,12 @@ impl GpuLdlqKernels {
         let mut batch_s = Vec::with_capacity(experts_per_batch * s_exp_bytes);
         let mut batch_gs2 = Vec::with_capacity(experts_per_batch);
         let mut factor_idx_host = Vec::with_capacity(experts_per_batch * out_dim);
+        let s12_max_ctas = 340u32;
+        let d_bp_opt = if s12_fn.is_some() {
+            Some(stream.alloc_zeros::<u8>((s12_max_ctas as usize) * 65_536)?)
+        } else {
+            None
+        };
 
         for b0 in (0..ce).step_by(experts_per_batch) {
             let b1 = (b0 + experts_per_batch).min(ce);
@@ -961,7 +1035,33 @@ impl GpuLdlqKernels {
                         .arg(ch as u32);
                     // SAFETY: exact 13-arg ABI match for `laminar_ldlq_chunk_absvq*`.
                     unsafe { ch_args.launch(stream, chunk_fn, chunk_cfg) }?;
+                } else if let (Some(f_s12), Some(d_bp)) = (s12_fn, d_bp_opt.as_ref()) {
+                    let s12_cfg = LaunchConfig {
+                        grid_dim: ((rows as u32).min(s12_max_ctas).max(1), 1, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    ch_args
+                        .arg(d_w_rot.device_ptr(stream).0)
+                        .arg(0u64) // no r_cross for Block-256
+                        .arg(d_l.device_ptr(stream).0)
+                        .arg(0u64) // no l_inv for Block-256
+                        .arg(d_factor_idx.device_ptr(stream).0)
+                        .arg(d_bp.device_ptr(stream).0)
+                        .arg(d_codes.device_ptr(stream).0)
+                        .arg(d_scales.device_ptr(stream).0)
+                        .arg(0u64) // no e_orig_out for Block-256
+                        .arg(rows as u32)
+                        .arg(in_dim as u32)
+                        .arg(ch as u32);
+                    // SAFETY: exact 12-arg ABI match for `laminar_ldlq_chunk_t16_s12_k{2,3,4}`.
+                    unsafe { ch_args.launch(stream, f_s12, s12_cfg) }?;
                 } else {
+                    let ch_flag = if eff_cb_flag == siphon_kernels::T16_GAUSS_S10_FLAG {
+                        siphon_kernels::T16_GAUSS_S10_FLAG
+                    } else {
+                        0u32
+                    };
                     ch_args
                         .arg(d_w_rot.device_ptr(stream).0)
                         .arg(0u64) // no r_cross for Block-256
@@ -973,7 +1073,7 @@ impl GpuLdlqKernels {
                         .arg(0u64) // no e_orig_out for Block-256
                         .arg(rows as u32)
                         .arg(in_dim as u32)
-                        .arg(ch as u32);
+                        .arg((ch as u32) | ch_flag);
                     // SAFETY: exact 11-arg ABI match for `laminar_ldlq_chunk_qtip_v2_k{3,4,5}`.
                     unsafe { ch_args.launch(stream, chunk_fn, chunk_cfg) }?;
                 }
@@ -997,7 +1097,7 @@ impl GpuLdlqKernels {
                     cb,
                     out_dim,
                     in_dim,
-                    k_bits,
+                    k_bits | eff_cb_flag,
                     output_gain,
                 )?;
             }

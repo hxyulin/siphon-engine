@@ -8,6 +8,7 @@ pub mod cpu;
 pub mod cuda;
 pub mod dfly2;
 pub mod dspark;
+pub mod freelong;
 #[cfg(target_os = "macos")]
 pub mod metal;
 pub mod pp_net;
@@ -41,6 +42,10 @@ pub use dfly2::{
     Dfly2TargetLayerContext, Dfly2Weights,
 };
 pub use dspark::{DSparkDraftOutput, DSparkDrafter, DSparkState};
+pub use freelong::{
+    DSparkAdaptiveVerifier, FreeLongConfig, FreeLongWorkingSet, dspark_draft_to_features,
+    select_freelong_working_set,
+};
 #[cfg(target_os = "macos")]
 pub use metal::{
     Dsv41MetalBatchSession, Dsv41MetalDSpark, Dsv41MetalEmbedStore, Dsv41MetalEngine,

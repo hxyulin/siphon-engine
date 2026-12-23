@@ -21,7 +21,7 @@ use siphon_runtime::{
         DEFAULT_QWEN4_DFLASH2_DRAFT, DEFAULT_QWEN4_DRAFT, EvalOptions, MAX_QWEN4_BATCH_VERIFY,
         MAX_QWEN4_VERIFY, Qwen4Abliteration, Qwen4DensePrecision, Qwen4Dflash2Weights,
         Qwen4GdnStateMode, Qwen4IndexerMode, Qwen4KvMode, Qwen4KvPools, Qwen4LmHeadPrecision,
-        Qwen4Model, Qwen4OffloadMode, Qwen4PleResidency, Qwen4Weights,
+        Qwen4Lora, Qwen4Model, Qwen4OffloadMode, Qwen4PleResidency, Qwen4Weights,
     },
     vmm::{PagePool, granularity as vmm_granularity, host_granularity as vmm_host_granularity},
 };
@@ -331,6 +331,17 @@ pub(super) fn run(args: Args) -> anyhow::Result<()> {
     } else {
         None
     };
+    let lora = if let Some(spec) = &args.lora {
+        let combined = spec.clone().with_scale_multiplier(args.lora_scale)?;
+        Some(Qwen4Lora::load(
+            gpu.stream(),
+            &combined.path,
+            &config,
+            combined.scale,
+        )?)
+    } else {
+        None
+    };
     let kv_pools = if args.pooled {
         let kv_host_per_layer = kv_mode.host_bytes_per_pos_per_layer(&config);
         let kv_vram_per_layer =
@@ -421,6 +432,17 @@ pub(super) fn run(args: Args) -> anyhow::Result<()> {
         let sc = edit.scale;
         model.attach_abliteration(Some(edit))?;
         eprintln!("attached abliteration edit: {active} layers, scale={sc:.3} ({kb:.1} KiB)");
+    }
+    if let Some(adapter) = lora {
+        let active_l = adapter.active_layers;
+        let active_m = adapter.active_modules;
+        let max_r = adapter.max_rank;
+        let kb = adapter.device_bytes() as f64 / 1024.0;
+        let sc = adapter.scale;
+        model.attach_lora(Some(adapter))?;
+        eprintln!(
+            "attached LoRA adapter: {active_l} layers ({active_m} modules, r<={max_r}), scale={sc:.3} ({kb:.1} KiB)"
+        );
     }
     let mem2 = gpu.memory()?;
     let cpu_layers = model.cpu_offload_layers();

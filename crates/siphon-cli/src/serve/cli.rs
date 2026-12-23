@@ -243,6 +243,23 @@ pub(super) struct Cli {
         help_heading = "Experimental options"
     )]
     abliterate_scale: f32,
+    /// Runtime HuggingFace PEFT LoRA adapter (`<path>` or `<path>:<scale>`).
+    #[arg(
+        long,
+        value_name = "PATH[:SCALE]",
+        value_parser = parse_lora_spec,
+        help_heading = "Experimental options"
+    )]
+    lora: Option<siphon_runtime::lora::LoraSpec>,
+    /// Multiplier applied to `--lora` adapter scale (default `1.0`).
+    #[arg(
+        long,
+        value_name = "SCALE",
+        default_value_t = 1.0,
+        allow_negative_numbers = true,
+        help_heading = "Experimental options"
+    )]
+    lora_scale: f32,
 }
 
 #[derive(clap::Args)]
@@ -807,6 +824,8 @@ impl Cli {
                 auto_weights,
                 abliterate: self.abliterate,
                 abliterate_scale: self.abliterate_scale,
+                lora: self.lora,
+                lora_scale: self.lora_scale,
                 thinking_answer_reserve: server.thinking_answer_reserve,
                 think_ids: None,
             },
@@ -895,6 +914,10 @@ fn draft_temp_scale(value: &str) -> anyhow::Result<f32> {
         "expected a finite positive scale"
     );
     Ok(scale)
+}
+
+fn parse_lora_spec(value: &str) -> Result<siphon_runtime::lora::LoraSpec, String> {
+    siphon_runtime::lora::LoraSpec::parse(value).map_err(|e| e.to_string())
 }
 
 fn moe_prune(value: &str) -> anyhow::Result<f32> {

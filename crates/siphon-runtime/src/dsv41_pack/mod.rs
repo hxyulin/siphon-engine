@@ -1207,7 +1207,7 @@ fn pack_layer_expert_proj_to_weight(
             let (q_bytes, mut s_bytes, gain_applied_on_gpu) = if let Some(lf) = ldlq_factors {
                 #[cfg(any(target_os = "linux", target_os = "windows"))]
                 if let Some(gpu) = gpu_packer {
-                    gpu.quantize_slab_hybrid_ldlq_with_gain(
+                    gpu.quantize_slab_hybrid_ldlq_with_gain_cb(
                         target_fmt,
                         ldlq_proj,
                         &nvfp4_q,
@@ -1220,6 +1220,7 @@ fn pack_layer_expert_proj_to_weight(
                         lf,
                         None,
                         gpu_gain,
+                        t16_codebook,
                     )?
                 } else if ldlq_proj == LdlqExpertProj::W2 {
                     let (c, s) = quantize_nvfp4_slab_block256_ldlq(

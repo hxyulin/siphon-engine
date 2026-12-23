@@ -185,6 +185,53 @@ impl Dsv41CalibStreamer {
         })
     }
 
+    /// Streams to `layer_id`, captures the exact pre-MoE FFN input `[seq_len, hidden]` and layer
+    /// weights, advances the hidden state through `layer_id`, and returns `(layer_weights, x_in)`.
+    #[cfg(test)]
+    pub(crate) fn advance_to_layer_ffn_input(
+        &mut self,
+        layer_id: usize,
+    ) -> Result<(crate::dsv41::weights::Dsv41LayerWeights, Vec<f32>)> {
+        ensure!(
+            layer_id >= self.next_layer && layer_id < self.cfg.num_hidden_layers,
+            "Dsv41CalibStreamer cannot step backwards to layer {layer_id} (at {})",
+            self.next_layer
+        );
+        while self.next_layer < layer_id {
+            let l = self.next_layer;
+            let lw = self.reader.load_single_layer(
+                l,
+                &self.cfg,
+                self.manifest.as_ref(),
+                self.engram_store.as_ref(),
+                &self.engram_layers,
+            )?;
+            let pre = self.runner.run_layer_pre_moe(&self.cfg, &lw, None)?;
+            self.runner.run_layer_moe(&self.cfg, &lw.ffn, l, pre);
+            drop(lw);
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            {
+                let keep =
+                    self.reader
+                        .shard_paths_needed_after(l + 1, self.cfg.num_hidden_layers, false);
+                self.reader.evict_shard_files_not_in(&keep);
+            }
+            self.next_layer += 1;
+        }
+        let lw = self.reader.load_single_layer(
+            layer_id,
+            &self.cfg,
+            self.manifest.as_ref(),
+            self.engram_store.as_ref(),
+            &self.engram_layers,
+        )?;
+        let pre = self.runner.run_layer_pre_moe(&self.cfg, &lw, None)?;
+        let x_in = pre.x_in.clone();
+        self.runner.run_layer_moe(&self.cfg, &lw.ffn, layer_id, pre);
+        self.next_layer = layer_id + 1;
+        Ok((lw, x_in))
+    }
+
     /// Streams any skipped layers `self.next_layer..layer_id`, then collects Hybrid Hessian LDLQ
     /// factors at `layer_id` (honoring all [`Dsv41LdlqConfig`] hyperparameters) and advances the
     /// hidden state through `layer_id`.

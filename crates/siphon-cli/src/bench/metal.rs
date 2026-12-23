@@ -37,6 +37,10 @@ pub(super) fn run(args: &Args) -> Result<()> {
         Err(e) => return Err(e),
     }
 
+    anyhow::ensure!(
+        args.lora.is_none(),
+        "--lora is currently supported for generic decoders (Llama/Qwen2/Qwen3/Gemma/Mistral/Muse Glimmer) and Qwen 4, not Mistral 5 Metal"
+    );
     let cfg = Mistral5Config::load(&args.model_dir)?;
     let tok = TekkenTokenizer::load(&args.model_dir)?;
     let dense_precision = if args.weights.as_deref() == Some("int8") {

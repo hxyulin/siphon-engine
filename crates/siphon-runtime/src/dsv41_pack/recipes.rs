@@ -168,6 +168,12 @@ pub enum Dsv41PackRecipe {
     /// = `~120.7 GiB` total including `T16-K3` `S=12` `DSpark`).
     #[serde(rename = "t16-120g-s12")]
     T16Knapsack120GS12,
+    /// Single-96GB-GPU (`RTX PRO 6000 Blackwell`) pure-VRAM `S=12` Gaussian flagship (`t16-92g-pro`
+    /// upgraded with 4,096-state `S=12` Gaussian iCDF trellis, `UE4M4` 1-byte scales reclaiming
+    /// `~1.98 GiB`, and 7 `W2=K2` layers `L0, L1, L2, L15, L19, L20, L37` upgraded `K2 -> K3`
+    /// = `~91.9 GiB` VRAM total including `T16-K3` `S=12` `DSpark`).
+    #[serde(rename = "t16-92g-pro-s12")]
+    T16Knapsack92GProS12,
     /// Single-96GB-GPU (`RTX PRO 6000 Blackwell`) pure-VRAM `T16` knapsack schedule (`81.8 GiB`
     /// routed + `6.82 GiB` FP8 dense + `3.11 GiB` `T16-K3` `DSpark` = `91.9 GiB` VRAM total,
     /// leaving `~4.1 GiB` free VRAM for NVFP4 KV cache and CUDA graphs with zero CPU misses).
@@ -475,6 +481,7 @@ impl Dsv41PackRecipe {
             "t16-102g-mac-v3" | "t16-102g-v3" => Ok(Self::T16Knapsack102GMacV3),
             "t16-102g-mac-s12-v2" | "t16-102g-v4" => Ok(Self::T16Knapsack102GMacS12V2),
             "t16-120g-s12" => Ok(Self::T16Knapsack120GS12),
+            "t16-92g-pro-s12" | "t16-92g-s12" => Ok(Self::T16Knapsack92GProS12),
             "t16-92g-pro" | "t16-92g" => Ok(Self::T16Knapsack92GPro),
             "t16-124g-knapsack" | "t16-124g" => Ok(Self::T16Knapsack124G),
             "t16-137g-knapsack" | "t16-137g" => Ok(Self::T16Knapsack137G),
@@ -528,6 +535,7 @@ impl Dsv41PackRecipe {
             Self::T16Knapsack102GMacV3 => "t16-102g-mac-v3",
             Self::T16Knapsack102GMacS12V2 => "t16-102g-mac-s12-v2",
             Self::T16Knapsack120GS12 => "t16-120g-s12",
+            Self::T16Knapsack92GProS12 => "t16-92g-pro-s12",
             Self::T16Knapsack92GPro => "t16-92g-pro",
             Self::T16Knapsack124G => "t16-124g-knapsack",
             Self::T16Knapsack137G => "t16-137g-knapsack",
@@ -587,6 +595,7 @@ impl Dsv41PackRecipe {
             | Self::T16Knapsack102GMacV3
             | Self::T16Knapsack102GMacS12V2
             | Self::T16Knapsack120GS12
+            | Self::T16Knapsack92GProS12
             | Self::T16Knapsack92GPro
             | Self::T16Knapsack124G
             | Self::T16Knapsack137G
@@ -782,6 +791,14 @@ impl Dsv41PackRecipe {
                 };
                 (w13, w13, MoeMatrixFormat::T16K3)
             }
+            Self::T16Knapsack92GProS12 => {
+                let idx = if layer_id < 40 { layer_id } else { 39 };
+                let (w13, mut w2) = T16_KNAPSACK_92G_PRO_SCHEDULE[idx];
+                if matches!(layer_id, 0 | 1 | 2 | 15 | 19 | 20 | 37) {
+                    w2 = MoeMatrixFormat::T16K3;
+                }
+                (w13, w13, w2)
+            }
             Self::T16Knapsack92GPro => {
                 let idx = if layer_id < 40 { layer_id } else { 39 };
                 let (w13, w2) = T16_KNAPSACK_92G_PRO_SCHEDULE[idx];
@@ -945,7 +962,9 @@ impl Dsv41PackOptions {
         );
         let is_s12_default = matches!(
             recipe,
-            Dsv41PackRecipe::T16Knapsack102GMacS12V2 | Dsv41PackRecipe::T16Knapsack120GS12
+            Dsv41PackRecipe::T16Knapsack102GMacS12V2
+                | Dsv41PackRecipe::T16Knapsack120GS12
+                | Dsv41PackRecipe::T16Knapsack92GProS12
         );
         Self {
             recipe,
@@ -976,7 +995,9 @@ impl Dsv41PackOptions {
         );
         let is_s12_default = matches!(
             recipe,
-            Dsv41PackRecipe::T16Knapsack102GMacS12V2 | Dsv41PackRecipe::T16Knapsack120GS12
+            Dsv41PackRecipe::T16Knapsack102GMacS12V2
+                | Dsv41PackRecipe::T16Knapsack120GS12
+                | Dsv41PackRecipe::T16Knapsack92GProS12
         );
         Self {
             recipe,

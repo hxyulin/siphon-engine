@@ -520,6 +520,10 @@ pub struct Options {
     pub abliterate: Option<PathBuf>,
     /// Scale multiplier for `--abliterate` (`--abliterate-scale`, default `1.0`).
     pub abliterate_scale: f32,
+    /// Optional runtime HuggingFace PEFT LoRA adapter (`--lora <path>[:<scale>]`).
+    pub lora: Option<siphon_runtime::lora::LoraSpec>,
+    /// Scale multiplier for `--lora` (`--lora-scale`, default `1.0`).
+    pub lora_scale: f32,
     /// Tokens reserved at the end of `max_tokens` for the final answer by force-closing an open
     /// `<think>` block (`--thinking-answer-reserve`, `0` disables).
     pub thinking_answer_reserve: usize,
@@ -610,6 +614,8 @@ impl Options {
             auto_weights: false,
             abliterate: None,
             abliterate_scale: 1.0,
+            lora: None,
+            lora_scale: 1.0,
             thinking_answer_reserve: 0,
             think_ids: None,
         }

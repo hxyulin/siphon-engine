@@ -15,7 +15,7 @@ use siphon_runtime::{
     qwen4::{
         DEFAULT_QWEN4_DFLASH2_DRAFT, DEFAULT_QWEN4_DRAFT, MAX_QWEN4_BATCH_VERIFY,
         Qwen4Abliteration, Qwen4Dflash2Weights, Qwen4GdnStateMode, Qwen4IndexerMode, Qwen4KvMode,
-        Qwen4KvPools, Qwen4Model, Qwen4VisionTower, Qwen4Weights,
+        Qwen4KvPools, Qwen4Lora, Qwen4Model, Qwen4VisionTower, Qwen4Weights,
     },
     vmm::{PagePool, granularity as vmm_granularity, host_granularity as vmm_host_granularity},
 };
@@ -374,6 +374,17 @@ fn load(options: &Options) -> anyhow::Result<(Qwen4Model, usize, usize)> {
     } else {
         None
     };
+    let lora = if let Some(spec) = &options.lora {
+        let combined = spec.clone().with_scale_multiplier(options.lora_scale)?;
+        Some(Qwen4Lora::load(
+            gpu.stream(),
+            &combined.path,
+            &config,
+            combined.scale,
+        )?)
+    } else {
+        None
+    };
     if let Some(prewarm) = jit_prewarm.take() {
         let _ = prewarm.finish()?;
     }
@@ -416,6 +427,16 @@ fn load(options: &Options) -> anyhow::Result<(Qwen4Model, usize, usize)> {
         let sc = edit.scale;
         model.attach_abliteration(Some(edit))?;
         log!("attached Qwen4 abliteration edit ({active} layers, scale={sc:.3})");
+    }
+    if let Some(adapter) = lora {
+        let active_l = adapter.active_layers;
+        let active_m = adapter.active_modules;
+        let max_r = adapter.max_rank;
+        let sc = adapter.scale;
+        model.attach_lora(Some(adapter))?;
+        log!(
+            "attached Qwen4 LoRA adapter ({active_l} layers, {active_m} modules, r<={max_r}, scale={sc:.3})"
+        );
     }
     // Warm up dense decode (and DFlash 2 or MTP draft + verify) CUDA graphs once before serving.
     let tok = model.prefill(&[1])?;
@@ -487,6 +508,7 @@ fn load(options: &Options) -> anyhow::Result<(Qwen4Model, usize, usize)> {
     } else {
         ""
     };
+    let lora_tag = if model.has_lora() { " + lora" } else { "" };
     let vision_tag = if model.has_vision() { " + vision" } else { "" };
     let kv_pool_tag = if let (Some(pools), Some(pp)) = (model.kv_pools(), pooled_plan_opt) {
         let gpu_bytes = pools.gpu.total_pages() * pools.gpu.page_bytes();
@@ -541,7 +563,7 @@ fn load(options: &Options) -> anyhow::Result<(Qwen4Model, usize, usize)> {
         String::new()
     };
     log!(
-        "loaded Qwen4 ({num_layers}L, {num_experts}E) [{}]{draft_tag}{vision_tag}{ablit_tag} (kv={}, streams={streams}{ple_tag}{offload_tag}{prefix_tag}) in {:.1} s: {kv_pool_tag}, {}/{} GiB VRAM free",
+        "loaded Qwen4 ({num_layers}L, {num_experts}E) [{}]{draft_tag}{vision_tag}{ablit_tag}{lora_tag} (kv={}, streams={streams}{ple_tag}{offload_tag}{prefix_tag}) in {:.1} s: {kv_pool_tag}, {}/{} GiB VRAM free",
         model.format_label(),
         model.kv_mode().label(),
         t0.elapsed().as_secs_f64(),

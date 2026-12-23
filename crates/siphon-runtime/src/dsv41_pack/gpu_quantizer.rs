@@ -189,9 +189,9 @@ impl GpuAbsVqPacker {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "quantizes one contiguous NVFP4 routed-expert slab on CUDA GPU using Hybrid Hessian LDLQ"
+        reason = "quantizes a contiguous NVFP4 routed-expert slab on CUDA GPU using Hybrid Hessian LDLQ with explicit T16Codebook"
     )]
-    pub(super) fn quantize_slab_hybrid_ldlq_with_gain(
+    pub(super) fn quantize_slab_hybrid_ldlq_with_gain_cb(
         &self,
         fmt: MoeMatrixFormat,
         proj: LdlqExpertProj,
@@ -205,6 +205,7 @@ impl GpuAbsVqPacker {
         layer_factors: &LayerLdlqFactors,
         active_list: Option<&[usize]>,
         output_gain: OutputGainMode,
+        t16_codebook: super::T16Codebook,
     ) -> Result<(Vec<u8>, Vec<u8>, bool)> {
         let codebooks = crate::dsv41_ldlq_gpu::GpuAbsVqCodebooks {
             four_d_256: &self.cb_4d256,
@@ -213,22 +214,25 @@ impl GpuAbsVqPacker {
             eight_d_16: &self.cb_8d16,
         };
         match proj {
-            LdlqExpertProj::W1 | LdlqExpertProj::W3 => self.ldlq.quantize_nvfp4_slab_full_ldlq(
-                &self.gpu,
-                fmt,
-                &codebooks,
-                nvfp4_q,
-                nvfp4_s,
-                gs2,
-                n_experts,
-                out_dim,
-                in_dim,
-                group_shift,
-                &layer_factors.w13,
-                active_list,
-                output_gain,
-            ),
-            LdlqExpertProj::W2 => self.ldlq.quantize_nvfp4_slab_block256_ldlq(
+            LdlqExpertProj::W1 | LdlqExpertProj::W3 => {
+                self.ldlq.quantize_nvfp4_slab_full_ldlq_with_codebook(
+                    &self.gpu,
+                    fmt,
+                    &codebooks,
+                    nvfp4_q,
+                    nvfp4_s,
+                    gs2,
+                    n_experts,
+                    out_dim,
+                    in_dim,
+                    group_shift,
+                    &layer_factors.w13,
+                    active_list,
+                    output_gain,
+                    t16_codebook,
+                )
+            }
+            LdlqExpertProj::W2 => self.ldlq.quantize_nvfp4_slab_block256_ldlq_with_codebook(
                 &self.gpu,
                 fmt,
                 &codebooks,
@@ -242,6 +246,7 @@ impl GpuAbsVqPacker {
                 layer_factors,
                 active_list,
                 output_gain,
+                t16_codebook,
             ),
         }
     }
@@ -373,6 +378,37 @@ impl AutoAbsVqQuantizer {
         group_shift: u32,
         output_gain: OutputGainMode,
     ) -> Result<(Vec<u8>, Vec<u8>, bool)> {
+        self.quantize_nvfp4_slab_with_gain_cb(
+            fmt,
+            nvfp4_q,
+            nvfp4_s,
+            gs2,
+            n_experts,
+            out_dim,
+            in_dim,
+            group_shift,
+            output_gain,
+            super::T16Codebook::BatesS10,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "quantizes a contiguous NVFP4 expert slab to AbsVQ/QTIP/T16 with explicit T16Codebook"
+    )]
+    pub(crate) fn quantize_nvfp4_slab_with_gain_cb(
+        &self,
+        fmt: MoeMatrixFormat,
+        nvfp4_q: &[u8],
+        nvfp4_s: &[u8],
+        gs2: &[f32],
+        n_experts: usize,
+        out_dim: usize,
+        in_dim: usize,
+        group_shift: u32,
+        output_gain: OutputGainMode,
+        t16_codebook: super::T16Codebook,
+    ) -> Result<(Vec<u8>, Vec<u8>, bool)> {
         let n_rows = n_experts * out_dim;
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         if let Some(ref gpu) = self.gpu {
@@ -406,12 +442,12 @@ impl AutoAbsVqQuantizer {
                     in_dim,
                     group_shift,
                     output_gain,
-                    super::T16Codebook::BatesS10,
+                    t16_codebook,
                 );
             }
         }
         #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-        let _ = (&self.gpu, output_gain);
+        let _ = (&self.gpu, output_gain, t16_codebook);
         let (c, s) = match fmt {
             MoeMatrixFormat::AbsVq4d256 => quantize_nvfp4_slab_to_absvq4d256(
                 nvfp4_q,
@@ -534,11 +570,50 @@ impl AutoAbsVqQuantizer {
         active_list: Option<&[usize]>,
         output_gain: OutputGainMode,
     ) -> Result<(Vec<u8>, Vec<u8>, bool)> {
+        self.quantize_nvfp4_slab_hybrid_ldlq_with_gain_cb(
+            fmt,
+            proj,
+            nvfp4_q,
+            nvfp4_s,
+            gs2,
+            n_experts,
+            out_dim,
+            in_dim,
+            group_shift,
+            layer_factors,
+            active_list,
+            output_gain,
+            super::T16Codebook::BatesS10,
+        )
+    }
+
+    /// Quantizes a contiguous NVFP4 expert slab using Hybrid Hessian LDLQ and an explicit
+    /// [`super::T16Codebook`].
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "quantizes a contiguous NVFP4 expert slab with Hybrid Hessian LDLQ and explicit T16Codebook"
+    )]
+    pub(crate) fn quantize_nvfp4_slab_hybrid_ldlq_with_gain_cb(
+        &self,
+        fmt: MoeMatrixFormat,
+        proj: LdlqExpertProj,
+        nvfp4_q: &[u8],
+        nvfp4_s: &[u8],
+        gs2: &[f32],
+        n_experts: usize,
+        out_dim: usize,
+        in_dim: usize,
+        group_shift: u32,
+        layer_factors: &LayerLdlqFactors,
+        active_list: Option<&[usize]>,
+        output_gain: OutputGainMode,
+        t16_codebook: super::T16Codebook,
+    ) -> Result<(Vec<u8>, Vec<u8>, bool)> {
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         if let Some(ref gpu) = self.gpu
             && fmt.rotated_chunk_bytes().is_some()
         {
-            return gpu.quantize_slab_hybrid_ldlq_with_gain(
+            return gpu.quantize_slab_hybrid_ldlq_with_gain_cb(
                 fmt,
                 proj,
                 nvfp4_q,
@@ -551,10 +626,11 @@ impl AutoAbsVqQuantizer {
                 layer_factors,
                 active_list,
                 output_gain,
+                t16_codebook,
             );
         }
         #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-        let _ = (&self.gpu, output_gain);
+        let _ = (&self.gpu, output_gain, t16_codebook);
         let (c, s) = match proj {
             LdlqExpertProj::W1 | LdlqExpertProj::W3 => quantize_nvfp4_slab_full_ldlq(
                 fmt,

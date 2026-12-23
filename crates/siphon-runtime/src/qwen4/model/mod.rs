@@ -43,6 +43,7 @@ use crate::{
             MAX_QWEN4_DFLASH2_DRAFT, Qwen4Dflash2Runtime, Qwen4Dflash2Weights,
         },
         flashhead::MtpFlashHead,
+        lora::{Qwen4Lora, Qwen4LoraPair, Qwen4LoraScratch},
         mtp_adaptive::{MAX_SAMPLED_ADAPTIVE_DRAFT, MtpAdaptiveController},
         prefix_cache::{PrefixSlab, Qwen4PrefixCache, Qwen4PrefixSnapshot, SlabRegion},
         vision::Qwen4VisionTower,
@@ -248,6 +249,7 @@ pub struct Qwen4Model {
     dflash2_slot0_valid: bool,
     vision: Option<Qwen4VisionTower>,
     abliteration: Option<Qwen4Abliteration>,
+    lora: Option<Qwen4Lora>,
     kv_mode: Qwen4KvMode,
     kv_pools: Option<Qwen4KvPools>,
     gdn_state_mode: Qwen4GdnStateMode,
@@ -634,6 +636,7 @@ impl Qwen4Model {
             dflash2_slot0_valid: false,
             vision: None,
             abliteration: None,
+            lora: None,
             kv_mode,
             kv_pools,
             gdn_state_mode,
@@ -822,6 +825,109 @@ impl Qwen4Model {
     #[must_use]
     pub const fn has_abliteration(&self) -> bool {
         self.abliteration.is_some()
+    }
+
+    /// Attaches or clears a runtime HuggingFace PEFT LoRA adapter.
+    ///
+    /// Clears cached decode, verify, and batch CUDA graphs as well as the prefix cache so LoRA
+    /// delta launches are cleanly captured on the next step.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the adapter's dimensions do not match this model.
+    pub fn attach_lora(&mut self, lora: Option<Qwen4Lora>) -> anyhow::Result<()> {
+        if let Some(ref l) = lora {
+            ensure!(
+                l.hidden_size == self.config.hidden_size
+                    && l.layers.len() == self.config.num_hidden_layers,
+                "LoRA adapter (layers={}, hidden={}) does not match model (layers={}, hidden={})",
+                l.layers.len(),
+                l.hidden_size,
+                self.config.num_hidden_layers,
+                self.config.hidden_size
+            );
+        }
+        self.lora = lora;
+        self.decode_graphs.clear();
+        if let Some(verify) = &mut self.verify {
+            verify.verify_graphs.clear();
+        }
+        if let Some(batch) = &mut self.batch {
+            batch.graphs.clear();
+            if let Some(spec) = &mut batch.spec {
+                spec.verify_graphs.clear();
+                spec.mtp_step_graphs.clear();
+            }
+        }
+        self.clear_prefix_cache();
+        Ok(())
+    }
+
+    /// Whether a runtime LoRA adapter is currently attached.
+    #[must_use]
+    pub const fn has_lora(&self) -> bool {
+        self.lora.is_some()
+    }
+
+    /// Applies a single zero-padded BF16 [`Qwen4LoraPair`] delta in place onto `dst`:
+    /// `dst[0..rows, :] += (x[0..rows, :] @ A^T) @ B_scaled^T`.
+    ///
+    /// Uses pre-allocated [`Qwen4LoraScratch`] in chunks of `scratch.max_rows` (256), ensuring
+    /// zero per-step allocations and full CUDA graph compatibility.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "disjoint Qwen4Model fields avoid borrow conflicts inside layer forward loops"
+    )]
+    pub(super) fn apply_lora_pair(
+        stream: &Arc<CudaStream>,
+        linear: &DenseLinear,
+        ops: &Qwen4Ops,
+        scratch: &mut Qwen4LoraScratch,
+        pair: &Qwen4LoraPair,
+        x: &CudaSlice<bf16>,
+        dst: &mut CudaSlice<bf16>,
+        rows: usize,
+    ) -> anyhow::Result<()> {
+        if rows == 0 || pair.scale == 0.0 {
+            return Ok(());
+        }
+        let in_dim = pair.in_features;
+        let out_dim = pair.out_features;
+        let p_rank = pair.padded_rank;
+        let chunk = scratch.max_rows;
+        for r0 in (0..rows).step_by(chunk) {
+            let sub = (rows - r0).min(chunk);
+            let x_range = r0 * in_dim..(r0 + sub) * in_dim;
+            let y_range = r0 * out_dim..(r0 + sub) * out_dim;
+            {
+                let x_sub = x.slice(x_range);
+                let mut mid_sub = scratch.mid.slice_mut(..sub * p_rank);
+                linear.gemm_bf16(
+                    stream,
+                    &mut [Bf16Proj::new(&pair.a, &x_sub, &mut mid_sub)],
+                    sub,
+                )?;
+            }
+            {
+                let mid_sub = scratch.mid.slice(..sub * p_rank);
+                let mut delta_sub = scratch.delta.slice_mut(..sub * out_dim);
+                linear.gemm_bf16(
+                    stream,
+                    &mut [Bf16Proj::new(&pair.b_scaled, &mid_sub, &mut delta_sub)],
+                    sub,
+                )?;
+            }
+            {
+                let dst_ro = dst.slice(y_range.clone());
+                let mut copy_sub = scratch.copy.slice_mut(..sub * out_dim);
+                stream.memcpy_dtod(&dst_ro, &mut copy_sub)?;
+            }
+            let copy_sub = scratch.copy.slice(..sub * out_dim);
+            let delta_sub = scratch.delta.slice(..sub * out_dim);
+            let mut dst_sub = dst.slice_mut(y_range);
+            ops.mtp_fuse_add(stream, &copy_sub, &delta_sub, &mut dst_sub, sub, out_dim, 1)?;
+        }
+        Ok(())
     }
 
     /// Model configuration.

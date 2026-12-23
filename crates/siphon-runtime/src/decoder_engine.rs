@@ -223,6 +223,10 @@ pub struct DecoderLoadOptions<'a> {
     pub device_ordinal: usize,
     /// Optional pipeline stage range (`None` loads the full model).
     pub stage: Option<StageRange>,
+    /// Optional HuggingFace PEFT LoRA adapter directory or `.safetensors` path.
+    pub lora_dir: Option<&'a Path>,
+    /// User scale multiplier applied on top of PEFT `lora_alpha / r` (default `1.0`).
+    pub lora_scale: f32,
 }
 
 impl<'a> DecoderLoadOptions<'a> {
@@ -236,6 +240,8 @@ impl<'a> DecoderLoadOptions<'a> {
             dflash_dir: None,
             device_ordinal: 0,
             stage: None,
+            lora_dir: None,
+            lora_scale: 1.0,
         }
     }
 
@@ -264,6 +270,14 @@ impl<'a> DecoderLoadOptions<'a> {
     #[must_use]
     pub const fn with_dflash(mut self, dflash_dir: Option<&'a Path>) -> Self {
         self.dflash_dir = dflash_dir;
+        self
+    }
+
+    /// Sets an optional HuggingFace PEFT LoRA adapter path and user scale multiplier.
+    #[must_use]
+    pub const fn with_lora(mut self, lora_dir: Option<&'a Path>, lora_scale: f32) -> Self {
+        self.lora_dir = lora_dir;
+        self.lora_scale = lora_scale;
         self
     }
 }
@@ -349,6 +363,19 @@ pub trait DecoderBackend {
     fn dflash_spec(&self) -> Option<Dflash2Spec> {
         None
     }
+
+    /// Whether a runtime LoRA adapter is attached to this backend.
+    fn has_lora(&self) -> bool {
+        false
+    }
+
+    /// Sets or clears an optional per-token FuseSpec LoRA active mask for subsequent forward
+    /// chunks.
+    ///
+    /// When `Some(mask)`, token row `t` receives LoRA deltas iff `mask.get(t)` is `Some(&true)`;
+    /// masked-off rows (`false`) produce unmodified base-model activations. Pass `None` to apply
+    /// LoRA uniformly to every token.
+    fn set_lora_token_mask(&mut self, _mask: Option<&[bool]>) {}
 
     /// Updates `slot`'s `DFlash-2` context KV length (on reset, rewind, or snapshot restore).
     fn set_dflash_ctx_len(&mut self, _slot: usize, _ctx_len: usize) {}
@@ -667,6 +694,18 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
         self.backend.dflash_spec().is_some()
     }
 
+    /// Whether a runtime LoRA adapter is attached.
+    #[inline]
+    #[must_use]
+    pub fn has_lora(&self) -> bool {
+        self.backend.has_lora()
+    }
+
+    /// Sets or clears a per-token FuseSpec LoRA active mask on the underlying backend.
+    pub fn set_lora_token_mask(&mut self, mask: Option<&[bool]>) {
+        self.backend.set_lora_token_mask(mask);
+    }
+
     /// Cumulative `DFlash-2` speculative decoding statistics.
     #[inline]
     #[must_use]
@@ -831,6 +870,64 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
             all.extend_from_slice(&host);
             offset += chunk.len();
         }
+        Ok(all)
+    }
+
+    /// Prefills `tokens` on slot 0 with an explicit per-token FuseSpec LoRA active mask
+    /// (`mask.len() == tokens.len()`) and returns FP32 logits for every position
+    /// (`[tokens.len() * vocab]`).
+    ///
+    /// Token `t` receives LoRA deltas iff `mask[t]` is `true`; the mask is always cleared before
+    /// returning.
+    pub fn prefill_all_logits_with_lora_mask(
+        &mut self,
+        tokens: &[u32],
+        mask: &[bool],
+    ) -> Result<Vec<f32>> {
+        ensure!(!tokens.is_empty(), "prefill requires at least one token");
+        ensure!(
+            mask.len() == tokens.len(),
+            "LoRA token mask length {} != tokens length {}",
+            mask.len(),
+            tokens.len()
+        );
+        self.slots.ensure_slot_growth(0, tokens.len())?;
+        self.slots[0].active = true;
+        let v = self.spec.vocab;
+        let logit_chunk = self.max_chunk.min(MAX_DECODER_LOGIT_ROWS);
+        let mut all = Vec::with_capacity(tokens.len() * v);
+        let mut offset = 0usize;
+        let result = (|| -> Result<()> {
+            while offset < tokens.len() {
+                let end = (offset + logit_chunk).min(tokens.len());
+                let chunk = &tokens[offset..end];
+                let mask_chunk = &mask[offset..end];
+                let pos0 = self.slots[0].pos;
+                let global_base = self.slots[0].global_base;
+                let global_limit = self.slots[0].global_limit();
+                self.backend.set_lora_token_mask(Some(mask_chunk));
+                self.backend.forward_chunk(
+                    chunk,
+                    DecoderKvAddressing::SingleSlot {
+                        slot: 0,
+                        pos0,
+                        global_base,
+                        global_limit,
+                    },
+                    true,
+                    true,
+                    false,
+                )?;
+                self.slots[0].pos += chunk.len();
+                self.slots[0].live_tokens.extend_from_slice(chunk);
+                let host = self.backend.read_logits(chunk.len())?;
+                all.extend_from_slice(&host);
+                offset = end;
+            }
+            Ok(())
+        })();
+        self.backend.set_lora_token_mask(None);
+        result?;
         Ok(all)
     }
 

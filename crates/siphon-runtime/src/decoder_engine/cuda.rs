@@ -11,7 +11,12 @@
 //! - Optional `DFlash-2` speculative drafter with GPU coupled rejection sampling,
 //! - Optional `MuseGlimmerVisionCuda` multimodal perception attachment.
 
-use std::{collections::BTreeSet, path::Path, sync::Arc, time::Instant};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    sync::Arc,
+    time::Instant,
+};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use cudarc::driver::{
@@ -41,6 +46,7 @@ use crate::{
         GenericAttnWeights, GenericDenseFfnWeights, GenericFfnWeights, GenericLayerWeights,
         GenericMixerWeights, LayerKvCache, LinearWeight, Nvfp4Linear, StackedExpertWeights,
     },
+    lora::{LoraAdapter, LoraTargetModule, active_mask_runs},
     muse_glimmer_vision::MuseGlimmerVisionCuda,
     weight_loader::{HostEmbedTable, load_nvfp4_linear},
 };
@@ -282,6 +288,87 @@ impl GenericCudaKernels {
     }
 }
 
+struct CudaLoraPair {
+    a: CudaSlice<u8>,
+    b_scaled: CudaSlice<u8>,
+    in_features: usize,
+    out_features: usize,
+    padded_rank: usize,
+    scale: f32,
+}
+
+struct CudaLoraState {
+    pairs: BTreeMap<(usize, LoraTargetModule), CudaLoraPair>,
+    mid: CudaSlice<u8>,
+    delta: CudaSlice<u8>,
+    total_bytes: usize,
+}
+
+impl CudaLoraState {
+    fn from_adapter(
+        stream: &Arc<CudaStream>,
+        adapter: &LoraAdapter,
+        stage: StageRange,
+        max_chunk: usize,
+    ) -> Result<Self> {
+        let mut pairs = BTreeMap::new();
+        let mut max_padded_rank = 0usize;
+        let mut max_out_dim = 0usize;
+        let mut weight_bytes = 0usize;
+
+        for ((layer, module), pair) in &adapter.layers {
+            if *layer < stage.start_layer || *layer >= stage.end_layer {
+                continue;
+            }
+            if !matches!(
+                module,
+                LoraTargetModule::QProj
+                    | LoraTargetModule::KProj
+                    | LoraTargetModule::VProj
+                    | LoraTargetModule::OProj
+                    | LoraTargetModule::GateProj
+                    | LoraTargetModule::UpProj
+                    | LoraTargetModule::DownProj
+            ) {
+                continue;
+            }
+            let (padded_rank, a_bytes, b_bytes) = pair.to_padded_bf16_bytes(32);
+            let a = stream.clone_htod(&a_bytes)?;
+            let b_scaled = stream.clone_htod(&b_bytes)?;
+            weight_bytes += a_bytes.len() + b_bytes.len();
+            max_padded_rank = max_padded_rank.max(padded_rank);
+            max_out_dim = max_out_dim.max(pair.out_features);
+            pairs.insert(
+                (*layer, module.clone()),
+                CudaLoraPair {
+                    a,
+                    b_scaled,
+                    in_features: pair.in_features,
+                    out_features: pair.out_features,
+                    padded_rank,
+                    scale: pair.scale,
+                },
+            );
+        }
+
+        let mid_bytes = (max_chunk * max_padded_rank * 2).max(16);
+        let delta_bytes = (max_chunk * max_out_dim * 2).max(16);
+        let mid = stream.alloc_zeros::<u8>(mid_bytes)?;
+        let delta = stream.alloc_zeros::<u8>(delta_bytes)?;
+        stream.synchronize()?;
+        Ok(Self {
+            pairs,
+            mid,
+            delta,
+            total_bytes: weight_bytes + mid_bytes + delta_bytes,
+        })
+    }
+
+    fn has_module(&self, layer: usize, module: &LoraTargetModule) -> bool {
+        self.pairs.contains_key(&(layer, module.clone()))
+    }
+}
+
 /// Live NVIDIA CUDA backend for [`GenericDecoderEngine`].
 #[expect(
     clippy::struct_excessive_bools,
@@ -349,6 +436,8 @@ pub struct CudaDecoderBackend {
     tp_comm: Option<(usize, Arc<TpCudaComm>)>,
     dflash: Option<Dflash2CudaState>,
     vision: Option<MuseGlimmerVisionCuda>,
+    lora: Option<CudaLoraState>,
+    lora_token_mask: Option<Vec<bool>>,
 }
 
 /// Complete NVIDIA CUDA runtime for any dense [`DecoderArchSpec`] checkpoint.
@@ -594,6 +683,16 @@ impl CudaDecoderBackend {
         } = load_decoder_core_weights_sharded(&index, stream, &full_spec, &scheme, stage, tp)?;
         stream.synchronize()?;
 
+        let lora_adapter = opts
+            .lora_dir
+            .map(|p| LoraAdapter::load(p, opts.lora_scale))
+            .transpose()?;
+        let lora_needs_sep_mlp = lora_adapter.as_ref().is_some_and(|la| {
+            la.layers
+                .keys()
+                .any(|(_, m)| matches!(m, LoraTargetModule::GateProj | LoraTargetModule::UpProj))
+        });
+
         let (layers_nvfp4, has_bf16) = detect_loaded_weight_precisions(&layers, lm_head.as_ref());
         let include_nvfp4_embed = matches!(embed_tokens, Some(CudaEmbedTable::GpuNvfp4(_)));
         let has_nvfp4 = layers_nvfp4 || include_nvfp4_embed;
@@ -634,7 +733,7 @@ impl CudaDecoderBackend {
         let mut bundle_spec = canonical_bundle_spec_for_generic_decoder_with_options(
             &spec,
             has_nvfp4,
-            has_bf16,
+            has_bf16 || lora_adapter.is_some(),
             dims.kv_precision(),
             include_splitk,
             include_batched,
@@ -680,7 +779,7 @@ impl CudaDecoderBackend {
             );
         }
         let need_bf16_logits = matches!(lm_head, Some(LinearWeight::Bf16 { .. }));
-        let sep_mlp = need_sep_mlp(&layers);
+        let sep_mlp = need_sep_mlp(&layers) || lora_needs_sep_mlp;
         let scratch = DecoderScratchSizes::from_dims(
             &spec,
             &dims,
@@ -694,6 +793,10 @@ impl CudaDecoderBackend {
         let dflash = opts
             .dflash_dir
             .map(|dir| Dflash2CudaState::load(stream, dir, &spec, max_chunk, max_batch))
+            .transpose()?;
+        let lora = lora_adapter
+            .as_ref()
+            .map(|adapter| CudaLoraState::from_adapter(stream, adapter, stage, max_chunk))
             .transpose()?;
         if let Some(df) = dflash.as_ref() {
             ensure!(
@@ -717,8 +820,9 @@ impl CudaDecoderBackend {
             final_norm.as_ref(),
             lm_head.as_ref(),
         );
-        let total_weight_bytes =
-            target_weight_bytes + dflash.as_ref().map_or(0, Dflash2CudaState::total_bytes);
+        let total_weight_bytes = target_weight_bytes
+            + dflash.as_ref().map_or(0, Dflash2CudaState::total_bytes)
+            + lora.as_ref().map_or(0, |l| l.total_bytes);
 
         let logits_bf16 = if stage.has_lm_head && need_bf16_logits {
             Some(stream.alloc_zeros::<u8>(scratch.logits_bf16_bytes)?)
@@ -925,6 +1029,8 @@ impl CudaDecoderBackend {
             tp_comm,
             dflash,
             vision: None,
+            lora,
+            lora_token_mask: None,
             gpu,
             spec,
             stage,
@@ -1153,6 +1259,7 @@ impl CudaDecoderBackend {
         [u32; MAX_DECODER_LOGIT_ROWS],
     )> {
         if !self.can_cuda_graph
+            || self.lora_token_mask.is_some()
             || self.tp_comm.as_ref().is_some_and(|(_, c)| !c.is_p2p())
             || n_toks == 0
             || n_toks > MAX_DECODER_LOGIT_ROWS
@@ -1280,7 +1387,7 @@ impl CudaDecoderBackend {
                 let GenericMixerWeights::GqaAttn(ref attn) = self.layers[local_l].mixer else {
                     unreachable!("can_cuda_graph guarantees GQA attention");
                 };
-                self.launch_qkv_projections(attn, n_toks, w4a4_on, false, false)?;
+                self.launch_qkv_projections(global_l, attn, n_toks, w4a4_on, false, false)?;
             }
             self.launch_layer_kv_attn_graph(local_l, g, key, kv_w)?;
             {
@@ -1297,6 +1404,13 @@ impl CudaDecoderBackend {
                     false,
                     false,
                 )?;
+                self.launch_lora_module(
+                    global_l,
+                    &LoraTargetModule::OProj,
+                    self.attn_out.device_ptr(stream).0,
+                    self.sub_out.device_ptr(stream).0,
+                    n_toks,
+                )?;
             }
             self.maybe_tp_all_reduce_sub_out(n_toks)?;
             self.launch_post_attn_and_pre_ffn_norm(local_l, n_toks)?;
@@ -1311,6 +1425,7 @@ impl CudaDecoderBackend {
                     unreachable!("validated dense FFN weights");
                 };
                 self.launch_mlp_projections(
+                    global_l,
                     ffn,
                     intermediate_size,
                     false,
@@ -1848,11 +1963,109 @@ impl CudaDecoderBackend {
         }
     }
 
+    fn launch_lora_module(
+        &self,
+        global_l: usize,
+        module: &LoraTargetModule,
+        input_ptr: u64,
+        output_ptr: u64,
+        n_toks: usize,
+    ) -> Result<()> {
+        let Some(lora) = self.lora.as_ref() else {
+            return Ok(());
+        };
+        let Some(pair) = lora.pairs.get(&(global_l, module.clone())) else {
+            return Ok(());
+        };
+        if n_toks == 0 || pair.scale == 0.0 {
+            return Ok(());
+        }
+        let runs = active_mask_runs(n_toks, self.lora_token_mask.as_deref());
+        if runs.is_empty() {
+            return Ok(());
+        }
+        let gemm = self
+            .kernels
+            .gemm_bf16
+            .as_ref()
+            .context("laminar_gemm_bf16 kernel required for CUDA LoRA")?;
+        let stream = self.gpu.stream();
+        let mid_ptr = lora.mid.device_ptr(stream).0;
+        let delta_ptr = lora.delta.device_ptr(stream).0;
+        launch_bf16_gemm(
+            stream,
+            gemm,
+            input_ptr,
+            pair.a.device_ptr(stream).0,
+            mid_ptr,
+            n_toks,
+            pair.padded_rank,
+            pair.in_features,
+        )?;
+        launch_bf16_gemm(
+            stream,
+            gemm,
+            mid_ptr,
+            pair.b_scaled.device_ptr(stream).0,
+            delta_ptr,
+            n_toks,
+            pair.out_features,
+            pair.padded_rank,
+        )?;
+        for run in runs {
+            let byte_off = (run.start * pair.out_features * 2) as u64;
+            let n_elems = ((run.end - run.start) * pair.out_features) as u32;
+            launch_add_inplace(
+                stream,
+                &self.kernels.add_inplace_bf16,
+                output_ptr + byte_off,
+                delta_ptr + byte_off,
+                n_elems,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn launch_qkv_projections(
+        &self,
+        global_l: usize,
+        attn: &GenericAttnWeights<CudaSlice<u8>>,
+        n_toks: usize,
+        w4a4_on: bool,
+        w4a4_prefill_on: bool,
+        w4a8_prefill_on: bool,
+    ) -> Result<()> {
+        self.launch_qkv_projections_base(attn, n_toks, w4a4_on, w4a4_prefill_on, w4a8_prefill_on)?;
+        let stream = self.gpu.stream();
+        let normed_ptr = self.normed.device_ptr(stream).0;
+        self.launch_lora_module(
+            global_l,
+            &LoraTargetModule::QProj,
+            normed_ptr,
+            self.q_buf.device_ptr(stream).0,
+            n_toks,
+        )?;
+        self.launch_lora_module(
+            global_l,
+            &LoraTargetModule::KProj,
+            normed_ptr,
+            self.k_buf.device_ptr(stream).0,
+            n_toks,
+        )?;
+        self.launch_lora_module(
+            global_l,
+            &LoraTargetModule::VProj,
+            normed_ptr,
+            self.v_buf.device_ptr(stream).0,
+            n_toks,
+        )
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "dispatches fused QKVG or unfused Q/K/V/G across W4A4, W4A8, W4A16, and BF16"
     )]
-    fn launch_qkv_projections(
+    fn launch_qkv_projections_base(
         &self,
         attn: &GenericAttnWeights<CudaSlice<u8>>,
         n_toks: usize,
@@ -2079,6 +2292,7 @@ impl CudaDecoderBackend {
     )]
     fn launch_mlp_projections(
         &self,
+        global_l: usize,
         ffn: &GenericDenseFfnWeights<CudaSlice<u8>>,
         intermediate_size: usize,
         is_relu2: bool,
@@ -2107,6 +2321,13 @@ impl CudaDecoderBackend {
                 w4a4_prefill_on,
                 w4a8_prefill_on,
             )?;
+            self.launch_lora_module(
+                global_l,
+                &LoraTargetModule::UpProj,
+                self.normed.device_ptr(stream).0,
+                up_buf.device_ptr(stream).0,
+                n_toks,
+            )?;
             let n_inter = (n_toks * intermediate_size) as u32;
             let mut r2 = KernelArgs::default();
             r2.arg(up_buf.device_ptr(stream).0)
@@ -2120,7 +2341,7 @@ impl CudaDecoderBackend {
                     lcfg((n_inter.div_ceil(256), 1, 1), (256, 1, 1)),
                 )?;
             }
-            return self.launch_single_linear(
+            self.launch_single_linear(
                 self.mlp_act.device_ptr(stream).0,
                 &ffn.down,
                 self.sub_out.device_ptr(stream).0,
@@ -2128,20 +2349,33 @@ impl CudaDecoderBackend {
                 w4a4_on,
                 w4a4_prefill_on,
                 w4a8_prefill_on,
+            )?;
+            return self.launch_lora_module(
+                global_l,
+                &LoraTargetModule::DownProj,
+                self.mlp_act.device_ptr(stream).0,
+                self.sub_out.device_ptr(stream).0,
+                n_toks,
             );
         }
 
-        if let (
-            Some(nvfp4),
-            Some(LinearWeight::Nvfp4(gp)),
-            LinearWeight::Nvfp4(up),
-            LinearWeight::Nvfp4(dp),
-        ) = (
-            self.kernels.nvfp4.as_ref(),
-            ffn.gate.as_ref(),
-            &ffn.up,
-            &ffn.down,
-        ) {
+        let has_gate_or_up_lora = self.lora.as_ref().is_some_and(|la| {
+            la.has_module(global_l, &LoraTargetModule::GateProj)
+                || la.has_module(global_l, &LoraTargetModule::UpProj)
+        });
+        if !has_gate_or_up_lora
+            && let (
+                Some(nvfp4),
+                Some(LinearWeight::Nvfp4(gp)),
+                LinearWeight::Nvfp4(up),
+                LinearWeight::Nvfp4(dp),
+            ) = (
+                self.kernels.nvfp4.as_ref(),
+                ffn.gate.as_ref(),
+                &ffn.up,
+                &ffn.down,
+            )
+        {
             if n_toks == 1 {
                 launch_nvfp4_gate_up_swiglu(
                     stream,
@@ -2152,16 +2386,15 @@ impl CudaDecoderBackend {
                     self.mlp_act.device_ptr(stream).0,
                     1,
                 )?;
-                return launch_nvfp4_linear(
+                launch_nvfp4_linear(
                     stream,
                     nvfp4,
                     self.mlp_act.device_ptr(stream).0,
                     dp,
                     self.sub_out.device_ptr(stream).0,
                     1,
-                );
-            }
-            if (w4a4_on || w4a4_prefill_on)
+                )?;
+            } else if (w4a4_on || w4a4_prefill_on)
                 && h.is_multiple_of(128)
                 && dp.in_dim.is_multiple_of(128)
                 && let Some(w4a4) = self.kernels.w4a4.as_ref()
@@ -2197,7 +2430,7 @@ impl CudaDecoderBackend {
                     n_toks,
                     dp.in_dim,
                 )?;
-                return launch_nvfp4_w4a4_linear(
+                launch_nvfp4_w4a4_linear(
                     stream,
                     w4a4,
                     aq_u8,
@@ -2206,9 +2439,8 @@ impl CudaDecoderBackend {
                     dp,
                     self.sub_out.device_ptr(stream).0,
                     n_toks,
-                );
-            }
-            if w4a8_prefill_on
+                )?;
+            } else if w4a8_prefill_on
                 && h.is_multiple_of(64)
                 && dp.in_dim.is_multiple_of(64)
                 && let Some(w4a8) = self.kernels.w4a8.as_ref()
@@ -2241,7 +2473,7 @@ impl CudaDecoderBackend {
                     n_toks,
                     dp.in_dim,
                 )?;
-                return launch_nvfp4_w4a8_prefill_linear(
+                launch_nvfp4_w4a8_prefill_linear(
                     stream,
                     w4a8,
                     aq_u8,
@@ -2249,28 +2481,36 @@ impl CudaDecoderBackend {
                     dp,
                     self.sub_out.device_ptr(stream).0,
                     n_toks,
-                );
+                )?;
+            } else {
+                launch_nvfp4_gate_up_swiglu(
+                    stream,
+                    nvfp4,
+                    self.normed.device_ptr(stream).0,
+                    gp,
+                    up,
+                    self.mlp_act.device_ptr(stream).0,
+                    n_toks,
+                )?;
+                launch_nvfp4_linear(
+                    stream,
+                    nvfp4,
+                    self.mlp_act.device_ptr(stream).0,
+                    dp,
+                    self.sub_out.device_ptr(stream).0,
+                    n_toks,
+                )?;
             }
-            launch_nvfp4_gate_up_swiglu(
-                stream,
-                nvfp4,
-                self.normed.device_ptr(stream).0,
-                gp,
-                up,
+            return self.launch_lora_module(
+                global_l,
+                &LoraTargetModule::DownProj,
                 self.mlp_act.device_ptr(stream).0,
-                n_toks,
-            )?;
-            return launch_nvfp4_linear(
-                stream,
-                nvfp4,
-                self.mlp_act.device_ptr(stream).0,
-                dp,
                 self.sub_out.device_ptr(stream).0,
                 n_toks,
             );
         }
 
-        // Generic unfused fallback (BF16 or mixed precision).
+        // Generic unfused fallback (BF16, mixed precision, or gate/up LoRA active).
         let mlp_gate = ffn
             .gate
             .as_ref()
@@ -2291,11 +2531,25 @@ impl CudaDecoderBackend {
             gate_buf.device_ptr(stream).0,
             n_toks,
         )?;
+        self.launch_lora_module(
+            global_l,
+            &LoraTargetModule::GateProj,
+            self.normed.device_ptr(stream).0,
+            gate_buf.device_ptr(stream).0,
+            n_toks,
+        )?;
         launch_linear(
             stream,
             &self.kernels,
             self.normed.device_ptr(stream).0,
             &ffn.up,
+            up_buf.device_ptr(stream).0,
+            n_toks,
+        )?;
+        self.launch_lora_module(
+            global_l,
+            &LoraTargetModule::UpProj,
+            self.normed.device_ptr(stream).0,
             up_buf.device_ptr(stream).0,
             n_toks,
         )?;
@@ -2318,6 +2572,13 @@ impl CudaDecoderBackend {
             &self.kernels,
             self.mlp_act.device_ptr(stream).0,
             &ffn.down,
+            self.sub_out.device_ptr(stream).0,
+            n_toks,
+        )?;
+        self.launch_lora_module(
+            global_l,
+            &LoraTargetModule::DownProj,
+            self.mlp_act.device_ptr(stream).0,
             self.sub_out.device_ptr(stream).0,
             n_toks,
         )
@@ -3080,6 +3341,7 @@ impl CudaDecoderBackend {
                             unreachable!("validated GQA weights");
                         };
                         self.launch_qkv_projections(
+                            global_l,
                             attn,
                             n_toks,
                             w4a4_on,
@@ -3348,6 +3610,13 @@ impl CudaDecoderBackend {
                                 w4a4_prefill_on,
                                 w4a8_prefill_on,
                             )?;
+                            self.launch_lora_module(
+                                global_l,
+                                &LoraTargetModule::OProj,
+                                self.attn_out.device_ptr(stream).0,
+                                self.sub_out.device_ptr(stream).0,
+                                n_toks,
+                            )?;
                         }
                         self.maybe_tp_all_reduce_sub_out(n_toks)?;
                     }
@@ -3399,6 +3668,7 @@ impl CudaDecoderBackend {
                             unreachable!("validated dense FFN weights");
                         };
                         self.launch_mlp_projections(
+                            global_l,
                             ffn,
                             intermediate_size,
                             false,
@@ -3416,6 +3686,7 @@ impl CudaDecoderBackend {
                             unreachable!("validated dense FFN weights");
                         };
                         self.launch_mlp_projections(
+                            global_l,
                             ffn,
                             intermediate_size,
                             true,
@@ -3924,6 +4195,14 @@ impl DecoderBackend for CudaDecoderBackend {
 
     fn dflash_spec(&self) -> Option<Dflash2Spec> {
         self.dflash.as_ref().map(Dflash2CudaState::spec)
+    }
+
+    fn has_lora(&self) -> bool {
+        self.lora.is_some()
+    }
+
+    fn set_lora_token_mask(&mut self, mask: Option<&[bool]>) {
+        self.lora_token_mask = mask.map(<[bool]>::to_vec);
     }
 
     fn set_dflash_ctx_len(&mut self, slot: usize, ctx_len: usize) {
@@ -5343,6 +5622,8 @@ mod tests {
                 dflash_dir: Some(&dflash_dir),
                 device_ordinal: 0,
                 stage: None,
+                lora_dir: None,
+                lora_scale: 1.0,
             },
         )?;
 
@@ -5438,6 +5719,8 @@ mod tests {
                 dflash_dir: Some(&dflash_dir),
                 device_ordinal: 0,
                 stage: None,
+                lora_dir: None,
+                lora_scale: 1.0,
             },
         )?;
         model.attach_vision(&model_dir)?;

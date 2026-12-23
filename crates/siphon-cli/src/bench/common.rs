@@ -432,6 +432,10 @@ pub(super) fn resolve_generic_load_opts<'a>(
     let capacity = args
         .capacity
         .unwrap_or_else(|| ((prompt_len_est + args.steps + 64) * max_batch).max(4096));
+    let (lora_dir, lora_scale) = match &args.lora {
+        Some(spec) => (Some(spec.path.as_path()), spec.scale * args.lora_scale),
+        None => (None, args.lora_scale),
+    };
     DecoderLoadOptions {
         capacity,
         max_batch,
@@ -439,6 +443,8 @@ pub(super) fn resolve_generic_load_opts<'a>(
         dflash_dir,
         device_ordinal: args.devices.first().copied().unwrap_or(0),
         stage: None,
+        lora_dir,
+        lora_scale,
     }
 }
 

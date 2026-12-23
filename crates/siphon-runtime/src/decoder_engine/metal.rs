@@ -6,7 +6,11 @@
 //! Split-K + Metal 4 NA attention, fused 4-way QKVG & `post_norm_add_rmsnorm`, GPU NVFP4
 //! embeddings, indirect `B = 1..=8` GPU batching, and optional `DFlash-2` drafting.
 
-use std::{collections::BTreeSet, path::Path, time::Instant};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    time::Instant,
+};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use siphon::{
@@ -31,6 +35,7 @@ use crate::{
         GenericAttnWeights, GenericFfnWeights, GenericLayerWeights, GenericMixerWeights,
         LayerKvCache, LinearWeight, Nvfp4Linear, StackedExpertWeights,
     },
+    lora::{LoraAdapter, LoraTargetModule, active_mask_runs},
     metal::{
         canonical::{
             ArgmaxParams, DflashQkNormRopeKvParams, ElemParams, EmbedParams, GemmBf16Params,
@@ -381,6 +386,88 @@ impl GenericMetalPipelines {
     }
 }
 
+struct MetalLoraPair {
+    a: MetalBuffer,
+    b_scaled: MetalBuffer,
+    in_features: usize,
+    out_features: usize,
+    padded_rank: usize,
+    scale: f32,
+}
+
+struct MetalLoraState {
+    pairs: BTreeMap<(usize, LoraTargetModule), MetalLoraPair>,
+    mid: MetalBuffer,
+    delta: MetalBuffer,
+    total_bytes: usize,
+}
+
+impl MetalLoraState {
+    fn from_adapter(
+        dev: &MetalDevice,
+        adapter: &LoraAdapter,
+        stage: StageRange,
+        max_chunk: usize,
+    ) -> Result<Self> {
+        let mut pairs = BTreeMap::new();
+        let mut max_padded_rank = 0usize;
+        let mut max_out_dim = 0usize;
+        let mut weight_bytes = 0usize;
+
+        for ((layer, module), pair) in &adapter.layers {
+            if *layer < stage.start_layer || *layer >= stage.end_layer {
+                continue;
+            }
+            if !matches!(
+                module,
+                LoraTargetModule::QProj
+                    | LoraTargetModule::KProj
+                    | LoraTargetModule::VProj
+                    | LoraTargetModule::OProj
+                    | LoraTargetModule::GateProj
+                    | LoraTargetModule::UpProj
+                    | LoraTargetModule::DownProj
+            ) {
+                continue;
+            }
+            let (padded_rank, a_bytes, b_bytes) = pair.to_padded_bf16_bytes(32);
+            let mut a = dev.alloc_buffer(a_bytes.len().max(16))?;
+            a.as_bytes_mut()[..a_bytes.len()].copy_from_slice(&a_bytes);
+            let mut b_scaled = dev.alloc_buffer(b_bytes.len().max(16))?;
+            b_scaled.as_bytes_mut()[..b_bytes.len()].copy_from_slice(&b_bytes);
+            weight_bytes += a_bytes.len() + b_bytes.len();
+            max_padded_rank = max_padded_rank.max(padded_rank);
+            max_out_dim = max_out_dim.max(pair.out_features);
+            pairs.insert(
+                (*layer, module.clone()),
+                MetalLoraPair {
+                    a,
+                    b_scaled,
+                    in_features: pair.in_features,
+                    out_features: pair.out_features,
+                    padded_rank,
+                    scale: pair.scale,
+                },
+            );
+        }
+
+        let mid_bytes = (max_chunk * max_padded_rank * 2).max(16);
+        let delta_bytes = (max_chunk * max_out_dim * 2).max(16);
+        let mid = dev.alloc_buffer(mid_bytes)?;
+        let delta = dev.alloc_buffer(delta_bytes)?;
+        Ok(Self {
+            pairs,
+            mid,
+            delta,
+            total_bytes: weight_bytes + mid_bytes + delta_bytes,
+        })
+    }
+
+    fn has_module(&self, layer: usize, module: &LoraTargetModule) -> bool {
+        self.pairs.contains_key(&(layer, module.clone()))
+    }
+}
+
 /// Live Apple Silicon Metal backend for [`GenericDecoderEngine`].
 pub struct MetalDecoderBackend {
     dev: MetalDevice,
@@ -427,6 +514,8 @@ pub struct MetalDecoderBackend {
     batch_pos_ids: MetalBuffer,
     batch_slot_offsets: MetalBuffer,
     dflash: Option<Dflash2MetalState>,
+    lora: Option<MetalLoraState>,
+    lora_token_mask: Option<Vec<bool>>,
 }
 
 /// Complete Apple Silicon Metal runtime for any dense [`DecoderArchSpec`] checkpoint.
@@ -515,6 +604,16 @@ impl MetalDecoderBackend {
         let weight_load_secs = t_weights.elapsed().as_secs_f64();
         let nocopy_gib = shard_alloc.nocopy_bytes() as f64 / (1024.0 * 1024.0 * 1024.0);
 
+        let lora_adapter = opts
+            .lora_dir
+            .map(|p| LoraAdapter::load(p, opts.lora_scale))
+            .transpose()?;
+        let lora_needs_sep_mlp = lora_adapter.as_ref().is_some_and(|la| {
+            la.layers
+                .keys()
+                .any(|(_, m)| matches!(m, LoraTargetModule::GateProj | LoraTargetModule::UpProj))
+        });
+
         let (layers_nvfp4, has_bf16) = detect_loaded_weight_precisions(&layers, lm_head.as_ref());
         let include_nvfp4_embed = matches!(embed_tokens, Some(MetalEmbedTable::GpuNvfp4(_)));
         let has_nvfp4 = layers_nvfp4 || include_nvfp4_embed;
@@ -524,7 +623,7 @@ impl MetalDecoderBackend {
         let bundle_spec = canonical_bundle_spec_for_generic_decoder_with_options(
             &spec,
             has_nvfp4,
-            has_bf16,
+            has_bf16 || lora_adapter.is_some(),
             dims.kv_precision(),
             include_splitk,
             include_batched,
@@ -550,6 +649,10 @@ impl MetalDecoderBackend {
             .dflash_dir
             .map(|dir| Dflash2MetalState::load(&dev, dir, &spec, max_chunk, max_batch))
             .transpose()?;
+        let lora = lora_adapter
+            .as_ref()
+            .map(|adapter| MetalLoraState::from_adapter(&dev, adapter, stage, max_chunk))
+            .transpose()?;
 
         let embed_gpu_bytes = match embed_tokens.as_ref() {
             Some(MetalEmbedTable::GpuNvfp4(e)) => e.byte_len(),
@@ -560,13 +663,14 @@ impl MetalDecoderBackend {
             &layers,
             final_norm.as_ref(),
             lm_head.as_ref(),
-        ) + dflash.as_ref().map_or(0, Dflash2MetalState::total_bytes);
+        ) + dflash.as_ref().map_or(0, Dflash2MetalState::total_bytes)
+            + lora.as_ref().map_or(0, |l| l.total_bytes);
 
         let scratch = DecoderScratchSizes::from_dims(
             &spec,
             &dims,
             max_chunk,
-            need_sep_mlp(&layers),
+            need_sep_mlp(&layers) || lora_needs_sep_mlp,
             matches!(lm_head, Some(LinearWeight::Bf16 { .. })),
             stage.has_lm_head,
             16,
@@ -659,7 +763,78 @@ impl MetalDecoderBackend {
             swa_slot_bytes: sizing.swa_slot_bytes,
             kv_caches,
             dflash,
+            lora,
+            lora_token_mask: None,
         })
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "dispatches BF16 LoRA delta with optional FuseSpec per-token mask on Metal"
+    )]
+    fn dispatch_lora_module(
+        cmd: &mut MetalCmdEncoder,
+        pipes: &GenericMetalPipelines,
+        lora: Option<&MetalLoraState>,
+        mask: Option<&[bool]>,
+        global_l: usize,
+        module: &LoraTargetModule,
+        input: &MetalBuffer,
+        output: &MetalBuffer,
+        n_toks: usize,
+    ) -> Result<()> {
+        let Some(lora) = lora else {
+            return Ok(());
+        };
+        let Some(pair) = lora.pairs.get(&(global_l, module.clone())) else {
+            return Ok(());
+        };
+        if n_toks == 0 || pair.scale == 0.0 {
+            return Ok(());
+        }
+        let runs = active_mask_runs(n_toks, mask);
+        if runs.is_empty() {
+            return Ok(());
+        }
+        let gemm = pipes
+            .gemm_bf16
+            .as_ref()
+            .context("laminar_gemm_bf16 pipeline compiled for LoRA")?;
+        dispatch_bf16_gemm(
+            cmd,
+            gemm,
+            None,
+            input,
+            &pair.a,
+            &lora.mid,
+            n_toks,
+            pair.padded_rank,
+            pair.in_features,
+        );
+        dispatch_bf16_gemm(
+            cmd,
+            gemm,
+            None,
+            &lora.mid,
+            &pair.b_scaled,
+            &lora.delta,
+            n_toks,
+            pair.out_features,
+            pair.padded_rank,
+        );
+        for run in runs {
+            let byte_off = (run.start * pair.out_features * 2) as u64;
+            let n_elems = ((run.end - run.start) * pair.out_features) as u32;
+            metal_dispatch(
+                cmd,
+                &pipes.add_inplace_bf16,
+                [n_elems.div_ceil(256), 1, 1],
+                [256, 1, 1],
+                &[(output, byte_off), (&lora.delta, byte_off)],
+                &ElemParams { n_elems },
+            );
+        }
+        Ok(())
     }
 
     fn dispatch_linear_ex(
@@ -1586,6 +1761,39 @@ impl MetalDecoderBackend {
                                 )?;
                             }
                         }
+                        Self::dispatch_lora_module(
+                            cmd,
+                            &self.pipes,
+                            self.lora.as_ref(),
+                            self.lora_token_mask.as_deref(),
+                            global_l,
+                            &LoraTargetModule::QProj,
+                            &self.normed,
+                            &self.q_buf,
+                            n_toks,
+                        )?;
+                        Self::dispatch_lora_module(
+                            cmd,
+                            &self.pipes,
+                            self.lora.as_ref(),
+                            self.lora_token_mask.as_deref(),
+                            global_l,
+                            &LoraTargetModule::KProj,
+                            &self.normed,
+                            &self.k_buf,
+                            n_toks,
+                        )?;
+                        Self::dispatch_lora_module(
+                            cmd,
+                            &self.pipes,
+                            self.lora.as_ref(),
+                            self.lora_token_mask.as_deref(),
+                            global_l,
+                            &LoraTargetModule::VProj,
+                            &self.normed,
+                            &self.v_buf,
+                            n_toks,
+                        )?;
                     }
 
                     // Attention + KV append.
@@ -1767,8 +1975,13 @@ impl MetalDecoderBackend {
                         Some(c) => c,
                         None => active_cmd.insert(self.dev.begin_cmd()?),
                     };
+                    let has_o_lora = self
+                        .lora
+                        .as_ref()
+                        .is_some_and(|la| la.has_module(global_l, &LoraTargetModule::OProj));
                     let fuse_o_add = lspec.post_mixer_norm.is_none()
-                        && matches!(aw.o_proj, LinearWeight::Nvfp4(_));
+                        && matches!(aw.o_proj, LinearWeight::Nvfp4(_))
+                        && !has_o_lora;
                     if fuse_o_add {
                         let _ = Self::dispatch_linear_ex(
                             cmd,
@@ -1786,6 +1999,17 @@ impl MetalDecoderBackend {
                             &self.pipes,
                             &self.attn_out,
                             &aw.o_proj,
+                            &self.sub_out,
+                            n_toks,
+                        )?;
+                        Self::dispatch_lora_module(
+                            cmd,
+                            &self.pipes,
+                            self.lora.as_ref(),
+                            self.lora_token_mask.as_deref(),
+                            global_l,
+                            &LoraTargetModule::OProj,
+                            &self.attn_out,
                             &self.sub_out,
                             n_toks,
                         )?;
@@ -2101,8 +2325,17 @@ impl MetalDecoderBackend {
                             Some(c) => c,
                             None => active_cmd.insert(self.dev.begin_cmd()?),
                         };
-                        if let (Some(LinearWeight::Nvfp4(gp)), LinearWeight::Nvfp4(up)) =
-                            (dw.gate.as_ref(), &dw.up)
+                        let has_gate_or_up_lora = self.lora.as_ref().is_some_and(|la| {
+                            la.has_module(global_l, &LoraTargetModule::GateProj)
+                                || la.has_module(global_l, &LoraTargetModule::UpProj)
+                        });
+                        let has_down_lora = self
+                            .lora
+                            .as_ref()
+                            .is_some_and(|la| la.has_module(global_l, &LoraTargetModule::DownProj));
+                        if !has_gate_or_up_lora
+                            && let (Some(LinearWeight::Nvfp4(gp)), LinearWeight::Nvfp4(up)) =
+                                (dw.gate.as_ref(), &dw.up)
                         {
                             let nvfp4 =
                                 self.pipes.nvfp4.as_ref().context(
@@ -2131,11 +2364,33 @@ impl MetalDecoderBackend {
                                 &self.mlp_gate_buf,
                                 n_toks,
                             )?;
+                            Self::dispatch_lora_module(
+                                cmd,
+                                &self.pipes,
+                                self.lora.as_ref(),
+                                self.lora_token_mask.as_deref(),
+                                global_l,
+                                &LoraTargetModule::GateProj,
+                                &self.normed,
+                                &self.mlp_gate_buf,
+                                n_toks,
+                            )?;
                             Self::dispatch_linear(
                                 cmd,
                                 &self.pipes,
                                 &self.normed,
                                 &dw.up,
+                                &self.mlp_up_buf,
+                                n_toks,
+                            )?;
+                            Self::dispatch_lora_module(
+                                cmd,
+                                &self.pipes,
+                                self.lora.as_ref(),
+                                self.lora_token_mask.as_deref(),
+                                global_l,
+                                &LoraTargetModule::UpProj,
+                                &self.normed,
                                 &self.mlp_up_buf,
                                 n_toks,
                             )?;
@@ -2154,7 +2409,8 @@ impl MetalDecoderBackend {
                             );
                         }
                         let fuse_down_add = lspec.post_ffn_norm.is_none()
-                            && matches!(dw.down, LinearWeight::Nvfp4(_));
+                            && matches!(dw.down, LinearWeight::Nvfp4(_))
+                            && !has_down_lora;
                         let down_dst = if fuse_down_add {
                             &self.residual
                         } else {
@@ -2169,6 +2425,19 @@ impl MetalDecoderBackend {
                             n_toks,
                             fuse_down_add,
                         )?;
+                        if !fuse_down_add {
+                            Self::dispatch_lora_module(
+                                cmd,
+                                &self.pipes,
+                                self.lora.as_ref(),
+                                self.lora_token_mask.as_deref(),
+                                global_l,
+                                &LoraTargetModule::DownProj,
+                                &self.mlp_act,
+                                &self.sub_out,
+                                n_toks,
+                            )?;
+                        }
                     }
                     (
                         FfnSpec::DenseRelu2 {
@@ -2185,11 +2454,26 @@ impl MetalDecoderBackend {
                             Some(c) => c,
                             None => active_cmd.insert(self.dev.begin_cmd()?),
                         };
+                        let has_down_lora = self
+                            .lora
+                            .as_ref()
+                            .is_some_and(|la| la.has_module(global_l, &LoraTargetModule::DownProj));
                         Self::dispatch_linear(
                             cmd,
                             &self.pipes,
                             &self.normed,
                             &dw.up,
+                            &self.mlp_up_buf,
+                            n_toks,
+                        )?;
+                        Self::dispatch_lora_module(
+                            cmd,
+                            &self.pipes,
+                            self.lora.as_ref(),
+                            self.lora_token_mask.as_deref(),
+                            global_l,
+                            &LoraTargetModule::UpProj,
+                            &self.normed,
                             &self.mlp_up_buf,
                             n_toks,
                         )?;
@@ -2203,7 +2487,8 @@ impl MetalDecoderBackend {
                             &ElemParams { n_elems: n_inter },
                         );
                         let fuse_down_add = lspec.post_ffn_norm.is_none()
-                            && matches!(dw.down, LinearWeight::Nvfp4(_));
+                            && matches!(dw.down, LinearWeight::Nvfp4(_))
+                            && !has_down_lora;
                         let down_dst = if fuse_down_add {
                             &self.residual
                         } else {
@@ -2218,6 +2503,19 @@ impl MetalDecoderBackend {
                             n_toks,
                             fuse_down_add,
                         )?;
+                        if !fuse_down_add {
+                            Self::dispatch_lora_module(
+                                cmd,
+                                &self.pipes,
+                                self.lora.as_ref(),
+                                self.lora_token_mask.as_deref(),
+                                global_l,
+                                &LoraTargetModule::DownProj,
+                                &self.mlp_act,
+                                &self.sub_out,
+                                n_toks,
+                            )?;
+                        }
                     }
                     (
                         FfnSpec::Moe {
@@ -2779,6 +3077,14 @@ impl DecoderBackend for MetalDecoderBackend {
         self.dflash.as_ref().map(Dflash2MetalState::spec)
     }
 
+    fn has_lora(&self) -> bool {
+        self.lora.is_some()
+    }
+
+    fn set_lora_token_mask(&mut self, mask: Option<&[bool]>) {
+        self.lora_token_mask = mask.map(<[bool]>::to_vec);
+    }
+
     fn set_dflash_ctx_len(&mut self, slot: usize, ctx_len: usize) {
         if let Some(df) = self.dflash.as_mut() {
             df.set_ctx_len(slot, ctx_len);
@@ -3084,6 +3390,8 @@ mod tests {
                 dflash_dir: None,
                 device_ordinal: 0,
                 stage: None,
+                lora_dir: None,
+                lora_scale: 1.0,
             },
         )?;
         let greedy = SamplingParams {

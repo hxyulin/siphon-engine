@@ -333,6 +333,7 @@ pub enum LdlqExpertProj {
 }
 
 mod encode;
+pub mod feed;
 mod hessian;
 #[cfg(test)]
 mod tests;
@@ -342,6 +343,9 @@ use encode::{absvq_chunk_bytes, accum_cross_chunk_gemm, apply_cross_chunk_correc
 pub use encode::{
     encode_expert_weight_hybrid_ldlq, quantize_f32_rows_block256_ldlq, quantize_f32_rows_full_ldlq,
     quantize_nvfp4_slab_block256_ldlq, quantize_nvfp4_slab_full_ldlq,
+};
+pub use feed::{
+    FeedConfig, FeedSynthesisResult, collect_layer_feed_ldlq_factors, synthesize_feed_activations,
 };
 use hessian::compute_full_dim_comp_rot_from_hqq_f32;
 pub use hessian::{

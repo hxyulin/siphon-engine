@@ -260,6 +260,9 @@ fn validate_arch_options(args: &Args, model_config: &siphon::ModelConfig) -> any
             model_config.arch()
         );
     }
+    if let Some(ref spec) = args.engine.lora {
+        let _ = spec.clone().with_scale_multiplier(args.engine.lora_scale)?;
+    }
     Ok(())
 }
 

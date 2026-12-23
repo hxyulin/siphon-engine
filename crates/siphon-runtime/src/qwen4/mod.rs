@@ -5,6 +5,7 @@ mod compact_head;
 mod cpu_moe;
 pub mod dflash2;
 mod flashhead;
+mod lora;
 pub mod model;
 mod mtp_adaptive;
 mod ple_io;
@@ -19,6 +20,7 @@ pub use dflash2::{
     DEFAULT_QWEN4_DFLASH2_DRAFT, DFLASH2_BLOCK, MAX_QWEN4_DFLASH2_DRAFT, Qwen4Dflash2ConvWeights,
     Qwen4Dflash2LayerWeights, Qwen4Dflash2Weights,
 };
+pub use lora::{Qwen4LayerLora, Qwen4Lora, Qwen4LoraPair};
 pub use model::{
     DEFAULT_QWEN4_CHUNK, DEFAULT_QWEN4_DRAFT, EvalOptions, LogprobComparison, MAX_QWEN4_BATCH,
     MAX_QWEN4_BATCH_VERIFY, MAX_QWEN4_DRAFT, MAX_QWEN4_VERIFY, MtpAdaptiveStats, PromptLookupStats,

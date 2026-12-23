@@ -10,6 +10,11 @@ mod metal;
 use std::path::PathBuf;
 
 use clap::{ArgMatches, Command, CommandFactory, FromArgMatches, Parser, ValueHint};
+use siphon_runtime::lora::LoraSpec;
+
+fn parse_lora_spec(raw: &str) -> Result<LoraSpec, String> {
+    LoraSpec::parse(raw).map_err(|e| e.to_string())
+}
 
 /// Benchmark decode/prefill throughput, speculative parity, or teacher-forcing perplexity.
 #[derive(Parser)]
@@ -354,6 +359,23 @@ struct Args {
         help_heading = "Sampling and ablation"
     )]
     abliterate_scale: f32,
+    /// Optional HuggingFace PEFT LoRA adapter (`<path>` or `<path>:<scale>`).
+    #[arg(
+        long,
+        value_name = "PATH[:SCALE]",
+        value_parser = parse_lora_spec,
+        help_heading = "Sampling and ablation"
+    )]
+    lora: Option<LoraSpec>,
+    /// Additional scale multiplier applied to `--lora` (default `1.0`).
+    #[arg(
+        long,
+        value_name = "SCALE",
+        default_value_t = 1.0,
+        allow_negative_numbers = true,
+        help_heading = "Sampling and ablation"
+    )]
+    lora_scale: f32,
     /// Concurrent decode streams (`1` = single stream, `2..=256` = batched decode).
     #[arg(
         long,

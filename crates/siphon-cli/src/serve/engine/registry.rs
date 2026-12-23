@@ -215,6 +215,10 @@ fn resolve_serve_decoder_opts<'a>(
             )
         },
     );
+    let (lora_dir, lora_scale) = match &opts.lora {
+        Some(spec) => (Some(spec.path.as_path()), spec.scale * opts.lora_scale),
+        None => (None, opts.lora_scale),
+    };
     ServeDecoderLoadPlan {
         load_opts: DecoderLoadOptions {
             capacity,
@@ -223,6 +227,8 @@ fn resolve_serve_decoder_opts<'a>(
             dflash_dir,
             device_ordinal: opts.gpu_index,
             stage: None,
+            lora_dir,
+            lora_scale,
         },
         dflash_desc,
     }
@@ -240,9 +246,16 @@ pub(super) fn start_generic_cpu(
 
     let arch_name = spec.arch_name.clone();
     start_generic_engine("siphon-generic-cpu", "CPU", options, stop, move |opts| {
+        use siphon_runtime::decoder_engine::DecoderLoadOptions;
+
         let capacity = opts.capacity.unwrap_or(8_192).max(1024);
         let streams = opts.streams.clamp(1, 16);
-        let model = GenericCpuDecoderModel::load(&opts.model_dir, capacity, streams)
+        let (lora_dir, lora_scale) = match &opts.lora {
+            Some(spec) => (Some(spec.path.as_path()), spec.scale * opts.lora_scale),
+            None => (None, opts.lora_scale),
+        };
+        let load_opts = DecoderLoadOptions::bf16(capacity, streams).with_lora(lora_dir, lora_scale);
+        let model = GenericCpuDecoderModel::load_with_options(&opts.model_dir, load_opts)
             .with_context(|| format!("loading generic CPU model `{arch_name}`"))?;
         Ok((model, String::new()))
     })

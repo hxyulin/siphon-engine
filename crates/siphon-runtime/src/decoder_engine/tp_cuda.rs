@@ -1059,6 +1059,8 @@ impl TpCudaDecoderBackend {
                         dflash_dir: None,
                         device_ordinal: dev_ord,
                         stage: stage_opt,
+                        lora_dir: None,
+                        lora_scale: 1.0,
                     };
                     let tp = TpShard { rank, world_size };
                     CudaDecoderBackend::load_tp_rank(

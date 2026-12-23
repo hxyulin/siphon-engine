@@ -30,6 +30,7 @@ use crate::{
         GenericFfnWeights, GenericLayerWeights, GenericMixerWeights, LayerKvCache, LinearWeight,
         Nvfp4Linear, StackedExpertWeights,
     },
+    lora::{LoraAdapter, LoraTargetModule, apply_lora_bf16},
     weight_loader::{HostAllocator, HostEmbedTable},
 };
 
@@ -106,6 +107,8 @@ pub struct CpuDecoderBackend {
     lm_bf16: Vec<u8>,
     logits_bytes: Vec<u8>,
     argmax_bytes: Vec<u8>,
+    lora: Option<LoraAdapter>,
+    lora_token_mask: Option<Vec<bool>>,
 }
 
 /// Complete portable CPU runtime for any dense [`DecoderArchSpec`] checkpoint.
@@ -237,12 +240,22 @@ impl CpuDecoderBackend {
         let (kv_caches, _) =
             allocate_layer_kv_caches(&spec, &alloc, sizing, max_batch, DecoderKvMode::Bf16, stage)?;
 
+        let lora = opts
+            .lora_dir
+            .map(|p| LoraAdapter::load(p, opts.lora_scale))
+            .transpose()?;
+        let lora_needs_sep_mlp = lora.as_ref().is_some_and(|la| {
+            la.layers
+                .keys()
+                .any(|(_, m)| matches!(m, LoraTargetModule::GateProj | LoraTargetModule::UpProj))
+        });
+
         let max_chunk = resolve_prefill_chunk(DEFAULT_DECODER_PREFILL_CHUNK, 16, false);
         let scratch = DecoderScratchSizes::from_dims(
             &spec,
             &dims,
             max_chunk,
-            need_sep_mlp(&layers),
+            need_sep_mlp(&layers) || lora_needs_sep_mlp,
             matches!(lm_head, Some(LinearWeight::Bf16 { .. })),
             stage.has_lm_head,
             0,
@@ -292,6 +305,8 @@ impl CpuDecoderBackend {
             lm_bf16: vec![0u8; scratch.logits_bf16_bytes],
             logits_bytes: vec![0u8; scratch.logits_f32_bytes],
             argmax_bytes: vec![0u8; scratch.logit_rows * 4],
+            lora,
+            lora_token_mask: None,
             spec,
             stage,
             exec: CpuExec {
@@ -447,18 +462,57 @@ impl CpuDecoderBackend {
                         &mut self.q_buf[..n_toks * q_w * 2],
                         n_toks,
                     )?;
+                    if let Some(pair) = self
+                        .lora
+                        .as_ref()
+                        .and_then(|la| la.get(global_l, &LoraTargetModule::QProj))
+                    {
+                        apply_lora_bf16(
+                            &self.normed[..emb_bytes],
+                            &mut self.q_buf[..n_toks * q_w * 2],
+                            n_toks,
+                            pair,
+                            self.lora_token_mask.as_deref(),
+                        );
+                    }
                     self.exec.linear_bf16(
                         &mut self.normed[..emb_bytes],
                         &mut aw.k_proj,
                         &mut self.k_buf[..n_toks * kv_w * 2],
                         n_toks,
                     )?;
+                    if let Some(pair) = self
+                        .lora
+                        .as_ref()
+                        .and_then(|la| la.get(global_l, &LoraTargetModule::KProj))
+                    {
+                        apply_lora_bf16(
+                            &self.normed[..emb_bytes],
+                            &mut self.k_buf[..n_toks * kv_w * 2],
+                            n_toks,
+                            pair,
+                            self.lora_token_mask.as_deref(),
+                        );
+                    }
                     self.exec.linear_bf16(
                         &mut self.normed[..emb_bytes],
                         &mut aw.v_proj,
                         &mut self.v_buf[..n_toks * kv_w * 2],
                         n_toks,
                     )?;
+                    if let Some(pair) = self
+                        .lora
+                        .as_ref()
+                        .and_then(|la| la.get(global_l, &LoraTargetModule::VProj))
+                    {
+                        apply_lora_bf16(
+                            &self.normed[..emb_bytes],
+                            &mut self.v_buf[..n_toks * kv_w * 2],
+                            n_toks,
+                            pair,
+                            self.lora_token_mask.as_deref(),
+                        );
+                    }
                     if let Some(ref mut gp) = aw.attn_gate_proj {
                         self.exec.linear_bf16(
                             &mut self.normed[..emb_bytes],
@@ -581,6 +635,19 @@ impl CpuDecoderBackend {
                         &mut self.sub_out[..emb_bytes],
                         n_toks,
                     )?;
+                    if let Some(pair) = self
+                        .lora
+                        .as_ref()
+                        .and_then(|la| la.get(global_l, &LoraTargetModule::OProj))
+                    {
+                        apply_lora_bf16(
+                            &self.attn_out[..n_toks * q_w * 2],
+                            &mut self.sub_out[..emb_bytes],
+                            n_toks,
+                            pair,
+                            self.lora_token_mask.as_deref(),
+                        );
+                    }
                     self.exec.post_norm_add(
                         &mut self.residual[..emb_bytes],
                         &mut self.sub_out[..emb_bytes],
@@ -773,8 +840,13 @@ impl CpuDecoderBackend {
                             .as_mut()
                             .context("DenseSwiGlu layer missing mlp_gate")?;
                         let inter_bytes = n_toks * inter * 2;
-                        if let (LinearWeight::Nvfp4(nv_gate), LinearWeight::Nvfp4(nv_up)) =
-                            (&mut *mlp_gate, &mut dw.up)
+                        let has_gate_or_up_lora = self.lora.as_ref().is_some_and(|la| {
+                            la.get(global_l, &LoraTargetModule::GateProj).is_some()
+                                || la.get(global_l, &LoraTargetModule::UpProj).is_some()
+                        });
+                        if !has_gate_or_up_lora
+                            && let (LinearWeight::Nvfp4(nv_gate), LinearWeight::Nvfp4(nv_up)) =
+                                (&mut *mlp_gate, &mut dw.up)
                         {
                             self.exec.nvfp4_gate_up_swiglu(
                                 &mut self.normed[..emb_bytes],
@@ -792,12 +864,38 @@ impl CpuDecoderBackend {
                                 &mut self.mlp_gate_buf[..inter_bytes],
                                 n_toks,
                             )?;
+                            if let Some(pair) = self
+                                .lora
+                                .as_ref()
+                                .and_then(|la| la.get(global_l, &LoraTargetModule::GateProj))
+                            {
+                                apply_lora_bf16(
+                                    &self.normed[..emb_bytes],
+                                    &mut self.mlp_gate_buf[..inter_bytes],
+                                    n_toks,
+                                    pair,
+                                    self.lora_token_mask.as_deref(),
+                                );
+                            }
                             self.exec.linear_bf16(
                                 &mut self.normed[..emb_bytes],
                                 &mut dw.up,
                                 &mut self.mlp_up_buf[..inter_bytes],
                                 n_toks,
                             )?;
+                            if let Some(pair) = self
+                                .lora
+                                .as_ref()
+                                .and_then(|la| la.get(global_l, &LoraTargetModule::UpProj))
+                            {
+                                apply_lora_bf16(
+                                    &self.normed[..emb_bytes],
+                                    &mut self.mlp_up_buf[..inter_bytes],
+                                    n_toks,
+                                    pair,
+                                    self.lora_token_mask.as_deref(),
+                                );
+                            }
                             self.exec.runtime.dispatch(
                                 "laminar_swiglu_bf16",
                                 &mut [
@@ -814,6 +912,19 @@ impl CpuDecoderBackend {
                             &mut self.sub_out[..emb_bytes],
                             n_toks,
                         )?;
+                        if let Some(pair) = self
+                            .lora
+                            .as_ref()
+                            .and_then(|la| la.get(global_l, &LoraTargetModule::DownProj))
+                        {
+                            apply_lora_bf16(
+                                &self.mlp_act[..inter_bytes],
+                                &mut self.sub_out[..emb_bytes],
+                                n_toks,
+                                pair,
+                                self.lora_token_mask.as_deref(),
+                            );
+                        }
                     }
                     (
                         FfnSpec::DenseRelu2 {
@@ -830,6 +941,19 @@ impl CpuDecoderBackend {
                             &mut self.mlp_up_buf[..inter_bytes],
                             n_toks,
                         )?;
+                        if let Some(pair) = self
+                            .lora
+                            .as_ref()
+                            .and_then(|la| la.get(global_l, &LoraTargetModule::UpProj))
+                        {
+                            apply_lora_bf16(
+                                &self.normed[..emb_bytes],
+                                &mut self.mlp_up_buf[..inter_bytes],
+                                n_toks,
+                                pair,
+                                self.lora_token_mask.as_deref(),
+                            );
+                        }
                         if tanh_clamp.is_none() {
                             self.exec.runtime.dispatch(
                                 "laminar_relu2_bf16",
@@ -853,6 +977,19 @@ impl CpuDecoderBackend {
                             &mut self.sub_out[..emb_bytes],
                             n_toks,
                         )?;
+                        if let Some(pair) = self
+                            .lora
+                            .as_ref()
+                            .and_then(|la| la.get(global_l, &LoraTargetModule::DownProj))
+                        {
+                            apply_lora_bf16(
+                                &self.mlp_act[..inter_bytes],
+                                &mut self.sub_out[..emb_bytes],
+                                n_toks,
+                                pair,
+                                self.lora_token_mask.as_deref(),
+                            );
+                        }
                     }
                     (
                         FfnSpec::Moe {
@@ -1133,6 +1270,14 @@ impl DecoderBackend for CpuDecoderBackend {
 
     fn stage_range(&self) -> StageRange {
         self.stage
+    }
+
+    fn has_lora(&self) -> bool {
+        self.lora.is_some()
+    }
+
+    fn set_lora_token_mask(&mut self, mask: Option<&[bool]>) {
+        self.lora_token_mask = mask.map(<[bool]>::to_vec);
     }
 
     fn forward_chunk(
