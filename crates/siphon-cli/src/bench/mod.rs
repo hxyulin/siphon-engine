@@ -756,4 +756,52 @@ mod tests {
         assert!(!a.is_pipeline());
         assert_eq!(a.devices, vec![0, 1]);
     }
+
+    #[test]
+    fn bench_detects_inkling2_config_without_eos_token_id() {
+        // Inkling 2 Mini checkpoints omit `eos_token_id` in `config.json`; `ModelRegistry` must
+        // resolve them cleanly to `ArchDispatch::Inkling2` so `siphon bench` never falls through
+        // into `Qwen4Config::load` (which requires `eos_token_id`).
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("config.json"),
+            r#"{
+                "model_type": "inkling2",
+                "text_config": {
+                    "hidden_size": 2304,
+                    "num_hidden_layers": 8,
+                    "vocab_size": 131072,
+                    "unpadded_vocab_size": 131000,
+                    "num_attention_heads": 18,
+                    "num_key_value_heads": 2,
+                    "head_dim": 128,
+                    "d_rel": 32,
+                    "rel_extent": 2048,
+                    "log_scaling_n_floor": 128,
+                    "log_scaling_alpha": 0.1,
+                    "qk_l2_clip_threshold": 50.0,
+                    "rel_l2_clip_threshold": 50.0,
+                    "sconv_kernel_size": 4,
+                    "n_layers_per_attn_res_block": 4,
+                    "mlp_gate_softcap": 30.0,
+                    "mlp_up_softcap": 30.0,
+                    "route_scale": 1.0,
+                    "rms_norm_eps": 1e-6,
+                    "n_routed_experts": 128,
+                    "num_experts_per_tok": 8,
+                    "intermediate_size": 512,
+                    "sliding_window_size": 2048,
+                    "local_layer_ids": [0, 1, 2, 4, 5, 6],
+                    "final_logit_softcapping": 30.0,
+                    "loop_config": { "core_start": 2, "core_end": 6, "num_passes": 2, "gate_rank": 64 },
+                    "model_max_length": 1048576
+                }
+            }"#,
+        )
+        .expect("write inkling2 config.json");
+
+        let dispatch = crate::serve::engine::ModelRegistry::resolve_dir(dir.path())
+            .expect("resolve inkling2 without eos_token_id");
+        assert_eq!(dispatch, crate::serve::engine::ArchDispatch::Inkling2);
+    }
 }

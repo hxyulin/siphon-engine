@@ -1,4 +1,4 @@
-//! NVIDIA CUDA benchmark runners (`Inkling 2`, `Qwen 4`, `Mistral 5`, and `Muse Glimmer 1.5`).
+//! NVIDIA CUDA benchmark runners (`Qwen 4`, `Mistral 5`, and generic decoders such as `Muse Glimmer 1.5`).
 
 use std::{fs, time::Instant};
 
@@ -88,7 +88,16 @@ pub(super) fn run(args: Args) -> anyhow::Result<()> {
             let mut model = GenericCudaDecoderModel::load_with_options(&args.model_dir, load_opts)?;
             return run_generic_decoder_bench(&args, &mut model);
         }
-        _ => {}
+        Ok(ArchDispatch::Inkling2) => {
+            bail!(
+                "`siphon bench` does not yet have a standalone CUDA runner for `inkling2` \
+                 (use `siphon serve` for Inkling 2 Mini serving, or `siphon plan` for VRAM planning)"
+            );
+        }
+        Ok(ArchDispatch::Unsupported { arch, reason }) => {
+            bail!("CUDA `siphon bench` does not support architecture `{arch}`: {reason}");
+        }
+        Ok(ArchDispatch::Qwen4Moe | ArchDispatch::DeepSeek) | Err(_) => {}
     }
     // Default prompt: "<|im_start|>user\nWhat is 2 + 2?<|im_end|>\n<|im_start|>assistant\n<think>"
     let mut jit_prewarm = siphon_runtime::jit::ModelJitPrewarm::spawn(&args.model_dir);

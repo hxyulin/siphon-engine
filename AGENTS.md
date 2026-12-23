@@ -41,14 +41,24 @@ Wrap heavy Cargo builds, Clippy, and tests with `~/.local/bin/keel-lock`:
 
 ---
 
-## Running Tests
+## 3-Tier Verification & Proof System
 
-- **Fast multi-backend synthetic parity (no checkpoint required)**:
-  - Runs `RustCpu == Metal == CUDA == Vulkan` exact logit/token parity across Llama 3, Qwen 3, Gemma 3 (SWA + Global + softcap), Muse Glimmer NVFP4 + SWA wrap, Nemotron-H (Mamba-2 + ReLU² MoE + snapshots), and Mistral 5:
+Siphon + Laminar use a layered **3-Tier Verification & Proof System** (see also [`CONTRIBUTING.md`](CONTRIBUTING.md)):
+
+- **Tier 1 — Laminar Kernel Proof (~5–10 s, in `laminar`)**:
+  - `laminar prove` + per-kernel `perf_ledger.<target>.json`: guard canaries (OOB detection), FP64 oracle numerical parity, PTX/SASS 0-spill & PDL audit, and latency regression gate.
+- **Tier 2 — Siphon Mini-Model Simulator & Real CLI/HTTP E2E (<15 s, zero multi-GB checkpoints)**:
+  - Exercises real on-disk `config.json` + `model.safetensors` loading (`DecoderArchSpec` + `ShardIndex` + `GenericDecoderEngine`) across Qwen 3 (Dense GQA + QK-Norm), Gemma 3 (SWA + Global + softcap), Muse Glimmer NVFP4 + DFlash-2, and Nemotron-H (Mamba-2 + ReLU² MoE) with multi-backend parity vs `RustCpuRuntime`, prefix-cache restore + negative control, multi-slot batch isolation, rollback integrity, and live `siphon bench` + `siphon serve` HTTP/SSE:
+  ```sh
+  cargo test --release -p siphon-runtime --test e2e_simulator -- --test-threads=1
+  cargo test --release -p siphon-cli --test e2e_cli_serve -- --test-threads=1
+  ```
+  - Full unit + synthetic parity across all features (including Vulkan when enabled):
   ```sh
   cargo test --release -p siphon-runtime --features vulkan --lib -- --test-threads=1
   ```
-- **Checkpoint tests are `#[ignore]`** and require `-- --ignored --test-threads=1` plus env vars (`SIPHON_MODEL`, optional `SIPHON_DFLASH`, `SIPHON_CAPTURE`, `SIPHON_TAPS`, `SIPHON_DSPARK_REF`, `SIPHON_DFLASH_REF`):
+- **Tier 3 — Full-Checkpoint Release Gate (`#[ignore]`, multi-GB checkpoints)**:
+  - Run at release/milestone boundaries or when changing quantization, KV cache, attention, or long-context paths (`prefix`, `images`, `prefill`, `verify`, `batch`, `spec` with `-- --ignored --test-threads=1` plus `SIPHON_MODEL`, optional `SIPHON_DFLASH`, `SIPHON_CAPTURE`, `SIPHON_TAPS`, `SIPHON_DSPARK_REF`, `SIPHON_DFLASH_REF`):
   ```sh
   SIPHON_MODEL="$MODEL" SIPHON_DFLASH="$DFLASH" \
     pixi run cargo test --release -p siphon-runtime --test verify -- --ignored --test-threads=1
@@ -92,7 +102,7 @@ Run all applicable gates before committing or reporting completion:
        $(ls crates/siphon-runtime/tests/*.rs | grep -v linear_fp8 | sed 's|.*/\(.*\)\.rs|--test \1|') \
        -- --test-threads=1
      ```
-   - Checkpoint suites (when touching prefill, the prefix cache or speculation): `prefix`, `images`, `prefill`, `verify`, `batch` and `spec` with `-- --ignored`, as under [Running Tests](#running-tests).
+   - Checkpoint suites (when touching prefill, the prefix cache or speculation): `prefix`, `images`, `prefill`, `verify`, `batch` and `spec` with `-- --ignored`, as under [3-Tier Verification & Proof System](#3-tier-verification--proof-system).
 4. **Commit conventions & dirty-worktree hygiene**:
    - `prek` enforces Conventional Commits (`feat`, `fix`, `perf`, `chore`, `docs`, `refactor`, `test`) and `cargo fmt --all -- --check`.
    - Never run blind `git checkout -- <file>` on files that may contain pre-existing edits; check `git diff` first.

@@ -104,7 +104,7 @@ curl -fsS http://127.0.0.1:8000/v1/chat/completions \
 
 ## Development
 
-Install [prek](https://prek.j178.dev/) and run `prek install` to enable formatting, `cargo check`, and Conventional Commits hooks. See [`AGENTS.md`](AGENTS.md) for full verification gates across macOS and Linux CUDA/Vulkan targets.
+Install [prek](https://prek.j178.dev/) and run `prek install` to enable formatting, `cargo check`, and Conventional Commits hooks. See [`CONTRIBUTING.md`](CONTRIBUTING.md) for the **3-Tier Verification & Proof System** (Tier 1 Laminar `laminar prove`, Tier 2 `<15s` Siphon mini-model simulator + live CLI/HTTP E2E, Tier 3 full-checkpoint release gate) and [`AGENTS.md`](AGENTS.md) for host-specific macOS/Linux verification matrices.
 
 ## License
 

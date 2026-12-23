@@ -2919,36 +2919,37 @@ impl VulkanDecoderBackend {
                         true,
                     )?;
 
+                    let mut unaligned_norm_rows: Vec<(usize, Vec<u8>)> = Vec::new();
                     for &(slot, _, _, _, row_idx) in &slot_slices_buf[..n_slices] {
-                        let proj_off = row_idx * proj_dim * 2;
-                        let conv_off = row_idx * conv_dim * 2;
                         let din_off = row_idx * d_inner * 2;
-                        ensure!(
-                            is_storage_offset_aligned(proj_off, min_align)
-                                && is_storage_offset_aligned(conv_off, min_align)
-                                && is_storage_offset_aligned(din_off, min_align),
-                            "Vulkan Mamba-2 batched row offsets must satisfy minStorageBufferOffsetAlignment"
-                        );
-                        let proj_slice = self
-                            .mamba_proj_buf
-                            .slice(proj_off as u64, (rows_per_slice * proj_dim * 2) as u64)?;
-                        let conv_out_slice = self
-                            .mamba_conv_out
-                            .slice(conv_off as u64, (rows_per_slice * conv_dim * 2) as u64)?;
-                        let ssm_out_slice = self
-                            .mamba_ssm_out
-                            .slice(din_off as u64, (rows_per_slice * d_inner * 2) as u64)?;
-                        let norm_out_slice = self
-                            .mamba_norm_out
-                            .slice(din_off as u64, (rows_per_slice * d_inner * 2) as u64)?;
+                        let norm_bytes = rows_per_slice * d_inner * 2;
+                        let norm_aligned = is_storage_offset_aligned(din_off, min_align);
+                        // Bind `mamba_proj_buf`, `mamba_conv_out`, and `mamba_ssm_out` at offset 0
+                        // (always aligned to `minStorageBufferOffsetAlignment`) and pass the row's
+                        // element offset via push constants (`in_offset`, `dt_offset`, `gate_offset`).
+                        let proj_slice = self.mamba_proj_buf.as_slice_full();
+                        let conv_out_slice = self.mamba_conv_out.as_slice_full();
+                        let ssm_out_slice = self.mamba_ssm_out.as_slice_full();
+                        let norm_out_slice = if norm_aligned {
+                            self.mamba_norm_out
+                                .slice(din_off as u64, norm_bytes as u64)?
+                        } else {
+                            self.mamba_norm_out.as_slice_full()
+                        };
                         let (conv_st, ssm_st) = &m_slots[slot];
+                        let rec = match active_graph.as_mut() {
+                            Some(g) => g,
+                            None => {
+                                active_graph.insert(GraphRecorder::new(self.rt.begin_graph(false)?))
+                            }
+                        };
 
                         let conv_pc = Mamba2Conv1dPc {
                             n_toks: rows_per_slice as u32,
                             channels: conv_dim as u32,
                             kernel_size: *conv_kernel as u32,
                             in_stride: proj_dim as u32,
-                            in_offset: d_inner as u32,
+                            in_offset: (row_idx * proj_dim + d_inner) as u32,
                             has_bias: u32::from(mw.has_conv_bias),
                         }
                         .to_le_bytes();
@@ -2973,7 +2974,7 @@ impl VulkanDecoderBackend {
                             d_state: *ssm_state_size as u32,
                             n_groups: *n_groups as u32,
                             dt_stride: proj_dim as u32,
-                            dt_offset: (d_inner + conv_dim) as u32,
+                            dt_offset: (row_idx * proj_dim + d_inner + conv_dim) as u32,
                             dt_min: time_step_limit.0,
                             dt_max: time_step_limit.1,
                         }
@@ -2999,7 +3000,7 @@ impl VulkanDecoderBackend {
                             n_groups: norm_groups as u32,
                             group_size: *norm_group_size as u32,
                             gate_stride: proj_dim as u32,
-                            gate_offset: 0,
+                            gate_offset: (row_idx * proj_dim) as u32,
                             eps: pre_mixer.eps,
                         }
                         .to_le_bytes();
@@ -3015,7 +3016,33 @@ impl VulkanDecoderBackend {
                             [norm_groups as u32, rows_per_slice as u32, 1],
                             true,
                         )?;
+
+                        if !norm_aligned {
+                            // Unaligned `d_inner * 2` on high-alignment Vulkan devices (e.g. tiny
+                            // test dims on 256B MoltenVK): flush this slice and stage its bytes.
+                            Self::flush_graph(&mut active_graph)?;
+                            let bytes = self.rt.download_bytes(&self.mamba_norm_out, norm_bytes)?;
+                            unaligned_norm_rows.push((din_off, bytes));
+                        }
                     }
+
+                    if !unaligned_norm_rows.is_empty() {
+                        Self::flush_graph(&mut active_graph)?;
+                        let mut full = self
+                            .rt
+                            .download_bytes(&self.mamba_norm_out, n_toks * d_inner * 2)?;
+                        for (off, bytes) in unaligned_norm_rows {
+                            full[off..off + bytes.len()].copy_from_slice(&bytes);
+                        }
+                        self.rt.upload_bytes(&mut self.mamba_norm_out, &full)?;
+                    }
+
+                    let rec = match active_graph.as_mut() {
+                        Some(g) => g,
+                        None => {
+                            active_graph.insert(GraphRecorder::new(self.rt.begin_graph(false)?))
+                        }
+                    };
 
                     Self::dispatch_linear(
                         rec,

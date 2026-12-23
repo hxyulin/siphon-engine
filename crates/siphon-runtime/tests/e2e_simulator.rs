@@ -1,0 +1,1760 @@
+//! Tier 2 Siphon Mini-Model Simulator (`< 10s`, zero multi-GB checkpoints).
+//!
+//! Writes tiny, real HuggingFace-format on-disk checkpoints (`config.json` + `model.safetensors`)
+//! into temporary directories and exercises Siphon's production loading & execution pipeline
+//! (`DecoderArchSpec` + `ShardIndex` + `GenericDecoderEngine`) across:
+//! 1. Dense GQA + QK-Norm (`Qwen 3` style, BF16)
+//! 2. SWA + Global hybrid + logit softcap (`Gemma 3` style, BF16)
+//! 3. NVFP4 SWA + Global hybrid (`Muse Glimmer` style) + `DFlash-2` speculative drafter parity
+//! 4. Mamba-2 SSM + ReLU² MoE (`Nemotron-H` style, BF16)
+//!
+//! For each architecture family, verifies:
+//! - Multi-backend numerical parity against the `RustCpuRuntime` oracle (finite logits, bounded
+//!   max-abs error, matching greedy tokens) across CPU and available native GPUs (Metal / CUDA /
+//!   ROCm / Vulkan)
+//! - Prefix-cache save/restore parity PLUS a negative control proving mutated prefixes never
+//!   produce false hits and loudly diverge in logit space
+//! - Multi-slot continuous batching isolation (interleaved slots match solo decode with zero
+//!   cross-slot KV / SWA / Mamba-2 state bleed)
+//! - Rollback / rewind state integrity (advancing N speculative steps and rolling back K steps
+//!   reproduces the exact logits and continuation of never advancing those K steps)
+
+use std::{collections::BTreeMap, fs, path::Path};
+
+use half::bf16;
+use safetensors::{Dtype, tensor::TensorView};
+use siphon::{
+    BatchModel as _, DecoderArchSpec, MixerSpec, MuseGlimmerDflashConfig, SamplingParams,
+};
+use siphon_runtime::{
+    decoder_engine::{
+        DecoderBackend, DecoderLoadOptions, GenericCpuDecoderModel, GenericDecoderEngine,
+    },
+    dflash2_generic::{Dflash2Stats, verify_dflash2_greedy, verify_dflash2_stochastic},
+    host_sampling::argmax_f32,
+    linear_weights::LinearQuantFormat,
+    weight_loader::ShardIndex,
+};
+
+/// Deterministic SplitMix64 PRNG for reproducible synthetic checkpoints.
+struct Rng(u64);
+
+impl Rng {
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn next_f32(&mut self, scale: f32) -> f32 {
+        let u = ((self.next_u64() >> 40) as f32) * (1.0 / ((1u64 << 24) as f32));
+        (u * 2.0 - 1.0) * scale
+    }
+}
+
+fn bf16_vec(vals: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(vals.len() * 2);
+    for &v in vals {
+        out.extend_from_slice(&bf16::from_f32(v).to_le_bytes());
+    }
+    out
+}
+
+fn rand_bf16_matrix(rng: &mut Rng, rows: usize, cols: usize, scale: f32) -> Vec<u8> {
+    let vals: Vec<f32> = (0..rows * cols).map(|_| rng.next_f32(scale)).collect();
+    bf16_vec(&vals)
+}
+
+fn rand_norm_bf16(rng: &mut Rng, len: usize, base: f32, jitter: f32) -> Vec<u8> {
+    let vals: Vec<f32> = (0..len).map(|_| base + rng.next_f32(jitter)).collect();
+    bf16_vec(&vals)
+}
+
+fn rand_nvfp4_matrix(
+    rng: &mut Rng,
+    out_dim: usize,
+    in_dim: usize,
+    gs2: f32,
+) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    const SCALES: [u8; 8] = [0x28, 0x2C, 0x30, 0x34, 0x38, 0x3C, 0x40, 0x36];
+    assert!(in_dim.is_multiple_of(16));
+    let mut w_u8 = vec![0u8; out_dim * (in_dim / 2)];
+    let mut sc_u8 = vec![0u8; out_dim * (in_dim / 16)];
+    for b in &mut w_u8 {
+        let n0 = (rng.next_u64() & 0x0F) as u8;
+        let n1 = (rng.next_u64() & 0x0F) as u8;
+        *b = n0 | (n1 << 4);
+    }
+    for s in &mut sc_u8 {
+        *s = SCALES[(rng.next_u64() as usize) % SCALES.len()];
+    }
+    (w_u8, sc_u8, gs2.to_le_bytes().to_vec())
+}
+
+fn push_nvfp4(
+    tensors: &mut Vec<(String, Dtype, Vec<usize>, Vec<u8>)>,
+    rng: &mut Rng,
+    base: impl Into<String>,
+    out_dim: usize,
+    in_dim: usize,
+    gs2: f32,
+) {
+    let base = base.into();
+    let (w, sc, s2) = rand_nvfp4_matrix(rng, out_dim, in_dim, gs2);
+    tensors.push((
+        format!("{base}.weight"),
+        Dtype::U8,
+        vec![out_dim, in_dim / 2],
+        w,
+    ));
+    tensors.push((
+        format!("{base}.weight_scale"),
+        Dtype::F8_E4M3,
+        vec![out_dim, in_dim / 16],
+        sc,
+    ));
+    tensors.push((format!("{base}.weight_scale_2"), Dtype::F32, vec![1], s2));
+}
+
+fn write_safetensors(dir: &Path, tensors: &[(String, Dtype, Vec<usize>, Vec<u8>)]) {
+    let mut map: BTreeMap<String, TensorView<'_>> = BTreeMap::new();
+    for (name, dtype, shape, data) in tensors {
+        map.insert(
+            name.clone(),
+            TensorView::new(*dtype, shape.clone(), data).expect("valid tensor view"),
+        );
+    }
+    let bytes = safetensors::serialize(&map, None).expect("serialize safetensors");
+    fs::write(dir.join("model.safetensors"), bytes).expect("write model.safetensors");
+}
+
+fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len(), "logit length mismatch");
+    a.iter()
+        .zip(b.iter())
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0_f32, f32::max)
+}
+
+const fn greedy() -> SamplingParams {
+    SamplingParams::GREEDY
+}
+
+/// Writes a 2-layer Qwen 3 dense GQA + QK-Norm BF16 checkpoint (`dim=128`, `vocab=128`).
+#[expect(
+    clippy::too_many_lines,
+    reason = "constructs complete 2-layer Qwen 3 BF16 safetensors fixture"
+)]
+fn write_qwen3_sim_ckpt(dir: &Path) {
+    let h = 128usize;
+    let inter = 256usize;
+    let n_q = 4usize;
+    let n_kv = 2usize;
+    let head_dim = 64usize;
+    let q_w = n_q * head_dim;
+    let kv_w = n_kv * head_dim;
+    let vocab = 128usize;
+    let n_layers = 2usize;
+
+    let cfg = format!(
+        r#"{{
+            "model_type": "qwen3",
+            "hidden_size": {h},
+            "intermediate_size": {inter},
+            "num_hidden_layers": {n_layers},
+            "num_attention_heads": {n_q},
+            "num_key_value_heads": {n_kv},
+            "head_dim": {head_dim},
+            "vocab_size": {vocab},
+            "rms_norm_eps": 1e-6,
+            "rope_theta": 1000000.0,
+            "tie_word_embeddings": false
+        }}"#
+    );
+    fs::write(dir.join("config.json"), cfg).expect("write qwen3 config");
+
+    let mut rng = Rng(0x1111_2222_3333_4444);
+    let mut tensors = Vec::new();
+    let mut push = |name: String, shape: Vec<usize>, data: Vec<u8>| {
+        tensors.push((name, Dtype::BF16, shape, data));
+    };
+
+    push(
+        "model.embed_tokens.weight".to_owned(),
+        vec![vocab, h],
+        rand_bf16_matrix(&mut rng, vocab, h, 0.5),
+    );
+    let s_h = 0.35 / (h as f32).sqrt();
+    let s_q = 0.35 / (q_w as f32).sqrt();
+    let s_i = 0.35 / (inter as f32).sqrt();
+    for l in 0..n_layers {
+        let p = format!("model.layers.{l}.");
+        push(
+            format!("{p}input_layernorm.weight"),
+            vec![h],
+            rand_norm_bf16(&mut rng, h, 1.0, 0.15),
+        );
+        push(
+            format!("{p}post_attention_layernorm.weight"),
+            vec![h],
+            rand_norm_bf16(&mut rng, h, 1.0, 0.15),
+        );
+        push(
+            format!("{p}self_attn.q_norm.weight"),
+            vec![head_dim],
+            rand_norm_bf16(&mut rng, head_dim, 1.0, 0.15),
+        );
+        push(
+            format!("{p}self_attn.k_norm.weight"),
+            vec![head_dim],
+            rand_norm_bf16(&mut rng, head_dim, 1.0, 0.15),
+        );
+        push(
+            format!("{p}self_attn.q_proj.weight"),
+            vec![q_w, h],
+            rand_bf16_matrix(&mut rng, q_w, h, s_h),
+        );
+        push(
+            format!("{p}self_attn.k_proj.weight"),
+            vec![kv_w, h],
+            rand_bf16_matrix(&mut rng, kv_w, h, s_h),
+        );
+        push(
+            format!("{p}self_attn.v_proj.weight"),
+            vec![kv_w, h],
+            rand_bf16_matrix(&mut rng, kv_w, h, s_h),
+        );
+        push(
+            format!("{p}self_attn.o_proj.weight"),
+            vec![h, q_w],
+            rand_bf16_matrix(&mut rng, h, q_w, s_q),
+        );
+        push(
+            format!("{p}mlp.gate_proj.weight"),
+            vec![inter, h],
+            rand_bf16_matrix(&mut rng, inter, h, s_h),
+        );
+        push(
+            format!("{p}mlp.up_proj.weight"),
+            vec![inter, h],
+            rand_bf16_matrix(&mut rng, inter, h, s_h),
+        );
+        push(
+            format!("{p}mlp.down_proj.weight"),
+            vec![h, inter],
+            rand_bf16_matrix(&mut rng, h, inter, s_i),
+        );
+    }
+    push(
+        "model.norm.weight".to_owned(),
+        vec![h],
+        rand_norm_bf16(&mut rng, h, 1.0, 0.1),
+    );
+    push(
+        "lm_head.weight".to_owned(),
+        vec![vocab, h],
+        rand_bf16_matrix(&mut rng, vocab, h, 0.9 / (h as f32).sqrt()),
+    );
+    write_safetensors(dir, &tensors);
+}
+
+/// Writes a 2-layer Gemma 3 SWA + Global hybrid + logit softcap BF16 checkpoint (`dim=128`, `vocab=128`).
+#[expect(
+    clippy::too_many_lines,
+    reason = "constructs complete 2-layer Gemma 3 SWA+Global BF16 safetensors fixture"
+)]
+fn write_gemma3_sim_ckpt(dir: &Path) {
+    let h = 128usize;
+    let inter = 256usize;
+    let n_q = 4usize;
+    let n_kv = 2usize;
+    let head_dim = 64usize;
+    let q_w = n_q * head_dim;
+    let kv_w = n_kv * head_dim;
+    let vocab = 128usize;
+    let n_layers = 2usize;
+
+    let cfg = format!(
+        r#"{{
+            "model_type": "gemma3",
+            "text_config": {{
+                "model_type": "gemma3_text",
+                "hidden_size": {h},
+                "intermediate_size": {inter},
+                "num_hidden_layers": {n_layers},
+                "num_attention_heads": {n_q},
+                "num_key_value_heads": {n_kv},
+                "head_dim": {head_dim},
+                "vocab_size": {vocab},
+                "sliding_window": 4,
+                "sliding_window_pattern": 2,
+                "rms_norm_eps": 1e-6,
+                "rope_theta": 1000000.0,
+                "rope_local_base_freq": 10000.0,
+                "final_logit_softcapping": 20.0,
+                "tie_word_embeddings": true
+            }}
+        }}"#
+    );
+    fs::write(dir.join("config.json"), cfg).expect("write gemma3 config");
+
+    let mut rng = Rng(0x5555_6666_7777_8888);
+    let mut tensors = Vec::new();
+    let mut push = |name: String, shape: Vec<usize>, data: Vec<u8>| {
+        tensors.push((name, Dtype::BF16, shape, data));
+    };
+
+    push(
+        "model.embed_tokens.weight".to_owned(),
+        vec![vocab, h],
+        rand_bf16_matrix(&mut rng, vocab, h, 0.3),
+    );
+    let s_h = 0.25 / (h as f32).sqrt();
+    let s_q = 0.25 / (q_w as f32).sqrt();
+    let s_i = 0.25 / (inter as f32).sqrt();
+    for l in 0..n_layers {
+        let p = format!("model.layers.{l}.");
+        // Gemma 3 uses `OnePlusW` norms so weights are centered near 0.
+        push(
+            format!("{p}input_layernorm.weight"),
+            vec![h],
+            rand_norm_bf16(&mut rng, h, 0.0, 0.15),
+        );
+        push(
+            format!("{p}post_attention_layernorm.weight"),
+            vec![h],
+            rand_norm_bf16(&mut rng, h, 0.0, 0.15),
+        );
+        push(
+            format!("{p}pre_feedforward_layernorm.weight"),
+            vec![h],
+            rand_norm_bf16(&mut rng, h, 0.0, 0.15),
+        );
+        push(
+            format!("{p}post_feedforward_layernorm.weight"),
+            vec![h],
+            rand_norm_bf16(&mut rng, h, 0.0, 0.15),
+        );
+        push(
+            format!("{p}self_attn.q_norm.weight"),
+            vec![head_dim],
+            rand_norm_bf16(&mut rng, head_dim, 0.0, 0.15),
+        );
+        push(
+            format!("{p}self_attn.k_norm.weight"),
+            vec![head_dim],
+            rand_norm_bf16(&mut rng, head_dim, 0.0, 0.15),
+        );
+        push(
+            format!("{p}self_attn.q_proj.weight"),
+            vec![q_w, h],
+            rand_bf16_matrix(&mut rng, q_w, h, s_h),
+        );
+        push(
+            format!("{p}self_attn.k_proj.weight"),
+            vec![kv_w, h],
+            rand_bf16_matrix(&mut rng, kv_w, h, s_h),
+        );
+        push(
+            format!("{p}self_attn.v_proj.weight"),
+            vec![kv_w, h],
+            rand_bf16_matrix(&mut rng, kv_w, h, s_h),
+        );
+        push(
+            format!("{p}self_attn.o_proj.weight"),
+            vec![h, q_w],
+            rand_bf16_matrix(&mut rng, h, q_w, s_q),
+        );
+        push(
+            format!("{p}mlp.gate_proj.weight"),
+            vec![inter, h],
+            rand_bf16_matrix(&mut rng, inter, h, s_h),
+        );
+        push(
+            format!("{p}mlp.up_proj.weight"),
+            vec![inter, h],
+            rand_bf16_matrix(&mut rng, inter, h, s_h),
+        );
+        push(
+            format!("{p}mlp.down_proj.weight"),
+            vec![h, inter],
+            rand_bf16_matrix(&mut rng, h, inter, s_i),
+        );
+    }
+    push(
+        "model.norm.weight".to_owned(),
+        vec![h],
+        rand_norm_bf16(&mut rng, h, 0.0, 0.1),
+    );
+    write_safetensors(dir, &tensors);
+}
+
+/// Writes a tiny 5-layer Muse Glimmer NVFP4 target checkpoint (`dim=128`, `vocab=128`, SWA+Global)
+/// paired with a compatible 1-layer DFlash-2 drafter checkpoint (`block_size=4`).
+#[expect(
+    clippy::too_many_lines,
+    reason = "constructs paired synthetic Muse Glimmer NVFP4 target and DFlash-2 drafter safetensors fixtures"
+)]
+fn write_muse_glimmer_nvfp4_and_dflash_ckpts(target_dir: &Path, dflash_dir: &Path) {
+    let h = 128usize;
+    let inter = 256usize;
+    let n_q = 4usize;
+    let n_kv = 2usize;
+    let head_dim = 128usize;
+    let q_w = n_q * head_dim;
+    let kv_w = n_kv * head_dim;
+    let vocab = 128usize;
+    let n_layers = 5usize;
+
+    let target_cfg = format!(
+        r#"{{
+            "model_type": "muse_glimmer",
+            "hidden_size": {h},
+            "intermediate_size": {inter},
+            "num_hidden_layers": {n_layers},
+            "num_attention_heads": {n_q},
+            "num_key_value_heads": {n_kv},
+            "head_dim": {head_dim},
+            "vocab_size": {vocab},
+            "sliding_window": 4,
+            "layer_types": [
+                "sliding_attention",
+                "sliding_attention",
+                "sliding_attention",
+                "full_attention",
+                "sliding_attention"
+            ],
+            "rms_norm_eps": 1e-5,
+            "post_norm_eps": 1e-6,
+            "qk_scale_factor": 2.0,
+            "output_multiplier": 0.25,
+            "final_logit_softcapping": 20.0,
+            "rope_theta": 500000.0
+        }}"#
+    );
+    fs::write(target_dir.join("config.json"), target_cfg).expect("write muse_glimmer config");
+
+    let mut rng = Rng(0xCAFE_BABE_DEAD_BEEF);
+    let mut tensors = Vec::new();
+    push_nvfp4(&mut tensors, &mut rng, "model.embed_tokens", vocab, h, 0.18);
+    let gs_h = 0.05 / (h as f32).sqrt();
+    let gs_q = 0.05 / (q_w as f32).sqrt();
+    let gs_i = 0.05 / (inter as f32).sqrt();
+    for l in 0..n_layers {
+        let p = format!("model.layers.{l}.");
+        for norm in [
+            "input_layernorm.weight",
+            "post_attention_layernorm.weight",
+            "pre_feedforward_layernorm.weight",
+            "post_feedforward_layernorm.weight",
+        ] {
+            tensors.push((
+                format!("{p}{norm}"),
+                Dtype::BF16,
+                vec![h],
+                rand_norm_bf16(&mut rng, h, 0.0, 0.15),
+            ));
+        }
+        push_nvfp4(
+            &mut tensors,
+            &mut rng,
+            format!("{p}self_attn.q_proj"),
+            q_w,
+            h,
+            gs_h,
+        );
+        push_nvfp4(
+            &mut tensors,
+            &mut rng,
+            format!("{p}self_attn.k_proj"),
+            kv_w,
+            h,
+            gs_h,
+        );
+        push_nvfp4(
+            &mut tensors,
+            &mut rng,
+            format!("{p}self_attn.v_proj"),
+            kv_w,
+            h,
+            gs_h,
+        );
+        push_nvfp4(
+            &mut tensors,
+            &mut rng,
+            format!("{p}self_attn.gate_proj"),
+            q_w,
+            h,
+            gs_h,
+        );
+        push_nvfp4(
+            &mut tensors,
+            &mut rng,
+            format!("{p}self_attn.o_proj"),
+            h,
+            q_w,
+            gs_q,
+        );
+        push_nvfp4(
+            &mut tensors,
+            &mut rng,
+            format!("{p}mlp.gate_proj"),
+            inter,
+            h,
+            gs_h,
+        );
+        push_nvfp4(
+            &mut tensors,
+            &mut rng,
+            format!("{p}mlp.up_proj"),
+            inter,
+            h,
+            gs_h,
+        );
+        push_nvfp4(
+            &mut tensors,
+            &mut rng,
+            format!("{p}mlp.down_proj"),
+            h,
+            inter,
+            gs_i,
+        );
+    }
+    tensors.push((
+        "model.norm.weight".to_owned(),
+        Dtype::BF16,
+        vec![h],
+        rand_norm_bf16(&mut rng, h, 0.0, 0.12),
+    ));
+    push_nvfp4(
+        &mut tensors,
+        &mut rng,
+        "lm_head",
+        vocab,
+        h,
+        0.30 / (h as f32).sqrt(),
+    );
+    write_safetensors(target_dir, &tensors);
+
+    // Paired 1-layer BF16 DFlash-2 drafter tapping all 5 target layers `[0, 1, 2, 3, 4]`.
+    let conv_kernel_size = 2usize;
+    let conv_group_size = 16usize;
+    let conv_coeffs = 2 * conv_kernel_size * (h / conv_group_size);
+    let sel_rank = 256usize;
+    let dflash_cfg = format!(
+        r#"{{
+            "architectures": ["DFlash2DraftModel"],
+            "num_hidden_layers": 1,
+            "hidden_size": {h},
+            "intermediate_size": {inter},
+            "num_attention_heads": {n_q},
+            "num_key_value_heads": {n_kv},
+            "head_dim": {head_dim},
+            "sliding_window": 32,
+            "rope_theta": 500000.0,
+            "rms_norm_eps": 1e-5,
+            "vocab_size": {vocab},
+            "dflash_config": {{
+                "block_size": 4,
+                "mask_token_id": 127,
+                "target_layer_ids": [0, 1, 2, 3, 4],
+                "conv_kernel_size": {conv_kernel_size},
+                "conv_group_size": {conv_group_size},
+                "selector_rank": {sel_rank},
+                "selector_top_k": 16
+            }}
+        }}"#
+    );
+    fs::write(dflash_dir.join("config.json"), dflash_cfg).expect("write dflash config");
+
+    let mut drng = Rng(0xDF1A_5402_1234_5678);
+    let mut dtensors = Vec::new();
+    let mut dpush = |name: String, shape: Vec<usize>, data: Vec<u8>| {
+        dtensors.push((name, Dtype::BF16, shape, data));
+    };
+    let ds = 0.15 / (h as f32).sqrt();
+    dpush(
+        "fc.weight".to_owned(),
+        vec![h, 5 * h],
+        rand_bf16_matrix(&mut drng, h, 5 * h, ds),
+    );
+    dpush(
+        "hidden_norm.weight".to_owned(),
+        vec![h],
+        rand_norm_bf16(&mut drng, h, 1.0, 0.1),
+    );
+    dpush(
+        "norm.weight".to_owned(),
+        vec![h],
+        rand_norm_bf16(&mut drng, h, 1.0, 0.1),
+    );
+    dpush(
+        "layers.0.input_layernorm.weight".to_owned(),
+        vec![h],
+        rand_norm_bf16(&mut drng, h, 1.0, 0.1),
+    );
+    dpush(
+        "layers.0.post_attention_layernorm.weight".to_owned(),
+        vec![h],
+        rand_norm_bf16(&mut drng, h, 1.0, 0.1),
+    );
+    dpush(
+        "layers.0.self_attn.q_norm.weight".to_owned(),
+        vec![head_dim],
+        rand_norm_bf16(&mut drng, head_dim, 1.0, 0.1),
+    );
+    dpush(
+        "layers.0.self_attn.k_norm.weight".to_owned(),
+        vec![head_dim],
+        rand_norm_bf16(&mut drng, head_dim, 1.0, 0.1),
+    );
+    dpush(
+        "layers.0.self_attn.q_proj.weight".to_owned(),
+        vec![q_w, h],
+        rand_bf16_matrix(&mut drng, q_w, h, ds),
+    );
+    dpush(
+        "layers.0.self_attn.k_proj.weight".to_owned(),
+        vec![kv_w, h],
+        rand_bf16_matrix(&mut drng, kv_w, h, ds),
+    );
+    dpush(
+        "layers.0.self_attn.v_proj.weight".to_owned(),
+        vec![kv_w, h],
+        rand_bf16_matrix(&mut drng, kv_w, h, ds),
+    );
+    dpush(
+        "layers.0.self_attn.o_proj.weight".to_owned(),
+        vec![h, q_w],
+        rand_bf16_matrix(&mut drng, h, q_w, 0.15 / (q_w as f32).sqrt()),
+    );
+    dpush(
+        "layers.0.mlp.gate_proj.weight".to_owned(),
+        vec![inter, h],
+        rand_bf16_matrix(&mut drng, inter, h, ds),
+    );
+    dpush(
+        "layers.0.mlp.up_proj.weight".to_owned(),
+        vec![inter, h],
+        rand_bf16_matrix(&mut drng, inter, h, ds),
+    );
+    dpush(
+        "layers.0.mlp.down_proj.weight".to_owned(),
+        vec![h, inter],
+        rand_bf16_matrix(&mut drng, h, inter, 0.15 / (inter as f32).sqrt()),
+    );
+    for conv_name in ["attention_conv", "mlp_conv"] {
+        dpush(
+            format!("layers.0.{conv_name}.base_kernel"),
+            vec![2, conv_kernel_size, h],
+            rand_bf16_matrix(&mut drng, 2 * conv_kernel_size, h, 0.1),
+        );
+        dpush(
+            format!("layers.0.{conv_name}.kernel_projection.weight"),
+            vec![conv_coeffs, h],
+            rand_bf16_matrix(&mut drng, conv_coeffs, h, ds),
+        );
+    }
+    dpush(
+        "candidate_selector.hidden_projection.weight".to_owned(),
+        vec![sel_rank, h],
+        rand_bf16_matrix(&mut drng, sel_rank, h, ds),
+    );
+    dpush(
+        "candidate_selector.predecessor_codebook".to_owned(),
+        vec![vocab, sel_rank],
+        rand_bf16_matrix(&mut drng, vocab, sel_rank, 0.1),
+    );
+    dpush(
+        "candidate_selector.successor_codebook".to_owned(),
+        vec![vocab, sel_rank],
+        rand_bf16_matrix(&mut drng, vocab, sel_rank, 0.1),
+    );
+    write_safetensors(dflash_dir, &dtensors);
+}
+
+/// Writes a 3-layer Nemotron-H (`ME*`: Mamba-2 SSM + ReLU² MoE + NoPE GQA) BF16 checkpoint
+/// (`dim=64`, `vocab=128`).
+#[expect(
+    clippy::too_many_lines,
+    reason = "constructs complete 3-layer Nemotron-H Mamba-2 + ReLU^2 MoE + GQA safetensors fixture"
+)]
+fn write_nemotron_h_sim_ckpt(dir: &Path) {
+    let h = 64usize;
+    let vocab = 128usize;
+    let n_q = 4usize;
+    let n_kv = 2usize;
+    let attn_hd = 16usize;
+    let m_heads = 4usize;
+    let m_hd = 16usize;
+    let d_inner = m_heads * m_hd;
+    let d_state = 8usize;
+    let n_groups = 2usize;
+    let conv_kernel = 4usize;
+    let conv_dim = d_inner + 2 * n_groups * d_state;
+    let in_proj_dim = d_inner + conv_dim + m_heads;
+    let n_experts = 8usize;
+    let top_k = 2usize;
+    let moe_inter = 32usize;
+    let shared_inter = 32usize;
+
+    let cfg = format!(
+        r#"{{
+            "model_type": "nemotron_h",
+            "architectures": ["NemotronHForCausalLM"],
+            "hidden_size": {h},
+            "vocab_size": {vocab},
+            "num_hidden_layers": 3,
+            "hybrid_override_pattern": "ME*",
+            "num_attention_heads": {n_q},
+            "num_key_value_heads": {n_kv},
+            "head_dim": {attn_hd},
+            "mamba_num_heads": {m_heads},
+            "mamba_head_dim": {m_hd},
+            "ssm_state_size": {d_state},
+            "n_groups": {n_groups},
+            "conv_kernel": {conv_kernel},
+            "use_conv_bias": true,
+            "n_routed_experts": {n_experts},
+            "num_experts_per_tok": {top_k},
+            "moe_intermediate_size": {moe_inter},
+            "moe_shared_expert_intermediate_size": {shared_inter},
+            "n_shared_experts": 1,
+            "n_group": 1,
+            "topk_group": 1,
+            "norm_topk_prob": true,
+            "routed_scaling_factor": 2.5,
+            "layer_norm_epsilon": 1e-5,
+            "tie_word_embeddings": false
+        }}"#
+    );
+    fs::write(dir.join("config.json"), cfg).expect("write nemotron_h config");
+
+    let mut rng = Rng(0x4E45_4D4F_5452_4F4E);
+    let mut tensors = Vec::new();
+    let mut push = |name: String, dtype: Dtype, shape: Vec<usize>, data: Vec<u8>| {
+        tensors.push((name, dtype, shape, data));
+    };
+
+    push(
+        "backbone.embeddings.weight".to_owned(),
+        Dtype::BF16,
+        vec![vocab, h],
+        rand_bf16_matrix(&mut rng, vocab, h, 0.35),
+    );
+    push(
+        "backbone.norm_f.weight".to_owned(),
+        Dtype::BF16,
+        vec![h],
+        rand_norm_bf16(&mut rng, h, 1.0, 0.15),
+    );
+    push(
+        "lm_head.weight".to_owned(),
+        Dtype::BF16,
+        vec![vocab, h],
+        rand_bf16_matrix(&mut rng, vocab, h, 0.4),
+    );
+
+    // Layer 0: Mamba-2 (`M`)
+    push(
+        "backbone.layers.0.norm.weight".to_owned(),
+        Dtype::BF16,
+        vec![h],
+        rand_norm_bf16(&mut rng, h, 1.0, 0.15),
+    );
+    push(
+        "backbone.layers.0.mixer.in_proj.weight".to_owned(),
+        Dtype::BF16,
+        vec![in_proj_dim, h],
+        rand_bf16_matrix(&mut rng, in_proj_dim, h, 0.14),
+    );
+    push(
+        "backbone.layers.0.mixer.out_proj.weight".to_owned(),
+        Dtype::BF16,
+        vec![h, d_inner],
+        rand_bf16_matrix(&mut rng, h, d_inner, 0.14),
+    );
+    push(
+        "backbone.layers.0.mixer.conv1d.weight".to_owned(),
+        Dtype::BF16,
+        vec![conv_dim, 1, conv_kernel],
+        rand_bf16_matrix(&mut rng, conv_dim, conv_kernel, 0.18),
+    );
+    push(
+        "backbone.layers.0.mixer.conv1d.bias".to_owned(),
+        Dtype::BF16,
+        vec![conv_dim],
+        rand_bf16_matrix(&mut rng, 1, conv_dim, 0.06),
+    );
+    push(
+        "backbone.layers.0.mixer.dt_bias".to_owned(),
+        Dtype::BF16,
+        vec![m_heads],
+        rand_bf16_matrix(&mut rng, 1, m_heads, 0.25),
+    );
+    push(
+        "backbone.layers.0.mixer.A_log".to_owned(),
+        Dtype::BF16,
+        vec![m_heads],
+        rand_bf16_matrix(&mut rng, 1, m_heads, 0.3),
+    );
+    push(
+        "backbone.layers.0.mixer.D".to_owned(),
+        Dtype::BF16,
+        vec![m_heads],
+        rand_bf16_matrix(&mut rng, 1, m_heads, 0.3),
+    );
+    push(
+        "backbone.layers.0.mixer.norm.weight".to_owned(),
+        Dtype::BF16,
+        vec![d_inner],
+        rand_norm_bf16(&mut rng, d_inner, 1.0, 0.15),
+    );
+
+    // Layer 1: ReLU² MoE (`E`)
+    push(
+        "backbone.layers.1.norm.weight".to_owned(),
+        Dtype::BF16,
+        vec![h],
+        rand_norm_bf16(&mut rng, h, 1.0, 0.15),
+    );
+    push(
+        "backbone.layers.1.mixer.gate.weight".to_owned(),
+        Dtype::BF16,
+        vec![n_experts, h],
+        rand_bf16_matrix(&mut rng, n_experts, h, 0.25),
+    );
+    let bias_bytes: Vec<u8> = (0..n_experts)
+        .flat_map(|i| ((i as f32 - 3.5) * 0.03_f32).to_le_bytes())
+        .collect();
+    push(
+        "backbone.layers.1.mixer.gate.e_score_correction_bias".to_owned(),
+        Dtype::F32,
+        vec![n_experts],
+        bias_bytes,
+    );
+    for e in 0..n_experts {
+        push(
+            format!("backbone.layers.1.mixer.experts.{e}.up_proj.weight"),
+            Dtype::BF16,
+            vec![moe_inter, h],
+            rand_bf16_matrix(&mut rng, moe_inter, h, 0.16),
+        );
+        push(
+            format!("backbone.layers.1.mixer.experts.{e}.down_proj.weight"),
+            Dtype::BF16,
+            vec![h, moe_inter],
+            rand_bf16_matrix(&mut rng, h, moe_inter, 0.16),
+        );
+    }
+    push(
+        "backbone.layers.1.mixer.shared_experts.up_proj.weight".to_owned(),
+        Dtype::BF16,
+        vec![shared_inter, h],
+        rand_bf16_matrix(&mut rng, shared_inter, h, 0.16),
+    );
+    push(
+        "backbone.layers.1.mixer.shared_experts.down_proj.weight".to_owned(),
+        Dtype::BF16,
+        vec![h, shared_inter],
+        rand_bf16_matrix(&mut rng, h, shared_inter, 0.16),
+    );
+
+    // Layer 2: NoPE GQA (`*`)
+    let q_w = n_q * attn_hd;
+    let kv_w = n_kv * attn_hd;
+    push(
+        "backbone.layers.2.norm.weight".to_owned(),
+        Dtype::BF16,
+        vec![h],
+        rand_norm_bf16(&mut rng, h, 1.0, 0.15),
+    );
+    push(
+        "backbone.layers.2.mixer.q_proj.weight".to_owned(),
+        Dtype::BF16,
+        vec![q_w, h],
+        rand_bf16_matrix(&mut rng, q_w, h, 0.16),
+    );
+    push(
+        "backbone.layers.2.mixer.k_proj.weight".to_owned(),
+        Dtype::BF16,
+        vec![kv_w, h],
+        rand_bf16_matrix(&mut rng, kv_w, h, 0.16),
+    );
+    push(
+        "backbone.layers.2.mixer.v_proj.weight".to_owned(),
+        Dtype::BF16,
+        vec![kv_w, h],
+        rand_bf16_matrix(&mut rng, kv_w, h, 0.16),
+    );
+    push(
+        "backbone.layers.2.mixer.o_proj.weight".to_owned(),
+        Dtype::BF16,
+        vec![h, q_w],
+        rand_bf16_matrix(&mut rng, h, q_w, 0.16),
+    );
+
+    write_safetensors(dir, &tensors);
+}
+
+/// Captures reference per-step logits (`[prefill, step_1, ..., step_N]`) + greedy token sequence
+/// from the `RustCpu` oracle.
+fn capture_cpu_oracle(
+    engine: &mut GenericCpuDecoderModel,
+    prompt: &[u32],
+    decode_steps: usize,
+) -> (Vec<Vec<f32>>, Vec<u32>) {
+    engine.reset();
+    let prefill_logits = engine.prefill(prompt).expect("oracle prefill");
+    assert!(
+        prefill_logits.iter().all(|v| v.is_finite()),
+        "RustCpu oracle prefill logits contain non-finite values"
+    );
+    let mut cur = argmax_f32(&prefill_logits);
+    let mut step_logits = Vec::with_capacity(decode_steps + 1);
+    step_logits.push(prefill_logits);
+    let mut seq = Vec::with_capacity(decode_steps + 1);
+    seq.push(cur);
+    for _ in 0..decode_steps {
+        let logits = engine.step(cur).expect("oracle step");
+        assert!(
+            logits.iter().all(|v| v.is_finite()),
+            "RustCpu oracle decode logits contain non-finite values"
+        );
+        cur = argmax_f32(&logits);
+        step_logits.push(logits);
+        seq.push(cur);
+    }
+    (step_logits, seq)
+}
+
+/// Verifies multi-backend parity against the `RustCpu` oracle, multi-slot batch isolation,
+/// prefix-cache save/restore + negative control, and speculative rollback / rewind state integrity.
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "shared end-to-end backend verifier covering oracle parity, prefix cache + negative control, batch isolation, and rollback"
+)]
+fn verify_backend_suite<B: DecoderBackend>(
+    label: &str,
+    engine: &mut GenericDecoderEngine<B>,
+    prompt: &[u32],
+    first_slot_prompt: &[u32],
+    second_slot_prompt: &[u32],
+    ref_step_logits: &[Vec<f32>],
+    ref_tokens: &[u32],
+    logit_tol: f32,
+    savepoint: usize,
+    softcap: Option<f32>,
+) {
+    // 1. Multi-backend parity vs RustCpu oracle across prefill AND every teacher-forced decode step.
+    engine.reset();
+    let logits = engine.prefill(prompt).expect("prefill");
+    assert!(
+        logits.iter().all(|v| v.is_finite()),
+        "[{label}] non-finite prefill logits"
+    );
+    if let Some(cap) = softcap {
+        assert!(
+            logits.iter().all(|&v| v.abs() <= cap + 1e-4),
+            "[{label}] logit exceeded softcap {cap}"
+        );
+    }
+    let prefill_diff = max_abs_diff(&logits, &ref_step_logits[0]);
+    assert!(
+        prefill_diff < logit_tol,
+        "[{label}] prefill max_abs_diff={prefill_diff:.5} exceeds {logit_tol}"
+    );
+    let first_got = argmax_f32(&logits);
+    let first_gap =
+        ref_step_logits[0][ref_tokens[0] as usize] - ref_step_logits[0][first_got as usize];
+    assert!(
+        first_got == ref_tokens[0] || first_gap <= 5e-3,
+        "[{label}] prefill argmax {first_got} != oracle {} (gap={first_gap:.5})",
+        ref_tokens[0]
+    );
+    for step_idx in 1..ref_tokens.len() {
+        let step_logits = engine.step(ref_tokens[step_idx - 1]).expect("step");
+        assert!(
+            step_logits.iter().all(|v| v.is_finite()),
+            "[{label}] non-finite step {step_idx} logits"
+        );
+        if let Some(cap) = softcap {
+            assert!(
+                step_logits.iter().all(|&v| v.abs() <= cap + 1e-4),
+                "[{label}] step {step_idx} logit exceeded softcap {cap}"
+            );
+        }
+        let step_diff = max_abs_diff(&step_logits, &ref_step_logits[step_idx]);
+        assert!(
+            step_diff < logit_tol,
+            "[{label}] step {step_idx} max_abs_diff={step_diff:.5} exceeds {logit_tol}"
+        );
+        let got_tok = argmax_f32(&step_logits);
+        let want_tok = ref_tokens[step_idx];
+        let gap = ref_step_logits[step_idx][want_tok as usize]
+            - ref_step_logits[step_idx][got_tok as usize];
+        assert!(
+            got_tok == want_tok || gap <= 5e-3,
+            "[{label}] step {step_idx} argmax {got_tok} != oracle {want_tok} (gap={gap:.5}, step_diff={step_diff:.5})"
+        );
+    }
+
+    // 2. Prefix-cache save/restore + NEGATIVE CONTROL.
+    engine.reset_slot(0);
+    engine.reset_slot(1);
+    let r1 = engine
+        .prefill_slot_cached(0, prompt, prompt, &[], &[savepoint], greedy())
+        .expect("turn 1 cached prefill");
+    assert_eq!(
+        r1.cached_tokens, 0,
+        "[{label}] cold prefill must not report cache hit"
+    );
+
+    // Matching prefix fork at `savepoint` must reuse `savepoint` tokens and match cold prefill.
+    let mut forked = prompt[..savepoint].to_vec();
+    forked.extend_from_slice(&[31, 47, 53]);
+    let r2 = engine
+        .prefill_slot_cached(0, &forked, &forked, &[], &[], greedy())
+        .expect("turn 2 cached prefill");
+    assert_eq!(
+        r2.cached_tokens, savepoint,
+        "[{label}] expected prefix cache hit of {savepoint} tokens"
+    );
+    let mut cached_seq = vec![r2.first_token];
+    let mut ctok = r2.first_token;
+    for _ in 0..4 {
+        ctok = engine
+            .step_batch_tokens(&[0], &[ctok], &[greedy()])
+            .expect("cached decode step")[0];
+        cached_seq.push(ctok);
+    }
+
+    // Cold prefill on slot 1 must match cached restore token-for-token and in logits.
+    engine.reset_slot(1);
+    let cold_first = engine
+        .prefill_slot(1, &forked, greedy())
+        .expect("cold prefill slot 1");
+    let mut cold_seq = vec![cold_first];
+    let mut utok = cold_first;
+    for _ in 0..4 {
+        utok = engine
+            .step_batch_tokens(&[1], &[utok], &[greedy()])
+            .expect("cold decode step")[0];
+        cold_seq.push(utok);
+    }
+    assert_eq!(
+        cached_seq, cold_seq,
+        "[{label}] restored prefix cache diverged from cold prefill"
+    );
+
+    // Logit-level comparison of cached restore vs cold prefill + NEGATIVE CONTROL (mutated prefix).
+    engine.reset_slot(0);
+    let cold_fork_logits = engine.prefill(&forked).expect("cold fork logits");
+    let mut corrupted = forked.clone();
+    corrupted[0] = (corrupted[0] + 17) % 120;
+    corrupted[savepoint - 1] = (corrupted[savepoint - 1] + 29) % 120;
+    let (corrupted_logits, corrupted_hits) = engine
+        .prefill_cached(&corrupted)
+        .expect("corrupted prefix prefill");
+    assert_eq!(
+        corrupted_hits, 0,
+        "[{label}] NEGATIVE CONTROL: corrupted prefix must not reuse cached prefix"
+    );
+    let neg_diff = max_abs_diff(&cold_fork_logits, &corrupted_logits);
+    assert!(
+        neg_diff > 1e-2,
+        "[{label}] NEGATIVE CONTROL failed: mutated prefix logits barely changed (max_diff={neg_diff:.6})"
+    );
+
+    // 3. Multi-slot continuous batching isolation (zero cross-slot KV / SWA / SSM bleed).
+    let run_solo = |eng: &mut GenericDecoderEngine<B>, p: &[u32]| -> Vec<u32> {
+        eng.reset_slot(0);
+        let first = eng.prefill_slot(0, p, greedy()).expect("solo prefill");
+        let mut seq = vec![first];
+        let mut t = first;
+        for _ in 0..5 {
+            t = eng
+                .step_batch_tokens(&[0], &[t], &[greedy()])
+                .expect("solo step")[0];
+            seq.push(t);
+        }
+        seq
+    };
+    let solo_first = run_solo(engine, first_slot_prompt);
+    let solo_second = run_solo(engine, second_slot_prompt);
+
+    for (slots, prompts, expected) in [
+        (
+            [0usize, 1],
+            [first_slot_prompt, second_slot_prompt],
+            [&solo_first, &solo_second],
+        ),
+        (
+            [1usize, 0],
+            [second_slot_prompt, first_slot_prompt],
+            [&solo_second, &solo_first],
+        ),
+    ] {
+        engine.reset_slot(0);
+        engine.reset_slot(1);
+        let first0 = engine
+            .prefill_slot(slots[0], prompts[0], greedy())
+            .expect("batch prefill 0");
+        let first1 = engine
+            .prefill_slot(slots[1], prompts[1], greedy())
+            .expect("batch prefill 1");
+        let mut got0 = vec![first0];
+        let mut got1 = vec![first1];
+        let mut cur_pair = vec![first0, first1];
+        for _ in 0..5 {
+            cur_pair = engine
+                .step_batch_tokens(&slots, &cur_pair, &[greedy(), greedy()])
+                .expect("batch step");
+            got0.push(cur_pair[0]);
+            got1.push(cur_pair[1]);
+        }
+        assert_eq!(
+            &got0, expected[0],
+            "[{label}] batch slot {} bled state from peer slot",
+            slots[0]
+        );
+        assert_eq!(
+            &got1, expected[1],
+            "[{label}] batch slot {} bled state from peer slot",
+            slots[1]
+        );
+    }
+
+    // 4. Rollback / rewind state integrity:
+    // Advance N=4 speculative steps past a committed prefix (mutating KV / SWA / Mamba-2 state),
+    // then roll back those K=4 rejected tokens and commit `committed_tok`, verifying exact
+    // next-token logits & continuation match a clean run that never saw the rejected steps.
+    let base_prefix = &prompt[..savepoint];
+    let committed_tok = prompt[savepoint];
+    let rejected_tok = (committed_tok + 19) % 120;
+    let mut rolled_target = base_prefix.to_vec();
+    rolled_target.push(committed_tok);
+
+    // Clean reference that never saw the rejected speculative steps (same `M=savepoint` + `M=1`
+    // chunking so BF16 GPU accumulation matches bit-for-bit).
+    engine.reset_slot(0);
+    let _ = engine.prefill(base_prefix).expect("clean base prefill");
+    let clean_logits = engine.step(committed_tok).expect("clean committed step");
+    let mut clean_cur = argmax_f32(&clean_logits);
+    let mut clean_seq = vec![clean_cur];
+    for _ in 0..3 {
+        let l = engine.step(clean_cur).expect("clean step");
+        clean_cur = argmax_f32(&l);
+        clean_seq.push(clean_cur);
+    }
+
+    // Speculative path: prefill `base_prefix + [rejected_tok]` with snapshot at `savepoint`,
+    // advance 3 more speculative tokens (4 total speculative steps past `base_prefix`), then
+    // roll back to `base_prefix` and commit `committed_tok`.
+    let mut spec_branch = base_prefix.to_vec();
+    spec_branch.push(rejected_tok);
+    engine.reset_slot(0);
+    let _ = engine
+        .prefill_slot_cached(0, &spec_branch, &spec_branch, &[], &[savepoint], greedy())
+        .expect("spec branch prefill");
+    let spec_toks = [13u32, 27, 41];
+    for &st in &spec_toks {
+        let _ = engine.step(st).expect("speculative advance");
+    }
+    assert_eq!(
+        engine.position(),
+        spec_branch.len() + spec_toks.len(),
+        "[{label}] expected speculative advance position"
+    );
+
+    let (rewound_logits, rewound_cached) = engine
+        .prefill_cached(&rolled_target)
+        .expect("rollback prefill_cached");
+    assert_eq!(
+        rewound_cached, savepoint,
+        "[{label}] rollback should reuse cached prefix of {savepoint} tokens"
+    );
+    assert_eq!(
+        engine.position(),
+        rolled_target.len(),
+        "[{label}] rollback position mismatch"
+    );
+    let rollback_diff = max_abs_diff(&clean_logits, &rewound_logits);
+    assert!(
+        rollback_diff < 1e-4,
+        "[{label}] rollback logits diverged from clean path (max_diff={rollback_diff:.6})"
+    );
+    let mut rw_cur = argmax_f32(&rewound_logits);
+    let mut rw_seq = vec![rw_cur];
+    for _ in 0..3 {
+        let l = engine.step(rw_cur).expect("post-rollback step");
+        rw_cur = argmax_f32(&l);
+        rw_seq.push(rw_cur);
+    }
+    assert_eq!(
+        rw_seq, clean_seq,
+        "[{label}] post-rollback decode tokens diverged from clean path"
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn cuda_available() -> bool {
+    std::path::Path::new("/dev/nvidiactl").exists()
+}
+
+#[cfg(target_os = "windows")]
+fn cuda_available() -> bool {
+    true
+}
+
+#[test]
+fn simulator_qwen3_multi_backend_batch_prefix_and_rollback() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write_qwen3_sim_ckpt(dir.path());
+
+    // Validate real production config & shard loading.
+    let spec = DecoderArchSpec::from_hf_config_json(dir.path()).expect("parse qwen3 spec");
+    assert_eq!(spec.arch_name, "qwen3");
+    assert_eq!(spec.layers.len(), 2);
+    let shard = ShardIndex::open(dir.path()).expect("open shard index");
+    assert_eq!(
+        shard.detect_quant_format("model.layers.0.self_attn.q_proj"),
+        Some(LinearQuantFormat::Bf16)
+    );
+
+    let prompt = [2u32, 11, 23, 37, 41, 59, 67, 73];
+    let slot_a = [3u32, 15, 29, 43, 51];
+    let slot_b = [9u32, 21, 33, 45, 57, 69, 81];
+
+    let mut cpu = GenericCpuDecoderModel::load(dir.path(), 128, 2).expect("load qwen3 CPU");
+    let (ref_logits, ref_tokens) = capture_cpu_oracle(&mut cpu, &prompt, 5);
+    verify_backend_suite(
+        "qwen3/RustCpu",
+        &mut cpu,
+        &prompt,
+        &slot_a,
+        &slot_b,
+        &ref_logits,
+        &ref_tokens,
+        1e-5,
+        4,
+        None,
+    );
+
+    #[cfg(target_os = "macos")]
+    {
+        let mut metal =
+            siphon_runtime::decoder_engine::GenericMetalDecoderModel::load(dir.path(), 128, 2)
+                .expect("load qwen3 Metal");
+        verify_backend_suite(
+            "qwen3/Metal",
+            &mut metal,
+            &prompt,
+            &slot_a,
+            &slot_b,
+            &ref_logits,
+            &ref_tokens,
+            5e-2,
+            4,
+            None,
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    if cuda_available() {
+        let mut cuda =
+            siphon_runtime::decoder_engine::GenericCudaDecoderModel::load(dir.path(), 128, 2)
+                .expect("load qwen3 CUDA");
+        verify_backend_suite(
+            "qwen3/CUDA",
+            &mut cuda,
+            &prompt,
+            &slot_a,
+            &slot_b,
+            &ref_logits,
+            &ref_tokens,
+            5e-2,
+            4,
+            None,
+        );
+    }
+
+    #[cfg(feature = "vulkan")]
+    if laminar_runtime::vulkan::VulkanRuntime::new().is_ok() {
+        let mut vk =
+            siphon_runtime::decoder_engine::GenericVulkanDecoderModel::load(dir.path(), 128, 2)
+                .expect("load qwen3 Vulkan");
+        verify_backend_suite(
+            "qwen3/Vulkan",
+            &mut vk,
+            &prompt,
+            &slot_a,
+            &slot_b,
+            &ref_logits,
+            &ref_tokens,
+            5e-2,
+            4,
+            None,
+        );
+    }
+}
+
+#[test]
+fn simulator_gemma3_swa_global_softcap_parity_prefix_batch_and_rollback() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write_gemma3_sim_ckpt(dir.path());
+
+    let spec = DecoderArchSpec::from_hf_config_json(dir.path()).expect("parse gemma3 spec");
+    assert_eq!(spec.arch_name, "gemma3");
+    assert_eq!(spec.lm_head.logit_softcap, Some(20.0));
+    assert!(spec.lm_head.tied_embeddings);
+    assert!(matches!(
+        spec.layers[0].mixer,
+        MixerSpec::GqaAttn {
+            window: Some(4),
+            ..
+        }
+    ));
+    assert!(matches!(
+        spec.layers[1].mixer,
+        MixerSpec::GqaAttn { window: None, .. }
+    ));
+
+    // Savepoint at 6 > sliding_window=4 exercises SWA prefix snapshot save/restore + rollback!
+    let prompt = [4u32, 12, 19, 28, 35, 44, 52, 61, 70, 79];
+    let slot_a = [5u32, 14, 22, 31, 40, 49];
+    let slot_b = [8u32, 17, 26, 39, 48, 57, 66, 75];
+
+    let mut cpu = GenericCpuDecoderModel::load(dir.path(), 128, 2).expect("load gemma3 CPU");
+    let (ref_logits, ref_tokens) = capture_cpu_oracle(&mut cpu, &prompt, 5);
+    verify_backend_suite(
+        "gemma3/RustCpu",
+        &mut cpu,
+        &prompt,
+        &slot_a,
+        &slot_b,
+        &ref_logits,
+        &ref_tokens,
+        1e-5,
+        6,
+        Some(20.0),
+    );
+
+    #[cfg(target_os = "macos")]
+    {
+        let mut metal =
+            siphon_runtime::decoder_engine::GenericMetalDecoderModel::load(dir.path(), 128, 2)
+                .expect("load gemma3 Metal");
+        verify_backend_suite(
+            "gemma3/Metal",
+            &mut metal,
+            &prompt,
+            &slot_a,
+            &slot_b,
+            &ref_logits,
+            &ref_tokens,
+            1e-1,
+            6,
+            Some(20.0),
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    if cuda_available() {
+        let mut cuda =
+            siphon_runtime::decoder_engine::GenericCudaDecoderModel::load(dir.path(), 128, 2)
+                .expect("load gemma3 CUDA");
+        verify_backend_suite(
+            "gemma3/CUDA",
+            &mut cuda,
+            &prompt,
+            &slot_a,
+            &slot_b,
+            &ref_logits,
+            &ref_tokens,
+            1e-1,
+            6,
+            Some(20.0),
+        );
+    }
+
+    #[cfg(feature = "vulkan")]
+    if laminar_runtime::vulkan::VulkanRuntime::new().is_ok() {
+        let mut vk =
+            siphon_runtime::decoder_engine::GenericVulkanDecoderModel::load(dir.path(), 128, 2)
+                .expect("load gemma3 Vulkan");
+        verify_backend_suite(
+            "gemma3/Vulkan",
+            &mut vk,
+            &prompt,
+            &slot_a,
+            &slot_b,
+            &ref_logits,
+            &ref_tokens,
+            1e-1,
+            6,
+            Some(20.0),
+        );
+    }
+}
+
+/// Verifies greedy DFlash-2 speculative draft + target verify + rejection rollback matches plain
+/// greedy decode token-for-token on a backend that supports attached DFlash-2 drafters.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn verify_dflash2_greedy_parity<B: DecoderBackend>(
+    label: &str,
+    model: &mut GenericDecoderEngine<B>,
+    prompt: &[u32],
+    ref_tokens: &[u32],
+    cpu_oracle: &mut GenericCpuDecoderModel,
+) {
+    assert!(
+        model.has_dflash(),
+        "[{label}] expected attached DFlash-2 drafter"
+    );
+    model.reset();
+    let logits = model.prefill(prompt).expect("dflash prefill");
+    let first = argmax_f32(&logits);
+    assert_eq!(first, ref_tokens[0], "[{label}] first token mismatch");
+
+    let mut emitted = vec![first];
+    let mut anchor = first;
+    let mut rng = 0x1234_5678_u64;
+    while emitted.len() < ref_tokens.len() {
+        let res = model
+            .step_dflash2(anchor, &greedy(), &mut rng)
+            .expect("step_dflash2");
+        assert!(
+            !res.emitted.is_empty(),
+            "[{label}] DFlash-2 round must emit at least one token"
+        );
+        for tok in res.emitted {
+            emitted.push(tok);
+            anchor = tok;
+            if emitted.len() == ref_tokens.len() {
+                break;
+            }
+        }
+    }
+    // Verify every emitted token against the RustCpu oracle along the emitted trajectory:
+    // either exact argmax match, or a genuine near-tie (`oracle_max - oracle_got <= 5e-3`)
+    // caused by ~1e-4 FP32 reduction-order differences between M=1 GEMV and M=4 MMA on tiny
+    // random weights. Any rollback/SWA/KV corruption produces orders-of-magnitude larger gaps.
+    cpu_oracle.reset();
+    let mut oracle_logits = cpu_oracle.prefill(prompt).expect("oracle verify prefill");
+    for (step_idx, &got_tok) in emitted.iter().enumerate() {
+        let want_tok = argmax_f32(&oracle_logits);
+        let gap = oracle_logits[want_tok as usize] - oracle_logits[got_tok as usize];
+        assert!(
+            got_tok == want_tok || gap <= 5e-3,
+            "[{label}] DFlash-2 emitted token {got_tok} at step {step_idx}, oracle argmax={want_tok} (logit gap={gap:.5} > 5e-3)"
+        );
+        if step_idx + 1 < emitted.len() {
+            oracle_logits = cpu_oracle.step(got_tok).expect("oracle verify step");
+        }
+    }
+
+    // Same-path reproducibility: re-running from reset() yields the exact same token stream.
+    model.reset();
+    let first2 = argmax_f32(&model.prefill(prompt).expect("dflash repeat prefill"));
+    let mut emitted2 = vec![first2];
+    let mut anchor2 = first2;
+    let mut rng2 = 0x1234_5678_u64;
+    while emitted2.len() < ref_tokens.len() {
+        let res = model
+            .step_dflash2(anchor2, &greedy(), &mut rng2)
+            .expect("step_dflash2 repeat");
+        for tok in res.emitted {
+            emitted2.push(tok);
+            anchor2 = tok;
+            if emitted2.len() == ref_tokens.len() {
+                break;
+            }
+        }
+    }
+    assert_eq!(
+        emitted2, emitted,
+        "[{label}] DFlash-2 greedy replay was not same-path reproducible"
+    );
+    let stats = model.dflash_stats();
+    assert!(stats.rounds > 0, "[{label}] expected >= 1 DFlash-2 round");
+    assert_eq!(
+        stats.proposed,
+        stats.accepted + stats.rolled_back,
+        "[{label}] DFlash-2 accepted + rolled_back accounting mismatch"
+    );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies Muse Glimmer NVFP4 multi-backend parity plus DFlash-2 greedy/stochastic drafter parity"
+)]
+fn simulator_muse_glimmer_nvfp4_and_dflash2_parity() {
+    let target_dir = tempfile::tempdir().expect("target tempdir");
+    let dflash_dir = tempfile::tempdir().expect("dflash tempdir");
+    write_muse_glimmer_nvfp4_and_dflash_ckpts(target_dir.path(), dflash_dir.path());
+
+    // Validate target NVFP4 spec + DFlash-2 drafter config against real loaders.
+    let spec =
+        DecoderArchSpec::from_hf_config_json(target_dir.path()).expect("parse muse_glimmer spec");
+    assert_eq!(spec.arch_name, "muse_glimmer");
+    assert_eq!(spec.layers.len(), 5);
+    let shard = ShardIndex::open(target_dir.path()).expect("open muse_glimmer shard");
+    assert_eq!(
+        shard.detect_quant_format("model.layers.0.self_attn.q_proj"),
+        Some(LinearQuantFormat::Nvfp4)
+    );
+    let df_cfg = MuseGlimmerDflashConfig::load_for_spec(dflash_dir.path(), &spec)
+        .expect("load dflash config");
+    assert_eq!(df_cfg.block_size, 4);
+    assert_eq!(df_cfg.target_layer_ids, vec![0, 1, 2, 3, 4]);
+
+    // Exercise platform-independent DFlash-2 greedy + stochastic verification & rollback stats.
+    let greedy_out = verify_dflash2_greedy(&[10, 20, 30], &[10, 25, 30, 40]);
+    assert_eq!(greedy_out.accepted_drafts, 1);
+    assert_eq!(greedy_out.emitted, vec![10, 25]);
+    assert_eq!(greedy_out.committed_tokens, 2);
+    let mut stats = Dflash2Stats::default();
+    stats.record(&greedy_out);
+    assert_eq!(stats.rolled_back, 2);
+
+    // Deterministic coupled stochastic check: identical logits on candidate 5 guarantees acceptance.
+    let mut logits_stoch = vec![-20.0_f32; 4 * 128];
+    for pos in 0..4 {
+        logits_stoch[pos * 128 + 5] = 10.0;
+    }
+    let mut cand_ids = vec![0u32; 3 * 16];
+    let mut q_rows = vec![[0.0_f32; 16]; 3];
+    for slot in 0..3 {
+        cand_ids[slot * 16] = 5;
+        q_rows[slot][0] = 1.0;
+    }
+    let mut srng = 42u64;
+    let stoch_out = verify_dflash2_stochastic(
+        &logits_stoch,
+        &cand_ids,
+        &[5, 5, 5],
+        &q_rows,
+        128,
+        16,
+        &SamplingParams {
+            temperature: 0.7,
+            top_p: 1.0,
+            min_p: 0.0,
+            top_k: 0,
+            seed: 42,
+        },
+        &mut srng,
+    );
+    assert_eq!(stoch_out.accepted_drafts, 3);
+    assert_eq!(stoch_out.emitted, vec![5, 5, 5, 5]);
+
+    let prompt = [1u32, 7, 13, 19, 29, 37, 43, 53, 61];
+    let slot_a = [2u32, 9, 16, 23, 30, 37];
+    let slot_b = [4u32, 11, 18, 25, 32, 39, 46];
+
+    let mut cpu =
+        GenericCpuDecoderModel::load(target_dir.path(), 128, 2).expect("load muse_glimmer CPU");
+    let (ref_logits, ref_tokens) = capture_cpu_oracle(&mut cpu, &prompt, 6);
+    verify_backend_suite(
+        "muse_glimmer/RustCpu",
+        &mut cpu,
+        &prompt,
+        &slot_a,
+        &slot_b,
+        &ref_logits,
+        &ref_tokens,
+        1e-5,
+        6,
+        Some(20.0),
+    );
+
+    #[cfg(target_os = "macos")]
+    {
+        let opts = DecoderLoadOptions::bf16(128, 2);
+        let mut metal =
+            siphon_runtime::decoder_engine::GenericMetalDecoderModel::load_with_options(
+                target_dir.path(),
+                opts,
+            )
+            .expect("load muse_glimmer Metal");
+        verify_backend_suite(
+            "muse_glimmer/Metal",
+            &mut metal,
+            &prompt,
+            &slot_a,
+            &slot_b,
+            &ref_logits,
+            &ref_tokens,
+            8e-2,
+            6,
+            Some(20.0),
+        );
+
+        let df_opts = DecoderLoadOptions::bf16(128, 1).with_dflash(Some(dflash_dir.path()));
+        let mut metal_df =
+            siphon_runtime::decoder_engine::GenericMetalDecoderModel::load_with_options(
+                target_dir.path(),
+                df_opts,
+            )
+            .expect("load muse_glimmer + DFlash-2 Metal");
+        verify_dflash2_greedy_parity(
+            "muse_glimmer+dflash2/Metal",
+            &mut metal_df,
+            &prompt,
+            &ref_tokens,
+            &mut cpu,
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    if cuda_available() {
+        let opts = DecoderLoadOptions::bf16(128, 2);
+        let mut cuda = siphon_runtime::decoder_engine::GenericCudaDecoderModel::load_with_options(
+            target_dir.path(),
+            opts,
+        )
+        .expect("load muse_glimmer CUDA");
+        verify_backend_suite(
+            "muse_glimmer/CUDA",
+            &mut cuda,
+            &prompt,
+            &slot_a,
+            &slot_b,
+            &ref_logits,
+            &ref_tokens,
+            8e-2,
+            6,
+            Some(20.0),
+        );
+
+        let df_opts = DecoderLoadOptions::bf16(128, 1).with_dflash(Some(dflash_dir.path()));
+        let mut cuda_df =
+            siphon_runtime::decoder_engine::GenericCudaDecoderModel::load_with_options(
+                target_dir.path(),
+                df_opts,
+            )
+            .expect("load muse_glimmer + DFlash-2 CUDA");
+        verify_dflash2_greedy_parity(
+            "muse_glimmer+dflash2/CUDA",
+            &mut cuda_df,
+            &prompt,
+            &ref_tokens,
+            &mut cpu,
+        );
+    }
+
+    #[cfg(feature = "vulkan")]
+    if laminar_runtime::vulkan::VulkanRuntime::new().is_ok() {
+        let mut vk = siphon_runtime::decoder_engine::GenericVulkanDecoderModel::load(
+            target_dir.path(),
+            128,
+            2,
+        )
+        .expect("load muse_glimmer Vulkan");
+        verify_backend_suite(
+            "muse_glimmer/Vulkan",
+            &mut vk,
+            &prompt,
+            &slot_a,
+            &slot_b,
+            &ref_logits,
+            &ref_tokens,
+            8e-2,
+            6,
+            Some(20.0),
+        );
+    }
+}
+
+#[test]
+fn simulator_nemotron_h_mamba2_moe_parity_snapshot_batch_and_rollback() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write_nemotron_h_sim_ckpt(dir.path());
+
+    let spec = DecoderArchSpec::from_hf_config_json(dir.path()).expect("parse nemotron_h spec");
+    assert_eq!(spec.arch_name, "nemotron_h");
+    assert_eq!(spec.layers.len(), 3);
+    assert!(spec.has_mamba2());
+    assert!(spec.has_moe());
+
+    let prompt = [1u32, 5, 9, 13, 17, 21, 25];
+    let slot_a = [3u32, 11, 19, 27, 35];
+    let slot_b = [6u32, 14, 22, 30, 38, 46];
+
+    let mut cpu = GenericCpuDecoderModel::load(dir.path(), 128, 2).expect("load nemotron_h CPU");
+    let (ref_logits, ref_tokens) = capture_cpu_oracle(&mut cpu, &prompt, 5);
+    verify_backend_suite(
+        "nemotron_h/RustCpu",
+        &mut cpu,
+        &prompt,
+        &slot_a,
+        &slot_b,
+        &ref_logits,
+        &ref_tokens,
+        1e-5,
+        3,
+        None,
+    );
+
+    #[cfg(target_os = "macos")]
+    {
+        let mut metal =
+            siphon_runtime::decoder_engine::GenericMetalDecoderModel::load(dir.path(), 128, 2)
+                .expect("load nemotron_h Metal");
+        verify_backend_suite(
+            "nemotron_h/Metal",
+            &mut metal,
+            &prompt,
+            &slot_a,
+            &slot_b,
+            &ref_logits,
+            &ref_tokens,
+            5e-2,
+            3,
+            None,
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    if cuda_available() {
+        let mut cuda =
+            siphon_runtime::decoder_engine::GenericCudaDecoderModel::load(dir.path(), 128, 2)
+                .expect("load nemotron_h CUDA");
+        verify_backend_suite(
+            "nemotron_h/CUDA",
+            &mut cuda,
+            &prompt,
+            &slot_a,
+            &slot_b,
+            &ref_logits,
+            &ref_tokens,
+            5e-2,
+            3,
+            None,
+        );
+    }
+
+    #[cfg(feature = "vulkan")]
+    if laminar_runtime::vulkan::VulkanRuntime::new().is_ok() {
+        let mut vk =
+            siphon_runtime::decoder_engine::GenericVulkanDecoderModel::load(dir.path(), 128, 2)
+                .expect("load nemotron_h Vulkan");
+        verify_backend_suite(
+            "nemotron_h/Vulkan",
+            &mut vk,
+            &prompt,
+            &slot_a,
+            &slot_b,
+            &ref_logits,
+            &ref_tokens,
+            5e-2,
+            3,
+            None,
+        );
+    }
+}
