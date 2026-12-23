@@ -503,12 +503,16 @@ fn run_cpu(args: &Args) -> anyhow::Result<()> {
 
 #[cfg(target_os = "linux")]
 fn run_rocm(args: &Args) -> anyhow::Result<()> {
-    let batch = args.batch.clamp(1, 16);
-    let capacity = args.capacity.unwrap_or(4096);
-    let mut model = siphon_runtime::decoder_engine::GenericRocmDecoderModel::load(
+    let spec = match crate::serve::engine::ModelRegistry::resolve_dir(&args.model_dir)? {
+        crate::serve::engine::ArchDispatch::GenericDecoder(s) => s,
+        other => anyhow::bail!(
+            "--backend rocm currently supports generic decoder architectures (got {other:?})"
+        ),
+    };
+    let load_opts = common::resolve_generic_load_opts(args, &spec, 16);
+    let mut model = siphon_runtime::decoder_engine::GenericRocmDecoderModel::load_with_options(
         &args.model_dir,
-        capacity,
-        batch,
+        load_opts,
     )?;
     common::run_generic_decoder_bench(args, &mut model)
 }

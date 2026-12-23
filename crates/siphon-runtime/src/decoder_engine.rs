@@ -20,6 +20,8 @@ mod dflash_cuda;
 mod dflash_metal;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod dflash_overlap_tests;
+#[cfg(target_os = "linux")]
+mod dflash_rocm;
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 mod dflash_slots;
 #[cfg(target_os = "macos")]

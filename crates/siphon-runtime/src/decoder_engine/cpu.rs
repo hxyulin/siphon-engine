@@ -2991,7 +2991,7 @@ pub(crate) mod tests {
         clippy::vec_init_then_push,
         reason = "constructs a complete 3-layer Nemotron-H M/E/* safetensors fixture"
     )]
-    fn build_synthetic_nemotron_h_checkpoint(dir: &Path) {
+    pub(crate) fn build_synthetic_nemotron_h_checkpoint(dir: &Path) {
         let h = 32usize;
         let vocab = 32usize;
         let n_q = 4usize;
@@ -3206,7 +3206,7 @@ pub(crate) mod tests {
         write_safetensors(dir, &tensors);
     }
 
-    fn verify_nemotron_h_backend<B: crate::decoder_engine::DecoderBackend>(
+    pub(crate) fn verify_nemotron_h_backend<B: crate::decoder_engine::DecoderBackend>(
         label: &str,
         model: &mut GenericDecoderEngine<B>,
         prompt: &[u32],
@@ -3324,9 +3324,27 @@ pub(crate) mod tests {
 
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         {
-            let mut cuda = crate::decoder_engine::GenericCudaDecoderModel::load(dir.path(), 128, 2)
-                .expect("load nemotron_h on CUDA");
-            verify_nemotron_h_backend("CUDA", &mut cuda, &prompt, &ref_logits, &ref_tokens);
+            #[cfg(target_os = "linux")]
+            let skip_cuda = laminar_runtime::rocm::rocm_is_available()
+                && !std::path::Path::new("/dev/nvidiactl").exists();
+            #[cfg(not(target_os = "linux"))]
+            let skip_cuda = false;
+            if !skip_cuda {
+                let mut cuda =
+                    crate::decoder_engine::GenericCudaDecoderModel::load(dir.path(), 128, 2)
+                        .expect("load nemotron_h on CUDA");
+                verify_nemotron_h_backend("CUDA", &mut cuda, &prompt, &ref_logits, &ref_tokens);
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            if laminar_runtime::rocm::rocm_is_available() {
+                let mut rocm =
+                    crate::decoder_engine::GenericRocmDecoderModel::load(dir.path(), 128, 2)
+                        .expect("load nemotron_h on ROCm");
+                verify_nemotron_h_backend("ROCm", &mut rocm, &prompt, &ref_logits, &ref_tokens);
+            }
         }
 
         #[cfg(feature = "vulkan")]

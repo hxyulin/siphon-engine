@@ -261,11 +261,11 @@ pub(super) fn start_generic_rocm(
 
     let arch_name = spec.arch_name.clone();
     start_generic_engine("siphon-generic-rocm", "ROCm", options, stop, move |opts| {
-        let capacity = opts.capacity.unwrap_or(16_384).max(2048);
-        let streams = opts.streams.clamp(1, 16);
-        let model = GenericRocmDecoderModel::load(&opts.model_dir, capacity, streams)
+        let plan = resolve_serve_decoder_opts(opts, &arch_name, 16_384, 32_768, 16);
+        let model = GenericRocmDecoderModel::load_with_options(&opts.model_dir, plan.load_opts)
             .with_context(|| format!("loading generic ROCm model `{arch_name}`"))?;
-        Ok((model, String::new()))
+        let extra = format!(" | kv={:?} | dflash2={}", model.kv_mode(), plan.dflash_desc);
+        Ok((model, extra))
     })
 }
 
