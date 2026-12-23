@@ -401,16 +401,17 @@ fn t16_expert_strides(
     d: usize,
     inter: usize,
 ) -> Option<[usize; 6]> {
+    let shift = gs & 0x1fff_ffff;
     if w1_k != w3_k || !d.is_multiple_of(256) || !inter.is_multiple_of(256) {
         return None;
     }
     Some([
         inter * (d / 256) * t16_chunk_bytes(w1_k),
-        inter * (d >> gs) * 2,
+        inter * (d >> shift) * 2,
         inter * (d / 256) * t16_chunk_bytes(w3_k),
-        inter * (d >> gs) * 2,
+        inter * (d >> shift) * 2,
         d * (inter / 256) * t16_chunk_bytes(w2_k),
-        d * (inter >> gs) * 2,
+        d * (inter >> shift) * 2,
     ])
 }
 
@@ -492,8 +493,9 @@ impl HostT16LayerStore {
         ) else {
             return Ok(None);
         };
+        let eff_gs = spec.effective_group_shift(spec.w1);
         let Some([w1c, w1s, w3c, w3s, w2c, w2s]) =
-            t16_expert_strides(w1_k, w3_k, w2_k, spec.group_shift, d, inter)
+            t16_expert_strides(w1_k, w3_k, w2_k, eff_gs, d, inter)
         else {
             return Ok(None);
         };
@@ -502,7 +504,7 @@ impl HostT16LayerStore {
             w1_k,
             w3_k,
             w2_k,
-            group_shift: spec.group_shift,
+            group_shift: eff_gs,
             w1_exp_code_bytes: w1c,
             w1_exp_scale_bytes: w1s,
             w3_exp_code_bytes: w3c,
