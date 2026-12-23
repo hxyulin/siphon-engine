@@ -86,7 +86,13 @@ Run all applicable gates before committing or reporting completion:
      - `SIPHON_CLUSTER16=0 CARGO_TARGET_DIR=target-c0 pixi run cargo clippy --workspace --all-targets -- -D warnings`
 3. **Tests**:
    - Local macOS: `cargo test --release --workspace` + `cargo test --release -p siphon-runtime --features vulkan --lib`
-   - Linux/CUDA (when touching CUDA/Vulkan runtime or bumping Laminar): `flock /tmp/gpu.lock pixi run cargo test --release -p siphon-runtime --features vulkan --lib -- --test-threads=1`
+   - Linux/CUDA (when touching CUDA/Vulkan runtime or bumping Laminar): `flock /tmp/gpu.lock pixi run cargo test --release -p siphon-runtime --features vulkan --lib -- --test-threads=1`, then the kernel and op integration suites, which `--lib` skips (about 2 min, no checkpoint; `linear_fp8` takes 5.5 min more, so run it when touching FP8 products):
+     ```sh
+     flock /tmp/gpu.lock pixi run cargo test --release -p siphon-runtime --features vulkan \
+       $(ls crates/siphon-runtime/tests/*.rs | grep -v linear_fp8 | sed 's|.*/\(.*\)\.rs|--test \1|') \
+       -- --test-threads=1
+     ```
+   - Checkpoint suites (when touching prefill, the prefix cache or speculation): `prefix`, `images`, `prefill`, `verify`, `batch` and `spec` with `-- --ignored`, as under [Running Tests](#running-tests).
 4. **Commit conventions & dirty-worktree hygiene**:
    - `prek` enforces Conventional Commits (`feat`, `fix`, `perf`, `chore`, `docs`, `refactor`, `test`) and `cargo fmt --all -- --check`.
    - Never run blind `git checkout -- <file>` on files that may contain pre-existing edits; check `git diff` first.

@@ -2,17 +2,13 @@
 
 Siphon serves one sequence at a time. This note describes how it runs up to 32 sequences together with plain decode, reusing the verify pass's multi-row kernels, and how the server schedules them. [engine.md](engine.md) describes the verify pass this builds on.
 
-## Goal and exactness
+## Goal and numerical parity
 
-A batched step runs one row for each of up to 32 sequences. Every sequence must get exactly the tokens it would get if it were served alone.
+A batched step runs one row for each of up to 32 sequences. Siphon guarantees tight numerical parity, memory/state integrity, and same-path reproducibility rather than cross-chunk or cross-fusion 0-ULP bitwise identity:
 
-The verify pass already gives each row the same logits, bit for bit, as a verify of that row alone at its position, whatever the other rows hold. A batched step reuses those kernels and gives each row its own caches and position, so a batched row equals a one-row verify of its sequence. A sequence decoded in a batch therefore emits `greedy_by_verify`'s tokens: the tokens of greedy decoding through one-row verifies. Speculation without `--fallback` emits the same tokens. So a request gets the same output whether it runs alone with speculation, in a batch, or switches between the two mid-generation.
-
-Sampling keeps this. A sampled token depends only on the row's logits, the request's seed and the token's position, and speculation keeps a draft only when it equals the token the target draws at that position ([engine.md](engine.md#sampling)). A request with a seed therefore gets the same tokens alone, in a batch, or switching between the two. Each batched row samples with its own request's settings (`Model::step_batch_sampled`).
-
-Plain decode (`Model::step`) sums in other orders, so its output differs from both after a near-tie. Batching does not use it. With `--fallback` the speculator takes plain steps, and its output was already allowed to differ between runs.
-
-The first token after a prompt comes from the prefill's logits in every case. Prefill must use the same chunk boundaries as when served alone (chunks of `DEFAULT_PREFILL_CHUNK` from position 0), since its kernels are not row-invariant.
+- Within the Inkling verify/batch kernel path, each row's per-row reduction order is independent of peer rows in the batch, so batched steps match one-row verifies closely (and bit-identically when sharing the same prefill state).
+- Sampling depends only on the row's logits, the request's seed, and the token's position, and speculative verification accepts only tokens matching the target's draw at that position ([engine.md](engine.md#sampling)).
+- Different execution paths (plain single-row decode, chunked prefill cut at different prefix-cache boundaries, or declarative fused kernels) sum floating-point reductions in different orders and may differ by ~1 ULP / tiny KL; Siphon verifies them via bounded ULP/KL tolerances, post-output canaries, and negative controls.
 
 ## State per sequence
 
@@ -276,7 +272,7 @@ Measured on an RTX PRO 6000 Blackwell Workstation Edition (188 SMs, 96 GB, 1.79 
 | Global KV cache | FP8 E4M3 | FP8 E4M3 | MXFP8 |
 | Sliding KV | BF16 ring | FP8 E4M3 | MXFP8 |
 | Speculation | bundled draft, for a request alone | DSpark, 7 drafts | DSpark, block of 8 |
-| Batched rows | equal one-row verifies bit for bit | no such property | no such property |
+| Batched rows | row-independent verify kernels | no such property | no such property |
 
 vLLM ran with `--kv-cache-dtype fp8 --max-num-seqs 32 --max-model-len 40960`. SGLang's FA4 attention on SM120 rejects an E4M3 cache (query BF16, key E4M3), so it ran with `--kv-cache-dtype mxfp8`, and with `--disable-prefill-cuda-graph`, since capturing its 58 prefill graph shapes took 9 minutes for the first. Siphon ran `siphon serve --streams 32 --context 40960`.
 

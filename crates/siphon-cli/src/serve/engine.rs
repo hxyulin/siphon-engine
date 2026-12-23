@@ -18,7 +18,7 @@
 //! if it had prefilled the prompt itself.
 //!
 //! Every request prefills through the speculator's prefix cache, which keeps one entry per
-//! slot: a prompt's state at its last multiple of the prefill chunk. A request whose prompt
+//! slot: a prompt's state one token before its end. A request whose prompt
 //! starts with an entry's tokens takes that entry's slot and prefills only the rest. A
 //! batched request otherwise takes a slot without an entry, else the least recently used
 //! one (`Speculator::claim_slot`). A request that runs alone speculates in slot 0, and an

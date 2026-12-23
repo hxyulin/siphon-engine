@@ -1,10 +1,10 @@
-//! The prefix cache: the state of recent prompts at their last chunk boundary, one entry
-//! per sequence slot, so that a prompt that starts with an entry's tokens prefills only
-//! the rest.
+//! The prefix cache: the state of recent prompts one token before their end
+//! ([`prefix_boundary`]), one entry per sequence slot, so that a prompt that starts with an
+//! entry's tokens prefills only the rest.
 //!
 //! The state of a sequence at position `p` lies in its slot's global KV caches, whose
 //! positions below `p` later tokens leave alone, and in the slot's sliding rings and conv
-//! states, which later tokens overwrite. An entry copies the second kind at a chunk
+//! states, which later tokens overwrite. An entry copies the second kind at its
 //! boundary (a [`LocalState`]) and leaves the first in the slot. It also copies the draft's
 //! rings when the prompt was prefilled with the draft (`draft_sequence`). The draft keeps
 //! one sequence: a bundled draft's global layer holds only the positions of the sequence it
@@ -574,14 +574,14 @@ impl Speculator {
     ///
     /// The longest live entry that holds the draft's state and that `prompt` starts with
     /// moves to slot 0 ([`Self::move_to_slot0`]), and its copies return slot 0 and the
-    /// draft to the entry's boundary; then only the rest is prefilled, in the same chunks
-    /// as a whole prompt from position 0, so the results equal [`Self::prefill`]'s bit for
-    /// bit. A longer host entry with the draft's state ([`Self::enable_host_cache`]) is
-    /// copied into slot 0 and the draft instead, after slot 0's entry moves aside, and slot
-    /// 0's entry takes it at once. Without either, the entry of slot 0 moves to a free slot
-    /// and slot 0 prefills from position 0. Either way slot 0's entry then takes `prompt`'s
-    /// state at its own last multiple of `chunk` below its end. Without a cache this
-    /// prefills the whole prompt.
+    /// draft to the entry's boundary; then only the rest is prefilled. Because chunk splits
+    /// fall at each entry's boundary, results match [`Self::prefill`] within tight bounded
+    /// numerical parity rather than 0-ULP bitwise identity. A longer host entry with the
+    /// draft's state ([`Self::enable_host_cache`]) is copied into slot 0 and the draft
+    /// instead, after slot 0's entry moves aside, and slot 0's entry takes it at once.
+    /// Without either, the entry of slot 0 moves to a free slot and slot 0 prefills from
+    /// position 0. Either way slot 0's entry then takes `prompt`'s state at its own boundary
+    /// ([`prefix_boundary`]). Without a cache this prefills the whole prompt.
     pub fn prefill_cached(
         &mut self,
         model: &mut Model,
@@ -715,9 +715,8 @@ impl Speculator {
     /// entry, reset. A longer host entry is copied into that reset slot, without the
     /// draft's state but for a draft of rings alone, and kept in a device entry outside
     /// `busy` slots too. Returns the slot and the prompt tokens whose state it holds, from
-    /// which the request prefills the rest in chunks of `chunk` ([`Model::prefill_slot`]),
-    /// as a prefill from position 0 would. Without a cache, takes the first slot outside
-    /// `busy`, slot 0 last.
+    /// which the request prefills the rest in chunks of `chunk` ([`Model::prefill_slot`]).
+    /// Without a cache, takes the first slot outside `busy`, slot 0 last.
     pub fn claim_slot(
         &mut self,
         model: &mut Model,
@@ -820,10 +819,10 @@ impl Speculator {
         Ok((slot, len))
     }
 
-    /// After a batched request in slot `slot` has prefilled `prompt` up to its last
-    /// multiple of `chunk` below its end, and no further, keeps that state in the slot's
-    /// entry, or in a free or least recently used one outside `busy` slots. The entry holds
-    /// no draft state. Does nothing without a cache or below the first boundary.
+    /// After a batched request in slot `slot` has prefilled `prompt` up to its boundary
+    /// ([`prefix_boundary`]), and no further, keeps that state in the slot's entry, or in a
+    /// free or least recently used one outside `busy` slots. The entry holds no draft state.
+    /// Does nothing without a cache or below the first boundary.
     pub fn save_prefix(
         &mut self,
         model: &mut Model,

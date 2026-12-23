@@ -7,7 +7,7 @@ Instead of writing a bespoke C++/CUDA engine for every new model release, Siphon
 - **NVIDIA CUDA** — Blackwell (`sm_120a` RTX 5090 / RTX PRO 6000, `sm_121a` DGX Spark GB10), Ada (`sm_89` RTX 4090), Ampere (`sm_86` RTX 3090 / `sm_80` A100) via in-process `libnvrtc` JIT with 0-byte register spills and statically audited PDL.
 - **Apple Silicon Metal** — **Metal 4 Neural Accelerators** (`mpp::tensor_ops::matmul2d`) on M5+ with automatic `MSL 3.1` fallback on M1–M4.
 - **Vulkan 1.3 / 1.4** (`--features vulkan`, 0 `ash` deps in default builds) — `DEVICE_LOCAL` VRAM, persistent `VulkanGraph` command buffers, vectorized NVFP4 GEMVs, subgroup reductions, and bucketed Split-K attention.
-- **CPU** — Pure-Rust verified reference & execution runtime (`RustCpuRuntime`), plus bit-exact 4-way parity (`CPU == Metal == CUDA == Vulkan`).
+- **CPU** — Pure-Rust verified reference & execution runtime (`RustCpuRuntime`), with multi-backend numerical parity (`CPU == Metal == CUDA == Vulkan == ROCm`, bounded ULP/KL + same-path reproducibility).
 
 > **Engineering Writeups:** [One Engine, Any Architecture — Siphon + Laminar Deep Dive](https://hxyulin.github.io/siphon-engine/) · [Qwen4-35B-A3B: 12,040 tok/s & 2M Context on One RTX 5090](https://hxyulin.github.io/siphon-engine/qwen4.html) (source in [`site/`](site/)).
 
@@ -21,7 +21,7 @@ Instead of writing a bespoke C++/CUDA engine for every new model release, Siphon
 - **Declarative, arbitrary-model loading (`GenericDecoderEngine` + `DecoderArchSpec`)**: Runs Llama 3, Qwen 2.5/3, Gemma 2/3, Mistral, Muse Glimmer 1.5 (30B SWA+Global hybrid + Vision + DFlash-2), and NVIDIA Nemotron-H / Cascade-3 (52-layer Mamba-2 + ReLU² MoE + NoPE GQA) through **one shared engine** across CUDA, Metal, Vulkan, and CPU — plus specialized Laminar-backed engines for frontier architectures (**Qwen4-35B-A3B**, **Mistral 5 / NemoChonk-Nano-95B-A7B**, **Inkling 2 Mini**).
 - **Zero handwritten `.cu`/`.metal`/`.comp` files**: 100% of device kernels are lowered from Laminar's declarative `.lam` specs and 4-pass verified `BlockIr`, JIT-compiled & content-hashed into `~/.cache/siphon/laminar/` on first load (with relocatable `siphon kernels pack` bundles and optional `--features aot-embed`).
 - **Extreme quantization & memory efficiency**: Native `BF16`, `FP8`, `MXFP8`, `NVFP4` (`W4A16` decode + Blackwell `W4A4` prefill), `MXFP4`, `INT8`, `HINT4XL` (4.625-bpw near-FP8 quality on INT8 Tensor Cores), and `AbsVQ`, plus `NVFP4`/`FP8` KV caches, host-RAM KV spill (`1M–8.4M` context), and exact SWA/Mamba-2 prefix-cache snapshots.
-- **Lossless speculative decoding**: Adaptive MTP, 3-tier prompt lookup (`w = 32`, up to **2,828 tok/s**), and external **DFlash-2** block-16 drafters — verified bit-exact in greedy and coupled sampling.
+- **Lossless speculative decoding**: Adaptive MTP, 3-tier prompt lookup (`w = 32`, up to **2,828 tok/s**), and external **DFlash-2** block-16 drafters — verified lossless in greedy and coupled sampling.
 - **Production HTTP server (`siphon serve`)**: OpenAI-compatible (`/v1/chat/completions`, `/v1/responses`) and Anthropic-compatible (`/v1/messages`) APIs, continuous batching (up to 128 streams), prefix caching, tool calling, multimodal vision (`--vision`), and multi-device scaling (same-node multi-GPU & cross-LAN pipeline parallelism).
 
 ## Verified Cross-Model & Multi-Backend Benchmarks

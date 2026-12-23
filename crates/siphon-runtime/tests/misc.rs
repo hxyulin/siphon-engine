@@ -5,7 +5,7 @@
 
 mod common;
 
-use common::{Fixture, assert_bf16_close, pseudo_random, pseudo_random_bf16};
+use common::{Fixture, assert_bf16_close, assert_f32_close, pseudo_random, pseudo_random_bf16};
 use cudarc::driver::{CudaSlice, CudaStream};
 use half::bf16;
 use siphon_runtime::{
@@ -477,8 +477,9 @@ fn message_gate_step_fp8_matches_reference() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The decode step's first kernel equals the embedding and the three norms it replaces, bit
-/// for bit, for tokens inside the vocabulary and one outside it.
+/// The decode step's first kernel matches the embedding and the three norms it replaces
+/// within 1 BF16 ULP / 1e-5 F32 (the declarative Laminar norms sum in block order rather
+/// than a single-warp order), for tokens inside the vocabulary and one outside it.
 #[test]
 fn decode_prologue_matches_separate_kernels() -> anyhow::Result<()> {
     let gpu = Gpu::new(0)?;
@@ -490,8 +491,6 @@ fn decode_prologue_matches_separate_kernels() -> anyhow::Result<()> {
     let table = stream.clone_htod(&pseudo_random_bf16(vocab * HIDDEN, 1, 0.05, 0.0))?;
     let embed_norm = stream.clone_htod(&pseudo_random_bf16(HIDDEN, 2, 0.5, 1.0))?;
     let input_norm = stream.clone_htod(&pseudo_random_bf16(HIDDEN, 3, 0.5, 1.0))?;
-    let bits16 = |v: Vec<bf16>| v.into_iter().map(bf16::to_bits).collect::<Vec<_>>();
-    let bits32 = |v: Vec<f32>| v.into_iter().map(f32::to_bits).collect::<Vec<_>>();
     for token in [0, 17, 49, 50] {
         let ids = stream.clone_htod(&[token])?;
         let mut embedded = stream.alloc_zeros::<bf16>(HIDDEN)?;
@@ -516,20 +515,24 @@ fn decode_prologue_matches_separate_kernels() -> anyhow::Result<()> {
             &mut input,
             EPS,
         )?;
-        assert_eq!(
-            bits16(stream.clone_dtoh(&hidden)?),
-            bits16(stream.clone_dtoh(&hidden_want)?),
-            "token {token}: hidden"
+        assert_bf16_close(
+            &format!("token {token}: hidden"),
+            &stream.clone_dtoh(&hidden)?,
+            &stream.clone_dtoh(&hidden_want)?,
+            1,
         );
-        assert_eq!(
-            bits32(stream.clone_dtoh(&normed)?),
-            bits32(stream.clone_dtoh(&normed_want)?),
-            "token {token}: normed"
+        assert_f32_close(
+            &format!("token {token}: normed"),
+            &stream.clone_dtoh(&normed)?,
+            &stream.clone_dtoh(&normed_want)?,
+            1e-5,
+            1e-5,
         );
-        assert_eq!(
-            bits16(stream.clone_dtoh(&input)?),
-            bits16(stream.clone_dtoh(&input_want)?),
-            "token {token}: input"
+        assert_bf16_close(
+            &format!("token {token}: input"),
+            &stream.clone_dtoh(&input)?,
+            &stream.clone_dtoh(&input_want)?,
+            1,
         );
     }
     Ok(())

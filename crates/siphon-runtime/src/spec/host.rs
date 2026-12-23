@@ -9,16 +9,16 @@
 //!
 //! The memory is one pool of fixed-size chunks, page-locked once at startup. A chunk holds
 //! [`HOST_CHUNK_POSITIONS`] positions of every global cache of the target, then the same
-//! positions of the draft's global caches. The prefix cache saves at multiples of the
-//! prefill chunk, so an entry's global caches fill whole chunks. An entry's rings and conv
-//! states, then the draft's rings, take a run of chunks of their own.
+//! positions of the draft's global caches. An entry's last chunk is usually partly filled
+//! and not shared. An entry's rings and conv states, then the draft's rings, take a run of
+//! chunks of their own.
 //!
-//! Chunk `j` of a prompt's global caches depends only on the prompt's tokens below
-//! `(j + 1) * HOST_CHUNK_POSITIONS`: prefill runs the same chunks from position 0 whatever
-//! follows, and the cache's restores keep it bit-identical. So two entries whose tokens
-//! agree that far share chunk `j`, counted by references. A conversation that grows shares
-//! every chunk of its last entry and copies only the new ones; the old entry, a prefix of
-//! the new, is dropped. Agents that start with the same system prompt share its chunks.
+//! A full chunk `j` of a prompt's global caches depends only on the prompt's tokens below
+//! `(j + 1) * HOST_CHUNK_POSITIONS` and on where prefill ended its chunks there. Two
+//! entries whose tokens agree that far share chunk `j`, counted by references. A
+//! conversation that grows shares every full chunk of its last entry and copies only the
+//! rest; the old entry, a prefix of the new, is dropped. Agents that start with the same
+//! system prompt share its chunks.
 //!
 //! Copies to the host run on a stream of their own, beside serving. Every save first waits
 //! for the model's stream, so it copies what the model has written, and records an event
@@ -44,8 +44,7 @@ use crate::{
     model::{DEFAULT_PREFILL_CHUNK, DeviceSpan, GlobalKv, LocalState, Model},
 };
 
-/// Positions of the global caches per chunk: the prefill chunk, at whose multiples the
-/// prefix cache saves.
+/// Positions of the global caches per chunk: the prefill chunk.
 pub const HOST_CHUNK_POSITIONS: usize = DEFAULT_PREFILL_CHUNK;
 
 pub use disk::{DISK_FORMAT, Loaded as DiskLoaded, Saved as DiskSaved};
