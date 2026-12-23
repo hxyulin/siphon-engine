@@ -68,6 +68,7 @@ pub(super) struct SuperSegGraphKey {
     pub(super) kv_src_local: usize,
     pub(super) record_rollback: bool,
     pub(super) capture_dspark: bool,
+    pub(super) tree_branch: Option<usize>,
     pub(super) h_ptr: u64,
     pub(super) pre_mix_ptr: u64,
 }
@@ -92,6 +93,7 @@ pub(super) struct HybridFollowerPreMoeGraphKey {
     pub(super) kv_src_local: usize,
     pub(super) record_rollback: bool,
     pub(super) dspark_target_idx: Option<usize>,
+    pub(super) tree_branch: Option<usize>,
     pub(super) h_ptr: u64,
     pub(super) pre_mix_ptr: u64,
 }

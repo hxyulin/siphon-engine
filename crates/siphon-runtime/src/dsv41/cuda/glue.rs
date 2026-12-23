@@ -695,7 +695,8 @@ extern "C" __global__ void dsv41_build_swa_wrapped_plus_topk_idxs_i32_devlen(
     unsigned int win,
     unsigned int n_comp_slots,
     const unsigned int* __restrict__ comp_len_ptr,
-    unsigned int comp_len_scalar
+    unsigned int comp_len_scalar,
+    int tree_branch
 ) {
     unsigned int max_k = win + n_comp_slots;
     unsigned int j = blockIdx.x * blockDim.x + threadIdx.x;
@@ -703,7 +704,7 @@ extern "C" __global__ void dsv41_build_swa_wrapped_plus_topk_idxs_i32_devlen(
     if (j >= max_k || t >= seq_len) return;
     int val = -1;
     if (j < win) {
-        if (t >= win) {
+        if (tree_branch < 0 && t >= win) {
             // All `win` SWA tokens for `t` lie inside the current batch `[t + 1 - win ..= t]`,
             // stored in `kv_cat` at indices `[win + (t + 1 - win) ..= win + t] = [t + 1 ..= win + t]`.
             val = (int)(t + 1u + j);
@@ -714,7 +715,16 @@ extern "C" __global__ void dsv41_build_swa_wrapped_plus_topk_idxs_i32_devlen(
             if (valid_t > win) valid_t = win;
             unsigned int slot0 = pos0 % win;
             unsigned int u = (j + win - slot0) % win;
-            if (u <= t) {
+            if (tree_branch >= 0 && t + 1u == seq_len) {
+                unsigned int b = (unsigned int)tree_branch;
+                if (u <= b) {
+                    val = (int)(win + u);
+                } else if (u == b + 1u) {
+                    val = (int)(win + t);
+                } else if (j < valid_t) {
+                    val = (int)j;
+                }
+            } else if (u <= t) {
                 val = (int)(win + u);
             } else if (j < valid_t) {
                 val = (int)j;
@@ -775,6 +785,37 @@ extern "C" __global__ void dsv41_gather_rows_i32_nvfp4_devlen(
         dst_q[d_off * half_d + j] = src_q[s_off * half_d + j];
         if (j < n_blk) {
             dst_s[d_off * n_blk + j] = src_s[s_off * n_blk + j];
+        }
+    }
+}
+
+extern "C" __global__ void dsv41_gather_rows_i32_tq(
+    const unsigned char* __restrict__ src_codes,
+    const unsigned char* __restrict__ src_qjl,
+    const unsigned int* __restrict__ src_norms,
+    const int* __restrict__ indices,
+    unsigned char* __restrict__ dst_codes,
+    unsigned char* __restrict__ dst_qjl,
+    unsigned int* __restrict__ dst_norms,
+    unsigned int n_idx,
+    unsigned int code_bytes,
+    unsigned int qjl_bytes,
+    unsigned int dst_row_offset,
+    unsigned int max_src_rows
+) {
+    unsigned int j = threadIdx.x;
+    unsigned int t = blockIdx.x;
+    if (t >= n_idx || j >= code_bytes) return;
+    int src_row = indices[t];
+    if (src_row >= 0 && (unsigned int)src_row < max_src_rows) {
+        unsigned long long s_off = (unsigned long long)(unsigned int)src_row;
+        unsigned long long d_off = (unsigned long long)(dst_row_offset + t);
+        dst_codes[d_off * code_bytes + j] = src_codes[s_off * code_bytes + j];
+        if (qjl_bytes > 0u && j < qjl_bytes) {
+            dst_qjl[d_off * qjl_bytes + j] = src_qjl[s_off * qjl_bytes + j];
+        }
+        if (j < 2u) {
+            dst_norms[d_off * 2u + j] = src_norms[s_off * 2u + j];
         }
     }
 }
@@ -1135,6 +1176,7 @@ pub(super) struct Dsv41CudaGlueKernels {
     pub(super) dequant_fp8_b32_ue8m0_to_bf16: CudaFunction,
     pub(super) gather_rows_i32_bf16_devlen: CudaFunction,
     pub(super) gather_rows_i32_nvfp4_devlen: CudaFunction,
+    pub(super) gather_rows_i32_tq: CudaFunction,
     pub(super) fill_pos_ids_u32: CudaFunction,
     pub(super) set_u32: CudaFunction,
     pub(super) _module: Arc<CudaModule>,
@@ -1194,6 +1236,7 @@ impl Dsv41CudaGlueKernels {
             dequant_fp8_b32_ue8m0_to_bf16: req("dsv41_dequant_fp8_b32_ue8m0_to_bf16")?,
             gather_rows_i32_bf16_devlen: req("dsv41_gather_rows_i32_bf16_devlen")?,
             gather_rows_i32_nvfp4_devlen: req("dsv41_gather_rows_i32_nvfp4_devlen")?,
+            gather_rows_i32_tq: req("dsv41_gather_rows_i32_tq")?,
             fill_pos_ids_u32: req("dsv41_fill_pos_ids_u32")?,
             set_u32: req("dsv41_set_u32")?,
             _module: module,

@@ -47,6 +47,7 @@ impl GpuLayerKvState {
             compress_kv_gpu: stream.alloc_zeros::<u16>((comp_cap * hd).max(1))?,
             compress_kv_q_gpu: stream.alloc_zeros::<u8>(1)?,
             compress_kv_s_gpu: stream.alloc_zeros::<u8>(1)?,
+            compress_kv_tq: None,
             compress_kv_cap: comp_cap,
             compress_len: 0,
             index_k_gpu: stream.alloc_zeros::<u16>((comp_cap * idx_hd).max(1))?,

@@ -73,6 +73,8 @@ pub mod weight_loader;
 
 #[cfg(target_os = "macos")]
 pub mod metal;
+#[cfg(target_os = "macos")]
+pub mod turboquant_metal;
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub mod draft;

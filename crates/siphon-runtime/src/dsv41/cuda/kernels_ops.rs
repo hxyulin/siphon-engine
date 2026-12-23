@@ -942,11 +942,16 @@ impl Dsv41CudaKernels {
         n_comp_slots: usize,
         comp_len_ptr: u64,
         comp_len_scalar: usize,
+        tree_branch: Option<usize>,
     ) -> Result<()> {
         let max_k = win + n_comp_slots;
         if seq_len == 0 || max_k == 0 {
             return Ok(());
         }
+        let branch_i32 = match tree_branch {
+            Some(b) => i32::try_from(b).context("tree_branch exceeds i32")?,
+            None => -1i32,
+        };
         let mut a = KernelArgs::default();
         a.arg(topk_i32_ptr)
             .arg(pos_ids_ptr)
@@ -955,7 +960,8 @@ impl Dsv41CudaKernels {
             .arg(win as u32)
             .arg(n_comp_slots as u32)
             .arg(comp_len_ptr)
-            .arg(comp_len_scalar as u32);
+            .arg(comp_len_scalar as u32)
+            .arg(branch_i32);
         // SAFETY: matches `dsv41_build_swa_wrapped_plus_topk_idxs_i32_devlen`.
         unsafe {
             a.launch(
@@ -1077,6 +1083,49 @@ impl Dsv41CudaKernels {
                     (n_idx as u32, (half_d as u32).div_ceil(256), 1),
                     (256, 1, 1),
                 ),
+            )
+        }
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "glue kernel ABI")]
+    pub(super) fn launch_gather_rows_i32_tq(
+        &self,
+        stream: &CudaStream,
+        src_codes_ptr: u64,
+        src_qjl_ptr: u64,
+        src_norms_ptr: u64,
+        indices_i32_ptr: u64,
+        dst_codes_ptr: u64,
+        dst_qjl_ptr: u64,
+        dst_norms_ptr: u64,
+        n_idx: usize,
+        code_bytes: usize,
+        qjl_bytes: usize,
+        dst_row_offset: usize,
+        max_src_rows: usize,
+    ) -> Result<()> {
+        if n_idx == 0 || code_bytes == 0 {
+            return Ok(());
+        }
+        let mut a = KernelArgs::default();
+        a.arg(src_codes_ptr)
+            .arg(src_qjl_ptr)
+            .arg(src_norms_ptr)
+            .arg(indices_i32_ptr)
+            .arg(dst_codes_ptr)
+            .arg(dst_qjl_ptr)
+            .arg(dst_norms_ptr)
+            .arg(n_idx as u32)
+            .arg(code_bytes as u32)
+            .arg(qjl_bytes as u32)
+            .arg(dst_row_offset as u32)
+            .arg(max_src_rows as u32);
+        // SAFETY: matches `dsv41_gather_rows_i32_tq` (`code_bytes <= 192 <= 256`).
+        unsafe {
+            a.launch(
+                stream,
+                &self.glue.gather_rows_i32_tq,
+                lcfg((n_idx as u32, 1, 1), (code_bytes.min(256) as u32, 1, 1)),
             )
         }
     }

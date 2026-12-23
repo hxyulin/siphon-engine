@@ -37,10 +37,12 @@ mod loader;
 mod spec_session;
 mod state;
 mod stream_eval;
+mod turboquant;
 mod weights;
 
 use crate::dsv41::Dsv41Config;
 use crate::nvfp4_host::bf16_bits_to_f32;
+use crate::turboquant::TurboQuantFormat;
 use anyhow::{Context as _, Result};
 use cudarc::driver::{CudaStream, LaunchConfig, sys};
 use half::bf16;
@@ -90,6 +92,13 @@ pub struct Dsv41CudaOptions {
     /// Defaults to `true` for real 512-dim models (`head_dim >= 512`) and `false` for smaller
     /// synthetic test configs unless explicitly enabled.
     pub kv_nvfp4: bool,
+    /// Optional **`TurboQuant`** KV cache compression (`Tq3` `200 B/tok`, `Tq2Qjl` `200 B/tok`,
+    /// `Tq3Qjl` `264 B/tok` vs `288 B/tok` NVFP4 and `1024 B/tok` BF16) for `head_dim == 512`
+    /// long-context `compress_kv` caches.
+    ///
+    /// When `None`, reads `SIPHON_KV_TURBOQUANT` (`tq3` / `tq2qjl` / `tq3qjl`) automatically on
+    /// `head_dim == 512` engines. When active, supersedes `kv_nvfp4`.
+    pub kv_turboquant: Option<TurboQuantFormat>,
     /// Quantize `lm_head` (`head.weight`) to per-row symmetric INT8 at load time and execute
     /// via `laminar_gemv_int8_rowwise_f32` (`2x` smaller `lm_head` bandwidth).
     pub int8_lm_head: bool,
@@ -131,6 +140,7 @@ impl Dsv41CudaOptions {
     pub const fn for_config(cfg: &Dsv41Config) -> Self {
         Self {
             kv_nvfp4: cfg.head_dim >= 512,
+            kv_turboquant: None,
             int8_lm_head: false,
             host_embed: true,
             hybrid_moe_vram_bytes: None,

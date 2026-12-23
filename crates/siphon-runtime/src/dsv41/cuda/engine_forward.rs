@@ -348,8 +348,16 @@ impl Dsv41CudaEngine {
         let mut li = 0usize;
         while li < n_local {
             // Fast path: fuse contiguous steady-state follower layers (`start_pos >= win`, no
-            // Engram / KV-source / Index-source / host taps / tree branch) into ONE multi-layer CUDA Graph!
-            if use_super_seg_graph && start_pos >= win && seq_len <= win && tree_branch.is_none() {
+            // Engram / KV-source / Index-source / host taps) into ONE multi-layer CUDA Graph —
+            // including `DSparkTree` (`tree_branch = Some(b)`) whenever the active KV-source did
+            // not emit a distinct compressed row for `alt`!
+            let alt_comp_conflict = |kv_src_opt: Option<usize>| -> bool {
+                alt_tree_rec.as_ref().is_some_and(|rec| {
+                    kv_src_opt
+                        .is_some_and(|ks| rec.layers[ks].as_ref().is_some_and(|l| l.alt_emits_comp))
+                })
+            };
+            if use_super_seg_graph && start_pos >= win && seq_len <= win {
                 let can_fuse = |j: usize, kv_src_opt: Option<usize>| -> bool {
                     let lw_j = &self.layers[j];
                     let lid_j = lw_j.layer_id;
@@ -363,7 +371,9 @@ impl Dsv41CudaEngine {
                     }
                     let ratio_j = cfg.compress_ratio(lid_j);
                     if ratio_j > 0 {
-                        kv_src_opt.is_some_and(|ks| state.layers[ks].compress_len > 0)
+                        self.options.kv_turboquant.is_none()
+                            && kv_src_opt.is_some_and(|ks| state.layers[ks].compress_len > 0)
+                            && !alt_comp_conflict(kv_src_opt)
                     } else {
                         true
                     }
@@ -424,9 +434,14 @@ impl Dsv41CudaEngine {
                     }
                     if capture.record_rollback_snapshot {
                         for slots in &mut win_undo_slots[li..li_end] {
-                            for t in 0..seq_len {
+                            for t in 0..primary_len {
                                 slots.push((start_pos + t) % win);
                             }
+                        }
+                    }
+                    if let Some(ref mut rec) = alt_tree_rec {
+                        for slot in &mut rec.layers[li..li_end] {
+                            *slot = Some(super::state::GpuAltBranchLayerState::follower());
                         }
                     }
                     if capture.capture_dspark_hidden
@@ -448,6 +463,7 @@ impl Dsv41CudaEngine {
                         kv_src_local,
                         record_rollback: capture.record_rollback_snapshot,
                         capture_dspark: capture.capture_dspark_hidden,
+                        tree_branch,
                         h_ptr: state.scratch.h_gpu.device_ptr(stream).0,
                         pre_mix_ptr: state.scratch.pre_mix_gpu.device_ptr(stream).0,
                     };
@@ -494,10 +510,14 @@ impl Dsv41CudaEngine {
                                     ratio_j,
                                     kv_src_local,
                                     seq_len,
+                                    tree_branch,
                                     &state.layers,
                                     &state.win_undo_gpu,
                                     &state.win_undo_q_gpu,
                                     &state.win_undo_s_gpu,
+                                    &state.alt_tree_wkv_gpu,
+                                    &state.alt_tree_wkv_q_gpu,
+                                    &state.alt_tree_wkv_s_gpu,
                                     &state.scratch,
                                     capture.record_rollback_snapshot,
                                 )?;
@@ -555,14 +575,16 @@ impl Dsv41CudaEngine {
                 && lw.ffn.hybrid_cache.is_some()
                 && start_pos >= win
                 && seq_len <= win
-                && tree_branch.is_none()
                 && lw.engram.is_none()
                 && !is_kv_src
                 && !is_idx_src
                 && !capture.dflash_tap_layers.contains(&layer_id)
                 && !capture.capture_dfly2_target_layers.contains(&layer_id)
                 && (ratio == 0
-                    || active_kv_source_local.is_some_and(|ks| state.layers[ks].compress_len > 0));
+                    || (self.options.kv_turboquant.is_none()
+                        && active_kv_source_local
+                            .is_some_and(|ks| state.layers[ks].compress_len > 0)
+                        && !alt_comp_conflict(active_kv_source_local)));
             if can_fuse_hybrid_follower {
                 let has_comp = ratio > 0;
                 let kv_src_local = if has_comp {
@@ -608,9 +630,12 @@ impl Dsv41CudaEngine {
                     }
                 }
                 if capture.record_rollback_snapshot {
-                    for t in 0..seq_len {
+                    for t in 0..primary_len {
                         win_undo_slots[li].push((start_pos + t) % win);
                     }
+                }
+                if let Some(ref mut rec) = alt_tree_rec {
+                    rec.layers[li] = Some(super::state::GpuAltBranchLayerState::follower());
                 }
                 let dspark_target_idx = if capture.capture_dspark_hidden {
                     cfg.dspark_target_layer_ids
@@ -636,6 +661,7 @@ impl Dsv41CudaEngine {
                     kv_src_local,
                     record_rollback: capture.record_rollback_snapshot,
                     dspark_target_idx,
+                    tree_branch,
                     h_ptr: state.scratch.h_gpu.device_ptr(stream).0,
                     pre_mix_ptr: state.scratch.pre_mix_gpu.device_ptr(stream).0,
                 };
@@ -665,10 +691,14 @@ impl Dsv41CudaEngine {
                             ratio,
                             kv_src_local,
                             seq_len,
+                            tree_branch,
                             &state.layers,
                             &state.win_undo_gpu,
                             &state.win_undo_q_gpu,
                             &state.win_undo_s_gpu,
+                            &state.alt_tree_wkv_gpu,
+                            &state.alt_tree_wkv_q_gpu,
+                            &state.alt_tree_wkv_s_gpu,
                             &state.scratch,
                             capture.record_rollback_snapshot,
                         )?;
@@ -911,6 +941,9 @@ impl Dsv41CudaEngine {
                     } else {
                         None
                     },
+                    &mut state.alt_tree_wkv_gpu[li],
+                    &mut state.alt_tree_wkv_q_gpu[li],
+                    &mut state.alt_tree_wkv_s_gpu[li],
                     alt_rec,
                 )?;
             } else {
@@ -1566,10 +1599,14 @@ impl Dsv41CudaEngine {
         ratio: usize,
         kv_src_local: usize,
         seq_len: usize,
+        tree_branch: Option<usize>,
         layer_states: &[GpuLayerKvState],
         win_undo_gpu: &[CudaSlice<u16>],
         win_undo_q_gpu: &[CudaSlice<u8>],
         win_undo_s_gpu: &[CudaSlice<u8>],
+        alt_tree_wkv_gpu: &[CudaSlice<u16>],
+        alt_tree_wkv_q_gpu: &[CudaSlice<u8>],
+        alt_tree_wkv_s_gpu: &[CudaSlice<u8>],
         scratch: &GpuScratchArena,
         record_rollback: bool,
     ) -> Result<usize> {
@@ -1583,6 +1620,11 @@ impl Dsv41CudaEngine {
         let scale = 1.0 / (hd as f32).sqrt();
         let kv_nvfp4 = self.options.kv_nvfp4;
         let win_nvfp4 = kv_nvfp4 && ratio > 0;
+        let ring_write_len = if tree_branch.is_some() {
+            seq_len - 1
+        } else {
+            seq_len
+        };
         let undo_ptr = if record_rollback {
             win_undo_gpu[li].device_ptr(stream).0
         } else {
@@ -1645,7 +1687,7 @@ impl Dsv41CudaEngine {
                     win_ring_ptr,
                     undo_ptr,
                     pos_ids_ptr,
-                    seq_len,
+                    ring_write_len,
                     win,
                     hd,
                 )?;
@@ -1658,10 +1700,32 @@ impl Dsv41CudaEngine {
                     undo_q_ptr,
                     undo_s_ptr,
                     pos_ids_ptr,
-                    seq_len,
+                    ring_write_len,
                     win,
                     hd,
                 )?;
+                if tree_branch.is_some() {
+                    let alt_idx = seq_len - 1;
+                    launch_memcpy_dtod_bytes(
+                        stream,
+                        alt_tree_wkv_gpu[li].device_ptr(stream).0,
+                        wkv_ptr + (alt_idx * hd * size_of::<u16>()) as u64,
+                        hd * size_of::<u16>(),
+                    )?;
+                    launch_memcpy_dtod_bytes(
+                        stream,
+                        alt_tree_wkv_q_gpu[li].device_ptr(stream).0,
+                        wkv_q_ptr + (alt_idx * half_d) as u64,
+                        half_d,
+                    )?;
+                    launch_memcpy_dtod_bytes(
+                        stream,
+                        alt_tree_wkv_s_gpu[li].device_ptr(stream).0,
+                        wkv_s_ptr + (alt_idx * n_blk) as u64,
+                        n_blk,
+                    )?;
+                    nodes += 3;
+                }
                 kernels.launch_build_swa_wrapped_plus_topk_idxs_i32_devlen(
                     stream,
                     scratch.active_topk_gpu.device_ptr(stream).0,
@@ -1672,6 +1736,7 @@ impl Dsv41CudaEngine {
                     n_comp_slots,
                     comp_len_ptr,
                     0,
+                    tree_branch,
                 )?;
                 kernels.launch_gather_rows_i32_nvfp4_devlen(
                     stream,
@@ -1727,10 +1792,20 @@ impl Dsv41CudaEngine {
                     win_ring_ptr,
                     undo_ptr,
                     pos_ids_ptr,
-                    seq_len,
+                    ring_write_len,
                     win,
                     hd,
                 )?;
+                if tree_branch.is_some() {
+                    let alt_idx = seq_len - 1;
+                    launch_memcpy_dtod_bytes(
+                        stream,
+                        alt_tree_wkv_gpu[li].device_ptr(stream).0,
+                        wkv_ptr + (alt_idx * hd * size_of::<u16>()) as u64,
+                        hd * size_of::<u16>(),
+                    )?;
+                    nodes += 1;
+                }
                 kernels.launch_build_swa_wrapped_plus_topk_idxs_i32_devlen(
                     stream,
                     scratch.active_topk_gpu.device_ptr(stream).0,
@@ -1741,6 +1816,7 @@ impl Dsv41CudaEngine {
                     n_comp_slots,
                     if ratio > 0 { comp_len_ptr } else { 0 },
                     0,
+                    tree_branch,
                 )?;
                 nodes += 4;
                 if ratio > 0 {

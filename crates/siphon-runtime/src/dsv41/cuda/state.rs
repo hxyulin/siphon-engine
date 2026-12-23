@@ -7,6 +7,8 @@ use crate::dosa_indexer::cuda::CudaDosaScratch;
 use crate::dsv41::Dsv41Config;
 use crate::engram::NgramHashState;
 use crate::prompt_lookup::PROMPT_LOOKUP_BURST_MAX_DRAFT;
+use crate::turboquant::TurboQuantFormat;
+use crate::turboquant_cuda::CudaTurboQuantKvBuffer;
 use anyhow::{Result, ensure};
 use cudarc::driver::{CudaSlice, CudaStream};
 use std::collections::BTreeMap;
@@ -64,6 +66,7 @@ pub(super) struct GpuScratchArena {
     pub(super) scratch_kv_cat: CudaSlice<u16>,
     pub(super) scratch_kv_cat_q: CudaSlice<u8>,
     pub(super) scratch_kv_cat_s: CudaSlice<u8>,
+    pub(super) scratch_kv_cat_tq: Option<CudaTurboQuantKvBuffer>,
     pub(super) scratch_topk_idxs: CudaSlice<i32>,
     pub(super) scratch_win_step: CudaSlice<u16>,
     pub(super) scratch_wkv_q: CudaSlice<u8>,
@@ -173,6 +176,7 @@ impl GpuScratchArena {
             scratch_kv_cat: stream.alloc_zeros::<u16>(init_kv_rows * hd)?,
             scratch_kv_cat_q: stream.alloc_zeros::<u8>((init_kv_rows * (hd / 2)).max(1))?,
             scratch_kv_cat_s: stream.alloc_zeros::<u8>((init_kv_rows * (hd / 16)).max(1))?,
+            scratch_kv_cat_tq: None,
             scratch_topk_idxs: stream
                 .alloc_zeros::<i32>(cap_seq * (win + cfg.index_topk).max(1))?,
             scratch_win_step: stream.alloc_zeros::<u16>(win * hd)?,
@@ -421,7 +425,30 @@ impl GpuScratchArena {
             + self.logits_f32.len()
             + self.argmax_ids.len())
             * size_of::<u32>();
-        (u8_b + u16_b + u32_f32_b) as u64 + self.csr.gpu_bytes()
+        (u8_b + u16_b + u32_f32_b) as u64
+            + self.csr.gpu_bytes()
+            + self
+                .scratch_kv_cat_tq
+                .as_ref()
+                .map_or(0, |b| b.vram_bytes() as u64)
+    }
+
+    pub(super) fn ensure_kv_cat_tq(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        fmt: TurboQuantFormat,
+        needed_rows: usize,
+    ) -> Result<()> {
+        let need_alloc = match self.scratch_kv_cat_tq.as_ref() {
+            Some(buf) => buf.format() != fmt || buf.capacity() < needed_rows,
+            None => true,
+        };
+        if need_alloc {
+            let cap = needed_rows.max(1).next_power_of_two();
+            self.scratch_kv_cat_tq = Some(CudaTurboQuantKvBuffer::alloc(stream, fmt, cap)?);
+            self.generation = self.generation.wrapping_add(1);
+        }
+        Ok(())
     }
 }
 
@@ -438,6 +465,7 @@ pub(super) struct GpuLayerKvState {
     pub(super) compress_kv_gpu: CudaSlice<u16>,
     pub(super) compress_kv_q_gpu: CudaSlice<u8>,
     pub(super) compress_kv_s_gpu: CudaSlice<u8>,
+    pub(super) compress_kv_tq: Option<CudaTurboQuantKvBuffer>,
     pub(super) compress_kv_cap: usize,
     pub(super) compress_len: usize,
     pub(super) index_k_gpu: CudaSlice<u16>,
@@ -454,6 +482,7 @@ impl GpuLayerKvState {
         cfg: &Dsv41Config,
         layer_id: usize,
         kv_nvfp4: bool,
+        kv_turboquant: Option<TurboQuantFormat>,
     ) -> Result<Self> {
         let ratio = cfg.compress_ratio(layer_id);
         let is_kv_src = cfg.is_kv_source(layer_id);
@@ -469,19 +498,33 @@ impl GpuLayerKvState {
         } else {
             (Vec::new(), Vec::new())
         };
-        let (compress_kv_gpu, compress_kv_nibbles, compress_kv_scales) = if is_kv_src && kv_nvfp4 {
-            (
-                stream.alloc_zeros::<u16>(1)?,
-                stream.alloc_zeros::<u8>((init_comp_cap * (hd / 2)).max(1))?,
-                stream.alloc_zeros::<u8>((init_comp_cap * (hd / 16)).max(1))?,
-            )
-        } else {
-            (
-                stream.alloc_zeros::<u16>((init_comp_cap * hd).max(1))?,
-                stream.alloc_zeros::<u8>(1)?,
-                stream.alloc_zeros::<u8>(1)?,
-            )
-        };
+        let (compress_kv_gpu, compress_kv_nibbles, compress_kv_scales, compress_kv_tq) =
+            if is_kv_src && let Some(tq_fmt) = kv_turboquant {
+                (
+                    stream.alloc_zeros::<u16>(1)?,
+                    stream.alloc_zeros::<u8>(1)?,
+                    stream.alloc_zeros::<u8>(1)?,
+                    Some(CudaTurboQuantKvBuffer::alloc(
+                        stream,
+                        tq_fmt,
+                        init_comp_cap.max(1),
+                    )?),
+                )
+            } else if is_kv_src && kv_nvfp4 {
+                (
+                    stream.alloc_zeros::<u16>(1)?,
+                    stream.alloc_zeros::<u8>((init_comp_cap * (hd / 2)).max(1))?,
+                    stream.alloc_zeros::<u8>((init_comp_cap * (hd / 16)).max(1))?,
+                    None,
+                )
+            } else {
+                (
+                    stream.alloc_zeros::<u16>((init_comp_cap * hd).max(1))?,
+                    stream.alloc_zeros::<u8>(1)?,
+                    stream.alloc_zeros::<u8>(1)?,
+                    None,
+                )
+            };
         let (window_kv_nibbles, window_kv_scales) = if kv_nvfp4 && ratio > 0 {
             (
                 stream.alloc_zeros::<u8>((win * (hd / 2)).max(1))?,
@@ -503,6 +546,7 @@ impl GpuLayerKvState {
             compress_kv_gpu,
             compress_kv_q_gpu: compress_kv_nibbles,
             compress_kv_s_gpu: compress_kv_scales,
+            compress_kv_tq,
             compress_kv_cap: init_comp_cap,
             compress_len: 0,
             index_k_gpu: stream.alloc_zeros::<u16>((init_comp_cap * idx_hd).max(1))?,
@@ -533,7 +577,11 @@ impl GpuLayerKvState {
             + self.window_kv_q_gpu.len()
             + self.window_kv_s_gpu.len()
             + self.compress_kv_q_gpu.len()
-            + self.compress_kv_s_gpu.len()) as u64
+            + self.compress_kv_s_gpu.len()
+            + self
+                .compress_kv_tq
+                .as_ref()
+                .map_or(0, CudaTurboQuantKvBuffer::vram_bytes)) as u64
     }
 
     pub(super) fn ensure_compress_cap(
@@ -548,7 +596,9 @@ impl GpuLayerKvState {
             .next_power_of_two()
             .max(self.compress_kv_cap * 2)
             .max(64);
-        if self.kv_nvfp4 {
+        if let Some(ref mut tq) = self.compress_kv_tq {
+            tq.ensure_capacity(stream, next_cap, self.compress_len)?;
+        } else if self.kv_nvfp4 {
             let half_d = self.head_dim / 2;
             let n_blk = self.head_dim / 16;
             let mut new_q = stream.alloc_zeros::<u8>(next_cap * half_d)?;
@@ -612,16 +662,32 @@ impl GpuLayerKvState {
     reason = "alt_ prefix distinguishes speculative alternate-branch KV state from primary"
 )]
 pub(super) struct GpuAltBranchLayerState {
-    pub(super) alt_wkv_gpu: CudaSlice<u16>,
-    pub(super) alt_wkv_q_gpu: Option<CudaSlice<u8>>,
-    pub(super) alt_wkv_s_gpu: Option<CudaSlice<u8>>,
     pub(super) alt_emits_comp: bool,
     pub(super) alt_comp_idx: usize,
     pub(super) alt_comp_kv_bf16: Option<CudaSlice<u16>>,
     pub(super) alt_comp_kv_q: Option<CudaSlice<u8>>,
     pub(super) alt_comp_kv_s: Option<CudaSlice<u8>>,
+    pub(super) alt_comp_kv_tq: Option<CudaTurboQuantKvBuffer>,
     pub(super) alt_index_k_gpu: Option<CudaSlice<u16>>,
     pub(super) alt_comp_state: Option<(Vec<f32>, Vec<f32>)>,
+}
+
+impl GpuAltBranchLayerState {
+    /// Zero-allocation placeholder for steady-state follower layers whose 1-row `alt` SWA KV
+    /// vector is written directly into `Dsv41CudaState::alt_tree_wkv_*[li]` inside a CUDA graph.
+    #[inline]
+    pub(super) const fn follower() -> Self {
+        Self {
+            alt_emits_comp: false,
+            alt_comp_idx: 0,
+            alt_comp_kv_bf16: None,
+            alt_comp_kv_q: None,
+            alt_comp_kv_s: None,
+            alt_comp_kv_tq: None,
+            alt_index_k_gpu: None,
+            alt_comp_state: None,
+        }
+    }
 }
 
 pub(super) struct GpuAltBranchSnapshot {
@@ -669,6 +735,12 @@ pub struct Dsv41CudaState {
     pub(super) win_undo_q_gpu: Vec<CudaSlice<u8>>,
     pub(super) win_undo_s_gpu: Vec<CudaSlice<u8>>,
     pub(super) win_undo_gen: u64,
+    /// Persistent per-layer 1-row GPU staging buffers for `DSparkTree` alternate-branch SWA KV
+    /// vectors (`[head_dim]` BF16 + optional NVFP4 nibbles/scales), eliminating 180+ `cuMemAlloc`
+    /// stalls per verify round and enabling CUDA Graph capture of tree follower layers.
+    pub(super) alt_tree_wkv_gpu: Vec<CudaSlice<u16>>,
+    pub(super) alt_tree_wkv_q_gpu: Vec<CudaSlice<u8>>,
+    pub(super) alt_tree_wkv_s_gpu: Vec<CudaSlice<u8>>,
     /// Secondary per-layer GPU rollback undo buffers preserving the immediately preceding
     /// speculative verify snapshot across a chained `PipeSpec` Stage-0 prefetch.
     pub(super) prev_win_undo_gpu: Vec<CudaSlice<u16>>,
@@ -1137,23 +1209,20 @@ impl Dsv41CudaState {
             let al = &alt.layers[li];
             let slot = alt.branch_pos % layer.window_size;
             self.stream.memcpy_dtod(
-                &al.alt_wkv_gpu.slice(0..hd),
+                &self.alt_tree_wkv_gpu[li].slice(0..hd),
                 &mut layer.window_kv_gpu.slice_mut(slot * hd..(slot + 1) * hd),
             )?;
-            if layer.kv_nvfp4
-                && layer.compress_ratio > 0
-                && let (Some(aq), Some(as_)) = (&al.alt_wkv_q_gpu, &al.alt_wkv_s_gpu)
-            {
+            if layer.kv_nvfp4 && layer.compress_ratio > 0 {
                 let half_d = hd / 2;
                 let n_blk = hd / 16;
                 self.stream.memcpy_dtod(
-                    &aq.slice(0..half_d),
+                    &self.alt_tree_wkv_q_gpu[li].slice(0..half_d),
                     &mut layer
                         .window_kv_q_gpu
                         .slice_mut(slot * half_d..(slot + 1) * half_d),
                 )?;
                 self.stream.memcpy_dtod(
-                    &as_.slice(0..n_blk),
+                    &self.alt_tree_wkv_s_gpu[li].slice(0..n_blk),
                     &mut layer
                         .window_kv_s_gpu
                         .slice_mut(slot * n_blk..(slot + 1) * n_blk),
@@ -1168,7 +1237,17 @@ impl Dsv41CudaState {
                 if al.alt_emits_comp {
                     let c_idx = al.alt_comp_idx;
                     layer.ensure_compress_cap(&self.stream, c_idx + 1)?;
-                    if alt.kv_nvfp4 {
+                    if let (Some(dst_tq), Some(src_tq)) =
+                        (layer.compress_kv_tq.as_ref(), al.alt_comp_kv_tq.as_ref())
+                    {
+                        super::turboquant::copy_tq_row_dtod(
+                            &self.stream,
+                            src_tq,
+                            0,
+                            dst_tq,
+                            c_idx,
+                        )?;
+                    } else if alt.kv_nvfp4 {
                         let half_d = hd / 2;
                         let n_blk = hd / 16;
                         if let (Some(q_row), Some(s_row)) = (&al.alt_comp_kv_q, &al.alt_comp_kv_s) {

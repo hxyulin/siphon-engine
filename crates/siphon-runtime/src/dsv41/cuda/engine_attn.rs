@@ -617,7 +617,14 @@ impl Dsv41CudaEngine {
                 )?;
                 let old_len = layer_states[kv_src_local].compress_len;
                 layer_states[kv_src_local].ensure_compress_cap(stream, old_len + n_new)?;
-                if kv_nvfp4 {
+                if self.options.kv_turboquant.is_some() {
+                    self.encode_compress_kv_turboquant(
+                        &layer_states[kv_src_local],
+                        scratch.comp_normed.device_ptr(stream).0,
+                        old_len,
+                        n_new,
+                    )?;
+                } else if kv_nvfp4 {
                     let half_d = hd / 2;
                     let n_blk = hd / 16;
                     let dst_nibbles_ptr = layer_states[kv_src_local]
@@ -677,8 +684,33 @@ impl Dsv41CudaEngine {
                 n_comp_slots,
                 0,
                 comp_len,
+                None,
             )?;
-            if win_nvfp4 {
+            if let Some(tq_fmt) = self.options.kv_turboquant
+                && ratio > 0
+            {
+                let comp_tq = kv_src_opt.and_then(|ks| layer_states[ks].compress_kv_tq.as_ref());
+                let win_step_ptr = scratch.scratch_win_step.device_ptr(stream).0;
+                let wkv_new_ptr = scratch.wkv_normed_gpu.device_ptr(stream).0;
+                let topk_all_ptr = scratch.active_topk_gpu.device_ptr(stream).0;
+                self.run_turboquant_sparse_attn_gpu(
+                    kernels,
+                    attn,
+                    tq_fmt,
+                    win_step_ptr,
+                    win,
+                    wkv_new_ptr,
+                    seq_len,
+                    comp_tq,
+                    topk_all_ptr,
+                    total_comp_gather,
+                    comp_len,
+                    0,
+                    seq_len,
+                    max_k,
+                    scratch,
+                )?;
+            } else if win_nvfp4 {
                 scratch.ensure_kv_cat_nvfp4(stream, kv_len_total.max(1), hd)?;
                 stream.memcpy_dtod(
                     &scratch.scratch_win_step_q.slice(0..win * half_d),
@@ -828,7 +860,26 @@ impl Dsv41CudaEngine {
                     comp_len,
                 )?;
 
-                if kv_nvfp4 {
+                if let Some(tq_fmt) = self.options.kv_turboquant {
+                    let topk_all_ptr = scratch.active_topk_gpu.device_ptr(stream).0;
+                    self.run_turboquant_sparse_attn_gpu(
+                        kernels,
+                        attn,
+                        tq_fmt,
+                        layer_states[li].window_kv_gpu.device_ptr(stream).0,
+                        win_valid_max,
+                        0,
+                        0,
+                        layer_states[kv_src_local].compress_kv_tq.as_ref(),
+                        topk_all_ptr,
+                        total_comp_gather,
+                        comp_len,
+                        0,
+                        seq_len,
+                        max_k,
+                        scratch,
+                    )?;
+                } else if kv_nvfp4 {
                     scratch.ensure_kv_cat_nvfp4(stream, kv_len_s.max(1), hd)?;
                     if win_valid_max > 0 {
                         stream.memcpy_dtod(
@@ -998,7 +1049,26 @@ impl Dsv41CudaEngine {
             n_comp_slots,
             comp_len_row,
         )?;
-        if kv_nvfp4 {
+        if let Some(tq_fmt) = self.options.kv_turboquant {
+            let win_step_ptr = scratch.scratch_win_step.device_ptr(stream).0;
+            self.run_turboquant_sparse_attn_gpu(
+                kernels,
+                attn,
+                tq_fmt,
+                win_step_ptr,
+                valid_win,
+                0,
+                0,
+                layer_states[kv_src_local].compress_kv_tq.as_ref(),
+                topk_ptr,
+                n_comp_slots,
+                comp_len_row,
+                row_idx,
+                1,
+                kv_len_t.max(1),
+                scratch,
+            )?;
+        } else if kv_nvfp4 {
             let half_d = hd / 2;
             let n_blk = hd / 16;
             scratch.ensure_kv_cat_nvfp4(stream, kv_len_t.max(1), hd)?;
@@ -1113,6 +1183,9 @@ impl Dsv41CudaEngine {
         cand_num_blocks: &mut usize,
         mut win_undo: Option<WinUndoRef<'_>>,
         mut comp_undo: Option<&mut Vec<(Vec<f32>, Vec<f32>)>>,
+        alt_wkv_bf16_dst: &mut CudaSlice<u16>,
+        alt_wkv_q_dst: &mut CudaSlice<u8>,
+        alt_wkv_s_dst: &mut CudaSlice<u8>,
         alt_rec: &mut AltTreeRec,
     ) -> Result<()> {
         let cfg = &self.config;
@@ -1134,16 +1207,15 @@ impl Dsv41CudaEngine {
             .candidate_source_layer_id
             .is_some_and(|src| src < layer_id);
 
-        // 1. Save `alt`'s SWA KV row and snapshot pre-batch SWA ring; write ONLY primary chain
-        //    `0..primary_len` into persistent `window_kv_gpu` (+ cached NVFP4 ring + undo).
-        let mut alt_wkv_gpu = stream.alloc_zeros::<u16>(hd)?;
+        // 1. Save `alt`'s SWA KV row into persistent pre-allocated staging buffers (zero `cuMemAlloc`!)
+        //    and snapshot pre-batch SWA ring; write ONLY primary chain `0..primary_len` into `window_kv`.
         stream.memcpy_dtod(
             &scratch
                 .wkv_normed_gpu
                 .slice(alt_idx * hd..(alt_idx + 1) * hd),
-            &mut alt_wkv_gpu.slice_mut(0..hd),
+            &mut alt_wkv_bf16_dst.slice_mut(0..hd),
         )?;
-        let (alt_wkv_q_gpu, alt_wkv_s_gpu) = if win_nvfp4 {
+        if win_nvfp4 {
             kernels.launch_quant_pack_nvfp4_b16_bf16(
                 stream,
                 scratch.wkv_normed_gpu.device_ptr(stream).0,
@@ -1152,19 +1224,17 @@ impl Dsv41CudaEngine {
                 seq_len,
                 hd,
             )?;
-            let mut aq = stream.alloc_zeros::<u8>(half_d)?;
-            let mut as_ = stream.alloc_zeros::<u8>(n_blk)?;
             stream.memcpy_dtod(
                 &scratch
                     .scratch_wkv_q
                     .slice(alt_idx * half_d..(alt_idx + 1) * half_d),
-                &mut aq.slice_mut(0..half_d),
+                &mut alt_wkv_q_dst.slice_mut(0..half_d),
             )?;
             stream.memcpy_dtod(
                 &scratch
                     .scratch_wkv_s
                     .slice(alt_idx * n_blk..(alt_idx + 1) * n_blk),
-                &mut as_.slice_mut(0..n_blk),
+                &mut alt_wkv_s_dst.slice_mut(0..n_blk),
             )?;
             stream.memcpy_dtod(
                 &layer_states[li].window_kv_q_gpu.slice(0..win * half_d),
@@ -1174,14 +1244,12 @@ impl Dsv41CudaEngine {
                 &layer_states[li].window_kv_s_gpu.slice(0..win * n_blk),
                 &mut scratch.scratch_win_step_s.slice_mut(0..win * n_blk),
             )?;
-            (Some(aq), Some(as_))
         } else {
             stream.memcpy_dtod(
                 &layer_states[li].window_kv_gpu.slice(0..win * hd),
                 &mut scratch.scratch_win_step.slice_mut(0..win * hd),
             )?;
-            (None, None)
-        };
+        }
         if let Some(ref mut undo) = win_undo {
             for t in 0..primary_len {
                 undo.slots.push((start_pos + t) % win);
@@ -1228,6 +1296,7 @@ impl Dsv41CudaEngine {
         let mut alt_comp_kv_bf16: Option<CudaSlice<u16>> = None;
         let mut alt_comp_kv_q: Option<CudaSlice<u8>> = None;
         let mut alt_comp_kv_s: Option<CudaSlice<u8>> = None;
+        let mut alt_comp_kv_tq: Option<crate::turboquant_cuda::CudaTurboQuantKvBuffer> = None;
 
         // 2. Compressor + Indexer (when compress_ratio > 0).
         if ratio > 0 {
@@ -1905,7 +1974,14 @@ impl Dsv41CudaEngine {
                     let old_len = layer_states[kv_src_local].compress_len;
                     layer_states[kv_src_local]
                         .ensure_compress_cap(stream, old_len + n_new_primary)?;
-                    if kv_nvfp4 {
+                    if self.options.kv_turboquant.is_some() {
+                        self.encode_compress_kv_turboquant(
+                            &layer_states[kv_src_local],
+                            scratch.comp_normed.device_ptr(stream).0,
+                            old_len,
+                            n_new_primary,
+                        )?;
+                    } else if kv_nvfp4 {
                         let half_d = hd / 2;
                         let n_blk = hd / 16;
                         let dst_q = layer_states[kv_src_local]
@@ -1951,7 +2027,14 @@ impl Dsv41CudaEngine {
                         rope_dim,
                         false,
                     )?;
-                    if kv_nvfp4 {
+                    if let Some(tq_fmt) = self.options.kv_turboquant {
+                        let tq_kernels = self.get_or_compile_turboquant_kernels()?;
+                        let tq_buf = crate::turboquant_cuda::CudaTurboQuantKvBuffer::alloc(
+                            stream, tq_fmt, 1,
+                        )?;
+                        tq_buf.encode_rows_at(&tq_kernels, stream, alt_row_ptr, 0, 1)?;
+                        alt_comp_kv_tq = Some(tq_buf);
+                    } else if kv_nvfp4 {
                         let q_buf = stream.alloc_zeros::<u8>(hd / 2)?;
                         let s_buf = stream.alloc_zeros::<u8>(hd / 16)?;
                         kernels.launch_quant_pack_nvfp4_b16_bf16(
@@ -1979,14 +2062,12 @@ impl Dsv41CudaEngine {
         }
 
         alt_rec.layers[li] = Some(GpuAltBranchLayerState {
-            alt_wkv_gpu,
-            alt_wkv_q_gpu,
-            alt_wkv_s_gpu,
             alt_emits_comp,
             alt_comp_idx,
             alt_comp_kv_bf16,
             alt_comp_kv_q,
             alt_comp_kv_s,
+            alt_comp_kv_tq,
             alt_index_k_gpu,
             alt_comp_state,
         });
@@ -2074,7 +2155,23 @@ impl Dsv41CudaEngine {
                         && kv_alt.alt_emits_comp
                     {
                         let cidx = kv_alt.alt_comp_idx;
-                        if kv_nvfp4 {
+                        if let Some(tq_fmt) = self.options.kv_turboquant {
+                            let saved_tq = crate::turboquant_cuda::CudaTurboQuantKvBuffer::alloc(
+                                stream, tq_fmt, 1,
+                            )?;
+                            if let Some(dst_tq) = layer_states[kv_src_local].compress_kv_tq.as_ref()
+                            {
+                                super::turboquant::copy_tq_row_dtod(
+                                    stream, dst_tq, cidx, &saved_tq, 0,
+                                )?;
+                                if let Some(ref src_alt_tq) = kv_alt.alt_comp_kv_tq {
+                                    super::turboquant::copy_tq_row_dtod(
+                                        stream, src_alt_tq, 0, dst_tq, cidx,
+                                    )?;
+                                }
+                            }
+                            Some((kv_src_local, cidx, None, None, Some(saved_tq)))
+                        } else if kv_nvfp4 {
                             let half_d = hd / 2;
                             let n_blk = hd / 16;
                             let mut saved_q = stream.alloc_zeros::<u8>(half_d)?;
@@ -2107,7 +2204,7 @@ impl Dsv41CudaEngine {
                                         .slice_mut(cidx * n_blk..(cidx + 1) * n_blk),
                                 )?;
                             }
-                            Some((kv_src_local, cidx, None, Some((saved_q, saved_s))))
+                            Some((kv_src_local, cidx, None, Some((saved_q, saved_s)), None))
                         } else {
                             let mut saved_bf16 = stream.alloc_zeros::<u16>(hd)?;
                             stream.memcpy_dtod(
@@ -2124,7 +2221,7 @@ impl Dsv41CudaEngine {
                                         .slice_mut(cidx * hd..(cidx + 1) * hd),
                                 )?;
                             }
-                            Some((kv_src_local, cidx, Some(saved_bf16), None))
+                            Some((kv_src_local, cidx, Some(saved_bf16), None, None))
                         }
                     } else {
                         None
@@ -2145,7 +2242,13 @@ impl Dsv41CudaEngine {
                     scratch,
                 )?;
 
-                if let Some((kv_src_local, cidx, saved_bf16, saved_nvfp4)) = patched {
+                if let Some((kv_src_local, cidx, saved_bf16, saved_nvfp4, saved_tq)) = patched {
+                    if let (Some(stq), Some(dst_tq)) = (
+                        saved_tq.as_ref(),
+                        layer_states[kv_src_local].compress_kv_tq.as_ref(),
+                    ) {
+                        super::turboquant::copy_tq_row_dtod(stream, stq, 0, dst_tq, cidx)?;
+                    }
                     if let Some(sb) = saved_bf16 {
                         stream.memcpy_dtod(
                             &sb.slice(0..hd),

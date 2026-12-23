@@ -6001,6 +6001,7 @@ fn dsv41_cuda_hybrid_t16_matches_full_vram_decode_and_prefill() {
     let weights = Arc::new(weights);
     let full_opts = Dsv41CudaOptions {
         kv_nvfp4: false,
+        kv_turboquant: None,
         int8_lm_head: false,
         host_embed: true,
         hybrid_moe_vram_bytes: Some(0),
@@ -6011,6 +6012,7 @@ fn dsv41_cuda_hybrid_t16_matches_full_vram_decode_and_prefill() {
     };
     let hybrid_opts = Dsv41CudaOptions {
         kv_nvfp4: false,
+        kv_turboquant: None,
         int8_lm_head: false,
         host_embed: true,
         hybrid_moe_vram_bytes: None,

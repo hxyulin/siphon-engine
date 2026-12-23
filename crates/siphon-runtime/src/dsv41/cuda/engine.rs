@@ -30,6 +30,8 @@ use crate::engram::{EngramDiskStore, NgramHashState, load_or_build_compressed_to
 use crate::gpu::Gpu;
 use crate::nvfp4_host::bf16_bits_to_f32;
 use crate::prompt_lookup::PROMPT_LOOKUP_BURST_MAX_DRAFT;
+use crate::turboquant::TurboQuantFormat;
+use crate::turboquant_cuda::{CudaTurboQuantKernels, TURBOQUANT_CUDA_HEAD_DIM};
 use anyhow::{Context as _, Result, ensure};
 use cudarc::driver::CudaSlice;
 #[cfg(test)]
@@ -98,6 +100,7 @@ pub struct Dsv41CudaEngine {
     pub(super) compress_rope: Mutex<RopeTableGpu>,
     pub(super) dosa_cfg: DosaIndexerConfig,
     pub(super) dosa_kernels: Mutex<Option<Arc<CudaDosaIndexerKernels>>>,
+    pub(super) turboquant_kernels: Mutex<Option<Arc<CudaTurboQuantKernels>>>,
 }
 
 impl Dsv41CudaEngine {
@@ -540,6 +543,19 @@ impl Dsv41CudaEngine {
             None
         };
 
+        let mut options = options;
+        if options.kv_turboquant.is_none() && config.head_dim == TURBOQUANT_CUDA_HEAD_DIM {
+            options.kv_turboquant = TurboQuantFormat::from_env();
+        }
+        if options.kv_turboquant.is_some() {
+            ensure!(
+                config.head_dim == TURBOQUANT_CUDA_HEAD_DIM,
+                "kv_turboquant requires head_dim == 512 (got {})",
+                config.head_dim
+            );
+            options.kv_nvfp4 = false;
+        }
+
         Ok(Self {
             gpu,
             bundle_spec,
@@ -563,6 +579,7 @@ impl Dsv41CudaEngine {
             compress_rope: Mutex::new(compress_rope),
             dosa_cfg: DosaIndexerConfig::from_env(),
             dosa_kernels: Mutex::new(None),
+            turboquant_kernels: Mutex::new(None),
         })
     }
 
@@ -767,6 +784,10 @@ impl Dsv41CudaEngine {
 
     /// Allocates fresh per-sequence GPU KV / Compressor / Indexer / Engram state + persistent
     /// scratch arena for this stage.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "allocates per-layer KV, undo, alt-tree staging, and scratch arena state in one constructor"
+    )]
     pub fn new_state(&self) -> Result<Dsv41CudaState> {
         let cfg = &self.config;
         let stream = self.gpu.stream();
@@ -775,11 +796,21 @@ impl Dsv41CudaEngine {
         let mut win_undo_gpu = Vec::with_capacity(self.layers.len());
         let mut win_undo_nibbles = Vec::with_capacity(self.layers.len());
         let mut win_undo_scales = Vec::with_capacity(self.layers.len());
+        let mut alt_tree_wkv_gpu = Vec::with_capacity(self.layers.len());
+        let mut alt_tree_wkv_nibbles = Vec::with_capacity(self.layers.len());
+        let mut alt_tree_wkv_scales = Vec::with_capacity(self.layers.len());
         let half_hd = cfg.head_dim / 2;
         let n_blk_hd = cfg.head_dim / 16;
         for l in self.stage_start..self.stage_end {
-            layers.push(GpuLayerKvState::new(stream, cfg, l, self.options.kv_nvfp4)?);
+            layers.push(GpuLayerKvState::new(
+                stream,
+                cfg,
+                l,
+                self.options.kv_nvfp4,
+                self.options.kv_turboquant,
+            )?);
             win_undo_gpu.push(stream.alloc_zeros::<u16>(init_undo_steps * cfg.head_dim)?);
+            alt_tree_wkv_gpu.push(stream.alloc_zeros::<u16>(cfg.head_dim)?);
             let has_win_nvfp4 = self.options.kv_nvfp4 && cfg.compress_ratio(l) > 0;
             win_undo_nibbles.push(stream.alloc_zeros::<u8>(if has_win_nvfp4 {
                 (init_undo_steps * half_hd).max(1)
@@ -788,6 +819,16 @@ impl Dsv41CudaEngine {
             })?);
             win_undo_scales.push(stream.alloc_zeros::<u8>(if has_win_nvfp4 {
                 (init_undo_steps * n_blk_hd).max(1)
+            } else {
+                1
+            })?);
+            alt_tree_wkv_nibbles.push(stream.alloc_zeros::<u8>(if has_win_nvfp4 {
+                half_hd.max(1)
+            } else {
+                1
+            })?);
+            alt_tree_wkv_scales.push(stream.alloc_zeros::<u8>(if has_win_nvfp4 {
+                n_blk_hd.max(1)
             } else {
                 1
             })?);
@@ -848,6 +889,9 @@ impl Dsv41CudaEngine {
             win_undo_q_gpu: win_undo_nibbles,
             win_undo_s_gpu: win_undo_scales,
             win_undo_gen: 0,
+            alt_tree_wkv_gpu,
+            alt_tree_wkv_q_gpu: alt_tree_wkv_nibbles,
+            alt_tree_wkv_s_gpu: alt_tree_wkv_scales,
             prev_win_undo_gpu: Vec::new(),
             prev_win_undo_q_gpu: Vec::new(),
             prev_win_undo_s_gpu: Vec::new(),
