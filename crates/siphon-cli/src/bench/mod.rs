@@ -527,8 +527,8 @@ fn run_cpu(args: &Args) -> anyhow::Result<()> {
 fn run_rocm(args: &Args) -> anyhow::Result<()> {
     let spec = match crate::serve::engine::ModelRegistry::resolve_dir(&args.model_dir)? {
         crate::serve::engine::ArchDispatch::GenericDecoder(s) => s,
-        other => anyhow::bail!(
-            "--backend rocm currently supports generic decoder architectures (got {other:?})"
+        crate::serve::engine::ArchDispatch::Unsupported { arch, reason } => anyhow::bail!(
+            "--backend rocm currently supports generic decoder architectures (got '{arch}': {reason})"
         ),
     };
     let load_opts = common::resolve_generic_load_opts(args, &spec, 16);
@@ -782,8 +782,8 @@ mod tests {
     #[test]
     fn bench_detects_inkling2_config_without_eos_token_id() {
         // Inkling 2 Mini checkpoints omit `eos_token_id` in `config.json`; `ModelRegistry` must
-        // resolve them cleanly to `ArchDispatch::Inkling2` so `siphon bench` never falls through
-        // into `Qwen4Config::load` (which requires `eos_token_id`).
+        // resolve them cleanly without falling through into `Qwen4Config::load` (which requires
+        // `eos_token_id`).
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(
             dir.path().join("config.json"),
@@ -824,6 +824,9 @@ mod tests {
 
         let dispatch = crate::serve::engine::ModelRegistry::resolve_dir(dir.path())
             .expect("resolve inkling2 without eos_token_id");
-        assert_eq!(dispatch, crate::serve::engine::ArchDispatch::Inkling2);
+        assert!(matches!(
+            dispatch,
+            crate::serve::engine::ArchDispatch::Unsupported { ref arch, .. } if arch == "inkling2"
+        ));
     }
 }

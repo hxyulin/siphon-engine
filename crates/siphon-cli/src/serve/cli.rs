@@ -11,8 +11,6 @@ use crate::serve::{engine, vision};
 
 /// Granularity of --draft-shortlist and --draft-context-rows.
 const DRAFT_HEAD_BUCKET: usize = 1024;
-#[cfg(any(target_os = "linux", target_os = "windows"))]
-const _: () = assert!(DRAFT_HEAD_BUCKET == siphon_runtime::draft::HEAD_BUCKET);
 
 /// Tokens per second each decoding request gets at least while another prefills.
 const DECODE_FLOOR: f64 = 20.0;

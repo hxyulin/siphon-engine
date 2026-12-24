@@ -17,12 +17,6 @@ pub(super) fn run(args: &Args) -> Result<()> {
             let mut model = GenericCudaDecoderModel::load_with_options(&args.model_dir, load_opts)?;
             run_generic_decoder_bench(args, &mut model)
         }
-        ArchDispatch::Inkling2 => {
-            bail!(
-                "`siphon bench` does not yet have a standalone CUDA runner for `inkling2` \
-                 (use `siphon serve` for Inkling 2 Mini serving, or `siphon plan` for VRAM planning)"
-            )
-        }
         ArchDispatch::Unsupported { arch, reason } => {
             bail!("CUDA `siphon bench` does not support architecture `{arch}`: {reason}")
         }

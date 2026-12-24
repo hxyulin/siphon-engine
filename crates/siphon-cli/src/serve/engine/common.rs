@@ -1,16 +1,13 @@
-//! Backend-agnostic scheduler, admission, stop-sequence, and metrics helpers shared across
-//! `batch.rs` (`BatchModel` continuous-batching loop) and `inkling2.rs` (Inkling 2 VMM +
-//! host-tier continuous-batching scheduler).
+//! Backend-agnostic scheduler, admission, stop-sequence, and metrics helpers for
+//! `batch.rs` (`BatchModel` continuous-batching loop).
 
-use std::{
-    sync::{PoisonError, mpsc},
-    time::{Duration, Instant},
-};
+use std::sync::{PoisonError, mpsc};
+#[cfg(test)]
+use std::time::{Duration, Instant};
 
 use siphon::SamplingParams;
 
 use super::{Control, Finish, Job};
-use crate::serve::metrics::SchedulerMetrics;
 
 /// Resolves a job's effective sampling parameters, overriding to greedy when `--greedy` is set.
 #[inline]
@@ -62,50 +59,6 @@ pub(super) fn scan_stop_tokens(
     (keep, finish)
 }
 
-/// Accumulates metrics for one decode or speculative-verify dispatch across `streams` active
-/// sequences and flushes them to [`SchedulerMetrics`].
-#[cfg_attr(
-    not(any(target_os = "linux", target_os = "windows")),
-    expect(
-        dead_code,
-        reason = "used by the CUDA Inkling 2 engine and batch helpers"
-    )
-)]
-pub(super) struct DecodeStep {
-    pub streams: usize,
-    pub tokens: usize,
-    pub proposed: usize,
-    pub accepted: usize,
-    pub fallback_steps: usize,
-    started: Instant,
-}
-
-#[cfg_attr(
-    not(any(target_os = "linux", target_os = "windows")),
-    expect(
-        dead_code,
-        reason = "used by the CUDA Inkling 2 engine and batch helpers"
-    )
-)]
-impl DecodeStep {
-    #[must_use]
-    pub fn new(streams: usize) -> Self {
-        Self {
-            streams,
-            tokens: 0,
-            proposed: 0,
-            accepted: 0,
-            fallback_steps: 0,
-            started: Instant::now(),
-        }
-    }
-
-    pub fn record(self, metrics: &SchedulerMetrics) {
-        metrics.decode(self.streams, self.tokens, self.started.elapsed());
-        metrics.speculation(self.proposed, self.accepted, self.fallback_steps);
-    }
-}
-
 /// Partitions speculative decoding candidates `(idx, slot, confidence)` into micro-batches
 /// of at most `max_seqs` entries.
 ///
@@ -115,10 +68,7 @@ impl DecodeStep {
 /// splits a mixed-confidence batch (`max - min >= 0.30` across known confidences) into high
 /// (`>= 0.50`) and low (`< 0.50`) groups. Each chunk is canonicalized in ascending `slot`
 /// order so pre-drafted slot caches remain hits when group membership is unchanged.
-#[cfg_attr(
-    all(not(any(target_os = "linux", target_os = "windows")), not(test)),
-    expect(dead_code, reason = "only the CUDA engine schedules micro-batches")
-)]
+#[cfg(test)]
 pub(super) fn group_spec_chunks(
     items: &[(usize, usize, Option<f32>)],
     max_seqs: usize,
@@ -182,11 +132,8 @@ pub(super) fn group_spec_chunks(
 }
 
 /// What `admit` may start next.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(
-    all(not(any(target_os = "linux", target_os = "windows")), not(test)),
-    expect(dead_code, reason = "only the CUDA engine schedules admissions")
-)]
 pub(super) enum Pick {
     Waiting(usize),
     Parked(usize),
@@ -199,10 +146,7 @@ pub(super) enum Pick {
 ///    (`queued_at` vs `parked_at`), so an active/parked set cannot starve new arrivals until
 ///    `age_limit`. Inside each group of waiting jobs older than the next parked request (or
 ///    after all parked requests), shorter prompts still go first.
-#[cfg_attr(
-    all(not(any(target_os = "linux", target_os = "windows")), not(test)),
-    expect(dead_code, reason = "only the CUDA engine schedules admissions")
-)]
+#[cfg(test)]
 pub(super) fn admit_order(
     now: Instant,
     waiting: &[(Instant, usize)],

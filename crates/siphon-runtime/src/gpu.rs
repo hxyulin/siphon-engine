@@ -1,20 +1,10 @@
-#![cfg_attr(
-    not(feature = "inkling2"),
-    expect(
-        dead_code,
-        reason = "CUDA arena, TMA, and cluster16 helpers used by inkling2 feature"
-    )
-)]
-
 use std::{
-    cell::RefCell,
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::HashMap,
     env,
     ffi::c_void,
     fmt,
     hash::Hash,
-    mem::{ManuallyDrop, align_of, size_of},
-    ops::{Deref, DerefMut},
+    mem::{ManuallyDrop, size_of},
     ptr,
     sync::{Arc, RwLock},
 };
@@ -22,8 +12,8 @@ use std::{
 use anyhow::{Context as _, ensure};
 use cudarc::{
     driver::{
-        CudaContext, CudaEvent, CudaFunction, CudaGraph, CudaModule, CudaSlice, CudaStream,
-        CudaView, CudaViewMut, DevicePtr, DevicePtrMut, DeviceRepr, LaunchConfig, PinnedHostSlice,
+        CudaContext, CudaFunction, CudaGraph, CudaModule, CudaSlice, CudaStream, CudaView,
+        CudaViewMut, DevicePtr, DevicePtrMut, DeviceRepr, LaunchConfig, PinnedHostSlice,
         ValidAsZeroBits, sys,
     },
     nvrtc::Ptx,
@@ -330,18 +320,8 @@ pub fn runtime_block_scaled_mma() -> bool {
 }
 
 #[must_use]
-pub(crate) fn is_sm89_mode() -> bool {
-    runtime_arch_caps().sm89_mode
-}
-
-#[must_use]
 pub(crate) fn supports_pdl() -> bool {
     runtime_arch_caps().supports_pdl()
-}
-
-#[must_use]
-pub(crate) fn is_cluster16() -> bool {
-    runtime_arch_caps().cluster16
 }
 
 #[must_use]
@@ -916,36 +896,6 @@ impl<T: DeviceRepr + ValidAsZeroBits + Copy> HostMapped<T> {
     }
 }
 
-/// Asynchronously copies `src.len()` elements of `T` from any unified-virtual-address buffer
-/// `src` (device memory or [`HostMapped`]) into `dst` on `stream`.
-pub(crate) fn copy_uva_async<T: DeviceRepr>(
-    stream: &CudaStream,
-    src: &impl DeviceIn<T>,
-    dst: &mut impl DeviceOut<T>,
-) -> anyhow::Result<()> {
-    let src = src.view();
-    let mut dst = dst.view_mut();
-    ensure!(
-        src.len() == dst.len(),
-        "UVA copy length mismatch: src has {} elements, dst has {} elements",
-        src.len(),
-        dst.len()
-    );
-    if src.is_empty() {
-        return Ok(());
-    }
-    stream.context().bind_to_thread()?;
-    let (src_ptr, _src_guard) = src.device_ptr(stream);
-    let (dst_ptr, _dst_guard) = dst.device_ptr_mut(stream);
-    let bytes = src.len() * size_of::<T>();
-    // SAFETY: `src_ptr` and `dst_ptr` are valid UVA addresses for `bytes` on `stream`'s
-    // bound context.
-    unsafe { sys::cuMemcpyAsync(dst_ptr, src_ptr, bytes, stream.cu_stream()) }
-        .result()
-        .context("async UVA copy")?;
-    Ok(())
-}
-
 impl<T> HostMapped<T> {
     /// The buffer as a device slice, for kernels to read. Kernels must not write it.
     #[must_use]
@@ -1007,313 +957,6 @@ impl<T> Drop for HostMapped<T> {
     }
 }
 
-/// Ephemeral stream-ordered CUDA memory pool for short-lived load-time buffers (such as
-/// BF16 source weights, raw MXFP8 experts, or uncompressed 8-bit NVFP4 scales that are
-/// repacked into permanent tensors and dropped during model or draft loading).
-///
-/// Keeping short-lived buffers out of the device's default memory pool stops them from
-/// sharing 32 MiB slabs with permanent tensors. Permanent tensors then pack densely in the
-/// default pool, and dropping this pool destroys it via `cuMemPoolDestroy` after draining
-/// the stream, returning all of its backing slabs to the driver.
-pub(crate) struct ScratchPool {
-    pool: sys::CUmemoryPool,
-    stream: Arc<CudaStream>,
-}
-
-impl ScratchPool {
-    pub(crate) fn new(stream: &Arc<CudaStream>) -> anyhow::Result<Self> {
-        stream.context().bind_to_thread()?;
-        // SAFETY: `CUmemPoolProps` is plain old data; zeroing initializes `reserved` and
-        // any CUDA-version-specific fields as required by `cuMemPoolCreate`.
-        let mut props: sys::CUmemPoolProps = unsafe { std::mem::zeroed() };
-        props.allocType = sys::CUmemAllocationType::CU_MEM_ALLOCATION_TYPE_PINNED;
-        props.handleTypes = sys::CUmemAllocationHandleType::CU_MEM_HANDLE_TYPE_NONE;
-        props.location = sys::CUmemLocation {
-            type_: sys::CUmemLocationType::CU_MEM_LOCATION_TYPE_DEVICE,
-            id: stream.context().cu_device(),
-        };
-        let mut pool: sys::CUmemoryPool = ptr::null_mut();
-        // SAFETY: `props` describes the bound context's device and `pool` receives the handle.
-        unsafe { sys::cuMemPoolCreate(&raw mut pool, &raw const props) }
-            .result()
-            .context("creating temporary CUDA scratch memory pool")?;
-        // Keep freed slabs cached inside this pool for immediate reuse across layers until
-        // the entire pool is destroyed on drop.
-        let mut threshold = u64::MAX;
-        // SAFETY: `pool` is a live memory pool and `threshold` is a `u64`.
-        let res = unsafe {
-            sys::cuMemPoolSetAttribute(
-                pool,
-                sys::CUmemPool_attribute::CU_MEMPOOL_ATTR_RELEASE_THRESHOLD,
-                ptr::from_mut(&mut threshold).cast::<c_void>(),
-            )
-        };
-        if let Err(err) = res.result() {
-            // SAFETY: `pool` has no live allocations; destroy it before returning the error.
-            unsafe {
-                let _ = sys::cuMemPoolDestroy(pool);
-            }
-            return Err(err).context("configuring temporary CUDA scratch memory pool");
-        }
-        Ok(Self {
-            pool,
-            stream: Arc::clone(stream),
-        })
-    }
-
-    /// Allocates an uninitialized buffer of `len` elements of `T` from this scratch pool.
-    ///
-    /// # Safety
-    ///
-    /// Caller must initialize all elements before any kernel reads them.
-    unsafe fn alloc_uninit<T: DeviceRepr>(
-        &self,
-        len: usize,
-    ) -> anyhow::Result<ScratchSlice<'_, T>> {
-        self.stream.context().bind_to_thread()?;
-        let bytes = len
-            .checked_mul(size_of::<T>())
-            .context("scratch buffer size overflow")?;
-        let mut dptr: sys::CUdeviceptr = 0;
-        // SAFETY: `self.pool` and `self.stream` belong to the bound context; allocating at
-        // least 1 byte guarantees a valid non-null pointer for `upgrade_device_ptr`.
-        unsafe {
-            sys::cuMemAllocFromPoolAsync(
-                &raw mut dptr,
-                bytes.max(1),
-                self.pool,
-                self.stream.cu_stream(),
-            )
-        }
-        .result()
-        .context("allocating from temporary CUDA scratch pool")?;
-        // SAFETY: `dptr` was allocated from `self.pool` on `self.stream` for at least `bytes`,
-        // and `ScratchSlice::drop` leaks the `CudaSlice` and calls `cuMemFreeAsync` before
-        // `self` can drop.
-        let slice = unsafe { self.stream.upgrade_device_ptr::<T>(dptr, len) };
-        Ok(ScratchSlice {
-            slice: ManuallyDrop::new(slice),
-            pool: self,
-        })
-    }
-
-    /// Allocates a zero-initialized buffer of `len` elements of `T` from this scratch pool.
-    pub(crate) fn alloc_zeros<T: DeviceRepr + ValidAsZeroBits>(
-        &self,
-        len: usize,
-    ) -> anyhow::Result<ScratchSlice<'_, T>> {
-        // SAFETY: zero-filled immediately below before returning; `ValidAsZeroBits` holds.
-        let mut buf = unsafe { self.alloc_uninit::<T>(len)? };
-        if len > 0 {
-            self.stream.memset_zeros(&mut *buf)?;
-        }
-        Ok(buf)
-    }
-
-    /// Uploads `values` into a temporary buffer backed by this scratch pool.
-    pub(crate) fn clone_htod<T: DeviceRepr>(
-        &self,
-        values: &[T],
-    ) -> anyhow::Result<ScratchSlice<'_, T>> {
-        // SAFETY: every element is overwritten by `memcpy_htod` immediately below.
-        let mut buf = unsafe { self.alloc_uninit::<T>(values.len())? };
-        if !values.is_empty() {
-            self.stream.memcpy_htod(values, &mut *buf)?;
-        }
-        Ok(buf)
-    }
-}
-
-impl Drop for ScratchPool {
-    fn drop(&mut self) {
-        let _ = self.stream.context().bind_to_thread();
-        // Drain every queued `cuMemFreeAsync` on this pool so destroying it returns all
-        // backing slabs to the driver immediately.
-        let _ = self.stream.synchronize();
-        // SAFETY: Rust lifetimes guarantee every `ScratchSlice<'_, T>` has already dropped,
-        // and synchronizing `self.stream` completed all queued frees.
-        unsafe {
-            let _ = sys::cuMemPoolDestroy(self.pool);
-        }
-    }
-}
-
-/// Owned temporary device buffer allocated from a [`ScratchPool`]. Derefs to [`CudaSlice<T>`].
-pub(crate) struct ScratchSlice<'a, T> {
-    slice: ManuallyDrop<CudaSlice<T>>,
-    pool: &'a ScratchPool,
-}
-
-impl<T> Deref for ScratchSlice<'_, T> {
-    type Target = CudaSlice<T>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.slice
-    }
-}
-
-impl<T> DerefMut for ScratchSlice<'_, T> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.slice
-    }
-}
-
-impl<T> Drop for ScratchSlice<'_, T> {
-    fn drop(&mut self) {
-        // SAFETY: `slice` is not used again; leaking stops cudarc from double-freeing it,
-        // and we free the raw pointer stream-ordered back to `self.pool`.
-        let slice = unsafe { ManuallyDrop::take(&mut self.slice) };
-        let dptr = slice.leak();
-        let _ = self.pool.stream.context().bind_to_thread();
-        // SAFETY: `dptr` was allocated from `self.pool` on `self.pool.stream`.
-        unsafe {
-            let _ = sys::cuMemFreeAsync(dptr, self.pool.stream.cu_stream());
-        }
-    }
-}
-
-/// Alignment in bytes for sub-allocations inside [`DeviceArena`] (satisfies CUDA `uint4`,
-/// tensor-core, and L2 cache-line alignment).
-pub(crate) const ARENA_ALIGN: usize = 256;
-
-/// Bump layout cursor for planning 256-byte-aligned offsets inside a [`DeviceArena`].
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct ArenaCursor {
-    offset: usize,
-}
-
-impl ArenaCursor {
-    #[must_use]
-    pub(crate) const fn at(offset: usize) -> Self {
-        Self { offset }
-    }
-
-    /// Reserves space for `len` elements of `T` (at least 1 element so views are non-null)
-    /// and returns its byte offset from the start of the arena.
-    pub(crate) fn alloc<T>(&mut self, len: usize) -> usize {
-        let start = self.offset.next_multiple_of(ARENA_ALIGN);
-        let bytes = len.max(1) * size_of::<T>();
-        self.offset = start + bytes;
-        start
-    }
-
-    #[must_use]
-    pub(crate) const fn end(self) -> usize {
-        self.offset
-    }
-}
-
-/// A single persistent GPU byte allocation carved into non-overlapping-in-time typed views.
-///
-/// The backing allocation never moves, so every [`ArenaSlice`] keeps a fixed `CUdeviceptr`
-/// suitable for CUDA graph capture. Store `DeviceArena` AFTER all [`ArenaSlice`]s derived
-/// from it so Rust's declaration-order drop leaks the views before freeing the backing slice.
-#[derive(Debug)]
-pub(crate) struct DeviceArena {
-    backing: CudaSlice<u8>,
-    base: u64,
-}
-
-impl DeviceArena {
-    pub(crate) fn new(stream: &Arc<CudaStream>, bytes: usize) -> anyhow::Result<Self> {
-        let backing = stream.alloc_zeros::<u8>(bytes.max(ARENA_ALIGN))?;
-        let base = {
-            let (base, _guard) = backing.device_ptr(stream);
-            base
-        };
-        Ok(Self { backing, base })
-    }
-
-    /// Creates a typed non-owning view of `len` elements of `T` at `byte_offset`.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `byte_offset` is misaligned or the slice exceeds the backing allocation.
-    pub(crate) fn slice<T>(
-        &self,
-        stream: &Arc<CudaStream>,
-        byte_offset: usize,
-        len: usize,
-    ) -> ArenaSlice<T> {
-        let align = align_of::<T>().max(16);
-        assert!(
-            byte_offset.is_multiple_of(align),
-            "arena offset {byte_offset} not aligned to {align}"
-        );
-        let bytes = len * size_of::<T>();
-        assert!(
-            byte_offset.saturating_add(bytes) <= self.backing.len(),
-            "arena slice [{byte_offset}..{}) exceeds backing len {}",
-            byte_offset.saturating_add(bytes),
-            self.backing.len()
-        );
-        // SAFETY: `self.backing` is a valid device allocation owned by this `DeviceArena`
-        // (and dropped after all derived `ArenaSlice`s). `ArenaSlice::drop` leaks the
-        // `CudaSlice` so cudarc never frees an interior pointer.
-        let slice = unsafe { stream.upgrade_device_ptr::<T>(self.base + byte_offset as u64, len) };
-        ArenaSlice {
-            slice: ManuallyDrop::new(slice),
-        }
-    }
-}
-
-/// Non-owning typed view into a [`DeviceArena`]. Derefs to [`CudaSlice<T>`] so existing
-/// kernel launchers and split borrows work unchanged.
-#[derive(Debug)]
-pub(crate) struct ArenaSlice<T> {
-    slice: ManuallyDrop<CudaSlice<T>>,
-}
-
-impl<T> Deref for ArenaSlice<T> {
-    type Target = CudaSlice<T>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.slice
-    }
-}
-
-impl<T> DerefMut for ArenaSlice<T> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.slice
-    }
-}
-
-impl<T> Drop for ArenaSlice<T> {
-    fn drop(&mut self) {
-        // SAFETY: `slice` points inside a `DeviceArena` backing buffer and is never used
-        // again. Leaking it prevents cudarc from calling `cuMemFreeAsync` on an interior ptr.
-        let slice = unsafe { ManuallyDrop::take(&mut self.slice) };
-        let _ = slice.leak();
-    }
-}
-
-/// Either an owned [`CudaSlice<T>`] or a view inside a [`DeviceArena`].
-#[derive(Debug)]
-pub(crate) enum ArenaBuf<T> {
-    Owned(CudaSlice<T>),
-    Arena(ArenaSlice<T>),
-}
-
-impl<T> Deref for ArenaBuf<T> {
-    type Target = CudaSlice<T>;
-
-    fn deref(&self) -> &Self::Target {
-        match self {
-            Self::Owned(s) => s,
-            Self::Arena(s) => s,
-        }
-    }
-}
-
-impl<T> DerefMut for ArenaBuf<T> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        match self {
-            Self::Owned(s) => s,
-            Self::Arena(s) => s,
-        }
-    }
-}
-
 /// Reusable page-locked host buffer for true async H2D/D2H DMA without pageable staging
 /// stalls. Uses cacheable pinned memory (`flags = 0`) so both host writes (H2D) and host
 /// reads (D2H) are fast.
@@ -1323,7 +966,7 @@ impl<T> DerefMut for ArenaBuf<T> {
 /// and synchronize any stream referencing the buffer before dropping it.
 #[derive(Debug)]
 pub(crate) struct PinnedBuf<T> {
-    host: PinnedHostSlice<T>,
+    _host: PinnedHostSlice<T>,
     ptr: *mut T,
     len: usize,
 }
@@ -1344,7 +987,11 @@ impl<T: DeviceRepr + ValidAsZeroBits + Copy> PinnedBuf<T> {
         let ptr = host.as_mut_ptr()?;
         // SAFETY: `ptr` points to `alloc_len` writable elements of `T`.
         unsafe { ptr::write_bytes(ptr, 0, alloc_len) };
-        Ok(Self { host, ptr, len })
+        Ok(Self {
+            _host: host,
+            ptr,
+            len,
+        })
     }
 
     #[must_use]
@@ -1367,144 +1014,6 @@ impl<T: DeviceRepr + ValidAsZeroBits + Copy> PinnedBuf<T> {
             unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
         }
     }
-
-    /// Asynchronously copies `self[..count]` to the first `count` elements of `dst` on `stream`.
-    pub fn copy_to_device(
-        &self,
-        stream: &CudaStream,
-        count: usize,
-        dst: &mut impl DeviceOut<T>,
-    ) -> anyhow::Result<()> {
-        self.copy_range_to_device(stream, 0..count, dst)
-    }
-
-    /// Asynchronously copies `self[range]` to the start of `dst` on `stream`.
-    pub fn copy_range_to_device(
-        &self,
-        stream: &CudaStream,
-        range: std::ops::Range<usize>,
-        dst: &mut impl DeviceOut<T>,
-    ) -> anyhow::Result<()> {
-        let count = range.len();
-        if count == 0 {
-            return Ok(());
-        }
-        ensure!(
-            range.end <= self.len,
-            "pinned H2D range {:?} exceeds buffer length {}",
-            range,
-            self.len
-        );
-        let mut dst = dst.view_mut();
-        ensure!(
-            dst.len() >= count,
-            "device destination has {} elements, expected at least {count}",
-            dst.len()
-        );
-        stream.context().bind_to_thread()?;
-        let (dptr, _guard) = dst.device_ptr_mut(stream);
-        let bytes = count * std::mem::size_of::<T>();
-        // SAFETY: `self.ptr.add(range.start)` lies within the live pinned allocation for
-        // `count` elements, and `dptr` holds at least `count` elements.
-        unsafe {
-            sys::cuMemcpyHtoDAsync_v2(
-                dptr,
-                self.ptr.add(range.start).cast::<c_void>(),
-                bytes,
-                stream.cu_stream(),
-            )
-        }
-        .result()
-        .context("async pinned H2D copy")?;
-        let _ = &self.host;
-        Ok(())
-    }
-
-    /// Asynchronously copies all elements of `src` into `self[..src.len()]` on `stream`.
-    pub fn copy_from_device(
-        &mut self,
-        stream: &CudaStream,
-        src: &impl DeviceIn<T>,
-    ) -> anyhow::Result<()> {
-        let src = src.view();
-        let count = src.len();
-        if count == 0 {
-            return Ok(());
-        }
-        ensure!(
-            count <= self.len,
-            "pinned D2H count {count} exceeds buffer length {}",
-            self.len
-        );
-        stream.context().bind_to_thread()?;
-        let (dptr, _guard) = src.device_ptr(stream);
-        let bytes = count * std::mem::size_of::<T>();
-        // SAFETY: `self.ptr` points to `count <= self.len` writable elements in the live
-        // pinned allocation, and `dptr` holds `count` elements.
-        unsafe {
-            sys::cuMemcpyDtoHAsync_v2(self.ptr.cast::<c_void>(), dptr, bytes, stream.cu_stream())
-        }
-        .result()
-        .context("async pinned D2H copy")?;
-        let _ = &self.host;
-        Ok(())
-    }
-}
-
-/// Creates a lightweight synchronization event (timing disabled) on `stream`'s context.
-pub(crate) fn sync_event(stream: &CudaStream) -> anyhow::Result<CudaEvent> {
-    stream
-        .context()
-        .new_event(Some(sys::CUevent_flags::CU_EVENT_DISABLE_TIMING))
-        .context("creating a synchronization event")
-}
-
-/// Verifies that the active CUDA device can launch a 16-block non-portable cluster for
-/// `func` (requiring `CU_FUNC_ATTRIBUTE_NON_PORTABLE_CLUSTER_SIZE_ALLOWED = 1` already set).
-///
-/// Fails fast at module load with an actionable rebuild hint on non-GB202 Blackwell dies
-/// (e.g. RTX 5080 / 5070 Ti / 5070 / 5060 Ti with 10–12 SMs/GPC) if a `SIPHON_CLUSTER16=1`
-/// binary is run on them.
-pub(crate) fn check_cluster16_support(
-    ctx: &Arc<CudaContext>,
-    func: &CudaFunction,
-    name: &str,
-    block_dim: u32,
-    shared_mem_bytes: u32,
-) -> anyhow::Result<()> {
-    ctx.bind_to_thread()?;
-    let config = sys::CUlaunchConfig {
-        gridDimX: 16,
-        gridDimY: 1,
-        gridDimZ: 1,
-        blockDimX: block_dim,
-        blockDimY: 1,
-        blockDimZ: 1,
-        sharedMemBytes: shared_mem_bytes,
-        hStream: ptr::null_mut(),
-        attrs: ptr::null_mut(),
-        numAttrs: 0,
-    };
-    let mut max_cluster: i32 = 0;
-    // SAFETY: `func` is a loaded function on the bound context, `config` is valid, and
-    // `max_cluster` receives the queried maximum potential cluster size.
-    unsafe {
-        sys::cuOccupancyMaxPotentialClusterSize(
-            &raw mut max_cluster,
-            func.cu_function(),
-            &raw const config,
-        )
-    }
-    .result()
-    .with_context(|| format!("querying max cluster size for {name}"))?;
-    ensure!(
-        max_cluster >= 16,
-        "this binary was compiled with SIPHON_CLUSTER16=1 (non-portable 16-block clusters \
-         for GB202 GPUs like RTX 5090 / RTX PRO 6000), but {} supports at most {max_cluster} \
-         blocks per cluster for {name}; rebuild with SIPHON_CLUSTER16=0",
-        ctx.name()?
-    );
-    Ok(())
 }
 
 /// Device memory as [`Gpu::memory`] reads it, in bytes.
@@ -1548,18 +1057,6 @@ impl<T> DeviceIn<T> for CudaViewMut<'_, T> {
     }
 }
 
-impl<T> DeviceIn<T> for ScratchSlice<'_, T> {
-    fn view(&self) -> CudaView<'_, T> {
-        self.as_view()
-    }
-}
-
-impl<T> DeviceIn<T> for ArenaSlice<T> {
-    fn view(&self) -> CudaView<'_, T> {
-        self.as_view()
-    }
-}
-
 /// Device memory a launcher writes: a whole buffer or a view of rows of one.
 pub trait DeviceOut<T> {
     /// Mutably borrows the writable range without copying device memory.
@@ -1575,188 +1072,6 @@ impl<T> DeviceOut<T> for CudaSlice<T> {
 impl<T> DeviceOut<T> for CudaViewMut<'_, T> {
     fn view_mut(&mut self) -> CudaViewMut<'_, T> {
         self.slice_mut(..)
-    }
-}
-
-impl<T> DeviceOut<T> for ScratchSlice<'_, T> {
-    fn view_mut(&mut self) -> CudaViewMut<'_, T> {
-        self.as_view_mut()
-    }
-}
-
-impl<T> DeviceOut<T> for ArenaSlice<T> {
-    fn view_mut(&mut self) -> CudaViewMut<'_, T> {
-        self.as_view_mut()
-    }
-}
-
-/// Bytes of the cubin that `build.rs` compiled when `--features aot-embed` is enabled, or `None`
-/// in the default JIT-first build (which compiles & caches cubins on demand via `siphon-kernels`
-/// or loads a separate `--kernels` / `SIPHON_JIT_DIR` bundle).
-macro_rules! cubin {
-    ($name:literal) => {{
-        #[cfg(feature = "aot-embed")]
-        {
-            Some(include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".cubin")).as_slice())
-        }
-        #[cfg(not(feature = "aot-embed"))]
-        {
-            let _ = $name;
-            None::<&'static [u8]>
-        }
-    }};
-}
-pub(crate) use cubin;
-
-/// Returns the [`siphon_kernels::EngineTarget`] matching the active GPU's runtime capabilities.
-fn current_cuda_target() -> siphon_kernels::EngineTarget {
-    runtime_arch_caps().to_engine_target()
-}
-
-/// Cubin selection for constructing operators. Operators keep the resolved functions.
-#[derive(Default)]
-pub(crate) struct Cubins<'a> {
-    replacements: Option<&'a BTreeMap<String, Vec<u8>>>,
-    used: RefCell<BTreeSet<&'static str>>,
-    jit: crate::jit::JitRegistry,
-}
-
-impl<'a> Cubins<'a> {
-    /// Creates a cubin loader wired to runtime JIT / override env vars (`SIPHON_JIT_DIR` /
-    /// `SIPHON_JIT_CACHE`). Returns a zero-overhead default loader when neither is set.
-    pub(crate) fn from_env() -> anyhow::Result<Self> {
-        Ok(Self {
-            replacements: None,
-            used: RefCell::default(),
-            jit: crate::jit::JitRegistry::from_env()?,
-        })
-    }
-
-    /// Creates a cubin loader tailored to `profile`.
-    ///
-    /// Precedence:
-    /// 1. Explicit `--kernels` / `SIPHON_JIT_DIR` / `SIPHON_JIT_CACHE` bundle if configured.
-    /// 2. Embedded AOT cubins when built with `--features aot-embed`.
-    /// 3. Default JIT-first mode: compiles/fetches all modules for `profile` in parallel via
-    ///    `siphon_kernels::KernelJitCache` (`~/.cache/siphon/laminar/`) and loads them through
-    ///    the generated `manifest.json`.
-    pub(crate) fn for_profile(
-        profile: &siphon_kernels::ModelKernelProfile,
-    ) -> anyhow::Result<Self> {
-        let env_jit = crate::jit::JitRegistry::from_env()?;
-        if env_jit.is_enabled() || cfg!(feature = "aot-embed") {
-            return Ok(Self {
-                replacements: None,
-                used: RefCell::default(),
-                jit: env_jit,
-            });
-        }
-        let target = current_cuda_target();
-        let cache = siphon_kernels::KernelJitCache::default_root();
-        let report = cache.build_for_profile(&target, profile, true)?;
-        if report.cache_misses > 0 {
-            eprintln!(
-                "[siphon-jit] compiled {misses}/{total} CUDA kernels for {target} ({profile}) in {ms} ms (cached at {dir})",
-                misses = report.cache_misses,
-                total = report.artifacts.len(),
-                target = report.target,
-                profile = report.profile,
-                ms = report.elapsed_ms,
-                dir = cache.root().display(),
-            );
-        }
-        let arch = runtime_arch_caps().arch_name();
-        let jit = crate::jit::JitRegistry::from_dir(&report.manifest_dir, &arch, Vec::new())?;
-        Ok(Self {
-            replacements: None,
-            used: RefCell::default(),
-            jit,
-        })
-    }
-
-    /// # Safety
-    ///
-    /// The replacement cubins must match the ABI and launch contracts of their named modules.
-    pub(crate) unsafe fn with_replacements(replacements: &'a BTreeMap<String, Vec<u8>>) -> Self {
-        Self {
-            replacements: Some(replacements),
-            used: RefCell::default(),
-            jit: crate::jit::JitRegistry::disabled(),
-        }
-    }
-
-    pub(crate) fn load(
-        &self,
-        ctx: &Arc<CudaContext>,
-        name: &'static str,
-        embedded: Option<&[u8]>,
-    ) -> anyhow::Result<Arc<CudaModule>> {
-        if let Some(bytes) = self.replacements.and_then(|map| map.get(name)) {
-            ensure!(
-                bytes.len() >= 64 && bytes.starts_with(b"\x7fELF"),
-                "{name}: expected a CUDA cubin (ELF file)"
-            );
-            self.used.borrow_mut().insert(name);
-            return load_module(ctx, name, bytes);
-        }
-        if let Some(module) = self.jit.load_module_override(ctx, name)? {
-            return Ok(module);
-        }
-        if let Some(bytes) = embedded {
-            return load_module(ctx, name, bytes);
-        }
-        // Default JIT-first fallback for single-module / standalone operator loads.
-        let target = current_cuda_target();
-        let arch = runtime_arch_caps().arch_name();
-        let cache = siphon_kernels::KernelJitCache::default_root();
-        let artifact = cache
-            .compile_cuda_module(&target, name)
-            .with_context(|| format!("JIT-compiling CUDA module `{name}` for {arch}"))?;
-        let bytes = std::fs::read(&artifact.artifact_path)
-            .with_context(|| format!("reading JIT cubin {}", artifact.artifact_path.display()))?;
-        load_module(ctx, name, &bytes)
-    }
-
-    /// Loads `fn_name`, checking for a per-function JIT/cubin/PTX override before falling back to
-    /// `default_module.load_function(fn_name)`.
-    pub(crate) fn load_function(
-        &self,
-        ctx: &Arc<CudaContext>,
-        default_module: &Arc<CudaModule>,
-        fn_name: &str,
-    ) -> anyhow::Result<CudaFunction> {
-        if self.jit.is_enabled()
-            && let Some(func) = self.jit.load_function_override(ctx, fn_name)?
-        {
-            return Ok(func);
-        }
-        default_module
-            .load_function(fn_name)
-            .with_context(|| format!("loading kernel {fn_name}"))
-    }
-
-    /// Applies `bytes` as `CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES` unless `manifest.json`
-    /// already overrode `max_dynamic_smem` for `fn_name`.
-    pub(crate) fn set_default_dynamic_smem(
-        &self,
-        fn_name: &str,
-        func: &CudaFunction,
-        bytes: usize,
-    ) -> anyhow::Result<()> {
-        if !self.jit.has_function_smem_override(fn_name) {
-            crate::ops::set_max_dynamic_smem(func, bytes)?;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn check_all_used(&self) -> anyhow::Result<()> {
-        if let Some(map) = self.replacements {
-            let used = self.used.borrow();
-            for name in map.keys() {
-                ensure!(used.contains(name.as_str()), "unknown model cubin {name:?}");
-            }
-        }
-        Ok(())
     }
 }
 
@@ -1970,64 +1285,6 @@ impl KernelArgs {
     }
 }
 
-/// 128-byte aligned `CUtensorMap` wrapper matching CUDA's `TensorMap` `__grid_constant__`
-/// parameter layout (2D TMA descriptors for Blackwell `sm_120a`).
-#[repr(C, align(128))]
-#[derive(Clone, Copy)]
-pub(crate) struct TensorMap(sys::CUtensorMap);
-
-impl Default for TensorMap {
-    fn default() -> Self {
-        // SAFETY: zero-initialized opaque descriptor; overwritten before kernel launch.
-        Self(unsafe { std::mem::zeroed() })
-    }
-}
-
-// SAFETY: `CUtensorMap` is a 128-byte plain-old-data descriptor passed by value via
-// `__grid_constant__`.
-unsafe impl cudarc::driver::DeviceRepr for TensorMap {}
-
-/// Encodes `[rows, row_bytes]` row-major `u8` device memory into a `SWIZZLE_64B` 2D TMA
-/// descriptor with box `[64, box_rows]`. Returns a zeroed placeholder on pre-Blackwell GPUs.
-pub(crate) fn encode_tma_2d(
-    ptr: u64,
-    rows: usize,
-    row_bytes: usize,
-    box_rows: u32,
-) -> anyhow::Result<TensorMap> {
-    if is_sm89_mode() {
-        return Ok(TensorMap::default());
-    }
-    let mut tmap = TensorMap::default();
-    let global_dim = [u64::try_from(row_bytes)?, u64::try_from(rows)?];
-    let global_strides = [u64::try_from(row_bytes)?];
-    let box_dim = [64u32, box_rows];
-    let element_strides = [1u32, 1u32];
-    // SAFETY: `ptr` is 16-byte aligned device memory of shape `[rows, row_bytes]` with
-    // `row_bytes % 16 == 0`, and all array lengths match `tensorRank = 2`.
-    let res = unsafe {
-        sys::cuTensorMapEncodeTiled(
-            &raw mut tmap.0,
-            sys::CUtensorMapDataType::CU_TENSOR_MAP_DATA_TYPE_UINT8,
-            2,
-            ptr as *mut c_void,
-            global_dim.as_ptr(),
-            global_strides.as_ptr(),
-            box_dim.as_ptr(),
-            element_strides.as_ptr(),
-            sys::CUtensorMapInterleave::CU_TENSOR_MAP_INTERLEAVE_NONE,
-            sys::CUtensorMapSwizzle::CU_TENSOR_MAP_SWIZZLE_64B,
-            sys::CUtensorMapL2promotion::CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
-            sys::CUtensorMapFloatOOBfill::CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE,
-        )
-    };
-    ensure!(
-        res == sys::CUresult::CUDA_SUCCESS,
-        "cuTensorMapEncodeTiled failed: {res:?} (ptr={ptr:#x}, rows={rows}, row_bytes={row_bytes}, box_rows={box_rows})"
-    );
-    Ok(tmap)
-}
-
 /// Captures the work queued by `enqueue` on `stream` into an uploaded CUDA graph, always
 /// ending stream capture even if `enqueue` fails so the stream remains usable.
 pub(crate) fn capture_graph(
@@ -2067,18 +1324,6 @@ impl<K> fmt::Debug for GraphCache<K> {
 impl<K: Eq + Hash> GraphCache<K> {
     pub fn clear(&mut self) {
         self.0.clear();
-    }
-
-    pub fn retain(&mut self, mut keep: impl FnMut(&K) -> bool) {
-        self.0.retain(|k, _| keep(k));
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    pub fn len(&self) -> usize {
-        self.0.len()
     }
 
     pub fn contains_key(&self, key: &K) -> bool {

@@ -2,8 +2,7 @@
 //!
 //! Maps `(EngineTarget, ModelKernelProfile)` onto the minimal set of [`KernelUnit`]s required
 //! for that engine and model checkpoint:
-//! - CUDA `ModelKernelProfile::All`: Mistral 5, canonical Muse Glimmer, and Inkling 2
-//!   `STDLIB_CUDA_MODULES` translation units.
+//! - CUDA `ModelKernelProfile::All`: Mistral 5 and canonical Muse Glimmer bundles.
 //! - CUDA `ModelKernelProfile::Inkling2` / `Mistral5` / `MuseGlimmer` / `GenericDense`:
 //!   selective subset skipping unused model suites.
 //! - Metal: canonical `stdlib/core/` bundles, `stdlib/mistral5.lam`, or model-synthesized
@@ -15,7 +14,7 @@ use anyhow::{Context as _, ensure};
 use laminar_core::dsl::{
     CANONICAL_CORE_KERNEL_NAMES, CanonicalAttentionKind, CanonicalBundleSpec, CanonicalKvPrecision,
     CanonicalMoeKind, CanonicalWeightPrecision, EpilogueOp, KernelBuilder, KernelProgram,
-    MISTRAL5_KERNEL_NAMES, QuantEncoding, STDLIB_CUDA_MODULES, TargetArch, embedded_program,
+    MISTRAL5_KERNEL_NAMES, QuantEncoding, TargetArch, embedded_program,
     emit_canonical_decoder_cuda_source, emit_canonical_decoder_metal_source, emit_metal_bundle,
     mistral5_suite_programs, select_canonical_decoder_programs,
 };
@@ -343,11 +342,6 @@ pub enum KernelUnit {
         /// Exact feature specification selecting canonical `laminar_*` kernels.
         spec: CanonicalBundleSpec,
     },
-    /// A self-contained CUDA stdlib module hosted in `laminar-core::dsl::STDLIB_CUDA_MODULES`.
-    StdlibCudaModule {
-        /// Canonical module stem (e.g. `"linear_fp8"`, `"megakernel"`).
-        stem: String,
-    },
 }
 
 impl KernelUnit {
@@ -355,9 +349,7 @@ impl KernelUnit {
     #[must_use]
     pub fn stem(&self) -> &str {
         match self {
-            Self::Programs { stem, .. }
-            | Self::CanonicalBundle { stem, .. }
-            | Self::StdlibCudaModule { stem } => stem,
+            Self::Programs { stem, .. } | Self::CanonicalBundle { stem, .. } => stem,
         }
     }
 
@@ -367,7 +359,6 @@ impl KernelUnit {
         match self {
             Self::Programs { programs, .. } => Some(programs),
             Self::CanonicalBundle { spec, .. } => Some(select_canonical_decoder_programs(&spec)),
-            Self::StdlibCudaModule { .. } => None,
         }
     }
 }
@@ -546,21 +537,13 @@ fn plan_cuda_units(
     arch: TargetArch,
 ) -> anyhow::Result<Vec<KernelUnit>> {
     match profile {
-        ModelKernelProfile::All => {
-            let mut units = vec![
-                bundle_unit("mistral5", MISTRAL5_KERNELS)?,
-                KernelUnit::CanonicalBundle {
-                    stem: "muse_glimmer".to_owned(),
-                    spec: canonical_bundle_spec_for_muse_glimmer(),
-                },
-            ];
-            for &stem in STDLIB_CUDA_MODULES {
-                units.push(KernelUnit::StdlibCudaModule {
-                    stem: stem.to_owned(),
-                });
-            }
-            Ok(units)
-        }
+        ModelKernelProfile::All => Ok(vec![
+            bundle_unit("mistral5", MISTRAL5_KERNELS)?,
+            KernelUnit::CanonicalBundle {
+                stem: "muse_glimmer".to_owned(),
+                spec: canonical_bundle_spec_for_muse_glimmer(),
+            },
+        ]),
         ModelKernelProfile::Qwen4(q4) => {
             let programs = synthesize_generic_dense_programs(
                 &GenericDenseProfile {
@@ -583,14 +566,12 @@ fn plan_cuda_units(
                 programs,
             }])
         }
-        ModelKernelProfile::Inkling2(_) => {
-            let mut units = Vec::with_capacity(STDLIB_CUDA_MODULES.len());
-            for &stem in STDLIB_CUDA_MODULES {
-                units.push(KernelUnit::StdlibCudaModule {
-                    stem: stem.to_owned(),
-                });
-            }
-            Ok(units)
+        ModelKernelProfile::Inkling2(ink) => {
+            let programs = synthesize_inkling2_portable_programs(ink, arch)?;
+            Ok(vec![KernelUnit::Programs {
+                stem: "siphon_inkling2".to_owned(),
+                programs,
+            }])
         }
         ModelKernelProfile::Mistral5(_) => Ok(vec![bundle_unit("mistral5", MISTRAL5_KERNELS)?]),
         ModelKernelProfile::MuseGlimmer(_) => Ok(vec![KernelUnit::CanonicalBundle {

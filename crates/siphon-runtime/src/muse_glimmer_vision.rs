@@ -6,7 +6,7 @@
 //! attention projections and `mlp.fc2`, W4A16 NVFP4 block-16 for `mlp.fc1`, BF16 for patch
 //! embedder, position table, norms, adapter, and projection) and dequantizes per-layer on GPU
 //! into a single 27.5 MiB BF16 scratch buffer before running Tensor-Core BF16 GEMM (`cuBLASLt`
-//! with `Linear` fallback).
+//! with canonical Laminar `laminar_gemm_bf16` fallback).
 //!
 //! Custom elementwise, dequantization, LayerNorm, 2D axial RoPE, FlashAttention-style variable-
 //! length bidirectional attention (`head_dim = 96`), pixel-shuffle, and weightless RMSNorm
@@ -41,10 +41,7 @@ use crate::{
     Gpu,
     gpu::KernelArgs,
     nvfp4_host::{parse_bf16_bytes, parse_nvfp4_slices},
-    ops::{
-        cublaslt::CublasLt,
-        linear::{Gemm, Linear},
-    },
+    ops::cublaslt::CublasLt,
 };
 
 /// Header-free CUDA C kernels for Muse Glimmer 1.5 vision encoding (compiled via NVRTC).
@@ -725,13 +722,98 @@ impl VisionScratch {
     }
 }
 
+/// Fallback canonical Laminar BF16 GEMM (`laminar_gemm_bf16`) used only when `libcublasLt.so`
+/// cannot be loaded dynamically at runtime.
+struct LaminarGemmFallback {
+    _module: Arc<CudaModule>,
+    gemm_bf16: CudaFunction,
+}
+
+impl LaminarGemmFallback {
+    fn load(gpu: &Gpu) -> Result<Self> {
+        let spec = siphon_kernels::CanonicalBundleSpec {
+            weight_precisions: vec![siphon_kernels::CanonicalWeightPrecision::Bf16],
+            kv_precision: siphon_kernels::CanonicalKvPrecision::Bf16,
+            attention_modes: Vec::new(),
+            moe: siphon_kernels::CanonicalMoeKind::None,
+            include_dflash: false,
+            include_nvfp4_embed: false,
+            include_mamba2: false,
+            include_frontier_ops: false,
+        };
+        let target = gpu.arch_caps().to_engine_target();
+        let cache = siphon_kernels::KernelJitCache::default_root();
+        let artifact = cache
+            .compile_canonical_cuda_bundle(&target, "vision_bf16_gemm", &spec)
+            .context("JIT-compiling canonical Laminar BF16 GEMM fallback for vision encoder")?;
+        let bytes = std::fs::read(&artifact.artifact_path).with_context(|| {
+            format!(
+                "reading JIT vision BF16 GEMM cubin {}",
+                artifact.artifact_path.display()
+            )
+        })?;
+        let module = crate::load_module(gpu.context(), "vision_bf16_gemm", &bytes)?;
+        let gemm_bf16 = module
+            .load_function("laminar_gemm_bf16")
+            .context("loading canonical laminar_gemm_bf16")?;
+        Ok(Self {
+            _module: module,
+            gemm_bf16,
+        })
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "standard BLAS GEMM parameters")]
+    fn gemm_bf16(
+        &self,
+        stream: &Arc<CudaStream>,
+        weight: &impl crate::DeviceIn<bf16>,
+        input: &impl crate::DeviceIn<bf16>,
+        out: &mut impl crate::DeviceOut<bf16>,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<()> {
+        let (grid_x, grid_y) = if m == 1 {
+            ((n as u32).div_ceil(4), 1)
+        } else {
+            ((n as u32).div_ceil(16), (m as u32).div_ceil(16))
+        };
+        let x_view = input.view();
+        let w_view = weight.view();
+        let mut y_view = out.view_mut();
+        let mut args = KernelArgs::default();
+        args.arg(x_view.device_ptr(stream).0)
+            .arg(w_view.device_ptr(stream).0)
+            .arg(y_view.device_ptr_mut(stream).0)
+            .arg(m as u32)
+            .arg(n as u32)
+            .arg(k as u32);
+        // SAFETY: exact ABI match for canonical `laminar_gemm_bf16(x, w, y, m, n, k)`.
+        unsafe {
+            args.launch(
+                stream,
+                &self.gemm_bf16,
+                LaunchConfig {
+                    grid_dim: (grid_x, grid_y, 1),
+                    block_dim: (128, 1, 1),
+                    shared_mem_bytes: 0,
+                },
+            )
+        }
+    }
+}
+
+enum VisionGemmBackend {
+    CublasLt(CublasLt),
+    Laminar(LaminarGemmFallback),
+}
+
 /// Native CUDA vision encoder for Meta Muse Glimmer 1.5.
 pub struct MuseGlimmerVisionCuda {
     stream: Arc<CudaStream>,
     cfg: MuseGlimmerVisionConfig,
     kernels: VisionKernels,
-    cublaslt: Option<CublasLt>,
-    linear: Option<Linear>,
+    gemm: VisionGemmBackend,
     patch_embedding: CudaSlice<bf16>,
     position_table: CudaSlice<bf16>,
     ln_pre_w: CudaSlice<bf16>,
@@ -780,11 +862,13 @@ impl MuseGlimmerVisionCuda {
         );
 
         let kernels = VisionKernels::compile(ctx)?;
-        let cublaslt = CublasLt::new(&stream).ok();
-        let linear = if cublaslt.is_none() {
-            Some(Linear::load(ctx).context("loading fallback Linear BF16 GEMM")?)
+        let gemm = if let Ok(lt) = CublasLt::new(&stream) {
+            VisionGemmBackend::CublasLt(lt)
         } else {
-            None
+            VisionGemmBackend::Laminar(
+                LaminarGemmFallback::load(gpu)
+                    .context("loading fallback canonical Laminar BF16 GEMM")?,
+            )
         };
 
         let h = cfg.hidden_size;
@@ -896,8 +980,7 @@ impl MuseGlimmerVisionCuda {
             stream,
             cfg,
             kernels,
-            cublaslt,
-            linear,
+            gemm,
             patch_embedding,
             position_table,
             ln_pre_w,
@@ -1049,8 +1132,7 @@ impl MuseGlimmerVisionCuda {
             stream,
             cfg,
             kernels,
-            cublaslt,
-            linear,
+            gemm,
             patch_embedding,
             position_table,
             ln_pre_w,
@@ -1083,8 +1165,7 @@ impl MuseGlimmerVisionCuda {
                 let mut emb = s.x.slice_mut(p0 * h..(p0 + pc) * h);
                 gemm_bf16(
                     stream,
-                    cublaslt.as_ref(),
-                    linear.as_ref(),
+                    gemm,
                     patch_embedding,
                     &patches_bf16.as_view(),
                     &mut emb,
@@ -1157,8 +1238,7 @@ impl MuseGlimmerVisionCuda {
                 run_linear(
                     stream,
                     kernels,
-                    cublaslt.as_ref(),
-                    linear.as_ref(),
+                    gemm,
                     &layer.q_proj,
                     w_bf16_scratch,
                     &xn_v,
@@ -1178,8 +1258,7 @@ impl MuseGlimmerVisionCuda {
                 run_linear(
                     stream,
                     kernels,
-                    cublaslt.as_ref(),
-                    linear.as_ref(),
+                    gemm,
                     &layer.k_proj,
                     w_bf16_scratch,
                     &xn_v,
@@ -1199,8 +1278,7 @@ impl MuseGlimmerVisionCuda {
                 run_linear(
                     stream,
                     kernels,
-                    cublaslt.as_ref(),
-                    linear.as_ref(),
+                    gemm,
                     &layer.v_proj,
                     w_bf16_scratch,
                     &xn_v,
@@ -1259,8 +1337,7 @@ impl MuseGlimmerVisionCuda {
                 run_linear(
                     stream,
                     kernels,
-                    cublaslt.as_ref(),
-                    linear.as_ref(),
+                    gemm,
                     &layer.proj,
                     w_bf16_scratch,
                     &ao_v,
@@ -1302,8 +1379,7 @@ impl MuseGlimmerVisionCuda {
                     run_linear(
                         stream,
                         kernels,
-                        cublaslt.as_ref(),
-                        linear.as_ref(),
+                        gemm,
                         &layer.fc1,
                         w_bf16_scratch,
                         &xn_v,
@@ -1325,8 +1401,7 @@ impl MuseGlimmerVisionCuda {
                     run_linear(
                         stream,
                         kernels,
-                        cublaslt.as_ref(),
-                        linear.as_ref(),
+                        gemm,
                         &layer.fc2,
                         w_bf16_scratch,
                         &wide_v,
@@ -1389,8 +1464,7 @@ impl MuseGlimmerVisionCuda {
             run_linear(
                 stream,
                 kernels,
-                cublaslt.as_ref(),
-                linear.as_ref(),
+                gemm,
                 adapter_fc1,
                 w_bf16_scratch,
                 &merged_v,
@@ -1412,8 +1486,7 @@ impl MuseGlimmerVisionCuda {
             run_linear(
                 stream,
                 kernels,
-                cublaslt.as_ref(),
-                linear.as_ref(),
+                gemm,
                 adapter_fc2,
                 w_bf16_scratch,
                 &a1_v,
@@ -1441,8 +1514,7 @@ impl MuseGlimmerVisionCuda {
                 run_linear(
                     stream,
                     kernels,
-                    cublaslt.as_ref(),
-                    linear.as_ref(),
+                    gemm,
                     vision_projection,
                     w_bf16_scratch,
                     &a2_v,
@@ -1501,8 +1573,7 @@ fn build_attn_tiles(cu_seqlens: &[u32]) -> Vec<u32> {
 #[expect(clippy::too_many_arguments, reason = "dispatches BF16 GEMM backend")]
 fn gemm_bf16(
     stream: &Arc<CudaStream>,
-    cublaslt: Option<&CublasLt>,
-    linear: Option<&Linear>,
+    gemm: &VisionGemmBackend,
     weight: &impl crate::DeviceIn<bf16>,
     input: &impl crate::DeviceIn<bf16>,
     out: &mut impl crate::DeviceOut<bf16>,
@@ -1510,11 +1581,10 @@ fn gemm_bf16(
     n: usize,
     k: usize,
 ) -> Result<()> {
-    if let Some(lt) = cublaslt {
-        return lt.gemm_bf16(stream, weight, input, out, m, n, k);
+    match gemm {
+        VisionGemmBackend::CublasLt(lt) => lt.gemm_bf16(stream, weight, input, out, m, n, k),
+        VisionGemmBackend::Laminar(lam) => lam.gemm_bf16(stream, weight, input, out, m, n, k),
     }
-    let lin = linear.context("neither cuBLASLt nor fallback Linear GEMM is available")?;
-    lin.gemm_bf16(stream, &mut [Gemm::new(weight, input, out)], m)
 }
 
 #[expect(
@@ -1524,8 +1594,7 @@ fn gemm_bf16(
 fn run_linear(
     stream: &Arc<CudaStream>,
     kernels: &VisionKernels,
-    cublaslt: Option<&CublasLt>,
-    linear: Option<&Linear>,
+    gemm: &VisionGemmBackend,
     weight: &VisionLinearWeight,
     w_bf16_scratch: &mut CudaSlice<bf16>,
     input: &impl crate::DeviceIn<bf16>,
@@ -1534,9 +1603,7 @@ fn run_linear(
 ) -> Result<()> {
     let (n, k) = weight.dims();
     match weight {
-        VisionLinearWeight::Bf16 { w, .. } => {
-            gemm_bf16(stream, cublaslt, linear, w, input, out, m, n, k)
-        }
+        VisionLinearWeight::Bf16 { w, .. } => gemm_bf16(stream, gemm, w, input, out, m, n, k),
         VisionLinearWeight::Mxfp8 {
             w_fp8, scale_inv, ..
         } => {
@@ -1550,17 +1617,7 @@ fn run_linear(
                 n as u32,
                 k as u32,
             )?;
-            gemm_bf16(
-                stream,
-                cublaslt,
-                linear,
-                &w_dst.as_view(),
-                input,
-                out,
-                m,
-                n,
-                k,
-            )
+            gemm_bf16(stream, gemm, &w_dst.as_view(), input, out, m, n, k)
         }
         VisionLinearWeight::Nvfp4 {
             w_packed,
@@ -1579,17 +1636,7 @@ fn run_linear(
                 n as u32,
                 k as u32,
             )?;
-            gemm_bf16(
-                stream,
-                cublaslt,
-                linear,
-                &w_dst.as_view(),
-                input,
-                out,
-                m,
-                n,
-                k,
-            )
+            gemm_bf16(stream, gemm, &w_dst.as_view(), input, out, m, n, k)
         }
     }
 }

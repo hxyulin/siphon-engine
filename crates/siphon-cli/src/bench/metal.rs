@@ -18,10 +18,9 @@ pub(super) fn run(args: &Args) -> Result<()> {
                 GenericMetalDecoderModel::load_with_options(&args.model_dir, load_opts)?;
             run_generic_decoder_bench(args, &mut model)
         }
-        other => bail!(
-            "macOS Metal `siphon bench` supports generic decoder models ({}); got '{}'",
+        ArchDispatch::Unsupported { arch, reason } => bail!(
+            "macOS Metal `siphon bench` supports generic decoder models ({}); got '{arch}': {reason}",
             ModelRegistry::supported_dense_arches().join(", "),
-            other.label()
         ),
     }
 }

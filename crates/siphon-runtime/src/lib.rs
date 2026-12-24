@@ -2,43 +2,13 @@
 //! Apple Silicon Metal on macOS), backed by Laminar JIT kernels from `siphon-kernels`.
 //!
 //! - On **Linux / Windows (CUDA)**: exports `Gpu`, `decoder_engine::GenericCudaDecoderModel`,
-//!   `dsv41`, and (when enabled via the default `inkling2` feature)
-//!   `weights::Weights`, `model::Model`, `spec::Speculator`, `vision::VisionTower`, and typed CUDA
-//!   ops.
+//!   `dsv41`, `muse_glimmer_vision`, and `ops::cublaslt`.
 //!   By default, zero GPU binaries are embedded — kernels are JIT-compiled and cached per model
 //!   on first run (or loaded from a separate `--kernels` bundle). Pass `--features aot-embed`
 //!   to embed compiled cubins at build time.
 //! - On **macOS (Apple Silicon Metal)**: exports `metal::MetalRuntime`, compiling and caching
 //!   Laminar's canonical `stdlib/core/` and `stdlib/mistral5.lam` Metal suites via macOS's
 //!   system Metal framework.
-//!
-//! # Example
-//!
-//! ```no_run
-//! # #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "inkling2"))]
-//! # mod linux {
-//! # use siphon as siphon_engine;
-//! use siphon_runtime::{
-//!     Gpu,
-//!     model::{DEFAULT_PREFILL_CHUNK, Model, PrefillLogits},
-//!     weights::Weights,
-//! };
-//! use siphon_engine::{Checkpoint, TextConfig};
-//! use std::path::Path;
-//!
-//! fn first_two_tokens(model_dir: &Path, prompt: &[u32]) -> anyhow::Result<[u32; 2]> {
-//!     let gpu = Gpu::new(0)?;
-//!     let checkpoint = Checkpoint::open(model_dir)?;
-//!     let config = TextConfig::load(model_dir)?;
-//!     let weights = Weights::load(&checkpoint, &config, gpu.stream())?;
-//!     let passes = config.loop_config.num_passes;
-//!     let mut model = Model::new(&gpu, config, weights, passes, prompt.len() + 2)?;
-//!     let first = model.prefill(prompt, DEFAULT_PREFILL_CHUNK, PrefillLogits::Last)?;
-//!     let second = model.step(first, None)?;
-//!     Ok([first, second])
-//! }
-//! # }
-//! ```
 
 pub mod absvq;
 pub mod decoder_engine;
@@ -71,26 +41,16 @@ pub mod metal;
 #[cfg(target_os = "macos")]
 pub mod turboquant_metal;
 
-#[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "inkling2"))]
-pub mod draft;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod gpu;
-#[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "inkling2"))]
-pub mod model;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub mod muse_glimmer_vision;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub mod ops;
-#[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "inkling2"))]
-pub mod spec;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub mod turboquant_cuda;
-#[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "inkling2"))]
-pub mod vision;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub mod vmm;
-#[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "inkling2"))]
-pub mod weights;
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub use gpu::{

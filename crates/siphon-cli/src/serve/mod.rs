@@ -223,7 +223,7 @@ fn validate_arch_options(args: &Args, model_config: &siphon::ModelConfig) -> any
     if args.backend == Backend::Cuda && !caps.serve_cuda {
         anyhow::bail!(
             "architecture '{}' does not have a native CUDA backend yet \
-             (supported CUDA architectures: inkling2, qwen4_moe, mistral5, muse_glimmer, deepseek)",
+             (supported CUDA architectures: llama, qwen2, qwen3, gemma2, gemma3, mistral, mistral5, muse_glimmer, nemotron_h, deepseek_v41)",
             model_config.arch()
         );
     }

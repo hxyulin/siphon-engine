@@ -15,7 +15,7 @@ use laminar_core::{
     codegen_rust::{HostCodegenTarget, emit_rust_bindings},
     dsl::{
         KernelProgram, emit_canonical_decoder_cuda_source, emit_canonical_decoder_metal_source,
-        emit_cpu, emit_cuda_bundle, emit_cuda_stdlib_module, emit_metal_bundle, emit_vulkan,
+        emit_cpu, emit_cuda_bundle, emit_metal_bundle, emit_vulkan,
         select_canonical_decoder_programs,
     },
     lang::graph_ast::LamModule,
@@ -80,7 +80,6 @@ pub fn emit_sources_with_recipes(
                         };
                     }
                 }
-                KernelUnit::StdlibCudaModule { .. } => {}
             }
         }
     }
@@ -139,14 +138,6 @@ pub fn render_unit_source(
                 Ok(combined)
             }
         },
-        KernelUnit::StdlibCudaModule { stem } => {
-            ensure!(
-                backend == EngineBackend::Cuda,
-                "StdlibCudaModule `{stem}` is only valid for CUDA backend"
-            );
-            emit_cuda_stdlib_module(stem, arch)
-                .with_context(|| format!("laminar emit_cuda_stdlib_module({stem}, {arch})"))
-        }
         KernelUnit::Programs { stem, programs } => match backend {
             EngineBackend::Cuda => emit_cuda_bundle(programs, arch)
                 .with_context(|| format!("laminar emit_cuda_bundle({stem}, {arch})")),

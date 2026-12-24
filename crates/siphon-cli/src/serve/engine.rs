@@ -30,7 +30,7 @@
 //!
 //! Each request picks its tokens greedily or by sampling with its own [`Sampling`]. A
 //! sampled token depends only on the logits, the request's seed and the token's position
-//! (see `siphon_runtime::ops::sample`), and speculation keeps a draft only when it equals the
+//! sampling parameters, and speculation keeps a draft only when it equals the
 //! token the target samples at that position. So sampling keeps the batching property: a
 //! request with a seed gets the same tokens alone or in a batch.
 
@@ -58,7 +58,7 @@ pub struct Job {
     pub prompt: Vec<u32>,
     /// The prompt's images, in prompt order.
     pub images: Images,
-    /// The prompt's prefix cache key ([`siphon_runtime::spec::Prompt`]) when it has images;
+    /// The prompt's prefix cache key when it has images;
     /// a prompt without them is its own key.
     key: Option<Vec<u32>>,
     /// Tokens to generate at most, the stop token excluded.
@@ -846,8 +846,6 @@ mod batch;
 pub use batch::start_continuous_batch as start_batch_model;
 mod common;
 mod dp;
-#[cfg(any(target_os = "linux", target_os = "windows"))]
-mod inkling2;
 pub mod registry;
 pub use registry::{ArchDispatch, ModelRegistry};
 
@@ -1034,8 +1032,8 @@ fn start_single(
                 ArchDispatch::GenericDecoder(spec) => {
                     registry::start_generic_rocm(options, stop, &spec)
                 }
-                other => anyhow::bail!(
-                    "ROCm serving currently supports generic decoder checkpoints (got {other:?})"
+                ArchDispatch::Unsupported { arch, reason } => anyhow::bail!(
+                    "ROCm serving currently supports generic decoder checkpoints (got '{arch}': {reason})"
                 ),
             };
         }
@@ -1047,8 +1045,8 @@ fn start_single(
 
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     {
+        let _ = (warmup, calibrate);
         match ModelRegistry::resolve_dir(&options.model_dir)? {
-            ArchDispatch::Inkling2 => inkling2::start(options, stop, warmup, calibrate),
             ArchDispatch::GenericDecoder(spec) => {
                 registry::start_generic_cuda(options, stop, &spec)
             }
@@ -1070,13 +1068,6 @@ fn start_single(
             }
             ArchDispatch::Unsupported { arch, reason } => {
                 anyhow::bail!("unsupported Metal model architecture '{arch}': {reason}")
-            }
-            other @ ArchDispatch::Inkling2 => {
-                anyhow::bail!(
-                    "macOS Metal `siphon serve` supports generic decoder models ({}); got '{}'",
-                    ModelRegistry::supported_dense_arches().join(", "),
-                    other.label()
-                )
             }
         }
     }

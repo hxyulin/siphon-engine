@@ -216,18 +216,6 @@ impl SchedulerMetrics {
         *total_time += elapsed;
     }
 
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
-    pub fn prefix_hit(&self, tier: siphon_runtime::spec::PrefixTier, tokens: usize, seconds: f64) {
-        let index = match tier {
-            siphon_runtime::spec::PrefixTier::Slot => 0,
-            siphon_runtime::spec::PrefixTier::Host => 1,
-            siphon_runtime::spec::PrefixTier::Disk => 2,
-        };
-        let (total_tokens, total_seconds) = &mut self.state().prefix_hits[index];
-        *total_tokens += tokens as u64;
-        *total_seconds += seconds;
-    }
-
     pub fn speculation(&self, proposed: usize, accepted: usize, fallback_steps: usize) {
         let mut state = self.state();
         state.proposed += proposed as u64;

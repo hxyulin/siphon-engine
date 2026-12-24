@@ -1,8 +1,7 @@
 //! Architecture auto-dispatch registry (`ModelRegistry` / `ArchDispatch`) backed by
 //! [`siphon::DecoderArchSpec::from_hf_config_json`].
 //!
-//! Routes flagship non-dense-GQA Siphon models (`inkling2`) to their bespoke high-performance
-//! path while automatically dispatching all generic decoder checkpoints (`llama`, `qwen2`,
+//! Automatically dispatches all supported generic decoder checkpoints (`llama`, `qwen2`,
 //! `qwen3`, `gemma2`, `gemma3`, `mistral`, `muse_glimmer`, `nemotron_h`, `mistral5`,
 //! `deepseek_v41`) through [`siphon_runtime::decoder_engine::GenericDecoderEngine`].
 
@@ -20,8 +19,6 @@ use crate::serve::log::log;
 /// Resolved serving/benchmark execution route for a checkpoint directory or `config.json`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ArchDispatch {
-    /// Flagship Thinking Machines Lab Inkling 2 Mini runtime.
-    Inkling2,
     /// Generic static-dispatch decoder (`llama`, `qwen2`, `qwen3`, `gemma2`, `gemma3`, `mistral`,
     /// `muse_glimmer`, `nemotron_h`, `mistral5`, `deepseek_v41`).
     GenericDecoder(Box<DecoderArchSpec>),
@@ -40,7 +37,6 @@ impl ArchDispatch {
     #[must_use]
     pub fn label(&self) -> &str {
         match self {
-            Self::Inkling2 => "inkling2",
             Self::GenericDecoder(spec) => spec.arch_name.as_str(),
             Self::Unsupported { arch, .. } => arch.as_str(),
         }
@@ -80,30 +76,26 @@ impl ModelRegistry {
         Ok(Self::resolve_arch_spec(spec))
     }
 
-    /// Maps a validated [`DecoderArchSpec`] to its flagship or generic [`ArchDispatch`] route.
+    /// Maps a validated [`DecoderArchSpec`] to its [`ArchDispatch`] route.
     #[must_use]
     pub fn resolve_arch_spec(spec: DecoderArchSpec) -> ArchDispatch {
-        match spec.arch_name.as_str() {
-            "inkling2" => ArchDispatch::Inkling2,
-            _ if spec.is_generic_decoder_supported() => {
-                ArchDispatch::GenericDecoder(Box::new(spec))
-            }
-            _ => {
-                let reason = if spec.has_moe() {
-                    format!(
-                        "architecture `{}` uses MoE layers not yet supported by GenericDecoderEngine",
-                        spec.arch_name
-                    )
-                } else {
-                    format!(
-                        "architecture `{}` uses non-dense-GQA layers not yet supported by GenericDecoderEngine",
-                        spec.arch_name
-                    )
-                };
-                ArchDispatch::Unsupported {
-                    arch: spec.arch_name,
-                    reason,
-                }
+        if spec.is_generic_decoder_supported() {
+            ArchDispatch::GenericDecoder(Box::new(spec))
+        } else {
+            let reason = if spec.has_moe() {
+                format!(
+                    "architecture `{}` uses MoE layers not yet supported by GenericDecoderEngine",
+                    spec.arch_name
+                )
+            } else {
+                format!(
+                    "architecture `{}` uses non-dense-GQA layers not yet supported by GenericDecoderEngine",
+                    spec.arch_name
+                )
+            };
+            ArchDispatch::Unsupported {
+                arch: spec.arch_name,
+                reason,
             }
         }
     }

@@ -179,7 +179,6 @@ impl KernelJitCache {
                         };
                     }
                 }
-                KernelUnit::StdlibCudaModule { .. } => {}
             }
         }
 

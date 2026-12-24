@@ -15,45 +15,12 @@ exclude = ["/tests/"]
 targets = ["x86_64-unknown-linux-gnu"]
 
 [features]
-default = ["inkling2"]
-# Legacy Inkling 2 runtime silo (`model`, `spec`, `draft`, `weights`, Inkling-only `ops/*`, and legacy bins).
-inkling2 = []
 # Opt-in AOT compilation & static embedding of all CUDA cubins into the binary.
 # Without this feature (the default), Siphon builds with zero embedded GPU binaries and
 # JIT-compiles/caches kernels on demand (or loads a separate `--kernels` bundle).
 aot-embed = []
 # Opt-in cross-platform Vulkan 1.3 compute backend via `laminar-runtime` (`ash` dynamic loading).
 vulkan = ["laminar-runtime/vulkan", "siphon-kernels/vulkan"]
-
-[[bin]]
-name = "bench"
-path = "src/bin/bench.rs"
-required-features = ["inkling2"]
-
-[[bin]]
-name = "dspark"
-path = "src/bin/dspark.rs"
-required-features = ["inkling2"]
-
-[[bin]]
-name = "eval"
-path = "src/bin/eval.rs"
-required-features = ["inkling2"]
-
-[[bin]]
-name = "parity"
-path = "src/bin/parity.rs"
-required-features = ["inkling2"]
-
-[[bin]]
-name = "smallm"
-path = "src/bin/smallm.rs"
-required-features = ["inkling2"]
-
-[[bin]]
-name = "vision"
-path = "src/bin/vision.rs"
-required-features = ["inkling2"]
 
 [dependencies]
 anyhow.workspace = true
