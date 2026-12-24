@@ -59,17 +59,22 @@ fn resolve_target(target_cuda: bool) -> (String, bool, bool, bool, bool) {
         Some((cc, _)) if cc == "8.0" => "sm_80".to_owned(),
         Some((cc, _)) if cc == "8.6" => "sm_86".to_owned(),
         Some((cc, _)) if cc == "8.9" => "sm_89".to_owned(),
+        Some((cc, _)) if cc == "9.0" => "sm_90a".to_owned(),
+        Some((cc, _)) if cc == "10.0" || cc == "10.3" => "sm_100a".to_owned(),
         Some((cc, _)) if cc == "12.0" => "sm_120a".to_owned(),
         Some((cc, _)) if cc == "12.1" => "sm_121a".to_owned(),
         Some((cc, _)) => format!("sm_{}", cc.replace('.', "")),
         None => "sm_120a".to_owned(),
     });
-    let is_blackwell = matches!(arch.as_str(), "sm_120a" | "sm_121a");
+    // Only consumer/pro Blackwell (`sm_120a`/`sm_121a`) supports `mma.sync.kind::mxf4nvf4.block_scale`.
+    // Datacenter Hopper (`sm_90a`), Datacenter Blackwell (`sm_100a`/`sm_103a`), Ada (`sm_89`),
+    // and Ampere (`sm_80`/`sm_86`) stay in `sm89` mode so they never emit `sm_120a`-only PTX.
+    let is_sm120_blackwell = matches!(arch.as_str(), "sm_120a" | "sm_121a");
     let cublas_fallback = !matches!(
         arch.as_str(),
-        "sm_120a" | "sm_121a" | "sm_89" | "sm_86" | "sm_80"
+        "sm_120a" | "sm_121a" | "sm_100a" | "sm_103a" | "sm_90a" | "sm_89" | "sm_86" | "sm_80"
     );
-    let sm89 = !is_blackwell;
+    let sm89 = !is_sm120_blackwell;
     let cluster16 = if sm89 || arch == "sm_121a" {
         false
     } else {

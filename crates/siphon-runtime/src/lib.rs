@@ -103,7 +103,7 @@ pub mod weights;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub use gpu::{
     BLOCK_SCALED_MMA, DeviceIn, DeviceOut, Gpu, GpuArchCaps, HostMapped, MemoryUse,
-    runtime_arch_caps, runtime_block_scaled_mma,
+    RuntimeArchCaps, runtime_arch_caps, runtime_block_scaled_mma,
 };
 #[doc(hidden)]
 #[cfg(any(target_os = "linux", target_os = "windows"))]

@@ -10,16 +10,17 @@ use siphon::{
 };
 use siphon_kernels::CanonicalKvPrecision;
 
-use super::StageRange;
+use super::{DecoderLoadOptions, StageRange, apply_rope_and_kv_append_host, run_gqa_attn_host};
 use crate::{
     kv_pool::SwaPrefixSnapshot,
     linear_weights::{
         DeviceBuffer, GenericFfnWeights, GenericLayerWeights, LayerKvCache, LinearQuantFormat,
-        LinearWeight,
+        LinearWeight, Nvfp4Linear,
     },
+    lora::{LoraAdapter, LoraTargetModule},
     weight_loader::{
-        DeviceAllocator, ShardIndex, load_bf16_vec, load_logit4, load_target_layer_weights_sharded,
-        load_weight_matrix,
+        DeviceAllocator, HostEmbedTable, ShardIndex, load_bf16_vec, load_logit4, load_nvfp4_linear,
+        load_target_layer_weights_sharded, load_weight_matrix,
     },
 };
 
@@ -83,6 +84,487 @@ impl AttnGeom {
             QkNormSpec::Weightless { eps, .. } => eps,
             _ => fallback,
         }
+    }
+}
+
+/// Flattened Mamba-2 recurrent mixer geometry derived from [`MixerSpec::Mamba2`].
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Mamba2Geom {
+    pub d_inner: usize,
+    pub conv_dim: usize,
+    pub proj_dim: usize,
+    pub conv_slot_bytes: usize,
+    pub ssm_slot_bytes: usize,
+}
+
+impl Mamba2Geom {
+    /// Computes Mamba-2 scratch and per-slot recurrent state footprints.
+    #[inline]
+    #[must_use]
+    pub(super) const fn new(
+        num_heads: usize,
+        head_dim: usize,
+        ssm_state_size: usize,
+        n_groups: usize,
+        conv_kernel: usize,
+    ) -> Self {
+        let d_inner = num_heads * head_dim;
+        let conv_dim = d_inner + 2 * n_groups * ssm_state_size;
+        let proj_dim = d_inner + conv_dim + num_heads;
+        let state_len = conv_kernel.saturating_sub(1);
+        let conv_slot_bytes = conv_dim * state_len * 4;
+        let ssm_slot_bytes = num_heads * head_dim * ssm_state_size * 4;
+        Self {
+            d_inner,
+            conv_dim,
+            proj_dim,
+            conv_slot_bytes,
+            ssm_slot_bytes,
+        }
+    }
+}
+
+/// Flattened Gated Delta Product (GDP) mixer geometry derived from [`MixerSpec::Gdp`].
+#[derive(Clone, Copy, Debug)]
+pub(super) struct GdpGeom {
+    pub out_dim: usize,
+    pub conv_dim: usize,
+    pub qkv_stride: usize,
+    pub db_stride: usize,
+    pub conv_slot_bytes: usize,
+    pub ssm_slot_bytes: usize,
+}
+
+impl GdpGeom {
+    /// Computes GDP projection strides and per-slot recurrent state footprints.
+    #[inline]
+    #[must_use]
+    pub(super) const fn new(
+        n_qk_heads: usize,
+        n_v_heads: usize,
+        qk_head_dim: usize,
+        v_head_dim: usize,
+        conv_kernel_size: usize,
+        num_householder: usize,
+    ) -> Self {
+        let q_dim = n_qk_heads * qk_head_dim;
+        let k_dim = n_qk_heads * num_householder * qk_head_dim;
+        let v_dim = n_v_heads * num_householder * v_head_dim;
+        let out_dim = n_v_heads * v_head_dim;
+        let conv_dim = q_dim + k_dim + v_dim;
+        let qkv_stride = conv_dim + out_dim;
+        let db_stride = n_v_heads * (1 + num_householder);
+        let state_len = conv_kernel_size.saturating_sub(1);
+        let conv_slot_bytes = conv_dim * state_len * 4;
+        let ssm_slot_bytes = n_v_heads * v_head_dim * qk_head_dim * 4;
+        Self {
+            out_dim,
+            conv_dim,
+            qkv_stride,
+            db_stride,
+            conv_slot_bytes,
+            ssm_slot_bytes,
+        }
+    }
+}
+
+/// Returns `true` when `pos_enc` is full-dimension RoPE (`partial_rotary_factor == 1.0`).
+#[inline]
+#[must_use]
+#[cfg_attr(
+    not(any(
+        target_os = "linux",
+        target_os = "windows",
+        target_os = "macos",
+        feature = "vulkan"
+    )),
+    expect(dead_code, reason = "used by GPU backends")
+)]
+pub(super) fn is_full_rope(pos_enc: &PosEncSpec) -> bool {
+    matches!(
+        *pos_enc,
+        PosEncSpec::Rope {
+            partial_rotary_factor,
+            ..
+        } if (partial_rotary_factor - 1.0).abs() < 1e-6
+    )
+}
+
+/// Bucketed Split-K partition count (`1` for `pos0 < 128`, `8` for `128..1024`, `16` for `>= 1024`)
+/// used by persistent `M=1` decode graphs on Vulkan and ROCm so graphs rebuild at most twice.
+#[inline]
+#[must_use]
+#[cfg_attr(
+    not(any(feature = "vulkan", target_os = "linux")),
+    expect(dead_code, reason = "used by Vulkan and ROCm backends")
+)]
+pub(super) const fn bucketed_attn_splits_16(pos0: usize) -> u32 {
+    if pos0 < 128 {
+        1
+    } else if pos0 < 1024 {
+        8
+    } else {
+        16
+    }
+}
+
+/// Embedding table backed either by zero-VRAM host RAM or a device-resident NVFP4 gather table.
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "windows", target_os = "macos")),
+    expect(dead_code, reason = "used by CUDA and Metal backends")
+)]
+pub(super) enum DeviceEmbedTable<B> {
+    Host(HostEmbedTable),
+    GpuNvfp4(Nvfp4Linear<B>),
+}
+
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "windows", target_os = "macos")),
+    expect(dead_code, reason = "used by CUDA and Metal backends")
+)]
+impl<B: DeviceBuffer> DeviceEmbedTable<B> {
+    /// Loads the embedding table for `stage` if `stage.has_embed`, selecting GPU NVFP4 when
+    /// `allow_gpu_nvfp4` is `true` and [`can_use_gpu_nvfp4_embed`] succeeds.
+    pub(super) fn load_for_stage<A: DeviceAllocator<Buf = B>>(
+        index: &ShardIndex,
+        alloc: &A,
+        spec: &DecoderArchSpec,
+        scheme: &WeightNameScheme,
+        stage: StageRange,
+        allow_gpu_nvfp4: bool,
+    ) -> Result<Option<Self>> {
+        if !stage.has_embed {
+            return Ok(None);
+        }
+        let embed_name = scheme.embed_name();
+        if allow_gpu_nvfp4 && can_use_gpu_nvfp4_embed(index, spec, &embed_name) {
+            Ok(Some(Self::GpuNvfp4(load_nvfp4_linear(
+                index,
+                alloc,
+                &embed_name,
+                spec.vocab,
+                spec.hidden,
+            )?)))
+        } else {
+            Ok(Some(Self::Host(HostEmbedTable::load(
+                index,
+                &embed_name,
+                spec.vocab,
+                spec.hidden,
+            )?)))
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(super) const fn is_gpu_nvfp4(&self) -> bool {
+        matches!(self, Self::GpuNvfp4(_))
+    }
+
+    #[inline]
+    #[must_use]
+    pub(super) fn gpu_byte_len(&self) -> usize {
+        match self {
+            Self::GpuNvfp4(e) => e.byte_len(),
+            Self::Host(_) => 0,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "windows")),
+        expect(dead_code, reason = "used by CUDA backend logging")
+    )]
+    pub(super) fn host_byte_len(&self) -> usize {
+        match self {
+            Self::Host(e) => e.host_byte_len(),
+            Self::GpuNvfp4(_) => 0,
+        }
+    }
+}
+
+/// Loads a host-resident [`HostEmbedTable`] for `stage` when `stage.has_embed` is `true`.
+pub(super) fn load_host_embed_for_stage(
+    index: &ShardIndex,
+    spec: &DecoderArchSpec,
+    scheme: &WeightNameScheme,
+    stage: StageRange,
+) -> Result<Option<HostEmbedTable>> {
+    if stage.has_embed {
+        Ok(Some(HostEmbedTable::load(
+            index,
+            &scheme.embed_name(),
+            spec.vocab,
+            spec.hidden,
+        )?))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Validates stage-level load options shared across backends.
+pub(super) fn validate_stage_load_opts(
+    opts: DecoderLoadOptions<'_>,
+    stage: StageRange,
+    require_device_zero: bool,
+    backend_name: &str,
+) -> Result<()> {
+    ensure!(
+        opts.dflash_dir.is_none() || stage.is_full(),
+        "DFlash-2 speculative drafter requires a full single-stage model"
+    );
+    if require_device_zero {
+        ensure!(
+            opts.device_ordinal == 0,
+            "{backend_name} supports device_ordinal == 0, got {}",
+            opts.device_ordinal
+        );
+    }
+    Ok(())
+}
+
+/// Returns `true` when `adapter` targets `gate_proj` or `up_proj`, requiring separate MLP
+/// gate/up scratch buffers instead of a fused NVFP4 SwiGLU kernel.
+#[must_use]
+pub(super) fn lora_needs_sep_mlp(adapter: Option<&LoraAdapter>) -> bool {
+    adapter.is_some_and(|la| {
+        la.layers
+            .keys()
+            .any(|(_, m)| matches!(m, LoraTargetModule::GateProj | LoraTargetModule::UpProj))
+    })
+}
+
+/// Validates `dst_len` for [`super::DecoderBackend::read_hidden_bf16`] and returns `n_toks * hidden * 2`.
+#[inline]
+pub(super) fn validate_read_hidden_bf16(
+    n_toks: usize,
+    hidden: usize,
+    dst_len: usize,
+) -> Result<usize> {
+    let bytes = n_toks * hidden * 2;
+    ensure!(
+        dst_len == bytes,
+        "read_hidden_bf16 dst len {dst_len} != expected {bytes}"
+    );
+    Ok(bytes)
+}
+
+/// Resolves `(rows, row_idx_start)` for LM-head projection (`all_rows_logits` vs last token only).
+#[inline]
+#[must_use]
+#[cfg_attr(
+    not(any(
+        target_os = "linux",
+        target_os = "windows",
+        target_os = "macos",
+        feature = "vulkan"
+    )),
+    expect(dead_code, reason = "used by decoder backends")
+)]
+pub(super) const fn resolve_logits_rows(n_toks: usize, all_rows_logits: bool) -> (usize, usize) {
+    if all_rows_logits {
+        (n_toks, 0)
+    } else {
+        (1, n_toks - 1)
+    }
+}
+
+/// Converts packed little-endian bytes (`len % 4 == 0`) into a `Vec<f32>`.
+#[inline]
+#[must_use]
+pub(super) fn le_bytes_to_f32_vec(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
+        .collect()
+}
+
+/// Converts packed little-endian bytes (`len % 4 == 0`) into a `Vec<u32>`.
+#[inline]
+#[must_use]
+pub(super) fn le_bytes_to_u32_vec(bytes: &[u8]) -> Vec<u32> {
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| u32::from_le_bytes(*c))
+        .collect()
+}
+
+/// Converts packed little-endian bytes (`len % 2 == 0`) into a `Vec<u16>`.
+#[inline]
+#[must_use]
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "windows", test)),
+    expect(dead_code, reason = "used by CUDA and ROCm DFlash-2 host selector")
+)]
+pub(super) fn le_bytes_to_u16_vec(bytes: &[u8]) -> Vec<u16> {
+    bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes(*c))
+        .collect()
+}
+
+/// Emits the standard getter and snapshot-layout methods shared by every [`super::DecoderBackend`]
+/// implementation (`arch_spec`, `total_weight_bytes`, `max_batch_limit`, `stage_range`, and
+/// optionally `kv_mode`, `lora`, `forward_chunk` / `forward_hidden_chunk`, and snapshot layout).
+macro_rules! impl_decoder_backend_basics {
+    (
+        name: $name:expr,
+        max_batch: $max_batch:expr,
+        kv_layout: $kv_layout:ident
+        $(, kv_mode: $kv_mode_field:ident)?
+        $(, lora: $lora_flag:tt)?
+        $(, forward_impl: $fwd:ident $(, extra_arg: $extra:expr)? )?
+        $(,)?
+    ) => {
+        fn backend_name(&self) -> &'static str {
+            $name
+        }
+
+        fn arch_spec(&self) -> &DecoderArchSpec {
+            &self.spec
+        }
+
+        fn total_weight_bytes(&self) -> usize {
+            self.total_weight_bytes
+        }
+
+        fn max_batch_limit(&self) -> usize {
+            $max_batch
+        }
+
+        fn stage_range(&self) -> StageRange {
+            self.stage
+        }
+
+        $(
+            fn kv_mode(&self) -> DecoderKvMode {
+                self.$kv_mode_field
+            }
+        )?
+
+        $(
+            impl_decoder_backend_basics!(@lora $lora_flag);
+        )?
+
+        $(
+            fn forward_chunk(
+                &mut self,
+                tokens: &[u32],
+                kv_mode: DecoderKvAddressing<'_>,
+                compute_logits: bool,
+                all_rows_logits: bool,
+                run_argmax: bool,
+            ) -> Result<()> {
+                self.$fwd(
+                    StageInput::Tokens(tokens),
+                    tokens.len(),
+                    kv_mode,
+                    compute_logits,
+                    all_rows_logits,
+                    run_argmax
+                    $(, $extra)?
+                )
+            }
+
+            fn forward_hidden_chunk(
+                &mut self,
+                input: StageInput<'_>,
+                n_toks: usize,
+                kv_mode: DecoderKvAddressing<'_>,
+                compute_logits: bool,
+                all_rows_logits: bool,
+                run_argmax: bool,
+            ) -> Result<()> {
+                self.$fwd(
+                    input,
+                    n_toks,
+                    kv_mode,
+                    compute_logits,
+                    all_rows_logits,
+                    run_argmax
+                    $(, $extra)?
+                )
+            }
+        )?
+
+        impl_decoder_backend_basics!(@snapshots $kv_layout);
+    };
+    (@lora true) => {
+        fn has_lora(&self) -> bool {
+            self.lora.is_some()
+        }
+
+        fn set_lora_token_mask(&mut self, mask: Option<&[bool]>) {
+            self.lora_token_mask = mask.map(<[bool]>::to_vec);
+        }
+    };
+    (@snapshots monolithic) => {
+        fn swa_snapshot_layout(&self, _slot: usize) -> (usize, usize) {
+            swa_snapshot_layout(&self.kv_caches, self.swa_slot_bytes)
+        }
+
+        fn mamba_snapshot_layout(&self, _slot: usize) -> Vec<(usize, usize)> {
+            mamba_snapshot_layout(&self.kv_caches)
+        }
+    };
+    (@snapshots per_slot) => {
+        fn swa_snapshot_layout(&self, _slot: usize) -> (usize, usize) {
+            per_slot_swa_snapshot_layout(&self.kv_caches, self.swa_slot_bytes)
+        }
+
+        fn mamba_snapshot_layout(&self, _slot: usize) -> Vec<(usize, usize)> {
+            per_slot_mamba_snapshot_layout(&self.kv_caches)
+        }
+    };
+}
+
+pub(super) use impl_decoder_backend_basics;
+
+/// Runs host QK-norm/RoPE/KV-append and optional host GQA attention directly on BF16 byte slices.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "runs host QK-norm/RoPE/KV-append and optional host GQA attention on byte slices"
+)]
+#[cfg_attr(
+    not(any(feature = "vulkan", target_os = "linux", target_os = "windows")),
+    expect(
+        dead_code,
+        reason = "used by Vulkan, ROCm, and CUDA host fallback paths"
+    )
+)]
+pub(super) fn run_host_kv_and_attn_slices(
+    q_slice: &mut [u8],
+    k_slice: &mut [u8],
+    v_slice: &[u8],
+    key_cache: &mut [u8],
+    val_cache: &mut [u8],
+    gate_slice: Option<&[u8]>,
+    attn_out_slice: Option<&mut [u8]>,
+    pos0: usize,
+    n_toks: usize,
+    g: AttnGeom,
+    pos_enc: &PosEncSpec,
+    q_norm: Option<&[u8]>,
+    k_norm: Option<&[u8]>,
+    kv_cap: usize,
+    is_ring: bool,
+) {
+    apply_rope_and_kv_append_host(
+        q_slice, k_slice, v_slice, key_cache, val_cache, pos0, n_toks, g.n_q, g.n_kv, g.head_dim,
+        g.qk_norm, q_norm, k_norm, pos_enc, kv_cap, is_ring,
+    );
+    if let Some(out_slice) = attn_out_slice {
+        run_gqa_attn_host(
+            q_slice, key_cache, val_cache, gate_slice, out_slice, pos0, n_toks, g.n_q, g.n_kv,
+            g.head_dim, g.scale, g.window, kv_cap, is_ring,
+        );
     }
 }
 
@@ -249,34 +731,36 @@ impl DecoderDimSummary {
                     head_dim,
                     ssm_state_size,
                     n_groups,
+                    conv_kernel,
                     ..
                 } => {
                     s.has_mamba2 = true;
-                    let d_inner = num_heads * head_dim;
-                    let conv_dim = d_inner + 2 * n_groups * ssm_state_size;
-                    let proj_dim = d_inner + conv_dim + num_heads;
-                    s.max_mamba_d_inner = s.max_mamba_d_inner.max(d_inner);
-                    s.max_mamba_conv_dim = s.max_mamba_conv_dim.max(conv_dim);
-                    s.max_mamba_in_proj = s.max_mamba_in_proj.max(proj_dim);
+                    let mg =
+                        Mamba2Geom::new(num_heads, head_dim, ssm_state_size, n_groups, conv_kernel);
+                    s.max_mamba_d_inner = s.max_mamba_d_inner.max(mg.d_inner);
+                    s.max_mamba_conv_dim = s.max_mamba_conv_dim.max(mg.conv_dim);
+                    s.max_mamba_in_proj = s.max_mamba_in_proj.max(mg.proj_dim);
                 }
                 MixerSpec::Gdp {
                     n_qk_heads,
                     n_v_heads,
                     qk_head_dim,
                     v_head_dim,
+                    conv_kernel_size,
                     num_householder,
-                    ..
                 } => {
                     s.has_gdp = true;
-                    let q_dim = n_qk_heads * qk_head_dim;
-                    let k_dim = n_qk_heads * num_householder * qk_head_dim;
-                    let v_dim = n_v_heads * num_householder * v_head_dim;
-                    let out_dim = n_v_heads * v_head_dim;
-                    let qkv_stride = q_dim + k_dim + v_dim + out_dim;
-                    let db_stride = n_v_heads * (1 + num_householder);
-                    s.max_gdp_qkv_stride = s.max_gdp_qkv_stride.max(qkv_stride);
-                    s.max_gdp_db_stride = s.max_gdp_db_stride.max(db_stride);
-                    s.max_gdp_out_dim = s.max_gdp_out_dim.max(out_dim);
+                    let gg = GdpGeom::new(
+                        n_qk_heads,
+                        n_v_heads,
+                        qk_head_dim,
+                        v_head_dim,
+                        conv_kernel_size,
+                        num_householder,
+                    );
+                    s.max_gdp_qkv_stride = s.max_gdp_qkv_stride.max(gg.qkv_stride);
+                    s.max_gdp_db_stride = s.max_gdp_db_stride.max(gg.db_stride);
+                    s.max_gdp_out_dim = s.max_gdp_out_dim.max(gg.out_dim);
                 }
                 MixerSpec::SparseAttn {
                     kind: SparseAttnKind::Dsa,
@@ -745,11 +1229,10 @@ pub(super) fn allocate_layer_kv_caches<A: DeviceAllocator>(
                 conv_kernel,
                 ..
             } => {
-                let d_inner = num_heads * head_dim;
-                let conv_dim = d_inner + 2 * n_groups * ssm_state_size;
-                let state_len = conv_kernel.saturating_sub(1);
-                let conv_slot_bytes = (conv_dim * state_len * 4).max(4);
-                let ssm_slot_bytes = (num_heads * head_dim * ssm_state_size * 4).max(4);
+                let mg =
+                    Mamba2Geom::new(num_heads, head_dim, ssm_state_size, n_groups, conv_kernel);
+                let conv_slot_bytes = mg.conv_slot_bytes.max(4);
+                let ssm_slot_bytes = mg.ssm_slot_bytes.max(4);
                 let total_conv = conv_slot_bytes * max_batch;
                 let total_ssm = ssm_slot_bytes * max_batch;
                 kv_bytes += total_conv + total_ssm;
@@ -768,13 +1251,16 @@ pub(super) fn allocate_layer_kv_caches<A: DeviceAllocator>(
                 conv_kernel_size,
                 num_householder,
             } => {
-                let q_dim = n_qk_heads * qk_head_dim;
-                let k_dim = n_qk_heads * num_householder * qk_head_dim;
-                let v_dim = n_v_heads * num_householder * v_head_dim;
-                let conv_dim = q_dim + k_dim + v_dim;
-                let state_len = conv_kernel_size.saturating_sub(1);
-                let conv_slot_bytes = (conv_dim * state_len * 4).max(4);
-                let ssm_slot_bytes = (n_v_heads * v_head_dim * qk_head_dim * 4).max(4);
+                let gg = GdpGeom::new(
+                    n_qk_heads,
+                    n_v_heads,
+                    qk_head_dim,
+                    v_head_dim,
+                    conv_kernel_size,
+                    num_householder,
+                );
+                let conv_slot_bytes = gg.conv_slot_bytes.max(4);
+                let ssm_slot_bytes = gg.ssm_slot_bytes.max(4);
                 let total_conv = conv_slot_bytes * max_batch;
                 let total_ssm = ssm_slot_bytes * max_batch;
                 kv_bytes += total_conv + total_ssm;

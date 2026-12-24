@@ -141,6 +141,40 @@ impl EngineTarget {
         }
     }
 
+    /// Constructs the datacenter Blackwell (`sm_100a`: B200 / GB200 / B300) CUDA target.
+    #[must_use]
+    pub fn cuda_sm100a() -> Self {
+        Self::cuda("sm_100a", false, false)
+    }
+
+    /// Parses a CUDA `sm_*` architecture string (`"sm_80"`, `"sm_86"`, `"sm_89"`, `"sm_90"`,
+    /// `"sm_90a"`, `"sm_100"`, `"sm_100a"`, `"sm_103"`, `"sm_103a"`, `"sm_120"`, `"sm_120a"`,
+    /// `"sm_121"`, `"sm_121a"`) into its canonical [`EngineTarget::Cuda`].
+    pub fn from_cuda_arch(raw: &str) -> anyhow::Result<Self> {
+        let canonical = match raw.trim().to_ascii_lowercase().as_str() {
+            "sm_75" => "sm_75",
+            "sm_80" => "sm_80",
+            "sm_86" => "sm_86",
+            "sm_89" => "sm_89",
+            "sm_90" | "sm_90a" => "sm_90a",
+            "sm_100" | "sm_100a" => "sm_100a",
+            "sm_103" | "sm_103a" => "sm_103a",
+            "sm_120" | "sm_120a" => "sm_120a",
+            "sm_121" | "sm_121a" => "sm_121a",
+            other => {
+                bail!(
+                    "unsupported CUDA architecture `{other}`; expected one of \
+                     sm_80, sm_86, sm_89, sm_90a, sm_100a, sm_103a, sm_120a, sm_121a"
+                )
+            }
+        };
+        Ok(Self::cuda(
+            canonical,
+            is_cluster16_cuda_arch(canonical),
+            false,
+        ))
+    }
+
     /// Maps an `nvidia-smi` `(compute_cap, gpu_name)` probe result into a CUDA target.
     #[must_use]
     pub fn from_nvidia_probe(cc: &str, name: &str) -> Self {
@@ -148,6 +182,8 @@ impl EngineTarget {
             "8.0" => "sm_80".to_owned(),
             "8.6" => "sm_86".to_owned(),
             "8.9" => "sm_89".to_owned(),
+            "9.0" => "sm_90a".to_owned(),
+            "10.0" | "10.3" => "sm_100a".to_owned(),
             "12.0" => "sm_120a".to_owned(),
             "12.1" => "sm_121a".to_owned(),
             other => format!("sm_{}", other.replace('.', "")),
@@ -231,6 +267,56 @@ impl EngineTarget {
                 Ok(Self::Cpu { simd })
             }
         }
+    }
+
+    /// Returns `(major, minor)` CUDA compute capability if this is a CUDA target.
+    #[must_use]
+    pub fn cuda_compute_capability(&self) -> Option<(u32, u32)> {
+        let Self::Cuda { arch, .. } = self else {
+            return None;
+        };
+        parse_cuda_arch_cc(arch)
+    }
+
+    /// Returns whether this target supports Programmatic Dependent Launch (`griddepcontrol`,
+    /// Hopper `sm_90a`, Datacenter Blackwell `sm_100a`/`sm_103a`, Consumer/Pro Blackwell `sm_120a`/`sm_121a`).
+    #[must_use]
+    pub fn supports_pdl(&self) -> bool {
+        self.cuda_compute_capability()
+            .is_some_and(|(major, _)| major >= 9)
+    }
+
+    /// Returns whether this target supports hardware FP8 Tensor Cores (`sm_89+`).
+    ///
+    /// Ampere (`sm_80`/`sm_86`) has no FP8 Tensor Cores and returns `false`.
+    #[must_use]
+    pub fn supports_fp8(&self) -> bool {
+        self.cuda_compute_capability()
+            .is_some_and(|(major, minor)| major > 8 || (major == 8 && minor >= 9))
+    }
+
+    /// Returns whether this target supports `sm_120a`-style `mma.sync.kind::mxf4nvf4.block_scale`
+    /// (`sm_120a` / `sm_121a` ONLY — rejected by `ptxas` on `sm_100a`, `sm_90a`, and `sm_89`).
+    #[must_use]
+    pub fn supports_block_scaled_mma_sync(&self) -> bool {
+        self.cuda_compute_capability()
+            .is_some_and(|(major, _)| major == 12)
+    }
+
+    /// Returns whether this target supports Blackwell datacenter `tcgen05` + Tensor Memory (`TMEM`)
+    /// (`sm_100a` / `sm_103a` ONLY — absent on `sm_90a` and `sm_120a`).
+    #[must_use]
+    pub fn supports_tmem_tcgen05(&self) -> bool {
+        self.cuda_compute_capability()
+            .is_some_and(|(major, _)| major == 10)
+    }
+
+    /// Returns whether this target supports Hopper `wgmma` asynchronous warpgroup MMA
+    /// (`sm_90a` ONLY — rejected by `ptxas` on `sm_100a` and `sm_120a`).
+    #[must_use]
+    pub fn supports_wgmma(&self) -> bool {
+        self.cuda_compute_capability()
+            .is_some_and(|(major, _)| major == 9)
     }
 
     /// Returns the coarse [`EngineBackend`] for this target.
@@ -319,7 +405,24 @@ impl EngineTarget {
     }
 }
 
-/// Returns whether `arch` is a Blackwell `sm_120+` architecture (`sm_120a` or `sm_121a`).
+/// Parses `"sm_80"`, `"sm_90a"`, `"sm_100a"`, `"sm_103a"`, `"sm_120a"`, `"sm_121a"` into `(major, minor)`.
+#[must_use]
+pub fn parse_cuda_arch_cc(arch: &str) -> Option<(u32, u32)> {
+    let digits = arch
+        .trim()
+        .trim_start_matches("sm_")
+        .trim_end_matches('a')
+        .trim_end_matches('f');
+    if digits.len() >= 2 {
+        let maj = digits[..digits.len() - 1].parse::<u32>().ok()?;
+        let min = digits[digits.len() - 1..].parse::<u32>().ok()?;
+        return Some((maj, min));
+    }
+    None
+}
+
+/// Returns whether `arch` is a Blackwell `sm_120+` architecture (`sm_120a` or `sm_121a`) with
+/// `mma.sync.kind::mxf4nvf4.block_scale` support.
 #[must_use]
 pub fn is_blackwell_cuda_arch(arch: &str) -> bool {
     matches!(arch, "sm_120a" | "sm_121a")
@@ -340,6 +443,7 @@ pub fn cuda_arch_to_laminar(arch: &str) -> TargetArch {
         "sm_86" => TargetArch::CudaSm86,
         "sm_89" => TargetArch::CudaSm89,
         "sm_90a" | "sm_90" => TargetArch::CudaSm90a,
+        "sm_100a" | "sm_100" | "sm_103a" | "sm_103" => TargetArch::CudaSm100a,
         "sm_121a" | "sm_121" => TargetArch::CudaSm121a,
         _ => TargetArch::CudaSm120a,
     }
@@ -417,5 +521,86 @@ mod tests {
         );
         assert!(is_blackwell_cuda_arch("sm_120a"));
         assert!(is_cluster16_cuda_arch("sm_120a"));
+    }
+
+    #[test]
+    fn datacenter_gpus_parse_and_report_exact_hardware_capabilities() {
+        // Ampere A100 (sm_80): no FP8, no PDL, no wgmma, no tcgen05, no block-scaled mma.sync.
+        let a100 = EngineTarget::from_nvidia_probe("8.0", "NVIDIA A100-SXM4-80GB");
+        assert_eq!(a100, EngineTarget::from_cuda_arch("sm_80").unwrap());
+        assert_eq!(a100.to_laminar_arch(), TargetArch::CudaSm80);
+        assert!(!a100.supports_fp8());
+        assert!(!a100.supports_pdl());
+        assert!(!a100.supports_wgmma());
+        assert!(!a100.supports_tmem_tcgen05());
+        assert!(!a100.supports_block_scaled_mma_sync());
+
+        // Ada RTX 4090 / L40S (sm_89): FP8 only; no PDL, no wgmma, no tcgen05, no block-scaled mma.sync.
+        let ada = EngineTarget::from_cuda_arch("sm_89").unwrap();
+        assert_eq!(ada.to_laminar_arch(), TargetArch::CudaSm89);
+        assert!(ada.supports_fp8());
+        assert!(!ada.supports_pdl());
+        assert!(!ada.supports_wgmma());
+        assert!(!ada.supports_tmem_tcgen05());
+        assert!(!ada.supports_block_scaled_mma_sync());
+
+        // Hopper H100 / H200 (sm_90a): FP8 + PDL + wgmma; no tcgen05, no block-scaled mma.sync.
+        let h100 = EngineTarget::from_nvidia_probe("9.0", "NVIDIA H100 80GB HBM3");
+        assert_eq!(h100, EngineTarget::from_cuda_arch("sm_90").unwrap());
+        assert_eq!(h100, EngineTarget::from_cuda_arch("sm_90a").unwrap());
+        assert_eq!(h100.to_laminar_arch(), TargetArch::CudaSm90a);
+        assert!(h100.supports_fp8());
+        assert!(h100.supports_pdl());
+        assert!(h100.supports_wgmma());
+        assert!(!h100.supports_tmem_tcgen05());
+        assert!(!h100.supports_block_scaled_mma_sync());
+
+        // Blackwell Datacenter B200 / GB200 / B300 (sm_100a / sm_103a): FP8 + PDL + tcgen05/TMEM;
+        // NO wgmma, NO sm_120a block-scaled mma.sync!
+        let b200 = EngineTarget::from_nvidia_probe("10.0", "NVIDIA B200");
+        assert_eq!(b200, EngineTarget::cuda_sm100a());
+        assert_eq!(b200, EngineTarget::from_cuda_arch("sm_100").unwrap());
+        assert_eq!(b200, EngineTarget::from_cuda_arch("sm_100a").unwrap());
+        assert_eq!(b200, EngineTarget::from_nvidia_probe("10.3", "NVIDIA B300"));
+        // Maps directly to datacenter Blackwell TargetArch::CudaSm100a (never CudaSm120a).
+        assert_eq!(b200.to_laminar_arch(), TargetArch::CudaSm100a);
+        assert!(b200.supports_fp8());
+        assert!(b200.supports_pdl());
+        assert!(!b200.supports_wgmma());
+        assert!(b200.supports_tmem_tcgen05());
+        assert!(!b200.supports_block_scaled_mma_sync());
+        assert!(!is_blackwell_cuda_arch("sm_100a"));
+
+        let b300_explicit = EngineTarget::from_cuda_arch("sm_103a").unwrap();
+        assert_eq!(b300_explicit.to_laminar_arch(), TargetArch::CudaSm100a);
+        assert!(b300_explicit.supports_tmem_tcgen05());
+        assert!(!b300_explicit.supports_block_scaled_mma_sync());
+
+        // RTX PRO 6000 Blackwell (sm_120a): FP8 + PDL + block-scaled mma.sync + cluster16;
+        // NO wgmma, NO tcgen05/TMEM.
+        let pro6000 = EngineTarget::from_nvidia_probe("12.0", "NVIDIA RTX PRO 6000 Blackwell");
+        assert_eq!(pro6000, EngineTarget::from_cuda_arch("sm_120").unwrap());
+        assert_eq!(pro6000, EngineTarget::from_cuda_arch("sm_120a").unwrap());
+        assert_eq!(pro6000.to_laminar_arch(), TargetArch::CudaSm120a);
+        assert!(pro6000.supports_fp8());
+        assert!(pro6000.supports_pdl());
+        assert!(!pro6000.supports_wgmma());
+        assert!(!pro6000.supports_tmem_tcgen05());
+        assert!(pro6000.supports_block_scaled_mma_sync());
+
+        // DGX Spark GB10 (sm_121a): FP8 + PDL + block-scaled mma.sync; no cluster16, no tcgen05.
+        let spark = EngineTarget::from_cuda_arch("sm_121").unwrap();
+        assert_eq!(spark, EngineTarget::from_cuda_arch("sm_121a").unwrap());
+        assert_eq!(spark.to_laminar_arch(), TargetArch::CudaSm121a);
+        assert!(spark.supports_fp8());
+        assert!(spark.supports_pdl());
+        assert!(!spark.supports_wgmma());
+        assert!(!spark.supports_tmem_tcgen05());
+        assert!(spark.supports_block_scaled_mma_sync());
+
+        // Non-CUDA targets report false for CUDA-only capabilities; unknown arches fail cleanly.
+        assert!(!EngineTarget::Metal.supports_pdl());
+        assert!(!EngineTarget::Metal.supports_fp8());
+        assert!(EngineTarget::from_cuda_arch("sm_999").is_err());
     }
 }

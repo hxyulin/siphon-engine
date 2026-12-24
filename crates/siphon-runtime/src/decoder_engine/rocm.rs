@@ -34,8 +34,8 @@ use crate::{
     decoder_engine::{
         DEFAULT_DECODER_PREFILL_CHUNK, DecoderBackend, DecoderKvAddressing, DecoderLoadOptions,
         GenericDecoderEngine, MAX_DECODER_LOGIT_ROWS, StageInput, StageRange,
-        apply_rope_and_kv_append_host, bf16_logits_to_f32_host, cpu::sigmoid_bias_grouped_topk_cpu,
-        detect_loaded_weight_precisions, is_plus_one_norm, norm_plus_one_flag, run_gqa_attn_host,
+        bf16_logits_to_f32_host, cpu::sigmoid_bias_grouped_topk_cpu,
+        detect_loaded_weight_precisions, norm_plus_one_flag,
     },
     dflash2_generic::{Dflash2DraftStep, Dflash2Spec, Dflash2VerifyOutcome},
     kv_pool::SwaPrefixSnapshot,
@@ -50,10 +50,19 @@ use crate::{
 use super::{
     common::{
         AttnGeom, DecoderDimSummary, DecoderScratchSizes, LoadedDecoderWeights,
-        decoder_weight_bytes, load_and_validate_dense_gqa_spec, load_decoder_core_weights,
-        need_sep_mlp, open_decoder_checkpoint, resolve_prefill_chunk, resolve_stage,
+        bucketed_attn_splits_16, decoder_weight_bytes, impl_decoder_backend_basics,
+        le_bytes_to_f32_vec, le_bytes_to_u32_vec, load_and_validate_dense_gqa_spec,
+        load_decoder_core_weights, load_host_embed_for_stage, need_sep_mlp,
+        open_decoder_checkpoint, resolve_prefill_chunk, resolve_stage, run_host_kv_and_attn_slices,
+        validate_stage_load_opts,
     },
     dflash_rocm::{Dflash2RocmState, DflashRocmCtx, DflashRocmKernels},
+    layer_plan::{
+        HostQkNorms, PerSlotLayerKv, PostFfnNormPlan, PostMixerNormPlan,
+        allocate_per_slot_layer_kv, copy_per_slot_kv_snapshot_to_host, download_host_qk_norms,
+        per_slot_mamba_snapshot_layout, per_slot_swa_snapshot_layout, plan_post_ffn_norm,
+        plan_post_mixer_norm, restore_per_slot_kv_snapshot_from_host,
+    },
 };
 
 /// Maximum concurrent request slots supported by [`RocmDecoderBackend`].
@@ -61,17 +70,6 @@ pub const MAX_GENERIC_ROCM_BATCH: usize = MAX_DECODER_LOGIT_ROWS;
 
 /// Maximum Split-K partitions for ROCm decode attention.
 const MAX_ROCM_ATTN_SPLITS: u32 = 16;
-
-#[inline]
-const fn bucketed_rocm_attn_splits(pos0: usize) -> u32 {
-    if pos0 < 128 {
-        1
-    } else if pos0 < 1024 {
-        8
-    } else {
-        MAX_ROCM_ATTN_SPLITS
-    }
-}
 
 // ============================================================================
 // RAII ROCm Device Buffer & Allocator
@@ -554,31 +552,6 @@ impl GenericRocmKernels {
     }
 }
 
-enum RocmLayerKv {
-    None,
-    SwaBf16(Vec<(RocmBuffer, RocmBuffer)>),
-    GlobalBf16 {
-        k: RocmBuffer,
-        v: RocmBuffer,
-    },
-    GlobalNvfp4 {
-        k_u8: RocmBuffer,
-        k_sc: RocmBuffer,
-        v_u8: RocmBuffer,
-        v_sc: RocmBuffer,
-    },
-    Mamba2State {
-        slots: Vec<(RocmBuffer, RocmBuffer)>,
-        conv_slot_bytes: usize,
-        ssm_slot_bytes: usize,
-    },
-}
-
-struct HostQkNorms {
-    q_norm: Option<Vec<u8>>,
-    k_norm: Option<Vec<u8>>,
-}
-
 // ============================================================================
 // RocmDecoderBackend
 // ============================================================================
@@ -609,7 +582,7 @@ pub struct RocmDecoderBackend {
     capacity: usize,
     max_chunk: usize,
     swa_slot_bytes: usize,
-    kv_caches: Vec<RocmLayerKv>,
+    kv_caches: Vec<PerSlotLayerKv<RocmBuffer>>,
     residual: RocmBuffer,
     normed: RocmBuffer,
     act_fp8: RocmBuffer,
@@ -696,10 +669,7 @@ impl RocmDecoderBackend {
         let t0 = Instant::now();
         let spec = load_and_validate_dense_gqa_spec(model_dir)?;
         let stage = resolve_stage(&spec, opts.stage)?;
-        ensure!(
-            opts.dflash_dir.is_none() || stage.is_full(),
-            "DFlash-2 speculative drafter requires a full single-stage model"
-        );
+        validate_stage_load_opts(opts, stage, false, "RocmDecoderBackend")?;
 
         let dev_id = if opts.device_ordinal == 0 {
             None
@@ -710,16 +680,7 @@ impl RocmDecoderBackend {
         let (index, scheme) = open_decoder_checkpoint(model_dir, &spec)?;
 
         let h = spec.hidden;
-        let embed_tokens = if stage.has_embed {
-            Some(HostEmbedTable::load(
-                &index,
-                &scheme.embed_name(),
-                spec.vocab,
-                h,
-            )?)
-        } else {
-            None
-        };
+        let embed_tokens = load_host_embed_for_stage(&index, &spec, &scheme, stage)?;
 
         let kv_mode = opts.kv_mode;
         let dims = DecoderDimSummary::from_spec_range(&spec, stage, kv_mode);
@@ -799,32 +760,11 @@ impl RocmDecoderBackend {
             decoder_weight_bytes(0, &layers, final_norm.as_ref(), lm_head.as_ref());
 
         // Retain host copies of per-head QK-norm weights for any host-fallback attention path.
-        let mut host_qk_norms = Vec::with_capacity(layers.len());
-        for lw in &layers {
-            let (qn, kn) = if let GenericMixerWeights::GqaAttn(ref a) = lw.mixer {
-                let q = if let Some(ref b) = a.q_norm {
-                    let mut v = vec![0u8; b.byte_len()];
-                    rt.copy_dtoh(&mut v, b.ptr())?;
-                    Some(v)
-                } else {
-                    None
-                };
-                let k = if let Some(ref b) = a.k_norm {
-                    let mut v = vec![0u8; b.byte_len()];
-                    rt.copy_dtoh(&mut v, b.ptr())?;
-                    Some(v)
-                } else {
-                    None
-                };
-                (q, k)
-            } else {
-                (None, None)
-            };
-            host_qk_norms.push(HostQkNorms {
-                q_norm: qn,
-                k_norm: kn,
-            });
-        }
+        let host_qk_norms = download_host_qk_norms(&layers, |buf| {
+            let mut v = vec![0u8; buf.byte_len()];
+            rt.copy_dtoh(&mut v, buf.ptr())?;
+            Ok::<Vec<u8>, anyhow::Error>(v)
+        })?;
 
         let max_batch = opts.max_batch.clamp(1, MAX_GENERIC_ROCM_BATCH);
         let capacity = opts.capacity.max(1);
@@ -832,87 +772,22 @@ impl RocmDecoderBackend {
         if opts.dflash_dir.is_some() && capacity <= 2048 {
             max_chunk = max_chunk.min(256);
         }
-        let swa_ring_cap = if dims.max_window > 0 {
-            dims.max_window + siphon::SWA_RING_EXTRA
-        } else {
-            0
-        };
-        let swa_slot_bytes = swa_ring_cap * dims.max_kv_w * 2;
+        let sizing = dims.kv_sizing(capacity);
+        let swa_slot_bytes = sizing.swa_slot_bytes;
         ROCM_GTT_OVERFLOW_BYTES.store(0, std::sync::atomic::Ordering::Relaxed);
 
         // Allocate per-layer KV caches FIRST so 100% of target weights + KV + scratch stay in GDDR6 VRAM.
-        let mut kv_caches = Vec::with_capacity(layers.len());
-        for layer_spec in &spec.layers[stage.start_layer..stage.end_layer] {
-            match layer_spec.mixer {
-                MixerSpec::GqaAttn {
-                    n_kv,
-                    head_dim,
-                    window: Some(w),
-                    ..
-                } => {
-                    let ring_cap = w + siphon::SWA_RING_EXTRA;
-                    let slot_bytes = ring_cap * n_kv * head_dim * 2;
-                    let mut slots = Vec::with_capacity(max_batch);
-                    for _ in 0..max_batch {
-                        slots.push((
-                            RocmBuffer::alloc_zeros(&rt, slot_bytes)?,
-                            RocmBuffer::alloc_zeros(&rt, slot_bytes)?,
-                        ));
-                    }
-                    kv_caches.push(RocmLayerKv::SwaBf16(slots));
-                }
-                MixerSpec::GqaAttn {
-                    n_kv,
-                    head_dim,
-                    window: None,
-                    ..
-                } => {
-                    let total_tokens = capacity * max_batch;
-                    if super::common::is_layer_nvfp4_kv(&layer_spec.mixer, kv_mode) {
-                        let q_bytes = total_tokens * n_kv * (head_dim / 2);
-                        let s_bytes = total_tokens * n_kv * (head_dim / 16);
-                        kv_caches.push(RocmLayerKv::GlobalNvfp4 {
-                            k_u8: RocmBuffer::alloc_zeros(&rt, q_bytes)?,
-                            k_sc: RocmBuffer::alloc_zeros(&rt, s_bytes)?,
-                            v_u8: RocmBuffer::alloc_zeros(&rt, q_bytes)?,
-                            v_sc: RocmBuffer::alloc_zeros(&rt, s_bytes)?,
-                        });
-                    } else {
-                        let kv_bytes = total_tokens * n_kv * head_dim * 2;
-                        kv_caches.push(RocmLayerKv::GlobalBf16 {
-                            k: RocmBuffer::alloc_zeros(&rt, kv_bytes)?,
-                            v: RocmBuffer::alloc_zeros(&rt, kv_bytes)?,
-                        });
-                    }
-                }
-                MixerSpec::Mamba2 {
-                    num_heads,
-                    head_dim,
-                    ssm_state_size,
-                    n_groups,
-                    conv_kernel,
-                    ..
-                } => {
-                    let conv_dim = num_heads * head_dim + 2 * n_groups * ssm_state_size;
-                    let conv_slot_bytes = conv_dim * conv_kernel.saturating_sub(1) * 4;
-                    let ssm_slot_bytes = num_heads * head_dim * ssm_state_size * 4;
-                    let mut slots = Vec::with_capacity(max_batch);
-                    for _ in 0..max_batch {
-                        slots.push((
-                            RocmBuffer::alloc_zeros(&rt, conv_slot_bytes)?,
-                            RocmBuffer::alloc_zeros(&rt, ssm_slot_bytes)?,
-                        ));
-                    }
-                    kv_caches.push(RocmLayerKv::Mamba2State {
-                        slots,
-                        conv_slot_bytes,
-                        ssm_slot_bytes,
-                    });
-                }
-                MixerSpec::None => kv_caches.push(RocmLayerKv::None),
-                ref other => bail!("RocmDecoderBackend does not yet support mixer {other:?}"),
-            }
-        }
+        let kv_caches = allocate_per_slot_layer_kv(
+            &spec,
+            &alloc,
+            sizing,
+            capacity * max_batch,
+            max_batch,
+            kv_mode,
+            true,
+            stage,
+            "RocmDecoderBackend",
+        )?;
 
         let scratch = DecoderScratchSizes::from_dims(
             &spec,
@@ -1586,7 +1461,7 @@ impl RocmDecoderBackend {
             && qk_gpu_ok
         {
             match &self.kv_caches[local_l] {
-                RocmLayerKv::GlobalNvfp4 {
+                PerSlotLayerKv::GlobalNvfp4 {
                     k_u8,
                     k_sc,
                     v_u8,
@@ -1631,7 +1506,7 @@ impl RocmDecoderBackend {
                         )?;
                     }
                     let n_splits = if n_toks == 1 {
-                        bucketed_rocm_attn_splits(pos0)
+                        bucketed_attn_splits_16(pos0)
                     } else {
                         1
                     };
@@ -1680,7 +1555,7 @@ impl RocmDecoderBackend {
                     }
                     return Ok(());
                 }
-                RocmLayerKv::SwaBf16(slots) => {
+                PerSlotLayerKv::SwaBf16(slots) => {
                     let (kv_k, kv_v) = &slots[slot];
                     let kv_cap = g.window + siphon::SWA_RING_EXTRA;
                     return self.launch_bf16_single_attn(
@@ -1699,7 +1574,7 @@ impl RocmDecoderBackend {
                         1,
                     );
                 }
-                RocmLayerKv::GlobalBf16 { k, v } => {
+                PerSlotLayerKv::GlobalBf16 { k, v } => {
                     let byte_off = global_base * kv_w * 2;
                     return self.launch_bf16_single_attn(
                         local_l,
@@ -1732,7 +1607,7 @@ impl RocmDecoderBackend {
             && qk_gpu_ok
         {
             match &self.kv_caches[local_l] {
-                RocmLayerKv::GlobalNvfp4 {
+                PerSlotLayerKv::GlobalNvfp4 {
                     k_u8,
                     k_sc,
                     v_u8,
@@ -1777,7 +1652,7 @@ impl RocmDecoderBackend {
                         )?;
                     }
                     let max_pos = positions.iter().copied().max().unwrap_or(0);
-                    let n_splits = bucketed_rocm_attn_splits(max_pos);
+                    let n_splits = bucketed_attn_splits_16(max_pos);
                     let mut sa = HipArgs::default();
                     sa.ptr(self.q_buf.ptr())
                         .ptr(k_u8.ptr())
@@ -1819,7 +1694,7 @@ impl RocmDecoderBackend {
                     }
                     return Ok(());
                 }
-                RocmLayerKv::SwaBf16(kv_slots) => {
+                PerSlotLayerKv::SwaBf16(kv_slots) => {
                     let kv_cap = g.window + siphon::SWA_RING_EXTRA;
                     for t in 0..n_toks {
                         let (kv_k, kv_v) = &kv_slots[slots[t]];
@@ -1843,7 +1718,7 @@ impl RocmDecoderBackend {
                     }
                     return Ok(());
                 }
-                RocmLayerKv::GlobalBf16 { k, v } => {
+                PerSlotLayerKv::GlobalBf16 { k, v } => {
                     for t in 0..n_toks {
                         let q_off = t * q_w * 2;
                         let kv_off = t * kv_w * 2;
@@ -1885,8 +1760,8 @@ impl RocmDecoderBackend {
         } else {
             None
         };
-        let qn = self.host_qk_norms[local_l].q_norm.as_deref();
-        let kn = self.host_qk_norms[local_l].k_norm.as_deref();
+        let qn = self.host_qk_norms[local_l].q.as_deref();
+        let kn = self.host_qk_norms[local_l].k.as_deref();
         let mut out_host = vec![0u8; n_toks * q_w * 2];
 
         let MixerSpec::GqaAttn { pos_enc, .. } = &self.spec.layers[global_l].mixer else {
@@ -1894,7 +1769,7 @@ impl RocmDecoderBackend {
         };
 
         let run_one = |rt: &RocmRuntime,
-                       kv_cache: &RocmLayerKv,
+                       kv_cache: &PerSlotLayerKv<RocmBuffer>,
                        tok_idx: usize,
                        slot: usize,
                        pos: usize,
@@ -1908,67 +1783,59 @@ impl RocmDecoderBackend {
          -> Result<()> {
             let _ = tok_idx;
             match kv_cache {
-                RocmLayerKv::SwaBf16(slots) => {
+                PerSlotLayerKv::SwaBf16(slots) => {
                     let (bk, bv) = &slots[slot];
                     let kv_cap = g.window + siphon::SWA_RING_EXTRA;
                     let mut kh = vec![0u8; bk.byte_len()];
                     let mut vh = vec![0u8; bv.byte_len()];
                     rt.copy_dtoh(&mut kh, bk.ptr())?;
                     rt.copy_dtoh(&mut vh, bv.ptr())?;
-                    apply_rope_and_kv_append_host(
-                        q_row, k_row, v_row, &mut kh, &mut vh, pos, 1, g.n_q, g.n_kv, g.head_dim,
-                        g.qk_norm, qn, kn, pos_enc, kv_cap, true,
+                    run_host_kv_and_attn_slices(
+                        q_row,
+                        k_row,
+                        v_row,
+                        &mut kh,
+                        &mut vh,
+                        gate_row,
+                        Some(out_row),
+                        pos,
+                        1,
+                        g,
+                        pos_enc,
+                        qn,
+                        kn,
+                        kv_cap,
+                        true,
                     );
                     rt.copy_htod(bk.ptr(), &kh)?;
                     rt.copy_htod(bv.ptr(), &vh)?;
-                    run_gqa_attn_host(
-                        q_row, &kh, &vh, gate_row, out_row, pos, 1, g.n_q, g.n_kv, g.head_dim,
-                        g.scale, g.window, kv_cap, true,
-                    );
                 }
-                RocmLayerKv::GlobalBf16 { k, v } => {
+                PerSlotLayerKv::GlobalBf16 { k, v } => {
                     let byte_off = global_base * kv_w * 2;
                     let slot_bytes = global_limit * kv_w * 2;
                     let mut kh = vec![0u8; slot_bytes];
                     let mut vh = vec![0u8; slot_bytes];
                     rt.copy_dtoh(&mut kh, k.ptr_at(byte_off))?;
                     rt.copy_dtoh(&mut vh, v.ptr_at(byte_off))?;
-                    apply_rope_and_kv_append_host(
+                    run_host_kv_and_attn_slices(
                         q_row,
                         k_row,
                         v_row,
                         &mut kh,
                         &mut vh,
+                        gate_row,
+                        Some(out_row),
                         pos,
                         1,
-                        g.n_q,
-                        g.n_kv,
-                        g.head_dim,
-                        g.qk_norm,
+                        g,
+                        pos_enc,
                         qn,
                         kn,
-                        pos_enc,
                         global_limit,
                         false,
                     );
                     rt.copy_htod(k.ptr_at(byte_off), &kh)?;
                     rt.copy_htod(v.ptr_at(byte_off), &vh)?;
-                    run_gqa_attn_host(
-                        q_row,
-                        &kh,
-                        &vh,
-                        gate_row,
-                        out_row,
-                        pos,
-                        1,
-                        g.n_q,
-                        g.n_kv,
-                        g.head_dim,
-                        g.scale,
-                        g.window,
-                        global_limit,
-                        false,
-                    );
                 }
                 _ => bail!("host fallback does not support this ROCm KV layout"),
             }
@@ -2125,7 +1992,7 @@ impl RocmDecoderBackend {
         }
 
         let n_splits = if n_toks == 1 {
-            bucketed_rocm_attn_splits(pos0)
+            bucketed_attn_splits_16(pos0)
         } else {
             1
         };
@@ -2252,8 +2119,8 @@ impl RocmDecoderBackend {
             .kernels
             .mamba_rmsnorm_gated
             .context("missing laminar_mamba_rmsnorm_gated_bf16")?;
-        let RocmLayerKv::Mamba2State { ref slots, .. } = self.kv_caches[local_l] else {
-            bail!("Mamba2 layer missing RocmLayerKv::Mamba2State");
+        let PerSlotLayerKv::Mamba2State { ref slots, .. } = self.kv_caches[local_l] else {
+            bail!("Mamba2 layer missing PerSlotLayerKv::Mamba2State");
         };
 
         self.launch_linear(
@@ -2383,7 +2250,7 @@ impl RocmDecoderBackend {
         let kv_w = g.n_kv * g.head_dim;
         let eps = g.weightless_eps(self.spec.final_norm.eps);
         match &self.kv_caches[local_l] {
-            RocmLayerKv::GlobalNvfp4 {
+            PerSlotLayerKv::GlobalNvfp4 {
                 k_u8,
                 k_sc,
                 v_u8,
@@ -2463,7 +2330,7 @@ impl RocmDecoderBackend {
                 // SAFETY: Matches `laminar_gqa_attn_splitk_reduce`.
                 unsafe { ra.launch(&self.rt, red_fn, [g.n_q as u32, 1, 1], [128, 1, 1]) }
             }
-            RocmLayerKv::SwaBf16(slots) => {
+            PerSlotLayerKv::SwaBf16(slots) => {
                 let (kv_k, kv_v) = &slots[key.slot];
                 let kv_cap = g.window + siphon::SWA_RING_EXTRA;
                 self.launch_bf16_batched_graph_attn(
@@ -2475,7 +2342,7 @@ impl RocmDecoderBackend {
                     key.n_splits_global,
                 )
             }
-            RocmLayerKv::GlobalBf16 { k, v } => {
+            PerSlotLayerKv::GlobalBf16 { k, v } => {
                 let byte_off = key.global_base * kv_w * 2;
                 self.launch_bf16_batched_graph_attn(
                     g,
@@ -2486,7 +2353,7 @@ impl RocmDecoderBackend {
                     key.n_splits_global,
                 )
             }
-            RocmLayerKv::None | RocmLayerKv::Mamba2State { .. } => {
+            PerSlotLayerKv::None | PerSlotLayerKv::Mamba2State { .. } => {
                 unreachable!("GQA layer must have KV cache")
             }
         }
@@ -3229,118 +3096,99 @@ impl RocmDecoderBackend {
 
     fn run_post_attn_and_pre_ffn_norm(&self, local_l: usize, n_toks: usize) -> Result<()> {
         let h = self.spec.hidden;
-        let global_l = self.stage.start_layer + local_l;
-        let lspec = &self.spec.layers[global_l];
-        let lw = &self.layers[local_l];
-        let has_ffn = lspec.ffn.is_some();
-        let pre_ffn_spec = lspec.pre_ffn_norm.unwrap_or(self.spec.final_norm);
-        let pre_ffn_w = lw.pre_ffn_norm.as_ref().or(lw.post_attn_norm.as_ref());
-
-        if has_ffn
-            && let (Some(post_attn), Some(post_attn_w), Some(pre_ffn_w_buf)) = (
-                lspec.post_mixer_norm,
-                lw.post_attn_norm.as_ref(),
-                lw.pre_ffn_norm.as_ref(),
-            )
-            && is_plus_one_norm(post_attn.kind)
-            && is_plus_one_norm(pre_ffn_spec.kind)
-        {
-            return self.launch_post_norm_add_rmsnorm(
+        match plan_post_mixer_norm(&self.spec, self.stage, &self.layers, local_l)? {
+            PostMixerNormPlan::FusedPlusOne {
+                post_eps,
+                post_w,
+                pre_ffn_eps,
+                pre_ffn_w,
+            } => self.launch_post_norm_add_rmsnorm(
                 self.residual.ptr(),
                 self.sub_out.ptr(),
-                post_attn_w.ptr(),
-                pre_ffn_w_buf.ptr(),
+                post_w.ptr(),
+                pre_ffn_w.ptr(),
                 self.normed.ptr(),
-                post_attn.eps,
-                pre_ffn_spec.eps,
+                post_eps,
+                pre_ffn_eps,
                 h,
                 n_toks,
                 1,
-            );
+            ),
+            PostMixerNormPlan::Separate { post, pre_ffn } => {
+                if let Some((post_attn, post_attn_w)) = post {
+                    self.launch_rmsnorm(
+                        self.sub_out.ptr(),
+                        post_attn_w.ptr(),
+                        self.normed.ptr(),
+                        post_attn.eps,
+                        h,
+                        n_toks,
+                        norm_plus_one_flag(post_attn.kind),
+                    )?;
+                    self.launch_add_inplace(self.residual.ptr(), self.normed.ptr(), n_toks * h)?;
+                } else {
+                    self.launch_add_inplace(self.residual.ptr(), self.sub_out.ptr(), n_toks * h)?;
+                }
+                if let Some((pre_ffn_spec, pre_ffn_w)) = pre_ffn {
+                    self.launch_rmsnorm(
+                        self.residual.ptr(),
+                        pre_ffn_w.ptr(),
+                        self.normed.ptr(),
+                        pre_ffn_spec.eps,
+                        h,
+                        n_toks,
+                        norm_plus_one_flag(pre_ffn_spec.kind),
+                    )?;
+                }
+                Ok(())
+            }
         }
-        if let (Some(post_attn), Some(post_attn_w)) =
-            (lspec.post_mixer_norm, lw.post_attn_norm.as_ref())
-        {
-            self.launch_rmsnorm(
-                self.sub_out.ptr(),
-                post_attn_w.ptr(),
-                self.normed.ptr(),
-                post_attn.eps,
-                h,
-                n_toks,
-                norm_plus_one_flag(post_attn.kind),
-            )?;
-            self.launch_add_inplace(self.residual.ptr(), self.normed.ptr(), n_toks * h)?;
-        } else {
-            self.launch_add_inplace(self.residual.ptr(), self.sub_out.ptr(), n_toks * h)?;
-        }
-        if has_ffn {
-            let pre_ffn_w = pre_ffn_w.context("FFN layer requires pre_ffn_norm")?;
-            self.launch_rmsnorm(
-                self.residual.ptr(),
-                pre_ffn_w.ptr(),
-                self.normed.ptr(),
-                pre_ffn_spec.eps,
-                h,
-                n_toks,
-                norm_plus_one_flag(pre_ffn_spec.kind),
-            )?;
-        }
-        Ok(())
     }
 
     fn run_post_ffn_and_next_norm(&self, local_l: usize, n_toks: usize) -> Result<bool> {
         let h = self.spec.hidden;
-        let global_l = self.stage.start_layer + local_l;
-        let lspec = &self.spec.layers[global_l];
-        let lw = &self.layers[local_l];
-        let has_next =
-            local_l + 1 < self.layers.len() && self.layers[local_l + 1].input_norm.is_some();
-        let next_pre = has_next.then(|| {
-            self.spec.layers[global_l + 1]
-                .pre_mixer_norm
-                .unwrap_or(self.spec.final_norm)
-        });
-        if let (Some(post_ffn), Some(post_ffn_w)) = (lspec.post_ffn_norm, lw.post_ffn_norm.as_ref())
-            && is_plus_one_norm(post_ffn.kind)
-            && next_pre.is_none_or(|n| is_plus_one_norm(n.kind))
-        {
-            let next_w = self
-                .layers
-                .get(local_l + 1)
-                .and_then(|x| x.input_norm.as_ref())
-                .map_or(post_ffn_w.ptr(), RocmBuffer::ptr);
-            let next_eps = next_pre.map_or(self.spec.final_norm.eps, |n| n.eps);
-            self.launch_post_norm_add_rmsnorm(
-                self.residual.ptr(),
-                self.sub_out.ptr(),
-                post_ffn_w.ptr(),
-                next_w,
-                self.normed.ptr(),
-                post_ffn.eps,
+        match plan_post_ffn_norm(&self.spec, self.stage, &self.layers, local_l) {
+            PostFfnNormPlan::FusedPlusOne {
+                post_eps,
+                post_w,
                 next_eps,
-                h,
-                n_toks,
-                u32::from(has_next),
-            )?;
-            return Ok(has_next);
+                next_w,
+                fuse_next,
+            } => {
+                self.launch_post_norm_add_rmsnorm(
+                    self.residual.ptr(),
+                    self.sub_out.ptr(),
+                    post_w.ptr(),
+                    next_w.ptr(),
+                    self.normed.ptr(),
+                    post_eps,
+                    next_eps,
+                    h,
+                    n_toks,
+                    u32::from(fuse_next),
+                )?;
+                Ok(fuse_next)
+            }
+            PostFfnNormPlan::Separate {
+                post: Some((post_ffn, post_ffn_w)),
+            } => {
+                self.launch_rmsnorm(
+                    self.sub_out.ptr(),
+                    post_ffn_w.ptr(),
+                    self.normed.ptr(),
+                    post_ffn.eps,
+                    h,
+                    n_toks,
+                    norm_plus_one_flag(post_ffn.kind),
+                )?;
+                self.launch_add_inplace(self.residual.ptr(), self.normed.ptr(), n_toks * h)?;
+                Ok(false)
+            }
+            PostFfnNormPlan::Separate { post: None } => {
+                self.launch_add_inplace(self.residual.ptr(), self.sub_out.ptr(), n_toks * h)?;
+                Ok(false)
+            }
         }
-        if let (Some(post_ffn), Some(post_ffn_w)) = (lspec.post_ffn_norm, lw.post_ffn_norm.as_ref())
-        {
-            self.launch_rmsnorm(
-                self.sub_out.ptr(),
-                post_ffn_w.ptr(),
-                self.normed.ptr(),
-                post_ffn.eps,
-                h,
-                n_toks,
-                norm_plus_one_flag(post_ffn.kind),
-            )?;
-            self.launch_add_inplace(self.residual.ptr(), self.normed.ptr(), n_toks * h)?;
-        } else {
-            self.launch_add_inplace(self.residual.ptr(), self.sub_out.ptr(), n_toks * h)?;
-        }
-        Ok(false)
     }
 
     #[expect(
@@ -3473,32 +3321,15 @@ impl RocmDecoderBackend {
 impl DecoderBackend for RocmDecoderBackend {
     type VisionSpan = ();
 
-    fn backend_name(&self) -> &'static str {
-        "rocm"
-    }
+    impl_decoder_backend_basics!(
+        name: "rocm",
+        max_batch: MAX_GENERIC_ROCM_BATCH,
+        kv_layout: per_slot,
+        kv_mode: kv_mode,
+    );
 
     fn device_name(&self) -> String {
         self.rt.device_name().to_owned()
-    }
-
-    fn arch_spec(&self) -> &DecoderArchSpec {
-        &self.spec
-    }
-
-    fn total_weight_bytes(&self) -> usize {
-        self.total_weight_bytes
-    }
-
-    fn max_batch_limit(&self) -> usize {
-        MAX_GENERIC_ROCM_BATCH
-    }
-
-    fn kv_mode(&self) -> DecoderKvMode {
-        self.kv_mode
-    }
-
-    fn stage_range(&self) -> StageRange {
-        self.stage
     }
 
     fn forward_chunk(
@@ -3582,7 +3413,7 @@ impl DecoderBackend for RocmDecoderBackend {
                 slot,
                 global_base,
                 global_limit,
-                n_splits_global: bucketed_rocm_attn_splits(pos0),
+                n_splits_global: bucketed_attn_splits_16(pos0),
                 compute_logits,
                 run_argmax,
             };
@@ -3783,24 +3614,14 @@ impl DecoderBackend for RocmDecoderBackend {
         self.rt.sync()?;
         let mut raw = vec![0u8; count * 4];
         self.rt.copy_dtoh(&mut raw, self.logits_f32.ptr())?;
-        Ok(raw
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| f32::from_le_bytes(*c))
-            .collect())
+        Ok(le_bytes_to_f32_vec(&raw))
     }
 
     fn read_argmax(&self, rows: usize) -> Result<Vec<u32>> {
         self.rt.sync()?;
         let mut raw = vec![0u8; rows * 4];
         self.rt.copy_dtoh(&mut raw, self.argmax_ids.ptr())?;
-        Ok(raw
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| u32::from_le_bytes(*c))
-            .collect())
+        Ok(le_bytes_to_u32_vec(&raw))
     }
 
     fn read_argmax_one(&self) -> Result<u32> {
@@ -3979,62 +3800,19 @@ impl DecoderBackend for RocmDecoderBackend {
             .map_or_else(Vec::new, Dflash2RocmState::snapshot_layer_bytes)
     }
 
-    fn mamba_snapshot_layout(&self, _slot: usize) -> Vec<(usize, usize)> {
-        self.kv_caches
-            .iter()
-            .filter_map(|kv| match kv {
-                RocmLayerKv::Mamba2State {
-                    conv_slot_bytes,
-                    ssm_slot_bytes,
-                    ..
-                } => Some((*conv_slot_bytes, *ssm_slot_bytes)),
-                _ => None,
-            })
-            .collect()
-    }
-
-    fn swa_snapshot_layout(&self, _slot: usize) -> (usize, usize) {
-        let n_swa = self
-            .kv_caches
-            .iter()
-            .filter(|kv| matches!(kv, RocmLayerKv::SwaBf16(_)))
-            .count();
-        (n_swa, self.swa_slot_bytes)
-    }
-
     fn copy_swa_snapshot_to_host(
         &mut self,
         slot: usize,
         dst: &mut SwaPrefixSnapshot,
     ) -> Result<()> {
         self.rt.sync()?;
-        let mut swa_idx = 0usize;
-        let mut mamba_idx = 0usize;
-        for kv in &self.kv_caches {
-            match kv {
-                RocmLayerKv::SwaBf16(slots) => {
-                    let (bk, bv) = &slots[slot];
-                    self.rt
-                        .copy_dtoh(&mut dst.swa_k[swa_idx][..bk.byte_len()], bk.ptr())?;
-                    self.rt
-                        .copy_dtoh(&mut dst.swa_v[swa_idx][..bv.byte_len()], bv.ptr())?;
-                    swa_idx += 1;
-                }
-                RocmLayerKv::Mamba2State {
-                    slots,
-                    conv_slot_bytes,
-                    ssm_slot_bytes,
-                } => {
-                    let (bc, bs) = &slots[slot];
-                    self.rt
-                        .copy_dtoh(&mut dst.mamba_conv[mamba_idx][..*conv_slot_bytes], bc.ptr())?;
-                    self.rt
-                        .copy_dtoh(&mut dst.mamba_ssm[mamba_idx][..*ssm_slot_bytes], bs.ptr())?;
-                    mamba_idx += 1;
-                }
-                _ => {}
-            }
-        }
+        copy_per_slot_kv_snapshot_to_host(
+            &self.kv_caches,
+            self.swa_slot_bytes,
+            slot,
+            dst,
+            |buf, _n, out| self.rt.copy_dtoh(&mut out[..buf.byte_len()], buf.ptr()),
+        )?;
         if let Some(ref df) = self.dflash {
             df.copy_snapshot_to_host(&self.rt, slot, dst)?;
         }
@@ -4047,33 +3825,13 @@ impl DecoderBackend for RocmDecoderBackend {
         src: &SwaPrefixSnapshot,
     ) -> Result<()> {
         self.rt.sync()?;
-        let mut swa_idx = 0usize;
-        let mut mamba_idx = 0usize;
-        for kv in &self.kv_caches {
-            match kv {
-                RocmLayerKv::SwaBf16(slots) => {
-                    let (bk, bv) = &slots[slot];
-                    self.rt
-                        .copy_htod(bk.ptr(), &src.swa_k[swa_idx][..bk.byte_len()])?;
-                    self.rt
-                        .copy_htod(bv.ptr(), &src.swa_v[swa_idx][..bv.byte_len()])?;
-                    swa_idx += 1;
-                }
-                RocmLayerKv::Mamba2State {
-                    slots,
-                    conv_slot_bytes,
-                    ssm_slot_bytes,
-                } => {
-                    let (bc, bs) = &slots[slot];
-                    self.rt
-                        .copy_htod(bc.ptr(), &src.mamba_conv[mamba_idx][..*conv_slot_bytes])?;
-                    self.rt
-                        .copy_htod(bs.ptr(), &src.mamba_ssm[mamba_idx][..*ssm_slot_bytes])?;
-                    mamba_idx += 1;
-                }
-                _ => {}
-            }
-        }
+        restore_per_slot_kv_snapshot_from_host(
+            &mut self.kv_caches,
+            self.swa_slot_bytes,
+            slot,
+            src,
+            |data, buf| self.rt.copy_htod(buf.ptr(), &data[..buf.byte_len()]),
+        )?;
         if let Some(ref mut df) = self.dflash {
             df.restore_snapshot_from_host(&self.rt, slot, src)?;
         }

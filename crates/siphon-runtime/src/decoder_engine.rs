@@ -14,6 +14,8 @@ mod common;
 mod cpu;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod cuda;
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+mod dflash_common;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod dflash_cuda;
 #[cfg(target_os = "macos")]
@@ -24,6 +26,7 @@ mod dflash_overlap_tests;
 mod dflash_rocm;
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 mod dflash_slots;
+mod layer_plan;
 #[cfg(target_os = "macos")]
 mod metal;
 mod mistral5_cpu;

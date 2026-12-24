@@ -594,16 +594,64 @@ pub fn build_local_host_hardware(cpu_ram_bytes: u64) -> Vec<HostHardwareSpec> {
     }
 }
 
+/// Builds [`HostHardwareSpec`] nodes for a preset datacenter/workstation GPU profile
+/// (`count` identical GPUs in the same NVLink/PCIe P2P domain, e.g. `1xB200-SXM` or `8xH100-SXM`).
+#[must_use]
+pub fn build_profile_host_hardware(
+    profile: &super::device::GpuHardwareProfile,
+    count: usize,
+    cpu_ram_bytes: u64,
+) -> Vec<HostHardwareSpec> {
+    let n = count.max(1);
+    let total_ram = cpu_ram_bytes.max(256 * GIB);
+    (0..n)
+        .map(|idx| HostHardwareSpec {
+            host_id: if n == 1 {
+                profile.id.to_owned()
+            } else {
+                format!("{}-gpu{idx}", profile.id)
+            },
+            gpu_vram_bytes: (profile.vram_gib as u64) * GIB,
+            gpu_bandwidth_gb_s: profile.bandwidth_gb_s,
+            gpu_tier: DeviceTier::Gpu,
+            p2p_domain: Some(0),
+            total_host_ram_bytes: if idx == 0 { total_ram } else { 0 },
+            os_reserve_bytes: if idx == 0 {
+                DEFAULT_OS_RESERVE_BYTES
+            } else {
+                0
+            },
+            cpu_offload_max_bytes: if idx == 0 { cpu_ram_bytes } else { 0 },
+            cpu_bandwidth_gb_s: 120.0,
+            pcie_bw_gb_s: DEFAULT_PCIE_BW_GB_S,
+            pcie_rtt_ms: DEFAULT_PCIE_RTT_MS,
+            disk_bytes: 1024 * GIB,
+            lan_rtt_ms: 0.2,
+            lan_bw_gb_s: 1.25,
+        })
+        .collect()
+}
+
 /// Parses heterogeneous remote peer hardware specifications passed via `--peer-specs`.
 ///
-/// Supports either:
+/// Supports:
 /// - Key-value form: `host=spark-b,vram=115G,bw=273,tier=unified,disk=234G,ram=128G,cpu_ram=0,lan_rtt=0.15,lan_bw=12.5`
+///   (including `gpu=h200-sxm` / `profile=b200-sxm` to pre-fill VRAM & bandwidth from a built-in GPU profile)
+/// - Built-in datacenter GPU profile shorthand: `a100-80gb`, `h100-sxm`, `h200-sxm`, `b200-sxm`,
+///   `rtx-pro-6000` (optionally prefixed with `Nx`, e.g. `4xh200-sxm`)
 /// - Positional shorthand: `spark-b:115G:273[:unified[:234G]]`
 pub fn parse_peer_hardware_specs(raw_specs: &[String]) -> Result<Vec<HostHardwareSpec>> {
     let mut out = Vec::with_capacity(raw_specs.len());
     for (idx, raw) in raw_specs.iter().enumerate() {
         let trimmed = raw.trim();
         ensure!(!trimmed.is_empty(), "--peer-specs entry {idx} is empty");
+        if !trimmed.contains('=')
+            && !trimmed.contains(':')
+            && let Ok((count, profile)) = super::device::parse_gpu_profile_spec(trimmed)
+        {
+            out.extend(build_profile_host_hardware(profile, count, 0));
+            continue;
+        }
         let mut spec = HostHardwareSpec {
             host_id: format!("peer{idx}"),
             gpu_vram_bytes: 32 * GIB,
@@ -624,6 +672,12 @@ pub fn parse_peer_hardware_specs(raw_specs: &[String]) -> Result<Vec<HostHardwar
                 let val = v.trim();
                 match key.as_str() {
                     "host" | "id" | "name" => val.clone_into(&mut spec.host_id),
+                    "gpu" | "profile" => {
+                        let (_, profile) = super::device::parse_gpu_profile_spec(val)?;
+                        spec.gpu_vram_bytes = (profile.vram_gib as u64) * GIB;
+                        spec.gpu_bandwidth_gb_s = profile.bandwidth_gb_s;
+                        spec.gpu_tier = DeviceTier::Gpu;
+                    }
                     "vram" | "mem" | "memory" => spec.gpu_vram_bytes = parse_byte_size(val)?,
                     "bw" | "bandwidth" => {
                         spec.gpu_bandwidth_gb_s = val
@@ -952,9 +1006,19 @@ fn probe_nvidia_gpus(
     Some(specs)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(any(not(target_os = "macos"), test))]
 fn estimate_nvidia_bw_gb_s(name: &str) -> f64 {
-    if name.contains("5090") || name.contains("PRO 6000") {
+    if name.contains("B300") || name.contains("B200") || name.contains("GB200") {
+        8000.0
+    } else if name.contains("H200") {
+        4800.0
+    } else if name.contains("H100") {
+        3350.0
+    } else if name.contains("A100") {
+        2000.0
+    } else if name.contains("PRO 6000") {
+        1800.0
+    } else if name.contains("5090") {
         1792.0
     } else if name.contains("4090") {
         1008.0
@@ -1150,5 +1214,30 @@ mod tests {
         .expect("plan muse glimmer with --cpu-ram 64G");
         assert_eq!(mg_plan.strategy, PlacementStrategy::PipelineParallel);
         assert!(mg_plan.stages.iter().any(|s| s.tier == DeviceTier::CpuHost));
+    }
+
+    #[test]
+    fn datacenter_gpu_profiles_expand_in_peer_specs_and_bw_estimator() {
+        assert!((estimate_nvidia_bw_gb_s("NVIDIA A100-SXM4-80GB") - 2000.0).abs() < 1e-6);
+        assert!((estimate_nvidia_bw_gb_s("NVIDIA H100 80GB HBM3") - 3350.0).abs() < 1e-6);
+        assert!((estimate_nvidia_bw_gb_s("NVIDIA H200") - 4800.0).abs() < 1e-6);
+        assert!((estimate_nvidia_bw_gb_s("NVIDIA B200") - 8000.0).abs() < 1e-6);
+        assert!((estimate_nvidia_bw_gb_s("NVIDIA RTX PRO 6000 Blackwell") - 1800.0).abs() < 1e-6);
+
+        let peers = parse_peer_hardware_specs(&[
+            "2xB200-SXM".to_owned(),
+            "host=vast-h200,gpu=h200-sxm".to_owned(),
+            "rtx-pro-6000".to_owned(),
+        ])
+        .expect("parse datacenter peer presets");
+        assert_eq!(peers.len(), 4);
+        assert_eq!(peers[0].gpu_vram_bytes, 180 * GIB);
+        assert!((peers[0].gpu_bandwidth_gb_s - 8000.0).abs() < 1e-6);
+        assert_eq!(peers[1].gpu_vram_bytes, 180 * GIB);
+        assert_eq!(peers[2].host_id, "vast-h200");
+        assert_eq!(peers[2].gpu_vram_bytes, 141 * GIB);
+        assert!((peers[2].gpu_bandwidth_gb_s - 4800.0).abs() < 1e-6);
+        assert_eq!(peers[3].gpu_vram_bytes, 96 * GIB);
+        assert!((peers[3].gpu_bandwidth_gb_s - 1800.0).abs() < 1e-6);
     }
 }

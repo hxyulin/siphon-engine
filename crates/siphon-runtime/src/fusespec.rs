@@ -90,7 +90,7 @@ pub fn expected_unique_experts(num_experts: usize, top_k: usize, width: usize) -
 
 /// Target-model forward latency model `T_verify(width)` in milliseconds as a function of
 /// forward-pass token count `width >= 1`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum VerifyCostModel {
     /// Dense decoder: bandwidth-dominated flat/gentle ramp up to `compute_knee`, followed by
     /// a steeper compute-bound slope above `compute_knee`.

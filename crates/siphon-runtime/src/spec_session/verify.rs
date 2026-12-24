@@ -621,3 +621,281 @@ impl CascadeSpecController {
         (eff_draft, eff_marg)
     }
 }
+
+/// Configuration for online confidence-scheduled variable-length verification
+/// (`DeepInfer`-style `DEEPINFER_ENABLE_MTP_VARLEN` + FuseSpec [`MicroValidator`]).
+///
+/// Dynamically trims low-confidence tail draft tokens BEFORE calling `target.forward_verify(...)`
+/// using prefix survival probability `S[k] = prod_{i < k} p_i`, running acceptance-rate EWMA,
+/// and online [`MicroValidator`] renewal width optimization. Because verification still runs exact
+/// greedy or coupled rejection sampling over the retained prefix `[anchor, d_0..d_{K'-1}]`,
+/// output equivalence is 100% lossless.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConfidenceVerifyConfig {
+    /// Whether confidence-scheduled tail truncation is enabled.
+    pub enabled: bool,
+    /// Minimum cumulative prefix survival probability `S[k] = prod_{i < k} p_i` required to keep
+    /// draft slot `k - 1` (default `0.15`).
+    pub min_survival_prob: f64,
+    /// Minimum per-slot conditional acceptance probability `p_i` required to extend the prefix
+    /// (default `0.10`).
+    pub min_token_prob: f64,
+    /// Minimum number of draft tokens retained when a proposal is non-empty (default `1`; set `0`
+    /// to allow dropping to plain 1-token decode when slot 0 itself is below threshold).
+    pub min_draft_tokens: usize,
+    /// Whether to combine prefix-survival truncation with [`MicroValidator::optimal_verify_width`]
+    /// once `min_calibration_obs` verified token outcomes have been observed.
+    pub use_micro_validator: bool,
+    /// Minimum observed token outcomes before the online [`MicroValidator`] renewal optimum
+    /// participates in width selection (default `16`).
+    pub min_calibration_obs: u64,
+    /// Target verify latency model (`t_base_ms`, `t_per_tok_ms`) used by [`MicroValidator`].
+    pub verify_cost: VerifyCostModel,
+    /// EWMA smoothing factor for the running per-token acceptance rate (default `0.15`).
+    pub accept_ewma_alpha: f64,
+}
+
+impl Default for ConfidenceVerifyConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            min_survival_prob: 0.15,
+            min_token_prob: 0.10,
+            min_draft_tokens: 1,
+            use_micro_validator: true,
+            min_calibration_obs: 16,
+            verify_cost: VerifyCostModel::Dense {
+                t_base_ms: 1.0,
+                per_tok_ms: 0.08,
+                compute_knee: 16,
+                knee_slope_ms: 0.25,
+            },
+            accept_ewma_alpha: 0.15,
+        }
+    }
+}
+
+impl ConfidenceVerifyConfig {
+    /// Returns a disabled confidence scheduler configuration (verifies every proposed token).
+    #[must_use]
+    pub fn disabled() -> Self {
+        Self {
+            enabled: false,
+            ..Self::default()
+        }
+    }
+
+    /// Reads optional environment overrides (`SIPHON_CONFIDENCE_VERIFY=0|1`,
+    /// `DEEPINFER_ENABLE_MTP_VARLEN=0|1`, `SIPHON_CONFIDENCE_MIN_SURVIVAL=<f64>`) on top of
+    /// [`Self::default`].
+    #[must_use]
+    pub fn from_env() -> Self {
+        let mut cfg = Self::default();
+        let env_off = |key: &str| {
+            matches!(
+                std::env::var(key).ok().as_deref().map(str::trim),
+                Some("0" | "false" | "off" | "FALSE" | "OFF")
+            )
+        };
+        if env_off("SIPHON_CONFIDENCE_VERIFY") || env_off("DEEPINFER_ENABLE_MTP_VARLEN") {
+            cfg.enabled = false;
+        }
+        if let Ok(raw) = std::env::var("SIPHON_CONFIDENCE_MIN_SURVIVAL")
+            && let Ok(val) = raw.trim().parse::<f64>()
+            && val.is_finite()
+            && (0.0..1.0).contains(&val)
+        {
+            cfg.min_survival_prob = val;
+        }
+        cfg
+    }
+}
+
+/// Stateful online confidence scheduler embedded inside [`super::SpecSession`].
+///
+/// Combines draft `top1_probs` prefix survival, running acceptance-rate EWMA, and online
+/// [`MicroValidator`] logistic calibration to trim unlikely tail draft tokens before target
+/// verification.
+#[derive(Debug, Clone)]
+pub struct ConfidenceVerifyScheduler {
+    config: ConfidenceVerifyConfig,
+    validator: MicroValidator,
+    accept_rate_ewma: f64,
+    observed_rounds: u64,
+}
+
+impl ConfidenceVerifyScheduler {
+    /// Creates a new scheduler with `config`.
+    #[must_use]
+    pub fn new(config: ConfidenceVerifyConfig) -> Self {
+        Self {
+            config,
+            validator: MicroValidator::default(),
+            accept_rate_ewma: 0.75,
+            observed_rounds: 0,
+        }
+    }
+
+    /// Returns the active [`ConfidenceVerifyConfig`].
+    #[must_use]
+    pub const fn config(&self) -> &ConfidenceVerifyConfig {
+        &self.config
+    }
+
+    /// Updates [`ConfidenceVerifyConfig`] in place while preserving online calibration state.
+    pub fn set_config(&mut self, config: ConfidenceVerifyConfig) {
+        self.config = config;
+    }
+
+    /// Returns the online [`MicroValidator`] state for telemetry and inspection.
+    #[must_use]
+    pub const fn validator(&self) -> &MicroValidator {
+        &self.validator
+    }
+
+    /// Current running per-token acceptance-rate EWMA in `[0.0, 1.0]`.
+    #[must_use]
+    pub const fn accept_rate_ewma(&self) -> f64 {
+        self.accept_rate_ewma
+    }
+
+    /// Resets online calibration and EWMA state for a fresh sequence.
+    pub fn reset(&mut self) {
+        self.validator = MicroValidator::default();
+        self.accept_rate_ewma = 0.75;
+        self.observed_rounds = 0;
+    }
+
+    /// Computes draft features, trims low-confidence tail tokens from `proposal` in place before
+    /// `target.forward_verify(...)`, and returns `(tokens_trimmed, verified_features)`.
+    ///
+    /// Proposals without `top1_probs` (such as deterministic exact-span `LookupDrafter` bursts)
+    /// are left untouched.
+    pub fn plan_and_trim(&self, proposal: &mut DraftProposal) -> (usize, Vec<DraftTokenFeatures>) {
+        if !self.config.enabled
+            || proposal.tokens.is_empty()
+            || proposal.top1_probs.is_empty()
+            || proposal.is_lookup_burst
+        {
+            return (0, Vec::new());
+        }
+
+        let original_k = proposal.tokens.len();
+        let n = original_k.min(proposal.top1_probs.len());
+        let mut features = Vec::with_capacity(n);
+        let mut raw_probs = Vec::with_capacity(n);
+        for (depth, &p_raw_f32) in proposal.top1_probs.iter().take(n).enumerate() {
+            let p1 = p_raw_f32.clamp(1e-4, 1.0);
+            let p1_f64 = f64::from(p1);
+            // Conservative lower bound on top1-top2 margin (`p2 <= 1 - p1`) and binary entropy.
+            let margin = (2.0 * p1 - 1.0).max(0.0);
+            let q1 = (1.0 - p1_f64).max(1e-9);
+            let entropy = (-(p1_f64 * p1_f64.ln() + q1 * q1.ln())).max(0.0) as f32;
+            features.push(DraftTokenFeatures {
+                top1_prob: p1,
+                top1_top2_margin: margin,
+                entropy,
+                depth,
+            });
+            raw_probs.push(p1_f64);
+        }
+
+        let calibrated = self.config.use_micro_validator
+            && self.validator.observations() >= self.config.min_calibration_obs;
+        let cal_probs = if calibrated {
+            Some(self.validator.predict_probs(&features))
+        } else {
+            None
+        };
+
+        // Gently damp predicted per-token survival when observed acceptance rate EWMA is low
+        // after warm-up (>= 4 rounds), while staying neutral when acceptance is healthy.
+        let ewma_scale = if self.observed_rounds >= 4 && self.accept_rate_ewma < 0.65 {
+            (0.65 + 0.35 * (self.accept_rate_ewma / 0.65)).clamp(0.65, 1.0)
+        } else {
+            1.0
+        };
+
+        let mut eff_probs = Vec::with_capacity(n);
+        for i in 0..n {
+            // Never let positive-selection bias from previously trimmed prefixes inflate a
+            // low-confidence draft token above its own raw `top1_prob`; calibration can only
+            // temper overconfident drafters downward.
+            let base = match cal_probs.as_ref() {
+                Some(cp) => raw_probs[i].min(0.5 * raw_probs[i] + 0.5 * cp[i]),
+                None => raw_probs[i],
+            };
+            eff_probs.push((base * ewma_scale).clamp(1e-4, 1.0));
+        }
+
+        let surv = MicroValidator::survival_probs(&eff_probs);
+        let mut k_surv = 0usize;
+        for i in 0..n {
+            if eff_probs[i] < self.config.min_token_prob
+                || surv[i + 1] < self.config.min_survival_prob
+            {
+                break;
+            }
+            k_surv = i + 1;
+        }
+
+        let mut k_target = if calibrated {
+            let k_opt = self
+                .validator
+                .optimal_verify_width(&eff_probs, &self.config.verify_cost);
+            k_surv.min(k_opt)
+        } else {
+            k_surv
+        };
+        k_target = k_target.max(self.config.min_draft_tokens).min(original_k);
+
+        let trimmed = original_k.saturating_sub(k_target);
+        if trimmed > 0 {
+            trim_proposal_to_len(proposal, k_target);
+        }
+        features.truncate(k_target);
+        (trimmed, features)
+    }
+
+    /// Updates online [`MicroValidator`] weights and acceptance-rate EWMA after a verified round.
+    pub fn observe_verified_round(
+        &mut self,
+        features: &[DraftTokenFeatures],
+        accepted_drafts: usize,
+    ) {
+        if !self.config.enabled || features.is_empty() {
+            return;
+        }
+        self.validator.observe_outcome(features, accepted_drafts);
+        let rate = (accepted_drafts.min(features.len()) as f64) / (features.len() as f64);
+        let alpha = self.config.accept_ewma_alpha.clamp(0.01, 1.0);
+        self.accept_rate_ewma = self.accept_rate_ewma * (1.0 - alpha) + rate * alpha;
+        self.observed_rounds += 1;
+    }
+}
+
+/// Truncates `proposal` (tokens, `top1_probs`, `logits`, and out-of-range `tree_branch`) to
+/// `new_len`, preserving 100% lossless verification invariants.
+fn trim_proposal_to_len(proposal: &mut DraftProposal, new_len: usize) {
+    proposal.tokens.truncate(new_len);
+    proposal.top1_probs.truncate(new_len);
+    match &mut proposal.logits {
+        DraftLogits::None => {}
+        DraftLogits::FullVocab(rows) => rows.truncate(new_len),
+        DraftLogits::DFlash2 {
+            proposal_q_rows,
+            cand_ids,
+            selector_top_k,
+        } => {
+            proposal_q_rows.truncate(new_len);
+            if let Some(ids) = cand_ids {
+                ids.truncate(new_len.saturating_mul(*selector_top_k));
+            }
+        }
+    }
+    if let Some(br) = proposal.tree_branch
+        && br.slot >= new_len
+    {
+        proposal.tree_branch = None;
+    }
+}

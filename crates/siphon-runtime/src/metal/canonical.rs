@@ -1121,6 +1121,20 @@ pub(crate) struct MoeRouterSigmoidBiasParams {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+pub(crate) struct MoeRouterGroupTopkParams {
+    pub(crate) n_tokens: u32,
+    pub(crate) num_experts: u32,
+    pub(crate) top_k: u32,
+    pub(crate) n_group: u32,
+    pub(crate) topk_group: u32,
+    pub(crate) scoring_mode: u32,
+    pub(crate) has_bias: u32,
+    pub(crate) renorm: u32,
+    pub(crate) routed_scaling_factor: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 pub(crate) struct MoeBf16Params {
     pub(crate) num_tokens: u32,
     pub(crate) topk: u32,

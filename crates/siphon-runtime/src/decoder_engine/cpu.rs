@@ -35,11 +35,15 @@ use crate::{
 };
 
 use super::common::{
-    DecoderDimSummary, DecoderScratchSizes, LoadedDecoderWeights, allocate_layer_kv_caches,
-    copy_layer_kv_snapshot_to_host, decoder_weight_bytes, load_decoder_core_weights,
-    mamba_snapshot_layout, need_sep_mlp, open_decoder_checkpoint, resolve_prefill_chunk,
-    resolve_stage, restore_layer_kv_snapshot_from_host, swa_snapshot_layout,
+    DecoderDimSummary, DecoderScratchSizes, GdpGeom, LoadedDecoderWeights,
+    allocate_layer_kv_caches, copy_layer_kv_snapshot_to_host, decoder_weight_bytes,
+    impl_decoder_backend_basics, le_bytes_to_f32_vec, le_bytes_to_u32_vec,
+    load_decoder_core_weights, load_host_embed_for_stage, lora_needs_sep_mlp,
+    mamba_snapshot_layout, need_sep_mlp, open_decoder_checkpoint, resolve_logits_rows,
+    resolve_prefill_chunk, resolve_stage, restore_layer_kv_snapshot_from_host, swa_snapshot_layout,
+    validate_read_hidden_bf16, validate_stage_load_opts,
 };
+use super::layer_plan::{KvSlotSlice, KvSlotSlices, resolve_monolithic_bf16_kv_mut};
 use super::mistral5_cpu::{
     dsa_idx_k_norm_append_cpu, dsa_indexer_topk_cpu, dsa_kv_append_cpu, dsa_mqa_attention_cpu,
     embed_wide_init_cpu, gdp_step_cpu, layernorm_bf16_cpu, moe_bf16_w1_clamped_relu2_cpu,
@@ -214,10 +218,7 @@ impl CpuDecoderBackend {
             spec.arch_name
         );
         let stage = resolve_stage(&spec, opts.stage)?;
-        ensure!(
-            opts.dflash_dir.is_none() || stage.is_full(),
-            "DFlash-2 speculative drafter requires a full single-stage model"
-        );
+        validate_stage_load_opts(opts, stage, false, "CpuDecoderBackend")?;
 
         let configured_threads = std::env::var("SIPHON_CPU_THREADS")
             .ok()
@@ -232,16 +233,7 @@ impl CpuDecoderBackend {
         let alloc = HostAllocator;
 
         let h = spec.hidden;
-        let embed_tokens = if stage.has_embed {
-            Some(HostEmbedTable::load(
-                &index,
-                &scheme.embed_name(),
-                spec.vocab,
-                h,
-            )?)
-        } else {
-            None
-        };
+        let embed_tokens = load_host_embed_for_stage(&index, &spec, &scheme, stage)?;
 
         let dims = DecoderDimSummary::from_spec_range(&spec, stage, DecoderKvMode::Bf16);
         let LoadedDecoderWeights {
@@ -262,11 +254,7 @@ impl CpuDecoderBackend {
             .lora_dir
             .map(|p| LoraAdapter::load(p, opts.lora_scale))
             .transpose()?;
-        let lora_needs_sep_mlp = lora.as_ref().is_some_and(|la| {
-            la.layers
-                .keys()
-                .any(|(_, m)| matches!(m, LoraTargetModule::GateProj | LoraTargetModule::UpProj))
-        });
+        let lora_needs_sep_mlp = lora_needs_sep_mlp(lora.as_ref());
 
         let max_chunk = resolve_prefill_chunk(DEFAULT_DECODER_PREFILL_CHUNK, 16, false);
         let scratch = DecoderScratchSizes::from_dims(
@@ -419,34 +407,8 @@ impl CpuDecoderBackend {
             );
         }
 
-        let mut slot_slices_buf =
-            [(0usize, 0usize, 0usize, 0usize, 0usize); MAX_DECODER_LOGIT_ROWS];
-        let n_slices = match kv_mode {
-            DecoderKvAddressing::SingleSlot {
-                slot,
-                pos0,
-                global_base,
-                global_limit,
-            } => {
-                slot_slices_buf[0] = (slot, pos0, global_base, global_limit, 0);
-                1
-            }
-            DecoderKvAddressing::BatchedSlots {
-                slots,
-                positions,
-                global_bases,
-                global_limits,
-            } => {
-                for (i, &s) in slots.iter().enumerate() {
-                    slot_slices_buf[i] = (s, positions[i], global_bases[i], global_limits[i], i);
-                }
-                slots.len()
-            }
-        };
-        let rows_per_slice = match kv_mode {
-            DecoderKvAddressing::SingleSlot { .. } => n_toks,
-            DecoderKvAddressing::BatchedSlots { .. } => 1,
-        };
+        let kv_slices = KvSlotSlices::from_addressing(kv_mode, n_toks);
+        let rows_per_slice = kv_slices.rows_per_slice;
 
         // 2. Decoder layers for this stage.
         for local_l in 0..self.layers.len() {
@@ -624,34 +586,21 @@ impl CpuDecoderBackend {
 
                     // Per-slot QK-norm + RoPE + KV append + GQA attention (`laminar_gqa_attn_bf16`).
                     let canonical_qk = canonical_qk_norm_rope_params(qk_norm, pos_enc, head_dim);
-                    for &(slot, pos0, global_base, global_limit, row_idx) in
-                        &slot_slices_buf[..n_slices]
-                    {
+                    for &slice in kv_slices.as_slice() {
+                        let KvSlotSlice { pos0, row_idx, .. } = slice;
                         let q_off = row_idx * q_w * 2;
                         let q_len = rows_per_slice * q_w * 2;
                         let kv_off = row_idx * kv_w * 2;
                         let kv_len = rows_per_slice * kv_w * 2;
 
                         let (kv_k, kv_v, kv_base_bytes, kv_cap, is_ring) =
-                            match &mut self.kv_caches[local_l] {
-                                LayerKvCache::SwaBf16 { k, v } => (
-                                    k,
-                                    v,
-                                    slot * self.swa_ring_cap * kv_w * 2,
-                                    self.swa_ring_cap,
-                                    true,
-                                ),
-                                LayerKvCache::GlobalBf16 { k, v } => (
-                                    k,
-                                    v,
-                                    global_base * kv_w * 2,
-                                    global_limit.max(pos0 + rows_per_slice),
-                                    false,
-                                ),
-                                _ => {
-                                    unreachable!("CpuDecoderBackend GqaAttn uses BF16 KV caches")
-                                }
-                            };
+                            resolve_monolithic_bf16_kv_mut(
+                                &mut self.kv_caches[local_l],
+                                slice,
+                                rows_per_slice,
+                                self.swa_ring_cap,
+                                kv_w,
+                            );
                         let kv_span_bytes = kv_cap * kv_w * 2;
                         let key_cache = &mut kv_k[kv_base_bytes..kv_base_bytes + kv_span_bytes];
                         let val_cache = &mut kv_v[kv_base_bytes..kv_base_bytes + kv_span_bytes];
@@ -825,7 +774,13 @@ impl CpuDecoderBackend {
                     };
                     let (conv_sb, ssm_sb) = (*conv_slot_bytes, *ssm_slot_bytes);
 
-                    for &(slot, pos0, _, _, row_idx) in &slot_slices_buf[..n_slices] {
+                    for &KvSlotSlice {
+                        slot,
+                        pos0,
+                        row_idx,
+                        ..
+                    } in kv_slices.as_slice()
+                    {
                         let conv_slice = &mut conv_all[slot * conv_sb..(slot + 1) * conv_sb];
                         let ssm_slice = &mut ssm_all[slot * ssm_sb..(slot + 1) * ssm_sb];
                         if pos0 == 0 {
@@ -950,12 +905,9 @@ impl CpuDecoderBackend {
                             pre_mixer,
                         )?;
                     }
-                    let q_dim = n_qk_h * qk_d;
-                    let k_dim = n_qk_h * n_hh * qk_d;
-                    let v_dim = n_v_h * n_hh * v_d;
-                    let out_dim = n_v_h * v_d;
-                    let qkv_stride = q_dim + k_dim + v_dim + out_dim;
-                    let db_stride = n_v_h * (1 + n_hh);
+                    let gg = GdpGeom::new(n_qk_h, n_v_h, qk_d, v_d, k_sz, n_hh);
+                    let (out_dim, qkv_stride, db_stride) =
+                        (gg.out_dim, gg.qkv_stride, gg.db_stride);
 
                     self.exec.linear_bf16(
                         &mut self.normed[..emb_bytes],
@@ -980,7 +932,13 @@ impl CpuDecoderBackend {
                         unreachable!("Gdp layer missing GdpState");
                     };
                     let (conv_sb, ssm_sb) = (*conv_slot_bytes, *ssm_slot_bytes);
-                    for &(slot, pos0, _, _, row_idx) in &slot_slices_buf[..n_slices] {
+                    for &KvSlotSlice {
+                        slot,
+                        pos0,
+                        row_idx,
+                        ..
+                    } in kv_slices.as_slice()
+                    {
                         let conv_slice = &mut conv_all[slot * conv_sb..(slot + 1) * conv_sb];
                         let ssm_slice = &mut ssm_all[slot * ssm_sb..(slot + 1) * ssm_sb];
                         if pos0 == 0 {
@@ -1103,10 +1061,14 @@ impl CpuDecoderBackend {
                     let LayerKvCache::DsaBf16 { k, v, idx_k } = &mut self.kv_caches[local_l] else {
                         unreachable!("DSA layer missing DsaBf16 cache");
                     };
-                    for &(slot, pos0, global_base, global_limit, row_idx) in
-                        &slot_slices_buf[..n_slices]
+                    for &KvSlotSlice {
+                        pos0,
+                        global_base,
+                        global_limit,
+                        row_idx,
+                        ..
+                    } in kv_slices.as_slice()
                     {
-                        let _ = slot;
                         let cap = global_limit.max(pos0 + rows_per_slice);
                         let kv_base = global_base * kv_w * 2;
                         let kv_span = cap * kv_w * 2;
@@ -1793,11 +1755,7 @@ impl CpuDecoderBackend {
                 .lm_head
                 .as_mut()
                 .context("tail stage missing lm_head")?;
-            let (rows, row_idx_start) = if all_rows_logits {
-                (n_toks, 0usize)
-            } else {
-                (1usize, n_toks - 1)
-            };
+            let (rows, row_idx_start) = resolve_logits_rows(n_toks, all_rows_logits);
             let norm_bytes = rows * h * 2;
             if let Some(final_read) = self.final_read_logit {
                 let s_off = row_idx_start * num_streams * h * 4;
@@ -1863,104 +1821,34 @@ impl CpuDecoderBackend {
 impl DecoderBackend for CpuDecoderBackend {
     type VisionSpan = ();
 
-    fn backend_name(&self) -> &'static str {
-        "generic_decoder_cpu"
-    }
+    impl_decoder_backend_basics!(
+        name: "generic_decoder_cpu",
+        max_batch: MAX_GENERIC_CPU_BATCH,
+        kv_layout: monolithic,
+        lora: true,
+        forward_impl: forward_chunk_impl,
+    );
 
     fn device_name(&self) -> String {
         self.exec.runtime.device_name()
     }
 
-    fn arch_spec(&self) -> &DecoderArchSpec {
-        &self.spec
-    }
-
-    fn total_weight_bytes(&self) -> usize {
-        self.total_weight_bytes
-    }
-
-    fn max_batch_limit(&self) -> usize {
-        MAX_GENERIC_CPU_BATCH
-    }
-
-    fn stage_range(&self) -> StageRange {
-        self.stage
-    }
-
-    fn has_lora(&self) -> bool {
-        self.lora.is_some()
-    }
-
-    fn set_lora_token_mask(&mut self, mask: Option<&[bool]>) {
-        self.lora_token_mask = mask.map(<[bool]>::to_vec);
-    }
-
-    fn forward_chunk(
-        &mut self,
-        tokens: &[u32],
-        kv_mode: DecoderKvAddressing<'_>,
-        compute_logits: bool,
-        all_rows_logits: bool,
-        run_argmax: bool,
-    ) -> Result<()> {
-        self.forward_chunk_impl(
-            StageInput::Tokens(tokens),
-            tokens.len(),
-            kv_mode,
-            compute_logits,
-            all_rows_logits,
-            run_argmax,
-        )
-    }
-
-    fn forward_hidden_chunk(
-        &mut self,
-        input: StageInput<'_>,
-        n_toks: usize,
-        kv_mode: DecoderKvAddressing<'_>,
-        compute_logits: bool,
-        all_rows_logits: bool,
-        run_argmax: bool,
-    ) -> Result<()> {
-        self.forward_chunk_impl(
-            input,
-            n_toks,
-            kv_mode,
-            compute_logits,
-            all_rows_logits,
-            run_argmax,
-        )
-    }
-
     fn read_hidden_bf16(&self, n_toks: usize, dst: &mut [u8]) -> Result<()> {
-        let bytes = n_toks * self.spec.hidden * 2;
-        ensure!(
-            dst.len() == bytes,
-            "read_hidden_bf16 dst len {} != expected {bytes}",
-            dst.len()
-        );
+        let bytes = validate_read_hidden_bf16(n_toks, self.spec.hidden, dst.len())?;
         dst.copy_from_slice(&self.residual[..bytes]);
         Ok(())
     }
 
     fn read_logits(&self, rows: usize) -> Result<Vec<f32>> {
         ensure!(self.stage.has_lm_head, "stage has no lm_head");
-        Ok(self.logits_bytes[..rows * self.spec.vocab * 4]
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|b| f32::from_le_bytes(*b))
-            .collect())
+        Ok(le_bytes_to_f32_vec(
+            &self.logits_bytes[..rows * self.spec.vocab * 4],
+        ))
     }
 
     fn read_argmax(&self, rows: usize) -> Result<Vec<u32>> {
         ensure!(self.stage.has_lm_head, "stage has no lm_head");
-        Ok(self.argmax_bytes[..rows * 4]
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|b| u32::from_le_bytes(*b))
-            .collect())
+        Ok(le_bytes_to_u32_vec(&self.argmax_bytes[..rows * 4]))
     }
 
     fn read_argmax_one(&self) -> Result<u32> {
@@ -1968,14 +1856,6 @@ impl DecoderBackend for CpuDecoderBackend {
         Ok(u32::from_le_bytes(
             self.argmax_bytes[0..4].try_into().expect("4 bytes"),
         ))
-    }
-
-    fn swa_snapshot_layout(&self, _slot: usize) -> (usize, usize) {
-        swa_snapshot_layout(&self.kv_caches, self.swa_slot_bytes)
-    }
-
-    fn mamba_snapshot_layout(&self, _slot: usize) -> Vec<(usize, usize)> {
-        mamba_snapshot_layout(&self.kv_caches)
     }
 
     fn copy_swa_snapshot_to_host(

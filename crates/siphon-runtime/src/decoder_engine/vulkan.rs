@@ -24,8 +24,8 @@ use crate::{
     decoder_engine::{
         DEFAULT_DECODER_PREFILL_CHUNK, DecoderBackend, DecoderKvAddressing, DecoderLoadOptions,
         GenericDecoderEngine, MAX_DECODER_LOGIT_ROWS, StageInput, StageRange,
-        apply_rope_and_kv_append_host, bf16_logits_to_f32_host, cpu::sigmoid_bias_grouped_topk_cpu,
-        detect_loaded_weight_precisions, norm_plus_one_flag, run_gqa_attn_host,
+        bf16_logits_to_f32_host, cpu::sigmoid_bias_grouped_topk_cpu,
+        detect_loaded_weight_precisions, norm_plus_one_flag,
     },
     kv_pool::SwaPrefixSnapshot,
     linear_weights::{
@@ -36,9 +36,18 @@ use crate::{
 };
 
 use super::common::{
-    AttnGeom, DecoderDimSummary, DecoderScratchSizes, LoadedDecoderWeights, decoder_weight_bytes,
-    load_and_validate_dense_gqa_spec, load_decoder_core_weights, need_sep_mlp,
-    open_decoder_checkpoint, resolve_prefill_chunk, resolve_stage,
+    AttnGeom, DecoderDimSummary, DecoderScratchSizes, LoadedDecoderWeights,
+    bucketed_attn_splits_16, decoder_weight_bytes, impl_decoder_backend_basics, is_full_rope,
+    le_bytes_to_f32_vec, le_bytes_to_u32_vec, load_and_validate_dense_gqa_spec,
+    load_decoder_core_weights, load_host_embed_for_stage, need_sep_mlp, open_decoder_checkpoint,
+    resolve_prefill_chunk, resolve_stage, run_host_kv_and_attn_slices, validate_read_hidden_bf16,
+    validate_stage_load_opts,
+};
+use super::layer_plan::{
+    HostQkNorms, KvSlotSlice, KvSlotSlices, PerSlotLayerKv, allocate_per_slot_layer_kv,
+    copy_per_slot_kv_snapshot_to_host, download_host_qk_norms, per_slot_mamba_snapshot_layout,
+    per_slot_swa_snapshot_layout, reset_per_slot_mamba2_if_pos0,
+    restore_per_slot_kv_snapshot_from_host,
 };
 
 /// Maximum concurrent request slots supported by [`VulkanDecoderBackend`].
@@ -49,19 +58,6 @@ const MAX_VULKAN_GPU_ATTN_HEAD_DIM: usize = 256;
 
 /// Maximum Split-K partitions for Vulkan `M=1` decode attention.
 const MAX_VULKAN_ATTN_SPLITS: u32 = 16;
-
-/// Bucketed Split-K partition count for Vulkan `M=1` decode attention (`1` for `pos0 < 128`,
-/// `8` for `128..1024`, `16` for `>= 1024`) so persistent decode graphs rebuild at most twice.
-#[inline]
-const fn bucketed_vulkan_attn_splits(pos0: usize) -> u32 {
-    if pos0 < 128 {
-        1
-    } else if pos0 < 1024 {
-        8
-    } else {
-        MAX_VULKAN_ATTN_SPLITS
-    }
-}
 
 /// Returns `true` when `byte_offset` satisfies Vulkan's `minStorageBufferOffsetAlignment` limit.
 #[inline]
@@ -87,409 +83,71 @@ const fn encode_words<const N: usize>(words: &[u32]) -> [u8; N] {
     out
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-struct RmsNormPc {
-    eps: f32,
-    dim: u32,
-    rows: u32,
-    plus_one: u32,
+macro_rules! pc_word {
+    ($v:expr, u32) => {
+        $v
+    };
+    ($v:expr, f32) => {
+        $v.to_bits()
+    };
 }
 
-impl RmsNormPc {
-    const fn to_le_bytes(self) -> [u8; 16] {
-        encode_words(&[self.eps.to_bits(), self.dim, self.rows, self.plus_one])
-    }
+macro_rules! pc_struct {
+    ($name:ident, $bytes:expr, { $($field:ident : $ty:tt),* $(,)? }) => {
+        #[repr(C)]
+        #[derive(Clone, Copy, Debug)]
+        struct $name {
+            $($field: $ty,)*
+        }
+        impl $name {
+            const fn to_le_bytes(self) -> [u8; $bytes] {
+                encode_words(&[$(pc_word!(self.$field, $ty)),*])
+            }
+        }
+    };
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-struct ElemPc {
-    n_elems: u32,
-}
-
-impl ElemPc {
-    const fn to_le_bytes(self) -> [u8; 4] {
-        self.n_elems.to_le_bytes()
-    }
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-struct GemmBf16Pc {
-    m: u32,
-    n: u32,
-    k: u32,
-}
-
-impl GemmBf16Pc {
-    const fn to_le_bytes(self) -> [u8; 12] {
-        encode_words(&[self.m, self.n, self.k])
-    }
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-struct GemvNvfp4Pc {
-    gs2: f32,
-    n: u32,
-    k: u32,
-}
-
-impl GemvNvfp4Pc {
-    const fn to_le_bytes(self) -> [u8; 12] {
-        encode_words(&[self.gs2.to_bits(), self.n, self.k])
-    }
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-struct GemmNvfp4Pc {
-    gs2: f32,
-    m: u32,
-    n: u32,
-    k: u32,
-}
-
-impl GemmNvfp4Pc {
-    const fn to_le_bytes(self) -> [u8; 16] {
-        encode_words(&[self.gs2.to_bits(), self.m, self.n, self.k])
-    }
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-struct GemvGateUpPc {
-    gs2_gate: f32,
-    gs2_up: f32,
-    n: u32,
-    k: u32,
-}
-
-impl GemvGateUpPc {
-    const fn to_le_bytes(self) -> [u8; 16] {
-        encode_words(&[
-            self.gs2_gate.to_bits(),
-            self.gs2_up.to_bits(),
-            self.n,
-            self.k,
-        ])
-    }
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-struct GemmGateUpPc {
-    gs2_gate: f32,
-    gs2_up: f32,
-    m: u32,
-    n: u32,
-    k: u32,
-}
-
-impl GemmGateUpPc {
-    const fn to_le_bytes(self) -> [u8; 20] {
-        encode_words(&[
-            self.gs2_gate.to_bits(),
-            self.gs2_up.to_bits(),
-            self.m,
-            self.n,
-            self.k,
-        ])
-    }
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-struct LmHeadNvfp4Pc {
-    gs2: f32,
-    out_mul: f32,
-    softcap: f32,
-    m: u32,
-    vocab: u32,
-    k: u32,
-}
-
-impl LmHeadNvfp4Pc {
-    const fn to_le_bytes(self) -> [u8; 24] {
-        encode_words(&[
-            self.gs2.to_bits(),
-            self.out_mul.to_bits(),
-            self.softcap.to_bits(),
-            self.m,
-            self.vocab,
-            self.k,
-        ])
-    }
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-struct ArgmaxPc {
-    n_rows: u32,
-    vocab: u32,
-}
-
-impl ArgmaxPc {
-    const fn to_le_bytes(self) -> [u8; 8] {
-        encode_words(&[self.n_rows, self.vocab])
-    }
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-struct QkNormRopeKvBf16Pc {
-    pos0: u32,
-    n_toks: u32,
-    n_q: u32,
-    n_kv: u32,
-    head_dim: u32,
-    eps: f32,
-    rope_theta: f32,
-    use_rope: u32,
-    kv_cap: u32,
-    is_ring: u32,
-}
-
-impl QkNormRopeKvBf16Pc {
-    const fn to_le_bytes(self) -> [u8; 40] {
-        encode_words(&[
-            self.pos0,
-            self.n_toks,
-            self.n_q,
-            self.n_kv,
-            self.head_dim,
-            self.eps.to_bits(),
-            self.rope_theta.to_bits(),
-            self.use_rope,
-            self.kv_cap,
-            self.is_ring,
-        ])
-    }
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-struct GqaAttnBf16Pc {
-    pos0: u32,
-    n_toks: u32,
-    n_q: u32,
-    n_kv: u32,
-    head_dim: u32,
-    scale: f32,
-    window: u32,
-    kv_cap: u32,
-    is_ring: u32,
-    use_gate: u32,
-}
-
-impl GqaAttnBf16Pc {
-    const fn to_le_bytes(self) -> [u8; 40] {
-        encode_words(&[
-            self.pos0,
-            self.n_toks,
-            self.n_q,
-            self.n_kv,
-            self.head_dim,
-            self.scale.to_bits(),
-            self.window,
-            self.kv_cap,
-            self.is_ring,
-            self.use_gate,
-        ])
-    }
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-struct GqaAttnBf16SplitkPc {
-    pos0: u32,
-    n_toks: u32,
-    n_q: u32,
-    n_kv: u32,
-    head_dim: u32,
-    scale: f32,
-    window: u32,
-    kv_cap: u32,
-    is_ring: u32,
-    n_splits: u32,
-}
-
-impl GqaAttnBf16SplitkPc {
-    const fn to_le_bytes(self) -> [u8; 40] {
-        encode_words(&[
-            self.pos0,
-            self.n_toks,
-            self.n_q,
-            self.n_kv,
-            self.head_dim,
-            self.scale.to_bits(),
-            self.window,
-            self.kv_cap,
-            self.is_ring,
-            self.n_splits,
-        ])
-    }
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-struct GqaAttnSplitkReducePc {
-    n_toks: u32,
-    n_q: u32,
-    head_dim: u32,
-    n_splits: u32,
-    use_gate: u32,
-}
-
-impl GqaAttnSplitkReducePc {
-    const fn to_le_bytes(self) -> [u8; 20] {
-        encode_words(&[
-            self.n_toks,
-            self.n_q,
-            self.head_dim,
-            self.n_splits,
-            self.use_gate,
-        ])
-    }
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-struct MoeRouterSigmoidBiasPc {
-    num_tokens: u32,
-    num_experts: u32,
-    topk: u32,
-    bias_on_logits: u32,
-    routed_scale: f32,
-}
-
-impl MoeRouterSigmoidBiasPc {
-    const fn to_le_bytes(self) -> [u8; 20] {
-        encode_words(&[
-            self.num_tokens,
-            self.num_experts,
-            self.topk,
-            self.bias_on_logits,
-            self.routed_scale.to_bits(),
-        ])
-    }
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-struct MoeBf16Pc {
-    num_tokens: u32,
-    topk: u32,
-    latent_dim: u32,
-    hidden_dim: u32,
-}
-
-impl MoeBf16Pc {
-    const fn to_le_bytes(self) -> [u8; 16] {
-        encode_words(&[self.num_tokens, self.topk, self.latent_dim, self.hidden_dim])
-    }
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-struct MoeNvfp4Pc {
-    num_tokens: u32,
-    topk: u32,
-    latent_dim: u32,
-    hidden_dim: u32,
-    global_scale: f32,
-}
-
-impl MoeNvfp4Pc {
-    const fn to_le_bytes(self) -> [u8; 20] {
-        encode_words(&[
-            self.num_tokens,
-            self.topk,
-            self.latent_dim,
-            self.hidden_dim,
-            self.global_scale.to_bits(),
-        ])
-    }
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-struct Mamba2Conv1dPc {
-    n_toks: u32,
-    channels: u32,
-    kernel_size: u32,
-    in_stride: u32,
-    in_offset: u32,
-    has_bias: u32,
-}
-
-impl Mamba2Conv1dPc {
-    const fn to_le_bytes(self) -> [u8; 24] {
-        encode_words(&[
-            self.n_toks,
-            self.channels,
-            self.kernel_size,
-            self.in_stride,
-            self.in_offset,
-            self.has_bias,
-        ])
-    }
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-struct Mamba2SsdScanPc {
-    n_toks: u32,
-    n_heads: u32,
-    head_dim: u32,
-    d_state: u32,
-    n_groups: u32,
-    dt_stride: u32,
-    dt_offset: u32,
-    dt_min: f32,
-    dt_max: f32,
-}
-
-impl Mamba2SsdScanPc {
-    const fn to_le_bytes(self) -> [u8; 36] {
-        encode_words(&[
-            self.n_toks,
-            self.n_heads,
-            self.head_dim,
-            self.d_state,
-            self.n_groups,
-            self.dt_stride,
-            self.dt_offset,
-            self.dt_min.to_bits(),
-            self.dt_max.to_bits(),
-        ])
-    }
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-struct MambaRmsnormGatedPc {
-    n_toks: u32,
-    n_groups: u32,
-    group_size: u32,
-    gate_stride: u32,
-    gate_offset: u32,
-    eps: f32,
-}
-
-impl MambaRmsnormGatedPc {
-    const fn to_le_bytes(self) -> [u8; 24] {
-        encode_words(&[
-            self.n_toks,
-            self.n_groups,
-            self.group_size,
-            self.gate_stride,
-            self.gate_offset,
-            self.eps.to_bits(),
-        ])
-    }
-}
+pc_struct!(RmsNormPc, 16, { eps: f32, dim: u32, rows: u32, plus_one: u32 });
+pc_struct!(ElemPc, 4, { n_elems: u32 });
+pc_struct!(GemmBf16Pc, 12, { m: u32, n: u32, k: u32 });
+pc_struct!(GemvNvfp4Pc, 12, { gs2: f32, n: u32, k: u32 });
+pc_struct!(GemmNvfp4Pc, 16, { gs2: f32, m: u32, n: u32, k: u32 });
+pc_struct!(GemvGateUpPc, 16, { gs2_gate: f32, gs2_up: f32, n: u32, k: u32 });
+pc_struct!(GemmGateUpPc, 20, { gs2_gate: f32, gs2_up: f32, m: u32, n: u32, k: u32 });
+pc_struct!(LmHeadNvfp4Pc, 24, { gs2: f32, out_mul: f32, softcap: f32, m: u32, vocab: u32, k: u32 });
+pc_struct!(ArgmaxPc, 8, { n_rows: u32, vocab: u32 });
+pc_struct!(QkNormRopeKvBf16Pc, 40, {
+    pos0: u32, n_toks: u32, n_q: u32, n_kv: u32, head_dim: u32,
+    eps: f32, rope_theta: f32, use_rope: u32, kv_cap: u32, is_ring: u32,
+});
+pc_struct!(GqaAttnBf16Pc, 40, {
+    pos0: u32, n_toks: u32, n_q: u32, n_kv: u32, head_dim: u32,
+    scale: f32, window: u32, kv_cap: u32, is_ring: u32, use_gate: u32,
+});
+pc_struct!(GqaAttnBf16SplitkPc, 40, {
+    pos0: u32, n_toks: u32, n_q: u32, n_kv: u32, head_dim: u32,
+    scale: f32, window: u32, kv_cap: u32, is_ring: u32, n_splits: u32,
+});
+pc_struct!(GqaAttnSplitkReducePc, 20, {
+    n_toks: u32, n_q: u32, head_dim: u32, n_splits: u32, use_gate: u32,
+});
+pc_struct!(MoeRouterSigmoidBiasPc, 20, {
+    num_tokens: u32, num_experts: u32, topk: u32, bias_on_logits: u32, routed_scale: f32,
+});
+pc_struct!(MoeBf16Pc, 16, { num_tokens: u32, topk: u32, latent_dim: u32, hidden_dim: u32 });
+pc_struct!(MoeNvfp4Pc, 20, {
+    num_tokens: u32, topk: u32, latent_dim: u32, hidden_dim: u32, global_scale: f32,
+});
+pc_struct!(Mamba2Conv1dPc, 24, {
+    n_toks: u32, channels: u32, kernel_size: u32, in_stride: u32, in_offset: u32, has_bias: u32,
+});
+pc_struct!(Mamba2SsdScanPc, 36, {
+    n_toks: u32, n_heads: u32, head_dim: u32, d_state: u32, n_groups: u32,
+    dt_stride: u32, dt_offset: u32, dt_min: f32, dt_max: f32,
+});
+pc_struct!(MambaRmsnormGatedPc, 24, {
+    n_toks: u32, n_groups: u32, group_size: u32, gate_stride: u32, gate_offset: u32, eps: f32,
+});
 
 // ============================================================================
 // Workgroup Grid Helpers
@@ -747,24 +405,6 @@ impl GenericVulkanPipelines {
 }
 
 /// Per-layer Vulkan KV / recurrent state storage.
-///
-/// SWA and Mamba-2 layers store dedicated per-slot buffers (offset 0), while global attention
-/// layers share a single `(k, v)` arena whose per-slot slice (`global_base * kv_w * 2`) is bound
-/// directly on GPU via [`VulkanBufferSlice`] whenever aligned to `minStorageBufferOffsetAlignment`.
-enum VulkanLayerKv {
-    None,
-    SwaBf16(Vec<(VulkanBuffer, VulkanBuffer)>),
-    GlobalBf16 {
-        k: VulkanBuffer,
-        v: VulkanBuffer,
-    },
-    Mamba2State {
-        slots: Vec<(VulkanBuffer, VulkanBuffer)>,
-        conv_slot_bytes: usize,
-        ssm_slot_bytes: usize,
-    },
-}
-
 /// Cache key determining when a persistent single-slot `M=1` decode [`VulkanGraph`] can be reused
 /// via in-place push-constant updates (`update_push_constants` + `replay_mut`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -863,14 +503,6 @@ impl GraphRecorder {
 // VulkanDecoderBackend
 // ============================================================================
 
-/// Small host-side copy of per-layer `q_norm`/`k_norm` BF16 weights (`head_dim * 2` bytes
-/// each) for models using host `apply_rope_and_kv_append_host` while all GPU weights live in
-/// dedicated `DEVICE_LOCAL` VRAM.
-struct HostQkNorms {
-    q: Option<Vec<u8>>,
-    k: Option<Vec<u8>>,
-}
-
 /// Live cross-platform Vulkan 1.3 compute backend for [`GenericDecoderEngine`].
 pub struct VulkanDecoderBackend {
     // Declared FIRST so the persistent graph (descriptor pool, command buffer, fence) drops
@@ -890,7 +522,7 @@ pub struct VulkanDecoderBackend {
     max_chunk: usize,
     swa_ring_cap: usize,
     swa_slot_bytes: usize,
-    kv_caches: Vec<VulkanLayerKv>,
+    kv_caches: Vec<PerSlotLayerKv<VulkanBuffer>>,
     /// Persistent `HOST_VISIBLE | HOST_COHERENT` staging buffer used to DMA-upload gathered
     /// embeddings into `DEVICE_LOCAL` `residual` without per-token buffer allocations.
     embed_staging: Option<VulkanBuffer>,
@@ -963,15 +595,7 @@ impl VulkanDecoderBackend {
         let t0 = Instant::now();
         let spec = load_and_validate_dense_gqa_spec(model_dir)?;
         let stage = resolve_stage(&spec, opts.stage)?;
-        ensure!(
-            opts.dflash_dir.is_none() || stage.is_full(),
-            "DFlash-2 speculative drafter requires a full single-stage model"
-        );
-        ensure!(
-            opts.device_ordinal == 0,
-            "VulkanDecoderBackend currently uses the default Vulkan physical device (device_ordinal == 0), got {}",
-            opts.device_ordinal
-        );
+        validate_stage_load_opts(opts, stage, true, "VulkanDecoderBackend")?;
 
         let rt = VulkanRuntime::new().context("initializing Vulkan 1.3 compute runtime")?;
         ensure!(
@@ -981,17 +605,7 @@ impl VulkanDecoderBackend {
 
         let (index, scheme) = open_decoder_checkpoint(model_dir, &spec)?;
 
-        let h = spec.hidden;
-        let embed_tokens = if stage.has_embed {
-            Some(HostEmbedTable::load(
-                &index,
-                &scheme.embed_name(),
-                spec.vocab,
-                h,
-            )?)
-        } else {
-            None
-        };
+        let embed_tokens = load_host_embed_for_stage(&index, &spec, &scheme, stage)?;
 
         let dims = DecoderDimSummary::from_spec_range(&spec, stage, DecoderKvMode::Bf16);
         ensure!(
@@ -1005,33 +619,8 @@ impl VulkanDecoderBackend {
             final_read_logit: _,
             lm_head,
         } = load_decoder_core_weights(&index, &rt, &spec, &scheme, stage)?;
-        let mut host_qk_norms = Vec::with_capacity(stage.len());
-        for (lspec, lw) in spec.layers[stage.start_layer..stage.end_layer]
-            .iter()
-            .zip(layers.iter())
-        {
-            if let (MixerSpec::GqaAttn { head_dim, .. }, GenericMixerWeights::GqaAttn(aw)) =
-                (&lspec.mixer, &lw.mixer)
-            {
-                let head_bytes = head_dim * 2;
-                let q_norm_host = aw
-                    .q_norm
-                    .as_ref()
-                    .map(|b| rt.download_bytes(b, head_bytes))
-                    .transpose()?;
-                let k_norm_host = aw
-                    .k_norm
-                    .as_ref()
-                    .map(|b| rt.download_bytes(b, head_bytes))
-                    .transpose()?;
-                host_qk_norms.push(HostQkNorms {
-                    q: q_norm_host,
-                    k: k_norm_host,
-                });
-            } else {
-                host_qk_norms.push(HostQkNorms { q: None, k: None });
-            }
-        }
+        let host_qk_norms =
+            download_host_qk_norms(&layers, |buf| rt.download_bytes(buf, buf.byte_len()))?;
 
         let (has_nvfp4, has_bf16) = detect_loaded_weight_precisions(&layers, lm_head.as_ref());
         let bundle_spec = canonical_bundle_spec_for_generic_decoder_with_options(
@@ -1052,65 +641,17 @@ impl VulkanDecoderBackend {
         let sizing = dims.kv_sizing(opts.capacity);
         let max_batch = opts.max_batch.clamp(1, MAX_GENERIC_VULKAN_BATCH);
 
-        let mut kv_caches = Vec::with_capacity(stage.len());
-        for lspec in &spec.layers[stage.start_layer..stage.end_layer] {
-            match lspec.mixer {
-                MixerSpec::None => {
-                    kv_caches.push(VulkanLayerKv::None);
-                }
-                MixerSpec::GqaAttn {
-                    n_kv,
-                    head_dim,
-                    window,
-                    ..
-                } => {
-                    let kv_w = n_kv * head_dim;
-                    if window.is_some() {
-                        let bytes = sizing.swa_ring_cap * kv_w * 2;
-                        let mut slots = Vec::with_capacity(max_batch);
-                        for _ in 0..max_batch {
-                            slots.push((
-                                rt.alloc_device_local_buffer(bytes)?,
-                                rt.alloc_device_local_buffer(bytes)?,
-                            ));
-                        }
-                        kv_caches.push(VulkanLayerKv::SwaBf16(slots));
-                    } else {
-                        let bytes = sizing.capacity * kv_w * 2;
-                        kv_caches.push(VulkanLayerKv::GlobalBf16 {
-                            k: rt.alloc_device_local_buffer(bytes)?,
-                            v: rt.alloc_device_local_buffer(bytes)?,
-                        });
-                    }
-                }
-                MixerSpec::Mamba2 {
-                    num_heads,
-                    head_dim,
-                    ssm_state_size,
-                    n_groups,
-                    conv_kernel,
-                    ..
-                } => {
-                    let d_inner = num_heads * head_dim;
-                    let conv_dim = d_inner + 2 * n_groups * ssm_state_size;
-                    let conv_slot_bytes = (conv_dim * conv_kernel.saturating_sub(1) * 4).max(4);
-                    let ssm_slot_bytes = (num_heads * head_dim * ssm_state_size * 4).max(4);
-                    let mut slots = Vec::with_capacity(max_batch);
-                    for _ in 0..max_batch {
-                        slots.push((
-                            rt.alloc_device_local_buffer(conv_slot_bytes)?,
-                            rt.alloc_device_local_buffer(ssm_slot_bytes)?,
-                        ));
-                    }
-                    kv_caches.push(VulkanLayerKv::Mamba2State {
-                        slots,
-                        conv_slot_bytes,
-                        ssm_slot_bytes,
-                    });
-                }
-                ref other => bail!("VulkanDecoderBackend does not support mixer {other:?}"),
-            }
-        }
+        let kv_caches = allocate_per_slot_layer_kv(
+            &spec,
+            &rt,
+            sizing,
+            sizing.capacity,
+            max_batch,
+            DecoderKvMode::Bf16,
+            false,
+            stage,
+            "VulkanDecoderBackend",
+        )?;
 
         let max_chunk = resolve_prefill_chunk(DEFAULT_DECODER_PREFILL_CHUNK, 64, false);
         let need_bf16_logits = matches!(lm_head, Some(LinearWeight::Bf16 { .. }));
@@ -1410,16 +951,9 @@ impl VulkanDecoderBackend {
         } else {
             is_storage_offset_aligned(global_base * n_kv * head_dim * 2, min_align)
         };
-        let full_rope = matches!(
-            *pos_enc,
-            PosEncSpec::Rope {
-                partial_rotary_factor,
-                ..
-            } if (partial_rotary_factor - 1.0).abs() < 1e-6
-        );
         let use_gpu_qk = can_gpu_kv_bind
             && matches!(qk_norm, QkNormSpec::Weightless { .. })
-            && (matches!(pos_enc, PosEncSpec::None) || full_rope);
+            && (matches!(pos_enc, PosEncSpec::None) || is_full_rope(pos_enc));
         let use_gpu_attn = can_gpu_kv_bind && head_dim <= MAX_VULKAN_GPU_ATTN_HEAD_DIM;
         use_gpu_qk && use_gpu_attn
     }
@@ -1524,14 +1058,16 @@ impl VulkanDecoderBackend {
         kv_w: usize,
     ) -> Result<(VulkanBufferSlice<'_>, VulkanBufferSlice<'_>, usize, bool)> {
         let (kv_k, kv_v, kv_base_bytes, kv_cap, is_ring) = match &self.kv_caches[layer_idx] {
-            VulkanLayerKv::SwaBf16(slots_kv) => {
+            PerSlotLayerKv::SwaBf16(slots_kv) => {
                 let (k, v) = &slots_kv[slot];
                 (k, v, 0usize, self.swa_ring_cap, true)
             }
-            VulkanLayerKv::GlobalBf16 { k, v } => {
+            PerSlotLayerKv::GlobalBf16 { k, v } => {
                 (k, v, global_base * kv_w * 2, global_kv_cap, false)
             }
-            VulkanLayerKv::None | VulkanLayerKv::Mamba2State { .. } => {
+            PerSlotLayerKv::None
+            | PerSlotLayerKv::GlobalNvfp4 { .. }
+            | PerSlotLayerKv::Mamba2State { .. } => {
                 unreachable!("GqaAttn layer missing KV cache")
             }
         };
@@ -2309,7 +1845,7 @@ impl VulkanDecoderBackend {
     fn run_host_fallback_kv_attn(
         &mut self,
         local_l: usize,
-        slices: &[(usize, usize, usize, usize, usize)],
+        slices: &[KvSlotSlice],
         rows_per_slice: usize,
         n_toks: usize,
         use_gpu_attn: bool,
@@ -2326,22 +1862,29 @@ impl VulkanDecoderBackend {
         let q_norm = self.host_qk_norms[local_l].q.as_deref();
         let k_norm = self.host_qk_norms[local_l].k.as_deref();
         let kv_host_visible = match &self.kv_caches[local_l] {
-            VulkanLayerKv::SwaBf16(slots_kv) => slots_kv[slices[0].0].0.is_host_visible(),
-            VulkanLayerKv::GlobalBf16 { k, .. } => k.is_host_visible(),
+            PerSlotLayerKv::SwaBf16(slots_kv) => slots_kv[slices[0].slot].0.is_host_visible(),
+            PerSlotLayerKv::GlobalBf16 { k, .. } => k.is_host_visible(),
             _ => unreachable!("GqaAttn missing KV cache"),
         };
 
         if self.q_buf.is_host_visible() && kv_host_visible {
-            for &(slot, pos0, global_base, global_limit, row_idx) in slices {
+            for &KvSlotSlice {
+                slot,
+                pos0,
+                global_base,
+                global_limit,
+                row_idx,
+            } in slices
+            {
                 let q_off = row_idx * q_row_bytes;
                 let kv_off = row_idx * kv_row_bytes;
                 let (kv_k, kv_v, kv_base_bytes, kv_cap, is_ring) =
                     match &mut self.kv_caches[local_l] {
-                        VulkanLayerKv::SwaBf16(slots_kv) => {
+                        PerSlotLayerKv::SwaBf16(slots_kv) => {
                             let (k, v) = &mut slots_kv[slot];
                             (k, v, 0usize, self.swa_ring_cap, true)
                         }
-                        VulkanLayerKv::GlobalBf16 { k, v } => (
+                        PerSlotLayerKv::GlobalBf16 { k, v } => (
                             k,
                             v,
                             global_base * kv_row_bytes,
@@ -2393,10 +1936,16 @@ impl VulkanDecoderBackend {
         };
 
         match &mut self.kv_caches[local_l] {
-            VulkanLayerKv::SwaBf16(slots_kv) => {
+            PerSlotLayerKv::SwaBf16(slots_kv) => {
                 let kv_cap = self.swa_ring_cap;
                 let kv_span_bytes = kv_cap * kv_row_bytes;
-                for &(slot, pos0, _, _, row_idx) in slices {
+                for &KvSlotSlice {
+                    slot,
+                    pos0,
+                    row_idx,
+                    ..
+                } in slices
+                {
                     let q_off = row_idx * q_row_bytes;
                     let kv_off = row_idx * kv_row_bytes;
                     let (kv_k, kv_v) = &mut slots_kv[slot];
@@ -2425,18 +1974,25 @@ impl VulkanDecoderBackend {
                     self.rt.upload_bytes(kv_v, &val_cache_host)?;
                 }
             }
-            VulkanLayerKv::GlobalBf16 { k: kv_k, v: kv_v } => {
+            PerSlotLayerKv::GlobalBf16 { k: kv_k, v: kv_v } => {
                 let max_end = slices
                     .iter()
-                    .map(|&(_, pos0, base, limit, _)| {
-                        let cap = limit.max(pos0 + rows_per_slice);
-                        (base + cap) * kv_row_bytes
+                    .map(|s| {
+                        let cap = s.global_limit.max(s.pos0 + rows_per_slice);
+                        (s.global_base + cap) * kv_row_bytes
                     })
                     .max()
                     .unwrap_or(0);
                 let mut key_cache_host = self.rt.download_bytes(kv_k, max_end)?;
                 let mut val_cache_host = self.rt.download_bytes(kv_v, max_end)?;
-                for &(_, pos0, global_base, global_limit, row_idx) in slices {
+                for &KvSlotSlice {
+                    pos0,
+                    global_base,
+                    global_limit,
+                    row_idx,
+                    ..
+                } in slices
+                {
                     let q_off = row_idx * q_row_bytes;
                     let kv_off = row_idx * kv_row_bytes;
                     let kv_base_bytes = global_base * kv_row_bytes;
@@ -2748,7 +2304,7 @@ impl VulkanDecoderBackend {
                 slot,
                 global_base,
                 global_kv_cap: global_limit.max(pos0 + 1),
-                n_splits: bucketed_vulkan_attn_splits(pos0),
+                n_splits: bucketed_attn_splits_16(pos0),
                 compute_logits: tail_logits,
                 all_rows_logits: tail_logits && all_rows_logits,
                 run_argmax: tail_logits && run_argmax,
@@ -2797,47 +2353,11 @@ impl VulkanDecoderBackend {
         }
 
         // Reset Mamba-2 recurrent states for any slot starting fresh at pos0 == 0.
-        let mut slot_slices_buf =
-            [(0usize, 0usize, 0usize, 0usize, 0usize); MAX_DECODER_LOGIT_ROWS];
-        let (n_slices, rows_per_slice) = match kv_mode {
-            DecoderKvAddressing::SingleSlot {
-                slot,
-                pos0,
-                global_base,
-                global_limit,
-            } => {
-                slot_slices_buf[0] = (slot, pos0, global_base, global_limit, 0);
-                (1, n_toks)
-            }
-            DecoderKvAddressing::BatchedSlots {
-                slots,
-                positions,
-                global_bases,
-                global_limits,
-            } => {
-                for (i, &s) in slots.iter().enumerate() {
-                    slot_slices_buf[i] = (s, positions[i], global_bases[i], global_limits[i], i);
-                }
-                (slots.len(), 1)
-            }
-        };
-        for &(slot, pos0, _, _, _) in &slot_slices_buf[..n_slices] {
-            if pos0 == 0 {
-                for cache in &mut self.kv_caches {
-                    if let VulkanLayerKv::Mamba2State {
-                        slots,
-                        conv_slot_bytes,
-                        ssm_slot_bytes,
-                    } = cache
-                    {
-                        let (conv_buf, ssm_buf) = &mut slots[slot];
-                        self.rt
-                            .upload_bytes(conv_buf, &vec![0u8; *conv_slot_bytes])?;
-                        self.rt.upload_bytes(ssm_buf, &vec![0u8; *ssm_slot_bytes])?;
-                    }
-                }
-            }
-        }
+        let kv_slices = KvSlotSlices::from_addressing(kv_mode, n_toks);
+        let rows_per_slice = kv_slices.rows_per_slice;
+        reset_per_slot_mamba2_if_pos0(&mut self.kv_caches, kv_slices.as_slice(), |buf, bytes| {
+            self.rt.upload_bytes(buf, &vec![0u8; bytes])
+        })?;
 
         // 3. General chunk forward path (prefill, batched slots, Mamba-2, MoE, or host QK fallback).
         let mut active_graph: Option<GraphRecorder> = None;
@@ -2888,10 +2408,10 @@ impl VulkanDecoderBackend {
                         .as_ref()
                         .context("laminar_mamba_rmsnorm_gated_bf16 Vulkan pipeline compiled")?;
 
-                    let VulkanLayerKv::Mamba2State { slots: m_slots, .. } =
+                    let PerSlotLayerKv::Mamba2State { slots: m_slots, .. } =
                         &self.kv_caches[local_l]
                     else {
-                        unreachable!("Mamba2 layer missing VulkanLayerKv::Mamba2State");
+                        unreachable!("Mamba2 layer missing PerSlotLayerKv::Mamba2State");
                     };
 
                     let min_align = self.rt.device_info().min_storage_buffer_offset_alignment;
@@ -2926,7 +2446,7 @@ impl VulkanDecoderBackend {
                     )?;
 
                     let mut unaligned_norm_rows: Vec<(usize, Vec<u8>)> = Vec::new();
-                    for &(slot, _, _, _, row_idx) in &slot_slices_buf[..n_slices] {
+                    for &KvSlotSlice { slot, row_idx, .. } in kv_slices.as_slice() {
                         let din_off = row_idx * d_inner * 2;
                         let norm_bytes = rows_per_slice * d_inner * 2;
                         let norm_aligned = is_storage_offset_aligned(din_off, min_align);
@@ -3082,13 +2602,7 @@ impl VulkanDecoderBackend {
 
                     // Attention + KV append.
                     let min_align = self.rt.device_info().min_storage_buffer_offset_alignment;
-                    let full_rope = matches!(
-                        *pos_enc,
-                        PosEncSpec::Rope {
-                            partial_rotary_factor,
-                            ..
-                        } if (partial_rotary_factor - 1.0).abs() < 1e-6
-                    );
+                    let full_rope = is_full_rope(pos_enc);
 
                     match kv_mode {
                         DecoderKvAddressing::SingleSlot {
@@ -3099,8 +2613,8 @@ impl VulkanDecoderBackend {
                         } => {
                             let global_kv_cap = global_limit.max(pos0 + n_toks);
                             let can_gpu_kv_bind = match &self.kv_caches[local_l] {
-                                VulkanLayerKv::SwaBf16(_) => true,
-                                VulkanLayerKv::GlobalBf16 { .. } => {
+                                PerSlotLayerKv::SwaBf16(_) => true,
+                                PerSlotLayerKv::GlobalBf16 { .. } => {
                                     is_storage_offset_aligned(global_base * kv_w * 2, min_align)
                                 }
                                 _ => false,
@@ -3112,7 +2626,7 @@ impl VulkanDecoderBackend {
                             let use_gpu_attn =
                                 can_gpu_kv_bind && g.head_dim <= MAX_VULKAN_GPU_ATTN_HEAD_DIM;
                             let n_splits = if n_toks == 1 {
-                                bucketed_vulkan_attn_splits(pos0)
+                                bucketed_attn_splits_16(pos0)
                             } else {
                                 1
                             };
@@ -3137,7 +2651,7 @@ impl VulkanDecoderBackend {
                                 Self::flush_graph(&mut active_graph)?;
                                 self.run_host_fallback_kv_attn(
                                     local_l,
-                                    &[(slot, pos0, global_base, global_limit, 0)],
+                                    kv_slices.as_slice(),
                                     n_toks,
                                     n_toks,
                                     use_gpu_attn,
@@ -3166,7 +2680,7 @@ impl VulkanDecoderBackend {
                             Self::flush_graph(&mut active_graph)?;
                             self.run_host_fallback_kv_attn(
                                 local_l,
-                                &slot_slices_buf[..n_slices],
+                                kv_slices.as_slice(),
                                 1,
                                 n_toks,
                                 false,
@@ -3238,110 +2752,22 @@ impl VulkanDecoderBackend {
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "runs host QK-norm/RoPE/KV-append and optional host GQA attention on byte slices"
-)]
-fn run_host_kv_and_attn_slices(
-    q_slice: &mut [u8],
-    k_slice: &mut [u8],
-    v_slice: &[u8],
-    key_cache: &mut [u8],
-    val_cache: &mut [u8],
-    gate_slice: Option<&[u8]>,
-    attn_out_slice: Option<&mut [u8]>,
-    pos0: usize,
-    n_toks: usize,
-    g: AttnGeom,
-    pos_enc: &PosEncSpec,
-    q_norm: Option<&[u8]>,
-    k_norm: Option<&[u8]>,
-    kv_cap: usize,
-    is_ring: bool,
-) {
-    apply_rope_and_kv_append_host(
-        q_slice, k_slice, v_slice, key_cache, val_cache, pos0, n_toks, g.n_q, g.n_kv, g.head_dim,
-        g.qk_norm, q_norm, k_norm, pos_enc, kv_cap, is_ring,
-    );
-    if let Some(out_slice) = attn_out_slice {
-        run_gqa_attn_host(
-            q_slice, key_cache, val_cache, gate_slice, out_slice, pos0, n_toks, g.n_q, g.n_kv,
-            g.head_dim, g.scale, g.window, kv_cap, is_ring,
-        );
-    }
-}
-
 impl DecoderBackend for VulkanDecoderBackend {
     type VisionSpan = ();
 
-    fn backend_name(&self) -> &'static str {
-        "generic_decoder_vulkan"
-    }
+    impl_decoder_backend_basics!(
+        name: "generic_decoder_vulkan",
+        max_batch: MAX_GENERIC_VULKAN_BATCH,
+        kv_layout: per_slot,
+        forward_impl: forward_chunk_impl,
+    );
 
     fn device_name(&self) -> String {
         self.rt.device_info().device_name.clone()
     }
 
-    fn arch_spec(&self) -> &DecoderArchSpec {
-        &self.spec
-    }
-
-    fn total_weight_bytes(&self) -> usize {
-        self.total_weight_bytes
-    }
-
-    fn max_batch_limit(&self) -> usize {
-        MAX_GENERIC_VULKAN_BATCH
-    }
-
-    fn stage_range(&self) -> StageRange {
-        self.stage
-    }
-
-    fn forward_chunk(
-        &mut self,
-        tokens: &[u32],
-        kv_mode: DecoderKvAddressing<'_>,
-        compute_logits: bool,
-        all_rows_logits: bool,
-        run_argmax: bool,
-    ) -> Result<()> {
-        self.forward_chunk_impl(
-            StageInput::Tokens(tokens),
-            tokens.len(),
-            kv_mode,
-            compute_logits,
-            all_rows_logits,
-            run_argmax,
-        )
-    }
-
-    fn forward_hidden_chunk(
-        &mut self,
-        input: StageInput<'_>,
-        n_toks: usize,
-        kv_mode: DecoderKvAddressing<'_>,
-        compute_logits: bool,
-        all_rows_logits: bool,
-        run_argmax: bool,
-    ) -> Result<()> {
-        self.forward_chunk_impl(
-            input,
-            n_toks,
-            kv_mode,
-            compute_logits,
-            all_rows_logits,
-            run_argmax,
-        )
-    }
-
     fn read_hidden_bf16(&self, n_toks: usize, dst: &mut [u8]) -> Result<()> {
-        let bytes = n_toks * self.spec.hidden * 2;
-        ensure!(
-            dst.len() == bytes,
-            "read_hidden_bf16 dst len {} != expected {bytes}",
-            dst.len()
-        );
+        let bytes = validate_read_hidden_bf16(n_toks, self.spec.hidden, dst.len())?;
         if let Some(s) = self.residual.try_as_slice() {
             dst.copy_from_slice(&s[..bytes]);
         } else {
@@ -3358,24 +2784,13 @@ impl DecoderBackend for VulkanDecoderBackend {
             self.logits_f32.read_f32(count)
         } else {
             let bytes = self.rt.download_bytes(&self.logits_f32, count * 4)?;
-            Ok(bytes
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|c| f32::from_le_bytes(*c))
-                .collect())
+            Ok(le_bytes_to_f32_vec(&bytes))
         }
     }
 
     fn read_argmax(&self, rows: usize) -> Result<Vec<u32>> {
         ensure!(self.stage.has_lm_head, "Vulkan stage has no lm_head");
-        let bytes = &self.argmax_ids.as_slice()[..rows * 4];
-        Ok(bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| u32::from_le_bytes(*c))
-            .collect())
+        Ok(le_bytes_to_u32_vec(&self.argmax_ids.as_slice()[..rows * 4]))
     }
 
     fn read_argmax_one(&self) -> Result<u32> {
@@ -3384,71 +2799,26 @@ impl DecoderBackend for VulkanDecoderBackend {
         Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
     }
 
-    fn swa_snapshot_layout(&self, _slot: usize) -> (usize, usize) {
-        let swa_layers = self
-            .kv_caches
-            .iter()
-            .filter(|c| matches!(c, VulkanLayerKv::SwaBf16(_)))
-            .count();
-        (swa_layers, self.swa_slot_bytes)
-    }
-
-    fn mamba_snapshot_layout(&self, _slot: usize) -> Vec<(usize, usize)> {
-        self.kv_caches
-            .iter()
-            .filter_map(|c| match c {
-                VulkanLayerKv::Mamba2State {
-                    conv_slot_bytes,
-                    ssm_slot_bytes,
-                    ..
-                } => Some((*conv_slot_bytes, *ssm_slot_bytes)),
-                _ => None,
-            })
-            .collect()
-    }
-
     fn copy_swa_snapshot_to_host(
         &mut self,
         slot: usize,
         snap: &mut SwaPrefixSnapshot,
     ) -> Result<()> {
-        let n = self.swa_slot_bytes;
-        let mut swa_idx = 0usize;
-        let mut mamba_idx = 0usize;
-        for cache in &self.kv_caches {
-            match cache {
-                VulkanLayerKv::SwaBf16(slots_kv) => {
-                    let (k, v) = &slots_kv[slot];
-                    if let Some(ks) = k.try_as_slice() {
-                        snap.swa_k[swa_idx].copy_from_slice(&ks[..n]);
-                    } else {
-                        let bytes = self.rt.download_bytes(k, n)?;
-                        snap.swa_k[swa_idx].copy_from_slice(&bytes);
-                    }
-                    if let Some(vs) = v.try_as_slice() {
-                        snap.swa_v[swa_idx].copy_from_slice(&vs[..n]);
-                    } else {
-                        let bytes = self.rt.download_bytes(v, n)?;
-                        snap.swa_v[swa_idx].copy_from_slice(&bytes);
-                    }
-                    swa_idx += 1;
+        copy_per_slot_kv_snapshot_to_host(
+            &self.kv_caches,
+            self.swa_slot_bytes,
+            slot,
+            snap,
+            |buf, n, dst| {
+                if let Some(s) = buf.try_as_slice() {
+                    dst.copy_from_slice(&s[..n]);
+                } else {
+                    let bytes = self.rt.download_bytes(buf, n)?;
+                    dst.copy_from_slice(&bytes);
                 }
-                VulkanLayerKv::Mamba2State {
-                    slots,
-                    conv_slot_bytes,
-                    ssm_slot_bytes,
-                } => {
-                    let (conv, ssm) = &slots[slot];
-                    let c_bytes = self.rt.download_bytes(conv, *conv_slot_bytes)?;
-                    let s_bytes = self.rt.download_bytes(ssm, *ssm_slot_bytes)?;
-                    snap.mamba_conv[mamba_idx].copy_from_slice(&c_bytes);
-                    snap.mamba_ssm[mamba_idx].copy_from_slice(&s_bytes);
-                    mamba_idx += 1;
-                }
-                _ => {}
-            }
-        }
-        Ok(())
+                Ok(())
+            },
+        )
     }
 
     fn restore_swa_snapshot_from_host(
@@ -3456,33 +2826,13 @@ impl DecoderBackend for VulkanDecoderBackend {
         slot: usize,
         snap: &SwaPrefixSnapshot,
     ) -> Result<()> {
-        let n = self.swa_slot_bytes;
-        let mut swa_idx = 0usize;
-        let mut mamba_idx = 0usize;
-        for cache in &mut self.kv_caches {
-            match cache {
-                VulkanLayerKv::SwaBf16(slots_kv) => {
-                    let (k, v) = &mut slots_kv[slot];
-                    self.rt.upload_bytes(k, &snap.swa_k[swa_idx][..n])?;
-                    self.rt.upload_bytes(v, &snap.swa_v[swa_idx][..n])?;
-                    swa_idx += 1;
-                }
-                VulkanLayerKv::Mamba2State {
-                    slots,
-                    conv_slot_bytes,
-                    ssm_slot_bytes,
-                } => {
-                    let (conv, ssm) = &mut slots[slot];
-                    self.rt
-                        .upload_bytes(conv, &snap.mamba_conv[mamba_idx][..*conv_slot_bytes])?;
-                    self.rt
-                        .upload_bytes(ssm, &snap.mamba_ssm[mamba_idx][..*ssm_slot_bytes])?;
-                    mamba_idx += 1;
-                }
-                _ => {}
-            }
-        }
-        Ok(())
+        restore_per_slot_kv_snapshot_from_host(
+            &mut self.kv_caches,
+            self.swa_slot_bytes,
+            slot,
+            snap,
+            |src, buf| self.rt.upload_bytes(buf, src),
+        )
     }
 }
 
@@ -4063,12 +3413,12 @@ mod tests {
                 ..base
             }
         );
-        assert_eq!(bucketed_vulkan_attn_splits(0), 1);
-        assert_eq!(bucketed_vulkan_attn_splits(127), 1);
-        assert_eq!(bucketed_vulkan_attn_splits(128), 8);
-        assert_eq!(bucketed_vulkan_attn_splits(1023), 8);
-        assert_eq!(bucketed_vulkan_attn_splits(1024), 16);
-        assert_eq!(bucketed_vulkan_attn_splits(4096), 16);
+        assert_eq!(bucketed_attn_splits_16(0), 1);
+        assert_eq!(bucketed_attn_splits_16(127), 1);
+        assert_eq!(bucketed_attn_splits_16(128), 8);
+        assert_eq!(bucketed_attn_splits_16(1023), 8);
+        assert_eq!(bucketed_attn_splits_16(1024), 16);
+        assert_eq!(bucketed_attn_splits_16(4096), 16);
         assert_ne!(
             base,
             DecodeGraphKey {

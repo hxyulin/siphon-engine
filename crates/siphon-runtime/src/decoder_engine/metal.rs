@@ -6,16 +6,12 @@
 //! Split-K + Metal 4 NA attention, fused 4-way QKVG & `post_norm_add_rmsnorm`, GPU NVFP4
 //! embeddings, indirect `B = 1..=8` GPU batching, and optional `DFlash-2` drafting.
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::Path,
-    time::Instant,
-};
+use std::{collections::BTreeSet, path::Path, time::Instant};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use siphon::{
     DecoderArchSpec, DecoderKvMode, FfnSpec, MAX_ATTN_PART_SLOTS, MixerSpec, MoeActivation,
-    PosEncSpec, QkNormSpec, RouterKind, SamplingParams, SparseAttnKind,
+    QkNormSpec, RouterKind, SamplingParams, SparseAttnKind,
 };
 use siphon_kernels::{
     CanonicalBundleSpec, CanonicalWeightPrecision,
@@ -27,44 +23,50 @@ use crate::{
         DEFAULT_DECODER_PREFILL_CHUNK, DecoderBackend, DecoderKvAddressing, DecoderLoadOptions,
         GenericDecoderEngine, MAX_DECODER_LOGIT_ROWS, StageInput, StageRange,
         apply_rope_and_kv_append_host, bf16_logits_to_f32_host, cpu::sigmoid_bias_grouped_topk_cpu,
-        detect_loaded_weight_precisions, is_plus_one_norm, norm_plus_one_flag, run_gqa_attn_host,
+        detect_loaded_weight_precisions, norm_plus_one_flag, run_gqa_attn_host,
     },
     dflash2_generic::{Dflash2DraftStep, Dflash2Spec, Dflash2VerifyOutcome},
     kv_pool::SwaPrefixSnapshot,
     linear_weights::{
         GenericAttnWeights, GenericFfnWeights, GenericLayerWeights, GenericMixerWeights,
-        LayerKvCache, LinearWeight, Nvfp4Linear, StackedExpertWeights,
+        LayerKvCache, LinearWeight, StackedExpertWeights,
     },
-    lora::{LoraAdapter, LoraTargetModule, active_mask_runs},
+    lora::{LoraAdapter, LoraTargetModule},
     metal::{
         canonical::{
             ArgmaxParams, DflashQkNormRopeKvParams, ElemParams, EmbedParams, GemmBf16Params,
             GqaAttnBf16BatchedParams, GqaAttnBf16BatchedSplitkParams, GqaAttnBf16Params,
             GqaAttnBf16SplitkParams, GqaAttnNvfp4SplitkBatchedParams, GqaAttnNvfp4SplitkParams,
             GqaAttnSplitkReduceParams, Mamba2Conv1dParams, Mamba2SsdScanParams,
-            MambaRmsnormGatedParams, MoeBf16Params, MoeNvfp4Params, MoeRouterSigmoidBiasParams,
-            Nvfp4LinearPipelines, PostNormAddRmsNormParams, QkNormKvNvfp4BatchedParams,
-            QkNormKvNvfp4Params, QkNormRopeKvBf16BatchedParams, QkNormRopeKvBf16Params,
-            dispatch_add_inplace, dispatch_bf16_gemm, dispatch_nvfp4_gate_up_swiglu,
-            dispatch_nvfp4_linear_ex, dispatch_nvfp4_lm_head, dispatch_nvfp4_qkvg,
-            dispatch_rmsnorm, metal_dispatch, write_u32s,
+            MambaRmsnormGatedParams, MoeBf16Params, MoeNvfp4Params, MoeRouterGroupTopkParams,
+            MoeRouterSigmoidBiasParams, Nvfp4LinearPipelines, PostNormAddRmsNormParams,
+            QkNormKvNvfp4BatchedParams, QkNormKvNvfp4Params, QkNormRopeKvBf16BatchedParams,
+            QkNormRopeKvBf16Params, dispatch_add_inplace, dispatch_bf16_gemm,
+            dispatch_nvfp4_gate_up_swiglu, dispatch_nvfp4_linear_ex, dispatch_nvfp4_lm_head,
+            dispatch_nvfp4_qkvg, dispatch_rmsnorm, metal_dispatch, write_u32s,
         },
         device::{
             MetalBuffer, MetalCmdEncoder, MetalDevice, MetalLibrary, MetalPipeline,
             MetalShardAllocator,
         },
     },
-    weight_loader::{HostEmbedTable, load_nvfp4_linear},
 };
 
 use super::common::{
-    AttnGeom, DecoderDimSummary, DecoderScratchSizes, LoadedDecoderWeights,
-    allocate_layer_kv_caches, can_use_gpu_nvfp4_embed, copy_layer_kv_snapshot_to_host,
-    decoder_weight_bytes, first_of_slot_run, load_and_validate_dense_gqa_spec,
-    load_decoder_core_weights, mamba_snapshot_layout, need_sep_mlp, open_decoder_checkpoint,
+    AttnGeom, DecoderDimSummary, DecoderScratchSizes, DeviceEmbedTable, GdpGeom,
+    LoadedDecoderWeights, allocate_layer_kv_caches, copy_layer_kv_snapshot_to_host,
+    decoder_weight_bytes, first_of_slot_run, impl_decoder_backend_basics,
+    load_and_validate_dense_gqa_spec, load_decoder_core_weights, lora_needs_sep_mlp,
+    mamba_snapshot_layout, need_sep_mlp, open_decoder_checkpoint, resolve_logits_rows,
     resolve_prefill_chunk, resolve_stage, restore_layer_kv_snapshot_from_host, swa_snapshot_layout,
+    validate_read_hidden_bf16, validate_stage_load_opts,
 };
 use super::dflash_metal::{Dflash2MetalState, DflashMetalCtx, DflashMetalPipelines};
+use super::layer_plan::{
+    DeviceLoraState, KvSlotSlice, KvSlotSlices, PostFfnNormPlan, PostMixerNormPlan,
+    can_use_gpu_qk_128, plan_post_ffn_norm, plan_post_mixer_norm, reset_monolithic_recurrent_slots,
+    resolve_monolithic_bf16_kv_mut,
+};
 use super::mistral5_cpu::embed_wide_init_cpu;
 use super::mistral5_metal::Mistral5MetalOps;
 
@@ -73,12 +75,6 @@ pub const MAX_GENERIC_METAL_BATCH: usize = 8;
 
 /// Default prefill chunk size on Apple10+ Metal 4 Neural Accelerators for [`MetalDecoderBackend`].
 pub const DEFAULT_DECODER_METAL4_PREFILL_CHUNK: usize = 512;
-
-/// Target embedding table residency on Apple Silicon unified memory.
-pub(super) enum MetalEmbedTable {
-    GpuNvfp4(Nvfp4Linear<MetalBuffer>),
-    Host(HostEmbedTable),
-}
 
 struct GenericMetalPipelines {
     lib: MetalLibrary,
@@ -108,6 +104,7 @@ struct GenericMetalPipelines {
     argmax_f32: MetalPipeline,
     router_gemm_bf16_f32: Option<MetalPipeline>,
     moe_router_sigmoid_bias: Option<MetalPipeline>,
+    moe_router_group_topk: Option<MetalPipeline>,
     moe_bf16_w1_relu2: Option<MetalPipeline>,
     moe_nvfp4_w1_relu2: Option<MetalPipeline>,
     moe_bf16_down_combine: Option<MetalPipeline>,
@@ -259,9 +256,15 @@ impl GenericMetalPipelines {
             ("laminar_moe_nvfp4_w2_combine", 0, 0, false),
             ("laminar_mamba2_conv1d_silu", 0, 0, false),
         ];
-        let tail_specs: [(&str, u32, u32, bool); 2] = [
+        let tail_specs: [(&str, u32, u32, bool); 3] = [
             ("laminar_mamba2_ssd_scan", 0, 0, false),
             ("laminar_mamba_rmsnorm_gated_bf16", 0, 0, false),
+            (
+                "laminar_moe_router_group_topk",
+                0,
+                (1 << 0) | (1 << 1) | (1 << 4),
+                false,
+            ),
         ];
         let active: Vec<(usize, &str, u32, u32)> = base_specs
             .iter()
@@ -339,7 +342,7 @@ impl GenericMetalPipelines {
             Ok((base_res, nvfp4, dflash))
         })?;
 
-        let mut slots: [Option<MetalPipeline>; 29] = std::array::from_fn(|_| None);
+        let mut slots: [Option<MetalPipeline>; 30] = std::array::from_fn(|_| None);
         for (idx, pipe) in compiled_base {
             slots[idx] = Some(pipe);
         }
@@ -380,93 +383,12 @@ impl GenericMetalPipelines {
             mamba2_conv1d_silu: next(),
             mamba2_ssd_scan: next(),
             mamba_rmsnorm_gated: next(),
+            moe_router_group_topk: next(),
             dflash,
             lib,
         };
         pipes.lib.flush_archive();
         Ok(pipes)
-    }
-}
-
-struct MetalLoraPair {
-    a: MetalBuffer,
-    b_scaled: MetalBuffer,
-    in_features: usize,
-    out_features: usize,
-    padded_rank: usize,
-    scale: f32,
-}
-
-struct MetalLoraState {
-    pairs: BTreeMap<(usize, LoraTargetModule), MetalLoraPair>,
-    mid: MetalBuffer,
-    delta: MetalBuffer,
-    total_bytes: usize,
-}
-
-impl MetalLoraState {
-    fn from_adapter(
-        dev: &MetalDevice,
-        adapter: &LoraAdapter,
-        stage: StageRange,
-        max_chunk: usize,
-    ) -> Result<Self> {
-        let mut pairs = BTreeMap::new();
-        let mut max_padded_rank = 0usize;
-        let mut max_out_dim = 0usize;
-        let mut weight_bytes = 0usize;
-
-        for ((layer, module), pair) in &adapter.layers {
-            if *layer < stage.start_layer || *layer >= stage.end_layer {
-                continue;
-            }
-            if !matches!(
-                module,
-                LoraTargetModule::QProj
-                    | LoraTargetModule::KProj
-                    | LoraTargetModule::VProj
-                    | LoraTargetModule::OProj
-                    | LoraTargetModule::GateProj
-                    | LoraTargetModule::UpProj
-                    | LoraTargetModule::DownProj
-            ) {
-                continue;
-            }
-            let (padded_rank, a_bytes, b_bytes) = pair.to_padded_bf16_bytes(32);
-            let mut a = dev.alloc_buffer(a_bytes.len().max(16))?;
-            a.as_bytes_mut()[..a_bytes.len()].copy_from_slice(&a_bytes);
-            let mut b_scaled = dev.alloc_buffer(b_bytes.len().max(16))?;
-            b_scaled.as_bytes_mut()[..b_bytes.len()].copy_from_slice(&b_bytes);
-            weight_bytes += a_bytes.len() + b_bytes.len();
-            max_padded_rank = max_padded_rank.max(padded_rank);
-            max_out_dim = max_out_dim.max(pair.out_features);
-            pairs.insert(
-                (*layer, module.clone()),
-                MetalLoraPair {
-                    a,
-                    b_scaled,
-                    in_features: pair.in_features,
-                    out_features: pair.out_features,
-                    padded_rank,
-                    scale: pair.scale,
-                },
-            );
-        }
-
-        let mid_bytes = (max_chunk * max_padded_rank * 2).max(16);
-        let delta_bytes = (max_chunk * max_out_dim * 2).max(16);
-        let mid = dev.alloc_buffer(mid_bytes)?;
-        let delta = dev.alloc_buffer(delta_bytes)?;
-        Ok(Self {
-            pairs,
-            mid,
-            delta,
-            total_bytes: weight_bytes + mid_bytes + delta_bytes,
-        })
-    }
-
-    fn has_module(&self, layer: usize, module: &LoraTargetModule) -> bool {
-        self.pairs.contains_key(&(layer, module.clone()))
     }
 }
 
@@ -477,7 +399,7 @@ pub struct MetalDecoderBackend {
     stage: StageRange,
     pipes: GenericMetalPipelines,
     ml5: Option<Mistral5MetalOps>,
-    embed_tokens: Option<MetalEmbedTable>,
+    embed_tokens: Option<DeviceEmbedTable<MetalBuffer>>,
     layers: Vec<GenericLayerWeights<MetalBuffer>>,
     final_norm: Option<MetalBuffer>,
     final_read_logit: Option<[f32; 4]>,
@@ -530,7 +452,7 @@ pub struct MetalDecoderBackend {
     batch_pos_ids: MetalBuffer,
     batch_slot_offsets: MetalBuffer,
     dflash: Option<Dflash2MetalState>,
-    lora: Option<MetalLoraState>,
+    lora: Option<DeviceLoraState<MetalBuffer>>,
     lora_token_mask: Option<Vec<bool>>,
 }
 
@@ -574,42 +496,14 @@ impl MetalDecoderBackend {
         let t0 = Instant::now();
         let spec = load_and_validate_dense_gqa_spec(model_dir)?;
         let stage = resolve_stage(&spec, opts.stage)?;
-        ensure!(
-            opts.dflash_dir.is_none() || stage.is_full(),
-            "DFlash-2 speculative drafter requires a full single-stage model"
-        );
-        ensure!(
-            opts.device_ordinal == 0,
-            "MetalDecoderBackend supports system default GPU (device_ordinal == 0), got {}",
-            opts.device_ordinal
-        );
+        validate_stage_load_opts(opts, stage, true, "MetalDecoderBackend")?;
 
         let dev = MetalDevice::system_default()?;
         let (index, scheme) = open_decoder_checkpoint(model_dir, &spec)?;
         let t_weights = Instant::now();
         let shard_alloc = MetalShardAllocator::new(&dev, &index);
-        let h = spec.hidden;
-        let embed_name = scheme.embed_name();
-        let embed_tokens = if stage.has_embed {
-            if can_use_gpu_nvfp4_embed(&index, &spec, &embed_name) {
-                Some(MetalEmbedTable::GpuNvfp4(load_nvfp4_linear(
-                    &index,
-                    &shard_alloc,
-                    &embed_name,
-                    spec.vocab,
-                    h,
-                )?))
-            } else {
-                Some(MetalEmbedTable::Host(HostEmbedTable::load(
-                    &index,
-                    &embed_name,
-                    spec.vocab,
-                    h,
-                )?))
-            }
-        } else {
-            None
-        };
+        let embed_tokens =
+            DeviceEmbedTable::load_for_stage(&index, &shard_alloc, &spec, &scheme, stage, true)?;
 
         let dims = DecoderDimSummary::from_spec_range(&spec, stage, opts.kv_mode);
         let LoadedDecoderWeights {
@@ -625,14 +519,12 @@ impl MetalDecoderBackend {
             .lora_dir
             .map(|p| LoraAdapter::load(p, opts.lora_scale))
             .transpose()?;
-        let lora_needs_sep_mlp = lora_adapter.as_ref().is_some_and(|la| {
-            la.layers
-                .keys()
-                .any(|(_, m)| matches!(m, LoraTargetModule::GateProj | LoraTargetModule::UpProj))
-        });
+        let lora_needs_sep_mlp = lora_needs_sep_mlp(lora_adapter.as_ref());
 
         let (layers_nvfp4, has_bf16) = detect_loaded_weight_precisions(&layers, lm_head.as_ref());
-        let include_nvfp4_embed = matches!(embed_tokens, Some(MetalEmbedTable::GpuNvfp4(_)));
+        let include_nvfp4_embed = embed_tokens
+            .as_ref()
+            .is_some_and(DeviceEmbedTable::is_gpu_nvfp4);
         let has_nvfp4 = layers_nvfp4 || include_nvfp4_embed;
         let max_batch = opts.max_batch.clamp(1, MAX_GENERIC_METAL_BATCH);
         let include_splitk = dims.has_nvfp4_kv || dims.has_weightless_128;
@@ -673,13 +565,12 @@ impl MetalDecoderBackend {
             .transpose()?;
         let lora = lora_adapter
             .as_ref()
-            .map(|adapter| MetalLoraState::from_adapter(&dev, adapter, stage, max_chunk))
+            .map(|adapter| DeviceLoraState::from_adapter(&dev, adapter, stage, max_chunk))
             .transpose()?;
 
-        let embed_gpu_bytes = match embed_tokens.as_ref() {
-            Some(MetalEmbedTable::GpuNvfp4(e)) => e.byte_len(),
-            Some(MetalEmbedTable::Host(_)) | None => 0,
-        };
+        let embed_gpu_bytes = embed_tokens
+            .as_ref()
+            .map_or(0, DeviceEmbedTable::gpu_byte_len);
         let total_weight_bytes = decoder_weight_bytes(
             embed_gpu_bytes,
             &layers,
@@ -707,8 +598,8 @@ impl MetalDecoderBackend {
             (16, 16)
         };
         let embed_desc = match embed_tokens.as_ref() {
-            Some(MetalEmbedTable::GpuNvfp4(_)) => "GPU NVFP4 embed".to_owned(),
-            Some(MetalEmbedTable::Host(he)) => format!(
+            Some(DeviceEmbedTable::GpuNvfp4(_)) => "GPU NVFP4 embed".to_owned(),
+            Some(DeviceEmbedTable::Host(he)) => format!(
                 "{:.1} MiB host embed",
                 he.host_byte_len() as f64 / (1024.0 * 1024.0)
             ),
@@ -815,7 +706,7 @@ impl MetalDecoderBackend {
     fn dispatch_lora_module(
         cmd: &mut MetalCmdEncoder,
         pipes: &GenericMetalPipelines,
-        lora: Option<&MetalLoraState>,
+        lora: Option<&DeviceLoraState<MetalBuffer>>,
         mask: Option<&[bool]>,
         global_l: usize,
         module: &LoraTargetModule,
@@ -826,16 +717,9 @@ impl MetalDecoderBackend {
         let Some(lora) = lora else {
             return Ok(());
         };
-        let Some(pair) = lora.pairs.get(&(global_l, module.clone())) else {
+        let Some((pair, runs)) = lora.active_pair_and_runs(global_l, module, n_toks, mask) else {
             return Ok(());
         };
-        if n_toks == 0 || pair.scale == 0.0 {
-            return Ok(());
-        }
-        let runs = active_mask_runs(n_toks, mask);
-        if runs.is_empty() {
-            return Ok(());
-        }
         let gemm = pipes
             .gemm_bf16
             .as_ref()
@@ -1593,7 +1477,7 @@ impl MetalDecoderBackend {
                     .as_ref()
                     .context("StageInput::Tokens sent to a Metal stage without embed_tokens")?;
                 match embed {
-                    MetalEmbedTable::GpuNvfp4(emb) => {
+                    DeviceEmbedTable::GpuNvfp4(emb) => {
                         write_u32s(&mut self.tok_buf, tokens);
                         let pipe = self
                             .pipes
@@ -1626,7 +1510,7 @@ impl MetalDecoderBackend {
                             },
                         );
                     }
-                    MetalEmbedTable::Host(host_embed) => {
+                    DeviceEmbedTable::Host(host_embed) => {
                         host_embed.gather_rows_to_bf16_bytes(
                             tokens,
                             self.spec.embed.norm,
@@ -1665,54 +1549,16 @@ impl MetalDecoderBackend {
         }
 
         // Reset Mamba-2 / GDP recurrent states for any slot starting fresh at pos0 == 0.
-        let mut slot_slices_buf =
-            [(0usize, 0usize, 0usize, 0usize, 0usize); MAX_DECODER_LOGIT_ROWS];
-        let (n_slices, rows_per_slice) = match kv_mode {
-            DecoderKvAddressing::SingleSlot {
-                slot,
-                pos0,
-                global_base,
-                global_limit,
-            } => {
-                slot_slices_buf[0] = (slot, pos0, global_base, global_limit, 0);
-                (1, n_toks)
-            }
-            DecoderKvAddressing::BatchedSlots {
-                slots,
-                positions,
-                global_bases,
-                global_limits,
-            } => {
-                for (i, &s) in slots.iter().enumerate() {
-                    slot_slices_buf[i] = (s, positions[i], global_bases[i], global_limits[i], i);
-                }
-                (slots.len(), 1)
-            }
-        };
-        for &(slot, pos0, _, _, _) in &slot_slices_buf[..n_slices] {
-            if pos0 == 0 {
-                for cache in &mut self.kv_caches {
-                    if let LayerKvCache::Mamba2State {
-                        conv,
-                        ssm,
-                        conv_slot_bytes,
-                        ssm_slot_bytes,
-                    }
-                    | LayerKvCache::GdpState {
-                        conv,
-                        ssm,
-                        conv_slot_bytes,
-                        ssm_slot_bytes,
-                    } = cache
-                    {
-                        let cs = slot * *conv_slot_bytes;
-                        let ss = slot * *ssm_slot_bytes;
-                        conv.as_bytes_mut()[cs..cs + *conv_slot_bytes].fill(0);
-                        ssm.as_bytes_mut()[ss..ss + *ssm_slot_bytes].fill(0);
-                    }
-                }
-            }
-        }
+        let kv_slices = KvSlotSlices::from_addressing(kv_mode, n_toks);
+        let rows_per_slice = kv_slices.rows_per_slice;
+        let _ = reset_monolithic_recurrent_slots(
+            &mut self.kv_caches,
+            kv_slices.as_slice(),
+            |buf, start, len| {
+                buf.as_bytes_mut()[start..start + len].fill(0);
+                Ok::<(), ()>(())
+            },
+        );
 
         let mut pre_normed_ready = false;
         let tap_copy_bytes = (n_toks * h * 2) as u64;
@@ -1934,27 +1780,12 @@ impl MetalDecoderBackend {
 
                     // Attention + KV append.
                     let use_gpu_attn = g.head_dim == 128 && (g.n_q / g.n_kv) <= 16;
-                    let full_rope = matches!(
-                        *pos_enc,
-                        PosEncSpec::Rope {
-                            partial_rotary_factor,
-                            ..
-                        } if (partial_rotary_factor - 1.0).abs() < 1e-6
+                    let use_gpu_qk = can_use_gpu_qk_128(
+                        g,
+                        pos_enc,
+                        self.pipes.dflash_qk_norm_rope_kv.is_some(),
+                        true,
                     );
-                    let use_gpu_qk = g.head_dim == 128
-                        && match g.qk_norm {
-                            QkNormSpec::Weightless { .. } => {
-                                matches!(pos_enc, PosEncSpec::None) || full_rope
-                            }
-                            QkNormSpec::RmsNorm { .. } => {
-                                self.pipes.dflash_qk_norm_rope_kv.is_some()
-                                    && (matches!(pos_enc, PosEncSpec::None) || full_rope)
-                            }
-                            QkNormSpec::None => {
-                                matches!(pos_enc, PosEncSpec::None) && g.window == 0
-                            }
-                            QkNormSpec::L2Clip { .. } => false,
-                        };
 
                     if use_gpu_qk && use_gpu_attn {
                         let cmd = match active_cmd.as_mut() {
@@ -2001,30 +1832,17 @@ impl MetalDecoderBackend {
                         if let Some(c) = active_cmd.take() {
                             c.commit_and_wait()?;
                         }
-                        for &(slot, pos0, global_base, global_limit, row_idx) in
-                            &slot_slices_buf[..n_slices]
-                        {
+                        for &slice in kv_slices.as_slice() {
+                            let KvSlotSlice { pos0, row_idx, .. } = slice;
                             let (q_off, kv_off) = (row_idx * q_w * 2, row_idx * kv_w * 2);
                             let (kv_base, kv_cap, is_ring) = {
-                                let (k, v, base, cap, ring) = match &mut self.kv_caches[local_l] {
-                                    LayerKvCache::SwaBf16 { k, v } => (
-                                        k,
-                                        v,
-                                        slot * self.swa_ring_cap * kv_w * 2,
-                                        self.swa_ring_cap,
-                                        true,
-                                    ),
-                                    LayerKvCache::GlobalBf16 { k, v } => (
-                                        k,
-                                        v,
-                                        global_base * kv_w * 2,
-                                        global_limit.max(pos0 + rows_per_slice),
-                                        false,
-                                    ),
-                                    _ => {
-                                        unreachable!("BF16 KV expected in host fallback")
-                                    }
-                                };
+                                let (k, v, base, cap, ring) = resolve_monolithic_bf16_kv_mut(
+                                    &mut self.kv_caches[local_l],
+                                    slice,
+                                    rows_per_slice,
+                                    self.swa_ring_cap,
+                                    kv_w,
+                                );
                                 let span = cap * kv_w * 2;
                                 apply_rope_and_kv_append_host(
                                     &mut self.q_buf.as_bytes_mut()
@@ -2149,69 +1967,67 @@ impl MetalDecoderBackend {
                             &self.sub_out,
                             n_toks,
                         )?;
-                        let pre_ffn_spec = lspec.pre_ffn_norm.unwrap_or(self.spec.final_norm);
-                        if let (Some(_), Some(post_attn), Some(post_attn_w), Some(pre_ffn_w_buf)) = (
-                            lspec.ffn.as_ref(),
-                            lspec.post_mixer_norm,
-                            lw.post_attn_norm.as_ref(),
-                            lw.pre_ffn_norm.as_ref(),
-                        ) && is_plus_one_norm(post_attn.kind)
-                            && is_plus_one_norm(pre_ffn_spec.kind)
-                        {
-                            metal_dispatch(
-                                cmd,
-                                &self.pipes.post_norm_add_rmsnorm,
-                                [n_toks as u32, 1, 1],
-                                [256, 1, 1],
-                                &[
-                                    (&self.residual, 0),
-                                    (&self.sub_out, 0),
-                                    (post_attn_w, 0),
-                                    (pre_ffn_w_buf, 0),
-                                    (&self.normed, 0),
-                                ],
-                                &PostNormAddRmsNormParams {
-                                    post_eps: post_attn.eps,
-                                    next_eps: pre_ffn_spec.eps,
-                                    dim: h as u32,
-                                    rows: n_toks as u32,
-                                    do_next: 1,
-                                },
-                            );
-                            pre_normed_ready = true;
-                        } else {
-                            if let (Some(post_attn), Some(post_attn_w)) =
-                                (lspec.post_mixer_norm, lw.post_attn_norm.as_ref())
-                            {
-                                dispatch_rmsnorm(
+                        match plan_post_mixer_norm(&self.spec, self.stage, &self.layers, local_l)? {
+                            PostMixerNormPlan::FusedPlusOne {
+                                post_eps,
+                                post_w,
+                                pre_ffn_eps,
+                                pre_ffn_w,
+                            } => {
+                                metal_dispatch(
                                     cmd,
-                                    &self.pipes.rmsnorm_bf16,
-                                    &self.sub_out,
-                                    0,
-                                    post_attn_w,
-                                    &self.normed,
-                                    post_attn.eps,
-                                    h,
-                                    n_toks,
-                                    norm_plus_one_flag(post_attn.kind),
+                                    &self.pipes.post_norm_add_rmsnorm,
+                                    [n_toks as u32, 1, 1],
+                                    [256, 1, 1],
+                                    &[
+                                        (&self.residual, 0),
+                                        (&self.sub_out, 0),
+                                        (post_w, 0),
+                                        (pre_ffn_w, 0),
+                                        (&self.normed, 0),
+                                    ],
+                                    &PostNormAddRmsNormParams {
+                                        post_eps,
+                                        next_eps: pre_ffn_eps,
+                                        dim: h as u32,
+                                        rows: n_toks as u32,
+                                        do_next: 1,
+                                    },
                                 );
-                                dispatch_add_inplace(
-                                    cmd,
-                                    &self.pipes.add_inplace_bf16,
-                                    &self.residual,
-                                    &self.normed,
-                                    n_elems_h,
-                                );
-                            } else {
-                                dispatch_add_inplace(
-                                    cmd,
-                                    &self.pipes.add_inplace_bf16,
-                                    &self.residual,
-                                    &self.sub_out,
-                                    n_elems_h,
-                                );
+                                pre_normed_ready = true;
                             }
-                            pre_normed_ready = false;
+                            PostMixerNormPlan::Separate { post, .. } => {
+                                if let Some((post_attn, post_attn_w)) = post {
+                                    dispatch_rmsnorm(
+                                        cmd,
+                                        &self.pipes.rmsnorm_bf16,
+                                        &self.sub_out,
+                                        0,
+                                        post_attn_w,
+                                        &self.normed,
+                                        post_attn.eps,
+                                        h,
+                                        n_toks,
+                                        norm_plus_one_flag(post_attn.kind),
+                                    );
+                                    dispatch_add_inplace(
+                                        cmd,
+                                        &self.pipes.add_inplace_bf16,
+                                        &self.residual,
+                                        &self.normed,
+                                        n_elems_h,
+                                    );
+                                } else {
+                                    dispatch_add_inplace(
+                                        cmd,
+                                        &self.pipes.add_inplace_bf16,
+                                        &self.residual,
+                                        &self.sub_out,
+                                        n_elems_h,
+                                    );
+                                }
+                                pre_normed_ready = false;
+                            }
                         }
                     }
                 }
@@ -2291,7 +2107,7 @@ impl MetalDecoderBackend {
                         n_toks,
                     )?;
 
-                    for &(slot, _, _, _, row_idx) in &slot_slices_buf[..n_slices] {
+                    for &KvSlotSlice { slot, row_idx, .. } in kv_slices.as_slice() {
                         let proj_off = (row_idx * proj_dim * 2) as u64;
                         let conv_off = (row_idx * conv_dim * 2) as u64;
                         let din_off = (row_idx * d_inner * 2) as u64;
@@ -2460,13 +2276,16 @@ impl MetalDecoderBackend {
                             norm_plus_one_flag(pre_mixer.kind),
                         );
                     }
-                    let q_dim = n_qk_heads * qk_head_dim;
-                    let k_dim = n_qk_heads * num_householder * qk_head_dim;
-                    let v_dim = n_v_heads * num_householder * v_head_dim;
-                    let conv_dim = q_dim + k_dim + v_dim;
-                    let out_dim = n_v_heads * v_head_dim;
-                    let qkv_stride = conv_dim + out_dim;
-                    let db_stride = n_v_heads * (1 + num_householder);
+                    let gg = GdpGeom::new(
+                        *n_qk_heads,
+                        *n_v_heads,
+                        *qk_head_dim,
+                        *v_head_dim,
+                        1,
+                        *num_householder,
+                    );
+                    let (conv_dim, out_dim, qkv_stride, db_stride) =
+                        (gg.conv_dim, gg.out_dim, gg.qkv_stride, gg.db_stride);
 
                     Self::dispatch_linear(
                         cmd,
@@ -2493,7 +2312,7 @@ impl MetalDecoderBackend {
                     else {
                         unreachable!("GDP layer missing GdpState");
                     };
-                    for &(slot, _, _, _, row_idx) in &slot_slices_buf[..n_slices] {
+                    for &KvSlotSlice { slot, row_idx, .. } in kv_slices.as_slice() {
                         ml5.encode_gdp_slice(
                             cmd,
                             &self.gdp_qkv_buf,
@@ -2626,7 +2445,13 @@ impl MetalDecoderBackend {
                     let LayerKvCache::DsaBf16 { k, v, idx_k } = &self.kv_caches[local_l] else {
                         unreachable!("DSA layer missing DsaBf16 cache");
                     };
-                    for &(_, pos0, global_base, _, row_idx) in &slot_slices_buf[..n_slices] {
+                    for &KvSlotSlice {
+                        pos0,
+                        global_base,
+                        row_idx,
+                        ..
+                    } in kv_slices.as_slice()
+                    {
                         let kv_base = (global_base * kv_w * 2) as u64;
                         let qkv_off = (row_idx * qkv_stride * 2) as u64;
                         ml5.encode_dsa_kv_append(
@@ -2837,10 +2662,10 @@ impl MetalDecoderBackend {
                             Some(c) => c,
                             None => active_cmd.insert(self.dev.begin_cmd()?),
                         };
-                        let has_gate_or_up_lora = self.lora.as_ref().is_some_and(|la| {
-                            la.has_module(global_l, &LoraTargetModule::GateProj)
-                                || la.has_module(global_l, &LoraTargetModule::UpProj)
-                        });
+                        let has_gate_or_up_lora = self
+                            .lora
+                            .as_ref()
+                            .is_some_and(|la| la.has_gate_or_up(global_l));
                         let has_down_lora = self
                             .lora
                             .as_ref()
@@ -3124,8 +2949,8 @@ impl MetalDecoderBackend {
                             }
                         }
 
-                        // 2. Top-K sigmoid+bias routing.
-                        if *n_group <= 1 && *norm_topk_prob {
+                        // 2. Top-K sigmoid+bias routing (zero-host-sync device-side path).
+                        if *n_group <= 1 && (*norm_topk_prob || tk == 1) {
                             let cmd = match active_cmd.as_mut() {
                                 Some(c) => c,
                                 None => active_cmd.insert(self.dev.begin_cmd()?),
@@ -3152,6 +2977,37 @@ impl MetalDecoderBackend {
                                     topk: tk as u32,
                                     bias_on_logits: 0,
                                     routed_scale: *route_scale,
+                                },
+                            );
+                        } else if ne <= 512
+                            && *n_group <= 64
+                            && let Some(rp) = self.pipes.moe_router_group_topk.as_ref()
+                        {
+                            let cmd = match active_cmd.as_mut() {
+                                Some(c) => c,
+                                None => active_cmd.insert(self.dev.begin_cmd()?),
+                            };
+                            metal_dispatch(
+                                cmd,
+                                rp,
+                                [n_toks as u32, 1, 1],
+                                [256, 1, 1],
+                                &[
+                                    (&self.moe_router_logits, 0),
+                                    (&mw.router_bias, 0),
+                                    (&self.moe_topk_ids, 0),
+                                    (&self.moe_topk_weights, 0),
+                                ],
+                                &MoeRouterGroupTopkParams {
+                                    n_tokens: n_toks as u32,
+                                    num_experts: ne as u32,
+                                    top_k: tk as u32,
+                                    n_group: (*n_group).max(1) as u32,
+                                    topk_group: (*topk_group).clamp(1, (*n_group).max(1)) as u32,
+                                    scoring_mode: 1, // sigmoid
+                                    has_bias: 1,
+                                    renorm: u32::from(*norm_topk_prob),
+                                    routed_scaling_factor: *route_scale,
                                 },
                             );
                         } else {
@@ -3532,78 +3388,74 @@ impl MetalDecoderBackend {
                         [0.0; 4],
                     );
                     pre_normed_ready = false;
-                } else if let (Some(post_ffn), Some(post_ffn_w)) =
-                    (lspec.post_ffn_norm, lw.post_ffn_norm.as_ref())
-                {
-                    if is_plus_one_norm(post_ffn.kind) {
-                        // Never fuse past the last layer owned by this pipeline stage.
-                        let next_info = if local_l + 1 < self.layers.len() {
-                            self.spec.layers.get(global_l + 1).and_then(|nl| {
-                                let np = nl.pre_mixer_norm?;
-                                let nw = self.layers[local_l + 1].input_norm.as_ref()?;
-                                is_plus_one_norm(np.kind).then_some((nw, np.eps))
-                            })
-                        } else {
-                            None
-                        };
-                        let (fuse_next, next_w, next_eps) = match next_info {
-                            Some((nw, eps)) => (true, nw, eps),
-                            None => (false, post_ffn_w, post_ffn.eps),
-                        };
-                        metal_dispatch(
-                            cmd,
-                            &self.pipes.post_norm_add_rmsnorm,
-                            [n_toks as u32, 1, 1],
-                            [256, 1, 1],
-                            &[
-                                (&self.residual, 0),
-                                (&self.sub_out, 0),
-                                (post_ffn_w, 0),
-                                (next_w, 0),
-                                (&self.normed, 0),
-                            ],
-                            &PostNormAddRmsNormParams {
-                                post_eps: post_ffn.eps,
-                                next_eps,
-                                dim: h as u32,
-                                rows: n_toks as u32,
-                                do_next: u32::from(fuse_next),
-                            },
-                        );
-                        pre_normed_ready = fuse_next;
-                    } else {
-                        dispatch_rmsnorm(
-                            cmd,
-                            &self.pipes.rmsnorm_bf16,
-                            &self.sub_out,
-                            0,
-                            post_ffn_w,
-                            &self.normed,
-                            post_ffn.eps,
-                            h,
-                            n_toks,
-                            norm_plus_one_flag(post_ffn.kind),
-                        );
-                        dispatch_add_inplace(
-                            cmd,
-                            &self.pipes.add_inplace_bf16,
-                            &self.residual,
-                            &self.normed,
-                            n_elems_h,
-                        );
-                        pre_normed_ready = false;
-                    }
-                } else if !ffn_added_inplace {
-                    dispatch_add_inplace(
-                        cmd,
-                        &self.pipes.add_inplace_bf16,
-                        &self.residual,
-                        &self.sub_out,
-                        n_elems_h,
-                    );
-                    pre_normed_ready = false;
                 } else {
-                    pre_normed_ready = false;
+                    match plan_post_ffn_norm(&self.spec, self.stage, &self.layers, local_l) {
+                        PostFfnNormPlan::FusedPlusOne {
+                            post_eps,
+                            post_w,
+                            next_eps,
+                            next_w,
+                            fuse_next,
+                        } => {
+                            metal_dispatch(
+                                cmd,
+                                &self.pipes.post_norm_add_rmsnorm,
+                                [n_toks as u32, 1, 1],
+                                [256, 1, 1],
+                                &[
+                                    (&self.residual, 0),
+                                    (&self.sub_out, 0),
+                                    (post_w, 0),
+                                    (next_w, 0),
+                                    (&self.normed, 0),
+                                ],
+                                &PostNormAddRmsNormParams {
+                                    post_eps,
+                                    next_eps,
+                                    dim: h as u32,
+                                    rows: n_toks as u32,
+                                    do_next: u32::from(fuse_next),
+                                },
+                            );
+                            pre_normed_ready = fuse_next;
+                        }
+                        PostFfnNormPlan::Separate {
+                            post: Some((post_ffn, post_ffn_w)),
+                        } => {
+                            dispatch_rmsnorm(
+                                cmd,
+                                &self.pipes.rmsnorm_bf16,
+                                &self.sub_out,
+                                0,
+                                post_ffn_w,
+                                &self.normed,
+                                post_ffn.eps,
+                                h,
+                                n_toks,
+                                norm_plus_one_flag(post_ffn.kind),
+                            );
+                            dispatch_add_inplace(
+                                cmd,
+                                &self.pipes.add_inplace_bf16,
+                                &self.residual,
+                                &self.normed,
+                                n_elems_h,
+                            );
+                            pre_normed_ready = false;
+                        }
+                        PostFfnNormPlan::Separate { post: None } => {
+                            if !ffn_added_inplace {
+                                dispatch_add_inplace(
+                                    cmd,
+                                    &self.pipes.add_inplace_bf16,
+                                    &self.residual,
+                                    &self.sub_out,
+                                    n_elems_h,
+                                );
+                            }
+                            pre_normed_ready = false;
+                        }
+                    }
                 }
             }
         }
@@ -3617,11 +3469,7 @@ impl MetalDecoderBackend {
                 .lm_head
                 .as_ref()
                 .context("tail stage missing lm_head")?;
-            let (rows, row_idx_start) = if all_rows_logits {
-                (n_toks, 0usize)
-            } else {
-                (1usize, n_toks - 1)
-            };
+            let (rows, row_idx_start) = resolve_logits_rows(n_toks, all_rows_logits);
             let cmd = match active_cmd.as_mut() {
                 Some(c) => c,
                 None => active_cmd.insert(self.dev.begin_cmd()?),
@@ -3802,44 +3650,21 @@ const fn choose_attn_splits_metal(eff_kv_len: usize, n_toks: usize) -> u32 {
 impl DecoderBackend for MetalDecoderBackend {
     type VisionSpan = ();
 
-    fn backend_name(&self) -> &'static str {
-        "generic_decoder_metal"
-    }
+    impl_decoder_backend_basics!(
+        name: "generic_decoder_metal",
+        max_batch: MAX_GENERIC_METAL_BATCH,
+        kv_layout: monolithic,
+        kv_mode: kv_mode,
+        lora: true,
+        forward_impl: forward_chunk_impl,
+    );
 
     fn device_name(&self) -> String {
         self.dev.name()
     }
 
-    fn arch_spec(&self) -> &DecoderArchSpec {
-        &self.spec
-    }
-
-    fn total_weight_bytes(&self) -> usize {
-        self.total_weight_bytes
-    }
-
-    fn max_batch_limit(&self) -> usize {
-        MAX_GENERIC_METAL_BATCH
-    }
-
-    fn kv_mode(&self) -> DecoderKvMode {
-        self.kv_mode
-    }
-
-    fn stage_range(&self) -> StageRange {
-        self.stage
-    }
-
     fn dflash_spec(&self) -> Option<Dflash2Spec> {
         self.dflash.as_ref().map(Dflash2MetalState::spec)
-    }
-
-    fn has_lora(&self) -> bool {
-        self.lora.is_some()
-    }
-
-    fn set_lora_token_mask(&mut self, mask: Option<&[bool]>) {
-        self.lora_token_mask = mask.map(<[bool]>::to_vec);
     }
 
     fn set_dflash_ctx_len(&mut self, slot: usize, ctx_len: usize) {
@@ -3914,50 +3739,8 @@ impl DecoderBackend for MetalDecoderBackend {
         ))
     }
 
-    fn forward_chunk(
-        &mut self,
-        tokens: &[u32],
-        kv_mode: DecoderKvAddressing<'_>,
-        compute_logits: bool,
-        all_rows_logits: bool,
-        run_argmax: bool,
-    ) -> Result<()> {
-        self.forward_chunk_impl(
-            StageInput::Tokens(tokens),
-            tokens.len(),
-            kv_mode,
-            compute_logits,
-            all_rows_logits,
-            run_argmax,
-        )
-    }
-
-    fn forward_hidden_chunk(
-        &mut self,
-        input: StageInput<'_>,
-        n_toks: usize,
-        kv_mode: DecoderKvAddressing<'_>,
-        compute_logits: bool,
-        all_rows_logits: bool,
-        run_argmax: bool,
-    ) -> Result<()> {
-        self.forward_chunk_impl(
-            input,
-            n_toks,
-            kv_mode,
-            compute_logits,
-            all_rows_logits,
-            run_argmax,
-        )
-    }
-
     fn read_hidden_bf16(&self, n_toks: usize, dst: &mut [u8]) -> Result<()> {
-        let bytes = n_toks * self.spec.hidden * 2;
-        ensure!(
-            dst.len() == bytes,
-            "read_hidden_bf16 dst len {} != expected {bytes}",
-            dst.len()
-        );
+        let bytes = validate_read_hidden_bf16(n_toks, self.spec.hidden, dst.len())?;
         dst.copy_from_slice(&self.residual.as_bytes()[..bytes]);
         Ok(())
     }
@@ -3975,14 +3758,6 @@ impl DecoderBackend for MetalDecoderBackend {
     fn read_argmax_one(&self) -> Result<u32> {
         ensure!(self.stage.has_lm_head, "Metal stage has no lm_head");
         Ok(self.argmax_ids.as_u32()[0])
-    }
-
-    fn swa_snapshot_layout(&self, _slot: usize) -> (usize, usize) {
-        swa_snapshot_layout(&self.kv_caches, self.swa_slot_bytes)
-    }
-
-    fn mamba_snapshot_layout(&self, _slot: usize) -> Vec<(usize, usize)> {
-        mamba_snapshot_layout(&self.kv_caches)
     }
 
     fn dflash_snapshot_layer_bytes(&self) -> Vec<usize> {

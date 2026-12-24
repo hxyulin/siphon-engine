@@ -1,9 +1,4 @@
 //! NVIDIA CUDA `DFlash-2` speculative drafter runtime for [`super::cuda::CudaDecoderBackend`].
-//!
-//! Keeps the 5-layer `DFlash-2` drafter weights (`W4A16_NVFP4` or `BF16`) and SWA-2048 context
-//! KV rings in VRAM, keeps the candidate selector codebooks (`~197 MiB`) in host RAM (`0 B` VRAM),
-//! captures target hidden taps directly into `packed_taps` via `cuMemcpy2DAsync_v2`, and executes
-//! lossless stochastic verification on GPU (`laminar_sample_topkp_dflash_f32`, 124 B DtoH).
 
 use std::{path::Path, sync::Arc, time::Instant};
 
@@ -15,24 +10,28 @@ use crate::{
     dflash2_generic::{
         Dflash2DraftStep, Dflash2Spec, Dflash2VerifyOutcome, build_dflash2_mask_block,
         dflash2_spec_from_config, dflash2_tap_index, resolve_dflash2_lm_head_params,
-        verify_dflash2_from_accept_flags, walk_dflash2_selector_host,
+        verify_dflash2_from_accept_flags,
     },
     gpu::KernelArgs,
-    host_sampling::splitmix64_f32,
     kv_pool::SwaPrefixSnapshot,
-    linear_weights::{Dflash2BaseWeights, DflashLinear, LinearWeight},
-    nvfp4_host::parse_bf16_u16,
+    linear_weights::{Dflash2BaseWeights, DflashConvWeights, DflashLinear, LinearWeight},
     weight_loader::{ShardIndex, load_dflash2_base_weights},
 };
 
 use super::{
+    common::DeviceEmbedTable,
     cuda::{
-        CudaEmbedTable, GenericCudaKernels, launch_add_inplace, launch_bf16_gemm,
-        launch_bf16_gemm_small_n, launch_embed_nvfp4, launch_nvfp4_gate_up_swiglu,
-        launch_nvfp4_linear, launch_nvfp4_qkv, launch_nvfp4_w4a4_gate_up_swiglu,
-        launch_nvfp4_w4a4_linear, launch_quant_act_nvfp4, launch_rmsnorm, lcfg,
+        GenericCudaKernels, launch_add_inplace, launch_bf16_gemm, launch_bf16_gemm_small_n,
+        launch_embed_nvfp4, launch_nvfp4_gate_up_swiglu, launch_nvfp4_linear, launch_nvfp4_qkv,
+        launch_nvfp4_w4a4_gate_up_swiglu, launch_nvfp4_w4a4_linear, launch_quant_act_nvfp4,
+        launch_rmsnorm, lcfg,
     },
-    dflash_slots::{DFLASH_BACKLOG_ROWS, DflashSlotCtx},
+    dflash_common::{
+        Dflash2CommonBufs, Dflash2Geom, Dflash2HostCodebooks, Dflash2Slot, Dflash2VerifyHostInputs,
+        allocate_dflash2_slots, copy_dflash_slot_snapshot_to_host, dflash_slots_byte_len,
+        dflash_snapshot_layer_bytes, impl_dflash_state_common,
+        restore_dflash_slot_snapshot_from_host,
+    },
 };
 
 /// Canonical `laminar_*` CUDA functions required by an attached `DFlash-2` drafter.
@@ -113,7 +112,7 @@ pub(super) struct DflashCudaCtx<'a> {
     pub(super) kernels: &'a GenericCudaKernels,
     pub(super) df_kernels: &'a DflashCudaKernels,
     pub(super) target_spec: &'a DecoderArchSpec,
-    pub(super) target_embed: &'a CudaEmbedTable,
+    pub(super) target_embed: &'a DeviceEmbedTable<CudaSlice<u8>>,
     pub(super) target_lm_head: &'a LinearWeight<CudaSlice<u8>>,
     pub(super) logits_f32: &'a CudaSlice<f32>,
     pub(super) use_w4a4: bool,
@@ -123,43 +122,16 @@ pub(super) struct DflashCudaCtx<'a> {
     pub(super) act_q_outer: &'a CudaSlice<f32>,
 }
 
-/// One request slot's `DFlash-2` context: per-layer KV rings and the tap backlog of batched steps.
-struct DflashCudaSlot {
-    kv_k: Vec<CudaSlice<u8>>,
-    kv_v: Vec<CudaSlice<u8>>,
-    /// `[DFLASH_BACKLOG_ROWS, 5, hidden]` BF16 taps, in the same layout as `packed_taps`.
-    backlog: CudaSlice<u8>,
-    ctx: DflashSlotCtx,
-}
-
 /// Device-resident weights, per-slot context KV rings, tap buffer, and draft scratch for an
 /// attached `DFlash-2` speculative drafter on NVIDIA CUDA.
 pub(super) struct Dflash2CudaState {
     pub(super) cfg: MuseGlimmerDflashConfig,
     weights: Dflash2BaseWeights<CudaSlice<u8>>,
-    /// Host-resident candidate selector predecessor codebook (`[vocab, 256]` BF16, `0 B` VRAM).
-    sel_pred_cb: Vec<u16>,
-    /// Host-resident candidate selector successor codebook (`[vocab, 256]` BF16, `0 B` VRAM).
-    sel_succ_cb: Vec<u16>,
-    slots: Vec<DflashCudaSlot>,
-    packed_taps: CudaSlice<u8>,
-    blk_h: CudaSlice<u8>,
-    blk_norm: CudaSlice<u8>,
-    blk_conv_delta: CudaSlice<u8>,
-    blk_conv_in: CudaSlice<u8>,
-    blk_conv_out: CudaSlice<u8>,
-    blk_q: CudaSlice<u8>,
-    blk_k: CudaSlice<u8>,
-    blk_v: CudaSlice<u8>,
-    blk_attn_out: CudaSlice<u8>,
-    blk_o_out: CudaSlice<u8>,
-    blk_gate: CudaSlice<u8>,
-    blk_up: CudaSlice<u8>,
-    blk_swiglu: CudaSlice<u8>,
-    blk_down: CudaSlice<u8>,
+    codebooks: Dflash2HostCodebooks,
+    slots: Vec<Dflash2Slot<CudaSlice<u8>>>,
+    bufs: Dflash2CommonBufs<CudaSlice<u8>>,
     top_ids: CudaSlice<u32>,
     top_vals: CudaSlice<f32>,
-    h_proj: CudaSlice<u8>,
     total_bytes: usize,
 }
 
@@ -174,46 +146,14 @@ impl Dflash2CudaState {
         let t0 = Instant::now();
         let cfg = MuseGlimmerDflashConfig::load_for_spec(dir, target_spec)?;
         let index = ShardIndex::open(dir)?;
-        let h = cfg.hidden_size;
-        let inter = cfg.intermediate_size;
-        let q_w = cfg.num_attention_heads * cfg.head_dim;
-        let kv_w = cfg.num_key_value_heads * cfg.head_dim;
-        let num_groups = h / cfg.conv_group_size;
-        let conv_coeffs = 2 * cfg.conv_kernel_size * num_groups;
-
+        let geom = Dflash2Geom::from_config(&cfg);
         let weights = load_dflash2_base_weights(&index, stream, &cfg)?;
-        let sel_pred_cb = parse_bf16_u16(
-            index.checkpoint(),
-            "candidate_selector.predecessor_codebook",
-            &[cfg.vocab_size, cfg.selector_rank],
-        )?;
-        let sel_succ_cb = parse_bf16_u16(
-            index.checkpoint(),
-            "candidate_selector.successor_codebook",
-            &[cfg.vocab_size, cfg.selector_rank],
-        )?;
+        let codebooks = Dflash2HostCodebooks::load(&index, &cfg)?;
         let total_bytes = weights.total_bytes;
-        let host_cb_bytes = (sel_pred_cb.len() + sel_succ_cb.len()) * 2;
-
-        let ring_bytes = cfg.sliding_window * kv_w * 2;
-        let alloc_rings = || {
-            (0..cfg.num_hidden_layers)
-                .map(|_| Ok(stream.alloc_zeros::<u8>(ring_bytes)?))
-                .collect::<Result<Vec<_>>>()
-        };
-        let slots = (0..max_batch)
-            .map(|_| {
-                Ok(DflashCudaSlot {
-                    kv_k: alloc_rings()?,
-                    kv_v: alloc_rings()?,
-                    backlog: stream.alloc_zeros::<u8>(DFLASH_BACKLOG_ROWS * 5 * h * 2)?,
-                    ctx: DflashSlotCtx::default(),
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let b = cfg.block_size;
-        let n_slots = cfg.num_draft_tokens();
-        let mlp_gate_up_len = if cfg.is_nvfp4 { 1 } else { b * inter * 2 };
+        let slots = allocate_dflash2_slots(stream, &cfg, geom, max_batch)?;
+        let bufs = Dflash2CommonBufs::alloc(stream, &cfg, geom, max_chunk, false, 1)?;
+        let top_ids = stream.alloc_zeros::<u32>(geom.n_slots * 16)?;
+        let top_vals = stream.alloc_zeros::<f32>(geom.n_slots * 16)?;
         stream.synchronize()?;
 
         eprintln!(
@@ -222,61 +162,24 @@ impl Dflash2CudaState {
             if cfg.is_nvfp4 { "W4A16_NVFP4" } else { "BF16" },
             cfg.block_size,
             total_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-            host_cb_bytes as f64 / (1024.0 * 1024.0),
+            codebooks.host_bytes() as f64 / (1024.0 * 1024.0),
             t0.elapsed().as_secs_f64(),
         );
 
         Ok(Self {
             cfg,
             weights,
-            sel_pred_cb,
-            sel_succ_cb,
+            codebooks,
             slots,
-            packed_taps: stream.alloc_zeros::<u8>(max_chunk * 5 * h * 2)?,
-            blk_h: stream.alloc_zeros::<u8>(b * h * 2)?,
-            blk_norm: stream.alloc_zeros::<u8>(b * h * 2)?,
-            blk_conv_delta: stream.alloc_zeros::<u8>(b * conv_coeffs * 2)?,
-            blk_conv_in: stream.alloc_zeros::<u8>(b * h * 2)?,
-            blk_conv_out: stream.alloc_zeros::<u8>(b * h * 2)?,
-            blk_q: stream.alloc_zeros::<u8>(b * q_w * 2)?,
-            blk_k: stream.alloc_zeros::<u8>(b * kv_w * 2)?,
-            blk_v: stream.alloc_zeros::<u8>(b * kv_w * 2)?,
-            blk_attn_out: stream.alloc_zeros::<u8>(b * q_w * 2)?,
-            blk_o_out: stream.alloc_zeros::<u8>(b * h * 2)?,
-            blk_gate: stream.alloc_zeros::<u8>(mlp_gate_up_len)?,
-            blk_up: stream.alloc_zeros::<u8>(mlp_gate_up_len)?,
-            blk_swiglu: stream.alloc_zeros::<u8>(b * inter * 2)?,
-            blk_down: stream.alloc_zeros::<u8>(b * h * 2)?,
-            top_ids: stream.alloc_zeros::<u32>(n_slots * 16)?,
-            top_vals: stream.alloc_zeros::<f32>(n_slots * 16)?,
-            h_proj: stream.alloc_zeros::<u8>(n_slots * 256 * 2)?,
+            bufs,
+            top_ids,
+            top_vals,
             total_bytes,
         })
     }
 
-    #[inline]
-    pub(super) const fn total_bytes(&self) -> usize {
-        self.total_bytes
-    }
+    impl_dflash_state_common!();
 
-    #[inline]
-    pub(super) const fn spec(&self) -> Dflash2Spec {
-        dflash2_spec_from_config(&self.cfg)
-    }
-
-    /// Records a reset, a rewind, or a restored snapshot of `slot`.
-    #[inline]
-    pub(super) fn set_ctx_len(&mut self, slot: usize, ctx_len: usize) {
-        self.slots[slot].ctx.set_len(ctx_len);
-    }
-
-    /// Whether `slot`'s backlog must be committed before the row for `pos` can be stashed.
-    #[inline]
-    pub(super) fn must_flush_before(&self, slot: usize, pos: usize) -> bool {
-        self.slots[slot].ctx.must_flush_before(pos)
-    }
-
-    /// Appends row `row` of the last forward pass's packed taps (token `pos`) to `slot`'s backlog.
     pub(super) fn stash_tap_row(
         &mut self,
         stream: &Arc<CudaStream>,
@@ -289,6 +192,7 @@ impl Dflash2CudaState {
         let dst = state.ctx.push(pos) * row_bytes;
         stream.memcpy_dtod(
             &self
+                .bufs
                 .packed_taps
                 .slice(row * row_bytes..(row + 1) * row_bytes),
             &mut state.backlog.slice_mut(dst..dst + row_bytes),
@@ -296,47 +200,12 @@ impl Dflash2CudaState {
         Ok(())
     }
 
-    /// Empties `slot`'s backlog bookkeeping and returns the `(first position, rows)` to commit.
-    #[inline]
-    pub(super) fn take_backlog(&mut self, slot: usize) -> Option<(usize, usize)> {
-        self.slots[slot].ctx.take_backlog()
-    }
-
-    /// Per-slot context bytes: KV rings and tap backlogs.
     pub(super) fn kv_vram_bytes(&self) -> usize {
-        self.slots
-            .iter()
-            .map(|s| {
-                s.kv_k.iter().map(CudaSlice::len).sum::<usize>()
-                    + s.kv_v.iter().map(CudaSlice::len).sum::<usize>()
-                    + s.backlog.len()
-            })
-            .sum()
+        dflash_slots_byte_len(&self.slots)
     }
 
     pub(super) fn scratch_vram_bytes(&self) -> usize {
-        self.packed_taps.len()
-            + self.blk_h.len()
-            + self.blk_norm.len()
-            + self.blk_conv_delta.len()
-            + self.blk_conv_in.len()
-            + self.blk_conv_out.len()
-            + self.blk_q.len()
-            + self.blk_k.len()
-            + self.blk_v.len()
-            + self.blk_attn_out.len()
-            + self.blk_o_out.len()
-            + self.blk_gate.len()
-            + self.blk_up.len()
-            + self.blk_swiglu.len()
-            + self.blk_down.len()
-            + self.top_ids.len() * 4
-            + self.top_vals.len() * 4
-            + self.h_proj.len()
-    }
-
-    pub(super) fn snapshot_layer_bytes(&self) -> Vec<usize> {
-        self.slots[0].kv_k.iter().map(CudaSlice::len).collect()
+        self.bufs.byte_len() + self.top_ids.len() * 4 + self.top_vals.len() * 4
     }
 
     pub(super) fn copy_snapshot_to_host(
@@ -345,11 +214,9 @@ impl Dflash2CudaState {
         slot: usize,
         snap: &mut SwaPrefixSnapshot,
     ) -> Result<()> {
-        let state = &self.slots[slot];
-        for (i, (k, v)) in state.kv_k.iter().zip(state.kv_v.iter()).enumerate() {
-            stream.memcpy_dtoh(k, &mut snap.dflash_k[i])?;
-            stream.memcpy_dtoh(v, &mut snap.dflash_v[i])?;
-        }
+        copy_dflash_slot_snapshot_to_host(&self.slots[slot], snap, |buf, dst| {
+            stream.memcpy_dtoh(buf, dst)
+        })?;
         Ok(())
     }
 
@@ -359,14 +226,9 @@ impl Dflash2CudaState {
         slot: usize,
         snap: &SwaPrefixSnapshot,
     ) -> Result<()> {
-        let state = &mut self.slots[slot];
-        for (i, (k, v)) in state.kv_k.iter_mut().zip(state.kv_v.iter_mut()).enumerate() {
-            stream.memcpy_htod(&snap.dflash_k[i], k)?;
-            stream.memcpy_htod(&snap.dflash_v[i], v)?;
-        }
-        // The rings now hold every tap up to the snapshot's length.
-        state.ctx = DflashSlotCtx::default();
-        state.ctx.set_len(snap.tokens.len());
+        restore_dflash_slot_snapshot_from_host(&mut self.slots[slot], snap, |src, buf| {
+            stream.memcpy_htod(src, buf)
+        })?;
         Ok(())
     }
 
@@ -377,8 +239,6 @@ impl Dflash2CudaState {
         Ok(out)
     }
 
-    /// Captures layer `layer_idx`'s residual hidden states directly into `packed_taps` using
-    /// `cuMemcpy2DAsync_v2` (compatible with both eager execution and CUDA graph capture).
     pub(super) fn capture_tap_2d(
         &self,
         stream: &Arc<CudaStream>,
@@ -401,7 +261,7 @@ impl Dflash2CudaState {
                 dstY: 0,
                 dstMemoryType: sys::CUmemorytype_enum::CU_MEMORYTYPE_DEVICE,
                 dstHost: std::ptr::null_mut(),
-                dstDevice: self.packed_taps.device_ptr(stream).0,
+                dstDevice: self.bufs.packed_taps.device_ptr(stream).0,
                 dstArray: std::ptr::null_mut(),
                 dstPitch: 5 * row_bytes,
                 WidthInBytes: row_bytes,
@@ -415,9 +275,93 @@ impl Dflash2CudaState {
         Ok(())
     }
 
-    /// Commits `n_toks` verified target hidden taps (`pos0 .. pos0 + n_toks`) through `fc`,
-    /// `hidden_norm`, and all 5 of `slot`'s context KV rings, reusing dead target scratch buffers.
-    /// The taps come from `slot`'s backlog if `from_backlog`, else from the last forward pass.
+    fn launch_conv(
+        &self,
+        stream: &CudaStream,
+        df_kernels: &DflashCudaKernels,
+        conv: &DflashConvWeights<CudaSlice<u8>>,
+        src: u64,
+        dst: u64,
+        side: u32,
+    ) -> Result<()> {
+        let (b, h) = (self.cfg.block_size, self.cfg.hidden_size);
+        if side == 0 {
+            launch_bf16_gemm_small_n(
+                stream,
+                &df_kernels.gemm_bf16_small_n,
+                src,
+                conv.kernel_projection.device_ptr(stream).0,
+                self.bufs.blk_conv_delta.device_ptr(stream).0,
+                b,
+                conv.proj_out_dim,
+                h,
+            )?;
+        }
+        let mut a = KernelArgs::default();
+        a.arg(src)
+            .arg(conv.base_kernel.device_ptr(stream).0)
+            .arg(self.bufs.blk_conv_delta.device_ptr(stream).0)
+            .arg(dst)
+            .arg(b as u32)
+            .arg(h as u32)
+            .arg(self.cfg.conv_group_size as u32)
+            .arg(side);
+        // SAFETY: matches `laminar_dflash_conv_apply`.
+        unsafe {
+            a.launch(
+                stream,
+                &df_kernels.dflash_conv_apply,
+                lcfg(((h as u32).div_ceil(256), b as u32, 1), (256, 1, 1)),
+            )
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "DFlash QK-norm/RoPE/KV kernel ABI"
+    )]
+    fn launch_qk_norm_rope_kv(
+        &self,
+        stream: &CudaStream,
+        func: &CudaFunction,
+        slot: usize,
+        layer: usize,
+        k_ptr: u64,
+        v_ptr: u64,
+        pos0: u32,
+        n_toks: u32,
+        do_q: u32,
+        write_kv: u32,
+    ) -> Result<()> {
+        let lw = &self.weights.layers[layer];
+        let state = &self.slots[slot];
+        let heads = if do_q != 0 {
+            self.cfg.num_attention_heads + self.cfg.num_key_value_heads
+        } else {
+            self.cfg.num_key_value_heads
+        };
+        let mut a = KernelArgs::default();
+        a.arg(self.bufs.blk_q.device_ptr(stream).0)
+            .arg(k_ptr)
+            .arg(v_ptr)
+            .arg(lw.q_norm.device_ptr(stream).0)
+            .arg(lw.k_norm.device_ptr(stream).0)
+            .arg(state.kv_k[layer].device_ptr(stream).0)
+            .arg(state.kv_v[layer].device_ptr(stream).0)
+            .arg(pos0)
+            .arg(n_toks)
+            .arg(self.cfg.num_attention_heads as u32)
+            .arg(self.cfg.num_key_value_heads as u32)
+            .arg(self.cfg.head_dim as u32)
+            .arg(self.cfg.rms_norm_eps)
+            .arg(self.cfg.rope_theta)
+            .arg(self.cfg.sliding_window as u32)
+            .arg(do_q)
+            .arg(write_kv);
+        // SAFETY: matches `laminar_dflash_qk_norm_rope_kv_append`.
+        unsafe { a.launch(stream, func, lcfg((heads as u32, n_toks, 1), (64, 1, 1))) }
+    }
+
     #[expect(
         clippy::too_many_arguments,
         clippy::too_many_lines,
@@ -442,17 +386,17 @@ impl Dflash2CudaState {
         n_toks: usize,
     ) -> Result<()> {
         let h = self.cfg.hidden_size;
-        let state = &self.slots[slot];
-        let taps = if from_backlog {
-            &state.backlog
+        let taps_ptr = if from_backlog {
+            self.slots[slot].backlog.device_ptr(stream).0
         } else {
-            &self.packed_taps
+            self.bufs.packed_taps.device_ptr(stream).0
         };
-        let taps_ptr = taps.device_ptr(stream).0;
         let w4a4_ctx = use_w4a4 && n_toks > 1 && self.cfg.is_nvfp4 && kernels.w4a4.is_some();
-        let aq_u8 = act_q_u8.device_ptr(stream).0;
-        let aq_sc = act_q_sc.device_ptr(stream).0;
-        let aq_out = act_q_outer.device_ptr(stream).0;
+        let (aq_u8, aq_sc, aq_out) = (
+            act_q_u8.device_ptr(stream).0,
+            act_q_sc.device_ptr(stream).0,
+            act_q_outer.device_ptr(stream).0,
+        );
 
         if w4a4_ctx
             && let (Some(w4a4), DflashLinear::Nvfp4(fc_l)) =
@@ -491,7 +435,6 @@ impl Dflash2CudaState {
             n_toks as u32,
             0,
         )?;
-
         if w4a4_ctx && let Some(w4a4) = kernels.w4a4.as_ref() {
             launch_quant_act_nvfp4(
                 stream,
@@ -550,35 +493,18 @@ impl Dflash2CudaState {
                     n_toks,
                 )?;
             }
-            let mut a = KernelArgs::default();
-            a.arg(self.blk_q.device_ptr(stream).0)
-                .arg(key_tmp_ptr)
-                .arg(val_tmp_ptr)
-                .arg(lw.q_norm.device_ptr(stream).0)
-                .arg(lw.k_norm.device_ptr(stream).0)
-                .arg(state.kv_k[l].device_ptr(stream).0)
-                .arg(state.kv_v[l].device_ptr(stream).0)
-                .arg(pos0 as u32)
-                .arg(n_toks as u32)
-                .arg(self.cfg.num_attention_heads as u32)
-                .arg(self.cfg.num_key_value_heads as u32)
-                .arg(self.cfg.head_dim as u32)
-                .arg(self.cfg.rms_norm_eps)
-                .arg(self.cfg.rope_theta)
-                .arg(self.cfg.sliding_window as u32)
-                .arg(0u32)
-                .arg(1u32);
-            // SAFETY: matches `laminar_dflash_qk_norm_rope_kv_append`.
-            unsafe {
-                a.launch(
-                    stream,
-                    &df_kernels.dflash_qk_norm_rope_kv,
-                    lcfg(
-                        (self.cfg.num_key_value_heads as u32, n_toks as u32, 1),
-                        (64, 1, 1),
-                    ),
-                )?;
-            }
+            self.launch_qk_norm_rope_kv(
+                stream,
+                &df_kernels.dflash_qk_norm_rope_kv,
+                slot,
+                l,
+                key_tmp_ptr,
+                val_tmp_ptr,
+                pos0 as u32,
+                n_toks as u32,
+                0,
+                1,
+            )?;
         }
 
         if !from_backlog {
@@ -587,8 +513,6 @@ impl Dflash2CudaState {
         Ok(())
     }
 
-    /// Runs the 5-layer `DFlash-2` draft pass on GPU and walks the host-resident candidate
-    /// selector lattice to emit `n_slots` draft tokens and their realized proposal distributions.
     #[expect(
         clippy::too_many_arguments,
         clippy::too_many_lines,
@@ -608,17 +532,15 @@ impl Dflash2CudaState {
         let b = self.cfg.block_size;
         let n_slots = self.cfg.num_draft_tokens();
         let h = self.cfg.hidden_size;
-        let inter = self.cfg.intermediate_size;
         let vocab = ctx.target_spec.vocab;
 
         let toks = build_dflash2_mask_block(&self.cfg, anchor_tok);
         let (norm_embed, out_mul, softcap) =
             resolve_dflash2_lm_head_params(&self.cfg, ctx.target_spec);
 
-        // 1. Target embed_tokens (RAW un-normed by default) -> BF16 in `self.blk_h`.
         let blk_embed_bytes = b * h * 2;
         match ctx.target_embed {
-            CudaEmbedTable::Host(host_embed) => {
+            DeviceEmbedTable::Host(host_embed) => {
                 let emb_norm =
                     norm_embed.then(|| NormSpec::weightless(ctx.target_spec.final_norm.eps));
                 host_embed.gather_rows_to_bf16_bytes(
@@ -627,9 +549,9 @@ impl Dflash2CudaState {
                     None,
                     &mut embed_staging[..blk_embed_bytes],
                 )?;
-                stream.memcpy_htod(&embed_staging[..blk_embed_bytes], &mut self.blk_h)?;
+                stream.memcpy_htod(&embed_staging[..blk_embed_bytes], &mut self.bufs.blk_h)?;
             }
-            CudaEmbedTable::GpuNvfp4(emb) => {
+            DeviceEmbedTable::GpuNvfp4(emb) => {
                 let func = ctx
                     .kernels
                     .embed_nvfp4
@@ -642,7 +564,7 @@ impl Dflash2CudaState {
                     func,
                     d_toks.device_ptr(stream).0,
                     emb,
-                    self.blk_h.device_ptr(stream).0,
+                    self.bufs.blk_h.device_ptr(stream).0,
                     ctx.target_spec.final_norm.eps,
                     h,
                     b,
@@ -655,46 +577,46 @@ impl Dflash2CudaState {
         let ctx_len = state.ctx.len() as u32;
         let dflash_scale = 1.0_f32 / (self.cfg.head_dim as f32).sqrt();
         let n_blk_h = (b * h) as u32;
-        let n_blk_inter = (b * inter) as u32;
+        let n_blk_inter = (b * self.cfg.intermediate_size) as u32;
         let w4a4_df = ctx.use_w4a4 && self.cfg.is_nvfp4 && ctx.kernels.w4a4.is_some();
-        let aq_u8 = ctx.act_q_u8.device_ptr(stream).0;
-        let aq_sc = ctx.act_q_sc.device_ptr(stream).0;
-        let aq_out = ctx.act_q_outer.device_ptr(stream).0;
+        let (aq_u8, aq_sc, aq_out) = (
+            ctx.act_q_u8.device_ptr(stream).0,
+            ctx.act_q_sc.device_ptr(stream).0,
+            ctx.act_q_outer.device_ptr(stream).0,
+        );
+        let blk_h = self.bufs.blk_h.device_ptr(stream).0;
+        let blk_norm = self.bufs.blk_norm.device_ptr(stream).0;
+        let blk_conv_in = self.bufs.blk_conv_in.device_ptr(stream).0;
+        let blk_conv_out = self.bufs.blk_conv_out.device_ptr(stream).0;
+        let blk_q = self.bufs.blk_q.device_ptr(stream).0;
+        let blk_k = self.bufs.blk_k.device_ptr(stream).0;
+        let blk_v = self.bufs.blk_v.device_ptr(stream).0;
+        let blk_attn_out = self.bufs.blk_attn_out.device_ptr(stream).0;
+        let blk_o_out = self.bufs.blk_o_out.device_ptr(stream).0;
+        let blk_swiglu = self.bufs.blk_swiglu.device_ptr(stream).0;
+        let blk_down = self.bufs.blk_down.device_ptr(stream).0;
 
         for (l, lw) in self.weights.layers.iter().enumerate() {
             launch_rmsnorm(
                 stream,
                 &ctx.kernels.rmsnorm_bf16,
-                self.blk_h.device_ptr(stream).0,
+                blk_h,
                 lw.input_norm.device_ptr(stream).0,
-                self.blk_norm.device_ptr(stream).0,
+                blk_norm,
                 self.cfg.rms_norm_eps,
                 h as u32,
                 b as u32,
                 0,
             )?;
-            launch_bf16_gemm_small_n(
+            self.launch_conv(
                 stream,
-                &ctx.df_kernels.gemm_bf16_small_n,
-                self.blk_norm.device_ptr(stream).0,
-                lw.attn_conv.kernel_projection.device_ptr(stream).0,
-                self.blk_conv_delta.device_ptr(stream).0,
-                b,
-                lw.attn_conv.proj_out_dim,
-                h,
-            )?;
-            launch_dflash_conv(
-                stream,
-                &ctx.df_kernels.dflash_conv_apply,
-                self.blk_norm.device_ptr(stream).0,
-                lw.attn_conv.base_kernel.device_ptr(stream).0,
-                self.blk_conv_delta.device_ptr(stream).0,
-                self.blk_conv_in.device_ptr(stream).0,
-                b as u32,
-                h as u32,
-                self.cfg.conv_group_size as u32,
+                ctx.df_kernels,
+                &lw.attn_conv,
+                blk_norm,
+                blk_conv_in,
                 0,
             )?;
+
             if w4a4_df
                 && let (
                     Some(w4a4),
@@ -711,43 +633,16 @@ impl Dflash2CudaState {
                 launch_quant_act_nvfp4(
                     stream,
                     &w4a4.quant_act_nvfp4,
-                    self.blk_conv_in.device_ptr(stream).0,
+                    blk_conv_in,
                     aq_u8,
                     aq_sc,
                     aq_out,
                     b,
                     h,
                 )?;
-                launch_nvfp4_w4a4_linear(
-                    stream,
-                    w4a4,
-                    aq_u8,
-                    aq_sc,
-                    aq_out,
-                    qp,
-                    self.blk_q.device_ptr(stream).0,
-                    b,
-                )?;
-                launch_nvfp4_w4a4_linear(
-                    stream,
-                    w4a4,
-                    aq_u8,
-                    aq_sc,
-                    aq_out,
-                    kp,
-                    self.blk_k.device_ptr(stream).0,
-                    b,
-                )?;
-                launch_nvfp4_w4a4_linear(
-                    stream,
-                    w4a4,
-                    aq_u8,
-                    aq_sc,
-                    aq_out,
-                    vp,
-                    self.blk_v.device_ptr(stream).0,
-                    b,
-                )?;
+                launch_nvfp4_w4a4_linear(stream, w4a4, aq_u8, aq_sc, aq_out, qp, blk_q, b)?;
+                launch_nvfp4_w4a4_linear(stream, w4a4, aq_u8, aq_sc, aq_out, kp, blk_k, b)?;
+                launch_nvfp4_w4a4_linear(stream, w4a4, aq_u8, aq_sc, aq_out, vp, blk_v, b)?;
             } else if let (
                 Some(nvfp4),
                 DflashLinear::Nvfp4(qp),
@@ -762,13 +657,13 @@ impl Dflash2CudaState {
                 launch_nvfp4_qkv(
                     stream,
                     nvfp4,
-                    self.blk_conv_in.device_ptr(stream).0,
+                    blk_conv_in,
                     qp,
                     kp,
                     vp,
-                    self.blk_q.device_ptr(stream).0,
-                    self.blk_k.device_ptr(stream).0,
-                    self.blk_v.device_ptr(stream).0,
+                    blk_q,
+                    blk_k,
+                    blk_v,
                     b,
                 )?;
             } else {
@@ -776,70 +671,50 @@ impl Dflash2CudaState {
                     stream,
                     ctx.kernels,
                     ctx.df_kernels,
-                    self.blk_conv_in.device_ptr(stream).0,
+                    blk_conv_in,
                     &lw.q_proj,
-                    self.blk_q.device_ptr(stream).0,
+                    blk_q,
                     b,
                 )?;
                 launch_dflash_linear(
                     stream,
                     ctx.kernels,
                     ctx.df_kernels,
-                    self.blk_conv_in.device_ptr(stream).0,
+                    blk_conv_in,
                     &lw.k_proj,
-                    self.blk_k.device_ptr(stream).0,
+                    blk_k,
                     b,
                 )?;
                 launch_dflash_linear(
                     stream,
                     ctx.kernels,
                     ctx.df_kernels,
-                    self.blk_conv_in.device_ptr(stream).0,
+                    blk_conv_in,
                     &lw.v_proj,
-                    self.blk_v.device_ptr(stream).0,
+                    blk_v,
                     b,
                 )?;
             }
-            let mut qk = KernelArgs::default();
-            qk.arg(self.blk_q.device_ptr(stream).0)
-                .arg(self.blk_k.device_ptr(stream).0)
-                .arg(self.blk_v.device_ptr(stream).0)
-                .arg(lw.q_norm.device_ptr(stream).0)
-                .arg(lw.k_norm.device_ptr(stream).0)
-                .arg(state.kv_k[l].device_ptr(stream).0)
-                .arg(state.kv_v[l].device_ptr(stream).0)
-                .arg(ctx_len)
-                .arg(b as u32)
-                .arg(self.cfg.num_attention_heads as u32)
-                .arg(self.cfg.num_key_value_heads as u32)
-                .arg(self.cfg.head_dim as u32)
-                .arg(self.cfg.rms_norm_eps)
-                .arg(self.cfg.rope_theta)
-                .arg(self.cfg.sliding_window as u32)
-                .arg(1u32)
-                .arg(0u32);
-            // SAFETY: matches `laminar_dflash_qk_norm_rope_kv_append`.
-            unsafe {
-                qk.launch(
-                    stream,
-                    &ctx.df_kernels.dflash_qk_norm_rope_kv,
-                    lcfg(
-                        (
-                            (self.cfg.num_attention_heads + self.cfg.num_key_value_heads) as u32,
-                            b as u32,
-                            1,
-                        ),
-                        (64, 1, 1),
-                    ),
-                )?;
-            }
+
+            self.launch_qk_norm_rope_kv(
+                stream,
+                &ctx.df_kernels.dflash_qk_norm_rope_kv,
+                slot,
+                l,
+                blk_k,
+                blk_v,
+                ctx_len,
+                b as u32,
+                1,
+                0,
+            )?;
             let mut at = KernelArgs::default();
-            at.arg(self.blk_q.device_ptr(stream).0)
-                .arg(self.blk_k.device_ptr(stream).0)
-                .arg(self.blk_v.device_ptr(stream).0)
+            at.arg(blk_q)
+                .arg(blk_k)
+                .arg(blk_v)
                 .arg(state.kv_k[l].device_ptr(stream).0)
                 .arg(state.kv_v[l].device_ptr(stream).0)
-                .arg(self.blk_attn_out.device_ptr(stream).0)
+                .arg(blk_attn_out)
                 .arg(ctx_len)
                 .arg(b as u32)
                 .arg(self.cfg.num_attention_heads as u32)
@@ -866,86 +741,58 @@ impl Dflash2CudaState {
                 launch_quant_act_nvfp4(
                     stream,
                     &w4a4.quant_act_nvfp4,
-                    self.blk_attn_out.device_ptr(stream).0,
+                    blk_attn_out,
                     aq_u8,
                     aq_sc,
                     aq_out,
                     b,
                     op.in_dim,
                 )?;
-                launch_nvfp4_w4a4_linear(
-                    stream,
-                    w4a4,
-                    aq_u8,
-                    aq_sc,
-                    aq_out,
-                    op,
-                    self.blk_o_out.device_ptr(stream).0,
-                    b,
-                )?;
+                launch_nvfp4_w4a4_linear(stream, w4a4, aq_u8, aq_sc, aq_out, op, blk_o_out, b)?;
             } else {
                 launch_dflash_linear(
                     stream,
                     ctx.kernels,
                     ctx.df_kernels,
-                    self.blk_attn_out.device_ptr(stream).0,
+                    blk_attn_out,
                     &lw.o_proj,
-                    self.blk_o_out.device_ptr(stream).0,
+                    blk_o_out,
                     b,
                 )?;
             }
-            launch_dflash_conv(
+            self.launch_conv(
                 stream,
-                &ctx.df_kernels.dflash_conv_apply,
-                self.blk_o_out.device_ptr(stream).0,
-                lw.attn_conv.base_kernel.device_ptr(stream).0,
-                self.blk_conv_delta.device_ptr(stream).0,
-                self.blk_conv_out.device_ptr(stream).0,
-                b as u32,
-                h as u32,
-                self.cfg.conv_group_size as u32,
+                ctx.df_kernels,
+                &lw.attn_conv,
+                blk_o_out,
+                blk_conv_out,
                 1,
             )?;
             launch_add_inplace(
                 stream,
                 &ctx.df_kernels.add_inplace_bf16,
-                self.blk_h.device_ptr(stream).0,
-                self.blk_conv_out.device_ptr(stream).0,
+                blk_h,
+                blk_conv_out,
                 n_blk_h,
             )?;
 
-            // MLP sublayer
             launch_rmsnorm(
                 stream,
                 &ctx.kernels.rmsnorm_bf16,
-                self.blk_h.device_ptr(stream).0,
+                blk_h,
                 lw.post_attn_norm.device_ptr(stream).0,
-                self.blk_norm.device_ptr(stream).0,
+                blk_norm,
                 self.cfg.rms_norm_eps,
                 h as u32,
                 b as u32,
                 0,
             )?;
-            launch_bf16_gemm_small_n(
+            self.launch_conv(
                 stream,
-                &ctx.df_kernels.gemm_bf16_small_n,
-                self.blk_norm.device_ptr(stream).0,
-                lw.mlp_conv.kernel_projection.device_ptr(stream).0,
-                self.blk_conv_delta.device_ptr(stream).0,
-                b,
-                lw.mlp_conv.proj_out_dim,
-                h,
-            )?;
-            launch_dflash_conv(
-                stream,
-                &ctx.df_kernels.dflash_conv_apply,
-                self.blk_norm.device_ptr(stream).0,
-                lw.mlp_conv.base_kernel.device_ptr(stream).0,
-                self.blk_conv_delta.device_ptr(stream).0,
-                self.blk_conv_in.device_ptr(stream).0,
-                b as u32,
-                h as u32,
-                self.cfg.conv_group_size as u32,
+                ctx.df_kernels,
+                &lw.mlp_conv,
+                blk_norm,
+                blk_conv_in,
                 0,
             )?;
             if w4a4_df
@@ -964,7 +811,7 @@ impl Dflash2CudaState {
                 launch_quant_act_nvfp4(
                     stream,
                     &w4a4.quant_act_nvfp4,
-                    self.blk_conv_in.device_ptr(stream).0,
+                    blk_conv_in,
                     aq_u8,
                     aq_sc,
                     aq_out,
@@ -972,72 +819,49 @@ impl Dflash2CudaState {
                     h,
                 )?;
                 launch_nvfp4_w4a4_gate_up_swiglu(
-                    stream,
-                    w4a4,
-                    aq_u8,
-                    aq_sc,
-                    aq_out,
-                    gp,
-                    up,
-                    self.blk_swiglu.device_ptr(stream).0,
-                    b,
+                    stream, w4a4, aq_u8, aq_sc, aq_out, gp, up, blk_swiglu, b,
                 )?;
                 launch_quant_act_nvfp4(
                     stream,
                     &w4a4.quant_act_nvfp4,
-                    self.blk_swiglu.device_ptr(stream).0,
+                    blk_swiglu,
                     aq_u8,
                     aq_sc,
                     aq_out,
                     b,
                     dp.in_dim,
                 )?;
-                launch_nvfp4_w4a4_linear(
-                    stream,
-                    w4a4,
-                    aq_u8,
-                    aq_sc,
-                    aq_out,
-                    dp,
-                    self.blk_down.device_ptr(stream).0,
-                    b,
-                )?;
+                launch_nvfp4_w4a4_linear(stream, w4a4, aq_u8, aq_sc, aq_out, dp, blk_down, b)?;
             } else {
                 if let (Some(nvfp4), DflashLinear::Nvfp4(gp), DflashLinear::Nvfp4(up)) =
                     (ctx.kernels.nvfp4.as_ref(), &lw.mlp_gate, &lw.mlp_up)
                 {
-                    launch_nvfp4_gate_up_swiglu(
-                        stream,
-                        nvfp4,
-                        self.blk_conv_in.device_ptr(stream).0,
-                        gp,
-                        up,
-                        self.blk_swiglu.device_ptr(stream).0,
-                        b,
-                    )?;
+                    launch_nvfp4_gate_up_swiglu(stream, nvfp4, blk_conv_in, gp, up, blk_swiglu, b)?;
                 } else {
+                    let blk_gate = self.bufs.blk_gate.device_ptr(stream).0;
+                    let blk_up = self.bufs.blk_up.device_ptr(stream).0;
                     launch_dflash_linear(
                         stream,
                         ctx.kernels,
                         ctx.df_kernels,
-                        self.blk_conv_in.device_ptr(stream).0,
+                        blk_conv_in,
                         &lw.mlp_gate,
-                        self.blk_gate.device_ptr(stream).0,
+                        blk_gate,
                         b,
                     )?;
                     launch_dflash_linear(
                         stream,
                         ctx.kernels,
                         ctx.df_kernels,
-                        self.blk_conv_in.device_ptr(stream).0,
+                        blk_conv_in,
                         &lw.mlp_up,
-                        self.blk_up.device_ptr(stream).0,
+                        blk_up,
                         b,
                     )?;
                     let mut sw = KernelArgs::default();
-                    sw.arg(self.blk_gate.device_ptr(stream).0)
-                        .arg(self.blk_up.device_ptr(stream).0)
-                        .arg(self.blk_swiglu.device_ptr(stream).0)
+                    sw.arg(blk_gate)
+                        .arg(blk_up)
+                        .arg(blk_swiglu)
                         .arg(n_blk_inter);
                     // SAFETY: matches `laminar_swiglu_bf16`.
                     unsafe {
@@ -1052,41 +876,35 @@ impl Dflash2CudaState {
                     stream,
                     ctx.kernels,
                     ctx.df_kernels,
-                    self.blk_swiglu.device_ptr(stream).0,
+                    blk_swiglu,
                     &lw.mlp_down,
-                    self.blk_down.device_ptr(stream).0,
+                    blk_down,
                     b,
                 )?;
             }
-            launch_dflash_conv(
+            self.launch_conv(
                 stream,
-                &ctx.df_kernels.dflash_conv_apply,
-                self.blk_down.device_ptr(stream).0,
-                lw.mlp_conv.base_kernel.device_ptr(stream).0,
-                self.blk_conv_delta.device_ptr(stream).0,
-                self.blk_conv_out.device_ptr(stream).0,
-                b as u32,
-                h as u32,
-                self.cfg.conv_group_size as u32,
+                ctx.df_kernels,
+                &lw.mlp_conv,
+                blk_down,
+                blk_conv_out,
                 1,
             )?;
             launch_add_inplace(
                 stream,
                 &ctx.df_kernels.add_inplace_bf16,
-                self.blk_h.device_ptr(stream).0,
-                self.blk_conv_out.device_ptr(stream).0,
+                blk_h,
+                blk_conv_out,
                 n_blk_h,
             )?;
         }
 
-        // 3. Final norm on rows 1..b -> target lm_head -> top-16 -> selector projection
-        let mask_row_byte_off = (h * 2) as u64;
         launch_rmsnorm(
             stream,
             &ctx.kernels.rmsnorm_bf16,
-            self.blk_h.device_ptr(stream).0 + mask_row_byte_off,
+            blk_h + (h * 2) as u64,
             self.weights.final_norm.device_ptr(stream).0,
-            self.blk_norm.device_ptr(stream).0,
+            blk_norm,
             self.cfg.rms_norm_eps,
             h as u32,
             n_slots as u32,
@@ -1104,7 +922,7 @@ impl Dflash2CudaState {
             launch_quant_act_nvfp4(
                 stream,
                 &w4a4.quant_act_nvfp4,
-                self.blk_norm.device_ptr(stream).0,
+                blk_norm,
                 aq_u8,
                 aq_sc,
                 aq_out,
@@ -1146,7 +964,7 @@ impl Dflash2CudaState {
                 .as_ref()
                 .context("NVFP4 lm_head requires NVFP4 canonical kernels")?;
             let mut lm = KernelArgs::default();
-            lm.arg(self.blk_norm.device_ptr(stream).0)
+            lm.arg(blk_norm)
                 .arg(lm_head.w_u8.device_ptr(stream).0)
                 .arg(lm_head.sc_u8.device_ptr(stream).0)
                 .arg(ctx.logits_f32.device_ptr(stream).0)
@@ -1190,45 +1008,32 @@ impl Dflash2CudaState {
         launch_bf16_gemm_small_n(
             stream,
             &ctx.df_kernels.gemm_bf16_small_n,
-            self.blk_norm.device_ptr(stream).0,
+            blk_norm,
             self.weights.sel_hidden_proj.device_ptr(stream).0,
-            self.h_proj.device_ptr(stream).0,
+            self.bufs.h_proj.device_ptr(stream).0,
             n_slots,
             self.cfg.selector_rank,
             h,
         )?;
 
-        // 4. Read back compact candidate selector tensors and walk lattice on host.
-        let top_k = self.cfg.selector_top_k;
-        let rank = self.cfg.selector_rank;
+        let (top_k, rank) = (self.cfg.selector_top_k, self.cfg.selector_rank);
         let mut ids = vec![0u32; n_slots * top_k];
         let mut vals = vec![0.0_f32; n_slots * top_k];
         let mut h_proj_bytes = vec![0u8; n_slots * rank * 2];
         stream.memcpy_dtoh(&self.top_ids, &mut ids)?;
         stream.memcpy_dtoh(&self.top_vals, &mut vals)?;
-        stream.memcpy_dtoh(&self.h_proj, &mut h_proj_bytes)?;
-        let h_proj_u16: Vec<u16> = h_proj_bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|c| u16::from_le_bytes(*c))
-            .collect();
-        Ok(walk_dflash2_selector_host(
+        stream.memcpy_dtoh(&self.bufs.h_proj, &mut h_proj_bytes)?;
+        Ok(self.codebooks.walk_from_h_proj_bytes(
+            &self.cfg,
             anchor_tok,
             &ids,
             &vals,
-            &h_proj_u16,
-            &self.sel_pred_cb,
-            &self.sel_succ_cb,
-            n_slots,
-            top_k,
-            rank,
+            &h_proj_bytes,
             temperature,
             rng,
         ))
     }
 
-    /// Runs GPU-side exact top-k/top-p/min-p coupled rejection sampling (124 B DtoH vs 12.93 MB).
     #[expect(clippy::too_many_arguments, reason = "GPU rejection sampling ABI")]
     pub(super) fn verify_stochastic(
         &self,
@@ -1244,22 +1049,20 @@ impl Dflash2CudaState {
         let blk_size = self.cfg.block_size;
         let n_slots = self.cfg.num_draft_tokens();
         let top_k = self.cfg.selector_top_k;
-
-        let mut flat_q = Vec::with_capacity(n_slots * top_k);
-        for row in &draft.proposal_q_rows {
-            flat_q.extend_from_slice(&row[..top_k]);
-        }
-        let mut rng_u = Vec::with_capacity(blk_size * 2);
-        for _ in 0..(blk_size * 2) {
-            rng_u.push(splitmix64_f32(rng));
-        }
+        let host_in = Dflash2VerifyHostInputs::prepare(&self.cfg, draft, rng);
 
         stream.memcpy_htod(
             &draft.draft_tokens,
             &mut scratch.draft_toks.slice_mut(0..n_slots),
         )?;
-        stream.memcpy_htod(&flat_q, &mut scratch.q_rows.slice_mut(0..n_slots * top_k))?;
-        stream.memcpy_htod(&rng_u, &mut scratch.rng_u.slice_mut(0..blk_size * 2))?;
+        stream.memcpy_htod(
+            &host_in.flat_q,
+            &mut scratch.q_rows.slice_mut(0..n_slots * top_k),
+        )?;
+        stream.memcpy_htod(
+            &host_in.rng_u,
+            &mut scratch.rng_u.slice_mut(0..blk_size * 2),
+        )?;
 
         let mut sa = KernelArgs::default();
         sa.arg(logits_f32.device_ptr(stream).0)
@@ -1334,37 +1137,5 @@ fn launch_dflash_linear(
             *out_dim,
             *in_dim,
         ),
-    }
-}
-
-#[expect(clippy::too_many_arguments, reason = "kernel ABI parameters")]
-fn launch_dflash_conv(
-    stream: &CudaStream,
-    func: &CudaFunction,
-    x: u64,
-    base_k: u64,
-    delta: u64,
-    y: u64,
-    block_len: u32,
-    hidden: u32,
-    group_size: u32,
-    side: u32,
-) -> Result<()> {
-    let mut a = KernelArgs::default();
-    a.arg(x)
-        .arg(base_k)
-        .arg(delta)
-        .arg(y)
-        .arg(block_len)
-        .arg(hidden)
-        .arg(group_size)
-        .arg(side);
-    // SAFETY: matches `laminar_dflash_conv_apply`.
-    unsafe {
-        a.launch(
-            stream,
-            func,
-            lcfg((hidden.div_ceil(256), block_len, 1), (256, 1, 1)),
-        )
     }
 }

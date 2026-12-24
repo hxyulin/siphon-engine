@@ -61,8 +61,90 @@ pub struct GpuArchCaps {
     pub fast_math: bool,
 }
 
+/// Alias for [`GpuArchCaps`].
+pub type RuntimeArchCaps = GpuArchCaps;
+
 impl GpuArchCaps {
-    /// Canonical CUDA architecture flag (`"sm_120a"`, `"sm_89"`, `"sm_86"`, `"sm_80"`, etc.).
+    /// Constructs runtime capabilities from a canonical CUDA `sm_*` architecture string and GPU
+    /// device name (pure helper shared by live CUDA context detection, `nvidia-smi` pre-probing,
+    /// and unit tests).
+    #[must_use]
+    pub fn from_arch_and_name(
+        arch: &str,
+        name: &str,
+        cluster16_override: Option<bool>,
+        fast_math: bool,
+    ) -> Self {
+        let (cc_major, cc_minor) = parse_cc_from_arch(arch);
+        // Only sm_120* / sm_121* support sm_120a-style `mma.sync.kind::mxf4nvf4.block_scale`.
+        // Ampere (sm_80/sm_86), Ada (sm_89), Hopper (sm_90a), and Datacenter Blackwell
+        // (sm_100a/sm_103a) all stay in `sm89_mode = true` until tcgen05 NVFP4 kernels land.
+        let sm89_mode = !(arch.starts_with("sm_120") || arch.starts_with("sm_121"));
+        let cluster16 = if sm89_mode || arch.starts_with("sm_121") {
+            false
+        } else {
+            cluster16_override.unwrap_or_else(|| gpu_name_supports_cluster16(name))
+        };
+        let cublas_fallback = !matches!(
+            arch,
+            "sm_120a" | "sm_121a" | "sm_100a" | "sm_103a" | "sm_90a" | "sm_89" | "sm_86" | "sm_80"
+        );
+        Self {
+            cc_major,
+            cc_minor,
+            sm89_mode,
+            block_scaled_mma: !sm89_mode,
+            cluster16,
+            cublas_fallback,
+            fast_math,
+        }
+    }
+
+    /// True when the GPU supports Programmatic Dependent Launch (`griddepcontrol`, `sm_90a+`).
+    ///
+    /// Cleanly `false` on Ampere (`sm_80`/`sm_86`) and Ada (`sm_89`).
+    #[must_use]
+    pub const fn supports_pdl(self) -> bool {
+        self.cc_major >= 9
+    }
+
+    /// True when the GPU has hardware FP8 Tensor Cores (`sm_89+`).
+    ///
+    /// Cleanly `false` on Ampere (`sm_80`/`sm_86`).
+    #[must_use]
+    pub const fn supports_fp8(self) -> bool {
+        self.cc_major > 8 || (self.cc_major == 8 && self.cc_minor >= 9)
+    }
+
+    /// True when the GPU supports `sm_120a`-style `mma.sync.kind::mxf4nvf4.block_scale`
+    /// (`sm_120a`/`sm_121a` ONLY — rejected by `ptxas` on `sm_100a`, `sm_90a`, `sm_89`, `sm_80`).
+    #[must_use]
+    pub const fn supports_block_scaled_mma_sync(self) -> bool {
+        self.cc_major == 12
+    }
+
+    /// True when the GPU supports Datacenter Blackwell `tcgen05` + Tensor Memory (`TMEM`)
+    /// (`sm_100a`/`sm_103a` ONLY).
+    #[must_use]
+    pub const fn supports_tmem_tcgen05(self) -> bool {
+        self.cc_major == 10
+    }
+
+    /// True when the GPU supports Hopper `wgmma` asynchronous warpgroup MMA (`sm_90a` ONLY).
+    #[must_use]
+    pub const fn supports_wgmma(self) -> bool {
+        self.cc_major == 9
+    }
+
+    /// True when running without `sm_120a` block-scaled `mma.sync` kernels (`sm_80`, `sm_86`,
+    /// `sm_89`, `sm_90a`, `sm_100a`/`sm_103a`).
+    #[must_use]
+    pub const fn is_sm89_mode(self) -> bool {
+        self.sm89_mode
+    }
+
+    /// Canonical CUDA architecture flag (`"sm_120a"`, `"sm_121a"`, `"sm_100a"`, `"sm_90a"`,
+    /// `"sm_89"`, `"sm_86"`, `"sm_80"`, etc.).
     #[must_use]
     pub fn arch_name(self) -> String {
         if cfg!(feature = "aot-embed") {
@@ -73,13 +155,7 @@ impl GpuArchCaps {
         {
             return ov.trim().to_owned();
         }
-        match (self.cc_major, self.cc_minor) {
-            (12, 0) => "sm_120a".to_owned(),
-            (12, 1) => "sm_121a".to_owned(),
-            (10, 0) => "sm_100a".to_owned(),
-            (maj, min) if maj > 0 => format!("sm_{maj}{min}"),
-            _ => KERNEL_ARCH.to_owned(),
-        }
+        cc_pair_to_arch(self.cc_major, self.cc_minor)
     }
 
     /// Converts these runtime capabilities into the matching [`siphon_kernels::EngineTarget`].
@@ -113,12 +189,16 @@ impl GpuArchCaps {
         if cfg!(feature = "aot-embed") {
             let runs = if cfg!(cublas_fallback) {
                 "portable cuBLASLt fallback GPUs"
+            } else if matches!(KERNEL_ARCH, "sm_100a" | "sm_103a") {
+                "B200 / GB200 / B300 (Blackwell datacenter, sm_100a) GPUs"
+            } else if KERNEL_ARCH == "sm_90a" {
+                "H100 / H200 (Hopper, sm_90a) GPUs"
             } else if KERNEL_ARCH == "sm_86" {
                 "RTX 30-series (Ampere, sm_86) GPUs"
             } else if KERNEL_ARCH == "sm_80" {
                 "A100 (Ampere, sm_80) GPUs"
             } else if cfg!(sm89) {
-                "RTX 40-series (Ada, sm_89) GPUs"
+                "RTX 40-series / L40S (Ada, sm_89) GPUs"
             } else {
                 "RTX 50-series, RTX PRO Blackwell, and DGX Spark (sm_120/sm_121) GPUs"
             };
@@ -141,36 +221,28 @@ impl GpuArchCaps {
         let arch = env::var("SIPHON_CUDA_ARCH")
             .ok()
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| match (major, minor) {
-                (12, 0) => "sm_120a".to_owned(),
-                (12, 1) => "sm_121a".to_owned(),
-                (10, 0) => "sm_100a".to_owned(),
-                _ => device.clone(),
-            });
-        let sm89_mode = !(arch.starts_with("sm_120") || arch.starts_with("sm_121"));
-        let cluster16 = if sm89_mode || arch.starts_with("sm_121") {
-            false
-        } else {
-            match env::var("SIPHON_CLUSTER16").as_deref() {
-                Ok("0") => false,
-                Ok("1") => true,
-                _ => gpu_name_supports_cluster16(&name),
-            }
+            .unwrap_or_else(|| cc_pair_to_arch(major, minor));
+        let cluster16_override = match env::var("SIPHON_CLUSTER16").as_deref() {
+            Ok("0") => Some(false),
+            Ok("1") => Some(true),
+            _ => None,
         };
-        let cublas_fallback = !matches!(
-            arch.as_str(),
-            "sm_120a" | "sm_121a" | "sm_89" | "sm_86" | "sm_80"
-        );
         let fast_math = cfg!(fast_math) || env::var("SIPHON_FAST_MATH").as_deref() == Ok("1");
-        Ok(Self {
-            cc_major: major,
-            cc_minor: minor,
-            sm89_mode,
-            block_scaled_mma: !sm89_mode,
-            cluster16,
-            cublas_fallback,
-            fast_math,
-        })
+        let mut caps = Self::from_arch_and_name(&arch, &name, cluster16_override, fast_math);
+        caps.cc_major = major;
+        caps.cc_minor = minor;
+        Ok(caps)
+    }
+}
+
+fn cc_pair_to_arch(major: i32, minor: i32) -> String {
+    match (major, minor) {
+        (12, 0) => "sm_120a".to_owned(),
+        (12, 1) => "sm_121a".to_owned(),
+        (10, 0 | 3) => "sm_100a".to_owned(),
+        (9, 0) => "sm_90a".to_owned(),
+        (maj, min) if maj > 0 => format!("sm_{maj}{min}"),
+        _ => KERNEL_ARCH.to_owned(),
     }
 }
 
@@ -179,7 +251,8 @@ fn cc_to_arch(cc: &str) -> String {
         "8.0" => "sm_80".to_owned(),
         "8.6" => "sm_86".to_owned(),
         "8.9" => "sm_89".to_owned(),
-        "10.0" => "sm_100a".to_owned(),
+        "9.0" => "sm_90a".to_owned(),
+        "10.0" | "10.3" => "sm_100a".to_owned(),
         "12.0" => "sm_120a".to_owned(),
         "12.1" => "sm_121a".to_owned(),
         other if other.starts_with("sm_") => other.to_owned(),
@@ -231,31 +304,13 @@ pub fn runtime_arch_caps() -> GpuArchCaps {
             .ok()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| cc_to_arch(&cc));
-        let (cc_major, cc_minor) = parse_cc_from_arch(&arch);
-        let sm89_mode = !(arch.starts_with("sm_120") || arch.starts_with("sm_121"));
-        let cluster16 = if sm89_mode || arch.starts_with("sm_121") {
-            false
-        } else {
-            match env::var("SIPHON_CLUSTER16").as_deref() {
-                Ok("0") => false,
-                Ok("1") => true,
-                _ => gpu_name_supports_cluster16(&name),
-            }
+        let cluster16_override = match env::var("SIPHON_CLUSTER16").as_deref() {
+            Ok("0") => Some(false),
+            Ok("1") => Some(true),
+            _ => None,
         };
-        let cublas_fallback = !matches!(
-            arch.as_str(),
-            "sm_120a" | "sm_121a" | "sm_89" | "sm_86" | "sm_80"
-        );
         let fast_math = cfg!(fast_math) || env::var("SIPHON_FAST_MATH").as_deref() == Ok("1");
-        return GpuArchCaps {
-            cc_major,
-            cc_minor,
-            sm89_mode,
-            block_scaled_mma: !sm89_mode,
-            cluster16,
-            cublas_fallback,
-            fast_math,
-        };
+        return GpuArchCaps::from_arch_and_name(&arch, &name, cluster16_override, fast_math);
     }
     GpuArchCaps::from_compile_defaults()
 }
@@ -269,6 +324,11 @@ pub fn runtime_block_scaled_mma() -> bool {
 #[must_use]
 pub(crate) fn is_sm89_mode() -> bool {
     runtime_arch_caps().sm89_mode
+}
+
+#[must_use]
+pub(crate) fn supports_pdl() -> bool {
+    runtime_arch_caps().supports_pdl()
 }
 
 #[must_use]
@@ -514,6 +574,15 @@ impl Gpu {
         } else if (self.caps.cc_major, self.caps.cc_minor) == (12, 1) || self.is_integrated {
             // DGX Spark GB10 unified LPDDR5X (~273 GB/s).
             Ok(273e9)
+        } else if self.caps.cc_major == 10 {
+            // B200 / GB200 HBM3e (~8.0 TB/s).
+            Ok(8.0e12)
+        } else if self.caps.cc_major == 9 {
+            // H100 SXM HBM3 baseline (~3.35 TB/s).
+            Ok(3.35e12)
+        } else if (self.caps.cc_major, self.caps.cc_minor) == (8, 0) {
+            // A100 80GB HBM2e (~2.0 TB/s).
+            Ok(2.0e12)
         } else {
             Ok(if self.caps.sm89_mode {
                 1.008e12
@@ -1929,7 +1998,7 @@ impl KernelArgs {
             sharedMemBytes: cfg.shared_mem_bytes,
             hStream: stream.cu_stream(),
             attrs: &raw mut attr,
-            numAttrs: u32::from(pdl && !is_sm89_mode()),
+            numAttrs: u32::from(pdl && supports_pdl()),
         };
         stream.context().bind_to_thread()?;
         // SAFETY: `params` points at one slot per kernel parameter, which outlive the call;
@@ -2078,25 +2147,85 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cc_to_arch_and_arch_name_handle_sm_121a() {
+    fn cc_to_arch_and_arch_name_handle_datacenter_and_blackwell_gpus() {
+        assert_eq!(cc_to_arch("8.0"), "sm_80");
+        assert_eq!(cc_to_arch("8.6"), "sm_86");
+        assert_eq!(cc_to_arch("8.9"), "sm_89");
+        assert_eq!(cc_to_arch("9.0"), "sm_90a");
+        assert_eq!(cc_to_arch("10.0"), "sm_100a");
+        assert_eq!(cc_to_arch("10.3"), "sm_100a");
         assert_eq!(cc_to_arch("12.0"), "sm_120a");
         assert_eq!(cc_to_arch("12.1"), "sm_121a");
-        assert_eq!(cc_to_arch("8.9"), "sm_89");
         assert_eq!(cc_to_arch("sm_121a"), "sm_121a");
-        assert_eq!(parse_cc_from_arch("sm_121a"), (12, 1));
+        assert_eq!(parse_cc_from_arch("sm_80"), (8, 0));
+        assert_eq!(parse_cc_from_arch("sm_90a"), (9, 0));
+        assert_eq!(parse_cc_from_arch("sm_100a"), (10, 0));
+        assert_eq!(parse_cc_from_arch("sm_103a"), (10, 3));
         assert_eq!(parse_cc_from_arch("sm_120a"), (12, 0));
+        assert_eq!(parse_cc_from_arch("sm_121a"), (12, 1));
 
-        let caps = GpuArchCaps {
-            cc_major: 12,
-            cc_minor: 1,
-            sm89_mode: false,
-            block_scaled_mma: true,
-            cluster16: false,
-            cublas_fallback: false,
-            fast_math: false,
-        };
+        // Ampere A100 (sm_80): no FP8, no PDL, sm89_mode=true, no block-scaled MMA.
+        let a100 = GpuArchCaps::from_arch_and_name("sm_80", "NVIDIA A100-SXM4-80GB", None, false);
+        assert!(a100.is_sm89_mode());
+        assert!(!a100.supports_fp8());
+        assert!(!a100.supports_pdl());
+        assert!(!a100.supports_wgmma());
+        assert!(!a100.supports_tmem_tcgen05());
+        assert!(!a100.supports_block_scaled_mma_sync());
+        assert!(!a100.cublas_fallback);
+        assert!(!a100.cluster16);
+
+        // Hopper H100 / H200 (sm_90a): FP8 + PDL + wgmma, sm89_mode=true (no sm_120a PTX).
+        let h100 = GpuArchCaps::from_arch_and_name("sm_90a", "NVIDIA H100 80GB HBM3", None, false);
+        assert!(h100.is_sm89_mode());
+        assert!(h100.supports_fp8());
+        assert!(h100.supports_pdl());
+        assert!(h100.supports_wgmma());
+        assert!(!h100.supports_tmem_tcgen05());
+        assert!(!h100.supports_block_scaled_mma_sync());
+        assert!(!h100.cublas_fallback);
+        assert!(!h100.cluster16);
+
+        // Blackwell Datacenter B200 (sm_100a): FP8 + PDL + tcgen05/TMEM, sm89_mode=true
+        // (must NEVER emit sm_120a block-scaled mma.sync PTX!).
+        let b200 = GpuArchCaps::from_arch_and_name("sm_100a", "NVIDIA B200", None, false);
+        assert!(b200.is_sm89_mode());
+        assert!(b200.supports_fp8());
+        assert!(b200.supports_pdl());
+        assert!(!b200.supports_wgmma());
+        assert!(b200.supports_tmem_tcgen05());
+        assert!(!b200.supports_block_scaled_mma_sync());
+        assert!(!b200.cublas_fallback);
+        assert!(!b200.cluster16);
+
+        // RTX PRO 6000 Blackwell (sm_120a): FP8 + PDL + block-scaled mma.sync + cluster16.
+        let pro6000 = GpuArchCaps::from_arch_and_name(
+            "sm_120a",
+            "NVIDIA RTX PRO 6000 Blackwell",
+            None,
+            false,
+        );
+        assert!(!pro6000.is_sm89_mode());
+        assert!(pro6000.supports_fp8());
+        assert!(pro6000.supports_pdl());
+        assert!(!pro6000.supports_wgmma());
+        assert!(!pro6000.supports_tmem_tcgen05());
+        assert!(pro6000.supports_block_scaled_mma_sync());
+        assert!(!pro6000.cublas_fallback);
+        assert!(pro6000.cluster16);
+
+        // DGX Spark GB10 (sm_121a): FP8 + PDL + block-scaled mma.sync, no cluster16.
+        let spark = GpuArchCaps::from_arch_and_name("sm_121a", "NVIDIA GB10", None, false);
+        assert!(!spark.is_sm89_mode());
+        assert!(spark.supports_fp8());
+        assert!(spark.supports_pdl());
+        assert!(spark.supports_block_scaled_mma_sync());
+        assert!(!spark.supports_tmem_tcgen05());
+        assert!(!spark.cluster16);
         if !cfg!(feature = "aot-embed") && env::var("SIPHON_CUDA_ARCH").is_err() {
-            assert_eq!(caps.arch_name(), "sm_121a");
+            assert_eq!(spark.arch_name(), "sm_121a");
+            assert_eq!(h100.arch_name(), "sm_90a");
+            assert_eq!(b200.arch_name(), "sm_100a");
         }
     }
 

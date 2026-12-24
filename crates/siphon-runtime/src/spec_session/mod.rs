@@ -24,10 +24,10 @@ pub use lookup_drafter::{
     resolve_hybrid_lookup_and_neural_with_burst, should_use_lookup_direct,
 };
 pub use verify::{
-    CascadeSpecController, DraftTokenFeatures, MicroValidator, TREE_MAX_TOP1_PROB,
-    TREE_MIN_TOP2_PROB, TreeBranch, VerifyCostModel, VerifyOutput, VerifyPolicy,
-    select_tree_branch_adaptive, select_tree_branch_with_thresholds, verify_exact_greedy,
-    verify_full_vocab_coupled, verify_proposal, verify_relaxed_acceptance,
+    CascadeSpecController, ConfidenceVerifyConfig, ConfidenceVerifyScheduler, DraftTokenFeatures,
+    MicroValidator, TREE_MAX_TOP1_PROB, TREE_MIN_TOP2_PROB, TreeBranch, VerifyCostModel,
+    VerifyOutput, VerifyPolicy, select_tree_branch_adaptive, select_tree_branch_with_thresholds,
+    verify_exact_greedy, verify_full_vocab_coupled, verify_proposal, verify_relaxed_acceptance,
 };
 
 // ---------------------------------------------------------------------------
@@ -193,6 +193,11 @@ pub struct SpecSessionStats {
     pub pipespec_submitted: u64,
     /// Number of Remote-PP verify rounds served immediately from a matching `PipeSpec` prefetch.
     pub pipespec_hits: u64,
+    /// Total low-confidence tail draft tokens trimmed before target verify by the confidence
+    /// scheduler.
+    pub tokens_trimmed_by_confidence: usize,
+    /// Number of speculative rounds where the confidence scheduler trimmed at least 1 tail token.
+    pub rounds_trimmed: usize,
 }
 
 impl SpecSessionStats {
@@ -396,14 +401,15 @@ pub struct SpecSession<T: VerifyTarget, D: Drafter<T>> {
     history: Vec<u32>,
     sampling: SamplingParams,
     verify_policy: VerifyPolicy,
+    confidence_scheduler: ConfidenceVerifyScheduler,
     rng: u64,
     anchor_tok: Option<u32>,
     stats: SpecSessionStats,
 }
 
 impl<T: VerifyTarget, D: Drafter<T>> SpecSession<T, D> {
-    /// Creates a new speculative decoding session with default greedy sampling and
-    /// [`VerifyPolicy::Exact`].
+    /// Creates a new speculative decoding session with default greedy sampling,
+    /// [`VerifyPolicy::Exact`], and adaptive confidence-scheduled verification enabled.
     #[must_use]
     pub fn new(target: T, drafter: D) -> Self {
         Self {
@@ -412,10 +418,36 @@ impl<T: VerifyTarget, D: Drafter<T>> SpecSession<T, D> {
             history: Vec::new(),
             sampling: SamplingParams::default(),
             verify_policy: VerifyPolicy::Exact,
+            confidence_scheduler: ConfidenceVerifyScheduler::new(ConfidenceVerifyConfig::from_env()),
             rng: 0x1234_5678_9abc_def0,
             anchor_tok: None,
             stats: SpecSessionStats::default(),
         }
+    }
+
+    /// Configures online confidence-scheduled variable-length verification (`MicroValidator` +
+    /// prefix-survival tail truncation before `target.forward_verify`).
+    #[must_use]
+    pub fn with_confidence_scheduler(mut self, config: ConfidenceVerifyConfig) -> Self {
+        self.confidence_scheduler = ConfidenceVerifyScheduler::new(config);
+        self
+    }
+
+    /// Updates the confidence-scheduled variable-length verification config in place.
+    pub fn set_confidence_scheduler(&mut self, config: ConfidenceVerifyConfig) {
+        self.confidence_scheduler.set_config(config);
+    }
+
+    /// Returns the active confidence-scheduled verification configuration.
+    #[must_use]
+    pub const fn confidence_scheduler_config(&self) -> &ConfidenceVerifyConfig {
+        self.confidence_scheduler.config()
+    }
+
+    /// Returns the online [`MicroValidator`] state tracked by the confidence scheduler.
+    #[must_use]
+    pub const fn confidence_validator(&self) -> &MicroValidator {
+        self.confidence_scheduler.validator()
     }
 
     /// Sets sampling parameters and PRNG seed.
@@ -475,6 +507,7 @@ impl<T: VerifyTarget, D: Drafter<T>> SpecSession<T, D> {
         self.history.clear();
         self.anchor_tok = None;
         self.stats = SpecSessionStats::default();
+        self.confidence_scheduler.reset();
         Ok(())
     }
 
@@ -548,7 +581,7 @@ impl<T: VerifyTarget, D: Drafter<T>> SpecSession<T, D> {
 
         // 2. Propose speculative draft tokens.
         let t_draft = Instant::now();
-        let proposal = self.drafter.propose(
+        let mut proposal = self.drafter.propose(
             &mut self.target,
             anchor_tok,
             start_pos,
@@ -560,6 +593,17 @@ impl<T: VerifyTarget, D: Drafter<T>> SpecSession<T, D> {
         let draft_dt_ms = t_draft.elapsed().as_secs_f64() * 1e3;
         self.stats.draft_ms += draft_dt_ms;
 
+        if proposal.is_empty() {
+            return self.run_single_fallback(anchor_tok, start_pos, true);
+        }
+
+        // 2b. Live confidence-scheduled variable-length truncation BEFORE calling target verify.
+        let (trimmed_by_conf, conf_features) =
+            self.confidence_scheduler.plan_and_trim(&mut proposal);
+        if trimmed_by_conf > 0 {
+            self.stats.tokens_trimmed_by_confidence += trimmed_by_conf;
+            self.stats.rounds_trimmed += 1;
+        }
         if proposal.is_empty() {
             return self.run_single_fallback(anchor_tok, start_pos, true);
         }
@@ -616,6 +660,8 @@ impl<T: VerifyTarget, D: Drafter<T>> SpecSession<T, D> {
             &self.sampling,
             &mut self.rng,
         )?;
+        self.confidence_scheduler
+            .observe_verified_round(&conf_features, outcome.accepted_drafts);
         let committed_primary = outcome.committed_tokens;
 
         // 5. Rollback & optional 2-branch alternate tree resolution.
@@ -959,5 +1005,227 @@ mod tests {
             .with_verify_policy(VerifyPolicy::RELAXED_DEFAULT);
         let r_out = relaxed.generate(&prompt, 16).unwrap();
         assert_eq!(r_out.len(), 16);
+    }
+
+    /// Mock target tracking the maximum verification width passed to `forward_verify`.
+    struct WidthTrackingTarget {
+        inner: MockTarget,
+        max_verify_len: usize,
+        verify_widths: Vec<usize>,
+    }
+
+    impl WidthTrackingTarget {
+        fn new(vocab: usize) -> Self {
+            Self {
+                inner: MockTarget::new(vocab),
+                max_verify_len: 0,
+                verify_widths: Vec::new(),
+            }
+        }
+    }
+
+    impl VerifyTarget for WidthTrackingTarget {
+        fn vocab_size(&self) -> usize {
+            self.inner.vocab_size()
+        }
+        fn current_pos(&self) -> usize {
+            self.inner.current_pos()
+        }
+        fn reset_target(&mut self) -> Result<()> {
+            self.max_verify_len = 0;
+            self.verify_widths.clear();
+            self.inner.reset_target()
+        }
+        fn prefill_target(
+            &mut self,
+            prompt: &[u32],
+            sampling: &SamplingParams,
+            rng: &mut u64,
+        ) -> Result<u32> {
+            self.inner.prefill_target(prompt, sampling, rng)
+        }
+        fn forward_single(
+            &mut self,
+            token: u32,
+            start_pos: usize,
+            greedy: bool,
+        ) -> Result<VerifyOutput> {
+            self.inner.forward_single(token, start_pos, greedy)
+        }
+        fn forward_verify(
+            &mut self,
+            verify_tokens: &[u32],
+            start_pos: usize,
+            want_logits: bool,
+            single_pass_tree_slot: Option<usize>,
+            pipespec_pred: Option<(&[u32], usize)>,
+        ) -> Result<VerifyOutput> {
+            self.max_verify_len = self.max_verify_len.max(verify_tokens.len());
+            self.verify_widths.push(verify_tokens.len());
+            self.inner.forward_verify(
+                verify_tokens,
+                start_pos,
+                want_logits,
+                single_pass_tree_slot,
+                pipespec_pred,
+            )
+        }
+        fn rollback_to(&mut self, new_pos: usize) -> Result<()> {
+            self.inner.rollback_to(new_pos)
+        }
+    }
+
+    /// Neural drafter proposing 6 tokens where slots 0..2 match target with high confidence
+    /// (`[0.95, 0.90]`) and tail slots 2..6 have sharply decaying confidence (`[0.20, 0.12, 0.08, 0.05]`).
+    struct DecayingConfidenceDrafter {
+        emit_full_vocab_logits: bool,
+    }
+
+    impl Drafter<WidthTrackingTarget> for DecayingConfidenceDrafter {
+        fn reset(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn propose(
+            &mut self,
+            target: &mut WidthTrackingTarget,
+            anchor_tok: u32,
+            _start_pos: usize,
+            max_remaining: usize,
+            _sampling: &SamplingParams,
+            _verify_policy: VerifyPolicy,
+            _rng: &mut u64,
+        ) -> Result<DraftProposal> {
+            let k = max_remaining.saturating_sub(1).min(6);
+            if k == 0 {
+                return Ok(DraftProposal::empty());
+            }
+            let probs_table = [0.95f32, 0.90, 0.20, 0.12, 0.08, 0.05];
+            let mut probe = target.inner.history.clone();
+            probe.push(anchor_tok);
+            let mut tokens = Vec::with_capacity(k);
+            let mut top1_probs = Vec::with_capacity(k);
+            let mut full_logits = Vec::with_capacity(k);
+            for (i, &p1) in probs_table.iter().enumerate().take(k) {
+                let row = target.inner.logits_for_prefix(&probe);
+                let exact = crate::host_sampling::argmax_f32(&row);
+                // High-confidence prefix matches target; low-confidence tail diverges.
+                let tok = if i < 2 {
+                    exact
+                } else {
+                    (exact + 5) % (target.inner.vocab as u32)
+                };
+                tokens.push(tok);
+                top1_probs.push(p1);
+                if self.emit_full_vocab_logits {
+                    full_logits.push(row);
+                }
+                probe.push(tok);
+            }
+            Ok(DraftProposal {
+                tokens,
+                source: DraftSource::DSpark,
+                logits: if self.emit_full_vocab_logits {
+                    DraftLogits::FullVocab(full_logits)
+                } else {
+                    DraftLogits::None
+                },
+                tree_branch: None,
+                top1_probs,
+                tile_cap: 6,
+                pipespec_pred_b: None,
+                is_lookup_burst: false,
+            })
+        }
+    }
+
+    #[test]
+    fn confidence_scheduler_trims_low_confidence_tail_losslessly_greedy_and_stochastic() {
+        let prompt = vec![1u32, 2, 3, 4, 8, 15, 25];
+
+        // 1. Plain greedy reference.
+        let mut plain = SpecSession::new(MockTarget::new(32), NoopDrafter);
+        let plain_out = plain.generate(&prompt, 24).unwrap();
+
+        // 2. Untrimmed greedy verify (confidence scheduler disabled): verifies full width = 7 (1 + 6).
+        let mut untrimmed = SpecSession::new(
+            WidthTrackingTarget::new(32),
+            DecayingConfidenceDrafter {
+                emit_full_vocab_logits: false,
+            },
+        )
+        .with_confidence_scheduler(ConfidenceVerifyConfig::disabled());
+        let untrimmed_out = untrimmed.generate(&prompt, 24).unwrap();
+        assert_eq!(untrimmed_out, plain_out);
+        assert_eq!(untrimmed.stats().tokens_trimmed_by_confidence, 0);
+        assert_eq!(untrimmed.stats().rounds_trimmed, 0);
+        assert_eq!(untrimmed.target.max_verify_len, 7);
+
+        // 3. Confidence-scheduled greedy verify: trims tail slots whose survival drops below 0.25
+        //    (S = [1.0, 0.95, 0.855, 0.171, ...], so slots >= 2 are trimmed -> verify width <= 3)
+        //    while staying 100% bit-exact with plain greedy decode!
+        let conf_cfg = ConfidenceVerifyConfig {
+            enabled: true,
+            min_survival_prob: 0.25,
+            min_token_prob: 0.25,
+            min_draft_tokens: 1,
+            use_micro_validator: true,
+            min_calibration_obs: 12,
+            ..ConfidenceVerifyConfig::default()
+        };
+        let mut trimmed = SpecSession::new(
+            WidthTrackingTarget::new(32),
+            DecayingConfidenceDrafter {
+                emit_full_vocab_logits: false,
+            },
+        )
+        .with_confidence_scheduler(conf_cfg.clone());
+        let trimmed_out = trimmed.generate(&prompt, 24).unwrap();
+        assert_eq!(
+            trimmed_out, plain_out,
+            "confidence-scheduled greedy verify must be 100% bit-exact vs plain decode"
+        );
+        assert!(
+            trimmed.stats().tokens_trimmed_by_confidence > 0,
+            "expected tail tokens trimmed, got {:?}",
+            trimmed.stats()
+        );
+        assert!(
+            trimmed.stats().rounds_trimmed > 0,
+            "expected rounds_trimmed > 0, got {:?}",
+            trimmed.stats()
+        );
+        assert!(
+            trimmed.target.max_verify_len <= 3,
+            "expected dynamically reduced verify width <= 3 (vs 7 untrimmed), got {} ({:?})",
+            trimmed.target.max_verify_len,
+            trimmed.target.verify_widths
+        );
+        assert!(
+            trimmed.confidence_validator().observations() > 0,
+            "expected online MicroValidator to observe verified outcomes"
+        );
+
+        // 4. Coupled stochastic verify with FullVocab logits: trims tokens & FullVocab rows in
+        //    lockstep with zero errors and exact coupled rejection sampling on the retained prefix.
+        let sampling = SamplingParams {
+            temperature: 0.8,
+            top_k: 8,
+            top_p: 0.95,
+            min_p: 0.0,
+            ..SamplingParams::default()
+        };
+        let mut stoch = SpecSession::new(
+            WidthTrackingTarget::new(32),
+            DecayingConfidenceDrafter {
+                emit_full_vocab_logits: true,
+            },
+        )
+        .with_sampling(sampling, 77)
+        .with_confidence_scheduler(conf_cfg.clone());
+        let stoch_out = stoch.generate(&prompt, 20).unwrap();
+        assert_eq!(stoch_out.len(), 20);
+        assert!(stoch.stats().tokens_trimmed_by_confidence > 0);
+        assert!(stoch.stats().rounds_trimmed > 0);
+        assert!(stoch.target.max_verify_len <= 3);
     }
 }

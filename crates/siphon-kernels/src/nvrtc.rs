@@ -163,7 +163,10 @@ pub fn compile_cubin_nvrtc(
     if !matches!(arch, "sm_120a" | "sm_121a") {
         opts.push("-DSIPHON_SM89=1".to_owned());
     }
-    if !matches!(arch, "sm_120a" | "sm_121a" | "sm_89" | "sm_86" | "sm_80") {
+    if !matches!(
+        arch,
+        "sm_120a" | "sm_121a" | "sm_100a" | "sm_103a" | "sm_90a" | "sm_89" | "sm_86" | "sm_80"
+    ) {
         opts.push("-DSIPHON_CUBLAS_FALLBACK=1".to_owned());
     }
     if fast_math {

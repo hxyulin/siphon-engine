@@ -567,6 +567,14 @@ pub fn canonical_bundle_spec_for_arch_spec(
                         ..
                     }
                 )
+            ) || matches!(
+                &layer.ffn,
+                Some(FfnSpec::Moe {
+                    router: RouterKind::SigmoidBias { n_group, .. },
+                    norm_topk_prob,
+                    top_k,
+                    ..
+                }) if *n_group > 1 || (!*norm_topk_prob && *top_k > 1)
             )
         });
 

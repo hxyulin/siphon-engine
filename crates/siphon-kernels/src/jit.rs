@@ -776,7 +776,10 @@ fn compile_cuda_cubin_nvcc(
     if !matches!(arch, "sm_120a" | "sm_121a") {
         cmd.arg("-DSIPHON_SM89=1");
     }
-    if !matches!(arch, "sm_120a" | "sm_121a" | "sm_89" | "sm_86" | "sm_80") {
+    if !matches!(
+        arch,
+        "sm_120a" | "sm_121a" | "sm_100a" | "sm_103a" | "sm_90a" | "sm_89" | "sm_86" | "sm_80"
+    ) {
         cmd.arg("-DSIPHON_CUBLAS_FALLBACK=1");
     }
     if fast_math {

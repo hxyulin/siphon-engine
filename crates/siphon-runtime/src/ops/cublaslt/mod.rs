@@ -316,8 +316,10 @@ impl CublasLt {
         let workspace = stream
             .alloc_zeros::<u8>(workspace_bytes)
             .context("allocating cuBLASLt workspace")?;
-        let has_fp8_outer_vec = probe_fp8_support(handle, workspace_bytes, true);
-        let has_fp8_tensor = has_fp8_outer_vec || probe_fp8_support(handle, workspace_bytes, false);
+        let arch_has_fp8 = major > 8 || (major == 8 && minor >= 9);
+        let has_fp8_outer_vec = arch_has_fp8 && probe_fp8_support(handle, workspace_bytes, true);
+        let has_fp8_tensor = arch_has_fp8
+            && (has_fp8_outer_vec || probe_fp8_support(handle, workspace_bytes, false));
         let x_q = stream
             .alloc_zeros::<u8>(16)
             .context("allocating initial cuBLASLt FP8 input scratch")?;

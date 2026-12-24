@@ -120,6 +120,10 @@ struct Args {
     /// Without this value, the planner probes with nvidia-smi or assumes an idle 32 GB RTX 5090.
     #[arg(long, value_name = "GIB", value_parser = gib_bytes::<false>, allow_negative_numbers = true)]
     free: Option<usize>,
+    /// Plan for a preset datacenter/workstation GPU profile instead of probing local hardware
+    /// (`a100-80gb`, `h100-sxm`, `h200-sxm`, `b200-sxm`, `rtx-pro-6000`, optionally `Nx<profile>`).
+    #[arg(long, value_name = "PROFILE")]
+    gpu: Option<String>,
     /// Start at this many KV cache positions. Defaults to the most that fit.
     #[arg(long, value_name = "POSITIONS")]
     context: Option<usize>,
@@ -161,8 +165,17 @@ struct Args {
 }
 
 impl Args {
+    fn resolve_device(&self) -> anyhow::Result<Device> {
+        if let Some(raw_gpu) = self.gpu.as_deref() {
+            let (_, profile) = device::parse_gpu_profile_spec(raw_gpu)?;
+            Device::from_profile(profile, self.free)
+        } else {
+            Device::detect(self.free)
+        }
+    }
+
     fn load_plan(&self) -> anyhow::Result<App> {
-        let device = Device::detect(self.free)?;
+        let device = self.resolve_device()?;
         let vision = if self.vision {
             let config = siphon::vision::VisionConfig::load(&self.model)?;
             Some(VisionInputs {
@@ -234,7 +247,12 @@ pub fn run(mut matches: ArgMatches) -> anyhow::Result<()> {
     if force_cluster {
         let spec = siphon::DecoderArchSpec::from_hf_config_json(&args.model)?;
         let cpu_ram_bytes = placement::parse_cpu_ram_arg(&args.cpu_ram)?;
-        let mut hosts = placement::build_local_host_hardware(cpu_ram_bytes);
+        let mut hosts = if let Some(raw_gpu) = args.gpu.as_deref() {
+            let (count, profile) = device::parse_gpu_profile_spec(raw_gpu)?;
+            placement::build_profile_host_hardware(profile, count, cpu_ram_bytes)
+        } else {
+            placement::build_local_host_hardware(cpu_ram_bytes)
+        };
         hosts.extend(placement::parse_peer_hardware_specs(&args.peer_specs)?);
         let objective = placement::parse_placement_objective(&args.objective)?;
         let ctx = args.context.unwrap_or(32_768);
@@ -301,7 +319,7 @@ pub fn run(mut matches: ArgMatches) -> anyhow::Result<()> {
 }
 
 fn print_arch_summary(args: &Args, model_config: &ModelConfig) -> anyhow::Result<()> {
-    let device = Device::detect(args.free)?;
+    let device = args.resolve_device()?;
     let checkpoint = Checkpoint::open(&args.model)?;
     let total_bytes: usize = checkpoint.tensors().map(|(_, t)| t.byte_len()).sum();
     let host_bytes: usize = checkpoint

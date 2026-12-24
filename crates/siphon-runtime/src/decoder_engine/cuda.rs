@@ -11,12 +11,7 @@
 //! - Optional `DFlash-2` speculative drafter with GPU coupled rejection sampling,
 //! - Optional `MuseGlimmerVisionCuda` multimodal perception attachment.
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::Path,
-    sync::Arc,
-    time::Instant,
-};
+use std::{collections::BTreeSet, path::Path, sync::Arc, time::Instant};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use cudarc::driver::{
@@ -36,8 +31,8 @@ use crate::{
     decoder_engine::{
         DEFAULT_DECODER_PREFILL_CHUNK, DecoderBackend, DecoderKvAddressing, DecoderLoadOptions,
         EncodedVisionBatch, GenericDecoderEngine, MAX_DECODER_LOGIT_ROWS, StageInput, StageRange,
-        apply_rope_and_kv_append_host, bf16_logits_to_f32_host, cpu::sigmoid_bias_grouped_topk_cpu,
-        detect_loaded_weight_precisions, is_plus_one_norm, norm_plus_one_flag, run_gqa_attn_host,
+        bf16_logits_to_f32_host, cpu::sigmoid_bias_grouped_topk_cpu,
+        detect_loaded_weight_precisions, norm_plus_one_flag,
     },
     dflash2_generic::{Dflash2DraftStep, Dflash2Spec, Dflash2VerifyOutcome},
     gpu::{Gpu, GraphCache, KernelArgs, capture_graph, load_module},
@@ -46,20 +41,24 @@ use crate::{
         GenericAttnWeights, GenericDenseFfnWeights, GenericFfnWeights, GenericLayerWeights,
         GenericMixerWeights, LayerKvCache, LinearWeight, Nvfp4Linear, StackedExpertWeights,
     },
-    lora::{LoraAdapter, LoraTargetModule, active_mask_runs},
+    lora::{LoraAdapter, LoraTargetModule},
     muse_glimmer_vision::MuseGlimmerVisionCuda,
-    weight_loader::{HostEmbedTable, load_nvfp4_linear},
 };
 
 use super::common::{
-    AttnGeom, DecoderDimSummary, DecoderScratchSizes, LoadedDecoderWeights,
-    allocate_layer_kv_caches, can_use_gpu_nvfp4_embed, copy_layer_kv_snapshot_to_host,
-    decoder_weight_bytes, first_of_slot_run, load_and_validate_dense_gqa_spec,
-    load_decoder_core_weights_sharded, mamba_snapshot_layout, need_sep_mlp,
-    open_decoder_checkpoint, resolve_stage, restore_layer_kv_snapshot_from_host,
-    swa_snapshot_layout,
+    AttnGeom, DecoderDimSummary, DecoderScratchSizes, DeviceEmbedTable, GdpGeom,
+    LoadedDecoderWeights, allocate_layer_kv_caches, copy_layer_kv_snapshot_to_host,
+    decoder_weight_bytes, first_of_slot_run, impl_decoder_backend_basics, is_full_rope,
+    load_and_validate_dense_gqa_spec, load_decoder_core_weights_sharded, lora_needs_sep_mlp,
+    mamba_snapshot_layout, need_sep_mlp, open_decoder_checkpoint, resolve_logits_rows,
+    resolve_stage, restore_layer_kv_snapshot_from_host, run_host_kv_and_attn_slices,
+    swa_snapshot_layout, validate_read_hidden_bf16,
 };
 use super::dflash_cuda::{Dflash2CudaState, DflashCudaCtx, DflashCudaKernels, DflashVerifyScratch};
+use super::layer_plan::{
+    DeviceLoraState, KvSlotSlice, KvSlotSlices, PostFfnNormPlan, PostMixerNormPlan,
+    can_use_gpu_qk_128, plan_post_ffn_norm, plan_post_mixer_norm, resolve_monolithic_bf16_kv_mut,
+};
 use super::mistral5_cpu::embed_wide_init_cpu;
 use super::mistral5_cuda::Mistral5CudaOps;
 use super::tp_cuda::TpCudaComm;
@@ -76,12 +75,6 @@ enum PrefillPrecision {
     W4a8,
     /// Blackwell `sm_120a` NVFP4 block-scaled activations (W4A4 MMA).
     W4a4,
-}
-
-/// Target embedding table residency on CUDA (host-resident by default for 0 B VRAM).
-pub(super) enum CudaEmbedTable {
-    Host(HostEmbedTable),
-    GpuNvfp4(Nvfp4Linear<CudaSlice<u8>>),
 }
 
 /// Cache key for persistent CUDA graphs covering the full decode/verify forward pass +
@@ -159,6 +152,7 @@ pub(super) struct GenericCudaKernels {
     pub(super) argmax_f32: CudaFunction,
     pub(super) router_gemm_bf16_f32: Option<CudaFunction>,
     pub(super) moe_router_sigmoid_bias: Option<CudaFunction>,
+    pub(super) moe_router_group_topk: Option<CudaFunction>,
     pub(super) moe_bf16_w1_relu2: Option<CudaFunction>,
     pub(super) moe_nvfp4_w1_relu2: Option<CudaFunction>,
     pub(super) moe_bf16_down_combine: Option<CudaFunction>,
@@ -277,6 +271,7 @@ impl GenericCudaKernels {
             argmax_f32: f("laminar_argmax_f32")?,
             router_gemm_bf16_f32,
             moe_router_sigmoid_bias: opt("laminar_moe_router_sigmoid_bias_topk")?,
+            moe_router_group_topk: opt("laminar_moe_router_group_topk")?,
             moe_bf16_w1_relu2: opt("laminar_moe_bf16_w1_relu2")?,
             moe_nvfp4_w1_relu2: opt("laminar_moe_nvfp4_w1_relu2")?,
             moe_bf16_down_combine: opt("laminar_moe_bf16_down_combine")?,
@@ -287,87 +282,6 @@ impl GenericCudaKernels {
             dflash,
             _module: module,
         })
-    }
-}
-
-struct CudaLoraPair {
-    a: CudaSlice<u8>,
-    b_scaled: CudaSlice<u8>,
-    in_features: usize,
-    out_features: usize,
-    padded_rank: usize,
-    scale: f32,
-}
-
-struct CudaLoraState {
-    pairs: BTreeMap<(usize, LoraTargetModule), CudaLoraPair>,
-    mid: CudaSlice<u8>,
-    delta: CudaSlice<u8>,
-    total_bytes: usize,
-}
-
-impl CudaLoraState {
-    fn from_adapter(
-        stream: &Arc<CudaStream>,
-        adapter: &LoraAdapter,
-        stage: StageRange,
-        max_chunk: usize,
-    ) -> Result<Self> {
-        let mut pairs = BTreeMap::new();
-        let mut max_padded_rank = 0usize;
-        let mut max_out_dim = 0usize;
-        let mut weight_bytes = 0usize;
-
-        for ((layer, module), pair) in &adapter.layers {
-            if *layer < stage.start_layer || *layer >= stage.end_layer {
-                continue;
-            }
-            if !matches!(
-                module,
-                LoraTargetModule::QProj
-                    | LoraTargetModule::KProj
-                    | LoraTargetModule::VProj
-                    | LoraTargetModule::OProj
-                    | LoraTargetModule::GateProj
-                    | LoraTargetModule::UpProj
-                    | LoraTargetModule::DownProj
-            ) {
-                continue;
-            }
-            let (padded_rank, a_bytes, b_bytes) = pair.to_padded_bf16_bytes(32);
-            let a = stream.clone_htod(&a_bytes)?;
-            let b_scaled = stream.clone_htod(&b_bytes)?;
-            weight_bytes += a_bytes.len() + b_bytes.len();
-            max_padded_rank = max_padded_rank.max(padded_rank);
-            max_out_dim = max_out_dim.max(pair.out_features);
-            pairs.insert(
-                (*layer, module.clone()),
-                CudaLoraPair {
-                    a,
-                    b_scaled,
-                    in_features: pair.in_features,
-                    out_features: pair.out_features,
-                    padded_rank,
-                    scale: pair.scale,
-                },
-            );
-        }
-
-        let mid_bytes = (max_chunk * max_padded_rank * 2).max(16);
-        let delta_bytes = (max_chunk * max_out_dim * 2).max(16);
-        let mid = stream.alloc_zeros::<u8>(mid_bytes)?;
-        let delta = stream.alloc_zeros::<u8>(delta_bytes)?;
-        stream.synchronize()?;
-        Ok(Self {
-            pairs,
-            mid,
-            delta,
-            total_bytes: weight_bytes + mid_bytes + delta_bytes,
-        })
-    }
-
-    fn has_module(&self, layer: usize, module: &LoraTargetModule) -> bool {
-        self.pairs.contains_key(&(layer, module.clone()))
     }
 }
 
@@ -383,7 +297,7 @@ pub struct CudaDecoderBackend {
     mg_cfg: Option<MuseGlimmerConfig>,
     kernels: GenericCudaKernels,
     ml5: Option<Mistral5CudaOps>,
-    embed_tokens: Option<CudaEmbedTable>,
+    embed_tokens: Option<DeviceEmbedTable<CudaSlice<u8>>>,
     layers: Vec<GenericLayerWeights<CudaSlice<u8>>>,
     final_norm: Option<CudaSlice<u8>>,
     final_read_logit: Option<[f32; 4]>,
@@ -452,7 +366,7 @@ pub struct CudaDecoderBackend {
     tp_comm: Option<(usize, Arc<TpCudaComm>)>,
     dflash: Option<Dflash2CudaState>,
     vision: Option<MuseGlimmerVisionCuda>,
-    lora: Option<CudaLoraState>,
+    lora: Option<DeviceLoraState<CudaSlice<u8>>>,
     lora_token_mask: Option<Vec<bool>>,
 }
 
@@ -523,7 +437,9 @@ impl GenericCudaDecoderModel {
         // Only check static Muse Glimmer budget on full single-GPU deployments with host embeddings.
         if !b.stage.is_full()
             || b.tp_comm.is_some()
-            || matches!(b.embed_tokens, Some(CudaEmbedTable::GpuNvfp4(_)))
+            || b.embed_tokens
+                .as_ref()
+                .is_some_and(DeviceEmbedTable::is_gpu_nvfp4)
         {
             return Ok(());
         }
@@ -668,28 +584,15 @@ impl CudaDecoderBackend {
         let (index, scheme) = open_decoder_checkpoint(model_dir, &full_spec)?;
 
         let h = spec.hidden;
-        let embed_name = scheme.embed_name();
         let want_gpu_embed = std::env::var("SIPHON_CUDA_GPU_EMBED").ok().as_deref() == Some("1");
-        let embed_tokens = if stage.has_embed {
-            if want_gpu_embed && can_use_gpu_nvfp4_embed(&index, &full_spec, &embed_name) {
-                Some(CudaEmbedTable::GpuNvfp4(load_nvfp4_linear(
-                    &index,
-                    stream,
-                    &embed_name,
-                    spec.vocab,
-                    h,
-                )?))
-            } else {
-                Some(CudaEmbedTable::Host(HostEmbedTable::load(
-                    &index,
-                    &embed_name,
-                    spec.vocab,
-                    h,
-                )?))
-            }
-        } else {
-            None
-        };
+        let embed_tokens = DeviceEmbedTable::load_for_stage(
+            &index,
+            stream,
+            &full_spec,
+            &scheme,
+            stage,
+            want_gpu_embed,
+        )?;
 
         let dims = DecoderDimSummary::from_spec_range(&spec, stage, opts.kv_mode);
         let LoadedDecoderWeights {
@@ -704,22 +607,21 @@ impl CudaDecoderBackend {
             .lora_dir
             .map(|p| LoraAdapter::load(p, opts.lora_scale))
             .transpose()?;
-        let lora_needs_sep_mlp = lora_adapter.as_ref().is_some_and(|la| {
-            la.layers
-                .keys()
-                .any(|(_, m)| matches!(m, LoraTargetModule::GateProj | LoraTargetModule::UpProj))
-        });
+        let lora_needs_sep_mlp = lora_needs_sep_mlp(lora_adapter.as_ref());
 
         let (layers_nvfp4, has_bf16) = detect_loaded_weight_precisions(&layers, lm_head.as_ref());
-        let include_nvfp4_embed = matches!(embed_tokens, Some(CudaEmbedTable::GpuNvfp4(_)));
+        let include_nvfp4_embed = embed_tokens
+            .as_ref()
+            .is_some_and(DeviceEmbedTable::is_gpu_nvfp4);
         let has_nvfp4 = layers_nvfp4 || include_nvfp4_embed;
 
-        // Exact k256 Split-K W4A16 is default for decode on both sm_120a and sm_89; Blackwell
-        // QAT-exact W4A4 prefill is default on sm_120a (opt-out via SIPHON_MG_W4A4_PREFILL=0);
-        // Ada W4A8 FP8-accum prefill is default on sm_89+ when W4A4 prefill is off (opt-out via
-        // SIPHON_MG_W4A8_PREFILL=0); full W4A4 remains opt-in via SIPHON_MG_W4A4=1.
+        // Exact k256 Split-K W4A16 is default for decode across sm_80/sm_86/sm_89/sm_90a/sm_100a/sm_120a;
+        // Blackwell sm_120a QAT-exact W4A4 prefill is default on sm_120+ (opt-out via SIPHON_MG_W4A4_PREFILL=0);
+        // FP8-accum W4A8 prefill is default on sm_89+/sm_90a/sm_100a when W4A4 prefill is off
+        // (cleanly disabled on Ampere sm_80/sm_86 via `caps.supports_fp8()`; opt-out via SIPHON_MG_W4A8_PREFILL=0);
+        // full W4A4 remains opt-in via SIPHON_MG_W4A4=1.
         let caps = gpu.arch_caps();
-        let supports_fp8 = caps.cc_major > 8 || (caps.cc_major == 8 && caps.cc_minor >= 9);
+        let supports_fp8 = caps.supports_fp8();
         let use_w4a4 = has_nvfp4
             && caps.block_scaled_mma
             && std::env::var("SIPHON_MG_W4A4").ok().as_deref() == Some("1");
@@ -818,8 +720,11 @@ impl CudaDecoderBackend {
             .transpose()?;
         let lora = lora_adapter
             .as_ref()
-            .map(|adapter| CudaLoraState::from_adapter(stream, adapter, stage, max_chunk))
+            .map(|adapter| DeviceLoraState::from_adapter(stream, adapter, stage, max_chunk))
             .transpose()?;
+        if lora.is_some() {
+            stream.synchronize()?;
+        }
         if let Some(df) = dflash.as_ref() {
             ensure!(
                 df.cfg.block_size <= logit_rows,
@@ -828,14 +733,12 @@ impl CudaDecoderBackend {
             );
         }
 
-        let embed_gpu_bytes = match embed_tokens.as_ref() {
-            Some(CudaEmbedTable::GpuNvfp4(e)) => e.byte_len(),
-            Some(CudaEmbedTable::Host(_)) | None => 0,
-        };
-        let embed_host_bytes = match embed_tokens.as_ref() {
-            Some(CudaEmbedTable::Host(t)) => t.host_byte_len(),
-            Some(CudaEmbedTable::GpuNvfp4(_)) | None => 0,
-        };
+        let embed_gpu_bytes = embed_tokens
+            .as_ref()
+            .map_or(0, DeviceEmbedTable::gpu_byte_len);
+        let embed_host_bytes = embed_tokens
+            .as_ref()
+            .map_or(0, DeviceEmbedTable::host_byte_len);
         let target_weight_bytes = decoder_weight_bytes(
             embed_gpu_bytes,
             &layers,
@@ -955,17 +858,10 @@ impl CudaDecoderBackend {
                     if !matches!(lspec.ffn, Some(FfnSpec::DenseSwiGlu { .. })) {
                         return false;
                     }
-                    let full_rope = matches!(
-                        *pos_enc,
-                        PosEncSpec::Rope {
-                            partial_rotary_factor,
-                            ..
-                        } if (partial_rotary_factor - 1.0).abs() < 1e-6
-                    );
                     head_dim == 128
                         && (n_q / n_kv) <= 16
                         && matches!(qk_norm, QkNormSpec::Weightless { .. })
-                        && (matches!(pos_enc, PosEncSpec::None) || full_rope)
+                        && (matches!(pos_enc, PosEncSpec::None) || is_full_rope(pos_enc))
                 });
 
         let tp_note = if tp.is_sharded() {
@@ -979,9 +875,11 @@ impl CudaDecoderBackend {
             String::new()
         };
         eprintln!(
-            "[generic-cuda] loaded {} on GPU {} ({tp_note}layers {}..{}/{}, {} canonical laminar_* kernels, kv={:?} {:.2} GiB, {:.2} GiB VRAM weights, {:.1} MiB host embed, prefill={:?}, graph={}) in {:.2}s",
+            "[generic-cuda] loaded {} on GPU {} (arch={}, pdl={}, {tp_note}layers {}..{}/{}, {} canonical laminar_* kernels, kv={:?} {:.2} GiB, {:.2} GiB VRAM weights, {:.1} MiB host embed, prefill={:?}, graph={}) in {:.2}s",
             spec.arch_name,
             gpu.ordinal(),
+            caps.arch_name(),
+            caps.supports_pdl(),
             stage.start_layer,
             stage.end_layer,
             stage.total_layers,
@@ -1236,7 +1134,7 @@ impl CudaDecoderBackend {
             .as_ref()
             .context("StageInput::Tokens sent to a CUDA stage without embed_tokens")?;
         match embed {
-            CudaEmbedTable::Host(host_embed) => {
+            DeviceEmbedTable::Host(host_embed) => {
                 let emb_bytes = n_toks * h * 2;
                 host_embed.gather_rows_to_bf16_bytes(
                     tokens,
@@ -1249,7 +1147,7 @@ impl CudaDecoderBackend {
                     &mut self.residual.slice_mut(0..emb_bytes),
                 )?;
             }
-            CudaEmbedTable::GpuNvfp4(emb) => {
+            DeviceEmbedTable::GpuNvfp4(emb) => {
                 let func = self
                     .kernels
                     .embed_nvfp4
@@ -1544,161 +1442,135 @@ impl CudaDecoderBackend {
         let stream = self.gpu.stream();
         let h = self.spec.hidden;
         let n_elems_h = (n_toks * h) as u32;
-        let global_l = self.stage.start_layer + local_l;
-        let lspec = &self.spec.layers[global_l];
-        let lw = &self.layers[local_l];
-        let has_ffn = lspec.ffn.is_some();
-        let pre_ffn_spec = lspec.pre_ffn_norm.unwrap_or(self.spec.final_norm);
-        let pre_ffn_w = lw.pre_ffn_norm.as_ref().or(lw.post_attn_norm.as_ref());
-
-        if has_ffn
-            && let (Some(post_attn), Some(post_attn_w), Some(pre_ffn_w_buf)) = (
-                lspec.post_mixer_norm,
-                lw.post_attn_norm.as_ref(),
-                lw.pre_ffn_norm.as_ref(),
-            )
-            && is_plus_one_norm(post_attn.kind)
-            && is_plus_one_norm(pre_ffn_spec.kind)
-        {
-            return launch_post_norm_add_rmsnorm(
+        match plan_post_mixer_norm(&self.spec, self.stage, &self.layers, local_l)? {
+            PostMixerNormPlan::FusedPlusOne {
+                post_eps,
+                post_w,
+                pre_ffn_eps,
+                pre_ffn_w,
+            } => launch_post_norm_add_rmsnorm(
                 stream,
                 &self.kernels.post_norm_add_rmsnorm,
                 self.residual.device_ptr(stream).0,
                 self.sub_out.device_ptr(stream).0,
-                post_attn_w.device_ptr(stream).0,
-                pre_ffn_w_buf.device_ptr(stream).0,
+                post_w.device_ptr(stream).0,
+                pre_ffn_w.device_ptr(stream).0,
                 self.normed.device_ptr(stream).0,
-                post_attn.eps,
-                pre_ffn_spec.eps,
+                post_eps,
+                pre_ffn_eps,
                 h as u32,
                 n_toks as u32,
                 1,
-            );
+            ),
+            PostMixerNormPlan::Separate { post, pre_ffn } => {
+                if let Some((post_attn, post_attn_w)) = post {
+                    launch_rmsnorm(
+                        stream,
+                        &self.kernels.rmsnorm_bf16,
+                        self.sub_out.device_ptr(stream).0,
+                        post_attn_w.device_ptr(stream).0,
+                        self.normed.device_ptr(stream).0,
+                        post_attn.eps,
+                        h as u32,
+                        n_toks as u32,
+                        norm_plus_one_flag(post_attn.kind),
+                    )?;
+                    launch_add_inplace(
+                        stream,
+                        &self.kernels.add_inplace_bf16,
+                        self.residual.device_ptr(stream).0,
+                        self.normed.device_ptr(stream).0,
+                        n_elems_h,
+                    )?;
+                } else {
+                    launch_add_inplace(
+                        stream,
+                        &self.kernels.add_inplace_bf16,
+                        self.residual.device_ptr(stream).0,
+                        self.sub_out.device_ptr(stream).0,
+                        n_elems_h,
+                    )?;
+                }
+                if let Some((pre_ffn_spec, pre_ffn_w)) = pre_ffn {
+                    launch_rmsnorm(
+                        stream,
+                        &self.kernels.rmsnorm_bf16,
+                        self.residual.device_ptr(stream).0,
+                        pre_ffn_w.device_ptr(stream).0,
+                        self.normed.device_ptr(stream).0,
+                        pre_ffn_spec.eps,
+                        h as u32,
+                        n_toks as u32,
+                        norm_plus_one_flag(pre_ffn_spec.kind),
+                    )?;
+                }
+                Ok(())
+            }
         }
-        if let (Some(post_attn), Some(post_attn_w)) =
-            (lspec.post_mixer_norm, lw.post_attn_norm.as_ref())
-        {
-            launch_rmsnorm(
-                stream,
-                &self.kernels.rmsnorm_bf16,
-                self.sub_out.device_ptr(stream).0,
-                post_attn_w.device_ptr(stream).0,
-                self.normed.device_ptr(stream).0,
-                post_attn.eps,
-                h as u32,
-                n_toks as u32,
-                norm_plus_one_flag(post_attn.kind),
-            )?;
-            launch_add_inplace(
-                stream,
-                &self.kernels.add_inplace_bf16,
-                self.residual.device_ptr(stream).0,
-                self.normed.device_ptr(stream).0,
-                n_elems_h,
-            )?;
-        } else {
-            launch_add_inplace(
-                stream,
-                &self.kernels.add_inplace_bf16,
-                self.residual.device_ptr(stream).0,
-                self.sub_out.device_ptr(stream).0,
-                n_elems_h,
-            )?;
-        }
-        if has_ffn {
-            let pre_ffn_w =
-                pre_ffn_w.context("FFN layer requires pre_ffn_norm or post_attn_norm")?;
-            launch_rmsnorm(
-                stream,
-                &self.kernels.rmsnorm_bf16,
-                self.residual.device_ptr(stream).0,
-                pre_ffn_w.device_ptr(stream).0,
-                self.normed.device_ptr(stream).0,
-                pre_ffn_spec.eps,
-                h as u32,
-                n_toks as u32,
-                norm_plus_one_flag(pre_ffn_spec.kind),
-            )?;
-        }
-        Ok(())
     }
 
     fn launch_post_ffn_and_next_norm(&self, local_l: usize, n_toks: usize) -> Result<bool> {
         let stream = self.gpu.stream();
         let h = self.spec.hidden;
         let n_elems_h = (n_toks * h) as u32;
-        let global_l = self.stage.start_layer + local_l;
-        let lspec = &self.spec.layers[global_l];
-        let lw = &self.layers[local_l];
-        let pre_mixer = lspec.pre_mixer_norm.unwrap_or(self.spec.final_norm);
-        // Never fuse across pipeline stage boundaries: only fuse when `local_l + 1 < self.layers.len()`.
-        let has_next_mixer_norm =
-            local_l + 1 < self.layers.len() && self.layers[local_l + 1].input_norm.is_some();
-        let next_pre_mixer = has_next_mixer_norm.then(|| {
-            self.spec.layers[global_l + 1]
-                .pre_mixer_norm
-                .unwrap_or(self.spec.final_norm)
-        });
-        if let (Some(post_ffn), Some(post_ffn_w)) = (lspec.post_ffn_norm, lw.post_ffn_norm.as_ref())
-            && is_plus_one_norm(post_ffn.kind)
-            && next_pre_mixer.is_none_or(|n| is_plus_one_norm(n.kind))
-        {
-            let next_w = if let Some(nw) = self
-                .layers
-                .get(local_l + 1)
-                .and_then(|x| x.input_norm.as_ref())
-            {
-                nw.device_ptr(stream).0
-            } else {
-                post_ffn_w.device_ptr(stream).0
-            };
-            let next_eps = next_pre_mixer.map_or(pre_mixer.eps, |n| n.eps);
-            launch_post_norm_add_rmsnorm(
-                stream,
-                &self.kernels.post_norm_add_rmsnorm,
-                self.residual.device_ptr(stream).0,
-                self.sub_out.device_ptr(stream).0,
-                post_ffn_w.device_ptr(stream).0,
-                next_w,
-                self.normed.device_ptr(stream).0,
-                post_ffn.eps,
+        match plan_post_ffn_norm(&self.spec, self.stage, &self.layers, local_l) {
+            PostFfnNormPlan::FusedPlusOne {
+                post_eps,
+                post_w,
                 next_eps,
-                h as u32,
-                n_toks as u32,
-                u32::from(has_next_mixer_norm),
-            )?;
-            return Ok(has_next_mixer_norm);
+                next_w,
+                fuse_next,
+            } => {
+                launch_post_norm_add_rmsnorm(
+                    stream,
+                    &self.kernels.post_norm_add_rmsnorm,
+                    self.residual.device_ptr(stream).0,
+                    self.sub_out.device_ptr(stream).0,
+                    post_w.device_ptr(stream).0,
+                    next_w.device_ptr(stream).0,
+                    self.normed.device_ptr(stream).0,
+                    post_eps,
+                    next_eps,
+                    h as u32,
+                    n_toks as u32,
+                    u32::from(fuse_next),
+                )?;
+                Ok(fuse_next)
+            }
+            PostFfnNormPlan::Separate {
+                post: Some((post_ffn, post_ffn_w)),
+            } => {
+                launch_rmsnorm(
+                    stream,
+                    &self.kernels.rmsnorm_bf16,
+                    self.sub_out.device_ptr(stream).0,
+                    post_ffn_w.device_ptr(stream).0,
+                    self.normed.device_ptr(stream).0,
+                    post_ffn.eps,
+                    h as u32,
+                    n_toks as u32,
+                    norm_plus_one_flag(post_ffn.kind),
+                )?;
+                launch_add_inplace(
+                    stream,
+                    &self.kernels.add_inplace_bf16,
+                    self.residual.device_ptr(stream).0,
+                    self.normed.device_ptr(stream).0,
+                    n_elems_h,
+                )?;
+                Ok(false)
+            }
+            PostFfnNormPlan::Separate { post: None } => {
+                launch_add_inplace(
+                    stream,
+                    &self.kernels.add_inplace_bf16,
+                    self.residual.device_ptr(stream).0,
+                    self.sub_out.device_ptr(stream).0,
+                    n_elems_h,
+                )?;
+                Ok(false)
+            }
         }
-        if let (Some(post_ffn), Some(post_ffn_w)) = (lspec.post_ffn_norm, lw.post_ffn_norm.as_ref())
-        {
-            launch_rmsnorm(
-                stream,
-                &self.kernels.rmsnorm_bf16,
-                self.sub_out.device_ptr(stream).0,
-                post_ffn_w.device_ptr(stream).0,
-                self.normed.device_ptr(stream).0,
-                post_ffn.eps,
-                h as u32,
-                n_toks as u32,
-                norm_plus_one_flag(post_ffn.kind),
-            )?;
-            launch_add_inplace(
-                stream,
-                &self.kernels.add_inplace_bf16,
-                self.residual.device_ptr(stream).0,
-                self.normed.device_ptr(stream).0,
-                n_elems_h,
-            )?;
-        } else {
-            launch_add_inplace(
-                stream,
-                &self.kernels.add_inplace_bf16,
-                self.residual.device_ptr(stream).0,
-                self.sub_out.device_ptr(stream).0,
-                n_elems_h,
-            )?;
-        }
-        Ok(false)
     }
 
     fn launch_nvfp4_lm_head(
@@ -2049,16 +1921,11 @@ impl CudaDecoderBackend {
         let Some(lora) = self.lora.as_ref() else {
             return Ok(());
         };
-        let Some(pair) = lora.pairs.get(&(global_l, module.clone())) else {
+        let Some((pair, runs)) =
+            lora.active_pair_and_runs(global_l, module, n_toks, self.lora_token_mask.as_deref())
+        else {
             return Ok(());
         };
-        if n_toks == 0 || pair.scale == 0.0 {
-            return Ok(());
-        }
-        let runs = active_mask_runs(n_toks, self.lora_token_mask.as_deref());
-        if runs.is_empty() {
-            return Ok(());
-        }
         let gemm = self
             .kernels
             .gemm_bf16
@@ -2434,10 +2301,10 @@ impl CudaDecoderBackend {
             );
         }
 
-        let has_gate_or_up_lora = self.lora.as_ref().is_some_and(|la| {
-            la.has_module(global_l, &LoraTargetModule::GateProj)
-                || la.has_module(global_l, &LoraTargetModule::UpProj)
-        });
+        let has_gate_or_up_lora = self
+            .lora
+            .as_ref()
+            .is_some_and(|la| la.has_gate_or_up(global_l));
         if !has_gate_or_up_lora
             && let (
                 Some(nvfp4),
@@ -2762,21 +2629,8 @@ impl CudaDecoderBackend {
             w4a8_prefill_on,
         )?;
 
-        let mut slices = [(0usize, 0usize, 0usize, 0usize); MAX_DECODER_LOGIT_ROWS];
-        let n_slices = match kv_mode {
-            DecoderKvAddressing::SingleSlot { slot, pos0, .. } => {
-                slices[0] = (slot, pos0, 0, n_toks);
-                1
-            }
-            DecoderKvAddressing::BatchedSlots {
-                slots, positions, ..
-            } => {
-                for (i, (&s, &p)) in slots.iter().zip(positions.iter()).enumerate() {
-                    slices[i] = (s, p, i, 1);
-                }
-                slots.len()
-            }
-        };
+        let kv_slices = KvSlotSlices::from_addressing(kv_mode, n_toks);
+        let rows = kv_slices.rows_per_slice;
 
         let conv_fn = self
             .kernels
@@ -2804,7 +2658,13 @@ impl CudaDecoderBackend {
             unreachable!("validated Mamba2State cache");
         };
 
-        for &(slot, pos0, row_off, rows) in &slices[..n_slices] {
+        for &KvSlotSlice {
+            slot,
+            pos0,
+            row_idx: row_off,
+            ..
+        } in kv_slices.as_slice()
+        {
             let conv_off = slot * conv_slot_bytes;
             let ssm_off = slot * ssm_slot_bytes;
             if pos0 == 0 {
@@ -2931,13 +2791,16 @@ impl CudaDecoderBackend {
         let pre_mixer = self.spec.layers[global_l]
             .pre_mixer_norm
             .unwrap_or(self.spec.final_norm);
-        let q_dim = n_qk_heads * qk_head_dim;
-        let k_dim = n_qk_heads * num_householder * qk_head_dim;
-        let v_dim = n_v_heads * num_householder * v_head_dim;
-        let conv_dim = q_dim + k_dim + v_dim;
-        let out_dim = n_v_heads * v_head_dim;
-        let qkv_stride = conv_dim + out_dim;
-        let db_stride = n_v_heads * (1 + num_householder);
+        let gg = GdpGeom::new(
+            n_qk_heads,
+            n_v_heads,
+            qk_head_dim,
+            v_head_dim,
+            1,
+            num_householder,
+        );
+        let (conv_dim, out_dim, qkv_stride, db_stride) =
+            (gg.conv_dim, gg.out_dim, gg.qkv_stride, gg.db_stride);
 
         {
             let stream = self.gpu.stream();
@@ -2966,24 +2829,11 @@ impl CudaDecoderBackend {
             )?;
         }
 
-        let mut slot_slices_buf = [(0usize, 0usize, 0usize); MAX_DECODER_LOGIT_ROWS];
-        let (n_slices, rows_per_slice) = match kv_mode {
-            DecoderKvAddressing::SingleSlot { slot, pos0, .. } => {
-                slot_slices_buf[0] = (slot, pos0, 0);
-                (1, n_toks)
-            }
-            DecoderKvAddressing::BatchedSlots {
-                slots, positions, ..
-            } => {
-                for (i, &s) in slots.iter().enumerate() {
-                    slot_slices_buf[i] = (s, positions[i], i);
-                }
-                (slots.len(), 1)
-            }
-        };
+        let kv_slices = KvSlotSlices::from_addressing(kv_mode, n_toks);
+        let rows_per_slice = kv_slices.rows_per_slice;
 
         let stream = self.gpu.stream();
-        for &(slot, pos0, _) in &slot_slices_buf[..n_slices] {
+        for &KvSlotSlice { slot, pos0, .. } in kv_slices.as_slice() {
             if pos0 == 0
                 && let LayerKvCache::GdpState {
                     conv,
@@ -3016,7 +2866,7 @@ impl CudaDecoderBackend {
             else {
                 unreachable!("GDP layer missing GdpState");
             };
-            for &(slot, _, row_idx) in &slot_slices_buf[..n_slices] {
+            for &KvSlotSlice { slot, row_idx, .. } in kv_slices.as_slice() {
                 ml5.launch_gdp_slice(
                     stream,
                     qkv_buf,
@@ -3144,31 +2994,20 @@ impl CudaDecoderBackend {
             )?;
         }
 
-        let mut slot_slices_buf = [(0usize, 0usize, 0usize); MAX_DECODER_LOGIT_ROWS];
-        let (n_slices, rows_per_slice) = match kv_mode {
-            DecoderKvAddressing::SingleSlot {
-                pos0, global_base, ..
-            } => {
-                slot_slices_buf[0] = (pos0, global_base, 0);
-                (1, n_toks)
-            }
-            DecoderKvAddressing::BatchedSlots {
-                positions,
-                global_bases,
-                ..
-            } => {
-                for i in 0..positions.len() {
-                    slot_slices_buf[i] = (positions[i], global_bases[i], i);
-                }
-                (positions.len(), 1)
-            }
-        };
+        let kv_slices = KvSlotSlices::from_addressing(kv_mode, n_toks);
+        let rows_per_slice = kv_slices.rows_per_slice;
 
         let LayerKvCache::DsaBf16 { k, v, idx_k } = &self.kv_caches[local_l] else {
             unreachable!("DSA layer missing DsaBf16 cache");
         };
         let topk_buf = self.dsa_topk.as_ref().context("dsa_topk allocated")?;
-        for &(pos0, global_base, row_idx) in &slot_slices_buf[..n_slices] {
+        for &KvSlotSlice {
+            pos0,
+            global_base,
+            row_idx,
+            ..
+        } in kv_slices.as_slice()
+        {
             let kv_base = (global_base * kv_w * 2) as u64;
             let qkv_off = (row_idx * qkv_stride * 2) as u64;
             ml5.launch_dsa_kv_append(
@@ -3391,6 +3230,41 @@ impl CudaDecoderBackend {
             // SAFETY: matches `laminar_moe_router_sigmoid_bias_topk`.
             unsafe {
                 ra.launch(stream, router_fn, lcfg((n_toks as u32, 1, 1), (128, 1, 1)))?;
+            }
+        } else if num_experts <= 512
+            && n_group <= 64
+            && let Some(group_fn) = self.kernels.moe_router_group_topk.as_ref()
+        {
+            // Zero-host-sync device-side grouped/unnormalized sigmoid+bias router (`DeepSelect`-style).
+            let Some(GenericFfnWeights::Moe(ref moe)) = self.layers[local_l].ffn else {
+                unreachable!("validated MoE weights");
+            };
+            let topk_ids = self
+                .moe_topk_ids
+                .as_ref()
+                .context("moe_topk_ids allocated")?;
+            let topk_w = self
+                .moe_topk_weights
+                .as_ref()
+                .context("moe_topk_weights allocated")?;
+            let bias_ptr = moe.router_bias.device_ptr(stream).0;
+            let mut ra = KernelArgs::default();
+            ra.arg(router_logits.device_ptr(stream).0)
+                .arg(bias_ptr)
+                .arg(topk_ids.device_ptr(stream).0)
+                .arg(topk_w.device_ptr(stream).0)
+                .arg(n_toks as u32)
+                .arg(num_experts as u32)
+                .arg(top_k as u32)
+                .arg(n_group.max(1) as u32)
+                .arg(topk_group.clamp(1, n_group.max(1)) as u32)
+                .arg(1u32) // scoring_mode = sigmoid
+                .arg(1u32) // has_bias = 1
+                .arg(u32::from(norm_topk_prob))
+                .arg(routed_scaling_factor);
+            // SAFETY: matches `laminar_moe_router_group_topk` (shared mem supports <=512 experts, <=64 groups).
+            unsafe {
+                ra.launch(stream, group_fn, lcfg((n_toks as u32, 1, 1), (256, 1, 1)))?;
             }
         } else {
             let logits_bytes = n_toks * num_experts * 4;
@@ -4066,22 +3940,12 @@ impl CudaDecoderBackend {
                         )?;
 
                         let use_gpu_attn = g.head_dim == 128 && (g.n_q / g.n_kv) <= 16;
-                        let full_rope = matches!(
-                            *pos_enc,
-                            PosEncSpec::Rope {
-                                partial_rotary_factor,
-                                ..
-                            } if (partial_rotary_factor - 1.0).abs() < 1e-6
+                        let use_gpu_qk = can_use_gpu_qk_128(
+                            g,
+                            pos_enc,
+                            self.kernels.dflash_qk_norm_rope_kv.is_some(),
+                            false,
                         );
-                        let use_gpu_qk = g.head_dim == 128
-                            && match g.qk_norm {
-                                QkNormSpec::Weightless { .. } => true,
-                                QkNormSpec::RmsNorm { .. } => {
-                                    self.kernels.dflash_qk_norm_rope_kv.is_some()
-                                }
-                                _ => false,
-                            }
-                            && (matches!(pos_enc, PosEncSpec::None) || full_rope);
 
                         if use_gpu_qk && use_gpu_attn {
                             match kv_mode {
@@ -4123,67 +3987,25 @@ impl CudaDecoderBackend {
                                 }
                             }
                         } else {
-                            let mut slot_slices =
-                                [(0usize, 0usize, 0usize, 0usize, 0usize); MAX_DECODER_LOGIT_ROWS];
-                            let (n_slices, rows_per_slice) = match kv_mode {
-                                DecoderKvAddressing::SingleSlot {
-                                    slot,
-                                    pos0,
-                                    global_base,
-                                    global_limit,
-                                } => {
-                                    slot_slices[0] = (slot, pos0, global_base, global_limit, 0);
-                                    (1, n_toks)
-                                }
-                                DecoderKvAddressing::BatchedSlots {
-                                    slots,
-                                    positions,
-                                    global_bases,
-                                    global_limits,
-                                } => {
-                                    for (i, &s) in slots.iter().enumerate() {
-                                        slot_slices[i] =
-                                            (s, positions[i], global_bases[i], global_limits[i], i);
-                                    }
-                                    (slots.len(), 1)
-                                }
-                            };
+                            let kv_slices = KvSlotSlices::from_addressing(kv_mode, n_toks);
+                            let rows_per_slice = kv_slices.rows_per_slice;
                             let stream = self.gpu.stream();
                             let GenericMixerWeights::GqaAttn(ref attn) = self.layers[local_l].mixer
                             else {
                                 unreachable!("validated GQA weights");
                             };
-                            for &(slot, pos0, global_base, global_limit, row_idx) in
-                                &slot_slices[..n_slices]
-                            {
+                            for &slice in kv_slices.as_slice() {
+                                let KvSlotSlice { pos0, row_idx, .. } = slice;
                                 let q_off = row_idx * q_w * 2;
                                 let kv_off = row_idx * kv_w * 2;
                                 let (kv_k, kv_v, kv_base_bytes, kv_cap, is_ring) =
-                                    match &mut self.kv_caches[local_l] {
-                                        LayerKvCache::SwaBf16 { k, v } => (
-                                            k,
-                                            v,
-                                            slot * self.swa_ring_cap * kv_w * 2,
-                                            self.swa_ring_cap,
-                                            true,
-                                        ),
-                                        LayerKvCache::GlobalBf16 { k, v } => (
-                                            k,
-                                            v,
-                                            global_base * kv_w * 2,
-                                            global_limit.max(pos0 + rows_per_slice),
-                                            false,
-                                        ),
-                                        LayerKvCache::GlobalNvfp4 { .. } => {
-                                            unreachable!("NVFP4 KV always uses GPU QK+attn")
-                                        }
-                                        LayerKvCache::None
-                                        | LayerKvCache::Mamba2State { .. }
-                                        | LayerKvCache::GdpState { .. }
-                                        | LayerKvCache::DsaBf16 { .. } => {
-                                            unreachable!("GQA layer must have KV cache")
-                                        }
-                                    };
+                                    resolve_monolithic_bf16_kv_mut(
+                                        &mut self.kv_caches[local_l],
+                                        slice,
+                                        rows_per_slice,
+                                        self.swa_ring_cap,
+                                        kv_w,
+                                    );
                                 let kv_span_bytes = kv_cap * kv_w * 2;
                                 let q_bytes_len = rows_per_slice * q_w * 2;
                                 let kv_bytes_len = rows_per_slice * kv_w * 2;
@@ -4221,22 +4043,35 @@ impl CudaDecoderBackend {
                                     Some(buf) => Some(stream.clone_dtoh(buf)?),
                                     None => None,
                                 };
-
-                                apply_rope_and_kv_append_host(
+                                let gpu_attn_fn = use_gpu_attn
+                                    .then_some(self.kernels.gqa_attn_bf16.as_ref())
+                                    .flatten();
+                                let h_gate = if gpu_attn_fn.is_none() && g.output_gate {
+                                    let mut gb = vec![0u8; q_bytes_len];
+                                    stream.memcpy_dtoh(
+                                        &self.gate_buf.slice(q_off..q_off + q_bytes_len),
+                                        &mut gb,
+                                    )?;
+                                    Some(gb)
+                                } else {
+                                    None
+                                };
+                                let mut h_out =
+                                    gpu_attn_fn.is_none().then(|| vec![0u8; q_bytes_len]);
+                                run_host_kv_and_attn_slices(
                                     &mut h_q,
                                     &mut h_k,
                                     &h_v,
                                     &mut h_kv_k,
                                     &mut h_kv_v,
+                                    h_gate.as_deref(),
+                                    h_out.as_deref_mut(),
                                     pos0,
                                     rows_per_slice,
-                                    g.n_q,
-                                    g.n_kv,
-                                    g.head_dim,
-                                    g.qk_norm,
+                                    g,
+                                    pos_enc,
                                     qnw_host.as_deref(),
                                     knw_host.as_deref(),
-                                    pos_enc,
                                     kv_cap,
                                     is_ring,
                                 );
@@ -4254,10 +4089,7 @@ impl CudaDecoderBackend {
                                     &mut kv_v
                                         .slice_mut(kv_base_bytes..kv_base_bytes + kv_span_bytes),
                                 )?;
-
-                                if use_gpu_attn
-                                    && let Some(attn_fn) = self.kernels.gqa_attn_bf16.as_ref()
-                                {
+                                if let Some(attn_fn) = gpu_attn_fn {
                                     launch_gqa_attn_bf16(
                                         stream,
                                         attn_fn,
@@ -4277,34 +4109,7 @@ impl CudaDecoderBackend {
                                         is_ring,
                                         g.output_gate,
                                     )?;
-                                } else {
-                                    let h_gate = if g.output_gate {
-                                        let mut gb = vec![0u8; q_bytes_len];
-                                        stream.memcpy_dtoh(
-                                            &self.gate_buf.slice(q_off..q_off + q_bytes_len),
-                                            &mut gb,
-                                        )?;
-                                        Some(gb)
-                                    } else {
-                                        None
-                                    };
-                                    let mut h_out = vec![0u8; q_bytes_len];
-                                    run_gqa_attn_host(
-                                        &h_q,
-                                        &h_kv_k,
-                                        &h_kv_v,
-                                        h_gate.as_deref(),
-                                        &mut h_out,
-                                        pos0,
-                                        rows_per_slice,
-                                        g.n_q,
-                                        g.n_kv,
-                                        g.head_dim,
-                                        g.scale,
-                                        g.window,
-                                        kv_cap,
-                                        is_ring,
-                                    );
+                                } else if let Some(h_out) = h_out {
                                     stream.memcpy_htod(
                                         &h_out,
                                         &mut self.attn_out.slice_mut(q_off..q_off + q_bytes_len),
@@ -4620,11 +4425,7 @@ impl CudaDecoderBackend {
                 .as_ref()
                 .context("CUDA tail stage missing lm_head")?;
             let stream = self.gpu.stream();
-            let (rows, row_idx_start) = if all_rows_logits {
-                (n_toks, 0usize)
-            } else {
-                (1usize, n_toks - 1)
-            };
+            let (rows, row_idx_start) = resolve_logits_rows(n_toks, all_rows_logits);
             if let Some(final_read) = self.final_read_logit {
                 let ml5 = self
                     .ml5
@@ -5102,9 +4903,15 @@ impl CudaDecoderBackend {
 impl DecoderBackend for CudaDecoderBackend {
     type VisionSpan = CudaSlice<u8>;
 
-    fn backend_name(&self) -> &'static str {
-        "generic_decoder_cuda"
-    }
+    impl_decoder_backend_basics!(
+        name: "generic_decoder_cuda",
+        max_batch: MAX_GENERIC_CUDA_BATCH,
+        kv_layout: monolithic,
+        kv_mode: kv_mode,
+        lora: true,
+        forward_impl: forward_chunk_impl,
+        extra_arg: &[],
+    );
 
     fn device_name(&self) -> String {
         self.gpu
@@ -5113,36 +4920,8 @@ impl DecoderBackend for CudaDecoderBackend {
             .unwrap_or_else(|_| "CUDA GPU".to_owned())
     }
 
-    fn arch_spec(&self) -> &DecoderArchSpec {
-        &self.spec
-    }
-
-    fn total_weight_bytes(&self) -> usize {
-        self.total_weight_bytes
-    }
-
-    fn max_batch_limit(&self) -> usize {
-        MAX_GENERIC_CUDA_BATCH
-    }
-
-    fn kv_mode(&self) -> DecoderKvMode {
-        self.kv_mode
-    }
-
-    fn stage_range(&self) -> StageRange {
-        self.stage
-    }
-
     fn dflash_spec(&self) -> Option<Dflash2Spec> {
         self.dflash.as_ref().map(Dflash2CudaState::spec)
-    }
-
-    fn has_lora(&self) -> bool {
-        self.lora.is_some()
-    }
-
-    fn set_lora_token_mask(&mut self, mask: Option<&[bool]>) {
-        self.lora_token_mask = mask.map(<[bool]>::to_vec);
     }
 
     fn set_dflash_ctx_len(&mut self, slot: usize, ctx_len: usize) {
@@ -5302,52 +5081,8 @@ impl DecoderBackend for CudaDecoderBackend {
         let _ = self.gpu.trim_mem_pool();
     }
 
-    fn forward_chunk(
-        &mut self,
-        tokens: &[u32],
-        kv_mode: DecoderKvAddressing<'_>,
-        compute_logits: bool,
-        all_rows_logits: bool,
-        run_argmax: bool,
-    ) -> Result<()> {
-        self.forward_chunk_impl(
-            StageInput::Tokens(tokens),
-            tokens.len(),
-            kv_mode,
-            compute_logits,
-            all_rows_logits,
-            run_argmax,
-            &[],
-        )
-    }
-
-    fn forward_hidden_chunk(
-        &mut self,
-        input: StageInput<'_>,
-        n_toks: usize,
-        kv_mode: DecoderKvAddressing<'_>,
-        compute_logits: bool,
-        all_rows_logits: bool,
-        run_argmax: bool,
-    ) -> Result<()> {
-        self.forward_chunk_impl(
-            input,
-            n_toks,
-            kv_mode,
-            compute_logits,
-            all_rows_logits,
-            run_argmax,
-            &[],
-        )
-    }
-
     fn read_hidden_bf16(&self, n_toks: usize, dst: &mut [u8]) -> Result<()> {
-        let bytes = n_toks * self.spec.hidden * 2;
-        ensure!(
-            dst.len() == bytes,
-            "read_hidden_bf16 dst len {} != expected {bytes}",
-            dst.len()
-        );
+        let bytes = validate_read_hidden_bf16(n_toks, self.spec.hidden, dst.len())?;
         self.gpu
             .stream()
             .memcpy_dtoh(&self.residual.slice(0..bytes), dst)?;
@@ -5409,14 +5144,6 @@ impl DecoderBackend for CudaDecoderBackend {
             .stream()
             .memcpy_dtoh(&self.argmax_ids.slice(0..1), &mut out)?;
         Ok(out[0])
-    }
-
-    fn swa_snapshot_layout(&self, _slot: usize) -> (usize, usize) {
-        swa_snapshot_layout(&self.kv_caches, self.swa_slot_bytes)
-    }
-
-    fn mamba_snapshot_layout(&self, _slot: usize) -> Vec<(usize, usize)> {
-        mamba_snapshot_layout(&self.kv_caches)
     }
 
     fn dflash_snapshot_layer_bytes(&self) -> Vec<usize> {
@@ -6427,7 +6154,9 @@ mod tests {
     use siphon_kernels::canonical_bundle_spec_for_muse_glimmer;
 
     use crate::{
-        host_sampling::sample_logits_host, nvfp4_host::HostNvfp4Table, weight_loader::ShardIndex,
+        host_sampling::sample_logits_host,
+        nvfp4_host::HostNvfp4Table,
+        weight_loader::{ShardIndex, load_nvfp4_linear},
     };
 
     use super::*;

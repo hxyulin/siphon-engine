@@ -12,7 +12,17 @@ const RTX_5090_IDLE_HELD: usize = (459 + 454) << 20;
 
 /// Streaming multiprocessors by device name, which nvidia-smi does not report. More specific
 /// prefixes come first (e.g. `RTX 4090 D` before `RTX 4090`, `Ti SUPER` before `Ti`).
-const SMS: [(&str, usize); 22] = [
+const SMS: [(&str, usize); 31] = [
+    ("B300", 160),
+    ("GB300", 160),
+    ("B200", 148),
+    ("GB200", 148),
+    ("H200", 132),
+    ("H100 SXM", 132),
+    ("H100 PCIe", 114),
+    ("H100", 132),
+    ("A100", 108),
+    ("L40S", 142),
     ("RTX PRO 6000 Blackwell", 188),
     ("RTX PRO 5000 Blackwell", 110),
     ("RTX PRO 4500 Blackwell", 82),
@@ -34,8 +44,146 @@ const SMS: [(&str, usize); 22] = [
     ("RTX 4070 SUPER", 56),
     ("RTX 4070", 46),
     ("RTX 4060 Ti", 34),
-    ("RTX 4060", 24),
 ];
+
+/// Preset hardware profile for datacenter & workstation GPUs used by `siphon plan --gpu <PROFILE>`
+/// and `--peer-specs` sizing (e.g., Vast.ai / cloud cluster capacity planning without local hardware).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GpuHardwareProfile {
+    /// Canonical lowercase CLI identifier (e.g. `"h200-sxm"`, `"b200-sxm"`).
+    pub id: &'static str,
+    /// Human-readable GPU product name.
+    pub name: &'static str,
+    /// Target CUDA architecture (`"sm_80"`, `"sm_90a"`, `"sm_100a"`, `"sm_120a"`).
+    pub arch: &'static str,
+    /// Total VRAM capacity in GiB (`1 GiB = 2^30` bytes).
+    pub vram_gib: usize,
+    /// Peak HBM / GDDR memory bandwidth in GB/s.
+    pub bandwidth_gb_s: f64,
+    /// Streaming multiprocessor count.
+    pub sms: usize,
+    /// Whether `sm_120a`-style `mma.sync.kind::mxf4nvf4.block_scale` is supported (`sm_120+` only).
+    pub block_scaled_mma: bool,
+    /// Whether hardware FP8 Tensor Cores are supported (`sm_89+`).
+    pub supports_fp8: bool,
+    /// Whether Programmatic Dependent Launch (`griddepcontrol`) is supported (`sm_90a+`).
+    pub supports_pdl: bool,
+}
+
+impl GpuHardwareProfile {
+    /// Total VRAM in bytes (`vram_gib << 30`).
+    #[must_use]
+    pub const fn total_bytes(&self) -> usize {
+        self.vram_gib << 30
+    }
+}
+
+/// Built-in datacenter & workstation GPU hardware profiles for offline & cloud (`Vast.ai`) sizing.
+pub const DATACENTER_GPU_PROFILES: &[GpuHardwareProfile] = &[
+    GpuHardwareProfile {
+        id: "a100-80gb",
+        name: "A100-80GB",
+        arch: "sm_80",
+        vram_gib: 80,
+        bandwidth_gb_s: 2000.0,
+        sms: 108,
+        block_scaled_mma: false,
+        supports_fp8: false,
+        supports_pdl: false,
+    },
+    GpuHardwareProfile {
+        id: "h100-sxm",
+        name: "H100-SXM",
+        arch: "sm_90a",
+        vram_gib: 80,
+        bandwidth_gb_s: 3350.0,
+        sms: 132,
+        block_scaled_mma: false,
+        supports_fp8: true,
+        supports_pdl: true,
+    },
+    GpuHardwareProfile {
+        id: "h200-sxm",
+        name: "H200-SXM",
+        arch: "sm_90a",
+        vram_gib: 141,
+        bandwidth_gb_s: 4800.0,
+        sms: 132,
+        block_scaled_mma: false,
+        supports_fp8: true,
+        supports_pdl: true,
+    },
+    GpuHardwareProfile {
+        id: "b200-sxm",
+        name: "B200-SXM",
+        arch: "sm_100a",
+        vram_gib: 180,
+        bandwidth_gb_s: 8000.0,
+        sms: 148,
+        block_scaled_mma: false,
+        supports_fp8: true,
+        supports_pdl: true,
+    },
+    GpuHardwareProfile {
+        id: "rtx-pro-6000",
+        name: "RTX PRO 6000 Blackwell",
+        arch: "sm_120a",
+        vram_gib: 96,
+        bandwidth_gb_s: 1800.0,
+        sms: 188,
+        block_scaled_mma: true,
+        supports_fp8: true,
+        supports_pdl: true,
+    },
+];
+
+/// Looks up a built-in [`GpuHardwareProfile`] by case-insensitive name or alias
+/// (e.g. `"a100-80gb"`, `"h100-sxm"`, `"h200-sxm"`, `"b200-sxm"`, `"rtx-pro-6000"`).
+#[must_use]
+pub fn lookup_gpu_profile(raw: &str) -> Option<&'static GpuHardwareProfile> {
+    let norm: String = raw
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .collect();
+    let canonical = match norm.as_str() {
+        "a100" | "a10080gb" | "a10080g" | "a100sxm" | "a100sxm4" | "a100sxm480gb" => "a100-80gb",
+        "h100" | "h100sxm" | "h100sxm5" | "h10080gb" | "h10080g" => "h100-sxm",
+        "h200" | "h200sxm" | "h200141gb" | "h200141g" => "h200-sxm",
+        "b200" | "b200sxm" | "b200180gb" | "b200180g" | "gb200" => "b200-sxm",
+        "rtxpro6000" | "rtxpro6000blackwell" | "pro6000" | "pro6000blackwell" | "rtx6000pro" => {
+            "rtx-pro-6000"
+        }
+        _ => return None,
+    };
+    DATACENTER_GPU_PROFILES.iter().find(|p| p.id == canonical)
+}
+
+/// Parses an optional `<COUNT>x<PROFILE>` GPU specification (e.g. `"h200-sxm"` -> `(1, H200)`,
+/// `"8xH100-SXM"` -> `(8, H100)`).
+pub fn parse_gpu_profile_spec(raw: &str) -> anyhow::Result<(usize, &'static GpuHardwareProfile)> {
+    let trimmed = raw.trim();
+    if let Some((count_str, rest)) = trimmed.split_once(['x', 'X'])
+        && !count_str.is_empty()
+        && count_str.chars().all(|c| c.is_ascii_digit())
+        && let Some(profile) = lookup_gpu_profile(rest)
+    {
+        let count: usize = count_str
+            .parse()
+            .map_err(|_| anyhow::anyhow!("invalid GPU count `{count_str}` in `{trimmed}`"))?;
+        anyhow::ensure!(count >= 1, "GPU count in `{trimmed}` must be >= 1");
+        return Ok((count, profile));
+    }
+    if let Some(profile) = lookup_gpu_profile(trimmed) {
+        return Ok((1, profile));
+    }
+    let available: Vec<&str> = DATACENTER_GPU_PROFILES.iter().map(|p| p.id).collect();
+    anyhow::bail!(
+        "unknown GPU profile `{trimmed}`; expected one of: {} (optionally prefixed with `Nx`, e.g. `8xh100-sxm`)",
+        available.join(", ")
+    );
+}
 
 /// The CUDA context by device name where it differs from `CONTEXT_BYTES`, the RTX 5090's:
 /// measured as nvidia-smi's free memory less the free memory right after creating the
@@ -91,6 +239,34 @@ pub struct Device {
 }
 
 impl Device {
+    /// Builds a [`Device`] from a built-in datacenter/workstation [`GpuHardwareProfile`].
+    pub fn from_profile(profile: &GpuHardwareProfile, free: Option<usize>) -> anyhow::Result<Self> {
+        let total = profile.total_bytes();
+        let ctx = context(profile.name);
+        let base = Self {
+            name: format!("{} ({})", profile.name, profile.arch),
+            total,
+            others: 0,
+            context: ctx,
+            free: total.saturating_sub(ctx),
+            sms: profile.sms,
+            block_scaled_mma: profile.block_scaled_mma,
+            source: Source::Given,
+        };
+        Ok(match free {
+            Some(free) => Self {
+                others: base.total.saturating_sub(
+                    free.checked_add(base.context).ok_or_else(|| {
+                        anyhow::anyhow!("--free plus the CUDA context is too large")
+                    })?,
+                ),
+                free,
+                ..base
+            },
+            None => base,
+        })
+    }
+
     /// The first GPU nvidia-smi lists, or with `free` given, that much free memory on a
     /// device of the same size.
     pub fn detect(free: Option<usize>) -> anyhow::Result<Self> {
@@ -181,7 +357,7 @@ fn parse_nvidia_smi_line(
 
     let block_scaled_mma = cc_field
         .and_then(|s| s.trim().split('.').next()?.parse::<u32>().ok())
-        .is_some_and(|major| major >= 12);
+        .is_some_and(|major| major == 12);
     let ctx = context(name);
     Some(Device {
         name: name.to_owned(),
@@ -257,5 +433,58 @@ Buffers:          1000000 kB
         assert_eq!(dev.total, 32_607 << 20);
         assert_eq!(dev.others, (459 + 454) << 20);
         assert_eq!(dev.free, (31_694 << 20) - CONTEXT_BYTES);
+    }
+
+    #[test]
+    fn datacenter_gpu_profiles_cover_a100_h100_h200_b200_and_rtx_pro_6000() {
+        let a100 = lookup_gpu_profile("A100-80GB").expect("A100-80GB profile");
+        assert_eq!(a100.arch, "sm_80");
+        assert_eq!(a100.vram_gib, 80);
+        assert!((a100.bandwidth_gb_s - 2000.0).abs() < 1e-6);
+        assert!(!a100.supports_fp8);
+        assert!(!a100.supports_pdl);
+        assert!(!a100.block_scaled_mma);
+
+        let h100 = lookup_gpu_profile("H100-SXM").expect("H100-SXM profile");
+        assert_eq!(h100.arch, "sm_90a");
+        assert_eq!(h100.vram_gib, 80);
+        assert!((h100.bandwidth_gb_s - 3350.0).abs() < 1e-6);
+        assert!(h100.supports_fp8);
+        assert!(h100.supports_pdl);
+        assert!(!h100.block_scaled_mma);
+
+        let h200 = lookup_gpu_profile("H200-SXM").expect("H200-SXM profile");
+        assert_eq!(h200.arch, "sm_90a");
+        assert_eq!(h200.vram_gib, 141);
+        assert!((h200.bandwidth_gb_s - 4800.0).abs() < 1e-6);
+        assert!(h200.supports_fp8);
+        assert!(h200.supports_pdl);
+        assert!(!h200.block_scaled_mma);
+
+        let b200 = lookup_gpu_profile("B200-SXM").expect("B200-SXM profile");
+        assert_eq!(b200.arch, "sm_100a");
+        assert_eq!(b200.vram_gib, 180);
+        assert!((b200.bandwidth_gb_s - 8000.0).abs() < 1e-6);
+        assert!(b200.supports_fp8);
+        assert!(b200.supports_pdl);
+        assert!(!b200.block_scaled_mma);
+
+        let pro6000 =
+            lookup_gpu_profile("RTX PRO 6000 Blackwell").expect("RTX PRO 6000 Blackwell profile");
+        assert_eq!(pro6000.arch, "sm_120a");
+        assert_eq!(pro6000.vram_gib, 96);
+        assert!((pro6000.bandwidth_gb_s - 1800.0).abs() < 1e-6);
+        assert!(pro6000.supports_fp8);
+        assert!(pro6000.supports_pdl);
+        assert!(pro6000.block_scaled_mma);
+
+        let (count, parsed) = parse_gpu_profile_spec("8xH100-SXM").expect("8xH100-SXM");
+        assert_eq!(count, 8);
+        assert_eq!(parsed.id, "h100-sxm");
+
+        let dev = Device::from_profile(b200, None).expect("B200 device");
+        assert_eq!(dev.total, 180 << 30);
+        assert_eq!(dev.sms, 148);
+        assert!(!dev.block_scaled_mma);
     }
 }
