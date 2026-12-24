@@ -132,7 +132,7 @@ pub(super) fn load_stage_checkpoint<A: DeviceAllocator>(
         hc_head,
         lm_head,
     } = load_decoder_core_weights_sharded(&index, weight_alloc, &full_spec, &scheme, stage, tp)?;
-    let engram_max_chunk = resolve_prefill_chunk(super::DEFAULT_DECODER_PREFILL_CHUNK, 64, true);
+    let engram_max_chunk = resolve_prefill_chunk(512, 64, true);
     let hy41_engram = Hy41EngramState::try_load(
         model_dir,
         &index,
@@ -945,11 +945,15 @@ impl<D: DeviceDriver> LaminarDecoderBackend<D> {
         }
 
         // 1. Embeddings (stage 0) or BF16 hidden input (stage > 0) -> `residual`.
+        let prof_step = step_profile_enabled();
+        let t_step0 = prof_step.then(std::time::Instant::now);
         st.upload_stage_input(driver, input, n_toks)?;
 
         // 1a. Prepare & pre-upload Hy4.1 Engram embeddings BEFORE opening the GPU command buffer
         //     so all 42 layers execute in one unbroken GPU command buffer with zero flushes.
+        let mut engram_ms = 0.0_f64;
         if let (Some(eng), StageInput::Tokens(toks)) = (&mut st.hy41_engram, input) {
+            let t_eng = prof_step.then(std::time::Instant::now);
             let runs: Vec<(usize, usize, usize)> = match kv_mode {
                 DecoderKvAddressing::SingleSlot { slot, pos0, .. } => vec![(slot, pos0, n_toks)],
                 DecoderKvAddressing::BatchedSlots {
@@ -961,7 +965,11 @@ impl<D: DeviceDriver> LaminarDecoderBackend<D> {
                     .collect(),
             };
             eng.prepare_chunk_and_upload(driver, toks, &runs)?;
+            if let Some(t) = t_eng {
+                engram_ms = t.elapsed().as_secs_f64() * 1e3;
+            }
         }
+        let t_gpu0 = prof_step.then(std::time::Instant::now);
 
         // 1b. Multi-stream residual initialization (`ResidualSpec::Wide` or `ResidualSpec::Ihc`).
         let num_streams = st.spec.residual_streams;
@@ -1080,8 +1088,20 @@ impl<D: DeviceDriver> LaminarDecoderBackend<D> {
         }
 
         driver.flush_pending_work()?;
+        if let (Some(t0), Some(tg)) = (t_step0, t_gpu0) {
+            let gpu_ms = tg.elapsed().as_secs_f64() * 1e3;
+            let total_ms = t0.elapsed().as_secs_f64() * 1e3;
+            eprintln!(
+                "[step-prof] n_toks={n_toks} engram={engram_ms:.2}ms gpu={gpu_ms:.2}ms total={total_ms:.2}ms"
+            );
+        }
         Ok(())
     }
+}
+
+fn step_profile_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("SIPHON_STEP_PROFILE").as_deref() == Ok("1"))
 }
 
 impl<B: DeviceBuffer> DecoderState<B> {

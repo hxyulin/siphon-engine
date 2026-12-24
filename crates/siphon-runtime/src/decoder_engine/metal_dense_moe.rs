@@ -1,0 +1,464 @@
+//! Compiled Apple Silicon Metal 3.1+ & Metal 4 (`mpp::tensor_ops::matmul2d`) fast-path pipelines
+//! for Dense BF16 GEMV/GEMM, FP8-B128, Strided BF16 BMM, and INT4-G128 MoE emitted by Laminar's
+//! `Metal4FastPathFlags::dense_moe_fast`.
+
+use anyhow::Result;
+
+use super::{driver::KernelId, metal::compile_metal_pso_batch};
+use crate::metal::{MetalDevice, MetalLibrary, MetalPipeline};
+
+pub(super) struct DenseMoeMetalPipelines {
+    bf16_1r: MetalPipeline,
+    bf16_2r: MetalPipeline,
+    bf16_4r: MetalPipeline,
+    bf16_coop: MetalPipeline,
+    bf16_tn: [MetalPipeline; 7], // t2..=t8
+    bf16_m4_16: Option<MetalPipeline>,
+    bf16_m4_64: Option<MetalPipeline>,
+    bf16_m4_128: Option<MetalPipeline>,
+
+    fp8_2r: MetalPipeline,
+    fp8_4r: MetalPipeline,
+    fp8_tn: [MetalPipeline; 7], // t2..=t8
+    fp8_m4_16: Option<MetalPipeline>,
+    fp8_m4_64: Option<MetalPipeline>,
+    fp8_m4_128: Option<MetalPipeline>,
+
+    bmm_fast_m1: MetalPipeline,
+    bmm_fast_2r: MetalPipeline,
+    bmm_m4_16: Option<MetalPipeline>,
+    bmm_m4_64: Option<MetalPipeline>,
+
+    moe_gu_fast_2r: MetalPipeline,
+    moe_dn_fast_2r: MetalPipeline,
+    moe_gu_csr_fast: MetalPipeline,
+    moe_dn_csr_fast: MetalPipeline,
+    moe_gu_csr_m4: Option<MetalPipeline>,
+    moe_dn_csr_m4: Option<MetalPipeline>,
+
+    mla_fast_1q: MetalPipeline,
+    mla_fast_split4: MetalPipeline,
+    router_gemm_coop: MetalPipeline,
+    router_gemm_tn: [MetalPipeline; 7], // t2..=t8
+    router_gemm_m4_16: Option<MetalPipeline>,
+    router_gemm_m4_64: Option<MetalPipeline>,
+    router_group_topk_fast: MetalPipeline,
+    rmsnorm_bf4: MetalPipeline,
+    ihc_fused_f4: MetalPipeline,
+}
+
+#[inline]
+fn read_u32(bytes: &[u8], idx: usize) -> Option<u32> {
+    let off = idx * 4;
+    let slice = bytes.get(off..off + 4)?;
+    Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+impl DenseMoeMetalPipelines {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "compiles all 51 Dense BF16, FP8-B128, BMM, INT4-G128 MoE, MLA, Router, RMSNorm, and iHC Metal PSOs in one batch"
+    )]
+    pub(super) fn compile(dev: &MetalDevice, lib: &MetalLibrary, is_metal4: bool) -> Result<Self> {
+        let base_specs: [(&str, u32, u32); 39] = [
+            ("laminar_gemm_bf16_fast_1r_128b", 128, 0),
+            ("laminar_gemm_bf16_fast_2r_128b", 128, 0),
+            ("laminar_gemm_bf16_fast_4r_128b", 128, 0),
+            ("laminar_gemm_bf16_fast_coop_1r", 128, 0),
+            ("laminar_gemm_bf16_fast_t2", 128, 0),
+            ("laminar_gemm_bf16_fast_t3", 128, 0),
+            ("laminar_gemm_bf16_fast_t4", 128, 0),
+            ("laminar_gemm_bf16_fast_t5", 128, 0),
+            ("laminar_gemm_bf16_fast_t6", 128, 0),
+            ("laminar_gemm_bf16_fast_t7", 128, 0),
+            ("laminar_gemm_bf16_fast_t8", 128, 0),
+            ("laminar_gemm_fp8_b128_fast_2r_u4", 128, 0),
+            ("laminar_gemm_fp8_b128_fast_4r_u4", 128, 0),
+            ("laminar_gemm_fp8_b128_fast_t2", 128, 0),
+            ("laminar_gemm_fp8_b128_fast_t3", 128, 0),
+            ("laminar_gemm_fp8_b128_fast_t4", 128, 0),
+            ("laminar_gemm_fp8_b128_fast_t5", 128, 0),
+            ("laminar_gemm_fp8_b128_fast_t6", 128, 0),
+            ("laminar_gemm_fp8_b128_fast_t7", 128, 0),
+            ("laminar_gemm_fp8_b128_fast_t8", 128, 0),
+            ("laminar_bmm_strided_bf16_fast_m1_2r_128b", 128, 0),
+            ("laminar_bmm_strided_bf16_fast_2r", 128, 0),
+            ("laminar_moe_int4_g128_gu_fast_2r_u2", 128, 0),
+            ("laminar_moe_int4_g128_dn_fast_2r_u2", 128, 0),
+            ("laminar_moe_int4_g128_gu_csr_fast_u2", 128, 0),
+            ("laminar_moe_int4_g128_dn_csr_fast_u2", 128, 0),
+            ("laminar_mla_sparse_kv_share_attn_sink_fast_1q", 128, 0),
+            ("laminar_mla_sparse_kv_share_attn_sink_fast_split4", 128, 0),
+            ("laminar_moe_router_gemm_fast_coop_1r", 128, 0),
+            ("laminar_moe_router_gemm_fast_t2", 128, 0),
+            ("laminar_moe_router_gemm_fast_t3", 128, 0),
+            ("laminar_moe_router_gemm_fast_t4", 128, 0),
+            ("laminar_moe_router_gemm_fast_t5", 128, 0),
+            ("laminar_moe_router_gemm_fast_t6", 128, 0),
+            ("laminar_moe_router_gemm_fast_t7", 128, 0),
+            ("laminar_moe_router_gemm_fast_t8", 128, 0),
+            ("laminar_moe_router_group_topk_fast", 128, 0),
+            ("laminar_rmsnorm_bf16_fast_bf4", 128, 0),
+            ("laminar_ihc_post_inject_pre_mix_bf16_fast_f4", 256, 0),
+        ];
+        let m4_specs: [(&str, u32, u32); 12] = [
+            ("laminar_gemm_bf16_m4_16x32x64", 128, 0),
+            ("laminar_gemm_bf16_m4_64x32x64", 128, 0),
+            ("laminar_gemm_bf16_m4_128x64x64", 128, 0),
+            ("laminar_gemm_fp8_b128_m4_16x32x64", 128, 0),
+            ("laminar_gemm_fp8_b128_m4_64x32x64", 128, 0),
+            ("laminar_gemm_fp8_b128_m4_128x64x64", 128, 0),
+            ("laminar_bmm_strided_bf16_m4_16x32x64", 128, 0),
+            ("laminar_bmm_strided_bf16_m4_64x32x64", 128, 0),
+            ("laminar_moe_int4_g128_gu_csr_m4", 128, 0),
+            ("laminar_moe_int4_g128_dn_csr_m4", 128, 0),
+            ("laminar_moe_router_gemm_m4_16x32x64", 128, 0),
+            ("laminar_moe_router_gemm_m4_64x32x64", 128, 0),
+        ];
+        let mut specs =
+            Vec::with_capacity(base_specs.len() + if is_metal4 { m4_specs.len() } else { 0 });
+        specs.extend_from_slice(&base_specs);
+        if is_metal4 {
+            specs.extend_from_slice(&m4_specs);
+        }
+        let mut it = compile_metal_pso_batch(dev, lib, &specs)?.into_iter();
+        let mut next = || it.next().expect("compiled dense_moe PSO");
+        let bf16_1r = next();
+        let bf16_2r = next();
+        let bf16_4r = next();
+        let bf16_coop = next();
+        let bf16_tn = [next(), next(), next(), next(), next(), next(), next()];
+        let fp8_2r = next();
+        let fp8_4r = next();
+        let fp8_tn = [next(), next(), next(), next(), next(), next(), next()];
+        let bmm_fast_m1 = next();
+        let bmm_fast_2r = next();
+        let moe_gu_fast_2r = next();
+        let moe_dn_fast_2r = next();
+        let moe_gu_csr_fast = next();
+        let moe_dn_csr_fast = next();
+        let mla_fast_1q = next();
+        let mla_fast_split4 = next();
+        let router_gemm_coop = next();
+        let router_gemm_tn = [next(), next(), next(), next(), next(), next(), next()];
+        let router_group_topk_fast = next();
+        let rmsnorm_bf4 = next();
+        let ihc_fused_f4 = next();
+        let (
+            bf16_m4_16,
+            bf16_m4_64,
+            bf16_m4_128,
+            fp8_m4_16,
+            fp8_m4_64,
+            fp8_m4_128,
+            bmm_m4_16,
+            bmm_m4_64,
+            moe_gu_csr_m4,
+            moe_dn_csr_m4,
+            router_gemm_m4_16,
+            router_gemm_m4_64,
+        ) = if is_metal4 {
+            (
+                Some(next()),
+                Some(next()),
+                Some(next()),
+                Some(next()),
+                Some(next()),
+                Some(next()),
+                Some(next()),
+                Some(next()),
+                Some(next()),
+                Some(next()),
+                Some(next()),
+                Some(next()),
+            )
+        } else {
+            (
+                None, None, None, None, None, None, None, None, None, None, None, None,
+            )
+        };
+        Ok(Self {
+            bf16_1r,
+            bf16_2r,
+            bf16_4r,
+            bf16_coop,
+            bf16_tn,
+            bf16_m4_16,
+            bf16_m4_64,
+            bf16_m4_128,
+            fp8_2r,
+            fp8_4r,
+            fp8_tn,
+            fp8_m4_16,
+            fp8_m4_64,
+            fp8_m4_128,
+            bmm_fast_m1,
+            bmm_fast_2r,
+            bmm_m4_16,
+            bmm_m4_64,
+            moe_gu_fast_2r,
+            moe_dn_fast_2r,
+            moe_gu_csr_fast,
+            moe_dn_csr_fast,
+            moe_gu_csr_m4,
+            moe_dn_csr_m4,
+            mla_fast_1q,
+            mla_fast_split4,
+            router_gemm_coop,
+            router_gemm_tn,
+            router_gemm_m4_16,
+            router_gemm_m4_64,
+            router_group_topk_fast,
+            rmsnorm_bf4,
+            ihc_fused_f4,
+        })
+    }
+
+    /// Selects the optimal Metal 3.1+ / Metal 4 BF16 GEMV/GEMM pipeline and grid, or `None` to
+    /// fall back to canonical `laminar_gemm_bf16`.
+    pub(super) fn select_bf16(
+        &self,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Option<(&MetalPipeline, [u32; 3])> {
+        let (m32, n32) = (m as u32, n as u32);
+        if m == 1 && k.is_multiple_of(8) {
+            if n <= 768 && k >= 1024 {
+                return Some((&self.bf16_coop, [n32, 1, 1]));
+            }
+            if n < 1536 {
+                return Some((&self.bf16_1r, [n32.div_ceil(4), 1, 1]));
+            }
+            if n < 16384 {
+                return Some((&self.bf16_2r, [n32.div_ceil(8), 1, 1]));
+            }
+            return Some((&self.bf16_4r, [n32.div_ceil(16), 1, 1]));
+        }
+        if (2..=8).contains(&m) && k.is_multiple_of(4) {
+            return Some((&self.bf16_tn[m - 2], [n32.div_ceil(8), 1, 1]));
+        }
+        if m >= 9 && k.is_multiple_of(64) {
+            if m <= 32
+                && let Some(ref p) = self.bf16_m4_16
+            {
+                return Some((p, [n32.div_ceil(32), m32.div_ceil(16), 1]));
+            }
+            if m <= 128
+                && let Some(ref p) = self.bf16_m4_64
+            {
+                return Some((p, [n32.div_ceil(32), m32.div_ceil(64), 1]));
+            }
+            if let Some(ref p) = self.bf16_m4_128 {
+                return Some((p, [n32.div_ceil(64), m32.div_ceil(128), 1]));
+            }
+        }
+        None
+    }
+
+    /// Selects an optimal Metal 3.1+ / Metal 4 override for `launch_kernel`, preserving the exact
+    /// canonical buffer and packed scalar ABI.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "dispatches Metal 3.1+/Metal 4 shape-specialized overrides across FP8-B128, BMM, and INT4-G128 MoE"
+    )]
+    pub(super) fn select_kernel_override(
+        &self,
+        id: KernelId,
+        default_grid: [u32; 3],
+        scalar_bytes: &[u8],
+    ) -> Option<(&MetalPipeline, [u32; 3], [u32; 3])> {
+        match id {
+            KernelId::GemmFp8B128Bf16 => {
+                let m = read_u32(scalar_bytes, 0)?;
+                let n = read_u32(scalar_bytes, 1)?;
+                let k = read_u32(scalar_bytes, 2)?;
+                if m == 1 && k.is_multiple_of(16) {
+                    if n >= 16384 {
+                        return Some((&self.fp8_4r, [n.div_ceil(16), 1, 1], [128, 1, 1]));
+                    }
+                    return Some((&self.fp8_2r, [n.div_ceil(8), 1, 1], [128, 1, 1]));
+                }
+                if (2..=8).contains(&m) && k.is_multiple_of(4) {
+                    return Some((
+                        &self.fp8_tn[(m - 2) as usize],
+                        [n.div_ceil(8), 1, 1],
+                        [128, 1, 1],
+                    ));
+                }
+                if m >= 9 && k.is_multiple_of(64) {
+                    if m <= 32
+                        && let Some(ref p) = self.fp8_m4_16
+                    {
+                        return Some((p, [n.div_ceil(32), m.div_ceil(16), 1], [128, 1, 1]));
+                    }
+                    if m <= 128
+                        && let Some(ref p) = self.fp8_m4_64
+                    {
+                        return Some((p, [n.div_ceil(32), m.div_ceil(64), 1], [128, 1, 1]));
+                    }
+                    if let Some(ref p) = self.fp8_m4_128 {
+                        return Some((p, [n.div_ceil(64), m.div_ceil(128), 1], [128, 1, 1]));
+                    }
+                }
+                None
+            }
+            KernelId::BmmStridedBf16 => {
+                let m = read_u32(scalar_bytes, 0)?;
+                let h = read_u32(scalar_bytes, 1)?;
+                let n = read_u32(scalar_bytes, 2)?;
+                let k = read_u32(scalar_bytes, 3)?;
+                if m == 1 && k.is_multiple_of(8) {
+                    return Some((&self.bmm_fast_m1, [n.div_ceil(8), h, 1], [128, 1, 1]));
+                }
+                if (2..=8).contains(&m) && k.is_multiple_of(4) {
+                    return Some((&self.bmm_fast_2r, [n.div_ceil(8), h, 1], [128, 1, 1]));
+                }
+                if m >= 9 && k.is_multiple_of(64) {
+                    if m <= 32
+                        && let Some(ref p) = self.bmm_m4_16
+                    {
+                        return Some((p, [n.div_ceil(32), h, m.div_ceil(16)], [128, 1, 1]));
+                    }
+                    if let Some(ref p) = self.bmm_m4_64 {
+                        return Some((p, [n.div_ceil(32), h, m.div_ceil(64)], [128, 1, 1]));
+                    }
+                }
+                None
+            }
+            KernelId::MoeInt4G128GateUpSwigluBf16 => {
+                let nt = read_u32(scalar_bytes, 0)?;
+                let tk = read_u32(scalar_bytes, 1)?;
+                let hd = read_u32(scalar_bytes, 2)?;
+                let id_dim = read_u32(scalar_bytes, 3)?;
+                if hd.is_multiple_of(16) {
+                    return Some((
+                        &self.moe_gu_fast_2r,
+                        [id_dim.div_ceil(8), tk, nt],
+                        [128, 1, 1],
+                    ));
+                }
+                None
+            }
+            KernelId::MoeInt4G128DownCombineBf16 => {
+                let nt = read_u32(scalar_bytes, 0)?;
+                let hd = read_u32(scalar_bytes, 2)?;
+                let id_dim = read_u32(scalar_bytes, 3)?;
+                if id_dim.is_multiple_of(16) {
+                    return Some((&self.moe_dn_fast_2r, [hd.div_ceil(8), nt, 1], [128, 1, 1]));
+                }
+                None
+            }
+            KernelId::MoeInt4G128GateUpSwigluCsrBf16 => {
+                let nt = read_u32(scalar_bytes, 0)?;
+                let hd = read_u32(scalar_bytes, 2)?;
+                let id_dim = read_u32(scalar_bytes, 3)?;
+                if nt >= 256
+                    && hd.is_multiple_of(64)
+                    && let Some(ref p) = self.moe_gu_csr_m4
+                {
+                    return Some((p, [id_dim.div_ceil(32), default_grid[1], 1], [128, 1, 1]));
+                }
+                if hd.is_multiple_of(16) {
+                    return Some((
+                        &self.moe_gu_csr_fast,
+                        [id_dim.div_ceil(8), default_grid[1], 1],
+                        [128, 1, 1],
+                    ));
+                }
+                None
+            }
+            KernelId::MoeInt4G128DownCsrBf16 => {
+                let nt = read_u32(scalar_bytes, 0)?;
+                let hd = read_u32(scalar_bytes, 2)?;
+                let id_dim = read_u32(scalar_bytes, 3)?;
+                if nt >= 256
+                    && id_dim.is_multiple_of(64)
+                    && let Some(ref p) = self.moe_dn_csr_m4
+                {
+                    return Some((p, [hd.div_ceil(32), default_grid[1], 1], [128, 1, 1]));
+                }
+                if id_dim.is_multiple_of(16) {
+                    return Some((
+                        &self.moe_dn_csr_fast,
+                        [hd.div_ceil(8), default_grid[1], 1],
+                        [128, 1, 1],
+                    ));
+                }
+                None
+            }
+            KernelId::MlaSparseKvShareAttnSinkBf16 => {
+                let n_tokens = read_u32(scalar_bytes, 0)?;
+                let n_heads = read_u32(scalar_bytes, 1)?;
+                let qk_dim = read_u32(scalar_bytes, 2)?;
+                let v_dim = read_u32(scalar_bytes, 3)?;
+                let topk = read_u32(scalar_bytes, 5)?;
+                if qk_dim == 576 && v_dim == 512 {
+                    if n_tokens <= 8 && topk >= 32 {
+                        return Some((&self.mla_fast_split4, [n_heads, n_tokens, 1], [128, 1, 1]));
+                    }
+                    return Some((
+                        &self.mla_fast_1q,
+                        [n_heads.div_ceil(4), n_tokens, 1],
+                        [128, 1, 1],
+                    ));
+                }
+                None
+            }
+            KernelId::MoeRouterGemmBf16F32 => {
+                let m = read_u32(scalar_bytes, 0)?;
+                let n = read_u32(scalar_bytes, 1)?;
+                let k = read_u32(scalar_bytes, 2)?;
+                if m == 1 && k.is_multiple_of(8) {
+                    return Some((&self.router_gemm_coop, [n, 1, 1], [128, 1, 1]));
+                }
+                if (2..=8).contains(&m) && k.is_multiple_of(4) {
+                    return Some((
+                        &self.router_gemm_tn[(m - 2) as usize],
+                        [n.div_ceil(8), 1, 1],
+                        [128, 1, 1],
+                    ));
+                }
+                if m >= 9 && k.is_multiple_of(64) {
+                    if m <= 32
+                        && let Some(ref p) = self.router_gemm_m4_16
+                    {
+                        return Some((p, [n.div_ceil(32), m.div_ceil(16), 1], [128, 1, 1]));
+                    }
+                    if let Some(ref p) = self.router_gemm_m4_64 {
+                        return Some((p, [n.div_ceil(32), m.div_ceil(64), 1], [128, 1, 1]));
+                    }
+                }
+                None
+            }
+            KernelId::MoeRouterGroupTopk => {
+                let n_tokens = read_u32(scalar_bytes, 0)?;
+                let num_experts = read_u32(scalar_bytes, 1)?;
+                let top_k = read_u32(scalar_bytes, 2)?;
+                let n_group = read_u32(scalar_bytes, 3)?;
+                if num_experts <= 512 && top_k <= 32 && n_group <= 1 {
+                    return Some((&self.router_group_topk_fast, [n_tokens, 1, 1], [128, 1, 1]));
+                }
+                None
+            }
+            KernelId::RmsNormBf16 => {
+                let dim = read_u32(scalar_bytes, 1)?;
+                let rows = read_u32(scalar_bytes, 2)?;
+                if dim.is_multiple_of(4) {
+                    return Some((&self.rmsnorm_bf4, [rows, 1, 1], [128, 1, 1]));
+                }
+                None
+            }
+            KernelId::IhcPostInjectPreMixBf16 => {
+                let n_tokens = read_u32(scalar_bytes, 0)?;
+                let num_streams = read_u32(scalar_bytes, 1)?;
+                let dim = read_u32(scalar_bytes, 2)?;
+                if num_streams == 4 && dim.is_multiple_of(4) {
+                    return Some((&self.ihc_fused_f4, [n_tokens, 1, 1], [256, 1, 1]));
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+}

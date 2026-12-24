@@ -23,6 +23,7 @@ use super::{
         BufSlice, DeviceDriver, DriverCaps, DsaSliceArgs, GdpSliceArgs, GraphMode, KernelArgs,
         KernelId, LinearCtx, MAX_KERNEL_BUFS, MAX_KERNEL_SCALARS, WideResidualArgs,
     },
+    metal_dense_moe::DenseMoeMetalPipelines,
     mistral5_metal::Mistral5MetalOps,
     unified::{LaminarDecoderBackend, load_stage_checkpoint},
 };
@@ -130,7 +131,7 @@ impl DflashMetalPipelines {
     }
 }
 
-fn compile_metal_pso_batch(
+pub(super) fn compile_metal_pso_batch(
     dev: &MetalDevice,
     lib: &MetalLibrary,
     specs: &[(&str, u32, u32)],
@@ -231,6 +232,7 @@ struct GenericMetalPipelines {
     moe_int4_g128_gate_up_swiglu_csr_bf16: Option<MetalPipeline>,
     moe_int4_g128_down_csr_bf16: Option<MetalPipeline>,
     moe_weighted_combine_bf16: Option<MetalPipeline>,
+    dense_moe: Option<DenseMoeMetalPipelines>,
     dflash: Option<DflashMetalPipelines>,
 }
 
@@ -411,11 +413,14 @@ impl GenericMetalPipelines {
             .map(|&idx| (all_specs[idx].0, all_specs[idx].1, all_specs[idx].2))
             .collect();
 
-        let (compiled_base, nvfp4, dflash) = std::thread::scope(|s| -> Result<_> {
+        let has_dense_moe = bundle_spec.metal4_fast_path_flags().dense_moe_fast;
+        let (compiled_base, nvfp4, dflash, dense_moe) = std::thread::scope(|s| -> Result<_> {
             let h_nvfp4 = has_nvfp4.then(|| s.spawn(|| Nvfp4LinearPipelines::compile(dev, &lib)));
             let h_dflash = bundle_spec
                 .include_dflash
                 .then(|| s.spawn(|| DflashMetalPipelines::compile(dev, &lib)));
+            let h_dense_moe = has_dense_moe
+                .then(|| s.spawn(|| DenseMoeMetalPipelines::compile(dev, &lib, is_metal4)));
             let base_pipes = compile_metal_pso_batch(dev, &lib, &active_specs)?;
             let nvfp4 = h_nvfp4
                 .map(|h| {
@@ -429,7 +434,13 @@ impl GenericMetalPipelines {
                         .map_err(|_| anyhow::anyhow!("DFlash Metal PSO thread panicked"))?
                 })
                 .transpose()?;
-            Ok((base_pipes, nvfp4, dflash))
+            let dense_moe = h_dense_moe
+                .map(|h| {
+                    h.join()
+                        .map_err(|_| anyhow::anyhow!("DenseMoE Metal PSO thread panicked"))?
+                })
+                .transpose()?;
+            Ok((base_pipes, nvfp4, dflash, dense_moe))
         })?;
 
         let mut slots: Vec<Option<MetalPipeline>> = (0..all_specs.len()).map(|_| None).collect();
@@ -496,6 +507,7 @@ impl GenericMetalPipelines {
             moe_int4_g128_gate_up_swiglu_csr_bf16: next(),
             moe_int4_g128_down_csr_bf16: next(),
             moe_weighted_combine_bf16: next(),
+            dense_moe,
             nvfp4,
             dflash,
             lib,
@@ -795,12 +807,22 @@ impl DeviceDriver for MetalDriver {
         if self.active_cmd.is_none() {
             self.active_cmd = Some(self.dev.begin_cmd()?);
         }
-        let pipe = self
+        let (pipe, eff_grid, eff_block) = if let Some(ov) = self
             .pipes
-            .resolve(id)
-            .with_context(|| format!("missing compiled Metal pipeline `{}`", id.name()))?;
+            .dense_moe
+            .as_ref()
+            .and_then(|dm| dm.select_kernel_override(id, grid, bytes))
+        {
+            ov
+        } else {
+            let p = self
+                .pipes
+                .resolve(id)
+                .with_context(|| format!("missing compiled Metal pipeline `{}`", id.name()))?;
+            (p, grid, block)
+        };
         let cmd = self.active_cmd.as_mut().expect("active_cmd present");
-        dispatch_metal_packed_bytes(cmd, pipe, grid, block, &bufs, bytes)
+        dispatch_metal_packed_bytes(cmd, pipe, eff_grid, eff_block, &bufs, bytes)
     }
 
     fn attn_launch_geometry(
@@ -1124,6 +1146,15 @@ impl DeviceDriver for MetalDriver {
             n: n as u32,
             k: k as u32,
         };
+        if let Some((pipe, grid)) = self
+            .pipes
+            .dense_moe
+            .as_ref()
+            .and_then(|dm| dm.select_bf16(m, n, k))
+        {
+            metal_dispatch(cmd, pipe, grid, [128, 1, 1], &bufs, &params);
+            return Ok(());
+        }
         if let Some(ref df) = self.pipes.dflash
             && m > 1
             && m <= 16
@@ -1172,6 +1203,31 @@ impl DeviceDriver for MetalDriver {
     ) -> Result<()> {
         if self.active_cmd.is_none() {
             self.active_cmd = Some(self.dev.begin_cmd()?);
+        }
+        if let Some((pipe, grid)) = self
+            .pipes
+            .dense_moe
+            .as_ref()
+            .and_then(|dm| dm.select_bf16(m, n, k))
+        {
+            let cmd = self.active_cmd.as_mut().expect("active_cmd present");
+            metal_dispatch(
+                cmd,
+                pipe,
+                grid,
+                [128, 1, 1],
+                &[
+                    (x.buf, x.offset as u64),
+                    (w.buf, w.offset as u64),
+                    (y.buf, y.offset as u64),
+                ],
+                &GemmBf16Params {
+                    m: m as u32,
+                    n: n as u32,
+                    k: k as u32,
+                },
+            );
+            return Ok(());
         }
         let gemm = self
             .pipes

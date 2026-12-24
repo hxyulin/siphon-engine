@@ -35,6 +35,8 @@ mod hy41_ops;
 mod layer_plan;
 #[cfg(target_os = "macos")]
 mod metal;
+#[cfg(target_os = "macos")]
+mod metal_dense_moe;
 mod mistral5_cpu;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod mistral5_cuda;
