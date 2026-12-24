@@ -7,7 +7,9 @@
 //! and `key_projs` linear weights (`~47 MiB` per layer) on GPU so both decode and prefill execute
 //! in `< 0.25 ms` total across all 4 layers.
 
-use std::{collections::HashMap, path::Path};
+#[cfg(unix)]
+use std::os::unix::fs::FileExt as _;
+use std::{collections::HashMap, fs::File, path::Path};
 
 use anyhow::{Context as _, Result, ensure};
 use half::bf16;
@@ -34,6 +36,14 @@ const FP8_E4M3_MAX: f32 = 448.0;
 pub(super) enum EngramTableBacking {
     /// Zero-copy local `MADV_RANDOM` NVMe memory map.
     Mmap(MmapSlice),
+    /// Direct `pread` (with `F_NOCACHE` on macOS) from a local NVMe shard — avoids polluting
+    /// macOS's Unified Buffer Cache so multi-GB Metal weight buffers never get paged out.
+    #[cfg(unix)]
+    LocalFile {
+        file: File,
+        base_offset: u64,
+        byte_len: usize,
+    },
     /// Zero-disk remote HTTP/1.1 Keep-Alive pipelined `Range` reader (e.g. Thunderbolt P2P).
     Remote {
         client: RemoteHttpClient,
@@ -249,10 +259,41 @@ impl<B: DeviceBuffer> Hy41EngramState<B> {
             {
                 let byte_len = emb_entry.byte_len();
                 if let Some(local_path) = resolve_local_engram_shard(shard_file) {
-                    let mmap = MmapSlice::from_file_range(&local_path, base_offset, byte_len)?;
-                    mmap.advise_random();
-                    total_mmap_bytes = total_mmap_bytes.saturating_add(mmap.len() as u64);
-                    EngramTableBacking::Mmap(mmap)
+                    #[cfg(unix)]
+                    {
+                        let file = File::open(&local_path)
+                            .with_context(|| format!("opening {}", local_path.display()))?;
+                        #[cfg(target_os = "macos")]
+                        {
+                            use std::os::fd::AsRawFd as _;
+                            // Bypass macOS UBC file-page cache so 118 GiB of Engram reads never
+                            // evict GPU-wired Metal weights under 128 GiB unified RAM.
+                            unsafe extern "C" {
+                                fn fcntl(
+                                    fd: std::ffi::c_int,
+                                    cmd: std::ffi::c_int,
+                                    ...
+                                ) -> std::ffi::c_int;
+                            }
+                            const F_NOCACHE: std::ffi::c_int = 48;
+                            // SAFETY: valid open file descriptor; F_NOCACHE takes an integer flag.
+                            let _ =
+                                unsafe { fcntl(file.as_raw_fd(), F_NOCACHE, 1 as std::ffi::c_int) };
+                        }
+                        total_mmap_bytes = total_mmap_bytes.saturating_add(byte_len as u64);
+                        EngramTableBacking::LocalFile {
+                            file,
+                            base_offset,
+                            byte_len,
+                        }
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let mmap = MmapSlice::from_file_range(&local_path, base_offset, byte_len)?;
+                        mmap.advise_random();
+                        total_mmap_bytes = total_mmap_bytes.saturating_add(mmap.len() as u64);
+                        EngramTableBacking::Mmap(mmap)
+                    }
                 } else {
                     total_mmap_bytes = total_mmap_bytes.saturating_add(byte_len as u64);
                     EngramTableBacking::Remote {
@@ -712,8 +753,12 @@ impl<B: DeviceBuffer> Hy41EngramState<B> {
     }
 }
 
-/// Resolves hashed n-gram rows from mmap or remote HTTP, applies FP8 E4M3 round-trip and
+/// Resolves hashed n-gram rows from local file or remote HTTP, applies FP8 E4M3 round-trip and
 /// per-head RMSNorm, and returns `[n_toks, engram_dim]` BF16 bytes.
+#[expect(
+    clippy::too_many_lines,
+    reason = "handles local parallel pread, mmap, and HTTP fallback paths with FP8 E4M3 RMSNorm"
+)]
 fn build_engram_emb_bf16(
     layer: &Hy41EngramHostLookup,
     step_ngrams: &[u32],
@@ -763,8 +808,42 @@ fn build_engram_emb_bf16(
         }
     }
 
-    let remote_rows = match &layer.embedding_table {
+    let fetched_rows = match &layer.embedding_table {
         EngramTableBacking::Mmap(_) => Vec::new(),
+        #[cfg(unix)]
+        EngramTableBacking::LocalFile {
+            file,
+            base_offset,
+            byte_len,
+        } => {
+            let mut buf = vec![0u8; lookups.len() * row_bytes];
+            let workers = 4usize.min(lookups.len().max(1));
+            let chunk_rows = lookups.len().div_ceil(workers);
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(workers);
+                for (wi, dst_chunk) in buf.chunks_mut(chunk_rows * row_bytes).enumerate() {
+                    let start = wi * chunk_rows;
+                    let end = (start + chunk_rows).min(lookups.len());
+                    let slice = &lookups[start..end];
+                    handles.push(scope.spawn(move || -> Result<()> {
+                        for (i, &(_, _, off)) in slice.iter().enumerate() {
+                            debug_assert!(off + row_bytes <= *byte_len);
+                            file.read_exact_at(
+                                &mut dst_chunk[i * row_bytes..(i + 1) * row_bytes],
+                                base_offset + off as u64,
+                            )?;
+                        }
+                        Ok(())
+                    }));
+                }
+                for h in handles {
+                    h.join()
+                        .map_err(|_| anyhow::anyhow!("local Engram pread worker panicked"))??;
+                }
+                Ok::<_, anyhow::Error>(())
+            })?;
+            buf
+        }
         EngramTableBacking::Remote {
             client,
             shard_file,
@@ -789,7 +868,13 @@ fn build_engram_emb_bf16(
     for (li, &(t, head_idx, off)) in lookups.iter().enumerate() {
         let src: &[u8] = match &layer.embedding_table {
             EngramTableBacking::Mmap(mmap) => &mmap.as_bytes()[off..off + row_bytes],
-            EngramTableBacking::Remote { .. } => &remote_rows[li * row_bytes..(li + 1) * row_bytes],
+            #[cfg(unix)]
+            EngramTableBacking::LocalFile { .. } => {
+                &fetched_rows[li * row_bytes..(li + 1) * row_bytes]
+            }
+            EngramTableBacking::Remote { .. } => {
+                &fetched_rows[li * row_bytes..(li + 1) * row_bytes]
+            }
         };
 
         let mut amax = 0.0_f32;

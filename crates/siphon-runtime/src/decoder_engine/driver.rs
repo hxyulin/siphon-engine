@@ -43,8 +43,11 @@ pub struct BufSlice<'a, B> {
     pub(super) offset: usize,
     /// Optional explicit byte length (`None` means `buf.byte_len() - offset`).
     #[cfg_attr(
-        not(feature = "vulkan"),
-        expect(dead_code, reason = "used by Vulkan buffer slice range binding")
+        not(any(feature = "vulkan", target_os = "macos")),
+        expect(
+            dead_code,
+            reason = "used by Vulkan buffer slice range binding and Metal concurrent hazard tracking"
+        )
     )]
     pub(super) len: Option<usize>,
 }

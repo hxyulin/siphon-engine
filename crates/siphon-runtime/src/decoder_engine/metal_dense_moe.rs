@@ -7,6 +7,15 @@ use anyhow::Result;
 use super::{driver::KernelId, metal::compile_metal_pso_batch};
 use crate::metal::{MetalDevice, MetalLibrary, MetalPipeline};
 
+/// Two-stage `M=1` per-expert INT4-G128 down-projection + vectorized BF4 combine launch plan.
+pub(super) struct MoeDnPerExpPlan<'a> {
+    pub(super) dn_pipe: &'a MetalPipeline,
+    pub(super) combine_pipe: &'a MetalPipeline,
+    pub(super) dn_grid: [u32; 3],
+    pub(super) combine_grid: [u32; 3],
+    pub(super) tmp_bytes: usize,
+}
+
 pub(super) struct DenseMoeMetalPipelines {
     bf16_1r: MetalPipeline,
     bf16_2r: MetalPipeline,
@@ -235,26 +244,23 @@ impl DenseMoeMetalPipelines {
         })
     }
 
-    /// Returns `(dn_per_exp_pipe, combine_pipe, dn_grid, comb_grid, tmp_bytes)` when `M == 1`
-    /// per-expert INT4-G128 down-projection + vectorized BF4 combine is eligible (avoids the
-    /// serial 16-expert TG loop, lifting SLC-cold BW from ~262 GB/s to ~480–500 GB/s).
-    pub(super) fn select_moe_dn_per_exp(
-        &self,
-        scalar_bytes: &[u8],
-    ) -> Option<(&MetalPipeline, &MetalPipeline, [u32; 3], [u32; 3], usize)> {
+    /// Returns the two-stage launch plan when `M == 1` per-expert INT4-G128 down-projection +
+    /// vectorized BF4 combine is eligible (avoids the serial 16-expert TG loop, lifting SLC-cold
+    /// BW from ~262 GB/s to ~480–500 GB/s).
+    pub(super) fn select_moe_dn_per_exp(&self, scalar_bytes: &[u8]) -> Option<MoeDnPerExpPlan<'_>> {
         let nt = read_u32(scalar_bytes, 0)?;
         let tk = read_u32(scalar_bytes, 1)?;
         let hd = read_u32(scalar_bytes, 2)?;
         let id_dim = read_u32(scalar_bytes, 3)?;
         if nt == 1 && tk >= 4 && id_dim.is_multiple_of(32) && hd.is_multiple_of(4) {
             let tmp_bytes = (tk as usize) * (hd as usize) * 2;
-            return Some((
-                &self.moe_dn_per_exp,
-                &self.moe_weighted_combine_bf4,
-                [hd.div_ceil(16), tk, 1],
-                [(hd / 4).div_ceil(128), 1, 1],
+            return Some(MoeDnPerExpPlan {
+                dn_pipe: &self.moe_dn_per_exp,
+                combine_pipe: &self.moe_weighted_combine_bf4,
+                dn_grid: [hd.div_ceil(16), tk, 1],
+                combine_grid: [(hd / 4).div_ceil(128), 1, 1],
                 tmp_bytes,
-            ));
+            });
         }
         None
     }

@@ -1157,7 +1157,7 @@ impl DeviceDriver for CudaDriver {
         if self.dosa.is_none() {
             let kernels = crate::dosa_indexer::cuda::CudaDosaIndexerKernels::compile_and_load(
                 self.gpu.context(),
-                self.gpu.arch_caps(),
+                &self.gpu.arch_caps(),
             )?;
             let scratch = crate::dosa_indexer::cuda::CudaDosaScratch::empty(self.gpu.stream())?;
             self.dosa = Some((kernels, scratch));

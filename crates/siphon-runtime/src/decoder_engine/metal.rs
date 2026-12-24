@@ -828,6 +828,87 @@ impl MetalDriver {
         self.dirty_all = false;
         Ok(())
     }
+
+    fn try_launch_moe_dn_per_exp(
+        &mut self,
+        args: &KernelArgs<'_, MetalBuffer>,
+        bytes: &[u8],
+    ) -> Result<bool> {
+        let Some(tmp_bytes) = self
+            .pipes
+            .dense_moe
+            .as_ref()
+            .and_then(|dm| dm.select_moe_dn_per_exp(bytes).map(|p| p.tmp_bytes))
+        else {
+            return Ok(false);
+        };
+        let need_alloc = self.moe_dn_tmp.as_ref().is_none_or(|b| b.len() < tmp_bytes);
+        if need_alloc {
+            self.moe_dn_tmp = Some(self.dev.alloc_buffer(tmp_bytes.max(4096))?);
+        }
+        let raw_bufs: Vec<_> = args.bufs().collect();
+        let r0 = MetalBufRange::from_slice(raw_bufs[0]);
+        let r1 = MetalBufRange::from_slice(raw_bufs[1]);
+        let r2 = MetalBufRange::from_slice(raw_bufs[2]);
+        let r3 = MetalBufRange::from_slice(raw_bufs[3]);
+        let r4 = MetalBufRange::from_slice(raw_bufs[4]);
+        let w_y = MetalBufRange::from_slice(raw_bufs[5]);
+        let tmp_range = {
+            let tmp = self.moe_dn_tmp.as_ref().expect("moe_dn_tmp allocated");
+            MetalBufRange::from_buf_offset(tmp, 0)
+        };
+        self.prepare_dispatch(&[r0, r1, r2, r3], &[tmp_range])?;
+        let dn_plan = self
+            .pipes
+            .dense_moe
+            .as_ref()
+            .expect("dense_moe present")
+            .select_moe_dn_per_exp(bytes)
+            .expect("verified per_exp");
+        let tmp_ref = self.moe_dn_tmp.as_ref().expect("moe_dn_tmp present");
+        let dn_bufs = [
+            (raw_bufs[0].buf, raw_bufs[0].offset as u64),
+            (raw_bufs[1].buf, raw_bufs[1].offset as u64),
+            (raw_bufs[2].buf, raw_bufs[2].offset as u64),
+            (raw_bufs[3].buf, raw_bufs[3].offset as u64),
+            (tmp_ref, 0),
+        ];
+        let cmd = self.active_cmd.as_mut().expect("active_cmd present");
+        dispatch_metal_packed_bytes(
+            cmd,
+            dn_plan.dn_pipe,
+            dn_plan.dn_grid,
+            [128, 1, 1],
+            &dn_bufs,
+            bytes,
+        )?;
+
+        self.prepare_dispatch(&[tmp_range, r3, r4], &[w_y])?;
+        let comb_plan = self
+            .pipes
+            .dense_moe
+            .as_ref()
+            .expect("dense_moe present")
+            .select_moe_dn_per_exp(bytes)
+            .expect("verified per_exp");
+        let tmp_ref = self.moe_dn_tmp.as_ref().expect("moe_dn_tmp present");
+        let comb_bufs = [
+            (tmp_ref, 0),
+            (raw_bufs[3].buf, raw_bufs[3].offset as u64),
+            (raw_bufs[4].buf, raw_bufs[4].offset as u64),
+            (raw_bufs[5].buf, raw_bufs[5].offset as u64),
+        ];
+        let cmd = self.active_cmd.as_mut().expect("active_cmd present");
+        dispatch_metal_packed_bytes(
+            cmd,
+            comb_plan.combine_pipe,
+            comb_plan.combine_grid,
+            [128, 1, 1],
+            &comb_bufs,
+            bytes,
+        )?;
+        Ok(true)
+    }
 }
 
 impl DeviceDriver for MetalDriver {
@@ -970,73 +1051,9 @@ impl DeviceDriver for MetalDriver {
         // ~262 GB/s serial to ~480–500 GB/s by eliminating the 16-expert serial TG loop).
         if id == KernelId::MoeInt4G128DownCombineBf16
             && args.num_bufs() == 6
-            && let Some(tmp_bytes) = self
-                .pipes
-                .dense_moe
-                .as_ref()
-                .and_then(|dm| dm.select_moe_dn_per_exp(bytes).map(|x| x.4))
+            && self.try_launch_moe_dn_per_exp(args, bytes)?
         {
-            let need_alloc = self.moe_dn_tmp.as_ref().is_none_or(|b| b.len() < tmp_bytes);
-            if need_alloc {
-                self.moe_dn_tmp = Some(self.dev.alloc_buffer(tmp_bytes.max(4096))?);
-            }
-            let raw_bufs: Vec<_> = args.bufs().collect();
-            let r0 = MetalBufRange::from_slice(raw_bufs[0]);
-            let r1 = MetalBufRange::from_slice(raw_bufs[1]);
-            let r2 = MetalBufRange::from_slice(raw_bufs[2]);
-            let r3 = MetalBufRange::from_slice(raw_bufs[3]);
-            let r4 = MetalBufRange::from_slice(raw_bufs[4]);
-            let w_y = MetalBufRange::from_slice(raw_bufs[5]);
-            let tmp_range = {
-                let tmp = self.moe_dn_tmp.as_ref().expect("moe_dn_tmp allocated");
-                MetalBufRange::from_buf_offset(tmp, 0)
-            };
-            self.prepare_dispatch(&[r0, r1, r2, r3], &[tmp_range])?;
-            let (dn_pipe, dn_grid) = {
-                let (dn_p, _, dn_g, _, _) = self
-                    .pipes
-                    .dense_moe
-                    .as_ref()
-                    .expect("dense_moe present")
-                    .select_moe_dn_per_exp(bytes)
-                    .expect("verified per_exp");
-                (dn_p, dn_g)
-            };
-            let tmp_ref = self.moe_dn_tmp.as_ref().expect("moe_dn_tmp present");
-            let dn_bufs = [
-                (raw_bufs[0].buf, raw_bufs[0].offset as u64),
-                (raw_bufs[1].buf, raw_bufs[1].offset as u64),
-                (raw_bufs[2].buf, raw_bufs[2].offset as u64),
-                (raw_bufs[3].buf, raw_bufs[3].offset as u64),
-                (tmp_ref, 0),
-            ];
-            let cmd = self.active_cmd.as_mut().expect("active_cmd present");
-            dispatch_metal_packed_bytes(cmd, dn_pipe, dn_grid, [128, 1, 1], &dn_bufs, bytes)?;
-
-            self.prepare_dispatch(&[tmp_range, r3, r4], &[w_y])?;
-            let (_, comb_pipe, _, comb_grid, _) = self
-                .pipes
-                .dense_moe
-                .as_ref()
-                .expect("dense_moe present")
-                .select_moe_dn_per_exp(bytes)
-                .expect("verified per_exp");
-            let tmp_ref = self.moe_dn_tmp.as_ref().expect("moe_dn_tmp present");
-            let comb_bufs = [
-                (tmp_ref, 0),
-                (raw_bufs[3].buf, raw_bufs[3].offset as u64),
-                (raw_bufs[4].buf, raw_bufs[4].offset as u64),
-                (raw_bufs[5].buf, raw_bufs[5].offset as u64),
-            ];
-            let cmd = self.active_cmd.as_mut().expect("active_cmd present");
-            return dispatch_metal_packed_bytes(
-                cmd,
-                comb_pipe,
-                comb_grid,
-                [128, 1, 1],
-                &comb_bufs,
-                bytes,
-            );
+            return Ok(());
         }
 
         let mut bufs = Vec::with_capacity(args.num_bufs().min(MAX_KERNEL_BUFS));
@@ -1814,7 +1831,7 @@ impl DeviceDriver for MetalDriver {
             let scratch = crate::dosa_indexer::metal::MetalDosaScratch::empty(&self.dev)?;
             self.dosa = Some((kernels, scratch));
         }
-        let (kernels, scratch) = self.dosa.as_mut().expect("dosa initialized");
+        let (_kernels, scratch) = self.dosa.as_mut().expect("dosa initialized");
         scratch.ensure(
             &self.dev,
             seq_len,
@@ -1823,11 +1840,9 @@ impl DeviceDriver for MetalDriver {
             prior_group_budget,
             cfg,
         )?;
-        if self.active_cmd.is_none() {
-            self.active_cmd = Some(self.dev.begin_cmd()?);
-        }
+        self.barrier_all()?;
+        let (kernels, scratch) = self.dosa.as_mut().expect("dosa initialized");
         let cmd = self.active_cmd.as_mut().expect("active_cmd present");
-        cmd.memory_barrier();
         kernels.dispatch_compressed_f32(
             cmd,
             scratch,
