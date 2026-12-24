@@ -6,6 +6,7 @@ use super::{
     DenseQuantMode,
     quant_sim::{detect_active_experts, simulate_linear_nvfp4, simulate_linear_t16k8},
 };
+use crate::streaming_io::par_chunks_mut as par_token_chunks_mut;
 use siphon_runtime::{
     dsv41::{
         Dsv41Config,
@@ -72,24 +73,6 @@ pub(super) struct StreamingDsv41Runner {
     active_index_k: Vec<f32>,
     active_topk_idxs: Vec<Vec<usize>>,
     active_candidates: Vec<Vec<bool>>,
-}
-
-fn par_token_chunks_mut<T: Send, F>(buf: &mut [T], seq_len: usize, stride: usize, f: F)
-where
-    F: Fn(usize, usize, &mut [T]) + Sync,
-{
-    let n_threads = std::thread::available_parallelism()
-        .map_or(1, std::num::NonZeroUsize::get)
-        .min(seq_len.max(1));
-    let chunk_t = seq_len.div_ceil(n_threads);
-    let f_ref = &f;
-    std::thread::scope(|scope| {
-        for (tid, chunk) in buf.chunks_mut(chunk_t * stride).enumerate() {
-            let start_t = tid * chunk_t;
-            let take = chunk.len() / stride;
-            scope.spawn(move || f_ref(start_t, take, chunk));
-        }
-    });
 }
 
 impl StreamingDsv41Runner {

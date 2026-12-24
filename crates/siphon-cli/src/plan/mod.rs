@@ -236,6 +236,37 @@ pub fn command() -> Command {
     Args::command()
 }
 
+fn write_cluster_plan(
+    out: &mut impl io::Write,
+    args: &Args,
+    spec: &siphon::DecoderArchSpec,
+    include_header: bool,
+) -> anyhow::Result<()> {
+    let cpu_ram_bytes = placement::parse_cpu_ram_arg(&args.cpu_ram)?;
+    let mut hosts = if let Some(raw_gpu) = args.gpu.as_deref() {
+        let (count, profile) = device::parse_gpu_profile_spec(raw_gpu)?;
+        placement::build_profile_host_hardware(profile, count, cpu_ram_bytes)
+    } else {
+        placement::build_local_host_hardware(cpu_ram_bytes)
+    };
+    hosts.extend(placement::parse_peer_hardware_specs(&args.peer_specs)?);
+    let objective = placement::parse_placement_objective(&args.objective)?;
+    let ctx = args.context.unwrap_or(32_768);
+    let plan = placement::plan_for_arch_spec(spec, &hosts, ctx, args.dfly2, objective)?;
+    if include_header {
+        writeln!(
+            out,
+            "model: {} | layers={} | hidden={} | vocab={} | target_ctx={ctx}",
+            spec.arch_name,
+            spec.layers.len(),
+            spec.hidden,
+            spec.vocab
+        )?;
+    }
+    write!(out, "{}", placement::format_cluster_placement_plan(&plan))?;
+    Ok(())
+}
+
 /// Displays the memory plan for arguments parsed by [`command`].
 ///
 /// # Errors
@@ -246,28 +277,8 @@ pub fn run(mut matches: ArgMatches) -> anyhow::Result<()> {
     let force_cluster = args.cluster || !args.peer_specs.is_empty() || args.cpu_ram != "0";
     if force_cluster {
         let spec = siphon::DecoderArchSpec::from_hf_config_json(&args.model)?;
-        let cpu_ram_bytes = placement::parse_cpu_ram_arg(&args.cpu_ram)?;
-        let mut hosts = if let Some(raw_gpu) = args.gpu.as_deref() {
-            let (count, profile) = device::parse_gpu_profile_spec(raw_gpu)?;
-            placement::build_profile_host_hardware(profile, count, cpu_ram_bytes)
-        } else {
-            placement::build_local_host_hardware(cpu_ram_bytes)
-        };
-        hosts.extend(placement::parse_peer_hardware_specs(&args.peer_specs)?);
-        let objective = placement::parse_placement_objective(&args.objective)?;
-        let ctx = args.context.unwrap_or(32_768);
-        let plan = placement::plan_for_arch_spec(&spec, &hosts, ctx, args.dfly2, objective)?;
         let mut out = io::stdout().lock();
-        writeln!(
-            out,
-            "model: {} | layers={} | hidden={} | vocab={} | target_ctx={ctx}",
-            spec.arch_name,
-            spec.layers.len(),
-            spec.hidden,
-            spec.vocab
-        )?;
-        write!(out, "{}", placement::format_cluster_placement_plan(&plan))?;
-        return Ok(());
+        return write_cluster_plan(&mut out, &args, &spec, true);
     }
     let model_config = ModelConfig::load(&args.model)?;
     if !model_config.capabilities().plan {
@@ -371,14 +382,7 @@ fn print_arch_summary(args: &Args, model_config: &ModelConfig) -> anyhow::Result
     }
 
     if let Ok(spec) = siphon::DecoderArchSpec::from_hf_config_json(&args.model) {
-        let cpu_ram_bytes = placement::parse_cpu_ram_arg(&args.cpu_ram)?;
-        let mut hosts = placement::build_local_host_hardware(cpu_ram_bytes);
-        hosts.extend(placement::parse_peer_hardware_specs(&args.peer_specs)?);
-        let objective = placement::parse_placement_objective(&args.objective)?;
-        let ctx = args.context.unwrap_or(32_768);
-        if let Ok(plan) = placement::plan_for_arch_spec(&spec, &hosts, ctx, args.dfly2, objective) {
-            write!(out, "{}", placement::format_cluster_placement_plan(&plan))?;
-        }
+        let _ = write_cluster_plan(&mut out, args, &spec, false);
     }
     Ok(())
 }
@@ -565,26 +569,17 @@ fn write_qwen4_plan_summary(
             Qwen4PooledPlan::DEFAULT_PAGE_BYTES,
             Qwen4PooledPlan::DEFAULT_PAGE_BYTES,
         );
-        if pooled.host_pool_bytes > 0 {
-            return writeln!(
-                out,
-                "qwen4 pooled estimate (weights={}, streams={}, kv={}, gdn={}, idx={}): est. weights {} GiB | fixed state {} MiB/slot | GPU pool {} GiB | lazy host pool up to {} GiB | est. pooled capacity: {} tokens (max {} / stream)",
-                args.weights,
-                pooled.streams,
-                args.kv,
-                args.gdn_state,
-                args.indexer,
-                memory::gib(gpu_ckpt_bytes),
-                pooled.fixed_per_slot >> 20,
-                memory::gib(pooled.gpu_pool_bytes),
-                memory::gib(pooled.host_pool_bytes),
-                pooled.pooled_tokens,
-                pooled.slot_capacity,
-            );
-        }
+        let host_frag = if pooled.host_pool_bytes > 0 {
+            format!(
+                " | lazy host pool up to {} GiB",
+                memory::gib(pooled.host_pool_bytes)
+            )
+        } else {
+            String::new()
+        };
         return writeln!(
             out,
-            "qwen4 pooled estimate (weights={}, streams={}, kv={}, gdn={}, idx={}): est. weights {} GiB | fixed state {} MiB/slot | GPU pool {} GiB | est. pooled capacity: {} tokens (max {} / stream)",
+            "qwen4 pooled estimate (weights={}, streams={}, kv={}, gdn={}, idx={}): est. weights {} GiB | fixed state {} MiB/slot | GPU pool {} GiB{host_frag} | est. pooled capacity: {} tokens (max {} / stream)",
             args.weights,
             pooled.streams,
             args.kv,
@@ -603,37 +598,31 @@ fn write_qwen4_plan_summary(
         kv_host_per_layer,
         host_ram_budget,
     );
-    if plan.total_host_kv_bytes > 0 {
-        writeln!(
-            out,
-            "qwen4 estimate (weights={}, streams={}, kv={}, gdn={}, idx={}): est. weights {} GiB | fixed state {} MiB/slot | QSA VRAM {:.2} KiB/pos/slot | pinned host KV {} GiB ({} MiB/slot) | est. max context: {} tokens",
-            args.weights,
-            plan.streams,
-            args.kv,
-            args.gdn_state,
-            args.indexer,
-            memory::gib(gpu_ckpt_bytes),
-            plan.fixed_per_slot >> 20,
-            (plan.qsa_bytes_per_pos as f64) / 1024.0,
-            memory::gib(plan.total_host_kv_bytes),
-            plan.host_kv_bytes_per_stream >> 20,
-            plan.capacity,
+    let (qsa_label, host_frag) = if plan.total_host_kv_bytes > 0 {
+        (
+            "QSA VRAM",
+            format!(
+                " | pinned host KV {} GiB ({} MiB/slot)",
+                memory::gib(plan.total_host_kv_bytes),
+                plan.host_kv_bytes_per_stream >> 20,
+            ),
         )
     } else {
-        writeln!(
-            out,
-            "qwen4 estimate (weights={}, streams={}, kv={}, gdn={}, idx={}): est. weights {} GiB | fixed state {} MiB/slot | QSA KV {:.2} KiB/pos/slot | est. max context: {} tokens",
-            args.weights,
-            plan.streams,
-            args.kv,
-            args.gdn_state,
-            args.indexer,
-            memory::gib(gpu_ckpt_bytes),
-            plan.fixed_per_slot >> 20,
-            (plan.qsa_bytes_per_pos as f64) / 1024.0,
-            plan.capacity,
-        )
-    }
+        ("QSA KV", String::new())
+    };
+    writeln!(
+        out,
+        "qwen4 estimate (weights={}, streams={}, kv={}, gdn={}, idx={}): est. weights {} GiB | fixed state {} MiB/slot | {qsa_label} {:.2} KiB/pos/slot{host_frag} | est. max context: {} tokens",
+        args.weights,
+        plan.streams,
+        args.kv,
+        args.gdn_state,
+        args.indexer,
+        memory::gib(gpu_ckpt_bytes),
+        plan.fixed_per_slot >> 20,
+        (plan.qsa_bytes_per_pos as f64) / 1024.0,
+        plan.capacity,
+    )
 }
 
 #[expect(

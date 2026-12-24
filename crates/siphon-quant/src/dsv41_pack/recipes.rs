@@ -14,7 +14,7 @@ pub use siphon_runtime::dsv41::quant_manifest::{
 };
 
 /// Maximum bytes per non-layer output shard (embed/head/mtp/vision).
-pub(super) const MAX_MISC_SHARD_BYTES: usize = 4_500_000_000;
+pub(super) use crate::streaming_io::MAX_SHARD_BYTES as MAX_MISC_SHARD_BYTES;
 
 macro_rules! define_dsv41_recipes {
     ($($variant:ident => $canon:literal $(| $alias:literal)*),+ $(,)?) => {
@@ -28,6 +28,11 @@ macro_rules! define_dsv41_recipes {
         }
 
         impl Dsv41PackRecipe {
+            /// All accepted CLI recipe names and aliases (single source of truth for `siphon pack`).
+            pub const ALL_CLI_NAMES: &'static [&'static str] = &[
+                $($canon, $($alias,)*)+
+            ];
+
             /// Parses a CLI `--recipe` string into a [`Dsv41PackRecipe`].
             pub fn parse(s: &str) -> Result<Self> {
                 match s {

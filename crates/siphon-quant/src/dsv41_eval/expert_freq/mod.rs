@@ -710,33 +710,23 @@ pub fn profile_dsv41_expert_freq_gpu_with_options(
     out_json: &Path,
     opts: &ExpertFreqOptions,
 ) -> Result<ExpertFreqProfile> {
-    use std::{sync::Arc, time::Instant};
+    use std::time::Instant;
 
     use anyhow::ensure;
 
-    use super::gpu_eval::build_init_h_bf16;
-    use crate::dsv41_pack::Dsv41QuantManifest;
-    use siphon_runtime::{
-        dsv41::{Dsv41Config, cuda::Dsv41CudaStreamEval, weights::SafetensorsShardIndex},
-        engram::{EngramDiskStore, load_or_build_compressed_token_map},
-    };
+    use super::{StreamingCheckpointCtx, gpu_eval::build_init_h_bf16};
+    use siphon_runtime::dsv41::cuda::Dsv41CudaStreamEval;
 
     ensure!(!tokens.is_empty(), "tokens must be non-empty");
     let t_start = Instant::now();
-    let cfg = Dsv41Config::from_dir(model_dir)?;
-    let manifest = Dsv41QuantManifest::load_optional(model_dir)?;
-    let mut reader = SafetensorsShardIndex::open(model_dir)?;
-    let engram_store = (!cfg.engram_layer_ids.is_empty())
-        .then(|| EngramDiskStore::open_from_dir(model_dir, &cfg.engram_layer_ids, 64 * 1024 * 1024))
-        .transpose()?
-        .map(Arc::new);
-    let engram_token_map = (!cfg.engram_layer_ids.is_empty())
-        .then(|| load_or_build_compressed_token_map(model_dir))
-        .transpose()?;
+    let mut ckpt = StreamingCheckpointCtx::open(model_dir, 64 * 1024 * 1024)?;
 
-    let (seq_len, num_layers, num_experts) =
-        (tokens.len(), cfg.num_hidden_layers, cfg.n_routed_experts);
-    let topk = cfg.num_experts_per_tok.min(num_experts);
+    let (seq_len, num_layers, num_experts) = (
+        tokens.len(),
+        ckpt.cfg.num_hidden_layers,
+        ckpt.cfg.n_routed_experts,
+    );
+    let topk = ckpt.cfg.num_experts_per_tok.min(num_experts);
     let chunks: Vec<&[u32]> = tokens.chunks(opts.chunk_size.max(1)).collect();
     let max_chunk_len = chunks.iter().map(|c| c.len()).max().unwrap_or(1);
     let mut chunk_spans = Vec::with_capacity(chunks.len());
@@ -746,26 +736,26 @@ pub fn profile_dsv41_expert_freq_gpu_with_options(
         off += c.len();
     }
 
-    let embed = reader.load_linear("embed")?;
+    let embed = ckpt.reader.load_linear("embed")?;
     let mut cuda_eval = Dsv41CudaStreamEval::new_with_cap_seq(
-        &cfg,
+        &ckpt.cfg,
         chunks[0],
         max_chunk_len,
-        engram_token_map.as_ref(),
+        ckpt.engram_token_map.as_ref(),
         0,
     )?;
     let mut states = Vec::with_capacity(chunks.len());
     for chunk in &chunks {
-        let init_h = build_init_h_bf16(&cfg, &embed, chunk)?;
+        let init_h = build_init_h_bf16(&ckpt.cfg, &embed, chunk)?;
         states.push(cuda_eval.new_recipe_state_for_tokens(chunk, &init_h)?);
     }
     drop(embed);
 
     let (layers_out, layer_topk_ids, prefetch_probe) = stream_layer_expert_traces_gpu(
-        &cfg,
-        manifest.as_ref(),
-        &mut reader,
-        engram_store.as_ref(),
+        &ckpt.cfg,
+        ckpt.manifest.as_ref(),
+        &mut ckpt.reader,
+        ckpt.engram_store.as_ref(),
         &mut cuda_eval,
         &mut states,
         &chunk_spans,

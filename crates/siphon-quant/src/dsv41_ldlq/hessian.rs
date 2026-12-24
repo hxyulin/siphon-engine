@@ -190,15 +190,9 @@ fn sym_damped_cholesky_f64(sym_mat: &[f64], dim: usize, damp: f32, trace_src: &[
     let trace: f64 = (0..dim).map(|r| trace_src[r * dim + r]).sum();
     #[expect(clippy::cast_precision_loss, reason = "dim fits cleanly in f64")]
     let diag_add = f64::from(damp.max(1e-6)) * (trace / (dim as f64)).max(1e-8);
-    let mut l_mat = vec![0.0f64; dim * dim];
+    let mut l_mat = crate::dsv41_ldlq_linalg::symmetrize_lower_f64(sym_mat, dim);
     for i in 0..dim {
-        for j in 0..=i {
-            let mut v = f64::midpoint(sym_mat[i * dim + j], sym_mat[j * dim + i]);
-            if i == j {
-                v += diag_add;
-            }
-            l_mat[i * dim + j] = v;
-        }
+        l_mat[i * dim + i] += diag_add;
     }
     cholesky_lower_f64_inplace_cpu(&mut l_mat, dim);
     l_mat
@@ -206,29 +200,19 @@ fn sym_damped_cholesky_f64(sym_mat: &[f64], dim: usize, damp: f32, trace_src: &[
 
 fn fwht_256_cols_par<T: Send>(tmp: &[f64], dim: usize, out: &mut [T], cast: fn(f64) -> T) {
     let n_chunks = dim / 256;
-    let n_threads = std::thread::available_parallelism()
-        .map_or(1, std::num::NonZeroUsize::get)
-        .min(n_chunks.max(1));
-    let ch_per_t = n_chunks.div_ceil(n_threads);
-    std::thread::scope(|scope| {
-        for (ti, part) in out.chunks_mut(ch_per_t * 256 * dim).enumerate() {
-            let start_ch = ti * ch_per_t;
-            let take_ch = part.len() / (256 * dim);
-            scope.spawn(move || {
-                let mut col = [0.0f64; 256];
-                for lch in 0..take_ch {
-                    let r_base = (start_ch + lch) * 256;
-                    for c in 0..dim {
-                        for r in 0..256 {
-                            col[r] = tmp[(r_base + r) * dim + c];
-                        }
-                        fwht_256_inplace_f64(&mut col);
-                        for r in 0..256 {
-                            part[(lch * 256 + r) * dim + c] = cast(col[r]);
-                        }
-                    }
+    crate::streaming_io::par_chunks_mut(out, n_chunks, 256 * dim, |start_ch, take_ch, part| {
+        let mut col = [0.0f64; 256];
+        for lch in 0..take_ch {
+            let r_base = (start_ch + lch) * 256;
+            for c in 0..dim {
+                for r in 0..256 {
+                    col[r] = tmp[(r_base + r) * dim + c];
                 }
-            });
+                fwht_256_inplace_f64(&mut col);
+                for r in 0..256 {
+                    part[(lch * 256 + r) * dim + c] = cast(col[r]);
+                }
+            }
         }
     });
 }
@@ -347,50 +331,30 @@ pub(crate) fn compute_full_dim_comp_rot_from_hqq_f32_cpu(
 
     let l_mat = sym_damped_cholesky_f64(h_qq, dim, comp_damp, h_qq);
 
-    let n_threads = std::thread::available_parallelism()
-        .map_or(1, std::num::NonZeroUsize::get)
-        .min(dim.max(1));
     let alpha_f64 = f64::from(alpha);
 
     // Solve `L L^T m_j = -C_qd[:, j]` in parallel across columns `j in 0..dim`.
     // Notice `m_j[i] = M_delta[i, j] = M_delta^T[j, i]`, so row `j` of `T = I + alpha * M_delta^T`
     // is formed directly in-place and immediately transformed by row-wise block-256 FWHT (`T H_256`).
     let mut tmp = vec![0.0f64; dim * dim];
-    let cols_per_t = dim.div_ceil(n_threads);
-    let (l_ref, c_ref) = (&l_mat, &c_qd);
-    std::thread::scope(|scope| {
-        for (ti, part) in tmp.chunks_mut(cols_per_t * dim).enumerate() {
-            let start_j = ti * cols_per_t;
-            scope.spawn(move || {
-                let mut y = vec![0.0f64; dim];
-                for (lj, dst_row) in part.chunks_exact_mut(dim).enumerate() {
-                    let gj = start_j + lj;
-                    for i in 0..dim {
-                        let mut sum = -c_ref[i * dim + gj];
-                        for (lv, &yk) in l_ref[i * dim..i * dim + i].iter().zip(&y[..i]) {
-                            sum -= lv * yk;
-                        }
-                        let diag = l_ref[i * dim + i];
-                        y[i] = if diag > 1e-18 { sum / diag } else { 0.0 };
-                    }
-                    for i in (0..dim).rev() {
-                        let diag = l_ref[i * dim + i];
-                        let mi = if diag > 1e-18 { y[i] / diag } else { 0.0 };
-                        y[i] = mi;
-                        for (yk, &lv) in y[..i].iter_mut().zip(&l_ref[i * dim..i * dim + i]) {
-                            *yk -= mi * lv;
-                        }
-                    }
-                    for v in &mut y {
-                        *v *= alpha_f64;
-                    }
-                    y[gj] += 1.0;
-                    dst_row.copy_from_slice(&y);
-                    for blk in dst_row.as_chunks_mut::<256>().0 {
-                        fwht_256_inplace_f64(blk);
-                    }
-                }
-            });
+    crate::streaming_io::par_chunks_mut(&mut tmp, dim, dim, |start_j, _, part| {
+        let mut y = vec![0.0f64; dim];
+        for (lj, dst_row) in part.chunks_exact_mut(dim).enumerate() {
+            let gj = start_j + lj;
+            for i in 0..dim {
+                y[i] = -c_qd[i * dim + gj];
+            }
+            let _ = crate::dsv41_ldlq_linalg::cholesky_solve_inplace_f64(
+                &l_mat, dim, &mut y, 1e-18, false,
+            );
+            for v in &mut y {
+                *v *= alpha_f64;
+            }
+            y[gj] += 1.0;
+            dst_row.copy_from_slice(&y);
+            for blk in dst_row.as_chunks_mut::<256>().0 {
+                fwht_256_inplace_f64(blk);
+            }
         }
     });
     drop(l_mat);
@@ -689,28 +653,17 @@ impl FullDimLdlqFactors {
     }
 
     fn from_hessian_f64_cpu(h_orig: &[f64], dim: usize, damp: f32) -> Self {
-        let n_threads = std::thread::available_parallelism()
-            .map_or(1, std::num::NonZeroUsize::get)
-            .min(dim.max(1));
         let mut tmp = vec![0.0f64; dim * dim];
-        {
-            let rows_per_t = dim.div_ceil(n_threads);
-            std::thread::scope(|scope| {
-                for (ti, part) in tmp.chunks_mut(rows_per_t * dim).enumerate() {
-                    let (start, take) = (ti * rows_per_t, part.len() / dim);
-                    scope.spawn(move || {
-                        for lr in 0..take {
-                            let gr = start + lr;
-                            let dst = &mut part[lr * dim..(lr + 1) * dim];
-                            dst.copy_from_slice(&h_orig[gr * dim..(gr + 1) * dim]);
-                            for blk in dst.as_chunks_mut::<256>().0 {
-                                fwht_256_inplace_f64(blk);
-                            }
-                        }
-                    });
+        crate::streaming_io::par_chunks_mut(&mut tmp, dim, dim, |start, take, part| {
+            for lr in 0..take {
+                let gr = start + lr;
+                let dst = &mut part[lr * dim..(lr + 1) * dim];
+                dst.copy_from_slice(&h_orig[gr * dim..(gr + 1) * dim]);
+                for blk in dst.as_chunks_mut::<256>().0 {
+                    fwht_256_inplace_f64(blk);
                 }
-            });
-        }
+            }
+        });
 
         // 2. Column-wise block-256 FWHT + damped Cholesky.
         let mut h_rot = vec![0.0f64; dim * dim];
@@ -883,16 +836,9 @@ impl Block256LdlqFactors {
         let mut l_diag = Vec::with_capacity(n_chunks);
         let mut inv_diag_4 = Vec::with_capacity(n_chunks);
         let mut inv_diag_8 = Vec::with_capacity(n_chunks);
-        let mut l_mat = vec![0.0f64; 256 * 256];
-
         for (h_rot, &diag_add) in h_rot_blocks.iter().zip(diag_adds) {
             assert_eq!(h_rot.len(), 256 * 256);
-            l_mat.fill(0.0);
-            for i in 0..256 {
-                for j in 0..=i {
-                    l_mat[i * 256 + j] = f64::midpoint(h_rot[i * 256 + j], h_rot[j * 256 + i]);
-                }
-            }
+            let mut l_mat = crate::dsv41_ldlq_linalg::symmetrize_lower_f64(h_rot, 256);
             crate::dsv41_ldlq_linalg::cholesky_panel_lower_f64(&mut l_mat, 256, diag_add);
             #[expect(clippy::cast_possible_truncation, reason = "Cholesky factor fits f32")]
             let l_f32: Vec<f32> = l_mat.iter().map(|&v| v as f32).collect();

@@ -3,7 +3,6 @@
 
 use std::{
     collections::{BTreeMap, HashMap},
-    fs,
     path::Path,
     time::Instant,
 };
@@ -19,16 +18,16 @@ use crate::{
         NEMO_V3C_W1_4D256_BLOCKS, NEMO_V3C_W2_4D256_BLOCKS, compute_w1_row_norm4_from_mxfp4,
         quantize_mxfp4_slab_ldlq_diag,
     },
-    streaming_io::StreamingShardWriter,
+    streaming_io::{
+        MAX_SHARD_BYTES, StreamingShardWriter, copy_matching_assets, push_packed_moe_slab,
+        write_json_pretty,
+    },
+    t16_pack::quantize_bf16_embed_to_int8,
 };
 use siphon_runtime::absvq::{
     BlockMoeQuantSpec, Mistral5KvPrecision, Mistral5MoePrecision, MoeMatrixFormat,
-    NEMO_EARLY_LDLQ_W2_BLOCKS, NEMO_LOW6_W1_BLOCKS, SiphonQuantManifest,
-    quantize_bf16_slices_to_int8_host, quantize_mxfp4_slab,
+    NEMO_EARLY_LDLQ_W2_BLOCKS, NEMO_LOW6_W1_BLOCKS, SiphonQuantManifest, quantize_mxfp4_slab,
 };
-
-/// Maximum uncompressed tensor bytes per output `.safetensors` shard (~4.2 GiB < 5 GB HF limit).
-const MAX_SHARD_BYTES: usize = 4_500_000_000;
 
 /// Supported Mistral 5 packing recipes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -257,20 +256,18 @@ pub fn pack_mistral5_checkpoint_with_calib(
     non_expert_raws.sort_by(|a, b| a.0.cmp(&b.0));
 
     let mut writer = StreamingShardWriter::new(dst_dir)?;
-    for fname in [
-        "params.json",
-        "tekken.json",
-        "tokenizer_config.json",
-        "chat_template.jinja",
-        "LICENSE",
-        "LICENSE.md",
-    ] {
-        let p = src_dir.join(fname);
-        if p.is_file() {
-            fs::copy(&p, dst_dir.join(fname))
-                .with_context(|| format!("copying {fname} to {}", dst_dir.display()))?;
-        }
-    }
+    copy_matching_assets(
+        src_dir,
+        dst_dir,
+        &[
+            "params.json",
+            "tekken.json",
+            "tokenizer_config.json",
+            "chat_template.jinja",
+            "LICENSE",
+            "LICENSE.md",
+        ],
+    )?;
 
     eprintln!(
         "[pack] recipe={recipe_id} | processing {} non-expert text tensors (dense_int8={})...",
@@ -287,9 +284,7 @@ pub fn pack_mistral5_checkpoint_with_calib(
             && entry.shape.len() == 2
         {
             let (rows, cols) = (entry.shape[0], entry.shape[1]);
-            let (q_bytes, s_vec) =
-                quantize_bf16_slices_to_int8_host(&[(ckpt.bytes(entry), rows)], cols);
-            let s_bytes: Vec<u8> = s_vec.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let (q_bytes, s_bytes) = quantize_bf16_embed_to_int8(ckpt.bytes(entry), rows, cols)?;
             let scale_name = raw_name.strip_suffix(".weight").map_or_else(
                 || format!("{raw_name}.int8_scale"),
                 |stem| format!("{stem}.int8_scale"),
@@ -494,19 +489,17 @@ pub fn pack_mistral5_checkpoint_with_calib(
                 };
                 let q_cols = q.len() / (n_exp * rows);
                 let s_cols = s.len() / (n_exp * rows * if s_dtype == "F16" { 2 } else { 1 });
-                writer.push_with_limit(
-                    format!("{raw_prefix}.{tag}.weight"),
-                    "U8".to_owned(),
-                    vec![n_exp, rows, q_cols],
+                push_packed_moe_slab(
+                    writer,
+                    &format!("{raw_prefix}.{tag}"),
+                    n_exp,
+                    rows,
+                    q_cols,
                     q,
-                    MAX_SHARD_BYTES,
-                )?;
-                writer.push_with_limit(
-                    format!("{raw_prefix}.{tag}.scale"),
-                    s_dtype.to_owned(),
-                    vec![n_exp, rows, s_cols],
+                    s_dtype,
+                    s_cols,
                     s,
-                    MAX_SHARD_BYTES,
+                    Some(MAX_SHARD_BYTES),
                 )?;
             }
         } else {
@@ -613,10 +606,7 @@ pub fn pack_mistral5_checkpoint_with_calib(
         moe_layers: manifest_layers,
         mtp_moe,
     };
-    fs::write(
-        dst_dir.join("siphon_quant.json"),
-        serde_json::to_string_pretty(&manifest)?,
-    )?;
+    write_json_pretty(&dst_dir.join("siphon_quant.json"), &manifest)?;
 
     let elapsed = t0.elapsed().as_secs_f64();
     eprintln!(

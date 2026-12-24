@@ -72,6 +72,59 @@ pub(crate) fn cholesky_panel_lower_f64(panel: &mut [f64], n: usize, diag_add: f6
     }
 }
 
+/// Copies the symmetrized lower triangle of `src` (`[dim, dim]`) into a fresh `[dim, dim]` buffer.
+pub(crate) fn symmetrize_lower_f64(src: &[f64], dim: usize) -> Vec<f64> {
+    let mut lower = vec![0.0_f64; dim * dim];
+    for i in 0..dim {
+        for j in 0..=i {
+            lower[i * dim + j] = f64::midpoint(src[i * dim + j], src[j * dim + i]);
+        }
+    }
+    lower
+}
+
+/// Solves `L L^T x = b` in-place on `rhs` (`len == dim`) for lower-triangular `lower` (`[dim, dim]`).
+/// When `abort_on_small_diag` is `true`, returns `false` if any diagonal entry is non-finite or `<= floor`.
+pub(crate) fn cholesky_solve_inplace_f64(
+    lower: &[f64],
+    dim: usize,
+    rhs: &mut [f64],
+    floor: f64,
+    abort_on_small_diag: bool,
+) -> bool {
+    for i in 0..dim {
+        let mut sum = rhs[i];
+        for (lv, &yk) in lower[i * dim..i * dim + i].iter().zip(&rhs[..i]) {
+            sum -= lv * yk;
+        }
+        let diag = lower[i * dim + i];
+        if !diag.is_finite() || diag <= floor {
+            if abort_on_small_diag {
+                return false;
+            }
+            rhs[i] = 0.0;
+        } else {
+            rhs[i] = sum / diag;
+        }
+    }
+    for i in (0..dim).rev() {
+        let diag = lower[i * dim + i];
+        if !diag.is_finite() || diag <= floor {
+            if abort_on_small_diag {
+                return false;
+            }
+            rhs[i] = 0.0;
+            continue;
+        }
+        let xi = rhs[i] / diag;
+        rhs[i] = xi;
+        for (yk, &lv) in rhs[..i].iter_mut().zip(&lower[i * dim..i * dim + i]) {
+            *yk -= xi * lv;
+        }
+    }
+    rhs.iter().all(|v| v.is_finite())
+}
+
 /// Exact CPU lower-triangular Cholesky (`A = L L^T`) on a small `n x n` row-major `f32` diagonal
 /// panel (accumulating inner products in `f64` for stability), reading only the lower triangle
 /// (`i >= j`), adding `diag_add` to each diagonal entry, and zeroing the strict upper triangle.
@@ -191,13 +244,9 @@ pub fn matmul_f32_auto(
         return out;
     }
     let mut out = vec![0.0_f32; rows * cols];
-    let n_threads = std::thread::available_parallelism()
-        .map_or(1, std::num::NonZeroUsize::get)
-        .min(rows);
-    if n_threads <= 1 || rows * inner * cols < 131_072 {
-        for r in 0..rows {
-            let lrow = &lhs[r * inner..(r + 1) * inner];
-            let orow = &mut out[r * cols..(r + 1) * cols];
+    let run_band = |start: usize, part: &mut [f32]| {
+        for (lr, orow) in part.chunks_exact_mut(cols).enumerate() {
+            let lrow = &lhs[(start + lr) * inner..(start + lr + 1) * inner];
             for (k, &lv) in lrow.iter().enumerate() {
                 let rrow = &rhs[k * cols..(k + 1) * cols];
                 for (dst, &rv) in orow.iter_mut().zip(rrow) {
@@ -205,32 +254,14 @@ pub fn matmul_f32_auto(
                 }
             }
         }
-        return out;
+    };
+    if rows * inner * cols < 131_072 {
+        run_band(0, &mut out);
+    } else {
+        crate::streaming_io::par_chunks_mut(&mut out, rows, cols, |start, _, part| {
+            run_band(start, part);
+        });
     }
-    let rows_per_t = rows.div_ceil(n_threads);
-    std::thread::scope(|scope| {
-        let mut rem = out.as_mut_slice();
-        let mut r0 = 0usize;
-        while r0 < rows {
-            let take = rows_per_t.min(rows - r0);
-            let (part, next) = rem.split_at_mut(take * cols);
-            rem = next;
-            let start = r0;
-            r0 += take;
-            scope.spawn(move || {
-                for lr in 0..take {
-                    let lrow = &lhs[(start + lr) * inner..(start + lr + 1) * inner];
-                    let orow = &mut part[lr * cols..(lr + 1) * cols];
-                    for (k, &lv) in lrow.iter().enumerate() {
-                        let rrow = &rhs[k * cols..(k + 1) * cols];
-                        for (dst, &rv) in orow.iter_mut().zip(rrow) {
-                            *dst = lv.mul_add(rv, *dst);
-                        }
-                    }
-                }
-            });
-        }
-    });
     out
 }
 

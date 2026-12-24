@@ -35,9 +35,15 @@ use crate::{
     dsv41_pack::Dsv41QuantManifest,
 };
 use siphon_runtime::{
-    dsv41::{Dsv41Config, weights::SafetensorsShardIndex},
+    dsv41::{
+        Dsv41Config, Dsv41ScoringFunc,
+        cpu::sigmoid_f32,
+        weights::{Dsv41LayerWeights, SafetensorsShardIndex},
+    },
     engram::{EngramDiskStore, load_or_build_compressed_token_map},
 };
+
+pub use crate::dsv41_ldlq::DEFAULT_LDLQ_CALIBRATION_CORPUS as DEFAULT_CALIBRATION_CORPUS;
 
 pub use cpu_eval::{
     eval_dsv41_multi_recipe_streaming, eval_dsv41_multi_recipe_weights,
@@ -68,62 +74,100 @@ pub use sensitivity::{
     Dsv41SensitivityProfile, profile_dsv41_layer_sensitivity, solve_dsv41_layer_knapsack,
 };
 
-/// Default multi-domain calibration corpus (~380–450 tokens across most BPE tokenizers) covering
-/// technical prose, Rust systems code, structured JSON tool calls, and STEM math/physics.
-pub const DEFAULT_CALIBRATION_CORPUS: &str = r#"# Systems & Reasoning Calibration Prompt
-
-In modern Mixture-of-Experts (MoE) language models, decoding latency is fundamentally bounded by
-memory bandwidth rather than peak arithmetic throughput. When routing 6 out of 384 experts per
-token, the down-projection matrix W2 carries higher quantization sensitivity than W1 or W3 because
-SwiGLU multiplicative gating amplifies small perturbations right before accumulation into the
-hyper-connected residual stream.
-
-```rust
-pub fn kl_divergence_exact(ref_logits: &[f32], quant_logits: &[f32]) -> f64 {
-    assert_eq!(ref_logits.len(), quant_logits.len());
-    let log_z = |xs: &[f32]| -> f64 {
-        let m = xs.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
-        m + xs.iter().map(|&v| ((v as f64) - m).exp()).sum::<f64>().ln()
-    };
-    let (lz_p, lz_q) = (log_z(ref_logits), log_z(quant_logits));
-    ref_logits
-        .iter()
-        .zip(quant_logits)
-        .map(|(&p, &q)| {
-            let lp = (p as f64) - lz_p;
-            let lq = (q as f64) - lz_q;
-            lp.exp() * (lp - lq)
-        })
-        .sum::<f64>()
-        .max(0.0)
-}
-```
-
-Tool call example:
-```json
-{
-  "id": "call_01HZX9K2",
-  "type": "function",
-  "function": {
-    "name": "benchmark_quant_recipe",
-    "arguments": {
-      "recipe": "spark-2x-heavy-2.6bpw",
-      "dense_nvfp4": true,
-      "stage_cut": [20, 40],
-      "max_kl_budget": 0.035
+/// Applies DeepSeek-V4.1 router activation (`SqrtSoftplus`, `Sigmoid`, or `Softmax`) in-place
+/// to temperature-scaled router logits `scores`.
+pub(crate) fn apply_router_scoring(scores: &mut [f32], scoring: Dsv41ScoringFunc) {
+    match scoring {
+        Dsv41ScoringFunc::SqrtSoftplus => {
+            for s in scores {
+                let sp = if *s > 20.0 {
+                    *s
+                } else if *s < -20.0 {
+                    s.exp()
+                } else {
+                    s.exp().ln_1p()
+                };
+                *s = sp.sqrt();
+            }
+        }
+        Dsv41ScoringFunc::Sigmoid => {
+            for s in scores {
+                *s = sigmoid_f32(*s);
+            }
+        }
+        Dsv41ScoringFunc::Softmax => {
+            let max_s = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let mut sum = 0.0_f32;
+            for s in scores.iter_mut() {
+                *s = (*s - max_s).exp();
+                sum += *s;
+            }
+            let inv_sum = 1.0 / sum.max(1e-20);
+            for s in scores {
+                *s *= inv_sum;
+            }
+        }
     }
-  }
 }
-```
 
-Mathematics & Physics Derivation:
-Consider the Gaussian integral I = integral_{-inf}^{inf} exp(-alpha * x^2) dx = sqrt(pi / alpha)
-for alpha > 0. Differentiating with respect to alpha gives the second moment E[X^2] = 1/(2*alpha).
-For an orthogonal Walsh-Hadamard transform H_n satisfying H_n^T H_n = I_n, rotating a heavy-tailed
-weight vector w -> u = H_n w preserves the Euclidean norm ||u||_2 = ||w||_2 while concentrating
-coordinates toward an isotropic Gaussian distribution N(0, sigma^2 I_n), reducing vector-quantizer
-distortion D = (1/n) E[||u - Q(u)||_2^2] by more than 2.4 dB at 3 bits per weight.
-"#;
+/// Shared 1-layer-at-a-time streaming checkpoint handle (`config`, optional `dsv41_quant.json`,
+/// safetensors index, and optional disk-offloaded Engram store + compressed token map).
+pub(crate) struct StreamingCheckpointCtx {
+    pub(crate) cfg: Dsv41Config,
+    pub(crate) manifest: Option<Dsv41QuantManifest>,
+    pub(crate) reader: SafetensorsShardIndex,
+    pub(crate) engram_layers: Vec<usize>,
+    pub(crate) engram_store: Option<Arc<EngramDiskStore>>,
+    pub(crate) engram_token_map: Option<(Vec<i32>, usize)>,
+}
+
+impl StreamingCheckpointCtx {
+    pub(crate) fn open(model_dir: &Path, engram_cache_bytes: usize) -> Result<Self> {
+        let cfg = Dsv41Config::from_dir(model_dir)?;
+        let manifest = Dsv41QuantManifest::load_optional(model_dir)?;
+        let reader = SafetensorsShardIndex::open(model_dir)?;
+        let engram_layers = cfg.engram_layer_ids.clone();
+        let engram_store = (!engram_layers.is_empty())
+            .then(|| EngramDiskStore::open_from_dir(model_dir, &engram_layers, engram_cache_bytes))
+            .transpose()?
+            .map(Arc::new);
+        let engram_token_map = (!engram_layers.is_empty())
+            .then(|| load_or_build_compressed_token_map(model_dir))
+            .transpose()?;
+        Ok(Self {
+            cfg,
+            manifest,
+            reader,
+            engram_layers,
+            engram_store,
+            engram_token_map,
+        })
+    }
+
+    pub(crate) fn load_layer(&mut self, layer_id: usize) -> Result<Dsv41LayerWeights> {
+        self.reader.load_single_layer(
+            layer_id,
+            &self.cfg,
+            self.manifest.as_ref(),
+            self.engram_store.as_ref(),
+            &self.engram_layers,
+        )
+    }
+
+    pub(crate) fn evict_after(&mut self, layer_id: usize, keep_head: bool) {
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        {
+            let keep = self.reader.shard_paths_needed_after(
+                layer_id + 1,
+                self.cfg.num_hidden_layers,
+                keep_head,
+            );
+            self.reader.evict_shard_files_not_in(&keep);
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        let _ = (&self.reader, layer_id, keep_head);
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Reusable 1-Layer Calibration Activation Streamer (for `siphon pack --ldlq`)
@@ -133,11 +177,7 @@ distortion D = (1/n) E[||u - Q(u)||_2^2] by more than 2.4 dB at 3 bits per weigh
 /// (`< 15 GiB` peak host RAM) and collects Hybrid Hessian LDLQ factors (`H_ffn` + per-expert
 /// Block-256 `H_w2`) for each requested decoder layer.
 pub(crate) struct Dsv41CalibStreamer {
-    cfg: Dsv41Config,
-    manifest: Option<Dsv41QuantManifest>,
-    reader: SafetensorsShardIndex,
-    engram_layers: Vec<usize>,
-    engram_store: Option<Arc<EngramDiskStore>>,
+    ckpt: StreamingCheckpointCtx,
     runner: StreamingDsv41Runner,
     next_layer: usize,
 }
@@ -153,34 +193,18 @@ impl Dsv41CalibStreamer {
             !cal_tokens.is_empty(),
             "calibration token slice must be non-empty"
         );
-        let cfg = Dsv41Config::from_dir(model_dir)?;
-        let manifest = Dsv41QuantManifest::load_optional(model_dir)?;
-        let mut reader = SafetensorsShardIndex::open(model_dir)?;
-        let engram_layers = cfg.engram_layer_ids.clone();
-        let engram_store = if engram_layers.is_empty() {
-            None
-        } else {
-            Some(Arc::new(EngramDiskStore::open_from_dir(
-                model_dir,
-                &engram_layers,
-                engram_cache_bytes,
-            )?))
-        };
-        let engram_token_map = if engram_layers.is_empty() {
-            None
-        } else {
-            Some(load_or_build_compressed_token_map(model_dir)?)
-        };
+        let mut ckpt = StreamingCheckpointCtx::open(model_dir, engram_cache_bytes)?;
         let runner = {
-            let embed = reader.load_linear("embed")?;
-            StreamingDsv41Runner::new(&cfg, &embed, cal_tokens, engram_token_map.as_ref())?
+            let embed = ckpt.reader.load_linear("embed")?;
+            StreamingDsv41Runner::new(
+                &ckpt.cfg,
+                &embed,
+                cal_tokens,
+                ckpt.engram_token_map.as_ref(),
+            )?
         };
         Ok(Self {
-            cfg,
-            manifest,
-            reader,
-            engram_layers,
-            engram_store,
+            ckpt,
             runner,
             next_layer: 0,
         })
@@ -195,58 +219,33 @@ impl Dsv41CalibStreamer {
         ldlq_cfg: &Dsv41LdlqConfig,
     ) -> Result<LayerLdlqFactors> {
         ensure!(
-            layer_id >= self.next_layer && layer_id < self.cfg.num_hidden_layers,
+            layer_id >= self.next_layer && layer_id < self.ckpt.cfg.num_hidden_layers,
             "Dsv41CalibStreamer cannot step backwards to layer {layer_id} (at {})",
             self.next_layer
         );
         while self.next_layer < layer_id {
             let l = self.next_layer;
-            let lw = self.reader.load_single_layer(
-                l,
-                &self.cfg,
-                self.manifest.as_ref(),
-                self.engram_store.as_ref(),
-                &self.engram_layers,
-            )?;
-            let pre = self.runner.run_layer_pre_moe(&self.cfg, &lw, None)?;
-            self.runner.run_layer_moe(&self.cfg, &lw.ffn, l, pre);
+            let lw = self.ckpt.load_layer(l)?;
+            let pre = self.runner.run_layer_pre_moe(&self.ckpt.cfg, &lw, None)?;
+            self.runner.run_layer_moe(&self.ckpt.cfg, &lw.ffn, l, pre);
             drop(lw);
-            #[cfg(any(target_os = "linux", target_os = "windows"))]
-            {
-                let keep =
-                    self.reader
-                        .shard_paths_needed_after(l + 1, self.cfg.num_hidden_layers, false);
-                self.reader.evict_shard_files_not_in(&keep);
-            }
+            self.ckpt.evict_after(l, false);
             self.next_layer += 1;
         }
 
-        let lw = self.reader.load_single_layer(
-            layer_id,
-            &self.cfg,
-            self.manifest.as_ref(),
-            self.engram_store.as_ref(),
-            &self.engram_layers,
-        )?;
-        let pre = self.runner.run_layer_pre_moe(&self.cfg, &lw, None)?;
+        let lw = self.ckpt.load_layer(layer_id)?;
+        let pre = self.runner.run_layer_pre_moe(&self.ckpt.cfg, &lw, None)?;
         let factors = collect_layer_ldlq_factors_with_config(
-            &self.cfg,
+            &self.ckpt.cfg,
             &lw,
             &pre.x_in,
             self.runner.seq_len,
             ldlq_cfg,
             None,
         );
-        self.runner.run_layer_moe(&self.cfg, &lw.ffn, layer_id, pre);
-        #[cfg(any(target_os = "linux", target_os = "windows"))]
-        {
-            let keep = self.reader.shard_paths_needed_after(
-                layer_id + 1,
-                self.cfg.num_hidden_layers,
-                false,
-            );
-            self.reader.evict_shard_files_not_in(&keep);
-        }
+        self.runner
+            .run_layer_moe(&self.ckpt.cfg, &lw.ffn, layer_id, pre);
+        self.ckpt.evict_after(layer_id, false);
         self.next_layer = layer_id + 1;
         Ok(factors)
     }

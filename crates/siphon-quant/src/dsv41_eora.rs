@@ -22,6 +22,10 @@ use half::{bf16, f16};
 use safetensors::{Dtype, tensor::TensorView};
 use serde::Serialize;
 
+use crate::{
+    dsv41_ldlq_linalg::{cholesky_panel_lower_f64, symmetrize_lower_f64},
+    streaming_io::{SplitMix64, par_chunks_mut, sqnr_db, write_json_pretty},
+};
 use siphon_runtime::{
     absvq::dequant_nvfp4_row,
     decoder_engine::transport::f32_to_fp8_e4m3,
@@ -138,28 +142,6 @@ pub struct EoraReport {
     pub adapter_bytes_bf16: usize,
 }
 
-struct SplitMix64(u64);
-
-impl SplitMix64 {
-    const fn new(seed: u64) -> Self {
-        Self(seed)
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-
-    fn next_normal_f64(&mut self) -> f64 {
-        let u1 = ((self.next_u64() >> 11) as f64 + 1.0) / ((1u64 << 53) as f64 + 1.0);
-        let u2 = ((self.next_u64() >> 11) as f64) / ((1u64 << 53) as f64);
-        (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
-    }
-}
-
 /// Lower-triangular Cholesky factorization `A + damping * I = L L^T` in row-major `f64`.
 fn cholesky_lower_f64(sym_mat: &[f64], dim: usize, damping: f64) -> Result<Vec<f64>> {
     ensure!(
@@ -169,13 +151,8 @@ fn cholesky_lower_f64(sym_mat: &[f64], dim: usize, damping: f64) -> Result<Vec<f
         dim,
         dim
     );
-    let mut lower = vec![0.0_f64; dim * dim];
-    for i in 0..dim {
-        for j in 0..=i {
-            lower[i * dim + j] = f64::midpoint(sym_mat[i * dim + j], sym_mat[j * dim + i]);
-        }
-    }
-    crate::dsv41_ldlq_linalg::cholesky_panel_lower_f64(&mut lower, dim, damping);
+    let mut lower = symmetrize_lower_f64(sym_mat, dim);
+    cholesky_panel_lower_f64(&mut lower, dim, damping);
     Ok(lower)
 }
 
@@ -225,16 +202,11 @@ fn matmul_f64(lhs: &[f64], rhs: &[f64], rows: usize, inner: usize, cols: usize) 
             }
         }
     };
-    let n_threads = par_threads(rows.saturating_mul(inner).saturating_mul(cols), rows);
-    if n_threads <= 1 {
+    if rows.saturating_mul(inner).saturating_mul(cols) < 2_000_000 {
         run(lhs, &mut out);
     } else {
-        let cr = rows.div_ceil(n_threads);
-        std::thread::scope(|s| {
-            for (ti, oc) in out.chunks_mut(cr * cols).enumerate() {
-                let (r0, r1) = (ti * cr, ((ti + 1) * cr).min(rows));
-                s.spawn(move || run(&lhs[r0 * inner..r1 * inner], oc));
-            }
+        par_chunks_mut(&mut out, rows, cols, |start, take, oc| {
+            run(&lhs[start * inner..(start + take) * inner], oc);
         });
     }
     out
@@ -607,16 +579,6 @@ impl WeightingFactor {
     }
 }
 
-fn sqnr_db(sig_sq: f64, err_sq: f64) -> f64 {
-    if sig_sq <= 0.0 {
-        0.0
-    } else if err_sq <= 1e-30 * sig_sq {
-        120.0
-    } else {
-        10.0 * (sig_sq / err_sq).log10()
-    }
-}
-
 fn build_eora_report(
     w_ref_f64: &[f64],
     delta_f64: &[f64],
@@ -795,11 +757,7 @@ pub fn write_peft_eora_adapter(
         r: rank,
         target_modules: target_modules.into_iter().collect(),
     };
-    fs::write(
-        out_dir.join("adapter_config.json"),
-        serde_json::to_string_pretty(&cfg).context("serialize adapter_config.json")?,
-    )
-    .context("write adapter_config.json")?;
+    write_json_pretty(&out_dir.join("adapter_config.json"), &cfg)?;
 
     let views: BTreeMap<String, TensorView<'_>> = owned_buffers
         .iter()

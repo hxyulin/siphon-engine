@@ -19,8 +19,10 @@ use crate::{
         apply_comp_rot_cpu,
     },
     dsv41_ldlq_linalg::{
-        cholesky_panel_lower_f64, cublas_linalg_available, gpu_matmul_f32, matmul_f32_auto,
+        cholesky_panel_lower_f64, cholesky_solve_inplace_f64, cublas_linalg_available,
+        gpu_matmul_f32, matmul_f32_auto, symmetrize_lower_f64,
     },
+    streaming_io::par_chunks_mut,
 };
 use siphon_runtime::{
     absvq::{
@@ -238,45 +240,10 @@ fn solve_tiny_spd_f64(a_in: &[f64], rhs: &[f64], dim: usize) -> Option<Vec<f64>>
         return None;
     }
     let ridge = 1e-6 * (trace / (dim as f64)).max(1e-18);
-    let mut lower = vec![0.0_f64; dim * dim];
-    for i in 0..dim {
-        for j in 0..=i {
-            lower[i * dim + j] = f64::midpoint(a_in[i * dim + j], a_in[j * dim + i]);
-        }
-    }
+    let mut lower = symmetrize_lower_f64(a_in, dim);
     cholesky_panel_lower_f64(&mut lower, dim, ridge);
-
-    // Forward substitution: L fwd = rhs
-    let mut fwd = vec![0.0_f64; dim];
-    for i in 0..dim {
-        let mut acc = rhs[i];
-        for k in 0..i {
-            acc -= lower[i * dim + k] * fwd[k];
-        }
-        let diag = lower[i * dim + i];
-        if !diag.is_finite() || diag <= 1e-15 {
-            return None;
-        }
-        fwd[i] = acc / diag;
-    }
-    // Back substitution: L^T sol = fwd
-    let mut sol = vec![0.0_f64; dim];
-    for i in (0..dim).rev() {
-        let mut acc = fwd[i];
-        for k in (i + 1)..dim {
-            acc -= lower[k * dim + i] * sol[k];
-        }
-        let diag = lower[i * dim + i];
-        if !diag.is_finite() || diag <= 1e-15 {
-            return None;
-        }
-        sol[i] = acc / diag;
-    }
-    if sol.iter().all(|v| v.is_finite()) {
-        Some(sol)
-    } else {
-        None
-    }
+    let mut sol = rhs.to_vec();
+    cholesky_solve_inplace_f64(&lower, dim, &mut sol, 1e-15, true).then_some(sol)
 }
 
 fn decode_rotated_rows_par(
@@ -290,42 +257,28 @@ fn decode_rotated_rows_par(
     let chunk_bytes = fmt.rotated_chunk_bytes().expect("rotated format");
     let row_code_bytes = n_chunks * chunk_bytes;
     let mut out = vec![0.0_f32; n_rows * dim];
-    if n_rows == 0 {
-        return out;
-    }
-    let n_threads = std::thread::available_parallelism()
-        .map_or(1, std::num::NonZeroUsize::get)
-        .min(n_rows);
-    let rows_per_t = n_rows.div_ceil(n_threads);
-    std::thread::scope(|scope| {
-        for (ti, part) in out.chunks_mut(rows_per_t * dim).enumerate() {
-            let start = ti * rows_per_t;
-            let take = part.len() / dim;
-            scope.spawn(move || {
-                let mut buf = [0.0_f32; 256];
-                for lr in 0..take {
-                    let gr = start + lr;
-                    let row_c = &codes[gr * row_code_bytes..(gr + 1) * row_code_bytes];
-                    let row_s =
-                        scales_bytes.map(|s| &s[gr * n_chunks * 2..(gr + 1) * n_chunks * 2]);
-                    for ch in 0..n_chunks {
-                        let _ = decode_chunk_unit_rot(
-                            fmt,
-                            &row_c[ch * chunk_bytes..(ch + 1) * chunk_bytes],
-                            &mut buf,
-                        );
-                        let dst = &mut part[lr * dim + ch * 256..lr * dim + (ch + 1) * 256];
-                        if let Some(rs) = row_s {
-                            let sc = f16::from_le_bytes([rs[ch * 2], rs[ch * 2 + 1]]).to_f32();
-                            for i in 0..256 {
-                                dst[i] = buf[i] * sc;
-                            }
-                        } else {
-                            dst.copy_from_slice(&buf);
-                        }
+    par_chunks_mut(&mut out, n_rows, dim, |start, take, part| {
+        let mut buf = [0.0_f32; 256];
+        for lr in 0..take {
+            let gr = start + lr;
+            let row_c = &codes[gr * row_code_bytes..(gr + 1) * row_code_bytes];
+            let row_s = scales_bytes.map(|s| &s[gr * n_chunks * 2..(gr + 1) * n_chunks * 2]);
+            for ch in 0..n_chunks {
+                let _ = decode_chunk_unit_rot(
+                    fmt,
+                    &row_c[ch * chunk_bytes..(ch + 1) * chunk_bytes],
+                    &mut buf,
+                );
+                let dst = &mut part[lr * dim + ch * 256..lr * dim + (ch + 1) * 256];
+                if let Some(rs) = row_s {
+                    let sc = f16::from_le_bytes([rs[ch * 2], rs[ch * 2 + 1]]).to_f32();
+                    for i in 0..256 {
+                        dst[i] = buf[i] * sc;
                     }
+                } else {
+                    dst.copy_from_slice(&buf);
                 }
-            });
+            }
         }
     });
     out
@@ -407,8 +360,6 @@ pub fn refit_joint_scales_rot_rows_full_h(
         .collect();
 
     // Process in row batches (B = 512 rows => ~10 MB per buffer) to bound peak memory and saturate cuBLAS.
-    let n_threads = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
-
     for r0 in (0..n_rows).step_by(BATCH_ROWS) {
         let r1 = (r0 + BATCH_ROWS).min(n_rows);
         let br = r1 - r0;
@@ -472,48 +423,35 @@ pub fn refit_joint_scales_rot_rows_full_h(
 
         // 4. Solve `C x C` SPD system per row in parallel with monotonic `f16` acceptance check!
         let scales_batch = &mut scales_bytes[r0 * n_chunks * 2..r1 * n_chunks * 2];
-        let rows_per_t = br.div_ceil(n_threads.min(br));
-        let (a_ref, b_ref) = (&a_mats, &b_vecs);
-        std::thread::scope(|scope| {
-            for (ti, part) in scales_batch
-                .chunks_mut(rows_per_t * n_chunks * 2)
-                .enumerate()
-            {
-                let start = ti * rows_per_t;
-                let take = part.len() / (n_chunks * 2);
-                scope.spawn(move || {
-                    let (mut s_old, mut s_new_f16, mut s_new_f64) = (
-                        vec![0.0_f64; n_chunks],
-                        vec![f16::ZERO; n_chunks],
-                        vec![0.0_f64; n_chunks],
-                    );
-                    for lr in 0..take {
-                        let row_idx = start + lr;
-                        let a_mat = &a_ref
-                            [row_idx * n_chunks * n_chunks..(row_idx + 1) * n_chunks * n_chunks];
-                        let b_vec = &b_ref[row_idx * n_chunks..(row_idx + 1) * n_chunks];
-                        let row_s = &mut part[lr * n_chunks * 2..(lr + 1) * n_chunks * 2];
+        par_chunks_mut(scales_batch, br, n_chunks * 2, |start, take, part| {
+            let (mut s_old, mut s_new_f16, mut s_new_f64) = (
+                vec![0.0_f64; n_chunks],
+                vec![f16::ZERO; n_chunks],
+                vec![0.0_f64; n_chunks],
+            );
+            for lr in 0..take {
+                let row_idx = start + lr;
+                let a_mat =
+                    &a_mats[row_idx * n_chunks * n_chunks..(row_idx + 1) * n_chunks * n_chunks];
+                let b_vec = &b_vecs[row_idx * n_chunks..(row_idx + 1) * n_chunks];
+                let row_s = &mut part[lr * n_chunks * 2..(lr + 1) * n_chunks * 2];
+                for c in 0..n_chunks {
+                    s_old[c] =
+                        f64::from(f16::from_le_bytes([row_s[c * 2], row_s[c * 2 + 1]]).to_f32());
+                }
+                if let Some(s_sol) = solve_tiny_spd_f64(a_mat, b_vec, n_chunks) {
+                    for c in 0..n_chunks {
+                        s_new_f16[c] = f16::from_f32(s_sol[c] as f32);
+                        s_new_f64[c] = f64::from(s_new_f16[c].to_f32());
+                    }
+                    let err_old = quad_obj_f64(a_mat, b_vec, &s_old, n_chunks);
+                    let err_new = quad_obj_f64(a_mat, b_vec, &s_new_f64, n_chunks);
+                    if err_new.is_finite() && err_new < err_old {
                         for c in 0..n_chunks {
-                            s_old[c] = f64::from(
-                                f16::from_le_bytes([row_s[c * 2], row_s[c * 2 + 1]]).to_f32(),
-                            );
-                        }
-                        if let Some(s_sol) = solve_tiny_spd_f64(a_mat, b_vec, n_chunks) {
-                            for c in 0..n_chunks {
-                                s_new_f16[c] = f16::from_f32(s_sol[c] as f32);
-                                s_new_f64[c] = f64::from(s_new_f16[c].to_f32());
-                            }
-                            let err_old = quad_obj_f64(a_mat, b_vec, &s_old, n_chunks);
-                            let err_new = quad_obj_f64(a_mat, b_vec, &s_new_f64, n_chunks);
-                            if err_new.is_finite() && err_new < err_old {
-                                for c in 0..n_chunks {
-                                    row_s[c * 2..c * 2 + 2]
-                                        .copy_from_slice(&s_new_f16[c].to_le_bytes());
-                                }
-                            }
+                            row_s[c * 2..c * 2 + 2].copy_from_slice(&s_new_f16[c].to_le_bytes());
                         }
                     }
-                });
+                }
             }
         });
     }
@@ -746,9 +684,7 @@ pub fn postprocess_nvfp4_quantized_slab(
     ldlq_cfg: &Dsv41LdlqConfig,
 ) -> Result<()> {
     let ce = active_list.map_or(n_experts, <[usize]>::len);
-    let q_row_stride = in_dim / 2;
-    let s_row_stride = in_dim / 16;
-    let n_threads = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    let (q_row_stride, s_row_stride) = (in_dim / 2, in_dim / 16);
     postprocess_quantized_slab_with(
         fmt,
         ce,
@@ -762,28 +698,21 @@ pub fn postprocess_nvfp4_quantized_slab(
         ldlq_cfg,
         true,
         |_comp_e, src_e, w_rot| {
-            let rows_per_t = out_dim.div_ceil(n_threads.min(out_dim));
-            std::thread::scope(|scope| {
-                for (ti, part) in w_rot.chunks_mut(rows_per_t * in_dim).enumerate() {
-                    let start = ti * rows_per_t;
-                    let take = part.len() / in_dim;
-                    scope.spawn(move || {
-                        let mut frow = vec![0.0_f32; in_dim];
-                        for lr in 0..take {
-                            let src_gr = src_e * out_dim + start + lr;
-                            dequant_nvfp4_row(
-                                &nvfp4_q[src_gr * q_row_stride..(src_gr + 1) * q_row_stride],
-                                &nvfp4_s[src_gr * s_row_stride..(src_gr + 1) * s_row_stride],
-                                gs2[src_e],
-                                &mut frow,
-                            );
-                            let dst = &mut part[lr * in_dim..(lr + 1) * in_dim];
-                            dst.copy_from_slice(&frow);
-                            for blk in dst.as_chunks_mut::<256>().0 {
-                                fwht_256_inplace(blk);
-                            }
-                        }
-                    });
+            par_chunks_mut(w_rot, out_dim, in_dim, |start, take, part| {
+                let mut frow = vec![0.0_f32; in_dim];
+                for lr in 0..take {
+                    let src_gr = src_e * out_dim + start + lr;
+                    dequant_nvfp4_row(
+                        &nvfp4_q[src_gr * q_row_stride..(src_gr + 1) * q_row_stride],
+                        &nvfp4_s[src_gr * s_row_stride..(src_gr + 1) * s_row_stride],
+                        gs2[src_e],
+                        &mut frow,
+                    );
+                    let dst = &mut part[lr * in_dim..(lr + 1) * in_dim];
+                    dst.copy_from_slice(&frow);
+                    for blk in dst.as_chunks_mut::<256>().0 {
+                        fwht_256_inplace(blk);
+                    }
                 }
             });
         },
@@ -857,20 +786,12 @@ mod tests {
         out
     }
 
-    fn rand_normal(state: &mut u64) -> f32 {
-        let mut next_u = || {
-            *state = state
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1_442_695_040_888_963_407);
-            ((*state >> 40) as f32 + 0.5) / ((1u32 << 24) as f32)
-        };
-        let u1 = next_u().max(1e-7);
-        let u2 = next_u();
-        (-2.0 * u1.ln()).sqrt() * (std::f32::consts::TAU * u2).cos()
+    fn rand_normal(rng: &mut crate::streaming_io::SplitMix64) -> f32 {
+        rng.next_normal_f32()
     }
 
     fn make_correlated_h(dim: usize, seed: u64) -> Vec<f64> {
-        let mut rng = seed;
+        let mut rng = crate::streaming_io::SplitMix64::new(seed);
         let n_tok = 96usize;
         let mut x = vec![0.0_f32; n_tok * dim];
         for t in 0..n_tok {
@@ -936,7 +857,7 @@ mod tests {
 
     #[test]
     fn decode_chunk_unit_rot_matches_canonical_dequant_all_formats() {
-        let mut rng = 0x51a0_7001_u64;
+        let mut rng = crate::streaming_io::SplitMix64::new(0x51a0_7001);
         let dim = 512usize;
         let w: Vec<f32> = (0..dim).map(|_| rand_normal(&mut rng) * 0.05).collect();
         let factors = FullDimLdlqFactors::identity(dim, DEFAULT_LDLQ_DAMP);
@@ -997,7 +918,7 @@ mod tests {
 
     #[test]
     fn joint_cross_chunk_scale_refit_improves_h_sqnr_on_correlated_h() {
-        let mut rng = 0x51a0_7002_u64;
+        let mut rng = crate::streaming_io::SplitMix64::new(0x51a0_7002);
         let dim = 1024usize;
         let n_rows = 24usize;
         let h_orig = make_correlated_h(dim, 0x51a0_7003);
@@ -1042,7 +963,7 @@ mod tests {
 
     #[test]
     fn output_gain_correction_restores_signal_energy_data_free_and_hessian() {
-        let mut rng = 0x51a0_7004_u64;
+        let mut rng = crate::streaming_io::SplitMix64::new(0x51a0_7004);
         let dim = 512usize;
         let n_rows = 32usize;
         let h_orig = make_correlated_h(dim, 0x51a0_7005);
@@ -1116,8 +1037,8 @@ mod tests {
         let mut topk_ids = Vec::new();
         let mut topk_weights = Vec::new();
         let mut expert_hidden = Vec::new();
-        let mut rng = 0xEB_0001_u64;
-        let mut push_tok = |eid: u32, amp: f32, rng: &mut u64| {
+        let mut rng = crate::streaming_io::SplitMix64::new(0xEB_0001);
+        let mut push_tok = |eid: u32, amp: f32, rng: &mut crate::streaming_io::SplitMix64| {
             topk_ids.push(eid);
             topk_weights.push(1.0_f32);
             for _ in 0..256 {

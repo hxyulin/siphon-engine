@@ -26,41 +26,31 @@ const DEFAULT_SPARSE_LRU_BYTES: u64 = 2 * GIB;
 /// Parses a human-readable byte size string such as `"0"`, `"64G"`, `"64GiB"`, `"512M"`,
 /// `"1.5T"`, `"1024K"`, or `"4096B"`.
 pub fn parse_byte_size(raw: &str) -> Result<u64> {
+    const SUFFIXES: &[(&str, f64)] = &[
+        ("tib", TIB as f64),
+        ("tb", 1e12),
+        ("t", TIB as f64),
+        ("gib", GIB as f64),
+        ("gb", 1e9),
+        ("g", GIB as f64),
+        ("mib", MIB as f64),
+        ("mb", 1e6),
+        ("m", MIB as f64),
+        ("kib", KIB as f64),
+        ("kb", 1e3),
+        ("k", KIB as f64),
+        ("b", 1.0),
+    ];
     let trimmed = raw.trim();
     ensure!(!trimmed.is_empty(), "byte size cannot be empty");
     if trimmed == "0" {
         return Ok(0);
     }
     let lower = trimmed.to_ascii_lowercase();
-    let (num_str, mult): (&str, f64) = if let Some(s) = lower.strip_suffix("tib") {
-        (s, TIB as f64)
-    } else if let Some(s) = lower.strip_suffix("tb") {
-        (s, 1_000_000_000_000.0)
-    } else if let Some(s) = lower.strip_suffix('t') {
-        (s, TIB as f64)
-    } else if let Some(s) = lower.strip_suffix("gib") {
-        (s, GIB as f64)
-    } else if let Some(s) = lower.strip_suffix("gb") {
-        (s, 1_000_000_000.0)
-    } else if let Some(s) = lower.strip_suffix('g') {
-        (s, GIB as f64)
-    } else if let Some(s) = lower.strip_suffix("mib") {
-        (s, MIB as f64)
-    } else if let Some(s) = lower.strip_suffix("mb") {
-        (s, 1_000_000.0)
-    } else if let Some(s) = lower.strip_suffix('m') {
-        (s, MIB as f64)
-    } else if let Some(s) = lower.strip_suffix("kib") {
-        (s, KIB as f64)
-    } else if let Some(s) = lower.strip_suffix("kb") {
-        (s, 1_000.0)
-    } else if let Some(s) = lower.strip_suffix('k') {
-        (s, KIB as f64)
-    } else if let Some(s) = lower.strip_suffix('b') {
-        (s, 1.0)
-    } else {
-        (lower.as_str(), 1.0)
-    };
+    let (num_str, mult) = SUFFIXES
+        .iter()
+        .find_map(|&(sfx, m)| lower.strip_suffix(sfx).map(|s| (s, m)))
+        .unwrap_or((lower.as_str(), 1.0));
     let val: f64 = num_str
         .trim()
         .parse()
@@ -594,6 +584,43 @@ pub fn build_local_host_hardware(cpu_ram_bytes: u64) -> Vec<HostHardwareSpec> {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared HostHardwareSpec builder for multi-GPU profile and local NVIDIA probe"
+)]
+fn make_gpu_host_spec(
+    host_id: String,
+    gpu_vram_bytes: u64,
+    gpu_bandwidth_gb_s: f64,
+    gpu_tier: DeviceTier,
+    is_primary: bool,
+    total_ram: u64,
+    cpu_ram_bytes: u64,
+    cpu_bandwidth_gb_s: f64,
+    disk_bytes: u64,
+) -> HostHardwareSpec {
+    HostHardwareSpec {
+        host_id,
+        gpu_vram_bytes,
+        gpu_bandwidth_gb_s,
+        gpu_tier,
+        p2p_domain: Some(0),
+        total_host_ram_bytes: if is_primary { total_ram } else { 0 },
+        os_reserve_bytes: if is_primary {
+            DEFAULT_OS_RESERVE_BYTES
+        } else {
+            0
+        },
+        cpu_offload_max_bytes: if is_primary { cpu_ram_bytes } else { 0 },
+        cpu_bandwidth_gb_s,
+        pcie_bw_gb_s: DEFAULT_PCIE_BW_GB_S,
+        pcie_rtt_ms: DEFAULT_PCIE_RTT_MS,
+        disk_bytes,
+        lan_rtt_ms: 0.2,
+        lan_bw_gb_s: 1.25,
+    }
+}
+
 /// Builds [`HostHardwareSpec`] nodes for a preset datacenter/workstation GPU profile
 /// (`count` identical GPUs in the same NVLink/PCIe P2P domain, e.g. `1xB200-SXM` or `8xH100-SXM`).
 #[must_use]
@@ -605,29 +632,23 @@ pub fn build_profile_host_hardware(
     let n = count.max(1);
     let total_ram = cpu_ram_bytes.max(256 * GIB);
     (0..n)
-        .map(|idx| HostHardwareSpec {
-            host_id: if n == 1 {
+        .map(|idx| {
+            let host_id = if n == 1 {
                 profile.id.to_owned()
             } else {
                 format!("{}-gpu{idx}", profile.id)
-            },
-            gpu_vram_bytes: (profile.vram_gib as u64) * GIB,
-            gpu_bandwidth_gb_s: profile.bandwidth_gb_s,
-            gpu_tier: DeviceTier::Gpu,
-            p2p_domain: Some(0),
-            total_host_ram_bytes: if idx == 0 { total_ram } else { 0 },
-            os_reserve_bytes: if idx == 0 {
-                DEFAULT_OS_RESERVE_BYTES
-            } else {
-                0
-            },
-            cpu_offload_max_bytes: if idx == 0 { cpu_ram_bytes } else { 0 },
-            cpu_bandwidth_gb_s: 120.0,
-            pcie_bw_gb_s: DEFAULT_PCIE_BW_GB_S,
-            pcie_rtt_ms: DEFAULT_PCIE_RTT_MS,
-            disk_bytes: 1024 * GIB,
-            lan_rtt_ms: 0.2,
-            lan_bw_gb_s: 1.25,
+            };
+            make_gpu_host_spec(
+                host_id,
+                (profile.vram_gib as u64) * GIB,
+                profile.bandwidth_gb_s,
+                DeviceTier::Gpu,
+                idx == 0,
+                total_ram,
+                cpu_ram_bytes,
+                120.0,
+                1024 * GIB,
+            )
         })
         .collect()
 }
@@ -977,58 +998,45 @@ fn probe_nvidia_gpus(
                 total_ram.saturating_sub(DEFAULT_OS_RESERVE_BYTES),
             ),
         };
-        let bw = estimate_nvidia_bw_gb_s(name);
-        specs.push(HostHardwareSpec {
-            host_id: if idx == 0 {
+        specs.push(make_gpu_host_spec(
+            if idx == 0 {
                 host_id.to_owned()
             } else {
                 format!("{host_id}-gpu{idx}")
             },
-            gpu_vram_bytes: vram,
-            gpu_bandwidth_gb_s: bw,
-            gpu_tier: tier,
-            p2p_domain: Some(0),
-            total_host_ram_bytes: if idx == 0 { total_ram } else { 0 },
-            os_reserve_bytes: if idx == 0 {
-                DEFAULT_OS_RESERVE_BYTES
-            } else {
-                0
-            },
-            cpu_offload_max_bytes: if idx == 0 { cpu_ram_bytes } else { 0 },
-            cpu_bandwidth_gb_s: 80.0,
-            pcie_bw_gb_s: DEFAULT_PCIE_BW_GB_S,
-            pcie_rtt_ms: DEFAULT_PCIE_RTT_MS,
+            vram,
+            estimate_nvidia_bw_gb_s(name),
+            tier,
+            idx == 0,
+            total_ram,
+            cpu_ram_bytes,
+            80.0,
             disk_bytes,
-            lan_rtt_ms: 0.2,
-            lan_bw_gb_s: 1.25,
-        });
+        ));
     }
     Some(specs)
 }
 
 #[cfg(any(not(target_os = "macos"), test))]
 fn estimate_nvidia_bw_gb_s(name: &str) -> f64 {
-    if name.contains("B300") || name.contains("B200") || name.contains("GB200") {
-        8000.0
-    } else if name.contains("H200") {
-        4800.0
-    } else if name.contains("H100") {
-        3350.0
-    } else if name.contains("A100") {
-        2000.0
-    } else if name.contains("PRO 6000") {
-        1800.0
-    } else if name.contains("5090") {
-        1792.0
-    } else if name.contains("4090") {
-        1008.0
-    } else if name.contains("5080") {
-        960.0
-    } else if name.contains("GB10") || name.contains("Spark") {
-        273.0
-    } else {
-        600.0
-    }
+    const TABLE: &[(&str, f64)] = &[
+        ("B300", 8000.0),
+        ("B200", 8000.0),
+        ("GB200", 8000.0),
+        ("H200", 4800.0),
+        ("H100", 3350.0),
+        ("A100", 2000.0),
+        ("PRO 6000", 1800.0),
+        ("5090", 1792.0),
+        ("4090", 1008.0),
+        ("5080", 960.0),
+        ("GB10", 273.0),
+        ("Spark", 273.0),
+    ];
+    TABLE
+        .iter()
+        .find_map(|&(pat, bw)| name.contains(pat).then_some(bw))
+        .unwrap_or(600.0)
 }
 
 #[cfg(test)]

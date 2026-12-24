@@ -10,75 +10,21 @@ use std::{
 use anyhow::{Context as _, Result, ensure};
 
 use super::{
-    DSV41_MANIFEST_FILENAME, DSV41_MANIFEST_FORMAT, Dsv41LayerQuantSpec, Dsv41PackOptions,
-    Dsv41PackRecipe, Dsv41PackSummary, Dsv41QuantManifest, ExpertKeyMap, GpuAbsVqPacker, IndexFile,
-    IndexMetadata, PartitionedMtpKeys, ShardReaderPool, StreamingShardWriter, StreamingSourceIndex,
-    copy_metadata_assets, hardlink_or_symlink_shard, pack_layer_expert_proj,
+    AutoAbsVqQuantizer, DSV41_MANIFEST_FILENAME, DSV41_MANIFEST_FORMAT, Dsv41LayerQuantSpec,
+    Dsv41PackOptions, Dsv41PackRecipe, Dsv41PackSummary, Dsv41QuantManifest, ExpertKeyMap,
+    IndexFile, IndexMetadata, PartitionedMtpKeys, ShardReaderPool, StreamingShardWriter,
+    StreamingSourceIndex, copy_metadata_assets, hardlink_or_symlink_shard, pack_layer_expert_proj,
     pack_layer_expert_proj_to_weight, parse_expert_subpath, parse_layer_index, partition_mtp_keys,
-    push_expert_weight_to_writer, read_config_layer_count, resolve_mtp_t16_ldlq_cfg,
-    resolve_pack_ldlq_tokens, t16_format_from_k, write_pending_to_shard_path,
+    push_expert_weight_to_writer, read_config_layer_count, read_index_weight_map,
+    resolve_mtp_t16_ldlq_cfg, resolve_pack_ldlq_tokens, resolve_stage_range, t16_format_from_k,
+    write_json_pretty,
 };
 use crate::{
     dsv41_eval::Dsv41CalibStreamer,
     dsv41_ldlq::{Dsv41LdlqConfig, LayerLdlqFactors, OutputGainMode},
+    t16_pack::{copy_layer_dense_with_nvfp4, t16_manifest_meta},
 };
-use serde_json::Value;
 use siphon_runtime::absvq::MoeMatrixFormat;
-
-pub(super) fn open_gpu_packer_logged(tag: &str) -> Option<GpuAbsVqPacker> {
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
-    {
-        match GpuAbsVqPacker::new(0) {
-            Ok(p) => {
-                eprintln!("[{tag}] using CUDA GPU canonical quantizer");
-                Some(p)
-            }
-            Err(err) => {
-                eprintln!("[{tag}] CUDA GPU quantizer unavailable ({err:#}); falling back to CPU");
-                None
-            }
-        }
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-    {
-        let _ = tag;
-        None
-    }
-}
-
-fn flush_named_shard(
-    dst_dir: &Path,
-    shard_fname: String,
-    writer: &mut StreamingShardWriter,
-    merged_weight_map: &mut BTreeMap<String, String>,
-    new_shards: &mut BTreeSet<String>,
-    total_written_bytes: &mut u64,
-) -> Result<u64> {
-    let (written_names, shard_bytes) =
-        write_pending_to_shard_path(&dst_dir.join(&shard_fname), &writer.pending)?;
-    writer.pending.clear();
-    writer.pending_bytes = 0;
-    for name in written_names {
-        merged_weight_map.insert(name, shard_fname.clone());
-    }
-    new_shards.insert(shard_fname);
-    *total_written_bytes += shard_bytes;
-    Ok(shard_bytes)
-}
-
-fn read_index_weight_map(dir: &Path) -> Result<BTreeMap<String, String>> {
-    let path = dir.join("model.safetensors.index.json");
-    let text = fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-    let root: Value =
-        serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
-    Ok(root
-        .get("weight_map")
-        .and_then(Value::as_object)
-        .ok_or_else(|| anyhow::anyhow!("missing weight_map in {}", path.display()))?
-        .iter()
-        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_owned())))
-        .collect())
-}
 
 /// Hardlinks/symlinks unchanged shards from `base_dir` into `dst_dir` (when distinct), writes
 /// `model.safetensors.index.json` and metadata assets, and returns `(num_reused_shards, num_tensors)`.
@@ -187,16 +133,7 @@ pub(super) fn pack_dsv41_delta(
         base_manifest.num_hidden_layers
     );
     let effective_stage = opts.stage.or(base_manifest.stage);
-    let (stage_start, stage_end) = match effective_stage {
-        None => (0, num_hidden_layers),
-        Some((s, e)) => {
-            ensure!(
-                s < e && e <= num_hidden_layers,
-                "invalid stage range ({s}, {e}) for num_hidden_layers={num_hidden_layers}"
-            );
-            (s, e)
-        }
-    };
+    let (stage_start, stage_end) = resolve_stage_range(effective_stage, num_hidden_layers)?;
 
     fs::create_dir_all(dst_dir)
         .with_context(|| format!("creating delta output directory {}", dst_dir.display()))?;
@@ -249,9 +186,7 @@ pub(super) fn pack_dsv41_delta(
     } else {
         None
     };
-    let gpu_packer = needs_absvq
-        .then(|| open_gpu_packer_logged("pack-delta"))
-        .flatten();
+    let quantizer = AutoAbsVqQuantizer::new_with_tag(needs_absvq, "pack-delta", true);
 
     let mut cached_ldlq: Option<(usize, LayerLdlqFactors)> = None;
     let mut tmp_writer = StreamingShardWriter::new(dst_dir)?;
@@ -285,7 +220,7 @@ pub(super) fn pack_dsv41_delta(
             &src_index,
             &mut pool,
             &mut tmp_writer,
-            gpu_packer.as_ref(),
+            &quantizer,
             cached_ldlq.as_ref().map(|(_, lf)| lf),
             &opts.ldlq,
             opts.t16_codebook,
@@ -298,10 +233,8 @@ pub(super) fn pack_dsv41_delta(
         }
         // Prefix `siphon-delta-...` sorts lexicographically AFTER `model-...` so
         // `SafetensorsShardIndex::open` always resolves upgraded keys to the delta shard.
-        let shard_bytes = flush_named_shard(
-            dst_dir,
+        let shard_bytes = tmp_writer.flush_named_shard(
             format!("siphon-delta-{proj}-layer-{l:02}.safetensors"),
-            &mut tmp_writer,
             &mut merged_weight_map,
             &mut delta_shard_names,
             &mut total_delta_written_bytes,
@@ -340,6 +273,8 @@ pub(super) fn pack_dsv41_delta(
         .values()
         .chain(base_manifest.mtp_layers.values())
         .any(|s| s.w1.is_t16() || s.w3.is_t16() || s.w2.is_t16());
+    let (t16_state_bits, t16_mul, t16_codebook) =
+        t16_manifest_meta(has_t16, opts.t16_codebook, false);
     let output_gain_correction = if opts.ldlq.output_gain == OutputGainMode::Off {
         base_manifest.output_gain_correction.clone()
     } else {
@@ -355,15 +290,12 @@ pub(super) fn pack_dsv41_delta(
         layers: manifest_layers,
         mtp_layers: base_manifest.mtp_layers.clone(),
         engram_shards: base_manifest.engram_shards.clone(),
-        t16_state_bits: has_t16.then_some(opts.t16_codebook.state_bits()),
-        t16_mul: has_t16.then(|| "0x9597".to_owned()),
-        t16_codebook: has_t16.then_some(opts.t16_codebook),
+        t16_state_bits,
+        t16_mul,
+        t16_codebook,
         output_gain_correction,
     };
-    fs::write(
-        dst_dir.join(DSV41_MANIFEST_FILENAME),
-        serde_json::to_string_pretty(&manifest)?,
-    )?;
+    write_json_pretty(&dst_dir.join(DSV41_MANIFEST_FILENAME), &manifest)?;
 
     Ok(Dsv41PackSummary {
         recipe: opts.recipe,
@@ -448,7 +380,7 @@ pub(super) fn pack_dsv41_repack_mtp_only(
     fs::create_dir_all(dst_dir)
         .with_context(|| format!("creating MTP repack output directory {}", dst_dir.display()))?;
 
-    let gpu_packer = open_gpu_packer_logged("pack-mtp");
+    let quantizer = AutoAbsVqQuantizer::new_with_tag(true, "pack-mtp", true);
 
     // Remove all old `mtp.*` entries so obsolete raw-MTP-only shards are not carried over.
     merged_weight_map.retain(|k, _| !k.starts_with("mtp."));
@@ -473,16 +405,14 @@ pub(super) fn pack_dsv41_repack_mtp_only(
             mtp_experts.get(&m),
             &src_index,
             &mut tmp_writer,
-            gpu_packer.as_ref(),
+            &quantizer,
             &mtp_ldlq_cfg,
             opts.t16_codebook,
             opts.t16_ue4m4_scales,
             false,
         )?;
-        let shard_bytes = flush_named_shard(
-            dst_dir,
+        let shard_bytes = tmp_writer.flush_named_shard(
             format!("siphon-mtp-{m:02}.safetensors"),
-            &mut tmp_writer,
             &mut merged_weight_map,
             &mut new_mtp_shards,
             &mut total_mtp_written_bytes,
@@ -513,10 +443,8 @@ pub(super) fn pack_dsv41_repack_mtp_only(
             let data = pool.read_tensor_bytes(loc)?;
             tmp_writer.push(name.clone(), loc.dtype.clone(), loc.shape.clone(), data);
         }
-        let _ = flush_named_shard(
-            dst_dir,
+        let _ = tmp_writer.flush_named_shard(
             "siphon-mtp-misc.safetensors".to_owned(),
-            &mut tmp_writer,
             &mut merged_weight_map,
             &mut new_mtp_shards,
             &mut total_mtp_written_bytes,
@@ -549,6 +477,7 @@ pub(super) fn pack_dsv41_repack_mtp_only(
             ),
         };
     let recipe = Dsv41PackRecipe::parse(&recipe_str).unwrap_or(opts.recipe);
+    let (t16_state_bits, t16_mul, t16_codebook) = t16_manifest_meta(true, opts.t16_codebook, false);
     let manifest = Dsv41QuantManifest {
         format: DSV41_MANIFEST_FORMAT.to_owned(),
         recipe: recipe_str,
@@ -559,15 +488,12 @@ pub(super) fn pack_dsv41_repack_mtp_only(
         layers,
         mtp_layers: manifest_mtp_layers,
         engram_shards,
-        t16_state_bits: Some(opts.t16_codebook.state_bits()),
-        t16_mul: Some("0x9597".to_owned()),
-        t16_codebook: Some(opts.t16_codebook),
+        t16_state_bits,
+        t16_mul,
+        t16_codebook,
         output_gain_correction: gain_str,
     };
-    fs::write(
-        dst_dir.join(DSV41_MANIFEST_FILENAME),
-        serde_json::to_string_pretty(&manifest)?,
-    )?;
+    write_json_pretty(&dst_dir.join(DSV41_MANIFEST_FILENAME), &manifest)?;
 
     Ok(Dsv41PackSummary {
         recipe,
@@ -592,45 +518,29 @@ pub(super) fn pack_mtp_layer_into_writer(
     experts_map: Option<&ExpertKeyMap>,
     src_index: &StreamingSourceIndex,
     writer: &mut StreamingShardWriter,
-    gpu_packer: Option<&GpuAbsVqPacker>,
+    quantizer: &AutoAbsVqQuantizer,
     mtp_ldlq_cfg: &Dsv41LdlqConfig,
     t16_codebook: super::T16Codebook,
     t16_ue4m4_scales: bool,
     quant_dense_nvfp4: bool,
 ) -> Result<bool> {
     let mut pool = ShardReaderPool::new();
-    let mut skipped_scales: BTreeSet<String> = BTreeSet::new();
-    let is_mtp_nvfp4_target = |weight_key: &str| -> bool {
-        weight_key.ends_with(".attn.wq_b.weight")
-            || weight_key.ends_with(".attn.wo_a.weight")
-            || weight_key.ends_with(".attn.wo_b.weight")
-            || weight_key.ends_with(".ffn.shared_experts.w1.weight")
-            || weight_key.ends_with(".ffn.shared_experts.w2.weight")
-            || weight_key.ends_with(".ffn.shared_experts.w3.weight")
-            || weight_key.ends_with(".main_proj.weight")
-    };
-    if quant_dense_nvfp4 {
-        for name in non_expert_keys {
-            if is_mtp_nvfp4_target(name) {
-                crate::t16_pack::try_push_dense_nvfp4(
-                    name,
-                    src_index,
-                    &mut pool,
-                    writer,
-                    None,
-                    &mut skipped_scales,
-                )?;
-            }
-        }
-    }
-    for name in non_expert_keys {
-        if skipped_scales.contains(name) {
-            continue;
-        }
-        let loc = &src_index.tensors[name];
-        let data = pool.read_tensor_bytes(loc)?;
-        writer.push(name.clone(), loc.dtype.clone(), loc.shape.clone(), data);
-    }
+    copy_layer_dense_with_nvfp4(
+        non_expert_keys,
+        src_index,
+        &mut pool,
+        writer,
+        quant_dense_nvfp4,
+        |weight_key| {
+            weight_key.ends_with(".attn.wq_b.weight")
+                || weight_key.ends_with(".attn.wo_a.weight")
+                || weight_key.ends_with(".attn.wo_b.weight")
+                || weight_key.ends_with(".ffn.shared_experts.w1.weight")
+                || weight_key.ends_with(".ffn.shared_experts.w2.weight")
+                || weight_key.ends_with(".ffn.shared_experts.w3.weight")
+                || weight_key.ends_with(".main_proj.weight")
+        },
+    )?;
     let Some(exp_map) = experts_map else {
         return Ok(false);
     };
@@ -651,7 +561,7 @@ pub(super) fn pack_mtp_layer_into_writer(
             exp_map,
             src_index,
             &mut pool,
-            gpu_packer,
+            quantizer,
             None,
             mtp_ldlq_cfg,
             t16_codebook,
