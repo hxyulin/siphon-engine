@@ -11,7 +11,7 @@ pub mod attention;
 #[cfg(feature = "inkling2")]
 pub mod conv;
 pub mod cublaslt;
-#[cfg(any(feature = "inkling2", feature = "legacy-qwen4"))]
+#[cfg(feature = "inkling2")]
 pub mod draft;
 #[cfg(feature = "inkling2")]
 pub mod elementwise;
@@ -19,14 +19,12 @@ pub mod elementwise;
 pub mod experts;
 #[cfg(feature = "inkling2")]
 pub mod experts_rows;
-#[cfg(feature = "legacy-qwen4")]
-pub mod hint4;
 pub mod linear;
-#[cfg(any(feature = "inkling2", feature = "legacy-qwen4"))]
+#[cfg(feature = "inkling2")]
 pub mod linear_fp8;
-#[cfg(any(feature = "inkling2", feature = "legacy-qwen4"))]
+#[cfg(feature = "inkling2")]
 pub mod linear_nvfp4;
-#[cfg(any(feature = "inkling2", feature = "legacy-qwen4"))]
+#[cfg(feature = "inkling2")]
 pub mod linear_rows;
 #[cfg(feature = "inkling2")]
 pub mod megakernel;
@@ -34,28 +32,26 @@ pub mod megakernel;
 pub mod misc;
 #[cfg(feature = "inkling2")]
 pub mod norm;
-#[cfg(feature = "legacy-qwen4")]
-pub mod qwen4;
 #[cfg(feature = "inkling2")]
 pub mod routing;
-#[cfg(any(feature = "inkling2", feature = "legacy-qwen4"))]
+#[cfg(feature = "inkling2")]
 pub mod sample;
 #[cfg(feature = "inkling2")]
 pub mod spec;
 #[cfg(feature = "inkling2")]
 pub mod vision;
 
-#[cfg(any(feature = "inkling2", feature = "legacy-qwen4"))]
+#[cfg(feature = "inkling2")]
 use std::{fmt, str::FromStr};
 
-#[cfg(any(feature = "inkling2", feature = "legacy-qwen4"))]
+#[cfg(feature = "inkling2")]
 use anyhow::{Context as _, ensure};
-#[cfg(any(feature = "inkling2", feature = "legacy-qwen4"))]
+#[cfg(feature = "inkling2")]
 use cudarc::driver::CudaViewMut;
 use cudarc::driver::{CudaFunction, sys::CUfunction_attribute};
 
 /// Checks that a device buffer has exact element/byte length `want`.
-#[cfg(any(feature = "inkling2", feature = "legacy-qwen4"))]
+#[cfg(feature = "inkling2")]
 pub(crate) fn check_len(name: &str, got: usize, want: usize) -> anyhow::Result<()> {
     ensure!(got == want, "{name} has {got} elements, expected {want}");
     Ok(())
@@ -72,7 +68,7 @@ pub(crate) fn set_max_dynamic_smem(func: &CudaFunction, bytes: usize) -> anyhow:
 
 /// Quantized activation layout written by fused norm-quant epilogues
 /// (`src/ops/include/quant_epilogue.cuh`).
-#[cfg(any(feature = "inkling2", feature = "legacy-qwen4"))]
+#[cfg(feature = "inkling2")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QuantFormat {
     /// Natural MXFP8: E4M3 values `[rows, k]` and UE8M0 block scales `[rows, k / 32]`.
@@ -85,7 +81,7 @@ pub enum QuantFormat {
     Nvfp4 = 3,
 }
 
-#[cfg(any(feature = "inkling2", feature = "legacy-qwen4"))]
+#[cfg(feature = "inkling2")]
 impl QuantFormat {
     /// Mode constant passed to fused norm-quant kernels (`quant_epilogue::kQuant*`).
     #[must_use]
@@ -116,7 +112,7 @@ impl QuantFormat {
 /// `rows * format.value_bytes(2304)` bytes, `scales` holds `rows * format.scale_bytes(2304)`
 /// bytes, and `outer` holds `rows` F32 outer scales (required for [`QuantFormat::Nvfp4`],
 /// ignored for MXFP8 formats).
-#[cfg(any(feature = "inkling2", feature = "legacy-qwen4"))]
+#[cfg(feature = "inkling2")]
 pub struct QuantDest<'a> {
     /// Encoding and block scale layout to write.
     pub format: QuantFormat,
@@ -128,7 +124,7 @@ pub struct QuantDest<'a> {
     pub outer: Option<CudaViewMut<'a, f32>>,
 }
 
-#[cfg(any(feature = "inkling2", feature = "legacy-qwen4"))]
+#[cfg(feature = "inkling2")]
 impl QuantDest<'_> {
     pub(crate) fn check(&self, rows: usize, k: usize) -> anyhow::Result<()> {
         ensure!(
@@ -214,7 +210,7 @@ impl QuantDest<'_> {
 /// or on Blackwell's native NVFP4 tensor cores for NVFP4 KV cache prefill attention
 /// (`prefill_attention_fp4_mma`: NVFP4 `Q K^T` with FP8 `P V`). Lower-precision modes are
 /// opt-in for prefill; decode never uses them.
-#[cfg(any(feature = "inkling2", feature = "legacy-qwen4"))]
+#[cfg(feature = "inkling2")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Products {
     /// BF16 products, with F16 for attention's weighted values.
@@ -226,7 +222,7 @@ pub enum Products {
     Fp4,
 }
 
-#[cfg(any(feature = "inkling2", feature = "legacy-qwen4"))]
+#[cfg(feature = "inkling2")]
 impl FromStr for Products {
     type Err = anyhow::Error;
 
@@ -240,7 +236,7 @@ impl FromStr for Products {
     }
 }
 
-#[cfg(any(feature = "inkling2", feature = "legacy-qwen4"))]
+#[cfg(feature = "inkling2")]
 impl fmt::Display for Products {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {

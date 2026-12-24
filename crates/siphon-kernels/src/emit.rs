@@ -210,50 +210,6 @@ pub fn emit_rust_host_bindings(
     Ok(path)
 }
 
-/// Emits `include!`-ready CUDA Rust bindings for Qwen 4's `QWEN4_KERNELS` bundle
-/// (`Qwen4LaminarKernels`) into `out_dir/laminar_qwen4_bindings.rs`.
-///
-/// Strips inner `//!` module doc comments so the file can be directly `include!`-ed from
-/// `crates/siphon-runtime/src/ops/qwen4/laminar_bindings.rs`.
-pub fn emit_qwen4_cuda_bindings(out_dir: &Path, target: &EngineTarget) -> anyhow::Result<PathBuf> {
-    ensure!(
-        target.backend() == EngineBackend::Cuda,
-        "emit_qwen4_cuda_bindings requires a CUDA target"
-    );
-    let arch = target.to_laminar_arch();
-    let programs: Vec<KernelProgram> = crate::catalog::QWEN4_KERNELS
-        .iter()
-        .map(|name| {
-            let mut program = laminar_core::dsl::embedded_program(name)
-                .with_context(|| format!("laminar-core missing embedded kernel `{name}`"))?;
-            program.schedule = program.schedule.adapt_for_arch(&program.body, arch);
-            Ok(program)
-        })
-        .collect::<anyhow::Result<_>>()?;
-    let module = LamModule {
-        kernels: programs,
-        ..LamModule::default()
-    };
-    let raw = emit_rust_bindings(
-        &module,
-        HostCodegenTarget::CudaRust,
-        arch,
-        "Qwen4LaminarKernels",
-    )
-    .context("generating Qwen4LaminarKernels CUDA Rust bindings")?;
-    let includable: String = raw
-        .lines()
-        .skip_while(|line| line.starts_with("//!") || line.trim().is_empty())
-        .fold(String::with_capacity(raw.len()), |mut acc, line| {
-            acc.push_str(line);
-            acc.push('\n');
-            acc
-        });
-    let path = out_dir.join("laminar_qwen4_bindings.rs");
-    write_if_changed(&path, includable.as_bytes())?;
-    Ok(path)
-}
-
 /// Resolves an Xcode `DEVELOPER_DIR` containing the Metal compiler toolchain when the default
 /// `xcode-select` path points at CommandLineTools without `metal`.
 #[must_use]

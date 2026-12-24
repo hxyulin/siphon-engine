@@ -2,9 +2,9 @@
 //! Apple Silicon Metal on macOS), backed by Laminar JIT kernels from `siphon-kernels`.
 //!
 //! - On **Linux / Windows (CUDA)**: exports `Gpu`, `decoder_engine::GenericCudaDecoderModel`,
-//!   `dsv41`, and (when enabled via the default `inkling2` / `legacy-qwen4` features)
-//!   `weights::Weights`, `model::Model`, `qwen4::Qwen4Model`, `spec::Speculator`,
-//!   `vision::VisionTower`, `vision::Qwen4VisionTower`, and typed CUDA ops.
+//!   `dsv41`, and (when enabled via the default `inkling2` feature)
+//!   `weights::Weights`, `model::Model`, `spec::Speculator`, `vision::VisionTower`, and typed CUDA
+//!   ops.
 //!   By default, zero GPU binaries are embedded — kernels are JIT-compiled and cached per model
 //!   on first run (or loaded from a separate `--kernels` bundle). Pass `--features aot-embed`
 //!   to embed compiled cubins at build time.
@@ -81,19 +81,11 @@ pub mod model;
 pub mod muse_glimmer_vision;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub mod ops;
-#[cfg(all(
-    any(target_os = "linux", target_os = "windows"),
-    feature = "legacy-qwen4"
-))]
-pub mod qwen4;
 #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "inkling2"))]
 pub mod spec;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub mod turboquant_cuda;
-#[cfg(all(
-    any(target_os = "linux", target_os = "windows"),
-    any(feature = "inkling2", feature = "legacy-qwen4")
-))]
+#[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "inkling2"))]
 pub mod vision;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub mod vmm;

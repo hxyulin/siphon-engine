@@ -626,7 +626,7 @@ pub fn run(mut matches: ArgMatches) -> anyhow::Result<()> {
         if args.backend == "metal" {
             anyhow::bail!("--backend metal requires macOS with Apple Silicon");
         }
-        cuda::run(args)
+        cuda::run(&args)
     }
     #[cfg(target_os = "macos")]
     {

@@ -15,11 +15,9 @@ exclude = ["/tests/"]
 targets = ["x86_64-unknown-linux-gnu"]
 
 [features]
-default = ["inkling2", "legacy-qwen4"]
+default = ["inkling2"]
 # Legacy Inkling 2 runtime silo (`model`, `spec`, `draft`, `weights`, Inkling-only `ops/*`, and legacy bins).
 inkling2 = []
-# Legacy Qwen 4 MoE runtime silo (`qwen4`, `vision::qwen4`, `ops/qwen4`, `ops/hint4`).
-legacy-qwen4 = []
 # Opt-in AOT compilation & static embedding of all CUDA cubins into the binary.
 # Without this feature (the default), Siphon builds with zero embedded GPU binaries and
 # JIT-compiles/caches kernels on demand (or loads a separate `--kernels` bundle).

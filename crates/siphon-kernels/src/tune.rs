@@ -185,13 +185,7 @@ fn collect_tunable_programs(
     }
 
     if opts.include_descriptors {
-        for name in [
-            "tile_qwen4_rms_norm_1p",
-            "contract_qwen4_nvfp4_gemv_k2048",
-            "contract_qwen4_fp8_gemv_k2048",
-            "tiled_gemm_int8_scaled_64x128",
-            "scan_gdn_conv1d_silu",
-        ] {
+        for name in ["tiled_gemm_int8_scaled_64x128", "scan_gdn_conv1d_silu"] {
             if let Some(prog) = laminar_core::dsl::embedded_program(name)
                 && is_tunable_body(&prog.body)
                 && seen.insert(prog.name.clone())

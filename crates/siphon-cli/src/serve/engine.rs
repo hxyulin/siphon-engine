@@ -849,8 +849,6 @@ mod dp;
 mod dsv41;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod inkling2;
-#[cfg(any(target_os = "linux", target_os = "windows"))]
-mod qwen4;
 pub mod registry;
 pub use registry::{ArchDispatch, ModelRegistry};
 
@@ -1051,7 +1049,6 @@ fn start_single(
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     {
         match ModelRegistry::resolve_dir(&options.model_dir)? {
-            ArchDispatch::Qwen4Moe => qwen4::start(options, stop),
             ArchDispatch::DeepSeek => dsv41::start_cuda(options, stop),
             ArchDispatch::Inkling2 => inkling2::start(options, stop, warmup, calibrate),
             ArchDispatch::GenericDecoder(spec) => {
@@ -1077,7 +1074,7 @@ fn start_single(
             ArchDispatch::Unsupported { arch, reason } => {
                 anyhow::bail!("unsupported Metal model architecture '{arch}': {reason}")
             }
-            other => {
+            other @ ArchDispatch::Inkling2 => {
                 anyhow::bail!(
                     "macOS Metal `siphon serve` supports DeepSeek-V4.1 and generic decoder models ({}); got '{}'",
                     ModelRegistry::supported_dense_arches().join(", "),

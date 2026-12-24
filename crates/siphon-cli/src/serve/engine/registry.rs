@@ -1,11 +1,10 @@
 //! Architecture auto-dispatch registry (`ModelRegistry` / `ArchDispatch`) backed by
 //! [`siphon::DecoderArchSpec::from_hf_config_json`].
 //!
-//! Routes flagship non-dense-GQA Siphon models (`inkling2`, `qwen4_moe`,
-//! `deepseek_v41`) to their bespoke high-performance paths while automatically dispatching all
-//! generic decoder checkpoints (`llama`, `qwen2`, `qwen3`, `gemma2`, `gemma3`, `mistral`,
-//! `muse_glimmer`, `nemotron_h`, `mistral5`) through
-//! [`siphon_runtime::decoder_engine::GenericDecoderEngine`].
+//! Routes flagship non-dense-GQA Siphon models (`inkling2`, `deepseek_v41`) to their bespoke
+//! high-performance paths while automatically dispatching all generic decoder checkpoints (`llama`,
+//! `qwen2`, `qwen3`, `gemma2`, `gemma3`, `mistral`, `muse_glimmer`, `nemotron_h`, `mistral5`)
+//! through [`siphon_runtime::decoder_engine::GenericDecoderEngine`].
 
 use std::path::Path;
 
@@ -23,8 +22,6 @@ use crate::serve::log::log;
 pub enum ArchDispatch {
     /// Flagship Thinking Machines Lab Inkling 2 Mini runtime.
     Inkling2,
-    /// Flagship Alibaba Qwen 4 MoE runtime.
-    Qwen4Moe,
     /// Flagship DeepSeek-V4.1 (`deepseek_v41`) runtime.
     DeepSeek,
     /// Generic static-dispatch decoder (`llama`, `qwen2`, `qwen3`, `gemma2`, `gemma3`, `mistral`,
@@ -46,7 +43,6 @@ impl ArchDispatch {
     pub fn label(&self) -> &str {
         match self {
             Self::Inkling2 => "inkling2",
-            Self::Qwen4Moe => "qwen4_moe",
             Self::DeepSeek => "deepseek_v41",
             Self::GenericDecoder(spec) => spec.arch_name.as_str(),
             Self::Unsupported { arch, .. } => arch.as_str(),
@@ -91,7 +87,6 @@ impl ModelRegistry {
     pub fn resolve_arch_spec(spec: DecoderArchSpec) -> ArchDispatch {
         match spec.arch_name.as_str() {
             "inkling2" => ArchDispatch::Inkling2,
-            "qwen4_moe" => ArchDispatch::Qwen4Moe,
             "deepseek_v41" => ArchDispatch::DeepSeek,
             _ if spec.is_generic_decoder_supported() => {
                 ArchDispatch::GenericDecoder(Box::new(spec))
@@ -948,7 +943,7 @@ mod tests {
         let mg = ModelRegistry::resolve_config_str(r#"{"model_type": "muse_glimmer"}"#).unwrap();
         assert!(matches!(mg, ArchDispatch::GenericDecoder(ref s) if s.arch_name == "muse_glimmer"));
 
-        // Qwen 4 MoE -> Flagship Qwen4Moe
+        // Qwen 4 MoE -> parsed cleanly by DecoderArchSpec::from_qwen4; awaits GenericDecoderEngine GDN/QSA support
         let q4 = ModelRegistry::resolve_config_str(
             r#"{
                 "model_type": "qwen4_moe",
@@ -982,7 +977,7 @@ mod tests {
             }"#,
         )
         .unwrap();
-        assert_eq!(q4, ArchDispatch::Qwen4Moe);
+        assert!(matches!(q4, ArchDispatch::Unsupported { ref arch, .. } if arch == "qwen4_moe"));
 
         // Mistral 5 -> GenericDecoder (wide residual + GDP + DSA + latent MoE)
         let m5 = ModelRegistry::resolve_config_str(

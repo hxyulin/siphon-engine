@@ -109,7 +109,7 @@ fn emit_command() -> Command {
                 .long("profile")
                 .value_name("PROFILE")
                 .default_value("all")
-                .help("Named kernel profile: all, qwen4, qwen4-nvfp4, qwen4-hint4xl, inkling2"),
+                .help("Named kernel profile: all, inkling2, mistral5, muse_glimmer, qwen4"),
         )
         .arg(
             Arg::new("model")
@@ -150,8 +150,8 @@ fn tune_command() -> Command {
             Arg::new("profile")
                 .long("profile")
                 .value_name("PROFILE")
-                .default_value("qwen4")
-                .help("Named kernel profile when --model is omitted: all, qwen4, qwen4-nvfp4, qwen4-hint4xl, inkling2"),
+                .default_value("all")
+                .help("Named kernel profile when --model is omitted: all, inkling2, mistral5, muse_glimmer, qwen4"),
         )
         .arg(
             Arg::new("backend")
@@ -235,7 +235,7 @@ fn pack_command() -> Command {
                 .long("profile")
                 .value_name("PROFILE")
                 .default_value("all")
-                .help("Named kernel profile when --model is omitted: all, qwen4, qwen4-nvfp4, qwen4-hint4xl, inkling2"),
+                .help("Named kernel profile when --model is omitted: all, inkling2, mistral5, muse_glimmer, qwen4"),
         )
         .arg(
             Arg::new("backend")

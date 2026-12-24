@@ -28,7 +28,7 @@ pub use catalog::{
 };
 pub use emit::{
     EmittedUnit, MetalAotBundle, build_metal_aot, compile_metal_library, compile_vulkan_spirv,
-    emit_qwen4_cuda_bindings, emit_rust_host_bindings, emit_sources, emit_sources_with_recipes,
+    emit_rust_host_bindings, emit_sources, emit_sources_with_recipes,
 };
 pub use jit::{CachedKernelArtifact, ENV_KERNEL_CACHE, JitBuildReport, KernelJitCache};
 pub use laminar_core::dsl::{
@@ -380,26 +380,23 @@ mod tests {
     }
 
     #[test]
-    fn qwen4_cuda_bindings_emit_clean_types_without_swapped_int_u64() {
-        let tmp =
-            std::env::temp_dir().join(format!("siphon-qwen4-bindings-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&tmp);
-        fs::create_dir_all(&tmp).expect("create temp dir");
-        let path = emit_qwen4_cuda_bindings(&tmp, &EngineTarget::cuda("sm_120a", true, false))
-            .expect("emit Qwen 4 CUDA Rust bindings");
-        let src = fs::read_to_string(&path).expect("read bindings");
+    fn cuda_plans_exclude_retired_legacy_qwen4_and_hint4_bundles() {
+        let target = EngineTarget::cuda("sm_120a", true, false);
+        let all_units = plan_units(&target, &ModelKernelProfile::All).expect("plan all CUDA");
         assert!(
-            !src.contains("int: u64"),
-            "upstream laminar-core should not emit swapped `int: u64` params"
+            all_units
+                .iter()
+                .all(|u| !u.stem().contains("qwen4") && !u.stem().contains("hint4")),
+            "ModelKernelProfile::All leaked retired legacy qwen4/hint4 units: {:?}",
+            all_units.iter().map(KernelUnit::stem).collect::<Vec<_>>()
         );
-        assert!(
-            !src.contains("args.u64(int)"),
-            "upstream laminar-core should not emit `args.u64(int)`"
-        );
-        assert!(src.contains("pub struct Qwen4LaminarKernels"));
-        assert!(src.contains("qwen4_gdn_recurrence_batch_fp8"));
-        assert!(src.contains("qwen4_gdn_recurrence_verify_record_fp8"));
-        let _ = fs::remove_dir_all(&tmp);
+        assert!(all_units.iter().any(|u| u.stem() == "muse_glimmer"));
+        assert!(all_units.iter().any(|u| u.stem() == "mistral5"));
+
+        let q4_units = plan_units(&target, &ModelKernelProfile::Qwen4(Qwen4Profile::default()))
+            .expect("plan declarative Qwen4 CUDA");
+        assert_eq!(q4_units.len(), 1);
+        assert_eq!(q4_units[0].stem(), "siphon_qwen4");
     }
 
     #[test]

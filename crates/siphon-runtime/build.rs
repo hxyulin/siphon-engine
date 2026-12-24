@@ -117,7 +117,6 @@ fn main() {
     println!("cargo::rustc-check-cfg=cfg(cublas_fallback)");
     println!("cargo::rustc-check-cfg=cfg(cluster16)");
     println!("cargo::rustc-check-cfg=cfg(fast_math)");
-    println!("cargo::rustc-check-cfg=cfg(has_cpu_moe_avx512)");
     if sm89 {
         println!("cargo::rustc-cfg=sm89");
     }
@@ -129,12 +128,6 @@ fn main() {
     }
     if fast_math {
         println!("cargo::rustc-cfg=fast_math");
-    }
-    if target_cuda {
-        let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("cargo sets OUT_DIR"));
-        let target = siphon_kernels::EngineTarget::cuda(&arch, cluster16, fast_math);
-        siphon_kernels::emit_qwen4_cuda_bindings(&out_dir, &target)
-            .expect("emit Qwen4LaminarKernels bindings into OUT_DIR");
     }
     #[cfg(feature = "aot-embed")]
     let hash = if target_cuda {
@@ -149,13 +142,6 @@ fn main() {
         "none".to_owned()
     };
     println!("cargo::rustc-env=SIPHON_KERNELS_HASH={hash}");
-
-    let target_linux_x86_64 = env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux")
-        && env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86_64")
-        && env::var_os("DOCS_RS").is_none();
-    if target_linux_x86_64 {
-        build_cpu_moe_avx512();
-    }
 
     let target_macos = env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos")
         && env::var_os("DOCS_RS").is_none();
@@ -207,52 +193,4 @@ fn build_metal_bridge() {
     println!("cargo::rustc-link-lib=c++");
     println!("cargo::rustc-link-lib=framework=Metal");
     println!("cargo::rustc-link-lib=framework=Foundation");
-}
-
-fn build_cpu_moe_avx512() {
-    let src = "src/ops/cpu_moe/cpu_moe_avx512.cpp";
-    println!("cargo::rerun-if-changed={src}");
-    println!("cargo::rerun-if-env-changed=CXX");
-    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
-    let obj = out_dir.join("cpu_moe_avx512.o");
-    let lib = out_dir.join("libcpu_moe_avx512.a");
-    let cxx = env::var("CXX").unwrap_or_else(|_| "c++".to_owned());
-
-    let status = Command::new(&cxx)
-        .args([
-            "-O3",
-            "-fPIC",
-            "-std=c++17",
-            "-fno-exceptions",
-            "-fno-rtti",
-            "-pthread",
-            "-Wall",
-            "-Wextra",
-            "-c",
-            src,
-            "-o",
-        ])
-        .arg(&obj)
-        .status()
-        .unwrap_or_else(|e| panic!("failed to invoke C++ compiler `{cxx}` for {src}: {e}"));
-    assert!(
-        status.success(),
-        "`{cxx}` failed to compile {src} (status: {status})"
-    );
-
-    let ar_status = Command::new("ar")
-        .args(["rcs"])
-        .arg(&lib)
-        .arg(&obj)
-        .status()
-        .expect("failed to invoke `ar` to archive libcpu_moe_avx512.a");
-    assert!(
-        ar_status.success(),
-        "`ar` failed to archive {} (status: {ar_status})",
-        lib.display()
-    );
-
-    println!("cargo::rustc-link-search=native={}", out_dir.display());
-    println!("cargo::rustc-link-lib=static=cpu_moe_avx512");
-    println!("cargo::rustc-cfg=has_cpu_moe_avx512");
 }
