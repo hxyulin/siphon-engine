@@ -127,45 +127,6 @@ pub(super) fn resolve_monolithic_bf16_kv_mut<B>(
     }
 }
 
-/// Resets `Mamba2State` and `GdpState` slices inside monolithic [`LayerKvCache`] buffers for any
-/// slot starting fresh at `pos0 == 0`.
-#[cfg(target_os = "macos")]
-pub(super) fn reset_monolithic_recurrent_slots<B, E, F>(
-    kv_caches: &mut [LayerKvCache<B>],
-    slices: &[KvSlotSlice],
-    mut zero_range: F,
-) -> std::result::Result<(), E>
-where
-    F: FnMut(&mut B, usize, usize) -> std::result::Result<(), E>,
-{
-    for slice in slices {
-        if slice.pos0 != 0 {
-            continue;
-        }
-        for cache in kv_caches.iter_mut() {
-            if let LayerKvCache::Mamba2State {
-                conv,
-                ssm,
-                conv_slot_bytes,
-                ssm_slot_bytes,
-            }
-            | LayerKvCache::GdpState {
-                conv,
-                ssm,
-                conv_slot_bytes,
-                ssm_slot_bytes,
-            } = cache
-            {
-                let cs = slice.slot * *conv_slot_bytes;
-                let ss = slice.slot * *ssm_slot_bytes;
-                zero_range(conv, cs, *conv_slot_bytes)?;
-                zero_range(ssm, ss, *ssm_slot_bytes)?;
-            }
-        }
-    }
-    Ok(())
-}
-
 // ============================================================================
 // Per-Slot KV Cache Storage (Shared by Vulkan & ROCm Backends)
 // ============================================================================
@@ -173,10 +134,6 @@ where
 /// Per-layer KV and recurrent-state storage where per-slot SWA rings and Mamba-2 states live in
 /// separate per-slot device buffers (avoiding storage-buffer offset alignment limits on Vulkan
 /// and simplifying per-slot HIP Graph pointers on ROCm).
-#[cfg_attr(
-    not(any(feature = "vulkan", target_os = "linux")),
-    expect(dead_code, reason = "used by Vulkan and ROCm backends")
-)]
 pub(super) enum PerSlotLayerKv<B> {
     None,
     SwaBf16(Vec<(B, B)>),
@@ -184,10 +141,6 @@ pub(super) enum PerSlotLayerKv<B> {
         k: B,
         v: B,
     },
-    #[cfg_attr(
-        not(target_os = "linux"),
-        expect(dead_code, reason = "ROCm NVFP4 global KV variant")
-    )]
     GlobalNvfp4 {
         k_u8: B,
         k_sc: B,
@@ -205,10 +158,6 @@ pub(super) enum PerSlotLayerKv<B> {
 #[expect(
     clippy::too_many_arguments,
     reason = "parameterizes per-slot SWA/Mamba2 and global BF16/NVFP4 KV allocation across Vulkan and ROCm"
-)]
-#[cfg_attr(
-    not(any(feature = "vulkan", target_os = "linux", test)),
-    expect(dead_code, reason = "used by Vulkan and ROCm backends")
 )]
 pub(super) fn allocate_per_slot_layer_kv<A: DeviceAllocator>(
     spec: &DecoderArchSpec,
@@ -292,10 +241,6 @@ pub(super) fn allocate_per_slot_layer_kv<A: DeviceAllocator>(
 
 /// Returns `(num_swa_layers, swa_slot_bytes)` for [`PerSlotLayerKv`] prefix snapshots.
 #[must_use]
-#[cfg_attr(
-    not(any(feature = "vulkan", target_os = "linux", test)),
-    expect(dead_code, reason = "used by Vulkan and ROCm backends")
-)]
 pub(super) fn per_slot_swa_snapshot_layout<B>(
     kv_caches: &[PerSlotLayerKv<B>],
     swa_slot_bytes: usize,
@@ -309,10 +254,6 @@ pub(super) fn per_slot_swa_snapshot_layout<B>(
 
 /// Returns per-Mamba-2-layer `(conv_slot_bytes, ssm_slot_bytes)` for [`PerSlotLayerKv`] snapshots.
 #[must_use]
-#[cfg_attr(
-    not(any(feature = "vulkan", target_os = "linux", test)),
-    expect(dead_code, reason = "used by Vulkan and ROCm backends")
-)]
 pub(super) fn per_slot_mamba_snapshot_layout<B>(
     kv_caches: &[PerSlotLayerKv<B>],
 ) -> Vec<(usize, usize)> {
@@ -330,10 +271,6 @@ pub(super) fn per_slot_mamba_snapshot_layout<B>(
 }
 
 /// Copies `slot`'s SWA and Mamba-2 buffers from [`PerSlotLayerKv`] into `snap`.
-#[cfg_attr(
-    not(any(feature = "vulkan", target_os = "linux", test)),
-    expect(dead_code, reason = "used by Vulkan and ROCm backends")
-)]
 pub(super) fn copy_per_slot_kv_snapshot_to_host<B, E, F>(
     kv_caches: &[PerSlotLayerKv<B>],
     swa_slot_bytes: usize,
@@ -371,10 +308,6 @@ where
 }
 
 /// Restores `slot`'s SWA and Mamba-2 buffers from `snap` into [`PerSlotLayerKv`].
-#[cfg_attr(
-    not(any(feature = "vulkan", target_os = "linux", test)),
-    expect(dead_code, reason = "used by Vulkan and ROCm backends")
-)]
 pub(super) fn restore_per_slot_kv_snapshot_from_host<B, E, F>(
     kv_caches: &mut [PerSlotLayerKv<B>],
     swa_slot_bytes: usize,
@@ -411,60 +344,18 @@ where
     Ok(())
 }
 
-/// Resets per-slot Mamba-2 recurrent states in [`PerSlotLayerKv`] for any slot starting at `pos0 == 0`.
-#[cfg_attr(
-    not(any(feature = "vulkan", target_os = "linux")),
-    expect(dead_code, reason = "used by Vulkan and ROCm backends")
-)]
-#[cfg(feature = "vulkan")]
-pub(super) fn reset_per_slot_mamba2_if_pos0<B, E, F>(
-    kv_caches: &mut [PerSlotLayerKv<B>],
-    slices: &[KvSlotSlice],
-    mut zero_buf: F,
-) -> std::result::Result<(), E>
-where
-    F: FnMut(&mut B, usize) -> std::result::Result<(), E>,
-{
-    for slice in slices {
-        if slice.pos0 != 0 {
-            continue;
-        }
-        for cache in kv_caches.iter_mut() {
-            if let PerSlotLayerKv::Mamba2State {
-                slots,
-                conv_slot_bytes,
-                ssm_slot_bytes,
-            } = cache
-            {
-                let (conv, ssm) = &mut slots[slice.slot];
-                zero_buf(conv, *conv_slot_bytes)?;
-                zero_buf(ssm, *ssm_slot_bytes)?;
-            }
-        }
-    }
-    Ok(())
-}
-
 // ============================================================================
 // Host QK-Norm Shadow Weights (Shared by Vulkan & ROCm Backends)
 // ============================================================================
 
 /// Small host-side copy of per-layer `q_norm`/`k_norm` BF16 weights (`head_dim * 2` bytes each)
 /// for host-fallback `apply_rope_and_kv_append_host` when device weights reside in VRAM.
-#[cfg_attr(
-    not(any(feature = "vulkan", target_os = "linux")),
-    expect(dead_code, reason = "used by Vulkan and ROCm backends")
-)]
 pub(super) struct HostQkNorms {
     pub q: Option<Vec<u8>>,
     pub k: Option<Vec<u8>>,
 }
 
 /// Downloads per-layer `q_norm`/`k_norm` BF16 weights from device buffers into host memory.
-#[cfg_attr(
-    not(any(feature = "vulkan", target_os = "linux")),
-    expect(dead_code, reason = "used by Vulkan and ROCm backends")
-)]
 pub(super) fn download_host_qk_norms<B, E, F>(
     layers: &[GenericLayerWeights<B>],
     mut download: F,
@@ -658,10 +549,6 @@ pub(super) enum PostMixerNormPlan<'a, B> {
     /// Separate post-mixer norm (if any) + residual add + optional pre-FFN norm.
     Separate {
         post: Option<(NormSpec, &'a B)>,
-        #[cfg_attr(
-            not(any(target_os = "linux", target_os = "windows")),
-            expect(dead_code, reason = "consumed by CUDA and ROCm backends")
-        )]
         pre_ffn: Option<(NormSpec, &'a B)>,
     },
 }

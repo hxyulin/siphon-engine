@@ -6,15 +6,13 @@ use anyhow::Result;
 use siphon::MuseGlimmerDflashConfig;
 
 use super::dflash_slots::{DFLASH_BACKLOG_ROWS, DflashSlotCtx};
-#[cfg(any(target_os = "linux", target_os = "windows", test))]
 use crate::{
     dflash2_generic::{Dflash2DraftStep, walk_dflash2_selector_host},
     host_sampling::splitmix64_f32,
+    kv_pool::SwaPrefixSnapshot,
+    linear_weights::DeviceBuffer,
     nvfp4_host::parse_bf16_u16,
-    weight_loader::ShardIndex,
-};
-use crate::{
-    kv_pool::SwaPrefixSnapshot, linear_weights::DeviceBuffer, weight_loader::DeviceAllocator,
+    weight_loader::{DeviceAllocator, ShardIndex},
 };
 
 /// Emits the identical per-slot bookkeeping & snapshot-layout accessors shared by
@@ -267,18 +265,12 @@ impl<B: DeviceBuffer> Dflash2CommonBufs<B> {
 }
 
 /// Host-resident candidate selector predecessor/successor codebooks (`0 B` VRAM, CUDA & ROCm).
-#[cfg(any(target_os = "linux", target_os = "windows", test))]
 pub(super) struct Dflash2HostCodebooks {
     pub(super) pred: Vec<u16>,
     pub(super) succ: Vec<u16>,
 }
 
-#[cfg(any(target_os = "linux", target_os = "windows", test))]
 impl Dflash2HostCodebooks {
-    #[cfg_attr(
-        not(any(target_os = "linux", target_os = "windows")),
-        expect(dead_code, reason = "used by CUDA and ROCm DFlash-2 loaders")
-    )]
     pub(super) fn load(index: &ShardIndex, cfg: &MuseGlimmerDflashConfig) -> Result<Self> {
         let shape = [cfg.vocab_size, cfg.selector_rank];
         Ok(Self {
@@ -333,13 +325,11 @@ impl Dflash2HostCodebooks {
 }
 
 /// Flattened host proposal distributions and `splitmix64` uniforms for GPU rejection sampling.
-#[cfg(any(target_os = "linux", target_os = "windows", test))]
 pub(super) struct Dflash2VerifyHostInputs {
     pub(super) flat_q: Vec<f32>,
     pub(super) rng_u: Vec<f32>,
 }
 
-#[cfg(any(target_os = "linux", target_os = "windows", test))]
 impl Dflash2VerifyHostInputs {
     #[must_use]
     pub(super) fn prepare(

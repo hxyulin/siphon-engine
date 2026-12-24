@@ -194,10 +194,6 @@ pub(super) fn is_full_rope(pos_enc: &PosEncSpec) -> bool {
 /// used by persistent `M=1` decode graphs on Vulkan and ROCm so graphs rebuild at most twice.
 #[inline]
 #[must_use]
-#[cfg_attr(
-    not(any(feature = "vulkan", target_os = "linux")),
-    expect(dead_code, reason = "used by Vulkan and ROCm backends")
-)]
 pub(super) const fn bucketed_attn_splits_16(pos0: usize) -> u32 {
     if pos0 < 128 {
         1
@@ -397,10 +393,6 @@ pub(super) fn le_bytes_to_u32_vec(bytes: &[u8]) -> Vec<u32> {
 /// Converts packed little-endian bytes (`len % 2 == 0`) into a `Vec<u16>`.
 #[inline]
 #[must_use]
-#[cfg_attr(
-    not(any(target_os = "linux", target_os = "windows", test)),
-    expect(dead_code, reason = "used by CUDA and ROCm DFlash-2 host selector")
-)]
 pub(super) fn le_bytes_to_u16_vec(bytes: &[u8]) -> Vec<u16> {
     bytes
         .as_chunks::<2>()
@@ -531,13 +523,6 @@ pub(super) use impl_decoder_backend_basics;
 #[expect(
     clippy::too_many_arguments,
     reason = "runs host QK-norm/RoPE/KV-append and optional host GQA attention on byte slices"
-)]
-#[cfg_attr(
-    not(any(feature = "vulkan", target_os = "linux", target_os = "windows")),
-    expect(
-        dead_code,
-        reason = "used by Vulkan, ROCm, and CUDA host fallback paths"
-    )
 )]
 pub(super) fn run_host_kv_and_attn_slices(
     q_slice: &mut [u8],
@@ -837,17 +822,6 @@ impl DecoderDimSummary {
     #[must_use]
     pub(super) const fn has_mistral5_ops(&self) -> bool {
         self.has_wide_residual || self.has_gdp || self.has_dsa || self.has_clamped_relu2
-    }
-
-    /// Effective global KV cache mode after inspecting layer eligibility.
-    #[inline]
-    #[must_use]
-    pub(super) const fn effective_kv_mode(&self) -> DecoderKvMode {
-        if self.has_nvfp4_kv {
-            DecoderKvMode::Nvfp4
-        } else {
-            DecoderKvMode::Bf16
-        }
     }
 
     /// Canonical Laminar KV precision family required to compile shaders/kernels.
