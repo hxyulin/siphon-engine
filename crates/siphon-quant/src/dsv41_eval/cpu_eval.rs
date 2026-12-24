@@ -65,90 +65,25 @@ pub(super) enum MoeSlabKey {
     },
 }
 
-pub(super) const fn is_absvq_format(fmt: MoeMatrixFormat) -> bool {
-    matches!(
-        fmt,
-        MoeMatrixFormat::AbsVq4d256
-            | MoeMatrixFormat::AbsVq4096
-            | MoeMatrixFormat::AbsVq8d256
-            | MoeMatrixFormat::AbsVq8d16
-            | MoeMatrixFormat::QtipV2K3
-            | MoeMatrixFormat::QtipV2K4
-            | MoeMatrixFormat::QtipV2K5
-            | MoeMatrixFormat::QtipV2K6
-            | MoeMatrixFormat::QtipV2K7
-            | MoeMatrixFormat::T16K2
-            | MoeMatrixFormat::T16K3
-            | MoeMatrixFormat::T16K4
-            | MoeMatrixFormat::T16K5
-            | MoeMatrixFormat::T16K6
-            | MoeMatrixFormat::T16K7
-            | MoeMatrixFormat::T16K8
-    )
-}
-
 pub(super) fn canonical_slab_key(
     raw: &Dsv41ExpertWeight,
     req: Option<(MoeMatrixFormat, u32)>,
     use_ldlq: bool,
 ) -> MoeSlabKey {
-    let ldlq = use_ldlq && req.is_some_and(|(fmt, _)| is_absvq_format(fmt));
-    match (raw, req) {
-        (_, None)
-        | (Dsv41ExpertWeight::Nvfp4 { .. }, Some((MoeMatrixFormat::Nvfp4, _)))
-        | (Dsv41ExpertWeight::Mxfp4 { .. }, Some((MoeMatrixFormat::Mxfp4, _))) => MoeSlabKey::Raw,
-        (
-            Dsv41ExpertWeight::AbsVq4d256 { group_shift, .. },
-            Some((MoeMatrixFormat::AbsVq4d256, gs)),
-        )
-        | (
-            Dsv41ExpertWeight::AbsVq4096 { group_shift, .. },
-            Some((MoeMatrixFormat::AbsVq4096, gs)),
-        )
-        | (
-            Dsv41ExpertWeight::AbsVq8d256 { group_shift, .. },
-            Some((MoeMatrixFormat::AbsVq8d256, gs)),
-        )
-        | (
-            Dsv41ExpertWeight::AbsVq8d16 { group_shift, .. },
-            Some((MoeMatrixFormat::AbsVq8d16, gs)),
-        )
-        | (
-            Dsv41ExpertWeight::QtipV2K3 { group_shift, .. },
-            Some((MoeMatrixFormat::QtipV2K3, gs)),
-        )
-        | (
-            Dsv41ExpertWeight::QtipV2K4 { group_shift, .. },
-            Some((MoeMatrixFormat::QtipV2K4, gs)),
-        )
-        | (
-            Dsv41ExpertWeight::QtipV2K5 { group_shift, .. },
-            Some((MoeMatrixFormat::QtipV2K5, gs)),
-        )
-        | (
-            Dsv41ExpertWeight::QtipV2K6 { group_shift, .. },
-            Some((MoeMatrixFormat::QtipV2K6, gs)),
-        )
-        | (
-            Dsv41ExpertWeight::QtipV2K7 { group_shift, .. },
-            Some((MoeMatrixFormat::QtipV2K7, gs)),
-        )
-        | (Dsv41ExpertWeight::T16K2 { group_shift, .. }, Some((MoeMatrixFormat::T16K2, gs)))
-        | (Dsv41ExpertWeight::T16K3 { group_shift, .. }, Some((MoeMatrixFormat::T16K3, gs)))
-        | (Dsv41ExpertWeight::T16K4 { group_shift, .. }, Some((MoeMatrixFormat::T16K4, gs)))
-        | (Dsv41ExpertWeight::T16K5 { group_shift, .. }, Some((MoeMatrixFormat::T16K5, gs)))
-        | (Dsv41ExpertWeight::T16K6 { group_shift, .. }, Some((MoeMatrixFormat::T16K6, gs)))
-        | (Dsv41ExpertWeight::T16K7 { group_shift, .. }, Some((MoeMatrixFormat::T16K7, gs)))
-        | (Dsv41ExpertWeight::T16K8 { group_shift, .. }, Some((MoeMatrixFormat::T16K8, gs)))
-            if *group_shift == gs && !ldlq =>
-        {
-            MoeSlabKey::Raw
-        }
-        (_, Some((fmt, gs))) => MoeSlabKey::Quant {
-            fmt,
-            group_shift: gs,
-            ldlq,
-        },
+    let Some((fmt, gs)) = req else {
+        return MoeSlabKey::Raw;
+    };
+    let ldlq = use_ldlq && fmt.rotated_chunk_bytes().is_some();
+    if let Some((cur_fmt, cur_gs)) = crate::dsv41_pack::expert_weight_format_and_gs(raw)
+        && cur_fmt == fmt
+        && cur_gs.is_none_or(|g| g == gs && !ldlq)
+    {
+        return MoeSlabKey::Raw;
+    }
+    MoeSlabKey::Quant {
+        fmt,
+        group_shift: gs,
+        ldlq,
     }
 }
 
@@ -342,48 +277,30 @@ fn run_multi_recipe_layer_cpu(
     // 3. Run MoE for every recipe via O(1) slab swap into `lw.ffn` (zero cloning!).
     let fwd_t1 = Instant::now();
     for (r, (pre, &(k1, k3, k2))) in pre_states.into_iter().zip(&triples).enumerate() {
-        let swapped_dense_mode = dense_modes[r];
-        let dov_opt = match swapped_dense_mode {
-            super::DenseQuantMode::Fp8 => None,
-            super::DenseQuantMode::Nvfp4 => dense_nvfp4_ov.as_mut(),
-            super::DenseQuantMode::T16K8 => dense_t16k8_ov.as_mut(),
+        let mut toggle_swaps = |ffn: &mut siphon_runtime::dsv41::weights::Dsv41MoeWeights| {
+            let dov_opt = match dense_modes[r] {
+                super::DenseQuantMode::Fp8 => None,
+                super::DenseQuantMode::Nvfp4 => dense_nvfp4_ov.as_mut(),
+                super::DenseQuantMode::T16K8 => dense_t16k8_ov.as_mut(),
+            };
+            if let Some(dov) = dov_opt {
+                std::mem::swap(&mut ffn.shared_w1, &mut dov.shared_w1);
+                std::mem::swap(&mut ffn.shared_w2, &mut dov.shared_w2);
+                std::mem::swap(&mut ffn.shared_w3, &mut dov.shared_w3);
+            }
+            if let Some(q1) = quant_slabs.get_mut(&(0, k1)) {
+                std::mem::swap(&mut ffn.experts_w1, q1);
+            }
+            if let Some(q3) = quant_slabs.get_mut(&(1, k3)) {
+                std::mem::swap(&mut ffn.experts_w3, q3);
+            }
+            if let Some(q2) = quant_slabs.get_mut(&(2, k2)) {
+                std::mem::swap(&mut ffn.experts_w2, q2);
+            }
         };
-        if let Some(dov) = dov_opt {
-            std::mem::swap(&mut lw.ffn.shared_w1, &mut dov.shared_w1);
-            std::mem::swap(&mut lw.ffn.shared_w2, &mut dov.shared_w2);
-            std::mem::swap(&mut lw.ffn.shared_w3, &mut dov.shared_w3);
-        }
-        if let Some(q1) = quant_slabs.get_mut(&(0, k1)) {
-            std::mem::swap(&mut lw.ffn.experts_w1, q1);
-        }
-        if let Some(q3) = quant_slabs.get_mut(&(1, k3)) {
-            std::mem::swap(&mut lw.ffn.experts_w3, q3);
-        }
-        if let Some(q2) = quant_slabs.get_mut(&(2, k2)) {
-            std::mem::swap(&mut lw.ffn.experts_w2, q2);
-        }
-
+        toggle_swaps(&mut lw.ffn);
         runners[r].run_layer_moe(cfg, &lw.ffn, layer_id, pre);
-
-        if let Some(q2) = quant_slabs.get_mut(&(2, k2)) {
-            std::mem::swap(&mut lw.ffn.experts_w2, q2);
-        }
-        if let Some(q3) = quant_slabs.get_mut(&(1, k3)) {
-            std::mem::swap(&mut lw.ffn.experts_w3, q3);
-        }
-        if let Some(q1) = quant_slabs.get_mut(&(0, k1)) {
-            std::mem::swap(&mut lw.ffn.experts_w1, q1);
-        }
-        let dov_restore = match swapped_dense_mode {
-            super::DenseQuantMode::Fp8 => None,
-            super::DenseQuantMode::Nvfp4 => dense_nvfp4_ov.as_mut(),
-            super::DenseQuantMode::T16K8 => dense_t16k8_ov.as_mut(),
-        };
-        if let Some(dov) = dov_restore {
-            std::mem::swap(&mut lw.ffn.shared_w1, &mut dov.shared_w1);
-            std::mem::swap(&mut lw.ffn.shared_w2, &mut dov.shared_w2);
-            std::mem::swap(&mut lw.ffn.shared_w3, &mut dov.shared_w3);
-        }
+        toggle_swaps(&mut lw.ffn);
     }
     fwd_secs += fwd_t1.elapsed().as_secs_f64();
     Ok((quant_secs, fwd_secs))
@@ -527,6 +444,60 @@ pub fn eval_dsv41_multi_recipe_streaming(
     eval_dsv41_multi_recipe_streaming_inner(eval_cfg, tokens, false)
 }
 
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "initializes GPU calibration states for multi-recipe streaming eval"
+)]
+fn init_gpu_cal_states(
+    eval: &Dsv41CudaStreamEval,
+    cfg: &Dsv41Config,
+    embed: &siphon_runtime::dsv41::weights::Dsv41LinearWeight,
+    tokens: &[u32],
+    init_h: &[half::bf16],
+    cal_tokens_slice: Option<&[u32]>,
+    effective_recipes: &[Option<Dsv41EvalQuantOverride>],
+    ldlq: &Dsv41LdlqConfig,
+    need_cal: bool,
+) -> Result<(
+    Option<siphon_runtime::dsv41::cuda::Dsv41CudaStreamRecipeState>,
+    Vec<Option<siphon_runtime::dsv41::cuda::Dsv41CudaStreamRecipeState>>,
+    usize,
+)> {
+    if !need_cal {
+        return Ok((None, Vec::new(), 0));
+    }
+    let (cal_toks, cal_h_owned) = if let Some(ct) = cal_tokens_slice {
+        (ct, Some(build_init_h_bf16(cfg, embed, ct)?))
+    } else if ldlq.compensated || !effective_recipes.iter().any(Option::is_none) {
+        (tokens, None)
+    } else {
+        return Ok((None, Vec::new(), 0));
+    };
+    let make_state = || {
+        if let Some(ref h) = cal_h_owned {
+            eval.new_recipe_state_for_tokens(cal_toks, h)
+        } else {
+            eval.new_recipe_state(init_h)
+        }
+    };
+    let ref_st = make_state()?;
+    let q_sts = if ldlq.compensated {
+        effective_recipes
+            .iter()
+            .map(|ov| {
+                ov.as_ref()
+                    .is_some_and(Dsv41EvalQuantOverride::uses_ldlq)
+                    .then(&make_state)
+                    .transpose()
+            })
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        Vec::new()
+    };
+    Ok((Some(ref_st), q_sts, cal_toks.len()))
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "orchestrates single-pass multi-recipe NVMe streaming on CUDA GPU or CPU with shard eviction and unified reference scoring"
@@ -603,54 +574,20 @@ pub(super) fn eval_dsv41_multi_recipe_streaming_inner(
         ) {
             Ok(eval) => {
                 let init_h = build_init_h_bf16(&cfg, &embed, tokens)?;
-                let mut states = Vec::with_capacity(effective_recipes.len());
-                for _ in 0..effective_recipes.len() {
-                    states.push(eval.new_recipe_state(&init_h)?);
-                }
-                let (cal_state, cal_states_q, cal_seq_len) = if need_cal {
-                    if let Some(ct) = cal_tokens_slice {
-                        let init_cal_h = build_init_h_bf16(&cfg, &embed, ct)?;
-                        let ref_st = eval.new_recipe_state_for_tokens(ct, &init_cal_h)?;
-                        let q_sts = if eval_cfg.ldlq.compensated {
-                            let mut v = Vec::with_capacity(effective_recipes.len());
-                            for ov in &effective_recipes {
-                                if ov.as_ref().is_some_and(Dsv41EvalQuantOverride::uses_ldlq) {
-                                    v.push(Some(
-                                        eval.new_recipe_state_for_tokens(ct, &init_cal_h)?,
-                                    ));
-                                } else {
-                                    v.push(None);
-                                }
-                            }
-                            v
-                        } else {
-                            Vec::new()
-                        };
-                        (Some(ref_st), q_sts, ct.len())
-                    } else if eval_cfg.ldlq.compensated
-                        || !effective_recipes.iter().any(Option::is_none)
-                    {
-                        let ref_st = eval.new_recipe_state(&init_h)?;
-                        let q_sts = if eval_cfg.ldlq.compensated {
-                            let mut v = Vec::with_capacity(effective_recipes.len());
-                            for ov in &effective_recipes {
-                                if ov.as_ref().is_some_and(Dsv41EvalQuantOverride::uses_ldlq) {
-                                    v.push(Some(eval.new_recipe_state(&init_h)?));
-                                } else {
-                                    v.push(None);
-                                }
-                            }
-                            v
-                        } else {
-                            Vec::new()
-                        };
-                        (Some(ref_st), q_sts, tokens.len())
-                    } else {
-                        (None, Vec::new(), 0)
-                    }
-                } else {
-                    (None, Vec::new(), 0)
-                };
+                let states = (0..effective_recipes.len())
+                    .map(|_| eval.new_recipe_state(&init_h))
+                    .collect::<Result<Vec<_>>>()?;
+                let (cal_state, cal_states_q, cal_seq_len) = init_gpu_cal_states(
+                    &eval,
+                    &cfg,
+                    &embed,
+                    tokens,
+                    &init_h,
+                    cal_tokens_slice,
+                    &effective_recipes,
+                    &eval_cfg.ldlq,
+                    need_cal,
+                )?;
                 Some((eval, states, cal_state, cal_states_q, cal_seq_len))
             }
             Err(err) => {
@@ -669,51 +606,24 @@ pub(super) fn eval_dsv41_multi_recipe_streaming_inner(
         None
     };
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-    {
-        let _ = (any_ldlq, need_cal);
+    let gpu_active = {
+        let _ = any_ldlq;
         if require_gpu {
             anyhow::bail!("CUDA 1-layer GPU streaming is only supported on Linux/Windows");
         }
-    }
+        false
+    };
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    let gpu_active = gpu_ctx.is_some();
 
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
-    let mut cpu_runners = if gpu_ctx.is_none() {
-        let mut rs = Vec::with_capacity(effective_recipes.len());
-        for _ in 0..effective_recipes.len() {
-            rs.push(StreamingDsv41Runner::new(
-                &cfg,
-                &embed,
-                tokens,
-                engram_token_map.as_ref(),
-            )?);
-        }
-        Some(rs)
-    } else {
-        None
-    };
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-    let mut cpu_runners = {
-        let mut rs = Vec::with_capacity(effective_recipes.len());
-        for _ in 0..effective_recipes.len() {
-            rs.push(StreamingDsv41Runner::new(
-                &cfg,
-                &embed,
-                tokens,
-                engram_token_map.as_ref(),
-            )?);
-        }
-        Some(rs)
-    };
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
-    let mut cpu_cal_runner = if gpu_ctx.is_none() && need_cal {
-        cal_tokens_slice
-            .map(|ct| StreamingDsv41Runner::new(&cfg, &embed, ct, engram_token_map.as_ref()))
-            .transpose()?
-    } else {
-        None
-    };
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-    let mut cpu_cal_runner = if any_ldlq {
+    let mut cpu_runners = (!gpu_active)
+        .then(|| {
+            (0..effective_recipes.len())
+                .map(|_| StreamingDsv41Runner::new(&cfg, &embed, tokens, engram_token_map.as_ref()))
+                .collect::<Result<Vec<_>>>()
+        })
+        .transpose()?;
+    let mut cpu_cal_runner = if !gpu_active && need_cal {
         cal_tokens_slice
             .map(|ct| StreamingDsv41Runner::new(&cfg, &embed, ct, engram_token_map.as_ref()))
             .transpose()?
@@ -722,10 +632,7 @@ pub(super) fn eval_dsv41_multi_recipe_streaming_inner(
     };
     drop(embed);
 
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
-    let backend_tag = if gpu_ctx.is_some() { "GPU" } else { "CPU" };
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-    let backend_tag = "CPU";
+    let backend_tag = if gpu_active { "GPU" } else { "CPU" };
 
     // Stream 1 layer at a time (`l = 0..num_hidden_layers`), reading NVMe ONCE for all recipes.
     for l in 0..cfg.num_hidden_layers {
@@ -960,36 +867,53 @@ pub fn eval_dsv41_multi_recipe_weights_with_ldlq(
         .any(|r| r.as_ref().is_some_and(Dsv41EvalQuantOverride::uses_ldlq));
     let auto_quant = AutoAbsVqQuantizer::new(use_gpu && any_quant);
 
+    let run_cpu_weights = || -> Result<Vec<Vec<f32>>> {
+        let mut runners = Vec::with_capacity(effective_recipes.len());
+        for _ in 0..effective_recipes.len() {
+            runners.push(StreamingDsv41Runner::new(
+                cfg,
+                embed,
+                tokens,
+                model.engram_token_map.as_ref(),
+            )?);
+        }
+        for layer in model.layers.iter().take(cfg.num_hidden_layers) {
+            let mut lw = layer.clone();
+            run_multi_recipe_layer_cpu(
+                cfg,
+                &mut lw,
+                &effective_recipes,
+                &mut runners,
+                &auto_quant,
+                ldlq_cfg,
+                None,
+            )?;
+        }
+        Ok(runners
+            .iter()
+            .map(|r| r.finish_logits(cfg, norm_w, head_w))
+            .collect())
+    };
+
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     let all_logits: Vec<Vec<f32>> = if use_gpu {
         let mut cuda_eval =
             Dsv41CudaStreamEval::new(cfg, tokens, model.engram_token_map.as_ref(), 0)?;
         let init_h = build_init_h_bf16(cfg, embed, tokens)?;
-        let mut states = Vec::with_capacity(effective_recipes.len());
-        for _ in 0..effective_recipes.len() {
-            states.push(cuda_eval.new_recipe_state(&init_h)?);
-        }
-        let (mut cal_state, mut cal_states_q, cal_seq_len) = if any_ldlq
-            && (ldlq_cfg.compensated || !effective_recipes.iter().any(Option::is_none))
-        {
-            let ref_st = cuda_eval.new_recipe_state(&init_h)?;
-            let q_sts = if ldlq_cfg.compensated {
-                let mut v = Vec::with_capacity(effective_recipes.len());
-                for ov in &effective_recipes {
-                    if ov.as_ref().is_some_and(Dsv41EvalQuantOverride::uses_ldlq) {
-                        v.push(Some(cuda_eval.new_recipe_state(&init_h)?));
-                    } else {
-                        v.push(None);
-                    }
-                }
-                v
-            } else {
-                Vec::new()
-            };
-            (Some(ref_st), q_sts, tokens.len())
-        } else {
-            (None, Vec::new(), 0)
-        };
+        let mut states = (0..effective_recipes.len())
+            .map(|_| cuda_eval.new_recipe_state(&init_h))
+            .collect::<Result<Vec<_>>>()?;
+        let (mut cal_state, mut cal_states_q, cal_seq_len) = init_gpu_cal_states(
+            &cuda_eval,
+            cfg,
+            embed,
+            tokens,
+            &init_h,
+            None,
+            &effective_recipes,
+            ldlq_cfg,
+            any_ldlq,
+        )?;
         for layer in model.layers.iter().take(cfg.num_hidden_layers) {
             run_multi_recipe_layer_gpu(
                 cfg,
@@ -1006,61 +930,13 @@ pub fn eval_dsv41_multi_recipe_weights_with_ldlq(
         }
         cuda_eval.finish_logits(norm_w, head_w, &mut states)?
     } else {
-        let mut runners = Vec::with_capacity(effective_recipes.len());
-        for _ in 0..effective_recipes.len() {
-            runners.push(StreamingDsv41Runner::new(
-                cfg,
-                embed,
-                tokens,
-                model.engram_token_map.as_ref(),
-            )?);
-        }
-        for layer in model.layers.iter().take(cfg.num_hidden_layers) {
-            let mut lw = layer.clone();
-            run_multi_recipe_layer_cpu(
-                cfg,
-                &mut lw,
-                &effective_recipes,
-                &mut runners,
-                &auto_quant,
-                ldlq_cfg,
-                None,
-            )?;
-        }
-        runners
-            .iter()
-            .map(|r| r.finish_logits(cfg, norm_w, head_w))
-            .collect()
+        run_cpu_weights()?
     };
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     let all_logits: Vec<Vec<f32>> = {
         let _ = any_ldlq;
         ensure!(!use_gpu, "CUDA GPU eval is only supported on Linux/Windows");
-        let mut runners = Vec::with_capacity(effective_recipes.len());
-        for _ in 0..effective_recipes.len() {
-            runners.push(StreamingDsv41Runner::new(
-                cfg,
-                embed,
-                tokens,
-                model.engram_token_map.as_ref(),
-            )?);
-        }
-        for layer in model.layers.iter().take(cfg.num_hidden_layers) {
-            let mut lw = layer.clone();
-            run_multi_recipe_layer_cpu(
-                cfg,
-                &mut lw,
-                &effective_recipes,
-                &mut runners,
-                &auto_quant,
-                ldlq_cfg,
-                None,
-            )?;
-        }
-        runners
-            .iter()
-            .map(|r| r.finish_logits(cfg, norm_w, head_w))
-            .collect()
+        run_cpu_weights()?
     };
 
     let reports = finalize_multi_recipe_reports(
@@ -1076,283 +952,49 @@ pub fn eval_dsv41_multi_recipe_weights_with_ldlq(
     Ok((reports, all_logits))
 }
 
+pub(super) fn eval_dsv41_streaming_single(
+    eval_cfg: &Dsv41StreamingEvalConfig,
+    tokens: &[u32],
+    use_gpu: bool,
+) -> Result<Dsv41StreamingEvalReport> {
+    let multi_cfg = Dsv41MultiRecipeEvalConfig {
+        model_dir: eval_cfg.model_dir.clone(),
+        recipes: vec![eval_cfg.quant_override.clone()],
+        ref_logits_path: eval_cfg.ref_logits_path.clone(),
+        engram_cache_bytes: eval_cfg.engram_cache_bytes,
+        use_gpu_forward: use_gpu,
+        use_gpu_quant: eval_cfg.use_gpu_quant,
+        ldlq: eval_cfg.ldlq.clone(),
+        cal_tokens: eval_cfg.cal_tokens.clone(),
+        verbose: eval_cfg.verbose,
+    };
+    let mut reps = eval_dsv41_multi_recipe_streaming_inner(&multi_cfg, tokens, use_gpu)?;
+    Ok(reps.remove(0))
+}
+
 /// Evaluates Perplexity & KL-Divergence on a disk DeepSeek-V4.1 checkpoint by streaming **1 layer
 /// at a time** on CPU (`< 15 GiB` peak RAM, zero extra disk writes for quantized recipes).
-#[expect(
-    clippy::too_many_lines,
-    reason = "orchestrates header-only index, embed, 1-layer-at-a-time streaming with OS page cache eviction, LM head, and ref-logits save/compare"
-)]
 pub fn eval_dsv41_streaming_cpu(
     eval_cfg: &Dsv41StreamingEvalConfig,
     tokens: &[u32],
 ) -> Result<Dsv41StreamingEvalReport> {
-    if eval_cfg.cal_tokens.is_some() {
-        let multi_cfg = Dsv41MultiRecipeEvalConfig {
-            model_dir: eval_cfg.model_dir.clone(),
-            recipes: vec![eval_cfg.quant_override.clone()],
-            ref_logits_path: eval_cfg.ref_logits_path.clone(),
-            engram_cache_bytes: eval_cfg.engram_cache_bytes,
-            use_gpu_forward: false,
-            use_gpu_quant: eval_cfg.use_gpu_quant,
-            ldlq: eval_cfg.ldlq.clone(),
-            cal_tokens: eval_cfg.cal_tokens.clone(),
-            verbose: eval_cfg.verbose,
-        };
-        let mut reps = eval_dsv41_multi_recipe_streaming_inner(&multi_cfg, tokens, false)?;
-        return Ok(reps.remove(0));
-    }
-    let t0 = Instant::now();
-    ensure!(
-        tokens.len() >= 2,
-        "streaming eval requires at least 2 tokens (got {})",
-        tokens.len()
-    );
-
-    let cfg = Dsv41Config::from_dir(&eval_cfg.model_dir)?;
-    let manifest = Dsv41QuantManifest::load_optional(&eval_cfg.model_dir)?;
-    let mut reader = SafetensorsShardIndex::open(&eval_cfg.model_dir)?;
-
-    let engram_layers = cfg.engram_layer_ids.clone();
-    let engram_store = if engram_layers.is_empty() {
-        None
-    } else {
-        Some(Arc::new(EngramDiskStore::open_from_dir(
-            &eval_cfg.model_dir,
-            &engram_layers,
-            eval_cfg.engram_cache_bytes,
-        )?))
-    };
-    let engram_token_map = if engram_layers.is_empty() {
-        None
-    } else {
-        Some(load_or_build_compressed_token_map(&eval_cfg.model_dir)?)
-    };
-
-    // Load `embed` once, embed prompt, drop `embed` immediately.
-    let mut runner = {
-        let embed = reader.load_linear("embed")?;
-        StreamingDsv41Runner::new(&cfg, &embed, tokens, engram_token_map.as_ref())?
-    };
-
-    let effective_override = eval_cfg.quant_override.as_ref().map(|ov| {
-        if eval_cfg.ldlq.enabled {
-            ov.clone().with_ldlq(true)
-        } else {
-            ov.clone()
-        }
-    });
-    let auto_quant =
-        AutoAbsVqQuantizer::new(eval_cfg.use_gpu_quant && effective_override.is_some());
-
-    // Stream 1 layer at a time (`l = 0..num_hidden_layers`), dropping each layer immediately.
-    for l in 0..cfg.num_hidden_layers {
-        let lt0 = Instant::now();
-        let mut lw = reader.load_single_layer(
-            l,
-            &cfg,
-            manifest.as_ref(),
-            engram_store.as_ref(),
-            &engram_layers,
-        )?;
-        runner.run_layer(
-            &cfg,
-            &mut lw,
-            effective_override.as_ref(),
-            &auto_quant,
-            &eval_cfg.ldlq,
-        )?;
-        drop(lw);
-
-        #[cfg(any(target_os = "linux", target_os = "windows"))]
-        {
-            let keep = reader.shard_paths_needed_after(l + 1, cfg.num_hidden_layers, true);
-            reader.evict_shard_files_not_in(&keep);
-        }
-
-        if eval_cfg.verbose {
-            eprintln!(
-                "[eval-dsv41] layer {}/{} done in {:.2}s (elapsed {:.1}s)",
-                l + 1,
-                cfg.num_hidden_layers,
-                lt0.elapsed().as_secs_f64(),
-                t0.elapsed().as_secs_f64()
-            );
-        }
-    }
-
-    // Load final norm + head once at the end.
-    let norm_w = reader.load_f32_vec("norm.weight")?;
-    let head_w = reader.load_linear("head")?;
-    let full_logits = runner.finish_logits(&cfg, &norm_w, &head_w);
-
-    let size_estimate = estimate_dsv41_size(&cfg, effective_override.as_ref(), manifest.as_ref());
-    let label = effective_override
-        .as_ref()
-        .map_or_else(|| "reference".to_owned(), Dsv41EvalQuantOverride::label);
-
-    let (mean_nll, ppl, ref_ppl, delta_ppl, mean_kl, max_kl, top1_agree_pct, top5_agree_pct) =
-        if eval_cfg.quant_override.is_none() {
-            let ref_obj = Dsv41RefLogits::from_full_logits(
-                tokens,
-                &full_logits,
-                cfg.vocab_size,
-                DEFAULT_REF_TOP_K,
-            )?;
-            if let Some(ref p) = eval_cfg.ref_logits_path {
-                ref_obj.save(p)?;
-            }
-            (
-                ref_obj.mean_nll,
-                ref_obj.ppl,
-                Some(ref_obj.ppl),
-                Some(0.0),
-                Some(0.0),
-                Some(0.0),
-                Some(100.0),
-                Some(100.0),
-            )
-        } else if let Some(ref p) = eval_cfg.ref_logits_path
-            && p.is_file()
-        {
-            let ref_obj = Dsv41RefLogits::load(p)?;
-            ensure!(
-                ref_obj.tokens == tokens,
-                "token sequence mismatch between current run (len {}) and ref logits {} (len {})",
-                tokens.len(),
-                p.display(),
-                ref_obj.tokens.len()
-            );
-            let m = compare_logits_against_ref(&ref_obj, &full_logits)?;
-            (
-                m.mean_nll,
-                m.ppl,
-                Some(m.ref_ppl),
-                Some(m.delta_ppl),
-                Some(m.mean_kl),
-                Some(m.max_kl),
-                Some(m.top1_agree_pct),
-                Some(m.top5_agree_pct),
-            )
-        } else {
-            let obj = Dsv41RefLogits::from_full_logits(
-                tokens,
-                &full_logits,
-                cfg.vocab_size,
-                DEFAULT_REF_TOP_K,
-            )?;
-            (obj.mean_nll, obj.ppl, None, None, None, None, None, None)
-        };
-
-    Ok(Dsv41StreamingEvalReport {
-        label,
-        num_tokens: tokens.len(),
-        num_scored_positions: tokens.len() - 1,
-        mean_nll,
-        ppl,
-        ref_ppl,
-        delta_ppl,
-        mean_kl,
-        max_kl,
-        top1_agree_pct,
-        top5_agree_pct,
-        size_estimate,
-        elapsed_secs: t0.elapsed().as_secs_f64(),
-    })
+    eval_dsv41_streaming_single(eval_cfg, tokens, false)
 }
 
-/// Evaluates an in-memory [`Dsv41ModelWeights`] by streaming 1 layer at a time (cloning and
-/// immediately dropping 1 layer per iteration), returning both the [`Dsv41StreamingEvalReport`]
-/// and the full `[seq_len * vocab_size]` FP32 logits.
+/// Evaluates an in-memory [`Dsv41ModelWeights`] by streaming 1 layer at a time, returning both the
+/// [`Dsv41StreamingEvalReport`] and the full `[seq_len * vocab_size]` FP32 logits.
 pub fn eval_dsv41_streaming_weights(
     model: &Dsv41ModelWeights,
     tokens: &[u32],
     quant_override: Option<&Dsv41EvalQuantOverride>,
     ref_logits: Option<&Dsv41RefLogits>,
 ) -> Result<(Dsv41StreamingEvalReport, Vec<f32>)> {
-    let t0 = Instant::now();
-    let cfg = &model.config;
-    ensure!(
-        model.stage_start == 0 && model.stage_end == cfg.num_hidden_layers,
-        "eval_dsv41_streaming_weights requires full model layers 0..{}",
-        cfg.num_hidden_layers
-    );
-    let embed = model
-        .embed
-        .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("model missing embed"))?;
-    let norm_w = model
-        .norm
-        .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("model missing final norm"))?;
-    let head_w = model
-        .head
-        .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("model missing head"))?;
-
-    let mut runner =
-        StreamingDsv41Runner::new(cfg, embed, tokens, model.engram_token_map.as_ref())?;
-    let auto_quant = AutoAbsVqQuantizer::new(false);
-    let default_ldlq = Dsv41LdlqConfig::default();
-
-    for layer in model.layers.iter().take(cfg.num_hidden_layers) {
-        let mut lw = layer.clone();
-        runner.run_layer(cfg, &mut lw, quant_override, &auto_quant, &default_ldlq)?;
-        drop(lw);
-    }
-
-    let full_logits = runner.finish_logits(cfg, norm_w, head_w);
-    let size_estimate = estimate_dsv41_size(cfg, quant_override, None);
-    let label =
-        quant_override.map_or_else(|| "reference".to_owned(), Dsv41EvalQuantOverride::label);
-
-    let (mean_nll, ppl, ref_ppl, delta_ppl, mean_kl, max_kl, top1_agree_pct, top5_agree_pct) =
-        if let Some(ref_obj) = ref_logits {
-            let m = compare_logits_against_ref(ref_obj, &full_logits)?;
-            (
-                m.mean_nll,
-                m.ppl,
-                Some(m.ref_ppl),
-                Some(m.delta_ppl),
-                Some(m.mean_kl),
-                Some(m.max_kl),
-                Some(m.top1_agree_pct),
-                Some(m.top5_agree_pct),
-            )
-        } else {
-            let obj = Dsv41RefLogits::from_full_logits(
-                tokens,
-                &full_logits,
-                cfg.vocab_size,
-                DEFAULT_REF_TOP_K,
-            )?;
-            (
-                obj.mean_nll,
-                obj.ppl,
-                Some(obj.ppl),
-                Some(0.0),
-                Some(0.0),
-                Some(0.0),
-                Some(100.0),
-                Some(100.0),
-            )
-        };
-
-    Ok((
-        Dsv41StreamingEvalReport {
-            label,
-            num_tokens: tokens.len(),
-            num_scored_positions: tokens.len() - 1,
-            mean_nll,
-            ppl,
-            ref_ppl,
-            delta_ppl,
-            mean_kl,
-            max_kl,
-            top1_agree_pct,
-            top5_agree_pct,
-            size_estimate,
-            elapsed_secs: t0.elapsed().as_secs_f64(),
-        },
-        full_logits,
-    ))
+    let (mut reps, mut all_logits) = eval_dsv41_multi_recipe_weights(
+        model,
+        tokens,
+        &[quant_override.cloned()],
+        ref_logits,
+        false,
+    )?;
+    Ok((reps.remove(0), all_logits.remove(0)))
 }

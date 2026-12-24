@@ -55,28 +55,6 @@ impl Default for Dfly2QuantConfig {
     }
 }
 
-impl Dfly2QuantConfig {
-    /// Dense FP8-E4M3 block-32 UE8M0 quantization only (preserves MXFP4 experts verbatim).
-    #[must_use]
-    pub const fn dense_fp8_only() -> Self {
-        Self {
-            dense_fp8_min_numel: DFLY2_DEFAULT_FP8_MIN_NUMEL,
-            quantize_experts_absvq: false,
-            absvq_group_shift: 8,
-        }
-    }
-
-    /// Dense FP8-E4M3 block-32 UE8M0 quantization plus `AbsVq4d256` (g256) routed experts.
-    #[must_use]
-    pub const fn dense_fp8_with_absvq() -> Self {
-        Self {
-            dense_fp8_min_numel: DFLY2_DEFAULT_FP8_MIN_NUMEL,
-            quantize_experts_absvq: true,
-            absvq_group_shift: 8,
-        }
-    }
-}
-
 /// Manifest written to `siphon_dfly2_quant.json` describing a packed DFly-2 drafter directory.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Dfly2QuantManifest {

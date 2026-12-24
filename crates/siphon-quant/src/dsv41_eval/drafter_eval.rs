@@ -195,40 +195,42 @@ fn quantize_linear_bf16_to_fp8_if_qualifies(
 }
 
 fn dfly2_weights_bytes(w: &Dfly2Weights) -> u64 {
-    let mut total = 0u64;
+    let mut total = w
+        .layers
+        .iter()
+        .flat_map(|l| [&l.ffn.experts_w1, &l.ffn.experts_w2, &l.ffn.experts_w3])
+        .map(expert_weight_bytes)
+        .sum::<u64>();
+    let mut add = |lin: &Dsv41LinearWeight| total += linear_weight_bytes(lin);
     if let Some(ref mf) = w.mtp_fusion {
-        total += linear_weight_bytes(&mf.eh_proj);
-    }
-    for l in &w.layers {
-        total += linear_weight_bytes(&l.attn.wq_a)
-            + linear_weight_bytes(&l.attn.wq_b)
-            + linear_weight_bytes(&l.attn.wkv)
-            + linear_weight_bytes(&l.attn.wo_a)
-            + linear_weight_bytes(&l.attn.wo_b)
-            + linear_weight_bytes(&l.ffn.gate_weight)
-            + linear_weight_bytes(&l.ffn.shared_w1)
-            + linear_weight_bytes(&l.ffn.shared_w2)
-            + linear_weight_bytes(&l.ffn.shared_w3)
-            + expert_weight_bytes(&l.ffn.experts_w1)
-            + expert_weight_bytes(&l.ffn.experts_w2)
-            + expert_weight_bytes(&l.ffn.experts_w3);
+        add(&mf.eh_proj);
     }
     if let Some(ref hc) = w.hidden_correction {
-        total += linear_weight_bytes(&hc.gate_proj)
-            + linear_weight_bytes(&hc.up_proj)
-            + linear_weight_bytes(&hc.down_proj);
+        [&hc.gate_proj, &hc.up_proj, &hc.down_proj]
+            .into_iter()
+            .for_each(&mut add);
         if let Some(ref a) = hc.attention {
-            total += linear_weight_bytes(&a.q_in)
-                + linear_weight_bytes(&a.wq_b)
-                + linear_weight_bytes(&a.wo_a)
-                + linear_weight_bytes(&a.wo_b);
-            if let Some(ref kv) = a.kv_in {
-                total += linear_weight_bytes(kv);
-            }
-            if let Some(ref bg) = a.block_gate {
-                total += linear_weight_bytes(bg);
-            }
+            [&a.q_in, &a.wq_b, &a.wo_a, &a.wo_b]
+                .into_iter()
+                .for_each(&mut add);
+            a.kv_in.iter().for_each(&mut add);
+            a.block_gate.iter().for_each(&mut add);
         }
+    }
+    for l in &w.layers {
+        [
+            &l.attn.wq_a,
+            &l.attn.wq_b,
+            &l.attn.wkv,
+            &l.attn.wo_a,
+            &l.attn.wo_b,
+            &l.ffn.gate_weight,
+            &l.ffn.shared_w1,
+            &l.ffn.shared_w2,
+            &l.ffn.shared_w3,
+        ]
+        .into_iter()
+        .for_each(&mut add);
     }
     total
 }
@@ -249,73 +251,123 @@ pub fn quantize_dfly2_weights_in_memory(
         Dfly2QuantEvalVariant::Fp8DenseAndAbsVq4d256Experts
             | Dfly2QuantEvalVariant::AbsVq4d256ExpertsOnly
     );
-    let auto_quant = AutoAbsVqQuantizer::new(do_absvq);
-
     if do_fp8 {
+        let q = |lin: &mut Dsv41LinearWeight| -> Result<()> {
+            *lin = quantize_linear_bf16_to_fp8_if_qualifies(lin, min_fp8_numel)?;
+            Ok(())
+        };
         if let Some(ref mut mf) = dst.mtp_fusion {
-            mf.eh_proj = quantize_linear_bf16_to_fp8_if_qualifies(&mf.eh_proj, min_fp8_numel)?;
+            q(&mut mf.eh_proj)?;
         }
         if let Some(ref mut hc) = dst.hidden_correction {
-            hc.gate_proj = quantize_linear_bf16_to_fp8_if_qualifies(&hc.gate_proj, min_fp8_numel)?;
-            hc.up_proj = quantize_linear_bf16_to_fp8_if_qualifies(&hc.up_proj, min_fp8_numel)?;
-            hc.down_proj = quantize_linear_bf16_to_fp8_if_qualifies(&hc.down_proj, min_fp8_numel)?;
+            for lin in [&mut hc.gate_proj, &mut hc.up_proj, &mut hc.down_proj] {
+                q(lin)?;
+            }
             if let Some(ref mut a) = hc.attention {
-                a.q_in = quantize_linear_bf16_to_fp8_if_qualifies(&a.q_in, min_fp8_numel)?;
-                a.wq_b = quantize_linear_bf16_to_fp8_if_qualifies(&a.wq_b, min_fp8_numel)?;
-                a.wo_a = quantize_linear_bf16_to_fp8_if_qualifies(&a.wo_a, min_fp8_numel)?;
-                a.wo_b = quantize_linear_bf16_to_fp8_if_qualifies(&a.wo_b, min_fp8_numel)?;
+                for lin in [&mut a.q_in, &mut a.wq_b, &mut a.wo_a, &mut a.wo_b] {
+                    q(lin)?;
+                }
                 if let Some(ref mut kv) = a.kv_in {
-                    *kv = quantize_linear_bf16_to_fp8_if_qualifies(kv, min_fp8_numel)?;
+                    q(kv)?;
                 }
                 if let Some(ref mut bg) = a.block_gate {
-                    *bg = quantize_linear_bf16_to_fp8_if_qualifies(bg, min_fp8_numel)?;
+                    q(bg)?;
                 }
             }
         }
-    }
-
-    for l in &mut dst.layers {
-        if do_fp8 {
-            l.attn.wq_a = quantize_linear_bf16_to_fp8_if_qualifies(&l.attn.wq_a, min_fp8_numel)?;
-            l.attn.wq_b = quantize_linear_bf16_to_fp8_if_qualifies(&l.attn.wq_b, min_fp8_numel)?;
-            l.attn.wkv = quantize_linear_bf16_to_fp8_if_qualifies(&l.attn.wkv, min_fp8_numel)?;
-            l.attn.wo_a = quantize_linear_bf16_to_fp8_if_qualifies(&l.attn.wo_a, min_fp8_numel)?;
-            l.attn.wo_b = quantize_linear_bf16_to_fp8_if_qualifies(&l.attn.wo_b, min_fp8_numel)?;
-            l.ffn.shared_w1 =
-                quantize_linear_bf16_to_fp8_if_qualifies(&l.ffn.shared_w1, min_fp8_numel)?;
-            l.ffn.shared_w2 =
-                quantize_linear_bf16_to_fp8_if_qualifies(&l.ffn.shared_w2, min_fp8_numel)?;
-            l.ffn.shared_w3 =
-                quantize_linear_bf16_to_fp8_if_qualifies(&l.ffn.shared_w3, min_fp8_numel)?;
+        for l in &mut dst.layers {
+            for lin in [
+                &mut l.attn.wq_a,
+                &mut l.attn.wq_b,
+                &mut l.attn.wkv,
+                &mut l.attn.wo_a,
+                &mut l.attn.wo_b,
+                &mut l.ffn.shared_w1,
+                &mut l.ffn.shared_w2,
+                &mut l.ffn.shared_w3,
+            ] {
+                q(lin)?;
+            }
         }
-        if do_absvq {
-            l.ffn.experts_w1 = quantize_expert_slab_on_the_fly(
-                &l.ffn.experts_w1,
-                MoeMatrixFormat::AbsVq4d256,
-                8,
-                &auto_quant,
-                None,
-                None,
-            )?;
-            l.ffn.experts_w2 = quantize_expert_slab_on_the_fly(
-                &l.ffn.experts_w2,
-                MoeMatrixFormat::AbsVq4d256,
-                8,
-                &auto_quant,
-                None,
-                None,
-            )?;
-            l.ffn.experts_w3 = quantize_expert_slab_on_the_fly(
-                &l.ffn.experts_w3,
-                MoeMatrixFormat::AbsVq4d256,
-                8,
-                &auto_quant,
-                None,
-                None,
-            )?;
+    }
+    if do_absvq {
+        let auto_quant = AutoAbsVqQuantizer::new(true);
+        for l in &mut dst.layers {
+            for ew in [
+                &mut l.ffn.experts_w1,
+                &mut l.ffn.experts_w2,
+                &mut l.ffn.experts_w3,
+            ] {
+                *ew = quantize_expert_slab_on_the_fly(
+                    ew,
+                    MoeMatrixFormat::AbsVq4d256,
+                    8,
+                    &auto_quant,
+                    None,
+                    None,
+                )?;
+            }
         }
     }
     Ok(dst)
+}
+
+fn score_drafter_rounds<P>(
+    drafter_name: &str,
+    variant_label: &str,
+    n_slots: usize,
+    bytes_before: u64,
+    bytes_after: u64,
+    probes: &[P],
+    mut run_pair: impl FnMut(&P) -> Result<(Vec<Vec<f32>>, Vec<Vec<f32>>)>,
+) -> Result<DrafterQuantEvalReport> {
+    let mut per_slot_kl_sum = vec![0.0_f64; n_slots];
+    let mut per_slot_top1_hits = vec![0usize; n_slots];
+    let (mut total_kl, mut max_kl) = (0.0_f64, 0.0_f64);
+    let (mut total_top1, mut total_top5, mut total_preds) = (0usize, 0usize, 0usize);
+
+    for probe in probes {
+        let (r_logits, q_logits) = run_pair(probe)?;
+        for s in 0..n_slots {
+            let (kl, t1, t5) = exact_kl_and_top_hits(&r_logits[s], &q_logits[s])?;
+            per_slot_kl_sum[s] += kl;
+            if t1 {
+                per_slot_top1_hits[s] += 1;
+                total_top1 += 1;
+            }
+            if t5 {
+                total_top5 += 1;
+            }
+            total_kl += kl;
+            max_kl = max_kl.max(kl);
+            total_preds += 1;
+        }
+    }
+    let rounds_f = probes.len() as f64;
+    let preds_f = total_preds as f64;
+    let size_reduction_pct = if bytes_before > 0 {
+        100.0 * (1.0 - (bytes_after as f64) / (bytes_before as f64))
+    } else {
+        0.0
+    };
+    Ok(DrafterQuantEvalReport {
+        drafter_name: drafter_name.to_owned(),
+        variant_label: variant_label.to_owned(),
+        num_rounds: probes.len(),
+        num_slots: n_slots,
+        mean_kl: total_kl / preds_f,
+        max_kl,
+        per_slot_mean_kl: per_slot_kl_sum.into_iter().map(|v| v / rounds_f).collect(),
+        top1_agree_pct: 100.0 * (total_top1 as f64) / preds_f,
+        top5_agree_pct: 100.0 * (total_top5 as f64) / preds_f,
+        per_slot_top1_agree_pct: per_slot_top1_hits
+            .into_iter()
+            .map(|h| 100.0 * (h as f64) / rounds_f)
+            .collect(),
+        bytes_before,
+        bytes_after,
+        size_reduction_pct,
+    })
 }
 
 /// Evaluates DFly-2 quantization (`KL(P_ref_draft || P_quant_draft)` and `Top-1 / Top-5` draft
@@ -340,74 +392,34 @@ pub fn eval_dfly2_quant_in_memory(
     let quant_drafter = Dfly2Drafter::new(target_weights, quant_dfly2)?;
     let n_slots = ref_drafter.config().block_size - 1;
 
-    let mut per_slot_kl_sum = vec![0.0_f64; n_slots];
-    let mut per_slot_top1_hits = vec![0usize; n_slots];
-    let mut total_kl = 0.0_f64;
-    let mut max_kl = 0.0_f64;
-    let mut total_top1 = 0usize;
-    let mut total_top5 = 0usize;
-    let mut total_preds = 0usize;
-
-    for probe in probes {
-        let mut rng_r = 0u64;
-        let mut rng_q = 0u64;
-        let out_r = ref_drafter.draft_block(
-            probe.anchor_tok,
-            &probe.target_last_hidden,
-            &probe.target_contexts,
-            probe.anchor_pos,
-            0.0,
-            &mut rng_r,
-        )?;
-        let out_q = quant_drafter.draft_block(
-            probe.anchor_tok,
-            &probe.target_last_hidden,
-            &probe.target_contexts,
-            probe.anchor_pos,
-            0.0,
-            &mut rng_q,
-        )?;
-        for s in 0..n_slots {
-            let (kl, t1, t5) = exact_kl_and_top_hits(&out_r.logits[s], &out_q.logits[s])?;
-            per_slot_kl_sum[s] += kl;
-            if t1 {
-                per_slot_top1_hits[s] += 1;
-                total_top1 += 1;
-            }
-            if t5 {
-                total_top5 += 1;
-            }
-            total_kl += kl;
-            max_kl = max_kl.max(kl);
-            total_preds += 1;
-        }
-    }
-
-    let rounds_f = probes.len() as f64;
-    let preds_f = total_preds as f64;
-    let size_reduction_pct = if bytes_before > 0 {
-        100.0 * (1.0 - (bytes_after as f64) / (bytes_before as f64))
-    } else {
-        0.0
-    };
-    Ok(DrafterQuantEvalReport {
-        drafter_name: "DFly-2".to_owned(),
-        variant_label: variant.as_str().to_owned(),
-        num_rounds: probes.len(),
-        num_slots: n_slots,
-        mean_kl: total_kl / preds_f,
-        max_kl,
-        per_slot_mean_kl: per_slot_kl_sum.into_iter().map(|v| v / rounds_f).collect(),
-        top1_agree_pct: 100.0 * (total_top1 as f64) / preds_f,
-        top5_agree_pct: 100.0 * (total_top5 as f64) / preds_f,
-        per_slot_top1_agree_pct: per_slot_top1_hits
-            .into_iter()
-            .map(|h| 100.0 * (h as f64) / rounds_f)
-            .collect(),
+    score_drafter_rounds(
+        "DFly-2",
+        variant.as_str(),
+        n_slots,
         bytes_before,
         bytes_after,
-        size_reduction_pct,
-    })
+        probes,
+        |probe| {
+            let (mut rng_r, mut rng_q) = (0u64, 0u64);
+            let out_r = ref_drafter.draft_block(
+                probe.anchor_tok,
+                &probe.target_last_hidden,
+                &probe.target_contexts,
+                probe.anchor_pos,
+                0.0,
+                &mut rng_r,
+            )?;
+            let out_q = quant_drafter.draft_block(
+                probe.anchor_tok,
+                &probe.target_last_hidden,
+                &probe.target_contexts,
+                probe.anchor_pos,
+                0.0,
+                &mut rng_q,
+            )?;
+            Ok((out_r.logits, out_q.logits))
+        },
+    )
 }
 
 /// Evaluates DFly-2 quantization directly from disk directories (`target_dir` supplies ONLY
@@ -516,10 +528,6 @@ fn dspark_mtp_bytes(model: &Dsv41ModelWeights) -> u64 {
 
 /// Evaluates DSpark (`mtp.0..2`) quantization (`AbsVq4d256` experts and/or INT8 `markov_head`)
 /// in memory, returning exact `KL(P_ref_draft || P_quant_draft)` and `Top-1 / Top-5` agreement.
-#[expect(
-    clippy::too_many_lines,
-    reason = "quantizes MTP experts/markov_head, runs reference and quantized DSparkDrafter across probes, and aggregates exact per-slot KL & Top-1/Top-5"
-)]
 pub fn eval_dspark_quant_in_memory(
     ref_weights: &Arc<Dsv41ModelWeights>,
     variant: DSparkQuantEvalVariant,
@@ -545,30 +553,20 @@ pub fn eval_dspark_quant_in_memory(
 
     for mtp_layer in &mut q_weights.mtp {
         if do_absvq {
-            mtp_layer.ffn.experts_w1 = quantize_expert_slab_on_the_fly(
-                &mtp_layer.ffn.experts_w1,
-                MoeMatrixFormat::AbsVq4d256,
-                8,
-                &auto_quant,
-                None,
-                None,
-            )?;
-            mtp_layer.ffn.experts_w2 = quantize_expert_slab_on_the_fly(
-                &mtp_layer.ffn.experts_w2,
-                MoeMatrixFormat::AbsVq4d256,
-                8,
-                &auto_quant,
-                None,
-                None,
-            )?;
-            mtp_layer.ffn.experts_w3 = quantize_expert_slab_on_the_fly(
-                &mtp_layer.ffn.experts_w3,
-                MoeMatrixFormat::AbsVq4d256,
-                8,
-                &auto_quant,
-                None,
-                None,
-            )?;
+            for ew in [
+                &mut mtp_layer.ffn.experts_w1,
+                &mut mtp_layer.ffn.experts_w2,
+                &mut mtp_layer.ffn.experts_w3,
+            ] {
+                *ew = quantize_expert_slab_on_the_fly(
+                    ew,
+                    MoeMatrixFormat::AbsVq4d256,
+                    8,
+                    &auto_quant,
+                    None,
+                    None,
+                )?;
+            }
         }
         if do_int8_markov && let Some(ref mut mh) = mtp_layer.markov_head {
             let orig_b = linear_weight_bytes(&mh.embed) + linear_weight_bytes(&mh.head);
@@ -605,78 +603,38 @@ pub fn eval_dspark_quant_in_memory(
     let quant_drafter = DSparkDrafter::new(Arc::new(q_weights))?;
     let mut ref_state = ref_drafter.new_state();
     let mut quant_state = quant_drafter.new_state();
-
     let n_slots = ref_weights.config.dspark_block_size;
-    let mut per_slot_kl_sum = vec![0.0_f64; n_slots];
-    let mut per_slot_top1_hits = vec![0usize; n_slots];
-    let mut total_kl = 0.0_f64;
-    let mut max_kl = 0.0_f64;
-    let mut total_top1 = 0usize;
-    let mut total_top5 = 0usize;
-    let mut total_preds = 0usize;
 
-    for probe in probes {
-        let mut rng_r = 0u64;
-        let mut rng_q = 0u64;
-        let out_r = ref_drafter.draft_block(
-            &mut ref_state,
-            probe.anchor_tok,
-            &probe.anchor_main_hidden,
-            probe.last_pos,
-            0.0,
-            None,
-            &mut rng_r,
-        )?;
-        let out_q = quant_drafter.draft_block(
-            &mut quant_state,
-            probe.anchor_tok,
-            &probe.anchor_main_hidden,
-            probe.last_pos,
-            0.0,
-            None,
-            &mut rng_q,
-        )?;
-        for s in 0..n_slots {
-            let (kl, t1, t5) = exact_kl_and_top_hits(&out_r.logits[s], &out_q.logits[s])?;
-            per_slot_kl_sum[s] += kl;
-            if t1 {
-                per_slot_top1_hits[s] += 1;
-                total_top1 += 1;
-            }
-            if t5 {
-                total_top5 += 1;
-            }
-            total_kl += kl;
-            max_kl = max_kl.max(kl);
-            total_preds += 1;
-        }
-    }
-
-    let rounds_f = probes.len() as f64;
-    let preds_f = total_preds as f64;
-    let size_reduction_pct = if bytes_before > 0 {
-        100.0 * (1.0 - (bytes_after as f64) / (bytes_before as f64))
-    } else {
-        0.0
-    };
-    Ok(DrafterQuantEvalReport {
-        drafter_name: "DSpark".to_owned(),
-        variant_label: variant.as_str().to_owned(),
-        num_rounds: probes.len(),
-        num_slots: n_slots,
-        mean_kl: total_kl / preds_f,
-        max_kl,
-        per_slot_mean_kl: per_slot_kl_sum.into_iter().map(|v| v / rounds_f).collect(),
-        top1_agree_pct: 100.0 * (total_top1 as f64) / preds_f,
-        top5_agree_pct: 100.0 * (total_top5 as f64) / preds_f,
-        per_slot_top1_agree_pct: per_slot_top1_hits
-            .into_iter()
-            .map(|h| 100.0 * (h as f64) / rounds_f)
-            .collect(),
+    score_drafter_rounds(
+        "DSpark",
+        variant.as_str(),
+        n_slots,
         bytes_before,
         bytes_after,
-        size_reduction_pct,
-    })
+        probes,
+        |probe| {
+            let (mut rng_r, mut rng_q) = (0u64, 0u64);
+            let out_r = ref_drafter.draft_block(
+                &mut ref_state,
+                probe.anchor_tok,
+                &probe.anchor_main_hidden,
+                probe.last_pos,
+                0.0,
+                None,
+                &mut rng_r,
+            )?;
+            let out_q = quant_drafter.draft_block(
+                &mut quant_state,
+                probe.anchor_tok,
+                &probe.anchor_main_hidden,
+                probe.last_pos,
+                0.0,
+                None,
+                &mut rng_q,
+            )?;
+            Ok((out_r.logits, out_q.logits))
+        },
+    )
 }
 
 /// Evaluates DSpark (`mtp.0..2`) quantization directly from `model_dir` by loading ONLY

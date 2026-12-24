@@ -6,10 +6,10 @@ use anyhow::Result;
 use half::bf16;
 
 use super::{
-    DenseQuantMode, Dsv41EvalQuantOverride, Dsv41MultiRecipeEvalConfig, Dsv41RefLogits,
-    Dsv41StreamingEvalConfig, Dsv41StreamingEvalReport,
+    DenseQuantMode, Dsv41EvalQuantOverride, Dsv41RefLogits, Dsv41StreamingEvalConfig,
+    Dsv41StreamingEvalReport,
     cpu_eval::{
-        MoeSlabKey, eval_dsv41_multi_recipe_streaming_inner, eval_dsv41_multi_recipe_weights,
+        MoeSlabKey, eval_dsv41_multi_recipe_weights, eval_dsv41_streaming_single,
         merge_active_mask, proj_from_idx, recipe_slab_triple,
     },
     quant_sim::quantize_expert_slab_on_the_fly_with_cfg,
@@ -36,19 +36,7 @@ pub fn eval_dsv41_streaming_gpu(
     eval_cfg: &Dsv41StreamingEvalConfig,
     tokens: &[u32],
 ) -> Result<Dsv41StreamingEvalReport> {
-    let multi_cfg = Dsv41MultiRecipeEvalConfig {
-        model_dir: eval_cfg.model_dir.clone(),
-        recipes: vec![eval_cfg.quant_override.clone()],
-        ref_logits_path: eval_cfg.ref_logits_path.clone(),
-        engram_cache_bytes: eval_cfg.engram_cache_bytes,
-        use_gpu_forward: true,
-        use_gpu_quant: eval_cfg.use_gpu_quant,
-        ldlq: eval_cfg.ldlq.clone(),
-        cal_tokens: eval_cfg.cal_tokens.clone(),
-        verbose: eval_cfg.verbose,
-    };
-    let mut reps = eval_dsv41_multi_recipe_streaming_inner(&multi_cfg, tokens, true)?;
-    Ok(reps.remove(0))
+    eval_dsv41_streaming_single(eval_cfg, tokens, true)
 }
 
 const fn slab_triple_priority(triple: (MoeSlabKey, MoeSlabKey, MoeSlabKey)) -> u8 {
@@ -427,46 +415,33 @@ pub(super) fn run_multi_recipe_layer_gpu(
                 num_pooled_w2_experts: n_exp,
             };
 
-            let slab_w1 = match k1 {
-                MoeSlabKey::Raw => cuda_eval.upload_expert_slab(&lw.ffn.experts_w1)?,
-                MoeSlabKey::Quant {
-                    fmt,
-                    group_shift: gs,
-                    ldlq,
-                } => {
-                    let ldlq_ctx = ldlq.then_some((proj_from_idx(0), &comp_factors));
-                    let q_host = quantize_expert_slab_on_the_fly_with_cfg(
-                        &lw.ffn.experts_w1,
+            let upload_comp = |p_idx: u8,
+                               key: MoeSlabKey,
+                               src: &siphon_runtime::dsv41::weights::Dsv41ExpertWeight|
+             -> Result<Dsv41CudaStreamExpertSlab> {
+                match key {
+                    MoeSlabKey::Raw => cuda_eval.upload_expert_slab(src),
+                    MoeSlabKey::Quant {
                         fmt,
-                        gs,
-                        auto_quant,
-                        Some(&merged_mask),
-                        ldlq_ctx,
-                        ldlq_cfg,
-                    )?;
-                    cuda_eval.upload_expert_slab(&q_host)?
+                        group_shift: gs,
+                        ldlq,
+                    } => {
+                        let ldlq_ctx = ldlq.then_some((proj_from_idx(p_idx), &comp_factors));
+                        let q_host = quantize_expert_slab_on_the_fly_with_cfg(
+                            src,
+                            fmt,
+                            gs,
+                            auto_quant,
+                            Some(&merged_mask),
+                            ldlq_ctx,
+                            ldlq_cfg,
+                        )?;
+                        cuda_eval.upload_expert_slab(&q_host)
+                    }
                 }
             };
-            let slab_w3 = match k3 {
-                MoeSlabKey::Raw => cuda_eval.upload_expert_slab(&lw.ffn.experts_w3)?,
-                MoeSlabKey::Quant {
-                    fmt,
-                    group_shift: gs,
-                    ldlq,
-                } => {
-                    let ldlq_ctx = ldlq.then_some((proj_from_idx(1), &comp_factors));
-                    let q_host = quantize_expert_slab_on_the_fly_with_cfg(
-                        &lw.ffn.experts_w3,
-                        fmt,
-                        gs,
-                        auto_quant,
-                        Some(&merged_mask),
-                        ldlq_ctx,
-                        ldlq_cfg,
-                    )?;
-                    cuda_eval.upload_expert_slab(&q_host)?
-                }
-            };
+            let slab_w1 = upload_comp(0, k1, &lw.ffn.experts_w1)?;
+            let slab_w3 = upload_comp(1, k3, &lw.ffn.experts_w3)?;
             quant_secs += qt.elapsed().as_secs_f64();
 
             let slab_w2 = match k2 {

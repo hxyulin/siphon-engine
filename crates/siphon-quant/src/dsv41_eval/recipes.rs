@@ -318,42 +318,23 @@ pub struct Dsv41SizeEstimate {
 }
 
 #[must_use]
-fn moe_slab_bytes(
+pub(super) const fn moe_slab_bytes(
     n_experts: usize,
     out_dim: usize,
     in_dim: usize,
     fmt: MoeMatrixFormat,
     group_shift: u32,
 ) -> u64 {
-    let rows = (n_experts * out_dim) as u64;
+    let rows = (n_experts as u64) * (out_dim as u64);
     let in_u = in_dim as u64;
-    let row_bytes = match fmt {
-        MoeMatrixFormat::Nvfp4 => in_u / 2 + in_u / 16,
-        MoeMatrixFormat::Mxfp4 => in_u / 2 + in_u / 32,
-        MoeMatrixFormat::T16K8 => (in_u / 256) * 128 + (in_u >> group_shift) * 2,
-        MoeMatrixFormat::QtipV2K7 | MoeMatrixFormat::T16K7 => {
-            (in_u / 256) * 112 + (in_u >> group_shift) * 2
-        }
-        MoeMatrixFormat::AbsVq4d256 | MoeMatrixFormat::QtipV2K6 | MoeMatrixFormat::T16K6 => {
-            (in_u / 256) * 96 + (in_u >> group_shift) * 2
-        }
-        MoeMatrixFormat::AbsVq4096 | MoeMatrixFormat::QtipV2K5 | MoeMatrixFormat::T16K5 => {
-            (in_u / 256) * 80 + (in_u >> group_shift) * 2
-        }
-        MoeMatrixFormat::AbsVq8d256 | MoeMatrixFormat::QtipV2K4 | MoeMatrixFormat::T16K4 => {
-            (in_u / 256) * 64 + (in_u >> group_shift) * 2
-        }
-        MoeMatrixFormat::AbsVq8d16 | MoeMatrixFormat::QtipV2K3 | MoeMatrixFormat::T16K3 => {
-            (in_u / 256) * 48 + (in_u >> group_shift) * 2
-        }
-        MoeMatrixFormat::T16K2 => (in_u / 256) * 32 + (in_u >> group_shift) * 2,
-    };
-    let gs2_extra = if fmt == MoeMatrixFormat::Nvfp4 {
-        (n_experts as u64) * 4
-    } else {
-        0
-    };
-    rows * row_bytes + gs2_extra
+    if let Some(chunk_b) = fmt.rotated_chunk_bytes() {
+        return rows * ((in_u / 256) * (chunk_b as u64) + (in_u >> group_shift) * 2);
+    }
+    match fmt {
+        MoeMatrixFormat::Nvfp4 => rows * (in_u / 2 + in_u / 16) + (n_experts as u64) * 4,
+        MoeMatrixFormat::Mxfp4 => rows * (in_u / 2 + in_u / 32),
+        _ => unreachable!(),
+    }
 }
 
 #[must_use]

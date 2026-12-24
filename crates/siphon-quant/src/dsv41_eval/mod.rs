@@ -51,14 +51,13 @@ pub use drafter_eval::{
 };
 pub use expert_freq::{
     DEFAULT_LRU_RESIDENT_FRACS, ExpertFreqProfile, LayerExpertFreq, LruBudgetSim,
-    profile_dsv41_expert_freq_gpu, simulate_lru_cache_hits, summarize_layer_expert_freq,
+    simulate_lru_cache_hits, summarize_layer_expert_freq,
 };
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub use gpu_eval::{eval_dsv41_streaming_gpu, eval_dsv41_streaming_weights_gpu};
 pub use quant_sim::{
-    quantize_linear_to_nvfp4, quantize_linear_to_nvfp4_with_gain, simulate_linear_int8_per_row,
-    simulate_linear_nvfp4, simulate_linear_rht_nvfp4, simulate_linear_t16k8,
-    simulate_linear_t16k8_with_gain,
+    quantize_linear_to_nvfp4, simulate_linear_int8_per_row, simulate_linear_nvfp4,
+    simulate_linear_t16k8,
 };
 pub use recipes::{DenseQuantMode, Dsv41EvalQuantOverride, Dsv41SizeEstimate, estimate_dsv41_size};
 pub use ref_logits::{

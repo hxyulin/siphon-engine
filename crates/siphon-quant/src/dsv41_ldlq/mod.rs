@@ -33,11 +33,11 @@ use half::f16;
 
 pub use crate::dsv41_ldlq_post::OutputGainMode;
 #[cfg(test)]
-use siphon_runtime::absvq::{MoeMatrixFormat, fwht_256_inplace};
+use siphon_runtime::absvq::fwht_256_inplace;
 use siphon_runtime::{
     absvq::{
-        ABSVQ_4D256_CB, ABSVQ_8D16_CB, ABSVQ_8D256_CB, ABSVQ_4096_CB, dequant_mxfp4_row,
-        dequant_nvfp4_row,
+        ABSVQ_4D256_CB, ABSVQ_8D16_CB, ABSVQ_8D256_CB, ABSVQ_4096_CB, MoeMatrixFormat,
+        dequant_mxfp4_row, dequant_nvfp4_row,
     },
     dsv41::{
         Dsv41Config, Dsv41ScoringFunc,
@@ -294,16 +294,6 @@ impl Dsv41LdlqConfig {
         self.joint_scale_refit = enabled;
         self
     }
-
-    /// Enables Cross-Layer & Intra-Layer Ridge Drift Compensation with the given blending strength
-    /// `comp_alpha` (`[0.0, 1.0]`) and relative ridge damping `comp_damp`.
-    #[must_use]
-    pub const fn with_compensated(mut self, comp_alpha: f32, comp_damp: f32) -> Self {
-        self.compensated = true;
-        self.comp_alpha = comp_alpha;
-        self.comp_damp = comp_damp;
-        self
-    }
 }
 
 /// Which expert projection is being quantized (selects Full-Dim shared `H_ffn` vs Block-256
@@ -324,11 +314,12 @@ mod hessian;
 mod tests;
 
 #[cfg(test)]
-use encode::{absvq_chunk_bytes, accum_cross_chunk_gemm, apply_cross_chunk_correction};
+use encode::{accum_cross_chunk_gemm, apply_cross_chunk_correction};
 pub use encode::{
     encode_expert_weight_hybrid_ldlq, quantize_f32_rows_block256_ldlq, quantize_f32_rows_full_ldlq,
     quantize_nvfp4_slab_block256_ldlq, quantize_nvfp4_slab_full_ldlq,
 };
+pub(crate) use encode::{quantize_rows_block256_ldlq_with, quantize_rows_full_ldlq_with};
 use hessian::compute_full_dim_comp_rot_from_hqq_f32;
 pub use hessian::{
     Block256LdlqFactors, FullDimLdlqFactors, LayerLdlqFactors, apply_comp_rot_cpu,
@@ -357,10 +348,6 @@ fn softplus_f32(x: f32) -> f32 {
 }
 
 /// Dequantizes row `(expert_idx, r)` of `w` into `out` (`out.len() == w.in_dim()`).
-#[expect(
-    clippy::too_many_lines,
-    reason = "dispatches BF16, NVFP4, MXFP4, and all 4 AbsVQ expert formats"
-)]
 pub(crate) fn dequant_expert_weight_row(
     w: &Dsv41ExpertWeight,
     expert_idx: usize,
@@ -370,242 +357,81 @@ pub(crate) fn dequant_expert_weight_row(
     let in_dim = w.in_dim();
     let out_dim = w.out_dim();
     let gr = expert_idx * out_dim + r;
-    match w {
-        Dsv41ExpertWeight::Bf16 { data, .. } => {
-            let src = &data[gr * in_dim..(gr + 1) * in_dim];
-            for (d, &b) in out.iter_mut().zip(src) {
-                *d = bf16_bits_to_f32(b);
+    macro_rules! rotated_row {
+        ($($var:ident),+ $(,)?) => {
+            match w {
+                Dsv41ExpertWeight::Bf16 { data, .. } => {
+                    for (d, &b) in out.iter_mut().zip(&data[gr * in_dim..(gr + 1) * in_dim]) {
+                        *d = bf16_bits_to_f32(b);
+                    }
+                    return;
+                }
+                Dsv41ExpertWeight::Nvfp4 { weight, weight_scale, weight_scale_2, .. } => {
+                    let (qs, ss) = (in_dim / 2, in_dim / 16);
+                    dequant_nvfp4_row(
+                        &weight[gr * qs..(gr + 1) * qs],
+                        &weight_scale[gr * ss..(gr + 1) * ss],
+                        weight_scale_2[expert_idx],
+                        out,
+                    );
+                    return;
+                }
+                Dsv41ExpertWeight::Mxfp4 { weight, scale, .. } => {
+                    let (qs, ss) = (in_dim / 2, in_dim / 32);
+                    dequant_mxfp4_row(&weight[gr * qs..(gr + 1) * qs], &scale[gr * ss..(gr + 1) * ss], out);
+                    return;
+                }
+                $(Dsv41ExpertWeight::$var { codes, scales, group_shift, .. } => {
+                    (MoeMatrixFormat::$var, codes.as_slice(), scales.as_slice(), *group_shift)
+                })+
             }
+        };
+    }
+    let (fmt, codes, scales, gs) = rotated_row!(
+        AbsVq4d256, AbsVq4096, AbsVq8d256, AbsVq8d16, QtipV2K3, QtipV2K4, QtipV2K5, QtipV2K6,
+        QtipV2K7, T16K2, T16K3, T16K4, T16K5, T16K6, T16K7, T16K8,
+    );
+    let q_stride = (in_dim / 256) * fmt.rotated_chunk_bytes().expect("rotated chunk bytes");
+    let s_stride = in_dim >> gs;
+    let c_row = &codes[gr * q_stride..(gr + 1) * q_stride];
+    let s_f16: Vec<f16> = scales[gr * s_stride..(gr + 1) * s_stride]
+        .iter()
+        .map(|&b| f16::from_bits(b))
+        .collect();
+    let deq = match fmt {
+        MoeMatrixFormat::AbsVq4d256 => {
+            siphon_runtime::absvq::dequant_row_absvq4d256(c_row, &s_f16, ABSVQ_4D256_CB, gs)
         }
-        Dsv41ExpertWeight::Nvfp4 {
-            weight,
-            weight_scale,
-            weight_scale_2,
-            ..
-        } => {
-            let q_stride = in_dim / 2;
-            let s_stride = in_dim / 16;
-            dequant_nvfp4_row(
-                &weight[gr * q_stride..(gr + 1) * q_stride],
-                &weight_scale[gr * s_stride..(gr + 1) * s_stride],
-                weight_scale_2[expert_idx],
-                out,
-            );
+        MoeMatrixFormat::AbsVq4096 => {
+            siphon_runtime::absvq::dequant_row_absvq4096(c_row, &s_f16, ABSVQ_4096_CB, gs)
         }
-        Dsv41ExpertWeight::Mxfp4 { weight, scale, .. } => {
-            let q_stride = in_dim / 2;
-            let s_stride = in_dim / 32;
-            dequant_mxfp4_row(
-                &weight[gr * q_stride..(gr + 1) * q_stride],
-                &scale[gr * s_stride..(gr + 1) * s_stride],
-                out,
-            );
-        }
-        Dsv41ExpertWeight::AbsVq4d256 {
-            codes,
-            scales,
-            group_shift,
-            ..
-        } => {
-            let q_stride = (in_dim / 256) * 96;
-            let s_stride = in_dim >> *group_shift;
-            let s_f16: Vec<f16> = scales[gr * s_stride..(gr + 1) * s_stride]
-                .iter()
-                .map(|&b| f16::from_bits(b))
-                .collect();
-            let deq = siphon_runtime::absvq::dequant_row_absvq4d256(
-                &codes[gr * q_stride..(gr + 1) * q_stride],
-                &s_f16,
-                ABSVQ_4D256_CB,
-                *group_shift,
-            );
-            out.copy_from_slice(&deq);
-        }
-        Dsv41ExpertWeight::AbsVq4096 {
-            codes,
-            scales,
-            group_shift,
-            ..
-        } => {
-            let q_stride = (in_dim / 256) * 80;
-            let s_stride = in_dim >> *group_shift;
-            let s_f16: Vec<f16> = scales[gr * s_stride..(gr + 1) * s_stride]
-                .iter()
-                .map(|&b| f16::from_bits(b))
-                .collect();
-            let deq = siphon_runtime::absvq::dequant_row_absvq4096(
-                &codes[gr * q_stride..(gr + 1) * q_stride],
-                &s_f16,
-                ABSVQ_4096_CB,
-                *group_shift,
-            );
-            out.copy_from_slice(&deq);
-        }
-        Dsv41ExpertWeight::AbsVq8d256 {
-            codes,
-            scales,
-            group_shift,
-            ..
-        } => {
-            let q_stride = (in_dim / 256) * 64;
-            let s_stride = in_dim >> *group_shift;
-            let s_f16: Vec<f16> = scales[gr * s_stride..(gr + 1) * s_stride]
-                .iter()
-                .map(|&b| f16::from_bits(b))
-                .collect();
-            let u16_codes: Vec<u16> = codes[gr * q_stride..(gr + 1) * q_stride]
+        MoeMatrixFormat::AbsVq8d256 => {
+            let u16_c: Vec<u16> = c_row
                 .as_chunks::<2>()
                 .0
                 .iter()
                 .map(|c| u16::from_le_bytes(*c))
                 .collect();
-            let deq = siphon_runtime::absvq::dequant_row_absvq256(
-                &u16_codes,
-                &s_f16,
-                ABSVQ_8D256_CB,
-                *group_shift,
-            );
-            out.copy_from_slice(&deq);
+            siphon_runtime::absvq::dequant_row_absvq256(&u16_c, &s_f16, ABSVQ_8D256_CB, gs)
         }
-        Dsv41ExpertWeight::AbsVq8d16 {
-            codes,
-            scales,
-            group_shift,
-            ..
-        } => {
-            let q_stride = (in_dim / 256) * 48;
-            let s_stride = in_dim >> *group_shift;
-            let s_f16: Vec<f16> = scales[gr * s_stride..(gr + 1) * s_stride]
-                .iter()
-                .map(|&b| f16::from_bits(b))
-                .collect();
-            let deq = siphon_runtime::absvq::dequant_row_absvq8d16(
-                &codes[gr * q_stride..(gr + 1) * q_stride],
-                &s_f16,
-                ABSVQ_8D16_CB,
-                *group_shift,
-            );
-            out.copy_from_slice(&deq);
+        MoeMatrixFormat::AbsVq8d16 => {
+            siphon_runtime::absvq::dequant_row_absvq8d16(c_row, &s_f16, ABSVQ_8D16_CB, gs)
         }
-        Dsv41ExpertWeight::QtipV2K3 {
-            codes,
-            scales,
-            group_shift,
-            ..
-        }
-        | Dsv41ExpertWeight::QtipV2K4 {
-            codes,
-            scales,
-            group_shift,
-            ..
-        }
-        | Dsv41ExpertWeight::QtipV2K5 {
-            codes,
-            scales,
-            group_shift,
-            ..
-        }
-        | Dsv41ExpertWeight::QtipV2K6 {
-            codes,
-            scales,
-            group_shift,
-            ..
-        }
-        | Dsv41ExpertWeight::QtipV2K7 {
-            codes,
-            scales,
-            group_shift,
-            ..
-        } => {
-            let k_bits = match w {
-                Dsv41ExpertWeight::QtipV2K3 { .. } => 3u32,
-                Dsv41ExpertWeight::QtipV2K4 { .. } => 4u32,
-                Dsv41ExpertWeight::QtipV2K5 { .. } => 5u32,
-                Dsv41ExpertWeight::QtipV2K6 { .. } => 6u32,
-                Dsv41ExpertWeight::QtipV2K7 { .. } => 7u32,
-                _ => unreachable!(),
-            };
-            let q_stride = (in_dim / 256) * siphon_runtime::qtip::qtip_v2_chunk_bytes(k_bits);
-            let s_stride = in_dim >> *group_shift;
-            let s_f16: Vec<f16> = scales[gr * s_stride..(gr + 1) * s_stride]
-                .iter()
-                .map(|&b| f16::from_bits(b))
-                .collect();
-            let deq = siphon_runtime::qtip::dequant_qtip_v2_row(
-                &codes[gr * q_stride..(gr + 1) * q_stride],
-                &s_f16,
-                k_bits,
-                *group_shift,
-            );
-            out.copy_from_slice(&deq);
-        }
-        Dsv41ExpertWeight::T16K2 {
-            codes,
-            scales,
-            group_shift,
-            ..
-        }
-        | Dsv41ExpertWeight::T16K3 {
-            codes,
-            scales,
-            group_shift,
-            ..
-        }
-        | Dsv41ExpertWeight::T16K4 {
-            codes,
-            scales,
-            group_shift,
-            ..
-        }
-        | Dsv41ExpertWeight::T16K5 {
-            codes,
-            scales,
-            group_shift,
-            ..
-        }
-        | Dsv41ExpertWeight::T16K6 {
-            codes,
-            scales,
-            group_shift,
-            ..
-        }
-        | Dsv41ExpertWeight::T16K7 {
-            codes,
-            scales,
-            group_shift,
-            ..
-        }
-        | Dsv41ExpertWeight::T16K8 {
-            codes,
-            scales,
-            group_shift,
-            ..
-        } => {
-            let k_bits = match w {
-                Dsv41ExpertWeight::T16K2 { .. } => 2u32,
-                Dsv41ExpertWeight::T16K3 { .. } => 3u32,
-                Dsv41ExpertWeight::T16K4 { .. } => 4u32,
-                Dsv41ExpertWeight::T16K5 { .. } => 5u32,
-                Dsv41ExpertWeight::T16K6 { .. } => 6u32,
-                Dsv41ExpertWeight::T16K7 { .. } => 7u32,
-                Dsv41ExpertWeight::T16K8 { .. } => 8u32,
-                _ => unreachable!(),
-            };
-            let q_stride = (in_dim / 256) * siphon_runtime::t16::t16_chunk_bytes(k_bits);
-            let s_stride = in_dim >> *group_shift;
-            let s_f16: Vec<f16> = scales[gr * s_stride..(gr + 1) * s_stride]
-                .iter()
-                .map(|&b| f16::from_bits(b))
-                .collect();
-            let deq = siphon_runtime::t16::dequant_t16_row(
-                &codes[gr * q_stride..(gr + 1) * q_stride],
-                &s_f16,
-                k_bits,
-                *group_shift,
-            );
-            out.copy_from_slice(&deq);
-        }
-    }
+        f if f.is_qtip_v2() => siphon_runtime::qtip::dequant_qtip_v2_row(
+            c_row,
+            &s_f16,
+            f.qtip_v2_k_bits().expect("qtip k_bits"),
+            gs,
+        ),
+        f if f.is_t16() => siphon_runtime::t16::dequant_t16_row(
+            c_row,
+            &s_f16,
+            f.t16_k_bits().expect("t16 k_bits"),
+            gs,
+        ),
+        _ => unreachable!(),
+    };
+    out.copy_from_slice(&deq);
 }
 
 type ExpertHSumBatch = Vec<(usize, usize, Vec<Vec<f64>>)>;
@@ -654,85 +480,77 @@ fn finalize_w2_factors_from_expert_sums(
         let inv_tot = 1.0 / (total_routed_pairs as f64);
         pooled_sum
             .into_iter()
-            .map(|mut blk| {
-                for v in &mut blk {
+            .map(|mut b| {
+                for v in &mut b {
                     *v *= inv_tot;
                 }
-                blk
+                b
             })
             .collect()
     } else {
         let mut id = vec![0.0f64; 256 * 256];
-        for i in 0..256 {
-            id[i * 256 + i] = 1.0;
-        }
+        (0..256).for_each(|i| id[i * 256 + i] = 1.0);
         vec![id; n_w2_chunks]
     };
 
     let w2_pooled = Block256LdlqFactors::from_blocks_f64(&h_shared, w2_damp);
-
-    // Select active experts that get dedicated (shrunk or empirical) Block-256 factors.
     let use_eb = hw2_shrinkage > 0.0;
     let mut targets: Vec<(usize, Vec<Vec<f64>>)> = Vec::new();
     for (e, opt) in per_exp_sums.into_iter().enumerate() {
         if active_experts.is_some_and(|m| !m.get(e).copied().unwrap_or(false)) {
             continue;
         }
-        let Some((nt, h_sum)) = opt else {
-            continue;
-        };
-        if use_eb {
-            if nt == 0 {
-                continue;
-            }
+        let Some((nt, h_sum)) = opt else { continue };
+        if use_eb && nt > 0 {
             #[expect(clippy::cast_precision_loss, reason = "nt fits f64")]
-            let denom = (nt as f64) + hw2_shrinkage;
-            let inv_denom = 1.0 / denom;
-            let h_eff: Vec<Vec<f64>> = h_sum
-                .into_iter()
-                .zip(&h_shared)
-                .map(|(mut blk, sh)| {
-                    for (v, &s) in blk.iter_mut().zip(sh) {
-                        *v = (*v + hw2_shrinkage * s) * inv_denom;
-                    }
-                    blk
-                })
-                .collect();
-            targets.push((e, h_eff));
-        } else if nt >= min_expert_tokens {
+            let inv_denom = 1.0 / ((nt as f64) + hw2_shrinkage);
+            targets.push((
+                e,
+                h_sum
+                    .into_iter()
+                    .zip(&h_shared)
+                    .map(|(mut blk, sh)| {
+                        for (v, &s) in blk.iter_mut().zip(sh) {
+                            *v = (*v + hw2_shrinkage * s) * inv_denom;
+                        }
+                        blk
+                    })
+                    .collect(),
+            ));
+        } else if !use_eb && nt >= min_expert_tokens {
             #[expect(clippy::cast_precision_loss, reason = "nt fits f64")]
             let inv_nt = 1.0 / (nt as f64);
-            let h_mean: Vec<Vec<f64>> = h_sum
-                .into_iter()
-                .map(|mut blk| {
-                    for v in &mut blk {
-                        *v *= inv_nt;
-                    }
-                    blk
-                })
-                .collect();
-            targets.push((e, h_mean));
+            targets.push((
+                e,
+                h_sum
+                    .into_iter()
+                    .map(|mut blk| {
+                        for v in &mut blk {
+                            *v *= inv_nt;
+                        }
+                        blk
+                    })
+                    .collect(),
+            ));
         }
     }
 
     let mut w2_experts: Vec<Option<Block256LdlqFactors>> = vec![None; n_exp];
     if !targets.is_empty() {
         let total_blocks = targets.len() * n_w2_chunks;
-        // Batched GPU 2D FWHT for all active experts' blocks in ONE cuBLAS pass when available!
         let gpu_rotated: Option<(Vec<Vec<f64>>, Vec<f64>)> =
             if total_blocks >= 32 && crate::dsv41_ldlq_linalg::cublas_linalg_available() {
-                let mut all_blks = Vec::with_capacity(total_blocks);
-                let mut all_diags = Vec::with_capacity(total_blocks);
-                for (_, h_eff) in &targets {
-                    for blk in h_eff {
-                        let mut tr = 0.0f64;
-                        for r in 0..256 {
-                            tr += blk[r * 256 + r];
-                        }
-                        all_diags.push(f64::from(w2_damp.max(1e-6)) * (tr / 256.0).max(1e-8));
-                        all_blks.push(blk.clone());
-                    }
-                }
+                let all_blks: Vec<Vec<f64>> = targets
+                    .iter()
+                    .flat_map(|(_, h_eff)| h_eff.iter().cloned())
+                    .collect();
+                let all_diags: Vec<f64> = all_blks
+                    .iter()
+                    .map(|blk| {
+                        let tr: f64 = (0..256).map(|r| blk[r * 256 + r]).sum();
+                        f64::from(w2_damp.max(1e-6)) * (tr / 256.0).max(1e-8)
+                    })
+                    .collect();
                 crate::dsv41_ldlq_linalg::gpu_fwht_2d_blocks_256_f64(&all_blks)
                     .ok()
                     .map(|rot| (rot, all_diags))
@@ -740,31 +558,44 @@ fn finalize_w2_factors_from_expert_sums(
                 None
             };
 
-        let n_threads = std::thread::available_parallelism()
-            .map_or(1, std::num::NonZeroUsize::get)
-            .min(targets.len());
-        let per_t = targets.len().div_ceil(n_threads);
-        let mut results: Vec<Vec<(usize, Block256LdlqFactors)>> = vec![Vec::new(); n_threads];
+        let par_build = |build_one: &(dyn Fn(usize) -> Block256LdlqFactors + Sync)| {
+            let n_threads = std::thread::available_parallelism()
+                .map_or(1, std::num::NonZeroUsize::get)
+                .min(targets.len());
+            let per_t = targets.len().div_ceil(n_threads);
+            let mut results: Vec<Vec<(usize, Block256LdlqFactors)>> = vec![Vec::new(); n_threads];
+            std::thread::scope(|scope| {
+                for (ti, out_vec) in results.iter_mut().enumerate() {
+                    let start = ti * per_t;
+                    if start >= targets.len() {
+                        break;
+                    }
+                    let end = (start + per_t).min(targets.len());
+                    let tgt_ref = &targets;
+                    scope.spawn(move || {
+                        out_vec.extend((start..end).map(|i| (tgt_ref[i].0, build_one(i))));
+                    });
+                }
+            });
+            results
+        };
 
-        if let Some((rot_all, diag_all)) = gpu_rotated {
+        let results = if let Some((rot_all, diag_all)) = gpu_rotated {
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             let gpu_chol_l: Option<Vec<f32>> = {
                 let mut chol_buf = vec![0.0_f32; total_blocks * 256 * 256];
                 for (b, (h_rot, &diag_add)) in rot_all.iter().zip(&diag_all).enumerate() {
                     let dst = &mut chol_buf[b * 256 * 256..(b + 1) * 256 * 256];
                     for i in 0..256 {
-                        let row_i = i * 256;
                         for j in 0..256 {
-                            let mut v = f64::midpoint(h_rot[row_i + j], h_rot[j * 256 + i]);
-                            if i == j {
-                                v += diag_add;
-                            }
+                            let v = f64::midpoint(h_rot[i * 256 + j], h_rot[j * 256 + i])
+                                + if i == j { diag_add } else { 0.0 };
                             #[expect(
                                 clippy::cast_possible_truncation,
                                 reason = "damped symmetric Hessian block fits f32 for batched GPU Cholesky"
                             )]
                             {
-                                dst[row_i + j] = v as f32;
+                                dst[i * 256 + j] = v as f32;
                             }
                         }
                     }
@@ -777,98 +608,34 @@ fn finalize_w2_factors_from_expert_sums(
             let gpu_chol_l: Option<Vec<f32>> = None;
 
             if let Some(chol_all) = gpu_chol_l {
-                std::thread::scope(|scope| {
-                    let mut off = 0usize;
-                    for out_vec in &mut results {
-                        if off >= targets.len() {
-                            break;
-                        }
-                        let take = per_t.min(targets.len() - off);
-                        let start = off;
-                        off += take;
-                        let tgt_ref = &targets;
-                        let chol_ref = &chol_all;
-                        scope.spawn(move || {
-                            for (idx, &(e, _)) in tgt_ref.iter().enumerate().skip(start).take(take)
-                            {
-                                let b0 = idx * n_w2_chunks;
-                                let l_blocks: Vec<Vec<f32>> = (0..n_w2_chunks)
-                                    .map(|ch| {
-                                        let blk_off = (b0 + ch) * 256 * 256;
-                                        chol_ref[blk_off..blk_off + 256 * 256].to_vec()
-                                    })
-                                    .collect();
-                                let f = Block256LdlqFactors::from_lower_l_blocks_f32(
-                                    &l_blocks, w2_damp,
-                                );
-                                out_vec.push((e, f));
-                            }
-                        });
-                    }
-                });
+                par_build(&|idx| {
+                    let b0 = idx * n_w2_chunks;
+                    let l_blocks: Vec<Vec<f32>> = (0..n_w2_chunks)
+                        .map(|ch| chol_all[(b0 + ch) * 65536..(b0 + ch + 1) * 65536].to_vec())
+                        .collect();
+                    Block256LdlqFactors::from_lower_l_blocks_f32(&l_blocks, w2_damp)
+                })
             } else {
-                std::thread::scope(|scope| {
-                    let mut off = 0usize;
-                    for out_vec in &mut results {
-                        if off >= targets.len() {
-                            break;
-                        }
-                        let take = per_t.min(targets.len() - off);
-                        let start = off;
-                        off += take;
-                        let tgt_ref = &targets;
-                        let rot_ref = &rot_all;
-                        let diag_ref = &diag_all;
-                        scope.spawn(move || {
-                            for (idx, &(e, _)) in tgt_ref.iter().enumerate().skip(start).take(take)
-                            {
-                                let b0 = idx * n_w2_chunks;
-                                let f = Block256LdlqFactors::from_rotated_blocks_f64(
-                                    &rot_ref[b0..b0 + n_w2_chunks],
-                                    &diag_ref[b0..b0 + n_w2_chunks],
-                                    w2_damp,
-                                );
-                                out_vec.push((e, f));
-                            }
-                        });
-                    }
-                });
+                par_build(&|idx| {
+                    let b0 = idx * n_w2_chunks;
+                    Block256LdlqFactors::from_rotated_blocks_f64(
+                        &rot_all[b0..b0 + n_w2_chunks],
+                        &diag_all[b0..b0 + n_w2_chunks],
+                        w2_damp,
+                    )
+                })
             }
         } else {
-            std::thread::scope(|scope| {
-                let mut off = 0usize;
-                for out_vec in &mut results {
-                    if off >= targets.len() {
-                        break;
-                    }
-                    let take = per_t.min(targets.len() - off);
-                    let slice = &targets[off..off + take];
-                    off += take;
-                    scope.spawn(move || {
-                        for (e, h_eff) in slice {
-                            let f = Block256LdlqFactors::from_blocks_f64(h_eff, w2_damp);
-                            out_vec.push((*e, f));
-                        }
-                    });
-                }
-            });
-        }
+            par_build(&|idx| Block256LdlqFactors::from_blocks_f64(&targets[idx].1, w2_damp))
+        };
 
-        for batch in results {
-            for (e, f) in batch {
-                w2_experts[e] = Some(f);
-            }
+        for (e, f) in results.into_iter().flatten() {
+            w2_experts[e] = Some(f);
         }
     }
 
-    let num_dedicated_w2_experts = w2_experts.iter().filter(|x| x.is_some()).count();
-    let num_pooled_w2_experts = n_exp - num_dedicated_w2_experts;
-    (
-        w2_pooled,
-        w2_experts,
-        num_dedicated_w2_experts,
-        num_pooled_w2_experts,
-    )
+    let num_dedicated = w2_experts.iter().filter(|x| x.is_some()).count();
+    (w2_pooled, w2_experts, num_dedicated, n_exp - num_dedicated)
 }
 
 /// Collects `H_ffn` (`[hidden, hidden]`) + per-expert block-256 `H_w2` using legacy hard
@@ -991,37 +758,31 @@ pub fn collect_layer_ldlq_factors_with_config(
     let mut thread_outputs: Vec<ExpertHSumBatch> = vec![Vec::new(); n_threads];
 
     std::thread::scope(|scope| {
-        let mut off = 0usize;
-        for out_vec in &mut thread_outputs {
-            if off >= non_empty_experts.len() {
-                break;
-            }
-            let take = chunk_e.min(non_empty_experts.len() - off);
-            let exp_slice = &non_empty_experts[off..off + take];
-            off += take;
-            let routed_ref = &routed_by_exp;
-            let w1_ref = &lw.ffn.experts_w1;
-            let w3_ref = &lw.ffn.experts_w3;
-            let swiglu_limit = cfg.swiglu_limit;
+        for (out_vec, exp_slice) in thread_outputs
+            .iter_mut()
+            .zip(non_empty_experts.chunks(chunk_e))
+        {
+            let (routed_ref, w1_ref, w3_ref, swiglu_limit) = (
+                &routed_by_exp,
+                &lw.ffn.experts_w1,
+                &lw.ffn.experts_w3,
+                cfg.swiglu_limit,
+            );
             scope.spawn(move || {
-                let mut row_w1 = vec![0.0f32; d];
-                let mut row_w3 = vec![0.0f32; d];
+                let (mut row_w1, mut row_w3) = (vec![0.0f32; d], vec![0.0f32; d]);
                 for &e in exp_slice {
                     let toks = &routed_ref[e];
                     let nt = toks.len();
                     let mut acts = vec![0.0f32; nt * inter];
-
                     for r in 0..inter {
                         dequant_expert_weight_row(w1_ref, e, r, &mut row_w1);
                         dequant_expert_weight_row(w3_ref, e, r, &mut row_w3);
                         for (lt, &(tok_idx, route_w)) in toks.iter().enumerate() {
                             let xt = &x_ffn[tok_idx * d..(tok_idx + 1) * d];
-                            let mut g = 0.0f32;
-                            let mut u = 0.0f32;
+                            let (mut g, mut u) = (0.0f32, 0.0f32);
                             for j in 0..d {
-                                let xj = xt[j];
-                                g = row_w1[j].mul_add(xj, g);
-                                u = row_w3[j].mul_add(xj, u);
+                                g = row_w1[j].mul_add(xt[j], g);
+                                u = row_w3[j].mul_add(xt[j], u);
                             }
                             let gv = if swiglu_limit > 0.0 {
                                 g.min(swiglu_limit)
@@ -1039,16 +800,12 @@ pub fn collect_layer_ldlq_factors_with_config(
 
                     let mut h_sum: Vec<Vec<f64>> =
                         (0..n_w2_chunks).map(|_| vec![0.0f64; 256 * 256]).collect();
-                    for lt in 0..nt {
-                        let a_row = &acts[lt * inter..(lt + 1) * inter];
-                        for ch in 0..n_w2_chunks {
-                            let ac = &a_row[ch * 256..(ch + 1) * 256];
-                            let hb = &mut h_sum[ch];
+                    for a_row in acts.chunks_exact(inter) {
+                        for (hb, ac) in h_sum.iter_mut().zip(a_row.as_chunks::<256>().0) {
                             for i in 0..256 {
                                 let ai = f64::from(ac[i]);
-                                let row_h = &mut hb[i * 256..(i + 1) * 256];
-                                for j in 0..=i {
-                                    row_h[j] += ai * f64::from(ac[j]);
+                                for (dst, &aj) in hb[i * 256..=i * 256 + i].iter_mut().zip(ac) {
+                                    *dst += ai * f64::from(aj);
                                 }
                             }
                         }
@@ -1117,32 +874,6 @@ pub fn collect_w13_ldlq_factors_compensated(
     FullDimLdlqFactors::from_hessian_f64(&h_qq, dim, damp).with_comp_rot(comp_rot)
 }
 
-/// Collects per-expert Block-256 `W2` LDLQ factors using legacy hard `min_expert_tokens` fallback
-/// (`hw2_shrinkage = 0.0`). Prefer [`collect_w2_ldlq_factors_from_gpu_swiglu_with_config`] for
-/// Smooth Empirical-Bayes shrinkage and configurable `w2_damp`.
-#[must_use]
-pub fn collect_w2_ldlq_factors_from_gpu_swiglu(
-    cfg: &Dsv41Config,
-    capture: &GpuMoeSwigluCapture,
-    damp: f32,
-    min_expert_tokens: usize,
-    active_experts: Option<&[bool]>,
-) -> (
-    Block256LdlqFactors,
-    Vec<Option<Block256LdlqFactors>>,
-    usize,
-    usize,
-) {
-    let ldlq_cfg = Dsv41LdlqConfig {
-        enabled: true,
-        damp,
-        min_expert_tokens,
-        hw2_shrinkage: 0.0,
-        ..Dsv41LdlqConfig::default()
-    };
-    collect_w2_ldlq_factors_from_gpu_swiglu_with_config(cfg, capture, &ldlq_cfg, active_experts)
-}
-
 /// Collects per-expert Block-256 `W2` LDLQ factors (plus pooled fallback) directly from a
 /// GPU-captured routed SwiGLU activation buffer (`GpuMoeSwigluCapture`), honoring Smooth
 /// Empirical-Bayes `hw2_shrinkage` and `w2_damp` from `ldlq_cfg`.
@@ -1208,27 +939,6 @@ pub fn collect_w2_ldlq_factors_from_gpu_swiglu_with_config(
 }
 
 /// Collects `H_ffn` + per-expert block-256 `H_w2` Cholesky factors directly from GPU-captured
-/// routed SwiGLU activations (`GpuMoeSwigluCapture`) using legacy hard `min_expert_tokens`
-/// fallback (`hw2_shrinkage = 0.0`).
-#[must_use]
-pub fn collect_layer_ldlq_factors_from_gpu_swiglu(
-    cfg: &Dsv41Config,
-    capture: &GpuMoeSwigluCapture,
-    damp: f32,
-    min_expert_tokens: usize,
-    active_experts: Option<&[bool]>,
-) -> LayerLdlqFactors {
-    let ldlq_cfg = Dsv41LdlqConfig {
-        enabled: true,
-        damp,
-        min_expert_tokens,
-        hw2_shrinkage: 0.0,
-        ..Dsv41LdlqConfig::default()
-    };
-    collect_layer_ldlq_factors_from_gpu_swiglu_with_config(cfg, capture, &ldlq_cfg, active_experts)
-}
-
-/// Collects `H_ffn` + per-expert block-256 `H_w2` Cholesky factors directly from GPU-captured
 /// routed SwiGLU activations (`GpuMoeSwigluCapture`), honoring all [`Dsv41LdlqConfig`]
 /// hyperparameters (`damp`, `w2_damp`, `hw2_shrinkage`, `min_expert_tokens`).
 #[must_use]
@@ -1246,85 +956,6 @@ pub fn collect_layer_ldlq_factors_from_gpu_swiglu_with_config(
         FullDimLdlqFactors::from_activations_f32(&capture.x_ffn, capture.seq_len, d, ldlq_cfg.damp);
     let (w2_pooled, w2_experts, num_dedicated_w2_experts, num_pooled_w2_experts) =
         collect_w2_ldlq_factors_from_gpu_swiglu_with_config(cfg, capture, ldlq_cfg, active_experts);
-
-    LayerLdlqFactors {
-        w13,
-        w2_pooled,
-        w2_experts,
-        num_dedicated_w2_experts,
-        num_pooled_w2_experts,
-    }
-}
-
-/// Collects Cross-Layer & Intra-Layer Ridge Drift Compensated Hybrid LDLQ factors directly from
-/// GPU-captured drifted routed SwiGLU activations (`capture_q`, evaluated on `X_q`) and reference
-/// (unquantized) layer FFN inputs `x_ref`.
-#[must_use]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "accepts drifted GPU capture, reference inputs, and LDLQ + ridge compensation hyperparameters"
-)]
-pub fn collect_layer_ldlq_factors_compensated_from_gpu_swiglu(
-    cfg: &Dsv41Config,
-    capture_q: &GpuMoeSwigluCapture,
-    x_ref: &[f32],
-    damp: f32,
-    min_expert_tokens: usize,
-    comp_alpha: f32,
-    comp_damp: f32,
-    active_experts: Option<&[bool]>,
-) -> LayerLdlqFactors {
-    let ldlq_cfg = Dsv41LdlqConfig {
-        enabled: true,
-        damp,
-        min_expert_tokens,
-        hw2_shrinkage: 0.0,
-        compensated: true,
-        comp_alpha,
-        comp_damp,
-        ..Dsv41LdlqConfig::default()
-    };
-    collect_layer_ldlq_factors_compensated_from_gpu_swiglu_with_config(
-        cfg,
-        capture_q,
-        x_ref,
-        &ldlq_cfg,
-        active_experts,
-    )
-}
-
-/// Collects Cross-Layer & Intra-Layer Ridge Drift Compensated Hybrid LDLQ factors directly from
-/// GPU-captured drifted routed SwiGLU activations (`capture_q`) and reference inputs `x_ref`,
-/// honoring all [`Dsv41LdlqConfig`] hyperparameters (`damp`, `w2_damp`, `hw2_shrinkage`, etc.).
-#[must_use]
-pub fn collect_layer_ldlq_factors_compensated_from_gpu_swiglu_with_config(
-    cfg: &Dsv41Config,
-    capture_q: &GpuMoeSwigluCapture,
-    x_ref: &[f32],
-    ldlq_cfg: &Dsv41LdlqConfig,
-    active_experts: Option<&[bool]>,
-) -> LayerLdlqFactors {
-    let d = cfg.hidden_size;
-    let seq_len = capture_q.seq_len;
-    assert_eq!(capture_q.x_ffn.len(), seq_len * d);
-    assert_eq!(x_ref.len(), seq_len * d);
-
-    let w13 = collect_w13_ldlq_factors_compensated(
-        &capture_q.x_ffn,
-        x_ref,
-        seq_len,
-        d,
-        ldlq_cfg.damp,
-        ldlq_cfg.comp_alpha,
-        ldlq_cfg.comp_damp,
-    );
-    let (w2_pooled, w2_experts, num_dedicated_w2_experts, num_pooled_w2_experts) =
-        collect_w2_ldlq_factors_from_gpu_swiglu_with_config(
-            cfg,
-            capture_q,
-            ldlq_cfg,
-            active_experts,
-        );
 
     LayerLdlqFactors {
         w13,

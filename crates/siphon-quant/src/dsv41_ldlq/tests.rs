@@ -1,7 +1,6 @@
 use super::*;
 use siphon_runtime::absvq::{
     ABSVQ_4D256_CB, ABSVQ_8D16_CB, ABSVQ_8D256_CB, ABSVQ_4096_CB, AbsVq4dCodebook, AbsVqCodebook,
-    dequant_row_absvq4d256, dequant_row_absvq8d16, dequant_row_absvq256, dequant_row_absvq4096,
     encode_row_absvq4d256, encode_row_absvq8d16, encode_row_absvq256,
     encode_row_absvq4096_grid9_cd2,
 };
@@ -27,57 +26,24 @@ fn dequant_absvq_slab_f32(
     n_rows: usize,
     in_dim: usize,
 ) -> Vec<f32> {
-    let n_chunks = in_dim / 256;
-    let chunk_b = absvq_chunk_bytes(fmt).expect("absvq fmt");
-    let row_b = n_chunks * chunk_b;
-    let scales_f16: Vec<f16> = scales_bytes
+    let scales_u16: Vec<u16> = scales_bytes
         .as_chunks::<2>()
         .0
         .iter()
-        .map(|c| f16::from_le_bytes(*c))
+        .map(|c| u16::from_le_bytes(*c))
         .collect();
+    let ew = crate::dsv41_pack::build_quant_expert_weight(
+        fmt,
+        codes.to_vec(),
+        scales_u16,
+        1,
+        n_rows,
+        in_dim,
+        8,
+    );
     let mut out = vec![0.0f32; n_rows * in_dim];
     for r in 0..n_rows {
-        let c_row = &codes[r * row_b..(r + 1) * row_b];
-        let s_row = &scales_f16[r * n_chunks..(r + 1) * n_chunks];
-        let deq = match fmt {
-            MoeMatrixFormat::AbsVq4d256 => dequant_row_absvq4d256(c_row, s_row, ABSVQ_4D256_CB, 8),
-            MoeMatrixFormat::AbsVq4096 => dequant_row_absvq4096(c_row, s_row, ABSVQ_4096_CB, 8),
-            MoeMatrixFormat::AbsVq8d256 => {
-                let u16_codes: Vec<u16> = c_row
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|c| u16::from_le_bytes(*c))
-                    .collect();
-                dequant_row_absvq256(&u16_codes, s_row, ABSVQ_8D256_CB, 8)
-            }
-            MoeMatrixFormat::AbsVq8d16 => dequant_row_absvq8d16(c_row, s_row, ABSVQ_8D16_CB, 8),
-            MoeMatrixFormat::QtipV2K3 => {
-                siphon_runtime::qtip::dequant_qtip_v2_row(c_row, s_row, 3, 8)
-            }
-            MoeMatrixFormat::QtipV2K4 => {
-                siphon_runtime::qtip::dequant_qtip_v2_row(c_row, s_row, 4, 8)
-            }
-            MoeMatrixFormat::QtipV2K5 => {
-                siphon_runtime::qtip::dequant_qtip_v2_row(c_row, s_row, 5, 8)
-            }
-            MoeMatrixFormat::QtipV2K6 => {
-                siphon_runtime::qtip::dequant_qtip_v2_row(c_row, s_row, 6, 8)
-            }
-            MoeMatrixFormat::QtipV2K7 => {
-                siphon_runtime::qtip::dequant_qtip_v2_row(c_row, s_row, 7, 8)
-            }
-            MoeMatrixFormat::T16K2 => siphon_runtime::t16::dequant_t16_row(c_row, s_row, 2, 8),
-            MoeMatrixFormat::T16K3 => siphon_runtime::t16::dequant_t16_row(c_row, s_row, 3, 8),
-            MoeMatrixFormat::T16K4 => siphon_runtime::t16::dequant_t16_row(c_row, s_row, 4, 8),
-            MoeMatrixFormat::T16K5 => siphon_runtime::t16::dequant_t16_row(c_row, s_row, 5, 8),
-            MoeMatrixFormat::T16K6 => siphon_runtime::t16::dequant_t16_row(c_row, s_row, 6, 8),
-            MoeMatrixFormat::T16K7 => siphon_runtime::t16::dequant_t16_row(c_row, s_row, 7, 8),
-            MoeMatrixFormat::T16K8 => siphon_runtime::t16::dequant_t16_row(c_row, s_row, 8, 8),
-            _ => unreachable!(),
-        };
-        out[r * in_dim..(r + 1) * in_dim].copy_from_slice(&deq);
+        dequant_expert_weight_row(&ew, 0, r, &mut out[r * in_dim..(r + 1) * in_dim]);
     }
     out
 }
@@ -88,114 +54,80 @@ fn encode_unweighted_slab(
     n_rows: usize,
     in_dim: usize,
 ) -> (Vec<u8>, Vec<u8>) {
+    type RowEncoder<'a> = &'a dyn Fn(&[f32], &mut [u8], &mut [f16]);
     let n_chunks = in_dim / 256;
-    let chunk_b = absvq_chunk_bytes(fmt).expect("absvq fmt");
-    let row_b = n_chunks * chunk_b;
+    let row_b = n_chunks * fmt.rotated_chunk_bytes().expect("absvq fmt");
     let mut codes = vec![0u8; n_rows * row_b];
     let mut scales = vec![f16::ZERO; n_rows * n_chunks];
+    let mut encode_rows = |f: RowEncoder<'_>| {
+        for r in 0..n_rows {
+            f(
+                &weights[r * in_dim..(r + 1) * in_dim],
+                &mut codes[r * row_b..(r + 1) * row_b],
+                &mut scales[r * n_chunks..(r + 1) * n_chunks],
+            );
+        }
+    };
     match fmt {
         MoeMatrixFormat::AbsVq4d256 => {
             let cb = AbsVq4dCodebook::from_u8_bytes(ABSVQ_4D256_CB);
-            for r in 0..n_rows {
-                encode_row_absvq4d256(
-                    &weights[r * in_dim..(r + 1) * in_dim],
-                    &cb,
-                    8,
-                    &mut codes[r * row_b..(r + 1) * row_b],
-                    &mut scales[r * n_chunks..(r + 1) * n_chunks],
-                );
-            }
+            encode_rows(&|w, c, s| encode_row_absvq4d256(w, &cb, 8, c, s));
         }
         MoeMatrixFormat::AbsVq4096 => {
             let cb = AbsVqCodebook::from_u8_bytes(ABSVQ_4096_CB);
-            for r in 0..n_rows {
-                encode_row_absvq4096_grid9_cd2(
-                    &weights[r * in_dim..(r + 1) * in_dim],
-                    &cb,
-                    8,
-                    &mut codes[r * row_b..(r + 1) * row_b],
-                    &mut scales[r * n_chunks..(r + 1) * n_chunks],
-                );
-            }
+            encode_rows(&|w, c, s| encode_row_absvq4096_grid9_cd2(w, &cb, 8, c, s));
         }
         MoeMatrixFormat::AbsVq8d256 => {
             let cb = AbsVqCodebook::from_u8_bytes(ABSVQ_8D256_CB);
-            let mut u16_row = vec![0u16; in_dim / 8];
-            for r in 0..n_rows {
-                encode_row_absvq256(
-                    &weights[r * in_dim..(r + 1) * in_dim],
-                    &cb,
-                    8,
-                    &mut u16_row,
-                    &mut scales[r * n_chunks..(r + 1) * n_chunks],
-                );
-                let dst = &mut codes[r * row_b..(r + 1) * row_b];
-                for (j, &w) in u16_row.iter().enumerate() {
-                    dst[2 * j..2 * j + 2].copy_from_slice(&w.to_le_bytes());
+            encode_rows(&|w, c, s| {
+                let mut u16_row = vec![0u16; in_dim / 8];
+                encode_row_absvq256(w, &cb, 8, &mut u16_row, s);
+                for (j, &v) in u16_row.iter().enumerate() {
+                    c[2 * j..2 * j + 2].copy_from_slice(&v.to_le_bytes());
                 }
-            }
+            });
         }
         MoeMatrixFormat::AbsVq8d16 => {
             let cb = AbsVqCodebook::from_u8_bytes(ABSVQ_8D16_CB);
-            for r in 0..n_rows {
-                encode_row_absvq8d16(
-                    &weights[r * in_dim..(r + 1) * in_dim],
-                    &cb,
-                    8,
-                    &mut codes[r * row_b..(r + 1) * row_b],
-                    &mut scales[r * n_chunks..(r + 1) * n_chunks],
-                );
-            }
+            encode_rows(&|w, c, s| encode_row_absvq8d16(w, &cb, 8, c, s));
         }
-        MoeMatrixFormat::QtipV2K3
-        | MoeMatrixFormat::QtipV2K4
-        | MoeMatrixFormat::QtipV2K5
-        | MoeMatrixFormat::QtipV2K6
-        | MoeMatrixFormat::QtipV2K7 => {
-            let k_bits = fmt.qtip_v2_k_bits().expect("qtip k_bits");
-            for r in 0..n_rows {
-                siphon_runtime::qtip::encode_row_qtip_v2(
-                    k_bits,
-                    &weights[r * in_dim..(r + 1) * in_dim],
-                    8,
-                    &mut codes[r * row_b..(r + 1) * row_b],
-                    &mut scales[r * n_chunks..(r + 1) * n_chunks],
-                );
-            }
+        f if f.is_qtip_v2() => {
+            let k = f.qtip_v2_k_bits().expect("qtip k_bits");
+            encode_rows(&|w, c, s| siphon_runtime::qtip::encode_row_qtip_v2(k, w, 8, c, s));
         }
-        MoeMatrixFormat::T16K2
-        | MoeMatrixFormat::T16K3
-        | MoeMatrixFormat::T16K4
-        | MoeMatrixFormat::T16K5
-        | MoeMatrixFormat::T16K6
-        | MoeMatrixFormat::T16K7
-        | MoeMatrixFormat::T16K8 => {
-            let k_bits = fmt.t16_k_bits().expect("t16 k_bits");
-            for r in 0..n_rows {
-                siphon_runtime::t16::encode_row_t16(
-                    k_bits,
-                    &weights[r * in_dim..(r + 1) * in_dim],
-                    8,
-                    &mut codes[r * row_b..(r + 1) * row_b],
-                    &mut scales[r * n_chunks..(r + 1) * n_chunks],
-                );
-            }
+        f if f.is_t16() => {
+            let k = f.t16_k_bits().expect("t16 k_bits");
+            encode_rows(&|w, c, s| siphon_runtime::t16::encode_row_t16(k, w, 8, c, s));
         }
         _ => unreachable!(),
     }
-    let s_bytes: Vec<u8> = scales.iter().flat_map(|v| v.to_le_bytes()).collect();
-    (codes, s_bytes)
+    (codes, scales.iter().flat_map(|v| v.to_le_bytes()).collect())
 }
 
+const ALL_ROTATED_FORMATS: [MoeMatrixFormat; 16] = [
+    MoeMatrixFormat::AbsVq4d256,
+    MoeMatrixFormat::AbsVq4096,
+    MoeMatrixFormat::AbsVq8d256,
+    MoeMatrixFormat::AbsVq8d16,
+    MoeMatrixFormat::QtipV2K3,
+    MoeMatrixFormat::QtipV2K4,
+    MoeMatrixFormat::QtipV2K5,
+    MoeMatrixFormat::QtipV2K6,
+    MoeMatrixFormat::QtipV2K7,
+    MoeMatrixFormat::T16K2,
+    MoeMatrixFormat::T16K3,
+    MoeMatrixFormat::T16K4,
+    MoeMatrixFormat::T16K5,
+    MoeMatrixFormat::T16K6,
+    MoeMatrixFormat::T16K7,
+    MoeMatrixFormat::T16K8,
+];
+
 fn sqnr_db_slices(a: &[f32], b: &[f32]) -> f64 {
-    let mut sig = 0.0f64;
-    let mut err = 0.0f64;
-    for (&x, &y) in a.iter().zip(b) {
+    let (sig, err) = a.iter().zip(b).fold((0.0f64, 0.0f64), |(s, e), (&x, &y)| {
         let fx = f64::from(x);
-        let d = fx - f64::from(y);
-        sig += fx * fx;
-        err += d * d;
-    }
+        (s + fx * fx, e + (fx - f64::from(y)).powi(2))
+    });
     10.0 * (sig / err.max(1e-30)).log10()
 }
 
@@ -207,23 +139,19 @@ fn output_sqnr_db(
     in_dim: usize,
     n_tok: usize,
 ) -> f64 {
-    let mut sig = 0.0f64;
-    let mut err = 0.0f64;
-    for t in 0..n_tok {
-        let xt = &x_eval[t * in_dim..(t + 1) * in_dim];
-        for r in 0..n_rows {
-            let wr = &w_ref[r * in_dim..(r + 1) * in_dim];
-            let wq = &w_q[r * in_dim..(r + 1) * in_dim];
-            let mut y_ref = 0.0f64;
-            let mut y_q = 0.0f64;
-            for c in 0..in_dim {
-                let xc = f64::from(xt[c]);
-                y_ref += f64::from(wr[c]) * xc;
-                y_q += f64::from(wq[c]) * xc;
+    let (mut sig, mut err) = (0.0f64, 0.0f64);
+    for xt in x_eval[..n_tok * in_dim].chunks_exact(in_dim) {
+        for (wr, wq) in w_ref[..n_rows * in_dim]
+            .chunks_exact(in_dim)
+            .zip(w_q[..n_rows * in_dim].chunks_exact(in_dim))
+        {
+            let (mut yr, mut yq) = (0.0f64, 0.0f64);
+            for ((&xc, &r), &q) in xt.iter().zip(wr).zip(wq) {
+                yr += f64::from(r) * f64::from(xc);
+                yq += f64::from(q) * f64::from(xc);
             }
-            let d = y_ref - y_q;
-            sig += y_ref * y_ref;
-            err += d * d;
+            sig += yr * yr;
+            err += (yr - yq).powi(2);
         }
     }
     10.0 * (sig / err.max(1e-30)).log10()
@@ -231,154 +159,83 @@ fn output_sqnr_db(
 
 #[test]
 fn cholesky_ldlq_identity_reproduces_unweighted_absvq() {
-    let mut rng = 0x51a0_0001_u64;
-    let n_rows = 32usize;
-    let in_dim = 512usize;
+    let (mut rng, n_rows, in_dim) = (0x51a0_0001_u64, 32usize, 512usize);
     let weights: Vec<f32> = (0..n_rows * in_dim)
         .map(|_| rand_normal(&mut rng) * 0.05)
         .collect();
-
     let full_id = FullDimLdlqFactors::identity(in_dim, DEFAULT_LDLQ_DAMP);
     let blk_id = Block256LdlqFactors::identity(in_dim, DEFAULT_LDLQ_DAMP);
 
-    for fmt in [
-        MoeMatrixFormat::AbsVq4d256,
-        MoeMatrixFormat::AbsVq4096,
-        MoeMatrixFormat::AbsVq8d256,
-        MoeMatrixFormat::AbsVq8d16,
-        MoeMatrixFormat::QtipV2K3,
-        MoeMatrixFormat::QtipV2K4,
-        MoeMatrixFormat::QtipV2K5,
-        MoeMatrixFormat::QtipV2K6,
-        MoeMatrixFormat::QtipV2K7,
-        MoeMatrixFormat::T16K2,
-        MoeMatrixFormat::T16K3,
-        MoeMatrixFormat::T16K4,
-        MoeMatrixFormat::T16K5,
-        MoeMatrixFormat::T16K6,
-        MoeMatrixFormat::T16K7,
-        MoeMatrixFormat::T16K8,
-    ] {
+    for fmt in ALL_ROTATED_FORMATS {
         let (base_c, base_s) = encode_unweighted_slab(fmt, &weights, n_rows, in_dim);
         let (full_c, full_s) =
             quantize_f32_rows_full_ldlq(fmt, &weights, n_rows, in_dim, 8, &full_id).unwrap();
         let (blk_c, blk_s) =
             quantize_f32_rows_block256_ldlq(fmt, &weights, n_rows, in_dim, 8, &blk_id).unwrap();
-
-        // Exact 0.00 bpw extra and bit-exact parity between Full-Dim(I) and Block-256(I).
-        assert_eq!(full_c.len(), base_c.len());
-        assert_eq!(full_s.len(), base_s.len());
+        assert_eq!((full_c.len(), full_s.len()), (base_c.len(), base_s.len()));
         assert_eq!(
-            full_c, blk_c,
-            "{fmt:?}: Full-Dim(H=I) codes must match Block-256(H=I) bit-for-bit"
-        );
-        assert_eq!(
-            full_s, blk_s,
-            "{fmt:?}: Full-Dim(H=I) scales must match Block-256(H=I) bit-for-bit"
+            (&full_c, &full_s),
+            (&blk_c, &blk_s),
+            "{fmt:?} full vs blk256"
         );
 
-        let w_base = dequant_absvq_slab_f32(fmt, &base_c, &base_s, n_rows, in_dim);
-        let w_ldlq = dequant_absvq_slab_f32(fmt, &full_c, &full_s, n_rows, in_dim);
-        let snr_base = sqnr_db_slices(&weights, &w_base);
-        let snr_ldlq = sqnr_db_slices(&weights, &w_ldlq);
-        let diff_db = (snr_ldlq - snr_base).abs();
-        eprintln!(
-            "[ldlq identity] {fmt:?}: unweighted={snr_base:.3} dB, LDLQ(I)={snr_ldlq:.3} dB, |diff|={diff_db:.3} dB"
+        let snr_base = sqnr_db_slices(
+            &weights,
+            &dequant_absvq_slab_f32(fmt, &base_c, &base_s, n_rows, in_dim),
+        );
+        let snr_ldlq = sqnr_db_slices(
+            &weights,
+            &dequant_absvq_slab_f32(fmt, &full_c, &full_s, n_rows, in_dim),
         );
         assert!(
-            diff_db < 0.15,
-            "{fmt:?}: LDLQ(H=I) ({snr_ldlq:.3} dB) diverged from unweighted AbsVQ ({snr_base:.3} dB)"
+            (snr_ldlq - snr_base).abs() < 0.15,
+            "{fmt:?}: LDLQ(H=I) ({snr_ldlq:.3} dB) diverged from unweighted ({snr_base:.3} dB)"
         );
     }
 }
 
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "evaluates held-out correlated outlier H-SQNR across all 4 AbsVQ + 3 QTIP V=2 formats"
-)]
 fn hybrid_ldlq_improves_heldout_sqnr_on_correlated_outliers() {
-    let mut rng = 0x51a0_0002_u64;
-    let n_rows = 48usize;
-    let in_dim = 512usize;
-    let rank = 24usize;
-    let n_cal = 512usize;
-    let n_eval = 128usize;
-
-    // Build correlated low-rank + heavy-outlier channel structure (`max / med >= 20x`).
-    let mut basis = vec![0.0f32; rank * in_dim];
-    for v in &mut basis {
-        *v = rand_normal(&mut rng) / (rank as f32).sqrt();
-    }
+    let (mut rng, n_rows, in_dim, rank, n_cal, n_eval) = (0x51a0_0002_u64, 48, 512, 24, 512, 128);
+    let basis: Vec<f32> = (0..rank * in_dim)
+        .map(|_| rand_normal(&mut rng) / (rank as f32).sqrt())
+        .collect();
     let mut col_scale = vec![1.0f32; in_dim];
-    for c in (0..in_dim).step_by(32) {
-        col_scale[c] = 20.0; // 20x outlier channels across chunks
-    }
+    (0..in_dim).step_by(32).for_each(|c| col_scale[c] = 20.0);
 
     let gen_acts = |n_tok: usize, rng: &mut u64| -> Vec<f32> {
         let mut x = vec![0.0f32; n_tok * in_dim];
-        for t in 0..n_tok {
-            let mut z = vec![0.0f32; rank];
-            for zv in &mut z {
-                *zv = rand_normal(rng);
-            }
+        for row in x.chunks_exact_mut(in_dim) {
+            let z: Vec<f32> = (0..rank).map(|_| rand_normal(rng)).collect();
             for c in 0..in_dim {
-                let mut val = 0.0f32;
-                for k in 0..rank {
-                    val += z[k] * basis[k * in_dim + c];
-                }
-                // Add small isotropic floor + 20x channel outliers.
-                x[t * in_dim + c] = (val + 0.15 * rand_normal(rng)) * col_scale[c];
+                let val: f32 = (0..rank).map(|k| z[k] * basis[k * in_dim + c]).sum();
+                row[c] = (val + 0.15 * rand_normal(rng)) * col_scale[c];
             }
         }
         x
     };
-
-    let x_cal = gen_acts(n_cal, &mut rng);
-    let x_eval = gen_acts(n_eval, &mut rng);
-
-    // Verify max/med channel RMS ratio >= 20x.
+    let (x_cal, x_eval) = (gen_acts(n_cal, &mut rng), gen_acts(n_eval, &mut rng));
     let mut rms: Vec<f32> = (0..in_dim)
         .map(|c| {
-            let ss: f32 = (0..n_cal)
-                .map(|t| x_cal[t * in_dim + c] * x_cal[t * in_dim + c])
-                .sum();
-            (ss / (n_cal as f32)).sqrt()
+            ((0..n_cal)
+                .map(|t| x_cal[t * in_dim + c].powi(2))
+                .sum::<f32>()
+                / (n_cal as f32))
+                .sqrt()
         })
         .collect();
     rms.sort_by(f32::total_cmp);
     let max_over_med = rms[in_dim - 1] / rms[in_dim / 2];
-    assert!(
-        max_over_med >= 18.0,
-        "expected outlier max/med ~ 20x, got {max_over_med:.2}x"
-    );
+    assert!(max_over_med >= 18.0);
 
     let weights: Vec<f32> = (0..n_rows * in_dim)
         .map(|_| rand_normal(&mut rng) * 0.04)
         .collect();
-
     let h_cal = collect_h_ffn_f64(&x_cal, n_cal, in_dim);
     let full_f = FullDimLdlqFactors::from_hessian_f64(&h_cal, in_dim, DEFAULT_LDLQ_DAMP);
     let blk_f = Block256LdlqFactors::from_full_hessian_f64(&h_cal, in_dim, DEFAULT_LDLQ_DAMP);
 
-    for fmt in [
-        MoeMatrixFormat::AbsVq4d256,
-        MoeMatrixFormat::AbsVq4096,
-        MoeMatrixFormat::AbsVq8d256,
-        MoeMatrixFormat::AbsVq8d16,
-        MoeMatrixFormat::QtipV2K3,
-        MoeMatrixFormat::QtipV2K4,
-        MoeMatrixFormat::QtipV2K5,
-        MoeMatrixFormat::QtipV2K6,
-        MoeMatrixFormat::QtipV2K7,
-        MoeMatrixFormat::T16K2,
-        MoeMatrixFormat::T16K3,
-        MoeMatrixFormat::T16K4,
-        MoeMatrixFormat::T16K5,
-        MoeMatrixFormat::T16K6,
-        MoeMatrixFormat::T16K7,
-        MoeMatrixFormat::T16K8,
-    ] {
+    for fmt in ALL_ROTATED_FORMATS {
         let (base_c, base_s) = encode_unweighted_slab(fmt, &weights, n_rows, in_dim);
         let (full_c, full_s) =
             quantize_f32_rows_full_ldlq(fmt, &weights, n_rows, in_dim, 8, &full_f).unwrap();
@@ -442,71 +299,24 @@ fn hybrid_ldlq_improves_heldout_sqnr_on_correlated_outliers() {
 
 #[test]
 fn w2_pooled_fallback_handles_sparse_experts_cleanly() {
-    use siphon_runtime::dsv41::{
-        Dsv41Config, Dsv41ModelWeights, Dsv41RopeScaling, Dsv41ScoringFunc,
-    };
+    use siphon_runtime::dsv41::{Dsv41Config, Dsv41ModelWeights};
 
-    let cfg = Dsv41Config {
-        vocab_size: 32,
-        bos_token_id: 0,
-        eos_token_id: 1,
-        pad_token_id: 2,
-        image_token_id: 31,
-        hidden_size: 256,
-        moe_intermediate_size: 256,
-        num_hidden_layers: 1,
-        num_nextn_predict_layers: 0,
-        num_attention_heads: 4,
-        head_dim: 32,
-        qk_rope_head_dim: 8,
-        q_lora_rank: 32,
-        o_lora_rank: 32,
-        o_groups: 2,
-        rms_norm_eps: 1e-6,
-        max_position_embeddings: 1024,
-        sliding_window: 8,
-        compress_ratios: vec![0],
-        kv_source_layer_ids: Vec::new(),
-        index_source_layer_ids: Vec::new(),
-        rope_theta: 10_000.0,
-        compress_rope_theta: 160_000.0,
-        rope_scaling: Dsv41RopeScaling::default(),
-        index_n_heads: 4,
-        index_head_dim: 16,
-        index_topk: 4,
-        candidate_source_layer_id: None,
-        candidate_topk_blocks: 2,
-        candidate_block_size: 2,
-        hc_mult: 4,
-        hc_sinkhorn_iters: 10,
-        hc_eps: 1e-6,
-        n_routed_experts: 8,
-        n_shared_experts: 1,
-        num_experts_per_tok: 2,
-        scoring_func: Dsv41ScoringFunc::SqrtSoftplus,
-        gate_temp: 1.0,
-        norm_topk_prob: true,
-        routed_scaling_factor: 1.5,
-        swiglu_limit: 10.0,
-        engram_layer_ids: Vec::new(),
-        engram_num_embeddings: Vec::new(),
-        engram_max_ngram_size: 3,
-        engram_vocab_size: 16,
-        engram_n_heads: 2,
-        engram_head_dim: 32,
-        engram_pad_token_id: 2,
-        engram_compressed_vocab_size: 32,
-        dspark_block_size: 0,
-        dspark_noise_token_id: 30,
-        dspark_target_layer_ids: Vec::new(),
-        dspark_markov_rank: 0,
-        dspark_n_routed_experts: 0,
-        dspark_num_experts_per_tok: 0,
-    };
+    let mut cfg = Dsv41Config::synthetic_small();
+    cfg.hidden_size = 256;
+    cfg.moe_intermediate_size = 256;
+    cfg.num_hidden_layers = 1;
+    cfg.compress_ratios = vec![0];
+    cfg.kv_source_layer_ids.clear();
+    cfg.index_source_layer_ids.clear();
+    cfg.n_routed_experts = 8;
+    cfg.num_experts_per_tok = 2;
+    cfg.engram_layer_ids.clear();
+    cfg.engram_num_embeddings.clear();
+    cfg.num_nextn_predict_layers = 0;
+    cfg.dspark_block_size = 0;
     let model = Dsv41ModelWeights::new_synthetic(&cfg, 0x51a0_0003);
     let lw = &model.layers[0];
     let mut rng = 0x51a0_0004_u64;
-    // Only 10 tokens with 8 experts & topk=2 => total 20 token-expert assignments (< 8 for most experts!).
     let seq_len = 10usize;
     let x_ffn: Vec<f32> = (0..seq_len * cfg.hidden_size)
         .map(|_| rand_normal(&mut rng))
@@ -525,11 +335,7 @@ fn w2_pooled_fallback_handles_sparse_experts_cleanly() {
         factors.num_dedicated_w2_experts + factors.num_pooled_w2_experts,
         cfg.n_routed_experts
     );
-    assert!(
-        factors.num_pooled_w2_experts > 0,
-        "sparse routing should exercise pooled W2 fallback"
-    );
-    // Every expert (dedicated or pooled fallback) must quantize cleanly with finite scales.
+    assert!(factors.num_pooled_w2_experts > 0);
     let (codes, scales) = encode_expert_weight_hybrid_ldlq(
         &lw.ffn.experts_w2,
         LdlqExpertProj::W2,
@@ -539,12 +345,20 @@ fn w2_pooled_fallback_handles_sparse_experts_cleanly() {
         None,
     )
     .unwrap();
-    assert_eq!(codes.len(), cfg.n_routed_experts * 256 * 96);
-    assert_eq!(scales.len(), cfg.n_routed_experts * 256 * 2);
-    for chunk in scales.as_chunks::<2>().0 {
-        let v = f16::from_le_bytes(*chunk).to_f32();
-        assert!(v.is_finite(), "non-finite f16 scale produced by fallback");
-    }
+    assert_eq!(
+        (codes.len(), scales.len()),
+        (
+            cfg.n_routed_experts * 256 * 96,
+            cfg.n_routed_experts * 256 * 2
+        )
+    );
+    assert!(
+        scales
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .all(|c| f16::from_le_bytes(*c).to_f32().is_finite())
+    );
 }
 
 #[test]
@@ -619,24 +433,12 @@ fn cross_layer_ridge_drift_compensation_reduces_drifted_output_mse() {
         .expect("expected Some(T_rot) for exact linear drift");
     // Rotate W -> W_rot, apply `apply_comp_rot_cpu`, de-rotate back -> W*.
     let mut w_rot_ex = weights.clone();
-    for r in 0..n_rows {
-        for ch in 0..(in_dim / 256) {
-            let mut blk = [0.0f32; 256];
-            let off = r * in_dim + ch * 256;
-            blk.copy_from_slice(&w_rot_ex[off..off + 256]);
-            fwht_256_inplace(&mut blk);
-            w_rot_ex[off..off + 256].copy_from_slice(&blk);
-        }
+    for blk in w_rot_ex.as_chunks_mut::<256>().0 {
+        fwht_256_inplace(blk);
     }
     apply_comp_rot_cpu(&mut w_rot_ex, &t_rot_exact, in_dim);
-    for r in 0..n_rows {
-        for ch in 0..(in_dim / 256) {
-            let mut blk = [0.0f32; 256];
-            let off = r * in_dim + ch * 256;
-            blk.copy_from_slice(&w_rot_ex[off..off + 256]);
-            fwht_256_inplace(&mut blk);
-            w_rot_ex[off..off + 256].copy_from_slice(&blk);
-        }
+    for blk in w_rot_ex.as_chunks_mut::<256>().0 {
+        fwht_256_inplace(blk);
     }
     let mut exact_err2 = 0.0f64;
     let mut exact_ref2 = 0.0f64;
@@ -755,20 +557,22 @@ fn cross_layer_ridge_drift_compensation_reduces_drifted_output_mse() {
 
     let eval_drifted_mse = |w_q: &[f32]| -> f64 {
         let mut mse = 0.0f64;
-        for t in 0..n_eval {
-            let xr = &x_ref_eval[t * in_dim..(t + 1) * in_dim];
-            let xq = &x_q_eval[t * in_dim..(t + 1) * in_dim];
-            for r in 0..n_rows {
-                let wr = &weights[r * in_dim..(r + 1) * in_dim];
-                let wqr = &w_q[r * in_dim..(r + 1) * in_dim];
-                let mut y_ref = 0.0f64;
-                let mut y_q = 0.0f64;
-                for c in 0..in_dim {
-                    y_ref += f64::from(wr[c]) * f64::from(xr[c]);
-                    y_q += f64::from(wqr[c]) * f64::from(xq[c]);
-                }
-                let d = y_q - y_ref;
-                mse += d * d;
+        for (xr, xq) in x_ref_eval
+            .chunks_exact(in_dim)
+            .zip(x_q_eval.chunks_exact(in_dim))
+        {
+            for (wr, wqr) in weights.chunks_exact(in_dim).zip(w_q.chunks_exact(in_dim)) {
+                let y_ref: f64 = wr
+                    .iter()
+                    .zip(xr)
+                    .map(|(&w, &x)| f64::from(w) * f64::from(x))
+                    .sum();
+                let y_q: f64 = wqr
+                    .iter()
+                    .zip(xq)
+                    .map(|(&w, &x)| f64::from(w) * f64::from(x))
+                    .sum();
+                mse += (y_q - y_ref).powi(2);
             }
         }
         mse / ((n_eval * n_rows) as f64)
@@ -783,57 +587,31 @@ fn cross_layer_ridge_drift_compensation_reduces_drifted_output_mse() {
             quantize_f32_rows_full_ldlq(fmt, &weights, n_rows, in_dim, 8, &uncomp_factors).unwrap();
         let (co_c, co_s) =
             quantize_f32_rows_full_ldlq(fmt, &weights, n_rows, in_dim, 8, &comp_factors).unwrap();
-        assert_eq!(uc_c.len(), co_c.len());
-        assert_eq!(uc_s.len(), co_s.len());
-
-        let w_uncomp = dequant_absvq_slab_f32(fmt, &uc_c, &uc_s, n_rows, in_dim);
-        let w_comp = dequant_absvq_slab_f32(fmt, &co_c, &co_s, n_rows, in_dim);
-        let mse_uncomp = eval_drifted_mse(&w_uncomp);
-        let mse_comp = eval_drifted_mse(&w_comp);
-        let reduction_pct = 100.0 * (1.0 - mse_comp / mse_uncomp.max(1e-30));
-        eprintln!(
-            "[ldlq compensated] {fmt:?}: held-out drifted MSE {mse_uncomp:.6} -> {mse_comp:.6} (-{reduction_pct:.1}%)"
-        );
-        assert!(
-            mse_comp < mse_uncomp * 0.55,
-            "{fmt:?}: expected compensated LDLQ to cut held-out drifted MSE by >45%, got {mse_uncomp:.6} -> {mse_comp:.6} (-{reduction_pct:.1}%)"
-        );
+        assert_eq!((uc_c.len(), uc_s.len()), (co_c.len(), co_s.len()));
+        let mse_u = eval_drifted_mse(&dequant_absvq_slab_f32(fmt, &uc_c, &uc_s, n_rows, in_dim));
+        let mse_c = eval_drifted_mse(&dequant_absvq_slab_f32(fmt, &co_c, &co_s, n_rows, in_dim));
+        assert!(mse_c < mse_u * 0.55, "{fmt:?}: {mse_u:.6} -> {mse_c:.6}");
     }
 }
 
 #[test]
 fn full_dim_l_off_linv_matches_r_cross_times_l_inv_exact() {
-    let dim = 1024usize;
+    let (dim, n_cal, rows, mut rng) = (1024usize, 256usize, 16usize, 0x51a0_e11f_u64);
     let n_chunks = dim / 256;
-    let mut rng = 0x51a0_e11f_u64;
-
-    // Build correlated SPD Hessian `H` (`rank = 32` + channel outliers) and extract factors.
-    let n_cal = 256usize;
     let mut x = vec![0.0_f32; n_cal * dim];
-    for t in 0..n_cal {
-        let mut z = [0.0_f32; 32];
-        for zv in &mut z {
-            *zv = rand_normal(&mut rng);
-        }
-        for c in 0..dim {
-            let s = if c % 32 == 0 { 8.0 } else { 1.0 };
-            let v = z[c % 32] * 0.6 + 0.3 * rand_normal(&mut rng);
-            x[t * dim + c] = v * s;
+    for row in x.chunks_exact_mut(dim) {
+        let z: [f32; 32] = std::array::from_fn(|_| rand_normal(&mut rng));
+        for (c, dst) in row.iter_mut().enumerate() {
+            *dst = (z[c % 32] * 0.6 + 0.3 * rand_normal(&mut rng))
+                * if c % 32 == 0 { 8.0 } else { 1.0 };
         }
     }
-    let h_cal = collect_h_ffn_f64(&x, n_cal, dim);
-    let factors = FullDimLdlqFactors::from_hessian_f64(&h_cal, dim, 0.20);
-
-    // Simulate realistic right-to-left error feedback for 16 rows and compare:
-    // Path A: `r_cross += e @ L_off`, then `corr_A = r_cross_c @ L_inv[c]`
-    // Path B: `r_cross_eff += e @ L_off_linv`, then `corr_B = r_cross_eff_c` (ZERO L_inv matvec!)
-    let rows = 16usize;
-    let mut r_cross = vec![0.0_f32; rows * dim];
-    let mut r_cross_eff = vec![0.0_f32; rows * dim];
-    let mut w_orig = vec![0.0_f32; rows * dim];
-    for v in &mut w_orig {
-        *v = rand_normal(&mut rng) * 0.05;
-    }
+    let factors =
+        FullDimLdlqFactors::from_hessian_f64(&collect_h_ffn_f64(&x, n_cal, dim), dim, 0.20);
+    let (mut r_cross, mut r_cross_eff) = (vec![0.0_f32; rows * dim], vec![0.0_f32; rows * dim]);
+    let w_orig: Vec<f32> = (0..rows * dim)
+        .map(|_| rand_normal(&mut rng) * 0.05)
+        .collect();
     let mut max_abs_diff = 0.0_f32;
     for ch in (0..n_chunks).rev() {
         let mut wt_a = [0.0_f32; 256];
@@ -847,10 +625,8 @@ fn full_dim_l_off_linv_matches_r_cross_times_l_inv_exact() {
                 &mut wt_a,
             );
             for k in 0..256 {
-                let wt_b = w_orig[off + k] - r_cross_eff[off + k];
-                max_abs_diff = max_abs_diff.max((wt_a[k] - wt_b).abs());
-            }
-            for k in 0..256 {
+                max_abs_diff =
+                    max_abs_diff.max((wt_a[k] - (w_orig[off + k] - r_cross_eff[off + k])).abs());
                 e_orig[r * 256 + k] = rand_normal(&mut rng) * 0.01;
             }
         }
@@ -867,41 +643,29 @@ fn full_dim_l_off_linv_matches_r_cross_times_l_inv_exact() {
             );
         }
     }
-    eprintln!(
-        "[l_off_linv parity] dim={dim}, rows={rows}: max_abs_diff((E@L_off)@L_inv vs E@L_off_eff) = {max_abs_diff:.3e}"
-    );
-    // TF32 Tensor Core SGEMM (`10`-bit mantissa) yields ~4e-5 vs CPU FP32 ~2e-7.
     assert!(
         max_abs_diff < 1e-4,
-        "L_off_eff equivalence violated: max_abs_diff={max_abs_diff:.3e}"
+        "L_off_eff mismatch: {max_abs_diff:.3e}"
     );
 }
 
 #[test]
 fn block256_from_lower_l_blocks_f32_matches_f64_sub_inverses() {
-    let mut rng = 0x51a0_c012_u64;
-    let dim = 512usize;
-    let n_cal = 128usize;
-    let mut x = vec![0.0_f32; n_cal * dim];
-    for v in &mut x {
-        *v = rand_normal(&mut rng);
-    }
-    let h_cal = collect_h_ffn_f64(&x, n_cal, dim);
-    let ref_f = Block256LdlqFactors::from_full_hessian_f64(&h_cal, dim, 0.20);
+    let (mut rng, dim, n_cal) = (0x51a0_c012_u64, 512usize, 128usize);
+    let x: Vec<f32> = (0..n_cal * dim).map(|_| rand_normal(&mut rng)).collect();
+    let ref_f =
+        Block256LdlqFactors::from_full_hessian_f64(&collect_h_ffn_f64(&x, n_cal, dim), dim, 0.20);
     let from_f32 = Block256LdlqFactors::from_lower_l_blocks_f32(&ref_f.l_diag, 0.20);
     assert_eq!(ref_f.l_diag, from_f32.l_diag);
-    let mut max_inv4 = 0.0_f32;
-    let mut max_inv8 = 0.0_f32;
-    for ch in 0..ref_f.n_chunks {
-        for (&a, &b) in ref_f.inv_diag_4[ch].iter().zip(&from_f32.inv_diag_4[ch]) {
-            max_inv4 = max_inv4.max((a - b).abs());
-        }
-        for (&a, &b) in ref_f.inv_diag_8[ch].iter().zip(&from_f32.inv_diag_8[ch]) {
-            max_inv8 = max_inv8.max((a - b).abs());
-        }
-    }
+    let max_diff = |a: &[Vec<f32>], b: &[Vec<f32>]| -> f32 {
+        a.iter()
+            .zip(b)
+            .flat_map(|(u, v)| u.iter().zip(v))
+            .map(|(&x, &y)| (x - y).abs())
+            .fold(0.0_f32, f32::max)
+    };
     assert!(
-        max_inv4 < 1e-5 && max_inv8 < 1e-5,
-        "from_lower_l_blocks_f32 sub-inverse mismatch: inv4={max_inv4:.3e}, inv8={max_inv8:.3e}"
+        max_diff(&ref_f.inv_diag_4, &from_f32.inv_diag_4) < 1e-5
+            && max_diff(&ref_f.inv_diag_8, &from_f32.inv_diag_8) < 1e-5
     );
 }

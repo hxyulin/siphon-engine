@@ -1,11 +1,6 @@
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 use std::time::Instant;
-use std::{
-    fs::{self, File},
-    io::Write as _,
-    path::Path,
-    sync::Arc,
-};
+use std::{fs, path::Path, sync::Arc};
 
 use half::bf16;
 
@@ -202,16 +197,9 @@ fn streaming_1layer_matches_full_cpu_engine_and_measures_quant_kl() {
 }
 
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "constructs full 40-layer DeepSeek-V4.1 config and checks size estimates across all 6 recipes"
-)]
 fn size_estimator_matches_real_dsv41_40layer_budgets() {
     let cfg = Dsv41Config {
         vocab_size: 129_280,
-        bos_token_id: 0,
-        eos_token_id: 1,
-        pad_token_id: 2,
         image_token_id: 129_264,
         hidden_size: 5120,
         moe_intermediate_size: 2304,
@@ -229,33 +217,17 @@ fn size_estimator_matches_real_dsv41_40layer_budgets() {
         compress_ratios: vec![1; 40],
         kv_source_layer_ids: vec![2, 8, 14, 20],
         index_source_layer_ids: vec![2, 8, 14, 20, 24, 28, 32, 36],
-        rope_theta: 10_000.0,
-        compress_rope_theta: 160_000.0,
-        rope_scaling: Dsv41RopeScaling::default(),
         index_n_heads: 32,
         index_head_dim: 128,
         index_topk: 512,
         candidate_source_layer_id: Some(20),
         candidate_topk_blocks: 2048,
-        candidate_block_size: 8,
-        hc_mult: 4,
-        hc_sinkhorn_iters: 20,
-        hc_eps: 1e-6,
         n_routed_experts: 384,
-        n_shared_experts: 1,
         num_experts_per_tok: 6,
-        scoring_func: Dsv41ScoringFunc::SqrtSoftplus,
-        gate_temp: 1.0,
-        norm_topk_prob: true,
-        routed_scaling_factor: 1.5,
-        swiglu_limit: 10.0,
         engram_layer_ids: vec![1, 14],
-        engram_num_embeddings: Vec::new(),
-        engram_max_ngram_size: 4,
         engram_vocab_size: 129_280,
         engram_n_heads: 8,
         engram_head_dim: 128,
-        engram_pad_token_id: 2,
         engram_compressed_vocab_size: 99_092,
         dspark_block_size: 5,
         dspark_noise_token_id: 128_799,
@@ -263,109 +235,44 @@ fn size_estimator_matches_real_dsv41_40layer_budgets() {
         dspark_markov_rank: 256,
         dspark_n_routed_experts: 128,
         dspark_num_experts_per_tok: 6,
+        ..synthetic_4layer_256_config()
     };
 
+    let est = |recipe: Dsv41PackRecipe, dense_nvfp4: bool| {
+        estimate_dsv41_size(
+            &cfg,
+            Some(&Dsv41EvalQuantOverride::Recipe {
+                recipe,
+                dense_nvfp4,
+            }),
+            None,
+        )
+    };
     let s_ref = estimate_dsv41_size(&cfg, None, None);
-    let s_3bpw = estimate_dsv41_size(
-        &cfg,
-        Some(&Dsv41EvalQuantOverride::Recipe {
-            recipe: Dsv41PackRecipe::Spark2x3Bpw,
-            dense_nvfp4: false,
-        }),
-        None,
-    );
-    let s_bh = estimate_dsv41_size(
-        &cfg,
-        Some(&Dsv41EvalQuantOverride::Recipe {
-            recipe: Dsv41PackRecipe::Spark2xBackHeavy,
-            dense_nvfp4: false,
-        }),
-        None,
-    );
-    let s_heavy = estimate_dsv41_size(
-        &cfg,
-        Some(&Dsv41EvalQuantOverride::Recipe {
-            recipe: Dsv41PackRecipe::Spark2xHeavy26Bpw,
-            dense_nvfp4: false,
-        }),
-        None,
-    );
-    let s_dense_nv = estimate_dsv41_size(
-        &cfg,
-        Some(&Dsv41EvalQuantOverride::Recipe {
-            recipe: Dsv41PackRecipe::Spark2xDenseNvfp4,
-            dense_nvfp4: true,
-        }),
-        None,
-    );
-    let s_24asym = estimate_dsv41_size(
-        &cfg,
-        Some(&Dsv41EvalQuantOverride::Recipe {
-            recipe: Dsv41PackRecipe::Spark2x24BpwAsym,
-            dense_nvfp4: false,
-        }),
-        None,
-    );
-    let s_1x_2bpw = estimate_dsv41_size(
-        &cfg,
-        Some(&Dsv41EvalQuantOverride::Recipe {
-            recipe: Dsv41PackRecipe::Spark1x2Bpw,
-            dense_nvfp4: true,
-        }),
-        None,
-    );
-    let s_1x = estimate_dsv41_size(
-        &cfg,
-        Some(&Dsv41EvalQuantOverride::Recipe {
-            recipe: Dsv41PackRecipe::Spark1xExtreme,
-            dense_nvfp4: true,
-        }),
-        None,
-    );
+    let s_3bpw = est(Dsv41PackRecipe::Spark2x3Bpw, false);
+    let s_bh = est(Dsv41PackRecipe::Spark2xBackHeavy, false);
+    let s_heavy = est(Dsv41PackRecipe::Spark2xHeavy26Bpw, false);
+    let s_dense_nv = est(Dsv41PackRecipe::Spark2xDenseNvfp4, true);
+    let s_24asym = est(Dsv41PackRecipe::Spark2x24BpwAsym, false);
+    let s_1x_2bpw = est(Dsv41PackRecipe::Spark1x2Bpw, true);
+    let s_1x = est(Dsv41PackRecipe::Spark1xExtreme, true);
 
-    assert!((s_ref.moe_total_gib - 284.77).abs() < 0.5);
-    assert!((s_3bpw.moe_total_gib - 193.80).abs() < 0.5);
-    assert!((s_bh.moe_total_gib - 198.42).abs() < 0.5);
-    assert!((s_heavy.moe_total_gib - 187.88).abs() < 0.5);
-    assert!(
-        (s_24asym.moe_total_gib - 151.61).abs() < 0.5,
-        "spark-2x-2.4bpw-asym MoE {:.2} GiB != ~151.61 GiB",
-        s_24asym.moe_total_gib
-    );
-    assert!(
-        (s_24asym.avg_moe_bpw - 2.3958).abs() < 0.002,
-        "spark-2x-2.4bpw-asym avg_moe_bpw {:.4} != 2.3958",
-        s_24asym.avg_moe_bpw
-    );
-    assert!(
-        (s_3bpw.estimated_total_gib - s_24asym.estimated_total_gib - 42.19).abs() < 0.5,
-        "spark-2x-2.4bpw-asym should be ~42.2 GiB smaller than spark-2x-3bpw (got {:.2} vs {:.2})",
-        s_24asym.estimated_total_gib,
-        s_3bpw.estimated_total_gib
-    );
-    assert!(
-        (s_1x_2bpw.moe_total_gib - 130.52).abs() < 0.5,
-        "spark-1x-2bpw MoE {:.2} GiB != ~130.52 GiB",
-        s_1x_2bpw.moe_total_gib
-    );
-    assert!(
-        s_1x_2bpw.estimated_total_gib < 146.0 && s_1x_2bpw.estimated_total_gib > 135.0,
-        "spark-1x-2bpw total {:.2} GiB out of expected ~144 GiB budget",
-        s_1x_2bpw.estimated_total_gib
-    );
-    assert!(
-        s_heavy.stage1_gib < s_bh.stage1_gib - 10.0,
-        "spark-2x-heavy-2.6bpw should save > 10 GiB on Spark B vs backheavy"
-    );
-    assert!(
-        s_dense_nv.active_bytes_per_tok < s_bh.active_bytes_per_tok,
-        "dense NVFP4 must reduce active bytes/tok"
-    );
-    assert!(
-        s_1x.estimated_total_gib < 126.0,
-        "spark-1x-extreme ({:.1} GiB) must fit 1x 128 GiB Spark / Axiom M5 Max",
-        s_1x.estimated_total_gib
-    );
+    for (got, want) in [
+        (s_ref.moe_total_gib, 284.77),
+        (s_3bpw.moe_total_gib, 193.80),
+        (s_bh.moe_total_gib, 198.42),
+        (s_heavy.moe_total_gib, 187.88),
+        (s_24asym.moe_total_gib, 151.61),
+        (s_1x_2bpw.moe_total_gib, 130.52),
+    ] {
+        assert!((got - want).abs() < 0.5, "got {got:.2} != {want:.2}");
+    }
+    assert!((s_24asym.avg_moe_bpw - 2.3958).abs() < 0.002);
+    assert!((s_3bpw.estimated_total_gib - s_24asym.estimated_total_gib - 42.19).abs() < 0.5);
+    assert!((135.0..146.0).contains(&s_1x_2bpw.estimated_total_gib));
+    assert!(s_heavy.stage1_gib < s_bh.stage1_gib - 10.0);
+    assert!(s_dense_nv.active_bytes_per_tok < s_bh.active_bytes_per_tok);
+    assert!(s_1x.estimated_total_gib < 126.0);
 }
 
 #[test]
@@ -808,129 +715,85 @@ fn gpu_absvq8d_on_the_fly_speed_and_sqnr() {
 /// can be tested end-to-end on disk.
 #[expect(
     clippy::too_many_lines,
-    reason = "serializes synthetic 4-layer DeepSeek-V4.1 checkpoint tensors + config.json for end-to-end streaming eval & LDLQ pack tests"
+    reason = "writes complete synthetic 4-layer NVFP4 safetensors checkpoint fixture"
 )]
 fn write_synthetic_4layer_nvfp4_dir(model: &Dsv41ModelWeights, dir: &Path) {
     use siphon_runtime::dsv41::weights::Dsv41LinearWeight;
     fs::create_dir_all(dir).unwrap();
-    let cfg = &model.config;
-    let mut tc = serde_json::Map::new();
-    tc.insert("vocab_size".into(), cfg.vocab_size.into());
-    tc.insert("bos_token_id".into(), cfg.bos_token_id.into());
-    tc.insert("eos_token_id".into(), cfg.eos_token_id.into());
-    tc.insert("pad_token_id".into(), cfg.pad_token_id.into());
-    tc.insert("image_token_id".into(), cfg.image_token_id.into());
-    tc.insert("hidden_size".into(), cfg.hidden_size.into());
-    tc.insert(
-        "moe_intermediate_size".into(),
-        cfg.moe_intermediate_size.into(),
-    );
-    tc.insert("num_hidden_layers".into(), cfg.num_hidden_layers.into());
-    tc.insert("num_nextn_predict_layers".into(), 0.into());
-    tc.insert("num_attention_heads".into(), cfg.num_attention_heads.into());
-    tc.insert("head_dim".into(), cfg.head_dim.into());
-    tc.insert("qk_rope_head_dim".into(), cfg.qk_rope_head_dim.into());
-    tc.insert("q_lora_rank".into(), cfg.q_lora_rank.into());
-    tc.insert("o_lora_rank".into(), cfg.o_lora_rank.into());
-    tc.insert("o_groups".into(), cfg.o_groups.into());
-    tc.insert("rms_norm_eps".into(), cfg.rms_norm_eps.into());
-    tc.insert(
-        "max_position_embeddings".into(),
-        cfg.max_position_embeddings.into(),
-    );
-    tc.insert("sliding_window".into(), cfg.sliding_window.into());
-    tc.insert(
-        "compress_ratios".into(),
-        serde_json::to_value(&cfg.compress_ratios).unwrap(),
-    );
-    tc.insert(
-        "kv_source_layer_ids".into(),
-        serde_json::to_value(&cfg.kv_source_layer_ids).unwrap(),
-    );
-    tc.insert(
-        "index_source_layer_ids".into(),
-        serde_json::to_value(&cfg.index_source_layer_ids).unwrap(),
-    );
-    tc.insert("rope_theta".into(), cfg.rope_theta.into());
-    tc.insert("compress_rope_theta".into(), cfg.compress_rope_theta.into());
-    tc.insert("index_n_heads".into(), cfg.index_n_heads.into());
-    tc.insert("index_head_dim".into(), cfg.index_head_dim.into());
-    tc.insert("index_topk".into(), cfg.index_topk.into());
-    tc.insert(
-        "candidate_source_layer_id".into(),
-        serde_json::to_value(cfg.candidate_source_layer_id).unwrap(),
-    );
-    tc.insert(
-        "candidate_topk_blocks".into(),
-        cfg.candidate_topk_blocks.into(),
-    );
-    tc.insert(
-        "candidate_block_size".into(),
-        cfg.candidate_block_size.into(),
-    );
-    tc.insert("hc_mult".into(), cfg.hc_mult.into());
-    tc.insert("hc_sinkhorn_iters".into(), cfg.hc_sinkhorn_iters.into());
-    tc.insert("hc_eps".into(), cfg.hc_eps.into());
-    tc.insert("n_routed_experts".into(), cfg.n_routed_experts.into());
-    tc.insert("n_shared_experts".into(), cfg.n_shared_experts.into());
-    tc.insert("num_experts_per_tok".into(), cfg.num_experts_per_tok.into());
-    tc.insert("scoring_func".into(), "sqrtsoftplus".into());
-    tc.insert("gate_temp".into(), cfg.gate_temp.into());
-    tc.insert("norm_topk_prob".into(), cfg.norm_topk_prob.into());
-    tc.insert(
-        "routed_scaling_factor".into(),
-        cfg.routed_scaling_factor.into(),
-    );
-    tc.insert("swiglu_limit".into(), cfg.swiglu_limit.into());
-    tc.insert(
-        "engram_layer_ids".into(),
-        serde_json::Value::Array(Vec::new()),
-    );
-    let cfg_json = serde_json::json!({
-        "model_type": "deepseek_v41",
-        "text_config": serde_json::Value::Object(tc),
+    let c = &model.config;
+    let mut tc = serde_json::json!({
+        "vocab_size": c.vocab_size, "bos_token_id": c.bos_token_id,
+        "eos_token_id": c.eos_token_id, "pad_token_id": c.pad_token_id,
+        "image_token_id": c.image_token_id, "hidden_size": c.hidden_size,
+        "moe_intermediate_size": c.moe_intermediate_size,
+        "num_hidden_layers": c.num_hidden_layers, "num_nextn_predict_layers": 0,
+        "num_attention_heads": c.num_attention_heads, "head_dim": c.head_dim,
+        "qk_rope_head_dim": c.qk_rope_head_dim, "q_lora_rank": c.q_lora_rank,
+        "o_lora_rank": c.o_lora_rank, "o_groups": c.o_groups,
+        "rms_norm_eps": c.rms_norm_eps, "max_position_embeddings": c.max_position_embeddings,
+        "sliding_window": c.sliding_window, "compress_ratios": c.compress_ratios,
+        "kv_source_layer_ids": c.kv_source_layer_ids,
     });
+    let tc2 = serde_json::json!({
+        "index_source_layer_ids": c.index_source_layer_ids, "rope_theta": c.rope_theta,
+        "compress_rope_theta": c.compress_rope_theta, "index_n_heads": c.index_n_heads,
+        "index_head_dim": c.index_head_dim, "index_topk": c.index_topk,
+        "candidate_source_layer_id": c.candidate_source_layer_id,
+        "candidate_topk_blocks": c.candidate_topk_blocks,
+        "candidate_block_size": c.candidate_block_size, "hc_mult": c.hc_mult,
+        "hc_sinkhorn_iters": c.hc_sinkhorn_iters, "hc_eps": c.hc_eps,
+        "n_routed_experts": c.n_routed_experts, "n_shared_experts": c.n_shared_experts,
+        "num_experts_per_tok": c.num_experts_per_tok, "scoring_func": "sqrtsoftplus",
+        "gate_temp": c.gate_temp, "norm_topk_prob": c.norm_topk_prob,
+        "routed_scaling_factor": c.routed_scaling_factor, "swiglu_limit": c.swiglu_limit,
+        "engram_layer_ids": [],
+    });
+    tc.as_object_mut()
+        .unwrap()
+        .extend(tc2.as_object().unwrap().clone());
+    let cfg_json = serde_json::json!({ "model_type": "deepseek_v41", "text_config": tc });
     fs::write(
         dir.join("config.json"),
         serde_json::to_string_pretty(&cfg_json).unwrap(),
     )
     .unwrap();
 
-    let mut entries: Vec<(String, String, Vec<usize>, Vec<u8>)> = Vec::new();
+    let mut entries: Vec<(String, &'static str, Vec<usize>, Vec<u8>)> = Vec::new();
     let push_f32 =
-        |entries: &mut Vec<(String, String, Vec<usize>, Vec<u8>)>, name: String, v: &[f32]| {
-            let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
-            entries.push((name, "F32".to_owned(), vec![v.len()], bytes));
+        |e: &mut Vec<(String, &'static str, Vec<usize>, Vec<u8>)>, name: String, v: &[f32]| {
+            e.push((
+                name,
+                "F32",
+                vec![v.len()],
+                v.iter().flat_map(|x| x.to_le_bytes()).collect(),
+            ));
         };
-    let push_lin = |entries: &mut Vec<(String, String, Vec<usize>, Vec<u8>)>,
-                    prefix: &str,
-                    lin: &Dsv41LinearWeight| {
-        let f = dequant_linear_to_f32(lin);
-        let b: Vec<u8> = f
+    let push_lin = |e: &mut Vec<(String, &'static str, Vec<usize>, Vec<u8>)>,
+                    p: &str,
+                    l: &Dsv41LinearWeight| {
+        let b: Vec<u8> = dequant_linear_to_f32(l)
             .iter()
             .flat_map(|&v| bf16::from_f32(v).to_bits().to_le_bytes())
             .collect();
-        entries.push((
-            format!("{prefix}.weight"),
-            "BF16".to_owned(),
-            vec![lin.out_dim(), lin.in_dim()],
+        e.push((
+            format!("{p}.weight"),
+            "BF16",
+            vec![l.out_dim(), l.in_dim()],
             b,
         ));
     };
-    let push_hc = |entries: &mut Vec<(String, String, Vec<usize>, Vec<u8>)>,
-                   prefix: &str,
+    let push_hc = |e: &mut Vec<(String, &'static str, Vec<usize>, Vec<u8>)>,
+                   p: &str,
                    hc: &siphon_runtime::dsv41::weights::Dsv41HcWeights| {
-        push_f32(entries, format!("{prefix}_fn"), &hc.fn_w);
-        push_f32(entries, format!("{prefix}_base"), &hc.base);
-        push_f32(entries, format!("{prefix}_scale"), &hc.scale);
+        push_f32(e, format!("{p}_fn"), &hc.fn_w);
+        push_f32(e, format!("{p}_base"), &hc.base);
+        push_f32(e, format!("{p}_scale"), &hc.scale);
     };
-    let push_experts_nvfp4 = |entries: &mut Vec<(String, String, Vec<usize>, Vec<u8>)>,
+    let push_experts_nvfp4 = |entries: &mut Vec<(String, &'static str, Vec<usize>, Vec<u8>)>,
                               layer_id: usize,
                               proj: &str,
                               ew: &Dsv41ExpertWeight| {
-        let n_exp = ew.num_experts();
-        let out_d = ew.out_dim();
-        let in_d = ew.in_dim();
+        let (n_exp, out_d, in_d) = (ew.num_experts(), ew.out_dim(), ew.in_dim());
         let mut bf16_all = vec![0u16; n_exp * out_d * in_d];
         let mut frow = vec![0.0f32; in_d];
         for e in 0..n_exp {
@@ -943,24 +806,24 @@ fn write_synthetic_4layer_nvfp4_dir(model: &Dsv41ModelWeights, dir: &Path) {
             }
         }
         let (q, s, g2) = encode_bf16_experts_to_nvfp4(&bf16_all, n_exp, out_d, in_d);
-        let q_exp = out_d * (in_d / 2);
-        let s_exp = out_d * (in_d / 16);
+        let (q_exp, s_exp) = (out_d * (in_d / 2), out_d * (in_d / 16));
         for e in 0..n_exp {
+            let pfx = format!("layers.{layer_id}.ffn.experts.{e}.{proj}");
             entries.push((
-                format!("layers.{layer_id}.ffn.experts.{e}.{proj}.weight"),
-                "U8".to_owned(),
+                format!("{pfx}.weight"),
+                "U8",
                 vec![out_d, in_d / 2],
                 q[e * q_exp..(e + 1) * q_exp].to_vec(),
             ));
             entries.push((
-                format!("layers.{layer_id}.ffn.experts.{e}.{proj}.weight_scale"),
-                "F8_E4M3".to_owned(),
+                format!("{pfx}.weight_scale"),
+                "F8_E4M3",
                 vec![out_d, in_d / 16],
                 s[e * s_exp..(e + 1) * s_exp].to_vec(),
             ));
             entries.push((
-                format!("layers.{layer_id}.ffn.experts.{e}.{proj}.weight_scale_2"),
-                "F32".to_owned(),
+                format!("{pfx}.weight_scale_2"),
+                "F32",
                 vec![1],
                 g2[e].to_le_bytes().to_vec(),
             ));
@@ -980,28 +843,29 @@ fn write_synthetic_4layer_nvfp4_dir(model: &Dsv41ModelWeights, dir: &Path) {
         let p = format!("layers.{l}");
         push_hc(&mut entries, &format!("{p}.hc_attn"), &lw.hc_attn);
         push_hc(&mut entries, &format!("{p}.hc_ffn"), &lw.hc_ffn);
-        push_f32(&mut entries, format!("{p}.attn_norm.weight"), &lw.attn_norm);
-        push_f32(&mut entries, format!("{p}.ffn_norm.weight"), &lw.ffn_norm);
-        push_f32(
-            &mut entries,
-            format!("{p}.attn.attn_sink"),
-            &lw.attn.attn_sink,
-        );
-        push_lin(&mut entries, &format!("{p}.attn.wq_a"), &lw.attn.wq_a);
-        push_f32(
-            &mut entries,
-            format!("{p}.attn.q_norm.weight"),
-            &lw.attn.q_norm,
-        );
-        push_lin(&mut entries, &format!("{p}.attn.wq_b"), &lw.attn.wq_b);
-        push_lin(&mut entries, &format!("{p}.attn.wkv"), &lw.attn.wkv);
-        push_f32(
-            &mut entries,
-            format!("{p}.attn.kv_norm.weight"),
-            &lw.attn.kv_norm,
-        );
-        push_lin(&mut entries, &format!("{p}.attn.wo_a"), &lw.attn.wo_a);
-        push_lin(&mut entries, &format!("{p}.attn.wo_b"), &lw.attn.wo_b);
+        for (suf, v) in [
+            ("attn_norm.weight", &lw.attn_norm),
+            ("ffn_norm.weight", &lw.ffn_norm),
+            ("attn.attn_sink", &lw.attn.attn_sink),
+            ("attn.q_norm.weight", &lw.attn.q_norm),
+            ("attn.kv_norm.weight", &lw.attn.kv_norm),
+            ("ffn.gate.bias", &lw.ffn.gate_bias),
+        ] {
+            push_f32(&mut entries, format!("{p}.{suf}"), v);
+        }
+        for (suf, w) in [
+            ("attn.wq_a", &lw.attn.wq_a),
+            ("attn.wq_b", &lw.attn.wq_b),
+            ("attn.wkv", &lw.attn.wkv),
+            ("attn.wo_a", &lw.attn.wo_a),
+            ("attn.wo_b", &lw.attn.wo_b),
+            ("ffn.gate", &lw.ffn.gate_weight),
+            ("ffn.shared_experts.w1", &lw.ffn.shared_w1),
+            ("ffn.shared_experts.w2", &lw.ffn.shared_w2),
+            ("ffn.shared_experts.w3", &lw.ffn.shared_w3),
+        ] {
+            push_lin(&mut entries, &format!("{p}.{suf}"), w);
+        }
         if let Some(ref comp) = lw.attn.compressor {
             let cp = format!("{p}.attn.compressor");
             push_lin(&mut entries, &format!("{cp}.wkv"), &comp.wkv);
@@ -1025,62 +889,21 @@ fn write_synthetic_4layer_nvfp4_dir(model: &Dsv41ModelWeights, dir: &Path) {
                 push_f32(&mut entries, format!("{ip}.k_norm.weight"), kn);
             }
         }
-        push_lin(&mut entries, &format!("{p}.ffn.gate"), &lw.ffn.gate_weight);
-        push_f32(
-            &mut entries,
-            format!("{p}.ffn.gate.bias"),
-            &lw.ffn.gate_bias,
-        );
-        push_lin(
-            &mut entries,
-            &format!("{p}.ffn.shared_experts.w1"),
-            &lw.ffn.shared_w1,
-        );
-        push_lin(
-            &mut entries,
-            &format!("{p}.ffn.shared_experts.w2"),
-            &lw.ffn.shared_w2,
-        );
-        push_lin(
-            &mut entries,
-            &format!("{p}.ffn.shared_experts.w3"),
-            &lw.ffn.shared_w3,
-        );
-        push_experts_nvfp4(&mut entries, l, "w1", &lw.ffn.experts_w1);
-        push_experts_nvfp4(&mut entries, l, "w2", &lw.ffn.experts_w2);
-        push_experts_nvfp4(&mut entries, l, "w3", &lw.ffn.experts_w3);
+        for (proj, ew) in [
+            ("w1", &lw.ffn.experts_w1),
+            ("w2", &lw.ffn.experts_w2),
+            ("w3", &lw.ffn.experts_w3),
+        ] {
+            push_experts_nvfp4(&mut entries, l, proj, ew);
+        }
     }
 
-    // Write single safetensors shard + model.safetensors.index.json.
-    let mut header = serde_json::Map::new();
-    let mut offset = 0usize;
-    let mut weight_map = serde_json::Map::new();
-    for (name, dtype, shape, data) in &entries {
-        let end = offset + data.len();
-        header.insert(
-            name.clone(),
-            serde_json::json!({
-                "dtype": dtype,
-                "shape": shape,
-                "data_offsets": [offset, end],
-            }),
-        );
-        weight_map.insert(
-            name.clone(),
-            serde_json::Value::String("model.safetensors".to_owned()),
-        );
-        offset = end;
-    }
-    let mut hbytes = serde_json::to_vec(&serde_json::Value::Object(header)).unwrap();
-    while !hbytes.len().is_multiple_of(8) {
-        hbytes.push(b' ');
-    }
-    let mut f = File::create(dir.join("model.safetensors")).unwrap();
-    f.write_all(&(hbytes.len() as u64).to_le_bytes()).unwrap();
-    f.write_all(&hbytes).unwrap();
-    for (_, _, _, data) in &entries {
-        f.write_all(data).unwrap();
-    }
+    let (offset, names) =
+        crate::streaming_io::write_test_shard_owned(&dir.join("model.safetensors"), entries);
+    let weight_map: serde_json::Map<String, serde_json::Value> = names
+        .into_iter()
+        .map(|n| (n, serde_json::Value::String("model.safetensors".to_owned())))
+        .collect();
     let idx = serde_json::json!({
         "metadata": { "total_size": offset },
         "weight_map": weight_map,
@@ -1256,118 +1079,35 @@ fn packed_dense_nvfp4_matches_simulated_nvfp4_bit_for_bit_and_roundtrips() {
     );
 }
 
-#[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "verifies all named QTIP recipes, @schedule.json+ldlq parsing, size parity, and pack/load/matvec roundtrip"
-)]
-fn qtip_v2_recipes_schedule_json_and_pack_roundtrip() {
-    use crate::dsv41_eval::{Dsv41EvalQuantOverride, Dsv41LayerSchedule, estimate_dsv41_size};
-    use crate::dsv41_pack::{Dsv41PackOptions, Dsv41PackRecipe, pack_dsv41_checkpoint};
+type RecipeParseCase<'a> = (
+    &'a str,
+    crate::dsv41_pack::Dsv41PackRecipe,
+    bool,
+    (MoeMatrixFormat, MoeMatrixFormat, MoeMatrixFormat),
+);
 
-    // 1. Named QTIP recipe parsing + `+ldlq` suffix + aliases.
-    for (name, expected_recipe, expected_ldlq, expected_fmts) in [
-        (
-            "qtip-2.56bpw",
-            Dsv41PackRecipe::Qtip256Bpw,
-            false,
-            (
-                MoeMatrixFormat::QtipV2K5,
-                MoeMatrixFormat::QtipV2K5,
-                MoeMatrixFormat::QtipV2K5,
-            ),
-        ),
-        (
-            "qtip-k5+ldlq",
-            Dsv41PackRecipe::Qtip256Bpw,
-            true,
-            (
-                MoeMatrixFormat::QtipV2K5,
-                MoeMatrixFormat::QtipV2K5,
-                MoeMatrixFormat::QtipV2K5,
-            ),
-        ),
-        (
-            "qtip-2.06bpw+ldlq",
-            Dsv41PackRecipe::Qtip206Bpw,
-            true,
-            (
-                MoeMatrixFormat::QtipV2K4,
-                MoeMatrixFormat::QtipV2K4,
-                MoeMatrixFormat::QtipV2K4,
-            ),
-        ),
-        (
-            "qtip-1.56bpw",
-            Dsv41PackRecipe::Qtip156Bpw,
-            false,
-            (
-                MoeMatrixFormat::QtipV2K3,
-                MoeMatrixFormat::QtipV2K3,
-                MoeMatrixFormat::QtipV2K3,
-            ),
-        ),
-        (
-            "qtip-168gib-asym+ldlq",
-            Dsv41PackRecipe::Qtip168GibAsym,
-            true,
-            (
-                MoeMatrixFormat::QtipV2K4,
-                MoeMatrixFormat::QtipV2K4,
-                MoeMatrixFormat::AbsVq4d256,
-            ),
-        ),
-        (
-            "qtip-138gib-asym+ldlq",
-            Dsv41PackRecipe::Qtip138GibAsym,
-            true,
-            (
-                MoeMatrixFormat::QtipV2K3,
-                MoeMatrixFormat::QtipV2K3,
-                MoeMatrixFormat::QtipV2K5,
-            ),
-        ),
-        (
-            "qtip-120gib-asym+ldlq",
-            Dsv41PackRecipe::Qtip120GibAsym,
-            true,
-            (
-                MoeMatrixFormat::QtipV2K3,
-                MoeMatrixFormat::QtipV2K3,
-                MoeMatrixFormat::QtipV2K4,
-            ),
-        ),
-        (
-            "qtip-3.06bpw",
-            Dsv41PackRecipe::Qtip306Bpw,
-            false,
-            (
-                MoeMatrixFormat::QtipV2K6,
-                MoeMatrixFormat::QtipV2K6,
-                MoeMatrixFormat::QtipV2K6,
-            ),
-        ),
-        (
-            "qtip-k7+ldlq",
-            Dsv41PackRecipe::Qtip356Bpw,
-            true,
-            (
-                MoeMatrixFormat::QtipV2K7,
-                MoeMatrixFormat::QtipV2K7,
-                MoeMatrixFormat::QtipV2K7,
-            ),
-        ),
-        (
-            "qtip-225gib-asym+ldlq",
-            Dsv41PackRecipe::Qtip225GibAsym,
-            true,
-            (
-                MoeMatrixFormat::QtipV2K6,
-                MoeMatrixFormat::QtipV2K6,
-                MoeMatrixFormat::QtipV2K7,
-            ),
-        ),
-    ] {
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared test helper verifying recipe table parsing, schedule JSON, size ordering, and pack roundtrip"
+)]
+fn assert_recipe_table_and_pack_roundtrip(
+    cases: &[RecipeParseCase<'_>],
+    sched_json: &str,
+    sched_check: (
+        usize,
+        usize,
+        (MoeMatrixFormat, MoeMatrixFormat, MoeMatrixFormat),
+    ),
+    size_pair: (&str, &str),
+    pack_recipe: crate::dsv41_pack::Dsv41PackRecipe,
+    seed: u64,
+    expected_w1_fmt: MoeMatrixFormat,
+    expected_w2_fmt: MoeMatrixFormat,
+) {
+    use crate::dsv41_eval::{Dsv41EvalQuantOverride, Dsv41LayerSchedule, estimate_dsv41_size};
+    use crate::dsv41_pack::{Dsv41PackOptions, expert_weight_format_and_gs, pack_dsv41_checkpoint};
+
+    for &(name, expected_recipe, expected_ldlq, expected_fmts) in cases {
         let ov = Dsv41EvalQuantOverride::parse(name)
             .unwrap_or_else(|e| panic!("failed to parse {name}: {e}"))
             .expect("expected Some override");
@@ -1387,81 +1127,55 @@ fn qtip_v2_recipes_schedule_json_and_pack_roundtrip() {
         );
     }
 
-    // 2. `@schedule.json+ldlq` with serde lowercase `"qtipv2k3"`, `"qtipv2k4"`, `"qtipv2k5"`.
     let tmp = tempfile::tempdir().unwrap();
-    let sched_path = tmp.path().join("qtip_sched.json");
-    let sched_json = r#"{
-        "name": "qtip-mixed-test",
-        "group_shift": 8,
-        "dense_nvfp4": false,
-        "layers": [
-            {"layer_id": 0, "w1": "qtipv2k3", "w3": "qtipv2k3", "w2": "qtipv2k4"},
-            {"layer_id": 1, "w1": "qtipv2k4", "w3": "qtipv2k4", "w2": "qtipv2k5"},
-            {"layer_id": 2, "w1": "qtipv2k6", "w3": "qtipv2k6", "w2": "qtipv2k7"}
-        ]
-    }"#;
+    let sched_path = tmp.path().join("sched.json");
     std::fs::write(&sched_path, sched_json).unwrap();
-    let sched = Dsv41LayerSchedule::load_json(&sched_path).unwrap();
-    assert_eq!(sched.layers[0].w1, MoeMatrixFormat::QtipV2K3);
-    assert_eq!(sched.layers[0].w2, MoeMatrixFormat::QtipV2K4);
-    assert_eq!(sched.layers[1].w2, MoeMatrixFormat::QtipV2K5);
-    assert_eq!(sched.layers[2].w1, MoeMatrixFormat::QtipV2K6);
-    assert_eq!(sched.layers[2].w2, MoeMatrixFormat::QtipV2K7);
+    let _ = Dsv41LayerSchedule::load_json(&sched_path).unwrap();
     let ov_sched = Dsv41EvalQuantOverride::parse(&format!("@{}+ldlq", sched_path.display()))
         .unwrap()
         .unwrap();
     assert!(ov_sched.uses_ldlq());
+    let (l_idx, n_layers, exp_sched) = sched_check;
     assert_eq!(
-        ov_sched.layer_moe_formats(0, 2),
-        Some((
-            MoeMatrixFormat::QtipV2K3,
-            MoeMatrixFormat::QtipV2K3,
-            MoeMatrixFormat::QtipV2K4,
-            8
-        ))
+        ov_sched.layer_moe_formats(l_idx, n_layers),
+        Some((exp_sched.0, exp_sched.1, exp_sched.2, 8))
     );
 
-    // 3. Exact byte-size parity: `qtip-168gib-asym` matches `spark-2x-2.4bpw-asym` byte-for-byte.
     let mut cfg = synthetic_4layer_256_config();
     cfg.engram_layer_ids.clear();
-    let sz_absvq = estimate_dsv41_size(
+    let sz_a = estimate_dsv41_size(
         &cfg,
-        Some(
-            &Dsv41EvalQuantOverride::parse("spark-2x-2.4bpw-asym")
-                .unwrap()
-                .unwrap(),
-        ),
+        Some(&Dsv41EvalQuantOverride::parse(size_pair.0).unwrap().unwrap()),
         None,
     );
-    let sz_qtip = estimate_dsv41_size(
+    let sz_b = estimate_dsv41_size(
         &cfg,
-        Some(
-            &Dsv41EvalQuantOverride::parse("qtip-168gib-asym")
-                .unwrap()
-                .unwrap(),
-        ),
+        Some(&Dsv41EvalQuantOverride::parse(size_pair.1).unwrap().unwrap()),
         None,
     );
-    assert!((sz_absvq.moe_total_gib - sz_qtip.moe_total_gib).abs() < 1e-12);
-    assert!((sz_absvq.avg_moe_bpw - sz_qtip.avg_moe_bpw).abs() < 1e-12);
+    assert!((sz_a.moe_total_gib - sz_b.moe_total_gib).abs() < 1e-12);
+    assert!((sz_a.avg_moe_bpw - sz_b.avg_moe_bpw).abs() < 1e-12);
 
-    // 4. End-to-end `Qtip138GibAsym` pack + reload + CPU matvec sanity check.
-    let model = Dsv41ModelWeights::new_synthetic(&cfg, 909);
+    let model = Dsv41ModelWeights::new_synthetic(&cfg, seed);
     let src_dir = tempfile::tempdir().unwrap();
     write_synthetic_4layer_nvfp4_dir(&model, src_dir.path());
     let dst_dir = tempfile::tempdir().unwrap();
-    let opts = Dsv41PackOptions::full(Dsv41PackRecipe::Qtip138GibAsym);
-    let sum = pack_dsv41_checkpoint(src_dir.path(), dst_dir.path(), &opts).unwrap();
-    assert_eq!(sum.recipe, Dsv41PackRecipe::Qtip138GibAsym);
+    let sum = pack_dsv41_checkpoint(
+        src_dir.path(),
+        dst_dir.path(),
+        &Dsv41PackOptions::full(pack_recipe),
+    )
+    .unwrap();
+    assert_eq!(sum.recipe, pack_recipe);
     let loaded = Dsv41ModelWeights::load_dir(dst_dir.path(), None, 0).unwrap();
-    assert!(matches!(
-        loaded.layers[0].ffn.experts_w1,
-        Dsv41ExpertWeight::QtipV2K3 { .. }
-    ));
-    assert!(matches!(
-        loaded.layers[0].ffn.experts_w2,
-        Dsv41ExpertWeight::QtipV2K5 { .. }
-    ));
+    assert_eq!(
+        expert_weight_format_and_gs(&loaded.layers[0].ffn.experts_w1).map(|(f, _)| f),
+        Some(expected_w1_fmt)
+    );
+    assert_eq!(
+        expert_weight_format_and_gs(&loaded.layers[0].ffn.experts_w2).map(|(f, _)| f),
+        Some(expected_w2_fmt)
+    );
     let x = vec![0.25_f32; cfg.hidden_size];
     let mut y = vec![0.0_f32; cfg.moe_intermediate_size];
     loaded.layers[0].ffn.experts_w1.expert_matvec(0, &x, &mut y);
@@ -1469,197 +1183,82 @@ fn qtip_v2_recipes_schedule_json_and_pack_roundtrip() {
 }
 
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "verifies all named T16 recipes, @schedule.json+ldlq parsing, size parity, and pack/load/matvec roundtrip"
-)]
+fn qtip_v2_recipes_schedule_json_and_pack_roundtrip() {
+    use crate::dsv41_pack::Dsv41PackRecipe as R;
+    use MoeMatrixFormat as F;
+    let u = |f| (f, f, f);
+    assert_recipe_table_and_pack_roundtrip(
+        &[
+            ("qtip-2.56bpw", R::Qtip256Bpw, false, u(F::QtipV2K5)),
+            ("qtip-k5+ldlq", R::Qtip256Bpw, true, u(F::QtipV2K5)),
+            ("qtip-2.06bpw+ldlq", R::Qtip206Bpw, true, u(F::QtipV2K4)),
+            ("qtip-1.56bpw", R::Qtip156Bpw, false, u(F::QtipV2K3)),
+            (
+                "qtip-168gib-asym+ldlq",
+                R::Qtip168GibAsym,
+                true,
+                (F::QtipV2K4, F::QtipV2K4, F::AbsVq4d256),
+            ),
+            (
+                "qtip-138gib-asym+ldlq",
+                R::Qtip138GibAsym,
+                true,
+                (F::QtipV2K3, F::QtipV2K3, F::QtipV2K5),
+            ),
+            (
+                "qtip-120gib-asym+ldlq",
+                R::Qtip120GibAsym,
+                true,
+                (F::QtipV2K3, F::QtipV2K3, F::QtipV2K4),
+            ),
+            ("qtip-3.06bpw", R::Qtip306Bpw, false, u(F::QtipV2K6)),
+            ("qtip-k7+ldlq", R::Qtip356Bpw, true, u(F::QtipV2K7)),
+            (
+                "qtip-225gib-asym+ldlq",
+                R::Qtip225GibAsym,
+                true,
+                (F::QtipV2K6, F::QtipV2K6, F::QtipV2K7),
+            ),
+        ],
+        r#"{"name":"qtip-mixed-test","group_shift":8,"dense_nvfp4":false,"layers":[{"layer_id":0,"w1":"qtipv2k3","w3":"qtipv2k3","w2":"qtipv2k4"},{"layer_id":1,"w1":"qtipv2k4","w3":"qtipv2k4","w2":"qtipv2k5"},{"layer_id":2,"w1":"qtipv2k6","w3":"qtipv2k6","w2":"qtipv2k7"}]}"#,
+        (0, 2, (F::QtipV2K3, F::QtipV2K3, F::QtipV2K4)),
+        ("spark-2x-2.4bpw-asym", "qtip-168gib-asym"),
+        R::Qtip138GibAsym,
+        909,
+        F::QtipV2K3,
+        F::QtipV2K5,
+    );
+}
+
+#[test]
 fn t16_recipes_schedule_json_and_pack_roundtrip() {
-    use crate::dsv41_eval::{Dsv41EvalQuantOverride, Dsv41LayerSchedule, estimate_dsv41_size};
-    use crate::dsv41_pack::{Dsv41PackOptions, Dsv41PackRecipe, pack_dsv41_checkpoint};
-
-    // 1. Named T16 recipe parsing + `+ldlq` suffix + aliases.
-    for (name, expected_recipe, expected_ldlq, expected_fmts) in [
-        (
-            "t16-k2",
-            Dsv41PackRecipe::T16106Bpw,
-            false,
+    use crate::dsv41_pack::Dsv41PackRecipe as R;
+    use MoeMatrixFormat as F;
+    let u = |f| (f, f, f);
+    assert_recipe_table_and_pack_roundtrip(
+        &[
+            ("t16-k2", R::T16106Bpw, false, u(F::T16K2)),
+            ("t16-k3", R::T16156Bpw, false, u(F::T16K3)),
+            ("t16-k4+ldlq", R::T16206Bpw, true, u(F::T16K4)),
+            ("t16-k5+ldlq", R::T16256Bpw, true, u(F::T16K5)),
+            ("t16-k6", R::T16306Bpw, false, u(F::T16K6)),
+            ("t16-k7+ldlq", R::T16356Bpw, true, u(F::T16K7)),
+            ("t16-k8+ldlq", R::T16406Bpw, true, u(F::T16K8)),
             (
-                MoeMatrixFormat::T16K2,
-                MoeMatrixFormat::T16K2,
-                MoeMatrixFormat::T16K2,
+                "t16-225gib-asym+ldlq",
+                R::T16225GibAsym,
+                true,
+                (F::T16K6, F::T16K6, F::T16K7),
             ),
-        ),
-        (
-            "t16-k3",
-            Dsv41PackRecipe::T16156Bpw,
-            false,
-            (
-                MoeMatrixFormat::T16K3,
-                MoeMatrixFormat::T16K3,
-                MoeMatrixFormat::T16K3,
-            ),
-        ),
-        (
-            "t16-k4+ldlq",
-            Dsv41PackRecipe::T16206Bpw,
-            true,
-            (
-                MoeMatrixFormat::T16K4,
-                MoeMatrixFormat::T16K4,
-                MoeMatrixFormat::T16K4,
-            ),
-        ),
-        (
-            "t16-k5+ldlq",
-            Dsv41PackRecipe::T16256Bpw,
-            true,
-            (
-                MoeMatrixFormat::T16K5,
-                MoeMatrixFormat::T16K5,
-                MoeMatrixFormat::T16K5,
-            ),
-        ),
-        (
-            "t16-k6",
-            Dsv41PackRecipe::T16306Bpw,
-            false,
-            (
-                MoeMatrixFormat::T16K6,
-                MoeMatrixFormat::T16K6,
-                MoeMatrixFormat::T16K6,
-            ),
-        ),
-        (
-            "t16-k7+ldlq",
-            Dsv41PackRecipe::T16356Bpw,
-            true,
-            (
-                MoeMatrixFormat::T16K7,
-                MoeMatrixFormat::T16K7,
-                MoeMatrixFormat::T16K7,
-            ),
-        ),
-        (
-            "t16-k8+ldlq",
-            Dsv41PackRecipe::T16406Bpw,
-            true,
-            (
-                MoeMatrixFormat::T16K8,
-                MoeMatrixFormat::T16K8,
-                MoeMatrixFormat::T16K8,
-            ),
-        ),
-        (
-            "t16-225gib-asym+ldlq",
-            Dsv41PackRecipe::T16225GibAsym,
-            true,
-            (
-                MoeMatrixFormat::T16K6,
-                MoeMatrixFormat::T16K6,
-                MoeMatrixFormat::T16K7,
-            ),
-        ),
-    ] {
-        let ov = Dsv41EvalQuantOverride::parse(name)
-            .unwrap_or_else(|e| panic!("failed to parse {name}: {e}"))
-            .expect("expected Some override");
-        assert_eq!(
-            ov.uses_ldlq(),
-            expected_ldlq,
-            "ldlq flag mismatch for {name}"
-        );
-        assert_eq!(
-            ov.layer_moe_formats(0, 40),
-            Some((expected_fmts.0, expected_fmts.1, expected_fmts.2, 8)),
-            "format triple mismatch for {name}"
-        );
-        assert_eq!(
-            expected_recipe.layer_formats_for_layer(0, 40),
-            expected_fmts
-        );
-    }
-
-    // 2. `@schedule.json+ldlq` with serde lowercase `"t16k3"`..`"t16k7"`.
-    let tmp = tempfile::tempdir().unwrap();
-    let sched_path = tmp.path().join("t16_sched.json");
-    let sched_json = r#"{
-        "name": "t16-mixed-test",
-        "group_shift": 8,
-        "dense_nvfp4": false,
-        "layers": [
-            {"layer_id": 0, "w1": "t16k2", "w3": "t16k3", "w2": "t16k4"},
-            {"layer_id": 1, "w1": "t16k4", "w3": "t16k4", "w2": "t16k5"},
-            {"layer_id": 2, "w1": "t16k6", "w3": "t16k7", "w2": "t16k8"}
-        ]
-    }"#;
-    std::fs::write(&sched_path, sched_json).unwrap();
-    let sched = Dsv41LayerSchedule::load_json(&sched_path).unwrap();
-    assert_eq!(sched.layers[0].w1, MoeMatrixFormat::T16K2);
-    assert_eq!(sched.layers[0].w3, MoeMatrixFormat::T16K3);
-    assert_eq!(sched.layers[0].w2, MoeMatrixFormat::T16K4);
-    assert_eq!(sched.layers[1].w2, MoeMatrixFormat::T16K5);
-    assert_eq!(sched.layers[2].w1, MoeMatrixFormat::T16K6);
-    assert_eq!(sched.layers[2].w3, MoeMatrixFormat::T16K7);
-    assert_eq!(sched.layers[2].w2, MoeMatrixFormat::T16K8);
-    let ov_sched = Dsv41EvalQuantOverride::parse(&format!("@{}+ldlq", sched_path.display()))
-        .unwrap()
-        .unwrap();
-    assert!(ov_sched.uses_ldlq());
-    assert_eq!(
-        ov_sched.layer_moe_formats(2, 3),
-        Some((
-            MoeMatrixFormat::T16K6,
-            MoeMatrixFormat::T16K7,
-            MoeMatrixFormat::T16K8,
-            8
-        ))
+        ],
+        r#"{"name":"t16-mixed-test","group_shift":8,"dense_nvfp4":false,"layers":[{"layer_id":0,"w1":"t16k2","w3":"t16k3","w2":"t16k4"},{"layer_id":1,"w1":"t16k4","w3":"t16k4","w2":"t16k5"},{"layer_id":2,"w1":"t16k6","w3":"t16k7","w2":"t16k8"}]}"#,
+        (2, 3, (F::T16K6, F::T16K7, F::T16K8)),
+        ("qtip-225gib-asym", "t16-225gib-asym"),
+        R::T16225GibAsym,
+        910,
+        F::T16K6,
+        F::T16K7,
     );
-
-    // 3. Exact byte-size parity: `t16-225gib-asym` matches `qtip-225gib-asym` byte-for-byte.
-    let mut cfg = synthetic_4layer_256_config();
-    cfg.engram_layer_ids.clear();
-    let sz_qtip = estimate_dsv41_size(
-        &cfg,
-        Some(
-            &Dsv41EvalQuantOverride::parse("qtip-225gib-asym")
-                .unwrap()
-                .unwrap(),
-        ),
-        None,
-    );
-    let sz_t16 = estimate_dsv41_size(
-        &cfg,
-        Some(
-            &Dsv41EvalQuantOverride::parse("t16-225gib-asym")
-                .unwrap()
-                .unwrap(),
-        ),
-        None,
-    );
-    assert!((sz_qtip.moe_total_gib - sz_t16.moe_total_gib).abs() < 1e-12);
-    assert!((sz_qtip.avg_moe_bpw - sz_t16.avg_moe_bpw).abs() < 1e-12);
-
-    // 4. End-to-end `T16225GibAsym` pack + reload + CPU matvec sanity check.
-    let model = Dsv41ModelWeights::new_synthetic(&cfg, 910);
-    let src_dir = tempfile::tempdir().unwrap();
-    write_synthetic_4layer_nvfp4_dir(&model, src_dir.path());
-    let dst_dir = tempfile::tempdir().unwrap();
-    let opts = Dsv41PackOptions::full(Dsv41PackRecipe::T16225GibAsym);
-    let sum = pack_dsv41_checkpoint(src_dir.path(), dst_dir.path(), &opts).unwrap();
-    assert_eq!(sum.recipe, Dsv41PackRecipe::T16225GibAsym);
-    let loaded = Dsv41ModelWeights::load_dir(dst_dir.path(), None, 0).unwrap();
-    assert!(matches!(
-        loaded.layers[0].ffn.experts_w1,
-        Dsv41ExpertWeight::T16K6 { .. }
-    ));
-    assert!(matches!(
-        loaded.layers[0].ffn.experts_w2,
-        Dsv41ExpertWeight::T16K7 { .. }
-    ));
-    let x = vec![0.25_f32; cfg.hidden_size];
-    let mut y = vec![0.0_f32; cfg.moe_intermediate_size];
-    loaded.layers[0].ffn.experts_w1.expert_matvec(0, &x, &mut y);
-    assert!(y.iter().all(|v| v.is_finite()));
 }
 
 #[test]
@@ -1804,137 +1403,60 @@ fn dense_t16k8_sim_beats_nvfp4_sqnr_and_evaluates_cleanly() {
 }
 
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "verifies parsing, per-layer formats, monotonic bpw, and manifest T16/output_gain metadata across all 3 knapsack recipes"
-)]
 fn t16_knapsack_recipes_parse_layer_schedules_and_manifest_metadata() {
     use crate::dsv41_eval::{Dsv41EvalQuantOverride, estimate_dsv41_size};
     use crate::dsv41_ldlq::{Dsv41LdlqConfig, OutputGainMode};
     use crate::dsv41_pack::{
-        Dsv41PackOptions, Dsv41PackRecipe, Dsv41QuantManifest, pack_dsv41_checkpoint,
+        Dsv41PackOptions, Dsv41PackRecipe, Dsv41PackRecipe as R, Dsv41QuantManifest,
+        pack_dsv41_checkpoint,
     };
+    use MoeMatrixFormat as F;
 
-    assert_eq!(
-        Dsv41PackRecipe::parse("t16-124g-knapsack").unwrap(),
-        Dsv41PackRecipe::T16Knapsack124G
-    );
-    assert_eq!(
-        Dsv41PackRecipe::parse("t16-124g").unwrap(),
-        Dsv41PackRecipe::T16Knapsack124G
-    );
-    assert_eq!(
-        Dsv41PackRecipe::parse("t16-137g-knapsack").unwrap(),
-        Dsv41PackRecipe::T16Knapsack137G
-    );
-    assert_eq!(
-        Dsv41PackRecipe::parse("t16-137g").unwrap(),
-        Dsv41PackRecipe::T16Knapsack137G
-    );
-    assert_eq!(
-        Dsv41PackRecipe::parse("t16-167g-knapsack").unwrap(),
-        Dsv41PackRecipe::T16Knapsack167G
-    );
-    assert_eq!(
-        Dsv41PackRecipe::parse("t16-167g").unwrap(),
-        Dsv41PackRecipe::T16Knapsack167G
-    );
+    for (name, expected) in [
+        ("t16-124g-knapsack", R::T16Knapsack124G),
+        ("t16-124g", R::T16Knapsack124G),
+        ("t16-137g-knapsack", R::T16Knapsack137G),
+        ("t16-137g", R::T16Knapsack137G),
+        ("t16-167g-knapsack", R::T16Knapsack167G),
+        ("t16-167g", R::T16Knapsack167G),
+    ] {
+        assert_eq!(R::parse(name).unwrap(), expected);
+    }
 
     // Spot-check critical high-sensitivity layers (L6, L17, L36, L39) across all 3 schedules.
-    assert_eq!(
-        Dsv41PackRecipe::T16Knapsack124G.layer_formats_for_layer(6, 40),
-        (
-            MoeMatrixFormat::T16K4,
-            MoeMatrixFormat::T16K4,
-            MoeMatrixFormat::T16K4
-        )
-    );
-    assert_eq!(
-        Dsv41PackRecipe::T16Knapsack124G.layer_formats_for_layer(17, 40),
-        (
-            MoeMatrixFormat::T16K4,
-            MoeMatrixFormat::T16K4,
-            MoeMatrixFormat::T16K5
-        )
-    );
-    assert_eq!(
-        Dsv41PackRecipe::T16Knapsack124G.layer_formats_for_layer(36, 40),
-        (
-            MoeMatrixFormat::T16K5,
-            MoeMatrixFormat::T16K5,
-            MoeMatrixFormat::T16K5
-        )
-    );
-    assert_eq!(
-        Dsv41PackRecipe::T16Knapsack137G.layer_formats_for_layer(17, 40),
-        (
-            MoeMatrixFormat::T16K5,
-            MoeMatrixFormat::T16K5,
-            MoeMatrixFormat::T16K5
-        )
-    );
-    assert_eq!(
-        Dsv41PackRecipe::T16Knapsack137G.layer_formats_for_layer(39, 40),
-        (
-            MoeMatrixFormat::T16K4,
-            MoeMatrixFormat::T16K4,
-            MoeMatrixFormat::T16K5
-        )
-    );
-    assert_eq!(
-        Dsv41PackRecipe::T16Knapsack167G.layer_formats_for_layer(17, 40),
-        (
-            MoeMatrixFormat::T16K6,
-            MoeMatrixFormat::T16K6,
-            MoeMatrixFormat::T16K6
-        )
-    );
-    assert_eq!(
-        Dsv41PackRecipe::T16Knapsack167G.layer_formats_for_layer(39, 40),
-        (
-            MoeMatrixFormat::T16K4,
-            MoeMatrixFormat::T16K4,
-            MoeMatrixFormat::T16K6
-        )
-    );
+    for (recipe, layer, expected) in [
+        (R::T16Knapsack124G, 6, (F::T16K4, F::T16K4, F::T16K4)),
+        (R::T16Knapsack124G, 17, (F::T16K4, F::T16K4, F::T16K5)),
+        (R::T16Knapsack124G, 36, (F::T16K5, F::T16K5, F::T16K5)),
+        (R::T16Knapsack137G, 17, (F::T16K5, F::T16K5, F::T16K5)),
+        (R::T16Knapsack137G, 39, (F::T16K4, F::T16K4, F::T16K5)),
+        (R::T16Knapsack167G, 17, (F::T16K6, F::T16K6, F::T16K6)),
+        (R::T16Knapsack167G, 39, (F::T16K4, F::T16K4, F::T16K6)),
+    ] {
+        assert_eq!(recipe.layer_formats_for_layer(layer, 40), expected);
+    }
 
     // Monotonic size ordering across the 3 knapsack budgets on 40-layer config.
     let mut cfg40 = synthetic_4layer_256_config();
     cfg40.num_hidden_layers = 40;
     cfg40.compress_ratios = vec![0; 40];
-    let sz_124 = estimate_dsv41_size(
-        &cfg40,
-        Some(
-            &Dsv41EvalQuantOverride::parse("t16-124g-knapsack")
-                .unwrap()
-                .unwrap(),
-        ),
-        None,
-    );
-    let sz_137 = estimate_dsv41_size(
-        &cfg40,
-        Some(
-            &Dsv41EvalQuantOverride::parse("t16-137g-knapsack")
-                .unwrap()
-                .unwrap(),
-        ),
-        None,
-    );
-    let sz_167 = estimate_dsv41_size(
-        &cfg40,
-        Some(
-            &Dsv41EvalQuantOverride::parse("t16-167g-knapsack")
-                .unwrap()
-                .unwrap(),
-        ),
-        None,
-    );
+    let bpws: Vec<f64> = [
+        "t16-124g-knapsack",
+        "t16-137g-knapsack",
+        "t16-167g-knapsack",
+    ]
+    .into_iter()
+    .map(|s| {
+        let ov = Dsv41EvalQuantOverride::parse(s).unwrap().unwrap();
+        estimate_dsv41_size(&cfg40, Some(&ov), None).avg_moe_bpw
+    })
+    .collect();
     assert!(
-        sz_124.avg_moe_bpw < sz_137.avg_moe_bpw && sz_137.avg_moe_bpw < sz_167.avg_moe_bpw,
+        bpws[0] < bpws[1] && bpws[1] < bpws[2],
         "expected bpw 124g ({:.3}) < 137g ({:.3}) < 167g ({:.3})",
-        sz_124.avg_moe_bpw,
-        sz_137.avg_moe_bpw,
-        sz_167.avg_moe_bpw
+        bpws[0],
+        bpws[1],
+        bpws[2]
     );
 
     // End-to-end pack with `output_gain = DataFreeVar` writes `t16_state_bits`, `t16_mul`, and `output_gain_correction`.

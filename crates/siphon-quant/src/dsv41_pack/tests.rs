@@ -1,239 +1,191 @@
 use super::*;
-#[cfg(any(target_os = "linux", target_os = "windows"))]
-use siphon_runtime::absvq::{ABSVQ_4D256_CB, ABSVQ_8D16_CB, ABSVQ_8D256_CB, ABSVQ_4096_CB};
 use siphon_runtime::engram::EngramDiskStore;
 
-fn write_test_shard(path: &Path, tensors: &[(&str, &str, Vec<usize>, Vec<u8>)]) {
-    let mut hdr = serde_json::Map::new();
-    let mut offset = 0usize;
-    for (name, dtype, shape, data) in tensors {
-        let end = offset + data.len();
-        hdr.insert(
-            (*name).to_owned(),
-            serde_json::json!({
-                "dtype": dtype,
-                "shape": shape,
-                "data_offsets": [offset, end],
-            }),
-        );
-        offset = end;
-    }
-    let mut hdr_bytes = serde_json::to_vec(&Value::Object(hdr)).unwrap();
-    while !hdr_bytes.len().is_multiple_of(8) {
-        hdr_bytes.push(b' ');
-    }
-    let mut f = File::create(path).unwrap();
-    f.write_all(&(hdr_bytes.len() as u64).to_le_bytes())
-        .unwrap();
-    f.write_all(&hdr_bytes).unwrap();
-    for (_, _, _, data) in tensors {
-        f.write_all(data).unwrap();
-    }
-    f.flush().unwrap();
+fn write_test_shard(path: &Path, tensors: Vec<(String, &str, Vec<usize>, Vec<u8>)>) -> Vec<String> {
+    crate::streaming_io::write_test_shard_owned(path, tensors).1
 }
 
-/// Synthesizes a tiny 4-layer, 2-expert DeepSeek-V4.1 checkpoint (hidden=256, moe_inter=256,
-/// engram on layer 1, MTP on mtp.0, vision stub, FP8-32x32-UE8M0 dense + ModelOpt NVFP4 experts).
 #[expect(
     clippy::too_many_lines,
-    reason = "builds a complete multi-shard synthetic DeepSeek-V4.1 fixture covering vision, embed, 4 layers, head, MTP, and Engram"
+    reason = "builds synthetic multi-shard DeepSeek-V4.1 checkpoint fixture for packer tests"
 )]
 fn create_synthetic_dsv41_checkpoint(dir: &Path) {
-    let hidden = 256usize;
-    let moe_inter = 256usize;
-    let vocab = 32usize;
-    let n_layers = 4usize;
-    let n_experts = 2usize;
-
+    let (hidden, moe_inter, vocab, n_layers, n_experts) = (256, 256, 32, 4, 2);
     let mut weight_map = BTreeMap::new();
-    let mut add_shard = |fname: &str, tensors: Vec<(&str, &str, Vec<usize>, Vec<u8>)>| {
-        let owned_names: Vec<String> = tensors.iter().map(|t| t.0.to_owned()).collect();
-        write_test_shard(&dir.join(fname), &tensors);
-        for n in owned_names {
+    let mut add_shard = |fname: &str, tensors: Vec<(String, &str, Vec<usize>, Vec<u8>)>| {
+        for n in write_test_shard(&dir.join(fname), tensors) {
             weight_map.insert(n, fname.to_owned());
         }
     };
 
-    // Shard 1: vision
+    let t = |n: String, dt: &'static str, sh: Vec<usize>, b: Vec<u8>| (n, dt, sh, b);
     add_shard(
         "model-00001-of-00009.safetensors",
-        vec![("vision.norm.weight", "BF16", vec![64], vec![0x80u8; 128])],
+        vec![t(
+            "vision.norm.weight".into(),
+            "BF16",
+            vec![64],
+            vec![0x80; 128],
+        )],
     );
-    // Shard 2: embed
     add_shard(
         "model-00002-of-00009.safetensors",
         vec![
-            (
-                "embed.weight",
+            t(
+                "embed.weight".into(),
                 "BF16",
                 vec![vocab, hidden],
-                vec![0x3Fu8; vocab * hidden * 2],
+                vec![0x3F; vocab * hidden * 2],
             ),
-            (
-                "image_start",
+            t(
+                "image_start".into(),
                 "BF16",
                 vec![hidden],
-                vec![0x00u8; hidden * 2],
+                vec![0x00; hidden * 2],
             ),
         ],
     );
-
-    // Shards 3..6: layers 0..4
     for l in 0..n_layers {
-        let mut ts: Vec<(String, &'static str, Vec<usize>, Vec<u8>)> = Vec::new();
-        // Untouched FP8 + UE8M0 dense attention & shared experts + BF16 norm + F32 mHC
-        ts.push((
-            format!("layers.{l}.attn_norm.weight"),
-            "BF16",
-            vec![hidden],
-            vec![0x80u8; hidden * 2],
-        ));
-        ts.push((
-            format!("layers.{l}.attn.wq_a.weight"),
-            "F8_E4M3",
-            vec![64, hidden],
-            vec![0x38u8; 64 * hidden],
-        ));
-        ts.push((
-            format!("layers.{l}.attn.wq_a.scale"),
-            "F8_E8M0",
-            vec![2, hidden / 32],
-            vec![127u8; 2 * (hidden / 32)],
-        ));
-        ts.push((
-            format!("layers.{l}.hc_attn_base"),
-            "F32",
-            vec![24],
-            vec![0u8; 24 * 4],
-        ));
-        ts.push((
-            format!("layers.{l}.ffn.gate.weight"),
-            "BF16",
-            vec![n_experts, hidden],
-            vec![0x3Cu8; n_experts * hidden * 2],
-        ));
-        ts.push((
-            format!("layers.{l}.ffn.shared_experts.w1.weight"),
-            "F8_E4M3",
-            vec![moe_inter, hidden],
-            vec![0x38u8; moe_inter * hidden],
-        ));
-        ts.push((
-            format!("layers.{l}.ffn.shared_experts.w1.scale"),
-            "F8_E8M0",
-            vec![moe_inter / 32, hidden / 32],
-            vec![127u8; (moe_inter / 32) * (hidden / 32)],
-        ));
-
-        // Routed NVFP4 experts
+        let mut ts = vec![
+            t(
+                format!("layers.{l}.attn_norm.weight"),
+                "BF16",
+                vec![hidden],
+                vec![0x80; hidden * 2],
+            ),
+            t(
+                format!("layers.{l}.attn.wq_a.weight"),
+                "F8_E4M3",
+                vec![64, hidden],
+                vec![0x38; 64 * hidden],
+            ),
+            t(
+                format!("layers.{l}.attn.wq_a.scale"),
+                "F8_E8M0",
+                vec![2, hidden / 32],
+                vec![127; 2 * (hidden / 32)],
+            ),
+            t(
+                format!("layers.{l}.hc_attn_base"),
+                "F32",
+                vec![24],
+                vec![0; 24 * 4],
+            ),
+            t(
+                format!("layers.{l}.ffn.gate.weight"),
+                "BF16",
+                vec![n_experts, hidden],
+                vec![0x3C; n_experts * hidden * 2],
+            ),
+            t(
+                format!("layers.{l}.ffn.shared_experts.w1.weight"),
+                "F8_E4M3",
+                vec![moe_inter, hidden],
+                vec![0x38; moe_inter * hidden],
+            ),
+            t(
+                format!("layers.{l}.ffn.shared_experts.w1.scale"),
+                "F8_E8M0",
+                vec![moe_inter / 32, hidden / 32],
+                vec![127; (moe_inter / 32) * (hidden / 32)],
+            ),
+        ];
         for e in 0..n_experts {
+            let gs2 = (0.5f32 + 0.25 * (e as f32)).to_le_bytes().to_vec();
             for (proj, rows, cols) in [
                 ("w1", moe_inter, hidden),
                 ("w3", moe_inter, hidden),
                 ("w2", hidden, moe_inter),
             ] {
+                let pfx = format!("layers.{l}.ffn.experts.{e}.{proj}");
                 let q_val = ((l * 17 + e * 5 + 3) & 0x77) as u8;
-                ts.push((
-                    format!("layers.{l}.ffn.experts.{e}.{proj}.weight"),
+                ts.push(t(
+                    format!("{pfx}.weight"),
                     "U8",
                     vec![rows, cols / 2],
                     vec![q_val; rows * (cols / 2)],
                 ));
-                ts.push((
-                    format!("layers.{l}.ffn.experts.{e}.{proj}.weight_scale"),
+                ts.push(t(
+                    format!("{pfx}.weight_scale"),
                     "F8_E4M3",
                     vec![rows, cols / 16],
-                    vec![0x38u8; rows * (cols / 16)],
+                    vec![0x38; rows * (cols / 16)],
                 ));
-                let gs2 = 0.5f32 + 0.25 * (e as f32);
-                ts.push((
-                    format!("layers.{l}.ffn.experts.{e}.{proj}.weight_scale_2"),
+                ts.push(t(
+                    format!("{pfx}.weight_scale_2"),
                     "F32",
                     vec![],
-                    gs2.to_le_bytes().to_vec(),
+                    gs2.clone(),
                 ));
-                ts.push((
-                    format!("layers.{l}.ffn.experts.{e}.{proj}.input_scale"),
+                ts.push(t(
+                    format!("{pfx}.input_scale"),
                     "F32",
                     vec![],
                     1.0f32.to_le_bytes().to_vec(),
                 ));
             }
         }
-
-        let fname = format!("model-{:05}-of-00009.safetensors", l + 3);
-        let refs: Vec<(&str, &str, Vec<usize>, Vec<u8>)> = ts
-            .iter()
-            .map(|(n, d, s, b)| (n.as_str(), *d, s.clone(), b.clone()))
-            .collect();
-        add_shard(&fname, refs);
+        add_shard(&format!("model-{:05}-of-00009.safetensors", l + 3), ts);
     }
-
-    // Shard 7: head + norm
     add_shard(
         "model-00007-of-00009.safetensors",
         vec![
-            (
-                "norm.weight",
+            t(
+                "norm.weight".into(),
                 "BF16",
                 vec![hidden],
-                vec![0x80u8; hidden * 2],
+                vec![0x80; hidden * 2],
             ),
-            (
-                "head.weight",
+            t(
+                "head.weight".into(),
                 "BF16",
                 vec![vocab, hidden],
-                vec![0x3Fu8; vocab * hidden * 2],
+                vec![0x3F; vocab * hidden * 2],
             ),
         ],
     );
-    // Shard 8: MTP/DSpark
     add_shard(
         "model-00008-of-00009.safetensors",
         vec![
-            (
-                "mtp.0.attn_norm.weight",
+            t(
+                "mtp.0.attn_norm.weight".into(),
                 "BF16",
                 vec![hidden],
-                vec![0x80u8; hidden * 2],
+                vec![0x80; hidden * 2],
             ),
-            (
-                "mtp.0.main_proj.weight",
+            t(
+                "mtp.0.main_proj.weight".into(),
                 "F8_E4M3",
                 vec![hidden, hidden],
-                vec![0x38u8; hidden * hidden],
+                vec![0x38; hidden * hidden],
             ),
         ],
     );
-    // Shard 9: Engram layer 1 (MXFP4)
     add_shard(
         "model-00009-of-00009.safetensors",
         vec![
-            (
-                "layers.1.engram.embed.weight",
+            t(
+                "layers.1.engram.embed.weight".into(),
                 "U8",
                 vec![16, 32],
-                vec![0x22u8; 16 * 32],
+                vec![0x22; 16 * 32],
             ),
-            (
-                "layers.1.engram.embed.scale",
+            t(
+                "layers.1.engram.embed.scale".into(),
                 "F8_E8M0",
                 vec![16, 2],
-                vec![127u8; 16 * 2],
+                vec![127; 16 * 2],
             ),
-            (
-                "layers.1.engram.q_weight",
+            t(
+                "layers.1.engram.q_weight".into(),
                 "BF16",
                 vec![4, hidden],
-                vec![0x80u8; 4 * hidden * 2],
+                vec![0x80; 4 * hidden * 2],
             ),
         ],
     );
 
-    let index = serde_json::json!({
-        "metadata": { "total_size": 0 },
-        "weight_map": weight_map,
-    });
+    let index = serde_json::json!({ "metadata": { "total_size": 0 }, "weight_map": weight_map });
     fs::write(
         dir.join("model.safetensors.index.json"),
         serde_json::to_string_pretty(&index).unwrap(),
@@ -290,9 +242,11 @@ fn pack_dsv41_full_and_stage_split_and_manifest_roundtrip() {
         full_idx.tensors["layers.0.attn.wq_a.scale"].dtype,
         "F8_E8M0"
     );
-    assert!(full_idx.tensors.contains_key("mtp.0.main_proj.weight"));
-    assert!(full_idx.tensors.contains_key("embed.weight"));
-    assert!(full_idx.tensors.contains_key("head.weight"));
+    assert!(
+        full_idx.tensors.contains_key("mtp.0.main_proj.weight")
+            && full_idx.tensors.contains_key("embed.weight")
+            && full_idx.tensors.contains_key("head.weight")
+    );
     assert_eq!(
         full_idx.tensors["layers.0.ffn.experts.w1.weight"].shape,
         vec![2, 256, 96]
@@ -308,9 +262,7 @@ fn pack_dsv41_full_and_stage_split_and_manifest_roundtrip() {
     assert!((row0[0].to_f32() - 1.0).abs() < 1e-3);
 
     // 2. Stage-split pack with Spark2x29Bpw: Stage 0 = [0, 2), Stage 1 = [2, 4)
-    let s0_tmp = tempfile::tempdir().unwrap();
-    let s1_tmp = tempfile::tempdir().unwrap();
-
+    let (s0_tmp, s1_tmp) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let s0_sum = pack_dsv41_checkpoint(
         src_tmp.path(),
         s0_tmp.path(),
@@ -323,26 +275,39 @@ fn pack_dsv41_full_and_stage_split_and_manifest_roundtrip() {
         &Dsv41PackOptions::for_stage(Dsv41PackRecipe::Spark2x29Bpw, 2, 4),
     )
     .unwrap();
-    assert_eq!(s0_sum.num_engram_shards, 1);
-    assert_eq!(s1_sum.num_engram_shards, 0);
+    assert_eq!((s0_sum.num_engram_shards, s1_sum.num_engram_shards), (1, 0));
 
-    let m0 = Dsv41QuantManifest::load(s0_tmp.path()).unwrap();
-    let m1 = Dsv41QuantManifest::load(s1_tmp.path()).unwrap();
-    assert_eq!(m0.stage, Some((0, 2)));
-    assert_eq!(m1.stage, Some((2, 4)));
+    let (m0, m1) = (
+        Dsv41QuantManifest::load(s0_tmp.path()).unwrap(),
+        Dsv41QuantManifest::load(s1_tmp.path()).unwrap(),
+    );
+    assert_eq!((m0.stage, m1.stage), (Some((0, 2)), Some((2, 4))));
     assert_eq!(m0.layers.keys().copied().collect::<Vec<_>>(), vec![0, 1]);
     assert_eq!(m1.layers.keys().copied().collect::<Vec<_>>(), vec![2, 3]);
-    assert_eq!(m0.layers[&0].w1, MoeMatrixFormat::AbsVq4096);
-    assert_eq!(m0.layers[&0].w3, MoeMatrixFormat::AbsVq4096);
-    assert_eq!(m0.layers[&0].w2, MoeMatrixFormat::AbsVq4d256);
+    assert_eq!(
+        (m0.layers[&0].w1, m0.layers[&0].w3, m0.layers[&0].w2),
+        (
+            MoeMatrixFormat::AbsVq4096,
+            MoeMatrixFormat::AbsVq4096,
+            MoeMatrixFormat::AbsVq4d256
+        )
+    );
 
     let idx0 = StreamingSourceIndex::open(s0_tmp.path()).unwrap();
-    assert!(idx0.tensors.contains_key("embed.weight"));
-    assert!(idx0.tensors.contains_key("vision.norm.weight"));
-    assert!(idx0.tensors.contains_key("layers.1.engram.embed.weight"));
-    assert!(!idx0.tensors.contains_key("head.weight"));
-    assert!(!idx0.tensors.contains_key("mtp.0.attn_norm.weight"));
-    assert!(!idx0.tensors.contains_key("layers.2.attn_norm.weight"));
+    for k in [
+        "embed.weight",
+        "vision.norm.weight",
+        "layers.1.engram.embed.weight",
+    ] {
+        assert!(idx0.tensors.contains_key(k));
+    }
+    for k in [
+        "head.weight",
+        "mtp.0.attn_norm.weight",
+        "layers.2.attn_norm.weight",
+    ] {
+        assert!(!idx0.tensors.contains_key(k));
+    }
     assert_eq!(
         idx0.tensors["layers.0.ffn.experts.w1.weight"].shape,
         vec![2, 256, 80]
@@ -357,112 +322,76 @@ fn pack_dsv41_full_and_stage_split_and_manifest_roundtrip() {
     );
 
     let idx1 = StreamingSourceIndex::open(s1_tmp.path()).unwrap();
-    assert!(idx1.tensors.contains_key("embed.weight"));
-    assert!(idx1.tensors.contains_key("head.weight"));
-    assert!(idx1.tensors.contains_key("norm.weight"));
-    assert!(idx1.tensors.contains_key("mtp.0.attn_norm.weight"));
-    assert!(idx1.tensors.contains_key("layers.2.attn_norm.weight"));
-    assert!(!idx1.tensors.contains_key("vision.norm.weight"));
-    assert!(!idx1.tensors.contains_key("layers.0.attn_norm.weight"));
-    assert!(!idx1.tensors.contains_key("layers.1.engram.embed.weight"));
-
-    // 3. Lossless contiguous NVFP4 repack
-    let nv_tmp = tempfile::tempdir().unwrap();
-    pack_dsv41_checkpoint(
-        src_tmp.path(),
-        nv_tmp.path(),
-        &Dsv41PackOptions::full(Dsv41PackRecipe::Nvfp4),
-    )
-    .unwrap();
-    let nv_m = Dsv41QuantManifest::load(nv_tmp.path()).unwrap();
-    assert_eq!(nv_m.recipe, Dsv41PackRecipe::Nvfp4.as_str());
-    assert_eq!(nv_m.moe_group_shift, 4);
-    let nv_idx = StreamingSourceIndex::open(nv_tmp.path()).unwrap();
-    assert_eq!(
-        nv_idx.tensors["layers.0.ffn.experts.w1.weight"].shape,
-        vec![2, 256, 128]
-    );
-    assert_eq!(
-        nv_idx.tensors["layers.0.ffn.experts.w1.weight_scale"].shape,
-        vec![2, 256, 16]
-    );
-    assert_eq!(
-        nv_idx.tensors["layers.0.ffn.experts.w1.weight_scale_2"].shape,
-        vec![2]
-    );
-
-    // 4. Spark2xW2Nvfp4: w1/w3 = AbsVq4096, w2 = untouched native NVFP4
-    let w2nv_tmp = tempfile::tempdir().unwrap();
-    pack_dsv41_checkpoint(
-        src_tmp.path(),
-        w2nv_tmp.path(),
-        &Dsv41PackOptions::full(Dsv41PackRecipe::Spark2xW2Nvfp4),
-    )
-    .unwrap();
-    let w2nv_m = Dsv41QuantManifest::load(w2nv_tmp.path()).unwrap();
-    assert_eq!(w2nv_m.recipe, Dsv41PackRecipe::Spark2xW2Nvfp4.as_str());
-    assert_eq!(w2nv_m.moe_group_shift, 8);
-    for l in 0..4 {
-        assert_eq!(w2nv_m.layers[&l].w1, MoeMatrixFormat::AbsVq4096);
-        assert_eq!(w2nv_m.layers[&l].w3, MoeMatrixFormat::AbsVq4096);
-        assert_eq!(w2nv_m.layers[&l].w2, MoeMatrixFormat::Nvfp4);
+    for k in [
+        "embed.weight",
+        "head.weight",
+        "norm.weight",
+        "mtp.0.attn_norm.weight",
+        "layers.2.attn_norm.weight",
+    ] {
+        assert!(idx1.tensors.contains_key(k));
     }
-    let w2nv_idx = StreamingSourceIndex::open(w2nv_tmp.path()).unwrap();
-    assert_eq!(
-        w2nv_idx.tensors["layers.0.ffn.experts.w1.weight"].shape,
-        vec![2, 256, 80]
-    );
-    assert_eq!(
-        w2nv_idx.tensors["layers.0.ffn.experts.w2.weight"].shape,
-        vec![2, 256, 128]
-    );
-    assert_eq!(
-        w2nv_idx.tensors["layers.0.ffn.experts.w2.weight_scale"].shape,
-        vec![2, 256, 16]
-    );
-    assert_eq!(
-        w2nv_idx.tensors["layers.0.ffn.experts.w2.weight_scale_2"].shape,
-        vec![2]
-    );
+    for k in [
+        "vision.norm.weight",
+        "layers.0.attn_norm.weight",
+        "layers.1.engram.embed.weight",
+    ] {
+        assert!(!idx1.tensors.contains_key(k));
+    }
 
-    // 5. Spark2xBackHeavy: front half [0..2) w1/w3=AbsVq4096 w2=AbsVq4d256;
-    //    back half [2..4) w1/w3=AbsVq4d256 w2=Nvfp4
-    let bh_tmp = tempfile::tempdir().unwrap();
-    pack_dsv41_checkpoint(
-        src_tmp.path(),
-        bh_tmp.path(),
-        &Dsv41PackOptions::full(Dsv41PackRecipe::Spark2xBackHeavy),
-    )
-    .unwrap();
-    let bh_m = Dsv41QuantManifest::load(bh_tmp.path()).unwrap();
-    assert_eq!(bh_m.recipe, Dsv41PackRecipe::Spark2xBackHeavy.as_str());
-    for l in 0..2 {
-        assert_eq!(bh_m.layers[&l].w1, MoeMatrixFormat::AbsVq4096);
-        assert_eq!(bh_m.layers[&l].w3, MoeMatrixFormat::AbsVq4096);
-        assert_eq!(bh_m.layers[&l].w2, MoeMatrixFormat::AbsVq4d256);
+    // 3. Lossless contiguous NVFP4 repack, 4. Spark2xW2Nvfp4, 5. Spark2xBackHeavy
+    for (recipe, exp_gs, shapes) in [
+        (
+            Dsv41PackRecipe::Nvfp4,
+            4u32,
+            vec![
+                ("layers.0.ffn.experts.w1.weight", vec![2, 256, 128]),
+                ("layers.0.ffn.experts.w1.weight_scale", vec![2, 256, 16]),
+                ("layers.0.ffn.experts.w1.weight_scale_2", vec![2]),
+            ],
+        ),
+        (
+            Dsv41PackRecipe::Spark2xW2Nvfp4,
+            8,
+            vec![
+                ("layers.0.ffn.experts.w1.weight", vec![2, 256, 80]),
+                ("layers.0.ffn.experts.w2.weight", vec![2, 256, 128]),
+                ("layers.0.ffn.experts.w2.weight_scale", vec![2, 256, 16]),
+                ("layers.0.ffn.experts.w2.weight_scale_2", vec![2]),
+            ],
+        ),
+        (
+            Dsv41PackRecipe::Spark2xBackHeavy,
+            8,
+            vec![
+                ("layers.1.ffn.experts.w1.weight", vec![2, 256, 80]),
+                ("layers.1.ffn.experts.w2.weight", vec![2, 256, 96]),
+                ("layers.2.ffn.experts.w1.weight", vec![2, 256, 96]),
+                ("layers.2.ffn.experts.w2.weight", vec![2, 256, 128]),
+            ],
+        ),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        pack_dsv41_checkpoint(src_tmp.path(), tmp.path(), &Dsv41PackOptions::full(recipe)).unwrap();
+        let m = Dsv41QuantManifest::load(tmp.path()).unwrap();
+        assert_eq!(
+            (m.recipe.as_str(), m.moe_group_shift),
+            (recipe.as_str(), exp_gs)
+        );
+        for l in 0..4 {
+            assert_eq!(
+                (m.layers[&l].w1, m.layers[&l].w3, m.layers[&l].w2),
+                recipe.layer_formats_for_layer(l, 4)
+            );
+        }
+        let idx = StreamingSourceIndex::open(tmp.path()).unwrap();
+        for (k, sh) in shapes {
+            assert_eq!(
+                idx.tensors[k].shape, sh,
+                "shape mismatch for {recipe:?} {k}"
+            );
+        }
     }
-    for l in 2..4 {
-        assert_eq!(bh_m.layers[&l].w1, MoeMatrixFormat::AbsVq4d256);
-        assert_eq!(bh_m.layers[&l].w3, MoeMatrixFormat::AbsVq4d256);
-        assert_eq!(bh_m.layers[&l].w2, MoeMatrixFormat::Nvfp4);
-    }
-    let bh_idx = StreamingSourceIndex::open(bh_tmp.path()).unwrap();
-    assert_eq!(
-        bh_idx.tensors["layers.1.ffn.experts.w1.weight"].shape,
-        vec![2, 256, 80]
-    );
-    assert_eq!(
-        bh_idx.tensors["layers.1.ffn.experts.w2.weight"].shape,
-        vec![2, 256, 96]
-    );
-    assert_eq!(
-        bh_idx.tensors["layers.2.ffn.experts.w1.weight"].shape,
-        vec![2, 256, 96]
-    );
-    assert_eq!(
-        bh_idx.tensors["layers.2.ffn.experts.w2.weight"].shape,
-        vec![2, 256, 128]
-    );
 }
 
 #[test]
@@ -482,336 +411,133 @@ fn recipe_parse_aliases_roundtrip() {
 }
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
-#[expect(
-    clippy::too_many_lines,
-    reason = "end-to-end GPU vs CPU SQNR parity check across 4D-256, 8D-4096, 8D-256, 8D-16, and group_shift=7,8"
-)]
 #[test]
 fn gpu_absvq_packer_matches_cpu_sqnr() {
-    use half::f16;
     use siphon_runtime::{
-        absvq::{
-            dequant_nvfp4_row, dequant_row_absvq4d256, dequant_row_absvq8d16, dequant_row_absvq256,
-            dequant_row_absvq4096,
-        },
-        host_sampling::splitmix64_f32,
-        nvfp4_host::fp8_e4m3_to_f32,
+        absvq::dequant_nvfp4_row, host_sampling::splitmix64_f32, nvfp4_host::fp8_e4m3_to_f32,
     };
 
     const E2M1_LUT: [f32; 16] = [
         0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
     ];
-
-    let n_experts = 4usize;
-    let out_dim = 32usize;
-    let in_dim = 512usize;
-    let n_rows = n_experts * out_dim;
-    let q_stride = in_dim / 2;
-    let s_stride = in_dim / 16;
-
-    // Synthesize realistic Gaussian NVFP4 weights across 4 experts with distinct gs2 scales.
-    let mut rng = 0x51a0_c0de_1234_5678u64;
-    let mut nvfp4_q = vec![0u8; n_rows * q_stride];
-    let mut nvfp4_s = vec![0u8; n_rows * s_stride];
-    let gs2 = vec![0.4f32, 0.85, 1.25, 0.6];
-    let mut next_gauss = || -> f32 {
-        let mut sum = 0.0f32;
-        for _ in 0..12 {
-            sum += splitmix64_f32(&mut rng);
-        }
-        sum - 6.0
-    };
+    let (n_experts, out_dim, in_dim) = (4usize, 32usize, 512usize);
+    let (n_rows, q_stride, s_stride) = (n_experts * out_dim, in_dim / 2, in_dim / 16);
+    let (mut rng, gs2) = (0x51a0_c0de_1234_5678u64, vec![0.4f32, 0.85, 1.25, 0.6]);
+    let (mut nvfp4_q, mut nvfp4_s) = (vec![0u8; n_rows * q_stride], vec![0u8; n_rows * s_stride]);
+    let mut next_gauss = || -> f32 { (0..12).map(|_| splitmix64_f32(&mut rng)).sum::<f32>() - 6.0 };
     let nearest_e2m1 = |v: f32| -> u8 {
-        let mut best = 0u8;
-        let mut best_d = f32::INFINITY;
-        for (i, &c) in E2M1_LUT.iter().enumerate() {
-            let d = (v - c).abs();
-            if d < best_d {
-                best_d = d;
-                best = u8::try_from(i).unwrap_or(0);
-            }
-        }
-        best
+        E2M1_LUT
+            .iter()
+            .enumerate()
+            .min_by(|a, b| (v - *a.1).abs().total_cmp(&(v - *b.1).abs()))
+            .map_or(0, |(i, _)| i as u8)
     };
     for r in 0..n_rows {
         let exp_gs = gs2[r / out_dim];
         for b in 0..s_stride {
-            let mut blk = [0.0f32; 16];
-            let mut amax = 0.0f32;
-            for v in &mut blk {
-                *v = next_gauss() * exp_gs;
-                amax = amax.max(v.abs());
-            }
-            let target = (amax / (6.0 * exp_gs)).max(1e-4);
-            let mut best_sb = 0x38u8;
-            let mut best_diff = f32::INFINITY;
-            for sb in 1u8..0x7Fu8 {
-                let diff = (fp8_e4m3_to_f32(sb) - target).abs();
-                if diff < best_diff {
-                    best_diff = diff;
-                    best_sb = sb;
-                }
-            }
+            let blk: [f32; 16] = std::array::from_fn(|_| next_gauss() * exp_gs);
+            let target =
+                (blk.iter().fold(0.0f32, |m, &v| m.max(v.abs())) / (6.0 * exp_gs)).max(1e-4);
+            let best_sb = (1u8..0x7Fu8)
+                .min_by(|&a, &b| {
+                    (fp8_e4m3_to_f32(a) - target)
+                        .abs()
+                        .total_cmp(&(fp8_e4m3_to_f32(b) - target).abs())
+                })
+                .unwrap_or(0x38);
             nvfp4_s[r * s_stride + b] = best_sb;
             let inv_sc = 1.0 / (fp8_e4m3_to_f32(best_sb) * exp_gs).max(1e-12);
             for j in 0..8 {
-                let lo = nearest_e2m1(blk[j * 2] * inv_sc);
-                let hi = nearest_e2m1(blk[j * 2 + 1] * inv_sc);
-                nvfp4_q[r * q_stride + b * 8 + j] = lo | (hi << 4);
+                nvfp4_q[r * q_stride + b * 8 + j] = nearest_e2m1(blk[j * 2] * inv_sc)
+                    | (nearest_e2m1(blk[j * 2 + 1] * inv_sc) << 4);
             }
         }
     }
-
-    // Exact reference NVFP4 dequantized signal.
     let mut orig = vec![0.0f32; n_rows * in_dim];
     for r in 0..n_rows {
-        let e = r / out_dim;
         dequant_nvfp4_row(
             &nvfp4_q[r * q_stride..(r + 1) * q_stride],
             &nvfp4_s[r * s_stride..(r + 1) * s_stride],
-            gs2[e],
+            gs2[r / out_dim],
             &mut orig[r * in_dim..(r + 1) * in_dim],
         );
     }
-
     let compute_sqnr = |recon: &[f32]| -> f64 {
-        let mut sig = 0.0f64;
-        let mut err = 0.0f64;
-        for (&o, &r) in orig.iter().zip(recon) {
-            let ov = f64::from(o);
-            let dv = ov - f64::from(r);
-            sig += ov * ov;
-            err += dv * dv;
-        }
+        let (sig, err) = orig
+            .iter()
+            .zip(recon)
+            .fold((0.0f64, 0.0f64), |(s, e), (&o, &r)| {
+                let (ov, dv) = (f64::from(o), f64::from(o) - f64::from(r));
+                (s + ov * ov, e + dv * dv)
+            });
         10.0 * (sig / err.max(1e-18)).log10()
     };
 
     let packer = GpuAbsVqPacker::new(0).expect("GpuAbsVqPacker init");
     for group_shift in [8u32, 7u32] {
         let n_chunks = in_dim / 256;
-        let row_scales = in_dim >> group_shift;
-
-        // 1. AbsVQ-4D-256
-        let (host_codes_4d, host_scales_4d) = quantize_nvfp4_slab_to_absvq4d256(
-            &nvfp4_q,
-            &nvfp4_s,
-            &gs2,
-            n_rows,
-            in_dim,
-            group_shift,
-        );
-        let (dev_codes_4d, dev_scales_4d) = packer
-            .quantize_slab(
-                MoeMatrixFormat::AbsVq4d256,
-                &nvfp4_q,
-                &nvfp4_s,
-                &gs2,
-                n_experts,
-                out_dim,
-                in_dim,
-                group_shift,
-            )
-            .expect("GPU AbsVQ-4D-256 quant");
-        assert_eq!(dev_codes_4d.len(), host_codes_4d.len());
-        assert_eq!(dev_scales_4d.len(), host_scales_4d.len());
-        let deq_4d = |q: &[u8], s: &[u8]| -> Vec<f32> {
-            let s_f16: Vec<f16> = s
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| f16::from_bits(u16::from_le_bytes(*c)))
-                .collect();
-            let mut out = Vec::with_capacity(n_rows * in_dim);
-            for r in 0..n_rows {
-                out.extend_from_slice(&dequant_row_absvq4d256(
-                    &q[r * n_chunks * 96..(r + 1) * n_chunks * 96],
-                    &s_f16[r * row_scales..(r + 1) * row_scales],
-                    ABSVQ_4D256_CB,
+        let min_4d = if group_shift <= 7 { 16.0 } else { 15.8 };
+        for (fmt, label, chunk_b, min_sqnr, tol) in [
+            (MoeMatrixFormat::AbsVq4d256, "4D-256", 96usize, min_4d, 0.05),
+            (MoeMatrixFormat::AbsVq4096, "8D-4096", 80, 13.0, 0.25),
+            (MoeMatrixFormat::AbsVq8d256, "8D-256", 64, 9.5, 0.25),
+            (MoeMatrixFormat::AbsVq8d16, "8D-16", 48, 6.5, 0.15),
+        ] {
+            let (host_c, host_s) =
+                quantize_nvfp4_slab_cpu(fmt, &nvfp4_q, &nvfp4_s, &gs2, n_rows, in_dim, group_shift);
+            let (dev_c, dev_s) = packer
+                .quantize_slab(
+                    fmt,
+                    &nvfp4_q,
+                    &nvfp4_s,
+                    &gs2,
+                    n_experts,
+                    out_dim,
+                    in_dim,
                     group_shift,
-                ));
-            }
-            out
-        };
-        let host_sqnr_4d = compute_sqnr(&deq_4d(&host_codes_4d, &host_scales_4d));
-        let dev_sqnr_4d = compute_sqnr(&deq_4d(&dev_codes_4d, &dev_scales_4d));
-        eprintln!(
-            "[gpu_absvq_packer] 4D-256 (g{}): cpu_sqnr={host_sqnr_4d:.2} dB, gpu_sqnr={dev_sqnr_4d:.2} dB",
-            1usize << group_shift
-        );
-        let min_4d_sqnr = if group_shift <= 7 { 16.0 } else { 15.8 };
-        assert!(
-            dev_sqnr_4d > min_4d_sqnr,
-            "GPU AbsVQ-4D-256 SQNR {dev_sqnr_4d:.2} dB <= {min_4d_sqnr:.1} dB"
-        );
-        assert!(
-            (dev_sqnr_4d - host_sqnr_4d).abs() < 0.05,
-            "GPU vs CPU AbsVQ-4D-256 SQNR mismatch: gpu={dev_sqnr_4d:.2} cpu={host_sqnr_4d:.2}"
-        );
-
-        // 2. AbsVQ-8D-4096
-        let (host_codes_8d, host_scales_8d) =
-            quantize_nvfp4_slab_to_absvq4096(&nvfp4_q, &nvfp4_s, &gs2, n_rows, in_dim, group_shift);
-        let (dev_codes_8d, dev_scales_8d) = packer
-            .quantize_slab(
-                MoeMatrixFormat::AbsVq4096,
-                &nvfp4_q,
-                &nvfp4_s,
-                &gs2,
-                n_experts,
-                out_dim,
-                in_dim,
-                group_shift,
-            )
-            .expect("GPU AbsVQ-8D-4096 quant");
-        assert_eq!(dev_codes_8d.len(), host_codes_8d.len());
-        assert_eq!(dev_scales_8d.len(), host_scales_8d.len());
-        let deq_4096 = |q: &[u8], s: &[u8]| -> Vec<f32> {
-            let s_f16: Vec<f16> = s
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| f16::from_bits(u16::from_le_bytes(*c)))
-                .collect();
-            let mut out = Vec::with_capacity(n_rows * in_dim);
-            for r in 0..n_rows {
-                out.extend_from_slice(&dequant_row_absvq4096(
-                    &q[r * n_chunks * 80..(r + 1) * n_chunks * 80],
-                    &s_f16[r * row_scales..(r + 1) * row_scales],
-                    ABSVQ_4096_CB,
+                )
+                .unwrap_or_else(|e| panic!("GPU {label} quant: {e}"));
+            assert_eq!(
+                (dev_c.len(), dev_s.len()),
+                (n_rows * n_chunks * chunk_b, host_s.len())
+            );
+            assert_eq!(dev_c.len(), host_c.len());
+            let deq_all = |q: Vec<u8>, s: &[u8]| -> Vec<f32> {
+                let s_u16: Vec<u16> = s
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| u16::from_le_bytes(*c))
+                    .collect();
+                let ew = build_quant_expert_weight(
+                    fmt,
+                    q,
+                    s_u16,
+                    n_experts,
+                    out_dim,
+                    in_dim,
                     group_shift,
-                ));
-            }
-            out
-        };
-        let host_sqnr_8d = compute_sqnr(&deq_4096(&host_codes_8d, &host_scales_8d));
-        let dev_sqnr_8d = compute_sqnr(&deq_4096(&dev_codes_8d, &dev_scales_8d));
-        eprintln!(
-            "[gpu_absvq_packer] 8D-4096 (g{}): cpu_sqnr={host_sqnr_8d:.2} dB, gpu_sqnr={dev_sqnr_8d:.2} dB",
-            1usize << group_shift
-        );
-        assert!(
-            dev_sqnr_8d > 13.0,
-            "GPU AbsVQ-8D-4096 SQNR {dev_sqnr_8d:.2} dB <= 13.0 dB"
-        );
-        assert!(
-            (dev_sqnr_8d - host_sqnr_8d).abs() < 0.25,
-            "GPU vs CPU AbsVQ-8D-4096 SQNR mismatch: gpu={dev_sqnr_8d:.2} cpu={host_sqnr_8d:.2}"
-        );
-
-        // 3. AbsVQ-8D-256 (64 B/chunk: 32 x [idx: u8, sgn: u8])
-        let (host_codes_8d256, host_scales_8d256) = quantize_nvfp4_slab_to_absvq8d256(
-            &nvfp4_q,
-            &nvfp4_s,
-            &gs2,
-            n_rows,
-            in_dim,
-            group_shift,
-        );
-        let (dev_codes_8d256, dev_scales_8d256) = packer
-            .quantize_slab(
-                MoeMatrixFormat::AbsVq8d256,
-                &nvfp4_q,
-                &nvfp4_s,
-                &gs2,
-                n_experts,
-                out_dim,
-                in_dim,
-                group_shift,
-            )
-            .expect("GPU AbsVQ-8D-256 quant");
-        assert_eq!(dev_codes_8d256.len(), n_rows * n_chunks * 64);
-        assert_eq!(dev_codes_8d256.len(), host_codes_8d256.len());
-        assert_eq!(dev_scales_8d256.len(), host_scales_8d256.len());
-        let deq_8d256 = |q: &[u8], s: &[u8]| -> Vec<f32> {
-            let s_f16: Vec<f16> = s
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| f16::from_bits(u16::from_le_bytes(*c)))
-                .collect();
-            let q_u16: Vec<u16> = q
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| u16::from_le_bytes(*c))
-                .collect();
-            let row_u16 = n_chunks * 32;
-            let mut out = Vec::with_capacity(n_rows * in_dim);
-            for r in 0..n_rows {
-                out.extend_from_slice(&dequant_row_absvq256(
-                    &q_u16[r * row_u16..(r + 1) * row_u16],
-                    &s_f16[r * row_scales..(r + 1) * row_scales],
-                    ABSVQ_8D256_CB,
-                    group_shift,
-                ));
-            }
-            out
-        };
-        let host_sqnr_8d256 = compute_sqnr(&deq_8d256(&host_codes_8d256, &host_scales_8d256));
-        let dev_sqnr_8d256 = compute_sqnr(&deq_8d256(&dev_codes_8d256, &dev_scales_8d256));
-        eprintln!(
-            "[gpu_absvq_packer] 8D-256 (g{}): cpu_sqnr={host_sqnr_8d256:.2} dB, gpu_sqnr={dev_sqnr_8d256:.2} dB",
-            1usize << group_shift
-        );
-        assert!(
-            dev_sqnr_8d256 > 9.5,
-            "GPU AbsVQ-8D-256 SQNR {dev_sqnr_8d256:.2} dB <= 9.5 dB"
-        );
-        assert!(
-            (dev_sqnr_8d256 - host_sqnr_8d256).abs() < 0.25,
-            "GPU vs CPU AbsVQ-8D-256 SQNR mismatch: gpu={dev_sqnr_8d256:.2} cpu={host_sqnr_8d256:.2}"
-        );
-
-        // 4. AbsVQ-8D-16 (48 B/chunk: 16 B nibbles + 32 B signs)
-        let (host_codes_8d16, host_scales_8d16) =
-            quantize_nvfp4_slab_to_absvq8d16(&nvfp4_q, &nvfp4_s, &gs2, n_rows, in_dim, group_shift);
-        let (dev_codes_8d16, dev_scales_8d16) = packer
-            .quantize_slab(
-                MoeMatrixFormat::AbsVq8d16,
-                &nvfp4_q,
-                &nvfp4_s,
-                &gs2,
-                n_experts,
-                out_dim,
-                in_dim,
-                group_shift,
-            )
-            .expect("GPU AbsVQ-8D-16 quant");
-        assert_eq!(dev_codes_8d16.len(), n_rows * n_chunks * 48);
-        assert_eq!(dev_codes_8d16.len(), host_codes_8d16.len());
-        assert_eq!(dev_scales_8d16.len(), host_scales_8d16.len());
-        let unpack_8d16 = |q: &[u8], s: &[u8]| -> Vec<f32> {
-            let s_f16: Vec<f16> = s
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| f16::from_bits(u16::from_le_bytes(*c)))
-                .collect();
-            let mut out = Vec::with_capacity(n_rows * in_dim);
-            for r in 0..n_rows {
-                out.extend_from_slice(&dequant_row_absvq8d16(
-                    &q[r * n_chunks * 48..(r + 1) * n_chunks * 48],
-                    &s_f16[r * row_scales..(r + 1) * row_scales],
-                    ABSVQ_8D16_CB,
-                    group_shift,
-                ));
-            }
-            out
-        };
-        let host_sqnr_8d16 = compute_sqnr(&unpack_8d16(&host_codes_8d16, &host_scales_8d16));
-        let dev_sqnr_8d16 = compute_sqnr(&unpack_8d16(&dev_codes_8d16, &dev_scales_8d16));
-        eprintln!(
-            "[gpu_absvq_packer] 8D-16  (g{}): cpu_sqnr={host_sqnr_8d16:.2} dB, gpu_sqnr={dev_sqnr_8d16:.2} dB",
-            1usize << group_shift
-        );
-        assert!(
-            dev_sqnr_8d16 > 6.5,
-            "GPU AbsVQ-8D-16 SQNR {dev_sqnr_8d16:.2} dB <= 6.5 dB"
-        );
-        assert!(
-            (dev_sqnr_8d16 - host_sqnr_8d16).abs() < 0.15,
-            "GPU vs CPU AbsVQ-8D-16 SQNR mismatch: gpu={dev_sqnr_8d16:.2} cpu={host_sqnr_8d16:.2}"
-        );
+                );
+                let mut out = vec![0.0f32; n_rows * in_dim];
+                for r in 0..n_rows {
+                    crate::dsv41_ldlq::dequant_expert_weight_row(
+                        &ew,
+                        r / out_dim,
+                        r % out_dim,
+                        &mut out[r * in_dim..(r + 1) * in_dim],
+                    );
+                }
+                out
+            };
+            let (host_sqnr, dev_sqnr) = (
+                compute_sqnr(&deq_all(host_c, &host_s)),
+                compute_sqnr(&deq_all(dev_c, &dev_s)),
+            );
+            assert!(
+                dev_sqnr > min_sqnr && (dev_sqnr - host_sqnr).abs() < tol,
+                "{label}: gpu={dev_sqnr:.2} cpu={host_sqnr:.2}"
+            );
+        }
     }
 }
 
@@ -955,11 +681,7 @@ fn create_synthetic_dfly2_dir(dir: &Path) {
         }
     }
 
-    let refs: Vec<(&str, &str, Vec<usize>, Vec<u8>)> = tensors
-        .iter()
-        .map(|(n, d, s, b)| (n.as_str(), *d, s.clone(), b.clone()))
-        .collect();
-    write_test_shard(&dir.join("model.safetensors"), &refs);
+    write_test_shard(&dir.join("model.safetensors"), tensors);
     fs::write(
         dir.join("config.json"),
         r#"{"model_type":"dfly2","dfly_config":{"block_size":6,"target_kv_layers":[28],"target_index_layers":[28]},"text_config":{"hidden_size":1024}}"#,
@@ -1158,86 +880,57 @@ fn quantize_bf16_to_fp8_b32_ue8m0_handles_non_multiple_rows_and_zero_tiles() {
 
 #[test]
 fn heavy_and_dense_nvfp4_recipes_parse_and_layer_formats() {
-    assert_eq!(
-        Dsv41PackRecipe::parse("spark-2x-heavy-2.6bpw").unwrap(),
-        Dsv41PackRecipe::Spark2xHeavy26Bpw
-    );
-    assert_eq!(
-        Dsv41PackRecipe::parse("spark-2x-dense-nvfp4").unwrap(),
-        Dsv41PackRecipe::Spark2xDenseNvfp4
-    );
-    assert_eq!(
-        Dsv41PackRecipe::parse("spark-2x-2.4bpw-asym").unwrap(),
-        Dsv41PackRecipe::Spark2x24BpwAsym
-    );
-    assert_eq!(
-        Dsv41PackRecipe::parse("spark-1x-2bpw").unwrap(),
-        Dsv41PackRecipe::Spark1x2Bpw
-    );
-    assert_eq!(
-        Dsv41PackRecipe::parse("spark-1x-extreme").unwrap(),
-        Dsv41PackRecipe::Spark1xExtreme
-    );
-
-    assert!(!Dsv41PackRecipe::Spark2xHeavy26Bpw.quantizes_dense_nvfp4());
-    assert!(!Dsv41PackRecipe::Spark2x24BpwAsym.quantizes_dense_nvfp4());
-    assert!(Dsv41PackRecipe::Spark2xDenseNvfp4.quantizes_dense_nvfp4());
-    assert!(Dsv41PackRecipe::Spark1x2Bpw.quantizes_dense_nvfp4());
-    assert!(Dsv41PackRecipe::Spark1xExtreme.quantizes_dense_nvfp4());
-
-    assert_eq!(
-        Dsv41PackRecipe::Spark2x24BpwAsym.layer_formats_for_layer(0, 40),
+    use Dsv41PackRecipe as R;
+    use MoeMatrixFormat as F;
+    for (s, exp, dense_nv, fmts0, fmts20) in [
         (
-            MoeMatrixFormat::AbsVq8d256,
-            MoeMatrixFormat::AbsVq8d256,
-            MoeMatrixFormat::AbsVq4d256
-        )
-    );
-    assert_eq!(
-        Dsv41PackRecipe::Spark2x24BpwAsym.layer_formats_for_layer(39, 40),
+            "spark-2x-heavy-2.6bpw",
+            R::Spark2xHeavy26Bpw,
+            false,
+            (F::AbsVq4096, F::AbsVq4096, F::AbsVq4d256),
+            (F::AbsVq4096, F::AbsVq4096, F::Nvfp4),
+        ),
         (
-            MoeMatrixFormat::AbsVq8d256,
-            MoeMatrixFormat::AbsVq8d256,
-            MoeMatrixFormat::AbsVq4d256
-        )
-    );
-
-    // spark-2x-heavy-2.6bpw: w1/w3=AbsVq4096 everywhere, w2=AbsVq4d256 (0..20) & Nvfp4 (20..40)
-    assert_eq!(
-        Dsv41PackRecipe::Spark2xHeavy26Bpw.layer_formats_for_layer(0, 40),
+            "spark-2x-dense-nvfp4",
+            R::Spark2xDenseNvfp4,
+            true,
+            (F::AbsVq4096, F::AbsVq4096, F::AbsVq4d256),
+            (F::AbsVq4d256, F::AbsVq4d256, F::Nvfp4),
+        ),
         (
-            MoeMatrixFormat::AbsVq4096,
-            MoeMatrixFormat::AbsVq4096,
-            MoeMatrixFormat::AbsVq4d256
-        )
-    );
-    assert_eq!(
-        Dsv41PackRecipe::Spark2xHeavy26Bpw.layer_formats_for_layer(20, 40),
+            "spark-2x-2.4bpw-asym",
+            R::Spark2x24BpwAsym,
+            false,
+            (F::AbsVq8d256, F::AbsVq8d256, F::AbsVq4d256),
+            (F::AbsVq8d256, F::AbsVq8d256, F::AbsVq4d256),
+        ),
         (
-            MoeMatrixFormat::AbsVq4096,
-            MoeMatrixFormat::AbsVq4096,
-            MoeMatrixFormat::Nvfp4
-        )
-    );
-    assert_eq!(
-        Dsv41PackRecipe::Spark1x2Bpw.layer_formats_for_layer(0, 40),
+            "spark-1x-2bpw",
+            R::Spark1x2Bpw,
+            true,
+            (F::AbsVq8d256, F::AbsVq8d256, F::AbsVq8d256),
+            (F::AbsVq8d256, F::AbsVq8d256, F::AbsVq8d256),
+        ),
         (
-            MoeMatrixFormat::AbsVq8d256,
-            MoeMatrixFormat::AbsVq8d256,
-            MoeMatrixFormat::AbsVq8d256
-        )
-    );
-    assert_eq!(
-        Dsv41PackRecipe::Spark1xExtreme.layer_formats_for_layer(0, 40),
-        (
-            MoeMatrixFormat::AbsVq8d16,
-            MoeMatrixFormat::AbsVq8d16,
-            MoeMatrixFormat::AbsVq8d256
-        )
-    );
+            "spark-1x-extreme",
+            R::Spark1xExtreme,
+            true,
+            (F::AbsVq8d16, F::AbsVq8d16, F::AbsVq8d256),
+            (F::AbsVq8d16, F::AbsVq8d16, F::AbsVq8d256),
+        ),
+    ] {
+        assert_eq!(R::parse(s).unwrap(), exp);
+        assert_eq!(exp.quantizes_dense_nvfp4(), dense_nv);
+        assert_eq!(exp.layer_formats_for_layer(0, 40), fmts0);
+        assert_eq!(exp.layer_formats_for_layer(20, 40), fmts20);
+    }
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end delta W2 upgrade test verifying shard reuse, manifest, index, and NVFP4 reload"
+)]
 fn pack_dsv41_delta_w2_upgrade_writes_only_changed_shards_and_loads_nvfp4() {
     use siphon_runtime::dsv41::weights::{Dsv41ExpertWeight, SafetensorsShardIndex};
 
@@ -1293,18 +986,22 @@ fn pack_dsv41_delta_w2_upgrade_writes_only_changed_shards_and_loads_nvfp4() {
             .exists()
     );
 
-    // Verify merged manifest & index JSON.
     let m = Dsv41QuantManifest::load(delta_tmp.path()).unwrap();
     assert_eq!(m.recipe, Dsv41PackRecipe::Spark2xBackHeavy.as_str());
     for l in 2..4 {
-        assert_eq!(m.layers[&l].w1, MoeMatrixFormat::AbsVq4d256);
-        assert_eq!(m.layers[&l].w3, MoeMatrixFormat::AbsVq4d256);
-        assert_eq!(m.layers[&l].w2, MoeMatrixFormat::Nvfp4);
+        assert_eq!(
+            (m.layers[&l].w1, m.layers[&l].w3, m.layers[&l].w2),
+            (
+                MoeMatrixFormat::AbsVq4d256,
+                MoeMatrixFormat::AbsVq4d256,
+                MoeMatrixFormat::Nvfp4
+            )
+        );
     }
-
-    let idx_text =
-        fs::read_to_string(delta_tmp.path().join("model.safetensors.index.json")).unwrap();
-    let idx_val: Value = serde_json::from_str(&idx_text).unwrap();
+    let idx_val: Value = serde_json::from_str(
+        &fs::read_to_string(delta_tmp.path().join("model.safetensors.index.json")).unwrap(),
+    )
+    .unwrap();
     let wm = idx_val["weight_map"].as_object().unwrap();
     assert_eq!(
         wm["layers.2.ffn.experts.w2.weight"].as_str(),
@@ -1314,15 +1011,14 @@ fn pack_dsv41_delta_w2_upgrade_writes_only_changed_shards_and_loads_nvfp4() {
         wm["layers.3.ffn.experts.w2.weight_scale_2"].as_str(),
         Some("siphon-delta-w2-layer-03.safetensors")
     );
-    assert!(!wm.contains_key("layers.2.ffn.experts.w2.scale"));
     assert!(
-        wm["layers.2.ffn.experts.w1.weight"]
-            .as_str()
-            .unwrap()
-            .starts_with("model-")
+        !wm.contains_key("layers.2.ffn.experts.w2.scale")
+            && wm["layers.2.ffn.experts.w1.weight"]
+                .as_str()
+                .unwrap()
+                .starts_with("model-")
     );
 
-    // Verify native `SafetensorsShardIndex::open` resolves upgraded NVFP4 `w2` (not old AbsVQ)!
     let mut reader = SafetensorsShardIndex::open(delta_tmp.path()).unwrap();
     let w2_l2 = reader
         .load_packed_slab_experts(
@@ -1344,11 +1040,19 @@ fn pack_dsv41_delta_w2_upgrade_writes_only_changed_shards_and_loads_nvfp4() {
             out_dim,
             in_dim,
         } => {
-            assert_eq!((num_experts, out_dim, in_dim), (2, 256, 256));
-            assert_eq!(weight.len(), 2 * 256 * 128);
-            assert_eq!(weight_scale.len(), 2 * 256 * 16);
-            assert!((weight_scale_2[0] - 0.5).abs() < 1e-6);
-            assert!((weight_scale_2[1] - 0.75).abs() < 1e-6);
+            assert_eq!(
+                (
+                    num_experts,
+                    out_dim,
+                    in_dim,
+                    weight.len(),
+                    weight_scale.len()
+                ),
+                (2, 256, 256, 2 * 256 * 128, 2 * 256 * 16)
+            );
+            assert!(
+                (weight_scale_2[0] - 0.5).abs() < 1e-6 && (weight_scale_2[1] - 0.75).abs() < 1e-6
+            );
         }
         other => panic!("expected Nvfp4 for delta-upgraded L2.w2, got {other:?}"),
     }
@@ -1420,13 +1124,8 @@ fn create_synthetic_dsv41_checkpoint_with_mtp_experts(dir: &Path, mtp_use_mxfp4:
         }
     }
     let mtp_fname = "model-00008-of-00009.safetensors";
-    let refs: Vec<(&str, &str, Vec<usize>, Vec<u8>)> = mtp_ts
-        .iter()
-        .map(|(n, d, s, b)| (n.as_str(), *d, s.clone(), b.clone()))
-        .collect();
-    write_test_shard(&dir.join(mtp_fname), &refs);
-    for (name, _, _, _) in &mtp_ts {
-        wm.insert(name.clone(), Value::String(mtp_fname.to_owned()));
+    for name in write_test_shard(&dir.join(mtp_fname), mtp_ts) {
+        wm.insert(name, Value::String(mtp_fname.to_owned()));
     }
     fs::write(&index_path, serde_json::to_string_pretty(&idx_val).unwrap()).unwrap();
 }
@@ -1453,20 +1152,34 @@ fn pack_dsv41_mtp_t16_full_and_repack_only_nvfp4_and_mxfp4() {
         assert_eq!(full_sum.num_reused_shards, 0);
 
         let full_m = Dsv41QuantManifest::load(full_tmp.path()).unwrap();
-        assert_eq!(full_m.t16_state_bits, Some(10));
-        assert_eq!(full_m.t16_mul.as_deref(), Some("0x9597"));
-        assert_eq!(full_m.mtp_layers.len(), 1);
-        assert_eq!(full_m.mtp_layers[&0].w1, MoeMatrixFormat::T16K4);
-        assert_eq!(full_m.mtp_layers[&0].w3, MoeMatrixFormat::T16K4);
-        assert_eq!(full_m.mtp_layers[&0].w2, MoeMatrixFormat::T16K4);
-        assert_eq!(full_m.mtp_layers[&0].group_shift, 8);
-
+        assert_eq!(
+            (
+                full_m.t16_state_bits,
+                full_m.t16_mul.as_deref(),
+                full_m.mtp_layers.len(),
+                full_m.mtp_layers[&0].w1,
+                full_m.mtp_layers[&0].w3,
+                full_m.mtp_layers[&0].w2,
+                full_m.mtp_layers[&0].group_shift,
+            ),
+            (
+                Some(10),
+                Some("0x9597"),
+                1,
+                MoeMatrixFormat::T16K4,
+                MoeMatrixFormat::T16K4,
+                MoeMatrixFormat::T16K4,
+                8,
+            )
+        );
         let mut full_reader = SafetensorsShardIndex::open(full_tmp.path()).unwrap();
-        assert!(full_reader.contains("mtp.0.attn_norm.weight"));
-        assert!(full_reader.contains("mtp.0.main_proj.weight"));
-        assert!(full_reader.contains("mtp.0.ffn.experts.w1.weight"));
-        assert!(full_reader.contains("mtp.0.ffn.experts.w1.scale"));
-        assert!(!full_reader.contains("mtp.0.ffn.experts.0.w1.weight"));
+        assert!(
+            full_reader.contains("mtp.0.attn_norm.weight")
+                && full_reader.contains("mtp.0.main_proj.weight")
+                && full_reader.contains("mtp.0.ffn.experts.w1.weight")
+                && full_reader.contains("mtp.0.ffn.experts.w1.scale")
+                && !full_reader.contains("mtp.0.ffn.experts.0.w1.weight")
+        );
         assert_eq!(
             full_reader
                 .tensor_loc("mtp.0.ffn.experts.w1.weight")
@@ -1483,26 +1196,21 @@ fn pack_dsv41_mtp_t16_full_and_repack_only_nvfp4_and_mxfp4() {
         );
 
         let mut det_cfg = Dsv41Config::synthetic_small();
-        det_cfg.num_hidden_layers = 4;
-        det_cfg.num_nextn_predict_layers = 1;
-        det_cfg.dspark_block_size = 4;
-        let (has_bf16, has_absvq, has_mxfp4, has_nvfp4_pe) =
-            full_reader.detect_dsv41_moe_families(0, 4, &det_cfg, Some(&full_m));
-        assert!(!has_bf16);
-        assert!(
-            has_absvq,
-            "detect_dsv41_moe_families must detect T16 in mtp_layers"
+        (
+            det_cfg.num_hidden_layers,
+            det_cfg.num_nextn_predict_layers,
+            det_cfg.dspark_block_size,
+        ) = (4, 1, 4);
+        assert_eq!(
+            full_reader.detect_dsv41_moe_families(0, 4, &det_cfg, Some(&full_m)),
+            (false, true, false, true)
         );
-        assert!(!has_mxfp4);
-        assert!(has_nvfp4_pe);
-
         let mtp_w1 = full_reader
             .load_packed_slab_experts("mtp.0.ffn", "w1", MoeMatrixFormat::T16K4, 8, 256, 256, 2)
             .unwrap();
         assert!(matches!(mtp_w1, Dsv41ExpertWeight::T16K4 { .. }));
 
-        // 2. Two-step fast repack: first pack backbone to T16 K=4 WITHOUT --mtp-t16, then
-        //    run fast `--repack-mtp-only --mtp-t16 3` into a new directory.
+        // 2. Two-step fast repack: backbone T16 K=4 then `--repack-mtp-only --mtp-t16 3`.
         let base_tmp = tempfile::tempdir().unwrap();
         let _ = pack_dsv41_checkpoint(
             src_tmp.path(),
@@ -1526,36 +1234,39 @@ fn pack_dsv41_mtp_t16_full_and_repack_only_nvfp4_and_mxfp4() {
             .with_repack_mtp_only(true);
         let repack_sum = pack_dsv41_checkpoint(base_tmp.path(), repack_tmp.path(), &repack_opts)
             .expect("fast repack-mtp-only");
-        assert_eq!(repack_sum.num_shards, 1);
-        assert!(repack_sum.num_reused_shards >= 6);
         assert!(
-            repack_tmp
-                .path()
-                .join("siphon-mtp-00.safetensors")
-                .is_file()
+            repack_sum.num_shards == 1
+                && repack_sum.num_reused_shards >= 6
+                && repack_tmp
+                    .path()
+                    .join("siphon-mtp-00.safetensors")
+                    .is_file()
+                && !repack_tmp.path().join(&old_mtp_shard).exists()
         );
-        assert!(
-            !repack_tmp.path().join(&old_mtp_shard).exists(),
-            "old raw MTP shard `{old_mtp_shard}` must NOT be hardlinked into repack dst"
-        );
-
         let repack_m = Dsv41QuantManifest::load(repack_tmp.path()).unwrap();
-        assert_eq!(repack_m.layers.len(), 4);
-        assert_eq!(repack_m.mtp_layers.len(), 1);
-        assert_eq!(repack_m.mtp_layers[&0].w1, MoeMatrixFormat::T16K3);
-        assert_eq!(repack_m.mtp_layers[&0].w3, MoeMatrixFormat::T16K3);
-        assert_eq!(repack_m.mtp_layers[&0].w2, MoeMatrixFormat::T16K3);
-        assert_eq!(repack_m.mtp_layers[&0].group_shift, 8);
-
+        assert_eq!(
+            (
+                repack_m.layers.len(),
+                repack_m.mtp_layers.len(),
+                repack_m.mtp_layers[&0].w1,
+                repack_m.mtp_layers[&0].w3,
+                repack_m.mtp_layers[&0].w2,
+                repack_m.mtp_layers[&0].group_shift,
+            ),
+            (
+                4,
+                1,
+                MoeMatrixFormat::T16K3,
+                MoeMatrixFormat::T16K3,
+                MoeMatrixFormat::T16K3,
+                8,
+            )
+        );
         let repack_idx: Value = serde_json::from_str(
             &fs::read_to_string(repack_tmp.path().join("model.safetensors.index.json")).unwrap(),
         )
         .unwrap();
-        let repack_total_size = repack_idx["metadata"]["total_size"].as_u64().unwrap();
-        assert!(
-            repack_total_size < base_total_size,
-            "repacked T16-K3 MTP checkpoint ({repack_total_size}) must be smaller than raw MTP ({base_total_size})"
-        );
+        assert!(repack_idx["metadata"]["total_size"].as_u64().unwrap() < base_total_size);
         let mut repack_reader = SafetensorsShardIndex::open(repack_tmp.path()).unwrap();
         assert_eq!(
             repack_reader

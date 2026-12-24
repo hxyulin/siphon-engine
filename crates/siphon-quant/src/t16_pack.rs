@@ -19,9 +19,9 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, bail, ensure};
-use half::{bf16, f16};
+use half::f16;
 use serde::{Deserialize, Serialize};
-use siphon::{DecoderArchSpec, WeightNameScheme};
+use siphon::WeightNameScheme;
 use siphon_kernels::t16_f32_to_ue4m4;
 use siphon_runtime::{
     absvq::MoeMatrixFormat,
@@ -270,13 +270,6 @@ pub struct GenericWeightSchemeTarget {
 }
 
 impl GenericWeightSchemeTarget {
-    /// Builds a [`GenericWeightSchemeTarget`] directly from a parsed [`DecoderArchSpec`].
-    #[must_use]
-    pub fn from_arch(spec: &DecoderArchSpec) -> Self {
-        let scheme = WeightNameScheme::for_arch(spec);
-        Self::from_scheme(spec.arch_name.clone(), scheme)
-    }
-
     /// Builds a [`GenericWeightSchemeTarget`] from an explicit architecture name and
     /// [`WeightNameScheme`].
     #[must_use]
@@ -551,20 +544,6 @@ pub struct UniformT16Recipe {
 }
 
 impl UniformT16Recipe {
-    /// Creates a uniform `T16` recipe at `k_bits` (`2..=8`) with `codebook`.
-    pub fn uniform_t16(k_bits: u32, codebook: T16Codebook) -> Result<Self> {
-        let fmt = t16_format_for_k(k_bits)?;
-        Ok(Self {
-            name: format!("t16-k{k_bits}-{}", codebook.as_str()),
-            gate_up_fmt: fmt,
-            down_fmt: fmt,
-            codebook,
-            ue4m4_scales: codebook == T16Codebook::GaussS12,
-            dense_nvfp4: false,
-            int8_embed: false,
-        })
-    }
-
     /// Creates an asymmetric `T16` recipe protecting `down_proj` / `w2` at `down_k` while packing
     /// `gate_proj` / `up_proj` (`w1` / `w3`) at `gate_up_k`.
     pub fn asymmetric_t16(gate_up_k: u32, down_k: u32, codebook: T16Codebook) -> Result<Self> {
@@ -660,33 +639,9 @@ pub fn quantize_bf16_embed_to_int8(
         rows,
         cols
     );
-    let mut q_bytes = vec![0u8; rows * cols];
-    let mut scales = vec![0.0f32; rows];
-    for (r, sc_slot) in scales.iter_mut().enumerate().take(rows) {
-        let base = r * cols * 2;
-        let mut amax = 0.0f32;
-        for c in 0..cols {
-            let bits = u16::from_le_bytes([raw_bf16[base + c * 2], raw_bf16[base + c * 2 + 1]]);
-            let v = bf16::from_bits(bits).to_f32().abs();
-            if v > amax {
-                amax = v;
-            }
-        }
-        let sc = if amax > 0.0 { amax / 127.0 } else { 1.0 };
-        let inv = if amax > 0.0 { 127.0 / amax } else { 0.0 };
-        *sc_slot = sc;
-        let q_base = r * cols;
-        for c in 0..cols {
-            let bits = u16::from_le_bytes([raw_bf16[base + c * 2], raw_bf16[base + c * 2 + 1]]);
-            let v = bf16::from_bits(bits).to_f32();
-            let q = (v * inv).round().clamp(-127.0, 127.0) as i8;
-            q_bytes[q_base + c] = q.cast_unsigned();
-        }
-    }
-    let mut sc_bytes = Vec::with_capacity(rows * 4);
-    for s in scales {
-        sc_bytes.extend_from_slice(&s.to_le_bytes());
-    }
+    let (q_bytes, scales) =
+        siphon_runtime::absvq::quantize_bf16_slices_to_int8_host(&[(raw_bf16, rows)], cols);
+    let sc_bytes: Vec<u8> = scales.iter().flat_map(|s| s.to_le_bytes()).collect();
     Ok((q_bytes, sc_bytes))
 }
 
@@ -730,17 +685,14 @@ pub fn encode_f32_expert_slab_to_t16(
     let chunk_rows = n_rows.div_ceil(n_threads);
 
     std::thread::scope(|scope| {
-        let mut c_rem = codes.as_mut_slice();
-        let mut s_rem = scales_f16.as_mut_slice();
-        let mut r0 = 0usize;
-        while r0 < n_rows {
-            let take = chunk_rows.min(n_rows - r0);
+        for (ti, (c_part, s_part)) in codes
+            .chunks_mut(chunk_rows * row_code_bytes)
+            .zip(scales_f16.chunks_mut(chunk_rows * n_chunks * 2))
+            .enumerate()
+        {
+            let r0 = ti * chunk_rows;
+            let take = s_part.len() / (n_chunks * 2);
             let src_slice = &rows_f32[r0 * in_dim..(r0 + take) * in_dim];
-            let (c_part, c_next) = c_rem.split_at_mut(take * row_code_bytes);
-            let (s_part, s_next) = s_rem.split_at_mut(take * n_chunks * 2);
-            c_rem = c_next;
-            s_rem = s_next;
-            r0 += take;
             scope.spawn(move || {
                 let mut row_scales = vec![f16::ZERO; n_chunks];
                 for r in 0..take {
@@ -861,6 +813,99 @@ pub struct GenericT16PackSummary {
     pub elapsed_secs: f64,
 }
 
+/// Reads an eligible 2D dense linear weight (`F8_E4M3`/`U8`+`.scale`, `BF16`, or `F32` with
+/// `in_dim % 16 == 0`), quantizes it to ModelOpt NVFP4, pushes `{prefix}.{weight,weight_scale,weight_scale_2}`
+/// into `writer`, and records consumed source keys in `skipped_keys`.
+pub(crate) fn try_push_dense_nvfp4(
+    weight_key: &str,
+    src_index: &StreamingSourceIndex,
+    pool: &mut ShardReaderPool,
+    writer: &mut StreamingShardWriter,
+    shard_limit: Option<usize>,
+    skipped_keys: &mut BTreeSet<String>,
+) -> Result<bool> {
+    let w_loc = &src_index.tensors[weight_key];
+    if w_loc.shape.len() != 2 || !w_loc.shape[1].is_multiple_of(16) {
+        return Ok(false);
+    }
+    let (out_dim, in_dim) = (w_loc.shape[0], w_loc.shape[1]);
+    let prefix = weight_key.trim_end_matches(".weight");
+    let scale_key = format!("{prefix}.scale");
+    let w_bytes = pool.read_tensor_bytes(w_loc)?;
+    let lin = match w_loc.dtype.as_str() {
+        "F8_E4M3" | "U8" if src_index.tensors.contains_key(&scale_key) => {
+            let s_bytes = pool.read_tensor_bytes(&src_index.tensors[&scale_key])?;
+            skipped_keys.insert(scale_key);
+            Dsv41LinearWeight::Fp8B32Ue8m0 {
+                weight: w_bytes,
+                scale: s_bytes,
+                out_dim,
+                in_dim,
+            }
+        }
+        "BF16" => Dsv41LinearWeight::Bf16 {
+            data: w_bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes(*c))
+                .collect(),
+            out_dim,
+            in_dim,
+        },
+        "F32" => Dsv41LinearWeight::Fp32 {
+            data: w_bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
+                .collect(),
+            out_dim,
+            in_dim,
+        },
+        _ => return Ok(false),
+    };
+    let Dsv41LinearWeight::Nvfp4 {
+        weight,
+        scale,
+        gs2,
+        out_dim,
+        in_dim,
+    } = quantize_linear_to_nvfp4(&lin)?
+    else {
+        return Ok(false);
+    };
+    let tensors = [
+        (
+            format!("{prefix}.weight"),
+            "U8",
+            vec![out_dim, in_dim / 2],
+            weight,
+        ),
+        (
+            format!("{prefix}.weight_scale"),
+            "F8_E4M3",
+            vec![out_dim, in_dim / 16],
+            scale,
+        ),
+        (
+            format!("{prefix}.weight_scale_2"),
+            "F32",
+            vec![1],
+            gs2.to_le_bytes().to_vec(),
+        ),
+    ];
+    for (name, dtype, shape, data) in tensors {
+        if let Some(limit) = shard_limit {
+            writer.push_with_limit(name, dtype.to_owned(), shape, data, limit)?;
+        } else {
+            writer.push(name, dtype.to_owned(), shape, data);
+        }
+    }
+    skipped_keys.insert(weight_key.to_owned());
+    Ok(true)
+}
+
 fn decode_float_tensor_to_f32(dtype: &str, bytes: &[u8]) -> Result<Vec<f32>> {
     match dtype {
         "F32" => Ok(bytes
@@ -965,6 +1010,17 @@ pub fn pack_moe_checkpoint_with_target<T: QuantPackTarget, R: QuantPackRecipe>(
     let mut writer = StreamingShardWriter::new(dst_dir)?;
     let mut pool = ShardReaderPool::new();
 
+    let push_raw = |keys: &[String],
+                    pool: &mut ShardReaderPool,
+                    writer: &mut StreamingShardWriter|
+     -> Result<()> {
+        for name in keys {
+            let loc = &src_index.tensors[name];
+            let data = pool.read_tensor_bytes(loc)?;
+            writer.push(name.clone(), loc.dtype.clone(), loc.shape.clone(), data);
+        }
+        Ok(())
+    };
     if stage_start == 0 {
         for name in &embed_keys {
             let loc = &src_index.tensors[name];
@@ -979,16 +1035,8 @@ pub fn pack_moe_checkpoint_with_target<T: QuantPackTarget, R: QuantPackRecipe>(
                 writer.push(name.clone(), loc.dtype.clone(), loc.shape.clone(), data);
             }
         }
-        for name in &vision_keys {
-            let loc = &src_index.tensors[name];
-            let data = pool.read_tensor_bytes(loc)?;
-            writer.push(name.clone(), loc.dtype.clone(), loc.shape.clone(), data);
-        }
-        for name in &other_keys {
-            let loc = &src_index.tensors[name];
-            let data = pool.read_tensor_bytes(loc)?;
-            writer.push(name.clone(), loc.dtype.clone(), loc.shape.clone(), data);
-        }
+        push_raw(&vision_keys, &mut pool, &mut writer)?;
+        push_raw(&other_keys, &mut pool, &mut writer)?;
         writer.flush_shard()?;
     }
 
@@ -1003,65 +1051,15 @@ pub fn pack_moe_checkpoint_with_target<T: QuantPackTarget, R: QuantPackRecipe>(
             let mut skipped = BTreeSet::new();
             if plan.quantize_dense_nvfp4 {
                 for name in dense_keys {
-                    if !target.is_dense_nvfp4_target(name) {
-                        continue;
-                    }
-                    let loc = &src_index.tensors[name];
-                    if loc.shape.len() != 2 || !loc.shape[1].is_multiple_of(16) {
-                        continue;
-                    }
-                    let raw = layer_pool.read_tensor_bytes(loc)?;
-                    let lin = match loc.dtype.as_str() {
-                        "BF16" => Dsv41LinearWeight::Bf16 {
-                            data: raw
-                                .as_chunks::<2>()
-                                .0
-                                .iter()
-                                .map(|c| u16::from_le_bytes(*c))
-                                .collect(),
-                            out_dim: loc.shape[0],
-                            in_dim: loc.shape[1],
-                        },
-                        "F32" => Dsv41LinearWeight::Fp32 {
-                            data: raw
-                                .as_chunks::<4>()
-                                .0
-                                .iter()
-                                .map(|c| f32::from_le_bytes(*c))
-                                .collect(),
-                            out_dim: loc.shape[0],
-                            in_dim: loc.shape[1],
-                        },
-                        _ => continue,
-                    };
-                    if let Dsv41LinearWeight::Nvfp4 {
-                        weight,
-                        scale,
-                        gs2,
-                        out_dim,
-                        in_dim,
-                    } = quantize_linear_to_nvfp4(&lin)?
-                    {
-                        let pfx = name.trim_end_matches(".weight");
-                        writer.push(
-                            format!("{pfx}.weight"),
-                            "U8".to_owned(),
-                            vec![out_dim, in_dim / 2],
-                            weight,
-                        );
-                        writer.push(
-                            format!("{pfx}.weight_scale"),
-                            "F8_E4M3".to_owned(),
-                            vec![out_dim, in_dim / 16],
-                            scale,
-                        );
-                        writer.push(
-                            format!("{pfx}.weight_scale_2"),
-                            "F32".to_owned(),
-                            vec![1],
-                            gs2.to_le_bytes().to_vec(),
-                        );
-                        skipped.insert(name.clone());
+                    if target.is_dense_nvfp4_target(name) {
+                        try_push_dense_nvfp4(
+                            name,
+                            &src_index,
+                            &mut layer_pool,
+                            &mut writer,
+                            None,
+                            &mut skipped,
+                        )?;
                     }
                 }
             }
@@ -1210,11 +1208,7 @@ pub fn pack_moe_checkpoint_with_target<T: QuantPackTarget, R: QuantPackRecipe>(
     }
 
     if stage_end == num_hidden_layers && !head_keys.is_empty() {
-        for name in &head_keys {
-            let loc = &src_index.tensors[name];
-            let data = pool.read_tensor_bytes(loc)?;
-            writer.push(name.clone(), loc.dtype.clone(), loc.shape.clone(), data);
-        }
+        push_raw(&head_keys, &mut pool, &mut writer)?;
         writer.flush_shard()?;
     }
 
@@ -1259,48 +1253,51 @@ pub fn pack_moe_checkpoint_with_target<T: QuantPackTarget, R: QuantPackRecipe>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write as _;
 
     #[test]
     fn generic_weight_scheme_targets_classify_multiple_moe_architectures() {
-        // 1. Qwen 3 MoE (`model.layers.{L}.mlp.experts.{E}.{gate_proj,up_proj,down_proj}.weight`)
         let qwen3 = GenericWeightSchemeTarget::from_scheme("qwen3_moe", WeightNameScheme::qwen3());
         assert_eq!(
             qwen3.classify_tensor("model.embed_tokens.weight"),
             TensorRole::Embed
         );
         assert_eq!(qwen3.classify_tensor("lm_head.weight"), TensorRole::Head);
+        for (proj_s, proj) in [
+            ("gate_proj", MoeExpertProj::Gate),
+            ("down_proj", MoeExpertProj::Down),
+        ] {
+            assert_eq!(
+                qwen3.classify_tensor(&format!("model.layers.3.mlp.experts.17.{proj_s}.weight")),
+                TensorRole::LayerRoutedExpert {
+                    layer_idx: 3,
+                    expert_idx: 17,
+                    proj,
+                    suffix: "weight".to_owned()
+                }
+            );
+        }
         assert_eq!(
-            qwen3.classify_tensor("model.layers.3.mlp.experts.17.gate_proj.weight"),
-            TensorRole::LayerRoutedExpert {
-                layer_idx: 3,
-                expert_idx: 17,
-                proj: MoeExpertProj::Gate,
-                suffix: "weight".to_owned(),
-            }
+            (
+                qwen3.packed_expert_prefix(3).as_str(),
+                qwen3.proj_tensor_name(MoeExpertProj::Gate),
+                qwen3.proj_tensor_name(MoeExpertProj::Down)
+            ),
+            ("model.layers.3.mlp", "gate_proj", "down_proj")
         );
-        assert_eq!(
-            qwen3.classify_tensor("model.layers.3.mlp.experts.17.down_proj.weight"),
-            TensorRole::LayerRoutedExpert {
-                layer_idx: 3,
-                expert_idx: 17,
-                proj: MoeExpertProj::Down,
-                suffix: "weight".to_owned(),
-            }
-        );
-        assert_eq!(qwen3.packed_expert_prefix(3), "model.layers.3.mlp");
-        assert_eq!(qwen3.proj_tensor_name(MoeExpertProj::Gate), "gate_proj");
-        assert_eq!(qwen3.proj_tensor_name(MoeExpertProj::Down), "down_proj");
 
-        // 2. DeepSeek-V4.1 (`layers.{L}.ffn.experts.{E}.w{1,2,3}.*` + `engram.*` + `mtp.*`)
         let dsv41 = Dsv41PackTarget::new();
-        assert_eq!(dsv41.classify_tensor("embed.weight"), TensorRole::Embed);
-        assert_eq!(dsv41.classify_tensor("head.weight"), TensorRole::Head);
+        assert_eq!(
+            (
+                dsv41.classify_tensor("embed.weight"),
+                dsv41.classify_tensor("head.weight")
+            ),
+            (TensorRole::Embed, TensorRole::Head)
+        );
         assert_eq!(
             dsv41.classify_tensor("layers.1.engram.table.weight"),
             TensorRole::LayerSidecar {
                 layer_idx: 1,
-                kind: "engram",
+                kind: "engram"
             }
         );
         assert_eq!(
@@ -1309,7 +1306,7 @@ mod tests {
                 layer_idx: 12,
                 expert_idx: 383,
                 proj: MoeExpertProj::Down,
-                suffix: "weight_scale".to_owned(),
+                suffix: "weight_scale".to_owned()
             }
         );
         assert_eq!(
@@ -1317,15 +1314,21 @@ mod tests {
             TensorRole::AuxLayer {
                 group: "mtp",
                 idx: 0,
-                expert: Some((5, MoeExpertProj::Gate, "weight".to_owned())),
+                expert: Some((5, MoeExpertProj::Gate, "weight".to_owned()))
             }
         );
-        assert!(dsv41.is_dense_nvfp4_target("layers.4.attn.wq_b.weight"));
-        assert!(!dsv41.is_dense_nvfp4_target("layers.4.attn.wq_a.weight"));
-        assert_eq!(dsv41.packed_expert_prefix(12), "layers.12.ffn");
-        assert_eq!(dsv41.proj_tensor_name(MoeExpertProj::Down), "w2");
+        assert!(
+            dsv41.is_dense_nvfp4_target("layers.4.attn.wq_b.weight")
+                && !dsv41.is_dense_nvfp4_target("layers.4.attn.wq_a.weight")
+        );
+        assert_eq!(
+            (
+                dsv41.packed_expert_prefix(12).as_str(),
+                dsv41.proj_tensor_name(MoeExpertProj::Down)
+            ),
+            ("layers.12.ffn", "w2")
+        );
 
-        // 3. Nemotron-H (`backbone.layers.{L}.mixer.experts.{E}.{up_proj,down_proj}.weight`)
         let nemotron =
             GenericWeightSchemeTarget::from_scheme("nemotron_h", WeightNameScheme::nemotron_h());
         assert_eq!(
@@ -1338,7 +1341,7 @@ mod tests {
                 layer_idx: 7,
                 expert_idx: 4,
                 proj: MoeExpertProj::Up,
-                suffix: "weight".to_owned(),
+                suffix: "weight".to_owned()
             }
         );
         assert_eq!(nemotron.packed_expert_prefix(7), "backbone.layers.7.mixer");
@@ -1350,6 +1353,7 @@ mod tests {
         reason = "builds a complete synthetic Qwen3-MoE BF16 checkpoint on disk and verifies generic T16 packing, manifest, and tensor shapes"
     )]
     fn generic_t16_packer_packs_synthetic_qwen3_moe_bf16_checkpoint() {
+        use half::bf16;
         let src_dir = tempfile::tempdir().expect("src tempdir");
         let dst_dir = tempfile::tempdir().expect("dst tempdir");
 
@@ -1414,32 +1418,10 @@ mod tests {
         ));
 
         // Write single safetensors shard + config.json.
-        let mut hdr = serde_json::Map::new();
-        let mut off = 0usize;
-        for (name, dtype, shape, data) in &tensors {
-            let end = off + data.len();
-            hdr.insert(
-                name.clone(),
-                serde_json::json!({
-                    "dtype": dtype,
-                    "shape": shape,
-                    "data_offsets": [off, end],
-                }),
-            );
-            off = end;
-        }
-        let mut hdr_bytes = serde_json::to_vec(&serde_json::Value::Object(hdr)).unwrap();
-        while !hdr_bytes.len().is_multiple_of(8) {
-            hdr_bytes.push(b' ');
-        }
-        let mut f = fs::File::create(src_dir.path().join("model.safetensors")).unwrap();
-        f.write_all(&(hdr_bytes.len() as u64).to_le_bytes())
-            .unwrap();
-        f.write_all(&hdr_bytes).unwrap();
-        for (_, _, _, data) in &tensors {
-            f.write_all(data).unwrap();
-        }
-        f.flush().unwrap();
+        let _ = crate::streaming_io::write_test_shard_owned(
+            &src_dir.path().join("model.safetensors"),
+            tensors,
+        );
         fs::write(
             src_dir.path().join("config.json"),
             r#"{"model_type":"qwen3_moe","num_hidden_layers":1,"hidden_size":256}"#,

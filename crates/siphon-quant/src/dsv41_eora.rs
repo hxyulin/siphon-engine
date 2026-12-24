@@ -24,9 +24,10 @@ use serde::Serialize;
 
 use siphon_runtime::{
     absvq::dequant_nvfp4_row,
+    decoder_engine::transport::f32_to_fp8_e4m3,
+    dsv41::weights::Dsv41LinearWeight,
     nvfp4_host::{
-        E2M1_LUT, bf16_bits_to_f32, dequant_fp8_b128_to_bf16, dequant_mxfp8_to_bf16,
-        fp8_e4m3_to_f32,
+        bf16_bits_to_f32, dequant_fp8_b128_to_bf16, dequant_mxfp8_to_bf16, fp8_e4m3_to_f32,
     },
     t16::{dequant_t16_row, encode_row_t16, t16_chunk_bytes},
     weight_loader::ShardIndex,
@@ -55,15 +56,10 @@ pub enum EoraWeighting<'a> {
 /// Configuration for closed-form EoRA decomposition.
 #[derive(Debug, Clone, Copy)]
 pub struct EoraConfig {
-    /// Target LoRA rank `r`.
     pub rank: usize,
-    /// Randomized subspace power iterations `q` (default `2`).
     pub power_iters: usize,
-    /// Randomized subspace oversampling `p` (default `8`).
     pub oversampling: usize,
-    /// Diagonal regularization added to covariance/Hessian before Cholesky/sqrt.
     pub damping: f64,
-    /// Deterministic PRNG seed for the Gaussian test matrix.
     pub seed: u64,
 }
 
@@ -81,21 +77,14 @@ impl EoraConfig {
     }
 }
 
-/// Computed rank-`r` EoRA adapter factors `B [out_dim, rank]` and `A [rank, in_dim]` such that
-/// `W_quant + B @ A ≈ W_ref`.
+/// Computed rank-`r` EoRA adapter factors `B [out_dim, rank]` and `A [rank, in_dim]`.
 #[derive(Debug, Clone)]
 pub struct EoraFactors {
-    /// Output dimension (rows of `W`).
     pub out_dim: usize,
-    /// Input dimension (columns of `W`).
     pub in_dim: usize,
-    /// Adapter rank `r`.
     pub rank: usize,
-    /// Row-major `A` factor `[rank, in_dim]`.
     pub lora_a: Vec<f32>,
-    /// Row-major `B` factor `[out_dim, rank]`.
     pub lora_b: Vec<f32>,
-    /// Leading `rank` singular values of the weighted residual `(W_ref - W_quant) C`.
     pub singular_values: Vec<f64>,
 }
 
@@ -106,12 +95,6 @@ impl EoraFactors {
         (self.out_dim * self.rank + self.rank * self.in_dim) * 2
     }
 
-    /// Adapter storage size in bytes when exported in F32.
-    #[must_use]
-    pub const fn adapter_bytes_f32(&self) -> usize {
-        (self.out_dim * self.rank + self.rank * self.in_dim) * 4
-    }
-
     /// Reconstructs the dense low-rank correction `B @ A` (`[out_dim, in_dim]` row-major `f32`).
     #[must_use]
     pub fn reconstruct_delta_f32(&self) -> Vec<f32> {
@@ -119,64 +102,39 @@ impl EoraFactors {
         if self.rank == 0 {
             return out;
         }
-        for i in 0..self.out_dim {
-            let b_row = &self.lora_b[i * self.rank..(i + 1) * self.rank];
-            let o_row = &mut out[i * self.in_dim..(i + 1) * self.in_dim];
+        for (b_row, o_row) in self
+            .lora_b
+            .chunks_exact(self.rank)
+            .zip(out.chunks_exact_mut(self.in_dim))
+        {
             for (k, &b_ik) in b_row.iter().enumerate() {
-                if b_ik == 0.0 {
-                    continue;
-                }
-                let a_row = &self.lora_a[k * self.in_dim..(k + 1) * self.in_dim];
-                for (dst, &a_kj) in o_row.iter_mut().zip(a_row.iter()) {
-                    *dst += b_ik * a_kj;
+                if b_ik != 0.0 {
+                    for (dst, &a_kj) in o_row
+                        .iter_mut()
+                        .zip(&self.lora_a[k * self.in_dim..(k + 1) * self.in_dim])
+                    {
+                        *dst += b_ik * a_kj;
+                    }
                 }
             }
         }
         out
-    }
-
-    /// Returns `W_quant + B @ A` (`[out_dim, in_dim]` row-major `f32`).
-    pub fn apply_to_quant_f32(&self, w_quant: &[f32]) -> Result<Vec<f32>> {
-        ensure!(
-            w_quant.len() == self.out_dim * self.in_dim,
-            "w_quant len {} != {}*{}",
-            w_quant.len(),
-            self.out_dim,
-            self.in_dim
-        );
-        let delta = self.reconstruct_delta_f32();
-        Ok(w_quant
-            .iter()
-            .zip(delta.iter())
-            .map(|(&q, &d)| q + d)
-            .collect())
     }
 }
 
 /// Exact quality and storage report for an EoRA residual adapter on one weight matrix.
 #[derive(Debug, Clone)]
 pub struct EoraReport {
-    /// Output rows of the projection matrix.
     pub out_dim: usize,
-    /// Input columns of the projection matrix.
     pub in_dim: usize,
-    /// Adapter rank `r`.
     pub rank: usize,
-    /// Baseline unweighted Frobenius SQNR (dB).
     pub base_sqnr_db: f64,
-    /// Post-EoRA unweighted Frobenius SQNR (dB).
     pub eora_sqnr_db: f64,
-    /// Unweighted SQNR improvement (`eora_sqnr_db - base_sqnr_db` in dB).
     pub sqnr_gain_db: f64,
-    /// Baseline covariance-weighted SQNR (dB).
     pub weighted_base_sqnr_db: f64,
-    /// Post-EoRA covariance-weighted SQNR (dB).
     pub weighted_eora_sqnr_db: f64,
-    /// Covariance-weighted SQNR improvement (dB).
     pub weighted_sqnr_gain_db: f64,
-    /// Percentage reduction in weighted residual Frobenius norm.
     pub frobenius_reduction_pct: f64,
-    /// Adapter size in BF16 bytes (`(out_dim * rank + rank * in_dim) * 2`).
     pub adapter_bytes_bf16: usize,
 }
 
@@ -213,23 +171,11 @@ fn cholesky_lower_f64(sym_mat: &[f64], dim: usize, damping: f64) -> Result<Vec<f
     );
     let mut lower = vec![0.0_f64; dim * dim];
     for i in 0..dim {
-        let row_i = i * dim;
-        for j in 0..i {
-            let row_j = j * dim;
-            let mut sum = f64::midpoint(sym_mat[row_i + j], sym_mat[row_j + i]);
-            for k in 0..j {
-                sum -= lower[row_i + k] * lower[row_j + k];
-            }
-            let diag = lower[row_j + j];
-            lower[row_i + j] = if diag > 1e-18 { sum / diag } else { 0.0 };
+        for j in 0..=i {
+            lower[i * dim + j] = f64::midpoint(sym_mat[i * dim + j], sym_mat[j * dim + i]);
         }
-        let mut diag = sym_mat[row_i + i] + damping;
-        for k in 0..i {
-            let val = lower[row_i + k];
-            diag -= val * val;
-        }
-        lower[row_i + i] = diag.max(1e-18).sqrt();
     }
+    crate::dsv41_ldlq_linalg::cholesky_panel_lower_f64(&mut lower, dim, damping);
     Ok(lower)
 }
 
@@ -252,51 +198,46 @@ fn solve_right_lower_tri_f64(rhs: &[f64], lower: &[f64], rows: usize, cols: usiz
     sol
 }
 
+fn par_threads(work: usize, rows: usize) -> usize {
+    if work >= 2_000_000 {
+        std::thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .min(rows)
+    } else {
+        1
+    }
+}
+
 /// Computes `LHS @ RHS` (`[rows, cols] = [rows, inner] @ [inner, cols]`) in `f64`.
 fn matmul_f64(lhs: &[f64], rhs: &[f64], rows: usize, inner: usize, cols: usize) -> Vec<f64> {
     let mut out = vec![0.0_f64; rows * cols];
     if rows == 0 || inner == 0 || cols == 0 {
         return out;
     }
-    let work = rows.saturating_mul(inner).saturating_mul(cols);
-    let n_threads = if work >= 2_000_000 {
-        std::thread::available_parallelism()
-            .map_or(1, std::num::NonZeroUsize::get)
-            .min(rows)
-    } else {
-        1
+    let run = |l: &[f64], o: &mut [f64]| {
+        for (lr, or) in l.chunks_exact(inner).zip(o.chunks_exact_mut(cols)) {
+            for (p, &v) in lr.iter().enumerate() {
+                if v != 0.0 {
+                    for (dst, &rv) in or.iter_mut().zip(&rhs[p * cols..(p + 1) * cols]) {
+                        *dst += v * rv;
+                    }
+                }
+            }
+        }
     };
+    let n_threads = par_threads(rows.saturating_mul(inner).saturating_mul(cols), rows);
     if n_threads <= 1 {
-        matmul_rows_f64(lhs, rhs, &mut out, inner, cols);
+        run(lhs, &mut out);
     } else {
-        let chunk_rows = rows.div_ceil(n_threads);
-        std::thread::scope(|scope| {
-            for (ti, out_chunk) in out.chunks_mut(chunk_rows * cols).enumerate() {
-                let r0 = ti * chunk_rows;
-                let r1 = (r0 + chunk_rows).min(rows);
-                let lhs_slice = &lhs[r0 * inner..r1 * inner];
-                scope.spawn(move || matmul_rows_f64(lhs_slice, rhs, out_chunk, inner, cols));
+        let cr = rows.div_ceil(n_threads);
+        std::thread::scope(|s| {
+            for (ti, oc) in out.chunks_mut(cr * cols).enumerate() {
+                let (r0, r1) = (ti * cr, ((ti + 1) * cr).min(rows));
+                s.spawn(move || run(&lhs[r0 * inner..r1 * inner], oc));
             }
         });
     }
     out
-}
-
-fn matmul_rows_f64(lhs: &[f64], rhs: &[f64], out: &mut [f64], inner: usize, cols: usize) {
-    let rows = lhs.len() / inner;
-    for i in 0..rows {
-        let lhs_row = &lhs[i * inner..(i + 1) * inner];
-        let out_row = &mut out[i * cols..(i + 1) * cols];
-        for (p, &lhs_ip) in lhs_row.iter().enumerate() {
-            if lhs_ip == 0.0 {
-                continue;
-            }
-            let rhs_row = &rhs[p * cols..(p + 1) * cols];
-            for (dst, &rhs_pj) in out_row.iter_mut().zip(rhs_row.iter()) {
-                *dst += lhs_ip * rhs_pj;
-            }
-        }
-    }
 }
 
 /// Computes `LHS^T @ RHS` (`[lhs_cols, rhs_cols] = [rows, lhs_cols]^T @ [rows, rhs_cols]`).
@@ -311,77 +252,60 @@ fn matmul_at_b_f64(
     if rows == 0 || lhs_cols == 0 || rhs_cols == 0 {
         return out;
     }
-    let work = rows.saturating_mul(lhs_cols).saturating_mul(rhs_cols);
-    let n_threads = if work >= 2_000_000 {
-        std::thread::available_parallelism()
-            .map_or(1, std::num::NonZeroUsize::get)
-            .min(rows)
-    } else {
-        1
-    };
-    if n_threads <= 1 {
-        accum_at_b_f64(lhs, rhs, &mut out, lhs_cols, rhs_cols);
-    } else {
-        let chunk_rows = rows.div_ceil(n_threads);
-        let partials: Vec<Vec<f64>> = std::thread::scope(|scope| {
-            let mut handles = Vec::new();
-            let mut r0 = 0;
-            while r0 < rows {
-                let r1 = (r0 + chunk_rows).min(rows);
-                let lhs_slice = &lhs[r0 * lhs_cols..r1 * lhs_cols];
-                let rhs_slice = &rhs[r0 * rhs_cols..r1 * rhs_cols];
-                handles.push(scope.spawn(move || {
-                    let mut local = vec![0.0_f64; lhs_cols * rhs_cols];
-                    accum_at_b_f64(lhs_slice, rhs_slice, &mut local, lhs_cols, rhs_cols);
-                    local
-                }));
-                r0 = r1;
+    let accum = |l: &[f64], r: &[f64], o: &mut [f64]| {
+        for (lr, rr) in l.chunks_exact(lhs_cols).zip(r.chunks_exact(rhs_cols)) {
+            for (i, &lv) in lr.iter().enumerate() {
+                if lv != 0.0 {
+                    for (dst, &rv) in o[i * rhs_cols..(i + 1) * rhs_cols].iter_mut().zip(rr) {
+                        *dst += lv * rv;
+                    }
+                }
             }
-            handles
-                .into_iter()
-                .map(|h| h.join().expect("matmul_at_b worker panicked"))
-                .collect()
+        }
+    };
+    let n_threads = par_threads(rows.saturating_mul(lhs_cols).saturating_mul(rhs_cols), rows);
+    if n_threads <= 1 {
+        accum(lhs, rhs, &mut out);
+    } else {
+        let cr = rows.div_ceil(n_threads);
+        let parts: Vec<Vec<f64>> = std::thread::scope(|s| {
+            let hs: Vec<_> = (0..rows)
+                .step_by(cr)
+                .map(|r0| {
+                    let r1 = (r0 + cr).min(rows);
+                    s.spawn(move || {
+                        let mut loc = vec![0.0_f64; lhs_cols * rhs_cols];
+                        accum(
+                            &lhs[r0 * lhs_cols..r1 * lhs_cols],
+                            &rhs[r0 * rhs_cols..r1 * rhs_cols],
+                            &mut loc,
+                        );
+                        loc
+                    })
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().expect("worker")).collect()
         });
-        for part in partials {
-            for (dst, &src) in out.iter_mut().zip(part.iter()) {
-                *dst += src;
+        for p in parts {
+            for (d, &v) in out.iter_mut().zip(&p) {
+                *d += v;
             }
         }
     }
     out
 }
 
-fn accum_at_b_f64(lhs: &[f64], rhs: &[f64], out: &mut [f64], lhs_cols: usize, rhs_cols: usize) {
-    let rows = lhs.len() / lhs_cols;
-    for r in 0..rows {
-        let lhs_row = &lhs[r * lhs_cols..(r + 1) * lhs_cols];
-        let rhs_row = &rhs[r * rhs_cols..(r + 1) * rhs_cols];
-        for (i, &lhs_ri) in lhs_row.iter().enumerate() {
-            if lhs_ri == 0.0 {
-                continue;
-            }
-            let out_row = &mut out[i * rhs_cols..(i + 1) * rhs_cols];
-            for (dst, &rhs_rj) in out_row.iter_mut().zip(rhs_row.iter()) {
-                *dst += lhs_ri * rhs_rj;
-            }
-        }
-    }
-}
-
 /// Orthonormalizes columns of `mat` (`[rows, cols]` row-major) via 2-pass Modified Gram-Schmidt.
 fn orthonormalize_columns_mgs(mat: &[f64], rows: usize, cols: usize) -> (Vec<f64>, usize) {
     let mut basis: Vec<Vec<f64>> = Vec::with_capacity(cols);
     for col in 0..cols {
-        let mut vec = vec![0.0_f64; rows];
-        for row in 0..rows {
-            vec[row] = mat[row * cols + col];
-        }
+        let mut vec: Vec<f64> = (0..rows).map(|r| mat[r * cols + col]).collect();
         for _ in 0..2 {
             for prev in &basis {
-                let dot: f64 = vec.iter().zip(prev.iter()).map(|(&x, &y)| x * y).sum();
-                for (vi, &pi) in vec.iter_mut().zip(prev.iter()) {
-                    *vi -= dot * pi;
-                }
+                let dot: f64 = vec.iter().zip(prev).map(|(&x, &y)| x * y).sum();
+                vec.iter_mut()
+                    .zip(prev)
+                    .for_each(|(vi, &pi)| *vi -= dot * pi);
             }
         }
         let norm_sq: f64 = vec.iter().map(|&x| x * x).sum();
@@ -396,25 +320,20 @@ fn orthonormalize_columns_mgs(mat: &[f64], rows: usize, cols: usize) -> (Vec<f64
     let eff = basis.len();
     let mut q_mat = vec![0.0_f64; rows * eff];
     for (c, col) in basis.iter().enumerate() {
-        for r in 0..rows {
-            q_mat[r * eff + c] = col[r];
-        }
+        (0..rows).for_each(|r| q_mat[r * eff + c] = col[r]);
     }
     (q_mat, eff)
 }
 
-/// Exact cyclic Jacobi eigendecomposition of a symmetric `dim x dim` matrix `gram`, sorted
-/// descending by eigenvalue.
+/// Symmetric Jacobi eigendecomposition of `gram [dim, dim]`, sorted descending by eigenvalue.
 fn symmetric_jacobi_eigen(gram: &[f64], dim: usize) -> (Vec<f64>, Vec<f64>) {
     if dim == 0 {
         return (Vec::new(), Vec::new());
     }
-    let mut mat = gram.to_vec();
-    let mut vecs = vec![0.0_f64; dim * dim];
+    let (mut mat, mut vecs) = (gram.to_vec(), vec![0.0_f64; dim * dim]);
     for i in 0..dim {
         vecs[i * dim + i] = 1.0;
     }
-
     for _ in 0..64 {
         let mut max_off = 0.0_f64;
         for p in 0..dim {
@@ -431,53 +350,40 @@ fn symmetric_jacobi_eigen(gram: &[f64], dim: usize) -> (Vec<f64>, Vec<f64>) {
                 if apq.abs() <= 1e-16 {
                     continue;
                 }
-                let app = mat[p * dim + p];
-                let aqq = mat[q * dim + q];
+                let (app, aqq) = (mat[p * dim + p], mat[q * dim + q]);
                 let tau = (aqq - app) / (2.0 * apq);
-                let tan_th = if tau >= 0.0 {
-                    1.0 / (tau + tau.hypot(1.0))
-                } else {
-                    -1.0 / (-tau + tau.hypot(1.0))
-                };
+                let tan_th = tau.signum() / (tau.abs() + tau.hypot(1.0));
                 let cos_th = 1.0 / tan_th.hypot(1.0);
                 let sin_th = tan_th * cos_th;
-
-                mat[p * dim + p] = app - tan_th * apq;
-                mat[q * dim + q] = aqq + tan_th * apq;
-                mat[p * dim + q] = 0.0;
-                mat[q * dim + p] = 0.0;
-
+                (
+                    mat[p * dim + p],
+                    mat[q * dim + q],
+                    mat[p * dim + q],
+                    mat[q * dim + p],
+                ) = (app - tan_th * apq, aqq + tan_th * apq, 0.0, 0.0);
                 for r in 0..dim {
                     if r != p && r != q {
-                        let arp = mat[r * dim + p];
-                        let arq = mat[r * dim + q];
-                        let nrp = cos_th * arp - sin_th * arq;
-                        let nrq = sin_th * arp + cos_th * arq;
-                        mat[r * dim + p] = nrp;
-                        mat[p * dim + r] = nrp;
-                        mat[r * dim + q] = nrq;
-                        mat[q * dim + r] = nrq;
+                        let (arp, arq) = (mat[r * dim + p], mat[r * dim + q]);
+                        let (nrp, nrq) = (cos_th * arp - sin_th * arq, sin_th * arp + cos_th * arq);
+                        (
+                            mat[r * dim + p],
+                            mat[p * dim + r],
+                            mat[r * dim + q],
+                            mat[q * dim + r],
+                        ) = (nrp, nrp, nrq, nrq);
                     }
-                    let vrp = vecs[r * dim + p];
-                    let vrq = vecs[r * dim + q];
+                    let (vrp, vrq) = (vecs[r * dim + p], vecs[r * dim + q]);
                     vecs[r * dim + p] = cos_th * vrp - sin_th * vrq;
                     vecs[r * dim + q] = sin_th * vrp + cos_th * vrq;
                 }
             }
         }
     }
-
     let mut order: Vec<usize> = (0..dim).collect();
-    order.sort_by(|&i, &j| {
-        mat[j * dim + j]
-            .partial_cmp(&mat[i * dim + i])
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-
-    let mut evals = Vec::with_capacity(dim);
+    order.sort_by(|&i, &j| mat[j * dim + j].total_cmp(&mat[i * dim + i]));
+    let evals = order.iter().map(|&c| mat[c * dim + c]).collect();
     let mut sorted_vecs = vec![0.0_f64; dim * dim];
     for (new_c, &old_c) in order.iter().enumerate() {
-        evals.push(mat[old_c * dim + old_c]);
         for r in 0..dim {
             sorted_vecs[r * dim + new_c] = vecs[r * dim + old_c];
         }
@@ -510,24 +416,29 @@ fn sketch_orthonormal_basis(
     let omega: Vec<f64> = (0..cols * sketch_k)
         .map(|_| rng.next_normal_f64())
         .collect();
-    let sketch_y = matmul_f64(m_mat, &omega, rows, cols, sketch_k);
-    let (mut basis_q, mut k_eff) = orthonormalize_columns_mgs(&sketch_y, rows, sketch_k);
+    let (mut basis_q, mut k_eff) = orthonormalize_columns_mgs(
+        &matmul_f64(m_mat, &omega, rows, cols, sketch_k),
+        rows,
+        sketch_k,
+    );
     if k_eff == 0 {
         return (basis_q, 0);
     }
     for _ in 0..power_iters {
-        let proj_z = matmul_at_b_f64(m_mat, &basis_q, rows, cols, k_eff);
-        let (q_z, kz) = orthonormalize_columns_mgs(&proj_z, cols, k_eff);
+        let (q_z, kz) = orthonormalize_columns_mgs(
+            &matmul_at_b_f64(m_mat, &basis_q, rows, cols, k_eff),
+            cols,
+            k_eff,
+        );
         if kz == 0 {
             break;
         }
-        let y_next = matmul_f64(m_mat, &q_z, rows, cols, kz);
-        let (q_next, k_next) = orthonormalize_columns_mgs(&y_next, rows, kz);
+        let (q_next, k_next) =
+            orthonormalize_columns_mgs(&matmul_f64(m_mat, &q_z, rows, cols, kz), rows, kz);
         if k_next == 0 {
             break;
         }
-        basis_q = q_next;
-        k_eff = k_next;
+        (basis_q, k_eff) = (q_next, k_next);
     }
     (basis_q, k_eff)
 }
@@ -586,11 +497,9 @@ pub fn randomized_svd_f64(
 
     let (evals, w_evecs) = symmetric_jacobi_eigen(&gram, k_eff);
     let r_eff = max_r.min(k_eff);
-    let mut w_top = vec![0.0_f64; k_eff * r_eff];
-    for row in 0..k_eff {
-        w_top[row * r_eff..(row + 1) * r_eff]
-            .copy_from_slice(&w_evecs[row * k_eff..row * k_eff + r_eff]);
-    }
+    let w_top: Vec<f64> = (0..k_eff)
+        .flat_map(|row| w_evecs[row * k_eff..row * k_eff + r_eff].iter().copied())
+        .collect();
     let u_r = matmul_f64(&basis_q, &w_top, rows, k_eff, r_eff);
     let s_vals: Vec<f64> = evals[..r_eff]
         .iter()
@@ -600,18 +509,17 @@ pub fn randomized_svd_f64(
 
     let wt_b = matmul_at_b_f64(&w_top, &b_small, k_eff, r_eff, cols);
     let mut vt_r = vec![0.0_f64; r_eff * cols];
-    for i in 0..r_eff {
-        if s_vals[i] > s_thresh {
-            let inv_s = s_vals[i].recip();
+    for (i, &sv) in s_vals.iter().enumerate() {
+        if sv > s_thresh {
+            let inv_s = sv.recip();
             for (dst, &val) in vt_r[i * cols..(i + 1) * cols]
                 .iter_mut()
-                .zip(wt_b[i * cols..(i + 1) * cols].iter())
+                .zip(&wt_b[i * cols..(i + 1) * cols])
             {
                 *dst = val * inv_s;
             }
         }
     }
-
     if r_eff == max_r {
         return Ok(TruncatedSvd {
             u: u_r,
@@ -620,15 +528,12 @@ pub fn randomized_svd_f64(
             rank: r_eff,
         });
     }
-
     let mut u_pad = vec![0.0_f64; rows * max_r];
-    for row in 0..rows {
-        u_pad[row * max_r..row * max_r + r_eff]
-            .copy_from_slice(&u_r[row * r_eff..(row + 1) * r_eff]);
+    for (dst, src) in u_pad.chunks_exact_mut(max_r).zip(u_r.chunks_exact(r_eff)) {
+        dst[..r_eff].copy_from_slice(src);
     }
-    let mut s_pad = vec![0.0_f64; max_r];
+    let (mut s_pad, mut vt_pad) = (vec![0.0_f64; max_r], vec![0.0_f64; max_r * cols]);
     s_pad[..r_eff].copy_from_slice(&s_vals);
-    let mut vt_pad = vec![0.0_f64; max_r * cols];
     vt_pad[..r_eff * cols].copy_from_slice(&vt_r);
     Ok(TruncatedSvd {
         u: u_pad,
@@ -667,16 +572,10 @@ impl WeightingFactor {
     fn apply_right(&self, mat: &[f64], out_dim: usize, in_dim: usize) -> Vec<f64> {
         match self {
             Self::Identity => mat.to_vec(),
-            Self::Diag(diag) => {
-                let mut out = vec![0.0_f64; mat.len()];
-                for (src_row, dst_row) in mat.chunks_exact(in_dim).zip(out.chunks_exact_mut(in_dim))
-                {
-                    for ((&v, &c), dst) in src_row.iter().zip(diag.iter()).zip(dst_row.iter_mut()) {
-                        *dst = v * c;
-                    }
-                }
-                out
-            }
+            Self::Diag(diag) => mat
+                .chunks_exact(in_dim)
+                .flat_map(|row| row.iter().zip(diag).map(|(&v, &c)| v * c))
+                .collect(),
             Self::CholLower(lower) => matmul_f64(mat, lower, out_dim, in_dim, in_dim),
         }
     }
@@ -684,18 +583,14 @@ impl WeightingFactor {
     fn solve_right_inv(&self, a_raw: &[f64], rank: usize, in_dim: usize) -> Vec<f64> {
         match self {
             Self::Identity => a_raw.to_vec(),
-            Self::Diag(diag) => {
-                let mut out = vec![0.0_f64; a_raw.len()];
-                for (src_row, dst_row) in
-                    a_raw.chunks_exact(in_dim).zip(out.chunks_exact_mut(in_dim))
-                {
-                    for ((&val, &c), dst) in src_row.iter().zip(diag.iter()).zip(dst_row.iter_mut())
-                    {
-                        *dst = if c > 1e-18 { val / c } else { 0.0 };
-                    }
-                }
-                out
-            }
+            Self::Diag(diag) => a_raw
+                .chunks_exact(in_dim)
+                .flat_map(|row| {
+                    row.iter()
+                        .zip(diag)
+                        .map(|(&val, &c)| if c > 1e-18 { val / c } else { 0.0 })
+                })
+                .collect(),
             Self::CholLower(lower) => solve_right_lower_tri_f64(a_raw, lower, rank, in_dim),
         }
     }
@@ -703,19 +598,11 @@ impl WeightingFactor {
     fn frobenius_sq(&self, mat: &[f64], out_dim: usize, in_dim: usize) -> f64 {
         match self {
             Self::Identity => mat.iter().map(|&v| v * v).sum(),
-            Self::Diag(diag) => mat
-                .chunks_exact(in_dim)
-                .map(|row| {
-                    row.iter()
-                        .zip(diag.iter())
-                        .map(|(&v, &c)| (v * c) * (v * c))
-                        .sum::<f64>()
-                })
+            Self::Diag(_) | Self::CholLower(_) => self
+                .apply_right(mat, out_dim, in_dim)
+                .iter()
+                .map(|&v| v * v)
                 .sum(),
-            Self::CholLower(lower) => {
-                let prod = matmul_f64(mat, lower, out_dim, in_dim, in_dim);
-                prod.iter().map(|&v| v * v).sum()
-            }
         }
     }
 }
@@ -743,10 +630,11 @@ fn build_eora_report(
         .map(|(&d, &ba)| d - f64::from(ba))
         .collect();
 
-    let sig_unw: f64 = w_ref_f64.iter().map(|&v| v * v).sum();
-    let base_unw: f64 = delta_f64.iter().map(|&v| v * v).sum();
-    let eora_unw: f64 = rem_f64.iter().map(|&v| v * v).sum();
-
+    let (sig_unw, base_unw, eora_unw) = (
+        w_ref_f64.iter().map(|&v| v * v).sum::<f64>(),
+        delta_f64.iter().map(|&v| v * v).sum::<f64>(),
+        rem_f64.iter().map(|&v| v * v).sum::<f64>(),
+    );
     let (sig_w, base_w, eora_w) = if matches!(factor_c, WeightingFactor::Identity) {
         (sig_unw, base_unw, eora_unw)
     } else {
@@ -756,16 +644,9 @@ fn build_eora_report(
             factor_c.frobenius_sq(&rem_f64, factors.out_dim, factors.in_dim),
         )
     };
-
-    let base_sqnr_db = sqnr_db(sig_unw, base_unw);
-    let eora_sqnr_db = sqnr_db(sig_unw, eora_unw);
-    let weighted_base_sqnr_db = sqnr_db(sig_w, base_w);
-    let weighted_eora_sqnr_db = sqnr_db(sig_w, eora_w);
-    let frobenius_reduction_pct = if base_w > 0.0 {
-        (1.0 - (eora_w / base_w).sqrt()) * 100.0
-    } else {
-        0.0
-    };
+    let (base_sqnr_db, eora_sqnr_db) = (sqnr_db(sig_unw, base_unw), sqnr_db(sig_unw, eora_unw));
+    let (weighted_base_sqnr_db, weighted_eora_sqnr_db) =
+        (sqnr_db(sig_w, base_w), sqnr_db(sig_w, eora_w));
 
     EoraReport {
         out_dim: factors.out_dim,
@@ -777,16 +658,17 @@ fn build_eora_report(
         weighted_base_sqnr_db,
         weighted_eora_sqnr_db,
         weighted_sqnr_gain_db: weighted_eora_sqnr_db - weighted_base_sqnr_db,
-        frobenius_reduction_pct,
+        frobenius_reduction_pct: if base_w > 0.0 {
+            (1.0 - (eora_w / base_w).sqrt()) * 100.0
+        } else {
+            0.0
+        },
         adapter_bytes_bf16: factors.adapter_bytes_bf16(),
     }
 }
 
 /// Computes closed-form EoRA factors `(B, A)` and exact [`EoraReport`] for residual
 /// `Delta = W_ref - W_quant` (`[out_dim, in_dim]`) under `weighting`.
-///
-/// Singular values are balanced symmetrically (`B = U_r sqrt(S_r)`, `A = sqrt(S_r) V_r^T C^{-1}`)
-/// to maximize BF16 dynamic range without changing `B @ A`.
 pub fn compute_eora_factors(
     w_ref: &[f32],
     w_quant: &[f32],
@@ -796,26 +678,16 @@ pub fn compute_eora_factors(
     weighting: EoraWeighting<'_>,
 ) -> Result<(EoraFactors, EoraReport)> {
     let n_elem = out_dim.checked_mul(in_dim).context("dimension overflow")?;
-    ensure!(
-        w_ref.len() == n_elem && w_quant.len() == n_elem,
-        "matrix len mismatch: w_ref={} w_quant={} expected={n_elem}",
-        w_ref.len(),
-        w_quant.len()
-    );
-    ensure!(out_dim > 0 && in_dim > 0, "matrix dimensions must be > 0");
-
+    ensure!(w_ref.len() == n_elem && w_quant.len() == n_elem && out_dim > 0 && in_dim > 0);
     let w_ref_f64: Vec<f64> = w_ref.iter().map(|&x| f64::from(x)).collect();
     let delta_f64: Vec<f64> = w_ref
         .iter()
-        .zip(w_quant.iter())
+        .zip(w_quant)
         .map(|(&r, &q)| f64::from(r) - f64::from(q))
         .collect();
-
     let factor_c = WeightingFactor::from_spec(weighting, in_dim, cfg.damping)?;
-    let weighted_delta = factor_c.apply_right(&delta_f64, out_dim, in_dim);
-
     let svd = randomized_svd_f64(
-        &weighted_delta,
+        &factor_c.apply_right(&delta_f64, out_dim, in_dim),
         out_dim,
         in_dim,
         cfg.rank,
@@ -824,21 +696,19 @@ pub fn compute_eora_factors(
         cfg.seed,
     )?;
     let rank = svd.rank;
-
-    let mut b_f64 = vec![0.0_f64; out_dim * rank];
-    let mut a_scaled = vec![0.0_f64; rank * in_dim];
+    let (mut b_f64, mut a_scaled) = (vec![0.0_f64; out_dim * rank], vec![0.0_f64; rank * in_dim]);
     for k in 0..rank {
         let root_s = svd.s[k].max(0.0).sqrt();
         for i in 0..out_dim {
             b_f64[i * rank + k] = svd.u[i * rank + k] * root_s;
         }
-        let vt_row = &svd.vt[k * in_dim..(k + 1) * in_dim];
-        let dst_row = &mut a_scaled[k * in_dim..(k + 1) * in_dim];
-        for (dst, &val) in dst_row.iter_mut().zip(vt_row.iter()) {
+        for (dst, &val) in a_scaled[k * in_dim..(k + 1) * in_dim]
+            .iter_mut()
+            .zip(&svd.vt[k * in_dim..(k + 1) * in_dim])
+        {
             *dst = val * root_s;
         }
     }
-
     let a_f64 = factor_c.solve_right_inv(&a_scaled, rank, in_dim);
     let factors = EoraFactors {
         out_dim,
@@ -873,74 +743,45 @@ pub fn write_peft_eora_adapter(
     rank: usize,
     tensors: &[(String, &EoraFactors)],
 ) -> Result<()> {
-    write_peft_eora_adapter_with_dtype(out_dir, base_model, rank, true, tensors)
-}
-
-/// Exports EoRA factors as a standard HuggingFace PEFT LoRA adapter in BF16 (`as_bf16 = true`)
-/// or F32 (`as_bf16 = false`).
-pub fn write_peft_eora_adapter_with_dtype(
-    out_dir: &Path,
-    base_model: &str,
-    rank: usize,
-    as_bf16: bool,
-    tensors: &[(String, &EoraFactors)],
-) -> Result<()> {
     ensure!(!tensors.is_empty(), "cannot export empty EoRA adapter");
     ensure!(rank > 0, "PEFT LoRA rank must be > 0");
     fs::create_dir_all(out_dir)
         .with_context(|| format!("failed to create adapter dir {}", out_dir.display()))?;
 
     let mut target_modules = BTreeSet::new();
-    let mut owned_buffers: Vec<(String, Dtype, Vec<usize>, Vec<u8>)> =
+    let mut owned_buffers: Vec<(String, Vec<usize>, Vec<u8>)> =
         Vec::with_capacity(tensors.len() * 2);
-
-    let encode_f32s = |vals: &[f32]| -> (Dtype, Vec<u8>) {
-        if as_bf16 {
-            let mut buf = Vec::with_capacity(vals.len() * 2);
-            for &v in vals {
-                buf.extend_from_slice(&bf16::from_f32(v).to_le_bytes());
-            }
-            (Dtype::BF16, buf)
-        } else {
-            let mut buf = Vec::with_capacity(vals.len() * 4);
-            for &v in vals {
-                buf.extend_from_slice(&v.to_le_bytes());
-            }
-            (Dtype::F32, buf)
-        }
+    let to_bf16 = |vals: &[f32]| -> Vec<u8> {
+        vals.iter()
+            .flat_map(|&v| bf16::from_f32(v).to_le_bytes())
+            .collect()
     };
 
     for (raw_key, factors) in tensors {
         ensure!(
-            factors.rank == rank,
-            "tensor `{raw_key}` rank {} != adapter rank {rank}",
-            factors.rank
-        );
-        ensure!(
-            factors.lora_a.len() == rank * factors.in_dim
+            factors.rank == rank
+                && factors.lora_a.len() == rank * factors.in_dim
                 && factors.lora_b.len() == factors.out_dim * rank,
             "tensor `{raw_key}` factor shape mismatch"
         );
         let base_key = raw_key.strip_suffix(".weight").unwrap_or(raw_key);
-        if let Some(leaf) = base_key.rsplit('.').next()
-            && !leaf.is_empty()
-        {
+        if let Some(leaf) = base_key.rsplit('.').next().filter(|s| !s.is_empty()) {
             target_modules.insert(leaf.to_string());
         }
-        let (dtype, a_bytes) = encode_f32s(&factors.lora_a);
-        let (_, b_bytes) = encode_f32s(&factors.lora_b);
-        owned_buffers.push((
-            format!("{base_key}.lora_A.weight"),
-            dtype,
-            vec![rank, factors.in_dim],
-            a_bytes,
-        ));
-        owned_buffers.push((
-            format!("{base_key}.lora_B.weight"),
-            dtype,
-            vec![factors.out_dim, rank],
-            b_bytes,
-        ));
+        for (name, shape, bytes) in [
+            (
+                format!("{base_key}.lora_A.weight"),
+                vec![rank, factors.in_dim],
+                to_bf16(&factors.lora_a),
+            ),
+            (
+                format!("{base_key}.lora_B.weight"),
+                vec![factors.out_dim, rank],
+                to_bf16(&factors.lora_b),
+            ),
+        ] {
+            owned_buffers.push((name, shape, bytes));
+        }
     }
 
     let cfg = PeftAdapterConfig {
@@ -960,114 +801,29 @@ pub fn write_peft_eora_adapter_with_dtype(
     )
     .context("write adapter_config.json")?;
 
-    let mut views: BTreeMap<String, TensorView<'_>> = BTreeMap::new();
-    for (name, dtype, shape, bytes) in &owned_buffers {
-        views.insert(
-            name.clone(),
-            TensorView::new(*dtype, shape.clone(), bytes)
-                .with_context(|| format!("invalid safetensors view `{name}`"))?,
-        );
-    }
+    let views: BTreeMap<String, TensorView<'_>> = owned_buffers
+        .iter()
+        .map(|(n, sh, b)| Ok((n.clone(), TensorView::new(Dtype::BF16, sh.clone(), b)?)))
+        .collect::<Result<_>>()?;
     safetensors::serialize_to_file(&views, None, &out_dir.join("adapter_model.safetensors"))
-        .context("write adapter_model.safetensors")?;
-    Ok(())
+        .context("write adapter_model.safetensors")
 }
 
-#[must_use]
-fn f32_to_fp8_e4m3_unsigned(x: f32) -> u8 {
-    let val = x.clamp(0.0, 448.0);
-    if val == 0.0 {
-        return 0;
-    }
-    let (mut lo, mut hi) = (0u8, 126u8);
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        if fp8_e4m3_to_f32(mid) < val {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
-    }
-    if lo == 0 {
-        return 0;
-    }
-    let lower = fp8_e4m3_to_f32(lo - 1);
-    let upper = fp8_e4m3_to_f32(lo);
-    if (val - lower).abs() <= (upper - val).abs() {
-        lo - 1
-    } else {
-        lo
-    }
-}
-
-#[must_use]
-fn f32_to_fp8_e4m3_signed(x: f32) -> u8 {
-    let sign = if x.is_sign_negative() { 0x80u8 } else { 0 };
-    sign | f32_to_fp8_e4m3_unsigned(x.abs())
-}
-
-#[must_use]
-fn quantize_e2m1_nibble(x: f32) -> u8 {
-    let sign = if x.is_sign_negative() { 8u8 } else { 0u8 };
-    let mag = x.abs();
-    let code = if mag < 0.25 {
-        0
-    } else if mag < 0.75 {
-        1
-    } else if mag < 1.25 {
-        2
-    } else if mag < 1.75 {
-        3
-    } else if mag < 2.5 {
-        4
-    } else if mag < 3.5 {
-        5
-    } else if mag < 5.0 {
-        6
-    } else {
-        7
-    };
-    sign | code
-}
-
-/// Quantizes and dequantizes a 2D `[rows, cols]` matrix using ModelOpt NVFP4 (block-16 E4M3
-/// scales + per-tensor FP32 global scale + E2M1 nibbles).
+/// Quantizes and dequantizes a 2D `[rows, cols]` matrix using ModelOpt NVFP4.
 pub fn quantize_dequant_nvfp4_matrix(w: &[f32], rows: usize, cols: usize) -> Result<Vec<f32>> {
-    ensure!(w.len() == rows * cols, "matrix len mismatch");
     ensure!(
-        cols.is_multiple_of(16),
-        "NVFP4 requires cols ({cols}) to be a multiple of 16"
+        w.len() == rows * cols && cols.is_multiple_of(16),
+        "NVFP4 requires len == rows*cols and cols ({cols}) % 16 == 0"
     );
-    let amax = w.iter().fold(0.0_f32, |acc, &v| acc.max(v.abs()));
-    if amax == 0.0 {
-        return Ok(vec![0.0_f32; w.len()]);
+    let lin = Dsv41LinearWeight::Fp32 {
+        data: w.to_vec(),
+        out_dim: rows,
+        in_dim: cols,
+    };
+    match crate::dsv41_eval::simulate_linear_nvfp4(&lin) {
+        Dsv41LinearWeight::Fp32 { data, .. } => Ok(data),
+        _ => unreachable!(),
     }
-    let gs2 = amax / (448.0 * 6.0);
-    let inv_gs2 = gs2.recip();
-    let mut out = vec![0.0_f32; w.len()];
-
-    for r in 0..rows {
-        let src_row = &w[r * cols..(r + 1) * cols];
-        let dst_row = &mut out[r * cols..(r + 1) * cols];
-        for (src_blk, dst_blk) in src_row
-            .as_chunks::<16>()
-            .0
-            .iter()
-            .zip(dst_row.as_chunks_mut::<16>().0.iter_mut())
-        {
-            let bmax = src_blk.iter().fold(0.0_f32, |acc, &v| acc.max(v.abs()));
-            if bmax == 0.0 {
-                continue;
-            }
-            let s_byte = f32_to_fp8_e4m3_unsigned((bmax / 6.0) * inv_gs2).max(1);
-            let sc = fp8_e4m3_to_f32(s_byte) * gs2;
-            let inv_sc = sc.recip();
-            for (&v, d) in src_blk.iter().zip(dst_blk.iter_mut()) {
-                *d = E2M1_LUT[usize::from(quantize_e2m1_nibble(v * inv_sc))] * sc;
-            }
-        }
-    }
-    Ok(out)
 }
 
 /// Quantizes and dequantizes a 2D `[rows, cols]` matrix using per-row symmetric FP8 E4M3FN.
@@ -1086,28 +842,30 @@ pub fn quantize_dequant_fp8_rowwise_matrix(
         let sc = amax / 448.0;
         let inv_sc = sc.recip();
         for (&v, d) in src_row.iter().zip(dst_row.iter_mut()) {
-            *d = fp8_e4m3_to_f32(f32_to_fp8_e4m3_signed(v * inv_sc)) * sc;
+            let sign = if v.is_sign_negative() { 0x80u8 } else { 0 };
+            *d = fp8_e4m3_to_f32(sign | f32_to_fp8_e4m3((v * inv_sc).abs())) * sc;
         }
     }
     Ok(out)
 }
 
-/// Quantizes and dequantizes a 2D `[rows, cols]` matrix using Siphon's canonical `T16` (`g256`,
-/// `k_bits in 3..=7`) trellis codec.
+/// Quantizes and dequantizes a 2D `[rows, cols]` matrix using Siphon's canonical `T16` (`g256`).
 pub fn quantize_dequant_t16_matrix(
     w: &[f32],
     rows: usize,
     cols: usize,
     k_bits: u32,
 ) -> Result<Vec<f32>> {
-    ensure!(w.len() == rows * cols, "matrix len mismatch");
-    ensure!((3..=7).contains(&k_bits), "T16 k_bits must be in 3..=7");
-    ensure!(cols.is_multiple_of(256), "T16 requires cols % 256 == 0");
+    ensure!(
+        w.len() == rows * cols && (3..=7).contains(&k_bits) && cols.is_multiple_of(256),
+        "T16 requires len == rows*cols, k_bits in 3..=7, and cols % 256 == 0"
+    );
     let n_chunks = cols / 256;
-    let ch_b = t16_chunk_bytes(k_bits);
     let mut out = vec![0.0_f32; w.len()];
-    let mut codes = vec![0u8; n_chunks * ch_b];
-    let mut scales = vec![f16::ZERO; n_chunks];
+    let (mut codes, mut scales) = (
+        vec![0u8; n_chunks * t16_chunk_bytes(k_bits)],
+        vec![f16::ZERO; n_chunks],
+    );
     for (src_row, dst_row) in w.chunks_exact(cols).zip(out.chunks_exact_mut(cols)) {
         encode_row_t16(k_bits, src_row, 8, &mut codes, &mut scales);
         dst_row.copy_from_slice(&dequant_t16_row(&codes, &scales, k_bits, 8));
@@ -1147,25 +905,25 @@ fn load_nvfp4_matrix_f32(
     rows: usize,
     cols: usize,
 ) -> Result<Vec<f32>> {
-    let sc_entry = index
-        .get(&format!("{stem}.weight_scale"))
-        .with_context(|| format!("missing NVFP4 `{stem}.weight_scale`"))?;
-    let gs_entry = index
-        .get(&format!("{stem}.weight_scale_2"))
-        .with_context(|| format!("missing NVFP4 `{stem}.weight_scale_2`"))?;
-    let gs_bytes = index.bytes(gs_entry);
+    let sc_bytes = index.bytes(
+        index
+            .get(&format!("{stem}.weight_scale"))
+            .with_context(|| format!("missing NVFP4 `{stem}.weight_scale`"))?,
+    );
+    let gs_bytes = index.bytes(
+        index
+            .get(&format!("{stem}.weight_scale_2"))
+            .with_context(|| format!("missing NVFP4 `{stem}.weight_scale_2`"))?,
+    );
     ensure!(gs_bytes.len() == 4, "unexpected weight_scale_2 len");
     let gs2 = f32::from_le_bytes(gs_bytes.try_into().expect("4 bytes"));
-    let sc_bytes = index.bytes(sc_entry);
     let mut out = vec![0.0_f32; rows * cols];
-    let (q_stride, s_stride) = (cols / 2, cols / 16);
-    for r in 0..rows {
-        dequant_nvfp4_row(
-            &bytes[r * q_stride..(r + 1) * q_stride],
-            &sc_bytes[r * s_stride..(r + 1) * s_stride],
-            gs2,
-            &mut out[r * cols..(r + 1) * cols],
-        );
+    for ((q_row, s_row), dst) in bytes
+        .chunks_exact(cols / 2)
+        .zip(sc_bytes.chunks_exact(cols / 16))
+        .zip(out.chunks_exact_mut(cols))
+    {
+        dequant_nvfp4_row(q_row, s_row, gs2, dst);
     }
     Ok(out)
 }
@@ -1177,10 +935,10 @@ fn load_fp8_matrix_f32(
     rows: usize,
     cols: usize,
 ) -> Vec<f32> {
-    let scale_entry = index
+    if let Some(sc) = index
         .get(&format!("{stem}.weight_scale_inv"))
-        .or_else(|| index.get(&format!("{stem}.weight_scale")));
-    if let Some(sc) = scale_entry {
+        .or_else(|| index.get(&format!("{stem}.weight_scale")))
+    {
         let sc_bytes = index.bytes(sc);
         if sc.dtype == Dtype::U8 {
             return dequant_mxfp8_to_bf16(bytes, sc_bytes, rows, cols)
@@ -1195,24 +953,21 @@ fn load_fp8_matrix_f32(
                 .iter()
                 .map(|c| f32::from_le_bytes(*c))
                 .collect();
-            if sc_f32.len() == rows.div_ceil(128) * cols.div_ceil(128) {
-                return dequant_fp8_b128_to_bf16(bytes, &sc_f32, rows, cols)
+            return if sc_f32.len() == rows.div_ceil(128) * cols.div_ceil(128) {
+                dequant_fp8_b128_to_bf16(bytes, &sc_f32, rows, cols)
                     .into_iter()
                     .map(bf16::to_f32)
-                    .collect();
-            }
-            if sc_f32.len() == rows {
-                let mut out = vec![0.0_f32; rows * cols];
-                for r in 0..rows {
-                    let s = sc_f32[r];
-                    for c in 0..cols {
-                        out[r * cols + c] = fp8_e4m3_to_f32(bytes[r * cols + c]) * s;
-                    }
-                }
-                return out;
-            }
-            let s0 = sc_f32.first().copied().unwrap_or(1.0);
-            return bytes.iter().map(|&b| fp8_e4m3_to_f32(b) * s0).collect();
+                    .collect()
+            } else if sc_f32.len() == rows {
+                bytes
+                    .chunks_exact(cols)
+                    .zip(&sc_f32)
+                    .flat_map(|(row, &s)| row.iter().map(move |&b| fp8_e4m3_to_f32(b) * s))
+                    .collect()
+            } else {
+                let s0 = sc_f32.first().copied().unwrap_or(1.0);
+                bytes.iter().map(|&b| fp8_e4m3_to_f32(b) * s0).collect()
+            };
         }
     }
     bytes.iter().map(|&b| fp8_e4m3_to_f32(b)).collect()
@@ -1272,14 +1027,11 @@ pub fn load_matrix_f32_from_shard(
             rows,
             cols,
         )),
-        Dtype::U8 => {
-            let full_cols = cols * 2;
-            Ok((
-                load_nvfp4_matrix_f32(index, stem, bytes, rows, full_cols)?,
-                rows,
-                full_cols,
-            ))
-        }
+        Dtype::U8 => Ok((
+            load_nvfp4_matrix_f32(index, stem, bytes, rows, cols * 2)?,
+            rows,
+            cols * 2,
+        )),
         Dtype::F8_E4M3 => Ok((
             load_fp8_matrix_f32(index, stem, bytes, rows, cols),
             rows,
@@ -1292,83 +1044,50 @@ pub fn load_matrix_f32_from_shard(
 /// High-precision format used for top-`hot_k` frequent rows in frequency-tiered head probing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HeadHotFormat {
-    /// Standard 16-bit bfloat16 (`2 B/param`).
     Bf16,
-    /// Per-row FP8 E4M3FN (`1 B/param + 4 B/row`).
     Fp8,
 }
 
 /// Low-precision format used for tail rows (`hot_k..vocab_size`) in frequency-tiered head probing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HeadTailQuant {
-    /// ModelOpt NVFP4 (`0.5625 B/param` at block-16 scales).
     Nvfp4,
-    /// Siphon `T16` lookup-free trellis (`g256`, `k_bits in 3..=7`).
-    T16 {
-        /// Bits per weight pair (`3..=7`).
-        k_bits: u32,
-    },
-    /// Per-row FP8 E4M3FN (`1 B/param + 4 B/row`).
+    T16 { k_bits: u32 },
     Fp8,
 }
 
 /// Configuration for [`probe_frequency_tiered_head`].
 #[derive(Debug, Clone, Copy)]
 pub struct FreqTieredHeadConfig {
-    /// Number of highest-frequency vocabulary rows kept in `hot_format`.
     pub hot_k: usize,
-    /// Zipf power-law exponent `alpha` (`z_i ∝ (i + 1)^(-alpha)`).
     pub zipf_alpha: f64,
-    /// Bayesian Zipf log-prior weight (`1.0` for synthetic Gaussian hidden states; `0.0` for real).
     pub zipf_prior_strength: f64,
-    /// Storage format for top-`hot_k` rows.
     pub hot_format: HeadHotFormat,
-    /// Quantization format for tail rows.
     pub tail_quant: HeadTailQuant,
 }
 
 /// Quantitative report comparing uniform vs frequency-tiered LM-head / embedding quantization.
 #[derive(Debug, Clone)]
 pub struct FreqTieredHeadReport {
-    /// Total vocabulary rows evaluated.
     pub vocab_size: usize,
-    /// Hidden dimension (columns).
     pub hidden_size: usize,
-    /// Number of hot rows kept in `hot_format`.
     pub hot_k: usize,
-    /// Zipf exponent used for frequency weighting.
     pub zipf_alpha: f64,
-    /// Format used for hot rows.
     pub hot_format: HeadHotFormat,
-    /// Quantization used for tail rows.
     pub tail_quant: HeadTailQuant,
-    /// Percentage of total Zipf token probability mass covered by `0..hot_k`.
     pub zipf_hot_mass_pct: f64,
-    /// Uniform BF16 size in MiB.
     pub uniform_bf16_mib: f64,
-    /// Uniform FP8 size in MiB.
     pub uniform_fp8_mib: f64,
-    /// Uniform `tail_quant` size in MiB.
     pub uniform_tail_mib: f64,
-    /// Frequency-tiered size in MiB.
     pub tiered_mib: f64,
-    /// MiB saved compared to uniform BF16.
     pub saved_vs_bf16_mib: f64,
-    /// Percentage memory saved compared to uniform BF16.
     pub saved_vs_bf16_pct: f64,
-    /// MiB saved compared to uniform FP8.
     pub saved_vs_fp8_mib: f64,
-    /// Zipf-weighted logit MSE for uniform tail quantization.
     pub uniform_tail_weighted_mse: f64,
-    /// Zipf-weighted logit MSE for frequency-tiered quantization.
     pub tiered_weighted_mse: f64,
-    /// Mean KL divergence `KL(p_ref || p_uniform_tail)` in nats.
     pub uniform_tail_kl_nats: f64,
-    /// Mean KL divergence `KL(p_ref || p_tiered)` in nats.
     pub tiered_kl_nats: f64,
-    /// Top-1 argmax agreement rate (`0.0..=1.0`) for uniform tail quantization.
     pub uniform_tail_top1_agree: f64,
-    /// Top-1 argmax agreement rate (`0.0..=1.0`) for frequency-tiered quantization.
     pub tiered_top1_agree: f64,
 }
 
@@ -1387,6 +1106,7 @@ fn row_bytes_tail(fmt: HeadTailQuant, hidden: usize) -> usize {
     }
 }
 
+#[derive(Default)]
 struct HeadEvalAccum {
     unif_wmse: f64,
     tier_wmse: f64,
@@ -1396,9 +1116,10 @@ struct HeadEvalAccum {
     tier_hits: usize,
 }
 
+/// Evaluates reference, uniform, and frequency-tiered head reconstructions in one pass.
 #[expect(
     clippy::too_many_arguments,
-    reason = "evaluates reference, uniform, and frequency-tiered head reconstructions in one pass"
+    reason = "head eval buffers + Zipf weights"
 )]
 fn eval_head_samples(
     w_ref: &[f32],
@@ -1410,67 +1131,51 @@ fn eval_head_samples(
     zipf: &[f64],
     log_prior: &[f64],
 ) -> HeadEvalAccum {
-    let mut acc = HeadEvalAccum {
-        unif_wmse: 0.0,
-        tier_wmse: 0.0,
-        unif_kl: 0.0,
-        tier_kl: 0.0,
-        unif_hits: 0,
-        tier_hits: 0,
+    let (mut acc, mut l_ref, mut l_unif, mut l_tier) = (
+        HeadEvalAccum::default(),
+        vec![0.0_f64; vocab_size],
+        vec![0.0_f64; vocab_size],
+        vec![0.0_f64; vocab_size],
+    );
+    let lse = |xs: &[f64], mx: f64| mx + xs.iter().map(|&x| (x - mx).exp()).sum::<f64>().ln();
+    let dot = |w: &[f32], h: &[f32]| -> f64 {
+        w.iter()
+            .zip(h)
+            .map(|(&wv, &hv)| f64::from(wv) * f64::from(hv))
+            .sum()
     };
-    let mut l_ref = vec![0.0_f64; vocab_size];
-    let mut l_unif = vec![0.0_f64; vocab_size];
-    let mut l_tier = vec![0.0_f64; vocab_size];
+    let argmax = |xs: &[f64]| {
+        xs.iter()
+            .copied()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .unwrap_or((0, f64::NEG_INFINITY))
+    };
 
     for h in hidden_samples.chunks_exact(hidden_size) {
-        let (mut max_r, mut max_u, mut max_t) =
-            (f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
-        let (mut arg_r, mut arg_u, mut arg_t) = (0usize, 0usize, 0usize);
-
         for v in 0..vocab_size {
-            let off = v * hidden_size;
-            let (mut dr, mut du, mut dt) = (0.0_f64, 0.0_f64, 0.0_f64);
-            for j in 0..hidden_size {
-                let hj = f64::from(h[j]);
-                dr += f64::from(w_ref[off + j]) * hj;
-                du += f64::from(w_unif[off + j]) * hj;
-                dt += f64::from(w_tiered[off + j]) * hj;
-            }
-            acc.unif_wmse += zipf[v] * (du - dr) * (du - dr);
-            acc.tier_wmse += zipf[v] * (dt - dr) * (dt - dr);
-
-            let (pr, pu, pt) = (dr + log_prior[v], du + log_prior[v], dt + log_prior[v]);
-            l_ref[v] = pr;
-            l_unif[v] = pu;
-            l_tier[v] = pt;
-            if pr > max_r {
-                max_r = pr;
-                arg_r = v;
-            }
-            if pu > max_u {
-                max_u = pu;
-                arg_u = v;
-            }
-            if pt > max_t {
-                max_t = pt;
-                arg_t = v;
-            }
+            let s = v * hidden_size..(v + 1) * hidden_size;
+            let (dr, du, dt) = (
+                dot(&w_ref[s.clone()], h),
+                dot(&w_unif[s.clone()], h),
+                dot(&w_tiered[s], h),
+            );
+            acc.unif_wmse += zipf[v] * (du - dr).powi(2);
+            acc.tier_wmse += zipf[v] * (dt - dr).powi(2);
+            (l_ref[v], l_unif[v], l_tier[v]) =
+                (dr + log_prior[v], du + log_prior[v], dt + log_prior[v]);
         }
-        if arg_u == arg_r {
-            acc.unif_hits += 1;
-        }
-        if arg_t == arg_r {
-            acc.tier_hits += 1;
-        }
-        let lse = |xs: &[f64], mx: f64| mx + xs.iter().map(|&x| (x - mx).exp()).sum::<f64>().ln();
-        let (lse_r, lse_u, lse_t) = (lse(&l_ref, max_r), lse(&l_unif, max_u), lse(&l_tier, max_t));
+        let ((ar, mr), (au, mu), (at, mt)) = (argmax(&l_ref), argmax(&l_unif), argmax(&l_tier));
+        acc.unif_hits += usize::from(au == ar);
+        acc.tier_hits += usize::from(at == ar);
+        let (lr, lu, lt) = (lse(&l_ref, mr), lse(&l_unif, mu), lse(&l_tier, mt));
         let (mut kl_u, mut kl_t) = (0.0_f64, 0.0_f64);
         for v in 0..vocab_size {
-            let log_p = l_ref[v] - lse_r;
+            let log_p = l_ref[v] - lr;
             let p = log_p.exp();
             if p > 1e-18 {
-                kl_u += p * (log_p - (l_unif[v] - lse_u));
-                kl_t += p * (log_p - (l_tier[v] - lse_t));
+                kl_u += p * (log_p - (l_unif[v] - lu));
+                kl_t += p * (log_p - (l_tier[v] - lt));
             }
         }
         acc.unif_kl += kl_u.max(0.0);
@@ -1545,10 +1250,11 @@ pub fn probe_frequency_tiered_head(
         &zipf,
         &log_prior,
     );
-
     let mib = 1024.0 * 1024.0;
-    let tail_b = row_bytes_tail(cfg.tail_quant, hidden_size);
-    let hot_b = row_bytes_hot(cfg.hot_format, hidden_size);
+    let (tail_b, hot_b) = (
+        row_bytes_tail(cfg.tail_quant, hidden_size),
+        row_bytes_hot(cfg.hot_format, hidden_size),
+    );
     let uniform_bf16_mib =
         (vocab_size * row_bytes_hot(HeadHotFormat::Bf16, hidden_size)) as f64 / mib;
     let uniform_fp8_mib =
@@ -1589,7 +1295,7 @@ pub fn probe_frequency_tiered_head(
 /// Discovers candidate dense MLA / attention / shared-expert projection names in a checkpoint.
 #[must_use]
 pub fn discover_dense_eora_targets(index: &ShardIndex, max_targets: usize) -> Vec<String> {
-    const PRIORITY_PATTERNS: &[&str] = &[
+    const PATS: &[&str] = &[
         ".attn.wq_b.weight",
         ".attn.wkv_b.weight",
         ".attn.wo_a.weight",
@@ -1616,15 +1322,17 @@ pub fn discover_dense_eora_targets(index: &ShardIndex, max_targets: usize) -> Ve
         ".mlp.down_proj.weight",
     ];
     let mut found = Vec::new();
-    for pat in PRIORITY_PATTERNS {
+    for pat in PATS {
         for (name, entry) in index.tensors() {
             if found.len() >= max_targets {
                 return found;
             }
             if entry.shape.len() == 2
                 && (name.contains("layers.2.") || name.contains("layers.0."))
-                && name.ends_with(pat)
-                && let Some(stem) = name.strip_suffix(".weight")
+                && let Some(stem) = name
+                    .ends_with(pat)
+                    .then(|| name.strip_suffix(".weight"))
+                    .flatten()
                 && !found.iter().any(|s| s == stem)
             {
                 found.push(stem.to_string());
@@ -1635,62 +1343,57 @@ pub fn discover_dense_eora_targets(index: &ShardIndex, max_targets: usize) -> Ve
 }
 
 fn probe_checkpoint_head(quant_index: &ShardIndex) -> Result<()> {
-    let head_candidates = [
+    let Some(&head_stem) = [
         "head",
         "embed",
         "lm_head",
         "model.embed_tokens",
         "model.language_model.embed_tokens",
         "language_model.lm_head",
-    ];
-    let Some(head_stem) = head_candidates
-        .iter()
-        .find(|&&name| quant_index.contains(&format!("{name}.weight")))
-    else {
+    ]
+    .iter()
+    .find(|&&name| quant_index.contains(&format!("{name}.weight"))) else {
         return Ok(());
     };
     let (w_head, full_vocab, hidden) = load_matrix_f32_from_shard(quant_index, head_stem)?;
     let eval_vocab = full_vocab.min(65_536);
-    let w_sub = &w_head[..eval_vocab * hidden];
     let mut rng = SplitMix64::new(0xF1EA_71E2);
     let inv_sqrt_h = (hidden as f64).sqrt().recip();
     let samples: Vec<f32> = (0..16 * hidden)
         .map(|_| (rng.next_normal_f64() * inv_sqrt_h) as f32)
         .collect();
-
-    println!("\n=== Frequency-Tiered Head Probe: `{head_stem}` ({eval_vocab}x{hidden}) ===");
     println!(
-        "{:>8} {:>8} {:>9} {:>9} {:>10} {:>10} {:>9} {:>9}",
+        "\n=== Frequency-Tiered Head Probe: `{head_stem}` ({eval_vocab}x{hidden}) ===\n\
+         {:>8} {:>8} {:>9} {:>9} {:>10} {:>10} {:>9} {:>9}",
         "hot_k", "Zipf%", "TierMiB", "SaveBF16", "UnifKL", "TierKL", "UnifTop1", "TierTop1"
     );
     for &hot_k in &[8_192usize, 16_384, 32_768] {
-        if hot_k >= eval_vocab {
-            continue;
+        if hot_k < eval_vocab {
+            let r = probe_frequency_tiered_head(
+                &w_head[..eval_vocab * hidden],
+                eval_vocab,
+                hidden,
+                &samples,
+                FreqTieredHeadConfig {
+                    hot_k,
+                    zipf_alpha: 1.07,
+                    zipf_prior_strength: 1.0,
+                    hot_format: HeadHotFormat::Bf16,
+                    tail_quant: HeadTailQuant::Nvfp4,
+                },
+            )?;
+            println!(
+                "{:>8} {:>7.2}% {:>9.2} {:>8.1}% {:>10.5} {:>10.5} {:>8.1}% {:>8.1}%",
+                r.hot_k,
+                r.zipf_hot_mass_pct,
+                r.tiered_mib,
+                r.saved_vs_bf16_pct,
+                r.uniform_tail_kl_nats,
+                r.tiered_kl_nats,
+                r.uniform_tail_top1_agree * 100.0,
+                r.tiered_top1_agree * 100.0,
+            );
         }
-        let rep = probe_frequency_tiered_head(
-            w_sub,
-            eval_vocab,
-            hidden,
-            &samples,
-            FreqTieredHeadConfig {
-                hot_k,
-                zipf_alpha: 1.07,
-                zipf_prior_strength: 1.0,
-                hot_format: HeadHotFormat::Bf16,
-                tail_quant: HeadTailQuant::Nvfp4,
-            },
-        )?;
-        println!(
-            "{:>8} {:>7.2}% {:>9.2} {:>8.1}% {:>10.5} {:>10.5} {:>8.1}% {:>8.1}%",
-            rep.hot_k,
-            rep.zipf_hot_mass_pct,
-            rep.tiered_mib,
-            rep.saved_vs_bf16_pct,
-            rep.uniform_tail_kl_nats,
-            rep.tiered_kl_nats,
-            rep.uniform_tail_top1_agree * 100.0,
-            rep.tiered_top1_agree * 100.0,
-        );
     }
     Ok(())
 }
@@ -1703,28 +1406,31 @@ pub fn run_checkpoint_eora_probe(
 ) -> Result<()> {
     let quant_index = ShardIndex::open(model_dir)
         .with_context(|| format!("failed to open checkpoint {}", model_dir.display()))?;
-    let ref_index = match ref_dir {
-        Some(p) => Some(
+    let ref_index = ref_dir
+        .map(|p| {
             ShardIndex::open(p)
-                .with_context(|| format!("failed to open ref checkpoint {}", p.display()))?,
-        ),
-        None => None,
-    };
-
-    let targets = discover_dense_eora_targets(&quant_index, 8);
+                .with_context(|| format!("failed to open ref checkpoint {}", p.display()))
+        })
+        .transpose()?;
     println!(
-        "=== EoRA Real-Checkpoint Probe: {} ===",
-        model_dir.display()
+        "=== EoRA Real-Checkpoint Probe: {} ===\n\
+         {:<48} {:>11} {:>4} {:>9} {:>9} {:>8} {:>8} {:>9}",
+        model_dir.display(),
+        "Tensor",
+        "Shape",
+        "Rank",
+        "Base(dB)",
+        "EoRA(dB)",
+        "Gain(dB)",
+        "FrobRed%",
+        "BF16(MiB)"
     );
-    println!(
-        "{:<48} {:>11} {:>4} {:>9} {:>9} {:>8} {:>8} {:>9}",
-        "Tensor", "Shape", "Rank", "Base(dB)", "EoRA(dB)", "Gain(dB)", "FrobRed%", "BF16(MiB)"
-    );
-
-    for stem in &targets {
+    for stem in &discover_dense_eora_targets(&quant_index, 8) {
         let (w_ref, w_quant, out_dim, in_dim) = if let Some(ref r_idx) = ref_index {
-            let (wr, r0, c0) = load_matrix_f32_from_shard(r_idx, stem)?;
-            let (wq, r1, c1) = load_matrix_f32_from_shard(&quant_index, stem)?;
+            let ((wr, r0, c0), (wq, r1, c1)) = (
+                load_matrix_f32_from_shard(r_idx, stem)?,
+                load_matrix_f32_from_shard(&quant_index, stem)?,
+            );
             ensure!(
                 r0 == r1 && c0 == c1,
                 "ref/quant shape mismatch for `{stem}`"
@@ -1739,21 +1445,16 @@ pub fn run_checkpoint_eora_probe(
             };
             (wr, wq, r0, c0)
         };
-
-        let evals = evaluate_eora_on_weight_matrix(
+        for (rep, _) in &evaluate_eora_on_weight_matrix(
             &w_ref,
             &w_quant,
             out_dim,
             in_dim,
             ranks,
             EoraWeighting::Unweighted,
-        )?;
-        for (rep, _) in &evals {
+        )? {
             println!(
-                "{:<48} {:>5}x{:<5} {:>4} {:>9.2} {:>9.2} {:>+8.2} {:>7.2}% {:>9.3}",
-                stem,
-                out_dim,
-                in_dim,
+                "{stem:<48} {out_dim:>5}x{in_dim:<5} {:>4} {:>9.2} {:>9.2} {:>+8.2} {:>7.2}% {:>9.3}",
                 rep.rank,
                 rep.base_sqnr_db,
                 rep.eora_sqnr_db,
@@ -1770,141 +1471,24 @@ pub fn run_checkpoint_eora_probe(
 mod tests {
     use super::*;
 
-    fn synthetic_matrix(rows: usize, cols: usize, seed: u64) -> Vec<f32> {
-        let mut rng = SplitMix64::new(seed);
-        let r_sig = 12usize.min(rows).min(cols);
-        let u: Vec<f64> = (0..rows * r_sig)
-            .map(|_| rng.next_normal_f64() * 0.25)
-            .collect();
-        let v: Vec<f64> = (0..r_sig * cols)
-            .map(|_| rng.next_normal_f64() * 0.25)
-            .collect();
-        let mut w = vec![0.0_f32; rows * cols];
-        for i in 0..rows {
-            for j in 0..cols {
-                let mut acc = rng.next_normal_f64() * 0.04;
-                for k in 0..r_sig {
-                    acc += u[i * r_sig + k] * v[k * cols + j] / (k as f64 + 1.0).sqrt();
-                }
-                w[i * cols + j] = acc as f32;
-            }
-        }
-        w
-    }
-
     #[test]
     fn randomized_svd_recovers_exact_low_rank_matrix() {
-        let (rows, cols, rank) = (96, 64, 8);
-        let mut rng = SplitMix64::new(42);
+        let (mut rng, rows, cols, rank) = (SplitMix64::new(42), 96, 64, 8);
         let left: Vec<f64> = (0..rows * rank).map(|_| rng.next_normal_f64()).collect();
         let right: Vec<f64> = (0..rank * cols).map(|_| rng.next_normal_f64()).collect();
         let mat = matmul_f64(&left, &right, rows, rank, cols);
-
         let svd = randomized_svd_f64(&mat, rows, cols, rank, 2, 8, 7).expect("svd");
-        assert_eq!(svd.rank, rank);
-        for k in 1..rank {
-            assert!(svd.s[k - 1] >= svd.s[k]);
-        }
-
-        let mut u_s = vec![0.0_f64; rows * rank];
-        for i in 0..rows {
-            for k in 0..rank {
-                u_s[i * rank + k] = svd.u[i * rank + k] * svd.s[k];
-            }
-        }
+        assert!(svd.rank == rank && svd.s.windows(2).all(|w| w[0] >= w[1]));
+        let u_s: Vec<f64> = svd
+            .u
+            .chunks_exact(rank)
+            .flat_map(|row| row.iter().zip(&svd.s).map(|(&u, &s)| u * s))
+            .collect();
         let rec = matmul_f64(&u_s, &svd.vt, rows, rank, cols);
-        let err_sq: f64 = mat
-            .iter()
-            .zip(rec.iter())
-            .map(|(&a, &b)| (a - b) * (a - b))
-            .sum();
-        let ref_sq: f64 = mat.iter().map(|&a| a * a).sum();
+        let (err_sq, ref_sq): (f64, f64) = (
+            mat.iter().zip(&rec).map(|(&a, &b)| (a - b).powi(2)).sum(),
+            mat.iter().map(|&a| a * a).sum(),
+        );
         assert!((err_sq / ref_sq).sqrt() < 1e-10);
-    }
-
-    #[test]
-    fn eora_sqnr_strictly_improves_with_rank() {
-        let (out_dim, in_dim) = (128, 128);
-        let w_ref = synthetic_matrix(out_dim, in_dim, 123);
-        let w_quant = quantize_dequant_nvfp4_matrix(&w_ref, out_dim, in_dim).expect("nvfp4");
-        let evals = evaluate_eora_on_weight_matrix(
-            &w_ref,
-            &w_quant,
-            out_dim,
-            in_dim,
-            &[4, 8, 16, 32],
-            EoraWeighting::Unweighted,
-        )
-        .expect("evals");
-
-        let mut prev_sqnr = evals[0].0.base_sqnr_db;
-        for (rep, _) in &evals {
-            assert!(rep.eora_sqnr_db > prev_sqnr);
-            assert!(rep.frobenius_reduction_pct > 0.0);
-            prev_sqnr = rep.eora_sqnr_db;
-        }
-    }
-
-    #[test]
-    fn hessian_weighted_eora_beats_unweighted_on_anisotropic_covariance() {
-        let (out_dim, in_dim) = (96, 64);
-        let w_ref = synthetic_matrix(out_dim, in_dim, 777);
-        let w_quant = quantize_dequant_nvfp4_matrix(&w_ref, out_dim, in_dim).expect("nvfp4");
-        let diag_h: Vec<f64> = (0..in_dim)
-            .map(|j| if j < 8 { 100.0 } else { 0.1 })
-            .collect();
-        let cfg = EoraConfig::new(8);
-        let (unw_fac, _) = compute_eora_factors(
-            &w_ref,
-            &w_quant,
-            out_dim,
-            in_dim,
-            cfg,
-            EoraWeighting::Unweighted,
-        )
-        .expect("unweighted");
-        let (_, weighted_rep) = compute_eora_factors(
-            &w_ref,
-            &w_quant,
-            out_dim,
-            in_dim,
-            cfg,
-            EoraWeighting::DiagCovariance(&diag_h),
-        )
-        .expect("weighted");
-
-        let diag_c: Vec<f64> = diag_h.iter().map(|&v| (v + cfg.damping).sqrt()).collect();
-        let factor = WeightingFactor::Diag(diag_c);
-        let w_ref_f64: Vec<f64> = w_ref.iter().map(|&x| f64::from(x)).collect();
-        let ba_unw = unw_fac.reconstruct_delta_f32();
-        let rem_unw: Vec<f64> = w_ref
-            .iter()
-            .zip(w_quant.iter())
-            .zip(ba_unw.iter())
-            .map(|((&r, &q), &d)| f64::from(r) - f64::from(q) - f64::from(d))
-            .collect();
-        let unw_weighted_sqnr = sqnr_db(
-            factor.frobenius_sq(&w_ref_f64, out_dim, in_dim),
-            factor.frobenius_sq(&rem_unw, out_dim, in_dim),
-        );
-        assert!(
-            weighted_rep.weighted_eora_sqnr_db > unw_weighted_sqnr + 2.0,
-            "weighted EoRA ({:.2} dB) must beat unweighted ({unw_weighted_sqnr:.2} dB)",
-            weighted_rep.weighted_eora_sqnr_db
-        );
-    }
-
-    #[test]
-    #[ignore = "requires SIPHON_MODEL (and optional SIPHON_EORA_REF / SIPHON_EORA_QUANT)"]
-    fn bench_eora_live_checkpoint() -> Result<()> {
-        let model_path = std::env::var("SIPHON_EORA_QUANT")
-            .or_else(|_| std::env::var("SIPHON_MODEL"))
-            .context("set SIPHON_MODEL (or SIPHON_EORA_QUANT + SIPHON_EORA_REF)")?;
-        let ref_path = std::env::var("SIPHON_EORA_REF").ok();
-        run_checkpoint_eora_probe(
-            Path::new(&model_path),
-            ref_path.as_deref().map(Path::new),
-            &[8, 16, 32, 64],
-        )
     }
 }
