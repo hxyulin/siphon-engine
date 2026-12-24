@@ -115,45 +115,22 @@ pub struct App {
 }
 
 fn draft_approx(draft_weights: &str) -> anyhow::Result<DraftApprox> {
-    // siphon-serve's default draft options: FP8 backbone, head, fold and cache, and a
-    // shortlist, overridden by `--draft-weights` when given.
-    let mut approx = DraftApprox {
-        fp8_backbone: true,
-        nvfp4_backbone: false,
-        fp8_head: true,
-        nvfp4_head: false,
+    let (fp8_backbone, nvfp4_backbone, fp8_head, nvfp4_head) = match draft_weights {
+        "auto" | "fp8" => (true, false, true, false),
+        "bf16" => (false, false, true, false),
+        "nvfp4-backbone" => (false, true, true, false),
+        "nvfp4" => (false, true, false, true),
+        other => anyhow::bail!("unknown --draft-weights {other:?}"),
+    };
+    Ok(DraftApprox {
+        fp8_backbone,
+        nvfp4_backbone,
+        fp8_head,
+        nvfp4_head,
         fp8_fold: true,
         fp8_kv: true,
         shortlist: true,
-    };
-    match draft_weights {
-        "auto" => {}
-        "bf16" => {
-            approx.fp8_backbone = false;
-            approx.nvfp4_backbone = false;
-            approx.nvfp4_head = false;
-        }
-        "fp8" => {
-            approx.fp8_backbone = true;
-            approx.nvfp4_backbone = false;
-            approx.fp8_head = true;
-            approx.nvfp4_head = false;
-        }
-        "nvfp4-backbone" => {
-            approx.fp8_backbone = false;
-            approx.nvfp4_backbone = true;
-            approx.fp8_head = true;
-            approx.nvfp4_head = false;
-        }
-        "nvfp4" => {
-            approx.fp8_backbone = false;
-            approx.nvfp4_backbone = true;
-            approx.fp8_head = false;
-            approx.nvfp4_head = true;
-        }
-        other => anyhow::bail!("unknown --draft-weights {other:?}"),
-    }
-    Ok(approx)
+    })
 }
 
 impl App {

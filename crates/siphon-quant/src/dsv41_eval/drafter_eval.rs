@@ -141,32 +141,23 @@ fn linear_weight_bytes(lin: &Dsv41LinearWeight) -> u64 {
 }
 
 fn expert_weight_bytes(w: &Dsv41ExpertWeight) -> u64 {
-    match w {
-        Dsv41ExpertWeight::Bf16 { data, .. } => (data.len() as u64) * 2,
-        Dsv41ExpertWeight::Nvfp4 {
-            weight,
-            weight_scale,
-            weight_scale_2,
-            ..
-        } => (weight.len() + weight_scale.len() + weight_scale_2.len() * 4) as u64,
-        Dsv41ExpertWeight::Mxfp4 { weight, scale, .. } => (weight.len() + scale.len()) as u64,
-        Dsv41ExpertWeight::AbsVq4d256 { codes, scales, .. }
-        | Dsv41ExpertWeight::AbsVq4096 { codes, scales, .. }
-        | Dsv41ExpertWeight::AbsVq8d256 { codes, scales, .. }
-        | Dsv41ExpertWeight::AbsVq8d16 { codes, scales, .. }
-        | Dsv41ExpertWeight::QtipV2K3 { codes, scales, .. }
-        | Dsv41ExpertWeight::QtipV2K4 { codes, scales, .. }
-        | Dsv41ExpertWeight::QtipV2K5 { codes, scales, .. }
-        | Dsv41ExpertWeight::QtipV2K6 { codes, scales, .. }
-        | Dsv41ExpertWeight::QtipV2K7 { codes, scales, .. }
-        | Dsv41ExpertWeight::T16K2 { codes, scales, .. }
-        | Dsv41ExpertWeight::T16K3 { codes, scales, .. }
-        | Dsv41ExpertWeight::T16K4 { codes, scales, .. }
-        | Dsv41ExpertWeight::T16K5 { codes, scales, .. }
-        | Dsv41ExpertWeight::T16K6 { codes, scales, .. }
-        | Dsv41ExpertWeight::T16K7 { codes, scales, .. }
-        | Dsv41ExpertWeight::T16K8 { codes, scales, .. } => (codes.len() + scales.len() * 2) as u64,
+    use Dsv41ExpertWeight as Ew;
+    macro_rules! rotated_bytes {
+        ($($var:ident),+ $(,)?) => {
+            match w {
+                Ew::Bf16 { data, .. } => (data.len() as u64) * 2,
+                Ew::Nvfp4 { weight, weight_scale, weight_scale_2, .. } => {
+                    (weight.len() + weight_scale.len() + weight_scale_2.len() * 4) as u64
+                }
+                Ew::Mxfp4 { weight, scale, .. } => (weight.len() + scale.len()) as u64,
+                $(Ew::$var { codes, scales, .. } => (codes.len() + scales.len() * 2) as u64,)+
+            }
+        };
     }
+    rotated_bytes!(
+        AbsVq4d256, AbsVq4096, AbsVq8d256, AbsVq8d16, QtipV2K3, QtipV2K4, QtipV2K5, QtipV2K6,
+        QtipV2K7, T16K2, T16K3, T16K4, T16K5, T16K6, T16K7, T16K8,
+    )
 }
 
 fn quantize_linear_bf16_to_fp8_if_qualifies(

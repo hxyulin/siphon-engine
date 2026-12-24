@@ -40,8 +40,7 @@ use siphon_runtime::{
         dequant_mxfp4_row, dequant_nvfp4_row,
     },
     dsv41::{
-        Dsv41Config, Dsv41ScoringFunc,
-        cpu::sigmoid_f32,
+        Dsv41Config,
         weights::{Dsv41ExpertWeight, Dsv41LayerWeights},
     },
     nvfp4_host::bf16_bits_to_f32,
@@ -334,17 +333,6 @@ pub use siphon_runtime::dsv41::quant_manifest::GpuMoeSwigluCapture;
 #[inline]
 fn silu_f32(x: f32) -> f32 {
     x / (1.0 + (-x).exp())
-}
-
-#[inline]
-fn softplus_f32(x: f32) -> f32 {
-    if x > 20.0 {
-        x
-    } else if x < -20.0 {
-        x.exp()
-    } else {
-        x.exp().ln_1p()
-    }
 }
 
 /// Dequantizes row `(expert_idx, r)` of `w` into `out` (`out.len() == w.in_dim()`).
@@ -702,29 +690,7 @@ pub fn collect_layer_ldlq_factors_with_config(
         for s in &mut scores {
             *s *= inv_t;
         }
-        match cfg.scoring_func {
-            Dsv41ScoringFunc::SqrtSoftplus => {
-                for s in &mut scores {
-                    *s = softplus_f32(*s).sqrt();
-                }
-            }
-            Dsv41ScoringFunc::Sigmoid => {
-                for s in &mut scores {
-                    *s = sigmoid_f32(*s);
-                }
-            }
-            Dsv41ScoringFunc::Softmax => {
-                let max_s = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                let mut sum = 0.0f32;
-                for s in &mut scores {
-                    *s = (*s - max_s).exp();
-                    sum += *s;
-                }
-                for s in &mut scores {
-                    *s /= sum;
-                }
-            }
-        }
+        crate::dsv41_eval::apply_router_scoring(&mut scores, cfg.scoring_func);
         let mut sel: Vec<(usize, f32)> = scores
             .iter()
             .zip(&lw.ffn.gate_bias)

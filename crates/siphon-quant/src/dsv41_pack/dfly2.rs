@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     MAX_MISC_SHARD_BYTES, ShardReaderPool, StreamingShardWriter, StreamingSourceIndex,
-    copy_metadata_assets,
+    copy_metadata_assets, push_packed_moe_slab, write_json_pretty,
 };
 use siphon_runtime::{
     absvq::quantize_mxfp4_slab_to_absvq4d256,
@@ -509,19 +509,17 @@ pub fn pack_dfly2_dir_with_config(
             );
             expert_bytes_after += (q_bytes.len() + s_bytes.len()) as u64;
 
-            writer.push_with_limit(
-                format!("{layer_prefix}.ffn.experts.{proj}.weight"),
-                "U8".to_owned(),
-                vec![n_experts, out_dim, (in_dim / 256) * 96],
+            push_packed_moe_slab(
+                &mut writer,
+                &format!("{layer_prefix}.ffn.experts.{proj}"),
+                n_experts,
+                out_dim,
+                (in_dim / 256) * 96,
                 q_bytes,
-                MAX_MISC_SHARD_BYTES,
-            )?;
-            writer.push_with_limit(
-                format!("{layer_prefix}.ffn.experts.{proj}.scale"),
-                "F16".to_owned(),
-                vec![n_experts, out_dim, in_dim >> cfg.absvq_group_shift],
+                "F16",
+                in_dim >> cfg.absvq_group_shift,
                 s_bytes,
-                MAX_MISC_SHARD_BYTES,
+                Some(MAX_MISC_SHARD_BYTES),
             )?;
             num_absvq_expert_slabs += 1;
         }
@@ -563,10 +561,7 @@ pub fn pack_dfly2_dir_with_config(
         expert_bytes_before,
         expert_bytes_after,
     };
-    fs::write(
-        dst_dir.join(DFLY2_MANIFEST_FILENAME),
-        serde_json::to_string_pretty(&manifest)?,
-    )?;
+    write_json_pretty(&dst_dir.join(DFLY2_MANIFEST_FILENAME), &manifest)?;
     copy_metadata_assets(src_dir, dst_dir)?;
 
     Ok(Dfly2PackSummary {

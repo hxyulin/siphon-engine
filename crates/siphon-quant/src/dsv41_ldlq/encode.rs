@@ -315,42 +315,41 @@ fn vec_mul_lower_tri_256(v: &[f32; 256], l_256: &[f32], out: &mut [f32; 256]) {
     }
 }
 
-/// Unrolled 4-row `r_acc[0..c0] += sum_{a=0..4} e_j[a] * l_256[(c0 + a) * 256 + 0..c0]`.
+/// Generic `N`-row (`N in {4, 8}`) `r_acc[0..c0] += sum_{a=0..N} e_j[a] * l_256[(c0 + a) * 256 + 0..c0]`.
 #[inline]
-fn update_r_acc_4(r_acc: &mut [f32; 256], e_j: &[f32; 4], l_256: &[f32], c0: usize) {
-    let (e0, e1, e2, e3) = (e_j[0], e_j[1], e_j[2], e_j[3]);
-    let r0 = &l_256[c0 * 256..c0 * 256 + c0];
-    let r1 = &l_256[(c0 + 1) * 256..(c0 + 1) * 256 + c0];
-    let r2 = &l_256[(c0 + 2) * 256..(c0 + 2) * 256 + c0];
-    let r3 = &l_256[(c0 + 3) * 256..(c0 + 3) * 256 + c0];
-    for col in 0..c0 {
-        let d0 = e0.mul_add(r0[col], e1 * r1[col]);
-        let d1 = e2.mul_add(r2[col], e3 * r3[col]);
-        r_acc[col] += d0 + d1;
+fn update_r_acc<const N: usize>(r_acc: &mut [f32; 256], e_j: &[f32; N], l_256: &[f32], c0: usize) {
+    for a in 0..N {
+        let ea = e_j[a];
+        let row = &l_256[(c0 + a) * 256..(c0 + a) * 256 + c0];
+        for (dst, &lv) in r_acc[..c0].iter_mut().zip(row) {
+            *dst = ea.mul_add(lv, *dst);
+        }
     }
 }
 
-/// Unrolled 8-row `r_acc[0..c0] += sum_{a=0..8} e_j[a] * l_256[(c0 + a) * 256 + 0..c0]`.
+/// Computes `w_tgt[0..N]` for block `j` with optional backward error-feedback subtraction.
 #[inline]
-fn update_r_acc_8(r_acc: &mut [f32; 256], e_j: &[f32; 8], l_256: &[f32], c0: usize) {
-    let (e0, e1, e2, e3, e4, e5, e6, e7) = (
-        e_j[0], e_j[1], e_j[2], e_j[3], e_j[4], e_j[5], e_j[6], e_j[7],
-    );
-    let r0 = &l_256[c0 * 256..c0 * 256 + c0];
-    let r1 = &l_256[(c0 + 1) * 256..(c0 + 1) * 256 + c0];
-    let r2 = &l_256[(c0 + 2) * 256..(c0 + 2) * 256 + c0];
-    let r3 = &l_256[(c0 + 3) * 256..(c0 + 3) * 256 + c0];
-    let r4 = &l_256[(c0 + 4) * 256..(c0 + 4) * 256 + c0];
-    let r5 = &l_256[(c0 + 5) * 256..(c0 + 5) * 256 + c0];
-    let r6 = &l_256[(c0 + 6) * 256..(c0 + 6) * 256 + c0];
-    let r7 = &l_256[(c0 + 7) * 256..(c0 + 7) * 256 + c0];
-    for col in 0..c0 {
-        let d0 = e0.mul_add(r0[col], e1 * r1[col]);
-        let d1 = e2.mul_add(r2[col], e3 * r3[col]);
-        let d2 = e4.mul_add(r4[col], e5 * r5[col]);
-        let d3 = e6.mul_add(r6[col], e7 * r7[col]);
-        r_acc[col] += (d0 + d1) + (d2 + d3);
+fn compute_ldlq_target<const N: usize>(
+    w_tilde: &[f32; 256],
+    r_acc: &[f32; 256],
+    inv_diag: &[f32],
+    j: usize,
+) -> [f32; N] {
+    let c0 = j * N;
+    let mut w_tgt = [0.0f32; N];
+    if j + 1 < 256 / N {
+        let inv_j = &inv_diag[j * (N * N)..(j + 1) * (N * N)];
+        for k in 0..N {
+            let mut corr = 0.0f32;
+            for a in k..N {
+                corr = r_acc[c0 + a].mul_add(inv_j[a * N + k], corr);
+            }
+            w_tgt[k] = w_tilde[c0 + k] - corr;
+        }
+    } else {
+        w_tgt.copy_from_slice(&w_tilde[c0..c0 + N]);
     }
+    w_tgt
 }
 
 /// 5-point scale search grid shared by both CPU and Laminar GPU Hybrid LDLQ chunk encoders.
@@ -430,19 +429,7 @@ pub(super) fn encode_chunk_ldlq_4d256(
             cur_sgns.fill(0);
             for j in (0..64).rev() {
                 let c0 = j * 4;
-                let mut w_tgt = [0.0f32; 4];
-                if j < 63 {
-                    let inv_j = &inv_diag_4[j * 16..(j + 1) * 16];
-                    for k in 0..4 {
-                        let mut corr = 0.0f32;
-                        for a in k..4 {
-                            corr = r_acc[c0 + a].mul_add(inv_j[a * 4 + k], corr);
-                        }
-                        w_tgt[k] = w_tilde[c0 + k] - corr;
-                    }
-                } else {
-                    w_tgt.copy_from_slice(&w_tilde[c0..c0 + 4]);
-                }
+                let w_tgt = compute_ldlq_target::<4>(w_tilde, &r_acc, inv_diag_4, j);
                 let (idx, sgn4) = cb.nearest_l_metric(&w_tgt, l_256, c0, s);
                 #[expect(clippy::cast_possible_truncation, reason = "codebook size is 256")]
                 {
@@ -461,7 +448,7 @@ pub(super) fn encode_chunk_ldlq_4d256(
                     e_j[k] = cs.mul_add(s, -w_tilde[c0 + k]);
                 }
                 if j > 0 {
-                    update_r_acc_4(&mut r_acc, &e_j, l_256, c0);
+                    update_r_acc(&mut r_acc, &e_j, l_256, c0);
                 }
             }
         },
@@ -493,19 +480,7 @@ pub(super) fn encode_chunk_ldlq_8d(
             r_acc.fill(0.0);
             for j in (0..32).rev() {
                 let c0 = j * 8;
-                let mut w_tgt = [0.0f32; 8];
-                if j < 31 {
-                    let inv_j = &inv_diag_8[j * 64..(j + 1) * 64];
-                    for k in 0..8 {
-                        let mut corr = 0.0f32;
-                        for a in k..8 {
-                            corr = r_acc[c0 + a].mul_add(inv_j[a * 8 + k], corr);
-                        }
-                        w_tgt[k] = w_tilde[c0 + k] - corr;
-                    }
-                } else {
-                    w_tgt.copy_from_slice(&w_tilde[c0..c0 + 8]);
-                }
+                let w_tgt = compute_ldlq_target::<8>(w_tilde, &r_acc, inv_diag_8, j);
                 let (idx, sgn) = cb.nearest_l_metric(&w_tgt, l_256, c0, s, inv_s);
                 #[expect(clippy::cast_possible_truncation, reason = "codebook size <= 4096")]
                 {
@@ -524,7 +499,7 @@ pub(super) fn encode_chunk_ldlq_8d(
                     e_j[k] = cs.mul_add(s, -w_tilde[c0 + k]);
                 }
                 if j > 0 {
-                    update_r_acc_8(&mut r_acc, &e_j, l_256, c0);
+                    update_r_acc(&mut r_acc, &e_j, l_256, c0);
                 }
             }
         },
@@ -716,10 +691,6 @@ fn scales_f16_to_le_bytes(scales: Vec<f16>) -> Vec<u8> {
     s_bytes
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "parallel right-to-left Full-Dim Cholesky LDLQ encoder with optional cross-layer compensation"
-)]
 pub(crate) fn quantize_rows_full_ldlq_with<F>(
     fmt: MoeMatrixFormat,
     n_rows: usize,
@@ -748,96 +719,87 @@ where
         return Ok((codes, Vec::new()));
     }
     warm_absvq_soa(fmt);
+    crate::streaming_io::par_zip_chunks_mut(
+        &mut codes,
+        row_code_bytes,
+        &mut scales,
+        n_chunks,
+        n_rows,
+        |start, take, c_part, s_part| {
+            const TILE_ROWS: usize = 32;
+            let mut frow = vec![0.0f32; in_dim];
+            let mut w_rot_tile = vec![0.0f32; TILE_ROWS * in_dim];
+            let mut r_cross_tile = vec![0.0f32; TILE_ROWS * in_dim];
+            let mut e_orig_tile = vec![0.0f32; TILE_ROWS * 256];
+            let mut w_tilde = [0.0f32; 256];
+            let mut q_rot = [0.0f32; 256];
 
-    let n_threads = std::thread::available_parallelism()
-        .map_or(1, std::num::NonZeroUsize::get)
-        .min(n_rows);
-    let rows_per_t = n_rows.div_ceil(n_threads);
-    let read_ref = &read_row;
-
-    std::thread::scope(|scope| {
-        for (ti, (c_part, s_part)) in codes
-            .chunks_mut(rows_per_t * row_code_bytes)
-            .zip(scales.chunks_mut(rows_per_t * n_chunks))
-            .enumerate()
-        {
-            let (start, take) = (ti * rows_per_t, s_part.len() / n_chunks);
-            scope.spawn(move || {
-                const TILE_ROWS: usize = 32;
-                let mut frow = vec![0.0f32; in_dim];
-                let mut w_rot_tile = vec![0.0f32; TILE_ROWS * in_dim];
-                let mut r_cross_tile = vec![0.0f32; TILE_ROWS * in_dim];
-                let mut e_orig_tile = vec![0.0f32; TILE_ROWS * 256];
-                let mut w_tilde = [0.0f32; 256];
-                let mut q_rot = [0.0f32; 256];
-
-                let mut lr0 = 0usize;
-                while lr0 < take {
-                    let b_rows = TILE_ROWS.min(take - lr0);
-                    for br in 0..b_rows {
-                        read_ref(start + lr0 + br, &mut frow);
-                        let dst_rot = &mut w_rot_tile[br * in_dim..(br + 1) * in_dim];
-                        for ch in 0..n_chunks {
-                            let mut blk: [f32; 256] =
-                                frow[ch * 256..(ch + 1) * 256].try_into().unwrap();
-                            fwht_256_inplace(&mut blk);
-                            dst_rot[ch * 256..(ch + 1) * 256].copy_from_slice(&blk);
-                        }
+            let mut lr0 = 0usize;
+            while lr0 < take {
+                let b_rows = TILE_ROWS.min(take - lr0);
+                for br in 0..b_rows {
+                    read_row(start + lr0 + br, &mut frow);
+                    let dst_rot = &mut w_rot_tile[br * in_dim..(br + 1) * in_dim];
+                    for ch in 0..n_chunks {
+                        let mut blk: [f32; 256] =
+                            frow[ch * 256..(ch + 1) * 256].try_into().unwrap();
+                        fwht_256_inplace(&mut blk);
+                        dst_rot[ch * 256..(ch + 1) * 256].copy_from_slice(&blk);
                     }
-                    if let Some(t_rot) = factors.comp_rot() {
-                        apply_comp_rot_cpu(&mut w_rot_tile[..b_rows * in_dim], t_rot, in_dim);
-                    }
-                    r_cross_tile[..b_rows * in_dim].fill(0.0);
-
-                    for ch in (0..n_chunks).rev() {
-                        let b0 = ch * 256;
-                        for br in 0..b_rows {
-                            let w_orig_ch = &w_rot_tile[br * in_dim + b0..br * in_dim + b0 + 256];
-                            if ch + 1 < n_chunks {
-                                apply_cross_chunk_correction(
-                                    w_orig_ch,
-                                    &r_cross_tile[br * in_dim + b0..br * in_dim + b0 + 256],
-                                    &factors.l_diag_inv[ch],
-                                    &mut w_tilde,
-                                );
-                            } else {
-                                w_tilde.copy_from_slice(w_orig_ch);
-                            }
-                            let local_r = lr0 + br;
-                            let out_chunk = &mut c_part[local_r * row_code_bytes + ch * chunk_bytes
-                                ..local_r * row_code_bytes + (ch + 1) * chunk_bytes];
-                            s_part[local_r * n_chunks + ch] = encode_chunk_ldlq_dispatch(
-                                fmt,
-                                &w_tilde,
-                                &factors.l_diag[ch],
-                                &factors.inv_diag_4[ch],
-                                &factors.inv_diag_8[ch],
-                                out_chunk,
-                                if ch > 0 { Some(&mut q_rot) } else { None },
-                            );
-                            if ch > 0 {
-                                let eo = &mut e_orig_tile[br * 256..(br + 1) * 256];
-                                for c in 0..256 {
-                                    eo[c] = q_rot[c] - w_orig_ch[c];
-                                }
-                            }
-                        }
-                        if ch > 0 {
-                            accum_cross_chunk_gemm(
-                                &mut r_cross_tile,
-                                in_dim,
-                                &e_orig_tile,
-                                &factors.l_off[ch],
-                                b_rows,
-                                b0,
-                            );
-                        }
-                    }
-                    lr0 += b_rows;
                 }
-            });
-        }
-    });
+                if let Some(t_rot) = factors.comp_rot() {
+                    apply_comp_rot_cpu(&mut w_rot_tile[..b_rows * in_dim], t_rot, in_dim);
+                }
+                r_cross_tile[..b_rows * in_dim].fill(0.0);
+
+                for ch in (0..n_chunks).rev() {
+                    let b0 = ch * 256;
+                    for br in 0..b_rows {
+                        let w_orig_ch = &w_rot_tile[br * in_dim + b0..br * in_dim + b0 + 256];
+                        if ch + 1 < n_chunks {
+                            apply_cross_chunk_correction(
+                                w_orig_ch,
+                                &r_cross_tile[br * in_dim + b0..br * in_dim + b0 + 256],
+                                &factors.l_diag_inv[ch],
+                                &mut w_tilde,
+                            );
+                        } else {
+                            w_tilde.copy_from_slice(w_orig_ch);
+                        }
+                        let local_r = lr0 + br;
+                        let out_chunk = &mut c_part[local_r * row_code_bytes + ch * chunk_bytes
+                            ..local_r * row_code_bytes + (ch + 1) * chunk_bytes];
+                        s_part[local_r * n_chunks + ch] = encode_chunk_ldlq_dispatch(
+                            fmt,
+                            &w_tilde,
+                            &factors.l_diag[ch],
+                            &factors.inv_diag_4[ch],
+                            &factors.inv_diag_8[ch],
+                            out_chunk,
+                            if ch > 0 { Some(&mut q_rot) } else { None },
+                        );
+                        if ch > 0 {
+                            let eo = &mut e_orig_tile[br * 256..(br + 1) * 256];
+                            for c in 0..256 {
+                                eo[c] = q_rot[c] - w_orig_ch[c];
+                            }
+                        }
+                    }
+                    if ch > 0 {
+                        accum_cross_chunk_gemm(
+                            &mut r_cross_tile,
+                            in_dim,
+                            &e_orig_tile,
+                            &factors.l_off[ch],
+                            b_rows,
+                            b0,
+                        );
+                    }
+                }
+                lr0 += b_rows;
+            }
+        },
+    );
     Ok((codes, scales_f16_to_le_bytes(scales)))
 }
 
@@ -870,46 +832,37 @@ where
         return Ok((codes, Vec::new()));
     }
     warm_absvq_soa(fmt);
-
-    let n_threads = std::thread::available_parallelism()
-        .map_or(1, std::num::NonZeroUsize::get)
-        .min(n_rows);
-    let rows_per_t = n_rows.div_ceil(n_threads);
-    let (read_ref, fac_ref) = (&read_row, &factors_for_row);
-
-    std::thread::scope(|scope| {
-        for (ti, (c_part, s_part)) in codes
-            .chunks_mut(rows_per_t * row_code_bytes)
-            .zip(scales.chunks_mut(rows_per_t * n_chunks))
-            .enumerate()
-        {
-            let (start, take) = (ti * rows_per_t, s_part.len() / n_chunks);
-            scope.spawn(move || {
-                let mut frow = vec![0.0f32; in_dim];
-                let mut blk = [0.0f32; 256];
-                for lr in 0..take {
-                    let gr = start + lr;
-                    read_ref(gr, &mut frow);
-                    let f = fac_ref(gr);
-                    for ch in 0..n_chunks {
-                        blk.copy_from_slice(&frow[ch * 256..(ch + 1) * 256]);
-                        fwht_256_inplace(&mut blk);
-                        let out_chunk = &mut c_part[lr * row_code_bytes + ch * chunk_bytes
-                            ..lr * row_code_bytes + (ch + 1) * chunk_bytes];
-                        s_part[lr * n_chunks + ch] = encode_chunk_ldlq_dispatch(
-                            fmt,
-                            &blk,
-                            &f.l_diag[ch],
-                            &f.inv_diag_4[ch],
-                            &f.inv_diag_8[ch],
-                            out_chunk,
-                            None,
-                        );
-                    }
+    crate::streaming_io::par_zip_chunks_mut(
+        &mut codes,
+        row_code_bytes,
+        &mut scales,
+        n_chunks,
+        n_rows,
+        |start, take, c_part, s_part| {
+            let mut frow = vec![0.0f32; in_dim];
+            let mut blk = [0.0f32; 256];
+            for lr in 0..take {
+                let gr = start + lr;
+                read_row(gr, &mut frow);
+                let f = factors_for_row(gr);
+                for ch in 0..n_chunks {
+                    blk.copy_from_slice(&frow[ch * 256..(ch + 1) * 256]);
+                    fwht_256_inplace(&mut blk);
+                    let out_chunk = &mut c_part[lr * row_code_bytes + ch * chunk_bytes
+                        ..lr * row_code_bytes + (ch + 1) * chunk_bytes];
+                    s_part[lr * n_chunks + ch] = encode_chunk_ldlq_dispatch(
+                        fmt,
+                        &blk,
+                        &f.l_diag[ch],
+                        &f.inv_diag_4[ch],
+                        &f.inv_diag_8[ch],
+                        out_chunk,
+                        None,
+                    );
                 }
-            });
-        }
-    });
+            }
+        },
+    );
     Ok((codes, scales_f16_to_le_bytes(scales)))
 }
 

@@ -1,6 +1,6 @@
 //! Single-recipe and multi-recipe streaming CPU/GPU orchestration for DeepSeek-V4.1 evaluation.
 
-use std::{collections::BTreeMap, fmt::Write as _, path::Path, sync::Arc, time::Instant};
+use std::{collections::BTreeMap, fmt::Write as _, path::Path, time::Instant};
 
 use anyhow::{Result, ensure};
 
@@ -8,7 +8,8 @@ use anyhow::{Result, ensure};
 use super::gpu_eval::{build_init_h_bf16, eval_dsv41_streaming_gpu, run_multi_recipe_layer_gpu};
 use super::{
     Dsv41EvalQuantOverride, Dsv41MultiRecipeEvalConfig, Dsv41RefLogits, Dsv41StreamingEvalConfig,
-    Dsv41StreamingEvalReport, compare_logits_against_ref, estimate_dsv41_size,
+    Dsv41StreamingEvalReport, StreamingCheckpointCtx, compare_logits_against_ref,
+    estimate_dsv41_size,
     quant_sim::quantize_expert_slab_on_the_fly_with_cfg,
     ref_logits::DEFAULT_REF_TOP_K,
     runner::{CpuDenseNvfp4Overrides, StreamingDsv41Runner},
@@ -21,9 +22,8 @@ use siphon_runtime::{
     absvq::MoeMatrixFormat,
     dsv41::{
         Dsv41Config,
-        weights::{Dsv41ExpertWeight, Dsv41LayerWeights, Dsv41ModelWeights, SafetensorsShardIndex},
+        weights::{Dsv41ExpertWeight, Dsv41LayerWeights, Dsv41ModelWeights},
     },
-    engram::{EngramDiskStore, load_or_build_compressed_token_map},
 };
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -498,6 +498,24 @@ fn init_gpu_cal_states(
     Ok((Some(ref_st), q_sts, cal_toks.len()))
 }
 
+fn resolve_effective_recipes(
+    recipes: &[Option<Dsv41EvalQuantOverride>],
+    ldlq_enabled: bool,
+) -> Vec<Option<Dsv41EvalQuantOverride>> {
+    recipes
+        .iter()
+        .map(|opt| {
+            opt.as_ref().map(|ov| {
+                if ldlq_enabled {
+                    ov.clone().with_ldlq(true)
+                } else {
+                    ov.clone()
+                }
+            })
+        })
+        .collect()
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "orchestrates single-pass multi-recipe NVMe streaming on CUDA GPU or CPU with shard eviction and unified reference scoring"
@@ -518,39 +536,8 @@ pub(super) fn eval_dsv41_multi_recipe_streaming_inner(
         "multi-recipe eval requires at least one recipe"
     );
 
-    let cfg = Dsv41Config::from_dir(&eval_cfg.model_dir)?;
-    let manifest = Dsv41QuantManifest::load_optional(&eval_cfg.model_dir)?;
-    let mut reader = SafetensorsShardIndex::open(&eval_cfg.model_dir)?;
-
-    let engram_layers = cfg.engram_layer_ids.clone();
-    let engram_store = if engram_layers.is_empty() {
-        None
-    } else {
-        Some(Arc::new(EngramDiskStore::open_from_dir(
-            &eval_cfg.model_dir,
-            &engram_layers,
-            eval_cfg.engram_cache_bytes,
-        )?))
-    };
-    let engram_token_map = if engram_layers.is_empty() {
-        None
-    } else {
-        Some(load_or_build_compressed_token_map(&eval_cfg.model_dir)?)
-    };
-
-    let effective_recipes: Vec<Option<Dsv41EvalQuantOverride>> = eval_cfg
-        .recipes
-        .iter()
-        .map(|opt| {
-            opt.as_ref().map(|ov| {
-                if eval_cfg.ldlq.enabled {
-                    ov.clone().with_ldlq(true)
-                } else {
-                    ov.clone()
-                }
-            })
-        })
-        .collect();
+    let mut ckpt = StreamingCheckpointCtx::open(&eval_cfg.model_dir, eval_cfg.engram_cache_bytes)?;
+    let effective_recipes = resolve_effective_recipes(&eval_cfg.recipes, eval_cfg.ldlq.enabled);
     let any_quant = effective_recipes.iter().any(Option::is_some);
     let any_ldlq = effective_recipes
         .iter()
@@ -559,27 +546,27 @@ pub(super) fn eval_dsv41_multi_recipe_streaming_inner(
     let auto_quant = AutoAbsVqQuantizer::new(eval_cfg.use_gpu_quant && any_quant);
 
     // Load `embed` ONCE, initialize GPU or CPU recipe states, drop `embed` immediately.
-    let embed = reader.load_linear("embed")?;
+    let embed = ckpt.reader.load_linear("embed")?;
 
     let cal_tokens_slice = eval_cfg.cal_tokens.as_deref();
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     let mut gpu_ctx = if eval_cfg.use_gpu_forward {
         let cap_seq = tokens.len().max(cal_tokens_slice.map_or(0, <[u32]>::len));
         match Dsv41CudaStreamEval::new_with_cap_seq(
-            &cfg,
+            &ckpt.cfg,
             tokens,
             cap_seq,
-            engram_token_map.as_ref(),
+            ckpt.engram_token_map.as_ref(),
             0,
         ) {
             Ok(eval) => {
-                let init_h = build_init_h_bf16(&cfg, &embed, tokens)?;
+                let init_h = build_init_h_bf16(&ckpt.cfg, &embed, tokens)?;
                 let states = (0..effective_recipes.len())
                     .map(|_| eval.new_recipe_state(&init_h))
                     .collect::<Result<Vec<_>>>()?;
                 let (cal_state, cal_states_q, cal_seq_len) = init_gpu_cal_states(
                     &eval,
-                    &cfg,
+                    &ckpt.cfg,
                     &embed,
                     tokens,
                     &init_h,
@@ -619,13 +606,22 @@ pub(super) fn eval_dsv41_multi_recipe_streaming_inner(
     let mut cpu_runners = (!gpu_active)
         .then(|| {
             (0..effective_recipes.len())
-                .map(|_| StreamingDsv41Runner::new(&cfg, &embed, tokens, engram_token_map.as_ref()))
+                .map(|_| {
+                    StreamingDsv41Runner::new(
+                        &ckpt.cfg,
+                        &embed,
+                        tokens,
+                        ckpt.engram_token_map.as_ref(),
+                    )
+                })
                 .collect::<Result<Vec<_>>>()
         })
         .transpose()?;
     let mut cpu_cal_runner = if !gpu_active && need_cal {
         cal_tokens_slice
-            .map(|ct| StreamingDsv41Runner::new(&cfg, &embed, ct, engram_token_map.as_ref()))
+            .map(|ct| {
+                StreamingDsv41Runner::new(&ckpt.cfg, &embed, ct, ckpt.engram_token_map.as_ref())
+            })
             .transpose()?
     } else {
         None
@@ -633,17 +629,12 @@ pub(super) fn eval_dsv41_multi_recipe_streaming_inner(
     drop(embed);
 
     let backend_tag = if gpu_active { "GPU" } else { "CPU" };
+    let num_layers = ckpt.cfg.num_hidden_layers;
 
-    // Stream 1 layer at a time (`l = 0..num_hidden_layers`), reading NVMe ONCE for all recipes.
-    for l in 0..cfg.num_hidden_layers {
+    // Stream 1 layer at a time (`l = 0..num_layers`), reading NVMe ONCE for all recipes.
+    for l in 0..num_layers {
         let lt0 = Instant::now();
-        let mut lw = reader.load_single_layer(
-            l,
-            &cfg,
-            manifest.as_ref(),
-            engram_store.as_ref(),
-            &engram_layers,
-        )?;
+        let mut lw = ckpt.load_layer(l)?;
         let io_secs = lt0.elapsed().as_secs_f64();
 
         #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -656,7 +647,7 @@ pub(super) fn eval_dsv41_multi_recipe_streaming_inner(
         )) = gpu_ctx
         {
             run_multi_recipe_layer_gpu(
-                &cfg,
+                &ckpt.cfg,
                 &lw,
                 &effective_recipes,
                 cuda_eval,
@@ -670,7 +661,7 @@ pub(super) fn eval_dsv41_multi_recipe_streaming_inner(
         } else {
             let runners = cpu_runners.as_mut().expect("cpu runners initialized");
             run_multi_recipe_layer_cpu(
-                &cfg,
+                &ckpt.cfg,
                 &mut lw,
                 &effective_recipes,
                 runners,
@@ -683,7 +674,7 @@ pub(super) fn eval_dsv41_multi_recipe_streaming_inner(
         let (quant_secs, fwd_secs) = {
             let runners = cpu_runners.as_mut().expect("cpu runners initialized");
             run_multi_recipe_layer_cpu(
-                &cfg,
+                &ckpt.cfg,
                 &mut lw,
                 &effective_recipes,
                 runners,
@@ -693,18 +684,13 @@ pub(super) fn eval_dsv41_multi_recipe_streaming_inner(
             )?
         };
         drop(lw);
-
-        #[cfg(any(target_os = "linux", target_os = "windows"))]
-        {
-            let keep = reader.shard_paths_needed_after(l + 1, cfg.num_hidden_layers, true);
-            reader.evict_shard_files_not_in(&keep);
-        }
+        ckpt.evict_after(l, true);
 
         if eval_cfg.verbose {
             eprintln!(
                 "[eval-dsv41] layer {}/{} ({} recipe{}, {backend_tag}) done in {:.2}s (nvme={io_secs:.2}s quant={quant_secs:.2}s fwd={fwd_secs:.2}s, elapsed {:.1}s)",
                 l + 1,
-                cfg.num_hidden_layers,
+                num_layers,
                 effective_recipes.len(),
                 if effective_recipes.len() == 1 {
                     ""
@@ -718,8 +704,8 @@ pub(super) fn eval_dsv41_multi_recipe_streaming_inner(
     }
 
     // Load `norm.weight` + `head` ONCE after layer N-1, compute exact [T, V] logits for all recipes.
-    let norm_w = reader.load_f32_vec("norm.weight")?;
-    let head_w = reader.load_linear("head")?;
+    let norm_w = ckpt.reader.load_f32_vec("norm.weight")?;
+    let head_w = ckpt.reader.load_linear("head")?;
 
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     let all_logits: Vec<Vec<f32>> =
@@ -729,7 +715,7 @@ pub(super) fn eval_dsv41_multi_recipe_streaming_inner(
             let runners = cpu_runners.as_ref().expect("cpu runners initialized");
             runners
                 .iter()
-                .map(|r| r.finish_logits(&cfg, &norm_w, &head_w))
+                .map(|r| r.finish_logits(&ckpt.cfg, &norm_w, &head_w))
                 .collect()
         };
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
@@ -737,13 +723,13 @@ pub(super) fn eval_dsv41_multi_recipe_streaming_inner(
         let runners = cpu_runners.as_ref().expect("cpu runners initialized");
         runners
             .iter()
-            .map(|r| r.finish_logits(&cfg, &norm_w, &head_w))
+            .map(|r| r.finish_logits(&ckpt.cfg, &norm_w, &head_w))
             .collect()
     };
 
     finalize_multi_recipe_reports(
-        &cfg,
-        manifest.as_ref(),
+        &ckpt.cfg,
+        ckpt.manifest.as_ref(),
         tokens,
         &effective_recipes,
         &all_logits,
@@ -849,18 +835,7 @@ pub fn eval_dsv41_multi_recipe_weights_with_ldlq(
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("model missing head"))?;
 
-    let effective_recipes: Vec<Option<Dsv41EvalQuantOverride>> = recipes
-        .iter()
-        .map(|opt| {
-            opt.as_ref().map(|ov| {
-                if ldlq_cfg.enabled {
-                    ov.clone().with_ldlq(true)
-                } else {
-                    ov.clone()
-                }
-            })
-        })
-        .collect();
+    let effective_recipes = resolve_effective_recipes(recipes, ldlq_cfg.enabled);
     let any_quant = effective_recipes.iter().any(Option::is_some);
     let any_ldlq = effective_recipes
         .iter()

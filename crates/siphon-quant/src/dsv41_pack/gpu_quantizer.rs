@@ -300,13 +300,23 @@ impl AutoAbsVqQuantizer {
 
     /// Initializes CUDA AbsVQ quantizer when `try_gpu` is true (Linux/Windows); falls back to CPU.
     pub(crate) fn new(try_gpu: bool) -> Self {
+        Self::new_with_tag(try_gpu, "absvq", false)
+    }
+
+    /// Initializes CUDA AbsVQ quantizer with a custom log tag, logging success when `log_ok`.
+    pub(crate) fn new_with_tag(try_gpu: bool, tag: &str, log_ok: bool) -> Self {
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         let gpu = if try_gpu {
             match GpuAbsVqPacker::new(0) {
-                Ok(p) => Some(p),
+                Ok(p) => {
+                    if log_ok {
+                        eprintln!("[{tag}] using CUDA GPU canonical quantizer");
+                    }
+                    Some(p)
+                }
                 Err(err) => {
                     eprintln!(
-                        "[absvq] CUDA GPU AbsVQ quantizer unavailable ({err:#}); falling back to CPU"
+                        "[{tag}] CUDA GPU quantizer unavailable ({err:#}); falling back to CPU"
                     );
                     None
                 }
@@ -316,7 +326,7 @@ impl AutoAbsVqQuantizer {
         };
         #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         let gpu = {
-            let _ = try_gpu;
+            let _ = (try_gpu, tag, log_ok);
             None
         };
         Self { gpu }
@@ -352,6 +362,7 @@ impl AutoAbsVqQuantizer {
         Ok((c, s))
     }
 
+    #[cfg(all(test, any(target_os = "linux", target_os = "windows")))]
     #[expect(
         clippy::too_many_arguments,
         reason = "quantizes a contiguous NVFP4 expert slab to AbsVQ/QTIP/T16 on GPU or CPU with optional in-VRAM T16 gain stats"
@@ -487,6 +498,7 @@ impl AutoAbsVqQuantizer {
     /// Quantizes a contiguous NVFP4 expert slab using Hybrid Hessian LDLQ (`Full-Dim` for `W1`/`W3`,
     /// `Block-256` for `W2`), optionally applying GPU `laminar_ldlq_t16_gain_stats` in-VRAM when
     /// `fmt.is_t16()` and `output_gain in {DataFree, DataFreeVar}`.
+    #[cfg(all(test, any(target_os = "linux", target_os = "windows")))]
     #[expect(
         clippy::too_many_arguments,
         reason = "quantizes a contiguous NVFP4 expert slab with Hybrid Hessian LDLQ on GPU or CPU with optional in-VRAM T16 gain stats"
@@ -594,5 +606,116 @@ impl AutoAbsVqQuantizer {
             )?,
         };
         Ok((c, s, false))
+    }
+
+    /// Unified NVFP4 -> AbsVQ/QTIP/T16 slab quantizer shared by both `dsv41_pack` and
+    /// `dsv41_eval/quant_sim`: handles active-expert compaction, Hybrid Hessian LDLQ vs
+    /// unweighted GPU/CPU dispatch, `T16Codebook` selection, and post-processing (Joint Scale
+    /// Refit + Output-Gain Correction).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "unified NVFP4 slab quantizer with optional active-expert list, Hybrid LDLQ, codebook, and post-processing"
+    )]
+    pub(crate) fn quantize_nvfp4_slab_complete(
+        &self,
+        fmt: MoeMatrixFormat,
+        nvfp4_q: &[u8],
+        nvfp4_s: &[u8],
+        gs2: &[f32],
+        n_experts: usize,
+        out_dim: usize,
+        in_dim: usize,
+        group_shift: u32,
+        active_list: Option<&[usize]>,
+        ldlq_ctx: Option<(LdlqExpertProj, &LayerLdlqFactors)>,
+        ldlq_cfg: &crate::dsv41_ldlq::Dsv41LdlqConfig,
+        t16_codebook: super::T16Codebook,
+    ) -> Result<(Vec<u8>, Vec<u8>)> {
+        let want_refit = ldlq_cfg.joint_scale_refit
+            && matches!(ldlq_ctx, Some((LdlqExpertProj::W1 | LdlqExpertProj::W3, _)));
+        let gpu_gain = if want_refit {
+            OutputGainMode::Off
+        } else {
+            ldlq_cfg.output_gain
+        };
+
+        let (codes, mut scales, gain_applied_on_gpu) = if let Some((proj, lf)) = ldlq_ctx {
+            self.quantize_nvfp4_slab_hybrid_ldlq_with_gain_cb(
+                fmt,
+                proj,
+                nvfp4_q,
+                nvfp4_s,
+                gs2,
+                n_experts,
+                out_dim,
+                in_dim,
+                group_shift,
+                lf,
+                active_list,
+                gpu_gain,
+                t16_codebook,
+            )?
+        } else if let Some(active) = active_list {
+            let ce = active.len();
+            if ce == 0 {
+                (Vec::new(), Vec::new(), true)
+            } else {
+                let (q_exp, s_exp) = (out_dim * (in_dim / 2), out_dim * (in_dim / 16));
+                let mut sub_q = vec![0u8; ce * q_exp];
+                let mut sub_s = vec![0u8; ce * s_exp];
+                let mut sub_g2 = vec![1.0_f32; ce];
+                for (i, &e) in active.iter().enumerate() {
+                    sub_q[i * q_exp..(i + 1) * q_exp]
+                        .copy_from_slice(&nvfp4_q[e * q_exp..(e + 1) * q_exp]);
+                    sub_s[i * s_exp..(i + 1) * s_exp]
+                        .copy_from_slice(&nvfp4_s[e * s_exp..(e + 1) * s_exp]);
+                    sub_g2[i] = gs2[e];
+                }
+                self.quantize_nvfp4_slab_with_gain_cb(
+                    fmt,
+                    &sub_q,
+                    &sub_s,
+                    &sub_g2,
+                    ce,
+                    out_dim,
+                    in_dim,
+                    group_shift,
+                    gpu_gain,
+                    t16_codebook,
+                )?
+            }
+        } else {
+            self.quantize_nvfp4_slab_with_gain_cb(
+                fmt,
+                nvfp4_q,
+                nvfp4_s,
+                gs2,
+                n_experts,
+                out_dim,
+                in_dim,
+                group_shift,
+                gpu_gain,
+                t16_codebook,
+            )?
+        };
+
+        if want_refit || (ldlq_cfg.output_gain != OutputGainMode::Off && !gain_applied_on_gpu) {
+            crate::dsv41_ldlq_post::postprocess_nvfp4_quantized_slab(
+                fmt,
+                nvfp4_q,
+                nvfp4_s,
+                gs2,
+                n_experts,
+                out_dim,
+                in_dim,
+                group_shift,
+                &codes,
+                &mut scales,
+                active_list,
+                ldlq_ctx,
+                ldlq_cfg,
+            )?;
+        }
+        Ok((codes, scales))
     }
 }

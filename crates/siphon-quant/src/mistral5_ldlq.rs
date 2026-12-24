@@ -6,9 +6,12 @@ use std::path::Path;
 use anyhow::Result;
 use siphon_runtime::absvq::{MoeMatrixFormat, dequant_mxfp4_row, fwht_256_inplace};
 
-use crate::dsv41_ldlq::{
-    Block256LdlqFactors, FullDimLdlqFactors, quantize_rows_block256_ldlq_with,
-    quantize_rows_full_ldlq_with,
+use crate::{
+    dsv41_ldlq::{
+        Block256LdlqFactors, FullDimLdlqFactors, quantize_rows_block256_ldlq_with,
+        quantize_rows_full_ldlq_with,
+    },
+    streaming_io::par_chunks_mut,
 };
 
 pub(crate) const ABSVQ_LDLQ_DAMP: f32 = 0.05;
@@ -217,32 +220,16 @@ where
 {
     let mut out = vec![0.0f32; n_rows];
     let (q_stride, s_stride) = (k / 2, k / 32);
-    let n_threads = std::thread::available_parallelism()
-        .map_or(1, std::num::NonZeroUsize::get)
-        .min(n_rows.max(1));
-    let chunk_rows = n_rows.div_ceil(n_threads);
-    std::thread::scope(|scope| {
-        let mut rem = out.as_mut_slice();
-        let mut r0 = 0usize;
-        while r0 < n_rows {
-            let take = chunk_rows.min(n_rows - r0);
-            let (slice, next) = rem.split_at_mut(take);
-            rem = next;
-            let start = r0;
-            r0 += take;
-            let f_ref = &f;
-            scope.spawn(move || {
-                let mut frow = vec![0.0f32; k];
-                for (lr, slot) in slice.iter_mut().enumerate() {
-                    let gr = start + lr;
-                    dequant_mxfp4_row(
-                        &w_q[gr * q_stride..(gr + 1) * q_stride],
-                        &w_s[gr * s_stride..(gr + 1) * s_stride],
-                        &mut frow,
-                    );
-                    *slot = f_ref(&frow);
-                }
-            });
+    par_chunks_mut(&mut out, n_rows, 1, |start, _take, slice| {
+        let mut frow = vec![0.0f32; k];
+        for (lr, slot) in slice.iter_mut().enumerate() {
+            let gr = start + lr;
+            dequant_mxfp4_row(
+                &w_q[gr * q_stride..(gr + 1) * q_stride],
+                &w_s[gr * s_stride..(gr + 1) * s_stride],
+                &mut frow,
+            );
+            *slot = f(&frow);
         }
     });
     out

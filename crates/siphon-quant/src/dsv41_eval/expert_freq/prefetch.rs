@@ -5,6 +5,12 @@ use std::collections::VecDeque;
 use serde::{Deserialize, Serialize};
 use siphon_runtime::dsv41::{Dsv41ScoringFunc, weights::Dsv41LinearWeight};
 
+use crate::{
+    dsv41_eval::apply_router_scoring,
+    dsv41_ldlq_linalg::cholesky_solve_inplace_f64,
+    streaming_io::{SplitMix64, cpu_threads, par_chunks_mut},
+};
+
 /// Candidate top-K prefetch widths evaluated across all lookahead rungs.
 pub const PREFETCH_K_VALUES: [usize; 3] = [6, 12, 18];
 
@@ -69,36 +75,11 @@ pub fn strided_subsample_indices(seq_len: usize, target_n: usize) -> Vec<usize> 
     (0..n).map(|i| (i * seq_len) / n).collect()
 }
 
-fn cpu_worker_count() -> usize {
-    std::thread::available_parallelism()
-        .map_or(4, std::num::NonZeroUsize::get)
-        .min(32)
-}
-
 #[inline]
 fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
     a.iter()
         .zip(b)
         .fold(0.0f32, |acc, (&x, &y)| x.mul_add(y, acc))
-}
-
-fn par_chunks_mut<T: Send, F>(buf: &mut [T], n_rows: usize, stride: usize, f: F)
-where
-    F: Fn(usize, usize, &mut [T]) + Sync,
-{
-    if n_rows == 0 || stride == 0 {
-        return;
-    }
-    let n_threads = cpu_worker_count().min(n_rows);
-    let rows_per_t = n_rows.div_ceil(n_threads);
-    let f_ref = &f;
-    std::thread::scope(|s| {
-        for (tid, chunk) in buf.chunks_mut(rows_per_t * stride).enumerate() {
-            let r0 = tid * rows_per_t;
-            let nr = chunk.len() / stride;
-            s.spawn(move || f_ref(r0, nr, chunk));
-        }
-    });
 }
 
 /// Computes exact DeepSeek-V4.1 router selection scores (`scoring(gate_weight @ x / gate_temp) +
@@ -147,30 +128,7 @@ pub fn compute_router_selection_scores_cpu(
                     *v *= inv_t;
                 }
             }
-            match scoring {
-                Dsv41ScoringFunc::SqrtSoftplus => {
-                    for v in dst.iter_mut() {
-                        *v = (if *v > 20.0 { *v } else { v.exp().ln_1p() }).sqrt();
-                    }
-                }
-                Dsv41ScoringFunc::Sigmoid => {
-                    for v in dst.iter_mut() {
-                        *v = 1.0 / (1.0 + (-*v).exp());
-                    }
-                }
-                Dsv41ScoringFunc::Softmax => {
-                    let max_v = dst.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                    let mut sum = 0.0f32;
-                    for v in dst.iter_mut() {
-                        *v = (*v - max_v).exp();
-                        sum += *v;
-                    }
-                    let inv_s = 1.0 / sum.max(1e-20);
-                    for v in dst.iter_mut() {
-                        *v *= inv_s;
-                    }
-                }
-            }
+            apply_router_scoring(dst, scoring);
             for (v, &b) in dst.iter_mut().zip(gate_bias) {
                 *v += b;
             }
@@ -370,19 +328,9 @@ impl DualRidgeSource {
             for (dc, dst_row) in a_chunk.chunks_exact_mut(n_train).enumerate() {
                 let e = c0 + dc;
                 for i in 0..n_train {
-                    let mut sum = f64::from(y_train[i * n_out + e]) - y_mean[e];
-                    for k in 0..i {
-                        sum -= chol[i * n_train + k] * rhs[k];
-                    }
-                    rhs[i] = sum / chol[i * n_train + i];
+                    rhs[i] = f64::from(y_train[i * n_out + e]) - y_mean[e];
                 }
-                for i in (0..n_train).rev() {
-                    let mut sum = rhs[i];
-                    for k in (i + 1)..n_train {
-                        sum -= chol[k * n_train + i] * rhs[k];
-                    }
-                    rhs[i] = sum / chol[i * n_train + i];
-                }
+                let _ = cholesky_solve_inplace_f64(chol, n_train, &mut rhs, 1e-18, false);
                 dst_row
                     .iter_mut()
                     .zip(&rhs)
@@ -400,23 +348,6 @@ impl DualRidgeSource {
             }
         });
         pred
-    }
-}
-
-struct SplitMix64(u64);
-
-impl SplitMix64 {
-    fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-
-    fn next_f32_centered(&mut self, scale: f32) -> f32 {
-        let u = ((self.next_u64() >> 40) as f32) * (1.0 / ((1u32 << 24) as f32));
-        (u * 2.0 - 1.0) * scale
     }
 }
 
@@ -469,7 +400,7 @@ pub fn train_and_predict_rung2_mlp(
     if n_train == 0 || n_test == 0 || d == 0 || n_exp == 0 || hidden_dim == 0 {
         return vec![0.0f32; n_test * n_exp];
     }
-    let mut rng = SplitMix64(seed ^ 0xA5A5_5A5A_1234_5678);
+    let mut rng = SplitMix64::new(seed ^ 0xA5A5_5A5A_1234_5678);
     let mut w1: Vec<f32> = (0..hidden_dim * d)
         .map(|_| rng.next_f32_centered((2.0 / (d as f32)).sqrt()))
         .collect();
@@ -505,7 +436,7 @@ pub fn train_and_predict_rung2_mlp(
     let mut da1 = vec![0.0f32; batch_size * hidden_dim];
     let mut gw2 = vec![0.0f32; n_exp * hidden_dim];
     let mut gb2 = vec![0.0f32; n_exp];
-    let n_threads = cpu_worker_count().min(hidden_dim);
+    let n_threads = cpu_threads(hidden_dim, 32);
     let h_per_t = hidden_dim.div_ceil(n_threads);
     let mut step = 0i32;
 

@@ -1,51 +1,13 @@
 use super::*;
+use crate::streaming_io::{SplitMix64, dequant_absvq_slab_f32};
 use siphon_runtime::absvq::{
     ABSVQ_4D256_CB, ABSVQ_8D16_CB, ABSVQ_8D256_CB, ABSVQ_4096_CB, AbsVq4dCodebook, AbsVqCodebook,
     encode_row_absvq4d256, encode_row_absvq8d16, encode_row_absvq256,
     encode_row_absvq4096_grid9_cd2,
 };
 
-fn splitmix64(state: &mut u64) -> u64 {
-    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    let mut z = *state;
-    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    z ^ (z >> 31)
-}
-
-fn rand_normal(state: &mut u64) -> f32 {
-    let u1 = ((splitmix64(state) >> 11) as f64 + 1.0) / ((1u64 << 53) as f64 + 1.0);
-    let u2 = ((splitmix64(state) >> 11) as f64) / ((1u64 << 53) as f64);
-    ((-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()) as f32
-}
-
-fn dequant_absvq_slab_f32(
-    fmt: MoeMatrixFormat,
-    codes: &[u8],
-    scales_bytes: &[u8],
-    n_rows: usize,
-    in_dim: usize,
-) -> Vec<f32> {
-    let scales_u16: Vec<u16> = scales_bytes
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|c| u16::from_le_bytes(*c))
-        .collect();
-    let ew = crate::dsv41_pack::build_quant_expert_weight(
-        fmt,
-        codes.to_vec(),
-        scales_u16,
-        1,
-        n_rows,
-        in_dim,
-        8,
-    );
-    let mut out = vec![0.0f32; n_rows * in_dim];
-    for r in 0..n_rows {
-        dequant_expert_weight_row(&ew, 0, r, &mut out[r * in_dim..(r + 1) * in_dim]);
-    }
-    out
+fn rand_normal(rng: &mut SplitMix64) -> f32 {
+    rng.next_normal_f32()
 }
 
 fn encode_unweighted_slab(
@@ -159,7 +121,7 @@ fn output_sqnr_db(
 
 #[test]
 fn cholesky_ldlq_identity_reproduces_unweighted_absvq() {
-    let (mut rng, n_rows, in_dim) = (0x51a0_0001_u64, 32usize, 512usize);
+    let (mut rng, n_rows, in_dim) = (SplitMix64::new(0x51a0_0001), 32usize, 512usize);
     let weights: Vec<f32> = (0..n_rows * in_dim)
         .map(|_| rand_normal(&mut rng) * 0.05)
         .collect();
@@ -196,14 +158,15 @@ fn cholesky_ldlq_identity_reproduces_unweighted_absvq() {
 
 #[test]
 fn hybrid_ldlq_improves_heldout_sqnr_on_correlated_outliers() {
-    let (mut rng, n_rows, in_dim, rank, n_cal, n_eval) = (0x51a0_0002_u64, 48, 512, 24, 512, 128);
+    let (mut rng, n_rows, in_dim, rank, n_cal, n_eval) =
+        (SplitMix64::new(0x51a0_0002), 48, 512, 24, 512, 128);
     let basis: Vec<f32> = (0..rank * in_dim)
         .map(|_| rand_normal(&mut rng) / (rank as f32).sqrt())
         .collect();
     let mut col_scale = vec![1.0f32; in_dim];
     (0..in_dim).step_by(32).for_each(|c| col_scale[c] = 20.0);
 
-    let gen_acts = |n_tok: usize, rng: &mut u64| -> Vec<f32> {
+    let gen_acts = |n_tok: usize, rng: &mut SplitMix64| -> Vec<f32> {
         let mut x = vec![0.0f32; n_tok * in_dim];
         for row in x.chunks_exact_mut(in_dim) {
             let z: Vec<f32> = (0..rank).map(|_| rand_normal(rng)).collect();
@@ -316,7 +279,7 @@ fn w2_pooled_fallback_handles_sparse_experts_cleanly() {
     cfg.dspark_block_size = 0;
     let model = Dsv41ModelWeights::new_synthetic(&cfg, 0x51a0_0003);
     let lw = &model.layers[0];
-    let mut rng = 0x51a0_0004_u64;
+    let mut rng = SplitMix64::new(0x51a0_0004);
     let seq_len = 10usize;
     let x_ffn: Vec<f32> = (0..seq_len * cfg.hidden_size)
         .map(|_| rand_normal(&mut rng))
@@ -367,7 +330,7 @@ fn w2_pooled_fallback_handles_sparse_experts_cleanly() {
     reason = "verifies layer-0 None fast path, exact algebraic recovery of non-symmetric drift, shrinkage safety, and held-out drifted MSE reduction across AbsVQ formats"
 )]
 fn cross_layer_ridge_drift_compensation_reduces_drifted_output_mse() {
-    let mut rng = 0x51a0_0005_u64;
+    let mut rng = SplitMix64::new(0x51a0_0005);
     let n_rows = 32usize;
     let in_dim = 512usize;
     let n_cal = 512usize;
@@ -389,7 +352,7 @@ fn cross_layer_ridge_drift_compensation_reduces_drifted_output_mse() {
     for x in &mut v_dir {
         *x = rand_normal(&mut rng) * scale_uv;
     }
-    let apply_drift = |xr: &[f32], xq: &mut [f32], noise_std: f32, rng: &mut u64| {
+    let apply_drift = |xr: &[f32], xq: &mut [f32], noise_std: f32, rng: &mut SplitMix64| {
         let mut proj = [0.0f32; 16];
         for (r, p) in proj.iter_mut().enumerate() {
             let mut dot = 0.0f32;
@@ -474,7 +437,7 @@ fn cross_layer_ridge_drift_compensation_reduces_drifted_output_mse() {
     for v in &mut basis {
         *v = rand_normal(&mut rng) / (act_rank as f32).sqrt();
     }
-    let make_pair = |n_tok: usize, rng: &mut u64| -> (Vec<f32>, Vec<f32>) {
+    let make_pair = |n_tok: usize, rng: &mut SplitMix64| -> (Vec<f32>, Vec<f32>) {
         let mut x_ref = vec![0.0f32; n_tok * in_dim];
         let mut x_q = vec![0.0f32; n_tok * in_dim];
         for t in 0..n_tok {
@@ -596,7 +559,7 @@ fn cross_layer_ridge_drift_compensation_reduces_drifted_output_mse() {
 
 #[test]
 fn full_dim_l_off_linv_matches_r_cross_times_l_inv_exact() {
-    let (dim, n_cal, rows, mut rng) = (1024usize, 256usize, 16usize, 0x51a0_e11f_u64);
+    let (dim, n_cal, rows, mut rng) = (1024usize, 256usize, 16usize, SplitMix64::new(0x51a0_e11f));
     let n_chunks = dim / 256;
     let mut x = vec![0.0_f32; n_cal * dim];
     for row in x.chunks_exact_mut(dim) {
@@ -651,7 +614,7 @@ fn full_dim_l_off_linv_matches_r_cross_times_l_inv_exact() {
 
 #[test]
 fn block256_from_lower_l_blocks_f32_matches_f64_sub_inverses() {
-    let (mut rng, dim, n_cal) = (0x51a0_c012_u64, 512usize, 128usize);
+    let (mut rng, dim, n_cal) = (SplitMix64::new(0x51a0_c012), 512usize, 128usize);
     let x: Vec<f32> = (0..n_cal * dim).map(|_| rand_normal(&mut rng)).collect();
     let ref_f =
         Block256LdlqFactors::from_full_hessian_f64(&collect_h_ffn_f64(&x, n_cal, dim), dim, 0.20);

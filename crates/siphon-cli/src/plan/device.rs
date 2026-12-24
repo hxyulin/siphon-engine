@@ -239,11 +239,27 @@ pub struct Device {
 }
 
 impl Device {
+    fn with_free_override(self, free: Option<usize>) -> anyhow::Result<Self> {
+        match free {
+            Some(free) => Ok(Self {
+                others: self.total.saturating_sub(
+                    free.checked_add(self.context).ok_or_else(|| {
+                        anyhow::anyhow!("--free plus the CUDA context is too large")
+                    })?,
+                ),
+                free,
+                source: Source::Given,
+                ..self
+            }),
+            None => Ok(self),
+        }
+    }
+
     /// Builds a [`Device`] from a built-in datacenter/workstation [`GpuHardwareProfile`].
     pub fn from_profile(profile: &GpuHardwareProfile, free: Option<usize>) -> anyhow::Result<Self> {
         let total = profile.total_bytes();
         let ctx = context(profile.name);
-        let base = Self {
+        Self {
             name: format!("{} ({})", profile.name, profile.arch),
             total,
             others: 0,
@@ -252,47 +268,25 @@ impl Device {
             sms: profile.sms,
             block_scaled_mma: profile.block_scaled_mma,
             source: Source::Given,
-        };
-        Ok(match free {
-            Some(free) => Self {
-                others: base.total.saturating_sub(
-                    free.checked_add(base.context).ok_or_else(|| {
-                        anyhow::anyhow!("--free plus the CUDA context is too large")
-                    })?,
-                ),
-                free,
-                ..base
-            },
-            None => base,
-        })
+        }
+        .with_free_override(free)
     }
 
     /// The first GPU nvidia-smi lists, or with `free` given, that much free memory on a
     /// device of the same size.
     pub fn detect(free: Option<usize>) -> anyhow::Result<Self> {
-        let device = query().unwrap_or_else(|| Self {
-            name: "RTX 5090".to_owned(),
-            total: RTX_5090_TOTAL,
-            others: RTX_5090_IDLE_HELD,
-            context: CONTEXT_BYTES,
-            free: RTX_5090_TOTAL - RTX_5090_IDLE_HELD - CONTEXT_BYTES,
-            sms: sms("RTX 5090"),
-            block_scaled_mma: true,
-            source: Source::Assumed,
-        });
-        Ok(match free {
-            Some(free) => Self {
-                others: device.total.saturating_sub(
-                    free.checked_add(device.context).ok_or_else(|| {
-                        anyhow::anyhow!("--free plus the CUDA context is too large")
-                    })?,
-                ),
-                free,
-                source: Source::Given,
-                ..device
-            },
-            None => device,
-        })
+        query()
+            .unwrap_or_else(|| Self {
+                name: "RTX 5090".to_owned(),
+                total: RTX_5090_TOTAL,
+                others: RTX_5090_IDLE_HELD,
+                context: CONTEXT_BYTES,
+                free: RTX_5090_TOTAL - RTX_5090_IDLE_HELD - CONTEXT_BYTES,
+                sms: sms("RTX 5090"),
+                block_scaled_mma: true,
+                source: Source::Assumed,
+            })
+            .with_free_override(free)
     }
 }
 

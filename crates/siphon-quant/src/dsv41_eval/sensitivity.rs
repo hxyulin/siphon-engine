@@ -483,64 +483,51 @@ pub fn profile_dsv41_layer_sensitivity(
     engram_cache_bytes: usize,
     verbose: bool,
 ) -> Result<Dsv41SensitivityProfile> {
-    use std::{sync::Arc, time::Instant};
+    use std::time::Instant;
 
     use super::{
-        Dsv41EvalQuantOverride, estimate_dsv41_size, gpu_eval::build_init_h_bf16,
-        quant_sim::quantize_expert_slab_on_the_fly_with_cfg,
+        Dsv41EvalQuantOverride, StreamingCheckpointCtx, estimate_dsv41_size,
+        gpu_eval::build_init_h_bf16, quant_sim::quantize_expert_slab_on_the_fly_with_cfg,
     };
     use crate::{
         dsv41_ldlq::{LdlqExpertProj, collect_layer_ldlq_factors_from_gpu_swiglu_with_config},
-        dsv41_pack::{AutoAbsVqQuantizer, Dsv41QuantManifest},
+        dsv41_pack::AutoAbsVqQuantizer,
     };
-    use siphon_runtime::{
-        dsv41::{Dsv41Config, cuda::Dsv41CudaStreamEval, weights::SafetensorsShardIndex},
-        engram::{EngramDiskStore, load_or_build_compressed_token_map},
-    };
+    use siphon_runtime::dsv41::cuda::Dsv41CudaStreamEval;
 
     const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
     ensure!(cal_tokens.len() >= 2 && eval_tokens.len() >= 2);
-    let cfg = Dsv41Config::from_dir(model_dir)?;
-    let manifest = Dsv41QuantManifest::load_optional(model_dir)?;
-    let mut reader = SafetensorsShardIndex::open(model_dir)?;
-
-    let engram_layers = cfg.engram_layer_ids.clone();
-    let engram_store = (!engram_layers.is_empty())
-        .then(|| EngramDiskStore::open_from_dir(model_dir, &engram_layers, engram_cache_bytes))
-        .transpose()?
-        .map(Arc::new);
-    let engram_token_map = (!engram_layers.is_empty())
-        .then(|| load_or_build_compressed_token_map(model_dir))
-        .transpose()?;
+    let mut ckpt = StreamingCheckpointCtx::open(model_dir, engram_cache_bytes)?;
 
     let auto_quant = AutoAbsVqQuantizer::new(true);
-    let embed = reader.load_linear("embed")?;
+    let embed = ckpt.reader.load_linear("embed")?;
     let cap_seq = cal_tokens.len().max(eval_tokens.len());
     let mut cuda_eval = Dsv41CudaStreamEval::new_with_cap_seq(
-        &cfg,
+        &ckpt.cfg,
         eval_tokens,
         cap_seq,
-        engram_token_map.as_ref(),
+        ckpt.engram_token_map.as_ref(),
         0,
     )?;
-    let init_eval_h = build_init_h_bf16(&cfg, &embed, eval_tokens)?;
-    let init_cal_h = build_init_h_bf16(&cfg, &embed, cal_tokens)?;
+    let init_eval_h = build_init_h_bf16(&ckpt.cfg, &embed, eval_tokens)?;
+    let init_cal_h = build_init_h_bf16(&ckpt.cfg, &embed, cal_tokens)?;
     let mut eval_state = cuda_eval.new_recipe_state_for_tokens(eval_tokens, &init_eval_h)?;
     let mut cal_state = cuda_eval.new_recipe_state_for_tokens(cal_tokens, &init_cal_h)?;
     drop(embed);
 
-    let est_fp8 = estimate_dsv41_size(&cfg, None, manifest.as_ref());
+    let est_fp8 = estimate_dsv41_size(&ckpt.cfg, None, ckpt.manifest.as_ref());
     let est_nvfp4 = estimate_dsv41_size(
-        &cfg,
+        &ckpt.cfg,
         Some(&Dsv41EvalQuantOverride::DenseNvfp4Only),
-        manifest.as_ref(),
+        ckpt.manifest.as_ref(),
     );
     #[expect(clippy::cast_sign_loss, reason = "GiB byte estimates are non-negative")]
     let dense_fp8_total_bytes = (est_fp8.dense_total_gib.max(0.0) * GIB).round() as u64;
     #[expect(clippy::cast_sign_loss, reason = "GiB byte estimates are non-negative")]
     let dense_nvfp4_total_bytes = (est_nvfp4.dense_total_gib.max(0.0) * GIB).round() as u64;
 
-    let mut layers_out = Vec::with_capacity(cfg.num_hidden_layers);
+    let num_layers = ckpt.cfg.num_hidden_layers;
+    let mut layers_out = Vec::with_capacity(num_layers);
     let t_start = Instant::now();
     let absvq_fmts = [
         MoeMatrixFormat::AbsVq4d256,
@@ -549,15 +536,9 @@ pub fn profile_dsv41_layer_sensitivity(
         MoeMatrixFormat::AbsVq8d16,
     ];
 
-    for l in 0..cfg.num_hidden_layers {
+    for l in 0..num_layers {
         let lt0 = Instant::now();
-        let lw = reader.load_single_layer(
-            l,
-            &cfg,
-            manifest.as_ref(),
-            engram_store.as_ref(),
-            &engram_layers,
-        )?;
+        let lw = ckpt.load_layer(l)?;
         let dense_raw = cuda_eval.upload_dense_layer(&lw)?;
 
         // 1. Disjoint calibration + eval pre-MoE
@@ -578,7 +559,7 @@ pub fn profile_dsv41_layer_sensitivity(
             ldlq_cfg.cal_tokens,
         )?;
         let ldlq_factors = collect_layer_ldlq_factors_from_gpu_swiglu_with_config(
-            &cfg,
+            &ckpt.cfg,
             &cal_capture,
             ldlq_cfg,
             Some(&eval_active),
@@ -655,14 +636,13 @@ pub fn profile_dsv41_layer_sensitivity(
         drop(dense_raw);
         drop(lw);
 
-        let keep = reader.shard_paths_needed_after(l + 1, cfg.num_hidden_layers, true);
-        reader.evict_shard_files_not_in(&keep);
+        ckpt.evict_after(l, true);
 
         if verbose {
             eprintln!(
                 "[sensitivity] layer {:>2}/{} done in {:.1}s (elapsed {:.1}s) | w13(4d/4k/8d256/8d16)={:.2}/{:.2}/{:.2}/{:.2}e-4 | w2={:.2}/{:.2}/{:.2}/{:.2}e-4",
                 l + 1,
-                cfg.num_hidden_layers,
+                num_layers,
                 lt0.elapsed().as_secs_f64(),
                 t_start.elapsed().as_secs_f64(),
                 w13_rel_mse["absvq4d256"] * 1e4,
@@ -686,7 +666,7 @@ pub fn profile_dsv41_layer_sensitivity(
     }
 
     Ok(Dsv41SensitivityProfile {
-        num_hidden_layers: cfg.num_hidden_layers,
+        num_hidden_layers: num_layers,
         cal_tokens: cal_tokens.len(),
         eval_tokens: eval_tokens.len(),
         ldlq_damp: ldlq_cfg.damp,

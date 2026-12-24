@@ -13,7 +13,6 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
     path::Path,
     time::Instant,
 };
@@ -38,9 +37,10 @@ use siphon_runtime::{
 
 use crate::{
     dsv41_ldlq_post::{OutputGainMode, postprocess_f32_quantized_slab},
-    dsv41_pack::{
-        copy_metadata_assets, read_config_layer_count,
-        streaming_io::{ShardReaderPool, StreamingShardWriter, StreamingSourceIndex},
+    streaming_io::{
+        ShardReaderPool, StreamingShardWriter, StreamingSourceIndex, copy_metadata_assets,
+        load_nvfp4_or_mxfp4_expert_slab, par_zip_chunks_mut, push_packed_moe_slab,
+        read_config_layer_count, resolve_stage_range, write_json_pretty,
     },
 };
 
@@ -679,38 +679,30 @@ pub fn encode_f32_expert_slab_to_t16(
     let mut codes = vec![0u8; n_rows * row_code_bytes];
     let mut scales_f16 = vec![0u8; n_rows * n_chunks * 2];
 
-    let n_threads = std::thread::available_parallelism()
-        .map_or(1, std::num::NonZeroUsize::get)
-        .min(n_rows.max(1));
-    let chunk_rows = n_rows.div_ceil(n_threads);
-
-    std::thread::scope(|scope| {
-        for (ti, (c_part, s_part)) in codes
-            .chunks_mut(chunk_rows * row_code_bytes)
-            .zip(scales_f16.chunks_mut(chunk_rows * n_chunks * 2))
-            .enumerate()
-        {
-            let r0 = ti * chunk_rows;
-            let take = s_part.len() / (n_chunks * 2);
-            let src_slice = &rows_f32[r0 * in_dim..(r0 + take) * in_dim];
-            scope.spawn(move || {
-                let mut row_scales = vec![f16::ZERO; n_chunks];
-                for r in 0..take {
-                    encode_row_t16(
-                        k_bits,
-                        &src_slice[r * in_dim..(r + 1) * in_dim],
-                        8,
-                        &mut c_part[r * row_code_bytes..(r + 1) * row_code_bytes],
-                        &mut row_scales,
-                    );
-                    let dst_s = &mut s_part[r * n_chunks * 2..(r + 1) * n_chunks * 2];
-                    for (ci, sc) in row_scales.iter().enumerate() {
-                        dst_s[ci * 2..ci * 2 + 2].copy_from_slice(&sc.to_le_bytes());
-                    }
+    par_zip_chunks_mut(
+        &mut codes,
+        row_code_bytes,
+        &mut scales_f16,
+        n_chunks * 2,
+        n_rows,
+        |r0, take, c_part, s_part| {
+            let mut row_scales = vec![f16::ZERO; n_chunks];
+            for r in 0..take {
+                let gr = r0 + r;
+                encode_row_t16(
+                    k_bits,
+                    &rows_f32[gr * in_dim..(gr + 1) * in_dim],
+                    8,
+                    &mut c_part[r * row_code_bytes..(r + 1) * row_code_bytes],
+                    &mut row_scales,
+                );
+                let dst_s = &mut s_part[r * n_chunks * 2..(r + 1) * n_chunks * 2];
+                for (ci, sc) in row_scales.iter().enumerate() {
+                    dst_s[ci * 2..ci * 2 + 2].copy_from_slice(&sc.to_le_bytes());
                 }
-            });
-        }
-    });
+            }
+        },
+    );
 
     if output_gain != OutputGainMode::Off {
         let post_cfg = crate::dsv41_ldlq::Dsv41LdlqConfig::disabled().with_output_gain(output_gain);
@@ -906,6 +898,50 @@ pub(crate) fn try_push_dense_nvfp4(
     Ok(true)
 }
 
+/// Copies dense layer tensors into `writer`, optionally quantizing tensors matching `is_target`
+/// to ModelOpt NVFP4 (skipping consumed `.scale` sidecars).
+pub(crate) fn copy_layer_dense_with_nvfp4(
+    keys: &[String],
+    src_index: &StreamingSourceIndex,
+    pool: &mut ShardReaderPool,
+    writer: &mut StreamingShardWriter,
+    quant_dense_nvfp4: bool,
+    is_target: impl Fn(&str) -> bool,
+) -> Result<()> {
+    let mut skipped = BTreeSet::new();
+    if quant_dense_nvfp4 {
+        for name in keys {
+            if is_target(name) {
+                try_push_dense_nvfp4(name, src_index, pool, writer, None, &mut skipped)?;
+            }
+        }
+    }
+    for name in keys {
+        if skipped.contains(name) {
+            continue;
+        }
+        let loc = &src_index.tensors[name];
+        let data = pool.read_tensor_bytes(loc)?;
+        writer.push(name.clone(), loc.dtype.clone(), loc.shape.clone(), data);
+    }
+    Ok(())
+}
+
+/// Returns `(t16_state_bits, t16_mul, t16_codebook)` manifest metadata fields.
+pub(crate) fn t16_manifest_meta(
+    has_t16: bool,
+    codebook: T16Codebook,
+    omit_default_cb: bool,
+) -> (Option<u32>, Option<String>, Option<T16Codebook>) {
+    (
+        has_t16.then_some(codebook.state_bits()),
+        has_t16.then(|| "0x9597".to_owned()),
+        has_t16
+            .then_some(codebook)
+            .filter(|&cb| !omit_default_cb || cb != T16Codebook::BatesS10),
+    )
+}
+
 fn decode_float_tensor_to_f32(dtype: &str, bytes: &[u8]) -> Result<Vec<f32>> {
     match dtype {
         "F32" => Ok(bytes
@@ -986,16 +1022,7 @@ pub fn pack_moe_checkpoint_with_target<T: QuantPackTarget, R: QuantPackRecipe>(
     }
 
     let num_hidden_layers = read_config_layer_count(src_dir, max_layer)?;
-    let (stage_start, stage_end) = match opts.stage {
-        None => (0, num_hidden_layers),
-        Some((s, e)) => {
-            ensure!(
-                s < e && e <= num_hidden_layers,
-                "invalid stage range ({s}, {e}) for num_hidden_layers={num_hidden_layers}"
-            );
-            (s, e)
-        }
-    };
+    let (stage_start, stage_end) = resolve_stage_range(opts.stage, num_hidden_layers)?;
 
     let effective_cb = opts
         .t16_codebook
@@ -1048,29 +1075,14 @@ pub fn pack_moe_checkpoint_with_target<T: QuantPackTarget, R: QuantPackRecipe>(
         let mut layer_pool = ShardReaderPool::new();
 
         if let Some(dense_keys) = layer_dense.get(&l) {
-            let mut skipped = BTreeSet::new();
-            if plan.quantize_dense_nvfp4 {
-                for name in dense_keys {
-                    if target.is_dense_nvfp4_target(name) {
-                        try_push_dense_nvfp4(
-                            name,
-                            &src_index,
-                            &mut layer_pool,
-                            &mut writer,
-                            None,
-                            &mut skipped,
-                        )?;
-                    }
-                }
-            }
-            for name in dense_keys {
-                if skipped.contains(name) {
-                    continue;
-                }
-                let loc = &src_index.tensors[name];
-                let data = layer_pool.read_tensor_bytes(loc)?;
-                writer.push(name.clone(), loc.dtype.clone(), loc.shape.clone(), data);
-            }
+            copy_layer_dense_with_nvfp4(
+                dense_keys,
+                &src_index,
+                &mut layer_pool,
+                &mut writer,
+                plan.quantize_dense_nvfp4,
+                |name| target.is_dense_nvfp4_target(name),
+            )?;
         }
 
         if let Some(exp_map) = layer_experts.get(&l) {
@@ -1101,38 +1113,13 @@ pub fn pack_moe_checkpoint_with_target<T: QuantPackTarget, R: QuantPackRecipe>(
 
                 let (out_dim, in_dim, codes, scales, scale_dtype) =
                     if is_nvfp4 {
-                        let out_dim = e0_loc.shape[0];
-                        let in_dim = e0_loc.shape[1] * 2;
-                        let w_exp_bytes = out_dim * (in_dim / 2);
-                        let s_exp_bytes = out_dim * (in_dim / 16);
-                        let mut nvfp4_q = vec![0u8; n_experts * w_exp_bytes];
-                        let mut nvfp4_s = vec![0u8; n_experts * s_exp_bytes];
-                        let mut gs2 = vec![1.0f32; n_experts];
-                        for e in 0..n_experts {
-                            let wk = exp_map.get(&(e, proj, "weight".to_owned())).with_context(
-                                || format!("missing layer {l} expert {e} {proj_name}.weight"),
-                            )?;
-                            let sk = exp_map
-                                .get(&(e, proj, "weight_scale".to_owned()))
-                                .with_context(|| {
-                                    format!("missing layer {l} expert {e} {proj_name}.weight_scale")
-                                })?;
-                            layer_pool.read_tensor_into(
-                                &src_index.tensors[wk],
-                                &mut nvfp4_q[e * w_exp_bytes..(e + 1) * w_exp_bytes],
-                            )?;
-                            layer_pool.read_tensor_into(
-                                &src_index.tensors[sk],
-                                &mut nvfp4_s[e * s_exp_bytes..(e + 1) * s_exp_bytes],
-                            )?;
-                            if let Some(g2k) = exp_map.get(&(e, proj, "weight_scale_2".to_owned()))
-                            {
-                                let gb = layer_pool.read_tensor_bytes(&src_index.tensors[g2k])?;
-                                if gb.len() == 4 {
-                                    gs2[e] = f32::from_le_bytes([gb[0], gb[1], gb[2], gb[3]]);
-                                }
-                            }
-                        }
+                        let slab = load_nvfp4_or_mxfp4_expert_slab(
+                            &format!("layer {l} `{proj_name}`"),
+                            n_experts,
+                            &src_index,
+                            &mut layer_pool,
+                            |e, suf| exp_map.get(&(e, proj, suf.to_owned())).map(String::as_str),
+                        )?;
                         let k_bits = target_fmt.t16_k_bits().ok_or_else(|| {
                             anyhow::anyhow!(
                                 "generic T16 packer requires T16 format, got {target_fmt:?}"
@@ -1140,11 +1127,11 @@ pub fn pack_moe_checkpoint_with_target<T: QuantPackTarget, R: QuantPackRecipe>(
                         })?;
                         let (c, s_f16) = quantize_nvfp4_slab_to_t16(
                             k_bits,
-                            &nvfp4_q,
-                            &nvfp4_s,
-                            &gs2,
-                            n_experts * out_dim,
-                            in_dim,
+                            &slab.weight,
+                            &slab.scale,
+                            &slab.gs2,
+                            n_experts * slab.out_dim,
+                            slab.in_dim,
                             plan.group_shift,
                         );
                         let (s_out, sd) = if plan.ue4m4_scales {
@@ -1152,18 +1139,19 @@ pub fn pack_moe_checkpoint_with_target<T: QuantPackTarget, R: QuantPackRecipe>(
                         } else {
                             (s_f16, "F16")
                         };
-                        (out_dim, in_dim, c, s_out, sd)
+                        (slab.out_dim, slab.in_dim, c, s_out, sd)
                     } else {
-                        let out_dim = e0_loc.shape[0];
-                        let in_dim = e0_loc.shape[1];
+                        let (out_dim, in_dim) = (e0_loc.shape[0], e0_loc.shape[1]);
                         let mut all_f32 = Vec::with_capacity(n_experts * out_dim * in_dim);
                         for e in 0..n_experts {
                             let wk = exp_map.get(&(e, proj, "weight".to_owned())).with_context(
                                 || format!("missing layer {l} expert {e} {proj_name}.weight"),
                             )?;
                             let loc = &src_index.tensors[wk];
-                            let raw = layer_pool.read_tensor_bytes(loc)?;
-                            let dec = decode_float_tensor_to_f32(&loc.dtype, &raw)?;
+                            let dec = decode_float_tensor_to_f32(
+                                &loc.dtype,
+                                &layer_pool.read_tensor_bytes(loc)?,
+                            )?;
                             ensure!(
                                 dec.len() == out_dim * in_dim,
                                 "layer {l} expert {e} {proj_name} len {} != {}*{}",
@@ -1185,20 +1173,18 @@ pub fn pack_moe_checkpoint_with_target<T: QuantPackTarget, R: QuantPackRecipe>(
                     };
 
                 let k_bits = target_fmt.t16_k_bits().expect("validated T16 format");
-                let row_code_bytes = (in_dim / 256) * t16_chunk_bytes(k_bits);
-                let n_chunks = in_dim / 256;
-                writer.push(
-                    format!("{packed_pfx}.experts.{proj_name}.weight"),
-                    "U8".to_owned(),
-                    vec![n_experts, out_dim, row_code_bytes],
+                push_packed_moe_slab(
+                    &mut writer,
+                    &format!("{packed_pfx}.experts.{proj_name}"),
+                    n_experts,
+                    out_dim,
+                    (in_dim / 256) * t16_chunk_bytes(k_bits),
                     codes,
-                );
-                writer.push(
-                    format!("{packed_pfx}.experts.{proj_name}.scale"),
-                    scale_dtype.to_owned(),
-                    vec![n_experts, out_dim, n_chunks],
+                    scale_dtype,
+                    in_dim / 256,
                     scales,
-                );
+                    None,
+                )?;
             }
 
             manifest_layers.insert(l, plan.to_layer_spec());
@@ -1216,6 +1202,7 @@ pub fn pack_moe_checkpoint_with_target<T: QuantPackTarget, R: QuantPackRecipe>(
     let has_t16 = manifest_layers
         .values()
         .any(|s| s.w1.is_t16() || s.w3.is_t16() || s.w2.is_t16());
+    let (t16_state_bits, t16_mul, t16_codebook) = t16_manifest_meta(has_t16, effective_cb, true);
     let manifest = GenericQuantManifest {
         format: target.manifest_format().to_owned(),
         target: target.target_name().to_owned(),
@@ -1225,18 +1212,13 @@ pub fn pack_moe_checkpoint_with_target<T: QuantPackTarget, R: QuantPackRecipe>(
         num_hidden_layers,
         stage: opts.stage,
         layers: manifest_layers,
-        t16_state_bits: has_t16.then_some(effective_cb.state_bits()),
-        t16_mul: has_t16.then(|| "0x9597".to_owned()),
-        t16_codebook: has_t16
-            .then_some(effective_cb)
-            .filter(|&cb| cb != T16Codebook::BatesS10),
+        t16_state_bits,
+        t16_mul,
+        t16_codebook,
         output_gain_correction: (opts.output_gain != OutputGainMode::Off)
             .then(|| opts.output_gain.as_str().to_owned()),
     };
-    fs::write(
-        dst_dir.join(target.manifest_filename()),
-        serde_json::to_string_pretty(&manifest)?,
-    )?;
+    write_json_pretty(&dst_dir.join(target.manifest_filename()), &manifest)?;
     copy_metadata_assets(src_dir, dst_dir)?;
 
     Ok(GenericT16PackSummary {
@@ -1252,6 +1234,8 @@ pub fn pack_moe_checkpoint_with_target<T: QuantPackTarget, R: QuantPackRecipe>(
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     #[test]

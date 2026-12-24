@@ -6,6 +6,7 @@ use crate::{
         quantize_nvfp4_slab_block256_ldlq, quantize_nvfp4_slab_full_ldlq,
     },
     dsv41_pack::AutoAbsVqQuantizer,
+    streaming_io::dequant_absvq_slab_f32 as dequant_absvq_all,
 };
 use siphon_runtime::absvq::{MoeMatrixFormat, dequant_nvfp4_row};
 
@@ -51,35 +52,6 @@ fn h_weighted_sqnr_db(orig: &[f32], q: &[f32], h: &[f64], rows: usize, dim: usiz
         }
     }
     10.0 * (sig / err.max(1e-30)).log10()
-}
-
-fn dequant_absvq_all(
-    fmt: MoeMatrixFormat,
-    codes: &[u8],
-    scales: &[u8],
-    rows: usize,
-    dim: usize,
-) -> Vec<f32> {
-    let scales_u16: Vec<u16> = scales
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|&b| u16::from_le_bytes(b))
-        .collect();
-    let ew = crate::dsv41_pack::build_quant_expert_weight(
-        fmt,
-        codes.to_vec(),
-        scales_u16,
-        1,
-        rows,
-        dim,
-        8,
-    );
-    let mut out = vec![0.0f32; rows * dim];
-    for r in 0..rows {
-        crate::dsv41_ldlq::dequant_expert_weight_row(&ew, 0, r, &mut out[r * dim..(r + 1) * dim]);
-    }
-    out
 }
 
 fn make_synth_nvfp4(

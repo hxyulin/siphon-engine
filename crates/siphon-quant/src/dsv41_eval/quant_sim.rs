@@ -8,15 +8,17 @@ use crate::{
         Dsv41LdlqConfig, LayerLdlqFactors, LdlqExpertProj, OutputGainMode,
         encode_expert_weight_hybrid_ldlq,
     },
-    dsv41_ldlq_post::{postprocess_f32_quantized_slab, postprocess_nvfp4_quantized_slab},
-    dsv41_pack::{AutoAbsVqQuantizer, build_quant_expert_weight, expert_weight_format_and_gs},
+    dsv41_ldlq_post::postprocess_f32_quantized_slab,
+    dsv41_pack::{
+        AutoAbsVqQuantizer, T16Codebook, build_quant_expert_weight, expert_weight_format_and_gs,
+    },
+    streaming_io::par_chunks_mut,
 };
 use siphon_runtime::{
     absvq::{MoeMatrixFormat, quantize_mxfp4_slab_to_absvq4d256},
     decoder_engine::transport::f32_to_fp8_e4m3,
     dsv41::{
-        Dsv41Config, Dsv41ScoringFunc,
-        cpu::sigmoid_f32,
+        Dsv41Config,
         weights::{Dsv41ExpertWeight, Dsv41LayerWeights, Dsv41LinearWeight},
     },
     nvfp4_host::{E2M1_LUT, bf16_bits_to_f32, fp8_e4m3_to_f32},
@@ -54,26 +56,6 @@ fn nearest_e2m1_code(v: f32) -> u8 {
 
 pub use siphon_runtime::dsv41::weights::{dequant_linear_to_f32, quantize_linear_to_nvfp4};
 
-fn par_rows_mut<F>(buf: &mut [f32], n_rows: usize, stride: usize, f: F)
-where
-    F: Fn(usize, &mut [f32]) + Sync,
-{
-    if n_rows == 0 || stride == 0 {
-        return;
-    }
-    let n_threads = std::thread::available_parallelism()
-        .map_or(1, std::num::NonZeroUsize::get)
-        .min(n_rows);
-    let chunk_rows = n_rows.div_ceil(n_threads);
-    let f_ref = &f;
-    std::thread::scope(|scope| {
-        for (ti, chunk) in buf.chunks_mut(chunk_rows * stride).enumerate() {
-            let start = ti * chunk_rows;
-            scope.spawn(move || f_ref(start, chunk));
-        }
-    });
-}
-
 /// Simulates exact ModelOpt **NVFP4 (`E2M1` + block-16 `FP8-E4M3` + per-tensor `f32` `gs2`)**
 /// quantization on any [`Dsv41LinearWeight`] (e.g. dense `wq_b`, `wo_a`, `wo_b`, `shared_experts`),
 /// returning the exact dequantized [`Dsv41LinearWeight::Fp32`] with zero extra BF16 rounding.
@@ -96,7 +78,7 @@ pub fn simulate_linear_nvfp4(lin: &Dsv41LinearWeight) -> Dsv41LinearWeight {
     }
     let gs2 = (tensor_amax / (6.0_f32 * 448.0_f32)).max(1e-12_f32);
     let inv_gs2 = 1.0_f32 / gs2;
-    par_rows_mut(&mut vals, out_dim, in_dim, |_, chunk| {
+    par_chunks_mut(&mut vals, out_dim, in_dim, |_, _, chunk| {
         for row in chunk.chunks_exact_mut(in_dim) {
             for blk in row.chunks_mut(16) {
                 let amax = blk.iter().fold(0.0_f32, |m, &v| m.max(v.abs()));
@@ -143,7 +125,7 @@ pub fn simulate_linear_t16k8(lin: &Dsv41LinearWeight) -> Dsv41LinearWeight {
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     let gpu_encoded: Option<(Vec<u8>, Vec<u8>)> = {
         let mut w_rot = vec![0.0_f32; out_dim * padded_in];
-        par_rows_mut(&mut w_rot, out_dim, padded_in, |start, chunk| {
+        par_chunks_mut(&mut w_rot, out_dim, padded_in, |start, _, chunk| {
             for (lr, dst) in chunk.chunks_exact_mut(padded_in).enumerate() {
                 let gr = start + lr;
                 dst[..in_dim].copy_from_slice(&vals[gr * in_dim..(gr + 1) * in_dim]);
@@ -159,7 +141,7 @@ pub fn simulate_linear_t16k8(lin: &Dsv41LinearWeight) -> Dsv41LinearWeight {
 
     let mut out = vec![0.0_f32; out_dim * in_dim];
     if let Some((codes, scales)) = gpu_encoded {
-        par_rows_mut(&mut out, out_dim, in_dim, |start, chunk| {
+        par_chunks_mut(&mut out, out_dim, in_dim, |start, _, chunk| {
             let mut s_f16 = vec![f16::ZERO; n_chunks];
             for (lr, dst) in chunk.chunks_exact_mut(in_dim).enumerate() {
                 let gr = start + lr;
@@ -174,7 +156,7 @@ pub fn simulate_linear_t16k8(lin: &Dsv41LinearWeight) -> Dsv41LinearWeight {
             }
         });
     } else {
-        par_rows_mut(&mut out, out_dim, in_dim, |start, chunk| {
+        par_chunks_mut(&mut out, out_dim, in_dim, |start, _, chunk| {
             let mut padded = vec![0.0_f32; padded_in];
             let mut codes_row = vec![0u8; row_code_bytes];
             let mut scales_row = vec![f16::ZERO; n_chunks];
@@ -310,10 +292,6 @@ pub(super) struct EncodedAbsVqSlab {
 /// bytes using Hybrid Hessian LDLQ when `ldlq_ctx` is `Some` or `auto_quant` (GPU on
 /// Linux/Windows, CPU fallback otherwise) when `ldlq_ctx` is `None`, compacting to
 /// `active_experts` when strictly fewer than `n_experts`.
-#[expect(
-    clippy::too_many_lines,
-    reason = "handles Hybrid LDLQ dispatch, NVFP4/BF16 source conversion, active-expert compaction, and optional scale refit / output-gain correction"
-)]
 pub(super) fn encode_expert_slab_absvq_on_the_fly(
     w: &Dsv41ExpertWeight,
     target_fmt: MoeMatrixFormat,
@@ -323,14 +301,11 @@ pub(super) fn encode_expert_slab_absvq_on_the_fly(
     ldlq_ctx: Option<(LdlqExpertProj, &LayerLdlqFactors)>,
     ldlq_cfg: &Dsv41LdlqConfig,
 ) -> Result<EncodedAbsVqSlab> {
-    let n_experts = w.num_experts();
-    let out_dim = w.out_dim();
-    let in_dim = w.in_dim();
+    let (n_experts, out_dim, in_dim) = (w.num_experts(), w.out_dim(), w.in_dim());
     ensure!(
         in_dim.is_multiple_of(256),
         "in_dim ({in_dim}) must be a multiple of 256 for {target_fmt:?}"
     );
-
     let active_list: Option<Vec<usize>> = active_experts.and_then(|mask| {
         let list: Vec<usize> = mask
             .iter()
@@ -340,91 +315,47 @@ pub(super) fn encode_expert_slab_absvq_on_the_fly(
         (list.len() < n_experts).then_some(list)
     });
 
-    if let Some((proj, layer_factors)) = ldlq_ctx {
-        let (codes, mut scales) = if let Dsv41ExpertWeight::Nvfp4 {
-            weight,
-            weight_scale,
-            weight_scale_2,
-            ..
-        } = w
-        {
-            let want_refit = ldlq_cfg.joint_scale_refit
-                && matches!(proj, LdlqExpertProj::W1 | LdlqExpertProj::W3);
-            let gpu_gain = if want_refit {
-                OutputGainMode::Off
-            } else {
-                ldlq_cfg.output_gain
-            };
-            let (c, mut s, gain_applied_on_gpu) = auto_quant
-                .quantize_nvfp4_slab_hybrid_ldlq_with_gain(
-                    target_fmt,
-                    proj,
-                    weight,
-                    weight_scale,
-                    weight_scale_2,
-                    n_experts,
-                    out_dim,
-                    in_dim,
-                    group_shift,
-                    layer_factors,
-                    active_list.as_deref(),
-                    gpu_gain,
-                )?;
-            if want_refit || (ldlq_cfg.output_gain != OutputGainMode::Off && !gain_applied_on_gpu) {
-                postprocess_nvfp4_quantized_slab(
-                    target_fmt,
-                    weight,
-                    weight_scale,
-                    weight_scale_2,
-                    n_experts,
-                    out_dim,
-                    in_dim,
-                    group_shift,
-                    &c,
-                    &mut s,
-                    active_list.as_deref(),
-                    Some((proj, layer_factors)),
-                    ldlq_cfg,
-                )?;
-            }
-            (c, s)
-        } else {
-            let (c, mut s) = encode_expert_weight_hybrid_ldlq(
-                w,
-                proj,
-                target_fmt,
-                group_shift,
-                layer_factors,
-                active_list.as_deref(),
-            )?;
-            if ldlq_cfg.joint_scale_refit || ldlq_cfg.output_gain != OutputGainMode::Off {
-                let ce = active_list.as_ref().map_or(n_experts, Vec::len);
-                let mut f32_rows = vec![0.0_f32; ce * out_dim * in_dim];
-                for comp_e in 0..ce {
-                    let src_e = active_list.as_ref().map_or(comp_e, |al| al[comp_e]);
-                    for r in 0..out_dim {
-                        let dst = &mut f32_rows
-                            [(comp_e * out_dim + r) * in_dim..(comp_e * out_dim + r + 1) * in_dim];
-                        dequant_expert_row_to_f32(w, src_e, r, dst);
-                    }
+    // Non-NVFP4 + LDLQ path streams rows directly without an NVFP4 round-trip.
+    if let Some((proj, layer_factors)) = ldlq_ctx
+        && !matches!(w, Dsv41ExpertWeight::Nvfp4 { .. })
+    {
+        let (codes, mut scales) = encode_expert_weight_hybrid_ldlq(
+            w,
+            proj,
+            target_fmt,
+            group_shift,
+            layer_factors,
+            active_list.as_deref(),
+        )?;
+        if ldlq_cfg.joint_scale_refit || ldlq_cfg.output_gain != OutputGainMode::Off {
+            let ce = active_list.as_ref().map_or(n_experts, Vec::len);
+            let mut f32_rows = vec![0.0_f32; ce * out_dim * in_dim];
+            for comp_e in 0..ce {
+                let src_e = active_list.as_ref().map_or(comp_e, |al| al[comp_e]);
+                for r in 0..out_dim {
+                    dequant_expert_row_to_f32(
+                        w,
+                        src_e,
+                        r,
+                        &mut f32_rows
+                            [(comp_e * out_dim + r) * in_dim..(comp_e * out_dim + r + 1) * in_dim],
+                    );
                 }
-                postprocess_f32_quantized_slab(
-                    target_fmt,
-                    &f32_rows,
-                    ce,
-                    out_dim,
-                    in_dim,
-                    group_shift,
-                    &c,
-                    &mut s,
-                    active_list.as_deref(),
-                    Some((proj, layer_factors)),
-                    ldlq_cfg,
-                )?;
             }
-            (c, s)
-        };
-        let _ = &mut scales;
+            postprocess_f32_quantized_slab(
+                target_fmt,
+                &f32_rows,
+                ce,
+                out_dim,
+                in_dim,
+                group_shift,
+                &codes,
+                &mut scales,
+                active_list.as_deref(),
+                Some((proj, layer_factors)),
+                ldlq_cfg,
+            )?;
+        }
         return Ok(EncodedAbsVqSlab {
             codes,
             scales,
@@ -432,7 +363,7 @@ pub(super) fn encode_expert_slab_absvq_on_the_fly(
         });
     }
 
-    // Convert source slab to NVFP4 view (zero-copy when already NVFP4!).
+    // NVFP4 (zero-copy) or converted-to-NVFP4 path shares the unified `AutoAbsVqQuantizer` driver.
     let owned_nvfp4;
     let (nv_q, nv_s, nv_g2): (&[u8], &[u8], &[f32]) = if let Dsv41ExpertWeight::Nvfp4 {
         weight,
@@ -441,81 +372,28 @@ pub(super) fn encode_expert_slab_absvq_on_the_fly(
         ..
     } = w
     {
-        (
-            weight.as_slice(),
-            weight_scale.as_slice(),
-            weight_scale_2.as_slice(),
-        )
+        (weight, weight_scale, weight_scale_2)
     } else {
         owned_nvfp4 = expert_weight_to_nvfp4_owned(w);
         (&owned_nvfp4.0, &owned_nvfp4.1, &owned_nvfp4.2)
     };
-
-    let (encoded_codes, mut encoded_scales, gain_applied_on_gpu) =
-        if let Some(ref active) = active_list {
-            let ce = active.len();
-            if ce == 0 {
-                (Vec::new(), Vec::new(), true)
-            } else {
-                let q_exp = out_dim * (in_dim / 2);
-                let s_exp = out_dim * (in_dim / 16);
-                let mut sub_q = vec![0u8; ce * q_exp];
-                let mut sub_s = vec![0u8; ce * s_exp];
-                let mut sub_g2 = vec![1.0_f32; ce];
-                for (i, &e) in active.iter().enumerate() {
-                    sub_q[i * q_exp..(i + 1) * q_exp]
-                        .copy_from_slice(&nv_q[e * q_exp..(e + 1) * q_exp]);
-                    sub_s[i * s_exp..(i + 1) * s_exp]
-                        .copy_from_slice(&nv_s[e * s_exp..(e + 1) * s_exp]);
-                    sub_g2[i] = nv_g2[e];
-                }
-                auto_quant.quantize_nvfp4_slab_with_gain(
-                    target_fmt,
-                    &sub_q,
-                    &sub_s,
-                    &sub_g2,
-                    ce,
-                    out_dim,
-                    in_dim,
-                    group_shift,
-                    ldlq_cfg.output_gain,
-                )?
-            }
-        } else {
-            auto_quant.quantize_nvfp4_slab_with_gain(
-                target_fmt,
-                nv_q,
-                nv_s,
-                nv_g2,
-                n_experts,
-                out_dim,
-                in_dim,
-                group_shift,
-                ldlq_cfg.output_gain,
-            )?
-        };
-
-    if ldlq_cfg.output_gain != OutputGainMode::Off && !gain_applied_on_gpu {
-        postprocess_nvfp4_quantized_slab(
-            target_fmt,
-            nv_q,
-            nv_s,
-            nv_g2,
-            n_experts,
-            out_dim,
-            in_dim,
-            group_shift,
-            &encoded_codes,
-            &mut encoded_scales,
-            active_list.as_deref(),
-            None,
-            ldlq_cfg,
-        )?;
-    }
-
+    let (codes, scales) = auto_quant.quantize_nvfp4_slab_complete(
+        target_fmt,
+        nv_q,
+        nv_s,
+        nv_g2,
+        n_experts,
+        out_dim,
+        in_dim,
+        group_shift,
+        active_list.as_deref(),
+        ldlq_ctx,
+        ldlq_cfg,
+        T16Codebook::BatesS10,
+    )?;
     Ok(EncodedAbsVqSlab {
-        codes: encoded_codes,
-        scales: encoded_scales,
+        codes,
+        scales,
         active_list,
     })
 }
@@ -695,36 +573,7 @@ pub(super) fn detect_active_experts(
         for s in &mut scores {
             *s *= inv_t;
         }
-        match cfg.scoring_func {
-            Dsv41ScoringFunc::SqrtSoftplus => {
-                for s in &mut scores {
-                    let sp = if *s > 20.0 {
-                        *s
-                    } else if *s < -20.0 {
-                        s.exp()
-                    } else {
-                        s.exp().ln_1p()
-                    };
-                    *s = sp.sqrt();
-                }
-            }
-            Dsv41ScoringFunc::Sigmoid => {
-                for s in &mut scores {
-                    *s = sigmoid_f32(*s);
-                }
-            }
-            Dsv41ScoringFunc::Softmax => {
-                let max_s = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                let mut sum = 0.0_f32;
-                for s in &mut scores {
-                    *s = (*s - max_s).exp();
-                    sum += *s;
-                }
-                for s in &mut scores {
-                    *s /= sum;
-                }
-            }
-        }
+        super::apply_router_scoring(&mut scores, cfg.scoring_func);
         let mut sel: Vec<(usize, f32)> = scores
             .iter()
             .zip(&lw.ffn.gate_bias)
