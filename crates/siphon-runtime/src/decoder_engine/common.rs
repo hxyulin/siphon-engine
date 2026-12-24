@@ -587,6 +587,8 @@ pub(super) struct DecoderDimSummary {
     pub max_dsa_idx_heads: usize,
     pub max_dsa_idx_dim: usize,
     pub max_dsa_topk: usize,
+    pub has_mla_indexer: bool,
+    pub min_mla_idx_kpool: usize,
     pub max_mla_q_lora: usize,
     pub max_mla_latent: usize,
     pub max_mla_q_abs: usize,
@@ -667,6 +669,8 @@ impl DecoderDimSummary {
             max_dsa_idx_heads: 0,
             max_dsa_idx_dim: 0,
             max_dsa_topk: 0,
+            has_mla_indexer: false,
+            min_mla_idx_kpool: 0,
             max_mla_q_lora: 0,
             max_mla_latent: 0,
             max_mla_q_abs: 0,
@@ -737,6 +741,12 @@ impl DecoderDimSummary {
                     s.max_mla_latent = s.max_mla_latent.max(latent_dim);
                     s.max_mla_q_abs = s.max_mla_q_abs.max(n_q * latent_dim);
                     if let Some(ix) = indexer {
+                        s.has_mla_indexer = true;
+                        s.min_mla_idx_kpool = if s.min_mla_idx_kpool == 0 {
+                            ix.kpool.max(1)
+                        } else {
+                            s.min_mla_idx_kpool.min(ix.kpool.max(1))
+                        };
                         s.max_dsa_idx_heads = s.max_dsa_idx_heads.max(ix.n_heads);
                         s.max_dsa_idx_dim = s.max_dsa_idx_dim.max(ix.head_dim);
                         s.max_dsa_topk = s.max_dsa_topk.max(ix.topk);
@@ -1079,6 +1089,8 @@ pub(super) struct DecoderScratchSizes {
     pub dsa_idx_q_norm_bytes: usize,
     pub dsa_idx_q_bytes: usize,
     pub dsa_idx_kw_bytes: usize,
+    pub dsa_idx_q_f32_bytes: usize,
+    pub dsa_idx_weights_f32_bytes: usize,
     pub dsa_topk_bytes: usize,
     pub logits_bf16_bytes: usize,
     pub logits_f32_bytes: usize,
@@ -1161,6 +1173,16 @@ impl DecoderScratchSizes {
                 .max(min_buf_bytes),
             dsa_idx_kw_bytes: (max_chunk * (dims.max_dsa_idx_dim + dims.max_dsa_idx_heads) * 2)
                 .max(min_buf_bytes),
+            dsa_idx_q_f32_bytes: if dims.has_mla_indexer {
+                (max_chunk * dims.max_dsa_idx_heads * dims.max_dsa_idx_dim * 4).max(min_buf_bytes)
+            } else {
+                min_buf_bytes
+            },
+            dsa_idx_weights_f32_bytes: if dims.has_mla_indexer {
+                (max_chunk * dims.max_dsa_idx_heads * 4).max(min_buf_bytes)
+            } else {
+                min_buf_bytes
+            },
             dsa_topk_bytes: (max_chunk * dims.max_dsa_topk * 4).max(min_buf_bytes),
             logits_bf16_bytes: if has_lm_head && need_bf16_logits {
                 logit_rows * spec.vocab * 2

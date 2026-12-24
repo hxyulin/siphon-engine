@@ -88,6 +88,10 @@ pub struct CudaDriver {
     mg_cfg: Option<MuseGlimmerConfig>,
     kernels: GenericCudaKernels,
     ml5: Option<Mistral5CudaOps>,
+    dosa: Option<(
+        crate::dosa_indexer::cuda::CudaDosaIndexerKernels,
+        crate::dosa_indexer::cuda::CudaDosaScratch,
+    )>,
     act_q_u8: CudaSlice<u8>,
     act_q_sc: CudaSlice<u8>,
     act_q_outer: CudaSlice<f32>,
@@ -1125,6 +1129,58 @@ impl DeviceDriver for CudaDriver {
             clamp_scale,
         )
     }
+
+    fn supports_dosa_compressed_f32(&self) -> bool {
+        true
+    }
+
+    fn dosa_compressed_indexer_f32(
+        &mut self,
+        q_f32: BufSlice<'_, Self::Buf>,
+        k_grp_f32: BufSlice<'_, Self::Buf>,
+        w_f32: BufSlice<'_, Self::Buf>,
+        out_group_ids: BufSlice<'_, Self::Buf>,
+        seq_len: usize,
+        n_heads: usize,
+        head_dim: usize,
+        n_groups: usize,
+        start_pos: usize,
+        kpool: usize,
+        prior_group_budget: usize,
+        weights_scale: f32,
+        cfg: &crate::dosa_indexer::DosaIndexerConfig,
+    ) -> Result<()> {
+        let q_ptr = self.ptr_of(q_f32);
+        let k_ptr = self.ptr_of(k_grp_f32);
+        let w_ptr = self.ptr_of(w_f32);
+        let out_ptr = self.ptr_of(out_group_ids);
+        if self.dosa.is_none() {
+            let kernels = crate::dosa_indexer::cuda::CudaDosaIndexerKernels::compile_and_load(
+                self.gpu.context(),
+                self.gpu.arch_caps(),
+            )?;
+            let scratch = crate::dosa_indexer::cuda::CudaDosaScratch::empty(self.gpu.stream())?;
+            self.dosa = Some((kernels, scratch));
+        }
+        let (kernels, scratch) = self.dosa.as_mut().expect("dosa initialized");
+        kernels.launch_compressed_f32(
+            self.gpu.stream(),
+            scratch,
+            q_ptr,
+            k_ptr,
+            w_ptr,
+            out_ptr,
+            seq_len,
+            n_heads,
+            head_dim,
+            n_groups,
+            start_pos,
+            kpool,
+            prior_group_budget,
+            weights_scale,
+            cfg,
+        )
+    }
 }
 
 // ============================================================================
@@ -1523,6 +1579,7 @@ impl CudaDecoderBackend {
             mg_cfg,
             kernels,
             ml5,
+            dosa: None,
             act_q_u8,
             act_q_sc,
             act_q_outer,

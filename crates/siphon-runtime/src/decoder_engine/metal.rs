@@ -226,6 +226,9 @@ struct GenericMetalPipelines {
     mla_swa_topk_i32: Option<MetalPipeline>,
     indexer_tok_k_append_f32: Option<MetalPipeline>,
     compressed_indexer_key_pool_rope_f32: Option<MetalPipeline>,
+    compressed_indexer_q_rope_f32: Option<MetalPipeline>,
+    compressed_indexer_select_topk_i32: Option<MetalPipeline>,
+    compressed_indexer_expand_groups_i32: Option<MetalPipeline>,
     engram_gated_residual_bf16: Option<MetalPipeline>,
     ihc_post_inject_pre_mix_bf16: Option<MetalPipeline>,
     moe_csr_group_u32: Option<MetalPipeline>,
@@ -253,7 +256,7 @@ impl GenericMetalPipelines {
             .weight_precisions
             .contains(&CanonicalWeightPrecision::Nvfp4W4A16);
 
-        let all_specs: [(&str, u32, u32, bool); 53] = [
+        let all_specs: [(&str, u32, u32, bool); 56] = [
             (
                 "laminar_rmsnorm_bf16",
                 0,
@@ -396,6 +399,9 @@ impl GenericMetalPipelines {
             ("laminar_mla_swa_topk_i32", 0, 0, false),
             ("laminar_indexer_tok_k_append_f32", 0, 0, false),
             ("laminar_compressed_indexer_key_pool_rope_f32", 0, 0, false),
+            ("laminar_compressed_indexer_q_rope_f32", 0, 0, false),
+            ("laminar_compressed_indexer_select_topk_i32", 0, 0, false),
+            ("laminar_compressed_indexer_expand_groups_i32", 0, 0, false),
             ("laminar_engram_gated_residual_bf16", 0, 0, false),
             ("laminar_ihc_post_inject_pre_mix_bf16", 0, 0, false),
             ("laminar_moe_csr_group_u32", 0, 0, false),
@@ -501,6 +507,9 @@ impl GenericMetalPipelines {
             mla_swa_topk_i32: next(),
             indexer_tok_k_append_f32: next(),
             compressed_indexer_key_pool_rope_f32: next(),
+            compressed_indexer_q_rope_f32: next(),
+            compressed_indexer_select_topk_i32: next(),
+            compressed_indexer_expand_groups_i32: next(),
             engram_gated_residual_bf16: next(),
             ihc_post_inject_pre_mix_bf16: next(),
             moe_csr_group_u32: next(),
@@ -579,6 +588,13 @@ impl GenericMetalPipelines {
             KernelId::IndexerTokKAppendF32 => self.indexer_tok_k_append_f32.as_ref(),
             KernelId::CompressedIndexerKeyPoolRopeF32 => {
                 self.compressed_indexer_key_pool_rope_f32.as_ref()
+            }
+            KernelId::CompressedIndexerQRopeF32 => self.compressed_indexer_q_rope_f32.as_ref(),
+            KernelId::CompressedIndexerSelectTopkI32 => {
+                self.compressed_indexer_select_topk_i32.as_ref()
+            }
+            KernelId::CompressedIndexerExpandGroupsI32 => {
+                self.compressed_indexer_expand_groups_i32.as_ref()
             }
             KernelId::EngramGatedResidualBf16 => self.engram_gated_residual_bf16.as_ref(),
             KernelId::IhcPostInjectPreMixBf16 => self.ihc_post_inject_pre_mix_bf16.as_ref(),
@@ -721,6 +737,10 @@ pub struct MetalDriver {
     dev: MetalDevice,
     pipes: GenericMetalPipelines,
     ml5: Option<Mistral5MetalOps>,
+    dosa: Option<(
+        crate::dosa_indexer::metal::MetalDosaIndexerKernels,
+        crate::dosa_indexer::metal::MetalDosaScratch,
+    )>,
     active_cmd: Option<MetalCmdEncoder>,
     use_concurrent: bool,
     dirty_reads: Vec<MetalBufRange>,
@@ -1768,6 +1788,66 @@ impl DeviceDriver for MetalDriver {
         );
         Ok(())
     }
+
+    fn supports_dosa_compressed_f32(&self) -> bool {
+        true
+    }
+
+    fn dosa_compressed_indexer_f32(
+        &mut self,
+        q_f32: BufSlice<'_, Self::Buf>,
+        k_grp_f32: BufSlice<'_, Self::Buf>,
+        w_f32: BufSlice<'_, Self::Buf>,
+        out_group_ids: BufSlice<'_, Self::Buf>,
+        seq_len: usize,
+        n_heads: usize,
+        head_dim: usize,
+        n_groups: usize,
+        start_pos: usize,
+        kpool: usize,
+        prior_group_budget: usize,
+        weights_scale: f32,
+        cfg: &crate::dosa_indexer::DosaIndexerConfig,
+    ) -> Result<()> {
+        if self.dosa.is_none() {
+            let kernels = crate::dosa_indexer::metal::MetalDosaIndexerKernels::compile(&self.dev)?;
+            let scratch = crate::dosa_indexer::metal::MetalDosaScratch::empty(&self.dev)?;
+            self.dosa = Some((kernels, scratch));
+        }
+        let (kernels, scratch) = self.dosa.as_mut().expect("dosa initialized");
+        scratch.ensure(
+            &self.dev,
+            seq_len,
+            head_dim,
+            n_groups,
+            prior_group_budget,
+            cfg,
+        )?;
+        if self.active_cmd.is_none() {
+            self.active_cmd = Some(self.dev.begin_cmd()?);
+        }
+        let cmd = self.active_cmd.as_mut().expect("active_cmd present");
+        cmd.memory_barrier();
+        kernels.dispatch_compressed_f32(
+            cmd,
+            scratch,
+            (q_f32.buf, q_f32.offset as u64),
+            (k_grp_f32.buf, k_grp_f32.offset as u64),
+            (w_f32.buf, w_f32.offset as u64),
+            (out_group_ids.buf, out_group_ids.offset as u64),
+            seq_len,
+            n_heads,
+            head_dim,
+            n_groups,
+            start_pos,
+            kpool,
+            prior_group_budget,
+            weights_scale,
+            cfg,
+        );
+        cmd.memory_barrier();
+        Ok(())
+    }
 }
 
 /// Live Apple Silicon Metal backend for [`GenericDecoderEngine`].
@@ -1878,6 +1958,7 @@ impl MetalDecoderBackend {
             dev,
             pipes,
             ml5,
+            dosa: None,
             active_cmd: None,
             use_concurrent,
             dirty_reads: Vec::with_capacity(64),

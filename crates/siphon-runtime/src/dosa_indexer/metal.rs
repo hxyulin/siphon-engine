@@ -41,6 +41,19 @@ struct DosaScreenParams {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+struct DosaScreenF32Params {
+    n_tokens: u32,
+    head_dim: u32,
+    kv_len: u32,
+    start_pos: u32,
+    ratio: u32,
+    tile_g: u32,
+    local_window: u32,
+    strict_prior: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 struct DosaSelectCandParams {
     n_tiles: u32,
     n_tokens: u32,
@@ -62,6 +75,21 @@ struct DosaRerankF32WParams {
     ratio: u32,
     tile_g: u32,
     m_cand: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DosaRerankF32Params {
+    n_tokens: u32,
+    n_heads: u32,
+    head_dim: u32,
+    kv_len: u32,
+    start_pos: u32,
+    ratio: u32,
+    tile_g: u32,
+    m_cand: u32,
+    strict_prior: u32,
+    weights_scale: f32,
 }
 
 #[repr(C)]
@@ -94,10 +122,13 @@ pub struct MetalDosaIndexerKernels {
     _library: MetalLibrary,
     fold_q_f32w: MetalPipeline,
     fold_q_bf16w: MetalPipeline,
+    fold_q_f32: MetalPipeline,
     screen_keys_bf16: MetalPipeline,
+    screen_keys_f32: MetalPipeline,
     screen_keys_i8: MetalPipeline,
     select_candidates_i32: MetalPipeline,
     rerank_bf16: MetalPipeline,
+    rerank_f32: MetalPipeline,
     rerank_i8: MetalPipeline,
     rerank_bf16w_bf16: MetalPipeline,
     topk_remap_i32: MetalPipeline,
@@ -119,10 +150,13 @@ impl MetalDosaIndexerKernels {
         Ok(Self {
             fold_q_f32w: req("laminar_dosa_fold_q_f32w")?,
             fold_q_bf16w: req("laminar_dosa_fold_q_bf16w")?,
+            fold_q_f32: req("laminar_dosa_fold_q_f32")?,
             screen_keys_bf16: req("laminar_dosa_screen_keys_bf16")?,
+            screen_keys_f32: req("laminar_dosa_screen_keys_f32")?,
             screen_keys_i8: req("laminar_dosa_screen_keys_i8")?,
             select_candidates_i32: req("laminar_dosa_select_candidates_i32")?,
             rerank_bf16: req("laminar_dosa_rerank_bf16")?,
+            rerank_f32: req("laminar_dosa_rerank_f32")?,
             rerank_i8: req("laminar_dosa_rerank_i8")?,
             rerank_bf16w_bf16: req("laminar_dosa_rerank_bf16w_bf16")?,
             topk_remap_i32: req("laminar_dosa_topk_remap_i32")?,
@@ -505,6 +539,136 @@ impl MetalDosaIndexerKernels {
                 (&scratch.rerank_scores, 0),
                 (&scratch.cand_ids, 0),
                 out_topk_u32,
+            ],
+            Some(&tk_p),
+        );
+    }
+
+    /// Runs the 5-stage DoSA++ sparse indexer for **Hy4.1** compressed FP32 group keys (`f32`
+    /// roped queries, `f32` compressed group keys `idx_grp_k`, `f32` head weights), selecting up
+    /// to `prior_group_budget` strict prior groups (`g < pos / kpool`) per query into
+    /// `out_group_ids [seq_len, prior_group_budget]` padded with `-1`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit Metal buffer bindings & geometry for Hy4.1 compressed DoSA++"
+    )]
+    pub fn dispatch_compressed_f32(
+        &self,
+        cmd: &mut MetalCmdEncoder,
+        scratch: &MetalDosaScratch,
+        q_f32: (&MetalBuffer, u64),
+        k_grp_f32: (&MetalBuffer, u64),
+        weights_f32: (&MetalBuffer, u64),
+        out_group_ids: (&MetalBuffer, u64),
+        seq_len: usize,
+        n_heads: usize,
+        head_dim: usize,
+        n_groups: usize,
+        start_pos: usize,
+        kpool: usize,
+        prior_group_budget: usize,
+        weights_scale: f32,
+        cfg: &DosaIndexerConfig,
+    ) {
+        let ratio = kpool.max(1);
+        let tile_g = cfg.tile_g.clamp(1, super::MAX_DOSA_TILE_G);
+        let n_tiles = seq_len.div_ceil(tile_g);
+        let m_cand = cfg.m_cand(n_groups, prior_group_budget);
+        let local_window = cfg.local_window(prior_group_budget, m_cand);
+
+        let fold_p = DosaFoldF32WParams {
+            n_tokens: seq_len as u32,
+            n_heads: n_heads as u32,
+            head_dim: head_dim as u32,
+        };
+        cmd.dispatch(
+            &self.fold_q_f32,
+            (seq_len as u32, 1, 1),
+            (128, 1, 1),
+            &[q_f32, weights_f32, (&scratch.q_fold, 0)],
+            Some(&fold_p),
+        );
+        cmd.memory_barrier();
+
+        let screen_p = DosaScreenF32Params {
+            n_tokens: seq_len as u32,
+            head_dim: head_dim as u32,
+            kv_len: n_groups as u32,
+            start_pos: start_pos as u32,
+            ratio: ratio as u32,
+            tile_g: tile_g as u32,
+            local_window: local_window as u32,
+            strict_prior: 1,
+        };
+        cmd.dispatch(
+            &self.screen_keys_f32,
+            ((n_groups as u32).div_ceil(64), n_tiles as u32, 1),
+            (128, 1, 1),
+            &[(&scratch.q_fold, 0), k_grp_f32, (&scratch.screen_scores, 0)],
+            Some(&screen_p),
+        );
+        cmd.memory_barrier();
+
+        let sel_p = DosaSelectCandParams {
+            n_tiles: n_tiles as u32,
+            n_tokens: seq_len as u32,
+            kv_len: n_groups as u32,
+            start_pos: start_pos as u32,
+            ratio: ratio as u32,
+            tile_g: tile_g as u32,
+            m_cand: m_cand as u32,
+        };
+        cmd.dispatch(
+            &self.select_candidates_i32,
+            (n_tiles as u32, 1, 1),
+            (256, 1, 1),
+            &[(&scratch.screen_scores, 0), (&scratch.cand_ids, 0)],
+            Some(&sel_p),
+        );
+        cmd.memory_barrier();
+
+        let rr_p = DosaRerankF32Params {
+            n_tokens: seq_len as u32,
+            n_heads: n_heads as u32,
+            head_dim: head_dim as u32,
+            kv_len: n_groups as u32,
+            start_pos: start_pos as u32,
+            ratio: ratio as u32,
+            tile_g: tile_g as u32,
+            m_cand: m_cand as u32,
+            strict_prior: 1,
+            weights_scale,
+        };
+        cmd.dispatch(
+            &self.rerank_f32,
+            ((m_cand as u32).div_ceil(4), seq_len as u32, 1),
+            (128, 1, 1),
+            &[
+                q_f32,
+                k_grp_f32,
+                weights_f32,
+                (&scratch.cand_ids, 0),
+                (&scratch.rerank_scores, 0),
+            ],
+            Some(&rr_p),
+        );
+        cmd.memory_barrier();
+
+        let tk_p = DosaTopkRemapParams {
+            n_tokens: seq_len as u32,
+            m_cand: m_cand as u32,
+            topk: prior_group_budget as u32,
+            tile_g: tile_g as u32,
+            start_pos: start_pos as u32,
+        };
+        cmd.dispatch(
+            &self.topk_remap_i32,
+            (seq_len as u32, 1, 1),
+            (256, 1, 1),
+            &[
+                (&scratch.rerank_scores, 0),
+                (&scratch.cand_ids, 0),
+                out_group_ids,
             ],
             Some(&tk_p),
         );

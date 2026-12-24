@@ -153,6 +153,9 @@ struct GenericVulkanPipelines {
     mla_swa_topk_i32: Option<VulkanPipeline>,
     indexer_tok_k_append_f32: Option<VulkanPipeline>,
     compressed_indexer_key_pool_rope_f32: Option<VulkanPipeline>,
+    compressed_indexer_q_rope_f32: Option<VulkanPipeline>,
+    compressed_indexer_select_topk_i32: Option<VulkanPipeline>,
+    compressed_indexer_expand_groups_i32: Option<VulkanPipeline>,
     engram_gated_residual_bf16: Option<VulkanPipeline>,
     ihc_post_inject_pre_mix_bf16: Option<VulkanPipeline>,
     moe_csr_group_u32: Option<VulkanPipeline>,
@@ -369,6 +372,27 @@ impl GenericVulkanPipelines {
                 6,
                 40,
             )?,
+            compressed_indexer_q_rope_f32: compile_opt(
+                rt,
+                &shaders,
+                "laminar_compressed_indexer_q_rope_f32",
+                4,
+                28,
+            )?,
+            compressed_indexer_select_topk_i32: compile_opt(
+                rt,
+                &shaders,
+                "laminar_compressed_indexer_select_topk_i32",
+                2,
+                20,
+            )?,
+            compressed_indexer_expand_groups_i32: compile_opt(
+                rt,
+                &shaders,
+                "laminar_compressed_indexer_expand_groups_i32",
+                2,
+                20,
+            )?,
             engram_gated_residual_bf16: compile_opt(
                 rt,
                 &shaders,
@@ -452,6 +476,13 @@ impl GenericVulkanPipelines {
             KernelId::IndexerTokKAppendF32 => self.indexer_tok_k_append_f32.as_ref(),
             KernelId::CompressedIndexerKeyPoolRopeF32 => {
                 self.compressed_indexer_key_pool_rope_f32.as_ref()
+            }
+            KernelId::CompressedIndexerQRopeF32 => self.compressed_indexer_q_rope_f32.as_ref(),
+            KernelId::CompressedIndexerSelectTopkI32 => {
+                self.compressed_indexer_select_topk_i32.as_ref()
+            }
+            KernelId::CompressedIndexerExpandGroupsI32 => {
+                self.compressed_indexer_expand_groups_i32.as_ref()
             }
             KernelId::EngramGatedResidualBf16 => self.engram_gated_residual_bf16.as_ref(),
             KernelId::IhcPostInjectPreMixBf16 => self.ihc_post_inject_pre_mix_bf16.as_ref(),

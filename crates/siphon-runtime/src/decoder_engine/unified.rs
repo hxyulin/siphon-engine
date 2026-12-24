@@ -267,8 +267,11 @@ pub(super) struct DecoderState<B> {
     pub(super) dsa_idx_q_norm: B,
     pub(super) dsa_idx_q: B,
     pub(super) dsa_idx_kw: B,
+    pub(super) dsa_idx_q_f32: B,
+    pub(super) dsa_idx_weights_f32: B,
     pub(super) dsa_idx_scores: B,
     pub(super) dsa_topk: B,
+    pub(super) dosa_cfg: crate::dosa_indexer::DosaIndexerConfig,
     pub(super) part_o: B,
     pub(super) part_ml: B,
     pub(super) logits_bf16: B,
@@ -388,6 +391,10 @@ impl<D: DeviceDriver> LaminarDecoderBackend<D> {
         };
         let dsa_scores_bytes = if dims.has_dsa {
             (max_chunk * sizing.capacity * 4).max(min_b)
+        } else if dims.has_mla_indexer {
+            let kpool = dims.min_mla_idx_kpool.max(1);
+            let init_groups = (sizing.capacity / kpool).min(8192).max(dims.max_dsa_topk);
+            (max_chunk * init_groups * 4).max(min_b)
         } else {
             min_b
         };
@@ -474,8 +481,11 @@ impl<D: DeviceDriver> LaminarDecoderBackend<D> {
         let dsa_idx_q_norm = driver.alloc_zeros(scratch.dsa_idx_q_norm_bytes)?;
         let dsa_idx_q = driver.alloc_zeros(scratch.dsa_idx_q_bytes)?;
         let dsa_idx_kw = driver.alloc_zeros(scratch.dsa_idx_kw_bytes)?;
+        let dsa_idx_q_f32 = driver.alloc_zeros(scratch.dsa_idx_q_f32_bytes)?;
+        let dsa_idx_weights_f32 = driver.alloc_zeros(scratch.dsa_idx_weights_f32_bytes)?;
         let dsa_idx_scores = driver.alloc_zeros(dsa_scores_bytes)?;
         let dsa_topk = driver.alloc_zeros(scratch.dsa_topk_bytes)?;
+        let dosa_cfg = crate::dosa_indexer::DosaIndexerConfig::from_env();
         let part_o = driver.alloc_zeros(part_o_bytes)?;
         let part_ml = driver.alloc_zeros(part_ml_bytes)?;
         let logits_bf16 = driver.alloc_zeros(scratch.logits_bf16_bytes)?;
@@ -665,8 +675,11 @@ impl<D: DeviceDriver> LaminarDecoderBackend<D> {
             dsa_idx_q_norm,
             dsa_idx_q,
             dsa_idx_kw,
+            dsa_idx_q_f32,
+            dsa_idx_weights_f32,
             dsa_idx_scores,
             dsa_topk,
+            dosa_cfg,
             part_o,
             part_ml,
             logits_bf16,

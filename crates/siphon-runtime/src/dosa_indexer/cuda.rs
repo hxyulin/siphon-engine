@@ -26,11 +26,14 @@ pub struct CudaDosaIndexerKernels {
     _module: Arc<CudaModule>,
     fold_q_f32w: CudaFunction,
     fold_q_bf16w: CudaFunction,
+    fold_q_f32: CudaFunction,
     screen_keys_bf16: CudaFunction,
+    screen_keys_f32: CudaFunction,
     screen_keys_fp8: CudaFunction,
     screen_keys_int4: CudaFunction,
     select_candidates_i32: CudaFunction,
     rerank_bf16: CudaFunction,
+    rerank_f32: CudaFunction,
     rerank_bf16w_bf16: CudaFunction,
     rerank_bf16w_fp8: CudaFunction,
     rerank_bf16w_int4: CudaFunction,
@@ -61,11 +64,14 @@ impl CudaDosaIndexerKernels {
         Ok(Self {
             fold_q_f32w: req("laminar_dosa_fold_q_f32w")?,
             fold_q_bf16w: req("laminar_dosa_fold_q_bf16w")?,
+            fold_q_f32: req("laminar_dosa_fold_q_f32")?,
             screen_keys_bf16: req("laminar_dosa_screen_keys_bf16")?,
+            screen_keys_f32: req("laminar_dosa_screen_keys_f32")?,
             screen_keys_fp8: req("laminar_dosa_screen_keys_fp8")?,
             screen_keys_int4: req("laminar_dosa_screen_keys_int4")?,
             select_candidates_i32: req("laminar_dosa_select_candidates_i32")?,
             rerank_bf16: req("laminar_dosa_rerank_bf16")?,
+            rerank_f32: req("laminar_dosa_rerank_f32")?,
             rerank_bf16w_bf16: req("laminar_dosa_rerank_bf16w_bf16")?,
             rerank_bf16w_fp8: req("laminar_dosa_rerank_bf16w_fp8")?,
             rerank_bf16w_int4: req("laminar_dosa_rerank_bf16w_int4")?,
@@ -436,6 +442,158 @@ impl CudaDosaIndexerKernels {
                 a.launch(
                     stream,
                     &self.topk_remap_u32,
+                    lcfg((seq_len as u32, 1, 1), (256, 1, 1)),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs the 5-stage DoSA++ sparse indexer for **Hy4.1** compressed FP32 group keys (`f32`
+    /// roped queries, `f32` compressed group keys `idx_grp_k`, `f32` head weights), selecting up
+    /// to `prior_group_budget` strict prior groups (`g < pos / kpool`) per query into
+    /// `out_group_ids_ptr [seq_len, prior_group_budget]` padded with `-1`.
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "explicit 5-stage CUDA DoSA++ dispatcher for Hy4.1 FP32 compressed groups"
+    )]
+    pub fn launch_compressed_f32(
+        &self,
+        stream: &Arc<CudaStream>,
+        scratch: &mut CudaDosaScratch,
+        q_f32_ptr: u64,
+        k_grp_f32_ptr: u64,
+        weights_f32_ptr: u64,
+        out_group_ids_ptr: u64,
+        seq_len: usize,
+        n_heads: usize,
+        head_dim: usize,
+        n_groups: usize,
+        start_pos: usize,
+        kpool: usize,
+        prior_group_budget: usize,
+        weights_scale: f32,
+        cfg: &DosaIndexerConfig,
+    ) -> Result<()> {
+        let ratio = kpool.max(1);
+        let tile_g = cfg.tile_g.clamp(1, super::MAX_DOSA_TILE_G);
+        let n_tiles = seq_len.div_ceil(tile_g);
+        let m_cand = cfg.m_cand(n_groups, prior_group_budget);
+        let local_window = cfg.local_window(prior_group_budget, m_cand);
+
+        scratch.ensure(stream, seq_len, head_dim, n_groups, prior_group_budget, cfg)?;
+        let q_fold_ptr = scratch.q_fold.device_ptr(stream).0;
+        let screen_ptr = scratch.screen_scores.device_ptr(stream).0;
+        let cand_ptr = scratch.cand_ids.device_ptr(stream).0;
+        let rerank_ptr = scratch.rerank_scores.device_ptr(stream).0;
+
+        {
+            let mut a = KernelArgs::default();
+            a.u64(q_f32_ptr)
+                .u64(weights_f32_ptr)
+                .u64(q_fold_ptr)
+                .u32(seq_len as u32)
+                .u32(n_heads as u32)
+                .u32(head_dim as u32);
+            // SAFETY: exact ABI match for `laminar_dosa_fold_q_f32`.
+            unsafe {
+                a.launch(
+                    stream,
+                    &self.fold_q_f32,
+                    lcfg((seq_len as u32, 1, 1), (128, 1, 1)),
+                )?;
+            }
+        }
+        {
+            let mut a = KernelArgs::default();
+            a.u64(q_fold_ptr)
+                .u64(k_grp_f32_ptr)
+                .u64(screen_ptr)
+                .u32(seq_len as u32)
+                .u32(head_dim as u32)
+                .u32(n_groups as u32)
+                .u32(start_pos as u32)
+                .u32(ratio as u32)
+                .u32(tile_g as u32)
+                .u32(local_window as u32)
+                .u32(1);
+            // SAFETY: exact ABI match for `laminar_dosa_screen_keys_f32`.
+            unsafe {
+                a.launch(
+                    stream,
+                    &self.screen_keys_f32,
+                    lcfg(
+                        ((n_groups as u32).div_ceil(64), n_tiles as u32, 1),
+                        (128, 1, 1),
+                    ),
+                )?;
+            }
+        }
+        {
+            let mut a = KernelArgs::default();
+            a.u64(screen_ptr)
+                .u64(cand_ptr)
+                .u32(n_tiles as u32)
+                .u32(seq_len as u32)
+                .u32(n_groups as u32)
+                .u32(start_pos as u32)
+                .u32(ratio as u32)
+                .u32(tile_g as u32)
+                .u32(m_cand as u32);
+            // SAFETY: exact ABI match for `laminar_dosa_select_candidates_i32`.
+            unsafe {
+                a.launch(
+                    stream,
+                    &self.select_candidates_i32,
+                    lcfg((n_tiles as u32, 1, 1), (256, 1, 1)),
+                )?;
+            }
+        }
+        {
+            let mut a = KernelArgs::default();
+            a.u64(q_f32_ptr)
+                .u64(k_grp_f32_ptr)
+                .u64(weights_f32_ptr)
+                .u64(cand_ptr)
+                .u64(rerank_ptr)
+                .u32(seq_len as u32)
+                .u32(n_heads as u32)
+                .u32(head_dim as u32)
+                .u32(n_groups as u32)
+                .u32(start_pos as u32)
+                .u32(ratio as u32)
+                .u32(tile_g as u32)
+                .u32(m_cand as u32)
+                .u32(1)
+                .f32(weights_scale);
+            // SAFETY: exact ABI match for `laminar_dosa_rerank_f32`.
+            unsafe {
+                a.launch(
+                    stream,
+                    &self.rerank_f32,
+                    lcfg(
+                        ((m_cand as u32).div_ceil(4), seq_len as u32, 1),
+                        (128, 1, 1),
+                    ),
+                )?;
+            }
+        }
+        {
+            let mut a = KernelArgs::default();
+            a.u64(rerank_ptr)
+                .u64(cand_ptr)
+                .u64(out_group_ids_ptr)
+                .u32(seq_len as u32)
+                .u32(m_cand as u32)
+                .u32(prior_group_budget as u32)
+                .u32(tile_g as u32)
+                .u32(start_pos as u32);
+            // SAFETY: exact ABI match for `laminar_dosa_topk_remap_i32`.
+            unsafe {
+                a.launch(
+                    stream,
+                    &self.topk_remap_i32,
                     lcfg((seq_len as u32, 1, 1), (256, 1, 1)),
                 )?;
             }

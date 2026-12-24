@@ -107,6 +107,9 @@ pub(super) struct GenericCudaKernels {
     mla_swa_topk_i32: Option<CudaFunction>,
     indexer_tok_k_append_f32: Option<CudaFunction>,
     compressed_indexer_key_pool_rope_f32: Option<CudaFunction>,
+    compressed_indexer_q_rope_f32: Option<CudaFunction>,
+    compressed_indexer_select_topk_i32: Option<CudaFunction>,
+    compressed_indexer_expand_groups_i32: Option<CudaFunction>,
     engram_gated_residual_bf16: Option<CudaFunction>,
     ihc_post_inject_pre_mix_bf16: Option<CudaFunction>,
     moe_csr_group_u32: Option<CudaFunction>,
@@ -252,6 +255,11 @@ impl GenericCudaKernels {
             compressed_indexer_key_pool_rope_f32: opt(
                 "laminar_compressed_indexer_key_pool_rope_f32",
             )?,
+            compressed_indexer_q_rope_f32: opt("laminar_compressed_indexer_q_rope_f32")?,
+            compressed_indexer_select_topk_i32: opt("laminar_compressed_indexer_select_topk_i32")?,
+            compressed_indexer_expand_groups_i32: opt(
+                "laminar_compressed_indexer_expand_groups_i32",
+            )?,
             engram_gated_residual_bf16: opt("laminar_engram_gated_residual_bf16")?,
             ihc_post_inject_pre_mix_bf16: opt("laminar_ihc_post_inject_pre_mix_bf16")?,
             moe_csr_group_u32: opt("laminar_moe_csr_group_u32")?,
@@ -322,6 +330,13 @@ impl GenericCudaKernels {
             KernelId::IndexerTokKAppendF32 => self.indexer_tok_k_append_f32.as_ref(),
             KernelId::CompressedIndexerKeyPoolRopeF32 => {
                 self.compressed_indexer_key_pool_rope_f32.as_ref()
+            }
+            KernelId::CompressedIndexerQRopeF32 => self.compressed_indexer_q_rope_f32.as_ref(),
+            KernelId::CompressedIndexerSelectTopkI32 => {
+                self.compressed_indexer_select_topk_i32.as_ref()
+            }
+            KernelId::CompressedIndexerExpandGroupsI32 => {
+                self.compressed_indexer_expand_groups_i32.as_ref()
             }
             KernelId::EngramGatedResidualBf16 => self.engram_gated_residual_bf16.as_ref(),
             KernelId::IhcPostInjectPreMixBf16 => self.ihc_post_inject_pre_mix_bf16.as_ref(),

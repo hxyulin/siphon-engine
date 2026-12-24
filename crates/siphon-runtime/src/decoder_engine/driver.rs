@@ -288,6 +288,9 @@ pub enum KernelId {
     MlaSwaTopkI32,
     IndexerTokKAppendF32,
     CompressedIndexerKeyPoolRopeF32,
+    CompressedIndexerQRopeF32,
+    CompressedIndexerSelectTopkI32,
+    CompressedIndexerExpandGroupsI32,
     EngramGatedResidualBf16,
 }
 
@@ -354,6 +357,11 @@ impl KernelId {
             Self::MlaSwaTopkI32 => "laminar_mla_swa_topk_i32",
             Self::IndexerTokKAppendF32 => "laminar_indexer_tok_k_append_f32",
             Self::CompressedIndexerKeyPoolRopeF32 => "laminar_compressed_indexer_key_pool_rope_f32",
+            Self::CompressedIndexerQRopeF32 => "laminar_compressed_indexer_q_rope_f32",
+            Self::CompressedIndexerSelectTopkI32 => "laminar_compressed_indexer_select_topk_i32",
+            Self::CompressedIndexerExpandGroupsI32 => {
+                "laminar_compressed_indexer_expand_groups_i32"
+            }
             Self::EngramGatedResidualBf16 => "laminar_engram_gated_residual_bf16",
         }
     }
@@ -1385,6 +1393,40 @@ pub trait DeviceDriver: Sized {
         _clamp_scale: f32,
     ) -> Result<()> {
         bail!("Mistral-5 clamped NVFP4 MoE is not supported by this backend")
+    }
+
+    // DoSA++ (`flash-indexer`) optional compressed FP32 group-indexer hook (Metal & CUDA).
+
+    /// Returns `true` when this backend supports GPU DoSA++ (`flash-indexer`) over FP32
+    /// compressed group keys (`idx_grp_k`).
+    fn supports_dosa_compressed_f32(&self) -> bool {
+        false
+    }
+
+    /// Runs GPU DoSA++ (`flash-indexer`) on FP32 roped queries, FP32 compressed group keys, and
+    /// FP32 head weights, writing up to `prior_group_budget` strict prior group IDs per query
+    /// (`< pos / kpool`, padded with `-1`) into `out_group_ids`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit DoSA++ compressed FP32 indexer GPU dispatch ABI"
+    )]
+    fn dosa_compressed_indexer_f32(
+        &mut self,
+        _q_f32: BufSlice<'_, Self::Buf>,
+        _k_grp_f32: BufSlice<'_, Self::Buf>,
+        _w_f32: BufSlice<'_, Self::Buf>,
+        _out_group_ids: BufSlice<'_, Self::Buf>,
+        _seq_len: usize,
+        _n_heads: usize,
+        _head_dim: usize,
+        _n_groups: usize,
+        _start_pos: usize,
+        _kpool: usize,
+        _prior_group_budget: usize,
+        _weights_scale: f32,
+        _cfg: &crate::dosa_indexer::DosaIndexerConfig,
+    ) -> Result<()> {
+        bail!("DoSA++ compressed FP32 indexer is not supported by this backend")
     }
 }
 
