@@ -79,12 +79,6 @@ pub struct Job {
     ticket: Option<Ticket>,
     /// The engine's drain state, from [`Engine::submit`].
     control: Option<Arc<Control>>,
-    /// When the job was made, for the queue's order.
-    #[cfg_attr(
-        not(any(target_os = "linux", target_os = "windows")),
-        expect(dead_code, reason = "only the CUDA engine runs jobs")
-    )]
-    queued: std::time::Instant,
 }
 
 impl Job {
@@ -110,7 +104,6 @@ impl Job {
             group: 0,
             ticket: None,
             control: None,
-            queued: std::time::Instant::now(),
         }
     }
 
@@ -332,10 +325,7 @@ impl Event {
 }
 
 /// Whether the concatenation `first ++ second` starts with `prefix`, without allocating.
-#[cfg_attr(
-    all(not(any(target_os = "linux", target_os = "windows")), not(test)),
-    expect(dead_code, reason = "used by the CUDA engine and tests")
-)]
+#[cfg(test)]
 pub(crate) fn starts_with_chained(first: &[u32], second: &[u32], prefix: &[u32]) -> bool {
     if prefix.len() > first.len() + second.len() {
         return false;

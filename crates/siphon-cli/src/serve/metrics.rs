@@ -318,7 +318,7 @@ impl SchedulerMetrics {
 pub enum StreamPhase {
     Prefill,
     Decode,
-    #[cfg(any(target_os = "linux", target_os = "windows", test))]
+    #[cfg(test)]
     Parked,
 }
 
@@ -341,11 +341,6 @@ impl ActiveStream {
             state.active[new as usize] += 1;
         }
         self.phase = phase;
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
-    pub fn metrics(&self) -> &SchedulerMetrics {
-        &self.metrics
     }
 }
 

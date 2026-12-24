@@ -12,6 +12,7 @@ mod log;
 mod metrics;
 mod openai;
 pub mod parse;
+#[cfg(test)]
 mod piggyback;
 pub(crate) mod request;
 mod responses;
