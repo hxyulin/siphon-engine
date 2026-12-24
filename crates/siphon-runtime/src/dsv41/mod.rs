@@ -12,6 +12,7 @@ pub mod freelong;
 #[cfg(target_os = "macos")]
 pub mod metal;
 pub mod pp_net;
+pub mod quant_manifest;
 pub mod remote_shards;
 pub mod spec;
 pub mod weights;
@@ -55,6 +56,10 @@ pub use metal::{
 pub use pp_net::{
     Dsv41Stage0Client, Dsv41Stage0Info, Dsv41Stage0Server, Dsv41WireFormat,
     decode_boundary_payload, encode_boundary_payload,
+};
+pub use quant_manifest::{
+    DSV41_MANIFEST_FILENAME, DSV41_MANIFEST_FORMAT, Dsv41LayerQuantSpec, Dsv41QuantManifest,
+    GpuMoeSwigluCapture, T16Codebook,
 };
 pub use spec::{
     DSPARK_ADAPTIVE_EXTEND_PROB, DSPARK_ADAPTIVE_MAX_K, DSPARK_ADAPTIVE_STOP_PROB,

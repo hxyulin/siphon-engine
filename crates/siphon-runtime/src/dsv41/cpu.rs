@@ -25,12 +25,14 @@ use crate::{
 // ---------------------------------------------------------------------------
 
 #[inline]
-pub(crate) fn sigmoid_f32(x: f32) -> f32 {
+#[must_use]
+pub fn sigmoid_f32(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
 }
 
 #[inline]
-pub(crate) fn silu_f32(x: f32) -> f32 {
+#[must_use]
+pub fn silu_f32(x: f32) -> f32 {
     x * sigmoid_f32(x)
 }
 

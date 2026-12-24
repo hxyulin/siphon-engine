@@ -15,9 +15,9 @@ use super::weights::{
 };
 use super::{f32_slice_to_bf16_bits, launch_memcpy_dtod_bytes};
 use crate::dsv41::cpu::sigmoid_f32;
+use crate::dsv41::quant_manifest::Dsv41QuantManifest;
 use crate::dsv41::weights::SafetensorsShardIndex;
 use crate::dsv41::{DSparkDraftOutput, Dsv41Config, Dsv41MtpLayerWeights};
-use crate::dsv41_pack::Dsv41QuantManifest;
 use crate::gpu::{GpuArchCaps, capture_graph};
 use crate::host_sampling::splitmix64;
 use crate::prompt_lookup::DEFAULT_TILE8_MAX_DRAFT;

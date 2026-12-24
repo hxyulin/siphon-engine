@@ -32,7 +32,7 @@ use crate::{
 /// One emitted device source file ready for AOT (`build.rs`) or JIT compilation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EmittedUnit {
-    /// Logical unit stem (without extension), e.g. `"laminar_qwen4"` or `"qwen4_metal"`.
+    /// Logical unit stem (without extension), e.g. `"laminar_qwen4"` or `"muse_glimmer"`.
     pub stem: String,
     /// Path to the emitted source file (`.cu`, `.metal`, `.comp`, or `.cpp`).
     pub source_path: PathBuf,
@@ -330,8 +330,22 @@ int main(int argc, char** argv) {
             return 1;
         }
         MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
-        opts.fastMathEnabled = YES;
-        id<MTLLibrary> lib = [dev newLibraryWithSource:src options:opts error:&err];
+        if (@available(macOS 15.0, *)) {
+            opts.mathMode = MTLMathModeFast;
+        } else {
+            opts.fastMathEnabled = YES;
+        }
+        id<MTLLibrary> lib = nil;
+        if ([src containsString:@"__METAL_VERSION__ >= 400"] &&
+            [dev supportsFamily:static_cast<MTLGPUFamily>(1010)]) {
+            opts.languageVersion = static_cast<MTLLanguageVersion>((4u << 16) | 0u);
+            lib = [dev newLibraryWithSource:src options:opts error:&err];
+        }
+        if (lib == nil) {
+            err = nil;
+            opts.languageVersion = MTLLanguageVersion3_1;
+            lib = [dev newLibraryWithSource:src options:opts error:&err];
+        }
         if (lib == nil) {
             std::fprintf(stderr, "Metal compile error:\n%s\n", [[err localizedDescription] UTF8String]);
             return 1;
@@ -342,7 +356,9 @@ int main(int argc, char** argv) {
         if (archive != nil) {
             for (NSString* fnName in names) {
                 id<MTLFunction> fn = [lib newFunctionWithName:fnName];
-                if (fn != nil && [fn functionType] == MTLFunctionTypeKernel) {
+                if (fn != nil &&
+                    [fn functionType] == MTLFunctionTypeKernel &&
+                    [[fn functionConstantsDictionary] count] == 0) {
                     MTLComputePipelineDescriptor* pdesc = [[MTLComputePipelineDescriptor alloc] init];
                     pdesc.computeFunction = fn;
                     NSError* addErr = nil;
@@ -379,8 +395,10 @@ pub fn validate_metal_via_framework(
 ) -> anyhow::Result<PathBuf> {
     fs::create_dir_all(helper_dir)?;
     let bin_path = helper_dir.join("siphon_metal_validate");
-    if !bin_path.is_file() {
-        let src_path = helper_dir.join("siphon_metal_validate.mm");
+    let src_path = helper_dir.join("siphon_metal_validate.mm");
+    if !bin_path.is_file()
+        || fs::read(&src_path).ok().as_deref() != Some(METAL_VALIDATOR_MM.as_bytes())
+    {
         write_if_changed(&src_path, METAL_VALIDATOR_MM.as_bytes())?;
         let tmp_bin = helper_dir.join(format!("siphon_metal_validate.tmp.{}", std::process::id()));
         let cc = Command::new("clang++")

@@ -849,7 +849,6 @@ mod dp;
 mod dsv41;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod inkling2;
-mod mistral5;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod qwen4;
 pub mod registry;
@@ -1053,7 +1052,6 @@ fn start_single(
     {
         match ModelRegistry::resolve_dir(&options.model_dir)? {
             ArchDispatch::Qwen4Moe => qwen4::start(options, stop),
-            ArchDispatch::Mistral5 => mistral5::start(options, stop),
             ArchDispatch::DeepSeek => dsv41::start_cuda(options, stop),
             ArchDispatch::Inkling2 => inkling2::start(options, stop, warmup, calibrate),
             ArchDispatch::GenericDecoder(spec) => {
@@ -1072,22 +1070,6 @@ fn start_single(
     {
         let _ = (warmup, calibrate);
         match ModelRegistry::resolve_dir(&options.model_dir)? {
-            ArchDispatch::Mistral5 => {
-                let queue_len = options.queue.max(1);
-                let greedy = options.greedy;
-                let opts = options.clone();
-                batch::start_continuous_batch_with_hook(
-                    "siphon-mistral5-metal",
-                    queue_len,
-                    batch::LoopOptions {
-                        greedy,
-                        ..batch::LoopOptions::default()
-                    },
-                    stop,
-                    move || mistral5::load_metal(&opts),
-                    |_, _| {},
-                )
-            }
             ArchDispatch::DeepSeek => dsv41::start_metal(options, stop),
             ArchDispatch::GenericDecoder(spec) => {
                 registry::start_generic_metal(options, stop, &spec)
@@ -1097,7 +1079,7 @@ fn start_single(
             }
             other => {
                 anyhow::bail!(
-                    "macOS Metal `siphon serve` supports DeepSeek-V4.1, Mistral 5, Muse Glimmer 1.5, and standard dense HF models ({}); got '{}'",
+                    "macOS Metal `siphon serve` supports DeepSeek-V4.1 and generic decoder models ({}); got '{}'",
                     ModelRegistry::supported_dense_arches().join(", "),
                     other.label()
                 )

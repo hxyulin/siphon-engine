@@ -237,6 +237,18 @@ impl EngramLayout {
         })
     }
 
+    /// Builds an [`EngramLayout`] directly from an architecture-level [`siphon::EngramSpec`].
+    pub fn from_spec(spec: &siphon::EngramSpec) -> Result<Self> {
+        Self::build(
+            spec.layer_ids.clone(),
+            spec.max_ngram_size,
+            spec.vocab_size,
+            spec.n_heads,
+            spec.head_dim,
+            &spec.num_embeddings,
+        )
+    }
+
     /// Number of hash columns fetched per token per Engram layer (`(max_ngram_size - 1) * n_heads`).
     #[must_use]
     pub const fn n_hash_cols(&self) -> usize {
@@ -2021,9 +2033,7 @@ impl Drop for EngramDiskStore {
 
 /// Reads ONLY the JSON header of a `.safetensors` file (no mmap, no tensor data read) and returns
 /// `(header_json_object, data_base_offset = 8 + header_len)`.
-pub(crate) fn read_safetensors_header_json(
-    path: &Path,
-) -> Result<(serde_json::Map<String, Value>, u64)> {
+pub fn read_safetensors_header_json(path: &Path) -> Result<(serde_json::Map<String, Value>, u64)> {
     let mut file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
     let mut len_buf = [0u8; 8];
     file.read_exact(&mut len_buf)

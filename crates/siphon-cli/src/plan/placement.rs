@@ -236,6 +236,40 @@ pub fn build_placement_model_spec(
                     kv_per_tok = latent_kv.saturating_add(idx_k);
                 }
             }
+            MixerSpec::Mla {
+                n_q,
+                q_lora_rank,
+                kv_lora_rank,
+                qk_nope_head_dim,
+                qk_rope_head_dim,
+                v_head_dim,
+                kv_enc,
+                ..
+            } => {
+                let q_head_dim = (*qk_nope_head_dim + *qk_rope_head_dim) as u64;
+                let q_params = if let Some(qr) = q_lora_rank {
+                    let qr = *qr as u64;
+                    hidden
+                        .saturating_mul(qr)
+                        .saturating_add(qr.saturating_mul((*n_q as u64).saturating_mul(q_head_dim)))
+                } else {
+                    hidden.saturating_mul((*n_q as u64).saturating_mul(q_head_dim))
+                };
+                let kv_latent = (*kv_lora_rank + *qk_rope_head_dim) as u64;
+                let kv_a = hidden.saturating_mul(kv_latent);
+                let kv_b = (*kv_lora_rank as u64).saturating_mul(
+                    (*n_q as u64).saturating_mul((*qk_nope_head_dim + *v_head_dim) as u64),
+                );
+                let o_proj = ((*n_q * *v_head_dim) as u64).saturating_mul(hidden);
+                dense_w = dense_w.saturating_add(
+                    q_params
+                        .saturating_add(kv_a)
+                        .saturating_add(kv_b)
+                        .saturating_add(o_proj)
+                        .saturating_mul(dense_bpe),
+                );
+                kv_per_tok = kv_latent.saturating_mul(kv_bpe(*kv_enc));
+            }
             MixerSpec::Gdn {
                 n_qk_heads,
                 n_v_heads,

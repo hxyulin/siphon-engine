@@ -42,6 +42,7 @@ serde_path_to_error = "0.1.20"
 shlex = "2"
 siphon.workspace = true
 siphon-kernels = { workspace = true, features = ["tune"] }
+siphon-quant.workspace = true
 siphon-runtime.workspace = true
 tempfile = { version = "3", optional = true }
 tokenizers = { version = "0.23.2", default-features = false, features = ["fancy-regex"] }

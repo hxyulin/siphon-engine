@@ -246,6 +246,82 @@ const fn default_time_step_limit() -> (f32, f32) {
     (0.0, 1e30)
 }
 
+const fn default_mhc_sinkhorn_iters() -> usize {
+    20
+}
+
+const fn default_engram_kernel_size() -> usize {
+    4
+}
+
+/// Residual stream topology for decoder blocks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ResidualSpec {
+    /// Standard single residual stream (`1` stream).
+    #[default]
+    Standard,
+    /// Wide parallel residual streams (e.g. Mistral 5, `streams == 3`).
+    Wide {
+        /// Number of parallel residual streams (`>= 2`).
+        streams: usize,
+    },
+    /// Manifold-constrained Hyper-Connections with Sinkhorn-Knopp doubly stochastic mixing
+    /// (e.g. DeepSeek-V4.1, `streams == 4`, `sinkhorn_iters == 20`).
+    Mhc {
+        /// Number of parallel residual streams (`hc_mult`).
+        streams: usize,
+        /// Sinkhorn-Knopp projection iterations (`hc_sinkhorn_iters`).
+        #[serde(default = "default_mhc_sinkhorn_iters")]
+        sinkhorn_iters: usize,
+    },
+    /// Unconstrained Hyper-Connections (e.g. Qwen 4, `streams == 4`).
+    HyperConnections {
+        /// Number of parallel residual streams (`hc_count`).
+        streams: usize,
+    },
+}
+
+impl ResidualSpec {
+    /// Returns the number of parallel residual streams implied by this topology.
+    #[must_use]
+    pub const fn streams(self) -> usize {
+        match self {
+            Self::Standard => 1,
+            Self::Wide { streams }
+            | Self::Mhc { streams, .. }
+            | Self::HyperConnections { streams } => streams,
+        }
+    }
+
+    /// Returns `true` for the default single-stream [`Self::Standard`] topology.
+    #[must_use]
+    pub const fn is_standard(&self) -> bool {
+        matches!(self, Self::Standard)
+    }
+}
+
+/// N-gram hash-table Engram memory specification (DeepSeek-V4.1 and compatible models).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngramSpec {
+    /// Zero-indexed decoder layer IDs hosting an Engram module (e.g. `[1, 14]`).
+    pub layer_ids: Vec<usize>,
+    /// Maximum n-gram order (`4` -> 2-gram, 3-gram, 4-gram).
+    pub max_ngram_size: usize,
+    /// Target hash table vocabulary modulus per head (`engram_vocab_size`).
+    pub vocab_size: u64,
+    /// Number of hash heads per n-gram order (`engram_n_heads`, e.g. `8`).
+    pub n_heads: usize,
+    /// Embedding dimension per retrieved hash row (`engram_head_dim`, e.g. `256`).
+    pub head_dim: usize,
+    /// Optional per-layer exact table row counts aligned with `layer_ids` (`engram_num_embeddings`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub num_embeddings: Vec<u64>,
+    /// Causal depthwise conv kernel size (`engram_kernel_size`, default `4`).
+    #[serde(default = "default_engram_kernel_size")]
+    pub kernel_size: usize,
+}
+
 /// Sequence-mixing operator inside a decoder layer.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -297,6 +373,38 @@ pub enum MixerSpec {
         indexer_head_dim: usize,
         /// Whether this layer owns its own indexer (vs. sharing an earlier layer's top-k indices).
         has_indexer: bool,
+        /// Optional low-rank query LoRA projection rank (`q_lora_rank`, e.g. `1280` for DeepSeek-V4.1).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        q_lora_rank: Option<usize>,
+        /// Optional local sliding window combined with sparse/compressed attention (`sliding_window`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sliding_window: Option<usize>,
+        /// KV temporal compression ratio (`0` = uncompressed, `1` = 1:1 latent, `2` = 2:1 compressed).
+        #[serde(default)]
+        compress_ratio: usize,
+        /// Whether rotary dimensions use interleaved even/odd pairs (`true` for DeepSeek-V4.1/V3).
+        #[serde(default)]
+        interleaved_rope: bool,
+    },
+    /// Multi-Head Latent Attention (DeepSeek-V2 / V3 / R1).
+    Mla {
+        /// Number of query heads.
+        n_q: usize,
+        /// Optional query LoRA compression rank (`q_lora_rank`; `None` for DeepSeek-V2-Lite).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        q_lora_rank: Option<usize>,
+        /// KV compression latent rank (`kv_lora_rank`, e.g. `512`).
+        kv_lora_rank: usize,
+        /// Non-rotary Q/K head dimension (`qk_nope_head_dim`, e.g. `128`).
+        qk_nope_head_dim: usize,
+        /// Rotary Q/K head dimension (`qk_rope_head_dim`, e.g. `64`).
+        qk_rope_head_dim: usize,
+        /// Value head dimension (`v_head_dim`, e.g. `128`).
+        v_head_dim: usize,
+        /// Positional encoding scheme applied to the rotary slice.
+        pos_enc: PosEncSpec,
+        /// Native compressed KV cache encoding.
+        kv_enc: KvCacheEncSpec,
     },
     /// Gated DeltaNet recurrent linear attention (Qwen 4).
     Gdn {
@@ -484,6 +592,9 @@ pub struct EmbedSpec {
     /// (e.g., disk-offloadable MXFP4 Engram tables).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub per_layer_table_bytes: Vec<u64>,
+    /// Optional full Engram n-gram hash-table geometry (DeepSeek-V4.1 and compatible models).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engram: Option<EngramSpec>,
 }
 
 /// Language-modeling output head configuration.
@@ -584,6 +695,9 @@ pub struct DecoderArchSpec {
     pub max_position_embeddings: usize,
     /// Number of parallel residual streams (`1` standard, `3` Mistral 5 wide residual, `4` Qwen 4 HC).
     pub residual_streams: usize,
+    /// Structured residual stream topology (`Standard`, `Wide`, `Mhc`, or `HyperConnections`).
+    #[serde(default, skip_serializing_if = "ResidualSpec::is_standard")]
+    pub residual: ResidualSpec,
     /// Optional looped-core recurrence schedule (Inkling 2).
     pub loop_config: Option<LoopConfig>,
     /// Token embedding stage specification.
@@ -648,12 +762,14 @@ impl DecoderArchSpec {
             vocab: cfg.vocab_size,
             max_position_embeddings: cfg.max_position_embeddings,
             residual_streams: 1,
+            residual: ResidualSpec::Standard,
             loop_config: None,
             embed: EmbedSpec {
                 norm: Some(NormSpec::weightless(cfg.rms_norm_eps)),
                 scale: None,
                 per_layer_embed_layers: Vec::new(),
                 per_layer_table_bytes: Vec::new(),
+                engram: None,
             },
             layers,
             final_norm: NormSpec::standard(cfg.rms_norm_eps),
@@ -727,6 +843,10 @@ impl DecoderArchSpec {
                             indexer_heads: d.n_heads,
                             indexer_head_dim: d.head_dim,
                             has_indexer: block.has_indexer,
+                            q_lora_rank: None,
+                            sliding_window: None,
+                            compress_ratio: 0,
+                            interleaved_rope: false,
                         }
                     } else {
                         MixerSpec::GqaAttn {
@@ -795,12 +915,22 @@ impl DecoderArchSpec {
                 is_moe: mtp.is_moe,
             });
 
+        let residual_streams = cfg.num_residual_streams();
+        let residual = if residual_streams > 1 {
+            ResidualSpec::Wide {
+                streams: residual_streams,
+            }
+        } else {
+            ResidualSpec::Standard
+        };
+
         Ok(Self {
             arch_name: "mistral5".to_owned(),
             hidden: cfg.dim,
             vocab: cfg.vocab_size,
             max_position_embeddings: cfg.max_position_embeddings,
-            residual_streams: cfg.num_residual_streams(),
+            residual_streams,
+            residual,
             loop_config: None,
             embed: EmbedSpec::default(),
             layers,
@@ -816,6 +946,10 @@ impl DecoderArchSpec {
 
     /// Builds a [`DecoderArchSpec`] from a Qwen 4 MoE [`Qwen4Config`].
     #[must_use]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "maps all Qwen 4 GDN + QSA SparseAttn + MoE + PLE + MTP config fields"
+    )]
     pub fn from_qwen4(cfg: &Qwen4Config) -> Self {
         let layers = cfg
             .layer_types
@@ -851,6 +985,10 @@ impl DecoderArchSpec {
                         indexer_heads: cfg.indexer_n_heads,
                         indexer_head_dim: cfg.indexer_head_dim,
                         has_indexer: true,
+                        q_lora_rank: None,
+                        sliding_window: None,
+                        compress_ratio: 0,
+                        interleaved_rope: cfg.rope_parameters.mrope_interleaved,
                     },
                 };
                 LayerSpec {
@@ -893,18 +1031,28 @@ impl DecoderArchSpec {
             SpeculatorSpec::None
         };
 
+        let residual = if cfg.hc_count > 1 {
+            ResidualSpec::HyperConnections {
+                streams: cfg.hc_count,
+            }
+        } else {
+            ResidualSpec::Standard
+        };
+
         Self {
             arch_name: "qwen4_moe".to_owned(),
             hidden: cfg.hidden_size,
             vocab: cfg.vocab_size,
             max_position_embeddings: cfg.max_position_embeddings,
             residual_streams: cfg.hc_count,
+            residual,
             loop_config: None,
             embed: EmbedSpec {
                 norm: None,
                 scale: None,
                 per_layer_embed_layers: ple_layers,
                 per_layer_table_bytes: Vec::new(),
+                engram: None,
             },
             layers,
             final_norm: NormSpec::one_plus_w(cfg.rms_norm_eps),
@@ -981,6 +1129,7 @@ impl DecoderArchSpec {
             vocab: tc.vocab_size,
             max_position_embeddings: tc.model_max_length,
             residual_streams: 1,
+            residual: ResidualSpec::Standard,
             loop_config: Some(tc.loop_config),
             embed: EmbedSpec::default(),
             layers,
@@ -1093,12 +1242,14 @@ impl DecoderArchSpec {
             vocab: cfg.vocab_size,
             max_position_embeddings: cfg.max_position_embeddings,
             residual_streams: 1,
+            residual: ResidualSpec::Standard,
             loop_config: None,
             embed: EmbedSpec {
                 norm: None,
                 scale: is_gemma.then_some((cfg.hidden_size as f32).sqrt()),
                 per_layer_embed_layers: Vec::new(),
                 per_layer_table_bytes: Vec::new(),
+                engram: None,
             },
             layers,
             final_norm: norm,
@@ -1319,7 +1470,17 @@ impl DecoderArchSpec {
         let is_gemma3 = family == "gemma3" || family == "gemma3_text";
         let is_gemma = is_gemma2 || is_gemma3 || family == "gemma";
         let is_qwen3 = family == "qwen3" || family == "qwen3_moe";
-        let is_deepseek = family == "deepseek_v2" || family == "deepseek_v3";
+        let is_deepseek =
+            family == "deepseek_v2" || family == "deepseek_v3" || family == "deepseek_r1";
+        let mla_kv_lora_rank = if is_deepseek {
+            json_opt_usize(inner, &root, &["kv_lora_rank"]).filter(|&r| r > 0)
+        } else {
+            None
+        };
+        let mla_q_lora_rank = json_opt_usize(inner, &root, &["q_lora_rank"]).filter(|&r| r > 0);
+        let mla_nonrotary_dim = json_opt_usize(inner, &root, &["qk_nope_head_dim"]).unwrap_or(128);
+        let mla_rotary_dim = json_opt_usize(inner, &root, &["qk_rope_head_dim"]).unwrap_or(64);
+        let mla_v_head_dim = json_opt_usize(inner, &root, &["v_head_dim"]).unwrap_or(128);
 
         let tie_default = is_gemma;
         let tied_embeddings =
@@ -1476,10 +1637,24 @@ impl DecoderArchSpec {
                 }
             };
 
-            layers.push(LayerSpec {
-                pre_mixer_norm: Some(norm),
-                post_mixer_norm: is_gemma.then_some(norm),
-                mixer: MixerSpec::GqaAttn {
+            let mixer = if let Some(kv_lora_rank) = mla_kv_lora_rank {
+                let mla_partial =
+                    (mla_rotary_dim as f64) / ((mla_nonrotary_dim + mla_rotary_dim).max(1) as f64);
+                MixerSpec::Mla {
+                    n_q,
+                    q_lora_rank: mla_q_lora_rank,
+                    kv_lora_rank,
+                    qk_nope_head_dim: mla_nonrotary_dim,
+                    qk_rope_head_dim: mla_rotary_dim,
+                    v_head_dim: mla_v_head_dim,
+                    pos_enc: PosEncSpec::Rope {
+                        theta: layer_theta,
+                        partial_rotary_factor: mla_partial,
+                    },
+                    kv_enc: KvCacheEncSpec::Bf16,
+                }
+            } else {
+                MixerSpec::GqaAttn {
                     n_q,
                     n_kv,
                     head_dim,
@@ -1491,7 +1666,13 @@ impl DecoderArchSpec {
                     qk_norm,
                     output_gate: false,
                     kv_enc: KvCacheEncSpec::Bf16,
-                },
+                }
+            };
+
+            layers.push(LayerSpec {
+                pre_mixer_norm: Some(norm),
+                post_mixer_norm: is_gemma.then_some(norm),
+                mixer,
                 pre_ffn_norm: Some(norm),
                 post_ffn_norm: is_gemma.then_some(norm),
                 ffn: Some(ffn),
@@ -1512,12 +1693,14 @@ impl DecoderArchSpec {
             vocab,
             max_position_embeddings: max_pos,
             residual_streams: 1,
+            residual: ResidualSpec::Standard,
             loop_config: None,
             embed: EmbedSpec {
                 norm: None,
                 scale: is_gemma.then_some((hidden as f32).sqrt()),
                 per_layer_embed_layers: Vec::new(),
                 per_layer_table_bytes: Vec::new(),
+                engram: None,
             },
             layers,
             final_norm: norm,
@@ -1734,6 +1917,7 @@ impl DecoderArchSpec {
             vocab,
             max_position_embeddings: max_pos,
             residual_streams: 1,
+            residual: ResidualSpec::Standard,
             loop_config: None,
             embed: EmbedSpec::default(),
             layers,
@@ -1764,6 +1948,15 @@ impl DecoderArchSpec {
         )
         .unwrap_or(1_048_576);
         let residual_streams = json_opt_usize(inner, root, &["hc_mult"]).unwrap_or(4);
+        let hc_sinkhorn_iters = json_opt_usize(inner, root, &["hc_sinkhorn_iters"]).unwrap_or(20);
+        let residual = if residual_streams > 1 {
+            ResidualSpec::Mhc {
+                streams: residual_streams,
+                sinkhorn_iters: hc_sinkhorn_iters,
+            }
+        } else {
+            ResidualSpec::Standard
+        };
         let rms_eps = json_opt_f32(inner, root, &["rms_norm_eps"]).unwrap_or(1e-20);
         let tied_embeddings = json_opt_bool(inner, root, &["tie_word_embeddings"]).unwrap_or(false);
         let norm = NormSpec::standard(rms_eps);
@@ -1771,9 +1964,11 @@ impl DecoderArchSpec {
         let n_q = json_req_usize(inner, root, &["num_attention_heads"])?;
         let n_kv = json_opt_usize(inner, root, &["num_key_value_heads"]).unwrap_or(1);
         let head_dim = json_opt_usize(inner, root, &["head_dim"]).unwrap_or(512);
+        let q_lora_rank = json_opt_usize(inner, root, &["q_lora_rank"]).filter(|&r| r > 0);
         let qk_rope_head_dim = json_opt_usize(inner, root, &["qk_rope_head_dim"]).unwrap_or(64);
         let partial_rotary_factor = (qk_rope_head_dim as f64) / (head_dim.max(1) as f64);
         let sliding_window = json_opt_usize(inner, root, &["sliding_window"]).unwrap_or(128);
+        let interleaved_rope = json_opt_bool(inner, root, &["interleaved_rope"]).unwrap_or(true);
         let rope_theta = json_opt_f64(inner, root, &["rope_theta"]).unwrap_or(10_000.0);
         let compress_rope_theta =
             json_opt_f64(inner, root, &["compress_rope_theta"]).unwrap_or(160_000.0);
@@ -1789,6 +1984,13 @@ impl DecoderArchSpec {
             .and_then(|v| (v >= 0).then(|| usize::try_from(v).ok()).flatten());
         let engram_layer_ids = json_opt_usize_vec(inner, root, &["engram_layer_ids"]);
         let engram_head_dim = json_opt_usize(inner, root, &["engram_head_dim"]).unwrap_or(256);
+        let engram_n_heads = json_opt_usize(inner, root, &["engram_n_heads"]).unwrap_or(8);
+        let engram_max_ngram_size =
+            json_opt_usize(inner, root, &["engram_max_ngram_size"]).unwrap_or(4);
+        let engram_kernel_size = json_opt_usize(inner, root, &["engram_kernel_size"]).unwrap_or(4);
+        let engram_vocab_size = json_lookup(inner, root, &["engram_vocab_size"])
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
         let engram_row_bytes = ((engram_head_dim / 2) + engram_head_dim.div_ceil(32)) as u64;
         let engram_num_embeddings: Vec<u64> = json_lookup(inner, root, &["engram_num_embeddings"])
             .and_then(Value::as_array)
@@ -1800,18 +2002,25 @@ impl DecoderArchSpec {
                 .map(|&rows| rows.saturating_mul(engram_row_bytes))
                 .collect()
         } else if !engram_layer_ids.is_empty() {
-            let eng_vocab = json_lookup(inner, root, &["engram_vocab_size"])
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let eng_n_heads = json_opt_usize(inner, root, &["engram_n_heads"]).unwrap_or(8) as u64;
-            let eng_max_ngram =
-                json_opt_usize(inner, root, &["engram_max_ngram_size"]).unwrap_or(4) as u64;
-            let est_rows = eng_vocab
-                .saturating_mul(eng_n_heads)
-                .saturating_mul(eng_max_ngram.saturating_sub(1));
+            let est_rows = engram_vocab_size
+                .saturating_mul(engram_n_heads as u64)
+                .saturating_mul((engram_max_ngram_size as u64).saturating_sub(1));
             vec![est_rows.saturating_mul(engram_row_bytes); engram_layer_ids.len()]
         } else {
             Vec::new()
+        };
+        let engram_spec = if !engram_layer_ids.is_empty() && engram_vocab_size > 1 {
+            Some(EngramSpec {
+                layer_ids: engram_layer_ids.clone(),
+                max_ngram_size: engram_max_ngram_size,
+                vocab_size: engram_vocab_size,
+                n_heads: engram_n_heads,
+                head_dim: engram_head_dim,
+                num_embeddings: engram_num_embeddings,
+                kernel_size: engram_kernel_size,
+            })
+        } else {
+            None
         };
 
         let num_experts =
@@ -1871,6 +2080,10 @@ impl DecoderArchSpec {
                     indexer_heads: index_n_heads,
                     indexer_head_dim: index_head_dim,
                     has_indexer: index_source_layers.contains(&l),
+                    q_lora_rank,
+                    sliding_window: (sliding_window > 0).then_some(sliding_window),
+                    compress_ratio,
+                    interleaved_rope,
                 }
             } else {
                 MixerSpec::GqaAttn {
@@ -1977,12 +2190,14 @@ impl DecoderArchSpec {
             vocab,
             max_position_embeddings: max_pos,
             residual_streams,
+            residual,
             loop_config: None,
             embed: EmbedSpec {
                 norm: None,
                 scale: None,
                 per_layer_embed_layers: engram_layer_ids,
                 per_layer_table_bytes: engram_table_bytes,
+                engram: engram_spec,
             },
             layers,
             final_norm: norm,
@@ -1995,6 +2210,17 @@ impl DecoderArchSpec {
         };
         spec.validate()?;
         Ok(spec)
+    }
+
+    /// Effective number of parallel residual streams (`residual.streams()` when a non-standard
+    /// [`ResidualSpec`] is set, otherwise `self.residual_streams` for backwards compatibility).
+    #[must_use]
+    pub const fn residual_streams(&self) -> usize {
+        if self.residual.is_standard() {
+            self.residual_streams
+        } else {
+            self.residual.streams()
+        }
     }
 
     /// Total number of per-token layer visits (expanding `loop_config` when present).
@@ -2018,7 +2244,7 @@ impl DecoderArchSpec {
         ensure!(self.hidden > 0, "DecoderArchSpec.hidden must be positive");
         ensure!(self.vocab > 0, "DecoderArchSpec.vocab must be positive");
         ensure!(
-            self.residual_streams > 0,
+            self.residual_streams > 0 && self.residual.streams() > 0,
             "DecoderArchSpec.residual_streams must be positive"
         );
         ensure!(
@@ -2050,6 +2276,27 @@ impl DecoderArchSpec {
                         "layer {idx}: invalid GQA heads n_q={n_q} n_kv={n_kv}"
                     );
                     ensure!(*head_dim > 0, "layer {idx}: head_dim must be positive");
+                }
+                MixerSpec::Mla {
+                    n_q,
+                    q_lora_rank,
+                    kv_lora_rank,
+                    qk_nope_head_dim,
+                    qk_rope_head_dim,
+                    v_head_dim,
+                    ..
+                } => {
+                    ensure!(
+                        *n_q > 0
+                            && *kv_lora_rank > 0
+                            && *qk_nope_head_dim > 0
+                            && *qk_rope_head_dim > 0
+                            && *v_head_dim > 0,
+                        "layer {idx}: MLA dimensions must be positive"
+                    );
+                    if let Some(qr) = q_lora_rank {
+                        ensure!(*qr > 0, "layer {idx}: MLA q_lora_rank must be positive");
+                    }
                 }
                 MixerSpec::Gdn {
                     n_qk_heads,
@@ -2257,19 +2504,35 @@ impl DecoderArchSpec {
             })
     }
 
-    /// Returns `true` if this single-stream architecture is natively executable by
-    /// `GenericDecoderEngine` (any combination of `GqaAttn | Mamba2 | None` mixers paired with
-    /// `DenseSwiGlu | DenseRelu2 | SigmoidBias+Relu2 MoE | None` FFNs, including `llama`,
-    /// `qwen2`, `qwen3`, `gemma2`, `gemma3`, `mistral`, `muse_glimmer`, and `nemotron_h`).
+    /// Returns `true` if this architecture is natively executable by `GenericDecoderEngine`
+    /// (standard 1-stream or wide-residual architectures with any combination of
+    /// `GqaAttn | Mamba2 | Gdp | SparseAttn(Dsa) | None` mixers paired with
+    /// `DenseSwiGlu | DenseRelu2 | SigmoidBias+(Relu2|ClampedRelu2) MoE | None` FFNs, including
+    /// `llama`, `qwen2`, `qwen3`, `gemma2`, `gemma3`, `mistral`, `muse_glimmer`, `nemotron_h`,
+    /// and `mistral5`).
     #[must_use]
     pub fn is_generic_decoder_supported(&self) -> bool {
-        self.residual_streams == 1
+        let residual_ok = match self.residual {
+            ResidualSpec::Standard => self.residual_streams == 1,
+            ResidualSpec::Wide { streams } => {
+                (1..=4).contains(&streams) && self.residual_streams == streams
+            }
+            _ => false,
+        };
+        residual_ok
             && self.loop_config.is_none()
             && !self.layers.is_empty()
             && self.layers.iter().all(|l| {
                 let mixer_ok = matches!(
                     l.mixer,
-                    MixerSpec::None | MixerSpec::GqaAttn { .. } | MixerSpec::Mamba2 { .. }
+                    MixerSpec::None
+                        | MixerSpec::GqaAttn { .. }
+                        | MixerSpec::Mamba2 { .. }
+                        | MixerSpec::Gdp { .. }
+                        | MixerSpec::SparseAttn {
+                            kind: SparseAttnKind::Dsa,
+                            ..
+                        }
                 );
                 let ffn_ok = match &l.ffn {
                     None => !matches!(l.mixer, MixerSpec::None),
@@ -2277,8 +2540,7 @@ impl DecoderArchSpec {
                         FfnSpec::DenseSwiGlu { .. }
                         | FfnSpec::DenseRelu2 { .. }
                         | FfnSpec::Moe {
-                            latent_dim: None,
-                            activation: MoeActivation::Relu2,
+                            activation: MoeActivation::Relu2 | MoeActivation::ClampedRelu2 { .. },
                             router: RouterKind::SigmoidBias { .. },
                             ..
                         },
@@ -2287,6 +2549,12 @@ impl DecoderArchSpec {
                 };
                 mixer_ok && ffn_ok
             })
+    }
+
+    /// Maximum per-step wide-residual forget fraction (`0.1` for Mistral 5 `ResidualSpec::Wide`).
+    #[must_use]
+    pub const fn wide_residual_max_forget(&self) -> f32 {
+        0.1
     }
 
     /// Maps this specification's normalized `arch_name` back to [`ModelArch`].
@@ -2337,16 +2605,16 @@ impl DecoderArchSpec {
                 serve_cuda: true,
                 serve_metal: true,
                 serve_vulkan: false,
-                serve_cpu: false,
+                serve_cpu: true,
                 serve_mlx: false,
                 plan: false,
                 vision: false,
                 prefix_cache: true,
                 host_cache: false,
                 abliterate: false,
-                bundled_draft: true,
+                bundled_draft: false,
                 dflash2: false,
-                max_batch: 1,
+                max_batch: 16,
             },
             "muse_glimmer" => ModelCapabilities {
                 serve_cuda: true,
@@ -2425,7 +2693,9 @@ impl DecoderArchSpec {
             .filter(|l| {
                 matches!(
                     l.mixer,
-                    MixerSpec::GqaAttn { .. } | MixerSpec::SparseAttn { .. }
+                    MixerSpec::GqaAttn { .. }
+                        | MixerSpec::SparseAttn { .. }
+                        | MixerSpec::Mla { .. }
                 )
             })
             .count();
@@ -2657,28 +2927,28 @@ impl WeightNameScheme {
     pub fn mistral5() -> Self {
         Self {
             prefix: String::new(),
-            embed: "tok_embeddings".to_owned(),
+            embed: "embed_tokens".to_owned(),
             final_norm: "norm.weight".to_owned(),
-            lm_head: "output".to_owned(),
-            input_norm: "layers.{layer}.attention_norm.weight".to_owned(),
-            post_attn_norm: "layers.{layer}.ffn_norm.weight".to_owned(),
-            pre_ffn_norm: Some("layers.{layer}.ffn_norm.weight".to_owned()),
+            lm_head: "lm_head".to_owned(),
+            input_norm: "blocks.{layer}.input_layernorm.weight".to_owned(),
+            post_attn_norm: "blocks.{layer}.post_attention_layernorm.weight".to_owned(),
+            pre_ffn_norm: Some("blocks.{layer}.post_attention_layernorm.weight".to_owned()),
             post_ffn_norm: None,
-            q_proj: "layers.{layer}.attention.wq".to_owned(),
-            k_proj: "layers.{layer}.attention.wk".to_owned(),
-            v_proj: "layers.{layer}.attention.wv".to_owned(),
-            o_proj: "layers.{layer}.attention.wo".to_owned(),
+            q_proj: "blocks.{layer}.self_attn.wq".to_owned(),
+            k_proj: "blocks.{layer}.self_attn.wk".to_owned(),
+            v_proj: "blocks.{layer}.self_attn.wv".to_owned(),
+            o_proj: "blocks.{layer}.self_attn.o_proj".to_owned(),
             attn_gate_proj: None,
             q_norm: None,
             k_norm: None,
-            gate_proj: "layers.{layer}.feed_forward.w1".to_owned(),
-            up_proj: "layers.{layer}.feed_forward.w3".to_owned(),
-            down_proj: "layers.{layer}.feed_forward.w2".to_owned(),
-            router: Some("layers.{layer}.feed_forward.gate".to_owned()),
-            experts: Some("layers.{layer}.feed_forward.experts.{expert}".to_owned()),
-            shared_experts: Some("layers.{layer}.feed_forward.shared_experts".to_owned()),
+            gate_proj: "blocks.{layer}.mlp.w1".to_owned(),
+            up_proj: "blocks.{layer}.mlp.w1".to_owned(),
+            down_proj: "blocks.{layer}.mlp.w2".to_owned(),
+            router: Some("blocks.{layer}.mlp.gate".to_owned()),
+            experts: Some("blocks.{layer}.mlp.experts.{expert}".to_owned()),
+            shared_experts: Some("blocks.{layer}.mlp.shared_experts".to_owned()),
             mamba_mixer: None,
-            hc_prefix: None,
+            hc_prefix: Some("blocks.{layer}".to_owned()),
             engram: None,
             mtp: None,
         }
@@ -4670,5 +4940,147 @@ mod tests {
                 mask_token_id: 128_799,
             }
         );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies MLA, SparseAttn/NSA, mHC ResidualSpec, EngramSpec, and legacy JSON roundtrips"
+    )]
+    fn decoder_arch_spec_mla_nsa_mhc_engram_serde_roundtrip() {
+        // 1. DeepSeek-V3 / R1 MLA parsing + JSON serde round-trip
+        let mla_json = r#"{
+            "model_type": "deepseek_v3",
+            "hidden_size": 7168,
+            "intermediate_size": 18432,
+            "moe_intermediate_size": 2048,
+            "num_hidden_layers": 4,
+            "num_attention_heads": 128,
+            "num_key_value_heads": 128,
+            "q_lora_rank": 1536,
+            "kv_lora_rank": 512,
+            "qk_nope_head_dim": 128,
+            "qk_rope_head_dim": 64,
+            "v_head_dim": 128,
+            "vocab_size": 129280,
+            "n_routed_experts": 256,
+            "num_experts_per_tok": 8,
+            "n_shared_experts": 1,
+            "first_k_dense_replace": 2,
+            "rope_theta": 10000.0
+        }"#;
+        let mla_spec = DecoderArchSpec::from_hf_config_str(mla_json).unwrap();
+        assert_eq!(mla_spec.residual, ResidualSpec::Standard);
+        assert_eq!(mla_spec.residual_streams(), 1);
+        assert!(matches!(
+            mla_spec.layers[0].mixer,
+            MixerSpec::Mla {
+                n_q: 128,
+                q_lora_rank: Some(1536),
+                kv_lora_rank: 512,
+                qk_nope_head_dim: 128,
+                qk_rope_head_dim: 64,
+                v_head_dim: 128,
+                ..
+            }
+        ));
+        let ser_mla = serde_json::to_string(&mla_spec).unwrap();
+        let de_mla: DecoderArchSpec = serde_json::from_str(&ser_mla).unwrap();
+        assert_eq!(de_mla, mla_spec);
+
+        // 2. DeepSeek-V4.1 SparseAttn (q_lora_rank, sliding_window, compress_ratio, interleaved_rope)
+        //    + mHC ResidualSpec + EngramSpec serde round-trip
+        let ds41_json = r#"{
+            "model_type": "deepseek_v41",
+            "hidden_size": 5120,
+            "moe_intermediate_size": 2304,
+            "num_hidden_layers": 4,
+            "num_attention_heads": 64,
+            "num_key_value_heads": 1,
+            "head_dim": 512,
+            "q_lora_rank": 1280,
+            "qk_rope_head_dim": 64,
+            "sliding_window": 128,
+            "interleaved_rope": true,
+            "compress_ratios": [0, 0, 2, 1],
+            "kv_source_layer_ids": [2],
+            "index_source_layer_ids": [2],
+            "hc_mult": 4,
+            "hc_sinkhorn_iters": 20,
+            "engram_layer_ids": [1, 3],
+            "engram_vocab_size": 257,
+            "engram_max_ngram_size": 4,
+            "engram_n_heads": 4,
+            "engram_head_dim": 64,
+            "engram_kernel_size": 4,
+            "vocab_size": 129280
+        }"#;
+        let ds41_spec = DecoderArchSpec::from_hf_config_str(ds41_json).unwrap();
+        assert_eq!(
+            ds41_spec.residual,
+            ResidualSpec::Mhc {
+                streams: 4,
+                sinkhorn_iters: 20,
+            }
+        );
+        assert_eq!(ds41_spec.residual_streams(), 4);
+        assert!(matches!(
+            ds41_spec.layers[2].mixer,
+            MixerSpec::SparseAttn {
+                q_lora_rank: Some(1280),
+                sliding_window: Some(128),
+                compress_ratio: 2,
+                interleaved_rope: true,
+                ..
+            }
+        ));
+        let eng = ds41_spec
+            .embed
+            .engram
+            .as_ref()
+            .expect("engram spec populated");
+        assert_eq!(eng.layer_ids, vec![1, 3]);
+        assert_eq!(eng.vocab_size, 257);
+        assert_eq!(eng.max_ngram_size, 4);
+        assert_eq!(eng.n_heads, 4);
+        assert_eq!(eng.head_dim, 64);
+        assert_eq!(eng.kernel_size, 4);
+
+        let ser_ds = serde_json::to_string(&ds41_spec).unwrap();
+        let de_ds: DecoderArchSpec = serde_json::from_str(&ser_ds).unwrap();
+        assert_eq!(de_ds, ds41_spec);
+
+        // 3. Backwards-compatible legacy JSON without `residual` / `engram` / new SparseAttn fields
+        let mut legacy_val: Value = serde_json::from_str(&ser_ds).unwrap();
+        legacy_val.as_object_mut().unwrap().remove("residual");
+        legacy_val["embed"]
+            .as_object_mut()
+            .unwrap()
+            .remove("engram");
+        for key in [
+            "q_lora_rank",
+            "sliding_window",
+            "compress_ratio",
+            "interleaved_rope",
+        ] {
+            legacy_val["layers"][2]["mixer"]
+                .as_object_mut()
+                .unwrap()
+                .remove(key);
+        }
+        let legacy: DecoderArchSpec = serde_json::from_value(legacy_val).unwrap();
+        assert_eq!(legacy.residual, ResidualSpec::Standard);
+        assert_eq!(legacy.residual_streams(), 4);
+        assert!(legacy.embed.engram.is_none());
+        assert!(matches!(
+            legacy.layers[2].mixer,
+            MixerSpec::SparseAttn {
+                q_lora_rank: None,
+                sliding_window: None,
+                compress_ratio: 0,
+                interleaved_rope: false,
+                ..
+            }
+        ));
     }
 }

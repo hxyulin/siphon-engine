@@ -5,7 +5,8 @@ use super::dspark::Dsv41CudaDSpark;
 use super::graphs::{Dsv41CudaGraphCache, dsv41_cuda_graph_env_enabled};
 use super::hybrid_moe::{
     Dsv41HybridMoeStats, GpuT16ExpertCache, HostT16MmapPool, HybridHostScratch,
-    HybridPrefetchResources, plan_hybrid_slots_from_reader, plan_hybrid_slots_in_memory,
+    HybridPrefetchResources, accumulate_dsv41_hybrid_stats, plan_hybrid_slots_from_reader,
+    plan_hybrid_slots_in_memory,
 };
 use super::kernels::Dsv41CudaKernels;
 use super::loader::{
@@ -20,12 +21,12 @@ use crate::absvq::dequant_nvfp4_row;
 use crate::dosa_indexer::DosaIndexerConfig;
 use crate::dosa_indexer::cuda::CudaDosaIndexerKernels;
 use crate::dsv41::cpu::precompute_rope_inv_freq;
+use crate::dsv41::quant_manifest::Dsv41QuantManifest;
 use crate::dsv41::weights::SafetensorsShardIndex;
 use crate::dsv41::{
     Dfly2TargetLayerContext, Dsv41CaptureOpts, Dsv41Config, Dsv41Dfly2TargetState,
     Dsv41ExpertWeight, Dsv41ModelWeights, Dsv41MtpLayerWeights, Dsv41StageOutput, Dsv41StepOutput,
 };
-use crate::dsv41_pack::Dsv41QuantManifest;
 use crate::engram::{EngramDiskStore, NgramHashState, load_or_build_compressed_token_map};
 use crate::gpu::Gpu;
 use crate::nvfp4_host::bf16_bits_to_f32;
@@ -656,7 +657,7 @@ impl Dsv41CudaEngine {
         };
         for l in &self.layers {
             if let Some(ref cache) = l.ffn.hybrid_cache {
-                cache.accumulate_stats(&mut stats);
+                accumulate_dsv41_hybrid_stats(cache, &mut stats);
             }
         }
         if stats.num_hybrid_layers == 0 {

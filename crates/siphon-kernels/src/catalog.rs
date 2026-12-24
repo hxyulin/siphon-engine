@@ -4,7 +4,7 @@
 //! for that engine and model checkpoint:
 //! - CUDA `ModelKernelProfile::All`: exact 32 translation units used by `siphon-runtime` AOT builds.
 //! - CUDA `ModelKernelProfile::Qwen4` / `Inkling2`: selective subset skipping unused model suites.
-//! - Metal: pure declarative `qwen4_metal.lam` / `metal_decode.lam` suites or model-synthesized
+//! - Metal: canonical `stdlib/core/` bundles, `stdlib/mistral5.lam`, or model-synthesized
 //!   kernels compiled into `.metallib`.
 //! - Vulkan & CPU: pure declarative GLSL 4.60 / C++20 SIMD kernels synthesized directly for the
 //!   model's `config.json`.
@@ -397,37 +397,6 @@ pub const SHARED_DENSE_CUDA_MODULES: &[&str] = &[
     "sample",
 ];
 
-/// Pure declarative Apple Silicon Metal Qwen 4 kernel suite (`stdlib/qwen4_metal.lam`).
-pub const QWEN4_METAL_KERNELS: &[&str] = &[
-    "qwen4_metal_hc_up_mix_bf16",
-    "qwen4_metal_hc_down_mix_bf16",
-    "qwen4_metal_moe_gate_up_swiglu_nvfp4_decode",
-    "qwen4_metal_moe_down_combine_nvfp4_decode",
-    "qwen4_metal_h256_quant_b256f_bf16",
-    "qwen4_metal_moe_gate_up_swiglu_hint4xl_decode",
-    "qwen4_metal_moe_down_combine_hint4xl_decode",
-    "qwen4_metal_hint4xl_gemm_mpp",
-    "qwen4_metal_hint4xl_gemm_perrow_mpp",
-    "qwen4_metal_linear_fp8_gemv_bf16",
-    "qwen4_metal_linear_nvfp4_gemv_bf16",
-    "qwen4_metal_shared_expert_swiglu_fp8_decode",
-    "qwen4_metal_gemm_nvfp4_mpp",
-    "qwen4_metal_gdn_conv1d_silu_bf16",
-    "qwen4_metal_gdn_recurrent_step_f16",
-    "qwen4_metal_qsa_rope_qknorm_kv_write_bf16",
-    "qwen4_metal_qsa_gqa8_decode_splitkv",
-    "qwen4_metal_qsa_gqa8_reduce_gated_bf16",
-    "qwen4_metal_ple_gather_add_bf16",
-];
-
-/// Pure declarative Metal decode primitives (`stdlib/metal_decode.lam`).
-pub const METAL_DECODE_KERNELS: &[&str] = &[
-    "siphon_rmsnorm_f32",
-    "siphon_fused_add_rmsnorm_f32",
-    "siphon_linear_q4_g64_ext_f32",
-    "siphon_fused_gate_up_silu_q4_g64",
-];
-
 /// Unified Mistral 5 (`NemoChonk`) Metal + CUDA kernel suite (`stdlib/mistral5.lam`).
 pub const MISTRAL5_KERNELS: &[&str] = MISTRAL5_KERNEL_NAMES;
 
@@ -522,8 +491,9 @@ pub fn canonical_bundle_spec_for_arch_spec(
         let mut has_bf16 = false;
         let mut has_nvfp4 = false;
         for layer in &spec.layers {
-            if let MixerSpec::GqaAttn { kv_enc, .. } | MixerSpec::SparseAttn { kv_enc, .. } =
-                layer.mixer
+            if let MixerSpec::GqaAttn { kv_enc, .. }
+            | MixerSpec::SparseAttn { kv_enc, .. }
+            | MixerSpec::Mla { kv_enc, .. } = layer.mixer
             {
                 match kv_enc {
                     KvCacheEncSpec::Nvfp4 => has_nvfp4 = true,
@@ -551,7 +521,13 @@ pub fn canonical_bundle_spec_for_arch_spec(
         .iter()
         .find_map(|layer| match &layer.ffn {
             Some(FfnSpec::Moe { activation, .. }) => Some(match activation {
-                MoeActivation::ClampedRelu2 { .. } => CanonicalMoeKind::SigmoidBiasMxfp4,
+                MoeActivation::ClampedRelu2 { .. } => {
+                    if has_nvfp4_weights {
+                        CanonicalMoeKind::SigmoidBiasNvfp4
+                    } else {
+                        CanonicalMoeKind::SigmoidBiasBf16Relu2
+                    }
+                }
                 MoeActivation::Relu2 => {
                     if has_nvfp4_weights {
                         CanonicalMoeKind::SigmoidBiasNvfp4Relu2
@@ -575,21 +551,23 @@ pub fn canonical_bundle_spec_for_arch_spec(
 
     let include_dflash = matches!(spec.speculator, SpeculatorSpec::DFlash2 { .. });
     let include_mamba2 = spec.has_mamba2();
-    let include_frontier_ops = spec.residual_streams > 1
+    let include_frontier_ops = spec.residual_streams() > 1
         || spec.layers.iter().any(|layer| {
-            matches!(layer.mixer, MixerSpec::SparseAttn { .. })
-                || matches!(
-                    &layer.ffn,
-                    Some(
-                        FfnSpec::Moe {
-                            activation: MoeActivation::ClippedSwiGlu { .. },
-                            ..
-                        } | FfnSpec::Moe {
-                            router: RouterKind::SqrtSoftplusBias,
-                            ..
-                        }
-                    )
+            matches!(
+                layer.mixer,
+                MixerSpec::SparseAttn { .. } | MixerSpec::Mla { .. }
+            ) || matches!(
+                &layer.ffn,
+                Some(
+                    FfnSpec::Moe {
+                        activation: MoeActivation::ClippedSwiGlu { .. },
+                        ..
+                    } | FfnSpec::Moe {
+                        router: RouterKind::SqrtSoftplusBias,
+                        ..
+                    }
                 )
+            )
         });
 
     CanonicalBundleSpec {
@@ -713,7 +691,7 @@ pub enum KernelUnit {
     /// One or more declarative / stdlib Laminar [`KernelProgram`]s bundled into a single
     /// translation unit (`.cu`, `.metal`, `.comp`, or `.cpp`).
     Programs {
-        /// Output file stem (without extension), e.g. `"laminar_qwen4"` or `"qwen4_metal"`.
+        /// Output file stem (without extension), e.g. `"laminar_qwen4"` or `"muse_glimmer"`.
         stem: String,
         /// Ordered programs emitted into this unit.
         programs: Vec<KernelProgram>,
@@ -1012,15 +990,34 @@ fn plan_metal_units(
 ) -> anyhow::Result<Vec<KernelUnit>> {
     match profile {
         ModelKernelProfile::All => Ok(vec![
-            bundle_unit("qwen4_metal", QWEN4_METAL_KERNELS)?,
-            bundle_unit("metal_decode", METAL_DECODE_KERNELS)?,
             bundle_unit("mistral5", MISTRAL5_KERNELS)?,
             KernelUnit::CanonicalBundle {
                 stem: "muse_glimmer".to_owned(),
                 spec: canonical_bundle_spec_for_muse_glimmer(),
             },
         ]),
-        ModelKernelProfile::Qwen4(_) => Ok(vec![bundle_unit("qwen4_metal", QWEN4_METAL_KERNELS)?]),
+        ModelKernelProfile::Qwen4(q4) => {
+            let programs = synthesize_generic_dense_programs(
+                &GenericDenseProfile {
+                    arch_tag: "qwen4".to_owned(),
+                    hidden_size: q4.hidden_size,
+                    intermediate_size: q4.intermediate_size,
+                    head_dim: q4.head_dim,
+                    num_q_heads: q4.num_q_heads,
+                    num_kv_heads: q4.num_kv_heads,
+                    rms_norm_eps: q4.rms_norm_eps,
+                    one_plus_weight: true,
+                    rope_theta: 10_000_000.0,
+                    weight_enc: laminar_core::dsl::QuantEncoding::Fp8E4m3,
+                    kv_enc: laminar_core::dsl::QuantEncoding::Fp8E4m3,
+                },
+                arch,
+            )?;
+            Ok(vec![KernelUnit::Programs {
+                stem: "qwen4_metal".to_owned(),
+                programs,
+            }])
+        }
         ModelKernelProfile::Mistral5(_) => Ok(vec![bundle_unit("mistral5", MISTRAL5_KERNELS)?]),
         ModelKernelProfile::MuseGlimmer(_) => Ok(vec![KernelUnit::CanonicalBundle {
             stem: "muse_glimmer".to_owned(),
@@ -1050,9 +1047,7 @@ fn plan_portable_units(
 ) -> anyhow::Result<Vec<KernelUnit>> {
     let programs = match profile {
         ModelKernelProfile::All => {
-            let mut progs = synthesize_generic_dense_programs(&default_portable_dense(), arch)?;
-            progs.extend(resolve_programs(METAL_DECODE_KERNELS)?);
-            progs
+            synthesize_generic_dense_programs(&default_portable_dense(), arch)?
         }
         ModelKernelProfile::Qwen4(q4) => synthesize_generic_dense_programs(
             &GenericDenseProfile {

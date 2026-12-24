@@ -1,19 +1,21 @@
 //! Cross-platform GPU inference runtime for Siphon (NVIDIA CUDA on Linux/Windows and
 //! Apple Silicon Metal on macOS), backed by Laminar JIT kernels from `siphon-kernels`.
 //!
-//! - On **Linux / Windows (CUDA)**: exports `Gpu`, `weights::Weights`, `model::Model`,
-//!   `qwen4::Qwen4Model`, `spec::Speculator`, `vision::VisionTower`, and typed CUDA ops.
+//! - On **Linux / Windows (CUDA)**: exports `Gpu`, `decoder_engine::GenericCudaDecoderModel`,
+//!   `dsv41`, and (when enabled via the default `inkling2` / `legacy-qwen4` features)
+//!   `weights::Weights`, `model::Model`, `qwen4::Qwen4Model`, `spec::Speculator`,
+//!   `vision::VisionTower`, `vision::Qwen4VisionTower`, and typed CUDA ops.
 //!   By default, zero GPU binaries are embedded — kernels are JIT-compiled and cached per model
 //!   on first run (or loaded from a separate `--kernels` bundle). Pass `--features aot-embed`
 //!   to embed compiled cubins at build time.
 //! - On **macOS (Apple Silicon Metal)**: exports `metal::MetalRuntime`, compiling and caching
-//!   Laminar's pure-declarative Metal suites (`qwen4_metal.lam`, `metal_decode.lam`, and
-//!   model-synthesized dense suites) via macOS's system Metal framework.
+//!   Laminar's canonical `stdlib/core/` and `stdlib/mistral5.lam` Metal suites via macOS's
+//!   system Metal framework.
 //!
 //! # Example
 //!
 //! ```no_run
-//! # #[cfg(any(target_os = "linux", target_os = "windows"))]
+//! # #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "inkling2"))]
 //! # mod linux {
 //! # use siphon as siphon_engine;
 //! use siphon_runtime::{
@@ -43,14 +45,6 @@ pub mod decoder_engine;
 pub mod dflash2_generic;
 pub mod dosa_indexer;
 pub mod dsv41;
-pub mod dsv41_eora;
-pub mod dsv41_eval;
-pub mod dsv41_ldlq;
-pub mod dsv41_ldlq_linalg;
-pub mod dsv41_ldlq_post;
-pub mod dsv41_pack;
-pub mod dsv41_repack;
-pub mod dsv41_scale_distill;
 pub mod engram;
 pub mod fusespec;
 pub mod host_sampling;
@@ -58,16 +52,14 @@ pub mod jit;
 pub mod kv_pool;
 pub mod linear_weights;
 pub mod lora;
-pub mod mistral5_engine;
-pub(crate) mod mistral5_loader;
-pub mod mistral5_pack;
-pub mod mistral5_types;
+pub mod moe_cache;
 pub mod moe_spec;
 pub mod nvfp4_host;
 pub mod nvme_sparse_kv;
 pub mod prompt_lookup;
 pub mod qtip;
 pub mod sam_lookup;
+pub mod spec_session;
 pub mod t16;
 pub mod t16_simd;
 mod t16_simd_affinity;
@@ -79,31 +71,33 @@ pub mod metal;
 #[cfg(target_os = "macos")]
 pub mod turboquant_metal;
 
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "inkling2"))]
 pub mod draft;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
-pub(crate) mod dsv41_ldlq_gpu;
-#[cfg(any(target_os = "linux", target_os = "windows"))]
 mod gpu;
-#[cfg(any(target_os = "linux", target_os = "windows"))]
-pub mod mistral5;
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "inkling2"))]
 pub mod model;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub mod muse_glimmer_vision;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub mod ops;
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(all(
+    any(target_os = "linux", target_os = "windows"),
+    feature = "legacy-qwen4"
+))]
 pub mod qwen4;
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "inkling2"))]
 pub mod spec;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub mod turboquant_cuda;
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(all(
+    any(target_os = "linux", target_os = "windows"),
+    any(feature = "inkling2", feature = "legacy-qwen4")
+))]
 pub mod vision;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub mod vmm;
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "inkling2"))]
 pub mod weights;
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -111,6 +105,9 @@ pub use gpu::{
     BLOCK_SCALED_MMA, DeviceIn, DeviceOut, Gpu, GpuArchCaps, HostMapped, MemoryUse,
     runtime_arch_caps, runtime_block_scaled_mma,
 };
+#[doc(hidden)]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub use gpu::{KernelArg, KernelArgs, load_module};
 
 pub use decoder_engine::{
     ActivationWireFormat, CpuDecoderBackend, GenericCpuDecoderModel, LocalChannelTransport,

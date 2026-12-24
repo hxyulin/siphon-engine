@@ -994,9 +994,15 @@ impl VulkanDecoderBackend {
         };
 
         let dims = DecoderDimSummary::from_spec_range(&spec, stage, DecoderKvMode::Bf16);
+        ensure!(
+            !dims.has_mistral5_ops(),
+            "VulkanDecoderBackend does not yet support Mistral 5 frontier ops (`{}`)",
+            spec.arch_name
+        );
         let LoadedDecoderWeights {
             layers,
             final_norm,
+            final_read_logit: _,
             lm_head,
         } = load_decoder_core_weights(&index, &rt, &spec, &scheme, stage)?;
         let mut host_qk_norms = Vec::with_capacity(stage.len());

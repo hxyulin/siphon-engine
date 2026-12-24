@@ -6,7 +6,7 @@
 //! from safetensors tensor suffixes and loads complete decoder layers driven by
 //! [`siphon::DecoderArchSpec`] and [`siphon::WeightNameScheme`].
 
-use std::{borrow::Cow, path::Path};
+use std::{borrow::Cow, collections::HashMap, path::Path};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use half::{bf16, f16};
@@ -14,19 +14,19 @@ use safetensors::Dtype;
 pub use siphon::WeightNameScheme;
 pub use siphon::arch_spec::TpShard;
 use siphon::{
-    Checkpoint, DecoderArchSpec, FfnSpec, MixerSpec, MuseGlimmerDflashConfig, NormKind, NormSpec,
-    QkNormSpec, TensorEntry,
+    Checkpoint, DecoderArchSpec, FfnSpec, Mistral5Config, MixerSpec, MuseGlimmerDflashConfig,
+    NormKind, NormSpec, QkNormSpec, SparseAttnKind, TensorEntry,
+    mistral5::canonicalize_weight_name,
 };
 
 use crate::{
-    absvq::{ABSVQ_4D256_CB, ABSVQ_8D16_CB, ABSVQ_256_CB, ABSVQ_4096_CB},
     linear_weights::{
         DeviceBuffer, Dflash2BaseWeights, DflashConvWeights, DflashLayerWeights, DflashLinear,
-        GenericAttnWeights, GenericDenseFfnWeights, GenericFfnWeights, GenericLayerWeights,
-        GenericMamba2Weights, GenericMixerWeights, GenericMoeWeights, LinearQuantFormat,
-        LinearWeight, Nvfp4Linear, StackedExpertWeights,
+        GenericAttnWeights, GenericDenseFfnWeights, GenericDsaIndexerWeights, GenericDsaWeights,
+        GenericFfnWeights, GenericGdpWeights, GenericLayerWeights, GenericMamba2Weights,
+        GenericMixerWeights, GenericMoeWeights, LinearQuantFormat, LinearWeight, Nvfp4Linear,
+        StackedExpertWeights, WideConnLogits,
     },
-    mistral5_types::AbsVqCodebooks,
     nvfp4_host::{HostNvfp4Table, bf16_bits_to_f32, parse_bf16_bytes, parse_nvfp4_slices},
 };
 
@@ -131,11 +131,12 @@ impl DeviceAllocator for laminar_runtime::vulkan::VulkanRuntime {
     }
 }
 
-/// Unified safetensors shard index wrapping [`Checkpoint`] with automatic prefix and
-/// quantization-format detection.
+/// Unified safetensors shard index wrapping [`Checkpoint`] with automatic prefix,
+/// canonical alias, and quantization-format detection.
 #[derive(Debug)]
 pub struct ShardIndex {
     ckpt: Checkpoint,
+    aliases: HashMap<String, String>,
 }
 
 impl ShardIndex {
@@ -143,13 +144,63 @@ impl ShardIndex {
     pub fn open(dir: impl AsRef<Path>) -> Result<Self> {
         Ok(Self {
             ckpt: Checkpoint::open(dir.as_ref())?,
+            aliases: HashMap::new(),
         })
     }
 
     /// Wraps an already-opened [`Checkpoint`].
     #[must_use]
-    pub const fn from_checkpoint(ckpt: Checkpoint) -> Self {
-        Self { ckpt }
+    pub fn from_checkpoint(ckpt: Checkpoint) -> Self {
+        Self {
+            ckpt,
+            aliases: HashMap::new(),
+        }
+    }
+
+    /// Registers canonical Mistral 5 (`blocks.{b}.*`, `embed_tokens.*`, `lm_head.*`) aliases
+    /// for consolidated `params.json` checkpoints using [`canonicalize_weight_name`].
+    pub fn register_mistral5_aliases(&mut self, model_dir: &Path) -> Result<()> {
+        if !Mistral5Config::is_mistral5_dir(model_dir) {
+            return Ok(());
+        }
+        let cfg = Mistral5Config::load(model_dir)?;
+        let sublayer_blocks = cfg.sublayer_blocks()?;
+        let pairs: Vec<(String, String)> = self
+            .ckpt
+            .tensors()
+            .filter_map(|(raw, _)| {
+                canonicalize_weight_name(raw, &sublayer_blocks).map(|canon| (canon, raw.to_owned()))
+            })
+            .collect();
+        for (canon, raw) in pairs {
+            self.aliases.entry(canon).or_insert(raw);
+        }
+        Ok(())
+    }
+
+    /// Resolves a canonical tensor name (or projection base name) to its raw checkpoint name.
+    #[inline]
+    #[must_use]
+    pub fn resolve_name<'a>(&'a self, name: &'a str) -> &'a str {
+        if self.ckpt.get(name).is_some() {
+            name
+        } else {
+            self.aliases.get(name).map_or(name, String::as_str)
+        }
+    }
+
+    /// Resolves a projection base name (without `.weight`) to the raw checkpoint base name.
+    #[must_use]
+    pub fn resolve_base<'a>(&'a self, base: &'a str) -> Cow<'a, str> {
+        let w = format!("{base}.weight");
+        let resolved = self.resolve_name(&w);
+        if resolved == w {
+            Cow::Borrowed(base)
+        } else if let Some(raw_base) = resolved.strip_suffix(".weight") {
+            Cow::Owned(raw_base.to_owned())
+        } else {
+            Cow::Borrowed(base)
+        }
     }
 
     /// Borrows the underlying [`Checkpoint`].
@@ -159,18 +210,18 @@ impl ShardIndex {
         &self.ckpt
     }
 
-    /// Looks up exact tensor metadata by name.
+    /// Looks up exact tensor metadata by name (checking canonical aliases if present).
     #[inline]
     #[must_use]
     pub fn get(&self, name: &str) -> Option<&TensorEntry> {
-        self.ckpt.get(name)
+        self.ckpt.get(self.resolve_name(name))
     }
 
-    /// Returns `true` if tensor `name` exists in any shard.
+    /// Returns `true` if tensor `name` (or its canonical alias) exists in any shard.
     #[inline]
     #[must_use]
     pub fn contains(&self, name: &str) -> bool {
-        self.ckpt.get(name).is_some()
+        self.get(name).is_some()
     }
 
     /// Borrows the raw mapped bytes of `entry`.
@@ -438,8 +489,9 @@ pub fn load_bf16_tensor<A: DeviceAllocator>(
     let entry = index
         .get(name)
         .with_context(|| format!("missing tensor `{name}`"))?;
+    let resolved = index.resolve_name(name);
     if entry.dtype == Dtype::BF16 {
-        let bytes = parse_bf16_bytes(index.checkpoint(), name, expected_shape)?;
+        let bytes = parse_bf16_bytes(index.checkpoint(), resolved, expected_shape)?;
         return alloc.upload_bytes(bytes);
     }
     let converted = read_tensor_as_bf16_bytes(index, name, expected_shape, 0.0)?;
@@ -454,7 +506,8 @@ pub fn load_nvfp4_linear<A: DeviceAllocator>(
     out_dim: usize,
     in_dim: usize,
 ) -> Result<Nvfp4Linear<A::Buf>> {
-    let raw = parse_nvfp4_slices(index.checkpoint(), base_name, out_dim, in_dim)?;
+    let raw_base = index.resolve_base(base_name);
+    let raw = parse_nvfp4_slices(index.checkpoint(), &raw_base, out_dim, in_dim)?;
     Ok(Nvfp4Linear {
         w_u8: alloc.upload_bytes(raw.weight)?,
         sc_u8: alloc.upload_bytes(raw.scale)?,
@@ -741,7 +794,8 @@ pub fn load_weight_matrix_sharded<A: DeviceAllocator>(
                     "NVFP4 Col shard `{base}` requires 16-element alignment (got c0={c0}, local_in={local_in})"
                 );
             }
-            let raw = parse_nvfp4_slices(index.checkpoint(), base, out_dim, in_dim)?;
+            let raw_base = index.resolve_base(base);
+            let raw = parse_nvfp4_slices(index.checkpoint(), &raw_base, out_dim, in_dim)?;
             let w_bytes = slice_2d_bytes(raw.weight, in_dim / 2, r0, r1, c0 / 2, c1 / 2);
             let s_bytes = slice_2d_bytes(raw.scale, in_dim / 16, r0, r1, c0 / 16, c1 / 16);
             Ok(LinearWeight::Nvfp4(Nvfp4Linear {
@@ -1053,7 +1107,8 @@ pub fn load_stacked_expert_weights_sharded<A: DeviceAllocator>(
                     .expert_prefix(layer_idx, e)
                     .context("MoE expert prefix")?;
                 let base = format!("{ep}.{proj_suffix}");
-                let raw = parse_nvfp4_slices(index.checkpoint(), &base, out_dim, in_dim)?;
+                let raw_base = index.resolve_base(&base);
+                let raw = parse_nvfp4_slices(index.checkpoint(), &raw_base, out_dim, in_dim)?;
                 if let Some(prev) = shared_gs2 {
                     ensure!(
                         (raw.gs2 - prev).abs() <= 1e-6 * prev.abs().max(1.0),
@@ -1354,6 +1409,189 @@ pub fn load_target_layer_weights_sharded<A: DeviceAllocator>(
                 norm_w: alloc.upload_bytes(&norm_w_bytes)?,
             })
         }
+        MixerSpec::Gdp {
+            n_qk_heads,
+            n_v_heads,
+            qk_head_dim,
+            v_head_dim,
+            conv_kernel_size,
+            num_householder,
+        } => {
+            ensure!(
+                !tp.is_sharded(),
+                "load_target_layer_weights_sharded: tensor parallelism (world_size={}) is not supported for MixerSpec::Gdp at layer {layer_idx}",
+                tp.world_size
+            );
+            let q_dim = n_qk_heads * qk_head_dim;
+            let k_dim = n_qk_heads * num_householder * qk_head_dim;
+            let v_dim = n_v_heads * num_householder * v_head_dim;
+            let conv_dim = q_dim + k_dim + v_dim;
+            let out_dim = n_v_heads * v_head_dim;
+            let db_dim = n_v_heads * (1 + num_householder);
+            let bp = scheme.hc_prefix.as_deref().map_or_else(
+                || format!("blocks.{layer_idx}"),
+                |t| {
+                    t.replace("{prefix}", &scheme.prefix)
+                        .replace("{layer}", &layer_idx.to_string())
+                },
+            );
+            let wqkv_gate = load_concat_bf16_linear(
+                index,
+                alloc,
+                &[
+                    (&format!("{bp}.self_attn.wq.weight"), q_dim),
+                    (&format!("{bp}.self_attn.wk.weight"), k_dim),
+                    (&format!("{bp}.self_attn.wv.weight"), v_dim),
+                    (&format!("{bp}.self_attn.wo_gate.weight"), out_dim),
+                ],
+                h,
+            )?;
+            let w_decay_beta = load_concat_bf16_linear(
+                index,
+                alloc,
+                &[
+                    (&format!("{bp}.self_attn.w_decay.weight"), *n_v_heads),
+                    (
+                        &format!("{bp}.self_attn.w_beta.weight"),
+                        n_v_heads * num_householder,
+                    ),
+                ],
+                h,
+            )?;
+            let mut conv_bytes = Vec::with_capacity(conv_dim * conv_kernel_size * 2);
+            for (cname, cdim) in [
+                (format!("{bp}.self_attn.q_conv1d.weight"), q_dim),
+                (format!("{bp}.self_attn.k_conv1d.weight"), k_dim),
+                (format!("{bp}.self_attn.v_conv1d.weight"), v_dim),
+            ] {
+                let entry = index
+                    .get(&cname)
+                    .with_context(|| format!("missing GDP conv1d tensor `{cname}`"))?;
+                let raw = if entry.shape == [cdim, 1, *conv_kernel_size] {
+                    read_tensor_as_bf16_bytes(index, &cname, &[cdim, 1, *conv_kernel_size], 0.0)?
+                } else {
+                    read_tensor_as_bf16_bytes(index, &cname, &[cdim, *conv_kernel_size], 0.0)?
+                };
+                conv_bytes.extend_from_slice(&raw);
+            }
+            let a_log_bytes = read_tensor_as_f32_bytes(
+                index,
+                &format!("{bp}.self_attn.A_log"),
+                &[&[*n_v_heads]],
+                |v| v,
+            )?;
+            let dt_bias_bytes = read_tensor_as_f32_bytes(
+                index,
+                &format!("{bp}.self_attn.dt_bias"),
+                &[&[*n_v_heads]],
+                |v| v,
+            )?;
+            let o_norm_w = load_bf16_vec(
+                index,
+                alloc,
+                &format!("{bp}.self_attn.o_norm.weight"),
+                out_dim,
+            )?;
+            let o_proj =
+                load_weight_matrix(index, alloc, &format!("{bp}.self_attn.o_proj"), h, out_dim)?;
+            let _ = db_dim;
+            GenericMixerWeights::Gdp(GenericGdpWeights {
+                wqkv_gate,
+                w_decay_beta,
+                conv_w: alloc.upload_bytes(&conv_bytes)?,
+                a_log: alloc.upload_bytes(&a_log_bytes)?,
+                dt_bias: alloc.upload_bytes(&dt_bias_bytes)?,
+                o_norm_w,
+                o_proj,
+            })
+        }
+        MixerSpec::SparseAttn {
+            kind: SparseAttnKind::Dsa,
+            n_q,
+            n_kv,
+            head_dim,
+            indexer_heads,
+            indexer_head_dim,
+            has_indexer,
+            ..
+        } => {
+            ensure!(
+                !tp.is_sharded(),
+                "load_target_layer_weights_sharded: tensor parallelism (world_size={}) is not supported for MixerSpec::SparseAttn(Dsa) at layer {layer_idx}",
+                tp.world_size
+            );
+            let q_w = n_q * head_dim;
+            let kv_w = n_kv * head_dim;
+            let bp = scheme.hc_prefix.as_deref().map_or_else(
+                || format!("blocks.{layer_idx}"),
+                |t| {
+                    t.replace("{prefix}", &scheme.prefix)
+                        .replace("{layer}", &layer_idx.to_string())
+                },
+            );
+            let wqkv = load_concat_bf16_linear(
+                index,
+                alloc,
+                &[
+                    (&format!("{bp}.self_attn.wq.weight"), q_w),
+                    (&format!("{bp}.self_attn.wk.weight"), kv_w),
+                    (&format!("{bp}.self_attn.wv.weight"), kv_w),
+                ],
+                h,
+            )?;
+            let o_proj =
+                load_weight_matrix(index, alloc, &format!("{bp}.self_attn.o_proj"), h, q_w)?;
+            let indexer = if *has_indexer {
+                let ip = format!("{bp}.self_attn.indexer");
+                let q_input_norm_w =
+                    load_bf16_vec(index, alloc, &format!("{ip}.q_input_norm.weight"), h)?;
+                let q_input_norm_b =
+                    load_bf16_vec(index, alloc, &format!("{ip}.q_input_norm.bias"), h)?;
+                let wq_b = load_weight_matrix(
+                    index,
+                    alloc,
+                    &format!("{ip}.wq_b"),
+                    indexer_heads * indexer_head_dim,
+                    h,
+                )?;
+                let wk_weights_proj = load_concat_bf16_linear(
+                    index,
+                    alloc,
+                    &[
+                        (&format!("{ip}.wk.weight"), *indexer_head_dim),
+                        (&format!("{ip}.weights_proj.weight"), *indexer_heads),
+                    ],
+                    h,
+                )?;
+                let k_norm_w = load_bf16_vec(
+                    index,
+                    alloc,
+                    &format!("{ip}.k_norm.weight"),
+                    *indexer_head_dim,
+                )?;
+                let k_norm_b = load_bf16_vec(
+                    index,
+                    alloc,
+                    &format!("{ip}.k_norm.bias"),
+                    *indexer_head_dim,
+                )?;
+                Some(GenericDsaIndexerWeights {
+                    q_input_norm_w,
+                    q_input_norm_b,
+                    wq_b,
+                    wk_weights_proj,
+                    k_norm_w,
+                    k_norm_b,
+                })
+            } else {
+                None
+            };
+            GenericMixerWeights::SparseDsa(GenericDsaWeights {
+                wqkv,
+                o_proj,
+                indexer,
+            })
+        }
         other => {
             bail!(
                 "load_target_layer_weights_sharded does not support mixer {other:?} at layer {layer_idx}"
@@ -1435,8 +1673,16 @@ pub fn load_target_layer_weights_sharded<A: DeviceAllocator>(
             expert_intermediate_size,
             shared_experts,
             shared_intermediate_size,
+            latent_dim,
             ..
         }) => {
+            let bp = scheme.hc_prefix.as_deref().map_or_else(
+                || format!("blocks.{layer_idx}"),
+                |t| {
+                    t.replace("{prefix}", &scheme.prefix)
+                        .replace("{layer}", &layer_idx.to_string())
+                },
+            );
             let router_base = scheme
                 .router_name(layer_idx)
                 .context("MoE layer requires WeightNameScheme.router")?;
@@ -1449,12 +1695,70 @@ pub fn load_target_layer_weights_sharded<A: DeviceAllocator>(
                 tp,
                 ShardAxis::Replicated,
             )?;
-            let bias_name = format!("{router_base}.e_score_correction_bias");
-            let router_bias = if index.contains(&bias_name) {
-                let bytes = read_tensor_as_f32_bytes(index, &bias_name, &[&[*num_experts]], |v| v)?;
+            let bias_name_hf = format!("{router_base}.e_score_correction_bias");
+            let bias_name_m5 = format!("{bp}.mlp.router_biases");
+            let router_bias = if index.contains(&bias_name_hf) {
+                let bytes =
+                    read_tensor_as_f32_bytes(index, &bias_name_hf, &[&[*num_experts]], |v| v)?;
+                alloc.upload_bytes(&bytes)?
+            } else if index.contains(&bias_name_m5) {
+                let bytes =
+                    read_tensor_as_f32_bytes(index, &bias_name_m5, &[&[*num_experts]], |v| v)?;
                 alloc.upload_bytes(&bytes)?
             } else {
                 alloc.alloc_zeros(*num_experts * 4)?
+            };
+
+            let (shortcut_read, shortcut_norm_w) = if full_spec.residual_streams > 1 {
+                let sr = load_logit4(
+                    index,
+                    &format!("{bp}.mlp.shortcut_wide_residual.read_logit"),
+                    full_spec.residual_streams,
+                )?;
+                let sn = load_bf16_vec(index, alloc, &format!("{bp}.mlp.shortcut_norm.weight"), h)?;
+                (Some(sr), Some(sn))
+            } else {
+                (None, None)
+            };
+
+            let (latent_down, latent_norm_w, latent_up, expert_in_dim) =
+                if let Some(ld) = *latent_dim {
+                    ensure!(
+                        !tp.is_sharded(),
+                        "latent MoE at layer {layer_idx} does not yet support TP sharding"
+                    );
+                    let down = load_weight_matrix(
+                        index,
+                        alloc,
+                        &format!("{bp}.mlp.routed_expert_down_proj"),
+                        ld,
+                        h,
+                    )?;
+                    let lnorm = load_bf16_vec(
+                        index,
+                        alloc,
+                        &format!("{bp}.mlp.routed_expert_norm.weight"),
+                        ld,
+                    )?;
+                    let up = load_weight_matrix(
+                        index,
+                        alloc,
+                        &format!("{bp}.mlp.routed_expert_up_proj"),
+                        h,
+                        ld,
+                    )?;
+                    (Some(down), Some(lnorm), Some(up), ld)
+                } else {
+                    (None, None, None, h)
+                };
+
+            let first_exp = scheme
+                .expert_prefix(layer_idx, 0)
+                .context("MoE layer requires WeightNameScheme.experts")?;
+            let (up_suf, down_suf) = if index.contains(&format!("{first_exp}.w1.weight")) {
+                ("w1", "w2")
+            } else {
+                ("up_proj", "down_proj")
             };
             let expert_up_slab = load_stacked_expert_weights_sharded(
                 index,
@@ -1462,9 +1766,9 @@ pub fn load_target_layer_weights_sharded<A: DeviceAllocator>(
                 scheme,
                 layer_idx,
                 *num_experts,
-                "up_proj",
+                up_suf,
                 *expert_intermediate_size,
-                h,
+                expert_in_dim,
                 tp,
                 ShardAxis::Row,
             )?;
@@ -1474,8 +1778,8 @@ pub fn load_target_layer_weights_sharded<A: DeviceAllocator>(
                 scheme,
                 layer_idx,
                 *num_experts,
-                "down_proj",
-                h,
+                down_suf,
+                expert_in_dim,
                 *expert_intermediate_size,
                 tp,
                 ShardAxis::Col,
@@ -1484,10 +1788,15 @@ pub fn load_target_layer_weights_sharded<A: DeviceAllocator>(
                 let sp = scheme
                     .shared_expert_prefix(layer_idx)
                     .context("MoE shared_experts > 0 requires WeightNameScheme.shared_experts")?;
+                let (sh_up_suf, sh_down_suf) = if index.contains(&format!("{sp}.w1.weight")) {
+                    ("w1", "w2")
+                } else {
+                    ("up_proj", "down_proj")
+                };
                 let su = load_weight_matrix_sharded(
                     index,
                     alloc,
-                    &format!("{sp}.up_proj"),
+                    &format!("{sp}.{sh_up_suf}"),
                     *shared_intermediate_size,
                     h,
                     tp,
@@ -1496,7 +1805,7 @@ pub fn load_target_layer_weights_sharded<A: DeviceAllocator>(
                 let sd = load_weight_matrix_sharded(
                     index,
                     alloc,
-                    &format!("{sp}.down_proj"),
+                    &format!("{sp}.{sh_down_suf}"),
                     h,
                     *shared_intermediate_size,
                     tp,
@@ -1507,8 +1816,13 @@ pub fn load_target_layer_weights_sharded<A: DeviceAllocator>(
                 (None, None)
             };
             Some(GenericFfnWeights::Moe(GenericMoeWeights {
+                shortcut_read,
+                shortcut_norm_w,
                 router_w,
                 router_bias,
+                latent_down,
+                latent_norm_w,
+                latent_up,
                 expert_up_slab,
                 expert_down_slab,
                 shared_up,
@@ -1517,11 +1831,64 @@ pub fn load_target_layer_weights_sharded<A: DeviceAllocator>(
         }
     };
 
+    let (attn_wide, ffn_wide) = if full_spec.residual_streams > 1 {
+        let bp = scheme.hc_prefix.as_deref().map_or_else(
+            || format!("blocks.{layer_idx}"),
+            |t| {
+                t.replace("{prefix}", &scheme.prefix)
+                    .replace("{layer}", &layer_idx.to_string())
+            },
+        );
+        let aw = WideConnLogits {
+            read: load_logit4(
+                index,
+                &format!("{bp}.attention_wide_residual.read_logit"),
+                full_spec.residual_streams,
+            )?,
+            write: load_logit4(
+                index,
+                &format!("{bp}.attention_wide_residual.write_logit"),
+                full_spec.residual_streams,
+            )?,
+            retention: load_logit4(
+                index,
+                &format!("{bp}.attention_wide_residual.retention_logit"),
+                full_spec.residual_streams,
+            )?,
+        };
+        let fw = if layer.ffn.is_some() {
+            Some(WideConnLogits {
+                read: load_logit4(
+                    index,
+                    &format!("{bp}.ffn_wide_residual.read_logit"),
+                    full_spec.residual_streams,
+                )?,
+                write: load_logit4(
+                    index,
+                    &format!("{bp}.ffn_wide_residual.write_logit"),
+                    full_spec.residual_streams,
+                )?,
+                retention: load_logit4(
+                    index,
+                    &format!("{bp}.ffn_wide_residual.retention_logit"),
+                    full_spec.residual_streams,
+                )?,
+            })
+        } else {
+            None
+        };
+        (Some(aw), fw)
+    } else {
+        (None, None)
+    };
+
     Ok(GenericLayerWeights {
         input_norm,
         post_attn_norm,
         pre_ffn_norm,
         post_ffn_norm,
+        attn_wide,
+        ffn_wide,
         mixer,
         ffn,
     })
@@ -1697,15 +2064,42 @@ pub fn load_dflash2_base_weights<A: DeviceAllocator>(
     })
 }
 
-/// Uploads the four static AbsVQ codebooks onto `alloc` (shared by Mistral 5 CUDA & Metal).
-pub(crate) fn load_absvq_codebooks<A: DeviceAllocator>(
+/// Loads a 1D wide-residual logit vector (`[streams]`) padded to `[f32; 4]`.
+pub fn load_logit4(index: &ShardIndex, name: &str, streams: usize) -> Result<[f32; 4]> {
+    ensure!(
+        (1..=4).contains(&streams),
+        "wide-residual streams must be in 1..=4 (got {streams})"
+    );
+    let raw = read_tensor_as_f32_bytes(
+        index,
+        name,
+        &[&[streams], &[streams, 1], &[1, streams]],
+        |v| v,
+    )?;
+    let mut out = [0.0f32; 4];
+    for (i, chunk) in raw.as_chunks::<4>().0.iter().enumerate().take(streams) {
+        out[i] = f32::from_le_bytes(*chunk);
+    }
+    Ok(out)
+}
+
+/// Concatenates one or more `[rows_i, in_dim]` tensors into a single BF16 [`LinearWeight`].
+fn load_concat_bf16_linear<A: DeviceAllocator>(
+    index: &ShardIndex,
     alloc: &A,
-) -> Result<AbsVqCodebooks<A::Buf>> {
-    Ok(AbsVqCodebooks {
-        k4d_256: alloc.upload_bytes(ABSVQ_4D256_CB)?,
-        k8d_256: alloc.upload_bytes(ABSVQ_256_CB)?,
-        k8d_16: alloc.upload_bytes(ABSVQ_8D16_CB)?,
-        k8d_4096: alloc.upload_bytes(ABSVQ_4096_CB)?,
+    parts: &[(&str, usize)],
+    in_dim: usize,
+) -> Result<LinearWeight<A::Buf>> {
+    let total_rows: usize = parts.iter().map(|(_, r)| *r).sum();
+    let mut buf = Vec::with_capacity(total_rows * in_dim * 2);
+    for &(name, rows) in parts {
+        let bytes = read_tensor_as_bf16_bytes(index, name, &[rows, in_dim], 0.0)?;
+        buf.extend_from_slice(&bytes);
+    }
+    Ok(LinearWeight::Bf16 {
+        w: alloc.upload_bytes(&buf)?,
+        out_dim: total_rows,
+        in_dim,
     })
 }
 
@@ -1733,12 +2127,15 @@ impl HostEmbedTable {
         hidden_size: usize,
     ) -> Result<Self> {
         match index.detect_quant_format(base_name) {
-            Some(LinearQuantFormat::Nvfp4) => Ok(Self::Nvfp4(HostNvfp4Table::load(
-                index.checkpoint(),
-                base_name,
-                vocab_size,
-                hidden_size,
-            )?)),
+            Some(LinearQuantFormat::Nvfp4) => {
+                let raw_base = index.resolve_base(base_name);
+                Ok(Self::Nvfp4(HostNvfp4Table::load(
+                    index.checkpoint(),
+                    &raw_base,
+                    vocab_size,
+                    hidden_size,
+                )?))
+            }
             Some(LinearQuantFormat::Bf16) => {
                 let data = read_tensor_as_bf16_bytes(
                     index,

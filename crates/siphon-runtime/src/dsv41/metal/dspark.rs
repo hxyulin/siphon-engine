@@ -12,9 +12,9 @@ use super::weights::{
 };
 use super::{f32_slice_to_bf16_bits, u32_slice_as_bytes};
 use crate::dsv41::cpu::sigmoid_f32;
+use crate::dsv41::quant_manifest::Dsv41QuantManifest;
 use crate::dsv41::weights::SafetensorsShardIndex;
 use crate::dsv41::{DSparkDraftOutput, Dsv41Config};
-use crate::dsv41_pack::Dsv41QuantManifest;
 use crate::host_sampling::splitmix64;
 use crate::metal::device::{MetalBuffer, MetalCmdEncoder, MetalDevice};
 use crate::prompt_lookup::DEFAULT_TILE8_MAX_DRAFT;

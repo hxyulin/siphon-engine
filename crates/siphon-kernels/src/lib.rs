@@ -159,16 +159,18 @@ mod tests {
         assert_eq!(cuda_units.len(), 1);
         assert!(cuda_units[0].source_bytes > 1000);
 
-        // Metal (pure declarative Qwen4 + generic)
-        let metal_q4 = emit_sources(
-            &tmp.join("metal-q4"),
+        // Metal (canonical stdlib/core/ bundle)
+        let metal_core = emit_sources(
+            &tmp.join("metal-core"),
             &EngineTarget::Metal,
-            &ModelKernelProfile::Qwen4(Qwen4Profile::default()),
+            &ModelKernelProfile::MuseGlimmer(MuseGlimmerProfile::default()),
         )
-        .expect("emit metal q4");
-        assert_eq!(metal_q4.len(), 1);
-        assert_eq!(metal_q4[0].stem, "qwen4_metal");
-        assert!(metal_q4[0].source_bytes > 5000);
+        .expect("emit metal canonical core");
+        assert_eq!(metal_core.len(), 1);
+        assert_eq!(metal_core[0].stem, "muse_glimmer");
+        assert!(metal_core[0].source_bytes > 5000);
+        let core_src = fs::read_to_string(&metal_core[0].source_path).expect("read metal core");
+        assert!(core_src.contains("laminar_rmsnorm_bf16"));
 
         // Vulkan GLSL 4.60
         let vk_units =
@@ -208,21 +210,21 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn compiles_declarative_metal_library_on_macos() {
-        // Verify real end-to-end Metal `.metallib` JIT compilation of Qwen 4 declarative suite!
+        // Verify real end-to-end Metal `.metallib` JIT compilation of canonical `stdlib/core/`!
         let tmp = std::env::temp_dir().join(format!("siphon-kernels-metal-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         let cache = KernelJitCache::new(&tmp);
-        let profile = ModelKernelProfile::Qwen4(Qwen4Profile::default());
+        let profile = ModelKernelProfile::MuseGlimmer(MuseGlimmerProfile::default());
         let cold = cache
             .build_for_profile(&EngineTarget::Metal, &profile, true)
-            .expect("compile qwen4_metal.metallib via xcrun metal/metallib");
+            .expect("compile canonical core .metallib via xcrun metal/metallib");
         assert_eq!(cold.artifacts.len(), 1);
         assert_eq!(cold.cache_misses, 1);
         assert!(cold.artifacts[0].artifact_bytes > 1024);
 
         let warm = cache
             .build_for_profile(&EngineTarget::Metal, &profile, true)
-            .expect("warm cache hit for qwen4_metal.metallib");
+            .expect("warm cache hit for canonical core .metallib");
         assert_eq!(warm.cache_hits, 1);
         assert_eq!(warm.cache_misses, 0);
 

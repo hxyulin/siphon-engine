@@ -303,6 +303,101 @@ impl<B: DeviceBuffer> GenericMamba2Weights<B> {
     }
 }
 
+/// Up-to-4-stream wide residual connection logits for one sub-block (`ResidualSpec::Wide`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WideConnLogits {
+    /// Per-stream read logits (`sigmoid(read[s])`).
+    pub read: [f32; 4],
+    /// Per-stream write logits (`2.0 * sigmoid(write[s])`).
+    pub write: [f32; 4],
+    /// Per-stream retention logits (`1.0 - max_forget * sigmoid(-retention[s])`).
+    pub retention: [f32; 4],
+}
+
+/// Gated Delta Product (GDP) recurrent mixer weights for a [`siphon::MixerSpec::Gdp`] layer.
+pub struct GenericGdpWeights<B> {
+    /// Concatenated `[wq; wk; wv; wo_gate]` projection (`[conv_dim + out_dim, H]`).
+    pub wqkv_gate: LinearWeight<B>,
+    /// Concatenated `[w_decay; w_beta]` projection (`[n_v_heads * (1 + num_householder), H]`).
+    pub w_decay_beta: LinearWeight<B>,
+    /// Concatenated `[q_conv1d; k_conv1d; v_conv1d]` depthwise causal conv weights (`[conv_dim, K]` BF16).
+    pub conv_w: B,
+    /// Log-decay rates `A_log` in F32 (`[n_v_heads]`).
+    pub a_log: B,
+    /// Discretization bias `dt_bias` in F32 (`[n_v_heads]`).
+    pub dt_bias: B,
+    /// Mamba-2 gated RMSNorm weights `o_norm` in BF16 (`[n_v_heads * v_head_dim]`).
+    pub o_norm_w: B,
+    /// Output projection (`[H, n_v_heads * v_head_dim]`).
+    pub o_proj: LinearWeight<B>,
+}
+
+impl<B: DeviceBuffer> GenericGdpWeights<B> {
+    /// Total device bytes occupied by all GDP mixer weights.
+    #[inline]
+    pub fn byte_len(&self) -> usize {
+        self.wqkv_gate.byte_len()
+            + self.w_decay_beta.byte_len()
+            + self.conv_w.byte_len()
+            + self.a_log.byte_len()
+            + self.dt_bias.byte_len()
+            + self.o_norm_w.byte_len()
+            + self.o_proj.byte_len()
+    }
+}
+
+/// Lightning indexer weights for a DeepSeek Sparse Attention (`DSA`) layer.
+pub struct GenericDsaIndexerWeights<B> {
+    /// Pre-indexer query LayerNorm weight (`[H]` BF16).
+    pub q_input_norm_w: B,
+    /// Pre-indexer query LayerNorm bias (`[H]` BF16).
+    pub q_input_norm_b: B,
+    /// Indexer query projection (`[idx_heads * idx_dim, H]`).
+    pub wq_b: LinearWeight<B>,
+    /// Concatenated `[wk; weights_proj]` projection (`[idx_dim + idx_heads, H]`).
+    pub wk_weights_proj: LinearWeight<B>,
+    /// Indexer key LayerNorm weight (`[idx_dim]` BF16).
+    pub k_norm_w: B,
+    /// Indexer key LayerNorm bias (`[idx_dim]` BF16).
+    pub k_norm_b: B,
+}
+
+impl<B: DeviceBuffer> GenericDsaIndexerWeights<B> {
+    /// Total device bytes occupied by all DSA indexer weights.
+    #[inline]
+    pub fn byte_len(&self) -> usize {
+        self.q_input_norm_w.byte_len()
+            + self.q_input_norm_b.byte_len()
+            + self.wq_b.byte_len()
+            + self.wk_weights_proj.byte_len()
+            + self.k_norm_w.byte_len()
+            + self.k_norm_b.byte_len()
+    }
+}
+
+/// DeepSeek Sparse Attention (`DSA`) MQA mixer weights for [`siphon::MixerSpec::SparseAttn`].
+pub struct GenericDsaWeights<B> {
+    /// Concatenated `[wq; wk; wv]` projection (`[(n_q + 2 * n_kv) * head_dim, H]`).
+    pub wqkv: LinearWeight<B>,
+    /// Output projection (`[H, n_q * head_dim]`).
+    pub o_proj: LinearWeight<B>,
+    /// Optional lightning indexer weights (present when `has_indexer == true`).
+    pub indexer: Option<GenericDsaIndexerWeights<B>>,
+}
+
+impl<B: DeviceBuffer> GenericDsaWeights<B> {
+    /// Total device bytes occupied by all DSA mixer weights.
+    #[inline]
+    pub fn byte_len(&self) -> usize {
+        self.wqkv.byte_len()
+            + self.o_proj.byte_len()
+            + self
+                .indexer
+                .as_ref()
+                .map_or(0, GenericDsaIndexerWeights::byte_len)
+    }
+}
+
 /// Sequence-mixing operator weights for one generic decoder layer.
 pub enum GenericMixerWeights<B> {
     /// No sequence mixer (pure FFN / MoE block, e.g. Nemotron-H `E` / `-` layers).
@@ -311,6 +406,10 @@ pub enum GenericMixerWeights<B> {
     GqaAttn(GenericAttnWeights<B>),
     /// Mamba-2 State Space Model mixer weights.
     Mamba2(GenericMamba2Weights<B>),
+    /// Gated Delta Product (GDP) linear-attention mixer weights (Mistral 5).
+    Gdp(GenericGdpWeights<B>),
+    /// DeepSeek Sparse Attention (DSA) MQA + optional lightning indexer weights (Mistral 5).
+    SparseDsa(GenericDsaWeights<B>),
 }
 
 impl<B: DeviceBuffer> GenericMixerWeights<B> {
@@ -321,6 +420,8 @@ impl<B: DeviceBuffer> GenericMixerWeights<B> {
             Self::None => 0,
             Self::GqaAttn(a) => a.byte_len(),
             Self::Mamba2(m) => m.byte_len(),
+            Self::Gdp(g) => g.byte_len(),
+            Self::SparseDsa(d) => d.byte_len(),
         }
     }
 }
@@ -388,13 +489,23 @@ impl<B: DeviceBuffer> StackedExpertWeights<B> {
 
 /// Sparse Mixture-of-Experts FFN weights with contiguous stacked routed-expert slabs.
 pub struct GenericMoeWeights<B> {
+    /// Optional pre-mixer shortcut read logits for wide-residual MoE (Mistral 5).
+    pub shortcut_read: Option<[f32; 4]>,
+    /// Optional pre-mixer shortcut RMSNorm weight (`[H]` BF16, Mistral 5).
+    pub shortcut_norm_w: Option<B>,
     /// Router projection (`[num_experts, H]`).
     pub router_w: LinearWeight<B>,
     /// Sigmoid score correction bias in F32 (`[num_experts]`).
     pub router_bias: B,
-    /// Stacked routed-expert up/w1 projection (`[num_experts, expert_inter, H]`).
+    /// Optional latent bottleneck down-projection (`[latent_dim, H]`, Mistral 5).
+    pub latent_down: Option<LinearWeight<B>>,
+    /// Optional post-expert latent RMSNorm weight (`[latent_dim]` BF16, Mistral 5).
+    pub latent_norm_w: Option<B>,
+    /// Optional latent bottleneck up-projection (`[H, latent_dim]`, Mistral 5).
+    pub latent_up: Option<LinearWeight<B>>,
+    /// Stacked routed-expert up/w1 projection (`[num_experts, expert_inter, expert_in]`).
     pub expert_up_slab: StackedExpertWeights<B>,
-    /// Stacked routed-expert down/w2 projection (`[num_experts, H, expert_inter]`).
+    /// Stacked routed-expert down/w2 projection (`[num_experts, expert_in, expert_inter]`).
     pub expert_down_slab: StackedExpertWeights<B>,
     /// Optional shared-expert up projection (`[shared_inter, H]`).
     pub shared_up: Option<LinearWeight<B>>,
@@ -406,8 +517,17 @@ impl<B: DeviceBuffer> GenericMoeWeights<B> {
     /// Total device bytes occupied by all MoE router, routed-expert, and shared-expert weights.
     #[inline]
     pub fn byte_len(&self) -> usize {
-        self.router_w.byte_len()
+        self.shortcut_norm_w
+            .as_ref()
+            .map_or(0, DeviceBuffer::byte_len)
+            + self.router_w.byte_len()
             + self.router_bias.byte_len()
+            + self.latent_down.as_ref().map_or(0, LinearWeight::byte_len)
+            + self
+                .latent_norm_w
+                .as_ref()
+                .map_or(0, DeviceBuffer::byte_len)
+            + self.latent_up.as_ref().map_or(0, LinearWeight::byte_len)
             + self.expert_up_slab.byte_len()
             + self.expert_down_slab.byte_len()
             + self.shared_up.as_ref().map_or(0, LinearWeight::byte_len)
@@ -445,7 +565,11 @@ pub struct GenericLayerWeights<B> {
     pub pre_ffn_norm: Option<B>,
     /// Optional post-FFN `RMSNorm` weight (`[H]` BF16, Gemma 2/3 & Muse Glimmer).
     pub post_ffn_norm: Option<B>,
-    /// Sequence mixer weights (`None`, `GqaAttn`, or `Mamba2`).
+    /// Optional wide-residual connection logits for the mixer sub-block (`ResidualSpec::Wide`).
+    pub attn_wide: Option<WideConnLogits>,
+    /// Optional wide-residual connection logits for the FFN sub-block (`ResidualSpec::Wide`).
+    pub ffn_wide: Option<WideConnLogits>,
+    /// Sequence mixer weights (`None`, `GqaAttn`, `Mamba2`, `Gdp`, or `SparseDsa`).
     pub mixer: GenericMixerWeights<B>,
     /// Optional feed-forward weights (`Dense` or `Moe`).
     pub ffn: Option<GenericFfnWeights<B>>,
@@ -568,6 +692,26 @@ pub enum LayerKvCache<B> {
         /// Byte size of one batch slot in `ssm`.
         ssm_slot_bytes: usize,
     },
+    /// Per-slot Gated Delta Product (GDP) recurrent depthwise conv1d + DeltaRule state (`F32`).
+    GdpState {
+        /// Per-slot conv1d rolling history (`[max_batch, conv_dim, conv_kernel - 1]` F32).
+        conv: B,
+        /// Per-slot DeltaRule recurrent state (`[max_batch, n_v_heads, v_head_dim, qk_head_dim]` F32).
+        ssm: B,
+        /// Byte size of one batch slot in `conv`.
+        conv_slot_bytes: usize,
+        /// Byte size of one batch slot in `ssm`.
+        ssm_slot_bytes: usize,
+    },
+    /// Shared global linear `BF16` KV cache + optional lightning indexer key cache (`DSA`).
+    DsaBf16 {
+        /// Key slab buffer (`[capacity, n_kv, head_dim]` BF16).
+        k: B,
+        /// Value slab buffer (`[capacity, n_kv, head_dim]` BF16).
+        v: B,
+        /// Optional lightning indexer key cache (`[capacity, idx_dim]` BF16).
+        idx_k: Option<B>,
+    },
 }
 
 impl<B: DeviceBuffer> LayerKvCache<B> {
@@ -583,7 +727,12 @@ impl<B: DeviceBuffer> LayerKvCache<B> {
                 v_u8,
                 v_sc,
             } => k_u8.byte_len() + k_sc.byte_len() + v_u8.byte_len() + v_sc.byte_len(),
-            Self::Mamba2State { conv, ssm, .. } => conv.byte_len() + ssm.byte_len(),
+            Self::Mamba2State { conv, ssm, .. } | Self::GdpState { conv, ssm, .. } => {
+                conv.byte_len() + ssm.byte_len()
+            }
+            Self::DsaBf16 { k, v, idx_k } => {
+                k.byte_len() + v.byte_len() + idx_k.as_ref().map_or(0, DeviceBuffer::byte_len)
+            }
         }
     }
 }

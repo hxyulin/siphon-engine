@@ -440,6 +440,20 @@ impl ModelKernelProfile {
                 kv_enc,
                 ..
             } => Some((*n_q, *n_kv, *head_dim, pos_enc.clone(), *kv_enc)),
+            MixerSpec::Mla {
+                n_q,
+                kv_lora_rank,
+                qk_rope_head_dim,
+                pos_enc,
+                kv_enc,
+                ..
+            } => Some((
+                *n_q,
+                1,
+                kv_lora_rank + qk_rope_head_dim,
+                pos_enc.clone(),
+                *kv_enc,
+            )),
             _ => None,
         });
 

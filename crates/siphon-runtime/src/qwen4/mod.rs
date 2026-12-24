@@ -10,7 +10,6 @@ pub mod model;
 mod mtp_adaptive;
 mod ple_io;
 mod prefix_cache;
-mod prompt_lookup;
 pub mod vision;
 pub mod weights;
 

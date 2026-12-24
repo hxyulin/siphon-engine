@@ -43,7 +43,7 @@ pub const JIT_MANIFEST_SCHEMA_VERSION: u32 = 1;
 /// One compiled/cached artifact produced by [`KernelJitCache::build_for_profile`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CachedKernelArtifact {
-    /// Logical unit stem (e.g. `"laminar_qwen4"`, `"qwen4_metal"`).
+    /// Logical unit stem (e.g. `"laminar_qwen4"`, `"muse_glimmer"`).
     pub stem: String,
     /// Path to the emitted source file.
     pub source_path: PathBuf,

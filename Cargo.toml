@@ -4,6 +4,7 @@ members = [
     "crates/siphon",
     "crates/siphon-cli",
     "crates/siphon-kernels",
+    "crates/siphon-quant",
     "crates/siphon-runtime",
 ]
 
@@ -22,8 +23,8 @@ clap = { version = "4.6", features = ["derive", "wrap_help"] }
 cudarc = { version = "0.19", default-features = false, features = ["std", "driver", "nvrtc", "cublaslt", "dynamic-loading", "cuda-13000", "f16"] }
 half = "2"
 image = { version = "0.25.10", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
-laminar-core = { git = "https://github.com/hxyulin/laminar.git", rev = "563a2d781cfb49d70baf3b5bceba5949d3cb2dcb", default-features = false, features = ["reference-eval"] }
-laminar-runtime = { git = "https://github.com/hxyulin/laminar.git", rev = "563a2d781cfb49d70baf3b5bceba5949d3cb2dcb", default-features = false }
+laminar-core = { git = "https://github.com/hxyulin/laminar.git", rev = "3582fde1ba44aa76cc20959780a7038858b8a959", default-features = false, features = ["reference-eval"] }
+laminar-runtime = { git = "https://github.com/hxyulin/laminar.git", rev = "3582fde1ba44aa76cc20959780a7038858b8a959", default-features = false }
 libloading = "0.8"
 memmap2 = "0.9"
 safetensors = "0.8"
@@ -32,6 +33,7 @@ serde_json = "1"
 sha2 = "0.10.9"
 siphon = { package = "siphon-engine", version = "0.3.1", path = "crates/siphon" }
 siphon-kernels = { version = "0.3.1", path = "crates/siphon-kernels" }
+siphon-quant = { version = "0.3.1", path = "crates/siphon-quant" }
 siphon-runtime = { version = "0.3.1", path = "crates/siphon-runtime" }
 
 [workspace.lints.rust]

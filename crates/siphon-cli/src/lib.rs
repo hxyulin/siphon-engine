@@ -557,11 +557,6 @@ mod tests {
             Some("off")
         );
         assert!(!mm.get_flag("ldlq_joint_scale_refit"));
-        assert_eq!(
-            mm.get_one::<String>("ldlq_scale_distill")
-                .map(String::as_str),
-            Some("off")
-        );
         assert_eq!(mm.get_one::<usize>("ldlq_cal_tokens"), Some(&512));
         assert_eq!(mm.get_one::<usize>("max_tokens"), Some(&128));
 
@@ -583,8 +578,6 @@ mod tests {
                 "--output-gain-correction",
                 "hessian",
                 "--ldlq-joint-scale-refit",
-                "--ldlq-scale-distill",
-                "block-adam",
                 "--ldlq-cal-tokens",
                 "2048",
             ])
@@ -601,11 +594,6 @@ mod tests {
             Some("hessian")
         );
         assert!(plm.get_flag("ldlq_joint_scale_refit"));
-        assert_eq!(
-            plm.get_one::<String>("ldlq_scale_distill")
-                .map(String::as_str),
-            Some("block-adam")
-        );
         assert_eq!(plm.get_one::<usize>("ldlq_cal_tokens"), Some(&2048));
     }
 

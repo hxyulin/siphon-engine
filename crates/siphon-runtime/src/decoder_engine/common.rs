@@ -5,8 +5,8 @@ use std::path::Path;
 
 use anyhow::{Result, bail, ensure};
 use siphon::{
-    DecoderArchSpec, DecoderKvMode, FfnSpec, MixerSpec, NormKind, NormSpec, PosEncSpec, QkNormSpec,
-    SWA_RING_EXTRA, WeightNameScheme, arch_spec::TpShard,
+    DecoderArchSpec, DecoderKvMode, FfnSpec, MixerSpec, MoeActivation, NormKind, NormSpec,
+    PosEncSpec, QkNormSpec, SWA_RING_EXTRA, SparseAttnKind, WeightNameScheme, arch_spec::TpShard,
 };
 use siphon_kernels::CanonicalKvPrecision;
 
@@ -18,7 +18,7 @@ use crate::{
         LinearWeight,
     },
     weight_loader::{
-        DeviceAllocator, ShardIndex, load_bf16_vec, load_target_layer_weights_sharded,
+        DeviceAllocator, ShardIndex, load_bf16_vec, load_logit4, load_target_layer_weights_sharded,
         load_weight_matrix,
     },
 };
@@ -124,8 +124,21 @@ pub(super) struct DecoderDimSummary {
     pub max_moe_topk: usize,
     pub max_moe_inter: usize,
     pub max_shared_inter: usize,
+    pub max_moe_latent: usize,
+    pub max_gdp_qkv_stride: usize,
+    pub max_gdp_db_stride: usize,
+    pub max_gdp_out_dim: usize,
+    pub max_dsa_qkv_stride: usize,
+    pub max_dsa_out_dim: usize,
+    pub max_dsa_idx_heads: usize,
+    pub max_dsa_idx_dim: usize,
+    pub max_dsa_topk: usize,
     pub has_gqa: bool,
     pub has_mamba2: bool,
+    pub has_gdp: bool,
+    pub has_dsa: bool,
+    pub has_wide_residual: bool,
+    pub has_clamped_relu2: bool,
     pub has_moe: bool,
     pub has_weightless_128: bool,
     pub has_bf16_kv: bool,
@@ -163,6 +176,10 @@ impl DecoderDimSummary {
     /// Scans only `stage.start_layer..stage.end_layer` of `spec` to compute stage-local scratch
     /// dimensions and KV cache formats.
     #[must_use]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exhaustively aggregates dimensions across all MixerSpec and FfnSpec variants"
+    )]
     pub(super) fn from_spec_range(
         spec: &DecoderArchSpec,
         stage: StageRange,
@@ -182,8 +199,21 @@ impl DecoderDimSummary {
             max_moe_topk: 0,
             max_moe_inter: 0,
             max_shared_inter: 0,
+            max_moe_latent: 0,
+            max_gdp_qkv_stride: 0,
+            max_gdp_db_stride: 0,
+            max_gdp_out_dim: 0,
+            max_dsa_qkv_stride: 0,
+            max_dsa_out_dim: 0,
+            max_dsa_idx_heads: 0,
+            max_dsa_idx_dim: 0,
+            max_dsa_topk: 0,
             has_gqa: false,
             has_mamba2: false,
+            has_gdp: false,
+            has_dsa: false,
+            has_wide_residual: spec.residual_streams > 1,
+            has_clamped_relu2: false,
             has_moe: false,
             has_weightless_128: false,
             has_bf16_kv: false,
@@ -229,22 +259,70 @@ impl DecoderDimSummary {
                     s.max_mamba_conv_dim = s.max_mamba_conv_dim.max(conv_dim);
                     s.max_mamba_in_proj = s.max_mamba_in_proj.max(proj_dim);
                 }
+                MixerSpec::Gdp {
+                    n_qk_heads,
+                    n_v_heads,
+                    qk_head_dim,
+                    v_head_dim,
+                    num_householder,
+                    ..
+                } => {
+                    s.has_gdp = true;
+                    let q_dim = n_qk_heads * qk_head_dim;
+                    let k_dim = n_qk_heads * num_householder * qk_head_dim;
+                    let v_dim = n_v_heads * num_householder * v_head_dim;
+                    let out_dim = n_v_heads * v_head_dim;
+                    let qkv_stride = q_dim + k_dim + v_dim + out_dim;
+                    let db_stride = n_v_heads * (1 + num_householder);
+                    s.max_gdp_qkv_stride = s.max_gdp_qkv_stride.max(qkv_stride);
+                    s.max_gdp_db_stride = s.max_gdp_db_stride.max(db_stride);
+                    s.max_gdp_out_dim = s.max_gdp_out_dim.max(out_dim);
+                }
+                MixerSpec::SparseAttn {
+                    kind: SparseAttnKind::Dsa,
+                    n_q,
+                    n_kv,
+                    head_dim,
+                    top_k,
+                    indexer_heads,
+                    indexer_head_dim,
+                    has_indexer,
+                    ..
+                } => {
+                    s.has_dsa = true;
+                    s.has_bf16_kv = true;
+                    let q_w = n_q * head_dim;
+                    let kv_w = n_kv * head_dim;
+                    s.max_dsa_qkv_stride = s.max_dsa_qkv_stride.max(q_w + 2 * kv_w);
+                    s.max_dsa_out_dim = s.max_dsa_out_dim.max(q_w);
+                    s.max_dsa_topk = s.max_dsa_topk.max(top_k);
+                    if has_indexer {
+                        s.max_dsa_idx_heads = s.max_dsa_idx_heads.max(indexer_heads);
+                        s.max_dsa_idx_dim = s.max_dsa_idx_dim.max(indexer_head_dim);
+                    }
+                }
                 _ => {}
             }
             match lspec.ffn {
-                Some(
-                    FfnSpec::DenseSwiGlu { intermediate_size }
-                    | FfnSpec::DenseRelu2 {
-                        intermediate_size, ..
-                    },
-                ) => {
+                Some(FfnSpec::DenseSwiGlu { intermediate_size }) => {
                     s.max_inter = s.max_inter.max(intermediate_size);
+                }
+                Some(FfnSpec::DenseRelu2 {
+                    intermediate_size,
+                    tanh_clamp,
+                }) => {
+                    s.max_inter = s.max_inter.max(intermediate_size);
+                    if tanh_clamp.is_some() {
+                        s.has_clamped_relu2 = true;
+                    }
                 }
                 Some(FfnSpec::Moe {
                     num_experts,
                     top_k,
                     expert_intermediate_size,
                     shared_intermediate_size,
+                    latent_dim,
+                    activation,
                     ..
                 }) => {
                     s.has_moe = true;
@@ -252,6 +330,12 @@ impl DecoderDimSummary {
                     s.max_moe_topk = s.max_moe_topk.max(top_k);
                     s.max_moe_inter = s.max_moe_inter.max(expert_intermediate_size);
                     s.max_shared_inter = s.max_shared_inter.max(shared_intermediate_size);
+                    if let Some(ld) = latent_dim {
+                        s.max_moe_latent = s.max_moe_latent.max(ld);
+                    }
+                    if matches!(activation, MoeActivation::ClampedRelu2 { .. }) {
+                        s.has_clamped_relu2 = true;
+                    }
                     s.max_inter = s
                         .max_inter
                         .max(expert_intermediate_size)
@@ -261,6 +345,14 @@ impl DecoderDimSummary {
             }
         }
         s
+    }
+
+    /// Returns `true` if any Mistral 5 frontier operator (`Wide`, `Gdp`, `SparseAttn(Dsa)`, or
+    /// `ClampedRelu2`) is present in this stage.
+    #[inline]
+    #[must_use]
+    pub(super) const fn has_mistral5_ops(&self) -> bool {
+        self.has_wide_residual || self.has_gdp || self.has_dsa || self.has_clamped_relu2
     }
 
     /// Effective global KV cache mode after inspecting layer eligibility.
@@ -329,17 +421,22 @@ pub(super) fn open_decoder_checkpoint(
     model_dir: &Path,
     spec: &DecoderArchSpec,
 ) -> Result<(ShardIndex, WeightNameScheme)> {
-    let index = ShardIndex::open(model_dir)?;
+    let mut index = ShardIndex::open(model_dir)?;
+    if spec.arch_name == "mistral5" {
+        index.register_mistral5_aliases(model_dir)?;
+    }
     let pfx = index.detect_weight_prefix();
     let scheme = WeightNameScheme::for_arch(spec).with_prefix(pfx);
     Ok((index, scheme))
 }
 
 /// Core target decoder weights shared across all backends (`layers`, optional `final_norm`,
-/// and optional `lm_head` for pipeline stages without the tail).
+/// optional `final_read_logit` for wide residuals, and optional `lm_head` for pipeline stages
+/// without the tail).
 pub(super) struct LoadedDecoderWeights<B> {
     pub layers: Vec<GenericLayerWeights<B>>,
     pub final_norm: Option<B>,
+    pub final_read_logit: Option<[f32; 4]>,
     pub lm_head: Option<LinearWeight<B>>,
 }
 
@@ -400,17 +497,27 @@ pub(super) fn load_decoder_core_weights_sharded<A: DeviceAllocator>(
             index, alloc, full_spec, scheme, l, tp,
         )?);
     }
-    let (final_norm, lm_head) = if stage.has_lm_head {
+    let (final_norm, final_read_logit, lm_head) = if stage.has_lm_head {
         let final_norm = load_bf16_vec(index, alloc, &scheme.final_norm_name(), h)?;
+        let final_read_logit = if full_spec.residual_streams > 1 {
+            Some(load_logit4(
+                index,
+                "wide_residual_readout.read_logit",
+                full_spec.residual_streams,
+            )?)
+        } else {
+            None
+        };
         let lm_head_base = resolve_lm_head_base(index, full_spec, scheme)?;
         let lm_head = load_weight_matrix(index, alloc, &lm_head_base, full_spec.vocab, h)?;
-        (Some(final_norm), Some(lm_head))
+        (Some(final_norm), final_read_logit, Some(lm_head))
     } else {
-        (None, None)
+        (None, None, None)
     };
     Ok(LoadedDecoderWeights {
         layers,
         final_norm,
+        final_read_logit,
         lm_head,
     })
 }
@@ -446,6 +553,16 @@ pub(super) struct DecoderScratchSizes {
     pub moe_topk_bytes: usize,
     pub moe_expert_hidden_bytes: usize,
     pub moe_shared_bytes: usize,
+    pub moe_latent_bytes: usize,
+    pub wide_streams_bytes: usize,
+    pub wide_normed2_bytes: usize,
+    pub gdp_qkv_bytes: usize,
+    pub gdp_db_bytes: usize,
+    pub mixer_tmp_bytes: usize,
+    pub dsa_idx_q_norm_bytes: usize,
+    pub dsa_idx_q_bytes: usize,
+    pub dsa_idx_kw_bytes: usize,
+    pub dsa_topk_bytes: usize,
     pub logits_bf16_bytes: usize,
     pub logits_f32_bytes: usize,
 }
@@ -489,6 +606,32 @@ impl DecoderScratchSizes {
             } else {
                 min_buf_bytes
             },
+            moe_latent_bytes: (max_chunk * dims.max_moe_latent * 2).max(min_buf_bytes),
+            wide_streams_bytes: if dims.has_wide_residual {
+                max_chunk * spec.residual_streams * h * 4
+            } else {
+                min_buf_bytes
+            },
+            wide_normed2_bytes: if dims.has_wide_residual {
+                max_chunk * h * 2
+            } else {
+                min_buf_bytes
+            },
+            gdp_qkv_bytes: (max_chunk * dims.max_gdp_qkv_stride.max(dims.max_dsa_qkv_stride) * 2)
+                .max(min_buf_bytes),
+            gdp_db_bytes: (max_chunk * dims.max_gdp_db_stride * 2).max(min_buf_bytes),
+            mixer_tmp_bytes: (max_chunk * dims.max_gdp_out_dim.max(dims.max_dsa_out_dim) * 2)
+                .max(min_buf_bytes),
+            dsa_idx_q_norm_bytes: if dims.has_dsa {
+                max_chunk * h * 2
+            } else {
+                min_buf_bytes
+            },
+            dsa_idx_q_bytes: (max_chunk * dims.max_dsa_idx_heads * dims.max_dsa_idx_dim * 2)
+                .max(min_buf_bytes),
+            dsa_idx_kw_bytes: (max_chunk * (dims.max_dsa_idx_dim + dims.max_dsa_idx_heads) * 2)
+                .max(min_buf_bytes),
+            dsa_topk_bytes: (max_chunk * dims.max_dsa_topk * 4).max(min_buf_bytes),
             logits_bf16_bytes: if has_lm_head && need_bf16_logits {
                 logit_rows * spec.vocab * 2
             } else {
@@ -542,6 +685,10 @@ pub(super) fn decoder_weight_bytes<B: DeviceBuffer>(
 
 /// Allocates per-layer SWA BF16, global BF16/NVFP4 KV caches, and Mamba-2 recurrent states for
 /// `stage.start_layer..stage.end_layer` onto `alloc`, returning `(kv_caches, total_kv_bytes)`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "allocates per-mixer KV and recurrent caches across all MixerSpec variants"
+)]
 pub(super) fn allocate_layer_kv_caches<A: DeviceAllocator>(
     spec: &DecoderArchSpec,
     alloc: &A,
@@ -613,6 +760,55 @@ pub(super) fn allocate_layer_kv_caches<A: DeviceAllocator>(
                     ssm_slot_bytes,
                 });
             }
+            MixerSpec::Gdp {
+                n_qk_heads,
+                n_v_heads,
+                qk_head_dim,
+                v_head_dim,
+                conv_kernel_size,
+                num_householder,
+            } => {
+                let q_dim = n_qk_heads * qk_head_dim;
+                let k_dim = n_qk_heads * num_householder * qk_head_dim;
+                let v_dim = n_v_heads * num_householder * v_head_dim;
+                let conv_dim = q_dim + k_dim + v_dim;
+                let state_len = conv_kernel_size.saturating_sub(1);
+                let conv_slot_bytes = (conv_dim * state_len * 4).max(4);
+                let ssm_slot_bytes = (n_v_heads * v_head_dim * qk_head_dim * 4).max(4);
+                let total_conv = conv_slot_bytes * max_batch;
+                let total_ssm = ssm_slot_bytes * max_batch;
+                kv_bytes += total_conv + total_ssm;
+                kv_caches.push(LayerKvCache::GdpState {
+                    conv: alloc.alloc_zeros(total_conv)?,
+                    ssm: alloc.alloc_zeros(total_ssm)?,
+                    conv_slot_bytes,
+                    ssm_slot_bytes,
+                });
+            }
+            MixerSpec::SparseAttn {
+                kind: SparseAttnKind::Dsa,
+                n_kv,
+                head_dim,
+                indexer_head_dim,
+                has_indexer,
+                ..
+            } => {
+                let kv_w = n_kv * head_dim;
+                let bytes = sizing.capacity * kv_w * 2;
+                kv_bytes += bytes * 2;
+                let idx_k = if has_indexer {
+                    let idx_bytes = sizing.capacity * indexer_head_dim * 2;
+                    kv_bytes += idx_bytes;
+                    Some(alloc.alloc_zeros(idx_bytes)?)
+                } else {
+                    None
+                };
+                kv_caches.push(LayerKvCache::DsaBf16 {
+                    k: alloc.alloc_zeros(bytes)?,
+                    v: alloc.alloc_zeros(bytes)?,
+                    idx_k,
+                });
+            }
             ref other => {
                 bail!("allocate_layer_kv_caches does not support mixer {other:?}")
             }
@@ -656,13 +852,19 @@ pub(super) fn swa_snapshot_layout<B>(
     (swa_layers, swa_slot_bytes)
 }
 
-/// Returns per-Mamba-2-layer `(conv_slot_bytes, ssm_slot_bytes)` for `LayerKvCache` prefix snapshots.
+/// Returns per-recurrent-layer (`Mamba2State` or `GdpState`) `(conv_slot_bytes, ssm_slot_bytes)`
+/// for `LayerKvCache` prefix snapshots.
 #[must_use]
 pub(super) fn mamba_snapshot_layout<B>(kv_caches: &[LayerKvCache<B>]) -> Vec<(usize, usize)> {
     kv_caches
         .iter()
         .filter_map(|c| match c {
             LayerKvCache::Mamba2State {
+                conv_slot_bytes,
+                ssm_slot_bytes,
+                ..
+            }
+            | LayerKvCache::GdpState {
                 conv_slot_bytes,
                 ssm_slot_bytes,
                 ..
@@ -706,6 +908,12 @@ where
                 swa_idx += 1;
             }
             LayerKvCache::Mamba2State {
+                conv,
+                ssm,
+                conv_slot_bytes,
+                ssm_slot_bytes,
+            }
+            | LayerKvCache::GdpState {
                 conv,
                 ssm,
                 conv_slot_bytes,
@@ -756,6 +964,12 @@ where
                 swa_idx += 1;
             }
             LayerKvCache::Mamba2State {
+                conv,
+                ssm,
+                conv_slot_bytes,
+                ssm_slot_bytes,
+            }
+            | LayerKvCache::GdpState {
                 conv,
                 ssm,
                 conv_slot_bytes,

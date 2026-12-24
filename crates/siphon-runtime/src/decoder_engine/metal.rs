@@ -15,7 +15,7 @@ use std::{
 use anyhow::{Context as _, Result, bail, ensure};
 use siphon::{
     DecoderArchSpec, DecoderKvMode, FfnSpec, MAX_ATTN_PART_SLOTS, MixerSpec, MoeActivation,
-    PosEncSpec, QkNormSpec, RouterKind, SamplingParams,
+    PosEncSpec, QkNormSpec, RouterKind, SamplingParams, SparseAttnKind,
 };
 use siphon_kernels::{
     CanonicalBundleSpec, CanonicalWeightPrecision,
@@ -65,6 +65,8 @@ use super::common::{
     resolve_prefill_chunk, resolve_stage, restore_layer_kv_snapshot_from_host, swa_snapshot_layout,
 };
 use super::dflash_metal::{Dflash2MetalState, DflashMetalCtx, DflashMetalPipelines};
+use super::mistral5_cpu::embed_wide_init_cpu;
+use super::mistral5_metal::Mistral5MetalOps;
 
 /// Maximum concurrent request slots supported by [`MetalDecoderBackend`].
 pub const MAX_GENERIC_METAL_BATCH: usize = 8;
@@ -474,9 +476,11 @@ pub struct MetalDecoderBackend {
     spec: DecoderArchSpec,
     stage: StageRange,
     pipes: GenericMetalPipelines,
+    ml5: Option<Mistral5MetalOps>,
     embed_tokens: Option<MetalEmbedTable>,
     layers: Vec<GenericLayerWeights<MetalBuffer>>,
     final_norm: Option<MetalBuffer>,
+    final_read_logit: Option<[f32; 4]>,
     lm_head: Option<LinearWeight<MetalBuffer>>,
     total_weight_bytes: usize,
     kv_mode: DecoderKvMode,
@@ -506,6 +510,18 @@ pub struct MetalDecoderBackend {
     moe_topk_weights: MetalBuffer,
     moe_expert_hidden: MetalBuffer,
     moe_shared_out: MetalBuffer,
+    moe_latent_in: MetalBuffer,
+    moe_latent_out: MetalBuffer,
+    wide_streams: MetalBuffer,
+    wide_normed2: MetalBuffer,
+    gdp_qkv_buf: MetalBuffer,
+    gdp_db_buf: MetalBuffer,
+    mixer_tmp: MetalBuffer,
+    dsa_idx_q_norm: MetalBuffer,
+    dsa_idx_q: MetalBuffer,
+    dsa_idx_kw: MetalBuffer,
+    dsa_idx_scores: MetalBuffer,
+    dsa_topk: MetalBuffer,
     part_o: MetalBuffer,
     part_ml: MetalBuffer,
     logits_bf16: MetalBuffer,
@@ -599,6 +615,7 @@ impl MetalDecoderBackend {
         let LoadedDecoderWeights {
             layers,
             final_norm,
+            final_read_logit,
             lm_head,
         } = load_decoder_core_weights(&index, &shard_alloc, &spec, &scheme, stage)?;
         let weight_load_secs = t_weights.elapsed().as_secs_f64();
@@ -632,6 +649,11 @@ impl MetalDecoderBackend {
         );
         let kernel_count = bundle_spec.selected_kernel_names().len();
         let pipes = GenericMetalPipelines::compile(&dev, &bundle_spec)?;
+        let ml5 = if dims.has_mistral5_ops() {
+            Some(Mistral5MetalOps::compile(&dev)?)
+        } else {
+            None
+        };
 
         let sizing = dims.kv_sizing(opts.capacity);
         let effective_kv_mode = dims.effective_kv_mode();
@@ -740,6 +762,22 @@ impl MetalDecoderBackend {
             moe_topk_weights: dev.alloc_buffer(scratch.moe_topk_bytes)?,
             moe_expert_hidden: dev.alloc_buffer(scratch.moe_expert_hidden_bytes)?,
             moe_shared_out: dev.alloc_buffer(scratch.moe_shared_bytes)?,
+            moe_latent_in: dev.alloc_buffer(scratch.moe_latent_bytes)?,
+            moe_latent_out: dev.alloc_buffer(scratch.moe_latent_bytes)?,
+            wide_streams: dev.alloc_buffer(scratch.wide_streams_bytes)?,
+            wide_normed2: dev.alloc_buffer(scratch.wide_normed2_bytes)?,
+            gdp_qkv_buf: dev.alloc_buffer(scratch.gdp_qkv_bytes)?,
+            gdp_db_buf: dev.alloc_buffer(scratch.gdp_db_bytes)?,
+            mixer_tmp: dev.alloc_buffer(scratch.mixer_tmp_bytes)?,
+            dsa_idx_q_norm: dev.alloc_buffer(scratch.dsa_idx_q_norm_bytes)?,
+            dsa_idx_q: dev.alloc_buffer(scratch.dsa_idx_q_bytes)?,
+            dsa_idx_kw: dev.alloc_buffer(scratch.dsa_idx_kw_bytes)?,
+            dsa_idx_scores: dev.alloc_buffer(if dims.has_dsa {
+                (max_chunk * sizing.capacity * 4).max(16)
+            } else {
+                16
+            })?,
+            dsa_topk: dev.alloc_buffer(scratch.dsa_topk_bytes)?,
             part_o: dev.alloc_buffer(part_o_bytes)?,
             part_ml: dev.alloc_buffer(part_ml_bytes)?,
             logits_bf16: dev.alloc_buffer(scratch.logits_bf16_bytes)?,
@@ -751,9 +789,11 @@ impl MetalDecoderBackend {
             spec,
             stage,
             pipes,
+            ml5,
             embed_tokens,
             layers,
             final_norm,
+            final_read_logit,
             lm_head,
             total_weight_bytes,
             kv_mode: effective_kv_mode,
@@ -1085,8 +1125,11 @@ impl MetalDecoderBackend {
                 );
                 self.dispatch_splitk_reduce(cmd, q_off, rows, g, n_splits);
             }
-            LayerKvCache::None | LayerKvCache::Mamba2State { .. } => {
-                unreachable!("encode_layer_kv_attn_single called on non-KV layer");
+            LayerKvCache::None
+            | LayerKvCache::Mamba2State { .. }
+            | LayerKvCache::GdpState { .. }
+            | LayerKvCache::DsaBf16 { .. } => {
+                unreachable!("encode_layer_kv_attn_single called on non-GQA KV layer");
             }
         }
     }
@@ -1604,7 +1647,24 @@ impl MetalDecoderBackend {
             }
         }
 
-        // Reset Mamba-2 recurrent states for any slot starting fresh at pos0 == 0.
+        let num_streams = self.spec.residual_streams;
+        let max_forget = self.spec.wide_residual_max_forget();
+        if num_streams > 1 {
+            if let Some(c) = active_cmd.take() {
+                c.commit_and_wait()?;
+            }
+            let emb_bytes = n_toks * h * 2;
+            let st_bytes = n_toks * num_streams * h * 4;
+            embed_wide_init_cpu(
+                &self.residual.as_bytes()[..emb_bytes],
+                &mut self.wide_streams.as_bytes_mut()[..st_bytes],
+                n_toks,
+                h,
+                num_streams,
+            );
+        }
+
+        // Reset Mamba-2 / GDP recurrent states for any slot starting fresh at pos0 == 0.
         let mut slot_slices_buf =
             [(0usize, 0usize, 0usize, 0usize, 0usize); MAX_DECODER_LOGIT_ROWS];
         let (n_slices, rows_per_slice) = match kv_mode {
@@ -1633,6 +1693,12 @@ impl MetalDecoderBackend {
             if pos0 == 0 {
                 for cache in &mut self.kv_caches {
                     if let LayerKvCache::Mamba2State {
+                        conv,
+                        ssm,
+                        conv_slot_bytes,
+                        ssm_slot_bytes,
+                    }
+                    | LayerKvCache::GdpState {
                         conv,
                         ssm,
                         conv_slot_bytes,
@@ -1666,7 +1732,77 @@ impl MetalDecoderBackend {
                 df.capture_tap(cmd, global_l, &self.residual, tap_copy_bytes);
             }
 
-            // 2a. Sequence mixer (`None`, `GqaAttn`, or `Mamba2`).
+            // 2a-pre. Wide-residual block-start read (mixer input + optional shortcut MoE input).
+            let has_wide = lw.attn_wide.is_some();
+            if let Some(attn_wide) = lw.attn_wide {
+                let ml5 = self
+                    .ml5
+                    .as_ref()
+                    .context("wide-residual layer requires Mistral5MetalOps")?;
+                let pre_mixer_eps = lspec.pre_mixer_norm.unwrap_or(self.spec.final_norm).eps;
+                let input_norm = lw
+                    .input_norm
+                    .as_ref()
+                    .context("wide-residual layer missing input_norm")?;
+                let cmd = match active_cmd.as_mut() {
+                    Some(c) => c,
+                    None => active_cmd.insert(self.dev.begin_cmd()?),
+                };
+                let shortcut = match &lw.ffn {
+                    Some(GenericFfnWeights::Moe(mw)) => {
+                        mw.shortcut_read.zip(mw.shortcut_norm_w.as_ref())
+                    }
+                    _ => None,
+                };
+                if let Some((sr, sn)) = shortcut {
+                    ml5.encode_wide_residual(
+                        cmd,
+                        &self.wide_streams,
+                        0,
+                        &self.sub_out,
+                        &self.moe_shared_out,
+                        input_norm,
+                        &self.normed,
+                        sn,
+                        &self.wide_normed2,
+                        n_toks as u32,
+                        h as u32,
+                        num_streams as u32,
+                        4 | 8,
+                        pre_mixer_eps,
+                        max_forget,
+                        [0.0; 4],
+                        [0.0; 4],
+                        attn_wide.read,
+                        sr,
+                    );
+                } else {
+                    ml5.encode_wide_residual(
+                        cmd,
+                        &self.wide_streams,
+                        0,
+                        &self.sub_out,
+                        &self.sub_out,
+                        input_norm,
+                        &self.normed,
+                        input_norm,
+                        &self.wide_normed2,
+                        n_toks as u32,
+                        h as u32,
+                        num_streams as u32,
+                        4,
+                        pre_mixer_eps,
+                        max_forget,
+                        [0.0; 4],
+                        [0.0; 4],
+                        attn_wide.read,
+                        [0.0; 4],
+                    );
+                }
+                pre_normed_ready = true;
+            }
+
+            // 2a. Sequence mixer (`None`, `GqaAttn`, `Mamba2`, `Gdp`, or `SparseAttn(Dsa)`).
             match (&lspec.mixer, &lw.mixer) {
                 (MixerSpec::None, GenericMixerWeights::None) => {}
                 (MixerSpec::GqaAttn { pos_enc, .. }, GenericMixerWeights::GqaAttn(aw)) => {
@@ -2286,7 +2422,382 @@ impl MetalDecoderBackend {
                     }
                     pre_normed_ready = false;
                 }
+                (
+                    MixerSpec::Gdp {
+                        n_qk_heads,
+                        n_v_heads,
+                        qk_head_dim,
+                        v_head_dim,
+                        num_householder,
+                        ..
+                    },
+                    GenericMixerWeights::Gdp(gw),
+                ) => {
+                    let ml5 = self
+                        .ml5
+                        .as_ref()
+                        .context("GDP layer requires Mistral5MetalOps")?;
+                    let pre_mixer = lspec.pre_mixer_norm.unwrap_or(self.spec.final_norm);
+                    let cmd = match active_cmd.as_mut() {
+                        Some(c) => c,
+                        None => active_cmd.insert(self.dev.begin_cmd()?),
+                    };
+                    if !pre_normed_ready {
+                        let input_norm = lw
+                            .input_norm
+                            .as_ref()
+                            .context("GDP layer missing input_norm")?;
+                        dispatch_rmsnorm(
+                            cmd,
+                            &self.pipes.rmsnorm_bf16,
+                            &self.residual,
+                            0,
+                            input_norm,
+                            &self.normed,
+                            pre_mixer.eps,
+                            h,
+                            n_toks,
+                            norm_plus_one_flag(pre_mixer.kind),
+                        );
+                    }
+                    let q_dim = n_qk_heads * qk_head_dim;
+                    let k_dim = n_qk_heads * num_householder * qk_head_dim;
+                    let v_dim = n_v_heads * num_householder * v_head_dim;
+                    let conv_dim = q_dim + k_dim + v_dim;
+                    let out_dim = n_v_heads * v_head_dim;
+                    let qkv_stride = conv_dim + out_dim;
+                    let db_stride = n_v_heads * (1 + num_householder);
+
+                    Self::dispatch_linear(
+                        cmd,
+                        &self.pipes,
+                        &self.normed,
+                        &gw.wqkv_gate,
+                        &self.gdp_qkv_buf,
+                        n_toks,
+                    )?;
+                    Self::dispatch_linear(
+                        cmd,
+                        &self.pipes,
+                        &self.normed,
+                        &gw.w_decay_beta,
+                        &self.gdp_db_buf,
+                        n_toks,
+                    )?;
+                    let LayerKvCache::GdpState {
+                        conv,
+                        ssm,
+                        conv_slot_bytes,
+                        ssm_slot_bytes,
+                    } = &self.kv_caches[local_l]
+                    else {
+                        unreachable!("GDP layer missing GdpState");
+                    };
+                    for &(slot, _, _, _, row_idx) in &slot_slices_buf[..n_slices] {
+                        ml5.encode_gdp_slice(
+                            cmd,
+                            &self.gdp_qkv_buf,
+                            (row_idx * qkv_stride * 2) as u64,
+                            &self.gdp_db_buf,
+                            (row_idx * db_stride * 2) as u64,
+                            &gw.conv_w,
+                            &gw.a_log,
+                            &gw.dt_bias,
+                            &gw.o_norm_w,
+                            conv,
+                            (slot * *conv_slot_bytes) as u64,
+                            ssm,
+                            (slot * *ssm_slot_bytes) as u64,
+                            &self.mixer_tmp,
+                            (row_idx * out_dim * 2) as u64,
+                            rows_per_slice as u32,
+                            *n_v_heads as u32,
+                            *qk_head_dim as u32,
+                            *v_head_dim as u32,
+                            *num_householder as u32,
+                            conv_dim as u32,
+                            qkv_stride as u32,
+                            db_stride as u32,
+                            pre_mixer.eps,
+                        );
+                    }
+                    Self::dispatch_linear(
+                        cmd,
+                        &self.pipes,
+                        &self.mixer_tmp,
+                        &gw.o_proj,
+                        &self.sub_out,
+                        n_toks,
+                    )?;
+                    if !has_wide {
+                        dispatch_add_inplace(
+                            cmd,
+                            &self.pipes.add_inplace_bf16,
+                            &self.residual,
+                            &self.sub_out,
+                            n_elems_h,
+                        );
+                    }
+                    pre_normed_ready = false;
+                }
+                (
+                    MixerSpec::SparseAttn {
+                        kind: SparseAttnKind::Dsa,
+                        n_q,
+                        n_kv,
+                        head_dim,
+                        top_k,
+                        indexer_heads,
+                        indexer_head_dim,
+                        ..
+                    },
+                    GenericMixerWeights::SparseDsa(dw),
+                ) => {
+                    let ml5 = self
+                        .ml5
+                        .as_ref()
+                        .context("DSA layer requires Mistral5MetalOps")?;
+                    let pre_mixer = lspec.pre_mixer_norm.unwrap_or(self.spec.final_norm);
+                    let cmd = match active_cmd.as_mut() {
+                        Some(c) => c,
+                        None => active_cmd.insert(self.dev.begin_cmd()?),
+                    };
+                    if !pre_normed_ready {
+                        let input_norm = lw
+                            .input_norm
+                            .as_ref()
+                            .context("DSA layer missing input_norm")?;
+                        dispatch_rmsnorm(
+                            cmd,
+                            &self.pipes.rmsnorm_bf16,
+                            &self.residual,
+                            0,
+                            input_norm,
+                            &self.normed,
+                            pre_mixer.eps,
+                            h,
+                            n_toks,
+                            norm_plus_one_flag(pre_mixer.kind),
+                        );
+                    }
+                    let q_w = n_q * head_dim;
+                    let kv_w = n_kv * head_dim;
+                    let qkv_stride = q_w + 2 * kv_w;
+                    let kw_stride = indexer_head_dim + indexer_heads;
+
+                    Self::dispatch_linear(
+                        cmd,
+                        &self.pipes,
+                        &self.normed,
+                        &dw.wqkv,
+                        &self.gdp_qkv_buf,
+                        n_toks,
+                    )?;
+                    if let Some(ref idx_w) = dw.indexer {
+                        Self::dispatch_linear(
+                            cmd,
+                            &self.pipes,
+                            &self.normed,
+                            &idx_w.wk_weights_proj,
+                            &self.dsa_idx_kw,
+                            n_toks,
+                        )?;
+                        ml5.encode_layernorm(
+                            cmd,
+                            &self.normed,
+                            0,
+                            &idx_w.q_input_norm_w,
+                            &idx_w.q_input_norm_b,
+                            &self.dsa_idx_q_norm,
+                            0,
+                            n_toks as u32,
+                            h as u32,
+                            1e-6,
+                        );
+                        Self::dispatch_linear(
+                            cmd,
+                            &self.pipes,
+                            &self.dsa_idx_q_norm,
+                            &idx_w.wq_b,
+                            &self.dsa_idx_q,
+                            n_toks,
+                        )?;
+                    }
+                    let LayerKvCache::DsaBf16 { k, v, idx_k } = &self.kv_caches[local_l] else {
+                        unreachable!("DSA layer missing DsaBf16 cache");
+                    };
+                    for &(_, pos0, global_base, _, row_idx) in &slot_slices_buf[..n_slices] {
+                        let kv_base = (global_base * kv_w * 2) as u64;
+                        let qkv_off = (row_idx * qkv_stride * 2) as u64;
+                        ml5.encode_dsa_kv_append(
+                            cmd,
+                            &self.gdp_qkv_buf,
+                            qkv_off,
+                            k,
+                            kv_base,
+                            v,
+                            kv_base,
+                            rows_per_slice as u32,
+                            pos0 as u32,
+                            *head_dim as u32,
+                            qkv_stride as u32,
+                            q_w as u32,
+                            (q_w + kv_w) as u32,
+                        );
+                        if let (Some(idx_w), Some(idx_k_buf)) =
+                            (dw.indexer.as_ref(), idx_k.as_ref())
+                        {
+                            let ik_base = (global_base * indexer_head_dim * 2) as u64;
+                            let kw_off = (row_idx * kw_stride * 2) as u64;
+                            ml5.encode_dsa_idx_k_append(
+                                cmd,
+                                &self.dsa_idx_kw,
+                                kw_off,
+                                &idx_w.k_norm_w,
+                                &idx_w.k_norm_b,
+                                idx_k_buf,
+                                ik_base,
+                                rows_per_slice as u32,
+                                pos0 as u32,
+                                *indexer_head_dim as u32,
+                                kw_stride as u32,
+                                1e-6,
+                            );
+                            if pos0 + rows_per_slice > *top_k {
+                                ml5.encode_dsa_indexer_topk(
+                                    cmd,
+                                    &self.dsa_idx_q,
+                                    (row_idx * indexer_heads * indexer_head_dim * 2) as u64,
+                                    &self.dsa_idx_kw,
+                                    kw_off,
+                                    idx_k_buf,
+                                    ik_base,
+                                    &self.dsa_idx_scores,
+                                    &self.dsa_topk,
+                                    (row_idx * top_k * 4) as u64,
+                                    rows_per_slice as u32,
+                                    pos0 as u32,
+                                    *indexer_heads as u32,
+                                    *indexer_head_dim as u32,
+                                    *top_k as u32,
+                                    self.capacity as u32,
+                                );
+                            }
+                        }
+                        let eff_topk = if dw.indexer.is_some() {
+                            *top_k as u32
+                        } else {
+                            self.capacity as u32
+                        };
+                        ml5.encode_dsa_mqa_attention(
+                            cmd,
+                            &self.gdp_qkv_buf,
+                            qkv_off,
+                            k,
+                            kv_base,
+                            v,
+                            kv_base,
+                            &self.dsa_topk,
+                            (row_idx * top_k * 4) as u64,
+                            &self.mixer_tmp,
+                            (row_idx * q_w * 2) as u64,
+                            rows_per_slice as u32,
+                            pos0 as u32,
+                            *n_q as u32,
+                            *head_dim as u32,
+                            qkv_stride as u32,
+                            eff_topk,
+                        );
+                    }
+                    Self::dispatch_linear(
+                        cmd,
+                        &self.pipes,
+                        &self.mixer_tmp,
+                        &dw.o_proj,
+                        &self.sub_out,
+                        n_toks,
+                    )?;
+                    if !has_wide {
+                        dispatch_add_inplace(
+                            cmd,
+                            &self.pipes.add_inplace_bf16,
+                            &self.residual,
+                            &self.sub_out,
+                            n_elems_h,
+                        );
+                    }
+                    pre_normed_ready = false;
+                }
                 _ => unreachable!("validated mixer weights match MixerSpec"),
+            }
+
+            // 2a-post. Wide-residual mixer write (+ pre-FFN read if block has an FFN).
+            if let Some(attn_wide) = lw.attn_wide {
+                let ml5 = self
+                    .ml5
+                    .as_ref()
+                    .context("wide-residual layer requires Mistral5MetalOps")?;
+                let cmd = match active_cmd.as_mut() {
+                    Some(c) => c,
+                    None => active_cmd.insert(self.dev.begin_cmd()?),
+                };
+                if let Some(ffn_wide) = lw.ffn_wide {
+                    let pre_ffn_eps = lspec.pre_ffn_norm.unwrap_or(self.spec.final_norm).eps;
+                    let pre_ffn_w = lw
+                        .pre_ffn_norm
+                        .as_ref()
+                        .or(lw.post_attn_norm.as_ref())
+                        .context("wide-residual FFN layer missing pre_ffn_norm")?;
+                    ml5.encode_wide_residual(
+                        cmd,
+                        &self.wide_streams,
+                        0,
+                        &self.sub_out,
+                        &self.moe_shared_out,
+                        pre_ffn_w,
+                        &self.normed,
+                        pre_ffn_w,
+                        &self.moe_shared_out,
+                        n_toks as u32,
+                        h as u32,
+                        num_streams as u32,
+                        1 | 4,
+                        pre_ffn_eps,
+                        max_forget,
+                        attn_wide.write,
+                        attn_wide.retention,
+                        ffn_wide.read,
+                        [0.0; 4],
+                    );
+                    pre_normed_ready = true;
+                } else {
+                    let dummy_w = lw
+                        .input_norm
+                        .as_ref()
+                        .context("wide-residual mixer-only layer missing input_norm")?;
+                    ml5.encode_wide_residual(
+                        cmd,
+                        &self.wide_streams,
+                        0,
+                        &self.sub_out,
+                        &self.sub_out,
+                        dummy_w,
+                        &self.normed,
+                        dummy_w,
+                        &self.wide_normed2,
+                        n_toks as u32,
+                        h as u32,
+                        num_streams as u32,
+                        1,
+                        self.spec.final_norm.eps,
+                        max_forget,
+                        attn_wide.write,
+                        attn_wide.retention,
+                        [0.0; 4],
+                        [0.0; 4],
+                    );
+                    pre_normed_ready = false;
+                }
             }
 
             // 2b. Optional FFN sublayer (`DenseSwiGlu`, `DenseRelu2`, or `Moe`).
@@ -2319,6 +2830,7 @@ impl MetalDecoderBackend {
                 }
 
                 let mut ffn_added_inplace = false;
+                let mut wide_has_shared = false;
                 match (ffn_spec, ffn_w) {
                     (FfnSpec::DenseSwiGlu { intermediate_size }, GenericFfnWeights::Dense(dw)) => {
                         let cmd = match active_cmd.as_mut() {
@@ -2446,10 +2958,6 @@ impl MetalDecoderBackend {
                         },
                         GenericFfnWeights::Dense(dw),
                     ) => {
-                        ensure!(
-                            tanh_clamp.is_none(),
-                            "MetalDecoderBackend DenseRelu2 currently supports unclamped ReLU²"
-                        );
                         let cmd = match active_cmd.as_mut() {
                             Some(c) => c,
                             None => active_cmd.insert(self.dev.begin_cmd()?),
@@ -2478,15 +2986,26 @@ impl MetalDecoderBackend {
                             n_toks,
                         )?;
                         let n_inter = (n_toks * *intermediate_size) as u32;
-                        metal_dispatch(
-                            cmd,
-                            &self.pipes.relu2_bf16,
-                            [n_inter.div_ceil(256), 1, 1],
-                            [256, 1, 1],
-                            &[(&self.mlp_up_buf, 0), (&self.mlp_act, 0)],
-                            &ElemParams { n_elems: n_inter },
-                        );
-                        let fuse_down_add = lspec.post_ffn_norm.is_none()
+                        let act_buf = if let Some(cs) = *tanh_clamp {
+                            let ml5 = self
+                                .ml5
+                                .as_ref()
+                                .context("clamped DenseRelu2 requires Mistral5MetalOps")?;
+                            ml5.encode_clamped_relu2_inplace(cmd, &self.mlp_up_buf, n_inter, cs);
+                            &self.mlp_up_buf
+                        } else {
+                            metal_dispatch(
+                                cmd,
+                                &self.pipes.relu2_bf16,
+                                [n_inter.div_ceil(256), 1, 1],
+                                [256, 1, 1],
+                                &[(&self.mlp_up_buf, 0), (&self.mlp_act, 0)],
+                                &ElemParams { n_elems: n_inter },
+                            );
+                            &self.mlp_act
+                        };
+                        let fuse_down_add = !has_wide
+                            && lspec.post_ffn_norm.is_none()
                             && matches!(dw.down, LinearWeight::Nvfp4(_))
                             && !has_down_lora;
                         let down_dst = if fuse_down_add {
@@ -2497,7 +3016,7 @@ impl MetalDecoderBackend {
                         ffn_added_inplace = Self::dispatch_linear_ex(
                             cmd,
                             &self.pipes,
-                            &self.mlp_act,
+                            act_buf,
                             &dw.down,
                             down_dst,
                             n_toks,
@@ -2511,7 +3030,7 @@ impl MetalDecoderBackend {
                                 self.lora_token_mask.as_deref(),
                                 global_l,
                                 &LoraTargetModule::DownProj,
-                                &self.mlp_act,
+                                act_buf,
                                 &self.sub_out,
                                 n_toks,
                             )?;
@@ -2523,7 +3042,8 @@ impl MetalDecoderBackend {
                             top_k,
                             expert_intermediate_size,
                             shared_intermediate_size,
-                            activation: MoeActivation::Relu2,
+                            latent_dim,
+                            activation,
                             router:
                                 RouterKind::SigmoidBias {
                                     n_group,
@@ -2541,6 +3061,18 @@ impl MetalDecoderBackend {
                             *expert_intermediate_size,
                             *shared_intermediate_size,
                         );
+                        let clamp_scale = match *activation {
+                            MoeActivation::ClampedRelu2 { tanh_clamp } => Some(tanh_clamp),
+                            MoeActivation::Relu2 => None,
+                            other => {
+                                bail!("MetalDecoderBackend MoE unsupported activation {other:?}")
+                            }
+                        };
+                        let routed_in = if mw.shortcut_read.is_some() {
+                            &self.wide_normed2
+                        } else {
+                            &self.normed
+                        };
                         // 1. Router logits -> F32 `[n_toks, ne]`.
                         {
                             let cmd = match active_cmd.as_mut() {
@@ -2557,7 +3089,7 @@ impl MetalDecoderBackend {
                                         rg,
                                         [ne as u32, n_toks as u32, 1],
                                         [32, 1, 1],
-                                        &[(&self.normed, 0), (w, 0), (&self.moe_router_logits, 0)],
+                                        &[(routed_in, 0), (w, 0), (&self.moe_router_logits, 0)],
                                         &GemmBf16Params {
                                             m: n_toks as u32,
                                             n: ne as u32,
@@ -2575,7 +3107,7 @@ impl MetalDecoderBackend {
                                         cmd,
                                         nvfp4,
                                         self.pipes.is_metal4,
-                                        &self.normed,
+                                        routed_in,
                                         nv,
                                         &self.moe_router_logits,
                                         n_toks,
@@ -2641,13 +3173,44 @@ impl MetalDecoderBackend {
                             );
                         }
 
-                        // 3. Routed expert W1+ReLU² + W2 combine + optional shared expert.
-                        let cmd = match active_cmd.as_mut() {
-                            Some(c) => c,
-                            None => active_cmd.insert(self.dev.begin_cmd()?),
+                        // 2b. Optional latent down-projection `[n_toks, H] -> [n_toks, latent_dim]`.
+                        let exp_in_dim = if let (Some(ld), Some(ldown)) =
+                            (*latent_dim, mw.latent_down.as_ref())
+                        {
+                            let cmd = match active_cmd.as_mut() {
+                                Some(c) => c,
+                                None => active_cmd.insert(self.dev.begin_cmd()?),
+                            };
+                            Self::dispatch_linear(
+                                cmd,
+                                &self.pipes,
+                                routed_in,
+                                ldown,
+                                &self.moe_latent_in,
+                                n_toks,
+                            )?;
+                            ld
+                        } else {
+                            h
                         };
-                        match &mw.expert_up_slab {
-                            StackedExpertWeights::Bf16 { w, .. } => {
+                        let exp_in_buf = if latent_dim.is_some() {
+                            &self.moe_latent_in
+                        } else {
+                            routed_in
+                        };
+                        let exp_out_buf = if latent_dim.is_some() {
+                            &self.moe_latent_out
+                        } else {
+                            &self.sub_out
+                        };
+
+                        // 3. Routed expert W1 + (ReLU² | ClampedRelu2) + W2 combine.
+                        match (&mw.expert_up_slab, clamp_scale) {
+                            (StackedExpertWeights::Bf16 { w, .. }, None) => {
+                                let cmd = match active_cmd.as_mut() {
+                                    Some(c) => c,
+                                    None => active_cmd.insert(self.dev.begin_cmd()?),
+                                };
                                 let p = self
                                     .pipes
                                     .moe_bf16_w1_relu2
@@ -2659,7 +3222,7 @@ impl MetalDecoderBackend {
                                     [(e_inter as u32).div_ceil(4), tk as u32, n_toks as u32],
                                     [128, 1, 1],
                                     &[
-                                        (&self.normed, 0),
+                                        (exp_in_buf, 0),
                                         (&self.moe_topk_ids, 0),
                                         (w, 0),
                                         (&self.moe_expert_hidden, 0),
@@ -2667,14 +3230,74 @@ impl MetalDecoderBackend {
                                     &MoeBf16Params {
                                         num_tokens: n_toks as u32,
                                         topk: tk as u32,
-                                        latent_dim: h as u32,
+                                        latent_dim: exp_in_dim as u32,
                                         hidden_dim: e_inter as u32,
                                     },
                                 );
                             }
-                            StackedExpertWeights::Nvfp4 {
-                                w_u8, sc_u8, gs2, ..
-                            } => {
+                            (StackedExpertWeights::Bf16 { w, .. }, Some(cs)) => {
+                                if let Some(c) = active_cmd.take() {
+                                    c.commit_and_wait()?;
+                                }
+                                let ml5 = self
+                                    .ml5
+                                    .as_ref()
+                                    .context("ClampedRelu2 MoE requires Mistral5MetalOps")?;
+                                let gemm = self
+                                    .pipes
+                                    .gemm_bf16
+                                    .as_ref()
+                                    .context("laminar_gemm_bf16 compiled for BF16 MoE")?;
+                                let ids_raw = self.moe_topk_ids.as_bytes();
+                                let cmd = active_cmd.insert(self.dev.begin_cmd()?);
+                                for t in 0..n_toks {
+                                    let x_off = (t * exp_in_dim * 2) as u64;
+                                    for k in 0..tk {
+                                        let id_off = (t * tk + k) * 4;
+                                        let eid = u32::from_le_bytes([
+                                            ids_raw[id_off],
+                                            ids_raw[id_off + 1],
+                                            ids_raw[id_off + 2],
+                                            ids_raw[id_off + 3],
+                                        ])
+                                            as usize;
+                                        let w_off = (eid * e_inter * exp_in_dim * 2) as u64;
+                                        let y_off = ((t * tk + k) * e_inter * 2) as u64;
+                                        metal_dispatch(
+                                            cmd,
+                                            gemm,
+                                            [(e_inter as u32).div_ceil(4), 1, 1],
+                                            [128, 1, 1],
+                                            &[
+                                                (exp_in_buf, x_off),
+                                                (w, w_off),
+                                                (&self.moe_expert_hidden, y_off),
+                                            ],
+                                            &GemmBf16Params {
+                                                m: 1,
+                                                n: e_inter as u32,
+                                                k: exp_in_dim as u32,
+                                            },
+                                        );
+                                    }
+                                }
+                                ml5.encode_clamped_relu2_inplace(
+                                    cmd,
+                                    &self.moe_expert_hidden,
+                                    (n_toks * tk * e_inter) as u32,
+                                    cs,
+                                );
+                            }
+                            (
+                                StackedExpertWeights::Nvfp4 {
+                                    w_u8, sc_u8, gs2, ..
+                                },
+                                None,
+                            ) => {
+                                let cmd = match active_cmd.as_mut() {
+                                    Some(c) => c,
+                                    None => active_cmd.insert(self.dev.begin_cmd()?),
+                                };
                                 let p = self
                                     .pipes
                                     .moe_nvfp4_w1_relu2
@@ -2686,7 +3309,7 @@ impl MetalDecoderBackend {
                                     [(e_inter as u32).div_ceil(4), tk as u32, n_toks as u32],
                                     [128, 1, 1],
                                     &[
-                                        (&self.normed, 0),
+                                        (exp_in_buf, 0),
                                         (&self.moe_topk_ids, 0),
                                         (w_u8, 0),
                                         (sc_u8, 0),
@@ -2695,14 +3318,47 @@ impl MetalDecoderBackend {
                                     &MoeNvfp4Params {
                                         num_tokens: n_toks as u32,
                                         topk: tk as u32,
-                                        latent_dim: h as u32,
+                                        latent_dim: exp_in_dim as u32,
                                         hidden_dim: e_inter as u32,
                                         global_scale: *gs2,
                                     },
                                 );
                             }
+                            (
+                                StackedExpertWeights::Nvfp4 {
+                                    w_u8, sc_u8, gs2, ..
+                                },
+                                Some(cs),
+                            ) => {
+                                let cmd = match active_cmd.as_mut() {
+                                    Some(c) => c,
+                                    None => active_cmd.insert(self.dev.begin_cmd()?),
+                                };
+                                let ml5 = self
+                                    .ml5
+                                    .as_ref()
+                                    .context("ClampedRelu2 NVFP4 MoE requires Mistral5MetalOps")?;
+                                ml5.encode_moe_nvfp4_w1_clamped(
+                                    cmd,
+                                    exp_in_buf,
+                                    &self.moe_topk_ids,
+                                    w_u8,
+                                    sc_u8,
+                                    &self.moe_expert_hidden,
+                                    n_toks as u32,
+                                    tk as u32,
+                                    exp_in_dim as u32,
+                                    e_inter as u32,
+                                    *gs2,
+                                    cs,
+                                );
+                            }
                         }
 
+                        let cmd = match active_cmd.as_mut() {
+                            Some(c) => c,
+                            None => active_cmd.insert(self.dev.begin_cmd()?),
+                        };
                         match &mw.expert_down_slab {
                             StackedExpertWeights::Bf16 { w, .. } => {
                                 let p = self
@@ -2713,19 +3369,19 @@ impl MetalDecoderBackend {
                                 metal_dispatch(
                                     cmd,
                                     p,
-                                    [(h as u32).div_ceil(4), n_toks as u32, 1],
+                                    [(exp_in_dim as u32).div_ceil(4), n_toks as u32, 1],
                                     [128, 1, 1],
                                     &[
                                         (&self.moe_expert_hidden, 0),
                                         (&self.moe_topk_ids, 0),
                                         (&self.moe_topk_weights, 0),
                                         (w, 0),
-                                        (&self.sub_out, 0),
+                                        (exp_out_buf, 0),
                                     ],
                                     &MoeBf16Params {
                                         num_tokens: n_toks as u32,
                                         topk: tk as u32,
-                                        latent_dim: h as u32,
+                                        latent_dim: exp_in_dim as u32,
                                         hidden_dim: e_inter as u32,
                                     },
                                 );
@@ -2741,7 +3397,7 @@ impl MetalDecoderBackend {
                                 metal_dispatch(
                                     cmd,
                                     p,
-                                    [(h as u32).div_ceil(4), n_toks as u32, 1],
+                                    [(exp_in_dim as u32).div_ceil(4), n_toks as u32, 1],
                                     [128, 1, 1],
                                     &[
                                         (&self.moe_expert_hidden, 0),
@@ -2749,17 +3405,44 @@ impl MetalDecoderBackend {
                                         (&self.moe_topk_weights, 0),
                                         (w_u8, 0),
                                         (sc_u8, 0),
-                                        (&self.sub_out, 0),
+                                        (exp_out_buf, 0),
                                     ],
                                     &MoeNvfp4Params {
                                         num_tokens: n_toks as u32,
                                         topk: tk as u32,
-                                        latent_dim: h as u32,
+                                        latent_dim: exp_in_dim as u32,
                                         hidden_dim: e_inter as u32,
                                         global_scale: *gs2,
                                     },
                                 );
                             }
+                        }
+
+                        if let (Some(ld), Some(lnorm), Some(lup)) = (
+                            *latent_dim,
+                            mw.latent_norm_w.as_ref(),
+                            mw.latent_up.as_ref(),
+                        ) {
+                            dispatch_rmsnorm(
+                                cmd,
+                                &self.pipes.rmsnorm_bf16,
+                                &self.moe_latent_out,
+                                0,
+                                lnorm,
+                                &self.moe_latent_in,
+                                pre_ffn_spec.eps,
+                                ld,
+                                n_toks,
+                                norm_plus_one_flag(pre_ffn_spec.kind),
+                            );
+                            Self::dispatch_linear(
+                                cmd,
+                                &self.pipes,
+                                &self.moe_latent_in,
+                                lup,
+                                &self.sub_out,
+                                n_toks,
+                            )?;
                         }
 
                         if let (Some(su), Some(sd)) = (&mw.shared_up, &mw.shared_down) {
@@ -2772,40 +3455,84 @@ impl MetalDecoderBackend {
                                 n_toks,
                             )?;
                             let n_sh = (n_toks * sh_inter) as u32;
-                            metal_dispatch(
-                                cmd,
-                                &self.pipes.relu2_bf16,
-                                [n_sh.div_ceil(256), 1, 1],
-                                [256, 1, 1],
-                                &[(&self.mlp_up_buf, 0), (&self.mlp_act, 0)],
-                                &ElemParams { n_elems: n_sh },
-                            );
+                            let sh_act_buf = if let Some(cs) = clamp_scale {
+                                let ml5 = self.ml5.as_ref().context(
+                                    "ClampedRelu2 shared expert requires Mistral5MetalOps",
+                                )?;
+                                ml5.encode_clamped_relu2_inplace(cmd, &self.mlp_up_buf, n_sh, cs);
+                                &self.mlp_up_buf
+                            } else {
+                                metal_dispatch(
+                                    cmd,
+                                    &self.pipes.relu2_bf16,
+                                    [n_sh.div_ceil(256), 1, 1],
+                                    [256, 1, 1],
+                                    &[(&self.mlp_up_buf, 0), (&self.mlp_act, 0)],
+                                    &ElemParams { n_elems: n_sh },
+                                );
+                                &self.mlp_act
+                            };
                             Self::dispatch_linear(
                                 cmd,
                                 &self.pipes,
-                                &self.mlp_act,
+                                sh_act_buf,
                                 sd,
                                 &self.moe_shared_out,
                                 n_toks,
                             )?;
-                            dispatch_add_inplace(
-                                cmd,
-                                &self.pipes.add_inplace_bf16,
-                                &self.sub_out,
-                                &self.moe_shared_out,
-                                n_elems_h,
-                            );
+                            if has_wide {
+                                wide_has_shared = true;
+                            } else {
+                                dispatch_add_inplace(
+                                    cmd,
+                                    &self.pipes.add_inplace_bf16,
+                                    &self.sub_out,
+                                    &self.moe_shared_out,
+                                    n_elems_h,
+                                );
+                            }
                         }
                     }
                     _ => unreachable!("validated FFN weights match FfnSpec"),
                 }
 
-                // Post-FFN norm + residual add (+ optional fused next-layer pre-mixer norm).
+                // Post-FFN norm + residual add (or wide-residual FFN write).
                 let cmd = match active_cmd.as_mut() {
                     Some(c) => c,
                     None => active_cmd.insert(self.dev.begin_cmd()?),
                 };
-                if let (Some(post_ffn), Some(post_ffn_w)) =
+                if let Some(ffn_wide) = lw.ffn_wide {
+                    let ml5 = self
+                        .ml5
+                        .as_ref()
+                        .context("wide-residual FFN layer requires Mistral5MetalOps")?;
+                    let dummy_w = lw
+                        .input_norm
+                        .as_ref()
+                        .context("wide-residual FFN layer missing input_norm")?;
+                    ml5.encode_wide_residual(
+                        cmd,
+                        &self.wide_streams,
+                        0,
+                        &self.sub_out,
+                        &self.moe_shared_out,
+                        dummy_w,
+                        &self.normed,
+                        dummy_w,
+                        &self.wide_normed2,
+                        n_toks as u32,
+                        h as u32,
+                        num_streams as u32,
+                        if wide_has_shared { 1 | 2 } else { 1 },
+                        pre_ffn_spec.eps,
+                        max_forget,
+                        ffn_wide.write,
+                        ffn_wide.retention,
+                        [0.0; 4],
+                        [0.0; 4],
+                    );
+                    pre_normed_ready = false;
+                } else if let (Some(post_ffn), Some(post_ffn_w)) =
                     (lspec.post_ffn_norm, lw.post_ffn_norm.as_ref())
                 {
                     if is_plus_one_norm(post_ffn.kind) {
@@ -2890,27 +3617,57 @@ impl MetalDecoderBackend {
                 .lm_head
                 .as_ref()
                 .context("tail stage missing lm_head")?;
-            let (rows, row_off) = if all_rows_logits {
-                (n_toks, 0u64)
+            let (rows, row_idx_start) = if all_rows_logits {
+                (n_toks, 0usize)
             } else {
-                (1usize, ((n_toks - 1) * h * 2) as u64)
+                (1usize, n_toks - 1)
             };
             let cmd = match active_cmd.as_mut() {
                 Some(c) => c,
                 None => active_cmd.insert(self.dev.begin_cmd()?),
             };
-            dispatch_rmsnorm(
-                cmd,
-                &self.pipes.rmsnorm_bf16,
-                &self.residual,
-                row_off,
-                final_norm,
-                &self.normed,
-                self.spec.final_norm.eps,
-                h,
-                rows,
-                norm_plus_one_flag(self.spec.final_norm.kind),
-            );
+            if let Some(final_read) = self.final_read_logit {
+                let ml5 = self
+                    .ml5
+                    .as_ref()
+                    .context("wide-residual final readout requires Mistral5MetalOps")?;
+                let stream_off = (row_idx_start * num_streams * h * 4) as u64;
+                ml5.encode_wide_residual(
+                    cmd,
+                    &self.wide_streams,
+                    stream_off,
+                    &self.sub_out,
+                    &self.sub_out,
+                    final_norm,
+                    &self.normed,
+                    final_norm,
+                    &self.wide_normed2,
+                    rows as u32,
+                    h as u32,
+                    num_streams as u32,
+                    4,
+                    self.spec.final_norm.eps,
+                    max_forget,
+                    [0.0; 4],
+                    [0.0; 4],
+                    final_read,
+                    [0.0; 4],
+                );
+            } else {
+                let row_off = (row_idx_start * h * 2) as u64;
+                dispatch_rmsnorm(
+                    cmd,
+                    &self.pipes.rmsnorm_bf16,
+                    &self.residual,
+                    row_off,
+                    final_norm,
+                    &self.normed,
+                    self.spec.final_norm.eps,
+                    h,
+                    rows,
+                    norm_plus_one_flag(self.spec.final_norm.kind),
+                );
+            }
             match lm_head {
                 LinearWeight::Nvfp4(lm) => {
                     let nvfp4 = self

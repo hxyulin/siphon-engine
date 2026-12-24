@@ -56,9 +56,9 @@ use crate::{
     vmm::{PagePool, Pooled},
 };
 
+pub use crate::prompt_lookup::PromptLookupStats;
+use crate::prompt_lookup::{MAX_LOOKUP_DRAFT as MAX_QWEN4_LOOKUP_DRAFT, PromptLookup};
 pub use crate::qwen4::mtp_adaptive::{DEFAULT_QWEN4_DRAFT, MAX_QWEN4_DRAFT, MtpAdaptiveStats};
-pub use crate::qwen4::prompt_lookup::PromptLookupStats;
-use crate::qwen4::prompt_lookup::{MAX_QWEN4_LOOKUP_DRAFT, PromptLookup};
 
 /// Binary file header magic for streamed F32 full-vocabulary reference log-probs.
 const LOGPROBS_MAGIC: [u8; 8] = *b"Q4LOGP01";

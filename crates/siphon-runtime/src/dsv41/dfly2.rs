@@ -372,9 +372,7 @@ pub struct Dfly2Weights {
 }
 
 impl Dfly2Weights {
-    pub(crate) fn open_streaming_reader(
-        dir: &Path,
-    ) -> Result<(Dfly2Config, SafetensorsShardIndex)> {
+    pub fn open_streaming_reader(dir: &Path) -> Result<(Dfly2Config, SafetensorsShardIndex)> {
         let mut config = Dfly2Config::from_dir(dir)?;
         let reader = SafetensorsShardIndex::open(dir)?;
         let mut max_exp: Option<usize> = None;
@@ -392,7 +390,7 @@ impl Dfly2Weights {
         Ok((config, reader))
     }
 
-    pub(crate) fn load_mtp_fusion_from_reader(
+    pub fn load_mtp_fusion_from_reader(
         config: &Dfly2Config,
         reader: &mut SafetensorsShardIndex,
     ) -> Result<Option<Dfly2MtpFusionWeights>> {
@@ -414,7 +412,7 @@ impl Dfly2Weights {
         }))
     }
 
-    pub(crate) fn load_single_layer_from_reader(
+    pub fn load_single_layer_from_reader(
         config: &Dfly2Config,
         reader: &mut SafetensorsShardIndex,
         l: usize,
@@ -437,7 +435,7 @@ impl Dfly2Weights {
         })
     }
 
-    pub(crate) fn load_hidden_correction_from_reader(
+    pub fn load_hidden_correction_from_reader(
         config: &Dfly2Config,
         reader: &mut SafetensorsShardIndex,
     ) -> Result<Option<Dfly2HiddenCorrectionWeights>> {

@@ -783,9 +783,15 @@ impl RocmDecoderBackend {
             rt: Arc::clone(&rt),
         };
 
+        ensure!(
+            !dims.has_mistral5_ops(),
+            "RocmDecoderBackend does not yet support Mistral 5 frontier ops (`{}`)",
+            spec.arch_name
+        );
         let LoadedDecoderWeights {
             layers,
             final_norm,
+            final_read_logit: _,
             lm_head,
         } = load_decoder_core_weights(&index, &alloc, &spec, &scheme, stage)?;
         let (_has_nvfp4, has_bf16) = detect_loaded_weight_precisions(&layers, lm_head.as_ref());

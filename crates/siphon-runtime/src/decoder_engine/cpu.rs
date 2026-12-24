@@ -10,14 +10,14 @@
 
 use std::{path::Path, time::Instant};
 
-use anyhow::{Context as _, Result, ensure};
+use anyhow::{Context as _, Result, bail, ensure};
 use laminar_runtime::{
     cpu_pool::RustHybridPool,
     cpu_rust::{FP8_E4M3_LUT, RustCpuRuntime, RustCpuScalar, UE8M0_LUT, bf16_to_f32, f32_to_bf16},
 };
 use siphon::{
     DecoderArchSpec, DecoderKvMode, FfnSpec, MixerSpec, MoeActivation, NormKind, NormSpec,
-    PosEncSpec, QkNormSpec, RouterKind,
+    PosEncSpec, QkNormSpec, RouterKind, SparseAttnKind,
 };
 
 use crate::{
@@ -39,6 +39,11 @@ use super::common::{
     copy_layer_kv_snapshot_to_host, decoder_weight_bytes, load_decoder_core_weights,
     mamba_snapshot_layout, need_sep_mlp, open_decoder_checkpoint, resolve_prefill_chunk,
     resolve_stage, restore_layer_kv_snapshot_from_host, swa_snapshot_layout,
+};
+use super::mistral5_cpu::{
+    dsa_idx_k_norm_append_cpu, dsa_indexer_topk_cpu, dsa_kv_append_cpu, dsa_mqa_attention_cpu,
+    embed_wide_init_cpu, gdp_step_cpu, layernorm_bf16_cpu, moe_bf16_w1_clamped_relu2_cpu,
+    wide_residual_op_cpu,
 };
 
 /// Maximum concurrent request slots supported by [`CpuDecoderBackend`].
@@ -76,6 +81,7 @@ pub struct CpuDecoderBackend {
     embed_tokens: Option<HostEmbedTable>,
     layers: Vec<GenericLayerWeights<Vec<u8>>>,
     final_norm: Option<Vec<u8>>,
+    final_read_logit: Option<[f32; 4]>,
     lm_head: Option<LinearWeight<Vec<u8>>>,
     total_weight_bytes: usize,
     capacity: usize,
@@ -104,6 +110,17 @@ pub struct CpuDecoderBackend {
     moe_topk_weights: Vec<u8>,
     moe_expert_hidden: Vec<u8>,
     moe_shared_out: Vec<u8>,
+    moe_latent_in: Vec<u8>,
+    moe_latent_out: Vec<u8>,
+    wide_streams: Vec<u8>,
+    wide_normed2: Vec<u8>,
+    gdp_qkv_buf: Vec<u8>,
+    gdp_db_buf: Vec<u8>,
+    mixer_tmp: Vec<u8>,
+    dsa_idx_q_norm: Vec<u8>,
+    dsa_idx_q: Vec<u8>,
+    dsa_idx_kw: Vec<u8>,
+    dsa_topk: Vec<u8>,
     lm_bf16: Vec<u8>,
     logits_bytes: Vec<u8>,
     argmax_bytes: Vec<u8>,
@@ -230,6 +247,7 @@ impl CpuDecoderBackend {
         let LoadedDecoderWeights {
             layers,
             final_norm,
+            final_read_logit,
             lm_head,
         } = load_decoder_core_weights(&index, &alloc, &spec, &scheme, stage)?;
 
@@ -302,6 +320,17 @@ impl CpuDecoderBackend {
             moe_topk_weights: vec![0u8; scratch.moe_topk_bytes],
             moe_expert_hidden: vec![0u8; scratch.moe_expert_hidden_bytes],
             moe_shared_out: vec![0u8; scratch.moe_shared_bytes],
+            moe_latent_in: vec![0u8; scratch.moe_latent_bytes],
+            moe_latent_out: vec![0u8; scratch.moe_latent_bytes],
+            wide_streams: vec![0u8; scratch.wide_streams_bytes],
+            wide_normed2: vec![0u8; scratch.wide_normed2_bytes],
+            gdp_qkv_buf: vec![0u8; scratch.gdp_qkv_bytes],
+            gdp_db_buf: vec![0u8; scratch.gdp_db_bytes],
+            mixer_tmp: vec![0u8; scratch.mixer_tmp_bytes],
+            dsa_idx_q_norm: vec![0u8; scratch.dsa_idx_q_norm_bytes],
+            dsa_idx_q: vec![0u8; scratch.dsa_idx_q_bytes],
+            dsa_idx_kw: vec![0u8; scratch.dsa_idx_kw_bytes],
+            dsa_topk: vec![0u8; scratch.dsa_topk_bytes],
             lm_bf16: vec![0u8; scratch.logits_bf16_bytes],
             logits_bytes: vec![0u8; scratch.logits_f32_bytes],
             argmax_bytes: vec![0u8; scratch.logit_rows * 4],
@@ -317,6 +346,7 @@ impl CpuDecoderBackend {
             embed_tokens,
             layers,
             final_norm,
+            final_read_logit,
             lm_head,
             total_weight_bytes,
             capacity: sizing.capacity,
@@ -377,6 +407,17 @@ impl CpuDecoderBackend {
                 self.residual[..emb_bytes].copy_from_slice(hidden);
             }
         }
+        let num_streams = self.spec.residual_streams;
+        let max_forget = self.spec.wide_residual_max_forget();
+        if num_streams > 1 {
+            embed_wide_init_cpu(
+                &self.residual[..emb_bytes],
+                &mut self.wide_streams[..n_toks * num_streams * h * 4],
+                n_toks,
+                h,
+                num_streams,
+            );
+        }
 
         let mut slot_slices_buf =
             [(0usize, 0usize, 0usize, 0usize, 0usize); MAX_DECODER_LOGIT_ROWS];
@@ -413,7 +454,64 @@ impl CpuDecoderBackend {
             let lspec = &self.spec.layers[global_l];
             let lw = &mut self.layers[local_l];
 
-            // 2a. Sequence mixer (`None`, `GqaAttn`, or `Mamba2`).
+            // 2a-pre. Wide-residual block-start read (mixer input + optional shortcut MoE input).
+            let has_wide = lw.attn_wide.is_some();
+            if let Some(attn_wide) = lw.attn_wide {
+                let pre_mixer_eps = lspec.pre_mixer_norm.unwrap_or(self.spec.final_norm).eps;
+                let input_norm = lw
+                    .input_norm
+                    .as_deref()
+                    .context("wide-residual layer missing input_norm")?;
+                let shortcut = match &lw.ffn {
+                    Some(GenericFfnWeights::Moe(mw)) => {
+                        mw.shortcut_read.zip(mw.shortcut_norm_w.as_deref())
+                    }
+                    _ => None,
+                };
+                if let Some((sr, sn)) = shortcut {
+                    wide_residual_op_cpu(
+                        &mut self.wide_streams[..n_toks * num_streams * h * 4],
+                        &self.sub_out[..emb_bytes],
+                        &self.sub_out[..emb_bytes],
+                        input_norm,
+                        &mut self.normed[..emb_bytes],
+                        sn,
+                        &mut self.wide_normed2[..emb_bytes],
+                        n_toks,
+                        h,
+                        num_streams,
+                        4 | 8,
+                        pre_mixer_eps,
+                        max_forget,
+                        [0.0; 4],
+                        [0.0; 4],
+                        attn_wide.read,
+                        sr,
+                    );
+                } else {
+                    wide_residual_op_cpu(
+                        &mut self.wide_streams[..n_toks * num_streams * h * 4],
+                        &self.sub_out[..emb_bytes],
+                        &self.sub_out[..emb_bytes],
+                        input_norm,
+                        &mut self.normed[..emb_bytes],
+                        input_norm,
+                        &mut self.wide_normed2[..emb_bytes],
+                        n_toks,
+                        h,
+                        num_streams,
+                        4,
+                        pre_mixer_eps,
+                        max_forget,
+                        [0.0; 4],
+                        [0.0; 4],
+                        attn_wide.read,
+                        [0.0; 4],
+                    );
+                }
+            }
+
+            // 2a. Sequence mixer (`None`, `GqaAttn`, `Mamba2`, `Gdp`, or `SparseAttn(Dsa)`).
             match (&lspec.mixer, &mut lw.mixer) {
                 (MixerSpec::None, GenericMixerWeights::None) => {}
                 (
@@ -446,14 +544,16 @@ impl CpuDecoderBackend {
                     };
 
                     // Pre-attention RMSNorm (`laminar_rmsnorm_bf16`).
-                    self.exec.rmsnorm_bf16(
-                        &mut self.residual[..emb_bytes],
-                        input_norm,
-                        &mut self.normed[..emb_bytes],
-                        n_toks,
-                        h,
-                        pre_mixer,
-                    )?;
+                    if !has_wide {
+                        self.exec.rmsnorm_bf16(
+                            &mut self.residual[..emb_bytes],
+                            input_norm,
+                            &mut self.normed[..emb_bytes],
+                            n_toks,
+                            h,
+                            pre_mixer,
+                        )?;
+                    }
 
                     // Q, K, V, and optional output gate projections.
                     self.exec.linear_bf16(
@@ -648,14 +748,16 @@ impl CpuDecoderBackend {
                             self.lora_token_mask.as_deref(),
                         );
                     }
-                    self.exec.post_norm_add(
-                        &mut self.residual[..emb_bytes],
-                        &mut self.sub_out[..emb_bytes],
-                        &mut self.normed[..emb_bytes],
-                        lspec.post_mixer_norm.zip(lw.post_attn_norm.as_deref_mut()),
-                        n_toks,
-                        h,
-                    )?;
+                    if !has_wide {
+                        self.exec.post_norm_add(
+                            &mut self.residual[..emb_bytes],
+                            &mut self.sub_out[..emb_bytes],
+                            &mut self.normed[..emb_bytes],
+                            lspec.post_mixer_norm.zip(lw.post_attn_norm.as_deref_mut()),
+                            n_toks,
+                            h,
+                        )?;
+                    }
                 }
                 (
                     MixerSpec::Mamba2 {
@@ -803,35 +905,375 @@ impl CpuDecoderBackend {
                         &mut self.sub_out[..emb_bytes],
                         n_toks,
                     )?;
-                    self.exec.post_norm_add(
-                        &mut self.residual[..emb_bytes],
-                        &mut self.sub_out[..emb_bytes],
+                    if !has_wide {
+                        self.exec.post_norm_add(
+                            &mut self.residual[..emb_bytes],
+                            &mut self.sub_out[..emb_bytes],
+                            &mut self.normed[..emb_bytes],
+                            lspec.post_mixer_norm.zip(lw.post_attn_norm.as_deref_mut()),
+                            n_toks,
+                            h,
+                        )?;
+                    }
+                }
+                (
+                    MixerSpec::Gdp {
+                        n_qk_heads,
+                        n_v_heads,
+                        qk_head_dim,
+                        v_head_dim,
+                        conv_kernel_size,
+                        num_householder,
+                    },
+                    GenericMixerWeights::Gdp(gw),
+                ) => {
+                    let (n_qk_h, n_v_h, qk_d, v_d, k_sz, n_hh) = (
+                        *n_qk_heads,
+                        *n_v_heads,
+                        *qk_head_dim,
+                        *v_head_dim,
+                        *conv_kernel_size,
+                        *num_householder,
+                    );
+                    let pre_mixer = lspec.pre_mixer_norm.unwrap_or(self.spec.final_norm);
+                    if !has_wide {
+                        let input_norm = lw
+                            .input_norm
+                            .as_mut()
+                            .context("Gdp layer missing input_norm")?;
+                        self.exec.rmsnorm_bf16(
+                            &mut self.residual[..emb_bytes],
+                            input_norm,
+                            &mut self.normed[..emb_bytes],
+                            n_toks,
+                            h,
+                            pre_mixer,
+                        )?;
+                    }
+                    let q_dim = n_qk_h * qk_d;
+                    let k_dim = n_qk_h * n_hh * qk_d;
+                    let v_dim = n_v_h * n_hh * v_d;
+                    let out_dim = n_v_h * v_d;
+                    let qkv_stride = q_dim + k_dim + v_dim + out_dim;
+                    let db_stride = n_v_h * (1 + n_hh);
+
+                    self.exec.linear_bf16(
                         &mut self.normed[..emb_bytes],
-                        lspec.post_mixer_norm.zip(lw.post_attn_norm.as_deref_mut()),
+                        &mut gw.wqkv_gate,
+                        &mut self.gdp_qkv_buf[..n_toks * qkv_stride * 2],
                         n_toks,
-                        h,
                     )?;
+                    self.exec.linear_bf16(
+                        &mut self.normed[..emb_bytes],
+                        &mut gw.w_decay_beta,
+                        &mut self.gdp_db_buf[..n_toks * db_stride * 2],
+                        n_toks,
+                    )?;
+
+                    let LayerKvCache::GdpState {
+                        conv: conv_all,
+                        ssm: ssm_all,
+                        conv_slot_bytes,
+                        ssm_slot_bytes,
+                    } = &mut self.kv_caches[local_l]
+                    else {
+                        unreachable!("Gdp layer missing GdpState");
+                    };
+                    let (conv_sb, ssm_sb) = (*conv_slot_bytes, *ssm_slot_bytes);
+                    for &(slot, pos0, _, _, row_idx) in &slot_slices_buf[..n_slices] {
+                        let conv_slice = &mut conv_all[slot * conv_sb..(slot + 1) * conv_sb];
+                        let ssm_slice = &mut ssm_all[slot * ssm_sb..(slot + 1) * ssm_sb];
+                        if pos0 == 0 {
+                            conv_slice.fill(0);
+                            ssm_slice.fill(0);
+                        }
+                        let qkv_off = row_idx * qkv_stride * 2;
+                        let qkv_len = rows_per_slice * qkv_stride * 2;
+                        let db_off = row_idx * db_stride * 2;
+                        let db_len = rows_per_slice * db_stride * 2;
+                        let out_off = row_idx * out_dim * 2;
+                        let out_len = rows_per_slice * out_dim * 2;
+                        gdp_step_cpu(
+                            &mut self.gdp_qkv_buf[qkv_off..qkv_off + qkv_len],
+                            &self.gdp_db_buf[db_off..db_off + db_len],
+                            &gw.conv_w,
+                            &gw.a_log,
+                            &gw.dt_bias,
+                            &gw.o_norm_w,
+                            conv_slice,
+                            ssm_slice,
+                            &mut self.mixer_tmp[out_off..out_off + out_len],
+                            rows_per_slice,
+                            n_qk_h,
+                            n_v_h,
+                            qk_d,
+                            v_d,
+                            k_sz,
+                            n_hh,
+                            pre_mixer.eps,
+                        );
+                    }
+                    self.exec.linear_bf16(
+                        &mut self.mixer_tmp[..n_toks * out_dim * 2],
+                        &mut gw.o_proj,
+                        &mut self.sub_out[..emb_bytes],
+                        n_toks,
+                    )?;
+                    if !has_wide {
+                        self.exec.post_norm_add(
+                            &mut self.residual[..emb_bytes],
+                            &mut self.sub_out[..emb_bytes],
+                            &mut self.normed[..emb_bytes],
+                            lspec.post_mixer_norm.zip(lw.post_attn_norm.as_deref_mut()),
+                            n_toks,
+                            h,
+                        )?;
+                    }
+                }
+                (
+                    MixerSpec::SparseAttn {
+                        kind: SparseAttnKind::Dsa,
+                        n_q,
+                        n_kv,
+                        head_dim,
+                        top_k,
+                        indexer_heads,
+                        indexer_head_dim,
+                        ..
+                    },
+                    GenericMixerWeights::SparseDsa(dw),
+                ) => {
+                    let (n_q, n_kv, head_dim, top_k, idx_h, idx_d) = (
+                        *n_q,
+                        *n_kv,
+                        *head_dim,
+                        *top_k,
+                        *indexer_heads,
+                        *indexer_head_dim,
+                    );
+                    let pre_mixer = lspec.pre_mixer_norm.unwrap_or(self.spec.final_norm);
+                    if !has_wide {
+                        let input_norm = lw
+                            .input_norm
+                            .as_mut()
+                            .context("DSA layer missing input_norm")?;
+                        self.exec.rmsnorm_bf16(
+                            &mut self.residual[..emb_bytes],
+                            input_norm,
+                            &mut self.normed[..emb_bytes],
+                            n_toks,
+                            h,
+                            pre_mixer,
+                        )?;
+                    }
+                    let q_w = n_q * head_dim;
+                    let kv_w = n_kv * head_dim;
+                    let qkv_stride = q_w + 2 * kv_w;
+                    self.exec.linear_bf16(
+                        &mut self.normed[..emb_bytes],
+                        &mut dw.wqkv,
+                        &mut self.gdp_qkv_buf[..n_toks * qkv_stride * 2],
+                        n_toks,
+                    )?;
+                    let kw_stride = idx_d + idx_h;
+                    let has_idx = dw.indexer.is_some();
+                    if let Some(ref mut idx_w) = dw.indexer {
+                        self.exec.linear_bf16(
+                            &mut self.normed[..emb_bytes],
+                            &mut idx_w.wk_weights_proj,
+                            &mut self.dsa_idx_kw[..n_toks * kw_stride * 2],
+                            n_toks,
+                        )?;
+                        layernorm_bf16_cpu(
+                            &self.normed[..emb_bytes],
+                            &idx_w.q_input_norm_w,
+                            &idx_w.q_input_norm_b,
+                            &mut self.dsa_idx_q_norm[..emb_bytes],
+                            n_toks,
+                            h,
+                            1e-6,
+                        );
+                        self.exec.linear_bf16(
+                            &mut self.dsa_idx_q_norm[..emb_bytes],
+                            &mut idx_w.wq_b,
+                            &mut self.dsa_idx_q[..n_toks * idx_h * idx_d * 2],
+                            n_toks,
+                        )?;
+                    }
+                    let LayerKvCache::DsaBf16 { k, v, idx_k } = &mut self.kv_caches[local_l] else {
+                        unreachable!("DSA layer missing DsaBf16 cache");
+                    };
+                    for &(slot, pos0, global_base, global_limit, row_idx) in
+                        &slot_slices_buf[..n_slices]
+                    {
+                        let _ = slot;
+                        let cap = global_limit.max(pos0 + rows_per_slice);
+                        let kv_base = global_base * kv_w * 2;
+                        let kv_span = cap * kv_w * 2;
+                        let qkv_off = row_idx * qkv_stride * 2;
+                        let qkv_len = rows_per_slice * qkv_stride * 2;
+                        dsa_kv_append_cpu(
+                            &self.gdp_qkv_buf[qkv_off..qkv_off + qkv_len],
+                            &mut k[kv_base..kv_base + kv_span],
+                            &mut v[kv_base..kv_base + kv_span],
+                            rows_per_slice,
+                            pos0,
+                            kv_w,
+                            qkv_stride,
+                            q_w,
+                            q_w + kv_w,
+                        );
+                        if let (Some(idx_w), Some(idx_k_all)) =
+                            (dw.indexer.as_ref(), idx_k.as_mut())
+                        {
+                            let ik_base = global_base * idx_d * 2;
+                            let ik_span = cap * idx_d * 2;
+                            let kw_off = row_idx * kw_stride * 2;
+                            let kw_len = rows_per_slice * kw_stride * 2;
+                            dsa_idx_k_norm_append_cpu(
+                                &self.dsa_idx_kw[kw_off..kw_off + kw_len],
+                                &idx_w.k_norm_w,
+                                &idx_w.k_norm_b,
+                                &mut idx_k_all[ik_base..ik_base + ik_span],
+                                rows_per_slice,
+                                pos0,
+                                idx_d,
+                                kw_stride,
+                                1e-6,
+                            );
+                            if pos0 + rows_per_slice > top_k {
+                                let iq_off = row_idx * idx_h * idx_d * 2;
+                                let iq_len = rows_per_slice * idx_h * idx_d * 2;
+                                let tk_off = row_idx * top_k * 4;
+                                let tk_len = rows_per_slice * top_k * 4;
+                                dsa_indexer_topk_cpu(
+                                    &self.dsa_idx_q[iq_off..iq_off + iq_len],
+                                    &self.dsa_idx_kw[kw_off..kw_off + kw_len],
+                                    &idx_k_all[ik_base..ik_base + ik_span],
+                                    &mut self.dsa_topk[tk_off..tk_off + tk_len],
+                                    rows_per_slice,
+                                    pos0,
+                                    idx_h,
+                                    idx_d,
+                                    top_k,
+                                );
+                            }
+                        }
+                        let tk_off = row_idx * top_k * 4;
+                        let tk_len = rows_per_slice * top_k * 4;
+                        let out_off = row_idx * q_w * 2;
+                        let out_len = rows_per_slice * q_w * 2;
+                        dsa_mqa_attention_cpu(
+                            &self.gdp_qkv_buf[qkv_off..qkv_off + qkv_len],
+                            &k[kv_base..kv_base + kv_span],
+                            &v[kv_base..kv_base + kv_span],
+                            &self.dsa_topk[tk_off..tk_off + tk_len],
+                            &mut self.mixer_tmp[out_off..out_off + out_len],
+                            rows_per_slice,
+                            pos0,
+                            n_q,
+                            n_kv,
+                            head_dim,
+                            qkv_stride,
+                            top_k,
+                            has_idx,
+                        );
+                    }
+                    self.exec.linear_bf16(
+                        &mut self.mixer_tmp[..n_toks * q_w * 2],
+                        &mut dw.o_proj,
+                        &mut self.sub_out[..emb_bytes],
+                        n_toks,
+                    )?;
+                    if !has_wide {
+                        self.exec.post_norm_add(
+                            &mut self.residual[..emb_bytes],
+                            &mut self.sub_out[..emb_bytes],
+                            &mut self.normed[..emb_bytes],
+                            lspec.post_mixer_norm.zip(lw.post_attn_norm.as_deref_mut()),
+                            n_toks,
+                            h,
+                        )?;
+                    }
                 }
                 _ => unreachable!("validated mixer weights match MixerSpec"),
+            }
+
+            // 2a-post. Wide-residual mixer write (+ pre-FFN read if this block has an FFN).
+            if let Some(attn_wide) = lw.attn_wide {
+                if let Some(ffn_wide) = lw.ffn_wide {
+                    let pre_ffn_eps = lspec.pre_ffn_norm.unwrap_or(self.spec.final_norm).eps;
+                    let pre_ffn_w = lw
+                        .pre_ffn_norm
+                        .as_deref()
+                        .or(lw.post_attn_norm.as_deref())
+                        .context("wide-residual FFN layer missing pre_ffn_norm")?;
+                    wide_residual_op_cpu(
+                        &mut self.wide_streams[..n_toks * num_streams * h * 4],
+                        &self.sub_out[..emb_bytes],
+                        &self.sub_out[..emb_bytes],
+                        pre_ffn_w,
+                        &mut self.normed[..emb_bytes],
+                        pre_ffn_w,
+                        &mut self.residual[..emb_bytes],
+                        n_toks,
+                        h,
+                        num_streams,
+                        1 | 4,
+                        pre_ffn_eps,
+                        max_forget,
+                        attn_wide.write,
+                        attn_wide.retention,
+                        ffn_wide.read,
+                        [0.0; 4],
+                    );
+                } else {
+                    let dummy_w = lw
+                        .input_norm
+                        .as_deref()
+                        .context("wide-residual mixer-only layer missing input_norm")?;
+                    wide_residual_op_cpu(
+                        &mut self.wide_streams[..n_toks * num_streams * h * 4],
+                        &self.sub_out[..emb_bytes],
+                        &self.sub_out[..emb_bytes],
+                        dummy_w,
+                        &mut self.normed[..emb_bytes],
+                        dummy_w,
+                        &mut self.wide_normed2[..emb_bytes],
+                        n_toks,
+                        h,
+                        num_streams,
+                        1,
+                        self.spec.final_norm.eps,
+                        max_forget,
+                        attn_wide.write,
+                        attn_wide.retention,
+                        [0.0; 4],
+                        [0.0; 4],
+                    );
+                }
             }
 
             // 2b. Optional FFN sublayer (`DenseSwiGlu`, `DenseRelu2`, or `Moe`).
             if let (Some(ffn_spec), Some(ffn_w)) = (&lspec.ffn, &mut lw.ffn) {
                 let pre_ffn_spec = lspec.pre_ffn_norm.unwrap_or(self.spec.final_norm);
-                let pre_ffn_w = lw
-                    .pre_ffn_norm
-                    .as_deref_mut()
-                    .or(lw.post_attn_norm.as_deref_mut())
-                    .context("FFN layer missing pre_ffn_norm / post_attn_norm")?;
-                self.exec.rmsnorm_bf16(
-                    &mut self.residual[..emb_bytes],
-                    pre_ffn_w,
-                    &mut self.normed[..emb_bytes],
-                    n_toks,
-                    h,
-                    pre_ffn_spec,
-                )?;
+                if !has_wide {
+                    let pre_ffn_w = lw
+                        .pre_ffn_norm
+                        .as_deref_mut()
+                        .or(lw.post_attn_norm.as_deref_mut())
+                        .context("FFN layer missing pre_ffn_norm / post_attn_norm")?;
+                    self.exec.rmsnorm_bf16(
+                        &mut self.residual[..emb_bytes],
+                        pre_ffn_w,
+                        &mut self.normed[..emb_bytes],
+                        n_toks,
+                        h,
+                        pre_ffn_spec,
+                    )?;
+                }
 
+                let mut wide_has_shared = false;
                 match (ffn_spec, ffn_w) {
                     (FfnSpec::DenseSwiGlu { intermediate_size }, GenericFfnWeights::Dense(dw)) => {
                         let inter = *intermediate_size;
@@ -997,7 +1439,8 @@ impl CpuDecoderBackend {
                             top_k,
                             expert_intermediate_size,
                             shared_intermediate_size,
-                            activation: MoeActivation::Relu2,
+                            latent_dim,
+                            activation,
                             router:
                                 RouterKind::SigmoidBias {
                                     n_group,
@@ -1019,12 +1462,25 @@ impl CpuDecoderBackend {
                             *route_scale,
                             *norm_topk_prob,
                         );
+                        let clamp_scale = match *activation {
+                            MoeActivation::ClampedRelu2 { tanh_clamp } => Some(tanh_clamp),
+                            MoeActivation::Relu2 => None,
+                            other => {
+                                bail!("CpuDecoderBackend MoE unsupported activation {other:?}")
+                            }
+                        };
                         let rl_bytes = n_toks * ne * 4;
                         let tk_bytes = n_toks * tk * 4;
                         let eh_bytes = n_toks * tk * e_inter * 2;
+                        let use_shortcut = mw.shortcut_read.is_some();
+                        let routed_in = if use_shortcut {
+                            &mut self.wide_normed2[..emb_bytes]
+                        } else {
+                            &mut self.normed[..emb_bytes]
+                        };
 
                         self.exec.router_logits_f32(
-                            &mut self.normed[..emb_bytes],
+                            routed_in,
                             &mut mw.router_w,
                             &mut self.moe_router_logits[..rl_bytes],
                             n_toks,
@@ -1063,12 +1519,37 @@ impl CpuDecoderBackend {
                             );
                         }
 
-                        match &mut mw.expert_up_slab {
-                            StackedExpertWeights::Bf16 { w, .. } => {
+                        let (exp_in_dim, exp_in_bytes) = if let (Some(ld), Some(ldown)) =
+                            (*latent_dim, mw.latent_down.as_mut())
+                        {
+                            let lb = n_toks * ld * 2;
+                            self.exec.linear_bf16(
+                                routed_in,
+                                ldown,
+                                &mut self.moe_latent_in[..lb],
+                                n_toks,
+                            )?;
+                            (ld, lb)
+                        } else {
+                            (h, emb_bytes)
+                        };
+                        let exp_in_slice: &mut [u8] = if latent_dim.is_some() {
+                            &mut self.moe_latent_in[..exp_in_bytes]
+                        } else {
+                            routed_in
+                        };
+                        let exp_out_slice: &mut [u8] = if latent_dim.is_some() {
+                            &mut self.moe_latent_out[..exp_in_bytes]
+                        } else {
+                            &mut self.sub_out[..emb_bytes]
+                        };
+
+                        match (&mut mw.expert_up_slab, clamp_scale) {
+                            (StackedExpertWeights::Bf16 { w, .. }, None) => {
                                 self.exec.runtime.dispatch(
                                     "laminar_moe_bf16_w1_relu2",
                                     &mut [
-                                        &mut self.normed[..emb_bytes],
+                                        exp_in_slice,
                                         &mut self.moe_topk_ids[..tk_bytes],
                                         w.as_mut_slice(),
                                         &mut self.moe_expert_hidden[..eh_bytes],
@@ -1076,18 +1557,34 @@ impl CpuDecoderBackend {
                                     &[
                                         RustCpuScalar::U32(n_toks as u32),
                                         RustCpuScalar::U32(tk as u32),
-                                        RustCpuScalar::U32(h as u32),
+                                        RustCpuScalar::U32(exp_in_dim as u32),
                                         RustCpuScalar::U32(e_inter as u32),
                                     ],
                                 )?;
                             }
-                            StackedExpertWeights::Nvfp4 {
-                                w_u8, sc_u8, gs2, ..
-                            } => {
+                            (StackedExpertWeights::Bf16 { w, .. }, Some(cs)) => {
+                                moe_bf16_w1_clamped_relu2_cpu(
+                                    exp_in_slice,
+                                    &self.moe_topk_ids[..tk_bytes],
+                                    w,
+                                    &mut self.moe_expert_hidden[..eh_bytes],
+                                    n_toks,
+                                    tk,
+                                    exp_in_dim,
+                                    e_inter,
+                                    cs,
+                                );
+                            }
+                            (
+                                StackedExpertWeights::Nvfp4 {
+                                    w_u8, sc_u8, gs2, ..
+                                },
+                                None,
+                            ) => {
                                 self.exec.runtime.dispatch(
                                     "laminar_moe_nvfp4_w1_relu2",
                                     &mut [
-                                        &mut self.normed[..emb_bytes],
+                                        exp_in_slice,
                                         &mut self.moe_topk_ids[..tk_bytes],
                                         w_u8.as_mut_slice(),
                                         sc_u8.as_mut_slice(),
@@ -1096,9 +1593,35 @@ impl CpuDecoderBackend {
                                     &[
                                         RustCpuScalar::U32(n_toks as u32),
                                         RustCpuScalar::U32(tk as u32),
-                                        RustCpuScalar::U32(h as u32),
+                                        RustCpuScalar::U32(exp_in_dim as u32),
                                         RustCpuScalar::U32(e_inter as u32),
                                         RustCpuScalar::F32(*gs2),
+                                    ],
+                                )?;
+                            }
+                            (
+                                StackedExpertWeights::Nvfp4 {
+                                    w_u8, sc_u8, gs2, ..
+                                },
+                                Some(cs),
+                            ) => {
+                                self.exec.runtime.dispatch(
+                                    "laminar_moe_nvfp4_w1_act",
+                                    &mut [
+                                        exp_in_slice,
+                                        &mut self.moe_topk_ids[..tk_bytes],
+                                        w_u8.as_mut_slice(),
+                                        sc_u8.as_mut_slice(),
+                                        &mut self.moe_expert_hidden[..eh_bytes],
+                                    ],
+                                    &[
+                                        RustCpuScalar::U32(n_toks as u32),
+                                        RustCpuScalar::U32(tk as u32),
+                                        RustCpuScalar::U32(exp_in_dim as u32),
+                                        RustCpuScalar::U32(e_inter as u32),
+                                        RustCpuScalar::F32(*gs2),
+                                        RustCpuScalar::F32(cs),
+                                        RustCpuScalar::F32(1.0_f32 / cs),
                                     ],
                                 )?;
                             }
@@ -1113,12 +1636,12 @@ impl CpuDecoderBackend {
                                         &mut self.moe_topk_ids[..tk_bytes],
                                         &mut self.moe_topk_weights[..tk_bytes],
                                         w.as_mut_slice(),
-                                        &mut self.sub_out[..emb_bytes],
+                                        exp_out_slice,
                                     ],
                                     &[
                                         RustCpuScalar::U32(n_toks as u32),
                                         RustCpuScalar::U32(tk as u32),
-                                        RustCpuScalar::U32(h as u32),
+                                        RustCpuScalar::U32(exp_in_dim as u32),
                                         RustCpuScalar::U32(e_inter as u32),
                                     ],
                                 )?;
@@ -1134,17 +1657,39 @@ impl CpuDecoderBackend {
                                         &mut self.moe_topk_weights[..tk_bytes],
                                         w_u8.as_mut_slice(),
                                         sc_u8.as_mut_slice(),
-                                        &mut self.sub_out[..emb_bytes],
+                                        exp_out_slice,
                                     ],
                                     &[
                                         RustCpuScalar::U32(n_toks as u32),
                                         RustCpuScalar::U32(tk as u32),
-                                        RustCpuScalar::U32(h as u32),
+                                        RustCpuScalar::U32(exp_in_dim as u32),
                                         RustCpuScalar::U32(e_inter as u32),
                                         RustCpuScalar::F32(*gs2),
                                     ],
                                 )?;
                             }
+                        }
+
+                        if let (Some(ld), Some(lnorm), Some(lup)) = (
+                            *latent_dim,
+                            mw.latent_norm_w.as_mut(),
+                            mw.latent_up.as_mut(),
+                        ) {
+                            let lb = n_toks * ld * 2;
+                            self.exec.rmsnorm_bf16(
+                                &mut self.moe_latent_out[..lb],
+                                lnorm,
+                                &mut self.moe_latent_in[..lb],
+                                n_toks,
+                                ld,
+                                pre_ffn_spec,
+                            )?;
+                            self.exec.linear_bf16(
+                                &mut self.moe_latent_in[..lb],
+                                lup,
+                                &mut self.sub_out[..emb_bytes],
+                                n_toks,
+                            )?;
                         }
 
                         if let (Some(su), Some(sd)) = (&mut mw.shared_up, &mut mw.shared_down) {
@@ -1155,41 +1700,86 @@ impl CpuDecoderBackend {
                                 &mut self.mlp_up_buf[..sh_bytes],
                                 n_toks,
                             )?;
-                            self.exec.runtime.dispatch(
-                                "laminar_relu2_bf16",
-                                &mut [
-                                    &mut self.mlp_up_buf[..sh_bytes],
+                            if clamp_scale.is_none() {
+                                self.exec.runtime.dispatch(
+                                    "laminar_relu2_bf16",
+                                    &mut [
+                                        &mut self.mlp_up_buf[..sh_bytes],
+                                        &mut self.mlp_act[..sh_bytes],
+                                    ],
+                                    &[RustCpuScalar::U32((n_toks * sh_inter) as u32)],
+                                )?;
+                            } else {
+                                relu2_bf16_cpu(
+                                    &self.exec.pool,
+                                    &self.mlp_up_buf[..sh_bytes],
+                                    clamp_scale,
                                     &mut self.mlp_act[..sh_bytes],
-                                ],
-                                &[RustCpuScalar::U32((n_toks * sh_inter) as u32)],
-                            )?;
+                                );
+                            }
                             self.exec.linear_bf16(
                                 &mut self.mlp_act[..sh_bytes],
                                 sd,
                                 &mut self.moe_shared_out[..emb_bytes],
                                 n_toks,
                             )?;
-                            self.exec.runtime.dispatch(
-                                "laminar_add_inplace_bf16",
-                                &mut [
-                                    &mut self.sub_out[..emb_bytes],
-                                    &mut self.moe_shared_out[..emb_bytes],
-                                ],
-                                &[RustCpuScalar::U32((n_toks * h) as u32)],
-                            )?;
+                            if has_wide {
+                                wide_has_shared = true;
+                            } else {
+                                self.exec.runtime.dispatch(
+                                    "laminar_add_inplace_bf16",
+                                    &mut [
+                                        &mut self.sub_out[..emb_bytes],
+                                        &mut self.moe_shared_out[..emb_bytes],
+                                    ],
+                                    &[RustCpuScalar::U32((n_toks * h) as u32)],
+                                )?;
+                            }
                         }
                     }
                     _ => unreachable!("validated FFN weights match FfnSpec"),
                 }
 
-                self.exec.post_norm_add(
-                    &mut self.residual[..emb_bytes],
-                    &mut self.sub_out[..emb_bytes],
-                    &mut self.normed[..emb_bytes],
-                    lspec.post_ffn_norm.zip(lw.post_ffn_norm.as_deref_mut()),
-                    n_toks,
-                    h,
-                )?;
+                if let Some(ffn_wide) = lw.ffn_wide {
+                    let dummy_w = lw
+                        .input_norm
+                        .as_deref()
+                        .context("wide-residual FFN layer missing input_norm")?;
+                    let w_flags = if wide_has_shared { 1 | 2 } else { 1 };
+                    let upd2 = if wide_has_shared {
+                        &self.moe_shared_out[..emb_bytes]
+                    } else {
+                        &self.sub_out[..emb_bytes]
+                    };
+                    wide_residual_op_cpu(
+                        &mut self.wide_streams[..n_toks * num_streams * h * 4],
+                        &self.sub_out[..emb_bytes],
+                        upd2,
+                        dummy_w,
+                        &mut self.normed[..emb_bytes],
+                        dummy_w,
+                        &mut self.wide_normed2[..emb_bytes],
+                        n_toks,
+                        h,
+                        num_streams,
+                        w_flags,
+                        pre_ffn_spec.eps,
+                        max_forget,
+                        ffn_wide.write,
+                        ffn_wide.retention,
+                        [0.0; 4],
+                        [0.0; 4],
+                    );
+                } else {
+                    self.exec.post_norm_add(
+                        &mut self.residual[..emb_bytes],
+                        &mut self.sub_out[..emb_bytes],
+                        &mut self.normed[..emb_bytes],
+                        lspec.post_ffn_norm.zip(lw.post_ffn_norm.as_deref_mut()),
+                        n_toks,
+                        h,
+                    )?;
+                }
             }
         }
 
@@ -1203,20 +1793,45 @@ impl CpuDecoderBackend {
                 .lm_head
                 .as_mut()
                 .context("tail stage missing lm_head")?;
-            let (rows, row_byte_off) = if all_rows_logits {
+            let (rows, row_idx_start) = if all_rows_logits {
                 (n_toks, 0usize)
             } else {
-                (1usize, (n_toks - 1) * h * 2)
+                (1usize, n_toks - 1)
             };
             let norm_bytes = rows * h * 2;
-            self.exec.rmsnorm_bf16(
-                &mut self.residual[row_byte_off..row_byte_off + norm_bytes],
-                final_norm,
-                &mut self.normed[..norm_bytes],
-                rows,
-                h,
-                self.spec.final_norm,
-            )?;
+            if let Some(final_read) = self.final_read_logit {
+                let s_off = row_idx_start * num_streams * h * 4;
+                let s_len = rows * num_streams * h * 4;
+                wide_residual_op_cpu(
+                    &mut self.wide_streams[s_off..s_off + s_len],
+                    &self.sub_out[..norm_bytes],
+                    &self.sub_out[..norm_bytes],
+                    final_norm,
+                    &mut self.normed[..norm_bytes],
+                    final_norm,
+                    &mut self.wide_normed2[..norm_bytes],
+                    rows,
+                    h,
+                    num_streams,
+                    4,
+                    self.spec.final_norm.eps,
+                    max_forget,
+                    [0.0; 4],
+                    [0.0; 4],
+                    final_read,
+                    [0.0; 4],
+                );
+            } else {
+                let row_byte_off = row_idx_start * h * 2;
+                self.exec.rmsnorm_bf16(
+                    &mut self.residual[row_byte_off..row_byte_off + norm_bytes],
+                    final_norm,
+                    &mut self.normed[..norm_bytes],
+                    rows,
+                    h,
+                    self.spec.final_norm,
+                )?;
+            }
             self.exec.lm_head_logits(
                 &mut self.normed[..norm_bytes],
                 lm_head,

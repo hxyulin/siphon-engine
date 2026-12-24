@@ -1,10 +1,10 @@
-//! NVIDIA CUDA benchmark runners (`Qwen 4`, `Mistral 5`, and generic decoders such as `Muse Glimmer 1.5`).
+//! NVIDIA CUDA benchmark runners (`Qwen 4` and generic decoders via `GenericDecoderEngine`).
 
 use std::{fs, time::Instant};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use siphon::{
-    Checkpoint, Mistral5Config, Qwen4Config, TekkenTokenizer,
+    Checkpoint, Qwen4Config,
     models::qwen4::{
         Qwen4CapacityPlan, Qwen4PlanInputs, Qwen4PooledPlan, available_host_ram_bytes,
     },
@@ -12,10 +12,6 @@ use siphon::{
 use siphon_runtime::{
     Gpu,
     decoder_engine::GenericCudaDecoderModel,
-    mistral5::{
-        DEFAULT_PREFILL_CHUNK as M5_DEFAULT_PREFILL_CHUNK, Mistral5CudaModel,
-        Mistral5DensePrecision, Mistral5KvPrecision, Mistral5MoePrecision,
-    },
     ops::{qwen4::Qwen4Ops, sample::Sampling},
     qwen4::{
         DEFAULT_QWEN4_DFLASH2_DRAFT, DEFAULT_QWEN4_DRAFT, EvalOptions, MAX_QWEN4_BATCH_VERIFY,
@@ -30,50 +26,8 @@ use crate::serve::engine::{ArchDispatch, ModelRegistry};
 
 use super::{
     Args,
-    common::{
-        parse_tokens_file, resolve_generic_load_opts, run_generic_decoder_bench, run_mistral5_bench,
-    },
+    common::{parse_tokens_file, resolve_generic_load_opts, run_generic_decoder_bench},
 };
-
-fn run_mistral5_cuda(args: &Args) -> anyhow::Result<()> {
-    let cfg = Mistral5Config::load(&args.model_dir)?;
-    let tok = TekkenTokenizer::load(&args.model_dir)?;
-    let precision = match args.weights.as_deref() {
-        Some("bf16") => Mistral5DensePrecision::Bf16,
-        Some("int8") => Mistral5DensePrecision::Int8,
-        _ => Mistral5DensePrecision::Mxfp8,
-    };
-    let quant_manifest =
-        siphon_runtime::absvq::SiphonQuantManifest::load_optional(&args.model_dir)?;
-    let kv_precision = if args.kv == "nvfp4-host" {
-        Mistral5KvPrecision::Nvfp4Host
-    } else if args.kv == "nvfp4" {
-        Mistral5KvPrecision::Nvfp4
-    } else {
-        quant_manifest
-            .as_ref()
-            .map_or(Mistral5KvPrecision::Bf16, |m| m.default_kv_precision)
-    };
-    let moe_precision = Mistral5MoePrecision::from_cli_str(&args.experts);
-
-    run_mistral5_bench(args, &cfg, &tok, !args.no_mtp, |capacity| {
-        let max_chunk = if capacity >= 131_072 {
-            64
-        } else {
-            M5_DEFAULT_PREFILL_CHUNK.min(capacity)
-        };
-        let device_ordinal = args.devices.first().copied().unwrap_or(0);
-        Mistral5CudaModel::load_with_options(
-            device_ordinal,
-            &args.model_dir,
-            capacity,
-            max_chunk,
-            precision,
-            kv_precision,
-            moe_precision,
-        )
-    })
-}
 
 #[expect(
     clippy::cast_precision_loss,
@@ -82,7 +36,6 @@ fn run_mistral5_cuda(args: &Args) -> anyhow::Result<()> {
 )]
 pub(super) fn run(args: Args) -> anyhow::Result<()> {
     match ModelRegistry::resolve_dir(&args.model_dir) {
-        Ok(ArchDispatch::Mistral5) => return run_mistral5_cuda(&args),
         Ok(ArchDispatch::GenericDecoder(spec)) => {
             let load_opts = resolve_generic_load_opts(&args, &spec, 16);
             let mut model = GenericCudaDecoderModel::load_with_options(&args.model_dir, load_opts)?;

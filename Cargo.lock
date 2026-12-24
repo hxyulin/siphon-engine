@@ -1130,7 +1130,7 @@ dependencies = [
 [[package]]
 name = "laminar-core"
 version = "0.3.0"
-source = "git+https://github.com/hxyulin/laminar.git?rev=563a2d781cfb49d70baf3b5bceba5949d3cb2dcb#563a2d781cfb49d70baf3b5bceba5949d3cb2dcb"
+source = "git+https://github.com/hxyulin/laminar.git?rev=3582fde1ba44aa76cc20959780a7038858b8a959#3582fde1ba44aa76cc20959780a7038858b8a959"
 dependencies = [
  "anyhow",
  "serde",
@@ -1140,7 +1140,7 @@ dependencies = [
 [[package]]
 name = "laminar-runtime"
 version = "0.3.0"
-source = "git+https://github.com/hxyulin/laminar.git?rev=563a2d781cfb49d70baf3b5bceba5949d3cb2dcb#563a2d781cfb49d70baf3b5bceba5949d3cb2dcb"
+source = "git+https://github.com/hxyulin/laminar.git?rev=3582fde1ba44aa76cc20959780a7038858b8a959#3582fde1ba44aa76cc20959780a7038858b8a959"
 dependencies = [
  "anyhow",
  "ash",
@@ -1944,6 +1944,7 @@ dependencies = [
  "shlex",
  "siphon-engine",
  "siphon-kernels",
+ "siphon-quant",
  "siphon-runtime",
  "tempfile",
  "tokenizers",
@@ -1978,6 +1979,24 @@ dependencies = [
  "serde_json",
  "sha2",
  "siphon-engine",
+]
+
+[[package]]
+name = "siphon-quant"
+version = "0.3.1"
+dependencies = [
+ "anyhow",
+ "cudarc",
+ "half",
+ "libloading 0.8.9",
+ "memmap2",
+ "safetensors",
+ "serde",
+ "serde_json",
+ "siphon-engine",
+ "siphon-kernels",
+ "siphon-runtime",
+ "tempfile",
 ]
 
 [[package]]

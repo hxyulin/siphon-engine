@@ -216,7 +216,6 @@ const fn is_tunable_body(body: &KernelBody) -> bool {
             | KernelBody::TiledGemmDesc(_)
             | KernelBody::Scan(_)
             | KernelBody::QuantGemv { .. }
-            | KernelBody::RmsNorm { .. }
             | KernelBody::SwiGluFused { .. }
     )
 }

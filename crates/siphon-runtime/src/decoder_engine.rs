@@ -26,10 +26,16 @@ mod dflash_rocm;
 mod dflash_slots;
 #[cfg(target_os = "macos")]
 mod metal;
+mod mistral5_cpu;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+mod mistral5_cuda;
+#[cfg(target_os = "macos")]
+mod mistral5_metal;
 pub mod pipeline;
 pub mod rdma;
 #[cfg(target_os = "linux")]
 mod rocm;
+mod spec_adapter;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod tp_cuda;
 pub mod transport;
@@ -69,6 +75,7 @@ pub use self::rdma::{
 };
 #[cfg(target_os = "linux")]
 pub use self::rocm::{GenericRocmDecoderModel, RocmDecoderBackend};
+pub use self::spec_adapter::Dflash2EngineDrafter;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub use self::tp_cuda::{GenericTpCudaDecoderModel, TpCudaDecoderBackend};
 pub use self::transport::{
@@ -580,6 +587,24 @@ pub trait DecoderBackend {
     ) -> Result<()> {
         Ok(())
     }
+
+    /// Optional hint to prefetch external Engram / n-gram lookup embeddings for upcoming `tokens`.
+    fn prefetch_engram_tokens(&mut self, _tokens: &[u32]) {}
+
+    /// Optional hook to roll back `slot`'s internal device state (SWA rings, Mamba-2, Engram)
+    /// to logical position `to_pos`. Global-KV-only backends need no extra device work and may
+    /// rely on [`GenericDecoderEngine::rollback_slot`].
+    fn rollback_slot(&mut self, _slot: usize, _to_pos: usize) -> Result<()> {
+        bail!(
+            "rollback_slot is not supported by the {} backend",
+            self.backend_name()
+        )
+    }
+
+    /// Optional unified MoE expert cache telemetry (`None` when all weights are fully resident).
+    fn moe_cache_stats(&self) -> Option<crate::moe_cache::MoeCacheStats> {
+        None
+    }
 }
 
 /// A prompt whose first `slots[slot].pos` tokens are in the KV cache.
@@ -627,7 +652,11 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
             })
             .min();
         let swa_window = min_window.unwrap_or(usize::MAX);
-        let has_mamba2 = spec.has_mamba2();
+        let has_mamba2 = spec.has_mamba2()
+            || spec
+                .layers
+                .iter()
+                .any(|l| matches!(l.mixer, MixerSpec::Gdp { .. }));
         let cap = capacity.max(min_window.unwrap_or(1));
         let max_batch = max_batch.clamp(1, backend.max_batch_limit().min(MAX_DECODER_LOGIT_ROWS));
         let slots = SharedKvSpanPool::new(max_batch, cap);
@@ -751,6 +780,46 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
         self.slots[slot].invalidate();
         self.backend.set_dflash_ctx_len(slot, 0);
         self.backend.on_slot_reset(slot);
+    }
+
+    /// Rolls back `slot` to logical token position `to_pos` (`<= current pos`).
+    ///
+    /// For global-KV-only architectures (or SWA architectures where `pos <= swa_window`),
+    /// rewinds slot position and `DFlash-2` context length cleanly in place; otherwise delegates
+    /// to [`DecoderBackend::rollback_slot`].
+    pub fn rollback_slot(&mut self, slot: usize, to_pos: usize) -> Result<()> {
+        ensure!(
+            slot < self.max_batch,
+            "rollback_slot: slot {slot} >= max_batch {}",
+            self.max_batch
+        );
+        let cur_pos = self.slots[slot].pos;
+        ensure!(
+            to_pos <= cur_pos,
+            "rollback_slot: target pos {to_pos} > current pos {cur_pos}"
+        );
+        if to_pos == cur_pos {
+            return Ok(());
+        }
+        if cur_pos <= self.rewind_window() {
+            self.slots[slot].pos = to_pos;
+            self.slots[slot].live_tokens.truncate(to_pos);
+            self.backend.set_dflash_ctx_len(slot, to_pos);
+            Ok(())
+        } else {
+            self.backend.rollback_slot(slot, to_pos)?;
+            self.slots[slot].pos = to_pos;
+            self.slots[slot].live_tokens.truncate(to_pos);
+            self.backend.set_dflash_ctx_len(slot, to_pos);
+            Ok(())
+        }
+    }
+
+    /// Optional unified MoE expert cache telemetry reported by the underlying backend.
+    #[inline]
+    #[must_use]
+    pub fn moe_cache_stats(&self) -> Option<crate::moe_cache::MoeCacheStats> {
+        self.backend.moe_cache_stats()
     }
 
     /// Returns `true` if `slot` can be admitted for `need_tokens` without evicting active slots.
@@ -1825,6 +1894,19 @@ pub(crate) fn detect_loaded_weight_precisions<B>(
                 inspect(&m.in_proj, &mut has_nvfp4, &mut has_bf16);
                 inspect(&m.out_proj, &mut has_nvfp4, &mut has_bf16);
             }
+            GenericMixerWeights::Gdp(g) => {
+                inspect(&g.wqkv_gate, &mut has_nvfp4, &mut has_bf16);
+                inspect(&g.w_decay_beta, &mut has_nvfp4, &mut has_bf16);
+                inspect(&g.o_proj, &mut has_nvfp4, &mut has_bf16);
+            }
+            GenericMixerWeights::SparseDsa(d) => {
+                inspect(&d.wqkv, &mut has_nvfp4, &mut has_bf16);
+                inspect(&d.o_proj, &mut has_nvfp4, &mut has_bf16);
+                if let Some(ref idx) = d.indexer {
+                    inspect(&idx.wq_b, &mut has_nvfp4, &mut has_bf16);
+                    inspect(&idx.wk_weights_proj, &mut has_nvfp4, &mut has_bf16);
+                }
+            }
         }
         match &lw.ffn {
             None => {}
@@ -1837,6 +1919,12 @@ pub(crate) fn detect_loaded_weight_precisions<B>(
             }
             Some(GenericFfnWeights::Moe(m)) => {
                 inspect(&m.router_w, &mut has_nvfp4, &mut has_bf16);
+                if let Some(ref ld) = m.latent_down {
+                    inspect(ld, &mut has_nvfp4, &mut has_bf16);
+                }
+                if let Some(ref lu) = m.latent_up {
+                    inspect(lu, &mut has_nvfp4, &mut has_bf16);
+                }
                 inspect_slab(&m.expert_up_slab, &mut has_nvfp4, &mut has_bf16);
                 inspect_slab(&m.expert_down_slab, &mut has_nvfp4, &mut has_bf16);
                 if let Some(ref su) = m.shared_up {
@@ -2330,5 +2418,55 @@ mod tests {
                 engine.slot_position(slot)
             );
         }
+    }
+
+    #[test]
+    fn generic_decoder_engine_unified_spec_session_lookup_and_dflash2() {
+        use crate::spec_session::{LookupDrafter, SpecSession};
+
+        let mut mg_spec =
+            DecoderArchSpec::from_hf_config_str(r#"{"model_type": "muse_glimmer"}"#).unwrap();
+        mg_spec.vocab = 64;
+
+        // 1. Plain baseline vs unified SpecSession<GenericDecoderEngine, LookupDrafter>
+        let prompt = vec![1u32, 2, 3, 4, 5, 6, 1, 2, 3, 4];
+        let mut plain_eng = GenericDecoderEngine::from_backend(
+            MockDecoderBackend::new(mg_spec.clone(), 1),
+            4096,
+            1,
+            16,
+        )
+        .unwrap();
+        let mut plain_toks = Vec::with_capacity(12);
+        let mut tok = plain_eng.prefill_slot(0, &prompt, greedy()).unwrap();
+        plain_toks.push(tok);
+        for _ in 1..12 {
+            tok = plain_eng.step_greedy(tok).unwrap();
+            plain_toks.push(tok);
+        }
+
+        let lk_eng = GenericDecoderEngine::from_backend(
+            MockDecoderBackend::new(mg_spec.clone(), 1),
+            4096,
+            1,
+            16,
+        )
+        .unwrap();
+        let mut lk_sess = SpecSession::new(lk_eng, LookupDrafter::standalone());
+        let lk_toks = lk_sess.generate(&prompt, 12).unwrap();
+        assert_eq!(lk_toks, plain_toks);
+
+        // 2. Unified SpecSession<GenericDecoderEngine, Dflash2EngineDrafter>
+        let df_eng = GenericDecoderEngine::from_backend(
+            MockDecoderBackend::with_dflash(mg_spec, 1, Some(Dflash2Spec::new(4, 4))),
+            4096,
+            1,
+            16,
+        )
+        .unwrap();
+        let mut df_sess = SpecSession::new(df_eng, Dflash2EngineDrafter);
+        let df_toks = df_sess.generate(&prompt, 12).unwrap();
+        assert_eq!(df_toks, plain_toks);
+        assert!(df_sess.stats().dflash2_stats.rounds > 0);
     }
 }

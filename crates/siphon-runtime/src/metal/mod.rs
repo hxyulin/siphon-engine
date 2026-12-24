@@ -1,9 +1,7 @@
-//! Apple Silicon Metal runtime backed by Laminar JIT kernels (`MetalRuntime`) and
-//! batched unified-memory execution for Mistral 5 (`NemoChonk`) via `bridge.mm`.
+//! Apple Silicon Metal runtime backed by Laminar JIT kernels (`MetalRuntime`) via `bridge.mm`.
 
 pub(crate) mod canonical;
 pub mod device;
-pub mod mistral5;
 
 use std::{path::Path, process::Command};
 
@@ -12,12 +10,7 @@ use siphon_kernels::{EngineTarget, JitBuildReport, KernelJitCache, ModelKernelPr
 
 use crate::jit::kernel_bundle_dir;
 
-pub use crate::absvq::{Mistral5KvPrecision, Mistral5MoePrecision};
 pub use device::{MetalBuffer, MetalCmdEncoder, MetalDevice, MetalLibrary, MetalPipeline};
-pub use mistral5::{
-    Mistral5DensePrecision, Mistral5MetalModel, Mistral5MetalWeights, Mistral5PrefixSnapshot,
-    MtpStepResult, sample_logits,
-};
 
 /// Apple Silicon Metal runtime handle managing JIT-compiled / cached Laminar Metal libraries.
 #[derive(Clone, Debug)]
@@ -104,19 +97,19 @@ impl MetalRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use siphon_kernels::Qwen4Profile;
+    use siphon_kernels::MuseGlimmerProfile;
     use std::fs;
 
     #[test]
-    fn metal_runtime_prepares_qwen4_declarative_library() {
+    fn metal_runtime_prepares_canonical_core_library() {
         let tmp = std::env::temp_dir().join(format!("siphon-runtime-metal-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         let rt = MetalRuntime::with_cache(KernelJitCache::new(&tmp));
-        let profile = ModelKernelProfile::Qwen4(Qwen4Profile::default());
+        let profile = ModelKernelProfile::MuseGlimmer(MuseGlimmerProfile::default());
 
         let cold = rt
             .prepare_profile(&profile)
-            .expect("compile qwen4_metal via MetalRuntime");
+            .expect("compile canonical stdlib/core Metal library via MetalRuntime");
         assert_eq!(cold.artifacts.len(), 1);
         assert_eq!(cold.cache_misses, 1);
         assert!(cold.artifacts[0].artifact_bytes > 1024);

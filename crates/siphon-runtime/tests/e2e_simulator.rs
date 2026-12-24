@@ -1758,3 +1758,546 @@ fn simulator_nemotron_h_mamba2_moe_parity_snapshot_batch_and_rollback() {
         );
     }
 }
+
+/// Writes a 2-block (`M-*E`, 4 sublayers) synthetic Mistral 5 (`NemoChonk`) BF16 checkpoint
+/// exercising 3-stream `ResidualSpec::Wide`, `MixerSpec::Gdp` (3-Householder), `MixerSpec::SparseAttn(Dsa)`
+/// with lightning indexer (`topk=4`), `FfnSpec::DenseRelu2(ClampedRelu2)`, and latent shortcut
+/// `FfnSpec::Moe(ClampedRelu2)` + shared expert (`dim=128`, `vocab=128`).
+#[expect(
+    clippy::too_many_lines,
+    reason = "constructs complete 2-block Mistral 5 params.json + safetensors fixture"
+)]
+fn write_mistral5_sim_ckpt(dir: &Path) {
+    fn push_bf16(
+        tensors: &mut Vec<(String, Dtype, Vec<usize>, Vec<u8>)>,
+        name: String,
+        shape: Vec<usize>,
+        data: Vec<u8>,
+    ) {
+        tensors.push((name, Dtype::BF16, shape, data));
+    }
+    fn push_f32(
+        tensors: &mut Vec<(String, Dtype, Vec<usize>, Vec<u8>)>,
+        name: String,
+        shape: Vec<usize>,
+        vals: Vec<f32>,
+    ) {
+        let mut bytes = Vec::with_capacity(vals.len() * 4);
+        for v in vals {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        tensors.push((name, Dtype::F32, shape, bytes));
+    }
+
+    let h = 128usize;
+    let dense_inter = 256usize;
+    let vocab = 128usize;
+    let streams = 3usize;
+    let n_qk_heads = 2usize;
+    let n_v_heads = 2usize;
+    let qk_hd = 128usize;
+    let v_hd = 64usize;
+    let conv_k = 4usize;
+    let n_hh = 3usize;
+    let dsa_n_heads = 4usize;
+    let dsa_n_kv = 1usize;
+    let dsa_hd = 256usize;
+    let dsa_topk = 4usize;
+    let idx_heads = 4usize;
+    let idx_dim = 128usize;
+    let num_experts = 4usize;
+    let moe_topk = 2usize;
+    let latent_dim = 64usize;
+    let exp_hidden = 64usize;
+
+    let params = format!(
+        r#"{{
+            "dim": {h},
+            "n_layers": 4,
+            "head_dim": {dsa_hd},
+            "hidden_dim": {dense_inter},
+            "n_heads": {dsa_n_heads},
+            "n_kv_heads": {dsa_n_kv},
+            "norm_eps": 1e-5,
+            "vocab_size": {vocab},
+            "tied_embeddings": false,
+            "max_position_embeddings": 1024,
+            "hybrid_layer_pattern": "M-*E",
+            "squared_relu_tanh_clamp_scale": 16.0,
+            "gdp": {{
+                "n_qk_heads": {n_qk_heads},
+                "n_v_heads": {n_v_heads},
+                "qk_head_dim": {qk_hd},
+                "v_head_dim": {v_hd},
+                "conv_kernel_size": {conv_k},
+                "num_householder": {n_hh}
+            }},
+            "dsa": {{
+                "n_heads": {idx_heads},
+                "head_dim": {idx_dim},
+                "topk": {dsa_topk},
+                "norm_eps": 1e-6,
+                "fp8_kv_cache": false
+            }},
+            "moe": {{
+                "num_experts": {num_experts},
+                "num_experts_per_tok": {moe_topk},
+                "expert_latent_dim": {latent_dim},
+                "expert_hidden_dim": {exp_hidden},
+                "num_shared_experts": 1,
+                "routed_scale": 1.0,
+                "router_bias_space": "score"
+            }},
+            "residual": {{
+                "wide_residual": {{
+                    "num_residuals": {streams},
+                    "retention": {{ "max_forget": 0.1 }}
+                }}
+            }}
+        }}"#
+    );
+    fs::write(dir.join("params.json"), params).expect("write mistral5 params.json");
+
+    let mut rng = Rng(0x5555_6666_7777_8888);
+    let mut tensors: Vec<(String, Dtype, Vec<usize>, Vec<u8>)> = Vec::new();
+
+    push_bf16(
+        &mut tensors,
+        "embed_tokens.weight".to_owned(),
+        vec![vocab, h],
+        rand_bf16_matrix(&mut rng, vocab, h, 0.4),
+    );
+    push_f32(
+        &mut tensors,
+        "wide_residual_readout.read_logit".to_owned(),
+        vec![streams],
+        vec![0.4, 0.1, -0.3],
+    );
+    push_bf16(
+        &mut tensors,
+        "norm.weight".to_owned(),
+        vec![h],
+        rand_norm_bf16(&mut rng, h, 1.0, 0.1),
+    );
+    push_bf16(
+        &mut tensors,
+        "lm_head.weight".to_owned(),
+        vec![vocab, h],
+        rand_bf16_matrix(&mut rng, vocab, h, 0.35 / (h as f32).sqrt()),
+    );
+
+    let s_h = 0.3 / (h as f32).sqrt();
+    let s_lat = 0.3 / (latent_dim as f32).sqrt();
+    let s_exp = 0.3 / (exp_hidden as f32).sqrt();
+
+    // Block 0: GDP mixer + Dense ClampedRelu2 FFN
+    {
+        let p = "blocks.0.";
+        push_f32(
+            &mut tensors,
+            format!("{p}attention_wide_residual.read_logit"),
+            vec![streams],
+            vec![0.3, -0.2, 0.5],
+        );
+        push_f32(
+            &mut tensors,
+            format!("{p}attention_wide_residual.write_logit"),
+            vec![streams],
+            vec![0.2, 0.6, -0.4],
+        );
+        push_f32(
+            &mut tensors,
+            format!("{p}attention_wide_residual.retention_logit"),
+            vec![streams],
+            vec![2.0, 1.2, 0.5],
+        );
+        push_bf16(
+            &mut tensors,
+            format!("{p}input_layernorm.weight"),
+            vec![h],
+            rand_norm_bf16(&mut rng, h, 1.0, 0.1),
+        );
+        let q_dim = n_qk_heads * qk_hd;
+        let k_dim = n_qk_heads * n_hh * qk_hd;
+        let v_dim = n_v_heads * n_hh * v_hd;
+        let out_dim = n_v_heads * v_hd;
+        push_bf16(
+            &mut tensors,
+            format!("{p}self_attn.wq.weight"),
+            vec![q_dim, h],
+            rand_bf16_matrix(&mut rng, q_dim, h, s_h),
+        );
+        push_bf16(
+            &mut tensors,
+            format!("{p}self_attn.wk.weight"),
+            vec![k_dim, h],
+            rand_bf16_matrix(&mut rng, k_dim, h, s_h),
+        );
+        push_bf16(
+            &mut tensors,
+            format!("{p}self_attn.wv.weight"),
+            vec![v_dim, h],
+            rand_bf16_matrix(&mut rng, v_dim, h, s_h),
+        );
+        push_bf16(
+            &mut tensors,
+            format!("{p}self_attn.wo_gate.weight"),
+            vec![out_dim, h],
+            rand_bf16_matrix(&mut rng, out_dim, h, s_h),
+        );
+        push_bf16(
+            &mut tensors,
+            format!("{p}self_attn.w_decay.weight"),
+            vec![n_v_heads, h],
+            rand_bf16_matrix(&mut rng, n_v_heads, h, s_h),
+        );
+        push_bf16(
+            &mut tensors,
+            format!("{p}self_attn.w_beta.weight"),
+            vec![n_v_heads * n_hh, h],
+            rand_bf16_matrix(&mut rng, n_v_heads * n_hh, h, s_h),
+        );
+        push_bf16(
+            &mut tensors,
+            format!("{p}self_attn.q_conv1d.weight"),
+            vec![q_dim, conv_k],
+            rand_bf16_matrix(&mut rng, q_dim, conv_k, 0.25),
+        );
+        push_bf16(
+            &mut tensors,
+            format!("{p}self_attn.k_conv1d.weight"),
+            vec![k_dim, conv_k],
+            rand_bf16_matrix(&mut rng, k_dim, conv_k, 0.25),
+        );
+        push_bf16(
+            &mut tensors,
+            format!("{p}self_attn.v_conv1d.weight"),
+            vec![v_dim, conv_k],
+            rand_bf16_matrix(&mut rng, v_dim, conv_k, 0.25),
+        );
+        push_f32(
+            &mut tensors,
+            format!("{p}self_attn.A_log"),
+            vec![n_v_heads],
+            vec![-0.4, 0.2],
+        );
+        push_f32(
+            &mut tensors,
+            format!("{p}self_attn.dt_bias"),
+            vec![n_v_heads],
+            vec![0.1, -0.2],
+        );
+        push_bf16(
+            &mut tensors,
+            format!("{p}self_attn.o_norm.weight"),
+            vec![out_dim],
+            rand_norm_bf16(&mut rng, out_dim, 1.0, 0.1),
+        );
+        push_bf16(
+            &mut tensors,
+            format!("{p}self_attn.o_proj.weight"),
+            vec![h, out_dim],
+            rand_bf16_matrix(&mut rng, h, out_dim, 0.3 / (out_dim as f32).sqrt()),
+        );
+        push_f32(
+            &mut tensors,
+            format!("{p}ffn_wide_residual.read_logit"),
+            vec![streams],
+            vec![-0.1, 0.4, 0.2],
+        );
+        push_f32(
+            &mut tensors,
+            format!("{p}ffn_wide_residual.write_logit"),
+            vec![streams],
+            vec![0.5, -0.3, 0.1],
+        );
+        push_f32(
+            &mut tensors,
+            format!("{p}ffn_wide_residual.retention_logit"),
+            vec![streams],
+            vec![1.5, 2.2, 0.8],
+        );
+        push_bf16(
+            &mut tensors,
+            format!("{p}post_attention_layernorm.weight"),
+            vec![h],
+            rand_norm_bf16(&mut rng, h, 1.0, 0.1),
+        );
+        push_bf16(
+            &mut tensors,
+            format!("{p}mlp.w1.weight"),
+            vec![dense_inter, h],
+            rand_bf16_matrix(&mut rng, dense_inter, h, s_h),
+        );
+        push_bf16(
+            &mut tensors,
+            format!("{p}mlp.w2.weight"),
+            vec![h, dense_inter],
+            rand_bf16_matrix(&mut rng, h, dense_inter, 0.3 / (dense_inter as f32).sqrt()),
+        );
+    }
+
+    // Block 1: DSA sparse MQA (with indexer) + Latent Shortcut MoE (ClampedRelu2) + shared expert
+    {
+        let p = "blocks.1.";
+        push_f32(
+            &mut tensors,
+            format!("{p}attention_wide_residual.read_logit"),
+            vec![streams],
+            vec![0.6, -0.1, 0.2],
+        );
+        push_f32(
+            &mut tensors,
+            format!("{p}attention_wide_residual.write_logit"),
+            vec![streams],
+            vec![-0.2, 0.4, 0.7],
+        );
+        push_f32(
+            &mut tensors,
+            format!("{p}attention_wide_residual.retention_logit"),
+            vec![streams],
+            vec![1.8, 1.0, 2.4],
+        );
+        push_bf16(
+            &mut tensors,
+            format!("{p}input_layernorm.weight"),
+            vec![h],
+            rand_norm_bf16(&mut rng, h, 1.0, 0.1),
+        );
+        let q_w = dsa_n_heads * dsa_hd;
+        let kv_w = dsa_n_kv * dsa_hd;
+        push_bf16(
+            &mut tensors,
+            format!("{p}self_attn.wq.weight"),
+            vec![q_w, h],
+            rand_bf16_matrix(&mut rng, q_w, h, s_h),
+        );
+        push_bf16(
+            &mut tensors,
+            format!("{p}self_attn.wk.weight"),
+            vec![kv_w, h],
+            rand_bf16_matrix(&mut rng, kv_w, h, s_h),
+        );
+        push_bf16(
+            &mut tensors,
+            format!("{p}self_attn.wv.weight"),
+            vec![kv_w, h],
+            rand_bf16_matrix(&mut rng, kv_w, h, s_h),
+        );
+        push_bf16(
+            &mut tensors,
+            format!("{p}self_attn.o_proj.weight"),
+            vec![h, q_w],
+            rand_bf16_matrix(&mut rng, h, q_w, 0.3 / (q_w as f32).sqrt()),
+        );
+        push_bf16(
+            &mut tensors,
+            format!("{p}self_attn.indexer.q_input_norm.weight"),
+            vec![h],
+            rand_norm_bf16(&mut rng, h, 1.0, 0.1),
+        );
+        push_bf16(
+            &mut tensors,
+            format!("{p}self_attn.indexer.q_input_norm.bias"),
+            vec![h],
+            rand_norm_bf16(&mut rng, h, 0.0, 0.05),
+        );
+        push_bf16(
+            &mut tensors,
+            format!("{p}self_attn.indexer.wq_b.weight"),
+            vec![idx_heads * idx_dim, h],
+            rand_bf16_matrix(&mut rng, idx_heads * idx_dim, h, s_h),
+        );
+        push_bf16(
+            &mut tensors,
+            format!("{p}self_attn.indexer.wk.weight"),
+            vec![idx_dim, h],
+            rand_bf16_matrix(&mut rng, idx_dim, h, s_h),
+        );
+        push_bf16(
+            &mut tensors,
+            format!("{p}self_attn.indexer.weights_proj.weight"),
+            vec![idx_heads, h],
+            rand_bf16_matrix(&mut rng, idx_heads, h, s_h),
+        );
+        push_bf16(
+            &mut tensors,
+            format!("{p}self_attn.indexer.k_norm.weight"),
+            vec![idx_dim],
+            rand_norm_bf16(&mut rng, idx_dim, 1.0, 0.1),
+        );
+        push_bf16(
+            &mut tensors,
+            format!("{p}self_attn.indexer.k_norm.bias"),
+            vec![idx_dim],
+            rand_norm_bf16(&mut rng, idx_dim, 0.0, 0.05),
+        );
+        push_f32(
+            &mut tensors,
+            format!("{p}ffn_wide_residual.read_logit"),
+            vec![streams],
+            vec![0.1, 0.5, -0.2],
+        );
+        push_f32(
+            &mut tensors,
+            format!("{p}ffn_wide_residual.write_logit"),
+            vec![streams],
+            vec![0.4, 0.1, 0.6],
+        );
+        push_f32(
+            &mut tensors,
+            format!("{p}ffn_wide_residual.retention_logit"),
+            vec![streams],
+            vec![2.1, 1.6, 1.1],
+        );
+        push_bf16(
+            &mut tensors,
+            format!("{p}post_attention_layernorm.weight"),
+            vec![h],
+            rand_norm_bf16(&mut rng, h, 1.0, 0.1),
+        );
+        push_f32(
+            &mut tensors,
+            format!("{p}mlp.shortcut_wide_residual.read_logit"),
+            vec![streams],
+            vec![-0.3, 0.7, 0.2],
+        );
+        push_bf16(
+            &mut tensors,
+            format!("{p}mlp.shortcut_norm.weight"),
+            vec![h],
+            rand_norm_bf16(&mut rng, h, 1.0, 0.1),
+        );
+        push_bf16(
+            &mut tensors,
+            format!("{p}mlp.gate.weight"),
+            vec![num_experts, h],
+            rand_bf16_matrix(&mut rng, num_experts, h, 0.4),
+        );
+        push_f32(
+            &mut tensors,
+            format!("{p}mlp.router_biases"),
+            vec![num_experts],
+            vec![0.05, -0.02, 0.03, -0.04],
+        );
+        push_bf16(
+            &mut tensors,
+            format!("{p}mlp.routed_expert_down_proj.weight"),
+            vec![latent_dim, h],
+            rand_bf16_matrix(&mut rng, latent_dim, h, s_h),
+        );
+        push_bf16(
+            &mut tensors,
+            format!("{p}mlp.routed_expert_norm.weight"),
+            vec![latent_dim],
+            rand_norm_bf16(&mut rng, latent_dim, 1.0, 0.1),
+        );
+        push_bf16(
+            &mut tensors,
+            format!("{p}mlp.routed_expert_up_proj.weight"),
+            vec![h, latent_dim],
+            rand_bf16_matrix(&mut rng, h, latent_dim, s_lat),
+        );
+        for e in 0..num_experts {
+            push_bf16(
+                &mut tensors,
+                format!("{p}mlp.experts.{e}.w1.weight"),
+                vec![exp_hidden, latent_dim],
+                rand_bf16_matrix(&mut rng, exp_hidden, latent_dim, s_lat),
+            );
+            push_bf16(
+                &mut tensors,
+                format!("{p}mlp.experts.{e}.w2.weight"),
+                vec![latent_dim, exp_hidden],
+                rand_bf16_matrix(&mut rng, latent_dim, exp_hidden, s_exp),
+            );
+        }
+        push_bf16(
+            &mut tensors,
+            format!("{p}mlp.shared_experts.w1.weight"),
+            vec![exp_hidden, h],
+            rand_bf16_matrix(&mut rng, exp_hidden, h, s_h),
+        );
+        push_bf16(
+            &mut tensors,
+            format!("{p}mlp.shared_experts.w2.weight"),
+            vec![h, exp_hidden],
+            rand_bf16_matrix(&mut rng, h, exp_hidden, s_exp),
+        );
+    }
+
+    write_safetensors(dir, &tensors);
+}
+
+#[test]
+fn simulator_mistral5_wide_gdp_dsa_latent_moe_parity_snapshot_batch_and_rollback() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write_mistral5_sim_ckpt(dir.path());
+
+    let spec = DecoderArchSpec::from_hf_config_json(dir.path()).expect("parse mistral5 spec");
+    assert_eq!(spec.arch_name, "mistral5");
+    assert_eq!(spec.residual_streams, 3);
+    assert_eq!(spec.layers.len(), 2);
+    assert!(matches!(spec.layers[0].mixer, MixerSpec::Gdp { .. }));
+    assert!(matches!(spec.layers[1].mixer, MixerSpec::SparseAttn { .. }));
+    assert!(spec.has_moe());
+    assert!(spec.is_generic_decoder_supported());
+
+    // Prompt length 7 > topk=4 so both dense and lightning-indexer sparse DSA paths execute!
+    let prompt = [1u32, 6, 11, 17, 23, 29, 35];
+    let slot_a = [2u32, 8, 14, 20, 26, 32];
+    let slot_b = [4u32, 10, 16, 22, 28, 34, 40];
+
+    let mut cpu = GenericCpuDecoderModel::load(dir.path(), 128, 2).expect("load mistral5 CPU");
+    let (ref_logits, ref_tokens) = capture_cpu_oracle(&mut cpu, &prompt, 5);
+    verify_backend_suite(
+        "mistral5/RustCpu",
+        &mut cpu,
+        &prompt,
+        &slot_a,
+        &slot_b,
+        &ref_logits,
+        &ref_tokens,
+        1e-5,
+        3,
+        None,
+    );
+
+    #[cfg(target_os = "macos")]
+    {
+        let mut metal =
+            siphon_runtime::decoder_engine::GenericMetalDecoderModel::load(dir.path(), 128, 2)
+                .expect("load mistral5 Metal");
+        verify_backend_suite(
+            "mistral5/Metal",
+            &mut metal,
+            &prompt,
+            &slot_a,
+            &slot_b,
+            &ref_logits,
+            &ref_tokens,
+            5e-2,
+            3,
+            None,
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    if cuda_available() {
+        let mut cuda =
+            siphon_runtime::decoder_engine::GenericCudaDecoderModel::load(dir.path(), 128, 2)
+                .expect("load mistral5 CUDA");
+        verify_backend_suite(
+            "mistral5/CUDA",
+            &mut cuda,
+            &prompt,
+            &slot_a,
+            &slot_b,
+            &ref_logits,
+            &ref_tokens,
+            5e-2,
+            3,
+            None,
+        );
+    }
+}

@@ -1737,7 +1737,7 @@ impl<'a> Cubins<'a> {
     }
 }
 
-pub(crate) fn load_module(
+pub fn load_module(
     ctx: &Arc<CudaContext>,
     name: &str,
     cubin: &[u8],
@@ -1753,7 +1753,7 @@ const MAX_KERNEL_ARGS: usize = 64;
 /// kernel does zero heap allocation. Every parameter of the kernels launched this way is a
 /// pointer or a 4-byte scalar, and the driver reads a parameter from the start of its slot,
 /// which on a little-endian host holds the value.
-pub(crate) struct KernelArgs {
+pub struct KernelArgs {
     slots: [u64; MAX_KERNEL_ARGS],
     len: usize,
 }
@@ -1768,7 +1768,7 @@ impl Default for KernelArgs {
 }
 
 /// Scalar argument types accepted by [`KernelArgs::arg`].
-pub(crate) trait KernelArg {
+pub trait KernelArg {
     fn push_kernel_arg(self, args: &mut KernelArgs);
 }
 

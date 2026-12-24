@@ -61,7 +61,7 @@ impl GpuLayerKvState {
 }
 
 /// Uploaded dense (non-routed-expert) GPU weights for one decoder layer (`~0.23 GiB` on 748B).
-pub(crate) struct Dsv41CudaStreamDenseLayer {
+pub struct Dsv41CudaStreamDenseLayer {
     pub(super) layer_id: usize,
     pub(super) engram: Option<GpuEngramWeights>,
     pub(super) attn_norm: CudaSlice<u16>,
@@ -77,16 +77,15 @@ pub(crate) struct Dsv41CudaStreamDenseLayer {
 }
 
 impl Dsv41CudaStreamDenseLayer {
-    #[expect(
-        clippy::too_many_lines,
-        reason = "uploads all dense layer projections (optionally packing to native NVFP4), norms, mHC, and Engram weights"
-    )]
-    pub(super) fn upload(
+    pub(super) fn upload_with<F>(
         stream: &Arc<CudaStream>,
         cfg: &Dsv41Config,
         lw: &Dsv41LayerWeights,
-        dense_mode: crate::dsv41_eval::DenseQuantMode,
-    ) -> Result<Self> {
+        mut transform_dense: Option<F>,
+    ) -> Result<Self>
+    where
+        F: FnMut(&Dsv41LinearWeight) -> Result<Dsv41LinearWeight>,
+    {
         let hc = cfg.hc_mult;
         let d = cfg.hidden_size;
         let engram = if let Some(ref eng) = lw.engram {
@@ -110,41 +109,19 @@ impl Dsv41CudaStreamDenseLayer {
             None
         };
 
-        let upload_maybe_nvfp4 = |lin: &Dsv41LinearWeight| -> Result<GpuLinearWeight> {
-            match dense_mode {
-                crate::dsv41_eval::DenseQuantMode::Fp8 => GpuLinearWeight::upload(stream, lin),
-                crate::dsv41_eval::DenseQuantMode::Nvfp4 => {
-                    if lin.in_dim().is_multiple_of(16) {
-                        let packed = crate::dsv41_eval::quantize_linear_to_nvfp4(lin)?;
-                        GpuLinearWeight::upload(stream, &packed)
-                    } else {
-                        let sim = crate::dsv41_eval::simulate_linear_nvfp4(lin);
-                        GpuLinearWeight::upload(stream, &sim)
-                    }
-                }
-                crate::dsv41_eval::DenseQuantMode::T16K8 => {
-                    let sim = crate::dsv41_eval::simulate_linear_t16k8(lin);
-                    GpuLinearWeight::upload(stream, &sim)
-                }
-            }
+        let wo_a_groups = if let Some(ref mut f) = transform_dense {
+            let transformed = f(&lw.attn.wo_a)?;
+            upload_wo_a_groups(stream, &transformed, cfg.o_groups, cfg.o_lora_rank)?
+        } else {
+            upload_wo_a_groups(stream, &lw.attn.wo_a, cfg.o_groups, cfg.o_lora_rank)?
         };
 
-        let wo_a_groups = match dense_mode {
-            crate::dsv41_eval::DenseQuantMode::Fp8 => {
-                upload_wo_a_groups(stream, &lw.attn.wo_a, cfg.o_groups, cfg.o_lora_rank)?
-            }
-            crate::dsv41_eval::DenseQuantMode::Nvfp4 => {
-                if lw.attn.wo_a.in_dim().is_multiple_of(16) {
-                    let packed_wo_a = crate::dsv41_eval::quantize_linear_to_nvfp4(&lw.attn.wo_a)?;
-                    upload_wo_a_groups(stream, &packed_wo_a, cfg.o_groups, cfg.o_lora_rank)?
-                } else {
-                    let sim_wo_a = crate::dsv41_eval::simulate_linear_nvfp4(&lw.attn.wo_a);
-                    upload_wo_a_groups(stream, &sim_wo_a, cfg.o_groups, cfg.o_lora_rank)?
-                }
-            }
-            crate::dsv41_eval::DenseQuantMode::T16K8 => {
-                let sim_wo_a = crate::dsv41_eval::simulate_linear_t16k8(&lw.attn.wo_a);
-                upload_wo_a_groups(stream, &sim_wo_a, cfg.o_groups, cfg.o_lora_rank)?
+        let mut upload_maybe_nvfp4 = |lin: &Dsv41LinearWeight| -> Result<GpuLinearWeight> {
+            if let Some(ref mut f) = transform_dense {
+                let transformed = f(lin)?;
+                GpuLinearWeight::upload(stream, &transformed)
+            } else {
+                GpuLinearWeight::upload(stream, lin)
             }
         };
 
@@ -214,13 +191,13 @@ impl Dsv41CudaStreamDenseLayer {
 }
 
 /// Uploaded routed-expert slab (`w1`, `w3`, or `w2`) reusable across recipes at one layer.
-pub(crate) struct Dsv41CudaStreamExpertSlab {
+pub struct Dsv41CudaStreamExpertSlab {
     pub(super) weight: GpuExpertWeight,
 }
 
 /// Persistent per-recipe GPU activation & shared-KV state across 1-layer streaming evaluation
 /// (`~7 MiB` for `T = 128`, `~22 MiB` for `T = 512`).
-pub(crate) struct Dsv41CudaStreamRecipeState {
+pub struct Dsv41CudaStreamRecipeState {
     pub(super) seq_len: usize,
     pub(super) engram_hashes: Option<Vec<Vec<u64>>>,
     pub(super) h_gpu: CudaSlice<u16>,
@@ -242,7 +219,7 @@ pub(crate) struct Dsv41CudaStreamRecipeState {
 /// Reusable 1-layer-at-a-time CUDA evaluator sharing one compiled [`Dsv41CudaKernels`] bundle and
 /// scratch arena across all 40 layers and all recipes in a single-pass sweep (`< 15 GiB` peak VRAM
 /// for compact slabs, 100% reuse of verified [`Dsv41CudaEngine`] Laminar CUDA kernels).
-pub(crate) struct Dsv41CudaStreamEval {
+pub struct Dsv41CudaStreamEval {
     pub(super) engine: Dsv41CudaEngine,
     pub(super) seq_len: usize,
     pub(super) engram_token_map: Option<(Vec<i32>, usize)>,
@@ -254,7 +231,7 @@ pub(crate) struct Dsv41CudaStreamEval {
 impl Dsv41CudaStreamEval {
     /// Opens CUDA device `device_ordinal`, compiles/loads the full canonical `CanonicalMoeKind::All`
     /// bundle ONCE, and prepares reusable scratch + RoPE tables for `tokens`.
-    pub(crate) fn new(
+    pub fn new(
         cfg: &Dsv41Config,
         tokens: &[u32],
         engram_token_map: Option<&(Vec<i32>, usize)>,
@@ -265,7 +242,7 @@ impl Dsv41CudaStreamEval {
 
     /// Opens CUDA device `device_ordinal` with scratch capacity `cap_seq` (allowing disjoint
     /// calibration and evaluation sequences of different lengths on the same GPU context).
-    pub(crate) fn new_with_cap_seq(
+    pub fn new_with_cap_seq(
         cfg: &Dsv41Config,
         tokens: &[u32],
         cap_seq: usize,
@@ -365,16 +342,13 @@ impl Dsv41CudaStreamEval {
     }
 
     /// Allocates one per-recipe GPU state initialized from `init_h_bf16` (`[self.seq_len * hc * d]`).
-    pub(crate) fn new_recipe_state(
-        &self,
-        init_h_bf16: &[u16],
-    ) -> Result<Dsv41CudaStreamRecipeState> {
+    pub fn new_recipe_state(&self, init_h_bf16: &[u16]) -> Result<Dsv41CudaStreamRecipeState> {
         self.new_recipe_state_inner(self.seq_len, self.engram_hashes.clone(), init_h_bf16)
     }
 
     /// Allocates one per-recipe GPU state for an arbitrary disjoint token sequence `tokens`
     /// (`tokens.len() <= self.scratch.cap_seq`), hashing its own Engram IDs cleanly.
-    pub(crate) fn new_recipe_state_for_tokens(
+    pub fn new_recipe_state_for_tokens(
         &self,
         tokens: &[u32],
         init_h_bf16: &[u16],
@@ -447,39 +421,50 @@ impl Dsv41CudaStreamEval {
         })
     }
 
-    /// Uploads the dense (non-routed-expert) weights of `lw` (`~0.23 GiB` on 748B).
-    pub(crate) fn upload_dense_layer(
-        &self,
-        lw: &Dsv41LayerWeights,
-        dense_mode: crate::dsv41_eval::DenseQuantMode,
-    ) -> Result<Dsv41CudaStreamDenseLayer> {
-        Dsv41CudaStreamDenseLayer::upload(
+    /// Uploads the raw (untouched FP8/BF16) dense weights of `lw` (`~0.23 GiB` on 748B).
+    pub fn upload_dense_layer(&self, lw: &Dsv41LayerWeights) -> Result<Dsv41CudaStreamDenseLayer> {
+        Dsv41CudaStreamDenseLayer::upload_with::<fn(&Dsv41LinearWeight) -> Result<Dsv41LinearWeight>>(
             self.engine.gpu.stream(),
             &self.engine.config,
             lw,
-            dense_mode,
+            None,
+        )
+    }
+
+    /// Uploads the dense weights of `lw`, applying `transform_dense` to the 6 quantizable dense
+    /// projections (`wq_b`, `wo_a`, `wo_b`, `shared_w1`, `shared_w2`, `shared_w3`).
+    pub fn upload_dense_layer_with<F>(
+        &self,
+        lw: &Dsv41LayerWeights,
+        transform_dense: F,
+    ) -> Result<Dsv41CudaStreamDenseLayer>
+    where
+        F: FnMut(&Dsv41LinearWeight) -> Result<Dsv41LinearWeight>,
+    {
+        Dsv41CudaStreamDenseLayer::upload_with(
+            self.engine.gpu.stream(),
+            &self.engine.config,
+            lw,
+            Some(transform_dense),
         )
     }
 
     /// Uploads one routed-expert slab (`w1`, `w3`, or `w2`) onto GPU.
-    pub(crate) fn upload_expert_slab(
-        &self,
-        w: &Dsv41ExpertWeight,
-    ) -> Result<Dsv41CudaStreamExpertSlab> {
+    pub fn upload_expert_slab(&self, w: &Dsv41ExpertWeight) -> Result<Dsv41CudaStreamExpertSlab> {
         Ok(Dsv41CudaStreamExpertSlab {
             weight: GpuExpertWeight::upload(self.engine.gpu.stream(), w)?,
         })
     }
 
     /// Synchronizes the CUDA stream before dropping temporary GPU weight slabs.
-    pub(crate) fn synchronize(&self) -> Result<()> {
+    pub fn synchronize(&self) -> Result<()> {
         self.engine.gpu.stream().synchronize()?;
         Ok(())
     }
 
     /// Runs Engram + Pre-Attn + Attention Core + Post-Attn + FFN Pre-Norm + GPU Router for one
     /// recipe at `dense.layer_id`, returning the exact `active_experts: Vec<bool>` mask.
-    pub(crate) fn run_layer_pre_moe(
+    pub fn run_layer_pre_moe(
         &mut self,
         dense: &Dsv41CudaStreamDenseLayer,
         recipe: &mut Dsv41CudaStreamRecipeState,
@@ -495,7 +480,7 @@ impl Dsv41CudaStreamEval {
         clippy::too_many_lines,
         reason = "executes exact 1-layer GPU pre-MoE pipeline (Engram, mHC, SWA/Compressor/Indexer/SparseAttn, grouped Wo, FFN pre-norm, router active mask)"
     )]
-    pub(crate) fn run_layer_pre_moe_with_topk(
+    pub fn run_layer_pre_moe_with_topk(
         &mut self,
         dense: &Dsv41CudaStreamDenseLayer,
         recipe: &mut Dsv41CudaStreamRecipeState,
@@ -801,7 +786,7 @@ impl Dsv41CudaStreamEval {
 
     /// Downloads `recipe.x_in_gpu[0..n_tok, 0..d]` (`BF16 -> f32`) for GPU-accelerated Hybrid LDLQ
     /// calibration (~0.2 ms DtoH instead of a slow CPU forward).
-    pub(crate) fn download_recipe_x_in_f32(
+    pub fn download_recipe_x_in_f32(
         &self,
         recipe: &Dsv41CudaStreamRecipeState,
         max_tokens: usize,
@@ -818,13 +803,13 @@ impl Dsv41CudaStreamEval {
 
     /// Downloads `(x_ffn, topk_ids, topk_weights, expert_hidden)` produced by the immediately
     /// preceding `run_layer_moe` call on `recipe`, enabling zero-CPU-matmul `H_w2` accumulation.
-    pub(crate) fn capture_last_moe_swiglu(
+    pub fn capture_last_moe_swiglu(
         &self,
         recipe: &Dsv41CudaStreamRecipeState,
         layer_id: usize,
         num_experts: usize,
         max_tokens: usize,
-    ) -> Result<crate::dsv41_ldlq::GpuMoeSwigluCapture> {
+    ) -> Result<crate::dsv41::quant_manifest::GpuMoeSwigluCapture> {
         let n_tok = recipe.seq_len.min(max_tokens.max(1));
         let d = self.engine.config.hidden_size;
         let inter = self.engine.config.moe_intermediate_size;
@@ -837,7 +822,7 @@ impl Dsv41CudaStreamEval {
         let topk_weights = stream.clone_dtoh(&self.scratch.topk_weights.slice(0..n_slots))?;
         let hidden_bits =
             stream.clone_dtoh(&self.scratch.scratch_moe_hidden.slice(0..n_slots * inter))?;
-        Ok(crate::dsv41_ldlq::GpuMoeSwigluCapture {
+        Ok(crate::dsv41::quant_manifest::GpuMoeSwigluCapture {
             layer_id,
             num_experts,
             inter_dim: inter,
@@ -850,10 +835,7 @@ impl Dsv41CudaStreamEval {
     }
 
     /// Downloads `recipe.h_gpu[0..seq_len * hc * d]` (`BF16 -> f32`) for layer sensitivity probing.
-    pub(crate) fn download_recipe_h_f32(
-        &self,
-        recipe: &Dsv41CudaStreamRecipeState,
-    ) -> Result<Vec<f32>> {
+    pub fn download_recipe_h_f32(&self, recipe: &Dsv41CudaStreamRecipeState) -> Result<Vec<f32>> {
         let n_elems = recipe.seq_len * self.engine.config.hc_mult * self.engine.config.hidden_size;
         let bf16_bits = self
             .engine
@@ -866,7 +848,7 @@ impl Dsv41CudaStreamEval {
     /// Non-mutating GPU probe: runs MoE + `mhc_post` using candidate expert slabs `(w1, w2, w3)`
     /// against `recipe`'s pre-MoE state (`x_in_gpu`, `h_alt_gpu`, `ffn_post_gpu`, `ffn_comb_gpu`)
     /// into a scratch output buffer and returns `(rel_mse, max_abs)` vs `ref_h_f32`.
-    pub(crate) fn eval_layer_moe_probe_rel_err(
+    pub fn eval_layer_moe_probe_rel_err(
         &mut self,
         dense: &Dsv41CudaStreamDenseLayer,
         w1: &Dsv41CudaStreamExpertSlab,
@@ -949,7 +931,7 @@ impl Dsv41CudaStreamEval {
     }
 
     /// Runs MoE + FFN residual `mhc_post` on GPU for `recipe` using shared dense + expert slabs.
-    pub(crate) fn run_layer_moe(
+    pub fn run_layer_moe(
         &mut self,
         dense: &Dsv41CudaStreamDenseLayer,
         w1: &Dsv41CudaStreamExpertSlab,
@@ -1019,7 +1001,7 @@ impl Dsv41CudaStreamEval {
 
     /// Uploads `norm_w` + `head_w` ONCE and computes exact `[seq_len * vocab_size]` FP32 logits on
     /// GPU for every recipe state in `recipes`.
-    pub(crate) fn finish_logits(
+    pub fn finish_logits(
         &mut self,
         norm_w: &[f32],
         head_w: &Dsv41LinearWeight,

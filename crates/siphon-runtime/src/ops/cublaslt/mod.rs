@@ -31,7 +31,9 @@ use cudarc::{
 };
 use half::bf16;
 
-use crate::{DeviceIn, DeviceOut, ops::linear_fp8::Fp8RawGemm, ops::qwen4::Qwen4Ops};
+#[cfg(feature = "legacy-qwen4")]
+use crate::ops::{linear_fp8::Fp8RawGemm, qwen4::Qwen4Ops};
+use crate::{DeviceIn, DeviceOut};
 
 /// Standard `cublasOperation_t` integer values (`0 = N`, `1 = T`).
 const CUBLAS_OP_N: i32 = 0;
@@ -504,6 +506,7 @@ impl CublasLt {
     ///
     /// Returns an error if the device lacks FP8 cuBLASLt support, dimensions are unaligned
     /// (`k % 16 != 0` or `n % 16 != 0`), or cuBLASLt returns an error.
+    #[cfg(feature = "legacy-qwen4")]
     #[expect(
         clippy::too_many_arguments,
         reason = "mirrors FP8 rowwise GEMM operands, scales, and dimensions"
@@ -578,6 +581,7 @@ impl CublasLt {
     /// # Errors
     ///
     /// Returns an error if quantization or `cuBLASLt` matmul fails.
+    #[cfg(feature = "legacy-qwen4")]
     pub fn gemm_fp8_raw_batch(
         &self,
         stream: &Arc<CudaStream>,

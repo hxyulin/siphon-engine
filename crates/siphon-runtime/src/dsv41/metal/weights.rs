@@ -17,6 +17,7 @@ use crate::absvq::{
     ABSVQ_4D256_CB, ABSVQ_8D16_CB, ABSVQ_8D256_CB, ABSVQ_4096_CB, MoeMatrixFormat,
     quantize_bf16_slices_to_int8_host,
 };
+use crate::dsv41::quant_manifest::{Dsv41LayerQuantSpec, Dsv41QuantManifest};
 use crate::dsv41::weights::{
     Dsv41HcWeights, Dsv41MoeWeights, SafetensorsShardIndex, TensorLoc, fadvise_shard_random,
 };
@@ -24,7 +25,6 @@ use crate::dsv41::{
     Dsv41AttentionWeights, Dsv41Config, Dsv41EngramTable, Dsv41ExpertWeight, Dsv41LayerWeights,
     Dsv41LinearWeight, Dsv41MtpLayerWeights,
 };
-use crate::dsv41_pack::{Dsv41LayerQuantSpec, Dsv41QuantManifest};
 use crate::engram::EngramDiskStore;
 use crate::metal::device::{MetalBuffer, MetalCmdEncoder, MetalDevice};
 

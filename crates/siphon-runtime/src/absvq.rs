@@ -33,10 +33,10 @@ pub const ABSVQ_4096_CB: &[u8; 4096 * 8] = include_bytes!("../assets/absvq8d_u8_
 /// 9-point multi-start scale grid for AbsVQ coordinate-descent encoding (`GRID=9, CD=2`).
 pub const ABSVQ_SCALE_GRID9: [f32; 9] = [0.82, 0.88, 0.93, 0.97, 1.00, 1.03, 1.07, 1.13, 1.20];
 
-/// DSA KV cache storage precision for Mistral 5 (`NemoChonk`).
+/// Generic DSA/sparse KV cache storage precision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum Mistral5KvPrecision {
+pub enum GenericKvPrecision {
     /// Exact BF16 K/V cache (`1,024 B/tok/layer`).
     #[default]
     Bf16,
@@ -46,6 +46,9 @@ pub enum Mistral5KvPrecision {
     /// in VRAM -> unlocks 256K–1M context inside 32 GB RTX 5090 with `< 0.2 ms` sparse top-2048 fetch).
     Nvfp4Host,
 }
+
+/// Backwards-compatible alias for [`GenericKvPrecision`].
+pub type Mistral5KvPrecision = GenericKvPrecision;
 
 /// Per-matrix (`W1` or `W2`) storage format for Mistral 5 routed MoE experts.
 #[derive(
@@ -150,9 +153,9 @@ impl MoeMatrixFormat {
     }
 }
 
-/// High-level routed MoE precision preset for Mistral 5 (`NemoChonk`).
+/// High-level routed MoE precision preset (generic across MoE architectures).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Mistral5MoePrecision {
+pub enum GenericMoePrecision {
     /// Native checkpoint OCP MXFP4 (`4.25 bpw`, `E2M1` + block-32 `UE8M0`).
     #[default]
     Mxfp4,
@@ -191,8 +194,11 @@ pub const NEMO_NEXT10_W1_BLOCKS: [usize; 10] = [30, 29, 8, 12, 22, 33, 15, 37, 3
 /// Bottom 6 least sensitive NemoChonk `W1` MoE blocks (ranks #23..#28).
 pub const NEMO_LOW6_W1_BLOCKS: [usize; 6] = [4, 7, 5, 23, 18, 28];
 
-impl Mistral5MoePrecision {
-    /// Parses a CLI `--experts` string into a [`Mistral5MoePrecision`].
+/// Backwards-compatible alias for [`GenericMoePrecision`].
+pub type Mistral5MoePrecision = GenericMoePrecision;
+
+impl GenericMoePrecision {
+    /// Parses a CLI `--experts` string into a [`GenericMoePrecision`].
     #[must_use]
     pub fn from_cli_str(s: &str) -> Self {
         match s {

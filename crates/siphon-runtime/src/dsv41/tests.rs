@@ -2125,10 +2125,12 @@ fn dsv41_cuda_streaming_loader_matches_load_dir() {
 
     use crate::{
         absvq::MoeMatrixFormat,
-        dsv41::{Dsv41CudaEngine, Dsv41CudaOptions, Dsv41CudaSpecSession},
-        dsv41_pack::{
-            DSV41_MANIFEST_FILENAME, DSV41_MANIFEST_FORMAT, Dsv41LayerQuantSpec, Dsv41PackRecipe,
-            Dsv41QuantManifest,
+        dsv41::{
+            Dsv41CudaEngine, Dsv41CudaOptions, Dsv41CudaSpecSession,
+            quant_manifest::{
+                DSV41_MANIFEST_FILENAME, DSV41_MANIFEST_FORMAT, Dsv41LayerQuantSpec,
+                Dsv41QuantManifest,
+            },
         },
     };
 
@@ -2604,7 +2606,7 @@ fn dsv41_cuda_streaming_loader_matches_load_dir() {
 
     let manifest = Dsv41QuantManifest {
         format: DSV41_MANIFEST_FORMAT.to_owned(),
-        recipe: Dsv41PackRecipe::Spark2xBackHeavy,
+        recipe: "spark-2x-backheavy".to_owned(),
         moe_group_shift: 8,
         contiguous_moe_slabs: true,
         num_hidden_layers: 2,

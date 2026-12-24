@@ -23,12 +23,12 @@ use super::{Dsv41MetalOptions, f32_slice_to_bf16_bits};
 use crate::dosa_indexer::DosaIndexerConfig;
 use crate::dosa_indexer::metal::MetalDosaIndexerKernels;
 use crate::dsv41::cpu::precompute_rope_inv_freq;
+use crate::dsv41::quant_manifest::Dsv41QuantManifest;
 use crate::dsv41::weights::SafetensorsShardIndex;
 use crate::dsv41::{
     Dsv41CaptureOpts, Dsv41Config, Dsv41EngramTable, Dsv41ExpertWeight, Dsv41ModelWeights,
     Dsv41MtpLayerWeights, Dsv41StageOutput, Dsv41StepOutput,
 };
-use crate::dsv41_pack::Dsv41QuantManifest;
 use crate::engram::{EngramDiskStore, NgramHashState, load_or_build_compressed_token_map};
 use crate::metal::device::{MetalBuffer, MetalDevice};
 use crate::prompt_lookup::PROMPT_LOOKUP_BURST_MAX_DRAFT;

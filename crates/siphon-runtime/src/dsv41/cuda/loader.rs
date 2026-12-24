@@ -2,18 +2,20 @@
 
 use super::dspark::GpuDsparkLayerWeights;
 use super::f32_slice_to_bf16_bits;
-use super::hybrid_moe::{GpuT16ExpertCache, HostT16LayerStore, HostT16MmapPool};
+use super::hybrid_moe::{
+    HostT16MmapPool, build_dsv41_gpu_t16_cache, open_dsv41_t16_store_from_reader,
+};
 use super::weights::{
     GpuAttentionWeights, GpuCompressorWeights, GpuEngramWeights, GpuExpertWeight, GpuHcWeights,
     GpuHeadWeight, GpuIndexerWeights, GpuLayerWeights, GpuLinearWeight, GpuMoeWeights,
     htod_f32_le_bytes, htod_u16_le_bytes, upload_bf16_table,
 };
 use crate::absvq::{MoeMatrixFormat, quantize_bf16_slices_to_int8_host};
+use crate::dsv41::quant_manifest::{Dsv41LayerQuantSpec, Dsv41QuantManifest};
 use crate::dsv41::weights::{
     Dsv41HcWeights, SafetensorsShardIndex, TensorLoc, fadvise_dontneed_range, read_exact_at_file,
 };
 use crate::dsv41::{Dsv41Config, Dsv41EngramTable};
-use crate::dsv41_pack::Dsv41QuantManifest;
 use crate::engram::EngramDiskStore;
 use anyhow::{Context as _, Result, bail, ensure};
 use cudarc::driver::{CudaEvent, CudaSlice, CudaStream, DevicePtrMut as _, PinnedHostSlice, sys};
@@ -1177,7 +1179,7 @@ fn upload_moe_from_reader(
     reader: &mut SafetensorsShardIndex,
     prefix: &str,
     num_experts: usize,
-    packed_spec: Option<&crate::dsv41_pack::Dsv41LayerQuantSpec>,
+    packed_spec: Option<&Dsv41LayerQuantSpec>,
     use_mxfp4_raw: bool,
     hybrid_ctx: Option<(&mut HostT16MmapPool, usize, usize, usize)>,
 ) -> Result<GpuMoeWeights> {
@@ -1187,7 +1189,7 @@ fn upload_moe_from_reader(
     let gate_bias = stream.clone_htod(&gate_bias_h)?;
     let (experts_w1, experts_w2, experts_w3, hybrid_cache) =
         if let (Some(spec), Some((mmap_pool, cap_slots, d, inter))) = (packed_spec, hybrid_ctx)
-            && let Some(host_store) = HostT16LayerStore::from_reader(
+            && let Some(host_store) = open_dsv41_t16_store_from_reader(
                 reader,
                 mmap_pool,
                 prefix,
@@ -1203,7 +1205,7 @@ fn upload_moe_from_reader(
                 .and_then(|s| s.parse::<usize>().ok())
                 .and_then(|lid| mmap_pool.hot_order_for_layer(lid));
             let (cache, w1, w2, w3) =
-                GpuT16ExpertCache::new_with_gpu_buffers(stream, host_store, cap_slots, layer_hot)?;
+                build_dsv41_gpu_t16_cache(stream, host_store, cap_slots, layer_hot)?;
             (w1, w2, w3, Some(Arc::new(cache)))
         } else if let Some(spec) = packed_spec {
             (
@@ -1578,7 +1580,7 @@ pub(super) fn upload_draft_layer_from_reader_with_spec(
     o_lora_rank: usize,
     hc: usize,
     d: usize,
-    packed_spec: Option<&crate::dsv41_pack::Dsv41LayerQuantSpec>,
+    packed_spec: Option<&Dsv41LayerQuantSpec>,
 ) -> Result<GpuDsparkLayerWeights> {
     let ap = format!("{prefix}.attn");
     Ok(GpuDsparkLayerWeights {

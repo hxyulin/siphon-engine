@@ -25,7 +25,7 @@ use cudarc::driver::{
 use siphon::{
     DecoderArchSpec, DecoderKvMode, FfnSpec, MAX_ATTN_PART_SLOTS, MixerSpec, MoeActivation,
     MuseGlimmerConfig, MuseGlimmerVramBudget, PosEncSpec, QkNormSpec, RouterKind, SamplingParams,
-    arch_spec::TpShard, vision::PreparedImage,
+    SparseAttnKind, arch_spec::TpShard, vision::PreparedImage,
 };
 use siphon_kernels::{
     CanonicalBundleSpec, CanonicalWeightPrecision, KernelJitCache,
@@ -60,6 +60,8 @@ use super::common::{
     swa_snapshot_layout,
 };
 use super::dflash_cuda::{Dflash2CudaState, DflashCudaCtx, DflashCudaKernels, DflashVerifyScratch};
+use super::mistral5_cpu::embed_wide_init_cpu;
+use super::mistral5_cuda::Mistral5CudaOps;
 use super::tp_cuda::TpCudaComm;
 
 /// Maximum concurrent request slots supported by [`CudaDecoderBackend`].
@@ -380,9 +382,11 @@ pub struct CudaDecoderBackend {
     stage: StageRange,
     mg_cfg: Option<MuseGlimmerConfig>,
     kernels: GenericCudaKernels,
+    ml5: Option<Mistral5CudaOps>,
     embed_tokens: Option<CudaEmbedTable>,
     layers: Vec<GenericLayerWeights<CudaSlice<u8>>>,
     final_norm: Option<CudaSlice<u8>>,
+    final_read_logit: Option<[f32; 4]>,
     lm_head: Option<LinearWeight<CudaSlice<u8>>>,
     target_weight_bytes: usize,
     total_weight_bytes: usize,
@@ -413,6 +417,18 @@ pub struct CudaDecoderBackend {
     moe_topk_weights: Option<CudaSlice<u8>>,
     moe_expert_hidden: Option<CudaSlice<u8>>,
     moe_shared_out: Option<CudaSlice<u8>>,
+    moe_latent_in: Option<CudaSlice<u8>>,
+    moe_latent_out: Option<CudaSlice<u8>>,
+    wide_streams: Option<CudaSlice<u8>>,
+    wide_normed2: Option<CudaSlice<u8>>,
+    gdp_qkv_buf: Option<CudaSlice<u8>>,
+    gdp_db_buf: Option<CudaSlice<u8>>,
+    mixer_tmp: Option<CudaSlice<u8>>,
+    dsa_idx_q_norm: Option<CudaSlice<u8>>,
+    dsa_idx_q: Option<CudaSlice<u8>>,
+    dsa_idx_kw: Option<CudaSlice<u8>>,
+    dsa_idx_scores: Option<CudaSlice<u8>>,
+    dsa_topk: Option<CudaSlice<u8>>,
     part_o: CudaSlice<f32>,
     part_ml: CudaSlice<f32>,
     logits_bf16: Option<CudaSlice<u8>>,
@@ -679,6 +695,7 @@ impl CudaDecoderBackend {
         let LoadedDecoderWeights {
             layers,
             final_norm,
+            final_read_logit,
             lm_head,
         } = load_decoder_core_weights_sharded(&index, stream, &full_spec, &scheme, stage, tp)?;
         stream.synchronize()?;
@@ -763,6 +780,11 @@ impl CudaDecoderBackend {
         })?;
         let module = load_module(gpu.context(), &stem, &cubin_bytes)?;
         let kernels = GenericCudaKernels::load(gpu.context(), module, &bundle_spec)?;
+        let ml5 = if dims.has_mistral5_ops() {
+            Some(Mistral5CudaOps::load(gpu.context(), &target)?)
+        } else {
+            None
+        };
 
         let sizing = dims.kv_sizing(opts.capacity);
         let effective_kv_mode = dims.effective_kv_mode();
@@ -1002,6 +1024,54 @@ impl CudaDecoderBackend {
             moe_topk_weights,
             moe_expert_hidden,
             moe_shared_out,
+            moe_latent_in: dims
+                .max_moe_latent
+                .gt(&0)
+                .then(|| stream.alloc_zeros::<u8>(scratch.moe_latent_bytes))
+                .transpose()?,
+            moe_latent_out: dims
+                .max_moe_latent
+                .gt(&0)
+                .then(|| stream.alloc_zeros::<u8>(scratch.moe_latent_bytes))
+                .transpose()?,
+            wide_streams: dims
+                .has_wide_residual
+                .then(|| stream.alloc_zeros::<u8>(scratch.wide_streams_bytes))
+                .transpose()?,
+            wide_normed2: dims
+                .has_wide_residual
+                .then(|| stream.alloc_zeros::<u8>(scratch.wide_normed2_bytes))
+                .transpose()?,
+            gdp_qkv_buf: (dims.has_gdp || dims.has_dsa)
+                .then(|| stream.alloc_zeros::<u8>(scratch.gdp_qkv_bytes))
+                .transpose()?,
+            gdp_db_buf: dims
+                .has_gdp
+                .then(|| stream.alloc_zeros::<u8>(scratch.gdp_db_bytes))
+                .transpose()?,
+            mixer_tmp: (dims.has_gdp || dims.has_dsa)
+                .then(|| stream.alloc_zeros::<u8>(scratch.mixer_tmp_bytes))
+                .transpose()?,
+            dsa_idx_q_norm: dims
+                .has_dsa
+                .then(|| stream.alloc_zeros::<u8>(scratch.dsa_idx_q_norm_bytes))
+                .transpose()?,
+            dsa_idx_q: dims
+                .has_dsa
+                .then(|| stream.alloc_zeros::<u8>(scratch.dsa_idx_q_bytes))
+                .transpose()?,
+            dsa_idx_kw: dims
+                .has_dsa
+                .then(|| stream.alloc_zeros::<u8>(scratch.dsa_idx_kw_bytes))
+                .transpose()?,
+            dsa_idx_scores: dims
+                .has_dsa
+                .then(|| stream.alloc_zeros::<u8>((max_chunk * sizing.capacity * 4).max(16)))
+                .transpose()?,
+            dsa_topk: dims
+                .has_dsa
+                .then(|| stream.alloc_zeros::<u8>(scratch.dsa_topk_bytes))
+                .transpose()?,
             part_o: stream.alloc_zeros::<f32>(part_o_len)?,
             part_ml: stream.alloc_zeros::<f32>(part_ml_len)?,
             logits_bf16,
@@ -1036,9 +1106,11 @@ impl CudaDecoderBackend {
             stage,
             mg_cfg,
             kernels,
+            ml5,
             embed_tokens,
             layers,
             final_norm,
+            final_read_logit,
             lm_head,
             target_weight_bytes,
             total_weight_bytes,
@@ -1957,7 +2029,10 @@ impl CudaDecoderBackend {
                 batch,
                 key.n_splits_global,
             ),
-            LayerKvCache::None | LayerKvCache::Mamba2State { .. } => {
+            LayerKvCache::None
+            | LayerKvCache::Mamba2State { .. }
+            | LayerKvCache::GdpState { .. }
+            | LayerKvCache::DsaBf16 { .. } => {
                 unreachable!("CUDA graph only runs on GQA layers")
             }
         }
@@ -2830,7 +2905,372 @@ impl CudaDecoderBackend {
 
     #[expect(
         clippy::too_many_lines,
-        reason = "runs SigmoidBias ReLU^2 MoE router, expert W1/W2 combine, and optional shared expert on CUDA"
+        reason = "executes Mistral 5 GDP mixer on CUDA via Mistral5CudaOps"
+    )]
+    fn launch_gdp_mixer(
+        &mut self,
+        local_l: usize,
+        kv_mode: DecoderKvAddressing<'_>,
+        n_toks: usize,
+        w4a4_on: bool,
+        w4a4_prefill_on: bool,
+        w4a8_prefill_on: bool,
+    ) -> Result<()> {
+        let global_l = self.stage.start_layer + local_l;
+        let MixerSpec::Gdp {
+            n_qk_heads,
+            n_v_heads,
+            qk_head_dim,
+            v_head_dim,
+            num_householder,
+            ..
+        } = self.spec.layers[global_l].mixer
+        else {
+            unreachable!("validated Gdp mixer");
+        };
+        let pre_mixer = self.spec.layers[global_l]
+            .pre_mixer_norm
+            .unwrap_or(self.spec.final_norm);
+        let q_dim = n_qk_heads * qk_head_dim;
+        let k_dim = n_qk_heads * num_householder * qk_head_dim;
+        let v_dim = n_v_heads * num_householder * v_head_dim;
+        let conv_dim = q_dim + k_dim + v_dim;
+        let out_dim = n_v_heads * v_head_dim;
+        let qkv_stride = conv_dim + out_dim;
+        let db_stride = n_v_heads * (1 + num_householder);
+
+        {
+            let stream = self.gpu.stream();
+            let qkv_buf = self.gdp_qkv_buf.as_ref().context("gdp_qkv_buf allocated")?;
+            let db_buf = self.gdp_db_buf.as_ref().context("gdp_db_buf allocated")?;
+            let GenericMixerWeights::Gdp(ref gw) = self.layers[local_l].mixer else {
+                unreachable!("validated Gdp weights");
+            };
+            self.launch_single_linear(
+                self.normed.device_ptr(stream).0,
+                &gw.wqkv_gate,
+                qkv_buf.device_ptr(stream).0,
+                n_toks,
+                w4a4_on,
+                w4a4_prefill_on,
+                w4a8_prefill_on,
+            )?;
+            self.launch_single_linear(
+                self.normed.device_ptr(stream).0,
+                &gw.w_decay_beta,
+                db_buf.device_ptr(stream).0,
+                n_toks,
+                w4a4_on,
+                w4a4_prefill_on,
+                w4a8_prefill_on,
+            )?;
+        }
+
+        let mut slot_slices_buf = [(0usize, 0usize, 0usize); MAX_DECODER_LOGIT_ROWS];
+        let (n_slices, rows_per_slice) = match kv_mode {
+            DecoderKvAddressing::SingleSlot { slot, pos0, .. } => {
+                slot_slices_buf[0] = (slot, pos0, 0);
+                (1, n_toks)
+            }
+            DecoderKvAddressing::BatchedSlots {
+                slots, positions, ..
+            } => {
+                for (i, &s) in slots.iter().enumerate() {
+                    slot_slices_buf[i] = (s, positions[i], i);
+                }
+                (slots.len(), 1)
+            }
+        };
+
+        let stream = self.gpu.stream();
+        for &(slot, pos0, _) in &slot_slices_buf[..n_slices] {
+            if pos0 == 0
+                && let LayerKvCache::GdpState {
+                    conv,
+                    ssm,
+                    conv_slot_bytes,
+                    ssm_slot_bytes,
+                } = &mut self.kv_caches[local_l]
+            {
+                let cs = slot * *conv_slot_bytes;
+                let ss = slot * *ssm_slot_bytes;
+                stream.memset_zeros(&mut conv.slice_mut(cs..cs + *conv_slot_bytes))?;
+                stream.memset_zeros(&mut ssm.slice_mut(ss..ss + *ssm_slot_bytes))?;
+            }
+        }
+
+        {
+            let ml5 = self.ml5.as_ref().context("GDP requires Mistral5CudaOps")?;
+            let qkv_buf = self.gdp_qkv_buf.as_ref().context("gdp_qkv_buf allocated")?;
+            let db_buf = self.gdp_db_buf.as_ref().context("gdp_db_buf allocated")?;
+            let mixer_tmp = self.mixer_tmp.as_ref().context("mixer_tmp allocated")?;
+            let GenericMixerWeights::Gdp(ref gw) = self.layers[local_l].mixer else {
+                unreachable!("validated Gdp weights");
+            };
+            let LayerKvCache::GdpState {
+                conv,
+                ssm,
+                conv_slot_bytes,
+                ssm_slot_bytes,
+            } = &self.kv_caches[local_l]
+            else {
+                unreachable!("GDP layer missing GdpState");
+            };
+            for &(slot, _, row_idx) in &slot_slices_buf[..n_slices] {
+                ml5.launch_gdp_slice(
+                    stream,
+                    qkv_buf,
+                    (row_idx * qkv_stride * 2) as u64,
+                    db_buf,
+                    (row_idx * db_stride * 2) as u64,
+                    &gw.conv_w,
+                    &gw.a_log,
+                    &gw.dt_bias,
+                    &gw.o_norm_w,
+                    conv,
+                    (slot * *conv_slot_bytes) as u64,
+                    ssm,
+                    (slot * *ssm_slot_bytes) as u64,
+                    mixer_tmp,
+                    (row_idx * out_dim * 2) as u64,
+                    rows_per_slice as u32,
+                    n_v_heads as u32,
+                    qk_head_dim as u32,
+                    v_head_dim as u32,
+                    num_householder as u32,
+                    conv_dim as u32,
+                    qkv_stride as u32,
+                    db_stride as u32,
+                    pre_mixer.eps,
+                )?;
+            }
+            self.launch_single_linear(
+                mixer_tmp.device_ptr(stream).0,
+                &gw.o_proj,
+                self.sub_out.device_ptr(stream).0,
+                n_toks,
+                w4a4_on,
+                w4a4_prefill_on,
+                w4a8_prefill_on,
+            )?;
+        }
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "executes Mistral 5 DSA sparse MQA mixer on CUDA via Mistral5CudaOps"
+    )]
+    fn launch_dsa_mixer(
+        &mut self,
+        local_l: usize,
+        kv_mode: DecoderKvAddressing<'_>,
+        n_toks: usize,
+        w4a4_on: bool,
+        w4a4_prefill_on: bool,
+        w4a8_prefill_on: bool,
+    ) -> Result<()> {
+        let global_l = self.stage.start_layer + local_l;
+        let MixerSpec::SparseAttn {
+            n_q,
+            n_kv,
+            head_dim,
+            top_k,
+            indexer_heads,
+            indexer_head_dim,
+            ..
+        } = self.spec.layers[global_l].mixer
+        else {
+            unreachable!("validated DSA mixer");
+        };
+        let h = self.spec.hidden;
+        let q_w = n_q * head_dim;
+        let kv_w = n_kv * head_dim;
+        let qkv_stride = q_w + 2 * kv_w;
+        let kw_stride = indexer_head_dim + indexer_heads;
+
+        let stream = self.gpu.stream();
+        let ml5 = self.ml5.as_ref().context("DSA requires Mistral5CudaOps")?;
+        let qkv_buf = self.gdp_qkv_buf.as_ref().context("gdp_qkv_buf allocated")?;
+        let mixer_tmp = self.mixer_tmp.as_ref().context("mixer_tmp allocated")?;
+        let GenericMixerWeights::SparseDsa(ref dw) = self.layers[local_l].mixer else {
+            unreachable!("validated DSA weights");
+        };
+        self.launch_single_linear(
+            self.normed.device_ptr(stream).0,
+            &dw.wqkv,
+            qkv_buf.device_ptr(stream).0,
+            n_toks,
+            w4a4_on,
+            w4a4_prefill_on,
+            w4a8_prefill_on,
+        )?;
+        if let Some(ref idx_w) = dw.indexer {
+            let idx_kw = self.dsa_idx_kw.as_ref().context("dsa_idx_kw allocated")?;
+            let idx_q_norm = self
+                .dsa_idx_q_norm
+                .as_ref()
+                .context("dsa_idx_q_norm allocated")?;
+            let idx_q = self.dsa_idx_q.as_ref().context("dsa_idx_q allocated")?;
+            self.launch_single_linear(
+                self.normed.device_ptr(stream).0,
+                &idx_w.wk_weights_proj,
+                idx_kw.device_ptr(stream).0,
+                n_toks,
+                w4a4_on,
+                w4a4_prefill_on,
+                w4a8_prefill_on,
+            )?;
+            ml5.launch_layernorm(
+                stream,
+                &self.normed,
+                0,
+                &idx_w.q_input_norm_w,
+                &idx_w.q_input_norm_b,
+                idx_q_norm,
+                0,
+                n_toks as u32,
+                h as u32,
+                1e-6,
+            )?;
+            self.launch_single_linear(
+                idx_q_norm.device_ptr(stream).0,
+                &idx_w.wq_b,
+                idx_q.device_ptr(stream).0,
+                n_toks,
+                w4a4_on,
+                w4a4_prefill_on,
+                w4a8_prefill_on,
+            )?;
+        }
+
+        let mut slot_slices_buf = [(0usize, 0usize, 0usize); MAX_DECODER_LOGIT_ROWS];
+        let (n_slices, rows_per_slice) = match kv_mode {
+            DecoderKvAddressing::SingleSlot {
+                pos0, global_base, ..
+            } => {
+                slot_slices_buf[0] = (pos0, global_base, 0);
+                (1, n_toks)
+            }
+            DecoderKvAddressing::BatchedSlots {
+                positions,
+                global_bases,
+                ..
+            } => {
+                for i in 0..positions.len() {
+                    slot_slices_buf[i] = (positions[i], global_bases[i], i);
+                }
+                (positions.len(), 1)
+            }
+        };
+
+        let LayerKvCache::DsaBf16 { k, v, idx_k } = &self.kv_caches[local_l] else {
+            unreachable!("DSA layer missing DsaBf16 cache");
+        };
+        let topk_buf = self.dsa_topk.as_ref().context("dsa_topk allocated")?;
+        for &(pos0, global_base, row_idx) in &slot_slices_buf[..n_slices] {
+            let kv_base = (global_base * kv_w * 2) as u64;
+            let qkv_off = (row_idx * qkv_stride * 2) as u64;
+            ml5.launch_dsa_kv_append(
+                stream,
+                qkv_buf,
+                qkv_off,
+                k,
+                kv_base,
+                v,
+                kv_base,
+                rows_per_slice as u32,
+                pos0 as u32,
+                head_dim as u32,
+                qkv_stride as u32,
+                q_w as u32,
+                (q_w + kv_w) as u32,
+            )?;
+            if let (Some(idx_w), Some(idx_k_buf)) = (dw.indexer.as_ref(), idx_k.as_ref()) {
+                let idx_kw = self.dsa_idx_kw.as_ref().context("dsa_idx_kw allocated")?;
+                let idx_q = self.dsa_idx_q.as_ref().context("dsa_idx_q allocated")?;
+                let idx_scores = self
+                    .dsa_idx_scores
+                    .as_ref()
+                    .context("dsa_idx_scores allocated")?;
+                let ik_base = (global_base * indexer_head_dim * 2) as u64;
+                let kw_off = (row_idx * kw_stride * 2) as u64;
+                ml5.launch_dsa_idx_k_append(
+                    stream,
+                    idx_kw,
+                    kw_off,
+                    &idx_w.k_norm_w,
+                    &idx_w.k_norm_b,
+                    idx_k_buf,
+                    ik_base,
+                    rows_per_slice as u32,
+                    pos0 as u32,
+                    indexer_head_dim as u32,
+                    kw_stride as u32,
+                    1e-6,
+                )?;
+                if pos0 + rows_per_slice > top_k {
+                    ml5.launch_dsa_indexer_topk(
+                        stream,
+                        idx_q,
+                        (row_idx * indexer_heads * indexer_head_dim * 2) as u64,
+                        idx_kw,
+                        kw_off,
+                        idx_k_buf,
+                        ik_base,
+                        idx_scores,
+                        topk_buf,
+                        (row_idx * top_k * 4) as u64,
+                        rows_per_slice as u32,
+                        pos0 as u32,
+                        indexer_heads as u32,
+                        indexer_head_dim as u32,
+                        top_k as u32,
+                        self.capacity as u32,
+                    )?;
+                }
+            }
+            let eff_topk = if dw.indexer.is_some() {
+                top_k as u32
+            } else {
+                self.capacity as u32
+            };
+            ml5.launch_dsa_mqa_attention(
+                stream,
+                qkv_buf,
+                qkv_off,
+                k,
+                kv_base,
+                v,
+                kv_base,
+                topk_buf,
+                (row_idx * top_k * 4) as u64,
+                mixer_tmp,
+                (row_idx * q_w * 2) as u64,
+                rows_per_slice as u32,
+                pos0 as u32,
+                n_q as u32,
+                head_dim as u32,
+                qkv_stride as u32,
+                eff_topk,
+            )?;
+        }
+        self.launch_single_linear(
+            mixer_tmp.device_ptr(stream).0,
+            &dw.o_proj,
+            self.sub_out.device_ptr(stream).0,
+            n_toks,
+            w4a4_on,
+            w4a4_prefill_on,
+            w4a8_prefill_on,
+        )?;
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        clippy::fn_params_excessive_bools,
+        reason = "launches MoE router, optional latent bottleneck, routed experts, and shared expert on CUDA"
     )]
     fn launch_moe_ffn(
         &mut self,
@@ -2839,13 +3279,15 @@ impl CudaDecoderBackend {
         w4a4_on: bool,
         w4a4_prefill_on: bool,
         w4a8_prefill_on: bool,
-    ) -> Result<()> {
+        has_wide: bool,
+    ) -> Result<bool> {
         let global_l = self.stage.start_layer + local_l;
         let Some(FfnSpec::Moe {
             num_experts,
             top_k,
             expert_intermediate_size: intermediate_size,
             shared_intermediate_size,
+            latent_dim,
             activation,
             router:
                 RouterKind::SigmoidBias {
@@ -2857,19 +3299,36 @@ impl CudaDecoderBackend {
             ..
         }) = self.spec.layers[global_l].ffn
         else {
-            bail!("CUDA generic MoE currently supports SigmoidBias + ReLU^2 only");
+            bail!("CUDA generic MoE currently supports SigmoidBias + ReLU^2/ClampedRelu2 only");
         };
-        ensure!(
-            activation == MoeActivation::Relu2,
-            "CUDA generic MoE currently supports SigmoidBias + ReLU^2 only"
-        );
+        let clamp_scale = match activation {
+            MoeActivation::Relu2 => None,
+            MoeActivation::ClampedRelu2 { tanh_clamp } => Some(tanh_clamp),
+            other => bail!("CUDA generic MoE unsupported activation {other:?}"),
+        };
 
         let stream = self.gpu.stream();
         let h = self.spec.hidden;
+        let pre_ffn_spec = self.spec.layers[global_l]
+            .pre_ffn_norm
+            .unwrap_or(self.spec.final_norm);
         let router_logits = self
             .moe_router_logits
             .as_ref()
             .context("moe_router_logits allocated")?;
+        let use_shortcut = matches!(
+            self.layers[local_l].ffn,
+            Some(GenericFfnWeights::Moe(ref m)) if m.shortcut_read.is_some()
+        );
+        let routed_in_ptr = if use_shortcut {
+            self.wide_normed2
+                .as_ref()
+                .context("wide_normed2 allocated")?
+                .device_ptr(stream)
+                .0
+        } else {
+            self.normed.device_ptr(stream).0
+        };
 
         let router_gemm = self
             .kernels
@@ -2884,7 +3343,7 @@ impl CudaDecoderBackend {
                 bail!("MoE router_w must be BF16 on CUDA");
             };
             let mut rg = KernelArgs::default();
-            rg.arg(self.normed.device_ptr(stream).0)
+            rg.arg(routed_in_ptr)
                 .arg(router_w.device_ptr(stream).0)
                 .arg(router_logits.device_ptr(stream).0)
                 .arg(n_toks as u32)
@@ -2972,6 +3431,45 @@ impl CudaDecoderBackend {
         let Some(GenericFfnWeights::Moe(ref moe)) = self.layers[local_l].ffn else {
             unreachable!("validated MoE weights");
         };
+        let exp_in_dim = if let (Some(ld), Some(ldown)) = (latent_dim, moe.latent_down.as_ref()) {
+            let lat_in = self
+                .moe_latent_in
+                .as_ref()
+                .context("moe_latent_in allocated")?;
+            self.launch_single_linear(
+                routed_in_ptr,
+                ldown,
+                lat_in.device_ptr(stream).0,
+                n_toks,
+                w4a4_on,
+                w4a4_prefill_on,
+                w4a8_prefill_on,
+            )?;
+            ld
+        } else {
+            h
+        };
+        let exp_in_buf = if latent_dim.is_some() {
+            self.moe_latent_in
+                .as_ref()
+                .context("moe_latent_in allocated")?
+        } else if use_shortcut {
+            self.wide_normed2
+                .as_ref()
+                .context("wide_normed2 allocated")?
+        } else {
+            &self.normed
+        };
+        let exp_out_ptr = if latent_dim.is_some() {
+            self.moe_latent_out
+                .as_ref()
+                .context("moe_latent_out allocated")?
+                .device_ptr(stream)
+                .0
+        } else {
+            self.sub_out.device_ptr(stream).0
+        };
+
         let topk_ids = self
             .moe_topk_ids
             .as_ref()
@@ -2990,56 +3488,107 @@ impl CudaDecoderBackend {
                 StackedExpertWeights::Bf16 { w: w1, .. },
                 StackedExpertWeights::Bf16 { w: w2, .. },
             ) => {
-                let w1_fn = self
-                    .kernels
-                    .moe_bf16_w1_relu2
-                    .as_ref()
-                    .context("laminar_moe_bf16_w1_relu2 required")?;
+                if let Some(cs) = clamp_scale {
+                    let ml5 = self
+                        .ml5
+                        .as_ref()
+                        .context("ClampedRelu2 BF16 MoE requires Mistral5CudaOps")?;
+                    let gemm = self
+                        .kernels
+                        .gemm_bf16
+                        .as_ref()
+                        .context("laminar_gemm_bf16 required for BF16 ClampedRelu2 MoE")?;
+                    let tk_bytes = n_toks * top_k * 4;
+                    let mut h_ids = vec![0u8; tk_bytes];
+                    stream.memcpy_dtoh(&topk_ids.slice(0..tk_bytes), &mut h_ids)?;
+                    let x_base = exp_in_buf.device_ptr(stream).0;
+                    let w_base = w1.device_ptr(stream).0;
+                    let y_base = expert_hidden.device_ptr(stream).0;
+                    for t in 0..n_toks {
+                        let x_ptr = x_base + (t * exp_in_dim * 2) as u64;
+                        for k in 0..top_k {
+                            let off = (t * top_k + k) * 4;
+                            let eid = u32::from_le_bytes([
+                                h_ids[off],
+                                h_ids[off + 1],
+                                h_ids[off + 2],
+                                h_ids[off + 3],
+                            ]) as usize;
+                            let w_ptr = w_base + (eid * intermediate_size * exp_in_dim * 2) as u64;
+                            let y_ptr = y_base + ((t * top_k + k) * intermediate_size * 2) as u64;
+                            launch_bf16_gemm(
+                                stream,
+                                gemm,
+                                x_ptr,
+                                w_ptr,
+                                y_ptr,
+                                1,
+                                intermediate_size,
+                                exp_in_dim,
+                            )?;
+                        }
+                    }
+                    ml5.launch_clamped_relu2_inplace(
+                        stream,
+                        expert_hidden,
+                        (n_toks * top_k * intermediate_size) as u32,
+                        cs,
+                    )?;
+                } else {
+                    let w1_fn = self
+                        .kernels
+                        .moe_bf16_w1_relu2
+                        .as_ref()
+                        .context("laminar_moe_bf16_w1_relu2 required")?;
+                    let mut a1 = KernelArgs::default();
+                    a1.arg(exp_in_buf.device_ptr(stream).0)
+                        .arg(topk_ids.device_ptr(stream).0)
+                        .arg(w1.device_ptr(stream).0)
+                        .arg(expert_hidden.device_ptr(stream).0)
+                        .arg(n_toks as u32)
+                        .arg(top_k as u32)
+                        .arg(exp_in_dim as u32)
+                        .arg(intermediate_size as u32);
+                    // SAFETY: matches `laminar_moe_bf16_w1_relu2`.
+                    unsafe {
+                        a1.launch(
+                            stream,
+                            w1_fn,
+                            lcfg(
+                                (
+                                    (intermediate_size as u32).div_ceil(4),
+                                    top_k as u32,
+                                    n_toks as u32,
+                                ),
+                                (128, 1, 1),
+                            ),
+                        )?;
+                    }
+                }
                 let w2_fn = self
                     .kernels
                     .moe_bf16_down_combine
                     .as_ref()
                     .context("laminar_moe_bf16_down_combine required")?;
-                let mut a1 = KernelArgs::default();
-                a1.arg(self.normed.device_ptr(stream).0)
-                    .arg(topk_ids.device_ptr(stream).0)
-                    .arg(w1.device_ptr(stream).0)
-                    .arg(expert_hidden.device_ptr(stream).0)
-                    .arg(n_toks as u32)
-                    .arg(top_k as u32)
-                    .arg(h as u32)
-                    .arg(intermediate_size as u32);
-                // SAFETY: matches `laminar_moe_bf16_w1_relu2`.
-                unsafe {
-                    a1.launch(
-                        stream,
-                        w1_fn,
-                        lcfg(
-                            (
-                                (intermediate_size as u32).div_ceil(4),
-                                top_k as u32,
-                                n_toks as u32,
-                            ),
-                            (128, 1, 1),
-                        ),
-                    )?;
-                }
                 let mut a2 = KernelArgs::default();
                 a2.arg(expert_hidden.device_ptr(stream).0)
                     .arg(topk_ids.device_ptr(stream).0)
                     .arg(topk_w.device_ptr(stream).0)
                     .arg(w2.device_ptr(stream).0)
-                    .arg(self.sub_out.device_ptr(stream).0)
+                    .arg(exp_out_ptr)
                     .arg(n_toks as u32)
                     .arg(top_k as u32)
-                    .arg(h as u32)
+                    .arg(exp_in_dim as u32)
                     .arg(intermediate_size as u32);
                 // SAFETY: matches `laminar_moe_bf16_down_combine`.
                 unsafe {
                     a2.launch(
                         stream,
                         w2_fn,
-                        lcfg(((h as u32).div_ceil(4), n_toks as u32, 1), (128, 1, 1)),
+                        lcfg(
+                            ((exp_in_dim as u32).div_ceil(4), n_toks as u32, 1),
+                            (128, 1, 1),
+                        ),
                     )?;
                 }
             }
@@ -3057,52 +3606,73 @@ impl CudaDecoderBackend {
                     ..
                 },
             ) => {
-                let w1_fn = self
-                    .kernels
-                    .moe_nvfp4_w1_relu2
-                    .as_ref()
-                    .context("laminar_moe_nvfp4_w1_relu2 required")?;
+                if let Some(cs) = clamp_scale {
+                    let ml5 = self
+                        .ml5
+                        .as_ref()
+                        .context("ClampedRelu2 NVFP4 MoE requires Mistral5CudaOps")?;
+                    ml5.launch_moe_nvfp4_w1_clamped(
+                        stream,
+                        exp_in_buf,
+                        topk_ids,
+                        w1_q,
+                        w1_sc,
+                        expert_hidden,
+                        n_toks as u32,
+                        top_k as u32,
+                        exp_in_dim as u32,
+                        intermediate_size as u32,
+                        *w1_global_scale,
+                        cs,
+                    )?;
+                } else {
+                    let w1_fn = self
+                        .kernels
+                        .moe_nvfp4_w1_relu2
+                        .as_ref()
+                        .context("laminar_moe_nvfp4_w1_relu2 required")?;
+                    let mut a1 = KernelArgs::default();
+                    a1.arg(exp_in_buf.device_ptr(stream).0)
+                        .arg(topk_ids.device_ptr(stream).0)
+                        .arg(w1_q.device_ptr(stream).0)
+                        .arg(w1_sc.device_ptr(stream).0)
+                        .arg(expert_hidden.device_ptr(stream).0)
+                        .arg(n_toks as u32)
+                        .arg(top_k as u32)
+                        .arg(exp_in_dim as u32)
+                        .arg(intermediate_size as u32)
+                        .arg(*w1_global_scale);
+                    // SAFETY: matches `laminar_moe_nvfp4_w1_relu2`.
+                    unsafe {
+                        a1.launch(
+                            stream,
+                            w1_fn,
+                            lcfg(
+                                (
+                                    (intermediate_size as u32).div_ceil(4),
+                                    top_k as u32,
+                                    n_toks as u32,
+                                ),
+                                (128, 1, 1),
+                            ),
+                        )?;
+                    }
+                }
                 let w2_fn = self
                     .kernels
                     .moe_nvfp4_w2_combine
                     .as_ref()
                     .context("laminar_moe_nvfp4_w2_combine required")?;
-                let mut a1 = KernelArgs::default();
-                a1.arg(self.normed.device_ptr(stream).0)
-                    .arg(topk_ids.device_ptr(stream).0)
-                    .arg(w1_q.device_ptr(stream).0)
-                    .arg(w1_sc.device_ptr(stream).0)
-                    .arg(expert_hidden.device_ptr(stream).0)
-                    .arg(n_toks as u32)
-                    .arg(top_k as u32)
-                    .arg(h as u32)
-                    .arg(intermediate_size as u32)
-                    .arg(*w1_global_scale);
-                // SAFETY: matches `laminar_moe_nvfp4_w1_relu2`.
-                unsafe {
-                    a1.launch(
-                        stream,
-                        w1_fn,
-                        lcfg(
-                            (
-                                (intermediate_size as u32).div_ceil(4),
-                                top_k as u32,
-                                n_toks as u32,
-                            ),
-                            (128, 1, 1),
-                        ),
-                    )?;
-                }
                 let mut a2 = KernelArgs::default();
                 a2.arg(expert_hidden.device_ptr(stream).0)
                     .arg(topk_ids.device_ptr(stream).0)
                     .arg(topk_w.device_ptr(stream).0)
                     .arg(w2_q.device_ptr(stream).0)
                     .arg(w2_sc.device_ptr(stream).0)
-                    .arg(self.sub_out.device_ptr(stream).0)
+                    .arg(exp_out_ptr)
                     .arg(n_toks as u32)
                     .arg(top_k as u32)
-                    .arg(h as u32)
+                    .arg(exp_in_dim as u32)
                     .arg(intermediate_size as u32)
                     .arg(*w2_global_scale);
                 // SAFETY: matches `laminar_moe_nvfp4_w2_combine`.
@@ -3110,13 +3680,52 @@ impl CudaDecoderBackend {
                     a2.launch(
                         stream,
                         w2_fn,
-                        lcfg(((h as u32).div_ceil(4), n_toks as u32, 1), (128, 1, 1)),
+                        lcfg(
+                            ((exp_in_dim as u32).div_ceil(4), n_toks as u32, 1),
+                            (128, 1, 1),
+                        ),
                     )?;
                 }
             }
             _ => bail!("mismatched MoE expert up/down weight formats"),
         }
 
+        if let (Some(ld), Some(lnorm), Some(lup)) = (
+            latent_dim,
+            moe.latent_norm_w.as_ref(),
+            moe.latent_up.as_ref(),
+        ) {
+            let lat_in = self
+                .moe_latent_in
+                .as_ref()
+                .context("moe_latent_in allocated")?;
+            let lat_out = self
+                .moe_latent_out
+                .as_ref()
+                .context("moe_latent_out allocated")?;
+            launch_rmsnorm(
+                stream,
+                &self.kernels.rmsnorm_bf16,
+                lat_out.device_ptr(stream).0,
+                lnorm.device_ptr(stream).0,
+                lat_in.device_ptr(stream).0,
+                pre_ffn_spec.eps,
+                ld as u32,
+                n_toks as u32,
+                norm_plus_one_flag(pre_ffn_spec.kind),
+            )?;
+            self.launch_single_linear(
+                lat_in.device_ptr(stream).0,
+                lup,
+                self.sub_out.device_ptr(stream).0,
+                n_toks,
+                w4a4_on,
+                w4a4_prefill_on,
+                w4a8_prefill_on,
+            )?;
+        }
+
+        let mut wide_has_shared = false;
         if let (Some(sh_up), Some(sh_down), Some(sh_out)) = (
             moe.shared_up.as_ref(),
             moe.shared_down.as_ref(),
@@ -3136,20 +3745,30 @@ impl CudaDecoderBackend {
                 w4a8_prefill_on,
             )?;
             let n_sh = (n_toks * shared_intermediate_size) as u32;
-            let mut r2 = KernelArgs::default();
-            r2.arg(up_buf.device_ptr(stream).0)
-                .arg(self.mlp_act.device_ptr(stream).0)
-                .arg(n_sh);
-            // SAFETY: matches `laminar_relu2_bf16`.
-            unsafe {
-                r2.launch(
-                    stream,
-                    &self.kernels.relu2_bf16,
-                    lcfg((n_sh.div_ceil(256), 1, 1), (256, 1, 1)),
-                )?;
-            }
+            let sh_act_ptr = if let Some(cs) = clamp_scale {
+                let ml5 = self
+                    .ml5
+                    .as_ref()
+                    .context("ClampedRelu2 shared expert requires Mistral5CudaOps")?;
+                ml5.launch_clamped_relu2_inplace(stream, up_buf, n_sh, cs)?;
+                up_buf.device_ptr(stream).0
+            } else {
+                let mut r2 = KernelArgs::default();
+                r2.arg(up_buf.device_ptr(stream).0)
+                    .arg(self.mlp_act.device_ptr(stream).0)
+                    .arg(n_sh);
+                // SAFETY: matches `laminar_relu2_bf16`.
+                unsafe {
+                    r2.launch(
+                        stream,
+                        &self.kernels.relu2_bf16,
+                        lcfg((n_sh.div_ceil(256), 1, 1), (256, 1, 1)),
+                    )?;
+                }
+                self.mlp_act.device_ptr(stream).0
+            };
             self.launch_single_linear(
-                self.mlp_act.device_ptr(stream).0,
+                sh_act_ptr,
                 sh_down,
                 sh_out.device_ptr(stream).0,
                 n_toks,
@@ -3157,16 +3776,20 @@ impl CudaDecoderBackend {
                 w4a4_prefill_on,
                 w4a8_prefill_on,
             )?;
-            launch_add_inplace(
-                stream,
-                &self.kernels.add_inplace_bf16,
-                self.sub_out.device_ptr(stream).0,
-                sh_out.device_ptr(stream).0,
-                (n_toks * h) as u32,
-            )?;
+            if has_wide {
+                wide_has_shared = true;
+            } else {
+                launch_add_inplace(
+                    stream,
+                    &self.kernels.add_inplace_bf16,
+                    self.sub_out.device_ptr(stream).0,
+                    sh_out.device_ptr(stream).0,
+                    (n_toks * h) as u32,
+                )?;
+            }
         }
 
-        Ok(())
+        Ok(wide_has_shared)
     }
 
     #[expect(
@@ -3266,6 +3889,25 @@ impl CudaDecoderBackend {
 
         // 1. Embedding gather/lookup (stage 0) or hidden-state upload (stage > 0) -> `residual`.
         self.upload_stage_input(input, n_toks)?;
+        let num_streams = self.spec.residual_streams;
+        let max_forget = self.spec.wide_residual_max_forget();
+        if num_streams > 1 {
+            let emb_bytes = n_toks * h * 2;
+            let st_bytes = n_toks * num_streams * h * 4;
+            let mut h_emb = vec![0u8; emb_bytes];
+            self.gpu
+                .stream()
+                .memcpy_dtoh(&self.residual.slice(0..emb_bytes), &mut h_emb)?;
+            let mut h_streams = vec![0u8; st_bytes];
+            embed_wide_init_cpu(&h_emb, &mut h_streams, n_toks, h, num_streams);
+            let ws = self
+                .wide_streams
+                .as_mut()
+                .context("wide_streams allocated")?;
+            self.gpu
+                .stream()
+                .memcpy_htod(&h_streams, &mut ws.slice_mut(0..st_bytes))?;
+        }
 
         // 2. Splice encoded vision patch embeddings over overlapping `<|patch|>` token positions.
         if !vision_spans.is_empty()
@@ -3306,9 +3948,83 @@ impl CudaDecoderBackend {
                 )?;
             }
 
-            let lspec = &self.spec.layers[global_l];
+            let lspec = self.spec.layers[global_l].clone();
             let has_mixer = !matches!(lspec.mixer, MixerSpec::None);
             let has_ffn = lspec.ffn.is_some();
+            let has_wide = self.layers[local_l].attn_wide.is_some();
+
+            if let Some(attn_wide) = self.layers[local_l].attn_wide {
+                let ml5 = self
+                    .ml5
+                    .as_ref()
+                    .context("wide-residual layer requires Mistral5CudaOps")?;
+                let ws = self
+                    .wide_streams
+                    .as_ref()
+                    .context("wide_streams allocated")?;
+                let wn2 = self
+                    .wide_normed2
+                    .as_ref()
+                    .context("wide_normed2 allocated")?;
+                let pre_mixer_eps = lspec.pre_mixer_norm.unwrap_or(self.spec.final_norm).eps;
+                let input_norm = self.layers[local_l]
+                    .input_norm
+                    .as_ref()
+                    .context("wide-residual layer missing input_norm")?;
+                let shortcut = match &self.layers[local_l].ffn {
+                    Some(GenericFfnWeights::Moe(mw)) => {
+                        mw.shortcut_read.zip(mw.shortcut_norm_w.as_ref())
+                    }
+                    _ => None,
+                };
+                let stream = self.gpu.stream();
+                if let Some((sr, sn)) = shortcut {
+                    ml5.launch_wide_residual(
+                        stream,
+                        ws,
+                        0,
+                        &self.sub_out,
+                        self.moe_shared_out.as_ref().unwrap_or(&self.sub_out),
+                        input_norm,
+                        &self.normed,
+                        sn,
+                        wn2,
+                        n_toks as u32,
+                        h as u32,
+                        num_streams as u32,
+                        4 | 8,
+                        pre_mixer_eps,
+                        max_forget,
+                        [0.0; 4],
+                        [0.0; 4],
+                        attn_wide.read,
+                        sr,
+                    )?;
+                } else {
+                    ml5.launch_wide_residual(
+                        stream,
+                        ws,
+                        0,
+                        &self.sub_out,
+                        &self.sub_out,
+                        input_norm,
+                        &self.normed,
+                        input_norm,
+                        wn2,
+                        n_toks as u32,
+                        h as u32,
+                        num_streams as u32,
+                        4,
+                        pre_mixer_eps,
+                        max_forget,
+                        [0.0; 4],
+                        [0.0; 4],
+                        attn_wide.read,
+                        [0.0; 4],
+                    )?;
+                }
+                pre_normed_ready = true;
+            }
 
             if has_mixer {
                 let pre_mixer = lspec.pre_mixer_norm.unwrap_or(self.spec.final_norm);
@@ -3461,7 +4177,10 @@ impl CudaDecoderBackend {
                                         LayerKvCache::GlobalNvfp4 { .. } => {
                                             unreachable!("NVFP4 KV always uses GPU QK+attn")
                                         }
-                                        LayerKvCache::None | LayerKvCache::Mamba2State { .. } => {
+                                        LayerKvCache::None
+                                        | LayerKvCache::Mamba2State { .. }
+                                        | LayerKvCache::GdpState { .. }
+                                        | LayerKvCache::DsaBf16 { .. } => {
                                             unreachable!("GQA layer must have KV cache")
                                         }
                                     };
@@ -3630,12 +4349,108 @@ impl CudaDecoderBackend {
                             w4a8_prefill_on,
                         )?;
                     }
+                    MixerSpec::Gdp { .. } => {
+                        self.launch_gdp_mixer(
+                            local_l,
+                            kv_mode,
+                            n_toks,
+                            w4a4_on,
+                            w4a4_prefill_on,
+                            w4a8_prefill_on,
+                        )?;
+                    }
+                    MixerSpec::SparseAttn {
+                        kind: SparseAttnKind::Dsa,
+                        ..
+                    } => {
+                        self.launch_dsa_mixer(
+                            local_l,
+                            kv_mode,
+                            n_toks,
+                            w4a4_on,
+                            w4a4_prefill_on,
+                            w4a8_prefill_on,
+                        )?;
+                    }
                     _ => unreachable!("validated generic decoder mixer"),
                 }
 
-                // Post-mixer norm + residual add + optional pre-FFN norm.
-                self.launch_post_attn_and_pre_ffn_norm(local_l, n_toks)?;
-                pre_normed_ready = false;
+                if let Some(attn_wide) = self.layers[local_l].attn_wide {
+                    let ml5 = self
+                        .ml5
+                        .as_ref()
+                        .context("wide-residual layer requires Mistral5CudaOps")?;
+                    let ws = self
+                        .wide_streams
+                        .as_ref()
+                        .context("wide_streams allocated")?;
+                    let wn2 = self
+                        .wide_normed2
+                        .as_ref()
+                        .context("wide_normed2 allocated")?;
+                    let stream = self.gpu.stream();
+                    if let Some(ffn_wide) = self.layers[local_l].ffn_wide {
+                        let pre_ffn_eps = lspec.pre_ffn_norm.unwrap_or(self.spec.final_norm).eps;
+                        let pre_ffn_w = self.layers[local_l]
+                            .pre_ffn_norm
+                            .as_ref()
+                            .or(self.layers[local_l].post_attn_norm.as_ref())
+                            .context("wide-residual FFN layer missing pre_ffn_norm")?;
+                        ml5.launch_wide_residual(
+                            stream,
+                            ws,
+                            0,
+                            &self.sub_out,
+                            self.moe_shared_out.as_ref().unwrap_or(&self.sub_out),
+                            pre_ffn_w,
+                            &self.normed,
+                            pre_ffn_w,
+                            self.moe_shared_out.as_ref().unwrap_or(wn2),
+                            n_toks as u32,
+                            h as u32,
+                            num_streams as u32,
+                            1 | 4,
+                            pre_ffn_eps,
+                            max_forget,
+                            attn_wide.write,
+                            attn_wide.retention,
+                            ffn_wide.read,
+                            [0.0; 4],
+                        )?;
+                        pre_normed_ready = true;
+                    } else {
+                        let dummy_w = self.layers[local_l]
+                            .input_norm
+                            .as_ref()
+                            .context("wide-residual mixer-only layer missing input_norm")?;
+                        ml5.launch_wide_residual(
+                            stream,
+                            ws,
+                            0,
+                            &self.sub_out,
+                            &self.sub_out,
+                            dummy_w,
+                            &self.normed,
+                            dummy_w,
+                            wn2,
+                            n_toks as u32,
+                            h as u32,
+                            num_streams as u32,
+                            1,
+                            self.spec.final_norm.eps,
+                            max_forget,
+                            attn_wide.write,
+                            attn_wide.retention,
+                            [0.0; 4],
+                            [0.0; 4],
+                        )?;
+                        pre_normed_ready = false;
+                    }
+                } else {
+                    // Post-mixer norm + residual add + optional pre-FFN norm.
+                    self.launch_post_attn_and_pre_ffn_norm(local_l, n_toks)?;
+                    pre_normed_ready = false;
+                }
             } else if has_ffn {
                 // FFN-only layer (e.g. Nemotron-H `E` layer): run pre-FFN norm on residual.
                 let pre_ffn_spec = lspec.pre_ffn_norm.unwrap_or(self.spec.final_norm);
@@ -3661,6 +4476,7 @@ impl CudaDecoderBackend {
             }
 
             if let Some(ffn_spec) = self.spec.layers[global_l].ffn.clone() {
+                let mut wide_has_shared = false;
                 match ffn_spec {
                     FfnSpec::DenseSwiGlu { intermediate_size } => {
                         let Some(GenericFfnWeights::Dense(ref ffn)) = self.layers[local_l].ffn
@@ -3679,35 +4495,118 @@ impl CudaDecoderBackend {
                         )?;
                     }
                     FfnSpec::DenseRelu2 {
-                        intermediate_size, ..
+                        intermediate_size,
+                        tanh_clamp,
                     } => {
                         let Some(GenericFfnWeights::Dense(ref ffn)) = self.layers[local_l].ffn
                         else {
                             unreachable!("validated dense FFN weights");
                         };
-                        self.launch_mlp_projections(
-                            global_l,
-                            ffn,
-                            intermediate_size,
-                            true,
-                            n_toks,
-                            w4a4_on,
-                            w4a4_prefill_on,
-                            w4a8_prefill_on,
-                        )?;
+                        if let Some(cs) = tanh_clamp {
+                            let stream = self.gpu.stream();
+                            let up_buf = self
+                                .mlp_up_buf
+                                .as_ref()
+                                .context("mlp_up_buf allocated for DenseRelu2")?;
+                            self.launch_single_linear(
+                                self.normed.device_ptr(stream).0,
+                                &ffn.up,
+                                up_buf.device_ptr(stream).0,
+                                n_toks,
+                                w4a4_on,
+                                w4a4_prefill_on,
+                                w4a8_prefill_on,
+                            )?;
+                            let ml5 = self
+                                .ml5
+                                .as_ref()
+                                .context("clamped DenseRelu2 requires Mistral5CudaOps")?;
+                            ml5.launch_clamped_relu2_inplace(
+                                stream,
+                                up_buf,
+                                (n_toks * intermediate_size) as u32,
+                                cs,
+                            )?;
+                            self.launch_single_linear(
+                                up_buf.device_ptr(stream).0,
+                                &ffn.down,
+                                self.sub_out.device_ptr(stream).0,
+                                n_toks,
+                                w4a4_on,
+                                w4a4_prefill_on,
+                                w4a8_prefill_on,
+                            )?;
+                        } else {
+                            self.launch_mlp_projections(
+                                global_l,
+                                ffn,
+                                intermediate_size,
+                                true,
+                                n_toks,
+                                w4a4_on,
+                                w4a4_prefill_on,
+                                w4a8_prefill_on,
+                            )?;
+                        }
                     }
                     FfnSpec::Moe { .. } => {
-                        self.launch_moe_ffn(
+                        wide_has_shared = self.launch_moe_ffn(
                             local_l,
                             n_toks,
                             w4a4_on,
                             w4a4_prefill_on,
                             w4a8_prefill_on,
+                            has_wide,
                         )?;
                     }
                 }
                 self.maybe_tp_all_reduce_sub_out(n_toks)?;
-                pre_normed_ready = self.launch_post_ffn_and_next_norm(local_l, n_toks)?;
+                if let Some(ffn_wide) = self.layers[local_l].ffn_wide {
+                    let ml5 = self
+                        .ml5
+                        .as_ref()
+                        .context("wide-residual FFN layer requires Mistral5CudaOps")?;
+                    let ws = self
+                        .wide_streams
+                        .as_ref()
+                        .context("wide_streams allocated")?;
+                    let wn2 = self
+                        .wide_normed2
+                        .as_ref()
+                        .context("wide_normed2 allocated")?;
+                    let dummy_w = self.layers[local_l]
+                        .input_norm
+                        .as_ref()
+                        .context("wide-residual FFN layer missing input_norm")?;
+                    let stream = self.gpu.stream();
+                    ml5.launch_wide_residual(
+                        stream,
+                        ws,
+                        0,
+                        &self.sub_out,
+                        self.moe_shared_out.as_ref().unwrap_or(&self.sub_out),
+                        dummy_w,
+                        &self.normed,
+                        dummy_w,
+                        wn2,
+                        n_toks as u32,
+                        h as u32,
+                        num_streams as u32,
+                        if wide_has_shared { 1 | 2 } else { 1 },
+                        self.spec.layers[global_l]
+                            .pre_ffn_norm
+                            .unwrap_or(self.spec.final_norm)
+                            .eps,
+                        max_forget,
+                        ffn_wide.write,
+                        ffn_wide.retention,
+                        [0.0; 4],
+                        [0.0; 4],
+                    )?;
+                    pre_normed_ready = false;
+                } else {
+                    pre_normed_ready = self.launch_post_ffn_and_next_norm(local_l, n_toks)?;
+                }
             }
         }
 
@@ -3721,22 +4620,60 @@ impl CudaDecoderBackend {
                 .as_ref()
                 .context("CUDA tail stage missing lm_head")?;
             let stream = self.gpu.stream();
-            let (rows, row_byte_off) = if all_rows_logits {
-                (n_toks, 0u64)
+            let (rows, row_idx_start) = if all_rows_logits {
+                (n_toks, 0usize)
             } else {
-                (1usize, ((n_toks - 1) * h * 2) as u64)
+                (1usize, n_toks - 1)
             };
-            launch_rmsnorm(
-                stream,
-                &self.kernels.rmsnorm_bf16,
-                self.residual.device_ptr(stream).0 + row_byte_off,
-                final_norm.device_ptr(stream).0,
-                self.normed.device_ptr(stream).0,
-                self.spec.final_norm.eps,
-                h as u32,
-                rows as u32,
-                norm_plus_one_flag(self.spec.final_norm.kind),
-            )?;
+            if let Some(final_read) = self.final_read_logit {
+                let ml5 = self
+                    .ml5
+                    .as_ref()
+                    .context("wide-residual final readout requires Mistral5CudaOps")?;
+                let ws = self
+                    .wide_streams
+                    .as_ref()
+                    .context("wide_streams allocated")?;
+                let wn2 = self
+                    .wide_normed2
+                    .as_ref()
+                    .context("wide_normed2 allocated")?;
+                let stream_off = (row_idx_start * num_streams * h * 4) as u64;
+                ml5.launch_wide_residual(
+                    stream,
+                    ws,
+                    stream_off,
+                    &self.sub_out,
+                    &self.sub_out,
+                    final_norm,
+                    &self.normed,
+                    final_norm,
+                    wn2,
+                    rows as u32,
+                    h as u32,
+                    num_streams as u32,
+                    4,
+                    self.spec.final_norm.eps,
+                    max_forget,
+                    [0.0; 4],
+                    [0.0; 4],
+                    final_read,
+                    [0.0; 4],
+                )?;
+            } else {
+                let row_byte_off = (row_idx_start * h * 2) as u64;
+                launch_rmsnorm(
+                    stream,
+                    &self.kernels.rmsnorm_bf16,
+                    self.residual.device_ptr(stream).0 + row_byte_off,
+                    final_norm.device_ptr(stream).0,
+                    self.normed.device_ptr(stream).0,
+                    self.spec.final_norm.eps,
+                    h as u32,
+                    rows as u32,
+                    norm_plus_one_flag(self.spec.final_norm.kind),
+                )?;
+            }
 
             match lm_head {
                 LinearWeight::Nvfp4(lm) => {
@@ -3982,7 +4919,10 @@ impl CudaDecoderBackend {
                     )?;
                 }
             }
-            LayerKvCache::None | LayerKvCache::Mamba2State { .. } => {
+            LayerKvCache::None
+            | LayerKvCache::Mamba2State { .. }
+            | LayerKvCache::GdpState { .. }
+            | LayerKvCache::DsaBf16 { .. } => {
                 unreachable!("GQA layer must have KV cache");
             }
         }

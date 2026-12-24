@@ -19,8 +19,10 @@ use crate::{
         ABSVQ_4D256_CB, ABSVQ_8D16_CB, ABSVQ_8D256_CB, ABSVQ_4096_CB, MoeMatrixFormat,
         dequant_mxfp4_row, dequant_nvfp4_row, fwht_256_inplace,
     },
-    dsv41::Dsv41Config,
-    dsv41_pack::Dsv41QuantManifest,
+    dsv41::{
+        Dsv41Config,
+        quant_manifest::{Dsv41LayerQuantSpec, Dsv41QuantManifest},
+    },
     engram::{EngramDiskStore, load_or_build_compressed_token_map, read_safetensors_header_json},
     host_sampling::splitmix64_f32,
     nvfp4_host::{bf16_bits_to_f32, fp8_e4m3_to_f32, ue8m0_to_f32},
@@ -300,6 +302,167 @@ impl Dsv41LinearWeight {
         }
         Ok(())
     }
+}
+
+#[inline]
+fn nearest_e2m1_code(v: f32) -> u8 {
+    let sign = if v < 0.0 { 8u8 } else { 0u8 };
+    let a = v.abs();
+    let mag: u8 = if a < 0.25 {
+        0
+    } else if a < 0.75 {
+        1
+    } else if a < 1.25 {
+        2
+    } else if a < 1.75 {
+        3
+    } else if a < 2.5 {
+        4
+    } else if a < 3.5 {
+        5
+    } else if a < 5.0 {
+        6
+    } else {
+        7
+    };
+    sign | mag
+}
+
+/// Dequantizes any [`Dsv41LinearWeight`] into a row-major `f32` vector `[out_dim * in_dim]`.
+#[must_use]
+pub fn dequant_linear_to_f32(lin: &Dsv41LinearWeight) -> Vec<f32> {
+    let out_dim = lin.out_dim();
+    let in_dim = lin.in_dim();
+    match lin {
+        Dsv41LinearWeight::Fp32 { data, .. } => data.clone(),
+        Dsv41LinearWeight::Bf16 { data, .. } => data.iter().map(|&b| bf16_bits_to_f32(b)).collect(),
+        Dsv41LinearWeight::Fp8B32Ue8m0 { weight, scale, .. } => {
+            let s_cols = in_dim.div_ceil(32);
+            let mut out = vec![0.0_f32; out_dim * in_dim];
+            for r in 0..out_dim {
+                let s_row = (r / 32) * s_cols;
+                let w_row = &weight[r * in_dim..(r + 1) * in_dim];
+                let o_row = &mut out[r * in_dim..(r + 1) * in_dim];
+                for c in 0..in_dim {
+                    let sc = ue8m0_to_f32(scale[s_row + c / 32]);
+                    o_row[c] = fp8_e4m3_to_f32(w_row[c]) * sc;
+                }
+            }
+            out
+        }
+        Dsv41LinearWeight::Nvfp4 {
+            weight, scale, gs2, ..
+        } => {
+            let w_stride = in_dim / 2;
+            let s_stride = in_dim / 16;
+            let mut out = vec![0.0_f32; out_dim * in_dim];
+            for r in 0..out_dim {
+                dequant_nvfp4_row(
+                    &weight[r * w_stride..(r + 1) * w_stride],
+                    &scale[r * s_stride..(r + 1) * s_stride],
+                    *gs2,
+                    &mut out[r * in_dim..(r + 1) * in_dim],
+                );
+            }
+            out
+        }
+    }
+}
+
+/// Quantizes any [`Dsv41LinearWeight`] with `in_dim % 16 == 0` into a packed ModelOpt
+/// [`Dsv41LinearWeight::Nvfp4`] (`weight: [out_dim, in_dim/2]` U8 nibbles,
+/// `scale: [out_dim, in_dim/16]` FP8-E4M3, scalar `gs2: f32`).
+pub fn quantize_linear_to_nvfp4(lin: &Dsv41LinearWeight) -> Result<Dsv41LinearWeight> {
+    let out_dim = lin.out_dim();
+    let in_dim = lin.in_dim();
+    ensure!(
+        in_dim.is_multiple_of(16),
+        "NVFP4 dense linear requires in_dim ({in_dim}) to be a multiple of 16"
+    );
+    let vals = dequant_linear_to_f32(lin);
+    let mut tensor_amax = 0.0_f32;
+    for &v in &vals {
+        let a = v.abs();
+        if a.is_finite() && a > tensor_amax {
+            tensor_amax = a;
+        }
+    }
+    let w_stride = in_dim / 2;
+    let s_stride = in_dim / 16;
+    let mut weight = vec![0u8; out_dim * w_stride];
+    let mut scale = vec![0u8; out_dim * s_stride];
+    if tensor_amax <= 0.0 {
+        return Ok(Dsv41LinearWeight::Nvfp4 {
+            weight,
+            scale,
+            gs2: 1.0_f32,
+            out_dim,
+            in_dim,
+        });
+    }
+    let gs2 = (tensor_amax / (6.0_f32 * 448.0_f32)).max(1e-12_f32);
+    let inv_gs2 = 1.0_f32 / gs2;
+
+    let n_threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(out_dim.max(1));
+    let chunk_rows = out_dim.div_ceil(n_threads);
+
+    std::thread::scope(|scope| {
+        let mut w_rem = weight.as_mut_slice();
+        let mut s_rem = scale.as_mut_slice();
+        let mut r0 = 0usize;
+        while r0 < out_dim {
+            let take = chunk_rows.min(out_dim - r0);
+            let src_slice = &vals[r0 * in_dim..(r0 + take) * in_dim];
+            let (w_chunk, w_next) = w_rem.split_at_mut(take * w_stride);
+            let (s_chunk, s_next) = s_rem.split_at_mut(take * s_stride);
+            w_rem = w_next;
+            s_rem = s_next;
+            r0 += take;
+            scope.spawn(move || {
+                for r in 0..take {
+                    let row = &src_slice[r * in_dim..(r + 1) * in_dim];
+                    let w_row = &mut w_chunk[r * w_stride..(r + 1) * w_stride];
+                    let s_row = &mut s_chunk[r * s_stride..(r + 1) * s_stride];
+                    for (blk, s_dst) in s_row.iter_mut().enumerate().take(s_stride) {
+                        let c0 = blk * 16;
+                        let block = &row[c0..c0 + 16];
+                        let mut amax = 0.0_f32;
+                        for &v in block {
+                            amax = amax.max(v.abs());
+                        }
+                        if amax <= 0.0 {
+                            *s_dst = 0;
+                            continue;
+                        }
+                        let raw_s = (amax / 6.0_f32) * inv_gs2;
+                        let s_byte = crate::decoder_engine::transport::f32_to_fp8_e4m3(raw_s);
+                        *s_dst = s_byte;
+                        let sc = fp8_e4m3_to_f32(s_byte) * gs2;
+                        if sc <= 0.0 {
+                            continue;
+                        }
+                        let inv_sc = 1.0_f32 / sc;
+                        let byte_base = blk * 8;
+                        for p in 0..8 {
+                            let lo = nearest_e2m1_code(block[p * 2] * inv_sc);
+                            let hi = nearest_e2m1_code(block[p * 2 + 1] * inv_sc);
+                            w_row[byte_base + p] = (lo & 0x0f) | ((hi & 0x0f) << 4);
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    Ok(Dsv41LinearWeight::Nvfp4 {
+        weight,
+        scale,
+        gs2,
+        out_dim,
+        in_dim,
+    })
 }
 
 /// Contiguous MoE expert weight slab across all experts of one projection (`w1`, `w2`, or `w3`).
@@ -1170,7 +1333,7 @@ pub struct Dsv41ModelWeights {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
-pub(crate) struct TensorLoc {
+pub struct TensorLoc {
     pub shard_path: PathBuf,
     pub dtype: String,
     pub shape: Vec<usize>,
@@ -1278,7 +1441,7 @@ pub(crate) struct StandaloneMmapInt82d {
     pub cols: usize,
 }
 
-pub(crate) struct SafetensorsShardIndex {
+pub struct SafetensorsShardIndex {
     pub tensors: BTreeMap<String, TensorLoc>,
     files: HashMap<PathBuf, Arc<File>>,
     remote: Option<super::remote_shards::RemoteHttpClient>,
@@ -1294,7 +1457,7 @@ impl Drop for SafetensorsShardIndex {
 }
 
 impl SafetensorsShardIndex {
-    pub(crate) fn open(dir: &Path) -> Result<Self> {
+    pub fn open(dir: &Path) -> Result<Self> {
         if let Some(client) = super::remote_shards::RemoteHttpClient::from_path(dir) {
             return Self::open_remote(client);
         }
@@ -1479,7 +1642,7 @@ impl SafetensorsShardIndex {
     }
 
     /// Returns metadata for `name` without reading any weight bytes.
-    pub(crate) fn tensor_loc(&self, name: &str) -> Result<TensorLoc> {
+    pub fn tensor_loc(&self, name: &str) -> Result<TensorLoc> {
         self.tensors
             .get(name)
             .cloned()
@@ -1508,7 +1671,7 @@ impl SafetensorsShardIndex {
     /// Drops and evicts every open shard file whose path is NOT in `keep_paths` from OS page cache
     /// (`POSIX_FADV_DONTNEED`) so streaming uploads keep unified RAM page cache near 0 GiB.
     #[cfg(any(target_os = "linux", target_os = "windows"))]
-    pub(crate) fn evict_shard_files_not_in(&mut self, keep_paths: &BTreeSet<PathBuf>) {
+    pub fn evict_shard_files_not_in(&mut self, keep_paths: &BTreeSet<PathBuf>) {
         let to_evict: Vec<PathBuf> = self
             .files
             .keys()
@@ -1661,7 +1824,8 @@ impl SafetensorsShardIndex {
     /// Returns the set of shard paths containing any tensor whose name starts with `layers.{l}.`
     /// for `l in rem_layers` OR any of `extra_prefixes` (e.g. `norm.`, `head.`).
     #[cfg(any(target_os = "linux", target_os = "windows"))]
-    pub(crate) fn shard_paths_needed_after(
+    #[must_use]
+    pub fn shard_paths_needed_after(
         &self,
         next_layer: usize,
         stage_end: usize,
@@ -1684,11 +1848,12 @@ impl SafetensorsShardIndex {
         keep
     }
 
-    pub(crate) fn contains(&self, name: &str) -> bool {
+    #[must_use]
+    pub fn contains(&self, name: &str) -> bool {
         self.tensors.contains_key(name)
     }
 
-    pub(crate) fn read_bytes(&mut self, name: &str) -> Result<(TensorLoc, Vec<u8>)> {
+    pub fn read_bytes(&mut self, name: &str) -> Result<(TensorLoc, Vec<u8>)> {
         let loc = self
             .tensors
             .get(name)
@@ -1699,7 +1864,7 @@ impl SafetensorsShardIndex {
         Ok((loc, buf))
     }
 
-    pub(crate) fn read_into(&mut self, loc: &TensorLoc, dst: &mut [u8]) -> Result<()> {
+    pub fn read_into(&mut self, loc: &TensorLoc, dst: &mut [u8]) -> Result<()> {
         ensure!(dst.len() == loc.byte_len);
         if let Some(ref client) = self.remote {
             let rel = loc
@@ -1713,7 +1878,7 @@ impl SafetensorsShardIndex {
         Ok(())
     }
 
-    pub(crate) fn load_f32_vec(&mut self, name: &str) -> Result<Vec<f32>> {
+    pub fn load_f32_vec(&mut self, name: &str) -> Result<Vec<f32>> {
         let (loc, bytes) = self.read_bytes(name)?;
         match loc.dtype.as_str() {
             "F32" => Ok(bytes
@@ -1738,7 +1903,7 @@ impl SafetensorsShardIndex {
         }
     }
 
-    pub(crate) fn load_linear(&mut self, prefix: &str) -> Result<Dsv41LinearWeight> {
+    pub fn load_linear(&mut self, prefix: &str) -> Result<Dsv41LinearWeight> {
         let w_name = format!("{prefix}.weight");
         let s_name = format!("{prefix}.scale");
         let nv_scale_name = format!("{prefix}.weight_scale");
@@ -1829,7 +1994,7 @@ impl SafetensorsShardIndex {
         }
     }
 
-    pub(crate) fn load_hc(&mut self, prefix: &str) -> Result<Dsv41HcWeights> {
+    pub fn load_hc(&mut self, prefix: &str) -> Result<Dsv41HcWeights> {
         let fn_w = self.load_f32_vec(&format!("{prefix}_fn"))?;
         let base = self.load_f32_vec(&format!("{prefix}_base"))?;
         let sc = self.load_f32_vec(&format!("{prefix}_scale"))?;
@@ -2054,7 +2219,7 @@ impl SafetensorsShardIndex {
         clippy::too_many_lines,
         reason = "reads contiguous packed expert slab across all supported MoE weight formats"
     )]
-    pub(crate) fn load_packed_slab_experts(
+    pub fn load_packed_slab_experts(
         &mut self,
         prefix: &str,
         proj: &str,
@@ -2312,13 +2477,13 @@ impl SafetensorsShardIndex {
         }
     }
 
-    pub(crate) fn load_moe(
+    pub fn load_moe(
         &mut self,
         prefix: &str,
         num_experts: usize,
         hidden_size: usize,
         moe_inter: usize,
-        packed_spec: Option<&crate::dsv41_pack::Dsv41LayerQuantSpec>,
+        packed_spec: Option<&Dsv41LayerQuantSpec>,
         use_mxfp4_raw: bool,
     ) -> Result<Dsv41MoeWeights> {
         let gate_weight = self.load_linear(&format!("{prefix}.gate"))?;
@@ -2413,7 +2578,7 @@ impl SafetensorsShardIndex {
     ///
     /// Returns `(has_bf16, has_absvq, has_mxfp4, has_nvfp4_pe)`.
     #[must_use]
-    pub(crate) fn detect_dsv41_moe_families(
+    pub fn detect_dsv41_moe_families(
         &self,
         stage_start: usize,
         stage_end: usize,
@@ -2484,7 +2649,7 @@ impl SafetensorsShardIndex {
 
     /// Loads one decoder layer `l` from disk so callers can stream 1 layer at a time onto GPU
     /// and drop host `Vec<u8>` allocations immediately.
-    pub(crate) fn load_single_layer(
+    pub fn load_single_layer(
         &mut self,
         l: usize,
         config: &Dsv41Config,
@@ -2578,7 +2743,7 @@ impl SafetensorsShardIndex {
     }
 
     /// Loads one built-in DSpark `mtp.{m}` layer from disk for streaming upload (raw MXFP4/NVFP4).
-    pub(crate) fn load_single_mtp_layer(
+    pub fn load_single_mtp_layer(
         &mut self,
         m: usize,
         n_mtp: usize,
@@ -2589,7 +2754,7 @@ impl SafetensorsShardIndex {
 
     /// Loads one built-in DSpark `mtp.{m}` layer from disk, honoring packed slab specs in
     /// `manifest.mtp_layers` (`T16`, `AbsVq`, `QTIP`, `Nvfp4`) when present.
-    pub(crate) fn load_single_mtp_layer_with_manifest(
+    pub fn load_single_mtp_layer_with_manifest(
         &mut self,
         m: usize,
         n_mtp: usize,

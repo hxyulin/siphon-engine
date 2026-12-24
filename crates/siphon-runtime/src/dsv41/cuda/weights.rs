@@ -1,7 +1,9 @@
 //! GPU weight representations, embedding residency store, and VRAM accounting.
 
 use super::f32_slice_to_bf16_bits;
-use super::hybrid_moe::{GpuT16ExpertCache, HostT16LayerStore};
+use super::hybrid_moe::{
+    GpuT16ExpertCache, build_dsv41_gpu_t16_cache, build_dsv41_t16_store_in_memory,
+};
 use super::kernels::Dsv41CudaKernels;
 use super::loader::{PinnedStreamUploader, upload_bf16_table_from_reader};
 use crate::absvq::{
@@ -1266,15 +1268,14 @@ impl GpuMoeWeights {
     ) -> Result<Self> {
         let (experts_w1, experts_w2, experts_w3, hybrid_cache) = if let Some(cap_slots) =
             hybrid_slots
-            && let Some(host) = HostT16LayerStore::from_in_memory(
+            && let Some(host) = build_dsv41_t16_store_in_memory(
                 &ffn.experts_w1,
                 &ffn.experts_w2,
                 &ffn.experts_w3,
                 d,
                 inter,
             )? {
-            let (cache, w1, w2, w3) =
-                GpuT16ExpertCache::new_with_gpu_buffers(stream, host, cap_slots, None)?;
+            let (cache, w1, w2, w3) = build_dsv41_gpu_t16_cache(stream, host, cap_slots, None)?;
             (w1, w2, w3, Some(Arc::new(cache)))
         } else {
             (
