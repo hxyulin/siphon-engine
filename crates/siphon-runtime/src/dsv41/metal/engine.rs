@@ -609,6 +609,11 @@ impl Dsv41MetalEngine {
     }
 
     #[must_use]
+    pub(crate) fn device(&self) -> &MetalDevice {
+        &self.dev
+    }
+
+    #[must_use]
     pub fn is_metal4(&self) -> bool {
         self.kernels.is_metal4
     }

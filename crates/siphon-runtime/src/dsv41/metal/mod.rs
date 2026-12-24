@@ -46,6 +46,7 @@ pub use engine::Dsv41MetalEngine;
 pub use expert_lru::MetalExpertLruStats;
 pub use kernels::Dsv41MetalKernels;
 pub use spec_session::Dsv41MetalSpecSession;
+pub(crate) use state::Dsv41MetalHostSnapshot;
 pub use state::Dsv41MetalState;
 pub use weights::{Dsv41MetalEmbedStore, Dsv41MetalMemStats};
 

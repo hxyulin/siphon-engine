@@ -2301,3 +2301,468 @@ fn simulator_mistral5_wide_gdp_dsa_latent_moe_parity_snapshot_batch_and_rollback
         );
     }
 }
+
+/// Writes a synthetic on-disk 4-layer DeepSeek-V4.1 checkpoint (`config.json` +
+/// `model.safetensors`) exercising SWA (`compress_ratio=0`), `r=2` compressed DSA + KV-source
+/// sharing, `r=1` compressed DSA + 2-level candidate blocks, 4-stream mHC Sinkhorn-Knopp
+/// residuals, and NVFP4 ClippedSwiGLU MoE + shared expert (`dim=64`, `vocab=128`).
+#[expect(
+    clippy::too_many_lines,
+    reason = "constructs complete 4-layer DeepSeek-V4.1 config.json + safetensors fixture"
+)]
+fn write_deepseek_v41_sim_ckpt(dir: &Path) {
+    use siphon_runtime::dsv41::{
+        Dsv41Config, Dsv41ExpertWeight, Dsv41LinearWeight, Dsv41ModelWeights, Dsv41RopeScaling,
+        Dsv41ScoringFunc,
+        weights::{Dsv41HcWeights, quantize_linear_to_nvfp4},
+    };
+
+    fn enc_f32(xs: &[f32]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(xs.len() * 4);
+        for &v in xs {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
+    }
+
+    fn enc_u16(xs: &[u16]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(xs.len() * 2);
+        for &v in xs {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
+    }
+
+    fn push_linear(
+        ts: &mut Vec<(String, Dtype, Vec<usize>, Vec<u8>)>,
+        prefix: &str,
+        w: &Dsv41LinearWeight,
+    ) {
+        match w {
+            Dsv41LinearWeight::Bf16 {
+                data,
+                out_dim,
+                in_dim,
+            } => ts.push((
+                format!("{prefix}.weight"),
+                Dtype::BF16,
+                vec![*out_dim, *in_dim],
+                enc_u16(data),
+            )),
+            Dsv41LinearWeight::Fp32 {
+                data,
+                out_dim,
+                in_dim,
+            } => ts.push((
+                format!("{prefix}.weight"),
+                Dtype::F32,
+                vec![*out_dim, *in_dim],
+                enc_f32(data),
+            )),
+            other => {
+                panic!("unexpected linear weight variant in synthetic dsv41 fixture: {other:?}")
+            }
+        }
+    }
+
+    fn push_hc(
+        ts: &mut Vec<(String, Dtype, Vec<usize>, Vec<u8>)>,
+        prefix: &str,
+        hc: &Dsv41HcWeights,
+    ) {
+        ts.push((
+            format!("{prefix}_fn"),
+            Dtype::F32,
+            vec![hc.fn_w.len() / hc.base.len(), hc.base.len()],
+            enc_f32(&hc.fn_w),
+        ));
+        ts.push((
+            format!("{prefix}_base"),
+            Dtype::F32,
+            vec![hc.base.len()],
+            enc_f32(&hc.base),
+        ));
+        ts.push((
+            format!("{prefix}_scale"),
+            Dtype::F32,
+            vec![3],
+            enc_f32(&hc.scale),
+        ));
+    }
+
+    fn push_nvfp4_experts(
+        ts: &mut Vec<(String, Dtype, Vec<usize>, Vec<u8>)>,
+        ffn_prefix: &str,
+        proj: &str,
+        ew: &Dsv41ExpertWeight,
+    ) {
+        let Dsv41ExpertWeight::Bf16 {
+            data,
+            num_experts,
+            out_dim,
+            in_dim,
+        } = ew
+        else {
+            unreachable!("expected synthetic Bf16 expert weight");
+        };
+        let exp_elems = out_dim * in_dim;
+        for e in 0..*num_experts {
+            let lin = Dsv41LinearWeight::Bf16 {
+                data: data[e * exp_elems..(e + 1) * exp_elems].to_vec(),
+                out_dim: *out_dim,
+                in_dim: *in_dim,
+            };
+            let Dsv41LinearWeight::Nvfp4 {
+                weight, scale, gs2, ..
+            } = quantize_linear_to_nvfp4(&lin).expect("quantize synthetic dsv41 expert")
+            else {
+                unreachable!();
+            };
+            ts.push((
+                format!("{ffn_prefix}.experts.{e}.{proj}.weight"),
+                Dtype::U8,
+                vec![*out_dim, *in_dim / 2],
+                weight,
+            ));
+            ts.push((
+                format!("{ffn_prefix}.experts.{e}.{proj}.weight_scale"),
+                Dtype::F8_E4M3,
+                vec![*out_dim, *in_dim / 16],
+                scale,
+            ));
+            ts.push((
+                format!("{ffn_prefix}.experts.{e}.{proj}.weight_scale_2"),
+                Dtype::F32,
+                vec![],
+                gs2.to_le_bytes().to_vec(),
+            ));
+        }
+    }
+
+    let cfg = Dsv41Config {
+        vocab_size: 128,
+        bos_token_id: 0,
+        eos_token_id: 1,
+        pad_token_id: 2,
+        image_token_id: 127,
+        hidden_size: 64,
+        moe_intermediate_size: 64,
+        num_hidden_layers: 4,
+        num_nextn_predict_layers: 0,
+        num_attention_heads: 4,
+        head_dim: 32,
+        qk_rope_head_dim: 8,
+        q_lora_rank: 16,
+        o_lora_rank: 16,
+        o_groups: 2,
+        rms_norm_eps: 1e-6,
+        max_position_embeddings: 4096,
+        sliding_window: 6,
+        compress_ratios: vec![0, 2, 2, 1],
+        kv_source_layer_ids: vec![1, 3],
+        index_source_layer_ids: vec![1, 3],
+        rope_theta: 10_000.0,
+        compress_rope_theta: 160_000.0,
+        rope_scaling: Dsv41RopeScaling {
+            original_max_position_embeddings: 65_536,
+            factor: 16.0,
+            beta_fast: 32.0,
+            beta_slow: 1.0,
+        },
+        index_n_heads: 4,
+        index_head_dim: 16,
+        index_topk: 4,
+        candidate_source_layer_id: Some(1),
+        candidate_topk_blocks: 2,
+        candidate_block_size: 2,
+        hc_mult: 4,
+        hc_sinkhorn_iters: 20,
+        hc_eps: 1e-6,
+        n_routed_experts: 4,
+        n_shared_experts: 1,
+        num_experts_per_tok: 2,
+        scoring_func: Dsv41ScoringFunc::SqrtSoftplus,
+        gate_temp: 1.0,
+        norm_topk_prob: true,
+        routed_scaling_factor: 1.5,
+        swiglu_limit: 10.0,
+        engram_layer_ids: Vec::new(),
+        engram_num_embeddings: Vec::new(),
+        engram_max_ngram_size: 4,
+        engram_vocab_size: 0,
+        engram_n_heads: 0,
+        engram_head_dim: 0,
+        engram_pad_token_id: 2,
+        engram_compressed_vocab_size: 0,
+        dspark_block_size: 0,
+        dspark_noise_token_id: 126,
+        dspark_target_layer_ids: Vec::new(),
+        dspark_markov_rank: 16,
+        dspark_n_routed_experts: 0,
+        dspark_num_experts_per_tok: 0,
+    };
+
+    let mut cfg_val = serde_json::to_value(&cfg).expect("serialize Dsv41Config");
+    if let Some(obj) = cfg_val.as_object_mut() {
+        obj.insert(
+            "model_type".to_owned(),
+            serde_json::Value::String("deepseek_v41".to_owned()),
+        );
+        obj.insert(
+            "architectures".to_owned(),
+            serde_json::json!(["DeepseekV41ForCausalLM"]),
+        );
+    }
+    fs::write(
+        dir.join("config.json"),
+        serde_json::to_string_pretty(&cfg_val).expect("pretty config.json"),
+    )
+    .expect("write dsv41 config.json");
+
+    let mut synth = Dsv41ModelWeights::new_synthetic(&cfg, 0xD541_7001);
+    for (li, lw) in synth.layers.iter_mut().enumerate() {
+        let ne = lw.ffn.gate_bias.len();
+        for (ei, b) in lw.ffn.gate_bias.iter_mut().enumerate() {
+            *b += 1.0 * (((li * 3 + ei) % ne) as f32);
+        }
+    }
+
+    let mut tensors: Vec<(String, Dtype, Vec<usize>, Vec<u8>)> = Vec::new();
+    push_linear(&mut tensors, "embed", synth.embed.as_ref().expect("embed"));
+    for lw in &synth.layers {
+        let p = format!("layers.{}", lw.layer_id);
+        tensors.push((
+            format!("{p}.attn_norm.weight"),
+            Dtype::F32,
+            vec![lw.attn_norm.len()],
+            enc_f32(&lw.attn_norm),
+        ));
+        tensors.push((
+            format!("{p}.ffn_norm.weight"),
+            Dtype::F32,
+            vec![lw.ffn_norm.len()],
+            enc_f32(&lw.ffn_norm),
+        ));
+        push_hc(&mut tensors, &format!("{p}.hc_attn"), &lw.hc_attn);
+        push_hc(&mut tensors, &format!("{p}.hc_ffn"), &lw.hc_ffn);
+
+        let ap = format!("{p}.attn");
+        tensors.push((
+            format!("{ap}.attn_sink"),
+            Dtype::F32,
+            vec![lw.attn.attn_sink.len()],
+            enc_f32(&lw.attn.attn_sink),
+        ));
+        push_linear(&mut tensors, &format!("{ap}.wq_a"), &lw.attn.wq_a);
+        tensors.push((
+            format!("{ap}.q_norm.weight"),
+            Dtype::F32,
+            vec![lw.attn.q_norm.len()],
+            enc_f32(&lw.attn.q_norm),
+        ));
+        push_linear(&mut tensors, &format!("{ap}.wq_b"), &lw.attn.wq_b);
+        push_linear(&mut tensors, &format!("{ap}.wkv"), &lw.attn.wkv);
+        tensors.push((
+            format!("{ap}.kv_norm.weight"),
+            Dtype::F32,
+            vec![lw.attn.kv_norm.len()],
+            enc_f32(&lw.attn.kv_norm),
+        ));
+        push_linear(&mut tensors, &format!("{ap}.wo_a"), &lw.attn.wo_a);
+        push_linear(&mut tensors, &format!("{ap}.wo_b"), &lw.attn.wo_b);
+
+        if let Some(ref c) = lw.attn.compressor {
+            let cp = format!("{ap}.compressor");
+            tensors.push((
+                format!("{cp}.norm.weight"),
+                Dtype::F32,
+                vec![c.norm.len()],
+                enc_f32(&c.norm),
+            ));
+            push_linear(&mut tensors, &format!("{cp}.wkv"), &c.wkv);
+            if let Some(ref wg) = c.wgate {
+                push_linear(&mut tensors, &format!("{cp}.wgate"), wg);
+            }
+        }
+        if let Some(ref idx) = lw.attn.indexer {
+            let ip = format!("{ap}.indexer");
+            push_linear(&mut tensors, &format!("{ip}.wq_b"), &idx.wq_b);
+            push_linear(
+                &mut tensors,
+                &format!("{ip}.weights_proj"),
+                &idx.weights_proj,
+            );
+            if let Some(ref wk) = idx.wk {
+                push_linear(&mut tensors, &format!("{ip}.wk"), wk);
+            }
+            if let Some(ref kn) = idx.k_norm {
+                tensors.push((
+                    format!("{ip}.k_norm.weight"),
+                    Dtype::F32,
+                    vec![kn.len()],
+                    enc_f32(kn),
+                ));
+            }
+        }
+
+        let fp = format!("{p}.ffn");
+        push_linear(&mut tensors, &format!("{fp}.gate"), &lw.ffn.gate_weight);
+        tensors.push((
+            format!("{fp}.gate.bias"),
+            Dtype::F32,
+            vec![lw.ffn.gate_bias.len()],
+            enc_f32(&lw.ffn.gate_bias),
+        ));
+        push_linear(
+            &mut tensors,
+            &format!("{fp}.shared_experts.w1"),
+            &lw.ffn.shared_w1,
+        );
+        push_linear(
+            &mut tensors,
+            &format!("{fp}.shared_experts.w2"),
+            &lw.ffn.shared_w2,
+        );
+        push_linear(
+            &mut tensors,
+            &format!("{fp}.shared_experts.w3"),
+            &lw.ffn.shared_w3,
+        );
+        push_nvfp4_experts(&mut tensors, &fp, "w1", &lw.ffn.experts_w1);
+        push_nvfp4_experts(&mut tensors, &fp, "w2", &lw.ffn.experts_w2);
+        push_nvfp4_experts(&mut tensors, &fp, "w3", &lw.ffn.experts_w3);
+    }
+    let norm = synth.norm.as_ref().expect("norm");
+    tensors.push((
+        "norm.weight".to_owned(),
+        Dtype::F32,
+        vec![norm.len()],
+        enc_f32(norm),
+    ));
+    push_linear(&mut tensors, "head", synth.head.as_ref().expect("head"));
+
+    write_safetensors(dir, &tensors);
+}
+
+fn verify_direct_multi_step_rollback<B: DecoderBackend>(
+    label: &str,
+    engine: &mut GenericDecoderEngine<B>,
+    prompt: &[u32],
+    cut: usize,
+    tol: f32,
+) {
+    engine.reset_slot(0);
+    let _ = engine.prefill(&prompt[..cut]).expect("clean prefill");
+    let expected = engine.step(prompt[cut]).expect("clean step");
+    engine.reset_slot(0);
+    let _ = engine.prefill(&prompt[..cut]).expect("branch prefill");
+    let _ = engine.step(99).expect("spec 1");
+    let _ = engine.step(101).expect("spec 2");
+    let _ = engine.step(103).expect("spec 3");
+    engine.rollback_slot(0, cut).expect("direct rollback_slot");
+    let rolled = engine.step(prompt[cut]).expect("post-rollback step");
+    let diff = max_abs_diff(&expected, &rolled);
+    assert!(
+        diff < tol,
+        "[{label}] direct multi-step rollback_slot diverged from clean run (max_diff={diff:.3e})"
+    );
+}
+
+#[test]
+fn simulator_deepseek_v41_mla_dsa_mhc_moe_parity_snapshot_batch_and_rollback() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write_deepseek_v41_sim_ckpt(dir.path());
+
+    let spec = DecoderArchSpec::from_hf_config_json(dir.path()).expect("parse deepseek_v41 spec");
+    assert_eq!(spec.arch_name, "deepseek_v41");
+    assert_eq!(spec.residual_streams, 4);
+    assert_eq!(spec.layers.len(), 4);
+    assert!(matches!(
+        spec.layers[0].mixer,
+        MixerSpec::GqaAttn {
+            window: Some(6),
+            ..
+        }
+    ));
+    assert!(matches!(
+        spec.layers[1].mixer,
+        MixerSpec::SparseAttn {
+            compress_ratio: 2,
+            ..
+        }
+    ));
+    assert_eq!(spec.layers[2].kv_source_layer, Some(1));
+    assert!(matches!(
+        spec.layers[3].mixer,
+        MixerSpec::SparseAttn {
+            compress_ratio: 1,
+            ..
+        }
+    ));
+    assert!(spec.has_moe());
+    assert!(spec.is_generic_decoder_supported());
+
+    // Prompt length 10 > sliding_window(6) AND > index_topk(4) so SWA wrap, r=2 compressor,
+    // 2-level DSA candidate blocks, 4-stream mHC, and ClippedSwiGLU MoE all execute!
+    let prompt = [1u32, 6, 11, 17, 23, 29, 35, 41, 47, 53];
+    let slot_a = [2u32, 8, 14, 20, 26, 32, 38, 44];
+    let slot_b = [4u32, 10, 16, 22, 28, 34, 40, 46, 52];
+
+    let mut cpu = GenericCpuDecoderModel::load(dir.path(), 128, 2).expect("load deepseek_v41 CPU");
+    let (ref_logits, ref_tokens) = capture_cpu_oracle(&mut cpu, &prompt, 5);
+    verify_backend_suite(
+        "deepseek_v41/RustCpu",
+        &mut cpu,
+        &prompt,
+        &slot_a,
+        &slot_b,
+        &ref_logits,
+        &ref_tokens,
+        1e-5,
+        5,
+        None,
+    );
+    verify_direct_multi_step_rollback("deepseek_v41/RustCpu", &mut cpu, &prompt, 7, 1e-6);
+
+    #[cfg(target_os = "macos")]
+    {
+        let mut metal =
+            siphon_runtime::decoder_engine::GenericMetalDecoderModel::load(dir.path(), 128, 2)
+                .expect("load deepseek_v41 Metal");
+        assert_eq!(metal.backend().backend_name(), "generic_decoder_metal");
+        verify_backend_suite(
+            "deepseek_v41/Metal",
+            &mut metal,
+            &prompt,
+            &slot_a,
+            &slot_b,
+            &ref_logits,
+            &ref_tokens,
+            8e-2,
+            5,
+            None,
+        );
+        verify_direct_multi_step_rollback("deepseek_v41/Metal", &mut metal, &prompt, 7, 1e-5);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    if cuda_available() {
+        let mut cuda =
+            siphon_runtime::decoder_engine::GenericCudaDecoderModel::load(dir.path(), 128, 2)
+                .expect("load deepseek_v41 CUDA");
+        assert_eq!(cuda.backend().backend_name(), "generic_decoder_cuda");
+        verify_backend_suite(
+            "deepseek_v41/CUDA",
+            &mut cuda,
+            &prompt,
+            &slot_a,
+            &slot_b,
+            &ref_logits,
+            &ref_tokens,
+            8e-2,
+            5,
+            None,
+        );
+        verify_direct_multi_step_rollback("deepseek_v41/CUDA", &mut cuda, &prompt, 7, 1e-5);
+    }
+}

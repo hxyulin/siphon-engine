@@ -56,6 +56,7 @@ pub use kernels::Dsv41CudaKernels;
 #[cfg(test)]
 pub(crate) use loader::{PinnedStreamUploader, UploadSegment};
 pub use spec_session::Dsv41CudaSpecSession;
+pub(crate) use state::Dsv41CudaHostSnapshot;
 pub use state::Dsv41CudaState;
 pub use stream_eval::{
     Dsv41CudaStreamDenseLayer, Dsv41CudaStreamEval, Dsv41CudaStreamExpertSlab,

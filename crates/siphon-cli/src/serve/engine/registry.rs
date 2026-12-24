@@ -1,10 +1,10 @@
 //! Architecture auto-dispatch registry (`ModelRegistry` / `ArchDispatch`) backed by
 //! [`siphon::DecoderArchSpec::from_hf_config_json`].
 //!
-//! Routes flagship non-dense-GQA Siphon models (`inkling2`, `deepseek_v41`) to their bespoke
-//! high-performance paths while automatically dispatching all generic decoder checkpoints (`llama`,
-//! `qwen2`, `qwen3`, `gemma2`, `gemma3`, `mistral`, `muse_glimmer`, `nemotron_h`, `mistral5`)
-//! through [`siphon_runtime::decoder_engine::GenericDecoderEngine`].
+//! Routes flagship non-dense-GQA Siphon models (`inkling2`) to their bespoke high-performance
+//! path while automatically dispatching all generic decoder checkpoints (`llama`, `qwen2`,
+//! `qwen3`, `gemma2`, `gemma3`, `mistral`, `muse_glimmer`, `nemotron_h`, `mistral5`,
+//! `deepseek_v41`) through [`siphon_runtime::decoder_engine::GenericDecoderEngine`].
 
 use std::path::Path;
 
@@ -22,10 +22,8 @@ use crate::serve::log::log;
 pub enum ArchDispatch {
     /// Flagship Thinking Machines Lab Inkling 2 Mini runtime.
     Inkling2,
-    /// Flagship DeepSeek-V4.1 (`deepseek_v41`) runtime.
-    DeepSeek,
     /// Generic static-dispatch decoder (`llama`, `qwen2`, `qwen3`, `gemma2`, `gemma3`, `mistral`,
-    /// `muse_glimmer`, `nemotron_h`, `mistral5`).
+    /// `muse_glimmer`, `nemotron_h`, `mistral5`, `deepseek_v41`).
     GenericDecoder(Box<DecoderArchSpec>),
     /// Recognized architecture whose operator family (e.g. generic MoE) does not yet have a
     /// native execution backend.
@@ -43,7 +41,6 @@ impl ArchDispatch {
     pub fn label(&self) -> &str {
         match self {
             Self::Inkling2 => "inkling2",
-            Self::DeepSeek => "deepseek_v41",
             Self::GenericDecoder(spec) => spec.arch_name.as_str(),
             Self::Unsupported { arch, .. } => arch.as_str(),
         }
@@ -67,6 +64,7 @@ impl ModelRegistry {
             "muse_glimmer",
             "nemotron_h",
             "mistral5",
+            "deepseek_v41",
         ]
     }
 
@@ -87,7 +85,6 @@ impl ModelRegistry {
     pub fn resolve_arch_spec(spec: DecoderArchSpec) -> ArchDispatch {
         match spec.arch_name.as_str() {
             "inkling2" => ArchDispatch::Inkling2,
-            "deepseek_v41" => ArchDispatch::DeepSeek,
             _ if spec.is_generic_decoder_supported() => {
                 ArchDispatch::GenericDecoder(Box::new(spec))
             }
@@ -1007,7 +1004,7 @@ mod tests {
         .unwrap();
         assert!(matches!(m5, ArchDispatch::GenericDecoder(ref s) if s.arch_name == "mistral5"));
 
-        // DeepSeek-V4.1 -> Flagship DeepSeek
+        // DeepSeek-V4.1 -> GenericDecoder (`deepseek_v41`)
         let dsv41 = ModelRegistry::resolve_config_str(
             r#"{
                 "model_type": "deepseek_v41",
@@ -1041,7 +1038,9 @@ mod tests {
             }"#,
         )
         .unwrap();
-        assert_eq!(dsv41, ArchDispatch::DeepSeek);
+        assert!(
+            matches!(dsv41, ArchDispatch::GenericDecoder(ref s) if s.arch_name == "deepseek_v41")
+        );
         assert_eq!(dsv41.label(), "deepseek_v41");
 
         // DeepSeek V3 -> Unsupported (distinct from DeepSeek-V4.1)
