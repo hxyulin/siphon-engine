@@ -456,8 +456,9 @@ pub struct MetalDecoderBackend {
     lora_token_mask: Option<Vec<bool>>,
 }
 
-/// Complete Apple Silicon Metal runtime for any dense [`DecoderArchSpec`] checkpoint.
-pub type GenericMetalDecoderModel = GenericDecoderEngine<MetalDecoderBackend>;
+/// Complete Apple Silicon Metal runtime for any generic [`DecoderArchSpec`] checkpoint.
+pub type GenericMetalDecoderModel =
+    GenericDecoderEngine<super::HybridDecoderBackend<MetalDecoderBackend>>;
 
 impl GenericMetalDecoderModel {
     /// Auto-detects `config.json`, loads weights with BF16 KV and no external drafter, and
@@ -472,11 +473,30 @@ impl GenericMetalDecoderModel {
         model_dir: impl AsRef<Path>,
         opts: DecoderLoadOptions<'_>,
     ) -> Result<Self> {
+        let dir = model_dir.as_ref();
         let max_batch = opts.max_batch.clamp(1, MAX_GENERIC_METAL_BATCH);
-        let backend = MetalDecoderBackend::load_with_options(model_dir.as_ref(), opts)?;
+        if let Ok(spec) = DecoderArchSpec::from_hf_config_json(dir)
+            && super::Dsv41GenericBackend::is_deepseek_v41(&spec)
+        {
+            let dsv = super::Dsv41GenericBackend::load_metal(dir, spec, opts)?;
+            let cap = dsv.capacity();
+            let max_chunk = dsv.max_chunk();
+            return Self::from_backend(
+                super::HybridDecoderBackend::DeepSeekV41(Box::new(dsv)),
+                cap,
+                max_batch,
+                max_chunk,
+            );
+        }
+        let backend = MetalDecoderBackend::load_with_options(dir, opts)?;
         let cap = backend.capacity;
         let max_chunk = backend.max_chunk;
-        Self::from_backend(backend, cap, max_batch, max_chunk)
+        Self::from_backend(
+            super::HybridDecoderBackend::Native(backend),
+            cap,
+            max_batch,
+            max_chunk,
+        )
     }
 }
 

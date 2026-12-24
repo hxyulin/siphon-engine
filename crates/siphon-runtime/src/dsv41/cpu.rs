@@ -631,6 +631,30 @@ pub struct Dsv41CacheSnapshot {
     final_norm_history: Vec<Vec<f32>>,
 }
 
+impl Dsv41CacheSnapshot {
+    /// Truncates this snapshot in place so it covers `[self.start_pos..new_end]` after a partial
+    /// rollback to `new_end` (`self.start_pos <= new_end <= self.end_pos`).
+    pub fn truncate_to(&mut self, new_end: usize) {
+        if new_end >= self.end_pos {
+            return;
+        }
+        let delta = new_end.saturating_sub(self.start_pos);
+        for layer_undo in &mut self.win_undo {
+            layer_undo.truncate(delta);
+        }
+        for comp in &mut self.comp_states {
+            if !comp.is_empty() {
+                comp.truncate(delta + 1);
+            }
+        }
+        for hist in self.dfly2_topk_history.values_mut() {
+            hist.truncate(delta);
+        }
+        self.final_norm_history.truncate(delta);
+        self.end_pos = self.start_pos + delta;
+    }
+}
+
 /// Mutable per-sequence inference state for one DeepSeek-V4.1 pipeline stage (or full model).
 #[derive(Debug, Clone)]
 pub struct Dsv41State {

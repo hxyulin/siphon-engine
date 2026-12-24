@@ -2505,19 +2505,18 @@ impl DecoderArchSpec {
     }
 
     /// Returns `true` if this architecture is natively executable by `GenericDecoderEngine`
-    /// (standard 1-stream or wide-residual architectures with any combination of
+    /// (standard 1-stream, wide-residual, or 4-stream mHC architectures with any combination of
     /// `GqaAttn | Mamba2 | Gdp | SparseAttn(Dsa) | None` mixers paired with
-    /// `DenseSwiGlu | DenseRelu2 | SigmoidBias+(Relu2|ClampedRelu2) MoE | None` FFNs, including
-    /// `llama`, `qwen2`, `qwen3`, `gemma2`, `gemma3`, `mistral`, `muse_glimmer`, `nemotron_h`,
-    /// and `mistral5`).
+    /// `DenseSwiGlu | DenseRelu2 | MoE` FFNs, including `llama`, `qwen2`, `qwen3`, `gemma2`,
+    /// `gemma3`, `mistral`, `muse_glimmer`, `nemotron_h`, `mistral5`, and `deepseek_v41`).
     #[must_use]
     pub fn is_generic_decoder_supported(&self) -> bool {
         let residual_ok = match self.residual {
             ResidualSpec::Standard => self.residual_streams == 1,
-            ResidualSpec::Wide { streams } => {
+            ResidualSpec::Wide { streams } | ResidualSpec::Mhc { streams, .. } => {
                 (1..=4).contains(&streams) && self.residual_streams == streams
             }
-            _ => false,
+            ResidualSpec::HyperConnections { .. } => false,
         };
         residual_ok
             && self.loop_config.is_none()
@@ -2545,6 +2544,14 @@ impl DecoderArchSpec {
                             ..
                         },
                     ) => true,
+                    Some(FfnSpec::Moe {
+                        activation: MoeActivation::ClippedSwiGlu { .. } | MoeActivation::SwiGlu,
+                        router:
+                            RouterKind::SqrtSoftplusBias
+                            | RouterKind::SigmoidBias { .. }
+                            | RouterKind::Softmax,
+                        ..
+                    }) if self.arch_name == "deepseek_v41" => true,
                     Some(FfnSpec::Moe { .. }) => false,
                 };
                 mixer_ok && ffn_ok
@@ -2635,16 +2642,16 @@ impl DecoderArchSpec {
                 serve_cuda: true,
                 serve_metal: true,
                 serve_vulkan: false,
-                serve_cpu: false,
+                serve_cpu: true,
                 serve_mlx: false,
                 plan: false,
                 vision: false,
-                prefix_cache: false,
+                prefix_cache: true,
                 host_cache: false,
                 abliterate: false,
                 bundled_draft: true,
                 dflash2: true,
-                max_batch: 1,
+                max_batch: 16,
             },
             _ if self.is_generic_decoder_supported() => ModelCapabilities {
                 serve_cuda: true,

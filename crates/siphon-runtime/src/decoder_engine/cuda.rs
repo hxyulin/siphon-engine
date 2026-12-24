@@ -370,8 +370,9 @@ pub struct CudaDecoderBackend {
     lora_token_mask: Option<Vec<bool>>,
 }
 
-/// Complete NVIDIA CUDA runtime for any dense [`DecoderArchSpec`] checkpoint.
-pub type GenericCudaDecoderModel = GenericDecoderEngine<CudaDecoderBackend>;
+/// Complete NVIDIA CUDA runtime for any generic [`DecoderArchSpec`] checkpoint.
+pub type GenericCudaDecoderModel =
+    GenericDecoderEngine<super::HybridDecoderBackend<CudaDecoderBackend>>;
 
 impl GenericCudaDecoderModel {
     /// Auto-detects `config.json`, loads weights (`NVFP4` or `BF16`) with BF16 KV cache and no
@@ -386,10 +387,29 @@ impl GenericCudaDecoderModel {
         model_dir: impl AsRef<Path>,
         opts: DecoderLoadOptions<'_>,
     ) -> Result<Self> {
+        let dir = model_dir.as_ref();
         let max_batch = opts.max_batch.clamp(1, MAX_GENERIC_CUDA_BATCH);
-        let backend = CudaDecoderBackend::load_with_options(model_dir.as_ref(), opts)?;
+        if let Ok(spec) = DecoderArchSpec::from_hf_config_json(dir)
+            && super::Dsv41GenericBackend::is_deepseek_v41(&spec)
+        {
+            let dsv = super::Dsv41GenericBackend::load_cuda(dir, spec, opts)?;
+            let cap = dsv.capacity();
+            let max_chunk = dsv.max_chunk();
+            return Self::from_backend(
+                super::HybridDecoderBackend::DeepSeekV41(Box::new(dsv)),
+                cap,
+                max_batch,
+                max_chunk,
+            );
+        }
+        let backend = CudaDecoderBackend::load_with_options(dir, opts)?;
         let cap = backend.capacity;
-        let model = Self::from_backend(backend, cap, max_batch, DEFAULT_DECODER_PREFILL_CHUNK)?;
+        let model = Self::from_backend(
+            super::HybridDecoderBackend::Native(backend),
+            cap,
+            max_batch,
+            DEFAULT_DECODER_PREFILL_CHUNK,
+        )?;
         model.verify_vram_budget()?;
         Ok(model)
     }
@@ -397,7 +417,7 @@ impl GenericCudaDecoderModel {
     /// Formal static VRAM budget for `muse_glimmer` deployments (`None` for other architectures).
     #[must_use]
     pub fn vram_budget(&self) -> Option<MuseGlimmerVramBudget> {
-        let b = self.backend();
+        let b = self.backend().as_native()?;
         let cfg = b.mg_cfg.as_ref()?;
         Some(MuseGlimmerVramBudget::compute(
             cfg,
@@ -412,13 +432,20 @@ impl GenericCudaDecoderModel {
     /// Exact sum of currently allocated persistent GPU device bytes across weights, KV, and scratch.
     #[must_use]
     pub fn actual_allocated_vram_bytes(&self) -> usize {
-        self.backend().actual_allocated_vram_bytes()
+        self.backend().as_native().map_or_else(
+            || self.total_weight_bytes(),
+            CudaDecoderBackend::actual_allocated_vram_bytes,
+        )
     }
 
     /// Loads and attaches the Muse Glimmer 1.5 CUDA perception (vision) encoder from `model_dir`.
     pub fn attach_vision(&mut self, model_dir: impl AsRef<Path>) -> Result<()> {
-        let vis = MuseGlimmerVisionCuda::load(&self.backend().gpu, model_dir.as_ref())?;
-        self.backend_mut().vision = Some(vis);
+        let b = self
+            .backend_mut()
+            .as_native_mut()
+            .context("vision attachment is not supported on deepseek_v41 generic backend")?;
+        let vis = MuseGlimmerVisionCuda::load(&b.gpu, model_dir.as_ref())?;
+        b.vision = Some(vis);
         self.verify_vram_budget()?;
         Ok(())
     }
@@ -426,14 +453,19 @@ impl GenericCudaDecoderModel {
     /// Whether a CUDA vision encoder is attached.
     #[must_use]
     pub const fn has_vision(&self) -> bool {
-        self.backend().vision.is_some()
+        match self.backend().as_native() {
+            Some(b) => b.vision.is_some(),
+            None => false,
+        }
     }
 
     fn verify_vram_budget(&self) -> Result<()> {
         let Some(budget) = self.vram_budget() else {
             return Ok(());
         };
-        let b = self.backend();
+        let Some(b) = self.backend().as_native() else {
+            return Ok(());
+        };
         // Only check static Muse Glimmer budget on full single-GPU deployments with host embeddings.
         if !b.stage.is_full()
             || b.tp_comm.is_some()
@@ -6395,7 +6427,12 @@ mod tests {
         model.attach_vision(&model_dir)?;
 
         let budget = model.vram_budget().expect("muse_glimmer vram budget");
-        let idle_mem = model.backend().gpu.memory()?;
+        let idle_mem = model
+            .backend()
+            .as_native()
+            .expect("native cuda backend")
+            .gpu
+            .memory()?;
         let (idle_used, total_vram) = cuda_mem_used_bytes()?;
         let gib = 1024.0 * 1024.0 * 1024.0;
         let mib = 1024.0 * 1024.0;
@@ -6427,6 +6464,8 @@ mod tests {
         // Measure VRAM right after reserving 16,384 patches + encoding 4K image.
         let vis = model
             .backend_mut()
+            .as_native_mut()
+            .expect("native cuda backend")
             .vision
             .as_mut()
             .expect("vision attached");
@@ -6434,11 +6473,26 @@ mod tests {
         let (reserved_used, _) = cuda_mem_used_bytes()?;
         let out_emb = vis.encode_image_bf16(&img)?;
         let (post_encode_with_out_used, _) = cuda_mem_used_bytes()?;
-        let post_encode_mem = model.backend().gpu.memory()?;
+        let post_encode_mem = model
+            .backend()
+            .as_native()
+            .expect("native cuda backend")
+            .gpu
+            .memory()?;
         drop(out_emb);
-        model.backend().gpu.trim_mem_pool()?;
+        model
+            .backend()
+            .as_native()
+            .expect("native cuda backend")
+            .gpu
+            .trim_mem_pool()?;
         let (after_drop_used, _) = cuda_mem_used_bytes()?;
-        let after_drop_mem = model.backend().gpu.memory()?;
+        let after_drop_mem = model
+            .backend()
+            .as_native()
+            .expect("native cuda backend")
+            .gpu
+            .memory()?;
 
         let observed_peak = reserved_used.max(post_encode_with_out_used).max(idle_used);
         eprintln!(

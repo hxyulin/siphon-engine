@@ -846,7 +846,6 @@ mod batch;
 pub use batch::start_continuous_batch as start_batch_model;
 mod common;
 mod dp;
-mod dsv41;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod inkling2;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -1052,7 +1051,6 @@ fn start_single(
     {
         match ModelRegistry::resolve_dir(&options.model_dir)? {
             ArchDispatch::Qwen4Moe => qwen4::start(options, stop),
-            ArchDispatch::DeepSeek => dsv41::start_cuda(options, stop),
             ArchDispatch::Inkling2 => inkling2::start(options, stop, warmup, calibrate),
             ArchDispatch::GenericDecoder(spec) => {
                 registry::start_generic_cuda(options, stop, &spec)
@@ -1070,7 +1068,6 @@ fn start_single(
     {
         let _ = (warmup, calibrate);
         match ModelRegistry::resolve_dir(&options.model_dir)? {
-            ArchDispatch::DeepSeek => dsv41::start_metal(options, stop),
             ArchDispatch::GenericDecoder(spec) => {
                 registry::start_generic_metal(options, stop, &spec)
             }
@@ -1079,7 +1076,7 @@ fn start_single(
             }
             other => {
                 anyhow::bail!(
-                    "macOS Metal `siphon serve` supports DeepSeek-V4.1 and generic decoder models ({}); got '{}'",
+                    "macOS Metal `siphon serve` supports generic decoder models ({}); got '{}'",
                     ModelRegistry::supported_dense_arches().join(", "),
                     other.label()
                 )

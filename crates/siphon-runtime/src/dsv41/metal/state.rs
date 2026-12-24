@@ -801,4 +801,171 @@ impl Dsv41MetalState {
     pub fn scratch_bytes(&self) -> u64 {
         self.scratch.gpu_bytes() + self.last_dspark_tap.len() as u64
     }
+
+    /// Returns `true` if `new_len` can be rolled back in place using the last-step GPU undo buffer.
+    #[must_use]
+    pub(crate) fn can_rollback_to(&self, new_len: usize) -> bool {
+        new_len == self.seq_len
+            || self.last_snapshot.as_ref().is_some_and(|s| {
+                new_len >= s.start_pos && new_len <= s.end_pos && self.seq_len == s.end_pos
+            })
+    }
+
+    /// Captures a complete host-side snapshot of all Metal KV rings, compressed KV, indexer K,
+    /// `r>1` compressor partial state, and Engram hash cursor for exact prefix-cache reuse.
+    #[must_use]
+    pub(crate) fn capture_host_snapshot(&self) -> Dsv41MetalHostSnapshot {
+        let layers = self
+            .layers
+            .iter()
+            .map(|l| {
+                let (window_kv, window_kv_q, window_kv_s) = if l.kv_nvfp4 && l.compress_ratio > 0 {
+                    (
+                        Vec::new(),
+                        l.window_kv_q.as_bytes().to_vec(),
+                        l.window_kv_s.as_bytes().to_vec(),
+                    )
+                } else {
+                    (l.window_kv.as_bytes().to_vec(), Vec::new(), Vec::new())
+                };
+                let (compress_kv, compress_kv_q, compress_kv_s) = if l.compress_len == 0 {
+                    (Vec::new(), Vec::new(), Vec::new())
+                } else if l.kv_nvfp4 {
+                    let qb = l.compress_len * (l.head_dim / 2);
+                    let sb = l.compress_len * (l.head_dim / 16);
+                    (
+                        Vec::new(),
+                        l.compress_kv_q.as_bytes()[..qb].to_vec(),
+                        l.compress_kv_s.as_bytes()[..sb].to_vec(),
+                    )
+                } else {
+                    let nb = l.compress_len * l.head_dim * size_of::<u16>();
+                    (
+                        l.compress_kv.as_bytes()[..nb].to_vec(),
+                        Vec::new(),
+                        Vec::new(),
+                    )
+                };
+                let (index_k, index_k_s) = if l.index_k_len == 0 {
+                    (Vec::new(), Vec::new())
+                } else if l.index_k_i8 {
+                    let nb = l.index_k_len * l.index_head_dim;
+                    let sb = l.index_k_len * size_of::<u16>();
+                    (
+                        l.index_k.as_bytes()[..nb].to_vec(),
+                        l.index_k_s.as_bytes()[..sb].to_vec(),
+                    )
+                } else {
+                    let nb = l.index_k_len * l.index_head_dim * size_of::<u16>();
+                    (l.index_k.as_bytes()[..nb].to_vec(), Vec::new())
+                };
+                let comp_kv_state = l.comp_kv_state_gpu.as_ref().map(|b| b.as_bytes().to_vec());
+                let comp_score_state = l
+                    .comp_score_state_gpu
+                    .as_ref()
+                    .map(|b| b.as_bytes().to_vec());
+                MetalLayerHostSnapshot {
+                    window_kv,
+                    window_kv_q,
+                    window_kv_s,
+                    compress_kv,
+                    compress_kv_q,
+                    compress_kv_s,
+                    compress_len: l.compress_len,
+                    index_k,
+                    index_k_s,
+                    index_k_len: l.index_k_len,
+                    comp_kv_state,
+                    comp_score_state,
+                }
+            })
+            .collect();
+        Dsv41MetalHostSnapshot {
+            seq_len: self.seq_len,
+            layers,
+            engram_hash: self.engram_hash.clone(),
+        }
+    }
+
+    /// Restores a previously captured [`Dsv41MetalHostSnapshot`] bit-exactly onto Metal buffers.
+    pub(crate) fn restore_host_snapshot(
+        &mut self,
+        dev: &MetalDevice,
+        snap: &Dsv41MetalHostSnapshot,
+    ) -> Result<()> {
+        ensure!(
+            snap.layers.len() == self.layers.len(),
+            "Metal snapshot layer count {} != state layer count {}",
+            snap.layers.len(),
+            self.layers.len()
+        );
+        for (l, sl) in self.layers.iter_mut().zip(&snap.layers) {
+            if l.kv_nvfp4 && l.compress_ratio > 0 {
+                l.window_kv_q
+                    .as_bytes_mut()
+                    .copy_from_slice(&sl.window_kv_q);
+                l.window_kv_s
+                    .as_bytes_mut()
+                    .copy_from_slice(&sl.window_kv_s);
+            } else {
+                l.window_kv.as_bytes_mut().copy_from_slice(&sl.window_kv);
+            }
+            l.ensure_compress_cap(dev, sl.compress_len)?;
+            if sl.compress_len > 0 {
+                if l.kv_nvfp4 {
+                    l.compress_kv_q.as_bytes_mut()[..sl.compress_kv_q.len()]
+                        .copy_from_slice(&sl.compress_kv_q);
+                    l.compress_kv_s.as_bytes_mut()[..sl.compress_kv_s.len()]
+                        .copy_from_slice(&sl.compress_kv_s);
+                } else {
+                    l.compress_kv.as_bytes_mut()[..sl.compress_kv.len()]
+                        .copy_from_slice(&sl.compress_kv);
+                }
+            }
+            l.compress_len = sl.compress_len;
+            l.ensure_index_k_cap(dev, sl.index_k_len)?;
+            if sl.index_k_len > 0 {
+                l.index_k.as_bytes_mut()[..sl.index_k.len()].copy_from_slice(&sl.index_k);
+                if l.index_k_i8 {
+                    l.index_k_s.as_bytes_mut()[..sl.index_k_s.len()].copy_from_slice(&sl.index_k_s);
+                }
+            }
+            l.index_k_len = sl.index_k_len;
+            if let (Some(dst), Some(src)) = (&mut l.comp_kv_state_gpu, &sl.comp_kv_state) {
+                dst.as_bytes_mut().copy_from_slice(src);
+            }
+            if let (Some(dst), Some(src)) = (&mut l.comp_score_state_gpu, &sl.comp_score_state) {
+                dst.as_bytes_mut().copy_from_slice(src);
+            }
+        }
+        self.engram_hash.clone_from(&snap.engram_hash);
+        self.seq_len = snap.seq_len;
+        self.last_snapshot = None;
+        Ok(())
+    }
+}
+
+/// Host-side prefix snapshot for [`Dsv41MetalState`] (SWA rings, compressed KV, indexer K,
+/// `r>1` compressor partial state, and Engram cursor).
+#[derive(Clone)]
+pub(crate) struct Dsv41MetalHostSnapshot {
+    pub(crate) seq_len: usize,
+    layers: Vec<MetalLayerHostSnapshot>,
+    engram_hash: Option<NgramHashState>,
+}
+
+#[derive(Clone)]
+struct MetalLayerHostSnapshot {
+    window_kv: Vec<u8>,
+    window_kv_q: Vec<u8>,
+    window_kv_s: Vec<u8>,
+    compress_kv: Vec<u8>,
+    compress_kv_q: Vec<u8>,
+    compress_kv_s: Vec<u8>,
+    compress_len: usize,
+    index_k: Vec<u8>,
+    index_k_s: Vec<u8>,
+    index_k_len: usize,
+    comp_kv_state: Option<Vec<u8>>,
+    comp_score_state: Option<Vec<u8>>,
 }

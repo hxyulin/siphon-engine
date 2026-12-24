@@ -1344,4 +1344,155 @@ impl Dsv41CudaState {
             .sum();
         self.scratch.gpu_bytes() + extra + topk_hist
     }
+
+    /// Returns `true` if `new_len` can be rolled back in place using the last-step GPU undo buffer.
+    #[must_use]
+    pub(crate) fn can_rollback_to(&self, new_len: usize) -> bool {
+        new_len == self.seq_len
+            || self.last_snapshot.as_ref().is_some_and(|s| {
+                new_len >= s.start_pos && new_len <= s.end_pos && self.seq_len == s.end_pos
+            })
+    }
+
+    /// Captures a complete host-RAM snapshot of all CUDA KV rings, compressed KV, indexer K,
+    /// `r>1` compressor partial state, and Engram hash cursor for exact prefix-cache reuse.
+    pub(crate) fn capture_host_snapshot(&self) -> Result<Dsv41CudaHostSnapshot> {
+        let mut layers = Vec::with_capacity(self.layers.len());
+        for l in &self.layers {
+            ensure!(
+                l.compress_kv_tq.is_none(),
+                "host prefix snapshots are not yet supported with TurboQuant KV compression"
+            );
+            let window_kv = self.stream.clone_dtoh(&l.window_kv_gpu)?;
+            let (window_kv_q, window_kv_s) = if l.kv_nvfp4 && l.compress_ratio > 0 {
+                (
+                    self.stream.clone_dtoh(&l.window_kv_q_gpu)?,
+                    self.stream.clone_dtoh(&l.window_kv_s_gpu)?,
+                )
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            let (compress_kv, compress_kv_q, compress_kv_s) = if l.compress_len == 0 {
+                (Vec::new(), Vec::new(), Vec::new())
+            } else if l.kv_nvfp4 {
+                let qn = l.compress_len * (l.head_dim / 2);
+                let sn = l.compress_len * (l.head_dim / 16);
+                (
+                    Vec::new(),
+                    self.stream.clone_dtoh(&l.compress_kv_q_gpu.slice(0..qn))?,
+                    self.stream.clone_dtoh(&l.compress_kv_s_gpu.slice(0..sn))?,
+                )
+            } else {
+                let n = l.compress_len * l.head_dim;
+                (
+                    self.stream.clone_dtoh(&l.compress_kv_gpu.slice(0..n))?,
+                    Vec::new(),
+                    Vec::new(),
+                )
+            };
+            let index_k = if l.index_k_len == 0 {
+                Vec::new()
+            } else {
+                let n = l.index_k_len * l.index_head_dim;
+                self.stream.clone_dtoh(&l.index_k_gpu.slice(0..n))?
+            };
+            layers.push(CudaLayerHostSnapshot {
+                window_kv,
+                window_kv_q,
+                window_kv_s,
+                compress_kv,
+                compress_kv_q,
+                compress_kv_s,
+                compress_len: l.compress_len,
+                index_k,
+                index_k_len: l.index_k_len,
+                comp_kv_state: l.comp_kv_state.clone(),
+                comp_score_state: l.comp_score_state.clone(),
+            });
+        }
+        Ok(Dsv41CudaHostSnapshot {
+            seq_len: self.seq_len,
+            layers,
+            engram_hash: self.engram_hash.clone(),
+        })
+    }
+
+    /// Restores a previously captured [`Dsv41CudaHostSnapshot`] bit-exactly onto CUDA VRAM.
+    pub(crate) fn restore_host_snapshot(&mut self, snap: &Dsv41CudaHostSnapshot) -> Result<()> {
+        ensure!(
+            snap.layers.len() == self.layers.len(),
+            "CUDA snapshot layer count {} != state layer count {}",
+            snap.layers.len(),
+            self.layers.len()
+        );
+        self.clear_cuda_graphs();
+        for (l, sl) in self.layers.iter_mut().zip(&snap.layers) {
+            self.stream
+                .memcpy_htod(&sl.window_kv, &mut l.window_kv_gpu)?;
+            if l.kv_nvfp4 && l.compress_ratio > 0 {
+                self.stream
+                    .memcpy_htod(&sl.window_kv_q, &mut l.window_kv_q_gpu)?;
+                self.stream
+                    .memcpy_htod(&sl.window_kv_s, &mut l.window_kv_s_gpu)?;
+            }
+            l.ensure_compress_cap(&self.stream, sl.compress_len)?;
+            if sl.compress_len > 0 {
+                if l.kv_nvfp4 {
+                    self.stream.memcpy_htod(
+                        &sl.compress_kv_q,
+                        &mut l.compress_kv_q_gpu.slice_mut(0..sl.compress_kv_q.len()),
+                    )?;
+                    self.stream.memcpy_htod(
+                        &sl.compress_kv_s,
+                        &mut l.compress_kv_s_gpu.slice_mut(0..sl.compress_kv_s.len()),
+                    )?;
+                } else {
+                    self.stream.memcpy_htod(
+                        &sl.compress_kv,
+                        &mut l.compress_kv_gpu.slice_mut(0..sl.compress_kv.len()),
+                    )?;
+                }
+            }
+            l.compress_len = sl.compress_len;
+            l.ensure_index_k_cap(&self.stream, sl.index_k_len)?;
+            if sl.index_k_len > 0 {
+                self.stream.memcpy_htod(
+                    &sl.index_k,
+                    &mut l.index_k_gpu.slice_mut(0..sl.index_k.len()),
+                )?;
+            }
+            l.index_k_len = sl.index_k_len;
+            l.comp_kv_state.clone_from(&sl.comp_kv_state);
+            l.comp_score_state.clone_from(&sl.comp_score_state);
+        }
+        self.engram_hash.clone_from(&snap.engram_hash);
+        self.seq_len = snap.seq_len;
+        self.last_snapshot = None;
+        self.prev_snapshot = None;
+        Ok(())
+    }
+}
+
+/// Host-RAM prefix snapshot for [`Dsv41CudaState`] (SWA rings, compressed KV, indexer K,
+/// `r>1` compressor partial state, and Engram cursor).
+#[derive(Clone)]
+pub(crate) struct Dsv41CudaHostSnapshot {
+    pub(crate) seq_len: usize,
+    layers: Vec<CudaLayerHostSnapshot>,
+    engram_hash: Option<NgramHashState>,
+}
+
+#[derive(Clone)]
+struct CudaLayerHostSnapshot {
+    window_kv: Vec<u16>,
+    window_kv_q: Vec<u8>,
+    window_kv_s: Vec<u8>,
+    compress_kv: Vec<u16>,
+    compress_kv_q: Vec<u8>,
+    compress_kv_s: Vec<u8>,
+    compress_len: usize,
+    index_k: Vec<u16>,
+    index_k_len: usize,
+    comp_kv_state: Vec<f32>,
+    comp_score_state: Vec<f32>,
 }

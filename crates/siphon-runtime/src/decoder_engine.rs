@@ -26,6 +26,7 @@ mod dflash_overlap_tests;
 mod dflash_rocm;
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 mod dflash_slots;
+mod dsv41_bridge;
 mod layer_plan;
 #[cfg(target_os = "macos")]
 mod metal;
@@ -68,6 +69,7 @@ use crate::{
 pub use self::cpu::{CpuDecoderBackend, GenericCpuDecoderModel};
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub use self::cuda::{CudaDecoderBackend, GenericCudaDecoderModel};
+pub use self::dsv41_bridge::{Dsv41GenericBackend, GenericDsv41DecoderModel, HybridDecoderBackend};
 #[cfg(target_os = "macos")]
 pub use self::metal::{GenericMetalDecoderModel, MetalDecoderBackend};
 pub use self::pipeline::{PipelineDecoderBackend, PipelineDecoderEngine};
@@ -659,7 +661,8 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
             || spec
                 .layers
                 .iter()
-                .any(|l| matches!(l.mixer, MixerSpec::Gdp { .. }));
+                .any(|l| matches!(l.mixer, MixerSpec::Gdp { .. }))
+            || Dsv41GenericBackend::is_deepseek_v41(&spec);
         let cap = capacity.max(min_window.unwrap_or(1));
         let max_batch = max_batch.clamp(1, backend.max_batch_limit().min(MAX_DECODER_LOGIT_ROWS));
         let slots = SharedKvSpanPool::new(max_batch, cap);

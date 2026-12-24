@@ -132,8 +132,9 @@ pub struct CpuDecoderBackend {
     lora_token_mask: Option<Vec<bool>>,
 }
 
-/// Complete portable CPU runtime for any dense [`DecoderArchSpec`] checkpoint.
-pub type GenericCpuDecoderModel = GenericDecoderEngine<CpuDecoderBackend>;
+/// Complete portable CPU runtime for any generic [`DecoderArchSpec`] checkpoint.
+pub type GenericCpuDecoderModel =
+    GenericDecoderEngine<super::HybridDecoderBackend<CpuDecoderBackend>>;
 
 impl GenericCpuDecoderModel {
     /// Auto-detects `config.json`, loads weights (`BF16`, `NVFP4`, `MXFP8`, `FP8`, or `INT8`),
@@ -147,11 +148,29 @@ impl GenericCpuDecoderModel {
         model_dir: impl AsRef<Path>,
         opts: DecoderLoadOptions<'_>,
     ) -> Result<Self> {
+        let dir = model_dir.as_ref();
+        let spec = DecoderArchSpec::from_hf_config_json(dir)?;
         let max_batch = opts.max_batch.clamp(1, MAX_GENERIC_CPU_BATCH);
-        let backend = CpuDecoderBackend::load_with_options(model_dir.as_ref(), opts)?;
+        if super::Dsv41GenericBackend::is_deepseek_v41(&spec) {
+            let dsv = super::Dsv41GenericBackend::load_cpu(dir, spec, opts)?;
+            let cap = dsv.capacity();
+            let max_chunk = dsv.max_chunk();
+            return Self::from_backend(
+                super::HybridDecoderBackend::DeepSeekV41(Box::new(dsv)),
+                cap,
+                max_batch,
+                max_chunk,
+            );
+        }
+        let backend = CpuDecoderBackend::load_with_spec_and_options(dir, spec, opts)?;
         let cap = backend.capacity;
         let max_chunk = backend.max_chunk;
-        Self::from_backend(backend, cap, max_batch, max_chunk)
+        Self::from_backend(
+            super::HybridDecoderBackend::Native(backend),
+            cap,
+            max_batch,
+            max_chunk,
+        )
     }
 
     /// Loads a checkpoint on CPU using an explicit [`DecoderArchSpec`] override.
@@ -161,15 +180,29 @@ impl GenericCpuDecoderModel {
         capacity: usize,
         max_batch: usize,
     ) -> Result<Self> {
+        let dir = model_dir.as_ref();
+        let opts = DecoderLoadOptions::bf16(capacity, max_batch);
         let max_batch = max_batch.clamp(1, MAX_GENERIC_CPU_BATCH);
-        let backend = CpuDecoderBackend::load_with_spec_and_options(
-            model_dir.as_ref(),
-            spec,
-            DecoderLoadOptions::bf16(capacity, max_batch),
-        )?;
+        if super::Dsv41GenericBackend::is_deepseek_v41(&spec) {
+            let dsv = super::Dsv41GenericBackend::load_cpu(dir, spec, opts)?;
+            let cap = dsv.capacity();
+            let max_chunk = dsv.max_chunk();
+            return Self::from_backend(
+                super::HybridDecoderBackend::DeepSeekV41(Box::new(dsv)),
+                cap,
+                max_batch,
+                max_chunk,
+            );
+        }
+        let backend = CpuDecoderBackend::load_with_spec_and_options(dir, spec, opts)?;
         let cap = backend.capacity;
         let max_chunk = backend.max_chunk;
-        Self::from_backend(backend, cap, max_batch, max_chunk)
+        Self::from_backend(
+            super::HybridDecoderBackend::Native(backend),
+            cap,
+            max_batch,
+            max_chunk,
+        )
     }
 }
 
