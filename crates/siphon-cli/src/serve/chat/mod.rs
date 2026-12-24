@@ -377,24 +377,54 @@ impl Vocab {
     /// Loads `tokenizer.json` (or `tokenizer-compat/tokenizer.json`, or `tekken.json` for
     /// Mistral 5 checkpoints) from the checkpoint folder `dir`.
     pub fn load(dir: &Path) -> anyhow::Result<Self> {
-        let primary = dir.join("tokenizer.json");
-        let tekken_path = dir.join("tekken.json");
-        if !primary.exists() && tekken_path.exists() {
-            let tekken = TekkenTokenizer::load(&tekken_path)?;
-            return Ok(Self::from_tekken(tekken));
-        }
-        let path = if primary.exists() {
-            primary
-        } else {
-            let compat = dir.join("tokenizer-compat").join("tokenizer.json");
-            if compat.exists() { compat } else { primary }
-        };
-        let tokenizer = Tokenizer::from_file(&path)
-            .map_err(|e| anyhow::anyhow!("{e}"))
-            .with_context(|| format!("loading {}", path.display()))?;
-        let tok_cfg = std::fs::read_to_string(dir.join("tokenizer_config.json")).ok();
-        let chat_tmpl_file = std::fs::read_to_string(dir.join("chat_template.jinja")).ok();
-        let cfg_str = std::fs::read_to_string(dir.join("config.json")).ok();
+        let (tokenizer, tok_cfg, chat_tmpl_file, cfg_str) =
+            if let Some(client) = siphon::http_client::RemoteHttpClient::from_path(dir) {
+                let tok_bytes = client
+                    .get_optional("tokenizer.json")?
+                    .or(client.get_optional("tokenizer-compat/tokenizer.json")?)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("remote {} missing tokenizer.json", dir.display())
+                    })?;
+                let tokenizer = Tokenizer::from_bytes(&tok_bytes)
+                    .map_err(|e| anyhow::anyhow!("{e}"))
+                    .with_context(|| format!("loading remote tokenizer from {}", dir.display()))?;
+                let tok_cfg = client
+                    .get_optional("tokenizer_config.json")
+                    .ok()
+                    .flatten()
+                    .and_then(|b| String::from_utf8(b).ok());
+                let chat_tmpl_file = client
+                    .get_optional("chat_template.jinja")
+                    .ok()
+                    .flatten()
+                    .and_then(|b| String::from_utf8(b).ok());
+                let cfg_str = client
+                    .get_optional("config.json")
+                    .ok()
+                    .flatten()
+                    .and_then(|b| String::from_utf8(b).ok());
+                (tokenizer, tok_cfg, chat_tmpl_file, cfg_str)
+            } else {
+                let primary = dir.join("tokenizer.json");
+                let tekken_path = dir.join("tekken.json");
+                if !primary.exists() && tekken_path.exists() {
+                    let tekken = TekkenTokenizer::load(&tekken_path)?;
+                    return Ok(Self::from_tekken(tekken));
+                }
+                let path = if primary.exists() {
+                    primary
+                } else {
+                    let compat = dir.join("tokenizer-compat").join("tokenizer.json");
+                    if compat.exists() { compat } else { primary }
+                };
+                let tokenizer = Tokenizer::from_file(&path)
+                    .map_err(|e| anyhow::anyhow!("{e}"))
+                    .with_context(|| format!("loading {}", path.display()))?;
+                let tok_cfg = std::fs::read_to_string(dir.join("tokenizer_config.json")).ok();
+                let chat_tmpl_file = std::fs::read_to_string(dir.join("chat_template.jinja")).ok();
+                let cfg_str = std::fs::read_to_string(dir.join("config.json")).ok();
+                (tokenizer, tok_cfg, chat_tmpl_file, cfg_str)
+            };
         let cfg_val = cfg_str
             .as_deref()
             .and_then(|s| serde_json::from_str::<Value>(s).ok());

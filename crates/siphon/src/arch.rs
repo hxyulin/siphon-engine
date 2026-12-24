@@ -284,12 +284,15 @@ struct TextConfigProbe {
 ///
 /// Returns an error if `config.json` cannot be read or parsed as JSON.
 pub fn detect_model_arch(model_dir: impl AsRef<Path>) -> anyhow::Result<ModelArch> {
-    if Mistral5Config::is_mistral5_dir(model_dir.as_ref()) {
+    let dir = model_dir.as_ref();
+    if Mistral5Config::is_mistral5_dir(dir) {
         return Ok(ModelArch::Mistral5);
     }
-    let path = model_dir.as_ref().join("config.json");
-    let text = fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-    detect_model_arch_str(&text).with_context(|| format!("parsing {}", path.display()))
+    let bytes = crate::http_client::read_file_or_http(dir, "config.json")?
+        .ok_or_else(|| anyhow::anyhow!("missing config.json in {}", dir.display()))?;
+    let text = String::from_utf8(bytes)
+        .with_context(|| format!("decoding {}/config.json as UTF-8", dir.display()))?;
+    detect_model_arch_str(&text).with_context(|| format!("parsing {}/config.json", dir.display()))
 }
 
 /// Detects the model architecture from raw `config.json` text.

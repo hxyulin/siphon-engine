@@ -6,7 +6,12 @@
 //! from safetensors tensor suffixes and loads complete decoder layers driven by
 //! [`siphon::DecoderArchSpec`] and [`siphon::WeightNameScheme`].
 
-use std::{borrow::Cow, collections::HashMap, path::Path};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet, HashMap},
+    path::Path,
+    time::Instant,
+};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use half::{bf16, f16};
@@ -15,7 +20,7 @@ pub use siphon::WeightNameScheme;
 pub use siphon::arch_spec::TpShard;
 use siphon::{
     Checkpoint, DecoderArchSpec, FfnSpec, Mistral5Config, MixerSpec, MuseGlimmerDflashConfig,
-    NormKind, NormSpec, QkNormSpec, SparseAttnKind, TensorEntry,
+    NormKind, NormSpec, QkNormSpec, SparseAttnKind, TensorEntry, http_client::RemoteHttpClient,
     mistral5::canonicalize_weight_name,
 };
 
@@ -27,7 +32,7 @@ use crate::{
         GenericMixerWeights, GenericMoeWeights, LinearQuantFormat, LinearWeight, Nvfp4Linear,
         StackedExpertWeights, WideConnLogits,
     },
-    nvfp4_host::{HostNvfp4Table, bf16_bits_to_f32, parse_bf16_bytes, parse_nvfp4_slices},
+    nvfp4_host::{HostNvfp4Table, bf16_bits_to_f32, parse_nvfp4_slices},
 };
 
 /// Tensor-parallel sharding axis for a 2D linear weight matrix `[out_dim, in_dim]`.
@@ -151,19 +156,175 @@ impl DeviceAllocator for laminar_runtime::vulkan::VulkanRuntime {
     }
 }
 
-/// Unified safetensors shard index wrapping [`Checkpoint`] with automatic prefix,
-/// canonical alias, and quantization-format detection.
+#[derive(Debug)]
+enum ShardBackend {
+    Local(Checkpoint),
+    Remote {
+        client: RemoteHttpClient,
+        /// `(shard_filename, data_base_offset_in_file)` indexed by `TensorEntry::file_index()`.
+        shards: Vec<(String, u64)>,
+        tensors: BTreeMap<String, TensorEntry>,
+    },
+}
+
+fn parse_safetensors_dtype(raw: &str) -> Result<Dtype> {
+    match raw {
+        "BOOL" => Ok(Dtype::BOOL),
+        "U8" => Ok(Dtype::U8),
+        "I8" => Ok(Dtype::I8),
+        "F8_E5M2" => Ok(Dtype::F8_E5M2),
+        "F8_E4M3" => Ok(Dtype::F8_E4M3),
+        "I16" => Ok(Dtype::I16),
+        "U16" => Ok(Dtype::U16),
+        "F16" => Ok(Dtype::F16),
+        "BF16" => Ok(Dtype::BF16),
+        "I32" => Ok(Dtype::I32),
+        "U32" => Ok(Dtype::U32),
+        "F32" => Ok(Dtype::F32),
+        "F64" => Ok(Dtype::F64),
+        "I64" => Ok(Dtype::I64),
+        "U64" => Ok(Dtype::U64),
+        other => bail!("unsupported remote safetensors dtype `{other}`"),
+    }
+}
+
+/// Unified safetensors shard index supporting both zero-copy local memory-mapped [`Checkpoint`]s
+/// and zero-SSD-wear remote HTTP/1.1 `Range` streaming (`http://host:port/...`) with automatic
+/// prefix, canonical alias, and quantization-format detection.
 #[derive(Debug)]
 pub struct ShardIndex {
-    ckpt: Checkpoint,
+    backend: ShardBackend,
     aliases: HashMap<String, String>,
 }
 
 impl ShardIndex {
-    /// Opens and memory-maps every `*.safetensors` shard in `dir`.
+    /// Opens every `*.safetensors` shard in local `dir` (zero-copy mmap) or indexes remote shards
+    /// from an `http://host:port/...` URL via parallel HTTP `Range` header reads.
     pub fn open(dir: impl AsRef<Path>) -> Result<Self> {
+        let dir = dir.as_ref();
+        if let Some(client) = RemoteHttpClient::from_path(dir) {
+            return Self::open_remote(client);
+        }
         Ok(Self {
-            ckpt: Checkpoint::open(dir.as_ref())?,
+            backend: ShardBackend::Local(Checkpoint::open(dir)?),
+            aliases: HashMap::new(),
+        })
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "parallel remote safetensors header discovery and index construction"
+    )]
+    fn open_remote(client: RemoteHttpClient) -> Result<Self> {
+        type ParsedRemoteTensor = (String, Dtype, Vec<usize>, usize, usize);
+        type ParsedRemoteShard = (String, u64, Vec<ParsedRemoteTensor>);
+        let t0 = Instant::now();
+        let shard_names: Vec<String> =
+            if let Some(idx_bytes) = client.get_optional("model.safetensors.index.json")? {
+                let root: serde_json::Value = serde_json::from_slice(&idx_bytes)
+                    .context("parsing remote model.safetensors.index.json")?;
+                let wmap = root
+                    .get("weight_map")
+                    .and_then(serde_json::Value::as_object)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("remote model.safetensors.index.json missing weight_map")
+                    })?;
+                let uniq: BTreeSet<String> = wmap
+                    .values()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .collect();
+                uniq.into_iter().collect()
+            } else {
+                vec!["model.safetensors".to_owned()]
+            };
+
+        let n_workers = shard_names.len().clamp(1, 8);
+        let parsed: Vec<ParsedRemoteShard> = std::thread::scope(|s| -> Result<_> {
+            let chunk_sz = shard_names.len().div_ceil(n_workers);
+            let mut handles = Vec::new();
+            for chunk in shard_names.chunks(chunk_sz) {
+                let c = client.clone();
+                handles.push(s.spawn(move || -> Result<Vec<_>> {
+                    let mut out = Vec::with_capacity(chunk.len());
+                    for name in chunk {
+                        let Some((hdr, base_off)) = c.read_safetensors_header(name)? else {
+                            continue;
+                        };
+                        let mut entries = Vec::with_capacity(hdr.len());
+                        for (tname, val) in hdr {
+                            if tname == "__metadata__" {
+                                continue;
+                            }
+                            let obj = val.as_object().ok_or_else(|| {
+                                anyhow::anyhow!("invalid tensor header for `{tname}` in {name}")
+                            })?;
+                            let dtype = parse_safetensors_dtype(
+                                obj.get("dtype")
+                                    .and_then(serde_json::Value::as_str)
+                                    .unwrap_or(""),
+                            )?;
+                            let shape: Vec<usize> = obj
+                                .get("shape")
+                                .and_then(serde_json::Value::as_array)
+                                .ok_or_else(|| {
+                                    anyhow::anyhow!("missing shape for `{tname}` in {name}")
+                                })?
+                                .iter()
+                                .map(|v| {
+                                    v.as_u64().and_then(|u| usize::try_from(u).ok()).ok_or_else(
+                                        || anyhow::anyhow!("invalid shape dim in `{tname}`"),
+                                    )
+                                })
+                                .collect::<Result<_>>()?;
+                            let offs = obj
+                                .get("data_offsets")
+                                .and_then(serde_json::Value::as_array)
+                                .ok_or_else(|| {
+                                    anyhow::anyhow!("missing data_offsets for `{tname}` in {name}")
+                                })?;
+                            ensure!(offs.len() == 2, "bad data_offsets in `{tname}`");
+                            let o0 = usize::try_from(offs[0].as_u64().unwrap_or(0))?;
+                            let o1 = usize::try_from(offs[1].as_u64().unwrap_or(0))?;
+                            entries.push((tname, dtype, shape, o0, o1));
+                        }
+                        out.push((name.clone(), base_off, entries));
+                    }
+                    Ok(out)
+                }));
+            }
+            let mut all = Vec::with_capacity(shard_names.len());
+            for h in handles {
+                all.extend(h.join().expect("remote header worker panicked")?);
+            }
+            Ok(all)
+        })?;
+
+        let mut shards = Vec::with_capacity(parsed.len());
+        let mut tensors = BTreeMap::new();
+        for (name, base_off, entries) in parsed {
+            let shard_idx = shards.len();
+            shards.push((name, base_off));
+            for (tname, dtype, shape, o0, o1) in entries {
+                tensors.insert(
+                    tname,
+                    TensorEntry::new_remote(dtype, shape, shard_idx, o0..o1),
+                );
+            }
+        }
+        eprintln!(
+            "[http-shards] indexed {} tensors across {} remote shards from {} in {:.2}s",
+            tensors.len(),
+            shards.len(),
+            client.url_for(""),
+            t0.elapsed().as_secs_f64(),
+        );
+        Ok(Self {
+            backend: ShardBackend::Remote {
+                client,
+                shards,
+                tensors,
+            },
             aliases: HashMap::new(),
         })
     }
@@ -172,7 +333,7 @@ impl ShardIndex {
     #[must_use]
     pub fn from_checkpoint(ckpt: Checkpoint) -> Self {
         Self {
-            ckpt,
+            backend: ShardBackend::Local(ckpt),
             aliases: HashMap::new(),
         }
     }
@@ -186,7 +347,6 @@ impl ShardIndex {
         let cfg = Mistral5Config::load(model_dir)?;
         let sublayer_blocks = cfg.sublayer_blocks()?;
         let pairs: Vec<(String, String)> = self
-            .ckpt
             .tensors()
             .filter_map(|(raw, _)| {
                 canonicalize_weight_name(raw, &sublayer_blocks).map(|canon| (canon, raw.to_owned()))
@@ -202,7 +362,11 @@ impl ShardIndex {
     #[inline]
     #[must_use]
     pub fn resolve_name<'a>(&'a self, name: &'a str) -> &'a str {
-        if self.ckpt.get(name).is_some() {
+        let direct = match &self.backend {
+            ShardBackend::Local(ckpt) => ckpt.get(name).is_some(),
+            ShardBackend::Remote { tensors, .. } => tensors.contains_key(name),
+        };
+        if direct {
             name
         } else {
             self.aliases.get(name).map_or(name, String::as_str)
@@ -223,18 +387,57 @@ impl ShardIndex {
         }
     }
 
-    /// Borrows the underlying [`Checkpoint`].
+    /// Returns the underlying local [`Checkpoint`] if this index is memory-mapped locally, or
+    /// `None` when backed by remote HTTP streaming.
     #[inline]
     #[must_use]
-    pub const fn checkpoint(&self) -> &Checkpoint {
-        &self.ckpt
+    pub const fn local_checkpoint(&self) -> Option<&Checkpoint> {
+        match &self.backend {
+            ShardBackend::Local(ckpt) => Some(ckpt),
+            ShardBackend::Remote { .. } => None,
+        }
+    }
+
+    /// Borrows the underlying local [`Checkpoint`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if called on a remote HTTP-streamed [`ShardIndex`]; use [`Self::local_checkpoint`]
+    /// or [`Self::bytes`] for transport-agnostic access.
+    #[inline]
+    #[must_use]
+    pub fn checkpoint(&self) -> &Checkpoint {
+        self.local_checkpoint()
+            .expect("ShardIndex::checkpoint() called on remote HTTP-streamed checkpoint")
+    }
+
+    /// Returns `(client, shard_filename, absolute_byte_offset)` for `entry` when this index is
+    /// backed by remote HTTP streaming, enabling zero-copy `Range` reads for giant tables (e.g.
+    /// `Hy4.1` Engram embeddings).
+    #[must_use]
+    pub fn remote_tensor_location(
+        &self,
+        entry: &TensorEntry,
+    ) -> Option<(&RemoteHttpClient, &str, u64)> {
+        match &self.backend {
+            ShardBackend::Local(_) => None,
+            ShardBackend::Remote { client, shards, .. } => {
+                let (shard_name, base_off) = &shards[entry.file_index()];
+                let abs_off = base_off.saturating_add(entry.byte_range().start as u64);
+                Some((client, shard_name.as_str(), abs_off))
+            }
+        }
     }
 
     /// Looks up exact tensor metadata by name (checking canonical aliases if present).
     #[inline]
     #[must_use]
     pub fn get(&self, name: &str) -> Option<&TensorEntry> {
-        self.ckpt.get(self.resolve_name(name))
+        let resolved = self.resolve_name(name);
+        match &self.backend {
+            ShardBackend::Local(ckpt) => ckpt.get(resolved),
+            ShardBackend::Remote { tensors, .. } => tensors.get(resolved),
+        }
     }
 
     /// Returns `true` if tensor `name` (or its canonical alias) exists in any shard.
@@ -244,16 +447,35 @@ impl ShardIndex {
         self.get(name).is_some()
     }
 
-    /// Borrows the raw mapped bytes of `entry`.
-    #[inline]
+    /// Reads the raw bytes of `entry`: zero-copy borrowed slice for local mmap checkpoints, or
+    /// streamed via HTTP/1.1 Keep-Alive `Range` for remote checkpoints.
     #[must_use]
-    pub fn bytes(&self, entry: &TensorEntry) -> &[u8] {
-        self.ckpt.bytes(entry)
+    pub fn bytes(&self, entry: &TensorEntry) -> Cow<'_, [u8]> {
+        match &self.backend {
+            ShardBackend::Local(ckpt) => Cow::Borrowed(ckpt.bytes(entry)),
+            ShardBackend::Remote { client, shards, .. } => {
+                let (shard_name, base_off) = &shards[entry.file_index()];
+                let range = entry.byte_range();
+                let mut buf = vec![0u8; range.len()];
+                let abs_off = base_off.saturating_add(range.start as u64);
+                client
+                    .get_range_into(shard_name, abs_off, &mut buf)
+                    .unwrap_or_else(|e| {
+                        panic!("HTTP Range fetch failed for {shard_name}@{abs_off}: {e:#}")
+                    });
+                Cow::Owned(buf)
+            }
+        }
     }
 
     /// Iterates over all indexed tensor `(name, entry)` pairs in sorted order.
-    pub fn tensors(&self) -> impl Iterator<Item = (&str, &TensorEntry)> {
-        self.ckpt.tensors()
+    pub fn tensors(&self) -> Box<dyn Iterator<Item = (&str, &TensorEntry)> + '_> {
+        match &self.backend {
+            ShardBackend::Local(ckpt) => Box::new(ckpt.tensors()),
+            ShardBackend::Remote { tensors, .. } => {
+                Box::new(tensors.iter().map(|(k, v)| (k.as_str(), v)))
+            }
+        }
     }
 
     /// Detects the leading text-model prefix (`"model.language_model."`,
@@ -508,7 +730,7 @@ pub fn load_bf16_vec<A: DeviceAllocator>(
         entry.shape
     );
     if entry.dtype == Dtype::BF16 {
-        return alloc.upload_bytes(index.bytes(entry));
+        return alloc.upload_bytes(&index.bytes(entry));
     }
     let converted = read_tensor_as_bf16_bytes(index, name, &[expected_len], 0.0)?;
     alloc.upload_bytes(&converted)
@@ -524,10 +746,13 @@ pub fn load_bf16_tensor<A: DeviceAllocator>(
     let entry = index
         .get(name)
         .with_context(|| format!("missing tensor `{name}`"))?;
-    let resolved = index.resolve_name(name);
     if entry.dtype == Dtype::BF16 {
-        let bytes = parse_bf16_bytes(index.checkpoint(), resolved, expected_shape)?;
-        return alloc.upload_bytes(bytes);
+        ensure!(
+            entry.shape == expected_shape,
+            "shape mismatch for `{name}`: got {:?}, expected {expected_shape:?}",
+            entry.shape
+        );
+        return alloc.upload_bytes(&index.bytes(entry));
     }
     let converted = read_tensor_as_bf16_bytes(index, name, expected_shape, 0.0)?;
     alloc.upload_bytes(&converted)
@@ -609,8 +834,8 @@ pub fn load_weight_matrix<A: DeviceAllocator>(
             )?;
             let s_entry = index.get(&s_name).expect("scale found");
             Ok(LinearWeight::Mxfp8 {
-                q: alloc.upload_bytes(index.bytes(w_entry))?,
-                s: alloc.upload_bytes(index.bytes(s_entry))?,
+                q: alloc.upload_bytes(&index.bytes(w_entry))?,
+                s: alloc.upload_bytes(&index.bytes(s_entry))?,
                 out_dim,
                 in_dim,
             })
@@ -631,8 +856,8 @@ pub fn load_weight_matrix<A: DeviceAllocator>(
             )?;
             let s_entry = index.get(&s_name).expect("scale found");
             Ok(LinearWeight::Fp8 {
-                q: alloc.upload_bytes(index.bytes(w_entry))?,
-                s: alloc.upload_bytes(index.bytes(s_entry))?,
+                q: alloc.upload_bytes(&index.bytes(w_entry))?,
+                s: alloc.upload_bytes(&index.bytes(s_entry))?,
                 out_dim,
                 in_dim,
             })
@@ -655,8 +880,8 @@ pub fn load_weight_matrix<A: DeviceAllocator>(
             let s_name = find_existing_scale(index, base_name, &["weight_scale", "scale"])?;
             let s_entry = index.get(&s_name).expect("scale found");
             Ok(LinearWeight::Int8 {
-                q: alloc.upload_bytes(index.bytes(w_entry))?,
-                s: alloc.upload_bytes(index.bytes(s_entry))?,
+                q: alloc.upload_bytes(&index.bytes(w_entry))?,
+                s: alloc.upload_bytes(&index.bytes(s_entry))?,
                 out_dim,
                 in_dim,
             })
@@ -732,7 +957,9 @@ fn read_bf16_2d_slice<'a>(
     );
     let raw = index.bytes(entry);
     match entry.dtype {
-        Dtype::BF16 => Ok(slice_2d_bytes(raw, in_dim * 2, r0, r1, c0 * 2, c1 * 2)),
+        Dtype::BF16 => Ok(Cow::Owned(
+            slice_2d_bytes(&raw, in_dim * 2, r0, r1, c0 * 2, c1 * 2).into_owned(),
+        )),
         Dtype::F16 => {
             let mut out = Vec::with_capacity((r1 - r0) * (c1 - c0) * 2);
             let row_bytes = in_dim * 2;
@@ -869,13 +1096,17 @@ pub fn load_weight_matrix_sharded<A: DeviceAllocator>(
             };
             let sb_out = out_dim.div_ceil(128);
             let sb_in = in_dim.div_ceil(128);
-            let s_f32_owned;
-            let s_raw: &[u8] = if fmt == LinearQuantFormat::Fp8B128 {
-                s_f32_owned = read_tensor_as_f32_bytes(index, &s_name, &[&[sb_out, sb_in]], |v| v)?;
-                &s_f32_owned
+            let s_raw_cow: Cow<'_, [u8]> = if fmt == LinearQuantFormat::Fp8B128 {
+                Cow::Owned(read_tensor_as_f32_bytes(
+                    index,
+                    &s_name,
+                    &[&[sb_out, sb_in]],
+                    |v| v,
+                )?)
             } else {
                 index.bytes(s_entry)
             };
+            let s_raw: &[u8] = &s_raw_cow;
 
             let s_bytes: Cow<'_, [u8]> = if s_entry.shape.is_empty()
                 || s_entry.shape == [1]
@@ -920,7 +1151,8 @@ pub fn load_weight_matrix_sharded<A: DeviceAllocator>(
                 );
             };
 
-            let w_bytes = slice_2d_bytes(index.bytes(w_entry), in_dim, r0, r1, c0, c1);
+            let w_raw = index.bytes(w_entry);
+            let w_bytes = slice_2d_bytes(&w_raw, in_dim, r0, r1, c0, c1);
             let q = alloc.upload_bytes(&w_bytes)?;
             let s = alloc.upload_bytes(&s_bytes)?;
             if fmt == LinearQuantFormat::Fp8B128 {
@@ -967,9 +1199,10 @@ pub fn load_weight_matrix_sharded<A: DeviceAllocator>(
                 s_entry.shape,
                 in_dim / 32
             );
-            let w_bytes = slice_2d_bytes(index.bytes(w_entry), in_dim, r0, r1, c0, c1);
-            let s_bytes =
-                slice_2d_bytes(index.bytes(s_entry), in_dim / 32, r0, r1, c0 / 32, c1 / 32);
+            let w_raw = index.bytes(w_entry);
+            let s_raw = index.bytes(s_entry);
+            let w_bytes = slice_2d_bytes(&w_raw, in_dim, r0, r1, c0, c1);
+            let s_bytes = slice_2d_bytes(&s_raw, in_dim / 32, r0, r1, c0 / 32, c1 / 32);
             Ok(LinearWeight::Mxfp8 {
                 q: alloc.upload_bytes(&w_bytes)?,
                 s: alloc.upload_bytes(&s_bytes)?,
@@ -992,7 +1225,8 @@ pub fn load_weight_matrix_sharded<A: DeviceAllocator>(
             let s_name = find_existing_scale(index, base, &["weight_scale", "scale"])?;
             let s_entry = index.get(&s_name).expect("scale found");
             let s_elem = dtype_byte_size(s_entry.dtype, &s_name)?;
-            let s_raw = index.bytes(s_entry);
+            let s_raw_cow = index.bytes(s_entry);
+            let s_raw: &[u8] = &s_raw_cow;
             let s_bytes: Cow<'_, [u8]> = if s_entry.shape == [out_dim]
                 || s_entry.shape == [out_dim, 1]
             {
@@ -1009,7 +1243,8 @@ pub fn load_weight_matrix_sharded<A: DeviceAllocator>(
                     s_entry.shape
                 );
             };
-            let w_bytes = slice_2d_bytes(index.bytes(w_entry), in_dim, r0, r1, c0, c1);
+            let w_raw_int8 = index.bytes(w_entry);
+            let w_bytes = slice_2d_bytes(&w_raw_int8, in_dim, r0, r1, c0, c1);
             Ok(LinearWeight::Int8 {
                 q: alloc.upload_bytes(&w_bytes)?,
                 s: alloc.upload_bytes(&s_bytes)?,

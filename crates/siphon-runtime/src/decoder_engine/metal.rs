@@ -1468,25 +1468,41 @@ impl MetalDecoderBackend {
     pub fn load_with_options(model_dir: &Path, opts: DecoderLoadOptions<'_>) -> Result<Self> {
         let t0 = Instant::now();
         let dev = MetalDevice::system_default()?;
-        let (loaded, nocopy_gib) = {
-            let index_for_alloc = crate::weight_loader::ShardIndex::open(model_dir)?;
-            let shard_alloc = MetalShardAllocator::new(&dev, &index_for_alloc);
-            let loaded = load_stage_checkpoint(
-                model_dir,
-                opts,
-                &shard_alloc,
-                siphon::arch_spec::TpShard::NONE,
-                true,
-                true,
-                true,
-                true,
-                true,
-                "MetalDecoderBackend",
-                &[],
-            )?;
-            let nocopy_gib = shard_alloc.nocopy_bytes() as f64 / (1024.0 * 1024.0 * 1024.0);
-            (loaded, nocopy_gib)
-        };
+        let (loaded, nocopy_gib) =
+            if siphon::http_client::RemoteHttpClient::from_path(model_dir).is_some() {
+                let loaded = load_stage_checkpoint(
+                    model_dir,
+                    opts,
+                    &dev,
+                    siphon::arch_spec::TpShard::NONE,
+                    true,
+                    true,
+                    true,
+                    true,
+                    true,
+                    "MetalDecoderBackend",
+                    &[],
+                )?;
+                (loaded, 0.0)
+            } else {
+                let index_for_alloc = crate::weight_loader::ShardIndex::open(model_dir)?;
+                let shard_alloc = MetalShardAllocator::new(&dev, &index_for_alloc);
+                let loaded = load_stage_checkpoint(
+                    model_dir,
+                    opts,
+                    &shard_alloc,
+                    siphon::arch_spec::TpShard::NONE,
+                    true,
+                    true,
+                    true,
+                    true,
+                    true,
+                    "MetalDecoderBackend",
+                    &[],
+                )?;
+                let nocopy_gib = shard_alloc.nocopy_bytes() as f64 / (1024.0 * 1024.0 * 1024.0);
+                (loaded, nocopy_gib)
+            };
         let pipes = GenericMetalPipelines::compile(&dev, &loaded.bundle_spec)?;
         let ml5 = if loaded.dims.has_mistral5_ops() {
             Some(Mistral5MetalOps::compile(&dev)?)

@@ -981,11 +981,21 @@ pub(super) fn load_decoder_core_weights_sharded<A: DeviceAllocator>(
         full_spec.layers.len()
     );
     let h = full_spec.hidden;
+    let is_remote = index.local_checkpoint().is_none();
+    let t_load = std::time::Instant::now();
     let mut layers = Vec::with_capacity(stage.len());
     for l in stage.start_layer..stage.end_layer {
         layers.push(load_target_layer_weights_sharded(
             index, alloc, full_spec, scheme, l, tp,
         )?);
+        let done = l - stage.start_layer + 1;
+        if is_remote && (done.is_multiple_of(7) || done == stage.len()) {
+            eprintln!(
+                "siphon: streamed layer {done}/{} ({:.1}s elapsed)",
+                stage.len(),
+                t_load.elapsed().as_secs_f64()
+            );
+        }
     }
     let (final_norm, final_read_logit, hc_head, lm_head) = if stage.has_lm_head {
         let final_norm = load_bf16_vec(index, alloc, &scheme.final_norm_name(), h)?;

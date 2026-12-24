@@ -1313,6 +1313,14 @@ impl DecoderArchSpec {
     /// `qwen3`, `qwen3_moe`, `gemma2`, `gemma3`, `gemma3_text`, `deepseek_v2`, `deepseek_v3`)
     /// as well as Siphon flagship models (`muse_glimmer`, `mistral5`, `qwen4_moe`, `inkling2`).
     pub fn from_hf_config_json(path: &Path) -> Result<Self> {
+        if let Some(client) = crate::http_client::RemoteHttpClient::from_path(path) {
+            let bytes = client
+                .get_optional("config.json")?
+                .ok_or_else(|| anyhow::anyhow!("remote {} missing config.json", path.display()))?;
+            let text = String::from_utf8(bytes).context("decoding remote config.json as UTF-8")?;
+            return Self::from_hf_config_str(&text)
+                .with_context(|| format!("parsing {}/config.json", path.display()));
+        }
         if path.is_dir() {
             if Mistral5Config::is_mistral5_dir(path) {
                 let cfg = Mistral5Config::load(path)?;

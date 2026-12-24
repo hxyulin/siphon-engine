@@ -7,12 +7,15 @@
 //! and `key_projs` linear weights (`~47 MiB` per layer) on GPU so both decode and prefill execute
 //! in `< 0.25 ms` total across all 4 layers.
 
-use std::{collections::HashMap, fs, path::Path};
+use std::{collections::HashMap, path::Path};
 
 use anyhow::{Context as _, Result, ensure};
 use half::bf16;
 use serde_json::Value;
-use siphon::{DecoderArchSpec, MmapSlice, ResidualSpec};
+use siphon::{
+    DecoderArchSpec, MmapSlice, ResidualSpec,
+    http_client::{RemoteHttpClient, read_file_or_http},
+};
 
 use super::{
     driver::{BufSlice, DeviceDriver, LinearCtx},
@@ -27,6 +30,19 @@ use crate::{
 const ENGRAM_RMS_EPS: f32 = 1e-6;
 const FP8_E4M3_MAX: f32 = 448.0;
 
+/// Backing storage for a `HYV4FlashEngramLayer` ~29.5 GiB N-gram embedding table.
+pub(super) enum EngramTableBacking {
+    /// Zero-copy local `MADV_RANDOM` NVMe memory map.
+    Mmap(MmapSlice),
+    /// Zero-disk remote HTTP/1.1 Keep-Alive pipelined `Range` reader (e.g. Thunderbolt P2P).
+    Remote {
+        client: RemoteHttpClient,
+        shard_file: String,
+        base_offset: u64,
+        byte_len: usize,
+    },
+}
+
 /// Per-layer weights for one `HYV4FlashEngramLayer`.
 pub(super) struct Hy41EngramLayer<B> {
     pub(super) head_vocab_sizes: Vec<u64>,
@@ -39,7 +55,7 @@ pub(super) struct Hy41EngramLayer<B> {
     pub(super) hc_mult: usize,
     pub(super) hidden: usize,
     pub(super) lookup_table: Vec<i32>,
-    pub(super) embedding_mmap: MmapSlice,
+    pub(super) embedding_table: EngramTableBacking,
     pub(super) lookup_per_head_norms: Vec<Vec<f32>>,
     pub(super) value_proj: LinearWeight<B>,
     pub(super) value_bias: Vec<f32>,
@@ -110,8 +126,9 @@ impl<B: DeviceBuffer> Hy41EngramState<B> {
             return Ok(None);
         };
 
-        let cfg_text = fs::read_to_string(model_dir.join("config.json"))
-            .context("reading config.json for Hy4.1 Engram")?;
+        let cfg_bytes = read_file_or_http(model_dir, "config.json")?
+            .ok_or_else(|| anyhow::anyhow!("missing config.json for Hy4.1 Engram"))?;
+        let cfg_text = String::from_utf8(cfg_bytes).context("decoding config.json as UTF-8")?;
         let root: Value = serde_json::from_str(&cfg_text)?;
         let inner = root.get("text_config").unwrap_or(&root);
 
@@ -197,9 +214,25 @@ impl<B: DeviceBuffer> Hy41EngramState<B> {
                 "Hy4.1 Engram `{emb_name}` shape {:?} != [{acc}, {head_dim}]",
                 emb_entry.shape
             );
-            let embedding_mmap = index.checkpoint().mmap_slice(emb_entry);
-            embedding_mmap.advise_random();
-            total_mmap_bytes = total_mmap_bytes.saturating_add(embedding_mmap.len() as u64);
+            let embedding_table = if let Some(ckpt) = index.local_checkpoint() {
+                let mmap = ckpt.mmap_slice(emb_entry);
+                mmap.advise_random();
+                total_mmap_bytes = total_mmap_bytes.saturating_add(mmap.len() as u64);
+                EngramTableBacking::Mmap(mmap)
+            } else if let Some((client, shard_file, base_offset)) =
+                index.remote_tensor_location(emb_entry)
+            {
+                let byte_len = emb_entry.byte_len();
+                total_mmap_bytes = total_mmap_bytes.saturating_add(byte_len as u64);
+                EngramTableBacking::Remote {
+                    client: client.clone(),
+                    shard_file: shard_file.to_owned(),
+                    base_offset,
+                    byte_len,
+                }
+            } else {
+                continue;
+            };
 
             // Load lookup_table (`I32 [table_size]`).
             let lt_name = format!("{ep}.lookup_table");
@@ -283,7 +316,7 @@ impl<B: DeviceBuffer> Hy41EngramState<B> {
                 hc_mult,
                 hidden: h,
                 lookup_table,
-                embedding_mmap,
+                embedding_table,
                 lookup_per_head_norms,
                 value_proj,
                 value_bias,
@@ -408,7 +441,6 @@ impl<B: DeviceBuffer> Hy41EngramState<B> {
         let hc_mult = layer.hc_mult;
         let engram_dim = self.engram_dim;
         let k = layer.ngram_size;
-        let emb_raw = layer.embedding_mmap.as_bytes();
         let row_bytes = layer.head_dim * 2;
         let table_len = layer.lookup_table.len();
         let pad_comp = layer
@@ -416,10 +448,10 @@ impl<B: DeviceBuffer> Hy41EngramState<B> {
             .get(layer.pad_id as usize)
             .copied()
             .unwrap_or(0);
+        let num_hash_heads = layer.head_vocab_sizes.len();
 
-        // 1. CPU mmap lookup (`16 × 192 B = 3 KiB/token`) + per-vector FP8 E4M3 round-trip + per-head RMSNorm.
-        let mut emb_bf16 = vec![0u8; n_toks * engram_dim * 2];
-        let mut head_f32 = vec![0.0_f32; layer.head_dim];
+        // 1. Resolve all `(t, head_idx) -> byte offset` lookups across active tokens in this chunk.
+        let mut lookups: Vec<(usize, usize, usize)> = Vec::with_capacity(n_toks * num_hash_heads);
         for t in 0..n_toks {
             if !self.step_mask[t] {
                 continue;
@@ -435,7 +467,6 @@ impl<B: DeviceBuffer> Hy41EngramState<B> {
                 };
                 mixed[o] = i64::from(comp).wrapping_mul(layer.hash_multipliers[o]);
             }
-
             let mut head_idx = 0usize;
             for order in 2..=k {
                 let mut mix = mixed[0];
@@ -446,39 +477,72 @@ impl<B: DeviceBuffer> Hy41EngramState<B> {
                     let modulus = layer.head_vocab_sizes[head_idx].cast_signed();
                     let bucket = mix.rem_euclid(modulus).cast_unsigned();
                     let row = (layer.head_offsets[head_idx] + bucket) as usize;
-                    let off = row * row_bytes;
-                    let src = &emb_raw[off..off + row_bytes];
-
-                    // Decode BF16 -> F32, apply per-vector FP8 E4M3 round-trip.
-                    let mut amax = 0.0_f32;
-                    for (d, slot) in head_f32.iter_mut().enumerate().take(layer.head_dim) {
-                        let v = read_bf16_at(src, d);
-                        *slot = v;
-                        amax = amax.max(v.abs());
-                    }
-                    let scale = amax.max(1e-12) / FP8_E4M3_MAX;
-                    let inv_scale = 1.0 / scale;
-                    let mut sum_sq = 0.0_f32;
-                    for slot in head_f32.iter_mut().take(layer.head_dim) {
-                        let q = quantize_fp8_e4m3_roundtrip(*slot * inv_scale) * scale;
-                        let q_bf = bf16::from_f32(q).to_f32();
-                        *slot = q_bf;
-                        sum_sq += q_bf * q_bf;
-                    }
-
-                    // Per-head RMSNorm -> write into `emb_bf16[t, head_idx * head_dim..]`.
-                    let inv_rms = 1.0 / (sum_sq / (layer.head_dim as f32) + ENGRAM_RMS_EPS).sqrt();
-                    let w_norm = &layer.lookup_per_head_norms[head_idx];
-                    let dst_base = t * engram_dim + head_idx * layer.head_dim;
-                    for d in 0..layer.head_dim {
-                        write_bf16_at(
-                            &mut emb_bf16,
-                            dst_base + d,
-                            head_f32[d] * inv_rms * w_norm[d],
-                        );
-                    }
+                    lookups.push((t, head_idx, row * row_bytes));
                     head_idx += 1;
                 }
+            }
+        }
+
+        // Fetch all remote rows in a single pipelined HTTP/1.1 Keep-Alive batch (`~0.35 ms` RTT).
+        let remote_rows = match &layer.embedding_table {
+            EngramTableBacking::Mmap(_) => Vec::new(),
+            EngramTableBacking::Remote {
+                client,
+                shard_file,
+                base_offset,
+                byte_len,
+            } => {
+                let ranges: Vec<(u64, usize)> = lookups
+                    .iter()
+                    .map(|&(_, _, off)| {
+                        debug_assert!(off + row_bytes <= *byte_len);
+                        (base_offset + off as u64, row_bytes)
+                    })
+                    .collect();
+                let mut buf = vec![0u8; lookups.len() * row_bytes];
+                client.get_ranges_pipelined(shard_file, &ranges, &mut buf)?;
+                buf
+            }
+        };
+
+        // 2. Decode BF16 -> FP8 E4M3 round-trip -> per-head RMSNorm into `emb_bf16`.
+        let mut emb_bf16 = vec![0u8; n_toks * engram_dim * 2];
+        let mut head_f32 = vec![0.0_f32; layer.head_dim];
+        for (li, &(t, head_idx, off)) in lookups.iter().enumerate() {
+            let src: &[u8] = match &layer.embedding_table {
+                EngramTableBacking::Mmap(mmap) => &mmap.as_bytes()[off..off + row_bytes],
+                EngramTableBacking::Remote { .. } => {
+                    &remote_rows[li * row_bytes..(li + 1) * row_bytes]
+                }
+            };
+
+            // Decode BF16 -> F32, apply per-vector FP8 E4M3 round-trip.
+            let mut amax = 0.0_f32;
+            for (d, slot) in head_f32.iter_mut().enumerate().take(layer.head_dim) {
+                let v = read_bf16_at(src, d);
+                *slot = v;
+                amax = amax.max(v.abs());
+            }
+            let scale = amax.max(1e-12) / FP8_E4M3_MAX;
+            let inv_scale = 1.0 / scale;
+            let mut sum_sq = 0.0_f32;
+            for slot in head_f32.iter_mut().take(layer.head_dim) {
+                let q = quantize_fp8_e4m3_roundtrip(*slot * inv_scale) * scale;
+                let q_bf = bf16::from_f32(q).to_f32();
+                *slot = q_bf;
+                sum_sq += q_bf * q_bf;
+            }
+
+            // Per-head RMSNorm -> write into `emb_bf16[t, head_idx * head_dim..]`.
+            let inv_rms = 1.0 / (sum_sq / (layer.head_dim as f32) + ENGRAM_RMS_EPS).sqrt();
+            let w_norm = &layer.lookup_per_head_norms[head_idx];
+            let dst_base = t * engram_dim + head_idx * layer.head_dim;
+            for d in 0..layer.head_dim {
+                write_bf16_at(
+                    &mut emb_bf16,
+                    dst_base + d,
+                    head_f32[d] * inv_rms * w_norm[d],
+                );
             }
         }
 

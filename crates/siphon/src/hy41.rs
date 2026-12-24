@@ -5,7 +5,7 @@
 //! and `angelspec` `DFly2Config` JSON files into Siphon's composable [`DecoderArchSpec`] and
 //! [`Dfly2Spec`] descriptors with zero architecture-specific engine silos.
 
-use std::{fs, path::Path};
+use std::path::Path;
 
 use anyhow::{Context as _, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -115,11 +115,11 @@ pub struct Dfly2Spec {
 }
 
 impl Dfly2Spec {
-    /// Loads and parses `<dir>/config.json` into a validated [`Dfly2Spec`].
+    /// Loads and parses `<dir>/config.json` (local or remote `http://...`) into a validated [`Dfly2Spec`].
     pub fn load(dir: &Path) -> Result<Self> {
-        let path = dir.join("config.json");
-        let text = fs::read_to_string(&path)
-            .with_context(|| format!("reading DFly2.1 config {}", path.display()))?;
+        let bytes = crate::http_client::read_file_or_http(dir, "config.json")?
+            .ok_or_else(|| anyhow::anyhow!("missing DFly2.1 config in {}", dir.display()))?;
+        let text = String::from_utf8(bytes).context("decoding DFly2.1 config.json as UTF-8")?;
         Self::from_hf_config_str(&text)
     }
 
@@ -335,10 +335,14 @@ impl Dfly2Spec {
         })
     }
 
-    /// Returns `true` if `dir/config.json` describes a `DFly2` / `DFly2.1` drafter checkpoint.
+    /// Returns `true` if `dir/config.json` (local or remote `http://...`) describes a `DFly2` /
+    /// `DFly2.1` drafter checkpoint.
     #[must_use]
     pub fn is_dfly2_dir(dir: &Path) -> bool {
-        let Ok(text) = fs::read_to_string(dir.join("config.json")) else {
+        let Ok(Some(bytes)) = crate::http_client::read_file_or_http(dir, "config.json") else {
+            return false;
+        };
+        let Ok(text) = String::from_utf8(bytes) else {
             return false;
         };
         let Ok(root) = serde_json::from_str::<Value>(&text) else {

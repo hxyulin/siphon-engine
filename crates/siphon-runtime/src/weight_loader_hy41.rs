@@ -48,7 +48,7 @@ pub(crate) fn load_int4_g128_linear<A: DeviceAllocator>(
     );
     let scale_bytes = read_tensor_as_bf16_bytes(index, &scale_name, &[out_dim, k_groups], 0.0)?;
     Ok(LinearWeight::Int4G128 {
-        w_packed: alloc.upload_bytes(index.bytes(p_entry))?,
+        w_packed: alloc.upload_bytes(&index.bytes(p_entry))?,
         scales: alloc.upload_bytes(&scale_bytes)?,
         out_dim,
         in_dim,
@@ -87,7 +87,7 @@ pub(crate) fn load_fp8_b128_linear<A: DeviceAllocator>(
         .with_context(|| format!("missing FP8-B128 scale for `{base}`"))?;
     let s_bytes = read_tensor_as_f32_bytes(index, &s_name, &[&[n_blk, k_blk]], |v| v)?;
     Ok(LinearWeight::Fp8B128 {
-        q: alloc.upload_bytes(index.bytes(w_entry))?,
+        q: alloc.upload_bytes(&index.bytes(w_entry))?,
         s: alloc.upload_bytes(&s_bytes)?,
         out_dim,
         in_dim,
@@ -658,13 +658,13 @@ pub(crate) fn load_stacked_3d_experts<A: DeviceAllocator>(
                 "3D INT4-G128 `{p_name}` dtype {:?} must be U32 or I32",
                 p_entry.dtype
             );
-            if offload_to_host {
-                let w_packed = index.checkpoint().mmap_slice(p_entry);
+            if offload_to_host && let Some(ckpt) = index.local_checkpoint() {
+                let w_packed = ckpt.mmap_slice(p_entry);
                 let scales = if let Some(s_entry) = index.get(&s_name)
                     && s_entry.dtype == Dtype::BF16
                     && s_entry.shape == [num_experts, out_dim, k_groups]
                 {
-                    HostSlabBytes::Mmap(index.checkpoint().mmap_slice(s_entry))
+                    HostSlabBytes::Mmap(ckpt.mmap_slice(s_entry))
                 } else {
                     HostSlabBytes::Owned(read_tensor_as_bf16_bytes(
                         index,
@@ -684,7 +684,7 @@ pub(crate) fn load_stacked_3d_experts<A: DeviceAllocator>(
             let s_bytes =
                 read_tensor_as_bf16_bytes(index, &s_name, &[num_experts, out_dim, k_groups], 0.0)?;
             return Ok(StackedExpertWeights::Int4G128 {
-                w_packed: alloc.upload_bytes(index.bytes(p_entry))?,
+                w_packed: alloc.upload_bytes(&index.bytes(p_entry))?,
                 scales: alloc.upload_bytes(&s_bytes)?,
                 num_experts,
                 out_dim,

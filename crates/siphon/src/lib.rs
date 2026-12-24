@@ -27,6 +27,7 @@ pub mod arch_spec;
 mod checkpoint;
 mod config;
 mod format;
+pub mod http_client;
 pub mod hy41;
 pub mod memory;
 pub mod mistral5;

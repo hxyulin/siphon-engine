@@ -18,6 +18,15 @@ struct SiphonResidencyState {
     bool enabled = false;
     bool dirty = false;
     id res_set = nil;  // id<MTLResidencySet> on macOS 15+
+
+    ~SiphonResidencyState() {
+        if (enabled && res_set) {
+            if (@available(macOS 15.0, *)) {
+                id<MTLResidencySet> rs = res_set;
+                [rs endResidency];
+            }
+        }
+    }
 };
 
 struct SiphonMetalDevice {
@@ -134,6 +143,26 @@ SiphonMetalDevice* siphon_metal_device_create(char* err_buf, size_t err_cap) {
         handle->queue = queue;
         handle->residency = std::make_shared<SiphonResidencyState>();
 
+        // Always create a persistent MTLResidencySet on macOS 15+ and attach it to the MTL3
+        // command queue so multi-GB model weights stay permanently GPU-resident instead of
+        // re-wiring page tables (~16 ms per 2 GiB buffer) on every command buffer commit!
+        id res_set_common = nil;
+        if (@available(macOS 15.0, *)) {
+            NSError* rerr = nil;
+            MTLResidencySetDescriptor* rsd = [[MTLResidencySetDescriptor alloc] init];
+            rsd.initialCapacity = 4096;
+            id<MTLResidencySet> rs = [dev newResidencySetWithDescriptor:rsd error:&rerr];
+            if (rs) {
+                [rs commit];
+                [rs requestResidency];
+                [queue addResidencySet:rs];
+                handle->residency->enabled = true;
+                handle->residency->dirty = false;
+                handle->residency->res_set = rs;
+                res_set_common = rs;
+            }
+        }
+
         // Enable native Metal 4 command encoding (MTL4CommandQueue + MTL4ComputeCommandEncoder +
         // MTL4ArgumentTable + MTLResidencySet) on macOS 26+ unless `SIPHON_METAL4=0` or `SIPHON_METAL3=1`.
         const char* env_m4 = std::getenv("SIPHON_METAL4");
@@ -141,7 +170,7 @@ SiphonMetalDevice* siphon_metal_device_create(char* err_buf, size_t err_cap) {
         const bool allow_m4 =
             (env_m4 == nullptr || std::strcmp(env_m4, "0") != 0) &&
             (env_m3 == nullptr || std::strcmp(env_m3, "1") != 0);
-        if (allow_m4) {
+        if (allow_m4 && res_set_common) {
             if (@available(macOS 26.0, *)) {
                 NSError* err4 = nil;
                 id<MTL4CommandQueue> q4 = [dev newMTL4CommandQueue];
@@ -150,15 +179,14 @@ SiphonMetalDevice* siphon_metal_device_create(char* err_buf, size_t err_cap) {
                 MTL4ArgumentTableDescriptor* atd = [[MTL4ArgumentTableDescriptor alloc] init];
                 atd.maxBufferBindCount = 31;
                 id<MTL4ArgumentTable> at = [dev newArgumentTableWithDescriptor:atd error:&err4];
-                MTLResidencySetDescriptor* rsd = [[MTLResidencySetDescriptor alloc] init];
-                rsd.initialCapacity = 4096;
-                id<MTLResidencySet> rs = [dev newResidencySetWithDescriptor:rsd error:&err4];
                 id<MTLBuffer> pbuf = [dev newBufferWithLength:kMtl4PushBufBytes
                                                       options:MTLResourceStorageModeShared];
                 id<MTLSharedEvent> sev = [dev newSharedEvent];
-                if (q4 && a4 && c4 && at && rs && pbuf && sev) {
+                if (q4 && a4 && c4 && at && pbuf && sev) {
+                    id<MTLResidencySet> rs = res_set_common;
                     [rs addAllocation:pbuf];
                     [rs commit];
+                    [rs requestResidency];
                     [q4 addResidencySet:rs];
                     handle->mtl4_enabled = true;
                     handle->queue4 = q4;
@@ -167,9 +195,6 @@ SiphonMetalDevice* siphon_metal_device_create(char* err_buf, size_t err_cap) {
                     handle->arg_table = at;
                     handle->push_buf = pbuf;
                     handle->sync_event = sev;
-                    handle->residency->enabled = true;
-                    handle->residency->dirty = false;
-                    handle->residency->res_set = rs;
                 }
             }
         }
@@ -618,6 +643,7 @@ SiphonMetalCmd* siphon_metal_cmd_begin(
             return nullptr;
         }
         auto* handle = new SiphonMetalCmd();
+        handle->dev = const_cast<SiphonMetalDevice*>(dev);
         handle->cmd_buf = cmd_buf;
         handle->encoder = enc;
         handle->is_concurrent = false;
@@ -832,6 +858,7 @@ int32_t siphon_metal_cmd_commit_and_wait_timed(
                     if (dev->residency->dirty) {
                         id<MTLResidencySet> rs = dev->residency->res_set;
                         [rs commit];
+                        [rs requestResidency];
                         dev->residency->dirty = false;
                     }
                 }
@@ -870,6 +897,17 @@ int32_t siphon_metal_cmd_commit_and_wait_timed(
             }
             delete cmd;
             return rc;
+        }
+        if (cmd->dev && cmd->dev->residency && cmd->dev->residency->enabled) {
+            if (@available(macOS 15.0, *)) {
+                std::lock_guard<std::mutex> lk(cmd->dev->residency->mtx);
+                if (cmd->dev->residency->dirty) {
+                    id<MTLResidencySet> rs = cmd->dev->residency->res_set;
+                    [rs commit];
+                    [rs requestResidency];
+                    cmd->dev->residency->dirty = false;
+                }
+            }
         }
         [cmd->encoder endEncoding];
         [cmd->cmd_buf commit];

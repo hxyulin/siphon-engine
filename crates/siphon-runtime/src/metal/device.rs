@@ -862,11 +862,13 @@ impl<'a> MetalShardAllocator<'a> {
     #[must_use]
     pub fn new(dev: &'a MetalDevice, index: &crate::weight_loader::ShardIndex) -> Self {
         let mut shards = Vec::new();
-        for mmap in index.checkpoint().shard_mmaps() {
-            if let Ok(buf) = dev.buffer_from_mmap_nocopy(Arc::clone(mmap)) {
-                let start = mmap.as_ptr() as usize;
-                let end = start.saturating_add(mmap.len());
-                shards.push(MappedMetalShard { start, end, buf });
+        if let Some(ckpt) = index.local_checkpoint() {
+            for mmap in ckpt.shard_mmaps() {
+                if let Ok(buf) = dev.buffer_from_mmap_nocopy(Arc::clone(mmap)) {
+                    let start = mmap.as_ptr() as usize;
+                    let end = start.saturating_add(mmap.len());
+                    shards.push(MappedMetalShard { start, end, buf });
+                }
             }
         }
         Self {

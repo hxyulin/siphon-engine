@@ -874,7 +874,7 @@ fn load_nvfp4_matrix_f32(
             .with_context(|| format!("missing NVFP4 `{stem}.weight_scale_2`"))?,
     );
     ensure!(gs_bytes.len() == 4, "unexpected weight_scale_2 len");
-    let gs2 = f32::from_le_bytes(gs_bytes.try_into().expect("4 bytes"));
+    let gs2 = f32::from_le_bytes(gs_bytes.as_ref().try_into().expect("4 bytes"));
     let mut out = vec![0.0_f32; rows * cols];
     for ((q_row, s_row), dst) in bytes
         .chunks_exact(cols / 2)
@@ -899,7 +899,7 @@ fn load_fp8_matrix_f32(
     {
         let sc_bytes = index.bytes(sc);
         if sc.dtype == Dtype::U8 {
-            return dequant_mxfp8_to_bf16(bytes, sc_bytes, rows, cols)
+            return dequant_mxfp8_to_bf16(bytes, sc_bytes.as_ref(), rows, cols)
                 .into_iter()
                 .map(bf16::to_f32)
                 .collect();
@@ -986,12 +986,12 @@ pub fn load_matrix_f32_from_shard(
             cols,
         )),
         Dtype::U8 => Ok((
-            load_nvfp4_matrix_f32(index, stem, bytes, rows, cols * 2)?,
+            load_nvfp4_matrix_f32(index, stem, bytes.as_ref(), rows, cols * 2)?,
             rows,
             cols * 2,
         )),
         Dtype::F8_E4M3 => Ok((
-            load_fp8_matrix_f32(index, stem, bytes, rows, cols),
+            load_fp8_matrix_f32(index, stem, bytes.as_ref(), rows, cols),
             rows,
             cols,
         )),

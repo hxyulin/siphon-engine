@@ -253,7 +253,8 @@ impl<B: DeviceBuffer> DecoderState<B> {
             )?;
         }
 
-        // 3. Compressed KV down-projection -> `mla_kv_a [n_toks, kv_lora + qk_rope]`.
+        // 3. Compressed KV down-projection -> `mla_kv_a [n_toks, kv_lora + qk_rope]`, plus
+        //    piggybacked indexer projections so all host readbacks share ONE GPU flush!
         let _ = driver.linear(
             BufSlice::full(&self.normed),
             &mla.kv_a_proj_with_mqa,
@@ -263,6 +264,55 @@ impl<B: DeviceBuffer> DecoderState<B> {
             lctx,
         )?;
 
+        let all_slices_fit_topk = indexer.is_some_and(|idx_spec| {
+            kv_slices
+                .as_slice()
+                .iter()
+                .all(|sl| sl.pos0 + rows_per_slice <= idx_spec.topk)
+        });
+        if let Some(idx_spec) = indexer {
+            let idx_w = mla
+                .indexer
+                .as_ref()
+                .context("indexed MLA missing indexer weights")?;
+            let _ = driver.linear(
+                BufSlice::full(&self.normed),
+                &idx_w.wk,
+                BufSlice::full(&self.k_buf),
+                n_toks,
+                false,
+                lctx,
+            )?;
+            launch_rmsnorm(
+                driver,
+                BufSlice::full(&self.k_buf),
+                &idx_w.k_norm_w,
+                &self.v_buf,
+                rms_eps,
+                idx_spec.head_dim,
+                n_toks,
+                0,
+            )?;
+            if !all_slices_fit_topk {
+                let _ = driver.linear(
+                    BufSlice::full(&self.mla_q_resid),
+                    &idx_w.wq_b,
+                    BufSlice::full(&self.dsa_idx_q),
+                    n_toks,
+                    false,
+                    lctx,
+                )?;
+                let _ = driver.linear(
+                    BufSlice::full(&self.normed),
+                    &idx_w.weights_proj,
+                    BufSlice::full(&self.dsa_idx_kw),
+                    n_toks,
+                    false,
+                    lctx,
+                )?;
+            }
+        }
+
         // Normalize `kv_pass` slices and apply interleaved RoPE to `q_rot` & `k_rot`.
         // Also extract `q_nope` per head and absorb via GPU `driver.linear(..., &w_kc_t[h], ...)`.
         let kv_a_bytes = n_toks * latent_dim * 2;
@@ -270,6 +320,19 @@ impl<B: DeviceBuffer> DecoderState<B> {
         driver.copy_dtoh(&self.mla_kv_a, 0, &mut h_kv_a)?;
         let mut h_q = vec![0u8; q_bytes_total];
         driver.copy_dtoh(&self.q_buf, 0, &mut h_q)?;
+        let mut h_tk_bf16 = Vec::new();
+        let mut h_qidx_bf16 = Vec::new();
+        let mut h_w_bf16 = Vec::new();
+        if let Some(idx_spec) = indexer {
+            h_tk_bf16.resize(n_toks * idx_spec.head_dim * 2, 0u8);
+            driver.copy_dtoh(&self.v_buf, 0, &mut h_tk_bf16)?;
+            if !all_slices_fit_topk {
+                h_qidx_bf16.resize(n_toks * idx_spec.n_heads * idx_spec.head_dim * 2, 0u8);
+                driver.copy_dtoh(&self.dsa_idx_q, 0, &mut h_qidx_bf16)?;
+                h_w_bf16.resize(n_toks * idx_spec.n_heads * 2, 0u8);
+                driver.copy_dtoh(&self.dsa_idx_kw, 0, &mut h_w_bf16)?;
+            }
+        }
 
         // Gather `kv_pass` and run RMSNorm `kv_a_norm` directly on host (512 floats = 0.2 µs,
         // avoiding a synchronous GPU HtoD -> RMSNorm -> DtoH round-trip on every layer).
@@ -371,125 +434,8 @@ impl<B: DeviceBuffer> DecoderState<B> {
             }
         }
 
-        // 4. Absorb Q_nope per head via async batched GPU `driver.linear(..., &w_kc_t[h], ...)`
-        // and pack `q_absorbed [n_toks, n_q, kv_lora + qk_rope]` with zero per-head CPU syncs!
-        let caps = driver.caps();
-        let align_ok_kc = caps.is_storage_offset_aligned(n_toks * qk_nope_head_dim * 2)
-            && caps.is_storage_offset_aligned(latent_dim * 2)
-            && caps.is_storage_offset_aligned(n_toks * kv_lora_rank * 2);
-        let mut h_q_abs = vec![0u8; n_toks * n_q * latent_dim * 2];
-        if align_ok_kc && n_toks == 1 {
-            // Fast single-token decode path: upload all `n_q` `q_nope` rows once, pre-populate
-            // `q_rot` inside `mla_q_abs`, and fire all `n_q` `w_kc_t[h]` async straight into
-            // `mla_q_abs` with ZERO `copy_dtoh`!
-            let mut h_qn_all = vec![0u8; n_q * qk_nope_head_dim * 2];
-            for h in 0..n_q {
-                let src_n = h * qk_dim * 2;
-                let dst_n = h * qk_nope_head_dim * 2;
-                h_qn_all[dst_n..dst_n + qk_nope_head_dim * 2]
-                    .copy_from_slice(&h_q[src_n..src_n + qk_nope_head_dim * 2]);
-                let src_r = (h * qk_dim + qk_nope_head_dim) * 2;
-                let dst_r = (h * latent_dim + kv_lora_rank) * 2;
-                h_q_abs[dst_r..dst_r + qk_rope_head_dim * 2]
-                    .copy_from_slice(&h_q[src_r..src_r + qk_rope_head_dim * 2]);
-            }
-            driver.copy_htod(&h_qn_all, &mut self.mla_head_in, 0)?;
-            driver.copy_htod(&h_q_abs, &mut self.mla_q_abs, 0)?;
-            let GenericMixerWeights::Mla(ref mla) = self.layers[local_l].mixer else {
-                unreachable!();
-            };
-            for (h, w_kc) in mla.w_kc_t.iter().enumerate().take(n_q) {
-                let _ = driver.linear(
-                    BufSlice::range(
-                        &self.mla_head_in,
-                        h * qk_nope_head_dim * 2,
-                        qk_nope_head_dim * 2,
-                    ),
-                    w_kc,
-                    BufSlice::range(&self.mla_q_abs, h * latent_dim * 2, kv_lora_rank * 2),
-                    1,
-                    false,
-                    lctx,
-                )?;
-            }
-        } else if align_ok_kc {
-            // Async batched prefill/verify path: 1 HtoD, `n_q` async GPU GEMMs, 1 DtoH!
-            let head_in_b = n_toks * qk_nope_head_dim * 2;
-            let head_out_b = n_toks * kv_lora_rank * 2;
-            let mut h_qn_all = vec![0u8; n_q * head_in_b];
-            for h in 0..n_q {
-                for t in 0..n_toks {
-                    let src = ((t * n_q + h) * qk_dim) * 2;
-                    let dst = (h * n_toks + t) * qk_nope_head_dim * 2;
-                    h_qn_all[dst..dst + qk_nope_head_dim * 2]
-                        .copy_from_slice(&h_q[src..src + qk_nope_head_dim * 2]);
-                }
-            }
-            driver.copy_htod(&h_qn_all, &mut self.mla_head_in, 0)?;
-            let GenericMixerWeights::Mla(ref mla) = self.layers[local_l].mixer else {
-                unreachable!();
-            };
-            for (h, w_kc) in mla.w_kc_t.iter().enumerate().take(n_q) {
-                let _ = driver.linear(
-                    BufSlice::range(&self.mla_head_in, h * head_in_b, head_in_b),
-                    w_kc,
-                    BufSlice::range(&self.mla_head_out, h * head_out_b, head_out_b),
-                    n_toks,
-                    false,
-                    lctx,
-                )?;
-            }
-            let mut h_qa_all = vec![0u8; n_q * head_out_b];
-            driver.copy_dtoh(&self.mla_head_out, 0, &mut h_qa_all)?;
-            for h in 0..n_q {
-                for t in 0..n_toks {
-                    let dst = ((t * n_q + h) * latent_dim) * 2;
-                    let src_a = (h * n_toks + t) * kv_lora_rank * 2;
-                    let src_r = ((t * n_q + h) * qk_dim + qk_nope_head_dim) * 2;
-                    h_q_abs[dst..dst + kv_lora_rank * 2]
-                        .copy_from_slice(&h_qa_all[src_a..src_a + kv_lora_rank * 2]);
-                    h_q_abs[dst + kv_lora_rank * 2..dst + latent_dim * 2]
-                        .copy_from_slice(&h_q[src_r..src_r + qk_rope_head_dim * 2]);
-                }
-            }
-            driver.copy_htod(&h_q_abs, &mut self.mla_q_abs, 0)?;
-        } else {
-            let mut h_qn_head = vec![0u8; n_toks * qk_nope_head_dim * 2];
-            let mut h_qa_head = vec![0u8; n_toks * kv_lora_rank * 2];
-            for h in 0..n_q {
-                for t in 0..n_toks {
-                    let src = ((t * n_q + h) * qk_dim) * 2;
-                    let dst = t * qk_nope_head_dim * 2;
-                    h_qn_head[dst..dst + qk_nope_head_dim * 2]
-                        .copy_from_slice(&h_q[src..src + qk_nope_head_dim * 2]);
-                }
-                driver.copy_htod(&h_qn_head, &mut self.k_buf, 0)?;
-                let GenericMixerWeights::Mla(ref mla) = self.layers[local_l].mixer else {
-                    unreachable!();
-                };
-                let _ = driver.linear(
-                    BufSlice::full(&self.k_buf),
-                    &mla.w_kc_t[h],
-                    BufSlice::full(&self.v_buf),
-                    n_toks,
-                    false,
-                    lctx,
-                )?;
-                driver.copy_dtoh(&self.v_buf, 0, &mut h_qa_head)?;
-                for t in 0..n_toks {
-                    let dst = ((t * n_q + h) * latent_dim) * 2;
-                    let src_a = t * kv_lora_rank * 2;
-                    let src_r = ((t * n_q + h) * qk_dim + qk_nope_head_dim) * 2;
-                    h_q_abs[dst..dst + kv_lora_rank * 2]
-                        .copy_from_slice(&h_qa_head[src_a..src_a + kv_lora_rank * 2]);
-                    h_q_abs[dst + kv_lora_rank * 2..dst + latent_dim * 2]
-                        .copy_from_slice(&h_q[src_r..src_r + qk_rope_head_dim * 2]);
-                }
-            }
-            driver.copy_htod(&h_q_abs, &mut self.mla_q_abs, 0)?;
-        }
-
-        // 5. Optional 4× compressed gated indexer (GPU key pooling + GPU group scoring!).
+        // 4. Optional 4× compressed gated indexer (GPU key pooling + GPU group scoring) BEFORE
+        //    `w_kc_t` so `dsa_topk` uploads before the async `w_kc_t -> attn -> w_vc -> o_proj` wave!
         let mut per_slice_topk: Vec<(usize, Vec<i32>)> =
             Vec::with_capacity(kv_slices.as_slice().len());
         if let Some(idx_spec) = indexer {
@@ -498,73 +444,6 @@ impl<B: DeviceBuffer> DecoderState<B> {
             let kpool = idx_spec.kpool;
             let topk = idx_spec.topk;
             let nope_idx = id.saturating_sub(qk_rope_head_dim);
-
-            // Exact shortcut: when `kv_len <= topk` for all slices, every causal token `0..=pos`
-            // is unconditionally selected (so we still populate `idx_tok_k`/`idx_grp_k` for future
-            // long-context steps, while skipping `wq_b`, `weights_proj`, and group scoring!).
-            let all_slices_fit_topk = kv_slices
-                .as_slice()
-                .iter()
-                .all(|sl| sl.pos0 + rows_per_slice <= topk);
-
-            // Project token keys + RMSNorm (always needed to populate `idx_tok_k` / `idx_grp_k`),
-            // plus indexer queries & head weights only when `kv_len > topk`.
-            {
-                let GenericMixerWeights::Mla(ref mla) = self.layers[local_l].mixer else {
-                    unreachable!();
-                };
-                let idx_w = mla
-                    .indexer
-                    .as_ref()
-                    .context("indexed MLA missing indexer weights")?;
-                let _ = driver.linear(
-                    BufSlice::full(&self.normed),
-                    &idx_w.wk,
-                    BufSlice::full(&self.k_buf),
-                    n_toks,
-                    false,
-                    lctx,
-                )?;
-                launch_rmsnorm(
-                    driver,
-                    BufSlice::full(&self.k_buf),
-                    &idx_w.k_norm_w,
-                    &self.v_buf,
-                    rms_eps,
-                    id,
-                    n_toks,
-                    0,
-                )?;
-                if !all_slices_fit_topk {
-                    let _ = driver.linear(
-                        BufSlice::full(&self.mla_q_resid),
-                        &idx_w.wq_b,
-                        BufSlice::full(&self.dsa_idx_q),
-                        n_toks,
-                        false,
-                        lctx,
-                    )?;
-                    let _ = driver.linear(
-                        BufSlice::full(&self.normed),
-                        &idx_w.weights_proj,
-                        BufSlice::full(&self.dsa_idx_kw),
-                        n_toks,
-                        false,
-                        lctx,
-                    )?;
-                }
-            }
-
-            let mut h_tk_bf16 = vec![0u8; n_toks * id * 2];
-            driver.copy_dtoh(&self.v_buf, 0, &mut h_tk_bf16)?;
-            let mut h_qidx_bf16 = Vec::new();
-            let mut h_w_bf16 = Vec::new();
-            if !all_slices_fit_topk {
-                h_qidx_bf16.resize(n_toks * ih * id * 2, 0u8);
-                driver.copy_dtoh(&self.dsa_idx_q, 0, &mut h_qidx_bf16)?;
-                h_w_bf16.resize(n_toks * ih * 2, 0u8);
-                driver.copy_dtoh(&self.dsa_idx_kw, 0, &mut h_w_bf16)?;
-            }
 
             for &KvSlotSlice {
                 slot,
@@ -873,6 +752,140 @@ impl<B: DeviceBuffer> DecoderState<B> {
             }
         }
 
+        // Pre-upload single-slice `dsa_topk` BEFORE launching `w_kc_t` so the entire
+        // `w_kc_t -> MlaSparseKvShareAttnSinkBf16 -> w_vc -> o_proj -> MoE` wave executes
+        // without a single intermediate CPU-GPU flush!
+        let mut preuploaded_single_idx = false;
+        if kv_slices.as_slice().len() == 1 {
+            let idx_bytes: Vec<u8> = per_slice_topk[0]
+                .1
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect();
+            if idx_bytes.len() <= self.dsa_topk.byte_len() {
+                driver.copy_htod(&idx_bytes, &mut self.dsa_topk, 0)?;
+                preuploaded_single_idx = true;
+            }
+        }
+
+        // 5. Absorb Q_nope per head via async batched GPU `driver.linear(..., &w_kc_t[h], ...)`
+        // and pack `q_absorbed [n_toks, n_q, kv_lora + qk_rope]` with zero per-head CPU syncs!
+        let caps = driver.caps();
+        let align_ok_kc = caps.is_storage_offset_aligned(n_toks * qk_nope_head_dim * 2)
+            && caps.is_storage_offset_aligned(latent_dim * 2)
+            && caps.is_storage_offset_aligned(n_toks * kv_lora_rank * 2);
+        let mut h_q_abs = vec![0u8; n_toks * n_q * latent_dim * 2];
+        if align_ok_kc && n_toks == 1 {
+            // Fast single-token decode path: upload all `n_q` `q_nope` rows once, pre-populate
+            // `q_rot` inside `mla_q_abs`, and fire all `n_q` `w_kc_t[h]` async straight into
+            // `mla_q_abs` with ZERO `copy_dtoh`!
+            let mut h_qn_all = vec![0u8; n_q * qk_nope_head_dim * 2];
+            for h in 0..n_q {
+                let src_n = h * qk_dim * 2;
+                let dst_n = h * qk_nope_head_dim * 2;
+                h_qn_all[dst_n..dst_n + qk_nope_head_dim * 2]
+                    .copy_from_slice(&h_q[src_n..src_n + qk_nope_head_dim * 2]);
+                let src_r = (h * qk_dim + qk_nope_head_dim) * 2;
+                let dst_r = (h * latent_dim + kv_lora_rank) * 2;
+                h_q_abs[dst_r..dst_r + qk_rope_head_dim * 2]
+                    .copy_from_slice(&h_q[src_r..src_r + qk_rope_head_dim * 2]);
+            }
+            driver.copy_htod(&h_qn_all, &mut self.mla_head_in, 0)?;
+            driver.copy_htod(&h_q_abs, &mut self.mla_q_abs, 0)?;
+            let GenericMixerWeights::Mla(ref mla) = self.layers[local_l].mixer else {
+                unreachable!();
+            };
+            for (h, w_kc) in mla.w_kc_t.iter().enumerate().take(n_q) {
+                let _ = driver.linear(
+                    BufSlice::range(
+                        &self.mla_head_in,
+                        h * qk_nope_head_dim * 2,
+                        qk_nope_head_dim * 2,
+                    ),
+                    w_kc,
+                    BufSlice::range(&self.mla_q_abs, h * latent_dim * 2, kv_lora_rank * 2),
+                    1,
+                    false,
+                    lctx,
+                )?;
+            }
+        } else if align_ok_kc {
+            // Async batched prefill/verify path: 1 HtoD, `n_q` async GPU GEMMs, 1 DtoH!
+            let head_in_b = n_toks * qk_nope_head_dim * 2;
+            let head_out_b = n_toks * kv_lora_rank * 2;
+            let mut h_qn_all = vec![0u8; n_q * head_in_b];
+            for h in 0..n_q {
+                for t in 0..n_toks {
+                    let src = ((t * n_q + h) * qk_dim) * 2;
+                    let dst = (h * n_toks + t) * qk_nope_head_dim * 2;
+                    h_qn_all[dst..dst + qk_nope_head_dim * 2]
+                        .copy_from_slice(&h_q[src..src + qk_nope_head_dim * 2]);
+                }
+            }
+            driver.copy_htod(&h_qn_all, &mut self.mla_head_in, 0)?;
+            let GenericMixerWeights::Mla(ref mla) = self.layers[local_l].mixer else {
+                unreachable!();
+            };
+            for (h, w_kc) in mla.w_kc_t.iter().enumerate().take(n_q) {
+                let _ = driver.linear(
+                    BufSlice::range(&self.mla_head_in, h * head_in_b, head_in_b),
+                    w_kc,
+                    BufSlice::range(&self.mla_head_out, h * head_out_b, head_out_b),
+                    n_toks,
+                    false,
+                    lctx,
+                )?;
+            }
+            let mut h_qa_all = vec![0u8; n_q * head_out_b];
+            driver.copy_dtoh(&self.mla_head_out, 0, &mut h_qa_all)?;
+            for h in 0..n_q {
+                for t in 0..n_toks {
+                    let dst = ((t * n_q + h) * latent_dim) * 2;
+                    let src_a = (h * n_toks + t) * kv_lora_rank * 2;
+                    let src_r = ((t * n_q + h) * qk_dim + qk_nope_head_dim) * 2;
+                    h_q_abs[dst..dst + kv_lora_rank * 2]
+                        .copy_from_slice(&h_qa_all[src_a..src_a + kv_lora_rank * 2]);
+                    h_q_abs[dst + kv_lora_rank * 2..dst + latent_dim * 2]
+                        .copy_from_slice(&h_q[src_r..src_r + qk_rope_head_dim * 2]);
+                }
+            }
+            driver.copy_htod(&h_q_abs, &mut self.mla_q_abs, 0)?;
+        } else {
+            let mut h_qn_head = vec![0u8; n_toks * qk_nope_head_dim * 2];
+            let mut h_qa_head = vec![0u8; n_toks * kv_lora_rank * 2];
+            for h in 0..n_q {
+                for t in 0..n_toks {
+                    let src = ((t * n_q + h) * qk_dim) * 2;
+                    let dst = t * qk_nope_head_dim * 2;
+                    h_qn_head[dst..dst + qk_nope_head_dim * 2]
+                        .copy_from_slice(&h_q[src..src + qk_nope_head_dim * 2]);
+                }
+                driver.copy_htod(&h_qn_head, &mut self.k_buf, 0)?;
+                let GenericMixerWeights::Mla(ref mla) = self.layers[local_l].mixer else {
+                    unreachable!();
+                };
+                let _ = driver.linear(
+                    BufSlice::full(&self.k_buf),
+                    &mla.w_kc_t[h],
+                    BufSlice::full(&self.v_buf),
+                    n_toks,
+                    false,
+                    lctx,
+                )?;
+                driver.copy_dtoh(&self.v_buf, 0, &mut h_qa_head)?;
+                for t in 0..n_toks {
+                    let dst = ((t * n_q + h) * latent_dim) * 2;
+                    let src_a = t * kv_lora_rank * 2;
+                    let src_r = ((t * n_q + h) * qk_dim + qk_nope_head_dim) * 2;
+                    h_q_abs[dst..dst + kv_lora_rank * 2]
+                        .copy_from_slice(&h_qa_head[src_a..src_a + kv_lora_rank * 2]);
+                    h_q_abs[dst + kv_lora_rank * 2..dst + latent_dim * 2]
+                        .copy_from_slice(&h_q[src_r..src_r + qk_rope_head_dim * 2]);
+                }
+            }
+            driver.copy_htod(&h_q_abs, &mut self.mla_q_abs, 0)?;
+        }
+
         // 6. Run GPU `laminar_mla_sparse_kv_share_attn_sink_bf16` per active slot slice,
         //    reusing pre-allocated `self.dsa_topk` and `self.mla_head_out` (zero per-layer cuMemAlloc!).
         let softmax_scale = 1.0 / (qk_dim as f32).sqrt();
@@ -896,12 +909,16 @@ impl<B: DeviceBuffer> DecoderState<B> {
         {
             let (topk_w, ref indices) = per_slice_topk[sl_i];
             let kv_len = pos0 + rows_per_slice;
-            let idx_bytes: Vec<u8> = indices.iter().flat_map(|v| v.to_le_bytes()).collect();
-            let d_idx_owned = if idx_bytes.len() <= self.dsa_topk.byte_len() {
-                driver.copy_htod(&idx_bytes, &mut self.dsa_topk, 0)?;
+            let d_idx_owned = if preuploaded_single_idx && sl_i == 0 {
                 None
             } else {
-                Some(driver.upload_bytes(&idx_bytes)?)
+                let idx_bytes: Vec<u8> = indices.iter().flat_map(|v| v.to_le_bytes()).collect();
+                if idx_bytes.len() <= self.dsa_topk.byte_len() {
+                    driver.copy_htod(&idx_bytes, &mut self.dsa_topk, 0)?;
+                    None
+                } else {
+                    Some(driver.upload_bytes(&idx_bytes)?)
+                }
             };
             let out_bytes = rows_per_slice * n_q * kv_lora_rank * 2;
             let d_out_owned = if out_bytes <= self.mla_head_out.byte_len() {
@@ -1190,6 +1207,16 @@ impl<B: DeviceBuffer> DecoderState<B> {
         }
 
         // 2. Grouped sigmoid+bias top-K selection (exact `topk(2)` group sum).
+        //    Running this 512-expert top-K on CPU (~5 µs) is ~60× faster than the single-thread
+        //    GPU `laminar_moe_router_group_topk` kernel (~320 µs) and keeps exact tie-breaking
+        //    identical across CUDA, Metal, and CPU.
+        let is_host_offloaded = matches!(
+            (&mw.expert_up_slab, &mw.expert_down_slab),
+            (
+                StackedExpertWeights::Int4G128HostOffloaded { .. },
+                StackedExpertWeights::Int4G128HostOffloaded { .. },
+            )
+        );
         let (n_group, topk_group) = match router {
             RouterKind::SigmoidBias {
                 n_group,
@@ -1227,13 +1254,7 @@ impl<B: DeviceBuffer> DecoderState<B> {
             .hy41_expert_cache
             .as_ref()
             .is_some_and(Int4G128ExpertSlruCache::is_hybrid_cpu)
-            && matches!(
-                (&mw.expert_up_slab, &mw.expert_down_slab),
-                (
-                    StackedExpertWeights::Int4G128HostOffloaded { .. },
-                    StackedExpertWeights::Int4G128HostOffloaded { .. },
-                )
-            );
+            && is_host_offloaded;
         if !hybrid_offload {
             driver.copy_htod(&id_b, &mut self.moe_topk_ids, 0)?;
             driver.copy_htod(&wt_b, &mut self.moe_topk_weights, 0)?;
@@ -1259,13 +1280,6 @@ impl<B: DeviceBuffer> DecoderState<B> {
 
         // 4. Routed 3D stacked INT4-G128 experts via canonical GPU kernels (either full VRAM slab
         //    or hybrid GPU SLRU + concurrent 16-core AVX-512 CPU cold-miss engine)!
-        let is_host_offloaded = matches!(
-            (&mw.expert_up_slab, &mw.expert_down_slab),
-            (
-                StackedExpertWeights::Int4G128HostOffloaded { .. },
-                StackedExpertWeights::Int4G128HostOffloaded { .. },
-            )
-        );
         let mut shared_launched = false;
         if is_host_offloaded {
             let mut cache = self

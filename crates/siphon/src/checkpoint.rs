@@ -73,10 +73,40 @@ pub struct TensorEntry {
 }
 
 impl TensorEntry {
+    /// Constructs a [`TensorEntry`] for a remote HTTP-streamed safetensors shard.
+    #[must_use]
+    pub const fn new_remote(
+        dtype: Dtype,
+        shape: Vec<usize>,
+        file: usize,
+        bytes: Range<usize>,
+    ) -> Self {
+        Self {
+            dtype,
+            shape,
+            file,
+            bytes,
+        }
+    }
+
     /// Stored size in bytes.
     #[must_use]
     pub fn byte_len(&self) -> usize {
         self.bytes.len()
+    }
+
+    /// Owning shard index within the checkpoint.
+    #[inline]
+    #[must_use]
+    pub const fn file_index(&self) -> usize {
+        self.file
+    }
+
+    /// Absolute byte range within the owning shard file.
+    #[inline]
+    #[must_use]
+    pub fn byte_range(&self) -> Range<usize> {
+        self.bytes.clone()
     }
 }
 
