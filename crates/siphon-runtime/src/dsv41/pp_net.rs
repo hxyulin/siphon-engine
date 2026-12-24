@@ -999,9 +999,13 @@ impl Dsv41Stage0Server {
     pub fn serve_forever(&mut self, listener: &TcpListener) -> Result<()> {
         for incoming in listener.incoming() {
             let stream = incoming.context("accepting DeepSeek-V4.1 coordinator TCP connection")?;
-            let shutdown = self.serve_stream(stream)?;
-            if shutdown {
-                break;
+            match self.serve_stream(stream) {
+                Ok(true) => break,
+                Ok(false) | Err(_) => {
+                    // Clean up any speculative prefetch left in flight by a disconnected
+                    // coordinator before accepting the next session.
+                    let _ = self.discard_pending_prefetch(true);
+                }
             }
         }
         Ok(())

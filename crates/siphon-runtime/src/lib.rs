@@ -11,6 +11,7 @@
 //!   system Metal framework.
 
 pub mod absvq;
+pub mod control_plane_invariants;
 pub mod decoder_engine;
 pub mod dflash2_generic;
 pub mod dosa_indexer;

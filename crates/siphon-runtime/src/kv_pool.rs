@@ -411,6 +411,7 @@ impl SlotKvState {
     /// Clears live token tracking and host-RAM snapshots for this slot.
     pub fn invalidate(&mut self) {
         self.pos = 0;
+        self.prompt_len = 0;
         self.live_tokens.clear();
         self.swa_snaps.clear();
     }

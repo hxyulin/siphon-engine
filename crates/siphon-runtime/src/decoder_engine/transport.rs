@@ -10,7 +10,7 @@
 //!   lossless [`ActivationWireFormat::Bf16`] and 2x-compressed [`ActivationWireFormat::Fp8E4m3`].
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io::{ErrorKind, Read as _, Write as _},
     net::{TcpListener, TcpStream, ToSocketAddrs},
     sync::mpsc::{self, SyncSender},
@@ -538,6 +538,7 @@ pub(crate) struct StageWorkerState<B: DecoderBackend> {
     pub(crate) backend: B,
     pub(crate) handshake: StageHandshake,
     pub(crate) snapshots: HashMap<(usize, u64), SwaPrefixSnapshot>,
+    pub(crate) touched_slots: HashSet<usize>,
     pub(crate) hidden_scratch: Vec<u8>,
 }
 
@@ -548,7 +549,27 @@ impl<B: DecoderBackend> StageWorkerState<B> {
             backend,
             handshake,
             snapshots: HashMap::new(),
+            touched_slots: HashSet::new(),
             hidden_scratch: Vec::new(),
+        }
+    }
+
+    pub(crate) fn record_touched_slots(&mut self, kv_mode: &OwnedKvAddressing) {
+        match kv_mode {
+            OwnedKvAddressing::SingleSlot { slot, .. } => {
+                self.touched_slots.insert(*slot);
+            }
+            OwnedKvAddressing::BatchedSlots { slots, .. } => {
+                self.touched_slots.extend(slots.iter().copied());
+            }
+        }
+    }
+
+    pub(crate) fn reset_all_sessions(&mut self) {
+        let slots: Vec<usize> = self.touched_slots.drain().collect();
+        self.snapshots.clear();
+        for slot in slots {
+            self.backend.on_slot_reset(slot);
         }
     }
 
@@ -568,6 +589,7 @@ impl<B: DecoderBackend> StageWorkerState<B> {
     ) -> Result<StageForwardOutput> {
         let h = self.handshake.hidden;
         let bf16_bytes = n_toks * h * 2;
+        self.record_touched_slots(kv_mode);
         let borrowed_kv = kv_mode.as_borrowed();
 
         match input {
@@ -672,6 +694,7 @@ impl<B: DecoderBackend> StageWorkerState<B> {
     ) -> Result<()> {
         let h = self.handshake.hidden;
         let bf16_bytes = n_toks * h * 2;
+        self.record_touched_slots(kv_mode);
         let borrowed_kv = kv_mode.as_borrowed();
         match format {
             ActivationWireFormat::Bf16 => self.backend.forward_hidden_chunk(
@@ -706,6 +729,7 @@ impl<B: DecoderBackend> StageWorkerState<B> {
 
     pub(crate) fn handle_reset_slot(&mut self, slot: usize) {
         self.snapshots.retain(|&(s, _), _| s != slot);
+        self.touched_slots.remove(&slot);
         self.backend.on_slot_reset(slot);
     }
 
@@ -1238,11 +1262,14 @@ pub fn serve_tcp_stage_worker_forever<B: DecoderBackend>(
         let (stream, _peer) = listener
             .accept()
             .context("accepting TCP stage coordinator")?;
-        let requested_shutdown = serve_tcp_session(stream, &mut state)?;
-        if requested_shutdown {
-            return Ok(());
+        match serve_tcp_session(stream, &mut state) {
+            Ok(true) => return Ok(()),
+            Ok(false) | Err(_) => {
+                // Clean up all per-session snapshots and slot state on disconnect or mid-flight
+                // transport error so a reconnecting coordinator never inherits stale state.
+                state.reset_all_sessions();
+            }
         }
-        state.snapshots.clear();
     }
 }
 
@@ -1386,6 +1413,17 @@ pub(crate) fn read_frame_or_eof(stream: &mut TcpStream) -> Result<Option<(Opcode
             }
             Ok(n) => got += n,
             Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e)
+                if got == 0
+                    && matches!(
+                        e.kind(),
+                        ErrorKind::UnexpectedEof
+                            | ErrorKind::ConnectionReset
+                            | ErrorKind::BrokenPipe
+                    ) =>
+            {
+                return Ok(None);
+            }
             Err(e) => return Err(e).context("reading pipeline TCP frame header"),
         }
     }

@@ -476,13 +476,16 @@ impl MetalLayerExpertSlruCache {
             })()
         };
         let mut st = self.state.lock().unwrap();
-        st.tracker.set_slot_loading(slot, false);
         match res {
             Ok(nb) => {
+                st.tracker.set_slot_loading(slot, false);
                 st.slot_io_err[slot] = None;
                 self.bytes_read.fetch_add(nb as u64, Ordering::Relaxed);
             }
             Err(err) => {
+                // Roll back the failed slot reservation so neither demand retries nor failed
+                // prefetches can treat an uninitialized/corrupted slot as a valid cache hit.
+                st.tracker.rollback_loading_slot(slot, eid);
                 st.slot_io_err[slot] = Some(format!(
                     "Metal Expert SLRU I/O error (layer {}, expert {expert_id}, slot {slot}): {err:#}",
                     self.layer_id

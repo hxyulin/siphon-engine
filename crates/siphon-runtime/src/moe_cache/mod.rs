@@ -292,7 +292,7 @@ pub struct ExpertSlruTracker {
     expert_to_slot: Vec<i32>,
     slot_to_expert: Vec<u32>,
     last_used: Vec<u64>,
-    pinned_tick: Vec<u64>,
+    pinned_tick: Vec<Option<u64>>,
     tick: u64,
     miss_hits: Vec<u16>,
     /// Aged access frequency per expert (`>> 1` every 512 ticks) for TinyLFU victim protection.
@@ -312,7 +312,7 @@ impl ExpertSlruTracker {
             expert_to_slot: vec![ABSENT_SLOT; num_experts],
             slot_to_expert: vec![EMPTY_EXPERT; cap_slots],
             last_used: vec![0; cap_slots],
-            pinned_tick: vec![0; cap_slots],
+            pinned_tick: vec![None; cap_slots],
             tick: 0,
             miss_hits: vec![0; num_experts],
             freq: vec![0; num_experts],
@@ -444,6 +444,36 @@ impl ExpertSlruTracker {
         }
     }
 
+    /// Returns whether `slot` is pinned at or after `at_tick`.
+    #[inline]
+    #[must_use]
+    pub fn is_slot_pinned(&self, slot: usize, at_tick: u64) -> bool {
+        self.pinned_tick
+            .get(slot)
+            .copied()
+            .flatten()
+            .is_some_and(|pt| pt >= at_tick)
+    }
+
+    /// Returns the number of slots currently pinned at or after `at_tick`.
+    #[inline]
+    #[must_use]
+    pub fn pinned_slot_count(&self, at_tick: u64) -> usize {
+        self.pinned_tick
+            .iter()
+            .filter(|pt| pt.is_some_and(|t| t >= at_tick))
+            .count()
+    }
+
+    /// Updates recency (`last_used[slot] = tick`) and clears consecutive miss hits without
+    /// consuming the `slot_prefetched_unused` attribution flag (used when an async DMA hit is
+    /// still in flight).
+    #[inline]
+    pub fn touch_recency(&mut self, slot: usize, expert_id: usize) {
+        self.last_used[slot] = self.tick;
+        self.miss_hits[expert_id] = 0;
+    }
+
     /// Records a cache hit on `(slot, expert_id)`.
     ///
     /// - When `admit` is `true`, updates `last_used[slot] = tick`, clears `miss_hits[expert_id]`,
@@ -467,7 +497,7 @@ impl ExpertSlruTracker {
             }
         }
         if pin_current {
-            self.pinned_tick[slot] = self.tick;
+            self.pinned_tick[slot] = Some(self.tick);
         }
         if self.slot_prefetched_unused[slot] {
             self.slot_prefetched_unused[slot] = false;
@@ -511,7 +541,7 @@ impl ExpertSlruTracker {
                 continue;
             }
             if let Some(pin_epoch) = skip_pinned_at
-                && self.pinned_tick[s] >= pin_epoch
+                && self.pinned_tick[s].is_some_and(|pt| pt >= pin_epoch)
             {
                 continue;
             }
@@ -558,11 +588,12 @@ impl ExpertSlruTracker {
         };
         self.slot_loading[slot] = true;
         self.slot_prefetched_unused[slot] = false;
+        self.pinned_tick[slot] = None;
         evicted
     }
 
     /// Maps `expert_id` into `slot` (either synchronously when `loading = false` or while an
-    /// async read is in flight when `loading = true`).
+    /// async read is in flight when `loading = true`), preserving the 1-to-1 residency bijection.
     pub fn install_expert(
         &mut self,
         slot: usize,
@@ -571,10 +602,33 @@ impl ExpertSlruTracker {
         loading: bool,
         pin_current: bool,
     ) {
-        self.expert_to_slot[expert_id] = i32::try_from(slot).expect("slot fits i32");
-        self.slot_to_expert[slot] = u32::try_from(expert_id).expect("expert_id fits u32");
+        let slot_i32 = i32::try_from(slot).expect("slot fits i32");
+        let exp_u32 = u32::try_from(expert_id).expect("expert_id fits u32");
+
+        // Maintain bijection if `slot` still held a different resident expert.
+        let prev_exp = self.slot_to_expert[slot];
+        if prev_exp != EMPTY_EXPERT && prev_exp != exp_u32 {
+            let prev_idx = prev_exp as usize;
+            if self.expert_to_slot[prev_idx] == slot_i32 {
+                self.expert_to_slot[prev_idx] = ABSENT_SLOT;
+            }
+        }
+        // Maintain bijection if `expert_id` was previously mapped to another physical slot.
+        if let Ok(prev_slot) = usize::try_from(self.expert_to_slot[expert_id])
+            && prev_slot != slot
+        {
+            if self.slot_to_expert[prev_slot] == exp_u32 {
+                self.slot_to_expert[prev_slot] = EMPTY_EXPERT;
+            }
+            self.slot_loading[prev_slot] = false;
+            self.slot_prefetched_unused[prev_slot] = false;
+            self.pinned_tick[prev_slot] = None;
+        }
+
+        self.expert_to_slot[expert_id] = slot_i32;
+        self.slot_to_expert[slot] = exp_u32;
         self.last_used[slot] = self.tick;
-        self.pinned_tick[slot] = if pin_current { self.tick } else { 0 };
+        self.pinned_tick[slot] = pin_current.then_some(self.tick);
         self.slot_loading[slot] = loading;
         self.slot_prefetched_unused[slot] = from_prefetch;
         self.miss_hits[expert_id] = 0;
@@ -588,6 +642,7 @@ impl ExpertSlruTracker {
         if self.slot_loading[slot] && self.slot_to_expert[slot] == expected_expert as u32 {
             self.slot_loading[slot] = false;
             self.slot_prefetched_unused[slot] = false;
+            self.pinned_tick[slot] = None;
             self.slot_to_expert[slot] = EMPTY_EXPERT;
             if self.expert_to_slot[expected_expert] == i32::try_from(slot).unwrap_or(-1) {
                 self.expert_to_slot[expected_expert] = ABSENT_SLOT;
