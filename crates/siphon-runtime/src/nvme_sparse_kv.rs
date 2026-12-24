@@ -1357,7 +1357,7 @@ impl NvmeSparseKvPool {
         // 1. Validate bounds and copy any tokens residing in the active incomplete tail block.
         let mut needed_blocks = Vec::new();
         let mut active_block_used = false;
-        let (active_block_id, active_len) = {
+        let (active_block_id, active_len, epoch) = {
             let ws = layer
                 .write_state
                 .lock()
@@ -1380,7 +1380,11 @@ impl NvmeSparseKvPool {
                     needed_blocks.push(block_id);
                 }
             }
-            (ws.active_block_id, ws.active_len)
+            (
+                ws.active_block_id,
+                ws.active_len,
+                layer.epoch.load(Ordering::Acquire),
+            )
         };
         if active_block_used {
             self.shared.ram_hits.fetch_add(1, Ordering::Relaxed);
@@ -1415,7 +1419,7 @@ impl NvmeSparseKvPool {
 
         // 5. Issue sorted parallel `pread`s for cold misses and populate the RAM LRU.
         if !misses.is_empty() {
-            self.read_cold_misses_into(layer_id, &layer, &misses, &mut block_bufs)?;
+            self.read_cold_misses_into(layer_id, &layer, epoch, &misses, &mut block_bufs)?;
         }
 
         // 6. Scatter exact token slices into `out_buf` in caller order.
@@ -1441,6 +1445,7 @@ impl NvmeSparseKvPool {
         &self,
         layer_id: usize,
         layer: &LayerBacking,
+        epoch: u64,
         misses: &[(usize, u32)],
         block_bufs: &mut [u8],
     ) -> Result<()> {
@@ -1468,8 +1473,10 @@ impl NvmeSparseKvPool {
                             let payload = &aligned[..payload_b];
                             dst_chunk[local_i * payload_b..(local_i + 1) * payload_b]
                                 .copy_from_slice(payload);
-                            let key = block_cache_key(layer_id, block_id);
-                            shared.lru_insert(key, payload, false);
+                            if layer.epoch.load(Ordering::Acquire) == epoch {
+                                let key = block_cache_key(layer_id, block_id);
+                                shared.lru_insert(key, payload, false);
+                            }
                         }
                         Ok(())
                     }));
@@ -1493,8 +1500,10 @@ impl NvmeSparseKvPool {
                     .fetch_add(aligned_b as u64, Ordering::Relaxed);
                 let payload = &aligned[..payload_b];
                 block_bufs[bi * payload_b..(bi + 1) * payload_b].copy_from_slice(payload);
-                let key = block_cache_key(layer_id, block_id);
-                shared.lru_insert(key, payload, false);
+                if layer.epoch.load(Ordering::Acquire) == epoch {
+                    let key = block_cache_key(layer_id, block_id);
+                    shared.lru_insert(key, payload, false);
+                }
             }
         }
         Ok(())

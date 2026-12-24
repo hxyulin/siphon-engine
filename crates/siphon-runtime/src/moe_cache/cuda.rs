@@ -520,7 +520,7 @@ impl CudaLayerExpertCache {
                         } else {
                             if admit_tok {
                                 // Still record recency without consuming prefetch flag while DMA lands.
-                                let _ = meta.tracker.touch_hit(s, exp_id, true, false, false);
+                                meta.tracker.touch_recency(s, exp_id);
                             }
                             out.cpu_misses_per_tok[tok].push((exp_id, weight));
                             out.has_cpu_misses = true;
@@ -669,66 +669,78 @@ impl PrefetchWorkerState {
                 victim_slot
             };
 
-            let st_idx = self.next_staging;
-            self.next_staging = (self.next_staging + 1) % self.staging.len();
-            let stage = &mut self.staging[st_idx];
-            if stage.in_flight {
-                stage.copy_done.synchronize()?;
-                stage.in_flight = false;
-            }
+            let transfer_res: Result<u64> = (|| {
+                let st_idx = self.next_staging;
+                self.next_staging = (self.next_staging + 1) % self.staging.len();
+                let stage = &mut self.staging[st_idx];
+                if stage.in_flight {
+                    stage.copy_done.synchronize()?;
+                    stage.in_flight = false;
+                }
 
-            let h = &cache.host;
-            let view = h.expert_view(exp_id);
-            let slices: [(&[u8], u64, usize); 6] = [
-                (view.w1_codes, cache.w1_codes_ptr, h.w1_exp_code_bytes),
-                (view.w1_scales_le, cache.w1_scales_ptr, h.w1_exp_scale_bytes),
-                (view.w3_codes, cache.w3_codes_ptr, h.w3_exp_code_bytes),
-                (view.w3_scales_le, cache.w3_scales_ptr, h.w3_exp_scale_bytes),
-                (view.w2_codes, cache.w2_codes_ptr, h.w2_exp_code_bytes),
-                (view.w2_scales_le, cache.w2_scales_ptr, h.w2_exp_scale_bytes),
-            ];
-            let mut off = 0usize;
-            let mut offsets = [0usize; 6];
-            {
-                let dst = &mut stage.buf.as_mut_slice()[..h.bytes_per_expert()];
-                for (i, &(src, _, len)) in slices.iter().enumerate() {
-                    offsets[i] = off;
-                    copy_bytes_streaming_nt(&mut dst[off..off + len], src);
-                    off += len;
+                let h = &cache.host;
+                let view = h.expert_view(exp_id);
+                let slices: [(&[u8], u64, usize); 6] = [
+                    (view.w1_codes, cache.w1_codes_ptr, h.w1_exp_code_bytes),
+                    (view.w1_scales_le, cache.w1_scales_ptr, h.w1_exp_scale_bytes),
+                    (view.w3_codes, cache.w3_codes_ptr, h.w3_exp_code_bytes),
+                    (view.w3_scales_le, cache.w3_scales_ptr, h.w3_exp_scale_bytes),
+                    (view.w2_codes, cache.w2_codes_ptr, h.w2_exp_code_bytes),
+                    (view.w2_scales_le, cache.w2_scales_ptr, h.w2_exp_scale_bytes),
+                ];
+                let mut off = 0usize;
+                let mut offsets = [0usize; 6];
+                {
+                    let dst = &mut stage.buf.as_mut_slice()[..h.bytes_per_expert()];
+                    for (i, &(src, _, len)) in slices.iter().enumerate() {
+                        offsets[i] = off;
+                        copy_bytes_streaming_nt(&mut dst[off..off + len], src);
+                        off += len;
+                    }
                 }
-            }
-            let host_base = stage.buf.as_slice().as_ptr();
-            let cu_stream = self.prefetch_stream.cu_stream();
-            for (i, &(_, dev_base, len)) in slices.iter().enumerate() {
-                if len == 0 {
-                    continue;
+                let host_base = stage.buf.as_slice().as_ptr();
+                let cu_stream = self.prefetch_stream.cu_stream();
+                for (i, &(_, dev_base, len)) in slices.iter().enumerate() {
+                    if len == 0 {
+                        continue;
+                    }
+                    let dst_dev = dev_base + (victim_slot * len) as u64;
+                    // SAFETY: `host_base + offsets[i]` points to `len` initialized bytes guarded by
+                    // `stage.copy_done`; `dst_dev` targets `victim_slot` after `last_compute_done`.
+                    unsafe {
+                        sys::cuMemcpyHtoDAsync_v2(
+                            dst_dev,
+                            host_base.add(offsets[i]).cast::<c_void>(),
+                            len,
+                            cu_stream,
+                        )
+                    }
+                    .result()
+                    .context("cuMemcpyHtoDAsync_v2 hybrid T16 expert slot")?;
                 }
-                let dst_dev = dev_base + (victim_slot * len) as u64;
-                // SAFETY: `host_base + offsets[i]` points to `len` initialized bytes guarded by
-                // `stage.copy_done`; `dst_dev` targets `victim_slot` after `last_compute_done`.
-                unsafe {
-                    sys::cuMemcpyHtoDAsync_v2(
-                        dst_dev,
-                        host_base.add(offsets[i]).cast::<c_void>(),
-                        len,
-                        cu_stream,
-                    )
-                }
-                .result()
-                .context("cuMemcpyHtoDAsync_v2 hybrid T16 expert slot")?;
-            }
-            stage.copy_done.record(&self.prefetch_stream)?;
-            stage.in_flight = true;
-            bytes_sent += h.bytes_per_expert() as u64;
+                stage.copy_done.record(&self.prefetch_stream)?;
+                stage.in_flight = true;
 
-            {
                 let mut meta = cache.meta.lock().expect("hybrid cache meta lock");
                 meta.slot_ready_events[victim_slot].record(&self.prefetch_stream)?;
                 meta.tracker
                     .install_expert(victim_slot, exp_id, job.is_lookahead, false, false);
                 meta.slot_pending[victim_slot] = true;
+                Ok(h.bytes_per_expert() as u64)
+            })();
+            match transfer_res {
+                Ok(n) => {
+                    bytes_sent += n;
+                    launched += 1;
+                }
+                Err(err) => {
+                    // Release the reserved victim slot so a failed HtoD transfer never leaks it.
+                    let mut meta = cache.meta.lock().expect("hybrid cache meta lock");
+                    meta.tracker.set_slot_loading(victim_slot, false);
+                    meta.slot_pending[victim_slot] = false;
+                    return Err(err);
+                }
             }
-            launched += 1;
         }
 
         if launched > 0 {
