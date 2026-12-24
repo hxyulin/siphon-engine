@@ -105,7 +105,8 @@ impl Dfly2Spec {
     /// Parses a `DFly2.1` `config.json` string (`dfly2` / `dfly_config` / `text_config`).
     #[expect(
         clippy::similar_names,
-        reason = "qk_nope_head_dim and qk_rope_head_dim match official HF MLA config field names"
+        clippy::too_many_lines,
+        reason = "maps all flat and nested HF DFly2Config fields into Dfly2Spec"
     )]
     pub fn from_hf_config_str(text: &str) -> Result<Self> {
         let root: Value = serde_json::from_str(text).context("parsing DFly2.1 config JSON")?;
@@ -120,7 +121,11 @@ impl Dfly2Spec {
         let mut target_index_layers = json_opt_usize_vec(
             dfly,
             text_cfg,
-            &["target_index_layers", "dfly_target_index_layers"],
+            &[
+                "target_index_layers",
+                "dfly_target_index_layers",
+                "dfly_target_index_layer",
+            ],
         );
         if target_index_layers.is_empty() {
             target_index_layers.clone_from(&target_kv_layers);
@@ -128,7 +133,11 @@ impl Dfly2Spec {
         let num_layers = json_opt_usize(
             dfly,
             text_cfg,
-            &["num_hidden_layers", "num_nextn_predict_layers"],
+            &[
+                "dfly_num_hidden_layers",
+                "num_hidden_layers",
+                "num_nextn_predict_layers",
+            ],
         )
         .unwrap_or_else(|| target_kv_layers.len().max(1));
         ensure!(num_layers > 0, "Dfly2Spec.num_layers must be positive");
@@ -143,7 +152,8 @@ impl Dfly2Spec {
             target_index_layers.len()
         );
 
-        let block_size = json_opt_usize(dfly, text_cfg, &["block_size"]).unwrap_or(6);
+        let block_size =
+            json_opt_usize(dfly, text_cfg, &["block_size", "dfly_block_size"]).unwrap_or(6);
         ensure!(block_size >= 2, "Dfly2Spec.block_size must be >= 2");
 
         let hidden_size = json_req_usize(text_cfg, &root, &["hidden_size"])?;
@@ -156,24 +166,39 @@ impl Dfly2Spec {
             json_opt_usize(text_cfg, &root, &["qk_nope_head_dim"]).unwrap_or(128);
         let qk_rope_head_dim = json_opt_usize(text_cfg, &root, &["qk_rope_head_dim"]).unwrap_or(64);
         let v_head_dim = json_opt_usize(text_cfg, &root, &["v_head_dim"]).unwrap_or(128);
-        let intermediate_size =
-            json_opt_usize(text_cfg, &root, &["intermediate_size"]).unwrap_or(hidden_size * 2);
-        let rms_norm_eps = json_opt_f32(text_cfg, &root, &["rms_norm_eps"]).unwrap_or(1e-6);
+        let intermediate_size = json_opt_usize(
+            dfly,
+            text_cfg,
+            &["dfly_intermediate_size", "intermediate_size"],
+        )
+        .unwrap_or(hidden_size * 2);
+        let rms_norm_eps =
+            json_opt_f32(dfly, text_cfg, &["dfly_rms_norm_eps", "rms_norm_eps"]).unwrap_or(1e-6);
         let rope_theta = dfly
             .get("rope")
             .and_then(|r| r.get("theta").or_else(|| r.get("rope_theta")))
             .and_then(Value::as_f64)
             .or_else(|| json_opt_f64(text_cfg, &root, &["rope_theta"]))
             .unwrap_or(1_000_000.0);
-        let index_topk = json_opt_usize(dfly, text_cfg, &["index_topk"]).unwrap_or(512);
-        let mask_token_id = json_opt_usize(dfly, text_cfg, &["mask_token_id", "noise_token_id"])
-            .unwrap_or(0) as u32;
+        let index_topk = json_opt_usize(dfly, text_cfg, &["index_topk", "dfly_target_index_topk"])
+            .unwrap_or(512);
+        let mask_token_id = json_opt_usize(
+            dfly,
+            text_cfg,
+            &["mask_token_id", "dfly_mask_token_id", "noise_token_id"],
+        )
+        .unwrap_or(0) as u32;
         let gated_mla = json_opt_bool(dfly, text_cfg, &["gated_mla"]).unwrap_or(true);
         let learnable_sink = json_opt_bool(dfly, text_cfg, &["learnable_sink"]).unwrap_or(true);
         let has_logit_correction = json_opt_bool(
             dfly,
             text_cfg,
-            &["enable_logit_correction", "enable_hidden_correction"],
+            &[
+                "enable_logit_correction",
+                "dfly_enable_logit_correction",
+                "enable_hidden_correction",
+                "dfly_enable_hidden_correction",
+            ],
         )
         .unwrap_or_else(|| {
             dfly.get("logit_correction").is_some() || dfly.get("hidden_correction").is_some()
@@ -181,10 +206,15 @@ impl Dfly2Spec {
         let has_confidence_head = json_opt_bool(
             dfly,
             text_cfg,
-            &["enable_confidence_head", "confidence_head"],
+            &[
+                "enable_confidence_head",
+                "dfly_enable_confidence_head",
+                "confidence_head",
+            ],
         )
         .unwrap_or(true);
-        let causal_block = json_opt_bool(dfly, text_cfg, &["causal_block"]).unwrap_or(false);
+        let causal_block =
+            json_opt_bool(dfly, text_cfg, &["causal_block", "dfly_attn_causal"]).unwrap_or(false);
 
         Ok(Self {
             block_size,
@@ -226,7 +256,11 @@ impl Dfly2Spec {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_ascii_lowercase();
-        if mt == "dfly2" || mt == "dfly2.1" || root.get("dfly_config").is_some() {
+        if mt == "dfly2"
+            || mt == "dfly2.1"
+            || root.get("dfly_config").is_some()
+            || root.get("dfly_target_kv_layers").is_some()
+        {
             return true;
         }
         root.get("architectures")
@@ -274,19 +308,46 @@ pub fn parse_hy_v4_flash_json(inner: &Value, root: &Value) -> Result<DecoderArch
         ResidualSpec::Standard
     };
 
-    // 2. Default MLA & compressed indexer parameters (overridable per layer via `per_layer_config`).
+    // 2. Default MLA & compressed indexer parameters (overridable per layer via `per_layer_config`
+    // or HF `swa_*` keys on `sliding_attention` layers).
     let default_n_q = json_opt_usize(inner, root, &["num_attention_heads"]).unwrap_or(32);
+    let swa_n_q = json_opt_usize(inner, root, &["swa_num_attention_heads"]).unwrap_or(default_n_q);
     let default_q_lora = json_opt_usize(inner, root, &["q_lora_rank"]).filter(|&r| r > 0);
     let default_kv_lora = json_opt_usize(inner, root, &["kv_lora_rank"]).unwrap_or(512);
     let default_qk_nope = json_opt_usize(inner, root, &["qk_nope_head_dim"]).unwrap_or(128);
+    let swa_qk_nope =
+        json_opt_usize(inner, root, &["swa_qk_nope_head_dim"]).unwrap_or(default_qk_nope);
     let default_qk_rope = json_opt_usize(inner, root, &["qk_rope_head_dim"]).unwrap_or(64);
+    let swa_qk_rope =
+        json_opt_usize(inner, root, &["swa_qk_rope_head_dim"]).unwrap_or(default_qk_rope);
     let default_v_head = json_opt_usize(inner, root, &["v_head_dim"]).unwrap_or(128);
+    let swa_v_head = json_opt_usize(inner, root, &["swa_v_head_dim"]).unwrap_or(default_v_head);
     let default_window = json_opt_usize(inner, root, &["sliding_window"]).unwrap_or(512);
 
-    let index_n_heads = json_opt_usize(inner, root, &["index_n_heads"]).unwrap_or(32);
-    let index_head_dim = json_opt_usize(inner, root, &["index_head_dim"]).unwrap_or(128);
-    let index_kpool = json_opt_usize(inner, root, &["index_kpool"]).unwrap_or(4);
-    let index_topk = json_opt_usize(inner, root, &["index_topk"]).unwrap_or(512);
+    let index_n_heads = json_opt_usize(
+        inner,
+        root,
+        &["index_n_heads", "compressed_indexer_num_attention_heads"],
+    )
+    .unwrap_or(32);
+    let index_head_dim = json_opt_usize(
+        inner,
+        root,
+        &["index_head_dim", "compressed_indexer_head_dim"],
+    )
+    .unwrap_or(128);
+    let index_kpool = json_opt_usize(
+        inner,
+        root,
+        &["index_kpool", "compressed_indexer_compress_ratio"],
+    )
+    .unwrap_or(4);
+    let index_topk = json_opt_usize(
+        inner,
+        root,
+        &["index_topk", "compressed_indexer_candidate_topk"],
+    )
+    .unwrap_or(512);
 
     let layer_types: Vec<String> = inner
         .get("layer_types")
@@ -324,7 +385,12 @@ pub fn parse_hy_v4_flash_json(inner: &Value, root: &Value) -> Result<DecoderArch
     )
     .unwrap_or(0);
     let top_k = json_opt_usize(inner, root, &["num_experts_per_tok"]).unwrap_or(16);
-    let moe_hidden = json_opt_usize(inner, root, &["moe_hidden_size"]).filter(|&d| d > 0);
+    let moe_hidden = json_opt_usize(
+        inner,
+        root,
+        &["moe_hidden_size", "routed_expert_hidden_size"],
+    )
+    .filter(|&d| d > 0);
     let moe_inter = json_opt_usize(inner, root, &["moe_intermediate_size"]).unwrap_or(dense_inter);
     let n_shared = json_opt_usize(inner, root, &["n_shared_experts"]).unwrap_or(1);
     let shared_inter = if n_shared > 0 {
@@ -344,7 +410,7 @@ pub fn parse_hy_v4_flash_json(inner: &Value, root: &Value) -> Result<DecoderArch
     let norm = NormSpec::standard(rms_eps);
     let mut layers = Vec::with_capacity(num_layers);
     for l in 0..num_layers {
-        let pl = per_layer_cfg.get(l).unwrap_or(inner);
+        let pl = per_layer_cfg.get(l);
         let ltype = layer_types.get(l).map_or(
             if l % 2 == 0 {
                 "sliding_attention"
@@ -353,22 +419,49 @@ pub fn parse_hy_v4_flash_json(inner: &Value, root: &Value) -> Result<DecoderArch
             },
             String::as_str,
         );
-        let is_indexed = ltype == "indexed_attention" || ltype == "full_attention";
+        let is_indexed = matches!(
+            ltype,
+            "indexed_attention" | "full_attention" | "deepseek_sparse_attention"
+        );
 
-        let n_q = json_opt_usize(pl, inner, &["num_attention_heads"]).unwrap_or(default_n_q);
-        let q_lora_rank = json_opt_usize(pl, inner, &["q_lora_rank"])
+        let n_q = pl
+            .and_then(|p| json_opt_usize(p, p, &["num_attention_heads"]))
+            .unwrap_or(if is_indexed { default_n_q } else { swa_n_q });
+        let q_lora_rank = pl
+            .and_then(|p| json_opt_usize(p, p, &["q_lora_rank"]))
             .filter(|&r| r > 0)
             .or(default_q_lora);
-        let kv_lora_rank = json_opt_usize(pl, inner, &["kv_lora_rank"]).unwrap_or(default_kv_lora);
-        let qk_nope_head_dim =
-            json_opt_usize(pl, inner, &["qk_nope_head_dim"]).unwrap_or(default_qk_nope);
-        let qk_rope_head_dim =
-            json_opt_usize(pl, inner, &["qk_rope_head_dim"]).unwrap_or(default_qk_rope);
-        let v_head_dim = json_opt_usize(pl, inner, &["v_head_dim"]).unwrap_or(default_v_head);
+        let kv_lora_rank = pl
+            .and_then(|p| json_opt_usize(p, p, &["kv_lora_rank"]))
+            .unwrap_or(default_kv_lora);
+        let qk_nope_head_dim = pl
+            .and_then(|p| json_opt_usize(p, p, &["qk_nope_head_dim"]))
+            .unwrap_or(if is_indexed {
+                default_qk_nope
+            } else {
+                swa_qk_nope
+            });
+        let qk_rope_head_dim = pl
+            .and_then(|p| json_opt_usize(p, p, &["qk_rope_head_dim"]))
+            .unwrap_or(if is_indexed {
+                default_qk_rope
+            } else {
+                swa_qk_rope
+            });
+        let v_head_dim = pl
+            .and_then(|p| json_opt_usize(p, p, &["v_head_dim"]))
+            .unwrap_or(if is_indexed {
+                default_v_head
+            } else {
+                swa_v_head
+            });
         let window = if is_indexed {
             None
         } else {
-            Some(json_opt_usize(pl, inner, &["sliding_window"]).unwrap_or(default_window))
+            Some(
+                pl.and_then(|p| json_opt_usize(p, p, &["sliding_window"]))
+                    .unwrap_or(default_window),
+            )
         };
 
         let rope_theta = resolve_hy41_rope_theta(inner, root, ltype);
@@ -457,8 +550,9 @@ pub fn parse_hy_v4_flash_json(inner: &Value, root: &Value) -> Result<DecoderArch
         });
     }
 
-    // 5. Optional PLE / Engram metadata (`ple_layer_ids` are 1-indexed in HF HYV4FlashTextConfig).
-    let ple_layer_ids_1based = json_opt_usize_vec(inner, root, &["ple_layer_ids"]);
+    // 5. Optional PLE / Engram metadata (`ple_layer_ids` / `engram_layer_ids` are 1-indexed in HF).
+    let ple_layer_ids_1based =
+        json_opt_usize_vec(inner, root, &["ple_layer_ids", "engram_layer_ids"]);
     let per_layer_embed_layers: Vec<usize> = ple_layer_ids_1based
         .iter()
         .filter_map(|&id| id.checked_sub(1))
@@ -467,15 +561,23 @@ pub fn parse_hy_v4_flash_json(inner: &Value, root: &Value) -> Result<DecoderArch
     let engram = if per_layer_embed_layers.is_empty() {
         None
     } else {
-        let max_ngram_size = json_opt_usize(inner, root, &["ngram_size"]).unwrap_or(3);
-        let heads_per_ngram = json_opt_usize(inner, root, &["heads_per_ngram"]).unwrap_or(8);
-        let embed_dim_per_ngram =
-            json_opt_usize(inner, root, &["ple_embed_dim_per_ngram"]).unwrap_or(1280);
+        let max_ngram_size =
+            json_opt_usize(inner, root, &["ngram_size", "engram_max_ngram_size"]).unwrap_or(3);
+        let heads_per_ngram =
+            json_opt_usize(inner, root, &["heads_per_ngram", "engram_n_head_per_ngram"])
+                .unwrap_or(8);
+        let embed_dim_per_ngram = json_opt_usize(
+            inner,
+            root,
+            &["ple_embed_dim_per_ngram", "engram_n_embed_per_ngram"],
+        )
+        .unwrap_or(1280);
         let head_dim = (embed_dim_per_ngram / heads_per_ngram.max(1)).max(1);
         let mut num_embeddings = Vec::with_capacity(ple_layer_ids_1based.len());
         let mut max_head_vocab = 0u64;
         if let Some(map) = inner
             .get("ple_layer_head_vocab_sizes")
+            .or_else(|| inner.get("engram_layer_head_vocab_sizes"))
             .and_then(Value::as_object)
         {
             for &id1 in &ple_layer_ids_1based {
@@ -504,44 +606,59 @@ pub fn parse_hy_v4_flash_json(inner: &Value, root: &Value) -> Result<DecoderArch
         })
     };
 
-    // 6. Optional bundled / attached DFly2.1 speculator metadata.
-    let speculator =
-        if let Some(dfly) = root.get("dfly_config").or_else(|| inner.get("dfly_config")) {
-            let kv_layers =
-                json_opt_usize_vec(dfly, inner, &["target_kv_layers", "dfly_target_kv_layers"]);
-            let mut idx_layers = json_opt_usize_vec(
-                dfly,
-                inner,
-                &["target_index_layers", "dfly_target_index_layers"],
-            );
-            if idx_layers.is_empty() {
-                idx_layers.clone_from(&kv_layers);
-            }
-            let n_draft_layers = json_opt_usize(
-                dfly,
-                inner,
-                &["num_hidden_layers", "num_nextn_predict_layers"],
-            )
-            .unwrap_or_else(|| kv_layers.len().max(1));
-            SpeculatorSpec::DFly2 {
-                block_size: json_opt_usize(dfly, inner, &["block_size"]).unwrap_or(6),
-                num_layers: n_draft_layers,
-                target_kv_layers: kv_layers,
-                target_index_layers: idx_layers,
-                index_topk: json_opt_usize(dfly, inner, &["index_topk"]).unwrap_or(index_topk),
-                mask_token_id: json_opt_usize(dfly, inner, &["mask_token_id"]).unwrap_or(0) as u32,
-            }
-        } else if let Some(mtp_layers) =
-            json_opt_usize(inner, root, &["num_nextn_predict_layers"]).filter(|&n| n > 0)
-        {
-            SpeculatorSpec::Mtp {
-                num_layers: mtp_layers,
-                depth: mtp_layers,
-                is_moe: num_experts > 0,
-            }
-        } else {
-            SpeculatorSpec::None
-        };
+    // 6. Optional bundled / attached DFly2.1 speculator metadata (nested `dfly_config` or flat
+    // top-level `dfly_*` keys on published `tencent/Hy4.1-flash-INT4`).
+    let speculator = if let Some(dfly) = root
+        .get("dfly_config")
+        .or_else(|| inner.get("dfly_config"))
+        .or_else(|| root.get("dfly_target_kv_layers").map(|_| root))
+    {
+        let kv_layers =
+            json_opt_usize_vec(dfly, inner, &["target_kv_layers", "dfly_target_kv_layers"]);
+        let mut idx_layers = json_opt_usize_vec(
+            dfly,
+            inner,
+            &[
+                "target_index_layers",
+                "dfly_target_index_layers",
+                "dfly_target_index_layer",
+            ],
+        );
+        if idx_layers.is_empty() {
+            idx_layers.clone_from(&kv_layers);
+        }
+        let n_draft_layers = json_opt_usize(
+            dfly,
+            inner,
+            &[
+                "dfly_num_hidden_layers",
+                "num_hidden_layers",
+                "num_nextn_predict_layers",
+            ],
+        )
+        .unwrap_or_else(|| kv_layers.len().max(1));
+        SpeculatorSpec::DFly2 {
+            block_size: json_opt_usize(dfly, inner, &["block_size", "dfly_block_size"])
+                .unwrap_or(6),
+            num_layers: n_draft_layers,
+            target_kv_layers: kv_layers,
+            target_index_layers: idx_layers,
+            index_topk: json_opt_usize(dfly, inner, &["index_topk", "dfly_target_index_topk"])
+                .unwrap_or(index_topk),
+            mask_token_id: json_opt_usize(dfly, inner, &["mask_token_id", "dfly_mask_token_id"])
+                .unwrap_or(0) as u32,
+        }
+    } else if let Some(mtp_layers) =
+        json_opt_usize(inner, root, &["num_nextn_predict_layers"]).filter(|&n| n > 0)
+    {
+        SpeculatorSpec::Mtp {
+            num_layers: mtp_layers,
+            depth: mtp_layers,
+            is_moe: num_experts > 0,
+        }
+    } else {
+        SpeculatorSpec::None
+    };
 
     let spec = DecoderArchSpec {
         arch_name: "hy_v4_flash".to_owned(),

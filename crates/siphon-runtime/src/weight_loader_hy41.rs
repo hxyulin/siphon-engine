@@ -94,7 +94,8 @@ pub(crate) fn load_fp8_b128_linear<A: DeviceAllocator>(
     })
 }
 
-/// Loads one `HYV4FlashHyperConnection` (`attn_hc` or `ffn_hc`) weight triplet onto `alloc`.
+/// Loads one `HYV4FlashHyperConnection` (`attn_hc` / `hc_attn_layer.hc_pre` or `ffn_hc` /
+/// `hc_mlp_layer.hc_pre`) weight triplet onto `alloc`.
 pub(crate) fn load_ihc_weights<A: DeviceAllocator>(
     index: &ShardIndex,
     alloc: &A,
@@ -103,15 +104,24 @@ pub(crate) fn load_ihc_weights<A: DeviceAllocator>(
     hidden: usize,
 ) -> Result<GenericIhcWeights<A::Buf>> {
     let flat = streams * hidden;
-    let fn_bytes = read_tensor_as_f32_bytes(
-        index,
-        &format!("{prefix}.fn"),
-        &[&[2 * streams, flat]],
-        |v| v,
-    )?;
-    let base_bytes =
-        read_tensor_as_f32_bytes(index, &format!("{prefix}.base"), &[&[2 * streams]], |v| v)?;
-    let scale_bytes = read_tensor_as_f32_bytes(index, &format!("{prefix}.scale"), &[&[2]], |v| v)?;
+    let fn_name = if index.contains(&format!("{prefix}.hc_fn")) {
+        format!("{prefix}.hc_fn")
+    } else {
+        format!("{prefix}.fn")
+    };
+    let base_name = if index.contains(&format!("{prefix}.hc_base")) {
+        format!("{prefix}.hc_base")
+    } else {
+        format!("{prefix}.base")
+    };
+    let scale_name = if index.contains(&format!("{prefix}.hc_scale")) {
+        format!("{prefix}.hc_scale")
+    } else {
+        format!("{prefix}.scale")
+    };
+    let fn_bytes = read_tensor_as_f32_bytes(index, &fn_name, &[&[2 * streams, flat]], |v| v)?;
+    let base_bytes = read_tensor_as_f32_bytes(index, &base_name, &[&[2 * streams]], |v| v)?;
+    let scale_bytes = read_tensor_as_f32_bytes(index, &scale_name, &[&[2]], |v| v)?;
     Ok(GenericIhcWeights {
         fn_w: alloc.upload_bytes(&fn_bytes)?,
         base: alloc.upload_bytes(&base_bytes)?,
@@ -119,7 +129,7 @@ pub(crate) fn load_ihc_weights<A: DeviceAllocator>(
     })
 }
 
-/// Loads `HYV4FlashHyperHead` (`{prefix}hc_head.{hc_fn,hc_base,hc_scale}`) padded to `[2*S, S*H]`,
+/// Loads `HYV4FlashHyperHead` (`{prefix}hc_head.{hc_head_*,hc_*}`) padded to `[2*S, S*H]`,
 /// `[2*S]`, `[2]` so it dispatches directly through canonical `laminar_ihc_pre_mix_bf16`.
 pub(crate) fn load_ihc_head_weights<A: DeviceAllocator>(
     index: &ShardIndex,
@@ -130,16 +140,28 @@ pub(crate) fn load_ihc_head_weights<A: DeviceAllocator>(
 ) -> Result<GenericIhcWeights<A::Buf>> {
     let flat = streams * hidden;
     let head = format!("{model_prefix}hc_head");
-    let mut fn_bytes =
-        read_tensor_as_f32_bytes(index, &format!("{head}.hc_fn"), &[&[streams, flat]], |v| v)?;
+    let fn_name = if index.contains(&format!("{head}.hc_head_fn")) {
+        format!("{head}.hc_head_fn")
+    } else {
+        format!("{head}.hc_fn")
+    };
+    let base_name = if index.contains(&format!("{head}.hc_head_base")) {
+        format!("{head}.hc_head_base")
+    } else {
+        format!("{head}.hc_base")
+    };
+    let scale_name = if index.contains(&format!("{head}.hc_head_scale")) {
+        format!("{head}.hc_head_scale")
+    } else {
+        format!("{head}.hc_scale")
+    };
+    let mut fn_bytes = read_tensor_as_f32_bytes(index, &fn_name, &[&[streams, flat]], |v| v)?;
     fn_bytes.resize(2 * streams * flat * 4, 0u8);
 
-    let mut base_bytes =
-        read_tensor_as_f32_bytes(index, &format!("{head}.hc_base"), &[&[streams]], |v| v)?;
+    let mut base_bytes = read_tensor_as_f32_bytes(index, &base_name, &[&[streams]], |v| v)?;
     base_bytes.resize(2 * streams * 4, 0u8);
 
-    let mut scale_bytes =
-        read_tensor_as_f32_bytes(index, &format!("{head}.hc_scale"), &[&[1], &[]], |v| v)?;
+    let mut scale_bytes = read_tensor_as_f32_bytes(index, &scale_name, &[&[1], &[]], |v| v)?;
     scale_bytes.resize(2 * 4, 0u8);
 
     Ok(GenericIhcWeights {
@@ -303,9 +325,8 @@ pub(crate) fn load_mla_absorbed_kv_b<A: DeviceAllocator>(
 /// Loads `GenericMlaWeights` for one `MixerSpec::Mla` layer (Hy4.1-flash / DeepSeek-V2/V3).
 #[expect(
     clippy::too_many_arguments,
-    clippy::too_many_lines,
     clippy::similar_names,
-    reason = "loads all MLA projections, absorbed kv_b splits, optional gate/sinks, and optional 4x compressed indexer"
+    reason = "delegates to load_mla_layer_weights_at with resolved scheme prefix"
 )]
 pub(crate) fn load_mla_layer_weights<A: DeviceAllocator>(
     index: &ShardIndex,
@@ -324,6 +345,44 @@ pub(crate) fn load_mla_layer_weights<A: DeviceAllocator>(
     indexer_spec: Option<CompressedIndexerSpec>,
 ) -> Result<GenericMlaWeights<A::Buf>> {
     let attn_pfx = format!("{}layers.{layer_idx}.self_attn", scheme.prefix);
+    load_mla_layer_weights_at(
+        index,
+        alloc,
+        &attn_pfx,
+        hidden,
+        n_q,
+        q_lora_rank,
+        kv_lora_rank,
+        qk_nope,
+        qk_rope,
+        v_head_dim,
+        output_gate,
+        learnable_sink,
+        indexer_spec,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    clippy::similar_names,
+    reason = "loads all MLA projections, absorbed kv_b splits, optional gate/sinks, and optional 4x compressed indexer"
+)]
+fn load_mla_layer_weights_at<A: DeviceAllocator>(
+    index: &ShardIndex,
+    alloc: &A,
+    attn_pfx: &str,
+    hidden: usize,
+    n_q: usize,
+    q_lora_rank: Option<usize>,
+    kv_lora_rank: usize,
+    qk_nope: usize,
+    qk_rope: usize,
+    v_head_dim: usize,
+    output_gate: bool,
+    learnable_sink: bool,
+    indexer_spec: Option<CompressedIndexerSpec>,
+) -> Result<GenericMlaWeights<A::Buf>> {
     let qk_dim = qk_nope + qk_rope;
 
     let (q_a_proj, q_a_norm, q_b_proj) = if let Some(qr) = q_lora_rank {
@@ -418,63 +477,131 @@ pub(crate) fn load_mla_layer_weights<A: DeviceAllocator>(
 
     let indexer = if let Some(idx_spec) = indexer_spec {
         let qr = q_lora_rank.context("compressed MLA indexer requires q_lora_rank")?;
-        let ip = format!("{attn_pfx}.indexer");
-        let wq_b = load_weight_matrix(
-            index,
-            alloc,
-            &format!("{ip}.wq_b"),
-            idx_spec.n_heads * idx_spec.head_dim,
-            qr,
-        )?;
-        let wk = load_weight_matrix(index, alloc, &format!("{ip}.wk"), idx_spec.head_dim, hidden)?;
-        let k_norm_w = load_bf16_vec(
-            index,
-            alloc,
-            &format!("{ip}.k_norm.weight"),
-            idx_spec.head_dim,
-        )?;
-        let weights_proj = load_weight_matrix(
-            index,
-            alloc,
-            &format!("{ip}.selector.weights_proj"),
-            idx_spec.n_heads,
-            hidden,
-        )?;
-        let kc = format!("{ip}.key_compressor");
-        let pool_v_w = alloc.upload_bytes(&read_tensor_as_f32_bytes(
-            index,
-            &format!("{kc}.value_proj.weight"),
-            &[&[idx_spec.head_dim, idx_spec.head_dim]],
-            |v| v,
-        )?)?;
-        let pool_g_w = alloc.upload_bytes(&read_tensor_as_f32_bytes(
-            index,
-            &format!("{kc}.gate_proj.weight"),
-            &[&[idx_spec.head_dim, idx_spec.head_dim]],
-            |v| v,
-        )?)?;
-        let pool_pos_bias = alloc.upload_bytes(&read_tensor_as_f32_bytes(
-            index,
-            &format!("{kc}.position_bias"),
-            &[&[idx_spec.kpool, idx_spec.head_dim]],
-            |v| v,
-        )?)?;
-        let pool_norm_w = alloc.upload_bytes(&read_tensor_as_f32_bytes(
-            index,
-            &format!("{kc}.norm.weight"),
-            &[&[idx_spec.head_dim]],
-            |v| v,
-        )?)?;
-        Some(GenericCompressedIndexerWeights {
-            wq_b,
-            wk,
-            k_norm_w,
-            weights_proj,
-            pool_v_w,
-            pool_g_w,
-            pool_pos_bias,
-            pool_norm_w,
-        })
+        let comp_pfx = format!("{attn_pfx}.compressed_indexer");
+        let use_comp = index.contains(&format!("{comp_pfx}.query_projection.weight"))
+            || index.contains(&format!("{comp_pfx}.query_projection.weight_packed"));
+        if use_comp {
+            let wq_b = load_weight_matrix(
+                index,
+                alloc,
+                &format!("{comp_pfx}.query_projection"),
+                idx_spec.n_heads * idx_spec.head_dim,
+                qr,
+            )?;
+            let wk = load_weight_matrix(
+                index,
+                alloc,
+                &format!("{comp_pfx}.token_key_projection"),
+                idx_spec.head_dim,
+                hidden,
+            )?;
+            let k_norm_w = load_bf16_vec(
+                index,
+                alloc,
+                &format!("{comp_pfx}.token_key_norm.weight"),
+                idx_spec.head_dim,
+            )?;
+            let weights_proj = load_weight_matrix(
+                index,
+                alloc,
+                &format!("{comp_pfx}.head_weight_projection"),
+                idx_spec.n_heads,
+                hidden,
+            )?;
+            let pool_v_w = alloc.upload_bytes(&read_tensor_as_f32_bytes(
+                index,
+                &format!("{comp_pfx}.key_value_projection.weight"),
+                &[&[idx_spec.head_dim, idx_spec.head_dim]],
+                |v| v,
+            )?)?;
+            let pool_g_w = alloc.upload_bytes(&read_tensor_as_f32_bytes(
+                index,
+                &format!("{comp_pfx}.key_gate_projection.weight"),
+                &[&[idx_spec.head_dim, idx_spec.head_dim]],
+                |v| v,
+            )?)?;
+            let pool_pos_bias = alloc.upload_bytes(&read_tensor_as_f32_bytes(
+                index,
+                &format!("{comp_pfx}.intra_group_ape"),
+                &[&[idx_spec.kpool, idx_spec.head_dim]],
+                |v| v,
+            )?)?;
+            let pool_norm_w = alloc.upload_bytes(&read_tensor_as_f32_bytes(
+                index,
+                &format!("{comp_pfx}.key_norm.weight"),
+                &[&[idx_spec.head_dim]],
+                |v| v,
+            )?)?;
+            Some(GenericCompressedIndexerWeights {
+                wq_b,
+                wk,
+                k_norm_w,
+                weights_proj,
+                pool_v_w,
+                pool_g_w,
+                pool_pos_bias,
+                pool_norm_w,
+            })
+        } else {
+            let ip = format!("{attn_pfx}.indexer");
+            let wq_b = load_weight_matrix(
+                index,
+                alloc,
+                &format!("{ip}.wq_b"),
+                idx_spec.n_heads * idx_spec.head_dim,
+                qr,
+            )?;
+            let wk =
+                load_weight_matrix(index, alloc, &format!("{ip}.wk"), idx_spec.head_dim, hidden)?;
+            let k_norm_w = load_bf16_vec(
+                index,
+                alloc,
+                &format!("{ip}.k_norm.weight"),
+                idx_spec.head_dim,
+            )?;
+            let weights_proj = load_weight_matrix(
+                index,
+                alloc,
+                &format!("{ip}.selector.weights_proj"),
+                idx_spec.n_heads,
+                hidden,
+            )?;
+            let kc = format!("{ip}.key_compressor");
+            let pool_v_w = alloc.upload_bytes(&read_tensor_as_f32_bytes(
+                index,
+                &format!("{kc}.value_proj.weight"),
+                &[&[idx_spec.head_dim, idx_spec.head_dim]],
+                |v| v,
+            )?)?;
+            let pool_g_w = alloc.upload_bytes(&read_tensor_as_f32_bytes(
+                index,
+                &format!("{kc}.gate_proj.weight"),
+                &[&[idx_spec.head_dim, idx_spec.head_dim]],
+                |v| v,
+            )?)?;
+            let pool_pos_bias = alloc.upload_bytes(&read_tensor_as_f32_bytes(
+                index,
+                &format!("{kc}.position_bias"),
+                &[&[idx_spec.kpool, idx_spec.head_dim]],
+                |v| v,
+            )?)?;
+            let pool_norm_w = alloc.upload_bytes(&read_tensor_as_f32_bytes(
+                index,
+                &format!("{kc}.norm.weight"),
+                &[&[idx_spec.head_dim]],
+                |v| v,
+            )?)?;
+            Some(GenericCompressedIndexerWeights {
+                wq_b,
+                wk,
+                k_norm_w,
+                weights_proj,
+                pool_v_w,
+                pool_g_w,
+                pool_pos_bias,
+                pool_norm_w,
+            })
+        }
     } else {
         None
     };
@@ -637,10 +764,17 @@ pub fn load_dfly2_weights<A: DeviceAllocator>(
     let h = cfg.hidden_size;
     let pfx = index.detect_weight_prefix();
 
-    let mtp_pfx = if index.contains(&format!("{pfx}mtp_fusion.eh_proj.weight"))
-        || index.contains(&format!("{pfx}mtp_fusion.eh_proj.weight_packed"))
+    let bundled_dfly = index.contains(&format!("{pfx}dfly_layers.0.input_layernorm.weight"));
+    let dfly_pfx = if bundled_dfly {
+        format!("{pfx}dfly_layers.")
+    } else {
+        pfx.to_owned()
+    };
+
+    let mtp_pfx = if index.contains(&format!("{dfly_pfx}mtp_fusion.eh_proj.weight"))
+        || index.contains(&format!("{dfly_pfx}mtp_fusion.eh_proj.weight_packed"))
     {
-        format!("{pfx}mtp_fusion")
+        format!("{dfly_pfx}mtp_fusion")
     } else if index.contains("mtp_fusion.eh_proj.weight")
         || index.contains("mtp_fusion.eh_proj.weight_packed")
     {
@@ -674,16 +808,26 @@ pub fn load_dfly2_weights<A: DeviceAllocator>(
     };
     let eh_proj = load_weight_matrix(index, alloc, &format!("{mtp_pfx}.eh_proj"), h, 2 * h)?;
 
-    let dummy_scheme = WeightNameScheme::hy_v4_flash().with_prefix(pfx);
     let mut layers = Vec::with_capacity(cfg.num_layers);
     for l in 0..cfg.num_layers {
-        let lp = format!("{pfx}layers.{l}");
+        let lp = if bundled_dfly {
+            format!("{pfx}dfly_layers.{l}")
+        } else {
+            format!("{pfx}layers.{l}")
+        };
         let input_norm = load_bf16_vec(index, alloc, &format!("{lp}.input_layernorm.weight"), h)?;
         let post_attn_norm = if index.contains(&format!("{lp}.post_self_attn_layernorm.weight")) {
             Some(load_bf16_vec(
                 index,
                 alloc,
                 &format!("{lp}.post_self_attn_layernorm.weight"),
+                h,
+            )?)
+        } else if index.contains(&format!("{lp}.self_attn.post_proj_norm.weight")) {
+            Some(load_bf16_vec(
+                index,
+                alloc,
+                &format!("{lp}.self_attn.post_proj_norm.weight"),
                 h,
             )?)
         } else {
@@ -705,11 +849,10 @@ pub fn load_dfly2_weights<A: DeviceAllocator>(
         } else {
             None
         };
-        let mla = load_mla_layer_weights(
+        let mla = load_mla_layer_weights_at(
             index,
             alloc,
-            &dummy_scheme,
-            l,
+            &format!("{lp}.self_attn"),
             h,
             cfg.num_attention_heads,
             cfg.q_lora_rank,
@@ -754,7 +897,9 @@ pub fn load_dfly2_weights<A: DeviceAllocator>(
         });
     }
 
-    let final_norm_name = if index.contains(&format!("{pfx}norm.weight")) {
+    let final_norm_name = if index.contains(&format!("{dfly_pfx}final_norm.weight")) {
+        format!("{dfly_pfx}final_norm.weight")
+    } else if index.contains(&format!("{pfx}norm.weight")) {
         format!("{pfx}norm.weight")
     } else {
         "final_norm.weight".to_owned()

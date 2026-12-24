@@ -827,7 +827,7 @@ pub fn load_weight_matrix_sharded<A: DeviceAllocator>(
                 in_dim: local_in,
             }))
         }
-        LinearQuantFormat::Fp8 => {
+        LinearQuantFormat::Fp8 | LinearQuantFormat::Fp8B128 => {
             let w_entry = index
                 .get(&w_name)
                 .with_context(|| format!("missing `{w_name}`"))?;
@@ -842,10 +842,20 @@ pub fn load_weight_matrix_sharded<A: DeviceAllocator>(
                 &["weight_scale_inv", "weight_scale", "qscale_weight", "scale"],
             )?;
             let s_entry = index.get(&s_name).expect("scale found");
-            let s_elem = dtype_byte_size(s_entry.dtype, &s_name)?;
-            let s_raw = index.bytes(s_entry);
+            let s_elem = if fmt == LinearQuantFormat::Fp8B128 {
+                4
+            } else {
+                dtype_byte_size(s_entry.dtype, &s_name)?
+            };
             let sb_out = out_dim.div_ceil(128);
             let sb_in = in_dim.div_ceil(128);
+            let s_f32_owned;
+            let s_raw: &[u8] = if fmt == LinearQuantFormat::Fp8B128 {
+                s_f32_owned = read_tensor_as_f32_bytes(index, &s_name, &[&[sb_out, sb_in]], |v| v)?;
+                &s_f32_owned
+            } else {
+                index.bytes(s_entry)
+            };
 
             let s_bytes: Cow<'_, [u8]> = if s_entry.shape.is_empty()
                 || s_entry.shape == [1]
@@ -891,12 +901,23 @@ pub fn load_weight_matrix_sharded<A: DeviceAllocator>(
             };
 
             let w_bytes = slice_2d_bytes(index.bytes(w_entry), in_dim, r0, r1, c0, c1);
-            Ok(LinearWeight::Fp8 {
-                q: alloc.upload_bytes(&w_bytes)?,
-                s: alloc.upload_bytes(&s_bytes)?,
-                out_dim: local_out,
-                in_dim: local_in,
-            })
+            let q = alloc.upload_bytes(&w_bytes)?;
+            let s = alloc.upload_bytes(&s_bytes)?;
+            if fmt == LinearQuantFormat::Fp8B128 {
+                Ok(LinearWeight::Fp8B128 {
+                    q,
+                    s,
+                    out_dim: local_out,
+                    in_dim: local_in,
+                })
+            } else {
+                Ok(LinearWeight::Fp8 {
+                    q,
+                    s,
+                    out_dim: local_out,
+                    in_dim: local_in,
+                })
+            }
         }
         LinearQuantFormat::Mxfp8 => {
             ensure!(
@@ -935,9 +956,6 @@ pub fn load_weight_matrix_sharded<A: DeviceAllocator>(
                 out_dim: local_out,
                 in_dim: local_in,
             })
-        }
-        LinearQuantFormat::Fp8B128 => {
-            bail!("TP sharding is not yet supported for FP8-B128 weight `{base}`")
         }
         LinearQuantFormat::Int4G128 => {
             bail!("TP sharding is not yet supported for INT4-G128 weight `{base}`")
@@ -1233,12 +1251,17 @@ pub fn load_target_layer_weights_sharded<A: DeviceAllocator>(
     let post_attn_norm = if layer.post_mixer_norm.is_some()
         || (layer.pre_ffn_norm.is_some() && !has_separate_pre_ffn)
     {
-        Some(load_bf16_vec(
-            index,
-            alloc,
-            &scheme.post_attn_norm_name(layer_idx),
-            h,
-        )?)
+        let primary = scheme.post_attn_norm_name(layer_idx);
+        let attn_post_proj = format!(
+            "{}layers.{layer_idx}.self_attn.post_proj_norm.weight",
+            scheme.prefix
+        );
+        let name = if index.contains(&primary) || !index.contains(&attn_post_proj) {
+            primary
+        } else {
+            attn_post_proj
+        };
+        Some(load_bf16_vec(index, alloc, &name, h)?)
     } else {
         None
     };
@@ -1255,9 +1278,21 @@ pub fn load_target_layer_weights_sharded<A: DeviceAllocator>(
             "{}layers.{layer_idx}.mlp.post_experts_norm.weight",
             scheme.prefix
         );
+        let combine_norm = format!(
+            "{}layers.{layer_idx}.mlp.combine_output_norm.weight",
+            scheme.prefix
+        );
+        let fc2_norm = format!(
+            "{}layers.{layer_idx}.mlp.post_fc2_norm.weight",
+            scheme.prefix
+        );
         match scheme.post_ffn_norm_name(layer_idx) {
             Some(name) if index.contains(&name) => Some(load_bf16_vec(index, alloc, &name, h)?),
             _ if index.contains(&moe_norm) => Some(load_bf16_vec(index, alloc, &moe_norm, h)?),
+            _ if index.contains(&combine_norm) => {
+                Some(load_bf16_vec(index, alloc, &combine_norm, h)?)
+            }
+            _ if index.contains(&fc2_norm) => Some(load_bf16_vec(index, alloc, &fc2_norm, h)?),
             _ => None,
         }
     } else {
@@ -1817,12 +1852,12 @@ pub fn load_target_layer_weights_sharded<A: DeviceAllocator>(
                             ld,
                             h,
                         )?;
-                        let lnorm = load_bf16_vec(
-                            index,
-                            alloc,
-                            &format!("{bp}.mlp.routed_expert_norm.weight"),
-                            ld,
-                        )?;
+                        let lnorm_name = format!("{bp}.mlp.routed_expert_norm.weight");
+                        let lnorm = if index.contains(&lnorm_name) {
+                            Some(load_bf16_vec(index, alloc, &lnorm_name, ld)?)
+                        } else {
+                            None
+                        };
                         let up = load_weight_matrix(
                             index,
                             alloc,
@@ -1830,7 +1865,7 @@ pub fn load_target_layer_weights_sharded<A: DeviceAllocator>(
                             h,
                             ld,
                         )?;
-                        (Some(down), Some(lnorm), Some(up), ld)
+                        (Some(down), lnorm, Some(up), ld)
                     }
                 } else {
                     (None, None, None, h)
@@ -2023,18 +2058,23 @@ pub fn load_target_layer_weights_sharded<A: DeviceAllocator>(
                     .replace("{layer}", &layer_idx.to_string())
             },
         );
-        let a_hc = crate::weight_loader_hy41::load_ihc_weights(
-            index,
-            alloc,
-            &format!("{bp}.attn_hc"),
-            streams,
-            h,
-        )?;
+        let attn_hc_pfx = if index.contains(&format!("{bp}.hc_attn_layer.hc_pre.hc_fn")) {
+            format!("{bp}.hc_attn_layer.hc_pre")
+        } else {
+            format!("{bp}.attn_hc")
+        };
+        let a_hc =
+            crate::weight_loader_hy41::load_ihc_weights(index, alloc, &attn_hc_pfx, streams, h)?;
         let f_hc = if layer.ffn.is_some() {
+            let ffn_hc_pfx = if index.contains(&format!("{bp}.hc_mlp_layer.hc_pre.hc_fn")) {
+                format!("{bp}.hc_mlp_layer.hc_pre")
+            } else {
+                format!("{bp}.ffn_hc")
+            };
             Some(crate::weight_loader_hy41::load_ihc_weights(
                 index,
                 alloc,
-                &format!("{bp}.ffn_hc"),
+                &ffn_hc_pfx,
                 streams,
                 h,
             )?)
@@ -3010,7 +3050,7 @@ mod tests {
             world_size: 2,
         };
         // FP8 block-128 Row & Col
-        let LinearWeight::Fp8 {
+        let LinearWeight::Fp8B128 {
             q: fp8_row_q,
             s: fp8_row_scales,
             out_dim: r_out,
@@ -3019,7 +3059,7 @@ mod tests {
             .load_weight_matrix_sharded("fp8", 256, 256, tp2_r1, ShardAxis::Row)
             .unwrap()
         else {
-            panic!("expected Fp8");
+            panic!("expected Fp8B128");
         };
         assert_eq!((r_out, r_in), (128, 256));
         assert_eq!(fp8_row_q.len(), 128 * 256);
@@ -3032,7 +3072,7 @@ mod tests {
             .collect();
         assert_eq!(rs_vals, vec![3.0, 4.0]);
 
-        let LinearWeight::Fp8 {
+        let LinearWeight::Fp8B128 {
             s: fp8_col_scales,
             out_dim: c_out,
             in_dim: c_in,
@@ -3041,7 +3081,7 @@ mod tests {
             .load_weight_matrix_sharded("fp8", 256, 256, tp2_r1, ShardAxis::Col)
             .unwrap()
         else {
-            panic!("expected Fp8");
+            panic!("expected Fp8B128");
         };
         assert_eq!((c_out, c_in), (256, 128));
         let cs_vals: Vec<f32> = fp8_col_scales

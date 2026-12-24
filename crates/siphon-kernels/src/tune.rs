@@ -205,7 +205,7 @@ fn collect_tunable_programs(
 const fn is_tunable_body(body: &KernelBody) -> bool {
     matches!(
         body,
-        KernelBody::ScalarKernel(_)
+        KernelBody::BlockKernel(_)
             | KernelBody::Contract(_)
             | KernelBody::TiledGemmDesc(_)
             | KernelBody::Scan(_)
@@ -219,7 +219,7 @@ fn build_contract_for_program(
     cfg: &AutotuneConfig,
 ) -> KernelContract {
     match prog.body {
-        KernelBody::ScalarKernel(_)
+        KernelBody::BlockKernel(_)
         | KernelBody::Contract(_)
         | KernelBody::TiledGemmDesc(_)
         | KernelBody::Scan(_) => {
