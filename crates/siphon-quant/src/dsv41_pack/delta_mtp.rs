@@ -25,6 +25,118 @@ use crate::{
 use serde_json::Value;
 use siphon_runtime::absvq::MoeMatrixFormat;
 
+pub(super) fn open_gpu_packer_logged(tag: &str) -> Option<GpuAbsVqPacker> {
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    {
+        match GpuAbsVqPacker::new(0) {
+            Ok(p) => {
+                eprintln!("[{tag}] using CUDA GPU canonical quantizer");
+                Some(p)
+            }
+            Err(err) => {
+                eprintln!("[{tag}] CUDA GPU quantizer unavailable ({err:#}); falling back to CPU");
+                None
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        let _ = tag;
+        None
+    }
+}
+
+fn flush_named_shard(
+    dst_dir: &Path,
+    shard_fname: String,
+    writer: &mut StreamingShardWriter,
+    merged_weight_map: &mut BTreeMap<String, String>,
+    new_shards: &mut BTreeSet<String>,
+    total_written_bytes: &mut u64,
+) -> Result<u64> {
+    let (written_names, shard_bytes) =
+        write_pending_to_shard_path(&dst_dir.join(&shard_fname), &writer.pending)?;
+    writer.pending.clear();
+    writer.pending_bytes = 0;
+    for name in written_names {
+        merged_weight_map.insert(name, shard_fname.clone());
+    }
+    new_shards.insert(shard_fname);
+    *total_written_bytes += shard_bytes;
+    Ok(shard_bytes)
+}
+
+fn read_index_weight_map(dir: &Path) -> Result<BTreeMap<String, String>> {
+    let path = dir.join("model.safetensors.index.json");
+    let text = fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    let root: Value =
+        serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+    Ok(root
+        .get("weight_map")
+        .and_then(Value::as_object)
+        .ok_or_else(|| anyhow::anyhow!("missing weight_map in {}", path.display()))?
+        .iter()
+        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_owned())))
+        .collect())
+}
+
+/// Hardlinks/symlinks unchanged shards from `base_dir` into `dst_dir` (when distinct), writes
+/// `model.safetensors.index.json` and metadata assets, and returns `(num_reused_shards, num_tensors)`.
+fn finalize_reused_shards_and_index(
+    base_dir: &Path,
+    dst_dir: &Path,
+    new_shards: &BTreeSet<String>,
+    merged_weight_map: BTreeMap<String, String>,
+) -> Result<(usize, usize)> {
+    let same_dir = fs::canonicalize(base_dir).ok() == fs::canonicalize(dst_dir).ok();
+    let reused_shards: BTreeSet<String> = merged_weight_map
+        .values()
+        .filter(|fname| !new_shards.contains(fname.as_str()))
+        .cloned()
+        .collect();
+    if !same_dir {
+        for fname in &reused_shards {
+            if Path::new(fname).is_absolute() {
+                continue;
+            }
+            let src_shard = base_dir.join(fname);
+            let dst_shard = dst_dir.join(fname);
+            if src_shard.exists() || src_shard.symlink_metadata().is_ok() {
+                hardlink_or_symlink_shard(&src_shard, &dst_shard)?;
+            }
+        }
+    }
+    let total_index_size: u64 = merged_weight_map
+        .values()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .filter_map(|fname| {
+            let p = Path::new(fname);
+            let full = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                dst_dir.join(fname)
+            };
+            fs::metadata(&full).ok().map(|m| m.len())
+        })
+        .sum();
+    let num_tensors = merged_weight_map.len();
+    let index = IndexFile {
+        metadata: IndexMetadata {
+            total_size: total_index_size,
+        },
+        weight_map: merged_weight_map,
+    };
+    fs::write(
+        dst_dir.join("model.safetensors.index.json"),
+        serde_json::to_string_pretty(&index)?,
+    )?;
+    if !same_dir {
+        copy_metadata_assets(base_dir, dst_dir)?;
+    }
+    Ok((reused_shards.len(), num_tensors))
+}
+
 /// Delta-only checkpoint/stage upgrade: re-packs ONLY changed routed-expert projections from
 /// `src_dir` into `siphon-delta-{proj}-layer-{l:02}.safetensors` shards (whose prefix `'s' > 'm'`
 /// ensures `SafetensorsShardIndex::open` deterministically overrides superseded tensors inside
@@ -50,18 +162,7 @@ pub(super) fn pack_dsv41_delta(
 
     let base_manifest = Dsv41QuantManifest::load(base_dir)
         .with_context(|| format!("loading base manifest from {}", base_dir.display()))?;
-    let base_index_path = base_dir.join("model.safetensors.index.json");
-    let base_index_text = fs::read_to_string(&base_index_path)
-        .with_context(|| format!("reading {}", base_index_path.display()))?;
-    let base_index_root: Value = serde_json::from_str(&base_index_text)
-        .with_context(|| format!("parsing {}", base_index_path.display()))?;
-    let mut merged_weight_map: BTreeMap<String, String> = base_index_root
-        .get("weight_map")
-        .and_then(Value::as_object)
-        .ok_or_else(|| anyhow::anyhow!("missing weight_map in {}", base_index_path.display()))?
-        .iter()
-        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_owned())))
-        .collect();
+    let mut merged_weight_map = read_index_weight_map(base_dir)?;
 
     let src_index = StreamingSourceIndex::open(src_dir)?;
     let mut layer_experts: BTreeMap<usize, BTreeMap<(usize, String, String), String>> =
@@ -148,31 +249,9 @@ pub(super) fn pack_dsv41_delta(
     } else {
         None
     };
-    let gpu_packer: Option<GpuAbsVqPacker> = if needs_absvq {
-        #[cfg(any(target_os = "linux", target_os = "windows"))]
-        {
-            match GpuAbsVqPacker::new(0) {
-                Ok(p) => {
-                    eprintln!(
-                        "[pack-delta] using CUDA GPU canonical AbsVQ quantizer (laminar_quant_nvfp4_to_absvq* + laminar_ldlq_*)"
-                    );
-                    Some(p)
-                }
-                Err(err) => {
-                    eprintln!(
-                        "[pack-delta] CUDA GPU AbsVQ quantizer unavailable ({err:#}); falling back to CPU"
-                    );
-                    None
-                }
-            }
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-        {
-            None
-        }
-    } else {
-        None
-    };
+    let gpu_packer = needs_absvq
+        .then(|| open_gpu_packer_logged("pack-delta"))
+        .flatten();
 
     let mut cached_ldlq: Option<(usize, LayerLdlqFactors)> = None;
     let mut tmp_writer = StreamingShardWriter::new(dst_dir)?;
@@ -213,24 +292,20 @@ pub(super) fn pack_dsv41_delta(
             opts.t16_ue4m4_scales,
         )?;
 
-        // Prefix `siphon-delta-...` sorts lexicographically AFTER `model-...` so
-        // `SafetensorsShardIndex::open` always resolves upgraded keys to the delta shard.
-        let delta_fname = format!("siphon-delta-{proj}-layer-{l:02}.safetensors");
-        let delta_path = dst_dir.join(&delta_fname);
-        let (written_names, shard_bytes) =
-            write_pending_to_shard_path(&delta_path, &tmp_writer.pending)?;
-        tmp_writer.pending.clear();
-        tmp_writer.pending_bytes = 0;
-
         // Remove superseded tensor keys for this (layer, proj) before inserting new keys.
         for suf in ["weight", "scale", "weight_scale", "weight_scale_2"] {
             merged_weight_map.remove(&format!("layers.{l}.ffn.experts.{proj}.{suf}"));
         }
-        for name in written_names {
-            merged_weight_map.insert(name, delta_fname.clone());
-        }
-        delta_shard_names.insert(delta_fname);
-        total_delta_written_bytes += shard_bytes;
+        // Prefix `siphon-delta-...` sorts lexicographically AFTER `model-...` so
+        // `SafetensorsShardIndex::open` always resolves upgraded keys to the delta shard.
+        let shard_bytes = flush_named_shard(
+            dst_dir,
+            format!("siphon-delta-{proj}-layer-{l:02}.safetensors"),
+            &mut tmp_writer,
+            &mut merged_weight_map,
+            &mut delta_shard_names,
+            &mut total_delta_written_bytes,
+        )?;
 
         let entry = manifest_layers.entry(l).or_insert(Dsv41LayerQuantSpec {
             w1: target_fmt,
@@ -258,55 +333,8 @@ pub(super) fn pack_dsv41_delta(
         );
     }
 
-    // Hardlink (or re-symlink) unchanged base shards still referenced by `merged_weight_map`.
-    let same_dir = fs::canonicalize(base_dir).ok() == fs::canonicalize(dst_dir).ok();
-    let mut reused_shards: BTreeSet<String> = BTreeSet::new();
-    for fname in merged_weight_map.values() {
-        if delta_shard_names.contains(fname) {
-            continue;
-        }
-        reused_shards.insert(fname.clone());
-    }
-    if !same_dir {
-        for fname in &reused_shards {
-            let p = Path::new(fname);
-            if p.is_absolute() {
-                continue;
-            }
-            let src_shard = base_dir.join(fname);
-            let dst_shard = dst_dir.join(fname);
-            if src_shard.exists() || src_shard.symlink_metadata().is_ok() {
-                hardlink_or_symlink_shard(&src_shard, &dst_shard)?;
-            }
-        }
-    }
-
-    // Compute total_size across all referenced shards in dst_dir.
-    let mut total_index_size = 0u64;
-    let unique_shards: BTreeSet<&String> = merged_weight_map.values().collect();
-    for fname in unique_shards {
-        let p = Path::new(fname);
-        let full = if p.is_absolute() {
-            p.to_path_buf()
-        } else {
-            dst_dir.join(fname)
-        };
-        if let Ok(meta) = fs::metadata(&full) {
-            total_index_size += meta.len();
-        }
-    }
-
-    let index = IndexFile {
-        metadata: IndexMetadata {
-            total_size: total_index_size,
-        },
-        weight_map: merged_weight_map,
-    };
-    let num_tensors = index.weight_map.len();
-    fs::write(
-        dst_dir.join("model.safetensors.index.json"),
-        serde_json::to_string_pretty(&index)?,
-    )?;
+    let (num_reused_shards, num_tensors) =
+        finalize_reused_shards_and_index(base_dir, dst_dir, &delta_shard_names, merged_weight_map)?;
 
     let has_t16 = manifest_layers
         .values()
@@ -336,15 +364,12 @@ pub(super) fn pack_dsv41_delta(
         dst_dir.join(DSV41_MANIFEST_FILENAME),
         serde_json::to_string_pretty(&manifest)?,
     )?;
-    if !same_dir {
-        copy_metadata_assets(base_dir, dst_dir)?;
-    }
 
     Ok(Dsv41PackSummary {
         recipe: opts.recipe,
         stage: effective_stage,
         num_shards: delta_shard_names.len(),
-        num_reused_shards: reused_shards.len(),
+        num_reused_shards,
         num_engram_shards: manifest.engram_shards.len(),
         num_tensors,
         total_written_bytes: total_delta_written_bytes,
@@ -374,19 +399,9 @@ pub(super) fn pack_dsv41_repack_mtp_only(
     let base_manifest = Dsv41QuantManifest::load_optional(src_dir)?;
     let src_index = StreamingSourceIndex::open(src_dir)?;
 
-    let mut merged_weight_map: BTreeMap<String, String> = {
-        let index_path = src_dir.join("model.safetensors.index.json");
-        if index_path.is_file() {
-            let text = fs::read_to_string(&index_path)
-                .with_context(|| format!("reading {}", index_path.display()))?;
-            let root: Value = serde_json::from_str(&text)
-                .with_context(|| format!("parsing {}", index_path.display()))?;
-            root.get("weight_map")
-                .and_then(Value::as_object)
-                .ok_or_else(|| anyhow::anyhow!("missing weight_map in {}", index_path.display()))?
-                .iter()
-                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_owned())))
-                .collect()
+    let mut merged_weight_map: BTreeMap<String, String> =
+        if src_dir.join("model.safetensors.index.json").is_file() {
+            read_index_weight_map(src_dir)?
         } else {
             src_index
                 .tensors
@@ -403,8 +418,7 @@ pub(super) fn pack_dsv41_repack_mtp_only(
                     (k.clone(), fname)
                 })
                 .collect()
-        }
-    };
+        };
 
     let mut mtp_keys: Vec<String> = Vec::new();
     let mut max_layer: Option<usize> = None;
@@ -434,29 +448,7 @@ pub(super) fn pack_dsv41_repack_mtp_only(
     fs::create_dir_all(dst_dir)
         .with_context(|| format!("creating MTP repack output directory {}", dst_dir.display()))?;
 
-    let gpu_packer: Option<GpuAbsVqPacker> = {
-        #[cfg(any(target_os = "linux", target_os = "windows"))]
-        {
-            match GpuAbsVqPacker::new(0) {
-                Ok(p) => {
-                    eprintln!(
-                        "[pack-mtp] using CUDA GPU canonical T16 quantizer for mtp.* experts"
-                    );
-                    Some(p)
-                }
-                Err(err) => {
-                    eprintln!(
-                        "[pack-mtp] CUDA GPU quantizer unavailable ({err:#}); falling back to CPU"
-                    );
-                    None
-                }
-            }
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-        {
-            None
-        }
-    };
+    let gpu_packer = open_gpu_packer_logged("pack-mtp");
 
     // Remove all old `mtp.*` entries so obsolete raw-MTP-only shards are not carried over.
     merged_weight_map.retain(|k, _| !k.starts_with("mtp."));
@@ -487,18 +479,14 @@ pub(super) fn pack_dsv41_repack_mtp_only(
             opts.t16_ue4m4_scales,
             false,
         )?;
-        let shard_fname = format!("siphon-mtp-{m:02}.safetensors");
-        let shard_path = dst_dir.join(&shard_fname);
-        let (written_names, shard_bytes) =
-            write_pending_to_shard_path(&shard_path, &tmp_writer.pending)?;
-        tmp_writer.pending.clear();
-        tmp_writer.pending_bytes = 0;
-
-        for name in written_names {
-            merged_weight_map.insert(name, shard_fname.clone());
-        }
-        new_mtp_shards.insert(shard_fname);
-        total_mtp_written_bytes += shard_bytes;
+        let shard_bytes = flush_named_shard(
+            dst_dir,
+            format!("siphon-mtp-{m:02}.safetensors"),
+            &mut tmp_writer,
+            &mut merged_weight_map,
+            &mut new_mtp_shards,
+            &mut total_mtp_written_bytes,
+        )?;
         if packed {
             manifest_mtp_layers.insert(
                 m,
@@ -525,66 +513,18 @@ pub(super) fn pack_dsv41_repack_mtp_only(
             let data = pool.read_tensor_bytes(loc)?;
             tmp_writer.push(name.clone(), loc.dtype.clone(), loc.shape.clone(), data);
         }
-        let shard_fname = "siphon-mtp-misc.safetensors".to_owned();
-        let (written_names, shard_bytes) =
-            write_pending_to_shard_path(&dst_dir.join(&shard_fname), &tmp_writer.pending)?;
-        tmp_writer.pending.clear();
-        tmp_writer.pending_bytes = 0;
-        for name in written_names {
-            merged_weight_map.insert(name, shard_fname.clone());
-        }
-        new_mtp_shards.insert(shard_fname);
-        total_mtp_written_bytes += shard_bytes;
+        let _ = flush_named_shard(
+            dst_dir,
+            "siphon-mtp-misc.safetensors".to_owned(),
+            &mut tmp_writer,
+            &mut merged_weight_map,
+            &mut new_mtp_shards,
+            &mut total_mtp_written_bytes,
+        )?;
     }
 
-    // Hardlink (or re-symlink) ONLY the unchanged non-MTP shards still referenced by weight_map.
-    let same_dir = fs::canonicalize(src_dir).ok() == fs::canonicalize(dst_dir).ok();
-    let mut reused_shards: BTreeSet<String> = BTreeSet::new();
-    for fname in merged_weight_map.values() {
-        if new_mtp_shards.contains(fname) {
-            continue;
-        }
-        reused_shards.insert(fname.clone());
-    }
-    if !same_dir {
-        for fname in &reused_shards {
-            let p = Path::new(fname);
-            if p.is_absolute() {
-                continue;
-            }
-            let src_shard = src_dir.join(fname);
-            let dst_shard = dst_dir.join(fname);
-            if src_shard.exists() || src_shard.symlink_metadata().is_ok() {
-                hardlink_or_symlink_shard(&src_shard, &dst_shard)?;
-            }
-        }
-    }
-
-    let mut total_index_size = 0u64;
-    let unique_shards: BTreeSet<&String> = merged_weight_map.values().collect();
-    for fname in unique_shards {
-        let p = Path::new(fname);
-        let full = if p.is_absolute() {
-            p.to_path_buf()
-        } else {
-            dst_dir.join(fname)
-        };
-        if let Ok(meta) = fs::metadata(&full) {
-            total_index_size += meta.len();
-        }
-    }
-
-    let index = IndexFile {
-        metadata: IndexMetadata {
-            total_size: total_index_size,
-        },
-        weight_map: merged_weight_map,
-    };
-    let num_tensors = index.weight_map.len();
-    fs::write(
-        dst_dir.join("model.safetensors.index.json"),
-        serde_json::to_string_pretty(&index)?,
-    )?;
+    let (num_reused_shards, num_tensors) =
+        finalize_reused_shards_and_index(src_dir, dst_dir, &new_mtp_shards, merged_weight_map)?;
 
     let (recipe_str, moe_group_shift, contiguous_moe_slabs, stage, layers, engram_shards, gain_str) =
         match base_manifest {
@@ -628,15 +568,12 @@ pub(super) fn pack_dsv41_repack_mtp_only(
         dst_dir.join(DSV41_MANIFEST_FILENAME),
         serde_json::to_string_pretty(&manifest)?,
     )?;
-    if !same_dir {
-        copy_metadata_assets(src_dir, dst_dir)?;
-    }
 
     Ok(Dsv41PackSummary {
         recipe,
         stage,
         num_shards: new_mtp_shards.len(),
-        num_reused_shards: reused_shards.len(),
+        num_reused_shards,
         num_engram_shards: manifest.engram_shards.len(),
         num_tensors,
         total_written_bytes: total_mtp_written_bytes,
@@ -646,7 +583,6 @@ pub(super) fn pack_dsv41_repack_mtp_only(
 
 #[expect(
     clippy::too_many_arguments,
-    clippy::too_many_lines,
     reason = "copies/quantizes non-expert mtp.{m}.* and quantizes mtp.{m}.ffn.experts.* to T16 slabs into StreamingShardWriter"
 )]
 pub(super) fn pack_mtp_layer_into_writer(
@@ -675,68 +611,15 @@ pub(super) fn pack_mtp_layer_into_writer(
     };
     if quant_dense_nvfp4 {
         for name in non_expert_keys {
-            if !is_mtp_nvfp4_target(name) {
-                continue;
-            }
-            let prefix = name.trim_end_matches(".weight");
-            let scale_key = format!("{prefix}.scale");
-            let w_loc = &src_index.tensors[name];
-            if w_loc.shape.len() != 2 || !w_loc.shape[1].is_multiple_of(16) {
-                continue;
-            }
-            let out_dim = w_loc.shape[0];
-            let in_dim = w_loc.shape[1];
-            let w_bytes = pool.read_tensor_bytes(w_loc)?;
-            let lin = match w_loc.dtype.as_str() {
-                "F8_E4M3" | "U8" if src_index.tensors.contains_key(&scale_key) => {
-                    let s_bytes = pool.read_tensor_bytes(&src_index.tensors[&scale_key])?;
-                    skipped_scales.insert(scale_key);
-                    siphon_runtime::dsv41::Dsv41LinearWeight::Fp8B32Ue8m0 {
-                        weight: w_bytes,
-                        scale: s_bytes,
-                        out_dim,
-                        in_dim,
-                    }
-                }
-                "BF16" => siphon_runtime::dsv41::Dsv41LinearWeight::Bf16 {
-                    data: w_bytes
-                        .as_chunks::<2>()
-                        .0
-                        .iter()
-                        .map(|c| u16::from_le_bytes(*c))
-                        .collect(),
-                    out_dim,
-                    in_dim,
-                },
-                _ => continue,
-            };
-            if let siphon_runtime::dsv41::Dsv41LinearWeight::Nvfp4 {
-                weight,
-                scale,
-                gs2,
-                out_dim,
-                in_dim,
-            } = crate::dsv41_eval::quantize_linear_to_nvfp4(&lin)?
-            {
-                skipped_scales.insert(name.clone());
-                writer.push(
-                    format!("{prefix}.weight"),
-                    "U8".to_owned(),
-                    vec![out_dim, in_dim / 2],
-                    weight,
-                );
-                writer.push(
-                    format!("{prefix}.weight_scale"),
-                    "F8_E4M3".to_owned(),
-                    vec![out_dim, in_dim / 16],
-                    scale,
-                );
-                writer.push(
-                    format!("{prefix}.weight_scale_2"),
-                    "F32".to_owned(),
-                    vec![1],
-                    gs2.to_le_bytes().to_vec(),
-                );
+            if is_mtp_nvfp4_target(name) {
+                crate::t16_pack::try_push_dense_nvfp4(
+                    name,
+                    src_index,
+                    &mut pool,
+                    writer,
+                    None,
+                    &mut skipped_scales,
+                )?;
             }
         }
     }

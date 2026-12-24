@@ -13,7 +13,6 @@
 //! - [`dsv41_eval`]: Zero-bandwidth 1-layer-at-a-time streaming PPL/KL quantization evaluator,
 //!   sensitivity profiler, knapsack solver, and drafter quant evaluator.
 //! - [`dsv41_eora`]: Closed-form EoRA residual adapters and frequency-tiered LM-head probe.
-//! - [`dsv41_repack`]: Zero-recompute DeepSeek-V4.1 checkpoint repacker.
 //! - [`mistral5_pack`]: Mistral 5 (`NemoChonk`) offline checkpoint packer.
 
 pub mod dsv41_eora;
@@ -24,6 +23,7 @@ pub(crate) mod dsv41_ldlq_gpu;
 pub mod dsv41_ldlq_linalg;
 pub mod dsv41_ldlq_post;
 pub mod dsv41_pack;
-pub mod dsv41_repack;
+mod mistral5_ldlq;
 pub mod mistral5_pack;
+pub(crate) mod streaming_io;
 pub mod t16_pack;

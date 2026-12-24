@@ -12,6 +12,7 @@ use half::bf16;
 
 use super::{
     Arch, DFLASH2_SLOTS, Draft, DraftRings, EPS, Matrix, QuantizedFc, QuantizedWeight, STEPS,
+    copy_ring_spans,
 };
 use crate::{
     DeviceIn,
@@ -632,12 +633,6 @@ impl Draft {
             .extra_slots
             .get(slot - 1)
             .with_context(|| format!("no DFlash 2 rings for slot {slot}"))?;
-        ensure!(
-            rings.layers == caches.len(),
-            "the copies have {} layers, the draft {}",
-            rings.layers,
-            caches.len()
-        );
         let dev_spans: Vec<_> = caches
             .iter()
             .flat_map(|c| {
@@ -647,27 +642,14 @@ impl Draft {
                 ]
             })
             .collect();
-        ensure!(
-            dev_spans.len() == rings.spans.len(),
-            "the copies have {} spans, the draft {}",
-            rings.spans.len(),
-            dev_spans.len()
-        );
-        for (src, &(off, len)) in dev_spans.iter().zip(&rings.spans) {
-            ensure!(src.bytes == len, "the draft ring buffer sizes differ");
-            // SAFETY: `rings._buf` is a live pinned host allocation sized for `off + len`
-            // and `src.ptr` is a valid device slice; `stream` orders all accesses.
-            unsafe {
-                cudarc::driver::sys::cuMemcpyDtoHAsync_v2(
-                    (rings.base + off) as *mut std::ffi::c_void,
-                    src.ptr,
-                    len,
-                    stream.cu_stream(),
-                )
-            }
-            .result()
-            .context("saving slot draft rings to pinned host memory")?;
-        }
+        copy_ring_spans(
+            stream,
+            &dev_spans,
+            caches.len(),
+            rings,
+            true,
+            "saving slot draft rings to pinned host memory",
+        )?;
         rings.committed = b.extra_committed[slot - 1];
         Ok(())
     }
@@ -691,12 +673,6 @@ impl Draft {
             .extra_slots
             .get_mut(slot - 1)
             .with_context(|| format!("no DFlash 2 rings for slot {slot}"))?;
-        ensure!(
-            rings.layers == caches.len(),
-            "the copies have {} layers, the draft {}",
-            rings.layers,
-            caches.len()
-        );
         let dev_spans: Vec<_> = caches
             .iter()
             .flat_map(|c| {
@@ -706,27 +682,14 @@ impl Draft {
                 ]
             })
             .collect();
-        ensure!(
-            dev_spans.len() == rings.spans.len(),
-            "the copies have {} spans, the draft {}",
-            rings.spans.len(),
-            dev_spans.len()
-        );
-        for (dst, &(off, len)) in dev_spans.iter().zip(&rings.spans) {
-            ensure!(dst.bytes == len, "the draft ring buffer sizes differ");
-            // SAFETY: `rings._buf` is a live pinned host allocation sized for `off + len`
-            // and `dst.ptr` is a valid device slice; `stream` orders all accesses.
-            unsafe {
-                cudarc::driver::sys::cuMemcpyHtoDAsync_v2(
-                    dst.ptr,
-                    (rings.base + off) as *const std::ffi::c_void,
-                    len,
-                    stream.cu_stream(),
-                )
-            }
-            .result()
-            .context("restoring slot draft rings from pinned host memory")?;
-        }
+        copy_ring_spans(
+            stream,
+            &dev_spans,
+            caches.len(),
+            rings,
+            false,
+            "restoring slot draft rings from pinned host memory",
+        )?;
         b.extra_committed[slot - 1] = rings.committed;
         Ok(())
     }
@@ -922,20 +885,6 @@ impl Draft {
             .as_ref()
             .context("no batched DFlash 2 round has run")?;
         Ok(b.confidence.slice(..seqs * steps))
-    }
-
-    /// Confidences `[seqs * steps]` of the last batched DFlash 2 round, read to host.
-    pub fn batch_confidences(
-        &self,
-        stream: &Arc<CudaStream>,
-        seqs: usize,
-        steps: usize,
-    ) -> anyhow::Result<Vec<f32>> {
-        let b = self
-            .batch
-            .as_ref()
-            .context("no batched DFlash 2 round has run")?;
-        Ok(stream.clone_dtoh(&b.confidence.slice(..seqs * steps))?)
     }
 
     /// Uploads `cache_table` (when `(slots, padded_seqs)` changed) and `races` (when
@@ -1199,6 +1148,29 @@ impl Draft {
         )?;
 
         // 3. Five DFlash 2 layers over `bm = seqs * 8` rows.
+        let run_conv = |conv: &ConvWeights,
+                        h_buf: &CudaSlice<bf16>,
+                        coef_buf: &mut CudaSlice<bf16>,
+                        out_buf: &mut CudaSlice<bf16>|
+         -> anyhow::Result<()> {
+            let h_view = h_buf.slice(..bm * HIDDEN);
+            let mut coef_out = coef_buf.slice_mut(..bm * CONV_COEFFICIENTS);
+            lr.run(
+                stream,
+                &mut [RowsProduct::bf16(&conv.projection, &h_view, &mut coef_out)],
+                bm,
+                Start::Early,
+            )?;
+            k.conv_batch(
+                stream,
+                &h_buf.slice(..bm * HIDDEN),
+                &coef_buf.slice(..bm * CONV_COEFFICIENTS),
+                0,
+                &conv.base,
+                &mut out_buf.slice_mut(..bm * HIDDEN),
+                seqs,
+            )
+        };
         let mut pending: Option<&ConvWeights> = None;
         for (layer, lw) in weights.layers.iter().enumerate() {
             if layer == 0 {
@@ -1225,51 +1197,30 @@ impl Draft {
                 )?;
             }
             let f = self.backbone.as_ref().map(|bb| bb.layer(layer));
-            // Attention input conv.
-            {
-                let h_view = b.h.slice(..bm * HIDDEN);
-                let mut coef_out = b.coef_attention.slice_mut(..bm * CONV_COEFFICIENTS);
-                lr.run(
-                    stream,
-                    &mut [RowsProduct::bf16(
-                        &lw.attention_conv.projection,
-                        &h_view,
-                        &mut coef_out,
-                    )],
-                    bm,
-                    Start::Early,
-                )?;
-            }
-            k.conv_batch(
-                stream,
-                &b.h.slice(..bm * HIDDEN),
-                &b.coef_attention.slice(..bm * CONV_COEFFICIENTS),
-                0,
-                &lw.attention_conv.base,
-                &mut b.conv.slice_mut(..bm * HIDDEN),
-                seqs,
-            )?;
+            run_conv(&lw.attention_conv, &b.h, &mut b.coef_attention, &mut b.conv)?;
             // Q, K, V projections.
-            {
-                let conv_in = b.conv.slice(..bm * HIDDEN);
-                let q_out = b.q.slice_mut(..bm * q_width);
-                let k_out = b.k.slice_mut(..bm * KV_WIDTH);
-                let v_out = b.v.slice_mut(..bm * KV_WIDTH);
-                run_rows_products(
-                    lr,
-                    lfp8,
-                    &mut b.dense,
-                    fp8_dense,
-                    stream,
-                    &conv_in,
-                    bm,
-                    &mut [
-                        (lw.q.as_ref(), f.map(|f| f.q), q_out),
-                        (lw.k.as_ref(), f.map(|f| f.k), k_out),
-                        (lw.v.as_ref(), f.map(|f| f.v), v_out),
-                    ],
-                )?;
-            }
+            run_rows_products(
+                lr,
+                lfp8,
+                &mut b.dense,
+                fp8_dense,
+                stream,
+                &b.conv.slice(..bm * HIDDEN),
+                bm,
+                &mut [
+                    (lw.q.as_ref(), f.map(|f| f.q), b.q.slice_mut(..bm * q_width)),
+                    (
+                        lw.k.as_ref(),
+                        f.map(|f| f.k),
+                        b.k.slice_mut(..bm * KV_WIDTH),
+                    ),
+                    (
+                        lw.v.as_ref(),
+                        f.map(|f| f.v),
+                        b.v.slice_mut(..bm * KV_WIDTH),
+                    ),
+                ],
+            )?;
             // RoPE + KV ring store + batched G=4 sliding attention.
             k.block_rope_store_batch(
                 stream,
@@ -1306,22 +1257,17 @@ impl Draft {
                 &mut b.attention,
                 &mut b.attn.slice_mut(..bm * q_width),
             )?;
-            // O projection.
-            {
-                let attn_in = b.attn.slice(..bm * q_width);
-                let o_out = b.o.slice_mut(..bm * HIDDEN);
-                run_rows_products(
-                    lr,
-                    lfp8,
-                    &mut b.dense,
-                    fp8_dense,
-                    stream,
-                    &attn_in,
-                    bm,
-                    &mut [(lw.o.as_ref(), f.map(|f| f.o), o_out)],
-                )?;
-            }
-            // Attention output conv + residual + post_attention_norm.
+            // O projection + attention output conv + residual + post_attention_norm.
+            run_rows_products(
+                lr,
+                lfp8,
+                &mut b.dense,
+                fp8_dense,
+                stream,
+                &b.attn.slice(..bm * q_width),
+                bm,
+                &mut [(lw.o.as_ref(), f.map(|f| f.o), b.o.slice_mut(..bm * HIDDEN))],
+            )?;
             k.conv_add_rms_norm_batch(
                 stream,
                 &b.o.slice(..bm * HIDDEN),
@@ -1333,69 +1279,49 @@ impl Draft {
                 seqs,
                 EPS,
             )?;
-            // MLP input conv.
-            {
-                let h_view = b.h.slice(..bm * HIDDEN);
-                let mut coef_out = b.coef_mlp.slice_mut(..bm * CONV_COEFFICIENTS);
-                lr.run(
-                    stream,
-                    &mut [RowsProduct::bf16(
-                        &lw.mlp_conv.projection,
-                        &h_view,
-                        &mut coef_out,
-                    )],
-                    bm,
-                    Start::Early,
-                )?;
-            }
-            k.conv_batch(
-                stream,
-                &b.h.slice(..bm * HIDDEN),
-                &b.coef_mlp.slice(..bm * CONV_COEFFICIENTS),
-                0,
-                &lw.mlp_conv.base,
-                &mut b.conv.slice_mut(..bm * HIDDEN),
-                seqs,
-            )?;
+            run_conv(&lw.mlp_conv, &b.h, &mut b.coef_mlp, &mut b.conv)?;
             // Gate + Up projections, SiLU*mul, Down projection.
-            {
-                let conv_in = b.conv.slice(..bm * HIDDEN);
-                let gate_out = b.gate.slice_mut(..bm * mlp_width);
-                let up_out = b.up.slice_mut(..bm * mlp_width);
-                run_rows_products(
-                    lr,
-                    lfp8,
-                    &mut b.dense,
-                    fp8_dense,
-                    stream,
-                    &conv_in,
-                    bm,
-                    &mut [
-                        (lw.gate.as_ref(), f.map(|f| f.gate), gate_out),
-                        (lw.up.as_ref(), f.map(|f| f.up), up_out),
-                    ],
-                )?;
-            }
+            run_rows_products(
+                lr,
+                lfp8,
+                &mut b.dense,
+                fp8_dense,
+                stream,
+                &b.conv.slice(..bm * HIDDEN),
+                bm,
+                &mut [
+                    (
+                        lw.gate.as_ref(),
+                        f.map(|f| f.gate),
+                        b.gate.slice_mut(..bm * mlp_width),
+                    ),
+                    (
+                        lw.up.as_ref(),
+                        f.map(|f| f.up),
+                        b.up.slice_mut(..bm * mlp_width),
+                    ),
+                ],
+            )?;
             k.silu_mul_rows(
                 stream,
                 &b.gate.slice(..bm * mlp_width),
                 &b.up.slice(..bm * mlp_width),
                 &mut b.act.slice_mut(..bm * mlp_width),
             )?;
-            {
-                let act_in = b.act.slice(..bm * mlp_width);
-                let mlp_out = b.mlp.slice_mut(..bm * HIDDEN);
-                run_rows_products(
-                    lr,
-                    lfp8,
-                    &mut b.dense,
-                    fp8_dense,
-                    stream,
-                    &act_in,
-                    bm,
-                    &mut [(lw.down.as_ref(), f.map(|f| f.down), mlp_out)],
-                )?;
-            }
+            run_rows_products(
+                lr,
+                lfp8,
+                &mut b.dense,
+                fp8_dense,
+                stream,
+                &b.act.slice(..bm * mlp_width),
+                bm,
+                &mut [(
+                    lw.down.as_ref(),
+                    f.map(|f| f.down),
+                    b.mlp.slice_mut(..bm * HIDDEN),
+                )],
+            )?;
             pending = Some(&lw.mlp_conv);
         }
         // Final MLP output conv + residual + final norm into `y`.
@@ -1423,27 +1349,18 @@ impl Draft {
         )?;
         let head = self.head.as_ref();
         let list = head.and_then(|h| h.shortlist.as_ref());
-        let rows = match list {
-            Some(list) => list.capacity(),
-            None => self.vocab,
-        };
+        let rows = list.map_or(self.vocab, super::Shortlist::capacity);
         let ld = rows;
         {
             let y_in = b.y_steps.slice(..sm * HIDDEN);
             let mut base_out = b.base.slice_mut(..sm * ld);
             match head.and_then(|h| h.lm.as_ref()) {
-                None => {
-                    let lm = self.head_copy.as_ref().unwrap_or(shared.lm_head);
+                None | Some(Matrix::Bf16(_)) => {
+                    let lm = match head.and_then(|h| h.lm.as_ref()) {
+                        Some(Matrix::Bf16(w)) => w,
+                        _ => self.head_copy.as_ref().unwrap_or(shared.lm_head),
+                    };
                     let w = lm.slice(..rows * HIDDEN);
-                    lr.run(
-                        stream,
-                        &mut [RowsProduct::bf16(&w, &y_in, &mut base_out)],
-                        sm,
-                        Start::Early,
-                    )?;
-                }
-                Some(Matrix::Bf16(w)) => {
-                    let w = w.slice(..rows * HIDDEN);
                     lr.run(
                         stream,
                         &mut [RowsProduct::bf16(&w, &y_in, &mut base_out)],

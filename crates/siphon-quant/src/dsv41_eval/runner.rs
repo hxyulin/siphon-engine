@@ -3,15 +3,8 @@
 use anyhow::{Result, ensure};
 
 use super::{
-    DenseQuantMode, Dsv41EvalQuantOverride,
-    quant_sim::{
-        detect_active_experts, quantize_expert_slab_on_the_fly_with_cfg, simulate_linear_nvfp4,
-        simulate_linear_t16k8,
-    },
-};
-use crate::{
-    dsv41_ldlq::{Dsv41LdlqConfig, LdlqExpertProj, collect_layer_ldlq_factors_with_config},
-    dsv41_pack::AutoAbsVqQuantizer,
+    DenseQuantMode,
+    quant_sim::{detect_active_experts, simulate_linear_nvfp4, simulate_linear_t16k8},
 };
 use siphon_runtime::{
     dsv41::{
@@ -79,6 +72,24 @@ pub(super) struct StreamingDsv41Runner {
     active_index_k: Vec<f32>,
     active_topk_idxs: Vec<Vec<usize>>,
     active_candidates: Vec<Vec<bool>>,
+}
+
+fn par_token_chunks_mut<T: Send, F>(buf: &mut [T], seq_len: usize, stride: usize, f: F)
+where
+    F: Fn(usize, usize, &mut [T]) + Sync,
+{
+    let n_threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(seq_len.max(1));
+    let chunk_t = seq_len.div_ceil(n_threads);
+    let f_ref = &f;
+    std::thread::scope(|scope| {
+        for (tid, chunk) in buf.chunks_mut(chunk_t * stride).enumerate() {
+            let start_t = tid * chunk_t;
+            let take = chunk.len() / stride;
+            scope.spawn(move || f_ref(start_t, take, chunk));
+        }
+    });
 }
 
 impl StreamingDsv41Runner {
@@ -149,95 +160,6 @@ impl StreamingDsv41Runner {
             active_topk_idxs: vec![Vec::new(); seq_len],
             active_candidates: vec![Vec::new(); seq_len],
         })
-    }
-
-    /// Executes one backbone layer `lw` across all `seq_len` tokens with optional on-the-fly
-    /// quantization (including Hybrid Hessian LDLQ), updating `self.h`, `self.pre_mix`, and
-    /// active shared KV/indexer state.
-    pub(super) fn run_layer(
-        &mut self,
-        cfg: &Dsv41Config,
-        lw: &mut Dsv41LayerWeights,
-        quant_override: Option<&Dsv41EvalQuantOverride>,
-        auto_quant: &AutoAbsVqQuantizer,
-        ldlq_cfg: &Dsv41LdlqConfig,
-    ) -> Result<()> {
-        let layer_id = lw.layer_id;
-        match quant_override.map_or(DenseQuantMode::Fp8, Dsv41EvalQuantOverride::dense_mode) {
-            DenseQuantMode::Fp8 => {}
-            DenseQuantMode::Nvfp4 => {
-                lw.attn.wq_b = simulate_linear_nvfp4(&lw.attn.wq_b);
-                lw.attn.wo_a = simulate_linear_nvfp4(&lw.attn.wo_a);
-                lw.attn.wo_b = simulate_linear_nvfp4(&lw.attn.wo_b);
-                lw.ffn.shared_w1 = simulate_linear_nvfp4(&lw.ffn.shared_w1);
-                lw.ffn.shared_w2 = simulate_linear_nvfp4(&lw.ffn.shared_w2);
-                lw.ffn.shared_w3 = simulate_linear_nvfp4(&lw.ffn.shared_w3);
-            }
-            DenseQuantMode::T16K8 => {
-                lw.attn.wq_b = simulate_linear_t16k8(&lw.attn.wq_b);
-                lw.attn.wo_a = simulate_linear_t16k8(&lw.attn.wo_a);
-                lw.attn.wo_b = simulate_linear_t16k8(&lw.attn.wo_b);
-                lw.ffn.shared_w1 = simulate_linear_t16k8(&lw.ffn.shared_w1);
-                lw.ffn.shared_w2 = simulate_linear_t16k8(&lw.ffn.shared_w2);
-                lw.ffn.shared_w3 = simulate_linear_t16k8(&lw.ffn.shared_w3);
-            }
-        }
-        let pre = self.run_layer_pre_moe(cfg, lw, None)?;
-        if let Some(ov) = quant_override
-            && let Some((w1_f, w3_f, w2_f, gs)) =
-                ov.layer_moe_formats(layer_id, cfg.num_hidden_layers)
-        {
-            let use_ldlq = ldlq_cfg.enabled || ov.uses_ldlq();
-            let needs_ldlq = use_ldlq
-                && [w1_f, w3_f, w2_f]
-                    .iter()
-                    .any(|&f| f.rotated_chunk_bytes().is_some());
-            let ldlq_factors = if needs_ldlq {
-                let cal_len = self.seq_len.min(ldlq_cfg.cal_tokens.max(1));
-                Some(collect_layer_ldlq_factors_with_config(
-                    cfg,
-                    lw,
-                    &pre.x_in[..cal_len * cfg.hidden_size],
-                    cal_len,
-                    ldlq_cfg,
-                    Some(&pre.active_mask),
-                ))
-            } else {
-                None
-            };
-            let q_w1 = quantize_expert_slab_on_the_fly_with_cfg(
-                &lw.ffn.experts_w1,
-                w1_f,
-                gs,
-                auto_quant,
-                Some(&pre.active_mask),
-                ldlq_factors.as_ref().map(|f| (LdlqExpertProj::W1, f)),
-                ldlq_cfg,
-            )?;
-            let q_w3 = quantize_expert_slab_on_the_fly_with_cfg(
-                &lw.ffn.experts_w3,
-                w3_f,
-                gs,
-                auto_quant,
-                Some(&pre.active_mask),
-                ldlq_factors.as_ref().map(|f| (LdlqExpertProj::W3, f)),
-                ldlq_cfg,
-            )?;
-            let q_w2 = quantize_expert_slab_on_the_fly_with_cfg(
-                &lw.ffn.experts_w2,
-                w2_f,
-                gs,
-                auto_quant,
-                Some(&pre.active_mask),
-                ldlq_factors.as_ref().map(|f| (LdlqExpertProj::W2, f)),
-                ldlq_cfg,
-            )?;
-            lw.ffn.experts_w1 = q_w1;
-            lw.ffn.experts_w3 = q_w3;
-            lw.ffn.experts_w2 = q_w2;
-        }
-        self.run_layer_moe(cfg, &lw.ffn, layer_id, pre);
-        Ok(())
     }
 
     /// Runs Engram + Attention + Post-Attn + FFN pre-norm + router active-expert detection on CPU
@@ -623,87 +545,67 @@ impl StreamingDsv41Runner {
 
         // 4. Sparse attention + inverse RoPE + grouped wo_a/wo_b + hc_post (parallel over tokens).
         let mut h_next = vec![0.0_f32; seq_len * hc * d];
-        {
-            let h_ref = &self.h;
-            let q_ref = &query_all;
-            let swa_ref = &swa_kv_all;
-            let comp_ref = &self.active_compress_kv;
-            let topk_ref = &self.active_topk_idxs;
-            let apo_ref = &attn_posts;
-            let ac_ref = &attn_combs;
-            let lw_ref = lw;
-
-            std::thread::scope(|scope| {
-                let mut hn_rem = h_next.as_mut_slice();
-                let mut t0 = 0usize;
-                while t0 < seq_len {
-                    let take = chunk_t.min(seq_len - t0);
-                    let (hn_c, hn_n) = hn_rem.split_at_mut(take * hc * d);
-                    hn_rem = hn_n;
-                    let start_t = t0;
-                    t0 += take;
-                    scope.spawn(move || {
-                        let mut attn_o = vec![0.0_f32; nh * hd];
-                        let mut sub_out = vec![0.0_f32; d];
-                        for lt in 0..take {
-                            let pos = start_t + lt;
-                            let win_valid = (pos + 1).min(win);
-                            let comp_picks: &[usize] = if ratio > 0 { &topk_ref[pos] } else { &[] };
-                            let mut key_slices: Vec<&[f32]> =
-                                Vec::with_capacity(win_valid + comp_picks.len());
-                            // Match Dsv41CpuEngine's exact ring-buffer slot order 0..win_valid!
-                            for s in 0..win_valid {
-                                let src_pos = if pos < win {
-                                    s
-                                } else {
-                                    // Most recent position <= pos with (p % win) == s.
-                                    let rem = pos % win;
-                                    if s <= rem {
-                                        pos - (rem - s)
-                                    } else {
-                                        pos - (win - (s - rem))
-                                    }
-                                };
-                                key_slices.push(&swa_ref[src_pos * hd..(src_pos + 1) * hd]);
-                            }
-                            for &c_idx in comp_picks {
-                                key_slices.push(&comp_ref[c_idx * hd..(c_idx + 1) * hd]);
-                            }
-                            sparse_attn_single_token(
-                                &q_ref[pos * nh * hd..(pos + 1) * nh * hd],
-                                nh,
-                                hd,
-                                &key_slices,
-                                &lw_ref.attn.attn_sink,
-                                scale,
-                                &mut attn_o,
-                            );
-                            grouped_wo_a_wo_b(
-                                &mut attn_o,
-                                nh,
-                                hd,
-                                inv_freq,
-                                pos,
-                                cfg.o_groups,
-                                cfg.o_lora_rank,
-                                o_proj_first,
-                                o_proj_second,
-                                &mut sub_out,
-                            );
-                            hc_post(
-                                &sub_out,
-                                &h_ref[pos * hc * d..(pos + 1) * hc * d],
-                                &apo_ref[pos * hc..(pos + 1) * hc],
-                                &ac_ref[pos * hc * hc..(pos + 1) * hc * hc],
-                                hc,
-                                d,
-                                &mut hn_c[lt * hc * d..(lt + 1) * hc * d],
-                            );
+        par_token_chunks_mut(&mut h_next, seq_len, hc * d, |start_t, take, hn_c| {
+            let mut attn_o = vec![0.0_f32; nh * hd];
+            let mut sub_out = vec![0.0_f32; d];
+            for lt in 0..take {
+                let pos = start_t + lt;
+                let win_valid = (pos + 1).min(win);
+                let comp_picks: &[usize] = if ratio > 0 {
+                    &self.active_topk_idxs[pos]
+                } else {
+                    &[]
+                };
+                let mut key_slices: Vec<&[f32]> = Vec::with_capacity(win_valid + comp_picks.len());
+                // Match Dsv41CpuEngine's exact ring-buffer slot order 0..win_valid!
+                for s in 0..win_valid {
+                    let src_pos = if pos < win {
+                        s
+                    } else {
+                        let rem = pos % win;
+                        if s <= rem {
+                            pos - (rem - s)
+                        } else {
+                            pos - (win - (s - rem))
                         }
-                    });
+                    };
+                    key_slices.push(&swa_kv_all[src_pos * hd..(src_pos + 1) * hd]);
                 }
-            });
-        }
+                for &c_idx in comp_picks {
+                    key_slices.push(&self.active_compress_kv[c_idx * hd..(c_idx + 1) * hd]);
+                }
+                sparse_attn_single_token(
+                    &query_all[pos * nh * hd..(pos + 1) * nh * hd],
+                    nh,
+                    hd,
+                    &key_slices,
+                    &lw.attn.attn_sink,
+                    scale,
+                    &mut attn_o,
+                );
+                grouped_wo_a_wo_b(
+                    &mut attn_o,
+                    nh,
+                    hd,
+                    inv_freq,
+                    pos,
+                    cfg.o_groups,
+                    cfg.o_lora_rank,
+                    o_proj_first,
+                    o_proj_second,
+                    &mut sub_out,
+                );
+                hc_post(
+                    &sub_out,
+                    &self.h[pos * hc * d..(pos + 1) * hc * d],
+                    &attn_posts[pos * hc..(pos + 1) * hc],
+                    &attn_combs[pos * hc * hc..(pos + 1) * hc * hc],
+                    hc,
+                    d,
+                    &mut hn_c[lt * hc * d..(lt + 1) * hc * d],
+                );
+            }
+        });
         std::mem::swap(&mut self.h, &mut h_next);
 
         // 5. FFN/MoE pre-norm + router detection -> optional on-the-fly MoE quantization -> parallel MoE!
@@ -751,58 +653,35 @@ impl StreamingDsv41Runner {
         layer_id: usize,
         pre: CpuPreMoeState,
     ) {
-        let seq_len = self.seq_len;
-        let d = cfg.hidden_size;
-        let hc = cfg.hc_mult;
+        let (seq_len, d, hc) = (self.seq_len, cfg.hidden_size, cfg.hc_mult);
         let (_, topk_exp) = cfg.moe_counts_for_layer(layer_id);
-        let n_threads = std::thread::available_parallelism()
-            .map_or(1, std::num::NonZeroUsize::get)
-            .min(seq_len.max(1));
-        let chunk_t = seq_len.div_ceil(n_threads);
         let mut h_next = vec![0.0_f32; seq_len * hc * d];
-        {
-            let h_ref = &self.h;
-            let x_ref = &pre.x_in;
-            let fpo_ref = &pre.ffn_posts;
-            let fc_ref = &pre.ffn_combs;
-            std::thread::scope(|scope| {
-                let mut hn_rem = h_next.as_mut_slice();
-                let mut t0 = 0usize;
-                while t0 < seq_len {
-                    let take = chunk_t.min(seq_len - t0);
-                    let (hn_c, hn_n) = hn_rem.split_at_mut(take * hc * d);
-                    hn_rem = hn_n;
-                    let start_t = t0;
-                    t0 += take;
-                    scope.spawn(move || {
-                        let mut sub_out = vec![0.0_f32; d];
-                        for lt in 0..take {
-                            let pos = start_t + lt;
-                            moe_forward_token(
-                                &x_ref[pos * d..(pos + 1) * d],
-                                ffn,
-                                topk_exp,
-                                cfg.scoring_func,
-                                cfg.gate_temp,
-                                cfg.norm_topk_prob,
-                                cfg.routed_scaling_factor,
-                                cfg.swiglu_limit,
-                                &mut sub_out,
-                            );
-                            hc_post(
-                                &sub_out,
-                                &h_ref[pos * hc * d..(pos + 1) * hc * d],
-                                &fpo_ref[pos * hc..(pos + 1) * hc],
-                                &fc_ref[pos * hc * hc..(pos + 1) * hc * hc],
-                                hc,
-                                d,
-                                &mut hn_c[lt * hc * d..(lt + 1) * hc * d],
-                            );
-                        }
-                    });
-                }
-            });
-        }
+        par_token_chunks_mut(&mut h_next, seq_len, hc * d, |start_t, take, hn_c| {
+            let mut sub_out = vec![0.0_f32; d];
+            for lt in 0..take {
+                let pos = start_t + lt;
+                moe_forward_token(
+                    &pre.x_in[pos * d..(pos + 1) * d],
+                    ffn,
+                    topk_exp,
+                    cfg.scoring_func,
+                    cfg.gate_temp,
+                    cfg.norm_topk_prob,
+                    cfg.routed_scaling_factor,
+                    cfg.swiglu_limit,
+                    &mut sub_out,
+                );
+                hc_post(
+                    &sub_out,
+                    &self.h[pos * hc * d..(pos + 1) * hc * d],
+                    &pre.ffn_posts[pos * hc..(pos + 1) * hc],
+                    &pre.ffn_combs[pos * hc * hc..(pos + 1) * hc * hc],
+                    hc,
+                    d,
+                    &mut hn_c[lt * hc * d..(lt + 1) * hc * d],
+                );
+            }
+        });
         std::mem::swap(&mut self.h, &mut h_next);
         self.pre_mix = pre.next_pre_mix;
     }
@@ -813,44 +692,21 @@ impl StreamingDsv41Runner {
         norm_w: &[f32],
         head_w: &Dsv41LinearWeight,
     ) -> Vec<f32> {
-        let seq_len = self.seq_len;
-        let d = cfg.hidden_size;
-        let hc = cfg.hc_mult;
-        let vocab = cfg.vocab_size;
+        let (seq_len, d, hc, vocab) = (self.seq_len, cfg.hidden_size, cfg.hc_mult, cfg.vocab_size);
         let mut logits = vec![0.0_f32; seq_len * vocab];
-
-        let n_threads = std::thread::available_parallelism()
-            .map_or(1, std::num::NonZeroUsize::get)
-            .min(seq_len.max(1));
-        let chunk_t = seq_len.div_ceil(n_threads);
-        let h_ref = &self.h;
-        let pm_ref = &self.pre_mix;
-
-        std::thread::scope(|scope| {
-            let mut l_rem = logits.as_mut_slice();
-            let mut t0 = 0usize;
-            while t0 < seq_len {
-                let take = chunk_t.min(seq_len - t0);
-                let (l_c, l_n) = l_rem.split_at_mut(take * vocab);
-                l_rem = l_n;
-                let start_t = t0;
-                t0 += take;
-                scope.spawn(move || {
-                    let mut collapsed = vec![0.0_f32; d];
-                    let mut normed = vec![0.0_f32; d];
-                    for lt in 0..take {
-                        let pos = start_t + lt;
-                        hc_pre(
-                            &h_ref[pos * hc * d..(pos + 1) * hc * d],
-                            &pm_ref[pos * hc..(pos + 1) * hc],
-                            hc,
-                            d,
-                            &mut collapsed,
-                        );
-                        rms_norm_f32(&collapsed, norm_w, cfg.rms_norm_eps, &mut normed);
-                        head_w.matvec(&normed, &mut l_c[lt * vocab..(lt + 1) * vocab]);
-                    }
-                });
+        par_token_chunks_mut(&mut logits, seq_len, vocab, |start_t, take, l_c| {
+            let (mut collapsed, mut normed) = (vec![0.0_f32; d], vec![0.0_f32; d]);
+            for lt in 0..take {
+                let pos = start_t + lt;
+                hc_pre(
+                    &self.h[pos * hc * d..(pos + 1) * hc * d],
+                    &self.pre_mix[pos * hc..(pos + 1) * hc],
+                    hc,
+                    d,
+                    &mut collapsed,
+                );
+                rms_norm_f32(&collapsed, norm_w, cfg.rms_norm_eps, &mut normed);
+                head_w.matvec(&normed, &mut l_c[lt * vocab..(lt + 1) * vocab]);
             }
         });
         logits

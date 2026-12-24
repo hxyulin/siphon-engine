@@ -18,7 +18,9 @@ use crate::{
         Block256LdlqFactors, Dsv41LdlqConfig, FullDimLdlqFactors, LayerLdlqFactors, LdlqExpertProj,
         apply_comp_rot_cpu,
     },
-    dsv41_ldlq_linalg::{cholesky_panel_lower_f64, cublas_linalg_available, gpu_matmul_f32},
+    dsv41_ldlq_linalg::{
+        cholesky_panel_lower_f64, cublas_linalg_available, gpu_matmul_f32, matmul_f32_auto,
+    },
 };
 use siphon_runtime::{
     absvq::{
@@ -211,53 +213,13 @@ pub fn reconstruct_full_h_rot_f32(factors: &FullDimLdlqFactors) -> Vec<f32> {
         }
     }
 
-    // Build `L^T` and compute `H_rot = L @ L^T` (GPU when available and dim >= 512, else CPU).
     let mut lt = vec![0.0_f32; dim * dim];
     for r in 0..dim {
         for c in 0..=r {
             lt[c * dim + r] = l_full[r * dim + c];
         }
     }
-    if dim >= 512
-        && cublas_linalg_available()
-        && let Ok(h) = gpu_matmul_f32(&l_full, &lt, dim, dim, dim)
-    {
-        return h;
-    }
-
-    let mut h_rot = vec![0.0_f32; dim * dim];
-    let n_threads = std::thread::available_parallelism()
-        .map_or(1, std::num::NonZeroUsize::get)
-        .min(dim.max(1));
-    let rows_per_t = dim.div_ceil(n_threads);
-    let l_ref = &l_full;
-    std::thread::scope(|scope| {
-        let mut rem = h_rot.as_mut_slice();
-        let mut r0 = 0usize;
-        while r0 < dim {
-            let take = rows_per_t.min(dim - r0);
-            let (part, next) = rem.split_at_mut(take * dim);
-            rem = next;
-            let start = r0;
-            r0 += take;
-            scope.spawn(move || {
-                for lr in 0..take {
-                    let i = start + lr;
-                    let row_i = &l_ref[i * dim..=i * dim + i];
-                    for j in 0..dim {
-                        let k_lim = i.min(j) + 1;
-                        let row_j = &l_ref[j * dim..j * dim + k_lim];
-                        let mut acc = 0.0_f32;
-                        for k in 0..k_lim {
-                            acc = row_i[k].mul_add(row_j[k], acc);
-                        }
-                        part[lr * dim + j] = acc;
-                    }
-                }
-            });
-        }
-    });
-    h_rot
+    matmul_f32_auto(&l_full, &lt, dim, dim, dim)
 }
 
 /// Solves a tiny `dim x dim` SPD system `A s = rhs` in `f64` with relative diagonal ridge `1e-6`,
@@ -317,6 +279,68 @@ fn solve_tiny_spd_f64(a_in: &[f64], rhs: &[f64], dim: usize) -> Option<Vec<f64>>
     }
 }
 
+fn decode_rotated_rows_par(
+    fmt: MoeMatrixFormat,
+    codes: &[u8],
+    scales_bytes: Option<&[u8]>,
+    n_rows: usize,
+    dim: usize,
+) -> Vec<f32> {
+    let n_chunks = dim / 256;
+    let chunk_bytes = fmt.rotated_chunk_bytes().expect("rotated format");
+    let row_code_bytes = n_chunks * chunk_bytes;
+    let mut out = vec![0.0_f32; n_rows * dim];
+    if n_rows == 0 {
+        return out;
+    }
+    let n_threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(n_rows);
+    let rows_per_t = n_rows.div_ceil(n_threads);
+    std::thread::scope(|scope| {
+        for (ti, part) in out.chunks_mut(rows_per_t * dim).enumerate() {
+            let start = ti * rows_per_t;
+            let take = part.len() / dim;
+            scope.spawn(move || {
+                let mut buf = [0.0_f32; 256];
+                for lr in 0..take {
+                    let gr = start + lr;
+                    let row_c = &codes[gr * row_code_bytes..(gr + 1) * row_code_bytes];
+                    let row_s =
+                        scales_bytes.map(|s| &s[gr * n_chunks * 2..(gr + 1) * n_chunks * 2]);
+                    for ch in 0..n_chunks {
+                        let _ = decode_chunk_unit_rot(
+                            fmt,
+                            &row_c[ch * chunk_bytes..(ch + 1) * chunk_bytes],
+                            &mut buf,
+                        );
+                        let dst = &mut part[lr * dim + ch * 256..lr * dim + (ch + 1) * 256];
+                        if let Some(rs) = row_s {
+                            let sc = f16::from_le_bytes([rs[ch * 2], rs[ch * 2 + 1]]).to_f32();
+                            for i in 0..256 {
+                                dst[i] = buf[i] * sc;
+                            }
+                        } else {
+                            dst.copy_from_slice(&buf);
+                        }
+                    }
+                }
+            });
+        }
+    });
+    out
+}
+
+fn data_free_gain_pair(w_rot: &[f32], q_rot: &[f32]) -> (f64, f64) {
+    let (mut num, mut den) = (0.0_f64, 0.0_f64);
+    for (&w, &q) in w_rot.iter().zip(q_rot) {
+        let wf = f64::from(w);
+        num += wf * wf;
+        den += f64::from(q) * wf;
+    }
+    (num, den)
+}
+
 /// Evaluates `s^T A s - 2 b^T s` (equal to `||(q(s) - w) L||_2^2 - ||w L||_2^2`).
 #[inline]
 fn quad_obj_f64(a_mat: &[f64], rhs: &[f64], scales: &[f64], dim: usize) -> f64 {
@@ -330,51 +354,6 @@ fn quad_obj_f64(a_mat: &[f64], rhs: &[f64], scales: &[f64], dim: usize) -> f64 {
         val += si * row_dot - 2.0 * rhs[i] * si;
     }
     val
-}
-
-/// Row-major matmul `C[rows, cols] = lhs[rows, inner] @ rhs[inner, cols]` (`f32`), GPU-offloaded
-/// via `cublasSgemm_v2` when available and large, else parallel across rows on CPU.
-fn matmul_f32_auto(lhs: &[f32], rhs: &[f32], rows: usize, inner: usize, cols: usize) -> Vec<f32> {
-    if rows * inner >= 65_536
-        && cols >= 256
-        && cublas_linalg_available()
-        && let Ok(out) = gpu_matmul_f32(lhs, rhs, rows, inner, cols)
-    {
-        return out;
-    }
-    let mut out = vec![0.0_f32; rows * cols];
-    if rows == 0 || inner == 0 || cols == 0 {
-        return out;
-    }
-    let n_threads = std::thread::available_parallelism()
-        .map_or(1, std::num::NonZeroUsize::get)
-        .min(rows);
-    let rows_per_t = rows.div_ceil(n_threads);
-    std::thread::scope(|scope| {
-        let mut rem = out.as_mut_slice();
-        let mut r0 = 0usize;
-        while r0 < rows {
-            let take = rows_per_t.min(rows - r0);
-            let (part, next) = rem.split_at_mut(take * cols);
-            rem = next;
-            let start = r0;
-            r0 += take;
-            scope.spawn(move || {
-                for lr in 0..take {
-                    let a_row = &lhs[(start + lr) * inner..(start + lr + 1) * inner];
-                    let c_row = &mut part[lr * cols..(lr + 1) * cols];
-                    for p in 0..inner {
-                        let av = a_row[p];
-                        let b_row = &rhs[p * cols..(p + 1) * cols];
-                        for col in 0..cols {
-                            c_row[col] = av.mul_add(b_row[col], c_row[col]);
-                        }
-                    }
-                }
-            });
-        }
-    });
-    out
 }
 
 /// Applies **Joint Cross-Chunk H-Optimal Scale Refit** (`0.00 bpw`) in-place on `scales_bytes`
@@ -435,39 +414,13 @@ pub fn refit_joint_scales_rot_rows_full_h(
         let br = r1 - r0;
 
         // 1. Decode unit-scale rotated chunks `u_all[br, dim]` in parallel across rows.
-        let mut u_all = vec![0.0_f32; br * dim];
-        {
-            let t_use = n_threads.min(br);
-            let rows_per_t = br.div_ceil(t_use);
-            let codes_batch = &codes[r0 * row_code_bytes..r1 * row_code_bytes];
-            std::thread::scope(|scope| {
-                let mut rem = u_all.as_mut_slice();
-                let mut lr0 = 0usize;
-                while lr0 < br {
-                    let take = rows_per_t.min(br - lr0);
-                    let (part, next) = rem.split_at_mut(take * dim);
-                    rem = next;
-                    let start = lr0;
-                    lr0 += take;
-                    scope.spawn(move || {
-                        let mut buf = [0.0_f32; 256];
-                        for lr in 0..take {
-                            let row_codes = &codes_batch
-                                [(start + lr) * row_code_bytes..(start + lr + 1) * row_code_bytes];
-                            for ch in 0..n_chunks {
-                                let _ = decode_chunk_unit_rot(
-                                    fmt,
-                                    &row_codes[ch * chunk_bytes..(ch + 1) * chunk_bytes],
-                                    &mut buf,
-                                );
-                                part[lr * dim + ch * 256..lr * dim + (ch + 1) * 256]
-                                    .copy_from_slice(&buf);
-                            }
-                        }
-                    });
-                }
-            });
-        }
+        let u_all = decode_rotated_rows_par(
+            fmt,
+            &codes[r0 * row_code_bytes..r1 * row_code_bytes],
+            None,
+            br,
+            dim,
+        );
 
         // 2. Batched GEMM `hw[br, dim] = w_rot[r0..r1] @ h_rot[dim, dim]`.
         let hw = matmul_f32_auto(&w_rot[r0 * dim..r1 * dim], h_rot, br, dim, dim);
@@ -519,23 +472,21 @@ pub fn refit_joint_scales_rot_rows_full_h(
 
         // 4. Solve `C x C` SPD system per row in parallel with monotonic `f16` acceptance check!
         let scales_batch = &mut scales_bytes[r0 * n_chunks * 2..r1 * n_chunks * 2];
-        let t_use = n_threads.min(br);
-        let rows_per_t = br.div_ceil(t_use);
-        let a_ref = &a_mats;
-        let b_ref = &b_vecs;
+        let rows_per_t = br.div_ceil(n_threads.min(br));
+        let (a_ref, b_ref) = (&a_mats, &b_vecs);
         std::thread::scope(|scope| {
-            let mut rem = scales_batch;
-            let mut lr0 = 0usize;
-            while lr0 < br {
-                let take = rows_per_t.min(br - lr0);
-                let (part, next) = rem.split_at_mut(take * n_chunks * 2);
-                rem = next;
-                let start = lr0;
-                lr0 += take;
+            for (ti, part) in scales_batch
+                .chunks_mut(rows_per_t * n_chunks * 2)
+                .enumerate()
+            {
+                let start = ti * rows_per_t;
+                let take = part.len() / (n_chunks * 2);
                 scope.spawn(move || {
-                    let mut s_old = vec![0.0_f64; n_chunks];
-                    let mut s_new_f16 = vec![f16::ZERO; n_chunks];
-                    let mut s_new_f64 = vec![0.0_f64; n_chunks];
+                    let (mut s_old, mut s_new_f16, mut s_new_f64) = (
+                        vec![0.0_f64; n_chunks],
+                        vec![f16::ZERO; n_chunks],
+                        vec![0.0_f64; n_chunks],
+                    );
                     for lr in 0..take {
                         let row_idx = start + lr;
                         let a_mat = &a_ref
@@ -543,22 +494,21 @@ pub fn refit_joint_scales_rot_rows_full_h(
                         let b_vec = &b_ref[row_idx * n_chunks..(row_idx + 1) * n_chunks];
                         let row_s = &mut part[lr * n_chunks * 2..(lr + 1) * n_chunks * 2];
                         for c in 0..n_chunks {
-                            let bits = u16::from_le_bytes([row_s[c * 2], row_s[c * 2 + 1]]);
-                            s_old[c] = f64::from(f16::from_bits(bits).to_f32());
+                            s_old[c] = f64::from(
+                                f16::from_le_bytes([row_s[c * 2], row_s[c * 2 + 1]]).to_f32(),
+                            );
                         }
                         if let Some(s_sol) = solve_tiny_spd_f64(a_mat, b_vec, n_chunks) {
                             for c in 0..n_chunks {
-                                let h_val = f16::from_f32(s_sol[c] as f32);
-                                s_new_f16[c] = h_val;
-                                s_new_f64[c] = f64::from(h_val.to_f32());
+                                s_new_f16[c] = f16::from_f32(s_sol[c] as f32);
+                                s_new_f64[c] = f64::from(s_new_f16[c].to_f32());
                             }
                             let err_old = quad_obj_f64(a_mat, b_vec, &s_old, n_chunks);
                             let err_new = quad_obj_f64(a_mat, b_vec, &s_new_f64, n_chunks);
                             if err_new.is_finite() && err_new < err_old {
                                 for c in 0..n_chunks {
-                                    let le = s_new_f16[c].to_le_bytes();
-                                    row_s[c * 2] = le[0];
-                                    row_s[c * 2 + 1] = le[1];
+                                    row_s[c * 2..c * 2 + 2]
+                                        .copy_from_slice(&s_new_f16[c].to_le_bytes());
                                 }
                             }
                         }
@@ -579,7 +529,6 @@ pub fn refit_joint_scales_rot_rows_full_h(
 /// denominator is degenerate).
 #[expect(
     clippy::too_many_arguments,
-    clippy::too_many_lines,
     reason = "computes DataFree or Hessian-weighted per-expert output gain for Full-Dim or Block-256 factors and folds directly into f16 scales"
 )]
 pub fn apply_output_gain_to_rot_matrix(
@@ -607,55 +556,12 @@ pub fn apply_output_gain_to_rot_matrix(
     ensure!(scales_bytes.len() == n_rows * n_chunks * 2);
 
     // Decode current quantized matrix `q_rot[n_rows, dim]` in rotated space (parallel).
-    let mut q_rot = vec![0.0_f32; n_rows * dim];
-    let n_threads = std::thread::available_parallelism()
-        .map_or(1, std::num::NonZeroUsize::get)
-        .min(n_rows);
-    let rows_per_t = n_rows.div_ceil(n_threads);
-    let scales_ro: &[u8] = scales_bytes;
-    std::thread::scope(|scope| {
-        let mut rem = q_rot.as_mut_slice();
-        let mut r0 = 0usize;
-        while r0 < n_rows {
-            let take = rows_per_t.min(n_rows - r0);
-            let (part, next) = rem.split_at_mut(take * dim);
-            rem = next;
-            let start = r0;
-            r0 += take;
-            scope.spawn(move || {
-                let mut buf = [0.0_f32; 256];
-                for lr in 0..take {
-                    let gr = start + lr;
-                    let row_c = &codes[gr * row_code_bytes..(gr + 1) * row_code_bytes];
-                    let row_s = &scales_ro[gr * n_chunks * 2..(gr + 1) * n_chunks * 2];
-                    for ch in 0..n_chunks {
-                        let _ = decode_chunk_unit_rot(
-                            fmt,
-                            &row_c[ch * chunk_bytes..(ch + 1) * chunk_bytes],
-                            &mut buf,
-                        );
-                        let sc = f16::from_le_bytes([row_s[ch * 2], row_s[ch * 2 + 1]]).to_f32();
-                        let dst = &mut part[lr * dim + ch * 256..lr * dim + (ch + 1) * 256];
-                        for i in 0..256 {
-                            dst[i] = buf[i] * sc;
-                        }
-                    }
-                }
-            });
-        }
-    });
+    let q_rot = decode_rotated_rows_par(fmt, codes, Some(scales_bytes), n_rows, dim);
 
     let (num, den) = match mode {
         OutputGainMode::Off => return Ok(1.0),
         OutputGainMode::DataFree | OutputGainMode::DataFreeVar => {
-            let mut num = 0.0_f64;
-            let mut den = 0.0_f64;
-            for (&w, &q) in w_rot.iter().zip(&q_rot) {
-                let wf = f64::from(w);
-                num += wf * wf;
-                den += f64::from(q) * wf;
-            }
-            (num, den)
+            data_free_gain_pair(w_rot, &q_rot)
         }
         OutputGainMode::Hessian | OutputGainMode::HessianVar => {
             if let Some(h_rot) = full_h_rot {
@@ -703,15 +609,7 @@ pub fn apply_output_gain_to_rot_matrix(
                 }
                 (num, den)
             } else {
-                // Graceful fallback to DataFree when no Hessian is available.
-                let mut num = 0.0_f64;
-                let mut den = 0.0_f64;
-                for (&w, &q) in w_rot.iter().zip(&q_rot) {
-                    let wf = f64::from(w);
-                    num += wf * wf;
-                    den += f64::from(q) * wf;
-                }
-                (num, den)
+                data_free_gain_pair(w_rot, &q_rot)
             }
         }
     };
@@ -737,18 +635,13 @@ pub fn apply_output_gain_to_rot_matrix(
 /// Output-Gain Correction**) on a quantized NVFP4 expert slab (`codes`, `scales_bytes`), folded
 /// directly into the `f16` scales (`0.00 bpw`, `0` decode overhead).
 ///
-/// No-op with zero overhead when `!ldlq_cfg.joint_scale_refit && ldlq_cfg.output_gain == Off`.
 #[expect(
     clippy::too_many_arguments,
-    clippy::too_many_lines,
-    reason = "reconstructs rotated targets per expert batch (including comp_rot) and applies Joint Scale Refit + Output-Gain Correction"
+    reason = "shared per-expert post-processing loop applying Joint Scale Refit and Output-Gain Correction"
 )]
-pub fn postprocess_nvfp4_quantized_slab(
+fn postprocess_quantized_slab_with(
     fmt: MoeMatrixFormat,
-    nvfp4_q: &[u8],
-    nvfp4_s: &[u8],
-    gs2: &[f32],
-    n_experts: usize,
+    ce: usize,
     out_dim: usize,
     in_dim: usize,
     group_shift: u32,
@@ -757,105 +650,60 @@ pub fn postprocess_nvfp4_quantized_slab(
     active_list: Option<&[usize]>,
     ldlq_ctx: Option<(LdlqExpertProj, &LayerLdlqFactors)>,
     ldlq_cfg: &Dsv41LdlqConfig,
+    use_gpu_comp: bool,
+    fill_expert_rot: impl Fn(usize, usize, &mut [f32]),
 ) -> Result<()> {
     let want_refit = ldlq_cfg.joint_scale_refit
         && matches!(ldlq_ctx, Some((LdlqExpertProj::W1 | LdlqExpertProj::W3, _)));
     let want_gain = ldlq_cfg.output_gain != OutputGainMode::Off;
-    if !want_refit && !want_gain {
-        return Ok(());
-    }
-    if fmt.rotated_chunk_bytes().is_none() || group_shift != 8 {
-        return Ok(());
-    }
-    let ce = active_list.map_or(n_experts, <[usize]>::len);
-    if ce == 0 || out_dim == 0 {
+    if (!want_refit && !want_gain)
+        || fmt.rotated_chunk_bytes().is_none()
+        || group_shift != 8
+        || ce == 0
+        || out_dim == 0
+    {
         return Ok(());
     }
     let n_chunks = in_dim / 256;
     let chunk_bytes = fmt.rotated_chunk_bytes().expect("checked above");
     let exp_code_bytes = out_dim * n_chunks * chunk_bytes;
     let exp_scale_bytes = out_dim * n_chunks * 2;
-    let q_row_stride = in_dim / 2;
-    let s_row_stride = in_dim / 16;
-
-    // Precompute full `H_rot = L L^T` ONCE for the entire slab if needed for W1/W3.
-    let full_h_rot = if let Some((LdlqExpertProj::W1 | LdlqExpertProj::W3, lf)) = ldlq_ctx {
-        if want_refit || ldlq_cfg.output_gain.uses_hessian() {
+    let full_h_rot = match ldlq_ctx {
+        Some((LdlqExpertProj::W1 | LdlqExpertProj::W3, lf))
+            if want_refit || ldlq_cfg.output_gain.uses_hessian() =>
+        {
             Some(reconstruct_full_h_rot_f32(&lf.w13))
-        } else {
-            None
         }
-    } else {
-        None
+        _ => None,
     };
     let comp_rot = match ldlq_ctx {
         Some((LdlqExpertProj::W1 | LdlqExpertProj::W3, lf)) => lf.w13.comp_rot(),
         _ => None,
     };
 
-    let n_threads = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
-
-    // Process one expert at a time (keeps peak host RAM ~45 MiB for 2304x5120!).
     let mut w_rot = vec![0.0_f32; out_dim * in_dim];
     for comp_e in 0..ce {
         let src_e = active_list.map_or(comp_e, |al| al[comp_e]);
-
-        // Dequantize NVFP4 + H_256 FWHT for expert `src_e` in parallel across rows.
-        let t_use = n_threads.min(out_dim);
-        let rows_per_t = out_dim.div_ceil(t_use);
-        std::thread::scope(|scope| {
-            let mut rem = w_rot.as_mut_slice();
-            let mut r0 = 0usize;
-            while r0 < out_dim {
-                let take = rows_per_t.min(out_dim - r0);
-                let (part, next) = rem.split_at_mut(take * in_dim);
-                rem = next;
-                let start = r0;
-                r0 += take;
-                scope.spawn(move || {
-                    let mut frow = vec![0.0_f32; in_dim];
-                    let mut blk = [0.0_f32; 256];
-                    for lr in 0..take {
-                        let src_gr = src_e * out_dim + start + lr;
-                        dequant_nvfp4_row(
-                            &nvfp4_q[src_gr * q_row_stride..(src_gr + 1) * q_row_stride],
-                            &nvfp4_s[src_gr * s_row_stride..(src_gr + 1) * s_row_stride],
-                            gs2[src_e],
-                            &mut frow,
-                        );
-                        let dst = &mut part[lr * in_dim..(lr + 1) * in_dim];
-                        for ch in 0..n_chunks {
-                            blk.copy_from_slice(&frow[ch * 256..(ch + 1) * 256]);
-                            fwht_256_inplace(&mut blk);
-                            dst[ch * 256..(ch + 1) * 256].copy_from_slice(&blk);
-                        }
-                    }
-                });
-            }
-        });
-
+        fill_expert_rot(comp_e, src_e, &mut w_rot);
         if let Some(t_rot) = comp_rot {
-            if in_dim >= 512 && cublas_linalg_available() {
-                if let Ok(comp) = gpu_matmul_f32(&w_rot, t_rot, out_dim, in_dim, in_dim) {
-                    w_rot.copy_from_slice(&comp);
-                } else {
-                    apply_comp_rot_cpu(&mut w_rot, t_rot, in_dim);
-                }
+            if use_gpu_comp
+                && in_dim >= 512
+                && cublas_linalg_available()
+                && let Ok(comp) = gpu_matmul_f32(&w_rot, t_rot, out_dim, in_dim, in_dim)
+            {
+                w_rot.copy_from_slice(&comp);
             } else {
                 apply_comp_rot_cpu(&mut w_rot, t_rot, in_dim);
             }
         }
-
         let exp_codes = &codes[comp_e * exp_code_bytes..(comp_e + 1) * exp_code_bytes];
         let exp_scales =
             &mut scales_bytes[comp_e * exp_scale_bytes..(comp_e + 1) * exp_scale_bytes];
-
         if want_refit && let Some(ref h_rot) = full_h_rot {
             refit_joint_scales_rot_rows_full_h(
                 fmt, &w_rot, exp_codes, exp_scales, out_dim, in_dim, h_rot,
             )?;
         }
-
         if want_gain {
             let block_w2 = match ldlq_ctx {
                 Some((LdlqExpertProj::W2, lf)) => Some(lf.w2_factors_for_expert(src_e)),
@@ -874,8 +722,72 @@ pub fn postprocess_nvfp4_quantized_slab(
             )?;
         }
     }
-
     Ok(())
+}
+
+/// No-op with zero overhead when `!ldlq_cfg.joint_scale_refit && ldlq_cfg.output_gain == Off`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "reconstructs rotated targets per expert batch (including comp_rot) and applies Joint Scale Refit + Output-Gain Correction"
+)]
+pub fn postprocess_nvfp4_quantized_slab(
+    fmt: MoeMatrixFormat,
+    nvfp4_q: &[u8],
+    nvfp4_s: &[u8],
+    gs2: &[f32],
+    n_experts: usize,
+    out_dim: usize,
+    in_dim: usize,
+    group_shift: u32,
+    codes: &[u8],
+    scales_bytes: &mut [u8],
+    active_list: Option<&[usize]>,
+    ldlq_ctx: Option<(LdlqExpertProj, &LayerLdlqFactors)>,
+    ldlq_cfg: &Dsv41LdlqConfig,
+) -> Result<()> {
+    let ce = active_list.map_or(n_experts, <[usize]>::len);
+    let q_row_stride = in_dim / 2;
+    let s_row_stride = in_dim / 16;
+    let n_threads = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    postprocess_quantized_slab_with(
+        fmt,
+        ce,
+        out_dim,
+        in_dim,
+        group_shift,
+        codes,
+        scales_bytes,
+        active_list,
+        ldlq_ctx,
+        ldlq_cfg,
+        true,
+        |_comp_e, src_e, w_rot| {
+            let rows_per_t = out_dim.div_ceil(n_threads.min(out_dim));
+            std::thread::scope(|scope| {
+                for (ti, part) in w_rot.chunks_mut(rows_per_t * in_dim).enumerate() {
+                    let start = ti * rows_per_t;
+                    let take = part.len() / in_dim;
+                    scope.spawn(move || {
+                        let mut frow = vec![0.0_f32; in_dim];
+                        for lr in 0..take {
+                            let src_gr = src_e * out_dim + start + lr;
+                            dequant_nvfp4_row(
+                                &nvfp4_q[src_gr * q_row_stride..(src_gr + 1) * q_row_stride],
+                                &nvfp4_s[src_gr * s_row_stride..(src_gr + 1) * s_row_stride],
+                                gs2[src_e],
+                                &mut frow,
+                            );
+                            let dst = &mut part[lr * in_dim..(lr + 1) * in_dim];
+                            dst.copy_from_slice(&frow);
+                            for blk in dst.as_chunks_mut::<256>().0 {
+                                fwht_256_inplace(blk);
+                            }
+                        }
+                    });
+                }
+            });
+        },
+    )
 }
 
 /// Runs enabled post-processing passes on a quantized slab originally encoded from FP32 rows
@@ -897,90 +809,53 @@ pub fn postprocess_f32_quantized_slab(
     ldlq_ctx: Option<(LdlqExpertProj, &LayerLdlqFactors)>,
     ldlq_cfg: &Dsv41LdlqConfig,
 ) -> Result<()> {
-    let want_refit = ldlq_cfg.joint_scale_refit
-        && matches!(ldlq_ctx, Some((LdlqExpertProj::W1 | LdlqExpertProj::W3, _)));
-    let want_gain = ldlq_cfg.output_gain != OutputGainMode::Off;
-    if (!want_refit && !want_gain) || fmt.rotated_chunk_bytes().is_none() || group_shift != 8 {
-        return Ok(());
-    }
-    if ce == 0 || out_dim == 0 {
-        return Ok(());
-    }
     let n_chunks = in_dim / 256;
-    let chunk_bytes = fmt.rotated_chunk_bytes().expect("checked above");
-    let exp_code_bytes = out_dim * n_chunks * chunk_bytes;
-    let exp_scale_bytes = out_dim * n_chunks * 2;
-    let full_h_rot = if let Some((LdlqExpertProj::W1 | LdlqExpertProj::W3, lf)) = ldlq_ctx {
-        if want_refit || ldlq_cfg.output_gain.uses_hessian() {
-            Some(reconstruct_full_h_rot_f32(&lf.w13))
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    let comp_rot = match ldlq_ctx {
-        Some((LdlqExpertProj::W1 | LdlqExpertProj::W3, lf)) => lf.w13.comp_rot(),
-        _ => None,
-    };
-
-    let mut w_rot = vec![0.0_f32; out_dim * in_dim];
-    let mut blk = [0.0_f32; 256];
-    for comp_e in 0..ce {
-        let src_e = active_list.map_or(comp_e, |al| al[comp_e]);
-        for r in 0..out_dim {
-            let src =
-                &weights[(comp_e * out_dim + r) * in_dim..(comp_e * out_dim + r + 1) * in_dim];
-            let dst = &mut w_rot[r * in_dim..(r + 1) * in_dim];
-            for ch in 0..n_chunks {
-                blk.copy_from_slice(&src[ch * 256..(ch + 1) * 256]);
-                fwht_256_inplace(&mut blk);
-                dst[ch * 256..(ch + 1) * 256].copy_from_slice(&blk);
+    postprocess_quantized_slab_with(
+        fmt,
+        ce,
+        out_dim,
+        in_dim,
+        group_shift,
+        codes,
+        scales_bytes,
+        active_list,
+        ldlq_ctx,
+        ldlq_cfg,
+        false,
+        |comp_e, _src_e, w_rot| {
+            let mut blk = [0.0_f32; 256];
+            for r in 0..out_dim {
+                let src =
+                    &weights[(comp_e * out_dim + r) * in_dim..(comp_e * out_dim + r + 1) * in_dim];
+                let dst = &mut w_rot[r * in_dim..(r + 1) * in_dim];
+                for ch in 0..n_chunks {
+                    blk.copy_from_slice(&src[ch * 256..(ch + 1) * 256]);
+                    fwht_256_inplace(&mut blk);
+                    dst[ch * 256..(ch + 1) * 256].copy_from_slice(&blk);
+                }
             }
-        }
-        if let Some(t_rot) = comp_rot {
-            apply_comp_rot_cpu(&mut w_rot, t_rot, in_dim);
-        }
-        let exp_codes = &codes[comp_e * exp_code_bytes..(comp_e + 1) * exp_code_bytes];
-        let exp_scales =
-            &mut scales_bytes[comp_e * exp_scale_bytes..(comp_e + 1) * exp_scale_bytes];
-        if want_refit && let Some(ref h_rot) = full_h_rot {
-            refit_joint_scales_rot_rows_full_h(
-                fmt, &w_rot, exp_codes, exp_scales, out_dim, in_dim, h_rot,
-            )?;
-        }
-        if want_gain {
-            let block_w2 = match ldlq_ctx {
-                Some((LdlqExpertProj::W2, lf)) => Some(lf.w2_factors_for_expert(src_e)),
-                _ => None,
-            };
-            let _ = apply_output_gain_to_rot_matrix(
-                ldlq_cfg.output_gain,
-                fmt,
-                &w_rot,
-                exp_codes,
-                exp_scales,
-                out_dim,
-                in_dim,
-                full_h_rot.as_deref(),
-                block_w2,
-            )?;
-        }
-    }
-    Ok(())
+        },
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dsv41_ldlq::{DEFAULT_LDLQ_DAMP, FullDimLdlqFactors, quantize_f32_rows_full_ldlq};
-    use siphon_runtime::{
-        absvq::{
-            dequant_row_absvq4d256, dequant_row_absvq8d16, dequant_row_absvq256,
-            dequant_row_absvq4096,
+    use crate::{
+        dsv41_ldlq::{
+            DEFAULT_LDLQ_DAMP, FullDimLdlqFactors, dequant_expert_weight_row,
+            quantize_f32_rows_full_ldlq,
         },
-        qtip::dequant_qtip_v2_row,
+        dsv41_pack::build_quant_expert_weight,
     };
+
+    fn fwht_rows_f32(w: &[f32]) -> Vec<f32> {
+        let mut out = w.to_vec();
+        for blk in out.as_chunks_mut::<256>().0 {
+            fwht_256_inplace(blk);
+        }
+        out
+    }
 
     fn rand_normal(state: &mut u64) -> f32 {
         let mut next_u = || {
@@ -1086,66 +961,22 @@ mod tests {
         ] {
             let (codes, scales_bytes) =
                 quantize_f32_rows_full_ldlq(fmt, &w, 1, dim, 8, &factors).unwrap();
-            let scales: Vec<f16> = scales_bytes
+            let s_u16: Vec<u16> = scales_bytes
                 .as_chunks::<2>()
                 .0
                 .iter()
-                .map(|b| f16::from_le_bytes(*b))
+                .map(|b| u16::from_le_bytes(*b))
                 .collect();
-            let canonical = match fmt {
-                MoeMatrixFormat::AbsVq4d256 => {
-                    dequant_row_absvq4d256(&codes, &scales, ABSVQ_4D256_CB, 8)
-                }
-                MoeMatrixFormat::AbsVq4096 => {
-                    dequant_row_absvq4096(&codes, &scales, ABSVQ_4096_CB, 8)
-                }
-                MoeMatrixFormat::AbsVq8d256 => {
-                    let u16s: Vec<u16> = codes
-                        .as_chunks::<2>()
-                        .0
-                        .iter()
-                        .map(|b| u16::from_le_bytes(*b))
-                        .collect();
-                    dequant_row_absvq256(&u16s, &scales, ABSVQ_8D256_CB, 8)
-                }
-                MoeMatrixFormat::AbsVq8d16 => {
-                    dequant_row_absvq8d16(&codes, &scales, ABSVQ_8D16_CB, 8)
-                }
-                MoeMatrixFormat::QtipV2K3 => dequant_qtip_v2_row(&codes, &scales, 3, 8),
-                MoeMatrixFormat::QtipV2K4 => dequant_qtip_v2_row(&codes, &scales, 4, 8),
-                MoeMatrixFormat::QtipV2K5 => dequant_qtip_v2_row(&codes, &scales, 5, 8),
-                MoeMatrixFormat::QtipV2K6 => dequant_qtip_v2_row(&codes, &scales, 6, 8),
-                MoeMatrixFormat::QtipV2K7 => dequant_qtip_v2_row(&codes, &scales, 7, 8),
-                MoeMatrixFormat::T16K2 => {
-                    siphon_runtime::t16::dequant_t16_row(&codes, &scales, 2, 8)
-                }
-                MoeMatrixFormat::T16K3 => {
-                    siphon_runtime::t16::dequant_t16_row(&codes, &scales, 3, 8)
-                }
-                MoeMatrixFormat::T16K4 => {
-                    siphon_runtime::t16::dequant_t16_row(&codes, &scales, 4, 8)
-                }
-                MoeMatrixFormat::T16K5 => {
-                    siphon_runtime::t16::dequant_t16_row(&codes, &scales, 5, 8)
-                }
-                MoeMatrixFormat::T16K6 => {
-                    siphon_runtime::t16::dequant_t16_row(&codes, &scales, 6, 8)
-                }
-                MoeMatrixFormat::T16K7 => {
-                    siphon_runtime::t16::dequant_t16_row(&codes, &scales, 7, 8)
-                }
-                MoeMatrixFormat::T16K8 => {
-                    siphon_runtime::t16::dequant_t16_row(&codes, &scales, 8, 8)
-                }
-                _ => unreachable!(),
-            };
+            let ew = build_quant_expert_weight(fmt, codes.clone(), s_u16.clone(), 1, 1, dim, 8);
+            let mut canonical = vec![0.0_f32; dim];
+            dequant_expert_weight_row(&ew, 0, 0, &mut canonical);
 
             let ch_b = fmt.rotated_chunk_bytes().unwrap();
             let mut recon = vec![0.0_f32; dim];
-            for ch in 0..(dim / 256) {
+            for (ch, &sc_bits) in s_u16.iter().enumerate() {
                 let mut buf = [0.0_f32; 256];
                 decode_chunk_unit_rot(fmt, &codes[ch * ch_b..(ch + 1) * ch_b], &mut buf).unwrap();
-                let sc = scales[ch].to_f32();
+                let sc = f16::from_bits(sc_bits).to_f32();
                 for v in &mut buf {
                     *v *= sc;
                 }
@@ -1176,15 +1007,7 @@ mod tests {
         let w: Vec<f32> = (0..n_rows * dim)
             .map(|_| rand_normal(&mut rng) * 0.05)
             .collect();
-        let mut w_rot = vec![0.0_f32; n_rows * dim];
-        for r in 0..n_rows {
-            for ch in 0..(dim / 256) {
-                let mut blk = [0.0_f32; 256];
-                blk.copy_from_slice(&w[r * dim + ch * 256..r * dim + (ch + 1) * 256]);
-                fwht_256_inplace(&mut blk);
-                w_rot[r * dim + ch * 256..r * dim + (ch + 1) * 256].copy_from_slice(&blk);
-            }
-        }
+        let w_rot = fwht_rows_f32(&w);
 
         for fmt in [
             MoeMatrixFormat::AbsVq4096,
@@ -1229,15 +1052,7 @@ mod tests {
         let w: Vec<f32> = (0..n_rows * dim)
             .map(|_| rand_normal(&mut rng) * 0.04)
             .collect();
-        let mut w_rot = vec![0.0_f32; n_rows * dim];
-        for r in 0..n_rows {
-            for ch in 0..(dim / 256) {
-                let mut blk = [0.0_f32; 256];
-                blk.copy_from_slice(&w[r * dim + ch * 256..r * dim + (ch + 1) * 256]);
-                fwht_256_inplace(&mut blk);
-                w_rot[r * dim + ch * 256..r * dim + (ch + 1) * 256].copy_from_slice(&blk);
-            }
-        }
+        let w_rot = fwht_rows_f32(&w);
 
         // Low-bit format (`AbsVq8d16`, ~1.56 bpw) exhibits clear MSE shrinkage (~5-10%) -> g > 1.01
         let fmt = MoeMatrixFormat::AbsVq8d16;

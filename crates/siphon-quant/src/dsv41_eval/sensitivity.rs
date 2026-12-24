@@ -264,31 +264,7 @@ pub const fn proj_slab_bytes(
     in_dim: usize,
     group_shift: u32,
 ) -> u64 {
-    let rows = (n_experts as u64) * (out_dim as u64);
-    let in_u64 = in_dim as u64;
-    match fmt {
-        MoeMatrixFormat::Nvfp4 => {
-            rows * (in_u64 / 2) + rows * (in_u64 / 16) + (n_experts as u64) * 4
-        }
-        MoeMatrixFormat::Mxfp4 => rows * (in_u64 / 2) + rows * (in_u64 / 32),
-        MoeMatrixFormat::T16K8 => rows * (in_u64 / 256) * 128 + rows * (in_u64 >> group_shift) * 2,
-        MoeMatrixFormat::QtipV2K7 | MoeMatrixFormat::T16K7 => {
-            rows * (in_u64 / 256) * 112 + rows * (in_u64 >> group_shift) * 2
-        }
-        MoeMatrixFormat::AbsVq4d256 | MoeMatrixFormat::QtipV2K6 | MoeMatrixFormat::T16K6 => {
-            rows * (in_u64 / 256) * 96 + rows * (in_u64 >> group_shift) * 2
-        }
-        MoeMatrixFormat::AbsVq4096 | MoeMatrixFormat::QtipV2K5 | MoeMatrixFormat::T16K5 => {
-            rows * (in_u64 / 256) * 80 + rows * (in_u64 >> group_shift) * 2
-        }
-        MoeMatrixFormat::AbsVq8d256 | MoeMatrixFormat::QtipV2K4 | MoeMatrixFormat::T16K4 => {
-            rows * (in_u64 / 256) * 64 + rows * (in_u64 >> group_shift) * 2
-        }
-        MoeMatrixFormat::AbsVq8d16 | MoeMatrixFormat::QtipV2K3 | MoeMatrixFormat::T16K3 => {
-            rows * (in_u64 / 256) * 48 + rows * (in_u64 >> group_shift) * 2
-        }
-        MoeMatrixFormat::T16K2 => rows * (in_u64 / 256) * 32 + rows * (in_u64 >> group_shift) * 2,
-    }
+    super::recipes::moe_slab_bytes(n_experts, out_dim, in_dim, fmt, group_shift)
 }
 
 /// Measured OOD residual-stream perturbation (`||h_probe - h_ref||_F^2 / ||h_ref||_F^2`) for one
@@ -390,69 +366,47 @@ pub fn solve_dsv41_layer_knapsack(
     let target_bytes = (target_gib.max(0.0) * GIB).floor() as u64;
     let moe_budget_bytes = target_bytes.saturating_sub(dense_bytes);
 
-    // Build 2*L items: even index = layer l W1/W3, odd index = layer l W2.
     let n_layers = profile.layers.len();
     let n_items = n_layers * 2;
     let mut item_options: Vec<Vec<(MoeMatrixFormat, u64, f64)>> = Vec::with_capacity(n_items);
+    let mut item_min_u = Vec::with_capacity(n_items);
     let mut min_total_bytes = 0u64;
 
+    let mut push_item = |layer_id: usize,
+                         tag: &str,
+                         bytes_map: &BTreeMap<String, u64>,
+                         mse_map: &BTreeMap<String, f64>|
+     -> Result<()> {
+        let mut opts = Vec::new();
+        let mut min_b = u64::MAX;
+        for &fmt in &SENSITIVITY_CANDIDATE_FORMATS {
+            let k = format_key(fmt);
+            if let (Some(&b), Some(&e)) = (bytes_map.get(k), mse_map.get(k)) {
+                min_b = min_b.min(b);
+                opts.push((fmt, b, e));
+            }
+        }
+        ensure!(!opts.is_empty(), "layer {layer_id} missing {tag} options");
+        min_total_bytes += min_b;
+        item_min_u.push(min_b.div_ceil(QUANT_UNIT_BYTES) as usize);
+        item_options.push(opts);
+        Ok(())
+    };
     for l in &profile.layers {
-        let mut opts_13 = Vec::new();
-        let mut min_b13 = u64::MAX;
-        for &fmt in &SENSITIVITY_CANDIDATE_FORMATS {
-            let k = format_key(fmt);
-            if let (Some(&b), Some(&e)) = (l.w13_bytes.get(k), l.w13_rel_mse.get(k)) {
-                min_b13 = min_b13.min(b);
-                opts_13.push((fmt, b, e));
-            }
-        }
-        ensure!(
-            !opts_13.is_empty(),
-            "layer {} missing w13 options",
-            l.layer_id
-        );
-        min_total_bytes += min_b13;
-        item_options.push(opts_13);
-
-        let mut opts_2 = Vec::new();
-        let mut min_b2 = u64::MAX;
-        for &fmt in &SENSITIVITY_CANDIDATE_FORMATS {
-            let k = format_key(fmt);
-            if let (Some(&b), Some(&e)) = (l.w2_bytes.get(k), l.w2_rel_mse.get(k)) {
-                min_b2 = min_b2.min(b);
-                opts_2.push((fmt, b, e));
-            }
-        }
-        ensure!(
-            !opts_2.is_empty(),
-            "layer {} missing w2 options",
-            l.layer_id
-        );
-        min_total_bytes += min_b2;
-        item_options.push(opts_2);
+        push_item(l.layer_id, "w13", &l.w13_bytes, &l.w13_rel_mse)?;
+        push_item(l.layer_id, "w2", &l.w2_bytes, &l.w2_rel_mse)?;
     }
 
-    // If budget is below the smallest achievable format (all AbsVq8d16), clamp cleanly to the minimum.
     let effective_moe_budget = moe_budget_bytes.max(min_total_bytes);
     let cap_units = (effective_moe_budget / QUANT_UNIT_BYTES) as usize;
-
-    // DP over excess units above each item's minimum-size option to keep table tiny & exact!
-    let base_units_sum: usize = item_options
-        .iter()
-        .map(|opts| {
-            let mb = opts.iter().map(|&(_, b, _)| b).min().unwrap_or(0);
-            mb.div_ceil(QUANT_UNIT_BYTES) as usize
-        })
-        .sum();
-    let max_extra = cap_units.saturating_sub(base_units_sum);
+    let max_extra = cap_units.saturating_sub(item_min_u.iter().sum());
 
     let mut dp = vec![f64::INFINITY; max_extra + 1];
     dp[0] = 0.0;
     let mut choice = vec![vec![0usize; max_extra + 1]; n_items];
 
     for (i, opts) in item_options.iter().enumerate() {
-        let min_b = opts.iter().map(|&(_, b, _)| b).min().unwrap_or(0);
-        let min_u = min_b.div_ceil(QUANT_UNIT_BYTES) as usize;
+        let min_u = item_min_u[i];
         let mut next_dp = vec![f64::INFINITY; max_extra + 1];
         for (oi, &(_, b, err)) in opts.iter().enumerate() {
             let du = (b.div_ceil(QUANT_UNIT_BYTES) as usize).saturating_sub(min_u);
@@ -460,12 +414,8 @@ pub fn solve_dsv41_layer_knapsack(
                 continue;
             }
             for u in 0..=(max_extra - du) {
-                let prev = dp[u];
-                if !prev.is_finite() {
-                    continue;
-                }
-                let cand = prev + err;
-                if cand < next_dp[u + du] {
+                let cand = dp[u] + err;
+                if dp[u].is_finite() && cand < next_dp[u + du] {
                     next_dp[u + du] = cand;
                     choice[i][u + du] = oi;
                 }
@@ -474,27 +424,19 @@ pub fn solve_dsv41_layer_knapsack(
         dp = next_dp;
     }
 
-    let mut best_u = 0usize;
-    let mut best_err = f64::INFINITY;
-    for (u, &v) in dp.iter().enumerate() {
-        if v < best_err {
-            best_err = v;
-            best_u = u;
-        }
-    }
+    let (mut cur_u, best_err) = dp
+        .iter()
+        .copied()
+        .enumerate()
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .unwrap_or((0, f64::INFINITY));
 
     let mut picked = vec![0usize; n_items];
-    let mut cur_u = best_u;
     for i in (0..n_items).rev() {
         let oi = choice[i][cur_u];
         picked[i] = oi;
-        let min_b = item_options[i]
-            .iter()
-            .map(|&(_, b, _)| b)
-            .min()
-            .unwrap_or(0);
-        let min_u = min_b.div_ceil(QUANT_UNIT_BYTES) as usize;
-        let du = (item_options[i][oi].1.div_ceil(QUANT_UNIT_BYTES) as usize).saturating_sub(min_u);
+        let du = (item_options[i][oi].1.div_ceil(QUANT_UNIT_BYTES) as usize)
+            .saturating_sub(item_min_u[i]);
         cur_u = cur_u.saturating_sub(du);
     }
 
@@ -563,20 +505,13 @@ pub fn profile_dsv41_layer_sensitivity(
     let mut reader = SafetensorsShardIndex::open(model_dir)?;
 
     let engram_layers = cfg.engram_layer_ids.clone();
-    let engram_store = if engram_layers.is_empty() {
-        None
-    } else {
-        Some(Arc::new(EngramDiskStore::open_from_dir(
-            model_dir,
-            &engram_layers,
-            engram_cache_bytes,
-        )?))
-    };
-    let engram_token_map = if engram_layers.is_empty() {
-        None
-    } else {
-        Some(load_or_build_compressed_token_map(model_dir)?)
-    };
+    let engram_store = (!engram_layers.is_empty())
+        .then(|| EngramDiskStore::open_from_dir(model_dir, &engram_layers, engram_cache_bytes))
+        .transpose()?
+        .map(Arc::new);
+    let engram_token_map = (!engram_layers.is_empty())
+        .then(|| load_or_build_compressed_token_map(model_dir))
+        .transpose()?;
 
     let auto_quant = AutoAbsVqQuantizer::new(true);
     let embed = reader.load_linear("embed")?;
@@ -671,31 +606,26 @@ pub fn profile_dsv41_layer_sensitivity(
             proj_slab_bytes(MoeMatrixFormat::Nvfp4, n_exp, hidden, inter, 4),
         );
 
-        // 3. Probe W1/W3 formats holding W2 = raw NVFP4
         for &fmt in &absvq_fmts {
             let k = format_key(fmt).to_owned();
             w13_bytes.insert(k.clone(), 2 * proj_slab_bytes(fmt, n_exp, inter, hidden, 8));
-            let q1 = quantize_expert_slab_on_the_fly_with_cfg(
-                &lw.ffn.experts_w1,
-                fmt,
-                8,
-                &auto_quant,
-                Some(&eval_active),
-                Some((LdlqExpertProj::W1, &ldlq_factors)),
-                ldlq_cfg,
-            )?;
-            let q3 = quantize_expert_slab_on_the_fly_with_cfg(
-                &lw.ffn.experts_w3,
-                fmt,
-                8,
-                &auto_quant,
-                Some(&eval_active),
-                Some((LdlqExpertProj::W3, &ldlq_factors)),
-                ldlq_cfg,
-            )?;
-            let d_q1 = cuda_eval.upload_expert_slab(&q1)?;
-            let d_q3 = cuda_eval.upload_expert_slab(&q3)?;
-            let (rel_mse, _) = cuda_eval.eval_layer_moe_probe_rel_err(
+            w2_bytes.insert(k.clone(), proj_slab_bytes(fmt, n_exp, hidden, inter, 8));
+            let quant = |w, proj| {
+                quantize_expert_slab_on_the_fly_with_cfg(
+                    w,
+                    fmt,
+                    8,
+                    &auto_quant,
+                    Some(&eval_active),
+                    Some((proj, &ldlq_factors)),
+                    ldlq_cfg,
+                )
+            };
+            let d_q1 =
+                cuda_eval.upload_expert_slab(&quant(&lw.ffn.experts_w1, LdlqExpertProj::W1)?)?;
+            let d_q3 =
+                cuda_eval.upload_expert_slab(&quant(&lw.ffn.experts_w3, LdlqExpertProj::W3)?)?;
+            let (mse13, _) = cuda_eval.eval_layer_moe_probe_rel_err(
                 &dense_raw,
                 &d_q1,
                 &raw_w2,
@@ -703,24 +633,12 @@ pub fn profile_dsv41_layer_sensitivity(
                 &eval_state,
                 &h_ref_f32,
             )?;
-            w13_rel_mse.insert(k, rel_mse);
-        }
+            w13_rel_mse.insert(k.clone(), mse13);
+            drop((d_q1, d_q3));
 
-        // 4. Probe W2 formats holding W1/W3 = raw NVFP4
-        for &fmt in &absvq_fmts {
-            let k = format_key(fmt).to_owned();
-            w2_bytes.insert(k.clone(), proj_slab_bytes(fmt, n_exp, hidden, inter, 8));
-            let q2 = quantize_expert_slab_on_the_fly_with_cfg(
-                &lw.ffn.experts_w2,
-                fmt,
-                8,
-                &auto_quant,
-                Some(&eval_active),
-                Some((LdlqExpertProj::W2, &ldlq_factors)),
-                ldlq_cfg,
-            )?;
-            let d_q2 = cuda_eval.upload_expert_slab(&q2)?;
-            let (rel_mse, _) = cuda_eval.eval_layer_moe_probe_rel_err(
+            let d_q2 =
+                cuda_eval.upload_expert_slab(&quant(&lw.ffn.experts_w2, LdlqExpertProj::W2)?)?;
+            let (mse2, _) = cuda_eval.eval_layer_moe_probe_rel_err(
                 &dense_raw,
                 &raw_w1,
                 &d_q2,
@@ -728,7 +646,7 @@ pub fn profile_dsv41_layer_sensitivity(
                 &eval_state,
                 &h_ref_f32,
             )?;
-            w2_rel_mse.insert(k, rel_mse);
+            w2_rel_mse.insert(k, mse2);
         }
 
         drop(raw_w1);

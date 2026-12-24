@@ -1,30 +1,10 @@
 //! Streaming sharded checkpoint packer for DeepSeek-V4.1-Flash producing ready-to-serve
-//! Hugging Face directories (`*.safetensors` + `model.safetensors.index.json` + `dsv41_quant.json`).
-//!
-//! Supported recipes ([`Dsv41PackRecipe`]):
-//! - **`spark-2x-3bpw`** (`Spark2x3Bpw`): Uniform max-quality — all 40 layers
-//!   `w1/w3/w2 = AbsVq4d256` (`3.0625 bpw` g256, `GRID=9, CD=2`) -> `~193.8 GiB` MoE +
-//!   `~9.3 GiB` untouched FP8/BF16 dense = `~203 GiB` across 2× DGX Sparks.
-//! - **`spark-2x-2.9bpw`** / **`spark-2x-2.7bpw`** (`Spark2x29Bpw`): Extra headroom — protects
-//!   sensitive `w2` (`3.8–4.5×` more sensitive than `w1/w3` on SwiGLU) with `w2 = AbsVq4d256`
-//!   (`3.0625 bpw`) and `w1/w3 = AbsVq4096` (`2.5625 bpw`) -> `2.73 bpw`, `~173 GiB` MoE.
-//! - **`spark-2x-w2-nvfp4`** (`Spark2xW2Nvfp4`): Zero quant loss on `w2` — `w2` kept 100%
-//!   untouched native ModelOpt NVFP4 (`4.50 bpw`) + `w1/w3 = AbsVq4096` (`2.5625 bpw`) ->
-//!   `3.21 bpw` avg, `~203 GiB` MoE.
-//! - **`spark-2x-backheavy`** (`Spark2xBackHeavy`): Matches layer + `w2` sensitivity curve —
-//!   front half (`0..N/2`) uses `w2 = AbsVq4d256` + `w1/w3 = AbsVq4096`, back half (`N/2..N`)
-//!   uses `w2 = native NVFP4` + `w1/w3 = AbsVq4d256` -> `~3.14 bpw` avg, `~199 GiB` MoE.
-//! - **`nvfp4`** (`Nvfp4`): Lossless contiguous-slab repack keeping ModelOpt NVFP4 intact
-//!   (for 4× Sparks / multi-GPU nodes).
-//!
-//! Supports **stage-split output** (`stage: Option<(usize, usize)>`, e.g., `Some((0, 20))` for
-//! Spark A + Engram shard symlinks, `Some((20, 40))` for Spark B + MTP + head + embed) and
-//! streams one layer shard at a time so peak host RAM stays `< 16 GB`.
+//! Hugging Face directories (`*.safetensors` + `model.safetensors.index.json` + `dsv41_quant.json`),
+//! supporting stage-split output and delta-only upgrades with `< 16 GB` peak host RAM.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{self, File},
-    io::{BufWriter, Write as _},
+    fs,
     path::Path,
     time::Instant,
 };
@@ -51,11 +31,14 @@ mod delta_mtp;
 mod dfly2;
 mod gpu_quantizer;
 mod recipes;
-pub(crate) mod streaming_io;
+pub(crate) use crate::streaming_io;
 #[cfg(test)]
 mod tests;
 
-use delta_mtp::{pack_dsv41_delta, pack_dsv41_repack_mtp_only, pack_mtp_layer_into_writer};
+use delta_mtp::{
+    open_gpu_packer_logged, pack_dsv41_delta, pack_dsv41_repack_mtp_only,
+    pack_mtp_layer_into_writer,
+};
 pub use dfly2::{
     DFLY2_DEFAULT_FP8_MIN_NUMEL, DFLY2_MANIFEST_FILENAME, DFLY2_MANIFEST_FORMAT, Dfly2PackSummary,
     Dfly2QuantConfig, Dfly2QuantManifest, dequantize_fp8_b32_ue8m0_to_f32, pack_dfly2_dir,
@@ -69,38 +52,28 @@ pub use recipes::{
     Dsv41PackRecipe, Dsv41PackSummary, Dsv41QuantManifest, T16Codebook,
 };
 use streaming_io::{
-    HeaderEntry, IndexFile, IndexMetadata, PendingTensor, ShardReaderPool, StreamingShardWriter,
+    IndexFile, IndexMetadata, PendingTensor, ShardReaderPool, StreamingShardWriter,
     StreamingSourceIndex,
 };
 // ---------------------------------------------------------------------------
 // Tensor classification & layer packing helpers
 // ---------------------------------------------------------------------------
 
+fn parse_prefixed_index<'a>(name: &'a str, prefix: &str) -> Option<(usize, &'a str)> {
+    let (idx_s, rest) = name.strip_prefix(prefix)?.split_once('.')?;
+    Some((idx_s.parse().ok()?, rest))
+}
+
 pub(super) fn parse_layer_index(name: &str) -> Option<(usize, &str)> {
-    let rest = name.strip_prefix("layers.")?;
-    let dot = rest.find('.')?;
-    let idx: usize = rest[..dot].parse().ok()?;
-    Some((idx, &rest[dot + 1..]))
+    parse_prefixed_index(name, "layers.")
 }
 
 pub(super) fn parse_mtp_index(name: &str) -> Option<(usize, &str)> {
-    let rest = name.strip_prefix("mtp.")?;
-    let dot = rest.find('.')?;
-    let idx: usize = rest[..dot].parse().ok()?;
-    Some((idx, &rest[dot + 1..]))
+    parse_prefixed_index(name, "mtp.")
 }
 
 pub(super) fn t16_format_from_k(k_bits: u32) -> Result<MoeMatrixFormat> {
-    match k_bits {
-        2 => Ok(MoeMatrixFormat::T16K2),
-        3 => Ok(MoeMatrixFormat::T16K3),
-        4 => Ok(MoeMatrixFormat::T16K4),
-        5 => Ok(MoeMatrixFormat::T16K5),
-        6 => Ok(MoeMatrixFormat::T16K6),
-        7 => Ok(MoeMatrixFormat::T16K7),
-        8 => Ok(MoeMatrixFormat::T16K8),
-        other => bail!("invalid --mtp-t16 K={other} (expected 2..=8)"),
-    }
+    crate::t16_pack::t16_format_for_k(k_bits)
 }
 
 pub(super) fn resolve_mtp_t16_ldlq_cfg(base: &Dsv41LdlqConfig) -> Dsv41LdlqConfig {
@@ -230,40 +203,8 @@ fn write_pending_to_shard_path(
     path: &Path,
     pending: &[PendingTensor],
 ) -> Result<(Vec<String>, u64)> {
-    let mut header_map = serde_json::Map::new();
-    let mut meta = serde_json::Map::new();
-    meta.insert("format".to_owned(), Value::String("pt".to_owned()));
-    header_map.insert("__metadata__".to_owned(), Value::Object(meta));
-
-    let mut offset = 0usize;
-    let mut names = Vec::with_capacity(pending.len());
-    for t in pending {
-        let end = offset + t.data.len();
-        let entry = HeaderEntry {
-            dtype: &t.dtype,
-            shape: &t.shape,
-            data_offsets: [offset, end],
-        };
-        header_map.insert(t.name.clone(), serde_json::to_value(entry)?);
-        names.push(t.name.clone());
-        offset = end;
-    }
-    let mut header_bytes = serde_json::to_vec(&Value::Object(header_map))?;
-    while !header_bytes.len().is_multiple_of(8) {
-        header_bytes.push(b' ');
-    }
-
-    let file = File::create(path).with_context(|| format!("creating shard {}", path.display()))?;
-    let mut w = BufWriter::with_capacity(8 * 1024 * 1024, file);
-    let hlen = u64::try_from(header_bytes.len())?;
-    w.write_all(&hlen.to_le_bytes())?;
-    w.write_all(&header_bytes)?;
-    for t in pending {
-        w.write_all(&t.data)?;
-    }
-    w.flush()?;
-
-    Ok((names, u64::try_from(offset)?))
+    let (bytes, names) = crate::streaming_io::write_pending_to_shard_path(path, pending)?;
+    Ok((names, bytes))
 }
 
 pub(super) fn hardlink_or_symlink_shard(src_path: &Path, dst_path: &Path) -> Result<()> {
@@ -455,36 +396,9 @@ pub fn pack_dsv41_checkpoint(
                 && loc.dtype == "BF16"
                 && loc.shape.len() == 2
             {
-                let rows = loc.shape[0];
-                let cols = loc.shape[1];
-                let mut q_bytes = vec![0u8; rows * cols];
-                let mut sc_bytes = Vec::with_capacity(rows * 4);
-                for r in 0..rows {
-                    let base = r * cols * 2;
-                    let mut max_abs = 0.0f32;
-                    for c in 0..cols {
-                        let bits = u16::from_le_bytes([data[base + c * 2], data[base + c * 2 + 1]]);
-                        max_abs = max_abs.max(half::bf16::from_bits(bits).to_f32().abs());
-                    }
-                    let sc = if max_abs > 1e-12 {
-                        max_abs / 127.0
-                    } else {
-                        1.0
-                    };
-                    let inv = if max_abs > 1e-12 {
-                        127.0 / max_abs
-                    } else {
-                        0.0
-                    };
-                    sc_bytes.extend_from_slice(&sc.to_le_bytes());
-                    let q_base = r * cols;
-                    for c in 0..cols {
-                        let bits = u16::from_le_bytes([data[base + c * 2], data[base + c * 2 + 1]]);
-                        let v = half::bf16::from_bits(bits).to_f32();
-                        q_bytes[q_base + c] =
-                            ((v * inv).round().clamp(-127.0, 127.0) as i8).cast_unsigned();
-                    }
-                }
+                let (rows, cols) = (loc.shape[0], loc.shape[1]);
+                let (q_bytes, sc_bytes) =
+                    crate::t16_pack::quantize_bf16_embed_to_int8(&data, rows, cols)?;
                 writer.push_with_limit(
                     "embed.weight".to_owned(),
                     "I8".to_owned(),
@@ -503,66 +417,15 @@ pub fn pack_dsv41_checkpoint(
             }
             if quant_head_nvfp4
                 && name == "head.weight"
-                && loc.shape.len() == 2
-                && loc.shape[1].is_multiple_of(16)
+                && crate::t16_pack::try_push_dense_nvfp4(
+                    name,
+                    &src_index,
+                    &mut pool,
+                    writer,
+                    Some(MAX_MISC_SHARD_BYTES),
+                    &mut skip_keys,
+                )?
             {
-                let out_dim = loc.shape[0];
-                let in_dim = loc.shape[1];
-                let lin_opt = match loc.dtype.as_str() {
-                    "F8_E4M3" | "U8" if src_index.tensors.contains_key("head.scale") => {
-                        let s_bytes = pool.read_tensor_bytes(&src_index.tensors["head.scale"])?;
-                        skip_keys.insert("head.scale".to_owned());
-                        Some(siphon_runtime::dsv41::Dsv41LinearWeight::Fp8B32Ue8m0 {
-                            weight: data,
-                            scale: s_bytes,
-                            out_dim,
-                            in_dim,
-                        })
-                    }
-                    "BF16" => Some(siphon_runtime::dsv41::Dsv41LinearWeight::Bf16 {
-                        data: data
-                            .as_chunks::<2>()
-                            .0
-                            .iter()
-                            .map(|c| u16::from_le_bytes(*c))
-                            .collect(),
-                        out_dim,
-                        in_dim,
-                    }),
-                    _ => None,
-                };
-                if let Some(lin) = lin_opt
-                    && let siphon_runtime::dsv41::Dsv41LinearWeight::Nvfp4 {
-                        weight,
-                        scale,
-                        gs2,
-                        out_dim,
-                        in_dim,
-                    } = crate::dsv41_eval::quantize_linear_to_nvfp4(&lin)?
-                {
-                    writer.push_with_limit(
-                        "head.weight".to_owned(),
-                        "U8".to_owned(),
-                        vec![out_dim, in_dim / 2],
-                        weight,
-                        MAX_MISC_SHARD_BYTES,
-                    )?;
-                    writer.push_with_limit(
-                        "head.weight_scale".to_owned(),
-                        "F8_E4M3".to_owned(),
-                        vec![out_dim, in_dim / 16],
-                        scale,
-                        MAX_MISC_SHARD_BYTES,
-                    )?;
-                    writer.push_with_limit(
-                        "head.weight_scale_2".to_owned(),
-                        "F32".to_owned(),
-                        vec![1],
-                        gs2.to_le_bytes().to_vec(),
-                        MAX_MISC_SHARD_BYTES,
-                    )?;
-                    continue;
-                }
                 continue;
             }
             writer.push_with_limit(
@@ -619,33 +482,12 @@ pub fn pack_dsv41_checkpoint(
     } else {
         None
     };
-    let gpu_packer: Option<GpuAbsVqPacker> = if opts.recipe == Dsv41PackRecipe::Nvfp4
-        && mtp_t16_fmt.is_none()
-    {
-        None
-    } else {
-        #[cfg(any(target_os = "linux", target_os = "windows"))]
-        {
-            match GpuAbsVqPacker::new(0) {
-                Ok(p) => {
-                    eprintln!(
-                        "[pack] using CUDA GPU canonical AbsVQ quantizer (laminar_quant_nvfp4_to_absvq* + laminar_ldlq_*)"
-                    );
-                    Some(p)
-                }
-                Err(err) => {
-                    eprintln!(
-                        "[pack] CUDA GPU AbsVQ quantizer unavailable ({err:#}); falling back to CPU"
-                    );
-                    None
-                }
-            }
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-        {
+    let gpu_packer: Option<GpuAbsVqPacker> =
+        if opts.recipe == Dsv41PackRecipe::Nvfp4 && mtp_t16_fmt.is_none() {
             None
-        }
-    };
+        } else {
+            open_gpu_packer_logged("pack")
+        };
     let mut manifest_layers = BTreeMap::new();
     let total_stage_layers = stage_end - stage_start;
     let layer_loop_t0 = Instant::now();
@@ -674,79 +516,15 @@ pub fn pack_dsv41_checkpoint(
             };
             if quant_dense_nvfp4 {
                 for name in non_exp {
-                    if !is_dense_nvfp4_target(name) {
-                        continue;
-                    }
-                    let prefix = name.trim_end_matches(".weight");
-                    let scale_key = format!("{prefix}.scale");
-                    let w_loc = &src_index.tensors[name];
-                    if w_loc.shape.len() != 2 || !w_loc.shape[1].is_multiple_of(16) {
-                        continue;
-                    }
-                    let out_dim = w_loc.shape[0];
-                    let in_dim = w_loc.shape[1];
-                    let w_bytes = pool.read_tensor_bytes(w_loc)?;
-                    let lin = match w_loc.dtype.as_str() {
-                        "F8_E4M3" | "U8" if src_index.tensors.contains_key(&scale_key) => {
-                            let s_bytes = pool.read_tensor_bytes(&src_index.tensors[&scale_key])?;
-                            skipped_scales.insert(scale_key);
-                            siphon_runtime::dsv41::Dsv41LinearWeight::Fp8B32Ue8m0 {
-                                weight: w_bytes,
-                                scale: s_bytes,
-                                out_dim,
-                                in_dim,
-                            }
-                        }
-                        "BF16" => siphon_runtime::dsv41::Dsv41LinearWeight::Bf16 {
-                            data: w_bytes
-                                .as_chunks::<2>()
-                                .0
-                                .iter()
-                                .map(|c| u16::from_le_bytes(*c))
-                                .collect(),
-                            out_dim,
-                            in_dim,
-                        },
-                        "F32" => siphon_runtime::dsv41::Dsv41LinearWeight::Fp32 {
-                            data: w_bytes
-                                .as_chunks::<4>()
-                                .0
-                                .iter()
-                                .map(|c| f32::from_le_bytes(*c))
-                                .collect(),
-                            out_dim,
-                            in_dim,
-                        },
-                        _ => continue,
-                    };
-                    let packed = crate::dsv41_eval::quantize_linear_to_nvfp4(&lin)?;
-                    if let siphon_runtime::dsv41::Dsv41LinearWeight::Nvfp4 {
-                        weight,
-                        scale,
-                        gs2,
-                        out_dim,
-                        in_dim,
-                    } = packed
-                    {
-                        writer.push(
-                            format!("{prefix}.weight"),
-                            "U8".to_owned(),
-                            vec![out_dim, in_dim / 2],
-                            weight,
-                        );
-                        writer.push(
-                            format!("{prefix}.weight_scale"),
-                            "F8_E4M3".to_owned(),
-                            vec![out_dim, in_dim / 16],
-                            scale,
-                        );
-                        writer.push(
-                            format!("{prefix}.weight_scale_2"),
-                            "F32".to_owned(),
-                            vec![1],
-                            gs2.to_le_bytes().to_vec(),
-                        );
-                        skipped_scales.insert(name.clone());
+                    if is_dense_nvfp4_target(name) {
+                        crate::t16_pack::try_push_dense_nvfp4(
+                            name,
+                            &src_index,
+                            &mut pool,
+                            &mut writer,
+                            None,
+                            &mut skipped_scales,
+                        )?;
                     }
                 }
             }
@@ -980,6 +758,94 @@ fn pack_layer_expert_proj(
     )
 }
 
+pub(super) fn quantize_nvfp4_slab_cpu(
+    target_fmt: MoeMatrixFormat,
+    nvfp4_q: &[u8],
+    nvfp4_s: &[u8],
+    gs2: &[f32],
+    n_rows: usize,
+    in_dim: usize,
+    group_shift: u32,
+) -> (Vec<u8>, Vec<u8>) {
+    match target_fmt {
+        MoeMatrixFormat::AbsVq4d256 => {
+            quantize_nvfp4_slab_to_absvq4d256(nvfp4_q, nvfp4_s, gs2, n_rows, in_dim, group_shift)
+        }
+        MoeMatrixFormat::AbsVq4096 => {
+            quantize_nvfp4_slab_to_absvq4096(nvfp4_q, nvfp4_s, gs2, n_rows, in_dim, group_shift)
+        }
+        MoeMatrixFormat::AbsVq8d256 => {
+            quantize_nvfp4_slab_to_absvq8d256(nvfp4_q, nvfp4_s, gs2, n_rows, in_dim, group_shift)
+        }
+        MoeMatrixFormat::AbsVq8d16 => {
+            quantize_nvfp4_slab_to_absvq8d16(nvfp4_q, nvfp4_s, gs2, n_rows, in_dim, group_shift)
+        }
+        fmt if fmt.is_qtip_v2() => siphon_runtime::qtip::quantize_nvfp4_slab_to_qtip_v2(
+            fmt.qtip_v2_k_bits().expect("qtip k_bits"),
+            nvfp4_q,
+            nvfp4_s,
+            gs2,
+            n_rows,
+            in_dim,
+            group_shift,
+        ),
+        fmt if fmt.is_t16() => siphon_runtime::t16::quantize_nvfp4_slab_to_t16(
+            fmt.t16_k_bits().expect("t16 k_bits"),
+            nvfp4_q,
+            nvfp4_s,
+            gs2,
+            n_rows,
+            in_dim,
+            group_shift,
+        ),
+        _ => unreachable!(),
+    }
+}
+
+pub(crate) fn build_quant_expert_weight(
+    fmt: MoeMatrixFormat,
+    codes: Vec<u8>,
+    scales: Vec<u16>,
+    num_experts: usize,
+    out_dim: usize,
+    in_dim: usize,
+    group_shift: u32,
+) -> siphon_runtime::dsv41::Dsv41ExpertWeight {
+    use siphon_runtime::dsv41::Dsv41ExpertWeight as Ew;
+    macro_rules! mk {
+        ($($var:ident),+ $(,)?) => {
+            match fmt {
+                $(MoeMatrixFormat::$var => Ew::$var { codes, scales, num_experts, out_dim, in_dim, group_shift },)+
+                _ => unreachable!(),
+            }
+        };
+    }
+    mk!(
+        AbsVq4d256, AbsVq4096, AbsVq8d256, AbsVq8d16, QtipV2K3, QtipV2K4, QtipV2K5, QtipV2K6,
+        QtipV2K7, T16K2, T16K3, T16K4, T16K5, T16K6, T16K7, T16K8,
+    )
+}
+
+pub(crate) const fn expert_weight_format_and_gs(
+    w: &siphon_runtime::dsv41::Dsv41ExpertWeight,
+) -> Option<(MoeMatrixFormat, Option<u32>)> {
+    use siphon_runtime::dsv41::Dsv41ExpertWeight as Ew;
+    macro_rules! fmt_gs {
+        ($($var:ident),+ $(,)?) => {
+            match w {
+                Ew::Nvfp4 { .. } => Some((MoeMatrixFormat::Nvfp4, None)),
+                Ew::Mxfp4 { .. } => Some((MoeMatrixFormat::Mxfp4, None)),
+                $(Ew::$var { group_shift, .. } => Some((MoeMatrixFormat::$var, Some(*group_shift))),)+
+                Ew::Bf16 { .. } => None,
+            }
+        };
+    }
+    fmt_gs!(
+        AbsVq4d256, AbsVq4096, AbsVq8d256, AbsVq8d16, QtipV2K3, QtipV2K4, QtipV2K5, QtipV2K6,
+        QtipV2K7, T16K2, T16K3, T16K4, T16K5, T16K6, T16K7, T16K8,
+    )
+}
+
 #[expect(
     clippy::too_many_arguments,
     clippy::too_many_lines,
@@ -999,7 +865,6 @@ fn pack_layer_expert_proj_to_weight(
     ldlq_cfg: &Dsv41LdlqConfig,
     t16_codebook: T16Codebook,
 ) -> Result<siphon_runtime::dsv41::Dsv41ExpertWeight> {
-    use siphon_runtime::dsv41::Dsv41ExpertWeight as Ew;
     let first_weight_key = exp_map
         .get(&(0, proj.to_owned(), "weight".to_owned()))
         .ok_or_else(|| anyhow::anyhow!("layer {layer_id}: missing expert 0 `{proj}.weight`"))?;
@@ -1019,44 +884,35 @@ fn pack_layer_expert_proj_to_weight(
     let mut gs2 = vec![1.0f32; n_experts];
 
     let is_nvfp4_src = exp_map.contains_key(&(0, proj.to_owned(), "weight_scale".to_owned()));
-    let q_stride = out_dim * packed_k;
-    let s_stride = out_dim * s_cols;
+    let (q_stride, s_stride) = (out_dim * packed_k, out_dim * s_cols);
+    let get_loc = |e: usize,
+                   suf: &str,
+                   expect_shape: Option<[usize; 2]>|
+     -> Result<&crate::streaming_io::SrcTensorLoc> {
+        let key = exp_map
+            .get(&(e, proj.to_owned(), suf.to_owned()))
+            .ok_or_else(|| {
+                anyhow::anyhow!("layer {layer_id}: missing expert {e} `{proj}.{suf}`")
+            })?;
+        let loc = &src_index.tensors[key];
+        if let Some(sh) = expect_shape {
+            ensure!(
+                loc.shape == sh,
+                "layer {layer_id} expert {e} `{proj}.{suf}` shape {:?} != {sh:?}",
+                loc.shape
+            );
+        }
+        Ok(loc)
+    };
     if is_nvfp4_src {
         for e in 0..n_experts {
-            let wk = exp_map
-                .get(&(e, proj.to_owned(), "weight".to_owned()))
-                .ok_or_else(|| {
-                    anyhow::anyhow!("layer {layer_id}: missing expert {e} `{proj}.weight`")
-                })?;
-            let sk = exp_map
-                .get(&(e, proj.to_owned(), "weight_scale".to_owned()))
-                .ok_or_else(|| {
-                    anyhow::anyhow!("layer {layer_id}: missing expert {e} `{proj}.weight_scale`")
-                })?;
-            let g2k = exp_map
-                .get(&(e, proj.to_owned(), "weight_scale_2".to_owned()))
-                .ok_or_else(|| {
-                    anyhow::anyhow!("layer {layer_id}: missing expert {e} `{proj}.weight_scale_2`")
-                })?;
-
-            let w_loc = &src_index.tensors[wk];
-            let s_loc = &src_index.tensors[sk];
-            let g2_loc = &src_index.tensors[g2k];
-            ensure!(
-                w_loc.shape == [out_dim, packed_k],
-                "layer {layer_id} expert {e} `{proj}.weight` shape {:?} != [{out_dim}, {packed_k}]",
-                w_loc.shape
-            );
-            ensure!(
-                s_loc.shape == [out_dim, s_cols],
-                "layer {layer_id} expert {e} `{proj}.weight_scale` shape {:?} != [{out_dim}, {s_cols}]",
-                s_loc.shape
-            );
+            let w_loc = get_loc(e, "weight", Some([out_dim, packed_k]))?;
+            let s_loc = get_loc(e, "weight_scale", Some([out_dim, s_cols]))?;
+            let g2_loc = get_loc(e, "weight_scale_2", None)?;
             ensure!(
                 g2_loc.byte_len == 4,
                 "layer {layer_id} expert {e} `{proj}.weight_scale_2` must be 4-byte F32"
             );
-
             pool.read_tensor_into(w_loc, &mut nvfp4_q[e * q_stride..(e + 1) * q_stride])?;
             pool.read_tensor_into(s_loc, &mut nvfp4_s[e * s_stride..(e + 1) * s_stride])?;
             let mut g2_buf = [0u8; 4];
@@ -1064,39 +920,15 @@ fn pack_layer_expert_proj_to_weight(
             gs2[e] = f32::from_le_bytes(g2_buf);
         }
     } else {
-        // Source is per-expert MXFP4 (`weight` + `scale` block-32 UE8M0, e.g. built-in DSpark
-        // `mtp.0..2` experts). Losslessly repack each expert into NVFP4 (`repack_mxfp4_to_nvfp4`,
-        // 132.8 dB SQNR) so BOTH GPU and CPU T16/AbsVQ quantizers run identically.
         ensure!(
             in_dim.is_multiple_of(32),
             "layer {layer_id} `{proj}` MXFP4 in_dim ({in_dim}) must be a multiple of 32"
         );
         let mx_s_cols = in_dim / 32;
-        let mut exp_q = vec![0u8; q_stride];
-        let mut exp_s = vec![0u8; out_dim * mx_s_cols];
+        let (mut exp_q, mut exp_s) = (vec![0u8; q_stride], vec![0u8; out_dim * mx_s_cols]);
         for e in 0..n_experts {
-            let wk = exp_map
-                .get(&(e, proj.to_owned(), "weight".to_owned()))
-                .ok_or_else(|| {
-                    anyhow::anyhow!("layer {layer_id}: missing expert {e} `{proj}.weight`")
-                })?;
-            let sk = exp_map
-                .get(&(e, proj.to_owned(), "scale".to_owned()))
-                .ok_or_else(|| {
-                    anyhow::anyhow!("layer {layer_id}: missing expert {e} `{proj}.scale`")
-                })?;
-            let w_loc = &src_index.tensors[wk];
-            let s_loc = &src_index.tensors[sk];
-            ensure!(
-                w_loc.shape == [out_dim, packed_k],
-                "layer {layer_id} expert {e} `{proj}.weight` shape {:?} != [{out_dim}, {packed_k}]",
-                w_loc.shape
-            );
-            ensure!(
-                s_loc.shape == [out_dim, mx_s_cols],
-                "layer {layer_id} expert {e} `{proj}.scale` shape {:?} != [{out_dim}, {mx_s_cols}]",
-                s_loc.shape
-            );
+            let w_loc = get_loc(e, "weight", Some([out_dim, packed_k]))?;
+            let s_loc = get_loc(e, "scale", Some([out_dim, mx_s_cols]))?;
             pool.read_tensor_into(w_loc, &mut exp_q)?;
             pool.read_tensor_into(s_loc, &mut exp_s)?;
             let (q_e, s_e, g_e) =
@@ -1111,22 +943,18 @@ fn pack_layer_expert_proj_to_weight(
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     let _ = (gpu_packer, t16_codebook);
     match target_fmt {
-        MoeMatrixFormat::AbsVq4d256
-        | MoeMatrixFormat::AbsVq4096
-        | MoeMatrixFormat::AbsVq8d256
-        | MoeMatrixFormat::AbsVq8d16
-        | MoeMatrixFormat::QtipV2K3
-        | MoeMatrixFormat::QtipV2K4
-        | MoeMatrixFormat::QtipV2K5
-        | MoeMatrixFormat::QtipV2K6
-        | MoeMatrixFormat::QtipV2K7
-        | MoeMatrixFormat::T16K2
-        | MoeMatrixFormat::T16K3
-        | MoeMatrixFormat::T16K4
-        | MoeMatrixFormat::T16K5
-        | MoeMatrixFormat::T16K6
-        | MoeMatrixFormat::T16K7
-        | MoeMatrixFormat::T16K8 => {
+        MoeMatrixFormat::Nvfp4 => Ok(siphon_runtime::dsv41::Dsv41ExpertWeight::Nvfp4 {
+            weight: nvfp4_q,
+            weight_scale: nvfp4_s,
+            weight_scale_2: gs2,
+            num_experts: n_experts,
+            out_dim,
+            in_dim,
+        }),
+        MoeMatrixFormat::Mxfp4 => {
+            bail!("unsupported target MoE format Mxfp4 in DeepSeek-V4.1 packer")
+        }
+        _ => {
             ensure!(
                 in_dim.is_multiple_of(256),
                 "layer {layer_id} `{proj}` in_dim ({in_dim}) must be a multiple of 256 for {target_fmt:?}"
@@ -1146,10 +974,11 @@ fn pack_layer_expert_proj_to_weight(
             };
             #[cfg(not(any(target_os = "linux", target_os = "windows")))]
             let _ = gpu_gain;
-            let (q_bytes, mut s_bytes, gain_applied_on_gpu) = if let Some(lf) = ldlq_factors {
-                #[cfg(any(target_os = "linux", target_os = "windows"))]
-                if let Some(gpu) = gpu_packer {
-                    gpu.quantize_slab_hybrid_ldlq_with_gain_cb(
+
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            let gpu_res = if let Some(gpu) = gpu_packer {
+                if let Some(lf) = ldlq_factors {
+                    Some(gpu.quantize_slab_hybrid_ldlq_with_gain_cb(
                         target_fmt,
                         ldlq_proj,
                         &nvfp4_q,
@@ -1163,9 +992,9 @@ fn pack_layer_expert_proj_to_weight(
                         None,
                         gpu_gain,
                         t16_codebook,
-                    )?
-                } else if ldlq_proj == LdlqExpertProj::W2 {
-                    let (c, s) = quantize_nvfp4_slab_block256_ldlq(
+                    )?)
+                } else if !target_fmt.is_qtip_v2() && !target_fmt.is_t16() {
+                    let (c, s) = gpu.quantize_slab(
                         target_fmt,
                         &nvfp4_q,
                         &nvfp4_s,
@@ -1174,252 +1003,72 @@ fn pack_layer_expert_proj_to_weight(
                         out_dim,
                         in_dim,
                         group_shift,
-                        lf,
-                        None,
                     )?;
-                    (c, s, false)
+                    Some((c, s, false))
+                } else if group_shift == 8 {
+                    Some(gpu.quantize_slab_unweighted_with_gain(
+                        target_fmt,
+                        &nvfp4_q,
+                        &nvfp4_s,
+                        &gs2,
+                        n_experts,
+                        out_dim,
+                        in_dim,
+                        group_shift,
+                        gpu_gain,
+                        t16_codebook,
+                    )?)
                 } else {
-                    let (c, s) = quantize_nvfp4_slab_full_ldlq(
-                        target_fmt,
-                        &nvfp4_q,
-                        &nvfp4_s,
-                        &gs2,
-                        n_experts,
-                        out_dim,
-                        in_dim,
-                        group_shift,
-                        &lf.w13,
-                        None,
-                    )?;
-                    (c, s, false)
-                }
-                #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-                if ldlq_proj == LdlqExpertProj::W2 {
-                    let (c, s) = quantize_nvfp4_slab_block256_ldlq(
-                        target_fmt,
-                        &nvfp4_q,
-                        &nvfp4_s,
-                        &gs2,
-                        n_experts,
-                        out_dim,
-                        in_dim,
-                        group_shift,
-                        lf,
-                        None,
-                    )?;
-                    (c, s, false)
-                } else {
-                    let (c, s) = quantize_nvfp4_slab_full_ldlq(
-                        target_fmt,
-                        &nvfp4_q,
-                        &nvfp4_s,
-                        &gs2,
-                        n_experts,
-                        out_dim,
-                        in_dim,
-                        group_shift,
-                        &lf.w13,
-                        None,
-                    )?;
-                    (c, s, false)
+                    None
                 }
             } else {
-                #[cfg(any(target_os = "linux", target_os = "windows"))]
-                if let Some(gpu) = gpu_packer {
-                    if !target_fmt.is_qtip_v2() && !target_fmt.is_t16() {
-                        let (c, s) = gpu.quantize_slab(
-                            target_fmt,
-                            &nvfp4_q,
-                            &nvfp4_s,
-                            &gs2,
-                            n_experts,
-                            out_dim,
-                            in_dim,
-                            group_shift,
-                        )?;
-                        (c, s, false)
-                    } else if group_shift == 8 {
-                        gpu.quantize_slab_unweighted_with_gain(
-                            target_fmt,
-                            &nvfp4_q,
-                            &nvfp4_s,
-                            &gs2,
-                            n_experts,
-                            out_dim,
-                            in_dim,
-                            group_shift,
-                            gpu_gain,
-                            t16_codebook,
-                        )?
-                    } else if let Some(k_bits) = target_fmt.qtip_v2_k_bits() {
-                        let (c, s) = siphon_runtime::qtip::quantize_nvfp4_slab_to_qtip_v2(
-                            k_bits,
-                            &nvfp4_q,
-                            &nvfp4_s,
-                            &gs2,
-                            n_rows,
-                            in_dim,
-                            group_shift,
-                        );
-                        (c, s, false)
-                    } else {
-                        let k_bits = target_fmt.t16_k_bits().expect("t16 k_bits");
-                        let (c, s) = siphon_runtime::t16::quantize_nvfp4_slab_to_t16(
-                            k_bits,
-                            &nvfp4_q,
-                            &nvfp4_s,
-                            &gs2,
-                            n_rows,
-                            in_dim,
-                            group_shift,
-                        );
-                        (c, s, false)
-                    }
+                None
+            };
+            #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+            let gpu_res: Option<(Vec<u8>, Vec<u8>, bool)> = None;
+
+            let (q_bytes, mut s_bytes, gain_applied_on_gpu) = if let Some(res) = gpu_res {
+                res
+            } else if let Some(lf) = ldlq_factors {
+                let (c, s) = if ldlq_proj == LdlqExpertProj::W2 {
+                    quantize_nvfp4_slab_block256_ldlq(
+                        target_fmt,
+                        &nvfp4_q,
+                        &nvfp4_s,
+                        &gs2,
+                        n_experts,
+                        out_dim,
+                        in_dim,
+                        group_shift,
+                        lf,
+                        None,
+                    )?
                 } else {
-                    let (c, s) = match target_fmt {
-                        MoeMatrixFormat::AbsVq4d256 => quantize_nvfp4_slab_to_absvq4d256(
-                            &nvfp4_q,
-                            &nvfp4_s,
-                            &gs2,
-                            n_rows,
-                            in_dim,
-                            group_shift,
-                        ),
-                        MoeMatrixFormat::AbsVq4096 => quantize_nvfp4_slab_to_absvq4096(
-                            &nvfp4_q,
-                            &nvfp4_s,
-                            &gs2,
-                            n_rows,
-                            in_dim,
-                            group_shift,
-                        ),
-                        MoeMatrixFormat::AbsVq8d256 => quantize_nvfp4_slab_to_absvq8d256(
-                            &nvfp4_q,
-                            &nvfp4_s,
-                            &gs2,
-                            n_rows,
-                            in_dim,
-                            group_shift,
-                        ),
-                        MoeMatrixFormat::AbsVq8d16 => quantize_nvfp4_slab_to_absvq8d16(
-                            &nvfp4_q,
-                            &nvfp4_s,
-                            &gs2,
-                            n_rows,
-                            in_dim,
-                            group_shift,
-                        ),
-                        MoeMatrixFormat::QtipV2K3
-                        | MoeMatrixFormat::QtipV2K4
-                        | MoeMatrixFormat::QtipV2K5
-                        | MoeMatrixFormat::QtipV2K6
-                        | MoeMatrixFormat::QtipV2K7 => {
-                            let k_bits = target_fmt.qtip_v2_k_bits().expect("qtip k_bits");
-                            siphon_runtime::qtip::quantize_nvfp4_slab_to_qtip_v2(
-                                k_bits,
-                                &nvfp4_q,
-                                &nvfp4_s,
-                                &gs2,
-                                n_rows,
-                                in_dim,
-                                group_shift,
-                            )
-                        }
-                        MoeMatrixFormat::T16K2
-                        | MoeMatrixFormat::T16K3
-                        | MoeMatrixFormat::T16K4
-                        | MoeMatrixFormat::T16K5
-                        | MoeMatrixFormat::T16K6
-                        | MoeMatrixFormat::T16K7
-                        | MoeMatrixFormat::T16K8 => {
-                            let k_bits = target_fmt.t16_k_bits().expect("t16 k_bits");
-                            siphon_runtime::t16::quantize_nvfp4_slab_to_t16(
-                                k_bits,
-                                &nvfp4_q,
-                                &nvfp4_s,
-                                &gs2,
-                                n_rows,
-                                in_dim,
-                                group_shift,
-                            )
-                        }
-                        _ => unreachable!(),
-                    };
-                    (c, s, false)
-                }
-                #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-                {
-                    let (c, s) = match target_fmt {
-                        MoeMatrixFormat::AbsVq4d256 => quantize_nvfp4_slab_to_absvq4d256(
-                            &nvfp4_q,
-                            &nvfp4_s,
-                            &gs2,
-                            n_rows,
-                            in_dim,
-                            group_shift,
-                        ),
-                        MoeMatrixFormat::AbsVq4096 => quantize_nvfp4_slab_to_absvq4096(
-                            &nvfp4_q,
-                            &nvfp4_s,
-                            &gs2,
-                            n_rows,
-                            in_dim,
-                            group_shift,
-                        ),
-                        MoeMatrixFormat::AbsVq8d256 => quantize_nvfp4_slab_to_absvq8d256(
-                            &nvfp4_q,
-                            &nvfp4_s,
-                            &gs2,
-                            n_rows,
-                            in_dim,
-                            group_shift,
-                        ),
-                        MoeMatrixFormat::AbsVq8d16 => quantize_nvfp4_slab_to_absvq8d16(
-                            &nvfp4_q,
-                            &nvfp4_s,
-                            &gs2,
-                            n_rows,
-                            in_dim,
-                            group_shift,
-                        ),
-                        MoeMatrixFormat::QtipV2K3
-                        | MoeMatrixFormat::QtipV2K4
-                        | MoeMatrixFormat::QtipV2K5
-                        | MoeMatrixFormat::QtipV2K6
-                        | MoeMatrixFormat::QtipV2K7 => {
-                            let k_bits = target_fmt.qtip_v2_k_bits().expect("qtip k_bits");
-                            siphon_runtime::qtip::quantize_nvfp4_slab_to_qtip_v2(
-                                k_bits,
-                                &nvfp4_q,
-                                &nvfp4_s,
-                                &gs2,
-                                n_rows,
-                                in_dim,
-                                group_shift,
-                            )
-                        }
-                        MoeMatrixFormat::T16K2
-                        | MoeMatrixFormat::T16K3
-                        | MoeMatrixFormat::T16K4
-                        | MoeMatrixFormat::T16K5
-                        | MoeMatrixFormat::T16K6
-                        | MoeMatrixFormat::T16K7
-                        | MoeMatrixFormat::T16K8 => {
-                            let k_bits = target_fmt.t16_k_bits().expect("t16 k_bits");
-                            siphon_runtime::t16::quantize_nvfp4_slab_to_t16(
-                                k_bits,
-                                &nvfp4_q,
-                                &nvfp4_s,
-                                &gs2,
-                                n_rows,
-                                in_dim,
-                                group_shift,
-                            )
-                        }
-                        _ => unreachable!(),
-                    };
-                    (c, s, false)
-                }
+                    quantize_nvfp4_slab_full_ldlq(
+                        target_fmt,
+                        &nvfp4_q,
+                        &nvfp4_s,
+                        &gs2,
+                        n_experts,
+                        out_dim,
+                        in_dim,
+                        group_shift,
+                        &lf.w13,
+                        None,
+                    )?
+                };
+                (c, s, false)
+            } else {
+                let (c, s) = quantize_nvfp4_slab_cpu(
+                    target_fmt,
+                    &nvfp4_q,
+                    &nvfp4_s,
+                    &gs2,
+                    n_rows,
+                    in_dim,
+                    group_shift,
+                );
+                (c, s, false)
             };
             if want_refit || (ldlq_cfg.output_gain != OutputGainMode::Off && !gain_applied_on_gpu) {
                 crate::dsv41_ldlq_post::postprocess_nvfp4_quantized_slab(
@@ -1444,157 +1093,19 @@ fn pack_layer_expert_proj_to_weight(
                 .iter()
                 .map(|c| u16::from_le_bytes(*c))
                 .collect();
-            let ew = match target_fmt {
-                MoeMatrixFormat::AbsVq4d256 => Ew::AbsVq4d256 {
-                    codes: q_bytes,
-                    scales,
-                    num_experts: n_experts,
-                    out_dim,
-                    in_dim,
-                    group_shift,
-                },
-                MoeMatrixFormat::AbsVq4096 => Ew::AbsVq4096 {
-                    codes: q_bytes,
-                    scales,
-                    num_experts: n_experts,
-                    out_dim,
-                    in_dim,
-                    group_shift,
-                },
-                MoeMatrixFormat::AbsVq8d256 => Ew::AbsVq8d256 {
-                    codes: q_bytes,
-                    scales,
-                    num_experts: n_experts,
-                    out_dim,
-                    in_dim,
-                    group_shift,
-                },
-                MoeMatrixFormat::AbsVq8d16 => Ew::AbsVq8d16 {
-                    codes: q_bytes,
-                    scales,
-                    num_experts: n_experts,
-                    out_dim,
-                    in_dim,
-                    group_shift,
-                },
-                MoeMatrixFormat::QtipV2K3 => Ew::QtipV2K3 {
-                    codes: q_bytes,
-                    scales,
-                    num_experts: n_experts,
-                    out_dim,
-                    in_dim,
-                    group_shift,
-                },
-                MoeMatrixFormat::QtipV2K4 => Ew::QtipV2K4 {
-                    codes: q_bytes,
-                    scales,
-                    num_experts: n_experts,
-                    out_dim,
-                    in_dim,
-                    group_shift,
-                },
-                MoeMatrixFormat::QtipV2K5 => Ew::QtipV2K5 {
-                    codes: q_bytes,
-                    scales,
-                    num_experts: n_experts,
-                    out_dim,
-                    in_dim,
-                    group_shift,
-                },
-                MoeMatrixFormat::QtipV2K6 => Ew::QtipV2K6 {
-                    codes: q_bytes,
-                    scales,
-                    num_experts: n_experts,
-                    out_dim,
-                    in_dim,
-                    group_shift,
-                },
-                MoeMatrixFormat::QtipV2K7 => Ew::QtipV2K7 {
-                    codes: q_bytes,
-                    scales,
-                    num_experts: n_experts,
-                    out_dim,
-                    in_dim,
-                    group_shift,
-                },
-                MoeMatrixFormat::T16K2 => Ew::T16K2 {
-                    codes: q_bytes,
-                    scales,
-                    num_experts: n_experts,
-                    out_dim,
-                    in_dim,
-                    group_shift,
-                },
-                MoeMatrixFormat::T16K3 => Ew::T16K3 {
-                    codes: q_bytes,
-                    scales,
-                    num_experts: n_experts,
-                    out_dim,
-                    in_dim,
-                    group_shift,
-                },
-                MoeMatrixFormat::T16K4 => Ew::T16K4 {
-                    codes: q_bytes,
-                    scales,
-                    num_experts: n_experts,
-                    out_dim,
-                    in_dim,
-                    group_shift,
-                },
-                MoeMatrixFormat::T16K5 => Ew::T16K5 {
-                    codes: q_bytes,
-                    scales,
-                    num_experts: n_experts,
-                    out_dim,
-                    in_dim,
-                    group_shift,
-                },
-                MoeMatrixFormat::T16K6 => Ew::T16K6 {
-                    codes: q_bytes,
-                    scales,
-                    num_experts: n_experts,
-                    out_dim,
-                    in_dim,
-                    group_shift,
-                },
-                MoeMatrixFormat::T16K7 => Ew::T16K7 {
-                    codes: q_bytes,
-                    scales,
-                    num_experts: n_experts,
-                    out_dim,
-                    in_dim,
-                    group_shift,
-                },
-                MoeMatrixFormat::T16K8 => Ew::T16K8 {
-                    codes: q_bytes,
-                    scales,
-                    num_experts: n_experts,
-                    out_dim,
-                    in_dim,
-                    group_shift,
-                },
-                _ => unreachable!(),
-            };
-            Ok(ew)
-        }
-        MoeMatrixFormat::Nvfp4 => Ok(siphon_runtime::dsv41::Dsv41ExpertWeight::Nvfp4 {
-            weight: nvfp4_q,
-            weight_scale: nvfp4_s,
-            weight_scale_2: gs2,
-            num_experts: n_experts,
-            out_dim,
-            in_dim,
-        }),
-        MoeMatrixFormat::Mxfp4 => {
-            bail!("unsupported target MoE format Mxfp4 in DeepSeek-V4.1 packer")
+            Ok(build_quant_expert_weight(
+                target_fmt,
+                q_bytes,
+                scales,
+                n_experts,
+                out_dim,
+                in_dim,
+                group_shift,
+            ))
         }
     }
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "serializes all Dsv41ExpertWeight variants into StreamingShardWriter tensors"
-)]
 fn push_expert_weight_to_writer(
     ffn_prefix: &str,
     proj: &str,
@@ -1603,198 +1114,76 @@ fn push_expert_weight_to_writer(
     writer: &mut StreamingShardWriter,
 ) -> Result<()> {
     use siphon_runtime::dsv41::Dsv41ExpertWeight as Ew;
-    match ew {
-        Ew::Nvfp4 {
-            weight,
-            weight_scale,
-            weight_scale_2,
-            num_experts,
-            out_dim,
-            in_dim,
-        } => {
-            let gs2_bytes: Vec<u8> = weight_scale_2
-                .iter()
-                .flat_map(|v| v.to_le_bytes())
-                .collect();
-            writer.push(
-                format!("{ffn_prefix}.experts.{proj}.weight"),
-                "U8".to_owned(),
-                vec![num_experts, out_dim, in_dim / 2],
-                weight,
-            );
-            writer.push(
-                format!("{ffn_prefix}.experts.{proj}.weight_scale"),
-                "F8_E4M3".to_owned(),
-                vec![num_experts, out_dim, in_dim / 16],
-                weight_scale,
-            );
-            writer.push(
-                format!("{ffn_prefix}.experts.{proj}.weight_scale_2"),
-                "F32".to_owned(),
-                vec![num_experts],
-                gs2_bytes,
-            );
-        }
-        Ew::AbsVq4d256 {
-            codes,
-            scales,
-            num_experts,
-            out_dim,
-            in_dim,
-            group_shift,
-        }
-        | Ew::AbsVq4096 {
-            codes,
-            scales,
-            num_experts,
-            out_dim,
-            in_dim,
-            group_shift,
-        }
-        | Ew::AbsVq8d256 {
-            codes,
-            scales,
-            num_experts,
-            out_dim,
-            in_dim,
-            group_shift,
-        }
-        | Ew::AbsVq8d16 {
-            codes,
-            scales,
-            num_experts,
-            out_dim,
-            in_dim,
-            group_shift,
-        }
-        | Ew::QtipV2K3 {
-            codes,
-            scales,
-            num_experts,
-            out_dim,
-            in_dim,
-            group_shift,
-        }
-        | Ew::QtipV2K4 {
-            codes,
-            scales,
-            num_experts,
-            out_dim,
-            in_dim,
-            group_shift,
-        }
-        | Ew::QtipV2K5 {
-            codes,
-            scales,
-            num_experts,
-            out_dim,
-            in_dim,
-            group_shift,
-        }
-        | Ew::QtipV2K6 {
-            codes,
-            scales,
-            num_experts,
-            out_dim,
-            in_dim,
-            group_shift,
-        }
-        | Ew::QtipV2K7 {
-            codes,
-            scales,
-            num_experts,
-            out_dim,
-            in_dim,
-            group_shift,
-        }
-        | Ew::T16K2 {
-            codes,
-            scales,
-            num_experts,
-            out_dim,
-            in_dim,
-            group_shift,
-        }
-        | Ew::T16K3 {
-            codes,
-            scales,
-            num_experts,
-            out_dim,
-            in_dim,
-            group_shift,
-        }
-        | Ew::T16K4 {
-            codes,
-            scales,
-            num_experts,
-            out_dim,
-            in_dim,
-            group_shift,
-        }
-        | Ew::T16K5 {
-            codes,
-            scales,
-            num_experts,
-            out_dim,
-            in_dim,
-            group_shift,
-        }
-        | Ew::T16K6 {
-            codes,
-            scales,
-            num_experts,
-            out_dim,
-            in_dim,
-            group_shift,
-        }
-        | Ew::T16K7 {
-            codes,
-            scales,
-            num_experts,
-            out_dim,
-            in_dim,
-            group_shift,
-        }
-        | Ew::T16K8 {
-            codes,
-            scales,
-            num_experts,
-            out_dim,
-            in_dim,
-            group_shift,
-        } => {
-            let row_code_bytes = codes.len() / (num_experts * out_dim).max(1);
-            let gshift = group_shift & 0x1FFF_FFFF;
-            writer.push(
-                format!("{ffn_prefix}.experts.{proj}.weight"),
-                "U8".to_owned(),
-                vec![num_experts, out_dim, row_code_bytes],
-                codes,
-            );
-            if t16_ue4m4_scales {
-                let s_bytes: Vec<u8> = scales
-                    .iter()
-                    .map(|&v| siphon_kernels::t16_f32_to_ue4m4(half::f16::from_bits(v).to_f32()))
-                    .collect();
-                writer.push(
-                    format!("{ffn_prefix}.experts.{proj}.scale"),
-                    "U8".to_owned(),
-                    vec![num_experts, out_dim, in_dim >> gshift],
-                    s_bytes,
-                );
-            } else {
-                let s_bytes: Vec<u8> = scales.iter().flat_map(|v| v.to_le_bytes()).collect();
-                writer.push(
-                    format!("{ffn_prefix}.experts.{proj}.scale"),
-                    "F16".to_owned(),
-                    vec![num_experts, out_dim, in_dim >> gshift],
-                    s_bytes,
-                );
+    macro_rules! unpack_rotated {
+        ($($var:ident),+ $(,)?) => {
+            match ew {
+                Ew::Nvfp4 {
+                    weight,
+                    weight_scale,
+                    weight_scale_2,
+                    num_experts,
+                    out_dim,
+                    in_dim,
+                } => {
+                    let gs2_bytes: Vec<u8> = weight_scale_2
+                        .iter()
+                        .flat_map(|v| v.to_le_bytes())
+                        .collect();
+                    writer.push(
+                        format!("{ffn_prefix}.experts.{proj}.weight"),
+                        "U8".to_owned(),
+                        vec![num_experts, out_dim, in_dim / 2],
+                        weight,
+                    );
+                    writer.push(
+                        format!("{ffn_prefix}.experts.{proj}.weight_scale"),
+                        "F8_E4M3".to_owned(),
+                        vec![num_experts, out_dim, in_dim / 16],
+                        weight_scale,
+                    );
+                    writer.push(
+                        format!("{ffn_prefix}.experts.{proj}.weight_scale_2"),
+                        "F32".to_owned(),
+                        vec![num_experts],
+                        gs2_bytes,
+                    );
+                    return Ok(());
+                }
+                $(Ew::$var { codes, scales, num_experts, out_dim, in_dim, group_shift } => {
+                    (codes, scales, num_experts, out_dim, in_dim, group_shift)
+                })+
+                Ew::Bf16 { .. } | Ew::Mxfp4 { .. } => {
+                    bail!("unsupported expert weight variant in DeepSeek-V4.1 packer")
+                }
             }
-        }
-        Ew::Bf16 { .. } | Ew::Mxfp4 { .. } => {
-            bail!("unsupported expert weight variant in DeepSeek-V4.1 packer")
-        }
+        };
     }
+    let (codes, scales, num_experts, out_dim, in_dim, group_shift) = unpack_rotated!(
+        AbsVq4d256, AbsVq4096, AbsVq8d256, AbsVq8d16, QtipV2K3, QtipV2K4, QtipV2K5, QtipV2K6,
+        QtipV2K7, T16K2, T16K3, T16K4, T16K5, T16K6, T16K7, T16K8,
+    );
+    let row_code_bytes = codes.len() / (num_experts * out_dim).max(1);
+    let gshift = group_shift & 0x1FFF_FFFF;
+    writer.push(
+        format!("{ffn_prefix}.experts.{proj}.weight"),
+        "U8".to_owned(),
+        vec![num_experts, out_dim, row_code_bytes],
+        codes,
+    );
+    let f16_bytes: Vec<u8> = scales.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let (scale_dtype, s_bytes) = if t16_ue4m4_scales {
+        (
+            "U8",
+            crate::t16_pack::convert_f16_scales_to_ue4m4(&f16_bytes),
+        )
+    } else {
+        ("F16", f16_bytes)
+    };
+    writer.push(
+        format!("{ffn_prefix}.experts.{proj}.scale"),
+        scale_dtype.to_owned(),
+        vec![num_experts, out_dim, in_dim >> gshift],
+        s_bytes,
+    );
     Ok(())
 }

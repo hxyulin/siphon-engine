@@ -1,5 +1,5 @@
 //! Header-only streaming safetensors index, bounded-FD shard reader pool, and streaming shard
-//! writer for `< 16 GB` peak host RAM packing of 40-layer checkpoints.
+//! writer for `< 16 GB` peak host RAM packing of large checkpoints.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -169,21 +169,80 @@ pub(crate) struct PendingTensor {
 }
 
 #[derive(Serialize)]
-pub(super) struct HeaderEntry<'a> {
-    pub(super) dtype: &'a str,
-    pub(super) shape: &'a [usize],
-    pub(super) data_offsets: [usize; 2],
+pub(crate) struct HeaderEntry<'a> {
+    pub(crate) dtype: &'a str,
+    pub(crate) shape: &'a [usize],
+    pub(crate) data_offsets: [usize; 2],
 }
 
 #[derive(Serialize)]
-pub(super) struct IndexFile {
-    pub(super) metadata: IndexMetadata,
-    pub(super) weight_map: BTreeMap<String, String>,
+pub(crate) struct IndexFile {
+    pub(crate) metadata: IndexMetadata,
+    pub(crate) weight_map: BTreeMap<String, String>,
 }
 
 #[derive(Serialize)]
-pub(super) struct IndexMetadata {
-    pub(super) total_size: u64,
+pub(crate) struct IndexMetadata {
+    pub(crate) total_size: u64,
+}
+
+/// Writes `pending` tensors directly into a single `.safetensors` file at `shard_path`, returning
+/// `(written_bytes, tensor_names)`.
+pub(crate) fn write_pending_to_shard_path(
+    shard_path: &Path,
+    pending: &[PendingTensor],
+) -> Result<(u64, Vec<String>)> {
+    let mut header_map = serde_json::Map::new();
+    let mut meta = serde_json::Map::new();
+    meta.insert("format".to_owned(), Value::String("pt".to_owned()));
+    header_map.insert("__metadata__".to_owned(), Value::Object(meta));
+
+    let mut offset = 0usize;
+    let mut names = Vec::with_capacity(pending.len());
+    for t in pending {
+        let end = offset + t.data.len();
+        let entry = HeaderEntry {
+            dtype: &t.dtype,
+            shape: &t.shape,
+            data_offsets: [offset, end],
+        };
+        header_map.insert(t.name.clone(), serde_json::to_value(entry)?);
+        names.push(t.name.clone());
+        offset = end;
+    }
+    let mut header_bytes = serde_json::to_vec(&Value::Object(header_map))?;
+    while !header_bytes.len().is_multiple_of(8) {
+        header_bytes.push(b' ');
+    }
+
+    let file = File::create(shard_path)
+        .with_context(|| format!("creating shard {}", shard_path.display()))?;
+    let mut w = BufWriter::with_capacity(8 * 1024 * 1024, file);
+    let hlen = u64::try_from(header_bytes.len())?;
+    w.write_all(&hlen.to_le_bytes())?;
+    w.write_all(&header_bytes)?;
+    for t in pending {
+        w.write_all(&t.data)?;
+    }
+    w.flush()?;
+    Ok((u64::try_from(offset)?, names))
+}
+
+#[cfg(test)]
+pub(crate) fn write_test_shard_owned(
+    path: &Path,
+    tensors: Vec<(String, &str, Vec<usize>, Vec<u8>)>,
+) -> (u64, Vec<String>) {
+    let pending: Vec<PendingTensor> = tensors
+        .into_iter()
+        .map(|(name, dtype, shape, data)| PendingTensor {
+            name,
+            dtype: dtype.to_owned(),
+            shape,
+            data,
+        })
+        .collect();
+    write_pending_to_shard_path(path, &pending).expect("write test shard")
 }
 
 pub(crate) struct StreamingShardWriter {
@@ -248,42 +307,8 @@ impl StreamingShardWriter {
         let shard_idx = self.written_shards.len() + 1;
         let tmp_name = format!("shard-{shard_idx:05}.tmp.safetensors");
         let tmp_path = self.dst_dir.join(&tmp_name);
-
-        let mut header_map = serde_json::Map::new();
-        let mut meta = serde_json::Map::new();
-        meta.insert("format".to_owned(), Value::String("pt".to_owned()));
-        header_map.insert("__metadata__".to_owned(), Value::Object(meta));
-
-        let mut offset = 0usize;
-        let mut names = Vec::with_capacity(self.pending.len());
-        for t in &self.pending {
-            let end = offset + t.data.len();
-            let entry = HeaderEntry {
-                dtype: &t.dtype,
-                shape: &t.shape,
-                data_offsets: [offset, end],
-            };
-            header_map.insert(t.name.clone(), serde_json::to_value(entry)?);
-            names.push(t.name.clone());
-            offset = end;
-        }
-        let mut header_bytes = serde_json::to_vec(&Value::Object(header_map))?;
-        while !header_bytes.len().is_multiple_of(8) {
-            header_bytes.push(b' ');
-        }
-
-        let file = File::create(&tmp_path)
-            .with_context(|| format!("creating shard {}", tmp_path.display()))?;
-        let mut w = BufWriter::with_capacity(8 * 1024 * 1024, file);
-        let hlen = u64::try_from(header_bytes.len())?;
-        w.write_all(&hlen.to_le_bytes())?;
-        w.write_all(&header_bytes)?;
-        for t in &self.pending {
-            w.write_all(&t.data)?;
-        }
-        w.flush()?;
-
-        self.total_written_bytes += u64::try_from(offset)?;
+        let (written, names) = write_pending_to_shard_path(&tmp_path, &self.pending)?;
+        self.total_written_bytes += written;
         self.total_tensors += self.pending.len();
         self.written_shards.push((tmp_name, names));
         self.pending.clear();

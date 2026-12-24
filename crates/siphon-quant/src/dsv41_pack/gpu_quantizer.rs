@@ -7,10 +7,7 @@ use crate::dsv41_ldlq::{
     LayerLdlqFactors, LdlqExpertProj, OutputGainMode, quantize_nvfp4_slab_block256_ldlq,
     quantize_nvfp4_slab_full_ldlq,
 };
-use siphon_runtime::absvq::{
-    MoeMatrixFormat, quantize_nvfp4_slab_to_absvq4d256, quantize_nvfp4_slab_to_absvq8d16,
-    quantize_nvfp4_slab_to_absvq8d256, quantize_nvfp4_slab_to_absvq4096,
-};
+use siphon_runtime::absvq::MoeMatrixFormat;
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 use std::fs;
@@ -42,6 +39,15 @@ pub(super) struct GpuAbsVqPacker {
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 impl GpuAbsVqPacker {
+    pub(super) fn codebooks(&self) -> crate::dsv41_ldlq_gpu::GpuAbsVqCodebooks<'_> {
+        crate::dsv41_ldlq_gpu::GpuAbsVqCodebooks {
+            four_d_256: &self.cb_4d256,
+            eight_d_4096: &self.cb_4096,
+            eight_d_256: &self.cb_8d256,
+            eight_d_16: &self.cb_8d16,
+        }
+    }
+
     pub(super) fn new(device_ordinal: usize) -> Result<Self> {
         use siphon_kernels::{
             CanonicalBundleSpec, CanonicalKvPrecision, CanonicalMoeKind, KernelJitCache,
@@ -60,32 +66,28 @@ impl GpuAbsVqPacker {
             include_mamba2: false,
             include_frontier_ops: true,
         };
-        let cache = KernelJitCache::default_root();
         let stem = "laminar_absvq_quant";
-        let artifact = cache
+        let artifact = KernelJitCache::default_root()
             .compile_canonical_cuda_bundle(&target, stem, &bundle_spec)
             .context("compiling canonical AbsVQ quantizer CUDA bundle")?;
         let cubin_bytes = fs::read(&artifact.artifact_path).with_context(|| {
             format!(
-                "reading compiled canonical cubin {}",
+                "reading compiled cubin {}",
                 artifact.artifact_path.display()
             )
         })?;
         let module = load_module(gpu.context(), stem, &cubin_bytes)?;
+        let load_fn = |name: &str| {
+            module
+                .load_function(name)
+                .with_context(|| format!("loading {name}"))
+        };
         let stream = gpu.stream();
         Ok(Self {
-            quant_4d256: module
-                .load_function("laminar_quant_nvfp4_to_absvq4d256")
-                .context("loading laminar_quant_nvfp4_to_absvq4d256")?,
-            quant_4096: module
-                .load_function("laminar_quant_nvfp4_to_absvq4096")
-                .context("loading laminar_quant_nvfp4_to_absvq4096")?,
-            quant_8d256: module
-                .load_function("laminar_quant_nvfp4_to_absvq8d256")
-                .context("loading laminar_quant_nvfp4_to_absvq8d256")?,
-            quant_8d16: module
-                .load_function("laminar_quant_nvfp4_to_absvq8d16")
-                .context("loading laminar_quant_nvfp4_to_absvq8d16")?,
+            quant_4d256: load_fn("laminar_quant_nvfp4_to_absvq4d256")?,
+            quant_4096: load_fn("laminar_quant_nvfp4_to_absvq4096")?,
+            quant_8d256: load_fn("laminar_quant_nvfp4_to_absvq8d256")?,
+            quant_8d16: load_fn("laminar_quant_nvfp4_to_absvq8d16")?,
             ldlq: crate::dsv41_ldlq_gpu::GpuLdlqKernels::load(&module)?,
             cb_4d256: stream.clone_htod(ABSVQ_4D256_CB.as_slice())?,
             cb_4096: stream.clone_htod(ABSVQ_4096_CB.as_slice())?,
@@ -206,12 +208,7 @@ impl GpuAbsVqPacker {
         output_gain: OutputGainMode,
         t16_codebook: super::T16Codebook,
     ) -> Result<(Vec<u8>, Vec<u8>, bool)> {
-        let codebooks = crate::dsv41_ldlq_gpu::GpuAbsVqCodebooks {
-            four_d_256: &self.cb_4d256,
-            eight_d_4096: &self.cb_4096,
-            eight_d_256: &self.cb_8d256,
-            eight_d_16: &self.cb_8d16,
-        };
+        let codebooks = self.codebooks();
         match proj {
             LdlqExpertProj::W1 | LdlqExpertProj::W3 => {
                 self.ldlq.quantize_nvfp4_slab_full_ldlq_with_codebook(
@@ -267,16 +264,10 @@ impl GpuAbsVqPacker {
         output_gain: OutputGainMode,
         t16_codebook: super::T16Codebook,
     ) -> Result<(Vec<u8>, Vec<u8>, bool)> {
-        let codebooks = crate::dsv41_ldlq_gpu::GpuAbsVqCodebooks {
-            four_d_256: &self.cb_4d256,
-            eight_d_4096: &self.cb_4096,
-            eight_d_256: &self.cb_8d256,
-            eight_d_16: &self.cb_8d16,
-        };
         self.ldlq.quantize_nvfp4_slab_unweighted(
             &self.gpu,
             fmt,
-            &codebooks,
+            &self.codebooks(),
             nvfp4_q,
             nvfp4_s,
             gs2,
@@ -447,65 +438,11 @@ impl AutoAbsVqQuantizer {
         }
         #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         let _ = (&self.gpu, output_gain, t16_codebook);
-        let (c, s) = match fmt {
-            MoeMatrixFormat::AbsVq4d256 => quantize_nvfp4_slab_to_absvq4d256(
-                nvfp4_q,
-                nvfp4_s,
-                gs2,
-                n_rows,
-                in_dim,
-                group_shift,
-            ),
-            MoeMatrixFormat::AbsVq4096 => {
-                quantize_nvfp4_slab_to_absvq4096(nvfp4_q, nvfp4_s, gs2, n_rows, in_dim, group_shift)
-            }
-            MoeMatrixFormat::AbsVq8d256 => quantize_nvfp4_slab_to_absvq8d256(
-                nvfp4_q,
-                nvfp4_s,
-                gs2,
-                n_rows,
-                in_dim,
-                group_shift,
-            ),
-            MoeMatrixFormat::AbsVq8d16 => {
-                quantize_nvfp4_slab_to_absvq8d16(nvfp4_q, nvfp4_s, gs2, n_rows, in_dim, group_shift)
-            }
-            MoeMatrixFormat::QtipV2K3
-            | MoeMatrixFormat::QtipV2K4
-            | MoeMatrixFormat::QtipV2K5
-            | MoeMatrixFormat::QtipV2K6
-            | MoeMatrixFormat::QtipV2K7 => {
-                let k_bits = fmt.qtip_v2_k_bits().expect("qtip k_bits");
-                siphon_runtime::qtip::quantize_nvfp4_slab_to_qtip_v2(
-                    k_bits,
-                    nvfp4_q,
-                    nvfp4_s,
-                    gs2,
-                    n_rows,
-                    in_dim,
-                    group_shift,
-                )
-            }
-            MoeMatrixFormat::T16K2
-            | MoeMatrixFormat::T16K3
-            | MoeMatrixFormat::T16K4
-            | MoeMatrixFormat::T16K5
-            | MoeMatrixFormat::T16K6
-            | MoeMatrixFormat::T16K7
-            | MoeMatrixFormat::T16K8 => {
-                let k_bits = fmt.t16_k_bits().expect("t16 k_bits");
-                siphon_runtime::t16::quantize_nvfp4_slab_to_t16(
-                    k_bits,
-                    nvfp4_q,
-                    nvfp4_s,
-                    gs2,
-                    n_rows,
-                    in_dim,
-                    group_shift,
-                )
-            }
-            other => bail!("AutoAbsVqQuantizer does not handle {other:?}"),
-        };
+        if fmt.rotated_chunk_bytes().is_none() {
+            bail!("AutoAbsVqQuantizer does not handle {fmt:?}");
+        }
+        let (c, s) =
+            super::quantize_nvfp4_slab_cpu(fmt, nvfp4_q, nvfp4_s, gs2, n_rows, in_dim, group_shift);
         Ok((c, s, false))
     }
 
