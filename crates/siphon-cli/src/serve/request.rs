@@ -56,12 +56,16 @@ impl SamplingDefaults {
     /// Reads `generation_config.json` in `dir`, if there is one.
     pub fn load(dir: &Path) -> anyhow::Result<Self> {
         let path = dir.join("generation_config.json");
-        let Ok(text) = std::fs::read_to_string(&path) else {
+        let Ok(Some(bytes)) = siphon::http_client::read_file_or_http(dir, "generation_config.json")
+        else {
             let mut defaults = Self::default();
             if siphon::Mistral5Config::is_mistral5_dir(dir) {
                 defaults.min_p = 0.005;
             }
             return Ok(defaults);
+        };
+        let Ok(text) = String::from_utf8(bytes) else {
+            return Ok(Self::default());
         };
         let config: Value =
             serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;

@@ -1088,11 +1088,16 @@ impl DeviceDriver for MetalDriver {
         } else {
             self.barrier_all()?;
         }
+        let w_aligned16 = bufs.get(1).is_some_and(|&(b, off)| {
+            (b.as_bytes().as_ptr() as usize)
+                .wrapping_add(off as usize)
+                .is_multiple_of(16)
+        });
         let (pipe, eff_grid, eff_block) = if let Some(ov) = self
             .pipes
             .dense_moe
             .as_ref()
-            .and_then(|dm| dm.select_kernel_override(id, grid, bytes))
+            .and_then(|dm| dm.select_kernel_override(id, grid, bytes, w_aligned16))
         {
             ov
         } else {

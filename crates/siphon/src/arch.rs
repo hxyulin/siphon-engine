@@ -1,6 +1,6 @@
 //! Model architecture detection, unified checkpoint config, and per-architecture capabilities.
 
-use std::{fmt, fs, path::Path};
+use std::{fmt, path::Path};
 
 use anyhow::Context as _;
 use serde::Deserialize;
@@ -536,9 +536,14 @@ impl ModelConfig {
                 model_dir.as_ref(),
             )?)));
         }
-        let path = model_dir.as_ref().join("config.json");
-        let text =
-            fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+        let dir = model_dir.as_ref();
+        let path = dir.join("config.json");
+        let text = if let Some(bytes) = crate::http_client::read_file_or_http(dir, "config.json")? {
+            String::from_utf8(bytes)
+                .with_context(|| format!("decoding {} as UTF-8", path.display()))?
+        } else {
+            anyhow::bail!("reading {}: file not found", path.display());
+        };
         Self::from_json_str(&text).with_context(|| format!("parsing {}", path.display()))
     }
 
