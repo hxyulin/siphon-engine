@@ -378,6 +378,7 @@ fn print_arch_summary(args: &Args, model_config: &ModelConfig) -> anyhow::Result
         | ModelConfig::Mistral5(_)
         | ModelConfig::MuseGlimmer(_)
         | ModelConfig::NemotronH(_)
+        | ModelConfig::GenericDecoder(_)
         | ModelConfig::Other(_) => {}
     }
 

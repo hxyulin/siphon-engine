@@ -1074,6 +1074,33 @@ impl<B: DecoderBackend> DecoderBackend for HybridDecoderBackend<B> {
         }
     }
 
+    fn dfly2_spec(&self) -> Option<&siphon::Dfly2Spec> {
+        match self {
+            Self::Native(b) => b.dfly2_spec(),
+            Self::DeepSeekV41(d) => d.dfly2_spec(),
+        }
+    }
+
+    fn draft_dfly2_block(
+        &mut self,
+        slot: usize,
+        pos_anchor: usize,
+        global_base: usize,
+        anchor_tok: u32,
+    ) -> Result<super::Dfly2DraftOutput> {
+        match self {
+            Self::Native(b) => b.draft_dfly2_block(slot, pos_anchor, global_base, anchor_tok),
+            Self::DeepSeekV41(d) => d.draft_dfly2_block(slot, pos_anchor, global_base, anchor_tok),
+        }
+    }
+
+    fn commit_dfly2_anchor(&mut self, slot: usize, accepted_row: usize) {
+        match self {
+            Self::Native(b) => b.commit_dfly2_anchor(slot, accepted_row),
+            Self::DeepSeekV41(d) => d.commit_dfly2_anchor(slot, accepted_row),
+        }
+    }
+
     fn has_lora(&self) -> bool {
         match self {
             Self::Native(b) => b.has_lora(),

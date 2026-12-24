@@ -337,6 +337,18 @@ struct GenericRocmKernels {
     mamba2_conv1d_silu: Option<HipFunction>,
     mamba2_ssd_scan: Option<HipFunction>,
     mamba_rmsnorm_gated: Option<HipFunction>,
+    ihc_pre_mix_bf16: Option<HipFunction>,
+    ihc_post_inject_bf16: Option<HipFunction>,
+    compressed_indexer_key_pool_f32: Option<HipFunction>,
+    compressed_indexer_group_score_f32: Option<HipFunction>,
+    attn_sigmoid_gate_bf16: Option<HipFunction>,
+    gemm_fp8_b128_bf16: Option<HipFunction>,
+    gemm_int4_g128_bf16: Option<HipFunction>,
+    moe_int4_g128_gate_up_swiglu_bf16: Option<HipFunction>,
+    moe_int4_g128_down_combine_bf16: Option<HipFunction>,
+    dfly_mtp_fusion_bf16: Option<HipFunction>,
+    dfly_slot_scale_residual_bf16: Option<HipFunction>,
+    mla_sparse_kv_share_attn_sink_bf16: Option<HipFunction>,
     dflash: Option<DflashRocmKernels>,
 }
 
@@ -540,6 +552,27 @@ impl GenericRocmKernels {
             mamba2_conv1d_silu: opt(rt, "laminar_mamba2_conv1d_silu")?,
             mamba2_ssd_scan: opt(rt, "laminar_mamba2_ssd_scan")?,
             mamba_rmsnorm_gated: opt(rt, "laminar_mamba_rmsnorm_gated_bf16")?,
+            ihc_pre_mix_bf16: opt(rt, "laminar_ihc_pre_mix_bf16")?,
+            ihc_post_inject_bf16: opt(rt, "laminar_ihc_post_inject_bf16")?,
+            compressed_indexer_key_pool_f32: opt(rt, "laminar_compressed_indexer_key_pool_f32")?,
+            compressed_indexer_group_score_f32: opt(
+                rt,
+                "laminar_compressed_indexer_group_score_f32",
+            )?,
+            attn_sigmoid_gate_bf16: opt(rt, "laminar_attn_sigmoid_gate_bf16")?,
+            gemm_fp8_b128_bf16: opt(rt, "laminar_gemm_fp8_b128_bf16")?,
+            gemm_int4_g128_bf16: opt(rt, "laminar_gemm_int4_g128_bf16")?,
+            moe_int4_g128_gate_up_swiglu_bf16: opt(
+                rt,
+                "laminar_moe_int4_g128_gate_up_swiglu_bf16",
+            )?,
+            moe_int4_g128_down_combine_bf16: opt(rt, "laminar_moe_int4_g128_down_combine_bf16")?,
+            dfly_mtp_fusion_bf16: opt(rt, "laminar_dfly_mtp_fusion_bf16")?,
+            dfly_slot_scale_residual_bf16: opt(rt, "laminar_dfly_slot_scale_residual_bf16")?,
+            mla_sparse_kv_share_attn_sink_bf16: opt(
+                rt,
+                "laminar_mla_sparse_kv_share_attn_sink_bf16",
+            )?,
             dflash,
         })
     }
@@ -590,6 +623,18 @@ impl GenericRocmKernels {
                 Some(d) => Some(d.sample_topkp_dflash),
                 None => None,
             },
+            KernelId::IhcPreMixBf16 => self.ihc_pre_mix_bf16,
+            KernelId::IhcPostInjectBf16 => self.ihc_post_inject_bf16,
+            KernelId::CompressedIndexerKeyPoolF32 => self.compressed_indexer_key_pool_f32,
+            KernelId::CompressedIndexerGroupScoreF32 => self.compressed_indexer_group_score_f32,
+            KernelId::AttnSigmoidGateBf16 => self.attn_sigmoid_gate_bf16,
+            KernelId::GemmFp8B128Bf16 => self.gemm_fp8_b128_bf16,
+            KernelId::GemmInt4G128Bf16 => self.gemm_int4_g128_bf16,
+            KernelId::MoeInt4G128GateUpSwigluBf16 => self.moe_int4_g128_gate_up_swiglu_bf16,
+            KernelId::MoeInt4G128DownCombineBf16 => self.moe_int4_g128_down_combine_bf16,
+            KernelId::DflyMtpFusionBf16 => self.dfly_mtp_fusion_bf16,
+            KernelId::DflySlotScaleResidualBf16 => self.dfly_slot_scale_residual_bf16,
+            KernelId::MlaSparseKvShareAttnSinkBf16 => self.mla_sparse_kv_share_attn_sink_bf16,
             KernelId::EmbedNvfp4Bf16
             | KernelId::MoeRouterGroupTopk
             | KernelId::DflashPackTaps
@@ -821,6 +866,18 @@ impl DeviceDriver for RocmDriver {
                 self.gemm_bf16(x, BufSlice::full(wb), y, m, *out_dim, *in_dim)?;
                 Ok(false)
             }
+            LinearWeight::Fp8B128 {
+                q,
+                s,
+                out_dim,
+                in_dim,
+            } => self.linear_fp8_b128(x, q, s, y, m, *out_dim, *in_dim),
+            LinearWeight::Int4G128 {
+                w_packed,
+                scales,
+                out_dim,
+                in_dim,
+            } => self.linear_int4_g128(x, w_packed, scales, y, m, *out_dim, *in_dim),
             other => bail!(
                 "RocmDecoderBackend does not yet execute linear weight {:?}",
                 other.format()

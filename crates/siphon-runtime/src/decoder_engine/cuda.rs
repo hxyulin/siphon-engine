@@ -350,8 +350,20 @@ impl DeviceDriver for CudaDriver {
                 self.gemm_bf16(x, BufSlice::full(wb), y, m, *out_dim, *in_dim)?;
                 Ok(false)
             }
+            LinearWeight::Fp8B128 {
+                q,
+                s,
+                out_dim,
+                in_dim,
+            } => self.linear_fp8_b128(x, q, s, y, m, *out_dim, *in_dim),
+            LinearWeight::Int4G128 {
+                w_packed,
+                scales,
+                out_dim,
+                in_dim,
+            } => self.linear_int4_g128(x, w_packed, scales, y, m, *out_dim, *in_dim),
             other => bail!(
-                "CudaDecoderBackend currently executes NVFP4 and BF16 linear weights, got {:?}",
+                "CudaDecoderBackend currently executes NVFP4, BF16, FP8-B128, and INT4-G128 linear weights, got {:?}",
                 other.format()
             ),
         }

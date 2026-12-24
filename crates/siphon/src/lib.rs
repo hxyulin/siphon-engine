@@ -27,6 +27,7 @@ pub mod arch_spec;
 mod checkpoint;
 mod config;
 mod format;
+pub mod hy41;
 pub mod memory;
 pub mod mistral5;
 pub mod models;
@@ -57,6 +58,7 @@ pub use format::{
     KvFormat, LmHeadFormat, MIXED_FP8_VISITS, Mxfp8ExpertFormat, Nvfp4ScaleFormat,
     OutputProjection, VisionFormat, WeightFormat,
 };
+pub use hy41::{CompressedIndexerSpec, Dfly2Spec};
 pub use mistral5::{
     Mistral5BlockSpec, Mistral5Config, Mistral5DsaConfig, Mistral5FfnType, Mistral5GdpConfig,
     Mistral5MixerType, Mistral5MoeConfig, Mistral5MtpConfig, Mistral5WideResidualConfig,

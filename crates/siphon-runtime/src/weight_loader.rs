@@ -265,6 +265,14 @@ impl ShardIndex {
     /// by inspecting the tensor dtype and accompanying scale suffixes.
     #[must_use]
     pub fn detect_quant_format(&self, base_name: &str) -> Option<LinearQuantFormat> {
+        // compressed-tensors symmetric packed INT4 group-128 (`weight_packed` + `weight_scale`).
+        if let Some(p_entry) = self.get(&format!("{base_name}.weight_packed"))
+            && matches!(p_entry.dtype, Dtype::U32 | Dtype::I32)
+            && self.contains(&format!("{base_name}.weight_scale"))
+        {
+            return Some(LinearQuantFormat::Int4G128);
+        }
+
         let w_name = format!("{base_name}.weight");
         let entry = self.get(&w_name)?;
 
@@ -276,7 +284,7 @@ impl ShardIndex {
             return Some(LinearQuantFormat::Nvfp4);
         }
 
-        // FP8 / MXFP8: F8_E4M3 payload with scale suffix.
+        // FP8 / FP8-B128 / MXFP8: F8_E4M3 payload with scale suffix.
         if entry.dtype == Dtype::F8_E4M3 {
             let scale_entry = self
                 .get(&format!("{base_name}.weight_scale_inv"))
@@ -286,6 +294,13 @@ impl ShardIndex {
             if let Some(sc) = scale_entry {
                 if sc.dtype == Dtype::U8 {
                     return Some(LinearQuantFormat::Mxfp8);
+                }
+                if entry.shape.len() == 2
+                    && sc.shape.len() == 2
+                    && sc.shape[0] == entry.shape[0].div_ceil(128)
+                    && sc.shape[1] == entry.shape[1].div_ceil(128)
+                {
+                    return Some(LinearQuantFormat::Fp8B128);
                 }
                 return Some(LinearQuantFormat::Fp8);
             }
@@ -602,6 +617,12 @@ pub fn load_weight_matrix<A: DeviceAllocator>(
                 in_dim,
             })
         }
+        LinearQuantFormat::Fp8B128 => crate::weight_loader_hy41::load_fp8_b128_linear(
+            index, alloc, base_name, out_dim, in_dim,
+        ),
+        LinearQuantFormat::Int4G128 => crate::weight_loader_hy41::load_int4_g128_linear(
+            index, alloc, base_name, out_dim, in_dim,
+        ),
         LinearQuantFormat::Int8 => {
             let w_entry = index
                 .get(&w_name)
@@ -915,6 +936,12 @@ pub fn load_weight_matrix_sharded<A: DeviceAllocator>(
                 in_dim: local_in,
             })
         }
+        LinearQuantFormat::Fp8B128 => {
+            bail!("TP sharding is not yet supported for FP8-B128 weight `{base}`")
+        }
+        LinearQuantFormat::Int4G128 => {
+            bail!("TP sharding is not yet supported for INT4-G128 weight `{base}`")
+        }
         LinearQuantFormat::Int8 => {
             let w_entry = index
                 .get(&w_name)
@@ -1224,8 +1251,13 @@ pub fn load_target_layer_weights_sharded<A: DeviceAllocator>(
         None
     };
     let post_ffn_norm = if layer.post_ffn_norm.is_some() {
+        let moe_norm = format!(
+            "{}layers.{layer_idx}.mlp.post_experts_norm.weight",
+            scheme.prefix
+        );
         match scheme.post_ffn_norm_name(layer_idx) {
             Some(name) if index.contains(&name) => Some(load_bf16_vec(index, alloc, &name, h)?),
+            _ if index.contains(&moe_norm) => Some(load_bf16_vec(index, alloc, &moe_norm, h)?),
             _ => None,
         }
     } else {
@@ -1334,6 +1366,41 @@ pub fn load_target_layer_weights_sharded<A: DeviceAllocator>(
                 attn_gate_proj,
                 o_proj,
             })
+        }
+        MixerSpec::Mla {
+            n_q,
+            q_lora_rank,
+            kv_lora_rank,
+            qk_nope_head_dim,
+            qk_rope_head_dim,
+            v_head_dim,
+            output_gate,
+            learnable_sink,
+            indexer,
+            ..
+        } => {
+            ensure!(
+                !tp.is_sharded(),
+                "load_target_layer_weights_sharded: tensor parallelism (world_size={}) is not supported for MixerSpec::Mla at layer {layer_idx}",
+                tp.world_size
+            );
+            let mla = crate::weight_loader_hy41::load_mla_layer_weights(
+                index,
+                alloc,
+                scheme,
+                layer_idx,
+                h,
+                *n_q,
+                *q_lora_rank,
+                *kv_lora_rank,
+                *qk_nope_head_dim,
+                *qk_rope_head_dim,
+                *v_head_dim,
+                *output_gate,
+                *learnable_sink,
+                *indexer,
+            )?;
+            GenericMixerWeights::Mla(mla)
         }
         MixerSpec::Mamba2 {
             num_heads,
@@ -1709,17 +1776,19 @@ pub fn load_target_layer_weights_sharded<A: DeviceAllocator>(
                 alloc.alloc_zeros(*num_experts * 4)?
             };
 
-            let (shortcut_read, shortcut_norm_w) = if full_spec.residual_streams > 1 {
-                let sr = load_logit4(
-                    index,
-                    &format!("{bp}.mlp.shortcut_wide_residual.read_logit"),
-                    full_spec.residual_streams,
-                )?;
-                let sn = load_bf16_vec(index, alloc, &format!("{bp}.mlp.shortcut_norm.weight"), h)?;
-                (Some(sr), Some(sn))
-            } else {
-                (None, None)
-            };
+            let (shortcut_read, shortcut_norm_w) =
+                if matches!(full_spec.residual, siphon::ResidualSpec::Wide { .. }) {
+                    let sr = load_logit4(
+                        index,
+                        &format!("{bp}.mlp.shortcut_wide_residual.read_logit"),
+                        full_spec.residual_streams,
+                    )?;
+                    let sn =
+                        load_bf16_vec(index, alloc, &format!("{bp}.mlp.shortcut_norm.weight"), h)?;
+                    (Some(sr), Some(sn))
+                } else {
+                    (None, None)
+                };
 
             let (latent_down, latent_norm_w, latent_up, expert_in_dim) =
                 if let Some(ld) = *latent_dim {
@@ -1727,27 +1796,42 @@ pub fn load_target_layer_weights_sharded<A: DeviceAllocator>(
                         !tp.is_sharded(),
                         "latent MoE at layer {layer_idx} does not yet support TP sharding"
                     );
-                    let down = load_weight_matrix(
-                        index,
-                        alloc,
-                        &format!("{bp}.mlp.routed_expert_down_proj"),
-                        ld,
-                        h,
-                    )?;
-                    let lnorm = load_bf16_vec(
-                        index,
-                        alloc,
-                        &format!("{bp}.mlp.routed_expert_norm.weight"),
-                        ld,
-                    )?;
-                    let up = load_weight_matrix(
-                        index,
-                        alloc,
-                        &format!("{bp}.mlp.routed_expert_up_proj"),
-                        h,
-                        ld,
-                    )?;
-                    (Some(down), Some(lnorm), Some(up), ld)
+                    let hy_pre = format!("{bp}.mlp.pre_expert_proj");
+                    if index.contains(&format!("{hy_pre}.weight"))
+                        || index.contains(&format!("{hy_pre}.weight_packed"))
+                    {
+                        let down = load_weight_matrix(index, alloc, &hy_pre, ld, h)?;
+                        let up = load_weight_matrix(
+                            index,
+                            alloc,
+                            &format!("{bp}.mlp.post_expert_proj"),
+                            h,
+                            ld,
+                        )?;
+                        (Some(down), None, Some(up), ld)
+                    } else {
+                        let down = load_weight_matrix(
+                            index,
+                            alloc,
+                            &format!("{bp}.mlp.routed_expert_down_proj"),
+                            ld,
+                            h,
+                        )?;
+                        let lnorm = load_bf16_vec(
+                            index,
+                            alloc,
+                            &format!("{bp}.mlp.routed_expert_norm.weight"),
+                            ld,
+                        )?;
+                        let up = load_weight_matrix(
+                            index,
+                            alloc,
+                            &format!("{bp}.mlp.routed_expert_up_proj"),
+                            h,
+                            ld,
+                        )?;
+                        (Some(down), Some(lnorm), Some(up), ld)
+                    }
                 } else {
                     (None, None, None, h)
                 };
@@ -1755,66 +1839,113 @@ pub fn load_target_layer_weights_sharded<A: DeviceAllocator>(
             let first_exp = scheme
                 .expert_prefix(layer_idx, 0)
                 .context("MoE layer requires WeightNameScheme.experts")?;
-            let (up_suf, down_suf) = if index.contains(&format!("{first_exp}.w1.weight")) {
-                ("w1", "w2")
+            let stacked_gu_base = format!("{first_exp}.gate_up_proj");
+            let has_stacked_3d = index.contains(&format!("{stacked_gu_base}_packed"))
+                || index.contains(&format!("{stacked_gu_base}.weight_packed"))
+                || index.contains(&stacked_gu_base)
+                || index.contains(&format!("{stacked_gu_base}.weight"));
+            let (expert_up_slab, expert_down_slab) = if has_stacked_3d {
+                ensure!(
+                    !tp.is_sharded(),
+                    "stacked 3D MoE experts at layer {layer_idx} do not yet support TP sharding"
+                );
+                let gu = crate::weight_loader_hy41::load_stacked_3d_experts(
+                    index,
+                    alloc,
+                    &stacked_gu_base,
+                    *num_experts,
+                    2 * *expert_intermediate_size,
+                    expert_in_dim,
+                )?;
+                let dn = crate::weight_loader_hy41::load_stacked_3d_experts(
+                    index,
+                    alloc,
+                    &format!("{first_exp}.down_proj"),
+                    *num_experts,
+                    expert_in_dim,
+                    *expert_intermediate_size,
+                )?;
+                (gu, dn)
             } else {
-                ("up_proj", "down_proj")
-            };
-            let expert_up_slab = load_stacked_expert_weights_sharded(
-                index,
-                alloc,
-                scheme,
-                layer_idx,
-                *num_experts,
-                up_suf,
-                *expert_intermediate_size,
-                expert_in_dim,
-                tp,
-                ShardAxis::Row,
-            )?;
-            let expert_down_slab = load_stacked_expert_weights_sharded(
-                index,
-                alloc,
-                scheme,
-                layer_idx,
-                *num_experts,
-                down_suf,
-                expert_in_dim,
-                *expert_intermediate_size,
-                tp,
-                ShardAxis::Col,
-            )?;
-            let (shared_up, shared_down) = if *shared_experts > 0 && *shared_intermediate_size > 0 {
-                let sp = scheme
-                    .shared_expert_prefix(layer_idx)
-                    .context("MoE shared_experts > 0 requires WeightNameScheme.shared_experts")?;
-                let (sh_up_suf, sh_down_suf) = if index.contains(&format!("{sp}.w1.weight")) {
+                let (up_suf, down_suf) = if index.contains(&format!("{first_exp}.w1.weight")) {
                     ("w1", "w2")
                 } else {
                     ("up_proj", "down_proj")
                 };
-                let su = load_weight_matrix_sharded(
+                let up = load_stacked_expert_weights_sharded(
                     index,
                     alloc,
-                    &format!("{sp}.{sh_up_suf}"),
-                    *shared_intermediate_size,
-                    h,
+                    scheme,
+                    layer_idx,
+                    *num_experts,
+                    up_suf,
+                    *expert_intermediate_size,
+                    expert_in_dim,
                     tp,
                     ShardAxis::Row,
                 )?;
-                let sd = load_weight_matrix_sharded(
+                let dn = load_stacked_expert_weights_sharded(
                     index,
                     alloc,
-                    &format!("{sp}.{sh_down_suf}"),
-                    h,
-                    *shared_intermediate_size,
+                    scheme,
+                    layer_idx,
+                    *num_experts,
+                    down_suf,
+                    expert_in_dim,
+                    *expert_intermediate_size,
                     tp,
                     ShardAxis::Col,
                 )?;
-                (Some(su), Some(sd))
-            } else {
-                (None, None)
+                (up, dn)
             };
+            let (shared_gate, shared_up, shared_down) =
+                if *shared_experts > 0 && *shared_intermediate_size > 0 {
+                    let sp = scheme.shared_expert_prefix(layer_idx).context(
+                        "MoE shared_experts > 0 requires WeightNameScheme.shared_experts",
+                    )?;
+                    let sg_base = format!("{sp}.gate_proj");
+                    let sg = if index.contains(&format!("{sg_base}.weight"))
+                        || index.contains(&format!("{sg_base}.weight_packed"))
+                    {
+                        Some(load_weight_matrix_sharded(
+                            index,
+                            alloc,
+                            &sg_base,
+                            *shared_intermediate_size,
+                            h,
+                            tp,
+                            ShardAxis::Row,
+                        )?)
+                    } else {
+                        None
+                    };
+                    let (sh_up_suf, sh_down_suf) = if index.contains(&format!("{sp}.w1.weight")) {
+                        ("w1", "w2")
+                    } else {
+                        ("up_proj", "down_proj")
+                    };
+                    let su = load_weight_matrix_sharded(
+                        index,
+                        alloc,
+                        &format!("{sp}.{sh_up_suf}"),
+                        *shared_intermediate_size,
+                        h,
+                        tp,
+                        ShardAxis::Row,
+                    )?;
+                    let sd = load_weight_matrix_sharded(
+                        index,
+                        alloc,
+                        &format!("{sp}.{sh_down_suf}"),
+                        h,
+                        *shared_intermediate_size,
+                        tp,
+                        ShardAxis::Col,
+                    )?;
+                    (sg, Some(su), Some(sd))
+                } else {
+                    (None, None, None)
+                };
             Some(GenericFfnWeights::Moe(GenericMoeWeights {
                 shortcut_read,
                 shortcut_norm_w,
@@ -1825,13 +1956,14 @@ pub fn load_target_layer_weights_sharded<A: DeviceAllocator>(
                 latent_up,
                 expert_up_slab,
                 expert_down_slab,
+                shared_gate,
                 shared_up,
                 shared_down,
             }))
         }
     };
 
-    let (attn_wide, ffn_wide) = if full_spec.residual_streams > 1 {
+    let (attn_wide, ffn_wide) = if matches!(full_spec.residual, siphon::ResidualSpec::Wide { .. }) {
         let bp = scheme.hc_prefix.as_deref().map_or_else(
             || format!("blocks.{layer_idx}"),
             |t| {
@@ -1882,6 +2014,38 @@ pub fn load_target_layer_weights_sharded<A: DeviceAllocator>(
         (None, None)
     };
 
+    let (attn_ihc, ffn_ihc) = if let siphon::ResidualSpec::Ihc { streams, .. } = full_spec.residual
+    {
+        let bp = scheme.hc_prefix.as_deref().map_or_else(
+            || format!("{}layers.{layer_idx}", scheme.prefix),
+            |t| {
+                t.replace("{prefix}", &scheme.prefix)
+                    .replace("{layer}", &layer_idx.to_string())
+            },
+        );
+        let a_hc = crate::weight_loader_hy41::load_ihc_weights(
+            index,
+            alloc,
+            &format!("{bp}.attn_hc"),
+            streams,
+            h,
+        )?;
+        let f_hc = if layer.ffn.is_some() {
+            Some(crate::weight_loader_hy41::load_ihc_weights(
+                index,
+                alloc,
+                &format!("{bp}.ffn_hc"),
+                streams,
+                h,
+            )?)
+        } else {
+            None
+        };
+        (Some(a_hc), f_hc)
+    } else {
+        (None, None)
+    };
+
     Ok(GenericLayerWeights {
         input_norm,
         post_attn_norm,
@@ -1889,6 +2053,8 @@ pub fn load_target_layer_weights_sharded<A: DeviceAllocator>(
         post_ffn_norm,
         attn_wide,
         ffn_wide,
+        attn_ihc,
+        ffn_ihc,
         mixer,
         ffn,
     })

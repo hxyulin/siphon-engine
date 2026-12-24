@@ -36,6 +36,7 @@ pub mod t16_simd;
 mod t16_simd_affinity;
 pub mod turboquant;
 pub mod weight_loader;
+pub mod weight_loader_hy41;
 
 #[cfg(target_os = "macos")]
 pub mod metal;

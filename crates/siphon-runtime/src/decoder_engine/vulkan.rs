@@ -136,6 +136,18 @@ struct GenericVulkanPipelines {
     mamba2_conv1d_silu: Option<VulkanPipeline>,
     mamba2_ssd_scan: Option<VulkanPipeline>,
     mamba_rmsnorm_gated: Option<VulkanPipeline>,
+    ihc_pre_mix_bf16: Option<VulkanPipeline>,
+    ihc_post_inject_bf16: Option<VulkanPipeline>,
+    compressed_indexer_key_pool_f32: Option<VulkanPipeline>,
+    compressed_indexer_group_score_f32: Option<VulkanPipeline>,
+    attn_sigmoid_gate_bf16: Option<VulkanPipeline>,
+    gemm_fp8_b128_bf16: Option<VulkanPipeline>,
+    gemm_int4_g128_bf16: Option<VulkanPipeline>,
+    moe_int4_g128_gate_up_swiglu_bf16: Option<VulkanPipeline>,
+    moe_int4_g128_down_combine_bf16: Option<VulkanPipeline>,
+    dfly_mtp_fusion_bf16: Option<VulkanPipeline>,
+    dfly_slot_scale_residual_bf16: Option<VulkanPipeline>,
+    mla_sparse_kv_share_attn_sink_bf16: Option<VulkanPipeline>,
 }
 
 fn compile_named(
@@ -173,6 +185,10 @@ fn compile_opt(
 }
 
 impl GenericVulkanPipelines {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "compiles all canonical and frontier Vulkan compute pipelines for a bundle spec"
+    )]
     fn compile(rt: &VulkanRuntime, bundle_spec: &CanonicalBundleSpec) -> Result<Self> {
         let emitted = emit_canonical_decoder_vulkan_shaders(bundle_spec)
             .context("emitting canonical decoder Vulkan GLSL shaders from laminar-core")?;
@@ -265,6 +281,60 @@ impl GenericVulkanPipelines {
                 4,
                 24,
             )?,
+            ihc_pre_mix_bf16: compile_opt(rt, &shaders, "laminar_ihc_pre_mix_bf16", 6, 24)?,
+            ihc_post_inject_bf16: compile_opt(rt, &shaders, "laminar_ihc_post_inject_bf16", 3, 12)?,
+            compressed_indexer_key_pool_f32: compile_opt(
+                rt,
+                &shaders,
+                "laminar_compressed_indexer_key_pool_f32",
+                6,
+                16,
+            )?,
+            compressed_indexer_group_score_f32: compile_opt(
+                rt,
+                &shaders,
+                "laminar_compressed_indexer_group_score_f32",
+                4,
+                20,
+            )?,
+            attn_sigmoid_gate_bf16: compile_opt(
+                rt,
+                &shaders,
+                "laminar_attn_sigmoid_gate_bf16",
+                3,
+                4,
+            )?,
+            gemm_fp8_b128_bf16: compile_opt(rt, &shaders, "laminar_gemm_fp8_b128_bf16", 4, 12)?,
+            gemm_int4_g128_bf16: compile_opt(rt, &shaders, "laminar_gemm_int4_g128_bf16", 4, 12)?,
+            moe_int4_g128_gate_up_swiglu_bf16: compile_opt(
+                rt,
+                &shaders,
+                "laminar_moe_int4_g128_gate_up_swiglu_bf16",
+                5,
+                24,
+            )?,
+            moe_int4_g128_down_combine_bf16: compile_opt(
+                rt,
+                &shaders,
+                "laminar_moe_int4_g128_down_combine_bf16",
+                6,
+                20,
+            )?,
+            dfly_mtp_fusion_bf16: compile_opt(rt, &shaders, "laminar_dfly_mtp_fusion_bf16", 7, 20)?,
+            dfly_slot_scale_residual_bf16: compile_opt(
+                rt,
+                &shaders,
+                "laminar_dfly_slot_scale_residual_bf16",
+                7,
+                16,
+            )?,
+            mla_sparse_kv_share_attn_sink_bf16: compile_opt(
+                rt,
+                &shaders,
+                "laminar_mla_sparse_kv_share_attn_sink_bf16",
+                5,
+                36,
+            )?,
         })
     }
 
@@ -288,6 +358,24 @@ impl GenericVulkanPipelines {
             KernelId::Mamba2Conv1dSilu => self.mamba2_conv1d_silu.as_ref(),
             KernelId::Mamba2SsdScan => self.mamba2_ssd_scan.as_ref(),
             KernelId::MambaRmsnormGatedBf16 => self.mamba_rmsnorm_gated.as_ref(),
+            KernelId::IhcPreMixBf16 => self.ihc_pre_mix_bf16.as_ref(),
+            KernelId::IhcPostInjectBf16 => self.ihc_post_inject_bf16.as_ref(),
+            KernelId::CompressedIndexerKeyPoolF32 => self.compressed_indexer_key_pool_f32.as_ref(),
+            KernelId::CompressedIndexerGroupScoreF32 => {
+                self.compressed_indexer_group_score_f32.as_ref()
+            }
+            KernelId::AttnSigmoidGateBf16 => self.attn_sigmoid_gate_bf16.as_ref(),
+            KernelId::GemmFp8B128Bf16 => self.gemm_fp8_b128_bf16.as_ref(),
+            KernelId::GemmInt4G128Bf16 => self.gemm_int4_g128_bf16.as_ref(),
+            KernelId::MoeInt4G128GateUpSwigluBf16 => {
+                self.moe_int4_g128_gate_up_swiglu_bf16.as_ref()
+            }
+            KernelId::MoeInt4G128DownCombineBf16 => self.moe_int4_g128_down_combine_bf16.as_ref(),
+            KernelId::DflyMtpFusionBf16 => self.dfly_mtp_fusion_bf16.as_ref(),
+            KernelId::DflySlotScaleResidualBf16 => self.dfly_slot_scale_residual_bf16.as_ref(),
+            KernelId::MlaSparseKvShareAttnSinkBf16 => {
+                self.mla_sparse_kv_share_attn_sink_bf16.as_ref()
+            }
             _ => None,
         }
     }
@@ -574,8 +662,20 @@ impl DeviceDriver for VulkanDriver {
                 self.gemm_bf16(x, BufSlice::full(buf), y, m, *out_dim, *in_dim)?;
                 Ok(false)
             }
+            LinearWeight::Fp8B128 {
+                q,
+                s,
+                out_dim,
+                in_dim,
+            } => self.linear_fp8_b128(x, q, s, y, m, *out_dim, *in_dim),
+            LinearWeight::Int4G128 {
+                w_packed,
+                scales,
+                out_dim,
+                in_dim,
+            } => self.linear_int4_g128(x, w_packed, scales, y, m, *out_dim, *in_dim),
             other => bail!(
-                "VulkanDecoderBackend currently executes NVFP4 and BF16 linear weights, got {:?}",
+                "VulkanDecoderBackend currently executes NVFP4, BF16, FP8-B128, and INT4-G128 linear weights, got {:?}",
                 other.format()
             ),
         }

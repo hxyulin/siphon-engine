@@ -255,7 +255,7 @@ const fn default_engram_kernel_size() -> usize {
 }
 
 /// Residual stream topology for decoder blocks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ResidualSpec {
     /// Standard single residual stream (`1` stream).
@@ -275,6 +275,15 @@ pub enum ResidualSpec {
         #[serde(default = "default_mhc_sinkhorn_iters")]
         sinkhorn_iters: usize,
     },
+    /// Independent Hyper-Connections without Sinkhorn-Knopp mixing (e.g. Hy4.1-flash, `streams == 4`).
+    Ihc {
+        /// Number of parallel residual streams (`hc_mult`, e.g. `4`).
+        streams: usize,
+        /// Additive epsilon on `pre` and `post` sigmoid gates (`hc_eps`, e.g. `1e-6`).
+        eps: f32,
+        /// Post-branch injection magnitude (`hc_magnitude`, e.g. `2.0`).
+        magnitude: f32,
+    },
     /// Unconstrained Hyper-Connections (e.g. Qwen 4, `streams == 4`).
     HyperConnections {
         /// Number of parallel residual streams (`hc_count`).
@@ -290,6 +299,7 @@ impl ResidualSpec {
             Self::Standard => 1,
             Self::Wide { streams }
             | Self::Mhc { streams, .. }
+            | Self::Ihc { streams, .. }
             | Self::HyperConnections { streams } => streams,
         }
     }
@@ -405,6 +415,21 @@ pub enum MixerSpec {
         pos_enc: PosEncSpec,
         /// Native compressed KV cache encoding.
         kv_enc: KvCacheEncSpec,
+        /// Optional sliding-window length (`Some(512)` for Hy4.1-flash SWA MLA layers).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window: Option<usize>,
+        /// Whether MLA applies an elementwise sigmoid output gate (`gate_proj`).
+        #[serde(default)]
+        output_gate: bool,
+        /// Whether MLA carries per-head learnable attention sinks (`sinks`).
+        #[serde(default)]
+        learnable_sink: bool,
+        /// Whether rotary dimensions use interleaved even/odd pairs (`true` for Hy4.1-flash).
+        #[serde(default)]
+        interleaved_rope: bool,
+        /// Optional compressed gated sparse indexer (e.g. Hy4.1-flash 4× key pooler + group top-K).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        indexer: Option<crate::CompressedIndexerSpec>,
     },
     /// Gated DeltaNet recurrent linear attention (Qwen 4).
     Gdn {
@@ -1269,7 +1294,9 @@ impl DecoderArchSpec {
             ModelConfig::Mistral5(m5) => Self::from_mistral5(m5),
             ModelConfig::Qwen4Moe(q4) => Ok(Self::from_qwen4(q4)),
             ModelConfig::Inkling2(tc) => Ok(Self::from_inkling2_text(tc)),
-            ModelConfig::NemotronH(spec) => Ok((**spec).clone()),
+            ModelConfig::NemotronH(spec) | ModelConfig::GenericDecoder(spec) => {
+                Ok((**spec).clone())
+            }
             ModelConfig::Transformer(_, tf) => Ok(Self::from_transformer(tf)),
             ModelConfig::Other(g) => bail!(
                 "cannot synthesize DecoderArchSpec for unrecognized generic checkpoint `{}`",
@@ -1395,6 +1422,14 @@ impl DecoderArchSpec {
                 .any(|a| a.starts_with("deepseekv41") || a.starts_with("dflydeepseekv41"))
         {
             return Self::from_deepseek_v41_json(inner, &root);
+        }
+
+        if raw_model_type == "hy_v4_flash"
+            || raw_model_type == "hy_v4_flash_text"
+            || top_model_type == "hy_v4_flash"
+            || archs.iter().any(|a| a.starts_with("hyv4flash"))
+        {
+            return Self::from_hy_v4_flash_json(inner, &root);
         }
 
         // 2. Standard Hugging Face decoder families
@@ -1652,6 +1687,11 @@ impl DecoderArchSpec {
                         partial_rotary_factor: mla_partial,
                     },
                     kv_enc: KvCacheEncSpec::Bf16,
+                    window: None,
+                    output_gate: false,
+                    learnable_sink: false,
+                    interleaved_rope: false,
+                    indexer: None,
                 }
             } else {
                 MixerSpec::GqaAttn {
@@ -2504,16 +2544,25 @@ impl DecoderArchSpec {
             })
     }
 
+    /// Parses a `tencent/Hy4.1-flash-INT4` (`hy_v4_flash` / `HYV4FlashForConditionalGeneration` /
+    /// `HYV4FlashForCausalLM`) JSON configuration into a validated [`DecoderArchSpec`].
+    pub fn from_hy_v4_flash_json(inner: &Value, root: &Value) -> Result<Self> {
+        crate::hy41::parse_hy_v4_flash_json(inner, root)
+    }
+
     /// Returns `true` if this architecture is natively executable by `GenericDecoderEngine`
-    /// (standard 1-stream, wide-residual, or 4-stream mHC architectures with any combination of
-    /// `GqaAttn | Mamba2 | Gdp | SparseAttn(Dsa) | None` mixers paired with
+    /// (standard 1-stream, wide-residual, 4-stream iHC, or 4-stream mHC architectures with any
+    /// combination of `GqaAttn | Mla | Mamba2 | Gdp | SparseAttn(Dsa) | None` mixers paired with
     /// `DenseSwiGlu | DenseRelu2 | MoE` FFNs, including `llama`, `qwen2`, `qwen3`, `gemma2`,
-    /// `gemma3`, `mistral`, `muse_glimmer`, `nemotron_h`, `mistral5`, and `deepseek_v41`).
+    /// `gemma3`, `mistral`, `muse_glimmer`, `nemotron_h`, `mistral5`, `deepseek_v41`, and
+    /// `hy_v4_flash`).
     #[must_use]
     pub fn is_generic_decoder_supported(&self) -> bool {
         let residual_ok = match self.residual {
             ResidualSpec::Standard => self.residual_streams == 1,
-            ResidualSpec::Wide { streams } | ResidualSpec::Mhc { streams, .. } => {
+            ResidualSpec::Wide { streams }
+            | ResidualSpec::Mhc { streams, .. }
+            | ResidualSpec::Ihc { streams, .. } => {
                 (1..=4).contains(&streams) && self.residual_streams == streams
             }
             ResidualSpec::HyperConnections { .. } => false,
@@ -2526,6 +2575,7 @@ impl DecoderArchSpec {
                     l.mixer,
                     MixerSpec::None
                         | MixerSpec::GqaAttn { .. }
+                        | MixerSpec::Mla { .. }
                         | MixerSpec::Mamba2 { .. }
                         | MixerSpec::Gdp { .. }
                         | MixerSpec::SparseAttn {
@@ -2551,7 +2601,7 @@ impl DecoderArchSpec {
                             | RouterKind::SigmoidBias { .. }
                             | RouterKind::Softmax,
                         ..
-                    }) if self.arch_name == "deepseek_v41" => true,
+                    }) if matches!(self.arch_name.as_str(), "deepseek_v41" | "hy_v4_flash") => true,
                     Some(FfnSpec::Moe { .. }) => false,
                 };
                 mixer_ok && ffn_ok
@@ -2650,6 +2700,21 @@ impl DecoderArchSpec {
                 host_cache: false,
                 abliterate: false,
                 bundled_draft: true,
+                dflash2: true,
+                max_batch: 16,
+            },
+            "hy_v4_flash" => ModelCapabilities {
+                serve_cuda: true,
+                serve_metal: true,
+                serve_vulkan: true,
+                serve_cpu: true,
+                serve_mlx: false,
+                plan: false,
+                vision: false,
+                prefix_cache: true,
+                host_cache: false,
+                abliterate: false,
+                bundled_draft: matches!(self.speculator, SpeculatorSpec::DFly2 { .. }),
                 dflash2: true,
                 max_batch: 16,
             },
@@ -3053,6 +3118,39 @@ impl WeightNameScheme {
         }
     }
 
+    /// Tencent `Hy4.1-flash-INT4` (`hy_v4_flash` / `HYV4FlashForConditionalGeneration`) naming
+    /// convention matching official `transformers` PR #50903 + `compressed-tensors` checkpoints.
+    #[must_use]
+    pub fn hy_v4_flash() -> Self {
+        Self {
+            prefix: "model.".to_owned(),
+            embed: "{prefix}embed_tokens".to_owned(),
+            final_norm: "{prefix}norm.weight".to_owned(),
+            lm_head: "lm_head".to_owned(),
+            input_norm: "{prefix}layers.{layer}.input_layernorm.weight".to_owned(),
+            post_attn_norm: "{prefix}layers.{layer}.post_self_attn_layernorm.weight".to_owned(),
+            pre_ffn_norm: Some("{prefix}layers.{layer}.post_attention_layernorm.weight".to_owned()),
+            post_ffn_norm: Some("{prefix}layers.{layer}.post_mlp_layernorm.weight".to_owned()),
+            q_proj: "{prefix}layers.{layer}.self_attn.q_a_proj".to_owned(),
+            k_proj: "{prefix}layers.{layer}.self_attn.kv_a_proj_with_mqa".to_owned(),
+            v_proj: "{prefix}layers.{layer}.self_attn.kv_b_proj".to_owned(),
+            o_proj: "{prefix}layers.{layer}.self_attn.o_proj".to_owned(),
+            attn_gate_proj: Some("{prefix}layers.{layer}.self_attn.gate_proj".to_owned()),
+            q_norm: Some("{prefix}layers.{layer}.self_attn.q_a_layernorm.weight".to_owned()),
+            k_norm: Some("{prefix}layers.{layer}.self_attn.kv_a_layernorm.weight".to_owned()),
+            gate_proj: "{prefix}layers.{layer}.mlp.gate_proj".to_owned(),
+            up_proj: "{prefix}layers.{layer}.mlp.up_proj".to_owned(),
+            down_proj: "{prefix}layers.{layer}.mlp.down_proj".to_owned(),
+            router: Some("{prefix}layers.{layer}.mlp.gate".to_owned()),
+            experts: Some("{prefix}layers.{layer}.mlp.experts".to_owned()),
+            shared_experts: Some("{prefix}layers.{layer}.mlp.shared_experts".to_owned()),
+            mamba_mixer: None,
+            hc_prefix: Some("{prefix}layers.{layer}".to_owned()),
+            engram: Some("{prefix}layers.{layer}.engram_layer".to_owned()),
+            mtp: Some("{prefix}mtp_layers.{layer}".to_owned()),
+        }
+    }
+
     /// Selects the canonical [`WeightNameScheme`] for a parsed [`DecoderArchSpec`].
     #[must_use]
     pub fn for_arch(spec: &DecoderArchSpec) -> Self {
@@ -3060,6 +3158,7 @@ impl WeightNameScheme {
             "muse_glimmer" => Self::muse_glimmer(),
             "mistral5" => Self::mistral5(),
             "nemotron_h" => Self::nemotron_h(),
+            "hy_v4_flash" | "hy_v4_flash_text" => Self::hy_v4_flash(),
             "gemma3" | "gemma3_text" | "gemma2" => {
                 let mut s = Self::gemma3();
                 if spec.arch_name == "gemma2" {

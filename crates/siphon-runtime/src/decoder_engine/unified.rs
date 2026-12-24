@@ -31,6 +31,7 @@ use super::{
     },
     detect_loaded_weight_precisions,
     dflash_unified::{Dflash2UnifiedState, DflashDraftTarget},
+    dfly2_unified::Dfly2UnifiedState,
     driver::{
         BufSlice, DecodeGraphKey, DeviceDriver, DriverAlloc, DriverCaps, GraphMode, KernelArgs,
         KernelId, KvStorage, LinearCtx, WideResidualArgs,
@@ -57,6 +58,7 @@ pub(super) struct LoadedStageCheckpoint<B> {
     pub(super) layers: Vec<GenericLayerWeights<B>>,
     pub(super) final_norm: Option<B>,
     pub(super) final_read_logit: Option<[f32; 4]>,
+    pub(super) hc_head: Option<crate::linear_weights::GenericIhcWeights<B>>,
     pub(super) lm_head: Option<LinearWeight<B>>,
     pub(super) lora_adapter: Option<LoraAdapter>,
     pub(super) bundle_spec: CanonicalBundleSpec,
@@ -124,6 +126,7 @@ pub(super) fn load_stage_checkpoint<A: DeviceAllocator>(
         layers,
         final_norm,
         final_read_logit,
+        hc_head,
         lm_head,
     } = load_decoder_core_weights_sharded(&index, weight_alloc, &full_spec, &scheme, stage, tp)?;
     let weight_load_secs = t_weights.elapsed().as_secs_f64();
@@ -138,18 +141,23 @@ pub(super) fn load_stage_checkpoint<A: DeviceAllocator>(
         .as_ref()
         .is_some_and(DeviceEmbedTable::is_gpu_nvfp4);
     let has_nvfp4 = layers_nvfp4 || has_nvfp4_embed;
+    let is_dfly2_dir = opts.dflash_dir.is_some_and(siphon::Dfly2Spec::is_dfly2_dir);
+    let include_dflash = opts.dflash_dir.is_some() && !is_dfly2_dir;
     let include_splitk = dims.has_nvfp4_kv || dims.has_gqa;
     let include_batched = allow_nvfp4_kv && (dims.has_nvfp4_kv || dims.has_weightless_128);
     let mut bundle_spec = canonical_bundle_spec_for_generic_decoder_with_options(
         &spec,
         has_nvfp4,
-        has_bf16 || lora_adapter.is_some(),
+        has_bf16 || lora_adapter.is_some() || dims.has_mla || is_dfly2_dir,
         dims.kv_precision(),
         include_splitk,
         include_batched,
         has_nvfp4_embed,
-        opts.dflash_dir.is_some(),
+        include_dflash,
     );
+    if is_dfly2_dir || dims.has_ihc || dims.has_mla {
+        bundle_spec.include_frontier_ops = true;
+    }
     for &extra in extra_precisions {
         if !bundle_spec.weight_precisions.contains(&extra) {
             bundle_spec.weight_precisions.push(extra);
@@ -164,6 +172,7 @@ pub(super) fn load_stage_checkpoint<A: DeviceAllocator>(
         layers,
         final_norm,
         final_read_logit,
+        hc_head,
         lm_head,
         lora_adapter,
         bundle_spec,
@@ -182,6 +191,7 @@ pub(super) struct DecoderState<B> {
     pub(super) host_qk_norms: Vec<HostQkNorms>,
     pub(super) final_norm: Option<B>,
     pub(super) final_read_logit: Option<[f32; 4]>,
+    pub(super) hc_head: Option<crate::linear_weights::GenericIhcWeights<B>>,
     pub(super) lm_head: Option<LinearWeight<B>>,
     #[cfg_attr(
         not(any(target_os = "linux", target_os = "windows")),
@@ -220,6 +230,11 @@ pub(super) struct DecoderState<B> {
     pub(super) moe_latent_out: B,
     pub(super) wide_streams: B,
     pub(super) wide_normed2: B,
+    pub(super) ihc_streams: B,
+    pub(super) ihc_post: B,
+    pub(super) mla_q_resid: B,
+    pub(super) mla_kv_a: B,
+    pub(super) mla_q_abs: B,
     pub(super) gdp_qkv_buf: B,
     pub(super) gdp_db_buf: B,
     pub(super) mixer_tmp: B,
@@ -240,6 +255,9 @@ pub(super) struct DecoderState<B> {
     pub(super) host_argmax_ids: Vec<u32>,
     pub(super) host_logits_valid: bool,
     pub(super) dflash: Option<Dflash2UnifiedState<B>>,
+    pub(super) dfly2: Option<Dfly2UnifiedState<B>>,
+    pub(super) last_chunk_normed: Vec<u8>,
+    pub(super) last_anchor_hidden: Vec<Vec<u8>>,
     pub(super) lora: Option<DeviceLoraState<B>>,
     pub(super) lora_token_mask: Option<Vec<bool>>,
     pub(super) can_use_decode_graph: bool,
@@ -278,6 +296,7 @@ impl<D: DeviceDriver> LaminarDecoderBackend<D> {
             layers,
             final_norm,
             final_read_logit,
+            hc_head,
             lm_head,
             lora_adapter,
             tp_world_size,
@@ -378,6 +397,11 @@ impl<D: DeviceDriver> LaminarDecoderBackend<D> {
         let moe_latent_out = driver.alloc_zeros(scratch.moe_latent_bytes)?;
         let wide_streams = driver.alloc_zeros(scratch.wide_streams_bytes)?;
         let wide_normed2 = driver.alloc_zeros(scratch.wide_normed2_bytes)?;
+        let ihc_streams = driver.alloc_zeros(scratch.ihc_streams_bytes)?;
+        let ihc_post = driver.alloc_zeros(scratch.ihc_post_bytes)?;
+        let mla_q_resid = driver.alloc_zeros(scratch.mla_q_resid_bytes)?;
+        let mla_kv_a = driver.alloc_zeros(scratch.mla_kv_a_bytes)?;
+        let mla_q_abs = driver.alloc_zeros(scratch.mla_q_abs_bytes)?;
         let gdp_qkv_buf = driver.alloc_zeros(scratch.gdp_qkv_bytes)?;
         let gdp_db_buf = driver.alloc_zeros(scratch.gdp_db_bytes)?;
         let mixer_tmp = driver.alloc_zeros(scratch.mixer_tmp_bytes)?;
@@ -399,10 +423,22 @@ impl<D: DeviceDriver> LaminarDecoderBackend<D> {
             .map(|la| DeviceLoraState::from_adapter(&DriverAlloc(&driver), la, stage, max_chunk))
             .transpose()?;
 
-        let dflash = opts
-            .dflash_dir
-            .map(|dir| Dflash2UnifiedState::load(&mut driver, dir, &spec, max_chunk, max_batch))
-            .transpose()?;
+        let (dflash, dfly2) = match opts.dflash_dir {
+            Some(dir) if siphon::Dfly2Spec::is_dfly2_dir(dir) => {
+                (None, Some(Dfly2UnifiedState::load(&mut driver, dir)?))
+            }
+            Some(dir) => (
+                Some(Dflash2UnifiedState::load(
+                    &mut driver,
+                    dir,
+                    &spec,
+                    max_chunk,
+                    max_batch,
+                )?),
+                None,
+            ),
+            None => (None, None),
+        };
 
         let host_qk_norms = download_host_qk_norms(&layers, |buf| {
             let mut out = vec![0u8; buf.byte_len()];
@@ -419,7 +455,11 @@ impl<D: DeviceDriver> LaminarDecoderBackend<D> {
             lm_head.as_ref(),
         );
         let total_weight_bytes = target_weight_bytes
+            + hc_head
+                .as_ref()
+                .map_or(0, crate::linear_weights::GenericIhcWeights::byte_len)
             + dflash.as_ref().map_or(0, Dflash2UnifiedState::total_bytes)
+            + dfly2.as_ref().map_or(0, Dfly2UnifiedState::total_bytes)
             + lora.as_ref().map_or(0, |l| l.total_bytes);
 
         let can_use_decode_graph =
@@ -458,6 +498,7 @@ impl<D: DeviceDriver> LaminarDecoderBackend<D> {
             host_qk_norms,
             final_norm,
             final_read_logit,
+            hc_head,
             lm_head,
             target_weight_bytes,
             total_weight_bytes,
@@ -492,6 +533,11 @@ impl<D: DeviceDriver> LaminarDecoderBackend<D> {
             moe_latent_out,
             wide_streams,
             wide_normed2,
+            ihc_streams,
+            ihc_post,
+            mla_q_resid,
+            mla_kv_a,
+            mla_q_abs,
             gdp_qkv_buf,
             gdp_db_buf,
             mixer_tmp,
@@ -512,6 +558,9 @@ impl<D: DeviceDriver> LaminarDecoderBackend<D> {
             host_argmax_ids,
             host_logits_valid: false,
             dflash,
+            dfly2,
+            last_chunk_normed: Vec::new(),
+            last_anchor_hidden: vec![Vec::new(); max_batch],
             lora,
             lora_token_mask: None,
             can_use_decode_graph,
@@ -776,17 +825,23 @@ impl<D: DeviceDriver> LaminarDecoderBackend<D> {
         // 1. Embeddings (stage 0) or BF16 hidden input (stage > 0) -> `residual`.
         st.upload_stage_input(driver, input, n_toks)?;
 
-        // 1b. Mistral-5 wide-residual stream initialization.
+        // 1b. Multi-stream residual initialization (`ResidualSpec::Wide` or `ResidualSpec::Ihc`).
         let num_streams = st.spec.residual_streams;
         let max_forget = st.spec.wide_residual_max_forget();
-        if num_streams > 1 {
-            let emb_bytes = n_toks * h * 2;
-            let st_bytes = n_toks * num_streams * h * 4;
-            let mut h_emb = vec![0u8; emb_bytes];
-            driver.copy_dtoh(&st.residual, 0, &mut h_emb)?;
-            let mut h_streams = vec![0u8; st_bytes];
-            embed_wide_init_cpu(&h_emb, &mut h_streams, n_toks, h, num_streams);
-            driver.copy_htod(&h_streams, &mut st.wide_streams, 0)?;
+        match st.spec.residual {
+            siphon::ResidualSpec::Wide { .. } if num_streams > 1 => {
+                let emb_bytes = n_toks * h * 2;
+                let st_bytes = n_toks * num_streams * h * 4;
+                let mut h_emb = vec![0u8; emb_bytes];
+                driver.copy_dtoh(&st.residual, 0, &mut h_emb)?;
+                let mut h_streams = vec![0u8; st_bytes];
+                embed_wide_init_cpu(&h_emb, &mut h_streams, n_toks, h, num_streams);
+                driver.copy_htod(&h_streams, &mut st.wide_streams, 0)?;
+            }
+            siphon::ResidualSpec::Ihc { streams, .. } if streams > 1 => {
+                st.run_ihc_embed_expand(driver, n_toks, streams)?;
+            }
+            _ => {}
         }
 
         // 2. Splice encoded vision patch embeddings over overlapping token positions.
@@ -830,8 +885,10 @@ impl<D: DeviceDriver> LaminarDecoderBackend<D> {
             )?;
         }
 
-        // 3b. Mistral-5 wide-residual readout into `residual`.
-        if num_streams > 1
+        // 3b. Multi-stream residual readout into `residual` (`Wide` or `Ihc`).
+        if matches!(st.spec.residual, siphon::ResidualSpec::Ihc { .. }) && st.stage.has_lm_head {
+            st.run_ihc_head(driver, n_toks)?;
+        } else if num_streams > 1
             && let Some(final_read) = st.final_read_logit
         {
             let fn_w = st
@@ -868,6 +925,7 @@ impl<D: DeviceDriver> LaminarDecoderBackend<D> {
                 all_rows_logits,
                 run_argmax,
                 skip_final_norm,
+                kv_mode,
                 lctx,
             )?;
         }
@@ -1276,6 +1334,10 @@ impl<B: DeviceBuffer> DecoderState<B> {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "tail LM head + DFly2 anchor capture"
+    )]
     fn run_lm_head_and_argmax<D: DeviceDriver<Buf = B>>(
         &mut self,
         driver: &mut D,
@@ -1283,6 +1345,7 @@ impl<B: DeviceBuffer> DecoderState<B> {
         all_rows_logits: bool,
         run_argmax: bool,
         skip_final_norm: bool,
+        kv_mode: DecoderKvAddressing<'_>,
         lctx: LinearCtx,
     ) -> Result<()> {
         let h = self.spec.hidden;
@@ -1311,6 +1374,36 @@ impl<B: DeviceBuffer> DecoderState<B> {
             )?;
             BufSlice::full(&self.normed)
         };
+
+        if self.dfly2.is_some() {
+            let bytes = rows * h * 2;
+            self.last_chunk_normed.resize(bytes, 0u8);
+            driver.copy_dtoh(
+                lm_in_slice.buf,
+                lm_in_slice.offset,
+                &mut self.last_chunk_normed,
+            )?;
+            match kv_mode {
+                DecoderKvAddressing::SingleSlot { slot, .. } => {
+                    if slot < self.last_anchor_hidden.len() {
+                        let last_off = (rows - 1) * h * 2;
+                        self.last_anchor_hidden[slot].clear();
+                        self.last_anchor_hidden[slot]
+                            .extend_from_slice(&self.last_chunk_normed[last_off..last_off + h * 2]);
+                    }
+                }
+                DecoderKvAddressing::BatchedSlots { slots, .. } => {
+                    for (r, &slot) in slots.iter().enumerate() {
+                        if r < rows && slot < self.last_anchor_hidden.len() {
+                            let off = r * h * 2;
+                            self.last_anchor_hidden[slot].clear();
+                            self.last_anchor_hidden[slot]
+                                .extend_from_slice(&self.last_chunk_normed[off..off + h * 2]);
+                        }
+                    }
+                }
+            }
+        }
 
         let lm = self
             .lm_head
@@ -1465,6 +1558,78 @@ impl<D: DeviceDriver> DecoderBackend for LaminarDecoderBackend<D> {
 
     fn dflash_spec(&self) -> Option<Dflash2Spec> {
         self.state.dflash.as_ref().map(Dflash2UnifiedState::spec)
+    }
+
+    fn dfly2_spec(&self) -> Option<&siphon::Dfly2Spec> {
+        self.state.dfly2.as_ref().map(|d| &d.spec)
+    }
+
+    fn draft_dfly2_block(
+        &mut self,
+        slot: usize,
+        pos_anchor: usize,
+        global_base: usize,
+        anchor_tok: u32,
+    ) -> Result<super::Dfly2DraftOutput> {
+        let st = &mut self.state;
+        let dfly = st
+            .dfly2
+            .as_mut()
+            .context("draft_dfly2_block called without an attached DFly2.1 drafter")?;
+        let embed = st
+            .embed_tokens
+            .as_ref()
+            .context("DFly2.1 requires target embed_tokens")?;
+        let lm_head = st
+            .lm_head
+            .as_ref()
+            .context("DFly2.1 requires target lm_head")?;
+        let anchor_h = st
+            .last_anchor_hidden
+            .get(slot)
+            .map_or(&[][..], Vec::as_slice);
+        dfly.draft_block(
+            &mut self.driver,
+            embed,
+            lm_head,
+            &st.kv,
+            anchor_h,
+            slot,
+            pos_anchor,
+            global_base,
+            anchor_tok,
+        )
+    }
+
+    fn commit_dfly2_anchor(&mut self, slot: usize, accepted_row: usize) {
+        let h = self.state.spec.hidden;
+        let off = accepted_row * h * 2;
+        if slot < self.state.last_anchor_hidden.len()
+            && off + h * 2 <= self.state.last_chunk_normed.len()
+        {
+            self.state.last_anchor_hidden[slot].clear();
+            self.state.last_anchor_hidden[slot]
+                .extend_from_slice(&self.state.last_chunk_normed[off..off + h * 2]);
+        }
+        if let KvStorage::Monolithic(ref mut caches) = self.state.kv {
+            for cache in caches {
+                if let crate::linear_weights::LayerKvCache::MlaBf16 {
+                    last_topk,
+                    last_chunk_topk,
+                    last_chunk_topk_width,
+                    ..
+                } = cache
+                    && slot < last_chunk_topk.len()
+                {
+                    let w = last_chunk_topk_width[slot];
+                    if w > 0 && (accepted_row + 1) * w <= last_chunk_topk[slot].len() {
+                        let row = &last_chunk_topk[slot][accepted_row * w..(accepted_row + 1) * w];
+                        last_topk[slot].clear();
+                        last_topk[slot].extend_from_slice(row);
+                    }
+                }
+            }
+        }
     }
 
     fn has_lora(&self) -> bool {

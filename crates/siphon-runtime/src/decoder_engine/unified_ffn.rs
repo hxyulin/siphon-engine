@@ -878,7 +878,10 @@ impl<B: DeviceBuffer> DecoderState<B> {
         let clamp_scale = match activation {
             MoeActivation::ClampedRelu2 { tanh_clamp } => Some(tanh_clamp),
             MoeActivation::Relu2 => None,
-            other => bail!(
+            MoeActivation::ClippedSwiGlu { .. } | MoeActivation::SwiGlu => {
+                return self.run_hy41_moe_ffn(driver, local_l, ffn_spec, n_toks, lctx);
+            }
+            other @ MoeActivation::SoftcappedSwiGlu { .. } => bail!(
                 "{} MoE unsupported activation {other:?}",
                 driver.caps().backend_name
             ),

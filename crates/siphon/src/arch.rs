@@ -502,6 +502,9 @@ pub enum ModelConfig {
     MuseGlimmer(Box<MuseGlimmerConfig>),
     /// NVIDIA Nemotron-H hybrid Mamba-2 + NoPE Attention + Relu2 MoE (`nemotron_h`).
     NemotronH(Box<DecoderArchSpec>),
+    /// Generic decoder specification parsed directly into [`DecoderArchSpec`] (e.g. `hy_v4_flash`,
+    /// `deepseek_v41`).
+    GenericDecoder(Box<DecoderArchSpec>),
     /// Standard decoder-only GQA dense or MoE transformer (`Llama`, `Qwen3`, `Qwen3Moe`).
     Transformer(ModelArch, Box<TransformerConfig>),
     /// Generic Hugging Face checkpoint metadata.
@@ -574,6 +577,11 @@ impl ModelConfig {
                 Ok(Self::NemotronH(Box::new(spec)))
             }
             ModelArch::DeepSeek | ModelArch::Other => {
+                if let Ok(spec) = DecoderArchSpec::from_hf_config_str(text)
+                    && spec.is_generic_decoder_supported()
+                {
+                    return Ok(Self::GenericDecoder(Box::new(spec)));
+                }
                 Ok(Self::Other(Box::new(GenericConfig::from_json_str(text)?)))
             }
         }
@@ -588,6 +596,7 @@ impl ModelConfig {
             Self::Mistral5(_) => ModelArch::Mistral5,
             Self::MuseGlimmer(_) => ModelArch::MuseGlimmer,
             Self::NemotronH(_) => ModelArch::NemotronH,
+            Self::GenericDecoder(spec) => ModelArch::from_arch_name(&spec.arch_name),
             Self::Transformer(arch, _) => *arch,
             Self::Other(g) => {
                 if g.model_type
@@ -632,7 +641,7 @@ impl ModelConfig {
                     t.model_type.clone()
                 }
             }
-            Self::NemotronH(spec) => spec.arch_name.clone(),
+            Self::NemotronH(spec) | Self::GenericDecoder(spec) => spec.arch_name.clone(),
             Self::Other(g) => g
                 .model_type
                 .clone()
@@ -651,7 +660,7 @@ impl ModelConfig {
             Self::Qwen4Moe(c) => Some(c.hidden_size),
             Self::Mistral5(c) => Some(c.dim),
             Self::MuseGlimmer(c) => Some(c.hidden_size),
-            Self::NemotronH(c) => Some(c.hidden),
+            Self::NemotronH(c) | Self::GenericDecoder(c) => Some(c.hidden),
             Self::Transformer(_, c) => Some(c.hidden_size),
             Self::Other(c) => c.hidden_size,
         }
@@ -665,7 +674,7 @@ impl ModelConfig {
             Self::Qwen4Moe(c) => Some(c.num_hidden_layers),
             Self::Mistral5(c) => Some(c.n_layers),
             Self::MuseGlimmer(c) => Some(c.num_hidden_layers),
-            Self::NemotronH(c) => Some(c.layers.len()),
+            Self::NemotronH(c) | Self::GenericDecoder(c) => Some(c.layers.len()),
             Self::Transformer(_, c) => Some(c.num_hidden_layers),
             Self::Other(c) => c.num_hidden_layers,
         }
@@ -679,7 +688,7 @@ impl ModelConfig {
             Self::Qwen4Moe(c) => Some(c.vocab_size),
             Self::Mistral5(c) => Some(c.vocab_size),
             Self::MuseGlimmer(c) => Some(c.vocab_size),
-            Self::NemotronH(c) => Some(c.vocab),
+            Self::NemotronH(c) | Self::GenericDecoder(c) => Some(c.vocab),
             Self::Transformer(_, c) => Some(c.vocab_size),
             Self::Other(c) => c.vocab_size,
         }
@@ -693,7 +702,7 @@ impl ModelConfig {
             Self::Qwen4Moe(c) => Some(c.max_position_embeddings),
             Self::Mistral5(c) => Some(c.max_position_embeddings),
             Self::MuseGlimmer(c) => Some(c.max_position_embeddings),
-            Self::NemotronH(c) => Some(c.max_position_embeddings),
+            Self::NemotronH(c) | Self::GenericDecoder(c) => Some(c.max_position_embeddings),
             Self::Transformer(_, c) => Some(c.max_position_embeddings),
             Self::Other(c) => c.max_position_embeddings,
         }
@@ -727,7 +736,7 @@ impl ModelConfig {
             ),
             Self::Mistral5(c) => c.summary_line(),
             Self::MuseGlimmer(c) => c.summary_line(),
-            Self::NemotronH(c) => c.summary_line(),
+            Self::NemotronH(c) | Self::GenericDecoder(c) => c.summary_line(),
             Self::Transformer(arch, c) => c.summary_line(*arch),
             Self::Other(c) => {
                 let mut parts = Vec::new();

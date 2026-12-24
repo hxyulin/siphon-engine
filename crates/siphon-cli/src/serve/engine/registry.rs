@@ -61,6 +61,7 @@ impl ModelRegistry {
             "nemotron_h",
             "mistral5",
             "deepseek_v41",
+            "hy_v4_flash",
         ]
     }
 
@@ -1034,6 +1035,52 @@ mod tests {
             matches!(dsv41, ArchDispatch::GenericDecoder(ref s) if s.arch_name == "deepseek_v41")
         );
         assert_eq!(dsv41.label(), "deepseek_v41");
+
+        // Hy4.1-flash-INT4 (`hy_v4_flash`) -> GenericDecoder
+        let hy41 = ModelRegistry::resolve_config_str(
+            r#"{
+                "model_type": "hy_v4_flash",
+                "architectures": ["HYV4FlashForConditionalGeneration"],
+                "text_config": {
+                    "model_type": "hy_v4_flash_text",
+                    "hidden_size": 4096,
+                    "num_hidden_layers": 4,
+                    "vocab_size": 128000,
+                    "num_attention_heads": 32,
+                    "q_lora_rank": 1536,
+                    "kv_lora_rank": 512,
+                    "qk_nope_head_dim": 128,
+                    "qk_rope_head_dim": 64,
+                    "v_head_dim": 128,
+                    "sliding_window": 512,
+                    "layer_types": ["sliding_attention", "full_attention", "sliding_attention", "full_attention"],
+                    "mlp_layer_types": ["dense", "moe", "moe", "moe"],
+                    "intermediate_size": 12288,
+                    "moe_hidden_size": 1024,
+                    "moe_intermediate_size": 512,
+                    "shared_expert_intermediate_size": 1024,
+                    "num_local_experts": 64,
+                    "num_experts_per_tok": 8,
+                    "n_group": 8,
+                    "topk_group": 4,
+                    "swiglu_limit": 10.0,
+                    "routed_scaling_factor": 2.5,
+                    "hc_mult": 4,
+                    "hc_eps": 1e-6,
+                    "hc_magnitude": 2.0,
+                    "index_kpool": 4,
+                    "index_topk": 512,
+                    "index_n_heads": 32,
+                    "index_head_dim": 128,
+                    "ple_layer_ids": [2]
+                }
+            }"#,
+        )
+        .unwrap();
+        assert!(
+            matches!(hy41, ArchDispatch::GenericDecoder(ref s) if s.arch_name == "hy_v4_flash")
+        );
+        assert_eq!(hy41.label(), "hy_v4_flash");
 
         // DeepSeek V3 -> Unsupported (distinct from DeepSeek-V4.1)
         let dsv3 = ModelRegistry::resolve_config_str(

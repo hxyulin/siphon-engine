@@ -265,6 +265,19 @@ pub enum KernelId {
     DflashPackTaps,
     DflashSelectorScore,
     SampleTopkpDflashF32,
+    // Hy4.1-flash-INT4 & DFly2.1 canonical kernels
+    IhcPreMixBf16,
+    IhcPostInjectBf16,
+    CompressedIndexerKeyPoolF32,
+    CompressedIndexerGroupScoreF32,
+    AttnSigmoidGateBf16,
+    GemmFp8B128Bf16,
+    GemmInt4G128Bf16,
+    MoeInt4G128GateUpSwigluBf16,
+    MoeInt4G128DownCombineBf16,
+    DflyMtpFusionBf16,
+    DflySlotScaleResidualBf16,
+    MlaSparseKvShareAttnSinkBf16,
 }
 
 impl KernelId {
@@ -308,6 +321,18 @@ impl KernelId {
             Self::DflashPackTaps => "laminar_dflash_pack_taps",
             Self::DflashSelectorScore => "laminar_dflash_selector_score",
             Self::SampleTopkpDflashF32 => "laminar_sample_topkp_dflash_f32",
+            Self::IhcPreMixBf16 => "laminar_ihc_pre_mix_bf16",
+            Self::IhcPostInjectBf16 => "laminar_ihc_post_inject_bf16",
+            Self::CompressedIndexerKeyPoolF32 => "laminar_compressed_indexer_key_pool_f32",
+            Self::CompressedIndexerGroupScoreF32 => "laminar_compressed_indexer_group_score_f32",
+            Self::AttnSigmoidGateBf16 => "laminar_attn_sigmoid_gate_bf16",
+            Self::GemmFp8B128Bf16 => "laminar_gemm_fp8_b128_bf16",
+            Self::GemmInt4G128Bf16 => "laminar_gemm_int4_g128_bf16",
+            Self::MoeInt4G128GateUpSwigluBf16 => "laminar_moe_int4_g128_gate_up_swiglu_bf16",
+            Self::MoeInt4G128DownCombineBf16 => "laminar_moe_int4_g128_down_combine_bf16",
+            Self::DflyMtpFusionBf16 => "laminar_dfly_mtp_fusion_bf16",
+            Self::DflySlotScaleResidualBf16 => "laminar_dfly_slot_scale_residual_bf16",
+            Self::MlaSparseKvShareAttnSinkBf16 => "laminar_mla_sparse_kv_share_attn_sink_bf16",
         }
     }
 }
@@ -495,6 +520,7 @@ impl<B: DeviceBuffer> KvStorage<B> {
                             + v.byte_len()
                             + idx_k.as_ref().map_or(0, DeviceBuffer::byte_len)
                     }
+                    LayerKvCache::MlaBf16 { .. } => c.byte_len(),
                 })
                 .sum(),
             Self::PerSlot(caches) => caches
@@ -1023,6 +1049,72 @@ pub trait DeviceDriver: Sized {
         add_residual: bool,
         ctx: LinearCtx,
     ) -> Result<bool>;
+
+    /// Dispatches canonical block-128×128 FP8 E4M3fn W8A16 GEMM (`laminar_gemm_fp8_b128_bf16`).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "standard GEMM argument list (x, q, s, y, m, n, k)"
+    )]
+    fn linear_fp8_b128(
+        &mut self,
+        x: BufSlice<'_, Self::Buf>,
+        q: &Self::Buf,
+        s: &Self::Buf,
+        y: BufSlice<'_, Self::Buf>,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<bool> {
+        let mut a = KernelArgs::new();
+        a.slice(x)
+            .buf(q)
+            .buf(s)
+            .slice(y)
+            .u32(m as u32)
+            .u32(n as u32)
+            .u32(k as u32);
+        self.launch_kernel(
+            KernelId::GemmFp8B128Bf16,
+            [(n as u32).div_ceil(4), m as u32, 1],
+            [128, 1, 1],
+            0,
+            &a,
+        )?;
+        Ok(false)
+    }
+
+    /// Dispatches canonical symmetric packed INT4 group-128 W4A16 GEMM (`laminar_gemm_int4_g128_bf16`).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "standard GEMM argument list (x, w_packed, scales, y, m, n, k)"
+    )]
+    fn linear_int4_g128(
+        &mut self,
+        x: BufSlice<'_, Self::Buf>,
+        w_packed: &Self::Buf,
+        scales: &Self::Buf,
+        y: BufSlice<'_, Self::Buf>,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<bool> {
+        let mut a = KernelArgs::new();
+        a.slice(x)
+            .buf(w_packed)
+            .buf(scales)
+            .slice(y)
+            .u32(m as u32)
+            .u32(n as u32)
+            .u32(k as u32);
+        self.launch_kernel(
+            KernelId::GemmInt4G128Bf16,
+            [(n as u32).div_ceil(4), m as u32, 1],
+            [128, 1, 1],
+            0,
+            &a,
+        )?;
+        Ok(false)
+    }
 
     /// Optional fused 4-way Q/K/V/Gate projection. Defaults to separate [`Self::linear`] calls.
     #[expect(

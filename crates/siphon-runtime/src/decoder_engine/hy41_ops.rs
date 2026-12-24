@@ -1,0 +1,1189 @@
+//! Driver-agnostic GPU orchestration for `Hy4.1-flash-INT4` operators on [`DecoderState<B>`]:
+//! - 4-stream Independent Hyper-Connections (`laminar_ihc_pre_mix_bf16`, `laminar_ihc_post_inject_bf16`)
+//! - Absorbed Gated MLA + SWA & 4× compressed gated indexer (`laminar_compressed_indexer_key_pool_f32`,
+//!   `laminar_compressed_indexer_group_score_f32`, `laminar_mla_sparse_kv_share_attn_sink_bf16`,
+//!   `laminar_attn_sigmoid_gate_bf16`)
+//! - Symmetric INT4-G128 3D stacked LatentMoE (`laminar_moe_int4_g128_gate_up_swiglu_bf16`,
+//!   `laminar_moe_int4_g128_down_combine_bf16`) + SwiGLU shared experts.
+
+use anyhow::{Context as _, Result, bail};
+use half::bf16;
+use siphon::{FfnSpec, MixerSpec, MoeActivation, PosEncSpec, ResidualSpec, RouterKind};
+
+use super::{
+    driver::{BufSlice, DeviceDriver, KernelArgs, KernelId, KvStorage, LinearCtx},
+    hy41_cpu::{
+        apply_interleaved_rope_bf16_token, apply_interleaved_rope_f32_token,
+        build_swa_topk_indices, hy41_router_group_topk_cpu, ihc_embed_expand_bf16_cpu,
+        read_bf16_at, read_f32_at, select_compressed_topk_indices, write_f32_at,
+    },
+    layer_plan::{KvSlotSlice, KvSlotSlices},
+    unified::{DecoderState, launch_add_inplace, launch_rmsnorm},
+};
+use crate::linear_weights::{
+    DeviceBuffer, GenericFfnWeights, GenericIhcWeights, GenericMixerWeights, LayerKvCache,
+    LinearWeight, StackedExpertWeights,
+};
+
+impl<B: DeviceBuffer> DecoderState<B> {
+    /// Expands `[n_toks, H]` BF16 embeddings in `self.residual` across `num_streams` into
+    /// `self.ihc_streams` (`[n_toks, num_streams, H]` BF16).
+    pub(super) fn run_ihc_embed_expand<D: DeviceDriver<Buf = B>>(
+        &mut self,
+        driver: &mut D,
+        n_toks: usize,
+        num_streams: usize,
+    ) -> Result<()> {
+        let h = self.spec.hidden;
+        let emb_bytes = n_toks * h * 2;
+        let mut h_emb = vec![0u8; emb_bytes];
+        driver.copy_dtoh(&self.residual, 0, &mut h_emb)?;
+        let mut h_streams = vec![0u8; n_toks * num_streams * h * 2];
+        ihc_embed_expand_bf16_cpu(&h_emb, &mut h_streams, n_toks, num_streams, h);
+        driver.copy_htod(&h_streams, &mut self.ihc_streams, 0)
+    }
+
+    /// Runs `laminar_ihc_pre_mix_bf16` on `self.ihc_streams`, writing mixed `[n_toks, H]` into
+    /// `self.residual` and `[n_toks, S]` FP32 post gates into `self.ihc_post`.
+    pub(super) fn run_ihc_pre_mix<D: DeviceDriver<Buf = B>>(
+        &self,
+        driver: &mut D,
+        hc: &GenericIhcWeights<B>,
+        n_toks: usize,
+        rms_eps: f32,
+    ) -> Result<()> {
+        let ResidualSpec::Ihc {
+            streams,
+            eps: hc_eps,
+            magnitude: hc_mag,
+        } = self.spec.residual
+        else {
+            unreachable!("validated Ihc residual");
+        };
+        let mut a = KernelArgs::new();
+        a.buf(&self.ihc_streams)
+            .buf(&hc.fn_w)
+            .buf(&hc.base)
+            .buf(&hc.scale)
+            .buf(&self.residual)
+            .buf(&self.ihc_post)
+            .u32(n_toks as u32)
+            .u32(streams as u32)
+            .u32(self.spec.hidden as u32)
+            .f32(rms_eps)
+            .f32(hc_eps)
+            .f32(hc_mag);
+        driver.launch_kernel(
+            KernelId::IhcPreMixBf16,
+            [n_toks as u32, 1, 1],
+            [256, 1, 1],
+            0,
+            &a,
+        )
+    }
+
+    /// Runs `laminar_ihc_post_inject_bf16`, updating `self.ihc_streams` in-place with
+    /// `self.normed` (when `from_normed` is `true`) or `self.sub_out` weighted by `self.ihc_post`.
+    pub(super) fn run_ihc_post_inject<D: DeviceDriver<Buf = B>>(
+        &self,
+        driver: &mut D,
+        n_toks: usize,
+        from_normed: bool,
+    ) -> Result<()> {
+        let ResidualSpec::Ihc { streams, .. } = self.spec.residual else {
+            unreachable!("validated Ihc residual");
+        };
+        let block_out = if from_normed {
+            &self.normed
+        } else {
+            &self.sub_out
+        };
+        let mut a = KernelArgs::new();
+        a.buf(&self.ihc_streams)
+            .buf(block_out)
+            .buf(&self.ihc_post)
+            .u32(n_toks as u32)
+            .u32(streams as u32)
+            .u32(self.spec.hidden as u32);
+        driver.launch_kernel(
+            KernelId::IhcPostInjectBf16,
+            [streams as u32, n_toks as u32, 1],
+            [256, 1, 1],
+            0,
+            &a,
+        )
+    }
+
+    /// Collapses `self.ihc_streams` into `self.residual` via `hc_head` using `laminar_ihc_pre_mix_bf16`.
+    pub(super) fn run_ihc_head<D: DeviceDriver<Buf = B>>(
+        &self,
+        driver: &mut D,
+        n_toks: usize,
+    ) -> Result<()> {
+        let head = self
+            .hc_head
+            .as_ref()
+            .context("iHC tail stage missing hc_head weights")?;
+        self.run_ihc_pre_mix(driver, head, n_toks, self.spec.final_norm.eps)
+    }
+
+    /// Executes one `MixerSpec::Mla` layer (Gated SWA MLA or Sparse Indexed MLA with 4× compressed
+    /// gated key pooler) using canonical Laminar GPU kernels.
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        clippy::similar_names,
+        reason = "orchestrates absorbed Gated MLA + 4x compressed indexer across all active slot slices via canonical GPU kernels"
+    )]
+    pub(super) fn run_mla_mixer<D: DeviceDriver<Buf = B>>(
+        &mut self,
+        driver: &mut D,
+        local_l: usize,
+        mixer: &MixerSpec,
+        rms_eps: f32,
+        n_toks: usize,
+        kv_slices: &KvSlotSlices,
+        lctx: LinearCtx,
+    ) -> Result<()> {
+        let MixerSpec::Mla {
+            n_q,
+            q_lora_rank,
+            kv_lora_rank,
+            qk_nope_head_dim,
+            qk_rope_head_dim,
+            v_head_dim,
+            pos_enc,
+            window,
+            output_gate,
+            indexer,
+            ..
+        } = mixer
+        else {
+            unreachable!("validated Mla mixer");
+        };
+        let (
+            n_q,
+            q_lora_rank,
+            kv_lora_rank,
+            qk_nope_head_dim,
+            qk_rope_head_dim,
+            v_head_dim,
+            window,
+            output_gate,
+            indexer,
+        ) = (
+            *n_q,
+            *q_lora_rank,
+            *kv_lora_rank,
+            *qk_nope_head_dim,
+            *qk_rope_head_dim,
+            *v_head_dim,
+            *window,
+            *output_gate,
+            *indexer,
+        );
+        let theta = match *pos_enc {
+            PosEncSpec::Rope { theta, .. } | PosEncSpec::MRope { theta, .. } => theta,
+            _ => 1_000_000.0,
+        };
+        let qk_dim = qk_nope_head_dim + qk_rope_head_dim;
+        let latent_dim = kv_lora_rank + qk_rope_head_dim;
+        let rows_per_slice = kv_slices.rows_per_slice;
+
+        let GenericMixerWeights::Mla(ref mla) = self.layers[local_l].mixer else {
+            unreachable!("validated Mla weights");
+        };
+
+        // 1. Optional output gate projection: `gate_buf = gate_proj(normed)`.
+        if output_gate {
+            let wg = mla
+                .gate_proj
+                .as_ref()
+                .context("output_gate=true requires mla.gate_proj")?;
+            let _ = driver.linear(
+                BufSlice::full(&self.normed),
+                wg,
+                BufSlice::full(&self.gate_buf),
+                n_toks,
+                false,
+                lctx,
+            )?;
+        }
+
+        // 2. Query projection (`q_a_proj` + `q_a_norm` -> `mla_q_resid`, then `q_b_proj` -> `q_buf`).
+        let q_bytes_total = n_toks * n_q * qk_dim * 2;
+        if let (Some(qr), Some(qa), Some(qn)) =
+            (q_lora_rank, mla.q_a_proj.as_ref(), mla.q_a_norm.as_ref())
+        {
+            let _ = driver.linear(
+                BufSlice::full(&self.normed),
+                qa,
+                BufSlice::full(&self.k_buf),
+                n_toks,
+                false,
+                lctx,
+            )?;
+            launch_rmsnorm(
+                driver,
+                BufSlice::full(&self.k_buf),
+                qn,
+                &self.mla_q_resid,
+                rms_eps,
+                qr,
+                n_toks,
+                0,
+            )?;
+            let _ = driver.linear(
+                BufSlice::full(&self.mla_q_resid),
+                &mla.q_b_proj,
+                BufSlice::full(&self.q_buf),
+                n_toks,
+                false,
+                lctx,
+            )?;
+        } else {
+            let _ = driver.linear(
+                BufSlice::full(&self.normed),
+                &mla.q_b_proj,
+                BufSlice::full(&self.q_buf),
+                n_toks,
+                false,
+                lctx,
+            )?;
+        }
+
+        // 3. Compressed KV down-projection -> `mla_kv_a [n_toks, kv_lora + qk_rope]`.
+        let _ = driver.linear(
+            BufSlice::full(&self.normed),
+            &mla.kv_a_proj_with_mqa,
+            BufSlice::full(&self.mla_kv_a),
+            n_toks,
+            false,
+            lctx,
+        )?;
+
+        // Normalize `kv_pass` slices and apply interleaved RoPE to `q_rot` & `k_rot`.
+        // Also extract `q_nope` per head and absorb via GPU `driver.linear(..., &w_kc_t[h], ...)`.
+        let kv_a_bytes = n_toks * latent_dim * 2;
+        let mut h_kv_a = vec![0u8; kv_a_bytes];
+        driver.copy_dtoh(&self.mla_kv_a, 0, &mut h_kv_a)?;
+        let mut h_q = vec![0u8; q_bytes_total];
+        driver.copy_dtoh(&self.q_buf, 0, &mut h_q)?;
+
+        // Gather `kv_pass` into contiguous `k_buf`, run GPU RMSNorm `kv_a_norm`, read back normalized pass.
+        let mut h_kv_pass = vec![0u8; n_toks * kv_lora_rank * 2];
+        for t in 0..n_toks {
+            let src = t * latent_dim * 2;
+            let dst = t * kv_lora_rank * 2;
+            h_kv_pass[dst..dst + kv_lora_rank * 2]
+                .copy_from_slice(&h_kv_a[src..src + kv_lora_rank * 2]);
+        }
+        driver.copy_htod(&h_kv_pass, &mut self.k_buf, 0)?;
+        launch_rmsnorm(
+            driver,
+            BufSlice::full(&self.k_buf),
+            &mla.kv_a_norm,
+            &self.v_buf,
+            rms_eps,
+            kv_lora_rank,
+            n_toks,
+            0,
+        )?;
+        driver.copy_dtoh(&self.v_buf, 0, &mut h_kv_pass)?;
+
+        // Apply interleaved FP32 RoPE to `q_rot` and `k_rot` at exact per-slice positions and write
+        // normalized+roped compressed latents into `LayerKvCache::MlaBf16.kv`.
+        let mut slice_kv_writes: Vec<(usize, Vec<u8>)> =
+            Vec::with_capacity(kv_slices.as_slice().len());
+        for &KvSlotSlice {
+            row_idx,
+            pos0,
+            global_base,
+            ..
+        } in kv_slices.as_slice()
+        {
+            let mut lat_chunk = vec![0u8; rows_per_slice * latent_dim * 2];
+            for r in 0..rows_per_slice {
+                let t = row_idx + r;
+                let pos = pos0 + r;
+                let dst = r * latent_dim * 2;
+                let pass_off = t * kv_lora_rank * 2;
+                let rot_off = (t * latent_dim + kv_lora_rank) * 2;
+                lat_chunk[dst..dst + kv_lora_rank * 2]
+                    .copy_from_slice(&h_kv_pass[pass_off..pass_off + kv_lora_rank * 2]);
+                lat_chunk[dst + kv_lora_rank * 2..dst + latent_dim * 2]
+                    .copy_from_slice(&h_kv_a[rot_off..rot_off + qk_rope_head_dim * 2]);
+                apply_interleaved_rope_bf16_token(
+                    &mut lat_chunk[dst + kv_lora_rank * 2..dst + latent_dim * 2],
+                    1,
+                    qk_rope_head_dim,
+                    0,
+                    qk_rope_head_dim,
+                    theta,
+                    pos,
+                );
+                let q_off = t * n_q * qk_dim * 2;
+                apply_interleaved_rope_bf16_token(
+                    &mut h_q[q_off..q_off + n_q * qk_dim * 2],
+                    n_q,
+                    qk_dim,
+                    qk_nope_head_dim,
+                    qk_rope_head_dim,
+                    theta,
+                    pos,
+                );
+            }
+            let kv_byte_off = (global_base + pos0) * latent_dim * 2;
+            slice_kv_writes.push((kv_byte_off, lat_chunk));
+        }
+
+        // Write updated compressed latents to device KV cache.
+        {
+            let KvStorage::Monolithic(ref mut caches) = self.kv else {
+                bail!("MLA mixer requires monolithic KV storage");
+            };
+            let LayerKvCache::MlaBf16 { ref mut kv, .. } = caches[local_l] else {
+                bail!("MLA layer {local_l} missing MlaBf16 KV cache");
+            };
+            for (off, bytes) in &slice_kv_writes {
+                driver.copy_htod(bytes, kv, *off)?;
+            }
+        }
+
+        // 4. Absorb Q_nope per head via GPU `driver.linear(..., &w_kc_t[h], ...)` and pack
+        // `q_absorbed [n_toks, n_q, kv_lora + qk_rope]`.
+        let mut h_q_abs = vec![0u8; n_toks * n_q * latent_dim * 2];
+        let mut h_qn_head = vec![0u8; n_toks * qk_nope_head_dim * 2];
+        let mut h_qa_head = vec![0u8; n_toks * kv_lora_rank * 2];
+        for h in 0..n_q {
+            for t in 0..n_toks {
+                let src = ((t * n_q + h) * qk_dim) * 2;
+                let dst = t * qk_nope_head_dim * 2;
+                h_qn_head[dst..dst + qk_nope_head_dim * 2]
+                    .copy_from_slice(&h_q[src..src + qk_nope_head_dim * 2]);
+            }
+            driver.copy_htod(&h_qn_head, &mut self.k_buf, 0)?;
+            let GenericMixerWeights::Mla(ref mla) = self.layers[local_l].mixer else {
+                unreachable!();
+            };
+            let _ = driver.linear(
+                BufSlice::full(&self.k_buf),
+                &mla.w_kc_t[h],
+                BufSlice::full(&self.v_buf),
+                n_toks,
+                false,
+                lctx,
+            )?;
+            driver.copy_dtoh(&self.v_buf, 0, &mut h_qa_head)?;
+            for t in 0..n_toks {
+                let dst = ((t * n_q + h) * latent_dim) * 2;
+                let src_a = t * kv_lora_rank * 2;
+                let src_r = ((t * n_q + h) * qk_dim + qk_nope_head_dim) * 2;
+                h_q_abs[dst..dst + kv_lora_rank * 2]
+                    .copy_from_slice(&h_qa_head[src_a..src_a + kv_lora_rank * 2]);
+                h_q_abs[dst + kv_lora_rank * 2..dst + latent_dim * 2]
+                    .copy_from_slice(&h_q[src_r..src_r + qk_rope_head_dim * 2]);
+            }
+        }
+        driver.copy_htod(&h_q_abs, &mut self.mla_q_abs, 0)?;
+
+        // 5. Optional 4× compressed gated indexer (GPU key pooling + GPU group scoring!).
+        let mut per_slice_topk: Vec<(usize, Vec<i32>)> =
+            Vec::with_capacity(kv_slices.as_slice().len());
+        if let Some(idx_spec) = indexer {
+            let id = idx_spec.head_dim;
+            let ih = idx_spec.n_heads;
+            let kpool = idx_spec.kpool;
+            let topk = idx_spec.topk;
+            let nope_idx = id.saturating_sub(qk_rope_head_dim);
+
+            // Project token keys + RMSNorm, indexer queries, and head weights on GPU.
+            {
+                let GenericMixerWeights::Mla(ref mla) = self.layers[local_l].mixer else {
+                    unreachable!();
+                };
+                let idx_w = mla
+                    .indexer
+                    .as_ref()
+                    .context("indexed MLA missing indexer weights")?;
+                let _ = driver.linear(
+                    BufSlice::full(&self.normed),
+                    &idx_w.wk,
+                    BufSlice::full(&self.k_buf),
+                    n_toks,
+                    false,
+                    lctx,
+                )?;
+                launch_rmsnorm(
+                    driver,
+                    BufSlice::full(&self.k_buf),
+                    &idx_w.k_norm_w,
+                    &self.v_buf,
+                    rms_eps,
+                    id,
+                    n_toks,
+                    0,
+                )?;
+                let _ = driver.linear(
+                    BufSlice::full(&self.mla_q_resid),
+                    &idx_w.wq_b,
+                    BufSlice::full(&self.dsa_idx_q),
+                    n_toks,
+                    false,
+                    lctx,
+                )?;
+                let _ = driver.linear(
+                    BufSlice::full(&self.normed),
+                    &idx_w.weights_proj,
+                    BufSlice::full(&self.dsa_idx_kw),
+                    n_toks,
+                    false,
+                    lctx,
+                )?;
+            }
+
+            let mut h_tk_bf16 = vec![0u8; n_toks * id * 2];
+            driver.copy_dtoh(&self.v_buf, 0, &mut h_tk_bf16)?;
+            let mut h_qidx_bf16 = vec![0u8; n_toks * ih * id * 2];
+            driver.copy_dtoh(&self.dsa_idx_q, 0, &mut h_qidx_bf16)?;
+            let mut h_w_bf16 = vec![0u8; n_toks * ih * 2];
+            driver.copy_dtoh(&self.dsa_idx_kw, 0, &mut h_w_bf16)?;
+
+            for &KvSlotSlice {
+                slot,
+                row_idx,
+                pos0,
+                global_base,
+                ..
+            } in kv_slices.as_slice()
+            {
+                let kv_len = pos0 + rows_per_slice;
+                // Convert token keys to FP32 and write to `idx_tok_k`.
+                let mut tk_f32 = vec![0u8; rows_per_slice * id * 4];
+                for r in 0..rows_per_slice {
+                    let t = row_idx + r;
+                    for d in 0..id {
+                        write_f32_at(
+                            &mut tk_f32,
+                            r * id + d,
+                            read_bf16_at(&h_tk_bf16, t * id + d),
+                        );
+                    }
+                }
+                {
+                    let KvStorage::Monolithic(ref mut caches) = self.kv else {
+                        unreachable!();
+                    };
+                    let LayerKvCache::MlaBf16 {
+                        idx_tok_k: Some(ref mut tok_buf),
+                        ..
+                    } = caches[local_l]
+                    else {
+                        bail!("indexed MLA missing idx_tok_k");
+                    };
+                    driver.copy_htod(&tk_f32, tok_buf, (global_base + pos0) * id * 4)?;
+                }
+
+                // Pool newly completed `kpool`-token groups via GPU `laminar_compressed_indexer_key_pool_f32`.
+                let first_g = pos0 / kpool;
+                let total_g = kv_len / kpool;
+                if total_g > first_g {
+                    let n_new_g = total_g - first_g;
+                    let grp_in_bytes = n_new_g * kpool * id * 4;
+                    let mut h_grouped = vec![0u8; grp_in_bytes];
+                    {
+                        let KvStorage::Monolithic(ref caches) = self.kv else {
+                            unreachable!();
+                        };
+                        let LayerKvCache::MlaBf16 {
+                            idx_tok_k: Some(ref tok_buf),
+                            ..
+                        } = caches[local_l]
+                        else {
+                            unreachable!();
+                        };
+                        driver.copy_dtoh(
+                            tok_buf,
+                            (global_base + first_g * kpool) * id * 4,
+                            &mut h_grouped,
+                        )?;
+                    }
+                    let mut d_grouped = driver.upload_bytes(&h_grouped)?;
+                    let d_pooled = driver.alloc_zeros(n_new_g * id * 4)?;
+                    {
+                        let GenericMixerWeights::Mla(ref mla) = self.layers[local_l].mixer else {
+                            unreachable!();
+                        };
+                        let idx_w = mla.indexer.as_ref().expect("indexer present");
+                        let mut pa = KernelArgs::new();
+                        pa.buf(&d_grouped)
+                            .buf(&idx_w.pool_v_w)
+                            .buf(&idx_w.pool_g_w)
+                            .buf(&idx_w.pool_pos_bias)
+                            .buf(&idx_w.pool_norm_w)
+                            .buf(&d_pooled)
+                            .u32(n_new_g as u32)
+                            .u32(kpool as u32)
+                            .u32(id as u32)
+                            .f32(rms_eps);
+                        driver.launch_kernel(
+                            KernelId::CompressedIndexerKeyPoolF32,
+                            [n_new_g as u32, 1, 1],
+                            [128, 1, 1],
+                            0,
+                            &pa,
+                        )?;
+                    }
+                    let _ = &mut d_grouped;
+                    let mut h_pooled = vec![0u8; n_new_g * id * 4];
+                    driver.copy_dtoh(&d_pooled, 0, &mut h_pooled)?;
+                    for gi in 0..n_new_g {
+                        let g = first_g + gi;
+                        let slice = &mut h_pooled[gi * id * 4..(gi + 1) * id * 4];
+                        for d in 0..id {
+                            let v = bf16::from_f32(read_f32_at(slice, d)).to_f32();
+                            write_f32_at(slice, d, v);
+                        }
+                        apply_interleaved_rope_f32_token(
+                            slice,
+                            1,
+                            id,
+                            nope_idx,
+                            qk_rope_head_dim,
+                            theta,
+                            g * kpool,
+                        );
+                    }
+                    let KvStorage::Monolithic(ref mut caches) = self.kv else {
+                        unreachable!();
+                    };
+                    let LayerKvCache::MlaBf16 {
+                        idx_grp_k: Some(ref mut grp_buf),
+                        ..
+                    } = caches[local_l]
+                    else {
+                        bail!("indexed MLA missing idx_grp_k");
+                    };
+                    driver.copy_htod(&h_pooled, grp_buf, (global_base + first_g) * id * 4)?;
+                }
+
+                // Score queries against all complete groups `0..total_g` via GPU
+                // `laminar_compressed_indexer_group_score_f32`.
+                let mut row_scores_all = vec![0.0_f32; rows_per_slice * total_g.max(1)];
+                if total_g > 0 {
+                    let mut q_f32 = vec![0u8; rows_per_slice * ih * id * 4];
+                    let mut w_f32 = vec![0u8; rows_per_slice * ih * 4];
+                    for r in 0..rows_per_slice {
+                        let t = row_idx + r;
+                        for j in 0..ih * id {
+                            write_f32_at(
+                                &mut q_f32,
+                                r * ih * id + j,
+                                read_bf16_at(&h_qidx_bf16, t * ih * id + j),
+                            );
+                        }
+                        let off = r * ih * id * 4;
+                        apply_interleaved_rope_f32_token(
+                            &mut q_f32[off..off + ih * id * 4],
+                            ih,
+                            id,
+                            nope_idx,
+                            qk_rope_head_dim,
+                            theta,
+                            pos0 + r,
+                        );
+                        for h_i in 0..ih {
+                            write_f32_at(
+                                &mut w_f32,
+                                r * ih + h_i,
+                                read_bf16_at(&h_w_bf16, t * ih + h_i),
+                            );
+                        }
+                    }
+                    let d_q = driver.upload_bytes(&q_f32)?;
+                    let d_w = driver.upload_bytes(&w_f32)?;
+                    let d_scores = driver.alloc_zeros(rows_per_slice * total_g * 4)?;
+                    let scale = (ih as f32).powf(-0.5) * (id as f32).powf(-0.5);
+                    let grp_off = global_base * id * 4;
+                    let grp_aligned = driver.caps().is_storage_offset_aligned(grp_off);
+                    let grp_tmp = if grp_aligned {
+                        None
+                    } else {
+                        let mut host_g = vec![0u8; total_g * id * 4];
+                        let KvStorage::Monolithic(ref caches) = self.kv else {
+                            unreachable!();
+                        };
+                        let LayerKvCache::MlaBf16 {
+                            idx_grp_k: Some(ref grp_buf),
+                            ..
+                        } = caches[local_l]
+                        else {
+                            unreachable!();
+                        };
+                        driver.copy_dtoh(grp_buf, grp_off, &mut host_g)?;
+                        Some(driver.upload_bytes(&host_g)?)
+                    };
+                    let KvStorage::Monolithic(ref caches) = self.kv else {
+                        unreachable!();
+                    };
+                    let LayerKvCache::MlaBf16 {
+                        idx_grp_k: Some(ref grp_buf),
+                        ..
+                    } = caches[local_l]
+                    else {
+                        unreachable!();
+                    };
+                    let grp_slice = match grp_tmp.as_ref() {
+                        Some(tmp) => BufSlice::full(tmp),
+                        None => BufSlice::range(grp_buf, grp_off, total_g * id * 4),
+                    };
+                    let mut sa = KernelArgs::new();
+                    sa.buf(&d_q)
+                        .slice(grp_slice)
+                        .buf(&d_w)
+                        .buf(&d_scores)
+                        .u32(rows_per_slice as u32)
+                        .u32(total_g as u32)
+                        .u32(ih as u32)
+                        .u32(id as u32)
+                        .f32(scale);
+                    driver.launch_kernel(
+                        KernelId::CompressedIndexerGroupScoreF32,
+                        [total_g as u32, rows_per_slice as u32, 1],
+                        [128, 1, 1],
+                        0,
+                        &sa,
+                    )?;
+                    let mut h_scores = vec![0u8; rows_per_slice * total_g * 4];
+                    driver.copy_dtoh(&d_scores, 0, &mut h_scores)?;
+                    for (i, rs) in row_scores_all.iter_mut().enumerate() {
+                        *rs = read_f32_at(&h_scores, i);
+                    }
+                }
+
+                let mut indices = vec![-1i32; rows_per_slice * topk];
+                for r in 0..rows_per_slice {
+                    let s_row = if total_g > 0 {
+                        &row_scores_all[r * total_g..(r + 1) * total_g]
+                    } else {
+                        &[]
+                    };
+                    select_compressed_topk_indices(
+                        s_row,
+                        pos0 + r,
+                        kpool,
+                        topk,
+                        &mut indices[r * topk..(r + 1) * topk],
+                    );
+                }
+                {
+                    let KvStorage::Monolithic(ref mut caches) = self.kv else {
+                        unreachable!();
+                    };
+                    let LayerKvCache::MlaBf16 {
+                        ref mut last_topk,
+                        ref mut last_chunk_topk,
+                        ref mut last_chunk_topk_width,
+                        ..
+                    } = caches[local_l]
+                    else {
+                        unreachable!();
+                    };
+                    if slot < last_topk.len() && rows_per_slice > 0 {
+                        let last = &indices[(rows_per_slice - 1) * topk..rows_per_slice * topk];
+                        last_topk[slot].clear();
+                        last_topk[slot].extend_from_slice(last);
+                        last_chunk_topk[slot].clear();
+                        last_chunk_topk[slot].extend_from_slice(&indices);
+                        last_chunk_topk_width[slot] = topk;
+                    }
+                }
+                per_slice_topk.push((topk, indices));
+            }
+        } else {
+            for &KvSlotSlice { slot, pos0, .. } in kv_slices.as_slice() {
+                let kv_len = pos0 + rows_per_slice;
+                let win = window.unwrap_or(kv_len).max(1);
+                let eff_topk = win.min(kv_len).max(1);
+                let mut indices = vec![-1i32; rows_per_slice * eff_topk];
+                for r in 0..rows_per_slice {
+                    build_swa_topk_indices(
+                        pos0 + r,
+                        win,
+                        &mut indices[r * eff_topk..(r + 1) * eff_topk],
+                    );
+                }
+                {
+                    let KvStorage::Monolithic(ref mut caches) = self.kv else {
+                        unreachable!();
+                    };
+                    let LayerKvCache::MlaBf16 {
+                        ref mut last_topk,
+                        ref mut last_chunk_topk,
+                        ref mut last_chunk_topk_width,
+                        ..
+                    } = caches[local_l]
+                    else {
+                        unreachable!();
+                    };
+                    if slot < last_topk.len() && rows_per_slice > 0 {
+                        let last =
+                            &indices[(rows_per_slice - 1) * eff_topk..rows_per_slice * eff_topk];
+                        last_topk[slot].clear();
+                        last_topk[slot].extend_from_slice(last);
+                        last_chunk_topk[slot].clear();
+                        last_chunk_topk[slot].extend_from_slice(&indices);
+                        last_chunk_topk_width[slot] = eff_topk;
+                    }
+                }
+                per_slice_topk.push((eff_topk, indices));
+            }
+        }
+
+        // 6. Run GPU `laminar_mla_sparse_kv_share_attn_sink_bf16` per active slot slice.
+        let softmax_scale = 1.0 / (qk_dim as f32).sqrt();
+        let mut h_latent_out = vec![0u8; n_toks * n_q * kv_lora_rank * 2];
+        for (
+            sl_i,
+            &KvSlotSlice {
+                row_idx,
+                pos0,
+                global_base,
+                ..
+            },
+        ) in kv_slices.as_slice().iter().enumerate()
+        {
+            let (topk_w, ref indices) = per_slice_topk[sl_i];
+            let kv_len = pos0 + rows_per_slice;
+            let idx_bytes: Vec<u8> = indices.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let d_idx = driver.upload_bytes(&idx_bytes)?;
+            let out_bytes = rows_per_slice * n_q * kv_lora_rank * 2;
+            let d_out = driver.alloc_zeros(out_bytes)?;
+
+            let q_off = row_idx * n_q * latent_dim * 2;
+            let q_len_b = rows_per_slice * n_q * latent_dim * 2;
+            let q_tmp = if driver.caps().is_storage_offset_aligned(q_off) {
+                None
+            } else {
+                Some(driver.upload_bytes(&h_q_abs[q_off..q_off + q_len_b])?)
+            };
+            let kv_off = global_base * latent_dim * 2;
+            let kv_len_b = kv_len * latent_dim * 2;
+            let kv_tmp = if driver.caps().is_storage_offset_aligned(kv_off) {
+                None
+            } else {
+                let mut h_kv = vec![0u8; kv_len_b];
+                let KvStorage::Monolithic(ref caches) = self.kv else {
+                    unreachable!();
+                };
+                let LayerKvCache::MlaBf16 { ref kv, .. } = caches[local_l] else {
+                    unreachable!();
+                };
+                driver.copy_dtoh(kv, kv_off, &mut h_kv)?;
+                Some(driver.upload_bytes(&h_kv)?)
+            };
+
+            let KvStorage::Monolithic(ref caches) = self.kv else {
+                unreachable!();
+            };
+            let LayerKvCache::MlaBf16 { ref kv, .. } = caches[local_l] else {
+                unreachable!();
+            };
+            let GenericMixerWeights::Mla(ref mla) = self.layers[local_l].mixer else {
+                unreachable!();
+            };
+            let q_slice = match q_tmp.as_ref() {
+                Some(tmp) => BufSlice::full(tmp),
+                None => BufSlice::range(&self.mla_q_abs, q_off, q_len_b),
+            };
+            let kv_slice = match kv_tmp.as_ref() {
+                Some(tmp) => BufSlice::full(tmp),
+                None => BufSlice::range(kv, kv_off, kv_len_b),
+            };
+
+            let mut ma = KernelArgs::new();
+            ma.slice(q_slice)
+                .slice(kv_slice)
+                .buf(&d_idx)
+                .buf(&mla.sinks)
+                .buf(&d_out)
+                .u32(rows_per_slice as u32)
+                .u32(n_q as u32)
+                .u32(latent_dim as u32)
+                .u32(kv_lora_rank as u32)
+                .u32(kv_len as u32)
+                .u32(topk_w as u32)
+                .u32(pos0 as u32)
+                .u32(1)
+                .f32(softmax_scale);
+            driver.launch_kernel(
+                KernelId::MlaSparseKvShareAttnSinkBf16,
+                [n_q as u32, rows_per_slice as u32, 1],
+                [128, 1, 1],
+                0,
+                &ma,
+            )?;
+            let dst_off = row_idx * n_q * kv_lora_rank * 2;
+            driver.copy_dtoh(&d_out, 0, &mut h_latent_out[dst_off..dst_off + out_bytes])?;
+        }
+
+        // 7. Expand per-head `latent_out` via GPU `driver.linear(..., &w_vc[h], ...)` -> `attn_out`.
+        let mut h_attn_out = vec![0u8; n_toks * n_q * v_head_dim * 2];
+        let mut h_lat_h = vec![0u8; n_toks * kv_lora_rank * 2];
+        let mut h_val_h = vec![0u8; n_toks * v_head_dim * 2];
+        for h in 0..n_q {
+            for t in 0..n_toks {
+                let src = ((t * n_q + h) * kv_lora_rank) * 2;
+                let dst = t * kv_lora_rank * 2;
+                h_lat_h[dst..dst + kv_lora_rank * 2]
+                    .copy_from_slice(&h_latent_out[src..src + kv_lora_rank * 2]);
+            }
+            driver.copy_htod(&h_lat_h, &mut self.k_buf, 0)?;
+            let GenericMixerWeights::Mla(ref mla) = self.layers[local_l].mixer else {
+                unreachable!();
+            };
+            let _ = driver.linear(
+                BufSlice::full(&self.k_buf),
+                &mla.w_vc[h],
+                BufSlice::full(&self.v_buf),
+                n_toks,
+                false,
+                lctx,
+            )?;
+            driver.copy_dtoh(&self.v_buf, 0, &mut h_val_h)?;
+            for t in 0..n_toks {
+                let dst = ((t * n_q + h) * v_head_dim) * 2;
+                let src = t * v_head_dim * 2;
+                h_attn_out[dst..dst + v_head_dim * 2]
+                    .copy_from_slice(&h_val_h[src..src + v_head_dim * 2]);
+            }
+        }
+        driver.copy_htod(&h_attn_out, &mut self.attn_out, 0)?;
+
+        // 8. Optional GPU elementwise sigmoid output gate (`laminar_attn_sigmoid_gate_bf16`) + `o_proj`.
+        let GenericMixerWeights::Mla(ref mla) = self.layers[local_l].mixer else {
+            unreachable!();
+        };
+        if output_gate {
+            let n_elems = (n_toks * n_q * v_head_dim) as u32;
+            let mut ga = KernelArgs::new();
+            ga.buf(&self.attn_out)
+                .buf(&self.gate_buf)
+                .buf(&self.q_buf)
+                .u32(n_elems);
+            driver.launch_kernel(
+                KernelId::AttnSigmoidGateBf16,
+                [n_elems.div_ceil(256), 1, 1],
+                [256, 1, 1],
+                0,
+                &ga,
+            )?;
+            let _ = driver.linear(
+                BufSlice::full(&self.q_buf),
+                &mla.o_proj,
+                BufSlice::full(&self.sub_out),
+                n_toks,
+                false,
+                lctx,
+            )?;
+        } else {
+            let _ = driver.linear(
+                BufSlice::full(&self.attn_out),
+                &mla.o_proj,
+                BufSlice::full(&self.sub_out),
+                n_toks,
+                false,
+                lctx,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Executes a `Hy4.1-flash` LatentMoE (`ClippedSwiGlu` / `SwiGlu` with 3D stacked symmetric
+    /// INT4-G128 or BF16 experts + optional SwiGLU shared expert) using canonical GPU kernels.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "dispatches Hy4.1 grouped router, latent projections, 3D INT4-G128 MoE kernels, and SwiGLU shared expert"
+    )]
+    pub(super) fn run_hy41_moe_ffn<D: DeviceDriver<Buf = B>>(
+        &mut self,
+        driver: &mut D,
+        local_l: usize,
+        ffn_spec: &FfnSpec,
+        n_toks: usize,
+        lctx: LinearCtx,
+    ) -> Result<()> {
+        let FfnSpec::Moe {
+            num_experts,
+            top_k,
+            expert_intermediate_size,
+            shared_experts,
+            shared_intermediate_size,
+            latent_dim,
+            activation,
+            router,
+            route_scale,
+            norm_topk_prob,
+        } = *ffn_spec
+        else {
+            unreachable!("validated Moe ffn");
+        };
+        let swiglu_limit = match activation {
+            MoeActivation::ClippedSwiGlu { limit } => limit,
+            MoeActivation::SwiGlu => 0.0,
+            other => bail!("run_hy41_moe_ffn unexpected activation {other:?}"),
+        };
+        let h = self.spec.hidden;
+        let Some(GenericFfnWeights::Moe(ref mw)) = self.layers[local_l].ffn else {
+            unreachable!("validated Moe weights");
+        };
+
+        // 1. Router logits -> FP32 `[n_toks, num_experts]`.
+        match &mw.router_w {
+            LinearWeight::Bf16 { w, .. } => {
+                let mut rg = KernelArgs::new();
+                rg.buf(&self.normed)
+                    .buf(w)
+                    .buf(&self.moe_router_logits)
+                    .u32(n_toks as u32)
+                    .u32(num_experts as u32)
+                    .u32(h as u32);
+                driver.launch_kernel(
+                    KernelId::MoeRouterGemmBf16F32,
+                    [num_experts as u32, n_toks as u32, 1],
+                    [32, 1, 1],
+                    0,
+                    &rg,
+                )?;
+            }
+            other => {
+                let _ = driver.linear(
+                    BufSlice::full(&self.normed),
+                    other,
+                    BufSlice::full(&self.mlp_act),
+                    n_toks,
+                    false,
+                    lctx,
+                )?;
+                let mut bf = vec![0u8; n_toks * num_experts * 2];
+                driver.copy_dtoh(&self.mlp_act, 0, &mut bf)?;
+                let mut f32_b = vec![0u8; n_toks * num_experts * 4];
+                for i in 0..n_toks * num_experts {
+                    write_f32_at(&mut f32_b, i, read_bf16_at(&bf, i));
+                }
+                driver.copy_htod(&f32_b, &mut self.moe_router_logits, 0)?;
+            }
+        }
+
+        // 2. Grouped sigmoid+bias top-K selection (exact `topk(2)` group sum).
+        let (n_group, topk_group) = match router {
+            RouterKind::SigmoidBias {
+                n_group,
+                topk_group,
+            } => (n_group, topk_group),
+            RouterKind::Softmax | RouterKind::SqrtSoftplusBias => (1, 1),
+        };
+        let mut lg_bytes = vec![0u8; n_toks * num_experts * 4];
+        driver.copy_dtoh(&self.moe_router_logits, 0, &mut lg_bytes)?;
+        let mut bias_bytes = vec![0u8; num_experts * 4];
+        if mw.router_bias.byte_len() >= num_experts * 4 {
+            driver.copy_dtoh(&mw.router_bias, 0, &mut bias_bytes)?;
+        }
+        let mut id_b = vec![0u8; n_toks * top_k * 4];
+        let mut wt_b = vec![0u8; n_toks * top_k * 4];
+        hy41_router_group_topk_cpu(
+            &lg_bytes,
+            &bias_bytes,
+            &mut id_b,
+            &mut wt_b,
+            n_toks,
+            num_experts,
+            top_k,
+            n_group,
+            topk_group,
+            route_scale,
+            norm_topk_prob,
+        );
+        driver.copy_htod(&id_b, &mut self.moe_topk_ids, 0)?;
+        driver.copy_htod(&wt_b, &mut self.moe_topk_weights, 0)?;
+
+        // 3. Optional latent `pre_expert_proj`: `[n_toks, H] -> [n_toks, latent_dim]`.
+        let Some(GenericFfnWeights::Moe(ref mw)) = self.layers[local_l].ffn else {
+            unreachable!();
+        };
+        let exp_in_dim = if let (Some(ld), Some(ldown)) = (latent_dim, mw.latent_down.as_ref()) {
+            let _ = driver.linear(
+                BufSlice::full(&self.normed),
+                ldown,
+                BufSlice::full(&self.moe_latent_in),
+                n_toks,
+                false,
+                lctx,
+            )?;
+            ld
+        } else {
+            h
+        };
+        let exp_in_buf = if latent_dim.is_some() {
+            &self.moe_latent_in
+        } else {
+            &self.normed
+        };
+        let exp_out_buf = if latent_dim.is_some() {
+            &self.moe_latent_out
+        } else {
+            &self.sub_out
+        };
+
+        // 4. Routed 3D stacked INT4-G128 experts via canonical GPU kernels!
+        match (&mw.expert_up_slab, &mw.expert_down_slab) {
+            (
+                StackedExpertWeights::Int4G128 {
+                    w_packed: gu_p,
+                    scales: gu_s,
+                    ..
+                },
+                StackedExpertWeights::Int4G128 {
+                    w_packed: dn_p,
+                    scales: dn_s,
+                    ..
+                },
+            ) => {
+                let mut gu_args = KernelArgs::new();
+                gu_args
+                    .buf(exp_in_buf)
+                    .buf(gu_p)
+                    .buf(gu_s)
+                    .buf(&self.moe_topk_ids)
+                    .buf(&self.moe_expert_hidden)
+                    .u32(n_toks as u32)
+                    .u32(top_k as u32)
+                    .u32(exp_in_dim as u32)
+                    .u32(expert_intermediate_size as u32)
+                    .u32(num_experts as u32)
+                    .f32(swiglu_limit);
+                driver.launch_kernel(
+                    KernelId::MoeInt4G128GateUpSwigluBf16,
+                    [
+                        (expert_intermediate_size as u32).div_ceil(4),
+                        top_k as u32,
+                        n_toks as u32,
+                    ],
+                    [128, 1, 1],
+                    0,
+                    &gu_args,
+                )?;
+
+                let mut dn_args = KernelArgs::new();
+                dn_args
+                    .buf(&self.moe_expert_hidden)
+                    .buf(dn_p)
+                    .buf(dn_s)
+                    .buf(&self.moe_topk_ids)
+                    .buf(&self.moe_topk_weights)
+                    .buf(exp_out_buf)
+                    .u32(n_toks as u32)
+                    .u32(top_k as u32)
+                    .u32(exp_in_dim as u32)
+                    .u32(expert_intermediate_size as u32)
+                    .u32(num_experts as u32);
+                driver.launch_kernel(
+                    KernelId::MoeInt4G128DownCombineBf16,
+                    [(exp_in_dim as u32).div_ceil(4), n_toks as u32, 1],
+                    [128, 1, 1],
+                    0,
+                    &dn_args,
+                )?;
+            }
+            _ => bail!(
+                "{} Hy4.1 MoE requires 3D Int4G128 expert slabs on GPU",
+                driver.caps().backend_name
+            ),
+        }
+
+        // 5. Optional latent `post_expert_proj`: `[n_toks, latent_dim] -> [n_toks, H]`.
+        if let Some(lup) = mw.latent_up.as_ref() {
+            let _ = driver.linear(
+                BufSlice::full(&self.moe_latent_out),
+                lup,
+                BufSlice::full(&self.sub_out),
+                n_toks,
+                false,
+                lctx,
+            )?;
+        }
+
+        // 6. Optional SwiGLU shared experts: `sub_out += shared_down(silu(shared_gate(x)) * shared_up(x))`.
+        if shared_experts > 0
+            && shared_intermediate_size > 0
+            && let (Some(su), Some(sd)) = (mw.shared_up.as_ref(), mw.shared_down.as_ref())
+        {
+            if let Some(sg) = mw.shared_gate.as_ref() {
+                let _ = driver.linear(
+                    BufSlice::full(&self.normed),
+                    sg,
+                    BufSlice::full(&self.mlp_gate_buf),
+                    n_toks,
+                    false,
+                    lctx,
+                )?;
+                let _ = driver.linear(
+                    BufSlice::full(&self.normed),
+                    su,
+                    BufSlice::full(&self.mlp_up_buf),
+                    n_toks,
+                    false,
+                    lctx,
+                )?;
+                let n_elems = (n_toks * shared_intermediate_size) as u32;
+                let mut sa = KernelArgs::new();
+                sa.buf(&self.mlp_gate_buf)
+                    .buf(&self.mlp_up_buf)
+                    .buf(&self.mlp_act)
+                    .u32(n_elems);
+                driver.launch_kernel(
+                    KernelId::SwigluBf16,
+                    [n_elems.div_ceil(256), 1, 1],
+                    [256, 1, 1],
+                    0,
+                    &sa,
+                )?;
+            } else {
+                let _ = driver.linear(
+                    BufSlice::full(&self.normed),
+                    su,
+                    BufSlice::full(&self.mlp_act),
+                    n_toks,
+                    false,
+                    lctx,
+                )?;
+                let n_elems = (n_toks * shared_intermediate_size) as u32;
+                let mut ra = KernelArgs::new();
+                ra.buf(&self.mlp_act).u32(n_elems);
+                driver.launch_kernel(
+                    KernelId::Relu2Bf16,
+                    [n_elems.div_ceil(256), 1, 1],
+                    [256, 1, 1],
+                    0,
+                    &ra,
+                )?;
+            }
+            let _ = driver.linear(
+                BufSlice::full(&self.mlp_act),
+                sd,
+                BufSlice::full(&self.moe_shared_out),
+                n_toks,
+                false,
+                lctx,
+            )?;
+            launch_add_inplace(
+                driver,
+                BufSlice::full(&self.sub_out),
+                BufSlice::full(&self.moe_shared_out),
+                n_toks * h,
+            )?;
+        }
+
+        Ok(())
+    }
+}

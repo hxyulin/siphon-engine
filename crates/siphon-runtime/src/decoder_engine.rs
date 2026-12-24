@@ -23,8 +23,12 @@ mod dflash_overlap_tests;
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 mod dflash_slots;
 mod dflash_unified;
+mod dfly2_cpu;
+mod dfly2_unified;
 mod driver;
 mod dsv41_bridge;
+mod hy41_cpu;
+mod hy41_ops;
 mod layer_plan;
 #[cfg(target_os = "macos")]
 mod metal;
@@ -70,6 +74,7 @@ use crate::{
 pub use self::cpu::{CpuDecoderBackend, GenericCpuDecoderModel};
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub use self::cuda::{CudaDecoderBackend, GenericCudaDecoderModel};
+pub use self::dfly2_cpu::Dfly2DraftOutput;
 pub use self::dsv41_bridge::{Dsv41GenericBackend, GenericDsv41DecoderModel, HybridDecoderBackend};
 #[cfg(target_os = "macos")]
 pub use self::metal::{GenericMetalDecoderModel, MetalDecoderBackend};
@@ -376,6 +381,27 @@ pub trait DecoderBackend {
     fn dflash_spec(&self) -> Option<Dflash2Spec> {
         None
     }
+
+    /// Attached `DFly2.1` KV-share / Index-share speculative drafter spec, if any.
+    fn dfly2_spec(&self) -> Option<&siphon::Dfly2Spec> {
+        None
+    }
+
+    /// Runs one `DFly2.1` parallel block draft round for `slot` anchored at `(pos_anchor, anchor_tok)`.
+    fn draft_dfly2_block(
+        &mut self,
+        _slot: usize,
+        _pos_anchor: usize,
+        _global_base: usize,
+        _anchor_tok: u32,
+    ) -> Result<Dfly2DraftOutput> {
+        bail!("draft_dfly2_block called on backend without an attached DFly2.1 drafter")
+    }
+
+    /// Commits row `accepted_row` from the most recent forward chunk as `slot`'s `DFly2.1` anchor
+    /// hidden state (used after speculative verify/rollback so the next draft round reads the
+    /// exact post-final-norm hidden state of the last accepted token).
+    fn commit_dfly2_anchor(&mut self, _slot: usize, _accepted_row: usize) {}
 
     /// Whether a runtime LoRA adapter is attached to this backend.
     fn has_lora(&self) -> bool {
@@ -730,6 +756,13 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
         self.backend.dflash_spec().is_some()
     }
 
+    /// Whether a `DFly2.1` KV-share / Index-share speculative drafter is attached.
+    #[inline]
+    #[must_use]
+    pub fn has_dfly2(&self) -> bool {
+        self.backend.dfly2_spec().is_some()
+    }
+
     /// Whether a runtime LoRA adapter is attached.
     #[inline]
     #[must_use]
@@ -1068,6 +1101,74 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
         rng: &mut u64,
     ) -> Result<Dflash2StepResult> {
         self.step_dflash2_slot(0, anchor_tok, sampling, rng)
+    }
+
+    /// Runs one `DFly2.1` KV-share / Index-share greedy draft + target verify + lossless rollback
+    /// round anchored at `anchor_tok` on slot 0, returning `(Dflash2StepResult, Dfly2DraftOutput)`.
+    pub fn step_dfly2_greedy(
+        &mut self,
+        anchor_tok: u32,
+    ) -> Result<(Dflash2StepResult, Dfly2DraftOutput)> {
+        self.step_dfly2_greedy_slot(0, anchor_tok)
+    }
+
+    /// Runs one `DFly2.1` greedy draft + verify + lossless rollback round on `slot`.
+    pub fn step_dfly2_greedy_slot(
+        &mut self,
+        slot: usize,
+        anchor_tok: u32,
+    ) -> Result<(Dflash2StepResult, Dfly2DraftOutput)> {
+        let blk_size = self
+            .backend
+            .dfly2_spec()
+            .ok_or_else(|| {
+                anyhow::anyhow!("step_dfly2_greedy called without an attached DFly2.1 drafter")
+            })?
+            .block_size;
+        let pos0 = self.slots[slot].pos;
+        ensure!(
+            pos0 > 0,
+            "step_dfly2_greedy requires a prefilled context (pos0 > 0)"
+        );
+        self.slots.ensure_slot_growth(slot, blk_size)?;
+        let global_base = self.slots[slot].global_base;
+        let global_limit = self.slots[slot].global_limit();
+
+        let draft = self
+            .backend
+            .draft_dfly2_block(slot, pos0 - 1, global_base, anchor_tok)?;
+        let mut verify_toks = Vec::with_capacity(blk_size);
+        verify_toks.push(anchor_tok);
+        verify_toks.extend_from_slice(&draft.draft_tokens);
+
+        self.backend.forward_chunk(
+            &verify_toks,
+            DecoderKvAddressing::SingleSlot {
+                slot,
+                pos0,
+                global_base,
+                global_limit,
+            },
+            true,
+            true,
+            true,
+        )?;
+        let target_argmax = self.backend.read_argmax(blk_size)?;
+        let outcome = verify_dflash2_greedy(&draft.draft_tokens, &target_argmax);
+        let n_commit = outcome.committed_tokens;
+        self.backend.commit_dfly2_anchor(slot, n_commit - 1);
+        self.slots[slot].pos = pos0 + n_commit;
+        self.slots[slot]
+            .live_tokens
+            .extend_from_slice(&verify_toks[..n_commit]);
+        Ok((
+            Dflash2StepResult {
+                emitted: outcome.emitted,
+                accepted_drafts: outcome.accepted_drafts,
+                proposed_drafts: draft.draft_tokens.len(),
+            },
+            draft,
+        ))
     }
 
     /// Runs one `DFlash-2` speculative draft + target verify round anchored at `anchor_tok`
@@ -1884,10 +1985,33 @@ pub(crate) fn detect_loaded_weight_precisions<B>(
     let inspect_slab = |s: &StackedExpertWeights<B>, nv: &mut bool, bf: &mut bool| match s {
         StackedExpertWeights::Nvfp4 { .. } => *nv = true,
         StackedExpertWeights::Bf16 { .. } => *bf = true,
+        StackedExpertWeights::Int4G128 { .. } => {}
     };
     for lw in layers {
         match &lw.mixer {
             GenericMixerWeights::None => {}
+            GenericMixerWeights::Mla(m) => {
+                if let Some(ref qa) = m.q_a_proj {
+                    inspect(qa, &mut has_nvfp4, &mut has_bf16);
+                }
+                inspect(&m.q_b_proj, &mut has_nvfp4, &mut has_bf16);
+                inspect(&m.kv_a_proj_with_mqa, &mut has_nvfp4, &mut has_bf16);
+                for w in &m.w_kc_t {
+                    inspect(w, &mut has_nvfp4, &mut has_bf16);
+                }
+                for w in &m.w_vc {
+                    inspect(w, &mut has_nvfp4, &mut has_bf16);
+                }
+                if let Some(ref gp) = m.gate_proj {
+                    inspect(gp, &mut has_nvfp4, &mut has_bf16);
+                }
+                inspect(&m.o_proj, &mut has_nvfp4, &mut has_bf16);
+                if let Some(ref ix) = m.indexer {
+                    inspect(&ix.wq_b, &mut has_nvfp4, &mut has_bf16);
+                    inspect(&ix.wk, &mut has_nvfp4, &mut has_bf16);
+                    inspect(&ix.weights_proj, &mut has_nvfp4, &mut has_bf16);
+                }
+            }
             GenericMixerWeights::GqaAttn(a) => {
                 inspect(&a.q_proj, &mut has_nvfp4, &mut has_bf16);
                 inspect(&a.k_proj, &mut has_nvfp4, &mut has_bf16);

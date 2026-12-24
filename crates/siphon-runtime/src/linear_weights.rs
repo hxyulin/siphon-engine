@@ -126,16 +126,20 @@ pub enum LinearQuantFormat {
     Nvfp4,
     /// OCP `MXFP8` (FP8 E4M3 payloads + block-32 UE8M0 scales).
     Mxfp8,
-    /// Per-tensor, per-row, or block-128 FP8 E4M3 (`weight_scale_inv` / `weight_scale` / `qscale_weight`).
+    /// Block-128×128 FP8 E4M3 (`weight` `[N, K]` + `weight_scale_inv`/`weight_scale` `[ceil(N/128), ceil(K/128)]` FP32).
+    Fp8B128,
+    /// Per-tensor or per-row FP8 E4M3 (`weight_scale_inv` / `weight_scale` / `qscale_weight`).
     Fp8,
+    /// `compressed-tensors` symmetric packed INT4 group-128 (`weight_packed` `[N, K/8]` `u32` + `weight_scale` `[N, K/128]` `bf16`, zero-point `8`).
+    Int4G128,
     /// Per-row symmetric INT8 (`i8` + `f32` scales).
     Int8,
     /// Unquantized `BF16` row-major weights.
     Bf16,
 }
 
-/// Auto-detected linear projection weight matrix supporting `NVFP4`, `MXFP8`, `FP8`, `INT8`,
-/// and `BF16`, parameterized over device buffer type `B`.
+/// Auto-detected linear projection weight matrix supporting `NVFP4`, `MXFP8`, `FP8-B128`, `FP8`,
+/// `INT4-G128`, `INT8`, and `BF16`, parameterized over device buffer type `B`.
 pub enum LinearWeight<B> {
     /// Native ModelOpt `NVFP4` linear weight.
     Nvfp4(Nvfp4Linear<B>),
@@ -150,12 +154,34 @@ pub enum LinearWeight<B> {
         /// Input feature dimension (`K`).
         in_dim: usize,
     },
+    /// Block-128×128 FP8 E4M3 linear weight with FP32 block scales (`[ceil(N/128), ceil(K/128)]`).
+    Fp8B128 {
+        /// Packed FP8 E4M3fn payloads (`[out_dim, in_dim]`).
+        q: B,
+        /// Block-128×128 FP32 scales (`[ceil(out_dim/128), ceil(in_dim/128)]`).
+        s: B,
+        /// Output feature dimension (`N`).
+        out_dim: usize,
+        /// Input feature dimension (`K`).
+        in_dim: usize,
+    },
     /// FP8 E4M3 linear weight with FP32 scale(s) (`weight_scale_inv` / `weight_scale`).
     Fp8 {
         /// Packed FP8 payloads.
         q: B,
         /// FP32 inverse scales.
         s: B,
+        /// Output feature dimension (`N`).
+        out_dim: usize,
+        /// Input feature dimension (`K`).
+        in_dim: usize,
+    },
+    /// Symmetric packed INT4 group-128 (`compressed-tensors` `pack-quantized`, zero-point `8`).
+    Int4G128 {
+        /// Packed 8×4-bit nibbles per `u32` (`[out_dim, ceil(in_dim / 8)]`).
+        w_packed: B,
+        /// Per-128-element BF16 scales (`[out_dim, ceil(in_dim / 128)]`).
+        scales: B,
         /// Output feature dimension (`N`).
         out_dim: usize,
         /// Input feature dimension (`K`).
@@ -191,7 +217,9 @@ impl<B: DeviceBuffer> LinearWeight<B> {
         match self {
             Self::Nvfp4(_) => LinearQuantFormat::Nvfp4,
             Self::Mxfp8 { .. } => LinearQuantFormat::Mxfp8,
+            Self::Fp8B128 { .. } => LinearQuantFormat::Fp8B128,
             Self::Fp8 { .. } => LinearQuantFormat::Fp8,
+            Self::Int4G128 { .. } => LinearQuantFormat::Int4G128,
             Self::Int8 { .. } => LinearQuantFormat::Int8,
             Self::Bf16 { .. } => LinearQuantFormat::Bf16,
         }
@@ -206,7 +234,13 @@ impl<B: DeviceBuffer> LinearWeight<B> {
             Self::Mxfp8 {
                 out_dim, in_dim, ..
             }
+            | Self::Fp8B128 {
+                out_dim, in_dim, ..
+            }
             | Self::Fp8 {
+                out_dim, in_dim, ..
+            }
+            | Self::Int4G128 {
                 out_dim, in_dim, ..
             }
             | Self::Int8 {
@@ -223,9 +257,13 @@ impl<B: DeviceBuffer> LinearWeight<B> {
     pub fn byte_len(&self) -> usize {
         match self {
             Self::Nvfp4(l) => l.byte_len(),
-            Self::Mxfp8 { q, s, .. } | Self::Fp8 { q, s, .. } | Self::Int8 { q, s, .. } => {
-                q.byte_len() + s.byte_len()
-            }
+            Self::Mxfp8 { q, s, .. }
+            | Self::Fp8B128 { q, s, .. }
+            | Self::Fp8 { q, s, .. }
+            | Self::Int8 { q, s, .. } => q.byte_len() + s.byte_len(),
+            Self::Int4G128 {
+                w_packed, scales, ..
+            } => w_packed.byte_len() + scales.byte_len(),
             Self::Bf16 { w, .. } => w.byte_len(),
         }
     }
@@ -398,12 +436,120 @@ impl<B: DeviceBuffer> GenericDsaWeights<B> {
     }
 }
 
+/// Independent Hyper-Connection (`ResidualSpec::Ihc`) FP32 weights for one sub-block or
+/// final stream collapse head (`[2*S, S*H]`, `[2*S]`, `[2]`).
+pub struct GenericIhcWeights<B> {
+    /// Mixing projection weights (`[2 * streams, streams * hidden]` FP32).
+    pub fn_w: B,
+    /// Per-stream additive bias (`[2 * streams]` FP32; `[0..S]` = pre, `[S..2S]` = post).
+    pub base: B,
+    /// `[pre_scale, post_scale]` scalar pair (`[2]` FP32).
+    pub scale: B,
+}
+
+impl<B: DeviceBuffer> GenericIhcWeights<B> {
+    /// Total device bytes occupied by this iHC weight set.
+    #[inline]
+    pub fn byte_len(&self) -> usize {
+        self.fn_w.byte_len() + self.base.byte_len() + self.scale.byte_len()
+    }
+}
+
+/// Compressed gated lightning-indexer weights for `MixerSpec::Mla` (e.g. Hy4.1-flash 4× pooler).
+pub struct GenericCompressedIndexerWeights<B> {
+    /// Query projection from `q_resid` (`[index_n_heads * index_head_dim, q_lora_rank]`).
+    pub wq_b: LinearWeight<B>,
+    /// Token key projection (`[index_head_dim, hidden_size]`).
+    pub wk: LinearWeight<B>,
+    /// Token key RMSNorm weight (`[index_head_dim]` BF16).
+    pub k_norm_w: B,
+    /// Head weighting projection (`[index_n_heads, hidden_size]`).
+    pub weights_proj: LinearWeight<B>,
+    /// FP32 key-compressor value projection (`[index_head_dim, index_head_dim]` FP32).
+    pub pool_v_w: B,
+    /// FP32 key-compressor gate projection (`[index_head_dim, index_head_dim]` FP32).
+    pub pool_g_w: B,
+    /// FP32 key-compressor position bias (`[kpool, index_head_dim]` FP32).
+    pub pool_pos_bias: B,
+    /// FP32 key-compressor output RMSNorm weight (`[index_head_dim]` FP32).
+    pub pool_norm_w: B,
+}
+
+impl<B: DeviceBuffer> GenericCompressedIndexerWeights<B> {
+    /// Total device bytes occupied by this compressed indexer.
+    #[inline]
+    pub fn byte_len(&self) -> usize {
+        self.wq_b.byte_len()
+            + self.wk.byte_len()
+            + self.k_norm_w.byte_len()
+            + self.weights_proj.byte_len()
+            + self.pool_v_w.byte_len()
+            + self.pool_g_w.byte_len()
+            + self.pool_pos_bias.byte_len()
+            + self.pool_norm_w.byte_len()
+    }
+}
+
+/// Multi-Head Latent Attention (`MixerSpec::Mla`) weights supporting absorbed compressed KV,
+/// optional output sigmoid gate, per-head learnable sinks, and optional compressed indexer.
+pub struct GenericMlaWeights<B> {
+    /// Query LoRA down-projection (`[q_lora_rank, hidden_size]`), if `q_lora_rank` is set.
+    pub q_a_proj: Option<LinearWeight<B>>,
+    /// Query LoRA RMSNorm weight (`[q_lora_rank]` BF16), if `q_lora_rank` is set.
+    pub q_a_norm: Option<B>,
+    /// Query LoRA up-projection (`[n_q * (qk_nope + qk_rope), q_lora_rank]`), or direct `q_proj`.
+    pub q_b_proj: LinearWeight<B>,
+    /// Joint compressed KV + shared RoPE key down-projection (`[kv_lora_rank + qk_rope, hidden_size]`).
+    pub kv_a_proj_with_mqa: LinearWeight<B>,
+    /// Compressed KV latent RMSNorm weight (`[kv_lora_rank]` BF16).
+    pub kv_a_norm: B,
+    /// Per-head absorbed key projection matrices `W_kc[h]^T` (`n_q` × `[kv_lora_rank, qk_nope]` BF16).
+    pub w_kc_t: Vec<LinearWeight<B>>,
+    /// Per-head absorbed value projection matrices `W_vc[h]` (`n_q` × `[v_head_dim, kv_lora_rank]` BF16).
+    pub w_vc: Vec<LinearWeight<B>>,
+    /// Optional attention output sigmoid gate (`[n_q * v_head_dim, hidden_size]`).
+    pub gate_proj: Option<LinearWeight<B>>,
+    /// Attention output projection (`[hidden_size, n_q * v_head_dim]`).
+    pub o_proj: LinearWeight<B>,
+    /// Per-head learnable attention sinks (`[n_q]` FP32; `-1e30` dummy when disabled).
+    pub sinks: B,
+    /// Optional compressed gated sparse indexer (`indexed_attention` layers).
+    pub indexer: Option<GenericCompressedIndexerWeights<B>>,
+}
+
+impl<B: DeviceBuffer> GenericMlaWeights<B> {
+    /// Total device bytes occupied by this MLA mixer.
+    #[inline]
+    pub fn byte_len(&self) -> usize {
+        self.q_a_proj.as_ref().map_or(0, LinearWeight::byte_len)
+            + self.q_a_norm.as_ref().map_or(0, DeviceBuffer::byte_len)
+            + self.q_b_proj.byte_len()
+            + self.kv_a_proj_with_mqa.byte_len()
+            + self.kv_a_norm.byte_len()
+            + self
+                .w_kc_t
+                .iter()
+                .map(LinearWeight::byte_len)
+                .sum::<usize>()
+            + self.w_vc.iter().map(LinearWeight::byte_len).sum::<usize>()
+            + self.gate_proj.as_ref().map_or(0, LinearWeight::byte_len)
+            + self.o_proj.byte_len()
+            + self.sinks.byte_len()
+            + self
+                .indexer
+                .as_ref()
+                .map_or(0, GenericCompressedIndexerWeights::byte_len)
+    }
+}
+
 /// Sequence-mixing operator weights for one generic decoder layer.
 pub enum GenericMixerWeights<B> {
     /// No sequence mixer (pure FFN / MoE block, e.g. Nemotron-H `E` / `-` layers).
     None,
     /// Grouped-Query Attention mixer weights.
     GqaAttn(GenericAttnWeights<B>),
+    /// Multi-Head Latent Attention (Gated SWA / Sparse Indexed MLA) weights.
+    Mla(GenericMlaWeights<B>),
     /// Mamba-2 State Space Model mixer weights.
     Mamba2(GenericMamba2Weights<B>),
     /// Gated Delta Product (GDP) linear-attention mixer weights (Mistral 5).
@@ -419,6 +565,7 @@ impl<B: DeviceBuffer> GenericMixerWeights<B> {
         match self {
             Self::None => 0,
             Self::GqaAttn(a) => a.byte_len(),
+            Self::Mla(m) => m.byte_len(),
             Self::Mamba2(m) => m.byte_len(),
             Self::Gdp(g) => g.byte_len(),
             Self::SparseDsa(d) => d.byte_len(),
@@ -474,6 +621,20 @@ pub enum StackedExpertWeights<B> {
         /// Per-expert input dimension (`in_dim`).
         in_dim: usize,
     },
+    /// Contiguous `compressed-tensors` symmetric packed INT4 group-128 3D slab
+    /// (`[E, out_dim, ceil(in_dim / 8)]` `u32` + `[E, out_dim, ceil(in_dim / 128)]` `bf16`).
+    Int4G128 {
+        /// Packed 8×4-bit nibbles per `u32` slab.
+        w_packed: B,
+        /// Per-128-element BF16 scale slab.
+        scales: B,
+        /// Number of experts (`E`).
+        num_experts: usize,
+        /// Per-expert output dimension (`2 * inter_dim` for `gate_up`, `hidden_dim` for `down`).
+        out_dim: usize,
+        /// Per-expert input dimension (`hidden_dim` for `gate_up`, `inter_dim` for `down`).
+        in_dim: usize,
+    },
 }
 
 impl<B: DeviceBuffer> StackedExpertWeights<B> {
@@ -483,6 +644,9 @@ impl<B: DeviceBuffer> StackedExpertWeights<B> {
         match self {
             Self::Bf16 { w, .. } => w.byte_len(),
             Self::Nvfp4 { w_u8, sc_u8, .. } => w_u8.byte_len() + sc_u8.byte_len(),
+            Self::Int4G128 {
+                w_packed, scales, ..
+            } => w_packed.byte_len() + scales.byte_len(),
         }
     }
 }
@@ -507,6 +671,8 @@ pub struct GenericMoeWeights<B> {
     pub expert_up_slab: StackedExpertWeights<B>,
     /// Stacked routed-expert down/w2 projection (`[num_experts, expert_in, expert_inter]`).
     pub expert_down_slab: StackedExpertWeights<B>,
+    /// Optional shared-expert SwiGLU gate projection (`[shared_inter, H]`).
+    pub shared_gate: Option<LinearWeight<B>>,
     /// Optional shared-expert up projection (`[shared_inter, H]`).
     pub shared_up: Option<LinearWeight<B>>,
     /// Optional shared-expert down projection (`[H, shared_inter]`).
@@ -530,6 +696,7 @@ impl<B: DeviceBuffer> GenericMoeWeights<B> {
             + self.latent_up.as_ref().map_or(0, LinearWeight::byte_len)
             + self.expert_up_slab.byte_len()
             + self.expert_down_slab.byte_len()
+            + self.shared_gate.as_ref().map_or(0, LinearWeight::byte_len)
             + self.shared_up.as_ref().map_or(0, LinearWeight::byte_len)
             + self.shared_down.as_ref().map_or(0, LinearWeight::byte_len)
     }
@@ -569,7 +736,11 @@ pub struct GenericLayerWeights<B> {
     pub attn_wide: Option<WideConnLogits>,
     /// Optional wide-residual connection logits for the FFN sub-block (`ResidualSpec::Wide`).
     pub ffn_wide: Option<WideConnLogits>,
-    /// Sequence mixer weights (`None`, `GqaAttn`, `Mamba2`, `Gdp`, or `SparseDsa`).
+    /// Optional iHC 4-stream hyper-connection weights for the mixer sub-block (`ResidualSpec::Ihc`).
+    pub attn_ihc: Option<GenericIhcWeights<B>>,
+    /// Optional iHC 4-stream hyper-connection weights for the FFN sub-block (`ResidualSpec::Ihc`).
+    pub ffn_ihc: Option<GenericIhcWeights<B>>,
+    /// Sequence mixer weights (`None`, `GqaAttn`, `Mla`, `Mamba2`, `Gdp`, or `SparseDsa`).
     pub mixer: GenericMixerWeights<B>,
     /// Optional feed-forward weights (`Dense` or `Moe`).
     pub ffn: Option<GenericFfnWeights<B>>,
@@ -589,6 +760,11 @@ impl<B: DeviceBuffer> GenericLayerWeights<B> {
                 .post_ffn_norm
                 .as_ref()
                 .map_or(0, DeviceBuffer::byte_len)
+            + self
+                .attn_ihc
+                .as_ref()
+                .map_or(0, GenericIhcWeights::byte_len)
+            + self.ffn_ihc.as_ref().map_or(0, GenericIhcWeights::byte_len)
             + self.mixer.byte_len()
             + self.ffn.as_ref().map_or(0, GenericFfnWeights::byte_len)
     }
@@ -712,6 +888,24 @@ pub enum LayerKvCache<B> {
         /// Optional lightning indexer key cache (`[capacity, idx_dim]` BF16).
         idx_k: Option<B>,
     },
+    /// Shared global linear compressed `BF16` MLA latent cache (`[capacity, kv_lora + qk_rope]`)
+    /// plus optional compressed-indexer token-key & group-key FP32 caches (`[capacity, idx_dim]`).
+    MlaBf16 {
+        /// Compressed KV latent + RoPE key slab (`[capacity, kv_lora + qk_rope]` BF16).
+        kv: B,
+        /// Optional per-token indexer key slab (`[capacity, idx_head_dim]` FP32).
+        idx_tok_k: Option<B>,
+        /// Optional compressed group key slab (`[capacity, idx_head_dim]` FP32, indexed by `global_base + group_idx`).
+        idx_grp_k: Option<B>,
+        /// Latest per-slot sparse top-K context indices (`[max_batch][topk]`) shared with `DFly2.1`.
+        last_topk: Vec<Vec<i32>>,
+        /// Flattened sparse top-K context indices (`[n_toks * topk_width]`) from the most recent
+        /// chunk on each slot so `commit_dfly2_anchor(slot, accepted_row)` selects the exact
+        /// accepted row's indices when `n_commit < block_size`.
+        last_chunk_topk: Vec<Vec<i32>>,
+        /// Per-slot `topk_width` corresponding to `last_chunk_topk[slot]`.
+        last_chunk_topk_width: Vec<usize>,
+    },
 }
 
 impl<B: DeviceBuffer> LayerKvCache<B> {
@@ -732,6 +926,16 @@ impl<B: DeviceBuffer> LayerKvCache<B> {
             }
             Self::DsaBf16 { k, v, idx_k } => {
                 k.byte_len() + v.byte_len() + idx_k.as_ref().map_or(0, DeviceBuffer::byte_len)
+            }
+            Self::MlaBf16 {
+                kv,
+                idx_tok_k,
+                idx_grp_k,
+                ..
+            } => {
+                kv.byte_len()
+                    + idx_tok_k.as_ref().map_or(0, DeviceBuffer::byte_len)
+                    + idx_grp_k.as_ref().map_or(0, DeviceBuffer::byte_len)
             }
         }
     }

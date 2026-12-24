@@ -587,7 +587,12 @@ pub(super) struct DecoderDimSummary {
     pub max_dsa_idx_heads: usize,
     pub max_dsa_idx_dim: usize,
     pub max_dsa_topk: usize,
+    pub max_mla_q_lora: usize,
+    pub max_mla_latent: usize,
+    pub max_mla_q_abs: usize,
     pub has_gqa: bool,
+    pub has_mla: bool,
+    pub has_ihc: bool,
     pub has_mamba2: bool,
     pub has_gdp: bool,
     pub has_dsa: bool,
@@ -662,11 +667,16 @@ impl DecoderDimSummary {
             max_dsa_idx_heads: 0,
             max_dsa_idx_dim: 0,
             max_dsa_topk: 0,
+            max_mla_q_lora: 0,
+            max_mla_latent: 0,
+            max_mla_q_abs: 0,
             has_gqa: false,
+            has_mla: false,
+            has_ihc: matches!(spec.residual, siphon::ResidualSpec::Ihc { .. }),
             has_mamba2: false,
             has_gdp: false,
             has_dsa: false,
-            has_wide_residual: spec.residual_streams > 1,
+            has_wide_residual: matches!(spec.residual, siphon::ResidualSpec::Wide { .. }),
             has_clamped_relu2: false,
             has_moe: false,
             has_weightless_128: false,
@@ -696,6 +706,40 @@ impl DecoderDimSummary {
                         s.has_nvfp4_kv = true;
                     } else {
                         s.has_bf16_kv = true;
+                    }
+                }
+                MixerSpec::Mla {
+                    n_q,
+                    q_lora_rank,
+                    kv_lora_rank,
+                    qk_nope_head_dim,
+                    qk_rope_head_dim,
+                    v_head_dim,
+                    indexer,
+                    ..
+                } => {
+                    s.has_mla = true;
+                    s.has_bf16_kv = true;
+                    let qk_dim = qk_nope_head_dim + qk_rope_head_dim;
+                    let latent_dim = kv_lora_rank + qk_rope_head_dim;
+                    let q_w = (n_q * qk_dim).max(n_q * v_head_dim);
+                    s.max_q_w = s.max_q_w.max(q_w);
+                    s.max_kv_w = s.max_kv_w.max(
+                        q_lora_rank
+                            .unwrap_or(0)
+                            .max(kv_lora_rank)
+                            .max(qk_nope_head_dim)
+                            .max(v_head_dim)
+                            .max(indexer.map_or(0, |ix| ix.head_dim)),
+                    );
+                    s.max_n_q = s.max_n_q.max(n_q);
+                    s.max_mla_q_lora = s.max_mla_q_lora.max(q_lora_rank.unwrap_or(0));
+                    s.max_mla_latent = s.max_mla_latent.max(latent_dim);
+                    s.max_mla_q_abs = s.max_mla_q_abs.max(n_q * latent_dim);
+                    if let Some(ix) = indexer {
+                        s.max_dsa_idx_heads = s.max_dsa_idx_heads.max(ix.n_heads);
+                        s.max_dsa_idx_dim = s.max_dsa_idx_dim.max(ix.head_dim);
+                        s.max_dsa_topk = s.max_dsa_topk.max(ix.topk);
                     }
                 }
                 MixerSpec::Mamba2 {
@@ -882,6 +926,7 @@ pub(super) struct LoadedDecoderWeights<B> {
     pub layers: Vec<GenericLayerWeights<B>>,
     pub final_norm: Option<B>,
     pub final_read_logit: Option<[f32; 4]>,
+    pub hc_head: Option<crate::linear_weights::GenericIhcWeights<B>>,
     pub lm_head: Option<LinearWeight<B>>,
 }
 
@@ -942,9 +987,9 @@ pub(super) fn load_decoder_core_weights_sharded<A: DeviceAllocator>(
             index, alloc, full_spec, scheme, l, tp,
         )?);
     }
-    let (final_norm, final_read_logit, lm_head) = if stage.has_lm_head {
+    let (final_norm, final_read_logit, hc_head, lm_head) = if stage.has_lm_head {
         let final_norm = load_bf16_vec(index, alloc, &scheme.final_norm_name(), h)?;
-        let final_read_logit = if full_spec.residual_streams > 1 {
+        let final_read_logit = if matches!(full_spec.residual, siphon::ResidualSpec::Wide { .. }) {
             Some(load_logit4(
                 index,
                 "wide_residual_readout.read_logit",
@@ -953,16 +998,28 @@ pub(super) fn load_decoder_core_weights_sharded<A: DeviceAllocator>(
         } else {
             None
         };
+        let hc_head = if let siphon::ResidualSpec::Ihc { streams, .. } = full_spec.residual {
+            Some(crate::weight_loader_hy41::load_ihc_head_weights(
+                index,
+                alloc,
+                &scheme.prefix,
+                streams,
+                h,
+            )?)
+        } else {
+            None
+        };
         let lm_head_base = resolve_lm_head_base(index, full_spec, scheme)?;
         let lm_head = load_weight_matrix(index, alloc, &lm_head_base, full_spec.vocab, h)?;
-        (Some(final_norm), final_read_logit, Some(lm_head))
+        (Some(final_norm), final_read_logit, hc_head, Some(lm_head))
     } else {
-        (None, None, None)
+        (None, None, None, None)
     };
     Ok(LoadedDecoderWeights {
         layers,
         final_norm,
         final_read_logit,
+        hc_head,
         lm_head,
     })
 }
@@ -1001,6 +1058,11 @@ pub(super) struct DecoderScratchSizes {
     pub moe_latent_bytes: usize,
     pub wide_streams_bytes: usize,
     pub wide_normed2_bytes: usize,
+    pub ihc_streams_bytes: usize,
+    pub ihc_post_bytes: usize,
+    pub mla_q_resid_bytes: usize,
+    pub mla_kv_a_bytes: usize,
+    pub mla_q_abs_bytes: usize,
     pub gdp_qkv_bytes: usize,
     pub gdp_db_bytes: usize,
     pub mixer_tmp_bytes: usize,
@@ -1062,6 +1124,19 @@ impl DecoderScratchSizes {
             } else {
                 min_buf_bytes
             },
+            ihc_streams_bytes: if dims.has_ihc {
+                max_chunk * spec.residual_streams * h * 2
+            } else {
+                min_buf_bytes
+            },
+            ihc_post_bytes: if dims.has_ihc {
+                max_chunk * spec.residual_streams * 4
+            } else {
+                min_buf_bytes
+            },
+            mla_q_resid_bytes: (max_chunk * dims.max_mla_q_lora * 2).max(min_buf_bytes),
+            mla_kv_a_bytes: (max_chunk * dims.max_mla_latent * 2).max(min_buf_bytes),
+            mla_q_abs_bytes: (max_chunk * dims.max_mla_q_abs * 2).max(min_buf_bytes),
             gdp_qkv_bytes: (max_chunk * dims.max_gdp_qkv_stride.max(dims.max_dsa_qkv_stride) * 2)
                 .max(min_buf_bytes),
             gdp_db_bytes: (max_chunk * dims.max_gdp_db_stride * 2).max(min_buf_bytes),
@@ -1181,6 +1256,31 @@ pub(super) fn allocate_layer_kv_caches<A: DeviceAllocator>(
                         v: alloc.alloc_zeros(bytes)?,
                     });
                 }
+            }
+            MixerSpec::Mla {
+                kv_lora_rank,
+                qk_rope_head_dim,
+                indexer,
+                ..
+            } => {
+                let latent_dim = kv_lora_rank + qk_rope_head_dim;
+                let bytes = sizing.capacity * latent_dim * 2;
+                kv_bytes += bytes;
+                let (idx_tok_k, idx_grp_k) = if let Some(ix) = indexer {
+                    let ib = sizing.capacity * ix.head_dim * 4;
+                    kv_bytes += ib * 2;
+                    (Some(alloc.alloc_zeros(ib)?), Some(alloc.alloc_zeros(ib)?))
+                } else {
+                    (None, None)
+                };
+                kv_caches.push(LayerKvCache::MlaBf16 {
+                    kv: alloc.alloc_zeros(bytes)?,
+                    idx_tok_k,
+                    idx_grp_k,
+                    last_topk: vec![Vec::new(); max_batch],
+                    last_chunk_topk: vec![Vec::new(); max_batch],
+                    last_chunk_topk_width: vec![0; max_batch],
+                });
             }
             MixerSpec::Mamba2 {
                 num_heads,

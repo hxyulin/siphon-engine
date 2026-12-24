@@ -208,6 +208,18 @@ struct GenericMetalPipelines {
     mamba2_conv1d_silu: Option<MetalPipeline>,
     mamba2_ssd_scan: Option<MetalPipeline>,
     mamba_rmsnorm_gated: Option<MetalPipeline>,
+    ihc_pre_mix_bf16: Option<MetalPipeline>,
+    ihc_post_inject_bf16: Option<MetalPipeline>,
+    compressed_indexer_key_pool_f32: Option<MetalPipeline>,
+    compressed_indexer_group_score_f32: Option<MetalPipeline>,
+    attn_sigmoid_gate_bf16: Option<MetalPipeline>,
+    gemm_fp8_b128_bf16: Option<MetalPipeline>,
+    gemm_int4_g128_bf16: Option<MetalPipeline>,
+    moe_int4_g128_gate_up_swiglu_bf16: Option<MetalPipeline>,
+    moe_int4_g128_down_combine_bf16: Option<MetalPipeline>,
+    dfly_mtp_fusion_bf16: Option<MetalPipeline>,
+    dfly_slot_scale_residual_bf16: Option<MetalPipeline>,
+    mla_sparse_kv_share_attn_sink_bf16: Option<MetalPipeline>,
     dflash: Option<DflashMetalPipelines>,
 }
 
@@ -228,7 +240,7 @@ impl GenericMetalPipelines {
             .weight_precisions
             .contains(&CanonicalWeightPrecision::Nvfp4W4A16);
 
-        let all_specs: [(&str, u32, u32, bool); 30] = [
+        let all_specs: [(&str, u32, u32, bool); 42] = [
             (
                 "laminar_rmsnorm_bf16",
                 0,
@@ -354,6 +366,18 @@ impl GenericMetalPipelines {
                 (1 << 0) | (1 << 1) | (1 << 4),
                 false,
             ),
+            ("laminar_ihc_pre_mix_bf16", 0, 0, false),
+            ("laminar_ihc_post_inject_bf16", 0, 0, false),
+            ("laminar_compressed_indexer_key_pool_f32", 0, 0, false),
+            ("laminar_compressed_indexer_group_score_f32", 0, 0, false),
+            ("laminar_attn_sigmoid_gate_bf16", 0, 0, false),
+            ("laminar_gemm_fp8_b128_bf16", 0, 0, false),
+            ("laminar_gemm_int4_g128_bf16", 0, 0, false),
+            ("laminar_moe_int4_g128_gate_up_swiglu_bf16", 0, 0, false),
+            ("laminar_moe_int4_g128_down_combine_bf16", 0, 0, false),
+            ("laminar_dfly_mtp_fusion_bf16", 0, 0, false),
+            ("laminar_dfly_slot_scale_residual_bf16", 0, 0, false),
+            ("laminar_mla_sparse_kv_share_attn_sink_bf16", 0, 0, false),
         ];
         let active_indices: Vec<usize> = all_specs
             .iter()
@@ -386,7 +410,7 @@ impl GenericMetalPipelines {
             Ok((base_pipes, nvfp4, dflash))
         })?;
 
-        let mut slots: [Option<MetalPipeline>; 30] = std::array::from_fn(|_| None);
+        let mut slots: [Option<MetalPipeline>; 42] = std::array::from_fn(|_| None);
         for (idx, pipe) in active_indices.into_iter().zip(compiled_base) {
             slots[idx] = Some(pipe);
         }
@@ -427,6 +451,18 @@ impl GenericMetalPipelines {
             mamba2_ssd_scan: next(),
             mamba_rmsnorm_gated: next(),
             moe_router_group_topk: next(),
+            ihc_pre_mix_bf16: next(),
+            ihc_post_inject_bf16: next(),
+            compressed_indexer_key_pool_f32: next(),
+            compressed_indexer_group_score_f32: next(),
+            attn_sigmoid_gate_bf16: next(),
+            gemm_fp8_b128_bf16: next(),
+            gemm_int4_g128_bf16: next(),
+            moe_int4_g128_gate_up_swiglu_bf16: next(),
+            moe_int4_g128_down_combine_bf16: next(),
+            dfly_mtp_fusion_bf16: next(),
+            dfly_slot_scale_residual_bf16: next(),
+            mla_sparse_kv_share_attn_sink_bf16: next(),
             nvfp4,
             dflash,
             lib,
@@ -474,6 +510,24 @@ impl GenericMetalPipelines {
             KernelId::DflashTopkVocab => self.dflash.as_ref().map(|d| &d.dflash_topk_vocab),
             KernelId::DflashPackTaps => self.dflash.as_ref().map(|d| &d.dflash_pack_taps),
             KernelId::DflashSelectorScore => self.dflash.as_ref().map(|d| &d.dflash_selector_score),
+            KernelId::IhcPreMixBf16 => self.ihc_pre_mix_bf16.as_ref(),
+            KernelId::IhcPostInjectBf16 => self.ihc_post_inject_bf16.as_ref(),
+            KernelId::CompressedIndexerKeyPoolF32 => self.compressed_indexer_key_pool_f32.as_ref(),
+            KernelId::CompressedIndexerGroupScoreF32 => {
+                self.compressed_indexer_group_score_f32.as_ref()
+            }
+            KernelId::AttnSigmoidGateBf16 => self.attn_sigmoid_gate_bf16.as_ref(),
+            KernelId::GemmFp8B128Bf16 => self.gemm_fp8_b128_bf16.as_ref(),
+            KernelId::GemmInt4G128Bf16 => self.gemm_int4_g128_bf16.as_ref(),
+            KernelId::MoeInt4G128GateUpSwigluBf16 => {
+                self.moe_int4_g128_gate_up_swiglu_bf16.as_ref()
+            }
+            KernelId::MoeInt4G128DownCombineBf16 => self.moe_int4_g128_down_combine_bf16.as_ref(),
+            KernelId::DflyMtpFusionBf16 => self.dfly_mtp_fusion_bf16.as_ref(),
+            KernelId::DflySlotScaleResidualBf16 => self.dfly_slot_scale_residual_bf16.as_ref(),
+            KernelId::MlaSparseKvShareAttnSinkBf16 => {
+                self.mla_sparse_kv_share_attn_sink_bf16.as_ref()
+            }
             KernelId::MoeRouterSoftmaxTopk | KernelId::SampleTopkpDflashF32 => None,
         }
     }
@@ -755,8 +809,20 @@ impl DeviceDriver for MetalDriver {
                 self.gemm_bf16(x, BufSlice::full(buf), y, m, *out_dim, *in_dim)?;
                 Ok(false)
             }
+            LinearWeight::Fp8B128 {
+                q,
+                s,
+                out_dim,
+                in_dim,
+            } => self.linear_fp8_b128(x, q, s, y, m, *out_dim, *in_dim),
+            LinearWeight::Int4G128 {
+                w_packed,
+                scales,
+                out_dim,
+                in_dim,
+            } => self.linear_int4_g128(x, w_packed, scales, y, m, *out_dim, *in_dim),
             other => bail!(
-                "MetalDecoderBackend currently executes NVFP4 and BF16 linear weights, got {:?}",
+                "MetalDecoderBackend currently executes NVFP4, BF16, FP8-B128, and INT4-G128 linear weights, got {:?}",
                 other.format()
             ),
         }

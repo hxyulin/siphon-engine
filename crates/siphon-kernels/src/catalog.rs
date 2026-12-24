@@ -182,6 +182,7 @@ pub fn canonical_bundle_spec_for_arch_spec(
     let include_dflash = matches!(spec.speculator, SpeculatorSpec::DFlash2 { .. });
     let include_mamba2 = spec.has_mamba2();
     let include_frontier_ops = spec.residual_streams() > 1
+        || matches!(spec.speculator, SpeculatorSpec::DFly2 { .. })
         || spec.layers.iter().any(|layer| {
             matches!(
                 layer.mixer,

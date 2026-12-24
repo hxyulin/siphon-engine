@@ -19,16 +19,20 @@
 //! - Rollback / rewind state integrity (advancing N speculative steps and rolling back K steps
 //!   reproduces the exact logits and continuation of never advancing those K steps)
 
+mod common;
+
 use std::{collections::BTreeMap, fs, path::Path};
 
 use half::bf16;
 use safetensors::{Dtype, tensor::TensorView};
 use siphon::{
-    BatchModel as _, DecoderArchSpec, MixerSpec, MuseGlimmerDflashConfig, SamplingParams,
+    BatchModel as _, DecoderArchSpec, Dfly2Spec, MixerSpec, ModelConfig, MuseGlimmerDflashConfig,
+    ResidualSpec, SamplingParams, SpeculatorSpec,
 };
 use siphon_runtime::{
     decoder_engine::{
-        DecoderBackend, DecoderLoadOptions, GenericCpuDecoderModel, GenericDecoderEngine,
+        DecoderBackend, DecoderLoadOptions, Dfly2DraftOutput, GenericCpuDecoderModel,
+        GenericDecoderEngine,
     },
     dflash2_generic::{Dflash2Stats, verify_dflash2_greedy, verify_dflash2_stochastic},
     host_sampling::argmax_f32,
@@ -2764,5 +2768,355 @@ fn simulator_deepseek_v41_mla_dsa_mhc_moe_parity_snapshot_batch_and_rollback() {
             None,
         );
         verify_direct_multi_step_rollback("deepseek_v41/CUDA", &mut cuda, &prompt, 7, 1e-5);
+    }
+}
+
+/// Verifies `DFly2.1` speculative draft + target verify + lossless rollback equivalence against
+/// plain autoregressive greedy decode, and returns the first draft round's `Dfly2DraftOutput`
+/// for cross-backend numerical parity checks.
+fn verify_dfly2_greedy_equivalence<B: DecoderBackend>(
+    label: &str,
+    model: &mut GenericDecoderEngine<B>,
+    prompt: &[u32],
+    ref_tokens: &[u32],
+    cpu_oracle: &mut GenericCpuDecoderModel,
+) -> Dfly2DraftOutput {
+    assert!(
+        model.has_dfly2(),
+        "[{label}] expected attached DFly2.1 drafter"
+    );
+    model.reset();
+    let logits = model.prefill(prompt).expect("dfly2 prefill");
+    let first = argmax_f32(&logits);
+    assert_eq!(first, ref_tokens[0], "[{label}] first token mismatch");
+
+    let mut emitted = vec![first];
+    let mut anchor = first;
+    let mut first_draft: Option<Dfly2DraftOutput> = None;
+    let mut rounds = 0usize;
+    while emitted.len() < ref_tokens.len() {
+        let (res, draft) = model.step_dfly2_greedy(anchor).expect("step_dfly2_greedy");
+        assert!(
+            !res.emitted.is_empty(),
+            "[{label}] DFly2.1 round must emit at least one token"
+        );
+        assert!(
+            draft
+                .confidences
+                .iter()
+                .all(|&c| c.is_finite() && (0.0..=1.0).contains(&c)),
+            "[{label}] DFly2.1 confidences out of [0, 1]: {:?}",
+            draft.confidences
+        );
+        assert!(
+            draft.draft_logits.iter().all(|v| v.is_finite()),
+            "[{label}] DFly2.1 draft logits contain non-finite values"
+        );
+        if first_draft.is_none() {
+            first_draft = Some(draft);
+        }
+        rounds += 1;
+        for tok in res.emitted {
+            emitted.push(tok);
+            anchor = tok;
+            if emitted.len() == ref_tokens.len() {
+                break;
+            }
+        }
+    }
+    assert!(rounds >= 2, "[{label}] expected >= 2 DFly2.1 rounds");
+
+    // Verify every emitted token against the RustCpu oracle along the emitted trajectory.
+    cpu_oracle.reset();
+    let mut oracle_logits = cpu_oracle.prefill(prompt).expect("oracle prefill");
+    for (step_idx, &got_tok) in emitted.iter().enumerate() {
+        let want_tok = argmax_f32(&oracle_logits);
+        let gap = oracle_logits[want_tok as usize] - oracle_logits[got_tok as usize];
+        assert!(
+            got_tok == want_tok || gap <= 5e-3,
+            "[{label}] DFly2.1 emitted token {got_tok} at step {step_idx}, oracle argmax={want_tok} (gap={gap:.5})"
+        );
+        if step_idx + 1 < emitted.len() {
+            oracle_logits = cpu_oracle.step(got_tok).expect("oracle step");
+        }
+    }
+
+    // Same-path reproducibility across multi-round rollback.
+    model.reset();
+    let first2 = argmax_f32(&model.prefill(prompt).expect("dfly2 repeat prefill"));
+    let mut emitted2 = vec![first2];
+    let mut anchor2 = first2;
+    while emitted2.len() < ref_tokens.len() {
+        let (res, _) = model
+            .step_dfly2_greedy(anchor2)
+            .expect("step_dfly2_greedy repeat");
+        for tok in res.emitted {
+            emitted2.push(tok);
+            anchor2 = tok;
+            if emitted2.len() == ref_tokens.len() {
+                break;
+            }
+        }
+    }
+    assert_eq!(
+        emitted2, emitted,
+        "[{label}] DFly2.1 multi-round replay was not reproducible"
+    );
+    first_draft.expect("captured first DFly2.1 draft output")
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end Tier-2 simulator covering full 42L config parse, mini Hy4.1-flash-INT4 multi-backend parity, prefix cache, batch isolation, rollback, and DFly2.1 speculative equivalence"
+)]
+fn simulator_hy41_flash_int4_and_dfly21_parity_prefix_batch_rollback() {
+    // 1. Validate realistic full 42-layer `tencent/Hy4.1-flash-INT4` + `DFly2.1` HF config parsing.
+    let full_42l_cfg = r#"{
+        "model_type": "hy_v4_flash",
+        "architectures": ["HYV4FlashForConditionalGeneration"],
+        "text_config": {
+            "model_type": "hy_v4_flash_text",
+            "hidden_size": 4096,
+            "vocab_size": 128000,
+            "num_hidden_layers": 42,
+            "max_position_embeddings": 262144,
+            "rms_norm_eps": 1e-6,
+            "rope_theta": 1000000.0,
+            "hc_mult": 4,
+            "hc_eps": 1e-6,
+            "hc_magnitude": 2.0,
+            "num_attention_heads": 32,
+            "q_lora_rank": 1536,
+            "kv_lora_rank": 512,
+            "qk_nope_head_dim": 128,
+            "qk_rope_head_dim": 64,
+            "v_head_dim": 128,
+            "sliding_window": 512,
+            "index_n_heads": 32,
+            "index_head_dim": 128,
+            "index_kpool": 4,
+            "index_topk": 512,
+            "intermediate_size": 12288,
+            "first_k_dense_replace": 1,
+            "moe_hidden_size": 1024,
+            "moe_intermediate_size": 512,
+            "n_shared_experts": 1,
+            "shared_expert_intermediate_size": 1024,
+            "num_local_experts": 512,
+            "num_experts_per_tok": 16,
+            "n_group": 8,
+            "topk_group": 4,
+            "norm_topk_prob": true,
+            "routed_scaling_factor": 2.5,
+            "swiglu_limit": 10.0,
+            "ple_layer_ids": [2, 12, 22, 32]
+        },
+        "dfly_config": {
+            "block_size": 6,
+            "num_hidden_layers": 5,
+            "dfly_target_kv_layers": [25, 29, 33, 37, 41],
+            "index_topk": 512
+        }
+    }"#;
+    let full_spec =
+        DecoderArchSpec::from_hf_config_str(full_42l_cfg).expect("parse 42L hy_v4_flash");
+    assert_eq!(full_spec.arch_name, "hy_v4_flash");
+    assert_eq!(full_spec.layers.len(), 42);
+    assert_eq!(full_spec.residual_streams, 4);
+    assert!(matches!(
+        full_spec.residual,
+        ResidualSpec::Ihc { streams: 4, .. }
+    ));
+    assert_eq!(full_spec.embed.per_layer_embed_layers, vec![1, 11, 21, 31]);
+    assert!(matches!(
+        full_spec.speculator,
+        SpeculatorSpec::DFly2 {
+            block_size: 6,
+            num_layers: 5,
+            ref target_kv_layers,
+            ..
+        } if target_kv_layers == &[25, 29, 33, 37, 41]
+    ));
+    assert!(full_spec.is_generic_decoder_supported());
+    let mc = ModelConfig::from_json_str(full_42l_cfg).expect("ModelConfig parse hy_v4_flash");
+    assert!(mc.capabilities().serve_cuda);
+    assert!(mc.capabilities().serve_metal);
+    assert!(mc.capabilities().serve_cpu);
+    assert!(mc.capabilities().serve_vulkan);
+    assert!(mc.capabilities().dflash2);
+
+    // 2. Write real on-disk synthetic mini-Hy4.1-flash-INT4 + DFly2.1 checkpoints.
+    let target_dir = tempfile::tempdir().expect("hy41 target tempdir");
+    let dfly_dir = tempfile::tempdir().expect("dfly2 tempdir");
+    common::hy41_sim::write_hy41_flash_int4_and_dfly21_ckpts(target_dir.path(), dfly_dir.path());
+
+    let spec = DecoderArchSpec::from_hf_config_json(target_dir.path()).expect("parse mini hy41");
+    assert_eq!(spec.arch_name, "hy_v4_flash");
+    assert_eq!(spec.layers.len(), 4);
+    assert!(spec.is_generic_decoder_supported());
+    assert!(matches!(
+        spec.layers[0].mixer,
+        MixerSpec::Mla {
+            window: Some(6),
+            indexer: None,
+            output_gate: true,
+            learnable_sink: true,
+            ..
+        }
+    ));
+    assert!(matches!(
+        spec.layers[1].mixer,
+        MixerSpec::Mla {
+            window: None,
+            indexer: Some(_),
+            output_gate: true,
+            learnable_sink: true,
+            ..
+        }
+    ));
+    let shard = ShardIndex::open(target_dir.path()).expect("open mini hy41 shard");
+    assert_eq!(
+        shard.detect_quant_format("model.layers.0.self_attn.q_a_proj"),
+        Some(LinearQuantFormat::Fp8B128)
+    );
+    assert_eq!(
+        shard.detect_quant_format("model.layers.0.self_attn.q_b_proj"),
+        Some(LinearQuantFormat::Int4G128)
+    );
+    assert!(Dfly2Spec::is_dfly2_dir(dfly_dir.path()));
+
+    // Prompt length 12 (> sliding_window=6, >= 3 full 4x indexer groups, > index_topk=8)
+    // exercises SWA, 4x gated key pooler, top-K group selection, iHC, FP8-B128, INT4-G128,
+    // and 3D stacked INT4-G128 LatentMoE.
+    let prompt = [2u32, 7, 13, 19, 25, 31, 37, 43, 49, 55, 61, 67];
+    let slot_a = [3u32, 11, 17, 23, 29, 35, 41, 47, 53];
+    let slot_b = [5u32, 12, 20, 28, 36, 44, 52, 60, 68, 76];
+
+    // 3. RustCpu reference oracle: parity, prefix cache + negative control, batch isolation, rollback.
+    let mut cpu = GenericCpuDecoderModel::load(target_dir.path(), 128, 2).expect("load hy41 CPU");
+    let (ref_logits, ref_tokens) = capture_cpu_oracle(&mut cpu, &prompt, 6);
+    verify_backend_suite(
+        "hy_v4_flash/RustCpu",
+        &mut cpu,
+        &prompt,
+        &slot_a,
+        &slot_b,
+        &ref_logits,
+        &ref_tokens,
+        1e-5,
+        7,
+        None,
+    );
+    verify_direct_multi_step_rollback("hy_v4_flash/RustCpu", &mut cpu, &prompt, 9, 1e-6);
+
+    // 4. RustCpu DFly2.1 speculative equivalence.
+    let cpu_df_opts = DecoderLoadOptions::bf16(128, 1).with_dflash(Some(dfly_dir.path()));
+    let mut cpu_df = GenericCpuDecoderModel::load_with_options(target_dir.path(), cpu_df_opts)
+        .expect("load hy41+DFly2.1 CPU");
+    let cpu_draft = verify_dfly2_greedy_equivalence(
+        "hy_v4_flash+DFly2.1/RustCpu",
+        &mut cpu_df,
+        &prompt,
+        &ref_tokens,
+        &mut cpu,
+    );
+
+    // 5. Apple Silicon Metal 4 GPU parity + DFly2.1 GPU vs CPU numerical parity.
+    #[cfg(target_os = "macos")]
+    {
+        let mut metal = siphon_runtime::decoder_engine::GenericMetalDecoderModel::load(
+            target_dir.path(),
+            128,
+            2,
+        )
+        .expect("load hy41 Metal");
+        verify_backend_suite(
+            "hy_v4_flash/Metal",
+            &mut metal,
+            &prompt,
+            &slot_a,
+            &slot_b,
+            &ref_logits,
+            &ref_tokens,
+            8e-2,
+            7,
+            None,
+        );
+        verify_direct_multi_step_rollback("hy_v4_flash/Metal", &mut metal, &prompt, 9, 1e-4);
+
+        let df_opts = DecoderLoadOptions::bf16(128, 1).with_dflash(Some(dfly_dir.path()));
+        let mut metal_df =
+            siphon_runtime::decoder_engine::GenericMetalDecoderModel::load_with_options(
+                target_dir.path(),
+                df_opts,
+            )
+            .expect("load hy41+DFly2.1 Metal");
+        let metal_draft = verify_dfly2_greedy_equivalence(
+            "hy_v4_flash+DFly2.1/Metal",
+            &mut metal_df,
+            &prompt,
+            &ref_tokens,
+            &mut cpu,
+        );
+        let logit_diff = max_abs_diff(&cpu_draft.draft_logits, &metal_draft.draft_logits);
+        let conf_diff = max_abs_diff(&cpu_draft.confidences, &metal_draft.confidences);
+        assert!(
+            logit_diff < 8e-2,
+            "[hy_v4_flash+DFly2.1/Metal] draft logits diverged from CPU (max_diff={logit_diff:.5})"
+        );
+        assert!(
+            conf_diff < 5e-2,
+            "[hy_v4_flash+DFly2.1/Metal] confidence head diverged from CPU (max_diff={conf_diff:.5})"
+        );
+    }
+
+    // 6. NVIDIA CUDA GPU parity + DFly2.1 GPU vs CPU numerical parity on Linux/Windows.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    if cuda_available() {
+        let mut cuda = siphon_runtime::decoder_engine::GenericCudaDecoderModel::load(
+            target_dir.path(),
+            128,
+            2,
+        )
+        .expect("load hy41 CUDA");
+        verify_backend_suite(
+            "hy_v4_flash/CUDA",
+            &mut cuda,
+            &prompt,
+            &slot_a,
+            &slot_b,
+            &ref_logits,
+            &ref_tokens,
+            8e-2,
+            7,
+            None,
+        );
+        verify_direct_multi_step_rollback("hy_v4_flash/CUDA", &mut cuda, &prompt, 9, 1e-4);
+
+        let df_opts = DecoderLoadOptions::bf16(128, 1).with_dflash(Some(dfly_dir.path()));
+        let mut cuda_df =
+            siphon_runtime::decoder_engine::GenericCudaDecoderModel::load_with_options(
+                target_dir.path(),
+                df_opts,
+            )
+            .expect("load hy41+DFly2.1 CUDA");
+        let cuda_draft = verify_dfly2_greedy_equivalence(
+            "hy_v4_flash+DFly2.1/CUDA",
+            &mut cuda_df,
+            &prompt,
+            &ref_tokens,
+            &mut cpu,
+        );
+        let logit_diff = max_abs_diff(&cpu_draft.draft_logits, &cuda_draft.draft_logits);
+        let conf_diff = max_abs_diff(&cpu_draft.confidences, &cuda_draft.confidences);
+        assert!(
+            logit_diff < 8e-2,
+            "[hy_v4_flash+DFly2.1/CUDA] draft logits diverged from CPU (max_diff={logit_diff:.5})"
+        );
+        assert!(
+            conf_diff < 5e-2,
+            "[hy_v4_flash+DFly2.1/CUDA] confidence head diverged from CPU (max_diff={conf_diff:.5})"
+        );
     }
 }

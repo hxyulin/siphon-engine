@@ -90,6 +90,18 @@ pub(super) struct GenericCudaKernels {
     mamba2_conv1d_silu: Option<CudaFunction>,
     mamba2_ssd_scan: Option<CudaFunction>,
     mamba_rmsnorm_gated: Option<CudaFunction>,
+    ihc_pre_mix_bf16: Option<CudaFunction>,
+    ihc_post_inject_bf16: Option<CudaFunction>,
+    compressed_indexer_key_pool_f32: Option<CudaFunction>,
+    compressed_indexer_group_score_f32: Option<CudaFunction>,
+    attn_sigmoid_gate_bf16: Option<CudaFunction>,
+    gemm_fp8_b128_bf16: Option<CudaFunction>,
+    gemm_int4_g128_bf16: Option<CudaFunction>,
+    moe_int4_g128_gate_up_swiglu_bf16: Option<CudaFunction>,
+    moe_int4_g128_down_combine_bf16: Option<CudaFunction>,
+    dfly_mtp_fusion_bf16: Option<CudaFunction>,
+    dfly_slot_scale_residual_bf16: Option<CudaFunction>,
+    mla_sparse_kv_share_attn_sink_bf16: Option<CudaFunction>,
     pub(super) dflash: Option<DflashCudaKernels>,
 }
 
@@ -210,6 +222,18 @@ impl GenericCudaKernels {
             mamba2_conv1d_silu: opt("laminar_mamba2_conv1d_silu")?,
             mamba2_ssd_scan: opt("laminar_mamba2_ssd_scan")?,
             mamba_rmsnorm_gated: opt("laminar_mamba_rmsnorm_gated_bf16")?,
+            ihc_pre_mix_bf16: opt("laminar_ihc_pre_mix_bf16")?,
+            ihc_post_inject_bf16: opt("laminar_ihc_post_inject_bf16")?,
+            compressed_indexer_key_pool_f32: opt("laminar_compressed_indexer_key_pool_f32")?,
+            compressed_indexer_group_score_f32: opt("laminar_compressed_indexer_group_score_f32")?,
+            attn_sigmoid_gate_bf16: opt("laminar_attn_sigmoid_gate_bf16")?,
+            gemm_fp8_b128_bf16: opt("laminar_gemm_fp8_b128_bf16")?,
+            gemm_int4_g128_bf16: opt("laminar_gemm_int4_g128_bf16")?,
+            moe_int4_g128_gate_up_swiglu_bf16: opt("laminar_moe_int4_g128_gate_up_swiglu_bf16")?,
+            moe_int4_g128_down_combine_bf16: opt("laminar_moe_int4_g128_down_combine_bf16")?,
+            dfly_mtp_fusion_bf16: opt("laminar_dfly_mtp_fusion_bf16")?,
+            dfly_slot_scale_residual_bf16: opt("laminar_dfly_slot_scale_residual_bf16")?,
+            mla_sparse_kv_share_attn_sink_bf16: opt("laminar_mla_sparse_kv_share_attn_sink_bf16")?,
             dflash,
             _module: module,
         })
@@ -248,6 +272,24 @@ impl GenericCudaKernels {
             KernelId::DflashAttnBf16 => self.dflash.as_ref().map(|d| &d.dflash_attn_bf16),
             KernelId::DflashTopkVocab => self.dflash.as_ref().map(|d| &d.dflash_topk_vocab),
             KernelId::SampleTopkpDflashF32 => self.dflash.as_ref().map(|d| &d.sample_topkp_dflash),
+            KernelId::IhcPreMixBf16 => self.ihc_pre_mix_bf16.as_ref(),
+            KernelId::IhcPostInjectBf16 => self.ihc_post_inject_bf16.as_ref(),
+            KernelId::CompressedIndexerKeyPoolF32 => self.compressed_indexer_key_pool_f32.as_ref(),
+            KernelId::CompressedIndexerGroupScoreF32 => {
+                self.compressed_indexer_group_score_f32.as_ref()
+            }
+            KernelId::AttnSigmoidGateBf16 => self.attn_sigmoid_gate_bf16.as_ref(),
+            KernelId::GemmFp8B128Bf16 => self.gemm_fp8_b128_bf16.as_ref(),
+            KernelId::GemmInt4G128Bf16 => self.gemm_int4_g128_bf16.as_ref(),
+            KernelId::MoeInt4G128GateUpSwigluBf16 => {
+                self.moe_int4_g128_gate_up_swiglu_bf16.as_ref()
+            }
+            KernelId::MoeInt4G128DownCombineBf16 => self.moe_int4_g128_down_combine_bf16.as_ref(),
+            KernelId::DflyMtpFusionBf16 => self.dfly_mtp_fusion_bf16.as_ref(),
+            KernelId::DflySlotScaleResidualBf16 => self.dfly_slot_scale_residual_bf16.as_ref(),
+            KernelId::MlaSparseKvShareAttnSinkBf16 => {
+                self.mla_sparse_kv_share_attn_sink_bf16.as_ref()
+            }
             KernelId::GqaAttnBf16Splitk
             | KernelId::GqaAttnBf16BatchedSplitk
             | KernelId::MoeRouterSoftmaxTopk
