@@ -26,6 +26,14 @@ use crate::linear_weights::{
     LinearWeight, StackedExpertWeights,
 };
 
+/// Next iHC pre-mix target fused directly onto the preceding sub-block's post-inject kernel.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum IhcPreMixTarget {
+    LayerAttn(usize),
+    LayerFfn(usize),
+    Head,
+}
+
 impl<B: DeviceBuffer> DecoderState<B> {
     /// Expands `[n_toks, H]` BF16 embeddings in `self.residual` across `num_streams` into
     /// `self.ihc_streams` (`[n_toks, num_streams, H]` BF16) via async `copy_dtod` (zero CPU sync)
@@ -131,6 +139,71 @@ impl<B: DeviceBuffer> DecoderState<B> {
             0,
             &a,
         )
+    }
+
+    /// Runs fused `laminar_ihc_post_inject_pre_mix_bf16`, updating `self.ihc_streams` in-place
+    /// with `self.normed` or `self.sub_out` weighted by `self.ihc_post`, and immediately writing
+    /// the next sub-block's pre-mixed `[n_toks, H]` into `self.residual` and next post-gates into
+    /// `self.ihc_post_alt` (then swapping `ihc_post <-> ihc_post_alt` for zero pointer aliasing).
+    pub(super) fn run_ihc_post_inject_pre_mix<D: DeviceDriver<Buf = B>>(
+        &mut self,
+        driver: &mut D,
+        next_target: IhcPreMixTarget,
+        n_toks: usize,
+        from_normed: bool,
+        rms_eps: f32,
+    ) -> Result<()> {
+        let ResidualSpec::Ihc {
+            streams,
+            eps: hc_eps,
+            magnitude: hc_mag,
+        } = self.spec.residual
+        else {
+            unreachable!("validated Ihc residual");
+        };
+        let hc = match next_target {
+            IhcPreMixTarget::LayerAttn(l) => self.layers[l]
+                .attn_ihc
+                .as_ref()
+                .context("fused iHC target missing attn_ihc")?,
+            IhcPreMixTarget::LayerFfn(l) => self.layers[l]
+                .ffn_ihc
+                .as_ref()
+                .context("fused iHC target missing ffn_ihc")?,
+            IhcPreMixTarget::Head => self
+                .hc_head
+                .as_ref()
+                .context("fused iHC target missing hc_head")?,
+        };
+        let block_out = if from_normed {
+            &self.normed
+        } else {
+            &self.sub_out
+        };
+        let mut a = KernelArgs::new();
+        a.buf(&self.ihc_streams)
+            .buf(block_out)
+            .buf(&self.ihc_post)
+            .buf(&hc.fn_w)
+            .buf(&hc.base)
+            .buf(&hc.scale)
+            .buf(&self.residual)
+            .buf(&self.ihc_post_alt)
+            .u32(n_toks as u32)
+            .u32(streams as u32)
+            .u32(self.spec.hidden as u32)
+            .f32(rms_eps)
+            .f32(hc_eps)
+            .f32(hc_mag);
+        driver.launch_kernel(
+            KernelId::IhcPostInjectPreMixBf16,
+            [n_toks as u32, 1, 1],
+            [256, 1, 1],
+            0,
+            &a,
+        )?;
+        std::mem::swap(&mut self.ihc_post, &mut self.ihc_post_alt);
+        Ok(())
     }
 
     /// Collapses `self.ihc_streams` into `self.residual` via `hc_head` using `laminar_ihc_pre_mix_bf16`.
@@ -379,7 +452,7 @@ impl<B: DeviceBuffer> DecoderState<B> {
                     [
                         (kv_lora_rank as u32).div_ceil(4),
                         n_q as u32,
-                        (n_toks as u32).div_ceil(4),
+                        (n_toks as u32).div_ceil(8),
                     ],
                     [128, 1, 1],
                     0,
@@ -603,7 +676,7 @@ impl<B: DeviceBuffer> DecoderState<B> {
                     [
                         (v_head_dim as u32).div_ceil(4),
                         n_q as u32,
-                        (n_toks as u32).div_ceil(4),
+                        (n_toks as u32).div_ceil(8),
                     ],
                     [128, 1, 1],
                     0,
@@ -1180,7 +1253,7 @@ impl<B: DeviceBuffer> DecoderState<B> {
                 [
                     (kv_lora_rank as u32).div_ceil(4),
                     n_q as u32,
-                    (n_toks as u32).div_ceil(4),
+                    (n_toks as u32).div_ceil(8),
                 ],
                 [128, 1, 1],
                 0,
@@ -1327,7 +1400,7 @@ impl<B: DeviceBuffer> DecoderState<B> {
                 [
                     (v_head_dim as u32).div_ceil(4),
                     n_q as u32,
-                    (n_toks as u32).div_ceil(4),
+                    (n_toks as u32).div_ceil(8),
                 ],
                 [128, 1, 1],
                 0,
@@ -1877,51 +1950,143 @@ impl<B: DeviceBuffer> DecoderState<B> {
                         ..
                     },
                 ) => {
-                    let mut gu_args = KernelArgs::new();
-                    gu_args
-                        .buf(exp_in_buf)
-                        .buf(gu_p)
-                        .buf(gu_s)
-                        .buf(&self.moe_topk_ids)
-                        .buf(&self.moe_expert_hidden)
-                        .u32(n_toks as u32)
-                        .u32(top_k as u32)
-                        .u32(exp_in_dim as u32)
-                        .u32(expert_intermediate_size as u32)
-                        .u32(num_experts as u32)
-                        .f32(swiglu_limit);
-                    driver.launch_kernel(
-                        KernelId::MoeInt4G128GateUpSwigluBf16,
-                        [
-                            (expert_intermediate_size as u32).div_ceil(4),
-                            top_k as u32,
-                            n_toks as u32,
-                        ],
-                        [128, 1, 1],
-                        0,
-                        &gu_args,
-                    )?;
+                    let use_csr = n_toks >= 2
+                        && num_experts <= 512
+                        && driver.has_kernel(KernelId::MoeCsrGroupU32)
+                        && driver.has_kernel(KernelId::MoeInt4G128GateUpSwigluCsrBf16)
+                        && driver.has_kernel(KernelId::MoeInt4G128DownCsrBf16)
+                        && driver.has_kernel(KernelId::MoeWeightedCombineBf16)
+                        && n_toks * top_k * exp_in_dim * 2 <= self.moe_down_out.byte_len();
+                    if use_csr {
+                        let total_slots = (n_toks * top_k) as u32;
+                        let max_unique = (n_toks * top_k).min(num_experts).max(1) as u32;
+                        let mut cg = KernelArgs::new();
+                        cg.buf(&self.moe_topk_ids)
+                            .buf(&self.moe_csr_unique)
+                            .buf(&self.moe_csr_offsets)
+                            .buf(&self.moe_csr_sorted)
+                            .buf(&self.moe_csr_num_unique)
+                            .u32(total_slots)
+                            .u32(num_experts as u32);
+                        driver.launch_kernel(
+                            KernelId::MoeCsrGroupU32,
+                            [1, 1, 1],
+                            [256, 1, 1],
+                            0,
+                            &cg,
+                        )?;
 
-                    let mut dn_args = KernelArgs::new();
-                    dn_args
-                        .buf(&self.moe_expert_hidden)
-                        .buf(dn_p)
-                        .buf(dn_s)
-                        .buf(&self.moe_topk_ids)
-                        .buf(&self.moe_topk_weights)
-                        .buf(exp_out_buf)
-                        .u32(n_toks as u32)
-                        .u32(top_k as u32)
-                        .u32(exp_in_dim as u32)
-                        .u32(expert_intermediate_size as u32)
-                        .u32(num_experts as u32);
-                    driver.launch_kernel(
-                        KernelId::MoeInt4G128DownCombineBf16,
-                        [(exp_in_dim as u32).div_ceil(4), n_toks as u32, 1],
-                        [128, 1, 1],
-                        0,
-                        &dn_args,
-                    )?;
+                        let mut gu_args = KernelArgs::new();
+                        gu_args
+                            .buf(exp_in_buf)
+                            .buf(gu_p)
+                            .buf(gu_s)
+                            .buf(&self.moe_csr_unique)
+                            .buf(&self.moe_csr_offsets)
+                            .buf(&self.moe_csr_sorted)
+                            .buf(&self.moe_csr_num_unique)
+                            .buf(&self.moe_expert_hidden)
+                            .u32(n_toks as u32)
+                            .u32(top_k as u32)
+                            .u32(exp_in_dim as u32)
+                            .u32(expert_intermediate_size as u32)
+                            .u32(num_experts as u32)
+                            .f32(swiglu_limit);
+                        driver.launch_kernel(
+                            KernelId::MoeInt4G128GateUpSwigluCsrBf16,
+                            [(expert_intermediate_size as u32).div_ceil(4), max_unique, 1],
+                            [128, 1, 1],
+                            0,
+                            &gu_args,
+                        )?;
+
+                        let mut dn_args = KernelArgs::new();
+                        dn_args
+                            .buf(&self.moe_expert_hidden)
+                            .buf(dn_p)
+                            .buf(dn_s)
+                            .buf(&self.moe_csr_unique)
+                            .buf(&self.moe_csr_offsets)
+                            .buf(&self.moe_csr_sorted)
+                            .buf(&self.moe_csr_num_unique)
+                            .buf(&self.moe_down_out)
+                            .u32(n_toks as u32)
+                            .u32(top_k as u32)
+                            .u32(exp_in_dim as u32)
+                            .u32(expert_intermediate_size as u32)
+                            .u32(num_experts as u32);
+                        driver.launch_kernel(
+                            KernelId::MoeInt4G128DownCsrBf16,
+                            [(exp_in_dim as u32).div_ceil(4), max_unique, 1],
+                            [128, 1, 1],
+                            0,
+                            &dn_args,
+                        )?;
+
+                        let mut wc_args = KernelArgs::new();
+                        wc_args
+                            .buf(&self.moe_down_out)
+                            .buf(&self.moe_topk_ids)
+                            .buf(&self.moe_topk_weights)
+                            .buf(exp_out_buf)
+                            .u32(n_toks as u32)
+                            .u32(top_k as u32)
+                            .u32(exp_in_dim as u32)
+                            .u32(num_experts as u32);
+                        driver.launch_kernel(
+                            KernelId::MoeWeightedCombineBf16,
+                            [(exp_in_dim as u32).div_ceil(256), n_toks as u32, 1],
+                            [256, 1, 1],
+                            0,
+                            &wc_args,
+                        )?;
+                    } else {
+                        let mut gu_args = KernelArgs::new();
+                        gu_args
+                            .buf(exp_in_buf)
+                            .buf(gu_p)
+                            .buf(gu_s)
+                            .buf(&self.moe_topk_ids)
+                            .buf(&self.moe_expert_hidden)
+                            .u32(n_toks as u32)
+                            .u32(top_k as u32)
+                            .u32(exp_in_dim as u32)
+                            .u32(expert_intermediate_size as u32)
+                            .u32(num_experts as u32)
+                            .f32(swiglu_limit);
+                        driver.launch_kernel(
+                            KernelId::MoeInt4G128GateUpSwigluBf16,
+                            [
+                                (expert_intermediate_size as u32).div_ceil(4),
+                                top_k as u32,
+                                n_toks as u32,
+                            ],
+                            [128, 1, 1],
+                            0,
+                            &gu_args,
+                        )?;
+
+                        let mut dn_args = KernelArgs::new();
+                        dn_args
+                            .buf(&self.moe_expert_hidden)
+                            .buf(dn_p)
+                            .buf(dn_s)
+                            .buf(&self.moe_topk_ids)
+                            .buf(&self.moe_topk_weights)
+                            .buf(exp_out_buf)
+                            .u32(n_toks as u32)
+                            .u32(top_k as u32)
+                            .u32(exp_in_dim as u32)
+                            .u32(expert_intermediate_size as u32)
+                            .u32(num_experts as u32);
+                        driver.launch_kernel(
+                            KernelId::MoeInt4G128DownCombineBf16,
+                            [(exp_in_dim as u32).div_ceil(4), n_toks as u32, 1],
+                            [128, 1, 1],
+                            0,
+                            &dn_args,
+                        )?;
+                    }
                 }
                 _ => bail!(
                     "{} Hy4.1 MoE requires 3D Int4G128 expert slabs on GPU",

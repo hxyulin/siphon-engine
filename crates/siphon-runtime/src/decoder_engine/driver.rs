@@ -268,14 +268,19 @@ pub enum KernelId {
     // Hy4.1-flash-INT4 & DFly2.1 canonical kernels
     IhcPreMixBf16,
     IhcPostInjectBf16,
+    IhcPostInjectPreMixBf16,
     CompressedIndexerKeyPoolF32,
     CompressedIndexerGroupScoreF32,
     AttnSigmoidGateBf16,
     GemmFp8B128Bf16,
     GemmInt4G128Bf16,
     BmmStridedBf16,
+    MoeCsrGroupU32,
     MoeInt4G128GateUpSwigluBf16,
     MoeInt4G128DownCombineBf16,
+    MoeInt4G128GateUpSwigluCsrBf16,
+    MoeInt4G128DownCsrBf16,
+    MoeWeightedCombineBf16,
     DflyMtpFusionBf16,
     DflySlotScaleResidualBf16,
     MlaSparseKvShareAttnSinkBf16,
@@ -329,14 +334,19 @@ impl KernelId {
             Self::SampleTopkpDflashF32 => "laminar_sample_topkp_dflash_f32",
             Self::IhcPreMixBf16 => "laminar_ihc_pre_mix_bf16",
             Self::IhcPostInjectBf16 => "laminar_ihc_post_inject_bf16",
+            Self::IhcPostInjectPreMixBf16 => "laminar_ihc_post_inject_pre_mix_bf16",
             Self::CompressedIndexerKeyPoolF32 => "laminar_compressed_indexer_key_pool_f32",
             Self::CompressedIndexerGroupScoreF32 => "laminar_compressed_indexer_group_score_f32",
             Self::AttnSigmoidGateBf16 => "laminar_attn_sigmoid_gate_bf16",
             Self::GemmFp8B128Bf16 => "laminar_gemm_fp8_b128_bf16",
             Self::GemmInt4G128Bf16 => "laminar_gemm_int4_g128_bf16",
             Self::BmmStridedBf16 => "laminar_bmm_strided_bf16",
+            Self::MoeCsrGroupU32 => "laminar_moe_csr_group_u32",
             Self::MoeInt4G128GateUpSwigluBf16 => "laminar_moe_int4_g128_gate_up_swiglu_bf16",
             Self::MoeInt4G128DownCombineBf16 => "laminar_moe_int4_g128_down_combine_bf16",
+            Self::MoeInt4G128GateUpSwigluCsrBf16 => "laminar_moe_int4_g128_gate_up_swiglu_csr_bf16",
+            Self::MoeInt4G128DownCsrBf16 => "laminar_moe_int4_g128_down_csr_bf16",
+            Self::MoeWeightedCombineBf16 => "laminar_moe_weighted_combine_bf16",
             Self::DflyMtpFusionBf16 => "laminar_dfly_mtp_fusion_bf16",
             Self::DflySlotScaleResidualBf16 => "laminar_dfly_slot_scale_residual_bf16",
             Self::MlaSparseKvShareAttnSinkBf16 => "laminar_mla_sparse_kv_share_attn_sink_bf16",
@@ -1091,9 +1101,14 @@ pub trait DeviceDriver: Sized {
             .u32(m as u32)
             .u32(n as u32)
             .u32(k as u32);
+        let grid_x = if m == 1 {
+            (n as u32).div_ceil(16)
+        } else {
+            (n as u32).div_ceil(4)
+        };
         self.launch_kernel(
             KernelId::GemmFp8B128Bf16,
-            [(n as u32).div_ceil(4), (m as u32).div_ceil(4), 1],
+            [grid_x, (m as u32).div_ceil(8), 1],
             [128, 1, 1],
             0,
             &a,

@@ -226,6 +226,11 @@ struct GenericMetalPipelines {
     indexer_tok_k_append_f32: Option<MetalPipeline>,
     compressed_indexer_key_pool_rope_f32: Option<MetalPipeline>,
     engram_gated_residual_bf16: Option<MetalPipeline>,
+    ihc_post_inject_pre_mix_bf16: Option<MetalPipeline>,
+    moe_csr_group_u32: Option<MetalPipeline>,
+    moe_int4_g128_gate_up_swiglu_csr_bf16: Option<MetalPipeline>,
+    moe_int4_g128_down_csr_bf16: Option<MetalPipeline>,
+    moe_weighted_combine_bf16: Option<MetalPipeline>,
     dflash: Option<DflashMetalPipelines>,
 }
 
@@ -246,7 +251,7 @@ impl GenericMetalPipelines {
             .weight_precisions
             .contains(&CanonicalWeightPrecision::Nvfp4W4A16);
 
-        let all_specs: [(&str, u32, u32, bool); 48] = [
+        let all_specs: [(&str, u32, u32, bool); 53] = [
             (
                 "laminar_rmsnorm_bf16",
                 0,
@@ -390,6 +395,11 @@ impl GenericMetalPipelines {
             ("laminar_indexer_tok_k_append_f32", 0, 0, false),
             ("laminar_compressed_indexer_key_pool_rope_f32", 0, 0, false),
             ("laminar_engram_gated_residual_bf16", 0, 0, false),
+            ("laminar_ihc_post_inject_pre_mix_bf16", 0, 0, false),
+            ("laminar_moe_csr_group_u32", 0, 0, false),
+            ("laminar_moe_int4_g128_gate_up_swiglu_csr_bf16", 0, 0, false),
+            ("laminar_moe_int4_g128_down_csr_bf16", 0, 0, false),
+            ("laminar_moe_weighted_combine_bf16", 0, 0, false),
         ];
         let active_indices: Vec<usize> = all_specs
             .iter()
@@ -422,7 +432,7 @@ impl GenericMetalPipelines {
             Ok((base_pipes, nvfp4, dflash))
         })?;
 
-        let mut slots: [Option<MetalPipeline>; 48] = std::array::from_fn(|_| None);
+        let mut slots: Vec<Option<MetalPipeline>> = (0..all_specs.len()).map(|_| None).collect();
         for (idx, pipe) in active_indices.into_iter().zip(compiled_base) {
             slots[idx] = Some(pipe);
         }
@@ -481,6 +491,11 @@ impl GenericMetalPipelines {
             indexer_tok_k_append_f32: next(),
             compressed_indexer_key_pool_rope_f32: next(),
             engram_gated_residual_bf16: next(),
+            ihc_post_inject_pre_mix_bf16: next(),
+            moe_csr_group_u32: next(),
+            moe_int4_g128_gate_up_swiglu_csr_bf16: next(),
+            moe_int4_g128_down_csr_bf16: next(),
+            moe_weighted_combine_bf16: next(),
             nvfp4,
             dflash,
             lib,
@@ -554,6 +569,13 @@ impl GenericMetalPipelines {
                 self.compressed_indexer_key_pool_rope_f32.as_ref()
             }
             KernelId::EngramGatedResidualBf16 => self.engram_gated_residual_bf16.as_ref(),
+            KernelId::IhcPostInjectPreMixBf16 => self.ihc_post_inject_pre_mix_bf16.as_ref(),
+            KernelId::MoeCsrGroupU32 => self.moe_csr_group_u32.as_ref(),
+            KernelId::MoeInt4G128GateUpSwigluCsrBf16 => {
+                self.moe_int4_g128_gate_up_swiglu_csr_bf16.as_ref()
+            }
+            KernelId::MoeInt4G128DownCsrBf16 => self.moe_int4_g128_down_csr_bf16.as_ref(),
+            KernelId::MoeWeightedCombineBf16 => self.moe_weighted_combine_bf16.as_ref(),
             KernelId::MoeRouterSoftmaxTopk | KernelId::SampleTopkpDflashF32 => None,
         }
     }

@@ -355,6 +355,11 @@ struct GenericRocmKernels {
     indexer_tok_k_append_f32: Option<HipFunction>,
     compressed_indexer_key_pool_rope_f32: Option<HipFunction>,
     engram_gated_residual_bf16: Option<HipFunction>,
+    ihc_post_inject_pre_mix_bf16: Option<HipFunction>,
+    moe_csr_group_u32: Option<HipFunction>,
+    moe_int4_g128_gate_up_swiglu_csr_bf16: Option<HipFunction>,
+    moe_int4_g128_down_csr_bf16: Option<HipFunction>,
+    moe_weighted_combine_bf16: Option<HipFunction>,
     dflash: Option<DflashRocmKernels>,
 }
 
@@ -588,6 +593,14 @@ impl GenericRocmKernels {
                 "laminar_compressed_indexer_key_pool_rope_f32",
             )?,
             engram_gated_residual_bf16: opt(rt, "laminar_engram_gated_residual_bf16")?,
+            ihc_post_inject_pre_mix_bf16: opt(rt, "laminar_ihc_post_inject_pre_mix_bf16")?,
+            moe_csr_group_u32: opt(rt, "laminar_moe_csr_group_u32")?,
+            moe_int4_g128_gate_up_swiglu_csr_bf16: opt(
+                rt,
+                "laminar_moe_int4_g128_gate_up_swiglu_csr_bf16",
+            )?,
+            moe_int4_g128_down_csr_bf16: opt(rt, "laminar_moe_int4_g128_down_csr_bf16")?,
+            moe_weighted_combine_bf16: opt(rt, "laminar_moe_weighted_combine_bf16")?,
             dflash,
         })
     }
@@ -656,6 +669,11 @@ impl GenericRocmKernels {
             KernelId::IndexerTokKAppendF32 => self.indexer_tok_k_append_f32,
             KernelId::CompressedIndexerKeyPoolRopeF32 => self.compressed_indexer_key_pool_rope_f32,
             KernelId::EngramGatedResidualBf16 => self.engram_gated_residual_bf16,
+            KernelId::IhcPostInjectPreMixBf16 => self.ihc_post_inject_pre_mix_bf16,
+            KernelId::MoeCsrGroupU32 => self.moe_csr_group_u32,
+            KernelId::MoeInt4G128GateUpSwigluCsrBf16 => self.moe_int4_g128_gate_up_swiglu_csr_bf16,
+            KernelId::MoeInt4G128DownCsrBf16 => self.moe_int4_g128_down_csr_bf16,
+            KernelId::MoeWeightedCombineBf16 => self.moe_weighted_combine_bf16,
             KernelId::EmbedNvfp4Bf16
             | KernelId::MoeRouterGroupTopk
             | KernelId::DflashPackTaps

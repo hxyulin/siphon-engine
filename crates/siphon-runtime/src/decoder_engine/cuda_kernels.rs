@@ -108,6 +108,11 @@ pub(super) struct GenericCudaKernels {
     indexer_tok_k_append_f32: Option<CudaFunction>,
     compressed_indexer_key_pool_rope_f32: Option<CudaFunction>,
     engram_gated_residual_bf16: Option<CudaFunction>,
+    ihc_post_inject_pre_mix_bf16: Option<CudaFunction>,
+    moe_csr_group_u32: Option<CudaFunction>,
+    moe_int4_g128_gate_up_swiglu_csr_bf16: Option<CudaFunction>,
+    moe_int4_g128_down_csr_bf16: Option<CudaFunction>,
+    moe_weighted_combine_bf16: Option<CudaFunction>,
     pub(super) dflash: Option<DflashCudaKernels>,
 }
 
@@ -248,6 +253,13 @@ impl GenericCudaKernels {
                 "laminar_compressed_indexer_key_pool_rope_f32",
             )?,
             engram_gated_residual_bf16: opt("laminar_engram_gated_residual_bf16")?,
+            ihc_post_inject_pre_mix_bf16: opt("laminar_ihc_post_inject_pre_mix_bf16")?,
+            moe_csr_group_u32: opt("laminar_moe_csr_group_u32")?,
+            moe_int4_g128_gate_up_swiglu_csr_bf16: opt(
+                "laminar_moe_int4_g128_gate_up_swiglu_csr_bf16",
+            )?,
+            moe_int4_g128_down_csr_bf16: opt("laminar_moe_int4_g128_down_csr_bf16")?,
+            moe_weighted_combine_bf16: opt("laminar_moe_weighted_combine_bf16")?,
             dflash,
             _module: module,
         })
@@ -312,6 +324,13 @@ impl GenericCudaKernels {
                 self.compressed_indexer_key_pool_rope_f32.as_ref()
             }
             KernelId::EngramGatedResidualBf16 => self.engram_gated_residual_bf16.as_ref(),
+            KernelId::IhcPostInjectPreMixBf16 => self.ihc_post_inject_pre_mix_bf16.as_ref(),
+            KernelId::MoeCsrGroupU32 => self.moe_csr_group_u32.as_ref(),
+            KernelId::MoeInt4G128GateUpSwigluCsrBf16 => {
+                self.moe_int4_g128_gate_up_swiglu_csr_bf16.as_ref()
+            }
+            KernelId::MoeInt4G128DownCsrBf16 => self.moe_int4_g128_down_csr_bf16.as_ref(),
+            KernelId::MoeWeightedCombineBf16 => self.moe_weighted_combine_bf16.as_ref(),
             KernelId::GqaAttnBf16Splitk
             | KernelId::GqaAttnBf16BatchedSplitk
             | KernelId::MoeRouterSoftmaxTopk

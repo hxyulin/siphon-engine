@@ -521,7 +521,7 @@ impl<B: DeviceBuffer> Dfly2UnifiedState<B> {
                 [
                     (cfg.kv_lora_rank as u32).div_ceil(4),
                     n_q as u32,
-                    (b as u32).div_ceil(4),
+                    (b as u32).div_ceil(8),
                 ],
                 [128, 1, 1],
                 0,
@@ -568,7 +568,7 @@ impl<B: DeviceBuffer> Dfly2UnifiedState<B> {
                 [
                     (cfg.v_head_dim as u32).div_ceil(4),
                     n_q as u32,
-                    (b as u32).div_ceil(4),
+                    (b as u32).div_ceil(8),
                 ],
                 [128, 1, 1],
                 0,

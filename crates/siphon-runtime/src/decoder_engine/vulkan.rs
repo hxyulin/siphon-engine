@@ -154,6 +154,11 @@ struct GenericVulkanPipelines {
     indexer_tok_k_append_f32: Option<VulkanPipeline>,
     compressed_indexer_key_pool_rope_f32: Option<VulkanPipeline>,
     engram_gated_residual_bf16: Option<VulkanPipeline>,
+    ihc_post_inject_pre_mix_bf16: Option<VulkanPipeline>,
+    moe_csr_group_u32: Option<VulkanPipeline>,
+    moe_int4_g128_gate_up_swiglu_csr_bf16: Option<VulkanPipeline>,
+    moe_int4_g128_down_csr_bf16: Option<VulkanPipeline>,
+    moe_weighted_combine_bf16: Option<VulkanPipeline>,
 }
 
 fn compile_named(
@@ -371,6 +376,35 @@ impl GenericVulkanPipelines {
                 10,
                 16,
             )?,
+            ihc_post_inject_pre_mix_bf16: compile_opt(
+                rt,
+                &shaders,
+                "laminar_ihc_post_inject_pre_mix_bf16",
+                8,
+                24,
+            )?,
+            moe_csr_group_u32: compile_opt(rt, &shaders, "laminar_moe_csr_group_u32", 5, 8)?,
+            moe_int4_g128_gate_up_swiglu_csr_bf16: compile_opt(
+                rt,
+                &shaders,
+                "laminar_moe_int4_g128_gate_up_swiglu_csr_bf16",
+                8,
+                24,
+            )?,
+            moe_int4_g128_down_csr_bf16: compile_opt(
+                rt,
+                &shaders,
+                "laminar_moe_int4_g128_down_csr_bf16",
+                8,
+                20,
+            )?,
+            moe_weighted_combine_bf16: compile_opt(
+                rt,
+                &shaders,
+                "laminar_moe_weighted_combine_bf16",
+                4,
+                16,
+            )?,
         })
     }
 
@@ -420,6 +454,13 @@ impl GenericVulkanPipelines {
                 self.compressed_indexer_key_pool_rope_f32.as_ref()
             }
             KernelId::EngramGatedResidualBf16 => self.engram_gated_residual_bf16.as_ref(),
+            KernelId::IhcPostInjectPreMixBf16 => self.ihc_post_inject_pre_mix_bf16.as_ref(),
+            KernelId::MoeCsrGroupU32 => self.moe_csr_group_u32.as_ref(),
+            KernelId::MoeInt4G128GateUpSwigluCsrBf16 => {
+                self.moe_int4_g128_gate_up_swiglu_csr_bf16.as_ref()
+            }
+            KernelId::MoeInt4G128DownCsrBf16 => self.moe_int4_g128_down_csr_bf16.as_ref(),
+            KernelId::MoeWeightedCombineBf16 => self.moe_weighted_combine_bf16.as_ref(),
             _ => None,
         }
     }

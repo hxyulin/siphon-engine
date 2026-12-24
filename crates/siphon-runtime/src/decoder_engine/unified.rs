@@ -246,10 +246,17 @@ pub(super) struct DecoderState<B> {
     pub(super) moe_shared_out: B,
     pub(super) moe_latent_in: B,
     pub(super) moe_latent_out: B,
+    pub(super) moe_csr_unique: B,
+    pub(super) moe_csr_offsets: B,
+    pub(super) moe_csr_sorted: B,
+    pub(super) moe_csr_num_unique: B,
+    pub(super) moe_down_out: B,
     pub(super) wide_streams: B,
     pub(super) wide_normed2: B,
     pub(super) ihc_streams: B,
     pub(super) ihc_post: B,
+    pub(super) ihc_post_alt: B,
+    pub(super) ihc_attn_pre_mixed: bool,
     pub(super) mla_q_resid: B,
     pub(super) mla_kv_a: B,
     pub(super) mla_q_abs: B,
@@ -416,10 +423,47 @@ impl<D: DeviceDriver> LaminarDecoderBackend<D> {
         let moe_shared_out = driver.alloc_zeros(scratch.moe_shared_bytes)?;
         let moe_latent_in = driver.alloc_zeros(scratch.moe_latent_bytes)?;
         let moe_latent_out = driver.alloc_zeros(scratch.moe_latent_bytes)?;
+        let max_csr_exp = spec
+            .layers
+            .iter()
+            .filter_map(|l| match l.ffn {
+                Some(siphon::FfnSpec::Moe { num_experts, .. }) => Some(num_experts),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0)
+            .min(512);
+        let max_moe_exp_in = spec
+            .layers
+            .iter()
+            .filter_map(|l| match l.ffn {
+                Some(siphon::FfnSpec::Moe { latent_dim, .. }) => {
+                    Some(latent_dim.unwrap_or(spec.hidden))
+                }
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
+        let max_csr_top_k = spec
+            .layers
+            .iter()
+            .filter_map(|l| match l.ffn {
+                Some(siphon::FfnSpec::Moe { top_k, .. }) => Some(top_k),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
+        let moe_csr_unique = driver.alloc_zeros((max_csr_exp * 4).max(min_b))?;
+        let moe_csr_offsets = driver.alloc_zeros(((max_csr_exp + 1) * 4).max(min_b))?;
+        let moe_csr_sorted = driver.alloc_zeros(scratch.moe_topk_bytes)?;
+        let moe_csr_num_unique = driver.alloc_zeros(min_b)?;
+        let moe_down_out =
+            driver.alloc_zeros((max_chunk * max_csr_top_k * max_moe_exp_in * 2).max(min_b))?;
         let wide_streams = driver.alloc_zeros(scratch.wide_streams_bytes)?;
         let wide_normed2 = driver.alloc_zeros(scratch.wide_normed2_bytes)?;
         let ihc_streams = driver.alloc_zeros(scratch.ihc_streams_bytes)?;
         let ihc_post = driver.alloc_zeros(scratch.ihc_post_bytes)?;
+        let ihc_post_alt = driver.alloc_zeros(scratch.ihc_post_bytes)?;
         let mla_q_resid = driver.alloc_zeros(scratch.mla_q_resid_bytes)?;
         let mla_kv_a = driver.alloc_zeros(scratch.mla_kv_a_bytes)?;
         let mla_q_abs = driver.alloc_zeros(scratch.mla_q_abs_bytes)?;
@@ -600,10 +644,17 @@ impl<D: DeviceDriver> LaminarDecoderBackend<D> {
             moe_shared_out,
             moe_latent_in,
             moe_latent_out,
+            moe_csr_unique,
+            moe_csr_offsets,
+            moe_csr_sorted,
+            moe_csr_num_unique,
+            moe_down_out,
             wide_streams,
             wide_normed2,
             ihc_streams,
             ihc_post,
+            ihc_post_alt,
+            ihc_attn_pre_mixed: false,
             mla_q_resid,
             mla_kv_a,
             mla_q_abs,
@@ -958,12 +1009,14 @@ impl<D: DeviceDriver> LaminarDecoderBackend<D> {
         // 3. Stage layer loop.
         let lctx = LinearCtx::default();
         let mut pre_normed_ready = false;
+        st.ihc_attn_pre_mixed = false;
         for local_l in 0..st.layers.len() {
             let global_l = st.stage.start_layer + local_l;
             if let Some(ref mut eng) = st.hy41_engram
                 && eng.has_layer(global_l)
             {
                 eng.apply_layer(driver, global_l, &mut st.ihc_streams, n_toks, lctx)?;
+                st.ihc_attn_pre_mixed = false;
             }
             pre_normed_ready = st.run_single_layer(
                 driver,
@@ -980,7 +1033,10 @@ impl<D: DeviceDriver> LaminarDecoderBackend<D> {
 
         // 3b. Multi-stream residual readout into `residual` (`Wide` or `Ihc`).
         if matches!(st.spec.residual, siphon::ResidualSpec::Ihc { .. }) && st.stage.has_lm_head {
-            st.run_ihc_head(driver, n_toks)?;
+            if !st.ihc_attn_pre_mixed {
+                st.run_ihc_head(driver, n_toks)?;
+            }
+            st.ihc_attn_pre_mixed = false;
         } else if num_streams > 1
             && let Some(final_read) = st.final_read_logit
         {
