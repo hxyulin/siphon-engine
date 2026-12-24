@@ -17,7 +17,7 @@ use super::{
     common::DeviceEmbedTable,
     dfly2_cpu::Dfly2DraftOutput,
     driver::{BufSlice, DeviceDriver, DriverAlloc, KernelArgs, KernelId, KvStorage, LinearCtx},
-    hy41_cpu::{apply_interleaved_rope_bf16_token, read_bf16_at, read_f32_at, write_bf16_at},
+    hy41_cpu::{read_bf16_at, read_f32_at, write_bf16_at},
     unified::{launch_add_inplace, launch_rmsnorm},
 };
 use crate::{
@@ -56,14 +56,15 @@ pub(super) struct Dfly2UnifiedState<B> {
     d_qa: B,
     d_qres: B,
     d_kv_a: B,
-    d_head_in: B,
-    d_head_out: B,
     d_q_abs: B,
     d_lat_out: B,
     d_attn: B,
     d_gate: B,
     d_gated: B,
-    host_kv_a_norms: Vec<Vec<f32>>,
+    /// Grow-on-demand shared compressed KV buffer `[ctx_len + b, latent_dim]` BF16.
+    d_shared_kv: B,
+    /// Grow-on-demand pre-uploaded per-layer top-K index slab `[num_layers, b * max_total_k]` i32.
+    d_draft_idx: B,
 }
 
 #[inline]
@@ -74,10 +75,6 @@ fn read_bf16_fast(bytes: &[u8], idx: usize) -> f32 {
 
 impl<B: DeviceBuffer> Dfly2UnifiedState<B> {
     /// Loads a `DFly2.1` drafter checkpoint onto `driver`.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "allocates all pre-sized block/MLA/logit-correction scratch buffers once at load time"
-    )]
     pub(super) fn load<D: DeviceDriver<Buf = B>>(driver: &mut D, dir: &Path) -> Result<Self> {
         let t0 = Instant::now();
         let spec = Dfly2Spec::load(dir)?;
@@ -125,25 +122,14 @@ impl<B: DeviceBuffer> Dfly2UnifiedState<B> {
         let d_qa = driver.alloc_zeros(b * qr * 2)?;
         let d_qres = driver.alloc_zeros(b * qr * 2)?;
         let d_kv_a = driver.alloc_zeros(b * latent_dim * 2)?;
-        let max_head_in = spec.qk_nope_head_dim.max(spec.kv_lora_rank);
-        let max_head_out = spec.kv_lora_rank.max(spec.v_head_dim);
-        let d_head_in = driver.alloc_zeros(n_q * b * max_head_in * 2)?;
-        let d_head_out = driver.alloc_zeros(n_q * b * max_head_out * 2)?;
         let d_q_abs = driver.alloc_zeros(b * n_q * latent_dim * 2)?;
         let d_lat_out = driver.alloc_zeros(b * n_q * spec.kv_lora_rank * 2)?;
         let d_attn = driver.alloc_zeros(b * n_q * spec.v_head_dim * 2)?;
         let d_gate = driver.alloc_zeros(b * n_q * spec.v_head_dim * 2)?;
         let d_gated = driver.alloc_zeros(b * n_q * spec.v_head_dim * 2)?;
-
-        let mut host_kv_a_norms = Vec::with_capacity(weights.layers.len());
-        for lw in &weights.layers {
-            let mut raw = vec![0u8; spec.kv_lora_rank * 2];
-            driver.copy_dtoh_sync(&lw.mla.kv_a_norm, 0, &mut raw)?;
-            let vals: Vec<f32> = (0..spec.kv_lora_rank)
-                .map(|i| read_bf16_fast(&raw, i))
-                .collect();
-            host_kv_a_norms.push(vals);
-        }
+        let d_shared_kv = driver.alloc_zeros((4096 + b) * latent_dim * 2)?;
+        let init_idx_stride = (spec.index_topk + b) * b * 4;
+        let d_draft_idx = driver.alloc_zeros(spec.num_layers * init_idx_stride.max(256))?;
         driver.sync()?;
 
         eprintln!(
@@ -185,14 +171,13 @@ impl<B: DeviceBuffer> Dfly2UnifiedState<B> {
             d_qa,
             d_qres,
             d_kv_a,
-            d_head_in,
-            d_head_out,
             d_q_abs,
             d_lat_out,
             d_attn,
             d_gate,
             d_gated,
-            host_kv_a_norms,
+            d_shared_kv,
+            d_draft_idx,
         })
     }
 
@@ -206,7 +191,6 @@ impl<B: DeviceBuffer> Dfly2UnifiedState<B> {
     #[expect(
         clippy::too_many_arguments,
         clippy::too_many_lines,
-        clippy::similar_names,
         reason = "full GPU DFly2.1 draft round: mtp_fusion -> shared-KV MLA layers -> logit_correction + confidence_head -> target lm_head"
     )]
     pub(super) fn draft_block<D: DeviceDriver<Buf = B>>(
@@ -220,6 +204,7 @@ impl<B: DeviceBuffer> Dfly2UnifiedState<B> {
         pos_anchor: usize,
         global_base: usize,
         anchor_tok: u32,
+        has_host_offload: bool,
     ) -> Result<Dfly2DraftOutput> {
         let cfg = &self.spec;
         let b = cfg.block_size;
@@ -353,21 +338,22 @@ impl<B: DeviceBuffer> Dfly2UnifiedState<B> {
             )?;
         }
 
-        // 3. Draft layers sharing target compressed MLA KV caches & top-K indices.
+        // 3. Pre-upload all draft layers' shared top-K index tables BEFORE the 5-layer GPU loop
+        //    so all 5 DFly2.1 layers execute in ONE unbroken GPU command buffer with ZERO syncs!
         let KvStorage::Monolithic(ref caches) = *target_kv else {
             bail!("DFly2.1 requires monolithic target KV storage");
         };
         let ctx_len = pos_anchor + 1;
-        for (dl_idx, lw) in self.weights.layers.iter().enumerate() {
-            let kv_layer = cfg.target_kv_layers[dl_idx];
+        let needed_kv_bytes = (ctx_len + b) * latent_dim * 2;
+        if needed_kv_bytes > self.d_shared_kv.byte_len() {
+            self.d_shared_kv = driver.alloc_zeros(needed_kv_bytes.next_power_of_two())?;
+        }
+        let mut layer_idx_meta: Vec<(usize, usize, usize)> =
+            Vec::with_capacity(self.weights.layers.len());
+        let mut all_idx_bytes: Vec<u8> = Vec::new();
+        let align = (driver.caps().min_storage_offset_align as usize).max(4);
+        for dl_idx in 0..self.weights.layers.len() {
             let idx_layer = cfg.target_index_layers[dl_idx];
-            let LayerKvCache::MlaBf16 {
-                kv: ref target_kv_buf,
-                ..
-            } = caches[kv_layer]
-            else {
-                bail!("DFly2.1 target_kv_layer {kv_layer} is not MlaBf16");
-            };
             let LayerKvCache::MlaBf16 {
                 last_topk: ref target_topk,
                 ..
@@ -375,6 +361,55 @@ impl<B: DeviceBuffer> Dfly2UnifiedState<B> {
             else {
                 bail!("DFly2.1 target_index_layer {idx_layer} is not MlaBf16");
             };
+            let ctx_idx = target_topk.get(slot).map_or(&[][..], Vec::as_slice);
+            let ctx_k_len = ctx_idx.len().min(cfg.index_topk);
+            let total_k = ctx_k_len + b;
+            let off = all_idx_bytes.len().div_ceil(align) * align;
+            all_idx_bytes.resize(off, 0u8);
+            let byte_len = b * total_k * 4;
+            all_idx_bytes.reserve(byte_len);
+            for s in 0..b {
+                for &idx in &ctx_idx[..ctx_k_len] {
+                    let v = if let Ok(uidx) = usize::try_from(idx)
+                        && uidx < ctx_len
+                    {
+                        idx
+                    } else {
+                        -1i32
+                    };
+                    all_idx_bytes.extend_from_slice(&v.to_le_bytes());
+                }
+                let draft_lim = if cfg.causal_block { s + 1 } else { b };
+                for j in 0..b {
+                    let v = if j < draft_lim {
+                        i32::try_from(ctx_len + j).unwrap_or(i32::MAX)
+                    } else {
+                        -1i32
+                    };
+                    all_idx_bytes.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            layer_idx_meta.push((total_k, off, byte_len));
+        }
+        if all_idx_bytes.len() > self.d_draft_idx.byte_len() {
+            self.d_draft_idx = driver.alloc_zeros(all_idx_bytes.len().next_power_of_two())?;
+        }
+        if !all_idx_bytes.is_empty() {
+            driver.copy_htod(&all_idx_bytes, &mut self.d_draft_idx, 0)?;
+        }
+
+        let ctx_bytes = ctx_len * latent_dim * 2;
+        let scale = 1.0 / (qk_dim as f32).sqrt();
+        for (dl_idx, lw) in self.weights.layers.iter().enumerate() {
+            let kv_layer = cfg.target_kv_layers[dl_idx];
+            let LayerKvCache::MlaBf16 {
+                kv: ref target_kv_buf,
+                ..
+            } = caches[kv_layer]
+            else {
+                bail!("DFly2.1 target_kv_layer {kv_layer} is not MlaBf16");
+            };
+            let (total_k, idx_off, idx_len) = layer_idx_meta[dl_idx];
 
             launch_rmsnorm(
                 driver,
@@ -430,7 +465,8 @@ impl<B: DeviceBuffer> Dfly2UnifiedState<B> {
                 )?;
             }
 
-            // Project draft block's own compressed KV latents and append to target's compressed KV.
+            // Project draft block's compressed KV latents, copy target KV async, and fuse KV norm +
+            // interleaved RoPE + Q_rot directly on GPU (ZERO `copy_dtoh`, ZERO `copy_htod`!).
             let _ = driver.linear(
                 BufSlice::full(&self.normed),
                 &mla.kv_a_proj_with_mqa,
@@ -439,129 +475,64 @@ impl<B: DeviceBuffer> Dfly2UnifiedState<B> {
                 false,
                 lctx,
             )?;
-            let mut h_kv_a = vec![0u8; b * latent_dim * 2];
-            driver.copy_dtoh(&self.d_kv_a, 0, &mut h_kv_a)?;
-            let mut h_q = vec![0u8; b * n_q * qk_dim * 2];
-            driver.copy_dtoh(&self.d_q, 0, &mut h_q)?;
-
-            let kv_norm_w = &self.host_kv_a_norms[dl_idx];
-            let mut draft_latents = vec![0u8; b * latent_dim * 2];
-            for s in 0..b {
-                let pos = ctx_len + s;
-                let src_base = s * latent_dim;
-                let dst_base = s * latent_dim;
-                let mut sum_sq = 0.0_f32;
-                for d in 0..cfg.kv_lora_rank {
-                    let v = read_bf16_fast(&h_kv_a, src_base + d);
-                    sum_sq = v.mul_add(v, sum_sq);
-                }
-                let inv_rms = 1.0 / (sum_sq / (cfg.kv_lora_rank as f32) + eps).sqrt();
-                for (d, &w) in kv_norm_w.iter().enumerate() {
-                    let v = read_bf16_fast(&h_kv_a, src_base + d);
-                    write_bf16_at(&mut draft_latents, dst_base + d, v * inv_rms * w);
-                }
-                let dst = s * latent_dim * 2;
-                let r_off = (s * latent_dim + cfg.kv_lora_rank) * 2;
-                draft_latents[dst + cfg.kv_lora_rank * 2..dst + latent_dim * 2]
-                    .copy_from_slice(&h_kv_a[r_off..r_off + cfg.qk_rope_head_dim * 2]);
-                apply_interleaved_rope_bf16_token(
-                    &mut draft_latents[dst + cfg.kv_lora_rank * 2..dst + latent_dim * 2],
-                    1,
-                    cfg.qk_rope_head_dim,
-                    0,
-                    cfg.qk_rope_head_dim,
-                    cfg.rope_theta,
-                    pos,
-                );
-                let q_off = s * n_q * qk_dim * 2;
-                apply_interleaved_rope_bf16_token(
-                    &mut h_q[q_off..q_off + n_q * qk_dim * 2],
-                    n_q,
-                    qk_dim,
-                    cfg.qk_nope_head_dim,
-                    cfg.qk_rope_head_dim,
-                    cfg.rope_theta,
-                    pos,
-                );
-            }
-
-            let mut d_shared_kv = driver.alloc_zeros((ctx_len + b) * latent_dim * 2)?;
-            let ctx_bytes = ctx_len * latent_dim * 2;
             driver.copy_dtod(
                 target_kv_buf,
                 global_base * latent_dim * 2,
-                &mut d_shared_kv,
+                &mut self.d_shared_kv,
                 0,
                 ctx_bytes,
             )?;
-            driver.copy_htod(&draft_latents, &mut d_shared_kv, ctx_bytes)?;
+            let mut prep = KernelArgs::new();
+            prep.buf(&self.d_q)
+                .buf(&self.d_kv_a)
+                .buf(&mla.kv_a_norm)
+                .buf(&self.d_shared_kv)
+                .buf(&self.d_q_abs)
+                .u32(b as u32)
+                .u32(n_q as u32)
+                .u32(cfg.kv_lora_rank as u32)
+                .u32(cfg.qk_nope_head_dim as u32)
+                .u32(cfg.qk_rope_head_dim as u32)
+                .u32(ctx_len as u32)
+                .u32(ctx_len as u32)
+                .f32(eps)
+                .f32(cfg.rope_theta as f32);
+            driver.launch_kernel(
+                KernelId::MlaKvRopePrepBf16,
+                [(n_q + 1) as u32, b as u32, 1],
+                [128, 1, 1],
+                0,
+                &prep,
+            )?;
 
-            // Absorb Q_nope per head with 1 HtoD + `n_q` async GPU GEMMs + 1 DtoH (zero per-head sync!).
-            let head_in_b = b * cfg.qk_nope_head_dim * 2;
-            let head_out_b = b * cfg.kv_lora_rank * 2;
-            let mut h_qn_all = vec![0u8; n_q * head_in_b];
-            for head in 0..n_q {
-                for s in 0..b {
-                    let src = ((s * n_q + head) * qk_dim) * 2;
-                    let dst = (head * b + s) * cfg.qk_nope_head_dim * 2;
-                    h_qn_all[dst..dst + cfg.qk_nope_head_dim * 2]
-                        .copy_from_slice(&h_q[src..src + cfg.qk_nope_head_dim * 2]);
-                }
-            }
-            driver.copy_htod(&h_qn_all, &mut self.d_head_in, 0)?;
-            for (head, w_kc) in mla.w_kc_t.iter().enumerate().take(n_q) {
-                let _ = driver.linear(
-                    BufSlice::range(&self.d_head_in, head * head_in_b, head_in_b),
-                    w_kc,
-                    BufSlice::range(&self.d_head_out, head * head_out_b, head_out_b),
-                    b,
-                    false,
-                    lctx,
-                )?;
-            }
-            let mut h_qa_all = vec![0u8; n_q * head_out_b];
-            driver.copy_dtoh(&self.d_head_out, 0, &mut h_qa_all)?;
-            let mut h_q_abs = vec![0u8; b * n_q * latent_dim * 2];
-            for head in 0..n_q {
-                for s in 0..b {
-                    let dst = ((s * n_q + head) * latent_dim) * 2;
-                    let src_a = (head * b + s) * cfg.kv_lora_rank * 2;
-                    let src_r = ((s * n_q + head) * qk_dim + cfg.qk_nope_head_dim) * 2;
-                    h_q_abs[dst..dst + cfg.kv_lora_rank * 2]
-                        .copy_from_slice(&h_qa_all[src_a..src_a + cfg.kv_lora_rank * 2]);
-                    h_q_abs[dst + cfg.kv_lora_rank * 2..dst + latent_dim * 2]
-                        .copy_from_slice(&h_q[src_r..src_r + cfg.qk_rope_head_dim * 2]);
-                }
-            }
-            driver.copy_htod(&h_q_abs, &mut self.d_q_abs, 0)?;
+            // Single batched GPU dispatch for all `n_q` heads: `d_q @ w_kc_t -> d_q_abs[.., :kv_lora]`.
+            let mut kc_a = KernelArgs::new();
+            kc_a.buf(&self.d_q)
+                .buf(&mla.w_kc_t)
+                .buf(&self.d_q_abs)
+                .u32(b as u32)
+                .u32(n_q as u32)
+                .u32(cfg.kv_lora_rank as u32)
+                .u32(cfg.qk_nope_head_dim as u32)
+                .u32(qk_dim as u32)
+                .u32(latent_dim as u32);
+            driver.launch_kernel(
+                KernelId::BmmStridedBf16,
+                [
+                    (cfg.kv_lora_rank as u32).div_ceil(4),
+                    n_q as u32,
+                    (b as u32).div_ceil(4),
+                ],
+                [128, 1, 1],
+                0,
+                &kc_a,
+            )?;
 
             // Shared target top-K indices + draft block keys -> GPU `laminar_mla_sparse_kv_share_attn_sink_bf16`.
-            let ctx_idx = target_topk.get(slot).map_or(&[][..], Vec::as_slice);
-            let ctx_k_len = ctx_idx.len().min(cfg.index_topk);
-            let total_k = ctx_k_len + b;
-            let mut draft_indices = vec![-1i32; b * total_k];
-            for s in 0..b {
-                let row = &mut draft_indices[s * total_k..(s + 1) * total_k];
-                for j in 0..ctx_k_len {
-                    let idx = ctx_idx[j];
-                    if let Ok(uidx) = usize::try_from(idx)
-                        && uidx < ctx_len
-                    {
-                        row[j] = idx;
-                    }
-                }
-                let draft_lim = if cfg.causal_block { s + 1 } else { b };
-                for j in 0..draft_lim {
-                    row[ctx_k_len + j] = i32::try_from(ctx_len + j).unwrap_or(i32::MAX);
-                }
-            }
-            let idx_bytes: Vec<u8> = draft_indices.iter().flat_map(|v| v.to_le_bytes()).collect();
-            let d_idx = driver.upload_bytes(&idx_bytes)?;
-            let scale = 1.0 / (qk_dim as f32).sqrt();
             let mut ma = KernelArgs::new();
             ma.buf(&self.d_q_abs)
-                .buf(&d_shared_kv)
-                .buf(&d_idx)
+                .buf(&self.d_shared_kv)
+                .slice(BufSlice::range(&self.d_draft_idx, idx_off, idx_len))
                 .buf(&mla.sinks)
                 .buf(&self.d_lat_out)
                 .u32(b as u32)
@@ -581,43 +552,28 @@ impl<B: DeviceBuffer> Dfly2UnifiedState<B> {
                 &ma,
             )?;
 
-            // Expand via `w_vc[head]` with 1 HtoD + `n_q` async GPU GEMMs + 1 DtoH (zero per-head sync!).
-            let mut h_lat = vec![0u8; b * n_q * cfg.kv_lora_rank * 2];
-            driver.copy_dtoh(&self.d_lat_out, 0, &mut h_lat)?;
-            let vc_in_b = b * cfg.kv_lora_rank * 2;
-            let vc_out_b = b * cfg.v_head_dim * 2;
-            let mut h_lh_all = vec![0u8; n_q * vc_in_b];
-            for head in 0..n_q {
-                for s in 0..b {
-                    let src = ((s * n_q + head) * cfg.kv_lora_rank) * 2;
-                    let dst = (head * b + s) * cfg.kv_lora_rank * 2;
-                    h_lh_all[dst..dst + cfg.kv_lora_rank * 2]
-                        .copy_from_slice(&h_lat[src..src + cfg.kv_lora_rank * 2]);
-                }
-            }
-            driver.copy_htod(&h_lh_all, &mut self.d_head_in, 0)?;
-            for (head, w_v) in mla.w_vc.iter().enumerate().take(n_q) {
-                let _ = driver.linear(
-                    BufSlice::range(&self.d_head_in, head * vc_in_b, vc_in_b),
-                    w_v,
-                    BufSlice::range(&self.d_head_out, head * vc_out_b, vc_out_b),
-                    b,
-                    false,
-                    lctx,
-                )?;
-            }
-            let mut h_vh_all = vec![0u8; n_q * vc_out_b];
-            driver.copy_dtoh(&self.d_head_out, 0, &mut h_vh_all)?;
-            let mut h_attn = vec![0u8; b * n_q * cfg.v_head_dim * 2];
-            for head in 0..n_q {
-                for s in 0..b {
-                    let dst = ((s * n_q + head) * cfg.v_head_dim) * 2;
-                    let src = (head * b + s) * cfg.v_head_dim * 2;
-                    h_attn[dst..dst + cfg.v_head_dim * 2]
-                        .copy_from_slice(&h_vh_all[src..src + cfg.v_head_dim * 2]);
-                }
-            }
-            driver.copy_htod(&h_attn, &mut self.d_attn, 0)?;
+            // Single batched GPU dispatch for all `n_q` heads: `d_lat_out @ w_vc -> d_attn`.
+            let mut vc_a = KernelArgs::new();
+            vc_a.buf(&self.d_lat_out)
+                .buf(&mla.w_vc)
+                .buf(&self.d_attn)
+                .u32(b as u32)
+                .u32(n_q as u32)
+                .u32(cfg.v_head_dim as u32)
+                .u32(cfg.kv_lora_rank as u32)
+                .u32(cfg.kv_lora_rank as u32)
+                .u32(cfg.v_head_dim as u32);
+            driver.launch_kernel(
+                KernelId::BmmStridedBf16,
+                [
+                    (cfg.v_head_dim as u32).div_ceil(4),
+                    n_q as u32,
+                    (b as u32).div_ceil(4),
+                ],
+                [128, 1, 1],
+                0,
+                &vc_a,
+            )?;
             if let Some(ref wg) = mla.gate_proj {
                 let _ = driver.linear(
                     BufSlice::full(&self.normed),
@@ -777,17 +733,22 @@ impl<B: DeviceBuffer> Dfly2UnifiedState<B> {
             //      `lc_feat_k = down_proj(SwiGLU(gate_proj, up_proj, hidden_norm(h_k) :: embed_norm(E(prev))))`
             //      `logits_k = base_logits_k + slot_scale[k] * out_proj(lc_feat_k)`
             //      `conf_k   = sigmoid(dot(conf_w, [h_k, lc_feat_k]) + conf_bias)`
-            // Default to adaptive confidence-gated drafting (`max_drafts=3, conf_thresh=0.85`,
-            // overridable via env) to maximize throughput when target MoE experts are host-offloaded.
+            // Default to adaptive confidence-gated drafting:
+            // - Host-offloaded MoE (e.g., 32 GiB GPU + DDR5 CPU-MoE): `max_drafts=3, conf=0.85`
+            //   keeps target verify inside one `BM=4` tile and bounds extra DDR5 cold-miss experts.
+            // - 100% GPU (e.g., Apple M5 Max 128 GiB / high-VRAM GPU): `max_drafts=5, conf=0.70`
+            //   maximizes accepted tokens/round (`~5.25 tok/round` -> `~50 tok/s`).
+            let default_max_drafts = if has_host_offload { 3 } else { 5 };
+            let default_conf_thresh = if has_host_offload { 0.85_f32 } else { 0.70_f32 };
             let max_drafts = std::env::var("SIPHON_DFLY2_MAX_DRAFTS")
                 .ok()
                 .and_then(|s| s.trim().parse::<usize>().ok())
-                .unwrap_or(3)
+                .unwrap_or(default_max_drafts)
                 .clamp(1, n_draft);
             let conf_thresh = std::env::var("SIPHON_DFLY2_CONF_THRESH")
                 .ok()
                 .and_then(|s| s.trim().parse::<f32>().ok())
-                .unwrap_or(0.85);
+                .unwrap_or(default_conf_thresh);
 
             launch_rmsnorm(
                 driver,

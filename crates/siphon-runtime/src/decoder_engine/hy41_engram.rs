@@ -18,7 +18,7 @@ use siphon::{
 };
 
 use super::{
-    driver::{BufSlice, DeviceDriver, LinearCtx},
+    driver::{BufSlice, DeviceDriver, KernelArgs, KernelId, LinearCtx},
     hy41_cpu::{read_bf16_at, write_bf16_at},
 };
 use crate::{
@@ -43,8 +43,8 @@ pub(super) enum EngramTableBacking {
     },
 }
 
-/// Per-layer weights for one `HYV4FlashEngramLayer`.
-pub(super) struct Hy41EngramLayer<B> {
+/// Host-only lookup state for one `HYV4FlashEngramLayer` (strictly `Sync` independent of device `B`).
+pub(super) struct Hy41EngramHostLookup {
     pub(super) head_vocab_sizes: Vec<u64>,
     pub(super) head_offsets: Vec<u64>,
     pub(super) hash_multipliers: Vec<i64>,
@@ -52,11 +52,16 @@ pub(super) struct Hy41EngramLayer<B> {
     pub(super) heads_per_ngram: usize,
     pub(super) head_dim: usize,
     pub(super) pad_id: u32,
-    pub(super) hc_mult: usize,
-    pub(super) hidden: usize,
     pub(super) lookup_table: Vec<i32>,
     pub(super) embedding_table: EngramTableBacking,
     pub(super) lookup_per_head_norms: Vec<Vec<f32>>,
+}
+
+/// Per-layer weights for one `HYV4FlashEngramLayer`.
+pub(super) struct Hy41EngramLayer<B> {
+    pub(super) host: Hy41EngramHostLookup,
+    pub(super) hc_mult: usize,
+    pub(super) hidden: usize,
     pub(super) value_proj: LinearWeight<B>,
     pub(super) value_bias: Vec<f32>,
     pub(super) key_projs: Vec<LinearWeight<B>>,
@@ -65,6 +70,15 @@ pub(super) struct Hy41EngramLayer<B> {
     pub(super) norm_query: Vec<Vec<f32>>,
     pub(super) unified_pre_gamma: Vec<f32>,
     pub(super) unified_per_hc_scales: Vec<Vec<f32>>,
+    // Device-resident stacked FP32 parameters + pre-uploaded chunk embedding buffer for
+    // zero-sync GPU `laminar_engram_gated_residual_bf16`.
+    pub(super) emb_gpu: B,
+    pub(super) val_bias_gpu: B,
+    pub(super) key_biases_gpu: B,
+    pub(super) norm_key_gpu: B,
+    pub(super) norm_query_gpu: B,
+    pub(super) pre_gamma_gpu: B,
+    pub(super) hc_scales_gpu: B,
 }
 
 impl<B: DeviceBuffer> Hy41EngramLayer<B> {
@@ -76,6 +90,13 @@ impl<B: DeviceBuffer> Hy41EngramLayer<B> {
                 .iter()
                 .map(LinearWeight::byte_len)
                 .sum::<usize>()
+            + self.emb_gpu.byte_len()
+            + self.val_bias_gpu.byte_len()
+            + self.key_biases_gpu.byte_len()
+            + self.norm_key_gpu.byte_len()
+            + self.norm_query_gpu.byte_len()
+            + self.pre_gamma_gpu.byte_len()
+            + self.hc_scales_gpu.byte_len()
     }
 }
 
@@ -85,10 +106,12 @@ pub(super) struct Hy41EngramState<B> {
     max_ngram_size: usize,
     pad_id: u32,
     engram_dim: usize,
-    /// Scratch GPU buffer `[max_chunk, engram_dim]` BF16 for looked-up & head-normed embeddings.
-    emb_gpu: B,
-    /// Scratch GPU buffer `[max_chunk, hidden]` BF16 for `value_proj` / `key_projs` outputs.
-    proj_gpu: B,
+    /// Scratch GPU buffer `[max_chunk, hidden]` BF16 for `value_proj` outputs.
+    val_gpu: B,
+    /// Scratch GPU buffer `[hc_mult, max_chunk, hidden]` BF16 for `key_projs` outputs.
+    keys_gpu: B,
+    /// Pre-uploaded `[max_chunk]` u32 active token mask (`1` active, `0` pad).
+    mask_gpu: B,
     /// Per-slot token history for building rolling `[tok, prev1, prev2]` n-gram windows across
     /// prefill, decode, rollback, and speculative verify.
     slot_history: Vec<Vec<u32>>,
@@ -96,6 +119,8 @@ pub(super) struct Hy41EngramState<B> {
     step_ngrams: Vec<u32>,
     /// Prepared `[n_toks]` active mask (`tok != pad_id`) for the currently executing chunk.
     step_mask: Vec<bool>,
+    /// Whether `prepare_chunk_and_upload` already uploaded all layers' `emb_gpu` & `mask_gpu`.
+    preuploaded_n_toks: usize,
 }
 
 impl<B: DeviceBuffer> Hy41EngramState<B> {
@@ -305,19 +330,36 @@ impl<B: DeviceBuffer> Hy41EngramState<B> {
             }
             let unified_pre_gamma = read_f32_vec(index, &format!("{ep}.unified_pre_gamma"), h)?;
 
+            let f32_bytes =
+                |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+            let stack_f32_bytes = |vecs: &[Vec<f32>]| -> Vec<u8> {
+                vecs.iter()
+                    .flat_map(|v| v.iter().flat_map(|x| x.to_le_bytes()))
+                    .collect()
+            };
+            let emb_gpu = alloc.alloc_zeros((max_chunk * engram_dim * 2).max(16))?;
+            let val_bias_gpu = alloc.upload_bytes(&f32_bytes(&value_bias))?;
+            let key_biases_gpu = alloc.upload_bytes(&stack_f32_bytes(&key_biases))?;
+            let norm_key_gpu = alloc.upload_bytes(&stack_f32_bytes(&norm_key))?;
+            let norm_query_gpu = alloc.upload_bytes(&stack_f32_bytes(&norm_query))?;
+            let pre_gamma_gpu = alloc.upload_bytes(&f32_bytes(&unified_pre_gamma))?;
+            let hc_scales_gpu = alloc.upload_bytes(&stack_f32_bytes(&unified_per_hc_scales))?;
+
             let layer = Hy41EngramLayer {
-                head_vocab_sizes,
-                head_offsets,
-                hash_multipliers,
-                ngram_size,
-                heads_per_ngram,
-                head_dim,
-                pad_id,
+                host: Hy41EngramHostLookup {
+                    head_vocab_sizes,
+                    head_offsets,
+                    hash_multipliers,
+                    ngram_size,
+                    heads_per_ngram,
+                    head_dim,
+                    pad_id,
+                    lookup_table,
+                    embedding_table,
+                    lookup_per_head_norms,
+                },
                 hc_mult,
                 hidden: h,
-                lookup_table,
-                embedding_table,
-                lookup_per_head_norms,
                 value_proj,
                 value_bias,
                 key_projs,
@@ -326,6 +368,13 @@ impl<B: DeviceBuffer> Hy41EngramState<B> {
                 norm_query,
                 unified_pre_gamma,
                 unified_per_hc_scales,
+                emb_gpu,
+                val_bias_gpu,
+                key_biases_gpu,
+                norm_key_gpu,
+                norm_query_gpu,
+                pre_gamma_gpu,
+                hc_scales_gpu,
             };
             total_gpu_bytes += layer.gpu_byte_len();
             layers.insert(layer_idx, layer);
@@ -335,8 +384,9 @@ impl<B: DeviceBuffer> Hy41EngramState<B> {
             return Ok(None);
         }
 
-        let emb_gpu = alloc.alloc_zeros((max_chunk * engram_dim * 2).max(16))?;
-        let proj_gpu = alloc.alloc_zeros((max_chunk * h * 2).max(16))?;
+        let val_gpu = alloc.alloc_zeros((max_chunk * h * 2).max(16))?;
+        let keys_gpu = alloc.alloc_zeros((hc_mult * max_chunk * h * 2).max(16))?;
+        let mask_gpu = alloc.alloc_zeros((max_chunk * 4).max(16))?;
         eprintln!(
             "[hy41-engram] loaded {} host-mmap Engram layers ({:.2} GiB NVMe mmap, {:.1} MiB GPU projections)",
             layers.len(),
@@ -349,11 +399,13 @@ impl<B: DeviceBuffer> Hy41EngramState<B> {
             max_ngram_size: ngram_size,
             pad_id,
             engram_dim,
-            emb_gpu,
-            proj_gpu,
+            val_gpu,
+            keys_gpu,
+            mask_gpu,
             slot_history: vec![Vec::new(); max_batch.max(1)],
             step_ngrams: Vec::new(),
             step_mask: Vec::new(),
+            preuploaded_n_toks: 0,
         }))
     }
 
@@ -363,8 +415,9 @@ impl<B: DeviceBuffer> Hy41EngramState<B> {
             .values()
             .map(Hy41EngramLayer::gpu_byte_len)
             .sum::<usize>()
-            + self.emb_gpu.byte_len()
-            + self.proj_gpu.byte_len()
+            + self.val_gpu.byte_len()
+            + self.keys_gpu.byte_len()
+            + self.mask_gpu.byte_len()
     }
 
     #[inline]
@@ -372,19 +425,23 @@ impl<B: DeviceBuffer> Hy41EngramState<B> {
         self.layers.contains_key(&global_layer)
     }
 
-    /// Updates per-slot token histories for the current chunk and builds `step_ngrams`
-    /// (`[n_toks, max_ngram_size]`) and `step_mask` (`[n_toks]`).
-    pub(super) fn prepare_chunk(
+    /// Updates per-slot token histories for the current chunk, builds `step_ngrams`/`step_mask`,
+    /// concurrently fetches & normalizes all Engram layers' n-gram embeddings (overlapping all 4
+    /// remote HTTP layers into 1 single RTT!), and uploads them to device memory BEFORE layer 0
+    /// begins so the entire 42-layer GPU command buffer runs with zero intermediate flushes.
+    pub(super) fn prepare_chunk_and_upload<D: DeviceDriver<Buf = B>>(
         &mut self,
+        driver: &mut D,
         tokens: &[u32],
         slot_runs: &[(usize, usize, usize)], // (slot, pos0, len)
-    ) {
+    ) -> Result<()> {
         let k = self.max_ngram_size;
         let n_toks = tokens.len();
         self.step_ngrams.clear();
         self.step_ngrams.reserve(n_toks * k);
         self.step_mask.clear();
         self.step_mask.reserve(n_toks);
+        self.preuploaded_n_toks = 0;
 
         let mut tok_cursor = 0usize;
         for &(slot, pos0, len) in slot_runs {
@@ -414,13 +471,58 @@ impl<B: DeviceBuffer> Hy41EngramState<B> {
             }
             tok_cursor += len;
         }
+
+        if n_toks == 0 || !self.step_mask.iter().any(|&m| m) {
+            return Ok(());
+        }
+
+        let engram_dim = self.engram_dim;
+        let step_ngrams = &self.step_ngrams;
+        let step_mask = &self.step_mask;
+        let layer_ids: Vec<usize> = self.layers.keys().copied().collect();
+        let embs: Vec<(usize, Vec<u8>)> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(layer_ids.len());
+            for &lid in &layer_ids {
+                let host = &self.layers[&lid].host;
+                handles.push(scope.spawn(move || -> Result<(usize, Vec<u8>)> {
+                    let emb =
+                        build_engram_emb_bf16(host, step_ngrams, step_mask, n_toks, engram_dim)?;
+                    Ok((lid, emb))
+                }));
+            }
+            let mut out = Vec::with_capacity(handles.len());
+            for h in handles {
+                out.push(
+                    h.join()
+                        .map_err(|_| anyhow::anyhow!("Hy4.1 Engram prefetch thread panicked"))??,
+                );
+            }
+            Ok::<_, anyhow::Error>(out)
+        })?;
+
+        for (lid, emb_bf16) in &embs {
+            let layer = self.layers.get_mut(lid).expect("layer present");
+            if emb_bf16.len() <= layer.emb_gpu.byte_len() {
+                driver.copy_htod(emb_bf16, &mut layer.emb_gpu, 0)?;
+            }
+        }
+        let mask_bytes: Vec<u8> = self
+            .step_mask
+            .iter()
+            .flat_map(|&m| u32::from(m).to_le_bytes())
+            .collect();
+        if mask_bytes.len() <= self.mask_gpu.byte_len() {
+            driver.copy_htod(&mask_bytes, &mut self.mask_gpu, 0)?;
+            self.preuploaded_n_toks = n_toks;
+        }
+        Ok(())
     }
 
     /// Applies `HYV4FlashEngramLayer::forward` for `global_layer`, adding the residual directly
     /// into `ihc_streams` (`[n_toks, hc_mult, hidden]` BF16 on GPU).
     #[expect(
         clippy::too_many_lines,
-        reason = "executes exact HYV4FlashEngramLayer lookup, GPU value/key projections, gated residual, and ihc_streams update"
+        reason = "executes zero-sync GPU HYV4FlashEngramLayer residual injection with CPU fallback"
     )]
     pub(super) fn apply_layer<D: DeviceDriver<Buf = B>>(
         &mut self,
@@ -439,142 +541,102 @@ impl<B: DeviceBuffer> Hy41EngramState<B> {
 
         let h = layer.hidden;
         let hc_mult = layer.hc_mult;
-        let engram_dim = self.engram_dim;
-        let k = layer.ngram_size;
-        let row_bytes = layer.head_dim * 2;
-        let table_len = layer.lookup_table.len();
-        let pad_comp = layer
-            .lookup_table
-            .get(layer.pad_id as usize)
-            .copied()
-            .unwrap_or(0);
-        let num_hash_heads = layer.head_vocab_sizes.len();
+        let key_slice_bytes = n_toks * h * 2;
+        let gpu_fast_ok = self.preuploaded_n_toks == n_toks
+            && driver.has_kernel(KernelId::EngramGatedResidualBf16)
+            && driver.caps().is_storage_offset_aligned(key_slice_bytes)
+            && key_slice_bytes <= self.val_gpu.byte_len()
+            && hc_mult * key_slice_bytes <= self.keys_gpu.byte_len();
 
-        // 1. Resolve all `(t, head_idx) -> byte offset` lookups across active tokens in this chunk.
-        let mut lookups: Vec<(usize, usize, usize)> = Vec::with_capacity(n_toks * num_hash_heads);
-        for t in 0..n_toks {
-            if !self.step_mask[t] {
-                continue;
+        if gpu_fast_ok {
+            // Zero-sync GPU fast path: `layer.emb_gpu` and `self.mask_gpu` were pre-uploaded
+            // before layer 0; run `value_proj` + `key_projs[0..S]` + `EngramGatedResidualBf16`
+            // directly on `ihc_streams` with ZERO `copy_htod` and ZERO `copy_dtoh`!
+            let _ = driver.linear(
+                BufSlice::full(&layer.emb_gpu),
+                &layer.value_proj,
+                BufSlice::full(&self.val_gpu),
+                n_toks,
+                false,
+                lctx,
+            )?;
+            for (s, key_proj) in layer.key_projs.iter().enumerate().take(hc_mult) {
+                let _ = driver.linear(
+                    BufSlice::full(&layer.emb_gpu),
+                    key_proj,
+                    BufSlice::range(&self.keys_gpu, s * key_slice_bytes, key_slice_bytes),
+                    n_toks,
+                    false,
+                    lctx,
+                )?;
             }
-            let win = &self.step_ngrams[t * k..(t + 1) * k];
-            let mut mixed = [0i64; 8];
-            for o in 0..k {
-                let tid = win[o] as usize;
-                let comp = if tid < table_len {
-                    layer.lookup_table[tid]
-                } else {
-                    pad_comp
-                };
-                mixed[o] = i64::from(comp).wrapping_mul(layer.hash_multipliers[o]);
-            }
-            let mut head_idx = 0usize;
-            for order in 2..=k {
-                let mut mix = mixed[0];
-                for &mv in mixed.iter().take(order).skip(1) {
-                    mix ^= mv;
-                }
-                for _ in 0..layer.heads_per_ngram {
-                    let modulus = layer.head_vocab_sizes[head_idx].cast_signed();
-                    let bucket = mix.rem_euclid(modulus).cast_unsigned();
-                    let row = (layer.head_offsets[head_idx] + bucket) as usize;
-                    lookups.push((t, head_idx, row * row_bytes));
-                    head_idx += 1;
-                }
-            }
+            let mut ea = KernelArgs::new();
+            ea.buf(&self.val_gpu)
+                .buf(&self.keys_gpu)
+                .buf(&layer.val_bias_gpu)
+                .buf(&layer.key_biases_gpu)
+                .buf(&layer.norm_key_gpu)
+                .buf(&layer.norm_query_gpu)
+                .buf(&layer.pre_gamma_gpu)
+                .buf(&layer.hc_scales_gpu)
+                .buf(&self.mask_gpu)
+                .buf(ihc_streams)
+                .u32(n_toks as u32)
+                .u32(hc_mult as u32)
+                .u32(h as u32)
+                .f32(ENGRAM_RMS_EPS);
+            return driver.launch_kernel(
+                KernelId::EngramGatedResidualBf16,
+                [n_toks as u32, 1, 1],
+                [256, 1, 1],
+                0,
+                &ea,
+            );
         }
 
-        // Fetch all remote rows in a single pipelined HTTP/1.1 Keep-Alive batch (`~0.35 ms` RTT).
-        let remote_rows = match &layer.embedding_table {
-            EngramTableBacking::Mmap(_) => Vec::new(),
-            EngramTableBacking::Remote {
-                client,
-                shard_file,
-                base_offset,
-                byte_len,
-            } => {
-                let ranges: Vec<(u64, usize)> = lookups
-                    .iter()
-                    .map(|&(_, _, off)| {
-                        debug_assert!(off + row_bytes <= *byte_len);
-                        (base_offset + off as u64, row_bytes)
-                    })
-                    .collect();
-                let mut buf = vec![0u8; lookups.len() * row_bytes];
-                client.get_ranges_pipelined(shard_file, &ranges, &mut buf)?;
-                buf
-            }
+        // Fallback path when GPU residual kernel is unavailable or chunk exceeds pre-allocated size.
+        let emb_bf16 = build_engram_emb_bf16(
+            &layer.host,
+            &self.step_ngrams,
+            &self.step_mask,
+            n_toks,
+            self.engram_dim,
+        )?;
+        let emb_owned = if emb_bf16.len() <= layer.emb_gpu.byte_len() {
+            let layer_mut = self.layers.get_mut(&global_layer).expect("layer present");
+            driver.copy_htod(&emb_bf16, &mut layer_mut.emb_gpu, 0)?;
+            None
+        } else {
+            Some(driver.upload_bytes(&emb_bf16)?)
         };
-
-        // 2. Decode BF16 -> FP8 E4M3 round-trip -> per-head RMSNorm into `emb_bf16`.
-        let mut emb_bf16 = vec![0u8; n_toks * engram_dim * 2];
-        let mut head_f32 = vec![0.0_f32; layer.head_dim];
-        for (li, &(t, head_idx, off)) in lookups.iter().enumerate() {
-            let src: &[u8] = match &layer.embedding_table {
-                EngramTableBacking::Mmap(mmap) => &mmap.as_bytes()[off..off + row_bytes],
-                EngramTableBacking::Remote { .. } => {
-                    &remote_rows[li * row_bytes..(li + 1) * row_bytes]
-                }
-            };
-
-            // Decode BF16 -> F32, apply per-vector FP8 E4M3 round-trip.
-            let mut amax = 0.0_f32;
-            for (d, slot) in head_f32.iter_mut().enumerate().take(layer.head_dim) {
-                let v = read_bf16_at(src, d);
-                *slot = v;
-                amax = amax.max(v.abs());
-            }
-            let scale = amax.max(1e-12) / FP8_E4M3_MAX;
-            let inv_scale = 1.0 / scale;
-            let mut sum_sq = 0.0_f32;
-            for slot in head_f32.iter_mut().take(layer.head_dim) {
-                let q = quantize_fp8_e4m3_roundtrip(*slot * inv_scale) * scale;
-                let q_bf = bf16::from_f32(q).to_f32();
-                *slot = q_bf;
-                sum_sq += q_bf * q_bf;
-            }
-
-            // Per-head RMSNorm -> write into `emb_bf16[t, head_idx * head_dim..]`.
-            let inv_rms = 1.0 / (sum_sq / (layer.head_dim as f32) + ENGRAM_RMS_EPS).sqrt();
-            let w_norm = &layer.lookup_per_head_norms[head_idx];
-            let dst_base = t * engram_dim + head_idx * layer.head_dim;
-            for d in 0..layer.head_dim {
-                write_bf16_at(
-                    &mut emb_bf16,
-                    dst_base + d,
-                    head_f32[d] * inv_rms * w_norm[d],
-                );
-            }
-        }
-
-        // 2. Upload `[n_toks, engram_dim]` BF16 (`3 KiB/token`) and run `value_proj` + `key_projs[0..hc_mult]` on GPU.
-        driver.copy_htod(&emb_bf16, &mut self.emb_gpu, 0)?;
+        let layer = self.layers.get(&global_layer).expect("layer present");
+        let emb_ref = emb_owned.as_ref().unwrap_or(&layer.emb_gpu);
         let _ = driver.linear(
-            BufSlice::full(&self.emb_gpu),
+            BufSlice::full(emb_ref),
             &layer.value_proj,
-            BufSlice::full(&self.proj_gpu),
+            BufSlice::full(&self.val_gpu),
             n_toks,
             false,
             lctx,
         )?;
         let mut val_bf16 = vec![0u8; n_toks * h * 2];
-        driver.copy_dtoh(&self.proj_gpu, 0, &mut val_bf16)?;
+        driver.copy_dtoh(&self.val_gpu, 0, &mut val_bf16)?;
 
         let mut keys_bf16: Vec<Vec<u8>> = Vec::with_capacity(hc_mult);
         for key_proj in layer.key_projs.iter().take(hc_mult) {
             let _ = driver.linear(
-                BufSlice::full(&self.emb_gpu),
+                BufSlice::full(emb_ref),
                 key_proj,
-                BufSlice::full(&self.proj_gpu),
+                BufSlice::full(&self.val_gpu),
                 n_toks,
                 false,
                 lctx,
             )?;
             let mut kb = vec![0u8; n_toks * h * 2];
-            driver.copy_dtoh(&self.proj_gpu, 0, &mut kb)?;
+            driver.copy_dtoh(&self.val_gpu, 0, &mut kb)?;
             keys_bf16.push(kb);
         }
 
-        // 3. Download `ihc_streams` (`[n_toks, hc_mult, h]` BF16), apply gated Engram residual, upload.
         let mut streams_bf16 = vec![0u8; n_toks * hc_mult * h * 2];
         driver.copy_dtoh(ihc_streams, 0, &mut streams_bf16)?;
 
@@ -586,7 +648,6 @@ impl<B: DeviceBuffer> Hy41EngramState<B> {
             if !active {
                 continue;
             }
-            // main_signal = unified_pre_gamma * rmsnorm(value_proj(emb) + value_bias)
             let mut v_sq = 0.0_f32;
             for d in 0..h {
                 let v = read_bf16_at(&val_bf16, t * h + d) + layer.value_bias[d];
@@ -599,7 +660,6 @@ impl<B: DeviceBuffer> Hy41EngramState<B> {
             }
 
             for s in 0..hc_mult {
-                // key = norm_key[s](key_projs[s](emb) + key_biases[s])
                 let kb = &keys_bf16[s];
                 let kbias = &layer.key_biases[s];
                 let knw = &layer.norm_key[s];
@@ -614,7 +674,6 @@ impl<B: DeviceBuffer> Hy41EngramState<B> {
                     key_normed[d] = key_normed[d] * k_inv_rms * knw[d];
                 }
 
-                // query = norm_query[s](ihc_streams[t, s])
                 let qnw = &layer.norm_query[s];
                 let st_base = (t * hc_mult + s) * h;
                 let mut q_sq = 0.0_f32;
@@ -644,6 +703,116 @@ impl<B: DeviceBuffer> Hy41EngramState<B> {
 
         driver.copy_htod(&streams_bf16, ihc_streams, 0)
     }
+}
+
+/// Resolves hashed n-gram rows from mmap or remote HTTP, applies FP8 E4M3 round-trip and
+/// per-head RMSNorm, and returns `[n_toks, engram_dim]` BF16 bytes.
+fn build_engram_emb_bf16(
+    layer: &Hy41EngramHostLookup,
+    step_ngrams: &[u32],
+    step_mask: &[bool],
+    n_toks: usize,
+    engram_dim: usize,
+) -> Result<Vec<u8>> {
+    let k = layer.ngram_size;
+    let row_bytes = layer.head_dim * 2;
+    let table_len = layer.lookup_table.len();
+    let pad_comp = layer
+        .lookup_table
+        .get(layer.pad_id as usize)
+        .copied()
+        .unwrap_or(0);
+    let num_hash_heads = layer.head_vocab_sizes.len();
+
+    let mut lookups: Vec<(usize, usize, usize)> = Vec::with_capacity(n_toks * num_hash_heads);
+    for (t, &active) in step_mask.iter().enumerate().take(n_toks) {
+        if !active {
+            continue;
+        }
+        let win = &step_ngrams[t * k..(t + 1) * k];
+        let mut mixed = [0i64; 8];
+        for o in 0..k {
+            let tid = win[o] as usize;
+            let comp = if tid < table_len {
+                layer.lookup_table[tid]
+            } else {
+                pad_comp
+            };
+            mixed[o] = i64::from(comp).wrapping_mul(layer.hash_multipliers[o]);
+        }
+        let mut head_idx = 0usize;
+        for order in 2..=k {
+            let mut mix = mixed[0];
+            for &mv in mixed.iter().take(order).skip(1) {
+                mix ^= mv;
+            }
+            for _ in 0..layer.heads_per_ngram {
+                let modulus = layer.head_vocab_sizes[head_idx].cast_signed();
+                let bucket = mix.rem_euclid(modulus).cast_unsigned();
+                let row = (layer.head_offsets[head_idx] + bucket) as usize;
+                lookups.push((t, head_idx, row * row_bytes));
+                head_idx += 1;
+            }
+        }
+    }
+
+    let remote_rows = match &layer.embedding_table {
+        EngramTableBacking::Mmap(_) => Vec::new(),
+        EngramTableBacking::Remote {
+            client,
+            shard_file,
+            base_offset,
+            byte_len,
+        } => {
+            let ranges: Vec<(u64, usize)> = lookups
+                .iter()
+                .map(|&(_, _, off)| {
+                    debug_assert!(off + row_bytes <= *byte_len);
+                    (base_offset + off as u64, row_bytes)
+                })
+                .collect();
+            let mut buf = vec![0u8; lookups.len() * row_bytes];
+            client.get_ranges_pipelined(shard_file, &ranges, &mut buf)?;
+            buf
+        }
+    };
+
+    let mut emb_bf16 = vec![0u8; n_toks * engram_dim * 2];
+    let mut head_f32 = vec![0.0_f32; layer.head_dim];
+    for (li, &(t, head_idx, off)) in lookups.iter().enumerate() {
+        let src: &[u8] = match &layer.embedding_table {
+            EngramTableBacking::Mmap(mmap) => &mmap.as_bytes()[off..off + row_bytes],
+            EngramTableBacking::Remote { .. } => &remote_rows[li * row_bytes..(li + 1) * row_bytes],
+        };
+
+        let mut amax = 0.0_f32;
+        for (d, slot) in head_f32.iter_mut().enumerate().take(layer.head_dim) {
+            let v = read_bf16_at(src, d);
+            *slot = v;
+            amax = amax.max(v.abs());
+        }
+        let scale = amax.max(1e-12) / FP8_E4M3_MAX;
+        let inv_scale = 1.0 / scale;
+        let mut sum_sq = 0.0_f32;
+        for slot in head_f32.iter_mut().take(layer.head_dim) {
+            let q = quantize_fp8_e4m3_roundtrip(*slot * inv_scale) * scale;
+            let q_bf = bf16::from_f32(q).to_f32();
+            *slot = q_bf;
+            sum_sq += q_bf * q_bf;
+        }
+
+        let inv_rms = 1.0 / (sum_sq / (layer.head_dim as f32) + ENGRAM_RMS_EPS).sqrt();
+        let w_norm = &layer.lookup_per_head_norms[head_idx];
+        let dst_base = t * engram_dim + head_idx * layer.head_dim;
+        for d in 0..layer.head_dim {
+            write_bf16_at(
+                &mut emb_bf16,
+                dst_base + d,
+                head_f32[d] * inv_rms * w_norm[d],
+            );
+        }
+    }
+    Ok(emb_bf16)
 }
 
 /// Computes odd `i64` hash multipliers matching `HYV4FlashEngramLayer::draw_hash_multipliers`

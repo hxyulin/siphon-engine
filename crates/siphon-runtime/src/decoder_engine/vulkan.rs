@@ -143,11 +143,17 @@ struct GenericVulkanPipelines {
     attn_sigmoid_gate_bf16: Option<VulkanPipeline>,
     gemm_fp8_b128_bf16: Option<VulkanPipeline>,
     gemm_int4_g128_bf16: Option<VulkanPipeline>,
+    bmm_strided_bf16: Option<VulkanPipeline>,
     moe_int4_g128_gate_up_swiglu_bf16: Option<VulkanPipeline>,
     moe_int4_g128_down_combine_bf16: Option<VulkanPipeline>,
     dfly_mtp_fusion_bf16: Option<VulkanPipeline>,
     dfly_slot_scale_residual_bf16: Option<VulkanPipeline>,
     mla_sparse_kv_share_attn_sink_bf16: Option<VulkanPipeline>,
+    mla_kv_rope_prep_bf16: Option<VulkanPipeline>,
+    mla_swa_topk_i32: Option<VulkanPipeline>,
+    indexer_tok_k_append_f32: Option<VulkanPipeline>,
+    compressed_indexer_key_pool_rope_f32: Option<VulkanPipeline>,
+    engram_gated_residual_bf16: Option<VulkanPipeline>,
 }
 
 fn compile_named(
@@ -306,6 +312,7 @@ impl GenericVulkanPipelines {
             )?,
             gemm_fp8_b128_bf16: compile_opt(rt, &shaders, "laminar_gemm_fp8_b128_bf16", 4, 12)?,
             gemm_int4_g128_bf16: compile_opt(rt, &shaders, "laminar_gemm_int4_g128_bf16", 4, 12)?,
+            bmm_strided_bf16: compile_opt(rt, &shaders, "laminar_bmm_strided_bf16", 3, 24)?,
             moe_int4_g128_gate_up_swiglu_bf16: compile_opt(
                 rt,
                 &shaders,
@@ -334,6 +341,35 @@ impl GenericVulkanPipelines {
                 "laminar_mla_sparse_kv_share_attn_sink_bf16",
                 5,
                 36,
+            )?,
+            mla_kv_rope_prep_bf16: compile_opt(
+                rt,
+                &shaders,
+                "laminar_mla_kv_rope_prep_bf16",
+                5,
+                36,
+            )?,
+            mla_swa_topk_i32: compile_opt(rt, &shaders, "laminar_mla_swa_topk_i32", 1, 16)?,
+            indexer_tok_k_append_f32: compile_opt(
+                rt,
+                &shaders,
+                "laminar_indexer_tok_k_append_f32",
+                2,
+                12,
+            )?,
+            compressed_indexer_key_pool_rope_f32: compile_opt(
+                rt,
+                &shaders,
+                "laminar_compressed_indexer_key_pool_rope_f32",
+                6,
+                40,
+            )?,
+            engram_gated_residual_bf16: compile_opt(
+                rt,
+                &shaders,
+                "laminar_engram_gated_residual_bf16",
+                10,
+                16,
             )?,
         })
     }
@@ -367,6 +403,7 @@ impl GenericVulkanPipelines {
             KernelId::AttnSigmoidGateBf16 => self.attn_sigmoid_gate_bf16.as_ref(),
             KernelId::GemmFp8B128Bf16 => self.gemm_fp8_b128_bf16.as_ref(),
             KernelId::GemmInt4G128Bf16 => self.gemm_int4_g128_bf16.as_ref(),
+            KernelId::BmmStridedBf16 => self.bmm_strided_bf16.as_ref(),
             KernelId::MoeInt4G128GateUpSwigluBf16 => {
                 self.moe_int4_g128_gate_up_swiglu_bf16.as_ref()
             }
@@ -376,6 +413,13 @@ impl GenericVulkanPipelines {
             KernelId::MlaSparseKvShareAttnSinkBf16 => {
                 self.mla_sparse_kv_share_attn_sink_bf16.as_ref()
             }
+            KernelId::MlaKvRopePrepBf16 => self.mla_kv_rope_prep_bf16.as_ref(),
+            KernelId::MlaSwaTopkI32 => self.mla_swa_topk_i32.as_ref(),
+            KernelId::IndexerTokKAppendF32 => self.indexer_tok_k_append_f32.as_ref(),
+            KernelId::CompressedIndexerKeyPoolRopeF32 => {
+                self.compressed_indexer_key_pool_rope_f32.as_ref()
+            }
+            KernelId::EngramGatedResidualBf16 => self.engram_gated_residual_bf16.as_ref(),
             _ => None,
         }
     }

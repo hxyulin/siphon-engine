@@ -2001,12 +2001,7 @@ pub(crate) fn detect_loaded_weight_precisions<B>(
                 }
                 inspect(&m.q_b_proj, &mut has_nvfp4, &mut has_bf16);
                 inspect(&m.kv_a_proj_with_mqa, &mut has_nvfp4, &mut has_bf16);
-                for w in &m.w_kc_t {
-                    inspect(w, &mut has_nvfp4, &mut has_bf16);
-                }
-                for w in &m.w_vc {
-                    inspect(w, &mut has_nvfp4, &mut has_bf16);
-                }
+                has_bf16 = true;
                 if let Some(ref gp) = m.gate_proj {
                     inspect(gp, &mut has_nvfp4, &mut has_bf16);
                 }

@@ -19,6 +19,7 @@ use std::{
 use half::bf16;
 
 use super::hy41_cpu::{read_bf16_at, read_u32_at, silu_f32};
+use crate::t16_simd_affinity::{ensure_t16_caller_pinned, pin_t16_worker};
 
 /// One cold-miss expert routed by one or more tokens in the current step.
 pub(super) struct CpuMissExpert {
@@ -96,6 +97,19 @@ struct JobSlot {
 // `end_barrier.wait()`.
 unsafe impl Sync for JobSlot {}
 unsafe impl Send for JobSlot {}
+
+/// Returns whether explicit Linux physical-core pinning is requested (`SIPHON_HY41_CPU_PIN=1`).
+///
+/// Default is `false` so Linux's scheduler can migrate CPU-MoE workers around co-scheduled host
+/// processes instead of stalling at the lock-step barrier behind a preempted pinned core.
+#[inline]
+fn pin_workers_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("SIPHON_HY41_CPU_PIN")
+            .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "on"))
+    })
+}
 
 /// Persistent low-latency CPU worker pool for parallel AVX-512 INT4-G128 MoE miss execution.
 pub(super) struct Hy41CpuInt4MoePool {
@@ -190,9 +204,14 @@ impl Hy41CpuInt4MoePool {
         self.slot.start_barrier.wait(0);
 
         // Main thread executes shard 0; catch unwind so we always cross `end_barrier` cleanly.
-        let main_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(0, nt)));
+        let main_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if pin_workers_enabled() {
+                ensure_t16_caller_pinned(nt);
+            }
+            f(0, nt);
+        }));
 
-        self.slot.end_barrier.wait(1000);
+        self.slot.end_barrier.wait(2_000);
         unsafe {
             *self.slot.job.get() = None;
         }
@@ -316,18 +335,20 @@ impl Hy41CpuInt4MoePool {
                         col
                     };
 
-                    if use_avx512 && miss.routes.len() >= 4 {
+                    if use_avx512 && miss.routes.len() >= 2 {
                         let mut ri = 0usize;
                         while ri < miss.routes.len() {
-                            if miss.routes.len() - ri >= 4 {
+                            let rem = miss.routes.len() - ri;
+                            if rem >= 3 {
+                                let take = rem.min(4);
                                 let x0 = &x_perm[miss.routes[ri].0 * exp_in_dim..];
                                 let x1 = &x_perm[miss.routes[ri + 1].0 * exp_in_dim..];
                                 let x2 = &x_perm[miss.routes[ri + 2].0 * exp_in_dim..];
-                                let x3 = &x_perm[miss.routes[ri + 3].0 * exp_in_dim..];
+                                let x3 = &x_perm[miss.routes[ri + take - 1].0 * exp_in_dim..];
                                 let ga =
                                     dot_int4_g128_fast4(x0, x1, x2, x3, gate_p, gate_s, in_groups);
                                 let ua = dot_int4_g128_fast4(x0, x1, x2, x3, up_p, up_s, in_groups);
-                                for k in 0..4 {
+                                for k in 0..take {
                                     let g_c = if swiglu_limit > 0.0 {
                                         ga[k].min(swiglu_limit)
                                     } else {
@@ -345,7 +366,31 @@ impl Hy41CpuInt4MoePool {
                                             .add((r0 + ri + k) * inter_dim + dst_col) = act;
                                     }
                                 }
-                                ri += 4;
+                                ri += take;
+                            } else if rem == 2 {
+                                let x0 = &x_perm[miss.routes[ri].0 * exp_in_dim..];
+                                let x1 = &x_perm[miss.routes[ri + 1].0 * exp_in_dim..];
+                                let ga = dot_int4_g128_fast2(x0, x1, gate_p, gate_s, in_groups);
+                                let ua = dot_int4_g128_fast2(x0, x1, up_p, up_s, in_groups);
+                                for k in 0..2 {
+                                    let g_c = if swiglu_limit > 0.0 {
+                                        ga[k].min(swiglu_limit)
+                                    } else {
+                                        ga[k]
+                                    };
+                                    let u_c = if swiglu_limit > 0.0 {
+                                        ua[k].clamp(-swiglu_limit, swiglu_limit)
+                                    } else {
+                                        ua[k]
+                                    };
+                                    let act = bf16::from_f32(silu_f32(g_c) * u_c).to_f32();
+                                    // SAFETY: `(r0 + ri + k, dst_col)` is uniquely owned by `tid`.
+                                    unsafe {
+                                        *(hidden_ptr as *mut f32)
+                                            .add((r0 + ri + k) * inter_dim + dst_col) = act;
+                                    }
+                                }
+                                ri += 2;
                             } else {
                                 let tok = miss.routes[ri].0;
                                 let xp = &x_perm[tok * exp_in_dim..(tok + 1) * exp_in_dim];
@@ -451,22 +496,34 @@ impl Hy41CpuInt4MoePool {
                     let w_p = &dn_packed[p_off..p_off + dn_k_words * 4];
                     let w_s = &dn_scales[s_off..s_off + dn_k_groups * 2];
 
-                    if use_avx512 && miss.routes.len() >= 4 {
+                    if use_avx512 && miss.routes.len() >= 2 {
                         let mut ri = 0usize;
                         while ri < miss.routes.len() {
-                            if miss.routes.len() - ri >= 4 {
+                            let rem = miss.routes.len() - ri;
+                            if rem >= 3 {
+                                let take = rem.min(4);
                                 let h0 = &hidden_ro[(r0 + ri) * inter_dim..];
                                 let h1 = &hidden_ro[(r0 + ri + 1) * inter_dim..];
                                 let h2 = &hidden_ro[(r0 + ri + 2) * inter_dim..];
-                                let h3 = &hidden_ro[(r0 + ri + 3) * inter_dim..];
+                                let h3 = &hidden_ro[(r0 + ri + take - 1) * inter_dim..];
                                 let accs =
                                     dot_int4_g128_fast4(h0, h1, h2, h3, w_p, w_s, inter_groups);
-                                for k in 0..4 {
+                                for k in 0..take {
                                     let (tok, weight) = miss.routes[ri + k];
                                     local_out[tok * exp_in_dim + col] =
                                         weight.mul_add(accs[k], local_out[tok * exp_in_dim + col]);
                                 }
-                                ri += 4;
+                                ri += take;
+                            } else if rem == 2 {
+                                let h0 = &hidden_ro[(r0 + ri) * inter_dim..];
+                                let h1 = &hidden_ro[(r0 + ri + 1) * inter_dim..];
+                                let accs = dot_int4_g128_fast2(h0, h1, w_p, w_s, inter_groups);
+                                for k in 0..2 {
+                                    let (tok, weight) = miss.routes[ri + k];
+                                    local_out[tok * exp_in_dim + col] =
+                                        weight.mul_add(accs[k], local_out[tok * exp_in_dim + col]);
+                                }
+                                ri += 2;
                             } else {
                                 let (tok, weight) = miss.routes[ri];
                                 let hp =
@@ -524,8 +581,11 @@ impl Drop for Hy41CpuInt4MoePool {
 }
 
 fn worker_loop(tid: usize, num_threads: usize, slot: &JobSlot) {
+    if pin_workers_enabled() {
+        pin_t16_worker(tid, num_threads);
+    }
     loop {
-        slot.start_barrier.wait(1500);
+        slot.start_barrier.wait(4_000);
         if slot.shutdown.load(Ordering::Acquire) {
             return;
         }
@@ -540,7 +600,7 @@ fn worker_loop(tid: usize, num_threads: usize, slot: &JobSlot) {
                 slot.worker_panicked.store(true, Ordering::Release);
             }
         }
-        slot.end_barrier.wait(1000);
+        slot.end_barrier.wait(2_000);
     }
 }
 
@@ -587,6 +647,26 @@ fn dot_int4_g128_fast(x_perm: &[f32], w_packed: &[u8], w_scales: &[u8], groups: 
     #[cfg(not(target_arch = "x86_64"))]
     {
         let _ = (x_perm, w_packed, w_scales, groups);
+        unreachable!("is_avx512_usable is false on non-x86_64")
+    }
+}
+
+#[inline]
+fn dot_int4_g128_fast2(
+    x0: &[f32],
+    x1: &[f32],
+    w_packed: &[u8],
+    w_scales: &[u8],
+    groups: usize,
+) -> [f32; 2] {
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: caller verified `is_avx512_usable()` and `groups * 128` bounds.
+        unsafe { dot_int4_g128_avx512_batch2(x0, x1, w_packed, w_scales, groups) }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (x0, x1, w_packed, w_scales, groups);
         unreachable!("is_avx512_usable is false on non-x86_64")
     }
 }
@@ -674,6 +754,56 @@ unsafe fn dot_int4_g128_avx512(
         }
     }
     _mm512_reduce_add_ps(row_acc)
+}
+
+/// Evaluates 2 tokens against the SAME INT4-G128 weight row with a single DDR5 weight load and
+/// single nibble dequantization (2× less weight bandwidth & dequant overhead on DFly2.1 verify!).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn dot_int4_g128_avx512_batch2(
+    x0: &[f32],
+    x1: &[f32],
+    w_packed: &[u8],
+    w_scales: &[u8],
+    groups: usize,
+) -> [f32; 2] {
+    use std::arch::x86_64::{
+        _MM_HINT_T0, _mm_prefetch, _mm512_and_si512, _mm512_cvtepi32_ps, _mm512_fmadd_ps,
+        _mm512_loadu_ps, _mm512_loadu_si512, _mm512_reduce_add_ps, _mm512_set1_epi32,
+        _mm512_set1_ps, _mm512_setzero_ps, _mm512_srli_epi32, _mm512_sub_epi32,
+    };
+
+    let mask_f = _mm512_set1_epi32(0xF);
+    let zp8 = _mm512_set1_epi32(8);
+    let mut r0 = _mm512_setzero_ps();
+    let mut r1 = _mm512_setzero_ps();
+    let p_x0 = x0.as_ptr();
+    let p_x1 = x1.as_ptr();
+    let wp_ptr = w_packed.as_ptr();
+
+    for g in 0..groups {
+        let sc = _mm512_set1_ps(read_bf16_fast(w_scales, g));
+        // SAFETY: caller ensures `groups * 128` elements in `x0..x1` and `groups * 64` in `w_packed`.
+        unsafe {
+            if g + 2 < groups {
+                _mm_prefetch(wp_ptr.add((g + 2) * 64).cast(), _MM_HINT_T0);
+            }
+            let mut packed = _mm512_loadu_si512(wp_ptr.add(g * 64).cast());
+            let mut g0 = _mm512_setzero_ps();
+            let mut g1 = _mm512_setzero_ps();
+            let base = g * 128;
+            for j in 0..8 {
+                let q = _mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_and_si512(packed, mask_f), zp8));
+                let off = base + j * 16;
+                g0 = _mm512_fmadd_ps(q, _mm512_loadu_ps(p_x0.add(off)), g0);
+                g1 = _mm512_fmadd_ps(q, _mm512_loadu_ps(p_x1.add(off)), g1);
+                packed = _mm512_srli_epi32(packed, 4);
+            }
+            r0 = _mm512_fmadd_ps(g0, sc, r0);
+            r1 = _mm512_fmadd_ps(g1, sc, r1);
+        }
+    }
+    [_mm512_reduce_add_ps(r0), _mm512_reduce_add_ps(r1)]
 }
 
 /// Evaluates 4 tokens against the SAME INT4-G128 weight row with a single DDR5 weight load and

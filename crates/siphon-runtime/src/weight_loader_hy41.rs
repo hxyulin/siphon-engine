@@ -269,11 +269,12 @@ fn read_linear_as_f32_matrix(
     }
 }
 
-/// Per-head absorbed MLA projection pair `(W_kc^T, W_vc)`.
-pub(crate) type AbsorbedMlaKvB<B> = (Vec<LinearWeight<B>>, Vec<LinearWeight<B>>);
+/// Stacked absorbed MLA projection pair `(W_kc^T [n_q, kv_lora, qk_nope], W_vc [n_q, v_dim, kv_lora])` BF16.
+pub(crate) type AbsorbedMlaKvB<B> = (B, B);
 
-/// Splits `kv_b_proj` (`[n_q * (qk_nope + v_head_dim), kv_lora_rank]`) into per-head absorbed
-/// `W_kc[h]^T` (`[kv_lora_rank, qk_nope]` BF16) and `W_vc[h]` (`[v_head_dim, kv_lora_rank]` BF16).
+/// Splits `kv_b_proj` (`[n_q * (qk_nope + v_head_dim), kv_lora_rank]`) into two contiguous stacked
+/// 3D BF16 device buffers: `W_kc^T` (`[n_q, kv_lora_rank, qk_nope]`) and `W_vc`
+/// (`[n_q, v_head_dim, kv_lora_rank]`) for single-dispatch `laminar_bmm_strided_bf16`.
 pub(crate) fn load_mla_absorbed_kv_b<A: DeviceAllocator>(
     index: &ShardIndex,
     alloc: &A,
@@ -286,26 +287,16 @@ pub(crate) fn load_mla_absorbed_kv_b<A: DeviceAllocator>(
     let rows_per_head = qk_nope + v_head_dim;
     let mat = read_linear_as_f32_matrix(index, kv_b_base, n_q * rows_per_head, kv_lora_rank)?;
 
-    let mut w_kc_t = Vec::with_capacity(n_q);
-    let mut w_vc = Vec::with_capacity(n_q);
+    let mut kc_t_bytes = Vec::with_capacity(n_q * kv_lora_rank * qk_nope * 2);
+    let mut vc_bytes = Vec::with_capacity(n_q * v_head_dim * kv_lora_rank * 2);
     for h in 0..n_q {
         let head_row0 = h * rows_per_head;
-        // W_kc[h]^T: [kv_lora_rank, qk_nope]
-        let mut kc_t_bytes = Vec::with_capacity(kv_lora_rank * qk_nope * 2);
         for m in 0..kv_lora_rank {
             for d in 0..qk_nope {
                 let v = mat[(head_row0 + d) * kv_lora_rank + m];
                 kc_t_bytes.extend_from_slice(&bf16::from_f32(v).to_le_bytes());
             }
         }
-        w_kc_t.push(LinearWeight::Bf16 {
-            w: alloc.upload_bytes(&kc_t_bytes)?,
-            out_dim: kv_lora_rank,
-            in_dim: qk_nope,
-        });
-
-        // W_vc[h]: [v_head_dim, kv_lora_rank]
-        let mut vc_bytes = Vec::with_capacity(v_head_dim * kv_lora_rank * 2);
         for d in 0..v_head_dim {
             let row_off = (head_row0 + qk_nope + d) * kv_lora_rank;
             for m in 0..kv_lora_rank {
@@ -313,13 +304,11 @@ pub(crate) fn load_mla_absorbed_kv_b<A: DeviceAllocator>(
                 vc_bytes.extend_from_slice(&bf16::from_f32(v).to_le_bytes());
             }
         }
-        w_vc.push(LinearWeight::Bf16 {
-            w: alloc.upload_bytes(&vc_bytes)?,
-            out_dim: v_head_dim,
-            in_dim: kv_lora_rank,
-        });
     }
-    Ok((w_kc_t, w_vc))
+    Ok((
+        alloc.upload_bytes(&kc_t_bytes)?,
+        alloc.upload_bytes(&vc_bytes)?,
+    ))
 }
 
 /// Loads `GenericMlaWeights` for one `MixerSpec::Mla` layer (Hy4.1-flash / DeepSeek-V2/V3).

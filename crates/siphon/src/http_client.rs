@@ -24,8 +24,8 @@ pub struct RemoteHttpClient {
     host: String,
     port: u16,
     base_path: String,
-    /// Persistent keep-alive connection pool (reused across sequential tensor/range fetches).
-    pool: Arc<Mutex<Option<BufReader<TcpStream>>>>,
+    /// Persistent keep-alive connection pool (reused across concurrent/sequential fetches).
+    pool: Arc<Mutex<Vec<BufReader<TcpStream>>>>,
 }
 
 impl RemoteHttpClient {
@@ -59,7 +59,7 @@ impl RemoteHttpClient {
             host,
             port,
             base_path,
-            pool: Arc::new(Mutex::new(None)),
+            pool: Arc::new(Mutex::new(Vec::new())),
         })
     }
 
@@ -85,7 +85,7 @@ impl RemoteHttpClient {
     }
 
     fn take_or_connect(&self) -> Result<BufReader<TcpStream>> {
-        if let Some(conn) = self.pool.lock().unwrap().take() {
+        if let Some(conn) = self.pool.lock().unwrap().pop() {
             return Ok(conn);
         }
         self.connect()
@@ -93,8 +93,8 @@ impl RemoteHttpClient {
 
     fn return_conn(&self, conn: BufReader<TcpStream>) {
         let mut guard = self.pool.lock().unwrap();
-        if guard.is_none() {
-            *guard = Some(conn);
+        if guard.len() < 8 {
+            guard.push(conn);
         }
     }
 

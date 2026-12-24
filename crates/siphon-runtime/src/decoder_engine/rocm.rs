@@ -344,11 +344,17 @@ struct GenericRocmKernels {
     attn_sigmoid_gate_bf16: Option<HipFunction>,
     gemm_fp8_b128_bf16: Option<HipFunction>,
     gemm_int4_g128_bf16: Option<HipFunction>,
+    bmm_strided_bf16: Option<HipFunction>,
     moe_int4_g128_gate_up_swiglu_bf16: Option<HipFunction>,
     moe_int4_g128_down_combine_bf16: Option<HipFunction>,
     dfly_mtp_fusion_bf16: Option<HipFunction>,
     dfly_slot_scale_residual_bf16: Option<HipFunction>,
     mla_sparse_kv_share_attn_sink_bf16: Option<HipFunction>,
+    mla_kv_rope_prep_bf16: Option<HipFunction>,
+    mla_swa_topk_i32: Option<HipFunction>,
+    indexer_tok_k_append_f32: Option<HipFunction>,
+    compressed_indexer_key_pool_rope_f32: Option<HipFunction>,
+    engram_gated_residual_bf16: Option<HipFunction>,
     dflash: Option<DflashRocmKernels>,
 }
 
@@ -562,6 +568,7 @@ impl GenericRocmKernels {
             attn_sigmoid_gate_bf16: opt(rt, "laminar_attn_sigmoid_gate_bf16")?,
             gemm_fp8_b128_bf16: opt(rt, "laminar_gemm_fp8_b128_bf16")?,
             gemm_int4_g128_bf16: opt(rt, "laminar_gemm_int4_g128_bf16")?,
+            bmm_strided_bf16: opt(rt, "laminar_bmm_strided_bf16")?,
             moe_int4_g128_gate_up_swiglu_bf16: opt(
                 rt,
                 "laminar_moe_int4_g128_gate_up_swiglu_bf16",
@@ -573,6 +580,14 @@ impl GenericRocmKernels {
                 rt,
                 "laminar_mla_sparse_kv_share_attn_sink_bf16",
             )?,
+            mla_kv_rope_prep_bf16: opt(rt, "laminar_mla_kv_rope_prep_bf16")?,
+            mla_swa_topk_i32: opt(rt, "laminar_mla_swa_topk_i32")?,
+            indexer_tok_k_append_f32: opt(rt, "laminar_indexer_tok_k_append_f32")?,
+            compressed_indexer_key_pool_rope_f32: opt(
+                rt,
+                "laminar_compressed_indexer_key_pool_rope_f32",
+            )?,
+            engram_gated_residual_bf16: opt(rt, "laminar_engram_gated_residual_bf16")?,
             dflash,
         })
     }
@@ -630,11 +645,17 @@ impl GenericRocmKernels {
             KernelId::AttnSigmoidGateBf16 => self.attn_sigmoid_gate_bf16,
             KernelId::GemmFp8B128Bf16 => self.gemm_fp8_b128_bf16,
             KernelId::GemmInt4G128Bf16 => self.gemm_int4_g128_bf16,
+            KernelId::BmmStridedBf16 => self.bmm_strided_bf16,
             KernelId::MoeInt4G128GateUpSwigluBf16 => self.moe_int4_g128_gate_up_swiglu_bf16,
             KernelId::MoeInt4G128DownCombineBf16 => self.moe_int4_g128_down_combine_bf16,
             KernelId::DflyMtpFusionBf16 => self.dfly_mtp_fusion_bf16,
             KernelId::DflySlotScaleResidualBf16 => self.dfly_slot_scale_residual_bf16,
             KernelId::MlaSparseKvShareAttnSinkBf16 => self.mla_sparse_kv_share_attn_sink_bf16,
+            KernelId::MlaKvRopePrepBf16 => self.mla_kv_rope_prep_bf16,
+            KernelId::MlaSwaTopkI32 => self.mla_swa_topk_i32,
+            KernelId::IndexerTokKAppendF32 => self.indexer_tok_k_append_f32,
+            KernelId::CompressedIndexerKeyPoolRopeF32 => self.compressed_indexer_key_pool_rope_f32,
+            KernelId::EngramGatedResidualBf16 => self.engram_gated_residual_bf16,
             KernelId::EmbedNvfp4Bf16
             | KernelId::MoeRouterGroupTopk
             | KernelId::DflashPackTaps

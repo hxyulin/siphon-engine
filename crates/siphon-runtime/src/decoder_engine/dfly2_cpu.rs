@@ -144,7 +144,6 @@ impl Dfly2CpuState {
     #[expect(
         clippy::too_many_arguments,
         clippy::too_many_lines,
-        clippy::similar_names,
         reason = "complete DFly2.1 CPU draft round: mtp_fusion -> shared-KV MLA layers -> logit_correction + confidence_head -> target lm_head"
     )]
     pub(super) fn draft_block(
@@ -285,25 +284,25 @@ impl Dfly2CpuState {
                 );
             }
 
-            // Absorb Q_nope with W_kc[h]^T.
+            // Absorb Q_nope with stacked `W_kc^T` (`[n_q, kv_lora, qk_nope]` BF16).
             let mut q_abs = vec![0u8; b * n_q * latent_dim * 2];
-            let mut qn_h = vec![0u8; b * cfg.qk_nope_head_dim * 2];
-            let mut qa_h = vec![0u8; b * cfg.kv_lora_rank * 2];
-            for (head, w_kc) in mla.w_kc_t.iter().enumerate().take(n_q) {
-                for s in 0..b {
-                    let src = ((s * n_q + head) * qk_dim) * 2;
-                    let dst = s * cfg.qk_nope_head_dim * 2;
-                    qn_h[dst..dst + cfg.qk_nope_head_dim * 2]
-                        .copy_from_slice(&q_buf[src..src + cfg.qk_nope_head_dim * 2]);
-                }
-                cpu_linear_hy41(&qn_h, w_kc, &mut qa_h, b)?;
-                for s in 0..b {
-                    let dst = ((s * n_q + head) * latent_dim) * 2;
-                    let src_a = s * cfg.kv_lora_rank * 2;
-                    let src_r = ((s * n_q + head) * qk_dim + cfg.qk_nope_head_dim) * 2;
-                    q_abs[dst..dst + cfg.kv_lora_rank * 2]
-                        .copy_from_slice(&qa_h[src_a..src_a + cfg.kv_lora_rank * 2]);
-                    q_abs[dst + cfg.kv_lora_rank * 2..dst + latent_dim * 2]
+            for s in 0..b {
+                for head in 0..n_q {
+                    let qn_base = (s * n_q + head) * qk_dim;
+                    let dst_base = (s * n_q + head) * latent_dim;
+                    let w_h_base = head * cfg.kv_lora_rank * cfg.qk_nope_head_dim;
+                    for col in 0..cfg.kv_lora_rank {
+                        let w_row = w_h_base + col * cfg.qk_nope_head_dim;
+                        let mut acc = 0.0_f32;
+                        for c in 0..cfg.qk_nope_head_dim {
+                            acc = read_bf16_at(&q_buf, qn_base + c)
+                                .mul_add(read_bf16_at(&mla.w_kc_t, w_row + c), acc);
+                        }
+                        write_bf16_at(&mut q_abs, dst_base + col, acc);
+                    }
+                    let src_r = (qn_base + cfg.qk_nope_head_dim) * 2;
+                    let dst_r = (dst_base + cfg.kv_lora_rank) * 2;
+                    q_abs[dst_r..dst_r + cfg.qk_rope_head_dim * 2]
                         .copy_from_slice(&q_buf[src_r..src_r + cfg.qk_rope_head_dim * 2]);
                 }
             }
@@ -349,21 +348,20 @@ impl Dfly2CpuState {
             );
 
             let mut attn_out = vec![0u8; b * n_q * cfg.v_head_dim * 2];
-            let mut lh = vec![0u8; b * cfg.kv_lora_rank * 2];
-            let mut vh = vec![0u8; b * cfg.v_head_dim * 2];
-            for (head, w_v) in mla.w_vc.iter().enumerate().take(n_q) {
-                for s in 0..b {
-                    let src = ((s * n_q + head) * cfg.kv_lora_rank) * 2;
-                    let dst = s * cfg.kv_lora_rank * 2;
-                    lh[dst..dst + cfg.kv_lora_rank * 2]
-                        .copy_from_slice(&lat_out[src..src + cfg.kv_lora_rank * 2]);
-                }
-                cpu_linear_hy41(&lh, w_v, &mut vh, b)?;
-                for s in 0..b {
-                    let dst = ((s * n_q + head) * cfg.v_head_dim) * 2;
-                    let src = s * cfg.v_head_dim * 2;
-                    attn_out[dst..dst + cfg.v_head_dim * 2]
-                        .copy_from_slice(&vh[src..src + cfg.v_head_dim * 2]);
+            for s in 0..b {
+                for head in 0..n_q {
+                    let lat_base = (s * n_q + head) * cfg.kv_lora_rank;
+                    let dst_base = (s * n_q + head) * cfg.v_head_dim;
+                    let w_h_base = head * cfg.v_head_dim * cfg.kv_lora_rank;
+                    for col in 0..cfg.v_head_dim {
+                        let w_row = w_h_base + col * cfg.kv_lora_rank;
+                        let mut acc = 0.0_f32;
+                        for c in 0..cfg.kv_lora_rank {
+                            acc = read_bf16_at(&lat_out, lat_base + c)
+                                .mul_add(read_bf16_at(&mla.w_vc, w_row + c), acc);
+                        }
+                        write_bf16_at(&mut attn_out, dst_base + col, acc);
+                    }
                 }
             }
 

@@ -215,11 +215,17 @@ struct GenericMetalPipelines {
     attn_sigmoid_gate_bf16: Option<MetalPipeline>,
     gemm_fp8_b128_bf16: Option<MetalPipeline>,
     gemm_int4_g128_bf16: Option<MetalPipeline>,
+    bmm_strided_bf16: Option<MetalPipeline>,
     moe_int4_g128_gate_up_swiglu_bf16: Option<MetalPipeline>,
     moe_int4_g128_down_combine_bf16: Option<MetalPipeline>,
     dfly_mtp_fusion_bf16: Option<MetalPipeline>,
     dfly_slot_scale_residual_bf16: Option<MetalPipeline>,
     mla_sparse_kv_share_attn_sink_bf16: Option<MetalPipeline>,
+    mla_kv_rope_prep_bf16: Option<MetalPipeline>,
+    mla_swa_topk_i32: Option<MetalPipeline>,
+    indexer_tok_k_append_f32: Option<MetalPipeline>,
+    compressed_indexer_key_pool_rope_f32: Option<MetalPipeline>,
+    engram_gated_residual_bf16: Option<MetalPipeline>,
     dflash: Option<DflashMetalPipelines>,
 }
 
@@ -240,7 +246,7 @@ impl GenericMetalPipelines {
             .weight_precisions
             .contains(&CanonicalWeightPrecision::Nvfp4W4A16);
 
-        let all_specs: [(&str, u32, u32, bool); 42] = [
+        let all_specs: [(&str, u32, u32, bool); 48] = [
             (
                 "laminar_rmsnorm_bf16",
                 0,
@@ -373,11 +379,17 @@ impl GenericMetalPipelines {
             ("laminar_attn_sigmoid_gate_bf16", 0, 0, false),
             ("laminar_gemm_fp8_b128_bf16", 0, 0, false),
             ("laminar_gemm_int4_g128_bf16", 0, 0, false),
+            ("laminar_bmm_strided_bf16", 0, 0, false),
             ("laminar_moe_int4_g128_gate_up_swiglu_bf16", 0, 0, false),
             ("laminar_moe_int4_g128_down_combine_bf16", 0, 0, false),
             ("laminar_dfly_mtp_fusion_bf16", 0, 0, false),
             ("laminar_dfly_slot_scale_residual_bf16", 0, 0, false),
             ("laminar_mla_sparse_kv_share_attn_sink_bf16", 0, 0, false),
+            ("laminar_mla_kv_rope_prep_bf16", 0, 0, false),
+            ("laminar_mla_swa_topk_i32", 0, 0, false),
+            ("laminar_indexer_tok_k_append_f32", 0, 0, false),
+            ("laminar_compressed_indexer_key_pool_rope_f32", 0, 0, false),
+            ("laminar_engram_gated_residual_bf16", 0, 0, false),
         ];
         let active_indices: Vec<usize> = all_specs
             .iter()
@@ -410,7 +422,7 @@ impl GenericMetalPipelines {
             Ok((base_pipes, nvfp4, dflash))
         })?;
 
-        let mut slots: [Option<MetalPipeline>; 42] = std::array::from_fn(|_| None);
+        let mut slots: [Option<MetalPipeline>; 48] = std::array::from_fn(|_| None);
         for (idx, pipe) in active_indices.into_iter().zip(compiled_base) {
             slots[idx] = Some(pipe);
         }
@@ -458,11 +470,17 @@ impl GenericMetalPipelines {
             attn_sigmoid_gate_bf16: next(),
             gemm_fp8_b128_bf16: next(),
             gemm_int4_g128_bf16: next(),
+            bmm_strided_bf16: next(),
             moe_int4_g128_gate_up_swiglu_bf16: next(),
             moe_int4_g128_down_combine_bf16: next(),
             dfly_mtp_fusion_bf16: next(),
             dfly_slot_scale_residual_bf16: next(),
             mla_sparse_kv_share_attn_sink_bf16: next(),
+            mla_kv_rope_prep_bf16: next(),
+            mla_swa_topk_i32: next(),
+            indexer_tok_k_append_f32: next(),
+            compressed_indexer_key_pool_rope_f32: next(),
+            engram_gated_residual_bf16: next(),
             nvfp4,
             dflash,
             lib,
@@ -519,6 +537,7 @@ impl GenericMetalPipelines {
             KernelId::AttnSigmoidGateBf16 => self.attn_sigmoid_gate_bf16.as_ref(),
             KernelId::GemmFp8B128Bf16 => self.gemm_fp8_b128_bf16.as_ref(),
             KernelId::GemmInt4G128Bf16 => self.gemm_int4_g128_bf16.as_ref(),
+            KernelId::BmmStridedBf16 => self.bmm_strided_bf16.as_ref(),
             KernelId::MoeInt4G128GateUpSwigluBf16 => {
                 self.moe_int4_g128_gate_up_swiglu_bf16.as_ref()
             }
@@ -528,6 +547,13 @@ impl GenericMetalPipelines {
             KernelId::MlaSparseKvShareAttnSinkBf16 => {
                 self.mla_sparse_kv_share_attn_sink_bf16.as_ref()
             }
+            KernelId::MlaKvRopePrepBf16 => self.mla_kv_rope_prep_bf16.as_ref(),
+            KernelId::MlaSwaTopkI32 => self.mla_swa_topk_i32.as_ref(),
+            KernelId::IndexerTokKAppendF32 => self.indexer_tok_k_append_f32.as_ref(),
+            KernelId::CompressedIndexerKeyPoolRopeF32 => {
+                self.compressed_indexer_key_pool_rope_f32.as_ref()
+            }
+            KernelId::EngramGatedResidualBf16 => self.engram_gated_residual_bf16.as_ref(),
             KernelId::MoeRouterSoftmaxTopk | KernelId::SampleTopkpDflashF32 => None,
         }
     }

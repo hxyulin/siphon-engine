@@ -1066,25 +1066,25 @@ pub(super) fn run_mla_slice_cpu(
         );
     }
 
-    // 4. Absorb Q_nope with W_kc[h]^T -> `q_absorbed [n_toks, n_q, kv_lora + qk_rope]`.
+    // 4. Absorb Q_nope with stacked `W_kc^T` (`[n_q, kv_lora, qk_nope]` BF16) -> `q_absorbed`.
     let mut q_absorbed = vec![0u8; n_toks * n_q * latent_dim * 2];
-    let mut q_nope_h = vec![0u8; n_toks * qk_nope_head_dim * 2];
-    let mut q_abs_h = vec![0u8; n_toks * kv_lora_rank * 2];
-    for (h, w_kc) in mla.w_kc_t.iter().enumerate().take(n_q) {
-        for t in 0..n_toks {
-            let src = ((t * n_q + h) * qk_dim) * 2;
-            let dst = t * qk_nope_head_dim * 2;
-            q_nope_h[dst..dst + qk_nope_head_dim * 2]
-                .copy_from_slice(&q_buf[src..src + qk_nope_head_dim * 2]);
-        }
-        cpu_linear_hy41(&q_nope_h, w_kc, &mut q_abs_h, n_toks)?;
-        for t in 0..n_toks {
-            let dst = ((t * n_q + h) * latent_dim) * 2;
-            let src_abs = t * kv_lora_rank * 2;
-            let src_rot = ((t * n_q + h) * qk_dim + qk_nope_head_dim) * 2;
-            q_absorbed[dst..dst + kv_lora_rank * 2]
-                .copy_from_slice(&q_abs_h[src_abs..src_abs + kv_lora_rank * 2]);
-            q_absorbed[dst + kv_lora_rank * 2..dst + latent_dim * 2]
+    for t in 0..n_toks {
+        for h in 0..n_q {
+            let qn_base = (t * n_q + h) * qk_dim;
+            let dst_base = (t * n_q + h) * latent_dim;
+            let w_h_base = h * kv_lora_rank * qk_nope_head_dim;
+            for col in 0..kv_lora_rank {
+                let w_row = w_h_base + col * qk_nope_head_dim;
+                let mut acc = 0.0_f32;
+                for c in 0..qk_nope_head_dim {
+                    acc = read_bf16_at(&q_buf, qn_base + c)
+                        .mul_add(read_bf16_at(&mla.w_kc_t, w_row + c), acc);
+                }
+                write_bf16_at(&mut q_absorbed, dst_base + col, acc);
+            }
+            let src_rot = (qn_base + qk_nope_head_dim) * 2;
+            let dst_rot = (dst_base + kv_lora_rank) * 2;
+            q_absorbed[dst_rot..dst_rot + qk_rope_head_dim * 2]
                 .copy_from_slice(&q_buf[src_rot..src_rot + qk_rope_head_dim * 2]);
         }
     }
@@ -1275,22 +1275,22 @@ pub(super) fn run_mla_slice_cpu(
         softmax_scale,
     );
 
-    // 7. Expand latent_out per head via W_vc[h] -> `[n_toks, n_q * v_head_dim]`.
+    // 7. Expand latent_out per head via stacked `W_vc` (`[n_q, v_head_dim, kv_lora]` BF16) -> `attn_out`.
     let mut attn_out = vec![0u8; n_toks * n_q * v_head_dim * 2];
-    let mut lat_h = vec![0u8; n_toks * kv_lora_rank * 2];
-    let mut val_h = vec![0u8; n_toks * v_head_dim * 2];
-    for (h, w_v) in mla.w_vc.iter().enumerate().take(n_q) {
-        for t in 0..n_toks {
-            let src = ((t * n_q + h) * kv_lora_rank) * 2;
-            let dst = t * kv_lora_rank * 2;
-            lat_h[dst..dst + kv_lora_rank * 2]
-                .copy_from_slice(&latent_out[src..src + kv_lora_rank * 2]);
-        }
-        cpu_linear_hy41(&lat_h, w_v, &mut val_h, n_toks)?;
-        for t in 0..n_toks {
-            let dst = ((t * n_q + h) * v_head_dim) * 2;
-            let src = t * v_head_dim * 2;
-            attn_out[dst..dst + v_head_dim * 2].copy_from_slice(&val_h[src..src + v_head_dim * 2]);
+    for t in 0..n_toks {
+        for h in 0..n_q {
+            let lat_base = (t * n_q + h) * kv_lora_rank;
+            let dst_base = (t * n_q + h) * v_head_dim;
+            let w_h_base = h * v_head_dim * kv_lora_rank;
+            for col in 0..v_head_dim {
+                let w_row = w_h_base + col * kv_lora_rank;
+                let mut acc = 0.0_f32;
+                for c in 0..kv_lora_rank {
+                    acc = read_bf16_at(&latent_out, lat_base + c)
+                        .mul_add(read_bf16_at(&mla.w_vc, w_row + c), acc);
+                }
+                write_bf16_at(&mut attn_out, dst_base + col, acc);
+            }
         }
     }
 

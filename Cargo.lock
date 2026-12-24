@@ -1130,7 +1130,7 @@ dependencies = [
 [[package]]
 name = "laminar-core"
 version = "0.3.0"
-source = "git+https://github.com/hxyulin/laminar.git?rev=fcc3e8986eee011e39716f02e8f131addff7858d#fcc3e8986eee011e39716f02e8f131addff7858d"
+source = "git+https://github.com/hxyulin/laminar.git?rev=3639e268e54d93f49eafecdc79c8b25c1258eca3#3639e268e54d93f49eafecdc79c8b25c1258eca3"
 dependencies = [
  "anyhow",
  "serde",
@@ -1140,7 +1140,7 @@ dependencies = [
 [[package]]
 name = "laminar-runtime"
 version = "0.3.0"
-source = "git+https://github.com/hxyulin/laminar.git?rev=fcc3e8986eee011e39716f02e8f131addff7858d#fcc3e8986eee011e39716f02e8f131addff7858d"
+source = "git+https://github.com/hxyulin/laminar.git?rev=3639e268e54d93f49eafecdc79c8b25c1258eca3#3639e268e54d93f49eafecdc79c8b25c1258eca3"
 dependencies = [
  "anyhow",
  "ash",

@@ -273,11 +273,17 @@ pub enum KernelId {
     AttnSigmoidGateBf16,
     GemmFp8B128Bf16,
     GemmInt4G128Bf16,
+    BmmStridedBf16,
     MoeInt4G128GateUpSwigluBf16,
     MoeInt4G128DownCombineBf16,
     DflyMtpFusionBf16,
     DflySlotScaleResidualBf16,
     MlaSparseKvShareAttnSinkBf16,
+    MlaKvRopePrepBf16,
+    MlaSwaTopkI32,
+    IndexerTokKAppendF32,
+    CompressedIndexerKeyPoolRopeF32,
+    EngramGatedResidualBf16,
 }
 
 impl KernelId {
@@ -328,11 +334,17 @@ impl KernelId {
             Self::AttnSigmoidGateBf16 => "laminar_attn_sigmoid_gate_bf16",
             Self::GemmFp8B128Bf16 => "laminar_gemm_fp8_b128_bf16",
             Self::GemmInt4G128Bf16 => "laminar_gemm_int4_g128_bf16",
+            Self::BmmStridedBf16 => "laminar_bmm_strided_bf16",
             Self::MoeInt4G128GateUpSwigluBf16 => "laminar_moe_int4_g128_gate_up_swiglu_bf16",
             Self::MoeInt4G128DownCombineBf16 => "laminar_moe_int4_g128_down_combine_bf16",
             Self::DflyMtpFusionBf16 => "laminar_dfly_mtp_fusion_bf16",
             Self::DflySlotScaleResidualBf16 => "laminar_dfly_slot_scale_residual_bf16",
             Self::MlaSparseKvShareAttnSinkBf16 => "laminar_mla_sparse_kv_share_attn_sink_bf16",
+            Self::MlaKvRopePrepBf16 => "laminar_mla_kv_rope_prep_bf16",
+            Self::MlaSwaTopkI32 => "laminar_mla_swa_topk_i32",
+            Self::IndexerTokKAppendF32 => "laminar_indexer_tok_k_append_f32",
+            Self::CompressedIndexerKeyPoolRopeF32 => "laminar_compressed_indexer_key_pool_rope_f32",
+            Self::EngramGatedResidualBf16 => "laminar_engram_gated_residual_bf16",
         }
     }
 }
@@ -1081,7 +1093,7 @@ pub trait DeviceDriver: Sized {
             .u32(k as u32);
         self.launch_kernel(
             KernelId::GemmFp8B128Bf16,
-            [(n as u32).div_ceil(4), m as u32, 1],
+            [(n as u32).div_ceil(4), (m as u32).div_ceil(4), 1],
             [128, 1, 1],
             0,
             &a,
@@ -1114,7 +1126,7 @@ pub trait DeviceDriver: Sized {
             .u32(k as u32);
         self.launch_kernel(
             KernelId::GemmInt4G128Bf16,
-            [(n as u32).div_ceil(4), m as u32, 1],
+            [(n as u32).div_ceil(4), (m as u32).div_ceil(4), 1],
             [128, 1, 1],
             0,
             &a,

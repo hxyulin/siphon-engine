@@ -97,11 +97,17 @@ pub(super) struct GenericCudaKernels {
     attn_sigmoid_gate_bf16: Option<CudaFunction>,
     gemm_fp8_b128_bf16: Option<CudaFunction>,
     gemm_int4_g128_bf16: Option<CudaFunction>,
+    bmm_strided_bf16: Option<CudaFunction>,
     moe_int4_g128_gate_up_swiglu_bf16: Option<CudaFunction>,
     moe_int4_g128_down_combine_bf16: Option<CudaFunction>,
     dfly_mtp_fusion_bf16: Option<CudaFunction>,
     dfly_slot_scale_residual_bf16: Option<CudaFunction>,
     mla_sparse_kv_share_attn_sink_bf16: Option<CudaFunction>,
+    mla_kv_rope_prep_bf16: Option<CudaFunction>,
+    mla_swa_topk_i32: Option<CudaFunction>,
+    indexer_tok_k_append_f32: Option<CudaFunction>,
+    compressed_indexer_key_pool_rope_f32: Option<CudaFunction>,
+    engram_gated_residual_bf16: Option<CudaFunction>,
     pub(super) dflash: Option<DflashCudaKernels>,
 }
 
@@ -229,11 +235,19 @@ impl GenericCudaKernels {
             attn_sigmoid_gate_bf16: opt("laminar_attn_sigmoid_gate_bf16")?,
             gemm_fp8_b128_bf16: opt("laminar_gemm_fp8_b128_bf16")?,
             gemm_int4_g128_bf16: opt("laminar_gemm_int4_g128_bf16")?,
+            bmm_strided_bf16: opt("laminar_bmm_strided_bf16")?,
             moe_int4_g128_gate_up_swiglu_bf16: opt("laminar_moe_int4_g128_gate_up_swiglu_bf16")?,
             moe_int4_g128_down_combine_bf16: opt("laminar_moe_int4_g128_down_combine_bf16")?,
             dfly_mtp_fusion_bf16: opt("laminar_dfly_mtp_fusion_bf16")?,
             dfly_slot_scale_residual_bf16: opt("laminar_dfly_slot_scale_residual_bf16")?,
             mla_sparse_kv_share_attn_sink_bf16: opt("laminar_mla_sparse_kv_share_attn_sink_bf16")?,
+            mla_kv_rope_prep_bf16: opt("laminar_mla_kv_rope_prep_bf16")?,
+            mla_swa_topk_i32: opt("laminar_mla_swa_topk_i32")?,
+            indexer_tok_k_append_f32: opt("laminar_indexer_tok_k_append_f32")?,
+            compressed_indexer_key_pool_rope_f32: opt(
+                "laminar_compressed_indexer_key_pool_rope_f32",
+            )?,
+            engram_gated_residual_bf16: opt("laminar_engram_gated_residual_bf16")?,
             dflash,
             _module: module,
         })
@@ -281,6 +295,7 @@ impl GenericCudaKernels {
             KernelId::AttnSigmoidGateBf16 => self.attn_sigmoid_gate_bf16.as_ref(),
             KernelId::GemmFp8B128Bf16 => self.gemm_fp8_b128_bf16.as_ref(),
             KernelId::GemmInt4G128Bf16 => self.gemm_int4_g128_bf16.as_ref(),
+            KernelId::BmmStridedBf16 => self.bmm_strided_bf16.as_ref(),
             KernelId::MoeInt4G128GateUpSwigluBf16 => {
                 self.moe_int4_g128_gate_up_swiglu_bf16.as_ref()
             }
@@ -290,6 +305,13 @@ impl GenericCudaKernels {
             KernelId::MlaSparseKvShareAttnSinkBf16 => {
                 self.mla_sparse_kv_share_attn_sink_bf16.as_ref()
             }
+            KernelId::MlaKvRopePrepBf16 => self.mla_kv_rope_prep_bf16.as_ref(),
+            KernelId::MlaSwaTopkI32 => self.mla_swa_topk_i32.as_ref(),
+            KernelId::IndexerTokKAppendF32 => self.indexer_tok_k_append_f32.as_ref(),
+            KernelId::CompressedIndexerKeyPoolRopeF32 => {
+                self.compressed_indexer_key_pool_rope_f32.as_ref()
+            }
+            KernelId::EngramGatedResidualBf16 => self.engram_gated_residual_bf16.as_ref(),
             KernelId::GqaAttnBf16Splitk
             | KernelId::GqaAttnBf16BatchedSplitk
             | KernelId::MoeRouterSoftmaxTopk

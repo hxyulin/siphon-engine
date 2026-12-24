@@ -503,10 +503,10 @@ pub struct GenericMlaWeights<B> {
     pub kv_a_proj_with_mqa: LinearWeight<B>,
     /// Compressed KV latent RMSNorm weight (`[kv_lora_rank]` BF16).
     pub kv_a_norm: B,
-    /// Per-head absorbed key projection matrices `W_kc[h]^T` (`n_q` × `[kv_lora_rank, qk_nope]` BF16).
-    pub w_kc_t: Vec<LinearWeight<B>>,
-    /// Per-head absorbed value projection matrices `W_vc[h]` (`n_q` × `[v_head_dim, kv_lora_rank]` BF16).
-    pub w_vc: Vec<LinearWeight<B>>,
+    /// Stacked absorbed key projection matrices `W_kc^T` (`[n_q, kv_lora_rank, qk_nope]` BF16).
+    pub w_kc_t: B,
+    /// Stacked absorbed value projection matrices `W_vc` (`[n_q, v_head_dim, kv_lora_rank]` BF16).
+    pub w_vc: B,
     /// Optional attention output sigmoid gate (`[n_q * v_head_dim, hidden_size]`).
     pub gate_proj: Option<LinearWeight<B>>,
     /// Attention output projection (`[hidden_size, n_q * v_head_dim]`).
@@ -526,12 +526,8 @@ impl<B: DeviceBuffer> GenericMlaWeights<B> {
             + self.q_b_proj.byte_len()
             + self.kv_a_proj_with_mqa.byte_len()
             + self.kv_a_norm.byte_len()
-            + self
-                .w_kc_t
-                .iter()
-                .map(LinearWeight::byte_len)
-                .sum::<usize>()
-            + self.w_vc.iter().map(LinearWeight::byte_len).sum::<usize>()
+            + self.w_kc_t.byte_len()
+            + self.w_vc.byte_len()
             + self.gate_proj.as_ref().map_or(0, LinearWeight::byte_len)
             + self.o_proj.byte_len()
             + self.sinks.byte_len()

@@ -253,7 +253,6 @@ pub(super) struct DecoderState<B> {
     pub(super) mla_q_resid: B,
     pub(super) mla_kv_a: B,
     pub(super) mla_q_abs: B,
-    pub(super) mla_head_in: B,
     pub(super) mla_head_out: B,
     pub(super) gdp_qkv_buf: B,
     pub(super) gdp_db_buf: B,
@@ -424,7 +423,6 @@ impl<D: DeviceDriver> LaminarDecoderBackend<D> {
         let mla_q_resid = driver.alloc_zeros(scratch.mla_q_resid_bytes)?;
         let mla_kv_a = driver.alloc_zeros(scratch.mla_kv_a_bytes)?;
         let mla_q_abs = driver.alloc_zeros(scratch.mla_q_abs_bytes)?;
-        let mla_head_in = driver.alloc_zeros(scratch.mla_q_abs_bytes)?;
         let mla_head_out = driver.alloc_zeros(scratch.mla_q_abs_bytes)?;
         let gdp_qkv_buf = driver.alloc_zeros(scratch.gdp_qkv_bytes)?;
         let gdp_db_buf = driver.alloc_zeros(scratch.gdp_db_bytes)?;
@@ -609,7 +607,6 @@ impl<D: DeviceDriver> LaminarDecoderBackend<D> {
             mla_q_resid,
             mla_kv_a,
             mla_q_abs,
-            mla_head_in,
             mla_head_out,
             gdp_qkv_buf,
             gdp_db_buf,
@@ -899,6 +896,22 @@ impl<D: DeviceDriver> LaminarDecoderBackend<D> {
         // 1. Embeddings (stage 0) or BF16 hidden input (stage > 0) -> `residual`.
         st.upload_stage_input(driver, input, n_toks)?;
 
+        // 1a. Prepare & pre-upload Hy4.1 Engram embeddings BEFORE opening the GPU command buffer
+        //     so all 42 layers execute in one unbroken GPU command buffer with zero flushes.
+        if let (Some(eng), StageInput::Tokens(toks)) = (&mut st.hy41_engram, input) {
+            let runs: Vec<(usize, usize, usize)> = match kv_mode {
+                DecoderKvAddressing::SingleSlot { slot, pos0, .. } => vec![(slot, pos0, n_toks)],
+                DecoderKvAddressing::BatchedSlots {
+                    slots, positions, ..
+                } => slots
+                    .iter()
+                    .zip(positions.iter())
+                    .map(|(&s, &p)| (s, p, 1))
+                    .collect(),
+            };
+            eng.prepare_chunk_and_upload(driver, toks, &runs)?;
+        }
+
         // 1b. Multi-stream residual initialization (`ResidualSpec::Wide` or `ResidualSpec::Ihc`).
         let num_streams = st.spec.residual_streams;
         let max_forget = st.spec.wide_residual_max_forget();
@@ -941,21 +954,6 @@ impl<D: DeviceDriver> LaminarDecoderBackend<D> {
         let kv_slices = KvSlotSlices::from_addressing(kv_mode, n_toks);
         st.kv
             .reset_recurrent_if_pos0(driver, kv_slices.as_slice())?;
-
-        // 2b. Prepare host-mmap Hy4.1 Engram rolling n-gram windows for this chunk.
-        if let (Some(eng), StageInput::Tokens(toks)) = (&mut st.hy41_engram, input) {
-            let runs: Vec<(usize, usize, usize)> = match kv_mode {
-                DecoderKvAddressing::SingleSlot { slot, pos0, .. } => vec![(slot, pos0, n_toks)],
-                DecoderKvAddressing::BatchedSlots {
-                    slots, positions, ..
-                } => slots
-                    .iter()
-                    .zip(positions.iter())
-                    .map(|(&s, &p)| (s, p, 1))
-                    .collect(),
-            };
-            eng.prepare_chunk(toks, &runs);
-        }
 
         // 3. Stage layer loop.
         let lctx = LinearCtx::default();
@@ -1683,6 +1681,7 @@ impl<D: DeviceDriver> DecoderBackend for LaminarDecoderBackend<D> {
             .last_anchor_hidden
             .get(slot)
             .map_or(&[][..], Vec::as_slice);
+        let has_host_offload = st.hy41_expert_cache.is_some();
         dfly.draft_block(
             &mut self.driver,
             embed,
@@ -1693,6 +1692,7 @@ impl<D: DeviceDriver> DecoderBackend for LaminarDecoderBackend<D> {
             pos_anchor,
             global_base,
             anchor_tok,
+            has_host_offload,
         )
     }
 
