@@ -23,11 +23,6 @@ pub(super) fn run(args: &Args) -> Result<()> {
                  (use `siphon serve` for Inkling 2 Mini serving, or `siphon plan` for VRAM planning)"
             )
         }
-        ArchDispatch::DeepSeek => {
-            bail!(
-                "DeepSeek-V4.1 CUDA benchmarks are dispatched via the `deepseek_v41` runner in `bench::run`"
-            )
-        }
         ArchDispatch::Unsupported { arch, reason } => {
             bail!("CUDA `siphon bench` does not support architecture `{arch}`: {reason}")
         }

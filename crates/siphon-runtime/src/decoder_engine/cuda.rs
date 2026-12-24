@@ -1289,13 +1289,6 @@ impl CudaDecoderBackend {
         Self::load_with_gpu_and_tp(model_dir, opts, gpu, tp, Some((tp.rank, tp_comm)))
     }
 
-    /// Configured global KV token capacity for this backend.
-    #[inline]
-    #[must_use]
-    pub(super) const fn capacity(&self) -> usize {
-        self.state.capacity
-    }
-
     /// Synchronizes this backend's CUDA stream with the host.
     pub(super) fn synchronize_stream(&self) -> Result<()> {
         self.driver.gpu.stream().synchronize()?;
@@ -1711,6 +1704,10 @@ mod tests {
 
     #[test]
     #[ignore = "requires CUDA GPU (>= 24 GiB), SIPHON_MODEL, and SIPHON_DFLASH"]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end 1M VRAM + 4K vision peak proof test"
+    )]
     fn cuda_1m_dflash2_vision_vram_and_4k_peak_proof() -> Result<()> {
         let model_dir = PathBuf::from(
             std::env::var("SIPHON_MODEL")

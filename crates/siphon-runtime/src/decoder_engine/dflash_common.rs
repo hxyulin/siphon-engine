@@ -15,45 +15,6 @@ use crate::{
     weight_loader::{DeviceAllocator, ShardIndex},
 };
 
-/// Emits the identical per-slot bookkeeping & snapshot-layout accessors shared by
-/// `Dflash2CudaState` and `Dflash2RocmState`.
-#[cfg(any(target_os = "linux", target_os = "windows"))]
-macro_rules! impl_dflash_state_common {
-    () => {
-        #[inline]
-        pub(super) const fn total_bytes(&self) -> usize {
-            self.total_bytes
-        }
-
-        #[inline]
-        pub(super) const fn spec(&self) -> Dflash2Spec {
-            dflash2_spec_from_config(&self.cfg)
-        }
-
-        #[inline]
-        pub(super) fn set_ctx_len(&mut self, slot: usize, ctx_len: usize) {
-            self.slots[slot].ctx.set_len(ctx_len);
-        }
-
-        #[inline]
-        pub(super) fn must_flush_before(&self, slot: usize, pos: usize) -> bool {
-            self.slots[slot].ctx.must_flush_before(pos)
-        }
-
-        #[inline]
-        pub(super) fn take_backlog(&mut self, slot: usize) -> Option<(usize, usize)> {
-            self.slots[slot].ctx.take_backlog()
-        }
-
-        pub(super) fn snapshot_layer_bytes(&self) -> Vec<usize> {
-            dflash_snapshot_layer_bytes(&self.slots)
-        }
-    };
-}
-
-#[cfg(any(target_os = "linux", target_os = "windows"))]
-pub(super) use impl_dflash_state_common;
-
 /// Precomputed dimensions and byte footprints derived from [`MuseGlimmerDflashConfig`].
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Dflash2Geom {

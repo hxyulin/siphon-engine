@@ -266,7 +266,11 @@ impl CublasLinalg {
         Ok(())
     }
 
-    #[expect(clippy::too_many_arguments, reason = "thin cublasDgemm_v2 wrapper")]
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::many_single_char_names,
+        reason = "thin cublasDgemm_v2 wrapper matching BLAS parameter names"
+    )]
     unsafe fn dgemm(
         &self,
         op_a: i32,
@@ -310,7 +314,8 @@ impl CublasLinalg {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "thin cublasDgemmStridedBatched wrapper"
+        clippy::many_single_char_names,
+        reason = "thin cublasDgemmStridedBatched wrapper matching BLAS parameter names"
     )]
     unsafe fn dgemm_strided_batched(
         &self,
@@ -505,6 +510,10 @@ impl CublasLinalg {
             return Ok(());
         }
         let dim_i = i32::try_from(dim)?;
+        #[expect(
+            clippy::useless_vec,
+            reason = "keep Cholesky panel buffer off the stack"
+        )]
         let mut panel = vec![T::default(); CHOLESKY_PANEL_NB * CHOLESKY_PANEL_NB];
         let (base_u64, _guard) = d_a.device_ptr_mut(&self.stream);
         let base_ptr = base_u64 as *mut T;
@@ -606,16 +615,16 @@ impl CublasLinalg {
     /// On-device `d_out = (1 / seq_len) * lhs_cm @ rhs_cm^T` (`[dim, dim]` `f64`).
     fn cross_cov_on_device_f64(
         &self,
-        d_lhs_cm: &CudaSlice<f64>,
-        d_rhs_cm: &CudaSlice<f64>,
+        d_left_cm: &CudaSlice<f64>,
+        d_right_cm: &CudaSlice<f64>,
         d_out: &mut CudaSlice<f64>,
         seq_len: usize,
         dim: usize,
         op: &str,
     ) -> Result<()> {
         let (dim_i, seq_i) = (i32::try_from(dim)?, i32::try_from(seq_len)?);
-        let (l_ptr, _gl) = d_lhs_cm.device_ptr(&self.stream);
-        let (r_ptr, _gr) = d_rhs_cm.device_ptr(&self.stream);
+        let (l_ptr, _gl) = d_left_cm.device_ptr(&self.stream);
+        let (r_ptr, _gr) = d_right_cm.device_ptr(&self.stream);
         let (o_ptr, _go) = d_out.device_ptr_mut(&self.stream);
         // SAFETY: valid device pointers and dimensions.
         unsafe {
@@ -915,7 +924,6 @@ impl CublasLinalg {
     /// where `(H_qq + comp_damp * mean(diag(H_qq)) * I) M_delta = -C_qd`.
     #[expect(
         clippy::too_many_arguments,
-        clippy::too_many_lines,
         reason = "fused GPU cross-layer ridge compensation matching compute_full_dim_comp_rot_from_hqq_f32"
     )]
     pub(super) fn compute_full_dim_comp_rot_f32(

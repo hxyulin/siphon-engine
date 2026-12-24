@@ -427,7 +427,7 @@ impl Draft {
             .head
             .as_ref()
             .and_then(|h| h.shortlist.as_ref())
-            .map_or(self.vocab, super::Shortlist::capacity);
+            .map_or(self.vocab, super::head::Shortlist::capacity);
         let fp8_kv = self.caches.first().is_some_and(|c| c.fp8);
         let need_alloc = self
             .batch
@@ -1349,7 +1349,7 @@ impl Draft {
         )?;
         let head = self.head.as_ref();
         let list = head.and_then(|h| h.shortlist.as_ref());
-        let rows = list.map_or(self.vocab, super::Shortlist::capacity);
+        let rows = list.map_or(self.vocab, super::head::Shortlist::capacity);
         let ld = rows;
         {
             let y_in = b.y_steps.slice(..sm * HIDDEN);

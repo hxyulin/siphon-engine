@@ -999,7 +999,6 @@ impl GpuLdlqKernels {
     /// LDLQ factors and an explicit [`crate::dsv41_pack::T16Codebook`].
     #[expect(
         clippy::too_many_arguments,
-        clippy::too_many_lines,
         reason = "VRAM-bounded batched GPU per-expert Block-256 Hybrid LDLQ pipeline matching quantize_nvfp4_slab_block256_ldlq"
     )]
     pub(crate) fn quantize_nvfp4_slab_block256_ldlq_with_codebook(

@@ -608,6 +608,7 @@ impl<D: DeviceDriver> LaminarDecoderBackend<D> {
     }
 
     /// Preferred prefill chunk size.
+    #[cfg(any(target_os = "macos", feature = "vulkan"))]
     #[inline]
     #[must_use]
     pub(super) const fn max_chunk(&self) -> usize {

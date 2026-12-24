@@ -412,6 +412,10 @@ fn recipe_parse_aliases_roundtrip() {
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end GPU vs CPU AbsVQ SQNR parity test"
+)]
 fn gpu_absvq_packer_matches_cpu_sqnr() {
     use siphon_runtime::{
         absvq::dequant_nvfp4_row, host_sampling::splitmix64_f32, nvfp4_host::fp8_e4m3_to_f32,

@@ -828,10 +828,6 @@ impl DeviceDriver for RocmDriver {
         }
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "dispatches NVFP4 GEMV, W4A8 FP8 WMMA prefill, W4A16 prefill, and small-M WMMA"
-    )]
     fn linear_nvfp4(
         &mut self,
         x: BufSlice<'_, Self::Buf>,
@@ -849,8 +845,8 @@ impl DeviceDriver for RocmDriver {
         let x_ptr = x.buf.ptr_at(x.offset);
         let y_ptr = y.buf.ptr_at(y.offset);
         if m == 1 {
-            let mut a = HipArgs::default();
-            a.ptr(x_ptr)
+            let mut args = HipArgs::default();
+            args.ptr(x_ptr)
                 .ptr(w.w_u8.ptr())
                 .ptr(w.sc_u8.ptr())
                 .ptr(y_ptr)
@@ -859,7 +855,7 @@ impl DeviceDriver for RocmDriver {
                 .u32(w.in_dim as u32);
             // SAFETY: Matches `laminar_gemv_nvfp4_bf16`.
             unsafe {
-                a.launch(
+                args.launch(
                     &self.rt,
                     nv.gemv_nvfp4,
                     [(w.out_dim as u32).div_ceil(4), 1, 1],
@@ -873,8 +869,8 @@ impl DeviceDriver for RocmDriver {
             && let Some(w4a8) = self.kernels.w4a8.as_ref()
         {
             self.launch_quant_act_fp8(x_ptr, m, w.in_dim)?;
-            let mut a = HipArgs::default();
-            a.ptr(self.act_fp8.ptr())
+            let mut args = HipArgs::default();
+            args.ptr(self.act_fp8.ptr())
                 .ptr(self.act_fp8_scale.ptr())
                 .ptr(w.w_u8.ptr())
                 .ptr(w.sc_u8.ptr())
@@ -885,7 +881,7 @@ impl DeviceDriver for RocmDriver {
                 .u32(w.in_dim as u32);
             // SAFETY: Matches `laminar_gemm_nvfp4_w4a8_prefill_bf16`.
             unsafe {
-                a.launch(
+                args.launch(
                     &self.rt,
                     w4a8.gemm_nvfp4_w4a8_prefill,
                     [
@@ -898,8 +894,8 @@ impl DeviceDriver for RocmDriver {
                 )?;
             }
         } else if m >= 64 {
-            let mut a = HipArgs::default();
-            a.ptr(x_ptr)
+            let mut args = HipArgs::default();
+            args.ptr(x_ptr)
                 .ptr(w.w_u8.ptr())
                 .ptr(w.sc_u8.ptr())
                 .ptr(y_ptr)
@@ -909,7 +905,7 @@ impl DeviceDriver for RocmDriver {
                 .u32(w.in_dim as u32);
             // SAFETY: Matches `laminar_gemm_nvfp4_prefill_bf16`.
             unsafe {
-                a.launch(
+                args.launch(
                     &self.rt,
                     nv.gemm_nvfp4_prefill,
                     [
@@ -922,8 +918,8 @@ impl DeviceDriver for RocmDriver {
                 )?;
             }
         } else {
-            let mut a = HipArgs::default();
-            a.ptr(x_ptr)
+            let mut args = HipArgs::default();
+            args.ptr(x_ptr)
                 .ptr(w.w_u8.ptr())
                 .ptr(w.sc_u8.ptr())
                 .ptr(y_ptr)
@@ -933,7 +929,7 @@ impl DeviceDriver for RocmDriver {
                 .u32(w.in_dim as u32);
             // SAFETY: Matches `laminar_gemm_nvfp4_bf16`.
             unsafe {
-                a.launch(
+                args.launch(
                     &self.rt,
                     nv.gemm_nvfp4,
                     [(w.out_dim as u32).div_ceil(64), (m as u32).div_ceil(16), 1],

@@ -454,7 +454,7 @@ fn init_gpu_cal_states(
     cfg: &Dsv41Config,
     embed: &siphon_runtime::dsv41::weights::Dsv41LinearWeight,
     tokens: &[u32],
-    init_h: &[half::bf16],
+    init_h: &[u16],
     cal_tokens_slice: Option<&[u32]>,
     effective_recipes: &[Option<Dsv41EvalQuantOverride>],
     ldlq: &Dsv41LdlqConfig,

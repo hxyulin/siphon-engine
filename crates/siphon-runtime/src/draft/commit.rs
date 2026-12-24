@@ -938,8 +938,8 @@ fn attend(
     k.block_rope_store(
         stream,
         &mut s.q,
-        &mut s.k,
-        &mut s.v,
+        &s.k,
+        &s.v,
         control,
         inv_freq,
         EPS,

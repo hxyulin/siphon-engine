@@ -111,6 +111,7 @@ pub(super) enum ScalarArg {
 }
 
 impl ScalarArg {
+    #[cfg(any(target_os = "macos", feature = "vulkan"))]
     #[inline]
     pub(super) const fn to_u32_bits(self) -> u32 {
         match self {
@@ -189,6 +190,7 @@ impl<'a, B: DeviceBuffer> KernelArgs<'a, B> {
             .map(|b| b.expect("populated buf slot"))
     }
 
+    #[cfg(any(target_os = "macos", feature = "vulkan"))]
     #[inline]
     pub(super) const fn num_bufs(&self) -> usize {
         self.n_bufs
@@ -206,6 +208,7 @@ impl<'a, B: DeviceBuffer> KernelArgs<'a, B> {
     /// Packs all 4-byte scalar arguments in little-endian order into `dst` and returns the
     /// populated byte slice (`n_scalars * 4` bytes).
     #[inline]
+    #[cfg(any(target_os = "macos", feature = "vulkan"))]
     pub(super) fn pack_scalar_bytes<'b>(
         &self,
         dst: &'b mut [u8; MAX_KERNEL_SCALARS * 4],

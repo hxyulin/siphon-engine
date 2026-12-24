@@ -265,19 +265,6 @@ impl<B: DeviceBuffer> DeviceEmbedTable<B> {
             Self::Host(_) => 0,
         }
     }
-
-    #[inline]
-    #[must_use]
-    #[cfg_attr(
-        not(any(target_os = "linux", target_os = "windows")),
-        expect(dead_code, reason = "used by CUDA backend logging")
-    )]
-    pub(super) fn host_byte_len(&self) -> usize {
-        match self {
-            Self::Host(e) => e.host_byte_len(),
-            Self::GpuNvfp4(_) => 0,
-        }
-    }
 }
 
 /// Loads a host-resident [`HostEmbedTable`] for `stage` when `stage.has_embed` is `true`.

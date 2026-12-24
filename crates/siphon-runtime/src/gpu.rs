@@ -1,3 +1,11 @@
+#![cfg_attr(
+    not(feature = "inkling2"),
+    expect(
+        dead_code,
+        reason = "CUDA arena, TMA, and cluster16 helpers used by inkling2 feature"
+    )
+)]
+
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -817,38 +825,6 @@ impl<T: DeviceRepr + ValidAsZeroBits + Copy> HostMapped<T> {
     ///
     /// # Safety
     ///
-    /// Callers must initialize every element (for example via `cuMemcpyAsync` on `stream`)
-    /// before reading from host or device.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if allocation or CUDA address mapping fails.
-    pub(crate) unsafe fn alloc_uninit(
-        stream: &Arc<CudaStream>,
-        len: usize,
-    ) -> anyhow::Result<Self> {
-        let ctx = stream.context();
-        // SAFETY: caller guarantees initialization before any read.
-        let mut host =
-            unsafe { ctx.alloc_pinned_with_flags::<T>(len.max(1), sys::CU_MEMHOSTALLOC_DEVICEMAP) }
-                .context("allocating uninitialized mapped host memory")?;
-        let host_ptr = host.as_mut_ptr()?;
-        let mut address: sys::CUdeviceptr = 0;
-        // SAFETY: `host` was allocated with CU_MEMHOSTALLOC_DEVICEMAP in this context.
-        unsafe {
-            sys::cuMemHostGetDevicePointer_v2(&raw mut address, host_ptr.cast::<c_void>(), 0)
-        }
-        .result()
-        .context("mapping host memory")?;
-        // SAFETY: `address` maps the `len` elements of `host`, which outlives the slice.
-        let device = unsafe { stream.upgrade_device_ptr::<T>(address, len) };
-        Ok(Self {
-            device: ManuallyDrop::new(device),
-            host,
-            host_ptr,
-        })
-    }
-
     /// Allocates `len` zero-initialized elements of page-locked host memory mapped into the
     /// device's address space for GPU read/write access (such as offloaded QSA KV caches).
     ///
@@ -967,28 +943,6 @@ pub(crate) fn copy_uva_async<T: DeviceRepr>(
     unsafe { sys::cuMemcpyAsync(dst_ptr, src_ptr, bytes, stream.cu_stream()) }
         .result()
         .context("async UVA copy")?;
-    Ok(())
-}
-
-/// Asynchronously copies `bytes` between raw unified-virtual-address pointers on `stream`.
-///
-/// # Safety
-///
-/// Both `src_ptr..src_ptr + bytes` and `dst_ptr..dst_ptr + bytes` must be valid, non-overlapping
-/// UVA ranges (device VRAM or `HostMapped` pinned RAM) live until `stream` completes the copy.
-pub(crate) unsafe fn copy_uva_bytes_async(
-    stream: &CudaStream,
-    src_ptr: u64,
-    dst_ptr: u64,
-    bytes: usize,
-) -> anyhow::Result<()> {
-    if bytes == 0 {
-        return Ok(());
-    }
-    // SAFETY: caller guarantees valid UVA ranges on `stream`'s bound context.
-    unsafe { sys::cuMemcpyAsync(dst_ptr, src_ptr, bytes, stream.cu_stream()) }
-        .result()
-        .context("async raw UVA copy")?;
     Ok(())
 }
 

@@ -478,16 +478,16 @@ unsafe fn dot_row_multi_large_k<const K: usize, const GAUSS: u8>(
             let x_off = ch * 256;
             let mut j = 0usize;
             while j + 4 <= m {
-                let mut a = [_mm512_setzero_si512(); 4];
-                for q in 0..4 {
+                let mut acc = [_mm512_setzero_si512(); 4];
+                for (q, &wq) in w.iter().enumerate() {
                     for u in 0..4 {
-                        let p = (*qxs[j + u]).x_i8.as_ptr().add(x_off + q * 64);
-                        a[u] = _mm512_dpbusd_epi32(a[u], w[q], _mm512_loadu_si512(p.cast()));
+                        let ptr = (*qxs[j + u]).x_i8.as_ptr().add(x_off + q * 64);
+                        acc[u] = _mm512_dpbusd_epi32(acc[u], wq, _mm512_loadu_si512(ptr.cast()));
                     }
                 }
                 for u in 0..4 {
                     let qu = &*qxs[j + u];
-                    let du = _mm512_reduce_add_epi32(a[u]) - 128 * qu.x_sums[ch];
+                    let du = _mm512_reduce_add_epi32(acc[u]) - 128 * qu.x_sums[ch];
                     out[j + u] += (du as f32) * (w_sc_rms * qu.x_scales[ch]);
                 }
                 j += 4;
@@ -496,8 +496,8 @@ unsafe fn dot_row_multi_large_k<const K: usize, const GAUSS: u8>(
                 let qj = &*qxs[j];
                 let pj = qj.x_i8.as_ptr().add(x_off);
                 let mut aj = _mm512_setzero_si512();
-                for q in 0..4 {
-                    aj = _mm512_dpbusd_epi32(aj, w[q], _mm512_loadu_si512(pj.add(q * 64).cast()));
+                for (q, &wq) in w.iter().enumerate() {
+                    aj = _mm512_dpbusd_epi32(aj, wq, _mm512_loadu_si512(pj.add(q * 64).cast()));
                 }
                 out[j] += ((_mm512_reduce_add_epi32(aj) - 128 * qj.x_sums[ch]) as f32)
                     * (w_sc_rms * qj.x_scales[ch]);
@@ -697,22 +697,22 @@ unsafe fn dot_2rows_multi_k<const K: usize, const GAUSS: u8>(
         match qxs.len() {
             0 => {}
             1 => {
-                dot_2rows_multi_km::<K, 1, GAUSS>(codes_2, scales_2, row_c, row_s, qxs, out0, out1)
+                dot_2rows_multi_km::<K, 1, GAUSS>(codes_2, scales_2, row_c, row_s, qxs, out0, out1);
             }
             2 => {
-                dot_2rows_multi_km::<K, 2, GAUSS>(codes_2, scales_2, row_c, row_s, qxs, out0, out1)
+                dot_2rows_multi_km::<K, 2, GAUSS>(codes_2, scales_2, row_c, row_s, qxs, out0, out1);
             }
             3 => {
-                dot_2rows_multi_km::<K, 3, GAUSS>(codes_2, scales_2, row_c, row_s, qxs, out0, out1)
+                dot_2rows_multi_km::<K, 3, GAUSS>(codes_2, scales_2, row_c, row_s, qxs, out0, out1);
             }
             4 => {
-                dot_2rows_multi_km::<K, 4, GAUSS>(codes_2, scales_2, row_c, row_s, qxs, out0, out1)
+                dot_2rows_multi_km::<K, 4, GAUSS>(codes_2, scales_2, row_c, row_s, qxs, out0, out1);
             }
             5 => {
-                dot_2rows_multi_km::<K, 5, GAUSS>(codes_2, scales_2, row_c, row_s, qxs, out0, out1)
+                dot_2rows_multi_km::<K, 5, GAUSS>(codes_2, scales_2, row_c, row_s, qxs, out0, out1);
             }
             6 => {
-                dot_2rows_multi_km::<K, 6, GAUSS>(codes_2, scales_2, row_c, row_s, qxs, out0, out1)
+                dot_2rows_multi_km::<K, 6, GAUSS>(codes_2, scales_2, row_c, row_s, qxs, out0, out1);
             }
             _ => dot_2rows_multi_large_k::<K, GAUSS>(
                 codes_2, scales_2, row_c, row_s, qxs, out0, out1,
@@ -803,7 +803,7 @@ pub(super) unsafe fn dot_row_multi_dispatch(
             row_scales_le,
             qxs,
             out
-        )
+        );
     }
 }
 

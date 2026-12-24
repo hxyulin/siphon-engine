@@ -207,7 +207,7 @@ impl Arch {
 
     fn release_layer_bf16(&mut self, layer: usize) {
         macro_rules! release {
-            ($w:expr) => {
+            ($w:expr) => {{
                 $w.q = None;
                 $w.k = None;
                 $w.v = None;
@@ -215,7 +215,7 @@ impl Arch {
                 $w.gate = None;
                 $w.up = None;
                 $w.down = None;
-            };
+            }};
         }
         match self {
             Self::Stock { weights, .. } => {

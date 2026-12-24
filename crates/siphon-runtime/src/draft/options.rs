@@ -122,6 +122,28 @@ impl DraftOptions {
         }
     }
 
+    /// Like [`Self::fast`], with NVFP4 backbone weights and FP8 head weights.
+    #[must_use]
+    pub fn fast_nvfp4_backbone() -> Self {
+        Self {
+            fp8_backbone: false,
+            nvfp4_backbone: true,
+            ..Self::fast()
+        }
+    }
+
+    /// Like [`Self::fast`], with NVFP4 backbone and NVFP4 head weights.
+    #[must_use]
+    pub fn fast_nvfp4() -> Self {
+        Self {
+            fp8_backbone: false,
+            nvfp4_backbone: true,
+            fp8_head: false,
+            nvfp4_head: true,
+            ..Self::fast()
+        }
+    }
+
     /// Applies `--draft-weights auto|bf16|fp8|nvfp4|nvfp4-backbone` on top of the parsed
     /// variant. `auto` leaves the variant untouched (the default).
     pub fn apply_draft_weights(&mut self, mode: &str) -> anyhow::Result<()> {
