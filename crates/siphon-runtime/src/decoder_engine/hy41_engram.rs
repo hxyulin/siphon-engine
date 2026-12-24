@@ -248,12 +248,19 @@ impl<B: DeviceBuffer> Hy41EngramState<B> {
                 index.remote_tensor_location(emb_entry)
             {
                 let byte_len = emb_entry.byte_len();
-                total_mmap_bytes = total_mmap_bytes.saturating_add(byte_len as u64);
-                EngramTableBacking::Remote {
-                    client: client.clone(),
-                    shard_file: shard_file.to_owned(),
-                    base_offset,
-                    byte_len,
+                if let Some(local_path) = resolve_local_engram_shard(shard_file) {
+                    let mmap = MmapSlice::from_file_range(&local_path, base_offset, byte_len)?;
+                    mmap.advise_random();
+                    total_mmap_bytes = total_mmap_bytes.saturating_add(mmap.len() as u64);
+                    EngramTableBacking::Mmap(mmap)
+                } else {
+                    total_mmap_bytes = total_mmap_bytes.saturating_add(byte_len as u64);
+                    EngramTableBacking::Remote {
+                        client: client.clone(),
+                        shard_file: shard_file.to_owned(),
+                        base_offset,
+                        byte_len,
+                    }
                 }
             } else {
                 continue;
@@ -864,6 +871,30 @@ fn read_f32_vec(index: &ShardIndex, name: &str, len: usize) -> Result<Vec<f32>> 
         .iter()
         .map(|c| f32::from_le_bytes(*c))
         .collect())
+}
+
+/// Checks if a remote Engram safetensors shard is available locally on NVMe so HTTP-streamed
+/// models can zero-copy mmap Engram locally (`SIPHON_ENGRAM_DIR` or `~/models/hy41-flash-engram`).
+fn resolve_local_engram_shard(shard_file: &str) -> Option<std::path::PathBuf> {
+    if let Ok(dir) = std::env::var("SIPHON_ENGRAM_DIR") {
+        let trimmed = dir.trim();
+        if !trimmed.is_empty() {
+            let candidate = Path::new(trimmed).join(shard_file);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let candidate = Path::new(&home)
+            .join("models")
+            .join("hy41-flash-engram")
+            .join(shard_file);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 fn read_optional_f32_vec(index: &ShardIndex, name: &str, len: usize) -> Result<Vec<f32>> {

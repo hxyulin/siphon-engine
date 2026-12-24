@@ -644,26 +644,168 @@ fn dispatch_metal_packed_bytes(
     Ok(())
 }
 
+/// Half-open virtual byte range `[start, end)` inside a shared `MetalBuffer`, used for exact
+/// Bernstein-condition (`RAW`/`WAR`/`WAW`) hazard tracking on concurrent Metal 4 command encoders.
+#[derive(Clone, Copy)]
+struct MetalBufRange {
+    start: usize,
+    end: usize,
+}
+
+impl MetalBufRange {
+    #[inline]
+    fn from_slice(s: BufSlice<'_, MetalBuffer>) -> Self {
+        let base = s.buf.as_bytes().as_ptr() as usize;
+        let start = base.saturating_add(s.offset);
+        let len = s
+            .len
+            .unwrap_or_else(|| s.buf.len().saturating_sub(s.offset));
+        Self {
+            start,
+            end: start.saturating_add(len),
+        }
+    }
+
+    #[inline]
+    fn from_buf_offset(buf: &MetalBuffer, offset: u64) -> Self {
+        let base = buf.as_bytes().as_ptr() as usize;
+        let off = usize::try_from(offset).unwrap_or(0);
+        Self {
+            start: base.saturating_add(off),
+            end: base.saturating_add(buf.len()),
+        }
+    }
+
+    #[inline]
+    const fn overlaps(self, other: Self) -> bool {
+        self.start < other.end && other.start < self.end
+    }
+}
+
+/// Bitmask of output/mutated buffer slots for canonical [`KernelId`] dispatches.
+/// Returns `None` for any kernel not explicitly audited, triggering a conservative full barrier.
+const fn kernel_written_buf_mask(id: KernelId) -> Option<u32> {
+    match id {
+        KernelId::GemmFp8B128Bf16
+        | KernelId::GemmInt4G128Bf16
+        | KernelId::MoeWeightedCombineBf16
+        | KernelId::CompressedIndexerGroupScoreF32 => Some(1 << 3),
+        KernelId::BmmStridedBf16
+        | KernelId::RmsNormBf16
+        | KernelId::SwigluBf16
+        | KernelId::AttnSigmoidGateBf16
+        | KernelId::MoeRouterGemmBf16F32 => Some(1 << 2),
+        KernelId::AddInplaceBf16 | KernelId::MlaSwaTopkI32 | KernelId::IhcPostInjectBf16 => {
+            Some(1 << 0)
+        }
+        KernelId::IndexerTokKAppendF32 | KernelId::ArgmaxF32 => Some(1 << 1),
+        KernelId::MlaKvRopePrepBf16 => Some((1 << 3) | (1 << 4)),
+        KernelId::MlaSparseKvShareAttnSinkBf16 | KernelId::MoeInt4G128GateUpSwigluBf16 => {
+            Some(1 << 4)
+        }
+        KernelId::CompressedIndexerKeyPoolRopeF32 | KernelId::MoeInt4G128DownCombineBf16 => {
+            Some(1 << 5)
+        }
+        KernelId::MoeRouterGroupTopk => Some((1 << 2) | (1 << 3)),
+        KernelId::MoeCsrGroupU32 => Some((1 << 1) | (1 << 2) | (1 << 3) | (1 << 4)),
+        KernelId::MoeInt4G128GateUpSwigluCsrBf16 | KernelId::MoeInt4G128DownCsrBf16 => Some(1 << 7),
+        KernelId::IhcPreMixBf16 => Some((1 << 4) | (1 << 5)),
+        KernelId::IhcPostInjectPreMixBf16 => Some((1 << 0) | (1 << 6) | (1 << 7)),
+        KernelId::EngramGatedResidualBf16 => Some(1 << 9),
+        _ => None,
+    }
+}
+
 /// Thin Apple Silicon Metal [`DeviceDriver`] owning pipelines and the active command encoder.
 pub struct MetalDriver {
     dev: MetalDevice,
     pipes: GenericMetalPipelines,
     ml5: Option<Mistral5MetalOps>,
     active_cmd: Option<MetalCmdEncoder>,
+    use_concurrent: bool,
+    dirty_reads: Vec<MetalBufRange>,
+    dirty_writes: Vec<MetalBufRange>,
+    dirty_all: bool,
+    moe_dn_tmp: Option<MetalBuffer>,
 }
 
 impl MetalDriver {
-    fn cmd(&mut self) -> Result<&mut MetalCmdEncoder> {
+    fn ensure_cmd(&mut self) -> Result<()> {
         if self.active_cmd.is_none() {
-            self.active_cmd = Some(self.dev.begin_cmd()?);
+            self.active_cmd = Some(if self.use_concurrent {
+                self.dev.begin_cmd_concurrent()?
+            } else {
+                self.dev.begin_cmd()?
+            });
+            self.dirty_reads.clear();
+            self.dirty_writes.clear();
+            self.dirty_all = false;
         }
+        Ok(())
+    }
+
+    fn cmd(&mut self) -> Result<&mut MetalCmdEncoder> {
+        self.ensure_cmd()?;
         Ok(self.active_cmd.as_mut().expect("active_cmd present"))
+    }
+
+    /// Inserts a Metal memory barrier iff the upcoming dispatch has a RAW, WAR, or WAW overlap
+    /// with active concurrent dispatches, then records its read/write ranges.
+    fn prepare_dispatch(
+        &mut self,
+        reads: &[MetalBufRange],
+        writes: &[MetalBufRange],
+    ) -> Result<()> {
+        self.ensure_cmd()?;
+        if !self.use_concurrent {
+            return Ok(());
+        }
+        let hazard = self.dirty_all
+            || reads
+                .iter()
+                .any(|r| self.dirty_writes.iter().any(|w| r.overlaps(*w)))
+            || writes
+                .iter()
+                .any(|w| self.dirty_writes.iter().any(|dw| w.overlaps(*dw)))
+            || writes
+                .iter()
+                .any(|w| self.dirty_reads.iter().any(|dr| w.overlaps(*dr)));
+        if hazard {
+            if let Some(ref mut cmd) = self.active_cmd {
+                cmd.memory_barrier();
+            }
+            self.dirty_reads.clear();
+            self.dirty_writes.clear();
+            self.dirty_all = false;
+        }
+        self.dirty_reads.extend_from_slice(reads);
+        self.dirty_writes.extend_from_slice(writes);
+        Ok(())
+    }
+
+    /// Conservative barrier before and after unaudited / multi-dispatch helpers.
+    fn barrier_all(&mut self) -> Result<()> {
+        self.ensure_cmd()?;
+        if self.use_concurrent {
+            if !self.dirty_reads.is_empty() || !self.dirty_writes.is_empty() || self.dirty_all {
+                if let Some(ref mut cmd) = self.active_cmd {
+                    cmd.memory_barrier();
+                }
+                self.dirty_reads.clear();
+                self.dirty_writes.clear();
+            }
+            self.dirty_all = true;
+        }
+        Ok(())
     }
 
     fn flush_cmd(&mut self) -> Result<()> {
         if let Some(c) = self.active_cmd.take() {
             c.commit_and_wait()?;
         }
+        self.dirty_reads.clear();
+        self.dirty_writes.clear();
+        self.dirty_all = false;
         Ok(())
     }
 }
@@ -767,6 +909,9 @@ impl DeviceDriver for MetalDriver {
         dst_offset: usize,
         bytes: usize,
     ) -> Result<()> {
+        let r = MetalBufRange::from_slice(BufSlice::range(src, src_offset, bytes));
+        let w = MetalBufRange::from_slice(BufSlice::range(dst, dst_offset, bytes));
+        self.prepare_dispatch(&[r], &[w])?;
         let cmd = self.cmd()?;
         cmd.copy_buffer(src, src_offset as u64, dst, dst_offset as u64, bytes as u64);
         Ok(())
@@ -798,14 +943,113 @@ impl DeviceDriver for MetalDriver {
         _shared_mem: u32,
         args: &KernelArgs<'_, Self::Buf>,
     ) -> Result<()> {
-        let mut bufs = Vec::with_capacity(args.num_bufs().min(MAX_KERNEL_BUFS));
-        for b in args.bufs() {
-            bufs.push((b.buf, b.offset as u64));
-        }
         let mut scalar_buf = [0u8; MAX_KERNEL_SCALARS * 4];
         let bytes = args.pack_scalar_bytes(&mut scalar_buf);
-        if self.active_cmd.is_none() {
-            self.active_cmd = Some(self.dev.begin_cmd()?);
+
+        // Two-stage per-expert INT4-G128 M=1 down-proj + BF4 combine (lifts SLC-cold BW from
+        // ~262 GB/s serial to ~480–500 GB/s by eliminating the 16-expert serial TG loop).
+        if id == KernelId::MoeInt4G128DownCombineBf16
+            && args.num_bufs() == 6
+            && let Some(tmp_bytes) = self
+                .pipes
+                .dense_moe
+                .as_ref()
+                .and_then(|dm| dm.select_moe_dn_per_exp(bytes).map(|x| x.4))
+        {
+            let need_alloc = self.moe_dn_tmp.as_ref().is_none_or(|b| b.len() < tmp_bytes);
+            if need_alloc {
+                self.moe_dn_tmp = Some(self.dev.alloc_buffer(tmp_bytes.max(4096))?);
+            }
+            let raw_bufs: Vec<_> = args.bufs().collect();
+            let r0 = MetalBufRange::from_slice(raw_bufs[0]);
+            let r1 = MetalBufRange::from_slice(raw_bufs[1]);
+            let r2 = MetalBufRange::from_slice(raw_bufs[2]);
+            let r3 = MetalBufRange::from_slice(raw_bufs[3]);
+            let r4 = MetalBufRange::from_slice(raw_bufs[4]);
+            let w_y = MetalBufRange::from_slice(raw_bufs[5]);
+            let tmp_range = {
+                let tmp = self.moe_dn_tmp.as_ref().expect("moe_dn_tmp allocated");
+                MetalBufRange::from_buf_offset(tmp, 0)
+            };
+            self.prepare_dispatch(&[r0, r1, r2, r3], &[tmp_range])?;
+            let (dn_pipe, dn_grid) = {
+                let (dn_p, _, dn_g, _, _) = self
+                    .pipes
+                    .dense_moe
+                    .as_ref()
+                    .expect("dense_moe present")
+                    .select_moe_dn_per_exp(bytes)
+                    .expect("verified per_exp");
+                (dn_p, dn_g)
+            };
+            let tmp_ref = self.moe_dn_tmp.as_ref().expect("moe_dn_tmp present");
+            let dn_bufs = [
+                (raw_bufs[0].buf, raw_bufs[0].offset as u64),
+                (raw_bufs[1].buf, raw_bufs[1].offset as u64),
+                (raw_bufs[2].buf, raw_bufs[2].offset as u64),
+                (raw_bufs[3].buf, raw_bufs[3].offset as u64),
+                (tmp_ref, 0),
+            ];
+            let cmd = self.active_cmd.as_mut().expect("active_cmd present");
+            dispatch_metal_packed_bytes(cmd, dn_pipe, dn_grid, [128, 1, 1], &dn_bufs, bytes)?;
+
+            self.prepare_dispatch(&[tmp_range, r3, r4], &[w_y])?;
+            let (_, comb_pipe, _, comb_grid, _) = self
+                .pipes
+                .dense_moe
+                .as_ref()
+                .expect("dense_moe present")
+                .select_moe_dn_per_exp(bytes)
+                .expect("verified per_exp");
+            let tmp_ref = self.moe_dn_tmp.as_ref().expect("moe_dn_tmp present");
+            let comb_bufs = [
+                (tmp_ref, 0),
+                (raw_bufs[3].buf, raw_bufs[3].offset as u64),
+                (raw_bufs[4].buf, raw_bufs[4].offset as u64),
+                (raw_bufs[5].buf, raw_bufs[5].offset as u64),
+            ];
+            let cmd = self.active_cmd.as_mut().expect("active_cmd present");
+            return dispatch_metal_packed_bytes(
+                cmd,
+                comb_pipe,
+                comb_grid,
+                [128, 1, 1],
+                &comb_bufs,
+                bytes,
+            );
+        }
+
+        let mut bufs = Vec::with_capacity(args.num_bufs().min(MAX_KERNEL_BUFS));
+        let mut reads = Vec::with_capacity(args.num_bufs().min(MAX_KERNEL_BUFS));
+        let mut writes = Vec::with_capacity(4);
+        let write_mask = kernel_written_buf_mask(id);
+        for (i, b) in args.bufs().enumerate() {
+            bufs.push((b.buf, b.offset as u64));
+            let rng = MetalBufRange::from_slice(b);
+            if let Some(mask) = write_mask {
+                if (mask & (1u32 << i)) != 0 {
+                    writes.push(rng);
+                    // In-place mutated buffers are also read.
+                    if matches!(
+                        id,
+                        KernelId::AddInplaceBf16
+                            | KernelId::Relu2Bf16
+                            | KernelId::IhcPostInjectBf16
+                            | KernelId::IhcPostInjectPreMixBf16
+                    ) && i == 0
+                        || (id == KernelId::EngramGatedResidualBf16 && i == 9)
+                    {
+                        reads.push(rng);
+                    }
+                } else {
+                    reads.push(rng);
+                }
+            }
+        }
+        if write_mask.is_some() {
+            self.prepare_dispatch(&reads, &writes)?;
+        } else {
+            self.barrier_all()?;
         }
         let (pipe, eff_grid, eff_block) = if let Some(ov) = self
             .pipes
@@ -907,8 +1151,12 @@ impl DeviceDriver for MetalDriver {
         add_residual: bool,
         _ctx: LinearCtx,
     ) -> Result<bool> {
-        if self.active_cmd.is_none() {
-            self.active_cmd = Some(self.dev.begin_cmd()?);
+        let rx = MetalBufRange::from_slice(x);
+        let wy = MetalBufRange::from_slice(y);
+        if add_residual {
+            self.prepare_dispatch(&[rx, wy], &[wy])?;
+        } else {
+            self.prepare_dispatch(&[rx], &[wy])?;
         }
         let nvfp4 = self
             .pipes
@@ -938,16 +1186,23 @@ impl DeviceDriver for MetalDriver {
         ctx: LinearCtx,
     ) -> Result<()> {
         if let (
-            Some(nvfp4),
+            true,
             LinearWeight::Nvfp4(qp),
             LinearWeight::Nvfp4(kp),
             LinearWeight::Nvfp4(vp),
             Some(LinearWeight::Nvfp4(gp)),
-        ) = (self.pipes.nvfp4.as_ref(), wq, wk, wv, wg)
+        ) = (self.pipes.nvfp4.is_some(), wq, wk, wv, wg)
         {
-            if self.active_cmd.is_none() {
-                self.active_cmd = Some(self.dev.begin_cmd()?);
-            }
+            self.prepare_dispatch(
+                &[MetalBufRange::from_slice(x)],
+                &[
+                    MetalBufRange::from_slice(q_out),
+                    MetalBufRange::from_slice(k_out),
+                    MetalBufRange::from_slice(v_out),
+                    MetalBufRange::from_slice(g_out),
+                ],
+            )?;
+            let nvfp4 = self.pipes.nvfp4.as_ref().expect("nvfp4 present");
             let is_m4 = self.pipes.is_metal4;
             let cmd = self.active_cmd.as_mut().expect("active_cmd present");
             dispatch_nvfp4_qkvg(
@@ -977,9 +1232,14 @@ impl DeviceDriver for MetalDriver {
         m: usize,
         _ctx: LinearCtx,
     ) -> Result<()> {
-        if self.active_cmd.is_none() {
-            self.active_cmd = Some(self.dev.begin_cmd()?);
-        }
+        self.prepare_dispatch(
+            &[MetalBufRange::from_slice(x)],
+            &[
+                MetalBufRange::from_slice(q_out),
+                MetalBufRange::from_slice(k_out),
+                MetalBufRange::from_slice(v_out),
+            ],
+        )?;
         let nvfp4 = self
             .pipes
             .nvfp4
@@ -1036,12 +1296,14 @@ impl DeviceDriver for MetalDriver {
         m: usize,
         _ctx: LinearCtx,
     ) -> Result<bool> {
-        let Some(nvfp4) = self.pipes.nvfp4.as_ref() else {
+        if self.pipes.nvfp4.is_none() {
             return Ok(false);
-        };
-        if self.active_cmd.is_none() {
-            self.active_cmd = Some(self.dev.begin_cmd()?);
         }
+        self.prepare_dispatch(
+            &[MetalBufRange::from_slice(x)],
+            &[MetalBufRange::from_slice(out)],
+        )?;
+        let nvfp4 = self.pipes.nvfp4.as_ref().expect("nvfp4 present");
         let is_m4 = self.pipes.is_metal4;
         let cmd = self.active_cmd.as_mut().expect("active_cmd present");
         dispatch_nvfp4_gate_up_swiglu(cmd, nvfp4, is_m4, x.buf, w_gate, w_up, out.buf, m);
@@ -1060,9 +1322,10 @@ impl DeviceDriver for MetalDriver {
         softcap: f32,
         _ctx: LinearCtx,
     ) -> Result<()> {
-        if self.active_cmd.is_none() {
-            self.active_cmd = Some(self.dev.begin_cmd()?);
-        }
+        self.prepare_dispatch(
+            &[MetalBufRange::from_slice(x)],
+            &[MetalBufRange::from_slice(logits_f32)],
+        )?;
         let nvfp4 = self
             .pipes
             .nvfp4
@@ -1132,9 +1395,10 @@ impl DeviceDriver for MetalDriver {
         n: usize,
         k: usize,
     ) -> Result<()> {
-        if self.active_cmd.is_none() {
-            self.active_cmd = Some(self.dev.begin_cmd()?);
-        }
+        self.prepare_dispatch(
+            &[MetalBufRange::from_slice(x), MetalBufRange::from_slice(w)],
+            &[MetalBufRange::from_slice(y)],
+        )?;
         let cmd = self.active_cmd.as_mut().expect("active_cmd present");
         let bufs = [
             (x.buf, x.offset as u64),
@@ -1201,9 +1465,10 @@ impl DeviceDriver for MetalDriver {
         n: usize,
         k: usize,
     ) -> Result<()> {
-        if self.active_cmd.is_none() {
-            self.active_cmd = Some(self.dev.begin_cmd()?);
-        }
+        self.prepare_dispatch(
+            &[MetalBufRange::from_slice(x), MetalBufRange::from_slice(w)],
+            &[MetalBufRange::from_slice(y)],
+        )?;
         if let Some((pipe, grid)) = self
             .pipes
             .dense_moe
@@ -1268,9 +1533,7 @@ impl DeviceDriver for MetalDriver {
     }
 
     fn mistral5_wide_residual(&mut self, args: WideResidualArgs<'_, Self::Buf>) -> Result<()> {
-        if self.active_cmd.is_none() {
-            self.active_cmd = Some(self.dev.begin_cmd()?);
-        }
+        self.barrier_all()?;
         let ml5 = self
             .ml5
             .as_ref()
@@ -1306,9 +1569,7 @@ impl DeviceDriver for MetalDriver {
         n_elems: u32,
         clamp_scale: f32,
     ) -> Result<()> {
-        if self.active_cmd.is_none() {
-            self.active_cmd = Some(self.dev.begin_cmd()?);
-        }
+        self.barrier_all()?;
         let ml5 = self
             .ml5
             .as_ref()
@@ -1319,9 +1580,7 @@ impl DeviceDriver for MetalDriver {
     }
 
     fn mistral5_gdp_slice(&mut self, args: GdpSliceArgs<'_, Self::Buf>) -> Result<()> {
-        if self.active_cmd.is_none() {
-            self.active_cmd = Some(self.dev.begin_cmd()?);
-        }
+        self.barrier_all()?;
         let ml5 = self
             .ml5
             .as_ref()
@@ -1366,9 +1625,7 @@ impl DeviceDriver for MetalDriver {
         dim: u32,
         eps: f32,
     ) -> Result<()> {
-        if self.active_cmd.is_none() {
-            self.active_cmd = Some(self.dev.begin_cmd()?);
-        }
+        self.barrier_all()?;
         let ml5 = self
             .ml5
             .as_ref()
@@ -1379,9 +1636,7 @@ impl DeviceDriver for MetalDriver {
     }
 
     fn mistral5_dsa_slice(&mut self, args: DsaSliceArgs<'_, Self::Buf>) -> Result<()> {
-        if self.active_cmd.is_none() {
-            self.active_cmd = Some(self.dev.begin_cmd()?);
-        }
+        self.barrier_all()?;
         let ml5 = self
             .ml5
             .as_ref()
@@ -1402,6 +1657,7 @@ impl DeviceDriver for MetalDriver {
             args.q_w,
             args.q_w + args.kv_w,
         );
+        cmd.memory_barrier();
         if let (
             Some((idx_q, idx_q_off)),
             Some((idx_kw, idx_kw_off)),
@@ -1431,6 +1687,7 @@ impl DeviceDriver for MetalDriver {
                 args.kw_stride,
                 1e-6,
             );
+            cmd.memory_barrier();
             if args.pos0 + args.num_tokens > args.top_k {
                 ml5.encode_dsa_indexer_topk(
                     cmd,
@@ -1450,6 +1707,7 @@ impl DeviceDriver for MetalDriver {
                     args.top_k,
                     args.capacity,
                 );
+                cmd.memory_barrier();
             }
         }
         ml5.encode_dsa_mqa_attention(
@@ -1488,9 +1746,7 @@ impl DeviceDriver for MetalDriver {
         global_scale: f32,
         clamp_scale: f32,
     ) -> Result<()> {
-        if self.active_cmd.is_none() {
-            self.active_cmd = Some(self.dev.begin_cmd()?);
-        }
+        self.barrier_all()?;
         let ml5 = self
             .ml5
             .as_ref()
@@ -1617,11 +1873,17 @@ impl MetalDecoderBackend {
             "[generic-metal] compiled MSL (metal4={}, archive_hit={}, {:.2}s, zero-copy mmap={:.2} GiB)",
             pipes.is_metal4, pipes.archive_hit, pipes.compile_secs, nocopy_gib
         );
+        let use_concurrent = std::env::var("SIPHON_METAL_SERIAL").as_deref() != Ok("1");
         let driver = MetalDriver {
             dev,
             pipes,
             ml5,
             active_cmd: None,
+            use_concurrent,
+            dirty_reads: Vec::with_capacity(64),
+            dirty_writes: Vec::with_capacity(16),
+            dirty_all: false,
+            moe_dn_tmp: None,
         };
         Self::assemble(driver, loaded, opts, t0)
     }

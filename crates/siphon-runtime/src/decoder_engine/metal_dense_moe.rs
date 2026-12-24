@@ -18,7 +18,7 @@ pub(super) struct DenseMoeMetalPipelines {
     bf16_m4_128: Option<MetalPipeline>,
 
     fp8_2r: MetalPipeline,
-    fp8_4r: MetalPipeline,
+    fp8_2r_256: MetalPipeline,
     fp8_tn: [MetalPipeline; 7], // t2..=t8
     fp8_m4_16: Option<MetalPipeline>,
     fp8_m4_64: Option<MetalPipeline>,
@@ -30,7 +30,10 @@ pub(super) struct DenseMoeMetalPipelines {
     bmm_m4_64: Option<MetalPipeline>,
 
     moe_gu_fast_2r: MetalPipeline,
+    moe_gu_fast_u4_16l: MetalPipeline,
     moe_dn_fast_2r: MetalPipeline,
+    moe_dn_per_exp: MetalPipeline,
+    moe_weighted_combine_bf4: MetalPipeline,
     moe_gu_csr_fast: MetalPipeline,
     moe_dn_csr_fast: MetalPipeline,
     moe_gu_csr_m4: Option<MetalPipeline>,
@@ -38,6 +41,7 @@ pub(super) struct DenseMoeMetalPipelines {
 
     mla_fast_1q: MetalPipeline,
     mla_fast_split4: MetalPipeline,
+    mla_m4_32h: Option<MetalPipeline>,
     router_gemm_coop: MetalPipeline,
     router_gemm_tn: [MetalPipeline; 7], // t2..=t8
     router_gemm_m4_16: Option<MetalPipeline>,
@@ -45,6 +49,7 @@ pub(super) struct DenseMoeMetalPipelines {
     router_group_topk_fast: MetalPipeline,
     rmsnorm_bf4: MetalPipeline,
     ihc_fused_f4: MetalPipeline,
+    idx_score_fast_f4: MetalPipeline,
 }
 
 #[inline]
@@ -57,10 +62,10 @@ fn read_u32(bytes: &[u8], idx: usize) -> Option<u32> {
 impl DenseMoeMetalPipelines {
     #[expect(
         clippy::too_many_lines,
-        reason = "compiles all 51 Dense BF16, FP8-B128, BMM, INT4-G128 MoE, MLA, Router, RMSNorm, and iHC Metal PSOs in one batch"
+        reason = "compiles all 57 Dense BF16, FP8-B128, BMM, INT4-G128 MoE, MLA, Router, RMSNorm, Indexer, and iHC Metal PSOs in one batch"
     )]
     pub(super) fn compile(dev: &MetalDevice, lib: &MetalLibrary, is_metal4: bool) -> Result<Self> {
-        let base_specs: [(&str, u32, u32); 39] = [
+        let base_specs: [(&str, u32, u32); 43] = [
             ("laminar_gemm_bf16_fast_1r_128b", 128, 0),
             ("laminar_gemm_bf16_fast_2r_128b", 128, 0),
             ("laminar_gemm_bf16_fast_4r_128b", 128, 0),
@@ -73,7 +78,7 @@ impl DenseMoeMetalPipelines {
             ("laminar_gemm_bf16_fast_t7", 128, 0),
             ("laminar_gemm_bf16_fast_t8", 128, 0),
             ("laminar_gemm_fp8_b128_fast_2r_u4", 128, 0),
-            ("laminar_gemm_fp8_b128_fast_4r_u4", 128, 0),
+            ("laminar_gemm_fp8_b128_fast_2r_u4_256", 256, 0),
             ("laminar_gemm_fp8_b128_fast_t2", 128, 0),
             ("laminar_gemm_fp8_b128_fast_t3", 128, 0),
             ("laminar_gemm_fp8_b128_fast_t4", 128, 0),
@@ -84,7 +89,10 @@ impl DenseMoeMetalPipelines {
             ("laminar_bmm_strided_bf16_fast_m1_2r_128b", 128, 0),
             ("laminar_bmm_strided_bf16_fast_2r", 128, 0),
             ("laminar_moe_int4_g128_gu_fast_2r_u2", 128, 0),
+            ("laminar_moe_int4_g128_gu_fast_u4_16l", 128, 0),
             ("laminar_moe_int4_g128_dn_fast_2r_u2", 128, 0),
+            ("laminar_moe_int4_g128_dn_per_exp_u4_16l_2r", 128, 0),
+            ("laminar_moe_weighted_combine_fast_bf4", 128, 0),
             ("laminar_moe_int4_g128_gu_csr_fast_u2", 128, 0),
             ("laminar_moe_int4_g128_dn_csr_fast_u2", 128, 0),
             ("laminar_mla_sparse_kv_share_attn_sink_fast_1q", 128, 0),
@@ -100,8 +108,9 @@ impl DenseMoeMetalPipelines {
             ("laminar_moe_router_group_topk_fast", 128, 0),
             ("laminar_rmsnorm_bf16_fast_bf4", 128, 0),
             ("laminar_ihc_post_inject_pre_mix_bf16_fast_f4", 256, 0),
+            ("laminar_compressed_indexer_group_score_fast_f4", 128, 0),
         ];
-        let m4_specs: [(&str, u32, u32); 12] = [
+        let m4_specs: [(&str, u32, u32); 13] = [
             ("laminar_gemm_bf16_m4_16x32x64", 128, 0),
             ("laminar_gemm_bf16_m4_64x32x64", 128, 0),
             ("laminar_gemm_bf16_m4_128x64x64", 128, 0),
@@ -114,6 +123,7 @@ impl DenseMoeMetalPipelines {
             ("laminar_moe_int4_g128_dn_csr_m4", 128, 0),
             ("laminar_moe_router_gemm_m4_16x32x64", 128, 0),
             ("laminar_moe_router_gemm_m4_64x32x64", 128, 0),
+            ("laminar_mla_sparse_kv_share_attn_sink_m4_32h", 128, 0),
         ];
         let mut specs =
             Vec::with_capacity(base_specs.len() + if is_metal4 { m4_specs.len() } else { 0 });
@@ -129,12 +139,15 @@ impl DenseMoeMetalPipelines {
         let bf16_coop = next();
         let bf16_tn = [next(), next(), next(), next(), next(), next(), next()];
         let fp8_2r = next();
-        let fp8_4r = next();
+        let fp8_2r_256 = next();
         let fp8_tn = [next(), next(), next(), next(), next(), next(), next()];
         let bmm_fast_m1 = next();
         let bmm_fast_2r = next();
         let moe_gu_fast_2r = next();
+        let moe_gu_fast_u4_16l = next();
         let moe_dn_fast_2r = next();
+        let moe_dn_per_exp = next();
+        let moe_weighted_combine_bf4 = next();
         let moe_gu_csr_fast = next();
         let moe_dn_csr_fast = next();
         let mla_fast_1q = next();
@@ -144,6 +157,7 @@ impl DenseMoeMetalPipelines {
         let router_group_topk_fast = next();
         let rmsnorm_bf4 = next();
         let ihc_fused_f4 = next();
+        let idx_score_fast_f4 = next();
         let (
             bf16_m4_16,
             bf16_m4_64,
@@ -157,8 +171,10 @@ impl DenseMoeMetalPipelines {
             moe_dn_csr_m4,
             router_gemm_m4_16,
             router_gemm_m4_64,
+            mla_m4_32h,
         ) = if is_metal4 {
             (
+                Some(next()),
                 Some(next()),
                 Some(next()),
                 Some(next()),
@@ -174,7 +190,7 @@ impl DenseMoeMetalPipelines {
             )
         } else {
             (
-                None, None, None, None, None, None, None, None, None, None, None, None,
+                None, None, None, None, None, None, None, None, None, None, None, None, None,
             )
         };
         Ok(Self {
@@ -187,7 +203,7 @@ impl DenseMoeMetalPipelines {
             bf16_m4_64,
             bf16_m4_128,
             fp8_2r,
-            fp8_4r,
+            fp8_2r_256,
             fp8_tn,
             fp8_m4_16,
             fp8_m4_64,
@@ -197,13 +213,17 @@ impl DenseMoeMetalPipelines {
             bmm_m4_16,
             bmm_m4_64,
             moe_gu_fast_2r,
+            moe_gu_fast_u4_16l,
             moe_dn_fast_2r,
+            moe_dn_per_exp,
+            moe_weighted_combine_bf4,
             moe_gu_csr_fast,
             moe_dn_csr_fast,
             moe_gu_csr_m4,
             moe_dn_csr_m4,
             mla_fast_1q,
             mla_fast_split4,
+            mla_m4_32h,
             router_gemm_coop,
             router_gemm_tn,
             router_gemm_m4_16,
@@ -211,7 +231,32 @@ impl DenseMoeMetalPipelines {
             router_group_topk_fast,
             rmsnorm_bf4,
             ihc_fused_f4,
+            idx_score_fast_f4,
         })
+    }
+
+    /// Returns `(dn_per_exp_pipe, combine_pipe, dn_grid, comb_grid, tmp_bytes)` when `M == 1`
+    /// per-expert INT4-G128 down-projection + vectorized BF4 combine is eligible (avoids the
+    /// serial 16-expert TG loop, lifting SLC-cold BW from ~262 GB/s to ~480–500 GB/s).
+    pub(super) fn select_moe_dn_per_exp(
+        &self,
+        scalar_bytes: &[u8],
+    ) -> Option<(&MetalPipeline, &MetalPipeline, [u32; 3], [u32; 3], usize)> {
+        let nt = read_u32(scalar_bytes, 0)?;
+        let tk = read_u32(scalar_bytes, 1)?;
+        let hd = read_u32(scalar_bytes, 2)?;
+        let id_dim = read_u32(scalar_bytes, 3)?;
+        if nt == 1 && tk >= 4 && id_dim.is_multiple_of(32) && hd.is_multiple_of(4) {
+            let tmp_bytes = (tk as usize) * (hd as usize) * 2;
+            return Some((
+                &self.moe_dn_per_exp,
+                &self.moe_weighted_combine_bf4,
+                [hd.div_ceil(16), tk, 1],
+                [(hd / 4).div_ceil(128), 1, 1],
+                tmp_bytes,
+            ));
+        }
+        None
     }
 
     /// Selects the optimal Metal 3.1+ / Metal 4 BF16 GEMV/GEMM pipeline and grid, or `None` to
@@ -230,7 +275,7 @@ impl DenseMoeMetalPipelines {
             if n < 1536 {
                 return Some((&self.bf16_1r, [n32.div_ceil(4), 1, 1]));
             }
-            if n < 16384 {
+            if n < 4096 {
                 return Some((&self.bf16_2r, [n32.div_ceil(8), 1, 1]));
             }
             return Some((&self.bf16_4r, [n32.div_ceil(16), 1, 1]));
@@ -274,8 +319,8 @@ impl DenseMoeMetalPipelines {
                 let n = read_u32(scalar_bytes, 1)?;
                 let k = read_u32(scalar_bytes, 2)?;
                 if m == 1 && k.is_multiple_of(16) {
-                    if n >= 16384 {
-                        return Some((&self.fp8_4r, [n.div_ceil(16), 1, 1], [128, 1, 1]));
+                    if n >= 4096 {
+                        return Some((&self.fp8_2r_256, [n.div_ceil(16), 1, 1], [256, 1, 1]));
                     }
                     return Some((&self.fp8_2r, [n.div_ceil(8), 1, 1], [128, 1, 1]));
                 }
@@ -331,6 +376,13 @@ impl DenseMoeMetalPipelines {
                 let tk = read_u32(scalar_bytes, 1)?;
                 let hd = read_u32(scalar_bytes, 2)?;
                 let id_dim = read_u32(scalar_bytes, 3)?;
+                if hd.is_multiple_of(32) {
+                    return Some((
+                        &self.moe_gu_fast_u4_16l,
+                        [id_dim.div_ceil(8), tk, nt],
+                        [128, 1, 1],
+                    ));
+                }
                 if hd.is_multiple_of(16) {
                     return Some((
                         &self.moe_gu_fast_2r,
@@ -394,12 +446,31 @@ impl DenseMoeMetalPipelines {
                 let v_dim = read_u32(scalar_bytes, 3)?;
                 let topk = read_u32(scalar_bytes, 5)?;
                 if qk_dim == 576 && v_dim == 512 {
+                    if n_tokens >= 16
+                        && n_heads.is_multiple_of(32)
+                        && let Some(ref p) = self.mla_m4_32h
+                    {
+                        return Some((p, [n_heads / 32, n_tokens, 1], [128, 1, 1]));
+                    }
                     if n_tokens <= 8 && topk >= 32 {
                         return Some((&self.mla_fast_split4, [n_heads, n_tokens, 1], [128, 1, 1]));
                     }
                     return Some((
                         &self.mla_fast_1q,
                         [n_heads.div_ceil(4), n_tokens, 1],
+                        [128, 1, 1],
+                    ));
+                }
+                None
+            }
+            KernelId::CompressedIndexerGroupScoreF32 => {
+                let n_queries = read_u32(scalar_bytes, 0)?;
+                let n_groups = read_u32(scalar_bytes, 1)?;
+                let head_dim = read_u32(scalar_bytes, 3)?;
+                if head_dim == 128 {
+                    return Some((
+                        &self.idx_score_fast_f4,
+                        [n_groups.div_ceil(4), n_queries, 1],
                         [128, 1, 1],
                     ));
                 }

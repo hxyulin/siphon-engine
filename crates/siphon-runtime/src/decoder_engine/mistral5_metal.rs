@@ -283,6 +283,7 @@ impl Mistral5MetalOps {
             ],
             Some(&conv_p),
         );
+        cmd.memory_barrier();
         let rec_p = GdpRecurrenceParams {
             num_tokens: rows,
             n_heads: n_v_heads,
@@ -309,6 +310,7 @@ impl Mistral5MetalOps {
             ],
             Some(&rec_p),
         );
+        cmd.memory_barrier();
         let gn_p = GdpGatedNormParams {
             num_tokens: rows,
             n_heads: n_v_heads,
@@ -480,6 +482,7 @@ impl Mistral5MetalOps {
             ],
             Some(&sc_p),
         );
+        cmd.memory_barrier();
         let tk_p = DsaTopkParams {
             num_tokens: rows,
             start_pos,

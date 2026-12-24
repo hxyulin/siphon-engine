@@ -31,6 +31,32 @@ pub struct MmapSlice {
 }
 
 impl MmapSlice {
+    /// Memory-maps a byte range `[offset..offset + len)` directly from a local file on disk.
+    pub fn from_file_range(path: &Path, offset: u64, len: usize) -> anyhow::Result<Self> {
+        let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+        let start = usize::try_from(offset)
+            .with_context(|| format!("mmap offset {offset} overflows usize"))?;
+        let end = start
+            .checked_add(len)
+            .ok_or_else(|| anyhow::anyhow!("mmap range overflow for {}", path.display()))?;
+        // SAFETY: Read-only mmap of an immutable checkpoint shard.
+        let mmap = unsafe { Mmap::map(&file) }
+            .with_context(|| format!("memory-mapping {}", path.display()))?;
+        if end > mmap.len() {
+            bail!(
+                "mmap slice {}..{} exceeds file length {} for {}",
+                start,
+                end,
+                mmap.len(),
+                path.display()
+            );
+        }
+        Ok(Self {
+            mmap: Arc::new(mmap),
+            range: start..end,
+        })
+    }
+
     /// Borrows the memory-mapped bytes of this tensor slice without copying or pinning.
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
