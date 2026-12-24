@@ -42,7 +42,7 @@ pub(super) fn write_f32_at(bytes: &mut [u8], idx: usize, v: f32) {
 }
 
 #[inline]
-fn read_u32_at(bytes: &[u8], idx: usize) -> u32 {
+pub(super) fn read_u32_at(bytes: &[u8], idx: usize) -> u32 {
     u32::from_le_bytes([
         bytes[idx * 4],
         bytes[idx * 4 + 1],
@@ -1307,7 +1307,11 @@ pub(super) fn run_mla_slice_cpu(
 }
 
 /// Dispatches 3D stacked experts (`Int4G128` or `Bf16`) with clipped SwiGLU + weighted combine on CPU.
-#[expect(clippy::too_many_arguments, reason = "3D stacked MoE expert forward")]
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "3D stacked MoE expert forward across Int4G128, Int4G128HostOffloaded, and Bf16"
+)]
 pub(super) fn run_stacked_swiglu_moe_cpu(
     exp_in: &[u8],
     expert_up_slab: &StackedExpertWeights<Vec<u8>>,
@@ -1353,6 +1357,46 @@ pub(super) fn run_stacked_swiglu_moe_cpu(
                 exp_hidden,
                 dn_p,
                 dn_s,
+                topk_ids,
+                topk_weights,
+                exp_out,
+                n_toks,
+                top_k,
+                exp_in_dim,
+                expert_inter,
+                num_experts,
+            );
+            Ok(())
+        }
+        (
+            StackedExpertWeights::Int4G128HostOffloaded {
+                w_packed: gu_p,
+                scales: gu_s,
+                ..
+            },
+            StackedExpertWeights::Int4G128HostOffloaded {
+                w_packed: dn_p,
+                scales: dn_s,
+                ..
+            },
+        ) => {
+            moe_int4_g128_gate_up_swiglu_bf16_cpu(
+                exp_in,
+                gu_p.as_bytes(),
+                gu_s.as_bytes(),
+                topk_ids,
+                exp_hidden,
+                n_toks,
+                top_k,
+                exp_in_dim,
+                expert_inter,
+                num_experts,
+                swiglu_limit,
+            );
+            moe_int4_g128_down_combine_bf16_cpu(
+                exp_hidden,
+                dn_p.as_bytes(),
+                dn_s.as_bytes(),
                 topk_ids,
                 topk_weights,
                 exp_out,

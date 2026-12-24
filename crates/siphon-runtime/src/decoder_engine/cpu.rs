@@ -1933,7 +1933,11 @@ impl CpuDecoderBackend {
                                         ],
                                     )?;
                                 }
-                                (StackedExpertWeights::Int4G128 { .. }, _) => {
+                                (
+                                    StackedExpertWeights::Int4G128 { .. }
+                                    | StackedExpertWeights::Int4G128HostOffloaded { .. },
+                                    _,
+                                ) => {
                                     bail!(
                                         "Int4G128 stacked experts require SwiGlu/ClippedSwiGlu activation"
                                     )
@@ -1981,7 +1985,8 @@ impl CpuDecoderBackend {
                                         ],
                                     )?;
                                 }
-                                StackedExpertWeights::Int4G128 { .. } => {
+                                StackedExpertWeights::Int4G128 { .. }
+                                | StackedExpertWeights::Int4G128HostOffloaded { .. } => {
                                     bail!(
                                         "Int4G128 stacked experts require SwiGlu/ClippedSwiGlu activation"
                                     )

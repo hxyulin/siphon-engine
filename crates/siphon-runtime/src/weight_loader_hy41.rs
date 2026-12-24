@@ -11,7 +11,7 @@ use siphon::{CompressedIndexerSpec, Dfly2Spec, WeightNameScheme};
 use crate::{
     linear_weights::{
         DeviceBuffer, GenericCompressedIndexerWeights, GenericIhcWeights, GenericMlaWeights,
-        LinearWeight, StackedExpertWeights,
+        HostSlabBytes, LinearWeight, StackedExpertWeights,
     },
     weight_loader::{
         DeviceAllocator, ShardIndex, load_bf16_vec, load_weight_matrix, read_tensor_as_bf16_bytes,
@@ -624,6 +624,10 @@ fn load_mla_layer_weights_at<A: DeviceAllocator>(
 /// Loads stacked 3D routed experts (`[E, out_dim, in_dim]`) stored either as `compressed-tensors`
 /// symmetric INT4-G128 (`{base}_packed` + `{base}_scale` or `{base}.weight_packed` +
 /// `{base}.weight_scale`) or dense BF16/F16/F32 (`{base}`).
+///
+/// When `offload_to_host` is `true` and the slab is INT4-G128, keeps the packed nibbles and BF16
+/// scales zero-copy memory-mapped on the host (`StackedExpertWeights::Int4G128HostOffloaded`) so
+/// the runtime streams active experts through a shared GPU SLRU cache without OOMing VRAM.
 pub(crate) fn load_stacked_3d_experts<A: DeviceAllocator>(
     index: &ShardIndex,
     alloc: &A,
@@ -631,6 +635,7 @@ pub(crate) fn load_stacked_3d_experts<A: DeviceAllocator>(
     num_experts: usize,
     out_dim: usize,
     in_dim: usize,
+    offload_to_host: bool,
 ) -> Result<StackedExpertWeights<A::Buf>> {
     let packed_candidates = [
         (format!("{base}_packed"), format!("{base}_scale")),
@@ -653,6 +658,29 @@ pub(crate) fn load_stacked_3d_experts<A: DeviceAllocator>(
                 "3D INT4-G128 `{p_name}` dtype {:?} must be U32 or I32",
                 p_entry.dtype
             );
+            if offload_to_host {
+                let w_packed = index.checkpoint().mmap_slice(p_entry);
+                let scales = if let Some(s_entry) = index.get(&s_name)
+                    && s_entry.dtype == Dtype::BF16
+                    && s_entry.shape == [num_experts, out_dim, k_groups]
+                {
+                    HostSlabBytes::Mmap(index.checkpoint().mmap_slice(s_entry))
+                } else {
+                    HostSlabBytes::Owned(read_tensor_as_bf16_bytes(
+                        index,
+                        &s_name,
+                        &[num_experts, out_dim, k_groups],
+                        0.0,
+                    )?)
+                };
+                return Ok(StackedExpertWeights::Int4G128HostOffloaded {
+                    w_packed,
+                    scales,
+                    num_experts,
+                    out_dim,
+                    in_dim,
+                });
+            }
             let s_bytes =
                 read_tensor_as_bf16_bytes(index, &s_name, &[num_experts, out_dim, k_groups], 0.0)?;
             return Ok(StackedExpertWeights::Int4G128 {
@@ -721,28 +749,73 @@ impl<B: DeviceBuffer> Dfly2DraftLayerWeights<B> {
     }
 }
 
+/// Low-rank SwiGLU logit correction module shipped in bundled `Hy4.1-flash` `DFly2.1`
+/// (`model.dfly_layers.logit_correction.*`).
+pub struct Dfly2LowRankLogitCorrection<B> {
+    /// RMSNorm on draft hidden state (`[H]` BF16).
+    pub hidden_norm: B,
+    /// RMSNorm on previous token embedding (`[H]` BF16).
+    pub embed_norm: B,
+    /// SwiGLU gate projection (`[inter, 2*H]`, e.g. INT4-G128).
+    pub gate_proj: LinearWeight<B>,
+    /// SwiGLU up projection (`[inter, 2*H]`, e.g. INT4-G128).
+    pub up_proj: LinearWeight<B>,
+    /// Bottleneck down projection (`[rank, inter]`, e.g. INT4-G128 `[128, 3072]`).
+    pub down_proj: LinearWeight<B>,
+    /// Low-rank vocab logit projection (`[vocab, rank]`, e.g. INT4-G128 `[120832, 128]`).
+    pub out_proj: LinearWeight<B>,
+    /// Per-slot residual scale (`[num_slots]` FP32 on host).
+    pub slot_scale_f32: Vec<f32>,
+    /// Intermediate SwiGLU width.
+    pub inter_dim: usize,
+    /// Bottleneck feature rank (also fed to `confidence_head` when `confidence_head_with_lc`).
+    pub rank: usize,
+}
+
+impl<B: DeviceBuffer> Dfly2LowRankLogitCorrection<B> {
+    /// Total device bytes occupied by low-rank logit correction weights.
+    #[inline]
+    pub fn byte_len(&self) -> usize {
+        self.hidden_norm.byte_len()
+            + self.embed_norm.byte_len()
+            + self.gate_proj.byte_len()
+            + self.up_proj.byte_len()
+            + self.down_proj.byte_len()
+            + self.out_proj.byte_len()
+    }
+}
+
 /// Device-resident weights for a `DFly2.1` KV-share / Index-share speculative drafter.
 pub struct Dfly2Weights<B> {
     /// MTP fusion embedding RMSNorm (`[H]` BF16).
     pub enorm: B,
     /// MTP fusion target-hidden RMSNorm (`[H]` BF16).
     pub hnorm: B,
-    /// MTP fusion embedding channel gate (`[H]` FP32).
+    /// MTP fusion embedding channel gate (`[H]` FP32, legacy mode).
     pub gate_e: B,
-    /// MTP fusion hidden channel gate (`[H]` FP32).
+    /// MTP fusion hidden channel gate (`[H]` FP32, legacy mode).
     pub gate_h: B,
+    /// Per-slot residual MTP fusion gates (`[gate, gate1, gate2]` in FP32 on host for `fuse012` /
+    /// `slot0` modes). When `Some`, `hidden[s] = emb[s] + slot_gate[s] * eh_proj(enorm(E(a))::hnorm(h))`.
+    pub mtp_slot_gates: Option<Vec<Vec<f32>>>,
     /// MTP fusion projection (`[H, 2*H]`).
     pub eh_proj: LinearWeight<B>,
     /// Draft MLA + SwiGLU layers.
     pub layers: Vec<Dfly2DraftLayerWeights<B>>,
     /// Final draft RMSNorm weight (`[H]` BF16).
     pub final_norm: B,
-    /// Optional logit-correction projection (`[H, H]`).
+    /// Optional drafter-owned LM head (`model.dfly_layers.lm_head`, e.g. FP8-B128).
+    pub own_lm_head: Option<LinearWeight<B>>,
+    /// Optional legacy full-rank logit-correction projection (`[H, H]`).
     pub corr_proj: Option<LinearWeight<B>>,
+    /// Optional bundled low-rank SwiGLU logit correction (`model.dfly_layers.logit_correction.*`).
+    pub low_rank_lc: Option<Dfly2LowRankLogitCorrection<B>>,
     /// Per-slot residual correction scale (`[block_size]` FP32; zeros when disabled).
     pub slot_scale: B,
-    /// Confidence head linear weight (`[H]` FP32; zeros when disabled).
+    /// Confidence head linear weight (`[H]` FP32; zeros when disabled or using `conf_w_f32`).
     pub conf_w: B,
+    /// Host FP32 confidence head weight (`[H]` or `[H + lc_rank]`) for `confidence_head.proj`.
+    pub conf_w_f32: Vec<f32>,
     /// Confidence head scalar bias (`f32`).
     pub conf_bias: f32,
     /// Total device bytes occupied by all drafter weights.
@@ -805,6 +878,25 @@ pub fn load_dfly2_weights<A: DeviceAllocator>(
         )?)?
     } else {
         alloc.upload_bytes(&ones_f32)?
+    };
+    let mtp_slot_gates = if index.contains(&format!("{mtp_pfx}.gate")) {
+        let mut gates = Vec::new();
+        for suffix in ["gate", "gate1", "gate2"] {
+            let name = format!("{mtp_pfx}.{suffix}");
+            if index.contains(&name) {
+                let raw = read_tensor_as_f32_bytes(index, &name, &[&[h]], |v| v)?;
+                gates.push(
+                    raw.as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|c| f32::from_le_bytes(*c))
+                        .collect(),
+                );
+            }
+        }
+        Some(gates)
+    } else {
+        None
     };
     let eh_proj = load_weight_matrix(index, alloc, &format!("{mtp_pfx}.eh_proj"), h, 2 * h)?;
 
@@ -906,8 +998,95 @@ pub fn load_dfly2_weights<A: DeviceAllocator>(
     };
     let final_norm = load_bf16_vec(index, alloc, &final_norm_name, h)?;
 
-    let corr_proj = if cfg.has_logit_correction {
-        let base = if index.contains(&format!("{pfx}logit_correction.proj.weight"))
+    let own_lm_head = if cfg.has_own_lm_head
+        || index.contains(&format!("{dfly_pfx}lm_head.weight"))
+        || index.contains(&format!("{dfly_pfx}lm_head.weight_packed"))
+    {
+        Some(load_weight_matrix(
+            index,
+            alloc,
+            &format!("{dfly_pfx}lm_head"),
+            cfg.vocab_size,
+            h,
+        )?)
+    } else {
+        None
+    };
+
+    let lc_pfx = if index.contains(&format!(
+        "{dfly_pfx}logit_correction.gate_proj.weight_packed"
+    )) || index.contains(&format!("{dfly_pfx}logit_correction.gate_proj.weight"))
+    {
+        Some(format!("{dfly_pfx}logit_correction"))
+    } else if index.contains(&format!("{pfx}logit_correction.gate_proj.weight_packed"))
+        || index.contains(&format!("{pfx}logit_correction.gate_proj.weight"))
+    {
+        Some(format!("{pfx}logit_correction"))
+    } else {
+        None
+    };
+
+    let low_rank_lc = if cfg.has_logit_correction
+        && let Some(ref lp) = lc_pfx
+    {
+        let inter_dim = if cfg.logit_correction_intermediate_size > 0 {
+            cfg.logit_correction_intermediate_size
+        } else {
+            h
+        };
+        let rank = if cfg.logit_correction_rank > 0 {
+            cfg.logit_correction_rank
+        } else {
+            128
+        };
+        let n_slots = if cfg.logit_correction_num_slots > 0 {
+            cfg.logit_correction_num_slots
+        } else {
+            cfg.block_size.saturating_sub(1)
+        };
+        let hidden_norm = load_bf16_vec(index, alloc, &format!("{lp}.hidden_norm.weight"), h)?;
+        let embed_norm = load_bf16_vec(index, alloc, &format!("{lp}.embed_norm.weight"), h)?;
+        let gate_proj =
+            load_weight_matrix(index, alloc, &format!("{lp}.gate_proj"), inter_dim, 2 * h)?;
+        let up_proj = load_weight_matrix(index, alloc, &format!("{lp}.up_proj"), inter_dim, 2 * h)?;
+        let down_proj =
+            load_weight_matrix(index, alloc, &format!("{lp}.down_proj"), rank, inter_dim)?;
+        let out_proj = load_weight_matrix(
+            index,
+            alloc,
+            &format!("{lp}.out_proj"),
+            cfg.vocab_size,
+            rank,
+        )?;
+        let sc_raw =
+            read_tensor_as_f32_bytes(index, &format!("{lp}.slot_scale"), &[&[n_slots]], |v| v)?;
+        let slot_scale_f32: Vec<f32> = sc_raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect();
+        Some(Dfly2LowRankLogitCorrection {
+            hidden_norm,
+            embed_norm,
+            gate_proj,
+            up_proj,
+            down_proj,
+            out_proj,
+            slot_scale_f32,
+            inter_dim,
+            rank,
+        })
+    } else {
+        None
+    };
+
+    let corr_proj = if cfg.has_logit_correction && low_rank_lc.is_none() {
+        let base = if index.contains(&format!("{dfly_pfx}logit_correction.proj.weight"))
+            || index.contains(&format!("{dfly_pfx}logit_correction.proj.weight_packed"))
+        {
+            format!("{dfly_pfx}logit_correction.proj")
+        } else if index.contains(&format!("{pfx}logit_correction.proj.weight"))
             || index.contains(&format!("{pfx}logit_correction.proj.weight_packed"))
         {
             format!("{pfx}logit_correction.proj")
@@ -919,8 +1098,10 @@ pub fn load_dfly2_weights<A: DeviceAllocator>(
         None
     };
 
-    let slot_scale = if cfg.has_logit_correction {
-        let name = if index.contains(&format!("{pfx}logit_correction.slot_scale")) {
+    let slot_scale = if cfg.has_logit_correction && low_rank_lc.is_none() {
+        let name = if index.contains(&format!("{dfly_pfx}logit_correction.slot_scale")) {
+            format!("{dfly_pfx}logit_correction.slot_scale")
+        } else if index.contains(&format!("{pfx}logit_correction.slot_scale")) {
             format!("{pfx}logit_correction.slot_scale")
         } else {
             "logit_correction.slot_scale".to_owned()
@@ -935,32 +1116,54 @@ pub fn load_dfly2_weights<A: DeviceAllocator>(
         alloc.alloc_zeros(cfg.block_size * 4)?
     };
 
-    let (conf_w, conf_bias) = if cfg.has_confidence_head {
-        let cw_name = if index.contains(&format!("{pfx}confidence_head.weight")) {
-            format!("{pfx}confidence_head.weight")
+    let (conf_w, conf_w_f32, conf_bias) = if cfg.has_confidence_head {
+        let lc_rank = if cfg.confidence_head_with_lc {
+            low_rank_lc
+                .as_ref()
+                .map_or(cfg.logit_correction_rank, |lc| lc.rank)
         } else {
-            "confidence_head.weight".to_owned()
+            0
         };
-        let cb_name = if index.contains(&format!("{pfx}confidence_head.bias")) {
-            format!("{pfx}confidence_head.bias")
+        let conf_dim = h + lc_rank;
+        let (cw_name, cb_name) =
+            if index.contains(&format!("{dfly_pfx}confidence_head.proj.weight")) {
+                (
+                    format!("{dfly_pfx}confidence_head.proj.weight"),
+                    format!("{dfly_pfx}confidence_head.proj.bias"),
+                )
+            } else if index.contains(&format!("{pfx}confidence_head.weight")) {
+                (
+                    format!("{pfx}confidence_head.weight"),
+                    format!("{pfx}confidence_head.bias"),
+                )
+            } else {
+                (
+                    "confidence_head.weight".to_owned(),
+                    "confidence_head.bias".to_owned(),
+                )
+            };
+        let cw_bytes =
+            read_tensor_as_f32_bytes(index, &cw_name, &[&[conf_dim], &[1, conf_dim]], |v| v)?;
+        let cw_f32: Vec<f32> = cw_bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect();
+        let cw_dev = if conf_dim == h {
+            alloc.upload_bytes(&cw_bytes)?
         } else {
-            "confidence_head.bias".to_owned()
+            alloc.alloc_zeros(h * 4)?
         };
-        let cw = alloc.upload_bytes(&read_tensor_as_f32_bytes(
-            index,
-            &cw_name,
-            &[&[h], &[1, h]],
-            |v| v,
-        )?)?;
         let cb = if index.contains(&cb_name) {
             let b = read_tensor_as_f32_bytes(index, &cb_name, &[&[1], &[]], |v| v)?;
             f32::from_le_bytes(b[..4].try_into().unwrap())
         } else {
             0.0_f32
         };
-        (cw, cb)
+        (cw_dev, cw_f32, cb)
     } else {
-        (alloc.alloc_zeros(h * 4)?, 0.0_f32)
+        (alloc.alloc_zeros(h * 4)?, Vec::new(), 0.0_f32)
     };
 
     let total_bytes = enorm.byte_len()
@@ -973,7 +1176,11 @@ pub fn load_dfly2_weights<A: DeviceAllocator>(
             .map(Dfly2DraftLayerWeights::byte_len)
             .sum::<usize>()
         + final_norm.byte_len()
+        + own_lm_head.as_ref().map_or(0, LinearWeight::byte_len)
         + corr_proj.as_ref().map_or(0, LinearWeight::byte_len)
+        + low_rank_lc
+            .as_ref()
+            .map_or(0, Dfly2LowRankLogitCorrection::byte_len)
         + slot_scale.byte_len()
         + conf_w.byte_len();
 
@@ -982,12 +1189,16 @@ pub fn load_dfly2_weights<A: DeviceAllocator>(
         hnorm,
         gate_e,
         gate_h,
+        mtp_slot_gates,
         eh_proj,
         layers,
         final_norm,
+        own_lm_head,
         corr_proj,
+        low_rank_lc,
         slot_scale,
         conf_w,
+        conf_w_f32,
         conf_bias,
         total_bytes,
     })

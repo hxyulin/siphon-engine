@@ -52,6 +52,14 @@ pub trait DeviceAllocator {
 
     /// Allocates a zero-initialized device buffer of `bytes` bytes.
     fn alloc_zeros(&self, bytes: usize) -> Result<Self::Buf>;
+
+    /// Optional available device VRAM budget in bytes, used to decide whether large 3D MoE expert
+    /// slabs should stay host-mmap-offloaded behind a shared GPU SLRU cache instead of uploading
+    /// every layer's full expert slab to VRAM.
+    #[inline]
+    fn device_vram_budget_bytes(&self) -> Option<usize> {
+        None
+    }
 }
 
 impl<A: DeviceAllocator + ?Sized> DeviceAllocator for &A {
@@ -65,6 +73,11 @@ impl<A: DeviceAllocator + ?Sized> DeviceAllocator for &A {
     #[inline]
     fn alloc_zeros(&self, bytes: usize) -> Result<Self::Buf> {
         (**self).alloc_zeros(bytes)
+    }
+
+    #[inline]
+    fn device_vram_budget_bytes(&self) -> Option<usize> {
+        (**self).device_vram_budget_bytes()
     }
 }
 
@@ -98,6 +111,13 @@ impl DeviceAllocator for std::sync::Arc<cudarc::driver::CudaStream> {
     #[inline]
     fn alloc_zeros(&self, bytes: usize) -> Result<Self::Buf> {
         Ok(cudarc::driver::CudaStream::alloc_zeros::<u8>(self, bytes)?)
+    }
+
+    #[inline]
+    fn device_vram_budget_bytes(&self) -> Option<usize> {
+        cudarc::driver::result::mem_get_info()
+            .ok()
+            .map(|(free, _total)| free)
     }
 }
 
@@ -1884,6 +1904,26 @@ pub fn load_target_layer_weights_sharded<A: DeviceAllocator>(
                     !tp.is_sharded(),
                     "stacked 3D MoE experts at layer {layer_idx} do not yet support TP sharding"
                 );
+                let num_moe_layers = full_spec
+                    .layers
+                    .iter()
+                    .filter(|l| matches!(l.ffn, Some(FfnSpec::Moe { .. })))
+                    .count()
+                    .max(1);
+                let est_layer_bytes = (*num_experts)
+                    .saturating_mul(2 * *expert_intermediate_size)
+                    .saturating_mul(expert_in_dim.div_ceil(8) * 4 + expert_in_dim.div_ceil(128) * 2)
+                    .saturating_add((*num_experts).saturating_mul(expert_in_dim).saturating_mul(
+                        (*expert_intermediate_size).div_ceil(8) * 4
+                            + (*expert_intermediate_size).div_ceil(128) * 2,
+                    ));
+                let est_total_bytes = est_layer_bytes.saturating_mul(num_moe_layers);
+                let force_offload =
+                    std::env::var("SIPHON_MOE_OFFLOAD").ok().as_deref() == Some("1");
+                let offload_to_host = force_offload
+                    || alloc
+                        .device_vram_budget_bytes()
+                        .is_some_and(|free| est_total_bytes > (free / 10).saturating_mul(6));
                 let gu = crate::weight_loader_hy41::load_stacked_3d_experts(
                     index,
                     alloc,
@@ -1891,6 +1931,7 @@ pub fn load_target_layer_weights_sharded<A: DeviceAllocator>(
                     *num_experts,
                     2 * *expert_intermediate_size,
                     expert_in_dim,
+                    offload_to_host,
                 )?;
                 let dn = crate::weight_loader_hy41::load_stacked_3d_experts(
                     index,
@@ -1899,6 +1940,7 @@ pub fn load_target_layer_weights_sharded<A: DeviceAllocator>(
                     *num_experts,
                     expert_in_dim,
                     *expert_intermediate_size,
+                    offload_to_host,
                 )?;
                 (gu, dn)
             } else {

@@ -1647,6 +1647,44 @@ impl Vocab {
                     }
                 }
             }
+            GenericChatTemplate::Hy41 => {
+                // Ensure a leading system block as expected by `HYV4Flash` chat_template.jinja.
+                let has_sys = messages
+                    .first()
+                    .and_then(|m| message_role(m).ok())
+                    .is_some_and(|r| r == "system" || r == "developer");
+                if !has_sys {
+                    self.encode_into(
+                        "<｜hy_start:opensource｜>system<｜hy_middle:opensource｜><｜hy_end:opensource｜>",
+                        &mut ids,
+                    );
+                }
+                for (i, message) in messages.iter().enumerate() {
+                    let open = continuing && i + 1 == messages.len();
+                    let at = |e: InvalidRequest| e.within(format_args!("messages[{i}]"));
+                    let role = message_role(message).map_err(at)?;
+                    let text = extract_text_content(message).map_err(at)?;
+                    let wire_role = if role == "developer" { "system" } else { role };
+                    self.encode_into("<｜hy_start:opensource｜>", &mut ids);
+                    self.encode_into(wire_role, &mut ids);
+                    self.encode_into("<｜hy_middle:opensource｜>", &mut ids);
+                    self.encode_into(&text, &mut ids);
+                    if !open {
+                        self.encode_into("<｜hy_end:opensource｜>", &mut ids);
+                    }
+                }
+                if !continuing {
+                    self.encode_into(
+                        "<｜hy_start:opensource｜>assistant<｜hy_middle:opensource｜>",
+                        &mut ids,
+                    );
+                    if matches!(ending, Ending::Answer) {
+                        self.encode_into("<think:opensource></think:opensource>", &mut ids);
+                    } else {
+                        self.encode_into("<think:opensource>", &mut ids);
+                    }
+                }
+            }
             GenericChatTemplate::Plain => {
                 if !tools.is_empty() {
                     self.encode_into("System: Available functions:\n", &mut ids);

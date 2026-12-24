@@ -593,6 +593,45 @@ impl<B: DeviceBuffer> GenericDenseFfnWeights<B> {
     }
 }
 
+/// Host-resident byte slab backing an offloaded 3D MoE expert tensor (zero-copy `MmapSlice`
+/// when stored natively in the checkpoint, or owned `Vec<u8>` when dtype-converted on load).
+#[derive(Debug, Clone)]
+pub enum HostSlabBytes {
+    /// Zero-copy read-only memory-mapped slice into a `.safetensors` shard.
+    Mmap(siphon::MmapSlice),
+    /// Owned host-RAM byte buffer (used when scales are promoted from F16/F32 to BF16).
+    Owned(Vec<u8>),
+}
+
+impl HostSlabBytes {
+    /// Borrows the raw byte slice.
+    #[inline]
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Mmap(m) => m.as_bytes(),
+            Self::Owned(v) => v.as_slice(),
+        }
+    }
+
+    /// Length in bytes.
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Mmap(m) => m.len(),
+            Self::Owned(v) => v.len(),
+        }
+    }
+
+    /// Whether empty.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
 /// Contiguous stacked routed-expert weight slab (`[num_experts, out_dim, in_dim]`).
 pub enum StackedExpertWeights<B> {
     /// Contiguous row-major BF16 slab (`num_experts * out_dim * in_dim * 2` bytes).
@@ -635,10 +674,24 @@ pub enum StackedExpertWeights<B> {
         /// Per-expert input dimension (`hidden_dim` for `gate_up`, `inter_dim` for `down`).
         in_dim: usize,
     },
+    /// Zero-copy host-mmap-backed `compressed-tensors` symmetric packed INT4 group-128 3D slab
+    /// streamed on demand into a shared GPU SLRU expert cache when full slabs exceed VRAM.
+    Int4G128HostOffloaded {
+        /// Zero-copy memory-mapped packed nibble slab.
+        w_packed: siphon::MmapSlice,
+        /// Host-resident BF16 scale slab (zero-copy mmap when checkpoint stores BF16).
+        scales: HostSlabBytes,
+        /// Number of experts (`E`).
+        num_experts: usize,
+        /// Per-expert output dimension (`2 * inter_dim` for `gate_up`, `hidden_dim` for `down`).
+        out_dim: usize,
+        /// Per-expert input dimension (`hidden_dim` for `gate_up`, `inter_dim` for `down`).
+        in_dim: usize,
+    },
 }
 
 impl<B: DeviceBuffer> StackedExpertWeights<B> {
-    /// Total device bytes occupied by this stacked expert slab.
+    /// Total device bytes occupied by this stacked expert slab (`0` for host-offloaded slabs).
     #[inline]
     pub fn byte_len(&self) -> usize {
         match self {
@@ -647,6 +700,7 @@ impl<B: DeviceBuffer> StackedExpertWeights<B> {
             Self::Int4G128 {
                 w_packed, scales, ..
             } => w_packed.byte_len() + scales.byte_len(),
+            Self::Int4G128HostOffloaded { .. } => 0,
         }
     }
 }
@@ -703,6 +757,10 @@ impl<B: DeviceBuffer> GenericMoeWeights<B> {
 }
 
 /// Feed-forward operator weights for one generic decoder layer.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "stored once per layer in a small Vec; Moe carries stacked expert descriptors inline without extra heap indirection"
+)]
 pub enum GenericFfnWeights<B> {
     /// Dense SwiGLU or ReLU² FFN weights.
     Dense(GenericDenseFfnWeights<B>),

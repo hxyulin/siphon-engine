@@ -146,6 +146,8 @@ pub enum GenericChatTemplate {
     Gemma,
     /// Mistral Instruct `[INST] ... [/INST]` framing.
     MistralInst,
+    /// Tencent `Hy4.1-flash` (`<｜hy_start:opensource｜>role<｜hy_middle:opensource｜>...<｜hy_end:opensource｜>`) framing.
+    Hy41,
 }
 
 impl GenericChatTemplate {
@@ -183,6 +185,9 @@ impl GenericChatTemplate {
             }
             if lower.starts_with("mistral") || lower.starts_with("mixtral") {
                 return Self::MistralInst;
+            }
+            if lower.starts_with("hy_v4") {
+                return Self::Hy41;
             }
         }
         Self::Plain
@@ -644,13 +649,23 @@ impl Vocab {
             "<|end_of_text|>",
             "<eos>",
             "<|eos_token|>",
+            "<｜hy_end:opensource｜>",
         ]) {
+            let is_hy41 = tokenizer.token_to_id("<｜hy_end:opensource｜>").is_some();
             ChatProtocol::Generic(GenericSpecial {
-                bos: opt_id(&["<s>", "<bos>", "<|begin_of_text|>"]),
+                bos: if is_hy41 {
+                    None
+                } else {
+                    opt_id(&["<s>", "<bos>", "<|begin_of_text|>"])
+                },
                 eos,
-                think_start: opt_id(&["<think>"]),
-                think_end: opt_id(&["</think>"]),
-                template: GenericChatTemplate::Plain,
+                think_start: opt_id(&["<think>", "<think:opensource>"]),
+                think_end: opt_id(&["</think>", "</think:opensource>"]),
+                template: if is_hy41 {
+                    GenericChatTemplate::Hy41
+                } else {
+                    GenericChatTemplate::Plain
+                },
             })
         } else {
             anyhow::bail!("unsupported tokenizer: no recognized chat markers or EOS token found");

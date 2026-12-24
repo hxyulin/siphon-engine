@@ -36,6 +36,8 @@ use super::{
         BufSlice, DecodeGraphKey, DeviceDriver, DriverAlloc, DriverCaps, GraphMode, KernelArgs,
         KernelId, KvStorage, LinearCtx, WideResidualArgs,
     },
+    hy41_engram::Hy41EngramState,
+    hy41_expert_cache::Int4G128ExpertSlruCache,
     layer_plan::{DeviceLoraState, HostQkNorms, KvSlotSlices, download_host_qk_norms},
     mistral5_cpu::embed_wide_init_cpu,
     norm_plus_one_flag,
@@ -43,7 +45,7 @@ use super::{
 use crate::{
     dflash2_generic::{Dflash2DraftStep, Dflash2Spec, Dflash2VerifyOutcome},
     kv_pool::SwaPrefixSnapshot,
-    linear_weights::{DeviceBuffer, GenericLayerWeights, LinearWeight},
+    linear_weights::{DeviceBuffer, GenericFfnWeights, GenericLayerWeights, LinearWeight},
     lora::LoraAdapter,
     weight_loader::DeviceAllocator,
 };
@@ -59,6 +61,7 @@ pub(super) struct LoadedStageCheckpoint<B> {
     pub(super) final_norm: Option<B>,
     pub(super) final_read_logit: Option<[f32; 4]>,
     pub(super) hc_head: Option<crate::linear_weights::GenericIhcWeights<B>>,
+    pub(super) hy41_engram: Option<Hy41EngramState<B>>,
     pub(super) lm_head: Option<LinearWeight<B>>,
     pub(super) lora_adapter: Option<LoraAdapter>,
     pub(super) bundle_spec: CanonicalBundleSpec,
@@ -129,6 +132,17 @@ pub(super) fn load_stage_checkpoint<A: DeviceAllocator>(
         hc_head,
         lm_head,
     } = load_decoder_core_weights_sharded(&index, weight_alloc, &full_spec, &scheme, stage, tp)?;
+    let engram_max_chunk = resolve_prefill_chunk(super::DEFAULT_DECODER_PREFILL_CHUNK, 64, true);
+    let hy41_engram = Hy41EngramState::try_load(
+        model_dir,
+        &index,
+        weight_alloc,
+        &full_spec,
+        stage.start_layer,
+        stage.end_layer,
+        engram_max_chunk,
+        opts.max_batch.max(1),
+    )?;
     let weight_load_secs = t_weights.elapsed().as_secs_f64();
 
     let lora_adapter = opts
@@ -173,6 +187,7 @@ pub(super) fn load_stage_checkpoint<A: DeviceAllocator>(
         final_norm,
         final_read_logit,
         hc_head,
+        hy41_engram,
         lm_head,
         lora_adapter,
         bundle_spec,
@@ -189,9 +204,12 @@ pub(super) struct DecoderState<B> {
     pub(super) embed_tokens: Option<DeviceEmbedTable<B>>,
     pub(super) layers: Vec<GenericLayerWeights<B>>,
     pub(super) host_qk_norms: Vec<HostQkNorms>,
+    pub(super) host_mla_kv_norms: Vec<Option<Vec<f32>>>,
+    pub(super) host_router_biases: Vec<Option<Vec<u8>>>,
     pub(super) final_norm: Option<B>,
     pub(super) final_read_logit: Option<[f32; 4]>,
     pub(super) hc_head: Option<crate::linear_weights::GenericIhcWeights<B>>,
+    pub(super) hy41_engram: Option<Hy41EngramState<B>>,
     pub(super) lm_head: Option<LinearWeight<B>>,
     #[cfg_attr(
         not(any(target_os = "linux", target_os = "windows")),
@@ -235,6 +253,8 @@ pub(super) struct DecoderState<B> {
     pub(super) mla_q_resid: B,
     pub(super) mla_kv_a: B,
     pub(super) mla_q_abs: B,
+    pub(super) mla_head_in: B,
+    pub(super) mla_head_out: B,
     pub(super) gdp_qkv_buf: B,
     pub(super) gdp_db_buf: B,
     pub(super) mixer_tmp: B,
@@ -256,6 +276,7 @@ pub(super) struct DecoderState<B> {
     pub(super) host_logits_valid: bool,
     pub(super) dflash: Option<Dflash2UnifiedState<B>>,
     pub(super) dfly2: Option<Dfly2UnifiedState<B>>,
+    pub(super) hy41_expert_cache: Option<Int4G128ExpertSlruCache<B>>,
     pub(super) last_chunk_normed: Vec<u8>,
     pub(super) last_anchor_hidden: Vec<Vec<u8>>,
     pub(super) lora: Option<DeviceLoraState<B>>,
@@ -297,6 +318,7 @@ impl<D: DeviceDriver> LaminarDecoderBackend<D> {
             final_norm,
             final_read_logit,
             hc_head,
+            hy41_engram,
             lm_head,
             lora_adapter,
             tp_world_size,
@@ -402,6 +424,8 @@ impl<D: DeviceDriver> LaminarDecoderBackend<D> {
         let mla_q_resid = driver.alloc_zeros(scratch.mla_q_resid_bytes)?;
         let mla_kv_a = driver.alloc_zeros(scratch.mla_kv_a_bytes)?;
         let mla_q_abs = driver.alloc_zeros(scratch.mla_q_abs_bytes)?;
+        let mla_head_in = driver.alloc_zeros(scratch.mla_q_abs_bytes)?;
+        let mla_head_out = driver.alloc_zeros(scratch.mla_q_abs_bytes)?;
         let gdp_qkv_buf = driver.alloc_zeros(scratch.gdp_qkv_bytes)?;
         let gdp_db_buf = driver.alloc_zeros(scratch.gdp_db_bytes)?;
         let mixer_tmp = driver.alloc_zeros(scratch.mixer_tmp_bytes)?;
@@ -445,6 +469,45 @@ impl<D: DeviceDriver> LaminarDecoderBackend<D> {
             driver.copy_dtoh_sync(buf, 0, &mut out)?;
             Ok::<_, anyhow::Error>(out)
         })?;
+        let mut host_mla_kv_norms = Vec::with_capacity(layers.len());
+        for lw in &layers {
+            if let crate::linear_weights::GenericMixerWeights::Mla(ref mla) = lw.mixer {
+                let mut raw = vec![0u8; mla.kv_a_norm.byte_len()];
+                driver.copy_dtoh_sync(&mla.kv_a_norm, 0, &mut raw)?;
+                let vals: Vec<f32> = raw
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| half::bf16::from_le_bytes(*c).to_f32())
+                    .collect();
+                host_mla_kv_norms.push(Some(vals));
+            } else {
+                host_mla_kv_norms.push(None);
+            }
+        }
+        let mut host_router_biases = Vec::with_capacity(layers.len());
+        for lw in &layers {
+            if let Some(GenericFfnWeights::Moe(ref mw)) = lw.ffn
+                && mw.router_bias.byte_len() > 0
+            {
+                let mut raw = vec![0u8; mw.router_bias.byte_len()];
+                driver.copy_dtoh_sync(&mw.router_bias, 0, &mut raw)?;
+                host_router_biases.push(Some(raw));
+            } else {
+                host_router_biases.push(None);
+            }
+        }
+
+        let max_top_k = spec
+            .layers
+            .iter()
+            .filter_map(|l| match l.ffn {
+                Some(FfnSpec::Moe { top_k, .. }) => Some(top_k),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(1);
+        let hy41_expert_cache = Int4G128ExpertSlruCache::try_new(&driver, &layers, max_top_k)?;
 
         let target_weight_bytes = decoder_weight_bytes(
             embed_tokens
@@ -453,11 +516,16 @@ impl<D: DeviceDriver> LaminarDecoderBackend<D> {
             &layers,
             final_norm.as_ref(),
             lm_head.as_ref(),
-        );
+        ) + hy41_expert_cache
+            .as_ref()
+            .map_or(0, Int4G128ExpertSlruCache::total_device_bytes);
         let total_weight_bytes = target_weight_bytes
             + hc_head
                 .as_ref()
                 .map_or(0, crate::linear_weights::GenericIhcWeights::byte_len)
+            + hy41_engram
+                .as_ref()
+                .map_or(0, Hy41EngramState::total_gpu_bytes)
             + dflash.as_ref().map_or(0, Dflash2UnifiedState::total_bytes)
             + dfly2.as_ref().map_or(0, Dfly2UnifiedState::total_bytes)
             + lora.as_ref().map_or(0, |l| l.total_bytes);
@@ -496,9 +564,12 @@ impl<D: DeviceDriver> LaminarDecoderBackend<D> {
             embed_tokens,
             layers,
             host_qk_norms,
+            host_mla_kv_norms,
+            host_router_biases,
             final_norm,
             final_read_logit,
             hc_head,
+            hy41_engram,
             lm_head,
             target_weight_bytes,
             total_weight_bytes,
@@ -538,6 +609,8 @@ impl<D: DeviceDriver> LaminarDecoderBackend<D> {
             mla_q_resid,
             mla_kv_a,
             mla_q_abs,
+            mla_head_in,
+            mla_head_out,
             gdp_qkv_buf,
             gdp_db_buf,
             mixer_tmp,
@@ -559,6 +632,7 @@ impl<D: DeviceDriver> LaminarDecoderBackend<D> {
             host_logits_valid: false,
             dflash,
             dfly2,
+            hy41_expert_cache,
             last_chunk_normed: Vec::new(),
             last_anchor_hidden: vec![Vec::new(); max_batch],
             lora,
@@ -868,10 +942,31 @@ impl<D: DeviceDriver> LaminarDecoderBackend<D> {
         st.kv
             .reset_recurrent_if_pos0(driver, kv_slices.as_slice())?;
 
+        // 2b. Prepare host-mmap Hy4.1 Engram rolling n-gram windows for this chunk.
+        if let (Some(eng), StageInput::Tokens(toks)) = (&mut st.hy41_engram, input) {
+            let runs: Vec<(usize, usize, usize)> = match kv_mode {
+                DecoderKvAddressing::SingleSlot { slot, pos0, .. } => vec![(slot, pos0, n_toks)],
+                DecoderKvAddressing::BatchedSlots {
+                    slots, positions, ..
+                } => slots
+                    .iter()
+                    .zip(positions.iter())
+                    .map(|(&s, &p)| (s, p, 1))
+                    .collect(),
+            };
+            eng.prepare_chunk(toks, &runs);
+        }
+
         // 3. Stage layer loop.
         let lctx = LinearCtx::default();
         let mut pre_normed_ready = false;
         for local_l in 0..st.layers.len() {
+            let global_l = st.stage.start_layer + local_l;
+            if let Some(ref mut eng) = st.hy41_engram
+                && eng.has_layer(global_l)
+            {
+                eng.apply_layer(driver, global_l, &mut st.ihc_streams, n_toks, lctx)?;
+            }
             pre_normed_ready = st.run_single_layer(
                 driver,
                 local_l,

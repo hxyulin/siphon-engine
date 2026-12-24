@@ -100,6 +100,12 @@ pub(super) fn resolve_generic_load_opts<'a>(
     };
     let dflash_dir = if max_batch > 1 {
         None
+    } else if let Some(dir) = args.dfly2.as_deref() {
+        Some(dir)
+    } else if matches!(args.spec.as_str(), "dfly2" | "dfly2+lookup")
+        && siphon::Dfly2Spec::is_dfly2_dir(&args.model_dir)
+    {
+        Some(args.model_dir.as_path())
     } else {
         args.dflash.as_deref()
     };
@@ -240,8 +246,11 @@ fn run_decoder_bench_core<B: DecoderBackend>(
     batch: usize,
     model: &mut GenericDecoderEngine<B>,
 ) -> Result<()> {
-    let dflash_desc = if batch > 1 && !model.has_dflash() {
+    let has_spec = model.has_dflash() || model.has_dfly2();
+    let dflash_desc = if batch > 1 && !has_spec {
         "off (batch)"
+    } else if model.has_dfly2() {
+        "DFly2.1"
     } else if model.has_dflash() {
         args.dflash
             .as_deref()
@@ -414,7 +423,7 @@ fn run_decoder_bench_core<B: DecoderBackend>(
         return Ok(());
     }
 
-    if args.check_parity && model.has_dflash() {
+    if args.check_parity && (model.has_dflash() || model.has_dfly2()) {
         let parity_steps = args.steps.min(64);
         let mut rng_a = args.seed;
         let mut plain_toks = Vec::with_capacity(parity_steps);
@@ -434,7 +443,11 @@ fn run_decoder_bench_core<B: DecoderBackend>(
         spec_toks.push(anchor);
         let (mut total_acc, mut total_prop, mut parity_rounds) = (0usize, 0usize, 0usize);
         while spec_toks.len() < parity_steps {
-            let res = model.step_dflash2(anchor, &greedy_sampling, &mut rng_b)?;
+            let res = if model.has_dfly2() {
+                model.step_dfly2_greedy(anchor)?.0
+            } else {
+                model.step_dflash2(anchor, &greedy_sampling, &mut rng_b)?
+            };
             parity_rounds += 1;
             total_acc += res.accepted_drafts;
             total_prop += res.proposed_drafts;
@@ -451,8 +464,13 @@ fn run_decoder_bench_core<B: DecoderBackend>(
             .filter(|(a, b)| a == b)
             .count();
         let first_diff = plain_toks.iter().zip(&spec_toks).position(|(a, b)| a != b);
+        let spec_label = if model.has_dfly2() {
+            "DFly2.1"
+        } else {
+            "DFlash-2"
+        };
         println!(
-            "Parity (greedy, {} tok): {}/{} exact matches | first_diff={:?} | accept={}/{} ({:.2} tok/round)",
+            "Parity ({spec_label} greedy, {} tok): {}/{} exact matches | first_diff={:?} | accept={}/{} ({:.2} tok/round)",
             parity_steps,
             matches,
             parity_steps,
@@ -463,7 +481,7 @@ fn run_decoder_bench_core<B: DecoderBackend>(
         );
         ensure!(
             matches == parity_steps,
-            "DFlash-2 greedy parity mismatch ({matches}/{parity_steps}, first_diff={first_diff:?})"
+            "{spec_label} greedy parity mismatch ({matches}/{parity_steps}, first_diff={first_diff:?})"
         );
         model.reset();
     }
@@ -478,7 +496,23 @@ fn run_decoder_bench_core<B: DecoderBackend>(
 
     let t_dec = Instant::now();
     let (mut total_acc, mut total_prop, mut rounds) = (0usize, 0usize, 0usize);
-    if model.has_dflash() {
+    if model.has_dfly2() {
+        while generated.len() < args.steps && !stop_ids.contains(&cur) {
+            let (res, _draft) = model.step_dfly2_greedy(cur)?;
+            rounds += 1;
+            total_acc += res.accepted_drafts;
+            total_prop += res.proposed_drafts;
+            for &t in &res.emitted {
+                cur = t;
+                if generated.len() < args.steps {
+                    generated.push(t);
+                }
+                if stop_ids.contains(&t) {
+                    break;
+                }
+            }
+        }
+    } else if model.has_dflash() {
         while generated.len() < args.steps && !stop_ids.contains(&cur) {
             let res = model.step_dflash2(cur, &sampling, &mut rng)?;
             rounds += 1;
@@ -513,7 +547,18 @@ fn run_decoder_bench_core<B: DecoderBackend>(
         pre_dt,
         prompt_ids.len() as f64 / pre_dt.max(1e-9),
     );
-    if model.has_dflash() {
+    if model.has_dfly2() {
+        println!(
+            "Decode (DFly2.1): {} tok in {:.3}s ({:.2} tok/s) | rounds={} | accept={}/{} ({:.2} tok/round)",
+            dec_toks,
+            dec_dt,
+            dec_toks as f64 / dec_dt.max(1e-9),
+            rounds,
+            total_acc,
+            total_prop,
+            dec_toks as f64 / rounds.max(1) as f64,
+        );
+    } else if model.has_dflash() {
         println!(
             "Decode (DFlash-2): {} tok in {:.3}s ({:.2} tok/s) | rounds={} | accept={}/{} ({:.2} tok/round)",
             dec_toks,
@@ -536,13 +581,13 @@ fn run_decoder_bench_core<B: DecoderBackend>(
         let w_gb = model.total_weight_bytes() as f64 / 1e9;
         let pre_ms_tok = (pre_dt * 1e3) / prompt_ids.len().max(1) as f64;
         let dec_ms_tok = (dec_dt * 1e3) / dec_toks.max(1) as f64;
-        let steps_or_rounds = if model.has_dflash() {
+        let steps_or_rounds = if model.has_dflash() || model.has_dfly2() {
             rounds.max(1)
         } else {
             dec_toks.max(1)
         };
         let eff_bw_gbs = (w_gb * steps_or_rounds as f64) / dec_dt.max(1e-9);
-        if model.has_dflash() {
+        if model.has_dflash() || model.has_dfly2() {
             let ms_round = (dec_dt * 1e3) / rounds.max(1) as f64;
             let acc_pct = 100.0 * total_acc as f64 / total_prop.max(1) as f64;
             println!(

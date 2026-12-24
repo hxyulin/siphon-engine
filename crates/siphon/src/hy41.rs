@@ -91,6 +91,27 @@ pub struct Dfly2Spec {
     pub has_confidence_head: bool,
     /// Whether intra-block draft attention is causal (`causal_block`).
     pub causal_block: bool,
+    /// Whether the drafter ships its own `lm_head` (`dfly_has_own_lm_head`).
+    #[serde(default)]
+    pub has_own_lm_head: bool,
+    /// Whether draft predictions start at slot 0 (anchor) instead of slot 1 (`dfly_sample_from_anchor`).
+    #[serde(default)]
+    pub sample_from_anchor: bool,
+    /// MTP fusion mode (`"fuse012"`, `"slot0"`, `"slot1"`, `"broadcast"`, or `""` for legacy).
+    #[serde(default)]
+    pub mtp_fusion_mode: String,
+    /// Low-rank logit correction SwiGLU intermediate width (`dfly_logit_correction_intermediate_size`).
+    #[serde(default)]
+    pub logit_correction_intermediate_size: usize,
+    /// Low-rank logit correction bottleneck rank (`dfly_logit_correction_rank`, e.g. `128`).
+    #[serde(default)]
+    pub logit_correction_rank: usize,
+    /// Number of draft slots corrected by `logit_correction` (`dfly_logit_correction_num_slots`).
+    #[serde(default)]
+    pub logit_correction_num_slots: usize,
+    /// Whether `confidence_head` takes `concat(hidden, lc_feat)` (`dfly_confidence_head_with_lc`).
+    #[serde(default)]
+    pub confidence_head_with_lc: bool,
 }
 
 impl Dfly2Spec {
@@ -178,6 +199,17 @@ impl Dfly2Spec {
             .get("rope")
             .and_then(|r| r.get("theta").or_else(|| r.get("rope_theta")))
             .and_then(Value::as_f64)
+            .or_else(|| {
+                text_cfg
+                    .get("rope_parameters")
+                    .or_else(|| dfly.get("rope_parameters"))
+                    .and_then(|rp| {
+                        rp.get("deepseek_sparse_attention")
+                            .and_then(|dsa| dsa.get("rope_theta"))
+                            .or_else(|| rp.get("rope_theta"))
+                            .and_then(Value::as_f64)
+                    })
+            })
             .or_else(|| json_opt_f64(text_cfg, &root, &["rope_theta"]))
             .unwrap_or(1_000_000.0);
         let index_topk = json_opt_usize(dfly, text_cfg, &["index_topk", "dfly_target_index_topk"])
@@ -215,6 +247,60 @@ impl Dfly2Spec {
         .unwrap_or(true);
         let causal_block =
             json_opt_bool(dfly, text_cfg, &["causal_block", "dfly_attn_causal"]).unwrap_or(false);
+        let has_own_lm_head =
+            json_opt_bool(dfly, text_cfg, &["dfly_has_own_lm_head", "has_own_lm_head"])
+                .unwrap_or(false);
+        let sample_from_anchor = json_opt_bool(
+            dfly,
+            text_cfg,
+            &["dfly_sample_from_anchor", "sample_from_anchor"],
+        )
+        .unwrap_or(false);
+        let mtp_fusion_mode = dfly
+            .get("dfly_mtp_fusion")
+            .or_else(|| dfly.get("mtp_fusion"))
+            .or_else(|| text_cfg.get("dfly_mtp_fusion"))
+            .and_then(Value::as_str)
+            .map_or_else(
+                || {
+                    if json_opt_bool(dfly, text_cfg, &["dfly_use_mtp_fuse012"]).unwrap_or(false) {
+                        "fuse012".to_owned()
+                    } else {
+                        String::new()
+                    }
+                },
+                ToOwned::to_owned,
+            );
+        let logit_correction_intermediate_size = json_opt_usize(
+            dfly,
+            text_cfg,
+            &[
+                "dfly_logit_correction_intermediate_size",
+                "logit_correction_intermediate_size",
+            ],
+        )
+        .unwrap_or(0);
+        let logit_correction_rank = json_opt_usize(
+            dfly,
+            text_cfg,
+            &["dfly_logit_correction_rank", "logit_correction_rank"],
+        )
+        .unwrap_or(0);
+        let logit_correction_num_slots = json_opt_usize(
+            dfly,
+            text_cfg,
+            &[
+                "dfly_logit_correction_num_slots",
+                "logit_correction_num_slots",
+            ],
+        )
+        .unwrap_or(block_size.saturating_sub(1));
+        let confidence_head_with_lc = json_opt_bool(
+            dfly,
+            text_cfg,
+            &["dfly_confidence_head_with_lc", "confidence_head_with_lc"],
+        )
+        .unwrap_or(false);
 
         Ok(Self {
             block_size,
@@ -239,6 +325,13 @@ impl Dfly2Spec {
             has_logit_correction,
             has_confidence_head,
             causal_block,
+            has_own_lm_head,
+            sample_from_anchor,
+            mtp_fusion_mode,
+            logit_correction_intermediate_size,
+            logit_correction_rank,
+            logit_correction_num_slots,
+            confidence_head_with_lc,
         })
     }
 

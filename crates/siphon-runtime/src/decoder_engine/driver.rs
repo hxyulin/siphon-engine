@@ -873,6 +873,12 @@ pub trait DeviceDriver: Sized {
     /// Human-readable device marketing name.
     fn device_name(&self) -> String;
 
+    /// Optional currently-free device memory in bytes (used to auto-size shared GPU SLRU caches
+    /// for host-offloaded MoE expert slabs).
+    fn free_device_memory_bytes(&self) -> Option<usize> {
+        None
+    }
+
     // ------------------------------------------------------------------------
     // Buffer Allocation & Transfers
     // ------------------------------------------------------------------------

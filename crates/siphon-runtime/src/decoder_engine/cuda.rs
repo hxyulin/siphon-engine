@@ -14,7 +14,7 @@
 use std::{path::Path, sync::Arc, time::Instant};
 
 use anyhow::{Context as _, Result, bail, ensure};
-use cudarc::driver::{CudaSlice, DevicePtr as _, LaunchConfig, sys};
+use cudarc::driver::{CudaEvent, CudaSlice, DevicePtr as _, LaunchConfig, sys};
 use siphon::{
     DecoderArchSpec, MuseGlimmerConfig, MuseGlimmerVramBudget, arch_spec::TpShard,
     vision::PreparedImage,
@@ -26,8 +26,9 @@ use crate::{
         DEFAULT_DECODER_PREFILL_CHUNK, DecoderLoadOptions, EncodedVisionBatch,
         GenericDecoderEngine, MAX_DECODER_LOGIT_ROWS,
     },
-    gpu::{Gpu, GraphCache, KernelArgs as CudaKernelArgs, capture_graph, load_module},
+    gpu::{Gpu, GraphCache, KernelArgs as CudaKernelArgs, PinnedBuf, capture_graph, load_module},
     linear_weights::{LinearWeight, Nvfp4Linear},
+    moe_cache::cuda::copy_bytes_streaming_nt,
     muse_glimmer_vision::MuseGlimmerVisionCuda,
 };
 
@@ -68,6 +69,15 @@ enum PrefillPrecision {
 // Thin CUDA DeviceDriver
 // ============================================================================
 
+/// Number of pinned HtoD staging buffers overlapped with PCIe DMA for MoE expert streaming
+/// (4 full experts × 4 sub-tensors in flight simultaneously over PCIe 5.0).
+const HTOD_STAGE_SLOTS: usize = 16;
+/// Byte capacity of each pinned HtoD staging buffer (`4 MiB`, fits any single Hy4.1 expert slab).
+const HTOD_STAGE_BYTES: usize = 4 * 1024 * 1024;
+/// Minimum transfer size (`16 KiB`) at which `CudaDriver::copy_htod` routes through the pinned
+/// AVX-512 non-temporal staging ring for full PCIe 5.0 HtoD throughput.
+const HTOD_STAGE_MIN_BYTES: usize = 16 * 1024;
+
 /// Thin NVIDIA CUDA hardware driver backing [`CudaDecoderBackend`].
 #[expect(
     clippy::struct_excessive_bools,
@@ -81,6 +91,9 @@ pub struct CudaDriver {
     act_q_u8: CudaSlice<u8>,
     act_q_sc: CudaSlice<u8>,
     act_q_outer: CudaSlice<f32>,
+    htod_stage: Vec<PinnedBuf<u8>>,
+    htod_events: Vec<CudaEvent>,
+    htod_ring_idx: usize,
     want_gpu_embed: bool,
     use_w4a4: bool,
     prefill_prec: PrefillPrecision,
@@ -154,6 +167,10 @@ impl DeviceDriver for CudaDriver {
             .unwrap_or_else(|_| "CUDA GPU".to_owned())
     }
 
+    fn free_device_memory_bytes(&self) -> Option<usize> {
+        self.gpu.memory().ok().map(|m| m.free)
+    }
+
     fn alloc_zeros(&self, bytes: usize) -> Result<Self::Buf> {
         Ok(self.gpu.stream().alloc_zeros::<u8>(bytes.max(16))?)
     }
@@ -167,6 +184,28 @@ impl DeviceDriver for CudaDriver {
 
     fn copy_htod(&mut self, src: &[u8], dst: &mut Self::Buf, dst_offset: usize) -> Result<()> {
         if src.is_empty() {
+            return Ok(());
+        }
+        if src.len() >= HTOD_STAGE_MIN_BYTES && src.len() <= HTOD_STAGE_BYTES {
+            let slot = self.htod_ring_idx;
+            self.htod_ring_idx = (slot + 1) % HTOD_STAGE_SLOTS;
+            self.htod_events[slot]
+                .synchronize()
+                .context("waiting for pinned HtoD staging slot")?;
+            copy_bytes_streaming_nt(&mut self.htod_stage[slot].as_mut_slice()[..src.len()], src);
+            let stream = self.gpu.stream();
+            let dst_ptr = dst.device_ptr(stream).0 + dst_offset as u64;
+            let src_ptr = self.htod_stage[slot].as_slice().as_ptr().cast();
+            // SAFETY: `dst_ptr` covers `src.len()` bytes inside `dst`, `src_ptr` points into
+            // page-locked `htod_stage[slot]` synchronized via `htod_events[slot]` before reuse.
+            unsafe {
+                sys::cuMemcpyHtoDAsync_v2(dst_ptr, src_ptr, src.len(), stream.cu_stream())
+                    .result()
+                    .context("cuMemcpyHtoDAsync_v2 (pinned staging)")?;
+            }
+            self.htod_events[slot]
+                .record(stream)
+                .context("recording pinned HtoD staging event")?;
             return Ok(());
         }
         self.gpu
@@ -1469,6 +1508,15 @@ impl CudaDecoderBackend {
         let act_q_u8 = stream.alloc_zeros::<u8>(act_q_u8_len)?;
         let act_q_sc = stream.alloc_zeros::<u8>(act_q_sc_len)?;
         let act_q_outer = stream.alloc_zeros::<f32>(act_q_outer_len)?;
+        let mut htod_stage = Vec::with_capacity(HTOD_STAGE_SLOTS);
+        let mut htod_events = Vec::with_capacity(HTOD_STAGE_SLOTS);
+        for _ in 0..HTOD_STAGE_SLOTS {
+            htod_stage.push(PinnedBuf::zeros(stream, HTOD_STAGE_BYTES)?);
+            htod_events.push(
+                gpu.context()
+                    .new_event(Some(sys::CUevent_flags::CU_EVENT_DISABLE_TIMING))?,
+            );
+        }
 
         let driver = CudaDriver {
             gpu,
@@ -1478,6 +1526,9 @@ impl CudaDecoderBackend {
             act_q_u8,
             act_q_sc,
             act_q_outer,
+            htod_stage,
+            htod_events,
+            htod_ring_idx: 0,
             want_gpu_embed,
             use_w4a4,
             prefill_prec,

@@ -338,7 +338,9 @@ fn print_arch_summary(args: &Args, model_config: &ModelConfig) -> anyhow::Result
         .filter(|(name, _)| {
             name.contains("embed_tokens")
                 || name.contains("ngram_embedding")
+                || name.contains("engram_layer.multi_head_embedding")
                 || name.contains("visual.")
+                || name.starts_with("vit.")
         })
         .map(|(_, t)| t.byte_len())
         .sum();

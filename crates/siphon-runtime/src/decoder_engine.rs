@@ -28,6 +28,9 @@ mod dfly2_unified;
 mod driver;
 mod dsv41_bridge;
 mod hy41_cpu;
+mod hy41_cpu_moe;
+mod hy41_engram;
+mod hy41_expert_cache;
 mod hy41_ops;
 mod layer_plan;
 #[cfg(target_os = "macos")]
@@ -1137,9 +1140,10 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
         let draft = self
             .backend
             .draft_dfly2_block(slot, pos0 - 1, global_base, anchor_tok)?;
-        let mut verify_toks = Vec::with_capacity(blk_size);
+        let mut verify_toks = Vec::with_capacity(1 + draft.draft_tokens.len());
         verify_toks.push(anchor_tok);
         verify_toks.extend_from_slice(&draft.draft_tokens);
+        let verify_len = verify_toks.len();
 
         self.backend.forward_chunk(
             &verify_toks,
@@ -1153,7 +1157,7 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
             true,
             true,
         )?;
-        let target_argmax = self.backend.read_argmax(blk_size)?;
+        let target_argmax = self.backend.read_argmax(verify_len)?;
         let outcome = verify_dflash2_greedy(&draft.draft_tokens, &target_argmax);
         let n_commit = outcome.committed_tokens;
         self.backend.commit_dfly2_anchor(slot, n_commit - 1);
@@ -1985,7 +1989,8 @@ pub(crate) fn detect_loaded_weight_precisions<B>(
     let inspect_slab = |s: &StackedExpertWeights<B>, nv: &mut bool, bf: &mut bool| match s {
         StackedExpertWeights::Nvfp4 { .. } => *nv = true,
         StackedExpertWeights::Bf16 { .. } => *bf = true,
-        StackedExpertWeights::Int4G128 { .. } => {}
+        StackedExpertWeights::Int4G128 { .. }
+        | StackedExpertWeights::Int4G128HostOffloaded { .. } => {}
     };
     for lw in layers {
         match &lw.mixer {
