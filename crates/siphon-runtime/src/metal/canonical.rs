@@ -191,64 +191,6 @@ impl Nvfp4LinearPipelines {
     }
 }
 
-/// Copies a slice of `u32` values into a unified-memory Metal buffer.
-pub(crate) fn write_u32s(buf: &mut MetalBuffer, xs: &[u32]) {
-    let dst = buf.as_bytes_mut();
-    for (i, &v) in xs.iter().enumerate() {
-        dst[i * 4..(i + 1) * 4].copy_from_slice(&v.to_le_bytes());
-    }
-}
-
-/// Dispatches canonical `laminar_rmsnorm_bf16` on `rows x dim` BF16 activations.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "RMSNorm dispatch binds src/weight/dst buffers plus shape and eps"
-)]
-pub(crate) fn dispatch_rmsnorm(
-    cmd: &mut MetalCmdEncoder,
-    pipe: &MetalPipeline,
-    src: &MetalBuffer,
-    src_off: u64,
-    weight: &MetalBuffer,
-    dst: &MetalBuffer,
-    eps: f32,
-    dim: usize,
-    rows: usize,
-    plus_one: u32,
-) {
-    metal_dispatch(
-        cmd,
-        pipe,
-        [rows as u32, 1, 1],
-        [256, 1, 1],
-        &[(src, src_off), (weight, 0), (dst, 0)],
-        &RmsNormParams {
-            eps,
-            dim: dim as u32,
-            rows: rows as u32,
-            plus_one,
-        },
-    );
-}
-
-/// Dispatches canonical `laminar_add_inplace_bf16` (`dst += addend`) on `n_elems` BF16 elements.
-pub(crate) fn dispatch_add_inplace(
-    cmd: &mut MetalCmdEncoder,
-    pipe: &MetalPipeline,
-    dst: &MetalBuffer,
-    addend: &MetalBuffer,
-    n_elems: u32,
-) {
-    metal_dispatch(
-        cmd,
-        pipe,
-        [n_elems.div_ceil(256), 1, 1],
-        [256, 1, 1],
-        &[(dst, 0), (addend, 0)],
-        &ElemParams { n_elems },
-    );
-}
-
 /// Dispatches a canonical Metal compute pipeline with push-constant parameter struct `params`.
 pub(crate) fn metal_dispatch<P: Copy>(
     cmd: &mut MetalCmdEncoder,
@@ -265,20 +207,6 @@ pub(crate) fn metal_dispatch<P: Copy>(
         bufs,
         Some(params),
     );
-}
-
-/// Dispatches canonical `W4A16_NVFP4` GEMV (`m == 1`), decode/verify `4r_h4` GEMM, or
-/// Apple10 Metal 4 double-buffered `matmul2d` prefill GEMM.
-pub(crate) fn dispatch_nvfp4_linear(
-    cmd: &mut MetalCmdEncoder,
-    pipes: &Nvfp4LinearPipelines,
-    is_metal4: bool,
-    x: &MetalBuffer,
-    w: &Nvfp4Linear<MetalBuffer>,
-    y: &MetalBuffer,
-    m: usize,
-) {
-    dispatch_nvfp4_linear_ex(cmd, pipes, is_metal4, x, w, y, m, false);
 }
 
 /// Dispatches canonical `W4A16_NVFP4` linear with optional in-place residual accumulation
@@ -782,6 +710,7 @@ pub(crate) fn dispatch_bf16_gemm(
     );
 }
 
+#[cfg(test)]
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct EmbedParams {
@@ -792,6 +721,7 @@ pub(crate) struct EmbedParams {
     pub(crate) apply_norm: u32,
 }
 
+#[cfg(test)]
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct RmsNormParams {
@@ -801,6 +731,7 @@ pub(crate) struct RmsNormParams {
     pub(crate) plus_one: u32,
 }
 
+#[cfg(test)]
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct PostNormAddRmsNormParams {
@@ -891,302 +822,312 @@ pub(crate) struct LmHeadParams {
     pub(crate) k: u32,
 }
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(crate) struct QkNormRopeKvBf16Params {
-    pub(crate) pos0: u32,
-    pub(crate) n_toks: u32,
-    pub(crate) n_q: u32,
-    pub(crate) n_kv: u32,
-    pub(crate) head_dim: u32,
-    pub(crate) eps: f32,
-    pub(crate) rope_theta: f32,
-    pub(crate) use_rope: u32,
-    pub(crate) kv_cap: u32,
-    pub(crate) is_ring: u32,
+#[cfg(test)]
+#[expect(
+    dead_code,
+    reason = "param structs verified via size_of in canonical Metal ABI unit test"
+)]
+mod abi_param_structs {
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(crate) struct QkNormRopeKvBf16Params {
+        pub(crate) pos0: u32,
+        pub(crate) n_toks: u32,
+        pub(crate) n_q: u32,
+        pub(crate) n_kv: u32,
+        pub(crate) head_dim: u32,
+        pub(crate) eps: f32,
+        pub(crate) rope_theta: f32,
+        pub(crate) use_rope: u32,
+        pub(crate) kv_cap: u32,
+        pub(crate) is_ring: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(crate) struct QkNormKvNvfp4Params {
+        pub(crate) pos0: u32,
+        pub(crate) n_toks: u32,
+        pub(crate) n_q: u32,
+        pub(crate) n_kv: u32,
+        pub(crate) head_dim: u32,
+        pub(crate) eps: f32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(crate) struct GqaAttnBf16Params {
+        pub(crate) pos0: u32,
+        pub(crate) n_toks: u32,
+        pub(crate) n_q: u32,
+        pub(crate) n_kv: u32,
+        pub(crate) head_dim: u32,
+        pub(crate) scale: f32,
+        pub(crate) window: u32,
+        pub(crate) kv_cap: u32,
+        pub(crate) is_ring: u32,
+        pub(crate) use_gate: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(crate) struct GqaAttnBf16SplitkParams {
+        pub(crate) pos0: u32,
+        pub(crate) n_toks: u32,
+        pub(crate) n_q: u32,
+        pub(crate) n_kv: u32,
+        pub(crate) head_dim: u32,
+        pub(crate) scale: f32,
+        pub(crate) window: u32,
+        pub(crate) kv_cap: u32,
+        pub(crate) is_ring: u32,
+        pub(crate) n_splits: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(crate) struct GqaAttnNvfp4SplitkParams {
+        pub(crate) pos0: u32,
+        pub(crate) n_toks: u32,
+        pub(crate) n_q: u32,
+        pub(crate) n_kv: u32,
+        pub(crate) head_dim: u32,
+        pub(crate) scale: f32,
+        pub(crate) n_splits: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(crate) struct GqaAttnSplitkReduceParams {
+        pub(crate) n_toks: u32,
+        pub(crate) n_q: u32,
+        pub(crate) head_dim: u32,
+        pub(crate) n_splits: u32,
+        pub(crate) use_gate: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(crate) struct QkNormRopeKvBf16BatchedParams {
+        pub(crate) batch: u32,
+        pub(crate) n_q: u32,
+        pub(crate) n_kv: u32,
+        pub(crate) head_dim: u32,
+        pub(crate) eps: f32,
+        pub(crate) rope_theta: f32,
+        pub(crate) use_rope: u32,
+        pub(crate) kv_cap: u32,
+        pub(crate) is_ring: u32,
+        pub(crate) slot_kv_stride: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(crate) struct QkNormKvNvfp4BatchedParams {
+        pub(crate) batch: u32,
+        pub(crate) n_q: u32,
+        pub(crate) n_kv: u32,
+        pub(crate) head_dim: u32,
+        pub(crate) eps: f32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(crate) struct GqaAttnBf16BatchedParams {
+        pub(crate) batch: u32,
+        pub(crate) n_q: u32,
+        pub(crate) n_kv: u32,
+        pub(crate) head_dim: u32,
+        pub(crate) scale: f32,
+        pub(crate) window: u32,
+        pub(crate) kv_cap: u32,
+        pub(crate) is_ring: u32,
+        pub(crate) use_gate: u32,
+        pub(crate) slot_kv_stride: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(crate) struct GqaAttnBf16BatchedSplitkParams {
+        pub(crate) batch: u32,
+        pub(crate) n_q: u32,
+        pub(crate) n_kv: u32,
+        pub(crate) head_dim: u32,
+        pub(crate) scale: f32,
+        pub(crate) window: u32,
+        pub(crate) kv_cap: u32,
+        pub(crate) is_ring: u32,
+        pub(crate) n_splits: u32,
+        pub(crate) slot_kv_stride: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(crate) struct GqaAttnNvfp4SplitkBatchedParams {
+        pub(crate) batch: u32,
+        pub(crate) n_q: u32,
+        pub(crate) n_kv: u32,
+        pub(crate) head_dim: u32,
+        pub(crate) scale: f32,
+        pub(crate) n_splits: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(crate) struct ElemParams {
+        pub(crate) n_elems: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(crate) struct DflashQkNormRopeKvParams {
+        pub(crate) pos0: u32,
+        pub(crate) n_toks: u32,
+        pub(crate) n_q: u32,
+        pub(crate) n_kv: u32,
+        pub(crate) head_dim: u32,
+        pub(crate) eps: f32,
+        pub(crate) rope_theta: f32,
+        pub(crate) kv_cap: u32,
+        pub(crate) do_q: u32,
+        pub(crate) write_kv: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(crate) struct DflashConvParams {
+        pub(crate) block_len: u32,
+        pub(crate) hidden: u32,
+        pub(crate) group_size: u32,
+        pub(crate) side: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(crate) struct DflashAttnParams {
+        pub(crate) ctx_len: u32,
+        pub(crate) blk_len: u32,
+        pub(crate) n_q: u32,
+        pub(crate) n_kv: u32,
+        pub(crate) head_dim: u32,
+        pub(crate) scale: f32,
+        pub(crate) window: u32,
+        pub(crate) kv_cap: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(crate) struct TopkVocabParams {
+        pub(crate) n_rows: u32,
+        pub(crate) vocab: u32,
+        pub(crate) k_top: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(crate) struct SelectorScoreParams {
+        pub(crate) anchor_tok: u32,
+        pub(crate) n_slots: u32,
+        pub(crate) top_k: u32,
+        pub(crate) rank: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(crate) struct PackTapsParams {
+        pub(crate) n_toks: u32,
+        pub(crate) hidden: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(crate) struct ArgmaxParams {
+        pub(crate) n_rows: u32,
+        pub(crate) vocab: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(crate) struct MoeRouterSigmoidBiasParams {
+        pub(crate) num_tokens: u32,
+        pub(crate) num_experts: u32,
+        pub(crate) topk: u32,
+        pub(crate) bias_on_logits: u32,
+        pub(crate) routed_scale: f32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(crate) struct MoeRouterGroupTopkParams {
+        pub(crate) n_tokens: u32,
+        pub(crate) num_experts: u32,
+        pub(crate) top_k: u32,
+        pub(crate) n_group: u32,
+        pub(crate) topk_group: u32,
+        pub(crate) scoring_mode: u32,
+        pub(crate) has_bias: u32,
+        pub(crate) renorm: u32,
+        pub(crate) routed_scaling_factor: f32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(crate) struct MoeBf16Params {
+        pub(crate) num_tokens: u32,
+        pub(crate) topk: u32,
+        pub(crate) latent_dim: u32,
+        pub(crate) hidden_dim: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(crate) struct MoeNvfp4Params {
+        pub(crate) num_tokens: u32,
+        pub(crate) topk: u32,
+        pub(crate) latent_dim: u32,
+        pub(crate) hidden_dim: u32,
+        pub(crate) global_scale: f32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(crate) struct Mamba2Conv1dParams {
+        pub(crate) n_toks: u32,
+        pub(crate) channels: u32,
+        pub(crate) kernel_size: u32,
+        pub(crate) in_stride: u32,
+        pub(crate) in_offset: u32,
+        pub(crate) has_bias: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(crate) struct Mamba2SsdScanParams {
+        pub(crate) n_toks: u32,
+        pub(crate) n_heads: u32,
+        pub(crate) head_dim: u32,
+        pub(crate) d_state: u32,
+        pub(crate) n_groups: u32,
+        pub(crate) dt_stride: u32,
+        pub(crate) dt_offset: u32,
+        pub(crate) dt_min: f32,
+        pub(crate) dt_max: f32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(crate) struct MambaRmsnormGatedParams {
+        pub(crate) n_toks: u32,
+        pub(crate) n_groups: u32,
+        pub(crate) group_size: u32,
+        pub(crate) gate_stride: u32,
+        pub(crate) gate_offset: u32,
+        pub(crate) eps: f32,
+    }
 }
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(crate) struct QkNormKvNvfp4Params {
-    pub(crate) pos0: u32,
-    pub(crate) n_toks: u32,
-    pub(crate) n_q: u32,
-    pub(crate) n_kv: u32,
-    pub(crate) head_dim: u32,
-    pub(crate) eps: f32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(crate) struct GqaAttnBf16Params {
-    pub(crate) pos0: u32,
-    pub(crate) n_toks: u32,
-    pub(crate) n_q: u32,
-    pub(crate) n_kv: u32,
-    pub(crate) head_dim: u32,
-    pub(crate) scale: f32,
-    pub(crate) window: u32,
-    pub(crate) kv_cap: u32,
-    pub(crate) is_ring: u32,
-    pub(crate) use_gate: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(crate) struct GqaAttnBf16SplitkParams {
-    pub(crate) pos0: u32,
-    pub(crate) n_toks: u32,
-    pub(crate) n_q: u32,
-    pub(crate) n_kv: u32,
-    pub(crate) head_dim: u32,
-    pub(crate) scale: f32,
-    pub(crate) window: u32,
-    pub(crate) kv_cap: u32,
-    pub(crate) is_ring: u32,
-    pub(crate) n_splits: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(crate) struct GqaAttnNvfp4SplitkParams {
-    pub(crate) pos0: u32,
-    pub(crate) n_toks: u32,
-    pub(crate) n_q: u32,
-    pub(crate) n_kv: u32,
-    pub(crate) head_dim: u32,
-    pub(crate) scale: f32,
-    pub(crate) n_splits: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(crate) struct GqaAttnSplitkReduceParams {
-    pub(crate) n_toks: u32,
-    pub(crate) n_q: u32,
-    pub(crate) head_dim: u32,
-    pub(crate) n_splits: u32,
-    pub(crate) use_gate: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(crate) struct QkNormRopeKvBf16BatchedParams {
-    pub(crate) batch: u32,
-    pub(crate) n_q: u32,
-    pub(crate) n_kv: u32,
-    pub(crate) head_dim: u32,
-    pub(crate) eps: f32,
-    pub(crate) rope_theta: f32,
-    pub(crate) use_rope: u32,
-    pub(crate) kv_cap: u32,
-    pub(crate) is_ring: u32,
-    pub(crate) slot_kv_stride: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(crate) struct QkNormKvNvfp4BatchedParams {
-    pub(crate) batch: u32,
-    pub(crate) n_q: u32,
-    pub(crate) n_kv: u32,
-    pub(crate) head_dim: u32,
-    pub(crate) eps: f32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(crate) struct GqaAttnBf16BatchedParams {
-    pub(crate) batch: u32,
-    pub(crate) n_q: u32,
-    pub(crate) n_kv: u32,
-    pub(crate) head_dim: u32,
-    pub(crate) scale: f32,
-    pub(crate) window: u32,
-    pub(crate) kv_cap: u32,
-    pub(crate) is_ring: u32,
-    pub(crate) use_gate: u32,
-    pub(crate) slot_kv_stride: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(crate) struct GqaAttnBf16BatchedSplitkParams {
-    pub(crate) batch: u32,
-    pub(crate) n_q: u32,
-    pub(crate) n_kv: u32,
-    pub(crate) head_dim: u32,
-    pub(crate) scale: f32,
-    pub(crate) window: u32,
-    pub(crate) kv_cap: u32,
-    pub(crate) is_ring: u32,
-    pub(crate) n_splits: u32,
-    pub(crate) slot_kv_stride: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(crate) struct GqaAttnNvfp4SplitkBatchedParams {
-    pub(crate) batch: u32,
-    pub(crate) n_q: u32,
-    pub(crate) n_kv: u32,
-    pub(crate) head_dim: u32,
-    pub(crate) scale: f32,
-    pub(crate) n_splits: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(crate) struct ElemParams {
-    pub(crate) n_elems: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(crate) struct DflashQkNormRopeKvParams {
-    pub(crate) pos0: u32,
-    pub(crate) n_toks: u32,
-    pub(crate) n_q: u32,
-    pub(crate) n_kv: u32,
-    pub(crate) head_dim: u32,
-    pub(crate) eps: f32,
-    pub(crate) rope_theta: f32,
-    pub(crate) kv_cap: u32,
-    pub(crate) do_q: u32,
-    pub(crate) write_kv: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(crate) struct DflashConvParams {
-    pub(crate) block_len: u32,
-    pub(crate) hidden: u32,
-    pub(crate) group_size: u32,
-    pub(crate) side: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(crate) struct DflashAttnParams {
-    pub(crate) ctx_len: u32,
-    pub(crate) blk_len: u32,
-    pub(crate) n_q: u32,
-    pub(crate) n_kv: u32,
-    pub(crate) head_dim: u32,
-    pub(crate) scale: f32,
-    pub(crate) window: u32,
-    pub(crate) kv_cap: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(crate) struct TopkVocabParams {
-    pub(crate) n_rows: u32,
-    pub(crate) vocab: u32,
-    pub(crate) k_top: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(crate) struct SelectorScoreParams {
-    pub(crate) anchor_tok: u32,
-    pub(crate) n_slots: u32,
-    pub(crate) top_k: u32,
-    pub(crate) rank: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(crate) struct PackTapsParams {
-    pub(crate) n_toks: u32,
-    pub(crate) hidden: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(crate) struct ArgmaxParams {
-    pub(crate) n_rows: u32,
-    pub(crate) vocab: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(crate) struct MoeRouterSigmoidBiasParams {
-    pub(crate) num_tokens: u32,
-    pub(crate) num_experts: u32,
-    pub(crate) topk: u32,
-    pub(crate) bias_on_logits: u32,
-    pub(crate) routed_scale: f32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(crate) struct MoeRouterGroupTopkParams {
-    pub(crate) n_tokens: u32,
-    pub(crate) num_experts: u32,
-    pub(crate) top_k: u32,
-    pub(crate) n_group: u32,
-    pub(crate) topk_group: u32,
-    pub(crate) scoring_mode: u32,
-    pub(crate) has_bias: u32,
-    pub(crate) renorm: u32,
-    pub(crate) routed_scaling_factor: f32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(crate) struct MoeBf16Params {
-    pub(crate) num_tokens: u32,
-    pub(crate) topk: u32,
-    pub(crate) latent_dim: u32,
-    pub(crate) hidden_dim: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(crate) struct MoeNvfp4Params {
-    pub(crate) num_tokens: u32,
-    pub(crate) topk: u32,
-    pub(crate) latent_dim: u32,
-    pub(crate) hidden_dim: u32,
-    pub(crate) global_scale: f32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(crate) struct Mamba2Conv1dParams {
-    pub(crate) n_toks: u32,
-    pub(crate) channels: u32,
-    pub(crate) kernel_size: u32,
-    pub(crate) in_stride: u32,
-    pub(crate) in_offset: u32,
-    pub(crate) has_bias: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(crate) struct Mamba2SsdScanParams {
-    pub(crate) n_toks: u32,
-    pub(crate) n_heads: u32,
-    pub(crate) head_dim: u32,
-    pub(crate) d_state: u32,
-    pub(crate) n_groups: u32,
-    pub(crate) dt_stride: u32,
-    pub(crate) dt_offset: u32,
-    pub(crate) dt_min: f32,
-    pub(crate) dt_max: f32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(crate) struct MambaRmsnormGatedParams {
-    pub(crate) n_toks: u32,
-    pub(crate) n_groups: u32,
-    pub(crate) group_size: u32,
-    pub(crate) gate_stride: u32,
-    pub(crate) gate_offset: u32,
-    pub(crate) eps: f32,
-}
+#[cfg(test)]
+use abi_param_structs::*;
 
 #[cfg(test)]
 mod tests {

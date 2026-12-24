@@ -14,18 +14,16 @@ mod common;
 mod cpu;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod cuda;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+mod cuda_kernels;
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 mod dflash_common;
-#[cfg(any(target_os = "linux", target_os = "windows"))]
-mod dflash_cuda;
-#[cfg(target_os = "macos")]
-mod dflash_metal;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod dflash_overlap_tests;
-#[cfg(target_os = "linux")]
-mod dflash_rocm;
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 mod dflash_slots;
+mod dflash_unified;
+mod driver;
 mod layer_plan;
 #[cfg(target_os = "macos")]
 mod metal;
@@ -42,6 +40,9 @@ mod spec_adapter;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod tp_cuda;
 pub mod transport;
+mod unified;
+mod unified_ffn;
+mod unified_layers;
 #[cfg(feature = "vulkan")]
 mod vulkan;
 
