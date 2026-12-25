@@ -295,6 +295,11 @@ pub(super) struct DecoderState<B> {
     pub(super) last_anchor_hidden_gpu: Vec<B>,
     pub(super) lora: Option<DeviceLoraState<B>>,
     pub(super) lora_token_mask: Option<Vec<bool>>,
+    /// Lazy column-major `[K, N]` transposed shadows for experimental ReLU² active-K
+    /// zero-weight-skipping (`SIPHON_EXPERIMENTAL_RELU2_SPARSE=1`), indexed by `local_l`.
+    /// Tuple: `(w_kn, optional_int8_scales_ref_is_on_orig, out_dim, in_dim)`.
+    pub(super) relu2_sparse_down_w: Vec<Option<(B, usize, usize)>>,
+    pub(super) relu2_sparse_shared_w: Vec<Option<(B, usize, usize)>>,
     pub(super) can_use_decode_graph: bool,
     pub(super) tp_world_size: usize,
 }
@@ -627,6 +632,56 @@ impl<D: DeviceDriver> LaminarDecoderBackend<D> {
             Vec::new()
         };
 
+        let mut relu2_sparse_down_w: Vec<Option<(D::Buf, usize, usize)>> =
+            (0..stage.len()).map(|_| None).collect();
+        let mut relu2_sparse_shared_w: Vec<Option<(D::Buf, usize, usize)>> =
+            (0..stage.len()).map(|_| None).collect();
+        if driver.supports_relu2_sparse_colmajor() {
+            let t_sp = Instant::now();
+            let mut n_transposed = 0usize;
+            let mut sp_bytes = 0usize;
+            for (local_l, lw) in layers.iter().enumerate() {
+                let global_l = stage.start_layer + local_l;
+                match (&spec.layers[global_l].ffn, &lw.ffn) {
+                    (
+                        Some(siphon::FfnSpec::DenseRelu2 { .. }),
+                        Some(GenericFfnWeights::Dense(dw)),
+                    ) => {
+                        if let Some(r) = super::unified_ffn::ensure_relu2_sparse_col_weight(
+                            &mut driver,
+                            &dw.down,
+                            &mut relu2_sparse_down_w[local_l],
+                        )? {
+                            n_transposed += 1;
+                            sp_bytes += r.w_kn.byte_len();
+                        }
+                    }
+                    (Some(siphon::FfnSpec::Moe { .. }), Some(GenericFfnWeights::Moe(mw))) => {
+                        if let Some(ref sd) = mw.shared_down
+                            && let Some(r) = super::unified_ffn::ensure_relu2_sparse_col_weight(
+                                &mut driver,
+                                sd,
+                                &mut relu2_sparse_shared_w[local_l],
+                            )?
+                        {
+                            n_transposed += 1;
+                            sp_bytes += r.w_kn.byte_len();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if n_transposed > 0 {
+                eprintln!(
+                    "[{}] experimental ReLU² zero-skip: pre-transposed {} down_proj weights ({:.1} MiB) in {:.2}s",
+                    caps.backend_name,
+                    n_transposed,
+                    sp_bytes as f64 / (1024.0 * 1024.0),
+                    t_sp.elapsed().as_secs_f64(),
+                );
+            }
+        }
+
         driver.sync()?;
         eprintln!(
             "[{}] loaded `{}` ({} layers, stage {}..{}, hidden={}, vocab={}, kv={:?}, cap={}, weights={:.2} GiB in {:.2}s, total {:.2}s)",
@@ -734,6 +789,8 @@ impl<D: DeviceDriver> LaminarDecoderBackend<D> {
             last_anchor_hidden_gpu,
             lora,
             lora_token_mask: None,
+            relu2_sparse_down_w,
+            relu2_sparse_shared_w,
             can_use_decode_graph,
             tp_world_size,
         };
@@ -1019,6 +1076,10 @@ impl<D: DeviceDriver> LaminarDecoderBackend<D> {
                 .first_engram_layer()
                 .is_some_and(|fl| fl > st.stage.start_layer)
             {
+                // Ensure any earlier prefill chunk that reads `emb_gpu`/`mask_gpu` has completed
+                // before `finish_async_prefetch_and_upload` overwrites those buffers via
+                // `copy_htod_disjoint` (no-op when `active_cmd` is empty, e.g. every decode/verify).
+                driver.flush_pending_work()?;
                 pending_engram = eng.start_async_prefetch(toks, &runs);
             } else {
                 eng.prepare_chunk_and_upload(driver, toks, &runs)?;

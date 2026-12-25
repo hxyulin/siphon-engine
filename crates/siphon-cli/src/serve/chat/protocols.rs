@@ -1648,16 +1648,38 @@ impl Vocab {
                 }
             }
             GenericChatTemplate::Hy41 => {
-                // Ensure a leading system block as expected by `HYV4Flash` chat_template.jinja.
+                // Emit special token IDs directly (never via `encode_into`, which disables
+                // special-token matching in HF `encode_fast(..., false)` and would BPE-split
+                // `<｜hy_start:opensource｜>` etc. into ~10 literal subword tokens each!).
+                let push_or_enc = |tok: Option<u32>, fallback: &str, out: &mut Vec<u32>| {
+                    if let Some(id) = tok {
+                        out.push(id);
+                    } else {
+                        self.encode_into(fallback, out);
+                    }
+                };
+                let effort_str = if matches!(ending, Ending::Answer) {
+                    "reasoning_effort:no_think"
+                } else {
+                    "reasoning_effort:high"
+                };
+                // Ensure a leading system block with `<｜reasoning_mode:opensource｜>reasoning_effort:...`
+                // as required by `HYV4Flash` `chat_template.jinja`.
                 let has_sys = messages
                     .first()
                     .and_then(|m| message_role(m).ok())
                     .is_some_and(|r| r == "system" || r == "developer");
                 if !has_sys {
-                    self.encode_into(
-                        "<｜hy_start:opensource｜>system<｜hy_middle:opensource｜><｜hy_end:opensource｜>",
+                    push_or_enc(g.hy_start, "<｜hy_start:opensource｜>", &mut ids);
+                    self.encode_into("system", &mut ids);
+                    push_or_enc(g.hy_middle, "<｜hy_middle:opensource｜>", &mut ids);
+                    push_or_enc(
+                        g.hy_reasoning_mode,
+                        "<｜reasoning_mode:opensource｜>",
                         &mut ids,
                     );
+                    self.encode_into(effort_str, &mut ids);
+                    ids.push(g.eos);
                 }
                 for (i, message) in messages.iter().enumerate() {
                     let open = continuing && i + 1 == messages.len();
@@ -1665,23 +1687,29 @@ impl Vocab {
                     let role = message_role(message).map_err(at)?;
                     let text = extract_text_content(message).map_err(at)?;
                     let wire_role = if role == "developer" { "system" } else { role };
-                    self.encode_into("<｜hy_start:opensource｜>", &mut ids);
+                    push_or_enc(g.hy_start, "<｜hy_start:opensource｜>", &mut ids);
                     self.encode_into(wire_role, &mut ids);
-                    self.encode_into("<｜hy_middle:opensource｜>", &mut ids);
+                    push_or_enc(g.hy_middle, "<｜hy_middle:opensource｜>", &mut ids);
                     self.encode_into(&text, &mut ids);
+                    if i == 0 && has_sys {
+                        push_or_enc(
+                            g.hy_reasoning_mode,
+                            "<｜reasoning_mode:opensource｜>",
+                            &mut ids,
+                        );
+                        self.encode_into(effort_str, &mut ids);
+                    }
                     if !open {
-                        self.encode_into("<｜hy_end:opensource｜>", &mut ids);
+                        ids.push(g.eos);
                     }
                 }
                 if !continuing {
-                    self.encode_into(
-                        "<｜hy_start:opensource｜>assistant<｜hy_middle:opensource｜>",
-                        &mut ids,
-                    );
+                    push_or_enc(g.hy_start, "<｜hy_start:opensource｜>", &mut ids);
+                    self.encode_into("assistant", &mut ids);
+                    push_or_enc(g.hy_middle, "<｜hy_middle:opensource｜>", &mut ids);
+                    push_or_enc(g.think_start, "<think:opensource>", &mut ids);
                     if matches!(ending, Ending::Answer) {
-                        self.encode_into("<think:opensource></think:opensource>", &mut ids);
-                    } else {
-                        self.encode_into("<think:opensource>", &mut ids);
+                        push_or_enc(g.think_end, "</think:opensource>", &mut ids);
                     }
                 }
             }

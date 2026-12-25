@@ -814,14 +814,38 @@ impl<B: DeviceBuffer> DecoderState<B> {
                 } else {
                     &self.sub_out
                 };
-                let added = driver.linear(
-                    BufSlice::full(act_buf),
-                    &dw.down,
-                    BufSlice::full(dst),
-                    n_toks,
-                    use_residual,
-                    lctx,
-                )?;
+                let mut sparse_done = false;
+                if n_toks == 1
+                    && !use_residual
+                    && self.lora.is_none()
+                    && driver.supports_relu2_sparse_colmajor()
+                    && let Some(sp) = ensure_relu2_sparse_col_weight(
+                        driver,
+                        &dw.down,
+                        &mut self.relu2_sparse_down_w[local_l],
+                    )?
+                {
+                    sparse_done = driver.linear_relu2_sparse_colmajor(
+                        BufSlice::full(act_buf),
+                        sp.w_kn,
+                        sp.int8_scales,
+                        BufSlice::full(dst),
+                        sp.out_d,
+                        sp.in_d,
+                    )?;
+                }
+                let added = if sparse_done {
+                    false
+                } else {
+                    driver.linear(
+                        BufSlice::full(act_buf),
+                        &dw.down,
+                        BufSlice::full(dst),
+                        n_toks,
+                        use_residual,
+                        lctx,
+                    )?
+                };
                 if !added {
                     dispatch_lora_with_driver(
                         driver,
@@ -1267,14 +1291,34 @@ impl<B: DeviceBuffer> DecoderState<B> {
                 )?;
                 &self.mlp_act
             };
-            let _ = driver.linear(
-                BufSlice::full(sh_act),
-                sh_down,
-                BufSlice::full(&self.moe_shared_out),
-                n_toks,
-                false,
-                lctx,
-            )?;
+            let mut sparse_done = false;
+            if n_toks == 1
+                && driver.supports_relu2_sparse_colmajor()
+                && let Some(sp) = ensure_relu2_sparse_col_weight(
+                    driver,
+                    sh_down,
+                    &mut self.relu2_sparse_shared_w[local_l],
+                )?
+            {
+                sparse_done = driver.linear_relu2_sparse_colmajor(
+                    BufSlice::full(sh_act),
+                    sp.w_kn,
+                    sp.int8_scales,
+                    BufSlice::full(&self.moe_shared_out),
+                    sp.out_d,
+                    sp.in_d,
+                )?;
+            }
+            if !sparse_done {
+                let _ = driver.linear(
+                    BufSlice::full(sh_act),
+                    sh_down,
+                    BufSlice::full(&self.moe_shared_out),
+                    n_toks,
+                    false,
+                    lctx,
+                )?;
+            }
             if self.layers[local_l].ffn_wide.is_none() {
                 launch_add_inplace(
                     driver,
@@ -1341,4 +1385,66 @@ pub(super) fn dispatch_lora_with_driver<D: DeviceDriver>(
         )?;
     }
     Ok(())
+}
+
+pub(super) struct Relu2SparseColRef<'a, B> {
+    pub(super) w_kn: &'a B,
+    pub(super) int8_scales: Option<&'a B>,
+    pub(super) out_d: usize,
+    pub(super) in_d: usize,
+}
+
+/// Lazily transposes a row-major `[N, K]` `BF16` or per-row `INT8` `down_proj` weight into a
+/// contiguous column-major `[K, N]` device buffer for experimental ReLU² active-K zero-skipping.
+pub(super) fn ensure_relu2_sparse_col_weight<'a, D: DeviceDriver>(
+    driver: &mut D,
+    w: &'a LinearWeight<D::Buf>,
+    slot: &'a mut Option<(D::Buf, usize, usize)>,
+) -> Result<Option<Relu2SparseColRef<'a, D::Buf>>> {
+    let (src_buf, sc_opt, elem_bytes, out_d, in_d) = match w {
+        LinearWeight::Bf16 { w, out_dim, in_dim } => (w, None, 2usize, *out_dim, *in_dim),
+        LinearWeight::Int8 {
+            q,
+            s,
+            out_dim,
+            in_dim,
+        } => (q, Some(s), 1usize, *out_dim, *in_dim),
+        _ => return Ok(None),
+    };
+    if !out_d.is_multiple_of(4) || out_d < 256 || in_d < 256 {
+        return Ok(None);
+    }
+    if slot.is_none() {
+        let total_bytes = out_d * in_d * elem_bytes;
+        let mut src = vec![0u8; total_bytes];
+        driver.copy_dtoh(src_buf, 0, &mut src)?;
+        let mut dst = vec![0u8; total_bytes];
+        if elem_bytes == 2 {
+            for r in 0..out_d {
+                let r_off = r * in_d * 2;
+                for c in 0..in_d {
+                    let si = r_off + c * 2;
+                    let di = (c * out_d + r) * 2;
+                    dst[di] = src[si];
+                    dst[di + 1] = src[si + 1];
+                }
+            }
+        } else {
+            for r in 0..out_d {
+                let r_off = r * in_d;
+                for c in 0..in_d {
+                    dst[c * out_d + r] = src[r_off + c];
+                }
+            }
+        }
+        let dev_kn = driver.upload_bytes(&dst)?;
+        *slot = Some((dev_kn, out_d, in_d));
+    }
+    let (ref w_kn, n, k) = *slot.as_ref().expect("populated relu2 sparse weight");
+    Ok(Some(Relu2SparseColRef {
+        w_kn,
+        int8_scales: sc_opt,
+        out_d: n,
+        in_d: k,
+    }))
 }

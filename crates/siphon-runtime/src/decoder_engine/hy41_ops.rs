@@ -286,7 +286,10 @@ impl<B: DeviceBuffer> DecoderState<B> {
             unreachable!("validated Mla weights");
         };
 
-        // 1. Optional output gate projection: `gate_buf = gate_proj(normed)`.
+        // 1. Concurrent Wave 1: launch ALL independent `normed` projections back-to-back with
+        //    disjoint outputs (`gate_proj`, `q_a_proj`, `kv_a_proj`) BEFORE `q_a_norm` so Metal 4's
+        //    concurrent encoder overlaps small-N `q_a_proj` (`N=1024`) + `kv_a_proj` (`N=576`)
+        //    with `gate_proj` (`N=8192`) in a single wave (~552 GB/s vs ~160 GB/s serial!).
         if output_gate {
             let wg = mla
                 .gate_proj
@@ -302,7 +305,19 @@ impl<B: DeviceBuffer> DecoderState<B> {
             )?;
         }
 
-        // 2. Query projection (`q_a_proj` + `q_a_norm` -> `mla_q_resid`, then `q_b_proj` -> `q_buf`).
+        // Compressed KV down-projection -> `mla_kv_a [n_toks, kv_lora + qk_rope]` (concurrent with
+        // `gate_proj` & `q_a_proj`!).
+        let _ = driver.linear(
+            BufSlice::full(&self.normed),
+            &mla.kv_a_proj_with_mqa,
+            BufSlice::full(&self.mla_kv_a),
+            n_toks,
+            false,
+            lctx,
+        )?;
+
+        // 2. Query projection (`q_a_proj` concurrent in Wave 1, then `q_a_norm` -> `mla_q_resid`,
+        //    then `q_b_proj` -> `q_buf`).
         let q_bytes_total = n_toks * n_q * qk_dim * 2;
         if let (Some(qr), Some(qa), Some(qn)) =
             (q_lora_rank, mla.q_a_proj.as_ref(), mla.q_a_norm.as_ref())
@@ -343,17 +358,6 @@ impl<B: DeviceBuffer> DecoderState<B> {
                 lctx,
             )?;
         }
-
-        // 3. Compressed KV down-projection -> `mla_kv_a [n_toks, kv_lora + qk_rope]`, plus
-        //    piggybacked indexer projections so all host readbacks share ONE GPU flush!
-        let _ = driver.linear(
-            BufSlice::full(&self.normed),
-            &mla.kv_a_proj_with_mqa,
-            BufSlice::full(&self.mla_kv_a),
-            n_toks,
-            false,
-            lctx,
-        )?;
 
         let all_slices_fit_topk = indexer.is_some_and(|idx_spec| {
             kv_slices
@@ -1839,7 +1843,52 @@ impl<B: DeviceBuffer> DecoderState<B> {
         let use_gpu_router = !is_host_offloaded
             && driver.has_kernel(KernelId::MoeRouterGroupTopk)
             && num_experts <= 512;
+        // Concurrent Wave 1 (GPU-resident MoE): overlap `latent_down`, `shared_gate`, and
+        // `shared_up` directly with `router_gemm` (all 4 read `normed` only, disjoint outputs ->
+        // lifts small-N router + latent_down + shared_gate/up to ~552 GB/s in one wave!).
+        let mut latent_down_launched = false;
+        let mut shared_gate_up_launched = false;
         if use_gpu_router {
+            if let (Some(_ld), Some(ldown)) = (latent_dim, mw.latent_down.as_ref()) {
+                let _ = driver.linear(
+                    BufSlice::full(&self.normed),
+                    ldown,
+                    BufSlice::full(&self.moe_latent_in),
+                    n_toks,
+                    false,
+                    lctx,
+                )?;
+                latent_down_launched = true;
+            }
+            if shared_experts > 0
+                && shared_intermediate_size > 0
+                && let (Some(sg), Some(su), Some(_sd)) = (
+                    mw.shared_gate.as_ref(),
+                    mw.shared_up.as_ref(),
+                    mw.shared_down.as_ref(),
+                )
+            {
+                let _ = driver.linear(
+                    BufSlice::full(&self.normed),
+                    sg,
+                    BufSlice::full(&self.mlp_gate_buf),
+                    n_toks,
+                    false,
+                    lctx,
+                )?;
+                let _ = driver.linear(
+                    BufSlice::full(&self.normed),
+                    su,
+                    BufSlice::full(&self.mlp_up_buf),
+                    n_toks,
+                    false,
+                    lctx,
+                )?;
+                shared_gate_up_launched = true;
+            }
+        }
+        if use_gpu_router {
+            // Concurrent Wave 2: `router_topk` + `SwigluBf16(shared)` run concurrently!
             let has_bias = u32::from(mw.router_bias.byte_len() >= num_experts * 4);
             let mut ra = KernelArgs::new();
             ra.buf(&self.moe_router_logits)
@@ -1862,6 +1911,21 @@ impl<B: DeviceBuffer> DecoderState<B> {
                 0,
                 &ra,
             )?;
+            if shared_gate_up_launched {
+                let n_elems = (n_toks * shared_intermediate_size) as u32;
+                let mut sa = KernelArgs::new();
+                sa.buf(&self.mlp_gate_buf)
+                    .buf(&self.mlp_up_buf)
+                    .buf(&self.mlp_act)
+                    .u32(n_elems);
+                driver.launch_kernel(
+                    KernelId::SwigluBf16,
+                    [n_elems.div_ceil(256), 1, 1],
+                    [256, 1, 1],
+                    0,
+                    &sa,
+                )?;
+            }
         } else {
             let mut lg_bytes = vec![0u8; n_toks * num_experts * 4];
             driver.copy_dtoh(&self.moe_router_logits, 0, &mut lg_bytes)?;
@@ -1905,14 +1969,16 @@ impl<B: DeviceBuffer> DecoderState<B> {
             unreachable!();
         };
         let exp_in_dim = if let (Some(ld), Some(ldown)) = (latent_dim, mw.latent_down.as_ref()) {
-            let _ = driver.linear(
-                BufSlice::full(&self.normed),
-                ldown,
-                BufSlice::full(&self.moe_latent_in),
-                n_toks,
-                false,
-                lctx,
-            )?;
+            if !latent_down_launched {
+                let _ = driver.linear(
+                    BufSlice::full(&self.normed),
+                    ldown,
+                    BufSlice::full(&self.moe_latent_in),
+                    n_toks,
+                    false,
+                    lctx,
+                )?;
+            }
             ld
         } else {
             h
@@ -2266,6 +2332,19 @@ impl<B: DeviceBuffer> DecoderState<B> {
                             0,
                             &cg,
                         )?;
+                        // Concurrent Wave 3: overlap `shared_down` (`N=3072`) directly with the
+                        // 1-TG `MoeCsrGroupU32` histogram so CSR grouping latency is 100% hidden!
+                        if shared_gate_up_launched && let Some(sd) = mw.shared_down.as_ref() {
+                            let _ = driver.linear(
+                                BufSlice::full(&self.mlp_act),
+                                sd,
+                                BufSlice::full(&self.moe_shared_out),
+                                n_toks,
+                                false,
+                                lctx,
+                            )?;
+                            shared_launched = true;
+                        }
 
                         let mut gu_args = KernelArgs::new();
                         gu_args
@@ -2356,6 +2435,18 @@ impl<B: DeviceBuffer> DecoderState<B> {
                             0,
                             &gu_args,
                         )?;
+                        // Overlap `shared_down` concurrently with `MoeGu` at M=1 too!
+                        if shared_gate_up_launched && let Some(sd) = mw.shared_down.as_ref() {
+                            let _ = driver.linear(
+                                BufSlice::full(&self.mlp_act),
+                                sd,
+                                BufSlice::full(&self.moe_shared_out),
+                                n_toks,
+                                false,
+                                lctx,
+                            )?;
+                            shared_launched = true;
+                        }
 
                         let mut dn_args = KernelArgs::new();
                         dn_args

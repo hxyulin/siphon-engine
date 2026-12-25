@@ -1023,3 +1023,42 @@ fn deepseek_v41_chat_template_think_and_dsml_tool_rendering() {
     );
     assert!(tool_str.ends_with("<｜Assistant｜><think>"), "{tool_str}");
 }
+
+#[test]
+fn hy41_chat_template_emits_special_token_ids_without_bpe_splitting() {
+    let tok = synthetic_tokenizer_with_specials(&[
+        "<｜hy_start:opensource｜>",
+        "<｜hy_middle:opensource｜>",
+        "<｜hy_end:opensource｜>",
+        "<think:opensource>",
+        "</think:opensource>",
+        "<｜reasoning_mode:opensource｜>",
+    ]);
+    let vocab = Vocab::from_tokenizer_with_hints(tok, None, Some("hy_v4_flash")).unwrap();
+    let ChatProtocol::Generic(spec) = vocab.protocol else {
+        panic!("expected Generic Hy41 protocol");
+    };
+    assert_eq!(spec.template, GenericChatTemplate::Hy41);
+    let start_id = spec.hy_start.expect("hy_start id");
+    let middle_id = spec.hy_middle.expect("hy_middle id");
+    let mode_id = spec.hy_reasoning_mode.expect("hy_reasoning_mode id");
+    let think_open = spec.think_start.expect("think_start id");
+    let think_close = spec.think_end.expect("think_end id");
+    let msgs = vec![json!({"role": "user", "content": "Hi"})];
+
+    let gen_ids = vocab.render_to(&msgs, &[], 0.9, &Ending::Generate).unwrap();
+    assert_eq!(gen_ids.iter().filter(|&&id| id == start_id).count(), 3);
+    assert_eq!(gen_ids.iter().filter(|&&id| id == middle_id).count(), 3);
+    assert_eq!(gen_ids.iter().filter(|&&id| id == spec.eos).count(), 2);
+    assert_eq!(gen_ids.iter().filter(|&&id| id == mode_id).count(), 1);
+    assert_eq!(*gen_ids.last().unwrap(), think_open);
+    assert!(vocab.decode(&gen_ids).contains("reasoning_effort:high"));
+
+    let off_ids = vocab.render_to(&msgs, &[], 0.0, &Ending::Answer).unwrap();
+    assert_eq!(
+        &off_ids[off_ids.len() - 2..],
+        &[think_open, think_close],
+        "no_think must close empty think tag directly"
+    );
+    assert!(vocab.decode(&off_ids).contains("reasoning_effort:no_think"));
+}

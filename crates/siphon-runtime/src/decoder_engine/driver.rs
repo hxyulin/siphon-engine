@@ -1114,6 +1114,27 @@ pub trait DeviceDriver: Sized {
         ctx: LinearCtx,
     ) -> Result<bool>;
 
+    /// Returns `true` when experimental ReLU² active-K column-major zero-weight-skipping GEMV
+    /// (`SIPHON_EXPERIMENTAL_RELU2_SPARSE=1`) is enabled on this driver.
+    fn supports_relu2_sparse_colmajor(&self) -> bool {
+        false
+    }
+
+    /// Executes experimental `M == 1` active-K zero-weight-skipping GEMV against a column-major
+    /// `[K, N]` `BF16` (`int8_scales == None`) or per-row `INT8` (`int8_scales == Some`) weight.
+    /// Returns `Ok(true)` when executed, or `Ok(false)` to fall back to dense `linear`.
+    fn linear_relu2_sparse_colmajor(
+        &mut self,
+        _x: BufSlice<'_, Self::Buf>,
+        _w_kn: &Self::Buf,
+        _int8_scales: Option<&Self::Buf>,
+        _y: BufSlice<'_, Self::Buf>,
+        _n: usize,
+        _k: usize,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Dispatches canonical block-128×128 FP8 E4M3fn W8A16 GEMM (`laminar_gemm_fp8_b128_bf16`).
     #[expect(
         clippy::too_many_arguments,

@@ -201,6 +201,9 @@ pub struct GenericSpecial {
     pub eos: u32,
     pub think_start: Option<u32>,
     pub think_end: Option<u32>,
+    pub hy_start: Option<u32>,
+    pub hy_middle: Option<u32>,
+    pub hy_reasoning_mode: Option<u32>,
     pub template: GenericChatTemplate,
 }
 
@@ -691,6 +694,9 @@ impl Vocab {
                 eos,
                 think_start: opt_id(&["<think>", "<think:opensource>"]),
                 think_end: opt_id(&["</think>", "</think:opensource>"]),
+                hy_start: opt_id(&["<｜hy_start:opensource｜>"]),
+                hy_middle: opt_id(&["<｜hy_middle:opensource｜>"]),
+                hy_reasoning_mode: opt_id(&["<｜reasoning_mode:opensource｜>"]),
                 template: if is_hy41 {
                     GenericChatTemplate::Hy41
                 } else {

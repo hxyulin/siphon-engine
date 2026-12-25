@@ -721,6 +721,7 @@ const fn kernel_written_buf_mask(id: KernelId) -> Option<u32> {
         KernelId::GemmFp8B128Bf16
         | KernelId::GemmInt4G128Bf16
         | KernelId::MoeWeightedCombineBf16
+        | KernelId::MoeBf16W1Relu2
         | KernelId::DflyMtpSlotAddBf16
         | KernelId::CompressedIndexerGroupScoreF32 => Some(1 << 3),
         KernelId::BmmStridedBf16
@@ -731,17 +732,25 @@ const fn kernel_written_buf_mask(id: KernelId) -> Option<u32> {
         KernelId::AddInplaceBf16 | KernelId::MlaSwaTopkI32 | KernelId::IhcPostInjectBf16 => {
             Some(1 << 0)
         }
-        KernelId::IndexerTokKAppendF32 | KernelId::ArgmaxF32 | KernelId::DflyBuildDraftIdxI32 => {
-            Some(1 << 1)
+        KernelId::IndexerTokKAppendF32
+        | KernelId::ArgmaxF32
+        | KernelId::DflyBuildDraftIdxI32
+        | KernelId::Relu2Bf16
+        | KernelId::CompressedIndexerSelectTopkI32
+        | KernelId::CompressedIndexerExpandGroupsI32 => Some(1 << 1),
+        KernelId::CompressedIndexerQRopeF32 | KernelId::MoeRouterGroupTopk => {
+            Some((1 << 2) | (1 << 3))
         }
         KernelId::MlaKvRopePrepBf16 => Some((1 << 3) | (1 << 4)),
         KernelId::MlaSparseKvShareAttnSinkBf16
         | KernelId::MoeInt4G128GateUpSwigluBf16
+        | KernelId::MoeBf16DownCombine
+        | KernelId::MoeNvfp4W1Relu2
         | KernelId::DflyLcEmbedNormConcatBf16 => Some(1 << 4),
         KernelId::CompressedIndexerKeyPoolRopeF32
         | KernelId::MoeInt4G128DownCombineBf16
+        | KernelId::MoeNvfp4W2Combine
         | KernelId::DflyLcAddArgmaxConfBf16 => Some(1 << 5),
-        KernelId::MoeRouterGroupTopk => Some((1 << 2) | (1 << 3)),
         KernelId::MoeCsrGroupU32 => Some((1 << 1) | (1 << 2) | (1 << 3) | (1 << 4)),
         KernelId::MoeInt4G128GateUpSwigluCsrBf16 | KernelId::MoeInt4G128DownCsrBf16 => Some(1 << 7),
         KernelId::IhcPreMixBf16 => Some((1 << 4) | (1 << 5)),
@@ -768,6 +777,11 @@ pub struct MetalDriver {
     moe_dn_tmp: Option<MetalBuffer>,
     lc_argmax_part_v: Option<MetalBuffer>,
     lc_argmax_part_i: Option<MetalBuffer>,
+    relu2_sparse_enabled: bool,
+    relu2_sp_idx: Option<MetalBuffer>,
+    relu2_sp_val: Option<MetalBuffer>,
+    relu2_sp_cnt: Option<MetalBuffer>,
+    relu2_sp_partial: Option<MetalBuffer>,
     op_profile: Option<std::collections::BTreeMap<String, (u64, f64)>>,
 }
 
@@ -1248,7 +1262,6 @@ impl DeviceDriver for MetalDriver {
                     if matches!(
                         id,
                         KernelId::AddInplaceBf16
-                            | KernelId::Relu2Bf16
                             | KernelId::IhcPostInjectBf16
                             | KernelId::IhcPostInjectPreMixBf16
                     ) && i == 0
@@ -1375,6 +1388,153 @@ impl DeviceDriver for MetalDriver {
                 other.format()
             ),
         }
+    }
+
+    fn supports_relu2_sparse_colmajor(&self) -> bool {
+        self.relu2_sparse_enabled && self.pipes.dense_moe.is_some()
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "3-stage Metal 4 ReLU2 sparse compact -> Split-K GEMV -> reduce with Bernstein hazard tracking"
+    )]
+    fn linear_relu2_sparse_colmajor(
+        &mut self,
+        x: BufSlice<'_, Self::Buf>,
+        w_kn: &Self::Buf,
+        int8_scales: Option<&Self::Buf>,
+        y: BufSlice<'_, Self::Buf>,
+        n: usize,
+        k: usize,
+    ) -> Result<bool> {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct SparseSplitKParams {
+            n: u32,
+            k: u32,
+            splits: u32,
+        }
+        if !self.relu2_sparse_enabled || !n.is_multiple_of(4) || n < 256 || k < 256 {
+            return Ok(false);
+        }
+        if self.pipes.dense_moe.is_none() {
+            return Ok(false);
+        }
+        let splits = 16usize;
+        let need_idx = k * 4;
+        if self
+            .relu2_sp_idx
+            .as_ref()
+            .is_none_or(|b| b.len() < need_idx)
+        {
+            self.relu2_sp_idx = Some(self.dev.alloc_buffer(need_idx.next_power_of_two())?);
+        }
+        let need_val = k * 2;
+        if self
+            .relu2_sp_val
+            .as_ref()
+            .is_none_or(|b| b.len() < need_val)
+        {
+            self.relu2_sp_val = Some(self.dev.alloc_buffer(need_val.next_power_of_two())?);
+        }
+        if self.relu2_sp_cnt.is_none() {
+            self.relu2_sp_cnt = Some(self.dev.alloc_buffer(16)?);
+        }
+        let need_part = splits * n * 4;
+        if self
+            .relu2_sp_partial
+            .as_ref()
+            .is_none_or(|b| b.len() < need_part)
+        {
+            self.relu2_sp_partial = Some(self.dev.alloc_buffer(need_part.next_power_of_two())?);
+        }
+
+        let rx = MetalBufRange::from_slice(x);
+        let rw = MetalBufRange::from_buf_offset(w_kn, 0);
+        let wy = MetalBufRange::from_slice(y);
+        let r_idx = MetalBufRange::from_buf_offset(self.relu2_sp_idx.as_ref().unwrap(), 0);
+        let r_val = MetalBufRange::from_buf_offset(self.relu2_sp_val.as_ref().unwrap(), 0);
+        let r_cnt = MetalBufRange::from_buf_offset(self.relu2_sp_cnt.as_ref().unwrap(), 0);
+        let r_part = MetalBufRange::from_buf_offset(self.relu2_sp_partial.as_ref().unwrap(), 0);
+
+        // Stage 1: Compact nonzero ReLU² activations (1 TG, 256 threads, zero global atomics).
+        self.prepare_dispatch(&[rx], &[r_idx, r_val, r_cnt])?;
+        {
+            let dm = self.pipes.dense_moe.as_ref().expect("dense_moe");
+            let idx_b = self.relu2_sp_idx.as_ref().unwrap();
+            let val_b = self.relu2_sp_val.as_ref().unwrap();
+            let cnt_b = self.relu2_sp_cnt.as_ref().unwrap();
+            let cmd = self.active_cmd.as_mut().expect("active_cmd present");
+            let k32 = k as u32;
+            metal_dispatch(
+                cmd,
+                &dm.relu2_compact_nz,
+                [1, 1, 1],
+                [256, 1, 1],
+                &[(x.buf, x.offset as u64), (idx_b, 0), (val_b, 0), (cnt_b, 0)],
+                &k32,
+            );
+        }
+
+        // Stage 2: Split-K Column-Major Active-K GEMV over ONLY nonzero K rows.
+        let sp = SparseSplitKParams {
+            n: n as u32,
+            k: k as u32,
+            splits: splits as u32,
+        };
+        self.prepare_dispatch(&[r_idx, r_val, r_cnt, rw], &[r_part])?;
+        {
+            let dm = self.pipes.dense_moe.as_ref().expect("dense_moe");
+            let idx_b = self.relu2_sp_idx.as_ref().unwrap();
+            let val_b = self.relu2_sp_val.as_ref().unwrap();
+            let cnt_b = self.relu2_sp_cnt.as_ref().unwrap();
+            let part_b = self.relu2_sp_partial.as_ref().unwrap();
+            let pipe = if int8_scales.is_some() {
+                &dm.gemv_int8_colmajor_sparse
+            } else {
+                &dm.gemv_bf16_colmajor_sparse
+            };
+            let cmd = self.active_cmd.as_mut().expect("active_cmd present");
+            metal_dispatch(
+                cmd,
+                pipe,
+                [(n as u32).div_ceil(256), splits as u32, 1],
+                [64, 1, 1],
+                &[(idx_b, 0), (val_b, 0), (cnt_b, 0), (w_kn, 0), (part_b, 0)],
+                &sp,
+            );
+        }
+
+        // Stage 3: Vectorized Split-K reduction -> BF16 (with optional per-row INT8 scale).
+        if let Some(sc_b) = int8_scales {
+            let r_sc = MetalBufRange::from_buf_offset(sc_b, 0);
+            self.prepare_dispatch(&[r_part, r_sc], &[wy])?;
+            let dm = self.pipes.dense_moe.as_ref().expect("dense_moe");
+            let part_b = self.relu2_sp_partial.as_ref().unwrap();
+            let cmd = self.active_cmd.as_mut().expect("active_cmd present");
+            metal_dispatch(
+                cmd,
+                &dm.sparse_splitk_reduce_int8_bf16,
+                [((n as u32) >> 2).div_ceil(128), 1, 1],
+                [128, 1, 1],
+                &[(part_b, 0), (sc_b, 0), (y.buf, y.offset as u64)],
+                &sp,
+            );
+        } else {
+            self.prepare_dispatch(&[r_part], &[wy])?;
+            let dm = self.pipes.dense_moe.as_ref().expect("dense_moe");
+            let part_b = self.relu2_sp_partial.as_ref().unwrap();
+            let cmd = self.active_cmd.as_mut().expect("active_cmd present");
+            metal_dispatch(
+                cmd,
+                &dm.sparse_splitk_reduce_bf16,
+                [((n as u32) >> 2).div_ceil(128), 1, 1],
+                [128, 1, 1],
+                &[(part_b, 0), (y.buf, y.offset as u64)],
+                &sp,
+            );
+        }
+        Ok(true)
     }
 
     fn linear_nvfp4(
@@ -2183,6 +2343,12 @@ impl MetalDecoderBackend {
             moe_dn_tmp: None,
             lc_argmax_part_v: None,
             lc_argmax_part_i: None,
+            relu2_sparse_enabled: std::env::var("SIPHON_EXPERIMENTAL_RELU2_SPARSE").as_deref()
+                == Ok("1"),
+            relu2_sp_idx: None,
+            relu2_sp_val: None,
+            relu2_sp_cnt: None,
+            relu2_sp_partial: None,
             op_profile: (std::env::var("SIPHON_METAL_OP_PROFILE").as_deref() == Ok("1"))
                 .then(std::collections::BTreeMap::new),
         };
