@@ -58,12 +58,15 @@ impl<B: DeviceBuffer> DecoderState<B> {
         // 1a. Optional Hy4.1 iHC 4-stream pre-mix for mixer sub-block (skipped if already fused
         //     with the previous layer's FFN post-inject!).
         if let Some(ref attn_ihc) = self.layers[local_l].attn_ihc {
-            if !self.ihc_attn_pre_mixed {
+            if self.ihc_attn_pre_mixed {
+                pre_normed_ready = self.ihc_attn_normed_ready;
+            } else {
                 let pre_mixer_eps = lspec.pre_mixer_norm.unwrap_or(self.spec.final_norm).eps;
                 self.run_ihc_pre_mix(driver, attn_ihc, n_toks, pre_mixer_eps)?;
+                pre_normed_ready = false;
             }
             self.ihc_attn_pre_mixed = false;
-            pre_normed_ready = false;
+            self.ihc_attn_normed_ready = false;
         }
 
         // 1. Optional Mistral-5 wide-residual block-start read.
@@ -204,41 +207,76 @@ impl<B: DeviceBuffer> DecoderState<B> {
             }
 
             if has_ihc_attn {
-                let from_normed = if let (Some(pn_spec), Some(pn_w)) = (
-                    lspec.post_mixer_norm,
-                    self.layers[local_l].post_attn_norm.as_ref(),
-                ) {
-                    launch_rmsnorm(
-                        driver,
-                        BufSlice::full(&self.sub_out),
-                        pn_w,
-                        &self.normed,
-                        pn_spec.eps,
-                        h,
-                        n_toks,
-                        norm_plus_one_flag(pn_spec.kind),
-                    )?;
-                    true
-                } else {
-                    false
-                };
+                let post_norm_info = lspec.post_mixer_norm.and_then(|pn_spec| {
+                    self.layers[local_l].post_attn_norm.as_ref().map(|pn_w| {
+                        (
+                            std::ptr::from_ref(pn_w),
+                            pn_spec.eps,
+                            norm_plus_one_flag(pn_spec.kind),
+                        )
+                    })
+                });
                 if lspec.ffn.is_some()
                     && has_ihc_ffn
                     && driver.has_kernel(KernelId::IhcPostInjectPreMixBf16)
+                    && let Some(w) = self.layers[local_l]
+                        .pre_ffn_norm
+                        .as_ref()
+                        .or(self.layers[local_l].post_attn_norm.as_ref())
+                        .or(self.layers[local_l].input_norm.as_ref())
                 {
-                    let pre_ffn_eps = lspec.pre_ffn_norm.unwrap_or(self.spec.final_norm).eps;
-                    self.run_ihc_post_inject_pre_mix(
+                    let pre_ffn = lspec.pre_ffn_norm.unwrap_or(self.spec.final_norm);
+                    let w_ptr = std::ptr::from_ref(w);
+                    // SAFETY: `w` and `pn_w` live in `self.layers[local_l]` which is immutable
+                    // during `run_ihc_post_inject_pre_mix_or_norm`.
+                    let post_norm = post_norm_info.map(|(p, eps, p1)| (unsafe { &*p }, eps, p1));
+                    let fused_norm = self.run_ihc_post_inject_pre_mix_or_norm(
                         driver,
                         IhcPreMixTarget::LayerFfn(local_l),
                         n_toks,
-                        from_normed,
-                        pre_ffn_eps,
+                        post_norm,
+                        pre_ffn.eps,
+                        unsafe { &*w_ptr },
+                        pre_ffn.eps,
+                        norm_plus_one_flag(pre_ffn.kind),
                     )?;
+                    pre_normed_ready = fused_norm;
                     ihc_ffn_pre_mixed = true;
                 } else {
-                    self.run_ihc_post_inject(driver, n_toks, from_normed)?;
+                    let from_normed = if let Some((p, eps, p1)) = post_norm_info {
+                        // SAFETY: `self.layers[local_l].post_attn_norm` is immutable here.
+                        launch_rmsnorm(
+                            driver,
+                            BufSlice::full(&self.sub_out),
+                            unsafe { &*p },
+                            &self.normed,
+                            eps,
+                            h,
+                            n_toks,
+                            p1,
+                        )?;
+                        true
+                    } else {
+                        false
+                    };
+                    if lspec.ffn.is_some()
+                        && has_ihc_ffn
+                        && driver.has_kernel(KernelId::IhcPostInjectPreMixBf16)
+                    {
+                        let pre_ffn = lspec.pre_ffn_norm.unwrap_or(self.spec.final_norm);
+                        self.run_ihc_post_inject_pre_mix(
+                            driver,
+                            IhcPreMixTarget::LayerFfn(local_l),
+                            n_toks,
+                            from_normed,
+                            pre_ffn.eps,
+                        )?;
+                        ihc_ffn_pre_mixed = true;
+                    } else {
+                        self.run_ihc_post_inject(driver, n_toks, from_normed)?;
+                    }
+                    pre_normed_ready = false;
                 }
-                pre_normed_ready = false;
             } else if has_wide {
                 let attn_wide = self.layers[local_l].attn_wide.expect("wide present");
                 let ffn_wide = self.layers[local_l].ffn_wide;
@@ -311,22 +349,24 @@ impl<B: DeviceBuffer> DecoderState<B> {
                 if !ihc_ffn_pre_mixed {
                     self.run_ihc_pre_mix(driver, ffn_ihc, n_toks, pre_ffn.eps)?;
                 }
-                let w = self.layers[local_l]
-                    .pre_ffn_norm
-                    .as_ref()
-                    .or(self.layers[local_l].post_attn_norm.as_ref())
-                    .or(self.layers[local_l].input_norm.as_ref())
-                    .context("iHC FFN layer missing pre_ffn_norm")?;
-                launch_rmsnorm(
-                    driver,
-                    BufSlice::full(&self.residual),
-                    w,
-                    &self.normed,
-                    pre_ffn.eps,
-                    h,
-                    n_toks,
-                    norm_plus_one_flag(pre_ffn.kind),
-                )?;
+                if !pre_normed_ready {
+                    let w = self.layers[local_l]
+                        .pre_ffn_norm
+                        .as_ref()
+                        .or(self.layers[local_l].post_attn_norm.as_ref())
+                        .or(self.layers[local_l].input_norm.as_ref())
+                        .context("iHC FFN layer missing pre_ffn_norm")?;
+                    launch_rmsnorm(
+                        driver,
+                        BufSlice::full(&self.residual),
+                        w,
+                        &self.normed,
+                        pre_ffn.eps,
+                        h,
+                        n_toks,
+                        norm_plus_one_flag(pre_ffn.kind),
+                    )?;
+                }
             } else if !has_mixer && !pre_normed_ready {
                 let pre_ffn = lspec.pre_ffn_norm.unwrap_or(self.spec.final_norm);
                 let w = self.layers[local_l]
@@ -361,24 +401,15 @@ impl<B: DeviceBuffer> DecoderState<B> {
             }
 
             if has_ihc_ffn {
-                let from_normed = if let (Some(pn_spec), Some(pn_w)) = (
-                    lspec.post_ffn_norm,
-                    self.layers[local_l].post_ffn_norm.as_ref(),
-                ) {
-                    launch_rmsnorm(
-                        driver,
-                        BufSlice::full(&self.sub_out),
-                        pn_w,
-                        &self.normed,
-                        pn_spec.eps,
-                        h,
-                        n_toks,
-                        norm_plus_one_flag(pn_spec.kind),
-                    )?;
-                    true
-                } else {
-                    false
-                };
+                let post_norm_info = lspec.post_ffn_norm.and_then(|pn_spec| {
+                    self.layers[local_l].post_ffn_norm.as_ref().map(|pn_w| {
+                        (
+                            std::ptr::from_ref(pn_w),
+                            pn_spec.eps,
+                            norm_plus_one_flag(pn_spec.kind),
+                        )
+                    })
+                });
                 let next_l = local_l + 1;
                 let next_has_engram = self
                     .hy41_engram
@@ -389,34 +420,79 @@ impl<B: DeviceBuffer> DecoderState<B> {
                     && next_l < self.layers.len()
                     && !next_has_engram
                     && self.layers[next_l].attn_ihc.is_some()
+                    && let Some(next_in_norm) = self.layers[next_l].input_norm.as_ref()
                 {
-                    let next_eps = self.spec.layers[global_l + 1]
+                    let next_norm_spec = self.spec.layers[global_l + 1]
                         .pre_mixer_norm
-                        .unwrap_or(self.spec.final_norm)
-                        .eps;
-                    self.run_ihc_post_inject_pre_mix(
+                        .unwrap_or(self.spec.final_norm);
+                    let nw_ptr = std::ptr::from_ref(next_in_norm);
+                    // SAFETY: `self.layers[local_l]` and `self.layers[next_l]` are immutable here.
+                    let post_norm = post_norm_info.map(|(p, eps, p1)| (unsafe { &*p }, eps, p1));
+                    let fused_norm = self.run_ihc_post_inject_pre_mix_or_norm(
                         driver,
                         IhcPreMixTarget::LayerAttn(next_l),
                         n_toks,
-                        from_normed,
-                        next_eps,
+                        post_norm,
+                        next_norm_spec.eps,
+                        unsafe { &*nw_ptr },
+                        next_norm_spec.eps,
+                        norm_plus_one_flag(next_norm_spec.kind),
                     )?;
-                    self.ihc_attn_pre_mixed = true;
-                } else if driver.has_kernel(KernelId::IhcPostInjectPreMixBf16)
-                    && next_l == self.layers.len()
-                    && self.stage.has_lm_head
-                    && self.hc_head.is_some()
-                {
-                    self.run_ihc_post_inject_pre_mix(
-                        driver,
-                        IhcPreMixTarget::Head,
-                        n_toks,
-                        from_normed,
-                        self.spec.final_norm.eps,
-                    )?;
+                    self.ihc_attn_normed_ready = fused_norm;
                     self.ihc_attn_pre_mixed = true;
                 } else {
-                    self.run_ihc_post_inject(driver, n_toks, from_normed)?;
+                    let from_normed = if let Some((p, eps, p1)) = post_norm_info {
+                        // SAFETY: `self.layers[local_l].post_ffn_norm` is immutable here.
+                        launch_rmsnorm(
+                            driver,
+                            BufSlice::full(&self.sub_out),
+                            unsafe { &*p },
+                            &self.normed,
+                            eps,
+                            h,
+                            n_toks,
+                            p1,
+                        )?;
+                        true
+                    } else {
+                        false
+                    };
+                    if driver.has_kernel(KernelId::IhcPostInjectPreMixBf16)
+                        && self.dflash.is_none()
+                        && next_l < self.layers.len()
+                        && !next_has_engram
+                        && self.layers[next_l].attn_ihc.is_some()
+                    {
+                        let next_norm_spec = self.spec.layers[global_l + 1]
+                            .pre_mixer_norm
+                            .unwrap_or(self.spec.final_norm);
+                        self.run_ihc_post_inject_pre_mix(
+                            driver,
+                            IhcPreMixTarget::LayerAttn(next_l),
+                            n_toks,
+                            from_normed,
+                            next_norm_spec.eps,
+                        )?;
+                        self.ihc_attn_pre_mixed = true;
+                        self.ihc_attn_normed_ready = false;
+                    } else if driver.has_kernel(KernelId::IhcPostInjectPreMixBf16)
+                        && next_l == self.layers.len()
+                        && self.stage.has_lm_head
+                        && self.hc_head.is_some()
+                    {
+                        self.run_ihc_post_inject_pre_mix(
+                            driver,
+                            IhcPreMixTarget::Head,
+                            n_toks,
+                            from_normed,
+                            self.spec.final_norm.eps,
+                        )?;
+                        self.ihc_attn_pre_mixed = true;
+                        self.ihc_attn_normed_ready = false;
+                    } else {
+                        self.run_ihc_post_inject(driver, n_toks, from_normed)?;
+                        self.ihc_attn_normed_ready = false;
+                    }
                 }
                 Ok(false)
             } else if has_wide {

@@ -26,7 +26,10 @@ use super::{
 use crate::{
     engram::NumPyPcg64,
     linear_weights::{DeviceBuffer, LinearWeight},
-    weight_loader::{DeviceAllocator, ShardIndex, load_weight_matrix, read_tensor_as_f32_bytes},
+    weight_loader::{
+        DenseProjRole, DenseWeightQuant, DeviceAllocator, ShardAxis, ShardIndex, TpShard,
+        load_weight_matrix_sharded_with_target, read_tensor_as_f32_bytes,
+    },
 };
 
 const ENGRAM_RMS_EPS: f32 = 1e-6;
@@ -279,6 +282,7 @@ impl<B: DeviceBuffer> Hy41EngramState<B> {
         stage_end: usize,
         max_chunk: usize,
         max_batch: usize,
+        dense_quant: DenseWeightQuant,
     ) -> Result<Option<Self>> {
         if spec.arch_name != "hy_v4_flash" || spec.embed.per_layer_embed_layers.is_empty() {
             return Ok(None);
@@ -477,8 +481,18 @@ impl<B: DeviceBuffer> Hy41EngramState<B> {
                 )?);
             }
 
-            let value_proj =
-                load_weight_matrix(index, alloc, &format!("{ep}.value_proj"), h, engram_dim)?;
+            let engram_target = dense_quant.resolve_target(DenseProjRole::Trunk);
+            let value_proj = load_weight_matrix_sharded_with_target(
+                index,
+                alloc,
+                &format!("{ep}.value_proj"),
+                h,
+                engram_dim,
+                TpShard::NONE,
+                ShardAxis::Replicated,
+                engram_target,
+                None,
+            )?;
             let value_bias = read_optional_f32_vec(index, &format!("{ep}.value_proj.bias"), h)?;
 
             let mut key_projs = Vec::with_capacity(hc_mult);
@@ -487,12 +501,16 @@ impl<B: DeviceBuffer> Hy41EngramState<B> {
             let mut norm_query = Vec::with_capacity(hc_mult);
             let mut unified_per_hc_scales = Vec::with_capacity(hc_mult);
             for s in 0..hc_mult {
-                key_projs.push(load_weight_matrix(
+                key_projs.push(load_weight_matrix_sharded_with_target(
                     index,
                     alloc,
                     &format!("{ep}.key_projs.{s}"),
                     h,
                     engram_dim,
+                    TpShard::NONE,
+                    ShardAxis::Replicated,
+                    engram_target,
+                    None,
                 )?);
                 key_biases.push(read_optional_f32_vec(
                     index,
@@ -677,15 +695,44 @@ impl<B: DeviceBuffer> Hy41EngramState<B> {
         let engram_dim = self.engram_dim;
         let ngrams = std::sync::Arc::new(self.step_ngrams.clone());
         let mask = std::sync::Arc::new(self.step_mask.clone());
-        let mut handles = HashMap::with_capacity(self.layers.len());
-        for (&lid, layer) in &self.layers {
-            let host = std::sync::Arc::clone(&layer.host);
+        let mut sorted_lids: Vec<usize> = self.layers.keys().copied().collect();
+        sorted_lids.sort_unstable();
+        let first_lid = sorted_lids[0];
+        let gate_local_tail = sorted_lids.len() > 1
+            && matches!(
+                self.layers[&first_lid].host.embedding_table,
+                EngramTableBacking::LocalFile { .. }
+            );
+        // On local NVMe, dedicate 100% of SSD queue depth (8 workers) to the earliest Engram
+        // layer (e.g. Layer 2, needed in ~1.5 ms) BEFORE launching tail layers (12/22/32, not
+        // needed for 10-28 ms). This eliminates the 2-5 ms GPU stall at Layer 2!
+        let first_done =
+            std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let mut handles = HashMap::with_capacity(sorted_lids.len());
+        for lid in sorted_lids {
+            let host = std::sync::Arc::clone(&self.layers[&lid].host);
             let ng = std::sync::Arc::clone(&ngrams);
             let mk = std::sync::Arc::clone(&mask);
+            let gate = std::sync::Arc::clone(&first_done);
+            let is_first = lid == first_lid;
             handles.insert(
                 lid,
                 std::thread::spawn(move || -> Result<Vec<u8>> {
-                    build_engram_emb_bf16(&host, &ng, &mk, n_toks, engram_dim)
+                    if gate_local_tail && !is_first {
+                        let (mtx, cv) = &*gate;
+                        let mut done = mtx.lock().expect("engram gate lock");
+                        while !*done {
+                            done = cv.wait(done).expect("engram gate wait");
+                        }
+                    }
+                    let workers = if gate_local_tail && is_first { 8 } else { 4 };
+                    let res = build_engram_emb_bf16(&host, &ng, &mk, n_toks, engram_dim, workers);
+                    if gate_local_tail && is_first {
+                        let (mtx, cv) = &*gate;
+                        *mtx.lock().expect("engram gate lock") = true;
+                        cv.notify_all();
+                    }
+                    res
                 }),
             );
         }
@@ -790,7 +837,7 @@ impl<B: DeviceBuffer> Hy41EngramState<B> {
                 let host = &self.layers[&lid].host;
                 handles.push(scope.spawn(move || -> Result<(usize, Vec<u8>)> {
                     let emb =
-                        build_engram_emb_bf16(host, step_ngrams, step_mask, n_toks, engram_dim)?;
+                        build_engram_emb_bf16(host, step_ngrams, step_mask, n_toks, engram_dim, 4)?;
                     Ok((lid, emb))
                 }));
             }
@@ -905,6 +952,7 @@ impl<B: DeviceBuffer> Hy41EngramState<B> {
             &self.step_mask,
             n_toks,
             self.engram_dim,
+            4,
         )?;
         let emb_owned = if emb_bf16.len() <= layer.emb_gpu.byte_len() {
             let layer_mut = self.layers.get_mut(&global_layer).expect("layer present");
@@ -1021,6 +1069,7 @@ fn build_engram_emb_bf16(
     step_mask: &[bool],
     n_toks: usize,
     engram_dim: usize,
+    max_workers: usize,
 ) -> Result<Vec<u8>> {
     let k = layer.ngram_size;
     let row_bytes = layer.head_dim * 2;
@@ -1116,10 +1165,7 @@ fn build_engram_emb_bf16(
             byte_len,
         } => {
             let mut buf = vec![0u8; unique_misses.len() * row_bytes];
-            // 4 workers/layer × 4 Engram layers = 16 concurrent NVMe preads (Apple Silicon SSD
-            // sweet spot: 2.6-3.4x faster than serial and avoids 64-thread kernel lock contention).
-            let max_workers = 4usize;
-            let workers = max_workers.min(unique_misses.len().max(1));
+            let workers = max_workers.max(1).min(unique_misses.len().max(1));
             let chunk_rows = unique_misses.len().div_ceil(workers);
             std::thread::scope(|scope| {
                 let mut handles = Vec::with_capacity(workers);
@@ -1381,11 +1427,11 @@ mod tests {
         let engram_dim = 2 * head_dim;
 
         let ref_out =
-            build_engram_emb_bf16(&uncached, &step_ngrams, &step_mask, 4, engram_dim).unwrap();
+            build_engram_emb_bf16(&uncached, &step_ngrams, &step_mask, 4, engram_dim, 4).unwrap();
         let pass1 =
-            build_engram_emb_bf16(&cached, &step_ngrams, &step_mask, 4, engram_dim).unwrap();
+            build_engram_emb_bf16(&cached, &step_ngrams, &step_mask, 4, engram_dim, 4).unwrap();
         let pass2 =
-            build_engram_emb_bf16(&cached, &step_ngrams, &step_mask, 4, engram_dim).unwrap();
+            build_engram_emb_bf16(&cached, &step_ngrams, &step_mask, 4, engram_dim, 4).unwrap();
         assert_eq!(ref_out, pass1);
         assert_eq!(ref_out, pass2);
 

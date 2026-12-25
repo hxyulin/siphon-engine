@@ -194,6 +194,92 @@ impl<B: DeviceBuffer> DecoderState<B> {
         Ok(())
     }
 
+    /// Attempts the fused `ihc_post_inject + pre_mix + rmsnorm` path (writing both `self.residual`
+    /// and `self.normed` in one Metal 4 pass / 2-stage split-8 pass). Returns `Ok(true)` if fused
+    /// RMSNorm completed (`self.normed` is ready!), or `Ok(false)` after falling back to
+    /// `run_ihc_post_inject_pre_mix` (`self.normed` still needs `launch_rmsnorm`).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "fused iHC post-inject + pre-mix + RMSNorm helper"
+    )]
+    pub(in super::super) fn run_ihc_post_inject_pre_mix_or_norm<D: DeviceDriver<Buf = B>>(
+        &mut self,
+        driver: &mut D,
+        next_target: IhcPreMixTarget,
+        n_toks: usize,
+        post_norm: Option<(&B, f32, u32)>,
+        rms_eps: f32,
+        norm_w: &B,
+        norm_eps: f32,
+        plus_one: u32,
+    ) -> Result<bool> {
+        let ResidualSpec::Ihc {
+            streams,
+            eps: hc_eps,
+            magnitude: hc_mag,
+        } = self.spec.residual
+        else {
+            unreachable!("validated Ihc residual");
+        };
+        let hc = match next_target {
+            IhcPreMixTarget::LayerAttn(l) => self.layers[l]
+                .attn_ihc
+                .as_ref()
+                .context("fused iHC target missing attn_ihc")?,
+            IhcPreMixTarget::LayerFfn(l) => self.layers[l]
+                .ffn_ihc
+                .as_ref()
+                .context("fused iHC target missing ffn_ihc")?,
+            IhcPreMixTarget::Head => self
+                .hc_head
+                .as_ref()
+                .context("fused iHC target missing hc_head")?,
+        };
+        // Try double-norm fused iHC (`post_norm` + `post_inject` + `pre_mix` + `next pre_norm`)
+        // reading `&self.sub_out` directly so 2 `RmsNorm` dispatches + 2 barriers vanish per block!
+        if driver.try_launch_ihc_post_inject_pre_mix_rmsnorm(
+            &self.ihc_streams,
+            &self.sub_out,
+            &self.ihc_post,
+            &hc.fn_w,
+            &hc.base,
+            &hc.scale,
+            &self.residual,
+            &self.ihc_post_alt,
+            norm_w,
+            &self.normed,
+            post_norm,
+            n_toks,
+            streams,
+            self.spec.hidden,
+            rms_eps,
+            hc_eps,
+            hc_mag,
+            norm_eps,
+            plus_one,
+        )? {
+            std::mem::swap(&mut self.ihc_post, &mut self.ihc_post_alt);
+            return Ok(true);
+        }
+        let from_normed = if let Some((pn_w, pn_eps, pn_p1)) = post_norm {
+            super::super::unified::launch_rmsnorm(
+                driver,
+                BufSlice::full(&self.sub_out),
+                pn_w,
+                &self.normed,
+                pn_eps,
+                self.spec.hidden,
+                n_toks,
+                pn_p1,
+            )?;
+            true
+        } else {
+            false
+        };
+        self.run_ihc_post_inject_pre_mix(driver, next_target, n_toks, from_normed, rms_eps)?;
+        Ok(false)
+    }
+
     /// Collapses `self.ihc_streams` into `self.residual` via `hc_head` using `laminar_ihc_pre_mix_bf16`.
     pub(in super::super) fn run_ihc_head<D: DeviceDriver<Buf = B>>(
         &self,
@@ -313,6 +399,7 @@ impl<B: DeviceBuffer> DecoderState<B> {
         // lifts small-N router + latent_down + shared_gate/up to ~552 GB/s in one wave!).
         let mut latent_down_launched = false;
         let mut shared_gate_up_launched = false;
+        let mut shared_swiglu_done = false;
         if use_gpu_router {
             if let (Some(_ld), Some(ldown)) = (latent_dim, mw.latent_down.as_ref()) {
                 let _ = driver.linear(
@@ -333,27 +420,43 @@ impl<B: DeviceBuffer> DecoderState<B> {
                     mw.shared_down.as_ref(),
                 )
             {
-                let _ = driver.linear(
-                    BufSlice::full(&self.normed),
-                    sg,
-                    BufSlice::full(&self.mlp_gate_buf),
-                    n_toks,
-                    false,
-                    lctx,
-                )?;
-                let _ = driver.linear(
-                    BufSlice::full(&self.normed),
-                    su,
-                    BufSlice::full(&self.mlp_up_buf),
-                    n_toks,
-                    false,
-                    lctx,
-                )?;
+                let fused = if let (LinearWeight::Nvfp4(wg), LinearWeight::Nvfp4(wu)) = (sg, su) {
+                    driver.linear_nvfp4_gate_up_swiglu(
+                        BufSlice::full(&self.normed),
+                        wg,
+                        wu,
+                        BufSlice::full(&self.mlp_act),
+                        n_toks,
+                        lctx,
+                    )?
+                } else {
+                    false
+                };
+                if fused {
+                    shared_swiglu_done = true;
+                } else {
+                    let _ = driver.linear(
+                        BufSlice::full(&self.normed),
+                        sg,
+                        BufSlice::full(&self.mlp_gate_buf),
+                        n_toks,
+                        false,
+                        lctx,
+                    )?;
+                    let _ = driver.linear(
+                        BufSlice::full(&self.normed),
+                        su,
+                        BufSlice::full(&self.mlp_up_buf),
+                        n_toks,
+                        false,
+                        lctx,
+                    )?;
+                }
                 shared_gate_up_launched = true;
             }
         }
         if use_gpu_router {
-            // Concurrent Wave 2: `router_topk` + `SwigluBf16(shared)` run concurrently!
+            // Concurrent Wave 2: `router_topk` + `SwigluBf16(shared)` (if unfused) run concurrently!
             let has_bias = u32::from(mw.router_bias.byte_len() >= num_experts * 4);
             let mut ra = KernelArgs::new();
             ra.buf(&self.moe_router_logits)
@@ -376,7 +479,7 @@ impl<B: DeviceBuffer> DecoderState<B> {
                 0,
                 &ra,
             )?;
-            if shared_gate_up_launched {
+            if shared_gate_up_launched && !shared_swiglu_done {
                 let n_elems = (n_toks * shared_intermediate_size) as u32;
                 let mut sa = KernelArgs::new();
                 sa.buf(&self.mlp_gate_buf)
@@ -970,35 +1073,49 @@ impl<B: DeviceBuffer> DecoderState<B> {
             && let (Some(su), Some(sd)) = (mw.shared_up.as_ref(), mw.shared_down.as_ref())
         {
             if let Some(sg) = mw.shared_gate.as_ref() {
-                let _ = driver.linear(
-                    BufSlice::full(&self.normed),
-                    sg,
-                    BufSlice::full(&self.mlp_gate_buf),
-                    n_toks,
-                    false,
-                    lctx,
-                )?;
-                let _ = driver.linear(
-                    BufSlice::full(&self.normed),
-                    su,
-                    BufSlice::full(&self.mlp_up_buf),
-                    n_toks,
-                    false,
-                    lctx,
-                )?;
-                let n_elems = (n_toks * shared_intermediate_size) as u32;
-                let mut sa = KernelArgs::new();
-                sa.buf(&self.mlp_gate_buf)
-                    .buf(&self.mlp_up_buf)
-                    .buf(&self.mlp_act)
-                    .u32(n_elems);
-                driver.launch_kernel(
-                    KernelId::SwigluBf16,
-                    [n_elems.div_ceil(256), 1, 1],
-                    [256, 1, 1],
-                    0,
-                    &sa,
-                )?;
+                let fused = if let (LinearWeight::Nvfp4(wg), LinearWeight::Nvfp4(wu)) = (sg, su) {
+                    driver.linear_nvfp4_gate_up_swiglu(
+                        BufSlice::full(&self.normed),
+                        wg,
+                        wu,
+                        BufSlice::full(&self.mlp_act),
+                        n_toks,
+                        lctx,
+                    )?
+                } else {
+                    false
+                };
+                if !fused {
+                    let _ = driver.linear(
+                        BufSlice::full(&self.normed),
+                        sg,
+                        BufSlice::full(&self.mlp_gate_buf),
+                        n_toks,
+                        false,
+                        lctx,
+                    )?;
+                    let _ = driver.linear(
+                        BufSlice::full(&self.normed),
+                        su,
+                        BufSlice::full(&self.mlp_up_buf),
+                        n_toks,
+                        false,
+                        lctx,
+                    )?;
+                    let n_elems = (n_toks * shared_intermediate_size) as u32;
+                    let mut sa = KernelArgs::new();
+                    sa.buf(&self.mlp_gate_buf)
+                        .buf(&self.mlp_up_buf)
+                        .buf(&self.mlp_act)
+                        .u32(n_elems);
+                    driver.launch_kernel(
+                        KernelId::SwigluBf16,
+                        [n_elems.div_ceil(256), 1, 1],
+                        [256, 1, 1],
+                        0,
+                        &sa,
+                    )?;
+                }
             } else {
                 let _ = driver.linear(
                     BufSlice::full(&self.normed),

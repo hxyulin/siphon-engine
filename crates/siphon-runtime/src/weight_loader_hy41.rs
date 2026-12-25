@@ -1092,16 +1092,23 @@ pub fn load_dfly2_weights_quantized<A: DeviceAllocator>(
     };
     let final_norm = load_bf16_vec(index, alloc, &final_norm_name, h)?;
 
+    // Drafter-only `own_lm_head` and `low_rank_lc` projections never affect target verification
+    // quality, so applying `trunk_target` (NVFP4 under `--weights nvfp4`, FP8 under `--weights fp8`)
+    // cuts per-round DFly2.1 bandwidth by 2-3.5x with 100% lossless target output!
     let own_lm_head = if cfg.has_own_lm_head
         || index.contains(&format!("{dfly_pfx}lm_head.weight"))
         || index.contains(&format!("{dfly_pfx}lm_head.weight_packed"))
     {
-        Some(load_weight_matrix(
+        Some(load_weight_matrix_sharded_with_target(
             index,
             alloc,
             &format!("{dfly_pfx}lm_head"),
             cfg.vocab_size,
             h,
+            TpShard::NONE,
+            ShardAxis::Replicated,
+            trunk_target,
+            Some(&mut quant_stats),
         )?)
     } else {
         None
@@ -1140,17 +1147,49 @@ pub fn load_dfly2_weights_quantized<A: DeviceAllocator>(
         };
         let hidden_norm = load_bf16_vec(index, alloc, &format!("{lp}.hidden_norm.weight"), h)?;
         let embed_norm = load_bf16_vec(index, alloc, &format!("{lp}.embed_norm.weight"), h)?;
-        let gate_proj =
-            load_weight_matrix(index, alloc, &format!("{lp}.gate_proj"), inter_dim, 2 * h)?;
-        let up_proj = load_weight_matrix(index, alloc, &format!("{lp}.up_proj"), inter_dim, 2 * h)?;
-        let down_proj =
-            load_weight_matrix(index, alloc, &format!("{lp}.down_proj"), rank, inter_dim)?;
-        let out_proj = load_weight_matrix(
+        let gate_proj = load_weight_matrix_sharded_with_target(
+            index,
+            alloc,
+            &format!("{lp}.gate_proj"),
+            inter_dim,
+            2 * h,
+            TpShard::NONE,
+            ShardAxis::Replicated,
+            trunk_target,
+            Some(&mut quant_stats),
+        )?;
+        let up_proj = load_weight_matrix_sharded_with_target(
+            index,
+            alloc,
+            &format!("{lp}.up_proj"),
+            inter_dim,
+            2 * h,
+            TpShard::NONE,
+            ShardAxis::Replicated,
+            trunk_target,
+            Some(&mut quant_stats),
+        )?;
+        let down_proj = load_weight_matrix_sharded_with_target(
+            index,
+            alloc,
+            &format!("{lp}.down_proj"),
+            rank,
+            inter_dim,
+            TpShard::NONE,
+            ShardAxis::Replicated,
+            trunk_target,
+            Some(&mut quant_stats),
+        )?;
+        let out_proj = load_weight_matrix_sharded_with_target(
             index,
             alloc,
             &format!("{lp}.out_proj"),
             cfg.vocab_size,
             rank,
+            TpShard::NONE,
+            ShardAxis::Replicated,
+            trunk_target,
+            Some(&mut quant_stats),
         )?;
         let sc_raw =
             read_tensor_as_f32_bytes(index, &format!("{lp}.slot_scale"), &[&[n_slots]], |v| v)?;

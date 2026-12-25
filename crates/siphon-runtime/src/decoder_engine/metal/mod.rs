@@ -87,6 +87,7 @@ pub struct MetalDriver {
     pub(super) dirty_writes: Vec<MetalBufRange>,
     pub(super) dirty_all: bool,
     pub(super) moe_dn_tmp: Option<MetalBuffer>,
+    pub(super) ihc_fused_scratch: Option<MetalBuffer>,
     pub(super) lc_argmax_part_v: Option<MetalBuffer>,
     pub(super) lc_argmax_part_i: Option<MetalBuffer>,
     pub(super) relu2_sparse_enabled: bool,
@@ -503,6 +504,7 @@ impl MetalDecoderBackend {
             dirty_writes: Vec::with_capacity(16),
             dirty_all: false,
             moe_dn_tmp: None,
+            ihc_fused_scratch: None,
             lc_argmax_part_v: None,
             lc_argmax_part_i: None,
             relu2_sparse_enabled: std::env::var("SIPHON_EXPERIMENTAL_RELU2_SPARSE").as_deref()

@@ -272,21 +272,21 @@ pub(crate) fn metal_dispatch<P: Copy>(
     );
 }
 
-/// Dispatches canonical `W4A16_NVFP4` linear with optional in-place residual accumulation
-/// (`y += x @ W^T` when `add_inplace` is true).
+/// Dispatches canonical `W4A16_NVFP4` linear with explicit byte offsets on `x` and `y` and
+/// optional in-place residual accumulation (`y += x @ W^T` when `add_inplace` is true).
 #[expect(
     clippy::too_many_arguments,
     clippy::too_many_lines,
     clippy::many_single_char_names,
     reason = "Standard BLAS GEMM dimensions (x, w, y, m, n, k) plus Apple10 M=1..8 and Metal 4 prefill crossover dispatch."
 )]
-pub(crate) fn dispatch_nvfp4_linear_ex(
+pub(crate) fn dispatch_nvfp4_linear_ex_offset(
     cmd: &mut MetalCmdEncoder,
     pipes: &Nvfp4LinearPipelines,
     is_metal4: bool,
-    x: &MetalBuffer,
+    x: (&MetalBuffer, u64),
     w: &Nvfp4Linear<MetalBuffer>,
-    y: &MetalBuffer,
+    y: (&MetalBuffer, u64),
     m: usize,
     add_inplace: bool,
 ) {
@@ -295,6 +295,7 @@ pub(crate) fn dispatch_nvfp4_linear_ex(
     if m == 0 || n == 0 {
         return;
     }
+    let bufs = [x, (&w.w_u8, 0), (&w.sc_u8, 0), y];
     if is_metal4 && m >= 48 && k.is_multiple_of(64) {
         let m4_cfg = if m >= 448 && n >= 2048 && k >= 8192 {
             pipes
@@ -332,7 +333,7 @@ pub(crate) fn dispatch_nvfp4_linear_ex(
                 pso,
                 [(n as u32).div_ceil(bn), (m as u32).div_ceil(bm), 1],
                 [128, 1, 1],
-                &[(x, 0), (&w.w_u8, 0), (&w.sc_u8, 0), (y, 0)],
+                &bufs,
                 &LaminarNvfp4GemmM4Params {
                     m: m as u32,
                     n: n as u32,
@@ -353,7 +354,6 @@ pub(crate) fn dispatch_nvfp4_linear_ex(
     //   `alu_coop64_2r_t{M}` (188 GB/s); else Metal 4 ALU `8x16x64` Split-K (`alu_sk4` K<=1536,
     //   `alu_sk14` N<=2048, `alu_sk7` else: 156-442 GB/s).
     // - M>=48: Metal 4 64x32x128_db / 128x32x128_db / 256x32x256_{sb,db} (50-55.4 TFLOP/s).
-    let bufs = [(x, 0), (&w.w_u8, 0), (&w.sc_u8, 0), (y, 0)];
     if m == 1 && k.is_multiple_of(16) && (n <= 3072 || k <= 1024 || add_inplace) {
         let params = LaminarNvfp4Gemm4rParams {
             n: n as u32,
@@ -514,7 +514,7 @@ pub(crate) fn dispatch_nvfp4_linear_ex(
             pipe,
             [(n as u32).div_ceil(8), 1, 1],
             [128, 1, 1],
-            &[(x, 0), (&w.w_u8, 0), (&w.sc_u8, 0), (y, 0)],
+            &bufs,
             &GemvNvfp4Params {
                 gs2: w.gs2,
                 n: n as u32,
@@ -527,7 +527,7 @@ pub(crate) fn dispatch_nvfp4_linear_ex(
             &pipes.gemm_nvfp4_prefill,
             [(n as u32).div_ceil(64), (m as u32).div_ceil(128), 1],
             [128, 1, 1],
-            &[(x, 0), (&w.w_u8, 0), (&w.sc_u8, 0), (y, 0)],
+            &bufs,
             &GemmNvfp4Params {
                 gs2: w.gs2,
                 m: m as u32,
@@ -547,7 +547,7 @@ pub(crate) fn dispatch_nvfp4_linear_ex(
             pipe,
             [(n as u32).div_ceil(16), (m as u32).div_ceil(16), 1],
             [tg_x, 1, 1],
-            &[(x, 0), (&w.w_u8, 0), (&w.sc_u8, 0), (y, 0)],
+            &bufs,
             &GemmNvfp4Params {
                 gs2: w.gs2,
                 m: m as u32,

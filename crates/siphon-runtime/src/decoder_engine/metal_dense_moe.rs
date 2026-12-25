@@ -71,14 +71,22 @@ pub(super) struct DenseMoeMetalPipelines {
 
     moe_gu_fast_2r: MetalPipeline,
     moe_gu_fast_u4_16l: MetalPipeline,
+    moe_gu_m1_fast_u4_16l: MetalPipeline,
+    moe_gu_m1_fast_u2_16l: MetalPipeline,
     moe_dn_fast_2r: MetalPipeline,
     moe_dn_per_exp: MetalPipeline,
+    moe_dn_combine_s16_2r_u4: MetalPipeline,
+    moe_dn_combine_s16_2r_u2: MetalPipeline,
+    moe_dn_combine_s8_2r_u4: MetalPipeline,
+    moe_dn_combine_s8_2r_u2: MetalPipeline,
     moe_weighted_combine_bf4: MetalPipeline,
     moe_weighted_combine_4p_bf4: MetalPipeline,
     moe_gu_csr_fast: MetalPipeline,
-    moe_gu_csr_fast_u4_16l: MetalPipeline,
+    moe_gu_csr_zspill_u4_16l: MetalPipeline,
+    moe_gu_csr_zspill_u2_16l: MetalPipeline,
     moe_dn_csr_fast: MetalPipeline,
-    moe_dn_csr_fast_u4_16l: MetalPipeline,
+    moe_dn_csr_zspill_u4_16l_2r: MetalPipeline,
+    moe_dn_csr_zspill_u2_16l_2r: MetalPipeline,
     moe_gu_csr_m4: Option<MetalPipeline>,
     moe_gu_csr_m4_32: Option<MetalPipeline>,
     moe_dn_csr_m4: Option<MetalPipeline>,
@@ -102,6 +110,15 @@ pub(super) struct DenseMoeMetalPipelines {
     rmsnorm_bf4: MetalPipeline,
     ihc_fused_f4: MetalPipeline,
     idx_score_fast_f4: MetalPipeline,
+    engram_fast: MetalPipeline,
+    idx_key_pool_rope_fast: MetalPipeline,
+    mla_kv_rope_prep_h1: MetalPipeline,
+    mla_kv_rope_prep_h4: MetalPipeline,
+    dfly_lc_embed_norm_concat_bf4: MetalPipeline,
+    pub(super) ihc_fused_rmsnorm: MetalPipeline,
+    pub(super) ihc_fused_rmsnorm_s1: MetalPipeline,
+    pub(super) ihc_fused_rmsnorm_s2: MetalPipeline,
+    pub(super) rmsnorm_add_inplace_bf4: MetalPipeline,
 
     // Experimental ReLU² activation-sparsity zero-weight-skipping pipelines
     pub(super) relu2_compact_nz: MetalPipeline,
@@ -131,7 +148,7 @@ impl DenseMoeMetalPipelines {
         is_metal4: bool,
         jit: Option<&MetalJitOverrides>,
     ) -> Result<Self> {
-        let base_specs: [(&str, u32, u32); 110] = [
+        let base_specs: [(&str, u32, u32); 127] = [
             ("laminar_gemm_bf16_fast_1r_128b", 128, 0),
             ("laminar_gemm_bf16_fast_2r_128b", 128, 0),
             ("laminar_gemm_bf16_fast_4r_128b", 128, 0),
@@ -207,14 +224,22 @@ impl DenseMoeMetalPipelines {
             ("laminar_bmm_strided_bf16_fast_128b_8l2r_t8", 128, 0),
             ("laminar_moe_int4_g128_gu_fast_2r_u2", 128, 0),
             ("laminar_moe_int4_g128_gu_fast_u4_16l", 128, 0),
+            ("laminar_moe_int4_g128_gu_m1_fast_u4_16l", 128, 0),
+            ("laminar_moe_int4_g128_gu_m1_fast_u2_16l", 128, 0),
             ("laminar_moe_int4_g128_dn_fast_2r_u2", 128, 0),
             ("laminar_moe_int4_g128_dn_per_exp_u4_16l_2r", 128, 0),
+            ("laminar_moe_int4_g128_dn_combine_fast_s16_2r_u4", 256, 0),
+            ("laminar_moe_int4_g128_dn_combine_fast_s16_2r_u2", 256, 0),
+            ("laminar_moe_int4_g128_dn_combine_fast_s8_2r_u4", 128, 0),
+            ("laminar_moe_int4_g128_dn_combine_fast_s8_2r_u2", 128, 0),
             ("laminar_moe_weighted_combine_fast_bf4", 128, 0),
             ("laminar_moe_weighted_combine_4p_fast_bf4", 128, 0),
             ("laminar_moe_int4_g128_gu_csr_fast_u2", 128, 0),
-            ("laminar_moe_int4_g128_gu_csr_fast_u4_16l", 128, 0),
+            ("laminar_moe_int4_g128_gu_csr_zspill_u4_16l", 128, 0),
+            ("laminar_moe_int4_g128_gu_csr_zspill_u2_16l", 128, 0),
             ("laminar_moe_int4_g128_dn_csr_fast_u2", 128, 0),
-            ("laminar_moe_int4_g128_dn_csr_fast_u4_16l", 128, 0),
+            ("laminar_moe_int4_g128_dn_csr_zspill_u4_16l_2r", 128, 0),
+            ("laminar_moe_int4_g128_dn_csr_zspill_u2_16l_2r", 128, 0),
             ("laminar_mla_sparse_kv_share_attn_sink_fast_1q", 128, 0),
             ("laminar_mla_sparse_kv_share_attn_sink_fast_split4", 128, 0),
             ("laminar_swiglu_bf16_fast_bf4", 128, 0),
@@ -236,6 +261,27 @@ impl DenseMoeMetalPipelines {
             ("laminar_rmsnorm_bf16_fast_bf4", 128, 0),
             ("laminar_ihc_post_inject_pre_mix_bf16_fast_f4", 256, 0),
             ("laminar_compressed_indexer_group_score_fast_f4", 128, 0),
+            ("laminar_engram_gated_residual_bf16_fast", 256, 0),
+            ("laminar_compressed_indexer_key_pool_rope_f32_fast", 512, 0),
+            ("laminar_mla_kv_rope_prep_bf16_fast_h1", 128, 0),
+            ("laminar_mla_kv_rope_prep_bf16_fast_h4", 128, 0),
+            ("laminar_dfly_lc_embed_norm_concat_bf16_fast_bf4", 256, 0),
+            (
+                "laminar_ihc_post_inject_pre_mix_rmsnorm_bf16_fast_f4",
+                512,
+                0,
+            ),
+            (
+                "laminar_ihc_post_inject_pre_mix_rmsnorm_split_s1_f4",
+                128,
+                0,
+            ),
+            (
+                "laminar_ihc_post_inject_pre_mix_rmsnorm_split_s2_f4",
+                256,
+                0,
+            ),
+            ("laminar_rmsnorm_add_inplace_bf16_fast_bf4", 128, 0),
             ("laminar_relu2_compact_nz_bf16", 256, 0),
             ("laminar_gemv_bf16_colmajor_sparse_splitk", 64, 0),
             ("laminar_gemv_int8_colmajor_sparse_splitk", 64, 0),
@@ -301,14 +347,22 @@ impl DenseMoeMetalPipelines {
         let bmm_128b_8l2r_tn = [next(), next(), next(), next(), next(), next(), next()];
         let moe_gu_fast_2r = next();
         let moe_gu_fast_u4_16l = next();
+        let moe_gu_m1_fast_u4_16l = next();
+        let moe_gu_m1_fast_u2_16l = next();
         let moe_dn_fast_2r = next();
         let moe_dn_per_exp = next();
+        let moe_dn_combine_s16_2r_u4 = next();
+        let moe_dn_combine_s16_2r_u2 = next();
+        let moe_dn_combine_s8_2r_u4 = next();
+        let moe_dn_combine_s8_2r_u2 = next();
         let moe_weighted_combine_bf4 = next();
         let moe_weighted_combine_4p_bf4 = next();
         let moe_gu_csr_fast = next();
-        let moe_gu_csr_fast_u4_16l = next();
+        let moe_gu_csr_zspill_u4_16l = next();
+        let moe_gu_csr_zspill_u2_16l = next();
         let moe_dn_csr_fast = next();
-        let moe_dn_csr_fast_u4_16l = next();
+        let moe_dn_csr_zspill_u4_16l_2r = next();
+        let moe_dn_csr_zspill_u2_16l_2r = next();
         let mla_fast_1q = next();
         let mla_fast_split4 = next();
         let swiglu_bf4 = next();
@@ -324,6 +378,15 @@ impl DenseMoeMetalPipelines {
         let rmsnorm_bf4 = next();
         let ihc_fused_f4 = next();
         let idx_score_fast_f4 = next();
+        let engram_fast = next();
+        let idx_key_pool_rope_fast = next();
+        let mla_kv_rope_prep_h1 = next();
+        let mla_kv_rope_prep_h4 = next();
+        let dfly_lc_embed_norm_concat_bf4 = next();
+        let ihc_fused_rmsnorm = next();
+        let ihc_fused_rmsnorm_s1 = next();
+        let ihc_fused_rmsnorm_s2 = next();
+        let rmsnorm_add_inplace_bf4 = next();
         let relu2_compact_nz = next();
         let gemv_bf16_colmajor_sparse = next();
         let gemv_int8_colmajor_sparse = next();
@@ -397,14 +460,22 @@ impl DenseMoeMetalPipelines {
             bmm_m4_64,
             moe_gu_fast_2r,
             moe_gu_fast_u4_16l,
+            moe_gu_m1_fast_u4_16l,
+            moe_gu_m1_fast_u2_16l,
             moe_dn_fast_2r,
             moe_dn_per_exp,
+            moe_dn_combine_s16_2r_u4,
+            moe_dn_combine_s16_2r_u2,
+            moe_dn_combine_s8_2r_u4,
+            moe_dn_combine_s8_2r_u2,
             moe_weighted_combine_bf4,
             moe_weighted_combine_4p_bf4,
             moe_gu_csr_fast,
-            moe_gu_csr_fast_u4_16l,
+            moe_gu_csr_zspill_u4_16l,
+            moe_gu_csr_zspill_u2_16l,
             moe_dn_csr_fast,
-            moe_dn_csr_fast_u4_16l,
+            moe_dn_csr_zspill_u4_16l_2r,
+            moe_dn_csr_zspill_u2_16l_2r,
             moe_gu_csr_m4,
             moe_gu_csr_m4_32,
             moe_dn_csr_m4,
@@ -427,6 +498,15 @@ impl DenseMoeMetalPipelines {
             rmsnorm_bf4,
             ihc_fused_f4,
             idx_score_fast_f4,
+            engram_fast,
+            idx_key_pool_rope_fast,
+            mla_kv_rope_prep_h1,
+            mla_kv_rope_prep_h4,
+            dfly_lc_embed_norm_concat_bf4,
+            ihc_fused_rmsnorm,
+            ihc_fused_rmsnorm_s1,
+            ihc_fused_rmsnorm_s2,
+            rmsnorm_add_inplace_bf4,
             relu2_compact_nz,
             gemv_bf16_colmajor_sparse,
             gemv_int8_colmajor_sparse,
@@ -517,6 +597,7 @@ impl DenseMoeMetalPipelines {
         default_grid: [u32; 3],
         scalar_bytes: &[u8],
         w_aligned16: bool,
+        w_aligned8: bool,
     ) -> Option<(&MetalPipeline, [u32; 3], [u32; 3])> {
         match id {
             KernelId::GemmFp8B128Bf16 => {
@@ -705,6 +786,20 @@ impl DenseMoeMetalPipelines {
                 let hd = read_u32(scalar_bytes, 2)?;
                 let id_dim = read_u32(scalar_bytes, 3)?;
                 if hd.is_multiple_of(32) {
+                    if w_aligned16 {
+                        return Some((
+                            &self.moe_gu_m1_fast_u4_16l,
+                            [id_dim.div_ceil(8), tk, nt],
+                            [128, 1, 1],
+                        ));
+                    }
+                    if w_aligned8 {
+                        return Some((
+                            &self.moe_gu_m1_fast_u2_16l,
+                            [id_dim.div_ceil(8), tk, nt],
+                            [128, 1, 1],
+                        ));
+                    }
                     return Some((
                         &self.moe_gu_fast_u4_16l,
                         [id_dim.div_ceil(8), tk, nt],
@@ -722,8 +817,42 @@ impl DenseMoeMetalPipelines {
             }
             KernelId::MoeInt4G128DownCombineBf16 => {
                 let nt = read_u32(scalar_bytes, 0)?;
+                let tk = read_u32(scalar_bytes, 1)?;
                 let hd = read_u32(scalar_bytes, 2)?;
                 let id_dim = read_u32(scalar_bytes, 3)?;
+                if nt == 1 && id_dim.is_multiple_of(32) {
+                    if tk >= 12 {
+                        if w_aligned16 {
+                            return Some((
+                                &self.moe_dn_combine_s16_2r_u4,
+                                [hd.div_ceil(2), nt, 1],
+                                [256, 1, 1],
+                            ));
+                        }
+                        if w_aligned8 {
+                            return Some((
+                                &self.moe_dn_combine_s16_2r_u2,
+                                [hd.div_ceil(2), nt, 1],
+                                [256, 1, 1],
+                            ));
+                        }
+                    } else if tk >= 4 {
+                        if w_aligned16 {
+                            return Some((
+                                &self.moe_dn_combine_s8_2r_u4,
+                                [hd.div_ceil(2), nt, 1],
+                                [128, 1, 1],
+                            ));
+                        }
+                        if w_aligned8 {
+                            return Some((
+                                &self.moe_dn_combine_s8_2r_u2,
+                                [hd.div_ceil(2), nt, 1],
+                                [128, 1, 1],
+                            ));
+                        }
+                    }
+                }
                 if id_dim.is_multiple_of(16) {
                     return Some((&self.moe_dn_fast_2r, [hd.div_ceil(8), nt, 1], [128, 1, 1]));
                 }
@@ -745,7 +874,14 @@ impl DenseMoeMetalPipelines {
                 }
                 if w_aligned16 && hd.is_multiple_of(32) {
                     return Some((
-                        &self.moe_gu_csr_fast_u4_16l,
+                        &self.moe_gu_csr_zspill_u4_16l,
+                        [id_dim.div_ceil(8), default_grid[1], 1],
+                        [128, 1, 1],
+                    ));
+                }
+                if w_aligned8 && hd.is_multiple_of(32) {
+                    return Some((
+                        &self.moe_gu_csr_zspill_u2_16l,
                         [id_dim.div_ceil(8), default_grid[1], 1],
                         [128, 1, 1],
                     ));
@@ -775,7 +911,14 @@ impl DenseMoeMetalPipelines {
                 }
                 if w_aligned16 && id_dim.is_multiple_of(32) {
                     return Some((
-                        &self.moe_dn_csr_fast_u4_16l,
+                        &self.moe_dn_csr_zspill_u4_16l_2r,
+                        [hd.div_ceil(16), default_grid[1], 1],
+                        [128, 1, 1],
+                    ));
+                }
+                if w_aligned8 && id_dim.is_multiple_of(32) {
+                    return Some((
+                        &self.moe_dn_csr_zspill_u2_16l_2r,
                         [hd.div_ceil(16), default_grid[1], 1],
                         [128, 1, 1],
                     ));
@@ -954,6 +1097,59 @@ impl DenseMoeMetalPipelines {
                         [(n_elems >> 2).div_ceil(128), 1, 1],
                         [128, 1, 1],
                     ));
+                }
+                None
+            }
+            KernelId::EngramGatedResidualBf16 => {
+                let n_toks = read_u32(scalar_bytes, 0)?;
+                let hc_mult = read_u32(scalar_bytes, 1)?;
+                let hidden = read_u32(scalar_bytes, 2)?;
+                if n_toks > 0 && hc_mult > 0 && hidden > 0 && hidden.is_multiple_of(4) {
+                    return Some((&self.engram_fast, [n_toks, hc_mult, 1], [256, 1, 1]));
+                }
+                None
+            }
+            KernelId::CompressedIndexerKeyPoolRopeF32 => {
+                let n_groups = read_u32(scalar_bytes, 0)?;
+                let group_size = read_u32(scalar_bytes, 1)?;
+                let head_dim = read_u32(scalar_bytes, 2)?;
+                let rope_dim = read_u32(scalar_bytes, 4)?;
+                if n_groups > 0 && group_size > 0 && head_dim == 128 && rope_dim.is_multiple_of(2) {
+                    return Some((&self.idx_key_pool_rope_fast, [n_groups, 1, 1], [512, 1, 1]));
+                }
+                None
+            }
+            KernelId::MlaKvRopePrepBf16 => {
+                let n_toks = read_u32(scalar_bytes, 0)?;
+                let n_q = read_u32(scalar_bytes, 1)?;
+                let kv_lora = read_u32(scalar_bytes, 2)?;
+                let nope_dim = read_u32(scalar_bytes, 3)?;
+                let rope_dim = read_u32(scalar_bytes, 4)?;
+                if n_toks > 0
+                    && kv_lora > 0
+                    && kv_lora.is_multiple_of(4)
+                    && nope_dim.is_multiple_of(2)
+                    && rope_dim.is_multiple_of(2)
+                {
+                    if n_toks >= 16 {
+                        return Some((
+                            &self.mla_kv_rope_prep_h4,
+                            [n_q.div_ceil(16) + 1, n_toks, 1],
+                            [128, 1, 1],
+                        ));
+                    }
+                    return Some((
+                        &self.mla_kv_rope_prep_h1,
+                        [n_q.div_ceil(4) + 1, n_toks, 1],
+                        [128, 1, 1],
+                    ));
+                }
+                None
+            }
+            KernelId::DflyLcEmbedNormConcatBf16 => {
+                let hidden = read_u32(scalar_bytes, 2)?;
+                if hidden > 0 && hidden.is_multiple_of(4) {
+                    return Some((&self.dfly_lc_embed_norm_concat_bf4, [1, 1, 1], [256, 1, 1]));
                 }
                 None
             }

@@ -24,7 +24,8 @@ use crate::{
         MetalBuffer, MetalCmdEncoder, MetalPipeline,
         canonical::{
             GemmBf16Params, GemmQkvgParams, dispatch_bf16_gemm, dispatch_nvfp4_gate_up_swiglu,
-            dispatch_nvfp4_linear_ex, dispatch_nvfp4_lm_head, dispatch_nvfp4_qkvg, metal_dispatch,
+            dispatch_nvfp4_linear_ex_offset, dispatch_nvfp4_lm_head, dispatch_nvfp4_qkvg,
+            metal_dispatch,
         },
         device::MetalShardAllocator,
     },
@@ -280,10 +281,17 @@ impl DeviceDriver for MetalDriver {
         let mut scalar_buf = [0u8; MAX_KERNEL_SCALARS * 4];
         let bytes = args.pack_scalar_bytes(&mut scalar_buf);
 
-        // Two-stage per-expert INT4-G128 M=1 down-proj + BF4 combine (lifts SLC-cold BW from
-        // ~262 GB/s serial to ~480–500 GB/s by eliminating the 16-expert serial TG loop).
+        // Single-stage fused `dn_combine_fast_s16/s8_2r_{u4,u2}` handles `nt == 1 && tk >= 4 &&
+        // id_dim % 32 == 0` with zero `moe_dn_tmp` allocation and zero inter-kernel barrier via
+        // `select_kernel_override`, so only fall back to 2-stage `per_exp` if `w` is not 8B-aligned.
+        let dn_buf_aligned8 = args.bufs().nth(1).is_some_and(|b| {
+            (b.buf.as_bytes().as_ptr() as usize)
+                .wrapping_add(b.offset)
+                .is_multiple_of(8)
+        });
         if id == KernelId::MoeInt4G128DownCombineBf16
             && args.num_bufs() == 6
+            && !dn_buf_aligned8
             && self.try_launch_moe_dn_per_exp(args, bytes)?
         {
             return Ok(());
@@ -317,16 +325,16 @@ impl DeviceDriver for MetalDriver {
         } else {
             self.barrier_all()?;
         }
-        let w_aligned16 = bufs.get(1).is_some_and(|&(b, off)| {
-            (b.as_bytes().as_ptr() as usize)
-                .wrapping_add(off as usize)
-                .is_multiple_of(16)
-        });
+        let w_addr = bufs
+            .get(1)
+            .map(|&(b, off)| (b.as_bytes().as_ptr() as usize).wrapping_add(off as usize));
+        let w_aligned16 = w_addr.is_some_and(|a| a.is_multiple_of(16));
+        let w_aligned8 = w_addr.is_some_and(|a| a.is_multiple_of(8));
         let (pipe, eff_grid, eff_block) = if let Some(ov) = self
             .pipes
             .dense_moe
             .as_ref()
-            .and_then(|dm| dm.select_kernel_override(id, grid, bytes, w_aligned16))
+            .and_then(|dm| dm.select_kernel_override(id, grid, bytes, w_aligned16, w_aligned8))
         {
             ov
         } else {
@@ -598,9 +606,20 @@ impl DeviceDriver for MetalDriver {
             .context("NVFP4 canonical pipelines compiled for NVFP4 weights")?;
         let is_m4 = self.pipes.is_metal4;
         let cmd = self.active_cmd.as_mut().expect("active_cmd present");
-        debug_assert_eq!(x.offset, 0);
-        debug_assert_eq!(y.offset, 0);
-        dispatch_nvfp4_linear_ex(cmd, nvfp4, is_m4, x.buf, w, y.buf, m, add_residual);
+        dispatch_nvfp4_linear_ex_offset(
+            cmd,
+            nvfp4,
+            is_m4,
+            (x.buf, x.offset as u64),
+            w,
+            (y.buf, y.offset as u64),
+            m,
+            add_residual,
+        );
+        if self.op_profile.is_some() {
+            let label = format!("linear_nvfp4[m={m},n={},k={}]", w.out_dim, w.in_dim);
+            self.profile_flush(&label)?;
+        }
         Ok(add_residual)
     }
 
@@ -944,6 +963,10 @@ impl DeviceDriver for MetalDriver {
                     k: k as u32,
                 },
             );
+            if self.op_profile.is_some() {
+                let label = format!("gemm_bf16[m={m},n={n},k={k}]");
+                self.profile_flush(&label)?;
+            }
             return Ok(());
         }
         let gemm = self
@@ -981,7 +1004,248 @@ impl DeviceDriver for MetalDriver {
                 },
             );
         }
+        if self.op_profile.is_some() {
+            let label = format!("gemm_bf16[m={m},n={n},k={k}]");
+            self.profile_flush(&label)?;
+        }
         Ok(())
+    }
+
+    fn try_launch_rmsnorm_add_inplace(
+        &mut self,
+        x: BufSlice<'_, Self::Buf>,
+        w: &Self::Buf,
+        residual: BufSlice<'_, Self::Buf>,
+        eps: f32,
+        dim: usize,
+        rows: usize,
+        plus_one: u32,
+    ) -> Result<bool> {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct RmsNormAddInplaceParams {
+            eps: f32,
+            dim: u32,
+            rows: u32,
+            plus_one: u32,
+        }
+        if self.pipes.dense_moe.is_none() || dim == 0 || !dim.is_multiple_of(4) || rows == 0 {
+            return Ok(false);
+        }
+        let rx = MetalBufRange::from_slice(x);
+        let rw = MetalBufRange::from_buf_offset(w, 0);
+        let wr = MetalBufRange::from_slice(residual);
+        self.prepare_dispatch(&[rx, rw, wr], &[wr])?;
+        let dm = self.pipes.dense_moe.as_ref().expect("dense_moe present");
+        let cmd = self.active_cmd.as_mut().expect("active_cmd present");
+        metal_dispatch(
+            cmd,
+            &dm.rmsnorm_add_inplace_bf4,
+            [rows as u32, 1, 1],
+            [128, 1, 1],
+            &[
+                (x.buf, x.offset as u64),
+                (w, 0),
+                (residual.buf, residual.offset as u64),
+            ],
+            &RmsNormAddInplaceParams {
+                eps,
+                dim: dim as u32,
+                rows: rows as u32,
+                plus_one,
+            },
+        );
+        if self.op_profile.is_some() {
+            self.profile_flush(&format!("rmsnorm_add_inplace[r={rows},d={dim}]"))?;
+        }
+        Ok(true)
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        clippy::similar_names,
+        reason = "dispatches 2-stage split-8 (M<=8) or single-TG (M>8) fused iHC+RMSNorm with Bernstein hazard tracking and short buffer-range aliases"
+    )]
+    fn try_launch_ihc_post_inject_pre_mix_rmsnorm(
+        &mut self,
+        streams: &Self::Buf,
+        block_out: &Self::Buf,
+        prev_post: &Self::Buf,
+        fn_w: &Self::Buf,
+        base: &Self::Buf,
+        scale: &Self::Buf,
+        out_hidden: &Self::Buf,
+        out_post: &Self::Buf,
+        norm_w: &Self::Buf,
+        out_normed: &Self::Buf,
+        post_norm: Option<(&Self::Buf, f32, u32)>,
+        n_tokens: usize,
+        num_streams: usize,
+        dim: usize,
+        rms_eps: f32,
+        hc_eps: f32,
+        hc_mag: f32,
+        norm_eps: f32,
+        plus_one: u32,
+    ) -> Result<bool> {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct IhcFusedRmsNormParams {
+            n_tokens: u32,
+            num_streams: u32,
+            dim: u32,
+            rms_eps: f32,
+            hc_eps: f32,
+            hc_mag: f32,
+            norm_eps: f32,
+            plus_one: u32,
+            n_splits: u32,
+            post_eps: f32,
+            post_plus_one: u32,
+            has_post_norm: u32,
+        }
+        if self.pipes.dense_moe.is_none()
+            || num_streams != 4
+            || dim == 0
+            || !dim.is_multiple_of(4)
+            || n_tokens == 0
+        {
+            return Ok(false);
+        }
+        let (post_norm_w, post_eps, post_plus_one, has_post_norm) = match post_norm {
+            Some((w, eps, p1)) => (w, eps, p1, 1u32),
+            None => (norm_w, 1e-6f32, 0u32, 0u32),
+        };
+        let r_st = MetalBufRange::from_buf_offset(streams, 0);
+        let r_bo = MetalBufRange::from_buf_offset(block_out, 0);
+        let r_pp = MetalBufRange::from_buf_offset(prev_post, 0);
+        let r_fw = MetalBufRange::from_buf_offset(fn_w, 0);
+        let r_ba = MetalBufRange::from_buf_offset(base, 0);
+        let r_sc = MetalBufRange::from_buf_offset(scale, 0);
+        let r_nw = MetalBufRange::from_buf_offset(norm_w, 0);
+        let r_pnw = MetalBufRange::from_buf_offset(post_norm_w, 0);
+        let w_oh = MetalBufRange::from_buf_offset(out_hidden, 0);
+        let w_op = MetalBufRange::from_buf_offset(out_post, 0);
+        let w_on = MetalBufRange::from_buf_offset(out_normed, 0);
+
+        if n_tokens <= 8 {
+            let n_splits = 8usize;
+            let need_bytes = n_tokens * n_splits * 9 * size_of::<f32>();
+            if self
+                .ihc_fused_scratch
+                .as_ref()
+                .is_none_or(|b| b.len() < need_bytes)
+            {
+                self.ihc_fused_scratch = Some(self.dev.alloc_buffer(need_bytes.max(4096))?);
+            }
+            let w_part = {
+                let sc = self.ihc_fused_scratch.as_ref().expect("scratch allocated");
+                MetalBufRange::from_buf_offset(sc, 0)
+            };
+            let params = IhcFusedRmsNormParams {
+                n_tokens: n_tokens as u32,
+                num_streams: 4,
+                dim: dim as u32,
+                rms_eps,
+                hc_eps,
+                hc_mag,
+                norm_eps,
+                plus_one,
+                n_splits: n_splits as u32,
+                post_eps,
+                post_plus_one,
+                has_post_norm,
+            };
+            self.prepare_dispatch(&[r_st, r_bo, r_pp, r_fw, r_pnw], &[r_st, w_part])?;
+            {
+                let dm = self.pipes.dense_moe.as_ref().expect("dense_moe present");
+                let sc = self.ihc_fused_scratch.as_ref().expect("scratch present");
+                let cmd = self.active_cmd.as_mut().expect("active_cmd present");
+                metal_dispatch(
+                    cmd,
+                    &dm.ihc_fused_rmsnorm_s1,
+                    [n_splits as u32, n_tokens as u32, 1],
+                    [128, 1, 1],
+                    &[
+                        (streams, 0),
+                        (block_out, 0),
+                        (prev_post, 0),
+                        (fn_w, 0),
+                        (sc, 0),
+                        (post_norm_w, 0),
+                    ],
+                    &params,
+                );
+            }
+            self.prepare_dispatch(&[r_st, w_part, r_ba, r_sc, r_nw], &[w_oh, w_op, w_on])?;
+            {
+                let dm = self.pipes.dense_moe.as_ref().expect("dense_moe present");
+                let sc = self.ihc_fused_scratch.as_ref().expect("scratch present");
+                let cmd = self.active_cmd.as_mut().expect("active_cmd present");
+                metal_dispatch(
+                    cmd,
+                    &dm.ihc_fused_rmsnorm_s2,
+                    [n_tokens as u32, 1, 1],
+                    [256, 1, 1],
+                    &[
+                        (streams, 0),
+                        (sc, 0),
+                        (base, 0),
+                        (scale, 0),
+                        (out_hidden, 0),
+                        (out_post, 0),
+                        (norm_w, 0),
+                        (out_normed, 0),
+                    ],
+                    &params,
+                );
+            }
+        } else {
+            let params = IhcFusedRmsNormParams {
+                n_tokens: n_tokens as u32,
+                num_streams: 4,
+                dim: dim as u32,
+                rms_eps,
+                hc_eps,
+                hc_mag,
+                norm_eps,
+                plus_one,
+                n_splits: 1,
+                post_eps,
+                post_plus_one,
+                has_post_norm,
+            };
+            self.prepare_dispatch(
+                &[r_st, r_bo, r_pp, r_fw, r_ba, r_sc, r_nw, r_pnw],
+                &[r_st, w_oh, w_op, w_on],
+            )?;
+            let dm = self.pipes.dense_moe.as_ref().expect("dense_moe present");
+            let cmd = self.active_cmd.as_mut().expect("active_cmd present");
+            metal_dispatch(
+                cmd,
+                &dm.ihc_fused_rmsnorm,
+                [n_tokens as u32, 1, 1],
+                [512, 1, 1],
+                &[
+                    (streams, 0),
+                    (block_out, 0),
+                    (prev_post, 0),
+                    (fn_w, 0),
+                    (base, 0),
+                    (scale, 0),
+                    (out_hidden, 0),
+                    (out_post, 0),
+                    (norm_w, 0),
+                    (out_normed, 0),
+                    (post_norm_w, 0),
+                ],
+                &params,
+            );
+        }
+        if self.op_profile.is_some() {
+            self.profile_flush(&format!("ihc_fused_rmsnorm[m={n_tokens}]"))?;
+        }
+        Ok(true)
     }
 
     fn mistral5_wide_residual(&mut self, args: WideResidualArgs<'_, Self::Buf>) -> Result<()> {

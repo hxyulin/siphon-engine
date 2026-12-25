@@ -606,6 +606,27 @@ impl<B: DeviceBuffer> Dfly2UnifiedState<B> {
             )?;
 
             let mla = &lw.mla;
+            // Concurrent Wave 1: launch `gate_proj`, `kv_a_proj_with_mqa`, and `q_a_proj`
+            // together (all read `self.normed` only, disjoint outputs) so Metal 4's concurrent
+            // encoder overlaps small-N `q_a`/`kv_a` with `gate_proj`!
+            if let Some(ref wg) = mla.gate_proj {
+                let _ = driver.linear(
+                    BufSlice::full(&self.normed),
+                    wg,
+                    BufSlice::full(&self.d_gate),
+                    b,
+                    false,
+                    lctx,
+                )?;
+            }
+            let _ = driver.linear(
+                BufSlice::full(&self.normed),
+                &mla.kv_a_proj_with_mqa,
+                BufSlice::full(&self.d_kv_a),
+                b,
+                false,
+                lctx,
+            )?;
             if let (Some(qr), Some(qa), Some(qn)) = (
                 cfg.q_lora_rank,
                 mla.q_a_proj.as_ref(),
@@ -648,16 +669,8 @@ impl<B: DeviceBuffer> Dfly2UnifiedState<B> {
                 )?;
             }
 
-            // Project draft block's compressed KV latents, copy target KV async, and fuse KV norm +
-            // interleaved RoPE + Q_rot directly on GPU (ZERO `copy_dtoh`, ZERO `copy_htod`!).
-            let _ = driver.linear(
-                BufSlice::full(&self.normed),
-                &mla.kv_a_proj_with_mqa,
-                BufSlice::full(&self.d_kv_a),
-                b,
-                false,
-                lctx,
-            )?;
+            // Copy target KV async and fuse KV norm + interleaved RoPE + Q_rot directly on GPU
+            // (ZERO `copy_dtoh`, ZERO `copy_htod`!).
             driver.copy_dtod(
                 target_kv_buf,
                 global_base * latent_dim * 2,
@@ -757,15 +770,7 @@ impl<B: DeviceBuffer> Dfly2UnifiedState<B> {
                 0,
                 &vc_a,
             )?;
-            if let Some(ref wg) = mla.gate_proj {
-                let _ = driver.linear(
-                    BufSlice::full(&self.normed),
-                    wg,
-                    BufSlice::full(&self.d_gate),
-                    b,
-                    false,
-                    lctx,
-                )?;
+            if mla.gate_proj.is_some() {
                 let n_elems = (b * n_q * cfg.v_head_dim) as u32;
                 let mut ga = KernelArgs::new();
                 ga.buf(&self.d_attn)
@@ -798,22 +803,32 @@ impl<B: DeviceBuffer> Dfly2UnifiedState<B> {
                 )?;
             }
             if let Some(ref pn) = lw.post_attn_norm {
-                launch_rmsnorm(
-                    driver,
+                if !driver.try_launch_rmsnorm_add_inplace(
                     BufSlice::full(&self.sub_out),
                     pn,
-                    &self.normed,
+                    BufSlice::full(&self.hidden),
                     eps,
                     h,
                     b,
                     0,
-                )?;
-                launch_add_inplace(
-                    driver,
-                    BufSlice::full(&self.hidden),
-                    BufSlice::full(&self.normed),
-                    b * h,
-                )?;
+                )? {
+                    launch_rmsnorm(
+                        driver,
+                        BufSlice::full(&self.sub_out),
+                        pn,
+                        &self.normed,
+                        eps,
+                        h,
+                        b,
+                        0,
+                    )?;
+                    launch_add_inplace(
+                        driver,
+                        BufSlice::full(&self.hidden),
+                        BufSlice::full(&self.normed),
+                        b * h,
+                    )?;
+                }
             } else {
                 launch_add_inplace(
                     driver,
@@ -823,7 +838,7 @@ impl<B: DeviceBuffer> Dfly2UnifiedState<B> {
                 )?;
             }
 
-            // Dense SwiGLU FFN.
+            // Dense SwiGLU FFN (use fused NVFP4 gate+up+SwiGLU when both projections are NVFP4).
             launch_rmsnorm(
                 driver,
                 BufSlice::full(&self.hidden),
@@ -834,35 +849,51 @@ impl<B: DeviceBuffer> Dfly2UnifiedState<B> {
                 b,
                 0,
             )?;
-            let _ = driver.linear(
-                BufSlice::full(&self.normed),
-                &lw.mlp_gate,
-                BufSlice::full(&self.mlp_gate),
-                b,
-                false,
-                lctx,
-            )?;
-            let _ = driver.linear(
-                BufSlice::full(&self.normed),
-                &lw.mlp_up,
-                BufSlice::full(&self.mlp_up),
-                b,
-                false,
-                lctx,
-            )?;
-            let n_ffn = (b * cfg.intermediate_size) as u32;
-            let mut sw = KernelArgs::new();
-            sw.buf(&self.mlp_gate)
-                .buf(&self.mlp_up)
-                .buf(&self.mlp_act)
-                .u32(n_ffn);
-            driver.launch_kernel(
-                KernelId::SwigluBf16,
-                [n_ffn.div_ceil(256), 1, 1],
-                [256, 1, 1],
-                0,
-                &sw,
-            )?;
+            let fused_gu = if let (LinearWeight::Nvfp4(wg), LinearWeight::Nvfp4(wu)) =
+                (&lw.mlp_gate, &lw.mlp_up)
+            {
+                driver.linear_nvfp4_gate_up_swiglu(
+                    BufSlice::full(&self.normed),
+                    wg,
+                    wu,
+                    BufSlice::full(&self.mlp_act),
+                    b,
+                    lctx,
+                )?
+            } else {
+                false
+            };
+            if !fused_gu {
+                let _ = driver.linear(
+                    BufSlice::full(&self.normed),
+                    &lw.mlp_gate,
+                    BufSlice::full(&self.mlp_gate),
+                    b,
+                    false,
+                    lctx,
+                )?;
+                let _ = driver.linear(
+                    BufSlice::full(&self.normed),
+                    &lw.mlp_up,
+                    BufSlice::full(&self.mlp_up),
+                    b,
+                    false,
+                    lctx,
+                )?;
+                let n_ffn = (b * cfg.intermediate_size) as u32;
+                let mut sw = KernelArgs::new();
+                sw.buf(&self.mlp_gate)
+                    .buf(&self.mlp_up)
+                    .buf(&self.mlp_act)
+                    .u32(n_ffn);
+                driver.launch_kernel(
+                    KernelId::SwigluBf16,
+                    [n_ffn.div_ceil(256), 1, 1],
+                    [256, 1, 1],
+                    0,
+                    &sw,
+                )?;
+            }
             let _ = driver.linear(
                 BufSlice::full(&self.mlp_act),
                 &lw.mlp_down,
@@ -872,22 +903,32 @@ impl<B: DeviceBuffer> Dfly2UnifiedState<B> {
                 lctx,
             )?;
             if let Some(ref pn) = lw.post_ffn_norm {
-                launch_rmsnorm(
-                    driver,
+                if !driver.try_launch_rmsnorm_add_inplace(
                     BufSlice::full(&self.sub_out),
                     pn,
-                    &self.normed,
+                    BufSlice::full(&self.hidden),
                     eps,
                     h,
                     b,
                     0,
-                )?;
-                launch_add_inplace(
-                    driver,
-                    BufSlice::full(&self.hidden),
-                    BufSlice::full(&self.normed),
-                    b * h,
-                )?;
+                )? {
+                    launch_rmsnorm(
+                        driver,
+                        BufSlice::full(&self.sub_out),
+                        pn,
+                        &self.normed,
+                        eps,
+                        h,
+                        b,
+                        0,
+                    )?;
+                    launch_add_inplace(
+                        driver,
+                        BufSlice::full(&self.hidden),
+                        BufSlice::full(&self.normed),
+                        b * h,
+                    )?;
+                }
             } else {
                 launch_add_inplace(
                     driver,
@@ -1064,35 +1105,52 @@ impl<B: DeviceBuffer> Dfly2UnifiedState<B> {
                             0,
                             &ea,
                         )?;
-                        let _ = driver.linear(
-                            BufSlice::full(&self.lc_in),
-                            &lc.gate_proj,
-                            BufSlice::full(&self.lc_gate),
-                            1,
-                            false,
-                            lctx,
-                        )?;
-                        let _ = driver.linear(
-                            BufSlice::full(&self.lc_in),
-                            &lc.up_proj,
-                            BufSlice::full(&self.lc_up),
-                            1,
-                            false,
-                            lctx,
-                        )?;
-                        let n_lc = lc.inter_dim as u32;
-                        let mut sw = KernelArgs::new();
-                        sw.buf(&self.lc_gate)
-                            .buf(&self.lc_up)
-                            .buf(&self.lc_act)
-                            .u32(n_lc);
-                        driver.launch_kernel(
-                            KernelId::SwigluBf16,
-                            [n_lc.div_ceil(256), 1, 1],
-                            [256, 1, 1],
-                            0,
-                            &sw,
-                        )?;
+                        let fused_lc_gu =
+                            if let (LinearWeight::Nvfp4(wg), LinearWeight::Nvfp4(wu)) =
+                                (&lc.gate_proj, &lc.up_proj)
+                            {
+                                driver.linear_nvfp4_gate_up_swiglu(
+                                    BufSlice::full(&self.lc_in),
+                                    wg,
+                                    wu,
+                                    BufSlice::full(&self.lc_act),
+                                    1,
+                                    lctx,
+                                )?
+                            } else {
+                                false
+                            };
+                        if !fused_lc_gu {
+                            let _ = driver.linear(
+                                BufSlice::full(&self.lc_in),
+                                &lc.gate_proj,
+                                BufSlice::full(&self.lc_gate),
+                                1,
+                                false,
+                                lctx,
+                            )?;
+                            let _ = driver.linear(
+                                BufSlice::full(&self.lc_in),
+                                &lc.up_proj,
+                                BufSlice::full(&self.lc_up),
+                                1,
+                                false,
+                                lctx,
+                            )?;
+                            let n_lc = lc.inter_dim as u32;
+                            let mut sw = KernelArgs::new();
+                            sw.buf(&self.lc_gate)
+                                .buf(&self.lc_up)
+                                .buf(&self.lc_act)
+                                .u32(n_lc);
+                            driver.launch_kernel(
+                                KernelId::SwigluBf16,
+                                [n_lc.div_ceil(256), 1, 1],
+                                [256, 1, 1],
+                                0,
+                                &sw,
+                            )?;
+                        }
                         let _ = driver.linear(
                             BufSlice::full(&self.lc_act),
                             &lc.down_proj,
@@ -1197,35 +1255,52 @@ impl<B: DeviceBuffer> Dfly2UnifiedState<B> {
                         )?;
                         driver.copy_dtod(&self.normed, k * h * 2, &mut self.lc_in, 0, h * 2)?;
                         driver.copy_dtod(&self.corr_out, 0, &mut self.lc_in, h * 2, h * 2)?;
-                        let _ = driver.linear(
-                            BufSlice::full(&self.lc_in),
-                            &lc.gate_proj,
-                            BufSlice::full(&self.lc_gate),
-                            1,
-                            false,
-                            lctx,
-                        )?;
-                        let _ = driver.linear(
-                            BufSlice::full(&self.lc_in),
-                            &lc.up_proj,
-                            BufSlice::full(&self.lc_up),
-                            1,
-                            false,
-                            lctx,
-                        )?;
-                        let n_lc = lc.inter_dim as u32;
-                        let mut sw = KernelArgs::new();
-                        sw.buf(&self.lc_gate)
-                            .buf(&self.lc_up)
-                            .buf(&self.lc_act)
-                            .u32(n_lc);
-                        driver.launch_kernel(
-                            KernelId::SwigluBf16,
-                            [n_lc.div_ceil(256), 1, 1],
-                            [256, 1, 1],
-                            0,
-                            &sw,
-                        )?;
+                        let fused_lc_gu =
+                            if let (LinearWeight::Nvfp4(wg), LinearWeight::Nvfp4(wu)) =
+                                (&lc.gate_proj, &lc.up_proj)
+                            {
+                                driver.linear_nvfp4_gate_up_swiglu(
+                                    BufSlice::full(&self.lc_in),
+                                    wg,
+                                    wu,
+                                    BufSlice::full(&self.lc_act),
+                                    1,
+                                    lctx,
+                                )?
+                            } else {
+                                false
+                            };
+                        if !fused_lc_gu {
+                            let _ = driver.linear(
+                                BufSlice::full(&self.lc_in),
+                                &lc.gate_proj,
+                                BufSlice::full(&self.lc_gate),
+                                1,
+                                false,
+                                lctx,
+                            )?;
+                            let _ = driver.linear(
+                                BufSlice::full(&self.lc_in),
+                                &lc.up_proj,
+                                BufSlice::full(&self.lc_up),
+                                1,
+                                false,
+                                lctx,
+                            )?;
+                            let n_lc = lc.inter_dim as u32;
+                            let mut sw = KernelArgs::new();
+                            sw.buf(&self.lc_gate)
+                                .buf(&self.lc_up)
+                                .buf(&self.lc_act)
+                                .u32(n_lc);
+                            driver.launch_kernel(
+                                KernelId::SwigluBf16,
+                                [n_lc.div_ceil(256), 1, 1],
+                                [256, 1, 1],
+                                0,
+                                &sw,
+                            )?;
+                        }
                         let _ = driver.linear(
                             BufSlice::full(&self.lc_act),
                             &lc.down_proj,

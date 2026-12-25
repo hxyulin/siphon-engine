@@ -153,6 +153,7 @@ pub(super) fn load_stage_checkpoint<A: DeviceAllocator>(
         stage.end_layer,
         engram_max_chunk,
         opts.max_batch.max(1),
+        opts.dense_quant,
     )?;
     let weight_load_secs = t_weights.elapsed().as_secs_f64();
 
@@ -210,6 +211,10 @@ pub(super) fn load_stage_checkpoint<A: DeviceAllocator>(
 
 /// Device-resident weights, KV caches, activation scratch, LoRA state, and optional `DFlash-2`
 /// drafter state held separately from the hardware [`DeviceDriver`] for disjoint borrowing.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent runtime capability and fused-iHC pipeline flags"
+)]
 pub(super) struct DecoderState<B> {
     pub(super) spec: DecoderArchSpec,
     pub(super) stage: StageRange,
@@ -269,6 +274,7 @@ pub(super) struct DecoderState<B> {
     pub(super) ihc_post: B,
     pub(super) ihc_post_alt: B,
     pub(super) ihc_attn_pre_mixed: bool,
+    pub(super) ihc_attn_normed_ready: bool,
     pub(super) mla_q_resid: B,
     pub(super) mla_kv_a: B,
     pub(super) mla_q_abs: B,
@@ -767,6 +773,7 @@ impl<D: DeviceDriver> LaminarDecoderBackend<D> {
             ihc_post,
             ihc_post_alt,
             ihc_attn_pre_mixed: false,
+            ihc_attn_normed_ready: false,
             mla_q_resid,
             mla_kv_a,
             mla_q_abs,
@@ -1150,6 +1157,7 @@ impl<D: DeviceDriver> LaminarDecoderBackend<D> {
         let lctx = LinearCtx::default();
         let mut pre_normed_ready = false;
         st.ihc_attn_pre_mixed = false;
+        st.ihc_attn_normed_ready = false;
         for local_l in 0..st.layers.len() {
             let global_l = st.stage.start_layer + local_l;
             if let Some(ref mut eng) = st.hy41_engram
@@ -1169,6 +1177,7 @@ impl<D: DeviceDriver> LaminarDecoderBackend<D> {
                 }
                 eng.apply_layer(driver, global_l, &mut st.ihc_streams, n_toks, lctx)?;
                 st.ihc_attn_pre_mixed = false;
+                st.ihc_attn_normed_ready = false;
             }
             pre_normed_ready = st.run_single_layer(
                 driver,

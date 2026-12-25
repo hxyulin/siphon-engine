@@ -1386,6 +1386,81 @@ pub trait DeviceDriver: Sized {
         k: usize,
     ) -> Result<()>;
 
+    /// Fused post-block RMSNorm + residual add-inplace: `residual += rmsnorm(x, w)`.
+    /// Returns `Ok(true)` if the backend executed the fused kernel, or `Ok(false)` to fall back
+    /// to separate `RmsNormBf16` + `AddInplaceBf16` launches.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "standard fused RMSNorm+Add buffer and scalar parameter list"
+    )]
+    fn try_launch_rmsnorm_add_inplace(
+        &mut self,
+        x: BufSlice<'_, Self::Buf>,
+        w: &Self::Buf,
+        residual: BufSlice<'_, Self::Buf>,
+        eps: f32,
+        dim: usize,
+        rows: usize,
+        plus_one: u32,
+    ) -> Result<bool> {
+        let _ = (x, w, residual, eps, dim, rows, plus_one);
+        Ok(false)
+    }
+
+    /// Fused Hy4.1 iHC 4-stream optional post-RMSNorm + post-inject + pre-mix + pre-RMSNorm
+    /// (`streams`, `out_hidden`, `out_post`, and `out_normed` in one fused pass / 2-stage split-8).
+    /// Returns `Ok(true)` if executed; `Ok(false)` falls back to separate `RmsNormBf16` +
+    /// `IhcPostInjectPreMixBf16` + `RmsNormBf16`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "fused double-norm iHC binds all 11 buffers and scalar args"
+    )]
+    fn try_launch_ihc_post_inject_pre_mix_rmsnorm(
+        &mut self,
+        streams: &Self::Buf,
+        block_out: &Self::Buf,
+        prev_post: &Self::Buf,
+        fn_w: &Self::Buf,
+        base: &Self::Buf,
+        scale: &Self::Buf,
+        out_hidden: &Self::Buf,
+        out_post: &Self::Buf,
+        norm_w: &Self::Buf,
+        out_normed: &Self::Buf,
+        post_norm: Option<(&Self::Buf, f32, u32)>,
+        n_tokens: usize,
+        num_streams: usize,
+        dim: usize,
+        rms_eps: f32,
+        hc_eps: f32,
+        hc_mag: f32,
+        norm_eps: f32,
+        plus_one: u32,
+    ) -> Result<bool> {
+        let _ = (
+            streams,
+            block_out,
+            prev_post,
+            fn_w,
+            base,
+            scale,
+            out_hidden,
+            out_post,
+            norm_w,
+            out_normed,
+            post_norm,
+            n_tokens,
+            num_streams,
+            dim,
+            rms_eps,
+            hc_eps,
+            hc_mag,
+            norm_eps,
+            plus_one,
+        );
+        Ok(false)
+    }
+
     /// BF16 GEMM (used by `DFlash-2` BF16 projections and general BF16 fallback).
     fn gemm_bf16(
         &mut self,
