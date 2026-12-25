@@ -288,6 +288,11 @@ pub(super) struct DecoderState<B> {
     pub(super) hy41_expert_cache: Option<Int4G128ExpertSlruCache<B>>,
     pub(super) last_chunk_normed: Vec<u8>,
     pub(super) last_anchor_hidden: Vec<Vec<u8>>,
+    /// Device-resident `[rows, H]` BF16 copy of `final_norm` output from the most recent chunk
+    /// (zero-sync GPU handoff to `DFly2.1` without breaking the target command buffer before `lm_head`).
+    pub(super) last_chunk_normed_gpu: Option<B>,
+    /// Device-resident per-slot `[H]` BF16 anchor hidden state for `DFly2.1`.
+    pub(super) last_anchor_hidden_gpu: Vec<B>,
     pub(super) lora: Option<DeviceLoraState<B>>,
     pub(super) lora_token_mask: Option<Vec<bool>>,
     pub(super) can_use_decode_graph: bool,
@@ -593,6 +598,19 @@ impl<D: DeviceDriver> LaminarDecoderBackend<D> {
         };
         let host_argmax_ids = vec![0u32; scratch.logit_rows];
 
+        let last_chunk_normed_gpu = if dfly2.is_some() {
+            Some(driver.alloc_zeros((8 * spec.hidden * 2).max(16))?)
+        } else {
+            None
+        };
+        let last_anchor_hidden_gpu = if dfly2.is_some() {
+            (0..max_batch)
+                .map(|_| driver.alloc_zeros((spec.hidden * 2).max(16)))
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            Vec::new()
+        };
+
         driver.sync()?;
         eprintln!(
             "[{}] loaded `{}` ({} layers, stage {}..{}, hidden={}, vocab={}, kv={:?}, cap={}, weights={:.2} GiB in {:.2}s, total {:.2}s)",
@@ -696,6 +714,8 @@ impl<D: DeviceDriver> LaminarDecoderBackend<D> {
             hy41_expert_cache,
             last_chunk_normed: Vec::new(),
             last_anchor_hidden: vec![Vec::new(); max_batch],
+            last_chunk_normed_gpu,
+            last_anchor_hidden_gpu,
             lora,
             lora_token_mask: None,
             can_use_decode_graph,
@@ -1559,28 +1579,30 @@ impl<B: DeviceBuffer> DecoderState<B> {
 
         if self.dfly2.is_some() {
             let bytes = rows * h * 2;
-            self.last_chunk_normed.resize(bytes, 0u8);
-            driver.copy_dtoh(
-                lm_in_slice.buf,
-                lm_in_slice.offset,
-                &mut self.last_chunk_normed,
-            )?;
+            let need_grow = self
+                .last_chunk_normed_gpu
+                .as_ref()
+                .is_none_or(|b| b.byte_len() < bytes);
+            if need_grow {
+                self.last_chunk_normed_gpu = Some(driver.alloc_zeros(bytes.next_power_of_two())?);
+            }
+            if let Some(ref mut dst_chunk) = self.last_chunk_normed_gpu {
+                driver.copy_dtod(lm_in_slice.buf, lm_in_slice.offset, dst_chunk, 0, bytes)?;
+            }
             match kv_mode {
                 DecoderKvAddressing::SingleSlot { slot, .. } => {
-                    if slot < self.last_anchor_hidden.len() {
-                        let last_off = (rows - 1) * h * 2;
-                        self.last_anchor_hidden[slot].clear();
-                        self.last_anchor_hidden[slot]
-                            .extend_from_slice(&self.last_chunk_normed[last_off..last_off + h * 2]);
+                    if let Some(dst) = self.last_anchor_hidden_gpu.get_mut(slot) {
+                        let last_off = lm_in_slice.offset + (rows - 1) * h * 2;
+                        driver.copy_dtod(lm_in_slice.buf, last_off, dst, 0, h * 2)?;
                     }
                 }
                 DecoderKvAddressing::BatchedSlots { slots, .. } => {
                     for (r, &slot) in slots.iter().enumerate() {
-                        if r < rows && slot < self.last_anchor_hidden.len() {
-                            let off = r * h * 2;
-                            self.last_anchor_hidden[slot].clear();
-                            self.last_anchor_hidden[slot]
-                                .extend_from_slice(&self.last_chunk_normed[off..off + h * 2]);
+                        if r < rows
+                            && let Some(dst) = self.last_anchor_hidden_gpu.get_mut(slot)
+                        {
+                            let off = lm_in_slice.offset + r * h * 2;
+                            driver.copy_dtod(lm_in_slice.buf, off, dst, 0, h * 2)?;
                         }
                     }
                 }
@@ -1752,6 +1774,9 @@ impl<D: DeviceDriver> DecoderBackend for LaminarDecoderBackend<D> {
         pos_anchor: usize,
         global_base: usize,
         anchor_tok: u32,
+        sampling: &siphon::SamplingParams,
+        rng: &mut u64,
+        need_logits: bool,
     ) -> Result<super::Dfly2DraftOutput> {
         let st = &mut self.state;
         let dfly = st
@@ -1770,6 +1795,7 @@ impl<D: DeviceDriver> DecoderBackend for LaminarDecoderBackend<D> {
             .last_anchor_hidden
             .get(slot)
             .map_or(&[][..], Vec::as_slice);
+        let anchor_h_gpu = st.last_anchor_hidden_gpu.get(slot);
         let has_host_offload = st.hy41_expert_cache.is_some();
         dfly.draft_block(
             &mut self.driver,
@@ -1777,17 +1803,28 @@ impl<D: DeviceDriver> DecoderBackend for LaminarDecoderBackend<D> {
             lm_head,
             &st.kv,
             anchor_h,
+            anchor_h_gpu,
             slot,
             pos_anchor,
             global_base,
             anchor_tok,
             has_host_offload,
+            sampling,
+            rng,
+            need_logits,
         )
     }
 
     fn commit_dfly2_anchor(&mut self, slot: usize, accepted_row: usize) {
         let h = self.state.spec.hidden;
         let off = accepted_row * h * 2;
+        if let (Some(src_chunk), Some(dst_anchor)) = (
+            self.state.last_chunk_normed_gpu.as_ref(),
+            self.state.last_anchor_hidden_gpu.get_mut(slot),
+        ) && off + h * 2 <= src_chunk.byte_len()
+        {
+            let _ = self.driver.copy_dtod(src_chunk, off, dst_anchor, 0, h * 2);
+        }
         if slot < self.state.last_anchor_hidden.len()
             && off + h * 2 <= self.state.last_chunk_normed.len()
         {
@@ -1801,15 +1838,21 @@ impl<D: DeviceDriver> DecoderBackend for LaminarDecoderBackend<D> {
                     last_topk,
                     last_chunk_topk,
                     last_chunk_topk_width,
+                    last_chunk_topk_gpu_row,
                     ..
                 } = cache
-                    && slot < last_chunk_topk.len()
                 {
-                    let w = last_chunk_topk_width[slot];
-                    if w > 0 && (accepted_row + 1) * w <= last_chunk_topk[slot].len() {
-                        let row = &last_chunk_topk[slot][accepted_row * w..(accepted_row + 1) * w];
-                        last_topk[slot].clear();
-                        last_topk[slot].extend_from_slice(row);
+                    if slot < last_chunk_topk_gpu_row.len() {
+                        last_chunk_topk_gpu_row[slot] = accepted_row;
+                    }
+                    if slot < last_chunk_topk.len() {
+                        let w = last_chunk_topk_width[slot];
+                        if w > 0 && (accepted_row + 1) * w <= last_chunk_topk[slot].len() {
+                            let row =
+                                &last_chunk_topk[slot][accepted_row * w..(accepted_row + 1) * w];
+                            last_topk[slot].clear();
+                            last_topk[slot].extend_from_slice(row);
+                        }
                     }
                 }
             }

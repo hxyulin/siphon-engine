@@ -1087,10 +1087,29 @@ impl<B: DecoderBackend> DecoderBackend for HybridDecoderBackend<B> {
         pos_anchor: usize,
         global_base: usize,
         anchor_tok: u32,
+        sampling: &siphon::SamplingParams,
+        rng: &mut u64,
+        need_logits: bool,
     ) -> Result<super::Dfly2DraftOutput> {
         match self {
-            Self::Native(b) => b.draft_dfly2_block(slot, pos_anchor, global_base, anchor_tok),
-            Self::DeepSeekV41(d) => d.draft_dfly2_block(slot, pos_anchor, global_base, anchor_tok),
+            Self::Native(b) => b.draft_dfly2_block(
+                slot,
+                pos_anchor,
+                global_base,
+                anchor_tok,
+                sampling,
+                rng,
+                need_logits,
+            ),
+            Self::DeepSeekV41(d) => d.draft_dfly2_block(
+                slot,
+                pos_anchor,
+                global_base,
+                anchor_tok,
+                sampling,
+                rng,
+                need_logits,
+            ),
         }
     }
 

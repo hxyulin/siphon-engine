@@ -91,7 +91,7 @@ pub use self::rdma::{
 };
 #[cfg(target_os = "linux")]
 pub use self::rocm::{GenericRocmDecoderModel, RocmDecoderBackend};
-pub use self::spec_adapter::Dflash2EngineDrafter;
+pub use self::spec_adapter::{Dflash2EngineDrafter, Dfly2EngineDrafter};
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub use self::tp_cuda::{GenericTpCudaDecoderModel, TpCudaDecoderBackend};
 pub use self::transport::{
@@ -393,12 +393,19 @@ pub trait DecoderBackend {
     }
 
     /// Runs one `DFly2.1` parallel block draft round for `slot` anchored at `(pos_anchor, anchor_tok)`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "DFly2.1 draft round takes slot addressing, anchor token, sampling params, RNG, and logits toggle"
+    )]
     fn draft_dfly2_block(
         &mut self,
         _slot: usize,
         _pos_anchor: usize,
         _global_base: usize,
         _anchor_tok: u32,
+        _sampling: &SamplingParams,
+        _rng: &mut u64,
+        _need_logits: bool,
     ) -> Result<Dfly2DraftOutput> {
         bail!("draft_dfly2_block called on backend without an attached DFly2.1 drafter")
     }
@@ -1123,25 +1130,56 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
         slot: usize,
         anchor_tok: u32,
     ) -> Result<(Dflash2StepResult, Dfly2DraftOutput)> {
+        let mut rng = 0u64;
+        self.step_dfly2_slot(slot, anchor_tok, &SamplingParams::GREEDY, &mut rng)
+    }
+
+    /// Runs one `DFly2.1` KV-share / Index-share speculative draft + lossless verify + rollback
+    /// round on slot 0 (exact greedy when `sampling.temperature <= 0.0`, lossless coupled
+    /// full-vocabulary rejection sampling when `sampling.temperature > 0.0`).
+    pub fn step_dfly2(
+        &mut self,
+        anchor_tok: u32,
+        sampling: &SamplingParams,
+        rng: &mut u64,
+    ) -> Result<(Dflash2StepResult, Dfly2DraftOutput)> {
+        self.step_dfly2_slot(0, anchor_tok, sampling, rng)
+    }
+
+    /// Runs one `DFly2.1` speculative draft + lossless verify + rollback round on `slot`.
+    pub fn step_dfly2_slot(
+        &mut self,
+        slot: usize,
+        anchor_tok: u32,
+        sampling: &SamplingParams,
+        rng: &mut u64,
+    ) -> Result<(Dflash2StepResult, Dfly2DraftOutput)> {
         let blk_size = self
             .backend
             .dfly2_spec()
             .ok_or_else(|| {
-                anyhow::anyhow!("step_dfly2_greedy called without an attached DFly2.1 drafter")
+                anyhow::anyhow!("step_dfly2_slot called without an attached DFly2.1 drafter")
             })?
             .block_size;
         let pos0 = self.slots[slot].pos;
         ensure!(
             pos0 > 0,
-            "step_dfly2_greedy requires a prefilled context (pos0 > 0)"
+            "step_dfly2_slot requires a prefilled context (pos0 > 0)"
         );
         self.slots.ensure_slot_growth(slot, blk_size)?;
         let global_base = self.slots[slot].global_base;
         let global_limit = self.slots[slot].global_limit();
+        let greedy = sampling.temperature <= 0.0;
 
-        let draft = self
-            .backend
-            .draft_dfly2_block(slot, pos0 - 1, global_base, anchor_tok)?;
+        let draft = self.backend.draft_dfly2_block(
+            slot,
+            pos0 - 1,
+            global_base,
+            anchor_tok,
+            sampling,
+            rng,
+            !greedy,
+        )?;
         let mut verify_toks = Vec::with_capacity(1 + draft.draft_tokens.len());
         verify_toks.push(anchor_tok);
         verify_toks.extend_from_slice(&draft.draft_tokens);
@@ -1157,10 +1195,33 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
             },
             true,
             true,
-            true,
+            greedy,
         )?;
-        let target_argmax = self.backend.read_argmax(verify_len)?;
-        let outcome = verify_dflash2_greedy(&draft.draft_tokens, &target_argmax);
+        let outcome = if greedy {
+            let target_argmax = self.backend.read_argmax(verify_len)?;
+            verify_dflash2_greedy(&draft.draft_tokens, &target_argmax)
+        } else {
+            let target_logits = self.backend.read_logits(verify_len)?;
+            let vocab = self.spec.vocab;
+            let k = draft.draft_tokens.len();
+            let draft_rows: Option<Vec<Vec<f32>>> = if draft.draft_logits.len() >= k * vocab {
+                Some(
+                    (0..k)
+                        .map(|i| draft.draft_logits[i * vocab..(i + 1) * vocab].to_vec())
+                        .collect(),
+                )
+            } else {
+                None
+            };
+            crate::spec_session::verify_full_vocab_coupled(
+                &target_logits,
+                vocab,
+                &draft.draft_tokens,
+                draft_rows.as_deref(),
+                sampling,
+                rng,
+            )
+        };
         let n_commit = outcome.committed_tokens;
         self.backend.commit_dfly2_anchor(slot, n_commit - 1);
         self.slots[slot].pos = pos0 + n_commit;
@@ -1530,7 +1591,7 @@ impl<B: DecoderBackend> BatchModel for GenericDecoderEngine<B> {
     }
 
     fn has_spec(&self) -> bool {
-        self.has_dflash()
+        self.has_dflash() || self.has_dfly2()
     }
 
     fn make_sampling(&self, sampling: SamplingParams) -> Result<Self::Sampling> {
@@ -1629,7 +1690,7 @@ impl<B: DecoderBackend> BatchModel for GenericDecoderEngine<B> {
     }
 
     fn solo_spec_any_slot(&self) -> bool {
-        self.has_dflash()
+        self.has_dflash() || self.has_dfly2()
     }
 
     fn spec_step_solo(
@@ -1639,7 +1700,7 @@ impl<B: DecoderBackend> BatchModel for GenericDecoderEngine<B> {
         max_remaining: usize,
         sampling: Self::Sampling,
     ) -> Result<SpecStepOutput> {
-        if max_remaining <= 1 || !self.has_dflash() {
+        if max_remaining <= 1 || (!self.has_dflash() && !self.has_dfly2()) {
             let toks = self.step_batch_tokens(&[slot], &[token], &[sampling])?;
             return Ok(SpecStepOutput {
                 tokens: toks,
@@ -1647,7 +1708,19 @@ impl<B: DecoderBackend> BatchModel for GenericDecoderEngine<B> {
             });
         }
         let mut rng = self.slots[slot].rng_state;
-        let round = self.step_dflash2_slot(slot, token, &sampling, &mut rng)?;
+        let round = if self.has_dfly2() {
+            let blk = self.backend.dfly2_spec().map_or(2, |s| s.block_size);
+            if self.slots[slot].pos == 0 || self.slots.ensure_slot_growth(slot, blk).is_err() {
+                let toks = self.step_batch_tokens(&[slot], &[token], &[sampling])?;
+                return Ok(SpecStepOutput {
+                    tokens: toks,
+                    drafted: 0,
+                });
+            }
+            self.step_dfly2_slot(slot, token, &sampling, &mut rng)?.0
+        } else {
+            self.step_dflash2_slot(slot, token, &sampling, &mut rng)?
+        };
         self.slots[slot].rng_state = rng;
         Ok(SpecStepOutput {
             tokens: round.emitted,

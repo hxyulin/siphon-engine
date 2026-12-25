@@ -817,7 +817,11 @@ fn build_engram_emb_bf16(
             byte_len,
         } => {
             let mut buf = vec![0u8; lookups.len() * row_bytes];
-            let workers = 4usize.min(lookups.len().max(1));
+            // Single-token decode uses 4 workers/layer (16 total across 4 layers); multi-token
+            // speculative verify & prefill scale to 16 workers/layer (64 concurrent NVMe preads)
+            // so M=6 verify Engram stays ~1 ms instead of 3-7 ms.
+            let max_workers = if n_toks > 1 { 16usize } else { 4usize };
+            let workers = max_workers.min(lookups.len().max(1));
             let chunk_rows = lookups.len().div_ceil(workers);
             std::thread::scope(|scope| {
                 let mut handles = Vec::with_capacity(workers);

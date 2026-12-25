@@ -220,6 +220,9 @@ struct GenericMetalPipelines {
     moe_int4_g128_gate_up_swiglu_bf16: Option<MetalPipeline>,
     moe_int4_g128_down_combine_bf16: Option<MetalPipeline>,
     dfly_mtp_fusion_bf16: Option<MetalPipeline>,
+    dfly_mtp_slot_add_bf16: Option<MetalPipeline>,
+    dfly_build_draft_idx_i32: Option<MetalPipeline>,
+    dfly_lc_add_argmax_conf_bf16: Option<MetalPipeline>,
     dfly_slot_scale_residual_bf16: Option<MetalPipeline>,
     mla_sparse_kv_share_attn_sink_bf16: Option<MetalPipeline>,
     mla_kv_rope_prep_bf16: Option<MetalPipeline>,
@@ -256,7 +259,7 @@ impl GenericMetalPipelines {
             .weight_precisions
             .contains(&CanonicalWeightPrecision::Nvfp4W4A16);
 
-        let all_specs: [(&str, u32, u32, bool); 56] = [
+        let all_specs: [(&str, u32, u32, bool); 59] = [
             (
                 "laminar_rmsnorm_bf16",
                 0,
@@ -393,6 +396,9 @@ impl GenericMetalPipelines {
             ("laminar_moe_int4_g128_gate_up_swiglu_bf16", 0, 0, false),
             ("laminar_moe_int4_g128_down_combine_bf16", 0, 0, false),
             ("laminar_dfly_mtp_fusion_bf16", 0, 0, false),
+            ("laminar_dfly_mtp_slot_add_bf16", 0, 0, false),
+            ("laminar_dfly_build_draft_idx_i32", 0, 0, false),
+            ("laminar_dfly_lc_add_argmax_conf_bf16", 0, 0, false),
             ("laminar_dfly_slot_scale_residual_bf16", 0, 0, false),
             ("laminar_mla_sparse_kv_share_attn_sink_bf16", 0, 0, false),
             ("laminar_mla_kv_rope_prep_bf16", 0, 0, false),
@@ -501,6 +507,9 @@ impl GenericMetalPipelines {
             moe_int4_g128_gate_up_swiglu_bf16: next(),
             moe_int4_g128_down_combine_bf16: next(),
             dfly_mtp_fusion_bf16: next(),
+            dfly_mtp_slot_add_bf16: next(),
+            dfly_build_draft_idx_i32: next(),
+            dfly_lc_add_argmax_conf_bf16: next(),
             dfly_slot_scale_residual_bf16: next(),
             mla_sparse_kv_share_attn_sink_bf16: next(),
             mla_kv_rope_prep_bf16: next(),
@@ -579,6 +588,9 @@ impl GenericMetalPipelines {
             }
             KernelId::MoeInt4G128DownCombineBf16 => self.moe_int4_g128_down_combine_bf16.as_ref(),
             KernelId::DflyMtpFusionBf16 => self.dfly_mtp_fusion_bf16.as_ref(),
+            KernelId::DflyMtpSlotAddBf16 => self.dfly_mtp_slot_add_bf16.as_ref(),
+            KernelId::DflyBuildDraftIdxI32 => self.dfly_build_draft_idx_i32.as_ref(),
+            KernelId::DflyLcAddArgmaxConfBf16 => self.dfly_lc_add_argmax_conf_bf16.as_ref(),
             KernelId::DflySlotScaleResidualBf16 => self.dfly_slot_scale_residual_bf16.as_ref(),
             KernelId::MlaSparseKvShareAttnSinkBf16 => {
                 self.mla_sparse_kv_share_attn_sink_bf16.as_ref()
@@ -747,6 +759,14 @@ pub struct MetalDriver {
     dirty_writes: Vec<MetalBufRange>,
     dirty_all: bool,
     moe_dn_tmp: Option<MetalBuffer>,
+}
+
+impl Drop for MetalDriver {
+    fn drop(&mut self) {
+        // Flush any open command encoder BEFORE `self.dev` drops its underlying Metal device/mutex.
+        let _ = self.flush_cmd();
+        self.active_cmd = None;
+    }
 }
 
 impl MetalDriver {

@@ -787,6 +787,9 @@ pub struct Dfly2Weights<B> {
     /// Per-slot residual MTP fusion gates (`[gate, gate1, gate2]` in FP32 on host for `fuse012` /
     /// `slot0` modes). When `Some`, `hidden[s] = emb[s] + slot_gate[s] * eh_proj(enorm(E(a))::hnorm(h))`.
     pub mtp_slot_gates: Option<Vec<Vec<f32>>>,
+    /// Device-resident flattened `[n_gated, H]` FP32 copy of `mtp_slot_gates` for zero-sync GPU
+    /// `laminar_dfly_mtp_slot_add_bf16`.
+    pub mtp_slot_gates_gpu: Option<(B, usize)>,
     /// MTP fusion projection (`[H, 2*H]`).
     pub eh_proj: LinearWeight<B>,
     /// Draft MLA + SwiGLU layers.
@@ -805,6 +808,9 @@ pub struct Dfly2Weights<B> {
     pub conf_w: B,
     /// Host FP32 confidence head weight (`[H]` or `[H + lc_rank]`) for `confidence_head.proj`.
     pub conf_w_f32: Vec<f32>,
+    /// Device-resident FP32 confidence head weight (`[H + lc_rank]`) for zero-sync GPU
+    /// `laminar_dfly_lc_add_argmax_conf_bf16`.
+    pub conf_w_full_gpu: B,
     /// Confidence head scalar bias (`f32`).
     pub conf_bias: f32,
     /// Total device bytes occupied by all drafter weights.
@@ -824,9 +830,16 @@ pub fn load_dfly2_weights<A: DeviceAllocator>(
     cfg: &Dfly2Spec,
 ) -> Result<Dfly2Weights<A::Buf>> {
     let h = cfg.hidden_size;
-    let pfx = index.detect_weight_prefix();
-
-    let bundled_dfly = index.contains(&format!("{pfx}dfly_layers.0.input_layernorm.weight"));
+    let detected_pfx = index.detect_weight_prefix();
+    let (pfx, bundled_dfly) = if index.contains(&format!(
+        "{detected_pfx}dfly_layers.0.input_layernorm.weight"
+    )) {
+        (detected_pfx, true)
+    } else if index.contains("model.dfly_layers.0.input_layernorm.weight") {
+        ("model.", true)
+    } else {
+        (detected_pfx, false)
+    };
     let dfly_pfx = if bundled_dfly {
         format!("{pfx}dfly_layers.")
     } else {
@@ -868,12 +881,14 @@ pub fn load_dfly2_weights<A: DeviceAllocator>(
     } else {
         alloc.upload_bytes(&ones_f32)?
     };
-    let mtp_slot_gates = if index.contains(&format!("{mtp_pfx}.gate")) {
+    let (mtp_slot_gates, mtp_slot_gates_gpu) = if index.contains(&format!("{mtp_pfx}.gate")) {
         let mut gates = Vec::new();
+        let mut flat_bytes = Vec::new();
         for suffix in ["gate", "gate1", "gate2"] {
             let name = format!("{mtp_pfx}.{suffix}");
             if index.contains(&name) {
                 let raw = read_tensor_as_f32_bytes(index, &name, &[&[h]], |v| v)?;
+                flat_bytes.extend_from_slice(&raw);
                 gates.push(
                     raw.as_chunks::<4>()
                         .0
@@ -883,9 +898,15 @@ pub fn load_dfly2_weights<A: DeviceAllocator>(
                 );
             }
         }
-        Some(gates)
+        let n_gated = gates.len();
+        let gpu_buf = if flat_bytes.is_empty() {
+            None
+        } else {
+            Some((alloc.upload_bytes(&flat_bytes)?, n_gated))
+        };
+        (Some(gates), gpu_buf)
     } else {
-        None
+        (None, None)
     };
     let eh_proj = load_weight_matrix(index, alloc, &format!("{mtp_pfx}.eh_proj"), h, 2 * h)?;
 
@@ -1105,7 +1126,7 @@ pub fn load_dfly2_weights<A: DeviceAllocator>(
         alloc.alloc_zeros(cfg.block_size * 4)?
     };
 
-    let (conf_w, conf_w_f32, conf_bias) = if cfg.has_confidence_head {
+    let (conf_w, conf_w_f32, conf_w_full_gpu, conf_bias) = if cfg.has_confidence_head {
         let lc_rank = if cfg.confidence_head_with_lc {
             low_rank_lc
                 .as_ref()
@@ -1139,6 +1160,7 @@ pub fn load_dfly2_weights<A: DeviceAllocator>(
             .iter()
             .map(|c| f32::from_le_bytes(*c))
             .collect();
+        let cw_full_dev = alloc.upload_bytes(&cw_bytes)?;
         let cw_dev = if conf_dim == h {
             alloc.upload_bytes(&cw_bytes)?
         } else {
@@ -1150,9 +1172,14 @@ pub fn load_dfly2_weights<A: DeviceAllocator>(
         } else {
             0.0_f32
         };
-        (cw_dev, cw_f32, cb)
+        (cw_dev, cw_f32, cw_full_dev, cb)
     } else {
-        (alloc.alloc_zeros(h * 4)?, Vec::new(), 0.0_f32)
+        (
+            alloc.alloc_zeros(h * 4)?,
+            Vec::new(),
+            alloc.alloc_zeros(4)?,
+            0.0_f32,
+        )
     };
 
     let total_bytes = enorm.byte_len()
@@ -1179,6 +1206,7 @@ pub fn load_dfly2_weights<A: DeviceAllocator>(
         gate_e,
         gate_h,
         mtp_slot_gates,
+        mtp_slot_gates_gpu,
         eh_proj,
         layers,
         final_norm,
@@ -1188,6 +1216,7 @@ pub fn load_dfly2_weights<A: DeviceAllocator>(
         slot_scale,
         conf_w,
         conf_w_f32,
+        conf_w_full_gpu,
         conf_bias,
         total_bytes,
     })

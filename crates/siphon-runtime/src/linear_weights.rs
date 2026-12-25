@@ -959,6 +959,14 @@ pub enum LayerKvCache<B> {
         last_chunk_topk: Vec<Vec<i32>>,
         /// Per-slot `topk_width` corresponding to `last_chunk_topk[slot]`.
         last_chunk_topk_width: Vec<usize>,
+        /// Optional device-resident per-slot copy of the most recent chunk's `dsa_topk`
+        /// (`[n_toks, topk_width]` i32) so `DFly2.1` builds draft attention indices on GPU with
+        /// ZERO mid-forward host synchronization at `ctx > index_topk`.
+        last_chunk_topk_gpu: Vec<Option<B>>,
+        /// Per-slot selected accepted row inside `last_chunk_topk_gpu[slot]`.
+        last_chunk_topk_gpu_row: Vec<usize>,
+        /// Per-slot flag indicating `ctx <= index_topk` (identity `0..ctx_len` indices on GPU).
+        last_chunk_topk_gpu_identity: Vec<bool>,
     },
 }
 

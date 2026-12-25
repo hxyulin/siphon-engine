@@ -3120,3 +3120,188 @@ fn simulator_hy41_flash_int4_and_dfly21_parity_prefix_batch_rollback() {
         );
     }
 }
+
+/// Verifies bundled `Hy4.1-flash` `DFly2.1` (`fuse012` + `low_rank_lc` + `confidence_head_with_lc`
+/// + `sample_from_anchor` + `own_lm_head` + `causal_block=true`) across:
+/// - Zero-sync GPU kernels (`DflyMtpSlotAddBf16`, `DflyBuildDraftIdxI32`, `DflyLcAddArgmaxConfBf16`)
+/// - CPU vs Metal/CUDA numerical parity on greedy AND coupled stochastic (`temp=0.7`) drafts
+/// - Unified `SpecSession<GenericDecoderEngine, Dfly2EngineDrafter>` & `BatchModel::spec_step_solo`
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end bundled Hy4.1-flash DFly2.1 simulator across CPU, Metal, and CUDA"
+)]
+fn simulator_hy41_bundled_dfly21_low_rank_lc_stochastic_and_serve() {
+    use siphon_runtime::{decoder_engine::Dfly2EngineDrafter, spec_session::SpecSession};
+
+    let target_dir = tempfile::tempdir().expect("hy41 target tempdir");
+    let legacy_dfly_dir = tempfile::tempdir().expect("legacy dfly tempdir");
+    let bundled_dfly_dir = tempfile::tempdir().expect("bundled dfly2 tempdir");
+    common::hy41_sim::write_hy41_flash_int4_and_dfly21_ckpts(
+        target_dir.path(),
+        legacy_dfly_dir.path(),
+    );
+    common::hy41_sim::write_hy41_bundled_dfly21_ckpt(bundled_dfly_dir.path());
+    assert!(Dfly2Spec::is_dfly2_dir(bundled_dfly_dir.path()));
+
+    // Prompt length 12 > index_topk=8 exercises long-context GPU top-K slab & DflyBuildDraftIdxI32!
+    let prompt = [2u32, 7, 13, 19, 25, 31, 37, 43, 49, 55, 61, 67];
+    let mut cpu_oracle =
+        GenericCpuDecoderModel::load(target_dir.path(), 128, 1).expect("load hy41 CPU oracle");
+    let (_ref_logits, ref_tokens) = capture_cpu_oracle(&mut cpu_oracle, &prompt, 8);
+
+    // 1. CPU bundled DFly2.1 greedy equivalence + coupled stochastic + BatchModel::spec_step_solo.
+    let cpu_opts = DecoderLoadOptions::bf16(128, 1).with_dflash(Some(bundled_dfly_dir.path()));
+    let mut cpu_df = GenericCpuDecoderModel::load_with_options(target_dir.path(), cpu_opts)
+        .expect("load hy41+bundled-DFly2.1 CPU");
+    assert!(cpu_df.has_spec());
+    assert!(cpu_df.solo_spec_any_slot());
+    let cpu_greedy_draft = verify_dfly2_greedy_equivalence(
+        "hy_v4_flash+bundled-DFly2.1/RustCpu",
+        &mut cpu_df,
+        &prompt,
+        &ref_tokens,
+        &mut cpu_oracle,
+    );
+    assert!(cpu_greedy_draft.draft_tokens.len() >= 2);
+
+    // Coupled stochastic draft on CPU (captures full-vocab draft logits for cross-backend parity).
+    let stoch_sampling = SamplingParams {
+        temperature: 0.7,
+        top_p: 0.9,
+        top_k: 40,
+        seed: 0x51C0_DDF1,
+        ..SamplingParams::GREEDY
+    };
+    cpu_df.reset();
+    let first_s = argmax_f32(&cpu_df.prefill(&prompt).expect("cpu stoch prefill"));
+    let mut rng_cpu = stoch_sampling.seed;
+    let (res_cpu_s, cpu_stoch_draft) = cpu_df
+        .step_dfly2(first_s, &stoch_sampling, &mut rng_cpu)
+        .expect("cpu stoch step_dfly2");
+    assert!(!res_cpu_s.emitted.is_empty(), "stochastic round emitted");
+    assert_eq!(
+        cpu_stoch_draft.draft_logits.len(),
+        cpu_stoch_draft.draft_tokens.len() * 128
+    );
+
+    // BatchModel::spec_step_solo (`siphon serve` path!) + SpecSession<Dfly2EngineDrafter>.
+    let first_srv = cpu_df
+        .prefill_slot(0, &prompt, SamplingParams::GREEDY)
+        .expect("serve prefill_slot");
+    let srv_out = cpu_df
+        .spec_step_solo(0, first_srv, 16, SamplingParams::GREEDY)
+        .expect("serve spec_step_solo");
+    assert!(!srv_out.tokens.is_empty(), "serve spec_step_solo emitted");
+    assert!(srv_out.drafted > 0);
+
+    let mut sess = SpecSession::new(cpu_df, Dfly2EngineDrafter)
+        .with_sampling(stoch_sampling, stoch_sampling.seed);
+    let sess_toks = sess
+        .generate(&prompt, 8)
+        .expect("SpecSession DFly2 stochastic generate");
+    assert_eq!(sess_toks.len(), 8);
+    assert!(sess.stats().rounds >= 1);
+
+    // 2. Apple Silicon Metal 4 GPU parity against CPU oracle on bundled DFly2.1!
+    #[cfg(target_os = "macos")]
+    {
+        let m_opts = DecoderLoadOptions::bf16(128, 1).with_dflash(Some(bundled_dfly_dir.path()));
+        let mut metal_df =
+            siphon_runtime::decoder_engine::GenericMetalDecoderModel::load_with_options(
+                target_dir.path(),
+                m_opts,
+            )
+            .expect("load hy41+bundled-DFly2.1 Metal");
+        assert!(metal_df.has_spec());
+        let metal_greedy_draft = verify_dfly2_greedy_equivalence(
+            "hy_v4_flash+bundled-DFly2.1/Metal",
+            &mut metal_df,
+            &prompt,
+            &ref_tokens,
+            &mut cpu_oracle,
+        );
+        let conf_diff = max_abs_diff(
+            &cpu_greedy_draft.confidences,
+            &metal_greedy_draft.confidences,
+        );
+        assert!(
+            conf_diff < 5e-2,
+            "[hy_v4_flash+bundled-DFly2.1/Metal] confidence diverged from CPU (max_diff={conf_diff:.5})"
+        );
+        // Stochastic full-vocab draft logits parity vs CPU!
+        metal_df.reset();
+        let first_m = argmax_f32(&metal_df.prefill(&prompt).expect("metal stoch prefill"));
+        let mut rng_m = stoch_sampling.seed;
+        let (_res_m, metal_stoch_draft) = metal_df
+            .step_dfly2(first_m, &stoch_sampling, &mut rng_m)
+            .expect("metal stoch step_dfly2");
+        assert_eq!(
+            metal_stoch_draft.draft_logits.len(),
+            metal_stoch_draft.draft_tokens.len() * 128
+        );
+        // Compare slot-0 full-vocab draft logits (before any autoregressive token tie-break).
+        let slot0_diff = max_abs_diff(
+            &cpu_stoch_draft.draft_logits[..128],
+            &metal_stoch_draft.draft_logits[..128],
+        );
+        assert!(
+            slot0_diff < 1.2e-1,
+            "[hy_v4_flash+bundled-DFly2.1/Metal] slot-0 LC draft logits diverged from CPU (max_diff={slot0_diff:.5})"
+        );
+        // Verify BatchModel::spec_step_solo on Metal!
+        let metal_srv_first = metal_df
+            .prefill_slot(0, &prompt, SamplingParams::GREEDY)
+            .expect("metal serve prefill_slot");
+        let msrv_out = metal_df
+            .spec_step_solo(0, metal_srv_first, 16, SamplingParams::GREEDY)
+            .expect("metal serve spec_step_solo");
+        assert!(
+            !msrv_out.tokens.is_empty(),
+            "metal serve spec_step_solo emitted"
+        );
+        assert!(msrv_out.drafted > 0);
+    }
+
+    // 3. NVIDIA CUDA GPU parity against CPU oracle on bundled DFly2.1!
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    if cuda_available() {
+        let c_opts = DecoderLoadOptions::bf16(128, 1).with_dflash(Some(bundled_dfly_dir.path()));
+        let mut cuda_df =
+            siphon_runtime::decoder_engine::GenericCudaDecoderModel::load_with_options(
+                target_dir.path(),
+                c_opts,
+            )
+            .expect("load hy41+bundled-DFly2.1 CUDA");
+        assert!(cuda_df.has_spec());
+        let cuda_greedy_draft = verify_dfly2_greedy_equivalence(
+            "hy_v4_flash+bundled-DFly2.1/CUDA",
+            &mut cuda_df,
+            &prompt,
+            &ref_tokens,
+            &mut cpu_oracle,
+        );
+        let conf_diff = max_abs_diff(
+            &cpu_greedy_draft.confidences,
+            &cuda_greedy_draft.confidences,
+        );
+        assert!(
+            conf_diff < 5e-2,
+            "[hy_v4_flash+bundled-DFly2.1/CUDA] confidence diverged from CPU (max_diff={conf_diff:.5})"
+        );
+        cuda_df.reset();
+        let first_c = argmax_f32(&cuda_df.prefill(&prompt).expect("cuda stoch prefill"));
+        let mut rng_c = stoch_sampling.seed;
+        let (_res_c, cuda_stoch_draft) = cuda_df
+            .step_dfly2(first_c, &stoch_sampling, &mut rng_c)
+            .expect("cuda stoch step_dfly2");
+        let slot0_diff = max_abs_diff(
+            &cpu_stoch_draft.draft_logits[..128],
+            &cuda_stoch_draft.draft_logits[..128],
+        );
+        assert!(
+            slot0_diff < 1.2e-1,
+            "[hy_v4_flash+bundled-DFly2.1/CUDA] slot-0 LC draft logits diverged from CPU (max_diff={slot0_diff:.5})"
+        );
+    }
+}

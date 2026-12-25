@@ -212,8 +212,17 @@ pub fn run(mut matches: ArgMatches) -> Result<()> {
     opts.backend = resolve_backend(&args.backend)?;
     opts.streams = 1;
     opts.capacity = args.context;
+    opts.spec_mode.clone_from(&args.spec);
     opts.drafter = args.dflash.clone().or_else(|| {
-        if matches!(args.spec.as_str(), "auto" | "dflash2") {
+        if matches!(args.spec.as_str(), "auto" | "dfly2")
+            && siphon::Dfly2Spec::is_dfly2_dir(&args.model_dir)
+        {
+            eprintln!(
+                "[siphon] auto-detected bundled DFly2.1 drafter in {} (pass --spec none to disable)",
+                args.model_dir.display()
+            );
+            Some(args.model_dir.clone())
+        } else if matches!(args.spec.as_str(), "auto" | "dflash2") {
             let found = crate::discover_sibling_dflash_dir(&args.model_dir);
             if let Some(ref dir) = found {
                 eprintln!(

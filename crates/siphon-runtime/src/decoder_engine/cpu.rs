@@ -2287,6 +2287,9 @@ impl DecoderBackend for CpuDecoderBackend {
         pos_anchor: usize,
         global_base: usize,
         anchor_tok: u32,
+        sampling: &siphon::SamplingParams,
+        rng: &mut u64,
+        need_logits: bool,
     ) -> Result<super::Dfly2DraftOutput> {
         let dfly = self
             .dfly2
@@ -2313,6 +2316,9 @@ impl DecoderBackend for CpuDecoderBackend {
             pos_anchor,
             global_base,
             anchor_tok,
+            sampling,
+            rng,
+            need_logits,
         )
     }
 

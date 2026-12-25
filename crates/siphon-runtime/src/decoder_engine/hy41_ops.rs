@@ -586,7 +586,12 @@ impl<B: DeviceBuffer> DecoderState<B> {
                         0,
                         &tk,
                     )?;
-                    if self.dfly2.is_some() && rows_per_slice > 0 {
+                    let dfly_tracks_layer = self.dfly2.as_ref().is_some_and(|d| {
+                        d.spec
+                            .target_index_layers
+                            .contains(&(self.stage.start_layer + local_l))
+                    });
+                    if dfly_tracks_layer && rows_per_slice > 0 {
                         let KvStorage::Monolithic(ref mut caches) = self.kv else {
                             unreachable!();
                         };
@@ -594,19 +599,25 @@ impl<B: DeviceBuffer> DecoderState<B> {
                             ref mut last_topk,
                             ref mut last_chunk_topk,
                             ref mut last_chunk_topk_width,
+                            ref mut last_chunk_topk_gpu_row,
+                            ref mut last_chunk_topk_gpu_identity,
                             ..
                         } = caches[local_l]
                         else {
                             unreachable!();
                         };
                         if slot < last_topk.len() {
-                            let last_pos = pos0 + rows_per_slice - 1;
-                            last_topk[slot].clear();
-                            last_topk[slot].extend(
-                                (0..=last_pos).map(|j| i32::try_from(j).unwrap_or(i32::MAX)),
-                            );
+                            if !driver.has_kernel(KernelId::DflyBuildDraftIdxI32) {
+                                let last_pos = pos0 + rows_per_slice - 1;
+                                last_topk[slot].clear();
+                                last_topk[slot].extend(
+                                    (0..=last_pos).map(|j| i32::try_from(j).unwrap_or(i32::MAX)),
+                                );
+                            }
                             last_chunk_topk[slot].clear();
                             last_chunk_topk_width[slot] = eff;
+                            last_chunk_topk_gpu_row[slot] = rows_per_slice - 1;
+                            last_chunk_topk_gpu_identity[slot] = true;
                         }
                     }
                     eff
@@ -780,36 +791,80 @@ impl<B: DeviceBuffer> DecoderState<B> {
                         )?;
                     }
 
-                    // Populate host `last_topk[slot]` ONLY when DFly2.1 index-sharing is active
-                    // so plain decode/prefill executes with ZERO GPU-to-CPU synchronization!
-                    if self.dfly2.is_some() && rows_per_slice > 0 {
-                        let mut raw_topk = vec![0u8; rows_per_slice * topk * 4];
-                        driver.copy_dtoh(&self.dsa_topk, 0, &mut raw_topk)?;
-                        let indices: Vec<i32> = raw_topk
-                            .as_chunks::<4>()
-                            .0
-                            .iter()
-                            .map(|c| i32::from_le_bytes(*c))
-                            .collect();
-                        let KvStorage::Monolithic(ref mut caches) = self.kv else {
-                            unreachable!();
-                        };
-                        let LayerKvCache::MlaBf16 {
-                            ref mut last_topk,
-                            ref mut last_chunk_topk,
-                            ref mut last_chunk_topk_width,
-                            ..
-                        } = caches[local_l]
-                        else {
-                            unreachable!();
-                        };
-                        if slot < last_topk.len() {
-                            let last = &indices[(rows_per_slice - 1) * topk..rows_per_slice * topk];
-                            last_topk[slot].clear();
-                            last_topk[slot].extend_from_slice(last);
-                            last_chunk_topk[slot].clear();
-                            last_chunk_topk[slot].extend_from_slice(&indices);
-                            last_chunk_topk_width[slot] = topk;
+                    // Record `last_chunk_topk` ONLY for layers in `dfly2.spec.target_index_layers`.
+                    // When `DflyBuildDraftIdxI32` is available, keep the slab 100% GPU-resident via
+                    // `copy_dtod` so target verify runs with ZERO host synchronization even at ctx > 2048!
+                    let dfly_tracks_layer = self.dfly2.as_ref().is_some_and(|d| {
+                        d.spec
+                            .target_index_layers
+                            .contains(&(self.stage.start_layer + local_l))
+                    });
+                    if dfly_tracks_layer && rows_per_slice > 0 {
+                        let bytes = rows_per_slice * topk * 4;
+                        if driver.has_kernel(KernelId::DflyBuildDraftIdxI32) {
+                            let KvStorage::Monolithic(ref mut caches) = self.kv else {
+                                unreachable!();
+                            };
+                            let LayerKvCache::MlaBf16 {
+                                ref mut last_chunk_topk,
+                                ref mut last_chunk_topk_width,
+                                ref mut last_chunk_topk_gpu,
+                                ref mut last_chunk_topk_gpu_row,
+                                ref mut last_chunk_topk_gpu_identity,
+                                ..
+                            } = caches[local_l]
+                            else {
+                                unreachable!();
+                            };
+                            if slot < last_chunk_topk_gpu.len() {
+                                let need_alloc = last_chunk_topk_gpu[slot]
+                                    .as_ref()
+                                    .is_none_or(|b| b.byte_len() < bytes);
+                                if need_alloc {
+                                    last_chunk_topk_gpu[slot] =
+                                        Some(driver.alloc_zeros(bytes.next_power_of_two())?);
+                                }
+                                let dst_buf = last_chunk_topk_gpu[slot]
+                                    .as_mut()
+                                    .expect("allocated last_chunk_topk_gpu");
+                                driver.copy_dtod(&self.dsa_topk, 0, dst_buf, 0, bytes)?;
+                                last_chunk_topk[slot].clear();
+                                last_chunk_topk_width[slot] = topk;
+                                last_chunk_topk_gpu_row[slot] = rows_per_slice - 1;
+                                last_chunk_topk_gpu_identity[slot] = false;
+                            }
+                        } else {
+                            let mut raw_topk = vec![0u8; bytes];
+                            driver.copy_dtoh(&self.dsa_topk, 0, &mut raw_topk)?;
+                            let indices: Vec<i32> = raw_topk
+                                .as_chunks::<4>()
+                                .0
+                                .iter()
+                                .map(|c| i32::from_le_bytes(*c))
+                                .collect();
+                            let KvStorage::Monolithic(ref mut caches) = self.kv else {
+                                unreachable!();
+                            };
+                            let LayerKvCache::MlaBf16 {
+                                ref mut last_topk,
+                                ref mut last_chunk_topk,
+                                ref mut last_chunk_topk_width,
+                                ref mut last_chunk_topk_gpu_identity,
+                                ..
+                            } = caches[local_l]
+                            else {
+                                unreachable!();
+                            };
+                            if slot < last_topk.len() {
+                                let last =
+                                    &indices[(rows_per_slice - 1) * topk..rows_per_slice * topk];
+                                last_topk[slot].clear();
+                                last_topk[slot].extend_from_slice(last);
+                                last_chunk_topk[slot].clear();
+                                last_chunk_topk[slot].extend_from_slice(&indices);
+                                last_chunk_topk_width[slot] = topk;
+                                last_chunk_topk_gpu_identity[slot] = false;
+                            }
                         }
                     }
                     topk

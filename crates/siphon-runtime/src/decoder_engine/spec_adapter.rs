@@ -225,3 +225,99 @@ impl<B: DecoderBackend> Drafter<GenericDecoderEngine<B>> for Dflash2EngineDrafte
         Ok(())
     }
 }
+
+/// [`Drafter`] adapter driving an attached `DFly2.1` KV-share / Index-share drafter inside
+/// [`GenericDecoderEngine<B>`] through the unified [`crate::spec_session::SpecSession`]
+/// (supporting lossless greedy, coupled stochastic, opt-in relaxed, and `HybridDrafter` lookup).
+#[derive(Debug, Default)]
+pub struct Dfly2EngineDrafter;
+
+impl<B: DecoderBackend> Drafter<GenericDecoderEngine<B>> for Dfly2EngineDrafter {
+    fn reset(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    fn propose(
+        &mut self,
+        target: &mut GenericDecoderEngine<B>,
+        anchor_tok: u32,
+        start_pos: usize,
+        max_remaining: usize,
+        sampling: &SamplingParams,
+        _verify_policy: VerifyPolicy,
+        rng: &mut u64,
+    ) -> Result<DraftProposal> {
+        let Some(spec) = target.backend.dfly2_spec() else {
+            return Ok(DraftProposal::empty());
+        };
+        let blk = spec.block_size;
+        let max_drafts = blk.saturating_sub(1);
+        let cap = max_remaining.saturating_sub(1).min(max_drafts);
+        if cap == 0 || start_pos == 0 || target.slots.ensure_slot_growth(0, cap + 1).is_err() {
+            return Ok(DraftProposal::empty());
+        }
+        let global_base = target.slots[0].global_base;
+        let need_logits = sampling.temperature > 0.0;
+        let mut draft = target.backend.draft_dfly2_block(
+            0,
+            start_pos - 1,
+            global_base,
+            anchor_tok,
+            sampling,
+            rng,
+            need_logits,
+        )?;
+        draft.draft_tokens.truncate(cap);
+        let k = draft.draft_tokens.len();
+        let vocab = target.spec.vocab;
+        let logits = if need_logits && draft.draft_logits.len() >= k * vocab {
+            DraftLogits::FullVocab(
+                (0..k)
+                    .map(|i| draft.draft_logits[i * vocab..(i + 1) * vocab].to_vec())
+                    .collect(),
+            )
+        } else {
+            DraftLogits::None
+        };
+        Ok(DraftProposal {
+            tokens: draft.draft_tokens,
+            source: DraftSource::DFly2,
+            logits,
+            tree_branch: None,
+            top1_probs: draft.confidences.into_iter().take(k).collect(),
+            tile_cap: max_drafts,
+            pipespec_pred_b: None,
+            is_lookup_burst: false,
+        })
+    }
+
+    fn on_single_step_committed(
+        &mut self,
+        target: &mut GenericDecoderEngine<B>,
+        _start_pos: usize,
+        _anchor_tok: u32,
+        _next_tok: u32,
+        _from_empty_draft: bool,
+    ) -> Result<()> {
+        if target.has_dfly2() {
+            target.backend.commit_dfly2_anchor(0, 0);
+        }
+        Ok(())
+    }
+
+    fn on_verify_committed(
+        &mut self,
+        target: &mut GenericDecoderEngine<B>,
+        _start_pos: usize,
+        _anchor_tok: u32,
+        committed_primary: usize,
+        _alt_commit: AltBranchCommit,
+        _outcome: &SpecRoundOutcome,
+        _draft_ms: f64,
+    ) -> Result<()> {
+        if target.has_dfly2() && committed_primary > 0 {
+            target.backend.commit_dfly2_anchor(0, committed_primary - 1);
+        }
+        Ok(())
+    }
+}

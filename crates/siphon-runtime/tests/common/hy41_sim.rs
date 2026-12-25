@@ -827,3 +827,295 @@ pub fn write_hy41_flash_int4_and_dfly21_ckpts(target_dir: &Path, dfly_dir: &Path
 
     write_safetensors(dfly_dir, &dts);
 }
+
+/// Writes a realistic bundled-style `Hy4.1-flash` `DFly2.1` drafter checkpoint exercising
+/// `fuse012` (`gate`/`gate1`/`gate2`), `own_lm_head`, `low_rank_lc` (INT4-G128 SwiGLU + rank-16
+/// `out_proj` + `slot_scale`), `confidence_head_with_lc`, `sample_from_anchor = true`, and
+/// `causal_block = true`, paired with the mini `Hy4.1-flash-INT4` target geometry.
+#[expect(
+    clippy::too_many_lines,
+    clippy::similar_names,
+    reason = "emits complete bundled Hy4.1-flash DFly2.1 config + all fuse012/MLA/low_rank_lc/conf tensors"
+)]
+pub fn write_hy41_bundled_dfly21_ckpt(dfly_dir: &Path) {
+    let h = 64usize;
+    let vocab = 128usize;
+    let n_q = 4usize;
+    let q_lora = 16usize;
+    let kv_lora = 16usize;
+    let qk_nope = 8usize;
+    let qk_rope = 8usize;
+    let qk_dim = qk_nope + qk_rope;
+    let v_head = 8usize;
+    let dense_inter = 128usize;
+    let idx_topk = 8usize;
+    let block_size = 6usize;
+    let lc_inter = 64usize;
+    let lc_rank = 16usize;
+
+    let dfly_cfg = format!(
+        r#"{{
+            "model_type": "dfly2",
+            "architectures": ["DFly2DraftModel"],
+            "hidden_size": {h},
+            "vocab_size": {vocab},
+            "dfly_num_hidden_layers": 1,
+            "num_attention_heads": {n_q},
+            "q_lora_rank": {q_lora},
+            "kv_lora_rank": {kv_lora},
+            "qk_nope_head_dim": {qk_nope},
+            "qk_rope_head_dim": {qk_rope},
+            "v_head_dim": {v_head},
+            "dfly_intermediate_size": {dense_inter},
+            "dfly_rms_norm_eps": 1e-5,
+            "rope_theta": 10000000.0,
+            "dfly_block_size": {block_size},
+            "dfly_mask_token_id": 127,
+            "dfly_target_kv_layers": [3],
+            "dfly_target_index_layer": [3],
+            "dfly_target_index_topk": {idx_topk},
+            "gated_mla": true,
+            "learnable_sink": true,
+            "dfly_attn_causal": true,
+            "dfly_use_mtp_fuse012": true,
+            "dfly_mtp_fusion": "fuse012",
+            "dfly_has_own_lm_head": true,
+            "dfly_sample_from_anchor": true,
+            "dfly_enable_logit_correction": true,
+            "dfly_logit_correction_intermediate_size": {lc_inter},
+            "dfly_logit_correction_rank": {lc_rank},
+            "dfly_logit_correction_num_slots": 5,
+            "dfly_enable_confidence_head": true,
+            "dfly_confidence_head_with_lc": true
+        }}"#
+    );
+    fs::write(dfly_dir.join("config.json"), dfly_cfg).expect("write bundled dfly2 config");
+
+    let mut drng = SimRng(0xDF21_B00D_1234_5678);
+    let mut dts: Vec<(String, Dtype, Vec<usize>, Vec<u8>)> = vec![
+        (
+            "model.dfly_layers.mtp_fusion.enorm.weight".to_owned(),
+            Dtype::BF16,
+            vec![h],
+            rand_norm_bf16(&mut drng, h, 1.0, 0.1),
+        ),
+        (
+            "model.dfly_layers.mtp_fusion.hnorm.weight".to_owned(),
+            Dtype::BF16,
+            vec![h],
+            rand_norm_bf16(&mut drng, h, 1.0, 0.1),
+        ),
+        (
+            "model.dfly_layers.mtp_fusion.gate".to_owned(),
+            Dtype::BF16,
+            vec![h],
+            rand_bf16(&mut drng, h, 0.2),
+        ),
+        (
+            "model.dfly_layers.mtp_fusion.gate1".to_owned(),
+            Dtype::BF16,
+            vec![h],
+            rand_bf16(&mut drng, h, 0.05),
+        ),
+        (
+            "model.dfly_layers.mtp_fusion.gate2".to_owned(),
+            Dtype::BF16,
+            vec![h],
+            rand_bf16(&mut drng, h, 0.05),
+        ),
+        (
+            "model.dfly_layers.mtp_fusion.eh_proj.weight".to_owned(),
+            Dtype::BF16,
+            vec![h, 2 * h],
+            rand_bf16(&mut drng, h * 2 * h, 0.08),
+        ),
+    ];
+
+    let lp = "model.dfly_layers.0";
+    dts.push((
+        format!("{lp}.input_layernorm.weight"),
+        Dtype::BF16,
+        vec![h],
+        rand_norm_bf16(&mut drng, h, 1.0, 0.1),
+    ));
+    dts.push((
+        format!("{lp}.self_attn.post_proj_norm.weight"),
+        Dtype::BF16,
+        vec![h],
+        rand_norm_bf16(&mut drng, h, 1.0, 0.1),
+    ));
+    dts.push((
+        format!("{lp}.post_attention_layernorm.weight"),
+        Dtype::BF16,
+        vec![h],
+        rand_norm_bf16(&mut drng, h, 1.0, 0.1),
+    ));
+    dts.push((
+        format!("{lp}.self_attn.q_a_proj.weight"),
+        Dtype::BF16,
+        vec![q_lora, h],
+        rand_bf16(&mut drng, q_lora * h, 0.08),
+    ));
+    dts.push((
+        format!("{lp}.self_attn.q_a_layernorm.weight"),
+        Dtype::BF16,
+        vec![q_lora],
+        rand_norm_bf16(&mut drng, q_lora, 1.0, 0.1),
+    ));
+    push_fp8_b128(
+        &mut dts,
+        &mut drng,
+        format!("{lp}.self_attn.q_b_proj"),
+        n_q * qk_dim,
+        q_lora,
+        0.03,
+    );
+    dts.push((
+        format!("{lp}.self_attn.kv_a_proj_with_mqa.weight"),
+        Dtype::BF16,
+        vec![kv_lora + qk_rope, h],
+        rand_bf16(&mut drng, (kv_lora + qk_rope) * h, 0.08),
+    ));
+    dts.push((
+        format!("{lp}.self_attn.kv_a_layernorm.weight"),
+        Dtype::BF16,
+        vec![kv_lora],
+        rand_norm_bf16(&mut drng, kv_lora, 1.0, 0.1),
+    ));
+    dts.push((
+        format!("{lp}.self_attn.kv_b_proj.weight"),
+        Dtype::BF16,
+        vec![n_q * (qk_nope + v_head), kv_lora],
+        rand_bf16(&mut drng, n_q * (qk_nope + v_head) * kv_lora, 0.15),
+    ));
+    push_fp8_b128(
+        &mut dts,
+        &mut drng,
+        format!("{lp}.self_attn.linear_gate"),
+        n_q * v_head,
+        h,
+        0.03,
+    );
+    push_fp8_b128(
+        &mut dts,
+        &mut drng,
+        format!("{lp}.self_attn.o_proj"),
+        h,
+        n_q * v_head,
+        0.03,
+    );
+    dts.push((
+        format!("{lp}.self_attn.learnable_sink_param"),
+        Dtype::BF16,
+        vec![n_q],
+        rand_bf16(&mut drng, n_q, 0.4),
+    ));
+    push_fp8_b128(
+        &mut dts,
+        &mut drng,
+        format!("{lp}.mlp.gate_proj"),
+        dense_inter,
+        h,
+        0.03,
+    );
+    push_fp8_b128(
+        &mut dts,
+        &mut drng,
+        format!("{lp}.mlp.up_proj"),
+        dense_inter,
+        h,
+        0.03,
+    );
+    push_fp8_b128(
+        &mut dts,
+        &mut drng,
+        format!("{lp}.mlp.down_proj"),
+        h,
+        dense_inter,
+        0.03,
+    );
+
+    dts.push((
+        "model.dfly_layers.final_norm.weight".to_owned(),
+        Dtype::BF16,
+        vec![h],
+        rand_norm_bf16(&mut drng, h, 1.0, 0.1),
+    ));
+    push_fp8_b128(
+        &mut dts,
+        &mut drng,
+        "model.dfly_layers.lm_head",
+        vocab,
+        h,
+        0.04,
+    );
+
+    // Low-rank SwiGLU logit correction (INT4-G128 projections + BF16 norms/scales).
+    dts.push((
+        "model.dfly_layers.logit_correction.hidden_norm.weight".to_owned(),
+        Dtype::BF16,
+        vec![h],
+        rand_norm_bf16(&mut drng, h, 1.0, 0.1),
+    ));
+    dts.push((
+        "model.dfly_layers.logit_correction.embed_norm.weight".to_owned(),
+        Dtype::BF16,
+        vec![h],
+        rand_norm_bf16(&mut drng, h, 1.0, 0.1),
+    ));
+    push_int4_g128(
+        &mut dts,
+        &mut drng,
+        "model.dfly_layers.logit_correction.gate_proj",
+        lc_inter,
+        2 * h,
+        0.03,
+    );
+    push_int4_g128(
+        &mut dts,
+        &mut drng,
+        "model.dfly_layers.logit_correction.up_proj",
+        lc_inter,
+        2 * h,
+        0.03,
+    );
+    push_int4_g128(
+        &mut dts,
+        &mut drng,
+        "model.dfly_layers.logit_correction.down_proj",
+        lc_rank,
+        lc_inter,
+        0.03,
+    );
+    push_int4_g128(
+        &mut dts,
+        &mut drng,
+        "model.dfly_layers.logit_correction.out_proj",
+        vocab,
+        lc_rank,
+        0.04,
+    );
+    dts.push((
+        "model.dfly_layers.logit_correction.slot_scale".to_owned(),
+        Dtype::F32,
+        vec![5],
+        f32_bytes(&[0.91, 1.15, 1.20, 1.24, 1.27]),
+    ));
+
+    // Confidence head taking `[h_slot, lc_feat]` (`128 + 16 = 144`).
+    // Positive bias ensures high confidence (> 0.70) so all 5 slots run during parity tests.
+    dts.push((
+        "model.dfly_layers.confidence_head.proj.weight".to_owned(),
+        Dtype::F32,
+        vec![1, h + lc_rank],
+        rand_f32(&mut drng, h + lc_rank, 0.05),
+    ));
+    dts.push((
+        "model.dfly_layers.confidence_head.proj.bias".to_owned(),
+        Dtype::F32,
+        vec![1],
+        f32_bytes(&[2.2]),
+    ));
+
+    write_safetensors(dfly_dir, &dts);
+}

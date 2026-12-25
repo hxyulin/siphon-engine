@@ -981,6 +981,7 @@ pub(super) fn run_mla_slice_cpu(
         last_topk,
         last_chunk_topk,
         last_chunk_topk_width,
+        ..
     } = kv_cache
     else {
         anyhow::bail!("Mla layer requires LayerKvCache::MlaBf16");

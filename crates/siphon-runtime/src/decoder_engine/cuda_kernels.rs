@@ -101,6 +101,9 @@ pub(super) struct GenericCudaKernels {
     moe_int4_g128_gate_up_swiglu_bf16: Option<CudaFunction>,
     moe_int4_g128_down_combine_bf16: Option<CudaFunction>,
     dfly_mtp_fusion_bf16: Option<CudaFunction>,
+    dfly_mtp_slot_add_bf16: Option<CudaFunction>,
+    dfly_build_draft_idx_i32: Option<CudaFunction>,
+    dfly_lc_add_argmax_conf_bf16: Option<CudaFunction>,
     dfly_slot_scale_residual_bf16: Option<CudaFunction>,
     mla_sparse_kv_share_attn_sink_bf16: Option<CudaFunction>,
     mla_kv_rope_prep_bf16: Option<CudaFunction>,
@@ -247,6 +250,9 @@ impl GenericCudaKernels {
             moe_int4_g128_gate_up_swiglu_bf16: opt("laminar_moe_int4_g128_gate_up_swiglu_bf16")?,
             moe_int4_g128_down_combine_bf16: opt("laminar_moe_int4_g128_down_combine_bf16")?,
             dfly_mtp_fusion_bf16: opt("laminar_dfly_mtp_fusion_bf16")?,
+            dfly_mtp_slot_add_bf16: opt("laminar_dfly_mtp_slot_add_bf16")?,
+            dfly_build_draft_idx_i32: opt("laminar_dfly_build_draft_idx_i32")?,
+            dfly_lc_add_argmax_conf_bf16: opt("laminar_dfly_lc_add_argmax_conf_bf16")?,
             dfly_slot_scale_residual_bf16: opt("laminar_dfly_slot_scale_residual_bf16")?,
             mla_sparse_kv_share_attn_sink_bf16: opt("laminar_mla_sparse_kv_share_attn_sink_bf16")?,
             mla_kv_rope_prep_bf16: opt("laminar_mla_kv_rope_prep_bf16")?,
@@ -321,6 +327,9 @@ impl GenericCudaKernels {
             }
             KernelId::MoeInt4G128DownCombineBf16 => self.moe_int4_g128_down_combine_bf16.as_ref(),
             KernelId::DflyMtpFusionBf16 => self.dfly_mtp_fusion_bf16.as_ref(),
+            KernelId::DflyMtpSlotAddBf16 => self.dfly_mtp_slot_add_bf16.as_ref(),
+            KernelId::DflyBuildDraftIdxI32 => self.dfly_build_draft_idx_i32.as_ref(),
+            KernelId::DflyLcAddArgmaxConfBf16 => self.dfly_lc_add_argmax_conf_bf16.as_ref(),
             KernelId::DflySlotScaleResidualBf16 => self.dfly_slot_scale_residual_bf16.as_ref(),
             KernelId::MlaSparseKvShareAttnSinkBf16 => {
                 self.mla_sparse_kv_share_attn_sink_bf16.as_ref()

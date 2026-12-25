@@ -182,20 +182,37 @@ fn resolve_serve_decoder_opts<'a>(
     } else {
         DecoderKvMode::Bf16
     };
-    let use_draft =
-        !opts.draft.eq_ignore_ascii_case("off") && !opts.draft.eq_ignore_ascii_case("none");
-    let dflash_dir = if use_draft {
-        opts.drafter.as_deref()
-    } else {
+    let spec_base = opts
+        .spec_mode
+        .split(':')
+        .next()
+        .unwrap_or(&opts.spec_mode)
+        .to_ascii_lowercase();
+    let use_draft = !opts.draft.eq_ignore_ascii_case("off")
+        && !opts.draft.eq_ignore_ascii_case("none")
+        && !matches!(spec_base.as_str(), "none" | "lookup");
+    let dflash_dir = if !use_draft {
         None
+    } else if let Some(dir) = opts.dfly2.as_deref() {
+        Some(dir)
+    } else if matches!(spec_base.as_str(), "auto" | "dfly2" | "dfly2+lookup")
+        && siphon::Dfly2Spec::is_dfly2_dir(&opts.model_dir)
+    {
+        Some(opts.model_dir.as_path())
+    } else {
+        opts.drafter.as_deref()
     };
     let dflash_desc = dflash_dir.map_or_else(
         || "off".to_owned(),
         |p| {
-            p.file_name().map_or_else(
-                || p.display().to_string(),
-                |s| s.to_string_lossy().into_owned(),
-            )
+            if siphon::Dfly2Spec::is_dfly2_dir(p) {
+                "dfly2.1".to_owned()
+            } else {
+                p.file_name().map_or_else(
+                    || p.display().to_string(),
+                    |s| s.to_string_lossy().into_owned(),
+                )
+            }
         },
     );
     let (lora_dir, lora_scale) = match &opts.lora {

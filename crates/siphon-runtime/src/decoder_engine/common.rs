@@ -1312,6 +1312,9 @@ pub(super) fn allocate_layer_kv_caches<A: DeviceAllocator>(
                     last_topk: vec![Vec::new(); max_batch],
                     last_chunk_topk: vec![Vec::new(); max_batch],
                     last_chunk_topk_width: vec![0; max_batch],
+                    last_chunk_topk_gpu: (0..max_batch).map(|_| None).collect(),
+                    last_chunk_topk_gpu_row: vec![0; max_batch],
+                    last_chunk_topk_gpu_identity: vec![true; max_batch],
                 });
             }
             MixerSpec::Mamba2 {
