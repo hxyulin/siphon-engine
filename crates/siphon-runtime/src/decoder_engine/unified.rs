@@ -504,10 +504,26 @@ impl<D: DeviceDriver> LaminarDecoderBackend<D> {
             .map(|la| DeviceLoraState::from_adapter(&DriverAlloc(&driver), la, stage, max_chunk))
             .transpose()?;
 
+        let has_host_moe = layers.iter().any(|l| {
+            matches!(
+                l.ffn,
+                Some(GenericFfnWeights::Moe(ref mw))
+                    if matches!(
+                        mw.expert_up_slab,
+                        crate::linear_weights::StackedExpertWeights::Int4G128HostOffloaded { .. }
+                    )
+            )
+        });
         let (dflash, dfly2) = match opts.dflash_dir {
-            Some(dir) if siphon::Dfly2Spec::is_dfly2_dir(dir) => {
-                (None, Some(Dfly2UnifiedState::load(&mut driver, dir)?))
-            }
+            Some(dir) if siphon::Dfly2Spec::is_dfly2_dir(dir) => (
+                None,
+                Some(Dfly2UnifiedState::load(
+                    &mut driver,
+                    dir,
+                    embed_tokens.as_ref(),
+                    !has_host_moe,
+                )?),
+            ),
             Some(dir) => (
                 Some(Dflash2UnifiedState::load(
                     &mut driver,
@@ -982,9 +998,11 @@ impl<D: DeviceDriver> LaminarDecoderBackend<D> {
         let t_step0 = prof_step.then(std::time::Instant::now);
         st.upload_stage_input(driver, input, n_toks)?;
 
-        // 1a. Prepare & pre-upload Hy4.1 Engram embeddings BEFORE opening the GPU command buffer
-        //     so all 42 layers execute in one unbroken GPU command buffer with zero flushes.
+        // 1a. Start Hy4.1 Engram prefetch. When the first Engram layer is > start_layer (e.g.
+        //     Layer 2 on Hy4.1-flash-INT4), launch NVMe/HTTP prefetch asynchronously on background
+        //     threads so GPU execution of layers `0..first_engram_layer` completely overlaps I/O!
         let mut engram_ms = 0.0_f64;
+        let mut pending_engram = None;
         if let (Some(eng), StageInput::Tokens(toks)) = (&mut st.hy41_engram, input) {
             let t_eng = prof_step.then(std::time::Instant::now);
             let runs: Vec<(usize, usize, usize)> = match kv_mode {
@@ -997,7 +1015,14 @@ impl<D: DeviceDriver> LaminarDecoderBackend<D> {
                     .map(|(&s, &p)| (s, p, 1))
                     .collect(),
             };
-            eng.prepare_chunk_and_upload(driver, toks, &runs)?;
+            if eng
+                .first_engram_layer()
+                .is_some_and(|fl| fl > st.stage.start_layer)
+            {
+                pending_engram = eng.start_async_prefetch(toks, &runs);
+            } else {
+                eng.prepare_chunk_and_upload(driver, toks, &runs)?;
+            }
             if let Some(t) = t_eng {
                 engram_ms = t.elapsed().as_secs_f64() * 1e3;
             }
@@ -1056,6 +1081,16 @@ impl<D: DeviceDriver> LaminarDecoderBackend<D> {
             if let Some(ref mut eng) = st.hy41_engram
                 && eng.has_layer(global_l)
             {
+                if let Some(pend) = pending_engram.take() {
+                    // Submit earlier layers (`0..first_engram_layer`) asynchronously so the GPU
+                    // executes them concurrently while CPU threads finish NVMe Engram preads!
+                    driver.commit_async()?;
+                    let t_eng = prof_step.then(std::time::Instant::now);
+                    eng.finish_async_prefetch_and_upload(driver, pend)?;
+                    if let Some(t) = t_eng {
+                        engram_ms += t.elapsed().as_secs_f64() * 1e3;
+                    }
+                }
                 eng.apply_layer(driver, global_l, &mut st.ihc_streams, n_toks, lctx)?;
                 st.ihc_attn_pre_mixed = false;
             }

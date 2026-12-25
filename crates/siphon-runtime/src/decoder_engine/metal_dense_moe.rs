@@ -16,6 +16,12 @@ pub(super) struct MoeDnPerExpPlan<'a> {
     pub(super) tmp_bytes: usize,
 }
 
+/// Two-stage parallel 64-TG DFly2.1 LC add + argmax + confidence head launch plan.
+pub(super) struct DflyLcArgmaxPlan<'a> {
+    pub(super) part_pipe: &'a MetalPipeline,
+    pub(super) reduce_pipe: &'a MetalPipeline,
+}
+
 pub(super) struct DenseMoeMetalPipelines {
     bf16_1r: MetalPipeline,
     bf16_2r: MetalPipeline,
@@ -36,8 +42,12 @@ pub(super) struct DenseMoeMetalPipelines {
     fp8_m4_64: Option<MetalPipeline>,
     fp8_m4_128: Option<MetalPipeline>,
 
+    int4_fast_u4_16l: MetalPipeline,
+    int4_fast_u4_m8: MetalPipeline,
+
     bmm_fast_m1: MetalPipeline,
     bmm_fast_2r: MetalPipeline,
+    bmm_128b_tn: [MetalPipeline; 7], // t2..=t8
     bmm_m4_16: Option<MetalPipeline>,
     bmm_m4_64: Option<MetalPipeline>,
 
@@ -58,6 +68,10 @@ pub(super) struct DenseMoeMetalPipelines {
     mla_fast_1q: MetalPipeline,
     mla_fast_split4: MetalPipeline,
     mla_m4_32h: Option<MetalPipeline>,
+    swiglu_bf4: MetalPipeline,
+    add_inplace_bf4: MetalPipeline,
+    lc_argmax_part_bf4: MetalPipeline,
+    lc_argmax_reduce_conf_bf4: MetalPipeline,
     router_gemm_coop: MetalPipeline,
     router_gemm_tn: [MetalPipeline; 7], // t2..=t8
     router_gemm_m4_16: Option<MetalPipeline>,
@@ -81,7 +95,7 @@ impl DenseMoeMetalPipelines {
         reason = "compiles all 57 Dense BF16, FP8-B128, BMM, INT4-G128 MoE, MLA, Router, RMSNorm, Indexer, and iHC Metal PSOs in one batch"
     )]
     pub(super) fn compile(dev: &MetalDevice, lib: &MetalLibrary, is_metal4: bool) -> Result<Self> {
-        let base_specs: [(&str, u32, u32); 54] = [
+        let base_specs: [(&str, u32, u32); 67] = [
             ("laminar_gemm_bf16_fast_1r_128b", 128, 0),
             ("laminar_gemm_bf16_fast_2r_128b", 128, 0),
             ("laminar_gemm_bf16_fast_4r_128b", 128, 0),
@@ -111,8 +125,17 @@ impl DenseMoeMetalPipelines {
             ("laminar_gemm_fp8_b128_fast_u4_t6", 128, 0),
             ("laminar_gemm_fp8_b128_fast_u4_t7", 128, 0),
             ("laminar_gemm_fp8_b128_fast_u4_t8", 128, 0),
+            ("laminar_gemm_int4_g128_fast_u4_16l", 128, 0),
+            ("laminar_gemm_int4_g128_fast_u4_m8", 128, 0),
             ("laminar_bmm_strided_bf16_fast_m1_2r_128b", 128, 0),
             ("laminar_bmm_strided_bf16_fast_2r", 128, 0),
+            ("laminar_bmm_strided_bf16_fast_128b_t2", 128, 0),
+            ("laminar_bmm_strided_bf16_fast_128b_t3", 128, 0),
+            ("laminar_bmm_strided_bf16_fast_128b_t4", 128, 0),
+            ("laminar_bmm_strided_bf16_fast_128b_t5", 128, 0),
+            ("laminar_bmm_strided_bf16_fast_128b_t6", 128, 0),
+            ("laminar_bmm_strided_bf16_fast_128b_t7", 128, 0),
+            ("laminar_bmm_strided_bf16_fast_128b_t8", 128, 0),
             ("laminar_moe_int4_g128_gu_fast_2r_u2", 128, 0),
             ("laminar_moe_int4_g128_gu_fast_u4_16l", 128, 0),
             ("laminar_moe_int4_g128_dn_fast_2r_u2", 128, 0),
@@ -124,6 +147,10 @@ impl DenseMoeMetalPipelines {
             ("laminar_moe_int4_g128_dn_csr_fast_u4_16l", 128, 0),
             ("laminar_mla_sparse_kv_share_attn_sink_fast_1q", 128, 0),
             ("laminar_mla_sparse_kv_share_attn_sink_fast_split4", 128, 0),
+            ("laminar_swiglu_bf16_fast_bf4", 128, 0),
+            ("laminar_add_inplace_bf16_fast_bf4", 128, 0),
+            ("laminar_dfly_lc_add_argmax_part_bf4", 128, 0),
+            ("laminar_dfly_lc_add_argmax_reduce_conf_bf4", 128, 0),
             ("laminar_moe_router_gemm_fast_coop_1r", 128, 0),
             ("laminar_moe_router_gemm_fast_t2", 128, 0),
             ("laminar_moe_router_gemm_fast_t3", 128, 0),
@@ -173,8 +200,11 @@ impl DenseMoeMetalPipelines {
         let fp8_2r_u2_256 = next();
         let fp8_tn = [next(), next(), next(), next(), next(), next(), next()];
         let fp8_tn_u4 = [next(), next(), next(), next(), next(), next(), next()];
+        let int4_fast_u4_16l = next();
+        let int4_fast_u4_m8 = next();
         let bmm_fast_m1 = next();
         let bmm_fast_2r = next();
+        let bmm_128b_tn = [next(), next(), next(), next(), next(), next(), next()];
         let moe_gu_fast_2r = next();
         let moe_gu_fast_u4_16l = next();
         let moe_dn_fast_2r = next();
@@ -186,6 +216,10 @@ impl DenseMoeMetalPipelines {
         let moe_dn_csr_fast_u4_16l = next();
         let mla_fast_1q = next();
         let mla_fast_split4 = next();
+        let swiglu_bf4 = next();
+        let add_inplace_bf4 = next();
+        let lc_argmax_part_bf4 = next();
+        let lc_argmax_reduce_conf_bf4 = next();
         let router_gemm_coop = next();
         let router_gemm_tn = [next(), next(), next(), next(), next(), next(), next()];
         let router_group_topk_fast = next();
@@ -250,8 +284,11 @@ impl DenseMoeMetalPipelines {
             fp8_m4_16,
             fp8_m4_64,
             fp8_m4_128,
+            int4_fast_u4_16l,
+            int4_fast_u4_m8,
             bmm_fast_m1,
             bmm_fast_2r,
+            bmm_128b_tn,
             bmm_m4_16,
             bmm_m4_64,
             moe_gu_fast_2r,
@@ -270,6 +307,10 @@ impl DenseMoeMetalPipelines {
             mla_fast_1q,
             mla_fast_split4,
             mla_m4_32h,
+            swiglu_bf4,
+            add_inplace_bf4,
+            lc_argmax_part_bf4,
+            lc_argmax_reduce_conf_bf4,
             router_gemm_coop,
             router_gemm_tn,
             router_gemm_m4_16,
@@ -419,6 +460,20 @@ impl DenseMoeMetalPipelines {
                 }
                 None
             }
+            KernelId::GemmInt4G128Bf16 => {
+                let m = read_u32(scalar_bytes, 0)?;
+                let n = read_u32(scalar_bytes, 1)?;
+                let k = read_u32(scalar_bytes, 2)?;
+                if w_aligned16 && k.is_multiple_of(32) {
+                    if m == 1 {
+                        return Some((&self.int4_fast_u4_16l, [n.div_ceil(8), 1, 1], [128, 1, 1]));
+                    }
+                    if (2..=8).contains(&m) {
+                        return Some((&self.int4_fast_u4_m8, [n.div_ceil(8), 1, 1], [128, 1, 1]));
+                    }
+                }
+                None
+            }
             KernelId::BmmStridedBf16 => {
                 let m = read_u32(scalar_bytes, 0)?;
                 let h = read_u32(scalar_bytes, 1)?;
@@ -427,8 +482,17 @@ impl DenseMoeMetalPipelines {
                 if m == 1 && k.is_multiple_of(8) {
                     return Some((&self.bmm_fast_m1, [n.div_ceil(8), h, 1], [128, 1, 1]));
                 }
-                if (2..=8).contains(&m) && k.is_multiple_of(4) {
-                    return Some((&self.bmm_fast_2r, [n.div_ceil(8), h, 1], [128, 1, 1]));
+                if (2..=8).contains(&m) {
+                    if k.is_multiple_of(8) {
+                        return Some((
+                            &self.bmm_128b_tn[(m - 2) as usize],
+                            [n.div_ceil(8), h, 1],
+                            [128, 1, 1],
+                        ));
+                    }
+                    if k.is_multiple_of(4) {
+                        return Some((&self.bmm_fast_2r, [n.div_ceil(8), h, 1], [128, 1, 1]));
+                    }
                 }
                 if m >= 9 && k.is_multiple_of(64) {
                     if m <= 32
@@ -622,7 +686,53 @@ impl DenseMoeMetalPipelines {
                 }
                 None
             }
+            KernelId::SwigluBf16 => {
+                let n_elems = read_u32(scalar_bytes, 0)?;
+                if n_elems > 0 && n_elems.is_multiple_of(4) {
+                    return Some((
+                        &self.swiglu_bf4,
+                        [(n_elems >> 2).div_ceil(128), 1, 1],
+                        [128, 1, 1],
+                    ));
+                }
+                None
+            }
+            KernelId::AddInplaceBf16 => {
+                let n_elems = read_u32(scalar_bytes, 0)?;
+                if n_elems > 0 && n_elems.is_multiple_of(4) {
+                    return Some((
+                        &self.add_inplace_bf4,
+                        [(n_elems >> 2).div_ceil(128), 1, 1],
+                        [128, 1, 1],
+                    ));
+                }
+                None
+            }
             _ => None,
+        }
+    }
+
+    /// Selects the 2-stage parallel 64-TG DFly2.1 LC add + argmax + confidence head plan when
+    /// `vocab`, `h_dim`, and `lc_rank` are 4-aligned.
+    #[must_use]
+    pub(super) fn select_dfly_lc_argmax<'a>(
+        &'a self,
+        scalar_bytes: &[u8],
+    ) -> Option<DflyLcArgmaxPlan<'a>> {
+        let vocab = read_u32(scalar_bytes, 0)?;
+        let h_dim = read_u32(scalar_bytes, 1)?;
+        let lc_rank = read_u32(scalar_bytes, 2)?;
+        if vocab >= 256
+            && vocab.is_multiple_of(4)
+            && h_dim.is_multiple_of(4)
+            && lc_rank.is_multiple_of(4)
+        {
+            Some(DflyLcArgmaxPlan {
+                part_pipe: &self.lc_argmax_part_bf4,
+                reduce_pipe: &self.lc_argmax_reduce_conf_bf4,
+            })
+        } else {
+            None
         }
     }
 }

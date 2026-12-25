@@ -223,6 +223,7 @@ struct GenericMetalPipelines {
     dfly_mtp_slot_add_bf16: Option<MetalPipeline>,
     dfly_build_draft_idx_i32: Option<MetalPipeline>,
     dfly_lc_add_argmax_conf_bf16: Option<MetalPipeline>,
+    dfly_lc_embed_norm_concat_bf16: Option<MetalPipeline>,
     dfly_slot_scale_residual_bf16: Option<MetalPipeline>,
     mla_sparse_kv_share_attn_sink_bf16: Option<MetalPipeline>,
     mla_kv_rope_prep_bf16: Option<MetalPipeline>,
@@ -259,7 +260,7 @@ impl GenericMetalPipelines {
             .weight_precisions
             .contains(&CanonicalWeightPrecision::Nvfp4W4A16);
 
-        let all_specs: [(&str, u32, u32, bool); 59] = [
+        let all_specs: [(&str, u32, u32, bool); 60] = [
             (
                 "laminar_rmsnorm_bf16",
                 0,
@@ -399,6 +400,7 @@ impl GenericMetalPipelines {
             ("laminar_dfly_mtp_slot_add_bf16", 0, 0, false),
             ("laminar_dfly_build_draft_idx_i32", 0, 0, false),
             ("laminar_dfly_lc_add_argmax_conf_bf16", 0, 0, false),
+            ("laminar_dfly_lc_embed_norm_concat_bf16", 0, 0, false),
             ("laminar_dfly_slot_scale_residual_bf16", 0, 0, false),
             ("laminar_mla_sparse_kv_share_attn_sink_bf16", 0, 0, false),
             ("laminar_mla_kv_rope_prep_bf16", 0, 0, false),
@@ -510,6 +512,7 @@ impl GenericMetalPipelines {
             dfly_mtp_slot_add_bf16: next(),
             dfly_build_draft_idx_i32: next(),
             dfly_lc_add_argmax_conf_bf16: next(),
+            dfly_lc_embed_norm_concat_bf16: next(),
             dfly_slot_scale_residual_bf16: next(),
             mla_sparse_kv_share_attn_sink_bf16: next(),
             mla_kv_rope_prep_bf16: next(),
@@ -591,6 +594,7 @@ impl GenericMetalPipelines {
             KernelId::DflyMtpSlotAddBf16 => self.dfly_mtp_slot_add_bf16.as_ref(),
             KernelId::DflyBuildDraftIdxI32 => self.dfly_build_draft_idx_i32.as_ref(),
             KernelId::DflyLcAddArgmaxConfBf16 => self.dfly_lc_add_argmax_conf_bf16.as_ref(),
+            KernelId::DflyLcEmbedNormConcatBf16 => self.dfly_lc_embed_norm_concat_bf16.as_ref(),
             KernelId::DflySlotScaleResidualBf16 => self.dfly_slot_scale_residual_bf16.as_ref(),
             KernelId::MlaSparseKvShareAttnSinkBf16 => {
                 self.mla_sparse_kv_share_attn_sink_bf16.as_ref()
@@ -717,6 +721,7 @@ const fn kernel_written_buf_mask(id: KernelId) -> Option<u32> {
         KernelId::GemmFp8B128Bf16
         | KernelId::GemmInt4G128Bf16
         | KernelId::MoeWeightedCombineBf16
+        | KernelId::DflyMtpSlotAddBf16
         | KernelId::CompressedIndexerGroupScoreF32 => Some(1 << 3),
         KernelId::BmmStridedBf16
         | KernelId::RmsNormBf16
@@ -726,14 +731,16 @@ const fn kernel_written_buf_mask(id: KernelId) -> Option<u32> {
         KernelId::AddInplaceBf16 | KernelId::MlaSwaTopkI32 | KernelId::IhcPostInjectBf16 => {
             Some(1 << 0)
         }
-        KernelId::IndexerTokKAppendF32 | KernelId::ArgmaxF32 => Some(1 << 1),
+        KernelId::IndexerTokKAppendF32 | KernelId::ArgmaxF32 | KernelId::DflyBuildDraftIdxI32 => {
+            Some(1 << 1)
+        }
         KernelId::MlaKvRopePrepBf16 => Some((1 << 3) | (1 << 4)),
-        KernelId::MlaSparseKvShareAttnSinkBf16 | KernelId::MoeInt4G128GateUpSwigluBf16 => {
-            Some(1 << 4)
-        }
-        KernelId::CompressedIndexerKeyPoolRopeF32 | KernelId::MoeInt4G128DownCombineBf16 => {
-            Some(1 << 5)
-        }
+        KernelId::MlaSparseKvShareAttnSinkBf16
+        | KernelId::MoeInt4G128GateUpSwigluBf16
+        | KernelId::DflyLcEmbedNormConcatBf16 => Some(1 << 4),
+        KernelId::CompressedIndexerKeyPoolRopeF32
+        | KernelId::MoeInt4G128DownCombineBf16
+        | KernelId::DflyLcAddArgmaxConfBf16 => Some(1 << 5),
         KernelId::MoeRouterGroupTopk => Some((1 << 2) | (1 << 3)),
         KernelId::MoeCsrGroupU32 => Some((1 << 1) | (1 << 2) | (1 << 3) | (1 << 4)),
         KernelId::MoeInt4G128GateUpSwigluCsrBf16 | KernelId::MoeInt4G128DownCsrBf16 => Some(1 << 7),
@@ -759,6 +766,9 @@ pub struct MetalDriver {
     dirty_writes: Vec<MetalBufRange>,
     dirty_all: bool,
     moe_dn_tmp: Option<MetalBuffer>,
+    lc_argmax_part_v: Option<MetalBuffer>,
+    lc_argmax_part_i: Option<MetalBuffer>,
+    op_profile: Option<std::collections::BTreeMap<String, (u64, f64)>>,
 }
 
 impl Drop for MetalDriver {
@@ -766,10 +776,47 @@ impl Drop for MetalDriver {
         // Flush any open command encoder BEFORE `self.dev` drops its underlying Metal device/mutex.
         let _ = self.flush_cmd();
         self.active_cmd = None;
+        if let Some(ref map) = self.op_profile
+            && !map.is_empty()
+        {
+            let mut rows: Vec<(&String, u64, f64)> =
+                map.iter().map(|(k, &(c, us))| (k, c, us)).collect();
+            rows.sort_by(|a, b| b.2.total_cmp(&a.2));
+            let total_us: f64 = rows.iter().map(|r| r.2).sum();
+            eprintln!(
+                "\n=== [SIPHON_METAL_OP_PROFILE] total_gpu={:.2} ms ===",
+                total_us * 1e-3
+            );
+            for (k, c, us) in rows.iter().take(35) {
+                eprintln!(
+                    "  {k:<54} calls={c:>5}  total={:>8.2} ms  per={:>7.1} us  ({:>5.1}%)",
+                    us * 1e-3,
+                    us / (*c as f64),
+                    100.0 * us / total_us.max(1e-6),
+                );
+            }
+        }
     }
 }
 
 impl MetalDriver {
+    fn profile_flush(&mut self, label: &str) -> Result<()> {
+        if self.op_profile.is_none() {
+            return Ok(());
+        }
+        if let Some(c) = self.active_cmd.take() {
+            let gpu_us = c.commit_and_wait_gpu_secs()? * 1.0e6;
+            self.dirty_reads.clear();
+            self.dirty_writes.clear();
+            self.dirty_all = false;
+            if let Some(ref mut map) = self.op_profile {
+                let e = map.entry(label.to_owned()).or_insert((0, 0.0));
+                e.0 += 1;
+                e.1 += gpu_us;
+            }
+        }
+        Ok(())
+    }
     fn ensure_cmd(&mut self) -> Result<()> {
         if self.active_cmd.is_none() {
             self.active_cmd = Some(if self.use_concurrent {
@@ -843,10 +890,93 @@ impl MetalDriver {
         if let Some(c) = self.active_cmd.take() {
             c.commit_and_wait()?;
         }
+        self.dev.wait_async()?;
         self.dirty_reads.clear();
         self.dirty_writes.clear();
         self.dirty_all = false;
         Ok(())
+    }
+
+    fn try_launch_dfly_lc_argmax_fast(
+        &mut self,
+        args: &KernelArgs<'_, MetalBuffer>,
+        bytes: &[u8],
+    ) -> Result<bool> {
+        if self
+            .pipes
+            .dense_moe
+            .as_ref()
+            .and_then(|dm| dm.select_dfly_lc_argmax(bytes))
+            .is_none()
+        {
+            return Ok(false);
+        }
+        if self.lc_argmax_part_v.is_none() {
+            self.lc_argmax_part_v = Some(self.dev.alloc_buffer(64 * 4)?);
+        }
+        if self.lc_argmax_part_i.is_none() {
+            self.lc_argmax_part_i = Some(self.dev.alloc_buffer(64 * 4)?);
+        }
+        let raw_bufs: Vec<_> = args.bufs().collect();
+        let r0 = MetalBufRange::from_slice(raw_bufs[0]);
+        let r1 = MetalBufRange::from_slice(raw_bufs[1]);
+        let r2 = MetalBufRange::from_slice(raw_bufs[2]);
+        let r3 = MetalBufRange::from_slice(raw_bufs[3]);
+        let r4 = MetalBufRange::from_slice(raw_bufs[4]);
+        let w5 = MetalBufRange::from_slice(raw_bufs[5]);
+        let val_rng = MetalBufRange::from_buf_offset(self.lc_argmax_part_v.as_ref().unwrap(), 0);
+        let idx_rng = MetalBufRange::from_buf_offset(self.lc_argmax_part_i.as_ref().unwrap(), 0);
+
+        self.prepare_dispatch(&[r0, r1], &[val_rng, idx_rng])?;
+        let plan = self
+            .pipes
+            .dense_moe
+            .as_ref()
+            .unwrap()
+            .select_dfly_lc_argmax(bytes)
+            .unwrap();
+        let val_ref = self.lc_argmax_part_v.as_ref().unwrap();
+        let idx_ref = self.lc_argmax_part_i.as_ref().unwrap();
+        let p_bufs = [
+            (raw_bufs[0].buf, raw_bufs[0].offset as u64),
+            (raw_bufs[1].buf, raw_bufs[1].offset as u64),
+            (val_ref, 0),
+            (idx_ref, 0),
+        ];
+        let cmd = self.active_cmd.as_mut().expect("active_cmd present");
+        dispatch_metal_packed_bytes(cmd, plan.part_pipe, [64, 1, 1], [128, 1, 1], &p_bufs, bytes)?;
+
+        self.prepare_dispatch(&[val_rng, idx_rng, r2, r3, r4], &[w5])?;
+        let plan = self
+            .pipes
+            .dense_moe
+            .as_ref()
+            .unwrap()
+            .select_dfly_lc_argmax(bytes)
+            .unwrap();
+        let val_ref = self.lc_argmax_part_v.as_ref().unwrap();
+        let idx_ref = self.lc_argmax_part_i.as_ref().unwrap();
+        let r_bufs = [
+            (val_ref, 0),
+            (idx_ref, 0),
+            (raw_bufs[2].buf, raw_bufs[2].offset as u64),
+            (raw_bufs[3].buf, raw_bufs[3].offset as u64),
+            (raw_bufs[4].buf, raw_bufs[4].offset as u64),
+            (raw_bufs[5].buf, raw_bufs[5].offset as u64),
+        ];
+        let cmd = self.active_cmd.as_mut().expect("active_cmd present");
+        dispatch_metal_packed_bytes(
+            cmd,
+            plan.reduce_pipe,
+            [1, 1, 1],
+            [128, 1, 1],
+            &r_bufs,
+            bytes,
+        )?;
+        if self.op_profile.is_some() {
+            self.profile_flush("dfly_lc_argmax_fast_64tg")?;
+        }
+        Ok(true)
     }
 
     fn try_launch_moe_dn_per_exp(
@@ -1052,6 +1182,28 @@ impl DeviceDriver for MetalDriver {
         self.flush_cmd()
     }
 
+    fn commit_async(&mut self) -> Result<()> {
+        if let Some(c) = self.active_cmd.take() {
+            c.commit_async()?;
+        }
+        self.dirty_reads.clear();
+        self.dirty_writes.clear();
+        self.dirty_all = false;
+        Ok(())
+    }
+
+    fn copy_htod_disjoint(
+        &mut self,
+        src: &[u8],
+        dst: &mut Self::Buf,
+        dst_offset: usize,
+    ) -> Result<()> {
+        // Unified-memory `StorageModeShared`: safe to write directly into a buffer not touched by
+        // any in-flight async command buffer without stalling the GPU!
+        dst.as_bytes_mut()[dst_offset..dst_offset + src.len()].copy_from_slice(src);
+        Ok(())
+    }
+
     fn has_kernel(&self, id: KernelId) -> bool {
         self.pipes.resolve(id).is_some()
     }
@@ -1072,6 +1224,12 @@ impl DeviceDriver for MetalDriver {
         if id == KernelId::MoeInt4G128DownCombineBf16
             && args.num_bufs() == 6
             && self.try_launch_moe_dn_per_exp(args, bytes)?
+        {
+            return Ok(());
+        }
+        if id == KernelId::DflyLcAddArgmaxConfBf16
+            && args.num_bufs() == 6
+            && self.try_launch_dfly_lc_argmax_fast(args, bytes)?
         {
             return Ok(());
         }
@@ -1128,7 +1286,22 @@ impl DeviceDriver for MetalDriver {
             (p, grid, block)
         };
         let cmd = self.active_cmd.as_mut().expect("active_cmd present");
-        dispatch_metal_packed_bytes(cmd, pipe, eff_grid, eff_block, &bufs, bytes)
+        dispatch_metal_packed_bytes(cmd, pipe, eff_grid, eff_block, &bufs, bytes)?;
+        if self.op_profile.is_some() {
+            let m_tag = if bytes.len() >= 4 {
+                u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+            } else {
+                0
+            };
+            let label = format!(
+                "{}[p0={m_tag},g={}x{}]",
+                id.name(),
+                eff_grid[0],
+                eff_grid[1]
+            );
+            self.profile_flush(&label)?;
+        }
+        Ok(())
     }
 
     fn attn_launch_geometry(
@@ -1479,6 +1652,9 @@ impl DeviceDriver for MetalDriver {
             .and_then(|dm| dm.select_bf16(m, n, k))
         {
             metal_dispatch(cmd, pipe, grid, [128, 1, 1], &bufs, &params);
+            if self.op_profile.is_some() {
+                self.profile_flush(&format!("gemm_bf16_fast[m={m},{n}x{k}]"))?;
+            }
             return Ok(());
         }
         if let Some(ref df) = self.pipes.dflash
@@ -2005,6 +2181,10 @@ impl MetalDecoderBackend {
             dirty_writes: Vec::with_capacity(16),
             dirty_all: false,
             moe_dn_tmp: None,
+            lc_argmax_part_v: None,
+            lc_argmax_part_i: None,
+            op_profile: (std::env::var("SIPHON_METAL_OP_PROFILE").as_deref() == Ok("1"))
+                .then(std::collections::BTreeMap::new),
         };
         Self::assemble(driver, loaded, opts, t0)
     }

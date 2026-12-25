@@ -351,6 +351,7 @@ struct GenericRocmKernels {
     dfly_mtp_slot_add_bf16: Option<HipFunction>,
     dfly_build_draft_idx_i32: Option<HipFunction>,
     dfly_lc_add_argmax_conf_bf16: Option<HipFunction>,
+    dfly_lc_embed_norm_concat_bf16: Option<HipFunction>,
     dfly_slot_scale_residual_bf16: Option<HipFunction>,
     mla_sparse_kv_share_attn_sink_bf16: Option<HipFunction>,
     mla_kv_rope_prep_bf16: Option<HipFunction>,
@@ -589,6 +590,7 @@ impl GenericRocmKernels {
             dfly_mtp_slot_add_bf16: opt(rt, "laminar_dfly_mtp_slot_add_bf16")?,
             dfly_build_draft_idx_i32: opt(rt, "laminar_dfly_build_draft_idx_i32")?,
             dfly_lc_add_argmax_conf_bf16: opt(rt, "laminar_dfly_lc_add_argmax_conf_bf16")?,
+            dfly_lc_embed_norm_concat_bf16: opt(rt, "laminar_dfly_lc_embed_norm_concat_bf16")?,
             dfly_slot_scale_residual_bf16: opt(rt, "laminar_dfly_slot_scale_residual_bf16")?,
             mla_sparse_kv_share_attn_sink_bf16: opt(
                 rt,
@@ -683,6 +685,7 @@ impl GenericRocmKernels {
             KernelId::DflyMtpSlotAddBf16 => self.dfly_mtp_slot_add_bf16,
             KernelId::DflyBuildDraftIdxI32 => self.dfly_build_draft_idx_i32,
             KernelId::DflyLcAddArgmaxConfBf16 => self.dfly_lc_add_argmax_conf_bf16,
+            KernelId::DflyLcEmbedNormConcatBf16 => self.dfly_lc_embed_norm_concat_bf16,
             KernelId::DflySlotScaleResidualBf16 => self.dfly_slot_scale_residual_bf16,
             KernelId::MlaSparseKvShareAttnSinkBf16 => self.mla_sparse_kv_share_attn_sink_bf16,
             KernelId::MlaKvRopePrepBf16 => self.mla_kv_rope_prep_bf16,

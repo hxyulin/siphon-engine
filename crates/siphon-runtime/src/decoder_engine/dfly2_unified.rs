@@ -68,6 +68,10 @@ pub(super) struct Dfly2UnifiedState<B> {
     d_shared_kv: B,
     /// Grow-on-demand pre-uploaded per-layer top-K index slab `[num_layers, b * max_total_k]` i32.
     d_draft_idx: B,
+    /// Optional GPU-resident copy of BF16 `embed_tokens` (`[vocab, H]`) for zero-sync GPU-chained
+    /// low-rank logit correction (`DflyLcEmbedNormConcatBf16` across all `max_drafts` slots in one
+    /// single command buffer).
+    lc_embed_bf16_gpu: Option<B>,
 }
 
 #[inline]
@@ -82,7 +86,12 @@ impl<B: DeviceBuffer> Dfly2UnifiedState<B> {
         clippy::too_many_lines,
         reason = "loads DFly2.1 weights and pre-allocates all block, MLA, and low-rank LC scratch buffers"
     )]
-    pub(super) fn load<D: DeviceDriver<Buf = B>>(driver: &mut D, dir: &Path) -> Result<Self> {
+    pub(super) fn load<D: DeviceDriver<Buf = B>>(
+        driver: &mut D,
+        dir: &Path,
+        embed: Option<&DeviceEmbedTable<B>>,
+        allow_gpu_lc_embed: bool,
+    ) -> Result<Self> {
         let t0 = Instant::now();
         let spec = Dfly2Spec::load(dir)?;
         let index = ShardIndex::open(dir)?;
@@ -125,7 +134,20 @@ impl<B: DeviceBuffer> Dfly2UnifiedState<B> {
         } else {
             2
         })?;
-        let lc_res = driver.alloc_zeros(16)?;
+        let lc_res = driver.alloc_zeros((b + 1) * 8)?;
+        let lc_embed_bf16_gpu = if allow_gpu_lc_embed
+            && weights.low_rank_lc.is_some()
+            && driver.has_kernel(KernelId::DflyLcEmbedNormConcatBf16)
+            && let Some(DeviceEmbedTable::Host(crate::weight_loader::HostEmbedTable::Bf16 {
+                data,
+                ..
+            })) = embed
+            && data.len() <= 2 * 1024 * 1024 * 1024
+        {
+            Some(driver.upload_bytes(data)?)
+        } else {
+            None
+        };
         let d_q = driver.alloc_zeros(b * n_q * qk_dim * 2)?;
         let d_qa = driver.alloc_zeros(b * qr * 2)?;
         let d_qres = driver.alloc_zeros(b * qr * 2)?;
@@ -187,6 +209,7 @@ impl<B: DeviceBuffer> Dfly2UnifiedState<B> {
             d_gated,
             d_shared_kv,
             d_draft_idx,
+            lc_embed_bf16_gpu,
         })
     }
 
@@ -271,6 +294,18 @@ impl<B: DeviceBuffer> Dfly2UnifiedState<B> {
             "DFly2.1 requires target anchor hidden ({} bytes)",
             h * 2
         );
+
+        let use_gpu_lc_chain_early = !need_logits
+            && sampling.is_greedy()
+            && self.weights.low_rank_lc.is_some()
+            && self.lc_embed_bf16_gpu.is_some()
+            && driver.has_kernel(KernelId::DflyLcAddArgmaxConfBf16)
+            && driver.has_kernel(KernelId::DflyLcEmbedNormConcatBf16);
+        if use_gpu_lc_chain_early {
+            let mut seed8 = [0u8; 8];
+            seed8[0..4].copy_from_slice(&anchor_tok.to_le_bytes());
+            driver.copy_htod(&seed8, &mut self.lc_res, 0)?;
+        }
 
         // 2. MTP fusion -> initial draft block hidden `[b, H]` (zero host sync when GPU kernel available!).
         if let Some(ref slot_gates) = self.weights.mtp_slot_gates {
@@ -984,116 +1019,94 @@ impl<B: DeviceBuffer> Dfly2UnifiedState<B> {
                 0
             };
 
-            for k in 0..max_drafts {
-                let scale = if disable_lc {
-                    0.0
-                } else {
-                    lc.slot_scale_f32.get(k).copied().unwrap_or(1.0)
-                };
-                if scale != 0.0 || has_conf {
-                    match embed {
-                        DeviceEmbedTable::Host(host_embed) => {
-                            host_embed.gather_rows_to_bf16_bytes(
-                                &[prev_tok],
-                                None,
-                                None,
-                                &mut h_prev_emb,
-                            )?;
-                            driver.copy_htod(&h_prev_emb, &mut self.sub_out, 0)?;
-                        }
-                        DeviceEmbedTable::GpuNvfp4(emb) => {
-                            let d_t = driver.upload_bytes(&prev_tok.to_le_bytes())?;
-                            let mut a = KernelArgs::new();
-                            a.buf(&d_t)
-                                .buf(&emb.w_u8)
-                                .buf(&emb.sc_u8)
-                                .buf(&self.sub_out)
-                                .f32(emb.gs2)
-                                .f32(eps)
-                                .u32(h as u32)
-                                .u32(1)
-                                .u32(0);
-                            driver.launch_kernel(
-                                KernelId::EmbedNvfp4Bf16,
-                                [1, 1, 1],
-                                [256, 1, 1],
-                                0,
-                                &a,
-                            )?;
-                            keep_alive.push(d_t);
-                        }
-                    }
-                    launch_rmsnorm(
-                        driver,
-                        BufSlice::range(&self.sub_out, 0, h * 2),
-                        &lc.embed_norm,
-                        &self.corr_out,
-                        eps,
-                        h,
-                        1,
-                        0,
-                    )?;
-                    driver.copy_dtod(&self.normed, k * h * 2, &mut self.lc_in, 0, h * 2)?;
-                    driver.copy_dtod(&self.corr_out, 0, &mut self.lc_in, h * 2, h * 2)?;
-                    let _ = driver.linear(
-                        BufSlice::full(&self.lc_in),
-                        &lc.gate_proj,
-                        BufSlice::full(&self.lc_gate),
-                        1,
-                        false,
-                        lctx,
-                    )?;
-                    let _ = driver.linear(
-                        BufSlice::full(&self.lc_in),
-                        &lc.up_proj,
-                        BufSlice::full(&self.lc_up),
-                        1,
-                        false,
-                        lctx,
-                    )?;
-                    let n_lc = lc.inter_dim as u32;
-                    let mut sw = KernelArgs::new();
-                    sw.buf(&self.lc_gate)
-                        .buf(&self.lc_up)
-                        .buf(&self.lc_act)
-                        .u32(n_lc);
-                    driver.launch_kernel(
-                        KernelId::SwigluBf16,
-                        [n_lc.div_ceil(256), 1, 1],
-                        [256, 1, 1],
-                        0,
-                        &sw,
-                    )?;
-                    let _ = driver.linear(
-                        BufSlice::full(&self.lc_act),
-                        &lc.down_proj,
-                        BufSlice::full(&self.lc_feat),
-                        1,
-                        false,
-                        lctx,
-                    )?;
-                    if scale != 0.0 {
+            if use_gpu_lc_chain_early {
+                // Zero-sync GPU-chained LC loop: ALL `max_drafts` slots execute in the SAME
+                // unbroken GPU command buffer as the 5-layer backbone + `own_lm_head` (0
+                // intermediate flushes, 1 single `max_drafts * 8`-byte readback at the end!).
+                let emb_gpu = self
+                    .lc_embed_bf16_gpu
+                    .as_ref()
+                    .expect("lc_embed_bf16_gpu checked");
+                for k in 0..max_drafts {
+                    let scale = if disable_lc {
+                        0.0
+                    } else {
+                        lc.slot_scale_f32.get(k).copied().unwrap_or(1.0)
+                    };
+                    if scale != 0.0 || has_conf {
+                        let mut ea = KernelArgs::new();
+                        ea.buf(&self.lc_res)
+                            .buf(emb_gpu)
+                            .buf(&lc.embed_norm)
+                            .buf(&self.normed)
+                            .buf(&self.lc_in)
+                            .u32(k as u32)
+                            .u32(2u32)
+                            .u32(h as u32)
+                            .f32(eps);
+                        driver.launch_kernel(
+                            KernelId::DflyLcEmbedNormConcatBf16,
+                            [1, 1, 1],
+                            [256, 1, 1],
+                            0,
+                            &ea,
+                        )?;
                         let _ = driver.linear(
-                            BufSlice::full(&self.lc_feat),
-                            &lc.out_proj,
-                            BufSlice::full(&self.lc_delta),
+                            BufSlice::full(&self.lc_in),
+                            &lc.gate_proj,
+                            BufSlice::full(&self.lc_gate),
                             1,
                             false,
                             lctx,
                         )?;
+                        let _ = driver.linear(
+                            BufSlice::full(&self.lc_in),
+                            &lc.up_proj,
+                            BufSlice::full(&self.lc_up),
+                            1,
+                            false,
+                            lctx,
+                        )?;
+                        let n_lc = lc.inter_dim as u32;
+                        let mut sw = KernelArgs::new();
+                        sw.buf(&self.lc_gate)
+                            .buf(&self.lc_up)
+                            .buf(&self.lc_act)
+                            .u32(n_lc);
+                        driver.launch_kernel(
+                            KernelId::SwigluBf16,
+                            [n_lc.div_ceil(256), 1, 1],
+                            [256, 1, 1],
+                            0,
+                            &sw,
+                        )?;
+                        let _ = driver.linear(
+                            BufSlice::full(&self.lc_act),
+                            &lc.down_proj,
+                            BufSlice::full(&self.lc_feat),
+                            1,
+                            false,
+                            lctx,
+                        )?;
+                        if scale != 0.0 {
+                            let _ = driver.linear(
+                                BufSlice::full(&self.lc_feat),
+                                &lc.out_proj,
+                                BufSlice::full(&self.lc_delta),
+                                1,
+                                false,
+                                lctx,
+                            )?;
+                        }
                     }
-                }
-
-                let h_slot = slot_off + k;
-                let (best_id, slot_conf) = if use_gpu_lc_argmax {
-                    // Zero full-vocab DtoH: combine + argmax + confidence head on GPU, download 8 bytes!
+                    let h_slot = slot_off + k;
                     let mut aa = KernelArgs::new();
                     aa.slice(BufSlice::range(&self.logits_bf16, k * vocab * 2, vocab * 2))
                         .buf(&self.lc_delta)
                         .slice(BufSlice::range(&self.out_hidden, h_slot * h * 2, h * 2))
                         .buf(&self.lc_feat)
                         .buf(&self.weights.conf_w_full_gpu)
-                        .buf(&self.lc_res)
+                        .slice(BufSlice::range(&self.lc_res, (k + 1) * 8, 8))
                         .u32(vocab as u32)
                         .u32(h as u32)
                         .u32(conf_lc_rank as u32)
@@ -1107,82 +1120,219 @@ impl<B: DeviceBuffer> Dfly2UnifiedState<B> {
                         0,
                         &aa,
                     )?;
-                    let mut res8 = [0u8; 8];
-                    driver.copy_dtoh(&self.lc_res, 0, &mut res8)?;
-                    let tok = u32::from_le_bytes(res8[0..4].try_into().unwrap());
-                    let cf = f32::from_le_bytes(res8[4..8].try_into().unwrap());
-                    (tok, cf)
-                } else {
-                    if scale != 0.0 {
-                        h_delta.resize(vocab * 2, 0u8);
-                        driver.copy_dtoh(&self.lc_delta, 0, &mut h_delta)?;
+                }
+                let mut res_all = vec![0u8; max_drafts * 8];
+                driver.copy_dtoh(&self.lc_res, 8, &mut res_all)?;
+                for k in 0..max_drafts {
+                    let tok = u32::from_le_bytes(res_all[k * 8..k * 8 + 4].try_into().unwrap());
+                    let cf = f32::from_le_bytes(res_all[k * 8 + 4..k * 8 + 8].try_into().unwrap());
+                    draft_tokens.push(tok);
+                    confidences[slot_off + k] = cf;
+                    if conf_thresh > 0.0 && cf < conf_thresh {
+                        break;
                     }
-                    if has_conf {
-                        h_lc_feat.resize(lc.rank * 2, 0u8);
-                        driver.copy_dtoh(&self.lc_feat, 0, &mut h_lc_feat)?;
-                    }
-                    let base_row = k * vocab;
-                    let tok = if want_host_logits {
-                        if scale == 0.0 {
-                            for (v, dst) in slot_logits_tmp.iter_mut().enumerate() {
-                                *dst = read_bf16_fast(&h_base_lg, base_row + v);
-                            }
-                        } else {
-                            for (v, dst) in slot_logits_tmp.iter_mut().enumerate() {
-                                let bv = read_bf16_fast(&h_base_lg, base_row + v);
-                                let dv = read_bf16_fast(&h_delta, v);
-                                *dst = scale.mul_add(dv, bv);
-                            }
-                        }
-                        draft_logits.extend_from_slice(&slot_logits_tmp);
-                        sample_logits_host(&slot_logits_tmp, sampling, rng)
+                }
+            } else {
+                for k in 0..max_drafts {
+                    let scale = if disable_lc {
+                        0.0
                     } else {
-                        let mut best_id = 0u32;
-                        let mut best_v = f32::NEG_INFINITY;
-                        if scale == 0.0 {
-                            for v in 0..vocab {
-                                let val = read_bf16_fast(&h_base_lg, base_row + v);
-                                if val > best_v {
-                                    best_v = val;
-                                    best_id = v as u32;
-                                }
+                        lc.slot_scale_f32.get(k).copied().unwrap_or(1.0)
+                    };
+                    if scale != 0.0 || has_conf {
+                        match embed {
+                            DeviceEmbedTable::Host(host_embed) => {
+                                host_embed.gather_rows_to_bf16_bytes(
+                                    &[prev_tok],
+                                    None,
+                                    None,
+                                    &mut h_prev_emb,
+                                )?;
+                                driver.copy_htod(&h_prev_emb, &mut self.sub_out, 0)?;
                             }
-                        } else {
-                            for v in 0..vocab {
-                                let bv = read_bf16_fast(&h_base_lg, base_row + v);
-                                let dv = read_bf16_fast(&h_delta, v);
-                                let val = scale.mul_add(dv, bv);
-                                if val > best_v {
-                                    best_v = val;
-                                    best_id = v as u32;
-                                }
+                            DeviceEmbedTable::GpuNvfp4(emb) => {
+                                let d_t = driver.upload_bytes(&prev_tok.to_le_bytes())?;
+                                let mut a = KernelArgs::new();
+                                a.buf(&d_t)
+                                    .buf(&emb.w_u8)
+                                    .buf(&emb.sc_u8)
+                                    .buf(&self.sub_out)
+                                    .f32(emb.gs2)
+                                    .f32(eps)
+                                    .u32(h as u32)
+                                    .u32(1)
+                                    .u32(0);
+                                driver.launch_kernel(
+                                    KernelId::EmbedNvfp4Bf16,
+                                    [1, 1, 1],
+                                    [256, 1, 1],
+                                    0,
+                                    &a,
+                                )?;
+                                keep_alive.push(d_t);
                             }
                         }
-                        best_id
+                        launch_rmsnorm(
+                            driver,
+                            BufSlice::range(&self.sub_out, 0, h * 2),
+                            &lc.embed_norm,
+                            &self.corr_out,
+                            eps,
+                            h,
+                            1,
+                            0,
+                        )?;
+                        driver.copy_dtod(&self.normed, k * h * 2, &mut self.lc_in, 0, h * 2)?;
+                        driver.copy_dtod(&self.corr_out, 0, &mut self.lc_in, h * 2, h * 2)?;
+                        let _ = driver.linear(
+                            BufSlice::full(&self.lc_in),
+                            &lc.gate_proj,
+                            BufSlice::full(&self.lc_gate),
+                            1,
+                            false,
+                            lctx,
+                        )?;
+                        let _ = driver.linear(
+                            BufSlice::full(&self.lc_in),
+                            &lc.up_proj,
+                            BufSlice::full(&self.lc_up),
+                            1,
+                            false,
+                            lctx,
+                        )?;
+                        let n_lc = lc.inter_dim as u32;
+                        let mut sw = KernelArgs::new();
+                        sw.buf(&self.lc_gate)
+                            .buf(&self.lc_up)
+                            .buf(&self.lc_act)
+                            .u32(n_lc);
+                        driver.launch_kernel(
+                            KernelId::SwigluBf16,
+                            [n_lc.div_ceil(256), 1, 1],
+                            [256, 1, 1],
+                            0,
+                            &sw,
+                        )?;
+                        let _ = driver.linear(
+                            BufSlice::full(&self.lc_act),
+                            &lc.down_proj,
+                            BufSlice::full(&self.lc_feat),
+                            1,
+                            false,
+                            lctx,
+                        )?;
+                        if scale != 0.0 {
+                            let _ = driver.linear(
+                                BufSlice::full(&self.lc_feat),
+                                &lc.out_proj,
+                                BufSlice::full(&self.lc_delta),
+                                1,
+                                false,
+                                lctx,
+                            )?;
+                        }
+                    }
+
+                    let h_slot = slot_off + k;
+                    let (best_id, slot_conf) = if use_gpu_lc_argmax {
+                        // Zero full-vocab DtoH: combine + argmax + confidence head on GPU, download 8 bytes!
+                        let mut aa = KernelArgs::new();
+                        aa.slice(BufSlice::range(&self.logits_bf16, k * vocab * 2, vocab * 2))
+                            .buf(&self.lc_delta)
+                            .slice(BufSlice::range(&self.out_hidden, h_slot * h * 2, h * 2))
+                            .buf(&self.lc_feat)
+                            .buf(&self.weights.conf_w_full_gpu)
+                            .buf(&self.lc_res)
+                            .u32(vocab as u32)
+                            .u32(h as u32)
+                            .u32(conf_lc_rank as u32)
+                            .f32(scale)
+                            .f32(self.weights.conf_bias)
+                            .u32(u32::from(has_conf));
+                        driver.launch_kernel(
+                            KernelId::DflyLcAddArgmaxConfBf16,
+                            [1, 1, 1],
+                            [256, 1, 1],
+                            0,
+                            &aa,
+                        )?;
+                        let mut res8 = [0u8; 8];
+                        driver.copy_dtoh(&self.lc_res, 0, &mut res8)?;
+                        let tok = u32::from_le_bytes(res8[0..4].try_into().unwrap());
+                        let cf = f32::from_le_bytes(res8[4..8].try_into().unwrap());
+                        (tok, cf)
+                    } else {
+                        if scale != 0.0 {
+                            h_delta.resize(vocab * 2, 0u8);
+                            driver.copy_dtoh(&self.lc_delta, 0, &mut h_delta)?;
+                        }
+                        if has_conf {
+                            h_lc_feat.resize(lc.rank * 2, 0u8);
+                            driver.copy_dtoh(&self.lc_feat, 0, &mut h_lc_feat)?;
+                        }
+                        let base_row = k * vocab;
+                        let tok = if want_host_logits {
+                            if scale == 0.0 {
+                                for (v, dst) in slot_logits_tmp.iter_mut().enumerate() {
+                                    *dst = read_bf16_fast(&h_base_lg, base_row + v);
+                                }
+                            } else {
+                                for (v, dst) in slot_logits_tmp.iter_mut().enumerate() {
+                                    let bv = read_bf16_fast(&h_base_lg, base_row + v);
+                                    let dv = read_bf16_fast(&h_delta, v);
+                                    *dst = scale.mul_add(dv, bv);
+                                }
+                            }
+                            draft_logits.extend_from_slice(&slot_logits_tmp);
+                            sample_logits_host(&slot_logits_tmp, sampling, rng)
+                        } else {
+                            let mut best_id = 0u32;
+                            let mut best_v = f32::NEG_INFINITY;
+                            if scale == 0.0 {
+                                for v in 0..vocab {
+                                    let val = read_bf16_fast(&h_base_lg, base_row + v);
+                                    if val > best_v {
+                                        best_v = val;
+                                        best_id = v as u32;
+                                    }
+                                }
+                            } else {
+                                for v in 0..vocab {
+                                    let bv = read_bf16_fast(&h_base_lg, base_row + v);
+                                    let dv = read_bf16_fast(&h_delta, v);
+                                    let val = scale.mul_add(dv, bv);
+                                    if val > best_v {
+                                        best_v = val;
+                                        best_id = v as u32;
+                                    }
+                                }
+                            }
+                            best_id
+                        };
+
+                        let mut cf = 1.0_f32;
+                        if has_conf {
+                            let cw = &self.weights.conf_w_f32;
+                            let mut dot = self.weights.conf_bias;
+                            for (d, &w) in cw.iter().enumerate().take(h) {
+                                dot = w.mul_add(read_bf16_fast(&h_out_hidden, h_slot * h + d), dot);
+                            }
+                            if cw.len() >= h + lc.rank {
+                                for r in 0..lc.rank {
+                                    dot = cw[h + r].mul_add(read_bf16_fast(&h_lc_feat, r), dot);
+                                }
+                            }
+                            cf = 1.0 / (1.0 + (-dot).exp());
+                        }
+                        (tok, cf)
                     };
 
-                    let mut cf = 1.0_f32;
-                    if has_conf {
-                        let cw = &self.weights.conf_w_f32;
-                        let mut dot = self.weights.conf_bias;
-                        for (d, &w) in cw.iter().enumerate().take(h) {
-                            dot = w.mul_add(read_bf16_fast(&h_out_hidden, h_slot * h + d), dot);
-                        }
-                        if cw.len() >= h + lc.rank {
-                            for r in 0..lc.rank {
-                                dot = cw[h + r].mul_add(read_bf16_fast(&h_lc_feat, r), dot);
-                            }
-                        }
-                        cf = 1.0 / (1.0 + (-dot).exp());
+                    draft_tokens.push(best_id);
+                    prev_tok = best_id;
+                    confidences[h_slot] = slot_conf;
+                    if conf_thresh > 0.0 && slot_conf < conf_thresh {
+                        break;
                     }
-                    (tok, cf)
-                };
-
-                draft_tokens.push(best_id);
-                prev_tok = best_id;
-                confidences[h_slot] = slot_conf;
-                if conf_thresh > 0.0 && slot_conf < conf_thresh {
-                    break;
                 }
             }
             if prof {

@@ -69,7 +69,7 @@ pub(super) struct Hy41EngramHostLookup {
 
 /// Per-layer weights for one `HYV4FlashEngramLayer`.
 pub(super) struct Hy41EngramLayer<B> {
-    pub(super) host: Hy41EngramHostLookup,
+    pub(super) host: std::sync::Arc<Hy41EngramHostLookup>,
     pub(super) hc_mult: usize,
     pub(super) hidden: usize,
     pub(super) value_proj: LinearWeight<B>,
@@ -108,6 +108,14 @@ impl<B: DeviceBuffer> Hy41EngramLayer<B> {
             + self.pre_gamma_gpu.byte_len()
             + self.hc_scales_gpu.byte_len()
     }
+}
+
+type EngramPrefetchHandle = std::thread::JoinHandle<Result<(usize, Vec<u8>)>>;
+
+/// Background NVMe/HTTP Engram prefetch handle overlapped with GPU execution of layers `0..2`.
+pub(super) struct PendingEngramPrefetch {
+    handles: Vec<EngramPrefetchHandle>,
+    n_toks: usize,
 }
 
 /// Complete host-mmap Engram runtime across all stage layers of a `Hy4.1-flash` model.
@@ -394,7 +402,7 @@ impl<B: DeviceBuffer> Hy41EngramState<B> {
             let hc_scales_gpu = alloc.upload_bytes(&stack_f32_bytes(&unified_per_hc_scales))?;
 
             let layer = Hy41EngramLayer {
-                host: Hy41EngramHostLookup {
+                host: std::sync::Arc::new(Hy41EngramHostLookup {
                     head_vocab_sizes,
                     head_offsets,
                     hash_multipliers,
@@ -405,7 +413,7 @@ impl<B: DeviceBuffer> Hy41EngramState<B> {
                     lookup_table,
                     embedding_table,
                     lookup_per_head_norms,
-                },
+                }),
                 hc_mult,
                 hidden: h,
                 value_proj,
@@ -471,6 +479,110 @@ impl<B: DeviceBuffer> Hy41EngramState<B> {
     #[inline]
     pub(super) fn has_layer(&self, global_layer: usize) -> bool {
         self.layers.contains_key(&global_layer)
+    }
+
+    /// Returns the lowest global layer index that has an Engram residual injection.
+    #[inline]
+    pub(super) fn first_engram_layer(&self) -> Option<usize> {
+        self.layers.keys().copied().min()
+    }
+
+    /// Updates per-slot token histories for the current chunk and spawns background NVMe/HTTP
+    /// prefetch threads for all Engram layers without blocking, allowing the caller to encode
+    /// and asynchronously submit earlier transformer layers (e.g. layers `0..2`) to the GPU in
+    /// parallel with Engram I/O.
+    pub(super) fn start_async_prefetch(
+        &mut self,
+        tokens: &[u32],
+        slot_runs: &[(usize, usize, usize)],
+    ) -> Option<PendingEngramPrefetch> {
+        let k = self.max_ngram_size;
+        let n_toks = tokens.len();
+        self.step_ngrams.clear();
+        self.step_ngrams.reserve(n_toks * k);
+        self.step_mask.clear();
+        self.step_mask.reserve(n_toks);
+        self.preuploaded_n_toks = 0;
+
+        let mut tok_cursor = 0usize;
+        for &(slot, pos0, len) in slot_runs {
+            if slot >= self.slot_history.len() {
+                self.slot_history.resize_with(slot + 1, Vec::new);
+            }
+            let hist = &mut self.slot_history[slot];
+            if pos0 < hist.len() {
+                hist.truncate(pos0);
+            } else if pos0 > hist.len() {
+                hist.resize(pos0, self.pad_id);
+            }
+            let slice = &tokens[tok_cursor..tok_cursor + len];
+            hist.extend_from_slice(slice);
+
+            for (i, &tok) in slice.iter().enumerate() {
+                let pos = pos0 + i;
+                self.step_mask.push(tok != self.pad_id);
+                for offset in 0..k {
+                    let t = if pos >= offset {
+                        hist[pos - offset]
+                    } else {
+                        self.pad_id
+                    };
+                    self.step_ngrams.push(t);
+                }
+            }
+            tok_cursor += len;
+        }
+
+        if n_toks == 0 || !self.step_mask.iter().any(|&m| m) {
+            return None;
+        }
+
+        let engram_dim = self.engram_dim;
+        let ngrams = std::sync::Arc::new(self.step_ngrams.clone());
+        let mask = std::sync::Arc::new(self.step_mask.clone());
+        let mut handles = Vec::with_capacity(self.layers.len());
+        for (&lid, layer) in &self.layers {
+            let host = std::sync::Arc::clone(&layer.host);
+            let ng = std::sync::Arc::clone(&ngrams);
+            let mk = std::sync::Arc::clone(&mask);
+            handles.push(std::thread::spawn(move || -> Result<(usize, Vec<u8>)> {
+                let emb = build_engram_emb_bf16(&host, &ng, &mk, n_toks, engram_dim)?;
+                Ok((lid, emb))
+            }));
+        }
+        Some(PendingEngramPrefetch { handles, n_toks })
+    }
+
+    /// Joins background Engram prefetch threads started by [`Self::start_async_prefetch`] and
+    /// copies embeddings into disjoint device buffers (zero stall on Metal unified memory).
+    pub(super) fn finish_async_prefetch_and_upload<D: DeviceDriver<Buf = B>>(
+        &mut self,
+        driver: &mut D,
+        pending: PendingEngramPrefetch,
+    ) -> Result<()> {
+        let mut embs = Vec::with_capacity(pending.handles.len());
+        for h in pending.handles {
+            embs.push(
+                h.join()
+                    .map_err(|_| anyhow::anyhow!("Hy4.1 Engram prefetch thread panicked"))??,
+            );
+        }
+        for (lid, emb_bf16) in &embs {
+            let layer = self.layers.get_mut(lid).expect("layer present");
+            if emb_bf16.len() <= layer.emb_gpu.byte_len() {
+                driver.copy_htod_disjoint(emb_bf16, &mut layer.emb_gpu, 0)?;
+            }
+        }
+        let mask_bytes: Vec<u8> = self
+            .step_mask
+            .iter()
+            .flat_map(|&m| u32::from(m).to_le_bytes())
+            .collect();
+        if mask_bytes.len() <= self.mask_gpu.byte_len() {
+            driver.copy_htod_disjoint(&mask_bytes, &mut self.mask_gpu, 0)?;
+            self.preuploaded_n_toks = pending.n_toks;
+        }
+        Ok(())
     }
 
     /// Updates per-slot token histories for the current chunk, builds `step_ngrams`/`step_mask`,

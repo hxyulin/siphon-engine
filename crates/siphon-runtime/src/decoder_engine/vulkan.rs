@@ -150,6 +150,7 @@ struct GenericVulkanPipelines {
     dfly_mtp_slot_add_bf16: Option<VulkanPipeline>,
     dfly_build_draft_idx_i32: Option<VulkanPipeline>,
     dfly_lc_add_argmax_conf_bf16: Option<VulkanPipeline>,
+    dfly_lc_embed_norm_concat_bf16: Option<VulkanPipeline>,
     dfly_slot_scale_residual_bf16: Option<VulkanPipeline>,
     mla_sparse_kv_share_attn_sink_bf16: Option<VulkanPipeline>,
     mla_kv_rope_prep_bf16: Option<VulkanPipeline>,
@@ -360,6 +361,13 @@ impl GenericVulkanPipelines {
                 6,
                 24,
             )?,
+            dfly_lc_embed_norm_concat_bf16: compile_opt(
+                rt,
+                &shaders,
+                "laminar_dfly_lc_embed_norm_concat_bf16",
+                5,
+                16,
+            )?,
             dfly_slot_scale_residual_bf16: compile_opt(
                 rt,
                 &shaders,
@@ -494,6 +502,7 @@ impl GenericVulkanPipelines {
             KernelId::DflyMtpSlotAddBf16 => self.dfly_mtp_slot_add_bf16.as_ref(),
             KernelId::DflyBuildDraftIdxI32 => self.dfly_build_draft_idx_i32.as_ref(),
             KernelId::DflyLcAddArgmaxConfBf16 => self.dfly_lc_add_argmax_conf_bf16.as_ref(),
+            KernelId::DflyLcEmbedNormConcatBf16 => self.dfly_lc_embed_norm_concat_bf16.as_ref(),
             KernelId::DflySlotScaleResidualBf16 => self.dfly_slot_scale_residual_bf16.as_ref(),
             KernelId::MlaSparseKvShareAttnSinkBf16 => {
                 self.mla_sparse_kv_share_attn_sink_bf16.as_ref()

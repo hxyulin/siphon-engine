@@ -200,6 +200,16 @@ unsafe extern "C" {
         err_buf: *mut c_char,
         err_cap: usize,
     ) -> i32;
+    fn siphon_metal_cmd_commit_async(
+        cmd: *mut SiphonMetalCmd,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> i32;
+    fn siphon_metal_device_wait_async(
+        dev: *const SiphonMetalDevice,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> i32;
 }
 
 fn decode_err(buf: &[c_char]) -> String {
@@ -499,6 +509,19 @@ impl MetalDevice {
             slice::from_raw_parts(data.as_ptr().cast::<u8>(), std::mem::size_of_val(data))
         };
         self.buffer_from_bytes(bytes)
+    }
+
+    /// Waits for any in-flight command buffer submitted via [`MetalCmdEncoder::commit_async`].
+    pub fn wait_async(&self) -> Result<()> {
+        let mut err = [0 as c_char; 512];
+        // SAFETY: `self.raw` is valid for `&self`.
+        let rc = unsafe {
+            siphon_metal_device_wait_async(self.raw.as_ptr(), err.as_mut_ptr(), err.len())
+        };
+        if rc != 0 {
+            bail!("Metal async GPU wait failed: {}", decode_err(&err));
+        }
+        Ok(())
     }
 
     /// Begins a batched command buffer with a single serial compute encoder.
@@ -1047,6 +1070,21 @@ impl MetalCmdEncoder {
                 size,
             );
         }
+    }
+
+    /// Ends encoding and submits the command buffer to the Apple GPU without blocking the host.
+    ///
+    /// Call [`MetalDevice::wait_async`] (or begin a new command buffer) before reading GPU outputs.
+    pub fn commit_async(mut self) -> Result<()> {
+        let raw = self.raw.take().expect("command buffer already committed");
+        let mut err = [0 as c_char; 512];
+        // SAFETY: consumes `raw` exactly once.
+        let rc =
+            unsafe { siphon_metal_cmd_commit_async(raw.as_ptr(), err.as_mut_ptr(), err.len()) };
+        if rc != 0 {
+            bail!("Metal async GPU commit failed: {}", decode_err(&err));
+        }
+        Ok(())
     }
 
     /// Ends encoding, submits the command buffer to the Apple GPU, and blocks until completion.

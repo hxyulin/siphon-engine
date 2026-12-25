@@ -288,6 +288,7 @@ pub enum KernelId {
     DflyMtpSlotAddBf16,
     DflyBuildDraftIdxI32,
     DflyLcAddArgmaxConfBf16,
+    DflyLcEmbedNormConcatBf16,
     DflySlotScaleResidualBf16,
     MlaSparseKvShareAttnSinkBf16,
     MlaKvRopePrepBf16,
@@ -360,6 +361,7 @@ impl KernelId {
             Self::DflyMtpSlotAddBf16 => "laminar_dfly_mtp_slot_add_bf16",
             Self::DflyBuildDraftIdxI32 => "laminar_dfly_build_draft_idx_i32",
             Self::DflyLcAddArgmaxConfBf16 => "laminar_dfly_lc_add_argmax_conf_bf16",
+            Self::DflyLcEmbedNormConcatBf16 => "laminar_dfly_lc_embed_norm_concat_bf16",
             Self::DflySlotScaleResidualBf16 => "laminar_dfly_slot_scale_residual_bf16",
             Self::MlaSparseKvShareAttnSinkBf16 => "laminar_mla_sparse_kv_share_attn_sink_bf16",
             Self::MlaKvRopePrepBf16 => "laminar_mla_kv_rope_prep_bf16",
@@ -994,6 +996,23 @@ pub trait DeviceDriver: Sized {
     /// leaving async GPU streams (CUDA/ROCm) overlapping without a full host stall.
     fn flush_pending_work(&mut self) -> Result<()> {
         Ok(())
+    }
+
+    /// Submits any queued GPU work asynchronously without blocking the host thread so CPU I/O
+    /// (e.g. local Engram NVMe reads for deeper layers) can overlap with GPU execution.
+    fn commit_async(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    /// Copies `src` into a disjoint device buffer that is NOT read or written by any in-flight
+    /// GPU work submitted via [`Self::commit_async`], avoiding a host stall on unified memory.
+    fn copy_htod_disjoint(
+        &mut self,
+        src: &[u8],
+        dst: &mut Self::Buf,
+        dst_offset: usize,
+    ) -> Result<()> {
+        self.copy_htod(src, dst, dst_offset)
     }
 
     /// Loads `DFlash-2` base weights (and optional GPU selector codebooks when

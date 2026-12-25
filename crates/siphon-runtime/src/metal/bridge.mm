@@ -40,6 +40,8 @@ struct SiphonMetalDevice {
     id<MTLBuffer> push_buf = nil;
     id<MTLSharedEvent> sync_event = nil;
     uint64_t sync_value = 0;
+    uint64_t pending_async_val = 0;
+    id<MTLCommandBuffer> pending_async_cb3 = nil;
     std::shared_ptr<SiphonResidencyState> residency;
     std::atomic<bool> cmd4_busy{false};
 };
@@ -202,8 +204,36 @@ SiphonMetalDevice* siphon_metal_device_create(char* err_buf, size_t err_cap) {
     }
 }
 
+static int32_t wait_pending_async(SiphonMetalDevice* dev, char* err_buf, size_t err_cap) {
+    if (!dev) return 0;
+    if (dev->mtl4_enabled && dev->pending_async_val != 0) {
+        uint64_t val = dev->pending_async_val;
+        dev->pending_async_val = 0;
+        bool ok = [dev->sync_event waitUntilSignaledValue:val timeoutMS:60000];
+        dev->cmd4_busy.store(false, std::memory_order_release);
+        if (!ok) {
+            write_err(err_buf, err_cap, @"MTL4SharedEvent async wait timed out after 60s");
+            return -1;
+        }
+    }
+    if (dev->pending_async_cb3) {
+        id<MTLCommandBuffer> cb = dev->pending_async_cb3;
+        dev->pending_async_cb3 = nil;
+        [cb waitUntilCompleted];
+        if ([cb status] == MTLCommandBufferStatusError) {
+            NSError* err = [cb error];
+            write_err(err_buf, err_cap, err ? [err localizedDescription] : @"async MTLCommandBuffer failed");
+            return -1;
+        }
+    }
+    return 0;
+}
+
 void siphon_metal_device_destroy(SiphonMetalDevice* dev) {
     @autoreleasepool {
+        if (dev) {
+            wait_pending_async(dev, nullptr, 0);
+        }
         delete dev;
     }
 }
@@ -632,6 +662,9 @@ SiphonMetalCmd* siphon_metal_cmd_begin(
             write_err(err_buf, err_cap, @"null device");
             return nullptr;
         }
+        if (wait_pending_async(const_cast<SiphonMetalDevice*>(dev), err_buf, err_cap) != 0) {
+            return nullptr;
+        }
         id<MTLCommandBuffer> cmd_buf = [dev->queue commandBufferWithUnretainedReferences];
         if (!cmd_buf) {
             write_err(err_buf, err_cap, @"commandBufferWithUnretainedReferences returned nil");
@@ -662,6 +695,9 @@ SiphonMetalCmd* siphon_metal_cmd_begin_concurrent(
             return nullptr;
         }
         auto* dev = const_cast<SiphonMetalDevice*>(dev_const);
+        if (wait_pending_async(dev, err_buf, err_cap) != 0) {
+            return nullptr;
+        }
         if (dev->mtl4_enabled) {
             bool expected = false;
             if (dev->cmd4_busy.compare_exchange_strong(expected, true, std::memory_order_acquire)) {
@@ -933,6 +969,70 @@ int32_t siphon_metal_cmd_commit_and_wait(
     size_t err_cap
 ) {
     return siphon_metal_cmd_commit_and_wait_timed(cmd, nullptr, err_buf, err_cap);
+}
+
+int32_t siphon_metal_cmd_commit_async(
+    SiphonMetalCmd* cmd,
+    char* err_buf,
+    size_t err_cap
+) {
+    @autoreleasepool {
+        if (!cmd) {
+            write_err(err_buf, err_cap, @"null command handle");
+            return -1;
+        }
+        if (cmd->is_mtl4) {
+            if (@available(macOS 26.0, *)) {
+                SiphonMetalDevice* dev = cmd->dev;
+                id<MTL4ComputeCommandEncoder> enc4 = cmd->encoder4;
+                id<MTL4CommandBuffer> cb4 = dev->cb4;
+                id<MTL4CommandQueue> q4 = dev->queue4;
+                [enc4 endEncoding];
+                [cb4 endCommandBuffer];
+                {
+                    std::lock_guard<std::mutex> lk(dev->residency->mtx);
+                    if (dev->residency->dirty) {
+                        id<MTLResidencySet> rs = dev->residency->res_set;
+                        [rs commit];
+                        [rs requestResidency];
+                        dev->residency->dirty = false;
+                    }
+                }
+                uint64_t val = ++dev->sync_value;
+                [q4 commit:&cb4 count:1];
+                [q4 signalEvent:dev->sync_event value:val];
+                dev->pending_async_val = val;
+            }
+            delete cmd;
+            return 0;
+        }
+        if (cmd->dev && cmd->dev->residency && cmd->dev->residency->enabled) {
+            if (@available(macOS 15.0, *)) {
+                std::lock_guard<std::mutex> lk(cmd->dev->residency->mtx);
+                if (cmd->dev->residency->dirty) {
+                    id<MTLResidencySet> rs = cmd->dev->residency->res_set;
+                    [rs commit];
+                    [rs requestResidency];
+                    cmd->dev->residency->dirty = false;
+                }
+            }
+        }
+        [cmd->encoder endEncoding];
+        [cmd->cmd_buf commit];
+        cmd->dev->pending_async_cb3 = cmd->cmd_buf;
+        delete cmd;
+        return 0;
+    }
+}
+
+int32_t siphon_metal_device_wait_async(
+    const SiphonMetalDevice* dev_const,
+    char* err_buf,
+    size_t err_cap
+) {
+    @autoreleasepool {
+        return wait_pending_async(const_cast<SiphonMetalDevice*>(dev_const), err_buf, err_cap);
+    }
 }
 
 }  // extern "C"
