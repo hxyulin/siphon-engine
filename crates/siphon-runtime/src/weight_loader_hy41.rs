@@ -14,8 +14,9 @@ use crate::{
         HostSlabBytes, LinearWeight, StackedExpertWeights,
     },
     weight_loader::{
-        DeviceAllocator, ShardIndex, load_bf16_vec, load_weight_matrix, read_tensor_as_bf16_bytes,
-        read_tensor_as_f32_bytes,
+        DenseProjRole, DenseQuantStats, DenseWeightQuant, DeviceAllocator, ShardAxis, ShardIndex,
+        TpShard, load_bf16_vec, load_weight_matrix, load_weight_matrix_sharded_with_target,
+        read_tensor_as_bf16_bytes, read_tensor_as_f32_bytes,
     },
 };
 
@@ -332,6 +333,8 @@ pub(crate) fn load_mla_layer_weights<A: DeviceAllocator>(
     output_gate: bool,
     learnable_sink: bool,
     indexer_spec: Option<CompressedIndexerSpec>,
+    dense_quant: DenseWeightQuant,
+    stats: Option<&mut DenseQuantStats>,
 ) -> Result<GenericMlaWeights<A::Buf>> {
     let attn_pfx = format!("{}layers.{layer_idx}.self_attn", scheme.prefix);
     load_mla_layer_weights_at(
@@ -348,6 +351,8 @@ pub(crate) fn load_mla_layer_weights<A: DeviceAllocator>(
         output_gate,
         learnable_sink,
         indexer_spec,
+        dense_quant,
+        stats,
     )
 }
 
@@ -371,42 +376,68 @@ fn load_mla_layer_weights_at<A: DeviceAllocator>(
     output_gate: bool,
     learnable_sink: bool,
     indexer_spec: Option<CompressedIndexerSpec>,
+    dense_quant: DenseWeightQuant,
+    mut stats: Option<&mut DenseQuantStats>,
 ) -> Result<GenericMlaWeights<A::Buf>> {
     let qk_dim = qk_nope + qk_rope;
+    let trunk_target = dense_quant.resolve_target(DenseProjRole::Trunk);
+    let sensitive_target = dense_quant.resolve_target(DenseProjRole::Sensitive);
 
     let (q_a_proj, q_a_norm, q_b_proj) = if let Some(qr) = q_lora_rank {
-        let qa = load_weight_matrix(index, alloc, &format!("{attn_pfx}.q_a_proj"), qr, hidden)?;
+        let qa = load_weight_matrix_sharded_with_target(
+            index,
+            alloc,
+            &format!("{attn_pfx}.q_a_proj"),
+            qr,
+            hidden,
+            TpShard::NONE,
+            ShardAxis::Replicated,
+            sensitive_target,
+            stats.as_deref_mut(),
+        )?;
         let qn = load_bf16_vec(
             index,
             alloc,
             &format!("{attn_pfx}.q_a_layernorm.weight"),
             qr,
         )?;
-        let qb = load_weight_matrix(
+        let qb = load_weight_matrix_sharded_with_target(
             index,
             alloc,
             &format!("{attn_pfx}.q_b_proj"),
             n_q * qk_dim,
             qr,
+            TpShard::NONE,
+            ShardAxis::Replicated,
+            trunk_target,
+            stats.as_deref_mut(),
         )?;
         (Some(qa), Some(qn), qb)
     } else {
-        let q = load_weight_matrix(
+        let q = load_weight_matrix_sharded_with_target(
             index,
             alloc,
             &format!("{attn_pfx}.q_proj"),
             n_q * qk_dim,
             hidden,
+            TpShard::NONE,
+            ShardAxis::Replicated,
+            trunk_target,
+            stats.as_deref_mut(),
         )?;
         (None, None, q)
     };
 
-    let kv_a_proj_with_mqa = load_weight_matrix(
+    let kv_a_proj_with_mqa = load_weight_matrix_sharded_with_target(
         index,
         alloc,
         &format!("{attn_pfx}.kv_a_proj_with_mqa"),
         kv_lora_rank + qk_rope,
         hidden,
+        TpShard::NONE,
+        ShardAxis::Replicated,
+        sensitive_target,
+        stats.as_deref_mut(),
     )?;
     let kv_a_norm = load_bf16_vec(
         index,
@@ -432,23 +463,31 @@ fn load_mla_layer_weights_at<A: DeviceAllocator>(
         } else {
             format!("{attn_pfx}.linear_gate")
         };
-        Some(load_weight_matrix(
+        Some(load_weight_matrix_sharded_with_target(
             index,
             alloc,
             &gate_base,
             n_q * v_head_dim,
             hidden,
+            TpShard::NONE,
+            ShardAxis::Replicated,
+            trunk_target,
+            stats.as_deref_mut(),
         )?)
     } else {
         None
     };
 
-    let o_proj = load_weight_matrix(
+    let o_proj = load_weight_matrix_sharded_with_target(
         index,
         alloc,
         &format!("{attn_pfx}.o_proj"),
         hidden,
         n_q * v_head_dim,
+        TpShard::NONE,
+        ShardAxis::Replicated,
+        trunk_target,
+        stats,
     )?;
 
     let sinks = if learnable_sink {
@@ -818,17 +857,38 @@ pub struct Dfly2Weights<B> {
 }
 
 /// Loads all `DFly2.1` drafter weights (`mtp_fusion`, draft MLA layers, `final_norm`,
-/// `logit_correction`, `confidence_head`) from `index` onto `alloc`.
-#[expect(
-    clippy::too_many_lines,
-    clippy::similar_names,
-    reason = "loads all DFly2.1 drafter modules cleanly from standard checkpoint tensor names"
-)]
+/// `logit_correction`, `confidence_head`) from `index` onto `alloc` in their native precision.
 pub fn load_dfly2_weights<A: DeviceAllocator>(
     index: &ShardIndex,
     alloc: &A,
     cfg: &Dfly2Spec,
 ) -> Result<Dfly2Weights<A::Buf>> {
+    load_dfly2_weights_quantized(index, alloc, cfg, DenseWeightQuant::Native)
+}
+
+/// Loads all `DFly2.1` drafter weights from `index` onto `alloc`, applying optional load-time
+/// dynamic quantization (`dense_quant`) to body trunk projections (`eh_proj`, `linear_gate`,
+/// `o_proj`, `q_b`, `mlp.{gate,up,down}`) while preserving `q_a`/`kv_a` in `FP8-B128` (or native)
+/// and keeping `dfly_layers.lm_head` native `FP8-B128` (since `dfly2_unified` slices `out_hidden`
+/// at non-zero byte offsets for `lm_head`).
+#[expect(
+    clippy::too_many_lines,
+    clippy::similar_names,
+    reason = "loads all DFly2.1 drafter modules cleanly from standard checkpoint tensor names"
+)]
+pub fn load_dfly2_weights_quantized<A: DeviceAllocator>(
+    index: &ShardIndex,
+    alloc: &A,
+    cfg: &Dfly2Spec,
+    dense_quant: DenseWeightQuant,
+) -> Result<Dfly2Weights<A::Buf>> {
+    // Keep q_a / kv_a in FP8-B128 (Sensitive) even when Nvfp4All is requested on the target.
+    let body_quant = match dense_quant {
+        DenseWeightQuant::Nvfp4All => DenseWeightQuant::Nvfp4,
+        other => other,
+    };
+    let trunk_target = body_quant.resolve_target(DenseProjRole::Trunk);
+    let mut quant_stats = DenseQuantStats::default();
     let h = cfg.hidden_size;
     let detected_pfx = index.detect_weight_prefix();
     let (pfx, bundled_dfly) = if index.contains(&format!(
@@ -908,7 +968,17 @@ pub fn load_dfly2_weights<A: DeviceAllocator>(
     } else {
         (None, None)
     };
-    let eh_proj = load_weight_matrix(index, alloc, &format!("{mtp_pfx}.eh_proj"), h, 2 * h)?;
+    let eh_proj = load_weight_matrix_sharded_with_target(
+        index,
+        alloc,
+        &format!("{mtp_pfx}.eh_proj"),
+        h,
+        2 * h,
+        TpShard::NONE,
+        ShardAxis::Replicated,
+        trunk_target,
+        Some(&mut quant_stats),
+    )?;
 
     let mut layers = Vec::with_capacity(cfg.num_layers);
     for l in 0..cfg.num_layers {
@@ -965,27 +1035,41 @@ pub fn load_dfly2_weights<A: DeviceAllocator>(
             cfg.gated_mla,
             cfg.learnable_sink,
             None,
+            body_quant,
+            Some(&mut quant_stats),
         )?;
-        let mlp_gate = load_weight_matrix(
+        let mlp_gate = load_weight_matrix_sharded_with_target(
             index,
             alloc,
             &format!("{lp}.mlp.gate_proj"),
             cfg.intermediate_size,
             h,
+            TpShard::NONE,
+            ShardAxis::Replicated,
+            trunk_target,
+            Some(&mut quant_stats),
         )?;
-        let mlp_up = load_weight_matrix(
+        let mlp_up = load_weight_matrix_sharded_with_target(
             index,
             alloc,
             &format!("{lp}.mlp.up_proj"),
             cfg.intermediate_size,
             h,
+            TpShard::NONE,
+            ShardAxis::Replicated,
+            trunk_target,
+            Some(&mut quant_stats),
         )?;
-        let mlp_down = load_weight_matrix(
+        let mlp_down = load_weight_matrix_sharded_with_target(
             index,
             alloc,
             &format!("{lp}.mlp.down_proj"),
             h,
             cfg.intermediate_size,
+            TpShard::NONE,
+            ShardAxis::Replicated,
+            trunk_target,
+            Some(&mut quant_stats),
         )?;
         layers.push(Dfly2DraftLayerWeights {
             input_norm,
@@ -1199,6 +1283,17 @@ pub fn load_dfly2_weights<A: DeviceAllocator>(
             .map_or(0, Dfly2LowRankLogitCorrection::byte_len)
         + slot_scale.byte_len()
         + conf_w.byte_len();
+
+    if quant_stats.total_tensors() > 0 {
+        let mib = 1024.0 * 1024.0;
+        let src_mib = quant_stats.src_bytes as f64 / mib;
+        let dst_mib = quant_stats.dst_bytes as f64 / mib;
+        let saved_mib = quant_stats.src_bytes.saturating_sub(quant_stats.dst_bytes) as f64 / mib;
+        eprintln!(
+            "siphon: DFly2.1 dynamic dense quant ({dense_quant:?}): {} FP8-B128, {} NVFP4 tensors ({src_mib:.1} -> {dst_mib:.1} MiB, saved {saved_mib:.1} MiB)",
+            quant_stats.fp8_b128_tensors, quant_stats.nvfp4_tensors,
+        );
+    }
 
     Ok(Dfly2Weights {
         enorm,

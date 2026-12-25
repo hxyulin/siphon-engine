@@ -151,6 +151,33 @@ where
     )
 }
 
+fn resolve_serve_dense_quant(
+    opts: &Options,
+) -> (
+    siphon_runtime::decoder_engine::DenseWeightQuant,
+    Option<siphon_runtime::decoder_engine::DenseWeightQuant>,
+) {
+    use siphon_runtime::decoder_engine::DenseWeightQuant;
+    let dense_quant = if opts.auto_weights || !opts.weights_explicit {
+        DenseWeightQuant::Native
+    } else if opts.nvfp4_weights_all {
+        DenseWeightQuant::Nvfp4All
+    } else if opts.nvfp4_weights {
+        DenseWeightQuant::Nvfp4
+    } else if opts.fp8_weights {
+        DenseWeightQuant::Fp8
+    } else {
+        DenseWeightQuant::Native
+    };
+    let lm_head_quant = match opts.lm_head.as_deref() {
+        Some("bf16") => Some(DenseWeightQuant::Native),
+        Some("fp8") => Some(DenseWeightQuant::Fp8),
+        Some("nvfp4") => Some(DenseWeightQuant::Nvfp4),
+        _ => None,
+    };
+    (dense_quant, lm_head_quant)
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 struct ServeDecoderLoadPlan<'a> {
     load_opts: siphon_runtime::decoder_engine::DecoderLoadOptions<'a>,
@@ -219,6 +246,7 @@ fn resolve_serve_decoder_opts<'a>(
         Some(spec) => (Some(spec.path.as_path()), spec.scale * opts.lora_scale),
         None => (None, opts.lora_scale),
     };
+    let (dense_quant, lm_head_quant) = resolve_serve_dense_quant(opts);
     ServeDecoderLoadPlan {
         load_opts: DecoderLoadOptions {
             capacity,
@@ -229,6 +257,9 @@ fn resolve_serve_decoder_opts<'a>(
             stage: None,
             lora_dir,
             lora_scale,
+            dense_quant,
+            lm_head_quant,
+            max_layers: None,
         },
         dflash_desc,
     }
@@ -254,7 +285,11 @@ pub(super) fn start_generic_cpu(
             Some(spec) => (Some(spec.path.as_path()), spec.scale * opts.lora_scale),
             None => (None, opts.lora_scale),
         };
-        let load_opts = DecoderLoadOptions::bf16(capacity, streams).with_lora(lora_dir, lora_scale);
+        let (dense_quant, lm_head_quant) = resolve_serve_dense_quant(opts);
+        let load_opts = DecoderLoadOptions::bf16(capacity, streams)
+            .with_lora(lora_dir, lora_scale)
+            .with_dense_quant(dense_quant)
+            .with_lm_head_quant(lm_head_quant);
         let model = GenericCpuDecoderModel::load_with_options(&opts.model_dir, load_opts)
             .with_context(|| format!("loading generic CPU model `{arch_name}`"))?;
         Ok((model, String::new()))

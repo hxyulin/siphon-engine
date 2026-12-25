@@ -23,8 +23,8 @@ use super::{
 use crate::{
     host_sampling::sample_logits_host,
     linear_weights::{DeviceBuffer, LayerKvCache, LinearWeight},
-    weight_loader::ShardIndex,
-    weight_loader_hy41::{Dfly2Weights, load_dfly2_weights},
+    weight_loader::{DenseWeightQuant, ShardIndex},
+    weight_loader_hy41::{Dfly2Weights, load_dfly2_weights_quantized},
 };
 
 /// Driver-agnostic GPU `DFly2.1` drafter state parameterized over device buffer `B`.
@@ -91,12 +91,13 @@ impl<B: DeviceBuffer> Dfly2UnifiedState<B> {
         dir: &Path,
         embed: Option<&DeviceEmbedTable<B>>,
         allow_gpu_lc_embed: bool,
+        dense_quant: DenseWeightQuant,
     ) -> Result<Self> {
         let t0 = Instant::now();
         let spec = Dfly2Spec::load(dir)?;
         let index = ShardIndex::open(dir)?;
         let alloc = DriverAlloc(driver);
-        let weights = load_dfly2_weights(&index, &alloc, &spec)?;
+        let weights = load_dfly2_weights_quantized(&index, &alloc, &spec, dense_quant)?;
 
         let b = spec.block_size;
         let h = spec.hidden_size;
@@ -944,14 +945,26 @@ impl<B: DeviceBuffer> Dfly2UnifiedState<B> {
             )?;
 
             let out_byte_off = slot_off * h * 2;
-            let out_slice = if driver.caps().is_storage_offset_aligned(out_byte_off) {
-                BufSlice::range(&self.out_hidden, out_byte_off, max_drafts * h * 2)
-            } else {
-                let mut tmp = vec![0u8; max_drafts * h * 2];
-                driver.copy_dtoh(&self.out_hidden, out_byte_off, &mut tmp)?;
-                driver.copy_htod(&tmp, &mut self.sub_out, 0)?;
-                BufSlice::range(&self.sub_out, 0, max_drafts * h * 2)
-            };
+            let need_zero_base =
+                out_byte_off != 0 && matches!(active_lm_head, LinearWeight::Nvfp4(_));
+            let out_slice =
+                if !need_zero_base && driver.caps().is_storage_offset_aligned(out_byte_off) {
+                    BufSlice::range(&self.out_hidden, out_byte_off, max_drafts * h * 2)
+                } else if need_zero_base {
+                    driver.copy_dtod(
+                        &self.out_hidden,
+                        out_byte_off,
+                        &mut self.sub_out,
+                        0,
+                        max_drafts * h * 2,
+                    )?;
+                    BufSlice::range(&self.sub_out, 0, max_drafts * h * 2)
+                } else {
+                    let mut tmp = vec![0u8; max_drafts * h * 2];
+                    driver.copy_dtoh(&self.out_hidden, out_byte_off, &mut tmp)?;
+                    driver.copy_htod(&tmp, &mut self.sub_out, 0)?;
+                    BufSlice::range(&self.sub_out, 0, max_drafts * h * 2)
+                };
             let _ = driver.linear(
                 out_slice,
                 active_lm_head,

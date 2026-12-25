@@ -506,6 +506,8 @@ pub struct Options {
     pub hybrid_vram_gb: Option<f64>,
     /// Auto-select weight precision from checkpoint metadata (`--weights auto` or `--preset`).
     pub auto_weights: bool,
+    /// Whether `--weights` was explicitly passed on the CLI or forced by `--preset low-vram`.
+    pub weights_explicit: bool,
     /// Optional runtime output-space directional ablation file (`--abliterate`, Qwen 4 only).
     pub abliterate: Option<PathBuf>,
     /// Scale multiplier for `--abliterate` (`--abliterate-scale`, default `1.0`).
@@ -602,6 +604,7 @@ impl Options {
             dfly2: None,
             hybrid_vram_gb: None,
             auto_weights: false,
+            weights_explicit: false,
             abliterate: None,
             abliterate_scale: 1.0,
             lora: None,

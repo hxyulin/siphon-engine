@@ -53,6 +53,114 @@ pub(super) enum EngramTableBacking {
     },
 }
 
+/// Bounded 2-way set-associative host RAM cache for post-FP8-roundtrip, per-head-RMSNormed
+/// Engram BF16 rows (`row_bytes` = `head_dim * 2`, typically 192 B on Hy4.1).
+///
+/// Keyed by `(head_idx << 48) | row_index`, eliminating both `F_NOCACHE` NVMe `pread` syscalls
+/// and per-row FP8/RMSNorm CPU math on Zipfian hot n-grams with zero macOS page-cache bloat.
+pub(super) struct EngramRowCache {
+    row_bytes: usize,
+    set_mask: usize,
+    /// `2 * num_sets` tags (`u64::MAX` = empty).
+    tags: Vec<u64>,
+    /// `2 * num_sets * row_bytes` packed post-norm BF16 rows.
+    data: Vec<u8>,
+    /// 1-bit-per-set replacement victim selector (true => evict way 1, false => evict way 0).
+    victim: Vec<u8>,
+    hits: u64,
+    misses: u64,
+}
+
+impl EngramRowCache {
+    fn new(budget_bytes: usize, row_bytes: usize) -> Option<Self> {
+        if budget_bytes == 0 || row_bytes == 0 {
+            return None;
+        }
+        let slot_bytes = row_bytes + std::mem::size_of::<u64>();
+        let max_slots = budget_bytes / slot_bytes;
+        let max_sets = max_slots / 2;
+        if max_sets == 0 {
+            return None;
+        }
+        let num_sets = (1usize << max_sets.ilog2()).max(1);
+        let total_slots = num_sets * 2;
+        Some(Self {
+            row_bytes,
+            set_mask: num_sets - 1,
+            tags: vec![u64::MAX; total_slots],
+            data: vec![0u8; total_slots * row_bytes],
+            victim: vec![0u8; num_sets],
+            hits: 0,
+            misses: 0,
+        })
+    }
+
+    #[inline]
+    fn set_index(&self, key: u64) -> usize {
+        // SplitMix64 avalanche so sequential/strided row indices spread uniformly across sets.
+        let mut z = key.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        ((z ^ (z >> 31)) as usize) & self.set_mask
+    }
+
+    #[inline]
+    fn get(&mut self, key: u64) -> Option<&[u8]> {
+        let set = self.set_index(key);
+        let s0 = set * 2;
+        if self.tags[s0] == key {
+            self.victim[set] = 1;
+            self.hits += 1;
+            let off = s0 * self.row_bytes;
+            return Some(&self.data[off..off + self.row_bytes]);
+        }
+        let s1 = s0 + 1;
+        if self.tags[s1] == key {
+            self.victim[set] = 0;
+            self.hits += 1;
+            let off = s1 * self.row_bytes;
+            return Some(&self.data[off..off + self.row_bytes]);
+        }
+        self.misses += 1;
+        None
+    }
+
+    #[inline]
+    fn insert(&mut self, key: u64, row: &[u8]) {
+        debug_assert_eq!(row.len(), self.row_bytes);
+        let set = self.set_index(key);
+        let s0 = set * 2;
+        let s1 = s0 + 1;
+        let way = if self.tags[s0] == key || self.tags[s0] == u64::MAX {
+            0
+        } else if self.tags[s1] == key || self.tags[s1] == u64::MAX {
+            1
+        } else {
+            usize::from(self.victim[set] != 0)
+        };
+        let slot = s0 + way;
+        self.tags[slot] = key;
+        let off = slot * self.row_bytes;
+        self.data[off..off + self.row_bytes].copy_from_slice(row);
+        self.victim[set] = u8::from(way == 0);
+    }
+
+    #[inline]
+    fn byte_len(&self) -> usize {
+        self.data.len() + self.tags.len() * std::mem::size_of::<u64>() + self.victim.len()
+    }
+}
+
+/// Resolves total Engram hot-row RAM cache budget in bytes (`SIPHON_ENGRAM_CACHE_MIB`, default
+/// `256` MiB total across all Engram layers; `0` disables caching).
+fn engram_cache_budget_bytes() -> usize {
+    let mib: usize = std::env::var("SIPHON_ENGRAM_CACHE_MIB")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(256);
+    mib.saturating_mul(1024 * 1024)
+}
+
 /// Host-only lookup state for one `HYV4FlashEngramLayer` (strictly `Sync` independent of device `B`).
 pub(super) struct Hy41EngramHostLookup {
     pub(super) head_vocab_sizes: Vec<u64>,
@@ -65,6 +173,7 @@ pub(super) struct Hy41EngramHostLookup {
     pub(super) lookup_table: Vec<i32>,
     pub(super) embedding_table: EngramTableBacking,
     pub(super) lookup_per_head_norms: Vec<Vec<f32>>,
+    pub(super) row_cache: Option<std::sync::Mutex<EngramRowCache>>,
 }
 
 /// Per-layer weights for one `HYV4FlashEngramLayer`.
@@ -110,12 +219,24 @@ impl<B: DeviceBuffer> Hy41EngramLayer<B> {
     }
 }
 
-type EngramPrefetchHandle = std::thread::JoinHandle<Result<(usize, Vec<u8>)>>;
+type EngramPrefetchHandle = std::thread::JoinHandle<Result<Vec<u8>>>;
 
-/// Background NVMe/HTTP Engram prefetch handle overlapped with GPU execution of layers `0..2`.
+/// Background per-layer NVMe/HTTP Engram prefetch handles overlapped with GPU transformer layers.
 pub(super) struct PendingEngramPrefetch {
-    handles: Vec<EngramPrefetchHandle>,
+    handles: HashMap<usize, EngramPrefetchHandle>,
     n_toks: usize,
+    mask_uploaded: bool,
+}
+
+impl PendingEngramPrefetch {
+    /// Returns `true` when `layer_id` has an active background prefetch thread that has not yet
+    /// finished (signalling the caller to flush preceding GPU work asynchronously before joining).
+    #[inline]
+    pub(super) fn needs_gpu_overlap_flush(&self, layer_id: usize) -> bool {
+        self.handles
+            .get(&layer_id)
+            .is_some_and(|h| !h.is_finished())
+    }
 }
 
 /// Complete host-mmap Engram runtime across all stage layers of a `Hy4.1-flash` model.
@@ -211,6 +332,16 @@ impl<B: DeviceBuffer> Hy41EngramState<B> {
             .or_else(|| inner.get("ple_layer_head_vocab_sizes"))
             .and_then(Value::as_object);
 
+        let total_cache_budget = engram_cache_budget_bytes();
+        let stage_engram_layers = spec
+            .embed
+            .per_layer_embed_layers
+            .iter()
+            .filter(|&&l| l >= stage_start && l < stage_end)
+            .count()
+            .max(1);
+        let per_layer_cache_budget = total_cache_budget / stage_engram_layers;
+        let mut total_cache_bytes = 0usize;
         let mut layers = HashMap::new();
         let mut total_mmap_bytes = 0u64;
         let mut total_gpu_bytes = 0usize;
@@ -401,6 +532,10 @@ impl<B: DeviceBuffer> Hy41EngramState<B> {
             let pre_gamma_gpu = alloc.upload_bytes(&f32_bytes(&unified_pre_gamma))?;
             let hc_scales_gpu = alloc.upload_bytes(&stack_f32_bytes(&unified_per_hc_scales))?;
 
+            let row_cache = EngramRowCache::new(per_layer_cache_budget, head_dim * 2).map(|c| {
+                total_cache_bytes += c.byte_len();
+                std::sync::Mutex::new(c)
+            });
             let layer = Hy41EngramLayer {
                 host: std::sync::Arc::new(Hy41EngramHostLookup {
                     head_vocab_sizes,
@@ -413,6 +548,7 @@ impl<B: DeviceBuffer> Hy41EngramState<B> {
                     lookup_table,
                     embedding_table,
                     lookup_per_head_norms,
+                    row_cache,
                 }),
                 hc_mult,
                 hidden: h,
@@ -444,10 +580,11 @@ impl<B: DeviceBuffer> Hy41EngramState<B> {
         let keys_gpu = alloc.alloc_zeros((hc_mult * max_chunk * h * 2).max(16))?;
         let mask_gpu = alloc.alloc_zeros((max_chunk * 4).max(16))?;
         eprintln!(
-            "[hy41-engram] loaded {} host-mmap Engram layers ({:.2} GiB NVMe mmap, {:.1} MiB GPU projections)",
+            "[hy41-engram] loaded {} host-mmap Engram layers ({:.2} GiB NVMe mmap, {:.1} MiB GPU projections, {:.1} MiB RAM row cache)",
             layers.len(),
             total_mmap_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
             total_gpu_bytes as f64 / (1024.0 * 1024.0),
+            total_cache_bytes as f64 / (1024.0 * 1024.0),
         );
 
         Ok(Some(Self {
@@ -540,47 +677,54 @@ impl<B: DeviceBuffer> Hy41EngramState<B> {
         let engram_dim = self.engram_dim;
         let ngrams = std::sync::Arc::new(self.step_ngrams.clone());
         let mask = std::sync::Arc::new(self.step_mask.clone());
-        let mut handles = Vec::with_capacity(self.layers.len());
+        let mut handles = HashMap::with_capacity(self.layers.len());
         for (&lid, layer) in &self.layers {
             let host = std::sync::Arc::clone(&layer.host);
             let ng = std::sync::Arc::clone(&ngrams);
             let mk = std::sync::Arc::clone(&mask);
-            handles.push(std::thread::spawn(move || -> Result<(usize, Vec<u8>)> {
-                let emb = build_engram_emb_bf16(&host, &ng, &mk, n_toks, engram_dim)?;
-                Ok((lid, emb))
-            }));
-        }
-        Some(PendingEngramPrefetch { handles, n_toks })
-    }
-
-    /// Joins background Engram prefetch threads started by [`Self::start_async_prefetch`] and
-    /// copies embeddings into disjoint device buffers (zero stall on Metal unified memory).
-    pub(super) fn finish_async_prefetch_and_upload<D: DeviceDriver<Buf = B>>(
-        &mut self,
-        driver: &mut D,
-        pending: PendingEngramPrefetch,
-    ) -> Result<()> {
-        let mut embs = Vec::with_capacity(pending.handles.len());
-        for h in pending.handles {
-            embs.push(
-                h.join()
-                    .map_err(|_| anyhow::anyhow!("Hy4.1 Engram prefetch thread panicked"))??,
+            handles.insert(
+                lid,
+                std::thread::spawn(move || -> Result<Vec<u8>> {
+                    build_engram_emb_bf16(&host, &ng, &mk, n_toks, engram_dim)
+                }),
             );
         }
-        for (lid, emb_bf16) in &embs {
-            let layer = self.layers.get_mut(lid).expect("layer present");
+        Some(PendingEngramPrefetch {
+            handles,
+            n_toks,
+            mask_uploaded: false,
+        })
+    }
+
+    /// Joins ONLY `layer_id`'s background Engram prefetch thread (leaving later Engram layers
+    /// running in parallel with GPU compute) and copies its embedding into its disjoint device
+    /// buffer (zero stall on Metal unified memory).
+    pub(super) fn finish_layer_prefetch_and_upload<D: DeviceDriver<Buf = B>>(
+        &mut self,
+        driver: &mut D,
+        layer_id: usize,
+        pending: &mut PendingEngramPrefetch,
+    ) -> Result<()> {
+        if let Some(h) = pending.handles.remove(&layer_id) {
+            let emb_bf16 = h
+                .join()
+                .map_err(|_| anyhow::anyhow!("Hy4.1 Engram prefetch thread panicked"))??;
+            let layer = self.layers.get_mut(&layer_id).expect("layer present");
             if emb_bf16.len() <= layer.emb_gpu.byte_len() {
-                driver.copy_htod_disjoint(emb_bf16, &mut layer.emb_gpu, 0)?;
+                driver.copy_htod_disjoint(&emb_bf16, &mut layer.emb_gpu, 0)?;
             }
         }
-        let mask_bytes: Vec<u8> = self
-            .step_mask
-            .iter()
-            .flat_map(|&m| u32::from(m).to_le_bytes())
-            .collect();
-        if mask_bytes.len() <= self.mask_gpu.byte_len() {
-            driver.copy_htod_disjoint(&mask_bytes, &mut self.mask_gpu, 0)?;
-            self.preuploaded_n_toks = pending.n_toks;
+        if !pending.mask_uploaded {
+            let mask_bytes: Vec<u8> = self
+                .step_mask
+                .iter()
+                .flat_map(|&m| u32::from(m).to_le_bytes())
+                .collect();
+            if mask_bytes.len() <= self.mask_gpu.byte_len() {
+                driver.copy_htod_disjoint(&mask_bytes, &mut self.mask_gpu, 0)?;
+                self.preuploaded_n_toks = pending.n_toks;
+            }
+            pending.mask_uploaded = true;
         }
         Ok(())
     }
@@ -920,6 +1064,49 @@ fn build_engram_emb_bf16(
         }
     }
 
+    // Probe hot-row RAM cache first and deduplicate misses within this chunk so repeated n-grams
+    // only issue one NVMe `pread` / HTTP Range read + one FP8-roundtrip/RMSNorm pass!
+    let mut emb_bf16 = vec![0u8; n_toks * engram_dim * 2];
+    // Each unique miss: `(cache_key, head_idx, byte_offset)`.
+    let mut unique_misses: Vec<(u64, usize, usize)> = Vec::new();
+    // Each lookup target referencing `unique_misses[miss_idx]`: `(t, head_idx, miss_idx)`.
+    let mut miss_targets: Vec<(usize, usize, usize)> = Vec::new();
+    let mut dedup_map: HashMap<u64, usize> = HashMap::new();
+
+    if let Some(ref cache_mtx) = layer.row_cache {
+        let mut cache = cache_mtx.lock().expect("engram row cache lock");
+        for &(t, head_idx, off) in &lookups {
+            let row_idx = (off / row_bytes) as u64;
+            let key = ((head_idx as u64) << 48) | (row_idx & ((1u64 << 48) - 1));
+            if let Some(cached) = cache.get(key) {
+                let dst_byte = (t * engram_dim + head_idx * layer.head_dim) * 2;
+                emb_bf16[dst_byte..dst_byte + row_bytes].copy_from_slice(cached);
+            } else {
+                let miss_idx = *dedup_map.entry(key).or_insert_with(|| {
+                    let idx = unique_misses.len();
+                    unique_misses.push((key, head_idx, off));
+                    idx
+                });
+                miss_targets.push((t, head_idx, miss_idx));
+            }
+        }
+    } else {
+        for &(t, head_idx, off) in &lookups {
+            let row_idx = (off / row_bytes) as u64;
+            let key = ((head_idx as u64) << 48) | (row_idx & ((1u64 << 48) - 1));
+            let miss_idx = *dedup_map.entry(key).or_insert_with(|| {
+                let idx = unique_misses.len();
+                unique_misses.push((key, head_idx, off));
+                idx
+            });
+            miss_targets.push((t, head_idx, miss_idx));
+        }
+    }
+
+    if unique_misses.is_empty() {
+        return Ok(emb_bf16);
+    }
+
     let fetched_rows = match &layer.embedding_table {
         EngramTableBacking::Mmap(_) => Vec::new(),
         #[cfg(unix)]
@@ -928,19 +1115,18 @@ fn build_engram_emb_bf16(
             base_offset,
             byte_len,
         } => {
-            let mut buf = vec![0u8; lookups.len() * row_bytes];
-            // Single-token decode uses 4 workers/layer (16 total across 4 layers); multi-token
-            // speculative verify & prefill scale to 16 workers/layer (64 concurrent NVMe preads)
-            // so M=6 verify Engram stays ~1 ms instead of 3-7 ms.
-            let max_workers = if n_toks > 1 { 16usize } else { 4usize };
-            let workers = max_workers.min(lookups.len().max(1));
-            let chunk_rows = lookups.len().div_ceil(workers);
+            let mut buf = vec![0u8; unique_misses.len() * row_bytes];
+            // 4 workers/layer × 4 Engram layers = 16 concurrent NVMe preads (Apple Silicon SSD
+            // sweet spot: 2.6-3.4x faster than serial and avoids 64-thread kernel lock contention).
+            let max_workers = 4usize;
+            let workers = max_workers.min(unique_misses.len().max(1));
+            let chunk_rows = unique_misses.len().div_ceil(workers);
             std::thread::scope(|scope| {
                 let mut handles = Vec::with_capacity(workers);
                 for (wi, dst_chunk) in buf.chunks_mut(chunk_rows * row_bytes).enumerate() {
                     let start = wi * chunk_rows;
-                    let end = (start + chunk_rows).min(lookups.len());
-                    let slice = &lookups[start..end];
+                    let end = (start + chunk_rows).min(unique_misses.len());
+                    let slice = &unique_misses[start..end];
                     handles.push(scope.spawn(move || -> Result<()> {
                         for (i, &(_, _, off)) in slice.iter().enumerate() {
                             debug_assert!(off + row_bytes <= *byte_len);
@@ -966,30 +1152,30 @@ fn build_engram_emb_bf16(
             base_offset,
             byte_len,
         } => {
-            let ranges: Vec<(u64, usize)> = lookups
+            let ranges: Vec<(u64, usize)> = unique_misses
                 .iter()
                 .map(|&(_, _, off)| {
                     debug_assert!(off + row_bytes <= *byte_len);
                     (base_offset + off as u64, row_bytes)
                 })
                 .collect();
-            let mut buf = vec![0u8; lookups.len() * row_bytes];
+            let mut buf = vec![0u8; unique_misses.len() * row_bytes];
             client.get_ranges_pipelined(shard_file, &ranges, &mut buf)?;
             buf
         }
     };
 
-    let mut emb_bf16 = vec![0u8; n_toks * engram_dim * 2];
+    let mut normed_misses = vec![0u8; unique_misses.len() * row_bytes];
     let mut head_f32 = vec![0.0_f32; layer.head_dim];
-    for (li, &(t, head_idx, off)) in lookups.iter().enumerate() {
+    for (mi, &(_, head_idx, off)) in unique_misses.iter().enumerate() {
         let src: &[u8] = match &layer.embedding_table {
             EngramTableBacking::Mmap(mmap) => &mmap.as_bytes()[off..off + row_bytes],
             #[cfg(unix)]
             EngramTableBacking::LocalFile { .. } => {
-                &fetched_rows[li * row_bytes..(li + 1) * row_bytes]
+                &fetched_rows[mi * row_bytes..(mi + 1) * row_bytes]
             }
             EngramTableBacking::Remote { .. } => {
-                &fetched_rows[li * row_bytes..(li + 1) * row_bytes]
+                &fetched_rows[mi * row_bytes..(mi + 1) * row_bytes]
             }
         };
 
@@ -1011,14 +1197,23 @@ fn build_engram_emb_bf16(
 
         let inv_rms = 1.0 / (sum_sq / (layer.head_dim as f32) + ENGRAM_RMS_EPS).sqrt();
         let w_norm = &layer.lookup_per_head_norms[head_idx];
-        let dst_base = t * engram_dim + head_idx * layer.head_dim;
+        let dst_row = &mut normed_misses[mi * row_bytes..(mi + 1) * row_bytes];
         for d in 0..layer.head_dim {
-            write_bf16_at(
-                &mut emb_bf16,
-                dst_base + d,
-                head_f32[d] * inv_rms * w_norm[d],
-            );
+            write_bf16_at(dst_row, d, head_f32[d] * inv_rms * w_norm[d]);
         }
+    }
+
+    if let Some(ref cache_mtx) = layer.row_cache {
+        let mut cache = cache_mtx.lock().expect("engram row cache lock");
+        for (mi, &(key, _, _)) in unique_misses.iter().enumerate() {
+            cache.insert(key, &normed_misses[mi * row_bytes..(mi + 1) * row_bytes]);
+        }
+    }
+
+    for &(t, head_idx, mi) in &miss_targets {
+        let dst_byte = (t * engram_dim + head_idx * layer.head_dim) * 2;
+        emb_bf16[dst_byte..dst_byte + row_bytes]
+            .copy_from_slice(&normed_misses[mi * row_bytes..(mi + 1) * row_bytes]);
     }
     Ok(emb_bf16)
 }
@@ -1103,5 +1298,98 @@ fn read_optional_f32_vec(index: &ShardIndex, name: &str, len: usize) -> Result<V
         read_f32_vec(index, name, len)
     } else {
         Ok(vec![0.0_f32; len])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn engram_row_cache_hit_miss_and_two_way_eviction() {
+        let mut cache = EngramRowCache::new(64 * 1024, 16).expect("non-zero cache");
+        let r1 = [1u8; 16];
+        let r2 = [2u8; 16];
+        assert!(cache.get(42).is_none());
+        assert_eq!(cache.misses, 1);
+        cache.insert(42, &r1);
+        assert_eq!(cache.get(42), Some(r1.as_slice()));
+        assert_eq!(cache.hits, 1);
+        cache.insert(42, &r2);
+        assert_eq!(cache.get(42), Some(r2.as_slice()));
+        assert_eq!(cache.hits, 2);
+
+        // Tiny 1-set (2-way) cache: verify 2 keys coexist and 3rd evicts LRU way.
+        let mut tiny = EngramRowCache::new(2 * (16 + 8), 16).expect("1-set 2-way cache");
+        assert_eq!(tiny.set_mask, 0);
+        tiny.insert(10, &[10u8; 16]);
+        tiny.insert(20, &[20u8; 16]);
+        // Touch key 10 so key 20 becomes LRU victim.
+        assert_eq!(tiny.get(10), Some([10u8; 16].as_slice()));
+        tiny.insert(30, &[30u8; 16]);
+        assert_eq!(tiny.get(10), Some([10u8; 16].as_slice()));
+        assert_eq!(tiny.get(30), Some([30u8; 16].as_slice()));
+        assert!(tiny.get(20).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn engram_cached_build_matches_uncached_bit_exact() {
+        use std::io::Write as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file_path = dir.path().join("engram_test.bin");
+        let head_dim = 8usize;
+        let row_bytes = head_dim * 2;
+        let num_rows = 32usize;
+        let mut raw = vec![0u8; num_rows * row_bytes];
+        for r in 0..num_rows {
+            for d in 0..head_dim {
+                let v = ((r * 13 + d * 7) as f32 * 0.03125) - 2.0;
+                write_bf16_at(&mut raw, r * head_dim + d, v);
+            }
+        }
+        {
+            let mut f = File::create(&file_path).expect("create");
+            f.write_all(&raw).expect("write");
+        }
+
+        let mk_lookup = |with_cache: bool| Hy41EngramHostLookup {
+            head_vocab_sizes: vec![16, 16],
+            head_offsets: vec![0, 16],
+            hash_multipliers: vec![1, 3],
+            ngram_size: 2,
+            heads_per_ngram: 2,
+            head_dim,
+            pad_id: 0,
+            lookup_table: (0..32).collect(),
+            embedding_table: EngramTableBacking::LocalFile {
+                file: File::open(&file_path).expect("open"),
+                base_offset: 0,
+                byte_len: raw.len(),
+            },
+            lookup_per_head_norms: vec![vec![1.25; head_dim], vec![0.75; head_dim]],
+            row_cache: with_cache
+                .then(|| std::sync::Mutex::new(EngramRowCache::new(64 * 1024, row_bytes).unwrap())),
+        };
+
+        let uncached = mk_lookup(false);
+        let cached = mk_lookup(true);
+        // Include duplicate tokens and an inactive pad token.
+        let step_ngrams = [3u32, 1, 5, 3, 3, 1, 0, 5];
+        let step_mask = [true, true, true, false];
+        let engram_dim = 2 * head_dim;
+
+        let ref_out =
+            build_engram_emb_bf16(&uncached, &step_ngrams, &step_mask, 4, engram_dim).unwrap();
+        let pass1 =
+            build_engram_emb_bf16(&cached, &step_ngrams, &step_mask, 4, engram_dim).unwrap();
+        let pass2 =
+            build_engram_emb_bf16(&cached, &step_ngrams, &step_mask, 4, engram_dim).unwrap();
+        assert_eq!(ref_out, pass1);
+        assert_eq!(ref_out, pass2);
+
+        let guard = cached.row_cache.as_ref().unwrap().lock().unwrap();
+        assert!(guard.hits >= 6, "second pass should hit cache cleanly");
     }
 }

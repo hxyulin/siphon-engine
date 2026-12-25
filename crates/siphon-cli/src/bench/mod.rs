@@ -4,8 +4,15 @@
 mod common;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod cuda;
+mod dsv41_control;
+#[cfg(target_os = "macos")]
+mod dsv41_metal;
+mod dsv41_runner;
+mod generic_runner;
 #[cfg(target_os = "macos")]
 mod metal;
+mod parity;
+mod ppl_eval;
 
 use std::path::PathBuf;
 
@@ -257,6 +264,9 @@ struct Args {
     /// LM head precision override (bf16, fp8, int8, or nvfp4).
     #[arg(long, value_name = "FORMAT", value_parser = ["bf16", "fp8", "int8", "nvfp4"], help_heading = "Weights and precision")]
     lm_head: Option<String>,
+    /// Truncate decoder to the first `N` layers on load (diagnostic/bisect mode).
+    #[arg(long, value_name = "N", help_heading = "Weights and precision")]
+    max_layers: Option<usize>,
     /// Enable bundled MTP speculative decoding.
     #[arg(long, overrides_with = "no_mtp", help_heading = "Speculative decoding")]
     mtp: bool,

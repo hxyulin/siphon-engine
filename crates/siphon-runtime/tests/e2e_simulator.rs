@@ -3305,3 +3305,282 @@ fn simulator_hy41_bundled_dfly21_low_rank_lc_stochastic_and_serve() {
         );
     }
 }
+
+/// Verifies Apple Silicon Metal 4 concurrent dispatch (default) against `SIPHON_METAL_SERIAL=1`
+/// serial dispatch on `hy41_sim` (`GenericMetalDecoderModel` + bundled `DFly2.1`) across:
+/// - multi-chunk prefill (prompt > `swa_window` + continuation chunk)
+/// - autoregressive decode steps (exact tokens + `< 1e-4` logits)
+/// - bundled `DFly2.1` speculative rounds (emitted tokens + draft logits + confidences)
+///
+/// Uses an isolated child invocation for `SIPHON_METAL_SERIAL=1` so global environment state is
+/// never mutated (`0` `unsafe` blocks, zero cross-test env races).
+#[cfg(target_os = "macos")]
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end Metal 4 concurrent vs SIPHON_METAL_SERIAL=1 parity harness"
+)]
+fn simulator_hy41_metal4_concurrent_vs_serial_parity() {
+    use serde::{Deserialize, Serialize};
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    #[derive(Debug, Serialize, Deserialize)]
+    struct MetalParityCapture {
+        prefill_logits: Vec<f32>,
+        decode_tokens: Vec<u32>,
+        decode_logits: Vec<Vec<f32>>,
+        dfly_emitted: Vec<u32>,
+        dfly_draft_logits: Vec<f32>,
+        dfly_confidences: Vec<f32>,
+    }
+
+    fn run_hy41_metal_capture(target_dir: &Path, dfly_dir: &Path) -> MetalParityCapture {
+        let opts = DecoderLoadOptions::bf16(256, 1).with_dflash(Some(dfly_dir));
+        let mut model =
+            siphon_runtime::decoder_engine::GenericMetalDecoderModel::load_with_options(
+                target_dir, opts,
+            )
+            .expect("load hy41+DFly2.1 Metal");
+
+        // Multi-chunk prefill (36 tokens exceeds mini hy41 `swa_window` so `prefill` splits across
+        // multiple chunks, followed by an explicit second chunk append).
+        let prompt_a: Vec<u32> = (0u32..36).map(|i| 2 + ((i * 7) % 120)).collect();
+        let prompt_b: Vec<u32> = (0u32..12).map(|i| 5 + ((i * 11) % 120)).collect();
+        let _ = model.prefill(&prompt_a).expect("prefill chunk A");
+        let prefill_logits = model.prefill(&prompt_b).expect("prefill chunk B");
+
+        let mut cur = argmax_f32(&prefill_logits);
+        let mut decode_tokens = vec![cur];
+        let mut decode_logits = Vec::with_capacity(6);
+        for _ in 0..6 {
+            let logits = model.step(cur).expect("metal decode step");
+            cur = argmax_f32(&logits);
+            decode_tokens.push(cur);
+            decode_logits.push(logits);
+        }
+
+        // Bundled DFly2.1 speculative rounds from a fresh multi-chunk prefill.
+        model.reset();
+        let df_first = argmax_f32(&model.prefill(&prompt_a).expect("dfly prefill"));
+        let mut anchor = df_first;
+        let mut dfly_emitted = vec![anchor];
+        let mut dfly_draft_logits = Vec::new();
+        let mut dfly_confidences = Vec::new();
+        for _ in 0..2 {
+            let (res, draft) = model
+                .step_dfly2_greedy(anchor)
+                .expect("metal step_dfly2_greedy");
+            dfly_emitted.extend_from_slice(&res.emitted);
+            dfly_draft_logits.extend_from_slice(&draft.draft_logits);
+            dfly_confidences.extend_from_slice(&draft.confidences);
+            if let Some(&last) = res.emitted.last() {
+                anchor = last;
+            }
+        }
+
+        MetalParityCapture {
+            prefill_logits,
+            decode_tokens,
+            decode_logits,
+            dfly_emitted,
+            dfly_draft_logits,
+            dfly_confidences,
+        }
+    }
+
+    // Child subprocess branch: runs under `SIPHON_METAL_SERIAL=1` (or explicit concurrent mode)
+    // and writes its capture to `SIPHON_TEST_HY41_SERIAL_OUT`.
+    if let Some(out_path) = std::env::var_os("SIPHON_TEST_HY41_SERIAL_OUT") {
+        let target_dir = PathBuf::from(
+            std::env::var_os("SIPHON_TEST_HY41_TARGET_DIR")
+                .expect("SIPHON_TEST_HY41_TARGET_DIR set for child"),
+        );
+        let dfly_dir = PathBuf::from(
+            std::env::var_os("SIPHON_TEST_HY41_DFLY_DIR")
+                .expect("SIPHON_TEST_HY41_DFLY_DIR set for child"),
+        );
+        let cap = run_hy41_metal_capture(&target_dir, &dfly_dir);
+        let bytes = serde_json::to_vec(&cap).expect("serialize capture");
+        std::fs::write(&out_path, bytes).expect("write capture");
+        return;
+    }
+
+    let target_dir = tempfile::tempdir().expect("hy41 target tempdir");
+    let legacy_dfly_dir = tempfile::tempdir().expect("legacy dfly tempdir");
+    let bundled_dfly_dir = tempfile::tempdir().expect("bundled dfly2 tempdir");
+    common::hy41_sim::write_hy41_flash_int4_and_dfly21_ckpts(
+        target_dir.path(),
+        legacy_dfly_dir.path(),
+    );
+    common::hy41_sim::write_hy41_bundled_dfly21_ckpt(bundled_dfly_dir.path());
+
+    let exe = std::env::current_exe().expect("test binary path");
+    let capture_dir = tempfile::tempdir().expect("capture tempdir");
+
+    // Run concurrent mode in-process unless caller forced `SIPHON_METAL_SERIAL=1`.
+    let concurrent = if std::env::var("SIPHON_METAL_SERIAL").as_deref() == Ok("1") {
+        let conc_out = capture_dir.path().join("concurrent.json");
+        let status = Command::new(&exe)
+            .args([
+                "--exact",
+                "simulator_hy41_metal4_concurrent_vs_serial_parity",
+                "--nocapture",
+            ])
+            .env_remove("SIPHON_METAL_SERIAL")
+            .env("SIPHON_TEST_HY41_TARGET_DIR", target_dir.path())
+            .env("SIPHON_TEST_HY41_DFLY_DIR", bundled_dfly_dir.path())
+            .env("SIPHON_TEST_HY41_SERIAL_OUT", &conc_out)
+            .status()
+            .expect("spawn concurrent child");
+        assert!(status.success(), "concurrent child failed: {status}");
+        serde_json::from_slice(&std::fs::read(&conc_out).expect("read concurrent capture"))
+            .expect("parse concurrent capture")
+    } else {
+        run_hy41_metal_capture(target_dir.path(), bundled_dfly_dir.path())
+    };
+
+    let serial_out = capture_dir.path().join("serial.json");
+    let status = Command::new(&exe)
+        .args([
+            "--exact",
+            "simulator_hy41_metal4_concurrent_vs_serial_parity",
+            "--nocapture",
+        ])
+        .env("SIPHON_METAL_SERIAL", "1")
+        .env("SIPHON_TEST_HY41_TARGET_DIR", target_dir.path())
+        .env("SIPHON_TEST_HY41_DFLY_DIR", bundled_dfly_dir.path())
+        .env("SIPHON_TEST_HY41_SERIAL_OUT", &serial_out)
+        .status()
+        .expect("spawn serial child");
+    assert!(status.success(), "serial child failed: {status}");
+    let serial: MetalParityCapture =
+        serde_json::from_slice(&std::fs::read(&serial_out).expect("read serial capture"))
+            .expect("parse serial capture");
+
+    let prefill_diff = max_abs_diff(&concurrent.prefill_logits, &serial.prefill_logits);
+    assert!(
+        prefill_diff < 1e-4,
+        "Metal 4 concurrent vs serial multi-chunk prefill logits diverged: max_diff={prefill_diff:.6}"
+    );
+    assert_eq!(
+        concurrent.decode_tokens, serial.decode_tokens,
+        "Metal 4 concurrent vs serial decode tokens diverged"
+    );
+    for (step_idx, (c_logits, s_logits)) in concurrent
+        .decode_logits
+        .iter()
+        .zip(&serial.decode_logits)
+        .enumerate()
+    {
+        let d = max_abs_diff(c_logits, s_logits);
+        assert!(
+            d < 1e-4,
+            "Metal 4 concurrent vs serial decode step {step_idx} logits diverged: max_diff={d:.6}"
+        );
+    }
+    assert_eq!(
+        concurrent.dfly_emitted, serial.dfly_emitted,
+        "Metal 4 concurrent vs serial DFly2.1 emitted tokens diverged"
+    );
+    let draft_diff = max_abs_diff(&concurrent.dfly_draft_logits, &serial.dfly_draft_logits);
+    assert!(
+        draft_diff < 1e-4,
+        "Metal 4 concurrent vs serial DFly2.1 draft logits diverged: max_diff={draft_diff:.6}"
+    );
+    let conf_diff = max_abs_diff(&concurrent.dfly_confidences, &serial.dfly_confidences);
+    assert!(
+        conf_diff < 1e-4,
+        "Metal 4 concurrent vs serial DFly2.1 confidences diverged: max_diff={conf_diff:.6}"
+    );
+}
+
+/// Verifies dynamic load-time dense quantization (`DenseWeightQuant::Fp8` and Recipe A2
+/// `DenseWeightQuant::Nvfp4`) and `--max-layers` truncation on `hy41_sim` (`GenericMetalDecoderModel`).
+#[cfg(target_os = "macos")]
+#[test]
+fn simulator_hy41_metal_dynamic_dense_quant_and_max_layers() {
+    use siphon_runtime::decoder_engine::{DenseWeightQuant, GenericMetalDecoderModel};
+
+    fn cosine_sim(a: &[f32], b: &[f32]) -> f64 {
+        assert_eq!(a.len(), b.len());
+        let (mut dot, mut na, mut nb) = (0.0_f64, 0.0_f64, 0.0_f64);
+        for (&x, &y) in a.iter().zip(b) {
+            let xf = f64::from(x);
+            let yf = f64::from(y);
+            dot += xf * yf;
+            na += xf * xf;
+            nb += yf * yf;
+        }
+        if na <= 0.0 || nb <= 0.0 {
+            0.0
+        } else {
+            dot / (na.sqrt() * nb.sqrt())
+        }
+    }
+
+    let target_dir = tempfile::tempdir().expect("hy41 target tempdir");
+    let dfly_dir = tempfile::tempdir().expect("hy41 dfly tempdir");
+    common::hy41_sim::write_hy41_flash_int4_and_dfly21_ckpts(target_dir.path(), dfly_dir.path());
+
+    let prompt: Vec<u32> = (0u32..16).map(|i| 3 + ((i * 5) % 120)).collect();
+
+    // 1. Native baseline.
+    let mut native = GenericMetalDecoderModel::load_with_options(
+        target_dir.path(),
+        DecoderLoadOptions::bf16(128, 1),
+    )
+    .expect("load native hy41 Metal");
+    assert_eq!(native.arch_spec().layers.len(), 4);
+    let nat_prefill = native.prefill(&prompt).expect("native prefill");
+    let nat_tok = argmax_f32(&nat_prefill);
+    let nat_step = native.step(nat_tok).expect("native decode step");
+    assert!(nat_prefill.iter().all(|v| v.is_finite()));
+    assert!(nat_step.iter().all(|v| v.is_finite()));
+
+    // 2. Dynamic FP8-B128 dense quantization.
+    let fp8_opts = DecoderLoadOptions::bf16(128, 1).with_dense_quant(DenseWeightQuant::Fp8);
+    let mut fp8_model = GenericMetalDecoderModel::load_with_options(target_dir.path(), fp8_opts)
+        .expect("load dynamic FP8 hy41 Metal");
+    let fp8_prefill = fp8_model.prefill(&prompt).expect("fp8 prefill");
+    let fp8_step = fp8_model.step(nat_tok).expect("fp8 decode step");
+    assert!(fp8_prefill.iter().all(|v| v.is_finite()));
+    assert!(fp8_step.iter().all(|v| v.is_finite()));
+    let fp8_pre_cos = cosine_sim(&nat_prefill, &fp8_prefill);
+    let fp8_dec_cos = cosine_sim(&nat_step, &fp8_step);
+    assert!(
+        fp8_pre_cos >= 0.99 && fp8_dec_cos >= 0.99,
+        "dynamic FP8-B128 logits drifted vs native: prefill_cos={fp8_pre_cos:.5}, decode_cos={fp8_dec_cos:.5}"
+    );
+
+    // 3. Dynamic NVFP4 (Recipe A2) dense quantization.
+    let nv_opts = DecoderLoadOptions::bf16(128, 1).with_dense_quant(DenseWeightQuant::Nvfp4);
+    let mut nv_model = GenericMetalDecoderModel::load_with_options(target_dir.path(), nv_opts)
+        .expect("load dynamic NVFP4 hy41 Metal");
+    let nv_prefill = nv_model.prefill(&prompt).expect("nvfp4 prefill");
+    let nv_step = nv_model.step(nat_tok).expect("nvfp4 decode step");
+    assert!(nv_prefill.iter().all(|v| v.is_finite()));
+    assert!(nv_step.iter().all(|v| v.is_finite()));
+    let nv_pre_cos = cosine_sim(&nat_prefill, &nv_prefill);
+    let nv_dec_cos = cosine_sim(&nat_step, &nv_step);
+    assert!(
+        nv_pre_cos >= 0.90 && nv_dec_cos >= 0.90,
+        "dynamic NVFP4 (Recipe A2) logits drifted vs native: prefill_cos={nv_pre_cos:.5}, decode_cos={nv_dec_cos:.5}"
+    );
+
+    // 4. `--max-layers 2` truncation smoke test.
+    let trunc_opts = DecoderLoadOptions::bf16(128, 1).with_max_layers(Some(2));
+    let mut trunc_model =
+        GenericMetalDecoderModel::load_with_options(target_dir.path(), trunc_opts)
+            .expect("load 2-layer truncated hy41 Metal");
+    assert_eq!(trunc_model.arch_spec().layers.len(), 2);
+    let trunc_prefill = trunc_model.prefill(&prompt).expect("truncated prefill");
+    let trunc_tok = argmax_f32(&trunc_prefill);
+    let trunc_step = trunc_model.step(trunc_tok).expect("truncated decode step");
+    assert!(trunc_prefill.iter().all(|v| v.is_finite()));
+    assert!(trunc_step.iter().all(|v| v.is_finite()));
+    assert!(
+        max_abs_diff(&nat_prefill, &trunc_prefill) > 1e-4,
+        "2-layer truncated logits should differ from 4-layer native model"
+    );
+}

@@ -230,6 +230,8 @@ pub const DEFAULT_DECODER_PREFILL_CHUNK: usize = 256;
 /// Maximum logit rows buffered concurrently by [`GenericDecoderEngine`].
 pub const MAX_DECODER_LOGIT_ROWS: usize = 16;
 
+pub use crate::weight_loader::DenseWeightQuant;
+
 /// Load-time configuration for [`GenericDecoderEngine`] backends.
 #[derive(Debug, Clone, Copy)]
 pub struct DecoderLoadOptions<'a> {
@@ -250,6 +252,18 @@ pub struct DecoderLoadOptions<'a> {
     pub lora_dir: Option<&'a Path>,
     /// User scale multiplier applied on top of PEFT `lora_alpha / r` (default `1.0`).
     pub lora_scale: f32,
+    /// Load-time dynamic quantization policy for eligible dense linear projections.
+    pub dense_quant: DenseWeightQuant,
+    /// Optional explicit precision override for `lm_head` (`None` inherits from `dense_quant`).
+    pub lm_head_quant: Option<DenseWeightQuant>,
+    /// Optional diagnostic cap truncating the decoder to the first `N` layers on load.
+    pub max_layers: Option<usize>,
+}
+
+impl Default for DecoderLoadOptions<'_> {
+    fn default() -> Self {
+        Self::bf16(4096, 1)
+    }
 }
 
 impl<'a> DecoderLoadOptions<'a> {
@@ -265,6 +279,9 @@ impl<'a> DecoderLoadOptions<'a> {
             stage: None,
             lora_dir: None,
             lora_scale: 1.0,
+            dense_quant: DenseWeightQuant::Native,
+            lm_head_quant: None,
+            max_layers: None,
         }
     }
 
@@ -301,6 +318,27 @@ impl<'a> DecoderLoadOptions<'a> {
     pub const fn with_lora(mut self, lora_dir: Option<&'a Path>, lora_scale: f32) -> Self {
         self.lora_dir = lora_dir;
         self.lora_scale = lora_scale;
+        self
+    }
+
+    /// Sets the load-time dynamic dense quantization policy.
+    #[must_use]
+    pub const fn with_dense_quant(mut self, dense_quant: DenseWeightQuant) -> Self {
+        self.dense_quant = dense_quant;
+        self
+    }
+
+    /// Sets an optional explicit quantization override for `lm_head`.
+    #[must_use]
+    pub const fn with_lm_head_quant(mut self, lm_head_quant: Option<DenseWeightQuant>) -> Self {
+        self.lm_head_quant = lm_head_quant;
+        self
+    }
+
+    /// Truncates the loaded decoder to the first `max_layers` layers (diagnostic/bisect mode).
+    #[must_use]
+    pub const fn with_max_layers(mut self, max_layers: Option<usize>) -> Self {
+        self.max_layers = max_layers;
         self
     }
 }
@@ -2045,20 +2083,27 @@ pub(crate) const fn norm_plus_one_flag(kind: NormKind) -> u32 {
 }
 
 /// Scans loaded generic decoder layers and `lm_head` to determine the exact weight precision
-/// families (`(has_nvfp4, has_bf16)`) needed when compiling a minimal canonical Laminar bundle.
+/// families (`(has_nvfp4, has_bf16, has_fp8_b128)`) needed when compiling a minimal canonical
+/// Laminar bundle.
 #[must_use]
+#[expect(
+    clippy::too_many_lines,
+    reason = "inspects every mixer, FFN, and shared-expert linear weight variant for precision families"
+)]
 pub(crate) fn detect_loaded_weight_precisions<B>(
     layers: &[crate::linear_weights::GenericLayerWeights<B>],
     lm_head: Option<&crate::linear_weights::LinearWeight<B>>,
-) -> (bool, bool) {
+) -> (bool, bool, bool) {
     use crate::linear_weights::{
         GenericFfnWeights, GenericMixerWeights, LinearWeight, StackedExpertWeights,
     };
     let mut has_nvfp4 = false;
     let mut has_bf16 = false;
-    let inspect = |w: &LinearWeight<B>, nv: &mut bool, bf: &mut bool| match w {
+    let mut has_fp8_b128 = false;
+    let inspect = |w: &LinearWeight<B>, nv: &mut bool, bf: &mut bool, fp8: &mut bool| match w {
         LinearWeight::Nvfp4(_) => *nv = true,
         LinearWeight::Bf16 { .. } => *bf = true,
+        LinearWeight::Fp8B128 { .. } => *fp8 = true,
         _ => {}
     };
     let inspect_slab = |s: &StackedExpertWeights<B>, nv: &mut bool, bf: &mut bool| match s {
@@ -2072,45 +2117,80 @@ pub(crate) fn detect_loaded_weight_precisions<B>(
             GenericMixerWeights::None => {}
             GenericMixerWeights::Mla(m) => {
                 if let Some(ref qa) = m.q_a_proj {
-                    inspect(qa, &mut has_nvfp4, &mut has_bf16);
+                    inspect(qa, &mut has_nvfp4, &mut has_bf16, &mut has_fp8_b128);
                 }
-                inspect(&m.q_b_proj, &mut has_nvfp4, &mut has_bf16);
-                inspect(&m.kv_a_proj_with_mqa, &mut has_nvfp4, &mut has_bf16);
+                inspect(
+                    &m.q_b_proj,
+                    &mut has_nvfp4,
+                    &mut has_bf16,
+                    &mut has_fp8_b128,
+                );
+                inspect(
+                    &m.kv_a_proj_with_mqa,
+                    &mut has_nvfp4,
+                    &mut has_bf16,
+                    &mut has_fp8_b128,
+                );
                 has_bf16 = true;
                 if let Some(ref gp) = m.gate_proj {
-                    inspect(gp, &mut has_nvfp4, &mut has_bf16);
+                    inspect(gp, &mut has_nvfp4, &mut has_bf16, &mut has_fp8_b128);
                 }
-                inspect(&m.o_proj, &mut has_nvfp4, &mut has_bf16);
+                inspect(&m.o_proj, &mut has_nvfp4, &mut has_bf16, &mut has_fp8_b128);
                 if let Some(ref ix) = m.indexer {
-                    inspect(&ix.wq_b, &mut has_nvfp4, &mut has_bf16);
-                    inspect(&ix.wk, &mut has_nvfp4, &mut has_bf16);
-                    inspect(&ix.weights_proj, &mut has_nvfp4, &mut has_bf16);
+                    inspect(&ix.wq_b, &mut has_nvfp4, &mut has_bf16, &mut has_fp8_b128);
+                    inspect(&ix.wk, &mut has_nvfp4, &mut has_bf16, &mut has_fp8_b128);
+                    inspect(
+                        &ix.weights_proj,
+                        &mut has_nvfp4,
+                        &mut has_bf16,
+                        &mut has_fp8_b128,
+                    );
                 }
             }
             GenericMixerWeights::GqaAttn(a) => {
-                inspect(&a.q_proj, &mut has_nvfp4, &mut has_bf16);
-                inspect(&a.k_proj, &mut has_nvfp4, &mut has_bf16);
-                inspect(&a.v_proj, &mut has_nvfp4, &mut has_bf16);
+                inspect(&a.q_proj, &mut has_nvfp4, &mut has_bf16, &mut has_fp8_b128);
+                inspect(&a.k_proj, &mut has_nvfp4, &mut has_bf16, &mut has_fp8_b128);
+                inspect(&a.v_proj, &mut has_nvfp4, &mut has_bf16, &mut has_fp8_b128);
                 if let Some(ref gp) = a.attn_gate_proj {
-                    inspect(gp, &mut has_nvfp4, &mut has_bf16);
+                    inspect(gp, &mut has_nvfp4, &mut has_bf16, &mut has_fp8_b128);
                 }
-                inspect(&a.o_proj, &mut has_nvfp4, &mut has_bf16);
+                inspect(&a.o_proj, &mut has_nvfp4, &mut has_bf16, &mut has_fp8_b128);
             }
             GenericMixerWeights::Mamba2(m) => {
-                inspect(&m.in_proj, &mut has_nvfp4, &mut has_bf16);
-                inspect(&m.out_proj, &mut has_nvfp4, &mut has_bf16);
+                inspect(&m.in_proj, &mut has_nvfp4, &mut has_bf16, &mut has_fp8_b128);
+                inspect(
+                    &m.out_proj,
+                    &mut has_nvfp4,
+                    &mut has_bf16,
+                    &mut has_fp8_b128,
+                );
             }
             GenericMixerWeights::Gdp(g) => {
-                inspect(&g.wqkv_gate, &mut has_nvfp4, &mut has_bf16);
-                inspect(&g.w_decay_beta, &mut has_nvfp4, &mut has_bf16);
-                inspect(&g.o_proj, &mut has_nvfp4, &mut has_bf16);
+                inspect(
+                    &g.wqkv_gate,
+                    &mut has_nvfp4,
+                    &mut has_bf16,
+                    &mut has_fp8_b128,
+                );
+                inspect(
+                    &g.w_decay_beta,
+                    &mut has_nvfp4,
+                    &mut has_bf16,
+                    &mut has_fp8_b128,
+                );
+                inspect(&g.o_proj, &mut has_nvfp4, &mut has_bf16, &mut has_fp8_b128);
             }
             GenericMixerWeights::SparseDsa(d) => {
-                inspect(&d.wqkv, &mut has_nvfp4, &mut has_bf16);
-                inspect(&d.o_proj, &mut has_nvfp4, &mut has_bf16);
+                inspect(&d.wqkv, &mut has_nvfp4, &mut has_bf16, &mut has_fp8_b128);
+                inspect(&d.o_proj, &mut has_nvfp4, &mut has_bf16, &mut has_fp8_b128);
                 if let Some(ref idx) = d.indexer {
-                    inspect(&idx.wq_b, &mut has_nvfp4, &mut has_bf16);
-                    inspect(&idx.wk_weights_proj, &mut has_nvfp4, &mut has_bf16);
+                    inspect(&idx.wq_b, &mut has_nvfp4, &mut has_bf16, &mut has_fp8_b128);
+                    inspect(
+                        &idx.wk_weights_proj,
+                        &mut has_nvfp4,
+                        &mut has_bf16,
+                        &mut has_fp8_b128,
+                    );
                 }
             }
         }
@@ -2118,34 +2198,42 @@ pub(crate) fn detect_loaded_weight_precisions<B>(
             None => {}
             Some(GenericFfnWeights::Dense(d)) => {
                 if let Some(ref mg) = d.gate {
-                    inspect(mg, &mut has_nvfp4, &mut has_bf16);
+                    inspect(mg, &mut has_nvfp4, &mut has_bf16, &mut has_fp8_b128);
                 }
-                inspect(&d.up, &mut has_nvfp4, &mut has_bf16);
-                inspect(&d.down, &mut has_nvfp4, &mut has_bf16);
+                inspect(&d.up, &mut has_nvfp4, &mut has_bf16, &mut has_fp8_b128);
+                inspect(&d.down, &mut has_nvfp4, &mut has_bf16, &mut has_fp8_b128);
             }
             Some(GenericFfnWeights::Moe(m)) => {
-                inspect(&m.router_w, &mut has_nvfp4, &mut has_bf16);
+                inspect(
+                    &m.router_w,
+                    &mut has_nvfp4,
+                    &mut has_bf16,
+                    &mut has_fp8_b128,
+                );
                 if let Some(ref ld) = m.latent_down {
-                    inspect(ld, &mut has_nvfp4, &mut has_bf16);
+                    inspect(ld, &mut has_nvfp4, &mut has_bf16, &mut has_fp8_b128);
                 }
                 if let Some(ref lu) = m.latent_up {
-                    inspect(lu, &mut has_nvfp4, &mut has_bf16);
+                    inspect(lu, &mut has_nvfp4, &mut has_bf16, &mut has_fp8_b128);
                 }
                 inspect_slab(&m.expert_up_slab, &mut has_nvfp4, &mut has_bf16);
                 inspect_slab(&m.expert_down_slab, &mut has_nvfp4, &mut has_bf16);
+                if let Some(ref sg) = m.shared_gate {
+                    inspect(sg, &mut has_nvfp4, &mut has_bf16, &mut has_fp8_b128);
+                }
                 if let Some(ref su) = m.shared_up {
-                    inspect(su, &mut has_nvfp4, &mut has_bf16);
+                    inspect(su, &mut has_nvfp4, &mut has_bf16, &mut has_fp8_b128);
                 }
                 if let Some(ref sd) = m.shared_down {
-                    inspect(sd, &mut has_nvfp4, &mut has_bf16);
+                    inspect(sd, &mut has_nvfp4, &mut has_bf16, &mut has_fp8_b128);
                 }
             }
         }
     }
     if let Some(lm) = lm_head {
-        inspect(lm, &mut has_nvfp4, &mut has_bf16);
+        inspect(lm, &mut has_nvfp4, &mut has_bf16, &mut has_fp8_b128);
     }
-    (has_nvfp4, has_bf16)
+    (has_nvfp4, has_bf16, has_fp8_b128)
 }
 
 #[cfg(test)]

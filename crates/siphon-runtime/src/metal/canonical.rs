@@ -30,6 +30,13 @@ pub(crate) struct Nvfp4LinearPipelines {
     pub(crate) lm_head_nvfp4_m1: MetalPipeline,
     pub(crate) gemm_4r_bf16: [MetalPipeline; 8],
     pub(crate) gate_up_2r_bf16: [MetalPipeline; 8],
+    pub(crate) gemm_fast_u4_16l1r_t1: MetalPipeline,
+    pub(crate) gemm_fast_u2_16l1r_t1: MetalPipeline,
+    pub(crate) gemm_fast_32l4r: [MetalPipeline; 5], // t2..=t6
+    pub(crate) gemm_fast_32l2r: [MetalPipeline; 7], // t2..=t8
+    pub(crate) gemm_m4_sk4_8x16: Option<MetalPipeline>,
+    pub(crate) gemm_m4_sk7_8x16: Option<MetalPipeline>,
+    pub(crate) gemm_m4_sk14_8x16: Option<MetalPipeline>,
     pub(crate) gemm_m4_64x32: Option<MetalPipeline>,
     pub(crate) gemm_m4_128x64: Option<MetalPipeline>,
     pub(crate) gate_up_m4_64x32: Option<MetalPipeline>,
@@ -102,6 +109,10 @@ impl Nvfp4LinearPipelines {
             std::array::from_fn(|i| format!("laminar_nvfp4_gemm_4r_h4_bf16_t{}", i + 1));
         let names_2r: [String; 8] =
             std::array::from_fn(|i| format!("laminar_nvfp4_gate_up_swiglu_2r_h4_bf16_t{}", i + 1));
+        let names_fast_32l4r: [String; 5] =
+            std::array::from_fn(|i| format!("laminar_nvfp4_gemm_fast_32l4r_t{}", i + 2));
+        let names_fast_32l2r: [String; 7] =
+            std::array::from_fn(|i| format!("laminar_nvfp4_gemm_fast_32l2r_t{}", i + 2));
         let mut specs: Vec<(&str, u32, u32)> = vec![
             ("laminar_gemv_nvfp4_bf16", 128, LINEAR_IMM_MASK),
             ("laminar_gemv_nvfp4_bf16_add", 128, LINEAR_IMM_MASK),
@@ -151,7 +162,18 @@ impl Nvfp4LinearPipelines {
         for n in &names_2r {
             specs.push((n.as_str(), 128, GATE_UP_IMM_MASK));
         }
+        specs.push(("laminar_nvfp4_gemm_fast_u4_16l1r_t1", 128, LINEAR_IMM_MASK));
+        specs.push(("laminar_nvfp4_gemm_fast_u2_16l1r_t1", 128, LINEAR_IMM_MASK));
+        for n in &names_fast_32l4r {
+            specs.push((n.as_str(), 128, LINEAR_IMM_MASK));
+        }
+        for n in &names_fast_32l2r {
+            specs.push((n.as_str(), 128, LINEAR_IMM_MASK));
+        }
         if is_m4 {
+            specs.push(("laminar_nvfp4_gemm_m4_sk4_8x16x64", 128, LINEAR_IMM_MASK));
+            specs.push(("laminar_nvfp4_gemm_m4_sk7_8x16x64", 224, LINEAR_IMM_MASK));
+            specs.push(("laminar_nvfp4_gemm_m4_sk14_8x16x64", 448, LINEAR_IMM_MASK));
             specs.push(("laminar_nvfp4_gemm_m4_64x32x64", 128, LINEAR_IMM_MASK));
             specs.push(("laminar_nvfp4_gemm_m4_128x64x64", 128, LINEAR_IMM_MASK));
             specs.push((
@@ -183,6 +205,13 @@ impl Nvfp4LinearPipelines {
             lm_head_nvfp4_m1: next(),
             gemm_4r_bf16: std::array::from_fn(|_| next()),
             gate_up_2r_bf16: std::array::from_fn(|_| next()),
+            gemm_fast_u4_16l1r_t1: next(),
+            gemm_fast_u2_16l1r_t1: next(),
+            gemm_fast_32l4r: std::array::from_fn(|_| next()),
+            gemm_fast_32l2r: std::array::from_fn(|_| next()),
+            gemm_m4_sk4_8x16: is_m4.then(&mut next),
+            gemm_m4_sk7_8x16: is_m4.then(&mut next),
+            gemm_m4_sk14_8x16: is_m4.then(&mut next),
             gemm_m4_64x32: is_m4.then(&mut next),
             gemm_m4_128x64: is_m4.then(&mut next),
             gate_up_m4_64x32: is_m4.then(&mut next),
@@ -213,8 +242,9 @@ pub(crate) fn metal_dispatch<P: Copy>(
 /// (`y += x @ W^T` when `add_inplace` is true).
 #[expect(
     clippy::too_many_arguments,
+    clippy::too_many_lines,
     clippy::many_single_char_names,
-    reason = "Standard BLAS GEMM dimensions (x, w, y, m, n, k) plus fused add_inplace flag."
+    reason = "Standard BLAS GEMM dimensions (x, w, y, m, n, k) plus Apple10 M=1..8 and Metal 4 prefill crossover dispatch."
 )]
 pub(crate) fn dispatch_nvfp4_linear_ex(
     cmd: &mut MetalCmdEncoder,
@@ -255,13 +285,23 @@ pub(crate) fn dispatch_nvfp4_linear_ex(
             return;
         }
     }
-    // Autotuned M5 Max crossover:
-    // - M=1 (DRAM-cold 14.6 GiB model): gemv_8r (2 rows/sg = 2x more TGs) hides DRAM latency
-    //   better than 4r_h4_t1 (26.6 vs 25.7 tok/s), even though 4r_h4_t1 wins when L2-resident.
-    // - M=2..=4: 4r_h4_t{M} reuses weights in registers without matmul2d staging (+17.3% on B=4!).
-    // - M=5..=47 (incl. DFlash-2 M=16): legacy 16x16 Metal 4 (tg_x=256) wins (57.8us @ M=16).
-    // - M>=48: Metal 4 double-buffered 64x32x64 (+25-29% prefill; 128x64x64 for M>=512).
-    if (2..=4).contains(&m) && k.is_multiple_of(256) {
+    // Autotuned Apple10 M5 Max NVFP4 crossover (SLC-cold `laminar bench-metal --dtype nvfp4`):
+    // - M=1: short-K (`<=1024`) -> `fast_u2_16l1r_t1` (508 GB/s); small-N (`<=2048`) or
+    //   `add_inplace` -> `fast_u4_16l1r_t1` (371-531 GB/s); else `gemv_nvfp4` (543 GB/s).
+    // - M=2..=4: small-N (`<=2048`) -> `fast_32l2r_t{M}` (292 GB/s); wide/short-K ->
+    //   `fast_32l4r_t{M}` (412-463 GB/s); else `4r_h4_bf16_t{M}` (469 GB/s).
+    // - M=5..=6: wide-K (`>=8192`) -> `fast_32l4r_t{M}` (406 GB/s); small-N -> `fast_32l2r_t{M}`;
+    //   else Metal 4 `8x16x64` Split-K (`sk4` for K<=1536, `sk7` for larger K: 369-415 GB/s).
+    // - M=7..=8: Metal 4 `8x16x64` Split-K (`sk4` K<=1536, `sk14` N<=4096, `sk7` else: 370-415 GB/s),
+    //   with spill-free `fast_32l2r_t{M}` fallback on MSL 3.1.
+    // - M>=48: Metal 4 double-buffered 64x32x64 / 128x64x64.
+    let bufs = [(x, 0), (&w.w_u8, 0), (&w.sc_u8, 0), (y, 0)];
+    if m == 1 && k.is_multiple_of(16) && (k <= 1024 || n <= 2048 || add_inplace) {
+        let pipe = if k <= 1024 {
+            &pipes.gemm_fast_u2_16l1r_t1
+        } else {
+            &pipes.gemm_fast_u4_16l1r_t1
+        };
         let params = LaminarNvfp4Gemm4rParams {
             n: n as u32,
             k: k as u32,
@@ -270,12 +310,128 @@ pub(crate) fn dispatch_nvfp4_linear_ex(
         };
         metal_dispatch(
             cmd,
+            pipe,
+            [(n as u32).div_ceil(8), 1, 1],
+            [128, 1, 1],
+            &bufs,
+            &params,
+        );
+        return;
+    }
+    if (2..=4).contains(&m) && k.is_multiple_of(16) {
+        let params = LaminarNvfp4Gemm4rParams {
+            n: n as u32,
+            k: k as u32,
+            gs2: w.gs2,
+            add_inplace: u32::from(add_inplace),
+        };
+        if n <= 2048 {
+            metal_dispatch(
+                cmd,
+                &pipes.gemm_fast_32l2r[m - 2],
+                [(n as u32).div_ceil(8), 1, 1],
+                [128, 1, 1],
+                &bufs,
+                &params,
+            );
+            return;
+        }
+        if k >= 8192 || k <= 1024 || !k.is_multiple_of(256) {
+            metal_dispatch(
+                cmd,
+                &pipes.gemm_fast_32l4r[m - 2],
+                [(n as u32).div_ceil(16), 1, 1],
+                [128, 1, 1],
+                &bufs,
+                &params,
+            );
+            return;
+        }
+        metal_dispatch(
+            cmd,
             &pipes.gemm_4r_bf16[m - 1],
             [(n as u32).div_ceil(16), 1, 1],
             [128, 1, 1],
-            &[(x, 0), (&w.w_u8, 0), (&w.sc_u8, 0), (y, 0)],
+            &bufs,
             &params,
         );
+        return;
+    }
+    if (5..=8).contains(&m) && k.is_multiple_of(16) {
+        let params_4r = LaminarNvfp4Gemm4rParams {
+            n: n as u32,
+            k: k as u32,
+            gs2: w.gs2,
+            add_inplace: u32::from(add_inplace),
+        };
+        if m <= 6 && k >= 8192 {
+            metal_dispatch(
+                cmd,
+                &pipes.gemm_fast_32l4r[m - 2],
+                [(n as u32).div_ceil(16), 1, 1],
+                [128, 1, 1],
+                &bufs,
+                &params_4r,
+            );
+            return;
+        }
+        if m <= 6 && n <= 2048 {
+            metal_dispatch(
+                cmd,
+                &pipes.gemm_fast_32l2r[m - 2],
+                [(n as u32).div_ceil(8), 1, 1],
+                [128, 1, 1],
+                &bufs,
+                &params_4r,
+            );
+            return;
+        }
+        if is_metal4 {
+            let m4_pick = if k <= 1536 {
+                pipes.gemm_m4_sk4_8x16.as_ref().map(|p| (p, 128u32))
+            } else if m >= 7 && n <= 4096 {
+                pipes.gemm_m4_sk14_8x16.as_ref().map(|p| (p, 448u32))
+            } else {
+                pipes.gemm_m4_sk7_8x16.as_ref().map(|p| (p, 224u32))
+            };
+            if let Some((pso, tg_x)) = m4_pick {
+                let params_m4 = LaminarNvfp4GemmM4Params {
+                    m: m as u32,
+                    n: n as u32,
+                    k: k as u32,
+                    gs2: w.gs2,
+                    add_inplace: u32::from(add_inplace),
+                };
+                metal_dispatch(
+                    cmd,
+                    pso,
+                    [(n as u32).div_ceil(16), (m as u32).div_ceil(8), 1],
+                    [tg_x, 1, 1],
+                    &bufs,
+                    &params_m4,
+                );
+                return;
+            }
+        }
+        if m <= 6 {
+            metal_dispatch(
+                cmd,
+                &pipes.gemm_fast_32l4r[m - 2],
+                [(n as u32).div_ceil(16), 1, 1],
+                [128, 1, 1],
+                &bufs,
+                &params_4r,
+            );
+        } else {
+            metal_dispatch(
+                cmd,
+                &pipes.gemm_fast_32l2r[m - 2],
+                [(n as u32).div_ceil(8), 1, 1],
+                [128, 1, 1],
+                &bufs,
+                &params_4r,
+            );
+        }
         return;
     }
     if m == 1 {

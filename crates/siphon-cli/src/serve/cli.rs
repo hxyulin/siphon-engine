@@ -582,10 +582,14 @@ impl Args {
             matches.value_source("kv"),
             Some(ValueSource::CommandLine | ValueSource::EnvVariable)
         );
+        let weights_explicit = matches!(
+            matches.value_source("weights"),
+            Some(ValueSource::CommandLine | ValueSource::EnvVariable)
+        ) || matches!(cli.preset, Some(Preset::LowVram));
         if let Some(preset) = cli.preset {
             cli.apply_preset(preset, matches);
         }
-        cli.into_args(backend, kv_explicit)
+        cli.into_args(backend, kv_explicit, weights_explicit)
             .map_err(|err| command.error(clap::error::ErrorKind::InvalidValue, format!("{err:#}")))
     }
 }
@@ -682,7 +686,12 @@ impl Cli {
         clippy::too_many_lines,
         reason = "maps every validated CLI option into engine and server arguments"
     )]
-    fn into_args(self, backend: Backend, kv_explicit: bool) -> anyhow::Result<Args> {
+    fn into_args(
+        self,
+        backend: Backend,
+        kv_explicit: bool,
+        weights_explicit: bool,
+    ) -> anyhow::Result<Args> {
         let Self {
             model_dir,
             server,
@@ -820,6 +829,7 @@ impl Cli {
                 dfly2: gpu.dfly2,
                 hybrid_vram_gb: gpu.hybrid_vram_gb,
                 auto_weights,
+                weights_explicit,
                 abliterate: self.abliterate,
                 abliterate_scale: self.abliterate_scale,
                 lora: self.lora,

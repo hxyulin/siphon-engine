@@ -1062,3 +1062,149 @@ fn hy41_chat_template_emits_special_token_ids_without_bpe_splitting() {
     );
     assert!(vocab.decode(&off_ids).contains("reasoning_effort:no_think"));
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "guardrail verifying all six flagship chat templates emit intact special token IDs"
+)]
+fn all_chat_templates_never_bpe_split_special_markers() {
+    use base64::Engine as _;
+    use tokenizers::AddedToken;
+
+    use crate::tokenize_cmd::detect_split_template_markers;
+
+    let msgs = vec![
+        json!({"role": "system", "content": "You are helpful."}),
+        json!({"role": "user", "content": "What is 2 + 2?"}),
+    ];
+
+    // 1. Hy41
+    let hy_tok = synthetic_tokenizer_with_specials(&[
+        "<｜hy_start:opensource｜>",
+        "<｜hy_middle:opensource｜>",
+        "<｜hy_end:opensource｜>",
+        "<think:opensource>",
+        "</think:opensource>",
+        "<｜reasoning_mode:opensource｜>",
+    ]);
+    let hy_vocab = Vocab::from_tokenizer_with_hints(hy_tok, None, Some("hy_v4_flash")).unwrap();
+
+    // 2. ChatML (Qwen3 / Nemotron-H)
+    let chatml_tok = synthetic_tokenizer_with_specials(&[
+        "<|endoftext|>",
+        "<|im_start|>",
+        "<|im_end|>",
+        "<think>",
+        "</think>",
+        "<tool_call>",
+        "</tool_call>",
+    ]);
+    let chatml_vocab = Vocab::from_tokenizer_with_hints(chatml_tok, None, Some("qwen3")).unwrap();
+
+    // 3. DeepSeek (V3 / R1 / V4.1)
+    let mut ds_tok =
+        synthetic_tokenizer_with_specials(&["<｜begin▁of▁sentence｜>", "<｜end▁of▁sentence｜>"]);
+    let _ = ds_tok.add_tokens([
+        AddedToken::from("<｜User｜>", false),
+        AddedToken::from("<｜Assistant｜>", false),
+        AddedToken::from("<think>", false),
+        AddedToken::from("</think>", false),
+        AddedToken::from("｜DSML｜", false),
+    ]);
+    let ds_vocab = Vocab::from_tokenizer(ds_tok).unwrap();
+
+    // 4. Llama 3
+    let llama_tok = synthetic_tokenizer_with_specials(&[
+        "<|begin_of_text|>",
+        "<|start_header_id|>",
+        "<|end_header_id|>",
+        "<|eot_id|>",
+        "<|end_of_text|>",
+    ]);
+    let llama_vocab = Vocab::from_tokenizer(llama_tok).unwrap();
+
+    // 5. Mistral 5 (Tekken v15)
+    let vocab_entries: Vec<Value> = (0u8..128)
+        .map(|b| {
+            json!({
+                "rank": b,
+                "token_bytes": base64::engine::general_purpose::STANDARD.encode([b]),
+            })
+        })
+        .collect();
+    let tekken_json = json!({
+        "config": {
+            "default_num_special_tokens": 100,
+            "default_vocab_size": 228,
+            "version": "v15"
+        },
+        "vocab": vocab_entries,
+        "special_tokens": [
+            {"rank": 1, "token_str": "<s>", "is_control": true},
+            {"rank": 2, "token_str": "</s>", "is_control": true},
+            {"rank": 3, "token_str": "[INST]", "is_control": true},
+            {"rank": 4, "token_str": "[/INST]", "is_control": true},
+            {"rank": 17, "token_str": "[SYSTEM_PROMPT]", "is_control": true},
+            {"rank": 18, "token_str": "[/SYSTEM_PROMPT]", "is_control": true},
+            {"rank": 34, "token_str": "[THINK]", "is_control": false},
+            {"rank": 35, "token_str": "[/THINK]", "is_control": false},
+            {"rank": 36, "token_str": "[MODEL_SETTINGS]", "is_control": true},
+            {"rank": 37, "token_str": "[/MODEL_SETTINGS]", "is_control": true}
+        ]
+    });
+    let m5_vocab = Vocab::from_tekken(
+        TekkenTokenizer::from_json_str(&tekken_json.to_string()).expect("tekken"),
+    );
+
+    // 6. Muse Glimmer 1.5
+    let mg_tok = synthetic_tokenizer_with_specials(&[
+        "<|begin_of_text|>",
+        "<|end_of_text|>",
+        "<|start|>",
+        "<|message|>",
+        "<|eot|>",
+        "<|eom|>",
+    ]);
+    let muse_vocab = Vocab::from_tokenizer(mg_tok).unwrap();
+
+    for (name, vocab) in [
+        ("Hy41", &hy_vocab),
+        ("ChatMl", &chatml_vocab),
+        ("DeepSeek", &ds_vocab),
+        ("Llama3", &llama_vocab),
+        ("Mistral5", &m5_vocab),
+        ("MuseGlimmer", &muse_vocab),
+    ] {
+        for (ending_name, effort, ending) in [
+            ("Generate", DEFAULT_EFFORT, Ending::Generate),
+            ("Answer", 0.0, Ending::Answer),
+        ] {
+            let ids = vocab
+                .render_to(&msgs, &[], effort, &ending)
+                .unwrap_or_else(|e| panic!("{name}/{ending_name} render failed: {e:?}"));
+            let warnings = detect_split_template_markers(vocab, &ids);
+            assert!(
+                warnings.is_empty(),
+                "{name}/{ending_name} accidentally BPE-split template marker(s): {warnings:?}"
+            );
+            // For Mistral 5 Tekken bracket markers, confirm `[INST]` / `[/INST]` / `[SYSTEM_PROMPT]`
+            // were emitted directly as single special token IDs rather than ASCII subwords.
+            if let ChatProtocol::Mistral5(m) = vocab.protocol {
+                assert!(ids.contains(&m.inst_start), "Mistral5 missing [INST] token");
+                assert!(ids.contains(&m.inst_end), "Mistral5 missing [/INST] token");
+                assert!(
+                    ids.contains(&m.system_start),
+                    "Mistral5 missing [SYSTEM_PROMPT] token"
+                );
+                assert!(
+                    ids.iter().all(|&id| {
+                        let p = vocab.decode(&[id]);
+                        p != "[" || id != m.inst_start
+                    }),
+                    "Mistral5 [INST] must stay a single special token"
+                );
+            }
+        }
+    }
+}

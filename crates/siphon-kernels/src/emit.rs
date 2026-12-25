@@ -573,6 +573,48 @@ pub fn build_metal_aot(
     })
 }
 
+/// Parses a `.lam` override file on disk and lowers the kernel matching `symbol` (or the sole
+/// kernel when the file defines only one) to Metal Shading Language (MSL) source.
+pub fn lower_lam_file_to_metal(path: &Path, symbol: &str) -> anyhow::Result<String> {
+    let mut module = laminar_core::lang::parse_lam_module_with_imports_unresolved(path)
+        .map_err(|err| anyhow::anyhow!("{}:{err}", path.display()))?;
+    laminar_core::lang::resolve_lam_preludes(&mut module, &[])
+        .map_err(|err| anyhow::anyhow!("{}:{err}", path.display()))?;
+    ensure!(
+        !module.kernels.is_empty(),
+        "{}: .lam override contains no `kernel` definitions",
+        path.display()
+    );
+    let matches_symbol = |p: &KernelProgram| {
+        if p.entry_symbol
+            .as_deref()
+            .is_some_and(|e| !e.trim().is_empty() && e == symbol)
+        {
+            return true;
+        }
+        if p.name == symbol {
+            return true;
+        }
+        matches!(&p.body, laminar_core::dsl::KernelBody::Custom(c) if c.op_name == symbol)
+    };
+    let mut program = module
+        .kernels
+        .iter()
+        .find(|p| matches_symbol(p))
+        .cloned()
+        .or_else(|| (module.kernels.len() == 1).then(|| module.kernels[0].clone()))
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "{}: kernel `{symbol}` not found in .lam override",
+                path.display()
+            )
+        })?;
+    program = program.adapted_for(laminar_core::dsl::TargetArch::Metal);
+    program.validate(laminar_core::dsl::TargetArch::Metal)?;
+    let emitted = program.emit(laminar_core::dsl::TargetArch::Metal)?;
+    Ok(emitted.source)
+}
+
 /// Writes `contents` to `path` only when the file is missing or differs, keeping mtimes stable.
 pub fn write_if_changed(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
     if fs::read(path).ok().as_deref() == Some(contents) {

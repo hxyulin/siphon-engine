@@ -7,6 +7,7 @@
 #[cfg(feature = "archive")]
 mod archive;
 mod bench;
+mod inspect_cmd;
 mod kernels;
 mod pack;
 pub(crate) use pack::is_dsv41_checkpoint_dir;
@@ -14,6 +15,7 @@ mod plan;
 mod run;
 pub mod sdk;
 mod serve;
+mod tokenize_cmd;
 mod worker;
 
 /// Auto-discovers a sibling or bundled `DFlash-2` speculative drafter directory for `model_dir`
@@ -46,13 +48,12 @@ pub(crate) fn discover_sibling_dflash_dir(model_dir: &Path) -> Option<PathBuf> {
 }
 
 use std::{
-    collections::BTreeMap,
     io,
     path::{Path, PathBuf},
     process::ExitCode,
 };
 
-use clap::{Arg, ArgAction, Command, ValueHint, value_parser};
+use clap::{Arg, Command};
 use clap_complete::{Generator as _, Shell};
 
 pub use laminar_core::graph;
@@ -80,75 +81,8 @@ fn command() -> Command {
         .subcommand_required(true)
         .arg_required_else_help(true)
         .subcommands([
-            Command::new("inspect")
-                .about("Show the model configuration, checkpoint tensors, or lowered siphon-graph IR")
-                .args_override_self(true)
-                .arg(
-                    Arg::new("model_dir")
-                        .value_name("MODEL_DIR")
-                        .value_hint(ValueHint::DirPath)
-                        .value_parser(value_parser!(PathBuf))
-                        .help("Directory containing the model configuration and weights")
-                        .required(true),
-                )
-                .arg(
-                    Arg::new("all")
-                        .long("all")
-                        .action(ArgAction::SetTrue)
-                        .help("List each tensor individually"),
-                )
-                .arg(
-                    Arg::new("graph")
-                        .long("graph")
-                        .action(ArgAction::SetTrue)
-                        .help("Lower config.json into siphon-graph IR, run fusion passes, and plan the activation arena"),
-                )
-                .arg(
-                    Arg::new("backend")
-                        .long("backend")
-                        .value_name("PROFILE")
-                        .default_value("cuda-sm120")
-                        .value_parser(value_parser!(graph::BackendProfile))
-                        .help("Target backend profile for --graph (cuda-sm120, cuda-sm89, metal, cpu, vulkan)"),
-                )
-                .arg(
-                    Arg::new("batch")
-                        .long("batch")
-                        .value_name("N")
-                        .default_value("1")
-                        .value_parser(value_parser!(usize))
-                        .help("Batch size for --graph activation arena planning"),
-                )
-                .arg(
-                    Arg::new("seq_len")
-                        .long("seq-len")
-                        .value_name("N")
-                        .default_value("1")
-                        .value_parser(value_parser!(usize))
-                        .help("Sequence length per stream for --graph planning (1 for decode)"),
-                )
-                .arg(
-                    Arg::new("kv_len")
-                        .long("kv-len")
-                        .value_name("N")
-                        .default_value("4096")
-                        .value_parser(value_parser!(usize))
-                        .help("Per-stream KV cache length in tokens for --graph sizing"),
-                )
-                .arg(
-                    Arg::new("offload_experts")
-                        .long("offload-experts")
-                        .value_name("N")
-                        .default_value("0")
-                        .value_parser(value_parser!(usize))
-                        .help("Number of MoE layers to offload to CPU SIMD for --graph"),
-                )
-                .arg(
-                    Arg::new("json")
-                        .long("json")
-                        .action(ArgAction::SetTrue)
-                        .help("Emit the optimized siphon-graph IR as JSON (with --graph)"),
-                ),
+            inspect_cmd::command(),
+            tokenize_cmd::command(),
             plan::command(),
             run::command(),
             serve::command(),
@@ -180,31 +114,8 @@ pub fn run_cli() -> ExitCode {
         .expect("a subcommand is required");
 
     let result = match name.as_str() {
-        "inspect" => {
-            let dir = matches
-                .remove_one::<PathBuf>("model_dir")
-                .expect("a model directory is required");
-            if matches.get_flag("graph") {
-                let opts = GraphInspectOptions {
-                    backend: matches
-                        .remove_one::<graph::BackendProfile>("backend")
-                        .unwrap_or(graph::BackendProfile::CudaSm120),
-                    batch: matches.remove_one::<usize>("batch").unwrap_or(1),
-                    seq_len: matches.remove_one::<usize>("seq_len").unwrap_or(1),
-                    kv_len: matches.remove_one::<usize>("kv_len").unwrap_or(4096),
-                    offload_experts: matches.remove_one::<usize>("offload_experts").unwrap_or(0),
-                    json: matches.get_flag("json"),
-                };
-                inspect_graph(&dir, opts)
-            } else {
-                let listing = if matches.get_flag("all") {
-                    Listing::All
-                } else {
-                    Listing::Grouped
-                };
-                inspect(&dir, listing)
-            }
-        }
+        "inspect" => inspect_cmd::run(matches),
+        "tokenize" => tokenize_cmd::run(matches),
         "plan" => plan::run(matches),
         "run" => run::run(matches),
         "bench" => bench::run(matches),
@@ -240,116 +151,6 @@ pub fn run_cli() -> ExitCode {
             ExitCode::FAILURE
         }
     }
-}
-
-#[derive(Clone, Copy)]
-enum Listing {
-    /// One row per name pattern, with layer and expert indices replaced by `*`.
-    Grouped,
-    All,
-}
-
-#[derive(Clone, Copy)]
-struct GraphInspectOptions {
-    backend: graph::BackendProfile,
-    batch: usize,
-    seq_len: usize,
-    kv_len: usize,
-    offload_experts: usize,
-    json: bool,
-}
-
-fn inspect_graph(dir: &Path, opts: GraphInspectOptions) -> anyhow::Result<()> {
-    let config = laminar_core::ModelConfig::load(dir)?;
-    let mut build_opts = graph::GraphBuildOptions::for_model(&config);
-    build_opts.kv_cache_len = opts.kv_len;
-
-    let raw_graph = graph::build_model_graph(&config, &build_opts)?;
-    let mut caps = opts.backend.caps();
-    if opts.offload_experts > 0 {
-        caps = caps.with_offload_experts(opts.offload_experts);
-    }
-    let report = graph::optimize_graph(&raw_graph, &caps);
-    let plan = graph::plan_memory(
-        &report.graph,
-        opts.batch,
-        opts.seq_len,
-        graph::DEFAULT_BUFFER_ALIGN,
-    )?;
-
-    if opts.json {
-        println!("{}", report.graph.to_json_pretty()?);
-        return Ok(());
-    }
-
-    println!("{}", config.summary_line());
-    println!(
-        "backend {} | nodes {} -> {} (-{} fused rewrites, {} offloaded MoE layers, pdl={})",
-        caps.profile,
-        report.original_nodes,
-        report.optimized_nodes,
-        report.fused_count,
-        report.offloaded_moe_layers,
-        caps.pdl_overlap
-    );
-    print!("{}", report.graph.format_summary());
-    print!("{}", plan.format_summary());
-    Ok(())
-}
-
-fn inspect(dir: &Path, listing: Listing) -> anyhow::Result<()> {
-    let config = ModelConfig::load(dir)?;
-    println!("{}", config.summary_line());
-
-    let checkpoint = Checkpoint::open(dir)?;
-    let mut total = 0;
-    let mut groups: BTreeMap<(String, String), (usize, usize, Vec<usize>)> = BTreeMap::new();
-    for (name, entry) in checkpoint.tensors() {
-        total += entry.byte_len();
-        match listing {
-            Listing::All => println!(
-                "{name:<72} {:<9} {:?}",
-                format!("{:?}", entry.dtype),
-                entry.shape
-            ),
-            Listing::Grouped => {
-                let key = (pattern(name), format!("{:?}", entry.dtype));
-                let group = groups.entry(key).or_insert((0, 0, entry.shape.clone()));
-                group.0 += 1;
-                group.1 += entry.byte_len();
-            }
-        }
-    }
-    if let Listing::Grouped = listing {
-        println!(
-            "{:<72} {:<9} {:>6} {:>10}  shape",
-            "pattern", "dtype", "count", "MiB"
-        );
-        for ((pat, dtype), (count, bytes, shape)) in groups {
-            let mib = bytes as f64 / (1024.0 * 1024.0);
-            println!("{pat:<72} {dtype:<9} {count:>6} {mib:>10.1}  {shape:?}");
-        }
-    }
-    let gib = total as f64 / (1024.0 * 1024.0 * 1024.0);
-    println!(
-        "total: {} tensors, {gib:.2} GiB",
-        checkpoint.tensors().count()
-    );
-    Ok(())
-}
-
-/// Replaces decimal path components like `.12.` with `.*.` so repeated layers group together.
-fn pattern(name: &str) -> String {
-    name.split('.')
-        .map(|part| {
-            if !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()) {
-                "*"
-            } else {
-                part
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(".")
 }
 
 #[cfg(test)]

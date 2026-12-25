@@ -66,6 +66,7 @@ fn drafts_after_batched_steps_are_as_good_as_after_a_prefill() -> Result<()> {
             stage: None,
             lora_dir: None,
             lora_scale: 1.0,
+            ..DecoderLoadOptions::default()
         },
     )?;
     let greedy = SamplingParams::GREEDY;

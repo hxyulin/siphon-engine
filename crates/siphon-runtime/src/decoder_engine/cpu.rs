@@ -31,14 +31,14 @@ use crate::{
         Nvfp4Linear, StackedExpertWeights,
     },
     lora::{LoraAdapter, LoraTargetModule, apply_lora_bf16},
-    weight_loader::{HostAllocator, HostEmbedTable},
+    weight_loader::{HostAllocator, HostEmbedTable, TpShard},
 };
 
 use super::common::{
     DecoderDimSummary, DecoderScratchSizes, GdpGeom, LoadedDecoderWeights,
-    allocate_layer_kv_caches, copy_layer_kv_snapshot_to_host, decoder_weight_bytes,
-    impl_decoder_backend_basics, le_bytes_to_f32_vec, le_bytes_to_u32_vec,
-    load_decoder_core_weights, load_host_embed_for_stage, lora_needs_sep_mlp,
+    allocate_layer_kv_caches, apply_max_layers, copy_layer_kv_snapshot_to_host,
+    decoder_weight_bytes, impl_decoder_backend_basics, le_bytes_to_f32_vec, le_bytes_to_u32_vec,
+    load_decoder_core_weights_sharded_quantized, load_host_embed_for_stage, lora_needs_sep_mlp,
     mamba_snapshot_layout, need_sep_mlp, open_decoder_checkpoint, resolve_logits_rows,
     resolve_prefill_chunk, resolve_stage, restore_layer_kv_snapshot_from_host, swa_snapshot_layout,
     validate_read_hidden_bf16, validate_stage_load_opts,
@@ -251,7 +251,7 @@ impl CpuDecoderBackend {
     )]
     pub fn load_with_spec_and_options(
         model_dir: &Path,
-        spec: DecoderArchSpec,
+        mut spec: DecoderArchSpec,
         opts: DecoderLoadOptions<'_>,
     ) -> Result<Self> {
         let t0 = Instant::now();
@@ -261,6 +261,7 @@ impl CpuDecoderBackend {
             "CpuDecoderBackend requires a dense GQA architecture (DenseSwiGlu or DenseRelu2), got `{}`",
             spec.arch_name
         );
+        apply_max_layers(&mut spec, opts.max_layers, opts.stage)?;
         let stage = resolve_stage(&spec, opts.stage)?;
         validate_stage_load_opts(opts, stage, false, "CpuDecoderBackend")?;
 
@@ -286,7 +287,16 @@ impl CpuDecoderBackend {
             final_read_logit,
             hc_head,
             lm_head,
-        } = load_decoder_core_weights(&index, &alloc, &spec, &scheme, stage)?;
+        } = load_decoder_core_weights_sharded_quantized(
+            &index,
+            &alloc,
+            &spec,
+            &scheme,
+            stage,
+            TpShard::NONE,
+            opts.dense_quant,
+            opts.lm_head_quant,
+        )?;
 
         let dfly2 = match opts.dflash_dir {
             Some(dir) if siphon::Dfly2Spec::is_dfly2_dir(dir) => Some(Dfly2CpuState::load(dir)?),

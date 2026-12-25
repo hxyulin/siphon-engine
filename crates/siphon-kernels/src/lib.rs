@@ -28,9 +28,10 @@ pub use catalog::{
 };
 pub use emit::{
     EmittedUnit, MetalAotBundle, build_metal_aot, compile_metal_library, compile_vulkan_spirv,
-    emit_rust_host_bindings, emit_sources, emit_sources_with_recipes,
+    emit_rust_host_bindings, emit_sources, emit_sources_with_recipes, lower_lam_file_to_metal,
 };
 pub use jit::{CachedKernelArtifact, ENV_KERNEL_CACHE, JitBuildReport, KernelJitCache};
+pub use laminar_core::dsl::canonical::canonical_written_buf_mask;
 pub use laminar_core::dsl::{
     CANONICAL_CORE_KERNEL_NAMES, CANONICAL_METAL4_AUX_KERNEL_NAMES, CANONICAL_METAL4_KERNEL_NAMES,
     CanonicalAttentionKind, CanonicalBundleSpec, CanonicalKvPrecision, CanonicalMoeKind,

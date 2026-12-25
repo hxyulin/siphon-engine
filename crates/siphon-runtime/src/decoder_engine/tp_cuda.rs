@@ -1038,6 +1038,9 @@ impl TpCudaDecoderBackend {
         let max_batch_opt = opts.max_batch;
         let kv_mode_opt = opts.kv_mode;
         let stage_opt = opts.stage;
+        let dense_quant_opt = opts.dense_quant;
+        let lm_head_quant_opt = opts.lm_head_quant;
+        let max_layers_opt = opts.max_layers;
 
         for (rank, gpu) in gpus.into_iter().enumerate() {
             let dev_ord = devices[rank];
@@ -1061,6 +1064,9 @@ impl TpCudaDecoderBackend {
                         stage: stage_opt,
                         lora_dir: None,
                         lora_scale: 1.0,
+                        dense_quant: dense_quant_opt,
+                        lm_head_quant: lm_head_quant_opt,
+                        max_layers: max_layers_opt,
                     };
                     let tp = TpShard { rank, world_size };
                     CudaDecoderBackend::load_tp_rank(

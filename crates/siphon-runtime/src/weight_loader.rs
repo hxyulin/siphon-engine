@@ -35,6 +35,14 @@ use crate::{
     nvfp4_host::{HostNvfp4Table, bf16_bits_to_f32, parse_nvfp4_slices},
 };
 
+mod dyn_quant;
+
+pub(crate) use dyn_quant::{DenseProjRole, load_weight_matrix_sharded_with_target};
+pub use dyn_quant::{
+    DenseQuantStats, DenseWeightQuant, load_weight_matrix_quantized,
+    load_weight_matrix_sharded_quantized,
+};
+
 /// Tensor-parallel sharding axis for a 2D linear weight matrix `[out_dim, in_dim]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ShardAxis {
@@ -1467,10 +1475,6 @@ pub fn load_target_layer_weights<A: DeviceAllocator>(
 /// - `gate_proj`, `up_proj`, stacked MoE `expert_up_slab`, `shared_up`: [`ShardAxis::Row`]
 /// - `down_proj`, stacked MoE `expert_down_slab`, `shared_down`: [`ShardAxis::Col`]
 /// - All norms, `router_w`, `router_bias`: [`ShardAxis::Replicated`]
-#[expect(
-    clippy::too_many_lines,
-    reason = "loads all generic norms, GqaAttn/Mamba2 mixers, and Dense/MoE FFN weights with TP sharding"
-)]
 pub fn load_target_layer_weights_sharded<A: DeviceAllocator>(
     index: &ShardIndex,
     alloc: &A,
@@ -1479,6 +1483,38 @@ pub fn load_target_layer_weights_sharded<A: DeviceAllocator>(
     layer_idx: usize,
     tp: TpShard,
 ) -> Result<GenericLayerWeights<A::Buf>> {
+    load_target_layer_weights_sharded_quantized(
+        index,
+        alloc,
+        full_spec,
+        scheme,
+        layer_idx,
+        tp,
+        DenseWeightQuant::Native,
+        None,
+    )
+}
+
+/// Loads one generic decoder layer's weights onto `alloc`, sharded for tensor-parallel rank `tp`,
+/// applying optional load-time dynamic dense quantization (`dense_quant`) and accumulating
+/// quantization statistics into `stats`.
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "loads all generic norms, GqaAttn/Mla/Mamba2/Gdp/Dsa mixers, and Dense/MoE FFN weights with TP sharding and dynamic dense quantization"
+)]
+pub fn load_target_layer_weights_sharded_quantized<A: DeviceAllocator>(
+    index: &ShardIndex,
+    alloc: &A,
+    full_spec: &DecoderArchSpec,
+    scheme: &WeightNameScheme,
+    layer_idx: usize,
+    tp: TpShard,
+    dense_quant: DenseWeightQuant,
+    mut stats: Option<&mut DenseQuantStats>,
+) -> Result<GenericLayerWeights<A::Buf>> {
+    let trunk_target = dense_quant.resolve_target(DenseProjRole::Trunk);
+    let sensitive_target = dense_quant.resolve_target(DenseProjRole::Sensitive);
     tp.validate()?;
     let layer = full_spec.layers.get(layer_idx).with_context(|| {
         format!(
@@ -1595,7 +1631,7 @@ pub fn load_target_layer_weights_sharded<A: DeviceAllocator>(
                 }
                 _ => (None, None),
             };
-            let q_proj = load_weight_matrix_sharded(
+            let q_proj = load_weight_matrix_sharded_with_target(
                 index,
                 alloc,
                 &scheme.q_proj_name(layer_idx),
@@ -1603,8 +1639,10 @@ pub fn load_target_layer_weights_sharded<A: DeviceAllocator>(
                 h,
                 tp,
                 ShardAxis::Row,
+                trunk_target,
+                stats.as_deref_mut(),
             )?;
-            let k_proj = load_weight_matrix_sharded(
+            let k_proj = load_weight_matrix_sharded_with_target(
                 index,
                 alloc,
                 &scheme.k_proj_name(layer_idx),
@@ -1612,8 +1650,10 @@ pub fn load_target_layer_weights_sharded<A: DeviceAllocator>(
                 h,
                 tp,
                 kv_axis,
+                trunk_target,
+                stats.as_deref_mut(),
             )?;
-            let v_proj = load_weight_matrix_sharded(
+            let v_proj = load_weight_matrix_sharded_with_target(
                 index,
                 alloc,
                 &scheme.v_proj_name(layer_idx),
@@ -1621,12 +1661,14 @@ pub fn load_target_layer_weights_sharded<A: DeviceAllocator>(
                 h,
                 tp,
                 kv_axis,
+                trunk_target,
+                stats.as_deref_mut(),
             )?;
             let attn_gate_proj = if *output_gate {
                 let g_name = scheme
                     .attn_gate_proj_name(layer_idx)
                     .context("output_gate=true requires WeightNameScheme.attn_gate_proj")?;
-                Some(load_weight_matrix_sharded(
+                Some(load_weight_matrix_sharded_with_target(
                     index,
                     alloc,
                     &g_name,
@@ -1634,11 +1676,13 @@ pub fn load_target_layer_weights_sharded<A: DeviceAllocator>(
                     h,
                     tp,
                     ShardAxis::Row,
+                    trunk_target,
+                    stats.as_deref_mut(),
                 )?)
             } else {
                 None
             };
-            let o_proj = load_weight_matrix_sharded(
+            let o_proj = load_weight_matrix_sharded_with_target(
                 index,
                 alloc,
                 &scheme.o_proj_name(layer_idx),
@@ -1646,6 +1690,8 @@ pub fn load_target_layer_weights_sharded<A: DeviceAllocator>(
                 q_w,
                 tp,
                 ShardAxis::Col,
+                trunk_target,
+                stats.as_deref_mut(),
             )?;
             GenericMixerWeights::GqaAttn(GenericAttnWeights {
                 q_norm,
@@ -1689,6 +1735,8 @@ pub fn load_target_layer_weights_sharded<A: DeviceAllocator>(
                 *output_gate,
                 *learnable_sink,
                 *indexer,
+                dense_quant,
+                stats.as_deref_mut(),
             )?;
             GenericMixerWeights::Mla(mla)
         }
@@ -1731,8 +1779,28 @@ pub fn load_target_layer_weights_sharded<A: DeviceAllocator>(
                 .mamba_norm_name(layer_idx)
                 .context("Mamba2 requires WeightNameScheme.mamba_mixer")?;
 
-            let in_proj = load_weight_matrix(index, alloc, &in_proj_name, proj_dim, h)?;
-            let out_proj = load_weight_matrix(index, alloc, &out_proj_name, h, d_inner)?;
+            let in_proj = load_weight_matrix_sharded_with_target(
+                index,
+                alloc,
+                &in_proj_name,
+                proj_dim,
+                h,
+                TpShard::NONE,
+                ShardAxis::Replicated,
+                trunk_target,
+                stats.as_deref_mut(),
+            )?;
+            let out_proj = load_weight_matrix_sharded_with_target(
+                index,
+                alloc,
+                &out_proj_name,
+                h,
+                d_inner,
+                TpShard::NONE,
+                ShardAxis::Replicated,
+                trunk_target,
+                stats.as_deref_mut(),
+            )?;
             let conv1d_w_bytes = read_tensor_as_f32_bytes(
                 index,
                 &format!("{conv_base}.weight"),
@@ -1849,8 +1917,17 @@ pub fn load_target_layer_weights_sharded<A: DeviceAllocator>(
                 &format!("{bp}.self_attn.o_norm.weight"),
                 out_dim,
             )?;
-            let o_proj =
-                load_weight_matrix(index, alloc, &format!("{bp}.self_attn.o_proj"), h, out_dim)?;
+            let o_proj = load_weight_matrix_sharded_with_target(
+                index,
+                alloc,
+                &format!("{bp}.self_attn.o_proj"),
+                h,
+                out_dim,
+                TpShard::NONE,
+                ShardAxis::Replicated,
+                trunk_target,
+                stats.as_deref_mut(),
+            )?;
             let _ = db_dim;
             GenericMixerWeights::Gdp(GenericGdpWeights {
                 wqkv_gate,
@@ -1896,8 +1973,17 @@ pub fn load_target_layer_weights_sharded<A: DeviceAllocator>(
                 ],
                 h,
             )?;
-            let o_proj =
-                load_weight_matrix(index, alloc, &format!("{bp}.self_attn.o_proj"), h, q_w)?;
+            let o_proj = load_weight_matrix_sharded_with_target(
+                index,
+                alloc,
+                &format!("{bp}.self_attn.o_proj"),
+                h,
+                q_w,
+                TpShard::NONE,
+                ShardAxis::Replicated,
+                trunk_target,
+                stats.as_deref_mut(),
+            )?;
             let indexer = if *has_indexer {
                 let ip = format!("{bp}.self_attn.indexer");
                 let q_input_norm_w =
@@ -1959,7 +2045,7 @@ pub fn load_target_layer_weights_sharded<A: DeviceAllocator>(
     let ffn = match &layer.ffn {
         None => None,
         Some(FfnSpec::DenseSwiGlu { intermediate_size }) => {
-            let gate = load_weight_matrix_sharded(
+            let gate = load_weight_matrix_sharded_with_target(
                 index,
                 alloc,
                 &scheme.gate_proj_name(layer_idx),
@@ -1967,8 +2053,10 @@ pub fn load_target_layer_weights_sharded<A: DeviceAllocator>(
                 h,
                 tp,
                 ShardAxis::Row,
+                trunk_target,
+                stats.as_deref_mut(),
             )?;
-            let up = load_weight_matrix_sharded(
+            let up = load_weight_matrix_sharded_with_target(
                 index,
                 alloc,
                 &scheme.up_proj_name(layer_idx),
@@ -1976,8 +2064,10 @@ pub fn load_target_layer_weights_sharded<A: DeviceAllocator>(
                 h,
                 tp,
                 ShardAxis::Row,
+                trunk_target,
+                stats.as_deref_mut(),
             )?;
-            let down = load_weight_matrix_sharded(
+            let down = load_weight_matrix_sharded_with_target(
                 index,
                 alloc,
                 &scheme.down_proj_name(layer_idx),
@@ -1985,6 +2075,8 @@ pub fn load_target_layer_weights_sharded<A: DeviceAllocator>(
                 *intermediate_size,
                 tp,
                 ShardAxis::Col,
+                trunk_target,
+                stats.as_deref_mut(),
             )?;
             Some(GenericFfnWeights::Dense(GenericDenseFfnWeights {
                 gate: Some(gate),
@@ -2001,7 +2093,7 @@ pub fn load_target_layer_weights_sharded<A: DeviceAllocator>(
             } else {
                 scheme.gate_proj_name(layer_idx)
             };
-            let up = load_weight_matrix_sharded(
+            let up = load_weight_matrix_sharded_with_target(
                 index,
                 alloc,
                 &base,
@@ -2009,8 +2101,10 @@ pub fn load_target_layer_weights_sharded<A: DeviceAllocator>(
                 h,
                 tp,
                 ShardAxis::Row,
+                trunk_target,
+                stats.as_deref_mut(),
             )?;
-            let down = load_weight_matrix_sharded(
+            let down = load_weight_matrix_sharded_with_target(
                 index,
                 alloc,
                 &scheme.down_proj_name(layer_idx),
@@ -2018,6 +2112,8 @@ pub fn load_target_layer_weights_sharded<A: DeviceAllocator>(
                 *intermediate_size,
                 tp,
                 ShardAxis::Col,
+                trunk_target,
+                stats.as_deref_mut(),
             )?;
             Some(GenericFfnWeights::Dense(GenericDenseFfnWeights {
                 gate: None,
@@ -2090,22 +2186,40 @@ pub fn load_target_layer_weights_sharded<A: DeviceAllocator>(
                     if index.contains(&format!("{hy_pre}.weight"))
                         || index.contains(&format!("{hy_pre}.weight_packed"))
                     {
-                        let down = load_weight_matrix(index, alloc, &hy_pre, ld, h)?;
-                        let up = load_weight_matrix(
+                        let down = load_weight_matrix_sharded_with_target(
+                            index,
+                            alloc,
+                            &hy_pre,
+                            ld,
+                            h,
+                            TpShard::NONE,
+                            ShardAxis::Replicated,
+                            sensitive_target,
+                            stats.as_deref_mut(),
+                        )?;
+                        let up = load_weight_matrix_sharded_with_target(
                             index,
                             alloc,
                             &format!("{bp}.mlp.post_expert_proj"),
                             h,
                             ld,
+                            TpShard::NONE,
+                            ShardAxis::Replicated,
+                            sensitive_target,
+                            stats.as_deref_mut(),
                         )?;
                         (Some(down), None, Some(up), ld)
                     } else {
-                        let down = load_weight_matrix(
+                        let down = load_weight_matrix_sharded_with_target(
                             index,
                             alloc,
                             &format!("{bp}.mlp.routed_expert_down_proj"),
                             ld,
                             h,
+                            TpShard::NONE,
+                            ShardAxis::Replicated,
+                            sensitive_target,
+                            stats.as_deref_mut(),
                         )?;
                         let lnorm_name = format!("{bp}.mlp.routed_expert_norm.weight");
                         let lnorm = if index.contains(&lnorm_name) {
@@ -2113,12 +2227,16 @@ pub fn load_target_layer_weights_sharded<A: DeviceAllocator>(
                         } else {
                             None
                         };
-                        let up = load_weight_matrix(
+                        let up = load_weight_matrix_sharded_with_target(
                             index,
                             alloc,
                             &format!("{bp}.mlp.routed_expert_up_proj"),
                             h,
                             ld,
+                            TpShard::NONE,
+                            ShardAxis::Replicated,
+                            sensitive_target,
+                            stats.as_deref_mut(),
                         )?;
                         (Some(down), lnorm, Some(up), ld)
                     }
@@ -2219,7 +2337,7 @@ pub fn load_target_layer_weights_sharded<A: DeviceAllocator>(
                     let sg = if index.contains(&format!("{sg_base}.weight"))
                         || index.contains(&format!("{sg_base}.weight_packed"))
                     {
-                        Some(load_weight_matrix_sharded(
+                        Some(load_weight_matrix_sharded_with_target(
                             index,
                             alloc,
                             &sg_base,
@@ -2227,6 +2345,8 @@ pub fn load_target_layer_weights_sharded<A: DeviceAllocator>(
                             h,
                             tp,
                             ShardAxis::Row,
+                            trunk_target,
+                            stats.as_deref_mut(),
                         )?)
                     } else {
                         None
@@ -2236,7 +2356,7 @@ pub fn load_target_layer_weights_sharded<A: DeviceAllocator>(
                     } else {
                         ("up_proj", "down_proj")
                     };
-                    let su = load_weight_matrix_sharded(
+                    let su = load_weight_matrix_sharded_with_target(
                         index,
                         alloc,
                         &format!("{sp}.{sh_up_suf}"),
@@ -2244,8 +2364,10 @@ pub fn load_target_layer_weights_sharded<A: DeviceAllocator>(
                         h,
                         tp,
                         ShardAxis::Row,
+                        trunk_target,
+                        stats.as_deref_mut(),
                     )?;
-                    let sd = load_weight_matrix_sharded(
+                    let sd = load_weight_matrix_sharded_with_target(
                         index,
                         alloc,
                         &format!("{sp}.{sh_down_suf}"),
@@ -2253,6 +2375,8 @@ pub fn load_target_layer_weights_sharded<A: DeviceAllocator>(
                         *shared_intermediate_size,
                         tp,
                         ShardAxis::Col,
+                        trunk_target,
+                        stats,
                     )?;
                     (sg, Some(su), Some(sd))
                 } else {

@@ -1540,10 +1540,10 @@ impl CudaDecoderBackend {
             );
         }
         let (act_q_u8_len, act_q_sc_len, act_q_outer_len) = if use_w4a4 {
-            let max_k = (5 * h).max(loaded.dims.max_inter);
+            let max_k = (5 * h).max(loaded.dims.max_inter).max(loaded.dims.max_q_w);
             (
                 (max_chunk * (max_k / 2)).max(if prefill_prec == PrefillPrecision::W4a8 {
-                    max_chunk * loaded.dims.max_inter.max(h)
+                    max_chunk * loaded.dims.max_inter.max(loaded.dims.max_q_w).max(h)
                 } else {
                     0
                 }),
@@ -1553,10 +1553,14 @@ impl CudaDecoderBackend {
         } else {
             match prefill_prec {
                 PrefillPrecision::W4a4 => {
-                    let max_k = loaded.dims.max_inter.max(h);
+                    let max_k = loaded.dims.max_inter.max(loaded.dims.max_q_w).max(h);
                     (max_chunk * (max_k / 2), max_chunk * (max_k / 16), max_chunk)
                 }
-                PrefillPrecision::W4a8 => (max_chunk * loaded.dims.max_inter.max(h), 1, max_chunk),
+                PrefillPrecision::W4a8 => (
+                    max_chunk * loaded.dims.max_inter.max(loaded.dims.max_q_w).max(h),
+                    1,
+                    max_chunk,
+                ),
                 PrefillPrecision::W4a16 => (1, 1, 1),
             }
         };
@@ -1750,6 +1754,7 @@ mod tests {
                 stage: None,
                 lora_dir: None,
                 lora_scale: 1.0,
+                ..DecoderLoadOptions::default()
             },
         )?;
 
@@ -1848,6 +1853,7 @@ mod tests {
                 stage: None,
                 lora_dir: None,
                 lora_scale: 1.0,
+                ..DecoderLoadOptions::default()
             },
         )?;
         model.attach_vision(&model_dir)?;

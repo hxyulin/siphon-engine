@@ -23,6 +23,7 @@ pub(crate) mod dsv41_ldlq_gpu;
 pub mod dsv41_ldlq_linalg;
 pub mod dsv41_ldlq_post;
 pub mod dsv41_pack;
+pub mod hy41_dense;
 mod mistral5_ldlq;
 pub mod mistral5_pack;
 pub(crate) mod streaming_io;

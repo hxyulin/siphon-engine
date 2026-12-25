@@ -19,8 +19,9 @@ use crate::{
     },
     lora::{LoraAdapter, LoraTargetModule},
     weight_loader::{
-        DeviceAllocator, HostEmbedTable, ShardIndex, load_bf16_vec, load_logit4, load_nvfp4_linear,
-        load_target_layer_weights_sharded, load_weight_matrix,
+        DenseQuantStats, DenseWeightQuant, DeviceAllocator, HostEmbedTable, ShardAxis, ShardIndex,
+        load_bf16_vec, load_logit4, load_nvfp4_linear, load_target_layer_weights_sharded_quantized,
+        load_weight_matrix_sharded_with_target,
     },
 };
 
@@ -606,6 +607,53 @@ pub(super) struct DecoderDimSummary {
     pub has_nvfp4_kv: bool,
 }
 
+/// Optionally truncates `spec` to the first `max_layers` decoder layers for fast diagnostic/bisect
+/// runs, printing a clear `[max-layers]` banner whenever truncation activates.
+pub(super) fn apply_max_layers(
+    spec: &mut DecoderArchSpec,
+    max_layers: Option<usize>,
+    stage: Option<StageRange>,
+) -> Result<()> {
+    let Some(limit) = max_layers else {
+        return Ok(());
+    };
+    ensure!(
+        limit > 0,
+        "--max-layers must be >= 1 (got 0 for `{}`)",
+        spec.arch_name
+    );
+    let orig_layers = spec.layers.len();
+    if limit < orig_layers {
+        ensure!(
+            stage.is_none(),
+            "--max-layers ({limit}) cannot be combined with explicit pipeline stage {stage:?}"
+        );
+        spec.layers.truncate(limit);
+        let kept_indices: Vec<usize> = spec
+            .embed
+            .per_layer_embed_layers
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &l)| (l < limit).then_some(i))
+            .collect();
+        spec.embed.per_layer_embed_layers = kept_indices
+            .iter()
+            .map(|&i| spec.embed.per_layer_embed_layers[i])
+            .collect();
+        if !spec.embed.per_layer_table_bytes.is_empty() {
+            spec.embed.per_layer_table_bytes = kept_indices
+                .iter()
+                .filter_map(|&i| spec.embed.per_layer_table_bytes.get(i).copied())
+                .collect();
+        }
+        eprintln!(
+            "siphon: [max-layers] TRUNCATING `{}` from {orig_layers} -> {limit} layers (diagnostic/bisect mode; output quality is NOT full-model!)",
+            spec.arch_name
+        );
+    }
+    Ok(())
+}
+
 /// Resolves an optional [`StageRange`] against `spec`, defaulting to the full model and
 /// validating non-emptiness and layer bounds.
 pub(super) fn resolve_stage(
@@ -956,31 +1004,25 @@ fn resolve_lm_head_base(
     }
 }
 
-/// Loads target decoder layers for `stage.start_layer..stage.end_layer`, plus `final_norm` and
-/// `lm_head` when `stage.has_lm_head` is `true`, onto `alloc`.
-pub(super) fn load_decoder_core_weights<A: DeviceAllocator>(
-    index: &ShardIndex,
-    alloc: &A,
-    spec: &DecoderArchSpec,
-    scheme: &WeightNameScheme,
-    stage: StageRange,
-) -> Result<LoadedDecoderWeights<A::Buf>> {
-    load_decoder_core_weights_sharded(index, alloc, spec, scheme, stage, TpShard::NONE)
-}
-
 /// Loads target decoder layers for `stage.start_layer..stage.end_layer`, sharded for tensor-parallel
 /// rank `tp`, plus replicated `final_norm` and `lm_head` when `stage.has_lm_head` is `true`, onto
-/// `alloc`.
+/// `alloc`, applying optional load-time dynamic dense quantization.
 ///
 /// **Important**: `full_spec` MUST be the **unsharded** [`DecoderArchSpec`] (before calling
 /// [`DecoderArchSpec::shard_for_tp`]) so that checkpoint tensor shapes match prior to slicing.
-pub(super) fn load_decoder_core_weights_sharded<A: DeviceAllocator>(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "loads core stage weights with TP sharding and dynamic dense/lm-head quantization policy"
+)]
+pub(super) fn load_decoder_core_weights_sharded_quantized<A: DeviceAllocator>(
     index: &ShardIndex,
     alloc: &A,
     full_spec: &DecoderArchSpec,
     scheme: &WeightNameScheme,
     stage: StageRange,
     tp: TpShard,
+    dense_quant: DenseWeightQuant,
+    lm_head_quant: Option<DenseWeightQuant>,
 ) -> Result<LoadedDecoderWeights<A::Buf>> {
     tp.validate()?;
     stage.validate()?;
@@ -993,10 +1035,18 @@ pub(super) fn load_decoder_core_weights_sharded<A: DeviceAllocator>(
     let h = full_spec.hidden;
     let is_remote = index.local_checkpoint().is_none();
     let t_load = std::time::Instant::now();
+    let mut quant_stats = DenseQuantStats::default();
     let mut layers = Vec::with_capacity(stage.len());
     for l in stage.start_layer..stage.end_layer {
-        layers.push(load_target_layer_weights_sharded(
-            index, alloc, full_spec, scheme, l, tp,
+        layers.push(load_target_layer_weights_sharded_quantized(
+            index,
+            alloc,
+            full_spec,
+            scheme,
+            l,
+            tp,
+            dense_quant,
+            Some(&mut quant_stats),
         )?);
         let done = l - stage.start_layer + 1;
         if is_remote && (done.is_multiple_of(7) || done == stage.len()) {
@@ -1030,11 +1080,36 @@ pub(super) fn load_decoder_core_weights_sharded<A: DeviceAllocator>(
             None
         };
         let lm_head_base = resolve_lm_head_base(index, full_spec, scheme)?;
-        let lm_head = load_weight_matrix(index, alloc, &lm_head_base, full_spec.vocab, h)?;
+        let lm_head_target = dense_quant.resolve_lm_head(lm_head_quant);
+        let lm_head = load_weight_matrix_sharded_with_target(
+            index,
+            alloc,
+            &lm_head_base,
+            full_spec.vocab,
+            h,
+            TpShard::NONE,
+            ShardAxis::Replicated,
+            lm_head_target,
+            Some(&mut quant_stats),
+        )?;
         (Some(final_norm), final_read_logit, hc_head, Some(lm_head))
     } else {
         (None, None, None, None)
     };
+    if dense_quant != DenseWeightQuant::Native
+        || lm_head_quant.is_some_and(|q| q != DenseWeightQuant::Native)
+    {
+        let mib = 1024.0 * 1024.0;
+        let src_mib = quant_stats.src_bytes as f64 / mib;
+        let dst_mib = quant_stats.dst_bytes as f64 / mib;
+        let saved_mib = quant_stats.src_bytes.saturating_sub(quant_stats.dst_bytes) as f64 / mib;
+        eprintln!(
+            "siphon: dynamic dense quant ({dense_quant:?}, lm_head={lm_head_quant:?}): {} FP8-B128, {} NVFP4 tensors ({src_mib:.1} -> {dst_mib:.1} MiB, saved {saved_mib:.1} MiB in {:.2}s)",
+            quant_stats.fp8_b128_tensors,
+            quant_stats.nvfp4_tensors,
+            t_load.elapsed().as_secs_f64(),
+        );
+    }
     Ok(LoadedDecoderWeights {
         layers,
         final_norm,

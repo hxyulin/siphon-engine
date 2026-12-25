@@ -225,6 +225,7 @@ impl<'a, B: DeviceBuffer> KernelArgs<'a, B> {
 }
 
 /// Canonical `laminar_*` kernel identifiers dispatched through [`DeviceDriver::launch_kernel`].
+#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum KernelId {
     // Core elementwise, norms, embeddings, argmax
@@ -302,6 +303,80 @@ pub enum KernelId {
 }
 
 impl KernelId {
+    /// Exhaustive list of all [`KernelId`] variants in discriminant order (`0..ALL.len()`).
+    #[cfg_attr(
+        not(target_os = "macos"),
+        expect(dead_code, reason = "indexed by MetalDriver ABI hazard mask cache")
+    )]
+    pub(super) const ALL: &'static [Self] = &[
+        Self::RmsNormBf16,
+        Self::PostNormAddRmsNormBf16,
+        Self::AddInplaceBf16,
+        Self::SwigluBf16,
+        Self::Relu2Bf16,
+        Self::ArgmaxF32,
+        Self::EmbedNvfp4Bf16,
+        Self::QkNormRopeKvBf16,
+        Self::QkNormKvNvfp4,
+        Self::DflashQkNormRopeKv,
+        Self::GqaAttnBf16,
+        Self::GqaAttnBf16Splitk,
+        Self::GqaAttnNvfp4Splitk,
+        Self::GqaAttnSplitkReduce,
+        Self::QkNormRopeKvBf16Batched,
+        Self::QkNormKvNvfp4Batched,
+        Self::GqaAttnBf16Batched,
+        Self::GqaAttnBf16BatchedSplitk,
+        Self::GqaAttnNvfp4SplitkBatched,
+        Self::MoeRouterGemmBf16F32,
+        Self::MoeRouterSigmoidBiasTopk,
+        Self::MoeRouterSoftmaxTopk,
+        Self::MoeRouterGroupTopk,
+        Self::MoeBf16W1Relu2,
+        Self::MoeNvfp4W1Relu2,
+        Self::MoeBf16DownCombine,
+        Self::MoeNvfp4W2Combine,
+        Self::Mamba2Conv1dSilu,
+        Self::Mamba2SsdScan,
+        Self::MambaRmsnormGatedBf16,
+        Self::DflashConvApply,
+        Self::DflashAttnBf16,
+        Self::DflashTopkVocab,
+        Self::DflashPackTaps,
+        Self::DflashSelectorScore,
+        Self::SampleTopkpDflashF32,
+        Self::IhcPreMixBf16,
+        Self::IhcPostInjectBf16,
+        Self::IhcPostInjectPreMixBf16,
+        Self::CompressedIndexerKeyPoolF32,
+        Self::CompressedIndexerGroupScoreF32,
+        Self::AttnSigmoidGateBf16,
+        Self::GemmFp8B128Bf16,
+        Self::GemmInt4G128Bf16,
+        Self::BmmStridedBf16,
+        Self::MoeCsrGroupU32,
+        Self::MoeInt4G128GateUpSwigluBf16,
+        Self::MoeInt4G128DownCombineBf16,
+        Self::MoeInt4G128GateUpSwigluCsrBf16,
+        Self::MoeInt4G128DownCsrBf16,
+        Self::MoeWeightedCombineBf16,
+        Self::DflyMtpFusionBf16,
+        Self::DflyMtpSlotAddBf16,
+        Self::DflyBuildDraftIdxI32,
+        Self::DflyLcAddArgmaxConfBf16,
+        Self::DflyLcEmbedNormConcatBf16,
+        Self::DflySlotScaleResidualBf16,
+        Self::MlaSparseKvShareAttnSinkBf16,
+        Self::MlaKvRopePrepBf16,
+        Self::MlaSwaTopkI32,
+        Self::IndexerTokKAppendF32,
+        Self::CompressedIndexerKeyPoolRopeF32,
+        Self::CompressedIndexerQRopeF32,
+        Self::CompressedIndexerSelectTopkI32,
+        Self::CompressedIndexerExpandGroupsI32,
+        Self::EngramGatedResidualBf16,
+    ];
+
     /// Canonical exported Laminar symbol name for diagnostics and lookup.
     #[must_use]
     pub(super) const fn name(self) -> &'static str {

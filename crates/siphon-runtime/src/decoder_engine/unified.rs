@@ -23,9 +23,9 @@ use super::{
     MAX_DECODER_LOGIT_ROWS, StageInput, StageRange, bf16_logits_to_f32_host,
     common::{
         AttnGeom, DecoderDimSummary, DecoderScratchSizes, DeviceEmbedTable, LoadedDecoderWeights,
-        bucketed_attn_splits_16, decoder_weight_bytes, first_of_slot_run, is_full_rope,
-        le_bytes_to_f32_vec, le_bytes_to_u32_vec, load_and_validate_dense_gqa_spec,
-        load_decoder_core_weights_sharded, lora_needs_sep_mlp, need_sep_mlp,
+        apply_max_layers, bucketed_attn_splits_16, decoder_weight_bytes, first_of_slot_run,
+        is_full_rope, le_bytes_to_f32_vec, le_bytes_to_u32_vec, load_and_validate_dense_gqa_spec,
+        load_decoder_core_weights_sharded_quantized, lora_needs_sep_mlp, need_sep_mlp,
         open_decoder_checkpoint, resolve_prefill_chunk, resolve_stage, validate_read_hidden_bf16,
         validate_stage_load_opts,
     },
@@ -73,6 +73,7 @@ pub(super) struct LoadedStageCheckpoint<B> {
 /// detects loaded weight precisions, and constructs the minimal [`CanonicalBundleSpec`].
 #[expect(
     clippy::too_many_arguments,
+    clippy::too_many_lines,
     clippy::fn_params_excessive_bools,
     reason = "shared stage checkpoint loader across CUDA (with optional TP), ROCm, Metal, and Vulkan"
 )]
@@ -89,7 +90,8 @@ pub(super) fn load_stage_checkpoint<A: DeviceAllocator>(
     backend_name: &str,
     extra_precisions: &[CanonicalWeightPrecision],
 ) -> Result<LoadedStageCheckpoint<A::Buf>> {
-    let full_spec = load_and_validate_dense_gqa_spec(model_dir)?;
+    let mut full_spec = load_and_validate_dense_gqa_spec(model_dir)?;
+    apply_max_layers(&mut full_spec, opts.max_layers, opts.stage)?;
     let stage = resolve_stage(&full_spec, opts.stage)?;
     validate_stage_load_opts(opts, stage, require_device_zero, backend_name)?;
     ensure!(
@@ -131,7 +133,16 @@ pub(super) fn load_stage_checkpoint<A: DeviceAllocator>(
         final_read_logit,
         hc_head,
         lm_head,
-    } = load_decoder_core_weights_sharded(&index, weight_alloc, &full_spec, &scheme, stage, tp)?;
+    } = load_decoder_core_weights_sharded_quantized(
+        &index,
+        weight_alloc,
+        &full_spec,
+        &scheme,
+        stage,
+        tp,
+        opts.dense_quant,
+        opts.lm_head_quant,
+    )?;
     let engram_max_chunk = resolve_prefill_chunk(512, 64, true);
     let hy41_engram = Hy41EngramState::try_load(
         model_dir,
@@ -150,7 +161,8 @@ pub(super) fn load_stage_checkpoint<A: DeviceAllocator>(
         .map(|p| LoraAdapter::load(p, opts.lora_scale))
         .transpose()?;
 
-    let (layers_nvfp4, has_bf16) = detect_loaded_weight_precisions(&layers, lm_head.as_ref());
+    let (layers_nvfp4, has_bf16, has_fp8_b128) =
+        detect_loaded_weight_precisions(&layers, lm_head.as_ref());
     let has_nvfp4_embed = embed_tokens
         .as_ref()
         .is_some_and(DeviceEmbedTable::is_gpu_nvfp4);
@@ -169,7 +181,7 @@ pub(super) fn load_stage_checkpoint<A: DeviceAllocator>(
         has_nvfp4_embed,
         include_dflash,
     );
-    if is_dfly2_dir || dims.has_ihc || dims.has_mla {
+    if is_dfly2_dir || dims.has_ihc || dims.has_mla || has_fp8_b128 {
         bundle_spec.include_frontier_ops = true;
     }
     for &extra in extra_precisions {
@@ -527,6 +539,7 @@ impl<D: DeviceDriver> LaminarDecoderBackend<D> {
                     dir,
                     embed_tokens.as_ref(),
                     !has_host_moe,
+                    opts.dense_quant,
                 )?),
             ),
             Some(dir) => (
@@ -1142,12 +1155,14 @@ impl<D: DeviceDriver> LaminarDecoderBackend<D> {
             if let Some(ref mut eng) = st.hy41_engram
                 && eng.has_layer(global_l)
             {
-                if let Some(pend) = pending_engram.take() {
-                    // Submit earlier layers (`0..first_engram_layer`) asynchronously so the GPU
-                    // executes them concurrently while CPU threads finish NVMe Engram preads!
-                    driver.commit_async()?;
+                if let Some(ref mut pend) = pending_engram {
+                    // Only split/submit the active command buffer if this layer's NVMe preads are
+                    // still in flight; later layers (12/22/32) finish well before they are reached.
+                    if pend.needs_gpu_overlap_flush(global_l) {
+                        driver.commit_async()?;
+                    }
                     let t_eng = prof_step.then(std::time::Instant::now);
-                    eng.finish_async_prefetch_and_upload(driver, pend)?;
+                    eng.finish_layer_prefetch_and_upload(driver, global_l, pend)?;
                     if let Some(t) = t_eng {
                         engram_ms += t.elapsed().as_secs_f64() * 1e3;
                     }
