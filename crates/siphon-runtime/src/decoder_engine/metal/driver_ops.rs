@@ -663,8 +663,25 @@ impl DeviceDriver for MetalDriver {
         k_out: BufSlice<'_, Self::Buf>,
         v_out: BufSlice<'_, Self::Buf>,
         m: usize,
-        _ctx: LinearCtx,
+        ctx: LinearCtx,
     ) -> Result<()> {
+        let is_m4 = self.pipes.is_metal4;
+        // For M=1..=8 (e.g. DFlash/DFly2.1 block=8) with zero offsets, 3 concurrent ALU/Split-K
+        // dispatches (zero barrier between disjoint Q/K/V outputs on Metal 4) beat `gemm_nvfp4_qkvg`.
+        if is_m4
+            && self.pipes.nvfp4.is_some()
+            && (1..=8).contains(&m)
+            && x.offset == 0
+            && q_out.offset == 0
+            && k_out.offset == 0
+            && v_out.offset == 0
+            && wq.in_dim.is_multiple_of(16)
+        {
+            let _ = self.linear_nvfp4(x, wq, q_out, m, false, ctx)?;
+            let _ = self.linear_nvfp4(x, wk, k_out, m, false, ctx)?;
+            let _ = self.linear_nvfp4(x, wv, v_out, m, false, ctx)?;
+            return Ok(());
+        }
         self.prepare_dispatch(
             &[MetalBufRange::from_slice(x)],
             &[
@@ -678,7 +695,6 @@ impl DeviceDriver for MetalDriver {
             .nvfp4
             .as_ref()
             .context("NVFP4 canonical pipelines compiled for QKV")?;
-        let is_m4 = self.pipes.is_metal4;
         let cmd = self.active_cmd.as_mut().expect("active_cmd present");
         let (n_q, n_kv) = (wq.out_dim as u32, wk.out_dim as u32);
         let (grid_x, tg_x) = if is_m4 {

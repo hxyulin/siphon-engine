@@ -37,16 +37,25 @@ pub(super) struct DenseMoeMetalPipelines {
     bf16_m4_128: Option<MetalPipeline>,
 
     fp8_2r: MetalPipeline,
-    fp8_2r_256: MetalPipeline,
     fp8_2r_u2: MetalPipeline,
     fp8_2r_u2_256: MetalPipeline,
-    fp8_tn: [MetalPipeline; 7],          // t2..=t8
-    fp8_tn_u4_16l1r: [MetalPipeline; 7], // u4_16l1r_t2..=t8 (16-lane, 1r/sub-SG, 8 rows/TG, M=2..6)
-    fp8_tn_u4_8l1r: [MetalPipeline; 7],  // u4_8l1r_t2..=t8 (8-lane, 1r/sub-SG, 16 rows/TG, M=7..8)
-    fp8_tn_u4_sn: [MetalPipeline; 7],    // u4_sn_t2..=t8 (16-lane, 1r/sub-SG, 64t, 4 rows/TG)
+    fp8_alu_32l2r_256_t1: MetalPipeline,
+    fp8_alu_32l1r_32_t1: MetalPipeline,
+    fp8_tn: [MetalPipeline; 7],            // t2..=t8
+    fp8_alu_16l1r_tn: [MetalPipeline; 7],  // alu_16l1r_t2..=t8 (zero-LUT ALU, 16-lane, 8 rows/TG)
+    fp8_alu_8l1r_tn: [MetalPipeline; 5],   // alu_8l1r_t4..=t8 (zero-LUT ALU, 8-lane, 16 rows/TG)
+    fp8_alu_coop64_tn: [MetalPipeline; 5], // alu_coop64_t2..=t6 (2-SG 1-row/TG cooperative Split-K)
     fp8_m4_16: Option<MetalPipeline>,
     fp8_m4_64: Option<MetalPipeline>,
     fp8_m4_128: Option<MetalPipeline>,
+    fp8_m4_64x32x64_db: Option<MetalPipeline>,
+    fp8_m4_128x32x64_db: Option<MetalPipeline>,
+    fp8_m4_256x32x128_db: Option<MetalPipeline>,
+    fp8_m4_256x32x256_db: Option<MetalPipeline>,
+    fp8_m4_sk8_32: Option<MetalPipeline>,
+    fp8_m4_sk12_32: Option<MetalPipeline>,
+    fp8_m4_sk8_ld64_64: Option<MetalPipeline>,
+    fp8_m4_sk12_64: Option<MetalPipeline>,
 
     int4_fast_u4_16l: MetalPipeline,
     int4_fast_u4_4l: MetalPipeline,
@@ -122,7 +131,7 @@ impl DenseMoeMetalPipelines {
         is_metal4: bool,
         jit: Option<&MetalJitOverrides>,
     ) -> Result<Self> {
-        let base_specs: [(&str, u32, u32); 113] = [
+        let base_specs: [(&str, u32, u32); 110] = [
             ("laminar_gemm_bf16_fast_1r_128b", 128, 0),
             ("laminar_gemm_bf16_fast_2r_128b", 128, 0),
             ("laminar_gemm_bf16_fast_4r_128b", 128, 0),
@@ -142,9 +151,10 @@ impl DenseMoeMetalPipelines {
             ("laminar_gemm_bf16_fast_16l2r_t7", 128, 0),
             ("laminar_gemm_bf16_fast_16l2r_t8", 128, 0),
             ("laminar_gemm_fp8_b128_fast_2r_u4", 128, 0),
-            ("laminar_gemm_fp8_b128_fast_2r_u4_256", 256, 0),
             ("laminar_gemm_fp8_b128_fast_2r_u2", 128, 0),
             ("laminar_gemm_fp8_b128_fast_2r_u2_256", 256, 0),
+            ("laminar_gemm_fp8_b128_alu_32l2r_256_t1", 256, 0),
+            ("laminar_gemm_fp8_b128_alu_32l1r_32_t1", 32, 0),
             ("laminar_gemm_fp8_b128_fast_t2", 128, 0),
             ("laminar_gemm_fp8_b128_fast_t3", 128, 0),
             ("laminar_gemm_fp8_b128_fast_t4", 128, 0),
@@ -152,27 +162,23 @@ impl DenseMoeMetalPipelines {
             ("laminar_gemm_fp8_b128_fast_t6", 128, 0),
             ("laminar_gemm_fp8_b128_fast_t7", 128, 0),
             ("laminar_gemm_fp8_b128_fast_t8", 128, 0),
-            ("laminar_gemm_fp8_b128_fast_u4_16l1r_t2", 128, 0),
-            ("laminar_gemm_fp8_b128_fast_u4_16l1r_t3", 128, 0),
-            ("laminar_gemm_fp8_b128_fast_u4_16l1r_t4", 128, 0),
-            ("laminar_gemm_fp8_b128_fast_u4_16l1r_t5", 128, 0),
-            ("laminar_gemm_fp8_b128_fast_u4_16l1r_t6", 128, 0),
-            ("laminar_gemm_fp8_b128_fast_u4_16l1r_t7", 128, 0),
-            ("laminar_gemm_fp8_b128_fast_u4_16l1r_t8", 128, 0),
-            ("laminar_gemm_fp8_b128_fast_u4_8l1r_t2", 128, 0),
-            ("laminar_gemm_fp8_b128_fast_u4_8l1r_t3", 128, 0),
-            ("laminar_gemm_fp8_b128_fast_u4_8l1r_t4", 128, 0),
-            ("laminar_gemm_fp8_b128_fast_u4_8l1r_t5", 128, 0),
-            ("laminar_gemm_fp8_b128_fast_u4_8l1r_t6", 128, 0),
-            ("laminar_gemm_fp8_b128_fast_u4_8l1r_t7", 128, 0),
-            ("laminar_gemm_fp8_b128_fast_u4_8l1r_t8", 128, 0),
-            ("laminar_gemm_fp8_b128_fast_u4_sn_t2", 64, 0),
-            ("laminar_gemm_fp8_b128_fast_u4_sn_t3", 64, 0),
-            ("laminar_gemm_fp8_b128_fast_u4_sn_t4", 64, 0),
-            ("laminar_gemm_fp8_b128_fast_u4_sn_t5", 64, 0),
-            ("laminar_gemm_fp8_b128_fast_u4_sn_t6", 64, 0),
-            ("laminar_gemm_fp8_b128_fast_u4_sn_t7", 64, 0),
-            ("laminar_gemm_fp8_b128_fast_u4_sn_t8", 64, 0),
+            ("laminar_gemm_fp8_b128_alu_16l1r_t2", 128, 0),
+            ("laminar_gemm_fp8_b128_alu_16l1r_t3", 128, 0),
+            ("laminar_gemm_fp8_b128_alu_16l1r_t4", 128, 0),
+            ("laminar_gemm_fp8_b128_alu_16l1r_t5", 128, 0),
+            ("laminar_gemm_fp8_b128_alu_16l1r_t6", 128, 0),
+            ("laminar_gemm_fp8_b128_alu_16l1r_t7", 128, 0),
+            ("laminar_gemm_fp8_b128_alu_16l1r_t8", 128, 0),
+            ("laminar_gemm_fp8_b128_alu_8l1r_t4", 128, 0),
+            ("laminar_gemm_fp8_b128_alu_8l1r_t5", 128, 0),
+            ("laminar_gemm_fp8_b128_alu_8l1r_t6", 128, 0),
+            ("laminar_gemm_fp8_b128_alu_8l1r_t7", 128, 0),
+            ("laminar_gemm_fp8_b128_alu_8l1r_t8", 128, 0),
+            ("laminar_gemm_fp8_b128_alu_coop64_t2", 64, 0),
+            ("laminar_gemm_fp8_b128_alu_coop64_t3", 64, 0),
+            ("laminar_gemm_fp8_b128_alu_coop64_t4", 64, 0),
+            ("laminar_gemm_fp8_b128_alu_coop64_t5", 64, 0),
+            ("laminar_gemm_fp8_b128_alu_coop64_t6", 64, 0),
             ("laminar_gemm_int4_g128_fast_u4_16l", 128, 0),
             ("laminar_gemm_int4_g128_fast_u4_4l", 128, 0),
             ("laminar_gemm_int4_g128_fast_u4_coop", 128, 0),
@@ -237,13 +243,21 @@ impl DenseMoeMetalPipelines {
             ("laminar_sparse_splitk_reduce_int8_bf16", 128, 0),
             ("laminar_moe_nvfp4_w2_combine_sparse_skip", 128, 0),
         ];
-        let m4_specs: [(&str, u32, u32); 15] = [
+        let m4_specs: [(&str, u32, u32); 23] = [
             ("laminar_gemm_bf16_m4_16x32x64", 128, 0),
             ("laminar_gemm_bf16_m4_64x32x64", 128, 0),
             ("laminar_gemm_bf16_m4_128x64x64", 128, 0),
             ("laminar_gemm_fp8_b128_m4_16x32x64", 128, 0),
             ("laminar_gemm_fp8_b128_m4_64x32x64", 128, 0),
             ("laminar_gemm_fp8_b128_m4_128x64x64", 128, 0),
+            ("laminar_gemm_fp8_b128_m4_64x32x64_db", 128, 0),
+            ("laminar_gemm_fp8_b128_m4_128x32x64_db", 128, 0),
+            ("laminar_gemm_fp8_b128_m4_256x32x128_db", 128, 0),
+            ("laminar_gemm_fp8_b128_m4_256x32x256_db", 128, 0),
+            ("laminar_gemm_fp8_b128_m4_sk8_8x16x32", 256, 0),
+            ("laminar_gemm_fp8_b128_m4_sk12_8x16x32", 384, 0),
+            ("laminar_gemm_fp8_b128_m4_sk8_ld64_8x16x64", 256, 0),
+            ("laminar_gemm_fp8_b128_m4_sk12_8x16x64", 384, 0),
             ("laminar_bmm_strided_bf16_m4_16x32x64", 128, 0),
             ("laminar_bmm_strided_bf16_m4_64x32x64", 128, 0),
             ("laminar_moe_int4_g128_gu_csr_m4", 128, 0),
@@ -269,13 +283,14 @@ impl DenseMoeMetalPipelines {
         let bf16_tn = [next(), next(), next(), next(), next(), next(), next()];
         let bf16_16l2r_tn = [next(), next(), next(), next(), next(), next(), next()];
         let fp8_2r = next();
-        let fp8_2r_256 = next();
         let fp8_2r_u2 = next();
         let fp8_2r_u2_256 = next();
+        let fp8_alu_32l2r_256_t1 = next();
+        let fp8_alu_32l1r_32_t1 = next();
         let fp8_tn = [next(), next(), next(), next(), next(), next(), next()];
-        let fp8_tn_u4_16l1r = [next(), next(), next(), next(), next(), next(), next()];
-        let fp8_tn_u4_8l1r = [next(), next(), next(), next(), next(), next(), next()];
-        let fp8_tn_u4_sn = [next(), next(), next(), next(), next(), next(), next()];
+        let fp8_alu_16l1r_tn = [next(), next(), next(), next(), next(), next(), next()];
+        let fp8_alu_8l1r_tn = [next(), next(), next(), next(), next()];
+        let fp8_alu_coop64_tn = [next(), next(), next(), next(), next()];
         let int4_fast_u4_16l = next();
         let int4_fast_u4_4l = next();
         let int4_fast_u4_coop = next();
@@ -317,46 +332,29 @@ impl DenseMoeMetalPipelines {
         let moe_nvfp4_w2_combine_sparse_skip = next();
         let relu2_sparse_enabled =
             std::env::var("SIPHON_EXPERIMENTAL_RELU2_SPARSE").as_deref() == Ok("1");
-        let (
-            bf16_m4_16,
-            bf16_m4_64,
-            bf16_m4_128,
-            fp8_m4_16,
-            fp8_m4_64,
-            fp8_m4_128,
-            bmm_m4_16,
-            bmm_m4_64,
-            moe_gu_csr_m4,
-            moe_gu_csr_m4_32,
-            moe_dn_csr_m4,
-            moe_dn_csr_m4_32,
-            router_gemm_m4_16,
-            router_gemm_m4_64,
-            mla_m4_32h,
-        ) = if is_metal4 {
-            (
-                Some(next()),
-                Some(next()),
-                Some(next()),
-                Some(next()),
-                Some(next()),
-                Some(next()),
-                Some(next()),
-                Some(next()),
-                Some(next()),
-                Some(next()),
-                Some(next()),
-                Some(next()),
-                Some(next()),
-                Some(next()),
-                Some(next()),
-            )
-        } else {
-            (
-                None, None, None, None, None, None, None, None, None, None, None, None, None, None,
-                None,
-            )
-        };
+        let bf16_m4_16 = is_metal4.then(&mut next);
+        let bf16_m4_64 = is_metal4.then(&mut next);
+        let bf16_m4_128 = is_metal4.then(&mut next);
+        let fp8_m4_16 = is_metal4.then(&mut next);
+        let fp8_m4_64 = is_metal4.then(&mut next);
+        let fp8_m4_128 = is_metal4.then(&mut next);
+        let fp8_m4_64x32x64_db = is_metal4.then(&mut next);
+        let fp8_m4_128x32x64_db = is_metal4.then(&mut next);
+        let fp8_m4_256x32x128_db = is_metal4.then(&mut next);
+        let fp8_m4_256x32x256_db = is_metal4.then(&mut next);
+        let fp8_m4_sk8_32 = is_metal4.then(&mut next);
+        let fp8_m4_sk12_32 = is_metal4.then(&mut next);
+        let fp8_m4_sk8_ld64_64 = is_metal4.then(&mut next);
+        let fp8_m4_sk12_64 = is_metal4.then(&mut next);
+        let bmm_m4_16 = is_metal4.then(&mut next);
+        let bmm_m4_64 = is_metal4.then(&mut next);
+        let moe_gu_csr_m4 = is_metal4.then(&mut next);
+        let moe_gu_csr_m4_32 = is_metal4.then(&mut next);
+        let moe_dn_csr_m4 = is_metal4.then(&mut next);
+        let moe_dn_csr_m4_32 = is_metal4.then(&mut next);
+        let router_gemm_m4_16 = is_metal4.then(&mut next);
+        let router_gemm_m4_64 = is_metal4.then(&mut next);
+        let mla_m4_32h = is_metal4.then(next);
         Ok(Self {
             bf16_1r,
             bf16_2r,
@@ -368,16 +366,25 @@ impl DenseMoeMetalPipelines {
             bf16_m4_64,
             bf16_m4_128,
             fp8_2r,
-            fp8_2r_256,
             fp8_2r_u2,
             fp8_2r_u2_256,
+            fp8_alu_32l2r_256_t1,
+            fp8_alu_32l1r_32_t1,
             fp8_tn,
-            fp8_tn_u4_16l1r,
-            fp8_tn_u4_8l1r,
-            fp8_tn_u4_sn,
+            fp8_alu_16l1r_tn,
+            fp8_alu_8l1r_tn,
+            fp8_alu_coop64_tn,
             fp8_m4_16,
             fp8_m4_64,
             fp8_m4_128,
+            fp8_m4_64x32x64_db,
+            fp8_m4_128x32x64_db,
+            fp8_m4_256x32x128_db,
+            fp8_m4_256x32x256_db,
+            fp8_m4_sk8_32,
+            fp8_m4_sk12_32,
+            fp8_m4_sk8_ld64_64,
+            fp8_m4_sk12_64,
             int4_fast_u4_16l,
             int4_fast_u4_4l,
             int4_fast_u4_coop,
@@ -517,48 +524,72 @@ impl DenseMoeMetalPipelines {
                 let n = read_u32(scalar_bytes, 1)?;
                 let k = read_u32(scalar_bytes, 2)?;
                 if m == 1 && k.is_multiple_of(16) {
-                    if n >= 4096 && k >= 2048 {
-                        let p = if w_aligned16 {
-                            &self.fp8_2r
-                        } else {
-                            &self.fp8_2r_u2
-                        };
-                        return Some((p, [n.div_ceil(8), 1, 1], [128, 1, 1]));
+                    if w_aligned16 {
+                        if n >= 4096 && k >= 2048 {
+                            return Some((
+                                &self.fp8_alu_32l2r_256_t1,
+                                [n.div_ceil(16), 1, 1],
+                                [256, 1, 1],
+                            ));
+                        }
+                        if n <= 3072 {
+                            return Some((&self.fp8_alu_32l1r_32_t1, [n, 1, 1], [32, 1, 1]));
+                        }
+                        return Some((&self.fp8_2r, [n.div_ceil(8), 1, 1], [128, 1, 1]));
                     }
-                    if n >= 2048 {
-                        let p = if w_aligned16 {
-                            &self.fp8_2r_256
-                        } else {
-                            &self.fp8_2r_u2_256
-                        };
-                        return Some((p, [n.div_ceil(16), 1, 1], [256, 1, 1]));
+                    if n >= 2048 && !(n >= 4096 && k >= 2048) {
+                        return Some((&self.fp8_2r_u2_256, [n.div_ceil(16), 1, 1], [256, 1, 1]));
                     }
-                    let p = if w_aligned16 {
-                        &self.fp8_2r
-                    } else {
-                        &self.fp8_2r_u2
-                    };
-                    return Some((p, [n.div_ceil(8), 1, 1], [128, 1, 1]));
+                    return Some((&self.fp8_2r_u2, [n.div_ceil(8), 1, 1], [128, 1, 1]));
                 }
                 if (2..=8).contains(&m) {
                     if w_aligned16 && k.is_multiple_of(16) {
-                        if n <= 2048 {
-                            return Some((
-                                &self.fp8_tn_u4_sn[(m - 2) as usize],
-                                [n.div_ceil(4), 1, 1],
-                                [64, 1, 1],
-                            ));
-                        }
                         if m <= 6 {
+                            if (m <= 4 && n <= 1536) || n <= 1024 {
+                                return Some((
+                                    &self.fp8_alu_coop64_tn[(m - 2) as usize],
+                                    [n, 1, 1],
+                                    [64, 1, 1],
+                                ));
+                            }
+                            if k >= 8192 && m >= 4 {
+                                return Some((
+                                    &self.fp8_alu_8l1r_tn[(m - 4) as usize],
+                                    [n.div_ceil(16), 1, 1],
+                                    [128, 1, 1],
+                                ));
+                            }
                             return Some((
-                                &self.fp8_tn_u4_16l1r[(m - 2) as usize],
+                                &self.fp8_alu_16l1r_tn[(m - 2) as usize],
                                 [n.div_ceil(8), 1, 1],
                                 [128, 1, 1],
                             ));
                         }
+                        // M = 7..=8: Metal 4 NA Split-K ALU when K > 1536, else zero-LUT sub-SG ALU.
+                        if k > 1536 {
+                            let m4_sk = if k >= 8192 {
+                                self.fp8_m4_sk8_ld64_64.as_ref().map(|p| (p, 256u32))
+                            } else if n <= 1024 {
+                                self.fp8_m4_sk12_64.as_ref().map(|p| (p, 384u32))
+                            } else if n <= 2048 {
+                                self.fp8_m4_sk12_32.as_ref().map(|p| (p, 384u32))
+                            } else {
+                                self.fp8_m4_sk8_32.as_ref().map(|p| (p, 256u32))
+                            };
+                            if let Some((p, tg)) = m4_sk {
+                                return Some((p, [n.div_ceil(16), m.div_ceil(8), 1], [tg, 1, 1]));
+                            }
+                        }
+                        if k >= 8192 {
+                            return Some((
+                                &self.fp8_alu_8l1r_tn[(m - 4) as usize],
+                                [n.div_ceil(16), 1, 1],
+                                [128, 1, 1],
+                            ));
+                        }
                         return Some((
-                            &self.fp8_tn_u4_8l1r[(m - 2) as usize],
-                            [n.div_ceil(16), 1, 1],
+                            &self.fp8_alu_16l1r_tn[(m - 2) as usize],
+                            [n.div_ceil(8), 1, 1],
                             [128, 1, 1],
                         ));
                     }
@@ -571,6 +602,20 @@ impl DenseMoeMetalPipelines {
                     }
                 }
                 if m >= 9 && k.is_multiple_of(64) {
+                    if m >= 49 {
+                        let m4_db = if m >= 448 && n >= 2048 && k >= 8192 {
+                            self.fp8_m4_256x32x256_db.as_ref().map(|p| (p, 256u32))
+                        } else if m >= 448 && n >= 4096 && k >= 2048 {
+                            self.fp8_m4_256x32x128_db.as_ref().map(|p| (p, 256u32))
+                        } else if (m >= 128 && n >= 2048) || m >= 320 {
+                            self.fp8_m4_128x32x64_db.as_ref().map(|p| (p, 128u32))
+                        } else {
+                            self.fp8_m4_64x32x64_db.as_ref().map(|p| (p, 64u32))
+                        };
+                        if let Some((p, bm)) = m4_db {
+                            return Some((p, [n.div_ceil(32), m.div_ceil(bm), 1], [128, 1, 1]));
+                        }
+                    }
                     if m <= 32
                         && let Some(ref p) = self.fp8_m4_16
                     {

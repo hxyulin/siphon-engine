@@ -21,6 +21,10 @@ pub(super) struct Dsv41MetalNvfp4Fast {
     gate_up_2r_bf16: [MetalPipeline; 8],
     gemm_m4_64x32: Option<MetalPipeline>,
     gemm_m4_128x64: Option<MetalPipeline>,
+    gemm_m4_64x32x128_db: Option<MetalPipeline>,
+    gemm_m4_128x32x128_db: Option<MetalPipeline>,
+    gemm_m4_256x32x256_sb: Option<MetalPipeline>,
+    gemm_m4_256x32x256_db: Option<MetalPipeline>,
     gemm_m4_64x32_f32: Option<MetalPipeline>,
     gemm_m4_64x32_rope: Option<MetalPipeline>,
     grouped_m4_64x32: Option<MetalPipeline>,
@@ -74,6 +78,10 @@ impl Dsv41MetalNvfp4Fast {
             gate_up_2r_bf16: compile_arr("laminar_nvfp4_gate_up_swiglu_2r_h4_bf16_t", GATE_UP_IMM)?,
             gemm_m4_64x32: opt_m4("laminar_nvfp4_gemm_m4_64x32x64", LINEAR_IMM)?,
             gemm_m4_128x64: opt_m4("laminar_nvfp4_gemm_m4_128x64x64", LINEAR_IMM)?,
+            gemm_m4_64x32x128_db: opt_m4("laminar_nvfp4_gemm_m4_64x32x128_db", LINEAR_IMM)?,
+            gemm_m4_128x32x128_db: opt_m4("laminar_nvfp4_gemm_m4_128x32x128_db", LINEAR_IMM)?,
+            gemm_m4_256x32x256_sb: opt_m4("laminar_nvfp4_gemm_m4_256x32x256_sb", LINEAR_IMM)?,
+            gemm_m4_256x32x256_db: opt_m4("laminar_nvfp4_gemm_m4_256x32x256_db", LINEAR_IMM)?,
             gemm_m4_64x32_f32: opt_m4("laminar_nvfp4_gemm_m4_64x32x64_f32", LINEAR_IMM)?,
             gemm_m4_64x32_rope: opt_m4("laminar_nvfp4_gemm_m4_64x32x64_rope", ROPE_IMM)?,
             grouped_m4_64x32: opt_m4("laminar_grouped_nvfp4_m4_64x32x64", LINEAR_IMM)?,
@@ -105,7 +113,23 @@ impl Dsv41MetalNvfp4Fast {
             return;
         }
         if m >= 24 && k.is_multiple_of(64) {
-            let m4_cfg = if m >= 512 {
+            let m4_cfg = if m >= 448 && n >= 2048 && k >= 8192 {
+                self.gemm_m4_256x32x256_db
+                    .as_ref()
+                    .map(|p| (p, 256u32, 32u32))
+            } else if m >= 448 && n >= 4096 && k >= 2048 {
+                self.gemm_m4_256x32x256_sb
+                    .as_ref()
+                    .map(|p| (p, 256u32, 32u32))
+            } else if (m >= 192 && n >= 2048) || (m >= 128 && k >= 8192) || m >= 320 {
+                self.gemm_m4_128x32x128_db
+                    .as_ref()
+                    .map(|p| (p, 128u32, 32u32))
+            } else if (49..=192).contains(&m) {
+                self.gemm_m4_64x32x128_db
+                    .as_ref()
+                    .map(|p| (p, 64u32, 32u32))
+            } else if m >= 512 {
                 self.gemm_m4_128x64.as_ref().map(|p| (p, 128u32, 64u32))
             } else {
                 self.gemm_m4_64x32.as_ref().map(|p| (p, 64u32, 32u32))
