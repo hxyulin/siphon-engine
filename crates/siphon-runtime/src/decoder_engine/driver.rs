@@ -1407,13 +1407,18 @@ pub trait DeviceDriver: Sized {
         Ok(false)
     }
 
-    /// Fused Hy4.1 iHC 4-stream optional post-RMSNorm + post-inject + pre-mix + pre-RMSNorm
-    /// (`streams`, `out_hidden`, `out_post`, and `out_normed` in one fused pass / 2-stage split-8).
-    /// Returns `Ok(true)` if executed; `Ok(false)` falls back to separate `RmsNormBf16` +
-    /// `IhcPostInjectPreMixBf16` + `RmsNormBf16`.
+    /// Returns `true` if `try_launch_ihc_post_inject_pre_mix_rmsnorm` supports fusing an optional
+    /// `add_rhs` residual (`sub_out + moe_shared_out`) in-register before post-RMSNorm / iHC.
+    fn supports_ihc_add_rhs(&self) -> bool {
+        false
+    }
+
+    /// Fused Hy4.1 iHC 4-stream optional `add_rhs`, optional post-RMSNorm, post-inject, pre-mix,
+    /// and pre-RMSNorm (`streams`, `out_hidden`, `out_post`, and `out_normed` in one fused pass or
+    /// 2-stage split-8). Returns `Ok(true)` if executed; `Ok(false)` falls back to separate ops.
     #[expect(
         clippy::too_many_arguments,
-        reason = "fused double-norm iHC binds all 11 buffers and scalar args"
+        reason = "fused double-norm iHC binds all 12 buffers and scalar args"
     )]
     fn try_launch_ihc_post_inject_pre_mix_rmsnorm(
         &mut self,
@@ -1428,6 +1433,7 @@ pub trait DeviceDriver: Sized {
         norm_w: &Self::Buf,
         out_normed: &Self::Buf,
         post_norm: Option<(&Self::Buf, f32, u32)>,
+        add_rhs: Option<&Self::Buf>,
         n_tokens: usize,
         num_streams: usize,
         dim: usize,
@@ -1449,6 +1455,7 @@ pub trait DeviceDriver: Sized {
             norm_w,
             out_normed,
             post_norm,
+            add_rhs,
             n_tokens,
             num_streams,
             dim,
@@ -1457,6 +1464,35 @@ pub trait DeviceDriver: Sized {
             hc_mag,
             norm_eps,
             plus_one,
+        );
+        Ok(false)
+    }
+
+    /// Fused Hy4.1 DSA indexer `k_norm` (BF16 RMSNorm, `plus_one=0`) + FP32 token-key append
+    /// (`tok_k_out[(dst_pos0 + t) * head_dim + d]`). Eliminates 1 `RmsNormBf16` dispatch + barrier
+    /// per layer. Returns `Ok(true)` if executed.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "fused indexer RMSNorm + FP32 token-key append"
+    )]
+    fn try_launch_indexer_rmsnorm_tok_k_append(
+        &mut self,
+        x_bf16: &Self::Buf,
+        norm_w_bf16: &Self::Buf,
+        tok_k_out_f32: &Self::Buf,
+        n_toks: usize,
+        head_dim: usize,
+        dst_pos0: usize,
+        eps: f32,
+    ) -> Result<bool> {
+        let _ = (
+            x_bf16,
+            norm_w_bf16,
+            tok_k_out_f32,
+            n_toks,
+            head_dim,
+            dst_pos0,
+            eps,
         );
         Ok(false)
     }

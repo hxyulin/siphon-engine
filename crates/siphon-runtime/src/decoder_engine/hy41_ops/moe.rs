@@ -208,6 +208,7 @@ impl<B: DeviceBuffer> DecoderState<B> {
         next_target: IhcPreMixTarget,
         n_toks: usize,
         post_norm: Option<(&B, f32, u32)>,
+        add_rhs: Option<&B>,
         rms_eps: f32,
         norm_w: &B,
         norm_eps: f32,
@@ -235,8 +236,8 @@ impl<B: DeviceBuffer> DecoderState<B> {
                 .as_ref()
                 .context("fused iHC target missing hc_head")?,
         };
-        // Try double-norm fused iHC (`post_norm` + `post_inject` + `pre_mix` + `next pre_norm`)
-        // reading `&self.sub_out` directly so 2 `RmsNorm` dispatches + 2 barriers vanish per block!
+        // Try double-norm fused iHC (optional `add_rhs` + `post_norm` + `post_inject` + `pre_mix`
+        // + `next pre_norm`) reading `&self.sub_out` directly so 2-3 dispatches + barriers vanish!
         if driver.try_launch_ihc_post_inject_pre_mix_rmsnorm(
             &self.ihc_streams,
             &self.sub_out,
@@ -249,6 +250,7 @@ impl<B: DeviceBuffer> DecoderState<B> {
             norm_w,
             &self.normed,
             post_norm,
+            add_rhs,
             n_toks,
             streams,
             self.spec.hidden,
@@ -260,6 +262,14 @@ impl<B: DeviceBuffer> DecoderState<B> {
         )? {
             std::mem::swap(&mut self.ihc_post, &mut self.ihc_post_alt);
             return Ok(true);
+        }
+        if let Some(rhs) = add_rhs {
+            launch_add_inplace(
+                driver,
+                BufSlice::full(&self.sub_out),
+                BufSlice::full(rhs),
+                n_toks * self.spec.hidden,
+            )?;
         }
         let from_normed = if let Some((pn_w, pn_eps, pn_p1)) = post_norm {
             super::super::unified::launch_rmsnorm(
@@ -1061,13 +1071,21 @@ impl<B: DeviceBuffer> DecoderState<B> {
         }
 
         // 6. Optional SwiGLU shared experts: `sub_out += shared_down(silu(shared_gate(x)) * shared_up(x))`.
+        let can_defer_shared_add = self.tp_world_size <= 1
+            && matches!(self.spec.residual, ResidualSpec::Ihc { .. })
+            && self.layers[local_l].ffn_ihc.is_some()
+            && driver.supports_ihc_add_rhs();
         if shared_launched {
-            launch_add_inplace(
-                driver,
-                BufSlice::full(&self.sub_out),
-                BufSlice::full(&self.moe_shared_out),
-                n_toks * h,
-            )?;
+            if can_defer_shared_add {
+                self.moe_shared_pending = true;
+            } else {
+                launch_add_inplace(
+                    driver,
+                    BufSlice::full(&self.sub_out),
+                    BufSlice::full(&self.moe_shared_out),
+                    n_toks * h,
+                )?;
+            }
         } else if shared_experts > 0
             && shared_intermediate_size > 0
             && let (Some(su), Some(sd)) = (mw.shared_up.as_ref(), mw.shared_down.as_ref())
@@ -1144,12 +1162,16 @@ impl<B: DeviceBuffer> DecoderState<B> {
                 false,
                 lctx,
             )?;
-            launch_add_inplace(
-                driver,
-                BufSlice::full(&self.sub_out),
-                BufSlice::full(&self.moe_shared_out),
-                n_toks * h,
-            )?;
+            if can_defer_shared_add {
+                self.moe_shared_pending = true;
+            } else {
+                launch_add_inplace(
+                    driver,
+                    BufSlice::full(&self.sub_out),
+                    BufSlice::full(&self.moe_shared_out),
+                    n_toks * h,
+                )?;
+            }
         }
 
         Ok(())

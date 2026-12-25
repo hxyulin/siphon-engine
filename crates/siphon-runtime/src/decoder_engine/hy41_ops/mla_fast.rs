@@ -145,6 +145,8 @@ impl<B: DeviceBuffer> DecoderState<B> {
             let kpool = idx_spec.kpool;
             let topk = idx_spec.topk;
             let nope_idx = id.saturating_sub(qk_rope_head_dim);
+            let first_g = pos0 / kpool;
+            let total_g = kv_len / kpool;
             {
                 let GenericMixerWeights::Mla(ref mla) = self.layers[local_l].mixer else {
                     unreachable!();
@@ -161,20 +163,6 @@ impl<B: DeviceBuffer> DecoderState<B> {
                     false,
                     lctx,
                 )?;
-                launch_rmsnorm(
-                    driver,
-                    BufSlice::full(&self.k_buf),
-                    &idx_w.k_norm_w,
-                    &self.v_buf,
-                    rms_eps,
-                    id,
-                    n_toks,
-                    0,
-                )?;
-            }
-            let first_g = pos0 / kpool;
-            let total_g = kv_len / kpool;
-            {
                 let KvStorage::Monolithic(ref caches) = self.kv else {
                     unreachable!();
                 };
@@ -186,25 +174,41 @@ impl<B: DeviceBuffer> DecoderState<B> {
                 else {
                     bail!("indexed MLA missing idx_tok_k / idx_grp_k");
                 };
-                let mut ap = KernelArgs::new();
-                ap.buf(&self.v_buf)
-                    .buf(tok_buf)
-                    .u32(n_toks as u32)
-                    .u32(id as u32)
-                    .u32((global_base + pos0) as u32);
-                driver.launch_kernel(
-                    KernelId::IndexerTokKAppendF32,
-                    [n_toks as u32, 1, 1],
-                    [128, 1, 1],
-                    0,
-                    &ap,
-                )?;
+                if !driver.try_launch_indexer_rmsnorm_tok_k_append(
+                    &self.k_buf,
+                    &idx_w.k_norm_w,
+                    tok_buf,
+                    n_toks,
+                    id,
+                    global_base + pos0,
+                    rms_eps,
+                )? {
+                    launch_rmsnorm(
+                        driver,
+                        BufSlice::full(&self.k_buf),
+                        &idx_w.k_norm_w,
+                        &self.v_buf,
+                        rms_eps,
+                        id,
+                        n_toks,
+                        0,
+                    )?;
+                    let mut ap = KernelArgs::new();
+                    ap.buf(&self.v_buf)
+                        .buf(tok_buf)
+                        .u32(n_toks as u32)
+                        .u32(id as u32)
+                        .u32((global_base + pos0) as u32);
+                    driver.launch_kernel(
+                        KernelId::IndexerTokKAppendF32,
+                        [n_toks as u32, 1, 1],
+                        [128, 1, 1],
+                        0,
+                        &ap,
+                    )?;
+                }
                 if total_g > first_g {
                     let n_new_g = total_g - first_g;
-                    let GenericMixerWeights::Mla(ref mla) = self.layers[local_l].mixer else {
-                        unreachable!();
-                    };
-                    let idx_w = mla.indexer.as_ref().expect("indexer present");
                     let mut pr = KernelArgs::new();
                     pr.buf(tok_buf)
                         .buf(&idx_w.pool_v_w)

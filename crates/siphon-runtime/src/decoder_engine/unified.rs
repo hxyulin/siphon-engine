@@ -143,7 +143,15 @@ pub(super) fn load_stage_checkpoint<A: DeviceAllocator>(
         opts.dense_quant,
         opts.lm_head_quant,
     )?;
-    let engram_max_chunk = resolve_prefill_chunk(512, 64, true);
+    let engram_max_chunk = resolve_prefill_chunk(
+        if backend_name.contains("Metal") {
+            1024
+        } else {
+            512
+        },
+        64,
+        true,
+    );
     let hy41_engram = Hy41EngramState::try_load(
         model_dir,
         &index,
@@ -319,6 +327,7 @@ pub(super) struct DecoderState<B> {
     pub(super) relu2_sparse_down_w: Vec<Option<(B, usize, usize)>>,
     pub(super) relu2_sparse_shared_w: Vec<Option<(B, usize, usize)>>,
     pub(super) can_use_decode_graph: bool,
+    pub(super) moe_shared_pending: bool,
     pub(super) tp_world_size: usize,
 }
 
@@ -812,6 +821,7 @@ impl<D: DeviceDriver> LaminarDecoderBackend<D> {
             relu2_sparse_down_w,
             relu2_sparse_shared_w,
             can_use_decode_graph,
+            moe_shared_pending: false,
             tp_world_size,
         };
         Ok(Self { driver, state })

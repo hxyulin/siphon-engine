@@ -235,6 +235,7 @@ impl<B: DeviceBuffer> DecoderState<B> {
                         IhcPreMixTarget::LayerFfn(local_l),
                         n_toks,
                         post_norm,
+                        None,
                         pre_ffn.eps,
                         unsafe { &*w_ptr },
                         pre_ffn.eps,
@@ -393,8 +394,10 @@ impl<B: DeviceBuffer> DecoderState<B> {
                     .lora
                     .as_ref()
                     .is_some_and(|la| la.has_module(global_l, &LoraTargetModule::DownProj));
+            self.moe_shared_pending = false;
             let ffn_added_inplace =
                 self.run_layer_ffn(driver, local_l, ffn_spec, n_toks, allow_fuse_add, lctx)?;
+            let moe_shared_pending = std::mem::take(&mut self.moe_shared_pending);
 
             if !ffn_added_inplace {
                 driver.tp_all_reduce_bf16(&mut self.sub_out, n_toks * h)?;
@@ -426,13 +429,18 @@ impl<B: DeviceBuffer> DecoderState<B> {
                         .pre_mixer_norm
                         .unwrap_or(self.spec.final_norm);
                     let nw_ptr = std::ptr::from_ref(next_in_norm);
-                    // SAFETY: `self.layers[local_l]` and `self.layers[next_l]` are immutable here.
+                    let rhs_ptr =
+                        moe_shared_pending.then(|| std::ptr::from_ref(&self.moe_shared_out));
+                    // SAFETY: `self.layers[local_l]`, `self.layers[next_l]`, and `self.moe_shared_out`
+                    // are immutable during `run_ihc_post_inject_pre_mix_or_norm`.
                     let post_norm = post_norm_info.map(|(p, eps, p1)| (unsafe { &*p }, eps, p1));
+                    let add_rhs = rhs_ptr.map(|p| unsafe { &*p });
                     let fused_norm = self.run_ihc_post_inject_pre_mix_or_norm(
                         driver,
                         IhcPreMixTarget::LayerAttn(next_l),
                         n_toks,
                         post_norm,
+                        add_rhs,
                         next_norm_spec.eps,
                         unsafe { &*nw_ptr },
                         next_norm_spec.eps,
@@ -441,6 +449,14 @@ impl<B: DeviceBuffer> DecoderState<B> {
                     self.ihc_attn_normed_ready = fused_norm;
                     self.ihc_attn_pre_mixed = true;
                 } else {
+                    if moe_shared_pending {
+                        super::unified::launch_add_inplace(
+                            driver,
+                            BufSlice::full(&self.sub_out),
+                            BufSlice::full(&self.moe_shared_out),
+                            n_toks * h,
+                        )?;
+                    }
                     let from_normed = if let Some((p, eps, p1)) = post_norm_info {
                         // SAFETY: `self.layers[local_l].post_ffn_norm` is immutable here.
                         launch_rmsnorm(

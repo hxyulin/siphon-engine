@@ -32,7 +32,7 @@ use crate::metal::{MetalBuffer, MetalCmdEncoder, MetalDevice, device::MetalShard
 pub const MAX_GENERIC_METAL_BATCH: usize = 16;
 
 /// Default prefill chunk size on Apple10+ Metal 4 Neural Accelerators for [`MetalDecoderBackend`].
-pub const DEFAULT_DECODER_METAL4_PREFILL_CHUNK: usize = 512;
+pub const DEFAULT_DECODER_METAL4_PREFILL_CHUNK: usize = 1024;
 
 /// Half-open virtual byte range `[start, end)` inside a shared `MetalBuffer`, used for exact
 /// Bernstein-condition (`RAW`/`WAR`/`WAW`) hazard tracking on concurrent Metal 4 command encoders.
