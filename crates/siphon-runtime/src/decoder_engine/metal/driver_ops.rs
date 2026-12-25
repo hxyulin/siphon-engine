@@ -24,7 +24,7 @@ use crate::{
         MetalBuffer, MetalCmdEncoder, MetalPipeline,
         canonical::{
             GemmBf16Params, GemmQkvgParams, dispatch_bf16_gemm, dispatch_nvfp4_gate_up_swiglu,
-            dispatch_nvfp4_linear_ex_offset, dispatch_nvfp4_lm_head, dispatch_nvfp4_qkvg,
+            dispatch_nvfp4_linear_ex_offset, dispatch_nvfp4_lm_head_offset, dispatch_nvfp4_qkvg,
             metal_dispatch,
         },
         device::MetalShardAllocator,
@@ -299,6 +299,12 @@ impl DeviceDriver for MetalDriver {
         if id == KernelId::DflyLcAddArgmaxConfBf16
             && args.num_bufs() == 6
             && self.try_launch_dfly_lc_argmax_fast(args, bytes)?
+        {
+            return Ok(());
+        }
+        if id == KernelId::MlaSparseKvShareAttnSinkBf16
+            && args.num_bufs() == 5
+            && self.try_launch_mla_splitk_fast(args, bytes)?
         {
             return Ok(());
         }
@@ -801,51 +807,22 @@ impl DeviceDriver for MetalDriver {
             .context("NVFP4 canonical pipelines compiled for NVFP4 lm_head")?;
         let is_m4 = self.pipes.is_metal4;
         let cmd = self.active_cmd.as_mut().expect("active_cmd present");
-        if x.offset == 0 && logits_f32.offset == 0 {
-            dispatch_nvfp4_lm_head(
-                cmd,
-                nvfp4,
-                is_m4,
-                x.buf,
-                w,
-                logits_f32.buf,
-                m,
-                vocab,
-                hidden,
-                out_mul,
-                softcap,
-            );
-        } else {
-            // Offset-aware fallback (used when `skip_final_norm` slices last row of `residual`).
-            let lm_params = crate::metal::canonical::LmHeadParams {
-                gs2: w.gs2,
-                out_mul,
-                softcap,
-                m: m as u32,
-                vocab: vocab as u32,
-                k: hidden as u32,
-            };
-            let (grid, tg) = if m == 1 {
-                ([(vocab as u32).div_ceil(8), 1, 1], [128, 1, 1])
-            } else {
-                (
-                    [(vocab as u32).div_ceil(16), (m as u32).div_ceil(16), 1],
-                    [128, 1, 1],
-                )
-            };
-            metal_dispatch(
-                cmd,
-                &nvfp4.lm_head_nvfp4,
-                grid,
-                tg,
-                &[
-                    (x.buf, x.offset as u64),
-                    (&w.w_u8, 0),
-                    (&w.sc_u8, 0),
-                    (logits_f32.buf, logits_f32.offset as u64),
-                ],
-                &lm_params,
-            );
+        dispatch_nvfp4_lm_head_offset(
+            cmd,
+            nvfp4,
+            is_m4,
+            (x.buf, x.offset as u64),
+            w,
+            (logits_f32.buf, logits_f32.offset as u64),
+            m,
+            vocab,
+            hidden,
+            out_mul,
+            softcap,
+        );
+        if self.op_profile.is_some() {
+            let label = format!("lm_head_nvfp4[m={m},v={vocab},k={hidden}]");
+            self.profile_flush(&label)?;
         }
         Ok(())
     }

@@ -28,6 +28,8 @@ pub(crate) struct Nvfp4LinearPipelines {
     pub(crate) gemm_nvfp4_prefill_gate_up_swiglu: MetalPipeline,
     pub(crate) lm_head_nvfp4: MetalPipeline,
     pub(crate) lm_head_nvfp4_m1: MetalPipeline,
+    pub(crate) lm_head_nvfp4_fast_m1: MetalPipeline,
+    pub(crate) lm_head_nvfp4_fast_m2_8: Option<MetalPipeline>,
     pub(crate) gemm_4r_bf16: [MetalPipeline; 8],
     pub(crate) gate_up_2r_bf16: [MetalPipeline; 8],
     pub(crate) gemm_fast_u4_16l1r_t1: MetalPipeline,
@@ -163,6 +165,7 @@ impl Nvfp4LinearPipelines {
                 LINEAR_IMM_MASK,
             ),
             ("laminar_lm_head_nvfp4_f32_m1", 128, LINEAR_IMM_MASK),
+            ("laminar_lm_head_nvfp4_f32_fast_m1", 256, LINEAR_IMM_MASK),
         ];
         for n in &names_4r {
             specs.push((n.as_str(), 128, LINEAR_IMM_MASK));
@@ -214,6 +217,7 @@ impl Nvfp4LinearPipelines {
                 128,
                 GATE_UP_IMM_MASK,
             ));
+            specs.push(("laminar_lm_head_nvfp4_f32_fast_m2_8", 192, LINEAR_IMM_MASK));
         }
         let mut iter = compile_specs(&specs)?.into_iter();
         let mut next = || iter.next().expect("compiled pipeline slot");
@@ -231,6 +235,7 @@ impl Nvfp4LinearPipelines {
             gemm_nvfp4_prefill_gate_up_swiglu: next(),
             lm_head_nvfp4: next(),
             lm_head_nvfp4_m1: next(),
+            lm_head_nvfp4_fast_m1: next(),
             gemm_4r_bf16: std::array::from_fn(|_| next()),
             gate_up_2r_bf16: std::array::from_fn(|_| next()),
             gemm_fast_u4_16l1r_t1: next(),
@@ -249,7 +254,8 @@ impl Nvfp4LinearPipelines {
             gemm_m4_256x32x256_sb: is_m4.then(&mut next),
             gemm_m4_256x32x256_db: is_m4.then(&mut next),
             gate_up_m4_64x32: is_m4.then(&mut next),
-            gate_up_m4_128x64: is_m4.then(next),
+            gate_up_m4_128x64: is_m4.then(&mut next),
+            lm_head_nvfp4_fast_m2_8: is_m4.then(next),
         })
     }
 }
@@ -818,26 +824,45 @@ pub(crate) fn dispatch_nvfp4_gate_up_swiglu(
     }
 }
 
-/// Dispatches canonical `W4A16_NVFP4` LM-head projection into `f32` logits with optional
-/// output multiplier and logit softcapping.
+/// Dispatches canonical `W4A16_NVFP4` LM-head projection with explicit byte offsets on `x` and
+/// `logits_f32`, preferring Apple10 zero-FP4-LUT (`M=1`, 569 GB/s) and Metal 4 Split-K (`M>=2`,
+/// 475 GB/s) fast paths whenever `hidden % 16 == 0`.
 #[expect(
     clippy::too_many_arguments,
     reason = "LM-head dispatch binds input, weight, output, geometry, and scaling parameters"
 )]
-pub(crate) fn dispatch_nvfp4_lm_head(
+pub(crate) fn dispatch_nvfp4_lm_head_offset(
     cmd: &mut MetalCmdEncoder,
     pipes: &Nvfp4LinearPipelines,
     is_metal4: bool,
-    x: &MetalBuffer,
+    x: (&MetalBuffer, u64),
     lm_head: &Nvfp4Linear<MetalBuffer>,
-    logits_f32: &MetalBuffer,
+    logits_f32: (&MetalBuffer, u64),
     rows: usize,
     vocab: usize,
     hidden: usize,
     out_mul: f32,
     softcap: f32,
 ) {
-    let (pipe, grid_x, grid_y, tg_x) = if rows == 1 {
+    let (pipe, grid_x, grid_y, tg_x) = if rows == 1 && hidden.is_multiple_of(16) {
+        (
+            &pipes.lm_head_nvfp4_fast_m1,
+            (vocab as u32).div_ceil(16),
+            1,
+            256,
+        )
+    } else if rows >= 2
+        && hidden.is_multiple_of(16)
+        && is_metal4
+        && let Some(ref fast_m2_8) = pipes.lm_head_nvfp4_fast_m2_8
+    {
+        (
+            fast_m2_8,
+            (vocab as u32).div_ceil(16),
+            (rows as u32).div_ceil(8),
+            192,
+        )
+    } else if rows == 1 {
         (&pipes.lm_head_nvfp4_m1, (vocab as u32).div_ceil(8), 1, 128)
     } else if is_metal4 {
         (
@@ -859,12 +884,7 @@ pub(crate) fn dispatch_nvfp4_lm_head(
         pipe,
         [grid_x, grid_y, 1],
         [tg_x, 1, 1],
-        &[
-            (x, 0),
-            (&lm_head.w_u8, 0),
-            (&lm_head.sc_u8, 0),
-            (logits_f32, 0),
-        ],
+        &[x, (&lm_head.w_u8, 0), (&lm_head.sc_u8, 0), logits_f32],
         &LmHeadParams {
             gs2: lm_head.gs2,
             out_mul,

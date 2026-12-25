@@ -25,6 +25,17 @@ pub(super) struct DflyLcArgmaxPlan<'a> {
     pub(super) reduce_pipe: &'a MetalPipeline,
 }
 
+/// Two-stage Apple10 Metal 4 Split-KV multi-head shared-KV sparse MLA decode launch plan.
+pub(super) struct MlaSplitKPlan<'a> {
+    pub(super) split_pipe: &'a MetalPipeline,
+    pub(super) reduce_pipe: &'a MetalPipeline,
+    pub(super) n_tokens: u32,
+    pub(super) n_heads: u32,
+    pub(super) n_splits: u32,
+    pub(super) part_o_bytes: usize,
+    pub(super) part_ml_bytes: usize,
+}
+
 pub(super) struct DenseMoeMetalPipelines {
     bf16_1r: MetalPipeline,
     bf16_2r: MetalPipeline,
@@ -89,12 +100,18 @@ pub(super) struct DenseMoeMetalPipelines {
     moe_dn_csr_zspill_u2_16l_2r: MetalPipeline,
     moe_gu_csr_m4: Option<MetalPipeline>,
     moe_gu_csr_m4_32: Option<MetalPipeline>,
+    moe_gu_csr_m4_fast: Option<MetalPipeline>,
     moe_dn_csr_m4: Option<MetalPipeline>,
     moe_dn_csr_m4_32: Option<MetalPipeline>,
+    moe_dn_csr_m4_fast: Option<MetalPipeline>,
 
     mla_fast_1q: MetalPipeline,
     mla_fast_split4: MetalPipeline,
     mla_m4_32h: Option<MetalPipeline>,
+    mla_m4_32h_fast: Option<MetalPipeline>,
+    mla_m4_32h_splitk: Option<MetalPipeline>,
+    mla_splitk_reduce_bf16: MetalPipeline,
+    argmax_f32_fast_f4: MetalPipeline,
     swiglu_bf4: MetalPipeline,
     relu2_bf4: MetalPipeline,
     attn_sigmoid_gate_bf4: MetalPipeline,
@@ -148,7 +165,7 @@ impl DenseMoeMetalPipelines {
         is_metal4: bool,
         jit: Option<&MetalJitOverrides>,
     ) -> Result<Self> {
-        let base_specs: [(&str, u32, u32); 127] = [
+        let base_specs: [(&str, u32, u32); 129] = [
             ("laminar_gemm_bf16_fast_1r_128b", 128, 0),
             ("laminar_gemm_bf16_fast_2r_128b", 128, 0),
             ("laminar_gemm_bf16_fast_4r_128b", 128, 0),
@@ -288,8 +305,10 @@ impl DenseMoeMetalPipelines {
             ("laminar_sparse_splitk_reduce_bf16", 128, 0),
             ("laminar_sparse_splitk_reduce_int8_bf16", 128, 0),
             ("laminar_moe_nvfp4_w2_combine_sparse_skip", 128, 0),
+            ("laminar_mla_splitk_reduce_bf16", 128, 0),
+            ("laminar_argmax_f32_fast_f4", 1024, 0),
         ];
-        let m4_specs: [(&str, u32, u32); 23] = [
+        let m4_specs: [(&str, u32, u32); 27] = [
             ("laminar_gemm_bf16_m4_16x32x64", 128, 0),
             ("laminar_gemm_bf16_m4_64x32x64", 128, 0),
             ("laminar_gemm_bf16_m4_128x64x64", 128, 0),
@@ -308,11 +327,19 @@ impl DenseMoeMetalPipelines {
             ("laminar_bmm_strided_bf16_m4_64x32x64", 128, 0),
             ("laminar_moe_int4_g128_gu_csr_m4", 128, 0),
             ("laminar_moe_int4_g128_gu_csr_m4_32", 128, 0),
+            ("laminar_moe_int4_g128_gu_csr_m4_fast", 128, 0),
             ("laminar_moe_int4_g128_dn_csr_m4", 128, 0),
             ("laminar_moe_int4_g128_dn_csr_m4_32", 128, 0),
+            ("laminar_moe_int4_g128_dn_csr_m4_fast", 128, 0),
             ("laminar_moe_router_gemm_m4_16x32x64", 128, 0),
             ("laminar_moe_router_gemm_m4_64x32x64", 128, 0),
             ("laminar_mla_sparse_kv_share_attn_sink_m4_32h", 128, 0),
+            ("laminar_mla_sparse_kv_share_attn_sink_m4_32h_fast", 128, 0),
+            (
+                "laminar_mla_sparse_kv_share_attn_sink_m4_32h_splitk",
+                128,
+                0,
+            ),
         ];
         let mut specs =
             Vec::with_capacity(base_specs.len() + if is_metal4 { m4_specs.len() } else { 0 });
@@ -393,6 +420,8 @@ impl DenseMoeMetalPipelines {
         let sparse_splitk_reduce_bf16 = next();
         let sparse_splitk_reduce_int8_bf16 = next();
         let moe_nvfp4_w2_combine_sparse_skip = next();
+        let mla_splitk_reduce_bf16 = next();
+        let argmax_f32_fast_f4 = next();
         let relu2_sparse_enabled =
             std::env::var("SIPHON_EXPERIMENTAL_RELU2_SPARSE").as_deref() == Ok("1");
         let bf16_m4_16 = is_metal4.then(&mut next);
@@ -413,11 +442,15 @@ impl DenseMoeMetalPipelines {
         let bmm_m4_64 = is_metal4.then(&mut next);
         let moe_gu_csr_m4 = is_metal4.then(&mut next);
         let moe_gu_csr_m4_32 = is_metal4.then(&mut next);
+        let moe_gu_csr_m4_fast = is_metal4.then(&mut next);
         let moe_dn_csr_m4 = is_metal4.then(&mut next);
         let moe_dn_csr_m4_32 = is_metal4.then(&mut next);
+        let moe_dn_csr_m4_fast = is_metal4.then(&mut next);
         let router_gemm_m4_16 = is_metal4.then(&mut next);
         let router_gemm_m4_64 = is_metal4.then(&mut next);
-        let mla_m4_32h = is_metal4.then(next);
+        let mla_m4_32h = is_metal4.then(&mut next);
+        let mla_m4_32h_fast = is_metal4.then(&mut next);
+        let mla_m4_32h_splitk = is_metal4.then(next);
         Ok(Self {
             bf16_1r,
             bf16_2r,
@@ -478,11 +511,17 @@ impl DenseMoeMetalPipelines {
             moe_dn_csr_zspill_u2_16l_2r,
             moe_gu_csr_m4,
             moe_gu_csr_m4_32,
+            moe_gu_csr_m4_fast,
             moe_dn_csr_m4,
             moe_dn_csr_m4_32,
+            moe_dn_csr_m4_fast,
             mla_fast_1q,
             mla_fast_split4,
             mla_m4_32h,
+            mla_m4_32h_fast,
+            mla_m4_32h_splitk,
+            mla_splitk_reduce_bf16,
+            argmax_f32_fast_f4,
             swiglu_bf4,
             relu2_bf4,
             attn_sigmoid_gate_bf4,
@@ -862,6 +901,12 @@ impl DenseMoeMetalPipelines {
                 let nt = read_u32(scalar_bytes, 0)?;
                 let hd = read_u32(scalar_bytes, 2)?;
                 let id_dim = read_u32(scalar_bytes, 3)?;
+                if nt >= 64
+                    && hd.is_multiple_of(8)
+                    && let Some(ref p) = self.moe_gu_csr_m4_fast
+                {
+                    return Some((p, [id_dim.div_ceil(16), default_grid[1], 1], [128, 1, 1]));
+                }
                 if nt >= 128 && hd.is_multiple_of(64) {
                     if nt >= 768
                         && let Some(ref p) = self.moe_gu_csr_m4_32
@@ -899,6 +944,12 @@ impl DenseMoeMetalPipelines {
                 let nt = read_u32(scalar_bytes, 0)?;
                 let hd = read_u32(scalar_bytes, 2)?;
                 let id_dim = read_u32(scalar_bytes, 3)?;
+                if nt >= 64
+                    && id_dim.is_multiple_of(8)
+                    && let Some(ref p) = self.moe_dn_csr_m4_fast
+                {
+                    return Some((p, [hd.div_ceil(32), default_grid[1], 1], [128, 1, 1]));
+                }
                 if nt >= 128 && id_dim.is_multiple_of(64) {
                     if nt >= 768
                         && let Some(ref p) = self.moe_dn_csr_m4_32
@@ -939,6 +990,12 @@ impl DenseMoeMetalPipelines {
                 let v_dim = read_u32(scalar_bytes, 3)?;
                 let topk = read_u32(scalar_bytes, 5)?;
                 if qk_dim == 576 && v_dim == 512 {
+                    if n_tokens >= 16
+                        && n_heads.is_multiple_of(32)
+                        && let Some(ref p) = self.mla_m4_32h_fast
+                    {
+                        return Some((p, [n_heads / 32, n_tokens, 1], [128, 1, 1]));
+                    }
                     if n_tokens >= 16
                         && n_heads.is_multiple_of(32)
                         && let Some(ref p) = self.mla_m4_32h
@@ -1153,8 +1210,62 @@ impl DenseMoeMetalPipelines {
                 }
                 None
             }
+            KernelId::ArgmaxF32 => {
+                let n_rows = read_u32(scalar_bytes, 0)?;
+                if n_rows > 0 {
+                    return Some((&self.argmax_f32_fast_f4, [n_rows, 1, 1], [1024, 1, 1]));
+                }
+                None
+            }
             _ => None,
         }
+    }
+
+    /// Selects the 2-stage Apple10 Metal 4 Split-KV multi-head shared-KV sparse MLA decode plan
+    /// (`M = 1..=8`, `n_heads % 32 == 0`, `qk_dim == 576`, `v_dim == 512`, `topk >= 256`),
+    /// sharing one KV load across all 32 heads per TG (3.5x-7.0x faster at 4K-16K context).
+    #[must_use]
+    pub(super) fn select_mla_splitk<'a>(
+        &'a self,
+        scalar_bytes: &[u8],
+    ) -> Option<MlaSplitKPlan<'a>> {
+        let split_pipe = self.mla_m4_32h_splitk.as_ref()?;
+        if scalar_bytes.len() < 36 {
+            return None;
+        }
+        let n_tokens = read_u32(scalar_bytes, 0)?;
+        let n_heads = read_u32(scalar_bytes, 1)?;
+        let qk_dim = read_u32(scalar_bytes, 2)?;
+        let v_dim = read_u32(scalar_bytes, 3)?;
+        let topk = read_u32(scalar_bytes, 5)?;
+        if !(1..=8).contains(&n_tokens)
+            || n_heads == 0
+            || !n_heads.is_multiple_of(32)
+            || qk_dim != 576
+            || v_dim != 512
+            || topk < 256
+        {
+            return None;
+        }
+        let max_splits = topk.div_ceil(64).max(1);
+        let target_splits = if n_tokens <= 2 || (n_tokens <= 4 && n_heads == 32) {
+            32
+        } else if n_heads == 32 || n_tokens <= 4 {
+            16
+        } else {
+            8
+        };
+        let n_splits = target_splits.min(max_splits);
+        let nh_nt_ns = (n_splits as usize) * (n_tokens as usize) * (n_heads as usize);
+        Some(MlaSplitKPlan {
+            split_pipe,
+            reduce_pipe: &self.mla_splitk_reduce_bf16,
+            n_tokens,
+            n_heads,
+            n_splits,
+            part_o_bytes: nh_nt_ns * 512 * size_of::<f32>(),
+            part_ml_bytes: nh_nt_ns * 2 * size_of::<f32>(),
+        })
     }
 
     /// Selects the 2-stage parallel 64-TG DFly2.1 LC add + argmax + confidence head plan when

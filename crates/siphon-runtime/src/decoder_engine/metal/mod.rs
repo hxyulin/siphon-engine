@@ -88,6 +88,8 @@ pub struct MetalDriver {
     pub(super) dirty_all: bool,
     pub(super) moe_dn_tmp: Option<MetalBuffer>,
     pub(super) ihc_fused_scratch: Option<MetalBuffer>,
+    pub(super) mla_splitk_part_o: Option<MetalBuffer>,
+    pub(super) mla_splitk_part_ml: Option<MetalBuffer>,
     pub(super) lc_argmax_part_v: Option<MetalBuffer>,
     pub(super) lc_argmax_part_i: Option<MetalBuffer>,
     pub(super) relu2_sparse_enabled: bool,
@@ -307,6 +309,134 @@ impl MetalDriver {
         Ok(true)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "dispatches 2-stage Split-KV MLA Stage 1 + Stage 2 reduce with Bernstein hazard tracking"
+    )]
+    pub(super) fn try_launch_mla_splitk_fast(
+        &mut self,
+        args: &KernelArgs<'_, MetalBuffer>,
+        bytes: &[u8],
+    ) -> Result<bool> {
+        let Some((n_tokens, n_heads, n_splits, part_o_bytes, part_ml_bytes)) = self
+            .pipes
+            .dense_moe
+            .as_ref()
+            .and_then(|dm| dm.select_mla_splitk(bytes))
+            .map(|p| {
+                (
+                    p.n_tokens,
+                    p.n_heads,
+                    p.n_splits,
+                    p.part_o_bytes,
+                    p.part_ml_bytes,
+                )
+            })
+        else {
+            return Ok(false);
+        };
+        if self
+            .mla_splitk_part_o
+            .as_ref()
+            .is_none_or(|b| b.len() < part_o_bytes)
+        {
+            self.mla_splitk_part_o = Some(self.dev.alloc_buffer(part_o_bytes.max(4096))?);
+        }
+        if self
+            .mla_splitk_part_ml
+            .as_ref()
+            .is_none_or(|b| b.len() < part_ml_bytes)
+        {
+            self.mla_splitk_part_ml = Some(self.dev.alloc_buffer(part_ml_bytes.max(4096))?);
+        }
+        let raw_bufs: Vec<_> = args.bufs().collect();
+        let r_q = MetalBufRange::from_slice(raw_bufs[0]);
+        let r_kv = MetalBufRange::from_slice(raw_bufs[1]);
+        let r_idx = MetalBufRange::from_slice(raw_bufs[2]);
+        let r_sink = MetalBufRange::from_slice(raw_bufs[3]);
+        let w_out = MetalBufRange::from_slice(raw_bufs[4]);
+        let po_rng = MetalBufRange::from_buf_offset(
+            self.mla_splitk_part_o.as_ref().expect("part_o allocated"),
+            0,
+        );
+        let ml_rng = MetalBufRange::from_buf_offset(
+            self.mla_splitk_part_ml.as_ref().expect("part_ml allocated"),
+            0,
+        );
+
+        let mut split_params = [0u8; 40];
+        split_params[..36].copy_from_slice(&bytes[..36]);
+        split_params[36..40].copy_from_slice(&n_splits.to_le_bytes());
+        let reduce_params = [
+            n_tokens.to_le_bytes(),
+            n_heads.to_le_bytes(),
+            n_splits.to_le_bytes(),
+        ]
+        .concat();
+
+        self.prepare_dispatch(&[r_q, r_kv, r_idx], &[po_rng, ml_rng])?;
+        {
+            let plan = self
+                .pipes
+                .dense_moe
+                .as_ref()
+                .expect("dense_moe present")
+                .select_mla_splitk(bytes)
+                .expect("mla splitk verified");
+            let po_ref = self.mla_splitk_part_o.as_ref().expect("part_o present");
+            let ml_ref = self.mla_splitk_part_ml.as_ref().expect("part_ml present");
+            let s1_bufs = [
+                (raw_bufs[0].buf, raw_bufs[0].offset as u64),
+                (raw_bufs[1].buf, raw_bufs[1].offset as u64),
+                (raw_bufs[2].buf, raw_bufs[2].offset as u64),
+                (po_ref, 0),
+                (ml_ref, 0),
+            ];
+            let cmd = self.active_cmd.as_mut().expect("active_cmd present");
+            dispatch_metal_packed_bytes(
+                cmd,
+                plan.split_pipe,
+                [n_heads / 32, n_tokens, n_splits],
+                [128, 1, 1],
+                &s1_bufs,
+                &split_params,
+            )?;
+        }
+
+        self.prepare_dispatch(&[po_rng, ml_rng, r_sink], &[w_out])?;
+        {
+            let plan = self
+                .pipes
+                .dense_moe
+                .as_ref()
+                .expect("dense_moe present")
+                .select_mla_splitk(bytes)
+                .expect("mla splitk verified");
+            let po_ref = self.mla_splitk_part_o.as_ref().expect("part_o present");
+            let ml_ref = self.mla_splitk_part_ml.as_ref().expect("part_ml present");
+            let s2_bufs = [
+                (po_ref, 0),
+                (ml_ref, 0),
+                (raw_bufs[3].buf, raw_bufs[3].offset as u64),
+                (raw_bufs[4].buf, raw_bufs[4].offset as u64),
+            ];
+            let cmd = self.active_cmd.as_mut().expect("active_cmd present");
+            dispatch_metal_packed_bytes(
+                cmd,
+                plan.reduce_pipe,
+                [n_heads, n_tokens, 1],
+                [128, 1, 1],
+                &s2_bufs,
+                &reduce_params,
+            )?;
+        }
+        if self.op_profile.is_some() {
+            let label = format!("mla_m4_32h_splitk[m={n_tokens},h={n_heads},ns={n_splits}]");
+            self.profile_flush(&label)?;
+        }
+        Ok(true)
+    }
+
     pub(super) fn try_launch_moe_dn_per_exp(
         &mut self,
         args: &KernelArgs<'_, MetalBuffer>,
@@ -505,6 +635,8 @@ impl MetalDecoderBackend {
             dirty_all: false,
             moe_dn_tmp: None,
             ihc_fused_scratch: None,
+            mla_splitk_part_o: None,
+            mla_splitk_part_ml: None,
             lc_argmax_part_v: None,
             lc_argmax_part_i: None,
             relu2_sparse_enabled: std::env::var("SIPHON_EXPERIMENTAL_RELU2_SPARSE").as_deref()
