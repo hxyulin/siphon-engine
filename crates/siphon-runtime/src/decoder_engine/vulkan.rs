@@ -1475,7 +1475,8 @@ mod tests {
             );
             let shaders = emit_canonical_decoder_vulkan_shaders(&bundle)
                 .unwrap_or_else(|e| panic!("emit Vulkan shaders for {label}: {e}"));
-            assert_eq!(shaders.len(), 12);
+            let expect_shaders = if label == "qwen3" { 13 } else { 12 };
+            assert_eq!(shaders.len(), expect_shaders);
             for (name, src) in &shaders {
                 let report = verify_lowered_source(LoweredBackend::Vulkan, name, src);
                 assert!(

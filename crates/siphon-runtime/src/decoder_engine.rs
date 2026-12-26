@@ -2573,7 +2573,17 @@ mod tests {
         }
 
         fn dflash_sliding_window(&self) -> Option<usize> {
-            self.dflash.map(|_| 8)
+            self.dflash.map(|_| {
+                self.spec
+                    .layers
+                    .iter()
+                    .filter_map(|l| match l.mixer {
+                        MixerSpec::GqaAttn { window, .. } => window,
+                        _ => None,
+                    })
+                    .min()
+                    .unwrap_or(2048)
+            })
         }
 
         fn set_dflash_ctx_len(&mut self, slot: usize, ctx_len: usize) {
