@@ -170,6 +170,8 @@ fn start_host_cache<B: siphon_runtime::decoder_engine::DecoderBackend>(
     }
     let config = HostCacheConfig {
         max_bytes: opts.host_cache,
+        ttl: (!opts.prefix_ttl.is_zero()).then_some(opts.prefix_ttl),
+        replica_count: opts.host_cache_replicas.max(1),
         ..HostCacheConfig::default()
     };
     if model.set_host_cache(Some(config)) {

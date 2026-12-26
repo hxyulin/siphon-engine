@@ -784,6 +784,7 @@ impl Cli {
                 prefix_entries,
                 prefix_ttl: Duration::from_secs(self.prefix_cache_ttl),
                 host_cache: self.host_cache,
+                host_cache_replicas: 1,
                 cache_dir: self.cache_dir,
                 disk_cache: self.disk_cache as u64,
                 disk_cache_ttl: Duration::from_secs(self.disk_cache_ttl),

@@ -543,21 +543,26 @@ pub(super) fn run_host_kv_and_attn_slices(
 }
 
 /// Returns `true` when `mixer` is a global NoPE weightless-QK `head_dim=128` attention layer
-/// eligible for unit-scale NVFP4 KV caching under `requested_kv`.
+/// with supported GQA sharing (`n_q / n_kv <= 16`) eligible for unit-scale NVFP4 KV caching
+/// under `requested_kv`.
 #[inline]
 #[must_use]
 pub(super) const fn is_layer_nvfp4_kv(mixer: &MixerSpec, requested_kv: DecoderKvMode) -> bool {
-    matches!(requested_kv, DecoderKvMode::Nvfp4)
-        && matches!(
-            mixer,
+    match (requested_kv, mixer) {
+        (
+            DecoderKvMode::Nvfp4,
             MixerSpec::GqaAttn {
+                n_q,
+                n_kv,
                 head_dim: 128,
                 window: None,
                 pos_enc: PosEncSpec::None,
                 qk_norm: QkNormSpec::Weightless { .. },
                 ..
-            }
-        )
+            },
+        ) => *n_kv > 0 && (*n_q / *n_kv) <= 16,
+        _ => false,
+    }
 }
 
 /// Maximum per-layer dimensions and KV-mode summary scanned once from a [`DecoderArchSpec`].

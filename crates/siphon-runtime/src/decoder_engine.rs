@@ -450,6 +450,11 @@ pub trait DecoderBackend {
         None
     }
 
+    /// Sliding-window size of an attached `DFlash-2` drafter, if known.
+    fn dflash_sliding_window(&self) -> Option<usize> {
+        None
+    }
+
     /// Attached `DFly2.1` KV-share / Index-share speculative drafter spec, if any.
     fn dfly2_spec(&self) -> Option<&siphon::Dfly2Spec> {
         None
@@ -816,14 +821,19 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
         let cap = capacity.max(min_window.unwrap_or(1));
         let max_batch = max_batch.clamp(1, backend.max_batch_limit().min(MAX_DECODER_LOGIT_ROWS));
         let slots = SharedKvSpanPool::new(max_batch, cap);
+        let swa_chunk_cap = if min_window.is_some() {
+            swa_window.min(siphon::SWA_RING_EXTRA + 1)
+        } else {
+            usize::MAX
+        };
         Ok(Self {
             backend,
             spec,
             capacity: cap,
             max_batch,
-            // Never exceed the SWA ring window in a single chunk so earlier tokens in the chunk
-            // cannot have their KV ring slots overwritten by later tokens in the same chunk.
-            max_chunk: max_chunk.min(swa_window).max(1),
+            // Never exceed the SWA ring's safe bulk-append slack (`window - 1 + chunk <= ring_cap`)
+            // so later tokens in a chunk cannot overwrite still-visible history for earlier tokens.
+            max_chunk: max_chunk.min(swa_chunk_cap).max(1),
             swa_window,
             has_mamba2,
             slots,
@@ -1002,8 +1012,15 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
     }
 
     /// How many live tokens a slot may hold and still be rewound in place.
-    const fn rewind_window(&self) -> usize {
-        if self.has_mamba2 { 0 } else { self.swa_window }
+    fn rewind_window(&self) -> usize {
+        if self.has_mamba2 {
+            return 0;
+        }
+        let mut w = self.swa_window;
+        if self.has_dflash() {
+            w = w.min(self.backend.dflash_sliding_window().unwrap_or(0));
+        }
+        w
     }
 
     fn capture_swa_snapshot_for_slot(&mut self, slot: usize) -> Result<()> {
@@ -1039,8 +1056,10 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
         self.slots[slot].swa_snaps.touch(idx);
         let snap_len = {
             let snap = self.slots[slot].swa_snaps.get(idx);
-            self.backend.restore_swa_snapshot_from_host(slot, snap)?;
-            snap.tokens.len()
+            let res = self.backend.restore_swa_snapshot_from_host(slot, snap);
+            let len = snap.tokens.len();
+            self.drop_failed(&[slot], res)?;
+            len
         };
         self.backend.set_dflash_ctx_len(slot, snap_len);
         self.slots[slot].truncate(snap_len);
@@ -1410,16 +1429,18 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
         );
         self.drop_failed(&[slot], done)?;
 
-        let outcome = if greedy {
-            let gpu_argmax = self.backend.read_argmax(blk_size)?;
-            verify_dflash2_greedy(&draft.draft_tokens, &gpu_argmax)
-        } else {
+        let outcome_res = if greedy {
             self.backend
-                .verify_dflash_stochastic(&draft, sampling, rng)?
+                .read_argmax(blk_size)
+                .map(|gpu_argmax| verify_dflash2_greedy(&draft.draft_tokens, &gpu_argmax))
+        } else {
+            self.backend.verify_dflash_stochastic(&draft, sampling, rng)
         };
+        let outcome = self.drop_failed(&[slot], outcome_res)?;
 
         let n_commit = outcome.committed_tokens;
-        self.backend.commit_dflash_context(slot, pos0, n_commit)?;
+        let committed = self.backend.commit_dflash_context(slot, pos0, n_commit);
+        self.drop_failed(&[slot], committed)?;
         self.slots[slot].pos += n_commit;
         self.slots[slot]
             .live_tokens
@@ -1494,7 +1515,8 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
             all_greedy,
         );
         self.drop_failed(slots, done)?;
-        self.backend.stash_dflash_taps(slots, &positions[..b])?;
+        let stashed = self.backend.stash_dflash_taps(slots, &positions[..b]);
+        self.drop_failed(slots, stashed)?;
 
         for (&s, &tok) in slots.iter().zip(tokens.iter()) {
             self.slots[s].pos += 1;
@@ -1675,8 +1697,8 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
     }
 
     /// Whether a prefix can only be reused through a snapshot once the slot has moved past it.
-    const fn needs_snapshots(&self) -> bool {
-        self.swa_window < usize::MAX || self.has_mamba2
+    fn needs_snapshots(&self) -> bool {
+        self.swa_window < usize::MAX || self.has_mamba2 || self.has_dflash()
     }
 
     /// Prefills the next chunk of `prefill`. Returns the logits after the last token once it is done.
@@ -1766,7 +1788,7 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
         let pos0 = self.slots[slot].pos;
         let global_base = self.slots[slot].global_base;
         let global_limit = self.slots[slot].global_limit();
-        self.backend.forward_chunk_with_vision(
+        let done = self.backend.forward_chunk_with_vision(
             tokens,
             DecoderKvAddressing::SingleSlot {
                 slot,
@@ -1778,10 +1800,11 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
             false,
             false,
             vision_spans,
-        )?;
+        );
+        self.drop_failed(&[slot], done)?;
         if self.has_dflash() {
-            self.backend
-                .commit_dflash_context(slot, pos0, tokens.len())?;
+            let committed = self.backend.commit_dflash_context(slot, pos0, tokens.len());
+            self.drop_failed(&[slot], committed)?;
         }
         self.slots[slot].pos += tokens.len();
         self.slots[slot].live_tokens.extend_from_slice(cache_key);
@@ -1838,7 +1861,9 @@ impl<B: DecoderBackend> BatchModel for GenericDecoderEngine<B> {
         media: &[BatchMedia<'_>],
         sampling: Self::Sampling,
     ) -> Result<(u32, f64, usize)> {
-        let res = self.prefill_slot_cached(slot, prompt, prompt, media, &[], sampling)?;
+        let key_owned = (!media.is_empty()).then(|| multimodal_cache_key(prompt, media));
+        let key = key_owned.as_deref().unwrap_or(prompt);
+        let res = self.prefill_slot_cached(slot, prompt, key, media, &[], sampling)?;
         Ok((res.first_token, res.vision_seconds, res.vision_cached))
     }
 
@@ -1978,6 +2003,30 @@ impl<B: DecoderBackend> BatchModel for GenericDecoderEngine<B> {
         }
         self.slots.release(slot);
     }
+}
+
+/// Builds an image-aware prefix cache key for `prefill_slot_multimodal` by replacing each image's
+/// placeholder positions with high-bit-tagged words derived from its SHA-256 content hash.
+pub(super) fn multimodal_cache_key(prompt: &[u32], media: &[BatchMedia<'_>]) -> Vec<u32> {
+    const KEY_BASE: u32 = 1 << 31;
+    let mut key = prompt.to_vec();
+    for item in media {
+        let words: [u32; 8] = std::array::from_fn(|i| {
+            u32::from_le_bytes(item.image.hash[i * 4..i * 4 + 4].try_into().unwrap())
+        });
+        let fold = words.iter().fold(0u32, |acc, &w| acc.rotate_left(5) ^ w);
+        let end = item
+            .offset
+            .saturating_add(item.image.tokens())
+            .min(key.len());
+        if item.offset < end {
+            for (k, id) in key[item.offset..end].iter_mut().enumerate() {
+                let w = words[k % words.len()] ^ fold.rotate_left((k & 31) as u32);
+                *id = KEY_BASE | (w & !KEY_BASE);
+            }
+        }
+    }
+    key
 }
 
 /// Applies exact QK-norm (None / Weightless / learned RMSNorm) + half-split RoPE (with
@@ -2521,6 +2570,10 @@ mod tests {
 
         fn dflash_spec(&self) -> Option<Dflash2Spec> {
             self.dflash
+        }
+
+        fn dflash_sliding_window(&self) -> Option<usize> {
+            self.dflash.map(|_| 8)
         }
 
         fn set_dflash_ctx_len(&mut self, slot: usize, ctx_len: usize) {

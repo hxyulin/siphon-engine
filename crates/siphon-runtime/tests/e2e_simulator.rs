@@ -1306,7 +1306,7 @@ fn dense_multi_backend_batch_prefix_and_rollback(model_type: &str, head_dim: usi
             siphon_runtime::decoder_engine::GenericVulkanDecoderModel::load(dir.path(), 128, 2)
                 .expect("load Vulkan");
         verify_backend_suite(
-            "qwen3/Vulkan",
+            &format!("{model_type}/Vulkan"),
             &mut vk,
             &prompt,
             &slot_a,
@@ -3666,6 +3666,7 @@ fn verify_host_cache<B: DecoderBackend>(
     let config = HostCacheConfig {
         max_bytes: Some(1 << 30),
         min_tokens: 2,
+        ..HostCacheConfig::default()
     };
     for (seed, &len) in (2..).zip(lengths) {
         let first = host_cache_prompt(seed, len);
@@ -3748,6 +3749,7 @@ fn verify_host_cache_budget<B: DecoderBackend>(
         assert!(engine.set_host_cache(Some(HostCacheConfig {
             max_bytes: Some(budget),
             min_tokens: 2,
+            ..HostCacheConfig::default()
         })));
         let mut cached = 0;
         for round in 0..3 {
@@ -3772,7 +3774,11 @@ fn simulator_host_cache_restores_the_live_state() {
     type Write = fn(&Path);
     let models: [(&str, Write, &[usize]); 4] = [
         ("gemma3", write_gemma3_sim_ckpt, &HOST_CACHE_LENGTHS),
-        ("qwen3", write_qwen3_sim_ckpt, &FEW_HOST_CACHE_LENGTHS),
+        (
+            "qwen3",
+            |p| write_qwen3_sim_ckpt(p, "qwen3", 128),
+            &FEW_HOST_CACHE_LENGTHS,
+        ),
         (
             "nemotron_h",
             write_nemotron_h_sim_ckpt,
@@ -3808,6 +3814,7 @@ fn simulator_host_cache_restores_the_live_state() {
     assert!(cpu.set_host_cache(Some(HostCacheConfig {
         max_bytes: Some(1 << 30),
         min_tokens: 2,
+        ..HostCacheConfig::default()
     })));
     host_cache_turn(&mut cpu, &host_cache_prompt(1, 200));
     host_cache_turn(&mut cpu, &host_cache_prompt(2, 200));
@@ -3855,5 +3862,70 @@ fn simulator_host_cache_restores_nvfp4_kv_and_the_drafter() {
                 .expect("load CUDA")
             });
         }
+    }
+}
+
+#[test]
+fn simulator_swa_prefill_matches_tokenwise_across_wraps() {
+    fn check<B: DecoderBackend>(
+        label: &str,
+        prompt: &[u32],
+        mut chunked: GenericDecoderEngine<B>,
+        mut stepwise: GenericDecoderEngine<B>,
+    ) {
+        let chunked_logits = chunked.prefill(prompt).expect("chunked prefill");
+        let mut step_logits = Vec::new();
+        for &tok in prompt {
+            step_logits = stepwise.step(tok).expect("stepwise decode");
+        }
+        let max_diff = chunked_logits
+            .iter()
+            .zip(&step_logits)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_diff < 5e-2,
+            "[{label}] SWA chunked vs tokenwise prefill diverged (max_diff={max_diff})"
+        );
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    write_gemma3_sim_ckpt(dir.path());
+    // Set sliding_window = 64 (> SWA_RING_EXTRA + 1 = 33) to catch ring overwrites during
+    // chunked prefill past `window` tokens.
+    let cfg_path = dir.path().join("config.json");
+    let cfg = fs::read_to_string(&cfg_path).expect("read config");
+    fs::write(
+        &cfg_path,
+        cfg.replace("\"sliding_window\": 4", "\"sliding_window\": 64"),
+    )
+    .expect("rewrite sliding_window");
+    let prompt: Vec<u32> = (0u32..140).map(|i| (i * 19 + 7) % 128).collect();
+
+    check(
+        "gemma3_w64/RustCpu",
+        &prompt,
+        GenericCpuDecoderModel::load(dir.path(), 256, 1).expect("load CPU"),
+        GenericCpuDecoderModel::load(dir.path(), 256, 1).expect("load CPU"),
+    );
+    #[cfg(target_os = "macos")]
+    check(
+        "gemma3_w64/Metal",
+        &prompt,
+        siphon_runtime::decoder_engine::GenericMetalDecoderModel::load(dir.path(), 256, 1)
+            .expect("load Metal"),
+        siphon_runtime::decoder_engine::GenericMetalDecoderModel::load(dir.path(), 256, 1)
+            .expect("load Metal"),
+    );
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    if cuda_available() {
+        check(
+            "gemma3_w64/CUDA",
+            &prompt,
+            siphon_runtime::decoder_engine::GenericCudaDecoderModel::load(dir.path(), 256, 1)
+                .expect("load CUDA"),
+            siphon_runtime::decoder_engine::GenericCudaDecoderModel::load(dir.path(), 256, 1)
+                .expect("load CUDA"),
+        );
     }
 }

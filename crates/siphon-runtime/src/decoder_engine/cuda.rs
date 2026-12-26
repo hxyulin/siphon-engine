@@ -1551,7 +1551,9 @@ impl CudaDecoderBackend {
         if loaded.dims.has_weighted_qk_rope_128 {
             extra_kernels.push("laminar_dflash_qk_norm_rope_kv_append");
         }
-        if loaded.dims.has_plain_rope_128 {
+        if loaded.dims.has_plain_rope_128
+            && siphon_kernels::CANONICAL_CORE_KERNEL_NAMES.contains(&"laminar_rope_kv_append_bf16")
+        {
             extra_kernels.push("laminar_rope_kv_append_bf16");
         }
         let selected = loaded.bundle_spec.selected_kernel_names();
@@ -1716,12 +1718,24 @@ mod tests {
             global_bases: &[0, 64],
             global_limits: &[64, 64],
         };
+        let has_rope = backend.driver.has_kernel(KernelId::RopeKvBf16);
+        let expect_gpu_qk = model_type != "llama" || has_rope;
         for layer in &backend.state.spec.layers {
             let siphon::MixerSpec::GqaAttn { ref pos_enc, .. } = layer.mixer else {
                 bail!("expected GQA");
             };
             let g = AttnGeom::from_mixer(&layer.mixer);
-            for (mode, want) in [(single, GqaPath::GpuSingle), (batched, GqaPath::GpuBatched)] {
+            let want_single = if expect_gpu_qk {
+                GqaPath::GpuSingle
+            } else {
+                GqaPath::Host { gpu_attn: true }
+            };
+            let want_batched = if expect_gpu_qk {
+                GqaPath::GpuBatched
+            } else {
+                GqaPath::Host { gpu_attn: true }
+            };
+            for (mode, want) in [(single, want_single), (batched, want_batched)] {
                 let has = |id| backend.driver.has_kernel(id);
                 let got = plan_gqa_path(&backend.driver.caps(), has, g, pos_enc, mode, false);
                 assert_eq!(got, want);

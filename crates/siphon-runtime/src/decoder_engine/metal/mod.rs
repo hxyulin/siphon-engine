@@ -682,6 +682,17 @@ mod tests {
             let direct = canonical_written_buf_mask(id.name());
             let cached = kernel_abi_buf_masks(id);
             assert_eq!(cached, direct, "cache mismatch for {id:?}");
+            // `RopeKvBf16` is optional until the pinned Laminar revision exports it.
+            if id == KernelId::RopeKvBf16
+                && !siphon_kernels::CANONICAL_CORE_KERNEL_NAMES.contains(&id.name())
+            {
+                assert!(
+                    cached.is_none(),
+                    "unexpected ABI mask for unexported optional kernel `{}`",
+                    id.name()
+                );
+                continue;
+            }
             let (read_mask, write_mask) = cached.unwrap_or_else(|| {
                 panic!(
                     "KernelId::{id:?} (`{}`) missing from laminar canonical_written_buf_mask",

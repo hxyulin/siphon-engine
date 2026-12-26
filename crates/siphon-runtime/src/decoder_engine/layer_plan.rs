@@ -607,11 +607,13 @@ pub(super) fn plan_gqa_path(
 ) -> GqaPath {
     let row_bytes = g.n_kv * g.head_dim * 2;
     let base_ok = |base: usize| g.window > 0 || caps.is_storage_offset_aligned(base * row_bytes);
-    let first_base = match kv_mode {
-        DecoderKvAddressing::SingleSlot { global_base, .. } => global_base,
-        DecoderKvAddressing::BatchedSlots { global_bases, .. } => global_bases[0],
+    let all_aligned = match kv_mode {
+        DecoderKvAddressing::SingleSlot { global_base, .. } => base_ok(global_base),
+        DecoderKvAddressing::BatchedSlots { global_bases, .. } => {
+            !global_bases.is_empty() && global_bases.iter().copied().all(base_ok)
+        }
     };
-    let gpu_attn = base_ok(first_base)
+    let gpu_attn = all_aligned
         && if caps.gpu_attn_exact_128 {
             g.head_dim == 128 && (g.n_q / g.n_kv) <= 16
         } else {
@@ -1059,5 +1061,58 @@ mod tests {
         assert_eq!((r.read, r.write), ([32..39, 0..0], [39..40, 0..3]));
         let r = host_kv_rows(3..4, 8, true, 40, true);
         assert_eq!((r.read, r.write), ([0..3, 0..0], [3..4, 0..0]));
+    }
+
+    #[test]
+    fn vulkan_alignment_checks_all_batched_bases_and_wide_mqa_rejects_nvfp4() {
+        let vk_caps = DriverCaps {
+            gpu_attn_exact_128: false,
+            max_gpu_attn_head_dim: 128,
+            min_storage_offset_align: 256,
+            ..DriverCaps::default()
+        };
+        let g = AttnGeom {
+            n_q: 4,
+            n_kv: 1,
+            head_dim: 64,
+            window: 0,
+            use_rope: 1,
+            rope_theta: 1e6,
+            qk_norm: QkNormSpec::RmsNorm {
+                norm_kind: NormKind::Standard,
+                eps: 1e-6,
+            },
+            output_gate: false,
+            scale: 1.0,
+        };
+        // row_bytes = 128; base 0 is 256-aligned, base 65 is misaligned by 128 bytes.
+        let mis = DecoderKvAddressing::BatchedSlots {
+            slots: &[0, 1],
+            positions: &[2, 4],
+            global_bases: &[0, 65],
+            global_limits: &[64, 64],
+        };
+        assert_eq!(
+            plan_gqa_path(&vk_caps, |_| false, g, &rope(1.0), mis, false),
+            GqaPath::Host { gpu_attn: false }
+        );
+        // Wide-sharing MQA (32:1) must not allocate NVFP4 KV because GPU attention rejects >16.
+        let mqa = siphon::MixerSpec::GqaAttn {
+            n_q: 32,
+            n_kv: 1,
+            head_dim: 128,
+            window: None,
+            pos_enc: PosEncSpec::None,
+            qk_norm: QkNormSpec::Weightless {
+                eps: 1e-6,
+                scale_factor: 1.0,
+            },
+            output_gate: false,
+            kv_enc: siphon::KvCacheEncSpec::Bf16,
+        };
+        assert!(!super::super::common::is_layer_nvfp4_kv(
+            &mqa,
+            siphon::DecoderKvMode::Nvfp4
+        ));
     }
 }

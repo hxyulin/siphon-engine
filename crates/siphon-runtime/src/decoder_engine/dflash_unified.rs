@@ -123,6 +123,14 @@ impl<B: DeviceBuffer> Dflash2UnifiedState<B> {
         max_chunk: usize,
         max_batch: usize,
     ) -> Result<Self> {
+        anyhow::ensure!(
+            !target_spec.has_mamba2()
+                && !target_spec
+                    .layers
+                    .iter()
+                    .any(|l| matches!(l.mixer, siphon::MixerSpec::Gdp { .. })),
+            "DFlash-2 speculative decoding is unsupported on recurrent (Mamba-2/GDP) targets because rejected draft tokens cannot be rolled back"
+        );
         let t0 = Instant::now();
         let caps = driver.caps();
         let cfg = MuseGlimmerDflashConfig::load_for_spec(dir, target_spec)?;

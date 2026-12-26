@@ -423,6 +423,8 @@ pub struct Options {
     /// Most bytes of host memory for conversations that lose their stream: 0 for none, `None` for
     /// an automatic budget.
     pub host_cache: Option<usize>,
+    /// Number of data-parallel replicas sharing the automatic host-cache budget (`>= 1`).
+    pub host_cache_replicas: usize,
     /// Where the host tier's entries would be saved. No engine reads it yet.
     pub cache_dir: Option<PathBuf>,
     /// Maximum bytes for an NVMe spillover tier in `cache_dir`. No engine reads it yet.
@@ -568,6 +570,7 @@ impl Options {
             prefix_entries: 1,
             prefix_ttl: std::time::Duration::from_secs(600),
             host_cache: None,
+            host_cache_replicas: 1,
             cache_dir: None,
             disk_cache: 0,
             disk_cache_ttl: std::time::Duration::from_secs(3600),
@@ -959,6 +962,7 @@ fn start_data_parallel(
                 let mut replica_opts = options.clone();
                 replica_opts.gpu_index = dev_ord;
                 replica_opts.host_cache = options.host_cache.map(|bytes| bytes / devices.len());
+                replica_opts.host_cache_replicas = devices.len().max(1);
                 replica_opts.devices.clear();
                 replica_opts.parallel = ParallelMode::Auto;
                 replica_opts.pp_peers.clear();

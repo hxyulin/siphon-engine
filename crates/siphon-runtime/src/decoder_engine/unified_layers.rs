@@ -905,9 +905,7 @@ impl<B: DeviceBuffer> DecoderState<B> {
             return self.launch_splitk_reduce(driver, q_off, q_bytes, rows, g, n_splits);
         }
 
-        let global_kv_cap = global_limit
-            .max(pos0 + rows)
-            .min(self.capacity.saturating_sub(global_base));
+        let global_kv_cap = global_limit.min(self.capacity.saturating_sub(global_base));
         let (kv_k, kv_v, kv_base, kv_cap, is_ring) = self.kv.resolve_bf16_gqa(
             local_l,
             slot,
@@ -1534,9 +1532,7 @@ impl<B: DeviceBuffer> DecoderState<B> {
             let q_bytes_len = rows_per_slice * q_w * 2;
             let kv_bytes_len = rows_per_slice * kv_w * 2;
 
-            let global_kv_cap = global_limit
-                .max(pos0 + rows_per_slice)
-                .min(self.capacity.saturating_sub(global_base));
+            let global_kv_cap = global_limit.min(self.capacity.saturating_sub(global_base));
             let (kv_k, kv_v, kv_base_bytes, kv_cap, is_ring) = self.kv.resolve_bf16_gqa(
                 local_l,
                 slot,

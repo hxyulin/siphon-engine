@@ -1011,11 +1011,22 @@ impl<D: DeviceDriver> LaminarDecoderBackend<D> {
     ) -> Result<()> {
         let driver = &mut self.driver;
         let st = &mut self.state;
+        ensure!(n_toks > 0, "forward_chunk requires at least one token");
         ensure!(
             n_toks <= st.max_chunk,
             "chunk length {n_toks} exceeds max_chunk {}",
             st.max_chunk
         );
+        let max_slots = st.last_anchor_hidden.len().max(1);
+        let max_window = st.swa_ring_cap.saturating_sub(siphon::SWA_RING_EXTRA);
+        validate_kv_addressing(
+            kv_mode,
+            n_toks,
+            max_slots,
+            st.capacity,
+            st.swa_ring_cap,
+            max_window,
+        )?;
         st.host_logits_valid = false;
         let h = st.spec.hidden;
         let caps = driver.caps();
@@ -1901,6 +1912,10 @@ impl<D: DeviceDriver> DecoderBackend for LaminarDecoderBackend<D> {
         self.state.dflash.as_ref().map(Dflash2UnifiedState::spec)
     }
 
+    fn dflash_sliding_window(&self) -> Option<usize> {
+        self.state.dflash.as_ref().map(|d| d.cfg.sliding_window)
+    }
+
     fn dfly2_spec(&self) -> Option<&siphon::Dfly2Spec> {
         self.state.dfly2.as_ref().map(|d| &d.spec)
     }
@@ -2320,5 +2335,80 @@ impl<D: DeviceDriver> DecoderBackend for LaminarDecoderBackend<D> {
         restore_global_kv_rows_from_host(planes, first, rows, stored, src, |src, buf, offset| {
             self.driver.copy_htod(src, buf, offset)
         })
+    }
+}
+
+/// Validates caller-provided KV addressing once before any kernel dispatch or graph replay.
+fn validate_kv_addressing(
+    kv_mode: DecoderKvAddressing<'_>,
+    n_toks: usize,
+    max_batch: usize,
+    capacity: usize,
+    swa_ring_cap: usize,
+    max_window: usize,
+) -> Result<()> {
+    let check_one = |slot: usize,
+                     pos0: usize,
+                     rows: usize,
+                     base: usize,
+                     limit: usize|
+     -> Result<()> {
+        ensure!(
+            slot < max_batch,
+            "KV slot {slot} out of bounds (max_batch={max_batch})"
+        );
+        let end = pos0.checked_add(rows).context("KV position overflow")?;
+        ensure!(
+            u32::try_from(end).is_ok(),
+            "KV position {end} exceeds u32 range"
+        );
+        ensure!(
+            end <= limit,
+            "KV reservation exhausted: end={end} > global_limit={limit}"
+        );
+        ensure!(
+            base <= capacity && end <= capacity - base,
+            "KV capacity exceeded: global_base={base}, end={end}, capacity={capacity}"
+        );
+        if swa_ring_cap > 0 {
+            ensure!(
+                rows <= swa_ring_cap,
+                "SWA chunk {rows} exceeds ring capacity {swa_ring_cap}"
+            );
+            if max_window > 0 && end > swa_ring_cap {
+                let max_safe = swa_ring_cap.saturating_sub(max_window.saturating_sub(1));
+                ensure!(
+                    rows <= max_safe,
+                    "SWA chunk {rows} exceeds safe ring slack {max_safe} (window={max_window}, ring_cap={swa_ring_cap})"
+                );
+            }
+        }
+        Ok(())
+    };
+    match kv_mode {
+        DecoderKvAddressing::SingleSlot {
+            slot,
+            pos0,
+            global_base,
+            global_limit,
+        } => check_one(slot, pos0, n_toks, global_base, global_limit),
+        DecoderKvAddressing::BatchedSlots {
+            slots,
+            positions,
+            global_bases,
+            global_limits,
+        } => {
+            ensure!(
+                slots.len() == n_toks
+                    && positions.len() == n_toks
+                    && global_bases.len() == n_toks
+                    && global_limits.len() == n_toks,
+                "BatchedSlots length mismatch for n_toks={n_toks}"
+            );
+            for i in 0..n_toks {
+                check_one(slots[i], positions[i], 1, global_bases[i], global_limits[i])?;
+            }
+            Ok(())
+        }
     }
 }

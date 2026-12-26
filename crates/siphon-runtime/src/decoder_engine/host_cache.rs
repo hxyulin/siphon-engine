@@ -12,7 +12,7 @@
 use std::{
     collections::HashSet,
     sync::{Arc, Weak},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context as _, Result, ensure};
@@ -33,11 +33,15 @@ const AUTO_MAX_BYTES: usize = 8 << 30;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HostCacheConfig {
     /// Most host memory it may hold. `None` allows a quarter of the memory that is free at the
-    /// time, at most 8 GiB.
+    /// time, at most 8 GiB across the process (divided equally across `replica_count`).
     pub max_bytes: Option<usize>,
     /// Shortest conversation worth keeping. An eighth of it is the smallest gain that is worth a
     /// copy.
     pub min_tokens: usize,
+    /// Optional idle expiry duration matching `--prefix-cache-ttl`.
+    pub ttl: Option<Duration>,
+    /// Number of data-parallel replicas sharing the automatic host-memory ceiling (`>= 1`).
+    pub replica_count: usize,
 }
 
 impl Default for HostCacheConfig {
@@ -45,6 +49,8 @@ impl Default for HostCacheConfig {
         Self {
             max_bytes: None,
             min_tokens: 512,
+            ttl: None,
+            replica_count: 1,
         }
     }
 }
@@ -60,6 +66,8 @@ struct SavedConversation {
     snaps: Vec<SwaPrefixSnapshot>,
     /// State after the last token, for models that have any besides the global KV rows.
     tail: Option<SwaPrefixSnapshot>,
+    /// Last insertion or reuse timestamp, used for TTL expiry.
+    last_used: Instant,
 }
 
 /// How much of a [`SavedConversation`] a prompt can use.
@@ -125,11 +133,40 @@ impl HostCache {
         self.config.min_tokens / 8
     }
 
-    /// The conversation that `key` can reuse most of.
-    fn best(&self, key: &[u32], max_len: usize, window: usize) -> Option<(usize, Reuse)> {
+    /// Drops entries that have been idle longer than `config.ttl`.
+    fn prune_expired(&mut self, now: Instant) {
+        let Some(ttl) = self.config.ttl else {
+            return;
+        };
+        self.saved
+            .retain(|c| now.saturating_duration_since(c.last_used) <= ttl);
+    }
+
+    /// Evicts least-recently-used entries until `used_bytes(held) <= budget`.
+    fn trim_to_budget(&mut self, held: Option<&SavedConversation>) {
+        let budget = self.budget();
+        let others: Vec<&SavedConversation> = held.into_iter().collect();
+        while !self.saved.is_empty() && self.used_bytes(&others) > budget {
+            self.saved.remove(0);
+        }
+    }
+
+    /// The conversation that `key` can reuse most of (ignoring expired entries).
+    fn best(
+        &self,
+        key: &[u32],
+        max_len: usize,
+        window: usize,
+        now: Instant,
+    ) -> Option<(usize, Reuse)> {
         self.saved
             .iter()
             .enumerate()
+            .filter(|(_, c)| {
+                self.config
+                    .ttl
+                    .is_none_or(|ttl| now.saturating_duration_since(c.last_used) <= ttl)
+            })
             .filter_map(|(i, c)| Some((i, c.reuse(key, max_len, window)?)))
             .max_by_key(|&(i, reuse)| (reuse.len, i))
     }
@@ -153,28 +190,44 @@ impl HostCache {
             .sum()
     }
 
-    /// Removes older saves of the conversation `tokens` and returns their snapshots that still
-    /// match. The reply after the last prompt of a save does not count: the next turn may leave its
-    /// reasoning out.
-    fn supersede(&mut self, tokens: &[u32]) -> Vec<SwaPrefixSnapshot> {
+    /// Removes older saves of the conversation `tokens` and returns only snapshots whose prefix
+    /// shares exact `Arc<KvChunk>` provenance with `inherited_chunks` (never mixing snapshots from
+    /// independent floating-point executions).
+    fn supersede(
+        &mut self,
+        tokens: &[u32],
+        inherited_chunks: &[Arc<KvChunk>],
+    ) -> Vec<SwaPrefixSnapshot> {
         let mut snaps = Vec::new();
         for i in (0..self.saved.len()).rev() {
             let old = &self.saved[i];
             let shared = common_prefix_len(&old.tokens, tokens);
             if shared + REPLY_HEADER_TOKENS >= old.prompt_len && shared * 2 >= old.tokens.len() {
                 let old = self.saved.remove(i);
-                let states = old.snaps.into_iter().chain(old.tail);
-                snaps.extend(states.filter(|s| s.tokens.len() <= shared));
+                let shared_chunk_rows = old
+                    .chunks
+                    .iter()
+                    .zip(inherited_chunks)
+                    .take_while(|(a, b)| Arc::ptr_eq(a, b))
+                    .map(|(c, _)| c.rows)
+                    .sum::<usize>();
+                let proven_len = shared.min(shared_chunk_rows);
+                if proven_len > 0 {
+                    let states = old.snaps.into_iter().chain(old.tail);
+                    snaps.extend(states.filter(|s| s.tokens.len() <= proven_len));
+                }
             }
         }
         snaps
     }
 
     fn budget(&self) -> usize {
-        self.config.max_bytes.unwrap_or_else(|| {
-            let free = available_memory_bytes().unwrap_or(0);
-            (self.used_bytes(&[]).saturating_add(free) / 4).min(AUTO_MAX_BYTES)
-        })
+        budget_for_available(
+            self.used_bytes(&[]),
+            available_memory_bytes(),
+            self.config.max_bytes,
+            self.config.replica_count,
+        )
     }
 }
 
@@ -226,12 +279,13 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
     /// conversation takes the slot that is cheapest to lose.
     pub(super) fn pick_slot_for(&self, free: &[usize], key: &[u32]) -> usize {
         let window = self.rewind_window();
+        let now = Instant::now();
         if let Some(host) = &self.host_cache
-            && let Some((_, saved)) = host.best(key, key.len().saturating_sub(1), window)
+            && let Some((_, saved)) = host.best(key, key.len().saturating_sub(1), window, now)
         {
             let live = free
                 .iter()
-                .map(|&slot| self.slots.plan_prefix_reuse(slot, key, window).len())
+                .map(|&slot| self.slots.feasible_prefix_reuse(slot, key, window))
                 .max()
                 .unwrap_or(0);
             if saved.len >= live + host.min_gain() {
@@ -252,8 +306,11 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
     /// slot itself can reuse. Hand it to [`Self::restore_saved`] or [`Self::put_back`].
     pub(super) fn take_saved(&mut self, key: &[u32], live: usize) -> Option<TakenConversation> {
         let window = self.rewind_window();
+        let now = Instant::now();
         let host = self.host_cache.as_mut()?;
-        let (index, reuse) = host.best(key, key.len().saturating_sub(1), window)?;
+        host.prune_expired(now);
+        host.trim_to_budget(None);
+        let (index, reuse) = host.best(key, key.len().saturating_sub(1), window, now)?;
         (reuse.len >= live + host.min_gain()).then(|| TakenConversation {
             saved: host.saved.remove(index),
             reuse,
@@ -262,7 +319,8 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
 
     /// Returns a conversation from [`Self::take_saved`] to the pool as the most recently used.
     pub(super) fn put_back(&mut self, taken: Option<TakenConversation>) {
-        if let (Some(host), Some(taken)) = (&mut self.host_cache, taken) {
+        if let (Some(host), Some(mut taken)) = (&mut self.host_cache, taken) {
+            taken.saved.last_used = Instant::now();
             host.saved.push(taken.saved);
         }
     }
@@ -361,6 +419,10 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
     }
 
     /// Copies `conversation` into the pool. Returns `false` if it is not worth it or does not fit.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "validates TTL/budget, merges provenance-matched snapshots, copies new KV chunks, and updates slot handles"
+    )]
     fn save(
         &mut self,
         conversation: EvictedConversation,
@@ -368,9 +430,12 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
     ) -> Result<bool> {
         let window = self.rewind_window();
         let layout = self.state_layout(conversation.slot);
+        let now = Instant::now();
         let Some(host) = self.host_cache.as_mut() else {
             return Ok(false);
         };
+        host.prune_expired(now);
+        host.trim_to_budget(held);
         let EvictedConversation {
             slot,
             global_base,
@@ -388,10 +453,11 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
         {
             return Ok(false);
         }
-        if let Some((i, reuse)) = host.best(&tokens, len, window)
+        if let Some((i, reuse)) = host.best(&tokens, len, window, now)
             && covers(reuse)
         {
-            let saved = host.saved.remove(i);
+            let mut saved = host.saved.remove(i);
+            saved.last_used = now;
             host.saved.push(saved);
             return Ok(false);
         }
@@ -416,9 +482,11 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
         }
 
         // Holds the chunks that an older save shares with this one, before that save goes.
-        let chunks: Vec<Arc<KvChunk>> = host_chunks.iter().map_while(Weak::upgrade).collect();
+        let mut chunks: Vec<Arc<KvChunk>> = host_chunks.iter().map_while(Weak::upgrade).collect();
+        let max_full_chunks = len / KV_CHUNK_ROWS;
+        chunks.truncate(max_full_chunks);
         snaps.retain(|s| tokens.starts_with(&s.tokens));
-        snaps.extend(host.supersede(&tokens));
+        snaps.extend(host.supersede(&tokens, &chunks));
         snaps.sort_by_key(|s| s.tokens.len());
         snaps.dedup_by_key(|s| s.tokens.len());
         let tail = snaps.pop_if(|s| s.tokens.len() == len);
@@ -429,7 +497,7 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
             snaps.remove(0);
         }
         let copied = chunks.len() * KV_CHUNK_ROWS;
-        let mut new_bytes = (len - copied) * position_bytes;
+        let mut new_bytes = len.saturating_sub(copied) * position_bytes;
         if tail.is_none() {
             new_bytes += state_bytes;
         }
@@ -439,6 +507,7 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
             chunks,
             snaps,
             tail,
+            last_used: now,
         };
         let others: Vec<&SavedConversation> = held.into_iter().chain([&new]).collect();
         while !host.saved.is_empty() && host.used_bytes(&others) + new_bytes > budget {
@@ -579,22 +648,62 @@ fn available_memory_bytes() -> Option<usize> {
     usize::try_from(total / 100 * u64::from(percent.min(100))).ok()
 }
 
-/// Host memory that new allocations can use without swapping, inside this process's cgroup.
+/// Pure budget calculation for a given pool usage, probed available memory, explicit cap, and
+/// data-parallel replica count.
+fn budget_for_available(
+    used_bytes: usize,
+    available_bytes: Option<usize>,
+    max_bytes: Option<usize>,
+    replica_count: usize,
+) -> usize {
+    if let Some(explicit) = max_bytes {
+        return explicit;
+    }
+    let free = available_bytes.unwrap_or(0);
+    let aggregate = (used_bytes.saturating_add(free) / 4).min(AUTO_MAX_BYTES);
+    aggregate / replica_count.max(1)
+}
+
+/// Host memory that new allocations can use without swapping, inside this process's cgroup and
+/// ancestor cgroups.
 #[cfg(not(target_os = "macos"))]
 fn available_memory_bytes() -> Option<usize> {
-    let free = siphon::models::qwen4::available_host_ram_bytes()?;
-    let read = |file: &str| -> Option<usize> {
-        std::fs::read_to_string(format!("/sys/fs/cgroup/{file}"))
+    let mut best = siphon::models::qwen4::available_host_ram_bytes()?;
+    let read_dir = |dir: &std::path::Path| -> Option<usize> {
+        let max: usize = std::fs::read_to_string(dir.join("memory.max"))
             .ok()?
             .trim()
             .parse()
-            .ok()
+            .ok()?;
+        let current: usize = std::fs::read_to_string(dir.join("memory.current"))
+            .ok()?
+            .trim()
+            .parse()
+            .ok()?;
+        Some(max.saturating_sub(current))
     };
-    // `memory.max` reads "max" without a limit.
-    let in_cgroup = read("memory.max")
-        .zip(read("memory.current"))
-        .map(|(max, current)| max.saturating_sub(current));
-    Some(in_cgroup.map_or(free, |left| left.min(free)))
+    let root = std::path::Path::new("/sys/fs/cgroup");
+    if let Some(left) = read_dir(root) {
+        best = best.min(left);
+    }
+    if let Ok(proc_cg) = std::fs::read_to_string("/proc/self/cgroup") {
+        for line in proc_cg.lines() {
+            let Some(rel) = line.strip_prefix("0::/") else {
+                continue;
+            };
+            let mut cur = root.join(rel);
+            while cur.starts_with(root) && cur != root {
+                if let Some(left) = read_dir(&cur) {
+                    best = best.min(left);
+                }
+                let Some(parent) = cur.parent() else {
+                    break;
+                };
+                cur = parent.to_path_buf();
+            }
+        }
+    }
+    Some(best)
 }
 
 #[cfg(test)]
@@ -635,6 +744,7 @@ mod tests {
         assert!(engine.set_host_cache(Some(HostCacheConfig {
             max_bytes: Some(max_bytes),
             min_tokens: 16,
+            ..HostCacheConfig::default()
         })));
         engine
     }
@@ -836,9 +946,151 @@ mod tests {
 
     #[test]
     fn the_automatic_budget_is_bounded() {
-        assert!(available_memory_bytes().is_some_and(|bytes| bytes > 1 << 20));
-        let mut engine = engine(1, 0);
-        assert!(engine.set_host_cache(Some(HostCacheConfig::default())));
-        assert!((1..=AUTO_MAX_BYTES).contains(&engine.host_cache_budget()));
+        assert_eq!(budget_for_available(0, None, None, 1), 0);
+        assert_eq!(budget_for_available(0, Some(0), None, 1), 0);
+        assert_eq!(budget_for_available(0, Some(4 << 30), None, 1), 1 << 30);
+        assert_eq!(
+            budget_for_available(0, Some(64 << 30), None, 1),
+            AUTO_MAX_BYTES
+        );
+        assert_eq!(
+            budget_for_available(0, Some(64 << 30), None, 4),
+            AUTO_MAX_BYTES / 4
+        );
+        assert_eq!(budget_for_available(0, Some(0), Some(1234), 4), 1234);
+    }
+
+    #[test]
+    fn verify_target_rollback_across_chunk_boundary_drops_stale_chunks() {
+        use crate::spec_session::VerifyTarget as _;
+
+        // Global-GQA model (no sliding window, no drafter): rewind happens in place, so
+        // VerifyTarget::rollback_to must truncate `host_chunks` via `rollback_slot`.
+        let spec = DecoderArchSpec::from_hf_config_str(
+            r#"{
+                "model_type": "qwen3",
+                "hidden_size": 128,
+                "intermediate_size": 256,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 32,
+                "vocab_size": 64
+            }"#,
+        )
+        .unwrap();
+        let backend = MockDecoderBackend::with_dflash(spec, 1, None);
+        let mut engine = GenericDecoderEngine::from_backend(backend, 4096, 1, 64).unwrap();
+        assert!(engine.set_host_cache(Some(HostCacheConfig {
+            max_bytes: Some(1 << 20),
+            min_tokens: 16,
+            ..HostCacheConfig::default()
+        })));
+        let a = prompt(1, 2 * KV_CHUNK_ROWS);
+        let b = prompt(2, 100);
+        run(&mut engine, &a);
+        run(&mut engine, &b);
+        // Restore `a` into slot 0, then advance by 1 token.
+        let mut a_ext = a.clone();
+        a_ext.push(7);
+        engine
+            .prefill_slot_cached(0, &a_ext, &a_ext, &[], &[], greedy())
+            .unwrap();
+        // Roll back across the second chunk boundary via VerifyTarget::rollback_to.
+        engine.rollback_to(KV_CHUNK_ROWS + 100).unwrap();
+        assert_eq!(
+            engine.slots[0].host_chunks.len(),
+            1,
+            "second chunk must be dropped on rollback"
+        );
+        // Write a different continuation past 2*KV_CHUNK_ROWS, evict, and restore.
+        let mut alt = a[..KV_CHUNK_ROWS + 100].to_vec();
+        alt.extend(prompt(9, KV_CHUNK_ROWS));
+        engine
+            .prefill_slot_cached(0, &alt, &alt, &[], &[], greedy())
+            .unwrap();
+        engine.release_slot(0);
+        run(&mut engine, &b);
+        let mut alt_next = alt.clone();
+        alt_next.push(11);
+        let cached = run(&mut engine, &alt_next);
+        assert_eq!(cached, alt.len());
+        let base = engine.slots[0].global_base;
+        assert_eq!(
+            engine.backend().global[base..base + alt.len()],
+            alt,
+            "restored continuation must not contain stale pre-rollback chunk rows"
+        );
+    }
+
+    #[test]
+    fn expired_host_entries_are_dropped_by_ttl() {
+        let mut engine = engine(1, 1 << 20);
+        assert!(engine.set_host_cache(Some(HostCacheConfig {
+            max_bytes: Some(1 << 20),
+            min_tokens: 16,
+            ttl: Some(Duration::from_secs(10)),
+            replica_count: 1,
+        })));
+        let (a, b) = (prompt(1, 100), prompt(2, 100));
+        run(&mut engine, &a);
+        run(&mut engine, &b);
+        let host = engine.host_cache.as_mut().unwrap();
+        assert_eq!(host.saved.len(), 1);
+        host.saved[0].last_used = Instant::now().checked_sub(Duration::from_secs(20)).unwrap();
+        assert_eq!(run(&mut engine, &a), 0, "expired host entry must not hit");
+    }
+
+    #[test]
+    fn multimodal_convenience_api_keys_distinct_images_separately() {
+        use siphon::{BatchMedia, vision::PreparedImage};
+
+        let mut engine = engine(1, 1 << 20);
+        let placeholder_prompt = prompt(1, 40);
+        let img_a = PreparedImage {
+            grid: [1, 4, 4],
+            patches: vec![0.0; 16 * 1200],
+            hash: [0x11; 32],
+        };
+        let img_b = PreparedImage {
+            grid: [1, 4, 4],
+            patches: vec![0.0; 16 * 1200],
+            hash: [0x22; 32],
+        };
+        let key_a = super::super::multimodal_cache_key(
+            &placeholder_prompt,
+            &[BatchMedia {
+                offset: 8,
+                image: &img_a,
+            }],
+        );
+        let key_b = super::super::multimodal_cache_key(
+            &placeholder_prompt,
+            &[BatchMedia {
+                offset: 8,
+                image: &img_b,
+            }],
+        );
+        assert_ne!(key_a, key_b);
+        assert_eq!(key_a[..8], key_b[..8]);
+        assert_ne!(key_a[8..12], key_b[8..12]);
+        assert_eq!(key_a[12..], key_b[12..]);
+
+        // Evict image A to host cache and ensure image B cannot reuse past offset 8.
+        let side = prompt(9, 40);
+        engine
+            .prefill_slot_cached(0, &placeholder_prompt, &key_a, &[], &[], greedy())
+            .unwrap();
+        engine.release_slot(0);
+        run(&mut engine, &side);
+        let res_b = engine
+            .prefill_slot_cached(0, &placeholder_prompt, &key_b, &[], &[], greedy())
+            .unwrap();
+        engine.release_slot(0);
+        assert!(
+            res_b.cached_tokens <= 8,
+            "image B reused {} tokens from image A",
+            res_b.cached_tokens
+        );
     }
 }

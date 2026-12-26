@@ -928,22 +928,36 @@ impl SharedKvSpanPool {
         });
     }
 
+    /// Number of live cached tokens `slot` can reuse in place for `cache_key` without displacing
+    /// another active slot's global KV span.
+    #[must_use]
+    pub fn feasible_prefix_reuse(
+        &self,
+        slot: usize,
+        cache_key: &[u32],
+        swa_window: usize,
+    ) -> usize {
+        let base = self.slots[slot].global_base;
+        let active = self.other_active_intervals(slot, Some(32));
+        if self.span_is_free(base, base + cache_key.len(), &active) {
+            self.plan_prefix_reuse(slot, cache_key, swa_window).len()
+        } else {
+            0
+        }
+    }
+
     /// Picks the slot of `free` (not empty) for a prompt with key `cache_key`: the one that holds
     /// its conversation, else an empty one, else the one whose conversation is cheapest to lose.
     #[must_use]
     pub fn pick_slot(&self, free: &[usize], cache_key: &[u32], swa_window: usize) -> usize {
-        let reusable = |slot: usize| {
-            let base = self.slots[slot].global_base;
-            let active = self.other_active_intervals(slot, Some(32));
-            if self.span_is_free(base, base + cache_key.len(), &active) {
-                self.plan_prefix_reuse(slot, cache_key, swa_window).len()
-            } else {
-                0
-            }
-        };
         let warm = free
             .iter()
-            .map(|&slot| (reusable(slot), slot))
+            .map(|&slot| {
+                (
+                    self.feasible_prefix_reuse(slot, cache_key, swa_window),
+                    slot,
+                )
+            })
             .max_by_key(|&(reuse, slot)| (reuse, Reverse(slot)));
         // Conversations often share only a system prompt. Overwriting one is worth it if the shared
         // part is at least half of its last prompt. The reply after that prompt does not count: the

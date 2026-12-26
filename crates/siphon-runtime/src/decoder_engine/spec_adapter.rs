@@ -121,20 +121,7 @@ impl<B: DecoderBackend> VerifyTarget for GenericDecoderEngine<B> {
     }
 
     fn rollback_to(&mut self, new_pos: usize) -> Result<()> {
-        let cur_pos = self.slots[0].pos;
-        ensure!(
-            new_pos <= cur_pos,
-            "VerifyTarget::rollback_to: new_pos {new_pos} > current pos {cur_pos}"
-        );
-        if new_pos == cur_pos {
-            return Ok(());
-        }
-        if cur_pos > self.rewind_window() {
-            self.backend.rollback_slot(0, new_pos)?;
-        }
-        self.slots[0].pos = new_pos;
-        self.slots[0].live_tokens.truncate(new_pos);
-        Ok(())
+        self.rollback_slot(0, new_pos)
     }
 }
 
