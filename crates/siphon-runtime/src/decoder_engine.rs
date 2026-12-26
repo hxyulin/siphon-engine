@@ -27,6 +27,7 @@ mod dfly2_cpu;
 mod dfly2_unified;
 mod driver;
 mod dsv41_bridge;
+mod host_cache;
 mod hy41_cpu;
 mod hy41_cpu_moe;
 mod hy41_engram;
@@ -67,6 +68,8 @@ use siphon::{
     vision::PreparedImage,
 };
 
+use self::host_cache::HostCache;
+pub use self::host_cache::HostCacheConfig;
 use crate::{
     dflash2_generic::{
         Dflash2DraftStep, Dflash2Spec, Dflash2Stats, Dflash2VerifyOutcome, verify_dflash2_greedy,
@@ -710,6 +713,35 @@ pub trait DecoderBackend {
         Ok(())
     }
 
+    /// Bytes per token position of every global KV plane, or `None` if the backend cannot copy a
+    /// slot's whole state to host memory and back. A backend that returns `Some` keeps no per-slot
+    /// state besides these planes and what [`SwaPrefixSnapshot`] holds.
+    fn global_kv_row_bytes(&mut self) -> Option<Vec<usize>> {
+        None
+    }
+
+    /// Copies global KV rows `first..first + rows` of every plane into `dst`, plane after plane.
+    fn copy_global_kv_to_host(
+        &mut self,
+        _first: usize,
+        _rows: usize,
+        _dst: &mut [u8],
+    ) -> Result<()> {
+        bail!("the {} backend has no host cache", self.backend_name())
+    }
+
+    /// Copies the first `rows` of the `stored` rows in `src`, as [`Self::copy_global_kv_to_host`]
+    /// wrote them, to global KV rows `first..first + rows`.
+    fn restore_global_kv_from_host(
+        &mut self,
+        _first: usize,
+        _rows: usize,
+        _stored: usize,
+        _src: &[u8],
+    ) -> Result<()> {
+        bail!("the {} backend has no host cache", self.backend_name())
+    }
+
     /// Optional hint to prefetch external Engram / n-gram lookup embeddings for upcoming `tokens`.
     fn prefetch_engram_tokens(&mut self, _tokens: &[u32]) {}
 
@@ -752,6 +784,7 @@ pub struct GenericDecoderEngine<B: DecoderBackend> {
     slots: SharedKvSpanPool,
     prefills: Vec<Option<UnfinishedPrefill<B::VisionSpan>>>,
     dflash_stats: Dflash2Stats,
+    host_cache: Option<HostCache>,
 }
 
 impl<B: DecoderBackend> GenericDecoderEngine<B> {
@@ -796,6 +829,7 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
             slots,
             prefills: (0..max_batch).map(|_| None).collect(),
             dflash_stats: Dflash2Stats::default(),
+            host_cache: None,
         })
     }
 
@@ -912,6 +946,17 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
         self.backend.on_slot_reset(slot);
     }
 
+    /// Empties `slots` if their forward pass failed: it may have overwritten part of their state,
+    /// so neither the next prompt nor the host cache may reuse it.
+    fn drop_failed<T>(&mut self, slots: &[usize], result: Result<T>) -> Result<T> {
+        if result.is_err() {
+            for &slot in slots {
+                self.reset_slot(slot);
+            }
+        }
+        result
+    }
+
     /// Rolls back `slot` to logical token position `to_pos` (`<= current pos`).
     ///
     /// For global-KV-only architectures (or SWA architectures where `pos <= swa_window`),
@@ -932,14 +977,12 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
             return Ok(());
         }
         if cur_pos <= self.rewind_window() {
-            self.slots[slot].pos = to_pos;
-            self.slots[slot].live_tokens.truncate(to_pos);
+            self.slots[slot].truncate(to_pos);
             self.backend.set_dflash_ctx_len(slot, to_pos);
             Ok(())
         } else {
             self.backend.rollback_slot(slot, to_pos)?;
-            self.slots[slot].pos = to_pos;
-            self.slots[slot].live_tokens.truncate(to_pos);
+            self.slots[slot].truncate(to_pos);
             self.backend.set_dflash_ctx_len(slot, to_pos);
             Ok(())
         }
@@ -1000,15 +1043,14 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
             snap.tokens.len()
         };
         self.backend.set_dflash_ctx_len(slot, snap_len);
-        self.slots[slot].pos = snap_len;
-        self.slots[slot].live_tokens.truncate(snap_len);
+        self.slots[slot].truncate(snap_len);
         Ok(snap_len)
     }
 
     /// Prefills `tokens` in chunks on slot 0 and returns the last token's FP32 logits (`[vocab]`).
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
         ensure!(!tokens.is_empty(), "prefill requires at least one token");
-        self.slots.ensure_slot_growth(0, tokens.len())?;
+        self.grow_slot(0, tokens.len())?;
         self.slots[0].active = true;
         let chunks = tokens.len().div_ceil(self.max_chunk);
         if chunks > 1 && !self.has_dflash() {
@@ -1044,7 +1086,7 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
     /// (`[tokens.len() * vocab]`).
     pub fn prefill_all_logits(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
         ensure!(!tokens.is_empty(), "prefill requires at least one token");
-        self.slots.ensure_slot_growth(0, tokens.len())?;
+        self.grow_slot(0, tokens.len())?;
         self.slots[0].active = true;
         let v = self.spec.vocab;
         let logit_chunk = self.max_chunk.min(MAX_DECODER_LOGIT_ROWS);
@@ -1094,7 +1136,7 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
             mask.len(),
             tokens.len()
         );
-        self.slots.ensure_slot_growth(0, tokens.len())?;
+        self.grow_slot(0, tokens.len())?;
         self.slots[0].active = true;
         let v = self.spec.vocab;
         let logit_chunk = self.max_chunk.min(MAX_DECODER_LOGIT_ROWS);
@@ -1136,7 +1178,7 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
 
     /// Runs a single decode step on slot 0 and returns FP32 logits (`[vocab]`).
     pub fn step(&mut self, token: u32) -> Result<Vec<f32>> {
-        self.slots.ensure_slot_growth(0, 1)?;
+        self.grow_slot(0, 1)?;
         let pos0 = self.slots[0].pos;
         let global_base = self.slots[0].global_base;
         let global_limit = self.slots[0].global_limit();
@@ -1162,7 +1204,7 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
 
     /// Runs a single greedy decode step on slot 0 returning the argmax token ID.
     pub fn step_greedy(&mut self, token: u32) -> Result<u32> {
-        self.slots.ensure_slot_growth(0, 1)?;
+        self.grow_slot(0, 1)?;
         let pos0 = self.slots[0].pos;
         let global_base = self.slots[0].global_base;
         let global_limit = self.slots[0].global_limit();
@@ -1248,7 +1290,7 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
             pos0 > 0,
             "step_dfly2_slot requires a prefilled context (pos0 > 0)"
         );
-        self.slots.ensure_slot_growth(slot, blk_size)?;
+        self.grow_slot(slot, blk_size)?;
         let global_base = self.slots[slot].global_base;
         let global_limit = self.slots[slot].global_limit();
         let greedy = sampling.temperature <= 0.0;
@@ -1267,7 +1309,7 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
         verify_toks.extend_from_slice(&draft.draft_tokens);
         let verify_len = verify_toks.len();
 
-        self.backend.forward_chunk(
+        let done = self.backend.forward_chunk(
             &verify_toks,
             DecoderKvAddressing::SingleSlot {
                 slot,
@@ -1278,7 +1320,8 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
             true,
             true,
             greedy,
-        )?;
+        );
+        self.drop_failed(&[slot], done)?;
         let outcome = if greedy {
             let target_argmax = self.backend.read_argmax(verify_len)?;
             verify_dflash2_greedy(&draft.draft_tokens, &target_argmax)
@@ -1334,7 +1377,7 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
         };
         let blk_size = spec.block_size;
 
-        if self.slots.ensure_slot_growth(slot, blk_size).is_err() {
+        if self.grow_slot(slot, blk_size).is_err() {
             self.slots[slot].rng_state = *rng;
             let emitted = self.step_batch_tokens(&[slot], &[anchor_tok], &[*sampling])?;
             *rng = self.slots[slot].rng_state;
@@ -1353,7 +1396,7 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
         let global_base = self.slots[slot].global_base;
         let global_limit = self.slots[slot].global_limit();
         let greedy = sampling.temperature <= 0.0;
-        self.backend.forward_chunk(
+        let done = self.backend.forward_chunk(
             &verify_toks,
             DecoderKvAddressing::SingleSlot {
                 slot,
@@ -1364,7 +1407,8 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
             true,
             true,
             greedy,
-        )?;
+        );
+        self.drop_failed(&[slot], done)?;
 
         let outcome = if greedy {
             let gpu_argmax = self.backend.read_argmax(blk_size)?;
@@ -1423,7 +1467,7 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
                 "slot {s} out of bounds (max_batch={})",
                 self.max_batch
             );
-            self.slots.ensure_slot_growth(s, 1)?;
+            self.grow_slot(s, 1)?;
         }
 
         let b = slots.len();
@@ -1437,7 +1481,7 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
         }
 
         let all_greedy = samplings.iter().all(|s| s.is_greedy());
-        self.backend.forward_chunk(
+        let done = self.backend.forward_chunk(
             tokens,
             DecoderKvAddressing::BatchedSlots {
                 slots,
@@ -1448,7 +1492,8 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
             true,
             true,
             all_greedy,
-        )?;
+        );
+        self.drop_failed(slots, done)?;
         self.backend.stash_dflash_taps(slots, &positions[..b])?;
 
         for (&s, &tok) in slots.iter().zip(tokens.iter()) {
@@ -1572,16 +1617,31 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
             self.capacity
         );
 
-        let plan = self
+        let window = self.rewind_window();
+        let mut plan = self.slots.plan_prefix_reuse(slot, cache_key, window);
+        let saved = self.take_saved(cache_key, plan.len());
+        if saved.is_some() {
+            plan = PrefixReusePlan::Reset;
+        }
+        let held_prompt = self.slots[slot].held_prompt_len();
+        let reserved = self
             .slots
-            .plan_prefix_reuse(slot, cache_key, self.rewind_window());
-        let preserved = self
-            .slots
-            .reserve_slot_global_span(slot, tokens.len(), plan.len())?;
+            .reserve_slot_global_span(slot, tokens.len(), plan.len());
+        let preserved = match reserved {
+            Ok(preserved) => preserved,
+            Err(e) => {
+                self.put_back(saved);
+                return Err(e);
+            }
+        };
+        if preserved && self.worth_saving(held_prompt.saturating_sub(plan.len())) {
+            self.slots.evict_past(slot, plan.len(), held_prompt);
+            plan = self.slots.plan_prefix_reuse(slot, cache_key, window);
+        }
+        self.save_evicted(saved.as_ref());
         let cached_tokens = match plan {
             PrefixReusePlan::Live(live_usable) if preserved => {
-                self.slots[slot].pos = live_usable;
-                self.slots[slot].live_tokens.truncate(live_usable);
+                self.slots[slot].truncate(live_usable);
                 self.backend.set_dflash_ctx_len(slot, live_usable);
                 live_usable
             }
@@ -1591,7 +1651,10 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
             _ => {
                 self.backend.set_dflash_ctx_len(slot, 0);
                 self.backend.on_slot_reset(slot);
-                0
+                // The slot's own conversation may be among the saved ones, if it had to move.
+                saved
+                    .or_else(|| self.take_saved(cache_key, 0))
+                    .map_or(0, |saved| self.restore_saved(slot, saved))
             }
         };
 
@@ -1832,7 +1895,7 @@ impl<B: DecoderBackend> BatchModel for GenericDecoderEngine<B> {
             }
             done => {
                 self.drop_vision(&mut prefill);
-                done?.unwrap_or_default()
+                self.drop_failed(&[slot], done)?.unwrap_or_default()
             }
         };
         let first_token =
@@ -1874,7 +1937,7 @@ impl<B: DecoderBackend> BatchModel for GenericDecoderEngine<B> {
         let mut rng = self.slots[slot].rng_state;
         let round = if self.has_dfly2() {
             let blk = self.backend.dfly2_spec().map_or(2, |s| s.block_size);
-            if self.slots[slot].pos == 0 || self.slots.ensure_slot_growth(slot, blk).is_err() {
+            if self.slots[slot].pos == 0 || self.grow_slot(slot, blk).is_err() {
                 let toks = self.step_batch_tokens(&[slot], &[token], &[sampling])?;
                 return Ok(SpecStepOutput {
                     tokens: toks,
@@ -1906,7 +1969,7 @@ impl<B: DecoderBackend> BatchModel for GenericDecoderEngine<B> {
     }
 
     fn pick_slot(&self, free: &[usize], key: &[u32]) -> usize {
-        self.slots.pick_slot(free, key, self.rewind_window())
+        self.pick_slot_for(free, key)
     }
 
     fn release_slot(&mut self, slot: usize) {
@@ -2368,18 +2431,24 @@ mod tests {
     use crate::kv_pool::MAX_SWA_SNAPSHOTS;
 
     /// Deterministic CPU-only mock [`DecoderBackend`] driven by any [`DecoderArchSpec`].
-    struct MockDecoderBackend {
+    pub(super) struct MockDecoderBackend {
         spec: DecoderArchSpec,
         max_batch: usize,
         has_swa: bool,
-        slot_swa_state: Vec<Vec<u8>>,
+        pub(super) slot_swa_state: Vec<Vec<u8>>,
         dflash: Option<Dflash2Spec>,
-        dflash_ctx_len: Vec<usize>,
+        pub(super) dflash_ctx_len: Vec<usize>,
         dflash_state: Vec<[u8; 16]>,
         scripted_drafts: Vec<u32>,
         forward_chunks: Vec<usize>,
         logits: Vec<f32>,
         argmax_ids: Vec<u32>,
+        /// Token written to each global KV row.
+        pub(super) global: Vec<u32>,
+        /// Makes copies to or from host memory fail.
+        pub(super) fail_copies: bool,
+        /// Makes forward passes fail.
+        pub(super) fail_forward: bool,
     }
 
     impl MockDecoderBackend {
@@ -2387,7 +2456,7 @@ mod tests {
             Self::with_dflash(spec, max_batch, None)
         }
 
-        fn with_dflash(
+        pub(super) fn with_dflash(
             spec: DecoderArchSpec,
             max_batch: usize,
             dflash: Option<Dflash2Spec>,
@@ -2413,6 +2482,9 @@ mod tests {
                 forward_chunks: Vec::new(),
                 logits: Vec::new(),
                 argmax_ids: Vec::new(),
+                global: Vec::new(),
+                fail_copies: false,
+                fail_forward: false,
             }
         }
 
@@ -2513,10 +2585,20 @@ mod tests {
             all_rows_logits: bool,
             _run_argmax: bool,
         ) -> Result<()> {
+            ensure!(!self.fail_forward, "device lost");
             self.forward_chunks.push(tokens.len());
             let mut row_targets = Vec::with_capacity(tokens.len());
             match kv_mode {
-                DecoderKvAddressing::SingleSlot { slot, pos0, .. } => {
+                DecoderKvAddressing::SingleSlot {
+                    slot,
+                    pos0,
+                    global_base,
+                    ..
+                } => {
+                    let first = global_base + pos0;
+                    let end = first + tokens.len();
+                    self.global.resize(self.global.len().max(end), 0);
+                    self.global[first..end].copy_from_slice(tokens);
                     for (i, &tok) in tokens.iter().enumerate() {
                         let p = pos0 + i;
                         self.slot_swa_state[slot][0..8].copy_from_slice(&(p as u64).to_le_bytes());
@@ -2525,11 +2607,16 @@ mod tests {
                     }
                 }
                 DecoderKvAddressing::BatchedSlots {
-                    slots, positions, ..
+                    slots,
+                    positions,
+                    global_bases,
+                    ..
                 } => {
-                    for ((&slot, &pos), &tok) in
-                        slots.iter().zip(positions.iter()).zip(tokens.iter())
+                    for (((&slot, &pos), &tok), &base) in
+                        slots.iter().zip(positions).zip(tokens).zip(global_bases)
                     {
+                        self.global.resize(self.global.len().max(base + pos + 1), 0);
+                        self.global[base + pos] = tok;
                         self.slot_swa_state[slot][0..8]
                             .copy_from_slice(&(pos as u64).to_le_bytes());
                         self.slot_swa_state[slot][8..12].copy_from_slice(&tok.to_le_bytes());
@@ -2565,6 +2652,41 @@ mod tests {
 
         fn read_argmax(&self, rows: usize) -> Result<Vec<u32>> {
             Ok(self.argmax_ids[..rows].to_vec())
+        }
+
+        fn global_kv_row_bytes(&mut self) -> Option<Vec<usize>> {
+            Some(vec![4])
+        }
+
+        fn copy_global_kv_to_host(
+            &mut self,
+            first: usize,
+            rows: usize,
+            dst: &mut [u8],
+        ) -> Result<()> {
+            ensure!(!self.fail_copies, "device lost");
+            let (dst, _) = dst.as_chunks_mut();
+            for (dst, token) in dst.iter_mut().zip(&self.global[first..first + rows]) {
+                *dst = token.to_le_bytes();
+            }
+            Ok(())
+        }
+
+        fn restore_global_kv_from_host(
+            &mut self,
+            first: usize,
+            rows: usize,
+            _stored: usize,
+            src: &[u8],
+        ) -> Result<()> {
+            let end = first + rows;
+            self.global.resize(self.global.len().max(end), 0);
+            let (src, _) = src.as_chunks();
+            for (token, src) in self.global[first..end].iter_mut().zip(src) {
+                *token = u32::from_le_bytes(*src);
+            }
+            ensure!(!self.fail_copies, "device lost");
+            Ok(())
         }
 
         fn swa_snapshot_layout(&self, _slot: usize) -> (usize, usize) {
@@ -2610,7 +2732,7 @@ mod tests {
         }
     }
 
-    fn greedy() -> SamplingParams {
+    pub(super) fn greedy() -> SamplingParams {
         SamplingParams {
             temperature: 0.0,
             top_p: 1.0,

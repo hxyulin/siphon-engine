@@ -23,11 +23,12 @@ use super::{
     MAX_DECODER_LOGIT_ROWS, StageInput, StageRange, bf16_logits_to_f32_host,
     common::{
         AttnGeom, DecoderDimSummary, DecoderScratchSizes, DeviceEmbedTable, LoadedDecoderWeights,
-        apply_max_layers, bucketed_attn_splits_16, decoder_weight_bytes, first_of_slot_run,
-        is_full_rope, le_bytes_to_f32_vec, le_bytes_to_u32_vec, load_and_validate_dense_gqa_spec,
+        apply_max_layers, bucketed_attn_splits_16, copy_global_kv_rows_to_host,
+        decoder_weight_bytes, first_of_slot_run, is_full_rope, le_bytes_to_f32_vec,
+        le_bytes_to_u32_vec, load_and_validate_dense_gqa_spec,
         load_decoder_core_weights_sharded_quantized, lora_needs_sep_mlp, need_sep_mlp,
-        open_decoder_checkpoint, resolve_prefill_chunk, resolve_stage, validate_read_hidden_bf16,
-        validate_stage_load_opts,
+        open_decoder_checkpoint, resolve_prefill_chunk, resolve_stage,
+        restore_global_kv_rows_from_host, validate_read_hidden_bf16, validate_stage_load_opts,
     },
     detect_loaded_weight_precisions,
     dflash_unified::{Dflash2UnifiedState, DflashDraftTarget},
@@ -2249,7 +2250,17 @@ impl<D: DeviceDriver> DecoderBackend for LaminarDecoderBackend<D> {
             slot,
             snap,
         )?;
-        if let Some(ref df) = self.state.dflash {
+        let st = &mut self.state;
+        if let Some(ref mut df) = st.dflash {
+            // The snapshot must include the taps that have not reached the rings yet.
+            df.flush_slot_backlog(
+                &mut self.driver,
+                &st.normed,
+                &st.sub_out,
+                &st.k_buf,
+                &st.v_buf,
+                slot,
+            )?;
             df.copy_snapshot_to_host(&mut self.driver, slot, snap)?;
         }
         Ok(())
@@ -2270,5 +2281,44 @@ impl<D: DeviceDriver> DecoderBackend for LaminarDecoderBackend<D> {
             df.restore_snapshot_from_host(&mut self.driver, slot, snap)?;
         }
         Ok(())
+    }
+
+    fn global_kv_row_bytes(&mut self) -> Option<Vec<usize>> {
+        let layers =
+            &self.state.spec.layers[self.state.stage.start_layer..self.state.stage.end_layer];
+        let planes = self.state.kv.global_planes(layers)?;
+        Some(planes.into_iter().map(|(_, row_bytes)| row_bytes).collect())
+    }
+
+    fn copy_global_kv_to_host(&mut self, first: usize, rows: usize, dst: &mut [u8]) -> Result<()> {
+        let layers =
+            &self.state.spec.layers[self.state.stage.start_layer..self.state.stage.end_layer];
+        let planes = self
+            .state
+            .kv
+            .global_planes(layers)
+            .context("no global KV rows")?;
+        copy_global_kv_rows_to_host(planes, first, rows, dst, |buf, offset, dst| {
+            self.driver.copy_dtoh(buf, offset, dst)
+        })
+    }
+
+    fn restore_global_kv_from_host(
+        &mut self,
+        first: usize,
+        rows: usize,
+        stored: usize,
+        src: &[u8],
+    ) -> Result<()> {
+        let layers =
+            &self.state.spec.layers[self.state.stage.start_layer..self.state.stage.end_layer];
+        let planes = self
+            .state
+            .kv
+            .global_planes(layers)
+            .context("no global KV rows")?;
+        restore_global_kv_rows_from_host(planes, first, rows, stored, src, |src, buf, offset| {
+            self.driver.copy_htod(src, buf, offset)
+        })
     }
 }

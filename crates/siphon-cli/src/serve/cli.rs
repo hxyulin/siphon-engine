@@ -172,15 +172,15 @@ pub(super) struct Cli {
         help_heading = "Prefix cache"
     )]
     prefix_cache_ttl: u64,
-    /// Reserve page-locked host memory for cached prefixes. Zero disables it.
-    #[arg(long, value_name = "GIB", default_value = "0", value_parser = gib_bytes::<true>,
+    /// Keep conversations that lose their stream in this much host memory. Defaults to a quarter
+    /// of the free memory, at most 8 GiB. Zero disables it.
+    #[arg(long, value_name = "GIB", value_parser = gib_bytes::<true>,
           allow_negative_numbers = true, help_heading = "Prefix cache")]
-    host_cache: usize,
-    /// Load and save the host cache in this directory. Requires --host-cache.
+    host_cache: Option<usize>,
+    /// Load and save the host cache in this directory. Has no effect yet.
     #[arg(long, value_name = "DIR", value_hint = ValueHint::DirPath, help_heading = "Prefix cache")]
     cache_dir: Option<PathBuf>,
-    /// Cap an active L3 NVMe disk cache tier in --cache-dir. Evicted RAM prefixes spill
-    /// here with deduplicated KV chunks and wear-rate protection. Zero disables L3 spillover.
+    /// Spill evicted prefixes to an NVMe tier in --cache-dir of this size. Has no effect yet.
     #[arg(long, value_name = "GIB", default_value = "0", value_parser = gib_bytes::<true>,
           allow_negative_numbers = true, help_heading = "Prefix cache")]
     disk_cache: usize,

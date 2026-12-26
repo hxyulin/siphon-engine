@@ -1385,6 +1385,33 @@ impl<B: DecoderBackend> DecoderBackend for HybridDecoderBackend<B> {
         }
     }
 
+    fn global_kv_row_bytes(&mut self) -> Option<Vec<usize>> {
+        match self {
+            Self::Native(b) => b.global_kv_row_bytes(),
+            Self::DeepSeekV41(d) => d.global_kv_row_bytes(),
+        }
+    }
+
+    fn copy_global_kv_to_host(&mut self, first: usize, rows: usize, dst: &mut [u8]) -> Result<()> {
+        match self {
+            Self::Native(b) => b.copy_global_kv_to_host(first, rows, dst),
+            Self::DeepSeekV41(d) => d.copy_global_kv_to_host(first, rows, dst),
+        }
+    }
+
+    fn restore_global_kv_from_host(
+        &mut self,
+        first: usize,
+        rows: usize,
+        stored: usize,
+        src: &[u8],
+    ) -> Result<()> {
+        match self {
+            Self::Native(b) => b.restore_global_kv_from_host(first, rows, stored, src),
+            Self::DeepSeekV41(d) => d.restore_global_kv_from_host(first, rows, stored, src),
+        }
+    }
+
     fn prefetch_engram_tokens(&mut self, tokens: &[u32]) {
         match self {
             Self::Native(b) => b.prefetch_engram_tokens(tokens),

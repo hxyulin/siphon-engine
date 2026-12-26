@@ -36,12 +36,14 @@ use crate::{
 
 use super::common::{
     DecoderDimSummary, DecoderScratchSizes, GdpGeom, LoadedDecoderWeights,
-    allocate_layer_kv_caches, apply_max_layers, copy_layer_kv_snapshot_to_host,
-    decoder_weight_bytes, impl_decoder_backend_basics, le_bytes_to_f32_vec, le_bytes_to_u32_vec,
+    allocate_layer_kv_caches, apply_max_layers, copy_global_kv_rows_to_host,
+    copy_layer_kv_snapshot_to_host, decoder_weight_bytes, global_kv_planes,
+    impl_decoder_backend_basics, le_bytes_to_f32_vec, le_bytes_to_u32_vec,
     load_decoder_core_weights_sharded_quantized, load_host_embed_for_stage, lora_needs_sep_mlp,
     mamba_snapshot_layout, need_sep_mlp, open_decoder_checkpoint, resolve_logits_rows,
-    resolve_prefill_chunk, resolve_stage, restore_layer_kv_snapshot_from_host, swa_snapshot_layout,
-    validate_read_hidden_bf16, validate_stage_load_opts,
+    resolve_prefill_chunk, resolve_stage, restore_global_kv_rows_from_host,
+    restore_layer_kv_snapshot_from_host, swa_snapshot_layout, validate_read_hidden_bf16,
+    validate_stage_load_opts,
 };
 use super::dfly2_cpu::Dfly2CpuState;
 use super::hy41_cpu::{
@@ -2416,6 +2418,36 @@ impl DecoderBackend for CpuDecoderBackend {
                 Ok(())
             },
         )
+    }
+
+    fn global_kv_row_bytes(&mut self) -> Option<Vec<usize>> {
+        let layers = &self.spec.layers[self.stage.start_layer..self.stage.end_layer];
+        let planes = global_kv_planes(layers, &mut self.kv_caches)?;
+        Some(planes.into_iter().map(|(_, row_bytes)| row_bytes).collect())
+    }
+
+    fn copy_global_kv_to_host(&mut self, first: usize, rows: usize, dst: &mut [u8]) -> Result<()> {
+        let layers = &self.spec.layers[self.stage.start_layer..self.stage.end_layer];
+        let planes = global_kv_planes(layers, &mut self.kv_caches).context("no global KV rows")?;
+        copy_global_kv_rows_to_host(planes, first, rows, dst, |buf, offset, dst| {
+            dst.copy_from_slice(&buf[offset..offset + dst.len()]);
+            Ok(())
+        })
+    }
+
+    fn restore_global_kv_from_host(
+        &mut self,
+        first: usize,
+        rows: usize,
+        stored: usize,
+        src: &[u8],
+    ) -> Result<()> {
+        let layers = &self.spec.layers[self.stage.start_layer..self.stage.end_layer];
+        let planes = global_kv_planes(layers, &mut self.kv_caches).context("no global KV rows")?;
+        restore_global_kv_rows_from_host(planes, first, rows, stored, src, |src, buf, offset| {
+            buf[offset..offset + src.len()].copy_from_slice(src);
+            Ok(())
+        })
     }
 }
 

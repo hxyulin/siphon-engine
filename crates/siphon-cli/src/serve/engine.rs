@@ -420,11 +420,12 @@ pub struct Options {
     pub prefix_entries: usize,
     /// How long an unused prefix cache entry lives.
     pub prefix_ttl: std::time::Duration,
-    /// Bytes of page-locked host memory for the prefix cache's host tier, 0 for none.
-    pub host_cache: usize,
-    /// Where the host tier's entries are saved after a drain and loaded at startup.
+    /// Most bytes of host memory for conversations that lose their stream: 0 for none, `None` for
+    /// an automatic budget.
+    pub host_cache: Option<usize>,
+    /// Where the host tier's entries would be saved. No engine reads it yet.
     pub cache_dir: Option<PathBuf>,
-    /// Maximum bytes for an active L3 NVMe spillover tier in `cache_dir`, 0 for restart-only.
+    /// Maximum bytes for an NVMe spillover tier in `cache_dir`. No engine reads it yet.
     pub disk_cache: u64,
     /// Maximum idle age in RAM before an evicted entry is dropped instead of spilled to disk.
     pub disk_cache_ttl: std::time::Duration,
@@ -566,7 +567,7 @@ impl Options {
             spec_tree: false,
             prefix_entries: 1,
             prefix_ttl: std::time::Duration::from_secs(600),
-            host_cache: 0,
+            host_cache: None,
             cache_dir: None,
             disk_cache: 0,
             disk_cache_ttl: std::time::Duration::from_secs(3600),
@@ -957,6 +958,7 @@ fn start_data_parallel(
             .map(|&dev_ord| {
                 let mut replica_opts = options.clone();
                 replica_opts.gpu_index = dev_ord;
+                replica_opts.host_cache = options.host_cache.map(|bytes| bytes / devices.len());
                 replica_opts.devices.clear();
                 replica_opts.parallel = ParallelMode::Auto;
                 replica_opts.pp_peers.clear();

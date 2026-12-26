@@ -7,6 +7,7 @@
 use std::{
     cmp::Reverse,
     ops::{Index, IndexMut},
+    sync::Weak,
     time::{Duration, Instant},
 };
 
@@ -127,6 +128,15 @@ impl<S: PrefixSnapshot> PrefixSnapshotLru<S> {
         if let Some(e) = self.entries.get_mut(idx) {
             e.last_used = Instant::now();
         }
+    }
+
+    /// Removes and returns the snapshots that satisfy `wanted`.
+    pub fn take_where(&mut self, mut wanted: impl FnMut(&S) -> bool) -> Vec<S> {
+        let (taken, kept): (Vec<_>, Vec<_>) =
+            self.entries.drain(..).partition(|e| wanted(&e.snapshot));
+        self.entries = kept;
+        self.used_bytes = self.entries.iter().map(|e| e.byte_size).sum();
+        taken.into_iter().map(|e| e.snapshot).collect()
     }
 
     /// Returns `true` if any stored snapshot has exact key `key`.
@@ -348,6 +358,36 @@ impl PrefixSnapshot for SwaPrefixSnapshot {
     }
 }
 
+/// Host copy of consecutive global KV rows: every plane's rows, plane after plane.
+#[derive(Debug)]
+pub struct KvChunk {
+    /// Token positions held.
+    pub rows: usize,
+    /// `rows * bytes per position` bytes.
+    pub data: Vec<u8>,
+}
+
+/// Token positions per full [`KvChunk`].
+pub const KV_CHUNK_ROWS: usize = 1024;
+
+/// A conversation that a slot is about to lose. Its device state is intact until the next forward
+/// pass, so it can still be copied.
+#[derive(Debug)]
+pub struct EvictedConversation {
+    /// Slot whose rings and recurrent state belong to it.
+    pub slot: usize,
+    /// First global KV row.
+    pub global_base: usize,
+    /// Cache keys of the KV rows.
+    pub tokens: Vec<u32>,
+    /// Length of its last prompt; the tokens after it are the reply.
+    pub prompt_len: usize,
+    /// Its prefix snapshots.
+    pub snaps: Vec<SwaPrefixSnapshot>,
+    /// Host copies that its leading rows were restored from or saved to.
+    pub host_chunks: Vec<Weak<KvChunk>>,
+}
+
 /// Per-slot KV position, dynamic global-KV slab reservation, and host-RAM prefix cache state.
 #[derive(Debug)]
 pub struct SlotKvState {
@@ -364,6 +404,8 @@ pub struct SlotKvState {
     pub live_tokens: Vec<u32>,
     /// Host-RAM LRU of SWA (+ optional drafter) prefix snapshots.
     pub swa_snaps: PrefixSnapshotLru<SwaPrefixSnapshot>,
+    /// Host copies equal to the leading global KV rows, one per [`KV_CHUNK_ROWS`] positions.
+    pub host_chunks: Vec<Weak<KvChunk>>,
     /// Per-slot PRNG state used by `BatchModel` sampling.
     pub rng_state: u64,
     /// Length of the last prompt prefilled into this slot.
@@ -390,6 +432,7 @@ impl SlotKvState {
                 Duration::ZERO,
                 StateRecoverability::SnapshotOnly,
             ),
+            host_chunks: Vec::new(),
             rng_state: 0,
             prompt_len: 0,
             keep_score: 0,
@@ -414,6 +457,20 @@ impl SlotKvState {
         self.prompt_len = 0;
         self.live_tokens.clear();
         self.swa_snaps.clear();
+        self.host_chunks.clear();
+    }
+
+    /// Rewinds to the first `len` tokens. The caller rewinds the device state.
+    pub fn truncate(&mut self, len: usize) {
+        self.pos = len;
+        self.live_tokens.truncate(len);
+        self.host_chunks.truncate(len / KV_CHUNK_ROWS);
+    }
+
+    /// Length of the last prompt, as far as it was prefilled.
+    #[must_use]
+    pub fn held_prompt_len(&self) -> usize {
+        self.prompt_len.min(self.live_tokens.len())
     }
 
     /// Acquires a reusable [`SwaPrefixSnapshot`] buffer from this slot's LRU (matching the
@@ -501,6 +558,10 @@ pub struct SharedKvSpanPool {
     capacity: usize,
     /// Highest `keep_score` evicted so far (the ageing term of GreedyDual caching).
     age: u64,
+    /// Whether to list evicted conversations in `evicted`.
+    pub keep_evicted: bool,
+    /// Conversations evicted since the caller last took them.
+    pub evicted: Vec<EvictedConversation>,
 }
 
 impl SharedKvSpanPool {
@@ -519,6 +580,8 @@ impl SharedKvSpanPool {
             slots,
             capacity,
             age: 0,
+            keep_evicted: false,
+            evicted: Vec::new(),
         }
     }
 
@@ -835,10 +898,34 @@ impl SharedKvSpanPool {
         let s = &mut self.slots[slot];
         if !s.live_tokens.is_empty() {
             self.age = self.age.max(s.keep_score);
+            if self.keep_evicted {
+                self.evicted.push(EvictedConversation {
+                    slot,
+                    global_base: s.global_base,
+                    prompt_len: s.held_prompt_len(),
+                    tokens: std::mem::take(&mut s.live_tokens),
+                    snaps: s.swa_snaps.take_where(|_| true),
+                    host_chunks: std::mem::take(&mut s.host_chunks),
+                });
+            }
         }
         s.invalidate();
         s.global_base = 0;
         s.global_end = 0;
+    }
+
+    /// Lists the conversation in `slot` as evicted although the slot keeps its first `keep` tokens,
+    /// for a prompt that shares only those with it.
+    pub fn evict_past(&mut self, slot: usize, keep: usize, prompt_len: usize) {
+        let s = &mut self.slots[slot];
+        self.evicted.push(EvictedConversation {
+            slot,
+            global_base: s.global_base,
+            tokens: s.live_tokens.clone(),
+            prompt_len,
+            snaps: s.swa_snaps.take_where(|snap| snap.tokens.len() > keep),
+            host_chunks: s.host_chunks.clone(),
+        });
     }
 
     /// Picks the slot of `free` (not empty) for a prompt with key `cache_key`: the one that holds

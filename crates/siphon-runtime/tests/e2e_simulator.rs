@@ -32,7 +32,7 @@ use siphon::{
 use siphon_runtime::{
     decoder_engine::{
         DecoderBackend, DecoderLoadOptions, Dfly2DraftOutput, GenericCpuDecoderModel,
-        GenericDecoderEngine,
+        GenericDecoderEngine, HostCacheConfig,
     },
     dflash2_generic::{Dflash2Stats, verify_dflash2_greedy, verify_dflash2_stochastic},
     host_sampling::argmax_f32,
@@ -3597,4 +3597,263 @@ fn simulator_hy41_metal_dynamic_dense_quant_and_max_layers() {
         max_abs_diff(&nat_prefill, &trunc_prefill) > 1e-4,
         "2-layer truncated logits should differ from 4-layer native model"
     );
+}
+
+/// What one turn of a conversation gave.
+#[derive(PartialEq)]
+struct HostCacheTurn {
+    logits: Vec<f32>,
+    cached: usize,
+    tokens: Vec<u32>,
+    /// Draft rounds and accepted draft tokens.
+    drafted: (usize, usize),
+}
+
+/// Runs `prompt` on slot 0 and decodes at least 6 more greedy tokens, with the drafter if any.
+fn host_cache_turn<B: DecoderBackend>(
+    engine: &mut GenericDecoderEngine<B>,
+    prompt: &[u32],
+) -> HostCacheTurn {
+    let before = *engine.dflash_stats();
+    let (logits, cached) = engine.prefill_cached(prompt).expect("turn prefill");
+    let mut tokens = vec![argmax_f32(&logits)];
+    let mut rng = 7u64;
+    while tokens.len() < 7 {
+        let last = *tokens.last().expect("one token");
+        if engine.has_dflash() {
+            let round = engine
+                .step_dflash2(last, &greedy(), &mut rng)
+                .expect("draft round");
+            tokens.extend(round.emitted);
+        } else {
+            tokens.push(argmax_f32(&engine.step(last).expect("step")));
+        }
+    }
+    engine.release_slot(0);
+    let after = engine.dflash_stats();
+    HostCacheTurn {
+        logits,
+        cached,
+        tokens,
+        drafted: (
+            after.rounds - before.rounds,
+            after.accepted - before.accepted,
+        ),
+    }
+}
+
+fn host_cache_prompt(seed: u32, len: usize) -> Vec<u32> {
+    (0..len as u32)
+        .map(|i| 1 + (i * i * 7 + i * 13 + seed * 31) % 100)
+        .collect()
+}
+
+/// Conversation lengths around the sliding window (4), its ring (36), the drafter's window (32) and
+/// a KV chunk (1024).
+const HOST_CACHE_LENGTHS: [usize; 9] = [4, 5, 32, 33, 36, 37, 90, 1024, 1025];
+/// A sample of them, for models and backends that share the paths of the fully checked ones.
+const FEW_HOST_CACHE_LENGTHS: [usize; 4] = [5, 36, 90, 1025];
+
+/// A conversation that lost its slot must go on exactly like one that never did: same reused
+/// tokens, bit-identical logits, same tokens and draft acceptance.
+fn verify_host_cache<B: DecoderBackend>(
+    label: &str,
+    lengths: &[usize],
+    mut load: impl FnMut() -> GenericDecoderEngine<B>,
+) {
+    let mut live = load();
+    let mut evicted = load();
+    let config = HostCacheConfig {
+        max_bytes: Some(1 << 30),
+        min_tokens: 2,
+    };
+    for (seed, &len) in (2..).zip(lengths) {
+        let first = host_cache_prompt(seed, len);
+        let side = host_cache_prompt(seed + 50, len.max(45));
+        // The next turn keeps the whole reply, part of it, none of it, or not even all the prompt.
+        let keeps = [len + 6, len + 3, len, len - 1];
+        for keep in &keeps[..if len > 90 { 1 } else { 4 }] {
+            live.reset();
+            evicted.reset();
+            assert!(evicted.set_host_cache(Some(config)), "[{label}] supported");
+            let reply = host_cache_turn(&mut live, &first).tokens;
+            host_cache_turn(&mut evicted, &first);
+            let mut next = first.clone();
+            next.extend_from_slice(&reply[..6]);
+            next.truncate(*keep);
+            next.extend(host_cache_prompt(seed + 90, 9));
+            for turn in 0..2 {
+                host_cache_turn(&mut evicted, &side);
+                let want = host_cache_turn(&mut live, &next);
+                let got = host_cache_turn(&mut evicted, &next);
+                let at = format!("[{label}] len={len} keep={keep} turn={turn}");
+                assert_eq!(got.cached, want.cached, "{at}: reused tokens");
+                assert!(got.logits == want.logits, "{at}: logits differ");
+                assert_eq!(got.tokens, want.tokens, "{at}: tokens");
+                assert_eq!(got.drafted, want.drafted, "{at}: draft rounds");
+                next.extend_from_slice(&got.tokens[..5]);
+                next.extend(host_cache_prompt(
+                    seed + 91,
+                    if len == 1025 { 1100 } else { 4 },
+                ));
+            }
+        }
+    }
+
+    // The same tokens under another key, as with another image, reuse nothing past the change.
+    evicted.reset();
+    assert!(evicted.set_host_cache(Some(config)));
+    let prompt = host_cache_prompt(1, 60);
+    let mut other_key = prompt.clone();
+    other_key[20] = 1 << 30;
+    let run = |engine: &mut GenericDecoderEngine<B>, tokens: &[u32], key: &[u32]| {
+        let run = engine
+            .prefill_slot_cached(0, tokens, key, &[], &[10, 40], greedy())
+            .expect("keyed prefill");
+        engine.release_slot(0);
+        run.cached_tokens
+    };
+    let side = host_cache_prompt(70, 60);
+    assert_eq!(run(&mut evicted, &prompt, &prompt), 0, "[{label}] cold");
+    assert_eq!(run(&mut evicted, &side, &side), 0, "[{label}] side");
+    let reused = run(&mut evicted, &prompt, &other_key);
+    assert!(
+        reused <= 20,
+        "[{label}] reused {reused} tokens of another image"
+    );
+    run(&mut evicted, &side, &side);
+    let reused = run(&mut evicted, &prompt, &prompt);
+    assert!((40..60).contains(&reused), "[{label}] reused {reused}");
+}
+
+/// Conversations that outgrow the budget push each other out, and never change a reply.
+fn verify_host_cache_budget<B: DecoderBackend>(
+    label: &str,
+    engine: &mut GenericDecoderEngine<B>,
+    conversation_bytes: usize,
+) {
+    let prompts: Vec<Vec<u32>> = (0..6).map(|c| host_cache_prompt(c + 3, 200)).collect();
+    engine.reset();
+    assert!(engine.set_host_cache(None));
+    let want: Vec<Vec<u32>> = prompts
+        .iter()
+        .map(|p| host_cache_turn(engine, p).tokens)
+        .collect();
+    for (budget, some_hit) in [
+        (conversation_bytes / 2, false),
+        (conversation_bytes * 5 / 2, false),
+        (conversation_bytes * 40, true),
+    ] {
+        engine.reset();
+        assert!(engine.set_host_cache(Some(HostCacheConfig {
+            max_bytes: Some(budget),
+            min_tokens: 2,
+        })));
+        let mut cached = 0;
+        for round in 0..3 {
+            for (prompt, want) in prompts.iter().zip(&want) {
+                let got = host_cache_turn(engine, prompt);
+                assert_eq!(&got.tokens, want, "[{label}] budget {budget} round {round}");
+                assert!(
+                    engine.host_cache_bytes() <= budget,
+                    "[{label}] {} bytes exceed the budget {budget}",
+                    engine.host_cache_bytes()
+                );
+                cached += got.cached;
+            }
+        }
+        assert_eq!(cached > 0, some_hit, "[{label}] budget {budget}: {cached}");
+        assert_eq!(engine.host_cache_bytes() > 0, budget > conversation_bytes);
+    }
+}
+
+#[test]
+fn simulator_host_cache_restores_the_live_state() {
+    type Write = fn(&Path);
+    let models: [(&str, Write, &[usize]); 4] = [
+        ("gemma3", write_gemma3_sim_ckpt, &HOST_CACHE_LENGTHS),
+        ("qwen3", write_qwen3_sim_ckpt, &FEW_HOST_CACHE_LENGTHS),
+        (
+            "nemotron_h",
+            write_nemotron_h_sim_ckpt,
+            &FEW_HOST_CACHE_LENGTHS,
+        ),
+        ("mistral5", write_mistral5_sim_ckpt, &FEW_HOST_CACHE_LENGTHS),
+    ];
+    for (name, write, lengths) in models {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write(dir.path());
+        verify_host_cache(
+            &format!("{name}/RustCpu"),
+            &FEW_HOST_CACHE_LENGTHS[..3],
+            || GenericCpuDecoderModel::load(dir.path(), 4096, 1).expect("load CPU"),
+        );
+        #[cfg(target_os = "macos")]
+        verify_host_cache(&format!("{name}/Metal"), lengths, || {
+            siphon_runtime::decoder_engine::GenericMetalDecoderModel::load(dir.path(), 4096, 1)
+                .expect("load Metal")
+        });
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        if cuda_available() {
+            verify_host_cache(&format!("{name}/CUDA"), lengths, || {
+                siphon_runtime::decoder_engine::GenericCudaDecoderModel::load(dir.path(), 4096, 1)
+                    .expect("load CUDA")
+            });
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    write_gemma3_sim_ckpt(dir.path());
+    let mut cpu = GenericCpuDecoderModel::load(dir.path(), 1024, 1).expect("load CPU");
+    assert!(cpu.set_host_cache(Some(HostCacheConfig {
+        max_bytes: Some(1 << 30),
+        min_tokens: 2,
+    })));
+    host_cache_turn(&mut cpu, &host_cache_prompt(1, 200));
+    host_cache_turn(&mut cpu, &host_cache_prompt(2, 200));
+    let bytes = cpu.host_cache_bytes();
+    assert!(bytes > 0);
+    verify_host_cache_budget("gemma3/RustCpu", &mut cpu, bytes);
+}
+
+#[test]
+fn simulator_host_cache_restores_nvfp4_kv_and_the_drafter() {
+    let target = tempfile::tempdir().expect("target tempdir");
+    let dflash = tempfile::tempdir().expect("dflash tempdir");
+    write_muse_glimmer_nvfp4_and_dflash_ckpts(target.path(), dflash.path());
+    let opts = |draft: bool| {
+        DecoderLoadOptions::bf16(4096, 1)
+            .with_kv_mode(siphon::DecoderKvMode::Nvfp4)
+            .with_dflash(draft.then(|| dflash.path()))
+    };
+    verify_host_cache("muse_glimmer/RustCpu", &FEW_HOST_CACHE_LENGTHS[..3], || {
+        GenericCpuDecoderModel::load(target.path(), 4096, 1).expect("load CPU")
+    });
+    for (draft, lengths) in [
+        (false, &FEW_HOST_CACHE_LENGTHS[..]),
+        (true, &HOST_CACHE_LENGTHS),
+    ] {
+        #[cfg(target_os = "macos")]
+        verify_host_cache(
+            &format!("muse_glimmer/Metal draft={draft}"),
+            lengths,
+            || {
+                siphon_runtime::decoder_engine::GenericMetalDecoderModel::load_with_options(
+                    target.path(),
+                    opts(draft),
+                )
+                .expect("load Metal")
+            },
+        );
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        if cuda_available() {
+            verify_host_cache(&format!("muse_glimmer/CUDA draft={draft}"), lengths, || {
+                siphon_runtime::decoder_engine::GenericCudaDecoderModel::load_with_options(
+                    target.path(),
+                    opts(draft),
+                )
+                .expect("load CUDA")
+            });
+        }
+    }
 }

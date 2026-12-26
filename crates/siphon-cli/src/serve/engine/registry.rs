@@ -133,7 +133,7 @@ where
         loop_options,
         stop,
         move || {
-            let (model, extra) = load(&opts)?;
+            let (mut model, extra) = load(&opts)?;
             let gib = model.total_weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0);
             log!(
                 "Generic {backend_label} engine ready: {} ({}L, {}){extra} | streams={} | weights={gib:.2} GiB | context={}",
@@ -143,12 +143,56 @@ where
                 model.max_batch(),
                 model.capacity(),
             );
+            start_host_cache(&mut model, &opts);
             let cap = model.capacity();
             let max_batch = model.max_batch();
             Ok((model, cap, max_batch))
         },
         |_, _| {},
     )
+}
+
+/// Applies `--host-cache` to `model` and logs what is active.
+fn start_host_cache<B: siphon_runtime::decoder_engine::DecoderBackend>(
+    model: &mut siphon_runtime::decoder_engine::GenericDecoderEngine<B>,
+    opts: &Options,
+) {
+    use siphon_runtime::decoder_engine::HostCacheConfig;
+
+    if opts.cache_dir.is_some() || opts.disk_cache > 0 {
+        log!(
+            "warning: --cache-dir and --disk-cache have no effect, the host cache is only kept in memory"
+        );
+    }
+    if opts.host_cache == Some(0) || opts.prefix_entries == 0 {
+        log!("host cache: off");
+        return;
+    }
+    let config = HostCacheConfig {
+        max_bytes: opts.host_cache,
+        ..HostCacheConfig::default()
+    };
+    if model.set_host_cache(Some(config)) {
+        log!(
+            "host cache: up to {:.2} GiB for conversations that lose their stream{}",
+            model.host_cache_budget() as f64 / (1024.0 * 1024.0 * 1024.0),
+            if opts.host_cache.is_none() {
+                " (automatic, set it with --host-cache)"
+            } else {
+                ""
+            }
+        );
+    } else {
+        log!(
+            "{}host cache: not supported for {} here, a conversation that loses its stream is prefilled again",
+            if opts.host_cache.is_some() {
+                "warning: --host-cache has no effect. "
+            } else {
+                ""
+            },
+            model.arch_spec().arch_name,
+        );
+    }
 }
 
 fn resolve_serve_dense_quant(

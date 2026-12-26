@@ -48,7 +48,7 @@ impl<B: DecoderBackend> VerifyTarget for GenericDecoderEngine<B> {
             self.slots[0].pos
         );
         self.backend.prefetch_engram_tokens(&[token]);
-        self.slots.ensure_slot_growth(0, 1)?;
+        self.grow_slot(0, 1)?;
         let global_base = self.slots[0].global_base;
         let global_limit = self.slots[0].global_limit();
         self.backend.forward_chunk(
@@ -93,7 +93,7 @@ impl<B: DecoderBackend> VerifyTarget for GenericDecoderEngine<B> {
         );
         let n = verify_tokens.len();
         self.backend.prefetch_engram_tokens(verify_tokens);
-        self.slots.ensure_slot_growth(0, n)?;
+        self.grow_slot(0, n)?;
         let global_base = self.slots[0].global_base;
         let global_limit = self.slots[0].global_limit();
         let run_argmax = !want_logits;
@@ -162,7 +162,7 @@ impl<B: DecoderBackend> Drafter<GenericDecoderEngine<B>> for Dflash2EngineDrafte
             return Ok(DraftProposal::empty());
         };
         let cap = max_remaining.saturating_sub(1).min(spec.num_draft_tokens);
-        if cap == 0 || target.slots.ensure_slot_growth(0, cap + 1).is_err() {
+        if cap == 0 || target.grow_slot(0, cap + 1).is_err() {
             return Ok(DraftProposal::empty());
         }
         let mut step =
@@ -253,7 +253,7 @@ impl<B: DecoderBackend> Drafter<GenericDecoderEngine<B>> for Dfly2EngineDrafter 
         let blk = spec.block_size;
         let max_drafts = blk.saturating_sub(1);
         let cap = max_remaining.saturating_sub(1).min(max_drafts);
-        if cap == 0 || start_pos == 0 || target.slots.ensure_slot_growth(0, cap + 1).is_err() {
+        if cap == 0 || start_pos == 0 || target.grow_slot(0, cap + 1).is_err() {
             return Ok(DraftProposal::empty());
         }
         let global_base = target.slots[0].global_base;

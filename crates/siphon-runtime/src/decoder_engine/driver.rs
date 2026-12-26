@@ -11,13 +11,13 @@
 //! Mistral-5 frontier ops) with zero `dyn` dispatch in hot loops.
 
 use anyhow::{Result, bail, ensure};
-use siphon::{DecoderArchSpec, DecoderKvMode, vision::PreparedImage};
+use siphon::{DecoderArchSpec, DecoderKvMode, LayerSpec, vision::PreparedImage};
 
 use super::{
     EncodedVisionBatch, StageRange,
     common::{
-        KvSizing, allocate_layer_kv_caches, copy_layer_kv_snapshot_to_host, mamba_snapshot_layout,
-        restore_layer_kv_snapshot_from_host, swa_snapshot_layout,
+        KvSizing, allocate_layer_kv_caches, copy_layer_kv_snapshot_to_host, global_kv_planes,
+        mamba_snapshot_layout, restore_layer_kv_snapshot_from_host, swa_snapshot_layout,
     },
     layer_plan::{
         KvSlotSlice, PerSlotLayerKv, allocate_per_slot_layer_kv, copy_per_slot_kv_snapshot_to_host,
@@ -615,6 +615,15 @@ impl<B: DeviceBuffer> KvStorage<B> {
         match self {
             Self::Monolithic(c) => mamba_snapshot_layout(c),
             Self::PerSlot(c) => per_slot_mamba_snapshot_layout(c),
+        }
+    }
+
+    /// Global KV buffers for the host cache, or `None` for per-slot storage (Vulkan, ROCm), where
+    /// the host cache has not been tested.
+    pub(super) fn global_planes(&mut self, layers: &[LayerSpec]) -> Option<Vec<(&mut B, usize)>> {
+        match self {
+            Self::Monolithic(caches) => global_kv_planes(layers, caches),
+            Self::PerSlot(_) => None,
         }
     }
 

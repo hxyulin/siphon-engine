@@ -5,8 +5,9 @@ use std::path::Path;
 
 use anyhow::{Result, bail, ensure};
 use siphon::{
-    DecoderArchSpec, DecoderKvMode, FfnSpec, MixerSpec, MoeActivation, NormKind, NormSpec,
-    PosEncSpec, QkNormSpec, SWA_RING_EXTRA, SparseAttnKind, WeightNameScheme, arch_spec::TpShard,
+    DecoderArchSpec, DecoderKvMode, FfnSpec, LayerSpec, MixerSpec, MoeActivation, NormKind,
+    NormSpec, PosEncSpec, QkNormSpec, SWA_RING_EXTRA, SparseAttnKind, WeightNameScheme,
+    arch_spec::TpShard,
 };
 use siphon_kernels::CanonicalKvPrecision;
 
@@ -1651,6 +1652,91 @@ where
             }
             _ => {}
         }
+    }
+    Ok(())
+}
+
+/// Global KV buffers of `kv_caches` in layer order, each with its bytes per token position. `None`
+/// if a layer keeps global state that is not one row per position (compressed MLA indexer keys).
+pub(super) fn global_kv_planes<'a, B>(
+    layers: &[LayerSpec],
+    kv_caches: &'a mut [LayerKvCache<B>],
+) -> Option<Vec<(&'a mut B, usize)>> {
+    let mut planes = Vec::new();
+    for (layer, cache) in layers.iter().zip(kv_caches) {
+        match (&layer.mixer, cache) {
+            (
+                _,
+                LayerKvCache::None
+                | LayerKvCache::SwaBf16 { .. }
+                | LayerKvCache::Mamba2State { .. }
+                | LayerKvCache::GdpState { .. },
+            ) => {}
+            (MixerSpec::GqaAttn { n_kv, head_dim, .. }, LayerKvCache::GlobalBf16 { k, v }) => {
+                let row = n_kv * head_dim * 2;
+                planes.extend([(k, row), (v, row)]);
+            }
+            (
+                MixerSpec::GqaAttn { n_kv, .. },
+                LayerKvCache::GlobalNvfp4 {
+                    k_u8,
+                    k_sc,
+                    v_u8,
+                    v_sc,
+                },
+            ) => {
+                let (data, scales) = (n_kv * 64, n_kv * 8);
+                planes.extend([(k_u8, data), (k_sc, scales), (v_u8, data), (v_sc, scales)]);
+            }
+            (
+                MixerSpec::SparseAttn {
+                    n_kv,
+                    head_dim,
+                    indexer_head_dim,
+                    ..
+                },
+                LayerKvCache::DsaBf16 { k, v, idx_k },
+            ) => {
+                let row = n_kv * head_dim * 2;
+                planes.extend([(k, row), (v, row)]);
+                planes.extend(idx_k.as_mut().map(|idx| (idx, indexer_head_dim * 2)));
+            }
+            _ => return None,
+        }
+    }
+    Some(planes)
+}
+
+/// Copies global KV rows `first..first + rows` of every plane into `dst`, plane after plane.
+pub(super) fn copy_global_kv_rows_to_host<B>(
+    planes: Vec<(&mut B, usize)>,
+    first: usize,
+    rows: usize,
+    mut dst: &mut [u8],
+    mut copy_from_dev: impl FnMut(&B, usize, &mut [u8]) -> Result<()>,
+) -> Result<()> {
+    for (buf, row_bytes) in planes {
+        let (head, rest) = dst.split_at_mut(rows * row_bytes);
+        copy_from_dev(buf, first * row_bytes, head)?;
+        dst = rest;
+    }
+    Ok(())
+}
+
+/// Copies the first `rows` of the `stored` rows that [`copy_global_kv_rows_to_host`] wrote to `src`
+/// back to global KV rows `first..first + rows`.
+pub(super) fn restore_global_kv_rows_from_host<B>(
+    planes: Vec<(&mut B, usize)>,
+    first: usize,
+    rows: usize,
+    stored: usize,
+    mut src: &[u8],
+    mut copy_to_dev: impl FnMut(&[u8], &mut B, usize) -> Result<()>,
+) -> Result<()> {
+    for (buf, row_bytes) in planes {
+        let (head, rest) = src.split_at(stored * row_bytes);
+        copy_to_dev(&head[..rows * row_bytes], buf, first * row_bytes)?;
+        src = rest;
     }
     Ok(())
 }
