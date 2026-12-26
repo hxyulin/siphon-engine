@@ -121,7 +121,21 @@ impl<B: DecoderBackend> VerifyTarget for GenericDecoderEngine<B> {
     }
 
     fn rollback_to(&mut self, new_pos: usize) -> Result<()> {
-        self.rollback_slot(0, new_pos)
+        let cur_pos = self.slots[0].pos;
+        ensure!(
+            new_pos <= cur_pos,
+            "VerifyTarget::rollback_to: new_pos {new_pos} > current pos {cur_pos}"
+        );
+        if new_pos == cur_pos {
+            return Ok(());
+        }
+        if cur_pos > self.rewind_window() {
+            self.backend.rollback_slot(0, new_pos)?;
+        }
+        // Truncate `pos`, `live_tokens`, and `host_chunks` without advancing `dflash_ctx_len`,
+        // because `SpecSession` calls `on_verify_committed(start_pos, n_commit)` right after.
+        self.slots[0].truncate(new_pos);
+        Ok(())
     }
 }
 
