@@ -74,7 +74,9 @@ impl<B: DeviceBuffer> DecoderState<B> {
             *indexer,
         );
         let theta = match *pos_enc {
-            PosEncSpec::Rope { theta, .. } | PosEncSpec::MRope { theta, .. } => theta,
+            PosEncSpec::Rope { theta, .. }
+            | PosEncSpec::ScaledRope { theta, .. }
+            | PosEncSpec::MRope { theta, .. } => theta,
             _ => 1_000_000.0,
         };
         let qk_dim = qk_nope_head_dim + qk_rope_head_dim;

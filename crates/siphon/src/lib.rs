@@ -50,8 +50,8 @@ pub use arch::{
 pub use arch_spec::{
     DecoderArchSpec, DecoderKvMode, EmbedSpec, EngramSpec, FfnSpec, KvCacheEncSpec, LayerSpec,
     LmHeadSpec, MAX_ATTN_PART_SLOTS, MixerSpec, MoeActivation, NormKind, NormSpec, PosEncSpec,
-    QkNormSpec, ResidualSpec, RouterKind, SWA_RING_EXTRA, SparseAttnKind, SpeculatorSpec,
-    WeightNameScheme,
+    QkNormSpec, ResidualSpec, RopeScalingSpec, RouterKind, SWA_RING_EXTRA, SparseAttnKind,
+    SpeculatorSpec, WeightNameScheme,
 };
 pub use checkpoint::{Checkpoint, MmapSlice, TensorEntry};
 pub use config::{LoopConfig, TextConfig};

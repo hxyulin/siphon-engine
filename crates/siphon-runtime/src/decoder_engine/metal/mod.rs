@@ -681,17 +681,6 @@ mod tests {
             let direct = canonical_written_buf_mask(id.name());
             let cached = kernel_abi_buf_masks(id);
             assert_eq!(cached, direct, "cache mismatch for {id:?}");
-            // `RopeKvBf16` is optional until the pinned Laminar revision exports it.
-            if id == KernelId::RopeKvBf16
-                && !siphon_kernels::CANONICAL_CORE_KERNEL_NAMES.contains(&id.name())
-            {
-                assert!(
-                    cached.is_none(),
-                    "unexpected ABI mask for unexported optional kernel `{}`",
-                    id.name()
-                );
-                continue;
-            }
             let (read_mask, write_mask) = cached.unwrap_or_else(|| {
                 panic!(
                     "KernelId::{id:?} (`{}`) missing from laminar canonical_written_buf_mask",
@@ -836,6 +825,14 @@ kernel void laminar_add_inplace_bf16(
             let bf16_pipes = GenericMetalPipelines::compile(&dev, &bf16_spec)
                 .unwrap_or_else(|e| panic!("compile {name} BF16 canonical MSL: {e}"));
             assert!(bf16_pipes.gemm_bf16.is_some());
+            assert!(
+                bf16_pipes.dense_bf16.is_some(),
+                "{name} should compile lean dense_bf16 Metal 4 PSOs"
+            );
+            assert!(
+                bf16_pipes.dense_moe.is_none(),
+                "{name} should not compile full dense_moe Metal 4 PSOs"
+            );
             assert_eq!(bf16_pipes.rope_kv_bf16.is_some(), expect_plain_rope);
             assert_eq!(
                 bf16_pipes.dflash_qk_norm_rope_kv.is_some(),

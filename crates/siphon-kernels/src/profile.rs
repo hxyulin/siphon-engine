@@ -517,9 +517,9 @@ impl ModelKernelProfile {
                     .or_else(|| first_moe.map(|(_, _, inter)| inter))
                     .unwrap_or(spec.hidden * 3);
                 let rope_theta = match pos_enc {
-                    PosEncSpec::Rope { theta, .. } | PosEncSpec::MRope { theta, .. } => {
-                        theta as f32
-                    }
+                    PosEncSpec::Rope { theta, .. }
+                    | PosEncSpec::ScaledRope { theta, .. }
+                    | PosEncSpec::MRope { theta, .. } => theta as f32,
                     PosEncSpec::None | PosEncSpec::RelativeBias { .. } => 500_000.0,
                 };
                 let kv_enc = match kv_enc {

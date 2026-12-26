@@ -590,34 +590,73 @@ impl<B> DeviceLoraState<B> {
 // GPU QK-Norm Eligibility & Post-Norm Fusion Planning
 // ============================================================================
 
-/// Returns `true` when canonical 128-dim GPU QK-norm + RoPE + KV-append kernels support `g`.
+/// Returns `true` when GPU BF16 GQA attention kernels support `g` on `caps`.
+#[inline]
+#[must_use]
+pub(super) fn can_use_gpu_attn(caps: &DriverCaps, g: AttnGeom) -> bool {
+    if caps.gpu_attn_exact_128 {
+        g.head_dim == 128 && (g.n_q / g.n_kv) <= 16
+    } else {
+        g.head_dim > 0 && g.head_dim <= caps.max_gpu_attn_head_dim
+    }
+}
+
+/// Returns `true` when single-slot GPU QK-norm + RoPE + KV-append kernels support `g` on `caps`.
 ///
 /// The weighted kernel always rotates, so weighted QK-norm without `RoPE` stays on the host.
 /// Its weights already include the `+1` of [`siphon::NormKind::OnePlusW`].
 #[inline]
 #[must_use]
-#[cfg_attr(
-    not(any(target_os = "linux", target_os = "windows", target_os = "macos")),
-    expect(dead_code, reason = "used by CUDA and Metal backends")
-)]
-fn can_use_gpu_qk_128(
+pub(super) fn can_use_gpu_qk(
+    caps: &DriverCaps,
+    has_kernel: &impl Fn(KernelId) -> bool,
     g: AttnGeom,
     pos_enc: &PosEncSpec,
-    has_weighted_qk_kernel: bool,
-    has_plain_rope_kernel: bool,
-    allow_none_global_nope: bool,
 ) -> bool {
-    if g.head_dim != 128 {
+    if caps.gpu_attn_exact_128 && g.head_dim != 128 {
+        return false;
+    }
+    if g.head_dim == 0 || !g.head_dim.is_multiple_of(2) || g.head_dim > caps.max_gpu_attn_head_dim {
+        return false;
+    }
+    let has_weighted_qk = caps.gpu_weighted_qk_norm && has_kernel(KernelId::DflashQkNormRopeKv);
+    let has_plain_rope = has_kernel(KernelId::RopeKvBf16);
+    let rope_ok = matches!(pos_enc, PosEncSpec::None) || is_full_rope(pos_enc);
+    match g.qk_norm {
+        QkNormSpec::Weightless { .. } => rope_ok,
+        QkNormSpec::RmsNorm { .. } => has_weighted_qk && is_full_rope(pos_enc),
+        QkNormSpec::None => {
+            (has_plain_rope && is_full_rope(pos_enc))
+                || (caps.allow_none_global_nope_qk
+                    && matches!(pos_enc, PosEncSpec::None)
+                    && g.window == 0)
+        }
+        QkNormSpec::L2Clip { .. } => false,
+    }
+}
+
+/// Returns `true` when indirect batched GPU QK-norm + RoPE + KV-append kernels support `g` on
+/// `caps` (used by `GraphMode::BatchedDevicePos` and single-launch batched SWA decode).
+#[inline]
+#[must_use]
+pub(super) fn can_use_gpu_qk_batched(
+    caps: &DriverCaps,
+    has_kernel: &impl Fn(KernelId) -> bool,
+    g: AttnGeom,
+    pos_enc: &PosEncSpec,
+) -> bool {
+    if !can_use_gpu_attn(caps, g) || !g.head_dim.is_multiple_of(2) {
         return false;
     }
     let rope_ok = matches!(pos_enc, PosEncSpec::None) || is_full_rope(pos_enc);
     match g.qk_norm {
-        QkNormSpec::Weightless { .. } => rope_ok,
-        QkNormSpec::RmsNorm { .. } => has_weighted_qk_kernel && is_full_rope(pos_enc),
-        QkNormSpec::None => {
-            (has_plain_rope_kernel && is_full_rope(pos_enc))
-                || (allow_none_global_nope && matches!(pos_enc, PosEncSpec::None) && g.window == 0)
+        QkNormSpec::Weightless { .. } => rope_ok && has_kernel(KernelId::QkNormRopeKvBf16Batched),
+        QkNormSpec::RmsNorm { .. } => {
+            caps.gpu_weighted_qk_norm
+                && is_full_rope(pos_enc)
+                && has_kernel(KernelId::WeightedQkNormRopeKvBf16Batched)
         }
+        QkNormSpec::None => is_full_rope(pos_enc) && has_kernel(KernelId::RopeKvBf16Batched),
         QkNormSpec::L2Clip { .. } => false,
     }
 }
@@ -650,41 +689,15 @@ pub(super) fn plan_gqa_path(
             !global_bases.is_empty() && global_bases.iter().copied().all(base_ok)
         }
     };
-    let gpu_attn = all_aligned
-        && if caps.gpu_attn_exact_128 {
-            g.head_dim == 128 && (g.n_q / g.n_kv) <= 16
-        } else {
-            g.head_dim <= caps.max_gpu_attn_head_dim
-        };
-    let has_weighted_qk = caps.gpu_weighted_qk_norm && has_kernel(KernelId::DflashQkNormRopeKv);
-    let has_plain_rope = has_kernel(KernelId::RopeKvBf16);
-    let gpu_qk = if caps.gpu_attn_exact_128 {
-        can_use_gpu_qk_128(
-            g,
-            pos_enc,
-            has_weighted_qk,
-            has_plain_rope,
-            caps.allow_none_global_nope_qk,
-        )
-    } else if g.head_dim > 0 && g.head_dim.is_multiple_of(2) {
-        match g.qk_norm {
-            QkNormSpec::Weightless { .. } => {
-                matches!(pos_enc, PosEncSpec::None) || is_full_rope(pos_enc)
-            }
-            QkNormSpec::RmsNorm { .. } => has_weighted_qk && is_full_rope(pos_enc),
-            QkNormSpec::None => has_plain_rope && is_full_rope(pos_enc),
-            QkNormSpec::L2Clip { .. } => false,
-        }
-    } else {
-        false
-    };
+    let gpu_attn = all_aligned && can_use_gpu_attn(caps, g);
+    let gpu_qk = can_use_gpu_qk(caps, &has_kernel, g, pos_enc);
     if !(gpu_attn && gpu_qk) {
         return GqaPath::Host { gpu_attn };
     }
     match kv_mode {
         DecoderKvAddressing::SingleSlot { .. } => GqaPath::GpuSingle,
         DecoderKvAddressing::BatchedSlots { global_bases, .. } => {
-            let batched_kernels = has_kernel(KernelId::QkNormRopeKvBf16Batched)
+            let batched_kernels = can_use_gpu_qk_batched(caps, &has_kernel, g, pos_enc)
                 || (has_nvfp4_kv && has_kernel(KernelId::QkNormKvNvfp4Batched));
             let slots_ok = global_bases.iter().all(|&b| base_ok(b))
                 && caps.is_storage_offset_aligned(g.n_q * g.head_dim * 2)
@@ -1247,5 +1260,77 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn scaled_rope_and_batched_gpu_qk_plan() {
+        let caps = DriverCaps {
+            gpu_attn_exact_128: false,
+            max_gpu_attn_head_dim: 512,
+            gpu_weighted_qk_norm: true,
+            ..DriverCaps::default()
+        };
+        let has = |id| matches!(id, KernelId::DflashQkNormRopeKv | KernelId::RopeKvBf16);
+        let scaled = PosEncSpec::ScaledRope {
+            theta: 500_000.0,
+            partial_rotary_factor: 1.0,
+            scaling: siphon::RopeScalingSpec::Llama3 {
+                factor: 32.0,
+                low_freq_factor: 1.0,
+                high_freq_factor: 4.0,
+                original_max_position_embeddings: 8192,
+            },
+        };
+        let llama_g = AttnGeom {
+            n_q: 24,
+            n_kv: 8,
+            head_dim: 64,
+            window: 0,
+            use_rope: 1,
+            rope_theta: 500_000.0,
+            qk_norm: QkNormSpec::None,
+            output_gate: false,
+            scale: 1.0,
+        };
+        assert_eq!(
+            plan_gqa_path(&caps, has, llama_g, &scaled, ONE, false),
+            GqaPath::Host { gpu_attn: true },
+            "ScaledRope must route QK RoPE to host while keeping GPU attention"
+        );
+
+        let has_batched = |id| {
+            matches!(
+                id,
+                KernelId::QkNormRopeKvBf16Batched
+                    | KernelId::WeightedQkNormRopeKvBf16Batched
+                    | KernelId::RopeKvBf16Batched
+            )
+        };
+        assert!(can_use_gpu_qk_batched(
+            &caps,
+            &has_batched,
+            llama_g,
+            &rope(1.0)
+        ));
+        assert!(!can_use_gpu_qk_batched(
+            &caps,
+            &has_batched,
+            llama_g,
+            &scaled
+        ));
+        let gemma_g = AttnGeom {
+            head_dim: 256,
+            qk_norm: QkNormSpec::RmsNorm {
+                norm_kind: NormKind::OnePlusW,
+                eps: 1e-6,
+            },
+            ..llama_g
+        };
+        assert!(can_use_gpu_qk_batched(
+            &caps,
+            &has_batched,
+            gemma_g,
+            &rope(1.0)
+        ));
     }
 }

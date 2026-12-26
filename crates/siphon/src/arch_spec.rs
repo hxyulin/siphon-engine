@@ -157,6 +157,94 @@ impl NormSpec {
     }
 }
 
+/// Frequency scaling scheme for long-context Rotary Position Embeddings (`rope_scaling`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "rope_type", rename_all = "snake_case")]
+pub enum RopeScalingSpec {
+    /// Linear position interpolation (`inv_freq /= factor`).
+    Linear {
+        /// Scaling factor (`> 1.0`).
+        factor: f64,
+    },
+    /// Llama 3.1 / 3.2 wavelength-banded frequency scaling.
+    Llama3 {
+        /// Low-frequency divisor (`factor`).
+        factor: f64,
+        /// Lower wavelength threshold multiplier.
+        low_freq_factor: f64,
+        /// Upper wavelength threshold multiplier.
+        high_freq_factor: f64,
+        /// Pre-scaling training context length.
+        original_max_position_embeddings: usize,
+    },
+    /// YaRN NTK-by-parts frequency ramp.
+    Yarn {
+        /// Context extension factor.
+        factor: f64,
+        /// High-frequency rotation threshold (`beta_fast`, default `32.0`).
+        beta_fast: f64,
+        /// Low-frequency rotation threshold (`beta_slow`, default `1.0`).
+        beta_slow: f64,
+        /// Pre-scaling training context length.
+        original_max_position_embeddings: usize,
+    },
+}
+
+impl RopeScalingSpec {
+    /// Computes the scaled inverse frequency for rotary dimension pair `pair_idx` (`0..rot_dim/2`).
+    #[must_use]
+    pub fn inv_freq_for_pair(self, pair_idx: usize, rot_dim: usize, theta: f64) -> f64 {
+        let base = 1.0 / theta.powf((2 * pair_idx) as f64 / rot_dim as f64);
+        match self {
+            Self::Linear { factor } => base / factor.max(1e-9),
+            Self::Llama3 {
+                factor,
+                low_freq_factor,
+                high_freq_factor,
+                original_max_position_embeddings,
+            } => {
+                let orig = original_max_position_embeddings.max(1) as f64;
+                let wavelen = 2.0 * std::f64::consts::PI / base;
+                let low_wavelen = orig / low_freq_factor.max(1e-9);
+                let high_wavelen = orig / high_freq_factor.max(1e-9);
+                if wavelen < high_wavelen {
+                    base
+                } else if wavelen > low_wavelen {
+                    base / factor.max(1e-9)
+                } else {
+                    let denom = (high_freq_factor - low_freq_factor).max(1e-9);
+                    let smooth = ((orig / wavelen) - low_freq_factor) / denom;
+                    (1.0 - smooth) * (base / factor.max(1e-9)) + smooth * base
+                }
+            }
+            Self::Yarn {
+                factor,
+                beta_fast,
+                beta_slow,
+                original_max_position_embeddings,
+            } => {
+                let orig = original_max_position_embeddings.max(1) as f64;
+                let find_corr_dim = |num_rot: f64| {
+                    (rot_dim as f64 * (orig / (num_rot * 2.0 * std::f64::consts::PI)).ln())
+                        / (2.0 * theta.ln())
+                };
+                let low = find_corr_dim(beta_fast).floor().max(0.0);
+                let high = find_corr_dim(beta_slow)
+                    .ceil()
+                    .min(rot_dim.saturating_sub(1) as f64);
+                let idx = pair_idx as f64;
+                let ramp = if (high - low).abs() < 1e-9 {
+                    if idx < low { 0.0 } else { 1.0 }
+                } else {
+                    ((idx - low) / (high - low)).clamp(0.0, 1.0)
+                };
+                let interp = base / factor.max(1e-9);
+                interp * ramp + base * (1.0 - ramp)
+            }
+        }
+    }
+}
+
 /// Positional encoding scheme applied inside an attention mixer.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -169,6 +257,15 @@ pub enum PosEncSpec {
         theta: f64,
         /// Fraction of `head_dim` rotated (`1.0` for full RoPE).
         partial_rotary_factor: f64,
+    },
+    /// Scaled 1D Rotary Position Embedding (`llama3`, `linear`, or `yarn` `rope_scaling`).
+    ScaledRope {
+        /// Base frequency (`rope_theta`).
+        theta: f64,
+        /// Fraction of `head_dim` rotated (`1.0` for full RoPE).
+        partial_rotary_factor: f64,
+        /// Frequency scaling parameters from `config.json`.
+        scaling: RopeScalingSpec,
     },
     /// Multimodal 3D M-RoPE (Qwen 4).
     MRope {
@@ -1508,6 +1605,13 @@ impl DecoderArchSpec {
             .and_then(Value::as_f64)
             .or_else(|| json_opt_f64(inner, &root, &["partial_rotary_factor"]))
             .unwrap_or(1.0);
+        let rope_scaling = parse_rope_scaling(
+            inner
+                .get("rope_scaling")
+                .or_else(|| root.get("rope_scaling"))
+                .or_else(|| inner.get("rope_parameters")),
+            max_pos,
+        );
 
         let is_gemma2 = family == "gemma2";
         let is_gemma3 = family == "gemma3" || family == "gemma3_text";
@@ -1702,15 +1806,23 @@ impl DecoderArchSpec {
                     indexer: None,
                 }
             } else {
+                let pos_enc = match rope_scaling {
+                    Some(scaling) => PosEncSpec::ScaledRope {
+                        theta: layer_theta,
+                        partial_rotary_factor: partial_rotary,
+                        scaling,
+                    },
+                    None => PosEncSpec::Rope {
+                        theta: layer_theta,
+                        partial_rotary_factor: partial_rotary,
+                    },
+                };
                 MixerSpec::GqaAttn {
                     n_q,
                     n_kv,
                     head_dim,
                     window: layer_window,
-                    pos_enc: PosEncSpec::Rope {
-                        theta: layer_theta,
-                        partial_rotary_factor: partial_rotary,
-                    },
+                    pos_enc,
                     qk_norm,
                     output_gate: false,
                     kv_enc: KvCacheEncSpec::Bf16,
@@ -2675,7 +2787,7 @@ impl DecoderArchSpec {
                 plan: false,
                 vision: false,
                 prefix_cache: true,
-                host_cache: false,
+                host_cache: true,
                 abliterate: false,
                 bundled_draft: false,
                 dflash2: false,
@@ -2690,7 +2802,7 @@ impl DecoderArchSpec {
                 plan: false,
                 vision: true,
                 prefix_cache: true,
-                host_cache: false,
+                host_cache: true,
                 abliterate: false,
                 bundled_draft: false,
                 dflash2: true,
@@ -2735,7 +2847,7 @@ impl DecoderArchSpec {
                 plan: false,
                 vision: false,
                 prefix_cache: true,
-                host_cache: false,
+                host_cache: true,
                 abliterate: false,
                 bundled_draft: false,
                 dflash2: matches!(self.speculator, SpeculatorSpec::DFlash2 { .. }),
@@ -2870,6 +2982,46 @@ fn json_opt_f32(inner: &Value, root: &Value, keys: &[&str]) -> Option<f32> {
 
 fn json_opt_f64(inner: &Value, root: &Value, keys: &[&str]) -> Option<f64> {
     json_lookup(inner, root, keys).and_then(Value::as_f64)
+}
+
+fn parse_rope_scaling(val: Option<&Value>, max_pos: usize) -> Option<RopeScalingSpec> {
+    let obj = val?.as_object()?;
+    let kind = obj
+        .get("rope_type")
+        .or_else(|| obj.get("type"))
+        .and_then(Value::as_str)?;
+    let factor = obj.get("factor").and_then(Value::as_f64).unwrap_or(1.0);
+    if kind == "default" || factor <= 1.0 {
+        return None;
+    }
+    let orig_ctx = obj
+        .get("original_max_position_embeddings")
+        .and_then(Value::as_u64)
+        .and_then(|v| usize::try_from(v).ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(max_pos.max(1));
+    match kind {
+        "linear" => Some(RopeScalingSpec::Linear { factor }),
+        "llama3" => Some(RopeScalingSpec::Llama3 {
+            factor,
+            low_freq_factor: obj
+                .get("low_freq_factor")
+                .and_then(Value::as_f64)
+                .unwrap_or(1.0),
+            high_freq_factor: obj
+                .get("high_freq_factor")
+                .and_then(Value::as_f64)
+                .unwrap_or(4.0),
+            original_max_position_embeddings: orig_ctx,
+        }),
+        "yarn" => Some(RopeScalingSpec::Yarn {
+            factor,
+            beta_fast: obj.get("beta_fast").and_then(Value::as_f64).unwrap_or(32.0),
+            beta_slow: obj.get("beta_slow").and_then(Value::as_f64).unwrap_or(1.0),
+            original_max_position_embeddings: orig_ctx,
+        }),
+        _ => None,
+    }
 }
 
 fn json_opt_bool(inner: &Value, root: &Value, keys: &[&str]) -> Option<bool> {
@@ -5196,5 +5348,76 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn parses_rope_scaling_variants_and_computes_inv_freqs() {
+        let llama32 = DecoderArchSpec::from_hf_config_str(
+            r#"{
+                "model_type": "llama",
+                "hidden_size": 3072,
+                "intermediate_size": 8192,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 24,
+                "num_key_value_heads": 8,
+                "vocab_size": 128256,
+                "rope_theta": 500000.0,
+                "rope_scaling": {
+                    "rope_type": "llama3",
+                    "factor": 32.0,
+                    "low_freq_factor": 1.0,
+                    "high_freq_factor": 4.0,
+                    "original_max_position_embeddings": 8192
+                }
+            }"#,
+        )
+        .expect("parse Llama 3.2 rope_scaling");
+        let MixerSpec::GqaAttn {
+            pos_enc:
+                PosEncSpec::ScaledRope {
+                    theta,
+                    partial_rotary_factor,
+                    scaling,
+                },
+            ..
+        } = &llama32.layers[0].mixer
+        else {
+            panic!("expected ScaledRope for Llama 3.2");
+        };
+        assert!((*theta - 500_000.0).abs() < 1e-6);
+        assert!((*partial_rotary_factor - 1.0).abs() < 1e-6);
+        // High-frequency pair (i = 0, wavelength = 2*pi << 8192/4) is unscaled.
+        let f0 = scaling.inv_freq_for_pair(0, 128, 500_000.0);
+        assert!((f0 - 1.0).abs() < 1e-9);
+        // Low-frequency pair (i = 63, wavelength >> 8192) is divided by factor=32.
+        let base_last = 500_000.0_f64.powf(-(126.0 / 128.0));
+        let f_last = scaling.inv_freq_for_pair(63, 128, 500_000.0);
+        assert!((f_last - base_last / 32.0).abs() < 1e-12);
+
+        // `rope_type: "default"` stays ordinary `PosEncSpec::Rope`.
+        let default_rope = DecoderArchSpec::from_hf_config_str(
+            r#"{
+                "model_type": "llama",
+                "hidden_size": 512,
+                "intermediate_size": 1024,
+                "num_hidden_layers": 1,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "vocab_size": 1024,
+                "rope_scaling": {"rope_type": "default"}
+            }"#,
+        )
+        .expect("parse default rope_scaling");
+        assert!(matches!(
+            default_rope.layers[0].mixer,
+            MixerSpec::GqaAttn {
+                pos_enc: PosEncSpec::Rope { .. },
+                ..
+            }
+        ));
+
+        // Linear scaling divides every frequency by `factor`.
+        let linear = RopeScalingSpec::Linear { factor: 4.0 };
+        assert!((linear.inv_freq_for_pair(0, 64, 10_000.0) - 0.25).abs() < 1e-12);
     }
 }

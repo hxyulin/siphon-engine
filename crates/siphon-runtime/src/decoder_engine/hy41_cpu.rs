@@ -988,7 +988,9 @@ pub(super) fn run_mla_slice_cpu(
     };
 
     let theta = match *pos_enc {
-        siphon::PosEncSpec::Rope { theta, .. } | siphon::PosEncSpec::MRope { theta, .. } => theta,
+        siphon::PosEncSpec::Rope { theta, .. }
+        | siphon::PosEncSpec::ScaledRope { theta, .. }
+        | siphon::PosEncSpec::MRope { theta, .. } => theta,
         _ => 1_000_000.0,
     };
     let qk_dim = qk_nope_head_dim + qk_rope_head_dim;

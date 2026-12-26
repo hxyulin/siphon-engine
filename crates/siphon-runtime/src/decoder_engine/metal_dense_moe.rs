@@ -36,16 +36,123 @@ pub(super) struct MlaSplitKPlan<'a> {
     pub(super) part_ml_bytes: usize,
 }
 
+/// Lean Apple Silicon Metal 3.1+ & Metal 4 dense BF16 GEMV/GEMM fast-path pipelines (`1r`/`2r`/
+/// `4r`/`coop`, `t2..=t8`, and `matmul2d` `16x32x64`/`64x32x64`/`128x64x64`), compiled without
+/// MoE/FP8/INT4/MLA/Hy4.1 shaders for dense BF16 models (Llama 3, Qwen 3, Gemma 3, Mistral).
+pub(super) struct DenseBf16MetalPipelines {
+    gemv_1r: MetalPipeline,
+    gemv_2r: MetalPipeline,
+    gemv_4r: MetalPipeline,
+    gemv_coop: MetalPipeline,
+    gemm_tn: [MetalPipeline; 7],
+    gemm_16l2r_tn: [MetalPipeline; 7],
+    m4_16: Option<MetalPipeline>,
+    m4_64: Option<MetalPipeline>,
+    m4_128: Option<MetalPipeline>,
+}
+
+impl DenseBf16MetalPipelines {
+    pub(super) fn compile(
+        dev: &MetalDevice,
+        lib: &MetalLibrary,
+        is_metal4: bool,
+        jit: Option<&MetalJitOverrides>,
+    ) -> Result<Self> {
+        let base_specs: [(&str, u32, u32); 18] = [
+            ("laminar_gemm_bf16_fast_1r_128b", 128, 0),
+            ("laminar_gemm_bf16_fast_2r_128b", 128, 0),
+            ("laminar_gemm_bf16_fast_4r_128b", 128, 0),
+            ("laminar_gemm_bf16_fast_coop_1r", 128, 0),
+            ("laminar_gemm_bf16_fast_t2", 128, 0),
+            ("laminar_gemm_bf16_fast_t3", 128, 0),
+            ("laminar_gemm_bf16_fast_t4", 128, 0),
+            ("laminar_gemm_bf16_fast_t5", 128, 0),
+            ("laminar_gemm_bf16_fast_t6", 128, 0),
+            ("laminar_gemm_bf16_fast_t7", 128, 0),
+            ("laminar_gemm_bf16_fast_t8", 128, 0),
+            ("laminar_gemm_bf16_fast_16l2r_t2", 128, 0),
+            ("laminar_gemm_bf16_fast_16l2r_t3", 128, 0),
+            ("laminar_gemm_bf16_fast_16l2r_t4", 128, 0),
+            ("laminar_gemm_bf16_fast_16l2r_t5", 128, 0),
+            ("laminar_gemm_bf16_fast_16l2r_t6", 128, 0),
+            ("laminar_gemm_bf16_fast_16l2r_t7", 128, 0),
+            ("laminar_gemm_bf16_fast_16l2r_t8", 128, 0),
+        ];
+        let m4_specs: [(&str, u32, u32); 3] = [
+            ("laminar_gemm_bf16_m4_16x32x64", 128, 0),
+            ("laminar_gemm_bf16_m4_64x32x64", 128, 0),
+            ("laminar_gemm_bf16_m4_128x64x64", 128, 0),
+        ];
+        let mut specs = Vec::with_capacity(base_specs.len() + if is_metal4 { 3 } else { 0 });
+        specs.extend_from_slice(&base_specs);
+        if is_metal4 {
+            specs.extend_from_slice(&m4_specs);
+        }
+        let mut it = compile_metal_pso_batch(dev, lib, &specs, jit)?.into_iter();
+        let mut next = || it.next().expect("compiled dense_bf16 PSO");
+        Ok(Self {
+            gemv_1r: next(),
+            gemv_2r: next(),
+            gemv_4r: next(),
+            gemv_coop: next(),
+            gemm_tn: [next(), next(), next(), next(), next(), next(), next()],
+            gemm_16l2r_tn: [next(), next(), next(), next(), next(), next(), next()],
+            m4_16: is_metal4.then(&mut next),
+            m4_64: is_metal4.then(&mut next),
+            m4_128: is_metal4.then(&mut next),
+        })
+    }
+
+    /// Selects the optimal Metal 3.1+ / Metal 4 BF16 GEMV/GEMM pipeline and grid, or `None` to
+    /// fall back to canonical `laminar_gemm_bf16`.
+    pub(super) fn select_bf16(
+        &self,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Option<(&MetalPipeline, [u32; 3])> {
+        let (m32, n32) = (m as u32, n as u32);
+        if m == 1 && k.is_multiple_of(8) {
+            if n <= 768 && k >= 1024 {
+                return Some((&self.gemv_coop, [n32, 1, 1]));
+            }
+            if n < 1536 {
+                return Some((&self.gemv_1r, [n32.div_ceil(4), 1, 1]));
+            }
+            if n < 4096 {
+                return Some((&self.gemv_2r, [n32.div_ceil(8), 1, 1]));
+            }
+            return Some((&self.gemv_4r, [n32.div_ceil(16), 1, 1]));
+        }
+        if (2..=8).contains(&m) {
+            if k.is_multiple_of(8) && n >= 1536 {
+                return Some((&self.gemm_16l2r_tn[m - 2], [n32.div_ceil(16), 1, 1]));
+            }
+            if k.is_multiple_of(4) {
+                return Some((&self.gemm_tn[m - 2], [n32.div_ceil(8), 1, 1]));
+            }
+        }
+        if m >= 9 && k.is_multiple_of(64) {
+            if m <= 32
+                && let Some(ref p) = self.m4_16
+            {
+                return Some((p, [n32.div_ceil(32), m32.div_ceil(16), 1]));
+            }
+            if m <= 128
+                && let Some(ref p) = self.m4_64
+            {
+                return Some((p, [n32.div_ceil(32), m32.div_ceil(64), 1]));
+            }
+            if let Some(ref p) = self.m4_128 {
+                return Some((p, [n32.div_ceil(64), m32.div_ceil(128), 1]));
+            }
+        }
+        None
+    }
+}
+
 pub(super) struct DenseMoeMetalPipelines {
-    bf16_1r: MetalPipeline,
-    bf16_2r: MetalPipeline,
-    bf16_4r: MetalPipeline,
-    bf16_coop: MetalPipeline,
-    bf16_tn: [MetalPipeline; 7],       // t2..=t8 (32-lane, 2r, 8 rows/TG)
-    bf16_16l2r_tn: [MetalPipeline; 7], // 16l2r_t2..=t8 (16-lane, 2r, 16 rows/TG)
-    bf16_m4_16: Option<MetalPipeline>,
-    bf16_m4_64: Option<MetalPipeline>,
-    bf16_m4_128: Option<MetalPipeline>,
+    pub(super) bf16: DenseBf16MetalPipelines,
 
     fp8_2r: MetalPipeline,
     fp8_2r_u2: MetalPipeline,
@@ -510,15 +617,17 @@ impl DenseMoeMetalPipelines {
         let mla_m4_32h_splitk = is_metal4.then(&mut next);
         let idx_score_m4_prefill = is_metal4.then(next);
         Ok(Self {
-            bf16_1r,
-            bf16_2r,
-            bf16_4r,
-            bf16_coop,
-            bf16_tn,
-            bf16_16l2r_tn,
-            bf16_m4_16,
-            bf16_m4_64,
-            bf16_m4_128,
+            bf16: DenseBf16MetalPipelines {
+                gemv_1r: bf16_1r,
+                gemv_2r: bf16_2r,
+                gemv_4r: bf16_4r,
+                gemv_coop: bf16_coop,
+                gemm_tn: bf16_tn,
+                gemm_16l2r_tn: bf16_16l2r_tn,
+                m4_16: bf16_m4_16,
+                m4_64: bf16_m4_64,
+                m4_128: bf16_m4_128,
+            },
             fp8_2r,
             fp8_2r_u2,
             fp8_2r_u2_256,
@@ -645,53 +754,6 @@ impl DenseMoeMetalPipelines {
                 combine_grid: [(hd / 4).div_ceil(128), 1, 1],
                 tmp_bytes,
             });
-        }
-        None
-    }
-
-    /// Selects the optimal Metal 3.1+ / Metal 4 BF16 GEMV/GEMM pipeline and grid, or `None` to
-    /// fall back to canonical `laminar_gemm_bf16`.
-    pub(super) fn select_bf16(
-        &self,
-        m: usize,
-        n: usize,
-        k: usize,
-    ) -> Option<(&MetalPipeline, [u32; 3])> {
-        let (m32, n32) = (m as u32, n as u32);
-        if m == 1 && k.is_multiple_of(8) {
-            if n <= 768 && k >= 1024 {
-                return Some((&self.bf16_coop, [n32, 1, 1]));
-            }
-            if n < 1536 {
-                return Some((&self.bf16_1r, [n32.div_ceil(4), 1, 1]));
-            }
-            if n < 4096 {
-                return Some((&self.bf16_2r, [n32.div_ceil(8), 1, 1]));
-            }
-            return Some((&self.bf16_4r, [n32.div_ceil(16), 1, 1]));
-        }
-        if (2..=8).contains(&m) {
-            if k.is_multiple_of(8) && n >= 1536 {
-                return Some((&self.bf16_16l2r_tn[m - 2], [n32.div_ceil(16), 1, 1]));
-            }
-            if k.is_multiple_of(4) {
-                return Some((&self.bf16_tn[m - 2], [n32.div_ceil(8), 1, 1]));
-            }
-        }
-        if m >= 9 && k.is_multiple_of(64) {
-            if m <= 32
-                && let Some(ref p) = self.bf16_m4_16
-            {
-                return Some((p, [n32.div_ceil(32), m32.div_ceil(16), 1]));
-            }
-            if m <= 128
-                && let Some(ref p) = self.bf16_m4_64
-            {
-                return Some((p, [n32.div_ceil(32), m32.div_ceil(64), 1]));
-            }
-            if let Some(ref p) = self.bf16_m4_128 {
-                return Some((p, [n32.div_ceil(64), m32.div_ceil(128), 1]));
-            }
         }
         None
     }

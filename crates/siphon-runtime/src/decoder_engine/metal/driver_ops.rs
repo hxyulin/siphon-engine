@@ -141,8 +141,8 @@ impl DeviceDriver for MetalDriver {
             allow_gpu_nvfp4_embed: true,
             allow_nvfp4_kv: true,
             allow_none_global_nope_qk: true,
-            max_gpu_attn_head_dim: 128,
-            gpu_attn_exact_128: true,
+            max_gpu_attn_head_dim: 512,
+            gpu_attn_exact_128: false,
             gpu_weighted_qk_norm: true,
             max_attn_splits: 32,
             graph_mode: GraphMode::None,
@@ -857,9 +857,10 @@ impl DeviceDriver for MetalDriver {
         };
         if let Some((pipe, grid)) = self
             .pipes
-            .dense_moe
+            .dense_bf16
             .as_ref()
-            .and_then(|dm| dm.select_bf16(m, n, k))
+            .or_else(|| self.pipes.dense_moe.as_ref().map(|dm| &dm.bf16))
+            .and_then(|bf16| bf16.select_bf16(m, n, k))
         {
             metal_dispatch(cmd, pipe, grid, [128, 1, 1], &bufs, &params);
             if self.op_profile.is_some() {
@@ -919,9 +920,10 @@ impl DeviceDriver for MetalDriver {
         )?;
         if let Some((pipe, grid)) = self
             .pipes
-            .dense_moe
+            .dense_bf16
             .as_ref()
-            .and_then(|dm| dm.select_bf16(m, n, k))
+            .or_else(|| self.pipes.dense_moe.as_ref().map(|dm| &dm.bf16))
+            .and_then(|bf16| bf16.select_bf16(m, n, k))
         {
             let cmd = self.active_cmd.as_mut().expect("active_cmd present");
             metal_dispatch(

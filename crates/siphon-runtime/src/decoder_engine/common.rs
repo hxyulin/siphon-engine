@@ -608,7 +608,6 @@ pub(super) struct DecoderDimSummary {
     pub has_wide_residual: bool,
     pub has_clamped_relu2: bool,
     pub has_moe: bool,
-    pub has_weightless_128: bool,
     pub has_bf16_kv: bool,
     pub has_nvfp4_kv: bool,
 }
@@ -737,7 +736,6 @@ impl DecoderDimSummary {
             has_wide_residual: matches!(spec.residual, siphon::ResidualSpec::Wide { .. }),
             has_clamped_relu2: false,
             has_moe: false,
-            has_weightless_128: false,
             has_bf16_kv: false,
             has_nvfp4_kv: false,
         };
@@ -748,7 +746,6 @@ impl DecoderDimSummary {
                     n_kv,
                     head_dim,
                     window,
-                    qk_norm,
                     ..
                 } => {
                     s.has_gqa = true;
@@ -757,9 +754,6 @@ impl DecoderDimSummary {
                     s.max_n_q = s.max_n_q.max(n_q);
                     s.max_hd = s.max_hd.max(head_dim);
                     s.max_window = s.max_window.max(window.unwrap_or(0));
-                    if head_dim == 128 && matches!(qk_norm, QkNormSpec::Weightless { .. }) {
-                        s.has_weightless_128 = true;
-                    }
                     if is_layer_nvfp4_kv(&lspec.mixer, requested_kv) {
                         s.has_nvfp4_kv = true;
                     } else {
@@ -1694,6 +1688,26 @@ pub(super) fn global_kv_planes<'a, B>(
                 let row = n_kv * head_dim * 2;
                 planes.extend([(k, row), (v, row)]);
                 planes.extend(idx_k.as_mut().map(|idx| (idx, indexer_head_dim * 2)));
+            }
+            (
+                MixerSpec::Mla {
+                    kv_lora_rank,
+                    qk_rope_head_dim,
+                    indexer,
+                    ..
+                },
+                LayerKvCache::MlaBf16 {
+                    kv,
+                    idx_tok_k,
+                    idx_grp_k,
+                    ..
+                },
+            ) if idx_grp_k.is_none() => {
+                let row = (kv_lora_rank + qk_rope_head_dim) * 2;
+                planes.push((kv, row));
+                if let (Some(tok_k), Some(ix)) = (idx_tok_k.as_mut(), indexer) {
+                    planes.push((tok_k, ix.head_dim * 4));
+                }
             }
             _ => return None,
         }

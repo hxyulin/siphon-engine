@@ -146,8 +146,8 @@ impl DeviceDriver for CudaDriver {
             allow_gpu_nvfp4_embed: self.want_gpu_embed,
             allow_nvfp4_kv: true,
             allow_none_global_nope_qk: false,
-            max_gpu_attn_head_dim: 128,
-            gpu_attn_exact_128: true,
+            max_gpu_attn_head_dim: 512,
+            gpu_attn_exact_128: false,
             gpu_weighted_qk_norm: true,
             max_attn_splits: 64,
             graph_mode: GraphMode::BatchedDevicePos,
@@ -1554,7 +1554,7 @@ impl CudaDecoderBackend {
             )
         })?;
         let module = load_module(gpu.context(), &stem, &cubin_bytes)?;
-        let kernels = GenericCudaKernels::load(module, &loaded.bundle_spec, &[])?;
+        let kernels = GenericCudaKernels::load(module, &loaded.bundle_spec)?;
         let ml5 = if loaded.dims.has_mistral5_ops() {
             Some(Mistral5CudaOps::load(gpu.context(), &target)?)
         } else {
@@ -1701,24 +1701,16 @@ mod tests {
             global_bases: &[0, 64],
             global_limits: &[64, 64],
         };
-        let has_rope = backend.driver.has_kernel(KernelId::RopeKvBf16);
-        let expect_gpu_qk = model_type != "llama" || has_rope;
+        assert!(
+            backend.state.can_use_decode_graph,
+            "{model_type} should enable CUDA decode graph replay"
+        );
         for layer in &backend.state.spec.layers {
             let siphon::MixerSpec::GqaAttn { ref pos_enc, .. } = layer.mixer else {
                 bail!("expected GQA");
             };
             let g = AttnGeom::from_mixer(&layer.mixer);
-            let want_single = if expect_gpu_qk {
-                GqaPath::GpuSingle
-            } else {
-                GqaPath::Host { gpu_attn: true }
-            };
-            let want_batched = if expect_gpu_qk {
-                GqaPath::GpuBatched
-            } else {
-                GqaPath::Host { gpu_attn: true }
-            };
-            for (mode, want) in [(single, want_single), (batched, want_batched)] {
+            for (mode, want) in [(single, GqaPath::GpuSingle), (batched, GqaPath::GpuBatched)] {
                 let has = |id| backend.driver.has_kernel(id);
                 let got = plan_gqa_path(&backend.driver.caps(), has, g, pos_enc, mode, false);
                 assert_eq!(got, want);

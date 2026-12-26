@@ -67,6 +67,8 @@ pub(super) struct GenericCudaKernels {
     pub(super) w4a8: Option<W4a8CudaKernels>,
     pub(super) gemm_bf16: Option<CudaFunction>,
     rope_kv_bf16: Option<CudaFunction>,
+    rope_kv_bf16_batched: Option<CudaFunction>,
+    weighted_qk_norm_rope_kv_bf16_batched: Option<CudaFunction>,
     qk_norm_rope_kv_bf16: Option<CudaFunction>,
     qk_norm_kv_nvfp4: Option<CudaFunction>,
     dflash_qk_norm_rope_kv: Option<CudaFunction>,
@@ -125,19 +127,13 @@ pub(super) struct GenericCudaKernels {
 }
 
 impl GenericCudaKernels {
-    /// Loads the kernels of `bundle_spec`, and `extra` kernels that it does not select.
+    /// Loads the selected canonical CUDA kernels of `bundle_spec`.
     #[expect(
         clippy::too_many_lines,
         reason = "loads all selected canonical CUDA kernels for the model bundle"
     )]
-    pub(super) fn load(
-        module: Arc<CudaModule>,
-        bundle_spec: &CanonicalBundleSpec,
-        extra: &[&'static str],
-    ) -> Result<Self> {
-        let mut selected: BTreeSet<&str> =
-            bundle_spec.selected_kernel_names().into_iter().collect();
-        selected.extend(extra);
+    pub(super) fn load(module: Arc<CudaModule>, bundle_spec: &CanonicalBundleSpec) -> Result<Self> {
+        let selected: BTreeSet<&str> = bundle_spec.selected_kernel_names().into_iter().collect();
         let f = |name: &str| {
             module
                 .load_function(name)
@@ -225,6 +221,10 @@ impl GenericCudaKernels {
             w4a8,
             gemm_bf16: opt("laminar_gemm_bf16")?,
             rope_kv_bf16: opt("laminar_rope_kv_append_bf16")?,
+            rope_kv_bf16_batched: opt("laminar_rope_kv_append_bf16_batched")?,
+            weighted_qk_norm_rope_kv_bf16_batched: opt(
+                "laminar_weighted_qk_norm_rope_kv_append_bf16_batched",
+            )?,
             qk_norm_rope_kv_bf16: opt("laminar_qk_norm_rope_kv_append_bf16")?,
             qk_norm_kv_nvfp4: opt("laminar_qk_norm_kv_append_nvfp4")?,
             dflash_qk_norm_rope_kv: opt("laminar_dflash_qk_norm_rope_kv_append")?,
@@ -300,6 +300,10 @@ impl GenericCudaKernels {
             KernelId::ArgmaxF32 => Some(&self.argmax_f32),
             KernelId::EmbedNvfp4Bf16 => self.embed_nvfp4.as_ref(),
             KernelId::RopeKvBf16 => self.rope_kv_bf16.as_ref(),
+            KernelId::RopeKvBf16Batched => self.rope_kv_bf16_batched.as_ref(),
+            KernelId::WeightedQkNormRopeKvBf16Batched => {
+                self.weighted_qk_norm_rope_kv_bf16_batched.as_ref()
+            }
             KernelId::QkNormRopeKvBf16 => self.qk_norm_rope_kv_bf16.as_ref(),
             KernelId::QkNormKvNvfp4 => self.qk_norm_kv_nvfp4.as_ref(),
             KernelId::DflashQkNormRopeKv => self.dflash_qk_norm_rope_kv.as_ref(),

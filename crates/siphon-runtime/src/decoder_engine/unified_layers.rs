@@ -6,13 +6,13 @@ use siphon::{MixerSpec, PosEncSpec, QkNormSpec, SparseAttnKind};
 
 use super::{
     DecoderKvAddressing,
-    common::{AttnGeom, run_host_kv_and_attn_slices},
+    common::AttnGeom,
     driver::{
         BufSlice, DecodeGraphKey, DeviceDriver, GraphMode, KernelArgs, KernelId, LinearCtx,
         WideResidualArgs,
     },
     hy41_ops::IhcPreMixTarget,
-    layer_plan::{GqaPath, KvSlotSlice, KvSlotSlices, host_kv_rows, plan_gqa_path},
+    layer_plan::{GqaPath, KvSlotSlices, can_use_gpu_qk_batched, plan_gqa_path},
     norm_plus_one_flag,
     unified::{DecoderState, launch_rmsnorm},
     unified_ffn::dispatch_lora_with_driver,
@@ -1028,7 +1028,9 @@ impl<B: DeviceBuffer> DecoderState<B> {
         } else {
             pos0 + rows
         };
-        let n_splits = if driver.has_kernel(KernelId::GqaAttnBf16Splitk)
+        let splitk_geom_ok = g.head_dim == 128 && (g.n_q / g.n_kv) <= 16;
+        let n_splits = if splitk_geom_ok
+            && driver.has_kernel(KernelId::GqaAttnBf16Splitk)
             && (g.window == 0 || g.window >= 128)
         {
             driver.choose_attn_splits(eff_kv, rows)
@@ -1175,10 +1177,14 @@ impl<B: DeviceBuffer> DecoderState<B> {
             );
         }
 
+        let has = |id| driver.has_kernel(id);
+        let pos_enc = match &self.spec.layers[self.stage.start_layer + local_l].mixer {
+            MixerSpec::GqaAttn { pos_enc, .. } => pos_enc,
+            _ => &PosEncSpec::None,
+        };
         if !caps.per_slot_kv
-            && driver.has_kernel(KernelId::QkNormRopeKvBf16Batched)
             && g.window > 0
-            && matches!(g.qk_norm, QkNormSpec::Weightless { .. })
+            && can_use_gpu_qk_batched(&caps, &has, g, pos_enc)
             && let Some(first_slot) = super::common::first_of_slot_run(slots)
         {
             let kv_w = g.n_kv * g.head_dim;
@@ -1186,30 +1192,17 @@ impl<B: DeviceBuffer> DecoderState<B> {
                 self.kv
                     .resolve_bf16_gqa(local_l, first_slot, 0, 0, self.swa_ring_cap, kv_w);
             let slot_kv_stride = (kv_cap * kv_w) as u32;
-            let eps = g.weightless_eps(self.spec.final_norm.eps);
-            let mut qa = KernelArgs::new();
-            qa.buf(&self.q_buf)
-                .buf(&self.k_buf)
-                .buf(&self.v_buf)
-                .buf_at(kv_k, kv_base)
-                .buf_at(kv_v, kv_base)
-                .buf(&self.batch_pos_ids)
-                .u32(batch as u32)
-                .u32(g.n_q as u32)
-                .u32(g.n_kv as u32)
-                .u32(g.head_dim as u32)
-                .f32(eps)
-                .f32(g.rope_theta)
-                .u32(g.use_rope)
-                .u32(kv_cap as u32)
-                .u32(1)
-                .u32(slot_kv_stride);
-            driver.launch_kernel(
-                KernelId::QkNormRopeKvBf16Batched,
-                [(g.n_q + g.n_kv) as u32, batch as u32, 1],
-                [64, 1, 1],
-                0,
-                &qa,
+            self.launch_bf16_qk_append_batched(
+                driver,
+                local_l,
+                g,
+                batch,
+                kv_k,
+                kv_v,
+                kv_base,
+                kv_cap,
+                true,
+                slot_kv_stride,
             )?;
 
             let max_swa = positions
@@ -1217,11 +1210,13 @@ impl<B: DeviceBuffer> DecoderState<B> {
                 .map(|&p| (p + 1).min(g.window))
                 .max()
                 .unwrap_or(1);
-            let n_splits = if driver.has_kernel(KernelId::GqaAttnBf16BatchedSplitk) {
-                driver.choose_attn_splits(max_swa, batch)
-            } else {
-                1
-            };
+            let splitk_geom_ok = g.head_dim == 128 && (g.n_q / g.n_kv) <= 16;
+            let n_splits =
+                if splitk_geom_ok && driver.has_kernel(KernelId::GqaAttnBf16BatchedSplitk) {
+                    driver.choose_attn_splits(max_swa, batch)
+                } else {
+                    1
+                };
             if n_splits > 1 {
                 let (grid, block) = driver.attn_launch_geometry(
                     KernelId::GqaAttnBf16BatchedSplitk,
@@ -1392,32 +1387,24 @@ impl<B: DeviceBuffer> DecoderState<B> {
         } else {
             (kv_cap * kv_w) as u32
         };
-        let mut qa = KernelArgs::new();
-        qa.buf(&self.q_buf)
-            .buf(&self.k_buf)
-            .buf(&self.v_buf)
-            .buf_at(kv_k, kv_base)
-            .buf_at(kv_v, kv_base)
-            .buf(&self.batch_pos_ids)
-            .u32(batch as u32)
-            .u32(g.n_q as u32)
-            .u32(g.n_kv as u32)
-            .u32(g.head_dim as u32)
-            .f32(eps)
-            .f32(g.rope_theta)
-            .u32(g.use_rope)
-            .u32(kv_cap as u32)
-            .u32(u32::from(is_ring))
-            .u32(slot_kv_stride);
-        driver.launch_kernel(
-            KernelId::QkNormRopeKvBf16Batched,
-            [(g.n_q + g.n_kv) as u32, batch as u32, 1],
-            [64, 1, 1],
-            0,
-            &qa,
+        self.launch_bf16_qk_append_batched(
+            driver,
+            local_l,
+            g,
+            batch,
+            kv_k,
+            kv_v,
+            kv_base,
+            kv_cap,
+            is_ring,
+            slot_kv_stride,
         )?;
 
-        if key.n_splits_global > 1 && driver.has_kernel(KernelId::GqaAttnBf16BatchedSplitk) {
+        let splitk_geom_ok = g.head_dim == 128 && (g.n_q / g.n_kv) <= 16;
+        if splitk_geom_ok
+            && key.n_splits_global > 1
+            && driver.has_kernel(KernelId::GqaAttnBf16BatchedSplitk)
+        {
             let n_splits = key.n_splits_global;
             let (grid, block) = driver.attn_launch_geometry(
                 KernelId::GqaAttnBf16BatchedSplitk,
@@ -1469,6 +1456,109 @@ impl<B: DeviceBuffer> DecoderState<B> {
         driver.launch_kernel(KernelId::GqaAttnBf16Batched, grid, block, 0, &aa)
     }
 
+    /// Launches the appropriate indirect batched BF16 QK-norm/RoPE + KV-append kernel for `g`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared batched QK/RoPE append helper for Weightless, RmsNorm, and PlainRoPE layers"
+    )]
+    fn launch_bf16_qk_append_batched<D: DeviceDriver<Buf = B>>(
+        &self,
+        driver: &mut D,
+        local_l: usize,
+        g: AttnGeom,
+        batch: usize,
+        kv_k: &B,
+        kv_v: &B,
+        kv_base: usize,
+        kv_cap: usize,
+        is_ring: bool,
+        slot_kv_stride: u32,
+    ) -> Result<()> {
+        let grid = [(g.n_q + g.n_kv) as u32, batch as u32, 1];
+        match g.qk_norm {
+            QkNormSpec::Weightless { .. } => {
+                let eps = g.weightless_eps(self.spec.final_norm.eps);
+                let mut qa = KernelArgs::new();
+                qa.buf(&self.q_buf)
+                    .buf(&self.k_buf)
+                    .buf(&self.v_buf)
+                    .buf_at(kv_k, kv_base)
+                    .buf_at(kv_v, kv_base)
+                    .buf(&self.batch_pos_ids)
+                    .u32(batch as u32)
+                    .u32(g.n_q as u32)
+                    .u32(g.n_kv as u32)
+                    .u32(g.head_dim as u32)
+                    .f32(eps)
+                    .f32(g.rope_theta)
+                    .u32(g.use_rope)
+                    .u32(kv_cap as u32)
+                    .u32(u32::from(is_ring))
+                    .u32(slot_kv_stride);
+                driver.launch_kernel(KernelId::QkNormRopeKvBf16Batched, grid, [64, 1, 1], 0, &qa)
+            }
+            QkNormSpec::RmsNorm { eps, .. } => {
+                let GenericMixerWeights::GqaAttn(ref aw) = self.layers[local_l].mixer else {
+                    unreachable!("validated GqaAttn weights");
+                };
+                let qn = aw
+                    .q_norm
+                    .as_ref()
+                    .context("RmsNorm QK-norm missing q_norm")?;
+                let kn = aw
+                    .k_norm
+                    .as_ref()
+                    .context("RmsNorm QK-norm missing k_norm")?;
+                let mut qa = KernelArgs::new();
+                qa.buf(&self.q_buf)
+                    .buf(&self.k_buf)
+                    .buf(&self.v_buf)
+                    .buf(qn)
+                    .buf(kn)
+                    .buf_at(kv_k, kv_base)
+                    .buf_at(kv_v, kv_base)
+                    .buf(&self.batch_pos_ids)
+                    .u32(batch as u32)
+                    .u32(g.n_q as u32)
+                    .u32(g.n_kv as u32)
+                    .u32(g.head_dim as u32)
+                    .f32(eps)
+                    .f32(g.rope_theta)
+                    .u32(kv_cap as u32)
+                    .u32(u32::from(is_ring))
+                    .u32(slot_kv_stride);
+                driver.launch_kernel(
+                    KernelId::WeightedQkNormRopeKvBf16Batched,
+                    grid,
+                    [64, 1, 1],
+                    0,
+                    &qa,
+                )
+            }
+            QkNormSpec::None => {
+                let mut qa = KernelArgs::new();
+                qa.buf(&self.q_buf)
+                    .buf(&self.k_buf)
+                    .buf(&self.v_buf)
+                    .buf_at(kv_k, kv_base)
+                    .buf_at(kv_v, kv_base)
+                    .buf(&self.batch_pos_ids)
+                    .u32(batch as u32)
+                    .u32(g.n_q as u32)
+                    .u32(g.n_kv as u32)
+                    .u32(g.head_dim as u32)
+                    .f32(g.rope_theta)
+                    .u32(kv_cap as u32)
+                    .u32(u32::from(is_ring))
+                    .u32(slot_kv_stride);
+                driver.launch_kernel(KernelId::RopeKvBf16Batched, grid, [64, 1, 1], 0, &qa)
+            }
+            QkNormSpec::L2Clip { .. } => {
+                unreachable!("guarded by can_use_gpu_qk_batched")
+            }
+        }
+    }
+
     fn launch_splitk_reduce<D: DeviceDriver<Buf = B>>(
         &self,
         driver: &mut D,
@@ -1496,158 +1586,6 @@ impl<B: DeviceBuffer> DecoderState<B> {
             .u32(n_splits)
             .u32(u32::from(g.output_gate));
         driver.launch_kernel(KernelId::GqaAttnSplitkReduce, grid, block, 0, &ra)
-    }
-
-    #[expect(
-        clippy::too_many_lines,
-        clippy::similar_names,
-        reason = "host fallback for non-GPU QK-norm/partial-RoPE/head-dim layers with optional GPU attention"
-    )]
-    fn run_gqa_host_fallback<D: DeviceDriver<Buf = B>>(
-        &mut self,
-        driver: &mut D,
-        local_l: usize,
-        g: AttnGeom,
-        pos_enc: &PosEncSpec,
-        kv_slices: &KvSlotSlices,
-        use_gpu_attn: bool,
-    ) -> Result<()> {
-        let q_w = g.n_q * g.head_dim;
-        let kv_w = g.n_kv * g.head_dim;
-        let rows_per_slice = kv_slices.rows_per_slice;
-        let can_gpu_attn = use_gpu_attn
-            && driver.has_kernel(KernelId::GqaAttnBf16)
-            && driver.caps().is_storage_offset_aligned(q_w * 2);
-
-        for &slice in kv_slices.as_slice() {
-            let KvSlotSlice {
-                slot,
-                pos0,
-                global_base,
-                global_limit,
-                row_idx,
-            } = slice;
-            let q_off = row_idx * q_w * 2;
-            let kv_off = row_idx * kv_w * 2;
-            let q_bytes_len = rows_per_slice * q_w * 2;
-            let kv_bytes_len = rows_per_slice * kv_w * 2;
-
-            let global_kv_cap = global_limit.min(self.capacity.saturating_sub(global_base));
-            let (kv_k, kv_v, kv_base_bytes, kv_cap, is_ring) = self.kv.resolve_bf16_gqa(
-                local_l,
-                slot,
-                global_base,
-                global_kv_cap,
-                self.swa_ring_cap,
-                kv_w,
-            );
-            let row_bytes = kv_w * 2;
-            let end = pos0 + rows_per_slice;
-            let rows = host_kv_rows(pos0..end, g.window, !can_gpu_attn, kv_cap, is_ring);
-            let host_rows = if is_ring { kv_cap } else { end };
-            let mut h_q = vec![0u8; q_bytes_len];
-            let mut h_k = vec![0u8; kv_bytes_len];
-            let mut h_v = vec![0u8; kv_bytes_len];
-            // Zeroed pages that no row touches are never committed.
-            let mut h_kv_k = vec![0u8; host_rows * row_bytes];
-            let mut h_kv_v = vec![0u8; host_rows * row_bytes];
-            driver.copy_dtoh(&self.q_buf, q_off, &mut h_q)?;
-            driver.copy_dtoh(&self.k_buf, kv_off, &mut h_k)?;
-            driver.copy_dtoh(&self.v_buf, kv_off, &mut h_v)?;
-            for span in rows.read {
-                if span.is_empty() {
-                    continue;
-                }
-                let bytes = span.start * row_bytes..span.end * row_bytes;
-                let src = kv_base_bytes + bytes.start;
-                driver.copy_dtoh(kv_k, src, &mut h_kv_k[bytes.clone()])?;
-                driver.copy_dtoh(kv_v, src, &mut h_kv_v[bytes])?;
-            }
-
-            let h_gate = if !can_gpu_attn && g.output_gate {
-                let mut gb = vec![0u8; q_bytes_len];
-                driver.copy_dtoh(&self.gate_buf, q_off, &mut gb)?;
-                Some(gb)
-            } else {
-                None
-            };
-            let mut h_out = (!can_gpu_attn).then(|| vec![0u8; q_bytes_len]);
-            run_host_kv_and_attn_slices(
-                &mut h_q,
-                &mut h_k,
-                &h_v,
-                &mut h_kv_k,
-                &mut h_kv_v,
-                h_gate.as_deref(),
-                h_out.as_deref_mut(),
-                pos0,
-                rows_per_slice,
-                g,
-                pos_enc,
-                self.host_qk_norms[local_l].q.as_deref(),
-                self.host_qk_norms[local_l].k.as_deref(),
-                kv_cap,
-                is_ring,
-            );
-
-            driver.copy_htod(&h_q, &mut self.q_buf, q_off)?;
-            let (kv_k_m, kv_v_m, kv_base_bytes, _, _) = self.kv.resolve_bf16_gqa_mut(
-                local_l,
-                slot,
-                global_base,
-                global_kv_cap,
-                self.swa_ring_cap,
-                kv_w,
-            );
-            for span in rows.write {
-                if span.is_empty() {
-                    continue;
-                }
-                let bytes = span.start * row_bytes..span.end * row_bytes;
-                let dst = kv_base_bytes + bytes.start;
-                driver.copy_htod(&h_kv_k[bytes.clone()], kv_k_m, dst)?;
-                driver.copy_htod(&h_kv_v[bytes], kv_v_m, dst)?;
-            }
-
-            if let Some(out) = h_out {
-                driver.copy_htod(&out, &mut self.attn_out, q_off)?;
-            } else {
-                let (kv_k, kv_v, kv_base_bytes, kv_cap, is_ring) = self.kv.resolve_bf16_gqa(
-                    local_l,
-                    slot,
-                    global_base,
-                    global_kv_cap,
-                    self.swa_ring_cap,
-                    kv_w,
-                );
-                let kv_span_bytes = kv_cap * row_bytes;
-                let (grid, block) = driver.attn_launch_geometry(
-                    KernelId::GqaAttnBf16,
-                    g.n_q,
-                    g.n_kv,
-                    rows_per_slice,
-                    1,
-                );
-                let mut aa = KernelArgs::new();
-                aa.slice(BufSlice::range(&self.q_buf, q_off, q_bytes_len))
-                    .slice(BufSlice::range(kv_k, kv_base_bytes, kv_span_bytes))
-                    .slice(BufSlice::range(kv_v, kv_base_bytes, kv_span_bytes))
-                    .slice(BufSlice::range(&self.gate_buf, q_off, q_bytes_len))
-                    .slice(BufSlice::range(&self.attn_out, q_off, q_bytes_len))
-                    .u32(pos0 as u32)
-                    .u32(rows_per_slice as u32)
-                    .u32(g.n_q as u32)
-                    .u32(g.n_kv as u32)
-                    .u32(g.head_dim as u32)
-                    .f32(g.scale)
-                    .u32(if is_ring { g.window as u32 } else { 0 })
-                    .u32(kv_cap as u32)
-                    .u32(u32::from(is_ring))
-                    .u32(u32::from(g.output_gate));
-                driver.launch_kernel(KernelId::GqaAttnBf16, grid, block, 0, &aa)?;
-            }
-        }
-        Ok(())
     }
 }
 

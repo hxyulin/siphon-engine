@@ -16,6 +16,7 @@ mod cpu;
 mod cuda;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod cuda_kernels;
+mod decode_graph;
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 mod dflash_common;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
@@ -27,6 +28,7 @@ mod dfly2_cpu;
 mod dfly2_unified;
 mod driver;
 mod dsv41_bridge;
+mod gqa_host;
 mod host_cache;
 mod hy41_cpu;
 mod hy41_cpu_moe;
@@ -2036,6 +2038,7 @@ pub(super) fn multimodal_cache_key(prompt: &[u32], media: &[BatchMedia<'_>]) -> 
 /// QK-norm (`QkNormSpec::None`, e.g. Llama 3 / Mistral) or non-128 `head_dim`.
 #[expect(
     clippy::too_many_arguments,
+    clippy::too_many_lines,
     clippy::similar_names,
     reason = "exact host QK-norm + RoPE + KV cache append shared across CUDA and Metal backends"
 )]
@@ -2093,7 +2096,7 @@ pub(crate) fn apply_rope_and_kv_append_host(
         }
     };
 
-    let (use_rope, theta, rot_dim) = match *pos_enc {
+    let (use_rope, theta, rot_dim, scaling) = match *pos_enc {
         PosEncSpec::Rope {
             theta,
             partial_rotary_factor,
@@ -2110,9 +2113,23 @@ pub(crate) fn apply_rope_and_kv_append_host(
             let rd = (((head_dim as f64) * partial_rotary_factor.max(0.0)).round() as usize)
                 .min(head_dim)
                 & !1usize;
-            (rd > 0, theta, rd)
+            (rd > 0, theta, rd, None)
         }
-        PosEncSpec::None | PosEncSpec::RelativeBias { .. } => (false, 1.0, 0),
+        PosEncSpec::ScaledRope {
+            theta,
+            partial_rotary_factor,
+            scaling,
+        } => {
+            #[expect(
+                clippy::cast_sign_loss,
+                reason = "head_dim and clamped partial_rotary_factor are non-negative"
+            )]
+            let rd = (((head_dim as f64) * partial_rotary_factor.max(0.0)).round() as usize)
+                .min(head_dim)
+                & !1usize;
+            (rd > 0, theta, rd, Some(scaling))
+        }
+        PosEncSpec::None | PosEncSpec::RelativeBias { .. } => (false, 1.0, 0, None),
     };
     let half_rot = rot_dim / 2;
     let head_bytes = head_dim * 2;
@@ -2125,7 +2142,14 @@ pub(crate) fn apply_rope_and_kv_append_host(
             let slice = &mut q_bytes[off..off + head_bytes];
             apply_head_norm(slice, q_norm_w);
             if use_rope {
-                apply_half_split_rope(slice, pos, theta, half_rot);
+                cpu::apply_rope_head_bf16_scaled(
+                    slice,
+                    pos,
+                    theta,
+                    half_rot,
+                    cpu::RopeLayout::HalfSplit,
+                    scaling,
+                );
             }
         }
         let kv_slot = if is_ring {
@@ -2139,35 +2163,20 @@ pub(crate) fn apply_rope_and_kv_append_host(
             let slice = &mut k_bytes[off..off + head_bytes];
             apply_head_norm(slice, k_norm_w);
             if use_rope {
-                apply_half_split_rope(slice, pos, theta, half_rot);
+                cpu::apply_rope_head_bf16_scaled(
+                    slice,
+                    pos,
+                    theta,
+                    half_rot,
+                    cpu::RopeLayout::HalfSplit,
+                    scaling,
+                );
             }
             let dst_off = dst_row_off + h * head_bytes;
             kv_k_bytes[dst_off..dst_off + head_bytes].copy_from_slice(slice);
             kv_v_bytes[dst_off..dst_off + head_bytes]
                 .copy_from_slice(&v_bytes[off..off + head_bytes]);
         }
-    }
-}
-
-fn apply_half_split_rope(head_bytes: &mut [u8], pos: f64, theta: f64, half_rot: usize) {
-    let rot_dim_f = (half_rot * 2) as f64;
-    for i in 0..half_rot {
-        let freq = pos / theta.powf((2 * i) as f64 / rot_dim_f);
-        let (sn, cs) = freq.sin_cos();
-        let o0 = i * 2;
-        let o1 = (i + half_rot) * 2;
-        let x0 = f64::from(bf16_bits_to_f32(u16::from_le_bytes([
-            head_bytes[o0],
-            head_bytes[o0 + 1],
-        ])));
-        let x1 = f64::from(bf16_bits_to_f32(u16::from_le_bytes([
-            head_bytes[o1],
-            head_bytes[o1 + 1],
-        ])));
-        let r0 = (x0 * cs - x1 * sn) as f32;
-        let r1 = (x1 * cs + x0 * sn) as f32;
-        head_bytes[o0..o0 + 2].copy_from_slice(&bf16::from_f32(r0).to_le_bytes());
-        head_bytes[o1..o1 + 2].copy_from_slice(&bf16::from_f32(r1).to_le_bytes());
     }
 }
 

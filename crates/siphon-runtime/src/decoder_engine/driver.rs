@@ -238,6 +238,8 @@ pub enum KernelId {
     EmbedNvfp4Bf16,
     // Attention & KV cache append
     RopeKvBf16,
+    RopeKvBf16Batched,
+    WeightedQkNormRopeKvBf16Batched,
     QkNormRopeKvBf16,
     QkNormKvNvfp4,
     DflashQkNormRopeKv,
@@ -318,6 +320,8 @@ impl KernelId {
         Self::ArgmaxF32,
         Self::EmbedNvfp4Bf16,
         Self::RopeKvBf16,
+        Self::RopeKvBf16Batched,
+        Self::WeightedQkNormRopeKvBf16Batched,
         Self::QkNormRopeKvBf16,
         Self::QkNormKvNvfp4,
         Self::DflashQkNormRopeKv,
@@ -391,6 +395,10 @@ impl KernelId {
             Self::ArgmaxF32 => "laminar_argmax_f32",
             Self::EmbedNvfp4Bf16 => "laminar_embed_nvfp4_bf16",
             Self::RopeKvBf16 => "laminar_rope_kv_append_bf16",
+            Self::RopeKvBf16Batched => "laminar_rope_kv_append_bf16_batched",
+            Self::WeightedQkNormRopeKvBf16Batched => {
+                "laminar_weighted_qk_norm_rope_kv_append_bf16_batched"
+            }
             Self::QkNormRopeKvBf16 => "laminar_qk_norm_rope_kv_append_bf16",
             Self::QkNormKvNvfp4 => "laminar_qk_norm_kv_append_nvfp4",
             Self::DflashQkNormRopeKv => "laminar_dflash_qk_norm_rope_kv_append",

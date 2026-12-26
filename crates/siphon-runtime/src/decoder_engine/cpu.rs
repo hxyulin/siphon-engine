@@ -3074,22 +3074,30 @@ fn canonical_qk_norm_rope_params(
         PosEncSpec::MRope {
             interleaved: true, ..
         }
+        | PosEncSpec::ScaledRope { .. }
         | PosEncSpec::RelativeBias { .. } => None,
     }
 }
 
 /// Applies one rotary position embedding rotation to a single BF16 head slice (`[head_dim * 2]`)
-/// using either [`RopeLayout::HalfSplit`] or [`RopeLayout::Interleaved`].
-pub fn apply_rope_head_bf16(
+/// using either [`RopeLayout::HalfSplit`] or [`RopeLayout::Interleaved`] and optional frequency
+/// scaling (`llama3`, `linear`, `yarn`).
+pub fn apply_rope_head_bf16_scaled(
     head_bytes: &mut [u8],
     pos: f64,
     theta: f64,
     half_rot: usize,
     layout: RopeLayout,
+    scaling: Option<siphon::RopeScalingSpec>,
 ) {
-    let rot_dim_f = (half_rot * 2) as f64;
+    let rot_dim = half_rot * 2;
+    let rot_dim_f = rot_dim as f64;
     for i in 0..half_rot {
-        let freq = pos / theta.powf((2 * i) as f64 / rot_dim_f);
+        let inv_freq = match scaling {
+            Some(sc) => sc.inv_freq_for_pair(i, rot_dim, theta),
+            None => 1.0 / theta.powf((2 * i) as f64 / rot_dim_f),
+        };
+        let freq = pos * inv_freq;
         let (sn, cs) = freq.sin_cos();
         let (o0, o1) = match layout {
             RopeLayout::HalfSplit => (i * 2, (i + half_rot) * 2),
@@ -3187,11 +3195,21 @@ fn apply_qk_norm_rope_kv_append_fallback(
     kv_cap: usize,
     is_ring: bool,
 ) {
-    let (theta, factor, layout) = match *pos_enc {
+    let (theta, factor, layout, scaling) = match *pos_enc {
         PosEncSpec::Rope {
             theta,
             partial_rotary_factor,
-        } => (theta, partial_rotary_factor, RopeLayout::HalfSplit),
+        } => (theta, partial_rotary_factor, RopeLayout::HalfSplit, None),
+        PosEncSpec::ScaledRope {
+            theta,
+            partial_rotary_factor,
+            scaling,
+        } => (
+            theta,
+            partial_rotary_factor,
+            RopeLayout::HalfSplit,
+            Some(scaling),
+        ),
         PosEncSpec::MRope {
             theta,
             partial_rotary_factor,
@@ -3205,8 +3223,11 @@ fn apply_qk_norm_rope_kv_append_fallback(
             } else {
                 RopeLayout::HalfSplit
             },
+            None,
         ),
-        PosEncSpec::None | PosEncSpec::RelativeBias { .. } => (1.0, 0.0, RopeLayout::HalfSplit),
+        PosEncSpec::None | PosEncSpec::RelativeBias { .. } => {
+            (1.0, 0.0, RopeLayout::HalfSplit, None)
+        }
     };
     #[expect(
         clippy::cast_sign_loss,
@@ -3224,7 +3245,7 @@ fn apply_qk_norm_rope_kv_append_fallback(
             let slice = &mut q_bytes[off..off + head_bytes];
             apply_qk_head_norm(slice, head_dim, qk_norm, q_norm_w);
             if half_rot > 0 {
-                apply_rope_head_bf16(slice, pos, theta, half_rot, layout);
+                apply_rope_head_bf16_scaled(slice, pos, theta, half_rot, layout, scaling);
             }
         }
         let kv_slot = if is_ring {
@@ -3238,7 +3259,7 @@ fn apply_qk_norm_rope_kv_append_fallback(
             let slice = &mut k_bytes[off..off + head_bytes];
             apply_qk_head_norm(slice, head_dim, qk_norm, k_norm_w);
             if half_rot > 0 {
-                apply_rope_head_bf16(slice, pos, theta, half_rot, layout);
+                apply_rope_head_bf16_scaled(slice, pos, theta, half_rot, layout, scaling);
             }
             let dst_off = dst_row_off + h * head_bytes;
             kv_k_bytes[dst_off..dst_off + head_bytes].copy_from_slice(slice);

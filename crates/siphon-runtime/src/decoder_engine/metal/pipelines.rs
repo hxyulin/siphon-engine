@@ -14,7 +14,10 @@ use siphon_kernels::{
     lower_lam_file_to_metal,
 };
 
-use super::super::{driver::KernelId, metal_dense_moe::DenseMoeMetalPipelines};
+use super::super::{
+    driver::KernelId,
+    metal_dense_moe::{DenseBf16MetalPipelines, DenseMoeMetalPipelines},
+};
 use crate::metal::{MetalDevice, MetalLibrary, MetalPipeline, canonical::Nvfp4LinearPipelines};
 
 /// Environment variable pointing to a directory of per-kernel `<entry_symbol>.metal` or
@@ -264,6 +267,8 @@ pub(super) struct GenericMetalPipelines {
     pub(super) nvfp4: Option<Nvfp4LinearPipelines>,
     pub(super) gemm_bf16: Option<MetalPipeline>,
     pub(super) rope_kv_bf16: Option<MetalPipeline>,
+    pub(super) rope_kv_bf16_batched: Option<MetalPipeline>,
+    pub(super) weighted_qk_norm_rope_kv_bf16_batched: Option<MetalPipeline>,
     pub(super) qk_norm_rope_kv_bf16: Option<MetalPipeline>,
     pub(super) qk_norm_kv_nvfp4: Option<MetalPipeline>,
     pub(super) dflash_qk_norm_rope_kv: Option<MetalPipeline>,
@@ -320,6 +325,7 @@ pub(super) struct GenericMetalPipelines {
     pub(super) moe_int4_g128_gate_up_swiglu_csr_bf16: Option<MetalPipeline>,
     pub(super) moe_int4_g128_down_csr_bf16: Option<MetalPipeline>,
     pub(super) moe_weighted_combine_bf16: Option<MetalPipeline>,
+    pub(super) dense_bf16: Option<DenseBf16MetalPipelines>,
     pub(super) dense_moe: Option<DenseMoeMetalPipelines>,
     pub(super) dflash: Option<DflashMetalPipelines>,
 }
@@ -353,7 +359,7 @@ impl GenericMetalPipelines {
             .weight_precisions
             .contains(&CanonicalWeightPrecision::Nvfp4W4A16);
 
-        let all_specs: [(&str, u32, u32, bool); 61] = [
+        let all_specs: [(&str, u32, u32, bool); 63] = [
             (
                 "laminar_rmsnorm_bf16",
                 0,
@@ -388,6 +394,18 @@ impl GenericMetalPipelines {
                 false,
             ),
             ("laminar_rope_kv_append_bf16", 0, (1 << 2) | (1 << 5), false),
+            (
+                "laminar_rope_kv_append_bf16_batched",
+                0,
+                (1 << 2) | (1 << 5) | (1 << 6),
+                false,
+            ),
+            (
+                "laminar_weighted_qk_norm_rope_kv_append_bf16_batched",
+                0,
+                (1 << 2) | (1 << 3) | (1 << 4) | (1 << 7) | (1 << 8),
+                false,
+            ),
             (
                 "laminar_qk_norm_rope_kv_append_bf16",
                 0,
@@ -522,36 +540,49 @@ impl GenericMetalPipelines {
             .collect();
 
         let jit_ref = jit_overrides.as_ref();
-        let has_dense_moe = bundle_spec.metal4_fast_path_flags().dense_moe_fast;
-        let (compiled_base, nvfp4, dflash, dense_moe) = std::thread::scope(|s| -> Result<_> {
-            let h_nvfp4 = has_nvfp4.then(|| s.spawn(|| Nvfp4LinearPipelines::compile(dev, &lib)));
-            let h_dflash = bundle_spec
-                .include_dflash
-                .then(|| s.spawn(|| DflashMetalPipelines::compile(dev, &lib, jit_ref)));
-            let h_dense_moe = has_dense_moe.then(|| {
-                s.spawn(|| DenseMoeMetalPipelines::compile(dev, &lib, is_metal4, jit_ref))
-            });
-            let base_pipes = compile_metal_pso_batch(dev, &lib, &active_specs, jit_ref)?;
-            let nvfp4 = h_nvfp4
-                .map(|h| {
-                    h.join()
-                        .map_err(|_| anyhow::anyhow!("NVFP4 Metal PSO thread panicked"))?
-                })
-                .transpose()?;
-            let dflash = h_dflash
-                .map(|h| {
-                    h.join()
-                        .map_err(|_| anyhow::anyhow!("DFlash Metal PSO thread panicked"))?
-                })
-                .transpose()?;
-            let dense_moe = h_dense_moe
-                .map(|h| {
-                    h.join()
-                        .map_err(|_| anyhow::anyhow!("DenseMoE Metal PSO thread panicked"))?
-                })
-                .transpose()?;
-            Ok((base_pipes, nvfp4, dflash, dense_moe))
-        })?;
+        let m4_flags = bundle_spec.metal4_fast_path_flags();
+        let has_dense_moe = m4_flags.dense_moe_fast;
+        let has_dense_bf16 = m4_flags.dense_bf16_fast && !has_dense_moe;
+        let (compiled_base, nvfp4, dflash, dense_bf16, dense_moe) =
+            std::thread::scope(|s| -> Result<_> {
+                let h_nvfp4 =
+                    has_nvfp4.then(|| s.spawn(|| Nvfp4LinearPipelines::compile(dev, &lib)));
+                let h_dflash = bundle_spec
+                    .include_dflash
+                    .then(|| s.spawn(|| DflashMetalPipelines::compile(dev, &lib, jit_ref)));
+                let h_dense_bf16 = has_dense_bf16.then(|| {
+                    s.spawn(|| DenseBf16MetalPipelines::compile(dev, &lib, is_metal4, jit_ref))
+                });
+                let h_dense_moe = has_dense_moe.then(|| {
+                    s.spawn(|| DenseMoeMetalPipelines::compile(dev, &lib, is_metal4, jit_ref))
+                });
+                let base_pipes = compile_metal_pso_batch(dev, &lib, &active_specs, jit_ref)?;
+                let nvfp4 = h_nvfp4
+                    .map(|h| {
+                        h.join()
+                            .map_err(|_| anyhow::anyhow!("NVFP4 Metal PSO thread panicked"))?
+                    })
+                    .transpose()?;
+                let dflash = h_dflash
+                    .map(|h| {
+                        h.join()
+                            .map_err(|_| anyhow::anyhow!("DFlash Metal PSO thread panicked"))?
+                    })
+                    .transpose()?;
+                let dense_bf16 = h_dense_bf16
+                    .map(|h| {
+                        h.join()
+                            .map_err(|_| anyhow::anyhow!("DenseBf16 Metal PSO thread panicked"))?
+                    })
+                    .transpose()?;
+                let dense_moe = h_dense_moe
+                    .map(|h| {
+                        h.join()
+                            .map_err(|_| anyhow::anyhow!("DenseMoE Metal PSO thread panicked"))?
+                    })
+                    .transpose()?;
+                Ok((base_pipes, nvfp4, dflash, dense_bf16, dense_moe))
+            })?;
 
         let hot_swapped = jit_overrides
             .as_ref()
@@ -586,6 +617,8 @@ impl GenericMetalPipelines {
             embed_nvfp4: next(),
             gemm_bf16: next(),
             rope_kv_bf16: next(),
+            rope_kv_bf16_batched: next(),
+            weighted_qk_norm_rope_kv_bf16_batched: next(),
             qk_norm_rope_kv_bf16: next(),
             qk_norm_kv_nvfp4: next(),
             dflash_qk_norm_rope_kv: next(),
@@ -638,6 +671,7 @@ impl GenericMetalPipelines {
             moe_int4_g128_gate_up_swiglu_csr_bf16: next(),
             moe_int4_g128_down_csr_bf16: next(),
             moe_weighted_combine_bf16: next(),
+            dense_bf16,
             dense_moe,
             nvfp4,
             dflash,
@@ -657,6 +691,10 @@ impl GenericMetalPipelines {
             KernelId::ArgmaxF32 => Some(&self.argmax_f32),
             KernelId::EmbedNvfp4Bf16 => self.embed_nvfp4.as_ref(),
             KernelId::RopeKvBf16 => self.rope_kv_bf16.as_ref(),
+            KernelId::RopeKvBf16Batched => self.rope_kv_bf16_batched.as_ref(),
+            KernelId::WeightedQkNormRopeKvBf16Batched => {
+                self.weighted_qk_norm_rope_kv_bf16_batched.as_ref()
+            }
             KernelId::QkNormRopeKvBf16 => self.qk_norm_rope_kv_bf16.as_ref(),
             KernelId::QkNormKvNvfp4 => self.qk_norm_kv_nvfp4.as_ref(),
             KernelId::DflashQkNormRopeKv => self
