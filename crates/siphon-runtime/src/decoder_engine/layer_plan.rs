@@ -567,6 +567,7 @@ fn can_use_gpu_qk_128(
     g: AttnGeom,
     pos_enc: &PosEncSpec,
     has_weighted_qk_kernel: bool,
+    has_plain_rope_kernel: bool,
     allow_none_global_nope: bool,
 ) -> bool {
     if g.head_dim != 128 {
@@ -577,7 +578,8 @@ fn can_use_gpu_qk_128(
         QkNormSpec::Weightless { .. } => rope_ok,
         QkNormSpec::RmsNorm { .. } => has_weighted_qk_kernel && is_full_rope(pos_enc),
         QkNormSpec::None => {
-            allow_none_global_nope && matches!(pos_enc, PosEncSpec::None) && g.window == 0
+            (has_plain_rope_kernel && is_full_rope(pos_enc))
+                || (allow_none_global_nope && matches!(pos_enc, PosEncSpec::None) && g.window == 0)
         }
         QkNormSpec::L2Clip { .. } => false,
     }
@@ -617,7 +619,13 @@ pub(super) fn plan_gqa_path(
         };
     let has_weighted_qk = caps.gpu_weighted_qk_norm && has_kernel(KernelId::DflashQkNormRopeKv);
     let gpu_qk = if caps.gpu_attn_exact_128 {
-        can_use_gpu_qk_128(g, pos_enc, has_weighted_qk, caps.allow_none_global_nope_qk)
+        can_use_gpu_qk_128(
+            g,
+            pos_enc,
+            has_weighted_qk,
+            has_kernel(KernelId::RopeKvBf16),
+            caps.allow_none_global_nope_qk,
+        )
     } else {
         match g.qk_norm {
             QkNormSpec::Weightless { .. } => {
@@ -994,7 +1002,9 @@ mod tests {
             ("weighted partial RoPE", 128, 4, 0, weighted(NormKind::Standard), rope(0.5), HOST_QK),
             ("weightless partial RoPE", 128, 4, 0, weightless, rope(0.5), HOST_QK),
             ("weighted M-RoPE", 128, 4, 0, weighted(NormKind::Standard), mrope, HOST_QK),
-            ("llama", 128, 3, 0, QkNormSpec::None, rope(1.0), HOST_QK),
+            ("llama", 128, 3, 0, QkNormSpec::None, rope(1.0), GPU),
+            ("mistral swa", 128, 4, 64, QkNormSpec::None, rope(1.0), GPU),
+            ("no norm, partial RoPE", 128, 4, 0, QkNormSpec::None, rope(0.5), HOST_QK),
             ("nemotron global", 128, 16, 0, QkNormSpec::None, PosEncSpec::None, HOST_QK),
             ("l2 clip", 128, 4, 0, l2, rope(1.0), HOST_QK),
             ("wide sharing", 128, 32, 0, weighted(NormKind::Standard), rope(1.0), HOST),
@@ -1015,7 +1025,7 @@ mod tests {
                     scale: 1.0,
                 };
                 // The driver has no batched kernels, so batched slots run one at a time.
-                let has = |id| id == KernelId::DflashQkNormRopeKv;
+                let has = |id| matches!(id, KernelId::DflashQkNormRopeKv | KernelId::RopeKvBf16);
                 let plan = |mode| plan_gqa_path(&caps, has, g, &pos_enc, mode, false);
                 assert_eq!(plan(ONE), want, "{name}");
                 let batched = if want == GPU {
@@ -1024,10 +1034,10 @@ mod tests {
                     want
                 };
                 assert_eq!(plan(TWO), batched, "{name} batched");
-                // Without the weighted kernel, only weightless layers stay on the GPU.
+                // Without these two kernels, only weightless layers stay on the GPU.
                 let bare = plan_gqa_path(&caps, |_| false, g, &pos_enc, ONE, false);
                 let on_gpu = want == GPU && qk_norm == weightless;
-                assert_eq!(bare == GPU, on_gpu, "{name} without the weighted kernel");
+                assert_eq!(bare == GPU, on_gpu, "{name} without the kernels");
             }
         }
     }

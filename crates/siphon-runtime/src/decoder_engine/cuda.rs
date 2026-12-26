@@ -1551,6 +1551,9 @@ impl CudaDecoderBackend {
         if loaded.dims.has_weighted_qk_rope_128 {
             extra_kernels.push("laminar_dflash_qk_norm_rope_kv_append");
         }
+        if loaded.dims.has_plain_rope_128 {
+            extra_kernels.push("laminar_rope_kv_append_bf16");
+        }
         let selected = loaded.bundle_spec.selected_kernel_names();
         extra_kernels.retain(|name| !selected.contains(name));
         let artifact = cache.compile_canonical_cuda_bundle_with(
@@ -1680,11 +1683,24 @@ mod tests {
 
     #[test]
     fn qwen3_attention_runs_on_the_gpu_without_a_drafter() -> Result<()> {
+        assert_gpu_attention("qwen3")
+    }
+
+    #[test]
+    fn llama_attention_runs_on_the_gpu() -> Result<()> {
+        assert_gpu_attention("llama")
+    }
+
+    /// Loads a synthetic model and checks that every layer selects the GPU attention kernels.
+    fn assert_gpu_attention(model_type: &str) -> Result<()> {
         if !Path::new("/dev/nvidiactl").exists() {
             return Ok(());
         }
         let dir = tempfile::tempdir()?;
         crate::decoder_engine::cpu::tests::write_synthetic_qwen3_bf16_ckpt(dir.path());
+        let config = dir.path().join("config.json");
+        let text = std::fs::read_to_string(&config)?;
+        std::fs::write(&config, text.replace("qwen3", model_type))?;
         let backend =
             CudaDecoderBackend::load_with_options(dir.path(), DecoderLoadOptions::bf16(64, 2))?;
         assert!(!backend.driver.has_kernel(KernelId::DflashConvApply));

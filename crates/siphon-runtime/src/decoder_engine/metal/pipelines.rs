@@ -727,7 +727,9 @@ impl GenericMetalPipelines {
             }
             KernelId::MoeInt4G128DownCsrBf16 => self.moe_int4_g128_down_csr_bf16.as_ref(),
             KernelId::MoeWeightedCombineBf16 => self.moe_weighted_combine_bf16.as_ref(),
-            KernelId::MoeRouterSoftmaxTopk | KernelId::SampleTopkpDflashF32 => None,
+            KernelId::RopeKvBf16
+            | KernelId::MoeRouterSoftmaxTopk
+            | KernelId::SampleTopkpDflashF32 => None,
         }
     }
 }

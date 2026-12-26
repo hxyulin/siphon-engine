@@ -936,6 +936,29 @@ impl<B: DeviceBuffer> DecoderState<B> {
                 driver.copy_dtod(&self.k_buf, kv_off, k_mut, dst, copy_bytes)?;
                 driver.copy_dtod(&self.v_buf, kv_off, v_mut, dst, copy_bytes)?;
             }
+            QkNormSpec::None if g.use_rope == 1 => {
+                let mut qa = KernelArgs::new();
+                qa.slice(BufSlice::range(&self.q_buf, q_off, q_bytes))
+                    .slice(BufSlice::range(&self.k_buf, kv_off, kv_bytes))
+                    .slice(BufSlice::range(&self.v_buf, kv_off, kv_bytes))
+                    .slice(kv_k_slice)
+                    .slice(kv_v_slice)
+                    .u32(pos0 as u32)
+                    .u32(rows as u32)
+                    .u32(g.n_q as u32)
+                    .u32(g.n_kv as u32)
+                    .u32(g.head_dim as u32)
+                    .f32(g.rope_theta)
+                    .u32(kv_cap as u32)
+                    .u32(u32::from(is_ring));
+                driver.launch_kernel(
+                    KernelId::RopeKvBf16,
+                    [(g.n_q + g.n_kv) as u32, rows as u32, 1],
+                    [64, 1, 1],
+                    0,
+                    &qa,
+                )?;
+            }
             QkNormSpec::Weightless { eps, .. } => {
                 let mut qa = KernelArgs::new();
                 qa.slice(BufSlice::range(&self.q_buf, q_off, q_bytes))

@@ -151,7 +151,8 @@ const fn greedy() -> SamplingParams {
     clippy::too_many_lines,
     reason = "constructs complete 2-layer Qwen 3 BF16 safetensors fixture"
 )]
-fn write_qwen3_sim_ckpt(dir: &Path, head_dim: usize) {
+/// `model_type` is `qwen3`, or `llama` for the same model without QK-norm.
+fn write_qwen3_sim_ckpt(dir: &Path, model_type: &str, head_dim: usize) {
     let h = 128usize;
     let inter = 256usize;
     let n_q = 4usize;
@@ -163,7 +164,7 @@ fn write_qwen3_sim_ckpt(dir: &Path, head_dim: usize) {
 
     let cfg = format!(
         r#"{{
-            "model_type": "qwen3",
+            "model_type": "{model_type}",
             "hidden_size": {h},
             "intermediate_size": {inter},
             "num_hidden_layers": {n_layers},
@@ -204,16 +205,18 @@ fn write_qwen3_sim_ckpt(dir: &Path, head_dim: usize) {
             vec![h],
             rand_norm_bf16(&mut rng, h, 1.0, 0.15),
         );
-        push(
-            format!("{p}self_attn.q_norm.weight"),
-            vec![head_dim],
-            rand_norm_bf16(&mut rng, head_dim, 1.0, 0.15),
-        );
-        push(
-            format!("{p}self_attn.k_norm.weight"),
-            vec![head_dim],
-            rand_norm_bf16(&mut rng, head_dim, 1.0, 0.15),
-        );
+        if model_type == "qwen3" {
+            push(
+                format!("{p}self_attn.q_norm.weight"),
+                vec![head_dim],
+                rand_norm_bf16(&mut rng, head_dim, 1.0, 0.15),
+            );
+            push(
+                format!("{p}self_attn.k_norm.weight"),
+                vec![head_dim],
+                rand_norm_bf16(&mut rng, head_dim, 1.0, 0.15),
+            );
+        }
         push(
             format!("{p}self_attn.q_proj.weight"),
             vec![q_w, h],
@@ -1217,17 +1220,22 @@ fn cuda_available() -> bool {
 fn simulator_qwen3_multi_backend_batch_prefix_and_rollback() {
     // CUDA and Metal run head_dim 128 on the GPU and other sizes on the host.
     for head_dim in [64, 128] {
-        qwen3_multi_backend_batch_prefix_and_rollback(head_dim);
+        dense_multi_backend_batch_prefix_and_rollback("qwen3", head_dim);
     }
 }
 
-fn qwen3_multi_backend_batch_prefix_and_rollback(head_dim: usize) {
+#[test]
+fn simulator_llama_multi_backend_batch_prefix_and_rollback() {
+    dense_multi_backend_batch_prefix_and_rollback("llama", 128);
+}
+
+fn dense_multi_backend_batch_prefix_and_rollback(model_type: &str, head_dim: usize) {
     let dir = tempfile::tempdir().expect("tempdir");
-    write_qwen3_sim_ckpt(dir.path(), head_dim);
+    write_qwen3_sim_ckpt(dir.path(), model_type, head_dim);
 
     // Validate real production config & shard loading.
-    let spec = DecoderArchSpec::from_hf_config_json(dir.path()).expect("parse qwen3 spec");
-    assert_eq!(spec.arch_name, "qwen3");
+    let spec = DecoderArchSpec::from_hf_config_json(dir.path()).expect("parse spec");
+    assert_eq!(spec.arch_name, model_type);
     assert_eq!(spec.layers.len(), 2);
     let shard = ShardIndex::open(dir.path()).expect("open shard index");
     assert_eq!(
@@ -1239,10 +1247,10 @@ fn qwen3_multi_backend_batch_prefix_and_rollback(head_dim: usize) {
     let slot_a = [3u32, 15, 29, 43, 51];
     let slot_b = [9u32, 21, 33, 45, 57, 69, 81];
 
-    let mut cpu = GenericCpuDecoderModel::load(dir.path(), 128, 2).expect("load qwen3 CPU");
+    let mut cpu = GenericCpuDecoderModel::load(dir.path(), 128, 2).expect("load CPU");
     let (ref_logits, ref_tokens) = capture_cpu_oracle(&mut cpu, &prompt, 5);
     verify_backend_suite(
-        "qwen3/RustCpu",
+        &format!("{model_type}/RustCpu"),
         &mut cpu,
         &prompt,
         &slot_a,
@@ -1258,9 +1266,9 @@ fn qwen3_multi_backend_batch_prefix_and_rollback(head_dim: usize) {
     {
         let mut metal =
             siphon_runtime::decoder_engine::GenericMetalDecoderModel::load(dir.path(), 128, 2)
-                .expect("load qwen3 Metal");
+                .expect("load Metal");
         verify_backend_suite(
-            "qwen3/Metal",
+            &format!("{model_type}/Metal"),
             &mut metal,
             &prompt,
             &slot_a,
@@ -1277,9 +1285,9 @@ fn qwen3_multi_backend_batch_prefix_and_rollback(head_dim: usize) {
     if cuda_available() {
         let mut cuda =
             siphon_runtime::decoder_engine::GenericCudaDecoderModel::load(dir.path(), 128, 2)
-                .expect("load qwen3 CUDA");
+                .expect("load CUDA");
         verify_backend_suite(
-            "qwen3/CUDA",
+            &format!("{model_type}/CUDA"),
             &mut cuda,
             &prompt,
             &slot_a,
@@ -1296,7 +1304,7 @@ fn qwen3_multi_backend_batch_prefix_and_rollback(head_dim: usize) {
     if laminar_runtime::vulkan::VulkanRuntime::new().is_ok() {
         let mut vk =
             siphon_runtime::decoder_engine::GenericVulkanDecoderModel::load(dir.path(), 128, 2)
-                .expect("load qwen3 Vulkan");
+                .expect("load Vulkan");
         verify_backend_suite(
             "qwen3/Vulkan",
             &mut vk,

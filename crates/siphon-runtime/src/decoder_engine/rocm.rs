@@ -704,7 +704,8 @@ impl GenericRocmKernels {
             KernelId::EmbedNvfp4Bf16
             | KernelId::MoeRouterGroupTopk
             | KernelId::DflashPackTaps
-            | KernelId::DflashSelectorScore => None,
+            | KernelId::DflashSelectorScore
+            | KernelId::RopeKvBf16 => None,
         }
     }
 }
