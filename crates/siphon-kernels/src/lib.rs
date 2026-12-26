@@ -34,24 +34,24 @@ pub use jit::{CachedKernelArtifact, ENV_KERNEL_CACHE, JitBuildReport, KernelJitC
 pub use laminar_core::dsl::canonical::canonical_written_buf_mask;
 pub use laminar_core::dsl::{
     CANONICAL_CORE_KERNEL_NAMES, CANONICAL_METAL4_AUX_KERNEL_NAMES, CANONICAL_METAL4_KERNEL_NAMES,
-    CanonicalAttentionKind, CanonicalBundleSpec, CanonicalKvPrecision, CanonicalMoeKind,
-    CanonicalWeightPrecision, DOSA_INDEXER_KERNEL_NAMES, KernelAbi, KernelAbiParam,
-    KernelLaunchMeta, LaminarBf16GemmScaleFastParams, LaminarBf16GemmScaleM4Params,
-    LaminarFp8GateUp2rH4Params, LaminarFp8GateUpM4Params, LaminarFp8Gemm4rH4Params,
-    LaminarFp8Gemm4rH4RopeParams, LaminarFp8GemmM4Params, LaminarFp8GemmM4RopeParams,
-    LaminarFwht256Params, LaminarGroupedFp8M4Params, LaminarGroupedFp84rH4Params,
-    LaminarGroupedNvfp4M4Params, LaminarGroupedNvfp44rParams, LaminarInt8RowwiseAddBaseParams,
-    LaminarInt8RowwiseM4Params, LaminarMhcPostPreRmsParams, LaminarMhcProjM4Params,
-    LaminarNvfp4GateUp2rParams, LaminarNvfp4GateUpM4Params, LaminarNvfp4Gemm4rParams,
-    LaminarNvfp4Gemm4rRopeParams, LaminarNvfp4GemmM4Params, LaminarNvfp4GemmM4RopeParams,
-    LaminarSparseKvAttnNvfp4M4Params, LaminarT16GatherSortedParams, LaminarT16PrefillGuParams,
-    LaminarT16PrefillW2Params, LaminarT16SlotCombineParams, LaminarT16VerifyGuParams,
-    LaminarT16VerifyW2Params, LaminarWkvNormRopeSwaNvfp4Params, LoweredBackend,
-    Metal4FastPathFlags, QTIP_GAUSS_LUT_256_F16_BITS, ScalarParam, T16_GAUSS_INV_RMS_F32,
-    T16_GAUSS_INV_RMS_F64, T16_GAUSS_LUT_256_I8, T16_GAUSS_S10_FLAG, T16_GAUSS_S12_FLAG,
-    T16_INV_RMS_F32, T16_INV_RMS_F64, T16_METAL_PAIR_LUT_MAGIC, T16_METAL_PAIR12_I8_LUT_MAGIC,
-    T16_METAL_PAIR12_LUT_MAGIC, T16_METAL_QUAD_LUT_MAGIC, T16_MUL, T16_S12_STATE_BITS,
-    T16_SCALE_UE4M4_FLAG, T16_STATE_BITS, TURBOQUANT_KERNEL_NAMES, TargetArch,
+    COLLECTIVE_CUDA_KERNEL_NAMES, CanonicalAttentionKind, CanonicalBundleSpec,
+    CanonicalKvPrecision, CanonicalMoeKind, CanonicalWeightPrecision, DOSA_INDEXER_KERNEL_NAMES,
+    KernelAbi, KernelAbiParam, KernelLaunchMeta, LaminarBf16GemmScaleFastParams,
+    LaminarBf16GemmScaleM4Params, LaminarFp8GateUp2rH4Params, LaminarFp8GateUpM4Params,
+    LaminarFp8Gemm4rH4Params, LaminarFp8Gemm4rH4RopeParams, LaminarFp8GemmM4Params,
+    LaminarFp8GemmM4RopeParams, LaminarFwht256Params, LaminarGroupedFp8M4Params,
+    LaminarGroupedFp84rH4Params, LaminarGroupedNvfp4M4Params, LaminarGroupedNvfp44rParams,
+    LaminarInt8RowwiseAddBaseParams, LaminarInt8RowwiseM4Params, LaminarMhcPostPreRmsParams,
+    LaminarMhcProjM4Params, LaminarNvfp4GateUp2rParams, LaminarNvfp4GateUpM4Params,
+    LaminarNvfp4Gemm4rParams, LaminarNvfp4Gemm4rRopeParams, LaminarNvfp4GemmM4Params,
+    LaminarNvfp4GemmM4RopeParams, LaminarSparseKvAttnNvfp4M4Params, LaminarT16GatherSortedParams,
+    LaminarT16PrefillGuParams, LaminarT16PrefillW2Params, LaminarT16SlotCombineParams,
+    LaminarT16VerifyGuParams, LaminarT16VerifyW2Params, LaminarWkvNormRopeSwaNvfp4Params,
+    LoweredBackend, Metal4FastPathFlags, QTIP_GAUSS_LUT_256_F16_BITS, ScalarParam,
+    T16_GAUSS_INV_RMS_F32, T16_GAUSS_INV_RMS_F64, T16_GAUSS_LUT_256_I8, T16_GAUSS_S10_FLAG,
+    T16_GAUSS_S12_FLAG, T16_INV_RMS_F32, T16_INV_RMS_F64, T16_METAL_PAIR_LUT_MAGIC,
+    T16_METAL_PAIR12_I8_LUT_MAGIC, T16_METAL_PAIR12_LUT_MAGIC, T16_METAL_QUAD_LUT_MAGIC, T16_MUL,
+    T16_S12_STATE_BITS, T16_SCALE_UE4M4_FLAG, T16_STATE_BITS, TURBOQUANT_KERNEL_NAMES, TargetArch,
     build_t12_metal_pair_lut_16k_i8_raw_bytes, build_t12_metal_pair_lut_32k_raw_bytes,
     build_t12_metal_pair_lut_bytes, build_t12_metal_pair_lut_i8_bytes, build_t16_metal_lut_bytes,
     build_t16_metal_lut_bytes_gauss, build_t16_metal_pair_lut_8k_raw_bytes,
@@ -59,7 +59,7 @@ pub use laminar_core::dsl::{
     build_t16_metal_pair_lut_bytes_gauss, canonical_core_programs,
     emit_canonical_decoder_cuda_source, emit_canonical_decoder_metal_source,
     emit_canonical_decoder_rocm_source, emit_canonical_decoder_vulkan_shaders,
-    emit_canonical_rust_param_structs, emit_dosa_indexer_cuda_source,
+    emit_canonical_rust_param_structs, emit_collective_cuda_source, emit_dosa_indexer_cuda_source,
     emit_dosa_indexer_metal_source, emit_turboquant_cuda_source, emit_turboquant_metal_source,
     select_canonical_decoder_programs, t16_decode_i8, t16_f32_to_ue4m4, t16_gauss_decode_i8,
     t16_ue4m4_to_f16_bits, t16_ue4m4_to_f32, verify_lowered_source,
@@ -272,6 +272,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies dense BF16, NVFP4, CUDA, and Metal bundles across Llama 3, Gemma 3, and Qwen 3"
+    )]
     fn canonical_bundle_for_dense_models_excludes_dflash_and_moe() {
         let configs = [
             (
@@ -321,37 +325,50 @@ mod tests {
         for (label, json) in configs {
             let spec = siphon::DecoderArchSpec::from_hf_config_str(json)
                 .unwrap_or_else(|e| panic!("parse {label}: {e}"));
+            let expect_weighted_qk = label == "qwen3";
+            let is_dflash_drafter_kernel =
+                |n: &&str| n.contains("dflash") && *n != "laminar_dflash_qk_norm_rope_kv_append";
 
-            // BF16 dense bundle: exactly 10 canonical kernels, zero NVFP4/DFlash/MoE.
+            // BF16 dense bundle: 10 canonical kernels (+1 weighted QK-norm for Qwen 3), zero NVFP4/DFlash/MoE.
             let bf16_bundle = canonical_bundle_spec_for_generic_decoder(&spec, false, true);
             let bf16_names = bf16_bundle.selected_kernel_names();
+            let expected_bf16 = if expect_weighted_qk { 11 } else { 10 };
             assert_eq!(
                 bf16_names.len(),
-                10,
-                "{label} BF16 bundle expected 10 kernels, got {bf16_names:?}"
+                expected_bf16,
+                "{label} BF16 bundle expected {expected_bf16} kernels, got {bf16_names:?}"
             );
             assert!(bf16_names.contains(&"laminar_rmsnorm_bf16"));
             assert!(bf16_names.contains(&"laminar_gemm_bf16"));
             assert!(bf16_names.contains(&"laminar_gqa_attn_bf16"));
+            assert_eq!(
+                bf16_names.contains(&"laminar_dflash_qk_norm_rope_kv_append"),
+                expect_weighted_qk
+            );
             assert!(
-                bf16_names
-                    .iter()
-                    .all(|n| !n.contains("dflash") && !n.contains("moe") && !n.contains("nvfp4")),
+                bf16_names.iter().all(|n| !is_dflash_drafter_kernel(n)
+                    && !n.contains("moe")
+                    && !n.contains("nvfp4")),
                 "{label} BF16 bundle leaked unused kernels: {bf16_names:?}"
             );
 
-            // NVFP4 W4A16 dense bundle: 18 canonical kernels, zero DFlash/MoE/W4A4/W4A8.
+            // NVFP4 W4A16 dense bundle: 18 canonical kernels (+1 weighted QK-norm for Qwen 3), zero DFlash/MoE/W4A4/W4A8.
             let nvfp4_bundle = canonical_bundle_spec_for_generic_decoder(&spec, true, false);
             let nvfp4_names = nvfp4_bundle.selected_kernel_names();
+            let expected_nvfp4 = if expect_weighted_qk { 19 } else { 18 };
             assert_eq!(
                 nvfp4_names.len(),
-                18,
-                "{label} NVFP4 bundle expected 18 kernels, got {nvfp4_names:?}"
+                expected_nvfp4,
+                "{label} NVFP4 bundle expected {expected_nvfp4} kernels, got {nvfp4_names:?}"
             );
             assert!(nvfp4_names.contains(&"laminar_gemv_nvfp4_bf16"));
             assert!(nvfp4_names.contains(&"laminar_lm_head_nvfp4_f32"));
+            assert_eq!(
+                nvfp4_names.contains(&"laminar_dflash_qk_norm_rope_kv_append"),
+                expect_weighted_qk
+            );
             assert!(
-                nvfp4_names.iter().all(|n| !n.contains("dflash")
+                nvfp4_names.iter().all(|n| !is_dflash_drafter_kernel(n)
                     && !n.contains("moe")
                     && !n.contains("w4a4")
                     && !n.contains("w4a8")),
@@ -375,8 +392,12 @@ mod tests {
                     "{label} Metal missing `{name}`"
                 );
             }
-            assert!(!cuda_src.contains("dflash") && !cuda_src.contains("moe_router"));
-            assert!(!metal_src.contains("dflash") && !metal_src.contains("moe_router"));
+            assert!(!cuda_src.contains("dflash_conv") && !cuda_src.contains("moe_router"));
+            assert!(!metal_src.contains("dflash_conv") && !metal_src.contains("moe_router"));
+            if !expect_weighted_qk {
+                assert!(!cuda_src.contains("dflash"));
+                assert!(!metal_src.contains("dflash"));
+            }
         }
     }
 

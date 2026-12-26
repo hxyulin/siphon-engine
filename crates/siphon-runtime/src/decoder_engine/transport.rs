@@ -493,6 +493,48 @@ pub enum StageForwardOutput {
     Done,
 }
 
+/// Ticket representing an in-flight [`StageTransport::submit_forward_chunk`] RPC.
+///
+/// Asynchronous transports (such as [`LocalChannelTransport`]) enqueue work onto their background
+/// worker thread and return immediately so upstream and downstream stages can overlap microbatched
+/// prefill chunks. Synchronous transports return an already-resolved ticket via [`Self::ready`].
+pub struct PendingStageForward {
+    inner: PendingStageForwardInner,
+}
+
+enum PendingStageForwardInner {
+    Ready(Result<StageForwardOutput>),
+    Channel(mpsc::Receiver<Result<StageForwardOutput>>),
+}
+
+impl PendingStageForward {
+    /// Wraps an already-completed forward result.
+    #[must_use]
+    pub const fn ready(result: Result<StageForwardOutput>) -> Self {
+        Self {
+            inner: PendingStageForwardInner::Ready(result),
+        }
+    }
+
+    /// Wraps a one-shot receiver fed by a background stage worker thread.
+    #[must_use]
+    pub const fn from_receiver(rx: mpsc::Receiver<Result<StageForwardOutput>>) -> Self {
+        Self {
+            inner: PendingStageForwardInner::Channel(rx),
+        }
+    }
+
+    /// Blocks until the stage completes the submitted chunk and returns its output.
+    pub fn wait(self) -> Result<StageForwardOutput> {
+        match self.inner {
+            PendingStageForwardInner::Ready(res) => res,
+            PendingStageForwardInner::Channel(rx) => rx
+                .recv()
+                .map_err(|_| anyhow!("local pipeline stage worker dropped reply"))?,
+        }
+    }
+}
+
 /// Transport abstraction connecting the pipeline coordinator to one local or remote stage worker.
 pub trait StageTransport: Send {
     /// Stage metadata obtained during worker startup / handshake.
@@ -513,6 +555,42 @@ pub trait StageTransport: Send {
         run_argmax: bool,
         output_format: ActivationWireFormat,
     ) -> Result<StageForwardOutput>;
+
+    /// Submits one forward chunk and returns a [`PendingStageForward`] completion ticket.
+    ///
+    /// Transports with an asynchronous background worker override this to enqueue the chunk
+    /// without blocking so multiple pipeline stages can execute consecutive prefill chunks
+    /// concurrently. The default implementation executes synchronously via [`Self::forward_chunk`].
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors StageTransport::forward_chunk RPC parameters"
+    )]
+    fn submit_forward_chunk(
+        &mut self,
+        input: StageForwardInput,
+        n_toks: usize,
+        kv_mode: &OwnedKvAddressing,
+        compute_logits: bool,
+        all_rows_logits: bool,
+        run_argmax: bool,
+        output_format: ActivationWireFormat,
+    ) -> Result<PendingStageForward> {
+        Ok(PendingStageForward::ready(self.forward_chunk(
+            input,
+            n_toks,
+            kv_mode,
+            compute_logits,
+            all_rows_logits,
+            run_argmax,
+            output_format,
+        )))
+    }
+
+    /// Returns `true` when [`Self::submit_forward_chunk`] enqueues onto a background worker
+    /// thread without blocking on execution.
+    fn supports_async_pipeline(&self) -> bool {
+        false
+    }
 
     /// Resets per-slot KV / recurrent states and drops any cached snapshots for `slot`.
     fn reset_slot(&mut self, slot: usize) -> Result<()>;
@@ -877,6 +955,9 @@ pub struct LocalChannelTransport {
     default_wire_fmt: ActivationWireFormat,
 }
 
+/// Bounded queue depth for in-flight RPCs on each [`LocalChannelTransport`] worker thread.
+const LOCAL_RPC_QUEUE_DEPTH: usize = 8;
+
 impl LocalChannelTransport {
     /// Spawns a dedicated OS thread that constructs backend `B` via `loader_fn` and immediately
     /// returns a [`PendingLocalStage`] handle so multiple GPUs can load weights concurrently.
@@ -890,7 +971,7 @@ impl LocalChannelTransport {
         B: DecoderBackend + 'static,
     {
         let name = name.into();
-        let (req_tx, req_rx) = mpsc::sync_channel::<LocalRpc>(4);
+        let (req_tx, req_rx) = mpsc::sync_channel::<LocalRpc>(LOCAL_RPC_QUEUE_DEPTH);
         let (init_tx, init_rx) = mpsc::sync_channel::<Result<StageHandshake>>(1);
         let thread_name = format!("siphon-pp-{name}");
 
@@ -1028,6 +1109,28 @@ impl StageTransport for LocalChannelTransport {
         run_argmax: bool,
         output_format: ActivationWireFormat,
     ) -> Result<StageForwardOutput> {
+        self.submit_forward_chunk(
+            input,
+            n_toks,
+            kv_mode,
+            compute_logits,
+            all_rows_logits,
+            run_argmax,
+            output_format,
+        )?
+        .wait()
+    }
+
+    fn submit_forward_chunk(
+        &mut self,
+        input: StageForwardInput,
+        n_toks: usize,
+        kv_mode: &OwnedKvAddressing,
+        compute_logits: bool,
+        all_rows_logits: bool,
+        run_argmax: bool,
+        output_format: ActivationWireFormat,
+    ) -> Result<PendingStageForward> {
         let tx = self
             .req_tx
             .as_ref()
@@ -1044,9 +1147,11 @@ impl StageTransport for LocalChannelTransport {
             reply: reply_tx,
         })
         .map_err(|_| anyhow!("local pipeline stage worker channel closed"))?;
-        reply_rx
-            .recv()
-            .map_err(|_| anyhow!("local pipeline stage worker dropped reply"))?
+        Ok(PendingStageForward::from_receiver(reply_rx))
+    }
+
+    fn supports_async_pipeline(&self) -> bool {
+        true
     }
 
     fn reset_slot(&mut self, slot: usize) -> Result<()> {

@@ -1,16 +1,24 @@
 //! Same-node NVIDIA CUDA tensor-parallel collective communication ([`TpCudaComm`]).
 //!
 //! Provides an in-place `BF16` AllReduce (`sum` in `FP32`, stored back as `BF16` in identical
-//! rank order `0..world_size` across every rank so shards stay bit-exact) with two runtime modes:
+//! rank order `0..world_size` across every rank so shards stay bit-exact) and a fused small-batch
+//! `AllReduce + ResidualAdd + RMSNorm` fast path across three runtime modes:
 //!
-//! 1. **P2P Direct One-Shot AllReduce** (`p2p_enabled = true`):
+//! 1. **P2P Direct GPU Collective** (`p2p_enabled = true`):
 //!    Uses per-rank double-buffered symmetric VRAM staging buffers, per-block system-scope
 //!    `release`/`acquire` barrier signals, and per-block device monotonic step counters so the
-//!    entire AllReduce runs in a single NVRTC kernel launch with zero host synchronization and
-//!    full CUDA Graph replay compatibility.
-//! 2. **Host-Pinned Fallback** (`p2p_enabled = false`):
-//!    Uses page-locked cacheable host staging slots ([`PinnedBuf<u16>`]) + [`std::sync::Barrier`]
-//!    for multi-GPU hosts without PCIe P2P support.
+//!    entire AllReduce (or fused AllReduce + ResidualAdd + RMSNorm) runs in a single GPU kernel
+//!    launch with zero host synchronization and full CUDA Graph capture/replay compatibility.
+//! 2. **Zero-Copy Mapped-Host GPU Collective** (`p2p_enabled = false`, default on PCIe no-P2P
+//!    multi-GPU hosts such as 2x RTX 4090):
+//!    Allocates portable UVA-mapped pinned host staging and signal arrays
+//!    (`CU_MEMHOSTALLOC_PORTABLE | CU_MEMHOSTALLOC_DEVICEMAP`) sharing the exact same GPU
+//!    collective kernels and CUDA Graph compatibility for decode (`M <= 16` / `<= 256K` elems),
+//!    and switches to async PCIe Copy Engine DMA-pipelined transfers (`cuMemcpyDtoHAsync_v2` +
+//!    `cuEventRecord` + `cuStreamWaitEvent` + `cuMemcpyHtoDAsync_v2` + local-VRAM slice
+//!    reduction) for large-M prefill (`> 256K` elems) outside CUDA Graph capture.
+//! 3. **Host-Pinned CPU Fallback** (`SIPHON_TP_HOST_FALLBACK=1` or if `DEVICEMAP` allocation fails):
+//!    Uses page-locked cacheable host staging slots ([`PinnedBuf<u16>`]) + [`std::sync::Barrier`].
 
 #![cfg(any(target_os = "linux", target_os = "windows"))]
 
@@ -21,6 +29,7 @@ use std::{
     path::Path,
     sync::{
         Arc, Barrier, RwLock,
+        atomic::{AtomicUsize, Ordering},
         mpsc::{self, SyncSender},
     },
     thread::{self, JoinHandle},
@@ -29,7 +38,7 @@ use std::{
 use anyhow::{Context as _, Result, anyhow, ensure};
 use cudarc::{
     driver::{
-        CudaContext, CudaFunction, CudaModule, CudaSlice, CudaStream, DevicePtr as _,
+        CudaContext, CudaEvent, CudaFunction, CudaModule, CudaSlice, CudaStream, DevicePtr as _,
         DevicePtrMut as _, LaunchConfig, sys,
     },
     nvrtc::{CompileError, CompileOptions, compile_ptx_with_opts},
@@ -43,6 +52,10 @@ use crate::{
         GenericDecoderEngine, StageInput, StageRange,
         common::{load_and_validate_dense_gqa_spec, resolve_stage},
         cuda::{CudaDecoderBackend, MAX_GENERIC_CUDA_BATCH},
+        driver::{
+            TP_DMA_PIPELINE_MIN_ELEMS, TP_FUSED_NORM_MAX_TOKS, TpCollectiveRegime, TpCommKind,
+            can_use_fused_tp_res_rmsnorm, select_tp_allreduce_regime,
+        },
         transport::OwnedKvAddressing,
     },
     gpu::{Gpu, KernelArgs, PinnedBuf},
@@ -53,250 +66,413 @@ use crate::{
 /// Maximum tensor-parallel world size supported by [`TpCudaComm`].
 pub(crate) const MAX_TP_WORLD_SIZE: usize = 8;
 
-/// Fixed CTA grid size for the P2P one-shot AllReduce kernel.
+/// Fixed CTA grid size for the GPU one-shot AllReduce and fused AllReduce+ResidualAdd+RMSNorm
+/// kernels.
 ///
 /// Keeping `gridDim.x` constant across every call (decode and prefill alike) ensures every block
 /// advances its per-block monotonic step counter in lockstep and stays well below the SM count of
 /// every Ampere/Ada/Blackwell GPU so no cross-GPU scheduling deadlock can occur.
-const P2P_GRID_BLOCKS: u32 = 16;
+const P2P_GRID_BLOCKS: u32 = TP_FUSED_NORM_MAX_TOKS as u32;
 
-/// Threads per CTA for the P2P one-shot AllReduce kernel.
+/// Threads per CTA for the GPU collective kernels.
 const P2P_BLOCK_THREADS: u32 = 256;
 
-/// NVRTC CUDA C source for the P2P direct one-shot BF16 AllReduce kernel.
-///
-/// Uses zero external headers (`#include`), pure IEEE round-to-nearest-even `FP32 -> BF16`
-/// conversion, double-buffered staging indexed by `my_step & 1`, per-block system-scope
-/// `st.release.sys` / `ld.acquire.sys` barriers, and `ld.global.cg` peer loads to bypass stale L1
-/// lines. Every rank sums peers in identical order `0..world_size` for bit-exact outputs.
-const SIPHON_P2P_ALLREDUCE_BF16_CUDA: &str = r#"
-static __device__ __forceinline__ float bf16_to_f32(unsigned short bits) {
-    return __uint_as_float(((unsigned int)bits) << 16u);
+struct CollectiveRankFns {
+    allreduce_1shot: CudaFunction,
+    allreduce_res_rmsnorm: CudaFunction,
+    reduce_slices: CudaFunction,
 }
 
-static __device__ __forceinline__ unsigned short f32_to_bf16_rn(float val) {
-    unsigned int bits = __float_as_uint(val);
-    if ((bits & 0x7fffffffu) > 0x7f800000u) {
-        return (unsigned short)((bits >> 16u) | 0x0040u);
-    }
-    unsigned int bias = 0x00007fffu + ((bits >> 16u) & 1u);
-    return (unsigned short)((bits + bias) >> 16u);
-}
-
-static __device__ __forceinline__ unsigned int ld_acquire_sys_u32(const unsigned int* ptr) {
-    unsigned int val;
-    asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(val) : "l"(ptr) : "memory");
-    return val;
-}
-
-static __device__ __forceinline__ void st_release_sys_u32(unsigned int* ptr, unsigned int val) {
-    asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(ptr), "r"(val) : "memory");
-}
-
-static __device__ __forceinline__ uint4 ld_cg_u4(const uint4* ptr) {
-    uint4 v;
-    asm volatile(
-        "ld.global.cg.v4.u32 {%0, %1, %2, %3}, [%4];"
-        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-        : "l"(ptr)
-    );
-    return v;
-}
-
-static __device__ __forceinline__ unsigned short ld_cg_u16(const unsigned short* ptr) {
-    unsigned short v;
-    asm volatile("ld.global.cg.u16 %0, [%1];" : "=h"(v) : "l"(ptr));
-    return v;
-}
-
-extern "C" __global__ void siphon_p2p_allreduce_bf16_sum(
-    unsigned long long p0,
-    unsigned long long p1,
-    unsigned long long p2,
-    unsigned long long p3,
-    unsigned long long p4,
-    unsigned long long p5,
-    unsigned long long p6,
-    unsigned long long p7,
-    unsigned long long s0,
-    unsigned long long s1,
-    unsigned long long s2,
-    unsigned long long s3,
-    unsigned long long s4,
-    unsigned long long s5,
-    unsigned long long s6,
-    unsigned long long s7,
-    unsigned short* __restrict__ out_ptr,
-    unsigned int* __restrict__ local_step_ptr,
-    unsigned int rank,
-    unsigned int world_size,
-    unsigned int slot_stride_elems,
-    unsigned int n_elems
-) {
-    unsigned long long peers[8] = { p0, p1, p2, p3, p4, p5, p6, p7 };
-    unsigned long long sigs[8] = { s0, s1, s2, s3, s4, s5, s6, s7 };
-
-    unsigned int b = blockIdx.x;
-    unsigned int my_step = local_step_ptr[b] + 1u;
-    unsigned int slot_offset = (my_step & 1u) * slot_stride_elems;
-    unsigned short* self_stage = ((unsigned short*)peers[rank]) + slot_offset;
-
-    unsigned int total_vec = n_elems >> 3u;
-    unsigned int vec_per_blk = (total_vec + gridDim.x - 1u) / gridDim.x;
-    unsigned int v_start = b * vec_per_blk;
-    unsigned int v_end = v_start + vec_per_blk;
-    if (v_end > total_vec) v_end = total_vec;
-    unsigned int tail_base = total_vec << 3u;
-
-    bool aligned16 = ((((unsigned long long)out_ptr) & 15ull) == 0ull);
-
-    // Phase 1: Copy this rank's slice of `out_ptr` into its double-buffered P2P staging slot.
-    if (aligned16) {
-        const uint4* src_v = (const uint4*)out_ptr;
-        uint4* dst_v = (uint4*)self_stage;
-        for (unsigned int v = v_start + threadIdx.x; v < v_end; v += blockDim.x) {
-            dst_v[v] = src_v[v];
-        }
-    } else {
-        unsigned int e_start = v_start << 3u;
-        unsigned int e_end = v_end << 3u;
-        for (unsigned int i = e_start + threadIdx.x; i < e_end; i += blockDim.x) {
-            self_stage[i] = out_ptr[i];
-        }
-    }
-    if (b == 0u) {
-        for (unsigned int i = tail_base + threadIdx.x; i < n_elems; i += blockDim.x) {
-            self_stage[i] = out_ptr[i];
-        }
-    }
-
-    // Phase 2: System-scope arrival signal and peer barrier for block `b`.
-    __syncthreads();
-    if (threadIdx.x == 0u) {
-        __threadfence_system();
-        st_release_sys_u32(((unsigned int*)sigs[rank]) + b, my_step);
-        for (unsigned int p = 0u; p < world_size; ++p) {
-            if (p == rank) continue;
-            const unsigned int* peer_sig = ((const unsigned int*)sigs[p]) + b;
-            while ((int)(ld_acquire_sys_u32(peer_sig) - my_step) < 0) {
-            }
-        }
-    }
-    __syncthreads();
-
-    // Phase 3: Sum all peers in fixed rank order 0..world_size in FP32 and store BF16 in-place.
-    if (aligned16) {
-        uint4* out_v = (uint4*)out_ptr;
-        for (unsigned int v = v_start + threadIdx.x; v < v_end; v += blockDim.x) {
-            float acc0 = 0.0f;
-            float acc1 = 0.0f;
-            float acc2 = 0.0f;
-            float acc3 = 0.0f;
-            float acc4 = 0.0f;
-            float acc5 = 0.0f;
-            float acc6 = 0.0f;
-            float acc7 = 0.0f;
-            for (unsigned int p = 0u; p < world_size; ++p) {
-                const uint4* peer_v =
-                    (const uint4*)(((const unsigned short*)peers[p]) + slot_offset);
-                uint4 packed = ld_cg_u4(peer_v + v);
-                acc0 += bf16_to_f32((unsigned short)(packed.x & 0xffffu));
-                acc1 += bf16_to_f32((unsigned short)(packed.x >> 16u));
-                acc2 += bf16_to_f32((unsigned short)(packed.y & 0xffffu));
-                acc3 += bf16_to_f32((unsigned short)(packed.y >> 16u));
-                acc4 += bf16_to_f32((unsigned short)(packed.z & 0xffffu));
-                acc5 += bf16_to_f32((unsigned short)(packed.z >> 16u));
-                acc6 += bf16_to_f32((unsigned short)(packed.w & 0xffffu));
-                acc7 += bf16_to_f32((unsigned short)(packed.w >> 16u));
-            }
-            uint4 res;
-            res.x = ((unsigned int)f32_to_bf16_rn(acc0))
-                | (((unsigned int)f32_to_bf16_rn(acc1)) << 16u);
-            res.y = ((unsigned int)f32_to_bf16_rn(acc2))
-                | (((unsigned int)f32_to_bf16_rn(acc3)) << 16u);
-            res.z = ((unsigned int)f32_to_bf16_rn(acc4))
-                | (((unsigned int)f32_to_bf16_rn(acc5)) << 16u);
-            res.w = ((unsigned int)f32_to_bf16_rn(acc6))
-                | (((unsigned int)f32_to_bf16_rn(acc7)) << 16u);
-            out_v[v] = res;
-        }
-    } else {
-        unsigned int e_start = v_start << 3u;
-        unsigned int e_end = v_end << 3u;
-        for (unsigned int i = e_start + threadIdx.x; i < e_end; i += blockDim.x) {
-            float acc = 0.0f;
-            for (unsigned int p = 0u; p < world_size; ++p) {
-                const unsigned short* peer_s = ((const unsigned short*)peers[p]) + slot_offset;
-                acc += bf16_to_f32(ld_cg_u16(peer_s + i));
-            }
-            out_ptr[i] = f32_to_bf16_rn(acc);
-        }
-    }
-    if (b == 0u) {
-        for (unsigned int i = tail_base + threadIdx.x; i < n_elems; i += blockDim.x) {
-            float acc = 0.0f;
-            for (unsigned int p = 0u; p < world_size; ++p) {
-                const unsigned short* peer_s = ((const unsigned short*)peers[p]) + slot_offset;
-                acc += bf16_to_f32(ld_cg_u16(peer_s + i));
-            }
-            out_ptr[i] = f32_to_bf16_rn(acc);
-        }
-    }
-
-    // Phase 4: Advance per-block monotonic device counter for CUDA Graph replay safety.
-    __syncthreads();
-    if (threadIdx.x == 0u) {
-        local_step_ptr[b] = my_step;
-    }
-}
-"#;
-
-fn compile_p2p_kernel(ctx: &Arc<CudaContext>) -> Result<(Arc<CudaModule>, CudaFunction)> {
+fn compile_collective_kernels(
+    ctx: &Arc<CudaContext>,
+) -> Result<(Arc<CudaModule>, CollectiveRankFns)> {
     let (major, minor) = ctx
         .compute_capability()
-        .context("reading CUDA compute capability for TP P2P kernel")?;
+        .context("reading CUDA compute capability for TP collective kernels")?;
+    let arch_name = format!("sm_{major}{minor}");
     let arch_opt = format!("--gpu-architecture=compute_{major}{minor}");
     let opts = CompileOptions {
         options: vec![arch_opt],
-        name: Some("siphon_p2p_allreduce.cu".to_owned()),
+        name: Some("laminar_tp_collectives.cu".to_owned()),
         ..CompileOptions::default()
     };
-    let ptx =
-        compile_ptx_with_opts(SIPHON_P2P_ALLREDUCE_BF16_CUDA, opts).map_err(|err| match err {
-            CompileError::CompileError {
-                nvrtc,
-                options,
-                log,
-            } => anyhow::anyhow!(
-                "NVRTC failed compiling siphon_p2p_allreduce.cu ({nvrtc:?}, opts={options:?}):\n{}",
-                log.to_string_lossy()
-            ),
-            other => anyhow::anyhow!("NVRTC failed compiling siphon_p2p_allreduce.cu: {other}"),
-        })?;
+    let source = siphon_kernels::emit_collective_cuda_source(siphon_kernels::cuda_arch_to_laminar(
+        &arch_name,
+    ))
+    .with_context(|| format!("emitting Laminar collective CUDA source for {arch_name}"))?;
+    let ptx = compile_ptx_with_opts(&source, opts).map_err(|err| match err {
+        CompileError::CompileError {
+            nvrtc,
+            options,
+            log,
+        } => anyhow::anyhow!(
+            "NVRTC failed compiling laminar_tp_collectives.cu ({nvrtc:?}, opts={options:?}):\n{}",
+            log.to_string_lossy()
+        ),
+        other => anyhow::anyhow!("NVRTC failed compiling laminar_tp_collectives.cu: {other}"),
+    })?;
     let module = ctx
         .load_module(ptx)
-        .context("loading siphon_p2p_allreduce CUDA module")?;
-    let func = module
-        .load_function("siphon_p2p_allreduce_bf16_sum")
-        .context("loading siphon_p2p_allreduce_bf16_sum CUDA kernel")?;
-    Ok((module, func))
+        .context("loading laminar_tp_collectives CUDA module")?;
+    let allreduce_1shot = module
+        .load_function("laminar_tp_allreduce_1shot_bf16")
+        .context("loading laminar_tp_allreduce_1shot_bf16 CUDA kernel")?;
+    let allreduce_res_rmsnorm = module
+        .load_function("laminar_tp_allreduce_res_rmsnorm_bf16")
+        .context("loading laminar_tp_allreduce_res_rmsnorm_bf16 CUDA kernel")?;
+    let reduce_slices = module
+        .load_function("laminar_tp_reduce_slices_bf16")
+        .context("loading laminar_tp_reduce_slices_bf16 CUDA kernel")?;
+    Ok((
+        module,
+        CollectiveRankFns {
+            allreduce_1shot,
+            allreduce_res_rmsnorm,
+            reduce_slices,
+        },
+    ))
 }
 
-struct P2pComm {
+fn is_stream_capturing(stream: &CudaStream) -> bool {
+    let mut status = sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE;
+    // SAFETY: `stream.cu_stream()` is a valid CUDA stream handle and `status` is a valid out-pointer.
+    unsafe { sys::cuStreamIsCapturing(stream.cu_stream(), &raw mut status) }
+        .result()
+        .is_ok()
+        && status != sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE
+}
+
+/// Page-locked portable host allocation mapped into every GPU context via UVA
+/// (`CU_MEMHOSTALLOC_PORTABLE | CU_MEMHOSTALLOC_DEVICEMAP`).
+struct PortableMappedHostBuf {
+    host_ptr: *mut c_void,
+    dev_ptr: u64,
+    ctx: Arc<CudaContext>,
+}
+
+// SAFETY: `CU_MEMHOSTALLOC_PORTABLE | CU_MEMHOSTALLOC_DEVICEMAP` host memory is valid across all
+// CUDA contexts and OS threads until freed in `Drop` (after all streams synchronize).
+unsafe impl Send for PortableMappedHostBuf {}
+// SAFETY: Shared read/write coordination is enforced by GPU-side release/acquire barriers or
+// double-buffered CUDA events in `GpuDirectComm` / `DmaPipelineState`.
+unsafe impl Sync for PortableMappedHostBuf {}
+
+impl PortableMappedHostBuf {
+    fn alloc_zeros(ctx: &Arc<CudaContext>, bytes: usize) -> Result<Self> {
+        ctx.bind_to_thread()
+            .context("binding CUDA context for portable mapped-host allocation")?;
+        let alloc_bytes = bytes.max(16);
+        let mut host_ptr: *mut c_void = std::ptr::null_mut();
+        let flags = sys::CU_MEMHOSTALLOC_PORTABLE | sys::CU_MEMHOSTALLOC_DEVICEMAP;
+        // SAFETY: `host_ptr` is a valid out-pointer and `alloc_bytes >= 16`.
+        unsafe { sys::cuMemHostAlloc(&raw mut host_ptr, alloc_bytes, flags) }
+            .result()
+            .context("cuMemHostAlloc(PORTABLE | DEVICEMAP)")?;
+        // SAFETY: `host_ptr` owns `alloc_bytes` writable bytes in page-locked host RAM.
+        unsafe {
+            std::ptr::write_bytes(host_ptr.cast::<u8>(), 0, alloc_bytes);
+        }
+        let mut dev_ptr: sys::CUdeviceptr = 0;
+        // SAFETY: `host_ptr` was allocated with `CU_MEMHOSTALLOC_DEVICEMAP` on this context.
+        let map_res =
+            unsafe { sys::cuMemHostGetDevicePointer_v2(&raw mut dev_ptr, host_ptr, 0) }.result();
+        if let Err(err) = map_res {
+            // SAFETY: free the just-allocated host memory before returning the error.
+            let _ = unsafe { sys::cuMemFreeHost(host_ptr) };
+            return Err(err)
+                .context("cuMemHostGetDevicePointer_v2 for portable mapped-host buffer");
+        }
+        Ok(Self {
+            host_ptr,
+            dev_ptr,
+            ctx: Arc::clone(ctx),
+        })
+    }
+
+    fn verify_uva_on_context(&self, ctx: &Arc<CudaContext>) -> Result<()> {
+        ctx.bind_to_thread()
+            .context("binding peer CUDA context to verify portable UVA mapping")?;
+        let mut peer_dev_ptr: sys::CUdeviceptr = 0;
+        // SAFETY: `self.host_ptr` was allocated with `CU_MEMHOSTALLOC_PORTABLE | DEVICEMAP`.
+        unsafe { sys::cuMemHostGetDevicePointer_v2(&raw mut peer_dev_ptr, self.host_ptr, 0) }
+            .result()
+            .context("cuMemHostGetDevicePointer_v2 on peer CUDA context")?;
+        ensure!(
+            peer_dev_ptr == self.dev_ptr,
+            "portable mapped-host UVA pointer mismatch across contexts ({peer_dev_ptr:#x} != {:#x})",
+            self.dev_ptr
+        );
+        Ok(())
+    }
+}
+
+impl Drop for PortableMappedHostBuf {
+    fn drop(&mut self) {
+        let _ = self.ctx.bind_to_thread();
+        // SAFETY: `host_ptr` was allocated by `cuMemHostAlloc`, and `GpuDirectComm::drop`
+        // synchronizes every rank stream before any `PortableMappedHostBuf` field is dropped.
+        unsafe {
+            let _ = sys::cuMemFreeHost(self.host_ptr);
+        }
+    }
+}
+
+/// Async PCIe Copy Engine DMA-pipelined AllReduce state for large-M prefill on `MappedHost`
+/// (`n_elems > TP_DMA_PIPELINE_MIN_ELEMS` outside CUDA Graph capture).
+///
+/// Uses dedicated 2-slot double-buffered pinned host buffers, per-rank D2H and H2D-done CUDA
+/// events, and local VRAM peer staging slices so the GPU streams overlap with zero
+/// `stream.synchronize()`.
+struct DmaPipelineState {
+    slot_stride_bytes: usize,
+    host_slots: Vec<PortableMappedHostBuf>,
+    ev_d2h: Vec<[CudaEvent; 2]>,
+    ev_h2d_done: Vec<[CudaEvent; 2]>,
+    peer_vram: Vec<Vec<CudaSlice<u8>>>,
+    rank_dma_step: Vec<AtomicUsize>,
+    barrier: Barrier,
+}
+
+impl DmaPipelineState {
+    fn new(streams: &[Arc<CudaStream>], slot_stride_elems: usize) -> Result<Self> {
+        let world_size = streams.len();
+        let slot_stride_bytes = slot_stride_elems
+            .checked_mul(2)
+            .context("DMA pipeline slot byte size overflow")?;
+        let double_bytes = slot_stride_bytes
+            .checked_mul(2)
+            .context("DMA pipeline double-buffer byte size overflow")?;
+
+        let mut host_slots = Vec::with_capacity(world_size);
+        let mut ev_d2h = Vec::with_capacity(world_size);
+        let mut ev_h2d_done = Vec::with_capacity(world_size);
+        let mut peer_vram = Vec::with_capacity(world_size);
+        let mut rank_dma_step = Vec::with_capacity(world_size);
+
+        for (rank, stream) in streams.iter().enumerate() {
+            let ctx = stream.context();
+            ctx.bind_to_thread()
+                .with_context(|| format!("binding CUDA context for DMA pipeline rank {rank}"))?;
+            host_slots.push(
+                PortableMappedHostBuf::alloc_zeros(ctx, double_bytes)
+                    .with_context(|| format!("allocating DMA host staging for TP rank {rank}"))?,
+            );
+            let ev_flags = Some(sys::CUevent_flags::CU_EVENT_DISABLE_TIMING);
+            ev_d2h.push([
+                ctx.new_event(ev_flags)
+                    .with_context(|| format!("creating DMA D2H event[0] for TP rank {rank}"))?,
+                ctx.new_event(ev_flags)
+                    .with_context(|| format!("creating DMA D2H event[1] for TP rank {rank}"))?,
+            ]);
+            ev_h2d_done.push([
+                ctx.new_event(ev_flags)
+                    .with_context(|| format!("creating DMA H2D event[0] for TP rank {rank}"))?,
+                ctx.new_event(ev_flags)
+                    .with_context(|| format!("creating DMA H2D event[1] for TP rank {rank}"))?,
+            ]);
+            let mut local_peers = Vec::with_capacity(world_size.saturating_sub(1));
+            for p_idx in 0..world_size.saturating_sub(1) {
+                local_peers.push(stream.alloc_zeros::<u8>(slot_stride_bytes).with_context(
+                    || format!("allocating DMA VRAM peer slice {p_idx} on TP rank {rank}"),
+                )?);
+            }
+            peer_vram.push(local_peers);
+            rank_dma_step.push(AtomicUsize::new(0));
+        }
+
+        Ok(Self {
+            slot_stride_bytes,
+            host_slots,
+            ev_d2h,
+            ev_h2d_done,
+            peer_vram,
+            rank_dma_step,
+            barrier: Barrier::new(world_size),
+        })
+    }
+
+    fn all_reduce_bf16_in_place(
+        &self,
+        rank: usize,
+        world_size: usize,
+        stream: &Arc<CudaStream>,
+        dev_buf: &mut CudaSlice<u8>,
+        n_elems: usize,
+        reduce_fn: &CudaFunction,
+    ) -> Result<()> {
+        let step = self.rank_dma_step[rank].fetch_add(1, Ordering::Relaxed);
+        let slot = step & 1;
+        let slot_byte_off = slot * self.slot_stride_bytes;
+        let bytes = n_elems * 2;
+
+        stream
+            .context()
+            .bind_to_thread()
+            .with_context(|| format!("binding CUDA context for DMA AllReduce on rank {rank}"))?;
+
+        // Step 1: Ensure every peer has finished reading `host_slots[rank][slot]` from `step - 2`
+        // before overwriting it via async D2H.
+        if step >= 2 {
+            for (p, peer_events) in self.ev_h2d_done.iter().enumerate().take(world_size) {
+                if p == rank {
+                    continue;
+                }
+                stream.wait(&peer_events[slot]).with_context(|| {
+                    format!("DMA AllReduce rank {rank} waiting on peer {p} H2D-done event")
+                })?;
+            }
+        }
+
+        // Step 2: Enqueue async D2H into this rank's pinned host slot and record `ev_d2h`.
+        {
+            // SAFETY: `slot_byte_off + bytes <= double_bytes` within `host_slots[rank]`.
+            let dst_host = unsafe {
+                self.host_slots[rank]
+                    .host_ptr
+                    .cast::<u8>()
+                    .add(slot_byte_off)
+                    .cast::<c_void>()
+            };
+            let (src_dptr, _guard) = dev_buf.device_ptr(stream);
+            // SAFETY: `dst_host` points to `bytes` of page-locked host RAM and `src_dptr` holds
+            // at least `bytes` on `stream`.
+            unsafe { sys::cuMemcpyDtoHAsync_v2(dst_host, src_dptr, bytes, stream.cu_stream()) }
+                .result()
+                .with_context(|| format!("DMA AllReduce D2H copy on TP rank {rank}"))?;
+            self.ev_d2h[rank][slot]
+                .record(stream)
+                .with_context(|| format!("recording DMA D2H event on TP rank {rank}"))?;
+        }
+
+        // CPU-only enqueue barrier (~1-2 us, zero stream.synchronize()): guarantees every peer
+        // has submitted `ev_d2h[p][slot].record(...)` before any rank calls `stream.wait(...)`.
+        self.barrier.wait();
+
+        // Step 3: Wait GPU-side for each peer's D2H event, async H2D into local VRAM scratch,
+        // and record `ev_h2d_done[rank][slot]`.
+        stream.context().bind_to_thread()?;
+        for p in 0..world_size {
+            if p == rank {
+                continue;
+            }
+            let peer_idx = if p < rank { p } else { p - 1 };
+            stream.wait(&self.ev_d2h[p][slot]).with_context(|| {
+                format!("DMA AllReduce rank {rank} waiting on peer {p} D2H event")
+            })?;
+            // SAFETY: `slot_byte_off + bytes <= double_bytes` within `host_slots[p]`.
+            let src_host = unsafe {
+                self.host_slots[p]
+                    .host_ptr
+                    .cast::<u8>()
+                    .add(slot_byte_off)
+                    .cast::<c_void>()
+            };
+            let (dst_dptr, _guard) = self.peer_vram[rank][peer_idx].device_ptr(stream);
+            // SAFETY: `src_host` holds `bytes` initialized by peer `p`'s D2H (ordered by
+            // `ev_d2h[p][slot]`), and `dst_dptr` holds `slot_stride_bytes >= bytes` on `stream`.
+            unsafe { sys::cuMemcpyHtoDAsync_v2(dst_dptr, src_host, bytes, stream.cu_stream()) }
+                .result()
+                .with_context(|| {
+                    format!("DMA AllReduce H2D copy from peer {p} on TP rank {rank}")
+                })?;
+        }
+        self.ev_h2d_done[rank][slot]
+            .record(stream)
+            .with_context(|| format!("recording DMA H2D-done event on TP rank {rank}"))?;
+
+        // CPU-only enqueue barrier: guarantees every peer has submitted `stream.wait(ev_d2h)` and
+        // `ev_h2d_done.record(...)` before any rank can enter `step + 2` and reuse `slot`.
+        self.barrier.wait();
+
+        // Step 4: Reduce all rank slices in fixed order `0..world_size` on local VRAM in-place.
+        self.launch_reduce_slices(rank, world_size, stream, dev_buf, n_elems, reduce_fn)
+    }
+
+    fn launch_reduce_slices(
+        &self,
+        rank: usize,
+        world_size: usize,
+        stream: &Arc<CudaStream>,
+        dev_buf: &mut CudaSlice<u8>,
+        n_elems: usize,
+        reduce_fn: &CudaFunction,
+    ) -> Result<()> {
+        let out_ptr = dev_buf.device_ptr_mut(stream).0;
+        let mut in_ptrs = [0u64; MAX_TP_WORLD_SIZE];
+        for (p, dst_in) in in_ptrs.iter_mut().enumerate().take(world_size) {
+            *dst_in = if p == rank {
+                out_ptr
+            } else {
+                let peer_idx = if p < rank { p } else { p - 1 };
+                self.peer_vram[rank][peer_idx].device_ptr(stream).0
+            };
+        }
+        let mut args = KernelArgs::default();
+        for &ptr in &in_ptrs {
+            args.arg(ptr);
+        }
+        args.arg(out_ptr).arg(world_size as u32).arg(n_elems as u32);
+
+        let grid_x = n_elems
+            .div_ceil(8)
+            .div_ceil(P2P_BLOCK_THREADS as usize)
+            .clamp(1, 256) as u32;
+        let cfg = LaunchConfig {
+            grid_dim: (grid_x, 1, 1),
+            block_dim: (P2P_BLOCK_THREADS, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        // SAFETY: `args` matches `laminar_tp_reduce_slices_bf16`'s 11 parameters in exact order;
+        // every active `in_ptrs[p]` and `out_ptr` holds at least `n_elems * 2` bytes on `stream`.
+        unsafe { args.launch(stream, reduce_fn, cfg) }
+            .with_context(|| format!("launching DMA slice reduction on TP rank {rank}"))
+    }
+}
+
+fn verify_portable_uva_mesh(
+    streams: &[Arc<CudaStream>],
+    stage_bufs: &[PortableMappedHostBuf],
+    signal_bufs: &[PortableMappedHostBuf],
+) -> Result<()> {
+    for (owner, (stage, sig)) in stage_bufs.iter().zip(signal_bufs).enumerate() {
+        for (peer, peer_stream) in streams.iter().enumerate() {
+            if peer == owner {
+                continue;
+            }
+            stage.verify_uva_on_context(peer_stream.context())?;
+            sig.verify_uva_on_context(peer_stream.context())?;
+        }
+    }
+    Ok(())
+}
+
+enum GpuDirectBacking {
+    P2p {
+        _stage_bufs: Vec<CudaSlice<u8>>,
+        _signal_bufs: Vec<CudaSlice<u32>>,
+    },
+    MappedHost {
+        _stage_bufs: Vec<PortableMappedHostBuf>,
+        _signal_bufs: Vec<PortableMappedHostBuf>,
+    },
+}
+
+struct GpuDirectComm {
+    kind: TpCommKind,
     slot_stride_elems: usize,
     p2p_ptrs: [u64; MAX_TP_WORLD_SIZE],
     signal_ptrs: [u64; MAX_TP_WORLD_SIZE],
     step_ptrs: [u64; MAX_TP_WORLD_SIZE],
-    rank_fns: Vec<CudaFunction>,
+    rank_fns: Vec<CollectiveRankFns>,
+    dma_pipeline: Option<DmaPipelineState>,
     _rank_modules: Vec<Arc<CudaModule>>,
-    _stage_bufs: Vec<CudaSlice<u8>>,
-    _signal_bufs: Vec<CudaSlice<u32>>,
+    _backing: GpuDirectBacking,
     _step_bufs: Vec<CudaSlice<u32>>,
     streams: Vec<Arc<CudaStream>>,
 }
 
-impl P2pComm {
-    fn new(streams: &[Arc<CudaStream>], max_elems: usize) -> Result<Self> {
+impl GpuDirectComm {
+    fn new_p2p(streams: &[Arc<CudaStream>], max_elems: usize) -> Result<Self> {
         let world_size = streams.len();
         let slot_stride_elems = max_elems.next_multiple_of(8);
         let stage_bytes = slot_stride_elems
@@ -334,11 +510,11 @@ impl P2pComm {
                 .with_context(|| format!("allocating P2P step counter for TP rank {rank}"))?;
             step_ptrs[rank] = step_buf.device_ptr(stream).0;
 
-            let (module, func) = compile_p2p_kernel(stream.context())
-                .with_context(|| format!("compiling P2P AllReduce kernel for TP rank {rank}"))?;
+            let (module, fns) = compile_collective_kernels(stream.context())
+                .with_context(|| format!("compiling TP collective kernels for TP rank {rank}"))?;
 
             // Guarantee zero-initialized signals and counters are globally visible before any
-            // cross-GPU AllReduce launches.
+            // cross-GPU collective launches.
             stream
                 .synchronize()
                 .with_context(|| format!("synchronizing TP rank {rank} after P2P init"))?;
@@ -347,24 +523,150 @@ impl P2pComm {
             signal_bufs.push(signal_buf);
             step_bufs.push(step_buf);
             rank_modules.push(module);
-            rank_fns.push(func);
+            rank_fns.push(fns);
         }
 
         Ok(Self {
+            kind: TpCommKind::P2p,
             slot_stride_elems,
             p2p_ptrs,
             signal_ptrs,
             step_ptrs,
             rank_fns,
+            dma_pipeline: None,
             _rank_modules: rank_modules,
-            _stage_bufs: stage_bufs,
-            _signal_bufs: signal_bufs,
+            _backing: GpuDirectBacking::P2p {
+                _stage_bufs: stage_bufs,
+                _signal_bufs: signal_bufs,
+            },
+            _step_bufs: step_bufs,
+            streams: streams.to_vec(),
+        })
+    }
+
+    fn new_mapped_host(streams: &[Arc<CudaStream>], max_elems: usize) -> Result<Self> {
+        let world_size = streams.len();
+        let slot_stride_elems = max_elems.next_multiple_of(8);
+        let stage_bytes = slot_stride_elems
+            .checked_mul(4) // 2 double-buffer slots * 2 bytes per BF16 element
+            .context("MappedHost staging buffer size overflow")?;
+        let n_blocks = P2P_GRID_BLOCKS as usize;
+        let signal_bytes = n_blocks
+            .checked_mul(4)
+            .context("MappedHost signal buffer size overflow")?;
+
+        let mut p2p_ptrs = [0u64; MAX_TP_WORLD_SIZE];
+        let mut signal_ptrs = [0u64; MAX_TP_WORLD_SIZE];
+        let mut step_ptrs = [0u64; MAX_TP_WORLD_SIZE];
+        let mut rank_fns = Vec::with_capacity(world_size);
+        let mut rank_modules = Vec::with_capacity(world_size);
+        let mut stage_bufs = Vec::with_capacity(world_size);
+        let mut signal_bufs = Vec::with_capacity(world_size);
+        let mut step_bufs = Vec::with_capacity(world_size);
+
+        for (rank, stream) in streams.iter().enumerate() {
+            let ctx = stream.context();
+            ctx.bind_to_thread()
+                .with_context(|| format!("binding CUDA context for MappedHost TP rank {rank}"))?;
+
+            let stage_buf =
+                PortableMappedHostBuf::alloc_zeros(ctx, stage_bytes).with_context(|| {
+                    format!("allocating MappedHost staging buffer for TP rank {rank}")
+                })?;
+            p2p_ptrs[rank] = stage_buf.dev_ptr;
+
+            let signal_buf =
+                PortableMappedHostBuf::alloc_zeros(ctx, signal_bytes).with_context(|| {
+                    format!("allocating MappedHost signal buffer for TP rank {rank}")
+                })?;
+            signal_ptrs[rank] = signal_buf.dev_ptr;
+
+            let step_buf = stream.alloc_zeros::<u32>(n_blocks).with_context(|| {
+                format!("allocating step counter for MappedHost TP rank {rank}")
+            })?;
+            step_ptrs[rank] = step_buf.device_ptr(stream).0;
+
+            let (module, fns) = compile_collective_kernels(ctx)
+                .with_context(|| format!("compiling TP collective kernels for TP rank {rank}"))?;
+
+            stream
+                .synchronize()
+                .with_context(|| format!("synchronizing TP rank {rank} after MappedHost init"))?;
+
+            stage_bufs.push(stage_buf);
+            signal_bufs.push(signal_buf);
+            step_bufs.push(step_buf);
+            rank_modules.push(module);
+            rank_fns.push(fns);
+        }
+
+        // Verify every peer CUDA context maps each portable staging & signal allocation at the
+        // identical UVA address before advertising `MappedHost` mode.
+        verify_portable_uva_mesh(streams, &stage_bufs, &signal_bufs)?;
+
+        let dma_pipeline = DmaPipelineState::new(streams, slot_stride_elems)?;
+        for (rank, stream) in streams.iter().enumerate() {
+            stream.context().bind_to_thread()?;
+            stream
+                .synchronize()
+                .with_context(|| format!("synchronizing TP rank {rank} after DMA pipeline init"))?;
+        }
+
+        Ok(Self {
+            kind: TpCommKind::MappedHost,
+            slot_stride_elems,
+            p2p_ptrs,
+            signal_ptrs,
+            step_ptrs,
+            rank_fns,
+            dma_pipeline: Some(dma_pipeline),
+            _rank_modules: rank_modules,
+            _backing: GpuDirectBacking::MappedHost {
+                _stage_bufs: stage_bufs,
+                _signal_bufs: signal_bufs,
+            },
             _step_bufs: step_bufs,
             streams: streams.to_vec(),
         })
     }
 
     fn all_reduce_bf16_in_place(
+        &self,
+        rank: usize,
+        world_size: usize,
+        stream: &Arc<CudaStream>,
+        dev_buf: &mut CudaSlice<u8>,
+        n_elems: usize,
+    ) -> Result<()> {
+        let in_graph = self.kind == TpCommKind::MappedHost
+            && n_elems > TP_DMA_PIPELINE_MIN_ELEMS
+            && is_stream_capturing(stream);
+        match select_tp_allreduce_regime(self.kind, n_elems, in_graph) {
+            TpCollectiveRegime::NoOp => Ok(()),
+            TpCollectiveRegime::GpuOneShot => {
+                self.launch_allreduce_1shot(rank, world_size, stream, dev_buf, n_elems)
+            }
+            TpCollectiveRegime::DmaPipelined => {
+                if let Some(dma) = &self.dma_pipeline {
+                    dma.all_reduce_bf16_in_place(
+                        rank,
+                        world_size,
+                        stream,
+                        dev_buf,
+                        n_elems,
+                        &self.rank_fns[rank].reduce_slices,
+                    )
+                } else {
+                    self.launch_allreduce_1shot(rank, world_size, stream, dev_buf, n_elems)
+                }
+            }
+            TpCollectiveRegime::HostPinnedCpu => {
+                unreachable!("GpuDirectComm never dispatches HostPinnedCpu")
+            }
+        }
+    }
+
+    fn launch_allreduce_1shot(
         &self,
         rank: usize,
         world_size: usize,
@@ -392,16 +694,78 @@ impl P2pComm {
             block_dim: (P2P_BLOCK_THREADS, 1, 1),
             shared_mem_bytes: 0,
         };
-        // SAFETY: `args` matches `siphon_p2p_allreduce_bf16_sum`'s 22 parameters in exact order
+        // SAFETY: `args` matches `laminar_tp_allreduce_1shot_bf16`'s 22 parameters in exact order
         // and type; all peer staging/signal buffers live for the lifetime of `self`, and
         // `out_ptr` holds at least `n_elems * 2` bytes on `stream`.
-        unsafe { args.launch(stream, &self.rank_fns[rank], cfg) }
-            .with_context(|| format!("launching P2P AllReduce on TP rank {rank}"))
+        unsafe { args.launch(stream, &self.rank_fns[rank].allreduce_1shot, cfg) }.with_context(
+            || {
+                format!(
+                    "launching {} 1-shot AllReduce on TP rank {rank}",
+                    self.kind.label()
+                )
+            },
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "matches laminar_tp_allreduce_res_rmsnorm_bf16 28-argument ABI"
+    )]
+    fn launch_allreduce_res_rmsnorm(
+        &self,
+        rank: usize,
+        world_size: usize,
+        stream: &Arc<CudaStream>,
+        partial: &CudaSlice<u8>,
+        residual: &mut CudaSlice<u8>,
+        norm_w: &CudaSlice<u8>,
+        normed_out: &mut CudaSlice<u8>,
+        n_toks: usize,
+        hidden: usize,
+        eps: f32,
+        plus_one: bool,
+    ) -> Result<()> {
+        let mut args = KernelArgs::default();
+        for &ptr in &self.p2p_ptrs {
+            args.arg(ptr);
+        }
+        for &sig in &self.signal_ptrs {
+            args.arg(sig);
+        }
+        args.arg(partial.device_ptr(stream).0)
+            .arg(residual.device_ptr_mut(stream).0)
+            .arg(norm_w.device_ptr(stream).0)
+            .arg(normed_out.device_ptr_mut(stream).0)
+            .arg(self.step_ptrs[rank])
+            .arg(rank as u32)
+            .arg(world_size as u32)
+            .arg(self.slot_stride_elems as u32)
+            .arg(n_toks as u32)
+            .arg(hidden as u32)
+            .arg(eps)
+            .arg(u32::from(plus_one));
+
+        let cfg = LaunchConfig {
+            grid_dim: (P2P_GRID_BLOCKS, 1, 1),
+            block_dim: (P2P_BLOCK_THREADS, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        // SAFETY: `args` matches `laminar_tp_allreduce_res_rmsnorm_bf16`'s 28 parameters in exact
+        // order and type; every device buffer and peer staging/signal allocation is validated.
+        unsafe { args.launch(stream, &self.rank_fns[rank].allreduce_res_rmsnorm, cfg) }
+            .with_context(|| {
+                format!(
+                    "launching {} fused AllReduce+ResidualAdd+RMSNorm on TP rank {rank}",
+                    self.kind.label()
+                )
+            })
     }
 }
 
-impl Drop for P2pComm {
+impl Drop for GpuDirectComm {
     fn drop(&mut self) {
+        // Synchronize every rank stream before Rust drops `_backing` (`cuMemFreeHost` / VRAM),
+        // `dma_pipeline` (`CudaEvent` / host slots), and `_step_bufs`.
         for stream in &self.streams {
             let _ = stream.context().bind_to_thread();
             let _ = stream.synchronize();
@@ -535,7 +899,7 @@ impl Drop for HostPinnedComm {
 
 enum TpCommMode {
     SingleRank,
-    P2p(Box<P2pComm>),
+    GpuDirect(Box<GpuDirectComm>),
     HostPinned(HostPinnedComm),
 }
 
@@ -551,7 +915,7 @@ impl fmt::Debug for TpCudaComm {
         f.debug_struct("TpCudaComm")
             .field("world_size", &self.world_size)
             .field("max_elems", &self.max_elems)
-            .field("p2p", &self.is_p2p())
+            .field("mode", &self.comm_kind())
             .finish_non_exhaustive()
     }
 }
@@ -560,9 +924,13 @@ impl TpCudaComm {
     /// Initializes a same-node CUDA TP communicator across `streams` (`1..=8` ranks) sized for
     /// AllReduces of up to `max_elems` `BF16` elements (`max_chunk * hidden`).
     ///
-    /// When `p2p_enabled` is `true` and `streams.len() > 1`, allocates symmetric double-buffered
-    /// VRAM staging buffers and compiles the one-shot P2P AllReduce kernel on each rank's context.
-    /// Otherwise allocates the host-pinned fallback staging slots and thread barrier.
+    /// - When `p2p_enabled` is `true` and `streams.len() > 1`, allocates symmetric double-buffered
+    ///   VRAM staging buffers and compiles the GPU collective kernels on each rank's context.
+    /// - When `p2p_enabled` is `false` and `SIPHON_TP_HOST_FALLBACK != "1"`, allocates portable
+    ///   zero-copy mapped-host staging & signal arrays (`CU_MEMHOSTALLOC_PORTABLE | DEVICEMAP`)
+    ///   plus DMA-pipelined prefill resources.
+    /// - Falls back to `HostPinnedComm` if `SIPHON_TP_HOST_FALLBACK=1` or if `DEVICEMAP`
+    ///   allocation fails.
     pub(crate) fn new(
         streams: &[Arc<CudaStream>],
         max_elems: usize,
@@ -578,9 +946,19 @@ impl TpCudaComm {
         let mode = if world_size == 1 {
             TpCommMode::SingleRank
         } else if p2p_enabled {
-            TpCommMode::P2p(Box::new(P2pComm::new(streams, max_elems)?))
-        } else {
+            TpCommMode::GpuDirect(Box::new(GpuDirectComm::new_p2p(streams, max_elems)?))
+        } else if std::env::var("SIPHON_TP_HOST_FALLBACK").ok().as_deref() == Some("1") {
             TpCommMode::HostPinned(HostPinnedComm::new(streams, max_elems)?)
+        } else {
+            match GpuDirectComm::new_mapped_host(streams, max_elems) {
+                Ok(mapped) => TpCommMode::GpuDirect(Box::new(mapped)),
+                Err(e) => {
+                    eprintln!(
+                        "[tp-cuda] MappedHost (DEVICEMAP) init failed ({e:#}); falling back to HostPinned AllReduce"
+                    );
+                    TpCommMode::HostPinned(HostPinnedComm::new(streams, max_elems)?)
+                }
+            }
         };
 
         Ok(Self {
@@ -590,11 +968,28 @@ impl TpCudaComm {
         })
     }
 
-    /// Returns `true` when using the GPU-direct P2P one-shot AllReduce path (as opposed to the
-    /// host-pinned fallback or single-rank no-op).
+    /// Returns the active communicator transport mode.
+    #[must_use]
+    pub(crate) const fn comm_kind(&self) -> TpCommKind {
+        match &self.mode {
+            TpCommMode::SingleRank => TpCommKind::SingleRank,
+            TpCommMode::GpuDirect(comm) => comm.kind,
+            TpCommMode::HostPinned(_) => TpCommKind::HostPinned,
+        }
+    }
+
+    /// Returns `true` when using the GPU-direct P2P AllReduce path (as opposed to `MappedHost`,
+    /// `HostPinned` fallback, or single-rank no-op).
     #[must_use]
     pub(crate) const fn is_p2p(&self) -> bool {
-        matches!(self.mode, TpCommMode::P2p(_))
+        matches!(self.comm_kind(), TpCommKind::P2p)
+    }
+
+    /// Returns `true` when collectives can execute cleanly inside CUDA Graph capture and replay
+    /// (`P2p`, `MappedHost`, and `SingleRank`; `false` only for legacy `HostPinned` fallback).
+    #[must_use]
+    pub(crate) const fn is_gpu_graph_safe(&self) -> bool {
+        self.comm_kind().is_gpu_graph_safe()
     }
 
     /// Number of participating tensor-parallel ranks.
@@ -644,12 +1039,83 @@ impl TpCudaComm {
 
         match &self.mode {
             TpCommMode::SingleRank => Ok(()),
-            TpCommMode::P2p(p2p) => {
-                p2p.all_reduce_bf16_in_place(rank, self.world_size, stream, dev_buf, n_elems)
+            TpCommMode::GpuDirect(comm) => {
+                comm.all_reduce_bf16_in_place(rank, self.world_size, stream, dev_buf, n_elems)
             }
             TpCommMode::HostPinned(hp) => {
                 hp.all_reduce_bf16_in_place(rank, stream, dev_buf, n_elems)
             }
+        }
+    }
+
+    /// Optional fused TP AllReduce + in-place ResidualAdd + RMSNorm for small-M decode
+    /// (`1..=16` tokens on `P2p` and `MappedHost`).
+    ///
+    /// Returns `Ok(true)` if executed (updating `residual` and writing `normed_out`), or
+    /// `Ok(false)` when ineligible (e.g. `n_toks > 16` prefill or `HostPinned` fallback).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "matches fused TP AllReduce + ResidualAdd + RMSNorm kernel ABI"
+    )]
+    pub(crate) fn all_reduce_res_rmsnorm_bf16(
+        &self,
+        rank: usize,
+        stream: &Arc<CudaStream>,
+        partial: &CudaSlice<u8>,
+        residual: &mut CudaSlice<u8>,
+        norm_w: &CudaSlice<u8>,
+        normed_out: &mut CudaSlice<u8>,
+        n_toks: usize,
+        hidden: usize,
+        eps: f32,
+        plus_one: bool,
+    ) -> Result<bool> {
+        ensure!(
+            rank < self.world_size,
+            "TpCudaComm rank {rank} out of bounds for world_size {}",
+            self.world_size
+        );
+        if !can_use_fused_tp_res_rmsnorm(self.comm_kind(), n_toks) || hidden == 0 {
+            return Ok(false);
+        }
+        let n_elems = n_toks
+            .checked_mul(hidden)
+            .context("TpCudaComm fused res+rmsnorm element count overflow")?;
+        if n_elems > self.max_elems {
+            return Ok(false);
+        }
+        let needed_bytes = n_elems
+            .checked_mul(2)
+            .context("TpCudaComm fused res+rmsnorm byte size overflow")?;
+        let norm_w_bytes = hidden
+            .checked_mul(2)
+            .context("TpCudaComm norm_w byte size overflow")?;
+        ensure!(
+            partial.len() >= needed_bytes
+                && residual.len() >= needed_bytes
+                && normed_out.len() >= needed_bytes
+                && norm_w.len() >= norm_w_bytes,
+            "TpCudaComm fused res+rmsnorm buffer too small (need {needed_bytes} B activations, {norm_w_bytes} B norm_w)"
+        );
+
+        match &self.mode {
+            TpCommMode::GpuDirect(comm) => {
+                comm.launch_allreduce_res_rmsnorm(
+                    rank,
+                    self.world_size,
+                    stream,
+                    partial,
+                    residual,
+                    norm_w,
+                    normed_out,
+                    n_toks,
+                    hidden,
+                    eps,
+                    plus_one,
+                )?;
+                Ok(true)
+            }
+            TpCommMode::SingleRank | TpCommMode::HostPinned(_) => Ok(false),
         }
     }
 }
@@ -1015,7 +1481,7 @@ impl TpCudaDecoderBackend {
                     }
                     Err(e) => {
                         eprintln!(
-                            "[tp-cuda] P2P enable GPU {} -> GPU {} failed ({e:#}); falling back to host-pinned AllReduce",
+                            "[tp-cuda] P2P enable GPU {} -> GPU {} failed ({e:#}); falling back to MappedHost/HostPinned AllReduce",
                             src_gpu.ordinal(),
                             dst_gpu.ordinal()
                         );
@@ -1152,11 +1618,7 @@ impl TpCudaDecoderBackend {
             .min()
             .unwrap_or(opts.capacity);
         let has_any_snapshots = infos.iter().any(|i| i.has_snapshots);
-        let mode_label = if tp_comm.is_p2p() {
-            "P2P"
-        } else {
-            "HostPinned"
-        };
+        let mode_label = tp_comm.comm_kind().label();
         let dev_parts: Vec<String> = infos
             .iter()
             .map(|i| format!("GPU{}:{}", i.device_ordinal, i.device_name))

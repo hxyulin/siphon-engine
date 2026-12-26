@@ -807,12 +807,16 @@ kernel void laminar_add_inplace_bf16(
                 .unwrap_or_else(|e| panic!("parse {name}: {e}"));
             let bf16_spec = canonical_bundle_spec_for_generic_decoder(&spec, false, true);
             let bf16_names = bf16_spec.selected_kernel_names();
-            assert_eq!(bf16_names.len(), 10);
-            assert!(
-                bf16_names
-                    .iter()
-                    .all(|k| !k.contains("dflash") && !k.contains("moe"))
+            let expect_weighted_qk = name == "qwen3";
+            assert_eq!(bf16_names.len(), if expect_weighted_qk { 11 } else { 10 });
+            assert_eq!(
+                bf16_names.contains(&"laminar_dflash_qk_norm_rope_kv_append"),
+                expect_weighted_qk
             );
+            assert!(bf16_names.iter().all(|k| {
+                (*k == "laminar_dflash_qk_norm_rope_kv_append" || !k.contains("dflash"))
+                    && !k.contains("moe")
+            }));
             let bf16_pipes = GenericMetalPipelines::compile(&dev, &bf16_spec)
                 .unwrap_or_else(|e| panic!("compile {name} BF16 canonical MSL: {e}"));
             assert!(bf16_pipes.gemm_bf16.is_some());

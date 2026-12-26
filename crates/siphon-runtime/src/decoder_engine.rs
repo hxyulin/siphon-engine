@@ -43,6 +43,7 @@ mod mistral5_cuda;
 #[cfg(target_os = "macos")]
 mod mistral5_metal;
 pub mod pipeline;
+pub mod pp_local_dma;
 pub mod rdma;
 #[cfg(target_os = "linux")]
 mod rocm;
@@ -84,6 +85,12 @@ pub use self::dsv41_bridge::{Dsv41GenericBackend, GenericDsv41DecoderModel, Hybr
 #[cfg(target_os = "macos")]
 pub use self::metal::{GenericMetalDecoderModel, MetalDecoderBackend};
 pub use self::pipeline::{PipelineDecoderBackend, PipelineDecoderEngine};
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub use self::pp_local_dma::CudaPinnedStageLink;
+pub use self::pp_local_dma::{
+    DEFAULT_STAGE_DMA_SLOTS, LocalCudaStageLink, STAGE_DMA_ALIGN_BYTES, StageDmaGeometry,
+    StageDmaRing, StageDmaTicket, StageLinkMode,
+};
 pub use self::rdma::{
     DEFAULT_RDMA_SLAB_BYTES, IbvApi, RdmaAllReduce, RdmaDeviceInfo, RdmaLink, RdmaQpInfo,
     RdmaStageTransport, RdmaTransport, probe_rdma_devices, serve_rdma_stage_worker,
@@ -95,9 +102,9 @@ pub use self::spec_adapter::{Dflash2EngineDrafter, Dfly2EngineDrafter};
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub use self::tp_cuda::{GenericTpCudaDecoderModel, TpCudaDecoderBackend};
 pub use self::transport::{
-    ActivationWireFormat, LocalChannelTransport, OwnedKvAddressing, StageForwardInput,
-    StageForwardOutput, StageHandshake, StageTransport, TcpStageTransport, serve_tcp_stage_worker,
-    serve_tcp_stage_worker_forever,
+    ActivationWireFormat, LocalChannelTransport, OwnedKvAddressing, PendingStageForward,
+    StageForwardInput, StageForwardOutput, StageHandshake, StageTransport, TcpStageTransport,
+    serve_tcp_stage_worker, serve_tcp_stage_worker_forever,
 };
 #[cfg(feature = "vulkan")]
 pub use self::vulkan::{GenericVulkanDecoderModel, VulkanDecoderBackend};
@@ -370,6 +377,21 @@ pub enum DecoderKvAddressing<'a> {
     },
 }
 
+/// One chunk submitted to [`DecoderBackend::forward_prefill_chunks`].
+#[derive(Debug, Clone, Copy)]
+pub struct DecoderPrefillChunk<'a> {
+    /// Input token IDs for this chunk.
+    pub tokens: &'a [u32],
+    /// KV addressing for this chunk.
+    pub kv_mode: DecoderKvAddressing<'a>,
+    /// Whether to compute final-norm and `lm_head` logits/argmax for this chunk.
+    pub compute_logits: bool,
+    /// Whether to compute logits/argmax for every token row (`false` computes only the last row).
+    pub all_rows_logits: bool,
+    /// Whether to return compact argmax token IDs instead of full FP32 logits.
+    pub run_argmax: bool,
+}
+
 /// Encoded multimodal vision spans produced before a prefill pass.
 pub struct EncodedVisionBatch<V> {
     /// `(prompt_offset, device_embedding_buffer, num_merged_tokens)` tuples.
@@ -553,6 +575,24 @@ pub trait DecoderBackend {
         all_rows_logits: bool,
         run_argmax: bool,
     ) -> Result<()>;
+
+    /// Runs a sequence of prefill chunks in order.
+    ///
+    /// Defaults to sequential [`Self::forward_chunk`] calls. Pipeline-parallel backends override
+    /// this hook to stream chunks concurrently across stages while preserving strict per-stage KV
+    /// write order and tail-chunk logits/argmax outputs.
+    fn forward_prefill_chunks(&mut self, chunks: &[DecoderPrefillChunk<'_>]) -> Result<()> {
+        for chunk in chunks {
+            self.forward_chunk(
+                chunk.tokens,
+                chunk.kv_mode,
+                chunk.compute_logits,
+                chunk.all_rows_logits,
+                chunk.run_argmax,
+            )?;
+        }
+        Ok(())
+    }
 
     /// Runs the full decoder forward pass for `tokens`, splicing any encoded vision embedding
     /// spans overlapping the current chunk into the residual stream before layer 0.
@@ -971,6 +1011,10 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
         self.slots.ensure_slot_growth(0, tokens.len())?;
         self.slots[0].active = true;
         let chunks = tokens.len().div_ceil(self.max_chunk);
+        if chunks > 1 && !self.has_dflash() {
+            self.append_chunks_pipelined(0, tokens, tokens, true)?;
+            return self.backend.read_logits(1);
+        }
         for (i, chunk) in tokens.chunks(self.max_chunk).enumerate() {
             self.append_chunk(0, chunk, chunk, &[], i + 1 == chunks)?;
         }
@@ -1442,13 +1486,54 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
             save_points,
             SamplingParams::GREEDY,
         )?;
-        let logits = loop {
-            match self.prefill_chunk(slot, &prefill) {
-                Ok(None) => {}
-                Ok(Some(logits)) => break Ok(logits),
-                Err(e) => break Err(e),
+        let logits = (|| -> Result<Vec<f32>> {
+            let total = prefill.tokens.len();
+            loop {
+                let pos0 = self.slots[slot].pos;
+                if prefill.vision.spans.is_empty() && !self.has_dflash() {
+                    if self.needs_snapshots()
+                        && pos0 > 0
+                        && pos0 == total - 1
+                        && !self.slots[slot]
+                            .swa_snaps
+                            .contains_key(&self.slots[slot].live_tokens)
+                    {
+                        self.capture_swa_snapshot_for_slot(slot)?;
+                    }
+                    let next_cut = prefill.snap_cuts.iter().copied().find(|&cut| cut > pos0);
+                    let mut stop = next_cut.unwrap_or(total);
+                    // Preserve the exact `pos0 == total - 1` snapshot cut for stateful models.
+                    if self.needs_snapshots()
+                        && next_cut.is_none()
+                        && stop == total
+                        && stop > pos0
+                        && (stop - pos0) % self.max_chunk == 1
+                        && stop - pos0 > 1
+                    {
+                        stop = total - 1;
+                    }
+                    if stop.saturating_sub(pos0) > self.max_chunk {
+                        let is_last = stop == total;
+                        self.append_chunks_pipelined(
+                            slot,
+                            &prefill.tokens[pos0..stop],
+                            &prefill.cache_key[pos0..stop],
+                            is_last,
+                        )?;
+                        if next_cut == Some(stop) {
+                            self.capture_swa_snapshot_for_slot(slot)?;
+                        }
+                        if is_last {
+                            return self.backend.read_logits(1);
+                        }
+                        continue;
+                    }
+                }
+                if let Some(logits) = self.prefill_chunk(slot, &prefill)? {
+                    return Ok(logits);
+                }
             }
-        };
+        })();
         self.drop_vision(&mut prefill);
         Ok((
             logits?,
@@ -1570,6 +1655,42 @@ impl<B: DecoderBackend> GenericDecoderEngine<B> {
         is_last.then(|| self.backend.read_logits(1)).transpose()
     }
 
+    /// Runs `> 1` contiguous prompt chunks starting at `self.slots[slot].pos` via
+    /// [`DecoderBackend::forward_prefill_chunks`], advancing slot position and live token history.
+    fn append_chunks_pipelined(
+        &mut self,
+        slot: usize,
+        tokens: &[u32],
+        cache_key: &[u32],
+        compute_last_logits: bool,
+    ) -> Result<()> {
+        let n_chunks = tokens.len().div_ceil(self.max_chunk);
+        let pos0 = self.slots[slot].pos;
+        let global_base = self.slots[slot].global_base;
+        let global_limit = self.slots[slot].global_limit();
+        let mut specs = Vec::with_capacity(n_chunks);
+        let mut cur_pos = pos0;
+        for (i, chunk) in tokens.chunks(self.max_chunk).enumerate() {
+            specs.push(DecoderPrefillChunk {
+                tokens: chunk,
+                kv_mode: DecoderKvAddressing::SingleSlot {
+                    slot,
+                    pos0: cur_pos,
+                    global_base,
+                    global_limit,
+                },
+                compute_logits: compute_last_logits && (i + 1 == n_chunks),
+                all_rows_logits: false,
+                run_argmax: false,
+            });
+            cur_pos += chunk.len();
+        }
+        self.backend.forward_prefill_chunks(&specs)?;
+        self.slots[slot].pos = cur_pos;
+        self.slots[slot].live_tokens.extend_from_slice(cache_key);
+        Ok(())
+    }
+
     /// Runs one chunk of at most `max_chunk` prompt tokens after what `slot` holds.
     fn append_chunk(
         &mut self,
@@ -1667,13 +1788,18 @@ impl<B: DecoderBackend> BatchModel for GenericDecoderEngine<B> {
         save_points: &[usize],
         sampling: Self::Sampling,
     ) -> Result<BatchPrefillResult> {
-        let mut result = self.start_prefill(slot, prompt, key, media, save_points, sampling)?;
-        loop {
-            if let Some(result) = result {
-                return Ok(result);
-            }
-            result = self.resume_prefill(slot)?;
-        }
+        self.slots[slot].rng_state = sampling.seed;
+        let images: Vec<(usize, &PreparedImage)> =
+            media.iter().map(|m| (m.offset, m.image)).collect();
+        let (logits, cached_tokens, vision_seconds, vision_cached) =
+            self.prefill_slot_cached_internal(slot, prompt, key, &images, save_points)?;
+        let first_token = sample_logits_host(&logits, &sampling, &mut self.slots[slot].rng_state);
+        Ok(BatchPrefillResult {
+            first_token,
+            cached_tokens,
+            vision_seconds,
+            vision_cached,
+        })
     }
 
     fn start_prefill(

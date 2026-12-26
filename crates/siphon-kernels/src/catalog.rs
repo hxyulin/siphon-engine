@@ -19,7 +19,8 @@ use laminar_core::dsl::{
     mistral5_suite_programs, select_canonical_decoder_programs,
 };
 use siphon::{
-    DecoderArchSpec, FfnSpec, KvCacheEncSpec, MixerSpec, MoeActivation, RouterKind, SpeculatorSpec,
+    DecoderArchSpec, FfnSpec, KvCacheEncSpec, MixerSpec, MoeActivation, NormKind, QkNormSpec,
+    RouterKind, SpeculatorSpec,
 };
 
 use crate::{
@@ -111,12 +112,33 @@ pub fn emit_muse_glimmer_metal_source() -> anyhow::Result<String> {
 /// `laminar_*` norms, linear projections, and GQA attention kernels they actually execute —
 /// zero unused DFlash-2 or MoE shaders.
 #[must_use]
+#[expect(
+    clippy::too_many_lines,
+    reason = "maps DecoderArchSpec layers, precision, KV, QK-norm, MoE, and frontier flags onto CanonicalBundleSpec"
+)]
 pub fn canonical_bundle_spec_for_arch_spec(
     spec: &DecoderArchSpec,
     weight_precisions: Vec<CanonicalWeightPrecision>,
     kv_precision_override: Option<CanonicalKvPrecision>,
-    attention_modes: Vec<CanonicalAttentionKind>,
+    mut attention_modes: Vec<CanonicalAttentionKind>,
 ) -> CanonicalBundleSpec {
+    let has_weighted_qk_128 = spec.layers.iter().any(|layer| {
+        matches!(
+            layer.mixer,
+            MixerSpec::GqaAttn {
+                head_dim: 128,
+                qk_norm: QkNormSpec::RmsNorm {
+                    norm_kind: NormKind::Standard,
+                    ..
+                },
+                ..
+            }
+        )
+    });
+    if has_weighted_qk_128 && !attention_modes.contains(&CanonicalAttentionKind::GqaWeightedQkNorm)
+    {
+        attention_modes.push(CanonicalAttentionKind::GqaWeightedQkNorm);
+    }
     let kv_precision = kv_precision_override.unwrap_or_else(|| {
         let mut has_bf16 = false;
         let mut has_nvfp4 = false;

@@ -202,11 +202,16 @@ impl<B: DeviceBuffer> DecoderState<B> {
                 }
             }
 
-            if !mixer_added_inplace {
+            let fused_mixer_tp_norm =
+                !mixer_added_inplace && self.try_fused_tp_post_mixer(driver, local_l, n_toks)?;
+
+            if !mixer_added_inplace && !fused_mixer_tp_norm {
                 driver.tp_all_reduce_bf16(&mut self.sub_out, n_toks * h)?;
             }
 
-            if has_ihc_attn {
+            if fused_mixer_tp_norm {
+                pre_normed_ready = true;
+            } else if has_ihc_attn {
                 let post_norm_info = lspec.post_mixer_norm.and_then(|pn_spec| {
                     self.layers[local_l].post_attn_norm.as_ref().map(|pn_w| {
                         (
@@ -399,11 +404,17 @@ impl<B: DeviceBuffer> DecoderState<B> {
                 self.run_layer_ffn(driver, local_l, ffn_spec, n_toks, allow_fuse_add, lctx)?;
             let moe_shared_pending = std::mem::take(&mut self.moe_shared_pending);
 
-            if !ffn_added_inplace {
+            let fused_ffn_tp_norm = !ffn_added_inplace
+                && !moe_shared_pending
+                && self.try_fused_tp_post_ffn(driver, local_l, n_toks)?;
+
+            if !ffn_added_inplace && !fused_ffn_tp_norm {
                 driver.tp_all_reduce_bf16(&mut self.sub_out, n_toks * h)?;
             }
 
-            if has_ihc_ffn {
+            if fused_ffn_tp_norm {
+                Ok(true)
+            } else if has_ihc_ffn {
                 let post_norm_info = lspec.post_ffn_norm.and_then(|pn_spec| {
                     self.layers[local_l].post_ffn_norm.as_ref().map(|pn_w| {
                         (
@@ -553,6 +564,96 @@ impl<B: DeviceBuffer> DecoderState<B> {
         } else {
             Ok(false)
         }
+    }
+
+    /// Attempts the fused TP AllReduce + ResidualAdd + pre-FFN RMSNorm fast path after a mixer
+    /// sub-block. Returns `Ok(true)` when executed (leaving `self.residual` updated and
+    /// `self.normed` ready for the FFN), or `Ok(false)` to fall back to separate AllReduce + norm.
+    pub(super) fn try_fused_tp_post_mixer<D: DeviceDriver<Buf = B>>(
+        &mut self,
+        driver: &mut D,
+        local_l: usize,
+        n_toks: usize,
+    ) -> Result<bool> {
+        if self.tp_world_size <= 1 {
+            return Ok(false);
+        }
+        let global_l = self.stage.start_layer + local_l;
+        let lspec = &self.spec.layers[global_l];
+        let lw = &self.layers[local_l];
+        if lw.attn_ihc.is_some()
+            || lw.ffn_ihc.is_some()
+            || lw.attn_wide.is_some()
+            || lspec.post_mixer_norm.is_some()
+            || lspec.ffn.is_none()
+        {
+            return Ok(false);
+        }
+        let Some(pre_ffn_w) = lw.pre_ffn_norm.as_ref().or(lw.post_attn_norm.as_ref()) else {
+            return Ok(false);
+        };
+        let pre_ffn_spec = lspec.pre_ffn_norm.unwrap_or(self.spec.final_norm);
+        driver.tp_all_reduce_res_rmsnorm_bf16(
+            &self.sub_out,
+            &mut self.residual,
+            pre_ffn_w,
+            &mut self.normed,
+            n_toks,
+            self.spec.hidden,
+            pre_ffn_spec.eps,
+            norm_plus_one_flag(pre_ffn_spec.kind) != 0,
+        )
+    }
+
+    /// Attempts the fused TP AllReduce + ResidualAdd + next-layer pre-mixer RMSNorm fast path
+    /// after an FFN sub-block. Never fuses across pipeline stage boundaries, engram layers,
+    /// multi-stream residual layers, or post-FFN-norm layers.
+    pub(super) fn try_fused_tp_post_ffn<D: DeviceDriver<Buf = B>>(
+        &mut self,
+        driver: &mut D,
+        local_l: usize,
+        n_toks: usize,
+    ) -> Result<bool> {
+        if self.tp_world_size <= 1 {
+            return Ok(false);
+        }
+        let next_l = local_l + 1;
+        if next_l >= self.layers.len() {
+            return Ok(false);
+        }
+        let global_l = self.stage.start_layer + local_l;
+        let lspec = &self.spec.layers[global_l];
+        let lw = &self.layers[local_l];
+        let next_lw = &self.layers[next_l];
+        let next_lspec = &self.spec.layers[global_l + 1];
+        let next_has_engram = self
+            .hy41_engram
+            .as_ref()
+            .is_some_and(|e| e.has_layer(global_l + 1));
+        if lw.ffn_ihc.is_some()
+            || lw.ffn_wide.is_some()
+            || lspec.post_ffn_norm.is_some()
+            || next_has_engram
+            || next_lw.attn_ihc.is_some()
+            || next_lw.attn_wide.is_some()
+            || matches!(next_lspec.mixer, MixerSpec::None)
+        {
+            return Ok(false);
+        }
+        let Some(next_in_norm) = next_lw.input_norm.as_ref() else {
+            return Ok(false);
+        };
+        let next_norm_spec = next_lspec.pre_mixer_norm.unwrap_or(self.spec.final_norm);
+        driver.tp_all_reduce_res_rmsnorm_bf16(
+            &self.sub_out,
+            &mut self.residual,
+            next_in_norm,
+            &mut self.normed,
+            n_toks,
+            self.spec.hidden,
+            next_norm_spec.eps,
+            norm_plus_one_flag(next_norm_spec.kind) != 0,
+        )
     }
 
     // ========================================================================
@@ -1576,5 +1677,612 @@ impl<B: DeviceBuffer> DecoderState<B> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tp_fused_norm_tests {
+    use std::time::Instant;
+
+    use anyhow::Result;
+    use half::bf16;
+    use siphon::{DecoderArchSpec, NormSpec};
+    use siphon_kernels::CanonicalBundleSpec;
+
+    use super::*;
+    use crate::{
+        decoder_engine::{
+            DecoderLoadOptions, StageRange,
+            common::DecoderDimSummary,
+            driver::{
+                BufSlice, DeviceDriver, DriverCaps, GraphMode, KernelArgs, KernelId, LinearCtx,
+                TP_FUSED_NORM_MAX_TOKS,
+            },
+            unified::{LaminarDecoderBackend, LoadedStageCheckpoint},
+        },
+        linear_weights::{
+            GenericAttnWeights, GenericDenseFfnWeights, GenericFfnWeights, GenericLayerWeights,
+            GenericMixerWeights, LinearWeight, Nvfp4Linear,
+        },
+        nvfp4_host::bf16_bits_to_f32,
+    };
+
+    #[derive(Debug, Default)]
+    struct MockTpDriver {
+        allow_fused: bool,
+        fused_calls: Vec<(usize, usize, bool)>,
+        unfused_allreduce_calls: usize,
+        rmsnorm_calls: usize,
+        add_inplace_calls: usize,
+    }
+
+    impl DeviceDriver for MockTpDriver {
+        type Buf = Vec<u8>;
+        type VisionSpan = ();
+
+        fn caps(&self) -> DriverCaps {
+            DriverCaps {
+                backend_name: "mock-tp",
+                max_batch_limit: 16,
+                default_prefill_chunk: 64,
+                per_slot_kv: false,
+                min_storage_offset_align: 0,
+                allow_gpu_nvfp4_embed: false,
+                allow_nvfp4_kv: false,
+                allow_none_global_nope_qk: false,
+                max_gpu_attn_head_dim: 128,
+                gpu_attn_exact_128: false,
+                gpu_weighted_qk_norm: false,
+                max_attn_splits: 1,
+                graph_mode: GraphMode::None,
+                max_graph_batch: 1,
+                dflash_attn_grid_nq: false,
+                dflash_attn_block: 128,
+                dflash_gpu_selector: false,
+                dflash_deferred_pack: false,
+                supports_mistral5: false,
+                supports_lora: false,
+                min_scratch_bytes: 16,
+                supports_fused_nvfp4_residual_add: false,
+                require_device_zero: false,
+            }
+        }
+
+        fn device_name(&self) -> String {
+            "mock-tp".to_owned()
+        }
+
+        fn alloc_zeros(&self, bytes: usize) -> Result<Self::Buf> {
+            Ok(vec![0u8; bytes.max(16)])
+        }
+
+        fn upload_bytes(&self, bytes: &[u8]) -> Result<Self::Buf> {
+            Ok(bytes.to_vec())
+        }
+
+        fn copy_htod(&mut self, src: &[u8], dst: &mut Self::Buf, dst_offset: usize) -> Result<()> {
+            dst[dst_offset..dst_offset + src.len()].copy_from_slice(src);
+            Ok(())
+        }
+
+        fn copy_dtoh(&mut self, src: &Self::Buf, src_offset: usize, dst: &mut [u8]) -> Result<()> {
+            dst.copy_from_slice(&src[src_offset..src_offset + dst.len()]);
+            Ok(())
+        }
+
+        fn copy_dtoh_sync(&self, src: &Self::Buf, src_offset: usize, dst: &mut [u8]) -> Result<()> {
+            dst.copy_from_slice(&src[src_offset..src_offset + dst.len()]);
+            Ok(())
+        }
+
+        fn copy_dtod(
+            &mut self,
+            src: &Self::Buf,
+            src_offset: usize,
+            dst: &mut Self::Buf,
+            dst_offset: usize,
+            bytes: usize,
+        ) -> Result<()> {
+            dst[dst_offset..dst_offset + bytes]
+                .copy_from_slice(&src[src_offset..src_offset + bytes]);
+            Ok(())
+        }
+
+        fn zero_range(&mut self, dst: &mut Self::Buf, offset: usize, bytes: usize) -> Result<()> {
+            dst[offset..offset + bytes].fill(0);
+            Ok(())
+        }
+
+        fn sync(&mut self) -> Result<()> {
+            Ok(())
+        }
+
+        fn has_kernel(&self, id: KernelId) -> bool {
+            matches!(
+                id,
+                KernelId::RmsNormBf16
+                    | KernelId::AddInplaceBf16
+                    | KernelId::SwigluBf16
+                    | KernelId::QkNormRopeKvBf16
+                    | KernelId::GqaAttnBf16
+            )
+        }
+
+        fn launch_kernel(
+            &mut self,
+            id: KernelId,
+            _grid: [u32; 3],
+            _block: [u32; 3],
+            _shared_mem: u32,
+            _args: &KernelArgs<'_, Self::Buf>,
+        ) -> Result<()> {
+            match id {
+                KernelId::RmsNormBf16 => self.rmsnorm_calls += 1,
+                KernelId::AddInplaceBf16 => self.add_inplace_calls += 1,
+                _ => {}
+            }
+            Ok(())
+        }
+
+        fn linear(
+            &mut self,
+            _x: BufSlice<'_, Self::Buf>,
+            _w: &LinearWeight<Self::Buf>,
+            _y: BufSlice<'_, Self::Buf>,
+            _m: usize,
+            _add_residual: bool,
+            _ctx: LinearCtx,
+        ) -> Result<bool> {
+            Ok(false)
+        }
+
+        fn linear_nvfp4(
+            &mut self,
+            _x: BufSlice<'_, Self::Buf>,
+            _w: &Nvfp4Linear<Self::Buf>,
+            _y: BufSlice<'_, Self::Buf>,
+            _m: usize,
+            _add_residual: bool,
+            _ctx: LinearCtx,
+        ) -> Result<bool> {
+            Ok(false)
+        }
+
+        fn lm_head_nvfp4_f32(
+            &mut self,
+            _x: BufSlice<'_, Self::Buf>,
+            _w: &Nvfp4Linear<Self::Buf>,
+            _logits_f32: BufSlice<'_, Self::Buf>,
+            _m: usize,
+            _vocab: usize,
+            _hidden: usize,
+            _out_mul: f32,
+            _softcap: f32,
+            _ctx: LinearCtx,
+        ) -> Result<()> {
+            Ok(())
+        }
+
+        fn gemm_bf16_small_n(
+            &mut self,
+            _x: BufSlice<'_, Self::Buf>,
+            _w: BufSlice<'_, Self::Buf>,
+            _y: BufSlice<'_, Self::Buf>,
+            _m: usize,
+            _n: usize,
+            _k: usize,
+        ) -> Result<()> {
+            Ok(())
+        }
+
+        fn gemm_bf16(
+            &mut self,
+            _x: BufSlice<'_, Self::Buf>,
+            _w: BufSlice<'_, Self::Buf>,
+            _y: BufSlice<'_, Self::Buf>,
+            _m: usize,
+            _n: usize,
+            _k: usize,
+        ) -> Result<()> {
+            Ok(())
+        }
+
+        fn tp_all_reduce_bf16(&mut self, _buf: &mut Self::Buf, _n_elems: usize) -> Result<()> {
+            self.unfused_allreduce_calls += 1;
+            Ok(())
+        }
+
+        fn tp_all_reduce_res_rmsnorm_bf16(
+            &mut self,
+            _partial: &Self::Buf,
+            _residual: &mut Self::Buf,
+            _norm_w: &Self::Buf,
+            _normed_out: &mut Self::Buf,
+            n_toks: usize,
+            hidden: usize,
+            _eps: f32,
+            plus_one: bool,
+        ) -> Result<bool> {
+            if self.allow_fused && n_toks > 0 && n_toks <= TP_FUSED_NORM_MAX_TOKS {
+                self.fused_calls.push((n_toks, hidden, plus_one));
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        }
+    }
+
+    fn make_mock_backend(
+        tp_world_size: usize,
+        allow_fused: bool,
+        with_post_norms: bool,
+    ) -> Result<LaminarDecoderBackend<MockTpDriver>> {
+        let mut spec = DecoderArchSpec::from_hf_config_str(
+            r#"{
+                "architectures": ["LlamaForCausalLM"],
+                "model_type": "llama",
+                "hidden_size": 32,
+                "intermediate_size": 64,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 2,
+                "num_key_value_heads": 2,
+                "head_dim": 16,
+                "vocab_size": 64,
+                "max_position_embeddings": 128,
+                "rms_norm_eps": 1e-5,
+                "rope_theta": 10000.0
+            }"#,
+        )?;
+        if with_post_norms {
+            for layer in &mut spec.layers {
+                layer.post_mixer_norm = Some(NormSpec::standard(1e-5));
+                layer.post_ffn_norm = Some(NormSpec::standard(1e-5));
+            }
+        }
+        let stage = StageRange::full(spec.layers.len());
+        let h = spec.hidden;
+        let inter = 64usize;
+        let zero_lin = |out_dim: usize, in_dim: usize| LinearWeight::Bf16 {
+            w: vec![0u8; out_dim * in_dim * 2],
+            out_dim,
+            in_dim,
+        };
+        let mut layers = Vec::with_capacity(2);
+        for _ in 0..2 {
+            layers.push(GenericLayerWeights {
+                input_norm: Some(vec![0u8; h * 2]),
+                post_attn_norm: Some(vec![0u8; h * 2]),
+                pre_ffn_norm: Some(vec![0u8; h * 2]),
+                post_ffn_norm: with_post_norms.then(|| vec![0u8; h * 2]),
+                attn_wide: None,
+                ffn_wide: None,
+                attn_ihc: None,
+                ffn_ihc: None,
+                mixer: GenericMixerWeights::GqaAttn(GenericAttnWeights {
+                    q_proj: zero_lin(h, h),
+                    k_proj: zero_lin(h, h),
+                    v_proj: zero_lin(h, h),
+                    o_proj: zero_lin(h, h),
+                    attn_gate_proj: None,
+                    q_norm: None,
+                    k_norm: None,
+                }),
+                ffn: Some(GenericFfnWeights::Dense(GenericDenseFfnWeights {
+                    gate: Some(zero_lin(inter, h)),
+                    up: zero_lin(inter, h),
+                    down: zero_lin(h, inter),
+                })),
+            });
+        }
+        let dims = DecoderDimSummary::from_spec_range(&spec, stage, siphon::DecoderKvMode::Bf16);
+        let loaded = LoadedStageCheckpoint {
+            spec,
+            stage,
+            dims,
+            embed_tokens: None,
+            layers,
+            final_norm: Some(vec![0u8; h * 2]),
+            final_read_logit: None,
+            hc_head: None,
+            hy41_engram: None,
+            lm_head: None,
+            lora_adapter: None,
+            bundle_spec: CanonicalBundleSpec::default(),
+            tp_world_size,
+            weight_load_secs: 0.0,
+        };
+        let driver = MockTpDriver {
+            allow_fused,
+            ..MockTpDriver::default()
+        };
+        LaminarDecoderBackend::assemble(
+            driver,
+            loaded,
+            DecoderLoadOptions::bf16(32, 4),
+            Instant::now(),
+        )
+    }
+
+    #[test]
+    fn fused_tp_allreduce_res_rmsnorm_decode_dispatch() -> Result<()> {
+        // TP=2 decode (M=1): fused hook handles layer 0 post-mixer, layer 0 post-FFN,
+        // and layer 1 post-mixer; layer 1 post-FFN (last layer) falls back to unfused.
+        let mut backend = make_mock_backend(2, true, false)?;
+        let kv_mode = DecoderKvAddressing::SingleSlot {
+            slot: 0,
+            pos0: 0,
+            global_base: 0,
+            global_limit: 16,
+        };
+        let kv_slices = KvSlotSlices::from_addressing(kv_mode, 1);
+        let pre_ready_1 = backend.state.run_single_layer(
+            &mut backend.driver,
+            0,
+            1,
+            kv_mode,
+            &kv_slices,
+            false,
+            1,
+            0.0,
+            LinearCtx::default(),
+        )?;
+        assert!(
+            pre_ready_1,
+            "layer 0 post-FFN fused TP norm must mark layer 1 pre_normed_ready=true"
+        );
+        let pre_ready_2 = backend.state.run_single_layer(
+            &mut backend.driver,
+            1,
+            1,
+            kv_mode,
+            &kv_slices,
+            pre_ready_1,
+            1,
+            0.0,
+            LinearCtx::default(),
+        )?;
+        assert!(
+            !pre_ready_2,
+            "last layer post-FFN must not fuse next-layer norm"
+        );
+        assert_eq!(
+            backend.driver.fused_calls,
+            vec![(1, 32, false), (1, 32, false), (1, 32, false)],
+            "expected 3 fused calls across 2 layers (L0 mixer, L0 FFN, L1 mixer)"
+        );
+        assert_eq!(
+            backend.driver.unfused_allreduce_calls, 1,
+            "only last-layer post-FFN should use unfused tp_all_reduce_bf16"
+        );
+        assert_eq!(
+            backend.driver.rmsnorm_calls, 1,
+            "only L0 initial input_norm should launch standalone RmsNormBf16"
+        );
+        assert_eq!(
+            backend.driver.add_inplace_calls, 1,
+            "only L1 final residual add should launch standalone AddInplaceBf16"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn fused_tp_allreduce_res_rmsnorm_fallbacks() -> Result<()> {
+        let kv_mode = DecoderKvAddressing::SingleSlot {
+            slot: 0,
+            pos0: 0,
+            global_base: 0,
+            global_limit: 16,
+        };
+        let kv_slices = KvSlotSlices::from_addressing(kv_mode, 1);
+
+        // 1. TP=2 prefill (M=20 > 16): fused hook returns Ok(false) and falls back cleanly.
+        let mut prefill_backend = make_mock_backend(2, true, false)?;
+        let kv_slices_20 = KvSlotSlices::from_addressing(kv_mode, 20);
+        let pre_ready = prefill_backend.state.run_single_layer(
+            &mut prefill_backend.driver,
+            0,
+            20,
+            kv_mode,
+            &kv_slices_20,
+            false,
+            1,
+            0.0,
+            LinearCtx::default(),
+        )?;
+        assert!(!pre_ready);
+        assert_eq!(prefill_backend.driver.fused_calls.len(), 0);
+        assert_eq!(prefill_backend.driver.unfused_allreduce_calls, 2);
+        assert_eq!(prefill_backend.driver.rmsnorm_calls, 2);
+        assert_eq!(prefill_backend.driver.add_inplace_calls, 2);
+
+        // 2. Single-rank (tp_world_size = 1): fused TP hook must never run.
+        let mut single_backend = make_mock_backend(1, true, false)?;
+        let _ = single_backend.state.run_single_layer(
+            &mut single_backend.driver,
+            0,
+            1,
+            kv_mode,
+            &kv_slices,
+            false,
+            1,
+            0.0,
+            LinearCtx::default(),
+        )?;
+        assert_eq!(single_backend.driver.fused_calls.len(), 0);
+
+        // 3. Models with explicit post_mixer_norm / post_ffn_norm must bypass fused TP norm.
+        let mut post_norm_backend = make_mock_backend(2, true, true)?;
+        let _ = post_norm_backend.state.run_single_layer(
+            &mut post_norm_backend.driver,
+            0,
+            1,
+            kv_mode,
+            &kv_slices,
+            false,
+            1,
+            0.0,
+            LinearCtx::default(),
+        )?;
+        assert_eq!(post_norm_backend.driver.fused_calls.len(), 0);
+        assert_eq!(post_norm_backend.driver.unfused_allreduce_calls, 2);
+        Ok(())
+    }
+
+    fn run_unfused_ref(
+        partials: &[Vec<u16>],
+        residual_init: &[u16],
+        norm_w: &[u16],
+        n_toks: usize,
+        hidden: usize,
+        eps: f32,
+        plus_one: bool,
+    ) -> (Vec<u16>, Vec<u16>) {
+        let n_elems = n_toks * hidden;
+        let mut res = residual_init.to_vec();
+        for i in 0..n_elems {
+            let acc: f32 = partials.iter().map(|r| bf16_bits_to_f32(r[i])).sum();
+            let red = bf16::from_f32(acc).to_bits();
+            res[i] = bf16::from_f32(bf16_bits_to_f32(res[i]) + bf16_bits_to_f32(red)).to_bits();
+        }
+        let mut normed = vec![0u16; n_elems];
+        let w_bias = if plus_one { 1.0_f32 } else { 0.0_f32 };
+        for t in 0..n_toks {
+            let row = &res[t * hidden..(t + 1) * hidden];
+            let sq: f32 = row
+                .iter()
+                .map(|&b| {
+                    let x = bf16_bits_to_f32(b);
+                    x * x
+                })
+                .sum();
+            let inv_rms = 1.0_f32 / (sq / hidden as f32 + eps).sqrt();
+            for i in 0..hidden {
+                let x = bf16_bits_to_f32(row[i]);
+                let w = bf16_bits_to_f32(norm_w[i]) + w_bias;
+                normed[t * hidden + i] = bf16::from_f32(x * inv_rms * w).to_bits();
+            }
+        }
+        (res, normed)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors laminar_tp_allreduce_res_rmsnorm_bf16 reference signature"
+    )]
+    fn run_fused_ref(
+        partials: &[Vec<u16>],
+        residual_init: &[u16],
+        norm_w: &[u16],
+        rank: usize,
+        n_toks: usize,
+        hidden: usize,
+        eps: f32,
+        plus_one: bool,
+    ) -> (Vec<u16>, Vec<u16>) {
+        let n_elems = n_toks * hidden;
+        let world_size = partials.len();
+        let w_bias = if plus_one { 1.0_f32 } else { 0.0_f32 };
+        let mut fused_res = residual_init.to_vec();
+        let mut fused_normed = vec![0u16; n_elems];
+        for t in 0..n_toks {
+            let row_base = t * hidden;
+            let mut sq = 0.0_f32;
+            for i in 0..hidden {
+                let mut acc = 0.0_f32;
+                for p in 0..world_size {
+                    let bits = if p == rank {
+                        partials[rank][row_base + i]
+                    } else {
+                        partials[p][row_base + i]
+                    };
+                    acc += bf16_bits_to_f32(bits);
+                }
+                let nb = bf16::from_f32(
+                    bf16_bits_to_f32(fused_res[row_base + i])
+                        + bf16_bits_to_f32(bf16::from_f32(acc).to_bits()),
+                )
+                .to_bits();
+                fused_res[row_base + i] = nb;
+                let xf = bf16_bits_to_f32(nb);
+                sq += xf * xf;
+            }
+            let inv_rms = 1.0_f32 / (sq / hidden as f32 + eps).sqrt();
+            for i in 0..hidden {
+                let x = bf16_bits_to_f32(fused_res[row_base + i]);
+                let w = bf16_bits_to_f32(norm_w[i]) + w_bias;
+                fused_normed[row_base + i] = bf16::from_f32(x * inv_rms * w).to_bits();
+            }
+        }
+        (fused_res, fused_normed)
+    }
+
+    #[test]
+    fn fused_tp_allreduce_res_rmsnorm_bf16_math_bit_exact_vs_unfused() {
+        let eps = 1e-5_f32;
+        for world_size in [2usize, 4, 8] {
+            for n_toks in [1usize, 4, 16] {
+                for hidden in [64usize, 130] {
+                    for plus_one in [false, true] {
+                        let n_elems = n_toks * hidden;
+                        let partials: Vec<Vec<u16>> = (0..world_size)
+                            .map(|r| {
+                                (0..n_elems)
+                                    .map(|i| {
+                                        let v = (((i * 17 + r * 31) % 97) as f32 - 48.0) * 0.03125;
+                                        bf16::from_f32(v).to_bits()
+                                    })
+                                    .collect()
+                            })
+                            .collect();
+                        let residual_init: Vec<u16> = (0..n_elems)
+                            .map(|i| {
+                                let v = (((i * 13 + 7) % 89) as f32 - 44.0) * 0.0625;
+                                bf16::from_f32(v).to_bits()
+                            })
+                            .collect();
+                        let norm_w: Vec<u16> = (0..hidden)
+                            .map(|i| {
+                                let v = if plus_one {
+                                    ((i % 23) as f32 - 11.0) * 0.02
+                                } else {
+                                    0.75 + (i % 19) as f32 * 0.03
+                                };
+                                bf16::from_f32(v).to_bits()
+                            })
+                            .collect();
+
+                        let (unfused_res, unfused_normed) = run_unfused_ref(
+                            &partials,
+                            &residual_init,
+                            &norm_w,
+                            n_toks,
+                            hidden,
+                            eps,
+                            plus_one,
+                        );
+                        for rank in 0..world_size {
+                            let (fused_res, fused_normed) = run_fused_ref(
+                                &partials,
+                                &residual_init,
+                                &norm_w,
+                                rank,
+                                n_toks,
+                                hidden,
+                                eps,
+                                plus_one,
+                            );
+                            assert_eq!(
+                                fused_res, unfused_res,
+                                "residual mismatch (world={world_size}, rank={rank}, M={n_toks}, H={hidden}, plus_one={plus_one})"
+                            );
+                            assert_eq!(
+                                fused_normed, unfused_normed,
+                                "normed_out mismatch (world={world_size}, rank={rank}, M={n_toks}, H={hidden}, plus_one={plus_one})"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }

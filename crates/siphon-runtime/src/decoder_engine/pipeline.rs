@@ -6,18 +6,26 @@
 //! multi-machine LAN clusters) while presenting the exact same [`DecoderBackend`] and
 //! [`siphon::BatchModel`] API as single-device backends.
 
-use std::sync::Arc;
+use std::{
+    collections::VecDeque,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread,
+};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use siphon::{DecoderArchSpec, DecoderKvMode};
 
 use crate::{
     decoder_engine::{
-        DEFAULT_DECODER_PREFILL_CHUNK, DecoderBackend, DecoderKvAddressing, GenericDecoderEngine,
-        StageRange,
+        DEFAULT_DECODER_PREFILL_CHUNK, DecoderBackend, DecoderKvAddressing, DecoderPrefillChunk,
+        GenericDecoderEngine, StageRange,
         transport::{
-            ActivationWireFormat, LocalChannelTransport, OwnedKvAddressing, StageForwardInput,
-            StageForwardOutput, StageHandshake, StageTransport,
+            ActivationWireFormat, LocalChannelTransport, OwnedKvAddressing, PendingStageForward,
+            StageForwardInput, StageForwardOutput, StageHandshake, StageTransport,
         },
     },
     kv_pool::SwaPrefixSnapshot,
@@ -155,6 +163,365 @@ impl PipelineDecoderBackend {
     pub fn stage_handshakes(&self) -> Vec<&StageHandshake> {
         self.stages.iter().map(|s| s.handshake()).collect()
     }
+
+    fn apply_tail_output(&mut self, tail_idx: usize, out: StageForwardOutput) -> Result<()> {
+        match out {
+            StageForwardOutput::LogitsF32(logits) => {
+                self.last_logits = logits;
+                self.last_argmax.clear();
+            }
+            StageForwardOutput::ArgmaxU32(ids) => {
+                self.last_argmax = ids;
+                self.last_logits.clear();
+            }
+            StageForwardOutput::Done => {}
+            StageForwardOutput::Hidden { .. } => {
+                bail!("tail pipeline stage {tail_idx} returned Hidden instead of logits/argmax")
+            }
+        }
+        Ok(())
+    }
+}
+
+struct PrefillChunkMeta<'a> {
+    tokens: &'a [u32],
+    n_toks: usize,
+    kv_mode: OwnedKvAddressing,
+    compute_logits: bool,
+    all_rows_logits: bool,
+    run_argmax: bool,
+}
+
+fn drain_in_flight(in_flight: &mut VecDeque<(usize, PendingStageForward)>) {
+    while let Some((_, pending)) = in_flight.pop_front() {
+        let _ = pending.wait();
+    }
+}
+
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "owning tx ensures immediate channel close on stage exit to unblock downstream peers"
+)]
+fn run_head_stage(
+    stage: &mut Box<dyn StageTransport>,
+    metas: &[PrefillChunkMeta<'_>],
+    wire_fmt: ActivationWireFormat,
+    tx: mpsc::SyncSender<(usize, StageForwardInput)>,
+    abort: &AtomicBool,
+) -> Result<()> {
+    let max_in_flight = if stage.supports_async_pipeline() {
+        2
+    } else {
+        1
+    };
+    let mut in_flight: VecDeque<(usize, PendingStageForward)> =
+        VecDeque::with_capacity(max_in_flight);
+    let mut next_submit = 0usize;
+
+    let submit_one = |stage: &mut Box<dyn StageTransport>,
+                      idx: usize,
+                      in_flight: &mut VecDeque<(usize, PendingStageForward)>|
+     -> Result<()> {
+        let m = &metas[idx];
+        let pending = stage
+            .submit_forward_chunk(
+                StageForwardInput::Tokens(m.tokens.to_vec()),
+                m.n_toks,
+                &m.kv_mode,
+                false,
+                m.all_rows_logits,
+                false,
+                wire_fmt,
+            )
+            .with_context(|| format!("pipeline stage 0 submit chunk {idx} failed"))?;
+        in_flight.push_back((idx, pending));
+        Ok(())
+    };
+
+    loop {
+        while !abort.load(Ordering::Acquire)
+            && next_submit < metas.len()
+            && in_flight.len() < max_in_flight
+        {
+            if let Err(err) = submit_one(stage, next_submit, &mut in_flight) {
+                abort.store(true, Ordering::Release);
+                drain_in_flight(&mut in_flight);
+                return Err(err);
+            }
+            next_submit += 1;
+        }
+
+        let Some((chunk_idx, pending)) = in_flight.pop_front() else {
+            break;
+        };
+        let out = match pending.wait() {
+            Ok(o) => o,
+            Err(err) => {
+                abort.store(true, Ordering::Release);
+                drain_in_flight(&mut in_flight);
+                return Err(
+                    err.context(format!("pipeline stage 0 forward_chunk {chunk_idx} failed"))
+                );
+            }
+        };
+        let hidden_in = match out {
+            StageForwardOutput::Hidden { format, data } => {
+                StageForwardInput::Hidden { format, data }
+            }
+            other => {
+                abort.store(true, Ordering::Release);
+                drain_in_flight(&mut in_flight);
+                bail!(
+                    "intermediate pipeline stage 0 returned {other:?} instead of Hidden activations"
+                );
+            }
+        };
+
+        // Pre-submit the next chunk before handing off so stage 0's worker stays busy immediately.
+        if !abort.load(Ordering::Acquire)
+            && next_submit < metas.len()
+            && in_flight.len() < max_in_flight
+        {
+            if let Err(err) = submit_one(stage, next_submit, &mut in_flight) {
+                abort.store(true, Ordering::Release);
+                drain_in_flight(&mut in_flight);
+                return Err(err);
+            }
+            next_submit += 1;
+        }
+
+        if tx.send((chunk_idx, hidden_in)).is_err() {
+            drain_in_flight(&mut in_flight);
+            return Ok(());
+        }
+    }
+
+    drain_in_flight(&mut in_flight);
+    Ok(())
+}
+
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "owning rx/tx ensures immediate channel close on stage exit to unblock peers"
+)]
+fn run_middle_stage(
+    stage_idx: usize,
+    stage: &mut Box<dyn StageTransport>,
+    metas: &[PrefillChunkMeta<'_>],
+    wire_fmt: ActivationWireFormat,
+    rx: mpsc::Receiver<(usize, StageForwardInput)>,
+    tx: mpsc::SyncSender<(usize, StageForwardInput)>,
+    abort: &AtomicBool,
+) -> Result<()> {
+    let max_in_flight = if stage.supports_async_pipeline() {
+        2
+    } else {
+        1
+    };
+    let mut in_flight: VecDeque<(usize, PendingStageForward)> =
+        VecDeque::with_capacity(max_in_flight);
+    let mut upstream_closed = false;
+
+    let submit_one = |stage: &mut Box<dyn StageTransport>,
+                      chunk_idx: usize,
+                      input: StageForwardInput,
+                      in_flight: &mut VecDeque<(usize, PendingStageForward)>|
+     -> Result<()> {
+        let m = &metas[chunk_idx];
+        let pending = stage
+            .submit_forward_chunk(
+                input,
+                m.n_toks,
+                &m.kv_mode,
+                false,
+                m.all_rows_logits,
+                false,
+                wire_fmt,
+            )
+            .with_context(|| {
+                format!("pipeline stage {stage_idx} submit chunk {chunk_idx} failed")
+            })?;
+        in_flight.push_back((chunk_idx, pending));
+        Ok(())
+    };
+
+    loop {
+        if in_flight.is_empty() {
+            if upstream_closed || abort.load(Ordering::Acquire) {
+                break;
+            }
+            match rx.recv() {
+                Ok((chunk_idx, input)) => {
+                    if let Err(err) = submit_one(stage, chunk_idx, input, &mut in_flight) {
+                        abort.store(true, Ordering::Release);
+                        return Err(err);
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+
+        while !upstream_closed && !abort.load(Ordering::Acquire) && in_flight.len() < max_in_flight
+        {
+            match rx.try_recv() {
+                Ok((chunk_idx, input)) => {
+                    if let Err(err) = submit_one(stage, chunk_idx, input, &mut in_flight) {
+                        abort.store(true, Ordering::Release);
+                        drain_in_flight(&mut in_flight);
+                        return Err(err);
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    upstream_closed = true;
+                    break;
+                }
+            }
+        }
+
+        let Some((chunk_idx, pending)) = in_flight.pop_front() else {
+            break;
+        };
+        let out = match pending.wait() {
+            Ok(o) => o,
+            Err(err) => {
+                abort.store(true, Ordering::Release);
+                drain_in_flight(&mut in_flight);
+                return Err(err.context(format!(
+                    "pipeline stage {stage_idx} forward_chunk {chunk_idx} failed"
+                )));
+            }
+        };
+        let hidden_in = match out {
+            StageForwardOutput::Hidden { format, data } => {
+                StageForwardInput::Hidden { format, data }
+            }
+            other => {
+                abort.store(true, Ordering::Release);
+                drain_in_flight(&mut in_flight);
+                bail!(
+                    "intermediate pipeline stage {stage_idx} returned {other:?} instead of Hidden activations"
+                );
+            }
+        };
+
+        if tx.send((chunk_idx, hidden_in)).is_err() {
+            drain_in_flight(&mut in_flight);
+            return Ok(());
+        }
+    }
+
+    drain_in_flight(&mut in_flight);
+    Ok(())
+}
+
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "owning rx ensures immediate channel close on tail exit to unblock upstream peers"
+)]
+fn run_tail_stage(
+    tail_idx: usize,
+    stage: &mut Box<dyn StageTransport>,
+    metas: &[PrefillChunkMeta<'_>],
+    wire_fmt: ActivationWireFormat,
+    rx: mpsc::Receiver<(usize, StageForwardInput)>,
+    abort: &AtomicBool,
+) -> Result<Option<StageForwardOutput>> {
+    let max_in_flight = if stage.supports_async_pipeline() {
+        2
+    } else {
+        1
+    };
+    let mut in_flight: VecDeque<(usize, PendingStageForward)> =
+        VecDeque::with_capacity(max_in_flight);
+    let mut upstream_closed = false;
+    let mut last_output: Option<StageForwardOutput> = None;
+
+    let submit_one = |stage: &mut Box<dyn StageTransport>,
+                      chunk_idx: usize,
+                      input: StageForwardInput,
+                      in_flight: &mut VecDeque<(usize, PendingStageForward)>|
+     -> Result<()> {
+        let m = &metas[chunk_idx];
+        let pending = stage
+            .submit_forward_chunk(
+                input,
+                m.n_toks,
+                &m.kv_mode,
+                m.compute_logits,
+                m.all_rows_logits,
+                m.run_argmax,
+                wire_fmt,
+            )
+            .with_context(|| {
+                format!("pipeline stage {tail_idx} submit chunk {chunk_idx} failed")
+            })?;
+        in_flight.push_back((chunk_idx, pending));
+        Ok(())
+    };
+
+    loop {
+        if in_flight.is_empty() {
+            if upstream_closed || abort.load(Ordering::Acquire) {
+                break;
+            }
+            match rx.recv() {
+                Ok((chunk_idx, input)) => {
+                    if let Err(err) = submit_one(stage, chunk_idx, input, &mut in_flight) {
+                        abort.store(true, Ordering::Release);
+                        return Err(err);
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+
+        while !upstream_closed && !abort.load(Ordering::Acquire) && in_flight.len() < max_in_flight
+        {
+            match rx.try_recv() {
+                Ok((chunk_idx, input)) => {
+                    if let Err(err) = submit_one(stage, chunk_idx, input, &mut in_flight) {
+                        abort.store(true, Ordering::Release);
+                        drain_in_flight(&mut in_flight);
+                        return Err(err);
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    upstream_closed = true;
+                    break;
+                }
+            }
+        }
+
+        let Some((chunk_idx, pending)) = in_flight.pop_front() else {
+            break;
+        };
+        let out = match pending.wait() {
+            Ok(o) => o,
+            Err(err) => {
+                abort.store(true, Ordering::Release);
+                drain_in_flight(&mut in_flight);
+                return Err(err.context(format!(
+                    "pipeline stage {tail_idx} forward_chunk {chunk_idx} failed"
+                )));
+            }
+        };
+        match out {
+            StageForwardOutput::LogitsF32(_) | StageForwardOutput::ArgmaxU32(_) => {
+                last_output = Some(out);
+            }
+            StageForwardOutput::Done => {}
+            StageForwardOutput::Hidden { .. } => {
+                abort.store(true, Ordering::Release);
+                drain_in_flight(&mut in_flight);
+                bail!("tail pipeline stage {tail_idx} returned Hidden instead of logits/argmax");
+            }
+        }
+    }
+
+    drain_in_flight(&mut in_flight);
+    Ok(last_output)
 }
 
 impl Drop for PipelineDecoderBackend {
@@ -256,21 +623,7 @@ impl DecoderBackend for PipelineDecoderBackend {
                 .with_context(|| format!("pipeline stage {idx} forward_chunk failed"))?;
 
             if is_last {
-                match out {
-                    StageForwardOutput::LogitsF32(logits) => {
-                        self.last_logits = logits;
-                        self.last_argmax.clear();
-                    }
-                    StageForwardOutput::ArgmaxU32(ids) => {
-                        self.last_argmax = ids;
-                        self.last_logits.clear();
-                    }
-                    StageForwardOutput::Done => {}
-                    StageForwardOutput::Hidden { .. } => {
-                        bail!("tail pipeline stage {idx} returned Hidden instead of logits/argmax")
-                    }
-                }
-                return Ok(());
+                return self.apply_tail_output(idx, out);
             }
 
             match out {
@@ -283,6 +636,105 @@ impl DecoderBackend for PipelineDecoderBackend {
                     )
                 }
             }
+        }
+        Ok(())
+    }
+
+    fn forward_prefill_chunks(&mut self, chunks: &[DecoderPrefillChunk<'_>]) -> Result<()> {
+        if chunks.is_empty() {
+            return Ok(());
+        }
+        let n_stages = self.stages.len();
+        if chunks.len() == 1 || n_stages <= 1 {
+            for chunk in chunks {
+                self.forward_chunk(
+                    chunk.tokens,
+                    chunk.kv_mode,
+                    chunk.compute_logits,
+                    chunk.all_rows_logits,
+                    chunk.run_argmax,
+                )?;
+            }
+            return Ok(());
+        }
+
+        let metas: Vec<PrefillChunkMeta<'_>> = chunks
+            .iter()
+            .map(|c| PrefillChunkMeta {
+                tokens: c.tokens,
+                n_toks: c.tokens.len(),
+                kv_mode: OwnedKvAddressing::from_borrowed(c.kv_mode),
+                compute_logits: c.compute_logits,
+                all_rows_logits: c.all_rows_logits,
+                run_argmax: c.run_argmax,
+            })
+            .collect();
+
+        let wire_fmt = self.wire_fmt;
+        let abort = AtomicBool::new(false);
+        let tail_idx = n_stages - 1;
+
+        let mut txs = Vec::with_capacity(n_stages - 1);
+        let mut rxs = Vec::with_capacity(n_stages - 1);
+        for _ in 0..(n_stages - 1) {
+            let (tx, rx) = mpsc::sync_channel::<(usize, StageForwardInput)>(1);
+            txs.push(tx);
+            rxs.push(rx);
+        }
+
+        let (upstream_results, tail_result) = thread::scope(|scope| {
+            let mut stage_iter = self.stages.iter_mut();
+            let mut handles = Vec::with_capacity(n_stages - 1);
+            let mut tx_iter = txs.into_iter();
+            let mut rx_iter = rxs.into_iter();
+
+            // Stage 0 (head): reads tokens directly and feeds link 0.
+            let head_stage = stage_iter.next().expect("at least 2 stages");
+            let head_tx = tx_iter.next().expect("at least 1 link");
+            let metas_ref = &metas;
+            let abort_ref = &abort;
+            handles.push(scope.spawn(move || {
+                run_head_stage(head_stage, metas_ref, wire_fmt, head_tx, abort_ref)
+            }));
+
+            // Middle stages `1..(n_stages - 1)`.
+            for idx in 1..tail_idx {
+                let mid_stage = stage_iter.next().expect("middle stage");
+                let mid_rx = rx_iter.next().expect("middle rx");
+                let mid_tx = tx_iter.next().expect("middle tx");
+                handles.push(scope.spawn(move || {
+                    run_middle_stage(
+                        idx, mid_stage, metas_ref, wire_fmt, mid_rx, mid_tx, abort_ref,
+                    )
+                }));
+            }
+
+            // Tail stage `n_stages - 1`: runs directly on the caller thread.
+            let tail_stage = stage_iter.next().expect("tail stage");
+            let tail_rx = rx_iter.next().expect("tail rx");
+            let tail_res = run_tail_stage(
+                tail_idx, tail_stage, metas_ref, wire_fmt, tail_rx, abort_ref,
+            );
+
+            let mut up_res = Vec::with_capacity(handles.len());
+            for (idx, handle) in handles.into_iter().enumerate() {
+                match handle.join() {
+                    Ok(res) => up_res.push(res),
+                    Err(_) => {
+                        up_res.push(Err(anyhow::anyhow!(
+                            "pipeline stage {idx} forwarder thread panicked"
+                        )));
+                    }
+                }
+            }
+            (up_res, tail_res)
+        });
+
+        for res in upstream_results {
+            res?;
+        }
+        if let Some(tail_out) = tail_result? {
+            self.apply_tail_output(tail_idx, tail_out)?;
         }
         Ok(())
     }
@@ -1335,5 +1787,460 @@ mod tests {
             &gemma_prompt,
             Some(5),
         );
+    }
+
+    fn make_prefill_chunk_specs(
+        prompt: &[u32],
+        chunk_len: usize,
+        global_limit: usize,
+        run_argmax: bool,
+    ) -> Vec<DecoderPrefillChunk<'_>> {
+        let n_chunks = prompt.len().div_ceil(chunk_len);
+        prompt
+            .chunks(chunk_len)
+            .enumerate()
+            .map(|(i, c)| DecoderPrefillChunk {
+                tokens: c,
+                kv_mode: DecoderKvAddressing::SingleSlot {
+                    slot: 0,
+                    pos0: i * chunk_len,
+                    global_base: 0,
+                    global_limit,
+                },
+                compute_logits: i + 1 == n_chunks,
+                all_rows_logits: false,
+                run_argmax,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn pipelined_prefill_chunks_bit_exact_vs_sequential_2stage_and_4stage() {
+        let dir = tempfile::tempdir().unwrap();
+        build_synthetic_llama3_ckpt(dir.path(), 8);
+        let spec = DecoderArchSpec::from_hf_config_json(dir.path()).unwrap();
+        let prompt: Vec<u32> = (1..=16).collect(); // 4 chunks of 4 tokens each
+
+        for splits in [
+            StageRange::split_even(8, 2).unwrap(),
+            StageRange::split_even(8, 4).unwrap(),
+        ] {
+            let label = format!("llama3_pipelined_{}s", splits.len());
+            let ref_backend =
+                CpuDecoderBackend::load_with_options(dir.path(), DecoderLoadOptions::bf16(128, 2))
+                    .unwrap();
+            let mut single = GenericDecoderEngine::from_backend(ref_backend, 128, 2, 4).unwrap();
+
+            let make_pp_backend = || {
+                let dir_buf = dir.path().to_path_buf();
+                let stages: Vec<Box<dyn StageTransport>> = splits
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &stage)| {
+                        let db = dir_buf.clone();
+                        Box::new(
+                            LocalChannelTransport::spawn(
+                                format!("pipe-bitexact-{i}"),
+                                move || {
+                                    CpuDecoderBackend::load_with_options(
+                                        &db,
+                                        DecoderLoadOptions::bf16(128, 2).with_stage(stage),
+                                    )
+                                },
+                                ActivationWireFormat::Bf16,
+                            )
+                            .unwrap(),
+                        ) as Box<dyn StageTransport>
+                    })
+                    .collect();
+                PipelineDecoderBackend::from_stages(
+                    spec.clone(),
+                    stages,
+                    ActivationWireFormat::Bf16,
+                )
+                .unwrap()
+            };
+
+            let mut pp_engine =
+                GenericDecoderEngine::from_backend(make_pp_backend(), 128, 2, 4).unwrap();
+            let ref_logits = single.prefill(&prompt).unwrap();
+            let pp_logits = pp_engine.prefill(&prompt).unwrap();
+            assert_bit_exact_f32(&format!("{label}:engine_prefill"), &ref_logits, &pp_logits);
+
+            let mut tok = argmax_f32(&ref_logits);
+            for step_i in 0..4 {
+                let rl = single.step(tok).unwrap();
+                let pl = pp_engine.step(tok).unwrap();
+                assert_bit_exact_f32(&format!("{label}:post_prefill_step{step_i}"), &rl, &pl);
+                tok = argmax_f32(&rl);
+            }
+
+            let mut seq_backend = make_pp_backend();
+            let mut pipe_backend = make_pp_backend();
+            let chunk_specs = make_prefill_chunk_specs(&prompt, 4, 128, false);
+            for c in &chunk_specs {
+                seq_backend
+                    .forward_chunk(
+                        c.tokens,
+                        c.kv_mode,
+                        c.compute_logits,
+                        c.all_rows_logits,
+                        c.run_argmax,
+                    )
+                    .unwrap();
+            }
+            pipe_backend.forward_prefill_chunks(&chunk_specs).unwrap();
+            assert_bit_exact_f32(
+                &format!("{label}:direct_logits"),
+                &seq_backend.read_logits(1).unwrap(),
+                &pipe_backend.read_logits(1).unwrap(),
+            );
+
+            let mut seq_argmax = make_pp_backend();
+            let mut pipe_argmax = make_pp_backend();
+            let argmax_specs = make_prefill_chunk_specs(&prompt, 4, 128, true);
+            for c in &argmax_specs {
+                seq_argmax
+                    .forward_chunk(
+                        c.tokens,
+                        c.kv_mode,
+                        c.compute_logits,
+                        c.all_rows_logits,
+                        c.run_argmax,
+                    )
+                    .unwrap();
+            }
+            pipe_argmax.forward_prefill_chunks(&argmax_specs).unwrap();
+            assert_eq!(
+                seq_argmax.read_argmax_one().unwrap(),
+                pipe_argmax.read_argmax_one().unwrap(),
+                "[{label}] argmax mismatch between sequential and pipelined prefill"
+            );
+        }
+    }
+
+    struct DelayedMockStageBackend {
+        spec: DecoderArchSpec,
+        stage: StageRange,
+        delay: std::time::Duration,
+        fail_on_call: Option<usize>,
+        calls: usize,
+        seen_pos0: Arc<std::sync::Mutex<Vec<usize>>>,
+        intervals: Arc<std::sync::Mutex<Vec<(std::time::Instant, std::time::Instant)>>>,
+        last_hidden: Vec<u8>,
+        last_logits: Vec<f32>,
+    }
+
+    impl DelayedMockStageBackend {
+        fn new(
+            spec: DecoderArchSpec,
+            stage: StageRange,
+            delay: std::time::Duration,
+            fail_on_call: Option<usize>,
+            seen_pos0: Arc<std::sync::Mutex<Vec<usize>>>,
+            intervals: Arc<std::sync::Mutex<Vec<(std::time::Instant, std::time::Instant)>>>,
+        ) -> Self {
+            Self {
+                spec,
+                stage,
+                delay,
+                fail_on_call,
+                calls: 0,
+                seen_pos0,
+                intervals,
+                last_hidden: Vec::new(),
+                last_logits: Vec::new(),
+            }
+        }
+    }
+
+    impl DecoderBackend for DelayedMockStageBackend {
+        type VisionSpan = ();
+
+        fn backend_name(&self) -> &'static str {
+            "delayed_mock_stage"
+        }
+
+        fn device_name(&self) -> String {
+            format!(
+                "MockDev[{}..{}]",
+                self.stage.start_layer, self.stage.end_layer
+            )
+        }
+
+        fn arch_spec(&self) -> &DecoderArchSpec {
+            &self.spec
+        }
+
+        fn total_weight_bytes(&self) -> usize {
+            1024
+        }
+
+        fn max_batch_limit(&self) -> usize {
+            4
+        }
+
+        fn stage_range(&self) -> StageRange {
+            self.stage
+        }
+
+        fn forward_chunk(
+            &mut self,
+            tokens: &[u32],
+            kv_mode: DecoderKvAddressing<'_>,
+            compute_logits: bool,
+            all_rows_logits: bool,
+            run_argmax: bool,
+        ) -> Result<()> {
+            self.forward_hidden_chunk(
+                crate::decoder_engine::StageInput::Tokens(tokens),
+                tokens.len(),
+                kv_mode,
+                compute_logits,
+                all_rows_logits,
+                run_argmax,
+            )
+        }
+
+        fn forward_hidden_chunk(
+            &mut self,
+            input: crate::decoder_engine::StageInput<'_>,
+            n_toks: usize,
+            kv_mode: DecoderKvAddressing<'_>,
+            compute_logits: bool,
+            _all_rows_logits: bool,
+            _run_argmax: bool,
+        ) -> Result<()> {
+            let call_idx = self.calls;
+            self.calls += 1;
+            let started = std::time::Instant::now();
+            if let DecoderKvAddressing::SingleSlot { pos0, .. } = kv_mode {
+                self.seen_pos0.lock().unwrap().push(pos0);
+            }
+            if !self.delay.is_zero() {
+                thread::sleep(self.delay);
+            }
+            self.intervals
+                .lock()
+                .unwrap()
+                .push((started, std::time::Instant::now()));
+            if self.fail_on_call == Some(call_idx) {
+                bail!(
+                    "injected stage failure on layers {}..{} at call {call_idx}",
+                    self.stage.start_layer,
+                    self.stage.end_layer
+                );
+            }
+
+            let h = self.spec.hidden;
+            let bytes = n_toks * h * 2;
+            match input {
+                crate::decoder_engine::StageInput::Tokens(toks) => {
+                    self.last_hidden.clear();
+                    self.last_hidden.reserve(bytes);
+                    for &t in toks {
+                        let bits = f32_to_bf16((t as f32) + 1.0).to_le_bytes();
+                        for _ in 0..h {
+                            self.last_hidden.extend_from_slice(&bits);
+                        }
+                    }
+                }
+                crate::decoder_engine::StageInput::HiddenBf16(data) => {
+                    self.last_hidden = data.to_vec();
+                }
+            }
+            if self.stage.has_lm_head && compute_logits {
+                let last_val = self
+                    .last_hidden
+                    .as_chunks::<2>()
+                    .0
+                    .last()
+                    .map_or(0.0, |&c| {
+                        laminar_runtime::cpu_rust::bf16_to_f32(u16::from_le_bytes(c))
+                    });
+                self.last_logits = vec![last_val; self.spec.vocab];
+            }
+            Ok(())
+        }
+
+        fn read_hidden_bf16(&self, n_toks: usize, dst: &mut [u8]) -> Result<()> {
+            let need = n_toks * self.spec.hidden * 2;
+            dst[..need].copy_from_slice(&self.last_hidden[..need]);
+            Ok(())
+        }
+
+        fn read_logits(&self, rows: usize) -> Result<Vec<f32>> {
+            Ok(self.last_logits[..rows * self.spec.vocab].to_vec())
+        }
+
+        fn read_argmax(&self, rows: usize) -> Result<Vec<u32>> {
+            Ok(vec![0; rows])
+        }
+    }
+
+    fn mock_llama_spec(num_layers: usize) -> DecoderArchSpec {
+        DecoderArchSpec::from_hf_config_str(&format!(
+            r#"{{
+                "model_type": "llama",
+                "hidden_size": 32,
+                "intermediate_size": 64,
+                "num_hidden_layers": {num_layers},
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "vocab_size": 16,
+                "rms_norm_eps": 1e-5,
+                "rope_theta": 500000.0
+            }}"#
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn pipelined_prefill_chunks_overlaps_stages_faster_than_sequential() {
+        let spec = mock_llama_spec(4);
+        let splits = StageRange::split_even(4, 2).unwrap();
+        let delay = std::time::Duration::from_millis(25);
+        let make_backend = || {
+            let s0_pos = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let s1_pos = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let s0_iv = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let s1_iv = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let mut stages: Vec<Box<dyn StageTransport>> = Vec::with_capacity(2);
+            for (idx, ((&stage, seen), iv)) in splits
+                .iter()
+                .zip([&s0_pos, &s1_pos])
+                .zip([&s0_iv, &s1_iv])
+                .enumerate()
+            {
+                let spec_c = spec.clone();
+                let seen_c = Arc::clone(seen);
+                let iv_c = Arc::clone(iv);
+                let tr = LocalChannelTransport::spawn(
+                    format!("delay-s{idx}"),
+                    move || {
+                        Ok(DelayedMockStageBackend::new(
+                            spec_c, stage, delay, None, seen_c, iv_c,
+                        ))
+                    },
+                    ActivationWireFormat::Bf16,
+                )
+                .unwrap();
+                stages.push(Box::new(tr));
+            }
+            let backend = PipelineDecoderBackend::from_stages(
+                spec.clone(),
+                stages,
+                ActivationWireFormat::Bf16,
+            )
+            .unwrap();
+            (backend, s0_pos, s1_pos, s0_iv, s1_iv)
+        };
+
+        let prompt: Vec<u32> = (1..=16).collect();
+        let chunk_specs = make_prefill_chunk_specs(&prompt, 4, 64, false);
+
+        // Sequential baseline (4 chunks * 2 stages * 25 ms >= 200 ms).
+        let (mut seq_backend, _, _, _, _) = make_backend();
+        let seq_t0 = std::time::Instant::now();
+        for c in &chunk_specs {
+            seq_backend
+                .forward_chunk(
+                    c.tokens,
+                    c.kv_mode,
+                    c.compute_logits,
+                    c.all_rows_logits,
+                    c.run_argmax,
+                )
+                .unwrap();
+        }
+        let seq_elapsed = seq_t0.elapsed();
+
+        // Pipelined execution (ideal 5 * 25 ms = 125 ms vs 8 * 25 ms = 200 ms sequential).
+        let (mut pipe_backend, s0_pos, s1_pos, s0_iv, s1_iv) = make_backend();
+        let pipe_t0 = std::time::Instant::now();
+        pipe_backend.forward_prefill_chunks(&chunk_specs).unwrap();
+        let pipe_elapsed = pipe_t0.elapsed();
+
+        // Prove genuine stage overlap both by timestamp intervals (stage 0 starts chunk k+1
+        // strictly before stage 1 finishes chunk k) and by wall-clock speedup (> 20% faster).
+        let iv0 = s0_iv.lock().unwrap();
+        let iv1 = s1_iv.lock().unwrap();
+        assert_eq!(iv0.len(), 4);
+        assert_eq!(iv1.len(), 4);
+        for k in 0..3 {
+            assert!(
+                iv0[k + 1].0 < iv1[k].1,
+                "stage 0 chunk {} started after stage 1 finished chunk {k} (no overlap)",
+                k + 1
+            );
+        }
+        assert!(
+            pipe_elapsed * 5 < seq_elapsed * 4,
+            "expected pipelined prefill ({pipe_elapsed:?}) to be >20% faster than sequential ({seq_elapsed:?})"
+        );
+        assert_eq!(*s0_pos.lock().unwrap(), vec![0, 4, 8, 12]);
+        assert_eq!(*s1_pos.lock().unwrap(), vec![0, 4, 8, 12]);
+        let logits = pipe_backend.read_logits(1).unwrap();
+        assert_eq!(logits.len(), 16);
+        assert_eq!(logits[0], 17.0);
+    }
+
+    #[test]
+    fn pipelined_prefill_chunks_propagates_mid_pipeline_error_and_shuts_down_cleanly() {
+        let spec = mock_llama_spec(6);
+        let splits = StageRange::split_even(6, 3).unwrap();
+        let delay = std::time::Duration::from_millis(5);
+
+        let mut stages: Vec<Box<dyn StageTransport>> = Vec::with_capacity(3);
+        for (idx, &stage) in splits.iter().enumerate() {
+            let spec_c = spec.clone();
+            let fail_on = (idx == 1).then_some(1);
+            let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let iv = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let tr = LocalChannelTransport::spawn(
+                format!("err-s{idx}"),
+                move || {
+                    Ok(DelayedMockStageBackend::new(
+                        spec_c, stage, delay, fail_on, seen, iv,
+                    ))
+                },
+                ActivationWireFormat::Bf16,
+            )
+            .unwrap();
+            stages.push(Box::new(tr));
+        }
+        let mut backend =
+            PipelineDecoderBackend::from_stages(spec, stages, ActivationWireFormat::Bf16).unwrap();
+
+        let prompt: Vec<u32> = (1..=16).collect();
+        let chunk_specs: Vec<DecoderPrefillChunk<'_>> = prompt
+            .chunks(4)
+            .enumerate()
+            .map(|(i, c)| DecoderPrefillChunk {
+                tokens: c,
+                kv_mode: DecoderKvAddressing::SingleSlot {
+                    slot: 0,
+                    pos0: i * 4,
+                    global_base: 0,
+                    global_limit: 64,
+                },
+                compute_logits: i == 3,
+                all_rows_logits: false,
+                run_argmax: false,
+            })
+            .collect();
+
+        let err = backend
+            .forward_prefill_chunks(&chunk_specs)
+            .expect_err("expected intermediate stage 1 error to propagate");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("injected stage failure on layers 2..4 at call 1"),
+            "unexpected error message: {msg}"
+        );
+
+        // Verify worker threads remained healthy and shut down cleanly on drop.
+        backend.on_slot_reset(0);
+        drop(backend);
     }
 }

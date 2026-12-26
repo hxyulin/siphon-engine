@@ -1540,6 +1540,27 @@ pub trait DeviceDriver: Sized {
         Ok(())
     }
 
+    /// Optional fused TP AllReduce + in-place ResidualAdd + RMSNorm for small-M decode.
+    /// Returns `Ok(true)` if executed (updating `residual` and writing `normed_out`), or
+    /// `Ok(false)` to fall back to separate `tp_all_reduce_bf16` + residual add + RMSNorm.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "matches fused collective+norm kernel ABI"
+    )]
+    fn tp_all_reduce_res_rmsnorm_bf16(
+        &mut self,
+        _partial: &Self::Buf,
+        _residual: &mut Self::Buf,
+        _norm_w: &Self::Buf,
+        _normed_out: &mut Self::Buf,
+        _n_toks: usize,
+        _hidden: usize,
+        _eps: f32,
+        _plus_one: bool,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Encodes multimodal images into driver-resident vision spans.
     fn encode_vision_images(
         &mut self,
@@ -1665,6 +1686,127 @@ pub trait DeviceDriver: Sized {
     }
 }
 
+/// Maximum token count (`M`) supported by the fused TP AllReduce + ResidualAdd + RMSNorm kernel
+/// (one CTA per token, bounded by the fixed 16-block collective grid).
+pub(crate) const TP_FUSED_NORM_MAX_TOKS: usize = 16;
+
+/// Minimum BF16 element count (`256 * 1024` = 512 KiB) above which `MappedHost` TP AllReduce
+/// switches from the 1-shot GPU kernel to DMA-pipelined PCIe Copy Engine transfers outside CUDA
+/// Graph capture.
+pub(crate) const TP_DMA_PIPELINE_MIN_ELEMS: usize = 256 * 1024;
+
+/// Transport mode used by a same-node CUDA tensor-parallel communicator.
+#[cfg_attr(
+    not(any(test, target_os = "linux", target_os = "windows")),
+    expect(
+        dead_code,
+        reason = "used by tp_cuda on Linux/Windows and unit-tested on all platforms"
+    )
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TpCommKind {
+    /// Single rank (`world_size == 1`); collectives are no-ops.
+    SingleRank,
+    /// Peer-to-peer GPU VRAM direct access (`cudaDeviceCanAccessPeer == 1`).
+    P2p,
+    /// Portable zero-copy mapped host memory (`CU_MEMHOSTALLOC_PORTABLE | DEVICEMAP`).
+    MappedHost,
+    /// Legacy host-pinned CPU reduction fallback (`SIPHON_TP_HOST_FALLBACK=1`).
+    HostPinned,
+}
+
+impl TpCommKind {
+    /// Returns `true` when collectives can execute cleanly inside CUDA Graph capture/replay.
+    #[cfg_attr(
+        not(any(test, target_os = "linux", target_os = "windows")),
+        expect(
+            dead_code,
+            reason = "used by tp_cuda on Linux/Windows and unit-tested on all platforms"
+        )
+    )]
+    #[must_use]
+    pub(crate) const fn is_gpu_graph_safe(self) -> bool {
+        matches!(self, Self::SingleRank | Self::P2p | Self::MappedHost)
+    }
+
+    /// Human-readable mode label for device summary telemetry.
+    #[must_use]
+    #[cfg_attr(
+        not(any(test, target_os = "linux", target_os = "windows")),
+        expect(
+            dead_code,
+            reason = "formatted in CUDA TP device_summary on Linux/Windows"
+        )
+    )]
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::SingleRank => "SingleRank",
+            Self::P2p => "P2P",
+            Self::MappedHost => "MappedHost",
+            Self::HostPinned => "HostPinned",
+        }
+    }
+}
+
+/// Execution regime selected for a single TP BF16 AllReduce call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TpCollectiveRegime {
+    /// No-op (`world_size <= 1` or `n_elems == 0`).
+    NoOp,
+    /// Single-launch GPU collective kernel (`laminar_tp_allreduce_1shot_bf16`).
+    GpuOneShot,
+    /// Async PCIe Copy Engine DMA pipeline + local VRAM reduction (`laminar_tp_reduce_slices_bf16`).
+    DmaPipelined,
+    /// Legacy host-sync + CPU FP32 reduction fallback.
+    HostPinnedCpu,
+}
+
+/// Selects the optimal TP AllReduce execution regime for `(kind, n_elems, in_cuda_graph)`.
+#[must_use]
+#[cfg_attr(
+    not(any(test, target_os = "linux", target_os = "windows")),
+    expect(
+        dead_code,
+        reason = "called by tp_cuda on Linux/Windows and unit-tested on all platforms"
+    )
+)]
+pub(crate) const fn select_tp_allreduce_regime(
+    kind: TpCommKind,
+    n_elems: usize,
+    in_cuda_graph: bool,
+) -> TpCollectiveRegime {
+    if n_elems == 0 {
+        return TpCollectiveRegime::NoOp;
+    }
+    match kind {
+        TpCommKind::SingleRank => TpCollectiveRegime::NoOp,
+        TpCommKind::P2p => TpCollectiveRegime::GpuOneShot,
+        TpCommKind::MappedHost => {
+            if !in_cuda_graph && n_elems > TP_DMA_PIPELINE_MIN_ELEMS {
+                TpCollectiveRegime::DmaPipelined
+            } else {
+                TpCollectiveRegime::GpuOneShot
+            }
+        }
+        TpCommKind::HostPinned => TpCollectiveRegime::HostPinnedCpu,
+    }
+}
+
+/// Returns `true` when the fused TP AllReduce + ResidualAdd + RMSNorm kernel can execute.
+#[must_use]
+#[cfg_attr(
+    not(any(test, target_os = "linux", target_os = "windows")),
+    expect(
+        dead_code,
+        reason = "called by tp_cuda on Linux/Windows and unit-tested on all platforms"
+    )
+)]
+pub(crate) const fn can_use_fused_tp_res_rmsnorm(kind: TpCommKind, n_toks: usize) -> bool {
+    matches!(kind, TpCommKind::P2p | TpCommKind::MappedHost)
+        && n_toks > 0
+        && n_toks <= TP_FUSED_NORM_MAX_TOKS
+}
+
 /// Thin adapter allowing any [`DeviceDriver`] to serve as a [`DeviceAllocator`] during weight and
 /// KV cache loading.
 pub(super) struct DriverAlloc<'a, D: DeviceDriver>(pub &'a D);
@@ -1678,5 +1820,101 @@ impl<D: DeviceDriver> DeviceAllocator for DriverAlloc<'_, D> {
 
     fn upload_bytes(&self, bytes: &[u8]) -> Result<Self::Buf> {
         self.0.upload_bytes(bytes)
+    }
+}
+
+#[cfg(test)]
+mod tp_regime_tests {
+    use super::*;
+
+    #[test]
+    fn tp_comm_kind_graph_safety_and_labels() {
+        assert!(TpCommKind::SingleRank.is_gpu_graph_safe());
+        assert!(TpCommKind::P2p.is_gpu_graph_safe());
+        assert!(TpCommKind::MappedHost.is_gpu_graph_safe());
+        assert!(!TpCommKind::HostPinned.is_gpu_graph_safe());
+
+        assert_eq!(TpCommKind::P2p.label(), "P2P");
+        assert_eq!(TpCommKind::MappedHost.label(), "MappedHost");
+        assert_eq!(TpCommKind::HostPinned.label(), "HostPinned");
+    }
+
+    #[test]
+    fn tp_allreduce_regime_selection_matrix() {
+        // Zero elements and single rank are always NoOp.
+        assert_eq!(
+            select_tp_allreduce_regime(TpCommKind::MappedHost, 0, false),
+            TpCollectiveRegime::NoOp
+        );
+        assert_eq!(
+            select_tp_allreduce_regime(TpCommKind::SingleRank, 1_048_576, false),
+            TpCollectiveRegime::NoOp
+        );
+
+        // P2P always stays on 1-shot GPU collective regardless of size or graph capture.
+        assert_eq!(
+            select_tp_allreduce_regime(TpCommKind::P2p, 4096, false),
+            TpCollectiveRegime::GpuOneShot
+        );
+        assert_eq!(
+            select_tp_allreduce_regime(TpCommKind::P2p, 512 * 8192, false),
+            TpCollectiveRegime::GpuOneShot
+        );
+        assert_eq!(
+            select_tp_allreduce_regime(TpCommKind::P2p, 512 * 8192, true),
+            TpCollectiveRegime::GpuOneShot
+        );
+
+        // MappedHost: <= 256K elems uses 1-shot; > 256K outside graph uses DMA pipeline;
+        // inside CUDA graph capture stays on 1-shot so graph capture stays valid.
+        assert_eq!(
+            select_tp_allreduce_regime(TpCommKind::MappedHost, 8192, false),
+            TpCollectiveRegime::GpuOneShot
+        );
+        assert_eq!(
+            select_tp_allreduce_regime(TpCommKind::MappedHost, TP_DMA_PIPELINE_MIN_ELEMS, false),
+            TpCollectiveRegime::GpuOneShot
+        );
+        assert_eq!(
+            select_tp_allreduce_regime(
+                TpCommKind::MappedHost,
+                TP_DMA_PIPELINE_MIN_ELEMS + 1,
+                false
+            ),
+            TpCollectiveRegime::DmaPipelined
+        );
+        assert_eq!(
+            select_tp_allreduce_regime(TpCommKind::MappedHost, 512 * 8192, false),
+            TpCollectiveRegime::DmaPipelined
+        );
+        assert_eq!(
+            select_tp_allreduce_regime(TpCommKind::MappedHost, 512 * 8192, true),
+            TpCollectiveRegime::GpuOneShot
+        );
+
+        // Legacy HostPinned fallback always uses CPU reduction.
+        assert_eq!(
+            select_tp_allreduce_regime(TpCommKind::HostPinned, 4096, false),
+            TpCollectiveRegime::HostPinnedCpu
+        );
+        assert_eq!(
+            select_tp_allreduce_regime(TpCommKind::HostPinned, 512 * 8192, false),
+            TpCollectiveRegime::HostPinnedCpu
+        );
+    }
+
+    #[test]
+    fn tp_fused_res_rmsnorm_eligibility() {
+        for kind in [TpCommKind::P2p, TpCommKind::MappedHost] {
+            assert!(!can_use_fused_tp_res_rmsnorm(kind, 0));
+            assert!(can_use_fused_tp_res_rmsnorm(kind, 1));
+            assert!(can_use_fused_tp_res_rmsnorm(kind, TP_FUSED_NORM_MAX_TOKS));
+            assert!(!can_use_fused_tp_res_rmsnorm(
+                kind,
+                TP_FUSED_NORM_MAX_TOKS + 1
+            ));
+        }
+        assert!(!can_use_fused_tp_res_rmsnorm(TpCommKind::SingleRank, 1));
+        assert!(!can_use_fused_tp_res_rmsnorm(TpCommKind::HostPinned, 1));
     }
 }

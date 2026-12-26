@@ -1577,8 +1577,10 @@ impl<B: DeviceBuffer> DecoderState<B> {
                 self.run_gqa_qkv_projections(driver, local_l, n_toks, lctx)?;
                 self.run_gqa_kv_attn_graph(driver, local_l, g, key, pos0)?;
                 self.run_gqa_o_proj(driver, local_l, n_toks, false, lctx)?;
-                driver.tp_all_reduce_bf16(&mut self.sub_out, n_toks * h)?;
-                self.run_post_mixer_and_pre_ffn_norm(driver, local_l, n_toks)?;
+                if !self.try_fused_tp_post_mixer(driver, local_l, n_toks)? {
+                    driver.tp_all_reduce_bf16(&mut self.sub_out, n_toks * h)?;
+                    self.run_post_mixer_and_pre_ffn_norm(driver, local_l, n_toks)?;
+                }
             }
 
             if let Some(ffn_spec) = lspec.ffn.as_ref() {
@@ -1601,8 +1603,12 @@ impl<B: DeviceBuffer> DecoderState<B> {
                     )?;
                 }
                 let _ = self.run_layer_ffn(driver, local_l, ffn_spec, n_toks, false, lctx)?;
-                driver.tp_all_reduce_bf16(&mut self.sub_out, n_toks * h)?;
-                pre_normed_ready = self.run_post_ffn_and_next_norm(driver, local_l, n_toks)?;
+                pre_normed_ready = if self.try_fused_tp_post_ffn(driver, local_l, n_toks)? {
+                    true
+                } else {
+                    driver.tp_all_reduce_bf16(&mut self.sub_out, n_toks * h)?;
+                    self.run_post_ffn_and_next_norm(driver, local_l, n_toks)?
+                };
             } else {
                 pre_normed_ready = false;
             }

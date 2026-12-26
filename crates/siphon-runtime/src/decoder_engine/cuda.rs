@@ -834,7 +834,11 @@ impl DeviceDriver for CudaDriver {
     }
 
     fn graphs_enabled(&self) -> bool {
-        !self.no_cuda_graph && self.tp_comm.as_ref().is_none_or(|(_, c)| c.is_p2p())
+        !self.no_cuda_graph
+            && self
+                .tp_comm
+                .as_ref()
+                .is_none_or(|(_, c)| c.is_gpu_graph_safe())
     }
 
     fn run_or_capture_decode_graph<F>(
@@ -868,6 +872,34 @@ impl DeviceDriver for CudaDriver {
             comm.all_reduce_bf16_in_place(*rank, self.gpu.stream(), buf, n_elems)?;
         }
         Ok(())
+    }
+
+    fn tp_all_reduce_res_rmsnorm_bf16(
+        &mut self,
+        partial: &Self::Buf,
+        residual: &mut Self::Buf,
+        norm_w: &Self::Buf,
+        normed_out: &mut Self::Buf,
+        n_toks: usize,
+        hidden: usize,
+        eps: f32,
+        plus_one: bool,
+    ) -> Result<bool> {
+        if let Some((rank, comm)) = &self.tp_comm {
+            return comm.all_reduce_res_rmsnorm_bf16(
+                *rank,
+                self.gpu.stream(),
+                partial,
+                residual,
+                norm_w,
+                normed_out,
+                n_toks,
+                hidden,
+                eps,
+                plus_one,
+            );
+        }
+        Ok(false)
     }
 
     fn encode_vision_images(
