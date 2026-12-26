@@ -19,7 +19,6 @@ use std::{
 
 use anyhow::{Context as _, Result, bail, ensure};
 use laminar_runtime::rocm::{CapturedHipGraph, HipDevicePtr, HipFunction, HipModule, RocmRuntime};
-use siphon::{MixerSpec, NormKind, QkNormSpec};
 use siphon_kernels::{
     CanonicalBundleSpec, CanonicalKvPrecision, CanonicalMoeKind, CanonicalWeightPrecision,
     TargetArch, canonical_bundle_spec_for_generic_decoder_with_options,
@@ -315,6 +314,7 @@ struct GenericRocmKernels {
     gemm_bf16: Option<HipFunction>,
     nvfp4: Option<Nvfp4RocmKernels>,
     w4a8: Option<W4a8RocmKernels>,
+    rope_kv_bf16: Option<HipFunction>,
     qk_norm_rope_kv_bf16: Option<HipFunction>,
     qk_norm_kv_nvfp4: Option<HipFunction>,
     qk_norm_rope_kv_bf16_batched: Option<HipFunction>,
@@ -544,6 +544,7 @@ impl GenericRocmKernels {
             },
             nvfp4,
             w4a8,
+            rope_kv_bf16: opt(rt, "laminar_rope_kv_append_bf16")?,
             qk_norm_rope_kv_bf16: opt(rt, "laminar_qk_norm_rope_kv_append_bf16")?,
             qk_norm_kv_nvfp4: opt(rt, "laminar_qk_norm_kv_append_nvfp4")?,
             qk_norm_rope_kv_bf16_batched: opt(rt, "laminar_qk_norm_rope_kv_append_bf16_batched")?,
@@ -633,6 +634,7 @@ impl GenericRocmKernels {
             KernelId::SwigluBf16 => Some(self.swiglu_bf16),
             KernelId::Relu2Bf16 => Some(self.relu2_bf16),
             KernelId::ArgmaxF32 => Some(self.argmax_f32),
+            KernelId::RopeKvBf16 => self.rope_kv_bf16,
             KernelId::QkNormRopeKvBf16 => self.qk_norm_rope_kv_bf16,
             KernelId::QkNormKvNvfp4 => self.qk_norm_kv_nvfp4,
             KernelId::DflashQkNormRopeKv => self.dflash_qk_norm_rope_kv,
@@ -704,8 +706,7 @@ impl GenericRocmKernels {
             KernelId::EmbedNvfp4Bf16
             | KernelId::MoeRouterGroupTopk
             | KernelId::DflashPackTaps
-            | KernelId::DflashSelectorScore
-            | KernelId::RopeKvBf16 => None,
+            | KernelId::DflashSelectorScore => None,
         }
     }
 }
@@ -1560,10 +1561,6 @@ impl RocmDecoderBackend {
     }
 
     /// Loads a Hugging Face checkpoint (or pipeline stage) onto an AMD ROCm GPU according to `opts`.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "compiles canonical HIP bundle before Arc-wrapping RocmRuntime and assembling unified backend"
-    )]
     pub fn load_with_options(model_dir: &Path, opts: DecoderLoadOptions<'_>) -> Result<Self> {
         let t0 = Instant::now();
         let spec = load_and_validate_dense_gqa_spec(model_dir)?;
@@ -1577,21 +1574,6 @@ impl RocmDecoderBackend {
         let (index, _scheme) = open_decoder_checkpoint(model_dir, &spec)?;
         let dims = DecoderDimSummary::from_spec_range(&spec, stage, opts.kv_mode);
 
-        let has_weighted_qk_norm =
-            spec.layers[stage.start_layer..stage.end_layer]
-                .iter()
-                .any(|l| {
-                    matches!(
-                        l.mixer,
-                        MixerSpec::GqaAttn {
-                            qk_norm: QkNormSpec::RmsNorm {
-                                norm_kind: NormKind::Standard,
-                                ..
-                            },
-                            ..
-                        }
-                    )
-                });
         let ckpt_has_nvfp4 = index
             .tensors()
             .any(|(n, _)| n.ends_with(".weight_scale_2") || n.ends_with(".weight_scale"));
@@ -1607,7 +1589,7 @@ impl RocmDecoderBackend {
             true,
             true,
             false,
-            opts.dflash_dir.is_some() || has_weighted_qk_norm,
+            opts.dflash_dir.is_some(),
         );
         bundle_spec.include_mamba2 = dims.has_mamba2;
         if bundle_spec

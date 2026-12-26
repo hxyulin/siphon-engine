@@ -889,20 +889,41 @@ impl<D: DeviceDriver> LaminarDecoderBackend<D> {
                         lm_head,
                         Some(LinearWeight::Nvfp4(_) | LinearWeight::Bf16 { .. })
                     );
-                let layers_ok = spec.layers[stage.start_layer..stage.end_layer].iter().all(
-                    |lspec| {
-                        matches!(
-                            &lspec.mixer,
-                            MixerSpec::GqaAttn {
-                                head_dim,
-                                pos_enc,
-                                qk_norm: QkNormSpec::Weightless { .. },
-                                ..
-                            } if *head_dim <= caps.max_gpu_attn_head_dim
-                                && (matches!(pos_enc, PosEncSpec::None) || is_full_rope(pos_enc))
-                        ) && matches!(lspec.ffn, Some(FfnSpec::DenseSwiGlu { .. }))
-                    },
-                );
+                let has_weighted_qk =
+                    caps.gpu_weighted_qk_norm && driver.has_kernel(KernelId::DflashQkNormRopeKv);
+                let has_plain_rope = driver.has_kernel(KernelId::RopeKvBf16);
+                let layers_ok =
+                    spec.layers[stage.start_layer..stage.end_layer]
+                        .iter()
+                        .all(|lspec| {
+                            let mixer_ok = match &lspec.mixer {
+                                MixerSpec::GqaAttn {
+                                    head_dim,
+                                    pos_enc,
+                                    qk_norm,
+                                    ..
+                                } => {
+                                    *head_dim > 0
+                                        && head_dim.is_multiple_of(2)
+                                        && *head_dim <= caps.max_gpu_attn_head_dim
+                                        && match qk_norm {
+                                            QkNormSpec::Weightless { .. } => {
+                                                matches!(pos_enc, PosEncSpec::None)
+                                                    || is_full_rope(pos_enc)
+                                            }
+                                            QkNormSpec::RmsNorm { .. } => {
+                                                has_weighted_qk && is_full_rope(pos_enc)
+                                            }
+                                            QkNormSpec::None => {
+                                                has_plain_rope && is_full_rope(pos_enc)
+                                            }
+                                            QkNormSpec::L2Clip { .. } => false,
+                                        }
+                                }
+                                _ => false,
+                            };
+                            mixer_ok && matches!(lspec.ffn, Some(FfnSpec::DenseSwiGlu { .. }))
+                        });
                 lm_ok && layers_ok
             }
         }
@@ -1427,7 +1448,7 @@ impl<B: DeviceBuffer> DecoderState<B> {
                         single_slot_kv: true,
                         first_slot: slot,
                         global_base,
-                        global_kv_cap: global_limit.max(pos0 + 1),
+                        global_kv_cap: global_limit,
                         n_splits_global: bucketed_attn_splits_16(pos0),
                         capture_taps: self.dflash.is_some(),
                         compute_logits: tail_logits,
@@ -1477,7 +1498,7 @@ impl<B: DeviceBuffer> DecoderState<B> {
                                 single_slot_kv: true,
                                 first_slot: slot,
                                 global_base,
-                                global_kv_cap: global_limit.max(pos0 + n_toks),
+                                global_kv_cap: global_limit,
                                 n_splits_global,
                                 capture_taps: self.dflash.is_some(),
                                 compute_logits: tail_logits,

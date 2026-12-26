@@ -19,7 +19,7 @@ use laminar_core::dsl::{
     mistral5_suite_programs, select_canonical_decoder_programs,
 };
 use siphon::{
-    DecoderArchSpec, FfnSpec, KvCacheEncSpec, MixerSpec, MoeActivation, NormKind, QkNormSpec,
+    DecoderArchSpec, FfnSpec, KvCacheEncSpec, MixerSpec, MoeActivation, PosEncSpec, QkNormSpec,
     RouterKind, SpeculatorSpec,
 };
 
@@ -122,22 +122,42 @@ pub fn canonical_bundle_spec_for_arch_spec(
     kv_precision_override: Option<CanonicalKvPrecision>,
     mut attention_modes: Vec<CanonicalAttentionKind>,
 ) -> CanonicalBundleSpec {
-    let has_weighted_qk_128 = spec.layers.iter().any(|layer| {
+    let is_full_rope = |pos_enc: &PosEncSpec| {
         matches!(
-            layer.mixer,
-            MixerSpec::GqaAttn {
-                head_dim: 128,
-                qk_norm: QkNormSpec::RmsNorm {
-                    norm_kind: NormKind::Standard,
-                    ..
-                },
+            pos_enc,
+            PosEncSpec::Rope {
+                partial_rotary_factor,
                 ..
-            }
+            } if (*partial_rotary_factor - 1.0).abs() < 1e-6
+        )
+    };
+    let has_weighted_qk = spec.layers.iter().any(|layer| {
+        matches!(
+            &layer.mixer,
+            MixerSpec::GqaAttn {
+                head_dim,
+                qk_norm: QkNormSpec::RmsNorm { .. },
+                pos_enc,
+                ..
+            } if *head_dim > 0 && *head_dim <= 512 && head_dim.is_multiple_of(2) && is_full_rope(pos_enc)
         )
     });
-    if has_weighted_qk_128 && !attention_modes.contains(&CanonicalAttentionKind::GqaWeightedQkNorm)
-    {
+    if has_weighted_qk && !attention_modes.contains(&CanonicalAttentionKind::GqaWeightedQkNorm) {
         attention_modes.push(CanonicalAttentionKind::GqaWeightedQkNorm);
+    }
+    let has_plain_rope = spec.layers.iter().any(|layer| {
+        matches!(
+            &layer.mixer,
+            MixerSpec::GqaAttn {
+                head_dim,
+                qk_norm: QkNormSpec::None,
+                pos_enc,
+                ..
+            } if *head_dim > 0 && *head_dim <= 512 && head_dim.is_multiple_of(2) && is_full_rope(pos_enc)
+        )
+    });
+    if has_plain_rope && !attention_modes.contains(&CanonicalAttentionKind::GqaPlainRope) {
+        attention_modes.push(CanonicalAttentionKind::GqaPlainRope);
     }
     let kv_precision = kv_precision_override.unwrap_or_else(|| {
         let mut has_bf16 = false;

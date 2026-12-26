@@ -21,7 +21,7 @@ use super::{
     },
     layer_plan::{
         KvSlotSlice, PerSlotLayerKv, allocate_per_slot_layer_kv, copy_per_slot_kv_snapshot_to_host,
-        per_slot_mamba_snapshot_layout, per_slot_swa_snapshot_layout,
+        per_slot_global_kv_planes, per_slot_mamba_snapshot_layout, per_slot_swa_snapshot_layout,
         restore_per_slot_kv_snapshot_from_host,
     },
 };
@@ -618,12 +618,12 @@ impl<B: DeviceBuffer> KvStorage<B> {
         }
     }
 
-    /// Global KV buffers for the host cache, or `None` for per-slot storage (Vulkan, ROCm), where
-    /// the host cache has not been tested.
+    /// Global KV buffers for the host cache across both monolithic (CUDA, Metal) and per-slot
+    /// (Vulkan, ROCm) KV stores.
     pub(super) fn global_planes(&mut self, layers: &[LayerSpec]) -> Option<Vec<(&mut B, usize)>> {
         match self {
             Self::Monolithic(caches) => global_kv_planes(layers, caches),
-            Self::PerSlot(_) => None,
+            Self::PerSlot(caches) => per_slot_global_kv_planes(layers, caches),
         }
     }
 

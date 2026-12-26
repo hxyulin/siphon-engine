@@ -4,9 +4,10 @@
 use std::{collections::BTreeMap, ops::Range};
 
 use anyhow::{Context as _, Result, bail};
+#[cfg(test)]
+use siphon::NormKind;
 use siphon::{
-    DecoderArchSpec, DecoderKvMode, MixerSpec, NormKind, NormSpec, PosEncSpec, QkNormSpec,
-    SWA_RING_EXTRA,
+    DecoderArchSpec, DecoderKvMode, MixerSpec, NormSpec, PosEncSpec, QkNormSpec, SWA_RING_EXTRA,
 };
 
 use super::{
@@ -391,6 +392,42 @@ where
     Ok(())
 }
 
+/// Global KV buffers of [`PerSlotLayerKv`] in layer order, each with its bytes per token position.
+pub(super) fn per_slot_global_kv_planes<'a, B>(
+    layers: &[siphon::LayerSpec],
+    kv_caches: &'a mut [PerSlotLayerKv<B>],
+) -> Option<Vec<(&'a mut B, usize)>> {
+    let mut planes = Vec::new();
+    for (layer, cache) in layers.iter().zip(kv_caches) {
+        match (&layer.mixer, cache) {
+            (
+                _,
+                PerSlotLayerKv::None
+                | PerSlotLayerKv::SwaBf16(_)
+                | PerSlotLayerKv::Mamba2State { .. },
+            ) => {}
+            (MixerSpec::GqaAttn { n_kv, head_dim, .. }, PerSlotLayerKv::GlobalBf16 { k, v }) => {
+                let row = n_kv * head_dim * 2;
+                planes.extend([(k, row), (v, row)]);
+            }
+            (
+                MixerSpec::GqaAttn { n_kv, .. },
+                PerSlotLayerKv::GlobalNvfp4 {
+                    k_u8,
+                    k_sc,
+                    v_u8,
+                    v_sc,
+                },
+            ) => {
+                let (data, scales) = (n_kv * 64, n_kv * 8);
+                planes.extend([(k_u8, data), (k_sc, scales), (v_u8, data), (v_sc, scales)]);
+            }
+            _ => return None,
+        }
+    }
+    Some(planes)
+}
+
 // ============================================================================
 // Host QK-Norm Shadow Weights (Shared by Vulkan & ROCm Backends)
 // ============================================================================
@@ -620,25 +657,26 @@ pub(super) fn plan_gqa_path(
             g.head_dim <= caps.max_gpu_attn_head_dim
         };
     let has_weighted_qk = caps.gpu_weighted_qk_norm && has_kernel(KernelId::DflashQkNormRopeKv);
+    let has_plain_rope = has_kernel(KernelId::RopeKvBf16);
     let gpu_qk = if caps.gpu_attn_exact_128 {
         can_use_gpu_qk_128(
             g,
             pos_enc,
             has_weighted_qk,
-            has_kernel(KernelId::RopeKvBf16),
+            has_plain_rope,
             caps.allow_none_global_nope_qk,
         )
-    } else {
+    } else if g.head_dim > 0 && g.head_dim.is_multiple_of(2) {
         match g.qk_norm {
             QkNormSpec::Weightless { .. } => {
                 matches!(pos_enc, PosEncSpec::None) || is_full_rope(pos_enc)
             }
-            QkNormSpec::RmsNorm {
-                norm_kind: NormKind::Standard,
-                ..
-            } => has_weighted_qk && is_full_rope(pos_enc),
-            _ => false,
+            QkNormSpec::RmsNorm { .. } => has_weighted_qk && is_full_rope(pos_enc),
+            QkNormSpec::None => has_plain_rope && is_full_rope(pos_enc),
+            QkNormSpec::L2Clip { .. } => false,
         }
+    } else {
+        false
     };
     if !(gpu_attn && gpu_qk) {
         return GqaPath::Host { gpu_attn };
@@ -1114,5 +1152,100 @@ mod tests {
             &mqa,
             siphon::DecoderKvMode::Nvfp4
         ));
+    }
+
+    #[test]
+    fn vulkan_and_rocm_generalize_gpu_qk_across_head_dims_and_one_plus_w() {
+        const HOST: GqaPath = GqaPath::Host { gpu_attn: false };
+        const HOST_QK: GqaPath = GqaPath::Host { gpu_attn: true };
+        const GPU: GqaPath = GqaPath::GpuSingle;
+        let caps = DriverCaps {
+            gpu_attn_exact_128: false,
+            max_gpu_attn_head_dim: 512,
+            gpu_weighted_qk_norm: true,
+            ..DriverCaps::default()
+        };
+        let weighted = |norm_kind| QkNormSpec::RmsNorm {
+            norm_kind,
+            eps: 1e-6,
+        };
+        let has = |id| matches!(id, KernelId::DflashQkNormRopeKv | KernelId::RopeKvBf16);
+        let cases = [
+            ("smollm2-64", 64, 3, 0, QkNormSpec::None, rope(1.0), GPU),
+            ("llama-128", 128, 4, 0, QkNormSpec::None, rope(1.0), GPU),
+            ("mistral-swa", 128, 4, 64, QkNormSpec::None, rope(1.0), GPU),
+            (
+                "qwen3-128",
+                128,
+                4,
+                0,
+                weighted(NormKind::Standard),
+                rope(1.0),
+                GPU,
+            ),
+            (
+                "gemma3-256",
+                256,
+                2,
+                0,
+                weighted(NormKind::OnePlusW),
+                rope(1.0),
+                GPU,
+            ),
+            (
+                "gemma3-256-swa",
+                256,
+                2,
+                64,
+                weighted(NormKind::OnePlusW),
+                rope(1.0),
+                GPU,
+            ),
+            (
+                "partial-rope",
+                128,
+                4,
+                0,
+                QkNormSpec::None,
+                rope(0.5),
+                HOST_QK,
+            ),
+            (
+                "odd-head-dim",
+                65,
+                2,
+                0,
+                QkNormSpec::None,
+                rope(1.0),
+                HOST_QK,
+            ),
+            (
+                "oversized-hd",
+                1024,
+                2,
+                0,
+                QkNormSpec::None,
+                rope(1.0),
+                HOST,
+            ),
+        ];
+        for (name, head_dim, sharing, window, qk_norm, pos_enc, want) in cases {
+            let g = AttnGeom {
+                n_q: 2 * sharing,
+                n_kv: 2,
+                head_dim,
+                window,
+                use_rope: 1,
+                rope_theta: 1e6,
+                qk_norm,
+                output_gate: false,
+                scale: 1.0,
+            };
+            assert_eq!(
+                plan_gqa_path(&caps, has, g, &pos_enc, ONE, false),
+                want,
+                "{name}"
+            );
+        }
     }
 }

@@ -3806,6 +3806,21 @@ fn simulator_host_cache_restores_the_live_state() {
                     .expect("load CUDA")
             });
         }
+        #[cfg(feature = "vulkan")]
+        if name != "mistral5" && laminar_runtime::vulkan::VulkanRuntime::new().is_ok() {
+            verify_host_cache(
+                &format!("{name}/Vulkan"),
+                &FEW_HOST_CACHE_LENGTHS[..3],
+                || {
+                    siphon_runtime::decoder_engine::GenericVulkanDecoderModel::load(
+                        dir.path(),
+                        4096,
+                        1,
+                    )
+                    .expect("load Vulkan")
+                },
+            );
+        }
     }
 
     let dir = tempfile::tempdir().expect("tempdir");

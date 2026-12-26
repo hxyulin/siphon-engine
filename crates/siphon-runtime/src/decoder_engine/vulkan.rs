@@ -119,7 +119,9 @@ struct GenericVulkanPipelines {
     rmsnorm_bf16: VulkanPipeline,
     nvfp4: Option<VulkanNvfp4Pipelines>,
     gemm_bf16: Option<VulkanPipeline>,
+    rope_kv_bf16: Option<VulkanPipeline>,
     qk_norm_rope_kv_bf16: VulkanPipeline,
+    dflash_qk_norm_rope_kv: Option<VulkanPipeline>,
     gqa_attn_bf16: VulkanPipeline,
     gqa_attn_bf16_splitk: VulkanPipeline,
     gqa_attn_splitk_reduce: VulkanPipeline,
@@ -246,11 +248,19 @@ impl GenericVulkanPipelines {
             rmsnorm_bf16: compile_named(rt, &shaders, "laminar_rmsnorm_bf16", 3, 16)?,
             nvfp4,
             gemm_bf16,
+            rope_kv_bf16: compile_opt(rt, &shaders, "laminar_rope_kv_append_bf16", 5, 32)?,
             qk_norm_rope_kv_bf16: compile_named(
                 rt,
                 &shaders,
                 "laminar_qk_norm_rope_kv_append_bf16",
                 5,
+                40,
+            )?,
+            dflash_qk_norm_rope_kv: compile_opt(
+                rt,
+                &shaders,
+                "laminar_dflash_qk_norm_rope_kv_append",
+                7,
                 40,
             )?,
             gqa_attn_bf16: compile_named(rt, &shaders, "laminar_gqa_attn_bf16", 5, 40)?,
@@ -471,7 +481,9 @@ impl GenericVulkanPipelines {
             KernelId::SwigluBf16 => Some(&self.swiglu_bf16),
             KernelId::Relu2Bf16 => Some(&self.relu2_bf16),
             KernelId::ArgmaxF32 => Some(&self.argmax_f32),
+            KernelId::RopeKvBf16 => self.rope_kv_bf16.as_ref(),
             KernelId::QkNormRopeKvBf16 => Some(&self.qk_norm_rope_kv_bf16),
+            KernelId::DflashQkNormRopeKv => self.dflash_qk_norm_rope_kv.as_ref(),
             KernelId::GqaAttnBf16 => Some(&self.gqa_attn_bf16),
             KernelId::GqaAttnBf16Splitk => Some(&self.gqa_attn_bf16_splitk),
             KernelId::GqaAttnSplitkReduce => Some(&self.gqa_attn_splitk_reduce),
@@ -652,7 +664,7 @@ impl DeviceDriver for VulkanDriver {
             allow_none_global_nope_qk: false,
             max_gpu_attn_head_dim: MAX_VULKAN_GPU_ATTN_HEAD_DIM,
             gpu_attn_exact_128: false,
-            gpu_weighted_qk_norm: false,
+            gpu_weighted_qk_norm: true,
             max_attn_splits: MAX_VULKAN_ATTN_SPLITS,
             graph_mode: GraphMode::SingleSlotPatchedPos,
             max_graph_batch: 1,
@@ -690,24 +702,29 @@ impl DeviceDriver for VulkanDriver {
 
     fn copy_htod(&mut self, src: &[u8], dst: &mut Self::Buf, dst_offset: usize) -> Result<()> {
         self.flush_active_graph()?;
-        if dst_offset == 0 {
-            if dst.is_host_visible() {
-                dst.as_mut_slice()[..src.len()].copy_from_slice(src);
-                return Ok(());
-            }
-            if let Some(ref mut staging) = self.staging
-                && src.len() <= staging.byte_len()
-            {
-                staging.as_mut_slice()[..src.len()].copy_from_slice(src);
-                self.rt.copy_buffer_sync(staging, dst, src.len() as u64)?;
-                return Ok(());
-            }
-            return self.rt.upload_bytes(dst, src);
+        if src.is_empty() {
+            return Ok(());
         }
-        // Offset H2D on Vulkan: read-modify-write via full buffer upload when needed (host fallback).
-        let mut full = self.rt.download_bytes(dst, dst.byte_len())?;
-        full[dst_offset..dst_offset + src.len()].copy_from_slice(src);
-        self.rt.upload_bytes(dst, &full)
+        if dst.is_host_visible() {
+            let end = dst_offset
+                .checked_add(src.len())
+                .context("Vulkan copy_htod offset overflow")?;
+            dst.as_mut_slice()[dst_offset..end].copy_from_slice(src);
+            return Ok(());
+        }
+        if let Some(ref mut staging) = self.staging
+            && src.len() <= staging.byte_len()
+        {
+            staging.as_mut_slice()[..src.len()].copy_from_slice(src);
+            return self.rt.copy_buffer_range_sync(
+                staging,
+                0,
+                dst,
+                dst_offset as u64,
+                src.len() as u64,
+            );
+        }
+        self.rt.upload_bytes_at(dst, dst_offset, src)
     }
 
     fn copy_dtoh(&mut self, src: &Self::Buf, src_offset: usize, dst: &mut [u8]) -> Result<()> {
@@ -716,13 +733,18 @@ impl DeviceDriver for VulkanDriver {
     }
 
     fn copy_dtoh_sync(&self, src: &Self::Buf, src_offset: usize, dst: &mut [u8]) -> Result<()> {
-        if src.is_host_visible() {
-            dst.copy_from_slice(&src.as_slice()[src_offset..src_offset + dst.len()]);
+        if dst.is_empty() {
             return Ok(());
         }
-        let end = src_offset + dst.len();
-        let bytes = self.rt.download_bytes(src, end)?;
-        dst.copy_from_slice(&bytes[src_offset..end]);
+        if src.is_host_visible() {
+            let end = src_offset
+                .checked_add(dst.len())
+                .context("Vulkan copy_dtoh_sync offset overflow")?;
+            dst.copy_from_slice(&src.as_slice()[src_offset..end]);
+            return Ok(());
+        }
+        let bytes = self.rt.download_bytes_at(src, src_offset, dst.len())?;
+        dst.copy_from_slice(&bytes);
         Ok(())
     }
 
@@ -735,13 +757,22 @@ impl DeviceDriver for VulkanDriver {
         bytes: usize,
     ) -> Result<()> {
         self.flush_active_graph()?;
-        let mut tmp = vec![0u8; bytes];
-        self.copy_dtoh_sync(src, src_offset, &mut tmp)?;
-        self.copy_htod(&tmp, dst, dst_offset)
+        self.rt
+            .copy_buffer_range_sync(src, src_offset as u64, dst, dst_offset as u64, bytes as u64)
     }
 
     fn zero_range(&mut self, dst: &mut Self::Buf, offset: usize, bytes: usize) -> Result<()> {
         self.flush_active_graph()?;
+        if bytes == 0 {
+            return Ok(());
+        }
+        if dst.is_host_visible() {
+            let end = offset
+                .checked_add(bytes)
+                .context("Vulkan zero_range offset overflow")?;
+            dst.as_mut_slice()[offset..end].fill(0);
+            return Ok(());
+        }
         let zeros = vec![0u8; bytes];
         self.copy_htod(&zeros, dst, offset)
     }
@@ -774,7 +805,11 @@ impl DeviceDriver for VulkanDriver {
         let pc = args.pack_scalar_bytes(&mut scalar_buf);
         let record_pos0 = matches!(
             id,
-            KernelId::QkNormRopeKvBf16 | KernelId::GqaAttnBf16 | KernelId::GqaAttnBf16Splitk
+            KernelId::RopeKvBf16
+                | KernelId::QkNormRopeKvBf16
+                | KernelId::DflashQkNormRopeKv
+                | KernelId::GqaAttnBf16
+                | KernelId::GqaAttnBf16Splitk
         );
         if self.active_graph.is_none() {
             self.active_graph = Some(GraphRecorder::new(self.rt.begin_graph(false)?, None));
@@ -1291,9 +1326,23 @@ mod tests {
             ),
             ("laminar_argmax_f32", 8, 2, &[Int32, Int32]),
             (
+                "laminar_rope_kv_append_bf16",
+                32,
+                5,
+                &[Int32, Int32, Int32, Int32, Int32, F32, Int32, Int32],
+            ),
+            (
                 "laminar_qk_norm_rope_kv_append_bf16",
                 40,
                 5,
+                &[
+                    Int32, Int32, Int32, Int32, Int32, F32, F32, Int32, Int32, Int32,
+                ],
+            ),
+            (
+                "laminar_dflash_qk_norm_rope_kv_append",
+                40,
+                7,
                 &[
                     Int32, Int32, Int32, Int32, Int32, F32, F32, Int32, Int32, Int32,
                 ],
@@ -1475,8 +1524,7 @@ mod tests {
             );
             let shaders = emit_canonical_decoder_vulkan_shaders(&bundle)
                 .unwrap_or_else(|e| panic!("emit Vulkan shaders for {label}: {e}"));
-            let expect_shaders = if label == "qwen3" { 13 } else { 12 };
-            assert_eq!(shaders.len(), expect_shaders);
+            assert_eq!(shaders.len(), 13, "{label} shader count");
             for (name, src) in &shaders {
                 let report = verify_lowered_source(LoweredBackend::Vulkan, name, src);
                 assert!(

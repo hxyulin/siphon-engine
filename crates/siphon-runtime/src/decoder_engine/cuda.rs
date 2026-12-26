@@ -1546,24 +1546,7 @@ impl CudaDecoderBackend {
         let target = caps.to_engine_target();
         let stem = format!("laminar_decoder_{}", loaded.spec.arch_name);
         let cache = KernelJitCache::default_root();
-        // `include_dflash` would add six drafter kernels and double the cold compile time.
-        let mut extra_kernels = Vec::new();
-        if loaded.dims.has_weighted_qk_rope_128 {
-            extra_kernels.push("laminar_dflash_qk_norm_rope_kv_append");
-        }
-        if loaded.dims.has_plain_rope_128
-            && siphon_kernels::CANONICAL_CORE_KERNEL_NAMES.contains(&"laminar_rope_kv_append_bf16")
-        {
-            extra_kernels.push("laminar_rope_kv_append_bf16");
-        }
-        let selected = loaded.bundle_spec.selected_kernel_names();
-        extra_kernels.retain(|name| !selected.contains(name));
-        let artifact = cache.compile_canonical_cuda_bundle_with(
-            &target,
-            &stem,
-            &loaded.bundle_spec,
-            &extra_kernels,
-        )?;
+        let artifact = cache.compile_canonical_cuda_bundle(&target, &stem, &loaded.bundle_spec)?;
         let cubin_bytes = std::fs::read(&artifact.artifact_path).with_context(|| {
             format!(
                 "reading canonical CUDA cubin {}",
@@ -1571,7 +1554,7 @@ impl CudaDecoderBackend {
             )
         })?;
         let module = load_module(gpu.context(), &stem, &cubin_bytes)?;
-        let kernels = GenericCudaKernels::load(module, &loaded.bundle_spec, &extra_kernels)?;
+        let kernels = GenericCudaKernels::load(module, &loaded.bundle_spec, &[])?;
         let ml5 = if loaded.dims.has_mistral5_ops() {
             Some(Mistral5CudaOps::load(gpu.context(), &target)?)
         } else {

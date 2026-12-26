@@ -263,6 +263,7 @@ pub(super) struct GenericMetalPipelines {
     pub(super) embed_nvfp4: Option<MetalPipeline>,
     pub(super) nvfp4: Option<Nvfp4LinearPipelines>,
     pub(super) gemm_bf16: Option<MetalPipeline>,
+    pub(super) rope_kv_bf16: Option<MetalPipeline>,
     pub(super) qk_norm_rope_kv_bf16: Option<MetalPipeline>,
     pub(super) qk_norm_kv_nvfp4: Option<MetalPipeline>,
     pub(super) dflash_qk_norm_rope_kv: Option<MetalPipeline>,
@@ -352,7 +353,7 @@ impl GenericMetalPipelines {
             .weight_precisions
             .contains(&CanonicalWeightPrecision::Nvfp4W4A16);
 
-        let all_specs: [(&str, u32, u32, bool); 60] = [
+        let all_specs: [(&str, u32, u32, bool); 61] = [
             (
                 "laminar_rmsnorm_bf16",
                 0,
@@ -386,6 +387,7 @@ impl GenericMetalPipelines {
                 (1 << 0) | (1 << 1) | (1 << 3),
                 false,
             ),
+            ("laminar_rope_kv_append_bf16", 0, (1 << 2) | (1 << 5), false),
             (
                 "laminar_qk_norm_rope_kv_append_bf16",
                 0,
@@ -583,6 +585,7 @@ impl GenericMetalPipelines {
             argmax_f32: next().expect("argmax_f32"),
             embed_nvfp4: next(),
             gemm_bf16: next(),
+            rope_kv_bf16: next(),
             qk_norm_rope_kv_bf16: next(),
             qk_norm_kv_nvfp4: next(),
             dflash_qk_norm_rope_kv: next(),
@@ -653,6 +656,7 @@ impl GenericMetalPipelines {
             KernelId::Relu2Bf16 => Some(&self.relu2_bf16),
             KernelId::ArgmaxF32 => Some(&self.argmax_f32),
             KernelId::EmbedNvfp4Bf16 => self.embed_nvfp4.as_ref(),
+            KernelId::RopeKvBf16 => self.rope_kv_bf16.as_ref(),
             KernelId::QkNormRopeKvBf16 => self.qk_norm_rope_kv_bf16.as_ref(),
             KernelId::QkNormKvNvfp4 => self.qk_norm_kv_nvfp4.as_ref(),
             KernelId::DflashQkNormRopeKv => self
@@ -727,9 +731,7 @@ impl GenericMetalPipelines {
             }
             KernelId::MoeInt4G128DownCsrBf16 => self.moe_int4_g128_down_csr_bf16.as_ref(),
             KernelId::MoeWeightedCombineBf16 => self.moe_weighted_combine_bf16.as_ref(),
-            KernelId::RopeKvBf16
-            | KernelId::MoeRouterSoftmaxTopk
-            | KernelId::SampleTopkpDflashF32 => None,
+            KernelId::MoeRouterSoftmaxTopk | KernelId::SampleTopkpDflashF32 => None,
         }
     }
 }

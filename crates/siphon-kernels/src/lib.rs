@@ -325,14 +325,16 @@ mod tests {
         for (label, json) in configs {
             let spec = siphon::DecoderArchSpec::from_hf_config_str(json)
                 .unwrap_or_else(|e| panic!("parse {label}: {e}"));
-            let expect_weighted_qk = label == "qwen3";
+            let expect_weighted_qk = matches!(label, "qwen3" | "gemma3");
+            let expect_plain_rope = label == "llama3";
             let is_dflash_drafter_kernel =
                 |n: &&str| n.contains("dflash") && *n != "laminar_dflash_qk_norm_rope_kv_append";
 
-            // BF16 dense bundle: 10 canonical kernels (+1 weighted QK-norm for Qwen 3), zero NVFP4/DFlash/MoE.
+            // BF16 dense bundle: 10 canonical kernels + 1 QK/RoPE kernel for Qwen 3/Gemma 3/Llama 3, zero NVFP4/DFlash/MoE.
             let bf16_bundle = canonical_bundle_spec_for_generic_decoder(&spec, false, true);
             let bf16_names = bf16_bundle.selected_kernel_names();
-            let expected_bf16 = if expect_weighted_qk { 11 } else { 10 };
+            let expected_bf16 =
+                10 + usize::from(expect_weighted_qk) + usize::from(expect_plain_rope);
             assert_eq!(
                 bf16_names.len(),
                 expected_bf16,
@@ -345,6 +347,10 @@ mod tests {
                 bf16_names.contains(&"laminar_dflash_qk_norm_rope_kv_append"),
                 expect_weighted_qk
             );
+            assert_eq!(
+                bf16_names.contains(&"laminar_rope_kv_append_bf16"),
+                expect_plain_rope
+            );
             assert!(
                 bf16_names.iter().all(|n| !is_dflash_drafter_kernel(n)
                     && !n.contains("moe")
@@ -352,10 +358,11 @@ mod tests {
                 "{label} BF16 bundle leaked unused kernels: {bf16_names:?}"
             );
 
-            // NVFP4 W4A16 dense bundle: 18 canonical kernels (+1 weighted QK-norm for Qwen 3), zero DFlash/MoE/W4A4/W4A8.
+            // NVFP4 W4A16 dense bundle: 18 canonical kernels + 1 QK/RoPE kernel, zero DFlash/MoE/W4A4/W4A8.
             let nvfp4_bundle = canonical_bundle_spec_for_generic_decoder(&spec, true, false);
             let nvfp4_names = nvfp4_bundle.selected_kernel_names();
-            let expected_nvfp4 = if expect_weighted_qk { 19 } else { 18 };
+            let expected_nvfp4 =
+                18 + usize::from(expect_weighted_qk) + usize::from(expect_plain_rope);
             assert_eq!(
                 nvfp4_names.len(),
                 expected_nvfp4,
@@ -366,6 +373,10 @@ mod tests {
             assert_eq!(
                 nvfp4_names.contains(&"laminar_dflash_qk_norm_rope_kv_append"),
                 expect_weighted_qk
+            );
+            assert_eq!(
+                nvfp4_names.contains(&"laminar_rope_kv_append_bf16"),
+                expect_plain_rope
             );
             assert!(
                 nvfp4_names.iter().all(|n| !is_dflash_drafter_kernel(n)

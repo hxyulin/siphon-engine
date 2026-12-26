@@ -577,7 +577,7 @@ impl MetalDecoderBackend {
     pub fn load_with_options(model_dir: &Path, opts: DecoderLoadOptions<'_>) -> Result<Self> {
         let t0 = Instant::now();
         let dev = MetalDevice::system_default()?;
-        let (mut loaded, nocopy_gib) =
+        let (loaded, nocopy_gib) =
             if siphon::http_client::RemoteHttpClient::from_path(model_dir).is_some() {
                 let loaded = load_stage_checkpoint(
                     model_dir,
@@ -612,7 +612,6 @@ impl MetalDecoderBackend {
                 let nocopy_gib = shard_alloc.nocopy_bytes() as f64 / (1024.0 * 1024.0 * 1024.0);
                 (loaded, nocopy_gib)
             };
-        loaded.bundle_spec.include_dflash |= loaded.dims.has_weighted_qk_rope_128;
         let pipes = GenericMetalPipelines::compile(&dev, &loaded.bundle_spec)?;
         let ml5 = if loaded.dims.has_mistral5_ops() {
             Some(Mistral5MetalOps::compile(&dev)?)
@@ -819,11 +818,16 @@ kernel void laminar_add_inplace_bf16(
                 .unwrap_or_else(|e| panic!("parse {name}: {e}"));
             let bf16_spec = canonical_bundle_spec_for_generic_decoder(&spec, false, true);
             let bf16_names = bf16_spec.selected_kernel_names();
-            let expect_weighted_qk = name == "qwen3";
-            assert_eq!(bf16_names.len(), if expect_weighted_qk { 11 } else { 10 });
+            let expect_weighted_qk = matches!(name, "qwen3" | "gemma3");
+            let expect_plain_rope = name == "llama3";
+            assert_eq!(bf16_names.len(), 11);
             assert_eq!(
                 bf16_names.contains(&"laminar_dflash_qk_norm_rope_kv_append"),
                 expect_weighted_qk
+            );
+            assert_eq!(
+                bf16_names.contains(&"laminar_rope_kv_append_bf16"),
+                expect_plain_rope
             );
             assert!(bf16_names.iter().all(|k| {
                 (*k == "laminar_dflash_qk_norm_rope_kv_append" || !k.contains("dflash"))
@@ -832,16 +836,22 @@ kernel void laminar_add_inplace_bf16(
             let bf16_pipes = GenericMetalPipelines::compile(&dev, &bf16_spec)
                 .unwrap_or_else(|e| panic!("compile {name} BF16 canonical MSL: {e}"));
             assert!(bf16_pipes.gemm_bf16.is_some());
+            assert_eq!(bf16_pipes.rope_kv_bf16.is_some(), expect_plain_rope);
+            assert_eq!(
+                bf16_pipes.dflash_qk_norm_rope_kv.is_some(),
+                expect_weighted_qk
+            );
             assert!(bf16_pipes.nvfp4.is_none());
             assert!(bf16_pipes.dflash.is_none());
         }
 
         let llama = DecoderArchSpec::from_hf_config_str(models[0].1).unwrap();
         let nvfp4_spec = canonical_bundle_spec_for_generic_decoder(&llama, true, false);
-        assert_eq!(nvfp4_spec.selected_kernel_names().len(), 18);
+        assert_eq!(nvfp4_spec.selected_kernel_names().len(), 19);
         let nvfp4_pipes = GenericMetalPipelines::compile(&dev, &nvfp4_spec)
             .expect("compile Llama 3 NVFP4 canonical MSL");
         assert!(nvfp4_pipes.nvfp4.is_some());
+        assert!(nvfp4_pipes.rope_kv_bf16.is_some());
         assert!(nvfp4_pipes.gemm_bf16.is_none());
 
         let mg = DecoderArchSpec::from_hf_config_str(r#"{"model_type": "muse_glimmer"}"#).unwrap();
@@ -875,6 +885,61 @@ kernel void laminar_add_inplace_bf16(
         let mg_dflash_pipes = GenericMetalPipelines::compile(&dev, &mg_dflash)
             .expect("compile Muse Glimmer 37-kernel target+DFlash canonical MSL");
         assert!(mg_dflash_pipes.dflash.is_some());
+    }
+
+    #[test]
+    fn qwen3_and_llama_attention_run_on_metal_gpu_without_drafter() {
+        use super::super::{
+            DecoderKvAddressing,
+            common::AttnGeom,
+            driver::DeviceDriver as _,
+            layer_plan::{GqaPath, plan_gqa_path},
+        };
+
+        for model_type in ["qwen3", "llama"] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            crate::decoder_engine::cpu::tests::write_synthetic_qwen3_bf16_ckpt(dir.path());
+            let config = dir.path().join("config.json");
+            let text = std::fs::read_to_string(&config).expect("read config");
+            std::fs::write(&config, text.replace("qwen3", model_type)).expect("write config");
+
+            let backend =
+                MetalDecoderBackend::load_with_options(dir.path(), DecoderLoadOptions::bf16(64, 2))
+                    .unwrap_or_else(|e| panic!("load {model_type} Metal backend: {e}"));
+            assert!(
+                !backend.driver.has_kernel(KernelId::DflashConvApply),
+                "{model_type} should not compile unused DFlash drafter kernels"
+            );
+            let single = DecoderKvAddressing::SingleSlot {
+                slot: 0,
+                pos0: 0,
+                global_base: 0,
+                global_limit: 64,
+            };
+            let batched = DecoderKvAddressing::BatchedSlots {
+                slots: &[0, 1],
+                positions: &[0, 3],
+                global_bases: &[0, 64],
+                global_limits: &[64, 64],
+            };
+            for layer in &backend.state.spec.layers {
+                let siphon::MixerSpec::GqaAttn { ref pos_enc, .. } = layer.mixer else {
+                    panic!("expected GQA");
+                };
+                let g = AttnGeom::from_mixer(&layer.mixer);
+                let has = |id| backend.driver.has_kernel(id);
+                assert_eq!(
+                    plan_gqa_path(&backend.driver.caps(), has, g, pos_enc, single, false),
+                    GqaPath::GpuSingle,
+                    "{model_type} single"
+                );
+                assert_eq!(
+                    plan_gqa_path(&backend.driver.caps(), has, g, pos_enc, batched, false),
+                    GqaPath::GpuBatched,
+                    "{model_type} batched"
+                );
+            }
+        }
     }
 
     #[test]
