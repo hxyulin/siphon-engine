@@ -1546,7 +1546,19 @@ impl CudaDecoderBackend {
         let target = caps.to_engine_target();
         let stem = format!("laminar_decoder_{}", loaded.spec.arch_name);
         let cache = KernelJitCache::default_root();
-        let artifact = cache.compile_canonical_cuda_bundle(&target, &stem, &loaded.bundle_spec)?;
+        // `include_dflash` would add six drafter kernels and double the cold compile time.
+        let mut extra_kernels = Vec::new();
+        if loaded.dims.has_weighted_qk_rope_128 {
+            extra_kernels.push("laminar_dflash_qk_norm_rope_kv_append");
+        }
+        let selected = loaded.bundle_spec.selected_kernel_names();
+        extra_kernels.retain(|name| !selected.contains(name));
+        let artifact = cache.compile_canonical_cuda_bundle_with(
+            &target,
+            &stem,
+            &loaded.bundle_spec,
+            &extra_kernels,
+        )?;
         let cubin_bytes = std::fs::read(&artifact.artifact_path).with_context(|| {
             format!(
                 "reading canonical CUDA cubin {}",
@@ -1554,7 +1566,7 @@ impl CudaDecoderBackend {
             )
         })?;
         let module = load_module(gpu.context(), &stem, &cubin_bytes)?;
-        let kernels = GenericCudaKernels::load(module, &loaded.bundle_spec)?;
+        let kernels = GenericCudaKernels::load(module, &loaded.bundle_spec, &extra_kernels)?;
         let ml5 = if loaded.dims.has_mistral5_ops() {
             Some(Mistral5CudaOps::load(gpu.context(), &target)?)
         } else {
@@ -1650,6 +1662,11 @@ mod tests {
     };
 
     use super::*;
+    use crate::decoder_engine::{
+        DecoderKvAddressing,
+        common::AttnGeom,
+        layer_plan::{GqaPath, plan_gqa_path},
+    };
 
     fn cuda_mem_used_bytes() -> Result<(usize, usize)> {
         let mut free = 0usize;
@@ -1659,6 +1676,42 @@ mod tests {
             .result()
             .context("cuMemGetInfo_v2")?;
         Ok((total.saturating_sub(free), total))
+    }
+
+    #[test]
+    fn qwen3_attention_runs_on_the_gpu_without_a_drafter() -> Result<()> {
+        if !Path::new("/dev/nvidiactl").exists() {
+            return Ok(());
+        }
+        let dir = tempfile::tempdir()?;
+        crate::decoder_engine::cpu::tests::write_synthetic_qwen3_bf16_ckpt(dir.path());
+        let backend =
+            CudaDecoderBackend::load_with_options(dir.path(), DecoderLoadOptions::bf16(64, 2))?;
+        assert!(!backend.driver.has_kernel(KernelId::DflashConvApply));
+        let single = DecoderKvAddressing::SingleSlot {
+            slot: 0,
+            pos0: 0,
+            global_base: 0,
+            global_limit: 64,
+        };
+        let batched = DecoderKvAddressing::BatchedSlots {
+            slots: &[0, 1],
+            positions: &[0, 3],
+            global_bases: &[0, 64],
+            global_limits: &[64, 64],
+        };
+        for layer in &backend.state.spec.layers {
+            let siphon::MixerSpec::GqaAttn { ref pos_enc, .. } = layer.mixer else {
+                bail!("expected GQA");
+            };
+            let g = AttnGeom::from_mixer(&layer.mixer);
+            for (mode, want) in [(single, GqaPath::GpuSingle), (batched, GqaPath::GpuBatched)] {
+                let has = |id| backend.driver.has_kernel(id);
+                let got = plan_gqa_path(&backend.driver.caps(), has, g, pos_enc, mode, false);
+                assert_eq!(got, want);
+            }
+        }
+        Ok(())
     }
 
     #[test]

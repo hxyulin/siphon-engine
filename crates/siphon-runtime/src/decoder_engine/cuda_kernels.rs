@@ -124,12 +124,19 @@ pub(super) struct GenericCudaKernels {
 }
 
 impl GenericCudaKernels {
+    /// Loads the kernels of `bundle_spec`, and `extra` kernels that it does not select.
     #[expect(
         clippy::too_many_lines,
         reason = "loads all selected canonical CUDA kernels for the model bundle"
     )]
-    pub(super) fn load(module: Arc<CudaModule>, bundle_spec: &CanonicalBundleSpec) -> Result<Self> {
-        let selected: BTreeSet<&str> = bundle_spec.selected_kernel_names().into_iter().collect();
+    pub(super) fn load(
+        module: Arc<CudaModule>,
+        bundle_spec: &CanonicalBundleSpec,
+        extra: &[&'static str],
+    ) -> Result<Self> {
+        let mut selected: BTreeSet<&str> =
+            bundle_spec.selected_kernel_names().into_iter().collect();
+        selected.extend(extra);
         let f = |name: &str| {
             module
                 .load_function(name)

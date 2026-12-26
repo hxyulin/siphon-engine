@@ -2,17 +2,17 @@
 //! single-slot, batched, Split-K, NVFP4 KV, host fallback, and decode-graph attention.
 
 use anyhow::{Context as _, Result, bail};
-use siphon::{MixerSpec, NormKind, PosEncSpec, QkNormSpec, SparseAttnKind};
+use siphon::{MixerSpec, PosEncSpec, QkNormSpec, SparseAttnKind};
 
 use super::{
     DecoderKvAddressing,
-    common::{AttnGeom, is_full_rope, run_host_kv_and_attn_slices},
+    common::{AttnGeom, run_host_kv_and_attn_slices},
     driver::{
         BufSlice, DecodeGraphKey, DeviceDriver, GraphMode, KernelArgs, KernelId, LinearCtx,
         WideResidualArgs,
     },
     hy41_ops::IhcPreMixTarget,
-    layer_plan::{KvSlotSlice, KvSlotSlices, can_use_gpu_qk_128},
+    layer_plan::{GqaPath, KvSlotSlice, KvSlotSlices, host_kv_rows, plan_gqa_path},
     norm_plus_one_flag,
     unified::{DecoderState, launch_rmsnorm},
     unified_ffn::dispatch_lora_with_driver,
@@ -760,47 +760,6 @@ impl<B: DeviceBuffer> DecoderState<B> {
         Ok(added)
     }
 
-    fn can_run_gpu_gqa<D: DeviceDriver<Buf = B>>(
-        driver: &D,
-        g: AttnGeom,
-        pos_enc: &PosEncSpec,
-        global_base: usize,
-        is_windowed: bool,
-    ) -> (bool, bool) {
-        let caps = driver.caps();
-        let align_ok =
-            is_windowed || caps.is_storage_offset_aligned(global_base * g.n_kv * g.head_dim * 2);
-        let use_gpu_attn = align_ok
-            && if caps.gpu_attn_exact_128 {
-                g.head_dim == 128 && (g.n_q / g.n_kv) <= 16
-            } else {
-                g.head_dim <= caps.max_gpu_attn_head_dim
-            };
-        let use_gpu_qk = align_ok
-            && if caps.gpu_attn_exact_128 {
-                can_use_gpu_qk_128(
-                    g,
-                    pos_enc,
-                    caps.gpu_weighted_qk_norm && driver.has_kernel(KernelId::DflashQkNormRopeKv),
-                    caps.allow_none_global_nope_qk,
-                )
-            } else {
-                let rope_ok = matches!(pos_enc, PosEncSpec::None) || is_full_rope(pos_enc);
-                let qk_ok = match g.qk_norm {
-                    QkNormSpec::Weightless { .. } => true,
-                    QkNormSpec::RmsNorm {
-                        norm_kind: NormKind::Standard,
-                        ..
-                    } => {
-                        caps.gpu_weighted_qk_norm && driver.has_kernel(KernelId::DflashQkNormRopeKv)
-                    }
-                    _ => false,
-                };
-                rope_ok && qk_ok
-            };
-        (use_gpu_qk, use_gpu_attn)
-    }
-
     #[expect(
         clippy::too_many_arguments,
         reason = "selects GPU single-slot, batched, or host-fallback GQA attention"
@@ -815,83 +774,56 @@ impl<B: DeviceBuffer> DecoderState<B> {
         kv_mode: DecoderKvAddressing<'_>,
         kv_slices: &KvSlotSlices,
     ) -> Result<()> {
-        let is_windowed = g.window > 0;
-        let first_global_base = match kv_mode {
-            DecoderKvAddressing::SingleSlot { global_base, .. } => global_base,
-            DecoderKvAddressing::BatchedSlots { global_bases, .. } => global_bases[0],
-        };
-        let (use_gpu_qk, use_gpu_attn) =
-            Self::can_run_gpu_gqa(driver, g, pos_enc, first_global_base, is_windowed);
-
-        if use_gpu_qk && use_gpu_attn {
-            match kv_mode {
+        let path = plan_gqa_path(
+            &driver.caps(),
+            |id| driver.has_kernel(id),
+            g,
+            pos_enc,
+            kv_mode,
+            self.kv.as_global_nvfp4(local_l).is_some(),
+        );
+        match (path, kv_mode) {
+            (
+                GqaPath::GpuSingle,
                 DecoderKvAddressing::SingleSlot {
                     slot,
                     pos0,
                     global_base,
                     global_limit,
-                } => {
-                    return self.launch_gqa_single(
-                        driver,
-                        local_l,
-                        g,
-                        slot,
-                        pos0,
-                        global_base,
-                        global_limit,
-                        n_toks,
-                        0,
-                    );
-                }
+                },
+            ) => self.launch_gqa_single(
+                driver,
+                local_l,
+                g,
+                slot,
+                pos0,
+                global_base,
+                global_limit,
+                n_toks,
+                0,
+            ),
+            (
+                GqaPath::GpuBatched,
                 DecoderKvAddressing::BatchedSlots {
                     slots,
                     positions,
                     global_bases,
                     global_limits,
-                } => {
-                    let caps = driver.caps();
-                    if driver.has_kernel(KernelId::QkNormRopeKvBf16Batched)
-                        || (self.kv.as_global_nvfp4(local_l).is_some()
-                            && driver.has_kernel(KernelId::QkNormKvNvfp4Batched))
-                    {
-                        return self.launch_gqa_batched(
-                            driver,
-                            local_l,
-                            g,
-                            slots,
-                            positions,
-                            global_bases,
-                            global_limits,
-                        );
-                    }
-                    if caps.per_slot_kv
-                        && global_bases.iter().all(|&gb| {
-                            is_windowed
-                                || caps.is_storage_offset_aligned(gb * g.n_kv * g.head_dim * 2)
-                        })
-                        && caps.is_storage_offset_aligned(g.n_q * g.head_dim * 2)
-                        && caps.is_storage_offset_aligned(g.n_kv * g.head_dim * 2)
-                    {
-                        for t in 0..slots.len() {
-                            self.launch_gqa_single(
-                                driver,
-                                local_l,
-                                g,
-                                slots[t],
-                                positions[t],
-                                global_bases[t],
-                                global_limits[t],
-                                1,
-                                t,
-                            )?;
-                        }
-                        return Ok(());
-                    }
-                }
+                },
+            ) => self.launch_gqa_batched(
+                driver,
+                local_l,
+                g,
+                slots,
+                positions,
+                global_bases,
+                global_limits,
+            ),
+            (GqaPath::Host { gpu_attn }, _) => {
+                self.run_gqa_host_fallback(driver, local_l, g, pos_enc, kv_slices, gpu_attn)
             }
+            _ => unreachable!("plan_gqa_path matches the addressing mode"),
         }
-
-        self.run_gqa_host_fallback(driver, local_l, g, pos_enc, kv_slices, use_gpu_attn)
     }
 
     #[expect(
@@ -1067,7 +999,7 @@ impl<B: DeviceBuffer> DecoderState<B> {
                     &qa,
                 )?;
             }
-            _ => unreachable!("guarded by can_run_gpu_gqa"),
+            _ => unreachable!("guarded by plan_gqa_path"),
         }
 
         let eff_kv = if is_ring && g.window > 0 {
@@ -1223,6 +1155,7 @@ impl<B: DeviceBuffer> DecoderState<B> {
         }
 
         if !caps.per_slot_kv
+            && driver.has_kernel(KernelId::QkNormRopeKvBf16Batched)
             && g.window > 0
             && matches!(g.qk_norm, QkNormSpec::Weightless { .. })
             && let Some(first_slot) = super::common::first_of_slot_run(slots)
@@ -1589,17 +1522,28 @@ impl<B: DeviceBuffer> DecoderState<B> {
                 self.swa_ring_cap,
                 kv_w,
             );
-            let kv_span_bytes = kv_cap * kv_w * 2;
+            let row_bytes = kv_w * 2;
+            let end = pos0 + rows_per_slice;
+            let rows = host_kv_rows(pos0..end, g.window, !can_gpu_attn, kv_cap, is_ring);
+            let host_rows = if is_ring { kv_cap } else { end };
             let mut h_q = vec![0u8; q_bytes_len];
             let mut h_k = vec![0u8; kv_bytes_len];
             let mut h_v = vec![0u8; kv_bytes_len];
-            let mut h_kv_k = vec![0u8; kv_span_bytes];
-            let mut h_kv_v = vec![0u8; kv_span_bytes];
+            // Zeroed pages that no row touches are never committed.
+            let mut h_kv_k = vec![0u8; host_rows * row_bytes];
+            let mut h_kv_v = vec![0u8; host_rows * row_bytes];
             driver.copy_dtoh(&self.q_buf, q_off, &mut h_q)?;
             driver.copy_dtoh(&self.k_buf, kv_off, &mut h_k)?;
             driver.copy_dtoh(&self.v_buf, kv_off, &mut h_v)?;
-            driver.copy_dtoh(kv_k, kv_base_bytes, &mut h_kv_k)?;
-            driver.copy_dtoh(kv_v, kv_base_bytes, &mut h_kv_v)?;
+            for span in rows.read {
+                if span.is_empty() {
+                    continue;
+                }
+                let bytes = span.start * row_bytes..span.end * row_bytes;
+                let src = kv_base_bytes + bytes.start;
+                driver.copy_dtoh(kv_k, src, &mut h_kv_k[bytes.clone()])?;
+                driver.copy_dtoh(kv_v, src, &mut h_kv_v[bytes])?;
+            }
 
             let h_gate = if !can_gpu_attn && g.output_gate {
                 let mut gb = vec![0u8; q_bytes_len];
@@ -1636,8 +1580,15 @@ impl<B: DeviceBuffer> DecoderState<B> {
                 self.swa_ring_cap,
                 kv_w,
             );
-            driver.copy_htod(&h_kv_k, kv_k_m, kv_base_bytes)?;
-            driver.copy_htod(&h_kv_v, kv_v_m, kv_base_bytes)?;
+            for span in rows.write {
+                if span.is_empty() {
+                    continue;
+                }
+                let bytes = span.start * row_bytes..span.end * row_bytes;
+                let dst = kv_base_bytes + bytes.start;
+                driver.copy_htod(&h_kv_k[bytes.clone()], kv_k_m, dst)?;
+                driver.copy_htod(&h_kv_v[bytes], kv_v_m, dst)?;
+            }
 
             if let Some(out) = h_out {
                 driver.copy_htod(&out, &mut self.attn_out, q_off)?;
@@ -1650,6 +1601,7 @@ impl<B: DeviceBuffer> DecoderState<B> {
                     self.swa_ring_cap,
                     kv_w,
                 );
+                let kv_span_bytes = kv_cap * row_bytes;
                 let (grid, block) = driver.attn_launch_geometry(
                     KernelId::GqaAttnBf16,
                     g.n_q,

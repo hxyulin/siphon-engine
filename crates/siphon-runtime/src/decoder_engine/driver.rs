@@ -454,9 +454,10 @@ impl KernelId {
 }
 
 /// Persistent decode-graph capture & replay strategy supported by a [`DeviceDriver`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum GraphMode {
     /// No persistent decode graph (e.g. Metal encodes directly into one command buffer per step).
+    #[default]
     None,
     /// Capture/replay using device-resident `batch_pos_ids`/`batch_slot_offsets` batched kernels
     /// (CUDA `B = 1..=16`, ROCm `B = 1`).
@@ -498,7 +499,7 @@ pub struct LinearCtx {
     clippy::struct_excessive_bools,
     reason = "explicit static feature capability flags for zero-overhead monomorphized backend dispatch"
 )]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct DriverCaps {
     pub backend_name: &'static str,
     pub max_batch_limit: usize,

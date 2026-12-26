@@ -151,12 +151,11 @@ const fn greedy() -> SamplingParams {
     clippy::too_many_lines,
     reason = "constructs complete 2-layer Qwen 3 BF16 safetensors fixture"
 )]
-fn write_qwen3_sim_ckpt(dir: &Path) {
+fn write_qwen3_sim_ckpt(dir: &Path, head_dim: usize) {
     let h = 128usize;
     let inter = 256usize;
     let n_q = 4usize;
     let n_kv = 2usize;
-    let head_dim = 64usize;
     let q_w = n_q * head_dim;
     let kv_w = n_kv * head_dim;
     let vocab = 128usize;
@@ -1216,8 +1215,15 @@ fn cuda_available() -> bool {
 
 #[test]
 fn simulator_qwen3_multi_backend_batch_prefix_and_rollback() {
+    // CUDA and Metal run head_dim 128 on the GPU and other sizes on the host.
+    for head_dim in [64, 128] {
+        qwen3_multi_backend_batch_prefix_and_rollback(head_dim);
+    }
+}
+
+fn qwen3_multi_backend_batch_prefix_and_rollback(head_dim: usize) {
     let dir = tempfile::tempdir().expect("tempdir");
-    write_qwen3_sim_ckpt(dir.path());
+    write_qwen3_sim_ckpt(dir.path(), head_dim);
 
     // Validate real production config & shard loading.
     let spec = DecoderArchSpec::from_hf_config_json(dir.path()).expect("parse qwen3 spec");

@@ -209,6 +209,18 @@ impl KernelJitCache {
         stem: &str,
         spec: &laminar_core::dsl::CanonicalBundleSpec,
     ) -> anyhow::Result<CachedKernelArtifact> {
+        self.compile_canonical_cuda_bundle_with(target, stem, spec, &[])
+    }
+
+    /// Like [`Self::compile_canonical_cuda_bundle`], but adds the canonical kernels `extra` that
+    /// `spec` cannot select one by one. An empty `extra` emits the same source.
+    pub fn compile_canonical_cuda_bundle_with(
+        &self,
+        target: &EngineTarget,
+        stem: &str,
+        spec: &laminar_core::dsl::CanonicalBundleSpec,
+        extra: &[&str],
+    ) -> anyhow::Result<CachedKernelArtifact> {
         if target.backend() != EngineBackend::Cuda {
             bail!(
                 "compile_canonical_cuda_bundle requires a CUDA target, got {}",
@@ -222,11 +234,15 @@ impl KernelJitCache {
         fs::create_dir_all(&src_dir)?;
         fs::create_dir_all(&obj_dir)?;
 
-        let source = laminar_core::dsl::emit_canonical_decoder_cuda_source(
-            spec,
-            target.to_laminar_arch(),
-        )
-        .with_context(|| format!("emitting canonical CUDA bundle `{stem}` for {target_key}"))?;
+        let mut programs = laminar_core::dsl::select_canonical_decoder_programs(spec);
+        for name in extra {
+            programs.push(
+                laminar_core::dsl::embedded_program(name)
+                    .with_context(|| format!("unknown canonical kernel `{name}`"))?,
+            );
+        }
+        let source = laminar_core::dsl::emit_cuda_bundle(&programs, target.to_laminar_arch())
+            .with_context(|| format!("emitting canonical CUDA bundle `{stem}` for {target_key}"))?;
         let source_sha256 = sha256_hex(source.as_bytes());
         let source_bytes = source.len();
         let short_hash = &source_sha256[..12];

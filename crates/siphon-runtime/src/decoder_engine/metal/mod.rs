@@ -577,7 +577,7 @@ impl MetalDecoderBackend {
     pub fn load_with_options(model_dir: &Path, opts: DecoderLoadOptions<'_>) -> Result<Self> {
         let t0 = Instant::now();
         let dev = MetalDevice::system_default()?;
-        let (loaded, nocopy_gib) =
+        let (mut loaded, nocopy_gib) =
             if siphon::http_client::RemoteHttpClient::from_path(model_dir).is_some() {
                 let loaded = load_stage_checkpoint(
                     model_dir,
@@ -612,6 +612,7 @@ impl MetalDecoderBackend {
                 let nocopy_gib = shard_alloc.nocopy_bytes() as f64 / (1024.0 * 1024.0 * 1024.0);
                 (loaded, nocopy_gib)
             };
+        loaded.bundle_spec.include_dflash |= loaded.dims.has_weighted_qk_rope_128;
         let pipes = GenericMetalPipelines::compile(&dev, &loaded.bundle_spec)?;
         let ml5 = if loaded.dims.has_mistral5_ops() {
             Some(Mistral5MetalOps::compile(&dev)?)

@@ -5,12 +5,14 @@ use std::{collections::BTreeMap, ops::Range};
 
 use anyhow::{Context as _, Result, bail};
 use siphon::{
-    DecoderArchSpec, DecoderKvMode, MixerSpec, NormSpec, PosEncSpec, QkNormSpec, SWA_RING_EXTRA,
+    DecoderArchSpec, DecoderKvMode, MixerSpec, NormKind, NormSpec, PosEncSpec, QkNormSpec,
+    SWA_RING_EXTRA,
 };
 
 use super::{
     DecoderKvAddressing, MAX_DECODER_LOGIT_ROWS, StageRange,
     common::{AttnGeom, KvSizing, Mamba2Geom, is_full_rope, is_layer_nvfp4_kv},
+    driver::{DriverCaps, KernelId},
     is_plus_one_norm,
 };
 use crate::{
@@ -95,6 +97,51 @@ impl KvSlotSlices {
     #[must_use]
     pub(super) fn as_slice(&self) -> &[KvSlotSlice] {
         &self.buf[..self.len]
+    }
+}
+
+/// Maps the token positions `positions` to KV cache rows. A ring gives two row ranges when it wraps.
+fn kv_row_spans(positions: Range<usize>, kv_cap: usize, is_ring: bool) -> [Range<usize>; 2] {
+    if !is_ring || positions.is_empty() {
+        return [positions, 0..0];
+    }
+    if positions.len() >= kv_cap {
+        return [0..kv_cap, 0..0];
+    }
+    let start = positions.start % kv_cap;
+    let end = start + positions.len();
+    [start..end.min(kv_cap), 0..end.saturating_sub(kv_cap)]
+}
+
+/// KV cache rows that the host GQA fallback copies for one chunk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct HostKvRows {
+    /// Older rows that host attention reads.
+    pub read: [Range<usize>; 2],
+    /// New rows of the chunk.
+    pub write: [Range<usize>; 2],
+}
+
+/// Selects the KV rows to copy for the chunk `positions`. Unused capacity is never copied, and
+/// GPU attention (`host_attn == false`) reads the older rows in place.
+pub(super) fn host_kv_rows(
+    positions: Range<usize>,
+    window: usize,
+    host_attn: bool,
+    kv_cap: usize,
+    is_ring: bool,
+) -> HostKvRows {
+    let pos0 = positions.start;
+    let oldest = if !host_attn {
+        pos0
+    } else if window > 0 {
+        (pos0 + 1).saturating_sub(window)
+    } else {
+        0
+    };
+    HostKvRows {
+        read: kv_row_spans(oldest..pos0, kv_cap, is_ring),
+        write: kv_row_spans(positions, kv_cap, is_ring),
     }
 }
 
@@ -507,13 +554,16 @@ impl<B> DeviceLoraState<B> {
 // ============================================================================
 
 /// Returns `true` when canonical 128-dim GPU QK-norm + RoPE + KV-append kernels support `g`.
+///
+/// The weighted kernel always rotates, so weighted QK-norm without `RoPE` stays on the host.
+/// Its weights already include the `+1` of [`siphon::NormKind::OnePlusW`].
 #[inline]
 #[must_use]
 #[cfg_attr(
     not(any(target_os = "linux", target_os = "windows", target_os = "macos")),
     expect(dead_code, reason = "used by CUDA and Metal backends")
 )]
-pub(super) fn can_use_gpu_qk_128(
+fn can_use_gpu_qk_128(
     g: AttnGeom,
     pos_enc: &PosEncSpec,
     has_weighted_qk_kernel: bool,
@@ -525,11 +575,78 @@ pub(super) fn can_use_gpu_qk_128(
     let rope_ok = matches!(pos_enc, PosEncSpec::None) || is_full_rope(pos_enc);
     match g.qk_norm {
         QkNormSpec::Weightless { .. } => rope_ok,
-        QkNormSpec::RmsNorm { .. } => has_weighted_qk_kernel && rope_ok,
+        QkNormSpec::RmsNorm { .. } => has_weighted_qk_kernel && is_full_rope(pos_enc),
         QkNormSpec::None => {
             allow_none_global_nope && matches!(pos_enc, PosEncSpec::None) && g.window == 0
         }
         QkNormSpec::L2Clip { .. } => false,
+    }
+}
+
+/// How one GQA layer appends to the KV cache and runs attention.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum GqaPath {
+    /// GPU kernels for one slot.
+    GpuSingle,
+    /// GPU kernels for several slots, in one launch or one slot at a time.
+    GpuBatched,
+    /// QK-norm, `RoPE` and the KV append on the host. Attention runs there too unless `gpu_attn`.
+    Host { gpu_attn: bool },
+}
+
+/// Selects the [`GqaPath`] of a layer with geometry `g` on a driver with `caps`.
+pub(super) fn plan_gqa_path(
+    caps: &DriverCaps,
+    has_kernel: impl Fn(KernelId) -> bool,
+    g: AttnGeom,
+    pos_enc: &PosEncSpec,
+    kv_mode: DecoderKvAddressing<'_>,
+    has_nvfp4_kv: bool,
+) -> GqaPath {
+    let row_bytes = g.n_kv * g.head_dim * 2;
+    let base_ok = |base: usize| g.window > 0 || caps.is_storage_offset_aligned(base * row_bytes);
+    let first_base = match kv_mode {
+        DecoderKvAddressing::SingleSlot { global_base, .. } => global_base,
+        DecoderKvAddressing::BatchedSlots { global_bases, .. } => global_bases[0],
+    };
+    let gpu_attn = base_ok(first_base)
+        && if caps.gpu_attn_exact_128 {
+            g.head_dim == 128 && (g.n_q / g.n_kv) <= 16
+        } else {
+            g.head_dim <= caps.max_gpu_attn_head_dim
+        };
+    let has_weighted_qk = caps.gpu_weighted_qk_norm && has_kernel(KernelId::DflashQkNormRopeKv);
+    let gpu_qk = if caps.gpu_attn_exact_128 {
+        can_use_gpu_qk_128(g, pos_enc, has_weighted_qk, caps.allow_none_global_nope_qk)
+    } else {
+        match g.qk_norm {
+            QkNormSpec::Weightless { .. } => {
+                matches!(pos_enc, PosEncSpec::None) || is_full_rope(pos_enc)
+            }
+            QkNormSpec::RmsNorm {
+                norm_kind: NormKind::Standard,
+                ..
+            } => has_weighted_qk && is_full_rope(pos_enc),
+            _ => false,
+        }
+    };
+    if !(gpu_attn && gpu_qk) {
+        return GqaPath::Host { gpu_attn };
+    }
+    match kv_mode {
+        DecoderKvAddressing::SingleSlot { .. } => GqaPath::GpuSingle,
+        DecoderKvAddressing::BatchedSlots { global_bases, .. } => {
+            let batched_kernels = has_kernel(KernelId::QkNormRopeKvBf16Batched)
+                || (has_nvfp4_kv && has_kernel(KernelId::QkNormKvNvfp4Batched));
+            let slots_ok = global_bases.iter().all(|&b| base_ok(b))
+                && caps.is_storage_offset_aligned(g.n_q * g.head_dim * 2)
+                && caps.is_storage_offset_aligned(row_bytes);
+            if batched_kernels || slots_ok {
+                GqaPath::GpuBatched
+            } else {
+                GqaPath::Host { gpu_attn }
+            }
+        }
     }
 }
 
@@ -816,5 +933,121 @@ mod tests {
         // Verify plus-one norm helper sanity.
         assert!(is_plus_one_norm(NormSpec::one_plus_w(1e-6).kind));
         Ok(())
+    }
+
+    const ONE: DecoderKvAddressing<'_> = DecoderKvAddressing::SingleSlot {
+        slot: 0,
+        pos0: 3,
+        global_base: 0,
+        global_limit: 64,
+    };
+    const TWO: DecoderKvAddressing<'_> = DecoderKvAddressing::BatchedSlots {
+        slots: &[0, 1],
+        positions: &[3, 5],
+        global_bases: &[0, 64],
+        global_limits: &[64, 64],
+    };
+
+    fn rope(partial_rotary_factor: f64) -> PosEncSpec {
+        PosEncSpec::Rope {
+            theta: 1e6,
+            partial_rotary_factor,
+        }
+    }
+
+    #[test]
+    fn gqa_path_per_attention_shape() {
+        const HOST: GqaPath = GqaPath::Host { gpu_attn: false };
+        const HOST_QK: GqaPath = GqaPath::Host { gpu_attn: true };
+        const GPU: GqaPath = GqaPath::GpuSingle;
+        // The CUDA capabilities that select a path.
+        let caps = DriverCaps {
+            gpu_attn_exact_128: true,
+            max_gpu_attn_head_dim: 128,
+            gpu_weighted_qk_norm: true,
+            ..DriverCaps::default()
+        };
+        let weightless = QkNormSpec::Weightless {
+            eps: 1e-6,
+            scale_factor: 1.0,
+        };
+        let weighted = |norm_kind| QkNormSpec::RmsNorm {
+            norm_kind,
+            eps: 1e-6,
+        };
+        let l2 = QkNormSpec::L2Clip { threshold: 1.0 };
+        let mrope = PosEncSpec::MRope {
+            theta: 1e6,
+            partial_rotary_factor: 1.0,
+            section: [24, 20, 20],
+            interleaved: true,
+        };
+        // (name, head_dim, n_q / n_kv, window, qk_norm, pos_enc, path)
+        #[rustfmt::skip]
+        let cases = [
+            ("qwen3", 128, 4, 0, weighted(NormKind::Standard), rope(1.0), GPU),
+            ("gemma3-27b", 128, 2, 0, weighted(NormKind::OnePlusW), rope(1.0), GPU),
+            ("gemma3-27b swa", 128, 2, 64, weighted(NormKind::OnePlusW), rope(1.0), GPU),
+            ("muse swa", 128, 16, 64, weightless, rope(1.0), GPU),
+            ("muse global", 128, 16, 0, weightless, PosEncSpec::None, GPU),
+            ("weighted NoPE", 128, 4, 0, weighted(NormKind::Standard), PosEncSpec::None, HOST_QK),
+            ("weighted partial RoPE", 128, 4, 0, weighted(NormKind::Standard), rope(0.5), HOST_QK),
+            ("weightless partial RoPE", 128, 4, 0, weightless, rope(0.5), HOST_QK),
+            ("weighted M-RoPE", 128, 4, 0, weighted(NormKind::Standard), mrope, HOST_QK),
+            ("llama", 128, 3, 0, QkNormSpec::None, rope(1.0), HOST_QK),
+            ("nemotron global", 128, 16, 0, QkNormSpec::None, PosEncSpec::None, HOST_QK),
+            ("l2 clip", 128, 4, 0, l2, rope(1.0), HOST_QK),
+            ("wide sharing", 128, 32, 0, weighted(NormKind::Standard), rope(1.0), HOST),
+            ("smollm2", 64, 3, 0, QkNormSpec::None, rope(1.0), HOST),
+            ("gemma3-1b", 256, 4, 0, weighted(NormKind::OnePlusW), rope(1.0), HOST),
+        ];
+        for (name, head_dim, sharing, window, qk_norm, pos_enc, want) in cases {
+            for output_gate in [false, true] {
+                let g = AttnGeom {
+                    n_q: 2 * sharing,
+                    n_kv: 2,
+                    head_dim,
+                    window,
+                    use_rope: 1,
+                    rope_theta: 1e6,
+                    qk_norm,
+                    output_gate,
+                    scale: 1.0,
+                };
+                // The driver has no batched kernels, so batched slots run one at a time.
+                let has = |id| id == KernelId::DflashQkNormRopeKv;
+                let plan = |mode| plan_gqa_path(&caps, has, g, &pos_enc, mode, false);
+                assert_eq!(plan(ONE), want, "{name}");
+                let batched = if want == GPU {
+                    GqaPath::GpuBatched
+                } else {
+                    want
+                };
+                assert_eq!(plan(TWO), batched, "{name} batched");
+                // Without the weighted kernel, only weightless layers stay on the GPU.
+                let bare = plan_gqa_path(&caps, |_| false, g, &pos_enc, ONE, false);
+                let on_gpu = want == GPU && qk_norm == weightless;
+                assert_eq!(bare == GPU, on_gpu, "{name} without the weighted kernel");
+            }
+        }
+    }
+
+    #[test]
+    fn host_fallback_copies_only_used_rows() {
+        let rows = |s: &[Range<usize>; 2]| s.iter().map(Range::len).sum::<usize>();
+        for kv_cap in [256, 131_072] {
+            let r = host_kv_rows(100..101, 0, true, kv_cap, false);
+            assert_eq!((r.read, r.write), ([0..100, 0..0], [100..101, 0..0]));
+            let r = host_kv_rows(100..228, 0, false, kv_cap, false);
+            assert_eq!(rows(&r.read), 0, "GPU attention needs no read-back");
+            assert_eq!(rows(&r.write), 128);
+        }
+        // Ring of 40 rows, window 8: rows 93..100 are visible and wrap to 13..20.
+        let r = host_kv_rows(100..102, 8, true, 40, true);
+        assert_eq!((r.read, r.write), ([13..20, 0..0], [20..22, 0..0]));
+        let r = host_kv_rows(119..123, 8, true, 40, true);
+        assert_eq!((r.read, r.write), ([32..39, 0..0], [39..40, 0..3]));
+        let r = host_kv_rows(3..4, 8, true, 40, true);
+        assert_eq!((r.read, r.write), ([0..3, 0..0], [3..4, 0..0]));
     }
 }

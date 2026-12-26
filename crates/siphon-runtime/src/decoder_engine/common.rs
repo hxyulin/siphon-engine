@@ -603,6 +603,8 @@ pub(super) struct DecoderDimSummary {
     pub has_clamped_relu2: bool,
     pub has_moe: bool,
     pub has_weightless_128: bool,
+    /// Some layer needs the GPU kernel for learned QK-norm weights with full `RoPE` (Qwen 3).
+    pub has_weighted_qk_rope_128: bool,
     pub has_bf16_kv: bool,
     pub has_nvfp4_kv: bool,
 }
@@ -732,6 +734,7 @@ impl DecoderDimSummary {
             has_clamped_relu2: false,
             has_moe: false,
             has_weightless_128: false,
+            has_weighted_qk_rope_128: false,
             has_bf16_kv: false,
             has_nvfp4_kv: false,
         };
@@ -743,6 +746,7 @@ impl DecoderDimSummary {
                     head_dim,
                     window,
                     qk_norm,
+                    ref pos_enc,
                     ..
                 } => {
                     s.has_gqa = true;
@@ -753,6 +757,12 @@ impl DecoderDimSummary {
                     s.max_window = s.max_window.max(window.unwrap_or(0));
                     if head_dim == 128 && matches!(qk_norm, QkNormSpec::Weightless { .. }) {
                         s.has_weightless_128 = true;
+                    }
+                    if head_dim == 128
+                        && matches!(qk_norm, QkNormSpec::RmsNorm { .. })
+                        && is_full_rope(pos_enc)
+                    {
+                        s.has_weighted_qk_rope_128 = true;
                     }
                     if is_layer_nvfp4_kv(&lspec.mixer, requested_kv) {
                         s.has_nvfp4_kv = true;
